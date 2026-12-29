@@ -1669,7 +1669,8 @@ fn proc_net_namespace(
     #[cfg(feature = "container")]
     let namespace = crate::namespaces::current_net_ns(task).map_or(TableNamespace::Initial, |ns| {
         let root = ns.root_ids();
-        TableNamespace::Private(ns, root)
+        let of_host_users = ns.owner_user_ns().is_initial();
+        TableNamespace::Private(ns, root, of_host_users)
     });
     #[cfg(not(feature = "container"))]
     let namespace = TableNamespace::Initial;
@@ -1741,6 +1742,8 @@ pub fn init_per_task_state() {
     // `queues/rx-<n>/rps_*` and `net.core.rps_sock_flow_entries`; same
     // reasoning as the UTS hooks above.
     crate::rps_files::install();
+    // `/proc/net/ip6_flowlabel`; same reasoning.
+    crate::flow_label_files::install();
     // What BPF programs do with perf events; same reasoning.
     crate::perf_event::install_bpf_ops();
     // `net.ipv4.ip_local_port_range` and its like; same reasoning.
@@ -1761,6 +1764,13 @@ pub fn init_per_task_state() {
     // `/proc/net/icmp` (`ping_proc_init`), `/proc/net/icmp6` (`pingv6_init`).
     narf_filesystem::procfs::net::register_table("net/icmp", crate::socket::ping::render_icmp);
     narf_filesystem::procfs::net::register_table("net/icmp6", crate::socket::ping::render_icmp6);
+    // `/proc/net/stat/arp_cache`, `ndisc_cache` (`neigh_table_init`).
+    narf_filesystem::procfs::net::register_table("net/stat/arp_cache", |net_ns_id| {
+        narf_net::netlink_route::neigh_proc_stat(net_ns_id, 2).into_bytes()
+    });
+    narf_filesystem::procfs::net::register_table("net/stat/ndisc_cache", |net_ns_id| {
+        narf_net::netlink_route::neigh_proc_stat(net_ns_id, 10).into_bytes()
+    });
     // `/proc/net/tls_stat` (`tls_proc_init`).
     narf_filesystem::procfs::net::register_table("net/tls_stat", crate::socket::render_tls_stat);
     // `/proc/net/xfrm_stat` (`xfrm_proc_init`).

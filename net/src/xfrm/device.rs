@@ -770,16 +770,25 @@ pub(crate) fn rx_take_crypto(
 /// lookup; the mark is consumed), `None` for any other packet.
 pub(crate) fn rx_take_packet(net_ns_id: u64, iface: &str) -> Option<bool> {
     with_rx_slot(|slot| {
-        let m = slot.as_ref()?;
-        let packet = m.state.net_ns_id == net_ns_id
-            && m.state.offload().is_some_and(|o| {
-                o.is_packet() && o.dir == XFRM_DEV_OFFLOAD_IN && received_on(net_ns_id, iface, &o)
-            });
-        if !packet {
-            return None;
-        }
-        slot.take().map(|m| m.status & CRYPTO_SUCCESS != 0)
+        let accepted = packet_accepted(slot.as_ref()?, net_ns_id, iface)?;
+        *slot = None;
+        Some(accepted)
     })
+}
+
+/// [`rx_take_packet`] for a raw socket, which has a copy of the packet: the mark stays for
+/// the check that follows.
+pub(super) fn rx_packet_accepted(net_ns_id: u64, iface: &str) -> Option<bool> {
+    with_rx_slot(|slot| packet_accepted(slot.as_ref()?, net_ns_id, iface))
+}
+
+/// What the device says with `m` of a packet that it handled whole.
+fn packet_accepted(m: &XfrmRxOffload, net_ns_id: u64, iface: &str) -> Option<bool> {
+    let whole = m.state.net_ns_id == net_ns_id
+        && m.state.offload().is_some_and(|o| {
+            o.is_packet() && o.dir == XFRM_DEV_OFFLOAD_IN && received_on(net_ns_id, iface, &o)
+        });
+    whole.then_some(m.status & CRYPTO_SUCCESS != 0)
 }
 
 /// `xfrm_input` with `CRYPTO_DONE`: the verdict on the driver's status,

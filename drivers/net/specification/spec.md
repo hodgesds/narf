@@ -975,10 +975,9 @@ envelope.
 
 `DeviceControl::configure` passes promiscuity, all-multicast and the address
 lists on to the filters, and a reset (watchdog recovery, i40e rebuild) programs
-them again. LINUX-GAP: not every group the stack listens to is on a device's
-list (`iface::STACK_REGISTERS_MC_GROUPS`), so all multicast is received as long
-as that is so. A new MAC address does not reach the hardware of these drivers,
-except r8169.
+them again. Every group that the stack listens to is on the list of its device,
+so no other multicast is received. A new MAC address does not reach the hardware
+of these drivers, except r8169.
 
 - **r8169, rtl8126, rtl8127** (`rtl_set_rx_mode`): the accept bits of RxConfig
   and the 64-bit hash in MAR0.

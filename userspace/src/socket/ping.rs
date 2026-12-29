@@ -234,7 +234,7 @@ impl SocketFile {
             return Err(SockError::AfNoSupport);
         }
         let (mut ip, port, scope) = inet6_sockaddr_scoped(addr)?;
-        self.note_flow_label(addr);
+        self.connect_with_label_of(addr)?;
         if ip == ANY6 {
             ip = LOOPBACK6;
         }
@@ -390,7 +390,7 @@ impl SocketFile {
         flags: u32,
         addr: Option<&SockAddr>,
     ) -> Result<(), SockError> {
-        let cmsg = self.take_send_ip_cmsg();
+        let cmsg = self.take_send_ip_cmsg().with_flags(flags);
         let echo = self.ping_autobind()?;
         // `ping_common_sendmsg`.
         if buf.len() > usize::from(u16::MAX) {
@@ -405,7 +405,7 @@ impl SocketFile {
         if !supported(buf[0], buf[1]) {
             return Err(SockError::InvalidArg);
         }
-        let flowinfo = self.flowinfo_to(addr);
+        let flowinfo = self.flowinfo_to(addr)?;
         let (to, port, scope) = match addr {
             Some(addr) if addr.body.len() < SOCKADDR_IN6_BODY_LEN => {
                 return Err(SockError::InvalidArg);
@@ -463,11 +463,27 @@ impl SocketFile {
             headers: &headers,
             checksum: Some(CHECKSUM_AT),
         };
+        let confirms = || {
+            let flow = Flow6 {
+                by: self.route_by6(&options),
+                src: local,
+                proto: IPPROTO_ICMPV6 as u8,
+                ..Flow6::default()
+            };
+            let out = Some(ipc.oif).filter(|dev| *dev != 0);
+            self.confirm6(ipc.way, &to, out, &flow)
+        };
+        if ipc.way.probe {
+            return confirms();
+        }
         let sent = if multicast {
             self.ping6_to_group(&mut way, ipc.oif, &options, &message)
         } else {
             self.ping6_to_host(&mut way, ipc.oif, &options, &message)
         };
+        if ipc.way.confirm && sent.is_ok() {
+            let _ = confirms();
+        }
         match sent {
             Err(SockError::MsgSize) => {
                 Err(self.ip6_too_long((to, port), ipc.oif, &headers, &options))
@@ -505,11 +521,6 @@ impl SocketFile {
             if whole && 40 + message.len() > mtu as usize {
                 return Err(SockError::MsgSize);
             }
-            let headers = way.labelled(ns, options.ext.ipv6_autoflowlabel.into());
-            let way = Within {
-                headers: &headers,
-                ..*way
-            };
             let tstamp = TxReq::ip_append(&self.tstamp, &self.send_sockc());
             way.send(ns, message).map_err(error_of)?;
             // Through `lo`, which stamps it at once.
@@ -566,7 +577,7 @@ impl SocketFile {
         let egress = egress.ok_or(SockError::NetUnreach)?;
         let device = sockopt::ifindex_name(ns, egress).ok_or(SockError::NetUnreach)?;
         if way.src == ANY6 {
-            way.src = mc_source_v6(ns, egress);
+            way.src = mc_source_v6(ns, egress, &way.dst, options.ext.ipv6_srcprefs);
         }
         if options.ext.ipv6_mcast_hops < 0 {
             way.hop_limit = hop_limit_of(ns, &device);
@@ -578,12 +589,7 @@ impl SocketFile {
         } else {
             self.ping6_out(way, &device, None, options, message)?;
         }
-        if options.ext.ipv6_mc_loop && sockopt::host_joined_v6(ns, egress, &way.dst) {
-            let headers = way.labelled(ns, options.ext.ipv6_autoflowlabel.into());
-            let way = Within {
-                headers: &headers,
-                ..*way
-            };
+        if options.ext.ipv6_mc_loop && sockopt::host_joined_v6(ns, egress, &way.dst, &way.src) {
             way.copy(ns, egress, message).map_err(error_of)?;
         }
         Ok(())
@@ -667,12 +673,13 @@ impl SocketFile {
                     spec_dst: dst,
                     ttl: rx.ttl,
                     tos: rx.tos,
+                    options: rx.options,
                     gso_size: 0,
                     tstamp_ns: stamp(rx.tstamp_ns),
                     hwtstamp_ns: rx.hwtstamp_ns,
                     pkt_len: (ETH_HDR_LEN + 20 + full_len) as u32,
                     frag_max: reply.headers.frag_max,
-                    options: reply.headers.options,
+                    dropcount: 0,
                 }));
                 make_sockaddr_in(u32::from_be_bytes(src), 0)
             }
@@ -681,6 +688,7 @@ impl SocketFile {
                 let port = reply.message.get(2..4);
                 self.stash_inet6_recv_ancillary(Inet6RecvAncillary {
                     destination: rx.dst,
+                    dropcount: 0,
                     dport: port.map_or(0, |port| u16::from_be_bytes([port[0], port[1]])),
                     ifindex: rx.ifindex,
                     hop_limit: i32::from(rx.hop_limit),

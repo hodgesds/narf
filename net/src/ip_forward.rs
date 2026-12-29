@@ -48,12 +48,15 @@
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::sysctl::ipv4 as sysctl;
+use narf_lib::sysctl::{ipv4 as sysctl, ipv4_conf};
 use narf_scheduler::narf_time;
 
 use crate::gso::Merged;
 use crate::iface;
 use crate::ifaddr;
+use crate::ip_mib::{self, Ip};
+use crate::ip_options::Compiled;
+use crate::ip_srr::SourceRoute;
 use crate::ipv4::Ipv4Addr;
 use crate::macvlan::port::xmit_lower;
 use crate::netfilter::conntrack::CtRef;
@@ -65,6 +68,9 @@ use crate::pkt_icmp_extra::{
     DUR_NET_UNREACHABLE, ICMP_DEST_UNREACHABLE, TE_TTL_EXCEEDED_IN_TRANSIT,
 };
 use crate::route;
+
+/// `ICMP_SR_FAILED`.
+const DUR_SOURCE_ROUTE_FAILED: u8 = 5;
 
 /// IPv4 fragment-control bits, in the flags/offset word at byte 6.
 const IP_DF: u16 = 0x4000;
@@ -83,30 +89,22 @@ const MIN_HDR: usize = 20;
 /// ICMP error. `false` means the caller should drop it, which is also what
 /// happens whenever forwarding is disabled.
 pub fn try_forward(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
-    try_forward_from(net_ns_id, iface_in, packet, Transit::default(), None)
+    try_forward_from(net_ns_id, iface_in, packet, Passing::default())
 }
 
-/// What the receive path knows of a packet that goes on.
+/// What the receive path found of a packet that goes on, and tells the device that it
+/// leaves by.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Transit {
-    /// `skb->mark`, which the rules may ask for.
-    pub mark: u32,
-    /// The RX queue that the driver recorded (`skb_record_rx_queue`): the
-    /// forwarded frame keeps it, and the egress queue follows it
-    /// (`netdev_pick_tx` → `skb_tx_hash` → `skb_get_rx_queue`).
-    pub rx_queue: Option<u16>,
-    /// The length of the largest fragment of a datagram that was reassembled
-    /// here, 0 for any other.
-    pub frag_max_size: usize,
+pub(crate) struct Received {
     /// `CHECKSUM_UNNECESSARY`: the transport checksum was found right.
-    pub csum_valid: bool,
+    pub(crate) csum_valid: bool,
     /// What GRO made the packet of.
-    pub merged: Option<Merged>,
+    pub(crate) merged: Option<Merged>,
 }
 
-impl Transit {
-    /// What the device it leaves by is told of a packet that leaves as it came.
-    fn meta(&self) -> crate::TxMeta {
+impl Received {
+    /// For a packet that leaves as it came.
+    pub(crate) fn meta(&self) -> crate::TxMeta {
         crate::TxMeta {
             csum_valid: self.csum_valid,
             ..crate::TxMeta::plain()
@@ -114,21 +112,54 @@ impl Transit {
     }
 }
 
-/// [`try_forward`] for a packet of which the receive path knows `rx`. Its
-/// `skb->priority` is the TOS's (`ip_forward`: `skb->priority =
-/// rt_tos2priority(iph->tos)`, the `ip_forward_update_priority` default). `ct`
-/// is the flow that PRE_ROUTING found the packet to be of.
+/// What is known of a packet that is to be passed on.
+#[derive(Debug, Default)]
+pub(crate) struct Passing {
+    /// `skb->mark`, which the rules may ask for.
+    pub(crate) mark: u32,
+    pub(crate) rx_queue: Option<u16>,
+    /// The length of the largest fragment of a datagram that was reassembled here, for any
+    /// other 0.
+    pub(crate) frag_max_size: usize,
+    pub(crate) rx: Received,
+    /// The flow that PRE_ROUTING found the packet to be of.
+    pub(crate) ct: Option<CtRef>,
+    pub(crate) source_route: SourceRoute,
+    /// What the options of the packet ask of a router.
+    pub(crate) options: Compiled,
+    /// For all hosts of a subnet of this host (`bc_forwarding`).
+    pub(crate) to_all: bool,
+}
+
+/// [`try_forward`] for a packet whose RX queue the driver recorded
+/// (`skb_record_rx_queue`): the forwarded frame keeps it, and the egress
+/// queue follows it (`netdev_pick_tx` → `skb_tx_hash` →
+/// `skb_get_rx_queue`). Its `skb->priority` is the TOS's
+/// (`ip_forward`: `skb->priority = rt_tos2priority(iph->tos)`, the
+/// `ip_forward_update_priority` default).
 pub(crate) fn try_forward_from(
     net_ns_id: u64,
     iface_in: &str,
     packet: &[u8],
-    rx: Transit,
-    ct: Option<CtRef>,
+    passing: Passing,
 ) -> bool {
+    let Passing {
+        mark,
+        rx_queue,
+        frag_max_size,
+        rx,
+        ct,
+        source_route,
+        options,
+        to_all,
+    } = passing;
     // `IN_DEV_FORWARD(in_dev)` — the INGRESS interface's own setting, not
     // the global knob. `net.ipv4.ip_forward` reaches this only by having
     // been propagated into every interface when it was written.
-    if !sysctl::device_forwarding(iface_in) {
+    // A broadcast has asked `bc_forwarding` instead.
+    if !to_all && !sysctl::device_forwarding(iface_in) {
+        // `ip_error`: `EHOSTUNREACH`.
+        ip_mib::count(net_ns_id, Ip::InAddrErrors);
         return false;
     }
     if packet.len() < MIN_HDR {
@@ -166,6 +197,20 @@ pub(crate) fn try_forward_from(
     }
     let icmp_ok = icmp_error_permitted(packet, ihl);
     let src = Ipv4Addr([packet[12], packet[13], packet[14], packet[15]]);
+    let tell = Tell {
+        net_ns_id,
+        to: src,
+        from: None,
+        iif: Some(iface_in),
+        mark,
+        about: ct.as_ref(),
+        known: crate::ip_srr::ALL,
+    };
+
+    // `ip_call_ra_chain`: a packet with a Router Alert goes to the programs that ask for it.
+    if options.router_alert && crate::icmp_sock::raw::on_alert(net_ns_id, iface_in, packet) {
+        return true;
+    }
 
     // ── TTL ──
     //
@@ -174,25 +219,32 @@ pub(crate) fn try_forward_from(
     // nowhere reachable. The ICMP reply carries the original header plus 8
     // bytes, which is what identifies the probe to traceroute.
     if packet[TTL_OFF] <= 1 {
+        ip_mib::count(net_ns_id, Ip::InHdrErrors);
         if icmp_ok {
-            send_icmp_error(
-                net_ns_id,
-                src,
-                ct.as_ref(),
-                build_time_exceeded(TE_TTL_EXCEEDED_IN_TRANSIT, packet),
-            );
+            let error = build_time_exceeded(TE_TTL_EXCEEDED_IN_TRANSIT, packet);
+            send_icmp_error(&tell, error);
         }
         return true;
     }
 
     // ── Route ──
-    let flow = route::Flow4::received(net_ns_id, iface_in, packet, rx.mark);
+    let mut flow = route::Flow4::received(net_ns_id, iface_in, packet, mark);
+    if let SourceRoute::Onward { to, .. } = source_route {
+        flow.dst = Ipv4Addr(to);
+    }
     let route = match route::route_output(&flow) {
         Ok(route) => route,
         Err(why) => {
-            if let Some(code) = unreachable_code(route::no_route_errno(why)).filter(|_| icmp_ok) {
+            let errno = route::no_route_errno(why);
+            if i64::from(errno) == narf_lib::errno::ENETUNREACH {
+                ip_mib::count(net_ns_id, Ip::InNoRoutes);
+            }
+            let code = unreachable_code(errno)
+                .filter(|_| crate::icmp_limit::may_hear_of_no_route(net_ns_id, src.0))
+                .filter(|_| icmp_ok);
+            if let Some(code) = code {
                 let error = build_error(ICMP_DEST_UNREACHABLE, code, 0, packet);
-                send_icmp_error(net_ns_id, src, ct.as_ref(), error);
+                send_icmp_error(&tell, error);
             }
             return true;
         }
@@ -205,6 +257,16 @@ pub(crate) fn try_forward_from(
         return false;
     }
 
+    // Strict routing permits no gateway.
+    if matches!(source_route, SourceRoute::Onward { strict: true, .. }) && route.gateway.is_some() {
+        if icmp_ok {
+            let error = build_error(ICMP_DEST_UNREACHABLE, DUR_SOURCE_ROUTE_FAILED, 0, packet);
+            send_icmp_error(&tell, error);
+        }
+        return true;
+    }
+
+    ip_mib::count(net_ns_id, Ip::ForwDatagrams);
     // Too big for the egress link. With DF set the packet must not be split,
     // so the sender is told the next-hop MTU — `ip_exceeds_mtu` gates on
     // exactly that bit, and this is the reply path-MTU discovery depends on.
@@ -216,7 +278,7 @@ pub(crate) fn try_forward_from(
     let segment = rx
         .merged
         .and_then(|merged| merged.segment_len(packet, 0, ETHERTYPE_IPV4));
-    let largest = match (segment, rx.frag_max_size) {
+    let largest = match (segment, frag_max_size) {
         (Some(segment), _) => segment,
         (None, 0) => packet.len(),
         (None, largest) => largest,
@@ -225,13 +287,10 @@ pub(crate) fn try_forward_from(
     let destination = [packet[16], packet[17], packet[18], packet[19]];
     let mtu = crate::ip_pmtu::forward_mtu(net_ns_id, destination, egress.mtu, &route.metrics);
     if largest > mtu as usize && df {
+        crate::ip_output::count_frag_failure(net_ns_id);
         if icmp_ok {
-            send_icmp_error(
-                net_ns_id,
-                src,
-                ct.as_ref(),
-                build_fragmentation_needed(mtu as u16, packet),
-            );
+            let error = build_fragmentation_needed(mtu as u16, packet);
+            send_icmp_error(&tell, error);
         }
         return true;
     }
@@ -249,7 +308,7 @@ pub(crate) fn try_forward_from(
     owned[TTL_OFF] -= 1;
     let info = iface::TxSkbInfo {
         priority: crate::txq::rt_tos2priority(packet[1]),
-        rx_queue: rx.rx_queue,
+        rx_queue,
         edt_ns: 0,
         ..Default::default()
     };
@@ -258,16 +317,9 @@ pub(crate) fn try_forward_from(
     // the wrong first hop. Tell it — after the decrement and before the
     // FORWARD hook, where `ip_forward()` does it — and forward the packet
     // anyway, as Linux does.
-    if icmp_ok {
-        maybe_send_redirect(
-            net_ns_id,
-            iface_in,
-            &egress,
-            src,
-            route.nexthop,
-            ct.as_ref(),
-            &owned,
-        );
+    // Not to a sender that has chosen the way itself.
+    if icmp_ok && source_route == SourceRoute::Nothing && !to_all {
+        maybe_send_redirect(&tell, &egress, route.nexthop, &owned);
     }
 
     let ct = {
@@ -284,6 +336,11 @@ pub(crate) fn try_forward_from(
         }
         ctx.ct
     };
+    if owned.len() >= ihl {
+        crate::ip_srr::go_on(&mut owned, source_route, route.src.0);
+        let routed = matches!(source_route, SourceRoute::Onward { .. });
+        crate::ip_options::go_on(&mut owned, options, routed, route.src.0);
+    }
     {
         let mut ctx = crate::netfilter::PktCtx::new_ipv4(
             crate::netfilter::HookPoint::PostRouting,
@@ -318,8 +375,16 @@ pub(crate) fn try_forward_from(
     // IPsec: a forwarded packet an outbound policy covers leaves
     // transformed (`xfrm_lookup` on the forward route).
     if crate::xfrm::active()
-        && crate::xfrm::output::forward(net_ns_id, &owned) == crate::xfrm::output::Out::Consumed
+        && crate::xfrm::output::forward4(net_ns_id, &egress.name, &owned)
+            == crate::xfrm::output::Out::Consumed
     {
+        return true;
+    }
+    ip_mib::sent(net_ns_id, &owned);
+    if to_all {
+        // `arp_constructor`: RTN_BROADCAST.
+        let sizes = (mtu, frag_max_size);
+        send_ipv4(net_ns_id, &egress, [0xff; 6], &owned, info, sizes, rx);
         return true;
     }
 
@@ -328,16 +393,19 @@ pub(crate) fn try_forward_from(
     // an unresolved next hop queues the packet on the neighbour rather than
     // waiting for it; resolution failing drops it.
     let len = ETH_HDR_LEN + owned.len();
-    crate::tcp_stack::neigh_output_on(
+    let source = [owned[12], owned[13], owned[14], owned[15]];
+    let send: crate::arp_cache::NeighCont = alloc::boxed::Box::new(move |mac| {
+        if let Some(mac) = mac {
+            let sizes = (mtu, frag_max_size);
+            send_ipv4(net_ns_id, &egress, mac, &owned, info, sizes, rx);
+        }
+    });
+    crate::tcp_stack::neigh_output_for(
         net_ns_id,
         &route.iface,
         route.nexthop.0,
-        len,
-        alloc::boxed::Box::new(move |mac| {
-            if let Some(mac) = mac {
-                send_ipv4(net_ns_id, &egress, mac, &owned, info, mtu, &rx);
-            }
-        }),
+        source,
+        (len, send),
     );
     true
 }
@@ -408,7 +476,7 @@ pub(crate) fn icmp_error_permitted(packet: &[u8], ihl: usize) -> bool {
 /// to, and an incoming More Fragments bit forces MF on every piece. Options
 /// without the copied bit are kept only in the first fragment
 /// (`ip_options_fragment`). A datagram that was reassembled here
-/// ([`Transit::frag_max_size`] not 0) leaves as it came, in fragments
+/// ([`Passing::frag_max_size`] not 0) leaves as it came, in fragments
 /// ([`crate::ip_output::ip_refragment`]). One that GRO merged is cut by the
 /// device or for it (`ip_finish_output_gso`).
 fn send_ipv4(
@@ -418,10 +486,9 @@ fn send_ipv4(
     packet: &[u8],
     info: iface::TxSkbInfo,
     // `ip_skb_dst_mtu`: a forwarded skb has no socket, and `ignore_df` is clear.
-    mtu: u32,
-    rx: &Transit,
+    (mtu, frag_max_size): (u32, usize),
+    rx: Received,
 ) {
-    let frag_max_size = rx.frag_max_size;
     // A packet that leaves whole is written straight into a buffer of the
     // egress queue's zero-copy pool and sent owned; a fragmented one is
     // built in memory.
@@ -470,59 +537,93 @@ fn send_ipv4(
     };
 }
 
-/// Send an ICMP error built by `pkt_icmp_extra` back to `dst`.
+/// An ICMP message about a packet, which its sender `to` is to get.
+#[derive(Debug)]
+pub(crate) struct Tell<'a> {
+    pub(crate) net_ns_id: u64,
+    pub(crate) to: Ipv4Addr,
+    /// The address that it comes from instead of the one that the route picks: that which a
+    /// packet for this host was sent to (`__icmp_send`: `saddr = iph->daddr` when the route
+    /// is `RTCF_LOCAL`).
+    pub(crate) from: Option<[u8; 4]>,
+    /// The device that the packet came in on (`IPCB(skb)->iif`).
+    pub(crate) iif: Option<&'a str>,
+    /// The mark of the packet, which the message has too with `net.ipv4.fwmark_reflect`.
+    pub(crate) mark: u32,
+    /// The flow of the packet, of which the message is then too.
+    pub(crate) about: Option<&'a CtRef>,
+    /// Up to where in the header the options of the packet are right. The message has those
+    /// that an answer has to them ([`crate::ip_options::echo`]).
+    pub(crate) known: usize,
+}
+
+impl Tell<'_> {
+    /// About a packet from `src` that came in on no device, or it is not known on which.
+    pub(crate) fn to_sender(net_ns_id: u64, src: [u8; 4]) -> Self {
+        Self {
+            net_ns_id,
+            to: Ipv4Addr(src),
+            from: None,
+            iif: None,
+            mark: 0,
+            about: None,
+            known: crate::ip_srr::ALL,
+        }
+    }
+}
+
+/// `__icmp_send`: send an ICMP error built by `pkt_icmp_extra`, if the limits allow it
+/// ([`crate::icmp_limit`]).
 ///
-/// The reply is sourced from the interface the route to `dst` picks, which is
-/// how the sender learns which hop dropped the packet. ARP resolves the
-/// route's NEXT HOP, not `dst` itself — the sender of a forwarded packet is
+/// The reply is sourced from the interface the route to the sender picks, which is
+/// how the sender learns which hop dropped the packet, or with
+/// `icmp_errors_use_inbound_ifaddr` from the one that the packet came in on. ARP resolves the
+/// route's NEXT HOP, not the sender itself — the sender of a forwarded packet is
 /// by definition somewhere else, and for an off-link one its own address has
 /// no MAC on this segment to find.
 ///
-/// `about` is the flow of the packet that the error quotes, of which the error is
-/// then too.
-fn send_icmp_error(net_ns_id: u64, dst: Ipv4Addr, about: Option<&CtRef>, icmp_body: Vec<u8>) {
-    send_icmp_error_with(net_ns_id, dst, None, about, icmp_body);
-}
-
-/// [`send_icmp_error`] with a source address override. Neither waits on
-/// ARP (both run in the RX path or the net timer pump): an unresolved next
-/// hop queues the error on the neighbour.
-///
-/// `src` overrides the source address: an error about a datagram that was
-/// addressed to this host is sourced from that destination address
-/// (`__icmp_send`: `saddr = iph->daddr` when the route is `RTCF_LOCAL`).
-///
-/// Both send only what [`crate::icmp_limit`] allows.
-pub(crate) fn send_icmp_error_nonblocking(
-    net_ns_id: u64,
-    dst: Ipv4Addr,
-    src: Option<[u8; 4]>,
-    icmp_body: Vec<u8>,
-) {
-    send_icmp_error_with(net_ns_id, dst, src, None, icmp_body);
-}
-
-fn send_icmp_error_with(
-    net_ns_id: u64,
-    dst: Ipv4Addr,
-    src_override: Option<[u8; 4]>,
-    about: Option<&CtRef>,
-    icmp_body: Vec<u8>,
-) {
-    let allowed = icmp_body
-        .first_chunk::<2>()
-        .is_some_and(|&[kind, code]| crate::icmp_limit::allows(net_ns_id, kind, code, dst.0));
-    if !allowed {
+/// It doesn't wait for ARP (it runs in the RX path or the net timer pump): an unresolved
+/// next hop queues the error on the neighbour.
+pub(crate) fn send_icmp_error(tell: &Tell<'_>, icmp_body: Vec<u8>) {
+    use narf_lib::sysctl::ipv4_net::{is_on, NetKey};
+    let (net_ns_id, asker) = (tell.net_ns_id, tell.to);
+    let Some(&[kind, code]) = icmp_body.first_chunk::<2>() else {
         return;
-    }
+    };
+    // `ip_options_echo`: the packet that it is about is behind the header.
+    let quoted = icmp_body.get(8..).unwrap_or_default();
+    let header = crate::ip_options::header_len(quoted).min(tell.known);
+    let options = quoted.get(MIN_HDR..header).unwrap_or_default();
+    let Some(options) = crate::ip_options::echo(net_ns_id, asker.0, options) else {
+        return;
+    };
+    // The first hop of a source route takes it.
+    let dst = options.first_hop().map_or(asker, Ipv4Addr);
+    let of_lo = tell.iif == Some("lo");
+    let Some(limited) = crate::icmp_limit::allows(net_ns_id, kind, code, of_lo) else {
+        return;
+    };
+    let inbound = || {
+        let iif = tell.iif?;
+        is_on(net_ns_id, NetKey::IcmpErrorsUseInboundIfaddr)
+            .then(|| crate::icmp_ext4::address_for(iif, asker))
+            .flatten()
+    };
+    let src_override = tell.from.or_else(inbound);
     // `__icmp_send`: the type of service of the packet it is about, with
     // IPTOS_PREC_INTERNETCONTROL.
     let tos = icmp_body.get(9).map_or(0, |tos| (tos & 0x1e) | 0xc0);
-    // `icmp_route_lookup`: by both addresses, and with no mark
-    // (`fwmark_reflect` is off).
+    // `IP4_REPLY_MARK`.
+    let mark = if tell.mark != 0 && is_on(net_ns_id, NetKey::FwmarkReflect) {
+        tell.mark
+    } else {
+        0
+    };
+    // `icmp_route_lookup`: by both addresses.
     let sent = route::SocketFlow {
         by: route::RouteBy {
             tos,
+            mark,
             ..Default::default()
         },
         src: src_override.unwrap_or([0; 4]),
@@ -557,8 +658,17 @@ fn send_icmp_error_with(
             None => return,
         },
     };
+    if !limited.allows(net_ns_id, dst.0, &egress.name) {
+        return;
+    }
     let src = src_override.unwrap_or(src);
-    let ip_total = MIN_HDR + icmp_body.len();
+    let (mtu, _) = crate::ip_pmtu::dst_mtu(net_ns_id, dst.0, egress.mtu, &metrics);
+    let Some(icmp_body) = crate::icmp_ext4::fit(net_ns_id, tell.iif, icmp_body, mtu, options.len())
+    else {
+        return;
+    };
+    let header = MIN_HDR + options.len();
+    let ip_total = header + icmp_body.len();
     let mut frame = alloc::vec![0u8; ETH_HDR_LEN + ip_total];
     // The destination MAC is filled in once the next hop resolves.
     write_eth_header(&mut frame, [0u8; 6], egress.mac, ETHERTYPE_IPV4);
@@ -571,8 +681,9 @@ fn send_icmp_error_with(
     );
     frame[ETH_HDR_LEN + 1] = tos;
     frame[ETH_HDR_LEN + 8] = metrics.ttl(net_ns_id);
-    crate::pkt::set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + MIN_HDR]);
-    frame[ETH_HDR_LEN + MIN_HDR..].copy_from_slice(&icmp_body);
+    options.write(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + header], src, asker.0);
+    frame[ETH_HDR_LEN + header..].copy_from_slice(&icmp_body);
+    crate::icmp_mib::sent(net_ns_id, kind);
     // `icmp_push_reply`: the error passes LOCAL_OUT and POST_ROUTING as one of the
     // flow that it is about (`nf_ct_attach`), so it is translated with that.
     let verdict = crate::tcp_stack::nf_tx_filter_ct_in(
@@ -580,40 +691,34 @@ fn send_icmp_error_with(
         &egress.name,
         &mut frame[ETH_HDR_LEN..],
         false,
-        about.map(CtRef::of_error),
+        tell.about.map(CtRef::of_error),
     );
     if verdict != crate::netfilter::Verdict::Accept {
+        if verdict == crate::netfilter::Verdict::Drop {
+            ip_mib::count(net_ns_id, Ip::OutDiscards);
+        }
         return;
     }
     let len = frame.len();
     let name = egress.name.clone();
-    crate::tcp_stack::neigh_output_on(
-        net_ns_id,
-        &name,
-        nexthop.0,
-        len,
-        alloc::boxed::Box::new(move |mac| {
-            if let Some(mac) = mac {
-                frame[..6].copy_from_slice(&mac);
-                let _ = egress.xmit(&frame);
+    let source = crate::pkt::source_of(&frame);
+    // Whether one that waits for its neighbour leaves in the end is not told.
+    let at_once = crate::arp_cache::lookup(&name, nexthop.0).is_some();
+    let send: crate::arp_cache::NeighCont = alloc::boxed::Box::new(move |mac| {
+        if let Some(mac) = mac {
+            frame[..6].copy_from_slice(&mac);
+            if egress.xmit(&frame).is_err() && at_once {
+                ip_mib::count(net_ns_id, Ip::OutDiscards);
             }
-        }),
-    );
+        }
+    });
+    crate::tcp_stack::neigh_output_for(net_ns_id, &name, nexthop.0, source, (len, send));
 }
 
 // ── ICMP Redirect ───────────────────────────────────────────────────────────
 
 /// ICMP Redirect code 1 — redirect datagrams for the host.
 const ICMP_REDIR_HOST: u8 = 1;
-
-/// Linux's `ip_rt_redirect_number`: how many redirects one destination is
-/// told before we stop repeating ourselves.
-const REDIRECT_MAX: u32 = 9;
-
-/// Roughly Linux's `ip_rt_redirect_silence` — quiet for this long and the
-/// count resets, so a host that stops provoking redirects can be told again
-/// later.
-const REDIRECT_SILENCE_NS: u64 = 20_000_000_000;
 
 /// Per-destination redirect budget. Linux keeps this on the `inet_peer`
 /// entry; NARF has no peer table, so a small fixed ring stands in. Overflow
@@ -653,19 +758,35 @@ pub fn __reset_redirect_log_for_test() {
     }; REDIRECT_PEERS];
 }
 
-/// Claim a redirect for `dst`, or refuse because it has had enough.
+/// Claim a redirect for `dst`, or refuse because it has had enough: one gets
+/// `redirect_number` of them, `redirect_load` apart and with each one twice as far, and
+/// again after `redirect_silence` without a cause (`net.ipv4.route`).
 fn redirect_budget(dst: [u8; 4]) -> bool {
+    use narf_lib::sysctl::route4::{get, Key};
+    let value = |key| u64::try_from(get(key)).unwrap_or(0);
+    let (load_ns, silence_ns) = (
+        value(Key::RedirectLoad) * 1_000_000,
+        value(Key::RedirectSilence) * 1_000_000,
+    );
+    let most = value(Key::RedirectNumber);
+    if most == 0 {
+        return false;
+    }
     let now = narf_time::monotonic_ns();
     let mut g = REDIRECT_LOG.lock();
 
     if let Some(p) = g.iter_mut().find(|p| p.addr == dst) {
-        if now.saturating_sub(p.last_ns) > REDIRECT_SILENCE_NS {
+        if now.saturating_sub(p.last_ns) > silence_ns {
             p.count = 0;
         }
-        if p.count >= REDIRECT_MAX {
+        if u64::from(p.count) >= most {
             // Linux still stamps the time here, so the silence window is
             // measured from the last provoking packet, not the last redirect.
             p.last_ns = now;
+            return false;
+        }
+        let apart_ns = load_ns.saturating_mul(1u64.checked_shl(p.count).unwrap_or(u64::MAX));
+        if p.count != 0 && now.saturating_sub(p.last_ns) <= apart_ns {
             return false;
         }
         p.count += 1;
@@ -716,41 +837,41 @@ fn same_link(iface: &str, a: [u8; 4], b: [u8; 4]) -> bool {
 /// `ip_forward()` when `__mkroute_input` flagged IPSKB_DOREDIRECT.
 ///
 /// The conditions there are: the packet leaves by the interface it arrived
-/// on, `send_redirects` allows it, and the sender is on the same link as the
-/// next hop. NARF does not model `conf.<dev>.shared_media`, which in Linux
-/// defaults to 1 and short-circuits that last test, so NARF sends strictly
-/// fewer redirects than a stock Linux would — never a redirect Linux would
-/// not have sent.
+/// on, `send_redirects` allows it, and no gateway leads to the sender
+/// (`fib_validate_source`). Without `shared_media` the sender also has to be
+/// in a subnet of the device with the next hop.
 fn maybe_send_redirect(
-    net_ns_id: u64,
-    iface_in: &str,
+    tell: &Tell<'_>,
     egress: &iface::NetIfaceSnapshot,
-    src: Ipv4Addr,
     nexthop: Ipv4Addr,
-    about: Option<&CtRef>,
     packet: &[u8],
 ) {
-    if egress.name != iface_in {
+    let src = tell.to;
+    if tell.iif != Some(egress.name.as_str()) {
         return;
     }
     if !sysctl::device_send_redirects(&egress.name) {
         return;
     }
-    if !same_link(&egress.name, src.0, nexthop.0) {
+    let to_sender = route::Flow4 {
+        oif: Some(egress.name.as_str()),
+        ..route::Flow4::to(tell.net_ns_id, src)
+    };
+    if !route::fib_lookup(&to_sender).is_ok_and(|found| found.route.gateway.is_none()) {
         return;
     }
-    if about.is_some_and(|ct| crate::netfilter::nat::may_translate(net_ns_id, ct)) {
+    let shared = ipv4_conf::either(&egress.name, ipv4_conf::Key::SharedMedia);
+    if !shared && !same_link(&egress.name, src.0, nexthop.0) {
+        return;
+    }
+    let translated = |ct| crate::netfilter::nat::may_translate(tell.net_ns_id, ct);
+    if tell.about.is_some_and(translated) {
         return;
     }
     if !redirect_budget(src.0) {
         return;
     }
-    send_icmp_error(
-        net_ns_id,
-        src,
-        about,
-        build_redirect(ICMP_REDIR_HOST, nexthop.0, packet),
-    );
+    send_icmp_error(tell, build_redirect(ICMP_REDIR_HOST, nexthop.0, packet));
 }
 
 // ── IPv6 forwarding (#2034) ─────────────────────────────────────────
@@ -874,23 +995,24 @@ pub fn ip6_forward_frame(
 /// ingress side for hop-limit, and the same source selection
 /// serves Packet Too Big here). No source address: silent, as
 /// Linux drops when it cannot pick one.
-fn ip6_forward_error(
+pub(crate) fn ip6_forward_error(
     net_ns_id: u64,
     iface_in: &str,
     packet: &[u8],
     kind: crate::ipv6_stack::Icmp6ErrorKind,
+    mark: u32,
 ) {
     let mut dst = [0u8; 16];
     dst.copy_from_slice(&packet[24..40]);
     let Some(src) = crate::ipv6::addrs::pick_source_in(net_ns_id, iface_in, &dst) else {
         return;
     };
-    let _ = crate::ipv6_stack::send_icmp6_error_in(net_ns_id, iface_in, src, kind, packet);
+    let _ = crate::ipv6_stack::send_marked_error(net_ns_id, iface_in, src, kind, packet, mark);
 }
 
 /// `icmpv6_send` for a packet that has no route: the code for `why`, or `None`
 /// where the sender is told nothing (`ip6_rt_init_dst_reject`).
-fn unreachable_code6(why: crate::route::NoRoute) -> Option<u8> {
+pub(crate) fn unreachable_code6(why: crate::route::NoRoute) -> Option<u8> {
     use narf_lib::errno::{EACCES, EINVAL};
     match why {
         // `ip6_pkt_prohibit`: ICMPV6_ADM_PROHIBITED.
@@ -913,17 +1035,10 @@ fn unreachable_code6(why: crate::route::NoRoute) -> Option<u8> {
 /// ingress interface (`net.ipv6.conf.<dev>.forwarding`, default
 /// off as in Linux).
 ///
-/// Order, as in Linux: forwarding gate, route lookup (no route is
-/// Destination Unreachable / no route, code 0 — the sender learns
-/// immediately rather than timing out; one that a rule refuses is
-/// answered as [`unreachable_code6`] says), then the pure decision
-/// against the egress MTU: hop limit before MTU, Packet Too Big
-/// carrying the egress MTU, never fragment. A link-local
-/// destination is never forwarded past its link (RFC 4291
-/// §2.5.6): the route table resolves it Direct on the ingress
-/// scope, and forwarding it back out would loop it.
+/// What `ip6_rcv_core` and the first hook do is done here, the rest, from the
+/// route lookup on, in [`crate::ipv6::forward::forward`].
 pub fn try_forward6(net_ns_id: u64, iface_in: &str, packet: &[u8]) -> bool {
-    try_forward6_from(net_ns_id, iface_in, packet, Transit::default())
+    try_forward6_from(net_ns_id, iface_in, packet, Received::default())
 }
 
 /// [`try_forward6`] for a packet of which the receive path knows `rx`.
@@ -931,13 +1046,10 @@ pub(crate) fn try_forward6_from(
     net_ns_id: u64,
     iface_in: &str,
     packet: &[u8],
-    rx: Transit,
+    rx: Received,
 ) -> bool {
-    use core::sync::atomic::Ordering;
-
+    use crate::ipv6::forward::{forward, Fate, Transit};
     use crate::ipv6::mib::{self, Ip6};
-    use crate::ipv6::route::NextHop;
-    use crate::ipv6_stack::Icmp6ErrorKind;
 
     if packet.len() < 40 || packet[0] >> 4 != 6 {
         return false;
@@ -949,7 +1061,7 @@ pub(crate) fn try_forward6_from(
     // `ip6_rcv_core` drops these ahead of the routing decision.
     let counters = mib::of(net_ns_id, iface_in);
     counters.received(packet);
-    if crate::ipv6::conf::is_disabled(net_ns_id, iface_in) {
+    if crate::ipv6::conf::drops_all(net_ns_id, iface_in) {
         counters.ip(Ip6::InDiscards, 1);
         return false;
     }
@@ -957,151 +1069,52 @@ pub(crate) fn try_forward6_from(
         counters.ip(Ip6::InHdrErrors, 1);
         return false;
     }
+    let total = 40 + usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    let Some(packet) = packet.get(..total) else {
+        counters.ip(Ip6::InTruncatedPkts, 1);
+        return false;
+    };
+    let l2_dst = crate::ipv6_stack::L2Dst::Unicast;
+    let looked_at = crate::ipv6::exthdrs::hop_by_hop(net_ns_id, iface_in, packet, l2_dst);
+    let Some(packet) = looked_at else {
+        return false;
+    };
+    let packet = &*packet;
     // `ipv6_rcv`: the first hook comes before the routing decision.
     let first = [crate::netfilter::HookPoint::PreRouting];
-    let Some(crate::netfilter::Passed6 { ct, .. }) =
+    let Some(passed) =
         crate::netfilter::ipv6_hooks(net_ns_id, &first, iface_in, "", packet, rx.csum_valid, None)
     else {
         return false;
     };
-    if !narf_lib::sysctl::ipv6::forwards(net_ns_id, iface_in) {
-        counters.ip(Ip6::InAddrErrors, 1);
-        return false;
-    }
-    // Multicast destinations are never unicast-forwarded and a
-    // link-local destination belongs to the ingress link alone;
-    // the decision drops the former, this guard the latter.
-    if dst[0] == 0xff
-        || crate::ipv6::addrs::scope_of(&dst) == crate::ipv6::addrs::AddrScope::LinkLocal
-    {
-        return false;
-    }
-    let flow = crate::ipv6::route::Flow6::received(iface_in, packet);
-    let found = match crate::ipv6::route::find_in(net_ns_id, &dst, None, &flow) {
-        Ok(NextHop::Direct(iface)) => Ok((iface, dst)),
-        Ok(NextHop::Gateway { iface, gateway }) => Ok((iface, gateway)),
-        Ok(NextHop::Unreachable) => Err(None),
-        Err(why) => Err(why),
+    let transit = Transit {
+        net_ns_id,
+        iface_in,
+        packet,
+        ct: passed.ct,
+        mark: passed.mark,
+        source_routed: false,
+        rx,
     };
-    let (egress_name, next_hop) = match found {
-        Ok(found) => found,
-        Err(why) => {
-            counters.ip(Ip6::InNoRoutes, 1);
-            let Some(code) = unreachable_code6(why) else {
-                return true;
-            };
-            // Hop limit still wins over no-route reporting only
-            // when the packet is otherwise reportable; the pure
-            // decision with an unbounded MTU isolates that arm.
-            let kind = match ip6_forward_decision(true, packet, u32::MAX) {
-                Ip6ForwardDecision::Drop => return true,
-                Ip6ForwardDecision::TimeExceeded => {
-                    IP6_TIME_EXCEEDED_COUNT.fetch_add(1, Ordering::Relaxed);
-                    Icmp6ErrorKind::TimeExceeded(0)
-                }
-                _ => Icmp6ErrorKind::DestinationUnreachable(code),
-            };
-            ip6_forward_error(net_ns_id, iface_in, packet, kind);
-            return true;
-        }
-    };
-    let Some(egress) = iface::lookup_in(net_ns_id, &egress_name) else {
-        return false;
-    };
-    if !egress.link_up {
-        return false;
-    }
-    // `ip6_dst_mtu_maybe_forward`: only the MTU that a route locks counts here.
-    let mtu = crate::ipv6::route::packet_metrics_in(net_ns_id, &dst, &egress_name, &flow);
-    let mtu = mtu.mtu().filter(|_| mtu.mtu_locked);
-    let mtu = mtu.unwrap_or_else(|| crate::ipv6::conf::mtu(&egress));
-    // `ip6_pkt_too_big`: of a packet that GRO merged, each segment has to fit.
-    let segment = rx
-        .merged
-        .and_then(|merged| merged.segment_len(packet, 0, ETHERTYPE_IPV6));
-    let fits = segment.is_some_and(|len| len <= mtu as usize);
-    match ip6_forward_decision(true, packet, if fits { u32::MAX } else { mtu }) {
-        Ip6ForwardDecision::Drop => false,
-        Ip6ForwardDecision::TimeExceeded => {
-            counters.ip(Ip6::InHdrErrors, 1);
-            IP6_TIME_EXCEEDED_COUNT.fetch_add(1, Ordering::Relaxed);
-            ip6_forward_error(net_ns_id, iface_in, packet, Icmp6ErrorKind::TimeExceeded(0));
-            true
-        }
-        Ip6ForwardDecision::PacketTooBig(mtu) => {
-            counters.ip(Ip6::InTooBigErrors, 1);
-            counters.ip(Ip6::FragFails, 1);
-            IP6_PACKET_TOO_BIG_COUNT.fetch_add(1, Ordering::Relaxed);
-            ip6_forward_error(
-                net_ns_id,
-                iface_in,
-                packet,
-                Icmp6ErrorKind::PacketTooBig(mtu),
-            );
-            true
-        }
-        Ip6ForwardDecision::Forward { hop_limit } => {
-            // `ip6_forward` and `ip6_output` show the hooks the packet as it
-            // leaves.
-            if crate::netfilter::filter::meets_ipv6(net_ns_id) {
-                let mut leaving = packet.to_vec();
-                leaving[7] = hop_limit;
-                let points = [
-                    crate::netfilter::HookPoint::Forward,
-                    crate::netfilter::HookPoint::PostRouting,
-                ];
-                let passed = crate::netfilter::ipv6_hooks(
-                    net_ns_id,
-                    &points,
-                    iface_in,
-                    &egress_name,
-                    &leaving,
-                    true,
-                    ct,
-                );
-                if passed.is_none() {
-                    return true;
-                }
-            }
-            let outgoing = mib::of(net_ns_id, &egress_name);
-            outgoing.ip(Ip6::OutForwDatagrams, 1);
-            if crate::ipv6_stack::is_discarded(&egress) {
-                return true;
-            }
-            outgoing.sent(packet.len(), false, false);
-            let mac = crate::ipv6::ndp::neigh_lookup_in(net_ns_id, &egress_name, &next_hop);
-            let Some(mut frame) =
-                ip6_forward_frame(packet, hop_limit, mac.unwrap_or([0; 6]), egress.mac)
-            else {
-                return false;
-            };
-            let meta = rx
-                .merged
-                .and_then(|merged| merged.tx(&mut frame, ETH_HDR_LEN, ETHERTYPE_IPV6))
-                .unwrap_or_else(|| rx.meta());
-            if mac.is_none() {
-                IP6_FORWARD_NEIGH_MISS_COUNT.fetch_add(1, Ordering::Relaxed);
-                ip6_forward_queue(net_ns_id, iface_in, egress_name, next_hop, frame, meta);
-                return true;
-            }
-            if xmit_lower(&egress, &frame, meta, iface::TxSkbInfo::default()).is_ok() {
-                IP6_FORWARDED_COUNT.fetch_add(1, Ordering::Relaxed);
-            }
-            true
-        }
+    match forward(transit) {
+        Fate::Handled => true,
+        Fate::Dropped => false,
+        Fate::Input => crate::ipv6_stack::input(net_ns_id, iface_in, packet),
     }
 }
 
 /// `ip6_finish_output2` for a transit packet whose next hop is not known:
 /// `frame`, which lacks only the destination MAC, waits for the neighbour. If
-/// that does not answer, the sender is told (`ndisc_error_report`).
+/// that does not answer, the sender is told (`ndisc_error_report`); `mark` is that of the
+/// packet.
 #[inline(never)]
-fn ip6_forward_queue(
+pub(crate) fn ip6_forward_queue(
     net_ns_id: u64,
     iface_in: &str,
     egress: alloc::string::String,
     next_hop: [u8; 16],
     mut frame: Vec<u8>,
+    mark: u32,
     meta: crate::TxMeta,
 ) {
     let Some(src) = crate::ipv6::addrs::pick_source_in(net_ns_id, &egress, &next_hop) else {
@@ -1116,6 +1129,7 @@ fn ip6_forward_queue(
                 &iface_in,
                 &frame[ETH_HDR_LEN..],
                 crate::ipv6_stack::Icmp6ErrorKind::DestinationUnreachable(3),
+                mark,
             );
             return;
         };

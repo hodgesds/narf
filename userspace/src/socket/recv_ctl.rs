@@ -138,12 +138,13 @@ impl SocketFile {
                         spec_dst: 0,
                         ttl: error.rx.ttl,
                         tos: error.rx.tos,
+                        options: Default::default(),
                         gso_size: 0,
                         tstamp_ns: 0,
                         hwtstamp_ns: None,
                         pkt_len: 0,
                         frag_max: 0,
-                        options: Default::default(),
+                        dropcount: 0,
                     };
                     if family == AF_INET6 {
                         let mapped = Inet6RecvAncillary {

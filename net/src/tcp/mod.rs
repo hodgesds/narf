@@ -15,6 +15,7 @@
 //! - [`rack`] — RFC 8985 RACK loss detection + Tail Loss Probe, wired into `core`.
 //! - [`recovery`] — the transmit timer, giving up, loss probes, undo.
 //! - [`options`] — TCP option parsing/emit (MSS, WS, TS, SACK).
+//! - [`flow_label`] — the flow labels of IPv6 segments.
 //! - [`ip_fields`] — what the socket says for the IP headers of its segments.
 //! - [`dst`] — what a connection takes from the metrics of its route.
 //! - [`mem`] — what the buffers of a connection may take.
@@ -57,6 +58,7 @@ pub mod delack;
 pub mod delivery;
 pub mod dst;
 mod fin_wait;
+pub mod flow_label;
 pub(crate) mod icmp_error;
 pub mod ip_fields;
 pub mod keepalive;
@@ -68,6 +70,7 @@ pub mod metrics_genl;
 pub mod mib;
 pub mod migrate;
 pub mod mtu_probe;
+mod neigh;
 pub mod options;
 mod peer_fin;
 pub mod pkt_options;
@@ -88,5 +91,6 @@ pub mod tstamp;
 mod tunables;
 pub mod tw;
 pub mod txhash;
+mod way;
 pub(crate) mod window;
 pub mod within_host;
