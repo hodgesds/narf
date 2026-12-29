@@ -32,6 +32,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_lib::sync::SharedRegistryLock;
 
 use crate::arp_cache;
+use crate::arp_rules;
 use crate::iface;
 use crate::pkt::{
     self, parse_arp, parse_ipv4, ARP_OP_REPLY, ARP_OP_REQUEST, ETHERTYPE_ARP, ETHERTYPE_IPV4,
@@ -818,7 +819,16 @@ fn handle_arp_input(
     {
         return;
     }
-    let local_request = arp.op == ARP_OP_REQUEST && iface::is_local_addr_in(net_ns_id, arp.tpa);
+    if arp.spa == arp.tpa && arp_rules::drops_gratuitous(&dev.name) {
+        return;
+    }
+    let is_request = arp.op == ARP_OP_REQUEST;
+    let for_us = is_request && iface::is_local_addr_in(net_ns_id, arp.tpa);
+    // What is not answered teaches nothing either.
+    if for_us && !arp_rules::answers(net_ns_id, &dev.name, arp.spa, arp.tpa) {
+        return;
+    }
+    let answered = for_us || (is_request && answers_as_proxy(net_ns_id, &dev.name, &arp));
     if arp.spa != [0; 4] {
         let confirmed = arp.op == ARP_OP_REPLY && ethernet_dst.unwrap_or(arp.tha) == dev.mac;
         let state = if confirmed {
@@ -826,13 +836,20 @@ fn handle_arp_input(
         } else {
             arp_cache::ArpState::Stale
         };
-        let mode = if local_request {
+        let of_a_host = || {
+            arp.spa[0] & 0xf0 != 0xe0
+                && !iface::is_local_addr_in(net_ns_id, arp.spa)
+                && !iface::is_broadcast_in(net_ns_id, arp.spa)
+        };
+        let announced = arp.spa == arp.tpa && (is_request || arp.tha == arp.sha) && of_a_host();
+        let new = || {
+            arp_rules::accepts_unasked(&dev.name, arp.spa)
+                && (announced || (!is_request && of_a_host()))
+                && arp_cache::entry_state(&dev.name, arp.spa).is_none()
+        };
+        let mode = if answered || new() {
             arp_cache::MappingUpdate::CreateOrReplace
-        } else if arp.spa == arp.tpa
-            && (arp.op == ARP_OP_REQUEST || arp.tha == arp.sha)
-            && !iface::is_local_addr_in(net_ns_id, arp.spa)
-            && !iface::is_broadcast_in(net_ns_id, arp.spa)
-        {
+        } else if announced {
             arp_cache::MappingUpdate::AnnounceExisting
         } else {
             arp_cache::MappingUpdate::RefreshExisting
@@ -844,12 +861,25 @@ fn handle_arp_input(
     // RFC 2131 probes (sender 0.0.0.0) also reach this reply path, without
     // creating a neighbour. With arp_ignore=0 the receiving interface can
     // answer for any local address, using its own MAC.
-    if !local_request {
+    if !answered {
         return;
     }
     let _ = arp_xmit(&dev, |frame| {
         pkt::build_arp_reply(frame, dev.mac, arp.tpa, &arp)
     });
+}
+
+/// Whether `dev` answers the request `arp` for an address that is not of this host. As for
+/// a packet that is forwarded, its sender has to be one that `rp_filter` lets in.
+fn answers_as_proxy(net_ns_id: u64, dev: &str, arp: &pkt::ArpPacket) -> bool {
+    if arp.spa == [0; 4] || !arp_rules::answers_for_another(net_ns_id, dev, arp.spa, arp.tpa) {
+        return false;
+    }
+    let mut header = [0u8; pkt::IPV4_HDR_LEN];
+    header[0] = 0x45;
+    header[12..16].copy_from_slice(&arp.spa);
+    header[16..20].copy_from_slice(&arp.tpa);
+    reverse_path_ok(net_ns_id, dev, &header, 0)
 }
 
 /// True iff this is a UDP datagram to the DHCP client port.

@@ -2565,8 +2565,16 @@ payload over `UDP_MAX_PAYLOAD` (65507) regardless of `SO_SNDBUF`, require
 `SO_BROADCAST` for exactly those broadcast destinations, drop an arriving
 datagram when the receive queue is full, and drop received datagrams whose
 length field is shorter than the header or longer than the segment.
-ARP input (`tcp_stack::handle_arp_on_in`) follows `arp_process` with the
-defaults arp_ignore=0 and arp_filter=0: a request for a multicast or
+ARP input (`tcp_stack::handle_arp_on_in`) follows `arp_process`; what
+`net.ipv4.conf.{all,<dev>}` says is in `arp_rules`. `arp_ignore` (the larger value:
+1 for addresses of the device only, 2 to senders in their subnet only, 3 not for those
+of the host's scope, 8 never) and `arp_filter` (only by the device that leads back to
+the sender) leave a request without an answer and without a neighbour. `arp_accept`
+makes neighbours of announcements and unsolicited replies (2: in a subnet of the
+device), `drop_gratuitous_arp` drops the announcements. A device that forwards answers
+with `proxy_arp` for what another device leads to, unless `medium_id` says that both are
+on one medium, and with `proxy_arp_pvlan` for what is on its own link; the answer goes
+out at once. With the defaults, a request for a multicast or
 (without `route_localnet`) loopback target is dropped; a request for any
 address local to the namespace is answered from the device it arrived on, with that device's MAC
 (so two NICs on one subnet each answer for both addresses, as Linux does);
