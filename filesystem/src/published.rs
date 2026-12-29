@@ -115,6 +115,13 @@ impl<F> Drop for Published<F> {
     }
 }
 
+/// `store` of an attribute behind [`store`].
+pub(crate) type Store = Arc<dyn Fn(&[u8]) -> Result<(), FsError> + Send + Sync>;
+/// `read` at an offset behind [`read`].
+pub(crate) type Read<O, R> = Arc<dyn Fn(O, &mut [u8]) -> R + Send + Sync>;
+/// `write` at an offset behind [`write`].
+pub(crate) type Write<R> = Arc<dyn Fn(u64, &[u8]) -> R + Send + Sync>;
+
 /// `show` of a text attribute, as a file keeps it.
 pub(crate) fn show<F>(show: F) -> Arc<dyn Fn() -> Result<String, FsError> + Send + Sync>
 where
@@ -125,7 +132,7 @@ where
 }
 
 /// `store` of an attribute, as a file keeps it.
-pub(crate) fn store<F>(store: F) -> Arc<dyn Fn(&[u8]) -> Result<(), FsError> + Send + Sync>
+pub(crate) fn store<F>(store: F) -> Store
 where
     F: Fn(&[u8]) -> Result<(), FsError> + Send + Sync + 'static,
 {
@@ -134,7 +141,7 @@ where
 }
 
 /// `read` of a binary attribute, as a file keeps it.
-pub(crate) fn read<F, O, R>(read: F) -> Arc<dyn Fn(O, &mut [u8]) -> R + Send + Sync>
+pub(crate) fn read<F, O, R>(read: F) -> Read<O, R>
 where
     F: Fn(O, &mut [u8]) -> R + Send + Sync + 'static,
     O: 'static,
@@ -145,7 +152,7 @@ where
 }
 
 /// `write` of a binary attribute, as a file keeps it.
-pub(crate) fn write<F, R>(write: F) -> Arc<dyn Fn(u64, &[u8]) -> R + Send + Sync>
+pub(crate) fn write<F, R>(write: F) -> Write<R>
 where
     F: Fn(u64, &[u8]) -> R + Send + Sync + 'static,
     R: 'static,
