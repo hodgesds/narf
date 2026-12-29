@@ -23,7 +23,9 @@ use super::{
 };
 use crate::bond_store::{Bond, KeyRole};
 use crate::classic_security::{LinkKey, LK_UNAUTH_COMBINATION_P256};
+use crate::event::EventCode;
 use crate::gap::DISCONNECT_REASON_AUTH_FAILURE;
+use crate::hci::Event;
 use crate::l2cap::CID_BREDR_SMP;
 use crate::opcode as op;
 use crate::smp::{
@@ -452,3 +454,54 @@ kernel_test_in!(
     "bluetooth/pump",
     smoke_pump_bredr_link_gives_a_long_term_key
 );
+
+/// The two sides of a BR/EDR link may switch roles. The one that is the
+/// central by then starts the pairing for the keys of LE.
+fn smoke_pump_bredr_role_switch_is_followed() -> TestResult {
+    run_fixture(|| {
+        let fake = Arc::new(ScriptedTransport::new());
+        classic_link(&fake)?;
+        let is_central = || {
+            with_core(0, |core| {
+                core.connections
+                    .iter()
+                    .any(|c| c.handle == SEC_HANDLE && c.cross.central)
+            })
+        };
+        let changes = |status: u8, peer: &[u8], role: u8| {
+            let mut params = alloc::vec![status];
+            params.extend_from_slice(peer);
+            params.push(role);
+            fake.enqueue_event(Event {
+                code: EventCode::RoleChange as u8,
+                params,
+            });
+            let _ = pump_once(0);
+        };
+        if is_central() != Some(false) {
+            return Err("the side that was called is the central");
+        }
+        changes(0x0C, &SEC_PEER, 0x00);
+        changes(0x00, &[0x77; 6], 0x00);
+        if is_central() != Some(false) {
+            return Err("a switch that was refused, or of another link, counted");
+        }
+        changes(0x00, &SEC_PEER, 0x00);
+        if is_central() != Some(true) {
+            return Err("the switch to the central was not followed");
+        }
+        // Role Discovery: success, handle, peripheral.
+        let [low, high] = SEC_HANDLE.to_le_bytes();
+        let [op_low, op_high] = op::HCI_ROLE_DISCOVERY.to_le_bytes();
+        fake.enqueue_event(Event {
+            code: EventCode::CommandComplete as u8,
+            params: alloc::vec![1, op_low, op_high, 0x00, low, high, 0x01],
+        });
+        let _ = pump_once(0);
+        if is_central() != Some(false) {
+            return Err("the role that the controller has named was not taken");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_bredr_role_switch_is_followed);

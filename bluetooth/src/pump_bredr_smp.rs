@@ -10,7 +10,7 @@
 use narf_filesystem::bluetooth::{BT_SECURITY_FIPS, BT_SECURITY_MEDIUM};
 
 use super::paired_keys::Paired;
-use super::{smp_fail_reason, NarfSmpCrypto, PumpCore};
+use super::{smp_fail_reason, Connection, NarfSmpCrypto, PumpCore};
 use crate::bond_store::FULL_KEY_SIZE;
 use crate::classic_security::{LinkKey, ERR_AUTH_FAILURE, LK_AUTH_COMBINATION_P256};
 use crate::gap::DISCONNECT_REASON_AUTH_FAILURE;
@@ -28,7 +28,8 @@ pub(super) const FIXED_CHANNEL_SMP: u64 = 1 << CID_BREDR_SMP;
 #[derive(Debug, Default)]
 pub(super) struct CrossTransport {
     pub session: Option<CrossPairing>,
-    /// This side made the link, and so is its central.
+    /// This side is the central of the link: it has made it, or the two have
+    /// switched roles since.
     pub central: bool,
     /// The link has a new key (Linux `HCI_CONN_NEW_LINK_KEY`).
     pub new_link_key: bool,
@@ -82,6 +83,15 @@ impl PumpCore {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// This side has `role` from here on, 0x00 for the central, on the BR/EDR
+    /// link that `is_it` picks (Linux `hci_role_change_evt`,
+    /// `hci_cc_role_discovery`).
+    pub(super) fn on_role(&mut self, is_it: impl Fn(&Connection) -> bool, role: u8) {
+        if let Some(conn) = self.connections.iter_mut().find(|c| is_it(c)) {
+            conn.cross.central = role == 0x00;
         }
     }
 

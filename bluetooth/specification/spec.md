@@ -1016,6 +1016,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   central exchange features and identities on the channel 0x0007
   (`smp_bredr.rs`, `pump_bredr_smp.rs`, Linux `bredr_pairing`), where both
   derive the LE long term key from the link key;
+  the central is the side that made the link until the two switch roles
+  (Role Change, Linux `hci_role_change_evt`);
   `KeyOffer` says what a side offers and asks for). After authentication every
   session, bonding or not, parks at AuthComplete until the link is
   encrypted — distribution PDUs are only legal on an encrypted

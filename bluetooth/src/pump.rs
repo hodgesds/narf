@@ -5856,6 +5856,12 @@ impl PumpCore {
                     self.link_ended(dc.handle, dc.reason);
                 }
             }
+            code if code == EventCode::RoleChange as u8 => {
+                // §7.7.18: Status(1) BD_ADDR(6) New_Role(1).
+                if let [0, bd_addr @ .., role] = &event.params[..] {
+                    self.on_role(|c| !c.le && c.peer_addr[1..] == *bd_addr, *role);
+                }
+            }
             code if code == EventCode::RemoteNameRequestComplete as u8 => {
                 // §7.7.7: completes the one outstanding Remote Name
                 // Request. A Complete for any other address is
@@ -5896,6 +5902,13 @@ impl PumpCore {
                         }
                         if cc.opcode == op::HCI_LE_SET_RANDOM_ADDRESS && status != 0 {
                             identity::set_programmed(self.index as u16, None);
+                        }
+                        if cc.opcode == op::HCI_ROLE_DISCOVERY {
+                            // §7.2.7: Status(1) Handle(2) Role(1).
+                            if let [0, low, high, role] = cc.return_params[..] {
+                                let handle = u16::from_le_bytes([low, high]);
+                                self.on_role(|c| !c.le && c.handle == handle, role);
+                            }
                         }
                         self.on_key_size_read(cc.opcode, status, cc.return_params);
                         self.on_features_refused(cc.opcode, status);
