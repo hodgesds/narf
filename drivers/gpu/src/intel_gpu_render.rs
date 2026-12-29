@@ -17,6 +17,7 @@ use narf_filesystem::{FsError, IoctlContext};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::intel_gpu::Generation;
+use crate::intel_gpu_gem::pages::{PageKind, SystemPages};
 use crate::intel_gpu_gem::GemState;
 use crate::intel_gpu_gt::GtPlatform;
 use crate::intel_gpu_hwconfig::HardwareConfig;
@@ -1069,6 +1070,9 @@ impl RenderFile {
         if cmd == abi::GEM_WAIT {
             return Some(self.wait_ioctl(arg, user).await.map(|()| 0));
         }
+        if matches!(cmd, abi::GEM_CREATE | abi::GEM_CREATE_EXT) {
+            return Some(self.create_ioctl(info, cmd, arg, user).await.map(|()| 0));
+        }
         if matches!(cmd, abi::GEM_PREAD | abi::GEM_PWRITE) {
             return Some(self.copy_ioctl(info, cmd, arg, user).await.map(|()| 0));
         }
@@ -1144,20 +1148,28 @@ impl RenderFile {
     }
 
     /// `i915_gem_create_ioctl` and `i915_gem_create_ext_ioctl`. The pages come
-    /// with the first use.
-    fn create_ioctl(
+    /// first, with no lock held, and may have to wait for reclaim.
+    async fn create_ioctl(
         &self,
         info: &DeviceInfo,
         cmd: u32,
         arg: u64,
         user: &dyn IoctlContext,
     ) -> Result<(), FsError> {
-        let CreateRequest {
-            mut wire,
-            size,
-            pat,
-        } = CreateRequest::read(info, cmd, arg, user)?;
-        self.gem.create_unpopulated(size, pat, |handle, size| {
+        let request = CreateRequest::read(info, cmd, arg, user)?;
+        let pages = SystemPages::gather(request.size, PageKind::Charged).await?;
+        self.create_object(request, pages, arg, user)
+    }
+
+    fn create_object(
+        &self,
+        request: CreateRequest,
+        pages: SystemPages,
+        arg: u64,
+        user: &dyn IoctlContext,
+    ) -> Result<(), FsError> {
+        let CreateRequest { mut wire, pat, .. } = request;
+        self.gem.create_from(pages, None, pat, |handle, size| {
             put64(&mut wire, 0, size);
             put32(&mut wire, 8, handle);
             user.write(arg, &wire)
@@ -1222,7 +1234,6 @@ impl RenderFile {
                 .await
                 .map_err(|_| crate::intel_gpu_user::io_error())?;
         }
-        let mut reclaim = crate::intel_gpu_gem::pages::Reclaim::default();
         loop {
             let status = backend
                 .status()
@@ -1240,16 +1251,8 @@ impl RenderFile {
                 if !entry.asynchronous {
                     entry.object.wait_idle(entry.writable, None).await?;
                 }
-                entry.object.populate().await?;
             }
-            let batch = match request.prepare_user(status.platform) {
-                // Tables are allocated with GFP_KERNEL.
-                Err(FsError::OutOfMemory) => {
-                    reclaim.wait().await?;
-                    continue;
-                }
-                batch => batch?,
-            };
+            let batch = request.prepare_user(status.platform)?;
             queued.stage();
             let result = if output {
                 let address = arg.checked_add(56).ok_or(FsError::BadAddress)?;
@@ -1279,7 +1282,6 @@ impl RenderFile {
                     narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant())
                         .await;
                 }
-                Err(OutputError::Io(FsError::OutOfMemory)) => reclaim.wait().await?,
                 Err(OutputError::Io(error)) => return Err(error),
                 Err(OutputError::Install(narf_filesystem::InstallFdError::NoDescriptor)) => {
                     return Ok((-24i64) as u64);
@@ -1306,14 +1308,7 @@ impl RenderFile {
         if !object.idle(write) && user.restart_after(1_000_000) {
             return Err(FsError::WouldBlock);
         }
-        object.wait_idle(write, None).await?;
-        // i915_gem_set_domain_ioctl pins the pages, except for the domain that a
-        // new object and a purged one are in anyway: the CPU's.
-        if cmd == abi::GEM_SET_DOMAIN && u32_at(&request, 4) & 0xc0 != 0 {
-            object.populate().await?;
-            object.range(0, 1)?;
-        }
-        Ok(())
+        object.wait_idle(write, None).await
     }
 
     async fn wait_ioctl(&self, arg: u64, user: &dyn IoctlContext) -> Result<(), FsError> {
@@ -1379,7 +1374,6 @@ impl RenderFile {
         if write && object.is_read_only() {
             return Err(FsError::PermissionDenied);
         }
-        object.populate().await?;
         let mut done = 0;
         while done < size {
             let count = (size - done).min(16 * 1024);
@@ -1576,7 +1570,11 @@ impl RenderFile {
                 let value = getparam(info, u32_at(&request, 0))?;
                 user.write(u64_at(&request, 8), &value.to_le_bytes())
             }
-            abi::GEM_CREATE | abi::GEM_CREATE_EXT => self.create_ioctl(info, cmd, arg, user),
+            abi::GEM_CREATE | abi::GEM_CREATE_EXT => {
+                let request = CreateRequest::read(info, cmd, arg, user)?;
+                let pages = SystemPages::take(request.size, PageKind::Charged)?;
+                self.create_object(request, pages, arg, user)
+            }
             abi::GEM_USERPTR => {
                 let mut request = read(user, arg, 24)?;
                 let user_ptr = u64_at(&request, 0);
@@ -3170,93 +3168,6 @@ pub(crate) mod tests {
         smoke_intel_gem_namespace_mapping_and_close
     );
 
-    /// i915_gem_object_create_shmem takes no pages; the first use of an object
-    /// does. A size that the machine cannot back is refused then, not before, and
-    /// an object that was never used has nothing that DONTNEED could keep.
-    fn smoke_i915_object_gets_its_pages_with_the_first_use() -> TestResult {
-        check(|| {
-            let file = RenderFile::new();
-            let user = User::new();
-            let create = |size| {
-                let mut request = [0; 16];
-                put64(&mut request, 0, size);
-                user.store(64, &request);
-                invoke(&file, &user, abi::GEM_CREATE)?;
-                file.gem.object(u32_at(&user.load(64, 16), 8))
-            };
-            let new = || create(8192).map_err(|_| "create");
-            let pages = |object: &crate::intel_gpu_gem::GemObject| object.pages().count();
-
-            let object = new()?;
-            if pages(&object) != 0 {
-                return Err("a new object has pages");
-            }
-            object.write(4096, &[5; 4]).map_err(|_| "first write")?;
-            let mut data = [1; 8192];
-            object.read(0, &mut data).map_err(|_| "read")?;
-            if pages(&object) != 2 || data[..4096] != [0; 4096] || data[4096..4100] != [5; 4] {
-                return Err("the first write did not get cleared pages");
-            }
-
-            let object = new()?;
-            let offset = object.mmap_start();
-            let wait = file.gem.prepare_mmap(offset).ok_or("nothing to wait for")?;
-            narf_scheduler::block_on_spin(wait).map_err(|_| "pages for a mapping")?;
-            if pages(&object) != 2 || file.gem.prepare_mmap(offset).is_some() {
-                return Err("a mapping did not get its pages once");
-            }
-
-            // The CPU domain is the one that a new object is in.
-            for (domain, expected) in [(1, 0), (0x80, 2)] {
-                let object = new()?;
-                let handle = u32_at(&user.load(64, 16), 8);
-                let mut request = [0; 12];
-                put32(&mut request, 0, handle);
-                put32(&mut request, 4, domain);
-                user.store(64, &request);
-                narf_scheduler::block_on_spin(file.domain_ioctl(abi::GEM_SET_DOMAIN, 64, &user))
-                    .map_err(|_| "set domain")?;
-                if pages(&object) != expected {
-                    return Err("pages after SET_DOMAIN");
-                }
-            }
-
-            let object = new()?;
-            let handle = u32_at(&user.load(64, 16), 8);
-            let mut request = [0; 12];
-            put32(&mut request, 0, handle);
-            put32(&mut request, 4, 1);
-            user.store(64, &request);
-            invoke(&file, &user, abi::GEM_MADVISE).map_err(|_| "madvise")?;
-            if u32_at(&user.load(64, 12), 8) != 0
-                || object.read(0, &mut data) != Err(FsError::BadAddress)
-                || pages(&object) != 0
-            {
-                return Err("an unused object survived DONTNEED");
-            }
-
-            let machine = narf_memory::frame::stats().total as u64 * 4096;
-            let object = create(machine + 4096).map_err(|_| "create past the memory")?;
-            if object.read(0, &mut data) != Err(FsError::OutOfMemory) {
-                return Err("used an object of more than the memory");
-            }
-            if create(1 << 63).err() != Some(FsError::ArgumentListTooLong) {
-                return Err("a size past MAX_LFS_FILESIZE");
-            }
-            // Larger than all mmap offsets together: made, but not mapped.
-            let _huge = create(1 << 62).map_err(|_| "create past the offsets")?;
-            let handle = u32_at(&user.load(64, 16), 8);
-            if file.gem.mmap_offset(handle) != Err(FsError::NoSpace) {
-                return Err("an offset for an object of 4 EiB");
-            }
-            Ok(())
-        })
-    }
-    kernel_test_in!(
-        "drivers/gpu/intel_gpu_render",
-        smoke_i915_object_gets_its_pages_with_the_first_use
-    );
-
     fn smoke_intel_create_copy_failure_and_limits() -> TestResult {
         check(|| {
             let file = RenderFile::new();
@@ -3275,7 +3186,7 @@ pub(crate) mod tests {
             }
             // i915_gem_setup: a size that rounds to zero (zero, or one whose
             // page round-up overflows) is EINVAL. There is no per-open byte
-            // limit.
+            // limit; any other size fails only on allocation (ENOMEM).
             for size in [0, u64::MAX] {
                 put64(&mut request, 0, size);
                 user.store(64, &request);

@@ -6,7 +6,7 @@
 //! giving back those of objects that programs marked DONTNEED.
 //!
 //! Memory is all that limits them, as in Linux v7.4. i915 takes the pages of an
-//! object with its first use ([`GemObject::populate`]) and from shmem (`i915_gem_shmem.c::shmem_sg_alloc_table`): one that finds
+//! object from shmem (`i915_gem_shmem.c::shmem_sg_alloc_table`): one that finds
 //! none first shrinks other objects, then waits for reclaim, and is ENOMEM when
 //! that gains nothing; no process is killed for it. The pages are charged to the
 //! caller's memory cgroup as shmem. Xe takes them through TTM
@@ -287,10 +287,8 @@ pub(super) fn count(before: &AtomicUsize, now: usize) {
 /// long object can take several calls; it has lost its contents with the first.
 /// Allocates nothing. Call it with no lock held.
 // LINUX-GAP: i915_gem_shrink also unbinds idle objects that are still needed,
-// whose pages then go to swap. A swap slot here belongs to page-table entries of
-// an address space (`narf_memory::swap`): nothing else can own one, and a `swapoff`
-// would not find it, so tmpfs has no swap either. This is Linux without swap
-// (`can_release_pages`).
+// whose pages then go to swap. The pages of an object here have no swap entry, so
+// this is Linux without swap (`can_release_pages`).
 pub(super) fn shrink(target: usize) -> usize {
     let mut freed = 0;
     let mut at = 0;
