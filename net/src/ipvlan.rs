@@ -38,7 +38,7 @@ use crate::macvlan::filter::{OwnMode, RxMode};
 use crate::macvlan::{attr, put, transfer_features, transfer_operstate, validate_mtu};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::{self, LinkNets, LinkReq, NetNsRef, RtnlLinkOps};
-use crate::netlink_route::{rtmsg_ifinfo_change, IFF_NOARP};
+use crate::netlink_route::IFF_NOARP;
 use crate::rtnl::{rtnl_is_held, rtnl_lock, rtnl_trylock};
 use crate::rx_mode;
 
@@ -270,11 +270,8 @@ fn ipvlan_set_port_mode(port: &Port, mode: u16) {
     }
     for name in port.names() {
         let noarp = LinkFlags::one(IFF_NOARP, mode != IPVLAN_MODE_L2);
-        let changed = crate::stack::kernel_admin(&name)
-            .and_then(|admin| iface::flags::change(&admin, noarp).ok())
-            .unwrap_or(0);
-        if let Some(net_ns_id) = iface::net_ns_of(&name).filter(|_| changed != 0) {
-            rtmsg_ifinfo_change(net_ns_id, &name, changed);
+        if let Some(admin) = crate::stack::kernel_admin(&name) {
+            let _ = iface::flags::change(&admin, noarp);
         }
     }
 }

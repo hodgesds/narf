@@ -5911,7 +5911,7 @@ impl FileOps for SocketFile {
                     let net_ns_id = self.net_ns_id();
                     let own_lo =
                         net_ns_id != 0 && iface.ifindex == narf_net::iface::LOOPBACK_IFINDEX;
-                    let changed = if own_lo {
+                    if own_lo {
                         narf_net::iface::flags::change_loopback(net_ns_id, asked)
                             .map_err(narf_net::AdminError::DeviceError)
                     } else {
@@ -5921,10 +5921,6 @@ impl FileOps for SocketFile {
                         narf_net::iface::flags::change(&admin, asked)
                     }
                     .map_err(map_admin_ioctl_error)?;
-                    if changed != 0 {
-                        // `__dev_notify_flags`.
-                        narf_net::netlink_route::rtmsg_ifinfo_change(net_ns_id, &name, changed);
-                    }
                     return Ok(0);
                 }
                 SIOCSIFMTU | SIOCSIFHWADDR

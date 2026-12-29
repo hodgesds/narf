@@ -1979,13 +1979,16 @@ fn forget_queues(dev: DevUid) {
 }
 
 /// `unregister_netdevice_many_notify`: an up device is closed first
-/// (`dev_close_many`: NETDEV_GOING_DOWN, NETDEV_DOWN), then
+/// (`dev_close_many`: NETDEV_GOING_DOWN, the link message of `link`, NETDEV_DOWN), then
 /// NETDEV_UNREGISTER.
 #[inline(never)]
-fn notify_unregister(dev: &NetIfaceSnapshot) {
+fn notify_unregister(dev: &NetIfaceSnapshot, link: Option<&crate::netlink_route::GoneLink>) {
     use crate::netdev_notifier as nn;
     if dev.link_up {
         nn::call_netdevice_notifiers(nn::NETDEV_GOING_DOWN, dev);
+        if let Some(link) = link {
+            link.tell_closed();
+        }
         nn::call_netdevice_notifiers(nn::NETDEV_DOWN, dev);
     }
     nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, dev);
@@ -2017,10 +2020,7 @@ pub fn unregister(name: &str) -> bool {
     crate::arp_cache::remove_interface(name);
     crate::tcp_stack::neigh_del_timers_on(name);
     net_sysfs_notify(NetSysfsEvent::Removed(name));
-    if let Some(link) = &link {
-        link.tell_closed();
-    }
-    notify_unregister(&old);
+    notify_unregister(&old, link.as_ref());
     if let Some(link) = &link {
         link.tell_gone();
     }
@@ -3054,6 +3054,20 @@ pub enum LoopbackChange {
 /// `ENOBUFS` when the memory cgroup of the task has no room for an address;
 /// `Ok(false)` when nothing changed, e.g. an address already present.
 pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Result<bool, i32> {
+    let changed = change_loopback_entry(net_ns_id, change)?;
+    if let LoopbackChange::Link(up) = change {
+        if changed {
+            use crate::netlink_route::{rtmsg_ifinfo_change, IFF_RUNNING, IFF_UP};
+            rtmsg_ifinfo_change(net_ns_id, "lo", IFF_UP | IFF_RUNNING);
+        }
+        loopback_link_event(net_ns_id, up, changed);
+    }
+    Ok(changed)
+}
+
+/// [`change_namespace_loopback`], but for what follows when `lo` is up or down: the link
+/// message and [`loopback_link_event`].
+fn change_loopback_entry(net_ns_id: u64, change: LoopbackChange) -> Result<bool, i32> {
     let memory = match change {
         LoopbackChange::AddIpv4(..) | LoopbackChange::SetPrimaryIpv4(..) => {
             crate::ifaddr::addr_memory()?
@@ -3118,19 +3132,20 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Resu
         walk::changed(net_ns_id, walk::Counted::Ipv4);
         walk::changed(net_ns_id, walk::Counted::Ipv6);
     }
-    match change {
-        LoopbackChange::Link(false) => {
-            crate::ipv6::addrs::device_down(net_ns_id, "lo");
-            if changed {
-                crate::route::device_down(net_ns_id, "lo");
-            }
-        }
-        LoopbackChange::Link(true) if changed => {
-            crate::ipv6::addrs::device_up(net_ns_id, "lo");
-        }
-        _ => {}
-    }
     Ok(changed)
+}
+
+/// NETDEV_UP or NETDEV_DOWN of a namespace's own `lo`, which was not so before if
+/// `changed`.
+fn loopback_link_event(net_ns_id: u64, up: bool, changed: bool) {
+    if !up {
+        crate::ipv6::addrs::device_down(net_ns_id, "lo");
+        if changed {
+            crate::route::device_down(net_ns_id, "lo");
+        }
+    } else if changed {
+        crate::ipv6::addrs::device_up(net_ns_id, "lo");
+    }
 }
 
 impl NamespaceLoopbackEntry {
@@ -5095,20 +5110,16 @@ pub fn set_link_state(name: &str, up: bool) -> bool {
 /// [`set_link_state`] with Linux's result: `-ENODEV` (19) for an unknown
 /// device, else a `NETDEV_PRE_UP` veto or the fallible `ndo_open`'s errno
 /// (the device stays down). `netif_open` and `netif_close`: listeners hear of a
-/// device that was not so already.
+/// device that was not so already, and after them the notifiers.
 pub fn try_set_link_state(name: &str, up: bool) -> Result<(), i32> {
-    let was = with_features(name, |entry| entry.link_up)?;
     if up {
         admin::dev_pre_open(name)?;
     }
-    if !admin::apply_name(name, admin::Change::Link(up)) {
-        return Err(19);
+    if admin::apply_name(name, admin::Change::Link(up)) {
+        Ok(())
+    } else {
+        Err(19)
     }
-    if let Some(net_ns_id) = net_ns_of(name).filter(|_| was != up) {
-        use crate::netlink_route::{rtmsg_ifinfo_change, IFF_RUNNING, IFF_UP};
-        rtmsg_ifinfo_change(net_ns_id, name, IFF_UP | IFF_RUNNING);
-    }
-    Ok(())
 }
 
 /// Publish a driver's latest physical-link sample. Administrative IFF_UP is

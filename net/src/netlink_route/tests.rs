@@ -2161,8 +2161,10 @@ fn link_notifications_carry_the_device_ifinfo() -> narf_kernel_test::TestResult 
         push_rtattr(&mut info, link_ops::IFLA_INFO_KIND, b"vlan\0");
         push_rtattr(&mut info, link_ops::IFLA_INFO_DATA, &data);
         push_rtattr(&mut body, IFLA_LINKINFO, &info);
-        let (_, notes) = ask(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &body);
-        let [(group, note)] = notes.as_slice() else {
+        let (_, notes) = super::link_event_tests::heard_all(|| {
+            ask(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, &body)
+        });
+        let [note] = notes.as_slice() else {
             return Err("create: not one notification");
         };
         let name = find_rtattr(note, 16, IFLA_IFNAME)
@@ -2172,8 +2174,7 @@ fn link_notifications_carry_the_device_ifinfo() -> narf_kernel_test::TestResult 
             .ok_or("create: no IFLA_IFNAME")?;
         created = Some(name.clone());
         let ifindex = crate::iface::ifindex_of(&name).ok_or("create: device")?;
-        if *group != 1
-            || parse_hdr(note).map(|h| h.msg_type) != Some(RTM_NEWLINK)
+        if parse_hdr(note).map(|h| h.msg_type) != Some(RTM_NEWLINK)
             || !name.starts_with("vlan")
             || index_of(note) != ifindex
         {

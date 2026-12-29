@@ -531,10 +531,12 @@ There is one message for each change, whoever makes it: `call_netdevice_notifier
 calls `rtnetlink_event` for every event (`rtnetlink_dev_notifier`), `register` and
 `unregister` tell that a device came (`ifi_change` ~0), closed and went,
 `try_set_link_state` tells of `IFF_UP` and `IFF_RUNNING` (`netif_open`,
-`netif_close_many`), and `iface::netdev_state_change` of what has no event. While
+`netif_close_many`), `flags::change` of all the flags at once (`__dev_notify_flags`), and `iface::netdev_state_change` of what has no event. While
 `iface::flags::Setup` is held, which takes the RTNL, the devices that register are
 quiet (`rtnl_link_initializing`): the first message about one is the `rtmsg_ifinfo`
-of whoever makes it. A driver's device registers with the flags and features of any
+of whoever makes it. A device that is up or down now is told of before NETDEV_UP or
+NETDEV_DOWN is raised (`admin::LinkNotice`), so before what the notifiers make of it: the
+addresses, and the devices on top. A driver's device registers with the flags and features of any
 Ethernet device, so its features are a message of their own.
 
 
@@ -1536,7 +1538,7 @@ RTM_SETLINK, RTM_NEWLINK and `SIOCSIFFLAGS` (`change_loopback` for the `lo` of a
 namespace): the noted flags, then `IFF_UP`, then one reference each on the
 receive mode. `ifi_change` names the flags a request is about, and 0 is all of
 them unless `ifi_flags` is 0 as well. It returns the flags that changed, which the
-RTM_NEWLINK has in `ifi_change`; replies have 0 there, and a message about a
+RTM_NEWLINK that it sends has in `ifi_change`; replies have 0 there, and a message about a
 device that comes or goes has ~0. If the device does not open, its errno is the
 answer, the noted flags stay and nobody is told. A device with `IFF_NOARP`
 (`flags::is_noarp`) asks for no neighbours and detects no duplicate addresses: each

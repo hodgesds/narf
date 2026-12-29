@@ -37,6 +37,16 @@ fn hear(net_ns_id: u64, group_mask: u32, message: &[u8]) {
 /// Run `f`, and what the listeners of `RTNLGRP_LINK` hear of the device `name`
 /// meanwhile.
 pub(crate) fn heard<R>(name: &str, f: impl FnOnce() -> R) -> (R, Vec<Vec<u8>>) {
+    let (result, mut messages) = heard_all(f);
+    messages.retain(|message| {
+        let shown = find_attr(message, 16, IFLA_IFNAME).unwrap_or_default();
+        shown.strip_suffix(&[0]) == Some(name.as_bytes())
+    });
+    (result, messages)
+}
+
+/// [`heard`] of all devices.
+pub(crate) fn heard_all<R>(f: impl FnOnce() -> R) -> (R, Vec<Vec<u8>>) {
     HEARD.lock().clear();
     let prior = install_event_sink(hear);
     let result = f();
@@ -46,11 +56,7 @@ pub(crate) fn heard<R>(name: &str, f: impl FnOnce() -> R) -> (R, Vec<Vec<u8>>) {
         }
         None => clear_event_sink(),
     }
-    let mut messages = core::mem::take(&mut *HEARD.lock());
-    messages.retain(|message| {
-        let shown = find_attr(message, 16, IFLA_IFNAME).unwrap_or_default();
-        shown.strip_suffix(&[0]) == Some(name.as_bytes())
-    });
+    let messages = core::mem::take(&mut *HEARD.lock());
     (result, messages)
 }
 
@@ -168,6 +174,91 @@ fn smoke_link_events_one_for_each_change() -> TestResult {
 }
 kernel_test_in!("net/netlink_route", smoke_link_events_one_for_each_change);
 
+/// `__dev_notify_flags`, `netif_open`, `netif_close_many` and `rtnl_configure_link`: who
+/// listens to `RTNLGRP_LINK` hears that a device is up or down before the notifiers do,
+/// and so before what they make of it, as the devices on top. NETDEV_GOING_DOWN is
+/// before the message.
+fn smoke_link_events_come_before_the_notifiers() -> TestResult {
+    use crate::netdev_notifier as nn;
+    /// How many messages there were at each event of the device.
+    static AT: IrqSafeSpinLock<Vec<(u32, usize)>> = IrqSafeSpinLock::new(Vec::new());
+    fn note(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
+        let is_it = matches!(
+            event,
+            nn::NETDEV_UP | nn::NETDEV_GOING_DOWN | nn::NETDEV_DOWN
+        );
+        if is_it && info.dev.name == DEV {
+            let messages = HEARD.lock().len();
+            AT.lock().push((event, messages));
+        }
+        nn::NOTIFY_DONE
+    }
+    static NOTE: nn::NotifierBlock = nn::NotifierBlock {
+        notifier_call: note,
+        priority: 0,
+    };
+    let at = |f: &mut dyn FnMut()| {
+        AT.lock().clear();
+        let ((), _) = heard(DEV, f);
+        core::mem::take(&mut *AT.lock())
+    };
+    let up = [(nn::NETDEV_UP, 1)];
+    let down = [(nn::NETDEV_GOING_DOWN, 0), (nn::NETDEV_DOWN, 1)];
+    iface::register(DEV, MAC, discard);
+    let mut outcome = Ok(());
+    if nn::register_netdevice_notifier(&NOTE).is_err() {
+        outcome = Err("no notifier");
+    }
+    let index = iface::ifindex_of(DEV).unwrap_or(0);
+    if at(&mut || send(RTM_SETLINK, 0, index, true, &[])) != up
+        || at(&mut || send(RTM_SETLINK, 0, index, false, &[])) != down
+    {
+        outcome = Err("the flags of a request: the notifiers are not after the message");
+    }
+    let mut open = || {
+        iface::set_link_state(DEV, true);
+    };
+    let mut close = || {
+        iface::set_link_state(DEV, false);
+    };
+    if at(&mut open) != up || at(&mut close) != down {
+        outcome = Err("dev_open and dev_close: the notifiers are not after the message");
+    }
+    open();
+    let mut end = || {
+        iface::unregister(DEV);
+    };
+    if at(&mut end) != down {
+        outcome = Err("the end of a device: the notifiers are not after the message");
+    }
+    let mut info = Vec::new();
+    push_rtattr(&mut info, link_ops::IFLA_INFO_KIND, b"dummy\0");
+    let attrs = [
+        (IFLA_IFNAME, &b"lnevent0\0"[..]),
+        (link_ops::IFLA_LINKINFO, &info[..]),
+    ];
+    let mut create = || send(RTM_NEWLINK, NLM_F_CREATE | NLM_F_EXCL, 0, true, &attrs);
+    if at(&mut create) != up {
+        outcome = Err("a new device: the notifiers are not after the message");
+    }
+    let _ = nn::unregister_netdevice_notifier(&NOTE);
+    send(
+        RTM_DELLINK,
+        0,
+        iface::ifindex_of(DEV).unwrap_or(0),
+        false,
+        &[],
+    );
+    match outcome {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "net/netlink_route",
+    smoke_link_events_come_before_the_notifiers
+);
+
 /// `rtnl_link_initializing`: nothing is told of a device that a request makes before
 /// it is as the request wants it. `NETDEV_FEAT_CHANGE` says so in `IFLA_EVENT`.
 fn smoke_link_events_of_a_new_link() -> TestResult {
@@ -181,9 +272,8 @@ fn smoke_link_events_of_a_new_link() -> TestResult {
         (link_ops::IFLA_LINKINFO, &info[..]),
     ];
     let result = (|| {
-        // The request's own notification is what the caller sends.
-        if !told(|| send(RTM_NEWLINK, CREATE, 0, true, &attrs)).is_empty() {
-            return Err("a device is told of before it is set up");
+        if told(|| send(RTM_NEWLINK, CREATE, 0, true, &attrs)) != [(RTM_NEWLINK, true, ALL)] {
+            return Err("a new device is not told of once, as it is when it is set up");
         }
         if iface::lookup(DEV).is_none_or(|dev| dev.mtu != 1280 || !dev.link_up) {
             return Err("the device is not as the request wants it");

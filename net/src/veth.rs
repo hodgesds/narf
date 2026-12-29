@@ -31,7 +31,6 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface::{self, flags::LinkFlags};
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
-use crate::netlink_route::{rtmsg_ifinfo, RTM_NEWLINK};
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
@@ -239,8 +238,6 @@ fn veth_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         let _ = veth_dellink(&name_a);
         return Err(e);
     }
-    // The request's own notification is about the device.
-    rtmsg_ifinfo(peer_ns, &name_b, RTM_NEWLINK);
     Ok(name_a)
 }
 

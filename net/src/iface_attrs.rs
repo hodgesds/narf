@@ -186,20 +186,16 @@ fn set_mtu_of(dev: &Place, mtu: u32) -> Result<(), i32> {
     admin.set_mtu(mtu).map_err(admin_errno)
 }
 
-/// `dev_change_flags`: these flags and no others, with the message of
-/// `__dev_notify_flags`.
+/// `dev_change_flags`: these flags and no others.
 fn set_flags(dev: &Place, new: u32) -> Result<(), i32> {
     let asked = LinkFlags::exactly(new);
     let changed = if dev.is_own_loopback() {
-        flags::change_loopback(dev.net_ns_id, asked)?
+        flags::change_loopback(dev.net_ns_id, asked)
     } else {
         let admin = crate::stack::kernel_admin(&dev.name).ok_or(ENODEV)?;
-        flags::change(&admin, asked).map_err(admin_errno)?
+        flags::change(&admin, asked).map_err(admin_errno)
     };
-    if changed != 0 {
-        crate::netlink_route::rtmsg_ifinfo_change(dev.net_ns_id, &dev.name, changed);
-    }
-    Ok(())
+    changed.map(|_| ())
 }
 
 fn set_tx_queue_len(dev: &Place, len: u64) -> Result<(), i32> {

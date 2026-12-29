@@ -355,11 +355,31 @@ impl Held {
 
 /// `netif_change_flags`: do what `asked` asks of the device of `admin`, in the
 /// order of `__dev_change_flags`: the flags that are only noted, then
-/// `IFF_UP`, then the receive mode. Returns the flags that changed, for the
-/// caller's `rtmsg_ifinfo` (`__dev_notify_flags`). A device that does not open
-/// keeps the other flags, and nobody is told.
-#[inline(never)]
+/// `IFF_UP`, then the receive mode. Then `__dev_notify_flags`: one link message
+/// of the flags that changed, which it returns, and the notifiers. A device that
+/// does not open keeps the other flags, and nobody is told.
 pub fn change(admin: &AdminHandle, asked: LinkFlags) -> Result<u32, AdminError> {
+    change_and_tell(admin, asked, false)
+}
+
+/// `rtnl_configure_link`: [`change`] of a device that is new and set up. The link
+/// message is there whatever the flags are, and is that of a new device.
+pub(crate) fn configure(admin: &AdminHandle, asked: LinkFlags) -> Result<(), AdminError> {
+    change_and_tell(admin, asked, true).map(|_| ())
+}
+
+/// The link message of `__dev_notify_flags`.
+fn tell_flags(net_ns_id: u64, name: &str, changes: u32, is_new: bool) {
+    use crate::netlink_route::{rtmsg_ifinfo, rtmsg_ifinfo_change, RTM_NEWLINK};
+    if is_new {
+        rtmsg_ifinfo(net_ns_id, name, RTM_NEWLINK);
+    } else if changes != 0 {
+        rtmsg_ifinfo_change(net_ns_id, name, changes);
+    }
+}
+
+#[inline(never)]
+fn change_and_tell(admin: &AdminHandle, asked: LinkFlags, is_new: bool) -> Result<u32, AdminError> {
     let _rtnl = rtnl_lock();
     let name = admin.iface_name();
     let held = || with_features(name, |entry| Held::of(entry));
@@ -373,14 +393,15 @@ pub fn change(admin: &AdminHandle, asked: LinkFlags) -> Result<u32, AdminError> 
         });
     };
     let Some(flags) = asked.combine(old.seen()) else {
+        tell_flags(old.net_ns_id, name, 0, is_new);
         return Ok(0);
     };
     admin.authorize_interface(name, admin.net_ns_id()?)?;
     let _ = with_features(name, |entry| set_own(entry, flags));
     let opened = if (old.flags ^ flags) & IFF_UP != 0 {
-        admin.set_link(flags & IFF_UP != 0)
+        admin.switch_link(flags & IFF_UP != 0)
     } else {
-        Ok(())
+        Ok(None)
     };
     for (flag, allmulti) in [(IFF_PROMISC, false), (IFF_ALLMULTI, true)] {
         if (old.asked ^ flags) & flag != 0 {
@@ -390,13 +411,16 @@ pub fn change(admin: &AdminHandle, asked: LinkFlags) -> Result<u32, AdminError> 
             let _ = dev_rx_mode_ref(old.net_ns_id, old.ifindex, allmulti, inc);
         }
     }
-    opened?;
+    let notice = opened?;
     let new = held().map_err(|_| AdminError::NoIface)?;
     let changes = new.changes(&old);
+    tell_flags(new.net_ns_id, name, changes, is_new);
+    if let Some(notice) = notice {
+        notice.call_notifiers();
+    }
     if changes & IFF_NOARP != 0 {
         forget_neighbours(name);
     }
-    // `__dev_notify_flags`; `set_link` has told of IFF_UP.
     if new.flags & IFF_UP != 0 && changes & SETTABLE != 0 {
         if let Some(dev) = lookup(name) {
             nn::call_netdevice_notifiers(nn::NETDEV_CHANGE, &dev);
@@ -405,7 +429,8 @@ pub fn change(admin: &AdminHandle, asked: LinkFlags) -> Result<u32, AdminError> 
     Ok(changes)
 }
 
-/// [`change`] for the `lo` that the namespace `net_ns_id` has for itself.
+/// [`change`] for the `lo` that the namespace `net_ns_id` has for itself, with the link
+/// message.
 pub fn change_loopback(net_ns_id: u64, asked: LinkFlags) -> Result<u32, i32> {
     let _rtnl = rtnl_lock();
     let old = with_loopback(net_ns_id, |entry| Held::of(entry))?;
@@ -413,10 +438,10 @@ pub fn change_loopback(net_ns_id: u64, asked: LinkFlags) -> Result<u32, i32> {
         return Ok(0);
     };
     with_loopback(net_ns_id, |entry| set_own(entry, flags))?;
-    if (old.flags ^ flags) & IFF_UP != 0 {
-        change_namespace_loopback(net_ns_id, LoopbackChange::Link(flags & IFF_UP != 0))?;
-    }
-    with_loopback(net_ns_id, |entry| {
+    let up = flags & IFF_UP != 0;
+    let switched = (old.flags ^ flags) & IFF_UP != 0
+        && change_loopback_entry(net_ns_id, LoopbackChange::Link(up))?;
+    let changes = with_loopback(net_ns_id, |entry| {
         for (flag, count) in [
             (IFF_PROMISC, &mut entry.promiscuity),
             (IFF_ALLMULTI, &mut entry.allmulti),
@@ -427,7 +452,12 @@ pub fn change_loopback(net_ns_id: u64, asked: LinkFlags) -> Result<u32, i32> {
             }
         }
         Held::of(entry).changes(&old)
-    })
+    })?;
+    tell_flags(net_ns_id, "lo", changes, false);
+    if switched {
+        loopback_link_event(net_ns_id, up, true);
+    }
+    Ok(changes)
 }
 
 pub(super) fn with_loopback<T>(

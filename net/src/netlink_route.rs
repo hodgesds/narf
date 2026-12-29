@@ -2652,11 +2652,7 @@ fn change_own_loopback_link(
     }
     setlink_name("lo", net_ns_id, authority, rename)?;
     let asked = LinkFlags::of(&request[NLMSG_HDRLEN..]);
-    let changed = crate::iface::flags::change_loopback(net_ns_id, asked)?;
-    if changed != 0 {
-        rtmsg_ifinfo_change(net_ns_id, "lo", changed);
-    }
-    Ok(())
+    crate::iface::flags::change_loopback(net_ns_id, asked).map(|_| ())
 }
 
 /// `inet6_rtm_newaddr` / `inet6_rtm_deladdr` on a namespace's own `lo`.
@@ -2855,9 +2851,7 @@ fn rtnl_newlink_create(
     }
     if let Some(master) = master {
         // `rtnl_configure_link` has told of the device before it gets a master, which
-        // is a change of its own.
-        rtmsg_ifinfo(req.dev_net(), &name, RTM_NEWLINK);
-        // One of the device's own namespace.
+        // is a change of its own. One of the device's own namespace.
         if let Err(e) = do_set_master(req.dev_net(), &name, master) {
             *msg = link_ops::take_extack();
             if let Some(dellink) = ops.dellink {
@@ -2938,11 +2932,10 @@ fn do_set_master(net_ns_id: u64, name: &str, master: u32) -> Result<(), i32> {
 }
 
 /// `rtnl_configure_link`: the flags that the request for the new device `name`
-/// asks for.
+/// asks for. Listeners hear of the device before its notifiers do.
 pub(crate) fn rtnl_configure_link(name: &str, asked: LinkFlags) -> Result<(), i32> {
     let admin = crate::stack::kernel_admin(name).ok_or(ENODEV)?;
-    let changed = crate::iface::flags::change(&admin, asked);
-    changed.map(|_| ()).map_err(admin_errno)
+    crate::iface::flags::configure(&admin, asked).map_err(admin_errno)
 }
 
 /// `IFLA_NEW_IFINDEX`, a positive `s32` (`ERANGE`).
@@ -3341,22 +3334,8 @@ fn apply_mutation(
                 .unwrap_or(authority.net_ns_id);
             let Some(iface_name) = resolve_link(request, hdr.msg_type, hdr.flags, device_ns)?
             else {
-                let name = rtnl_newlink_create(request, ops, &req, info_data, authority, msg)?;
-                if find_attr(request, 16, IFLA_MASTER).is_some() {
-                    return Ok(());
-                }
-                crate::iface::flags::told(&name);
-                // `rtnl_configure_link`'s RTM_NEWLINK for the new device.
-                match target_ns {
-                    Some(net_ns_id) => rtmsg_ifinfo(net_ns_id, &name, RTM_NEWLINK),
-                    None => events.extend(link_change_message(
-                        authority.net_ns_id,
-                        &name,
-                        RTM_NEWLINK,
-                        u32::MAX,
-                    )),
-                }
-                return Ok(());
+                return rtnl_newlink_create(request, ops, &req, info_data, authority, msg)
+                    .map(|_| ());
             };
             if target_ns.is_some() && iface_name == "lo" {
                 *msg = Some("The interface netns is immutable");
@@ -3447,10 +3426,7 @@ fn apply_mutation(
                 status.notify = true;
             }
             let asked = LinkFlags::of(&request[NLMSG_HDRLEN..]);
-            let changed = crate::iface::flags::change(&admin, asked).map_err(admin_errno)?;
-            if changed != 0 {
-                rtmsg_ifinfo_change(device_ns, &iface_name, changed);
-            }
+            crate::iface::flags::change(&admin, asked).map_err(admin_errno)?;
             // After the flags, so one request can take a device down and enslave it.
             if let Some(raw) = find_attr(request, 16, IFLA_MASTER) {
                 if !authority.net_admin {

@@ -360,11 +360,23 @@ impl AdminHandle {
     }
 
     pub fn set_link(&self, up: bool) -> Result<(), AdminError> {
+        if let Some(notice) = self.switch_link(up)? {
+            notice.tell();
+        }
+        Ok(())
+    }
+
+    /// `__dev_open` or `__dev_close`: [`Self::set_link`] without the link message and
+    /// the notifiers behind it, which are the caller's then.
+    pub(crate) fn switch_link(
+        &self,
+        up: bool,
+    ) -> Result<Option<crate::iface::admin::LinkNotice>, AdminError> {
         self.check_live()?;
         // A `lo` that is not registered yet is up like one that is, and
         // systemd's RTM_SETLINK(IFF_UP) has nothing to do.
         if up && self.iface_name == "lo" && crate::iface::lookup("lo").is_none_or(|lo| lo.link_up) {
-            return Ok(());
+            return Ok(None);
         }
         if up {
             // `__dev_open` for this handle, after its authority over the
@@ -409,7 +421,7 @@ impl AdminHandle {
                 e => AdminError::DeviceError(e),
             })?;
         }
-        crate::iface::admin::apply(self, crate::iface::admin::Change::Mtu(mtu))
+        crate::iface::admin::apply(self, crate::iface::admin::Change::Mtu(mtu)).map(|_| ())
     }
 
     pub fn set_mac(&self, mac: [u8; 6]) -> Result<(), AdminError> {
@@ -431,7 +443,7 @@ impl AdminHandle {
                 e => AdminError::DeviceError(e),
             })?;
         }
-        crate::iface::admin::apply(self, crate::iface::admin::Change::Mac(mac))
+        crate::iface::admin::apply(self, crate::iface::admin::Change::Mac(mac)).map(|_| ())
     }
 
     pub fn add_ipv4(&self, addr: [u8; 4], prefix_len: u8) -> Result<(), AdminError> {
