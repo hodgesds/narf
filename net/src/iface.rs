@@ -29,6 +29,8 @@ pub use crate::txq::TxSkbInfo;
 pub(crate) mod admin;
 #[path = "iface_boot_names.rs"]
 mod boot_names;
+#[path = "iface_type.rs"]
+mod dev_type;
 #[path = "iface_index.rs"]
 mod index;
 #[path = "iface_monitor.rs"]
@@ -40,6 +42,10 @@ mod rename;
 #[path = "iface_walk.rs"]
 pub(crate) mod walk;
 pub use admin::{set_open_stop_target, OpenStopEvent, OpenStopTarget};
+pub use dev_type::{
+    change_dev_type, dev_change_carrier, set_change_carrier, set_dev_type, sysfs_change_carrier,
+    ChangeCarrierFn, DevType, ARPHRD_NONE,
+};
 pub use index::{lookup_port, lookup_uid, port_of, redirect_port, stable_ifindex, uid_of, DevUid};
 pub use monitor::{
     begin_monitor_rx, enable_monitor_tx, end_monitor_rx, monitor_rx_current, on_monitor_frame_from,
@@ -317,6 +323,10 @@ pub struct NetIfaceEntry {
     /// PHY firmware for igc). `None` leaves the field blank.
     pub fw_version: Option<String>,
     pub bus_info: String,
+    /// What kind of link it is ([`set_dev_type`]).
+    pub(crate) dev_type: DevType,
+    /// `ndo_change_carrier` ([`set_change_carrier`]).
+    change_carrier: Option<(u64, ChangeCarrierFn)>,
     /// `dev->promiscuity`: references taken by `dev_set_promiscuity`.
     pub promiscuity: u32,
     /// `dev->allmulti`: references taken by `dev_set_allmulti`.
@@ -1802,6 +1812,8 @@ fn register_inner(
         bus_info: driver_info
             .map(|(_, _, bus_info)| String::from(bus_info.as_str()))
             .unwrap_or_default(),
+        dev_type: old.as_ref().map_or(DevType::ETHERNET, |old| old.dev_type),
+        change_carrier: None,
         promiscuity,
         allmulti,
         hw_addrs,
@@ -2334,6 +2346,13 @@ pub fn note_tx_dropped(name: &str, n: u64) {
 pub fn note_rx_errors(name: &str, n: u64) {
     with_stats_mut(name, |stats| {
         stats.rx_errs = stats.rx_errs.saturating_add(n);
+    });
+}
+
+/// `DEV_STATS_ADD(dev, rx_frame_errors, n)`.
+pub fn note_rx_frame_errors(name: &str, n: u64) {
+    with_stats_mut(name, |stats| {
+        stats.rx_frame = stats.rx_frame.saturating_add(n);
     });
 }
 
@@ -3178,6 +3197,8 @@ fn namespace_loopback_entry(net_ns_id: u64, uid: DevUid) -> NetIfaceEntry {
         driver_version: None,
         fw_version: None,
         bus_info: String::new(),
+        dev_type: DevType::ETHERNET,
+        change_carrier: None,
         promiscuity: 0,
         allmulti: 0,
         hw_addrs: TcbVec::new(),
@@ -3394,6 +3415,8 @@ pub struct NetIfaceSnapshot {
     pub promisc: bool,
     /// `dev->allmulti != 0` (`IFF_ALLMULTI` in `dev->flags`).
     pub allmulti: bool,
+    /// What kind of link it is ([`set_dev_type`]).
+    pub dev_type: DevType,
     pub name_assign_type: u8,
     pub addr_assign_type: u8,
     pub dev_id: u32,
@@ -3930,8 +3953,8 @@ impl NetIfaceSnapshot {
     }
 
     /// `dev->type`: `ARPHRD_LOOPBACK` for `lo`, `ARPHRD_CAN` for a
-    /// CAN netdev, radiotap for a monitor interface, else
-    /// `ARPHRD_ETHER`.
+    /// CAN netdev, radiotap for a monitor interface, else that of
+    /// [`Self::dev_type`].
     #[must_use]
     pub fn hatype(&self) -> u16 {
         if self.ifindex == 1 || self.name == "lo" {
@@ -3941,7 +3964,7 @@ impl NetIfaceSnapshot {
         } else if self.link_layer == LinkLayer::Can {
             crate::raw_sock::ARPHRD_CAN
         } else {
-            crate::raw_sock::ARPHRD_ETHER
+            self.dev_type.arphrd
         }
     }
 
@@ -4635,6 +4658,7 @@ fn snapshot(entry: &NetIfaceEntry) -> NetIfaceSnapshot {
         uid: entry.uid,
         promisc: entry.promiscuity != 0,
         allmulti: entry.allmulti != 0,
+        dev_type: entry.dev_type,
         name_assign_type: entry.name_assign_type,
         addr_assign_type: entry.addr_assign_type,
         dev_id: entry.dev_id,

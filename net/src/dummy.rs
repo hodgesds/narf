@@ -13,12 +13,12 @@
 //! a random locally administered unicast address
 //! (`eth_hw_addr_random` in `dummy_setup`, `NET_ADDR_RANDOM`), and
 //! carrier is on from creation (nothing in `dummy_setup` turns it
-//! off; `dummy_change_carrier` exists for `IFLA_CARRIER`).
+//! off). `IFLA_CARRIER` and the sysfs file `carrier` set it
+//! (`dummy_change_carrier`).
 //!
 //! Not here: `IFF_NOARP` / clearing `IFF_MULTICAST` (the interface
 //! registry has no per-device flags word yet, so dumps still report
-//! broadcast/multicast and ARP is not suppressed), `IFLA_CARRIER`
-//! changes (no `ndo_change_carrier` hook in the registry), the
+//! broadcast/multicast and ARP is not suppressed), the
 //! `numdummies` module parameter (no dummy exists until userspace
 //! creates one), and ethtool beyond the registry's driver name.
 
@@ -136,6 +136,7 @@ fn dummy_newlink(req: &LinkReq<'_>, _data: Option<&[u8]>) -> Result<String, i32>
         });
         NR_DUMMIES.store(g.len(), Ordering::Release);
     }
+    iface::set_change_carrier(&name, id, dummy_change_carrier);
     // Carrier on from creation (`dummy_setup` never turns it off).
     iface::set_link_metadata(&name, true, None, None);
     Ok(name)
@@ -160,6 +161,19 @@ fn dummy_hard_start_xmit(
     } else {
         Err(())
     }
+}
+
+fn dummy_change_carrier(cookie: u64, carrier: bool) -> Result<(), i32> {
+    let name = {
+        let g = DUMMIES.lock();
+        g.iter()
+            .find(|d| d.id == cookie)
+            .ok_or(ENODEV)?
+            .name
+            .clone()
+    };
+    iface::set_link_metadata(&name, carrier, None, None);
+    Ok(())
 }
 
 /// `rtnl_delete_link` for a dummy: unregister the device.

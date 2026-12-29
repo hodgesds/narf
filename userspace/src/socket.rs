@@ -5705,20 +5705,18 @@ impl FileOps for SocketFile {
             match cmd {
                 SIOCGIFFLAGS => {
                     const IFF_UP: i16 = 0x1;
-                    const IFF_BROADCAST: i16 = 0x2;
                     const IFF_LOOPBACK: i16 = 0x8;
                     const IFF_RUNNING: i16 = 0x40;
                     const IFF_NOARP: i16 = 0x80;
                     const IFF_PROMISC: i16 = 0x100;
                     const IFF_ALLMULTI: i16 = 0x200;
-                    const IFF_MULTICAST: i16 = 0x1000;
                     // `gen_lo_setup`: `dev->flags = IFF_LOOPBACK`, no
                     // IFF_MULTICAST; `ether_setup` gives every Ethernet
                     // device IFF_BROADCAST | IFF_MULTICAST.
                     let mut flags = if name == "lo" {
                         IFF_LOOPBACK
                     } else {
-                        IFF_BROADCAST | IFF_MULTICAST
+                        iface.dev_type.flags as i16
                     };
                     if iface.link_up {
                         flags |= IFF_UP | IFF_RUNNING;
@@ -5803,16 +5801,8 @@ impl FileOps for SocketFile {
                     ifreq[16..20].copy_from_slice(&iface.tx_queue_len.to_ne_bytes());
                 }
                 SIOCGIFHWADDR => {
-                    const ARPHRD_ETHER: u16 = 1;
-                    const ARPHRD_LOOPBACK: u16 = 772;
                     ifreq[16..40].fill(0);
-                    let hardware = if name == "lo" {
-                        ARPHRD_LOOPBACK
-                    } else {
-                        ARPHRD_ETHER
-                    };
-                    ifreq[16..18].copy_from_slice(&hardware.to_ne_bytes());
-                    ifreq[18..24].copy_from_slice(&iface.mac);
+                    ifreq[16..32].copy_from_slice(&iface.mac_address());
                 }
                 SIOCGIFINDEX => {
                     // The device of the socket's own namespace
@@ -5864,13 +5854,8 @@ impl FileOps for SocketFile {
                             admin.set_mtu(mtu).map_err(map_admin_ioctl_error)?;
                         }
                         SIOCSIFHWADDR => {
-                            const ARPHRD_ETHER: u16 = 1;
-                            let family = u16::from_ne_bytes(ifreq[16..18].try_into().unwrap());
-                            if family != ARPHRD_ETHER {
-                                return Err(FsError::InvalidPath);
-                            }
-                            admin
-                                .set_mac(ifreq[18..24].try_into().unwrap())
+                            let sa: [u8; 16] = ifreq[16..32].try_into().unwrap();
+                            narf_net::iface::set_mac_address(&admin, &iface, &sa)
                                 .map_err(map_admin_ioctl_error)?;
                         }
                         _ => unreachable!(),

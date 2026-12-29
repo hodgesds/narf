@@ -415,6 +415,11 @@ impl AdminHandle {
 
     pub fn set_mac(&self, mac: [u8; 6]) -> Result<(), AdminError> {
         self.check_live()?;
+        let dev_type = crate::iface::lookup(&self.iface_name).map(|dev| dev.dev_type);
+        if dev_type.is_some_and(|dev_type| !dev_type.has_header) {
+            // No `ndo_set_mac_address`: -EOPNOTSUPP.
+            return Err(AdminError::DeviceError(95));
+        }
         if mac[0] & 1 != 0 || mac == [0; 6] {
             return Err(AdminError::InvalidMac);
         }

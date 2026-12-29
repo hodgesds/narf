@@ -413,7 +413,25 @@ fn mtu_changed(dev: &NetIfaceSnapshot, old: Option<u32>) {
 #[inline(never)]
 fn make_addresses(dev: &NetIfaceSnapshot) {
     let (net_ns_id, name) = (dev.net_ns_id, dev.name.as_str());
-    if dev.name == "lo" || dev.hatype() != crate::raw_sock::ARPHRD_ETHER {
+    // The types that `addrconf_dev_config` knows: Ethernet, ARCnet, IEEE 1394,
+    // InfiniBand, `TUNNEL`, `TUNNEL6`, FDDI, `IP6GRE`, 6LoWPAN and those without
+    // an address.
+    const RAWIP: u16 = 519;
+    let known = matches!(
+        dev.hatype(),
+        crate::raw_sock::ARPHRD_ETHER
+            | 7
+            | 24
+            | 32
+            | RAWIP
+            | 768
+            | 769
+            | 774
+            | 823
+            | 825
+            | crate::iface::ARPHRD_NONE
+    );
+    if dev.name == "lo" || !known {
         return;
     }
     let mode = sysctl::device_in(net_ns_id, name, Key::AddrGenMode);
