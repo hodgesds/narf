@@ -29,13 +29,13 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use narf_block::scsi_device::ScsiData;
 use narf_drivers_storage_core::ata_id::{self, identify_sector_bytes as sector_bytes, AtaFeatures};
-use narf_drivers_storage_core::req_gate::{give_way, KeepCpu};
 use narf_drivers_storage_core::satl::{self, AtaEnd, AtaFailure};
 use narf_drivers_storage_core::scsi_cmd::{RawSense, SENSE_BYTES};
 use narf_io::{DmaBuffer, DmaDevice, IoError};
 use narf_lib::id::DomainId;
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::{give_way, KeepCpu};
 use narf_time::Deadline;
 
 use crate::chip::{self, Cable, ChannelInfo, Config, DriveTiming, Mode};

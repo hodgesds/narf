@@ -389,6 +389,9 @@ So the surface is small and grows deliberately. Today:
 | `narf_blk_fetch` | `(u64, u64, usize, *mut u8, usize) -> i32` | inside a write request: copy request bytes into module memory (USB drivers) |
 | `narf_usb_wait` | `(u64, u64, u64) -> i32` | wait up to 1 s for a callback-less bulk/interrupt request, polling it inline |
 | `narf_udelay` | `(u64) -> i32` | busy-wait 1 ns–1 s while the kernel sleep pumps keep ticking |
+| `narf_preempt_disable` / `narf_preempt_enable` | `() -> ()` | keep the CPU for the calling upcall, as the holder of a lock that others spin for must; nests; undone when the upcall returns |
+| `narf_sleep_lock_begin` / `narf_sleep_lock_end` | `() -> ()` | around a lock the upcall may sleep with, from before the attempt until after the release; nests; undone when the upcall returns |
+| `narf_sleep_lock_wait` | `() -> ()` | one step of a wait for such a lock: other tasks of the CPU run, the holder perhaps among them |
 | `narf_random_bytes` | `(*mut u8, usize) -> i32` | ≤ 4096 bytes from the health-tested entropy source; `-11` when none is healthy (output zeroed) |
 | `narf_smbios_read` | `(usize, *mut u8, usize, *mut usize) -> i32` | copy the firmware SMBIOS structure table from an offset; writes its total length; `-61` with no table |
 | `narf_firmware_signed` | `(u64) -> i32` | 1/0: whether an open firmware handle carries a verified signer; requires `Firmware` |
@@ -603,14 +606,16 @@ symbol.
 ## Writing against `narf-module-rt`
 
 [`narf-module-rt`](./rt) is a kernel-free crate built only from
-`narf_printk`, `narf_kmalloc`, `narf_kfree` and `narf_monotonic_ns`.
+`narf_printk`, `narf_kmalloc`, `narf_kfree`, `narf_monotonic_ns` and the
+lock helpers `narf_preempt_*` and `narf_sleep_lock_*`.
 Depending on it gives a module:
 
 | Piece | What it is |
 |---|---|
 | `heap::KernelHeap` | The module's `#[global_allocator]` (installed for you on the kernel target), so `alloc::{vec, boxed, string, format}` work. |
 | `printkln!` | Whole-line console output, split only at UTF-8 boundaries. |
-| `sync::SpinLock` | For state shared between concurrent upcalls; its guard is `!Send`. |
+| `sync::SpinLock` | For state shared between concurrent upcalls; its guard is `!Send`, and its holder is not preempted, so it must not wait for another task. |
+| `sync::SleepingLock` | For a synchronous holder that waits for the hardware or a kernel service; its guard is `!Send`, and waiters let other tasks run. |
 | `sync::Mutex` | Async mutex whose guard may be held across `.await`. |
 | `time` | `now_ns`, `Deadline`, `sleep_until`/`sleep_ms`, `yield_now`, `spin_ns`. |
 | `exec::Executor` | Runs the module's own futures. Keep one in a `static` and call `run()` from every upcall (poller, IRQ vector callbacks, probe). Tasks must be `Send`. |

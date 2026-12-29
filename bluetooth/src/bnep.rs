@@ -584,34 +584,44 @@ pub fn del_connection(flags: u32, dst: [u8; 6]) -> Result<(), BnepError> {
     Ok(())
 }
 
+/// `device` is still the kernel's name: [`current_name`] turns it into the
+/// one in use, once the sessions are unlocked.
 fn conninfo(s: &Session) -> ConnInfo {
     ConnInfo {
         flags: s.ctl.flags & VALID_ADD_FLAGS,
         role: s.role,
         state: BT_CONNECTED,
         dst: s.remote,
-        // `dev->name`: what programs call it now.
-        device: String::from(&*narf_net::iface::ifname_of(&s.ifname)),
+        device: s.ifname.clone(),
     }
+}
+
+/// `dev->name`: what programs call the interface now. Asks the interface
+/// table, which has locks of its own.
+fn current_name(mut info: ConnInfo) -> ConnInfo {
+    info.device = String::from(&*narf_net::iface::ifname_of(&info.device));
+    info
 }
 
 /// `BNEPGETCONNLIST`: every live session.
 pub fn conn_list() -> Vec<ConnInfo> {
-    SESSIONS
+    let live: Vec<ConnInfo> = SESSIONS
         .lock()
         .iter()
         .filter(|s| !s.closing)
         .map(conninfo)
-        .collect()
+        .collect();
+    live.into_iter().map(current_name).collect()
 }
 
 /// `BNEPGETCONNINFO`: the session to peer MAC `dst`.
 pub fn conn_info(dst: [u8; 6]) -> Option<ConnInfo> {
-    SESSIONS
+    let live = SESSIONS
         .lock()
         .iter()
         .find(|s| s.remote == dst && !s.closing)
-        .map(conninfo)
+        .map(conninfo);
+    live.map(current_name)
 }
 
 /// Net device transmit hook: filter, compress and queue the frame,

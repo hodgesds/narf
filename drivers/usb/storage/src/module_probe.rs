@@ -76,6 +76,9 @@ const ST_READY: u32 = 3;
 const ST_FAILED: u32 = 4;
 
 unsafe extern "C" {
+    fn narf_monotonic_ns() -> u64;
+    fn narf_preempt_disable();
+    fn narf_preempt_enable();
     fn narf_printk(ptr: *const u8, len: usize) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn narf_register_usb_driver(
@@ -154,6 +157,28 @@ struct Device {
     setup_lock: AtomicBool,
 }
 
+/// Take a lock word. Its holder is not preempted: a task that the timer put in
+/// its place on the same CPU would wait for a holder that cannot go on.
+fn lock_word(word: &AtomicBool) {
+    // SAFETY: undone by `unlock_word`.
+    unsafe { narf_preempt_disable() };
+    while word
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        // SAFETY: reads a clock. The kernel answers the holder's TLB flush there
+        // for a waiter with interrupts masked.
+        unsafe { narf_monotonic_ns() };
+        core::hint::spin_loop();
+    }
+}
+
+fn unlock_word(word: &AtomicBool) {
+    word.store(false, Ordering::Release);
+    // SAFETY: pairs with `lock_word`.
+    unsafe { narf_preempt_enable() };
+}
+
 impl Device {
     const fn new() -> Self {
         Self {
@@ -171,17 +196,11 @@ impl Device {
     }
 
     fn lock_setup(&self) {
-        while self
-            .setup_lock
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
+        lock_word(&self.setup_lock);
     }
 
     fn unlock_setup(&self) {
-        self.setup_lock.store(false, Ordering::Release);
+        unlock_word(&self.setup_lock);
     }
 
     /// Claim the device for one SCSI command sequence.

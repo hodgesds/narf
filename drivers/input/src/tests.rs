@@ -19491,7 +19491,8 @@ mod smbus_rmi_smokes {
             if addr >= 256 {
                 return 0;
             }
-            match *self.page.lock() {
+            let page = *self.page.lock();
+            match page {
                 0 => self.mem.lock()[addr as usize],
                 1 => self.mem1.lock()[addr as usize],
                 _ => 0,
@@ -19502,7 +19503,8 @@ mod smbus_rmi_smokes {
             if addr >= 256 {
                 return;
             }
-            match *self.page.lock() {
+            let page = *self.page.lock();
+            match page {
                 0 => {
                     let sticky = *self.sticky_unconfigured.lock();
                     let mut mem = self.mem.lock();

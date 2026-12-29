@@ -499,11 +499,11 @@ impl<I: Io + 'static> Device<I> {
             .peer(dest)
             .and_then(|peer| (peer.aid != 0).then_some(peer.aid));
         if let Some(aid) = aid {
-            match self
+            let decision = self
                 .ap
                 .lock()
-                .ps_decide(mpdu.clone(), aid, self.environment.now_ms())
-            {
+                .ps_decide(mpdu.clone(), aid, self.environment.now_ms());
+            match decision {
                 Ok(ap_ps::Transmit::Buffered { .. }) => return Ok(false),
                 Ok(ap_ps::Transmit::Send(_)) => {}
                 Err(ap_host::Error::Ps(ap_ps::Error::Unknown)) => {}
