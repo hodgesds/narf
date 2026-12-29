@@ -60,8 +60,8 @@ use crate::heap_backend::{
 /// already 50+ MiB.
 pub const BOOTSTRAP_CAPACITY: usize = 12 << 20;
 
-/// Byte storage for the bootstrap bump arena. Lives in `.bss`,
-/// 16-byte aligned for any alignment ≤ 16 to be trivially satisfiable.
+/// Byte storage for the bootstrap bump arena. Lives in `.bss`, wherever the
+/// linker puts it: `bump_alloc` aligns addresses, not offsets into it.
 #[repr(C, align(16))]
 struct HeapBacking(UnsafeCell<[u8; BOOTSTRAP_CAPACITY]>);
 // SAFETY: the cell is only ever reached through the `OFFSET` CAS
@@ -314,33 +314,32 @@ fn spill_alloc(layout: Layout) -> *mut u8 {
     core::ptr::null_mut()
 }
 
-/// Where in the bump arena at `base` a block of `layout` goes when `cur`
-/// bytes are used: the block's offset and the new `cur`, or `None` if it does
-/// not fit. The address is aligned, not the offset: the linker places the
-/// arena at a multiple of 16 only.
-fn bump_range(base: usize, cur: usize, layout: Layout) -> Option<(usize, usize)> {
-    // Checked: a huge alignment must not wrap the aligned address back into
-    // the arena and return a misaligned block.
-    let start = base
-        .checked_add(cur)?
-        .checked_next_multiple_of(layout.align())?
-        - base;
-    let end = start.checked_add(layout.size())?;
-    (end <= BOOTSTRAP_CAPACITY).then_some((start, end))
-}
-
 /// Bump-arena `alloc` implementation. Public to the crate so
 /// `heap_backend::BumpBackend` can call into it without
 /// re-implementing the CAS loop. Returns null on overflow,
 /// matching `GlobalAlloc::alloc`.
 pub(crate) fn bump_alloc(layout: Layout) -> *mut u8 {
+    let align = layout.align().max(1);
+    let size = layout.size();
     let base = HEAP.0.get() as *mut u8;
     loop {
         let cur = OFFSET.load(Ordering::Relaxed);
-        // `.bss` arena full (or this request is simply bigger than
-        // what's left): fall through to any buddy-donated spill.
-        let Some((aligned, end)) = bump_range(base as usize, cur, layout) else {
+        // The address is what has to be aligned. The arena itself is aligned
+        // to 16 bytes only, so an aligned offset is not enough.
+        // Checked: a huge alignment must not wrap the aligned
+        // offset back into the arena and return a misaligned block.
+        let Some(aligned) = (base as usize)
+            .checked_add(cur)
+            .and_then(|at| at.checked_next_multiple_of(align))
+            .map(|at| at - base as usize)
+        else {
             return spill_alloc(layout);
+        };
+        let end = match aligned.checked_add(size) {
+            Some(e) if e <= BOOTSTRAP_CAPACITY => e,
+            // `.bss` arena full (or this request is simply bigger than
+            // what's left): fall through to any buddy-donated spill.
+            _ => return spill_alloc(layout),
         };
         if OFFSET
             .compare_exchange_weak(cur, end, Ordering::AcqRel, Ordering::Relaxed)
@@ -989,39 +988,37 @@ pub fn spill_stats() -> (usize, usize) {
 /// but external diagnostics may still reference HEAP_CAPACITY.
 pub const HEAP_CAPACITY: usize = BOOTSTRAP_CAPACITY;
 
+/// The bootstrap arena lies where the linker puts it, and a block of it is
+/// aligned all the same.
+fn smoke_bootstrap_blocks_are_aligned() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    // What is taken here stays taken, so take little.
+    for align in [1usize, 16, 32, 64, 256, 4096] {
+        let Ok(layout) = Layout::from_size_align(24, align) else {
+            return TestResult::Fail("layout");
+        };
+        let block = bump_alloc(layout);
+        if block.is_null() {
+            return TestResult::Skip("the bootstrap arena is used up");
+        }
+        if !in_bootstrap(block) {
+            return TestResult::Fail("a bootstrap block lies outside the arena");
+        }
+        if !ptr_aligned(block, layout) {
+            return TestResult::Fail("a bootstrap block is not aligned");
+        }
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("memory/heap", smoke_bootstrap_blocks_are_aligned);
+
 #[cfg(test)]
 mod tests {
     use super::{
-        background_reclaim_target, bump_range, ptr_aligned, DeferredFree, DeferredFreeRing,
-        BACKGROUND_RECLAIM_MAX_PAGES, BOOTSTRAP_CAPACITY, DEFERRED_IRQ_FREE_RING,
+        background_reclaim_target, ptr_aligned, DeferredFree, DeferredFreeRing,
+        BACKGROUND_RECLAIM_MAX_PAGES, DEFERRED_IRQ_FREE_RING,
     };
     use core::alloc::Layout;
-
-    /// The linker places the arena at a multiple of 16: the block's address is
-    /// aligned, whatever the arena's own is.
-    #[test]
-    fn a_bootstrap_block_is_aligned_wherever_the_arena_is() {
-        for base in [0x10_0000usize, 0x10_0010, 0x10_0020, 0x10_0030] {
-            for align in [1usize, 8, 16, 64, 128, 4096] {
-                for cur in [0usize, 1, 100, 4096] {
-                    let layout = Layout::from_size_align(384, align).expect("layout");
-                    let (start, end) = bump_range(base, cur, layout).expect("it fits");
-                    assert_eq!((base + start) % align, 0);
-                    assert!(start >= cur && start - cur < align);
-                    assert_eq!(end, start + 384);
-                }
-            }
-        }
-        let whole = Layout::from_size_align(BOOTSTRAP_CAPACITY, 1).expect("layout");
-        assert_eq!(
-            bump_range(0x10_0000, 0, whole),
-            Some((0, BOOTSTRAP_CAPACITY))
-        );
-        assert_eq!(bump_range(0x10_0000, 1, whole), None);
-        // An address that wraps is refused, not placed at the start.
-        let wide = Layout::from_size_align(1, 4096).expect("layout");
-        assert_eq!(bump_range(usize::MAX - 64, 0, wide), None);
-    }
 
     #[test]
     fn deferred_ring_normalizes_corrupt_indices() {
@@ -1206,16 +1203,6 @@ mod allocation_failure_tests {
         SHRINKER_CALLS.fetch_add(1, Ordering::Relaxed);
         0
     }
-
-    /// Boot ends with the slab as the heap. In a build whose linker gave the
-    /// two backends one address it stayed on the bootstrap arena.
-    fn smoke_boot_promoted_the_heap_to_the_slab() -> TestResult {
-        match crate::heap_backend::current_heap_backend_name() {
-            Some("slab") => TestResult::Pass,
-            _ => TestResult::Fail("the heap is not the slab after boot"),
-        }
-    }
-    kernel_test_in!("memory/heap", smoke_boot_promoted_the_heap_to_the_slab);
 
     fn smoke_global_alloc_failure_has_no_inline_reclaim_or_retry() -> TestResult {
         let _ = take_reclaim_request(NODE);

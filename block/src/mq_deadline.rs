@@ -153,8 +153,8 @@ impl<T> Queue<T> {
     /// `deadline_next_request`: the first at or after the last one.
     fn next(&self) -> Option<Key> {
         self.sorted
-            .range_from(&(self.latest, 0))
-            .first()
+            .range((self.latest, 0)..)
+            .next()
             .map(|(k, _)| *k)
     }
 
@@ -404,13 +404,17 @@ impl<T> Deadline<T> {
         if !simple {
             // The one before it (`elv_rqhash_find`) and the one after it
             // (`dd_request_merge`).
-            candidates[1] = queue.sorted.range_to(&(sector, 0)).last().map(|(k, _)| *k);
+            candidates[1] = queue
+                .sorted
+                .range(..(sector, 0))
+                .next_back()
+                .map(|(k, _)| *k);
             if front_merges {
                 let end = sector.saturating_add(sectors);
                 candidates[2] = queue
                     .sorted
-                    .range_from(&(end, 0))
-                    .first()
+                    .range((end, 0)..)
+                    .next()
                     .map(|(k, _)| *k)
                     .filter(|k| k.0 == end);
             }

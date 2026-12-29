@@ -241,23 +241,23 @@ impl SpidevFile {
             ctx.write(arg, &v.to_le_bytes()).map_err(|_| EFAULT)?;
             Ok(0)
         };
+        // The state as it is now, by value: the copies to the caller can
+        // fault and wait, and must not run with its lock held.
+        let mode_bits = self.state.lock().mode_bits;
         match cmd {
-            SPI_IOC_RD_MODE => write_u8(ctx, self.state.lock().mode_bits as u8),
+            SPI_IOC_RD_MODE => write_u8(ctx, mode_bits as u8),
             SPI_IOC_WR_MODE => {
                 let v = read_u8(ctx)?;
                 self.set_mode_bits(u32::from(v))?;
                 Ok(0)
             }
-            SPI_IOC_RD_MODE32 => write_u32(ctx, self.state.lock().mode_bits),
+            SPI_IOC_RD_MODE32 => write_u32(ctx, mode_bits),
             SPI_IOC_WR_MODE32 => {
                 let v = read_u32(ctx)?;
                 self.set_mode_bits(v)?;
                 Ok(0)
             }
-            SPI_IOC_RD_LSB_FIRST => write_u8(
-                ctx,
-                u8::from(self.state.lock().mode_bits & mode::LSB_FIRST != 0),
-            ),
+            SPI_IOC_RD_LSB_FIRST => write_u8(ctx, u8::from(mode_bits & mode::LSB_FIRST != 0)),
             SPI_IOC_WR_LSB_FIRST => {
                 // No SpiBus knob for bit order; refuse a set,
                 // accept clearing what was never set.
@@ -267,7 +267,10 @@ impl SpidevFile {
                     Ok(0)
                 }
             }
-            SPI_IOC_RD_BITS_PER_WORD => write_u8(ctx, self.state.lock().bits_per_word),
+            SPI_IOC_RD_BITS_PER_WORD => {
+                let bits = self.state.lock().bits_per_word;
+                write_u8(ctx, bits)
+            }
             SPI_IOC_WR_BITS_PER_WORD => {
                 let v = read_u8(ctx)?;
                 if v != 0 && !(4..=32).contains(&v) {
@@ -280,7 +283,10 @@ impl SpidevFile {
                 self.state.lock().bits_per_word = if v == 0 { 8 } else { v };
                 Ok(0)
             }
-            SPI_IOC_RD_MAX_SPEED_HZ => write_u32(ctx, self.state.lock().max_speed_hz),
+            SPI_IOC_RD_MAX_SPEED_HZ => {
+                let speed = self.state.lock().max_speed_hz;
+                write_u32(ctx, speed)
+            }
             SPI_IOC_WR_MAX_SPEED_HZ => {
                 self.state.lock().max_speed_hz = read_u32(ctx)?;
                 Ok(0)

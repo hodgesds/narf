@@ -1222,6 +1222,7 @@ mod tests {
 
     impl IoctlContext for FakeCtx {
         fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             if address < Self::BASE
                 || address as usize - Self::BASE as usize + destination.len() > 256
             {
@@ -1232,6 +1233,7 @@ mod tests {
             Ok(())
         }
         fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             if address < Self::BASE || address as usize - Self::BASE as usize + source.len() > 256 {
                 return Err(FsError::BadAddress);
             }

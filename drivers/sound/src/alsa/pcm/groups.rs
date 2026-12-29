@@ -302,12 +302,8 @@ impl Drop for Pcm {
 pub(crate) async fn suspend_card(card: u32) -> Result<(), FsError> {
     let mut groups = GROUPS.lock().await;
     prune(&mut groups);
-    let mut peers: Vec<_> = STREAMS
-        .lock()
-        .iter()
-        .filter_map(Weak::upgrade)
-        .filter(|p| p.card == card)
-        .collect();
+    let mut peers = streams();
+    peers.retain(|p| p.card == card);
     // Suspending a member quiesces its linked group, including other cards.
     // Otherwise RESUME would encounter a mixture of RUNNING and SUSPENDED.
     for group in groups.iter() {

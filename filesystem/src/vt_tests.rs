@@ -489,9 +489,11 @@ fn smoke_vt_wait_cancellation_and_ioctl() -> TestResult {
     struct ContextStub;
     impl IoctlContext for ContextStub {
         fn read(&self, _: u64, _: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             Err(FsError::BadAddress)
         }
         fn write(&self, _: u64, _: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             Err(FsError::BadAddress)
         }
         fn nonblocking(&self) -> bool {

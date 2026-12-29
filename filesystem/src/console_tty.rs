@@ -320,11 +320,18 @@ impl TtyPort {
         let t = Termios {
             raw: self.termios(),
         };
-        let mut out = self.output.lock();
-        let mut processed = Vec::with_capacity(bytes.len() + 8);
-        ntty::process_output(&mut out, &t, bytes, &mut |c| processed.push(c));
-        drop(out);
-        self.device_out(&processed);
+        // A program decides how much it writes: a piece at a time, with room
+        // for what the piece becomes (a tab is up to 8 columns) taken before
+        // the lock.
+        const PIECE: usize = 512;
+        let mut processed = Vec::with_capacity(8 * bytes.len().min(PIECE));
+        for piece in bytes.chunks(PIECE) {
+            processed.clear();
+            let mut out = self.output.lock();
+            ntty::process_output(&mut out, &t, piece, &mut |c| processed.push(c));
+            drop(out);
+            self.device_out(&processed);
+        }
     }
 
     /// Put `bytes` on this port's device.
