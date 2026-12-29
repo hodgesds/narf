@@ -50,6 +50,11 @@ fn do_signalfd(ctx: &mut dyn TrapContext, flags: u32) {
         }
         return;
     }
+    // `anon_inode_getfile`.
+    if !fd::room_to_open(task, 1) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     let sfd = crate::linux_compat::SignalFdFile::new(mask, task);
     signalfd_arc_register(&sfd);
     let cloexec = (flags & crate::linux_compat::SFD_CLOEXEC) != 0;

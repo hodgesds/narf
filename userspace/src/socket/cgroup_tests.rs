@@ -842,6 +842,51 @@ fn open_files() -> Result<(), &'static str> {
     check(refused == ENOMEM, "a file past memory.max is not ENOMEM")
 }
 
+/// Past `memory.max` a call that makes a file, a pipe or a timer makes nothing, and has the
+/// errno that Linux has for it.
+fn new_files_past_the_limit() -> Result<(), &'static str> {
+    const CLOCK_MONOTONIC: u64 = 1;
+    let mut out = [0u32; 2];
+    let to = out.as_mut_ptr() as u64;
+    let mask = 0u64;
+    let calls = [
+        // `anon_inode_getfile`: ENOMEM.
+        (Syscall::Eventfd, a1(0, 0), -12),
+        (Syscall::EpollCreate, a0(0), -12),
+        (Syscall::TimerfdCreate, a1(CLOCK_MONOTONIC, 0), -12),
+        (
+            Syscall::Signalfd,
+            a3(u64::MAX, core::ptr::from_ref(&mask) as u64, 8, 0),
+            -12,
+        ),
+        // `create_pipe_files`: ENFILE.
+        (Syscall::Pipe2, a1(to, 0), -23),
+        // `__shmem_get_inode`: ENOSPC.
+        (Syscall::MemfdCreate, a1(c"memcg".as_ptr() as u64, 0), -28),
+        // `alloc_posix_timer`: EAGAIN.
+        (Syscall::TimerCreate, a2(CLOCK_MONOTONIC, 0, to), -11),
+    ];
+    let before = current()?;
+    write_file(MAX, b"0")?;
+    let refused =
+        calls.map(|(syscall, args, errno)| as_member(|| call(syscall.raw(), args)) == Some(errno));
+    write_file(MAX, b"max")?;
+    narf_memory::memcg::__run_requests_for_test();
+    check(
+        refused.iter().all(|refused| *refused),
+        "a call past memory.max did something, or has another errno",
+    )?;
+    check(
+        current()? <= before,
+        "a call that was refused left a charge behind",
+    )
+}
+
+fn smoke_memcg_new_files_past_the_limit() -> TestResult {
+    in_test_group(new_files_past_the_limit)
+}
+kernel_test_in!("userspace/socket", smoke_memcg_new_files_past_the_limit);
+
 fn smoke_memcg_open_file_is_charged_to_its_opener() -> TestResult {
     in_test_group(open_files)
 }
