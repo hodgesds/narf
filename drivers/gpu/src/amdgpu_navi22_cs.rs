@@ -82,7 +82,7 @@ pub(crate) fn abandon(error: FsError) {
     let current = CURRENT.lock().as_ref().and_then(|weak| weak.upgrade());
     if let Some(current) = current {
         current.jobs.lock().finish(error);
-        for queue in &current.queues {
+        for queue in current.queues.iter() {
             queue.close(error);
         }
     }
@@ -344,7 +344,8 @@ pub struct Submitter {
     rings: [IrqSafeSpinLock<RingState>; RING_IDS],
     admission: [crate::amdgpu_admission::Queue; RING_IDS],
     /// One hardware emitter per ring selects ready context heads.
-    queues: [crate::amdgpu_cs::SubmitQueue; RING_IDS],
+    /// In a block of their own, which keeps them off the stack of [`install`].
+    queues: narf_lib::tcb_arena::TcbBox<[crate::amdgpu_cs::SubmitQueue; RING_IDS]>,
     jobs: SharedRegistryLock<jobs::Jobs<RING_IDS>>,
     /// `amdgpu_fence_navi22::change_sequence()` at the last full sample,
     /// and the monotonic instant of that sample: `progress()` returns the
@@ -1236,6 +1237,13 @@ async fn workload_idle_watch(epoch: u64) {
     }
 }
 
+/// The queues of a new [`Submitter`]. Not inlined: their copies stay out of the
+/// stack frame that builds the rest.
+#[inline(never)]
+fn submit_queues() -> narf_lib::tcb_arena::TcbBox<[crate::amdgpu_cs::SubmitQueue; RING_IDS]> {
+    narf_lib::tcb_arena::TcbBox::new([const { crate::amdgpu_cs::SubmitQueue::new() }; RING_IDS])
+}
+
 /// Register the card's submitter over `reader`'s queues, with `vmids` lent
 /// by the memory owner.
 fn install(
@@ -1252,7 +1260,7 @@ fn install(
         vmids: IrqSafeSpinLock::new(vmids),
         rings: [const { IrqSafeSpinLock::new(RingState::new()) }; RING_IDS],
         admission: [const { crate::amdgpu_admission::Queue::new() }; RING_IDS],
-        queues: [const { crate::amdgpu_cs::SubmitQueue::new() }; RING_IDS],
+        queues: submit_queues(),
         jobs: SharedRegistryLock::new(jobs::Jobs::new(crate::amdgpu_fence_navi22::generation())),
         last_change: core::sync::atomic::AtomicU64::new(0),
         sampled_at: core::sync::atomic::AtomicU64::new(0),

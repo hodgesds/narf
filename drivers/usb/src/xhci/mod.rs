@@ -70,7 +70,9 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec;
 use alloc::vec::Vec;
 use narf_arch::barrier::dma_wmb;
 use narf_bus::{
@@ -566,7 +568,7 @@ pub struct Xhci {
     /// ports, but AMD xHCI lays USB3 protocol ports first in the
     /// PORTSC array, so a naive 1..=max_ports walk would try the
     /// USB3 sibling and then fail Address Device.
-    port_protocols: [u8; 256],
+    port_protocols: Box<[u8]>,
     /// Highest Minor Revision of the USB 3 Supported Protocol
     /// Capabilities (Linux `usb3_rhub.min_rev`): 0x10 / 0x20 for USB 3.1
     /// / 3.2 hosts, or 0x1 on early 3.1 hosts.
@@ -592,7 +594,7 @@ pub struct Xhci {
     /// device-bearing port is the USB2 sibling; reporting both
     /// causes the supervisor to chase a port that will never
     /// Address-Device.
-    port_siblings: [u8; 256],
+    port_siblings: Box<[u8]>,
     /// DCBAA backing — kept alive for the controller's lifetime.
     dcbaa: DmaBuffer,
     cmd_ring: DmaBuffer,
@@ -1671,9 +1673,9 @@ impl Xhci {
         // (DWORDs from this cap, 0 terminates the list). We scan
         // for cap id 2 (Supported Protocol) which describes a
         // contiguous range of port numbers + their USB version.
-        let mut port_protocols = [0u8; 256];
+        let mut port_protocols = vec![0u8; 256].into_boxed_slice();
         let mut usb3_min_rev = 0u8;
-        let mut port_siblings = [0u8; 256];
+        let mut port_siblings = vec![0u8; 256].into_boxed_slice();
         // Up to four Supported Protocol caps in practice (USB2 +
         // USB3 each per host-controller half on some xHCIs). Track
         // (major, port_off, port_count) so we can zip-pair them

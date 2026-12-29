@@ -561,6 +561,20 @@ impl<P: Port> Packet<P> {
             periodic_checked: false,
         })
     }
+    /// [`Self::prepare`] in a stack frame of its own, with the port and the
+    /// owner on the heap: a caller that has just built the port has no room for
+    /// more copies of it.
+    ///
+    /// # Safety
+    /// As for [`Self::prepare`].
+    #[inline(never)]
+    pub(super) unsafe fn prepare_boxed(
+        port: alloc::boxed::Box<P>,
+        local: [u8; 6],
+    ) -> Result<alloc::boxed::Box<Self>, Error> {
+        // SAFETY: the caller keeps the same promise.
+        unsafe { Self::prepare(*port, local) }.map(alloc::boxed::Box::new)
+    }
     pub(super) fn phase(&self) -> Phase {
         self.phase
     }

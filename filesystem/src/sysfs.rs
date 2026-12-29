@@ -878,11 +878,22 @@ impl Kobject {
     /// The first half of `__kernfs_remove` of this directory: let no callback of
     /// a file here or below begin any more.
     fn close_files(&self) {
+        // One directory after the other, as `kernfs_next_descendant_post` does,
+        // and not one stack frame for each level.
+        let mut below = Vec::new();
+        self.close_own_files(&mut below);
+        while let Some(dir) = below.pop() {
+            dir.close_own_files(&mut below);
+        }
+    }
+
+    /// [`Self::close_files`] of this directory alone. Its children go to `below`.
+    fn close_own_files(&self, below: &mut Vec<Arc<Kobject>>) {
         self.removed.store(true, Ordering::Release);
         for gate in self.gates.lock().values() {
             gate.close();
         }
-        self.for_children(|child| child.close_files());
+        self.for_children(|child| below.push(child.clone()));
     }
 
     /// The second half (`kernfs_drain`): wait for the callbacks that run, let go

@@ -430,15 +430,15 @@ fn compose(
             channel_mask,
         )
     }?;
-    mac::prepare_chip(&native, &o.image, mac, profile)?;
+    let native = alloc::boxed::Box::new(native);
+    mac::prepare_chip(&*native, &o.image, mac, profile)?;
     let _ = native.arm_msi();
     // SAFETY: complete parked MAC/key-cache/queue preparation succeeded on
     // this same non-cloneable native adapter; prepare does not start DMA.
-    let packet = unsafe { packet::Packet::prepare(native, mac) }?;
+    let packet = unsafe { packet::Packet::prepare_boxed(native, mac) }?;
     // `channels` routes this generation's retunes (either band) to
     // `transition`; HT40 requests fail closed (no AR9280 HT owner).
-    let station =
-        super::retain_packet_station(alloc::boxed::Box::new(packet), mac, noise, o.generation);
+    let station = super::retain_packet_station(packet, mac, noise, o.generation);
     o.station = Some(station.clone());
     Ok(station)
 }
