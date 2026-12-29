@@ -85,28 +85,28 @@ fn with_cards(
     }
 }
 
-fn dir_in(dir: &Arc<DynamicDirectory>, name: &str) -> Result<Arc<DynamicDirectory>, &'static str> {
+fn dir_in(dir: &DynamicDirectory, name: &str) -> Result<Arc<DynamicDirectory>, &'static str> {
     dir.directory(name).ok_or("a directory is missing")
 }
 
 /// How often `dir` lists `name`.
-fn times_listed(dir: &Arc<DynamicDirectory>, name: &str) -> usize {
+fn times_listed(dir: &DynamicDirectory, name: &str) -> usize {
     let all = dir.enumerate(0, usize::MAX);
     all.iter().filter(|(have, _)| have == name).count()
 }
 
 /// Whether `name` of `dir` is, once, the device `rdev`, with its driver.
-fn is_device(dir: &Arc<DynamicDirectory>, name: &str, rdev: u64) -> bool {
+fn is_device(dir: &DynamicDirectory, name: &str, rdev: u64) -> bool {
     times_listed(dir, name) == 1
         && (dir.lookup(name))
             .is_some_and(|node| node.rdev() == rdev && node.open_instance_checked(false).is_ok())
 }
 
-fn is_free(dir: &Arc<DynamicDirectory>, name: &str) -> bool {
+fn is_free(dir: &DynamicDirectory, name: &str) -> bool {
     times_listed(dir, name) == 0 && dir.lookup(name).is_none() && dir.lookup_dir(name).is_none()
 }
 
-fn link_is(dir: &Arc<DynamicDirectory>, name: &str, want: &str) -> bool {
+fn link_is(dir: &DynamicDirectory, name: &str, want: &str) -> bool {
     let link = dir
         .lookup(name)
         .and_then(|node| block_on(read_link(&*node)));
