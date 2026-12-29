@@ -599,6 +599,14 @@ impl Readiness {
         let _ = self.set_event_with_exclusive_id(add, clear, event);
     }
 
+    /// [`set_event`](Self::set_event) of a cell whose event another cell made at the
+    /// same place may be passing on, with its lock held: an epoll that is watched by
+    /// another epoll. The caller says with this that no cell is reached from itself.
+    pub fn set_event_chained(&self, add: u32, clear: u32, event: u32) {
+        let mut g = self.inner.lock_chained();
+        self.event_locked(&mut g, add, clear, event, |_, waker| waker.wake_by_ref());
+    }
+
     /// [`set_event`](Self::set_event), additionally returning the id of the
     /// exclusive waiter selected by this event. The waker has already fired
     /// before this returns. Providers with synchronous producer/consumer

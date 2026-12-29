@@ -8919,6 +8919,7 @@ impl SocketFile {
             }
         };
         let child = SocketFile::with_protocol(AF_BLUETOOTH, self.kind, self.protocol);
+        let local = self.bt_accepted_sockaddr_body(&accepted);
         {
             let mut state = child.state.lock();
             if let SocketState::BluetoothConn {
@@ -8929,7 +8930,7 @@ impl SocketFile {
             } = &mut *state
             {
                 *channel = Some(accepted);
-                *bound = Some(self.bt_accepted_sockaddr_body(&accepted));
+                *bound = Some(local);
                 // `l2cap_sock_init` / `rfcomm_sock_init` with a parent.
                 *sec_level = parent_level;
             }
