@@ -341,7 +341,8 @@ pub fn unregister_netdevice_notifier_net(
 /// Linux `call_netdevice_notifiers_info`: the device namespace's chain,
 /// then (unless a block stopped it) the global one; returns the last
 /// block's value (`NOTIFY_DONE` for an empty chain). No lock is held
-/// while a block runs.
+/// while a block runs. The first of the global ones is rtnetlink's
+/// (`rtnetlink_dev_notifier`), whatever priority others have.
 pub fn call_netdevice_notifiers_info(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
     let _stack = crate::crossing::into_stack();
     // `__dev_open` and `netif_set_mac_address` do this next to their events.
@@ -350,9 +351,6 @@ pub fn call_netdevice_notifiers_info(event: u32, info: &NetdevNotifierInfo<'_>) 
     }
     let blocks: Vec<Link> = {
         let chain = CHAIN.lock();
-        if chain.is_empty() {
-            return NOTIFY_DONE;
-        }
         let ns = info.dev.net_ns_id;
         chain
             .iter()
@@ -370,6 +368,7 @@ pub fn call_netdevice_notifiers_info(event: u32, info: &NetdevNotifierInfo<'_>) 
             if ret & NOTIFY_STOP_MASK != 0 {
                 return ret;
             }
+            crate::netlink_route::rtnetlink_event(event, info.dev);
         }
         ret = (nb.notifier_call)(event, info);
         if ret & NOTIFY_STOP_MASK != 0 {
@@ -378,6 +377,9 @@ pub fn call_netdevice_notifiers_info(event: u32, info: &NetdevNotifierInfo<'_>) 
             }
             break;
         }
+    }
+    if ns_part {
+        crate::netlink_route::rtnetlink_event(event, info.dev);
     }
     ret
 }

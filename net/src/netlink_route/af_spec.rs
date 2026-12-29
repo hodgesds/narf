@@ -110,11 +110,13 @@ fn validate_inet(net_ns_id: u64, name: &str, attrs: &[u8]) -> Result<(), i32> {
     Ok(())
 }
 
-/// `do_setlink`: do what `af_spec` asks, which [`validate`] has seen, in its order.
+/// `do_setlink`: do what `af_spec` asks, which [`validate`] has seen, in its order. The
+/// device is to be told of (`notify`) once a family has done its part.
 pub(super) fn set(
     net_ns_id: u64,
     name: &str,
     af_spec: &[u8],
+    notify: &mut bool,
     msg: &mut Option<&'static str>,
 ) -> Result<(), i32> {
     for (family, attrs) in nested(af_spec) {
@@ -133,6 +135,7 @@ pub(super) fn set(
             INET6 => inet6_link::set_link_af(net_ns_id, name, attrs, msg)?,
             _ => {}
         }
+        *notify = true;
     }
     Ok(())
 }

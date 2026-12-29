@@ -259,7 +259,8 @@ impl SocketFile {
     /// that has no port yet gets a group for it, and one that has a port must
     /// have got it with SO_REUSEPORT.
     fn attach_reuseport(&self, program: SkFilter, len: usize) -> Result<(), SockError> {
-        if optmem::filter_size(len) > narf_filesystem::procfs::sys_net::optmem_max() {
+        if optmem::filter_size(len) > narf_filesystem::procfs::sys_net::optmem_max(self.net_ns_id())
+        {
             return Err(SockError::NoMemory);
         }
         let (reuseport, cpu) = {

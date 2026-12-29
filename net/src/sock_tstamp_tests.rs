@@ -366,7 +366,8 @@ fn tstamp_allow_data() -> TestResult {
     sk.store_tsflags(SOF_TIMESTAMPING_TX_SOFTWARE);
     let c = Sockcm::init(&sk);
     let f = frame();
-    set_tstamp_allow_data(false);
+    let allow_data = &narf_lib::sysctl::tcp::INITIAL.tstamp_allow_data;
+    allow_data.set(0);
     let req = TxReq::ip_append(&sk, &c).unwrap();
     req.frame_tstamp_on(&f, dev(), 0x0800, Some(14), false)
         .0
@@ -377,7 +378,7 @@ fn tstamp_allow_data() -> TestResult {
         .0
         .skb_tx_timestamp();
     let tsonly = q.take().len();
-    set_tstamp_allow_data(true);
+    allow_data.set(1);
     kt_assert_eq!((looped, tsonly), (0, 1));
     TestResult::Pass
 }

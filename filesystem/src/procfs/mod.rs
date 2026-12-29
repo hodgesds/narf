@@ -90,6 +90,7 @@ pub mod keys;
 pub mod mem;
 pub use mem::{install_proc_mem_hook, ProcMemAccess, ProcMemOpenFn};
 pub mod net;
+pub mod net_values;
 pub mod pid_ext;
 pub mod pressure;
 pub mod stubs;
@@ -644,12 +645,20 @@ pub(crate) fn current_tid() -> u64 {
     f()
 }
 
+/// `task_tgid_nr_ns(current, ns)` for `/proc/self` and `/proc/thread-self`: `None`,
+/// which is ENOENT, if the PID namespace of the filesystem does not have the caller.
+fn own_pid() -> Option<u64> {
+    let installed = CURRENT_PID_HOOK.load(Ordering::Acquire) != 0;
+    Some(current_pid()).filter(|pid| *pid != 0 || !installed)
+}
+
 /// The outer ProcessId `/proc/self` (and the `<tgid>` half of
 /// `/proc/thread-self`) resolves to: the caller's reader-view tgid
 /// translated back through the reader's namespace, falling back to the
-/// caller's outer pid.
-fn self_outer_pid() -> u64 {
-    pid_resolve(current_pid()).unwrap_or_else(current_outer_pid)
+/// caller's outer pid. `None` as [`own_pid`].
+fn self_outer_pid() -> Option<u64> {
+    let own = own_pid()?;
+    Some(pid_resolve(own).unwrap_or_else(current_outer_pid))
 }
 
 /// Resolve a `/proc/<N>` path number (reader-namespace) to the outer ProcessId,
@@ -1758,11 +1767,6 @@ pub trait ProcFile: Send + Sync + core::fmt::Debug {
         (0, 0)
     }
 
-    /// See [`FileOps::grants_owner_mode`].
-    fn grants_owner_mode(&self) -> bool {
-        false
-    }
-
     /// The file's permission bits, as reported by `stat(2)` and therefore as
     /// the DAC check on `open(2)` sees them.
     ///
@@ -1961,6 +1965,9 @@ pub(crate) fn lookup_registry(components: &[&str]) -> Option<ProcNodeSnapshot> {
 struct ProcSelfSymlink;
 
 impl FileOps for ProcSelfSymlink {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn ino(&self) -> u64 {
         // `self_inum` (fs/proc/self.c): one `proc_alloc_inum` number.
         proc_static_ino(PROC_ROOT_INO, "self")
@@ -1969,9 +1976,9 @@ impl FileOps for ProcSelfSymlink {
         proc_attrs()
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let pid = current_pid();
+        let pid = own_pid();
         Box::pin(async move {
-            let target = pid.to_string();
+            let target = pid.ok_or(FsError::NotFound)?.to_string();
             slice_read(target.as_bytes(), offset, buf)
         })
     }
@@ -2023,6 +2030,9 @@ fn snapshot_dir(m: &TcbMap<ArenaString, ProcNode>) -> Vec<(String, ProcNodeKind)
 struct ProcThreadSelf;
 
 impl FileOps for ProcThreadSelf {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn ino(&self) -> u64 {
         // `thread_self_inum` (fs/proc/thread_self.c).
         proc_static_ino(PROC_ROOT_INO, "thread-self")
@@ -2031,9 +2041,10 @@ impl FileOps for ProcThreadSelf {
         proc_attrs()
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let pid = current_pid();
+        let pid = own_pid();
         let tid = current_tid();
         Box::pin(async move {
+            let pid = pid.ok_or(FsError::NotFound)?;
             // readlink returns e.g. "7/task/9" — relative, no leading slash,
             // same shape as /proc/self which readlinks to "7".
             // fs/proc/thread_self.c: sprintf(name, "%u/task/%u", tgid, pid).
@@ -2078,6 +2089,82 @@ pub(crate) struct ProcDynFile {
     pub(crate) file: Arc<dyn ProcFile>,
     /// The registry entry's inode (see `registry_ino`).
     pub(crate) ino: u64,
+    /// For a file below `/proc/sys`, what its table belongs to.
+    pub(crate) sysctl: Option<SysctlRoot>,
+}
+
+/// The `struct ctl_table_root` of a sysctl.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SysctlRoot {
+    /// `sysctl_table_root` and what is no table of a network namespace.
+    Common,
+    /// `net_sysctl_root`, of the network namespace that the lookup was from.
+    Net(u64),
+}
+
+/// The bits of a mode for reading and for writing.
+const MAY_READ: u16 = 0o4;
+const MAY_WRITE: u16 = 0o2;
+
+impl SysctlRoot {
+    /// What the caller finds at `path`, below `/proc`.
+    fn of(path: &[&str]) -> Option<Self> {
+        match path {
+            // `net` itself is there without a network namespace.
+            ["sys", "net", _, ..] => Some(net::callers_net_ns_id().map_or(Self::Common, Self::Net)),
+            ["sys", ..] => Some(Self::Common),
+            _ => None,
+        }
+    }
+
+    /// `sysctl_perm`: whether the caller may do what `wanted` has the bits of with the
+    /// sysctl `file`. CAP_NET_ADMIN over a network namespace is as good for its sysctls
+    /// as being the host's root (`net_ctl_permissions`).
+    fn permits(self, file: &dyn ProcFile, wanted: u16) -> bool {
+        let administers = match self {
+            Self::Net(net_ns) => crate::net_owner::caller_administers(net_ns),
+            Self::Common => false,
+        };
+        let bits = if administers {
+            file.perms() >> 6
+        } else {
+            sys::callers_bits(file.perms())
+        };
+        bits & wanted == wanted
+    }
+
+    /// `net_ctl_set_ownership`: whose the inode is.
+    fn owners(self) -> (u32, u32) {
+        match self {
+            Self::Common => (0, 0),
+            Self::Net(net_ns) => crate::net_owner::root_of(net_ns),
+        }
+    }
+}
+
+impl ProcDynFile {
+    /// What `proc_sys_call_handler` asks of every read and write of a sysctl,
+    /// whoever has the file by now: that its namespace is still there
+    /// (`grab_header`), and `sysctl_perm`.
+    fn may_call(&self, wanted: u16) -> Result<(), FsError> {
+        match self.sysctl {
+            Some(SysctlRoot::Net(net_ns)) if !crate::net_owner::lasts(net_ns) => {
+                Err(FsError::NotFound)
+            }
+            Some(sysctl) if !sysctl.permits(self.file.as_ref(), wanted) => {
+                Err(FsError::OperationNotPermitted)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn setattr_error(&self) -> FsError {
+        if self.sysctl.is_some() {
+            FsError::OperationNotPermitted
+        } else {
+            FsError::Unsupported
+        }
+    }
 }
 
 impl core::fmt::Debug for ProcDynFile {
@@ -2089,6 +2176,9 @@ impl core::fmt::Debug for ProcDynFile {
 }
 
 impl FileOps for ProcDynFile {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -2099,18 +2189,34 @@ impl FileOps for ProcDynFile {
         self.file.open(self.ino, write)
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(async move { self.file.read_at(offset, buf) })
+        Box::pin(async move {
+            self.may_call(MAY_READ)?;
+            self.file.read_at(offset, buf)
+        })
     }
     fn owners(&self) -> (u32, u32) {
-        self.file.owners()
+        match self.sysctl {
+            Some(SysctlRoot::Net(net_ns)) => crate::net_owner::root_of(net_ns),
+            _ => self.file.owners(),
+        }
     }
-    fn grants_owner_mode(&self) -> bool {
-        self.file.grants_owner_mode()
+    /// `proc_sys_permission`.
+    fn permission(&self, read: bool, write: bool) -> Option<bool> {
+        let wanted = u16::from(read) * MAY_READ + u16::from(write) * MAY_WRITE;
+        let sysctl = self.sysctl?;
+        Some(sysctl.permits(self.file.as_ref(), wanted))
+    }
+    /// `proc_sys_setattr`.
+    fn set_owners<'a>(&'a self, _uid: u32, _gid: u32) -> FsFuture<'a, ()> {
+        Box::pin(async move { Err(self.setattr_error()) })
+    }
+    fn set_perms<'a>(&'a self, _perms: u16) -> FsFuture<'a, ()> {
+        Box::pin(async move { Err(self.setattr_error()) })
     }
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        let writable = self.file.writable();
-        let result = if writable {
-            self.file.write_at(offset, buf)
+        let result = if self.file.writable() {
+            self.may_call(MAY_WRITE)
+                .and_then(|()| self.file.write_at(offset, buf))
         } else {
             Err(FsError::ReadOnly)
         };
@@ -2159,6 +2265,9 @@ impl core::fmt::Debug for ProcStaticFile {
 }
 
 impl FileOps for ProcStaticFile {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn ino(&self) -> u64 {
         proc_static_ino(PROC_ROOT_INO, self.name)
     }
@@ -2523,6 +2632,9 @@ impl core::fmt::Debug for ProcPidFile {
 }
 
 impl FileOps for ProcPidFile {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         process_inode_key(self.task, self.ino)
     }
@@ -2729,6 +2841,8 @@ pub(crate) struct ProcDirMarker {
     pub(crate) attrs: crate::InodeAttrs,
     /// Resolve task credentials at stat time, including after setuid/setgid.
     pub(crate) owner_pid: Option<u64>,
+    /// Whose the directory is where it is no task's.
+    pub(crate) owners: (u32, u32),
     pub(crate) perms: u16,
 }
 
@@ -2738,6 +2852,7 @@ impl ProcDirMarker {
             ino,
             attrs: proc_attrs(),
             owner_pid: None,
+            owners: (0, 0),
             perms: Mode::DIR_RO.perms,
         }
     }
@@ -2756,7 +2871,7 @@ impl ProcDirMarker {
 
 impl FileOps for ProcDirMarker {
     fn owners(&self) -> (u32, u32) {
-        self.owner_pid.map_or((0, 0), task_file_owners)
+        self.owner_pid.map_or(self.owners, task_file_owners)
     }
     fn ino(&self) -> u64 {
         self.ino
@@ -2814,6 +2929,9 @@ impl ProcPidDir {
 }
 
 impl DirOps for ProcPidDir {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         process_inode_key(self.task, self.ino())
     }
@@ -2923,6 +3041,9 @@ const NS_NAMES: &[(&str, u8)] = &[
 ];
 
 impl DirOps for ProcNsDir {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         process_inode_key(self.task, self.ino)
     }
@@ -3016,6 +3137,9 @@ struct ProcAttrDir {
 }
 
 impl DirOps for ProcAttrDir {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         process_inode_key(self.pid, self.ino)
     }
@@ -3189,6 +3313,9 @@ impl FileOps for ProcTimensOffsets {
 pub(crate) struct ProcRoot;
 
 impl DirOps for ProcRoot {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn ino(&self) -> u64 {
         PROC_ROOT_INO
     }
@@ -3267,6 +3394,7 @@ impl DirOps for ProcRoot {
                         ProcNodeSnapshot::File(f) => Arc::new(ProcDynFile {
                             file: f,
                             ino: registry_ino(&[name]),
+                            sysctl: None,
                         }) as Arc<dyn FileOps>,
                         ProcNodeSnapshot::Dir(_) => {
                             Arc::new(ProcDirMarker::new(registry_ino(&[name]))) as Arc<dyn FileOps>
@@ -3304,7 +3432,7 @@ impl DirOps for ProcRoot {
         }
         if name == "self" {
             // /proc/self resolves to the calling task's in-namespace pid translated to outer pid.
-            return Some(Arc::new(ProcPidDir::of_process(self_outer_pid())));
+            return Some(Arc::new(ProcPidDir::of_process(self_outer_pid()?)));
         }
         if name == "thread-self" {
             // /proc/thread-self → <tgid>/task/<tid> of the CALLING thread
@@ -3312,7 +3440,7 @@ impl DirOps for ProcRoot {
             // view ProcTaskDir lists, so a sibling thread lands on its own
             // entry rather than the leader's.
             let dir = pid_ext::ProcTaskDir {
-                pid: self_outer_pid(),
+                pid: self_outer_pid()?,
             };
             return dir.lookup_dir(&current_tid().to_string());
         }
@@ -3552,9 +3680,16 @@ fn in_callers_net(file: &dyn ProcFile) -> bool {
 }
 
 impl DirOps for ProcDynamicDir {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn ino(&self) -> u64 {
         let comps: Vec<&str> = self.path_components.iter().map(String::as_str).collect();
         registry_ino(&comps)
+    }
+    fn dir_owners(&self) -> (u32, u32) {
+        let comps: Vec<&str> = self.path_components.iter().map(String::as_str).collect();
+        SysctlRoot::of(&comps).map_or((0, 0), SysctlRoot::owners)
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
         proc_attrs()
@@ -3571,9 +3706,13 @@ impl DirOps for ProcDynamicDir {
             Some(ProcNodeSnapshot::File(file)) if !in_callers_net(file.as_ref()) => None,
             Some(ProcNodeSnapshot::File(file)) => {
                 let file = file.net_view(None).unwrap_or(file);
-                Some(Arc::new(ProcDynFile { file, ino }))
+                let sysctl = SysctlRoot::of(&path);
+                Some(Arc::new(ProcDynFile { file, ino, sysctl }))
             }
-            Some(ProcNodeSnapshot::Dir(_)) => Some(Arc::new(ProcDirMarker::new(ino))),
+            Some(ProcNodeSnapshot::Dir(_)) => Some(Arc::new(ProcDirMarker {
+                owners: SysctlRoot::of(&path).map_or((0, 0), SysctlRoot::owners),
+                ..ProcDirMarker::new(ino)
+            })),
             None => None,
         }
     }
@@ -3644,6 +3783,9 @@ struct ProcPidNetDir {
 }
 
 impl DirOps for ProcPidNetDir {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         process_inode_key(self.outer_id, self.ino)
     }
@@ -3668,6 +3810,7 @@ impl DirOps for ProcPidNetDir {
         Some(Arc::new(ProcDynFile {
             file,
             ino: registry_ino(&path),
+            sysctl: None,
         }))
     }
     fn lookup_dir(&self, _name: &str) -> Option<Arc<dyn DirOps>> {
@@ -3722,6 +3865,8 @@ pub fn poll_once<F: core::future::Future>(fut: F) -> Option<F::Output> {
 #[derive(Debug)]
 pub struct ProcFs;
 
+pub mod view;
+
 impl FsInstance for ProcFs {
     fn root(&self) -> Arc<dyn DirOps> {
         Arc::new(ProcRoot)
@@ -3733,6 +3878,10 @@ impl FsInstance for ProcFs {
     }
     fn inode_identity(&self) -> usize {
         crate::shared_inodes::PROC
+    }
+    /// `proc_get_tree`: every mount makes one.
+    fn superblock_identity(&self) -> (usize, u64) {
+        (self.backing_identity(), 0)
     }
 }
 

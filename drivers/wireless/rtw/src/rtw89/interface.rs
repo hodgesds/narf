@@ -1999,6 +1999,7 @@ pub(super) fn publish<I: Io + 'static>(device: Arc<Device<I>>) -> Result<(), Err
         super::endpoints::remove(Arc::as_ptr(&device) as *const ());
         return Err(Error::Profile);
     }
+    let _setup = narf_net::iface::DriverSetup::begin();
     narf_net::iface::register_with_context(
         &device.name,
         device.local,

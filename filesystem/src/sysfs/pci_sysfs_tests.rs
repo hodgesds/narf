@@ -601,10 +601,11 @@ kernel_test_in!("filesystem/sysfs_pci", smoke_sysfs_pci_deferred_updates);
 /// written to a `uevent` file name those actions.
 fn smoke_sysfs_pci_bind_uevents() -> TestResult {
     use crate::uevent::{UeventAction, UeventReader};
+    let action_of = |data| crate::uevent::parse_synth(data).map(|(action, _)| action);
     if UeventAction::Bind.as_str() != "bind"
         || UeventAction::Unbind.as_str() != "unbind"
-        || crate::sysfs::uevent_action_from_write(b"bind\n") != UeventAction::Bind
-        || crate::sysfs::uevent_action_from_write(b"unbind") != UeventAction::Unbind
+        || action_of(b"bind\n") != Some(UeventAction::Bind)
+        || action_of(b"unbind") != Some(UeventAction::Unbind)
     {
         return TestResult::Fail("bind / unbind action strings");
     }

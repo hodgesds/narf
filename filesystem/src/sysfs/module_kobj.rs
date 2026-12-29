@@ -31,8 +31,7 @@ use narf_lib::tcb_arena::TcbVec;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
-    get_or_create_child, get_root, kobject_add_fallible_attr, kobject_emit_uevent_from_write,
-    Kobject,
+    get_or_create_child, get_root, kobject_add_fallible_attr, kobject_synth_uevent, Kobject,
 };
 use crate::FsError;
 
@@ -53,18 +52,16 @@ pub fn find_module_kobject(name: &str) -> Option<Arc<Kobject>> {
 pub fn module_kobject(name: &str) -> Arc<Kobject> {
     let k = get_or_create_child(&kset(), name);
     if !k.has_attr("uevent") {
-        let weak = Arc::downgrade(&k);
         // module_uevent has no show: reading is refused.
         kobject_add_fallible_attr(&k, "uevent", || Err(FsError::PermissionDenied));
         k.modes.lock().insert("uevent", 0o200);
+        // store_uevent → kobject_synth_uevent. The file does not keep the object.
+        let weak = Arc::downgrade(&k);
         k.store_attrs.lock().insert(
             "uevent",
             crate::published::store(move |data: &[u8]| {
-                // store_uevent → kobject_synth_uevent.
-                if let Some(k) = weak.upgrade() {
-                    kobject_emit_uevent_from_write(&k, data);
-                }
-                Ok(())
+                weak.upgrade()
+                    .map_or(Ok(()), |k| kobject_synth_uevent(&k, data))
             }),
         );
     }

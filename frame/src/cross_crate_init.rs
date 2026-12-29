@@ -222,6 +222,14 @@ fn install_proc_ext_hooks() {
         let nic = narf_net::iface::snapshot_by_sysfs_key(key)?;
         Some(net_iface_info(nic, &narf_wireless::registry::list()))
     });
+    narf_filesystem::sysfs::net_attrs::install_link_settings(|key| {
+        let (speed, duplex) = narf_net::iface::link_settings(key)?;
+        let duplex = duplex.map(|duplex| match duplex {
+            narf_net::iface::LinkDuplex::Half => narf_filesystem::sysfs::NetDuplex::Half,
+            narf_net::iface::LinkDuplex::Full => narf_filesystem::sysfs::NetDuplex::Full,
+        });
+        Some((speed, duplex))
+    });
     narf_filesystem::sysfs::install_net_iflink_hook(|key| {
         let nic = narf_net::iface::snapshot_by_sysfs_key(key)?;
         Some(narf_net::netlink_route::link_ops::dev_get_iflink(&nic))
@@ -452,12 +460,9 @@ fn net_iface_info(
             || nic.link_layer == narf_net::iface::LinkLayer::Ieee80211Radiotap
             || wireless.iter().any(|iface| iface.name() == nic.name));
     narf_filesystem::sysfs::NetIfaceInfo {
-        loopback: nic.name == "lo",
-        link: narf_filesystem::sysfs::NetLinkType {
-            arphrd: nic.dev_type.arphrd,
-            addr_len: nic.dev_type.addr_len,
-            flags: nic.dev_type.flags,
-        },
+        arphrd: nic.hatype(),
+        addr_len: nic.addr_len(),
+        broadcast: nic.broadcast(),
         key: narf_net::iface::sysfs_key(nic.net_ns_id, &nic.name).into_owned(),
         net_ns: nic.net_ns_id,
         name: alloc::string::String::from(&*nic.ifname),
@@ -467,8 +472,7 @@ fn net_iface_info(
         link_up: nic.link_up,
         carrier: nic.carrier,
         ifindex: nic.ifindex,
-        promisc: nic.promisc,
-        allmulti: nic.allmulti,
+        flags: nic.flags(),
         name_assign_type: nic.name_assign_type,
         addr_assign_type: nic.addr_assign_type,
         dev_id: nic.dev_id,
@@ -480,11 +484,6 @@ fn net_iface_info(
         carrier_changes: nic.carrier_changes,
         carrier_up_count: nic.carrier_up_count,
         carrier_down_count: nic.carrier_down_count,
-        speed_mbps: nic.speed_mbps,
-        duplex: nic.duplex.map(|duplex| match duplex {
-            narf_net::iface::LinkDuplex::Half => narf_filesystem::sysfs::NetDuplex::Half,
-            narf_net::iface::LinkDuplex::Full => narf_filesystem::sysfs::NetDuplex::Full,
-        }),
         ifalias: nic.ifalias,
         tx_queue_len: nic.tx_queue_len,
         gro_flush_timeout_ns: nic.gro_flush_timeout_ns,
@@ -551,9 +550,10 @@ fn bond_store_errno(errno: i32) -> narf_filesystem::FsError {
     }
 }
 
+const CAP_NET_ADMIN: u32 = 12;
+
 /// `capable(CAP_NET_ADMIN)` of the task reading a file.
 fn caller_net_admin() -> bool {
-    const CAP_NET_ADMIN: u32 = 12;
     narf_filesystem::caller_capable(CAP_NET_ADMIN)
 }
 
@@ -587,13 +587,8 @@ fn install_procfs_net_hooks() {
             narf_net::bonding::bonding_sysfs_store(bond, attr, buf).map_err(bond_store_errno)
         },
         flags: |name| {
-            let noarp = if narf_net::ipvlan::is_noarp(name) {
-                narf_net::netlink_route::IFF_NOARP
-            } else {
-                0
-            };
             let uid = narf_net::iface::uid_of(name);
-            noarp | uid.map_or(0, |uid| narf_net::bonding::dev_flags(name, uid))
+            uid.map_or(0, |uid| narf_net::bonding::dev_flags(name, uid))
         },
         slave_attrs: narf_net::bonding::BOND_SLAVE_SYSFS_ATTRS,
         slave_show: narf_net::bonding::bonding_slave_sysfs_show,
@@ -610,7 +605,10 @@ fn install_procfs_net_hooks() {
             attrs: narf_net::bridge::BRPORT_SYSFS_ATTRS,
             show: narf_net::bridge::brport_sysfs_show,
             store: |port, attr, buf| {
-                if !caller_net_admin() {
+                // `brport_store`: over the network namespace of the port.
+                let net_ns_id =
+                    narf_net::iface::net_ns_of(port).ok_or(narf_filesystem::FsError::NoDevice)?;
+                if !narf_userspace::handlers::net_ns_capable(net_ns_id, CAP_NET_ADMIN) {
                     return Err(narf_filesystem::FsError::OperationNotPermitted);
                 }
                 narf_net::bridge::brport_sysfs_store(port, attr, buf).map_err(|errno| match errno {
@@ -621,7 +619,10 @@ fn install_procfs_net_hooks() {
             bridge_attrs: narf_net::bridge::BRIDGE_SYSFS_ATTRS,
             bridge_show: narf_net::bridge::bridge_sysfs_show,
             bridge_store: |name, attr, buf| {
-                if !caller_net_admin() {
+                // `store_bridge_parm`: over the network namespace of the bridge.
+                let net_ns_id =
+                    narf_net::iface::net_ns_of(name).ok_or(narf_filesystem::FsError::NoDevice)?;
+                if !narf_userspace::handlers::net_ns_capable(net_ns_id, CAP_NET_ADMIN) {
                     return Err(narf_filesystem::FsError::OperationNotPermitted);
                 }
                 narf_net::bridge::bridge_sysfs_store(name, attr, buf).map_err(|errno| match errno {
@@ -636,12 +637,6 @@ fn install_procfs_net_hooks() {
     ));
     narf_net::bridge::install_port_sysfs_hook(narf_filesystem::sysfs::sync_bridge_port);
     narf_filesystem::sysfs::install_net_dev_attrs(narf_filesystem::sysfs::NetDevAttrHooks {
-        change_carrier: |key, carrier| {
-            if !caller_net_admin() {
-                return Err(narf_filesystem::FsError::OperationNotPermitted);
-            }
-            narf_net::iface::sysfs_change_carrier(key, carrier).map_err(bond_store_errno)
-        },
         tun_attr: narf_net::tun_pi::tun_sysfs_show,
     });
     // /dev/net/tun (#4092): chardev hooks into the tun device core.
