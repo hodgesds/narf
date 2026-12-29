@@ -16,8 +16,6 @@ use crate::mt7921::{packet_tx, registers, regs::*};
 use crate::platform::bus::{BusDevice, DeviceCap, MmioRegion};
 use crate::platform::dma::DmaBuffer;
 use alloc::{collections::VecDeque, sync::Arc, vec, vec::Vec};
-#[cfg(not(target_arch = "aarch64"))]
-use core::sync::atomic::fence;
 use core::sync::atomic::Ordering;
 
 #[path = "ap_timing.rs"]
@@ -37,17 +35,7 @@ mod wake;
 // A CPU atomic fence is inner-shareable on ARM. Device ownership also needs
 // the outer-shareable domain used by PCI DMA (Linux dma_rmb/dma_wmb).
 fn dma_barrier() {
-    #[cfg(target_arch = "aarch64")]
-    {
-        core::sync::atomic::compiler_fence(Ordering::SeqCst);
-        // SAFETY: DMB only orders accesses; no register or memory operand.
-        unsafe {
-            core::arch::asm!("dmb osh", options(nostack, preserves_flags));
-        }
-        core::sync::atomic::compiler_fence(Ordering::SeqCst);
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    fence(Ordering::SeqCst);
+    narf_driver_macros::barrier::dma_mb();
 }
 
 #[derive(Clone, Copy)]

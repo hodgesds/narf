@@ -251,6 +251,10 @@ impl<T: ?Sized> SpinLock<T> {
     #[inline]
     #[track_caller]
     pub fn lock_nested(&self, _: IrqsEnabled, nest: u8) -> SpinLockGuard<'_, T, IrqsEnabled> {
+        // Pinned before the lock can be won (Linux `__raw_spin_lock`): a
+        // holder that the timer takes off the CPU leaves everyone else
+        // spinning until it runs again.
+        let pin = PreemptPin::new();
         lockdep::before(&self.map, nest);
         let mut wait = Contention::NONE;
         let mut spins: u32 = 0;
@@ -265,7 +269,7 @@ impl<T: ?Sized> SpinLock<T> {
             }
         }
         wait.end();
-        let held = HeldPlainLock::take();
+        let held = HeldPlainLock::take(pin);
         lockdep::taken(&self.map, nest, true);
         SpinLockGuard {
             lock: self,
@@ -295,6 +299,7 @@ impl<T: ?Sized> SpinLock<T> {
     #[inline]
     #[track_caller]
     pub fn try_lock(&self, _: IrqsEnabled) -> Option<SpinLockGuard<'_, T, IrqsEnabled>> {
+        let pin = PreemptPin::new();
         if self
             .locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
@@ -302,7 +307,7 @@ impl<T: ?Sized> SpinLock<T> {
         {
             return None;
         }
-        let held = HeldPlainLock::take();
+        let held = HeldPlainLock::take(pin);
         lockdep::taken(&self.map, 0, false);
         Some(SpinLockGuard {
             lock: self,
@@ -636,7 +641,7 @@ impl<T: ?Sized> Drop for IrqSafeSpinLockGuard<'_, T> {
 /// and `plain_spinlocks_held` on the CPU it resumed on would read 0 —
 /// inline reclaim would then run under a held lock. Linux closes
 /// this by disabling preemption in `spin_lock`; so does
-/// [`HeldPlainLock::take`], through the scheduler-installed hook
+/// [`PreemptPin`], through the scheduler-installed hook
 /// below (this crate sits below the scheduler). Until the hook is
 /// installed no task can be preempted or migrated, so the count is
 /// already exact.
@@ -669,39 +674,57 @@ fn plain_lock_preempt(disable: bool) {
     }
 }
 
+/// One level of the installed preemption hook: the timer does not take the
+/// running task off this CPU until it drops.
+struct PreemptPin;
+
+impl PreemptPin {
+    #[inline(always)]
+    fn new() -> Self {
+        plain_lock_preempt(true);
+        Self
+    }
+}
+
+impl Drop for PreemptPin {
+    #[inline(always)]
+    fn drop(&mut self) {
+        plain_lock_preempt(false);
+    }
+}
+
 /// A plain-lock guard's part in its CPU's held count, and in that
 /// CPU's preemption depth.
 struct HeldPlainLock {
     #[cfg(all(not(test), target_os = "none"))]
     cpu: usize,
+    /// Last, so that it drops after the count is gone: a migration the
+    /// moment preemption returns must not carry a stale count with it.
+    _pin: PreemptPin,
 }
 
 impl HeldPlainLock {
+    /// Count the lock that the caller won under `pin`. The holder stays on
+    /// this CPU until the guard drops, so the count and every
+    /// `plain_spinlocks_held` read by the holder name the same cell.
     #[inline(always)]
-    fn take() -> Self {
-        // Pin first, count second: once preemption is off the holder
-        // stays on this CPU until `release`, so the count below and
-        // every `plain_spinlocks_held` read by the holder name the
-        // same cell. Migrating before this point (while spinning for
-        // the lock) is harmless — nothing is counted yet.
-        plain_lock_preempt(true);
+    fn take(pin: PreemptPin) -> Self {
         #[cfg(all(not(test), target_os = "none"))]
         {
             let cpu = crate::percpu::current_cpu();
             PLAIN_LOCKS_HELD[cpu].0.fetch_add(1, Ordering::Relaxed);
-            Self { cpu }
+            Self { cpu, _pin: pin }
         }
         #[cfg(not(all(not(test), target_os = "none")))]
-        Self {}
+        Self { _pin: pin }
     }
 
+    /// The lock is free again. The pin goes when the guard's fields drop,
+    /// right after its `Drop`.
     #[inline(always)]
     fn release(&self) {
         #[cfg(all(not(test), target_os = "none"))]
         PLAIN_LOCKS_HELD[self.cpu].0.fetch_sub(1, Ordering::Relaxed);
-        // Unpin last, after the count is gone: a migration the moment
-        // preemption returns must not carry a stale count with it.
-        plain_lock_preempt(false);
     }
 }
 
@@ -755,20 +778,23 @@ pub fn plain_spinlocks_held() -> Option<u32> {
 //
 // `with_shared_alloc` is the ownership declaration for one
 // synchronous stretch: allocations inside it land in shared
-// (FRAME-keyed) memory whatever domain is current. It swaps only
-// the allocator-routing domain byte; hardware rights are untouched
+// (FRAME-keyed) memory whatever domain is current. It changes only
+// what the allocator is routed by; hardware rights are untouched
 // (FRAME is reachable inside every admitted scope, so nothing
 // widens), and a domain/module/BPF scope opened inside the window
-// still routes its own allocations to its domain, restoring FRAME
-// on exit. The window must not span a context switch or `.await`
-// (the byte is per-CPU, like a domain scope), and the closure must
-// allocate only the shared object it declares — no callbacks into
-// domain code that expect domain-keyed private allocation, which
-// would silently become shared and uncharged. Only the routing
-// byte swaps: the scheduler's authority domain and hardware rights
-// still name the caller's domain, so capability checks under the
-// window see the true caller; `current_domain()` readers see
-// FRAME and must not make authority decisions from it here. Where a typed
+// still routes its own allocations to its domain: a scope sets the
+// open windows aside when it starts and puts them back when it ends
+// (`narf_arch::routing`). An interrupt taken inside the window does
+// the same. The window must not span an `.await` unless a guard that
+// the task holds keeps it open (`SharedMutex`): the scheduler then
+// carries it with the task. The closure must allocate only the
+// shared object it declares. A callback into domain code that opens
+// no scope of its own would silently become shared and uncharged.
+// The reported domain, the scheduler's authority domain and the
+// hardware rights still name the caller's domain, so capability
+// checks under the window see the true caller; `current_domain()`
+// readers see FRAME and must not make authority decisions from it
+// here. Where a typed
 // container can carry the ownership instead, prefer
 // `narf_memory::SharedAlloc` (the `alloc_shared` seam); this window
 // exists for the containers that cannot (`BTreeMap`, `String`,
@@ -821,6 +847,21 @@ pub fn with_shared_alloc<R>(f: impl FnOnce() -> R) -> R {
     }
     let _restore = Restore;
     f()
+}
+
+/// `Arc::new(value)` in shared memory: for an object that code of
+/// another domain clones, drops or calls through, above all one that is
+/// about to become an `Arc<dyn Trait>` in a registry. What `value`
+/// already holds stays where it was allocated.
+#[inline]
+pub fn shared_arc<T>(value: T) -> alloc::sync::Arc<T> {
+    with_shared_alloc(|| alloc::sync::Arc::new(value))
+}
+
+/// `Box::new(value)` in shared memory. See [`shared_arc`].
+#[inline]
+pub fn shared_box<T>(value: T) -> alloc::boxed::Box<T> {
+    with_shared_alloc(|| alloc::boxed::Box::new(value))
 }
 
 /// An [`IrqSafeSpinLock`] for kernel-global registries: every
@@ -1576,10 +1617,13 @@ impl<T: ?Sized> TicketSpinLock<T> {
     #[inline]
     #[track_caller]
     pub fn lock(&self, _: IrqsEnabled) -> TicketSpinLockGuard<'_, T, IrqsEnabled> {
+        // Pinned before the ticket is taken: the queue moves past a ticket
+        // only when its owner runs.
+        let pin = PreemptPin::new();
         lockdep::before(&self.map, 0);
         let ticket = self.take_ticket();
         self.wait_for_ticket(ticket);
-        let held = HeldPlainLock::take();
+        let held = HeldPlainLock::take(pin);
         lockdep::taken(&self.map, 0, true);
         TicketSpinLockGuard {
             lock: self,
@@ -1593,10 +1637,11 @@ impl<T: ?Sized> TicketSpinLock<T> {
     #[inline]
     #[track_caller]
     pub fn try_lock(&self, _: IrqsEnabled) -> Option<TicketSpinLockGuard<'_, T, IrqsEnabled>> {
+        let pin = PreemptPin::new();
         if !self.try_take_ticket() {
             return None;
         }
-        let held = HeldPlainLock::take();
+        let held = HeldPlainLock::take(pin);
         lockdep::taken(&self.map, 0, false);
         Some(TicketSpinLockGuard {
             lock: self,
@@ -1871,8 +1916,18 @@ impl Once {
     }
 
     /// Run `init` exactly once, the first time any caller reaches this call.
-    /// Other callers spin until initialisation finishes.
+    /// Other callers spin until initialisation finishes, so `init` must not
+    /// sleep, and the timer does not take its caller off the CPU: a waiter
+    /// that cannot be preempted would spin where `init` has to go on. Not for
+    /// an interrupt handler, which may have interrupted the claimer: like
+    /// Linux's `DO_ONCE_SLEEPABLE`, this leaves interrupts on for an `init`
+    /// that takes long. [`Self::call_once_irqsafe`] keeps them off.
     pub fn call_once<F: FnOnce()>(&self, init: F) {
+        if self.is_completed() {
+            return;
+        }
+        // Before the claim, or the claimer could lose the CPU in between.
+        let pin = PreemptPin::new();
         match self.state.compare_exchange(
             ONCE_EMPTY,
             ONCE_RUNNING,
@@ -1885,6 +1940,8 @@ impl Once {
             }
             Err(ONCE_DONE) => {}
             Err(_) => {
+                // Only the claimer has to stay.
+                drop(pin);
                 while self.state.load(Ordering::Acquire) != ONCE_DONE {
                     // Drain shootdowns in case this wait runs masked (the
                     // caller may hold IRQs off) — same reasoning as the
@@ -1893,6 +1950,16 @@ impl Once {
                     spin_loop();
                 }
             }
+        }
+    }
+
+    /// [`Self::call_once`] with interrupts off from the claim to the end of
+    /// `init`, as Linux's `DO_ONCE` (`__do_once_start`): a handler that takes
+    /// the CPU never finds the claimer that it interrupted, so handlers may
+    /// call this too. `init` must be short.
+    pub fn call_once_irqsafe<F: FnOnce()>(&self, init: F) {
+        if !self.is_completed() {
+            without_interrupts(|| self.call_once(init));
         }
     }
 
@@ -1938,9 +2005,13 @@ impl<T> OnceLock<T> {
     }
 
     /// Set the value; returns `Err(value)` if already initialised.
+    ///
+    /// The value is stored with interrupts off
+    /// ([`Once::call_once_irqsafe`]), so an interrupt handler may use the
+    /// cell too.
     pub fn set(&self, value: T) -> Result<(), T> {
         let mut value = Some(value);
-        self.once.call_once(|| {
+        self.once.call_once_irqsafe(|| {
             // SAFETY: we're inside the `call_once` winning branch, so this
             // is the sole writer; no reader can observe the cell until
             // `call_once` stores ONCE_DONE.
@@ -2149,6 +2220,80 @@ mod tests {
                 "ticket lock granted out of order"
             );
         }
+    }
+
+    std::thread_local! {
+        /// The lock word that [`probe_hook`] looks at, and what it saw.
+        static PROBE: core::cell::Cell<Option<*const AtomicBool>> =
+            const { core::cell::Cell::new(None) };
+        static PINS: core::cell::RefCell<std::vec::Vec<(bool, bool)>> =
+            const { core::cell::RefCell::new(std::vec::Vec::new()) };
+    }
+
+    /// A preemption hook that notes, for the thread that asked, whether the
+    /// watched word was set each time preemption went off or on.
+    fn probe_hook(disable: bool) {
+        if let Some(word) = PROBE.get() {
+            // SAFETY: the thread that set the probe holds the word for the
+            // whole test, and clears the probe before it goes.
+            let set = unsafe { &*word }.load(Ordering::Acquire);
+            PINS.with_borrow_mut(|pins| pins.push((disable, set)));
+        }
+    }
+
+    fn pins_of(word: &AtomicBool, f: impl FnOnce()) -> std::vec::Vec<(bool, bool)> {
+        set_plain_lock_preempt_hook(probe_hook);
+        PINS.take();
+        PROBE.set(Some(core::ptr::from_ref(word)));
+        f();
+        PROBE.set(None);
+        PINS.take()
+    }
+
+    #[test]
+    fn a_plain_lock_is_never_held_unpinned() {
+        let lock = SpinLock::new(());
+        // Off before the lock is won, on again after it is free.
+        let pins = pins_of(&lock.locked, || drop(lock.lock(IrqsEnabled)));
+        assert_eq!(pins, [(true, false), (false, false)]);
+        let pins = pins_of(&lock.locked, || drop(lock.try_lock(IrqsEnabled)));
+        assert_eq!(pins, [(true, false), (false, false)]);
+        // A try that fails leaves no pin behind.
+        let held = lock.lock(IrqsEnabled);
+        let pins = pins_of(&lock.locked, || {
+            assert!(lock.try_lock(IrqsEnabled).is_none());
+        });
+        assert_eq!(pins, [(true, true), (false, true)]);
+        drop(held);
+    }
+
+    #[test]
+    fn a_ticket_lock_is_pinned_while_it_waits_and_holds() {
+        let lock = TicketSpinLock::new(());
+        let word = AtomicBool::new(false);
+        let pins = pins_of(&word, || {
+            let guard = lock.lock(IrqsEnabled);
+            word.store(true, Ordering::Release);
+            assert!(lock.try_lock(IrqsEnabled).is_none());
+            word.store(false, Ordering::Release);
+            drop(guard);
+        });
+        assert_eq!(
+            pins,
+            [(true, false), (true, true), (false, true), (false, false)]
+        );
+    }
+
+    #[test]
+    fn a_once_claimer_is_pinned_until_it_is_done() {
+        let once = Once::new();
+        let running = AtomicBool::new(false);
+        let pins = pins_of(&running, || {
+            once.call_once(|| running.store(true, Ordering::Release));
+            // Done: no claim, no pin.
+            once.call_once(|| unreachable!());
+        });
+        assert_eq!(pins, [(true, false), (false, true)]);
     }
 
     #[test]

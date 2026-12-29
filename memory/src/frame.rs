@@ -10461,6 +10461,33 @@ pub(crate) fn system_ram_intersects(start: u64, len: u64) -> bool {
         .any(|r| overlaps(r.start, r.len))
 }
 
+/// Whether `[start, start + len)` touches RAM the kernel uses: its image,
+/// a range donated to the allocator, or hotplugged memory. Unlike
+/// [`system_ram_intersects`], ACPI RAM the firmware kept does not count.
+pub(crate) fn kernel_ram_intersects(start: u64, len: u64) -> bool {
+    let Some(end) = start.checked_add(len) else {
+        return true;
+    };
+    let (image_start, image_end) = crate::kaslr::image_phys_bounds();
+    if image_start < end && start < image_end {
+        return true;
+    }
+    let overlaps = |range_start: u64, range_len: u64| {
+        range_start < end && start < range_start.saturating_add(range_len)
+    };
+    if BOOT_MEMORY_RANGES
+        .lock()
+        .iter()
+        .any(|&(s, n)| overlaps(s, n))
+    {
+        return true;
+    }
+    HOTPLUG_RANGES
+        .lock()
+        .iter()
+        .any(|r| overlaps(r.start, r.len))
+}
+
 pub fn hotplug_node_for_phys(addr: u64) -> Option<usize> {
     HOTPLUG_RANGES
         .lock()

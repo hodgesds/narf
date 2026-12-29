@@ -58,7 +58,7 @@ use core::sync::atomic::{AtomicI32, Ordering};
 
 use narf_filesystem::sysfs::{kobject_add_attr_mode, kobject_add_writable_attr, Kobject};
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::usb_intf::{key, DevKey};
 use crate::usbdev::{RootHub, UsbDev};
@@ -85,7 +85,7 @@ pub fn policy_from_param(param: i32) -> u32 {
 }
 
 /// `hcd->dev_policy` per bus number, set the first time the bus is seen.
-static BUS_POLICY: IrqSafeSpinLock<Vec<(u8, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static BUS_POLICY: SharedRegistryLock<Vec<(u8, u32)>> = SharedRegistryLock::new(Vec::new());
 
 /// A bus's root hub state.
 #[derive(Copy, Clone, Debug)]
@@ -100,7 +100,7 @@ pub(crate) struct Bus {
     intf_default: bool,
 }
 
-static BUSES: IrqSafeSpinLock<Vec<Bus>> = IrqSafeSpinLock::new(Vec::new());
+static BUSES: SharedRegistryLock<Vec<Bus>> = SharedRegistryLock::new(Vec::new());
 
 pub(crate) fn with_bus<R>(busnum: u8, f: impl FnOnce(&mut Bus) -> R) -> R {
     let mut g = BUSES.lock();
@@ -162,10 +162,11 @@ impl Decision {
     }
 }
 
-static DEVICES: IrqSafeSpinLock<Vec<Decision>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<Decision>> = SharedRegistryLock::new(Vec::new());
 
 /// `intf->authorized` of each interface of each configured device.
-static INTERFACES: IrqSafeSpinLock<Vec<(DevKey, u8, bool)>> = IrqSafeSpinLock::new(Vec::new());
+static INTERFACES: SharedRegistryLock<Vec<(DevKey, u8, bool)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Interface work for the supervisor.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -176,7 +177,7 @@ pub enum Job {
     Probe(DevKey, u8),
 }
 
-static JOBS: IrqSafeSpinLock<Vec<Job>> = IrqSafeSpinLock::new(Vec::new());
+static JOBS: SharedRegistryLock<Vec<Job>> = SharedRegistryLock::new(Vec::new());
 
 fn kick(controller: u8) {
     if let Some(c) = crate::xhci::controller_by_id(controller) {

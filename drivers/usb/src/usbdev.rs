@@ -37,7 +37,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, SharedRegistryLock};
 
 use crate::usb_quirks::flags as quirks;
 use crate::xhci::{route_port, PortSpeed, Route, Xhci};
@@ -106,7 +106,7 @@ pub struct UsbDev {
     /// enumeration unless `USB_QUIRK_CONFIG_INTF_STRINGS` (Linux caches
     /// them in `usb_set_configuration` / `usb_create_sysfs_intf_files`).
     pub strings: Vec<(u8, String)>,
-    state: IrqSafeSpinLock<DevState>,
+    state: SharedRegistryLock<DevState>,
 }
 
 impl UsbDev {
@@ -374,7 +374,7 @@ fn usb3_port(xhci: &Xhci, port: u8) -> bool {
 
 /// `busmap` (`usb_register_bus`): bus N is entry N - 1, its controller and
 /// whether it is the USB 3 one. A bus keeps its number.
-static BUS_NUMBERS: IrqSafeSpinLock<Vec<(u8, bool)>> = IrqSafeSpinLock::new(Vec::new());
+static BUS_NUMBERS: SharedRegistryLock<Vec<(u8, bool)>> = SharedRegistryLock::new(Vec::new());
 
 /// The number of a controller's bus, given when it is first asked for.
 fn bus_number(controller: u8, usb3: bool) -> u8 {
@@ -581,7 +581,7 @@ pub fn root_hub_record(hub: &RootHub) -> UsbDev {
         product: None,
         serial: None,
         strings: Vec::new(),
-        state: IrqSafeSpinLock::new(DevState {
+        state: SharedRegistryLock::new(DevState {
             config: 0,
             claims: Vec::new(),
             alts: Vec::new(),
@@ -599,7 +599,7 @@ struct BusMap {
     next: u8,
 }
 
-static DEVMAPS: IrqSafeSpinLock<Vec<BusMap>> = IrqSafeSpinLock::new(Vec::new());
+static DEVMAPS: SharedRegistryLock<Vec<BusMap>> = SharedRegistryLock::new(Vec::new());
 
 /// `choose_devnum`: the first free number at or after `devnum_next`,
 /// wrapping to 1; `devnum_next` moves past it (back to 1 after 127).
@@ -637,7 +637,7 @@ pub fn free_devnum(busnum: u8, devnum: u8) {
 
 // ── Registry ─────────────────────────────────────────────────────────
 
-static DEVICES: IrqSafeSpinLock<Vec<Arc<UsbDev>>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<Arc<UsbDev>>> = SharedRegistryLock::new(Vec::new());
 
 /// Fetch configuration descriptor `index` in full, with the device's
 /// quirks (`usb_get_configuration`): `WINDOWS_CONFIG_REQ_SIZE` asks for
@@ -754,7 +754,7 @@ pub async fn register(
     let vid = u16::from_le_bytes([descriptor[8], descriptor[9]]);
     q |= crate::usb_quirks::interface_quirks(vid, &configs, q & quirks::HONOR_BNUMINTERFACES != 0);
     crate::usb_quirks::set(key, q);
-    let dev = Arc::new(UsbDev {
+    let dev = shared_arc(UsbDev {
         controller: xhci.id(),
         slot,
         generation,
@@ -774,7 +774,7 @@ pub async fn register(
         product,
         serial,
         strings,
-        state: IrqSafeSpinLock::new(DevState {
+        state: SharedRegistryLock::new(DevState {
             config: 0,
             claims: Vec::new(),
             alts: Vec::new(),
@@ -824,7 +824,7 @@ pub(crate) async fn register_legacy(
             }
         }
     }
-    let dev = Arc::new(UsbDev {
+    let dev = shared_arc(UsbDev {
         controller,
         slot,
         generation,
@@ -844,7 +844,7 @@ pub(crate) async fn register_legacy(
         product,
         serial,
         strings,
-        state: IrqSafeSpinLock::new(DevState {
+        state: SharedRegistryLock::new(DevState {
             config: 0,
             claims: Vec::new(),
             alts: Vec::new(),
@@ -946,7 +946,7 @@ pub fn __spec_for_test(spec: UsbDevSpec) -> UsbDev {
         product: None,
         serial: None,
         strings: Vec::new(),
-        state: IrqSafeSpinLock::new(DevState {
+        state: SharedRegistryLock::new(DevState {
             config: spec.config,
             claims: Vec::new(),
             alts: Vec::new(),

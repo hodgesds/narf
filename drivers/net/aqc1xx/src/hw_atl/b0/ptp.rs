@@ -19,8 +19,7 @@
 //! instead (`aq_ring_hwts_rx_clean`).
 
 #![allow(dead_code)]
-
-use core::sync::atomic::{compiler_fence, Ordering};
+use narf_driver_macros::barrier::dma_wmb;
 
 use crate::aq_phy::{aq_phy_read_reg, aq_phy_write_reg};
 use crate::hw::{
@@ -321,7 +320,7 @@ pub fn hw_atl_b0_hw_ring_hwts_rx_fill(hw: &mut AqHw, ring: &mut AqRing) -> AqRes
         ring.sw_tail = ring.next_dx(ring.sw_tail);
     }
     // Make sure descriptors are updated before bump tail.
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
 
     llh::reg_rx_dma_desc_tail_ptr_set(hw, ring.sw_tail, ring.idx);
 

@@ -119,6 +119,7 @@ pub mod pcie_dpc;
 pub mod pcie_port;
 pub mod pcie_recovery;
 pub mod pm_qos;
+pub mod ports;
 /// Matching devices with drivers that turn up in any order.
 pub mod probe_slot;
 pub mod registry;
@@ -142,8 +143,9 @@ pub mod aarch64;
 
 pub use addr::{BusAddr, PcieAddr};
 pub use bar::{
-    allocate_pci_mmio, assign_unprogrammed_bars, init_mmio_pool, init_mmio_pool_window, map_bar,
-    map_bar_control, read_bar, AssignError, Bar, BarError, BarKind, MmioRegion, NUM_BARS,
+    allocate_pci_mmio, assign_unprogrammed_bars, claim_firmware, claim_mmio, init_mmio_pool,
+    init_mmio_pool_window, map_bar, map_bar_control, map_firmware_shared, map_mmio_shared,
+    read_bar, AssignError, Bar, BarError, BarKind, MmioClaim, MmioRegion, NUM_BARS,
 };
 pub use device::{BusDevice, BusKind, DeviceId};
 pub use driver_match::{
@@ -178,6 +180,7 @@ pub use hotplug::{dispatch_event, register_listener, HotplugError, HotplugEvent,
 pub use msix::{enable_msix, MsixError, MsixTable, MsixVector};
 pub use pci_cfg::{find_by_name as find_pci_device, pci_name};
 pub use pci_driver_core::PciOpError;
+pub use ports::{claim_ports, claim_ports_muxed, hold_io_bar, map_io_bar, PortClaim, PortRegion};
 pub use registry::{
     append_devices, append_devices_parked, boot_dtb, bootstrap_registry_authority, claim_device,
     claim_device_cap, devices, init, snapshot, BusDeviceCap, BusDeviceHandle, BusRegistryCap,

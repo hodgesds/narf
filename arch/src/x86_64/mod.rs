@@ -152,6 +152,16 @@ impl crate::DomainPrimitive for Pks {
     }
 
     #[inline]
+    unsafe fn neutral() -> Self::SavedState {
+        if pks::is_active() {
+            pks::SavedPkrs(pks::pkrs_for_neutral_frame())
+        } else {
+            // SAFETY: PCID path; tolerates the inactive state too.
+            pks::SavedPkrs(unsafe { pcid::neutral() }.0)
+        }
+    }
+
+    #[inline]
     unsafe fn restore(s: Self::SavedState) {
         if pks::is_active() {
             // SAFETY: CR4.PKS is on.
@@ -279,6 +289,12 @@ impl crate::DomainPrimitive for Pcid {
     unsafe fn save() -> Self::SavedState {
         // SAFETY: skeleton no-op.
         unsafe { pcid::save() }
+    }
+
+    #[inline]
+    unsafe fn neutral() -> Self::SavedState {
+        // SAFETY: the caller's contract.
+        unsafe { pcid::neutral() }
     }
 
     #[inline]

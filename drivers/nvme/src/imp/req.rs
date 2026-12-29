@@ -33,13 +33,14 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::Ordering;
 use core::task::{Context, Poll};
 
 use narf_block::{
     BlockCompletion, BlockError, BlockOp, BlockQueue, BlockRequest, BoxedCancel, BoxedCompletion,
     BoxedResult, CancelResult, LbaRange, QueueLimits,
 };
+use narf_driver_macros::barrier::dma_wmb;
 use narf_io::DmaBuffer;
 use narf_lib::cpumask::CpuMask;
 
@@ -277,7 +278,7 @@ pub(crate) fn build_rw_sqe(
     })?;
     // Publish the list entries before the SQE + doorbell that let the
     // controller fetch them.
-    compiler_fence(Ordering::Release);
+    dma_wmb();
     Ok((
         rw_sqe(ns, fua, opcode, lba, n_blocks, pair.prp1, pair.prp2),
         res,
@@ -355,7 +356,7 @@ pub(crate) fn build_rw_sqe_segments(
             (prps[0], dma)
         }
     };
-    compiler_fence(Ordering::Release);
+    dma_wmb();
     Ok((rw_sqe(ns, fua, opcode, lba, n_blocks, prp1, prp2), res))
 }
 
@@ -456,7 +457,7 @@ pub(crate) fn build_discard_sqe(
     }
     // Publish the list before the SQE + doorbell that let the controller
     // fetch it.
-    compiler_fence(Ordering::Release);
+    dma_wmb();
     Ok((
         dsm_sqe(ns.nsid, page.dma_addr().raw(), 1),
         CmdResources {

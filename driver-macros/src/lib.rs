@@ -27,10 +27,17 @@
 //! at build time rather than linking a module entry point into the kernel.
 //!
 //! This crate deliberately depends on nothing: see the crate's `Cargo.toml`.
+//!
+//! [`barrier`] is here for the same reason: a driver that also builds as a
+//! module orders its DMA descriptors in code both builds share, and the
+//! barriers are inlined instructions that add no symbol to the `.ko`.
 
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
+
+#[path = "../../arch/src/barrier.rs"]
+pub mod barrier;
 
 /// Copy the first `N` bytes of `s` into a fixed-size array.
 ///

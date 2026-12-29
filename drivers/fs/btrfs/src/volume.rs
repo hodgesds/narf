@@ -7019,11 +7019,14 @@ impl<B: BlockDevice + 'static> BtrfsVolume<B> {
         chunk: &[u8],
     ) -> Result<(), FsError> {
         let length = format::le64(chunk, 0)?;
-        let _swapping = self.io_ranges.begin_write(logical, length).await;
-        self.state
-            .lock()
-            .chunk_map
-            .replace_chunk_item(logical, chunk)?;
+        {
+            let _swapping = self.io_ranges.begin_write(logical, length).await;
+            self.state
+                .lock()
+                .chunk_map
+                .replace_chunk_item(logical, chunk)?;
+        }
+        // It waits for readers of a file that it removes, who read the volume.
         crate::sysfs::sync_allocation(self);
         Ok(())
     }

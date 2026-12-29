@@ -20480,6 +20480,652 @@ mod dma_addr_source_guard {
         assert!(!mentions("rx_phys", "phys"));
     }
 
+    /// Conversions that yield a dereferenceable pointer or a CPU address, so
+    /// a name bound from one is not a device address.
+    const SANCTIONED: &[&str] = &[
+        "ioremap(",
+        "kernel_ptr",
+        "kernel_mut_ptr",
+        "cpu_ptr",
+        "cpu_mut_ptr",
+        "as_ptr(",
+        "as_mut_ptr(",
+    ];
+
+    /// Statements that turn a device address into a physical one:
+    /// `PhysAddr::new(buf.dma_addr().raw())`, or the same through locals.
+    ///
+    /// The two are equal only without translation. Behind an IOMMU the
+    /// result names some other page of RAM, and `kernel_ptr` then hands out
+    /// a perfectly valid pointer to it, which is how the virtqueue rings
+    /// were written. Taint is followed inside one function, where a local's
+    /// name means one thing.
+    fn device_addresses_used_as_physical(src: &str) -> Vec<String> {
+        // Split so this file does not match its own detector.
+        let phys = concat!("PhysAddr", "::new(");
+        let device = |s: &str| {
+            s.contains(concat!("dma_addr", "()")) || s.contains(concat!("dma_addr", "_at("))
+        };
+        let text = decomment(src);
+        let mut offenders = Vec::new();
+        let mut tainted: Vec<&str> = Vec::new();
+        for stmt in text.split([';', '}', '{']) {
+            if mentions(stmt, "fn") {
+                tainted.clear();
+            }
+            for (at, _) in stmt.match_indices(phys) {
+                let arg = &stmt[at + phys.len()..];
+                let mut depth = 1u32;
+                let end = arg.find(|c: char| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                });
+                let arg = &arg[..end.unwrap_or(arg.len())];
+                if device(arg) || tainted.iter().any(|t| mentions(arg, t)) {
+                    offenders.push(stmt.split_whitespace().collect::<Vec<_>>().join(" "));
+                    break;
+                }
+            }
+            let Some(name) = bound_name(stmt) else {
+                continue;
+            };
+            let dirty = device(stmt) || tainted.iter().any(|t| mentions(stmt, t));
+            tainted.retain(|t| *t != name);
+            if dirty && !SANCTIONED.iter().any(|k| stmt.contains(k)) {
+                tainted.push(name);
+            }
+        }
+        offenders
+    }
+
+    #[test]
+    fn a_device_address_is_followed_into_a_physical_one() {
+        let bad = concat!(
+            "fn f() { let a = buf.dma_addr",
+            "().raw(); let b = a + 16; let p = PhysAddr",
+            "::new(b).kernel_mut_ptr::<u8>(); }",
+        );
+        assert_eq!(device_addresses_used_as_physical(bad).len(), 1);
+        let direct = concat!("let p = PhysAddr", "::new(buf.dma_addr", "_at(8).raw());");
+        assert_eq!(device_addresses_used_as_physical(direct).len(), 1);
+        // The name means something else in the next function, after a new
+        // binding, and as a field.
+        for good in [
+            concat!(
+                "fn f() { let a = buf.dma_addr",
+                "().raw(); } fn g(a: u64) { PhysAddr",
+                "::new(a); }",
+            ),
+            concat!(
+                "let a = buf.dma_addr",
+                "().raw(); let a = frame.raw(); PhysAddr",
+                "::new(a);",
+            ),
+            concat!("let a = buf.dma_addr", "(); PhysAddr", "::new(self.a);"),
+            concat!(
+                "write(REG, buf.dma_addr",
+                "().raw()); PhysAddr",
+                "::new(base);"
+            ),
+        ] {
+            assert!(device_addresses_used_as_physical(good).is_empty(), "{good}");
+        }
+    }
+
+    #[test]
+    fn device_address_is_never_taken_for_a_physical_one() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("cargo narf manifest dir has a workspace grandparent")
+            .to_path_buf();
+        let mut files = Vec::new();
+        rust_sources(&root, &mut files);
+        assert!(files.len() > 100, "the source walk found nothing");
+        let mut offenders = Vec::new();
+        for f in &files {
+            let Ok(raw) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            let name = f.strip_prefix(&root).unwrap_or(f).display();
+            for stmt in device_addresses_used_as_physical(&raw) {
+                offenders.push(format!("{name}: {stmt}"));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "a DEVICE address became a PhysAddr — use the buffer's phys_addr(), \
+             or cpu_ptr/cpu_mut_ptr/_at for CPU access:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// Files whose compiler fences order no memory a device reads: a key wiped
+    /// from the stack, and the fences around one full-system barrier.
+    const COMPILER_FENCE_FILES: &[&str] = &[
+        "drivers/storage/sdhci/src/sdhci/rpmb.rs",
+        "drivers/gpu/src/scanout_access.rs",
+    ];
+
+    /// A driver that means "the device must see this first" needs
+    /// `barrier::dma_wmb` and its siblings. `compiler_fence` in that place
+    /// works on x86_64 and is no barrier at all on aarch64, where the CPU
+    /// reorders what the compiler kept in order. The Intel GPU files use it
+    /// between register accesses, which their accessors order anyway.
+    #[test]
+    fn drivers_do_not_order_a_device_with_a_compiler_fence() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("cargo narf manifest dir has a workspace grandparent")
+            .to_path_buf();
+        let mut files = Vec::new();
+        rust_sources(&root.join("bus/src"), &mut files);
+        rust_sources(&root.join("drivers"), &mut files);
+        assert!(files.len() > 100, "the source walk found nothing");
+        let mut offenders = Vec::new();
+        for f in &files {
+            let name = f.strip_prefix(&root).unwrap_or(f).display().to_string();
+            if name.starts_with("drivers/gpu/src/intel_")
+                || COMPILER_FENCE_FILES.contains(&name.as_str())
+            {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            for (n, line) in raw.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or(line);
+                if code.contains(concat!("compiler_", "fence(")) {
+                    offenders.push(format!("{name}:{}", n + 1));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "use narf_arch::barrier or narf_driver_macros::barrier \
+             (dma_wmb/dma_rmb/dma_mb) to order memory against a device:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// Register accesses whose address is a physical one: an accessor of
+    /// `narf_arch::mmio` given `base.raw()`, or an `MmioRegion` whose
+    /// `virt` is.
+    ///
+    /// The kernel maps no MMIO at its physical address, so such an access
+    /// faults, or reaches whatever user page has that address.
+    fn physical_addresses_used_as_registers(src: &str) -> Vec<String> {
+        let raw = concat!(".raw", "()");
+        let text = decomment(src);
+        let mut offenders = Vec::new();
+        for (at, call) in text.match_indices("mmio::") {
+            let rest = &text[at + call.len()..];
+            let Some(open) = rest.find('(') else {
+                continue;
+            };
+            let name = &rest[..open];
+            let width = name
+                .strip_prefix("read")
+                .or_else(|| name.strip_prefix("write"));
+            if !matches!(width, Some("8" | "16" | "32" | "64")) {
+                continue;
+            }
+            // The address is the first argument.
+            let mut depth = 0u32;
+            let end = rest[open + 1..].find(|c: char| match c {
+                '(' => {
+                    depth += 1;
+                    false
+                }
+                ')' if depth > 0 => {
+                    depth -= 1;
+                    false
+                }
+                ')' | ',' => depth == 0,
+                _ => false,
+            });
+            let arg = &rest[open + 1..];
+            let arg = &arg[..end.unwrap_or(arg.len())];
+            if arg.contains(raw) {
+                offenders.push(format!("mmio::{name}({arg})"));
+            }
+        }
+        for line in text.lines() {
+            let field = line.trim();
+            if field.starts_with("virt: ") && field.contains(raw) {
+                offenders.push(field.to_string());
+            }
+        }
+        offenders
+    }
+
+    #[test]
+    fn a_physical_register_address_is_recognised() {
+        for bad in [
+            concat!("mmio::read32(self.base.raw", "() + off)"),
+            concat!("narf_arch::mmio::write8(\n a.raw", "() + (r << 2), v)"),
+            concat!("virt: phys.raw", "(),"),
+        ] {
+            assert_eq!(physical_addresses_used_as_registers(bad).len(), 1, "{bad}");
+        }
+        for good in [
+            "mmio::read32(self.base + off)",
+            concat!("mmio::write64(self.regs + LO, buf.phys_addr().raw", "())"),
+            concat!("phys: bar.raw", "(),"),
+            "mmio::claim(x)",
+        ] {
+            assert!(
+                physical_addresses_used_as_registers(good).is_empty(),
+                "{good}"
+            );
+        }
+    }
+
+    #[test]
+    fn registers_are_never_reached_at_their_physical_address() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("cargo narf manifest dir has a workspace grandparent")
+            .to_path_buf();
+        let mut files = Vec::new();
+        rust_sources(&root, &mut files);
+        assert!(files.len() > 100, "the source walk found nothing");
+        let mut offenders = Vec::new();
+        for f in &files {
+            let Ok(raw) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            let name = f.strip_prefix(&root).unwrap_or(f).display();
+            for access in physical_addresses_used_as_registers(&raw) {
+                offenders.push(format!("{name}: {access}"));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "a PHYSICAL address is used as a register pointer — map the window with \
+             narf_bus::claim_mmio (devicetree, ACPI) or narf_bus::map_bar (PCI) and \
+             use the region it returns:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// Whether a source maps Device memory with the unchecked `ioremap`.
+    /// `ioremap_window` takes a claimed window, so it does not count.
+    fn maps_device_memory_unchecked(src: &str) -> bool {
+        let text = decomment(src);
+        text.contains(concat!("MmioAttrs::", "Device")) && text.contains(concat!("ior", "emap("))
+    }
+
+    #[test]
+    fn an_unchecked_device_mapping_is_recognised() {
+        assert!(maps_device_memory_unchecked(concat!(
+            "let m = ior",
+            "emap(p, 4096, MmioAttrs::",
+            "Device);"
+        )));
+        assert!(!maps_device_memory_unchecked(concat!(
+            "let m = ioremap_window(&w, MmioAttrs::",
+            "Device);"
+        )));
+        assert!(!maps_device_memory_unchecked(concat!(
+            "let m = ior",
+            "emap(p, 16, MmioAttrs::WriteBack);"
+        )));
+    }
+
+    /// `ioremap` maps what it is told to, System RAM included. A driver's
+    /// register window comes from a devicetree, ACPI or a BAR, so it goes
+    /// through `claim_mmio` or `map_bar`, which refuse a description that
+    /// names RAM or registers that another driver holds.
+    #[test]
+    fn drivers_claim_the_register_windows_they_map() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("cargo narf manifest dir has a workspace grandparent")
+            .to_path_buf();
+        let mut files = Vec::new();
+        rust_sources(&root.join("drivers"), &mut files);
+        assert!(files.len() > 100, "the source walk found nothing");
+        let mut offenders = Vec::new();
+        for f in &files {
+            let Ok(raw) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            if maps_device_memory_unchecked(&raw) {
+                offenders.push(f.strip_prefix(&root).unwrap_or(f).display().to_string());
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "map a register window with narf_bus::claim_mmio or narf_bus::map_bar, and \
+             memory the firmware kept with narf_bus::claim_firmware, not with \
+             ioremap:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// The drivers whose registers lie in a range that another driver holds
+    /// or maps as well, so that they may not reserve it. Each says at the
+    /// call who the others are.
+    const MAPS_REGISTERS_UNRESERVED: [&str; 10] = [
+        "drivers/gpu/src/amdgpu_cp_navi22.rs",
+        "drivers/gpu/src/amdgpu_mes12_hw.rs",
+        "drivers/gpu/src/intel_gpu_lt_phy.rs",
+        "drivers/platform/src/amd_pmc.rs",
+        "drivers/platform/src/amd_pmc_debugfs.rs",
+        "drivers/platform/src/amd_smu.rs",
+        "drivers/platform/src/edac/igen6.rs",
+        "drivers/platform/src/intel_pmc_core.rs",
+        "drivers/platform/src/pcc.rs",
+        "drivers/soc/qcom/src/io.rs",
+    ];
+
+    /// Whether a source maps a register window without reserving it.
+    fn maps_registers_unreserved(src: &str) -> bool {
+        let text = decomment(src);
+        [
+            concat!("map_mmio_", "shared("),
+            concat!("map_firmware_", "shared("),
+            concat!("claim_device_", "window("),
+            concat!("claim_firmware_", "window("),
+        ]
+        .iter()
+        .any(|call| text.contains(call))
+    }
+
+    #[test]
+    fn an_unreserved_mapping_is_recognised() {
+        for bad in [
+            concat!("unsafe { narf_bus::map_mmio_", "shared(phys, 4) }"),
+            concat!("ioremap_cap::claim_device_", "window(phys, 4)"),
+        ] {
+            assert!(maps_registers_unreserved(bad), "{bad}");
+        }
+        for good in [
+            "unsafe { narf_bus::claim_mmio(phys, 4, path) }",
+            concat!("// not map_mmio_", "shared(phys, 4)"),
+        ] {
+            assert!(!maps_registers_unreserved(good), "{good}");
+        }
+    }
+
+    /// Two drivers that get the same registers work against each other, and
+    /// neither can tell. A driver that maps a window without reserving it has
+    /// to be in the list, and leaves the list when it no longer does.
+    #[test]
+    fn drivers_reserve_the_register_windows_they_map() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("cargo narf manifest dir has a workspace grandparent")
+            .to_path_buf();
+        let mut files = Vec::new();
+        rust_sources(&root.join("drivers"), &mut files);
+        assert!(files.len() > 100, "the source walk found nothing");
+        let mut found = Vec::new();
+        for f in &files {
+            let Ok(raw) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            if maps_registers_unreserved(&raw) {
+                found.push(f.strip_prefix(&root).unwrap_or(f).display().to_string());
+            }
+        }
+        found.sort();
+        assert_eq!(
+            found, MAPS_REGISTERS_UNRESERVED,
+            "a register window is reserved with narf_bus::claim_mmio or \
+             narf_bus::claim_firmware. Only a range that several drivers use is \
+             mapped without, and its driver is in MAPS_REGISTERS_UNRESERVED"
+        );
+    }
+
+    /// The drivers that use I/O ports which somebody else reserved. The two of
+    /// the PC keyboard controller: the kernel reserves its ports as
+    /// `keyboard`, as Linux does. PCC: two channels may ring one doorbell. The
+    /// 8250: its probes claim the ports, and handles are made over them later.
+    const USES_PORTS_UNRESERVED: [&str; 4] = [
+        "drivers/input/src/i8042.rs",
+        "drivers/input/src/i8042_mouse.rs",
+        "drivers/platform/src/pcc.rs",
+        "drivers/serial/src/uart_8250.rs",
+    ];
+
+    /// Whether a source uses I/O ports without reserving them.
+    fn uses_ports_unreserved(src: &str) -> bool {
+        let text = decomment(src);
+        let raw = [
+            concat!("io_", "port::"),
+            concat!("\"in ", "al, dx\""),
+            concat!("\"in ", "ax, dx\""),
+            concat!("\"in ", "eax, dx\""),
+            concat!("\"out ", "dx, al\""),
+            concat!("\"out ", "dx, ax\""),
+            concat!("\"out ", "dx, eax\""),
+        ]
+        .iter()
+        .any(|access| text.contains(access));
+        let claims = text.contains(concat!("claim_", "ports("));
+        (raw && !claims) || text.contains(concat!("PortRegion::", "shared("))
+    }
+
+    #[test]
+    fn an_unreserved_port_is_recognised() {
+        for bad in [
+            concat!("unsafe { narf_arch::x86_64::io_", "port::inb(0x2E) }"),
+            concat!("asm!(\"out ", "dx, al\", in(\"dx\") port)"),
+            concat!("unsafe { PortRegion::", "shared(0x2E, 2) }"),
+        ] {
+            assert!(uses_ports_unreserved(bad), "{bad}");
+        }
+        for good in [
+            "narf_bus::claim_ports(0x2E, 2, name)?.region().read8(0)",
+            concat!(
+                "let ports = narf_bus::claim_ports(base, 2, name)?;\n",
+                "unsafe { io_",
+                "port::inb(base) }"
+            ),
+            concat!("// io_", "port::inb(0x2E)"),
+        ] {
+            assert!(!uses_ports_unreserved(good), "{good}");
+        }
+    }
+
+    /// A port has no page and no capability, so its reservation is all that
+    /// keeps two drivers off one device. The rule is that of
+    /// [`drivers_reserve_the_register_windows_they_map`].
+    #[test]
+    fn drivers_reserve_the_ports_they_use() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("cargo narf manifest dir has a workspace grandparent")
+            .to_path_buf();
+        let mut files = Vec::new();
+        rust_sources(&root.join("drivers"), &mut files);
+        assert!(files.len() > 100, "the source walk found nothing");
+        let mut found = Vec::new();
+        for f in &files {
+            let Ok(raw) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            if uses_ports_unreserved(&raw) {
+                found.push(f.strip_prefix(&root).unwrap_or(f).display().to_string());
+            }
+        }
+        found.sort();
+        assert_eq!(
+            found, USES_PORTS_UNRESERVED,
+            "I/O ports are reserved with narf_bus::claim_ports, \
+             narf_bus::claim_ports_muxed or narf_bus::map_io_bar. Only ports that \
+             somebody else reserved are used without, and their driver is in \
+             USES_PORTS_UNRESERVED"
+        );
+    }
+
+    /// Interrupt handlers installed without saying whose memory they touch.
+    fn undeclared_handlers(src: &str) -> usize {
+        let text = decomment(src);
+        [
+            concat!("install_", "handler("),
+            concat!("install_", "handler_named("),
+        ]
+        .iter()
+        .map(|call| text.matches(call).count())
+        .sum()
+    }
+
+    #[test]
+    fn an_undeclared_handler_is_recognised() {
+        let bad = concat!(
+            "narf_interrupts::install_",
+            "handler(v, isr); dispatch::install_",
+            "handler_named(v, \"x\", 0, isr);",
+        );
+        assert_eq!(undeclared_handlers(bad), 2);
+        for good in [
+            "install_handler_named_domain(v, \"x\", 0, isr, 9)",
+            "install_handler_named_domain_once(v, \"x\", isr, 9)",
+            "action.install(v)",
+        ] {
+            assert_eq!(undeclared_handlers(good), 0, "{good}");
+        }
+    }
+
+    /// A handler that declares no domain is denied every driver's memory,
+    /// its own driver's too, on a machine that enforces them. The two calls
+    /// that declare none are for the kernel core; a driver uses
+    /// `narf_interrupts::IrqAction` or `install_handler_named_domain`, and so
+    /// does the bus, whose handlers stand in for drivers'.
+    #[test]
+    fn drivers_declare_the_domain_of_their_interrupt_handlers() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("cargo narf manifest dir has a workspace grandparent")
+            .to_path_buf();
+        let mut files = Vec::new();
+        rust_sources(&root.join("bus/src"), &mut files);
+        rust_sources(&root.join("drivers"), &mut files);
+        assert!(files.len() > 100, "the source walk found nothing");
+        let mut offenders = Vec::new();
+        for f in &files {
+            // A test's handler touches the test's own statics.
+            let file = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if file.contains("test") {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(f) else {
+                continue;
+            };
+            if undeclared_handlers(&raw) > 0 {
+                offenders.push(f.strip_prefix(&root).unwrap_or(f).display().to_string());
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "an interrupt handler declares no protection domain — install it with \
+             narf_interrupts::IrqAction:\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    /// Whether `src` starts a kernel task without declaring its domain.
+    fn spawns_undeclared(src: &str) -> bool {
+        let text = decomment(src);
+        for call in ["scheduler::spawn", "irq_thread::spawn_irq_thread"] {
+            for (at, _) in text.match_indices(call) {
+                // The rest of the function's name, up to its arguments.
+                let rest = &text[at + call.len()..];
+                let end = rest.find(|c| !is_ident_char(c)).unwrap_or(rest.len());
+                if rest[end..].starts_with('(') && !rest[..end].ends_with("_in_domain") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn an_undeclared_task_is_recognised() {
+        for bad in [
+            "narf_scheduler::spawn(pump());",
+            "narf_scheduler::spawn_with_spec(\n pump(), spec);",
+            "narf_interrupts::irq_thread::spawn_irq_thread(v, pump);",
+            "narf_scheduler::spawn_in_domain(a, d); narf_scheduler::spawn(b);",
+        ] {
+            assert!(spawns_undeclared(bad), "{bad}");
+        }
+        for good in [
+            "narf_scheduler::spawn_with_spec_in_domain(pump(), spec, d);",
+            "narf_interrupts::irq_thread::spawn_irq_thread_in_domain(v, pump, d);",
+            "use narf_scheduler::spawn;",
+            "// narf_scheduler::spawn(pump())",
+        ] {
+            assert!(!spawns_undeclared(good), "{good}");
+        }
+    }
+
+    /// A network or radio driver's task that declares no domain is denied
+    /// every driver's memory, so somebody has to have looked at what it works
+    /// on. The census in `docs/BUILTIN_DOMAIN_SCOPING.md` has a row for each
+    /// crate with such tasks, and none for others.
+    #[test]
+    fn undeclared_network_tasks_are_in_the_census() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("cargo narf manifest dir has a workspace grandparent")
+            .to_path_buf();
+        let doc = std::fs::read_to_string(root.join("docs/BUILTIN_DOMAIN_SCOPING.md"))
+            .expect("the domain census");
+        let section = doc
+            .split("\n## ")
+            .find(|s| s.starts_with("Undeclared network task census"))
+            .expect("the census of undeclared network tasks");
+        let listed: std::collections::BTreeSet<String> = section
+            .lines()
+            .filter_map(|line| line.strip_prefix("| `")?.split('`').next())
+            .map(str::to_string)
+            .collect();
+        let mut found = std::collections::BTreeSet::new();
+        for family in ["drivers/net", "drivers/wireless", "drivers/wwan"] {
+            let mut files = Vec::new();
+            rust_sources(&root.join(family), &mut files);
+            for f in &files {
+                let file = f.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if file.contains("test") {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read_to_string(f) else {
+                    continue;
+                };
+                if spawns_undeclared(&raw) {
+                    let path = f.strip_prefix(&root).unwrap_or(f);
+                    let name: Vec<_> = path
+                        .components()
+                        .take(3)
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect();
+                    found.insert(name.join("/"));
+                }
+            }
+        }
+        assert!(found.len() > 10, "the source walk found nothing");
+        assert_eq!(
+            found, listed,
+            "left: crates that start a task without a domain; right: their rows in \
+             docs/BUILTIN_DOMAIN_SCOPING.md"
+        );
+    }
+
     #[test]
     fn device_address_is_never_dereferenced() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -20499,18 +21145,6 @@ mod dma_addr_source_guard {
         let dma = concat!("dma_addr", "()");
         let cast_mut = concat!(" as *", "mut ");
         let cast_const = concat!(" as *", "const ");
-
-        // Conversions that legitimately produce a dereferenceable pointer, so
-        // neither taint nor a cast through them is a defect.
-        const SANCTIONED: &[&str] = &[
-            "ioremap(",
-            "kernel_ptr",
-            "kernel_mut_ptr",
-            "cpu_ptr",
-            "cpu_mut_ptr",
-            "as_ptr(",
-            "as_mut_ptr(",
-        ];
 
         let mut offenders = Vec::new();
         for f in &files {

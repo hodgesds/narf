@@ -224,6 +224,7 @@ impl MmioRegs {
             narf_memory::ioremap::ioremap(phys, len, narf_memory::ioremap::MmioAttrs::Device)
         }
         .ok()?;
+        narf_memory::iomem::note_fixed(phys, len, "dmar");
         Some(Self { va: m.va() })
     }
 }
