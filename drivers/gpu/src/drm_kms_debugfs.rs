@@ -22,6 +22,8 @@ extern crate alloc;
 use alloc::string::String;
 use core::fmt::Write as _;
 
+use narf_lib::sync::IrqSafeSpinLock;
+
 use crate::drm::card::{Card, Framebuffer, PixelFormat, CLOSED_FB_OWNER};
 
 /// `drm_printf_indent`: `indent` tabs, then the text.
@@ -115,8 +117,7 @@ fn fb_object(card: &Card, fb: &Framebuffer) -> Option<GemInfo> {
         });
     }
     card.virtgpu_imports
-        .iter()
-        .find(|entry| entry.gem_handle == fb.gem_handle)
+        .get(fb.gem_handle)
         .map(|entry| GemInfo {
             name: 0,
             refcount: entry.refcount as usize,
@@ -203,14 +204,24 @@ pub fn framebuffer_print_info(out: &mut String, level: usize, card: &Card, fb: &
 
 /// `dri/<dev>/framebuffer`: `framebuffer[<id>]:` and its info, per
 /// framebuffer, newest first (`drm_framebuffer_init` adds each at the head
-/// of the list `drm_for_each_fb` walks).
-pub fn framebuffer_text(card: &Card) -> String {
+/// of the list `drm_for_each_fb` walks). The card is locked for one of them at a
+/// time: the text of them all may be long, which cannot be allocated meanwhile.
+pub fn framebuffer_text(card: &IrqSafeSpinLock<Card>) -> String {
     let mut out = String::new();
-    for fb in card.framebuffers.iter().rev() {
-        let _ = writeln!(out, "framebuffer[{}]:", fb.id);
-        framebuffer_print_info(&mut out, 1, card, fb);
+    let mut before = u32::MAX;
+    loop {
+        let mut text = String::new();
+        {
+            let card = card.lock();
+            let Some(fb) = card.framebuffers.last_before(before) else {
+                return out;
+            };
+            let _ = writeln!(text, "framebuffer[{}]:", fb.id);
+            framebuffer_print_info(&mut text, 1, &card, fb);
+            before = fb.id;
+        }
+        out.push_str(&text);
     }
-    out
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

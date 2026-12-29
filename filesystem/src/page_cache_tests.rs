@@ -170,6 +170,43 @@ fn smoke_page_cache_never_evicts_dirty() -> TestResult {
 }
 kernel_test_in!("filesystem/page_cache", smoke_page_cache_never_evicts_dirty);
 
+/// The walks over a range of a file with more folios than a list made under the
+/// cache's lock can hold: each finds all of them, and only them.
+fn smoke_page_cache_walks_a_long_file() -> TestResult {
+    const PAGES: u64 = 3000;
+    reset_globals();
+    let cache = PageCache::with_capacity(0);
+    for page in 0..PAGES {
+        cache.__insert_folio_for_test(key(page), clean_folio(page as u8));
+        if page % 2 == 0 && !cache.mark_dirty(key(page)) {
+            return TestResult::Fail("a resident page was not dirtied");
+        }
+    }
+    // Clean are the odd pages, 1490 of them from 10 to before 2990.
+    if cache.invalidate_range(0, 0, 10, PAGES - 10) != 1490
+        || cache.lookup_folio(key(9)).is_none()
+        || cache.lookup_folio(key(11)).is_some()
+        || cache.lookup_folio(key(PAGES - 11)).is_some()
+        || cache.lookup_folio(key(PAGES - 9)).is_none()
+    {
+        return TestResult::Fail("the clean pages of the range were not dropped");
+    }
+    let dirty = cache.take_dirty(0, 0, 0, u64::MAX);
+    if dirty.len() != 1500 || dirty.iter().zip(0..).any(|((at, _), n)| *at != key(2 * n)) {
+        return TestResult::Fail("the dirty pages were not all taken, in order");
+    }
+    drop(dirty);
+    // They are clean now.
+    if cache.drop_clean_range(0, 0, 0, 1000) != 505 {
+        return TestResult::Fail("dropbehind left pages of the range");
+    }
+    if cache.remove_range(0, 0, 0, u64::MAX) != 1005 || !cache.is_empty() {
+        return TestResult::Fail("the truncation left pages");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/page_cache", smoke_page_cache_walks_a_long_file);
+
 /// Reclaim finds a clean page behind many dirty ones, and the last try before
 /// the OOM killer runs looks at the whole cache.
 fn smoke_page_cache_reclaim_looks_past_dirty_pages() -> TestResult {

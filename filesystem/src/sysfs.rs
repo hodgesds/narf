@@ -121,8 +121,9 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
-use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
+use narf_lib::sync::{lock_with_spare, shared_arc, IrqSafeSpinLock};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
 
 use narf_lib::cpumask::CpuMask;
 use narf_lib::readiness::Readiness;
@@ -709,7 +710,7 @@ impl Kobject {
             removed: AtomicBool::new(false),
             mapped: AtomicBool::new(false),
         });
-        parent.children.lock().push(child.clone());
+        lock_with_spare(|| parent.children.lock(), 1).push(child.clone());
         // Either this sees that the parent is gone, or its removal sees the child.
         if parent.removed.load(Ordering::Acquire) {
             child.close_files();
@@ -781,13 +782,21 @@ impl Kobject {
         self.child_names_in(0)
     }
 
+    /// The children there are now.
+    /// In pieces, as many ask with a spinlock held.
+    fn children_now(&self) -> TcbChunks<Arc<Kobject>> {
+        self.children.lock().iter().cloned().collect()
+    }
+
     fn child_names_in(&self, net_ns: u64) -> Vec<String> {
-        self.children
-            .lock()
-            .iter()
-            .filter(|c| c.is_in(net_ns))
-            .map(|c| String::from(c.name.as_str()))
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.children.lock(),
+            |children| children.len(),
+            |children, names| {
+                let here = children.iter().filter(|c| c.is_in(net_ns));
+                names.extend(here.map(|c| String::from(c.name.as_str())));
+            },
+        )
     }
 
     /// Look up a child by name, as the initial network namespace has them.
@@ -982,20 +991,30 @@ impl Kobject {
         self.symlink_names_in(0)
     }
 
+    /// [`Self::symlink_names`] in pieces, for a caller with a spinlock held.
+    fn symlinks_now(&self) -> TcbChunks<String> {
+        let name = |name: &ArenaString| String::from(name.as_str());
+        let mut names: TcbChunks<String> = self.symlinks.lock().keys().map(name).collect();
+        let net = self.net_symlinks.lock();
+        names.extend(net.keys().filter(|(of, _)| *of == 0).map(|(_, n)| name(n)));
+        names
+    }
+
     fn symlink_names_in(&self, net_ns: u64) -> Vec<String> {
-        let mut names: Vec<String> = self
-            .symlinks
-            .lock()
-            .keys()
-            .map(|n| String::from(n.as_str()))
-            .collect();
-        let links = self.net_symlinks.lock();
-        names.extend(
-            links
-                .keys()
-                .filter(|(of, _)| *of == net_ns)
-                .map(|(_, name)| String::from(name.as_str())),
+        let mut names: Vec<String> = narf_lib::sync::snapshot_pre_reserved(
+            || self.symlinks.lock(),
+            |links| links.len(),
+            |links, names| names.extend(links.keys().map(|n| String::from(n.as_str()))),
         );
+        // A device in each namespace has one.
+        names.append(&mut narf_lib::sync::snapshot_pre_reserved(
+            || self.net_symlinks.lock(),
+            |links| links.keys().filter(|(of, _)| *of == net_ns).count(),
+            |links, names| {
+                let here = links.keys().filter(|(of, _)| *of == net_ns);
+                names.extend(here.map(|(_, name)| String::from(name.as_str())));
+            },
+        ));
         names
     }
 
@@ -1500,7 +1519,41 @@ pub(crate) fn kobject_emit_uevent_from_write(kobj: &Kobject, data: &[u8]) {
 }
 
 pub fn kobject_emit_uevent(kobj: &Kobject, action: UeventAction) {
+    if matches!(action, UeventAction::Add | UeventAction::Remove) {
+        devtmpfs_follows(kobj, action);
+    }
     kobject_emit_uevent_synth(kobj, action, None);
+}
+
+/// `device_add` calls `devtmpfs_create_node` ahead of the event, and
+/// `device_del` calls `devtmpfs_delete_node`. An event that a program asks for
+/// makes no node.
+fn devtmpfs_follows(kobj: &Kobject, action: UeventAction) {
+    if !crate::devfs::follows_devices() {
+        return;
+    }
+    let Some(text) = kobj.attr_show("uevent") else {
+        return;
+    };
+    let value = |key: &str| {
+        let mut pairs = text.lines().filter_map(|line| line.split_once('='));
+        pairs.find(|(have, _)| *have == key).map(|(_, value)| value)
+    };
+    let number = |key: &str| value(key).and_then(|value| value.parse::<u32>().ok());
+    let (Some(path), Some(major), Some(minor)) =
+        (value("DEVNAME"), number("MAJOR"), number("MINOR"))
+    else {
+        return;
+    };
+    if action == UeventAction::Remove {
+        crate::devfs::node_removed(path);
+        return;
+    }
+    let file_type = match value("DEVTYPE") {
+        Some("disk" | "partition") => crate::FileType::Block,
+        _ => crate::FileType::Special,
+    };
+    crate::devfs::node_added(path, file_type, crate::devfs::linux_makedev(major, minor));
 }
 
 /// Linux `kobject_uevent_env(kobj, action, envp_ext)`: [`kobject_emit_uevent`]
@@ -1613,7 +1666,8 @@ pub fn coldplug() -> usize {
 /// `dev->kobj` having a `uevent` sysfs file only for registered devices).
 fn coldplug_walk(kobj: &Arc<Kobject>, count: &mut usize) {
     if kobj.has_attr("uevent") {
-        kobject_emit_uevent(kobj, UeventAction::Add);
+        // No device is new, so devtmpfs gets no node.
+        kobject_emit_uevent_synth(kobj, UeventAction::Add, None);
         *count += 1;
     }
     // Snapshot children so the emit above (and the recursion below) never runs
@@ -1796,7 +1850,7 @@ pub fn refresh_block_devices() {
     }
     let _settle = SettleRemovals::after_unlock();
     let mut published = BLOCK_PUBLICATION.lock();
-    let registered = narf_block::block_devices();
+    let registered = narf_block::block_devices_in_pieces();
     // A partition lives in its disk's directory.
     let placements: TcbMap<_, _> = registered
         .iter()
@@ -3141,12 +3195,12 @@ fn net_dirs(devices: &Arc<Kobject>) -> Vec<Arc<Kobject>> {
         .get_child("virtual")
         .and_then(|virtual_devices| virtual_devices.get_child("net"));
     let mut dirs: Vec<Arc<Kobject>> = virtual_net.into_iter().collect();
-    let hosts = devices.children.lock().clone();
+    let hosts = devices.children_now();
     for host in hosts
         .iter()
         .filter(|host| host.name.as_str().starts_with("pci"))
     {
-        let functions = host.children.lock().clone();
+        let functions = host.children_now();
         dirs.extend(functions.iter().filter_map(|dev| dev.get_child("net")));
     }
     dirs
@@ -3169,10 +3223,9 @@ fn find_net_kobjects(
 
 fn remove_phy0_if_unused(root: &Arc<Kobject>, devices: &Arc<Kobject>) {
     let net_has_phy80211 = |net: &Arc<Kobject>| {
-        net.child_names().into_iter().any(|iface_name| {
-            net.get_child(&iface_name)
-                .is_some_and(|kobj| kobj.get_symlink("phy80211").is_some())
-        })
+        let devices = net.children_now();
+        let mut here = devices.iter().filter(|kobj| kobj.is_in(0));
+        here.any(|kobj| kobj.get_symlink("phy80211").is_some())
     };
     let still_used = devices.child_names().into_iter().any(|top_name| {
         if top_name == "virtual" {
@@ -3430,7 +3483,7 @@ fn publish_bridge_port(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
 /// its former bridge is not known.
 fn unlink_bridge_port(devices: &Arc<Kobject>, net_ns: u64, name: &str) {
     for dir in net_dirs(devices) {
-        let devices = dir.children.lock().clone();
+        let devices = dir.children_now();
         let there = devices.iter().filter(|dev| dev.is_in(net_ns));
         for brif in there.filter_map(|dev| dev.get_child("brif")) {
             brif.remove_symlink(name);
@@ -3450,7 +3503,9 @@ pub fn sync_bridge_port(key: &str) {
 /// Hook type: the adjacency links (`upper_<name>`, `lower_<name>`, `master`) of
 /// the device of a [`NetIfaceInfo::key`], each with the [`NetIfaceInfo::name`] of
 /// the device of the same network namespace that it leads to.
-type NetLinksFn = fn(&str) -> Vec<(String, String)>;
+///
+/// They come in pieces: a spinlock is held, and programs make as many as they like.
+type NetLinksFn = fn(&str) -> TcbChunks<(String, String)>;
 
 static NET_LINKS_HOOK: narf_lib::sync::IrqSafeSpinLock<Option<NetLinksFn>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
@@ -3479,7 +3534,7 @@ fn publish_net_links(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
         return;
     };
     let links: BTreeMap<String, String> = links_of(key).into_iter().collect();
-    for old in kobj.symlink_names() {
+    for old in kobj.symlinks_now() {
         let adjacent = old == "master" || old.starts_with("upper_") || old.starts_with("lower_");
         if adjacent && !links.contains_key(&old) {
             kobj.remove_symlink(&old);
@@ -3496,7 +3551,7 @@ fn publish_net_links(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
     }
     let from = kobj.path();
     for dir in net_dirs(devices) {
-        let targets = dir.children.lock().clone();
+        let targets = dir.children_now();
         for target in targets.iter().filter(|dev| dev.net_ns == kobj.net_ns) {
             let Some(links) = wanted.get(target.name.as_str()) else {
                 continue;

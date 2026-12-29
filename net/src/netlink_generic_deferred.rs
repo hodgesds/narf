@@ -14,6 +14,7 @@ use core::{
     task::{Context, Poll, Waker},
 };
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::{TcbMap, TcbSet};
 use zeroize::Zeroizing;
 
 #[cfg(feature = "kernel-test")]
@@ -198,9 +199,9 @@ struct StartOrder {
     /// The place whose work may start.
     turn: u64,
     /// Work that waits for its turn.
-    waiting: TcbVec<(u64, Waker)>,
+    waiting: TcbMap<u64, Waker>,
     /// Places given up before their turn came.
-    gone: TcbVec<u64>,
+    gone: TcbSet<u64>,
 }
 
 impl StartOrder {
@@ -208,8 +209,8 @@ impl StartOrder {
         Self {
             next: 0,
             turn: 0,
-            waiting: TcbVec::new(),
-            gone: TcbVec::new(),
+            waiting: TcbMap::new(),
+            gone: TcbSet::new(),
         }
     }
 }
@@ -242,8 +243,7 @@ impl StartPlace {
         if order.turn == place {
             return Poll::Ready(());
         }
-        order.waiting.retain(|(p, _)| *p != place);
-        order.waiting.push((place, cx.waker().clone()));
+        order.waiting.insert(place, cx.waker().clone());
         Poll::Pending
     }
 
@@ -254,17 +254,15 @@ impl StartPlace {
         };
         let woken = {
             let mut order = self.order.lock();
-            order.waiting.retain(|(p, _)| *p != place);
-            order.gone.push(place);
+            order.waiting.remove(&place);
+            order.gone.insert(place);
             // Whoever has the turn passes it on, over the places given up.
             let mut turn = order.turn;
-            while order.gone.contains(&turn) {
-                order.gone.retain(|p| *p != turn);
+            while order.gone.remove(&turn) {
                 turn += 1;
             }
             order.turn = turn;
-            let next = order.waiting.iter().position(|(p, _)| *p == turn);
-            next.map(|i| order.waiting.swap_remove(i).1)
+            order.waiting.remove(&turn)
         };
         if let Some(waker) = woken {
             waker.wake();

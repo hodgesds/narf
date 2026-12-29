@@ -143,7 +143,7 @@ pub(crate) fn sys_shmdt(ctx: &mut dyn TrapContext) {
         // `shm_close`: the last detach destroys a removed segment, and —
         // under `shm_rmid_forced` — an unremoved one too.
         if seg.nattch == 0 && (seg.removed || shm_forced_rmid(object.0)) {
-            map.remove(&object).map(|seg| seg.handle)
+            shm_rmid(map, &object).map(|seg| seg.handle)
         } else {
             None
         }

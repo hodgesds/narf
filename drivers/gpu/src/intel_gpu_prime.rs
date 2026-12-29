@@ -499,7 +499,7 @@ impl Attachment {
         // The consuming batch/plane performs requester mapping and retains
         // its owner; this private table never publishes a system-memory IOVA.
         let mut segments: Vec<Segment> = Vec::new();
-        for page in self.object.pages() {
+        for page in self.object.page_list()? {
             let dma = page; // private CPU backing; mapped at the consuming requester
             match segments.last_mut() {
                 Some(last)

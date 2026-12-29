@@ -95,7 +95,9 @@ impl DrmFileHandle {
             pid: AtomicU64::new(narf_filesystem::procfs::current_process_id()),
             name: IrqSafeSpinLock::new(None),
         });
-        FILES.lock().push(file.clone());
+        crate::tcb_map::lock_with_room(&FILES, 1)
+            .expect("list of open files")
+            .push(file.clone());
         Self(file)
     }
 
@@ -213,12 +215,11 @@ pub fn set_client_name_ioctl(
 
 /// The open files of card `card`, oldest first.
 pub fn files_of(card: u32) -> Vec<narf_lib::tcb_arena::TcbArc<DrmFile>> {
-    FILES
-        .lock()
-        .iter()
-        .filter(|f| f.card == card)
-        .cloned()
-        .collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || FILES.lock(),
+        |all| all.len(),
+        |all, files| files.extend(all.iter().filter(|f| f.card == card).cloned()),
+    )
 }
 
 /// `current->comm` for an object the calling task makes

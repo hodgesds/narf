@@ -28,7 +28,6 @@
 //! `#[no_mangle]` definitions calling into narf-acpi at boot.
 
 use core::alloc::Layout;
-use core::any::Any;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
@@ -10699,7 +10698,7 @@ pub fn local_node() -> usize {
 /// A pluggable frame allocator. Owns the single-frame allocation
 /// surface; multi-frame buddy ops (`alloc_pages_on`, `free_pages`)
 /// stay on the concrete buddy and are not part of the trait.
-pub trait FrameAlloc: Any + Send + Sync {
+pub trait FrameAlloc: Send + Sync {
     /// Stable identifier (e.g. `"buddy"`, `"bump"`).
     fn name(&self) -> &'static str;
     /// Allocate one 4 KiB frame, preferring `node`'s zone.
@@ -10729,6 +10728,11 @@ pub trait FrameAlloc: Any + Send + Sync {
     }
     /// Snapshot of allocator usage.
     fn stats(&self) -> FrameStats;
+    /// Whether this is the shipped buddy, which needs no pointer load.
+    #[doc(hidden)]
+    fn is_shipped_buddy(&self, _: crate::sealed::Seal) -> bool {
+        false
+    }
 }
 
 /// Cap-marker for `install_frame_alloc`. The runtime kind variant
@@ -10768,6 +10772,9 @@ impl FrameAlloc for BuddyFrameAlloc {
     }
     fn stats(&self) -> FrameStats {
         buddy_stats()
+    }
+    fn is_shipped_buddy(&self, _: crate::sealed::Seal) -> bool {
+        true
     }
 }
 
@@ -10866,12 +10873,11 @@ const FRAME_ALLOC_BUDDY: u8 = 1;
 const FRAME_ALLOC_CUSTOM: u8 = 2;
 static FRAME_ALLOC_KIND: AtomicU8 = AtomicU8::new(FRAME_ALLOC_NONE);
 
+/// By its type: neither the address of an allocator without fields nor that of
+/// its vtable, of which there can be several, says which one it is.
 #[inline]
 fn is_default_buddy(alloc: &'static dyn FrameAlloc) -> bool {
-    // By type. The buddy has no size, so it may share its address with
-    // another allocator, and its vtable may exist more than once.
-    let alloc: &dyn Any = alloc;
-    alloc.is::<BuddyFrameAlloc>()
+    alloc.is_shipped_buddy(crate::sealed::Seal)
 }
 
 /// Install a `FrameAlloc` impl. Cap-gated on `Cap<MemAlloc, Grant>`.

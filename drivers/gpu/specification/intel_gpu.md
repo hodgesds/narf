@@ -4348,8 +4348,10 @@ without broadening timing, output or plane admission:
   Cursor fault bit11 is checked on Gen12 and the existing MTL path.
 - Native gamma/degamma sizes follow display12 (262145/33) and display13
   (1024/129); both support legacy256 gamma. Gen12 pre data uses Q16 and MTL
-  retains Q24. Large display12 blobs have an exact 2,097,160-byte ABI bound,
-  with separate 16 MiB stored-payload and concurrent-copy budgets per Card.
+  retains Q24. A display12 GAMMA_LUT blob is exactly 2,097,160 bytes. Property
+  blobs of any card have no limit in bytes but `INT_MAX` with the header, as in
+  drm_property_create_blob: each is charged to its creator's memory cgroup, and
+  one that finds no memory is ENOMEM.
   Display12 fine/coarse post-LUT RAM has no reliable source readout: complete
   canonical DSB writes, independent retirement, a later frame and readable
   endpoints/controls prove its qualified owned pipeline. Clear/reset restores

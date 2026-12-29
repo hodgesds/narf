@@ -6,7 +6,6 @@ use super::*;
 use crate::mixer::{ControlId, ControlInfo, ControlKind, ControlValue};
 use alloc::{
     boxed::Box,
-    collections::VecDeque,
     sync::{Arc, Weak},
 };
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -14,6 +13,7 @@ use narf_filesystem::{FsFuture, POLL_ERR, POLL_IN, POLL_NVAL, POLL_OUT};
 use narf_lib::{
     readiness::Readiness,
     sync::{shared_arc, SharedRegistryLock},
+    tcb_map::{TcbChunks, TcbMap, TcbQueue},
 };
 mod user;
 use narf_lib::mutex::Mutex;
@@ -25,7 +25,7 @@ struct Event {
 }
 struct Events {
     subscribed: bool,
-    queue: VecDeque<Event>,
+    queue: TcbQueue<Event>,
 }
 pub(crate) struct Control {
     card: u32,
@@ -45,8 +45,46 @@ impl core::fmt::Debug for Control {
     }
 }
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-static CLIENTS: SharedRegistryLock<Vec<Weak<Control>>> = SharedRegistryLock::new(Vec::new());
-static LOCKS: SharedRegistryLock<Vec<(u32, u32, u64, u32)>> = SharedRegistryLock::new(Vec::new());
+static CLIENTS: SharedRegistryLock<TcbChunks<Weak<Control>>> =
+    SharedRegistryLock::new(TcbChunks::new());
+/// The file that holds an element locked, and its process.
+#[derive(Clone, Copy)]
+struct Lock {
+    owner: u64,
+    pid: u32,
+}
+/// The locked elements, by card and number.
+static LOCKS: SharedRegistryLock<TcbMap<(u32, u32), Lock>> = SharedRegistryLock::new(TcbMap::new());
+/// `snd_ctl_elem_lock`.
+fn lock(card: u32, num: u32, owner: u64, pid: u32) -> Result<(), FsError> {
+    let mut locks = LOCKS.lock();
+    if locks.contains_key(&(card, num)) {
+        return Err(FsError::Busy);
+    }
+    locks.insert((card, num), Lock { owner, pid });
+    Ok(())
+}
+/// `snd_ctl_elem_unlock`.
+fn unlock(card: u32, num: u32, owner: u64) -> Result<(), FsError> {
+    let mut locks = LOCKS.lock();
+    let held = locks.get(&(card, num)).ok_or(FsError::InvalidData)?;
+    if held.owner != owner {
+        return Err(FsError::OperationNotPermitted);
+    }
+    locks.remove(&(card, num));
+    Ok(())
+}
+fn lock_of(card: u32, num: u32) -> Option<Lock> {
+    LOCKS.lock().get(&(card, num)).copied()
+}
+/// The files that have the control device open.
+fn clients() -> Vec<Arc<Control>> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || CLIENTS.lock(),
+        |clients| clients.len(),
+        |clients, live| live.extend(clients.iter().filter_map(Weak::upgrade)),
+    )
+}
 pub(crate) fn changed(card: u32, id: ControlId) {
     // A byte control's size changes with its value: VALUE | INFO, as Linux
     // update_eld notifies the ELD control.
@@ -57,27 +95,20 @@ pub(crate) fn changed(card: u32, id: ControlId) {
     );
 }
 fn notify(card: u32, id: [u8; 64], mask: u32) {
-    let clients = {
-        let mut list = CLIENTS.lock();
-        list.retain(|c| c.strong_count() != 0);
-        list.clone()
-    };
-    for weak in clients {
-        if let Some(client) = weak.upgrade() {
-            if client.card == card && !client.gone.load(Ordering::Acquire) {
-                let mut events = client.events.lock();
-                if events.subscribed {
-                    if let Some(event) = events
-                        .queue
-                        .iter_mut()
-                        .find(|e| get32(&e.id, 0) == get32(&id, 0))
-                    {
-                        event.mask |= mask;
-                    } else {
-                        events.queue.push_back(Event { id, mask });
-                    }
-                    client.ready.set(POLL_IN | 0x40, 0);
+    for client in clients() {
+        if client.card == card && !client.gone.load(Ordering::Acquire) {
+            let mut events = client.events.lock();
+            if events.subscribed {
+                if let Some(event) = events
+                    .queue
+                    .iter_mut()
+                    .find(|e| get32(&e.id, 0) == get32(&id, 0))
+                {
+                    event.mask |= mask;
+                } else {
+                    events.queue.push_back(Event { id, mask });
                 }
+                client.ready.set(POLL_IN | 0x40, 0);
             }
         }
     }
@@ -125,7 +156,8 @@ fn resolve(card: u32, ids: &[ControlId], b: &[u8]) -> Result<ControlId, FsError>
 }
 impl Drop for Control {
     fn drop(&mut self) {
-        LOCKS.lock().retain(|(_, _, owner, _)| *owner != self.id);
+        LOCKS.lock().retain(|_, held| held.owner != self.id);
+        CLIENTS.lock().retain(|c| c.strong_count() != 0);
     }
 }
 impl Control {
@@ -135,7 +167,7 @@ impl Control {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             events: SharedRegistryLock::new(Events {
                 subscribed: false,
-                queue: VecDeque::new(),
+                queue: TcbQueue::new(),
             }),
             ready: Readiness::new(0),
             active: AtomicBool::new(false),
@@ -320,13 +352,7 @@ impl Control {
                                 2
                             };
                             put32(&mut b, 64, ty);
-                            let lock = LOCKS
-                                .lock()
-                                .iter()
-                                .find(|(card, index, _, _)| {
-                                    *card == self.card && *index == id.index + 1
-                                })
-                                .copied();
+                            let held = lock_of(self.card, id.index + 1);
                             let access = if metadata.is_read_only { 1 | 4 } else { 3 }
                                 // TLV_READ, and TLV_CALLBACK for one computed
                                 // on each read
@@ -341,11 +367,11 @@ impl Control {
                                 &mut b,
                                 68,
                                 access
-                                    | lock.map_or(0, |(_, _, owner, _)| {
-                                        512 | if owner == self.id { 1024 } else { 0 }
+                                    | held.map_or(0, |held| {
+                                        512 | if held.owner == self.id { 1024 } else { 0 }
                                     }),
                             );
-                            put32(&mut b, 76, lock.map_or(0, |(_, _, _, pid)| pid));
+                            put32(&mut b, 76, held.map_or(0, |held| held.pid));
                             put32(&mut b, 72, metadata.channels as u32);
                             if id.kind.is_enum() {
                                 // snd_ctl_enum_info: the caller asks for one
@@ -393,9 +419,9 @@ impl Control {
                             if id.kind.is_read_only() {
                                 return Err(FsError::OperationNotPermitted);
                             }
-                            if LOCKS.lock().iter().any(|(card, index, owner, _)| {
-                                *card == self.card && *index == id.index + 1 && *owner != self.id
-                            }) {
+                            if lock_of(self.card, id.index + 1)
+                                .is_some_and(|held| held.owner != self.id)
+                            {
                                 return Err(FsError::OperationNotPermitted);
                             }
                             let value = if id.kind.is_iec958() {
@@ -435,25 +461,10 @@ impl Control {
                             ctx.write(arg, &b)?;
                         }
                         0x14 => {
-                            let mut locks = LOCKS.lock();
-                            if locks.iter().any(|(card, index, _, _)| {
-                                *card == self.card && *index == id.index + 1
-                            }) {
-                                return Err(FsError::Busy);
-                            }
-                            locks.push((self.card, id.index + 1, self.id, ctx.process_id()));
+                            lock(self.card, id.index + 1, self.id, ctx.process_id())?;
                         }
                         0x15 => {
-                            let mut locks = LOCKS.lock();
-                            let Some(i) = locks.iter().position(|(card, index, _, _)| {
-                                *card == self.card && *index == id.index + 1
-                            }) else {
-                                return Err(FsError::InvalidData);
-                            };
-                            if locks[i].2 != self.id {
-                                return Err(FsError::OperationNotPermitted);
-                            }
-                            locks.remove(i);
+                            unlock(self.card, id.index + 1, self.id)?;
                         }
                         _ => unreachable!(),
                     }
@@ -579,9 +590,8 @@ fn name(id: &[u8]) -> &[u8] {
 }
 pub(crate) fn remove_card(card: u32) {
     user::remove_card(card);
-    LOCKS.lock().retain(|l| l.0 != card);
-    let clients: Vec<_> = CLIENTS.lock().iter().filter_map(Weak::upgrade).collect();
-    for client in clients.iter().filter(|c| c.card == card) {
+    LOCKS.lock().retain(|(on, _), _| *on != card);
+    for client in clients().iter().filter(|c| c.card == card) {
         client.gone.store(true, Ordering::Release);
         // `snd_disconnect_poll`.
         client
