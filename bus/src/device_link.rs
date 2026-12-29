@@ -154,7 +154,7 @@ pub fn consumers_of(supplier: BusAddr) -> Vec<BusAddr> {
 
 /// Every link.
 pub fn links() -> Vec<DeviceLink> {
-    LINKS.lock().iter().cloned().collect()
+    narf_lib::sync::tcb_vec_snapshot_pre_reserved(&LINKS)
 }
 
 /// `device_is_dependent(dev, target)`: `target` is `dev`, below `dev` on
