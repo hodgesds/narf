@@ -52,6 +52,7 @@ def runtime(cache, output):
     cache.mkdir(parents=True, exist_ok=True)
     for name, digest in QEMU.items():
         shutil.copyfile(fetch(cache, IMAGES + name, digest), output / name)
+    signal_before_unlock(output / "qemu-system-x86_64.wasm")
     for package, version, digest, members in TERMINAL:
         url = f"https://registry.npmjs.org/{package}/-/{package}-{version}.tgz"
         with tarfile.open(fetch(cache, url, digest)) as archive:
