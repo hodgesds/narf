@@ -1,0 +1,739 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! Tests of [`super`].
+
+use narf_kernel_test::{kernel_test_in, TestResult};
+
+use super::*;
+
+type Check = Result<(), TestResult>;
+
+fn check(ok: bool, why: &'static str) -> Check {
+    ok.then_some(()).ok_or(TestResult::Fail(why))
+}
+
+fn verdict(result: Check) -> TestResult {
+    result.err().unwrap_or(TestResult::Pass)
+}
+
+fn entry(offset: u64) -> SwapPte {
+    SwapPte {
+        swap_type: 0,
+        offset,
+    }
+}
+
+/// Each page is found under its own address, also when others were taken out before it and
+/// the table has grown.
+fn smoke_swap_cache_finds_each_page() -> TestResult {
+    const PAGES: u64 = 200;
+    let mut index = FrameIndex::new();
+    // Far apart, so that some of them meet in the table.
+    let phys = |page: u64| (page * page + 1) * PAGE_SIZE;
+    for page in 0..PAGES {
+        if let Some(size) = index.wants() {
+            let mut rows = TcbVec::new();
+            rows.reserve(size);
+            rows.resize(size, NO_ROW);
+            drop(index.grow(rows));
+        }
+        index.insert(phys(page), entry(page));
+    }
+    for page in (0..PAGES).step_by(3) {
+        index.remove(phys(page));
+    }
+    verdict((|| {
+        for page in 0..PAGES {
+            let wanted = (page % 3 != 0).then_some(entry(page));
+            check(
+                index.get(PhysAddr::new(phys(page))) == wanted,
+                "a page is not under its address",
+            )?;
+        }
+        check(
+            index.len as u64 == PAGES - PAGES.div_ceil(3),
+            "the pages are miscounted",
+        )
+    })())
+}
+kernel_test_in!("memory/swap_cache", smoke_swap_cache_finds_each_page);
+
+/// More is read ahead the more of it was of use, and it lies where the faults go.
+fn smoke_swap_readahead_window_follows_faults() -> TestResult {
+    const AT: u64 = 0x4000_0000 + 100 * PAGE_SIZE;
+    let saved = page_cluster();
+    set_page_cluster(3);
+    let result = (|| {
+        check(
+            pages_to_read(10, 50, 0, 8, 0) == 1,
+            "a lone fault reads ahead",
+        )?;
+        check(
+            pages_to_read(10, 11, 0, 8, 0) == 2,
+            "the next page starts nothing",
+        )?;
+        check(pages_to_read(10, 50, 1, 8, 0) == 4, "one hit")?;
+        check(pages_to_read(10, 50, 9, 8, 0) == 8, "more than all of it")?;
+        check(pages_to_read(10, 50, 0, 8, 8) == 4, "it shrinks at once")?;
+
+        let vma = 0x4000_0000..0x4000_0000 + 512 * PAGE_SIZE;
+        let mut info = 0;
+        check(
+            addresses_around(&mut info, AT, vma.clone())
+                == Some(AT - 3 * PAGE_SIZE..AT + 5 * PAGE_SIZE),
+            "the first window does not lie around the fault",
+        )?;
+        let next = AT + PAGE_SIZE;
+        check(
+            addresses_around(&mut info, next, vma) == Some(next..next + 4 * PAGE_SIZE),
+            "faults that go up do not read upwards",
+        )?;
+        let mut info = 0;
+        check(
+            addresses_around(&mut info, AT, AT..AT + 2 * PAGE_SIZE) == Some(AT..AT + 2 * PAGE_SIZE),
+            "the window leaves the mapping",
+        )?;
+        set_page_cluster(0);
+        check(
+            addresses_around(&mut info, AT, AT..AT + 2 * PAGE_SIZE).is_none(),
+            "page-cluster 0 reads ahead",
+        )
+    })();
+    set_page_cluster(saved);
+    verdict(result)
+}
+kernel_test_in!(
+    "memory/swap_cache",
+    smoke_swap_readahead_window_follows_faults
+);
+
+/// Swapped-out pages of address spaces. These are inactive: a page is read through the swap
+/// fault path and its frame's kernel alias.
+#[cfg(target_arch = "x86_64")]
+mod x86_64 {
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+    use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::sync::IrqSafeSpinLock;
+
+    use super::super::*;
+    use super::{check, entry, Check};
+    use crate::address_space::{AddressSpace, AddressSpaceError, Region, RegionPerms};
+    use crate::swap::swap_entry_at;
+    use crate::vmstat::{events, node_pages};
+    use crate::x86_64::paging::{flags_at, PtFlags};
+    use crate::zpool::ZPAGE_SIZE;
+    use crate::{VirtAddr, ZramBackend};
+
+    /// Pages that were read from and written to [`SlowArea`], and requests to read.
+    static READ: AtomicUsize = AtomicUsize::new(0);
+    static REQUESTS: AtomicUsize = AtomicUsize::new(0);
+    static WRITTEN: AtomicUsize = AtomicUsize::new(0);
+    /// A slot of it that can't be read.
+    static BROKEN: AtomicU64 = AtomicU64::new(u64::MAX);
+    /// Runs once, when a read is on its way.
+    static DURING_READ: IrqSafeSpinLock<Option<fn()>> = IrqSafeSpinLock::new(None);
+    static LEAVES: IrqSafeSpinLock<Option<Arc<AddressSpace>>> = IrqSafeSpinLock::new(None);
+
+    /// An area that is not of memory, as far as the kernel can tell.
+    struct SlowArea(ZramBackend);
+
+    impl SwapBackend for SlowArea {
+        fn name(&self) -> &'static str {
+            "test-slow"
+        }
+        fn write_batch(&self, slots: &[SwapSlot], pages: &[PhysAddr]) -> Result<(), SwapError> {
+            WRITTEN.fetch_add(pages.len(), Ordering::Relaxed);
+            self.0.write_batch(slots, pages)
+        }
+        fn read(&self, slot: SwapSlot, out: &mut [u8; ZPAGE_SIZE]) -> Result<(), SwapError> {
+            self.0.read(slot, out)
+        }
+        fn read_batch_into(&self, slots: &[SwapSlot], pages: &[PhysAddr]) -> Result<(), SwapError> {
+            let hook = DURING_READ.lock().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+            REQUESTS.fetch_add(1, Ordering::Relaxed);
+            let broken = BROKEN.load(Ordering::Relaxed);
+            if slots.iter().any(|slot| slot.raw() == broken) {
+                return Err(SwapError::BackendFull);
+            }
+            READ.fetch_add(slots.len(), Ordering::Relaxed);
+            self.0.read_batch_into(slots, pages)
+        }
+        fn discard(&self, slot: SwapSlot) {
+            self.0.discard(slot);
+        }
+        fn discard_batch(&self, slots: &[SwapSlot]) {
+            self.0.discard_batch(slots);
+        }
+    }
+
+    fn resident() -> u64 {
+        crate::swap_stats().resident
+    }
+
+    fn cached() -> u64 {
+        node_pages(None, NodeItem::SwapCached)
+    }
+
+    /// Run `body` with an empty [`SlowArea`] and without readahead. After it no slot is in
+    /// use, and the cache has no page.
+    fn run(body: impl FnOnce() -> Check) -> TestResult {
+        if resident() != 0 || has_pages() {
+            return TestResult::Skip("another swap lifecycle is active");
+        }
+        crate::install_swap_backend(SlowArea(ZramBackend::new()));
+        for counter in [&READ, &REQUESTS, &WRITTEN] {
+            counter.store(0, Ordering::Relaxed);
+        }
+        let saved = (page_cluster(), vma_readahead());
+        set_page_cluster(0);
+        set_vma_readahead(true);
+        let result = body();
+        set_page_cluster(saved.0);
+        set_vma_readahead(saved.1);
+        BROKEN.store(u64::MAX, Ordering::Relaxed);
+        *DURING_READ.lock() = None;
+        one_leaves();
+        let left = resident() != 0 || has_pages() || cached() != 0;
+        crate::install_swap_backend(ZramBackend::new());
+        match result {
+            Err(result) => result,
+            Ok(()) if left => TestResult::Fail("a slot or a page of the cache is left over"),
+            Ok(()) => TestResult::Pass,
+        }
+    }
+
+    fn at(base: u64, page: u64) -> VirtAddr {
+        VirtAddr::new(base + page * PAGE_SIZE)
+    }
+
+    /// An address space with a private page for each of `patterns` at `base`, all of them
+    /// swapped out.
+    fn swapped(base: u64, patterns: &[u8]) -> Result<Arc<AddressSpace>, TestResult> {
+        // SAFETY: paging and the frame allocator are live in the kernel suite.
+        let space = unsafe { AddressSpace::new_for_user() }
+            .map_err(|_| TestResult::Skip("new_for_user unavailable"))?;
+        let mut frames = Vec::new();
+        for &pattern in patterns {
+            let frame = crate::frame::alloc_user_frame()
+                .map_err(|_| TestResult::Skip("frame allocator drained"))?
+                .start_address();
+            // SAFETY: a fresh frame of this test, through its kernel alias.
+            unsafe {
+                core::ptr::write_bytes(frame.kernel_mut_ptr::<u8>(), pattern, PAGE_SIZE as usize)
+            };
+            frames.push(frame);
+        }
+        space
+            .map_region(Region {
+                base: VirtAddr::new(base),
+                len: frames.len() as u64 * PAGE_SIZE,
+                perms: RegionPerms::READ | RegionPerms::WRITE,
+                phys: frames.into(),
+            })
+            .map_err(|_| TestResult::Fail("fixture mapping"))?;
+        // SAFETY: the inactive root is live and owns the region just mapped.
+        unsafe { space.materialize() }.map_err(|_| TestResult::Fail("materialize"))?;
+        swap_out(&space, base, patterns.len())?;
+        Ok(Arc::new(space))
+    }
+
+    fn swap_out(space: &AddressSpace, base: u64, pages: usize) -> Check {
+        // SAFETY: the fixture's live root and private resident run.
+        let done = unsafe { space.swap_out_private_batch(at(base, 0), pages) };
+        check(done == Ok(pages), "swap-out did not take the whole run")
+    }
+
+    fn fork(parent: &AddressSpace) -> Result<Arc<AddressSpace>, TestResult> {
+        // SAFETY: the parent is a live, inactive address space.
+        unsafe { parent.clone_for_fork() }
+            .map(Arc::new)
+            .map_err(|_| TestResult::Fail("fork"))
+    }
+
+    fn fault(space: &AddressSpace, page: VirtAddr, write: bool) -> Result<(), AddressSpaceError> {
+        // SAFETY: the fixture's live root; the ordinary fault path.
+        unsafe { space.demand_alloc_page_for_fault(page, write, 0) }
+    }
+
+    /// Whether the page has `byte` at its start, in memory.
+    fn holds(space: &AddressSpace, page: VirtAddr, byte: u8) -> bool {
+        let mut got = [0u8; 16];
+        space.copy_user_bytes_nofault(page, &mut got) == got.len() && got == [byte; 16]
+    }
+
+    fn reads(space: &AddressSpace, page: VirtAddr, byte: u8) -> bool {
+        holds(space, page, byte) || (fault(space, page, false).is_ok() && holds(space, page, byte))
+    }
+
+    fn frame(space: &AddressSpace, page: VirtAddr) -> PhysAddr {
+        space
+            .page_backing(page)
+            .map_or(PhysAddr::new(0), |(_, phys)| phys)
+    }
+
+    fn is_writable(space: &AddressSpace, page: VirtAddr) -> bool {
+        // SAFETY: the fixture's live root.
+        unsafe { flags_at(space.root, page) }.is_some_and(|flags| flags.contains(PtFlags::WRITABLE))
+    }
+
+    /// What the write-protection fault of a store does.
+    fn store_fault(space: &AddressSpace, page: VirtAddr) -> Check {
+        // SAFETY: the fixture's live root.
+        unsafe {
+            space
+                .cow_split_on_write(page)
+                .and_then(|()| space.remap_page(page))
+        }
+        .map_err(|_| TestResult::Fail("a store is refused"))
+    }
+
+    fn entries(space: &AddressSpace, base: u64, pages: u64) -> Vec<SwapPte> {
+        (0..pages)
+            .filter_map(|page| swap_entry_at(space.root, at(base, page)))
+            .collect()
+    }
+
+    /// Parent and child have the same swapped page. It is read once, for whoever comes
+    /// first, and both have it in one frame that neither can write to.
+    fn smoke_swap_cache_fork_reads_a_page_once() -> TestResult {
+        const BASE: u64 = 0x0000_0080_3500_0000;
+        run(|| {
+            let parent = swapped(BASE, &[0x11])?;
+            let child = fork(&parent)?;
+            let page = at(BASE, 0);
+            check(reads(&child, page, 0x11), "the child's contents")?;
+            check(cached() == 1, "the page is not in the cache")?;
+            check(reads(&parent, page, 0x11), "the parent's contents")?;
+            check(READ.load(Ordering::Relaxed) == 1, "it was read twice")?;
+            check(
+                crate::swap_stats().pages_in == 1,
+                "pages that are read are miscounted",
+            )?;
+            check(
+                frame(&parent, page) == frame(&child, page),
+                "there are two of it",
+            )?;
+            check(
+                !is_writable(&parent, page) && !is_writable(&child, page),
+                "a page of the cache can be written to",
+            )?;
+            check(resident() == 1, "the slot does not stay with its page")?;
+            drop(child);
+            check(cached() == 1, "it left while it is mapped")?;
+            check(holds(&parent, page, 0x11), "the child took it along")
+        })
+    }
+    kernel_test_in!("memory/swap_cache", smoke_swap_cache_fork_reads_a_page_once);
+
+    /// A store to a page that came back: if only the mapping and the cache have it, it is
+    /// written to where it is, and its slot is freed. If another process has it, or an entry
+    /// for its slot, it is copied, and the other finds what it had.
+    fn smoke_swap_cache_write_after_read_back() -> TestResult {
+        const BASE: u64 = 0x0000_0080_3501_0000;
+        run(|| {
+            let parent = swapped(BASE, &[0x21, 0x22])?;
+            let (page, other) = (at(BASE, 0), at(BASE, 1));
+            check(reads(&parent, page, 0x21), "contents")?;
+            let phys = frame(&parent, page);
+            store_fault(&parent, page)?;
+            check(
+                frame(&parent, page) == phys,
+                "a page of one owner is copied",
+            )?;
+            check(is_writable(&parent, page), "it can't be written to")?;
+            check(resident() == 1 && cached() == 0, "its slot is still in use")?;
+            // The store itself brings the page in.
+            fault(&parent, other, true).map_err(|_| TestResult::Fail("a store's fault"))?;
+            check(
+                is_writable(&parent, other) && resident() == 0,
+                "a store faults twice on a page of one owner",
+            )?;
+
+            swap_out(&parent, BASE, 2)?;
+            let child = fork(&parent)?;
+            // The parent's entry still names the slot.
+            check(reads(&child, page, 0x21), "the child's contents")?;
+            store_fault(&child, page)?;
+            check(reads(&parent, page, 0x21), "the parent's contents")?;
+            check(
+                frame(&parent, page) != frame(&child, page),
+                "the child writes to what the parent reads",
+            )?;
+            // Both have the page mapped.
+            check(
+                reads(&child, other, 0x22) && reads(&parent, other, 0x22),
+                "contents of the second page",
+            )?;
+            store_fault(&parent, other)?;
+            check(
+                frame(&parent, other) != frame(&child, other),
+                "the parent writes to what the child reads",
+            )?;
+            check(holds(&child, other, 0x22), "the child lost its page")
+        })
+    }
+    kernel_test_in!("memory/swap_cache", smoke_swap_cache_write_after_read_back);
+
+    /// A page that nobody wrote to goes back to its slot, and is not written again.
+    fn smoke_swap_cache_clean_page_is_not_written() -> TestResult {
+        const BASE: u64 = 0x0000_0080_3502_0000;
+        run(|| {
+            let space = swapped(BASE, &[0x31, 0x32])?;
+            let before = entries(&space, BASE, 2);
+            check(reads(&space, at(BASE, 0), 0x31), "contents")?;
+            check(reads(&space, at(BASE, 1), 0x32), "contents")?;
+            store_fault(&space, at(BASE, 1))?;
+            swap_out(&space, BASE, 2)?;
+            check(
+                WRITTEN.load(Ordering::Relaxed) == 3,
+                "not only the page that could change was written",
+            )?;
+            check(
+                entries(&space, BASE, 1)[..] == before[..1],
+                "the page did not go back to its slot",
+            )?;
+            check(cached() == 0 && resident() == 2, "the cache kept a page")?;
+            check(reads(&space, at(BASE, 0), 0x31), "contents after that")?;
+            check(reads(&space, at(BASE, 1), 0x32), "contents after that")
+        })
+    }
+    kernel_test_in!(
+        "memory/swap_cache",
+        smoke_swap_cache_clean_page_is_not_written
+    );
+
+    /// An area can go while the cache is full of its pages: those that are mapped stay so,
+    /// and what an entry still names is read back first.
+    fn smoke_swap_cache_swapoff_with_full_cache() -> TestResult {
+        const BASE: u64 = 0x0000_0080_3503_0000;
+        run(|| {
+            let area = crate::activate_swap_area(crate::SwapAreaSpec {
+                backend: Arc::new(SlowArea(ZramBackend::new())),
+                priority: 100,
+                tier: crate::SwapTier::CompressedRam,
+                capacity_pages: 64,
+                bad_slots: &[],
+                discard_clusters: false,
+            })
+            .map_err(|_| TestResult::Fail("swap area activation"))?;
+            let bytes = [0x41, 0x42, 0x43, 0x44];
+            let parent = swapped(BASE, &bytes)?;
+            let child = fork(&parent)?;
+            for (page, byte) in (0..).zip(bytes) {
+                check(reads(&parent, at(BASE, page), byte), "contents")?;
+            }
+            check(cached() == 4, "the pages are not in the cache")?;
+            check(
+                crate::set_swap_area_writable(area, false),
+                "the area did not stop",
+            )?;
+            check(
+                release_area(area) == 0 && crate::swap_area_used(area) == Some(4),
+                "a slot was freed that the child needs",
+            )?;
+            check(reads(&child, at(BASE, 0), 0x41), "the child's contents")?;
+            for space in [&parent, &child] {
+                let mut cursor = 0;
+                while space
+                    .unuse_swap_area(area, &mut cursor)
+                    .map_err(|_| TestResult::Fail("swapoff could not read a page"))?
+                {
+                }
+            }
+            check(release_area(area) == 1, "the slot of a mapped page stayed")?;
+            check(
+                crate::swap_area_used(area) == Some(0) && cached() == 0,
+                "the area is still in use",
+            )?;
+            check(crate::remove_swap_area(area).is_ok(), "removal refused")?;
+            check(READ.load(Ordering::Relaxed) == 4, "a page was read twice")?;
+            for (page, byte) in (0..).zip(bytes) {
+                for space in [&parent, &child] {
+                    check(holds(space, at(BASE, page), byte), "contents after it")?;
+                }
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "memory/swap_cache",
+        smoke_swap_cache_swapoff_with_full_cache
+    );
+
+    fn one_leaves() {
+        let space = LEAVES.lock().take();
+        drop(space);
+    }
+
+    /// A process can exit while a page that it has an entry for is read. The page is there
+    /// for the others, and if there is none it goes when it was read, with its slot.
+    fn smoke_swap_cache_exit_while_a_read_is_on_its_way() -> TestResult {
+        const BASE: u64 = 0x0000_0080_3504_0000;
+        run(|| {
+            let parent = swapped(BASE, &[0x51, 0x52])?;
+            *LEAVES.lock() = Some(fork(&parent)?);
+            *DURING_READ.lock() = Some(one_leaves);
+            check(reads(&parent, at(BASE, 0), 0x51), "contents")?;
+            check(LEAVES.lock().is_none(), "nobody left meanwhile")?;
+            check(resident() == 2, "the exit took the parent's slots")?;
+
+            // Now the only one that has the second page.
+            let wanted = entries(&parent, BASE, 2);
+            check(wanted.len() == 1, "the first page has an entry still")?;
+            *LEAVES.lock() = Some(parent);
+            *DURING_READ.lock() = Some(one_leaves);
+            read_in(&[], &wanted, Beside::Asked)
+                .map_err(|_| TestResult::Fail("reading for nobody"))?;
+            check(LEAVES.lock().is_none(), "nobody left meanwhile")?;
+            check(
+                resident() == 0 && cached() == 0,
+                "a page that nobody can ask for stays",
+            )
+        })
+    }
+    kernel_test_in!(
+        "memory/swap_cache",
+        smoke_swap_cache_exit_while_a_read_is_on_its_way
+    );
+
+    /// If a page can't be read, everybody who needs it gets `SIGBUS`, now and later. The
+    /// pages beside it are none the worse.
+    fn smoke_swap_cache_read_error_is_bus_for_each() -> TestResult {
+        const BASE: u64 = 0x0000_0080_3505_0000;
+        run(|| {
+            let parent = swapped(BASE, &[0x61, 0x62])?;
+            let child = fork(&parent)?;
+            let both = entries(&parent, BASE, 2);
+            check(both.len() == 2, "fixture")?;
+            BROKEN.store(both[0].offset, Ordering::Relaxed);
+            read_in(&[], &both, Beside::Asked).map_err(|_| TestResult::Fail("advice fails"))?;
+            check(
+                !has_up_to_date(both[0]) && has_up_to_date(both[1]),
+                "the page beside a bad one was not read",
+            )?;
+            for space in [&parent, &child, &parent] {
+                check(
+                    fault(space, at(BASE, 0), false) == Err(AddressSpaceError::Bus),
+                    "a page that can't be read is no SIGBUS",
+                )?;
+                check(
+                    space.is_page_swapping(at(BASE, 0)),
+                    "the page has no entry any more",
+                )?;
+                check(reads(space, at(BASE, 1), 0x62), "the page beside it")?;
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "memory/swap_cache",
+        smoke_swap_cache_read_error_is_bus_for_each
+    );
+
+    /// Reclaim frees pages that nobody has mapped, not those that were just read, and
+    /// leaves what is mapped alone. They are read again when they are needed.
+    fn smoke_swap_cache_reclaim_frees_idle_pages() -> TestResult {
+        const BASE: u64 = 0x0000_0080_3506_0000;
+        run(|| {
+            let space = swapped(BASE, &[0x71, 0x72, 0x73])?;
+            let wanted = entries(&space, BASE, 3);
+            read_in(&[], &wanted, Beside::Asked).map_err(|_| TestResult::Fail("read"))?;
+            let idle = || node_pages(None, NodeItem::SwapCacheOnly);
+            check(cached() == 3 && idle() == 3, "the pages are miscounted")?;
+            check(reads(&space, at(BASE, 0), 0x71), "contents")?;
+            check(cached() == 3 && idle() == 2, "a mapped page counts as idle")?;
+            let ctx = ReclaimCtx::global(8);
+            check(reclaim(&ctx) == 0, "a page that was just read went")?;
+            check(reclaim(&ctx) == 2, "the idle pages did not go")?;
+            check(cached() == 1 && idle() == 0, "the mapped page went")?;
+            check(resident() == 3, "a page went with its slot")?;
+            check(reads(&space, at(BASE, 1), 0x72), "contents after that")?;
+            check(reads(&space, at(BASE, 2), 0x73), "contents after that")
+        })
+    }
+    kernel_test_in!(
+        "memory/swap_cache",
+        smoke_swap_cache_reclaim_frees_idle_pages
+    );
+
+    /// Slots that only the cache needs can be had by others. Its pages stay mapped, and are
+    /// their mapping's alone.
+    fn smoke_swap_cache_gives_up_slots() -> TestResult {
+        const BASE: u64 = 0x0000_0080_3507_0000;
+        run(|| {
+            let space = swapped(BASE, &[0x81, 0x82, 0x83])?;
+            check(reads(&space, at(BASE, 0), 0x81), "contents")?;
+            check(reads(&space, at(BASE, 1), 0x82), "contents")?;
+            check(resident() == 3, "the slots did not stay")?;
+            check(free_slots(1) == 1 && resident() == 2, "more than was asked")?;
+            check(
+                free_slots(9) == 1 && resident() == 1,
+                "the slot of a page that is swapped out went",
+            )?;
+            for (page, byte) in [(0, 0x81), (1, 0x82)] {
+                let page = at(BASE, page);
+                let phys = frame(&space, page);
+                store_fault(&space, page)?;
+                check(
+                    holds(&space, page, byte) && frame(&space, page) == phys,
+                    "a page without a slot is copied",
+                )?;
+            }
+            check(reads(&space, at(BASE, 2), 0x83), "contents of the last")
+        })
+    }
+    kernel_test_in!("memory/swap_cache", smoke_swap_cache_gives_up_slots);
+
+    /// A fault has the pages around it read with the same request, by address or by slot,
+    /// and each that is needed afterwards is a hit, once.
+    fn smoke_swap_readahead_reads_around_the_fault() -> TestResult {
+        const BASE: u64 = 0x0000_0080_3520_0000;
+        run(|| {
+            let bytes = [0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98];
+            let space = swapped(BASE, &bytes)?;
+            set_page_cluster(3);
+            let ahead = events(VmEvent::SwapRa);
+            let hits = events(VmEvent::SwapRaHit);
+            check(reads(&space, at(BASE, 0), 0x91), "contents")?;
+            check(
+                READ.load(Ordering::Relaxed) == 5 && REQUESTS.load(Ordering::Relaxed) == 1,
+                "the first window is not read at once",
+            )?;
+            check(events(VmEvent::SwapRa) == ahead + 4, "swap_ra")?;
+            check(
+                space.is_page_swapping(at(BASE, 1)),
+                "a page that no access needed is mapped",
+            )?;
+            check(reads(&space, at(BASE, 1), 0x92), "contents")?;
+            check(READ.load(Ordering::Relaxed) == 5, "a hit is read again")?;
+            check(events(VmEvent::SwapRaHit) == hits + 1, "swap_ra_hit")?;
+
+            set_vma_readahead(false);
+            HITS.store(4, Ordering::Relaxed);
+            LAST_PAGES.store(0, Ordering::Relaxed);
+            let seventh = entries(&space, at(BASE, 6).as_u64(), 1);
+            check(seventh == [entry(6)], "the slots are not in order")?;
+            // The page of the header lies in the same block.
+            check(
+                slots_around(seventh[0])
+                    == Some(SlotWindow {
+                        area: 0,
+                        slots: 0..7,
+                    }),
+                "the window is not the block that the slot lies in",
+            )?;
+            HITS.store(4, Ordering::Relaxed);
+            check(reads(&space, at(BASE, 6), 0x97), "contents")?;
+            check(
+                READ.load(Ordering::Relaxed) == 7,
+                "what the cache lacks of the block is not read",
+            )?;
+            for (page, byte) in (0..).zip(bytes) {
+                check(reads(&space, at(BASE, page), byte), "contents at last")?;
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "memory/swap_cache",
+        smoke_swap_readahead_reads_around_the_fault
+    );
+
+    /// `MADV_WILLNEED` has swapped-out pages read, which mincore(2) then shows, and maps
+    /// none.
+    fn smoke_swap_cache_advice_reads_pages() -> TestResult {
+        const BASE: u64 = 0x0000_0080_3508_0000;
+        run(|| {
+            let space = swapped(BASE, &[0xa1, 0xa2, 0xa3])?;
+            let shown = || space.residency_range(at(BASE, 0), 3 * PAGE_SIZE);
+            check(
+                shown() == Ok(alloc::vec![0, 0, 0]),
+                "swapped out, but there",
+            )?;
+            space.read_swapped_pages(at(BASE, 1), 2 * PAGE_SIZE);
+            check(READ.load(Ordering::Relaxed) == 2, "not what was asked for")?;
+            check(shown() == Ok(alloc::vec![0, 1, 1]), "mincore")?;
+            check(space.is_page_swapping(at(BASE, 1)), "advice maps a page")?;
+            check(reads(&space, at(BASE, 1), 0xa2), "contents")?;
+            check(READ.load(Ordering::Relaxed) == 2, "it was read again")
+        })
+    }
+    kernel_test_in!("memory/swap_cache", smoke_swap_cache_advice_reads_pages);
+
+    /// A page that moves to another frame is not found under the old one.
+    fn smoke_swap_cache_lets_go_of_a_page_that_moves() -> TestResult {
+        const BASE: u64 = 0x0000_0080_3509_0000;
+        run(|| {
+            let space = swapped(BASE, &[0xb1])?;
+            let page = at(BASE, 0);
+            check(reads(&space, page, 0xb1), "contents")?;
+            let phys = frame(&space, page);
+            // SAFETY: the fixture's live root.
+            let moved = unsafe { space.relocate_page(page) };
+            check(moved.is_ok_and(|new| new != phys), "the page stayed")?;
+            check(
+                !is_cached(phys) && cached() == 0,
+                "the cache has the old one",
+            )?;
+            check(resident() == 0, "a slot that nobody needs stays")?;
+            check(holds(&space, page, 0xb1), "contents after that")
+        })
+    }
+    kernel_test_in!(
+        "memory/swap_cache",
+        smoke_swap_cache_lets_go_of_a_page_that_moves
+    );
+
+    /// A page that zswap has compressed is not kept twice: its slot is freed when it is
+    /// back, unless `exclusive_loads` is off.
+    fn smoke_swap_cache_frees_compressed_copy() -> TestResult {
+        const BASE: u64 = 0x0000_0080_350b_0000;
+        run(|| {
+            for (exclusive, slots) in [("Y", 0), ("N", 1)] {
+                let area = crate::ZswapBackend::new(SlowArea(ZramBackend::new()), 1000);
+                area.set_sysfs_parameter("exclusive_loads", exclusive)
+                    .map_err(|_| TestResult::Fail("exclusive_loads"))?;
+                crate::install_swap_backend(area);
+                let space = swapped(BASE, &[0xd1])?;
+                check(
+                    WRITTEN.load(Ordering::Relaxed) == 0,
+                    "the page is not in the pool",
+                )?;
+                check(reads(&space, at(BASE, 0), 0xd1), "contents")?;
+                check(resident() == slots, "exclusive_loads does not count")?;
+                check(cached() == slots, "the page and its slot differ")?;
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("memory/swap_cache", smoke_swap_cache_frees_compressed_copy);
+
+    /// Where pages come from memory a slot is freed with its last entry, and nothing is
+    /// read ahead.
+    fn smoke_swap_cache_keeps_nothing_of_memory() -> TestResult {
+        const BASE: u64 = 0x0000_0080_350a_0000;
+        run(|| {
+            crate::install_swap_backend(ZramBackend::new());
+            set_page_cluster(3);
+            let ahead = events(VmEvent::SwapRa);
+            let space = swapped(BASE, &[0xc1, 0xc2])?;
+            check(reads(&space, at(BASE, 0), 0xc1), "contents")?;
+            check(is_writable(&space, at(BASE, 0)), "it can't be written to")?;
+            check(resident() == 1 && cached() == 0, "its slot is still in use")?;
+            check(events(VmEvent::SwapRa) == ahead, "a page was read ahead")?;
+            check(reads(&space, at(BASE, 1), 0xc2), "contents")
+        })
+    }
+    kernel_test_in!(
+        "memory/swap_cache",
+        smoke_swap_cache_keeps_nothing_of_memory
+    );
+}

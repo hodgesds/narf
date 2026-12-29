@@ -162,6 +162,8 @@ fn migrate_frame_multi(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     if crate::frame::cow::is_pinned(src) {
         return Err(MigrateError::Pinned);
     }
+    // The swap cache has the page by its frame, and is no owner that can be asked.
+    crate::swap_cache::give_up(src);
     let mut owners: alloc::vec::Vec<crate::rmap::Owner> = alloc::vec::Vec::new();
     crate::rmap::for_each_owner(src, |o| owners.push(o));
     let n = owners.len();
@@ -354,8 +356,12 @@ pub fn compact_block(base: PhysAddr, order: usize) -> Result<usize, CompactError
             if crate::rmap::owner_count(phys) >= 1 {
                 // Movable: evacuated in pass 2.
                 movable += 1;
-            } else if crate::frame::reserve_frame_range(phys, 1) {
-                reserved.insert(i); // was free, now held
+            } else if crate::frame::reserve_frame_range(phys, 1)
+                || (crate::swap_cache::free_unmapped(phys)
+                    && crate::frame::reserve_frame_range(phys, 1))
+            {
+                // Was free, or a page that only the swap cache had; now held.
+                reserved.insert(i);
             } else {
                 // Allocated but not an rmap-owned user page → unmovable.
                 reserved.release(base, count);

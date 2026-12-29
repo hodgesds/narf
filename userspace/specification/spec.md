@@ -1199,7 +1199,8 @@ no exec from a `noexec` path, what `FileOps::mmap_max_prot` or
 its splits, moves and fork copies, and are asked under the locks the change is
 published under. `mincore(2)` samples
 the complete range under one coherent
-address-space metadata snapshot, reports lazy pages as nonresident and
+address-space metadata snapshot, reports lazy pages as nonresident, swapped-out
+ones as resident if the swap cache has them, and
 hardware-huge pages as resident base-page equivalents, and returns `ENOMEM`
 for any hole without quadratically cloning a VMA's complete backing list once
 per queried page.
@@ -6161,7 +6162,8 @@ areas of equal priority are used in turn. `SWAP_FLAG_DISCARD` discards the area
 once and freed clusters later; `_ONCE` and `_PAGES` select one of the two.
 
 `swapoff(path)` stops new pages, then reads every page back into the address
-spaces that own it. A signal that would be acted on (`EINTR`), a lack of memory
+spaces that own it, and takes those that have a slot only for the swap cache out of
+that. A signal that would be acted on (`EINTR`), a lack of memory
 (`ENOMEM`) or a page the device cannot read (`EIO`) puts the area back into use;
 Linux instead leaves the owner of an unreadable page a poisoned entry. The pages of a process that exits meanwhile are
 dropped with it.

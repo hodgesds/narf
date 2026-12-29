@@ -2512,7 +2512,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 // CPU's next task could consume a recovery into our stack.
                 let suspended = narf_arch::x86_64::smap::suspend_guarded_copy();
                 let r = serve_fault(frame, cr2, || {
-                    crate::bare::reclaim_wait::demand_page(&as_arc, v, from_user)
+                    crate::bare::reclaim_wait::demand_page(&as_arc, v, from_user, ec & PF_W != 0)
                 });
                 if let Some(s) = suspended {
                     narf_arch::x86_64::smap::resume_guarded_copy(s);

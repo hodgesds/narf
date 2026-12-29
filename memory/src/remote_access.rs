@@ -367,7 +367,9 @@ impl AddressSpace {
                             // path is the one a hardware fault on this page
                             // would take. A remote access is not a fault:
                             // fault_task 0, so the fill counts nothing.
-                            unsafe { self.demand_page_in(VirtAddr::new(page), access.force, 0) }
+                            unsafe {
+                                self.demand_page_in(VirtAddr::new(page), access.force, false, 0)
+                            }
                         })
                     });
                     if filled.is_err() {

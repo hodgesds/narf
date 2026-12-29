@@ -70,9 +70,9 @@ pub struct ZswapConfig {
     /// `shrinker_enabled`: allow writeback demotion under pressure.
     pub shrinker_enabled: bool,
     /// `exclusive_loads`: do not keep the compressed copy of a page that was
-    /// faulted in (Linux default). There is no swap cache here to keep one
-    /// for, so the copy always goes when the fault frees the slot, whatever
-    /// this says; until then another address space may still read it.
+    /// faulted in (Linux default). It goes with the slot, once no other
+    /// address space has an entry for that. If this is off, copy and slot stay
+    /// for as long as the page is in the swap cache.
     pub exclusive_loads: bool,
 }
 
@@ -480,6 +480,19 @@ impl<B: SwapBackend> SwapBackend for ZswapBackend<B> {
             }
         }
         self.block.discard_batch(slots);
+    }
+
+    fn synchronous(&self) -> bool {
+        self.block.synchronous()
+    }
+
+    fn gives_up_on_load(&self, slot: SwapSlot) -> bool {
+        let inner = self.inner.lock();
+        inner.config.exclusive_loads && inner.cached(slot.raw()).is_some()
+    }
+
+    fn rotational(&self) -> bool {
+        self.block.rotational()
     }
 
     fn discard_range(&self, base: SwapSlot, slots: u64) {

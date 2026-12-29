@@ -143,16 +143,19 @@ const FILES: &[&str] = &[
 /// `memory_stats[]`).
 const STAT_ZERO_MID: &[&str] = &["zswap", "zswapped", "zswap_incomp"];
 
-/// What is done with the pages of files ([`MemoryState::file_uses`]), in the order of
-/// [`FileUse`], for `memory.stat` and `memory.numa_stat`.
-const FILE_USES: [&str; 3] = ["file_mapped", "file_dirty", "file_writeback"];
+/// What is done with the pages of files, and what the swap cache has
+/// ([`MemoryState::file_uses`]), in the order of [`FileUse`], for `memory.stat` and
+/// `memory.numa_stat`.
+const FILE_USES: [&str; 4] = ["file_mapped", "file_dirty", "file_writeback", "swapcached"];
+/// [`FileUse`] has one more, which has no row of its own: pages of the swap cache that
+/// nobody has mapped are not `anon` (`NR_ANON_MAPPED`).
+const FILE_USES_COUNTED: usize = FileUse::SwapCacheOnly as usize + 1;
 
 /// The bytes that mlock(2) keeps in memory, by node: anonymous ones, and those of files.
 type LockedOnNodes = [[u64; 2]; MAX_NUMA_NODES];
 
-/// The keys after these, before the LRU lists. There is no swap cache, and no huge page
-/// of a program.
-const NO_SUCH_PAGES: &[&str] = &["swapcached", "anon_thp", "file_thp", "shmem_thp"];
+/// The keys after these, before the LRU lists. There is no huge page of a program.
+const NO_SUCH_PAGES: &[&str] = &["anon_thp", "file_thp", "shmem_thp"];
 
 /// `memory.stat` keys after the LRU lists: untracked state. `hugetlb` is a key only with
 /// the mount option `memory_hugetlb_accounting` (`memcg_accounts_hugetlb`), which there is
@@ -765,6 +768,7 @@ static MEMCG_OPS: MemcgOps = MemcgOps {
     swap_charge: charge_swap,
     swap_uncharge: uncharge_swap,
     swap_room,
+    swap_full,
     swap_failed,
     sock_get,
     sock_put,
@@ -938,6 +942,23 @@ fn swap_room(id: u32) -> u64 {
         room != 0
     });
     room
+}
+
+/// `mem_cgroup_swap_full`: whether cgroup `id`, or one above it, has used half of the swap
+/// that it may.
+fn swap_full(id: u32) -> bool {
+    let mut full = false;
+    walk_levels(id, |m| {
+        let used = m.swap_current.load(Ordering::Acquire);
+        let high = *m.swap_high.lock();
+        let max = *m.swap_max.lock();
+        full = [high, max]
+            .into_iter()
+            .flatten()
+            .any(|limit| used.saturating_mul(2) >= limit);
+        !full
+    });
+    full
 }
 
 fn swap_failed(id: u32, pages: u64) {
@@ -1422,7 +1443,7 @@ pub struct MemoryState {
     active: [[AtomicU64; 2]; MAX_NUMA_NODES],
     /// Bytes of `pages` by what is done with them, by node and by the row of
     /// [`FILE_USES`].
-    file_uses: TcbVec<[AtomicU64; FILE_USES.len()]>,
+    file_uses: TcbVec<[AtomicU64; FILE_USES_COUNTED]>,
     /// What happened to pages charged here and below, by node and by the row of
     /// [`NODE_EVENTS`].
     node_events: TcbVec<[AtomicU64; NODE_EVENTS.len()]>,
@@ -1957,7 +1978,10 @@ impl MemoryState {
             s.push(' ');
             s.push_str(&format!("{value}\n"));
         };
-        line("anon", anon);
+        let cache_only: u64 = (0..MAX_NUMA_NODES)
+            .map(|nid| self.swap_cache_only(nid))
+            .sum();
+        line("anon", anon.saturating_sub(cache_only));
         line("file", file);
         line("kernel", kernel);
         for key in ["kernel_stack", "pagetables", "sec_pagetables", "percpu"] {
@@ -2009,6 +2033,11 @@ impl MemoryState {
         (bytes as i64).max(0) as u64
     }
 
+    /// The bytes of the swap cache on `node` that nobody has mapped.
+    fn swap_cache_only(&self, node: usize) -> u64 {
+        self.file_use(node, FileUse::SwapCacheOnly as usize)
+    }
+
     /// What `row` of [`NODE_EVENTS`] counts on all nodes.
     fn node_event(&self, row: usize) -> u64 {
         let nodes = self.node_events.iter();
@@ -2041,7 +2070,9 @@ impl MemoryState {
         let anon = |nid| self.node_pages(nid, MemcgPageKind::Anon);
         let file_only = |nid| self.node_pages(nid, MemcgPageKind::File);
         let shmem = |nid| self.node_pages(nid, MemcgPageKind::Shmem);
-        line("anon", &anon);
+        line("anon", &|nid| {
+            anon(nid).saturating_sub(self.swap_cache_only(nid))
+        });
         line("file", &|nid| file_only(nid) + shmem(nid));
         for key in ["kernel_stack", "pagetables", "sec_pagetables"] {
             line(key, &|_| 0);

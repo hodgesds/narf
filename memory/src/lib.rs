@@ -100,6 +100,7 @@ pub mod sock_memcg;
 pub mod spd5;
 pub mod swap;
 pub mod swap_block;
+pub mod swap_cache;
 pub mod tcb_arena;
 pub mod text_poke;
 pub mod tlb_shootdown;

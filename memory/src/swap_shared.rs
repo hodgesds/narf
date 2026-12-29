@@ -163,7 +163,7 @@ impl AddressSpace {
                 }
                 looked += 1;
                 if phys.raw() != 0
-                    && cow::count(phys) > 1
+                    && cow::count_beside_cache(phys) > 1
                     && !table.swap_pages.contains_key(&va)
                     && scan.covers(phys)
                 {
@@ -330,7 +330,7 @@ fn swap_out_of_all(
     // With all of them marked the count is settled. More references than that
     // are somebody's who is not in the reverse map, as a pipe's to a page.
     let result = if marked == pages.len()
-        && cow::count(phys) as usize == pages.len()
+        && cow::count_beside_cache(phys) as usize == pages.len()
         && !cow::is_pinned(phys)
         && unused(pages, phys, scan, tally)
     {

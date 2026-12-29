@@ -5553,8 +5553,12 @@ fn buddy_free_frame(f: PhysFrame) {
     if f.start_address().raw() < LOW_RESERVED_BYTES {
         return;
     }
-    if cow::dec_ref(f.start_address()) > 0 {
+    let left = cow::dec_ref(f.start_address());
+    if left > 0 {
         // Other ASes still reference this frame; don't return it.
+        if left == 1 {
+            crate::swap_cache::reference_dropped(f.start_address());
+        }
         return;
     }
     buddy_return_unreferenced_frame(f);
@@ -5706,6 +5710,17 @@ fn free_final_owner_window(valid: &[PhysAddr]) -> usize {
     free_released_window(&released[..released_len])
 }
 
+/// The frames of a window each lost a reference. Those of the swap cache may be of no use
+/// to anybody now. This is apart from the window so that it adds nothing to the deepest
+/// path of the stack.
+fn references_dropped(frames: &[PhysAddr]) {
+    if crate::swap_cache::has_pages() {
+        for &phys in frames {
+            crate::swap_cache::reference_dropped(phys);
+        }
+    }
+}
+
 /// Prepare and publish one bounded window whose unique ownership is already
 /// established. No COW registry lookup or allocation occurs here. Returns
 /// how many of the window's frames reached a cache or a zone (a frame the
@@ -5781,11 +5796,13 @@ fn buddy_free_frame_batch(frames: &[PhysFrame]) -> usize {
         valid_len += 1;
         if valid_len == FREE_BATCH_WINDOW {
             freed += free_final_owner_window(&valid[..valid_len]);
+            references_dropped(&valid[..valid_len]);
             valid_len = 0;
         }
     }
     if valid_len != 0 {
         freed += free_final_owner_window(&valid[..valid_len]);
+        references_dropped(&valid[..valid_len]);
     }
     freed
 }
@@ -5808,11 +5825,13 @@ pub(crate) fn buddy_free_phys_batch(phys_list: &[PhysAddr]) -> usize {
         valid_len += 1;
         if valid_len == FREE_BATCH_WINDOW {
             freed += free_final_owner_window(&valid[..valid_len]);
+            references_dropped(&valid[..valid_len]);
             valid_len = 0;
         }
     }
     if valid_len != 0 {
         freed += free_final_owner_window(&valid[..valid_len]);
+        references_dropped(&valid[..valid_len]);
     }
     freed
 }
@@ -7530,6 +7549,17 @@ pub mod cow {
             .lock()
             .as_ref()
             .map_or(0, |map| map.count(key))
+    }
+
+    /// [`count`] without the reference of the swap cache: how many mappings, and whoever
+    /// else holds the page, there are.
+    pub(crate) fn count_beside_cache(phys: PhysAddr) -> u32 {
+        let count = count(phys);
+        if count > 1 && crate::swap_cache::is_cached(phys) {
+            count - 1
+        } else {
+            count
+        }
     }
 
     /// Snapshot COW counts in the same order as `frames`.

@@ -886,7 +886,7 @@ fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) ->
         if let Some(as_arc) = narf_userspace::active_user_as() {
             let v = narf_memory::VirtAddr::new(far);
             let r = serve_fault(frame, far, || {
-                crate::bare::reclaim_wait::demand_page(&as_arc, v, from_el0)
+                crate::bare::reclaim_wait::demand_page(&as_arc, v, from_el0, is_write)
             });
             if r.is_ok() {
                 return HealOutcome::Healed;

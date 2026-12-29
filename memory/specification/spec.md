@@ -867,7 +867,7 @@ pub fn vmstat::count_file_page_use(phys: PhysAddr, from: FilePageUse, to: FilePa
 /// `file_mapped`, `file_dirty` and `file_writeback` of `memory.stat` for the cgroup that the
 /// folio at `phys` is charged to, before it is freed (`MemcgOps::count_file_use`). The
 /// filesystems' caches call it, and the reverse map for shared memory.
-pub enum memcg::FileUse { Mapped, Dirty, Writeback }
+pub enum memcg::FileUse { Mapped, Dirty, Writeback, SwapCached, SwapCacheOnly }
 pub fn memcg::count_file_use(phys: PhysAddr, file_use: FileUse, pages: i64);
 /// Reclaim by a task whose allocation of user memory was refused with `ticket`
 /// (`try_to_free_pages`, `try_charge_memcg`): 32 pages from the nodes that the
@@ -981,7 +981,32 @@ pub trait SwapBackend: Send + Sync {
     fn discard_batch(&self, slots: &[SwapSlot]);
     /// The storage of these free slots may be discarded.
     fn discard_range(&self, base: SwapSlot, slots: u64);
+    /// Its pages come from memory (`SWP_SYNCHRONOUS_IO`): nothing is read ahead, and a
+    /// slot is freed with its last entry. `swap_block::SwapBlockIo` says it of a device.
+    fn synchronous(&self) -> bool;
+    /// It has a compressed copy of the page, which goes when that is mapped.
+    fn gives_up_on_load(&self, slot: SwapSlot) -> bool;
+    /// It may lie on a disk that turns: readahead goes by the slots.
+    fn rotational(&self) -> bool;
 }
+/// The swap cache (`mm/swap_state.c`): the pages in memory that have a slot, by slot, for
+/// everybody whose swap entry names it. A page in it is as it is in its slot. The cache
+/// has a reference to it, so that every mapping of it is read-only and a write takes it
+/// out or copies it; hence the region of a page that came back from swap is marked `COW`.
+/// Slot, count of entries and page are changed under one lock. A page is read with no
+/// lock held, and whoever meets it meanwhile waits. A page that cannot be read is
+/// `SwapError::Io`, and `AddressSpaceError::Bus` for each access.
+/// `frame::free_frame` tells the cache when it may be the last to have a page.
+/// `release_area` frees the slots that only the cache has, for swapoff after
+/// `AddressSpace::unuse_swap_area`. `AddressSpace::read_swapped_pages` reads into it for
+/// `MADV_WILLNEED`.
+pub fn swap_cache::release_area(swap_type: u8) -> usize;
+/// `vm.page-cluster`, 0 to `PAGE_CLUSTER_MAX`, and
+/// `/sys/kernel/mm/swap/vma_ra_enabled`.
+pub fn swap_cache::page_cluster() -> u32;
+pub fn swap_cache::set_page_cluster(order: u32);
+pub fn swap_cache::vma_readahead() -> bool;
+pub fn swap_cache::set_vma_readahead(on: bool);
 /// Installed by the cgroupfs memory controller; see `memory/src/memcg.rs`.
 pub fn memcg::install_memcg_ops(ops: &'static MemcgOps);
 /// Swap remains disabled until a backend is explicitly installed; pageout
@@ -1043,7 +1068,8 @@ pub unsafe fn swap_out_plan(plan: &ReclaimBatchPlan) -> SwapBatchReport;
 pub fn swap_in_batch(requests: &[SwapInRequest]) -> Result<Vec<PhysAddr>, SwapError>;
 /// A slot counts the swap entries that name it: fork gives the child its
 /// own entries for the parent's swapped-out pages, and the slot and its
-/// backend copy are released with the last one. A batch may swap out fewer
+/// backend copy are released with the last one, unless the swap cache has the
+/// page and keeps the slot for it. A batch may swap out fewer
 /// pages than asked when an area has no contiguous run for all of them.
 /// Bulk is the default unit: a folio is an order-aligned run swapped,
 /// faulted in, or tier-moved whole (chunked only by the batch knob).

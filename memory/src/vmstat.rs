@@ -64,9 +64,14 @@ pub enum NodeItem {
     Vmalloc,
     /// `NR_ZSPAGES`: pages that hold compressed pages, of swap or of a zram disk.
     ZsPages,
+    /// `NR_SWAPCACHE`: pages of the swap cache. They count in [`Self::AnonPages`] too.
+    SwapCached,
+    /// The part of these that nobody has mapped. Linux does not count such pages as
+    /// `NR_ANON_MAPPED`.
+    SwapCacheOnly,
 }
 
-const ITEMS: usize = NodeItem::ZsPages as usize + 1;
+const ITEMS: usize = NodeItem::SwapCacheOnly as usize + 1;
 
 /// The counters are kept this many times. CPUs with a different remainder share none.
 const SHARDS: usize = 64;
@@ -249,7 +254,11 @@ pub(crate) const READAHEAD: u32 = 1 << 26;
 pub(crate) const KSM: u32 = 1 << 25;
 /// `PG_workingset`: it was active once ([`crate::workingset`]).
 pub(crate) const WORKINGSET: u32 = 1 << 24;
-const MEMCG_MASK: u32 = WORKINGSET - 1;
+/// `folio_test_swapcache`: it is in the swap cache ([`crate::swap_cache`]).
+pub(crate) const SWAPCACHE: u32 = 1 << 23;
+/// Nobody but the swap cache has it, so it is not one of a program's.
+pub(crate) const SWAPCACHE_ONLY: u32 = 1 << 22;
+const MEMCG_MASK: u32 = SWAPCACHE_ONLY - 1;
 
 /// The word of a frame that holds `kind` and is charged to `memcg`, or 0 for none.
 pub(crate) const fn frame_word(memcg: u32, kind: PageKind) -> u32 {
@@ -396,7 +405,7 @@ pub enum VmEvent {
     BalloonInflate,
     /// `BALLOON_DEFLATE`: those it got back.
     BalloonDeflate,
-    /// `SWAP_RA`: pages that came back from swap beside the one that was needed.
+    /// `SWAP_RA`: pages that were read from swap beside the one that was needed.
     SwapRa,
     /// `NRSWPIN`: transfers from swap devices.
     Nrswpin,
@@ -412,8 +421,7 @@ pub enum VmEvent {
     Pgfault,
     /// `PGMAJFAULT`: those for which a page had to be read.
     Pgmajfault,
-    /// `SWAP_RA_HIT`: pages of [`Self::SwapRa`] that turned out to be used when reclaim
-    /// looked at them.
+    /// `SWAP_RA_HIT`: pages of [`Self::SwapRa`] that a fault then found in memory.
     SwapRaHit,
     /// `COW_KSM`: writes to a page that KSM merged, for which it was copied.
     CowKsm,

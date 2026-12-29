@@ -311,7 +311,7 @@ impl AddressSpace {
                 left -= 1;
                 if phys.raw() != 0 {
                     let shared = region.perms.contains(RegionPerms::SHARED)
-                        || crate::frame::cow::count(*phys) > 1;
+                        || crate::frame::cow::count_beside_cache(*phys) > 1;
                     out.push(LockedPage {
                         frame: *phys,
                         shared,
@@ -398,7 +398,7 @@ impl AddressSpace {
                     view.flags |= PageView::SPECIAL;
                     continue;
                 }
-                view.sharers = crate::frame::cow::count(phys).max(1);
+                view.sharers = crate::frame::cow::count_beside_cache(phys).max(1);
                 let (young, dirty, soft_clean, lazy_free) = leaf
                     .map_or((false, false, false, false), |leaf| {
                         (leaf.young, leaf.dirty, leaf.soft_clean, leaf.lazy_free)

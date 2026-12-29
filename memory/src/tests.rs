@@ -8756,18 +8756,21 @@ fn smoke_memory_address_space_batched_swap_lifecycle() -> TestResult {
         return TestResult::Fail("batch page-out did not charge every slot");
     }
 
-    // Fault the middle page: the first-class batch-in path restores it and
-    // the consecutive page ahead, leaving page zero swapped for teardown.
+    // Fault the middle page: it comes back alone, and those beside it stay
+    // swapped for teardown.
     // SAFETY: same live-root/fault-path contract as a real user #PF.
     if unsafe { aspace.demand_alloc_page(VirtAddr::new(base.as_u64() + 4096)) }.is_err() {
         return TestResult::Fail("swap fault-in failed");
     }
     let after_fault = aspace.regions_snapshot();
-    if after_fault[0].phys[0].raw() != 0 {
-        return TestResult::Fail("batch-in unexpectedly pulled a page behind the fault");
-    }
-    for index in 1..N {
+    for index in 0..N {
         let restored = after_fault[0].phys[index];
+        if index != 1 {
+            if restored.raw() != 0 {
+                return TestResult::Fail("fault-in mapped a page that nobody needed");
+            }
+            continue;
+        }
         if restored.raw() == 0 {
             return TestResult::Fail("fault-in did not republish Region backing");
         }
@@ -8776,8 +8779,8 @@ fn smoke_memory_address_space_batched_swap_lifecycle() -> TestResult {
             return TestResult::Fail("fault-in content mismatch");
         }
     }
-    if crate::swap_stats().resident != 1 {
-        return TestResult::Fail("batched page-in slot accounting is wrong");
+    if crate::swap_stats().resident != N as u64 - 1 {
+        return TestResult::Fail("page-in slot accounting is wrong");
     }
 
     if aspace.unmap_region(base).is_err() {

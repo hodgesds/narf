@@ -215,6 +215,8 @@ impl AddressSpace {
             }
         }
         self.notify_invalidate(va, va + 4096, MmuNotifierEvent::Clear);
+        // `folio_free_swap`: a page that is about to be merged needs no slot.
+        crate::swap_cache::give_up(expected);
         crate::frame::cow::inc_ref(expected);
         // SAFETY: caller contract; the region lock is held.
         if unsafe { self.ksm_reinstall(va, perms, expected) } {
