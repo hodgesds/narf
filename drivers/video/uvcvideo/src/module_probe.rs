@@ -43,7 +43,7 @@
 //! Everything runs from completion callbacks and a 1 ms poller in the
 //! module's own domain; nothing blocks.
 //!
-//! Not forwarded yet (built-in only too): still images and the
+//! Neither this driver nor the built-in one serves still images and the
 //! VideoControl status endpoint.
 
 use alloc::collections::VecDeque;

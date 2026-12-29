@@ -11767,12 +11767,12 @@ fn smoke_uvc_v4l2_controls_from_descriptors_e2e() -> TestResult {
         Some(dev) => dev,
         None => return TestResult::Fail("registered video device missing"),
     };
-    // The node advertises exactly the 9 mapped controls, in PU-then-
-    // CT selector order — the 12 advertised bitmap bits minus the 3
-    // with no V4L2 integer mapping (scanning, pan/tilt-absolute,
-    // white-balance-component). The invented default table's 4
-    // controls are gone as a set: hue is here only because the PU
-    // bitmap sets it, with the device's own range.
+    // The node advertises exactly the 9 controls that the camera answers
+    // for, in PU-then-CT selector order. It describes the components of the
+    // white balance and pan and tilt too, but gives no answer for them, and
+    // the scanning mode is no V4L2 control. The invented default table's 4
+    // controls are gone as a set: hue is here only because the PU bitmap sets
+    // it, with the device's own range.
     let listed: Vec<(u32, i32, i32, i32, i32)> = dev
         .lock()
         .controls
