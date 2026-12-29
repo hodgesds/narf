@@ -2003,8 +2003,10 @@ permanent groups by group and source; address-label dumps report the
 namespace's label table, seeded with Linux's defaults. The matching
 add/delete requests work. Filters, actions, and nexthop objects do
 not exist yet, so their dumps are empty, terminated by `NLMSG_DONE`.
-A dump's first datagram is sized by the table's largest message
-(`min_dump_alloc`), a namespace's devices are kept together so its
+A dump's datagrams have room for `NLMSG_GOODSIZE`, or for as much as the
+reader's last buffer had, and more only for a message that is longer, so
+that a reader with a buffer of a page misses nothing.
+A namespace's devices are kept together so its
 listing looks at no other namespace's, a WireGuard listing ends when
 the peer it stopped at was removed, and PF_KEY dumps walk the SAD/SPD
 a batch at a time instead of copying the table.

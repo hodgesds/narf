@@ -516,7 +516,8 @@ unsafe fn copy_in(base: *mut u8, size: u64, mask: u64, start: u64, src: &[u8]) {
     }
 }
 
-/// Copy `len` bytes out of the ring from byte offset `start`, wrapping.
+/// Copy `len` bytes out of the ring from byte offset `start`, wrapping. The
+/// storage scope is open here; the copy is for use after it.
 ///
 /// # Safety
 ///
@@ -524,7 +525,7 @@ unsafe fn copy_in(base: *mut u8, size: u64, mask: u64, start: u64, src: &[u8]) {
 unsafe fn copy_out(base: *const u8, size: u64, mask: u64, start: u64, len: usize) -> Vec<u8> {
     let s = (start & mask) as usize;
     let first = core::cmp::min(len, size as usize - s);
-    let mut out = alloc::vec![0u8; len];
+    let mut out = narf_lib::sync::with_shared_alloc(|| alloc::vec![0u8; len]);
     // SAFETY: mirror of `copy_in`'s bounds; the destination `Vec` is `len` long.
     unsafe {
         core::ptr::copy_nonoverlapping(base.add(s), out.as_mut_ptr(), first);

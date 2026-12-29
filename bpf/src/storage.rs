@@ -40,10 +40,9 @@ use crate::map::MapError;
 /// in a driver domain must stage through FRAME memory rather than
 /// hand the accessor a driver-heap buffer.
 ///
-/// What the copy goes into, a list or a byte vector, is the caller's and
-/// outlives the scope, so heap memory allocated under the guard is shared:
-/// the BPF domain keeps nothing of its own on the kernel heap, only in the
-/// windows of `narf_memory` (map store, arena, text, stacks).
+/// What is allocated while the scope is open is BPF-keyed too, and
+/// out of reach once it ends. A buffer that outlives the scope is
+/// allocated before it, or in `narf_lib::sync::with_shared_alloc`.
 #[inline]
 pub(crate) fn enter_storage() -> StorageScope {
     let domain =

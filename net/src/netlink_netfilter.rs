@@ -455,11 +455,6 @@ impl Flows {
 }
 
 impl Walk for Flows {
-    fn min_dump_alloc(&self) -> usize {
-        // A conntrack entry with both tuples and counters.
-        4096
-    }
-
     fn pass(&mut self, skb: &mut Skb, _cb: &mut Callback, reader: &dyn Reader) -> Result<(), i32> {
         while self.ipv4 {
             let mut behind = self.next;

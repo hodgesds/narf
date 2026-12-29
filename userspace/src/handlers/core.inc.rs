@@ -1039,6 +1039,11 @@ fn note_fallback_wait(caller: &core::panic::Location<'_>) {
     );
 }
 
+/// How often [`poll_blocking`] polls where no task can park. A test sets it for a
+/// future that takes longer.
+pub(crate) static FALLBACK_POLLS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(4_000_000);
+
 /// Drive a filesystem Future to completion inside a synchronous syscall.
 /// `Pending` parks a stackful user task until the future's registered waker
 /// fires. Outside that execution model, retain a bounded spin-pump solely for
@@ -1072,7 +1077,7 @@ pub(crate) fn poll_blocking<F: core::future::Future>(mut fut: F) -> Option<F::Ou
                 sleep_pumps::run();
                 core::hint::spin_loop();
                 fallback_polls += 1;
-                if fallback_polls == 4_000_000 {
+                if fallback_polls >= FALLBACK_POLLS.load(Ordering::Relaxed) {
                     return None;
                 }
             }

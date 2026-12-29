@@ -1214,22 +1214,33 @@ mod tests {
         }
         // One discipline second: 1/16 of ~50 ms ≈ 3.1 ms joins the coming
         // second's tick length, so the steered clocks run ~3.1 ms/s fast and
-        // the wall offset (a step) does not move. The floor is 2.3 ms/s, not
-        // 2.9: the slew takes 1/16 of the measured offset, which reads low
-        // by RTT/2 under TCG, so one chunk of a ~40-50 ms offset is
-        // 2.5-3.1 ms, and a live tick crossing a second boundary mid-test
-        // (the NTP second timer runs `tick_second` from IRQ context) may
-        // already have applied the next, 15/16 of that.
+        // the wall offset (a step) does not move. How much it is goes by the
+        // measured offset, which reads low by RTT/2, and by the ticks of the
+        // NTP second timer so far. So the check is what each second leaves:
+        // 15 times what it takes.
         let before = narf_time::wall_offset_ns();
         narf_time::ntp::tick_second();
         let stepped = narf_time::wall_offset_ns() - before;
-        let rate_ns_per_s = narf_time::steer::rate() >> 32;
+        let (rate_ns_per_s, left_ns) = loop {
+            let rate = narf_time::steer::rate();
+            let mut state = narf_time::ntp::Timex::default();
+            let _ = narf_time::ntp::adjtimex(&mut state, 0, 0);
+            // The timer may tick in between.
+            if narf_time::steer::rate() == rate {
+                // `ADJ_NANO` is off.
+                break (rate >> 32, state.offset * 1_000);
+            }
+        };
         e2e_teardown();
         if stepped != 0 {
             return TestResult::Fail("a discipline second must slew, not step the wall");
         }
-        if !(2_300_000..=3_200_000).contains(&rate_ns_per_s) {
-            return TestResult::Fail("one discipline second should slew ~3.1 ms/s");
+        // Both are rounded, the rest to a microsecond.
+        if rate_ns_per_s <= 0
+            || rate_ns_per_s * 16 > sample.offset_ns + 2_000
+            || (rate_ns_per_s * 15 - left_ns).abs() > 2_000
+        {
+            return TestResult::Fail("one discipline second should slew 1/16 of the offset");
         }
         TestResult::Pass
     }
