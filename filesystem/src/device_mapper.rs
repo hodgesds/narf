@@ -17,7 +17,6 @@
 //! the boot-unlocked root becomes an ordinary active mapping (`dm-N`, the
 //! name and DM UUID cryptsetup would give it), so the installed system's
 //! cryptsetup sees the volume as already active and udev names it.
-use crate::devfs::{runtime_renames, RuntimeName};
 use crate::tcb_map::TcbMap;
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture};
 use alloc::{
@@ -87,12 +86,6 @@ fn mappings() -> Vec<Arc<Mapping>> {
 static NAMES: IrqSafeSpinLock<TcbMap<u32, &'static str>> = IrqSafeSpinLock::new(TcbMap::new());
 /// Registry name of the mapping [`activate_boot_root`] published, while listed.
 static BOOT_ROOT: IrqSafeSpinLock<Option<&'static str>> = IrqSafeSpinLock::new(None);
-/// Symlinks udev created in `/dev/mapper` (its `mapper/$env{DM_NAME}` link,
-/// written as a temporary name renamed into place). They shadow the
-/// synthesized link of the same name and are dropped with their mapping.
-static MAPPER_LINKS: IrqSafeSpinLock<crate::devfs::DynamicMap> =
-    IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
-
 struct Metadata {
     name: String,
     uuid: String,
@@ -306,7 +299,10 @@ fn teardown(map: &Arc<Mapping>) {
     map.live.remove();
     narf_block::registry::unregister_block_device(map.registry_name);
     DEVICES.lock().retain(|m| !Arc::ptr_eq(m, map));
-    let inactive = map.metadata.lock().inactive.take();
+    let (inactive, name) = {
+        let mut metadata = map.metadata.lock();
+        (metadata.inactive.take(), metadata.name.clone())
+    };
     drop(inactive);
     {
         let mut boot = BOOT_ROOT.lock();
@@ -314,7 +310,7 @@ fn teardown(map: &Arc<Mapping>) {
             *boot = None;
         }
     }
-    forget_mapper_links(map.registry_name);
+    forget_mapper_links(map.registry_name, &[&name]);
     crate::sysfs::refresh_block_devices();
 }
 
@@ -431,13 +427,13 @@ pub fn boot_root() -> Option<(&'static str, Arc<dyn BlockDeviceSync>)> {
 
 /// Drop udev-created `/dev/mapper` links to `registry_name` (`../dm-N`,
 /// `/dev/dm-N`): the name they point at may next belong to another mapping.
-fn forget_mapper_links(registry_name: &str) {
-    MAPPER_LINKS.lock().retain(|_, node| match node {
-        crate::devfs::DynamicNode::Symlink { target, .. } => {
-            target.rsplit('/').next() != Some(registry_name)
-        }
-        _ => true,
-    });
+/// They stood in for the kernel's own links, which are back for the mappings
+/// that get their names, and `names`, next.
+fn forget_mapper_links(registry_name: &str, names: &[&str]) {
+    if let Some(mapper) = crate::devfs::directory_of("mapper") {
+        let leads = |target: &str| target.rsplit('/').next() == Some(registry_name);
+        mapper.drop_symlinks(leads, names);
+    }
 }
 
 #[doc(hidden)]
@@ -454,15 +450,12 @@ pub(crate) fn __dispatch_for_test(cmd: u8, buffer: &mut [u8]) -> Result<(), FsEr
 mod tests;
 
 /// `/dev/mapper`, populated synchronously without requiring udev: `control`
-/// and one `<name>` → `/dev/dm-<minor>` link per mapping. udev may write its
-/// own links here as well (devtmpfs semantics), see [`MAPPER_LINKS`].
+/// and one `<name>` → `/dev/dm-<minor>` link per mapping. udev writes its own
+/// links here as well (its `mapper/$env{DM_NAME}` link, as a temporary name
+/// renamed into place): they take the place of these, and go with their mapping
+/// ([`forget_mapper_links`]).
 #[derive(Debug)]
 pub struct MapperDir;
-impl MapperDir {
-    fn generated(name: &str) -> bool {
-        name == "control" || registry_name(name).is_some()
-    }
-}
 impl DirOps for MapperDir {
     fn ino(&self) -> u64 {
         crate::devfs::named_inode("mapper", 3)
@@ -471,41 +464,9 @@ impl DirOps for MapperDir {
         if name == "control" {
             return Some(Arc::new(Control));
         }
-        if let Some(file) = crate::devfs::dynamic_lookup_file(&MAPPER_LINKS, name) {
-            return Some(file);
-        }
         let registry = registry_name(name)?;
         Some(crate::devfs::symlink_file(name, format!("/dev/{registry}")))
     }
-    fn symlink<'a>(&'a self, name: &'a str, target: &'a str) -> FsFuture<'a, Arc<dyn FileOps>> {
-        let result = if Self::generated(name) {
-            Err(FsError::AlreadyExists)
-        } else {
-            crate::devfs::dynamic_symlink(&MAPPER_LINKS, name, target)
-        };
-        Box::pin(async move { result })
-    }
-    fn unlink<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {
-        let result = crate::devfs::dynamic_unlink(&MAPPER_LINKS, name);
-        Box::pin(async move { result })
-    }
-    // udev's `symlink_atomic`: `.#<name><random>` renamed over `<name>`.
-    fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
-        let result = if new_name == "control" {
-            Err(FsError::Busy)
-        } else {
-            crate::devfs::dynamic_rename(&MAPPER_LINKS, old_name, new_name)
-        };
-        Box::pin(async move { result })
-    }
-    fn devtmpfs_name(&self, name: &str) -> Option<RuntimeName<'_>> {
-        Some(if name == "control" {
-            RuntimeName::beside_fixed(&MAPPER_LINKS, true)
-        } else {
-            RuntimeName::alias(&MAPPER_LINKS, Self::generated(name))
-        })
-    }
-    runtime_renames!();
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
         Box::new(
             self.enumerate(0, usize::MAX)
@@ -525,10 +486,6 @@ impl DirOps for MapperDir {
                 .map(|m| (m.metadata.lock().name.clone(), FileType::Symlink)),
         );
         drop(devices);
-        for entry in crate::devfs::dynamic_enumerate(&MAPPER_LINKS) {
-            out.retain(|(name, _)| name != &entry.0);
-            out.push(entry);
-        }
         out.into_iter().skip(cursor).take(max).collect()
     }
 }
