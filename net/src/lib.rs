@@ -78,13 +78,26 @@ pub fn release_network_namespace(net_ns_id: u64) {
     if net_ns_id == 0 {
         return;
     }
+    release_before_devices(net_ns_id);
+    // `default_device_ops` exits before the protocols: once its devices are
+    // gone, no frame can make state for this namespace again.
+    netlink_route::link_ops::remove_namespace(net_ns_id);
+    release_protocols(net_ns_id);
+}
+
+/// What ends before the devices. Out of line, so that its locals are not on the stack under
+/// the end of a device, which goes deep.
+#[inline(never)]
+fn release_before_devices(net_ns_id: u64) {
     netlink_route::nsid::remove_namespace(net_ns_id);
     // `wg_netns_pre_exit`: devices whose socket lived here.
     wireguard::device::netns_pre_exit(net_ns_id);
-    // `default_device_ops` exits before the protocols: once its devices are
-    // gone, no frame can make state for this namespace again.
     tun_pi::remove_namespace(net_ns_id);
-    netlink_route::link_ops::remove_namespace(net_ns_id);
+}
+
+/// What the protocols have of the namespace. Out of line as [`release_before_devices`] is.
+#[inline(never)]
+fn release_protocols(net_ns_id: u64) {
     tcp::core::remove_namespace(net_ns_id);
     udp_sock::remove_namespace(net_ns_id);
     local_ports::remove_namespace(net_ns_id);

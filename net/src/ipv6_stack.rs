@@ -54,7 +54,7 @@ use crate::xfrm::input::{current_sas, SecPathSas};
 
 use crate::icmp_err::ErrorRx;
 use crate::ipv6::tx_headers::{flowinfo, TxHeaders};
-use crate::rx_headers::RxHeaders;
+use crate::rx_headers::RxHeadersScope;
 
 /// `NEXTHDR_NONE`: nothing follows.
 const NEXTHDR_NONE: u8 = 59;
@@ -3091,10 +3091,7 @@ fn dispatch_l4(
     let transport = err_ctx.invoking.len().saturating_sub(l4.len());
     let _received = crate::reuseport::received::packet(err_ctx.invoking, transport, proto);
     let asked = proto != NEXT_HEADER_TCP || crate::tcp::pkt_options::wanted();
-    let _headers = asked.then(|| {
-        let headers = RxHeaders::of(err_ctx.invoking, transport, err_ctx.frag_max);
-        crate::rx_headers::RxHeadersScope::enter(headers)
-    });
+    let _headers = asked.then(|| RxHeadersScope::of(err_ctx.invoking, transport, err_ctx.frag_max));
     // IPsec: ESP / AH / ESP-in-UDP, and the inbound policy check.
     if crate::xfrm::active() {
         let packet = err_ctx.invoking;
