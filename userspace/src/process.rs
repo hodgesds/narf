@@ -23,7 +23,7 @@ use alloc::sync::Arc;
 
 use crate::handlers::CheckedPath;
 use crate::new_frames::NewFrames;
-use narf_memory::{AddressSpace, AddressSpaceError, PhysAddr, Region, RegionPerms, VirtAddr};
+use narf_memory::{AddressSpace, AddressSpaceError, PhysAddr, RegionPerms, VirtAddr};
 
 use crate::{
     alloc_pid, interp, loader::load_elf_into_at, loader::load_elf_into_at_file,

@@ -48,7 +48,6 @@
 
 use core::future::poll_fn;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use core::task::Poll;
 
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use narf_lib::readiness::WaitQueue;
