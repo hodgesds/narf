@@ -9,11 +9,12 @@
 //! their ~1200-byte packets this way.
 //!
 //! Linux builds a single GSO skb and splits it at device transmit
-//! (`__udp_gso_segment`); NARF has no deferred-GSO device path, so the send
-//! path calls [`segment_v4`] / [`segment_payload`] directly on the finished
-//! datagram. The observable result is the same: every segment carries its own
-//! IP header (consecutive IP IDs, the DF bit of the whole datagram), UDP
-//! length and full checksum.
+//! (`__udp_gso_segment`). Here the send path does so for a device with
+//! [`crate::OffloadCapabilities::max_uso_bytes`], and for any other calls
+//! [`segment_v4`] / [`segment_payload`] directly on the finished datagram. The
+//! observable result is the same: every segment carries its own IP header
+//! (consecutive IP IDs, the DF bit of the whole datagram), UDP length and full
+//! checksum.
 //!
 //! Linux refs: `net/ipv4/udp.c` (`udp_send_skb`, `__udp_cmsg_send`),
 //! `net/ipv6/udp.c` (`udp_v6_send_skb`), `net/ipv4/udp_offload.c`

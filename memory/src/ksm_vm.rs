@@ -56,8 +56,8 @@ pub(crate) enum KsmCursor {
     End,
 }
 
-/// Backing slots one [`AddressSpace::ksm_next_page`] call examines with the
-/// region lock held.
+/// Backing slots that [`AddressSpace::ksm_next_page`] and
+/// [`AddressSpace::ksm_count_pages`] examine under one hold of the region lock.
 const SLOT_BUDGET: usize = 4096;
 
 impl AddressSpace {
@@ -133,6 +133,32 @@ impl AddressSpace {
         })
     }
 
+    /// How many private pages are ones that `is_ksm` names, whether they have a leaf or not.
+    pub(crate) fn ksm_count_pages(&self, is_ksm: impl Fn(PhysAddr) -> bool) -> u64 {
+        let mut pages = 0;
+        let mut from = 0;
+        'look: loop {
+            let g = self.regions.lock();
+            let mut budget = SLOT_BUDGET;
+            for r in g.overlapping(from, u64::MAX) {
+                if r.perms.contains(RegionPerms::SHARED) {
+                    continue;
+                }
+                let base = r.base.as_u64();
+                let first = (from.saturating_sub(base) >> 12) as usize;
+                for (i, phys) in r.phys.indexed_range(first, (r.len >> 12) as usize) {
+                    if budget == 0 {
+                        from = base + ((i as u64) << 12);
+                        continue 'look;
+                    }
+                    budget -= 1;
+                    pages += u64::from(is_ksm(*phys));
+                }
+            }
+            return pages;
+        }
+    }
+
     /// The first resident page at or after `from` in a mergeable region.
     pub(crate) fn ksm_next_page(&self, from: u64) -> KsmCursor {
         let g = self.regions.lock();
@@ -176,7 +202,9 @@ impl AddressSpace {
 
     /// Reinstall `va`'s leaf for `phys` from the region's permissions and
     /// invalidate every CPU's translation of it (`remap_page`'s body, for
-    /// a caller that holds the region lock).
+    /// a caller that holds the region lock). A page without a leaf, as after
+    /// fork or `mprotect(PROT_NONE)`, needs none: a fault maps `phys` from the
+    /// region.
     ///
     /// # Safety
     /// `self.root` is this space's live root and the region lock is held.
@@ -187,7 +215,9 @@ impl AddressSpace {
         {
             use crate::x86_64::paging::{map_4kb, unmap_4kb_local, MapError};
             // SAFETY: caller contract; `page` lies in a region of this space.
-            let _ = unsafe { unmap_4kb_local(self.root, page) };
+            if unsafe { unmap_4kb_local(self.root, page) }.is_err() {
+                return true;
+            }
             // SAFETY: as above; `phys` is the frame the region names.
             let mapped = unsafe { map_4kb(self.root, page, phys, flags) };
             let ok = matches!(mapped, Ok(()) | Err(MapError::AlreadyMapped));
@@ -198,7 +228,9 @@ impl AddressSpace {
         {
             use crate::aarch64::paging::{map_4kb, unmap_4kb, MapError};
             // SAFETY: caller contract; `unmap_4kb` broadcasts the TLBI.
-            let _ = unsafe { unmap_4kb(self.root, page) };
+            if unsafe { unmap_4kb(self.root, page) }.is_err() {
+                return true;
+            }
             // SAFETY: as above; `phys` is the frame the region names.
             let mapped = unsafe { map_4kb(self.root, page, phys, flags) };
             matches!(mapped, Ok(()) | Err(MapError::AlreadyMapped))
@@ -260,7 +292,9 @@ impl AddressSpace {
     /// `replace_page`: point `va`, write-protected on `old` by
     /// [`Self::ksm_write_protect`], at `kpage` instead, which holds the same
     /// bytes. Takes the mapping's reference on `kpage`; the caller drops
-    /// `old`'s two (the mapping's and the write-protect one) on success.
+    /// `old`'s two (the mapping's and the write-protect one) on success. A page
+    /// that a fork child has not touched has neither a leaf nor an owner in the
+    /// reverse map, and gets none here.
     ///
     /// # Safety
     /// As [`Self::ksm_write_protect`]; `kpage` is a live frame whose
@@ -290,9 +324,7 @@ impl AddressSpace {
         };
         r.store_backing(idx, kpage);
         crate::swap_cache::mapped(kpage);
-        crate::rmap::remove(old, self.root, VirtAddr::new(va));
-        crate::rmap::add(kpage, self.root, VirtAddr::new(va));
-        self.mark_if_locked(perms, kpage, va);
+        self.hand_on_owner(perms, VirtAddr::new(va), old, kpage);
         // SAFETY: caller contract; the region lock is held. A failed
         // install leaves the page unmapped (and invalidated): its next
         // access faults `kpage` in from the backing.

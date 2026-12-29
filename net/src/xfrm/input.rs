@@ -44,6 +44,7 @@
 //! per-CPU slot ([`SecPathScope`]) and is what [`policy_check4`] /
 //! the IPv6 equivalent compare with the policy's templates.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -104,6 +105,12 @@ pub(crate) fn without_sec_path<R>(receive: impl FnOnce() -> R) -> R {
     receive()
 }
 
+/// Run `receive` for a packet with the security path `sp`.
+pub(crate) fn with_sec_path<R>(mut sp: Box<SecPath>, receive: impl FnOnce() -> R) -> R {
+    let _scope = SecPathScope::enter(&mut sp);
+    receive()
+}
+
 /// The security path of the packet being received on this CPU.
 pub fn current() -> SecPath {
     let cpu = current_cpu().min(MAX_CPUS - 1);
@@ -152,7 +159,7 @@ pub(crate) fn with_sas<R>(serials: &[u64], receive: impl FnOnce() -> R) -> R {
     receive()
 }
 
-fn set_verified(n: usize) {
+pub(super) fn set_verified(n: usize) {
     let cpu = current_cpu().min(MAX_CPUS - 1);
     let p = CURRENT[cpu].load(Ordering::Relaxed);
     if !p.is_null() {
@@ -210,7 +217,22 @@ pub(crate) fn local_deliver4(
         }
         _ => {}
     }
+    // `IPSKB_NOPOLICY`: only the policy of the socket counts.
+    let of_its_socket = || {
+        let fl = flow4(pkt)?;
+        super::sock::sock_policy(net_ns_id, XFRM_POLICY_IN, &fl, decode_if_id(iface_in))
+    };
+    if disables_policy4(net_ns_id, iface_in) && of_its_socket().is_none() {
+        return false;
+    }
     !policy_check_pkt(&n, XFRM_POLICY_IN, pkt, AF_INET, iface_in)
+}
+
+/// `net.ipv4.conf.{all,<dev>}.disable_policy`: packets that `iface` gets meet no policy.
+/// `lo` has it from the start.
+pub(super) fn disables_policy4(net_ns_id: u64, iface: &str) -> bool {
+    use narf_lib::sysctl::ipv4_conf::{either_in, Key};
+    either_in(net_ns_id, iface, Key::NoPolicy)
 }
 
 /// The IPv6 hook in `dispatch_l4`: `Some(true)` when consumed, `None` to
@@ -247,6 +269,11 @@ pub(crate) fn dispatch6(
         }
         _ => {}
     }
+    let mut dst = [0u8; 16];
+    dst.copy_from_slice(&pkt[24..40]);
+    if crate::ipv6::addrs::has_no_policy(net_ns_id, &dst) {
+        return None;
+    }
     (!policy_check_pkt(&n, XFRM_POLICY_IN, pkt, AF_INET6, iface)).then_some(true)
 }
 
@@ -263,6 +290,13 @@ fn udp_encap_rcv(
     ty: u16,
 ) -> Option<bool> {
     let data = &pkt[uoff + 8..];
+    // UDP itself drops one that is shorter than it says.
+    crate::udp_rx::length_of(&pkt[uoff..])?;
+    // `udp_queue_rcv_one_skb`: "Verify checksum before giving to encap".
+    if !crate::udp_rx::encap_is_right(pkt, uoff) {
+        crate::udp_rx::checksum_is_wrong(n.net_ns_id, family == AF_INET6);
+        return Some(true);
+    }
     if data.len() == 1 && data[0] == 0xff {
         // NAT keepalive (RFC 3948 §2.3): eaten.
         return Some(true);
@@ -811,7 +845,7 @@ pub(crate) fn policy_check_pkt(n: &NetXfrm, dir: u8, pkt: &[u8], family: u16, if
 /// The interface ID of the inbound check (`xfrm_if_cb->decode_session`):
 /// an xfrm interface's for a packet with a security path received on it,
 /// else 0.
-fn decode_if_id(iface: &str) -> u32 {
+pub(super) fn decode_if_id(iface: &str) -> u32 {
     let sp = current();
     sp.entries()
         .last()
@@ -836,12 +870,28 @@ pub(crate) fn policy_check_flow(n: &NetXfrm, dir: u8, fl: &Flow, if_id: u32) -> 
     }
 }
 
+/// `skb_sec_path`: whether the packet that this CPU handles came out of IPsec.
+pub(crate) fn has_sec_path() -> bool {
+    !current().entries().is_empty()
+}
+
 /// The forwarding check (`xfrm4_route_forward`'s `__xfrm_policy_check(…,
-/// XFRM_POLICY_FWD, …)`) for an IPv4 packet received on `iface_in`:
-/// `false` to drop.
+/// XFRM_POLICY_FWD, …)`) for an IPv4 packet received on `iface_in`, unless
+/// `disable_policy` is set: `false` to drop.
 pub(crate) fn forward_check4(net_ns_id: u64, iface_in: &str, pkt: &[u8]) -> bool {
     let Some(n) = super::net_if_exists(net_ns_id) else {
         return true;
     };
-    policy_check_pkt(&n, XFRM_POLICY_FWD, pkt, AF_INET, iface_in)
+    disables_policy4(net_ns_id, iface_in)
+        || policy_check_pkt(&n, XFRM_POLICY_FWD, pkt, AF_INET, iface_in)
+}
+
+/// The same of `ip6_forward` for an IPv6 packet, unless `disable_policy` is set for all
+/// devices or for `iface_in`.
+pub(crate) fn forward_check6(net_ns_id: u64, iface_in: &str, pkt: &[u8]) -> bool {
+    let Some(n) = super::net_if_exists(net_ns_id) else {
+        return true;
+    };
+    narf_lib::sysctl::ipv6::disables_policy(net_ns_id, iface_in)
+        || policy_check_pkt(&n, XFRM_POLICY_FWD, pkt, AF_INET6, iface_in)
 }

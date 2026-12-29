@@ -252,6 +252,58 @@ mod tests {
     }
     kernel_test_in!("memory/mlock", smoke_mlocked_pages_count_once_each);
 
+    /// A fork child has its pages without owners in the reverse map. In a mapping that it
+    /// locked for later (`MLOCK_ONFAULT`) they count once something else than a fault maps
+    /// them: `mprotect`, or a moving `mremap`.
+    fn smoke_mlocked_pages_of_a_fork_child_count() -> TestResult {
+        // SAFETY: paging and the frame allocator are up in kernel tests.
+        let Ok(parent) = (unsafe { AddressSpace::new_for_user() }) else {
+            return TestResult::Skip("new_for_user failed");
+        };
+        let (Ok(first), Ok(second)) = (alloc_user_frame(), alloc_user_frame()) else {
+            return TestResult::Skip("no memory");
+        };
+        let (base, len) = (VirtAddr::new(BASE), 2 * PAGE);
+        let region = Region {
+            base,
+            len,
+            perms: RegionPerms(RegionPerms::READ.0 | RegionPerms::WRITE.0),
+            phys: alloc::vec![first.start_address(), second.start_address()].into(),
+        };
+        if parent.map_region(region).is_err() {
+            return TestResult::Fail("map_region");
+        }
+        // SAFETY: the test owns this live address space.
+        if unsafe { parent.materialize() }.is_err() {
+            return TestResult::Fail("materialize");
+        }
+        for moves in [false, true] {
+            // SAFETY: an inactive address space of this test.
+            let Ok(child) = (unsafe { parent.clone_for_fork() }) else {
+                return TestResult::Fail("fork failed");
+            };
+            let before = counted();
+            if child.mlock_range_onfault(base, len).is_err() || !is_since(before, 0, 0) {
+                return TestResult::Fail("pages that the child has not mapped count as locked");
+            }
+            let mapped = if moves {
+                // SAFETY: both ranges are the test's own; the root is live.
+                unsafe { child.relocate_region(base, len, VirtAddr::new(BASE + 16 * PAGE), len) }
+            } else {
+                child.mprotect_range(base, len, RegionPerms::READ)
+            };
+            if mapped.is_err() || !is_since(before, 2, 0) {
+                return TestResult::Fail("pages mapped into a locked mapping do not count");
+            }
+            drop(child);
+            if !is_since(before, 2, 2) {
+                return TestResult::Fail("locked pages of a fork child that ended still count");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/mlock", smoke_mlocked_pages_of_a_fork_child_count);
+
     /// Of a page that two have mapped, the last one who unlocks it counts.
     fn smoke_page_locked_twice_is_unlocked_once() -> TestResult {
         use crate::frame::{alloc_shmem_frame, free_frame};

@@ -233,7 +233,9 @@ source are one class. A wrapper around a single lock marks its `new` with
 `#[track_caller]`, so that each user of it has a class of its own. Two locks of
 one class are held at a time only in an order that something keeps, such as their
 addresses or parent before child, and the second one is taken with
-`lock_nested(1)`; say what keeps it. `*a.x.lock() = *b.x.lock()` holds both. A
+`lock_nested(1)`; say what keeps it. All locks of a table are taken with
+`narf_lib::sync::lock_all`, which also keeps interrupts masked until the last one is
+let go: an array of guards drops its first guard first. `*a.x.lock() = *b.x.lock()` holds both. A
 kernel test in which an order is found wrong fails, with the places of both locks
 and of the acquisitions printed above it.
 

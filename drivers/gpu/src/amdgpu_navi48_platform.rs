@@ -220,6 +220,9 @@ pub fn status() -> Status {
     match OWNER.try_lock() {
         None => Status::Running,
         Some(owner) => owner.as_ref().map_or(Status::Absent, |boot| {
+            // Read once: a lock taken within the expression below is held to
+            // its end.
+            let read_generation = *READ_GENERATION.lock();
             Status::Retained(alloc::boxed::Box::new(Diagnostics {
                 gfxoff: crate::amdgpu_navi48_gfxoff::status(),
                 state: boot.state(),
@@ -229,8 +232,8 @@ pub fn status() -> Status {
                 queue_state: boot.queue_state(),
                 queue_interrupts: boot.queue_interrupts(),
                 shaders: boot.shader_result(),
-                client_shaders: client_shaders::result(*READ_GENERATION.lock()),
-                client_draw: client_draw::result(*READ_GENERATION.lock()),
+                client_shaders: client_shaders::result(read_generation),
+                client_draw: client_draw::result(read_generation),
                 media_transport: boot.media_result(),
                 media_state: boot.media_state(),
                 media_ibs: boot.media_ib_result(),

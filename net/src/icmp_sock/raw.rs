@@ -17,6 +17,12 @@ static RX: OnceLock<RxHook> = OnceLock::new();
 /// A bit for each protocol that there was a raw socket of: packets of the others cost nothing.
 static SOCKETS_OF: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// `ip_call_ra_chain` for an IPv4 packet with a Router Alert that came to a device of a
+/// namespace to be passed on: whether a socket of its protocol asks for such ones, and with
+/// the packet it gets it.
+type AlertHook = fn(u64, &str, u8, Option<&[u8]>) -> bool;
+static ALERT: OnceLock<AlertHook> = OnceLock::new();
+
 /// There is a raw socket of `protocol`: `hook` gets the packets of it.
 pub fn install_rx_hook(protocol: u8, hook: RxHook) {
     let _ = RX.set(hook);
@@ -34,6 +40,30 @@ pub(crate) fn deliver_rx(ns: u64, device: &str, eth: &crate::pkt::EthHeader, ip:
     sockets & (1 << (protocol % 64)) != 0 && RX.get().is_some_and(|hook| hook(ns, device, eth, ip))
 }
 
+/// A raw socket asks for packets with a Router Alert (IP_ROUTER_ALERT): `hook` gets them.
+pub fn install_alert_hook(hook: AlertHook) {
+    let _ = ALERT.set(hook);
+}
+
+/// `ip_call_ra_chain`: `packet`, which has a Router Alert and is to be passed on, goes to the
+/// sockets that ask for it, whole. Returns whether there is one: then it is not passed on.
+pub(crate) fn on_alert(ns: u64, device: &str, packet: &[u8]) -> bool {
+    let (Some(hook), Some(protocol)) = (ALERT.get(), packet.get(9).copied()) else {
+        return false;
+    };
+    if !hook(ns, device, protocol, None) {
+        return false;
+    }
+    if !crate::ip_fragment::is_fragment(packet) {
+        return hook(ns, device, protocol, Some(packet));
+    }
+    let user = crate::ip_fragment::DefragUser::RouterAlert;
+    if let Some(whole) = crate::ip_fragment::ip_defrag_user(ns, user, device, packet, false) {
+        hook(ns, device, protocol, Some(&whole.packet));
+    }
+    true
+}
+
 /// `IPPROTO_RAW`.
 const PROTO_RAW: u8 = 255;
 
@@ -46,6 +76,27 @@ impl Protocol {
     pub fn from_number(number: u32) -> Option<Self> {
         u8::try_from(number).ok().map(Self)
     }
+
+    pub fn number(self) -> u8 {
+        self.0
+    }
+}
+
+/// `raw_v4_match` for an error: whether a raw socket of the namespace and protocol may have
+/// sent a packet from the first address to the second one out of the device with the number.
+pub type SenderHook = fn(u64, u8, [u8; 4], [u8; 4], u32) -> bool;
+static SENDERS: OnceLock<SenderHook> = OnceLock::new();
+
+/// The raw sockets are asked with `hook` from the first one on.
+pub fn install_sender_hook(hook: SenderHook) {
+    let _ = SENDERS.set(hook);
+}
+
+/// Whether a raw socket may have sent the packet whose header `quoted` begins with.
+pub(super) fn has_sender(net_ns_id: u64, dif: u32, quoted: &[u8]) -> bool {
+    let address = |at: usize| [quoted[at], quoted[at + 1], quoted[at + 2], quoted[at + 3]];
+    let hook = SENDERS.get();
+    hook.is_some_and(|hook| hook(net_ns_id, quoted[9], address(12), address(16), dif))
 }
 
 /// Per-send options from the privileged IPv4 raw socket.
@@ -65,7 +116,7 @@ pub struct SendOptions {
     pub nodefrag: bool,
 }
 
-pub(super) fn route(
+pub(crate) fn route(
     ns: u64,
     dst: [u8; 4],
     oif: u32,
@@ -134,7 +185,9 @@ pub fn send(
             }
         }
     }
-    let mut frame = alloc::vec![0; ETH_HDR_LEN + total];
+    let room = crate::packet_memory::zeroed(ETH_HDR_LEN + total);
+    let room = room.ok_or(IcmpError2::NoInterface);
+    let mut frame = crate::ip_mib::sent_or_discarded(ns, room)?;
     write_eth_header(&mut frame, [0; 6], route.dev.mac, ETHERTYPE_IPV4);
     let ip = &mut frame[ETH_HDR_LEN..];
     if options.hdrincl {
@@ -168,6 +221,18 @@ pub fn send(
             frame = opt.insert(&frame, ETH_HDR_LEN, *destination);
         }
     }
+    // `raw_send_hdrinc` counts a message with a whole header, `__ip_make_skb` any.
+    let (kind, message) = match options.hdrincl {
+        true => {
+            let header = crate::ip_options::header_len(data);
+            let whole = data.get(header..).filter(|m| m.len() >= ICMP_ECHO_HDR_LEN);
+            (data[9], whole)
+        }
+        false => (protocol.0, Some(data)),
+    };
+    if let Some(message) = message.filter(|_| kind == IP_PROTO_ICMP) {
+        crate::icmp_mib::sent(ns, message.first().copied().unwrap_or(0));
+    }
     // `ipv4_conntrack_defrag`: the caller's own fragments are reassembled
     // before they are tracked, and leave as fragments again.
     let mut frag_max_size = 0;
@@ -189,7 +254,11 @@ pub fn send(
     match nf_tx_filter_in(ns, &route.dev.name, &mut frame[ETH_HDR_LEN..]) {
         crate::netfilter::Verdict::Accept => {}
         // `nf_hook_slow`: NF_DROP is -EPERM to the sender.
-        crate::netfilter::Verdict::Drop => return Err(IcmpError2::NotPermitted),
+        crate::netfilter::Verdict::Drop => {
+            // `ip_send_skb`, `raw_send_hdrinc`.
+            crate::ip_mib::count(ns, crate::ip_mib::Ip::OutDiscards);
+            return Err(IcmpError2::NotPermitted);
+        }
         _ => return Ok(()),
     }
     if route.dev.name == "lo" {
@@ -247,7 +316,7 @@ pub fn send(
             tstamp,
         )
     };
-    sent.map_err(|e| match e {
+    crate::ip_mib::sent_or_discarded(ns, sent).map_err(|e| match e {
         crate::ip_output::OutputError::MsgSize => IcmpError2::MsgTooLong,
         crate::ip_output::OutputError::Output => IcmpError2::NoInterface,
     })

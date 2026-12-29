@@ -196,8 +196,9 @@ fn migrate_frame_single(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
 /// a proper COW split against `dst` rather than corrupting a co-owner — then
 /// repoints each owner atomically under its own region lock with a READ-ONLY
 /// leaf ([`AddressSpace::repoint_shared_page`]). An owner that raced (COW-split /
-/// unmapped `src` first) fails its repoint; its pre-counted `dst` reference is
-/// dropped and it keeps its own copy. `src`'s refcount is then released once per
+/// unmapped `src` first, or wrote to it as the only owner left) fails its
+/// repoint; its pre-counted `dst` reference is dropped and it keeps the frame it
+/// has. `src`'s refcount is then released once per
 /// moved owner, and the physical frame is freed by whichever caller drops its
 /// last reference (the atomic `dec_ref` 1→0 transition, so never double-freed).
 ///
@@ -1492,6 +1493,123 @@ mod tests {
     }
     #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_migrate_frame_multi_refuses_pinned);
+
+    /// The resolver of `TEST_AS_LIST`. On the last look-up of `LOOKUPS_LEFT` the
+    /// second space there unmaps `WRITTEN_VA`, and the first one, now alone with
+    /// the page, writes to it.
+    #[cfg(target_arch = "x86_64")]
+    struct WritingResolver;
+    #[cfg(target_arch = "x86_64")]
+    static WRITING_RESOLVER: WritingResolver = WritingResolver;
+    #[cfg(target_arch = "x86_64")]
+    static LOOKUPS_LEFT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    #[cfg(target_arch = "x86_64")]
+    const WRITTEN_VA: u64 = 0x0000_0080_00B8_0000;
+    #[cfg(target_arch = "x86_64")]
+    const WRITTEN: u32 = 0x5EE0_57A2;
+
+    #[cfg(target_arch = "x86_64")]
+    impl AddressSpaceResolver for WritingResolver {
+        fn resolve(&self, root: PhysAddr) -> Option<Arc<AddressSpace>> {
+            let spaces = TEST_AS_LIST.lock().clone();
+            let found = spaces.iter().find(|space| space.root == root)?.clone();
+            let left = LOOKUPS_LEFT.load(Ordering::Acquire);
+            LOOKUPS_LEFT.store(left.saturating_sub(1), Ordering::Release);
+            if let (1, [writer, leaver]) = (left, spaces.as_slice()) {
+                let va = crate::VirtAddr::new(WRITTEN_VA);
+                let _ = leaver.unmap_region(va);
+                // What a store to the page does.
+                // SAFETY: the test's own live root maps the page.
+                let faulted = unsafe {
+                    writer.cow_split_on_write(va).is_ok() && writer.remap_page(va).is_ok()
+                };
+                if let (true, Some((_, phys))) = (faulted, writer.page_backing(va)) {
+                    // SAFETY: the frame behind the page, in the direct map.
+                    unsafe { *phys.kernel_mut_ptr::<u32>() = WRITTEN };
+                }
+            }
+            Some(found)
+        }
+    }
+
+    /// An owner that is left alone with the page while it migrates writes to it in
+    /// place, and what it wrote stays.
+    #[cfg(target_arch = "x86_64")]
+    fn smoke_migrate_frame_multi_keeps_last_write() -> TestResult {
+        use super::migrate_frame;
+        use crate::{Region, RegionPerms, VirtAddr};
+
+        // SAFETY: paging + frame allocator live in the kernel suite.
+        let Ok(parent) = (unsafe { AddressSpace::new_for_user() }) else {
+            return TestResult::Skip("new_for_user failed");
+        };
+        let Ok(frame) = crate::alloc_frame() else {
+            return TestResult::Skip("frame allocator drained");
+        };
+        let p = frame.start_address();
+        // SAFETY: a fresh frame of this test, in the direct map.
+        unsafe { core::ptr::write_bytes(p.kernel_mut_ptr::<u8>(), 0x11, 4096) };
+        let va = VirtAddr::new(WRITTEN_VA);
+        if parent
+            .map_region(Region {
+                base: va,
+                len: 4096,
+                perms: RegionPerms::READ | RegionPerms::WRITE,
+                phys: alloc::vec![p].into(),
+            })
+            .is_err()
+        {
+            return TestResult::Fail("map_region failed");
+        }
+        // SAFETY: the test's own live root.
+        if unsafe { parent.materialize() }.is_err() {
+            return TestResult::Fail("materialize parent failed");
+        }
+        // SAFETY: an inactive address space of this test.
+        let Ok(child) = (unsafe { parent.clone_for_fork() }) else {
+            return TestResult::Fail("clone_for_fork failed");
+        };
+        // SAFETY: as for the parent.
+        if unsafe { child.materialize() }.is_err() {
+            return TestResult::Fail("materialize child failed");
+        }
+        if crate::rmap::owner_count(p) != 2 {
+            return TestResult::Fail("setup: a page with two owners");
+        }
+        let parent = Arc::new(parent);
+        *TEST_AS_LIST.lock() = alloc::vec![parent.clone(), Arc::new(child)];
+        // Two look-ups come before the contents are copied, one for each owner.
+        LOOKUPS_LEFT.store(3, Ordering::Release);
+        __reset_resolver_for_test();
+        register_address_space_resolver(&WRITING_RESOLVER);
+        let migrated = migrate_frame(p);
+        __reset_resolver_for_test();
+        let ran = LOOKUPS_LEFT.swap(0, Ordering::AcqRel) == 0;
+        // The child ends here, not under the lock.
+        let spaces = core::mem::take(&mut *TEST_AS_LIST.lock());
+        drop(spaces);
+
+        if !ran {
+            return TestResult::Fail("the page was not written while it migrated");
+        }
+        let Some((_, phys)) = parent.page_backing(va) else {
+            return TestResult::Fail("the page is gone");
+        };
+        // SAFETY: the frame behind the parent's page, in the direct map.
+        if unsafe { *phys.kernel_ptr::<u32>() } != WRITTEN {
+            return TestResult::Fail("migration lost a write by the last owner");
+        }
+        // SAFETY: the test's own live root.
+        if unsafe { crate::x86_64::paging::translate(parent.root, va) } != Some(phys) {
+            return TestResult::Fail("the page has no leaf, or that of another frame");
+        }
+        if migrated.is_ok() || phys != p {
+            return TestResult::Fail("a page that changed since its copy was moved");
+        }
+        TestResult::Pass
+    }
+    #[cfg(target_arch = "x86_64")]
+    kernel_test_in!("memory/migrate", smoke_migrate_frame_multi_keeps_last_write);
 
     #[cfg(target_arch = "x86_64")]
     fn smoke_compact_block_evacuates_movable() -> TestResult {

@@ -483,12 +483,6 @@ impl AddressSpace {
                 at = self.next_populated(at + pages * PAGE, end);
             }
         }
-        // `clear_soft_dirty` took write access away, so every CPU has to forget
-        // its translations (`flush_tlb_mm`). The accessed bit is a hint, and
-        // Linux does not flush for it either.
-        if what == ClearRefs::SoftDirty {
-            self.flush_region_broadcast(VirtAddr::new(0), u64::MAX / PAGE);
-        }
     }
 
     /// Start, or start again, to look for written pages. Returns whether this
@@ -523,21 +517,27 @@ impl AddressSpace {
         // that came has lost nothing but a hint or the right to write without a
         // fault.
         let _regions = self.regions.lock();
+        let mut protected = false;
         for page in 0..pages {
             let va = VirtAddr::new(base + page * PAGE);
             // SAFETY: `self` keeps its root alive; a missing or huge leaf is
             // left alone.
             unsafe {
                 if soft_dirty {
-                    mark_soft_clean_4kb(self.root, va);
+                    protected |= mark_soft_clean_4kb(self.root, va);
                 } else {
                     test_and_clear_accessed(self.root, va);
                 }
             }
         }
-        if soft_dirty {
-            // SAFETY: the leaves of user pages are not global.
-            unsafe { crate::x86_64::paging::flush_user_tlb_local() };
+        // `clear_soft_dirty` took write access away, so every CPU has to forget
+        // these translations (`flush_tlb_mm`), and before the region lock goes:
+        // a fork that finds a leaf read-only shares the page without a flush of
+        // its own. Linux keeps fork out until the flush with the lock of the mm,
+        // and has the others look at `mm_tlb_flush_pending`. The accessed bit is
+        // a hint, and Linux does not flush for it either.
+        if protected {
+            self.flush_region_broadcast(VirtAddr::new(base), pages);
         }
     }
 

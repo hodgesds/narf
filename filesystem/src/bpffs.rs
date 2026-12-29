@@ -461,7 +461,8 @@ impl DirOps for BpfDir {
                 None => Err(FsError::NotFound),
                 Some(BpfEntry::Pin(_)) => Err(FsError::InvalidPath),
                 Some(BpfEntry::Dir(d)) => {
-                    if !d.is_empty() {
+                    // Parent before child.
+                    if !d.entries.lock_nested(1).is_empty() {
                         return Err(FsError::Busy);
                     }
                     g.remove(name);

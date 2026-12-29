@@ -17,6 +17,7 @@ use core::cell::UnsafeCell;
 use core::fmt;
 use core::hint::spin_loop;
 use core::ops::{Deref, DerefMut};
+use core::panic::Location;
 #[cfg(all(not(test), target_os = "none"))]
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -194,6 +195,11 @@ impl<T> SpinLock<T> {
 
     pub fn into_inner(self) -> T {
         self.data.into_inner()
+    }
+
+    /// The value of a lock that nobody else can reach, without taking it.
+    pub fn get_mut(&mut self) -> &mut T {
+        self.data.get_mut()
     }
 }
 
@@ -420,6 +426,11 @@ impl<T> IrqSafeSpinLock<T> {
     pub fn into_inner(self) -> T {
         self.inner.into_inner()
     }
+
+    /// The value of a lock that nobody else can reach, without taking it.
+    pub fn get_mut(&mut self) -> &mut T {
+        self.inner.get_mut()
+    }
 }
 
 impl<T: ?Sized> IrqSafeSpinLock<T> {
@@ -461,6 +472,34 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
         // SAFETY: Valid memory or trusted environment
         let saved = unsafe { irq_save_disable() };
         lockdep::acquire(&self.inner.map, nest);
+        self.wait(saved)
+    }
+
+    /// [`Self::lock`] with others made at the same place held, however many:
+    /// [`crate::lockdep`] counts them as one lock. The caller says with this that
+    /// all who hold several of them at a time either take them in one order or
+    /// take something else first that keeps the others out. Interrupts are masked
+    /// already, and for longer than any of the locks is held: the guard of the
+    /// first one, which is often dropped first, must not let them come on again.
+    /// [`lock_all`] sees to that for the locks of a table.
+    #[inline]
+    #[track_caller]
+    pub fn lock_in_set(&self) -> IrqSafeSpinLockGuard<'_, T> {
+        self.lock_in_set_at(Location::caller())
+    }
+
+    #[inline]
+    fn lock_in_set_at(&self, at: &'static Location<'static>) -> IrqSafeSpinLockGuard<'_, T> {
+        // SAFETY: as in `lock_nested`.
+        let saved = unsafe { irq_save_disable() };
+        debug_assert!(!saved.enabled(), "a set of locks with interrupts on");
+        lockdep::acquire_in_set(&self.inner.map, at);
+        self.wait(saved)
+    }
+
+    /// Take the lock with interrupts masked and the checker asked.
+    #[inline(always)]
+    fn wait(&self, saved: IrqSavedState) -> IrqSafeSpinLockGuard<'_, T> {
         // Spin count drives a throttled `run_lock_spin_hook` (every 256 pause
         // iterations): we hold IRQs masked here, so without draining we can't
         // service a peer's TLB-shootdown IPI — see LOCK_SPIN_HOOK. 256 pauses
@@ -561,6 +600,50 @@ impl<T: ?Sized> IrqSafeSpinLock<T> {
             unsafe { irq_restore(saved) };
             None
         }
+    }
+}
+
+/// Every lock of a table, held at the same time. See [`lock_all`].
+#[must_use = "the locks are let go when this is dropped"]
+pub struct AllLocked<'a, T, const N: usize> {
+    guards: [IrqSafeSpinLockGuard<'a, T>; N],
+    /// Last, so that interrupts come on again when no lock is held any more.
+    _masked: IrqsMasked,
+}
+
+/// Take all of `locks`, which are of one table and in the order of the table. No
+/// two callers can wait for each other, since all of them take the locks in that
+/// one order. Whoever holds a single lock of the table must not wait for another
+/// one of it, as ever.
+#[inline]
+#[track_caller]
+pub fn lock_all<T, const N: usize>(locks: [&IrqSafeSpinLock<T>; N]) -> AllLocked<'_, T, N> {
+    let at = Location::caller();
+    let masked = IrqsMasked::mask();
+    AllLocked {
+        guards: locks.map(|lock| lock.lock_in_set_at(at)),
+        _masked: masked,
+    }
+}
+
+impl<'a, T, const N: usize> Deref for AllLocked<'a, T, N> {
+    type Target = [IrqSafeSpinLockGuard<'a, T>; N];
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.guards
+    }
+}
+
+impl<T, const N: usize> DerefMut for AllLocked<'_, T, N> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.guards
+    }
+}
+
+impl<T, const N: usize> fmt::Debug for AllLocked<'_, T, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AllLocked").finish_non_exhaustive()
     }
 }
 

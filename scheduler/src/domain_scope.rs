@@ -913,15 +913,38 @@ fn current_stack_keyed_to(domain: DomainId) -> bool {
     }
 }
 
+/// Leave the rights of a scope with FRAME closed. Which backend is active is
+/// a static of FRAME, which such a scope cannot read; only PKS closes FRAME, so
+/// `saved` is its register, which goes back without a look at any memory.
+#[inline]
+fn reopen_frame(saved: <narf_arch::Domain as narf_arch::DomainPrimitive>::SavedState) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: PKS is live, as it has closed FRAME; `saved` is what the
+        // matching entry displaced on this CPU, to which the scope is pinned.
+        unsafe { narf_arch::x86_64::pks::exit_domain(saved) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = saved;
+}
+
 impl Drop for BuiltinDomainScope {
     fn drop(&mut self) {
         use narf_arch::DomainPrimitive;
 
         if let Some(saved) = self.saved {
-            // SAFETY: matching entry above, still pinned to the same
-            // CPU; restore caller rights before returning to its
-            // logical domain.
-            unsafe { narf_arch::Domain::exit_domain(saved) };
+            #[cfg(target_arch = "x86_64")]
+            let closed = self.trap_stacks.is_some();
+            #[cfg(not(target_arch = "x86_64"))]
+            let closed = false;
+            if closed {
+                reopen_frame(saved);
+            } else {
+                // SAFETY: matching entry above, still pinned to the same
+                // CPU; restore caller rights before returning to its
+                // logical domain.
+                unsafe { narf_arch::Domain::exit_domain(saved) };
+            }
         }
         if let Some((saved_tops, swapped_tops)) = self.trap_stacks {
             // Still under the transition rights restored above

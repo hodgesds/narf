@@ -42,7 +42,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_map::TcbSet;
 
 use crate::address_space::{ksm_compatible, AddressSpace, KsmCursor, RegionPerms};
-use crate::frame::{free_frame, node_for_phys, PhysFrame};
+use crate::frame::{cow, free_frame, node_for_phys, PhysFrame};
 use crate::ksm_pages::{self, Got, NodeId};
 use crate::region_backing::AnonPlace;
 use crate::swap_cache::CachedPage;
@@ -226,24 +226,22 @@ pub(crate) fn is_zero_page(phys: PhysAddr) -> bool {
     zero != 0 && zero == phys.raw()
 }
 
-/// The mappings of it (`ksm_zero_pages`).
+/// The mappings of it (`ksm_zero_pages`), by their references: one that a fork child has
+/// not touched is not in the reverse map.
 fn zero_pages() -> u64 {
     match ZERO_PAGE.load(Ordering::Acquire) {
         0 => 0,
-        zero => crate::rmap::owner_count(PhysAddr::new(zero)) as u64,
+        // One is that of KSM.
+        zero => u64::from(cow::count(PhysAddr::new(zero)).saturating_sub(1)),
     }
 }
 
 /// Those of one address space (`mm->ksm_zero_pages`).
 fn zero_pages_of(aspace: &AddressSpace) -> u64 {
-    let zero = ZERO_PAGE.load(Ordering::Acquire);
-    let mut pages = 0;
-    if zero != 0 {
-        crate::rmap::for_each_owner(PhysAddr::new(zero), |owner| {
-            pages += u64::from(owner.root == aspace.root);
-        });
+    if ZERO_PAGE.load(Ordering::Acquire) == 0 {
+        return 0;
     }
-    pages
+    aspace.ksm_count_pages(is_zero_page)
 }
 
 /// The zero page. The caller is ksmd.
@@ -493,7 +491,9 @@ impl State {
                 Got::Gone => self.remove_node(id),
                 Got::Busy => all = false,
                 Got::Page(page) => {
-                    if crate::rmap::owner_count(page) == 0 {
+                    // Beside the reference that this has just taken. Not every mapping is
+                    // in the reverse map.
+                    if cow::count_beside_cache(page) <= 1 {
                         self.remove_node(id);
                     } else {
                         all = false;
@@ -731,7 +731,7 @@ impl State {
                 Found::Busy => return self.untree(sid, va, item),
                 Found::Page(other, there) => {
                     // With one mapping it can go to the page that is there already.
-                    let merge = crate::rmap::owner_count(phys) <= 1;
+                    let merge = cow::count_beside_cache(phys) <= 1;
                     if merge {
                         self.untree(sid, va, item);
                         if merge_with_ksm_page(aspace, va, phys, there) {

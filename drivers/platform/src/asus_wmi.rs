@@ -61,6 +61,10 @@ pub const METHODID_DEVS: u32 = 0x5356_4544;
 pub const UNSUPPORTED_METHOD: u32 = 0xFFFF_FFFE;
 /// `ASUS_WMI_DSTS_PRESENCE_BIT`.
 pub const DSTS_PRESENCE_BIT: u32 = 0x0001_0000;
+/// `ASUS_WMI_DSTS_STATUS_BIT`: the device is on.
+pub const DSTS_STATUS_BIT: u32 = 0x0000_0001;
+/// `ASUS_WMI_DSTS_UNKNOWN_BIT`: the firmware does not know whether it is.
+pub const DSTS_UNKNOWN_BIT: u32 = 0x0000_0002;
 
 // ── Thermal throttle policy ───────────────────────────────────────────
 
@@ -335,6 +339,35 @@ pub fn dev_is_present(dev_id: u32) -> bool {
     get_devstate(dev_id).is_ok_and(|v| v & DSTS_PRESENCE_BIT != 0)
 }
 
+/// `asus_wmi_get_devstate_simple`: whether a device that is present is on,
+/// `None` if it is not present or the firmware does not know.
+fn devstate_simple(dev_id: u32) -> Option<bool> {
+    devstate_status(get_devstate(dev_id).ok()?)
+}
+
+/// `asus_wmi_get_devstate_bits` of [`DSTS_STATUS_BIT`].
+pub(crate) fn devstate_status(state: u32) -> Option<bool> {
+    let known = state & DSTS_PRESENCE_BIT != 0 && state & DSTS_UNKNOWN_BIT == 0;
+    known.then_some(state & DSTS_STATUS_BIT != 0)
+}
+
+/// `asus_new_rfkill`: a radio that is not present is skipped, and one that is
+/// has the soft block that the firmware kept.
+fn new_rfkill(
+    name: &str,
+    rtype: crate::rfkill::RadioType,
+    dev_id: u32,
+    set_block: crate::rfkill::SetBlockFn,
+) {
+    if let Some(on) = devstate_simple(dev_id) {
+        let state = crate::rfkill::RadioState {
+            soft_blocked: !on,
+            hard_blocked: false,
+        };
+        crate::rfkill::register_persistent_radio(name, rtype, Some(set_block), state);
+    }
+}
+
 /// `asus_wmi_platform_init`'s DSTS choice: `_UID` "ASUSWMI" uses DCTS,
 /// any other `_UID` DSTS; no `_UID` fails the probe.
 pub fn dsts_id_for_uid(uid: Option<&narf_aml::Value>) -> Option<u32> {
@@ -416,7 +449,7 @@ fn on_asus_event(ev: &narf_aml::wmi::WmiEvent) {
 /// Radio switch for the rfkill core: WLAN via `DEVID_WLAN`,
 /// Bluetooth via `DEVID_BLUETOOTH`. ASUS WMI has no hard-block
 /// read for these DEVIDs in `asus-wmi.c`'s rfkill poll, so state
-/// starts unblocked and tracks software writes.
+/// starts as the firmware has it and tracks software writes.
 /// Reference: `asus-wmi.c::asus_wmi_rfkill_ops` / set_devstate.
 fn rfkill_set_wlan(blocked: bool) -> bool {
     set_devstate(DEVID_WLAN, u32::from(!blocked)).is_ok()
@@ -474,21 +507,18 @@ pub fn init() {
     };
     DSTS_ID.store(dsts_id, Ordering::Release);
     narf_aml::wmi::subscribe_event(&g, on_asus_event);
-    // `asus_new_rfkill`: a radio whose devid is not present is skipped.
-    if dev_is_present(DEVID_WLAN) {
-        crate::rfkill::register_radio(
-            "asus-wlan",
-            crate::rfkill::RadioType::Wlan,
-            Some(rfkill_set_wlan),
-        );
-    }
-    if dev_is_present(DEVID_BLUETOOTH) {
-        crate::rfkill::register_radio(
-            "asus-bluetooth",
-            crate::rfkill::RadioType::Bluetooth,
-            Some(rfkill_set_bluetooth),
-        );
-    }
+    new_rfkill(
+        "asus-wlan",
+        crate::rfkill::RadioType::Wlan,
+        DEVID_WLAN,
+        rfkill_set_wlan,
+    );
+    new_rfkill(
+        "asus-bluetooth",
+        crate::rfkill::RadioType::Bluetooth,
+        DEVID_BLUETOOTH,
+        rfkill_set_bluetooth,
+    );
     // `platform_profile_setup`: only with the throttle policy devid,
     // and the default policy is written at probe.
     if dev_is_present(DEVID_THERMAL_CTRL) {
