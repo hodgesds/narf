@@ -29,7 +29,7 @@ use narf_filesystem::sysfs::{
     class_device_register, class_register, kobject_add_attr, kobject_add_writable_attr, Kobject,
 };
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::controller::ControllerInfo;
 
@@ -55,7 +55,8 @@ pub struct ConnInfo {
 /// (overwriting any stale slot, e.g. after a sysfs test reset);
 /// a missing slot means "no controller published at this ordinal"
 /// and the index-keyed helpers below become no-ops.
-static HCI_KOBJS: IrqSafeSpinLock<Vec<Option<Arc<Kobject>>>> = IrqSafeSpinLock::new(Vec::new());
+static HCI_KOBJS: SharedRegistryLock<Vec<Option<Arc<Kobject>>>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Controller kobject for `index`, if one has been published.
 pub fn hci_kobject(index: usize) -> Option<Arc<Kobject>> {

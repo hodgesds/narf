@@ -54,7 +54,7 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use narf_filesystem::debugfs::{DebugDir, DebugFile};
 use narf_filesystem::FsError;
@@ -87,7 +87,7 @@ fn field(index: usize, out: &mut String, get: Getter) -> Result<(), FsError> {
 
 /// `hdev->hw_error_code` per controller index; dropped with the
 /// controller's directory.
-static HW_ERROR: IrqSafeSpinLock<BTreeMap<usize, u8>> = IrqSafeSpinLock::new(BTreeMap::new());
+static HW_ERROR: SharedRegistryLock<BTreeMap<usize, u8>> = SharedRegistryLock::new(BTreeMap::new());
 
 /// `hci_hardware_error_evt`: keep controller `index`'s error code.
 pub(crate) fn note_hardware_error(index: usize, code: u8) {

@@ -219,6 +219,8 @@ impl Controller {
     /// Mandatory command, waits for `HCI_Command_Complete`, and
     /// records the controller's response.
     pub fn bring_up(&self, cap: &Cap<Bluetooth, Grant>) -> Result<ControllerInfo, BringupError> {
+        // The transport queues what arrives now for later readers too.
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         cap.invoke(NoopOp)?;
 
         self.run_phase(BringupPhase::Reset, opcode::HCI_RESET, &[], |_, _| Ok(()))?;
@@ -496,8 +498,8 @@ impl Controller {
 /// [`controllers`] returns every slot including tombstoned ones;
 /// use [`get_live`] / [`live_indices`] when only live controllers
 /// may be observed.
-static CONTROLLERS: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<Arc<Controller>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static CONTROLLERS: narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<Arc<Controller>>> =
+    narf_lib::sync::SharedRegistryLock::new(alloc::vec::Vec::new());
 
 /// Every controller brought up so far, by HCI ordinal — including
 /// detached (tombstoned) slots. Index-stable: `controllers()[i]`
@@ -576,6 +578,10 @@ pub fn initialize_driver_transport(
 /// re-registration of a detached transport is a new bind, never a
 /// resurrection of the detached controller's state.
 pub fn register_ready_transport(transport: Arc<dyn HciTransport>, info: ControllerInfo) -> usize {
+    narf_memory::debug_assert_shared(&*transport);
+    // The sockets, the pump and the management commands read what this
+    // builds.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     let mut controllers = CONTROLLERS.lock();
     if let Some(index) = controllers.iter().position(|controller| {
         !controller.is_detached() && Arc::ptr_eq(&controller.transport, &transport)
@@ -662,6 +668,9 @@ pub struct BringupOutcome {
 /// A failure on one transport does not stop the others: a dongle that
 /// does not answer should not keep an onboard controller offline.
 pub fn bring_up_all(cap: &Cap<Bluetooth, Grant>) -> alloc::vec::Vec<BringupOutcome> {
+    // The sockets, the pump and the management commands read what this
+    // builds.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     let mut out = alloc::vec::Vec::new();
     for t in crate::transport::transports() {
         if already_brought_up(&t) {
@@ -734,6 +743,8 @@ pub fn bring_up_all(cap: &Cap<Bluetooth, Grant>) -> alloc::vec::Vec<BringupOutco
 /// USB-side registry entry (`BTUSB_DEVICES`) is removed by the
 /// btusb detach hook, which calls this after dropping its entry.
 pub fn unregister_controller(index: usize) -> bool {
+    // The removal event and the registries' new state are read elsewhere.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     // 1. Tombstone first.
     let transport = {
         let controllers = CONTROLLERS.lock();

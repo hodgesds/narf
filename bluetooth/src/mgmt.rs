@@ -42,7 +42,7 @@ use alloc::vec::Vec;
 
 use narf_filesystem::bluetooth::{publish_mgmt_frame, MgmtAudience, MgmtSocket};
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use zeroize::Zeroize;
 
 use crate::bond_store::KeyRole;
@@ -262,14 +262,15 @@ const SETTING_WIDEBAND_SPEECH: u32 = 1 << 17;
 /// Per-controller current settings bitmap, keyed by HCI index. A controller
 /// comes up configured (BR/EDR + LE capable) but not powered, matching how
 /// mgmt reports an adapter before SET_POWERED.
-static SETTINGS: IrqSafeSpinLock<BTreeMap<u16, u32>> = IrqSafeSpinLock::new(BTreeMap::new());
+static SETTINGS: SharedRegistryLock<BTreeMap<u16, u32>> = SharedRegistryLock::new(BTreeMap::new());
 const DEFAULT_SETTINGS: u32 = SETTING_BREDR | SETTING_LE;
 
 /// Active mgmt discovery, keyed by HCI index: the discovery type
 /// byte passed to START_DISCOVERY. The pump's central scan is the
 /// mechanism; this map is the mgmt-level record (it gates
 /// DEVICE_FOUND publication and validates STOP_DISCOVERY).
-static DISCOVERING: IrqSafeSpinLock<BTreeMap<u16, u8>> = IrqSafeSpinLock::new(BTreeMap::new());
+static DISCOVERING: SharedRegistryLock<BTreeMap<u16, u8>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Blocked peers per controller (BLOCK_DEVICE 0x0026 /
 /// UNBLOCK_DEVICE 0x0027): `[address_type, bd_addr]` keys, the
@@ -278,8 +279,8 @@ static DISCOVERING: IrqSafeSpinLock<BTreeMap<u16, u8>> = IrqSafeSpinLock::new(BT
 /// over, a PAIR_DEVICE for one waits, and the pump ends the link of
 /// one that completes anyway (inbound or paged). A link from before
 /// stays.
-static BLOCKED: IrqSafeSpinLock<BTreeMap<u16, BTreeSet<[u8; 7]>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static BLOCKED: SharedRegistryLock<BTreeMap<u16, BTreeSet<[u8; 7]>>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Whether `peer` (`[address_type, bd_addr]`, mgmt address types)
 /// is blocked on controller `index`. The pump's auto-connect
@@ -296,7 +297,8 @@ pub(crate) fn is_blocked(index: u16, peer: &[u8; 7]) -> bool {
 /// in the BR/EDR EIR; NARF does not emit EIR yet, so the value is
 /// stored (and survives power/SSP toggles, per mgmt(7)) for the
 /// EIR writer, not advertised today — disclosed, not faked.
-static DEVICE_ID: IrqSafeSpinLock<BTreeMap<u16, [u16; 4]>> = IrqSafeSpinLock::new(BTreeMap::new());
+static DEVICE_ID: SharedRegistryLock<BTreeMap<u16, [u16; 4]>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Whether wideband speech (mSBC eSCO) is enabled on `index`
 /// (SET_WIDEBAND_SPEECH 0x0047). The SCO setup path consults
@@ -308,8 +310,8 @@ pub(crate) fn wideband_speech(index: u16) -> bool {
 /// LE scan parameters recorded by SET_SCAN_PARAMS, keyed by HCI
 /// index: (interval, window) in 0.625 ms units. Used by the next
 /// START_DISCOVERY; unset means the GAP default (30 ms / 30 ms).
-static SCAN_PARAMS: IrqSafeSpinLock<BTreeMap<u16, (u16, u16)>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static SCAN_PARAMS: SharedRegistryLock<BTreeMap<u16, (u16, u16)>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Pairings started by mgmt PAIR_DEVICE and still awaiting their
 /// async completion: (index, peer `[address_type, bd_addr]`), with the
@@ -317,23 +319,23 @@ static SCAN_PARAMS: IrqSafeSpinLock<BTreeMap<u16, (u16, u16)>> =
 /// pump clears an entry (and publishes the Command Complete) when
 /// the initiator session ends; responder pairings and direct
 /// `pump::smp_initiate_pairing` calls never create one.
-static PENDING_PAIR: IrqSafeSpinLock<BTreeMap<(u16, [u8; 7]), MgmtSocket>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static PENDING_PAIR: SharedRegistryLock<BTreeMap<(u16, [u8; 7]), MgmtSocket>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// BR/EDR pairings started by mgmt PAIR_DEVICE and still owed their
 /// Command Complete: (index, bd_addr). Kept apart from
 /// [`PENDING_PAIR`], whose `[address_type, bd_addr]` key cannot tell
 /// a BR/EDR peer from an LE public one with the same address.
-static PENDING_PAIR_BREDR: IrqSafeSpinLock<BTreeMap<(u16, [u8; 6]), MgmtSocket>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static PENDING_PAIR_BREDR: SharedRegistryLock<BTreeMap<(u16, [u8; 6]), MgmtSocket>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// BR/EDR link keys per controller (Linux `hdev->link_keys`): filled
 /// by Link Key Notifications as pairings complete and by
 /// LOAD_LINK_KEYS from bluetoothd, read by the pump to answer Link
 /// Key Requests. Every new key is reported to userspace with
 /// NEW_LINK_KEY, which is how it reaches disk.
-static LINK_KEYS: IrqSafeSpinLock<BTreeMap<u16, crate::classic_security::LinkKeyStore>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static LINK_KEYS: SharedRegistryLock<BTreeMap<u16, crate::classic_security::LinkKeyStore>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// The link key controller `index` holds for `bd_addr`, if any that
 /// userspace has not blocked (Linux `hci_find_link_key`).
@@ -388,7 +390,8 @@ pub(crate) fn simple_pairing(index: u16) -> bool {
 /// its own io_cap, which temporarily overrides this for that one
 /// pairing. Defaults to NoInputNoOutput (0x03) — the Just Works
 /// behaviour all earlier pairings had.
-static IO_CAPABILITY: IrqSafeSpinLock<BTreeMap<u16, u8>> = IrqSafeSpinLock::new(BTreeMap::new());
+static IO_CAPABILITY: SharedRegistryLock<BTreeMap<u16, u8>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// IO capability the pump advertises for controller `index`:
 /// the SET_IO_CAPABILITY value, or NoInputNoOutput when unset.
@@ -412,19 +415,19 @@ struct PendingDisconnect {
 /// Every DISCONNECT that has not been answered, in the order they came (issue
 /// #1527). [`disconnect_complete`] answers those for one link;
 /// `pump::disconnect` alone, as UNPAIR_DEVICE calls it, adds none.
-static PENDING_DISCONNECT: IrqSafeSpinLock<Vec<PendingDisconnect>> =
-    IrqSafeSpinLock::new(Vec::new());
+static PENDING_DISCONNECT: SharedRegistryLock<Vec<PendingDisconnect>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Controllers whose local name userspace set via mgmt
 /// (SET_LOCAL_NAME). Power-on re-writes the stored value after
 /// HCI_Reset instead of re-reading the controller's default
 /// (mgmt(7): it "will be remembered when switching the controller
 /// off and back on again").
-static NAME_SET: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTreeSet::new());
+static NAME_SET: SharedRegistryLock<BTreeSet<u16>> = SharedRegistryLock::new(BTreeSet::new());
 
 /// Controllers whose own half of every pairing is the debug key pair of the
 /// specification (SET_DEBUG_KEYS 0x02, Linux `HCI_USE_DEBUG_KEYS`).
-static USE_DEBUG_KEYS: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTreeSet::new());
+static USE_DEBUG_KEYS: SharedRegistryLock<BTreeSet<u16>> = SharedRegistryLock::new(BTreeSet::new());
 
 /// Whether controller `index` pairs with the debug key pair.
 pub(crate) fn uses_debug_keys(index: u16) -> bool {
@@ -443,7 +446,8 @@ pub(crate) fn keeps_debug_keys(index: u16) -> bool {
 /// bit (SETTING_ADVERTISING), which says nothing of the instances of
 /// ADD_ADVERTISING (Linux `get_current_settings`); the mode lives here
 /// because the bitmap cannot distinguish 0x01 from 0x02.
-static ADVERTISING: IrqSafeSpinLock<BTreeMap<u16, u8>> = IrqSafeSpinLock::new(BTreeMap::new());
+static ADVERTISING: SharedRegistryLock<BTreeMap<u16, u8>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Appearance recorded by SET_APPEARANCE (0x0043), keyed by HCI
 /// index (`hdev->appearance`). Zero (absent) is Unknown and is not
@@ -451,20 +455,22 @@ static ADVERTISING: IrqSafeSpinLock<BTreeMap<u16, u8>> = IrqSafeSpinLock::new(BT
 /// scan response as the Appearance AD record (0x19), which is
 /// where the kernel's scan-response render puts it
 /// (`MGMT_ADV_FLAG_APPEARANCE`).
-static APPEARANCE: IrqSafeSpinLock<BTreeMap<u16, u16>> = IrqSafeSpinLock::new(BTreeMap::new());
+static APPEARANCE: SharedRegistryLock<BTreeMap<u16, u16>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Selected PHYs recorded by SET_PHY_CONFIGURATION (0x0045), keyed
 /// by HCI index (`hdev->le_selected_phys`): a `MGMT_PHY_*` bitmask.
 /// Absent means the default selection — every supported PHY, which
 /// is what a controller comes up with before userspace narrows it.
-static SELECTED_PHY: IrqSafeSpinLock<BTreeMap<u16, u32>> = IrqSafeSpinLock::new(BTreeMap::new());
+static SELECTED_PHY: SharedRegistryLock<BTreeMap<u16, u32>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// SET_EXTERNAL_CONFIG (0x0038) toggle per controller: whether
 /// userspace owns controller configuration. Recorded only —
 /// no controller in tree needs external config to come up, so
 /// READ_CONFIG_INFO reports no missing options either way.
-static EXTERNAL_CONFIG: IrqSafeSpinLock<BTreeMap<u16, bool>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static EXTERNAL_CONFIG: SharedRegistryLock<BTreeMap<u16, bool>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// The appearance recorded for controller `index` (0 = Unknown).
 pub(crate) fn appearance(index: u16) -> u16 {
@@ -482,15 +488,16 @@ fn advertising_active(index: u16) -> bool {
 /// programmed into the controller at power-on (LE Set Random
 /// Address), never at set time — the kernel programs it during
 /// setup, and setting it is limited to the powered-off state.
-static STATIC_ADDR: IrqSafeSpinLock<BTreeMap<u16, [u8; 6]>> = IrqSafeSpinLock::new(BTreeMap::new());
+static STATIC_ADDR: SharedRegistryLock<BTreeMap<u16, [u8; 6]>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Privacy mode + local IRK recorded by SET_PRIVACY (0x002f),
 /// keyed by HCI index: (mode, local IRK). Present only while
 /// privacy is on (mode 0x01 or 0x02); mode 0x00 removes the entry
 /// and zeroes the IRK, as the kernel does. The IRK is the local
 /// key for the resolvable private address — never a peer's key.
-static PRIVACY: IrqSafeSpinLock<BTreeMap<u16, (u8, [u8; 16])>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static PRIVACY: SharedRegistryLock<BTreeMap<u16, (u8, [u8; 16])>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Test-only: drain all mgmt state (settings, discovery, scan
 /// parameters, pending pairings, pending disconnects,

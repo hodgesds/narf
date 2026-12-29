@@ -297,7 +297,8 @@ pub fn publish_mgmt_frame(event: &[u8], audience: MgmtAudience) {
     }
     // SAFETY: only ever stored as `MgmtEventSink as usize`.
     let f: MgmtEventSink = unsafe { core::mem::transmute::<usize, MgmtEventSink>(h) };
-    f(event, audience);
+    // Each socket keeps a copy for its reader, whoever publishes.
+    narf_lib::sync::with_shared_alloc(|| f(event, audience));
 }
 
 // ── L2CAP / RFCOMM channel-socket bridge (issue #814) ───────────────

@@ -26,7 +26,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// mgmt ADD_DEVICE action 0x00: background scan, report only.
 pub const ACTION_REPORT: u8 = 0x00;
@@ -108,8 +108,8 @@ struct Controller {
     power_epoch: u64,
 }
 
-static REGISTRY: IrqSafeSpinLock<BTreeMap<usize, Controller>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
+static REGISTRY: SharedRegistryLock<BTreeMap<usize, Controller>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// A peer that was added.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

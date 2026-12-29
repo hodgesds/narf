@@ -80,7 +80,7 @@ use narf_bluetooth::event::{CommandComplete, CommandStatus, EventCode};
 use narf_bluetooth::hci::{Command, Event};
 use narf_bluetooth::opcode as op;
 use narf_bluetooth::transport::{HciTransport, TransportError};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::xhci::{EndpointConfig, EndpointKind, Xhci};
 
@@ -498,7 +498,8 @@ impl fmt::Debug for BtUsbDevice {
 /// Registry of bound USB Bluetooth controllers. Entries are removed
 /// by the detach hook ([`detach_btusb_slot`], issue #890); a slot
 /// id reused by a replug gets a fresh entry.
-static BTUSB_DEVICES: IrqSafeSpinLock<Vec<Arc<BtUsbDevice>>> = IrqSafeSpinLock::new(Vec::new());
+static BTUSB_DEVICES: SharedRegistryLock<Vec<Arc<BtUsbDevice>>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Snapshot the registry. Used by tests + future data-plane.
 pub fn devices() -> Vec<Arc<BtUsbDevice>> {
