@@ -46,11 +46,11 @@ fn lookup_filemap_as() -> Option<Arc<AddressSpace>> {
     FILEMAP_AS.lock().clone()
 }
 
-struct Fixture {
+pub(crate) struct Fixture {
     volume: Arc<Ext2Volume<RamBlockDevice>>,
-    aspace: Arc<AddressSpace>,
+    pub(crate) aspace: Arc<AddressSpace>,
     /// fd of the file opened through the name `data`.
-    fd_data: u64,
+    pub(crate) fd_data: u64,
     /// fd of the same inode opened through its hard link `link`.
     fd_link: u64,
 }
@@ -77,7 +77,7 @@ fn install_rdwr(ops: Arc<dyn FileOps>) -> Option<u64> {
 
 /// Mount an ext2 volume holding `content` (named `data` and `link`), give
 /// the harness task an address space, and open both names read-write.
-fn with_fixture(
+pub(crate) fn with_fixture(
     content: &[u8],
     body: impl FnOnce(&Fixture) -> Result<(), &'static str>,
 ) -> TestResult {
@@ -118,7 +118,7 @@ fn with_fixture(
 }
 
 /// `mmap(NULL, len, PROT_READ|PROT_WRITE, MAP_SHARED, fd, 0)`.
-fn map_shared(fd: u64, len: u64) -> Result<u64, &'static str> {
+pub(crate) fn map_shared(fd: u64, len: u64) -> Result<u64, &'static str> {
     let args = SyscallArgs {
         arg0: 0,
         arg1: len,

@@ -57,7 +57,7 @@ enum PageStep {
     BreakCow { prot_none: bool },
     /// The page is a file's, and its owner has to hear of the write first.
     NotifyWrite,
-    /// No VMA covers the page (or it is a stack guard): try `expand_stack`.
+    /// No VMA covers the page: try `expand_stack`.
     ExpandStack,
 }
 
@@ -267,55 +267,50 @@ impl AddressSpace {
                 let mut regions = self.regions.lock();
                 if let Some(region) = regions.containing(page) {
                     let perms = region.perms;
-                    if perms.contains(RegionPerms::STACK_GUARD) {
-                        // Linux has no VMA here: the gap below a stack.
-                        PageStep::ExpandStack
+                    if !vma_admits(perms, access) {
+                        return false;
+                    }
+                    // MADV_GUARD_INSTALL marker: handle_pte_marker →
+                    // VM_FAULT_SIGSEGV, so GUP fails.
+                    if regions.guard_pages.contains(page) {
+                        return false;
+                    }
+                    let index = ((page - region.base.as_u64()) >> 12) as usize;
+                    let phys = region.backing_at(index);
+                    if phys.raw() == 0 {
+                        PageStep::FaultIn
+                    } else if access.write && write_needs_private_copy(perms, phys) {
+                        PageStep::BreakCow {
+                            prot_none: perms.prot_only().0 == 0,
+                        }
+                    } else if access.write && write_needs_notify(perms, phys) {
+                        PageStep::NotifyWrite
                     } else {
-                        if !vma_admits(perms, access) {
-                            return false;
-                        }
-                        // MADV_GUARD_INSTALL marker: handle_pte_marker →
-                        // VM_FAULT_SIGSEGV, so GUP fails.
-                        if regions.guard_pages.contains(page) {
-                            return false;
-                        }
-                        let index = ((page - region.base.as_u64()) >> 12) as usize;
-                        let phys = region.backing_at(index);
-                        if phys.raw() == 0 {
-                            PageStep::FaultIn
-                        } else if access.write && write_needs_private_copy(perms, phys) {
-                            PageStep::BreakCow {
-                                prot_none: perms.prot_only().0 == 0,
+                        // This store bypasses the owner's leaf. A swap-out
+                        // batch holding the page may already have taken
+                        // its backend snapshot, so make it keep the page
+                        // (Linux: GUP refaults the swap-cache folio and
+                        // reclaim keeps it). A read leaves it alone: the
+                        // frame stays allocated while this lock is held.
+                        if access.write {
+                            regions.refuse_swap_out(page);
+                            #[cfg(target_arch = "x86_64")]
+                            if self.tracks_soft_dirty() {
+                                // SAFETY: the region lock keeps this live
+                                // root's leaf tables in place.
+                                unsafe {
+                                    crate::x86_64::paging::lazyfree_cancel_4kb(
+                                        self.root,
+                                        VirtAddr::new(page),
+                                    )
+                                };
                             }
-                        } else if access.write && write_needs_notify(perms, phys) {
-                            PageStep::NotifyWrite
-                        } else {
-                            // This store bypasses the owner's leaf. A swap-out
-                            // batch holding the page may already have taken
-                            // its backend snapshot, so make it keep the page
-                            // (Linux: GUP refaults the swap-cache folio and
-                            // reclaim keeps it). A read leaves it alone: the
-                            // frame stays allocated while this lock is held.
-                            if access.write {
-                                regions.refuse_swap_out(page);
-                                #[cfg(target_arch = "x86_64")]
-                                if self.tracks_soft_dirty() {
-                                    // SAFETY: the region lock keeps this live
-                                    // root's leaf tables in place.
-                                    unsafe {
-                                        crate::x86_64::paging::lazyfree_cancel_4kb(
-                                            self.root,
-                                            VirtAddr::new(page),
-                                        )
-                                    };
-                                }
-                            }
-                            op(
-                                perms,
-                                PhysAddr::new(phys.raw() + in_page).kernel_mut_ptr::<u8>(),
-                            );
-                            PageStep::Done
                         }
+                        op(
+                            perms,
+                            PhysAddr::new(phys.raw() + in_page).kernel_mut_ptr::<u8>(),
+                        );
+                        PageStep::Done
                     }
                 } else {
                     drop(regions);
@@ -351,6 +346,10 @@ impl AddressSpace {
             match step {
                 PageStep::Done => return true,
                 PageStep::FaultIn => {
+                    crate::reclaim::make_room_first(crate::reclaim::RoomFor::Page {
+                        space: self.identity(),
+                        va: page,
+                    });
                     let filled = crate::reclaim::retry_at_limit(|| {
                         // `get_vma_policy`: the mapping's, else the policy of
                         // the task that makes the access.

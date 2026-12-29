@@ -1785,6 +1785,8 @@ pub fn init_per_task_state() {
     crate::ping_group::install();
     // `net.netfilter.nf_conntrack_*`, which each network namespace has its own of.
     crate::conntrack_sysctl::install();
+    // `net.ipv4.nexthop_compat_mode`, likewise.
+    crate::nexthop_compat::install();
     crate::tcp_sysctl::install();
     // `/proc/narf/tasks`: scheduler tasks `/proc` does not list, and what
     // they still hold (see `narf_tasks_report`).
@@ -2192,6 +2194,11 @@ fn open_impl(
             return;
         }
     };
+    // `alloc_empty_file`, before the lookup as well.
+    if !narf_memory::kmem::charge_first(fd::OPEN_FILE_BYTES) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     open_impl_reserved(
         ctx,
         path_owned_raw,
@@ -15429,8 +15436,9 @@ fn mprotect_errno(error: narf_memory::AddressSpaceError) -> i64 {
 ///     (`mprotect_errno`), or of a mapping whose driver refuses splits.
 ///
 /// `do_mprotect_pkey` walks the range's VMAs in address order and stops at
-/// the first error, leaving the VMAs before it changed. That only shows here
-/// for a mapping whose driver's `vm_ops->may_split` refuses every split
+/// the first error, leaving the VMAs before it changed, and so does this. One
+/// error is not for the address space to find, that of a mapping whose driver's
+/// `vm_ops->may_split` refuses every split
 /// (`perf_mmap_may_split`): `mprotect_fixup` leaves such a VMA alone when its
 /// flags would not change, and otherwise its split is EINVAL after that VMA's
 /// own `VM_MAYWRITE` and MDWE checks and the change of the VMAs before it.
@@ -15440,44 +15448,30 @@ fn mprotect_errno(error: narf_memory::AddressSpaceError) -> i64 {
 /// and the address space asks it under the locks that publish the change. It
 /// takes its VMA transaction inside each change here, so the whole call holds
 /// [`crate::mapped_file::with_unsplittable_lock`] instead: a CLONE_VM sibling
-/// cannot map or move a perf ring into the range's ends between the check and
-/// the change that would cut it.
-fn mprotect_core(
-    as_ref: &Arc<AddressSpace>,
-    base: VirtAddr,
-    len: u64,
-    prot: u32,
-    key: Option<u8>,
-) -> Result<(), i64> {
-    let _quiesced = as_ref.quiesce_swap();
-    crate::mapped_file::with_unsplittable_lock(as_ref.identity(), || {
-        mprotect_unsplit(as_ref, base, len, prot, key)
-    })
-}
-
-/// [`mprotect_core`] with the address space's unsplittable mappings held in
-/// place.
+/// cannot map or move a perf ring into the range's ends, or seal a part of it,
+/// between the check and the change.
+///
+/// The caller took that lock, after [`AddressSpace::quiesce_swap`].
 fn mprotect_unsplit(
     as_ref: &Arc<AddressSpace>,
     base: VirtAddr,
     len: u64,
-    prot: u32,
-    key: Option<u8>,
+    access: MprotectAccess,
 ) -> Result<(), i64> {
     let start = base.as_u64();
     let end = start + len;
     let cuts = crate::mapped_file::unsplittable_cuts(as_ref.identity(), start, end);
     if cuts[0].is_none() {
-        return mprotect_apply(as_ref, base, len, prot, key);
+        return mprotect_apply(as_ref, base, len, access);
     }
-    let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
+    let (asked, execute_only) = mprotect_perms(as_ref, access);
     let task = current_task_id();
     let mut next = start;
     for cut in cuts.into_iter().flatten() {
         let lo = cut.base.max(start);
         let hi = cut.base.saturating_add(cut.len).min(end);
         if next < lo {
-            mprotect_apply(as_ref, VirtAddr::new(next), lo - next, prot, key)?;
+            mprotect_apply(as_ref, VirtAddr::new(next), lo - next, access)?;
         }
         let Some(old) = as_ref
             .perms_intersecting(VirtAddr::new(lo), hi - lo)
@@ -15486,12 +15480,13 @@ fn mprotect_unsplit(
         else {
             return Err(ENOMEM);
         };
+        let perms = access.for_mapping(asked, old);
         if !old.may(perms) || mdwe_denies(task, old, perms.prot_only()) {
             return Err(EACCES);
         }
         // `if (newflags == oldflags)`: the protection bits and, as
         // `__arch_override_mprotect_pkey` picks it, the key.
-        let new_key = match key {
+        let new_key = match access.key {
             Some(key) => key,
             None => {
                 let execute_only = execute_only.filter(|&key| key != 0);
@@ -15510,9 +15505,27 @@ fn mprotect_unsplit(
         next = hi;
     }
     if next < end {
-        mprotect_apply(as_ref, VirtAddr::new(next), end - next, prot, key)?;
+        mprotect_apply(as_ref, VirtAddr::new(next), end - next, access)?;
     }
     Ok(())
+}
+
+/// What a call of `mprotect` or `pkey_mprotect` asks for.
+#[derive(Clone, Copy, Debug)]
+struct MprotectAccess {
+    prot: u32,
+    key: Option<u8>,
+    /// Each mapping gets `PROT_EXEC` too that may have it (`READ_IMPLIES_EXEC`).
+    implies_exec: bool,
+}
+
+impl MprotectAccess {
+    /// What a mapping with `old` gets, of `asked` ([`mprotect_perms`]).
+    fn for_mapping(self, asked: RegionPerms, old: RegionPerms) -> RegionPerms {
+        narf_memory::pkeys::Protection::from(asked)
+            .with_implied_exec(self.implies_exec)
+            .prot_for(old)
+    }
 }
 
 /// The `RegionPerms` of `mprotect`'s `prot` and the address space's
@@ -15520,8 +15533,7 @@ fn mprotect_unsplit(
 /// as `execute_only_pkey` does).
 fn mprotect_perms(
     as_ref: &Arc<AddressSpace>,
-    prot: u32,
-    key: Option<u8>,
+    MprotectAccess { prot, key, .. }: MprotectAccess,
 ) -> (RegionPerms, Option<u8>) {
     let mut perms = RegionPerms(0);
     if prot & 0b001 != 0 {
@@ -15541,100 +15553,118 @@ fn mprotect_perms(
     (perms, execute_only)
 }
 
-/// [`mprotect_core`] for a range no unsplittable mapping is cut by.
+/// Whether policy keeps `mprotect` from giving a mapping that has `old` the access
+/// `new`: `EACCES`.
+///
+/// `mm/mprotect.c`, inside the per-VMA loop:
+///
+///     if (map_deny_write_exec(vma->vm_flags, newflags)) {
+///             error = -EACCES;
+///             break;
+///     }
+///
+/// MDWE sits ABOVE the W^X policy and refuses both JIT shapes the JIT capability
+/// would otherwise permit: a W|X end state, and a mapping that is not currently
+/// executable BECOMING executable (the RW->RX flip). A sandbox that asked for MDWE and
+/// still got either was told it was protected when it was not.
+///
+/// W^X: `CapKind::Jit` gates both JIT shapes, the **RW → RX flip** (SpiderMonkey) and a
+/// **W|X end state** (V8 makes its whole code range RWX with one `pkey_mprotect` and
+/// CHECK-fails on anything but ENOMEM). A task that can write a page and then make it
+/// executable has the same power as one holding RWX, so the two take the same
+/// capability. Linux grants both unless MDWE is set.
+fn mprotect_denies(task: u64, old: RegionPerms, new: RegionPerms) -> bool {
+    use narf_memory::wx::{classify_mprotect, jit_cap_default_policy, WxTransition};
+
+    mdwe_denies(task, old, new)
+        || match classify_mprotect(old.prot_only(), new) {
+            WxTransition::Allow => false,
+            WxTransition::NeedsCapJit => jit_cap_default_policy(task).is_none(),
+            WxTransition::DenyWX | WxTransition::DenyXtoWX => true,
+        }
+}
+
+/// [`mprotect_unsplit`] for a range no unsplittable mapping is cut by.
 fn mprotect_apply(
     as_ref: &Arc<AddressSpace>,
     base: VirtAddr,
     len: u64,
-    prot: u32,
-    key: Option<u8>,
+    access: MprotectAccess,
 ) -> Result<(), i64> {
-    let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
-    let data =
-        read_rlimit(current_task_id(), RLIMIT_DATA).unwrap_or(default_rlimits()[RLIMIT_DATA]);
+    let (perms, execute_only) = mprotect_perms(as_ref, access);
+    let task = current_task_id();
+    let limit =
+        |resource: usize| read_rlimit(task, resource).unwrap_or(default_rlimits()[resource]);
+    let data = limit(RLIMIT_DATA);
     let protection = narf_memory::pkeys::Protection::from(perms)
-        .with_keys(key, execute_only)
-        .with_data_limit(data.cur, data.max);
-    // Wave-66: the linux-compat `mprotect_range` rejects W|X and splits a
-    // region cleanly when the request covers only a slice; the legacy
-    // `change_perms_range` is whole-region only.
-    {
-        // W^X. `CapKind::Jit` gates both JIT shapes: the **RW → RX flip**
-        // (SpiderMonkey) and a **W|X end state** (V8 makes its whole code
-        // range RWX with one `pkey_mprotect` and CHECK-fails on anything but
-        // ENOMEM). A task that can write a page and then make it executable
-        // has the same power as one holding RWX, so the two take the same
-        // capability. Linux grants both unless MDWE is set, which is checked
-        // first below.
-        //
-        // Classified before any mutation so a capability-gated request is
-        // never partially applied by the ungated path first.
-        //
-        // Classified over *every* intersecting region, not a single covering
-        // one. Requiring one region to span the whole request narrowed
-        // `mprotect(2)` to single-region ranges: a range crossing two adjacent
-        // mappings, or one an earlier `mprotect` had already split, returned
-        // `Err` where it used to succeed. The fold takes the strictest verdict
-        // any region produces, so a request that would flip even one RW region
-        // to RX needs the capability and one that would produce W|X anywhere is
-        // refused — while an all-`Allow` range behaves exactly as before.
-        //
-        // An empty set means nothing is mapped in the range; that is
-        // `mprotect_range`'s error to report, and routing it there keeps the
-        // pre-existing errno rather than inventing one here.
-        let intersecting = as_ref.perms_intersecting(base, len);
-        // `mm/mprotect.c`, inside the per-VMA loop and before any change is
-        // applied:
-        //
-        //     if (map_deny_write_exec(vma->vm_flags, newflags)) {
-        //             error = -EACCES;
-        //             break;
-        //     }
-        //
-        // MDWE sits ABOVE the W^X policy below and refuses both JIT shapes
-        // the JIT capability would otherwise permit: a W|X end state, and a
-        // mapping that is not currently executable BECOMING executable (the
-        // RW->RX flip). A sandbox that asked for MDWE and still got either
-        // was told it was protected when it was not.
-        //
-        // Checked over every intersecting region, like the classification
-        // below, so a range crossing one already-executable and one
-        // non-executable mapping is refused rather than half-applied.
-        let task = current_task_id();
-        if intersecting
-            .iter()
-            .any(|old| mdwe_denies(task, *old, perms.prot_only()))
-        {
-            return Err(EACCES);
-        }
-        let transition =
-            narf_memory::wx::classify_mprotect_range(intersecting.into_iter(), perms.prot_only());
-        match transition {
-            // W^X refusals, whatever the caller holds → EACCES.
-            narf_memory::wx::WxTransition::DenyWX | narf_memory::wx::WxTransition::DenyXtoWX => {
-                Err(EACCES)
+        .with_implied_exec(access.implies_exec)
+        .with_keys(access.key, execute_only)
+        .with_data_limit(data.cur, data.max)
+        .with_address_space_limit(limit(RLIMIT_AS).cur);
+    // What policy refuses is asked before the first change, so that a
+    // capability-gated request is never partly applied by the ungated path first.
+    // Then, as in Linux's walk, the mappings before the first refused one change, and
+    // an error among them (a hole) comes before the refusal.
+    let start = base.as_u64();
+    let denied = as_ref
+        .regions_metadata_intersecting(base, len)
+        .iter()
+        .find(|region| mprotect_denies(task, region.perms, protection.prot_for(region.perms)))
+        .map(|region| region.base.as_u64().max(start));
+    match denied {
+        None => mprotect_permitted(as_ref, base, len, protection),
+        Some(at) => {
+            if at > start {
+                mprotect_permitted(as_ref, base, at - start, protection)?;
             }
-            narf_memory::wx::WxTransition::NeedsCapJit => {
-                let Some(cap) = narf_memory::wx::jit_cap_default_policy(current_task_id()) else {
-                    // No JIT capability for the RW→RX flip → EACCES.
-                    return Err(EACCES);
-                };
-                narf_memory::wx::jit_mprotect(&cap, as_ref, base, len, protection).map_err(|e| {
-                    match e {
-                        // W^X / revoked capability: a policy denial, as MDWE's
-                        // `error = -EACCES` (mm/mprotect.c).
-                        narf_memory::wx::WxError::DenyWX
-                        | narf_memory::wx::WxError::DenyXtoWX
-                        | narf_memory::wx::WxError::CapRevoked => EACCES,
-                        narf_memory::wx::WxError::Unmapped => ENOMEM,
-                        narf_memory::wx::WxError::AddressSpace(e) => mprotect_errno(e),
-                    }
-                })
-            }
-            narf_memory::wx::WxTransition::Allow => as_ref
-                .mprotect_range(base, len, protection)
-                .map_err(mprotect_errno),
+            Err(EACCES)
         }
+    }
+}
+
+/// [`mprotect_apply`] for a range where [`mprotect_denies`] refuses nothing.
+fn mprotect_permitted(
+    as_ref: &Arc<AddressSpace>,
+    base: VirtAddr,
+    len: u64,
+    protection: narf_memory::pkeys::Protection,
+) -> Result<(), i64> {
+    // Classified over *every* intersecting region, not a single covering
+    // one. The fold takes the strictest verdict any region produces, so a request
+    // that would flip even one RW region to RX goes through the capability, while an
+    // all-`Allow` range needs none.
+    //
+    // `do_mprotect_pkey` looks for a mapping before it asks for any access.
+    let intersecting = as_ref.perms_intersecting(base, len);
+    if intersecting.is_empty() && !as_ref.huge_intersects(base, len) {
+        return Err(ENOMEM);
+    }
+    let transition = narf_memory::wx::classify_protection(intersecting.into_iter(), &protection);
+    match transition {
+        // W^X refusals, whatever the caller holds → EACCES.
+        narf_memory::wx::WxTransition::DenyWX | narf_memory::wx::WxTransition::DenyXtoWX => {
+            Err(EACCES)
+        }
+        narf_memory::wx::WxTransition::NeedsCapJit => {
+            let Some(cap) = narf_memory::wx::jit_cap_default_policy(current_task_id()) else {
+                // No JIT capability for the RW→RX flip → EACCES.
+                return Err(EACCES);
+            };
+            narf_memory::wx::jit_mprotect(&cap, as_ref, base, len, protection).map_err(|e| {
+                match e {
+                    // W^X / revoked capability: a policy denial, as MDWE's
+                    // `error = -EACCES` (mm/mprotect.c).
+                    narf_memory::wx::WxError::DenyWX
+                    | narf_memory::wx::WxError::DenyXtoWX
+                    | narf_memory::wx::WxError::CapRevoked => EACCES,
+                    narf_memory::wx::WxError::Unmapped => ENOMEM,
+                    narf_memory::wx::WxError::AddressSpace(e) => mprotect_errno(e),
+                }
+            })
+        }
+        narf_memory::wx::WxTransition::Allow => as_ref
+            .mprotect_range(base, len, protection)
+            .map_err(mprotect_errno),
     }
 }
 
@@ -16464,6 +16494,9 @@ pub(crate) fn vfork_parent_wait(ctx: &mut dyn TrapContext, child_pid: u64, paren
         // interruptible signal rule (see `UserTaskCtx::vfork_wait_child`).
         uc.vfork_wait_child
             .store(child_pid, core::sync::atomic::Ordering::Release);
+        // `wait_for_vfork_done`: it runs nothing until the child is done, so its
+        // cgroup need not wait for it to freeze.
+        crate::jobctl::enter_frozen(parent_task);
         loop {
             // Arm before inspecting the row: vfork_child_release removes the
             // row before waking us, so this closes the final check-to-sleep
@@ -16481,6 +16514,7 @@ pub(crate) fn vfork_parent_wait(ctx: &mut dyn TrapContext, child_pid: u64, paren
             }
             crate::user_task::own_stack_park();
         }
+        crate::jobctl::leave_frozen(parent_task, false);
         uc.vfork_wait_child
             .store(0, core::sync::atomic::Ordering::Release);
         uc.sleep_deadline_ns
@@ -16758,6 +16792,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         }
     };
 
+    // `dup_task_struct`: the memory cgroup of the caller pays for the kernel stack.
+    let Some(kernel_stack) = narf_scheduler::stackful::UserStack::new() else {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    };
+
     // `copy_creds`: the user namespace of the child, which is gone again if the
     // clone fails.
     #[cfg(feature = "container")]
@@ -16793,7 +16833,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         ctx.set_return(errno_ret(EAGAIN));
         return;
     }
-    // `copy_net_ns`: the caller's memory cgroup pays for the namespace.
+    // `create_new_namespaces`: the caller's memory cgroup pays for them.
+    #[cfg(feature = "container")]
+    if !crate::namespaces::room_for(flags) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     #[cfg(feature = "container")]
     let net_memory = if flags & crate::namespaces::CLONE_NEWNET != 0 {
         let Some(memory) = crate::namespaces::NetNamespace::memory() else {
@@ -16891,6 +16936,11 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         parent_as.mark_vm_shared();
         parent_as.clone()
     } else {
+        // `dup_mm`: the memory cgroup has no room for the copy → ENOMEM.
+        if !narf_memory::kmem::charge_first(parent_as.fork_bytes()) {
+            ctx.set_return(errno_ret(ENOMEM));
+            return;
+        }
         // SAFETY: paging is live and `parent_as` is the caller's current
         // AddressSpace; clone_for_fork duplicates its region table for the child.
         // SAFETY: Valid memory or trusted environment
@@ -16902,8 +16952,11 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
                 return;
             }
         };
-        // dup_mmap leaves VM_DONTCOPY VMAs out of the child.
-        if crate::mapped_file::finish_fork_address_space(&dup).is_err() {
+        // Its page tables may have taken the cgroup past its `memory.max`. dup_mmap
+        // leaves VM_DONTCOPY VMAs out of the child.
+        if !narf_memory::kmem::make_up_for_tables()
+            || crate::mapped_file::finish_fork_address_space(&dup).is_err()
+        {
             ctx.set_return(errno_ret(ENOMEM));
             return;
         }
@@ -17392,6 +17445,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         ),
         None => crate::user_task::prepare_user_process_initial(proc, child_spec),
     };
+    pending_child.set_kernel_stack(kernel_stack);
     let child_tid = pending_child.task_id();
     // Inherit policy before publishing the PID/TID. A remote setter must
     // not have an accepted update overwritten by late fork inheritance.
@@ -18794,6 +18848,11 @@ pub fn wait_init() {
     crate::user_task::register_process_exit_observer(release_exiting_process_mm);
     #[cfg(feature = "container")]
     crate::user_task::register_process_exit_observer(zap_pid_ns_processes);
+    // Before the parent hears of the exit and may reap the process, or nobody waits for it
+    // and it is released: its pid is its own until it has left its cgroup, and what counts
+    // it from there on is told when the pid goes back.
+    #[cfg(feature = "cgroup")]
+    crate::user_task::register_process_exit_observer(cgroup_exit_observer);
     crate::user_task::register_process_exit_observer(on_child_exit);
     crate::user_task::register_wait_child_check(wait_child_check_fn);
     crate::user_task::wait_child_waker_init();
@@ -18818,14 +18877,13 @@ pub fn wait_init() {
         clear_child_tid_init();
         install_clear_child_tid_observer();
     }
-    // cgroup-v2: drop a process's membership when it exits so the
-    // `populated` state of its cgroup chain can fall to 0 — the edge
-    // an init system's empty-cgroup notification keys on. Also wire the
-    // freeze/kill hooks so cgroup.freeze / cgroup.kill deliver real
-    // signals through the signal subsystem.
+    // cgroup-v2: wire the freeze/kill hooks so cgroup.freeze / cgroup.kill
+    // deliver real signals through the signal subsystem. A process leaves its
+    // cgroup among the exit observers above, so that the `populated` state of
+    // its cgroup chain can fall to 0 — the edge an init system's empty-cgroup
+    // notification keys on.
     #[cfg(feature = "cgroup")]
     {
-        crate::user_task::register_process_exit_observer(cgroup_exit_observer);
         narf_filesystem::cgroupfs::install_kill_hook(cgroup_kill_hook);
         narf_filesystem::cgroupfs::install_freeze_hook(cgroup_freeze_hook);
         narf_filesystem::cgroupfs::install_exiting_hook(cgroup_task_exiting);
@@ -20811,6 +20869,8 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     // The thread goes on as the leader, traced as it was, with its stops.
     crate::ptrace::exec_transfer(task_to_linux_tid_raw(task).unwrap_or(task), pid);
     crate::jobctl::exec_transfer(task, leader);
+    #[cfg(feature = "cgroup")]
+    narf_filesystem::cgroupfs::leader_replaced(pid);
     crate::perf_event::exec_transfer(task, leader);
     TRACED_THREAD_EXIT.lock().remove(&leader);
     // The leader's own exit(2) status is not the process's any more.
@@ -21760,7 +21820,15 @@ pub fn task_to_pid_raw(task_raw: u64) -> Option<u64> {
 /// TaskId, so a `CLONE_THREAD` sibling releases its OWN fd-table ref
 /// and job-control state; the shared fd table (one `Arc` per thread)
 /// frees when the last sibling detaches.
-fn on_thread_exit(_pid: u64, tid: u64) {
+fn on_thread_exit(pid: u64, tid: u64) {
+    // Before the others can be the last: a main thread that goes first leaves a process
+    // that its cgroup can freeze without it.
+    #[cfg(feature = "cgroup")]
+    if thread_group_live_count(pid) > 1 && pid_to_task_raw(pid) == Some(tid) {
+        narf_filesystem::cgroupfs::leader_exited(pid);
+    }
+    #[cfg(not(feature = "cgroup"))]
+    let _ = pid;
     // A task that ran its own exit gave its descriptor table up there
     // (`group_exec::finish_exit`). One that the executor dropped did not, and
     // has no stack to wait on a filesystem with.
@@ -25121,6 +25189,11 @@ fn mapping_limits(task: u64, authority: MlockAuthority) -> narf_memory::MremapLi
     }
 }
 
+/// [`mapping_limits`] of the running task, for the memory of the program it executes.
+pub(crate) fn current_mapping_limits() -> narf_memory::MremapLimits {
+    mapping_limits(current_task_id(), current_mlock_authority())
+}
+
 /// Resolve Linux prlimit's pid argument to a live task. A non-container build
 /// must still reject unregistered numeric IDs rather than manufacturing a
 /// default rlimit row for a phantom process.
@@ -25947,6 +26020,8 @@ struct ShmSegment {
     removed: bool,
     /// The pages it holds of `vm_committed_as`. A copy of this record holds none.
     _commit: narf_memory::commit::Committed,
+    /// `newseg`: the memory cgroup of the task that made it pays for this record.
+    _memory: alloc::sync::Arc<narf_memory::KernelCharge>,
 }
 
 #[derive(Clone)]
@@ -27225,6 +27300,7 @@ mod shm_mremap_registry_tests {
                     locked: false,
                     removed: false,
                     _commit: narf_memory::commit::Committed::new(),
+                    _memory: Default::default(),
                 },
             );
     }

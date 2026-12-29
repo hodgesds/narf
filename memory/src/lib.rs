@@ -18,6 +18,7 @@
 
 extern crate alloc;
 
+pub mod active;
 pub mod addr;
 pub mod address_space;
 mod alloc_lock;
@@ -45,6 +46,7 @@ pub mod compressed_ramdisk;
 pub mod context;
 pub mod deferred_free;
 pub mod diag;
+pub mod direct_reclaim;
 pub mod domain_heap;
 pub mod domain_state;
 pub mod edac;
@@ -62,6 +64,7 @@ pub mod ioremap_cap;
 #[cfg(feature = "kasan")]
 pub mod kasan;
 pub mod kaslr;
+pub mod kmem;
 pub mod ksm;
 pub mod kstack;
 #[cfg(target_arch = "x86_64")]
@@ -75,6 +78,7 @@ pub mod mmu_notifier;
 pub mod module_text;
 pub mod numa_tier;
 pub mod oom;
+pub mod page_blocks;
 pub mod pageattr;
 pub mod pager;
 pub mod panic_reserve;
@@ -95,6 +99,7 @@ pub mod stack_highwater;
 // (its canary write into a poisoned block then self-reported at boot).
 #[cfg_attr(feature = "kasan", sanitize(address = "off"))]
 pub mod slab;
+pub mod slowpath;
 pub mod sock_memcg;
 pub mod spd5;
 pub mod swap;
@@ -103,12 +108,17 @@ pub mod tcb_arena;
 pub mod text_poke;
 pub mod tlb_shootdown;
 pub mod vmalloc;
+pub mod vmstat;
+pub mod workingset;
 pub mod wx;
 pub mod zpool;
 pub mod zram;
+mod zspages;
 pub mod zswap;
 
 mod asid_tests;
+#[cfg(feature = "kernel-test")]
+mod commit_vma_tests;
 mod device_revoke_tests;
 mod dma_pin_tests;
 mod guard_tests;
@@ -131,17 +141,20 @@ mod swap_order_tests;
 mod swap_vma_tests;
 mod tests;
 
+#[cfg(target_arch = "x86_64")]
+pub use address_space::SharedSwapOut;
 pub use address_space::{
     install_address_space_drop_hook, install_address_space_fork_hook,
     install_address_space_unused_hook, install_file_batch_fault_hook, install_file_fault_hook,
     install_shared_frame_hooks, install_shared_page_write_hooks, kernel_page_size,
-    kernel_phys_addr, max_map_count, pagemap, set_max_map_count,
+    kernel_phys_addr, max_map_count, pagemap, put_last_users, set_last_user_hook,
+    set_max_map_count, set_stack_guard_gap, stack_guard_gap,
     with_address_space_shared_mapping_transaction, with_shared_mapping_transaction, AddressSpace,
     AddressSpaceError, BrkUpdateResult, ClearRefs, Conform, FileFaultError, FixedRelocationError,
-    FutureLockPolicy, HugeRegion, MappingReceipt, MemSizeStats, MmUser, MmapPlacement, MoveShared,
-    MremapLimits, NofaultReader, NumaRegionSnapshot, PageView, PlacePage, Region, RegionMetadata,
-    RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode, StackGrowthLimits, VmaAdvice,
-    ZapOutcome, DEFAULT_MAX_MAP_COUNT,
+    FutureLockPolicy, HugeRegion, LateUser, LockedPage, MappingReceipt, MemSizeStats, MmUser,
+    MmapPlacement, MoveShared, MremapLimits, NofaultReader, NumaRegionSnapshot, PageView,
+    PlacePage, Region, RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode,
+    StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT, VMA_BYTES,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 
@@ -173,28 +186,10 @@ pub use domain_state::{restore_domain_state, save_domain_state, DomainSavedState
 pub use cgroup_charge::{
     __charge_pid_for_test, install_cgroup_charge_hook, install_cgroup_pid_provider,
     install_hugetlb_charge_hooks, install_page_charge_hooks, install_page_stat_hook,
-    memcg_oom_requests, KernelCharge, MemcgId, MemcgPageKind,
+    memcg_oom_requests, MemcgId, MemcgPageKind,
 };
+pub use kmem::KernelCharge;
 pub use sock_memcg::SockMemcg;
-
-/// Kernel memory charged to the memory cgroup of the task that had it
-/// allocated, see `cgroup_charge`. Nothing is charged without memory cgroups.
-#[cfg(not(feature = "cgroup"))]
-#[derive(Debug, Default)]
-pub struct KernelCharge(());
-
-#[cfg(not(feature = "cgroup"))]
-impl KernelCharge {
-    #[must_use]
-    pub fn current(_bytes: u64) -> Option<Self> {
-        Some(Self(()))
-    }
-
-    #[must_use]
-    pub fn current_anyway(_bytes: u64) -> Self {
-        Self(())
-    }
-}
 
 /// Per-arch offset that maps a physical RAM address to its
 /// **kernel** virtual address. The kernel uses this to access

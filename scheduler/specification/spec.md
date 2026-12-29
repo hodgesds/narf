@@ -199,6 +199,21 @@ pub fn try_spawn_stackful_with_spec<F: Future<Output=()> + Send + 'static>(
     spec: TaskSpec,
     options: StackfulOptions,
 ) -> Result<TaskId, F>;
+/// The kernel stack of a thread to be made, charged with the objects that the
+/// scheduler has for it to the memory cgroup of the task that calls `new`, until
+/// the thread is gone. `None`: ENOMEM. The room for what `userspace/` keeps of a
+/// task is made here too, since that is charged with locks held.
+pub struct stackful::UserStack { .. }
+impl stackful::UserStack { pub fn new() -> Option<Self>; }
+/// `spawn_user` on a stack that is there already; `None` makes one that nobody
+/// is charged for.
+pub fn spawn_user_on(
+    id: TaskId,
+    f: impl Future<Output = ()> + Send + 'static,
+    spec: TaskSpec,
+    addr_space: Arc<AddressSpace>,
+    stack: Option<stackful::UserStack>,
+) -> TaskId;
 pub fn spawn_user(
     id: TaskId,
     f: impl Future<Output=()> + Send + 'static,
@@ -836,6 +851,7 @@ pub fn device_lock::give_way() -> bool;
 pub fn device_lock::wait_for_holder();
 pub struct device_lock::HolderMark;
 pub struct sleep_pumps::NestedBlock;             // from block_nested()
+pub fn stackful::waits_on_its_stack() -> bool;   // a StackWait is recorded
 
 pub mod lock_order {                             // for narf_lib::lockdep
     pub fn before(map: &LockMap, nest: u8);
@@ -871,7 +887,16 @@ pub mod lock_order {                             // for narf_lib::lockdep
 - `lock_order` keeps the list of sleeping locks that a stack holds, for the check
   of the order in which they are taken (`lib/specification/spec.md` §3.1.1).
   `SleepingLock` and `rtnl_lock` use it. It is empty in a kernel that does not
-  check.
+  check. `lock_order::RECLAIM_CLASS` puts reclaim into that order as a class of its
+  own (Linux `fs_reclaim`), for `narf_memory::slowpath`.
+- `current_is_realtime()` says of the running task whether it has a real-time or a
+  deadline policy (Linux `rt_or_dl_task(current)`), without a lock: `narf_memory` asks
+  under its own.
+- The memalloc scopes on a CPU are those of the stack that runs. A task takes its own
+  along when it gives up the CPU and when the timer takes it, and a round of tasks
+  that is polled on top of a wait begins without those of the waiter. Pumps and timer
+  callbacks that run on top of a wait allocate in a `NO_WAIT` scope: they do not wait
+  for memory in the middle of another's wait.
 - `block_on_any` gives way to the CPU's other tasks between polls where the
   caller can, and otherwise runs the pumps and timers as `block_on_spin` does.
   Its future must poll its device or be completed by an interrupt or a timer.
@@ -2438,6 +2463,8 @@ pool with the workers it drops.
 
 ```rust
 pub fn unwind::walk_kernel(ip: u64, fp: u64, visit: impl FnMut(u64) -> bool);
+/// The return addresses of the caller and of who called it (`dump_stack`).
+pub fn unwind::walk_callers(visit: impl FnMut(u64) -> bool);
 pub fn unwind::read_kernel_text(address: u64, buffer: &mut [u8]) -> usize;
 ```
 

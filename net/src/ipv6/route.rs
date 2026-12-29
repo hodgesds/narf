@@ -42,7 +42,7 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 use narf_lib::tcb_map::{TcbChunks, TcbSet};
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -65,6 +65,7 @@ use crate::tcb_map::TcbMap;
 mod change;
 mod info;
 pub(crate) mod mtu;
+mod object;
 mod query;
 
 pub use change::Flow6;
@@ -75,6 +76,10 @@ pub(crate) use change::{
 #[cfg(any(test, feature = "kernel-test"))]
 pub(crate) use change::{insert_in, list_groups_in};
 pub(crate) use info::learn_info_in;
+pub(crate) use object::{
+    any_through, forget_objects, insert_via_in, objects_changed, take_objects, take_through_in,
+    tell_gone,
+};
 pub use query::{hop_limit_in, packet_metrics_in};
 pub(crate) use query::{metrics_in, taken_in};
 
@@ -134,7 +139,7 @@ pub const MAX_LEARNED: usize = 16;
 
 /// `router_probe_interval` of `iface`: how long after it left a question unanswered a
 /// router is asked again, if a packet would have gone to it.
-fn router_probe_ns(net_ns_id: u64, iface: &str) -> u64 {
+pub(super) fn router_probe_ns(net_ns_id: u64, iface: &str) -> u64 {
     let seconds = sysctl::device_in(net_ns_id, iface, sysctl::Key::RtrProbeInterval);
     u64::try_from(seconds)
         .unwrap_or(0)
@@ -165,6 +170,12 @@ struct NamespacedRoute {
     linkdown: bool,
     /// `fib6_metrics`.
     metrics: Held,
+    /// The object that has the next hops (`f6i->nh`): `route` has then no device and
+    /// no gateway.
+    nh: Option<TcbArc<crate::nexthop::Nexthop>>,
+    /// Its place in the list of the routes of that object (`f6i_list`), where the one
+    /// with the highest number is the first; 0 without one.
+    added: u64,
     /// `fib6_node_kmem` is SLAB_ACCOUNT. Empty for a route of the kernel's own.
     _memory: ObjMemory,
 }
@@ -185,6 +196,8 @@ impl NamespacedRoute {
             dead: false,
             linkdown: false,
             metrics: Held::default(),
+            nh: None,
+            added: 0,
             _memory: ObjMemory::default(),
         }
     }
@@ -203,8 +216,10 @@ impl NamespacedRoute {
 
     /// `fib6_rule_suppress` and `fib6_rule_saddr`: whether `rule` leaves this
     /// route to `dst` to a packet of `flow`.
-    fn may_serve(&self, rule: &FibRule, dst: &[u8; 16], flow: &Flow6<'_>) -> bool {
-        let route = &self.route;
+    fn may_serve(&self, rule: &FibRule, dst: &[u8; 16], oif: Oif<'_>, flow: &Flow6<'_>) -> bool {
+        let Some(route) = self.would_take(dst, oif, flow) else {
+            return false;
+        };
         if rule.suppresses(route.prefix_len, &route.iface) {
             return false;
         }
@@ -381,14 +396,14 @@ impl Tables {
                 };
                 let (node, at) = pol_route(net_ns_id, table, dst, oif, flow, ask)?;
                 let found = &table.items(node)[at];
-                let answer = match refusal(found.kind) {
+                let answer = match found.errno() {
                     Some(errno) => refused(errno)?,
-                    None if rule.is_some_and(|rule| !found.may_serve(rule, dst, flow)) => {
+                    None if rule.is_some_and(|rule| !found.may_serve(rule, dst, oif, flow)) => {
                         return None;
                     }
                     None => Ok((id, node, at)),
                 };
-                if matches!(oif, Oif::First(name) if found.route.iface != name) {
+                if matches!(oif, Oif::First(name) if !found.leaves_by(name)) {
                     elsewhere.get_or_insert(answer);
                     return None;
                 }
@@ -654,6 +669,10 @@ pub(crate) fn neighbours_failed(mut failed: Vec<super::ndp::FailedNeigh>) {
         return;
     }
     failed.sort_unstable();
+    // `ip_neigh_gw6`: it may be the router of IPv4 routes too.
+    for (_, iface, router) in &failed {
+        crate::route::gateway_changed(iface, crate::route::Gateway::V6(*router));
+    }
     let has_failed = |net_ns_id: u64, iface: &str, ip: &[u8; 16]| {
         failed
             .binary_search_by(|(ns, name, addr)| {
@@ -662,8 +681,9 @@ pub(crate) fn neighbours_failed(mut failed: Vec<super::ndp::FailedNeigh>) {
             .is_ok()
     };
     let now = monotonic_ns();
+    let silent = object::silent_routers();
     ROUTES.for_each(|routes| {
-        let mut found = false;
+        let mut found = object::note_silence(routes, &silent, &failed, now);
         for r in routes.iter_mut() {
             let gateway = r.route.gateway.as_ref();
             if gateway.is_some_and(|gateway| has_failed(r.net_ns_id, &r.route.iface, gateway)) {
@@ -683,10 +703,15 @@ pub(crate) fn neighbours_failed(mut failed: Vec<super::ndp::FailedNeigh>) {
 /// The neighbour `gateway` has an address: routes through it are as good as
 /// others again.
 pub(crate) fn neighbour_answered(net_ns_id: u64, iface: &str, gateway: &[u8; 16]) {
+    crate::route::gateway_changed(iface, crate::route::Gateway::V6(*gateway));
     if !SILENT.load(Ordering::Acquire) {
         return;
     }
-    for r in ROUTES.of(net_ns_id).lock().iter_mut() {
+    let silent = object::silent_routers();
+    let routes = ROUTES.of(net_ns_id);
+    let mut routes = routes.lock();
+    object::note_silence(&mut routes, &silent, &[], monotonic_ns());
+    for r in routes.iter_mut() {
         if r.silent_since.is_some() && r.goes_through(net_ns_id, iface, gateway) {
             r.silent_since = None;
             r.ask = false;
@@ -705,16 +730,16 @@ fn ask_soon() {
 
 /// `rt6_probe_deferred`: ask the routers a lookup marked for their address.
 fn ask_silent_routers(_: WorkRef) {
-    let mut routers = TcbChunks::new();
+    let mut routers = object::Ways::default();
     ROUTES.for_each(|routes| {
         for r in routes.iter_mut().filter(|r| r.ask) {
             r.ask = false;
-            if let Some(gateway) = r.route.gateway {
-                routers.push((r.net_ns_id, r.route.iface.clone(), gateway));
-            }
+            routers.note(r);
         }
     });
-    for (net_ns_id, iface, gateway) in routers {
+    // Of an object with several routers each is asked by the interval of its own device.
+    let due = super::ndp::to_ask_again();
+    for (net_ns_id, iface, gateway) in routers.sorted(&due) {
         if let Some(source) = super::addrs::pick_source_in(net_ns_id, &iface, &gateway) {
             crate::ipv6_stack::start_neighbor_resolution(net_ns_id, &iface, source, gateway);
         }
@@ -836,7 +861,7 @@ pub fn list_all_in(net_ns_id: u64) -> Vec<Route> {
 }
 
 /// The routes of the main table to exactly `prefix/prefix_len`, but for those
-/// that refuse their packets.
+/// that refuse their packets. One through an object names no device.
 pub(crate) fn list_prefix_in(net_ns_id: u64, prefix: &[u8; 16], prefix_len: u8) -> Vec<Route> {
     let routes = ROUTES.of(net_ns_id);
     narf_lib::sync::snapshot_pre_reserved(
@@ -851,7 +876,7 @@ pub(crate) fn list_prefix_in(net_ns_id: u64, prefix: &[u8; 16], prefix_len: u8) 
             };
             let held = tables.main.items(node).iter();
             listed.extend(
-                held.filter(|entry| entry.route.prefix == *prefix && refusal(entry.kind).is_none())
+                held.filter(|entry| entry.route.prefix == *prefix && entry.errno().is_none())
                     .map(|entry| entry.route.clone()),
             );
         },
@@ -931,12 +956,12 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<Ipv6RouteSnapshot> {
     narf_lib::sync::snapshot_pre_reserved(
         || routes.lock(),
         |tables| tables.len(),
-        |tables, out| out.extend(tables.routes().map(snapshot_of)),
+        |tables, out| out.extend(tables.routes().filter_map(snapshot_of)),
     )
 }
 
-fn snapshot_of(entry: &NamespacedRoute) -> Ipv6RouteSnapshot {
-    let r = &entry.route;
+fn snapshot_of(entry: &NamespacedRoute) -> Option<Ipv6RouteSnapshot> {
+    let r = entry.first_way()?;
     let gateway = r.gateway.unwrap_or([0u8; 16]);
     let mut flags: u32 = if refusal(entry.kind).is_some() {
         0x0020_0200 // RTF_NONEXTHOP | RTF_REJECT
@@ -946,7 +971,7 @@ fn snapshot_of(entry: &NamespacedRoute) -> Ipv6RouteSnapshot {
     if r.gateway.is_some() {
         flags |= 0x0002; // RTF_GATEWAY
     }
-    Ipv6RouteSnapshot {
+    Some(Ipv6RouteSnapshot {
         dst: r.prefix,
         dst_prefix_len: r.prefix_len,
         src: [0u8; 16],
@@ -956,8 +981,8 @@ fn snapshot_of(entry: &NamespacedRoute) -> Ipv6RouteSnapshot {
         refcnt: 0,
         use_count: 0,
         flags,
-        iface: r.iface.clone(),
-    }
+        iface: r.iface,
+    })
 }
 
 /// Walk routes and drop any whose deadline has elapsed (`fib6_age`), of which the
@@ -973,8 +998,7 @@ pub fn age_tick(now_ns: u64) -> bool {
             g.retain(|r| {
                 let stays = r.route.valid_deadline_ns == 0 || now_ns < r.route.valid_deadline_ns;
                 if !stays {
-                    let group = Group::of_one(id, r.kind, r.route.clone());
-                    gone.push((r.net_ns_id, group));
+                    gone.push((r.net_ns_id, Group::alone(id, r)));
                 }
                 stays
             });
@@ -1048,6 +1072,10 @@ impl<'a> Oif<'a> {
             Self::Any => None,
             Self::Prefer(name) | Self::First(name) | Self::Only(name) => Some(name),
         }
+    }
+
+    fn is_only(self) -> bool {
+        matches!(self, Self::Only(_))
     }
 }
 
@@ -1127,7 +1155,8 @@ fn first_hop(
             Err(None) => {
                 let routes = ROUTES.of(net_ns_id);
                 let g = routes.lock();
-                let first = g.main.inner_first().find(|r| refusal(r.kind).is_none());
+                let mut routes = g.main.inner_first();
+                let first = routes.find(|r| r.nh.is_none() && refusal(r.kind).is_none());
                 first
                     .map(|r| NextHop::Direct(r.route.iface.clone()))
                     .ok_or(None)
@@ -1166,9 +1195,10 @@ fn table_lookup(
         let mut g = routes.lock();
         match g.lookup(net_ns_id, dst, oif, flow, &mut ask) {
             Some(Ok((id, node, at))) => {
-                let route = g.table(id).map(|table| &table.items(node)[at].route);
+                let route = g.table(id).map(|table| &table.items(node)[at]);
                 route
-                    .map(|route| (route.iface.clone(), route.gateway))
+                    .and_then(|route| route.taken(dst, oif, flow))
+                    .map(|route| (route.iface, route.gateway))
                     .ok_or(None)
             }
             Some(Err(errno)) => Err(Some(errno)),
@@ -1205,7 +1235,7 @@ fn pol_route(
     } else {
         at
     };
-    let leaves_by = |name: &str| held[picked].route.iface == name;
+    let leaves_by = |name: &str| held[picked].leaves_by(name);
     match oif {
         Oif::Only(name) if !leaves_by(name) => Some((node, at)),
         Oif::First(name) if !leaves_by(name) => {
@@ -1271,16 +1301,20 @@ fn find_rr_leaf(
         let mut best: Option<(usize, u8)> = None;
         for at in range {
             let r = &mut routes[at];
-            if r.unusable() || matches!(oif, Oif::Only(name) if r.route.iface != name) {
+            let elsewhere = matches!(oif, Oif::Only(name) if !r.leaves_by(name));
+            if r.unusable() || (elsewhere && !r.is_blackhole()) {
                 continue;
             }
             // `fib6_check_expired`.
             if r.route.valid_deadline_ns != 0 && now_ns >= r.route.valid_deadline_ns {
                 continue;
             }
+            if r.is_blackhole() {
+                return Some(at);
+            }
             if let (Some(ask), Some(since)) = (ask.as_deref_mut(), r.silent_since) {
                 // `time_after`.
-                let wait_ns = router_probe_ns(r.net_ns_id, &r.route.iface);
+                let wait_ns = r.probe_wait_ns();
                 if now_ns.saturating_sub(since) > wait_ns {
                     r.silent_since = Some(now_ns);
                     r.ask = true;
@@ -1289,7 +1323,7 @@ fn find_rr_leaf(
                 continue;
             }
             // `IPV6_DECODE_PREF`: 1 low, 2 medium, 3 high.
-            let preferred = matches!(oif, Oif::Prefer(name) if r.route.iface == name);
+            let preferred = matches!(oif, Oif::Prefer(name) if r.leaves_by(name));
             let score = ((r.route.pref ^ 2) << 1) | u8::from(preferred);
             if best.is_none_or(|(_, highest)| score > highest) {
                 best = Some((at, score));
@@ -1340,7 +1374,16 @@ pub(crate) fn redirect_in(
     target: [u8; 16],
 ) -> bool {
     let now = monotonic_ns();
-    // The gateways on `iface`, the most specific route's first.
+    // The routers that may be meant: `from`, and one that redirected the packets there.
+    let mut meant = alloc::vec![from];
+    if let Some(redirects) = REDIRECTS.lock().get_mut(&(net_ns_id, dst)) {
+        let there = redirects
+            .iter()
+            .filter(|r| r.iface == iface && r.target == from);
+        meant.extend(there.map(|r| r.router));
+    }
+    // The gateways on `iface`, the most specific route's first. Of those that a route has
+    // through an object, which may be many, only the ones that may be meant.
     let mut routers: Vec<[u8; 16]> = Vec::new();
     {
         let routes = ROUTES.of(net_ns_id);
@@ -1353,17 +1396,24 @@ pub(crate) fn redirect_in(
                 let g = tables.table(id)?;
                 let mut up = g.longest(key(&dst));
                 while let Some(node) = up {
-                    let gateways = g
-                        .items(node)
-                        .iter()
-                        .map(|r| &r.route)
-                        .filter(|r| r.iface == iface)
-                        .filter(|r| r.valid_deadline_ns == 0 || now < r.valid_deadline_ns)
-                        .filter_map(|r| r.gateway);
-                    for gateway in gateways {
-                        // Without memory for more it is no router's word.
-                        if routers.try_reserve(1).is_ok() {
-                            routers.push(gateway);
+                    for r in g.items(node) {
+                        let deadline = r.route.valid_deadline_ns;
+                        if deadline != 0 && now >= deadline {
+                            continue;
+                        }
+                        let own = r
+                            .route
+                            .gateway
+                            .filter(|_| r.nh.is_none() && r.route.iface == iface);
+                        let through = meant
+                            .iter()
+                            .copied()
+                            .filter(|ip| r.nh.is_some() && r.leads_through(iface, ip));
+                        for gateway in own.into_iter().chain(through) {
+                            // Without memory for more it is no router's word.
+                            if routers.try_reserve(1).is_ok() {
+                                routers.push(gateway);
+                            }
                         }
                     }
                     up = g.shorter(node);
@@ -1478,12 +1528,14 @@ fn forget_orphaned_redirects() {
         found.ok()
     };
     let mut has_route = alloc::vec![false; routers.len()];
+    let mut seen = TcbSet::new();
     ROUTES.for_each(|routes| {
         for r in routes.routes() {
-            let router = r.route.gateway.as_ref();
-            if let Some(at) = router.and_then(|gw| place(r.net_ns_id, &r.route.iface, gw)) {
-                has_route[at] = true;
-            }
+            r.each_way(&mut seen, |iface, router| {
+                if let Some(at) = place(r.net_ns_id, iface, router) {
+                    has_route[at] = true;
+                }
+            });
         }
     });
     forget_redirects(|ns, _, r| place(ns, &r.iface, &r.router).is_some_and(|at| !has_route[at]));
@@ -1565,11 +1617,10 @@ impl Tables {
             let of_router = |routes: &Fib6| {
                 let mut up = routes.longest(key(dst));
                 while let Some(node) = up {
-                    let mut held = routes.items(node).iter().map(|r| &r.route);
-                    let route = held
-                        .find(|r| r.iface == redirect.iface && r.gateway == Some(redirect.router));
+                    let mut held = routes.items(node).iter();
+                    let route = held.find_map(|r| r.through(&redirect.iface, &redirect.router));
                     if route.is_some() {
-                        return route.cloned();
+                        return route;
                     }
                     up = routes.shorter(node);
                 }
@@ -1584,10 +1635,11 @@ impl Tables {
             }
         }
         if let Some((mtu, expires_ns)) = mtu {
-            let place = self.lookup(net_ns_id, dst, Oif::Any, &Flow6::default(), ask);
+            let flow = Flow6::default();
+            let place = self.lookup(net_ns_id, dst, Oif::Any, &flow, ask);
             if let Some(Ok((id, node, at))) = place {
-                if let Some(table) = self.table(id) {
-                    let from = &table.items(node)[at].route;
+                let route = self.table(id).map(|table| &table.items(node)[at]);
+                if let Some(from) = route.and_then(|r| r.taken(dst, Oif::Any, &flow)) {
                     let same = found.iter_mut().find(|(router, (_, route, _))| {
                         *router == from.gateway && route.iface == from.iface
                     });
@@ -1595,7 +1647,7 @@ impl Tables {
                         route.valid_deadline_ns = expires_ns;
                         *known = Some(mtu);
                     } else {
-                        let route = cached(from, from.gateway, expires_ns);
+                        let route = cached(&from, from.gateway, expires_ns);
                         found.push((from.gateway, (id, route, Some(mtu))));
                     }
                 }
@@ -1662,7 +1714,7 @@ fn without_device(id: u32, table: &mut Fib6, iface: &str, gone: &mut TcbChunks<G
         if !stays {
             let (ns, route) = (r.net_ns_id, &r.route);
             crate::ipv6_stack::path_mtus_forget(ns, &route.prefix, route.prefix_len);
-            gone.push(Group::of_one(id, r.kind, r.route.clone()));
+            gone.push(Group::alone(id, r));
         }
         stays
     });
@@ -1688,6 +1740,7 @@ pub(crate) fn remove_interface(iface: &str) {
     ROUTES.for_each(|tables| {
         let held = tables.len();
         for routes in tables.all_mut() {
+            // One through an object goes with that ([`forget_objects`]).
             routes.retain(|entry| entry.route.iface != iface);
         }
         if tables.len() != held {

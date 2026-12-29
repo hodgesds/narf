@@ -72,6 +72,10 @@ pub(crate) const PTRACED: u32 = 1 << 28;
 pub(crate) const SEIZED: u32 = 1 << 29;
 /// `PF_EXITING`: nothing can become pending any more.
 pub(crate) const EXITING: u32 = 1 << 30;
+/// `task_struct::frozen`: the thread counts as frozen for its cgroup, because it
+/// sleeps in the cgroup freezer, in a stop, in a trap, or until its vfork child lets go
+/// of its memory. Only the thread itself changes that.
+pub(crate) const COUNTS_AS_FROZEN: u32 = 1 << 31;
 
 pub(crate) const TRAP_MASK: u32 = TRAP_STOP | TRAP_NOTIFY;
 pub(crate) const PENDING_MASK: u32 = STOP_PENDING | TRAP_MASK;
@@ -134,12 +138,15 @@ pub(crate) fn flags(task: u64) -> u32 {
     with_task_ref(task, |t| t.jobctl.load(Ordering::Acquire)).unwrap_or(0)
 }
 
+/// What `recalc_sigpending` looks at besides signals.
+pub(crate) const WORK_MASK: u32 = PENDING_MASK | TRAP_FREEZE | COUNTS_AS_FROZEN;
+
 /// Has `task` anything to do about a stop, a trap or a cgroup freeze before
 /// it can go on? `recalc_sigpending` counts `JOBCTL_TRAP_FREEZE` too, so a
 /// freeze interrupts a sleeping system call, which restarts once it is over.
 #[inline]
 pub(crate) fn pending(task: u64) -> bool {
-    flags(task) & (PENDING_MASK | TRAP_FREEZE) != 0
+    flags(task) & WORK_MASK != 0
 }
 
 /// With the word `flags`, does a thread have to sleep in the cgroup freezer? `do_freezer_trap`
@@ -529,6 +536,46 @@ pub(crate) fn enter_freezer(task: u64) -> bool {
 /// The running thread `task` left the cgroup freezer.
 pub(crate) fn leave_freezer(task: u64) {
     with_group(task, |t, _, _| t.update_jobctl(CGROUP_FROZEN, 0));
+}
+
+/// The id that cgroups know the thread `task` by.
+#[cfg(feature = "cgroup")]
+fn cgroup_tid(task: u64) -> u64 {
+    crate::handlers::task_to_linux_tid_raw(task)
+        .or_else(|| task_to_pid_raw(task))
+        .unwrap_or(task)
+}
+
+/// `cgroup_enter_frozen`: the running thread `task` is about to sleep where its cgroup
+/// may count it as frozen ([`COUNTS_AS_FROZEN`]).
+pub(crate) fn enter_frozen(task: u64) {
+    #[cfg(feature = "cgroup")]
+    {
+        let entered = with_group(task, |t, _, _| {
+            let entered = !t.has_jobctl(COUNTS_AS_FROZEN);
+            t.update_jobctl(0, COUNTS_AS_FROZEN);
+            entered
+        });
+        if entered == Some(true) {
+            narf_filesystem::cgroupfs::enter_frozen(cgroup_tid(task));
+        }
+    }
+    #[cfg(not(feature = "cgroup"))]
+    let _ = task;
+}
+
+/// `cgroup_leave_frozen`: the running thread `task` goes on. If its cgroup is to be frozen
+/// and it does not go on in any case (`always`), it counts as frozen still, and has
+/// [`TRAP_FREEZE`] to do.
+pub(crate) fn leave_frozen(task: u64, always: bool) {
+    #[cfg(feature = "cgroup")]
+    if flags(task) & COUNTS_AS_FROZEN != 0
+        && narf_filesystem::cgroupfs::leave_frozen(cgroup_tid(task), always)
+    {
+        with_group(task, |t, _, _| t.update_jobctl(COUNTS_AS_FROZEN, 0));
+    }
+    #[cfg(not(feature = "cgroup"))]
+    let _ = (task, always);
 }
 
 /// The process of `task` exits (`signal->flags = SIGNAL_GROUP_EXIT`): it is not

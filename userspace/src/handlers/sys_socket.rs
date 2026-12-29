@@ -53,6 +53,11 @@ pub(crate) fn sys_socket(ctx: &mut dyn TrapContext) {
         }));
         return;
     };
+    // `sock_alloc_file`.
+    if !fd::room_to_open(current_task_id(), 1) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     let sock = crate::socket::SocketFile::with_protocol(domain, kind, proto);
     sock.set_memory(memory);
     if sock_nonblock {

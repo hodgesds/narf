@@ -61,9 +61,8 @@ fn own_address(arrival: &Arrival<'_>, packet: &[u8]) -> [u8; 4] {
         return dst;
     }
     let to_sender = Flow4::to(arrival.net_ns_id, Ipv4Addr(src));
-    let route = route::route_output(&to_sender).ok();
-    route
-        .map(|route| route.src.0)
+    route::source_to(&to_sender)
+        .map(|own| own.0)
         .filter(|own| *own != [0; 4])
         .or_else(|| crate::icmp_ext4::address_for(arrival.dev, Ipv4Addr(src)))
         .unwrap_or_default()

@@ -662,7 +662,7 @@ fn smoke_e2e_routing_and_arp_resolution() -> TestResult {
             return TestResult::Fail("route_lookup(8.8.8.8) returned None — default route missing")
         }
     };
-    if route.nexthop.0 != GW {
+    if route.nexthop.v4() != Some(GW) {
         return TestResult::Fail("nexthop is not the configured gateway");
     }
 
@@ -3364,7 +3364,7 @@ fn smoke_arp_reply_leaves_the_ingress_device() -> TestResult {
     {
         return TestResult::Fail("DAD probe reply is not from B's MAC to the prober");
     }
-    if arp_cache::lookup(B, [0; 4]).is_some() {
+    if arp_cache::lookup(B, [0u8; 4]).is_some() {
         return TestResult::Fail("a DAD probe taught the ARP cache a 0.0.0.0 neighbour");
     }
     TestResult::Pass
@@ -4031,7 +4031,7 @@ fn default_via(iface: &str, gateway: [u8; 4], metric: u32) {
             addr: Ipv4Addr([0; 4]),
             prefix_len: 0,
         },
-        gateway: Some(Ipv4Addr(gateway)),
+        gateway: Some(gateway.into()),
         iface: alloc::string::String::from(iface),
         src_hint: None,
         metric,

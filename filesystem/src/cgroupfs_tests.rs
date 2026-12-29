@@ -34,7 +34,7 @@ use alloc::sync::Arc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-use crate::cgroupfs::{fork_inherit, task_exited, CgroupFs};
+use crate::cgroupfs::{fork_inherit, CgroupFs};
 use crate::{DirOps, FileType, FsError, FsInstance};
 
 #[cfg(feature = "cgroup-hugetlb")]
@@ -44,6 +44,34 @@ mod hugetlb;
 #[cfg(feature = "cgroup-io")]
 #[path = "cgroupfs_io_tests.rs"]
 mod io_throttle;
+
+#[path = "cgroupfs_task_tests.rs"]
+mod tasks;
+
+/// Wait until the watchers of a file are told of a change at once again
+/// (`cgroup_file_notify`).
+fn wait_for_notify_interval() {
+    let end = narf_time::monotonic_ns() + 11_000_000;
+    while narf_time::monotonic_ns() < end {
+        core::hint::spin_loop();
+    }
+}
+
+/// The number that `cgroup.stat` of `dir` has for `key`.
+fn stat_count(dir: &Arc<dyn DirOps>, key: &str) -> u64 {
+    let text = read_attr(dir, "cgroup.stat").unwrap_or_default();
+    let number = text.lines().find_map(|line| {
+        let (name, number) = line.split_once(' ')?;
+        (name == key).then(|| number.parse().ok())?
+    });
+    number.unwrap_or(u64::MAX / 2)
+}
+
+/// The process `pid` exits and is reaped.
+fn task_exited(pid: u64) {
+    crate::cgroupfs::task_exited(pid);
+    crate::cgroupfs::task_released(pid);
+}
 
 // Single-poll future driver — every cgroupfs future is Ready on first
 // poll (no external await points).
@@ -98,9 +126,22 @@ fn write_attr(dir: &Arc<dyn DirOps>, name: &str, data: &[u8]) -> Result<(), ()> 
     }
 }
 
-/// Move a pid into `dir`'s cgroup via a cgroup.procs write.
+/// Move a pid into `dir`'s cgroup via a cgroup.procs write. No task has the pids of
+/// these tests, so a new one is first put where every process starts.
 fn attach_pid(dir: &Arc<dyn DirOps>, pid: u64) -> Result<(), ()> {
+    if !crate::cgroupfs::names_a_process(pid) {
+        crate::cgroupfs::attach_to_root(pid);
+    }
     write_attr(dir, "cgroup.procs", pid.to_string().as_bytes())
+}
+
+/// Run `body` where a pid is a process's only if a cgroup knows it. Without the
+/// process table, every number would be one.
+fn without_other_processes<R>(body: impl FnOnce() -> R) -> R {
+    fn nobody(_pid: u64) -> Option<u64> {
+        None
+    }
+    narf_scheduler::cgroup::with_process_task_resolver_for_test(nobody, body)
 }
 
 /// Run `body` with the credential of an ordinary user, [`USER_ID`], who may write
@@ -263,10 +304,10 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_procs_roundtrip);
 fn smoke_cgroup_refuses_a_bound_kernel_task() -> TestResult {
     // A kernel-test boot has no resolver, and every number then counts as that
     // of a process.
-    narf_scheduler::cgroup::with_process_task_resolver_for_test(|_| None, bound_kernel_task)
+    without_other_processes(refuses_a_bound_kernel_task)
 }
 
-fn bound_kernel_task() -> TestResult {
+fn refuses_a_bound_kernel_task() -> TestResult {
     let root = root_dir();
     let name = "t_bound";
     let Some(Ok(child)) = poll_once(root.mkdir(name)) else {
@@ -306,6 +347,61 @@ fn bound_kernel_task() -> TestResult {
 kernel_test_in!(
     "filesystem/cgroupfs",
     smoke_cgroup_refuses_a_bound_kernel_task
+);
+
+/// `cgroup_procs_write_start`: a number that no process has is `ESRCH`, also in the
+/// first pid namespace, and leaves nobody in the cgroup; what no pid can be is
+/// `EINVAL`. The files that take 0 or 1 are `ERANGE` for another number.
+fn smoke_cgroup_write_of_a_pid_that_nobody_has() -> TestResult {
+    without_other_processes(write_of_a_pid_that_nobody_has)
+}
+
+fn write_of_a_pid_that_nobody_has() -> TestResult {
+    let root = root_dir();
+    let name = "t_nobody";
+    let Some(Ok(child)) = poll_once(root.mkdir(name)) else {
+        return TestResult::Fail("mkdir failed");
+    };
+    let write = |file: &str, text: &str| {
+        let file = child.lookup(file)?;
+        poll_once(file.write(0, text.as_bytes()))?.err()
+    };
+    let nobody = (2_000_000_000u64..2_000_001_000)
+        .find(|&pid| !crate::cgroupfs::names_a_process(pid))
+        .map(|pid| pid.to_string());
+    let result = (|| {
+        let nobody = nobody.ok_or("a thousand pids are all taken")?;
+        for file in ["cgroup.procs", "cgroup.threads"] {
+            if write(file, &nobody) != Some(FsError::NoSuchProcess) {
+                return Err("a pid that nobody has was not ESRCH");
+            }
+            for text in ["-1", " ", "one", "2147483648", "0x"] {
+                if write(file, text) != Some(FsError::InvalidData) {
+                    return Err("what is no pid was not EINVAL");
+                }
+            }
+        }
+        if read_attr(&child, "cgroup.events").is_none_or(|text| !text.contains("populated 0")) {
+            return Err("a pid that nobody has is in the cgroup");
+        }
+        for file in ["cgroup.freeze", "cgroup.kill", "cgroup.max.depth"] {
+            if write(file, "-1") != Some(FsError::OutOfRange)
+                || write(file, "x") != Some(FsError::InvalidData)
+            {
+                return Err("a number out of range was not ERANGE");
+            }
+        }
+        Ok(())
+    })();
+    let _ = poll_once(root.rmdir(name));
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(msg) => TestResult::Fail(msg),
+    }
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_write_of_a_pid_that_nobody_has
 );
 
 // ── 4. cgroup.events populated tracking ─────────────────────────────
@@ -392,6 +488,7 @@ fn smoke_cgroup_events_pollpri_edge() -> TestResult {
     }
 
     // populated 1 → 0 is a fresh edge on the same fd.
+    wait_for_notify_interval();
     task_exited(pid);
     if ev.poll_readiness() & POLL_PRI == 0 {
         return fail("POLLPRI not re-armed after empty transition", pid, name);
@@ -519,7 +616,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_proc_pid_format);
 // service's sd_notify(READY=1) datagram back to its unit. A path naming a
 // non-existent cgroup must be rejected so the caller falls back to inheritance.
 fn smoke_cgroup_attach_by_path_nested_roundtrip() -> TestResult {
-    use crate::cgroupfs::{attach_by_path, proc_pid_cgroup, task_exited};
+    use crate::cgroupfs::{attach_by_path, proc_pid_cgroup};
     let root = root_dir();
     let slice = match poll_once(root.mkdir("t_cia_slice")) {
         Some(Ok(d)) => d,
@@ -560,7 +657,7 @@ kernel_test_in!(
 // relativization on the TARGET's namespace made a namespaced service read back
 // as 0::/ to PID 1, so every ProtectControlGroups= Type=notify service timed out.
 fn smoke_cgroup_proc_pid_relative_to_reader_ns() -> TestResult {
-    use crate::cgroupfs::{attach_by_path, proc_pid_cgroup, task_exited, unshare_cgroup_ns};
+    use crate::cgroupfs::{attach_by_path, proc_pid_cgroup, unshare_cgroup_ns};
     let root = root_dir();
     let slice = match poll_once(root.mkdir("t_rns_slice")) {
         Some(Ok(d)) => d,
@@ -2043,6 +2140,7 @@ fn smoke_cgroup_memory_high_queues_reclaim() -> TestResult {
     // Arm a mock shrinker only to prove that the charge hook does not call it.
     if !narf_memory::reclaim::__register_shrinker_first_for_test(narf_memory::reclaim::Shrinker {
         name: "cgroup-high-test",
+        holds: narf_memory::reclaim::Holds::Other,
         count: high_reclaim_count,
         scan: high_reclaim_scan,
     }) {
@@ -2145,6 +2243,7 @@ fn smoke_cgroup_memory_max_queues_without_inline_oom() -> TestResult {
 
     if !narf_memory::reclaim::__register_shrinker_first_for_test(narf_memory::reclaim::Shrinker {
         name: "cgroup-max-test",
+        holds: narf_memory::reclaim::Holds::Other,
         count: max_reclaim_count,
         scan: max_reclaim_scan,
     }) {
@@ -3906,6 +4005,7 @@ fn smoke_cgroup_events_emits_inotify_modify() -> TestResult {
 
     // Populated → empty. This is the edge systemd waits on for a
     // Type=forking service, so it is the one that must not be lost.
+    wait_for_notify_interval();
     task_exited(PID);
     let after_exit = SAW_CHILD.load(Ordering::Acquire);
     let root_after_exit = SAW_ROOT.load(Ordering::Acquire);
@@ -3985,6 +4085,7 @@ fn smoke_cgroup_namespace_mount_root_and_events() -> TestResult {
         }
         attach_pid(&inner, PID).map_err(|()| "attaching a pid to t_evt_inner failed")?;
         let populated = SEEN.load(Ordering::Acquire);
+        wait_for_notify_interval();
         task_exited(PID);
         let emptied = SEEN.load(Ordering::Acquire);
         if (populated, emptied) != (1, 2) {
@@ -4812,12 +4913,35 @@ fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
                 stat_value(&stat, "anon")?,
                 stat_value(&stat, "file")?,
                 stat_value(&stat, "shmem")?,
-                stat_value(&stat, "active_file")?,
+                stat_value(&stat, "inactive_file")?,
             ])
         };
+        const LISTS: [&str; 4] = [
+            "inactive_anon",
+            "active_anon",
+            "inactive_file",
+            "active_file",
+        ];
+        let lists = |cg: &Arc<dyn DirOps>| {
+            let stat = read_attr(cg, "memory.stat").unwrap_or_default();
+            LISTS.map(|key| stat_value(&stat, key).unwrap_or(u64::MAX / 2))
+        };
+        let lists_base = [lists(&child), lists(parent)];
+        const EVENTS: [&str; 4] = [
+            "pgactivate",
+            "pgdeactivate",
+            "pgrefill",
+            "workingset_refault_file",
+        ];
+        let events = |cg: &Arc<dyn DirOps>| {
+            let stat = read_attr(cg, "memory.stat").unwrap_or_default();
+            EVENTS.map(|key| stat_value(&stat, key).unwrap_or(u64::MAX / 2))
+        };
+        narf_memory::workingset::init();
+        let events_base = [events(&child), events(parent)];
         let (Some(child_base), Some(parent_base)) = (snapshot(&child), snapshot(parent)) else {
             cleanup();
-            return TestResult::Fail("memory.stat lacks anon/file/shmem/active_file");
+            return TestResult::Fail("memory.stat lacks anon/file/shmem/inactive_file");
         };
         const ANON: usize = 4;
         const FILE: usize = 3;
@@ -4854,6 +4978,20 @@ fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
                 ]
             };
             let held = (snapshot(&child), snapshot(parent));
+            // A page that is used again is active, for each cgroup above as well.
+            for frame in [anon[0], cache[0]] {
+                for _ in 0..2 {
+                    narf_memory::active::mark_accessed(frame.start_address(), 1);
+                }
+            }
+            let used = [lists(&child), lists(parent)];
+            // So does what happens to a page: one becomes inactive in a pass for a cgroup,
+            // and one is read again after reclaim took it.
+            narf_memory::active::passes_over(1, anon[0].start_address(), 1);
+            let file = narf_memory::workingset::File::new(u64::from(u32::MAX), 3, 4);
+            file.evicted(0, cache[1].start_address(), 1);
+            file.refault(0, cache[1].start_address(), 1);
+            let happened = [events(&child), events(parent)];
             let numa = read_attr(&child, "memory.numa_stat").unwrap_or_default();
             let stat = read_attr(&child, "memory.stat").unwrap_or_default();
             for frame in anon.iter().chain(cache.iter()) {
@@ -4865,8 +5003,21 @@ fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
             if held.1 != Some(grew(parent_base)) {
                 return Err("parent memory.stat did not include the child's pages");
             }
+            let more = [ANON as u64 - 1, 1, FILE as u64 - 1, 1].map(|pages| pages * page);
+            for (base, used) in lists_base.iter().zip(&used) {
+                if (0..LISTS.len()).any(|list| used[list] != base[list] + more[list]) {
+                    return Err("memory.stat does not tell active pages from inactive ones");
+                }
+            }
+            for (base, now) in events_base.iter().zip(&happened) {
+                let more: [u64; 4] = core::array::from_fn(|event| now[event] - base[event]);
+                if more != [2, 1, 1, 1] {
+                    return Err("memory.stat does not count what happened to the pages");
+                }
+            }
             let nodes = narf_memory::hugetlb::memory_nodes().count_ones() as usize;
-            for key in ["anon", "file", "shmem"] {
+            let kinds = ["anon", "file", "shmem"].into_iter().chain(LISTS);
+            for key in kinds.chain(["pgrefill", "workingset_refault_file"]) {
                 match (numa_stat_value(&numa, key), stat_value(&stat, key)) {
                     (Some((total, listed)), Some(value)) if total == value && listed == nodes => {}
                     _ => return Err("memory.numa_stat does not sum to memory.stat per node"),
@@ -4881,11 +5032,12 @@ fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
             Ok(())
         });
         let after = (snapshot(&child), snapshot(parent));
+        let lists_after = [lists(&child), lists(parent)];
         cleanup();
         if let Err(message) = result {
             return TestResult::Fail(message);
         }
-        if after != (Some(child_base), Some(parent_base)) {
+        if after != (Some(child_base), Some(parent_base)) || lists_after != lists_base {
             return TestResult::Fail("freeing the pages did not return memory.stat to its base");
         }
         TestResult::Pass
@@ -4926,10 +5078,27 @@ fn smoke_memcg_events_are_hierarchical() -> TestResult {
             cleanup();
             return TestResult::Fail("configure events leaf failed");
         }
+        let watched = [
+            (&child, "memory.events"),
+            (&child, "memory.events.local"),
+            (parent, "memory.events"),
+            (parent, "memory.events.local"),
+            (&child, "memory.swap.events"),
+        ]
+        .map(|(cg, file)| cg.lookup(file));
+        let told = || {
+            watched.each_ref().map(|file| {
+                let file = file.as_ref();
+                file.is_some_and(|file| file.poll_readiness() & crate::POLL_PRI != 0)
+            })
+        };
+        let told_before = told();
         let node = narf_memory::frame::local_node();
         let _ = narf_memory::reclaim::take_reclaim_request(node);
         let admitted = memory::charge_hook_for_test(pid, 8192);
         let _ = narf_memory::reclaim::take_reclaim_request(node);
+        crate::cgroupfs::__test_tell_of_memory_events();
+        let told_after = told();
         let max_of = |cg: &Arc<dyn DirOps>, file: &str| {
             read_attr(cg, file).and_then(|block| stat_value(&block, "max"))
         };
@@ -4946,6 +5115,11 @@ fn smoke_memcg_events_are_hierarchical() -> TestResult {
         }
         if counts != (Some(1), Some(1), Some(1), Some(0)) {
             return TestResult::Fail("memory.events is not hierarchical or .local is not local");
+        }
+        if told_before != [false; 5] || told_after != [true, true, true, false, false] {
+            return TestResult::Fail(
+                "other watchers than those of the files that changed are told",
+            );
         }
         if swap_events != "high 0\nmax 0\nfail 0\n" {
             return TestResult::Fail("memory.swap.events has the wrong shape");
@@ -5086,9 +5260,11 @@ fn smoke_memcg_swap_out_and_in() -> TestResult {
             read_current(cg) == memory * 4096
                 && read_attr(cg, "memory.swap.current") == Some((swap * 4096).to_string() + "\n")
         };
-        set_test_pid(pid);
+        // Its page tables are no part of this.
+        set_test_pid(0);
         // SAFETY: kernel tests run with paging and the frame allocator live.
         let space = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no address space")?;
+        set_test_pid(pid);
         let mut frames = Vec::new();
         for page in 0..PAGES {
             let phys = narf_memory::frame::alloc_user_frame()
@@ -5106,14 +5282,14 @@ fn smoke_memcg_swap_out_and_in() -> TestResult {
                 phys: frames.into(),
             })
             .map_err(|_| "fixture mapping")?;
+        // As kswapd does it, by no task in particular.
+        set_test_pid(0);
         // SAFETY: the inactive root is live and owns the region just mapped.
         unsafe { space.materialize() }.map_err(|_| "materialize")?;
         if !shows(4, 0) {
             return Err("the resident pages are not charged");
         }
 
-        // By no task in particular, as kswapd does it.
-        set_test_pid(0);
         // SAFETY: the fixture's live root and private resident run.
         let out = unsafe { space.swap_out_private_batch(VirtAddr::new(BASE), PAGES) };
         if out != Ok(2) || !shows(2, 2) {
@@ -5221,6 +5397,273 @@ fn smoke_memcg_swap_out_and_in() -> TestResult {
 #[cfg(all(feature = "cgroup-memory", target_arch = "x86_64"))]
 kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_swap_out_and_in);
 
+/// `memory.stat` counts the page faults of a process in its cgroup and in those above, and
+/// what a program gives up with `MADV_FREE` in that which is charged for the page, once
+/// when it does and once when reclaim takes it.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_counts_faults_and_lazyfree() -> TestResult {
+    const PID: u64 = 4_200_000_194;
+    const KEYS: [&str; 4] = ["pgfault", "pgmajfault", "pglazyfree", "pglazyfreed"];
+
+    let counts = |cg: &Arc<dyn DirOps>| {
+        let stat = read_attr(cg, "memory.stat").unwrap_or_default();
+        KEYS.map(|key| stat_value(&stat, key).unwrap_or(u64::MAX / 2))
+    };
+    // Only x86_64 has pages that are given up.
+    #[cfg(target_arch = "x86_64")]
+    let give_up = || -> Result<[u64; 2], &'static str> {
+        use narf_memory::{AddressSpace, Region, RegionPerms, VirtAddr};
+        const BASE: u64 = 0x0000_0080_3700_0000;
+
+        // SAFETY: kernel tests run with paging and the frame allocator live.
+        let space = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no address space")?;
+        let mut frames = alloc::vec::Vec::new();
+        for _ in 0..3 {
+            let frame = narf_memory::frame::alloc_user_frame().map_err(|_| "no frame")?;
+            frames.push(frame.start_address());
+        }
+        let region = Region {
+            base: VirtAddr::new(BASE),
+            len: 3 * 4096,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: frames.into(),
+        };
+        space.map_region(region).map_err(|_| "fixture mapping")?;
+        // SAFETY: the inactive root is live and owns the region just mapped.
+        unsafe { space.materialize() }.map_err(|_| "materialize")?;
+        // Reclaim is no task's.
+        set_test_pid(0);
+        // The second time the first two have been given up already.
+        for pages in [2, 3] {
+            let given_up = space.madvise_free(VirtAddr::new(BASE), pages * 4096);
+            given_up.map_err(|_| "MADV_FREE failed")?;
+        }
+        let taken = space.discard_lazyfree_pages(16) as u64;
+        Ok([3, taken])
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let give_up = || -> Result<[u64; 2], &'static str> { Ok([0, 0]) };
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    with_root_controller("memory", "t_memcg_faults", |parent| {
+        if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
+            return TestResult::Fail("enabling memory below the test cgroup failed");
+        }
+        let Some(Ok(child)) = poll_once(parent.mkdir("c")) else {
+            return TestResult::Fail("mkdir failed");
+        };
+        let cleanup = || {
+            task_exited(PID);
+            let _ = poll_once(parent.rmdir("c"));
+            let _ = write_attr(parent, "cgroup.subtree_control", b"-memory");
+        };
+        if attach_pid(&child, PID).is_err() {
+            cleanup();
+            return TestResult::Fail("attach pid failed");
+        }
+        let before = [counts(&child), counts(parent)];
+        let given_up = with_test_pid_provider(|| {
+            set_test_pid(PID);
+            narf_memory::memcg::count_faults(false, 3);
+            narf_memory::memcg::count_faults(true, 2);
+            give_up()
+        });
+        let after = [counts(&child), counts(parent)];
+        cleanup();
+        let [given_up, taken] = match given_up {
+            Ok(pages) => pages,
+            Err(message) => return TestResult::Fail(message),
+        };
+        if given_up != taken {
+            return TestResult::Fail("reclaim left pages that were given up");
+        }
+        for (before, after) in before.iter().zip(&after) {
+            let more: [u64; 4] = core::array::from_fn(|key| after[key].wrapping_sub(before[key]));
+            if more[..2] != [5, 2] {
+                return TestResult::Fail("memory.stat does not count the faults of a process");
+            }
+            if more[2..] != [given_up, taken] {
+                return TestResult::Fail("memory.stat does not count pages that were given up");
+            }
+        }
+        TestResult::Pass
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_counts_faults_and_lazyfree
+);
+
+/// `memory.stat` and `memory.numa_stat` count the pages of files that a program has mapped,
+/// that are dirty and that are being written, in the cgroup that is charged for them and
+/// in those above, until they are not any more.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_counts_the_use_of_file_pages() -> TestResult {
+    use narf_memory::vmstat::{count_file_page_use, FilePageUse};
+
+    use crate::page_cache::{release_mapped_folio, CacheFolio, FileMapping, PageCache, PageKey};
+    use crate::writeback::BackingDevInfo;
+
+    const PID: u64 = 4_200_000_195;
+    const KEYS: [&str; 3] = ["file_mapped", "file_dirty", "file_writeback"];
+
+    let counts = |cg: &Arc<dyn DirOps>| {
+        let [stat, numa] =
+            ["memory.stat", "memory.numa_stat"].map(|file| read_attr(cg, file).unwrap_or_default());
+        KEYS.map(
+            |key| match (stat_value(&stat, key), numa_stat_value(&numa, key)) {
+                (Some(all), Some((by_node, _))) if all == by_node => all / 4096,
+                _ => u64::MAX,
+            },
+        )
+    };
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    with_root_controller("memory", "t_memcg_files", |parent| {
+        if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
+            return TestResult::Fail("enabling memory below the test cgroup failed");
+        }
+        let Some(Ok(child)) = poll_once(parent.mkdir("c")) else {
+            return TestResult::Fail("mkdir failed");
+        };
+        let bdi = BackingDevInfo::register("memcg-file-use");
+        let cache = Arc::new(PageCache::with_capacity(0));
+        cache.attach_bdi(&bdi);
+        let told = |expected: [u64; 3], otherwise: &'static str| {
+            let same = counts(&child) == expected && counts(parent) == expected;
+            same.then_some(()).ok_or(otherwise)
+        };
+        let run = || -> Result<(), &'static str> {
+            set_test_pid(PID);
+            let folio = CacheFolio::alloc_zeroed().ok_or("no page for the cache")?;
+            let frame = narf_memory::frame::alloc_user_frame();
+            set_test_pid(0);
+            let frame = frame.map_err(|_| "no page for a mapping")?;
+            // One that a filesystem's own cache has.
+            let key = PageKey {
+                fs_id: 3,
+                inode: 9,
+                page_off: 0,
+            };
+            cache.__insert_folio_for_test(key, folio);
+            let mapping = FileMapping::new(cache.clone(), key.fs_id, key.inode);
+            let folio = mapping.lookup(0).ok_or("the page is not in its cache")?;
+            let mapped = folio.mmap_frame();
+            cache.mark_dirty(key);
+            let cached = told([1, 1, 0], "memory.stat does not count a page of a cache");
+            // One that only mappings brought in.
+            let phys = frame.start_address();
+            let none = FilePageUse::default();
+            let stored_to = FilePageUse {
+                mapped: true,
+                dirty: true,
+                writeback: false,
+            };
+            let written = FilePageUse {
+                writeback: true,
+                ..none
+            };
+            count_file_page_use(phys, none, stored_to);
+            let both = told([2, 2, 0], "memory.stat does not count a page of a mapping");
+            count_file_page_use(phys, stored_to, written);
+            let writing = told([1, 1, 1], "memory.stat does not count a page being written");
+            count_file_page_use(phys, written, none);
+            drop(cache.take_dirty(key.fs_id, key.inode, 0, 1));
+            release_mapped_folio(mapped);
+            let after = told(
+                [0; 3],
+                "memory.stat counts pages that are clean and unmapped",
+            );
+            narf_memory::frame::free_frame(frame);
+            cached.and(both).and(writing).and(after)
+        };
+        let result = match attach_pid(&child, PID) {
+            Ok(_) => with_test_pid_provider(run),
+            Err(_) => Err("attach pid failed"),
+        };
+        bdi.unregister();
+        task_exited(PID);
+        let _ = poll_once(parent.rmdir("c"));
+        let _ = write_attr(parent, "cgroup.subtree_control", b"-memory");
+        result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_counts_the_use_of_file_pages
+);
+
+/// The pages that a program has locked are the unevictable ones of the cgroup that they
+/// are charged to, and of those above it, each once. They are on neither other list.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_tells_locked_pages() -> TestResult {
+    use narf_memory::{frame, AddressSpace, Region, RegionPerms, VirtAddr, PAGE_SIZE};
+
+    use crate::cgroupfs::memory::split_lists;
+    use crate::node_stat::count_locked_in_memcg;
+
+    const PID: u64 = 4_200_000_196;
+    const BASE: u64 = 0x0000_0080_01b0_0000;
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    with_root_controller("memory", "t_memcg_locked", |cg| {
+        if attach_pid(cg, PID).is_err() {
+            return TestResult::Fail("attach pid failed");
+        }
+        let run = || -> Result<(), &'static str> {
+            // SAFETY: paging and the frame allocator are live in the kernel suite.
+            let space = unsafe { AddressSpace::new_for_user() }.map_err(|_| "new_for_user")?;
+            set_test_pid(PID);
+            let pages = [frame::alloc_user_frame(), frame::alloc_user_frame()];
+            set_test_pid(0);
+            let [Ok(first), Ok(second)] = pages else {
+                pages.into_iter().flatten().for_each(frame::free_frame);
+                return Err("no memory");
+            };
+            let id = frame::cow::frame_memcg(first.start_address());
+            let region = Region {
+                base: VirtAddr::new(BASE),
+                len: 2 * PAGE_SIZE,
+                perms: RegionPerms::READ | RegionPerms::WRITE,
+                phys: alloc::vec![first.start_address(), second.start_address()].into(),
+            };
+            // They go with the address space.
+            space.map_region(region).map_err(|_| "map")?;
+            let spaces = [Arc::new(space)];
+            let sum = |of: u32| {
+                let nodes = count_locked_in_memcg(&spaces, of);
+                nodes.iter().fold([0; 2], |sum: [u64; 2], node| {
+                    [sum[0] + node[0], sum[1] + node[1]]
+                })
+            };
+            let before = sum(id);
+            spaces[0]
+                .mlock_range_onfault(VirtAddr::new(BASE), PAGE_SIZE)
+                .map_err(|_| "mlock")?;
+            if id == 0 || before != [0; 2] {
+                return Err("pages count as locked that are not");
+            }
+            if sum(id) != [PAGE_SIZE, 0] {
+                return Err("a cgroup is not told its locked pages");
+            }
+            if sum(u32::MAX) != [0; 2] {
+                return Err("a cgroup is told the locked pages of another");
+            }
+            // Of ten bytes seven were active, and four are locked.
+            if split_lists(10, 7, 4) != [0, 6, 4] || split_lists(2, 0, 4) != [0, 0, 2] {
+                return Err("locked pages are on another list too");
+            }
+            Ok(())
+        };
+        let result = with_test_pid_provider(run);
+        task_exited(PID);
+        result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_tells_locked_pages);
+
 /// Anonymous memory for the reclaim tests: user frames that a pass of reclaim
 /// for a cgroup may take, first in first out.
 #[cfg(feature = "cgroup-memory")]
@@ -5234,10 +5677,13 @@ struct FrameReclaimer;
 impl narf_memory::reclaim::AnonReclaimer for FrameReclaimer {
     fn reclaim_anon(&self, ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
         let mut freed = 0;
+        let mut tally = narf_memory::vmstat::ReclaimTally::new(ctx, false);
         while ctx.memcg != 0 && freed < ctx.target_pages {
             let Some(frame) = MEMCG_TEST_FRAMES.lock().pop() else {
                 break;
             };
+            tally.scanned(frame.start_address(), 1);
+            tally.stolen(frame.start_address(), 1);
             narf_memory::frame::free_frame(frame);
             freed += 1;
         }
@@ -5349,6 +5795,131 @@ kernel_test_in!(
     "filesystem/cgroupfs/memcg",
     smoke_memcg_reclaim_at_the_limit
 );
+
+/// A task whose page the limit of its cgroup refused takes some back there itself. The
+/// `memory.stat` of the cgroup and of the one above it says who took how many: the task,
+/// kswapd for a request that is left to it, or `memory.reclaim`.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_counts_who_reclaims() -> TestResult {
+    use narf_memory::direct_reclaim::{direct_reclaim, Caller};
+    use narf_memory::FrameAllocError;
+
+    static RECLAIMER: FrameReclaimer = FrameReclaimer;
+    const LIMIT_PAGES: usize = 16;
+
+    fn fill(pages: usize) -> Result<(), &'static str> {
+        for _ in 0..pages {
+            let frame = narf_memory::frame::alloc_user_frame().map_err(|_| "a page was refused")?;
+            MEMCG_TEST_FRAMES.lock().push(frame);
+        }
+        Ok(())
+    }
+
+    /// What kswapd, tasks and `memory.reclaim` took, and all together.
+    fn stolen(cg: &Arc<dyn DirOps>) -> Option<[u64; 4]> {
+        let stat = read_attr(cg, "memory.stat")?;
+        let taken = [
+            stat_value(&stat, "pgsteal_kswapd")?,
+            stat_value(&stat, "pgsteal_direct")?,
+            stat_value(&stat, "pgsteal_proactive")?,
+            stat_value(&stat, "pgsteal")?,
+        ];
+        // Each was looked at once.
+        let looked_at = [
+            stat_value(&stat, "pgscan_kswapd")?,
+            stat_value(&stat, "pgscan_direct")?,
+            stat_value(&stat, "pgscan_proactive")?,
+            stat_value(&stat, "pgscan")?,
+        ];
+        (taken == looked_at).then_some(taken)
+    }
+
+    fn run(
+        parent: &Arc<dyn DirOps>,
+        child: &Arc<dyn DirOps>,
+        pid: u64,
+    ) -> Result<(), &'static str> {
+        const PAGES: u64 = LIMIT_PAGES as u64;
+        set_test_pid(pid);
+        write_attr(child, "memory.max", b"64K").map_err(|()| "set memory.max failed")?;
+        fill(LIMIT_PAGES)?;
+        let Err(FrameAllocError::ReservePressure(ticket)) = narf_memory::frame::alloc_user_frame()
+        else {
+            return Err("a page over memory.max was not refused with a ticket");
+        };
+        let task = Caller {
+            may_swap: true,
+            kernel_thread: false,
+        };
+        // It asks for more than there is, so that all goes.
+        if !ticket.memcg || direct_reclaim(ticket, task) != LIMIT_PAGES || read_current(child) != 0
+        {
+            return Err("a task did not take pages back in its cgroup itself");
+        }
+        fill(1)?;
+        if stolen(child) != Some([0, PAGES, 0, PAGES]) {
+            return Err("memory.stat does not show what a task took back itself");
+        }
+        if direct_reclaim(ticket, task) != 0 {
+            return Err("a task reclaimed in a cgroup that has room");
+        }
+        // The request of the refused page is done with.
+        narf_memory::memcg::__run_requests_for_test();
+        fill(LIMIT_PAGES - 1)?;
+        if narf_memory::frame::alloc_user_frame().is_ok() {
+            return Err("a page over memory.max was admitted");
+        }
+        narf_memory::memcg::__run_requests_for_test();
+        let [by_kswapd, direct, _, _] = stolen(child).ok_or("memory.stat lacks a counter")?;
+        if by_kswapd == 0 || direct != PAGES {
+            return Err("memory.stat does not show what kswapd took back");
+        }
+        let left = read_current(child) / 4096;
+        write_attr(child, "memory.max", b"max").map_err(|()| "lift memory.max failed")?;
+        fill(4)?;
+        write_attr(child, "memory.reclaim", b"16K").map_err(|()| "memory.reclaim failed")?;
+        if read_current(child) / 4096 != left {
+            return Err("memory.reclaim did not take four pages");
+        }
+        let all = Some([by_kswapd, PAGES, 4, by_kswapd + PAGES + 4]);
+        if stolen(child) != all || stolen(parent) != all {
+            return Err("memory.stat does not show what memory.reclaim took back");
+        }
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    narf_memory::memcg::__run_requests_for_test();
+    narf_memory::reclaim::register_anon_reclaimer(&RECLAIMER);
+    let result = with_root_controller("memory", "t_memcg_who", |parent| {
+        if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
+            return TestResult::Fail("enable memory on the parent failed");
+        }
+        let pid: u64 = 4_200_000_139;
+        let outcome = match poll_once(parent.mkdir("leaf")) {
+            Some(Ok(child)) if attach_pid(&child, pid).is_ok() => {
+                with_test_pid_provider(|| run(parent, &child, pid))
+            }
+            _ => Err("could not set the cgroup up"),
+        };
+        let left = core::mem::take(&mut *MEMCG_TEST_FRAMES.lock());
+        for frame in left {
+            narf_memory::frame::free_frame(frame);
+        }
+        task_exited(pid);
+        narf_memory::memcg::__run_requests_for_test();
+        let _ = poll_once(parent.rmdir("leaf"));
+        let _ = write_attr(parent, "cgroup.subtree_control", b"-memory");
+        match outcome {
+            Ok(()) => TestResult::Pass,
+            Err(message) => TestResult::Fail(message),
+        }
+    });
+    narf_memory::reclaim::__reset_anon_reclaimer_for_test();
+    result
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_counts_who_reclaims);
 
 /// How many processes [`PickingOomKiller`] took.
 #[cfg(feature = "cgroup-memory")]
@@ -5579,6 +6150,564 @@ fn smoke_memcg_removed_cgroup_keeps_its_charges() -> TestResult {
 kernel_test_in!(
     "filesystem/cgroupfs/memcg",
     smoke_memcg_removed_cgroup_keeps_its_charges
+);
+
+/// The number after `key` in `memory.stat` of `cg`.
+#[cfg(feature = "cgroup-memory")]
+fn memory_stat(cg: &Arc<dyn DirOps>, key: &str) -> Option<u64> {
+    stat_value(&read_attr(cg, "memory.stat")?, key)
+}
+
+/// The page tables of a program are charged to the cgroup of the task that causes them,
+/// past its `memory.max` as well, and go back to it whoever frees them.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_page_tables() -> TestResult {
+    use narf_memory::kmem::make_up_for_tables;
+    use narf_memory::{AddressSpace, Region, RegionPerms, VirtAddr, PAGE_SIZE};
+
+    const PID: u64 = 4_200_000_140;
+    const BASE: u64 = 0x0000_0080_3800_0000;
+
+    fn run(cg: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+        let tables = || memory_stat(cg, "pagetables").ok_or("memory.stat has no pagetables");
+        set_test_pid(PID);
+        // SAFETY: kernel tests run with paging and the frame allocator live.
+        let space = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no address space")?;
+        let first = tables()?;
+        if first == 0 || memory_stat(cg, "kernel") != Some(first) {
+            return Err("the first page table of a program is not charged");
+        }
+        // The write takes back what the CPU keeps.
+        write_attr(cg, "memory.max", first.to_string().as_bytes())
+            .map_err(|()| "set memory.max failed")?;
+        if read_current(cg) != first {
+            return Err("more than the page tables is charged");
+        }
+
+        // The page itself is no part of this.
+        set_test_pid(0);
+        let frame = narf_memory::frame::alloc_user_frame().map_err(|_| "no frame")?;
+        let region = Region {
+            base: VirtAddr::new(BASE),
+            len: PAGE_SIZE,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![frame.start_address()].into(),
+        };
+        set_test_pid(PID);
+        space.map_region(region).map_err(|_| "fixture mapping")?;
+        // SAFETY: the inactive root is live and owns the region just mapped.
+        let mapped = unsafe { space.materialize() };
+        // Nothing can be reclaimed, and a test cannot wait.
+        let room = make_up_for_tables();
+        let held = tables()?;
+        write_attr(cg, "memory.max", b"max").map_err(|()| "lift memory.max failed")?;
+        narf_memory::memcg::__run_requests_for_test();
+        if mapped.is_err() || held <= first || held != read_current(cg) {
+            return Err("a page table is not charged past memory.max");
+        }
+        if room {
+            return Err("the task does not make up for page tables past memory.max");
+        }
+        if !make_up_for_tables() {
+            return Err("the task has to make up for its page tables twice");
+        }
+        let numa = read_attr(cg, "memory.numa_stat").unwrap_or_default();
+        if numa_stat_value(&numa, "pagetables").map(|(total, _)| total) != Some(held) {
+            return Err("memory.numa_stat does not have the page tables");
+        }
+
+        set_test_pid(0);
+        drop(space);
+        if tables()? != 0 || read_current(cg) != 0 {
+            return Err("page tables that are gone are still charged");
+        }
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    with_root_controller("memory", "t_memcg_tables", |cg| {
+        if attach_pid(cg, PID).is_err() {
+            return TestResult::Fail("attach pid failed");
+        }
+        let outcome = with_test_pid_provider(|| run(cg));
+        task_exited(PID);
+        outcome.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_page_tables);
+
+/// The kernel stack of a new task and other pages of the kernel are charged to the cgroup
+/// of the task that has them made. At its `memory.max` they are refused, but not to who may
+/// not wait. They go back to it when it is gone, too.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_kernel_pages() -> TestResult {
+    use narf_memory::kmem::{charge_frame, KernelItem, BATCH};
+    use narf_memory::{KernelCharge, PAGE_SIZE};
+    use narf_scheduler::stackful::UserStack;
+
+    const PID: u64 = 4_200_000_141;
+
+    fn run(parent: &Arc<dyn DirOps>, leaf: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+        let shows = |key: &str, bytes: u64| memory_stat(leaf, key) == Some(bytes);
+        set_test_pid(PID);
+        let stack = UserStack::new().ok_or("no stack")?;
+        let size = memory_stat(leaf, "kernel_stack").unwrap_or(0);
+        // The object of the task goes with it.
+        let task = memory_stat(leaf, "slab_unreclaimable").unwrap_or(0);
+        let held = size + task.next_multiple_of(PAGE_SIZE);
+        if size == 0
+            || task == 0
+            || !shows("kernel", held)
+            || memory_stat(parent, "kernel_stack") != Some(size)
+        {
+            return Err("a kernel stack is not charged to who has it made");
+        }
+        // The CPU keeps the rest of what it charged.
+        if read_current(leaf) != held.max(u64::from(BATCH) * PAGE_SIZE) {
+            return Err("a CPU does not charge for more than one time");
+        }
+        write_attr(leaf, "memory.max", held.to_string().as_bytes())
+            .map_err(|()| "set memory.max failed")?;
+        if read_current(leaf) != held {
+            return Err("what a CPU keeps is not taken back at the limit");
+        }
+
+        let refused = UserStack::new().is_none();
+        let lock = narf_lib::sync::IrqSafeSpinLock::new(());
+        let guard = lock.lock();
+        let forced = KernelCharge::waiting(KernelItem::Vmalloc, PAGE_SIZE);
+        drop(guard);
+        let over = read_current(leaf);
+        let vmalloc = shows("vmalloc", PAGE_SIZE);
+        write_attr(leaf, "memory.max", b"max").map_err(|()| "lift memory.max failed")?;
+        narf_memory::memcg::__run_requests_for_test();
+        if !refused {
+            return Err("a kernel stack past memory.max was not refused");
+        }
+        if forced.is_none() || over != held + PAGE_SIZE || !vmalloc {
+            return Err("a charge that cannot wait was refused at memory.max");
+        }
+        drop(forced);
+        set_test_pid(0);
+        drop(stack);
+        if !shows("kernel_stack", 0) || !shows("vmalloc", 0) || read_current(leaf) != 0 {
+            return Err("a kernel stack that is gone is still charged");
+        }
+
+        // A page that has no row of its own, and is freed after the cgroup is gone.
+        set_test_pid(PID);
+        let frame = narf_memory::frame::alloc_frame().map_err(|_| "no frame")?;
+        let charged = charge_frame(frame, KernelItem::Other);
+        set_test_pid(0);
+        let held = shows("kernel", PAGE_SIZE) && shows("slab", 0);
+        task_exited(PID);
+        let removed = poll_once(parent.rmdir("leaf"));
+        let left = read_current(parent);
+        narf_memory::frame::free_frame(frame);
+        if !charged || !held {
+            return Err("a page of the kernel is not charged");
+        }
+        if removed != Some(Ok(())) || left != PAGE_SIZE || read_current(parent) != 0 {
+            return Err("a page of a removed cgroup did not go back to those above");
+        }
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    with_root_controller("memory", "t_memcg_pages", |parent| {
+        if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
+            return TestResult::Fail("enabling memory below the test cgroup failed");
+        }
+        let outcome = match poll_once(parent.mkdir("leaf")) {
+            Some(Ok(leaf)) if attach_pid(&leaf, PID).is_ok() => {
+                with_test_pid_provider(|| run(parent, &leaf))
+            }
+            _ => Err("could not set the cgroup up"),
+        };
+        task_exited(PID);
+        let _ = poll_once(parent.rmdir("leaf"));
+        let _ = write_attr(parent, "cgroup.subtree_control", b"-memory");
+        outcome.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_kernel_pages);
+
+/// The pages that a vCPU runs with are charged to the cgroup of the task that makes it, the
+/// page tables of its guest in the row `sec_pagetables`, although they are allocated with
+/// locks held.
+#[cfg(all(target_arch = "x86_64", not(test), feature = "cgroup-memory"))]
+fn smoke_memcg_guest_page_tables() -> TestResult {
+    use narf_memory::kmem::{__drain_for_test, charge_first};
+    use narf_memory::PAGE_SIZE;
+    use narf_virt::backend::{BridgePageSource, BRIDGE_SLAT_PAGES};
+
+    const PID: u64 = 4_200_000_148;
+    const TABLES: u64 = BRIDGE_SLAT_PAGES as u64 * PAGE_SIZE;
+
+    fn run(leaf: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+        let shows = |key: &str, bytes: u64| memory_stat(leaf, key) == Some(bytes);
+        let mut source = crate::devfs_kvm::KernelPageSource;
+        // A new cgroup and process, with nothing in the stock of this CPU.
+        __drain_for_test();
+        set_test_pid(PID);
+        write_attr(leaf, "memory.max", TABLES.to_string().as_bytes())
+            .map_err(|()| "set memory.max failed")?;
+        let refused = !charge_first(TABLES + PAGE_SIZE);
+        let room = charge_first(TABLES);
+        write_attr(leaf, "memory.max", b"max").map_err(|()| "lift memory.max failed")?;
+        narf_memory::memcg::__run_requests_for_test();
+        if !refused || !room {
+            return Err("room for a vCPU is not a matter of memory.max");
+        }
+
+        let lock = narf_lib::sync::IrqSafeSpinLock::new(());
+        let guard = lock.lock();
+        let tables = source.alloc_pages(BRIDGE_SLAT_PAGES);
+        let block = source.alloc_pages(1);
+        drop(guard);
+        set_test_pid(0);
+        let charged = shows("sec_pagetables", TABLES) && shows("kernel", TABLES + PAGE_SIZE);
+        let both = tables.is_some() && block.is_some();
+        for pages in tables.into_iter().chain(block) {
+            source.free_pages(pages);
+        }
+        __drain_for_test();
+        if !both || !charged {
+            return Err("the pages of a vCPU are not charged to who has it made");
+        }
+        if !shows("sec_pagetables", 0) || !shows("kernel", 0) || read_current(leaf) != 0 {
+            return Err("the pages of a vCPU that is gone are still charged");
+        }
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    with_root_controller("memory", "t_memcg_guest", |cg| {
+        if attach_pid(cg, PID).is_err() {
+            return TestResult::Fail("could not attach the test process");
+        }
+        let outcome = with_test_pid_provider(|| run(cg));
+        task_exited(PID);
+        outcome.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    })
+}
+#[cfg(all(target_arch = "x86_64", not(test), feature = "cgroup-memory"))]
+kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_guest_page_tables);
+
+/// `memory.stat` tells what an owner charges for by what it is.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_kernel_charge_has_a_row() -> TestResult {
+    use narf_memory::kmem::KernelItem;
+    use narf_memory::KernelCharge;
+
+    const PID: u64 = 4_200_000_142;
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    with_root_controller("memory", "t_memcg_rows", |cg| {
+        if attach_pid(cg, PID).is_err() {
+            return TestResult::Fail("attach pid failed");
+        }
+        let rows = || {
+            ["percpu", "vmalloc", "slab_unreclaimable", "slab", "kernel"]
+                .map(|key| memory_stat(cg, key).unwrap_or(u64::MAX))
+        };
+        let charges = with_test_pid_provider(|| {
+            set_test_pid(PID);
+            [
+                KernelCharge::of(KernelItem::Percpu, 100),
+                KernelCharge::of(KernelItem::Vmalloc, 8192),
+                KernelCharge::current(24),
+            ]
+        });
+        let held = rows();
+        // By no task of the cgroup.
+        drop(charges);
+        let after = rows();
+        task_exited(PID);
+        // `kernel` has whole pages.
+        if held != [100, 8192, 24, 24, 3 * 4096] {
+            return TestResult::Fail("memory.stat does not tell the memory of the kernel apart");
+        }
+        if after != [0; 5] {
+            return TestResult::Fail("memory given back is still in memory.stat");
+        }
+        TestResult::Pass
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_kernel_charge_has_a_row
+);
+
+/// Objects of the kernel are charged by bytes, from what a CPU has charged for its cgroup by
+/// pages: `memory.stat` has every byte, `memory.current` whole pages. A CPU that serves more
+/// cgroups than it has room for gives back what it kept for the first, and one that finds
+/// its task in another cgroup charges that one.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_objects_are_charged_by_bytes() -> TestResult {
+    use alloc::vec::Vec;
+
+    use narf_memory::kmem::{charge_first, KernelItem, BATCH};
+    use narf_memory::{KernelCharge, PAGE_SIZE};
+
+    const PID: u64 = 4_200_000_143;
+    // A CPU keeps something for four.
+    const NAMES: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
+
+    fn object(item: KernelItem, bytes: u64) -> Result<KernelCharge, &'static str> {
+        KernelCharge::waiting(item, bytes).ok_or("an object below memory.max was refused")
+    }
+
+    fn run(cgs: &[Arc<dyn DirOps>]) -> Result<(), &'static str> {
+        const BATCH_BYTES: u64 = BATCH as u64 * PAGE_SIZE;
+        let first = &cgs[0];
+        let rows = |cg: &Arc<dyn DirOps>| {
+            ["slab_reclaimable", "slab_unreclaimable", "slab", "kernel"]
+                .map(|key| memory_stat(cg, key).unwrap_or(u64::MAX))
+        };
+        set_test_pid(PID);
+        let inode = object(KernelItem::SlabReclaimable, 600)?;
+        let files: Vec<KernelCharge> = (0..10)
+            .map(|_| object(KernelItem::SlabUnreclaimable, 200))
+            .collect::<Result<_, _>>()?;
+        if read_current(first) != BATCH_BYTES {
+            return Err("a CPU charges for an object by itself");
+        }
+        if rows(first) != [600, 2000, 2600, PAGE_SIZE] {
+            return Err("memory.stat does not have the bytes of the objects");
+        }
+        let numa = read_attr(first, "memory.numa_stat").unwrap_or_default();
+        if numa_stat_value(&numa, "slab_unreclaimable").map(|(total, _)| total) != Some(2000) {
+            return Err("memory.numa_stat does not have the bytes of the objects");
+        }
+        drop(files);
+        if read_current(first) != BATCH_BYTES || rows(first) != [600, 0, 600, PAGE_SIZE] {
+            return Err("objects that are gone are still in memory.stat");
+        }
+
+        // One object in each of the others. The task takes its charges along to none.
+        let mut held = Vec::new();
+        for cg in &cgs[1..] {
+            attach_pid(cg, PID).map_err(|()| "moving the task failed")?;
+            held.push(object(KernelItem::SlabUnreclaimable, 100)?);
+            if rows(cg)[2] != 100 || rows(first)[2] != 600 {
+                return Err("an object is charged to the cgroup its task was in before");
+            }
+        }
+        if read_current(first) != PAGE_SIZE {
+            return Err("a CPU keeps something for any number of cgroups");
+        }
+
+        // The rest of the page is there for other objects of the cgroup, below its limit.
+        attach_pid(first, PID).map_err(|()| "moving the task back failed")?;
+        write_attr(first, "memory.max", b"8192").map_err(|()| "set memory.max failed")?;
+        let second = object(KernelItem::SlabUnreclaimable, PAGE_SIZE)?;
+        let refused = KernelCharge::current(PAGE_SIZE).is_none();
+        let first_too = !charge_first(2 * PAGE_SIZE);
+        let forced = KernelCharge::current_anyway(PAGE_SIZE);
+        let over = read_current(first);
+        write_attr(first, "memory.max", b"max").map_err(|()| "lift memory.max failed")?;
+        narf_memory::memcg::__run_requests_for_test();
+        if !refused || !first_too {
+            return Err("an object past memory.max was not refused");
+        }
+        if over != 3 * PAGE_SIZE {
+            return Err("an object that has to be was not charged past memory.max");
+        }
+        if !charge_first(2 * PAGE_SIZE) || rows(first)[2] != 600 + 2 * PAGE_SIZE {
+            return Err("bytes are not made ready for an object");
+        }
+
+        // By no task of the cgroup.
+        set_test_pid(0);
+        drop((inode, second, forced, held));
+        narf_memory::kmem::__drain_for_test();
+        if cgs
+            .iter()
+            .any(|cg| rows(cg) != [0; 4] || read_current(cg) != 0)
+        {
+            return Err("objects that are gone are still charged");
+        }
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    with_root_controller("memory", "t_memcg_objects", |parent| {
+        if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
+            return TestResult::Fail("enabling memory below the test cgroup failed");
+        }
+        let cgs: Vec<Arc<dyn DirOps>> = NAMES
+            .iter()
+            .filter_map(|name| poll_once(parent.mkdir(name))?.ok())
+            .collect();
+        let outcome = if cgs.len() == NAMES.len() && attach_pid(&cgs[0], PID).is_ok() {
+            with_test_pid_provider(|| run(&cgs))
+        } else {
+            Err("could not set the cgroups up")
+        };
+        task_exited(PID);
+        for name in NAMES {
+            let _ = poll_once(parent.rmdir(name));
+        }
+        let _ = write_attr(parent, "cgroup.subtree_control", b"-memory");
+        outcome.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_objects_are_charged_by_bytes
+);
+
+/// A page fault that needs a page table past `memory.max` is refused, keeps nothing, and
+/// waits for room as for the page itself. It gets both once there is room.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_refuses_a_fault_its_page_table() -> TestResult {
+    use narf_memory::{AddressSpace, AddressSpaceError, Region, RegionPerms, VirtAddr, PAGE_SIZE};
+
+    const PID: u64 = 4_200_000_144;
+    const BASE: u64 = 0x0000_0080_3900_0000;
+
+    fn run(cg: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+        let tables = || memory_stat(cg, "pagetables").ok_or("memory.stat has no pagetables");
+        // SAFETY: kernel tests run with paging and the frame allocator live.
+        let space = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no address space")?;
+        let region = Region {
+            base: VirtAddr::new(BASE),
+            len: PAGE_SIZE,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![narf_memory::PhysAddr::new(0)].into(),
+        };
+        space.map_region(region).map_err(|_| "fixture mapping")?;
+        // SAFETY: as above, and no CPU loads this address space.
+        let fault = || unsafe { space.demand_alloc_page(VirtAddr::new(BASE)) };
+        let room_for = |pages: u64| {
+            write_attr(cg, "memory.max", (pages * PAGE_SIZE).to_string().as_bytes())
+                .map_err(|()| "set memory.max failed")
+        };
+
+        set_test_pid(PID);
+        // For the page, and for none of its tables.
+        room_for(1)?;
+        let refused = fault();
+        let left = (tables()?, read_current(cg));
+        write_attr(cg, "memory.max", b"max").map_err(|()| "lift memory.max failed")?;
+        narf_memory::memcg::__run_requests_for_test();
+        if !matches!(refused, Err(AddressSpaceError::ReclaimPressure(ticket)) if ticket.memcg) {
+            return Err("a page fault past memory.max got its page table");
+        }
+        if left != (0, 0) {
+            return Err("a refused page fault keeps what it was charged for");
+        }
+        if fault().is_err() {
+            return Err("a page fault is not resolved once there is room");
+        }
+        if tables()? == 0 || memory_stat(cg, "anon") != Some(PAGE_SIZE) {
+            return Err("a page fault is not charged for what it got");
+        }
+        set_test_pid(0);
+        drop(space);
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    with_root_controller("memory", "t_memcg_fault", |cg| {
+        if attach_pid(cg, PID).is_err() {
+            return TestResult::Fail("attach pid failed");
+        }
+        let outcome = with_test_pid_provider(|| run(cg));
+        task_exited(PID);
+        outcome.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_refuses_a_fault_its_page_table
+);
+
+/// The inode of a new file and the name in the cache are charged to the cgroup of the task
+/// that has them made. Reclaim in that cgroup takes the names that nobody uses.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_names_and_inodes_are_charged() -> TestResult {
+    use alloc::vec::Vec;
+
+    use crate::pathwalk::{cache_file, lookup_token, Dentry};
+
+    const PID: u64 = 4_200_000_145;
+    const NAMES: [&str; 4] = ["one", "two", "three", "four"];
+
+    fn run(cg: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+        let rows = || {
+            ["slab_reclaimable", "slab_unreclaimable"]
+                .map(|key| memory_stat(cg, key).unwrap_or(u64::MAX))
+        };
+        let fs = crate::MemFs::new("memcg-names");
+        let dir = crate::FsInstance::root(&fs);
+        let root = Dentry::root(dir.clone());
+        if rows() != [0, 0] {
+            return Err("what no task of the cgroup made is charged");
+        }
+        set_test_pid(PID);
+        let files: Vec<Arc<dyn crate::FileOps>> = NAMES
+            .iter()
+            .filter_map(|name| poll_once(dir.create(name))?.ok())
+            .collect();
+        let inodes = rows();
+        let names: Vec<Arc<Dentry>> = NAMES
+            .iter()
+            .zip(&files)
+            .filter_map(|(name, file)| {
+                let token = lookup_token(&root, name)?;
+                cache_file(&root, name, token, file.clone(), crate::FileType::File)
+            })
+            .collect();
+        let cached = rows();
+        set_test_pid(0);
+        if files.len() != NAMES.len() || names.len() != NAMES.len() {
+            return Err("could not make the files");
+        }
+        if inodes[0] != 0 || inodes[1] == 0 {
+            return Err("the inode of a new file is not charged");
+        }
+        let each = core::mem::size_of::<Dentry>() as u64;
+        // The inodes are not paid for twice.
+        if cached != [4 * each, inodes[1]] {
+            return Err("a name in the cache is not charged once");
+        }
+
+        let mut names = names.into_iter();
+        let used = names.next().ok_or("no name")?;
+        let unused: Vec<_> = names.map(|name| Arc::downgrade(&name)).collect();
+        write_attr(cg, "memory.reclaim", b"4K").map_err(|()| "memory.reclaim failed")?;
+        // One that is gone may wait for lookups that can still see it.
+        let mut left = unused.iter().filter_map(alloc::sync::Weak::upgrade);
+        if left.any(|name| !name.is_dropped()) {
+            return Err("reclaim in the cgroup leaves a name that nobody uses");
+        }
+        if used.is_dropped() {
+            return Err("reclaim in the cgroup took a name in use");
+        }
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    with_root_controller("memory", "t_memcg_names", |cg| {
+        if attach_pid(cg, PID).is_err() {
+            return TestResult::Fail("attach pid failed");
+        }
+        let outcome = with_test_pid_provider(|| run(cg));
+        task_exited(PID);
+        outcome.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_names_and_inodes_are_charged
 );
 
 /// Page-cache and shmem pages are user memory: charged to the task that
@@ -6341,9 +7470,13 @@ fn smoke_memcg_socket_memory() -> TestResult {
         if !memcg.charge(1, false) {
             return Err("a charge below memory.max was refused");
         }
+        let before = stat_count(&root_dir(), "nr_dying_subsys_memory");
         task_exited(MEMCG_SOCK_PID);
         if poll_once(root_dir().rmdir(NAME)) != Some(Ok(())) {
             return Err("a cgroup with a socket cannot be removed");
+        }
+        if stat_count(&root_dir(), "nr_dying_subsys_memory") != before + 1 {
+            return Err("a removed cgroup with a socket is not dying");
         }
         let clone = memcg.clone();
         drop(memcg);
@@ -6351,6 +7484,10 @@ fn smoke_memcg_socket_memory() -> TestResult {
             return Err("a removed cgroup does not keep its limit");
         }
         clone.uncharge(2);
+        drop(clone);
+        if stat_count(&root_dir(), "nr_dying_subsys_memory") != before {
+            return Err("a removed cgroup is dying without a socket");
+        }
         Ok(())
     };
     with_root_controller("memory", NAME, |cg| {
@@ -6455,8 +7592,12 @@ fn smoke_cgroup_deep_tree() -> TestResult {
             return Err("cpu.stat cannot be read");
         }
         if write_attr(&top, "cgroup.freeze", b"1").is_err()
-            || !says(leaf, "cgroup.events", "frozen 1")
+            || !says(&top, "cgroup.events", "frozen 0")
         {
+            return Err("a tree is frozen before the process in its last level");
+        }
+        crate::cgroupfs::enter_frozen(pid);
+        if !says(leaf, "cgroup.events", "frozen 1") || !says(&top, "cgroup.events", "frozen 1") {
             return Err("freezing the first level does not freeze the last");
         }
         if write_attr(&top, "cgroup.freeze", b"0").is_err()

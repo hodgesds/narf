@@ -60,12 +60,16 @@ pub(crate) fn __test_user_mmap_slot_calls() -> u64 {
 /// Linux's equivalent is `arch_mmap_rnd()` added to `ELF_ET_DYN_BASE`.
 pub const USER_ELF_RANDOM_BITS: u32 = 24;
 
-/// Stack-top jitter, mirroring Linux's `randomize_stack_top()`: the
-/// stack's high end is pushed *down* by a random amount rather than the
-/// whole region being moved, so the arena keeps its nominal bounds.
-/// 20 bits = up to 1 MiB of jitter at 4 KiB granularity, which fits
-/// inside the reserved RLIMIT_STACK window with room to spare.
-pub const USER_STACK_RANDOM_BITS: u32 = 20;
+/// How far down a stack's end goes at most (`randomize_stack_top`), page by page:
+/// `STACK_RND_MASK << PAGE_SHIFT`, 16 GiB on x86_64 and 1 GiB on arm64. Far above
+/// `AddressSpace::MMAP_WINDOW_TOP` in any case.
+#[cfg(target_arch = "x86_64")]
+pub const USER_STACK_RANDOM_BITS: u32 = 34;
+#[cfg(not(target_arch = "x86_64"))]
+pub const USER_STACK_RANDOM_BITS: u32 = 30;
+
+/// The same for an IA-32 program: 8 MiB.
+pub const COMPAT32_STACK_RANDOM_BITS: u32 = 23;
 
 /// Kernel-image randomisation slack. The kernel-half mapping is fixed
 /// at 0xFFFF_FF80_0000_0000 (aarch64) / 0xFFFF_FFFF_8000_0000 (x86_64);
@@ -582,16 +586,22 @@ pub fn user_elf_slot(base: u64) -> u64 {
 
 /// Lower a user stack's top end by a random, page-aligned amount.
 ///
-/// Returns a value in `(top - 2^USER_STACK_RANDOM_BITS, top]`, so the
+/// Returns a value in `(top - 2^USER_STACK_RANDOM_BITS, top]`, for an IA-32
+/// program by [`COMPAT32_STACK_RANDOM_BITS`], so the
 /// result is never above `top` and callers that bound-check against the
 /// nominal top stay correct.
 #[inline]
-pub fn user_stack_top(top: u64) -> u64 {
+pub fn user_stack_top(top: u64, compat32: bool) -> u64 {
     if !user_aslr_enabled() {
         return top;
     }
     let (r, _) = random_u64();
-    let mask = ((1u64 << USER_STACK_RANDOM_BITS) - 1) & !0xFFF;
+    let bits = if compat32 {
+        COMPAT32_STACK_RANDOM_BITS
+    } else {
+        USER_STACK_RANDOM_BITS
+    };
+    let mask = ((1u64 << bits) - 1) & !0xFFF;
     top - (r & mask)
 }
 

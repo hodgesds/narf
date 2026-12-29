@@ -653,7 +653,7 @@ mod x86 {
                     if !split {
                         return Ok(None);
                     }
-                    crate::text_poke::split_leaf(&mut pdpt.entries[idx.pdpt], true)
+                    crate::text_poke::split_leaf(&mut pdpt.entries[idx.pdpt], va, true)
                         .map_err(from_poke)?;
                     continue;
                 }
@@ -666,7 +666,7 @@ mod x86 {
                     if !split {
                         return Ok(None);
                     }
-                    crate::text_poke::split_leaf(&mut pd.entries[idx.pd], false)
+                    crate::text_poke::split_leaf(&mut pd.entries[idx.pd], va, false)
                         .map_err(from_poke)?;
                     continue;
                 }

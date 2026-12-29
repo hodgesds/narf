@@ -771,6 +771,11 @@ fn vt_unlock(handle: u64) -> bool {
         let Some(user) = entry.locked_user.take() else {
             return true;
         };
+        // `shmem_unlock_mapping` looks at every page. None can be reclaimed even now.
+        narf_memory::vmstat::count_event(
+            narf_memory::vmstat::VmEvent::UnevictablePgscanned,
+            entry.frames.len() as u64,
+        );
         let charge = registry
             .locked_bytes
             .get_mut(&user)

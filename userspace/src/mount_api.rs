@@ -39,6 +39,7 @@ use narf_filesystem::{
     mnt_flags, FileOps, FsError, FsFuture, FsInstance, MntPropagation, Mode, Stat, SuperActive,
 };
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_memory::KernelCharge;
 
 use crate::fd;
 use crate::handlers::{
@@ -131,6 +132,8 @@ struct FsContext {
     uid: u32,
     gid: u32,
     phase: CtxPhase,
+    /// `alloc_fs_context` allocates it with GFP_KERNEL_ACCOUNT.
+    _memory: KernelCharge,
 }
 
 /// `enum fs_context_phase` (`include/linux/fs_context.h`), reduced to the
@@ -1454,6 +1457,10 @@ pub fn sys_fsopen(ctx: &mut dyn TrapContext) {
         ctx.set_return(err(ENODEV));
         return;
     }
+    let Some(memory) = KernelCharge::current(size_of::<FsContext>() as u64) else {
+        ctx.set_return(err(ENOMEM));
+        return;
+    };
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     with_contexts(|m| {
         m.insert(
@@ -1468,6 +1475,7 @@ pub fn sys_fsopen(ctx: &mut dyn TrapContext) {
                 uid,
                 gid,
                 phase: CtxPhase::CreateParams,
+                _memory: memory,
             },
         )
     });
@@ -2461,6 +2469,10 @@ pub fn sys_fspick(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    let Some(memory) = KernelCharge::current(size_of::<FsContext>() as u64) else {
+        ctx.set_return(err(ENOMEM));
+        return;
+    };
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let fsname = String::from(fs.name());
     with_contexts(|m| {
@@ -2476,6 +2488,7 @@ pub fn sys_fspick(ctx: &mut dyn TrapContext) {
                 uid: 0,
                 gid: 0,
                 phase: CtxPhase::ReconfParams,
+                _memory: memory,
             },
         )
     });

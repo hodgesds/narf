@@ -385,7 +385,9 @@ fn release_slab_page(va: usize) {
         unsafe {
             crate::kasan::unpoison(phys.kernel_ptr::<u8>() as u64, PAGE_SIZE_USIZE);
         }
-        crate::frame::free_frame(PhysFrame::new(phys));
+        let frame = PhysFrame::new(phys);
+        super::count_pages(frame, -1);
+        crate::frame::free_frame(frame);
     });
 }
 
@@ -554,6 +556,12 @@ pub fn set_enabled(on: bool) {
 /// What one program may use is limited by its memory cgroup and its rlimits.
 pub const fn has_own_slab(domain: DomainId) -> bool {
     domain.raw() != DomainId::FRAME.raw() && domain.raw() != DomainId::USERSPACE_K.raw()
+}
+
+/// Whether an allocation made here and now comes from slab pages of the current
+/// domain. In a window of shared allocation it does not.
+pub(crate) fn serves_caller() -> bool {
+    enabled() && has_own_slab(narf_lib::assert::current_domain())
 }
 
 /// Print what `domain`'s quota stands at, for the report of a failed
@@ -990,7 +998,7 @@ fn inline_reclaim_all_domains() -> usize {
         crate::reclaim::request_reclaim(current_cpu_node(), DOMAIN_INLINE_RECLAIM_PAGES);
         return 0;
     }
-    reclaim_all_domains(DOMAIN_INLINE_RECLAIM_PAGES)
+    reclaim_all_domains(None, DOMAIN_INLINE_RECLAIM_PAGES)
 }
 
 /// Reserve one slab page of footprint against the limit, reclaiming the
@@ -1324,6 +1332,7 @@ fn grow_class_page(domain: DomainId, c: usize) -> Result<(), SlabError> {
         unwind(domain);
         return Err(SlabError::NoMemory);
     };
+    super::count_pages(frame, 1);
     let base = crate::domain_heap::caller_ptr(va, protection);
     let n_blocks = PAGE_SIZE_USIZE / block;
     with_owner_rights(domain, || {
@@ -1872,7 +1881,7 @@ fn alloc_large(domain: DomainId, layout: Layout) -> Result<NonNull<u8>, SlabErro
             }
         }
     }
-    super::note_large_alloc(order);
+    super::note_large_alloc(frame, order);
     st.large_live.fetch_add(1, Ordering::Relaxed);
     st.live_objects.fetch_add(1, Ordering::Relaxed);
     st.allocs.fetch_add(1, Ordering::Relaxed);
@@ -1907,8 +1916,9 @@ pub unsafe fn dealloc_large(ptr: NonNull<u8>, _layout: Layout) -> bool {
     // so it needs no owner rights from a foreign scope.
     let canon = crate::domain_heap::canonical(ptr.as_ptr() as u64);
     unmap_window_range(domain, canon, entry.pages);
-    free_pages(PhysFrame::new(crate::PhysAddr::new(entry.phys)), order);
-    super::note_large_free(order);
+    let frame = PhysFrame::new(crate::PhysAddr::new(entry.phys));
+    super::note_large_free(frame, order);
+    free_pages(frame, order);
     let st = state(domain);
     st.large_footprint_bytes.fetch_sub(bytes, Ordering::Relaxed);
     uncharge_global(bytes);
@@ -1930,6 +1940,11 @@ pub unsafe fn dealloc_large(ptr: NonNull<u8>, _layout: Layout) -> bool {
 /// on its class locks. Sleepable, lock-free context only — it calls the
 /// buddy.
 pub fn reclaim_domain(domain: DomainId, target_pages: usize) -> usize {
+    reclaim_domain_on(None, domain, target_pages)
+}
+
+/// [`reclaim_domain`], with `node` only of the pages that lie there.
+fn reclaim_domain_on(node: Option<usize>, domain: DomainId, target_pages: usize) -> usize {
     // Queued cross-domain frees must land on the central lists
     // first, or their pages look non-empty and never reclaim.
     let _ = drain_deferred(domain);
@@ -1966,8 +1981,13 @@ pub fn reclaim_domain(domain: DomainId, target_pages: usize) -> usize {
                 // SAFETY: class lock held; detached frames are consumed
                 // exactly once below, after unlocking.
                 let (n, _examined) = unsafe {
-                    g.frames
-                        .detach(d, c, &mut frames[..want], super::SLAB_RECLAIM_SCAN_BLOCKS)
+                    g.frames.detach(
+                        node,
+                        d,
+                        c,
+                        &mut frames[..want],
+                        super::SLAB_RECLAIM_SCAN_BLOCKS,
+                    )
                 };
                 if n > 0 {
                     class
@@ -2020,8 +2040,9 @@ pub fn reclaimable_pages() -> usize {
 }
 
 /// Reclaim up to `target_pages` empty domain pages, spreading across
-/// domains so one domain's hoard cannot starve the others' share.
-pub fn reclaim_all_domains(target_pages: usize) -> usize {
+/// domains so one domain's hoard cannot starve the others' share; with `node`, only
+/// pages that lie there.
+pub fn reclaim_all_domains(node: Option<usize>, target_pages: usize) -> usize {
     let mut freed = 0usize;
     while freed < target_pages {
         let pass_start = freed;
@@ -2029,7 +2050,7 @@ pub fn reclaim_all_domains(target_pages: usize) -> usize {
             if freed >= target_pages {
                 break;
             }
-            freed += reclaim_domain(DomainId::new(d as u8), target_pages - freed);
+            freed += reclaim_domain_on(node, DomainId::new(d as u8), target_pages - freed);
         }
         if freed == pass_start {
             break;

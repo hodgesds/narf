@@ -85,15 +85,15 @@ fn protect(addr: u64, pages: u64, prot: u64) -> Option<i64> {
 }
 
 /// Puts `vm.overcommit_*` back.
-struct Overcommit {
+pub(crate) struct Overcommit {
     mode: u8,
-    ratio: u64,
+    ratio: i32,
     kbytes: u64,
 }
 
 impl Overcommit {
     /// Mode 2, with room for `pages` more.
-    fn never(pages: u64) -> Self {
+    pub(crate) fn never(pages: u64) -> Self {
         use narf_memory::commit;
 
         let was = Self {
@@ -101,12 +101,19 @@ impl Overcommit {
             ratio: commit::overcommit_ratio(),
             kbytes: commit::overcommit_kbytes(),
         };
+        Self::leave(pages);
+        narf_memory::reclaim::set_overcommit_mode(2);
+        was
+    }
+
+    /// Room for `pages` more than there are now, for a task without rights.
+    pub(crate) fn leave(pages: u64) {
+        use narf_memory::commit;
+
         let pages = (commit::memory_committed() + pages)
             .saturating_sub(narf_memory::swap::total_swap_pages())
             .max(1);
         commit::set_overcommit_kbytes(pages * 4 + commit::admin_reserve_kbytes());
-        narf_memory::reclaim::set_overcommit_mode(2);
-        was
     }
 }
 
@@ -483,3 +490,46 @@ fn smoke_abi_map_limits_io_setup() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/map_limits", smoke_abi_map_limits_io_setup);
+
+/// `MAP_GROWSDOWN` makes a stack: an access below it makes it grow, within
+/// `RLIMIT_AS`, and the kernel puts no mapping into the gap below it.
+fn smoke_abi_mmap_growsdown_makes_a_stack() -> TestResult {
+    const MAP_GROWSDOWN: u64 = 0x100;
+    with_space(|space| {
+        let flags = MAP_PRIVATE | MAP_ANONYMOUS;
+        let start = map(0, 1024 * PAGE, PROT_NONE, flags, u64::MAX);
+        if start <= 0 || unmap(start as u64, 1024) != Some(0) {
+            return Err("setup: no free range");
+        }
+        let stack = start as u64 + 600 * PAGE;
+        let grows = flags | MAP_FIXED | MAP_GROWSDOWN;
+        let mapped = map(stack, 2 * PAGE, PROT_RW, grows, u64::MAX);
+        if mapped != stack as i64 {
+            return Err("MAP_GROWSDOWN was refused");
+        }
+        let below = map(0, 400 * PAGE, PROT_READ, flags, u64::MAX);
+        if below <= 0 || (below as u64 + 400 * PAGE + 256 * PAGE > stack && below < mapped) {
+            return Err("a mapping was put into the gap below a stack");
+        }
+        let used = space.total_vm() * PAGE;
+        let grow = |to| {
+            let limits = crate::handlers::current_stack_growth_limits();
+            // SAFETY: the test's address space has a live root of its own, and the
+            // allocator and the direct map are up.
+            unsafe { space.try_grow_stack_limited(VirtAddr::new(to), limits) }
+        };
+        set_limit(RLIMIT_AS, used + 2 * PAGE);
+        if grow(stack - 3 * PAGE).is_ok() || grow(stack - 2 * PAGE).is_err() {
+            return Err("the stack does not grow up to RLIMIT_AS");
+        }
+        let region = (space.lookup(VirtAddr::new(stack))).ok_or("the stack is gone")?;
+        if region.base.as_u64() != stack - 2 * PAGE || region.len != 4 * PAGE {
+            return Err("the stack is not one mapping");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/map_limits",
+    smoke_abi_mmap_growsdown_makes_a_stack
+);
