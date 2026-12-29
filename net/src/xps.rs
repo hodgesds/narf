@@ -183,13 +183,29 @@ fn queues_claiming(
 }
 
 /// `__get_xps_queue_idx`: among the queues claiming `key`, the flow
-/// hash picks one; a single claimant needs no hash.
-fn pick_among(candidates: &[u16], frame: &[u8]) -> Option<u16> {
-    match candidates {
-        [] => None,
-        [only] => Some(*only),
-        many => Some(many[crate::rss::tx_queue_for_frame(frame, many.len())]),
+/// hash picks one, `hash` if that is not 0; a single claimant needs no hash.
+fn pick_among(candidates: &[u16], frame: &[u8], hash: u32) -> Option<u16> {
+    match (candidates, hash) {
+        ([], _) => None,
+        ([only], _) => Some(*only),
+        (many, 0) => Some(many[crate::rss::tx_queue_for_frame(frame, many.len())]),
+        (many, hash) => Some(many[reciprocal_scale(hash, many.len())]),
     }
+}
+
+/// `reciprocal_scale`: the high bits of `hash` choose one of `count`.
+fn reciprocal_scale(hash: u32, count: usize) -> usize {
+    ((u64::from(hash) * count as u64) >> 32) as usize
+}
+
+/// `skb_tx_hash` for a frame of `priority` with the hash `hash`: one of the queues that the
+/// driver has for that priority.
+fn skb_tx_hash(driver: &dyn crate::txq::TxBackpressure, priority: u32, hash: u32) -> Option<u16> {
+    let queues = || {
+        (0..driver.tx_queue_count()).filter(|q| driver.tx_queue_valid_for_priority(*q, priority))
+    };
+    let chosen = reciprocal_scale(hash, queues().count());
+    queues().nth(chosen)
 }
 
 /// `get_xps_queue(dev, sb_dev, skb)` for a frame leaving device
@@ -205,6 +221,17 @@ pub fn get_xps_queue(
     rx_queue: Option<u16>,
     frame: &[u8],
 ) -> Option<u16> {
+    get_xps_queue_by(uid, num_tx_queues, rx_queue, frame, 0)
+}
+
+/// [`get_xps_queue`] for a frame that its connection gave the hash `hash`, 0 for none.
+fn get_xps_queue_by(
+    uid: DevUid,
+    num_tx_queues: u16,
+    rx_queue: Option<u16>,
+    frame: &[u8],
+    hash: u32,
+) -> Option<u16> {
     if num_tx_queues <= 1 || (!xps_needed() && !xps_rxqs_needed()) {
         return None;
     }
@@ -212,7 +239,7 @@ pub fn get_xps_queue(
     if xps_rxqs_needed() {
         if let Some(rxq) = rx_queue {
             let candidates = queues_claiming(&queues, uid, num_tx_queues, usize::from(rxq), true);
-            if let Some(queue) = pick_among(&candidates, frame) {
+            if let Some(queue) = pick_among(&candidates, frame, hash) {
                 return Some(queue);
             }
         }
@@ -220,7 +247,7 @@ pub fn get_xps_queue(
     if xps_needed() {
         let cpu = narf_lib::percpu::current_cpu();
         let candidates = queues_claiming(&queues, uid, num_tx_queues, cpu, false);
-        return pick_among(&candidates, frame);
+        return pick_among(&candidates, frame, hash);
     }
     None
 }
@@ -252,8 +279,10 @@ pub fn __reset_for_test() {
 }
 
 /// `netdev_pick_tx` as the stack runs it for a device with a
-/// transmit-queue contract: XPS first ([`get_xps_queue`], a queue
-/// outside the frame priority's traffic class refused), else the
+/// transmit-queue contract: the queue that the frame's connection is on
+/// (`sk_tx_queue_get`), else XPS ([`get_xps_queue`], a queue
+/// outside the frame priority's traffic class refused), then the hash
+/// that the connection gave the frame (`skb_tx_hash`), and without one the
 /// driver's own selection (`ndo_select_queue` / `skb_tx_hash`, the
 /// driver's [`crate::txq::TxBackpressure::tx_select_queue_skb`]).
 pub fn netdev_pick_tx(
@@ -262,12 +291,19 @@ pub fn netdev_pick_tx(
     frame: &[u8],
     info: crate::txq::TxSkbInfo,
 ) -> u16 {
-    if let Some(queue) = get_xps_queue(uid, driver.tx_queue_count(), info.rx_queue, frame) {
+    let count = driver.tx_queue_count();
+    if let Some(queue) = info.queue.filter(|queue| *queue < count) {
+        return queue;
+    }
+    if let Some(queue) = get_xps_queue_by(uid, count, info.rx_queue, frame, info.hash) {
         if driver.tx_queue(queue).is_some()
             && driver.tx_queue_valid_for_priority(queue, info.priority)
         {
             return queue;
         }
     }
-    driver.tx_select_queue_skb(frame, info)
+    let hashed = (info.hash != 0 && info.rx_queue.is_none())
+        .then(|| skb_tx_hash(driver, info.priority, info.hash))
+        .flatten();
+    hashed.unwrap_or_else(|| driver.tx_select_queue_skb(frame, info))
 }

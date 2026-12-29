@@ -250,6 +250,8 @@ pub struct RecvBuf {
     collapse_credit: usize,
     /// In-order bytes accepted so far: the stream offset of `rcv_nxt`.
     received: u64,
+    /// Where in the stream the peer's FIN is, if it came before some of the data.
+    fin: Option<u64>,
     /// Receive-buffer capacity in bytes.
     pub limit: usize,
 }
@@ -366,12 +368,37 @@ impl RecvBuf {
         self.in_order.capacity() + self.ofo_truesize
     }
 
+    /// Where the out-of-order data ends.
+    fn ofo_end(&self) -> Option<u64> {
+        let (at, run) = self.ofo.last_key_value()?;
+        Some(at + run.len() as u64)
+    }
+
     /// How far past `rcv_nxt` the out-of-order queue reaches (Linux
     /// `ooo_last_skb->end_seq - rcv_nxt`), 0 with no hole outstanding.
     pub fn ooo_span(&self) -> u32 {
-        self.ofo.last_key_value().map_or(0, |(&at, run)| {
-            (at + run.len() as u64).saturating_sub(self.received) as u32
-        })
+        let end = self.ofo_end().max(self.fin.map(|at| at + 1)).unwrap_or(0);
+        end.saturating_sub(self.received) as u32
+    }
+
+    /// Whether the data right before `seq` is there, past a gap.
+    pub fn holds_up_to(&self, seq: u32, rcv_nxt: u32) -> bool {
+        let at = self.received + u64::from(seq.wrapping_sub(rcv_nxt));
+        self.ofo_end() == Some(at)
+    }
+
+    /// The stream ends at `seq`, past a gap, and [`Self::fin_is_next`] says when it has got
+    /// that far. Whether that is new.
+    pub fn hold_fin(&mut self, seq: u32, rcv_nxt: u32) -> bool {
+        let at = self.received + u64::from(seq.wrapping_sub(rcv_nxt));
+        let known = self.fin.filter(|&fin| fin <= at);
+        self.fin = Some(known.unwrap_or(at));
+        known.is_none()
+    }
+
+    /// Whether the peer's FIN is all that was missing at `rcv_nxt`.
+    pub fn fin_is_next(&self) -> bool {
+        self.fin == Some(self.received)
     }
 
     /// In-order bytes the user can read now.
@@ -392,8 +419,9 @@ impl RecvBuf {
     /// Accept a segment of length `data.len()` starting at `seq`.
     /// If it's contiguous with `rcv_nxt` it lands directly in
     /// `in_order`; otherwise it goes into the out-of-order pool. The caller
-    /// has made room for it ([`Self::can_ingest`]). What there is no memory for
-    /// at the moment is left out, for the peer to send again.
+    /// has seen that it is within the receive window (`tcp::window`), and has
+    /// made room for it ([`Self::can_ingest`]). What there is no memory for at the
+    /// moment is left out, for the peer to send again.
     pub fn queue(&mut self, mut seq: u32, mut data: &[u8], rcv_nxt: u32) -> Queued {
         let mut out = Queued {
             rcv_nxt,
@@ -416,16 +444,7 @@ impl RecvBuf {
             out.note_dup(seq, seq.wrapping_add(data.len() as u32));
             return out;
         }
-        // Clamp to the window's right edge, `rcv_nxt + window()`, so
-        // in-order + out-of-order bytes never exceed the buffer.
-        let offset = seq.wrapping_sub(rcv_nxt) as usize;
-        let window = self.window() as usize;
-        if offset >= window {
-            return out;
-        }
-        let take = data.len().min(window - offset);
-        let data = &data[..take];
-
+        let offset = seq.wrapping_sub(rcv_nxt);
         if offset == 0 {
             let before = self.received;
             let charged = self.charged();
@@ -437,7 +456,7 @@ impl RecvBuf {
             }
             out.rcv_nxt = rcv_nxt.wrapping_add((self.received - before) as u32);
         } else {
-            let held = self.insert_ofo(self.received + offset as u64, data, &mut out);
+            let held = self.insert_ofo(self.received + u64::from(offset), data, &mut out);
             out.sack = (held != 0).then(|| (seq, seq.wrapping_add(held as u32)));
         }
         out
@@ -459,6 +478,19 @@ impl RecvBuf {
     pub fn can_ingest(&self, len: usize, in_order: bool) -> bool {
         let overhead = if in_order { 0 } else { ofo_overhead(len) };
         self.charged() + len + overhead <= self.rcvbuf()
+    }
+
+    /// `sk_rmem_alloc > sk_rcvbuf`: more is held than the limit, since a
+    /// segment is taken whole.
+    pub fn is_past_limit(&self) -> bool {
+        self.charged() > self.rcvbuf()
+    }
+
+    /// `tcp_rmem_pressure`: more than seven eighths of `sk_rcvbuf` are taken. In-order data
+    /// counts twice, as the window that it takes away.
+    pub fn is_nearly_full(&self) -> bool {
+        let limit = self.rcvbuf();
+        self.charged() + self.in_order.len() > limit - limit / 8
     }
 
     /// Give a run's memory back that has left `ofo`.
@@ -552,6 +584,10 @@ impl RecvBuf {
             self.uncharge(&run);
             pruned += run_truesize(&run);
         }
+        if pruned != 0 {
+            // It came with the last of them, or after.
+            self.fin = None;
+        }
         pruned != 0
     }
 
@@ -559,6 +595,7 @@ impl RecvBuf {
     /// wanted any more.
     pub fn purge_out_of_order(&mut self) {
         self.ofo.clear();
+        self.fin = None;
         self.ofo_bytes = 0;
         self.ofo_truesize = 0;
     }
