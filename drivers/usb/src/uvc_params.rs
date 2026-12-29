@@ -71,9 +71,11 @@ fn flag_text(flag: &AtomicBool) -> alloc::string::String {
     format!("{}\n", u32::from(flag.load(Ordering::Relaxed)))
 }
 
-/// Publish the parameters. The command line's values (`uvcvideo.clock=...`)
+/// Publish the parameters, and the place for what the streams come to
+/// (`uvc_debugfs_init`). The command line's values (`uvcvideo.clock=...`)
 /// apply from then on.
 pub(crate) fn register() {
+    let _ = narf_drivers_video::stream_stats::directory();
     add_builtin_param_rw(
         "uvcvideo",
         "clock",

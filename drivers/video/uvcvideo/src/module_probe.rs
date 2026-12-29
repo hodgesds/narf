@@ -192,6 +192,7 @@ unsafe extern "C" {
         len: usize,
     ) -> i32;
     fn narf_usb_video_log(dev: u64, node: u32, named: u32, line: *const u8, len: usize) -> i32;
+    fn narf_usb_video_stats(dev: u64, node: u32, words: *const u32, len: usize) -> i32;
     fn narf_usb_frame_number(dev: u64) -> i32;
     fn narf_wall_time(out_secs: *mut i64, out_nanos: *mut u32) -> i32;
     fn narf_usb_video_ctrl_request(dev: u64, node: u32, out: *mut u32) -> i32;
@@ -894,10 +895,12 @@ impl Device {
         let isoch = state.alt.is_some_and(|alt| alt.isoch);
         let node = state.node;
         let host = Arrival(self.token, node);
+        let mut heard = false;
         while let Some(&urb) = state.tds.front() {
             let Some(result) = collect(self.token, urb, &mut packet) else {
                 break;
             };
+            heard = true;
             state.tds.pop_front();
             let mut done = |frame| self.deliver(node, &frame);
             match result {
@@ -926,6 +929,11 @@ impl Device {
             }
         }
         state.packet = packet;
+        if let Some(node) = node.filter(|_| heard) {
+            let words = state.decoder.totals().words();
+            // SAFETY: `words` is live, readable and aligned; the kernel copies it.
+            let _ = unsafe { narf_usb_video_stats(self.token, node, words.as_ptr(), words.len()) };
+        }
         if !isoch && state.stream_errors >= MAX_STREAM_ERRORS {
             printkln!("uvcvideo.ko: streaming endpoint keeps failing; stopping");
             self.hand_over(node, [0, 0, STREAM_ENDED], &[]);

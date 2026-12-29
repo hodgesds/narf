@@ -1473,6 +1473,9 @@ pub(crate) fn release(
             return;
         }
         let ops = g.stream_ops.filter(|_| g.streaming);
+        if g.streaming {
+            g.stats.stop(narf_time::monotonic_ns());
+        }
         let stop = ops.map(|ops| (ops.stop, g.index));
         g.cancel_queue();
         let buffers = core::mem::take(&mut g.buffers);
@@ -2877,6 +2880,9 @@ async fn streamon(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8], on: boo
     let (ops, node) = {
         let mut g = dev.lock();
         let ops = g.stream_ops.filter(|_| g.streaming);
+        if g.streaming {
+            g.stats.stop(narf_time::monotonic_ns());
+        }
         g.streaming = false;
         (ops, g.index)
     };

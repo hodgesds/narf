@@ -1678,7 +1678,7 @@ impl<T: UvcTransport> BoundDevice<'_, T> {
             (self.transport.controller_id(), self.slot_id),
             self.cfg,
             camera,
-            descriptors,
+            (interface, descriptors),
             self.known.quirks,
         );
         camera.camera_of = firsts.iter().flatten().next().copied();
@@ -2280,6 +2280,13 @@ pub async fn commit_and_activate_video_stream_with<T: UvcTransport>(
     };
     let committed = vs.commit(&pipe, &accepted).await;
     committed.map_err(|_| UvcError::CommitFailed)?;
+    let node = {
+        let devices = UVC_DEVICES.lock();
+        devices.get(idx).map(|device| device.video_node)
+    };
+    if let Some(node) = node {
+        narf_drivers_video::stream_stats::start(node);
+    }
 
     let endpoint = match activate_video_stream_with(
         transport,
@@ -2504,6 +2511,20 @@ struct Delivery {
 }
 
 impl Delivery {
+    /// The stream has come to what `decoder` has counted, unless it has ended meanwhile.
+    fn count(&self, decoder: &Decoder) {
+        let goes_on = {
+            let devices = UVC_DEVICES.lock();
+            let device = devices.get(self.idx).filter(|device| !device.detached);
+            device.is_some_and(|device| {
+                device.stream_generation == self.generation && !device.capture_stop_requested
+            })
+        };
+        if goes_on {
+            narf_drivers_video::stream_stats::count(self.video_node, decoder.totals());
+        }
+    }
+
     /// The transfer that completed `frame` may have straddled STREAMOFF (or a
     /// whole stream toggle): it is dropped then rather than delivered into the
     /// successor stream's reset queues.
@@ -2702,6 +2723,7 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
                         decoder.transfer(data, packet_size, &host, &mut done);
                     }
                 }
+                delivery.count(&decoder);
                 if let Some(result) = delivery.over {
                     return result;
                 }
@@ -2901,6 +2923,7 @@ async fn pump_video_frames_pipelined<T: UvcTransport>(
                 let n = received.min(buf.len());
                 let mut done = |frame: Frame| delivery.frame(&frame);
                 decoder.packet(&buf[..n], &host, &mut done);
+                delivery.count(&decoder);
                 if let Some(result) = delivery.over {
                     return result;
                 }

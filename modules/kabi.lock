@@ -259,6 +259,7 @@ narf_usb_video_header ed81b8ca
 narf_usb_video_log a1c5c0a9
 narf_usb_video_register 302ff378
 narf_usb_video_request 70a63c54
+narf_usb_video_stats 32de2fd7
 narf_usb_wait aaae5994
 narf_virtio_mmio_bound_count 92bdd0c8
 narf_virtio_register_driver 76509521

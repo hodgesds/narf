@@ -1372,6 +1372,15 @@ fn video_log(owner: u64, token: u64, node: u32, named: bool, line: &str) -> i32 
     crate::module_video::log(owner, token, node, named, line)
 }
 
+fn video_stats(
+    owner: u64,
+    token: u64,
+    node: u32,
+    words: &[u32; narf_bus::module_usb::VIDEO_STATS],
+) -> i32 {
+    crate::module_video::stats(owner, token, node, words)
+}
+
 fn frame_number(owner: u64, token: u64) -> i32 {
     let mut contexts = CONTEXTS.lock();
     match find(&mut contexts, owner, token) {
@@ -1421,6 +1430,7 @@ static DATAPATH: Datapath = Datapath {
     video_frame,
     video_header,
     video_log,
+    video_stats,
     frame_number,
     video_ctrl_request,
     video_ctrl_data,

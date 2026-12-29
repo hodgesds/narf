@@ -1478,6 +1478,11 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   like and how its time was made of the camera's clock (`narf_drivers_video::trace`,
   `uvc::messages`). What the loadable driver has to say goes to the log with
   `narf_usb_video_log`, which puts the camera's name before a line about its clock. What
+  a stream has come to since it started is in
+  `/sys/kernel/debug/usb/uvcvideo/<bus>-<device>-<interface>/stats`, in the words of
+  `uvc_video_stats_dump` and as it was when the file was opened
+  (`narf_drivers_video::stream_stats`). The decoder counts it for both drivers
+  (`uvc::messages::Totals`), and the loadable one tells it with `narf_usb_video_stats`. What
   is in the descriptors of a device, the way from the output of a camera to its inputs and
   what is wrong with either is told by the kernel for both drivers, when the device is
   bound or offered (`uvc_names::introduce`, `uvc::topology::tell_cameras`).

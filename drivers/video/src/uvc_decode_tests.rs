@@ -15,7 +15,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::uvc::decode::{HW_TIMESTAMPS, NO_DROP};
-use crate::uvc::messages::Flag;
+use crate::uvc::messages::{Flag, Totals};
 use crate::uvc::negotiate::bulk_transfer_len;
 use crate::uvc::{
     Clock, Decoder, DecoderConfig, Frame, Host, ReassemblyConfig, BFH_EOF, BFH_EOH, BFH_ERR,
@@ -672,6 +672,17 @@ fn smoke_uvc_trace_tells_of_the_clocks() -> TestResult {
                 last pts/stc/sof 9/2/5";
     if !log.has(&[line]) {
         return TestResult::Fail("the log does not say how the stamps of a frame changed");
+    }
+    // The packet of the second frame counts when that is over.
+    let totals = "frames:  1\npackets: 3\nempty:   1\nerrors:  0\ninvalid: 0\n\
+                  pts: 1 early, 1 initial, 0 ok\nscr: 1 count ok, 0 diff ok\n\
+                  sof: 3 <= sof <= 5, ";
+    let counted = decoder.totals();
+    if counted.to_string() != totals || counted.usb_frames() != 2 || !counted.has_begun() {
+        return TestResult::Fail("the frames of a stream do not come to what they are");
+    }
+    if Totals::from_words(counted.words()) != *counted {
+        return TestResult::Fail("the loadable driver tells other totals");
     }
     let mut clock = Clock::new();
     for ms in (0..130u32).step_by(10) {

@@ -282,7 +282,7 @@ pub(crate) fn register(
         device.place,
         config,
         camera,
-        &stream.chain,
+        (vs_iface, &stream.chain),
         device.known.quirks,
     );
     info.chain_of = first;
@@ -583,6 +583,21 @@ pub(crate) fn log(owner: u64, token: u64, node: u32, named: bool, line: &str) ->
     0
 }
 
+/// What the stream of the node has come to, for its file `stats`.
+pub(crate) fn stats(
+    owner: u64,
+    token: u64,
+    node: u32,
+    words: &[u32; module_usb::VIDEO_STATS],
+) -> i32 {
+    let totals = narf_drivers_video::uvc::messages::Totals::from_words(*words);
+    match own_device(owner, token, node) {
+        Ok(_held) => narf_drivers_video::stream_stats::count(node as usize, &totals),
+        Err(e) => return e,
+    }
+    0
+}
+
 /// The control request waiting on the node: `[seq, bRequest, selector,
 /// unit, length, data]` (`data` the first four bytes of the SET_CUR payload,
 /// little-endian, 0 for a GET). `-EAGAIN` when none is waiting for an answer.
@@ -861,6 +876,7 @@ fn start(node: usize, control: VsProbeCommit) -> StreamHookFuture {
         let streaming = streaming_of(node)?;
         let pipe = RelayPipe::new(node as u32);
         streaming.commit(&pipe, &control).await?;
+        narf_drivers_video::stream_stats::start(node);
         let config =
             DecoderConfig::for_stream(&streaming.formats, &control, streaming.bandwidth.quirks);
         // A frame of any other length goes as far as the buffers.

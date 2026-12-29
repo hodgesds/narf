@@ -175,6 +175,8 @@ pub struct VideoDevice {
     /// Number of the next frame since `STREAMON`, whether a buffer waits for it
     /// or not.
     pub sequence: u32,
+    /// What the frames of the stream have come to ([`crate::stream_stats`]).
+    pub(crate) stats: crate::stream_stats::StreamStats,
     /// How many buffers were queued so far, which gives each its place.
     pub(crate) turns: u64,
     /// A `DQBUF` waits for a frame.
@@ -227,6 +229,11 @@ pub struct CameraInfo {
     /// The ids of all units and input terminals of the camera, in the order of their
     /// descriptors (`uvc_device::entities`).
     pub entities: Vec<u8>,
+    /// Where the device is (`usb_device::devpath`), for the log.
+    pub path: String,
+    /// The directory of the stream in debugfs, `<bus>-<device>-<interface>`. Without one
+    /// it has no file `stats`.
+    pub stats_name: String,
 }
 
 impl VideoDevice {
@@ -276,6 +283,7 @@ impl VideoDevice {
             queue_lock: Arc::new(narf_lib::mutex::Mutex::new(())),
             releasing: false,
             sequence: 0,
+            stats: Default::default(),
             turns: 0,
             waiting_in_dqbuf: false,
             waiting_for_buffers: true,
@@ -497,6 +505,7 @@ pub fn register_camera(
         let chains = dev.lock().chains.clone();
         with_shared_alloc(|| chains.lock().push(Arc::downgrade(&dev)));
     }
+    crate::stream_stats::publish(idx, &camera.stats_name);
     node_sysfs::publish(idx, 0, &camera.name, camera.parent.as_ref());
     add_meta_node(idx, &camera);
     idx
@@ -730,12 +739,20 @@ pub fn unregister_video(index: usize) -> bool {
     let Some(node) = node else {
         return false;
     };
-    let parent = node.lock().camera.parent.clone();
+    let (parent, stats_name, is_meta) = {
+        let dev = node.lock();
+        let camera = &dev.camera;
+        let is_meta = dev.meta.is_some();
+        (camera.parent.clone(), camera.stats_name.clone(), is_meta)
+    };
     node_sysfs::withdraw(index, parent.as_ref());
     let (buffers, meta) = {
         let mut dev = node.lock();
         (dev.disconnect(), dev.meta_node.take())
     };
+    if !is_meta {
+        crate::stream_stats::withdraw(&stats_name);
+    }
     if let Some(meta) = meta {
         let number = meta.lock().index;
         unregister_video(number);

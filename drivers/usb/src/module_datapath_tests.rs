@@ -527,6 +527,11 @@ fn smoke_module_datapath_video_node() -> TestResult {
         if !log.windows(line.len()).any(|part| part == line.as_bytes()) {
             return TestResult::Fail("the log does not have a line of the module");
         }
+        let stats =
+            |owner: u64| module_usb::video_stats(owner, token, node, &[1; module_usb::VIDEO_STATS]);
+        if stats(OWNER) != 0 || stats(OTHER) != ENODEV {
+            return TestResult::Fail("what a stream has come to is for its owner to tell");
+        }
         let told = {
             let g = dev.lock();
             let buffer = g.buffers.first();

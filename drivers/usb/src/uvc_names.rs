@@ -203,13 +203,14 @@ pub(crate) fn introduce(
 }
 
 /// What is known of `camera` of the device in slot `slot`, with the configuration
-/// `config`, for a node that streams from the chain with the descriptors `descriptors`.
-/// Its power management hears what its `quirks` say of it.
+/// `config`, for the node of its VideoStreaming interface `interface`, which streams from
+/// the chain with the descriptors `descriptors`. Its power management hears what its
+/// `quirks` say of it.
 pub(crate) fn describe(
     (controller, slot): (u8, u8),
     config: &[u8],
     camera: &Camera,
-    descriptors: &[u8],
+    (interface, descriptors): (u8, &[u8]),
     quirks: u32,
 ) -> CameraInfo {
     let vc_iface = camera.control;
@@ -234,6 +235,9 @@ pub(crate) fn describe(
         return info;
     };
     info.name = name(&device, config, vc_iface);
+    info.path = device.devpath.clone();
+    // `uvc_debugfs_init_stream`
+    info.stats_name = format!("{}-{}-{interface}", device.busnum, device.devnum);
     if let Some(bus) = crate::usb_sysfs::bus_name_of(controller) {
         info.bus_info = fit(format!("usb-{bus}-{}", device.devpath));
     }

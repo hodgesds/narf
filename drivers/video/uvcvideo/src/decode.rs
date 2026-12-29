@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::clock::{Clock, Host};
 use crate::commit::VsProbeCommit;
-use crate::messages::{tell, Packets};
+use crate::messages::{tell, Packets, Totals};
 use crate::negotiate::negotiated_frame_limit;
 use crate::payload::{
     append_within, ReassemblyConfig, BFH_EOF, BFH_ERR, BFH_FID, BFH_PTS, BFH_SCR, FRAMING_EOF,
@@ -143,8 +143,9 @@ pub struct Decoder {
     /// The source clock of the last header that had one.
     last_scr: Option<[u8; 6]>,
     bulk: BulkPayload,
-    /// What the packets since the last frame began were like.
+    /// What the packets since the last frame began were like, and all before them.
     packets: Packets,
+    totals: Totals,
 }
 
 impl Decoder {
@@ -162,7 +163,13 @@ impl Decoder {
             last_scr: None,
             bulk: BulkPayload::default(),
             packets: Packets::default(),
+            totals: Totals::new(),
         }
+    }
+
+    /// What the stream has come to so far (`uvc_streaming::stats`).
+    pub fn totals(&self) -> &Totals {
+        &self.totals
     }
 
     /// A packet of an isochronous endpoint, which is a payload. `done` is given
@@ -304,6 +311,7 @@ impl Decoder {
             // Before the first frame there is nothing to tell.
             if self.sequence != 0 {
                 let packets = core::mem::take(&mut self.packets);
+                self.totals.add(&packets);
                 tell!(host, Stats, "frame {} stats: {packets}", self.sequence);
             }
             self.frame.sequence = self.sequence;
@@ -313,7 +321,7 @@ impl Decoder {
         let steady = quirks & quirks::INVALID_DEVICE_SOF == 0;
         let pts = self.clock.learn(payload, empty, steady, host);
         self.pts = pts.or(self.pts);
-        self.packets.add(payload);
+        self.packets.add(payload, &mut self.totals);
         if flags & BFH_ERR != 0 {
             tell!(host, Frame, "Marking buffer as bad (error bit set)");
             self.frame.damaged = true;

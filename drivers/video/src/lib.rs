@@ -66,6 +66,9 @@ pub mod devfs_bridge;
 /// What the camera drivers tell the log.
 pub mod trace;
 
+/// What the streams of cameras come to, in debugfs.
+pub mod stream_stats;
+
 // ── V4L2 VIDIOC_* ioctl surface + MMAP streaming ────────────────────
 pub mod v4l2_ioctl;
 

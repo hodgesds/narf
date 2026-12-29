@@ -207,6 +207,13 @@ pub type VideoLogHook = fn(owner: u64, token: u64, node: u32, named: bool, line:
 /// The longest line of [`video_log`].
 pub const MAX_VIDEO_LOG: usize = 512;
 
+/// What the stream of a node has come to: `(owner, token, node, words)`. See
+/// [`video_stats`].
+pub type VideoStatsHook = fn(owner: u64, token: u64, node: u32, words: &[u32; VIDEO_STATS]) -> i32;
+
+/// How many numbers [`video_stats`] has.
+pub const VIDEO_STATS: usize = 15;
+
 /// Optional task-context completion notification. The callback is module
 /// text and only ever runs through [`call_module_usb_callback`].
 #[derive(Copy, Clone, Debug)]
@@ -282,6 +289,7 @@ pub struct Datapath {
     /// Deliver one payload header to the node.
     pub video_header: VideoHeaderHook,
     pub video_log: VideoLogHook,
+    pub video_stats: VideoStatsHook,
     /// The number of the current USB frame; see [`frame_number`].
     pub frame_number: fn(owner: u64, token: u64) -> i32,
     /// `[seq, bRequest, selector, unit, length, data]` of the control
@@ -578,6 +586,18 @@ pub fn video_log(owner: u64, token: u64, node: u32, named: bool, line: &str) -> 
     }
     match datapath() {
         Ok(d) => (d.video_log)(owner, token, node, named, line),
+        Err(e) => e,
+    }
+}
+
+/// Tell what the stream of `node` has come to since it started, for its file `stats` in
+/// debugfs: the frames, packets, empty ones, those with an error and with a broken header;
+/// the frames with an early, an initial and a constant PTS; those with enough SCRs and
+/// with differing ones; how many USB frames went by, the last, the least and the greatest
+/// of them; and 1 once there was a packet.
+pub fn video_stats(owner: u64, token: u64, node: u32, words: &[u32; VIDEO_STATS]) -> i32 {
+    match datapath() {
+        Ok(d) => (d.video_stats)(owner, token, node, words),
         Err(e) => e,
     }
 }
