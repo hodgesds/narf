@@ -929,16 +929,6 @@ pub(crate) mod guc {
         if !mapping.writable && !read {
             return Err(FsError::OperationNotPermitted);
         }
-        // xe_pagefault_begin: an object that is DONTNEED or purged gets no pages
-        // for a fault. Without scratch pages there is nothing else to answer.
-        if !vm.scratch
-            && mapping
-                .object
-                .as_ref()
-                .is_some_and(|object| object.check_purgeable().is_err())
-        {
-            return Err(FsError::PermissionDenied);
-        }
         Ok((
             mapping.va,
             mapping.va + mapping.length,

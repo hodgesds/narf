@@ -2167,8 +2167,8 @@ to an open. Each object owns zeroed scattered frames; a mapping atomically
 acquires frames and an Arc retaining their owner. Close removes only the handle.
 Neither an open nor all of them together have a limit but memory, as in Linux
 v7.4. The pages are taken and cleared with no lock held, 16 MiB at a time. Where
-there are none, DONTNEED objects of any open that no job uses are purged, also
-those that a VM maps (`i915_gem_shrink`, `xe_bo_shrink`), then the call waits for reclaim, 16 times in a row without
+there are none, DONTNEED objects of any open that nothing uses are purged
+(`i915_gem_shrink`), then the call waits for reclaim, 16 times in a row without
 progress at most, and is ENOMEM after that; no process is killed for it. The
 kernel's reclaim purges such objects as well (shrinker `intel-gem`). i915's pages
 are charged to the caller's memory cgroup as shmem; Xe's, which come from TTM in

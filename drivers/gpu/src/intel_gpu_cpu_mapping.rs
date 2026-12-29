@@ -294,8 +294,6 @@ pub(super) fn backing(
     offset: u64,
     len: usize,
 ) -> Result<MmapBacking, FsError> {
-    // Until the mapping counts, nothing else tells reclaim and moves of it.
-    let _placement = GemObject::pin_placement(&object);
     // Validate before registering any ownership or advertising a provider.
     let frames = object.cpu_frames(offset, len)?;
     if object.is_purged() {

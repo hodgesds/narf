@@ -639,9 +639,6 @@ pub(crate) struct DiagnosticVm<'a> {
 #[derive(Debug)]
 struct VmJob<'a> {
     batch: ResidentBatch,
-    /// Of a program's VM. A purged object is nothing there: scratch pages, or a
-    /// fault of the GPU (`xe_pt_stage_bind`). The kernel's own jobs need all pages.
-    user: bool,
     mappings: &'a [VmMapping],
     scratch: bool,
     /// The mapping to go on with, and how many of its pages are in the tables.
@@ -713,9 +710,6 @@ impl VmJob<'_> {
             return Ok(());
         }
         space.pin(object)?;
-        if !self.user && object.is_purged() {
-            return Err(FsError::BadAddress);
-        }
         self.resident.insert(key, space.objects.len());
         space.objects.push((object.clone(), writable));
         Ok(())
@@ -819,7 +813,6 @@ impl ResidentBatch {
             scratch,
             user_fence,
         )?;
-        job.user = true;
         while job.step()? {
             narf_scheduler::yield_now().await;
         }
@@ -964,7 +957,6 @@ impl ResidentBatch {
                 parallel: None,
                 fault_vm: None,
             },
-            user: false,
             mappings,
             scratch,
             next: 0,
@@ -1088,11 +1080,6 @@ impl ResidentBatch {
                         &[(object.clone(), m.writable)],
                         completion,
                     );
-                }
-                // The fence is on it, so it stays what it is now. A purged object
-                // is mapped nowhere, and scratch pages answer in its place.
-                if object.is_purged() {
-                    continue;
                 }
                 let count = m.length / PAGE;
                 let mut pages = 0u64;
@@ -1493,7 +1480,7 @@ impl AddressSpace {
         object: &narf_lib::tcb_arena::TcbArc<GemObject>,
         dma: &narf_io::DmaDevice,
     ) -> Result<(), FsError> {
-        if object.is_vram() || object.is_purged() {
+        if object.is_vram() {
             return Ok(());
         }
         let mapping = crate::intel_gpu_gem::GemObject::map_system_for_device(object, dma)?;

@@ -320,8 +320,8 @@ pub(super) fn shrink_open(table: &HandleTable, target: usize) -> usize {
             // reclaim comes from any.
             let _instance =
                 narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-            let handles = table.lock();
-            let step = take_step(&handles, first, STEP, &mut pages[..room]);
+            let mut handles = table.lock();
+            let step = take_step(&mut handles, first, STEP, &mut pages[..room]);
             drop(handles);
             step
         };
@@ -331,73 +331,47 @@ pub(super) fn shrink_open(table: &HandleTable, target: usize) -> usize {
         }
         freed += taken;
     }
-    let mut at = 0;
-    while freed < target {
-        let mut pages = [None; STEP];
-        let room = STEP.min(target - freed);
-        let taken = {
-            let _instance =
-                narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-            let handles = table.lock();
-            let Some(object) = handles.closed.get(at).map(TcbWeak::upgrade) else {
-                break;
-            };
-            let taken = object.as_ref().map_or(0, |object| {
-                object.take_unneeded(GemObject::only_vms_hold(object), &mut pages[..room])
-            });
-            // The VM may have let go of the object, which then goes with this
-            // reference: not under the lock.
-            drop(handles);
-            drop(object);
-            taken
-        };
-        for frame in pages.into_iter().flatten() {
-            free_frame(frame);
-        }
-        if taken == 0 {
-            at += 1;
-        }
-        freed += taken;
-    }
     freed
 }
 
 /// Look at up to `objects` objects from handle `first` on, and take pages of the
 /// first that has some to give. Returns how many, and the handle to go on from.
 fn take_step(
-    handles: &Handles,
+    handles: &mut Handles,
     first: u32,
     objects: usize,
     pages: &mut [Option<PhysFrame>],
 ) -> (usize, Option<u32>) {
     let mut next = None;
+    let mut found = None;
     for (&handle, object) in handles.objects.range(first..).take(objects) {
-        // Whoever else holds the object, a mapping of the CPU or a call under way,
-        // may know its pages. Nobody gets another reference without this lock but
-        // from the mapping of a VM, and a job pins the object before it looks.
-        let taken = object.take_unneeded(GemObject::only_vms_hold(object), pages);
+        // Whoever else holds the object, a job, a mapping or a call under way, may
+        // know its pages. Nobody gets another reference without this lock.
+        let unused = TcbArc::strong_count(object) == 1;
+        let (taken, purged) = object.take_unneeded(unused, pages);
         if taken != 0 {
-            return (taken, Some(handle));
+            found = Some((taken, if purged { object.size() } else { 0 }));
+            next = Some(handle);
+            break;
         }
         next = handle.checked_add(1);
     }
-    (0, next)
+    let Some((taken, size)) = found else {
+        return (0, next);
+    };
+    handles.bytes -= size;
+    (taken, next)
 }
 
 impl GemObject {
     /// Take pages of a DONTNEED object that is `unused`, which purges it, or of
-    /// one already purged. Returns how many.
-    fn take_unneeded(&self, unused: bool, pages: &mut [Option<PhysFrame>]) -> usize {
+    /// one already purged. Returns how many, and whether this purged it.
+    fn take_unneeded(&self, unused: bool, pages: &mut [Option<PhysFrame>]) -> (usize, bool) {
         let purge = match self.purgeable.load(Ordering::Acquire) {
-            1 if unused => true,
+            1 if unused && self.may_purge() => true,
             2 => false,
-            _ => return 0,
+            _ => return (0, false),
         };
-        // As for a move: no job gets its fence or its pin on the object meanwhile.
-        let _reservation = purge.then(|| super::RESERVATIONS.lock());
-        if purge && !self.may_purge() {
-            return 0;
-        }
         let mut backing = self.backing.lock();
         if purge {
             // PURGED before the pages go: a WILLNEED at the same time must not
@@ -405,12 +379,13 @@ impl GemObject {
             if backing.vram.is_some()
                 || !backing.foreign.is_empty()
                 || backing.frames.is_empty()
+                || self.dma_pins.load(Ordering::Acquire) != 0
                 || self
                     .purgeable
                     .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
                     .is_err()
             {
-                return 0;
+                return (0, false);
             }
         }
         let mut taken = 0;
@@ -422,7 +397,7 @@ impl GemObject {
             taken += 1;
         }
         self.recount(&backing);
-        taken
+        (taken, purge)
     }
 }
 

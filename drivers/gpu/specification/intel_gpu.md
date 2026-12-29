@@ -8080,14 +8080,10 @@ code is `intel_gpu_xe_svm.rs` (`intel_gpu_xe_vm::svm`).
   `retained_ptr` must start zeroed). With no per-VMA purgeable state,
   DONTNEED is recorded only when the range covers every mapping of the
   object and no other VM maps it, and never for imported, PRIME-attached
-  or USERPTR objects. The kernel's reclaim and other opens' allocations take
-  the system write-back pages of such an object while nothing but its handle
-  and VM mappings holds it and no job uses it (`xe_bo_shrink`); one that has
-  to leave VRAM is purged there instead of copied (`xe_ttm_bo_purge`). In a
-  job built afterwards the purged object is scratch pages, or not mapped in a
-  VM without them (`xe_pt_stage_bind`), and a GPU fault on it is EACCES
-  there. Write-combining pages and CPU-mapped objects are not purged, and
-  `HAS_PURGING_SUPPORT` stays unadvertised. NARF refuses compressed PAT
+  or USERPTR objects; the shrinker reclaims system write-back frames only,
+  once unbound and solely handle-owned, under same-open allocation
+  pressure (no global reclaim hook, no VRAM/WC purge, and
+  `HAS_PURGING_SUPPORT` stays unadvertised). NARF refuses compressed PAT
   indices and sets no `XE_USM_PPGTT_PTE_AE`, so atomic advice changes
   nothing else.
 - **Invalidation.** Callbacks do not block. An invalidated range is left out
@@ -8113,17 +8109,15 @@ Fixtures: `drivers/gpu/intel_gpu_xe`:
 `smoke_xe_usm_asids_fault_queue_and_ppgtt_invalidation`,
 `smoke_xe_madvise_args_split_zap_and_autoreset`,
 `smoke_xe_madvise_without_svm_and_battlemage_system_pages`,
-`smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged`,
-`smoke_xe_purges_a_buffer_that_a_vm_maps`,
-`smoke_vram_evict_purges_dontneed_without_a_copy`;
+`smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged`;
 `drivers/gpu/intel_gpu_user`:
 `smoke_xe_svm_gpu_fault_populates_zaps_and_refaults` and
 `smoke_xe_svm_guc_fault_rebinds_running_job_and_acks` (Lunar Lake GT model).
 Not done: the ADS UM queues (so firmware delivers no fault), faults from the
 standalone media GT, zapping running jobs' PTEs on a CPU invalidation (they
 keep their pins, as for USERPTR), VRAM migration, per-VMA purgeable
-state (partial-range DONTNEED), purge of write-combining pages and of
-CPU-mapped objects, and a silicon run.
+state (partial-range DONTNEED), a global purgeable reclaim hook,
+VRAM/WC purge, and a silicon run.
 
 ### Pinned USERPTR pages survive reclaim — native fixtures added
 

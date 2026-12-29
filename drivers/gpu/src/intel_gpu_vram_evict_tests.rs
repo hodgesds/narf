@@ -280,57 +280,6 @@ kernel_test_in!(
     smoke_dg2_vram_evict_saves_flat_ccs_and_migrates_back
 );
 
-/// xe_bo_move of a DONTNEED buffer out of VRAM: its contents are dropped, not
-/// copied, and it gets no memory again (xe_gpuvm_validate).
-fn smoke_vram_evict_purges_dontneed_without_a_copy() -> TestResult {
-    let (frame, pool, backend, info) = evict_fixture(GtPlatform::Battlemage, 0xdfc);
-    let file = RenderFile::new();
-    let user = Cpu::new();
-    let epoch = backend.status().unwrap().epoch;
-    let handle = create_vram_bo(&file, &info, &user, 65536, 2).unwrap();
-    let object = file.gem.object(handle).unwrap();
-    assert!(object.madvise_purgeable(true));
-    let evict = || {
-        poll_now(crate::intel_gpu_gem::GemObject::evict_to_system(
-            &object,
-            backend.as_ref(),
-            epoch,
-            false,
-        ))
-    };
-    assert_eq!(evict(), Ok(65536));
-    assert_eq!(pool.used(), 0);
-    assert_eq!(backend.copies.load(Ordering::Relaxed), 0);
-    assert!(object.is_purged() && !object.is_vram());
-    assert!(!object.madvise_purgeable(false));
-    assert_eq!(object.read(0, &mut [0; 4]), Err(FsError::BadAddress));
-    assert_eq!(evict(), Ok(0));
-    assert_eq!(
-        poll_now(crate::intel_gpu_gem::GemObject::migrate_to_vram(
-            &object,
-            backend.as_ref(),
-            &pool,
-            true,
-            epoch,
-        )),
-        Err(FsError::Unsupported)
-    );
-    assert_eq!(pool.used(), 0);
-
-    drop(object);
-    drop(file);
-    drop(info);
-    drop(backend);
-    drop(pool);
-    vram_clear::fixture_finish();
-    narf_memory::frame::free_pages(frame, 6);
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/gpu/intel_gpu_xe",
-    smoke_vram_evict_purges_dontneed_without_a_copy
-);
-
 fn smoke_bmg_vram_oom_eviction_exec_remigration_and_suspend_drain() -> TestResult {
     let (frame, pool, backend, info) = evict_fixture(GtPlatform::Battlemage, 0xdfc);
     let file = RenderFile::new();
