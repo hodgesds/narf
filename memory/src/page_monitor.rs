@@ -433,7 +433,6 @@ impl AddressSpace {
         let mut stats = MemSizeStats::default();
         let mut pages = [PageView::default(); 64];
         let locked = region.perms.contains(RegionPerms::LOCKED);
-        let mergeable = region.perms.contains(RegionPerms::MERGEABLE);
         let end = region.base.as_u64().saturating_add(region.len);
         let mut at = self.next_populated(region.base.as_u64(), end);
         while at < end {
@@ -443,8 +442,7 @@ impl AddressSpace {
             }
             self.page_views(VirtAddr::new(at), &mut pages[..count]);
             for page in &pages[..count] {
-                let ksm = mergeable
-                    && page.sharers > 1
+                let ksm = page.is(PageView::PRESENT)
                     && crate::ksm::is_merged(PhysAddr::new(page.frame * PAGE));
                 stats.account(page, locked, ksm);
             }

@@ -3009,7 +3009,9 @@ fn install_demand_range(
 /// for all its owners at once ([`SharedSwapOut`]); a KSM page stays.
 #[cfg(target_arch = "x86_64")]
 fn swap_must_keep(phys: PhysAddr) -> bool {
-    crate::frame::cow::is_pinned(phys) || crate::frame::cow::count_beside_cache(phys) > 1
+    crate::frame::cow::is_pinned(phys)
+        || crate::frame::cow::count_beside_cache(phys) > 1
+        || crate::ksm::is_merged(phys)
 }
 
 /// Translate a region's permissions into the leaf flags for one USER page.
@@ -11463,8 +11465,9 @@ impl AddressSpace {
     ///   `folio_maybe_dma_pinned`);
     /// - a page that a pin or a kernel write (`access_remote`) reached while
     ///   it was `Evicting`, even if the pin is already gone;
-    /// - a page whose frame another address space still maps after a fork, or
-    ///   KSM shares: evicting it here would free nothing;
+    /// - a page whose frame another address space still maps after a fork:
+    ///   evicting it here would free nothing;
+    /// - a page that KSM merged, also with one mapping left;
     /// - a page whose leaf does not map its frame (yet);
     /// - the end of the run, if swap space is too fragmented to hold it all.
     ///
@@ -16342,6 +16345,18 @@ impl AddressSpace {
         if in_swap_transition {
             return Err(AddressSpaceError::Pinned);
         }
+        // `folio_trylock`: ksmd must not map a page that is about to move.
+        let Some(_ksm) = crate::ksm_pages::try_lock(old_phys) else {
+            return Err(AddressSpaceError::Pinned);
+        };
+        if crate::ksm::is_merged(old_phys) {
+            if crate::rmap::owner_count(old_phys) > 1 {
+                return Err(AddressSpaceError::SharedMapping);
+            }
+            if crate::frame::cow::count_beside_cache(old_phys) > 1 {
+                return Err(AddressSpaceError::Pinned);
+            }
+        }
         crate::swap_cache::give_up(old_phys);
 
         let new_frame = crate::frame::alloc_user_frame_on_strict(target_node)
@@ -16446,18 +16461,21 @@ impl AddressSpace {
                 crate::frame::PAGE_SIZE as usize,
             );
         }
+        // A page that KSM merged is one at its new place too, once that has the word of its
+        // frame.
+        let writable = user_page_writable(perms, new_phys) && !crate::ksm::is_merged(old_phys);
         // SAFETY: as above; the leaf slot is empty and the root is live.
         let map_result = unsafe {
             #[cfg(target_arch = "x86_64")]
             {
                 use crate::x86_64::paging::map_4kb;
-                let flags = user_leaf_flags(perms, user_page_writable(perms, new_phys), new_phys);
+                let flags = user_leaf_flags(perms, writable, new_phys);
                 map_4kb(self.root, page_va, new_phys, flags).map_err(|_| ())
             }
             #[cfg(target_arch = "aarch64")]
             {
                 use crate::aarch64::paging::map_4kb;
-                let flags = user_leaf_flags(perms, user_page_writable(perms, new_phys), new_phys);
+                let flags = user_leaf_flags(perms, writable, new_phys);
                 map_4kb(self.root, page_va, new_phys, flags).map_err(|_| ())
             }
         };
@@ -16599,6 +16617,11 @@ impl AddressSpace {
         if crate::frame::cow::is_pinned(old_phys) {
             return Err(AddressSpaceError::Pinned);
         }
+        // ksmd has a page that it merged by its frame too, and must not map one that is
+        // about to move.
+        let Some(_ksm) = crate::ksm_pages::try_lock(old_phys) else {
+            return Err(AddressSpaceError::NotImplemented);
+        };
         // The swap cache has it by its frame. It lets go of the page, whose slot, if an
         // entry names it, still holds the same.
         crate::swap_cache::give_up(old_phys);

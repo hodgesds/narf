@@ -1209,8 +1209,22 @@ pub fn demote(size: HugeSize, count: u64, nid: Option<usize>) -> Result<u64, Hug
 pub fn install_policy_nodes_hook(f: fn() -> Option<u64>); // nr_hugepages_mempolicy
 
 // `ksm` module: kernel samepage merging (`mm/ksm.c`). A merged page is a
-// COW-shared frame write-protected in every mapping, plus one reference
-// held by the stable tree, so a write always splits it.
+// COW-shared frame, write-protected in every mapping, and marked as merged in
+// the word of its frame until it is freed. `cow::sharers` takes such a page for
+// nobody's own, so a write always splits it. The stable tree has no reference to
+// it: it goes with its last mapping, and ksmd drops the node later.
+// `ksm_pages` (crate-private) knows the frame of each node (`ksm_get_folio`),
+// moves the node with a page that migrates (`folio_migrate_ksm`), and lets
+// reclaim and migration lock a page against ksmd (`folio_trylock`).
+// There is a tree for each memory node with `merge_across_nodes` 0. Nodes with
+// the same contents form a chain where `max_page_sharing` leaves no room.
+/// `folio_test_ksm`.
+pub fn is_merged(phys: PhysAddr) -> bool;
+/// For `mremap`, which does not move merged pages (`prep_move_vma`): whether the
+/// range has any, or the zero page of `use_zero_pages`, and to give it pages of
+/// its own. The second waits for memory; no lock may be held.
+pub fn has_merged_pages(aspace: &AddressSpace, base: u64, len: u64) -> bool;
+pub fn unshare_range(aspace: &AddressSpace, base: u64, len: u64) -> Result<(), KsmError>;
 /// `ksm_madvise`: set or clear `RegionPerms::MERGEABLE` (`VM_MERGEABLE`)
 /// on the compatible regions of the range; clearing unshares their KSM
 /// pages (`break_ksm`). Holes are the caller's `-ENOMEM`.
@@ -1312,6 +1326,9 @@ impl UserPagePin {
 /// parent's write while the child has the page mapped (hugetlb_wp).
 /// Physical migration to another node rejects pinned backing with
 /// AddressSpaceError::Pinned (move_pages reports per-page EBUSY).
+/// migrate::migrate_shared_frame moves a page to a node for all its mappings, which
+/// move_pages asks for a page that KSM merged with MPOL_MF_MOVE_ALL; without that flag
+/// such a page is EACCES.
 /// Reclaim and compaction never move or drop a pinned base page (Linux
 /// folio_maybe_dma_pinned; NARF's pin count is exact, `cow::is_pinned`):
 ///   - swap_out_private_batch skips it and swaps the rest of the batch; the

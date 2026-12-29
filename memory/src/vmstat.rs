@@ -252,7 +252,7 @@ pub(crate) const REFERENCED: u32 = 1 << 27;
 /// `PG_readahead`: it came back from swap beside another one, and nobody has been seen
 /// to use it.
 pub(crate) const READAHEAD: u32 = 1 << 26;
-/// `folio_test_ksm`: KSM merged it, and it is in the stable tree.
+/// `folio_test_ksm`: KSM merged it. It stays as it is until it is freed.
 pub(crate) const KSM: u32 = 1 << 25;
 /// `PG_workingset`: it was active once ([`crate::workingset`]).
 pub(crate) const WORKINGSET: u32 = 1 << 24;

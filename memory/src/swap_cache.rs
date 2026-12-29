@@ -663,7 +663,12 @@ pub(crate) fn has_up_to_date(entry: SwapPte) -> bool {
 /// half full, or the area is so quick that the slot is not worth keeping.
 ///
 /// The caller keeps its entry from being copied until the page is mapped.
+///
+/// A page that KSM merged is never written to, so it is nobody's alone.
 pub(crate) fn make_private(page: &CachedPage, free: bool) -> bool {
+    if crate::ksm::is_merged(page.phys) {
+        return false;
+    }
     let mut swap = SWAP.lock();
     let free = free || swap.is_half_full();
     let Some((entry, refs)) = state_of(&mut swap, page.phys) else {
@@ -690,7 +695,7 @@ pub(crate) fn make_private(page: &CachedPage, free: bool) -> bool {
 ///
 /// The caller holds the lock of the mapping, which keeps the page there.
 pub(crate) fn reuse(phys: PhysAddr) -> bool {
-    if !is_cached(phys) {
+    if !is_cached(phys) || crate::ksm::is_merged(phys) {
         return false;
     }
     let leaving = {

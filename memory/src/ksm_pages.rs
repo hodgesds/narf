@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+// Linux references (v7.4): mm/ksm.c (`ksm_get_folio`, `folio_set_stable_node`,
+// `folio_migrate_ksm`).
+
+//! The pages that KSM merged, and the node of the stable tree that each has.
+//!
+//! The tree has no reference to its pages, so that reclaim frees one, and a write or an exit
+//! gives one back, without waiting for ksmd to come by. A node names the frame of its page,
+//! and the word of the frame says that it holds a merged page ([`KSM`]). That mark goes when
+//! the frame is freed, and nothing but [`add`] and [`migrate`] sets it, which also see to it
+//! that no other node names the frame. So a node whose frame has the mark has its page, and
+//! any other is stale ([`get`]).
+//!
+//! Reclaim and migration lock the page that they are at work on ([`try_lock`], Linux
+//! `folio_trylock`). ksmd takes a reference to a page only while nobody has it locked, and
+//! they look at the references once they have it locked, so one of the two gives way.
+//!
+//! The lock here is taken inside those of KSM's trees and of an address space, and waits for
+//! none but those of the frame counts.
+
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
+
+use crate::frame::{cow, free_frame, PhysFrame, PAGE_SIZE};
+use crate::vmstat::KSM;
+use crate::PhysAddr;
+
+/// The number of a node.
+pub(crate) type NodeId = u32;
+
+/// The end of a chain.
+const END: NodeId = NodeId::MAX;
+
+#[derive(Copy, Clone, Debug)]
+struct NodePage {
+    /// `stable_node->kpfn`, as an address. 0: the page is known to be gone, or there is no
+    /// such node.
+    frame: u64,
+    /// The next node in the row of the table, or the next unused number.
+    next: NodeId,
+    locked: bool,
+    /// It was removed while somebody had it locked, who gives the number back.
+    removed: bool,
+}
+
+/// The nodes by number, and by frame through a hash table of chains.
+#[derive(Debug)]
+struct Pages {
+    nodes: TcbVec<NodePage>,
+    unused: NodeId,
+    rows: TcbVec<NodeId>,
+}
+
+static PAGES: IrqSafeSpinLock<Pages> = IrqSafeSpinLock::new(Pages {
+    nodes: TcbVec::new(),
+    unused: END,
+    rows: TcbVec::new(),
+});
+
+/// KSM has merged a page since boot. Lets who asks pass by without a look at the frame
+/// where it never did.
+static USED: AtomicBool = AtomicBool::new(false);
+
+/// `folio_test_ksm`: whether KSM merged the page at `phys`. Such a page is never written to.
+#[inline]
+pub fn is_merged(phys: PhysAddr) -> bool {
+    USED.load(Ordering::Relaxed) && cow::frame_memcg_word(phys) & KSM != 0
+}
+
+impl Pages {
+    fn row(&self, frame: u64) -> usize {
+        let hash = (frame / PAGE_SIZE).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        (hash >> 32) as usize & (self.rows.len() - 1)
+    }
+
+    fn find(&self, frame: u64) -> Option<NodeId> {
+        if self.rows.is_empty() || frame == 0 {
+            return None;
+        }
+        let mut at = self.rows[self.row(frame)];
+        while at != END {
+            let node = self.nodes[at as usize];
+            if node.frame == frame {
+                return Some(at);
+            }
+            at = node.next;
+        }
+        None
+    }
+
+    fn link(&mut self, id: NodeId, frame: u64) {
+        let row = self.row(frame);
+        let next = core::mem::replace(&mut self.rows[row], id);
+        let node = &mut self.nodes[id as usize];
+        node.frame = frame;
+        node.next = next;
+    }
+
+    /// Take the node out of its row. It has no frame then.
+    fn unlink(&mut self, id: NodeId) {
+        let NodePage { frame, next, .. } = self.nodes[id as usize];
+        if frame == 0 {
+            return;
+        }
+        let row = self.row(frame);
+        if self.rows[row] == id {
+            self.rows[row] = next;
+        } else {
+            let mut at = self.rows[row];
+            while self.nodes[at as usize].next != id {
+                at = self.nodes[at as usize].next;
+            }
+            self.nodes[at as usize].next = next;
+        }
+        self.nodes[id as usize].frame = 0;
+    }
+
+    /// As many rows as nodes, at least.
+    fn grow(&mut self) {
+        const LEAST: usize = 64;
+        if self.nodes.len() < self.rows.len() {
+            return;
+        }
+        let rows = (self.rows.len() * 2).max(LEAST);
+        self.rows.clear();
+        self.rows.resize(rows, END);
+        for id in 0..self.nodes.len() {
+            let frame = self.nodes[id].frame;
+            if frame != 0 {
+                self.link(id as NodeId, frame);
+            }
+        }
+    }
+
+    /// The number of a node without a frame is there to be used again.
+    fn give_back(&mut self, id: NodeId) {
+        let unused = core::mem::replace(&mut self.unused, id);
+        self.nodes[id as usize].next = unused;
+    }
+
+    fn has_page(&self, id: NodeId) -> bool {
+        self.nodes.get(id as usize).is_some_and(|node| {
+            node.frame != 0 && {
+                let phys = PhysAddr::new(node.frame);
+                cow::frame_memcg_word(phys) & KSM != 0 && cow::count(phys) != 0
+            }
+        })
+    }
+}
+
+/// Mark the page at `phys` as one that KSM merged, and return its new node. The caller has a
+/// reference to the page, and has made it read-only for all who have it mapped. `Err`: this
+/// node had an earlier page in the frame, and has to be removed first.
+pub(crate) fn add(phys: PhysAddr) -> Result<NodeId, NodeId> {
+    let mut pages = PAGES.lock();
+    if let Some(stale) = pages.find(phys.raw()) {
+        return Err(stale);
+    }
+    let id = if pages.unused == END {
+        let id = pages.nodes.len() as NodeId;
+        pages.nodes.push(NodePage {
+            frame: 0,
+            next: END,
+            locked: false,
+            removed: false,
+        });
+        pages.grow();
+        id
+    } else {
+        let id = pages.unused;
+        pages.unused = pages.nodes[id as usize].next;
+        id
+    };
+    pages.link(id, phys.raw());
+    USED.store(true, Ordering::Relaxed);
+    cow::change_frame_word(phys, |word| (word != 0).then_some(word | KSM));
+    Ok(id)
+}
+
+/// The node `id` is no more. If its page is still there it stays a merged one, which nobody
+/// writes to, but it has no node (`folio_set_stable_node` with `NULL`).
+pub(crate) fn remove(id: NodeId) {
+    let mut pages = PAGES.lock();
+    pages.unlink(id);
+    if pages.nodes[id as usize].locked {
+        pages.nodes[id as usize].removed = true;
+    } else {
+        pages.give_back(id);
+    }
+}
+
+/// What [`get`] found.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Got {
+    /// The page, with a reference for the caller.
+    Page(PhysAddr),
+    /// Somebody has it locked.
+    Busy,
+    /// It was freed.
+    Gone,
+}
+
+/// The page of the node `id` (`ksm_get_folio` with `KSM_GET_FOLIO_TRYLOCK`).
+pub(crate) fn get(id: NodeId) -> Got {
+    let phys = {
+        let pages = PAGES.lock();
+        let Some(&node) = pages.nodes.get(id as usize) else {
+            return Got::Gone;
+        };
+        if node.locked {
+            return Got::Busy;
+        }
+        if !pages.has_page(id) {
+            return Got::Gone;
+        }
+        let phys = PhysAddr::new(node.frame);
+        if !cow::inc_ref_if_counted(phys) {
+            return Got::Gone;
+        }
+        phys
+    };
+    if is_merged(phys) {
+        return Got::Page(phys);
+    }
+    // It went before the reference was there. The frame is somebody else's.
+    free_frame(PhysFrame::new(phys));
+    Got::Gone
+}
+
+/// Whether the page of the node `id` was freed.
+pub(crate) fn is_gone(id: NodeId) -> bool {
+    let pages = PAGES.lock();
+    !(pages.has_page(id) || pages.nodes.get(id as usize).is_some_and(|node| node.locked))
+}
+
+/// The node of the merged page at `phys` (`folio_stable_node`).
+pub(crate) fn node_of(phys: PhysAddr) -> Option<NodeId> {
+    if !is_merged(phys) {
+        return None;
+    }
+    PAGES.lock().find(phys.raw())
+}
+
+/// A page that ksmd leaves alone until this is dropped.
+#[derive(Debug)]
+#[must_use = "the page is unlocked when this is dropped"]
+pub(crate) struct PageLock(Option<NodeId>);
+
+/// Lock the page at `phys`, if KSM merged it. `None`: somebody else has it locked. The
+/// caller then looks how many references there are.
+pub(crate) fn try_lock(phys: PhysAddr) -> Option<PageLock> {
+    if !is_merged(phys) {
+        return Some(PageLock(None));
+    }
+    let mut pages = PAGES.lock();
+    let Some(id) = pages.find(phys.raw()) else {
+        return Some(PageLock(None));
+    };
+    let node = &mut pages.nodes[id as usize];
+    if core::mem::replace(&mut node.locked, true) {
+        return None;
+    }
+    Some(PageLock(Some(id)))
+}
+
+impl Drop for PageLock {
+    fn drop(&mut self) {
+        if let Some(id) = self.0 {
+            let mut pages = PAGES.lock();
+            let node = &mut pages.nodes[id as usize];
+            node.locked = false;
+            if core::mem::take(&mut node.removed) {
+                pages.give_back(id);
+            }
+        }
+    }
+}
+
+/// The merged page at `old` is at `new` from now on (`folio_migrate_ksm`): its node follows
+/// it, and so does the word of its frame, which this returns. The caller has it locked.
+pub(crate) fn migrate(old: PhysAddr, new: PhysAddr) -> u32 {
+    let mut pages = PAGES.lock();
+    // What an earlier page of the new frame has left behind.
+    if let Some(stale) = pages.find(new.raw()) {
+        pages.unlink(stale);
+    }
+    if let Some(id) = pages.find(old.raw()) {
+        pages.unlink(id);
+        pages.link(id, new.raw());
+    }
+    cow::transfer_frame_memcg(old, new)
+}

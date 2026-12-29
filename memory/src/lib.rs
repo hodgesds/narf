@@ -65,6 +65,7 @@ pub mod kasan;
 pub mod kaslr;
 pub mod kmem;
 pub mod ksm;
+mod ksm_pages;
 pub mod kstack;
 #[cfg(target_arch = "x86_64")]
 pub mod kvm_pv;

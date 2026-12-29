@@ -6,13 +6,13 @@
 //! `ksm_madvise` VMA update, `write_protect_page`, `replace_page` and
 //! `break_ksm`, written against the region table.
 //!
-//! A merged page is an ordinary COW-shared frame: every mapping holds one
-//! frame reference and the KSM stable tree holds one more, so the frame
-//! never drops to a single owner while it is a KSM page and every write
-//! to it takes the COW split (`cow_split_mode`), as Linux never reuses a
-//! KSM folio in place. A region gets the `COW` marker the first time one
-//! of its pages is write-protected for merging, the state fork leaves
-//! every private region in.
+//! A merged page is an ordinary COW-shared frame, of which every mapping holds
+//! one reference. It is marked as merged for as long as it lives, and
+//! [`crate::frame::cow::sharers`] never takes such a page for a mapping's own.
+//! So every write to it takes the COW split (`cow_split_mode`), also when a
+//! single mapping is left, as Linux never reuses a KSM folio in place. A region
+//! gets the `COW` marker the first time one of its pages is write-protected for
+//! merging, the state fork leaves every private region in.
 
 use alloc::vec::Vec;
 
@@ -99,14 +99,28 @@ impl AddressSpace {
             .any(|r| r.perms.contains(RegionPerms::MERGEABLE))
     }
 
-    /// `[base, end)` of every region, for the whole-space flag updates of
-    /// `PR_SET_MEMORY_MERGE`.
-    pub(crate) fn ksm_region_spans(&self) -> Vec<(u64, u64)> {
-        self.regions
-            .lock()
-            .iter()
-            .map(|r| (r.base.as_u64(), r.base.as_u64().saturating_add(r.len)))
-            .collect()
+    /// The parts of `[lo, hi)` that `VM_MERGEABLE` regions cover, in order.
+    pub(crate) fn ksm_mergeable_spans(&self, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+        let mut spans = Vec::new();
+        self.regions.lock().for_each_overlapping(lo, hi, |r| {
+            if r.perms.contains(RegionPerms::MERGEABLE) {
+                let base = r.base.as_u64();
+                spans.push((base.max(lo), base.saturating_add(r.len).min(hi)));
+            }
+        });
+        spans
+    }
+
+    /// Whether a private page in `[lo, hi)` is one that `is_ksm` names.
+    pub(crate) fn ksm_has_page(&self, lo: u64, hi: u64, is_ksm: impl Fn(PhysAddr) -> bool) -> bool {
+        self.regions.lock().overlapping_any(lo, hi, |r| {
+            let base = r.base.as_u64();
+            let first = (lo.saturating_sub(base) >> 12) as usize;
+            let end = ((hi.min(base.saturating_add(r.len)) - base) >> 12) as usize;
+            !r.perms.contains(RegionPerms::SHARED)
+                && (r.phys.indexed_range(first, end))
+                    .any(|(_, phys)| phys.raw() != 0 && is_ksm(*phys))
+        })
     }
 
     /// The first resident page at or after `from` in a mergeable region.
@@ -127,6 +141,10 @@ impl AddressSpace {
                 }
                 budget -= 1;
                 if phys.raw() == 0 || g.swap_pages.contains_key(&va) || g.guard_pages.contains(va) {
+                    continue;
+                }
+                // It is no anonymous page (`vm_normal_page`).
+                if crate::ksm::is_zero_page(*phys) {
                     continue;
                 }
                 return KsmCursor::Page(va, *phys);
@@ -215,8 +233,8 @@ impl AddressSpace {
             }
         }
         self.notify_invalidate(va, va + 4096, MmuNotifierEvent::Clear);
-        // `folio_free_swap`: a page that is about to be merged needs no slot.
-        crate::swap_cache::give_up(expected);
+        // The swap cache may have the page and keep it: that it does not change is what
+        // both of them need.
         crate::frame::cow::inc_ref(expected);
         // SAFETY: caller contract; the region lock is held.
         if unsafe { self.ksm_reinstall(va, perms, expected) } {
@@ -259,6 +277,7 @@ impl AddressSpace {
             return false;
         };
         r.store_backing(idx, kpage);
+        crate::swap_cache::mapped(kpage);
         crate::rmap::remove(old, self.root, VirtAddr::new(va));
         crate::rmap::add(kpage, self.root, VirtAddr::new(va));
         self.mark_if_locked(perms, kpage, va);
