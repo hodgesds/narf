@@ -110,7 +110,6 @@ unsafe extern "C" {
     fn narf_preempt_disable();
     fn narf_preempt_enable();
     fn narf_printk(ptr: *const u8, len: usize) -> i32;
-    fn narf_monotonic_ns() -> u64;
     fn narf_register_device_pm(dev: u64, callback: usize, cookie: u64) -> i32;
     #[allow(clippy::too_many_arguments)]
     fn narf_register_usb_driver(
