@@ -54,6 +54,12 @@ use crate::icmp_err::ErrorRx;
 use crate::ipv6::tx_headers::{flowinfo, TxHeaders};
 use crate::rx_headers::RxHeaders;
 
+/// `NEXTHDR_NONE`: nothing follows.
+const NEXTHDR_NONE: u8 = 59;
+const IPPROTO_ESP: u8 = 50;
+const IPPROTO_AH: u8 = 51;
+const IPPROTO_COMP: u8 = 108;
+
 /// Result of walking the next-header chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct L4 {
@@ -3062,7 +3068,13 @@ fn dispatch_l4(
         });
     let known = matches!(
         proto,
-        NEXT_HEADER_ICMPV6 | NEXT_HEADER_UDP | NEXT_HEADER_TCP
+        NEXT_HEADER_ICMPV6
+            | NEXT_HEADER_UDP
+            | NEXT_HEADER_TCP
+            | NEXTHDR_NONE
+            | IPPROTO_ESP
+            | IPPROTO_AH
+            | IPPROTO_COMP
     );
     let what = if known || raw {
         Ip6::InDelivers
@@ -3085,8 +3097,36 @@ fn dispatch_l4(
             };
             handle_tcp6(net_ns_id, src_ip, dst_ip, l4, rx, csum_unnecessary)
         }
-        _ => raw,
+        // `ipv6_nodata_rcv`.
+        NEXTHDR_NONE => true,
+        // `xfrm6_rcv` without any state.
+        IPPROTO_ESP | IPPROTO_AH | IPPROTO_COMP => raw,
+        _ if raw => true,
+        _ => {
+            // `ICMPV6_UNK_NEXTHDR`.
+            if err_ctx.l2_dst != L2Dst::Multicast {
+                let place = next_header_at(err_ctx.invoking, transport) as u32;
+                let kind = Icmp6ErrorKind::ParameterProblem(1, place);
+                let _ = send_icmp6_error_in(net_ns_id, iface, dst_ip, kind, err_ctx.invoking);
+            }
+            false
+        }
     }
+}
+
+/// `IP6CB(skb)->nhoff`: where `packet`, whose upper layer is at `transport`, has the number of
+/// that.
+fn next_header_at(packet: &[u8], transport: usize) -> usize {
+    let (mut place, mut at) = (6, IPV6_HDR_LEN);
+    while at < transport {
+        let len = match packet.get(place) {
+            Some(&NEXT_HEADER_FRAGMENT) => 0,
+            _ => usize::from(packet.get(at + 1).copied().unwrap_or(0)),
+        };
+        place = at;
+        at += (len + 1) * 8;
+    }
+    place
 }
 
 fn handle_tcp6(

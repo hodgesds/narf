@@ -947,6 +947,7 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
         udp_in_errors: mem.udp4.rcvbuf + mem.udp4.mem,
         udp_rcvbuf_errors: mem.udp4.rcvbuf,
         udp_mem_errors: mem.udp4.mem,
+        ip_in_unknown_protos: narf_net::ip_unknown::count_in(net_ns_id),
         ip_reasm_timeout: reasm.timeout,
         ip_reasm_reqds: reasm.reqds,
         ip_reasm_oks: reasm.oks,

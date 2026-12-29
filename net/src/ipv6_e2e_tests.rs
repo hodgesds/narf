@@ -60,6 +60,7 @@ mod defer_accept;
 mod route_metrics;
 mod time_wait;
 mod txhash;
+mod unknown_protocol;
 
 // ── TX-capture cell ─────────────────────────────────────────────────
 //

@@ -7,6 +7,7 @@ use super::send_ctl::{HeaderOptions, Ipc4};
 use super::*;
 use narf_net::icmp_sock::EchoSendOpts;
 use narf_net::ip_options::RxOptions;
+use narf_net::pkt::EthHeader;
 use narf_net::sock_tstamp::TxReq;
 
 impl SocketFile {
@@ -145,14 +146,13 @@ impl SocketFile {
 
 /// raw_local_deliver → raw_v4_input. Match every receiver, including the
 /// sender on a local route. Remote transmits never enter this input path.
-pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, bytes: &[u8]) {
+/// Returns whether the packet is for a socket, which may have no room for it.
+pub(super) fn deliver(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8]) -> bool {
     let Some((ip, payload)) = narf_net::pkt::parse_ipv4(bytes) else {
-        return;
+        return false;
     };
     let is_icmp = ip.protocol == narf_net::pkt::IP_PROTO_ICMP;
-    if is_icmp && payload.len() < 8 {
-        return;
-    }
+    let mut wanted = false;
     let ifindex = narf_net::iface::ifindex_of(device).unwrap_or(0);
     let src = u32::from_be_bytes(ip.src_ip);
     let dst = u32::from_be_bytes(ip.dst_ip);
@@ -179,11 +179,16 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, byt
         else {
             continue;
         };
-        if (*local_addr != 0 && *local_addr != dst)
-            || peer.is_some_and(|(peer, _)| peer != src)
-            || *rx_bytes >= limit
-            || (is_icmp && payload[0] < 32 && *icmp_filter & (1u32 << payload[0]) != 0)
-        {
+        let for_socket =
+            (*local_addr == 0 || *local_addr == dst) && peer.is_none_or(|(peer, _)| peer == src);
+        if !for_socket {
+            continue;
+        }
+        wanted = true;
+        // `icmp_filter`: a message without a whole header is for nobody.
+        let filtered =
+            || payload.len() < 8 || payload[0] < 32 && *icmp_filter & (1u32 << payload[0]) != 0;
+        if *rx_bytes >= limit || (is_icmp && filtered()) {
             continue;
         }
         let kept = if let Some(filter) = filter {
@@ -261,4 +266,5 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, byt
     if delivered {
         narf_net::readiness::notify(0);
     }
+    wanted
 }

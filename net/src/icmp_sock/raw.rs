@@ -10,12 +10,29 @@ use narf_lib::sync::OnceLock;
 
 const ENETUNREACH: i32 = narf_lib::errno::ENETUNREACH as i32;
 
-type RxHook = fn(u64, &str, &crate::pkt::EthHeader, &[u8]);
+/// `raw_v4_input` for an IPv4 packet that came to a device of a namespace: whether a socket
+/// wants it.
+type RxHook = fn(u64, &str, &crate::pkt::EthHeader, &[u8]) -> bool;
 static RX: OnceLock<RxHook> = OnceLock::new();
+/// A bit for each protocol that there was a raw socket of: packets of the others cost nothing.
+static SOCKETS_OF: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// A bit for each protocol that a raw socket was opened for since the boot: packets of the
-/// others are not looked at twice.
-static OPENED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// There is a raw socket of `protocol`: `hook` gets the packets of it.
+pub fn install_rx_hook(protocol: u8, hook: RxHook) {
+    let _ = RX.set(hook);
+    let bit = 1 << (protocol % 64);
+    SOCKETS_OF[usize::from(protocol / 64)].fetch_or(bit, Ordering::Release);
+}
+
+/// `raw_local_deliver`: `ip`, a whole packet for this host, goes to the raw sockets of its
+/// protocol. Returns whether there is one that it is for.
+pub(crate) fn deliver_rx(ns: u64, device: &str, eth: &crate::pkt::EthHeader, ip: &[u8]) -> bool {
+    let Some(protocol) = ip.get(9).copied() else {
+        return false;
+    };
+    let sockets = SOCKETS_OF[usize::from(protocol / 64)].load(Ordering::Acquire);
+    sockets & (1 << (protocol % 64)) != 0 && RX.get().is_some_and(|hook| hook(ns, device, eth, ip))
+}
 
 /// `IPPROTO_RAW`.
 const PROTO_RAW: u8 = 255;
@@ -28,28 +45,6 @@ impl Protocol {
     /// `None` for a number that no header has room for.
     pub fn from_number(number: u32) -> Option<Self> {
         u8::try_from(number).ok().map(Self)
-    }
-
-    fn bit(self) -> (&'static AtomicU64, u64) {
-        (&OPENED[usize::from(self.0 / 64)], 1 << (self.0 % 64))
-    }
-
-    /// There is a raw socket for this protocol, and `hook` hands packets to the sockets.
-    pub fn install_rx_hook(self, hook: RxHook) {
-        let _ = RX.set(hook);
-        let (word, bit) = self.bit();
-        word.fetch_or(bit, Ordering::Release);
-    }
-
-    /// `raw_local_deliver`.
-    pub(crate) fn deliver_rx(self, ns: u64, device: &str, eth: &crate::pkt::EthHeader, ip: &[u8]) {
-        let (word, bit) = self.bit();
-        if word.load(Ordering::Acquire) & bit == 0 {
-            return;
-        }
-        if let Some(hook) = RX.get() {
-            hook(ns, device, eth, ip);
-        }
     }
 }
 

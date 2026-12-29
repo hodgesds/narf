@@ -2566,7 +2566,7 @@ interfaces and routes and traverses that namespace's `LOCAL_OUT` and
 `POST_ROUTING` netfilter hooks.
 `icmp_sock::raw::send` transmits the supplied ICMP or UDP bytes through IPv4 output,
 using the socket's namespace, bound source, output interface and PMTU mode.
-`icmp_sock::raw::Protocol::install_rx_hook` registers the protocol's socket
+`icmp_sock::raw::install_rx_hook` registers the protocol's socket
 fanout. It receives the complete reassembled IPv4 datagram after LOCAL_IN
 and before the normal ICMP or UDP handler.
 
@@ -2615,6 +2615,10 @@ delivered (`ip_options`, `__ip_options_compile`): each has to be as long as it s
 have room where its pointer leads. The host writes its address into a record of the route,
 and the time into timestamps, and counts itself where a timestamp has no room. What is wrong
 is told to the sender with the place of the byte (Parameter Problem).
+A packet for this host of a protocol that has neither a receiver here nor a raw socket is
+answered with Protocol Unreachable (`ip_unknown`, `ip_protocol_deliver_rcu`), or over IPv6
+with a Parameter Problem that names the place of the number (`ICMPV6_UNK_NEXTHDR`), and
+counted (`InUnknownProtos`, `Ip6InUnknownProtos`).
 
 Received packets with a loopback address are martians unless they arrived on
 the namespace's `lo`: IPv4 input drops a 127.0.0.0/8 source or destination

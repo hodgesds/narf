@@ -91,6 +91,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     arp_cache::remove_namespace_pending(net_ns_id);
     raw_sock::remove_namespace(net_ns_id);
     icmp_sock::remove_namespace(net_ns_id);
+    ip_unknown::remove_namespace(net_ns_id);
     ip_fragment::remove_namespace(net_ns_id);
     sk_mem::remove_namespace(net_ns_id);
     ip_output::remove_namespace(net_ns_id);
@@ -155,6 +156,7 @@ pub mod ip_options;
 pub mod ip_output;
 pub mod ip_pmtu;
 pub mod ip_sysctl;
+pub mod ip_unknown;
 pub mod ipv4;
 pub mod ipv6;
 #[cfg(any(test, feature = "kernel-test"))]

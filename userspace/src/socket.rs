@@ -3081,8 +3081,8 @@ impl SocketFile {
                 id: narf_net::alt_proto::alt_create(alt_kind),
             }
         } else if domain == AF_INET && kind == SOCK_RAW {
-            if let Some(transport) = narf_net::icmp_sock::raw::Protocol::from_number(protocol) {
-                transport.install_rx_hook(inet_raw::deliver);
+            if let Ok(protocol) = u8::try_from(protocol) {
+                narf_net::icmp_sock::raw::install_rx_hook(protocol, inet_raw::deliver);
             }
             SocketState::InetRaw {
                 rx_bytes: 0,
