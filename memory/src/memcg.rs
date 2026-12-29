@@ -131,6 +131,9 @@ pub enum FileUse {
     SwapCached,
     /// The same, and nobody has it mapped.
     SwapCacheOnly,
+    /// It is of shared memory that never goes to swap
+    /// ([`crate::vmstat::NodeItem::ShmemStays`]).
+    ShmemStays,
 }
 
 static OPS: AtomicPtr<MemcgOps> = AtomicPtr::new(core::ptr::null_mut());
@@ -363,9 +366,13 @@ pub(crate) fn count_active(id: u32, node: usize, kind: PageKind, pages: i64) {
 /// with a negative number they are not any more. They count in the cgroup that the folio is
 /// charged to, so call it before the folio is freed. For any context.
 pub fn count_file_use(phys: PhysAddr, file_use: FileUse, pages: i64) {
-    let id = of_frame(phys);
+    count_file_use_of(of_frame(phys), node_for_phys(phys.raw()), file_use, pages);
+}
+
+/// [`count_file_use`] for pages on `node` that cgroup `id` is charged for.
+pub(crate) fn count_file_use_of(id: u32, node: usize, file_use: FileUse, pages: i64) {
     if let Some(ops) = ops().filter(|_| id != 0 && pages != 0) {
-        (ops.count_file_use)(id, node_for_phys(phys.raw()), file_use, pages);
+        (ops.count_file_use)(id, node, file_use, pages);
     }
 }
 

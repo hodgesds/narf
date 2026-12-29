@@ -367,6 +367,7 @@ impl MemFdFile {
             narf_filesystem::inode_id::shmem_kernel_inode(),
             alloc::format!("memfd:{name}"),
             Some(MemFdXattrs::new(Default::default())),
+            narf_filesystem::memfs::new_shmem_file(),
         )
     }
 
@@ -379,6 +380,7 @@ impl MemFdFile {
             narf_filesystem::inode_id::PseudoFs::SecretMem.new_inode(),
             "secretmem".into(),
             None,
+            narf_filesystem::memfs::new_secret_file(),
         )
     }
 
@@ -388,6 +390,7 @@ impl MemFdFile {
         inode: narf_filesystem::inode_id::InodeId,
         name: alloc::string::String,
         xattrs: Option<MemFdXattrs>,
+        file: Arc<dyn FileOps>,
     ) -> Arc<Self> {
         // `memfd_alloc_file`: MFD_NOEXEC_SEAL allows sealing too, and its first
         // seal keeps the execute bits away.
@@ -403,7 +406,7 @@ impl MemFdFile {
             F_SEAL_SEAL
         };
         Arc::new(Self {
-            file: narf_filesystem::memfs::new_shmem_file(),
+            file,
             change: Mutex::new(()),
             seals: AtomicU32::new(initial_seals),
             writable_mappings: Arc::new(AtomicI32::new(0)),
@@ -659,6 +662,10 @@ impl FileOps for MemFdFile {
 
     fn seek<'a>(&'a self, offset: u64, whence: u32) -> FsFuture<'a, u64> {
         self.file.seek(offset, whence)
+    }
+
+    fn read_ahead<'a>(&'a self, offset: u64, len: u64, needed: u64) -> FsFuture<'a, ()> {
+        self.file.read_ahead(offset, len, needed)
     }
 
     fn cachestat_range(&self, first: u64, last: u64) -> Option<narf_filesystem::CacheStat> {

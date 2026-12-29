@@ -467,6 +467,8 @@ pub struct ProcVma {
     /// Resident 4 KiB page equivalents by node.
     pub numa_node_pages: [u64; 16],
     pub resident_pages: u64,
+    /// Pages of the shared memory that it maps that are in swap (`shmem_swap_usage`).
+    pub shmem_swapped: u64,
     /// Hardware translation leaf size.
     pub kernel_page_kb: u64,
     /// The driver's `vm_flags` for the VMA (`FileOps::mmap_vm_flags`, a
