@@ -106,8 +106,7 @@ pub fn install_waiter(waiter: Option<&'static Waiter>) -> Option<&'static Waiter
 
 /// What the caller can wait for memory with, if it may.
 pub(crate) fn waiter() -> Option<&'static Waiter> {
-    let flags = context::alloc_flags();
-    if !flags.may_reclaim() || flags.contains(AllocFlags::NO_WAIT) {
+    if !context::alloc_flags().may_wait() {
         return None;
     }
     // SAFETY: as in `install_waiter`.
@@ -151,6 +150,7 @@ fn say_if_stalled(waiter: &Waiter, began: u64, order: u8) {
             .compare_exchange(said, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
+        let _scope = MemallocScope::reclaim();
         (waiter.stalled)(stalled / 1_000_000_000, order);
     }
 }

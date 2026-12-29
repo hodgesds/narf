@@ -1297,7 +1297,7 @@ fn wait_for_room(error: crate::FrameAllocError, waits: u32, may_swap: bool) -> b
         return false;
     };
     // The hook looks at the rest of what keeps a task from sleeping.
-    !crate::context::may_hold_spinlock() && wait_for_cycle(ticket, waits, may_swap)
+    crate::context::alloc_flags().may_wait() && wait_for_cycle(ticket, waits, may_swap)
 }
 
 /// How often a system call waited for a page that something else then has to take

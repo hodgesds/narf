@@ -666,7 +666,9 @@ pub(crate) fn make_room_on_own_node(what: RoomFor) {
     if !may_sleep() || narf_memory::context::may_hold_spinlock() || stack_left() < RECLAIM_STACK {
         return;
     }
-    let may_swap = !narf_scheduler::stackful::current_user_context().is_null();
+    // Nor does a task in a scope that keeps reclaim from I/O.
+    let may_swap = !narf_scheduler::stackful::current_user_context().is_null()
+        && narf_memory::context::alloc_flags().may_start_io();
     as_the_kernel(|| narf_memory::reclaim::make_room_outside(what, may_swap));
 }
 

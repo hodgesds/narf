@@ -213,7 +213,7 @@ mod charged {
                 Ok(id) => break id,
                 Err(full) => full,
             };
-            if !crate::context::alloc_flags().may_reclaim() {
+            if !crate::context::alloc_flags().may_wait() {
                 break charge_anyway(ops, pid, pages);
             }
             (ops.sock_refused)(full);
@@ -266,7 +266,8 @@ mod charged {
         /// `GFP_KERNEL_ACCOUNT`: charge `pages` pages of `item` on `node` to the cgroup of
         /// the current task. Past its `memory.max` that reclaims, waits, and has a process
         /// killed. `None` if there is no room after all that; the caller then fails with
-        /// `ENOMEM`. With a spinlock held, in an interrupt and in reclaim it never does.
+        /// `ENOMEM`. With a spinlock held, in an interrupt, in reclaim, and in work on top of
+        /// a waiting task it never does.
         #[must_use]
         pub fn charge(item: KernelItem, node: usize, pages: u32) -> Option<Self> {
             let id = charge_or_wait(item, node, pages)?;

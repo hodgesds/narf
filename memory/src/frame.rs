@@ -8406,6 +8406,15 @@ fn smoke_memalloc_scope_flags_nest() -> narf_kernel_test::TestResult {
                 return TestResult::Fail("NoIo scope allows I/O, or forbids all reclaim");
             }
         }
+        if !alloc_flags().may_wait() {
+            return TestResult::Fail("NoFs scope forbids to wait");
+        }
+        {
+            let _on_top = MemallocScope::no_wait();
+            if alloc_flags().may_wait() || !alloc_flags().may_reclaim() {
+                return TestResult::Fail("work on top of a waiting task may wait");
+            }
+        }
         {
             let _reclaim = MemallocScope::reclaim();
             let flags = alloc_flags();

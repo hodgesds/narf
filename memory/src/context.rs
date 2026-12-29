@@ -284,6 +284,12 @@ impl AllocFlags {
         !self.contains(Self::ATOMIC) && !self.contains(Self::MEMALLOC)
     }
 
+    /// Whether an allocation, or a charge to a memory cgroup, may be waited for.
+    #[inline]
+    pub const fn may_wait(self) -> bool {
+        self.may_reclaim() && !self.contains(Self::NO_WAIT)
+    }
+
     /// Whether reclaim for this allocation may write to a device and wait for that
     /// (`__GFP_IO`), and memory may be compacted for it (`gfp_compaction_allowed`).
     #[inline]
