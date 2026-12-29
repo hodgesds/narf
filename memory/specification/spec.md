@@ -931,8 +931,9 @@ pub fn lru::memcg_offline(id: u32);
 pub type lru::FileKey = [u64; 3];
 pub fn lru::set_file_key(phys: PhysAddr, key: FileKey);
 /// Use of a page through a file (`folio_mark_accessed`): the first one marks it, the second
-/// one makes it active. A mapping of shared pages that ends, or gets guard markers there,
-/// counts as one use of each that was used through it (`zap_present_folio_ptes`), and mremap
+/// one makes it active. A mapping of shared pages that ends, gets guard markers there, or lets
+/// go of them (`MADV_DONTNEED`), counts as one use of each that was used through it
+/// (`zap_present_folio_ptes`), and mremap
 /// takes along which were (`move_ptes`), with `MREMAP_DONTUNMAP` too.
 pub fn active::mark_accessed(phys: PhysAddr, pages: usize);
 pub fn active::is_active(phys: PhysAddr) -> bool;
@@ -965,10 +966,10 @@ pub fn vmscan::register_file_owner(cache: FileCache, owner: &'static FileOwner);
 pub fn vmscan::end_writeback(phys: PhysAddr);
 /// `zone_reclaimable_pages` for the scope of a pass.
 pub fn vmscan::reclaimable_pages(ctx: &ReclaimCtx) -> usize;
-/// `MADV_COLD`, and with `page_out` `MADV_PAGEOUT`, for pages that nobody else has mapped. One
-/// that a fork child shares and has not touched counts as mapped by it. The
+/// `MADV_COLD`, and with `page_out` `MADV_PAGEOUT`, for pages that nobody else has mapped. A
+/// private one that a fork child shares and has not touched counts as mapped by it. The
 /// pages that a mapping has of its file go only if `page_out` allows it for an address there;
-/// it is called with no lock held.
+/// it is called with no lock held. Errors are those of the walk of `madvise_dontneed`.
 impl AddressSpace {
     pub fn madvise_cold(
         &self,
@@ -1272,7 +1273,8 @@ impl shmem_object::ShmemObject {
 }
 impl shmem_object::HeldPage {
     pub fn phys(&self) -> PhysAddr;
-    /// `dirty`: it was written to. One that never was needs no slot.
+    /// `dirty`: it was written to. One that never was needs no slot. Bytes that a program
+    /// may run from it are known to the instruction caches when it is mapped next.
     pub fn let_go(self, dirty: bool);
 }
 /// Installed by the cgroupfs memory controller; see `memory/src/memcg.rs`.
@@ -1629,8 +1631,8 @@ pub fn registered_intervals() -> usize;
 /// is held and before any frame it retires is released:
 ///   Unmap         punch_fixed* (munmap, MAP_FIXED, brk shrink, mremap
 ///                 target), unmap_region, unmap_huge_region,
-///                 move_huge_mapping_locked, the mremap and
-///                 MREMAP_DONTUNMAP source (relocate_*, dontunmap_*), the
+///                 move_huge_mapping_locked, the mremap and MREMAP_DONTUNMAP
+///                 source (relocate_*, dontunmap_*, alias_shared_*), the
 ///                 OOM reaper;
 ///   Clear         zap_mapping_range* (truncate), madvise_dontneed,
 ///                 madvise_guard_install, COW break (cow_split_mode),
@@ -1776,7 +1778,12 @@ impl RegionPerms {
     /// gave pages back, or was cut from one with pages. It keeps ACCOUNT when
     /// mprotect makes it read-only.
     pub const HAD_PAGES: RegionPerms;
+    /// A private mapping of `/dev/zero`: anonymous memory (`vma_set_anonymous`) that
+    /// has a file for `MADV_WIPEONFORK` and `clear_refs` (`vma->vm_file`).
+    pub const ZERO_FILE: RegionPerms;
     pub const fn may(self, prot: RegionPerms) -> bool;
+    /// `vma_is_anonymous`: neither SHARED nor FILE_DEMAND nor LOCK_EXEMPT.
+    pub const fn is_anonymous(self) -> bool;
     /// Linux VM_SPECIAL analogue; never memory-lock eligible.
     pub const LOCK_EXEMPT: RegionPerms;
     /// `VM_GROWSDOWN`: a stack, which grows down to an access below it.
@@ -2045,7 +2052,9 @@ impl AddressSpace {
     /// Duplicate region ownership for fork-style COW. Present parent leaves
     /// whose frames become newly shared are write-protected before return.
     /// Ordinary child leaves may remain absent and fault in from retained
-    /// Region backing; huge mappings are copied and installed eagerly.
+    /// Region backing; huge mappings are copied and installed eagerly. A mapping
+    /// of shared memory (SHMEM or SYSV_SHM, with FILE_DEMAND) has no backing in
+    /// the child: each page comes from the file with its first fault there.
     pub unsafe fn clone_for_fork(&self) -> Result<Self, AddressSpaceError>;
     /// What a memory cgroup is charged at least for that copy; `fork` has as much
     /// ready before (`kmem::charge_first`).
@@ -2154,6 +2163,32 @@ impl AddressSpace {
         vaddr: VirtAddr,
         pages: u64,
     ) -> usize;
+    /// `madvise(MADV_DONTNEED)`, `MADV_DONTNEED_LOCKED` and `MADV_FREE`. Like
+    /// `madvise_cold` they go through the mappings of the range in order
+    /// (`madvise_walk_vmas`). The first
+    /// one that the advice is not for ends the walk with `OutOfRange` (EINVAL), those
+    /// before it done: a LOCKED one, but for `MADV_DONTNEED_LOCKED`; for `MADV_FREE` one
+    /// that is not anonymous too; a hugetlb one, for `MADV_DONTNEED` only if the
+    /// range begins inside one of its pages. A hole is `Unmapped` (ENOMEM) once
+    /// all the rest is done; what lies above user memory is one. A misaligned
+    /// start is `AlignmentMismatch` (EINVAL). `VM_PFNMAP` and seals are the
+    /// caller's to look for.
+    ///
+    /// `MADV_DONTNEED` releases private pages, the swapped ones too, and the next
+    /// access finds an empty page or the file's. A SHARED mapping whose file hands
+    /// out its pages one by one (EXTERNAL_REFS, FILE_DEMAND, ordinary memory) lets go
+    /// of them, and finds them in the file again: that knows since the first store
+    /// that a page is dirty. Other SHARED mappings and private LOCK_EXEMPT ones (the
+    /// vDSO) keep theirs. The huge pages of a private hugetlb mapping that lie in the
+    /// range as a whole read as zero: one that only the mapping has is cleared in place,
+    /// one that a pin or a fork in progress holds stays as it is for them, and the
+    /// mapping gets an empty page of the pool. Without one there it keeps its page, and
+    /// the answer is `AllocationFailed` (ENOMEM) once the rest is done. `MADV_FREE`
+    /// gives resident pages up lazily and drops swapped ones.
+    pub fn madvise_dontneed(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError>;
+    pub fn madvise_dontneed_locked(&self, base: VirtAddr, len: u64)
+        -> Result<(), AddressSpaceError>;
+    pub fn madvise_free(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError>;
     /// `madvise(MADV_GUARD_INSTALL)` / `madvise(MADV_GUARD_REMOVE)`
     /// (`mm/madvise.c`). Markers are per page and keyed by VA, like Linux's
     /// guard PTE markers: fork copies them, mremap moves them (a truncated
@@ -2162,7 +2197,9 @@ impl AddressSpace {
     /// releases private pages as MADV_DONTNEED does; a SHARED page keeps its
     /// borrowed frame but loses its leaf and its rmap owner, and no installer
     /// (fault repair, `materialize`, mprotect, mremap) maps it until the marker
-    /// is removed. No page is mapped under a marker once install returned: with
+    /// is removed. Where the next fault finds the page in its file, the region lets
+    /// go of the frame too, as for MADV_DONTNEED. No page is
+    /// mapped under a marker once install returned: with
     /// the markers it cancels the demand claims of their pages, and it holds the
     /// VMA transaction, with swap batches kept out, until the last page is gone.
     /// Its caller holds no spinlock.
@@ -3786,9 +3823,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
     in another frame: every move of `mremap`, `MREMAP_DONTUNMAP` and a move that
     is rolled back included, `mprotect`, a write fault's copy, KSM, NUMA hints,
     compaction and migration;
-  - when the page stays in its object: munmap, MAP_FIXED, a truncate zap and
-    `MADV_GUARD_INSTALL` over SHARED mappings, and reclaim that takes a page of
-    shared memory from a mapping (`unmap_shmem_page`);
+  - when the page stays in its object: munmap, MAP_FIXED, a truncate zap,
+    `MADV_DONTNEED` and `MADV_GUARD_INSTALL` over SHARED mappings, and reclaim that
+    takes a page of shared memory from a mapping (`unmap_shmem_page`);
   - when a fault may fill the address again and no VMA transaction is held:
     reclaim of `MADV_FREE` pages;
   - when a present leaf loses write access: fork, one that fails included,
@@ -4277,8 +4314,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   reclaim marks it under the file's lock; from then on nobody gets it to map it or to write
   to it. It unmaps the page from every address space that the reverse map names, with the
   translations retired on every CPU, and goes on only if the file and reclaim alone have a
-  reference and there is no pin. So a mapping that has the page without an owner keeps it
-  in memory: that of a fork child which has not touched it, or one with a guard marker there. Then it writes the frame, and puts the entry of the slot in
+  reference and there is no pin. So no mapping may have a page of shared memory without an
+  owner (`shmem_on_demand`): a fork child gets none until it touches it, a mapping lets go of
+  what is behind a guard marker, and `MREMAP_DONTUNMAP` leaves none at the source. Then it writes the frame, and puts the entry of the slot in
   the page's place, unless somebody asked for the page meanwhile, who then has it back. A
   store through any mapping is therefore in the frame before that is written. A mapping
   that has the page locked, a pin, and a use since the last look keep the page. Reading
@@ -4471,10 +4509,12 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   it is done once for the contents, not for each mapping. The mark goes when the frame
   is freed, when a huge page returns to the pool, and when the kernel writes to the page
   (`icache::flush_dcache_page`): `write(2)`, truncate and hole punching in the page cache
-  and in tmpfs, and what a new program starts with. What the kernel writes to a page that
+  and in tmpfs, what a driver wrote to a page of shared memory (`HeldPage::let_go`), and
+  what a new program starts with. What the kernel writes to a page that
   can be run at that moment is seen by the instruction caches at once
-  (`icache::flush_written`): a debugger's store into code, relocations at execve, and a
-  startup stack that can be run. A program that stores instructions itself does its own
+  (`icache::flush_written`): a debugger's store into code, relocations at execve, a
+  startup stack that can be run, and the zeroes of `MADV_DONTNEED` in a private huge page
+  that can be run. A program that stores instructions itself does its own
   maintenance, which EL0 is allowed. A debugger's store into data is treated like the
   program's own.
 - A swap entry is a leaf that is not valid, laid out as `__swp_entry` of Linux: the

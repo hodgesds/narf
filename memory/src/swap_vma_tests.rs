@@ -468,9 +468,11 @@ mod spaces {
     kernel_test_in!("memory/swap", smoke_swap_entries_keep_their_page_table);
 
     /// MADV_DONTNEED drops swapped pages, but like resident ones not those of
-    /// a locked mapping.
-    fn smoke_swap_dontneed_keeps_locked() -> TestResult {
+    /// a locked mapping, where it ends. MADV_DONTNEED_LOCKED drops them too, and
+    /// MADV_FREE does not keep a swapped page either.
+    fn smoke_swap_dontneed_ends_at_locked() -> TestResult {
         const BASE: u64 = 0x0000_0080_33E8_0000;
+        const NEXT: u64 = BASE + 0x10_0000;
         run(|| {
             let space = space()?;
             map(&space, BASE, &[0x95, 0x96])?;
@@ -478,15 +480,32 @@ mod spaces {
             space
                 .mlock_range_onfault(va(BASE, 1), PAGE)
                 .map_err(|_| TestResult::Fail("mlock2(MLOCK_ONFAULT)"))?;
-            space
-                .madvise_dontneed(va(BASE, 0), 2 * PAGE)
-                .map_err(|_| TestResult::Fail("MADV_DONTNEED"))?;
-            check(resident() == 1, "wrong slots freed")?;
+            let both = space.madvise_dontneed(va(BASE, 0), 2 * PAGE);
+            check(
+                both == Err(AddressSpaceError::OutOfRange) && resident() == 1,
+                "MADV_DONTNEED did not end at the locked page",
+            )?;
             check(reads(&space, va(BASE, 0), 0), "dropped page is not zero")?;
-            check(reads(&space, va(BASE, 1), 0x96), "locked page was dropped")
+            check(
+                space.madvise_dontneed_locked(va(BASE, 1), PAGE) == Ok(()) && resident() == 0,
+                "MADV_DONTNEED_LOCKED kept the slot of a locked page",
+            )?;
+            check(reads(&space, va(BASE, 1), 0), "locked page was not dropped")?;
+
+            map(&space, NEXT, &[0x97, 0x98])?;
+            swap_out(&space, NEXT, 0, 1)?;
+            check(
+                space.madvise_free(va(NEXT, 0), PAGE) == Ok(()) && resident() == 0,
+                "MADV_FREE kept the slot of a swapped page",
+            )?;
+            check(reads(&space, va(NEXT, 0), 0), "freed page is not zero")?;
+            check(
+                reads(&space, va(NEXT, 1), 0x98),
+                "MADV_FREE took another page",
+            )
         })
     }
-    kernel_test_in!("memory/swap", smoke_swap_dontneed_keeps_locked);
+    kernel_test_in!("memory/swap", smoke_swap_dontneed_ends_at_locked);
 
     // ── core dumps ───────────────────────────────────────────────────────
 

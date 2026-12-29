@@ -82,7 +82,9 @@ already has.
 Each mapping has a reference to the frame, from the fault that asks the file for the page
 (`narf_memory::shmem::ShmemPage::map`) until the page is unmapped
 (`shmem::release_mapping`, through the hooks of `EXTERNAL_REFS` regions). So the file can
-let go of a page at any time, and the frame is free when the last of them has.
+let go of a page at any time, and the frame is free when the last of them has. A `fork`
+gives the child no page of its mappings, and `MADV_DONTNEED` and `MADV_GUARD_INSTALL` take
+them from one: the next fault asks the file again.
 
 `truncate` and hole punch revoke the mappings of the range
 (`unmap_mapping_range`), take the pages out of the file, and give their blocks back. A fault

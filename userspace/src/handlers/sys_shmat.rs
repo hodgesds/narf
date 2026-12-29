@@ -232,7 +232,7 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
                 error
             });
         }
-        narf_memory::with_address_space_shared_mapping_transaction(as_ref.identity(), || {
+        let shared = || {
             let map_len = (vtable.len_of)(handle);
             if map_len != reserve_len {
                 return Err(narf_memory::AddressSpaceError::AlignmentMismatch);
@@ -282,7 +282,24 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
             // own with it.
             drop_mbind_range(as_ref.identity(), base, map_len);
             Ok(map_len)
-        })
+        };
+        // The attachment is there before the mapping, hidden, and all in the VMA
+        // transaction, so that a fork finds both or neither
+        // ([`fork_address_space_shm`]). On an error the plan takes it back.
+        let retired = if remap {
+            shm_prepare_fixed_punch_capacity(as_key, base, base.saturating_add(reserve_len))
+        } else {
+            Ok(alloc::vec::Vec::new())
+        };
+        let plan = retired
+            .and_then(|retired| {
+                shm_prepare_attachment(as_key, object, 0, (base, reserve_len), lpid, retired)
+            })
+            .map_err(|_| narf_memory::AddressSpaceError::AllocationFailed)?;
+        let id = as_ref.identity();
+        let map_len = narf_memory::with_address_space_shared_mapping_transaction(id, shared)?;
+        plan.commit_counted(remap);
+        Ok(map_len)
     });
     let map_len = match mapped {
         Ok(map_len) => map_len,
@@ -307,50 +324,6 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    if flg & SHM_REMAP != 0 {
-        // The memory transaction has committed target replacement; keep the
-        // SysV attachment index synchronized before adding this attachment.
-        shm_record_fixed_punch(as_key, base, base + map_len, lpid);
-    }
-
-    let mut fragments = ShmFragments::new();
-    if fragments.try_reserve(1).is_err() {
-        let _ = as_ref.unmap_region(VirtAddr::new(base));
-        shm_cancel_attach(object);
-        ctx.set_return(errno_ret(ENOMEM));
-        return;
-    }
-    fragments.push((base, map_len));
-    let attachment = ShmAttachment {
-        ipc_ns,
-        shmid,
-        base,
-        offset: 0,
-        fragments,
-        pending_mremap: None,
-    };
-    let registered = {
-        let mut attachments = SHM_ATTACHMENTS.lock();
-        attachments
-            .get_or_insert_with(ShmAttachmentRegistry::new)
-            .try_push((as_key, base), attachment)
-            .is_ok()
-    };
-    if !registered {
-        let _ = as_ref.unmap_region(VirtAddr::new(base));
-        shm_cancel_attach(object);
-        ctx.set_return(errno_ret(ENOMEM));
-        return;
-    }
-    let now = shm_now_seconds();
-    if let Some(seg) = SHM_SEGMENTS
-        .lock()
-        .as_mut()
-        .and_then(|map| map.get_mut(&object))
-    {
-        seg.lpid = lpid;
-        seg.atime = now;
-    }
     drop(_mapping_guard);
     drop(_quiesced);
     let populate = as_ref

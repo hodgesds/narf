@@ -415,12 +415,14 @@ fn smoke_vmscan_use_counts_after_the_mapping() -> TestResult {
         Mapping,
         Pages,
         Guard,
+        Dontneed,
         Space,
     }
     let cases = [
         (End::Mapping, VmaAdvice::Normal, true),
         (End::Pages, VmaAdvice::Normal, true),
         (End::Guard, VmaAdvice::Normal, true),
+        (End::Dontneed, VmaAdvice::Normal, true),
         (End::Space, VmaAdvice::Normal, true),
         (End::Mapping, VmaAdvice::Sequential, false),
     ];
@@ -428,10 +430,16 @@ fn smoke_vmscan_use_counts_after_the_mapping() -> TestResult {
         // SAFETY: paging and the frame allocator are live in the kernel suite.
         let space = unsafe { AddressSpace::new_for_user() }
             .map_err(|_| TestResult::Skip("new_for_user unavailable"))?;
+        let shared = RegionPerms::READ | RegionPerms::WRITE | RegionPerms::SHARED;
+        let perms = match end {
+            // It takes pages that a file has and hands out again.
+            End::Dontneed => shared | RegionPerms::EXTERNAL_REFS | RegionPerms::FILE_DEMAND,
+            _ => shared,
+        };
         let mapped = space.map_region(Region {
             base: VirtAddr::new(BASE),
             len: LEN,
-            perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::SHARED,
+            perms,
             phys: frames.to_vec().into(),
         });
         check(mapped.is_ok(), "fixture mapping")?;
@@ -453,6 +461,13 @@ fn smoke_vmscan_use_counts_after_the_mapping() -> TestResult {
             End::Guard => {
                 let guarded = space.madvise_guard_install(page(BASE, 1), PAGE_SIZE);
                 check(guarded.is_ok(), "MADV_GUARD_INSTALL")?;
+            }
+            End::Dontneed => {
+                let gone = space.madvise_dontneed(page(BASE, 1), PAGE_SIZE);
+                check(
+                    gone.is_ok() && !is_here(&space, page(BASE, 1)),
+                    "MADV_DONTNEED",
+                )?;
             }
             End::Space => {}
         }

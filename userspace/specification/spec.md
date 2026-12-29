@@ -1038,7 +1038,9 @@ relocation transfers kept backing and resident leaves, leaves a grown tail
 lazy, and releases a truncated tail only after source invalidation. DONTUNMAP
 and legacy duplication instead
 keep the backing owned by both VMAs; resident leaves move for DONTUNMAP and
-clone for duplication. File-demand slices and SysV attachment/nattch state are
+clone for duplication. Pages of shared memory (tmpfs, memfd, SysV, shared
+anonymous) go to the destination of a DONTUNMAP, and the source gets them from
+the file again. File-demand slices and SysV attachment/nattch state are
 fallibly prepared and published atomically with every memory outcome,
 including fixed target retirement and a later source-tail shrink on failure.
 Huge, swapped, and cross-Region shared moves still fail explicitly.
@@ -1204,11 +1206,29 @@ signal, `ESRCH` without such a process.
 
 `mprotect(2)` requires a page-aligned address, rounds a nonzero length
 upward, and validates complete coverage across base and hardware-huge VMAs
-before changing any permission. `madvise(MADV_DONTNEED|MADV_FREE)` applies the
-same length rounding and full-coverage rule to base-page mappings before
-discarding resident private backing. Both treat a page-aligned zero-length
-request as a successful no-op; failed hole validation leaves every mapped
-fragment unchanged. A private mapping that is locked and
+before changing any permission. `madvise` rounds the length in the same way, and
+a page-aligned zero-length request is a successful no-op. `MADV_DONTNEED`,
+`MADV_DONTNEED_LOCKED` and `MADV_FREE` go through the mappings of the range in
+order (`madvise_walk_vmas`) and end with an error at the first one that the advice
+is not for, those before it done: `EINVAL` for a locked one
+(`MADV_DONTNEED_LOCKED` takes it too), a `VM_PFNMAP` one, for `MADV_FREE` one that
+is not anonymous memory, and for a range that begins inside a huge page; `EPERM`
+for a sealed anonymous one that the thread may not write to, by its protection or
+its protection key, which holds for `MADV_GUARD_INSTALL`, `MADV_DONTFORK` and
+`MADV_WIPEONFORK` as well. A mapping of `/dev/zero` is anonymous memory, or shared
+anonymous memory, in every respect (`mmap_zero_prepare`), but a private one has a
+file for `MADV_WIPEONFORK` and `/proc/<pid>/maps`. A hole is passed over, and
+`ENOMEM` once the rest is done. A shared mapping of a file lets go
+of its pages like a private one, and the next access finds them in the file with
+all that was stored; what was stored there is written back whether or not the page is
+mapped. The huge pages of a private `MAP_HUGETLB` mapping that lie in the range as a
+whole read as zero afterwards. One that a device has pinned keeps its contents there,
+and the mapping gets another, or keeps it too, with `ENOMEM`, if the pool has none.
+`MADV_COLD` and `MADV_PAGEOUT` go through the mappings in the same way, with `EINVAL` for
+a locked, a `VM_PFNMAP` and a hugetlb one (`can_madv_lru_vma`). `process_madvise(2)`
+is the same call for each of its ranges (`do_madvise`), whatever the advice: it
+returns the bytes of the ranges before the first one that fails, or its error if that
+is the first (`vector_madvise`). A private mapping that is locked and
 becomes writable gets pages of its own at once (`mprotect_fixup`), not with
 `MLOCK_ONFAULT`. `mprotect` is `EACCES`, and changes nothing, for a range with
 a mapping that may not have the access (`RegionPerms::may`, Linux's
@@ -1260,9 +1280,8 @@ swap is read back, and a shortage of memory is waited out as in a page fault.
 the pages are writable; `POPULATE_READ` leaves COW sharing intact.
 `MADV_COLD` makes the pages of the range inactive that no other mapping has, and
 `MADV_PAGEOUT` has them go to swap or back to their file at once, the pages of a file
-only if the caller owns it or could open it for writing (`can_do_file_pageout`). Both are `EINVAL` from the first
-mapping on that is locked in memory or a device's, and `ENOMEM` for a hole after the
-rest is done (`AddressSpace::madvise_cold`); `process_madvise` takes them too.
+only if the caller owns it or could open it for writing (`can_do_file_pageout`,
+`AddressSpace::madvise_cold`).
 `madvise(2)` accepts unimplemented performance-only hints
 as no-ops, but unknown advice fails with `EINVAL`. `MADV_DONTFORK`,
 `MADV_WIPEONFORK` and `MADV_DONTDUMP` (and `MADV_DOFORK`, `MADV_KEEPONFORK`,
@@ -2184,7 +2203,10 @@ so a first concurrent attach cannot race an unaccounted unmap. `munmap(2)`,
 `MREMAP_FIXED` destination replacement update `shm_nattch`; a
 later `shmdt(2)` removes every surviving VMA fragment belonging to the selected
 logical attachment. Fork duplicates each inherited attachment and its count,
-whereas `CLONE_VM` processes share one mm-level attachment; exec and final
+in the VMA transaction that copies the mappings (`fork_address_space_shm`), since
+the child finds the segment's pages through its attachments; `shmat` prepares the
+attachment before the mapping and publishes both in one such transaction.
+`CLONE_VM` processes share one mm-level attachment; exec and final
 process exit close the old address space's attachments. Segment backing belongs
 to the IPC object rather than its creator process. A segment has a
 creator until that task exits (`shm_creator`): writing 1 to
@@ -3211,8 +3233,8 @@ before it changed; the check and the change run under the VMA transaction.
 every live address-space alias on every CPU, copying the page and rebinding
 the aliases under one transaction, and committing the shared-object backing
 last. It moves nothing and reports `-EBUSY` when the registry counts a mapping
-that no live address space holds, such as that of a fork's child without a
-task yet. Device/DMA shared mappings remain
+that no live address space holds, such as that of a fault which is about to map
+the page. Device/DMA shared mappings remain
 non-migratable without an owner-specific quiesce protocol.
 Removing a shared-memory handle rejects new attachments immediately but keeps
 each already-mapped backing page registered and movable until its final
@@ -4687,8 +4709,8 @@ Remote access stops at their first page: ptrace's PEEK/POKE and
 LOCK_EXEMPT` region whose frames are not RAM, which these are); `vmsplice`
 cannot pin their pages (`EFAULT`); a shared futex is `EFAULT` while a private
 one needs no page; `MADV_POPULATE_READ`/`WRITE` is `EINVAL` there. A
-`VM_PFNMAP` row also makes `MADV_DONTNEED`, `MADV_FREE`, `MADV_COLD` and
-`MADV_PAGEOUT` `EINVAL` (`madvise_dontneed_free_valid_vma`,
+`VM_PFNMAP` row also makes `MADV_DONTNEED`, `MADV_DONTNEED_LOCKED`, `MADV_FREE`,
+`MADV_COLD` and `MADV_PAGEOUT` `EINVAL` (`madvise_dontneed_free_valid_vma`,
 `can_madv_lru_vma`) after the VMAs before it were acted on. `mlock` succeeds
 and leaves them unlocked and uncharged (`VM_SPECIAL`: `LOCK_EXEMPT`).
 `move_pages` reports `-ENOENT` for their pages and refuses to move them with

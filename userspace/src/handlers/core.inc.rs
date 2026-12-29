@@ -12892,25 +12892,9 @@ pub(crate) fn utimes_read_timeval(tv_ptr: u64) -> Result<UtimesSpec, i64> {
     Ok(Some([(s0, u0 * 1_000), (s1, u1 * 1_000)]))
 }
 
-// ── iovec / mm helpers shared by process_madvise and migrate_pages ───
+// ── mm helpers shared by process_madvise and migrate_pages ───────────
 //
 // process_vm_readv / process_vm_writev live in `remote_vm.rs`.
-
-/// Read `count` `struct iovec { void *base; size_t len; }` (16 B each).
-fn read_iovecs(arr_ptr: u64, count: usize) -> Option<alloc::vec::Vec<(u64, u64)>> {
-    let mut out = alloc::vec::Vec::with_capacity(count);
-    for i in 0..count {
-        let entry = arr_ptr.checked_add((i as u64) * 16)?;
-        let mut buf = [0u8; 16];
-        // SAFETY: copy_from_user range-validates `entry` and SMAP-brackets
-        // the 16-byte iovec read in the caller's address space.
-        unsafe { copy_from_user(&mut buf, entry) }.ok()?;
-        let base = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-        let len = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-        out.push((base, len));
-    }
-    Some(out)
-}
 
 /// Do `a` and `b` share one `mm`? Always true within a thread group
 /// (CLONE_THREAD requires CLONE_VM); otherwise compare address spaces, which
@@ -17415,9 +17399,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // clear_child_tid futex word after the slot is reaped.
     let child_ctid_space = Arc::downgrade(&child_as);
     let child_futex_namespace = futex_namespace_for_address_space(&child_as);
-    // The child's System V attachments are recorded further down
-    // (`shm_fork_process`), so a shared word is asked for in the parent, where it
-    // is the same object.
+    // A shared word is the same object in parent and child.
     let parent_ctid_key = clear_child_tid_shared_key(&parent_as, ca.child_tid);
     let child_ctid_shared_key = if futex_ns_is_mm_scoped(parent_ctid_key.namespace) {
         clear_child_tid_shared_key(&child_as, ca.child_tid)
@@ -17785,7 +17767,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // TaskId, including the copied fd table used by the immediate executor
     // fexecve, has been installed above.
     if !share_thread {
-        shm_fork_process(&parent_as, &child_as, child_visible_pid, share_vm);
+        shm_fork_process(&parent_as, &child_as, child_visible_pid);
     }
     // ptrace auto-attach (TRACEFORK/VFORK/CLONE or CLONE_PTRACE) before the
     // child can run; the parent's event stop after it is running.
@@ -26060,7 +26042,7 @@ struct ShmAttachment {
     offset: u64,
     fragments: ShmFragments,
     /// A destination record prepared before a shared `MREMAP_DONTUNMAP`
-    /// transaction mutates page tables. The per-address-space SysV mapping
+    /// transaction, or `shmat`, mutates page tables. The per-address-space SysV mapping
     /// transaction keeps this record private until commit; fixed-target punch
     /// accounting must preserve it while retiring the previous destination.
     pending_mremap: Option<u64>,
@@ -26438,76 +26420,117 @@ pub(crate) fn exit_shm(_pid: u64, tid: u64) {
     shm_free_backings(destroy);
 }
 
-/// Mirror Linux `shm_open` across fork. A separate address space gets one
-/// additional logical attachment for every inherited mapping; `CLONE_VM`
-/// merely adds another process owner of the same mm and does not change
-/// `shm_nattch`. What `MADV_DONTFORK` kept out of the child is not attached
-/// there (`dup_mmap` skips the mapping, and `shm_open` with it).
-fn shm_fork_process(
-    parent_as: &Arc<AddressSpace>,
-    child_as: &Arc<AddressSpace>,
-    child_pid: u64,
-    share_vm: bool,
-) {
-    let parent_key = shm_as_key(parent_as);
-    let child_key = shm_as_key(child_as);
-    let parent_tracked = SHM_AS_OWNERS
-        .lock()
-        .as_ref()
-        .is_some_and(|owners| owners.contains_key(&parent_key));
-    if !parent_tracked {
-        return;
-    }
-    let mapping_transaction = shm_mapping_transaction(parent_key);
-    let _mapping_guard = mapping_transaction.lock();
-    shm_register_as_owner(child_key, child_pid);
-    if share_vm {
-        return;
-    }
-
-    // A mapping the child did not get is not attached there.
-    let withheld: alloc::vec::Vec<_> = crate::mapped_file::mappings_with(
-        parent_as,
-        RegionPerms::DONT_FORK | RegionPerms::SYSV_SHM,
-    )
-    .collect();
-    let inherited = {
-        let mut attachments = SHM_ATTACHMENTS.lock();
-        let map = attachments.get_or_insert_with(ShmAttachmentRegistry::new);
-        let mut inherited = narf_lib::tcb_map::TcbChunks::new();
-        // One row at a time, as a copy of all would be made under the lock.
-        let mut row = 0;
-        while let Some(((_, base), entries)) =
-            (map.spaces.get(&parent_key)).and_then(|rows| rows.get(row).cloned())
-        {
-            row += 1;
-            for mut entry in entries {
-                for &(lo, hi) in &withheld {
-                    shm_punch_fragments(&mut entry.fragments, lo, hi);
-                }
-                if entry.fragments.is_empty() {
-                    continue;
-                }
-                inherited.push((entry.ipc_ns, entry.shmid));
-                if map.try_push((child_key, base), entry).is_err() {
-                    panic!("could not reserve inherited SysV attachment registry entry");
-                }
+/// What of `fragments` lies in `mapped`, which is in the order of the addresses. The error
+/// is no memory for the list.
+fn shm_fragments_in(
+    fragments: &ShmFragments,
+    mapped: &ShmFragments,
+) -> Result<ShmFragments, ()> {
+    let mut kept = ShmFragments::new();
+    for &(base, len) in fragments {
+        let end = base.saturating_add(len);
+        let mut next = mapped.partition_point(|&(at, size)| at.saturating_add(size) <= base);
+        while let Some(&(at, size)) = mapped.get(next).filter(|range| range.0 < end) {
+            next += 1;
+            let (start, stop) = (at.max(base), at.saturating_add(size).min(end));
+            if let Some(last) = kept.last_mut().filter(|last| last.0 + last.1 == start) {
+                // `mprotect` cut the mapping, not the attachment.
+                last.1 += stop - start;
+            } else {
+                kept.try_reserve(1)?;
+                kept.push((start, stop - start));
             }
         }
-        inherited
-    };
+    }
+    Ok(kept)
+}
+
+/// Linux `dup_mmap` -> `shm_open`: `child` gets one logical attachment for each that it
+/// has a mapping of, and `shm_nattch` counts it. What `MADV_DONTFORK` kept out of the
+/// child is not attached there.
+///
+/// Part of memory's fork hook, which runs in the parent's VMA transaction. So the
+/// attachments fit the mappings that the child has, and a thread of the parent that
+/// detaches a segment from then on does not take it from the child, whose faults find the
+/// pages through its attachments ([`shm_fault`]).
+pub(crate) fn fork_address_space_shm(
+    parent: &AddressSpace,
+    child: &AddressSpace,
+) -> Result<(), narf_memory::AddressSpaceError> {
+    let no_memory = narf_memory::AddressSpaceError::AllocationFailed;
+    let (parent_key, child_key) = (shm_as_key_ref(parent), shm_as_key_ref(child));
+    let attached = SHM_ATTACHMENTS
+        .lock()
+        .as_ref()
+        .is_some_and(|map| map.spaces.contains_key(&parent_key));
+    if !attached {
+        return Ok(());
+    }
+    let mut mapped = ShmFragments::new();
+    for (start, end) in crate::mapped_file::mappings_with(child, RegionPerms::SYSV_SHM) {
+        mapped.try_reserve(1).map_err(|()| no_memory)?;
+        mapped.push((start, end - start));
+    }
     // `__shm_open`: the parent is the last to operate on the segment.
     let caller = current_task_id();
     let lpid = task_to_pid_raw(caller).unwrap_or(caller);
     let now = shm_now_seconds();
+    let mut attachments = SHM_ATTACHMENTS.lock();
+    let Some(map) = attachments.as_mut() else {
+        return Ok(());
+    };
+    // Counted before the parent can let go of its own.
     let mut segments = SHM_SEGMENTS.lock();
-    let map = segments.get_or_insert_with(alloc::collections::BTreeMap::new);
-    for object in inherited {
-        if let Some(seg) = map.get_mut(&object) {
-            seg.nattch = seg.nattch.saturating_add(1);
-            seg.lpid = lpid;
-            seg.atime = now;
-        }
+    // Nothing here waits for memory, as these are spinlocks: without it the fork fails, and
+    // the child's end detaches what it has by then.
+    let (mut row, mut at) = (0, 0);
+    while let Some(((_, base), entries)) =
+        (map.spaces.get(&parent_key)).and_then(|rows| rows.get(row))
+    {
+        let Some(entry) = entries.get(at) else {
+            (row, at) = (row + 1, 0);
+            continue;
+        };
+        at += 1;
+        let fragments = shm_fragments_in(&entry.fragments, &mapped).map_err(|()| no_memory)?;
+        let object = (entry.ipc_ns, entry.shmid);
+        let segment = segments.as_mut().and_then(|map| map.get_mut(&object));
+        let there = !fragments.is_empty() && entry.pending_mremap.is_none();
+        let Some(seg) = segment.filter(|_| there) else {
+            continue;
+        };
+        let inherited = ShmAttachment {
+            ipc_ns: entry.ipc_ns,
+            shmid: entry.shmid,
+            base: entry.base,
+            offset: entry.offset,
+            fragments,
+            pending_mremap: None,
+        };
+        let key = (child_key, *base);
+        map.try_push(key, inherited).map_err(|_| no_memory)?;
+        seg.nattch = seg.nattch.saturating_add(1);
+        seg.lpid = lpid;
+        seg.atime = now;
+    }
+    Ok(())
+}
+
+/// The new process `child_pid` runs in `child_as`: what is attached there stays until its
+/// last process ends. With `CLONE_VM` that is the memory of the parent, whose attachments
+/// do not count twice.
+fn shm_fork_process(
+    parent_as: &Arc<AddressSpace>,
+    child_as: &Arc<AddressSpace>,
+    child_pid: u64,
+) {
+    let parent_key = shm_as_key(parent_as);
+    let parent_tracked = SHM_AS_OWNERS
+        .lock()
+        .as_ref()
+        .is_some_and(|owners| owners.contains_key(&parent_key));
+    if parent_tracked {
+        shm_register_as_owner(shm_as_key(child_as), child_pid);
     }
 }
 
@@ -26691,7 +26714,8 @@ pub(crate) enum ShmMremapPrepareError {
 /// Registry transaction prepared before a shared `MREMAP_DONTUNMAP` page-table
 /// operation. A SysV source installs one hidden destination attachment up
 /// front, so commit performs no attachment allocation after memory has changed.
-/// Non-SysV shared sources still carry fixed-target punch accounting.
+/// Non-SysV shared sources still carry fixed-target punch accounting. `shmat`
+/// prepares its attachment in the same way.
 ///
 /// The caller must keep `shm_mapping_transaction(as_key)` locked from prepare
 /// through commit/abort. Dropping this value rolls back only the hidden SysV
@@ -27111,6 +27135,30 @@ unsafe fn shm_prepare_mremap_shared_destination_locked(
         return Err(ShmMremapPrepareError::SegmentMissing);
     }
 
+    shm_prepare_attachment(
+        as_key,
+        object,
+        offset,
+        (new_base, new_len),
+        lpid,
+        destroy_after_punch,
+    )
+}
+
+/// Install the hidden attachment of the segment `object`, from its byte `offset` on, for the
+/// mapping `(base, length)` that `mremap` or `shmat` is about to make. So that call has
+/// nothing left to fail once the mapping is there, and a fault in it finds its segment.
+/// `destroy_after_punch` has room for the segments that go with what is replaced.
+///
+/// The caller holds `shm_mapping_transaction(as_key)` until the plan is consumed or dropped.
+fn shm_prepare_attachment(
+    as_key: u64,
+    object: ShmObjectKey,
+    offset: u64,
+    (new_base, new_len): (u64, u64),
+    lpid: u64,
+    destroy_after_punch: alloc::vec::Vec<u64>,
+) -> Result<PreparedShmMremapAlias, ShmMremapPrepareError> {
     let token = SHM_NEXT_MREMAP_PREPARATION
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
             next.checked_add(1)
@@ -27241,10 +27289,20 @@ impl PreparedShmMremapAlias {
         if target_punched {
             self.apply_prepared_punch(self.new_base, self.new_base + self.len);
         }
-        self.commit_pending();
+        self.commit_pending(1);
     }
 
-    fn commit_pending(&mut self) {
+    /// [`Self::commit`] for `shmat`, which has counted its attachment in `shm_nattch` since
+    /// it looked the segment up.
+    pub(crate) fn commit_counted(mut self, target_punched: bool) {
+        if target_punched {
+            self.apply_prepared_punch(self.new_base, self.new_base + self.len);
+        }
+        self.commit_pending(0);
+    }
+
+    /// Publish the hidden attachment, which adds `count` to `shm_nattch`.
+    fn commit_pending(&mut self, count: u64) {
         let Some((token, object)) = self.pending else {
             return;
         };
@@ -27265,7 +27323,7 @@ impl PreparedShmMremapAlias {
                 .as_mut()
                 .and_then(|segments| segments.get_mut(&object))
                 .expect("live SysV mremap source lost its backing segment");
-            segment.nattch = segment.nattch.saturating_add(1);
+            segment.nattch = segment.nattch.saturating_add(count);
             segment.lpid = self.lpid;
             segment.atime = now;
             attachment.pending_mremap = None;
@@ -27279,7 +27337,7 @@ impl PreparedShmMremapAlias {
         if target_punched {
             self.apply_prepared_punch(self.new_base, self.new_base + self.len);
         }
-        self.commit_pending();
+        self.commit_pending(1);
         self.apply_prepared_punch(old_base, old_base + old_len);
     }
 

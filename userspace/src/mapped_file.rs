@@ -4135,7 +4135,7 @@ pub(crate) fn populate_range(
             });
             while cur < stop {
                 let page = VirtAddr::new(cur);
-                // First: a guarded page of a shared mapping keeps its frame.
+                // First: a guarded page of a shared mapping may keep its frame.
                 if aspace.is_guard_page(page) {
                     return Err(PopulateError::Fault);
                 }

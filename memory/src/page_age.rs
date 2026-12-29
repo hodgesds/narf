@@ -78,8 +78,8 @@ impl AddressSpace {
         }
     }
 
-    /// `zap_present_folio_ptes`: the mapping of the pages `first..end` of `region` ends, or
-    /// they get guard markers. The lists learn which pages of a file or of shared memory were
+    /// `zap_present_folio_ptes`: the mapping of the pages `first..end` of `region` ends, or it
+    /// lets go of them, or they get guard markers. The lists learn which pages of a file or of shared memory were
     /// used through it, unless that tells nothing. The private ones end with it.
     ///
     /// # Safety
@@ -267,8 +267,11 @@ impl AddressSpace {
     /// nobody else has become inactive, or go to swap or back to their file at once. The pages
     /// that a mapping has of its file go only if `page_out` says so of an address in it, which
     /// is asked with no lock held (`can_do_file_pageout`); the private ones go in any case.
-    /// `Unmapped` if there is a hole, after the rest is done; `OutOfRange` at a mapping that is
-    /// locked in memory.
+    ///
+    /// The mappings of the range are gone through in order, as for
+    /// [`Self::madvise_dontneed`]: `OutOfRange` at the first one that is locked in memory or
+    /// has huge pages (`can_madv_lru_vma`), with the ones before it done; `Unmapped` if there
+    /// is a hole, after the rest is done.
     ///
     /// Call it with no lock held; it may sleep.
     pub fn madvise_cold(
@@ -277,22 +280,23 @@ impl AddressSpace {
         len: u64,
         page_out: Option<&dyn Fn(VirtAddr) -> bool>,
     ) -> Result<(), AddressSpaceError> {
-        if base.as_u64() & 0xFFF != 0 {
-            return Err(AddressSpaceError::AlignmentMismatch);
-        }
-        let end = (len.checked_add(0xFFF))
-            .and_then(|len| base.as_u64().checked_add(len & !0xFFF))
-            .filter(|end| *end <= Self::USER_HALF_END)
-            .ok_or(AddressSpaceError::OutOfRange)?;
+        let (lo, hi) = Self::advised_range(base, len)?;
         let mut taken: Vec<Isolated> = Vec::new();
         if page_out.is_some() && taken.try_reserve_exact(PAGE_OUT).is_err() {
-            return Err(AddressSpaceError::OutOfRange);
+            return Err(AddressSpaceError::AllocationFailed);
         }
-        let mut at = base.as_u64();
-        let mut result = Ok(());
+        let (stop, walked) = {
+            let huge = self.huge_regions.lock();
+            let regions = self.regions.lock();
+            let locked = |perms: RegionPerms| perms.contains(RegionPerms::LOCKED);
+            Self::discard_walk(&huge, &regions, lo, hi, true, locked)
+        };
+        // There is no page above user memory.
+        let end = stop.min(Self::USER_HALF_END);
+        let mut at = lo;
         // The mapping that was asked about last, by its number, and the answer.
         let mut asked = None;
-        while at < end && result.is_ok() {
+        while at < end {
             let from = at;
             let mut stop = end;
             let mut files_of = None;
@@ -309,7 +313,6 @@ impl AddressSpace {
             }
             let taken_here = page_out.is_some().then_some((&mut taken, files_of));
             let (next, seen) = self.cool_part(from, stop, taken_here);
-            result = seen;
             at = next;
             if next != from {
                 self.flush_region_broadcast(VirtAddr::new(from), (next - from) >> 12);
@@ -318,14 +321,10 @@ impl AddressSpace {
                 crate::vmscan::reclaim_pages(&taken);
                 taken.clear();
             }
+            // One was locked since the walk above.
+            seen?;
         }
-        result?;
-        // `madvise_walk_vmas`
-        if self.range_fully_mapped(base, end - base.as_u64()) {
-            Ok(())
-        } else {
-            Err(AddressSpaceError::Unmapped)
-        }
+        walked
     }
 
     /// The first mapping that ends after `from`.
@@ -395,8 +394,9 @@ impl AddressSpace {
                     continue;
                 }
                 let is_anon = crate::vmstat::kind_of(phys) == Some(PageKind::Anon);
-                // `folio_maybe_mapped_shared`. A page that a fork child has not touched is not
-                // in the reverse map for it, so whether others have one goes by its references.
+                // `folio_maybe_mapped_shared`. A private page that a fork child has not touched
+                // is not in the reverse map for it, so whether others have one goes by its
+                // references.
                 let mine = crate::rmap::sole_owner(phys)
                     .is_some_and(|owner| owner.root == self.root && owner.va.as_u64() == va);
                 if !mine || (is_anon && cow::count_beside_cache(phys) > 1) {

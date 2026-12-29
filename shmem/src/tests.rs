@@ -619,8 +619,10 @@ kernel_test_in!(
 fn smoke_shmem_segment_page_moves() -> TestResult {
     use crate::{object_of, syscall_vtable};
     use narf_memory::shmem::release_mapping;
-    use narf_memory::{PhysAddr, PhysFrame};
+    use narf_memory::{rmap, PhysAddr, PhysFrame, VirtAddr};
 
+    // Nobody looks behind this owner of the page.
+    let (root, at) = (PhysAddr::new(4096), VirtAddr::new(0x40_0000));
     let vtable = syscall_vtable();
     let handle = (vtable.create_segment)(4096, true);
     let Some(object) = object_of(handle) else {
@@ -633,6 +635,7 @@ fn smoke_shmem_segment_page_moves() -> TestResult {
         if !(vtable.begin_move)(old) || object.write_out(8) != 0 {
             return Err("a page that is to move went to swap");
         }
+        rmap::add(phys, root, at);
         if !(vtable.replace_frame)(old, phys.raw()) {
             return Err("the segment did not take the frame");
         }
@@ -645,6 +648,7 @@ fn smoke_shmem_segment_page_moves() -> TestResult {
         if same {
             release_mapping(phys.raw());
         }
+        rmap::remove(phys, root, at);
         release_mapping(phys.raw());
         if !moved || !same || (vtable.frame_refs)(phys.raw()) != 0 {
             return Err("the page's references did not move with it");

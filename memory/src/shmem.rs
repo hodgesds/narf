@@ -267,7 +267,9 @@ impl ShmemPage {
 
     /// The page is where it was, or with `Some` in another frame, which has all mappings by
     /// now. That one gets their references. The file's to the frame at `old` is the
-    /// caller's then.
+    /// caller's then. The reverse map tells how many mappings there are. The frame's count
+    /// does not: ksmd can have a reference for a moment, if a page that it had merged was in
+    /// this frame before.
     pub(crate) fn end_move(&mut self, old: PhysAddr, new: Option<PhysAddr>) {
         if self.in_memory() != Some(old) || self.0 & LEAVING == 0 {
             return;
@@ -276,7 +278,7 @@ impl ShmemPage {
         let Some(new) = new else {
             return;
         };
-        for _ in 1..cow::count(old) {
+        for _ in 0..crate::rmap::owner_count(new) {
             cow::inc_ref(new);
             free_frame(PhysFrame::new(old));
         }
@@ -328,8 +330,8 @@ pub(crate) fn is_counted(phys: PhysAddr) -> bool {
         && cow::frame_memcg_word(phys) & SHMEM_COUNTED != 0
 }
 
-/// Another mapping has the page at `phys` too, as after a `fork`. `false` if it is none of
-/// this module's.
+/// Another mapping has the page at `phys` too, as when `mremap` duplicates one. `false` if it
+/// is none of this module's.
 pub fn retain_mapping(phys: u64) -> bool {
     let phys = PhysAddr::new(phys);
     let counted = is_counted(phys);

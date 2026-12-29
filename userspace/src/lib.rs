@@ -410,6 +410,7 @@ pub fn fork_mapped_file_address_space(
     mapped_file::fork_address_space(parent_id, child_id);
     // A mapping under `MADV_DONTFORK` is not in the child, nor is its owner.
     mapped_file::withhold_dont_fork(parent, child_id);
+    handlers::fork_address_space_shm(parent, child)?;
     // The others keep their memory policies and seals.
     let withheld = mapped_file::withheld_mappings(parent)?;
     handlers::fork_address_space_mbind_ranges(parent_id, child_id, &withheld)

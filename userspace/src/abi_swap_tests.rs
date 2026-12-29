@@ -1046,6 +1046,40 @@ kernel_test_in!(
     smoke_abi_swap_unmaps_a_shared_page_everywhere
 );
 
+/// A fork child that has not touched a page of shared memory does not keep it from going to
+/// swap, nor does a mapping with a guard marker there.
+fn smoke_abi_swap_takes_a_page_behind_a_fork_and_a_guard() -> TestResult {
+    const BASE: u64 = 0x0000_0080_35a0_0000;
+    with_area("shmswap6", |_| {
+        let file = shmem_file(&[0x65])?;
+        with_mappings(BASE, &*file, |both| {
+            // SAFETY: the fixture's live root, in which no task runs.
+            let child = unsafe { both[0].clone_for_fork() }.map_err(|_| "fork failed")?;
+            both[1]
+                .madvise_guard_install(VirtAddr::new(BASE), PAGE as u64)
+                .map_err(|_| "no guard marker")?;
+            check(
+                resident(both[0], BASE) == Some(0x65)
+                    && resident(both[1], BASE).is_none()
+                    && resident(&child, BASE).is_none(),
+                "not only the parent has the page",
+            )?;
+            check(
+                memfs::write_out(&*file, 1) == 1 && usage(&*file) == (0, 1),
+                "the page did not go",
+            )
+        })?;
+        check(
+            read(&*file, 0, 4) == Ok(alloc::vec![0x65; 4]),
+            "the page came back with other contents",
+        )
+    })
+}
+kernel_test_in!(
+    "syscall_abi/swap",
+    smoke_abi_swap_takes_a_page_behind_a_fork_and_a_guard
+);
+
 /// `swapoff` brings the pages of shared memory back, though no process has them mapped.
 fn smoke_abi_swapoff_brings_shared_memory_back() -> TestResult {
     with_area("shmswap3", |device| {

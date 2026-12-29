@@ -83,6 +83,41 @@ pub(crate) fn first_sealed(address_space_id: u64, start: u64, end: u64) -> Optio
     Some(first.0.max(start))
 }
 
+/// Where in `[start, end)` `mm/madvise.c::can_madvise_modify` first refuses to
+/// discard pages: the first sealed part of an anonymous mapping that the
+/// calling thread may not write to, by its protection or by its key.
+pub(crate) fn first_undiscardable(
+    space: &narf_memory::AddressSpace,
+    start: u64,
+    end: u64,
+) -> Option<u64> {
+    use narf_memory::RegionPerms;
+
+    first_sealed(space.identity(), start, end)?;
+    #[cfg(target_arch = "x86_64")]
+    let pkru = narf_arch::x86_64::pku::enabled().then(|| {
+        // SAFETY: CPL0 with CR4.PKE set; the PKRU is the calling thread's own.
+        unsafe { narf_arch::x86_64::pku::read() }
+    });
+    let may_write = |perms: RegionPerms| {
+        // `arch_vma_access_permitted`.
+        #[cfg(target_arch = "x86_64")]
+        if pkru.is_some_and(|pkru| !narf_arch::x86_64::pku::allows(pkru, perms.pkey(), true)) {
+            return false;
+        }
+        perms.contains(RegionPerms::WRITE)
+    };
+    space
+        .regions_metadata_intersecting(narf_memory::VirtAddr::new(start), end - start)
+        .iter()
+        .filter(|region| region.perms.is_anonymous() && !may_write(region.perms))
+        .find_map(|region| {
+            let base = region.base.as_u64();
+            let end = base.saturating_add(region.len).min(end);
+            first_sealed(space.identity(), base.max(start), end)
+        })
+}
+
 /// Seal `[start, end)`.
 fn add_sealed(address_space_id: u64, start: u64, end: u64) -> Result<(), RangeMapFull> {
     let mut g = SEALED.lock();

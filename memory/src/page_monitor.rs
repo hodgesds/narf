@@ -470,7 +470,8 @@ impl AddressSpace {
         let regions: Vec<RegionMetadata> = self.regions_metadata_snapshot();
         for region in &regions {
             let file = region.perms.contains(RegionPerms::SHARED)
-                || region.perms.contains(RegionPerms::FILE_DEMAND);
+                || region.perms.contains(RegionPerms::FILE_DEMAND)
+                || region.perms.contains(RegionPerms::ZERO_FILE);
             // `clear_refs_test_walk`: by the kind of mapping.
             if what == ClearRefs::Anonymous && file || what == ClearRefs::Mapped && !file {
                 continue;

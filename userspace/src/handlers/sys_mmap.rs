@@ -869,6 +869,13 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             file: description.as_ref().map(Arc::downgrade),
         })
     });
+    // `mmap_zero_prepare` (`drivers/char/mem.c`): a private mapping of `/dev/zero` is
+    // anonymous memory (`vma_set_anonymous`), which has the file only by name.
+    let zero_device = file.as_ref().is_some_and(|(ops, _)| {
+        ops.rdev() == narf_filesystem::devfs::linux_makedev(1, 5)
+            && ops.stat().mode.file_type == narf_filesystem::FileType::Special
+    });
+    let private_zero = zero_device && map_type == MAP_PRIVATE;
     // Filesystem identity callbacks run before every VMA/owner transaction.
     let futex_identity = file
         .as_ref()
@@ -908,6 +915,13 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             perms = perms | RegionPerms::NO_MAY_EXEC;
         }
     }
+    // A shared one is shared anonymous memory (`shmem_zero_setup_desc`), and the file has
+    // done its part.
+    let shared_zero = zero_device && shared;
+    let anonymous = anonymous || shared_zero;
+    let file = file.filter(|_| !shared_zero);
+    let provenance = provenance.filter(|_| !shared_zero);
+    let futex_identity = futex_identity.filter(|_| !shared_zero);
     // Only a destructive fixed mapping can close a displaced SysV VMA.
     // Ordinary mmap therefore has no reason to translate task->pid, derive
     // the mm key, materialize an owner row, or allocate/lock a SysV mapping
@@ -1869,7 +1883,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         // see `mapped_file::writable_mapping`.
         crate::mapped_file::writable_mapping(ops);
     }
-    let backing = match narf_memory::region_backing::RegionBacking::try_from_slice(&phys_list) {
+    let mut backing = match narf_memory::region_backing::RegionBacking::try_from_slice(&phys_list) {
         Ok(backing) => backing,
         Err(_) => {
             if shared_file_ops.is_none() {
@@ -1880,6 +1894,10 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    if private_zero {
+        // Nobody is asked for a page that is not there: each has a slot from the start.
+        backing.resize(pages, narf_memory::PhysAddr::new(0));
+    }
     let fallback = shared_file_ops.is_some() && !direct_shared_file;
     let region = Region {
         base: VirtAddr::new(base),
@@ -1897,6 +1915,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 // or reclaim takes out, or that `mremap` adds, comes from the
                 // file, or is SIGBUS past its end.
                 | RegionPerms::FILE_DEMAND
+        } else if private_zero {
+            perms | RegionPerms::ZERO_FILE
         } else if private_file_ops.is_some() {
             // An eagerly read private mapping too: a page a truncate zaps
             // faults back through the file (SIGBUS past EOF), not as zero.

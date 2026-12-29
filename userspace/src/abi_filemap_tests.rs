@@ -458,6 +458,45 @@ kernel_test_in!(
     smoke_abi_filemap_msync_writes_mapped_store_to_disk
 );
 
+/// `MADV_DONTNEED` takes the page from the mapping (`zap_pte_range`), and the file keeps
+/// what was stored through it: `msync` writes it to the disk although nothing maps the page
+/// any more, and the next access finds it.
+fn smoke_abi_filemap_dontneed_keeps_the_mapped_store() -> TestResult {
+    const MADV_DONTNEED: u64 = 4;
+    const MS_SYNC: u64 = 4;
+    with_fixture(&content(6000), |fx| {
+        let a = map_shared(fx.fd_data, 2 * PAGE)?;
+        let pa = fault(&fx.aspace, a + PAGE)?;
+        store(unsafe_add(pa, 8), b"durable");
+        if call(Syscall::Madvise.raw(), a2(a, 2 * PAGE, MADV_DONTNEED)) != Some(0) {
+            return Err("MADV_DONTNEED of a file mapping failed");
+        }
+        if mapped_frame(&fx.aspace, a + PAGE).is_some()
+            || fx.aspace.memory_stats().resident_pages != 0
+        {
+            return Err("the mapping still has a page, or counts one");
+        }
+        if call(Syscall::Msync.raw(), a2(a, 2 * PAGE, MS_SYNC)) != Some(0) {
+            return Err("msync(MS_SYNC) failed");
+        }
+        let block = u64::from(testing::FILE_FIRST_BLOCK) + 4;
+        let mut disk = [0u8; testing::BLOCK_SIZE];
+        match crate::handlers::poll_io_to_completion(fx.volume.read_block(block, &mut disk)) {
+            Some(Ok(())) if &disk[8..15] == b"durable" => {}
+            _ => return Err("the store is not on the disk"),
+        }
+        let pa = fault(&fx.aspace, a + PAGE)?;
+        if mapped_bytes(unsafe_add(pa, 8), 7) != b"durable" {
+            return Err("the page did not come back with the store");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/filemap/dontneed",
+    smoke_abi_filemap_dontneed_keeps_the_mapped_store
+);
+
 /// Linux's MS_ASYNC does not initiate writeback. The raw device must retain
 /// the original bytes until an explicit MS_SYNC commits the mapped store.
 fn smoke_abi_filemap_msync_without_sync_does_not_writeback() -> TestResult {
