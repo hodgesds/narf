@@ -238,7 +238,7 @@ impl narf_time::clockevent::ClockEvent for HpetClockEvent {
 
         // GSI fallback for HPETs without FSB capability.
         let (n, gsi) = chosen_gsi.ok_or(ClockEventError::NotSupported)?;
-        let flags = narf_acpi::ioapic::POLARITY_HIGH | narf_acpi::ioapic::TRIGGER_LEVEL;
+        let flags = super::timer_pump::route_flags(gsi);
         let routed =
             // SAFETY: vector + handler installed; IOAPIC code upholds
             // its own preconditions.
@@ -262,6 +262,8 @@ impl narf_time::clockevent::ClockEvent for HpetClockEvent {
                 Ok(())
             }
             Err(_) => {
+                // SAFETY: only the pin routed to this vector above.
+                let _ = unsafe { narf_acpi::ioapic::mask_entries_for_vector(vector) };
                 HPET_COMPARATOR.store(0xFF, Ordering::Release);
                 HPET_TICK_VECTOR.store(0, Ordering::Release);
                 Err(ClockEventError::HardwareError)
@@ -278,6 +280,11 @@ impl narf_time::clockevent::ClockEvent for HpetClockEvent {
         // SAFETY: caller upholds CPL=0; HPET MMIO live.
         unsafe {
             let _ = narf_time::hpet::disarm(n);
+            // Another device can drive the pin (the PIT drives pin 2); with
+            // the comparator off nothing would quieten it. By vector: the
+            // pin may since have been routed to the timer pump.
+            let vector = HPET_TICK_VECTOR.load(Ordering::Acquire);
+            let _ = narf_acpi::ioapic::mask_entries_for_vector(vector);
         }
         HPET_COMPARATOR.store(0xFF, Ordering::Release);
         HPET_TICK_VECTOR.store(0, Ordering::Release);

@@ -28,7 +28,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use narf_acpi::ioapic::{
-    gsi_route, route_gsi_to_vector, set_gsi_masked, MASKED, POLARITY_HIGH, TRIGGER_LEVEL,
+    gsi_route, route_gsi_to_vector, set_gsi_masked, MASKED, POLARITY_LOW, TRIGGER_LEVEL,
 };
 use narf_bus::pci::{self, cmd};
 use narf_bus::{BusDevice, BusDeviceCap, MmioRegion};
@@ -323,7 +323,7 @@ fn ioapic_level_line_delivers_after_each_eoi() -> TestResult {
             // SAFETY: kernel tests run after MADT/IOAPIC initialization;
             // the GSI is one boot left masked and the test owns it.
             if unsafe {
-                route_gsi_to_vector(gsi, vector.0, apic, POLARITY_HIGH | TRIGGER_LEVEL | MASKED)
+                route_gsi_to_vector(gsi, vector.0, apic, POLARITY_LOW | TRIGGER_LEVEL | MASKED)
             } {
                 Ok(None)
             } else {
