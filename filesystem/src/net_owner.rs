@@ -33,6 +33,7 @@ pub fn unregister(net_ns: u64) {
     // A last reference goes after the lock.
     let owner = OWNERS.lock().remove(&net_ns);
     drop(owner);
+    crate::procfs::net_values::forget(net_ns);
 }
 
 /// Whether the network namespace `net_ns` has not ended.

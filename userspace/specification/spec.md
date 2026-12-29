@@ -197,6 +197,10 @@ sockets. Of two concurrent calls on one operation socket the second sleeps
 until the first is done (`lock_sock`). Keys and queued data are wiped on
 release. `/proc/sys/crypto/af_alg_restrict` (default 1) and
 `/proc/sys/net/core/optmem_max` (default 131072) are the sysctls.
+`net.core.optmem_max` and `net.unix.max_dgram_qlen` are of the network namespace: a
+socket goes by that of its own, a new namespace begins with 131072 and 10 whatever the
+others have (`preinit_net_sysctl`, `unix_net_init`), and the root of the user namespace
+that owns it sets them (`procfs::net_values::NetValue`).
 
 `AF_KEY` (15, `SOCK_RAW`, protocol `PF_KEY_V2` = 2) is PF_KEY v2
 (`socket/pfkey.rs` over `narf_net::key`). `pfkey_create`'s order holds:

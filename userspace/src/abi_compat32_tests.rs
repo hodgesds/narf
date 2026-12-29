@@ -2730,7 +2730,7 @@ fn smoke_compat32_table_sendmsg_control_length() -> TestResult {
             }
             let (s0, s1) = (get_u32(base + 0x100)?, get_u32(base + 0x104)?);
             let result = (|| {
-                let optmem = narf_filesystem::procfs::sys_net::optmem_max() as u32;
+                let optmem = narf_filesystem::procfs::sys_net::optmem_max(0) as u32;
                 put_user(base + 0x200, b"abcd")?;
                 put_user(base + 0x220, &words(&[b32(0x200), 4]))?;
                 // First record's cmsg_len, msg_controllen, the result. The

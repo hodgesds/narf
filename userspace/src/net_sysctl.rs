@@ -23,6 +23,25 @@ use crate::handlers::current_task_id;
 #[cfg(feature = "container")]
 use crate::namespaces::NetNamespace;
 
+/// Install the numbers of [`narf_filesystem::procfs::net_values`].
+pub(crate) fn install() {
+    use narf_filesystem::procfs::net_values::NetValue::{OptmemMax, UnixMaxDgramQlen};
+    let optmem_max = NetSysctl {
+        path: "net/core/optmem_max",
+        read: |ns| alloc::format!("{}\n", OptmemMax.get(ns)),
+        write: |ns, text| OptmemMax.write(ns, text),
+        append: None,
+    };
+    let max_dgram_qlen = NetSysctl {
+        path: "net/unix/max_dgram_qlen",
+        read: |ns| alloc::format!("{}\n", UnixMaxDgramQlen.get(ns)),
+        write: |ns, text| UnixMaxDgramQlen.write(ns, text),
+        append: None,
+    };
+    optmem_max.register();
+    max_dgram_qlen.register();
+}
+
 /// How much of one write counts, `PAGE_SIZE - 1` (`do_proc_dointvec`).
 const WRITE_MAX: usize = 4095;
 

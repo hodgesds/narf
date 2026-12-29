@@ -49,7 +49,8 @@
 //! | `tcp_mem`, `udp_mem`, `net/core/mem_pcpu_rsv` | `net::sk_mem`           |
 //! | `tcp_rmem[0]`, `tcp_wmem[0]`, `udp_rmem_min` | ditto                    |
 //! | `tcp_rmem[1]`, `tcp_wmem[1]`   | what a new TCP socket says is its `SO_RCVBUF`, `SO_SNDBUF` |
-//! | `net/unix/max_dgram_qlen`      | a new AF_UNIX datagram socket          |
+//! | `net/unix/max_dgram_qlen`      | a new AF_UNIX datagram socket, a value |
+//! |                                | for each network namespace             |
 //! | `net/core/somaxconn`           | `net::tcp::core::listen_in`            |
 //! | `tcp_max_syn_backlog`          | `net::tcp::core` passive open          |
 //! | `tcp_retries1`, `tcp_retries2` | `net::tcp::recovery` retransmit timer  |
@@ -65,7 +66,8 @@
 //! | `tcp_invalid_ratelimit`        | `net::tcp::core` segment checks        |
 //! | `tcp_challenge_ack_limit`      | ditto                                  |
 //! | `net/core/default_qdisc`       | `net::txq` attach-default graft        |
-//! | `net/core/optmem_max`          | option memory of a userspace socket    |
+//! | `net/core/optmem_max`          | option memory of a userspace socket,   |
+//! |                                | a value for each network namespace     |
 //! | `net/netfilter/nf_conntrack_*` | `net::netfilter::conntrack`, a value   |
 //! |                                | for each network namespace             |
 //!
@@ -109,6 +111,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::net::{callers_net_ns_id, resolve_namespace};
+use super::net_values::NetValue;
 use super::sys::{register_sysctl, SysctlEntry};
 use super::{register_proc, ProcFile};
 use crate::FsError;
@@ -134,8 +137,9 @@ pub const SOCK_MIN_RCVBUF: u32 = 2304;
 pub const SOCK_MIN_SNDBUF: u32 = 4608;
 /// `net.core.optmem_max`: the per-socket budget for option and ancillary
 /// memory (`sock_kmalloc`), 128 KiB by default as in Linux
-/// (`net/core/net_namespace.c`). Read through [`optmem_max`].
-pub static OPTMEM_MAX: AtomicU32 = AtomicU32::new(128 * 1024);
+/// (`net/core/net_namespace.c`), in the initial network namespace. Read through
+/// [`optmem_max`].
+pub static OPTMEM_MAX: AtomicU32 = AtomicU32::new(NetValue::OptmemMax.at_first());
 static BPF_JIT_ENABLE: AtomicU32 = AtomicU32::new(0);
 static BPF_JIT_KALLSYMS: AtomicU32 = AtomicU32::new(0);
 // `net/core/default_qdisc` lives in `narf_lib::sysctl::core`: procfs
@@ -206,8 +210,9 @@ use narf_lib::sysctl::multipath;
 static ICMP_RATELIMIT: AtomicU32 = AtomicU32::new(1000);
 /// `net.unix.max_dgram_qlen` (`unix_net_init`): how many datagrams wait at an
 /// AF_UNIX socket before a send has to. A socket keeps the value it was created
-/// with. systemd raises it to 512 before it opens any.
-pub static UNIX_MAX_DGRAM_QLEN: AtomicU32 = AtomicU32::new(10);
+/// with. systemd raises it to 512 before it opens any. This is that of the initial
+/// network namespace; read it through [`NetValue`].
+pub static UNIX_MAX_DGRAM_QLEN: AtomicU32 = AtomicU32::new(NetValue::UnixMaxDgramQlen.at_first());
 
 /// Active congestion-control algorithm name. Defaults to "cubic".
 /// Valid values: "cubic", "reno", "bbr" (subset of available).
@@ -660,11 +665,12 @@ impl ProcFile for DeviceConf {
 
 // ── Public accessors (consulted by net stack) ────────────────────────────
 
-/// `net.core.optmem_max` in bytes: what a socket's option memory
-/// (`sk_omem_alloc`) stays below, by `sock_kmalloc` and `sk_filter_charge`.
+/// `net.core.optmem_max` in bytes in network namespace `net_ns`: what the option memory
+/// of a socket there (`sk_omem_alloc`) stays below, by `sock_kmalloc` and
+/// `sk_filter_charge`.
 #[inline]
-pub fn optmem_max() -> usize {
-    OPTMEM_MAX.load(Ordering::Relaxed) as usize
+pub fn optmem_max(net_ns: u64) -> usize {
+    NetValue::OptmemMax.get(net_ns) as usize
 }
 
 /// `net.core.rmem_default` in bytes: the receive buffer a new socket
@@ -764,12 +770,6 @@ pub fn register_all() {
         path: "net/core/wmem_max",
         read: || read_atomic(&WMEM_MAX),
         write: Some(|s| write_at_least(&WMEM_MAX, s, SOCK_MIN_SNDBUF)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/core/optmem_max",
-        read: || read_atomic(&OPTMEM_MAX),
-        write: Some(|s| write_uint_atomic(&OPTMEM_MAX, s)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
@@ -1248,12 +1248,6 @@ pub fn register_all() {
         write: Some(|s| write_atomic(&ICMP_RATELIMIT, s)),
         perms: 0o644,
     });
-    register_sysctl(SysctlEntry {
-        path: "net/unix/max_dgram_qlen",
-        read: || read_atomic(&UNIX_MAX_DGRAM_QLEN),
-        write: Some(|s| write_uint_atomic(&UNIX_MAX_DGRAM_QLEN, s)),
-        perms: 0o644,
-    });
 
     // ── net.ipv6 (conf/all/* + global) ──────────────────────────────────
 
@@ -1712,26 +1706,35 @@ kernel_test_in!(
     smoke_tcp_invalid_segment_limits
 );
 
-fn smoke_unix_max_dgram_qlen_rw() -> TestResult {
-    register_all();
-    let snap = lookup_registry(&["sys", "net", "unix", "max_dgram_qlen"]);
-    match snap {
-        Some(ProcNodeSnapshot::File(f)) => {
-            let saved = UNIX_MAX_DGRAM_QLEN.load(Ordering::Relaxed);
-            let _ = f.write(b"1024\n");
-            let v = f.read();
-            UNIX_MAX_DGRAM_QLEN.store(saved, Ordering::Relaxed);
-            let s = core::str::from_utf8(&v).unwrap_or("").trim();
-            if s == "1024" {
-                TestResult::Pass
-            } else {
-                TestResult::Fail("max_dgram_qlen readback mismatch")
-            }
+/// `preinit_net_sysctl`, `unix_net_init`: each network namespace has a number of its own,
+/// which begins with Linux's and is gone with the namespace.
+fn smoke_net_values_of_each_namespace() -> TestResult {
+    const NET_NS: u64 = u64::MAX - 7;
+    for (value, at_first) in [
+        (NetValue::OptmemMax, 128 * 1024),
+        (NetValue::UnixMaxDgramQlen, 10),
+    ] {
+        let initial = value.get(0);
+        let written = value.write(NET_NS, "1024").and(value.write(NET_NS, "1025"));
+        let changed = value.get(NET_NS);
+        let refused = ["-1", "2147483648", "x", ""]
+            .iter()
+            .all(|text| matches!(value.write(NET_NS, text), Err(FsError::InvalidData)));
+        let others = (value.get(0), value.get(NET_NS - 1));
+        super::net_values::forget(NET_NS);
+        if written.is_err() || changed != 1025 || !refused {
+            return TestResult::Fail("a namespace does not take a number of its own");
         }
-        _ => TestResult::Fail("max_dgram_qlen not found"),
+        if others != (initial, at_first) || value.get(NET_NS) != at_first {
+            return TestResult::Fail("a number of one namespace is that of another one");
+        }
     }
+    TestResult::Pass
 }
-kernel_test_in!("filesystem/procfs/sys_net", smoke_unix_max_dgram_qlen_rw);
+kernel_test_in!(
+    "filesystem/procfs/sys_net",
+    smoke_net_values_of_each_namespace
+);
 
 /// `net_core_table[]`: each socket buffer key takes what a socket may have at
 /// least, and no less.

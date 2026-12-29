@@ -3070,8 +3070,8 @@ impl SocketFile {
             state: IrqSafeSpinLock::new(state),
             options: IrqSafeSpinLock::new(options),
             // `unix_create1`.
-            dgram_backlog: narf_filesystem::procfs::sys_net::UNIX_MAX_DGRAM_QLEN
-                .load(Ordering::Relaxed),
+            dgram_backlog: narf_filesystem::procfs::net_values::NetValue::UnixMaxDgramQlen
+                .get(proc_sockets::current_net_ns_id()),
             nonblock: AtomicBool::new(false),
             inet_connecting: AtomicBool::new(false),
             connect_timeo_errno: core::sync::atomic::AtomicI32::new(0),

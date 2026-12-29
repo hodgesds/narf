@@ -2924,7 +2924,7 @@ kernel_test_in!(
 fn smoke_abi_socket_sendmsg_control_is_bounded_by_optmem_max() -> TestResult {
     with_setup(|| {
         let (tx, rx) = socketpair_fds()?;
-        let optmem = narf_filesystem::procfs::sys_net::optmem_max();
+        let optmem = narf_filesystem::procfs::sys_net::optmem_max(0);
         // One record of a level AF_UNIX skips, as long as the buffer.
         let mut control = alloc::vec![0u8; optmem];
         control[8..12].copy_from_slice(&9999i32.to_ne_bytes());
@@ -12758,7 +12758,7 @@ fn smoke_abi_socket_ipv6_memberships_are_bounded() -> TestResult {
             ipv6_mreq(group, ifindex)
         };
         let set = |name, m: &[u8]| sockopt_set(u, so::IPPROTO_IPV6, name, m);
-        let most = (narf_filesystem::procfs::sys_net::optmem_max() - 1) / 56;
+        let most = (narf_filesystem::procfs::sys_net::optmem_max(0) - 1) / 56;
         for n in 0..most {
             if set(so::IPV6_ADD_MEMBERSHIP, &nth(n, 1))? != 0 {
                 return Err("a membership within optmem_max was refused");

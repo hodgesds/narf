@@ -1756,6 +1756,9 @@ pub fn init_per_task_state() {
     // `net.ipv4.ping_group_range`, whose groups the caller's user namespace
     // numbers.
     crate::ping_group::install();
+    // `net.core.optmem_max` and `net.unix.max_dgram_qlen`, one for each network
+    // namespace; same reasoning.
+    crate::net_sysctl::install();
     // `net.netfilter.nf_conntrack_*`, which each network namespace has its own of.
     crate::conntrack_sysctl::install();
     // `/proc/narf/tasks`: scheduler tasks `/proc` does not list, and what

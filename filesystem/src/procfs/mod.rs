@@ -90,6 +90,7 @@ pub mod keys;
 pub mod mem;
 pub use mem::{install_proc_mem_hook, ProcMemAccess, ProcMemOpenFn};
 pub mod net;
+pub mod net_values;
 pub mod pid_ext;
 pub mod pressure;
 pub mod stubs;

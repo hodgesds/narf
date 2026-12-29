@@ -130,10 +130,10 @@ fn native_iovecs(m: &CompatMsghdr) -> Result<Vec<u8>, i64> {
 /// the control buffer `m` sends its records span, from their lengths alone.
 /// Each record must hold its header and fit in the buffer (EINVAL), there
 /// must be at least one (EINVAL), and `sock_kmalloc` must take the native
-/// form of all of them (ENOMEM) for a socket that `holds` so much option
+/// form of all of them (ENOMEM) for a socket with `room` for so much option
 /// memory. So the span is below the native size, and that is below
 /// `net.core.optmem_max`, whatever `msg_controllen` says.
-fn cmsg_span(m: &CompatMsghdr, holds: usize) -> Result<usize, i64> {
+fn cmsg_span(m: &CompatMsghdr, room: usize) -> Result<usize, i64> {
     let len = m.controllen as usize;
     let mut off = 0usize;
     let mut native = 0usize;
@@ -145,7 +145,7 @@ fn cmsg_span(m: &CompatMsghdr, holds: usize) -> Result<usize, i64> {
             return Err(EINVAL);
         }
         native += (CMSG_HDR + cmlen - COMPAT_CMSG_HDR).next_multiple_of(8);
-        if !SocketFile::control_fits(holds, native) {
+        if !SocketFile::control_fits(room, native) {
             return Err(ENOMEM);
         }
         off += cmlen.next_multiple_of(4);
@@ -160,14 +160,14 @@ fn cmsg_span(m: &CompatMsghdr, holds: usize) -> Result<usize, i64> {
 /// compat control messages `m` sends, checked as [`cmsg_span`] does; the
 /// data is copied as it is. A `msg_controllen` past INT_MAX is ENOBUFS
 /// (`____sys_sendmsg`).
-fn native_cmsgs(m: &CompatMsghdr, holds: usize) -> Result<Vec<u8>, i64> {
+fn native_cmsgs(m: &CompatMsghdr, room: usize) -> Result<Vec<u8>, i64> {
     if m.controllen == 0 {
         return Ok(Vec::new());
     }
     if m.controllen > i32::MAX as u32 {
         return Err(ENOBUFS);
     }
-    let len = cmsg_span(m, holds)?;
+    let len = cmsg_span(m, room)?;
     let mut raw = crate::handlers::try_zeroed_staging(len)?;
     conv::read_user(u64::from(m.control), &mut raw)?;
     let mut out = Vec::new();
@@ -288,8 +288,8 @@ struct StagedMsg {
 /// A native `struct msghdr` staged for compat `m`: its name buffer as it is
 /// (`struct sockaddr` is the same on both ABIs), native iovecs, and either
 /// the native form of its control messages, to `send` them from a socket that
-/// holds so much option memory, or an empty native control buffer to receive
-/// into.
+/// has room for so much option memory, or an empty native control buffer to
+/// receive into.
 fn stage_msghdr(
     stage: &mut Stage,
     m: &CompatMsghdr,
@@ -298,7 +298,7 @@ fn stage_msghdr(
     let iov = native_iovecs(m)?;
     let len = iov.chunks_exact(16).map(|iov| get_u64(iov, 8)).sum::<u64>();
     let ctrl = match send {
-        Some(holds) => native_cmsgs(m, holds)?,
+        Some(room) => native_cmsgs(m, room)?,
         None => Vec::new(),
     };
     let iov_at = stage.put(&iov)?;
@@ -330,24 +330,29 @@ fn stage_msghdr(
     })
 }
 
-/// The option memory that the socket `fd` holds before it sends `m`, as far as
+/// The option memory that is left to the socket `fd` before it sends `m`, as far as
 /// it matters. The native handler judges `fd`.
-fn optmem_held(fd: u64, m: &CompatMsghdr) -> usize {
+fn optmem_room(fd: u64, m: &CompatMsghdr) -> usize {
     if m.controllen == 0 {
         return 0;
     }
-    crate::handlers::current_socket_result(fd as u32).map_or(0, |sock| sock.optmem_held())
+    crate::handlers::current_socket_result(fd as u32).map_or_else(
+        |_| {
+            let net_ns = crate::socket::proc_sockets::current_net_ns_id();
+            narf_filesystem::procfs::sys_net::optmem_max(net_ns)
+        },
+        |sock| sock.optmem_room(),
+    )
 }
 
 /// Stage bytes for one compat msghdr's native form: header, iovecs and
-/// control room. [`native_cmsgs`] builds less than `net.core.optmem_max`
-/// bytes, or what always fits, however long the caller's buffer is.
-fn stage_bytes(m: &CompatMsghdr, send: bool) -> usize {
-    let ctrl = if send {
-        let most = narf_filesystem::procfs::sys_net::optmem_max() + CMSG_STACK_ROOM;
-        (m.controllen as usize * 2 + 16).min(most)
-    } else {
-        native_control_room(m.controllen)
+/// control room. For a send with `room` for option memory ([`optmem_room`]),
+/// [`native_cmsgs`] builds less than that, or what always fits, however long
+/// the caller's buffer is.
+fn stage_bytes(m: &CompatMsghdr, room: Option<usize>) -> usize {
+    let ctrl = match room {
+        Some(room) => (m.controllen as usize * 2 + 16).min(room + CMSG_STACK_ROOM),
+        None => native_control_room(m.controllen),
     };
     MSGHDR + 16 + (m.iovlen.min(UIO_MAXIOV) as usize) * 16 + 16 + ctrl + 16
 }
@@ -428,8 +433,9 @@ fn sendmsg_staged(
     flags: u64,
 ) -> Result<Option<SyscallReturn>, i64> {
     let m = read_compat_msghdr(msg)?;
-    let mut stage = Stage::new(ctx, stage_bytes(&m, true))?;
-    let staged = stage_msghdr(&mut stage, &m, Some(optmem_held(fd, &m)))?;
+    let room = optmem_room(fd, &m);
+    let mut stage = Stage::new(ctx, stage_bytes(&m, Some(room)))?;
+    let staged = stage_msghdr(&mut stage, &m, Some(room))?;
     let args = args(conv::sext(fd), staged.at, flags, 0, 0, 0);
     Ok(call_native(
         ctx,
@@ -457,7 +463,7 @@ fn recvmsg_staged(
     flags: u64,
 ) -> Result<Option<SyscallReturn>, i64> {
     let m = read_compat_msghdr(msg)?;
-    let mut stage = Stage::new(ctx, stage_bytes(&m, false))?;
+    let mut stage = Stage::new(ctx, stage_bytes(&m, None))?;
     let staged = stage_msghdr(&mut stage, &m, None)?;
     let args = args(conv::sext(fd), staged.at, flags, 0, 0, 0);
     // A receive that parks re-executes the whole call later.
@@ -619,8 +625,9 @@ fn send_one_of_many(
     flags: u64,
 ) -> Result<Sent, i64> {
     let m = read_compat_msghdr(compat_at)?;
-    let mut stage = Stage::new(ctx, stage_bytes(&m, true) + MMSGHDR)?;
-    let staged = stage_msghdr(&mut stage, &m, Some(optmem_held(fd, &m)))?;
+    let room = optmem_room(fd, &m);
+    let mut stage = Stage::new(ctx, stage_bytes(&m, Some(room)) + MMSGHDR)?;
+    let staged = stage_msghdr(&mut stage, &m, Some(room))?;
     let mut mmsg = stage::read_back(staged.at, MSGHDR)?;
     mmsg.resize(MMSGHDR, 0);
     let at = stage.put(&mmsg)?;
@@ -687,7 +694,7 @@ fn recvmmsg_staged(
         None => Ok(timeout),
     };
     let staged = read_compat_mmsghdrs(vec, vlen).and_then(|(msgs, unread)| {
-        let bytes = msgs.iter().map(|m| stage_bytes(m, false)).sum::<usize>()
+        let bytes = msgs.iter().map(|m| stage_bytes(m, None)).sum::<usize>()
             + msgs.len() * (MMSGHDR + MSGHDR)
             + 64;
         let mut stage = Stage::new(ctx, bytes)?;
