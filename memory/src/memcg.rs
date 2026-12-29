@@ -516,8 +516,8 @@ pub(crate) fn reclaim_file_at_limit(id: u32, pages: usize) -> usize {
 
 /// The current task was refused a page at the `memory.max` of its cgroup, or of one
 /// above it: take pages back there (`try_charge_memcg`). Without `may_swap` only clean
-/// pages of files go. Returns the pages freed; 0 too when none of these cgroups is full now.
-/// Call it with no lock held; it may sleep.
+/// pages of files go that nobody has mapped. Returns the pages freed; 0 too when none of
+/// these cgroups is full now. Call it with no spinlock held; it may sleep.
 pub(crate) fn reclaim_where_full(may_swap: bool) -> usize {
     #[cfg(feature = "cgroup")]
     {
@@ -529,7 +529,10 @@ pub(crate) fn reclaim_where_full(may_swap: bool) -> usize {
         };
         let mut flags = ReclaimFlags::DIRECT;
         if !may_swap {
-            flags = flags.union(ReclaimFlags::NO_SWAP);
+            // It can hold a lock that who has the page mapped needs.
+            flags = flags
+                .union(ReclaimFlags::NO_SWAP)
+                .union(ReclaimFlags::NO_UNMAP);
         }
         let enters_fs = crate::context::alloc_flags().may_enter_fs();
         if !enters_fs {

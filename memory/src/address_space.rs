@@ -11213,8 +11213,8 @@ impl AddressSpace {
     /// that the reverse map gave, which `scan` takes and which the swap executor accepts: page
     /// by page, with neighbours in one run. So the runs feed
     /// [`crate::reclaim::plan_reclaim_ranges`] and then [`Self::swap_out_reclaim_plan`]. An
-    /// address with no such page any more is passed over. A page of a cgroup that may take no
-    /// more swap (`memory.swap.max`) is left alone.
+    /// address where another page is by now, or none, is passed over. A page of a cgroup that
+    /// may take no more swap (`memory.swap.max`) is left alone.
     ///
     /// Each look clears the accessed bit of the page
     /// ([`crate::leaf::test_and_clear_accessed`]). The region table is only read, and `out`
@@ -11222,7 +11222,7 @@ impl AddressSpace {
     pub fn collect_anon_reclaim_candidates_at(
         &self,
         out: &mut Vec<crate::reclaim::ReclaimRangeCandidate>,
-        pages: &[u64],
+        pages: &[(u64, PhysAddr)],
         scan: crate::reclaim::AnonScan,
     ) {
         /// Pages looked at under one hold of the region lock.
@@ -11235,7 +11235,7 @@ impl AddressSpace {
                 return;
             }
             let table = self.regions.lock();
-            for &va in chunk {
+            for &(va, phys) in chunk {
                 let Some(region) = table
                     .by_base
                     .predecessor_or_equal(va)
@@ -11245,7 +11245,7 @@ impl AddressSpace {
                     continue;
                 };
                 let index = ((va - region.base.as_u64()) >> 12) as usize;
-                if index >= region.phys.len()
+                if region.phys.get(index) != Some(&phys)
                     || !Self::reclaim_looks_at(&table, region, index, &scan, &mut scope)
                 {
                     continue;

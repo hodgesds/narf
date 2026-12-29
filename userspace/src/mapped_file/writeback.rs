@@ -2716,6 +2716,7 @@ fn page_state(_: FileKey, phys: PhysAddr) -> Option<FilePageState> {
         mapped: page.mappings != 0,
         dirty: page.dirty || page.idle_dirty,
         writeback: page.wb_pins != 0,
+        held: false,
     })
 }
 

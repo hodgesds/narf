@@ -352,6 +352,10 @@ static GROUPS: [AtomicPtr<GroupTable>; GROUPS_IN_TABLE] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; GROUPS_IN_TABLE];
 /// The highest number that a cgroup with lists has had.
 static HIGHEST: AtomicU32 = AtomicU32::new(0);
+/// The nodes whose memory came after boot, as a mask. [`node_added`] sets a bit here before it
+/// goes through the cgroups, and [`memcg_online`] looks here after its cgroup can be found
+/// there. So a cgroup that is made meanwhile has lists on the node by one or the other.
+static ADDED_NODES: AtomicU64 = AtomicU64::new(0);
 
 /// Memory for one `T` that is kept for good. `None` if there is none.
 fn keep<T: 'static>(value: T) -> Option<&'static T> {
@@ -425,7 +429,8 @@ pub fn memcg_online(id: u32, parent: u32) -> bool {
     let Some(group) = made else {
         return false;
     };
-    let nodes = crate::frame::online_node_mask() | 1;
+    HIGHEST.fetch_max(id, Ordering::SeqCst);
+    let nodes = ADDED_NODES.load(Ordering::SeqCst) | crate::frame::online_node_mask() | 1;
     for (node, slot) in group.nodes.iter().enumerate() {
         if (nodes >> node) & 1 == 0 && slot.load(Ordering::Acquire).is_null() {
             continue;
@@ -446,14 +451,14 @@ pub fn memcg_online(id: u32, parent: u32) -> bool {
     }
     group.parent.store(parent, Ordering::Release);
     group.online.store(1, Ordering::Release);
-    HIGHEST.fetch_max(id, Ordering::AcqRel);
     true
 }
 
 /// `node` gets its first memory: make lists there for the cgroups that are there. `false`
 /// if there is no memory for them. Before a page of the node is given out.
 pub(crate) fn node_added(node: usize) -> bool {
-    (1..=HIGHEST.load(Ordering::Acquire))
+    ADDED_NODES.fetch_or(1 << node, Ordering::SeqCst);
+    (1..=HIGHEST.load(Ordering::SeqCst))
         .filter_map(group)
         .all(|group| get_or_keep(&group.nodes[node], Lruvec::new).is_some())
 }

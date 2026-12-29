@@ -8997,6 +8997,7 @@ fn smoke_memory_collect_anon_reclaim_candidates() -> TestResult {
 
         // The same for pages that the reverse map named: the hole, the shared page
         // and an address with no mapping are passed over.
+        let resident = aspace.__test_resident_pages();
         let named = [
             base_a.as_u64(),
             base_a.as_u64() + 4096,
@@ -9004,13 +9005,23 @@ fn smoke_memory_collect_anon_reclaim_candidates() -> TestResult {
             base_a.as_u64() + 3 * 4096,
             base_a.as_u64() + 9 * 4096,
             base_b.as_u64(),
-        ];
+        ]
+        .map(|va| {
+            let page = resident.iter().find(|(at, _)| at.as_u64() == va);
+            (va, page.map_or(PhysAddr::new(0), |(_, phys)| *phys))
+        });
         let scan = crate::reclaim::AnonScan::ALL;
         let mut at = alloc::vec::Vec::new();
         aspace.collect_anon_reclaim_candidates_at(&mut at, &named, scan);
         let runs: alloc::vec::Vec<_> = at.iter().map(|c| (c.base.as_u64(), c.pages)).collect();
-        if runs != [(named[0], 2), (named[3], 1)] {
+        if runs != [(named[0].0, 2), (named[3].0, 1)] {
             return TestResult::Fail("the pages named were not taken as two runs");
+        }
+        // Another page is there by now.
+        at.clear();
+        aspace.collect_anon_reclaim_candidates_at(&mut at, &[(named[0].0, named[1].1)], scan);
+        if !at.is_empty() {
+            return TestResult::Fail("a page was taken for the one that was there before");
         }
         // No test machine has as many nodes.
         let far = crate::reclaim::AnonScan {

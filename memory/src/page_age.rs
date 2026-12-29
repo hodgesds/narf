@@ -159,13 +159,13 @@ impl AddressSpace {
     ) {
         let pages = self.__test_resident_pages();
         let mut found = 0;
-        for (va, _) in pages {
+        for (va, phys) in pages {
             if found >= max_pages {
                 break;
             }
             let before: usize = out.iter().map(|run| run.pages).sum();
             let scan = crate::reclaim::AnonScan::ALL;
-            self.collect_anon_reclaim_candidates_at(out, &[va.as_u64()], scan);
+            self.collect_anon_reclaim_candidates_at(out, &[(va.as_u64(), phys)], scan);
             found += out.iter().map(|run| run.pages).sum::<usize>() - before;
         }
     }

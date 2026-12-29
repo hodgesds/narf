@@ -312,15 +312,18 @@ static FILE_OWNER: FileOwner = FileOwner {
 
 /// How the folio is ([`FileOwner::look`]).
 fn folio_state(key: FileKey, phys: PhysAddr) -> Option<FilePageState> {
-    let (pages, dirty, writeback) = with_named_folio(key, phys, |inner, key| {
+    let (pages, dirty, writeback, held) = with_named_folio(key, phys, |inner, key| {
         match inner.folios.get(&key).map(|slot| &slot.state) {
             Some(SlotState::Resident {
                 folio,
                 dirty,
                 writeback,
                 ..
-            }) => (folio.page_count(), *dirty, *writeback),
-            _ => (0, false, false),
+            }) => {
+                let held = Arc::strong_count(folio) > 1;
+                (folio.page_count(), *dirty, *writeback, held)
+            }
+            _ => (0, false, false, false),
         }
     })?;
     let mapped = {
@@ -333,6 +336,7 @@ fn folio_state(key: FileKey, phys: PhysAddr) -> Option<FilePageState> {
         mapped,
         dirty,
         writeback,
+        held: held && !mapped,
     })
 }
 
