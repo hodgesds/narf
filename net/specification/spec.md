@@ -2565,6 +2565,12 @@ payload over `UDP_MAX_PAYLOAD` (65507) regardless of `SO_SNDBUF`, require
 `SO_BROADCAST` for exactly those broadcast destinations, drop an arriving
 datagram when the receive queue is full, and drop received datagrams whose
 length field is shorter than the header or longer than the segment.
+After the source of an IPv4 packet is checked, `ip_input_rules::takes` drops one with a
+source route option unless `accept_source_route` is set in `net.ipv4.conf.all` and for
+the device (the option is not followed), and with `drop_unicast_in_l2_multicast` one
+that came for a single host in a frame for many. A better first hop is told
+(`ip_forward::maybe_send_redirect`) to a sender that no gateway leads to; without
+`shared_media` only if it is in a subnet of the device with that hop.
 ARP input (`tcp_stack::handle_arp_on_in`) follows `arp_process`; what
 `net.ipv4.conf.{all,<dev>}` says is in `arp_rules`. `arp_ignore` (the larger value:
 1 for addresses of the device only, 2 to senders in their subnet only, 3 not for those

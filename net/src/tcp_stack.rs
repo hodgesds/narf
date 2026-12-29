@@ -999,6 +999,9 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
                 handle_martian(Martian::Source, iface_in, eth, src, dst);
                 return;
             }
+            if !crate::ip_input_rules::takes(to_ns, to_dev, eth.dst, decided) {
+                return;
+            }
             if !crate::ip_local::deliver_locally_in(to_ns, ip.dst_ip)
                 && !is_dhcp_client_datagram(decided)
             {

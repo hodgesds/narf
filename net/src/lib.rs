@@ -149,6 +149,7 @@ pub mod iface;
 pub mod ifaddr;
 pub mod ip_forward;
 pub mod ip_fragment;
+mod ip_input_rules;
 pub mod ip_local;
 pub mod ip_output;
 pub mod ipv4;
