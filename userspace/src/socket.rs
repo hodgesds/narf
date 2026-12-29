@@ -3030,6 +3030,9 @@ impl SocketFile {
             let icmp6_sock_id = if protocol == IPPROTO_ICMPV6 {
                 Some(narf_net::ipv6::icmp6_sock::open_in(net_ns_id, 0))
             } else {
+                if let Ok(protocol) = u8::try_from(protocol) {
+                    narf_net::ipv6::raw::opened(protocol, inet6_raw::deliver);
+                }
                 None
             };
             SocketState::Inet6Raw {
@@ -11724,10 +11727,11 @@ impl SocketFile {
                 if dest.0 == 0xFFFF_FFFF && !self.options.lock().broadcast {
                     return SocketOpResult::Err(SockError::Access);
                 }
-                if let Some(transport) = narf_net::icmp_sock::raw::Protocol::from_number(protocol) {
-                    return self.send_raw_ipv4(transport, buf, dest.0, src, connected);
+                match narf_net::icmp_sock::raw::Protocol::from_number(protocol) {
+                    Some(protocol) => self.send_raw_ipv4(protocol, buf, dest.0, src, connected),
+                    // No IPv4 header has room for it.
+                    None => SocketOpResult::Err(SockError::InvalidArg),
                 }
-                SocketOpResult::Ok(buf.len() as u64)
             }
             SocketOp::Recv { buf, flags } => {
                 // `raw_recvmsg`: MSG_OOB → EOPNOTSUPP.
@@ -11891,15 +11895,22 @@ impl SocketFile {
                         None => {}
                     }
                 }
-                if dest.0 == LOOPBACK_V6 {
+                let Ok(next_header) = u8::try_from(protocol) else {
+                    // No IPv6 header has room for it.
+                    return SocketOpResult::Err(SockError::InvalidArg);
+                };
+                let is_local = dest.0 == LOOPBACK_V6
+                    || (first_hop == dest.0
+                        && narf_net::ipv6::addrs::is_local_in(self.net_ns_id(), &dest.0));
+                if is_local {
                     let hop_limit = u8::try_from(options.ipv6_unicast_hops).unwrap_or_else(|_| {
                         narf_lib::sysctl::ipv6::hop_limit(self.net_ns_id(), "lo")
                     });
                     let fields = (hop_limit, options.ext.ipv6_tclass as u8);
                     let received = match narf_net::ipv6_stack::raw_passes_loopback(
                         self.net_ns_id(),
-                        LOOPBACK_V6,
-                        protocol as u8,
+                        dest.0,
+                        next_header,
                         fields,
                         &ipc.headers,
                         buf,
@@ -11910,126 +11921,140 @@ impl SocketFile {
                         }
                         Err(_) => return SocketOpResult::Err(SockError::PermDenied),
                     };
-                    self.rawv6_stamp_on_lo(protocol as u8, fields, &ipc.headers, buf);
+                    self.rawv6_stamp_on_lo(next_header, fields, &ipc.headers, buf);
                     if !received {
                         // Dropped on its way in, which the sender does not see.
                         return SocketOpResult::Ok(buf.len() as u64);
                     }
-                    return self.deliver_icmp6_loopback(buf, dest, fields);
+                    let source = match local_addr == [0; 16] {
+                        true => dest.0,
+                        false => local_addr,
+                    };
+                    let _ = inet6_raw::deliver(&narf_net::ipv6::raw::Received {
+                        net_ns_id: self.net_ns_id(),
+                        iface: "lo",
+                        source,
+                        destination: dest.0,
+                        protocol: next_header,
+                        hop_limit: fields.0,
+                        traffic_class: fields.1,
+                        body: buf,
+                    });
+                    return SocketOpResult::Ok(buf.len() as u64);
                 }
-                if protocol == IPPROTO_ICMPV6 {
-                    let net_ns_id = self.net_ns_id();
-                    let last_oif = if multicast {
-                        options.ext.ipv6_mcast_oif
-                    } else {
-                        options.ext.ipv6_ucast_oif
-                    };
-                    let iface_name = [ipc.oif, last_oif]
-                        .into_iter()
-                        .find(|dev| *dev != 0)
-                        .and_then(|dev| sockopt::ifindex_name(net_ns_id, dev));
-                    // `rawv6_sendmsg`.
-                    let flow = narf_net::ipv6::route::Flow6 {
-                        by: self.route_by6(&options),
-                        src: local_addr,
-                        proto: IPPROTO_ICMPV6 as u8,
-                        ..Default::default()
-                    };
-                    let (iface_name, nexthop) = match iface_name {
-                        Some(name) => (name, None),
-                        None => {
-                            match narf_net::ipv6::route::find_in(net_ns_id, &first_hop, None, &flow)
-                            {
-                                Ok(narf_net::ipv6::route::NextHop::Direct(iface)) => {
-                                    (iface, Some(first_hop))
-                                }
-                                Ok(narf_net::ipv6::route::NextHop::Gateway { iface, gateway }) => {
-                                    (iface, Some(gateway))
-                                }
-                                Err(Some(errno)) => {
-                                    return SocketOpResult::Err(SockError::from_stack(errno));
-                                }
-                                Ok(narf_net::ipv6::route::NextHop::Unreachable) | Err(None) => {
-                                    let first = narf_net::iface::snapshot_all_in(net_ns_id)
-                                        .into_iter()
-                                        .find(|e| e.name != "lo")
-                                        .map(|e| e.name)
-                                        .unwrap_or_else(|| alloc::string::String::from("eth0"));
-                                    (first, None)
-                                }
+                let net_ns_id = self.net_ns_id();
+                let last_oif = if multicast {
+                    options.ext.ipv6_mcast_oif
+                } else {
+                    options.ext.ipv6_ucast_oif
+                };
+                let iface_name = [ipc.oif, last_oif]
+                    .into_iter()
+                    .find(|dev| *dev != 0)
+                    .and_then(|dev| sockopt::ifindex_name(net_ns_id, dev));
+                // `rawv6_sendmsg`.
+                let flow = narf_net::ipv6::route::Flow6 {
+                    by: self.route_by6(&options),
+                    src: local_addr,
+                    proto: next_header,
+                    ..Default::default()
+                };
+                let (iface_name, nexthop) = match iface_name {
+                    Some(name) => (name, None),
+                    None => {
+                        match narf_net::ipv6::route::find_in(net_ns_id, &first_hop, None, &flow) {
+                            Ok(narf_net::ipv6::route::NextHop::Direct(iface)) => {
+                                (iface, Some(first_hop))
+                            }
+                            Ok(narf_net::ipv6::route::NextHop::Gateway { iface, gateway }) => {
+                                (iface, Some(gateway))
+                            }
+                            Err(Some(errno)) => {
+                                return SocketOpResult::Err(SockError::from_stack(errno));
+                            }
+                            Ok(narf_net::ipv6::route::NextHop::Unreachable) | Err(None) => {
+                                let first = narf_net::iface::snapshot_all_in(net_ns_id)
+                                    .into_iter()
+                                    .find(|e| e.name != "lo")
+                                    .map(|e| e.name)
+                                    .unwrap_or_else(|| alloc::string::String::from("eth0"));
+                                (first, None)
                             }
                         }
-                    };
-                    let source = if local_addr != [0u8; 16] {
-                        local_addr
-                    } else if dest.0[0] == 0xff || (dest.0[0] == 0xfe && dest.0[1] & 0xc0 == 0x80) {
-                        narf_net::ipv6::addrs::list_iface_in(net_ns_id, &iface_name)
-                            .into_iter()
-                            .find(|a| a.addr[0] == 0xfe && a.addr[1] & 0xc0 == 0x80)
-                            .map(|a| a.addr)
-                            .unwrap_or([0u8; 16])
+                    }
+                };
+                let source = if local_addr != [0u8; 16] {
+                    local_addr
+                } else if dest.0[0] == 0xff || (dest.0[0] == 0xfe && dest.0[1] & 0xc0 == 0x80) {
+                    narf_net::ipv6::addrs::list_iface_in(net_ns_id, &iface_name)
+                        .into_iter()
+                        .find(|a| a.addr[0] == 0xfe && a.addr[1] & 0xc0 == 0x80)
+                        .map(|a| a.addr)
+                        .unwrap_or([0u8; 16])
+                } else {
+                    narf_net::ipv6::addrs::source_for(net_ns_id, &iface_name, &dest.0)
+                        .unwrap_or([0u8; 16])
+                };
+                let hop_limit = if let Some(named) = ipc.hop_limit {
+                    named
+                } else if protocol == IPPROTO_ICMPV6
+                    && buf.first().is_some_and(|kind| (133..=137).contains(kind))
+                {
+                    255
+                } else {
+                    // `ip6_sk_dst_hoplimit`.
+                    let own = if multicast {
+                        options.ext.ipv6_mcast_hops
                     } else {
-                        narf_net::ipv6::addrs::source_for(net_ns_id, &iface_name, &dest.0)
-                            .unwrap_or([0u8; 16])
+                        options.ipv6_unicast_hops
                     };
-                    let hop_limit = if let Some(named) = ipc.hop_limit {
-                        named
-                    } else if !buf.is_empty() && (133..=137).contains(&buf[0]) {
-                        255
-                    } else {
-                        // `ip6_sk_dst_hoplimit`.
-                        let own = if multicast {
-                            options.ext.ipv6_mcast_hops
-                        } else {
-                            options.ipv6_unicast_hops
-                        };
-                        u8::try_from(own).unwrap_or_else(|_| {
-                            let to = &first_hop;
-                            narf_net::ipv6::route::hop_limit_in(net_ns_id, to, &iface_name, &flow)
-                        })
-                    };
-                    let sockc = self.send_sockc();
-                    let tstamp = narf_net::sock_tstamp::TxReq::ip_append(&self.tstamp, &sockc);
-                    match narf_net::ipv6_stack::send_icmp6_headers_in(
-                        net_ns_id,
-                        &iface_name,
-                        source,
-                        dest.0,
-                        buf,
-                        hop_limit,
-                        self.send_priority(),
-                        narf_net::ipv6_stack::Icmp6TxOpts::of_socket(
+                    u8::try_from(own).unwrap_or_else(|_| {
+                        let to = &first_hop;
+                        narf_net::ipv6::route::hop_limit_in(net_ns_id, to, &iface_name, &flow)
+                    })
+                };
+                let sockc = self.send_sockc();
+                let tstamp = narf_net::sock_tstamp::TxReq::ip_append(&self.tstamp, &sockc);
+                match narf_net::ipv6_stack::send_icmp6_headers_in(
+                    net_ns_id,
+                    &iface_name,
+                    source,
+                    dest.0,
+                    buf,
+                    hop_limit,
+                    self.send_priority(),
+                    narf_net::ipv6_stack::Icmp6TxOpts {
+                        protocol: (protocol != IPPROTO_ICMPV6).then_some(next_header),
+                        ..narf_net::ipv6_stack::Icmp6TxOpts::of_socket(
                             options.ipv6_dontfrag,
                             options.ipv6_mtu_discover,
                             options.ipv6_mtu_set.then_some(options.ipv6_mtu),
                             flow.by,
                             nexthop,
-                        ),
-                        &ipc.headers,
-                        tstamp.clone(),
-                    ) {
-                        Ok(()) | Err(narf_net::ipv6_stack::Icmp6SendError::NeighborPending) => {
-                            SocketOpResult::Ok(buf.len() as u64)
-                        }
-                        Err(narf_net::ipv6_stack::Icmp6SendError::MessageTooLong) => {
-                            // It takes no key.
-                            if let Some(req) = tstamp {
-                                req.abort(&sockc);
-                            }
-                            let to = (dest.0, 0);
-                            let error = self.ip6_too_long(to, ipc.oif, &ipc.headers, &options);
-                            SocketOpResult::Err(error)
-                        }
-                        Err(narf_net::ipv6_stack::Icmp6SendError::NetworkUnreachable) => {
-                            SocketOpResult::Err(SockError::NetUnreach)
-                        }
-                        Err(narf_net::ipv6_stack::Icmp6SendError::NotPermitted) => {
-                            SocketOpResult::Err(SockError::PermDenied)
-                        }
-                        Err(_) => SocketOpResult::Ok(buf.len() as u64),
+                        )
+                    },
+                    &ipc.headers,
+                    tstamp.clone(),
+                ) {
+                    Ok(()) | Err(narf_net::ipv6_stack::Icmp6SendError::NeighborPending) => {
+                        SocketOpResult::Ok(buf.len() as u64)
                     }
-                } else {
-                    SocketOpResult::Ok(buf.len() as u64)
+                    Err(narf_net::ipv6_stack::Icmp6SendError::MessageTooLong) => {
+                        // It takes no key.
+                        if let Some(req) = tstamp {
+                            req.abort(&sockc);
+                        }
+                        let to = (dest.0, 0);
+                        let error = self.ip6_too_long(to, ipc.oif, &ipc.headers, &options);
+                        SocketOpResult::Err(error)
+                    }
+                    Err(narf_net::ipv6_stack::Icmp6SendError::NetworkUnreachable) => {
+                        SocketOpResult::Err(SockError::NetUnreach)
+                    }
+                    Err(narf_net::ipv6_stack::Icmp6SendError::NotPermitted) => {
+                        SocketOpResult::Err(SockError::PermDenied)
+                    }
+                    Err(_) => SocketOpResult::Ok(buf.len() as u64),
                 }
             }
             SocketOp::Recv { buf, flags } => {
@@ -12059,45 +12084,6 @@ impl SocketFile {
             }
             _ => SocketOpResult::Err(SockError::NotSupported),
         }
-    }
-
-    fn deliver_icmp6_loopback(
-        &self,
-        buf: &[u8],
-        dest: ([u8; 16], u16, u32),
-        (hop_limit, traffic_class): (u8, u8),
-    ) -> SocketOpResult {
-        let limit = self.options.lock().rcvbuf as usize;
-        let mut state = self.state.lock();
-        if let SocketState::Inet6Raw {
-            inbox, rx_bytes, ..
-        } = &mut *state
-        {
-            // `sock_queue_rcv_skb`: dropped, which the sender does not see.
-            if *rx_bytes >= limit {
-                return SocketOpResult::Ok(buf.len() as u64);
-            }
-            *rx_bytes += buf.len() + narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD;
-            inbox.push_back(DgramPacket6 {
-                peer_addr: dest.0,
-                peer_port: dest.1,
-                dport: dest.1,
-                scope_id: dest.2,
-                ifindex: inet6_dgram::local_arrival_ifindex(self.net_ns_id(), &dest.0, dest.2),
-                destination: dest.0,
-                hop_limit: i32::from(hop_limit),
-                traffic_class,
-                payload: buf.to_vec(),
-                gso_size: 0,
-                tstamp_ns: rx_tstamp_now_ns(),
-                hwtstamp_ns: None,
-                pkt_len: 0,
-                inet4_rx: None,
-                headers: Default::default(),
-            });
-            return SocketOpResult::Ok(buf.len() as u64);
-        }
-        SocketOpResult::Err(SockError::InvalidArg)
     }
 
     /// Test-only staging seam for the #1103 (unix) and #1995 (inet) ghost-connect windows

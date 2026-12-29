@@ -870,11 +870,8 @@ fn report_unreachable_icmp6(net_ns_id: u64, ifindex: u32, packet: PendingIcmp6) 
         }
         message
     };
-    if packet
-        .body
-        .first()
-        .is_none_or(|typ| typ & INFORMATIONAL == 0)
-    {
+    let is_error = |body: &[u8]| body.first().is_none_or(|typ| typ & INFORMATIONAL == 0);
+    if packet.protocol != NEXT_HEADER_ICMPV6 || is_error(&packet.body) {
         return;
     }
     let quoted = packet.headers.whole(
@@ -972,6 +969,7 @@ pub fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8; 16], m
                     packet.destination,
                     (packet.hop_limit, packet.traffic_class),
                     &packet.headers,
+                    packet.protocol,
                     &packet.body,
                     packet.mtu,
                     packet.priority,
@@ -1037,6 +1035,8 @@ struct PendingIcmp6 {
     hop_limit: u8,
     traffic_class: u8,
     headers: TxHeaders,
+    /// ICMPv6, or that of a raw socket.
+    protocol: u8,
     body: Vec<u8>,
     mtu: MtuBy,
     priority: u32,
@@ -1771,7 +1771,8 @@ fn emit_icmp6_frame(
 ) -> Result<(), Icmp6SendError> {
     let headers = TxHeaders::default();
     let fields = (hop_limit, 0);
-    let body = icmp6_out(iface, src_ip, dst_ip, fields, &headers, body)?;
+    let protocol = NEXT_HEADER_ICMPV6;
+    let body = icmp6_out(iface, src_ip, dst_ip, fields, &headers, protocol, body)?;
     xmit_icmp6(
         iface,
         dst_mac,
@@ -1779,6 +1780,7 @@ fn emit_icmp6_frame(
         dst_ip,
         fields,
         &headers,
+        protocol,
         &body,
         MtuBy::default(),
         0,
@@ -1786,7 +1788,7 @@ fn emit_icmp6_frame(
     )
 }
 
-/// An ICMPv6 message that may leave through `iface`: with its pseudo-header
+/// A message of `protocol` that may leave through `iface`. An ICMPv6 one has its pseudo-header
 /// checksum (bytes 2..4 are zeroed first, so a body whose checksum a builder
 /// already filled is re-stamped, not double-counted), and let out by the
 /// netfilter hooks, which see it whole.
@@ -1796,29 +1798,28 @@ fn icmp6_out(
     dst_ip: [u8; 16],
     (hop_limit, traffic_class): (u8, u8),
     headers: &TxHeaders,
+    protocol: u8,
     body: &[u8],
 ) -> Result<Vec<u8>, Icmp6SendError> {
-    if body.len() < ICMPV6_HDR_LEN || headers.len() + body.len() > usize::from(u16::MAX) {
+    let is_icmp = protocol == NEXT_HEADER_ICMPV6;
+    if (is_icmp && body.len() < ICMPV6_HDR_LEN)
+        || headers.len() + body.len() > usize::from(u16::MAX)
+    {
         return Err(Icmp6SendError::MessageTooLong);
     }
     let mut body = body.to_vec();
-    // RFC 4443 §2.3 / RFC 8200 §8.1: the checksum covers the ICMPv6
-    // message plus the IPv6 pseudo-header (next header 58), with the
-    // checksum field zeroed while computing.
-    body[2] = 0;
-    body[3] = 0;
-    let cks = pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_ICMPV6, &body);
-    body[2] = (cks >> 8) as u8;
-    body[3] = (cks & 0xFF) as u8;
+    if is_icmp {
+        // RFC 4443 §2.3 / RFC 8200 §8.1: the checksum covers the ICMPv6
+        // message plus the IPv6 pseudo-header (next header 58), with the
+        // checksum field zeroed while computing.
+        body[2] = 0;
+        body[3] = 0;
+        let cks = pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_ICMPV6, &body);
+        body[2] = (cks >> 8) as u8;
+        body[3] = (cks & 0xFF) as u8;
+    }
     let passes = passes_out(iface, || {
-        headers.whole(
-            &src_ip,
-            &dst_ip,
-            NEXT_HEADER_ICMPV6,
-            hop_limit,
-            traffic_class,
-            &body,
-        )
+        headers.whole(&src_ip, &dst_ip, protocol, hop_limit, traffic_class, &body)
     });
     if !passes {
         return Err(Icmp6SendError::NotPermitted);
@@ -1837,12 +1838,13 @@ fn xmit_icmp6(
     dst_ip: [u8; 16],
     (hop_limit, traffic_class): (u8, u8),
     headers: &TxHeaders,
+    protocol: u8,
     body: &[u8],
     mtu_by: MtuBy,
     priority: u32,
     mut tstamp: Option<&crate::sock_tstamp::TxReq>,
 ) -> Result<(), Icmp6SendError> {
-    let packet = headers.packet(&dst_ip, NEXT_HEADER_ICMPV6, body);
+    let packet = headers.packet(&dst_ip, protocol, body);
     let destination = packet.first_hop;
     let flowinfo = flowinfo(traffic_class, headers.flow_label);
     let (next_header, whole) = packet.body();
@@ -1861,9 +1863,11 @@ fn xmit_icmp6(
     {
         return Ok(());
     }
-    note_large_icmp6(iface.net_ns_id, dst_ip, body);
     let counters = mib::of(iface.net_ns_id, &iface.name);
-    counters.icmp_message(body.first().copied().unwrap_or(0), true);
+    if protocol == NEXT_HEADER_ICMPV6 {
+        note_large_icmp6(iface.net_ns_id, dst_ip, body);
+        counters.icmp_message(body.first().copied().unwrap_or(0), true);
+    }
     let info = crate::iface::TxSkbInfo {
         priority,
         rx_queue: None,
@@ -1893,8 +1897,7 @@ fn xmit_icmp6(
         send(next_header, &body)
     };
     let id = NEXT_FRAGMENT_ID.fetch_add(1, Ordering::Relaxed);
-    let fragments =
-        fragment6(NEXT_HEADER_ICMPV6, body, mtu, id).ok_or(Icmp6SendError::MessageTooLong)?;
+    let fragments = fragment6(protocol, body, mtu, id).ok_or(Icmp6SendError::MessageTooLong)?;
     counters.fragmented(fragments.len());
     for fragment in fragments {
         send(NEXT_HEADER_FRAGMENT, &fragment)?;
@@ -1906,6 +1909,8 @@ fn xmit_icmp6(
 /// `IPV6_DONTFRAG`; `ip6_setup_cork`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Icmp6TxOpts {
+    /// That of a raw socket whose messages are not ICMPv6.
+    pub protocol: Option<u8>,
     /// Refuse a message that exceeds the MTU instead of sending fragments.
     pub dontfrag: bool,
     /// The MTU is the device's, whatever the path is known to carry
@@ -1932,6 +1937,7 @@ impl Icmp6TxOpts {
         nexthop: Option<[u8; 16]>,
     ) -> Self {
         Self {
+            protocol: None,
             // `ip6_sk_ignore_df`: IPV6_PMTUDISC_DO, PROBE and INTERFACE keep a message
             // whole.
             dontfrag: dontfrag || matches!(pmtudisc, 2..=4),
@@ -2101,19 +2107,23 @@ fn icmp6_neighbor(
     if let Some(nexthop) = tx.nexthop {
         return nexthop;
     }
-    let discovery = body
+    let icmp: &[u8] = match tx.protocol {
+        Some(_) => &[],
+        None => body,
+    };
+    let discovery = icmp
         .first()
         .is_some_and(|typ| (ICMPV6_ROUTER_SOLICITATION..=ICMPV6_REDIRECT).contains(typ));
     if discovery {
         return *destination;
     }
-    let quoted = body
+    let quoted = icmp
         .get(8..)
-        .filter(|quoted| quoted.len() >= IPV6_HDR_LEN && matches!(body[0], 1..=4));
+        .filter(|quoted| quoted.len() >= IPV6_HDR_LEN && matches!(icmp[0], 1..=4));
     let flow = crate::ipv6::route::Flow6 {
         by: tx.by,
         src: source,
-        proto: NEXT_HEADER_ICMPV6,
+        proto: tx.protocol.unwrap_or(NEXT_HEADER_ICMPV6),
         packet: quoted,
         ..Default::default()
     };
@@ -2179,7 +2189,8 @@ pub fn send_icmp6_headers_in(
     let neighbor = icmp6_neighbor(net_ns_id, iface_name, src_ip, &first_hop, body, &tx);
     let fields = (hop_limit, tx.by.tos);
     // Before the neighbour is looked up, as in `send_udp_tstamped`.
-    let body = icmp6_out(&iface, src_ip, dst_ip, fields, headers, body)?;
+    let protocol = tx.protocol.unwrap_or(NEXT_HEADER_ICMPV6);
+    let body = icmp6_out(&iface, src_ip, dst_ip, fields, headers, protocol, body)?;
     let dst_mac = if first_hop[0] == 0xff {
         // RFC 2464 §7: multicast IPv6 → 33:33:<low 32 bits>.
         [
@@ -2202,6 +2213,7 @@ pub fn send_icmp6_headers_in(
             hop_limit,
             traffic_class: tx.by.tos,
             headers: headers.clone(),
+            protocol,
             body,
             mtu: tx.mtu(),
             priority,
@@ -2218,6 +2230,7 @@ pub fn send_icmp6_headers_in(
         dst_ip,
         fields,
         headers,
+        protocol,
         &body,
         tx.mtu(),
         priority,
@@ -3083,11 +3096,22 @@ fn dispatch_l4(
         }
     }
     // `ip6_protocol_deliver_rcu`.
+    let raw = proto != NEXT_HEADER_ICMPV6
+        && crate::ipv6::raw::deliver(&crate::ipv6::raw::Received {
+            net_ns_id,
+            iface,
+            source: src_ip,
+            destination: dst_ip,
+            protocol: proto,
+            hop_limit: meta.ttl,
+            traffic_class: meta.tos,
+            body: l4,
+        });
     let known = matches!(
         proto,
         NEXT_HEADER_ICMPV6 | NEXT_HEADER_UDP | NEXT_HEADER_TCP
     );
-    let what = if known {
+    let what = if known || raw {
         Ip6::InDelivers
     } else {
         Ip6::InUnknownProtos
@@ -3108,7 +3132,7 @@ fn dispatch_l4(
             };
             handle_tcp6(net_ns_id, src_ip, dst_ip, l4, rx, csum_unnecessary)
         }
-        _ => false,
+        _ => raw,
     }
 }
 

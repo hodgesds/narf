@@ -9,6 +9,7 @@ use core::net::{IpAddr, SocketAddr};
 
 use narf_net::ipv6::echo::Within;
 use narf_net::ipv6::icmp6_sock::{self, Raw6Place};
+use narf_net::ipv6::raw::Received;
 use narf_net::ipv6::tx_headers::TxHeaders;
 use narf_net::ipv6_stack::Icmp6SendError;
 use narf_net::sock_tstamp::TxReq;
@@ -239,4 +240,69 @@ impl SocketFile {
             make_sockaddr_in6_scoped(msg.src_ip, 0, scope),
         )
     }
+}
+
+/// `ipv6_raw_deliver`: every raw socket of the protocol that `packet` matches gets it, but not
+/// one whose buffer is full. Whether there was one.
+pub(super) fn deliver(packet: &Received<'_>) -> bool {
+    let ns = packet.net_ns_id;
+    let ifindex = narf_net::iface::ifindex_of_in(ns, packet.iface).unwrap_or(0);
+    let mut matched = false;
+    for socket in proc_sockets::raw6_sockets_in(ns, u32::from(packet.protocol)) {
+        let (limit, dev) = {
+            let options = socket.options.lock();
+            (options.rcvbuf as usize, options.bindtodevice_index)
+        };
+        let mut state = socket.state.lock();
+        let SocketState::Inet6Raw {
+            local_addr,
+            peer,
+            inbox,
+            rx_bytes,
+            ..
+        } = &mut *state
+        else {
+            continue;
+        };
+        // `raw_v6_match`.
+        if (dev != 0 && dev != ifindex)
+            || peer.is_some_and(|(peer, _)| peer != ANY6 && peer != packet.source)
+            || (*local_addr != ANY6 && *local_addr != packet.destination)
+        {
+            continue;
+        }
+        matched = true;
+        if *rx_bytes >= limit {
+            continue;
+        }
+        *rx_bytes += packet.body.len() + narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD;
+        inbox.push_back(DgramPacket6 {
+            peer_addr: packet.source,
+            // `rawv6_recvmsg`.
+            peer_port: 0,
+            dport: 0,
+            scope_id: match inet6_is_link_local(&packet.source) {
+                true => ifindex,
+                false => 0,
+            },
+            ifindex,
+            destination: packet.destination,
+            hop_limit: i32::from(packet.hop_limit),
+            traffic_class: packet.traffic_class,
+            payload: packet.body.to_vec(),
+            gso_size: 0,
+            tstamp_ns: rx_tstamp_now_ns(),
+            hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),
+            pkt_len: 0,
+            inet4_rx: None,
+            headers: narf_net::rx_headers::current(),
+        });
+        drop(state);
+        socket.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
+        socket.dgram_readiness.notify(narf_filesystem::POLL_IN);
+    }
+    if matched {
+        narf_net::readiness::notify(0);
+    }
+    matched
 }

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/af_inet.c (inet_create), net/ipv6/af_inet6.c
-// (inet6_create, inet6_getname), net/ipv6/raw.c (raw6_local_deliver).
+// (inet6_create, inet6_getname), net/ipv4/raw.c (raw_sendmsg, raw_v4_input),
+// net/ipv6/raw.c (rawv6_sendmsg, raw6_local_deliver).
 // Linux kernel credits: see LICENSES.md.
 
-//! The names of raw sockets, and the ICMPv6 messages that they see.
+//! The names of raw sockets, the ICMPv6 messages that they see, and their packets of other
+//! protocols.
 
 use super::send_messages::{one_left6, with_nic6, NIC6, PEER6};
 use super::*;
@@ -123,3 +125,99 @@ fn smoke_abi_hop_limit_of_zero() -> TestResult {
     with_nic6(hop_limit_of_zero)
 }
 kernel_test_in!("syscall_abi/raw", smoke_abi_hop_limit_of_zero);
+
+/// A protocol that the kernel does not know, and that of a header given by the caller.
+const EXPERIMENT: u64 = 253;
+const IPPROTO_RAW: u64 = 255;
+
+/// The message that a non-blocking receive finds.
+fn received(fd: u64) -> Result<Vec<u8>, &'static str> {
+    let mut data = [0u8; 64];
+    match sockopt_recv_nb(fd, &mut data) {
+        Some(n) if n > 0 => Ok(data[..n as usize].to_vec()),
+        _ => Err("a raw socket got nothing"),
+    }
+}
+
+fn send_raw(fd: u64, data: &[u8], to: At) -> Option<i64> {
+    send_to(fd, data, &sockaddr(to, 0), &[])
+}
+
+fn any_protocol_over_ipv4() -> Result<(), &'static str> {
+    let fd = raw(AF_INET, EXPERIMENT)?;
+    if send_raw(fd, b"experiment", At::Inet(PEER)) != Some(10) {
+        return Err("a send to another host failed");
+    }
+    if sent(EXPERIMENT as u8) != [b"experiment".to_vec()] {
+        return Err("a message of another protocol did not leave as it is");
+    }
+    // The header of the caller says the protocol.
+    let whole = raw(AF_INET, IPPROTO_RAW)?;
+    let mut packet = Vec::from([0x45, 0, 0, 29, 0, 0, 0, 0, 9, EXPERIMENT as u8, 0, 0]);
+    packet.extend_from_slice(&NIC_ADDR);
+    packet.extend_from_slice(&PEER);
+    packet.extend_from_slice(b"my header");
+    if send_raw(whole, &packet, At::Inet(PEER)) != Some(29)
+        || sent(EXPERIMENT as u8) != [b"my header".to_vec()]
+    {
+        return Err("a packet with a header of its own did not leave");
+    }
+    // Within the host every socket of the protocol gets it, with its header.
+    let other = raw(AF_INET, EXPERIMENT)?;
+    if send_raw(fd, b"here", At::Inet(LOOP4)) != Some(4) {
+        return Err("a send within the host failed");
+    }
+    for socket in [fd, other] {
+        if received(socket)?.get(20..) != Some(&b"here"[..]) {
+            return Err("a message within the host is not that of its sender");
+        }
+    }
+    sockopt_close(&[fd, whole, other]);
+    Ok(())
+}
+
+/// `raw_sendmsg`, `raw_local_deliver`: a raw socket sends and gets packets of whatever
+/// protocol it was opened for.
+fn smoke_abi_raw_socket_of_any_protocol() -> TestResult {
+    with_nic(any_protocol_over_ipv4)
+}
+kernel_test_in!("syscall_abi/raw", smoke_abi_raw_socket_of_any_protocol);
+
+fn any_protocol_over_ipv6() -> Result<(), &'static str> {
+    let fd = raw(AF_INET6, EXPERIMENT)?;
+    let other = raw(AF_INET6, EXPERIMENT)?;
+    if send_raw(fd, b"experiment", At::Inet6(PEER6)) != Some(10) {
+        return Err("a send to another host failed");
+    }
+    let packet = one_left6()?;
+    if packet[6] != EXPERIMENT as u8 || packet[24..40] != PEER6 || packet[40..] != b"experiment"[..]
+    {
+        return Err("a message of another protocol did not leave as it is");
+    }
+    let mut answer = Vec::from([0x60, 0, 0, 0, 0, 6, EXPERIMENT as u8, 64]);
+    answer.extend_from_slice(&PEER6);
+    answer.extend_from_slice(&NIC6);
+    answer.extend_from_slice(b"answer");
+    let _ = narf_net::ipv6_stack::rx_frame(NIC, &answer);
+    for socket in [fd, other] {
+        if received(socket)? != b"answer" {
+            return Err("a packet of another host is not for every socket of its protocol");
+        }
+    }
+    if send_raw(fd, b"here", At::Inet6(LOOP6)) != Some(4) {
+        return Err("a send within the host failed");
+    }
+    for socket in [fd, other] {
+        if received(socket)? != b"here" {
+            return Err("a message within the host is not for every socket of its protocol");
+        }
+    }
+    sockopt_close(&[fd, other]);
+    Ok(())
+}
+
+/// `rawv6_sendmsg`, `raw6_local_deliver`: the same over IPv6, without the header.
+fn smoke_abi_raw6_socket_of_any_protocol() -> TestResult {
+    with_nic6(any_protocol_over_ipv6)
+}
+kernel_test_in!("syscall_abi/raw", smoke_abi_raw6_socket_of_any_protocol);

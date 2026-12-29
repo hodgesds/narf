@@ -91,6 +91,14 @@ pub(super) fn raw_sockets_in(
     sockets_in(AF_INET, namespace, Some(SOCK_RAW), Some(protocol))
 }
 
+/// [`raw_sockets_in`] for AF_INET6.
+pub(super) fn raw6_sockets_in(
+    namespace: u64,
+    protocol: u32,
+) -> impl Iterator<Item = Arc<SocketFile>> {
+    sockets_in(AF_INET6, namespace, Some(SOCK_RAW), Some(protocol))
+}
+
 /// A few of the TCP sockets of the address family `family` behind `from`, by protocol
 /// and inode, each with the place behind it, and none when there are no more. One that
 /// is being closed is there without what it is.

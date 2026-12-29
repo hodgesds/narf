@@ -2,48 +2,52 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! IPv4 raw ICMP and UDP sockets (Linux net/ipv4/raw.c).
+//! IPv4 raw sockets of every protocol (Linux net/ipv4/raw.c).
 
 use super::*;
+use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::sync::OnceLock;
 
 const ENETUNREACH: i32 = narf_lib::errno::ENETUNREACH as i32;
 
 type RxHook = fn(u64, &str, &crate::pkt::EthHeader, &[u8]);
-static ICMP_RX: OnceLock<RxHook> = OnceLock::new();
-static UDP_RX: OnceLock<RxHook> = OnceLock::new();
+static RX: OnceLock<RxHook> = OnceLock::new();
 
-/// Transport headers supplied by the caller in the raw IPv4 output path.
+/// A bit for each protocol that a raw socket was opened for since the boot: packets of the
+/// others are not looked at twice.
+static OPENED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `IPPROTO_RAW`.
+const PROTO_RAW: u8 = 255;
+
+/// The protocol of a raw socket, which is the one in the IPv4 header.
 #[derive(Clone, Copy, Debug)]
-#[repr(u8)]
-pub enum Protocol {
-    Icmp = IP_PROTO_ICMP,
-    Udp = IP_PROTO_UDP,
-}
+pub struct Protocol(u8);
 
 impl Protocol {
+    /// `None` for a number that no header has room for.
     pub fn from_number(number: u32) -> Option<Self> {
-        match number {
-            n if n == u32::from(IP_PROTO_ICMP) => Some(Self::Icmp),
-            n if n == u32::from(IP_PROTO_UDP) => Some(Self::Udp),
-            _ => None,
-        }
+        u8::try_from(number).ok().map(Self)
     }
 
-    fn rx_hook(self) -> &'static OnceLock<RxHook> {
-        match self {
-            Self::Icmp => &ICMP_RX,
-            Self::Udp => &UDP_RX,
-        }
+    fn bit(self) -> (&'static AtomicU64, u64) {
+        (&OPENED[usize::from(self.0 / 64)], 1 << (self.0 % 64))
     }
 
-    /// Install the socket fanout on first use of this protocol.
+    /// There is a raw socket for this protocol, and `hook` hands packets to the sockets.
     pub fn install_rx_hook(self, hook: RxHook) {
-        let _ = self.rx_hook().set(hook);
+        let _ = RX.set(hook);
+        let (word, bit) = self.bit();
+        word.fetch_or(bit, Ordering::Release);
     }
 
+    /// `raw_local_deliver`.
     pub(crate) fn deliver_rx(self, ns: u64, device: &str, eth: &crate::pkt::EthHeader, ip: &[u8]) {
-        if let Some(hook) = self.rx_hook().get() {
+        let (word, bit) = self.bit();
+        if word.load(Ordering::Acquire) & bit == 0 {
+            return;
+        }
+        if let Some(hook) = RX.get() {
             hook(ns, device, eth, ip);
         }
     }
@@ -58,7 +62,8 @@ pub struct SendOptions {
     /// Written to the header; the route goes by `route.route_by.tos`.
     pub tos: u8,
     pub hdrincl: bool,
-    /// With `hdrincl` the protocol by which it is routed (`IP_PROTOCOL`).
+    /// With `hdrincl` the protocol by which it is routed (`IP_PROTOCOL`), if that is not
+    /// `IPPROTO_RAW`.
     pub flow_protocol: Option<u8>,
     pub pmtudisc: i32,
     /// `IP_NODEFRAG`: fragments leave as they are, tracked or not.
@@ -106,8 +111,10 @@ pub fn send(
     let optlen = options.route.optlen();
     let total = data.len() + if options.hdrincl { 0 } else { IPV4_HDR_LEN };
     let wire_len = u16::try_from(total).map_err(|_| IcmpError2::MsgTooLong)?;
-    let named = options.flow_protocol.filter(|_| options.hdrincl);
-    let sent = options.route.flow(named.unwrap_or(protocol as u8));
+    let sent = options.route.flow(match options.hdrincl {
+        true => options.flow_protocol.unwrap_or(PROTO_RAW),
+        false => protocol.0,
+    });
     let (oif, onlink) = (options.route.oif, options.route.onlink);
     let route = route(ns, dst, oif, onlink, &sent).map_err(IcmpError2::Route)?;
     let src = options.route.src.unwrap_or(route.src);
@@ -140,7 +147,7 @@ pub fn send(
             return Err(IcmpError2::InvalidHeader);
         }
         let ihl = usize::from(data[0] & 15) * 4;
-        if data[0] >> 4 != 4 || ihl < IPV4_HDR_LEN || ihl > total || data[9] != protocol as u8 {
+        if data[0] >> 4 != 4 || ihl < IPV4_HDR_LEN || ihl > total {
             return Err(IcmpError2::InvalidHeader);
         }
         ip.copy_from_slice(data);
@@ -155,7 +162,7 @@ pub fn send(
         let sum = ip_checksum(&ip[..ihl]);
         ip[10..12].copy_from_slice(&sum.to_be_bytes());
     } else {
-        write_ipv4_header(ip, wire_len, protocol as u8, src, dst);
+        write_ipv4_header(ip, wire_len, protocol.0, src, dst);
         ip[1] = options.tos;
         ip[8] = options.ttl.unwrap_or_else(|| metrics.ttl(ns));
         crate::ip_output::make_header(ns, ip, pmtudisc, mtu - optlen as u32, inet_id);

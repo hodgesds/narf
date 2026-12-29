@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Linux IPv4 raw ICMP and UDP send and local input (net/ipv4/raw.c).
+//! Linux IPv4 raw send and local input of every protocol (net/ipv4/raw.c).
 use super::send_ctl::{HeaderOptions, Ipc4};
 use super::*;
 use narf_net::icmp_sock::EchoSendOpts;
@@ -69,7 +69,8 @@ impl SocketFile {
             Ok(ipc) => ipc,
             Err(e) => return SocketOpResult::Err(e),
         };
-        let hdrincl = self.options.lock().ext.ip_hdrincl;
+        // `inet_create`.
+        let hdrincl = self.options.lock().ext.ip_hdrincl || self.protocol == IPPROTO_RAW;
         // Whoever gives the header gives its options.
         if hdrincl && ipc.options.is_some() {
             return SocketOpResult::Err(SockError::InvalidArg);

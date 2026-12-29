@@ -5417,11 +5417,12 @@ the copy of the options until the TCB is in it, so an option set meanwhile is in
 that copy or finds the TCB. A listener's TCB gets its options the same way. A
 kTLS context's transmit side is taken before its receive side.
 
-`AF_INET/SOCK_RAW` with `IPPROTO_ICMP` or `IPPROTO_UDP` transmits the
-caller’s transport header and payload on the selected IPv4 route. A raw UDP
+`AF_INET/SOCK_RAW` transmits what the caller gives as the payload of an IPv4 packet of the
+socket's protocol, whatever that is, on the selected IPv4 route. A raw UDP
 probe supplies its own ports, length and checksum and can select its hop
 limit with `IP_TTL`. With `IP_HDRINCL`
-the caller supplies the IPv4 header and its options. Each matching raw socket
+the caller supplies the IPv4 header, its protocol and its options, as always with
+`IPPROTO_RAW`. Each matching raw socket
 in the receiving network namespace obtains the complete IPv4 datagram with
 the IPv4 header, filtered by protocol, bound address, connected peer and
 bound device. A matching UDP datagram socket also receives the payload
@@ -5435,6 +5436,10 @@ requires `CAP_NET_RAW` in the network namespace's owning user namespace.
 AF_INET6 registers `SOCK_RAW` with `IPPROTO_ICMPV6` (58) and other raw protocols;
 opening one requires `CAP_NET_RAW` authority and must not return `EAFNOSUPPORT`.
 The port in the local name of a raw socket is its protocol (`inet_create`).
+Those of other protocols than ICMPv6 send their payload in an IPv6 packet of the protocol,
+without a checksum of the kernel's, and get what comes in for it from other hosts
+(`narf_net::ipv6::raw`) and from this one, each matching socket its copy
+(`inet6_raw::deliver`).
 Native IPv6 raw sockets retain 128-bit local and peer addresses, link-local /
 scope-id routing, and Linux RFC 3542 input filtering via `setsockopt`/`getsockopt`
 with `IPPROTO_ICMPV6` level and `ICMP6_FILTER` (256-bit type mask where bit 0

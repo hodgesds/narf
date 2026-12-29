@@ -1135,7 +1135,7 @@ fn local_deliver_finish(
     });
     if let Some(protocol) = crate::icmp_sock::raw::Protocol::from_number(u32::from(ip.protocol)) {
         // Linux raw_local_deliver runs before the transport validates its
-        // header. UDP datagram sockets still receive through handle_udp.
+        // header. The other sockets of the protocol still receive below.
         protocol.deliver_rx(net_ns_id, iface_in, eth, &body[..usize::from(ip.total_len)]);
     }
     // IPsec: ESP / AH / ESP-in-UDP, and the inbound policy check.

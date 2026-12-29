@@ -36,6 +36,7 @@ pub mod mib;
 pub mod mld;
 pub mod ndp;
 mod ra;
+pub mod raw;
 pub mod route;
 pub mod slaac;
 mod tempaddr;
