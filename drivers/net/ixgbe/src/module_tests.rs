@@ -48,6 +48,10 @@ const IXGBE_RAL0: u64 = 0x0A200;
 const IXGBE_RAH0: u64 = 0x0A204;
 const IXGBE_CTRL: u64 = 0x00000;
 const IXGBE_EERD: u64 = 0x10010;
+const IXGBE_FWSM: u64 = 0x10148;
+const IXGBE_AUTOC2: u64 = 0x042A8;
+const IXGBE_MSCA: u64 = 0x0425C;
+const IXGBE_MSRWD: u64 = 0x04260;
 const IXGBE_SECRXSTAT: u64 = 0x08D04;
 const IXGBE_WUC: u64 = 0x05800;
 const IXGBE_WUFC: u64 = 0x05808;
@@ -73,6 +77,15 @@ const IXGBE_LINKS_SPEED_10G: u32 = 0x3000_0000;
 const IXGBE_WUC_PME_EN: u32 = 0x0000_0002;
 const IXGBE_WUFC_MAG: u32 = 0x0000_0002;
 const IXGBE_EERD_DONE: u32 = 0x0000_0002;
+const IXGBE_FWSM_FW_MODE_PT: u32 = 0x0000_0004;
+const IXGBE_AUTOC2_LINK_DISABLE_ON_D3_MASK: u32 = 0x5000_0000;
+const IXGBE_AUTOC2_LINK_DISABLE_MASK: u32 = 0x7000_0000;
+const IXGBE_MSCA_WRITE: u32 = 0x0400_0000;
+const IXGBE_MSCA_READ: u32 = 0x0C00_0000;
+const IXGBE_MSCA_MDI_COMMAND: u32 = 0x4000_0000;
+/// `MDIO_CTRL1` of `MDIO_MMD_VEND1`, and the low-power bit in it.
+const PHY_VEND1_CTRL1: u32 = 30 << 16;
+const IXGBE_MDIO_PHY_SET_LOW_POWER_MODE: u16 = 0x0800;
 const IXGBE_RXDADV_ERR_CE: u32 = 0x0100_0000;
 const IXGBE_RXDADV_ERR_OSE: u32 = 0x1000_0000;
 const IXGBE_RXDADV_ERR_TCPE: u32 = 0x4000_0000;
@@ -80,6 +93,8 @@ const IXGBE_RXD_STAT_DD: u32 = 0x01;
 const IXGBE_RXD_STAT_EOP: u32 = 0x02;
 
 const DEV_82599_KX4: u16 = 0x10F7;
+const DEV_82599_KR: u16 = 0x1517;
+const DEV_X540: u16 = 0x1528;
 const DMA_BASE: u64 = 0x7_0000_0000;
 const DMA_SPAN: u64 = 1 << 16;
 const MAC: [u8; 6] = [0x00, 0x1b, 0x21, 0xaa, 0xbb, 0xcc];
@@ -90,6 +105,10 @@ const MAC: [u8; 6] = [0x00, 0x1b, 0x21, 0xaa, 0xbb, 0xcc];
 struct Port {
     did: u16,
     regs: BTreeMap<u64, u32>,
+    /// NVM words other than 0: without any, no LESM and no DEVICE_CAPS bits.
+    eeprom: BTreeMap<u16, u16>,
+    /// The PHY at MDIO address 0, by MMD << 16 | register.
+    phy: BTreeMap<u32, u16>,
     dma: Vec<Vec<u8>>,
     tx_complete: bool,
     msix: bool,
@@ -164,8 +183,25 @@ impl Port {
                 value & !(IXGBE_CTRL_RST | IXGBE_CTRL_LNK_RST | IXGBE_CTRL_GIO_DIS)
             }
             IXGBE_EERD => {
-                // Every NVM word reads 0: no LESM, no DEVICE_CAPS bits.
-                IXGBE_EERD_DONE
+                let word = self.eeprom.get(&((value >> 2) as u16 & 0x3FFF));
+                IXGBE_EERD_DONE | (u32::from(word.copied().unwrap_or(0)) << 16)
+            }
+            IXGBE_MSCA => {
+                let at = value & 0x001F_FFFF;
+                let here = value & 0x03E0_0000 == 0;
+                match value & IXGBE_MSCA_READ {
+                    IXGBE_MSCA_READ => {
+                        let known = self.phy.get(&at).copied().unwrap_or(0);
+                        let data = if here { known } else { 0xFFFF };
+                        self.regs.insert(IXGBE_MSRWD, u32::from(data) << 16);
+                    }
+                    IXGBE_MSCA_WRITE if here => {
+                        let data = self.reg(IXGBE_MSRWD) as u16;
+                        self.phy.insert(at, data);
+                    }
+                    _ => {}
+                }
+                value & !IXGBE_MSCA_MDI_COMMAND
             }
             IXGBE_TXDCTL0 => {
                 self.txdctl_writes.push(value);
@@ -886,6 +922,9 @@ fn a_sleep_arms_the_magic_packet_and_resume_programs_the_port_again() {
         assert_eq!(p.reg(IXGBE_TXDCTL0) & IXGBE_TXDCTL_ENABLE, 0);
         assert_eq!(p.reg(IXGBE_RXDCTL0) & IXGBE_RXDCTL_ENABLE, 0);
         assert_eq!(p.reg(IXGBE_CTRL_EXT) & IXGBE_CTRL_EXT_DRV_LOAD, 0);
+        assert_ne!(p.reg(IXGBE_CTRL) & IXGBE_CTRL_GIO_DIS, 0);
+        assert_ne!(p.reg(IXGBE_FCTRL) & IXGBE_FCTRL_MPE, 0);
+        assert_eq!(p.reg(IXGBE_AUTOC2) & IXGBE_AUTOC2_LINK_DISABLE_MASK, 0);
         assert_eq!(p.link.last(), Some(&(0, 0, 0)));
         let rings = (p.tx_ring(), p.rx_ring());
         p.regs.clear();
@@ -933,6 +972,54 @@ fn a_sleep_arms_the_magic_packet_and_resume_programs_the_port_again() {
         assert_eq!((p.reg(IXGBE_WUFC), p.reg(IXGBE_WUC)), (0, 0));
     });
     assert_eq!(system_sleep(token, 2, 0), 0);
+}
+
+/// `ixgbe_stop_mac_link_on_d3_82599`: a port that does not wake drops its link
+/// in D3 where the EEPROM lets the core clock stop, unless the firmware needs
+/// the link.
+#[test]
+fn a_sleep_without_wake_options_drops_the_link_in_d3() {
+    let _g = serial();
+    let token = new_port(DEV_82599_KR);
+    // EEPROM control word 2, core clock disable.
+    with_port(token, |p| p.eeprom.insert(1, 2));
+    assert_eq!(probe_c(token, 0), 0);
+    let autoc2 = |mask: u32| with_port(token, |p| p.reg(IXGBE_AUTOC2)) & mask;
+    assert_eq!(system_sleep(token, 1, 0), 0);
+    assert_eq!(
+        autoc2(IXGBE_AUTOC2_LINK_DISABLE_MASK),
+        IXGBE_AUTOC2_LINK_DISABLE_ON_D3_MASK
+    );
+    assert_eq!(system_sleep(token, 2, 0), 0);
+    assert_eq!(autoc2(IXGBE_AUTOC2_LINK_DISABLE_MASK), 0);
+
+    with_port(token, |p| p.regs.insert(IXGBE_FWSM, IXGBE_FWSM_FW_MODE_PT));
+    assert_eq!(system_sleep(token, 1, 0), 0);
+    assert_eq!(autoc2(IXGBE_AUTOC2_LINK_DISABLE_MASK), 0);
+    assert_eq!(system_sleep(token, 2, 0), 0);
+}
+
+/// `ixgbe_set_copper_phy_power`: the X540's PHY sleeps with a port that does
+/// not wake, and the link service powers it up again.
+#[test]
+fn a_sleep_without_wake_options_powers_the_x540_phy_down() {
+    let _g = serial();
+    let token = new_port(DEV_X540);
+    with_port(token, |p| {
+        // STAT2 "present" and the ID of the PMA/PMD.
+        p.phy
+            .extend([(0x1_0008, 0x8000), (0x1_0002, 0x0154), (0x1_0003, 0x0200)]);
+    });
+    assert_eq!(probe_c(token, 0), 0);
+    let low_power = || {
+        let ctrl1 = with_port(token, |p| p.phy.get(&PHY_VEND1_CTRL1).copied());
+        ctrl1.unwrap_or(0) & IXGBE_MDIO_PHY_SET_LOW_POWER_MODE != 0
+    };
+    assert_eq!(system_sleep(token, 1, 0), 0);
+    assert!(low_power());
+    assert_eq!(system_sleep(token, 2, 0), 0);
+    assert_eq!(datapath_poll(token), 0);
+    assert!(!low_power());
 }
 
 #[test]

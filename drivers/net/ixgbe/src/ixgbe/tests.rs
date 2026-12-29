@@ -1440,6 +1440,9 @@ fn smoke_ixgbe_pm_plans() -> TestResult {
     if bank.read32(0x05808) != 0x2 || bank.read32(0x05800) & (1 << 1) == 0 {
         return TestResult::Fail("suspend with WoL did not arm");
     }
+    if bank.read32(0) & 0x4 == 0 || bank.read32(super::REG_FCTRL) & super::FCTRL_MPE == 0 {
+        return TestResult::Fail("suspend with WoL: no GIO_DIS, or no multicast");
+    }
     detach_plan(&mut bank);
     if bank.read32(0x00018) & (1 << 28) != 0 {
         return TestResult::Fail("detach did not clear DRV_LOAD");
@@ -3091,6 +3094,76 @@ fn smoke_ixgbe_eee_configure_e610() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_eee_configure_e610);
+
+/// `ixgbe_enter_lplu_e610` and `ixgbe_set_phy_power_e610` around a sleep.
+fn smoke_ixgbe_e610_phy_in_a_sleep() -> TestResult {
+    use super::aci::{self, ACI_LINK_UP, ACI_MEDIA_AVAILABLE};
+    use super::e610::{set_phy_power, suspend_phy};
+    const T_10G: u64 = 1 << 12;
+    const T_1G: u64 = 1 << 2;
+    const SR_10G: u64 = 1 << 14;
+    // The firmware's answers: caps of the PHY, its types, the link.
+    let firmware = |caps: u8, types: u64, link: u8, link_type: u64, eee: u32| {
+        let bank = FwFakeBank::new(FwMode::Normal);
+        bank.poke(aci::REG_PF_HICR, aci::PF_HICR_EN);
+        let state = bank.state_mut();
+        state.aci_caps_list = eee_caps_list_bytes(&[(aci::ACI_CAPS_EEE, eee)]);
+        state.aci_caps_count = 1;
+        state.aci_phy_caps = eee_phy_caps_bytes();
+        state.aci_phy_caps[..8].copy_from_slice(&types.to_le_bytes());
+        state.aci_phy_caps[8..16].fill(0);
+        state.aci_phy_caps[16] = caps;
+        state.aci_link_status = alloc::vec![0u8; aci::LINK_STATUS_DATA_LEN];
+        state.aci_link_status[2] = link;
+        state.aci_link_status[16..24].copy_from_slice(&link_type.to_le_bytes());
+        bank
+    };
+    let configs = |bank: &FwFakeBank| {
+        let seen = bank.state().aci_opcodes_seen.iter();
+        seen.filter(|op| **op == aci::ACI_OPC_SET_PHY_CFG).count()
+    };
+    let up = ACI_LINK_UP | ACI_MEDIA_AVAILABLE;
+    // A port that wakes negotiates at low power, and its PHY stays on.
+    let mut bank = firmware(0x09, T_10G, up, T_10G, 1);
+    let done = suspend_phy(&mut bank, 0, true);
+    let sent = &bank.state().last_aci_rd_buf;
+    if done.is_err() || configs(&bank) != 1 || sent[16..18] != [0x09, 0x03] {
+        return TestResult::Fail("E610 LPLU configuration wrong");
+    }
+    // One that does not wake turns its copper PHY off, with the link or, when
+    // that is down, by what the PHY can do.
+    for (link, link_type) in [(up, T_10G), (ACI_MEDIA_AVAILABLE, 0)] {
+        let mut bank = firmware(0x09, T_10G | T_1G, link, link_type, 1);
+        let done = suspend_phy(&mut bank, 0, false);
+        let state = bank.state();
+        if done.is_err()
+            || configs(&bank) != 2
+            || state.last_aci_rd_len != 26
+            || state.last_aci_rd_buf[16] != 0x2D
+            || state.last_aci_rd_buf[18..20] != 0x1804u16.to_le_bytes()
+        {
+            return TestResult::Fail("E610 copper PHY not turned off");
+        }
+    }
+    let mut bank = firmware(0x09, SR_10G, up, SR_10G, 1);
+    if suspend_phy(&mut bank, 0, false).is_err() || configs(&bank) != 1 {
+        return TestResult::Fail("E610 fiber port configured as copper");
+    }
+    // Power up, for a firmware without EEE; nothing to do when it is on.
+    let mut bank = firmware(0x0D, T_10G, up, T_10G, 0);
+    if set_phy_power(&mut bank, 0, true).is_err()
+        || bank.state().last_aci_rd_len != 24
+        || bank.state().last_aci_rd_buf[16] != 0x29
+    {
+        return TestResult::Fail("E610 PHY not turned on");
+    }
+    let mut bank = firmware(0x09, T_10G, up, T_10G, 0);
+    if set_phy_power(&mut bank, 0, true).is_err() || configs(&bank) != 0 {
+        return TestResult::Fail("E610 PHY that is on configured again");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_e610_phy_in_a_sleep);
 
 fn smoke_ixgbe_eee_status_e610() -> TestResult {
     use super::eee::{
@@ -7208,6 +7281,14 @@ kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_recover_restores_vlan_strip);
 fn smoke_ixgbe_resume_from_d3() -> TestResult {
     let fixture = TxTimeoutFixture::new();
     let device = &fixture.device;
+    // Manageability uses the port: the suspend asks no EEPROM, which would not
+    // answer here.
+    // SAFETY: fixture-owned fake MMIO.
+    unsafe {
+        device
+            .mmio
+            .write32(super::link::REG_FWSM, super::link::FWSM_FW_MODE_PT);
+    }
     let rxq = super::queues::rx_queue_regs(0).expect("queue 0 registers resolve");
     let program = mtu::mtu_transition(9000).expect("MTU 9000 is in range");
     *device.mtu.lock() = 9000;
@@ -7278,6 +7359,8 @@ fn smoke_ixgbe_vfs_come_back_after_a_sleep() -> TestResult {
     if !start_vf0() || read(vmdq::vfre(0)) & 1 == 0 {
         return TestResult::Fail("VF 0 did not start");
     }
+    // As above: no EEPROM answers.
+    write(super::link::REG_FWSM, super::link::FWSM_FW_MODE_PT);
     if device.suspend(None).is_err() {
         return TestResult::Fail("suspend with VFs");
     }

@@ -45,7 +45,8 @@
 //!
 //! A system sleep stops the port with the built-in suspend plan
 //! (`pm::suspend_plan`), which arms the filters that ethtool chose
-//! (`ixgbe_set_wol`); resume resets the MAC and runs the program of the probe
+//! (`ixgbe_set_wol`), and `pm::suspend_link`, which turns off the optics and
+//! the PHY of a port that does not wake; resume resets the MAC and runs the program of the probe
 //! again with empty rings (`ixgbe_resume`).
 //!
 //! A module build links ONLY KSYMTAB imports — no kernel crates — so the
@@ -1278,6 +1279,14 @@ fn suspend(state: &DeviceState, bank: &mut Bar0) -> i32 {
             .filter(|filters| filters.wufc_word() != 0);
         mask_all(bank);
         pm::suspend_plan(bank, filters);
+        ctx.info.wol_enabled = filters.is_some();
+        link::run_sync(pm::suspend_link(
+            &mut *bank,
+            &mut link::BusyDelay,
+            &ctx.info,
+            &mut ctx.state,
+            filters.is_some(),
+        ));
         bank.clear_bits(hw::REG_CTRL_EXT, CTRL_EXT_DRV_LOAD);
         ctx.published = None;
     });

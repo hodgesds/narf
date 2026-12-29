@@ -1353,7 +1353,8 @@ The two sets partition the built-in match table; the
 `smoke_ixgbe_link_mac_family_table` kernel test checks that no id is in both and
 none is in neither. The x86_64 release kernel selects the feature and
 `packaging/release-modules.toml` autoloads `ixgbe.ko`. The module sleeps with
-`ixgbe/pm.rs` and `ixgbe/wol.rs` of the built-in driver, resets the MAC on
+`ixgbe/pm.rs` and `ixgbe/wol.rs` of the built-in driver, the optics, link and
+PHY included, resets the MAC on
 resume and runs the program of its probe again with empty rings.
 
 ### Wired module bring-up (atl1c)

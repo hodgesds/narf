@@ -323,6 +323,21 @@ given a config; `resume_rebuild_plan` rebuilds the DMA rings
 in place (see §13l) and re-enables RXEN and the misc vector
 (EIMS = 1), after the MAC reset of `resume`; `detach_plan` suspends with no WoL and clears
 CTRL_EXT DRV_LOAD (bit 28, set at bring-up).
+For a wake-up the plan also turns multicast reception on and stops bus
+requests (CTRL.GIO_DIS).
+
+`pm::suspend_link` follows, in both builds, as `__ixgbe_shutdown` does. The
+SFP+ optics are lit for a wake-up and dark without one. An 82599 that does not
+wake drops its link in D3 when EEPROM word 1 has the core clock disable bit and
+no management firmware runs (`link::stop_link_on_d3`,
+`ixgbe_stop_mac_link_on_d3_82599`). The copper PHY of an X540 or X550 that does
+not wake goes to low power (`phy::set_port_power`,
+`ixgbe_set_copper_phy_power`). The E610 asks its firmware for the same, and to
+negotiate at low power in D3cold (`e610.rs`: `ixgbe_set_phy_power_e610`,
+`ixgbe_enter_lplu_e610`). On resume the MAC reset clears the D3 bits, the link
+task lights the optics and powers the X540's PHY, and `resume` powers the PHY of
+the X550 and the E610, which have no link task. A PHY that does not answer is
+reported and stops no sleep.
 `Ixgbe::suspend(wol)` / `resume()` / `prepare_detach()` drive
 the plans and the `quiesced` flag, which makes `tx`/`tx_frame`
 refuse and RX report nothing while set (pumps cannot be

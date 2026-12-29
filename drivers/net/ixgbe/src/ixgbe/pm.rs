@@ -20,6 +20,8 @@
 //!   refuses new TX / reports no RX while it is set, so the pumps
 //!   (which the driver cannot cancel — they hold `Arc` clones)
 //!   spin harmlessly instead of feeding a stopped device.
+//!   Then [`suspend_link`] turns off what the wake-up does not need: the
+//!   optics of an SFP+ port, the link in D3, the copper PHY.
 //! * Resume: the function was in D3, so reset the MAC and program
 //!   everything again as a recovery does, then unquiesce. The DMA
 //!   rings are REBUILT in place (see `resume_rebuild_plan` and spec
@@ -35,9 +37,11 @@
 //!   — so a re-probe under a recycled `eth%d` name starts clean
 //!   (see net spec §3, issue #789).
 
+use super::link::{self, Delay, LinkState, MacInfo, MacKind};
+use super::phy;
 use super::queues::{rx_queue_regs, tx_queue_regs, QueueConfig, RegBank};
 use super::wol::WolConfig;
-use super::{FCTRL_BAM, FCTRL_MPE, FCTRL_UPE, REG_FCTRL, SRRCTL_DESCTYPE_ADV_ONEBUF};
+use super::{FCTRL_BAM, FCTRL_MPE, FCTRL_UPE, REG_CTRL, REG_FCTRL, SRRCTL_DESCTYPE_ADV_ONEBUF};
 
 /// RXCTRL register + RXEN bit (datasheet §8.2.3.8.10).
 pub const REG_RXCTRL: u64 = 0x03000;
@@ -69,9 +73,44 @@ pub fn suspend_plan(bank: &mut impl RegBank, wol: Option<WolConfig>) {
     }
     // 4. Wake-up: arm, or leave the filter set cleared.
     match wol {
-        Some(cfg) => cfg.arm(bank),
+        Some(cfg) => {
+            // `__ixgbe_shutdown`: multicast packets reach the filters, and
+            // the function asks for the bus no more.
+            bank.set_bits(REG_FCTRL, FCTRL_MPE);
+            bank.set_bits(REG_CTRL, link::CTRL_GIO_DIS);
+            cfg.arm(bank);
+        }
         None => WolConfig::disarm(bank),
     }
+}
+
+/// The link's part of `__ixgbe_shutdown`, once [`suspend_plan`] stopped the
+/// port: the optics, the MAC and the copper PHY keep the link only for a port
+/// that wakes the system. The resume needs no counterpart on the 82599 and the
+/// X540: its reset has the link service set the link up again.
+pub async fn suspend_link<B: RegBank, D: Delay>(
+    bank: &mut B,
+    d: &mut D,
+    info: &MacInfo,
+    state: &mut LinkState,
+    wake: bool,
+) {
+    if info.laser_ctl {
+        if wake {
+            link::enable_tx_laser(bank, d).await;
+        } else {
+            link::disable_tx_laser(bank, d);
+        }
+        state.laser_on = wake;
+    }
+    if wake {
+        return;
+    }
+    if info.kind == MacKind::Mac82599 {
+        link::stop_link_on_d3(bank, d);
+    }
+    // Linux ignores the result too: the PHY then stays on.
+    let _ = phy::set_port_power(bank, d, info, &mut state.phy, false);
 }
 
 /// Rebuild the DMA datapath after resume, in place, from the

@@ -160,8 +160,8 @@ pub const IXGBE_DEV_82599_SFP_SF2: u16 = 0x154D;
 pub const IXGBE_DEV_82599_LS: u16 = 0x154F;
 pub const IXGBE_DEV_82599EN_SFP: u16 = 0x1557;
 pub const IXGBE_DEV_82599_QSFP_SF_QP: u16 = 0x1558;
-/// X550 ids: only `dcb.rs`'s MAC classification names them. The module
-/// does not bind X550/X550EM/E610 (see `module_probe.rs`).
+/// X550 ids: only `dcb.rs`'s MAC classification and the PHY power of `phy.rs`
+/// name them. The module does not bind X550/X550EM/E610 (see `module_probe.rs`).
 pub const IXGBE_DEV_X550: u16 = 0x1563;
 pub const IXGBE_DEV_X550EM_X: u16 = 0x15AB;
 

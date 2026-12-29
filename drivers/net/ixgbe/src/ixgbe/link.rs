@@ -210,6 +210,7 @@ pub const AUTOC2_UPPER_MASK: u32 = 0xFFFF_0000;
 pub const AUTOC2_10G_SERIAL_PMA_PMD_MASK: u32 = 0x0003_0000;
 pub const AUTOC2_10G_SFI: u32 = 2 << 16;
 pub const AUTOC2_LINK_DISABLE_MASK: u32 = 0x7000_0000;
+pub const AUTOC2_LINK_DISABLE_ON_D3: u32 = 0x5000_0000;
 pub const ANLP1_AN_STATE_MASK: u32 = 0x000F_0000;
 pub const LINKS_KX_AN_COMP: u32 = 0x8000_0000;
 
@@ -229,6 +230,9 @@ pub const SMARTSPEED_MAX_RETRIES: u32 = 3;
 
 // EEPROM words (Linux ixgbe_type.h).
 pub const EEPROM_FW_PTR: u16 = 0x0F;
+/// EEPROM control word 2, and "core clock disable" in it.
+pub const EEPROM_CTRL_2: u16 = 1;
+pub const EEPROM_CCD_BIT: u16 = 2;
 pub const EEPROM_FW_LESM_PARAMETERS_PTR: u16 = 0x2;
 pub const EEPROM_FW_LESM_STATE_1: u16 = 0x1;
 pub const EEPROM_FW_LESM_STATE_ENABLED: u16 = 0x8000;
@@ -1475,6 +1479,18 @@ pub async fn start_mac_link_82599<B: RegBank, D: Delay>(
     }
     d.msleep(50).await;
     status
+}
+
+/// Linux `ixgbe_stop_mac_link_on_d3_82599`, for a port that does not wake the
+/// system: the MAC drops the link in D3 where the EEPROM lets the core clock
+/// stop. The next reset takes the bits back.
+pub fn stop_link_on_d3<B: RegBank, D: Delay>(bank: &mut B, d: &mut D) {
+    if mng_present(bank) {
+        return;
+    }
+    if eeprom_read(bank, d, EEPROM_CTRL_2).is_ok_and(|word| word & EEPROM_CCD_BIT != 0) {
+        bank.set_bits(REG_AUTOC2, AUTOC2_LINK_DISABLE_ON_D3);
+    }
 }
 
 /// Linux `ixgbe_disable_tx_laser_multispeed_fiber` (SDP3 high = dark).

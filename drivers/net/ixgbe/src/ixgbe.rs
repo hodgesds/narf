@@ -32,6 +32,7 @@ use crate::ixgbe::rxdesc::{rx_accept, AdvRxDescRead, AdvRxDescWb, ADV_RXD_STAT_D
 
 pub mod aci;
 pub mod dcb;
+mod e610;
 pub mod eee;
 pub mod ethtool;
 pub mod fc;
@@ -3088,7 +3089,9 @@ impl Ixgbe {
             bank.write32(wol::REG_WUFC, cfg.wufc_word());
         }
         *self.wol.lock() = cfg;
-        Ok(cfg.wufc_word() != 0)
+        let wake = cfg.wufc_word() != 0;
+        self.mac_info.lock().wol_enabled = wake;
+        Ok(wake)
     }
 
     /// Whether this device is EEE-capable, exactly Linux's
@@ -3230,6 +3233,7 @@ impl Ixgbe {
             || !self.link_busy.load(Ordering::SeqCst),
             narf_time::Deadline::after_ms(500),
         );
+        self.suspend_phy(wol_cfg.is_some());
         // The interrupt sources are masked: snapshot and mask the
         // link vector's MSI-X entry for the D-state change.
         let irq = self.link_irq.lock().take();
@@ -3269,8 +3273,53 @@ impl Ixgbe {
             *self.link_irq.lock() = Some(irq);
         }
         self.recover_inner()?;
+        self.resume_phy();
         *self.quiesced.lock() = false;
         Ok(())
+    }
+
+    /// The link's part of `__ixgbe_shutdown`. As in Linux, a PHY that does not
+    /// answer stops no sleep.
+    fn suspend_phy(&self, wake: bool) {
+        let info = *self.mac_info.lock();
+        let mut state = *self.link_state.lock();
+        let mut bank = queues::MmioBank::new(&self.mmio);
+        link::run_sync(pm::suspend_link(
+            &mut bank,
+            &mut link::BusyDelay,
+            &info,
+            &mut state,
+            wake,
+        ));
+        *self.link_state.lock() = state;
+        if wol::is_e610(self.did) {
+            if let Err(e) = e610::suspend_phy(&mut bank, self.lan_id, wake) {
+                narf_console::klog!(
+                    "ixgbe {}: PHY not ready for the sleep: {}",
+                    self.ifname(),
+                    e.as_str()
+                );
+            }
+        }
+    }
+
+    /// `set_phy_power(hw, true)` of `ixgbe_reset` on the parts without a link
+    /// service; the service does it for the X540.
+    fn resume_phy(&self) {
+        let info = *self.mac_info.lock();
+        let mut phy = self.link_state.lock().phy;
+        let mut bank = queues::MmioBank::new(&self.mmio);
+        let restarted = phy::restart_x550(&mut bank, &mut link::BusyDelay, &info, &mut phy);
+        self.link_state.lock().phy = phy;
+        let failed = if wol::is_e610(self.did) {
+            let powered = e610::set_phy_power(&mut bank, self.lan_id, true);
+            powered.err().map(aci::AciError::as_str)
+        } else {
+            restarted.err().map(link::LinkError::as_str)
+        };
+        if let Some(why) = failed {
+            narf_console::klog!("ixgbe {}: PHY not powered up: {}", self.ifname(), why);
+        }
     }
 
     /// TX stall recoveries (Linux `tx_timeout_count`).

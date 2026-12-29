@@ -2554,3 +2554,97 @@ fn smoke_ixgbe_wol_keeps_link_mode() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_wol_keeps_link_mode);
+
+// ── System sleep ───────────────────────────────────────────────────
+
+fn suspend_link(hw: &mut Hw, info: &MacInfo, st: &mut LinkState, wake: bool) {
+    link::run_sync(super::pm::suspend_link(hw, &mut NoDelay, info, st, wake));
+}
+
+/// `__ixgbe_shutdown` on the 82599: the optics stay lit and the link stays up
+/// in D3 only for a port that wakes the system.
+fn smoke_ixgbe_82599_link_in_a_sleep() -> TestResult {
+    let d3 = |hw: &Hw| hw.get(link::REG_AUTOC2) & link::AUTOC2_LINK_DISABLE_MASK;
+    let dark = |hw: &Hw| hw.get(link::REG_ESDP) & link::ESDP_SDP3 != 0;
+    let (mut hw, mut info) = sfp_port(0);
+    let mut st = LinkState::new(&info);
+    if !info.laser_ctl {
+        return TestResult::Fail("the driver does not own the laser");
+    }
+    hw.eeprom
+        .insert(link::EEPROM_CTRL_2, link::EEPROM_CCD_BIT | 0x100);
+    suspend_link(&mut hw, &info, &mut st, true);
+    if dark(&hw) || !st.laser_on || d3(&hw) != 0 {
+        return TestResult::Fail("a port that wakes lost its link");
+    }
+    suspend_link(&mut hw, &info, &mut st, false);
+    if !dark(&hw) || st.laser_on || d3(&hw) != 0x5000_0000 {
+        return TestResult::Fail("a port that does not wake kept its link");
+    }
+    // The reset of the resume lets the link up again, and the link service
+    // lights the optics.
+    if link::run_sync(link::reset_mac(&mut hw, &mut NoDelay, &mut info, false)).is_err() {
+        return TestResult::Fail("reset after the sleep");
+    }
+    st.relink(&info);
+    let _ = step(&mut hw, &info, &mut st, false);
+    if dark(&hw) || !st.laser_on || d3(&hw) != 0 {
+        return TestResult::Fail("the link did not come back");
+    }
+    // A core clock that runs on, or a firmware that uses the port.
+    hw.eeprom.insert(link::EEPROM_CTRL_2, 0x100);
+    suspend_link(&mut hw, &info, &mut st, false);
+    if d3(&hw) != 0 {
+        return TestResult::Fail("link dropped without the EEPROM bit");
+    }
+    hw.eeprom.insert(link::EEPROM_CTRL_2, link::EEPROM_CCD_BIT);
+    hw.set(link::REG_FWSM, link::FWSM_FW_MODE_PT);
+    suspend_link(&mut hw, &info, &mut st, false);
+    if d3(&hw) != 0 {
+        return TestResult::Fail("link dropped under the firmware");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_82599_link_in_a_sleep);
+
+/// `ixgbe_set_copper_phy_power` on the X540 and the X550.
+fn smoke_ixgbe_copper_phy_in_a_sleep() -> TestResult {
+    let low = |hw: &Hw| {
+        let ctrl1 = hw.phy_regs.get(&(phy::MMD_VEND1, phy::MDIO_CTRL1));
+        ctrl1.is_some_and(|v| v & phy::MDIO_PHY_SET_LOW_POWER_MODE != 0)
+    };
+    for did in [IXGBE_DEV_X540, IXGBE_DEV_X550] {
+        let (mut hw, _) = x540_port();
+        let info = MacInfo::new(did, 0);
+        let mut st = LinkState::new(&info);
+        hw.phy_regs.insert((phy::MMD_VEND1, phy::MDIO_CTRL1), 0);
+        suspend_link(&mut hw, &info, &mut st, true);
+        if low(&hw) {
+            return TestResult::Fail("the PHY of a port that wakes went off");
+        }
+        hw.set(link::REG_FWSM, link::FWSM_FW_MODE_PT);
+        suspend_link(&mut hw, &info, &mut st, false);
+        if low(&hw) {
+            return TestResult::Fail("the PHY went off under the firmware");
+        }
+        hw.set(link::REG_FWSM, 0);
+        suspend_link(&mut hw, &info, &mut st, false);
+        if !low(&hw) || st.phy.is_none() {
+            return TestResult::Fail("the PHY of a port that does not wake stayed on");
+        }
+        // The link service of the X540; the X550 has none.
+        if phy::restart_x550(&mut hw, &mut NoDelay, &info, &mut st.phy).is_err() {
+            return TestResult::Fail("X550 PHY restart");
+        }
+        let _ = step(&mut hw, &info, &mut st, false);
+        let an = hw.phy_regs.get(&(phy::MMD_AN, phy::MDIO_CTRL1)).copied();
+        if low(&hw) || an.unwrap_or(0) & phy::MDIO_AN_CTRL1_RESTART == 0 {
+            return TestResult::Fail("the PHY did not come back");
+        }
+        if hw.mdio_unlocked != 0 || hw.get(hic::REG_SWFW_SYNC) != 0 {
+            return TestResult::Fail("MDIO without the PHY semaphore, or semaphore left held");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_copper_phy_in_a_sleep);
