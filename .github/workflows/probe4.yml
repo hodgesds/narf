@@ -1,0 +1,37 @@
+name: demo-merged
+# TEMPORARY: codex/qemu-wasm as it stands, with its own steps and its slowed clock.
+on:
+  push:
+    branches: [claude/project-thread-b1tekw]
+    paths: [".github/workflows/probe4.yml"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: ""
+jobs:
+  demo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: codex/qemu-wasm
+      - uses: ./.github/actions/setup-rust-cache
+        with:
+          components: rust-src llvm-tools-preview
+      - run: |
+          git log --oneline -1
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cpio qemu-user qemu-system-data busybox-static
+          cargo narf build bzimage --arch=x86_64 \
+            --append='console=ttyS0 init=/bin/busybox -- sh /init.sh'
+          python3 packaging/qemu-wasm/build.py --kernel target/x86_64-unknown-none/release/narf-frame --busybox /bin/busybox
+      - run: |
+          pip install -q playwright
+          python3 -m playwright install --with-deps chromium >/dev/null 2>&1
+          for i in 1 2 3 4 5 6; do
+            timeout 900 python3 -u packaging/qemu-wasm/smoke.py target/qemu-wasm 2>&1 | sed "s/^/### $i: /"
+            [ "${PIPESTATUS[0]}" = 0 ] || bad=1
+          done
+          [ -z "$bad" ]
