@@ -16,7 +16,7 @@
 //! Built-in PCI registration, firmware supervision and system PM.
 
 use super::*;
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 // ── System suspend/resume (#1576) ───────────────────────────────────

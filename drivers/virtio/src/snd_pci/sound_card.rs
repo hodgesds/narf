@@ -8,7 +8,7 @@
 use super::{ctl_info_kind, PcmParams, VirtioSoundPci, VIRTIO_SND_S_OK};
 use crate::queue::{VirtqDesc, VIRTQ_DESC_F_WRITE};
 use alloc::{boxed::Box, collections::VecDeque, sync::Arc, vec::Vec};
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::Ordering;
 use narf_drivers_sound::{
     format::{ChannelCount, HwParams, SampleFormat, SampleRate},
     hardware::{PcmDevice, PcmHardware},
@@ -474,7 +474,6 @@ impl Tx {
             }
         }
         if queued {
-            compiler_fence(Ordering::SeqCst);
             device.kick_tx();
         }
     }
@@ -940,7 +939,6 @@ impl Rx {
             }
         }
         if queued {
-            compiler_fence(Ordering::SeqCst);
             device.kick_rx();
         }
     }

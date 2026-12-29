@@ -363,7 +363,7 @@ pub enum BindPort {
 pub fn bind_port_for(entry: &UartInfo) -> Result<BindPort, BindError> {
     match entry.kind {
         UartFamily::Uart8250 => Ok(BindPort::Uart8250),
-        UartFamily::Pl011 => match (entry.base, entry.virt) {
+        UartFamily::Pl011 => match (entry.base, entry.regs) {
             (UartBase::Mmio(_), Some(_)) => Ok(BindPort::Pl011),
             _ => Err(BindError::InitFailed),
         },
@@ -408,13 +408,7 @@ pub fn bind_entry(entry: &UartInfo, baud: u32) -> Result<Arc<H4Transport>, BindE
     }
     let port: &'static dyn H4BytePort = match bind_port_for(entry)? {
         BindPort::Uart8250 => {
-            let mut uart = match entry.base {
-                UartBase::Io(port) => Uart8250::new(port, entry.irq),
-                UartBase::Mmio(addr) => {
-                    Uart8250::new_mmio(addr, entry.irq, entry.reg_shift, entry.clock_hz)
-                }
-            };
-            uart.clock_hz = entry.clock_hz;
+            let uart = Uart8250::from_entry(entry).ok_or(BindError::InitFailed)?;
             let uart: &'static mut Uart8250 = alloc::boxed::Box::leak(alloc::boxed::Box::new(uart));
             if !uart.init(baud) {
                 return Err(BindError::InitFailed);
@@ -422,10 +416,10 @@ pub fn bind_entry(entry: &UartInfo, baud: u32) -> Result<Arc<H4Transport>, BindE
             uart
         }
         BindPort::Pl011 => {
-            // SAFETY: `bind_port_for` checked the entry carries a
-            // mapped VA; it is the probe-installed ioremap for this
-            // PL011 (see `UartInfo::virt`), which persists.
-            let uart = unsafe { Pl011::from_va(entry.virt.unwrap_or(0), entry.irq) };
+            let regs = entry.regs.ok_or(BindError::InitFailed)?;
+            // SAFETY: the window this PL011's probe claimed (see
+            // `UartInfo::regs`), which persists.
+            let uart = unsafe { Pl011::from_va(regs.virt, entry.irq) };
             // The probe programs baud only for the console PL011;
             // a discovered module's `max-speed` (or the bt-h4
             // default) must be programmed from the entry clock.
@@ -933,17 +927,17 @@ mod h4_discovery_tests {
             name: "PL011-0",
             baud: 0,
             kind: UartFamily::Pl011,
-            virt: Some(0xffff_0000),
+            regs: Some(narf_bus::MmioRegion::over_memory(0xffff_0000, 0x1000)),
         };
         if bind_port_for(&base) != Ok(BindPort::Pl011) {
             return TestResult::Fail("PL011 entry must bind a PL011 port");
         }
-        let no_virt = registry::UartInfo {
-            virt: None,
+        let unmapped = registry::UartInfo {
+            regs: None,
             ..base.clone()
         };
-        if bind_port_for(&no_virt) != Err(BindError::InitFailed) {
-            return TestResult::Fail("PL011 without VA must refuse");
+        if bind_port_for(&unmapped) != Err(BindError::InitFailed) {
+            return TestResult::Fail("PL011 without a window must refuse");
         }
         let aux = registry::UartInfo {
             kind: UartFamily::Bcm2835Aux,

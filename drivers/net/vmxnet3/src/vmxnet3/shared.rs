@@ -452,7 +452,7 @@ impl Vmxnet3TxCompDesc {
             return None;
         }
         // Pair the device's completion write with the loads that follow.
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        narf_driver_macros::barrier::dma_rmb();
         Some(Self {
             dword0: dword(0),
             ext2: dword(1),
@@ -520,7 +520,7 @@ impl Vmxnet3RxCompDesc {
             return None;
         }
         // Pair the device's completion write with the loads that follow.
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        narf_driver_macros::barrier::dma_rmb();
         Some(Self {
             dword0: dword(0),
             rssHash: dword(1),

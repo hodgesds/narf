@@ -601,8 +601,8 @@ impl VirtioInputPci {
         }
         let q0_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let layout_e = VirtqueueLayout::new(qsize_e, q0_buf.dma_addr().raw())
-            .ok_or(VirtioPciError::QueueTooSmall)?;
+        let layout_e =
+            VirtqueueLayout::new(qsize_e, &q0_buf).ok_or(VirtioPciError::QueueTooSmall)?;
         // SAFETY: caller-owned region; layout is live DMA.
         let event_q_notify_off = unsafe { crate::pci::setup_queue(&common, 0, &layout_e, 0xFFFF) }?;
 
@@ -623,8 +623,8 @@ impl VirtioInputPci {
             }
             let q1_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
-            let layout_s = VirtqueueLayout::new(qsize_s, q1_buf.dma_addr().raw())
-                .ok_or(VirtioPciError::QueueTooSmall)?;
+            let layout_s =
+                VirtqueueLayout::new(qsize_s, &q1_buf).ok_or(VirtioPciError::QueueTooSmall)?;
             // SAFETY: caller-owned region; layout is live DMA.
             let s_notify = unsafe { crate::pci::setup_queue(&common, 1, &layout_s, 0xFFFF) }?;
             // SAFETY: zero-initialised coherent DMA.
@@ -635,14 +635,10 @@ impl VirtioInputPci {
             // disabled in this branch via status_q_notify_off = None.
             let q1_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
-            let layout_s = VirtqueueLayout::new(1, q1_buf.dma_addr().raw())
-                .ok_or(VirtioPciError::QueueTooSmall)?;
+            let layout_s = VirtqueueLayout::new(1, &q1_buf).ok_or(VirtioPciError::QueueTooSmall)?;
             // SAFETY: same.
             (unsafe { Virtqueue::new(layout_s) }, q1_buf, None)
         };
-
-        // SAFETY: queues set up; finish §3.1.1.
-        unsafe { crate::pci::driver_ok(&common) };
 
         // SAFETY: zero-initialised coherent DMA.
         let mut event_q = unsafe { Virtqueue::new(layout_e) };
@@ -666,9 +662,19 @@ impl VirtioInputPci {
             }];
             let _ = event_q.add_buffer(&descs);
         }
+        // Scratch buffer for outbound EV_LED events. One 4 KiB
+        // page is enough for LED_SLOTS × 8-byte events with room
+        // to spare.
+        let led_event_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+
+        // Nothing may fail from here on: the device would go on using queues
+        // and buffers that the error path frees.
+        // SAFETY: queues set up; finish §3.1.1.
+        unsafe { crate::pci::driver_ok(&common) };
+
         // Notify the device that descriptors are available.
         let off = (event_q_notify_off as u64) * (notify_off_multiplier as u64);
-        core::sync::atomic::compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             notify.write16(off, 0);
@@ -736,12 +742,6 @@ impl VirtioInputPci {
             Some(r) => unsafe { register_evdev_node(r, &axis_info, &identity) },
             None => (None, EvdevKind::Pointer),
         };
-
-        // Scratch buffer for outbound EV_LED events. One 4 KiB
-        // page is enough for LED_SLOTS × 8-byte events with room
-        // to spare.
-        let led_event_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
-            .map_err(|_| VirtioPciError::BarMapFailed)?;
 
         Ok(Self {
             notify,
@@ -871,7 +871,6 @@ impl VirtioInputPci {
                 .ok_or(VirtioPciError::QueueTooSmall)?;
         }
         let off = (notify_off as u64) * (self.notify_off_multiplier as u64);
-        core::sync::atomic::compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region. Queue 1 = statusQ.
         unsafe {
             self.notify.write16(off, 1);
@@ -1275,7 +1274,6 @@ impl VirtioInputPci {
         }
         if count > 0 {
             let off = (self.event_q_notify_off as u64) * (self.notify_off_multiplier as u64);
-            core::sync::atomic::compiler_fence(Ordering::SeqCst);
             // SAFETY: identity-mapped notify region.
             unsafe {
                 self.notify.write16(off, 0);

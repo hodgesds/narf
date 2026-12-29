@@ -19,7 +19,6 @@ path = "src/lib.rs"
 kernel-test = ["dep:narf-kernel-test"]
 
 [dependencies]
-narf-arch         = { path = "../../../arch" }
 narf-acpi         = { path = "../../../acpi" }
 narf-aml          = { path = "../../../aml" }
 narf-bus          = { path = "../../../bus" }

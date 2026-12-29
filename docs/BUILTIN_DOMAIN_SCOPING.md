@@ -40,8 +40,8 @@ entry, never across an await) via `spawn_in_domain` /
 stackful tasks declare via `spawn_stackful_in_domain`, whose
 scope spans synchronous sleeps on the task's own stack (rights
 are task context `kernel_switch` carries); hard-IRQ handlers
-declare at install (`install_handler_named_domain`) and dispatch
-enters the scope per handler; driver ioctls declare per instance
+declare at install (`IrqAction`, `install_handler_named_domain`)
+and dispatch enters the scope per handler; driver ioctls declare per instance
 (`ioctl_domain`, census row below), through
 `filesystem::ioctl_domain::enter_instance`, which on a stackful
 task may span a sleep as `NestedDomainScope` may; devfreq profiles
@@ -104,8 +104,8 @@ Before declaring a domain, its dispatch path must be shown to not:
 | ACPI / platform / power / AML | ACPI (7) | **scoped** — key 7 (formerly reserved OBSERVE; observability merges into TRACER) assigned to ACPI/platform. AML evaluation nests ACPI whoever called it; namespace/result/registry allocation is on the shared seam; region handlers nest their family (EC/IPMI/PCC ACPI, GPIO/SMBus/GenericSerialBus DRIVER_3); Notify handlers nest their registered domain (platform/power ACPI, input/hotkey DRIVER_3, module shim FRAME re-nesting the module domain); thermal monitor, SCI drain, EC resync, GPIO _AEI drain, AMD PMF, power monitor, SBS AC poll, PWM fan worker and MCE poll are declared ACPI; cooling callbacks nest their device domain (hwmon DRIVER_3, iwlwifi DRIVER_0, ACPI fans/devfreq ACPI) and critical shutdown nests a FRAME crossing |
 | Driver ioctl dispatch (`FileOps::ioctl_user_scoped`, `ioctl_async_scoped`) | per instance | **scoped, census complete: zero undeclared** — handler prologue, each poll and future drop in the declared instance domain (also `ioctl_async_scoped` fixed-image transport), user copies/caller services cross back through `ScopedIoctlContext` (copy/install rights union caller+instance+stack; PCID copy restores the caller root; `install_sync_file` report and `restart_on` hint re-enter the instance, hint poll/drop wrapped); cross-entry enforcement at every non-FRAME file's other entry points — see "Ioctl instance-domain census" below |
 | Host/bus controllers: USB host, Thunderbolt NHI, SDIO host, MEI | HOST (4) | **scoped** — key 4 (formerly reserved IPC; no production use, Narf-Ring control is a shared seam, CAPS/MEMORY_MGR/SCHED stay reserved, TRACER keeps observability) assigned to host/bus controllers, whose transport DMA carries every client family's payload so no client domain can own it. Labels: xHCI rings/contexts/scratchpads/streams and legacy EHCI/OHCI/UHCI arena + transfer buffers, NHI control/data rings, SDHCI ADMA table + bounce buffer, MEI shared buffers — all HOST; client payload staging keeps the client label (ASIX/tbnet net staging DRIVER_0). CPU: NHI connection-manager task declared HOST (programs router/tunnel config through the control ring only; downstream PCIe/USB/DP devices bind in their own families); USB supervisors stay FRAME bind-all with runtime phases nesting the client family (row above); SDIO transfers are synchronous in the caller's context with payload copied at the host seam, MEI accessors copy at the seam; no SDIO/MEI pump exists. IRQ: xHCI, legacy-USB, NHI ring and MEI handlers declare HOST (context-free USB ISRs chain once per vector via `install_handler_named_domain_once`); SDIO installs no handler. Modules: `usb4-nhi` declares `target_domain: "host"` (registered name); USB host/SDIO/MEI are built-in only |
-| Virtio devices (per type) | owning family | **scoped** — virtio is a transport, not a family: net/vsock DRIVER_0, blk/fs/9p/pmem/scsi DRIVER_1, gpu/video DRIVER_2, input/snd/console/gpio/i2c DRIVER_3, crypto/rng DRIVER_4, balloon/mem/iommu MEMORY_MGR (memory hotplug / DMA mapping); generic virtqueue test buffers HOST. Pumps declared: virtio-net RX (pinned) / TX / config DRIVER_0, virtio-input and virtio-gpio DRIVER_3, virtio-mem config MEMORY_MGR. IRQ declared: blk/blk-mq DRIVER_1, gpu DRIVER_2, crypto DRIVER_4; the other types poll (NO_VECTOR) or wait on the dispatch fire count. Module: `virtio_blk` already declares `target_domain: "block"`; the rest are built-in only |
-| IRQ handlers generally | per-device declared | **declared where audited** — handlers install with `install_handler_named_domain` and run scoped to FRAME + TCB + the declared domain on PKS (host families HOST, virtio blk DRIVER_1 / gpu DRIVER_2 / crypto DRIVER_4; rows above); undeclared handlers keep the FRAME scope and are denied every driver domain, which is the safe default until each is audited; trap entry saves the interrupted rights and installs FRAME + TCB + every key the interrupted context could access (denied keys stay denied; PCID swaps to the FRAME clone, never stripping a live user root), restoring exact saved rights on exit (`frame/src/x86_64/trap_entry.S`, `pks::pkrs_for_trap_entry`); synchronous `on_irq` dispatch (smokes, self-tests) keeps caller rights by design; FRAME stays open in every handler scope: cross-domain isolation, not closure |
+| Virtio devices (per type) | owning family | **scoped** — virtio is a transport, not a family: net/vsock DRIVER_0, blk/fs/9p/pmem/scsi DRIVER_1, gpu/video DRIVER_2, input/snd/console/gpio/i2c DRIVER_3, crypto/rng DRIVER_4, balloon/mem/iommu MEMORY_MGR (memory hotplug / DMA mapping); generic virtqueue test buffers HOST. Pumps declared: virtio-net RX (pinned) / TX / config DRIVER_0, virtio-input and virtio-gpio DRIVER_3, virtio-mem config and virtio-iommu events MEMORY_MGR. IRQ declared: blk/blk-mq DRIVER_1, gpu DRIVER_2, crypto DRIVER_4; the other types poll (NO_VECTOR) or wait on the dispatch fire count. Module: `virtio_blk` already declares `target_domain: "block"`; the rest are built-in only |
+| IRQ handlers generally | per-device declared | **declared** — every driver handler declares its family's domain, through `narf_interrupts::IrqAction` (which every request call takes: `SharedLine`, `Intx`, `of_irq`, the BCM2835 controllers, `GicSpi`; `oneshot::Line` takes the domain of its `notify`) or `install_handler_named_domain`, and runs scoped to FRAME + TCB + that domain on PKS (host families HOST, net/wireless DRIVER_0, block DRIVER_1, gpu DRIVER_2, audio/input/GPIO/I2C/SPI/serial DRIVER_3, crypto DRIVER_4, ACPI and platform ACPI; rows above); `cargo narf`'s source check refuses the undeclared install calls in `drivers/` and `bus/`; the demultiplexers (brcmstb and VMD MSI, the BCM2835 chained controllers), the PCIe port services and the hard half of a loadable module's interrupt declare FRAME: a demultiplexer's children run in their own domains, and a module's handler never runs in the hard half but in a task inside the module's call gate; undeclared handlers are the kernel core's, keep the FRAME scope and are denied every driver domain; trap entry saves the interrupted rights and installs FRAME + TCB + every key the interrupted context could access (denied keys stay denied; PCID swaps to the FRAME clone, never stripping a live user root), restoring exact saved rights on exit (`frame/src/x86_64/trap_entry.S`, `pks::pkrs_for_trap_entry`); synchronous `on_irq` dispatch (smokes, self-tests) keeps caller rights by design; FRAME stays open in every handler scope: cross-domain isolation, not closure |
 ## Ioctl instance-domain census
 
 Every `FileOps`/`DirOps` implementation that overrides `ioctl`,
@@ -194,6 +194,57 @@ wrapper that enters the instance domain: `shared_file`,
 `scope_fdinfo` for the text that a reader of `/proc/<pid>/fdinfo`
 collects.
 
+## Undeclared network task census
+
+Tasks of the built-in network and radio drivers that run undeclared, by
+decision: FRAME + TCB, every driver domain denied. What each works on is
+allocated in FRAME: by its probe, by itself, or by a system call. Its
+interrupt handler (declared DRIVER_0) and the net core's DRIVER_0 works
+reach that memory too, since FRAME stays open in every scope. Declaring
+DRIVER_0 would key what the task allocates to DRIVER_0, and ioctls, netlink
+and the receive path of a socket, which run in FRAME, would then fault on
+it. Memory that a DRIVER_0 work leaves behind for such a task (a ring that a
+transmit timeout replaced, a frame it queued) has to be shared.
+
+A build as a loadable module spawns on the module's own executor, inside its
+call gate and its domain. A crate that spawns undeclared and has no row here
+fails `cargo narf`'s source check, and so does a row that no longer applies.
+
+| Crate | Undeclared tasks |
+|---|---|
+| `drivers/net/aqc1xx` | NAPI poll and deferral per vector, PTP vector and sync work, link vector, service and polling timers, transmit pump, admin work |
+| `drivers/net/atheros` | receive and transmit pumps |
+| `drivers/net/e100` | receive pump and deferral, transmit pump, service |
+| `drivers/net/e1000` | receive pump and deferral, transmit pump |
+| `drivers/net/ena` | receive pump and deferral per queue, transmit pump, service |
+| `drivers/net/forcedeth` | receive and transmit pumps |
+| `drivers/net/genet` | receive pump and deferral |
+| `drivers/net/i40e` | queue pumps, transmit pump, admin and recovery pumps |
+| `drivers/net/igb` | receive pump and deferral, transmit pump |
+| `drivers/net/igc` | receive poll and moderation per queue, transmit pump, admin and recovery |
+| `drivers/net/ixgbe` | receive pump per queue, transmit pumps and dispatch, link task, mailbox pump |
+| `drivers/net/mlx4` | receive and transmit pumps |
+| `drivers/net/mlx5` | receive and transmit pumps |
+| `drivers/net/realtek` | receive and transmit pumps (r8169, RTL8125, 8126, 8127), r8169 open and transmit-timeout work |
+| `drivers/net/rtl8139` | receive and transmit pumps |
+| `drivers/net/src` | M_CAN poll task |
+| `drivers/net/tg3` | receive and transmit pumps |
+| `drivers/net/vmxnet3` | receive and transmit pumps |
+| `drivers/wireless/ath10k` | boot, recovery and resume tasks, interrupt service, key and station replay |
+| `drivers/wireless/ath11k` | bring-up, crash monitor, MHI task, interrupt service, transmit pump, autoconnect |
+| `drivers/wireless/ath9k` | bring-up and removal per chip family, interrupt service, channel and idle workers |
+| `drivers/wireless/brcm` | provisioning, supervision and removal (brcmfmac, CYW43439), interrupt service |
+| `drivers/wireless/iwlmei` | receive task of the CSME link |
+| `drivers/wireless/iwlwifi` | bootstrap, receive and transmit pumps, clock re-read, ranging abort |
+| `drivers/wireless/mt76` | firmware and radio boot, interrupt service, data pump and deferral |
+| `drivers/wireless/rtl` | firmware and radio bring-up, admin work, interrupt worker, removal, supervision (rtlwifi, rtl8xxxu) |
+| `drivers/wireless/rtw` | bring-up and removal, interrupt worker, transmit drain, recovery and sleep workers (rtw88, rtw89) |
+| `drivers/wwan/cdc-mbim` | bring-up, data and notification pumps |
+
+The USB network drivers (`drivers/usb`: ASIX, RNDIS) and the Bluetooth
+transports (`btusb`, `btintel_pcie`) follow the same rule: their tasks are
+bound from the FRAME supervisor and hand data to declared pumps by value.
+
 ## Remainder, honestly
 
 - Scoped and landed: the mechanisms (workqueue, `DomainTask`,
@@ -206,9 +257,13 @@ collects.
   keyring GC / vmgenid work, GPU IRQ bottom halves / fence
   routers / idle+TDR/power tasks, ACPI/AML and thermal on key 7,
   host/bus controllers on HOST (4), and virtio per-type labels
-  (rows above). Still unscoped: shutdown-reaching thermal tasks, block probe/submit paths in
-  caller context, CCP dispatch, and every undeclared hard-IRQ
-  handler.
+  (rows above). Still unscoped: shutdown-reaching thermal tasks,
+  block probe/submit paths in caller context, and CCP dispatch.
+- A driver's own service tasks may stay undeclared, and in the net
+  and wireless drivers they do (census above). A task that takes over
+  memory from declared code must declare the same domain, or that
+  memory must be shared (`with_shared_alloc`): the RMI worker of a
+  USB touchpad does both.
 - DMA-coherent labels name the owning subsystem for every family
   with an assigned domain (block DRIVER_1, graphics DRIVER_2,
   audio/bluetooth/input DRIVER_3, crypto DRIVER_4; #5556 and the
