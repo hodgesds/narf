@@ -1,0 +1,30 @@
+name: demo-idle
+# TEMPORARY: what narf runs while a key waits after a pause.
+on:
+  push:
+    branches: [claude/project-thread-b1tekw]
+    paths: ["demo-probe/idle.py", ".github/workflows/probe4.yml"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  idle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CPU: max,-x2apic
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          gh run download 52431162363 --name demo-kernel --dir k &
+          (sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends cpio qemu-system-x86 busybox-static >/dev/null 2>&1) &
+          wait
+          mkdir -p r/bin r/run r/proc r/sys r/dev r/tmp; cp /bin/busybox r/bin/busybox
+          cp packaging/qemu-wasm/init.sh r/init.sh; chmod +x r/init.sh r/bin/*
+          (cd r; find . | cpio --quiet -o -H newc -R 0:0) >i.cpio
+          objcopy --strip-all k/narf-frame k/s
+          a="console=ttyS0 init=/bin/busybox -- sh /init.sh"
+          ICOUNT="" timeout 400 python3 -u demo-probe/idle.py k/s i.cpio "$a" native 0 k/narf-frame >1 2>&1 &
+          ICOUNT="-icount shift=5,sleep=on" timeout 700 python3 -u demo-probe/idle.py k/s i.cpio "$a" 31mips 0 k/narf-frame >2 2>&1 &
+          wait; cat 1 2
