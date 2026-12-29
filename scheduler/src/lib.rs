@@ -6179,6 +6179,8 @@ pub fn __wait_off_this_cpu_for_test(
             let _ = poll_one_round();
             let _ = narf_time::hrtimer::hrtimer_run_softirq();
         }
+        // This CPU may run masked, and a peer may wait for its answer.
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     };
     KTHREADS_ON_BOOT_CPU.store(on_boot_cpu, Ordering::Release);

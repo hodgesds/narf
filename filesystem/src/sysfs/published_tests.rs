@@ -229,6 +229,32 @@ kernel_test_in!(
     smoke_debugfs_file_runs_where_it_was_published
 );
 
+/// Interrupts are on until this is dropped, as in a kernel task. The harness
+/// masks them, and with them masked nobody waits for a callback.
+struct InterruptsOn {
+    were_on: bool,
+}
+
+impl InterruptsOn {
+    /// The caller has no lock.
+    fn new() -> Self {
+        let were_on = narf_arch::interrupts_enabled();
+        // SAFETY: the test has no lock and nothing half done; `drop` restores
+        // the harness's mask.
+        unsafe { narf_arch::enable_interrupts() };
+        Self { were_on }
+    }
+}
+
+impl Drop for InterruptsOn {
+    fn drop(&mut self) {
+        if !self.were_on {
+            // SAFETY: back to what the harness had.
+            unsafe { narf_arch::disable_interrupts() };
+        }
+    }
+}
+
 /// A callback that a reader is in while its file is removed.
 struct SlowRead {
     /// 1 once the reader is in, 2 once somebody is about to remove the file, 3
@@ -296,6 +322,7 @@ impl SlowRead {
             remove();
             SEEN.store(self.step(), Ordering::Release);
         });
+        let _on = InterruptsOn::new();
         narf_scheduler::run_until_empty();
         SEEN.load(Ordering::Acquire)
     }

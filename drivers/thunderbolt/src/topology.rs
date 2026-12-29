@@ -1920,8 +1920,9 @@ mod tests {
             let Some(fresh) = f.publish() else {
                 return Err("replacement not published");
             };
-            if held.attr_store("authorized", b"1\n").is_some()
-                || held.attr_store("key", b"\n").is_some()
+            let gone = Some(Err(narf_filesystem::FsError::NoDevice));
+            if held.attr_store("authorized", b"1\n") != gone
+                || held.attr_store("key", b"\n") != gone
                 || f.authorized()
             {
                 return Err("the old node still acts on the route");
@@ -1930,8 +1931,8 @@ mod tests {
                 return Err("replacement cannot be approved through its node");
             }
             super::super::sysfs::unpublish_domain(CONFIRM_DOMAIN);
-            if fresh.attr_store("authorized", b"1\n").is_some()
-                || fresh.attr_store("key", b"\n").is_some()
+            if fresh.attr_store("authorized", b"1\n") != gone
+                || fresh.attr_store("key", b"\n") != gone
             {
                 return Err("a node outlived its domain");
             }
