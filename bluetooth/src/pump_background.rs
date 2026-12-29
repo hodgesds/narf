@@ -736,6 +736,39 @@ impl PumpCore {
         }
         self.background.queue.clear();
         self.background.setup = None;
+        for (peer, _) in core::mem::take(&mut self.pair_calls) {
+            crate::mgmt::pairing_complete(self.index, peer, crate::mgmt::STATUS_NOT_POWERED);
+        }
+    }
+
+    /// PAIR_DEVICE for a peer without a link: it is looked for and called,
+    /// and paired with once the link is up (Linux `pair_device`).
+    pub(super) fn call_and_pair(&mut self, peer: [u8; 7], io_cap: u8) {
+        self.pair_calls.push((peer, io_cap));
+        let link = self
+            .connections
+            .iter()
+            .find(|c| c.le && c.peer_addr == peer);
+        match link.map(|c| c.handle) {
+            Some(handle) => self.pair_on_link(handle, &peer),
+            None => self.background_service(),
+        }
+    }
+
+    /// CANCEL_PAIR_DEVICE before the link is up.
+    pub(super) fn cancel_pair_call(&mut self, peer: &[u8; 7]) -> bool {
+        let before = self.pair_calls.len();
+        self.pair_calls.retain(|(p, _)| p != peer);
+        if self.pair_calls.len() == before {
+            return false;
+        }
+        let calls = self.central.phase == CentralPhase::Connecting
+            && identity::resolve(self.index as u16, &self.initiating_to) == *peer;
+        if calls && !self.awaited_peers().contains(peer) {
+            let _ = self.send_command(op::HCI_LE_CREATE_CONNECTION_CANCEL, &[]);
+        }
+        self.background_service();
+        true
     }
 }
 

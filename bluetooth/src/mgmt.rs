@@ -169,7 +169,7 @@ const STATUS_REJECTED: u8 = 0x0b;
 const STATUS_NOT_SUPPORTED: u8 = 0x0c;
 const STATUS_INVALID_PARAMS: u8 = 0x0d;
 pub(crate) const STATUS_DISCONNECTED: u8 = 0x0e;
-const STATUS_NOT_POWERED: u8 = 0x0f;
+pub(crate) const STATUS_NOT_POWERED: u8 = 0x0f;
 /// `MGMT_STATUS_CANCELLED` (mgmt.h): the status a pending
 /// PAIR_DEVICE completes with when userspace cancels it via
 /// CANCEL_PAIR_DEVICE (issue #1528).
@@ -1358,7 +1358,17 @@ fn pair_device_start(index: u16, params: &[u8]) -> Result<(), u8> {
     }
     // The link to the peer over LE: one over BR/EDR to the same public
     // address is another.
-    let handle = connection_handle(index, &peer, true).ok_or(STATUS_NOT_CONNECTED)?;
+    let Some(handle) = connection_handle(index, &peer, true) else {
+        // It is called first.
+        if !PENDING_PAIR.lock().insert((index, peer)) {
+            return Err(STATUS_BUSY);
+        }
+        if crate::pump::call_and_pair(index as usize, peer, io_cap) {
+            return Ok(());
+        }
+        PENDING_PAIR.lock().remove(&(index, peer));
+        return Err(STATUS_FAILED);
+    };
     match crate::pump::smp_initiate_pairing_with_io(index as usize, handle, io_cap) {
         Some(Ok(())) => {
             PENDING_PAIR.lock().insert((index, peer));
@@ -1467,9 +1477,12 @@ fn cancel_pair_device(index: u16, params: &[u8]) -> Vec<u8> {
     if !PENDING_PAIR.lock().contains(&(index, peer)) {
         return cmd_status(index, OP_CANCEL_PAIR_DEVICE, STATUS_INVALID_PARAMS);
     }
-    // Resolve the live connection for the peer (mgmt pairs an
-    // existing connection). A disconnect already completed the
-    // pending pairing as DISCONNECTED and dropped the entry, so
+    if crate::pump::cancel_pair_call(index as usize, &peer) {
+        pairing_complete(index as usize, peer, STATUS_CANCELLED);
+        return cmd_complete(index, OP_CANCEL_PAIR_DEVICE, STATUS_SUCCESS, &params[..7]);
+    }
+    // Resolve the live connection for the peer. A disconnect
+    // already completed the pending pairing as DISCONNECTED and dropped the entry, so
     // a missing connection here is unreachable in practice; the
     // NOT_CONNECTED is defensive, mirroring PAIR_DEVICE.
     let Some(handle) = connection_handle(index, &peer, true) else {
@@ -6745,18 +6758,21 @@ mod tests {
         let conns_empty = is_cmd_complete(&conns, OP_GET_CONNECTIONS, STATUS_SUCCESS)
             && u16::from_le_bytes([conns[0][9], conns[0][10]]) == 0;
         let nc = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &pair_params));
-        let nc_ok = is_cmd_complete(&nc, OP_PAIR_DEVICE, STATUS_NOT_CONNECTED);
+        // The answer comes when the pairing has ended: the peer is looked
+        // for first.
+        let nc_ok = nc.is_empty()
+            && last_sent(&lt).map(|(o, _)| o) == Some(op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST);
         let mut bredr_params = pair_params;
         bredr_params[6] = 0x00;
         bredr_params[7] = 0x05; // not an IO capability
         let br = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &bredr_params));
         let br_ok = is_cmd_complete(&br, OP_PAIR_DEVICE, STATUS_INVALID_PARAMS);
         let mut mitm_params = pair_params;
-        mitm_params[7] = 0x01; // DisplayYesNo — accepted now (#818):
-                               // without a connection the pairing cannot start, so the
-                               // refusal is NOT_CONNECTED, not NOT_SUPPORTED.
+        mitm_params[7] = 0x01; // DisplayYesNo
         let mitm = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &mitm_params));
-        let mitm_ok = is_cmd_complete(&mitm, OP_PAIR_DEVICE, STATUS_NOT_CONNECTED);
+        let gone = handle(&mgmt_cmd(OP_CANCEL_PAIR_DEVICE, index, &pair_params[..7]));
+        let mitm_ok = is_cmd_complete(&mitm, OP_PAIR_DEVICE, STATUS_BUSY)
+            && is_cmd_complete(&gone, OP_CANCEL_PAIR_DEVICE, STATUS_SUCCESS);
         let mut unpair_params = [0u8; 8];
         unpair_params[..6].copy_from_slice(&peer6);
         unpair_params[6] = 0x01;
@@ -6804,7 +6820,7 @@ mod tests {
             return TestResult::Fail("PAIR_DEVICE power gating failed");
         }
         if !conns_empty || !nc_ok {
-            return TestResult::Fail("PAIR_DEVICE without a connection was not NOT_CONNECTED");
+            return TestResult::Fail("PAIR_DEVICE without a connection did not look for the peer");
         }
         if !br_ok || !mitm_ok {
             return TestResult::Fail(
@@ -7105,6 +7121,45 @@ mod tests {
     /// Every refusal of PAIR_DEVICE and UNPAIR_DEVICE is a Command Complete
     /// with the address it is about, and the link to the same public
     /// address over the other transport is not taken for the peer's.
+    /// PAIR_DEVICE for a peer without a link calls it and pairs once the
+    /// link is up.
+    fn smoke_mgmt_pair_device_calls_the_peer() -> TestResult {
+        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        let i = index as usize;
+        crate::pump::test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+        let mut ok = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
+        let peer = [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
+        let mut params = peer.to_vec();
+        params.extend_from_slice(&[ADDR_LE_PUBLIC, 0x03]);
+        ok &= handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &params)).is_empty();
+        let step = |event: Event| {
+            lt.enqueue_event(event);
+            let _ = crate::pump::pump_once(i);
+        };
+        step(cc(op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST, 0, &[]));
+        step(cc(op::HCI_LE_SET_SCAN_PARAMETERS, 0, &[]));
+        step(cc(op::HCI_LE_SET_SCAN_ENABLE, 0, &[]));
+        step(le_advertising_report_event(peer, &[], -50));
+        step(cc(op::HCI_LE_SET_SCAN_ENABLE, 0, &[]));
+        ok &= last_sent(&lt)
+            .is_some_and(|(o, p)| o == op::HCI_LE_CREATE_CONNECTION && p[6..12] == peer);
+        step(command_status_event(op::HCI_LE_CREATE_CONNECTION, 0));
+        step(le_conn_complete_status(0, 0x0040, peer));
+        // Only a pairing that is under way can be cancelled over a link.
+        let cancel = handle(&mgmt_cmd(OP_CANCEL_PAIR_DEVICE, index, &params[..7]));
+        let pairs = is_cmd_complete(&cancel, OP_CANCEL_PAIR_DEVICE, STATUS_SUCCESS);
+        crate::pump::test_entropy::clear();
+        cleanup_mgmt();
+        if !ok {
+            return TestResult::Fail("PAIR_DEVICE did not call the peer");
+        }
+        if !pairs {
+            return TestResult::Fail("PAIR_DEVICE did not pair once the link was up");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_pair_device_calls_the_peer);
+
     fn smoke_mgmt_pair_refusals_echo_the_address() -> TestResult {
         let own = [0x0F, 0x0E, 0x0D, 0x0C, 0x0B, 0x0A];
         let (lt, index) = setup_controller(controller::ControllerInfo {
@@ -7129,14 +7184,15 @@ mod tests {
         ok &= ask(OP_PAIR_DEVICE, own, ADDR_BREDR, 3) == Some(STATUS_REJECTED);
         // A BR/EDR link to the address is none over LE.
         feed(&lt, index, bredr_conn_complete(0, 0x0029, &peer));
-        let over_le = ask(OP_PAIR_DEVICE, peer, ADDR_LE_PUBLIC, 3);
+        let looked_for = ask(OP_PAIR_DEVICE, peer, ADDR_LE_PUBLIC, 3).is_none()
+            && last_sent(&lt).map(|(o, _)| o) == Some(op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST);
         set_setting_bit(index, SETTING_BREDR, false);
         ok &= ask(OP_PAIR_DEVICE, peer, ADDR_BREDR, 3) == Some(STATUS_REJECTED);
         cleanup_mgmt();
         if !ok {
             return TestResult::Fail("a refusal did not echo the address with its status");
         }
-        if over_le != Some(STATUS_NOT_CONNECTED) {
+        if !looked_for {
             return TestResult::Fail("a BR/EDR link was taken for the LE peer's");
         }
         TestResult::Pass

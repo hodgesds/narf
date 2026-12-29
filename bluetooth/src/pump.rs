@@ -7837,6 +7837,19 @@ pub(crate) fn discovery_start(
     with_pump_core(index, |core| core.discovery_start(kind, limited, filter))?
 }
 
+/// Call the LE peer `peer` and pair with it, `io_cap` being this side's IO
+/// capability. `mgmt::pairing_complete` tells how it ends. False without a
+/// pump.
+pub(crate) fn call_and_pair(index: usize, peer: [u8; 7], io_cap: u8) -> bool {
+    with_pump_core(index, |core| core.call_and_pair(peer, io_cap)).is_ok()
+}
+
+/// Give up what [`call_and_pair`] started. False when the link with `peer`
+/// is up by now, or nothing was started.
+pub(crate) fn cancel_pair_call(index: usize, peer: &[u8; 7]) -> bool {
+    with_pump_core(index, |core| core.cancel_pair_call(peer)) == Ok(true)
+}
+
 /// Stop the discovery of controller `index`.
 pub(crate) fn discovery_stop(index: usize) -> Result<(), CentralError> {
     with_pump_core(index, |core| core.discovery_stop())?

@@ -410,11 +410,11 @@ identity and complete firmware/protocol enable before generic HCI commands.
   parameters of the passive scan (HCI §7.8.10 bounds).
   GET_DEVICE_FLAGS and SET_DEVICE_FLAGS keep per LE peer whether a
   controller that resolves private addresses does so for it, and whether in
-  device privacy mode. PAIR_DEVICE (LE, existing connection required,
+  device privacy mode. PAIR_DEVICE (LE, a peer without a link is called first,
   per-pairing IO capability — any of the five §3.5.1 values, so
-  MITM methods are reachable) returns Command Status now and
-  Command Complete when the initiator session ends (SUCCESS /
-  AUTH_FAILED / DISCONNECTED / CANCELLED);
+  MITM methods are reachable) is answered when it has ended: Command
+  Complete with SUCCESS, AUTH_FAILED, DISCONNECTED, CANCELLED,
+  NOT_POWERED or the reason that the call failed for;
   CANCEL_PAIR_DEVICE (issue #1528)
   aborts an in-flight mgmt-started pairing via
   `pump::smp_cancel_pairing` (Pairing Failed, Unspecified Reason,
