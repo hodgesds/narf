@@ -342,7 +342,7 @@ fn swap_out_of_all(
     // With all of them marked the count is settled. More references than that
     // are somebody's who is not in the reverse map, as a pipe's to a page.
     let result = if marked == pages.len()
-        && cow::count_beside_cache(phys) as usize == pages.len()
+        && cow::count_beside_cache(phys).max(1) as usize == pages.len()
         && !cow::is_pinned(phys)
         && unused(pages, phys, scan, tally)
     {

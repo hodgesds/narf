@@ -174,6 +174,8 @@ impl Pages {
         self.nodes[id as usize].next = unused;
     }
 
+    /// Whether the node still has its page. That one always has a count, as every page that was
+    /// shared once.
     fn has_page(&self, id: NodeId) -> bool {
         self.nodes.get(id as usize).is_some_and(|node| {
             node.frame != 0 && {
@@ -316,6 +318,10 @@ pub(crate) fn migrate(old: PhysAddr, new: PhysAddr) -> u32 {
         pages.unlink(id);
         pages.link(id, new.raw());
     }
+    // A new frame with one owner has no count, as a free one. Here that would say that the
+    // page is gone ([`Pages::has_page`]), so its owner is counted from now on.
+    cow::inc_ref(new);
+    cow::dec_ref(new);
     cow::transfer_frame_memcg(old, new)
 }
 

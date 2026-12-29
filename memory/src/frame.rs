@@ -7381,7 +7381,8 @@ pub mod cow {
     /// Fork uses this only for private frames whose child VMAs
     /// were never published.  The original owner is therefore still live: a
     /// count that falls from two to one is removed from the table, restoring
-    /// the implicit sole-owner representation, and no frame is released.
+    /// the implicit sole-owner representation, and no frame is released. A page that KSM
+    /// merged keeps its count of one, by which ksmd knows that it is there.
     /// Duplicate inputs remain distinct retains and are rolled back in full.
     /// This path allocates nothing and takes each touched shard at most once.
     pub(crate) fn rollback_inc_ref_batch(frames: &[PhysAddr]) {
@@ -7392,8 +7393,9 @@ pub mod cow {
                 if key == 0 || ref_shard(key) != shard {
                     continue;
                 }
+                let implicit = !crate::ksm::is_merged(phys);
                 if let Some(slot) = flat_slot(key) {
-                    let (previous, _) = flat_decrement(slot, true)
+                    let (previous, _) = flat_decrement(slot, implicit)
                         .expect("speculative COW retain must remain registered");
                     assert!(previous > 1, "cannot roll back the original COW owner");
                     continue;
@@ -7403,7 +7405,7 @@ pub mod cow {
                     .as_mut()
                     .expect("speculative COW retain must have a refcount table");
                 let (previous, _) = map
-                    .decrement(key, true)
+                    .decrement(key, implicit)
                     .expect("speculative COW retain must remain registered");
                 assert!(previous > 1, "cannot roll back the original COW owner");
             }
