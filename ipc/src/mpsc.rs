@@ -104,7 +104,8 @@ impl<T> MpscProducer<T> {
         }
         q.push_back(value);
         drop(q);
-        if let Some(w) = self.inner.consumer_waker.lock().take() {
+        let w = self.inner.consumer_waker.lock().take();
+        if let Some(w) = w {
             w.wake();
         }
         Ok(())
@@ -137,7 +138,8 @@ impl<T> MpscConsumer<T> {
         let mut q = self.inner.q.lock();
         if let Some(v) = q.pop_front() {
             drop(q);
-            if let Some(w) = self.inner.producer_waker.lock().take() {
+            let w = self.inner.producer_waker.lock().take();
+            if let Some(w) = w {
                 w.wake();
             }
             return Ok(Some(v));
@@ -193,7 +195,8 @@ impl<'c, T: Send> Future for MpscRecvFuture<'c, T> {
 impl<T> Drop for MpscConsumer<T> {
     fn drop(&mut self) {
         self.inner.closed.store(true, Ordering::Release);
-        if let Some(w) = self.inner.producer_waker.lock().take() {
+        let w = self.inner.producer_waker.lock().take();
+        if let Some(w) = w {
             w.wake();
         }
     }

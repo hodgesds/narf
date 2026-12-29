@@ -24,7 +24,8 @@ impl alloc::task::Wake for WakeOwner {
         self.wake_by_ref();
     }
     fn wake_by_ref(self: &Arc<Self>) {
-        if let Some(signal) = self.signal.lock().clone() {
+        let signal = self.signal.lock().clone();
+        if let Some(signal) = signal {
             signal.raise();
         }
     }
@@ -73,7 +74,9 @@ impl Host {
     }
     pub(super) fn policy(&self) -> Result<Policy, Error> {
         #[cfg(any(test, feature = "kernel-test"))]
-        if let Some(database) = self.database.lock().clone() {
+        let database = self.database.lock().clone();
+        #[cfg(any(test, feature = "kernel-test"))]
+        if let Some(database) = database {
             return Policy::scoped(database).map_err(|_| Error::Authority);
         }
         Policy::installed().map_err(|_| Error::Authority)

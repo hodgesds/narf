@@ -21,7 +21,8 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
     /// fence is the token: frames from a stale generation are never
     /// published after DOWN, a mode switch or closure.
     pub(super) fn close_monitor_capture(&self) {
-        if let Some(token) = self.monitor_token.lock().take() {
+        let token = self.monitor_token.lock().take();
+        if let Some(token) = token {
             narf_net::iface::end_monitor_rx(token);
         }
     }
@@ -202,7 +203,8 @@ impl<T: Hif + HostMemory + HttMemory + Send + 'static> Device<T> {
                         }
                     }
                 };
-                if let Some(token) = *self.monitor_token.lock() {
+                let current_token = *self.monitor_token.lock();
+                if let Some(token) = current_token {
                     if !self.monitor_mode() || self.closed.load(Ordering::Acquire) {
                         self.close_monitor_capture();
                         return;

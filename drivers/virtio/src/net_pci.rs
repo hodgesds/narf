@@ -152,6 +152,7 @@ use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::cpumask::CpuMask;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceGate;
 
 use crate::pci::{
     alloc_msix_config_vector, bind_config_msix_vector, bind_queue_msix_vector, discover, map_cap,
@@ -160,7 +161,6 @@ use crate::pci::{
     CC_QUEUE_SIZE,
 };
 use crate::queue::{settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
-use crate::req_gate::ReqGate;
 use crate::{
     VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
@@ -816,7 +816,7 @@ struct CtrlQueue {
     /// One command at a time, from the scratch page to its ack, without
     /// keeping interrupts off while the device works (Linux `cvq_lock`, a
     /// mutex).
-    gate: AtomicBool,
+    gate: DeviceGate,
     q: IrqSafeSpinLock<Option<Virtqueue>>,
     /// 4 KiB scratch page. The same page backs every submitted
     /// command (single-flight serialised by `gate`); the
@@ -1784,7 +1784,7 @@ impl VirtioNetPci {
                 let mut q = unsafe { Virtqueue::new(c_layout) };
                 q.set_event_idx(want_event_idx);
                 Some(CtrlQueue {
-                    gate: AtomicBool::new(false),
+                    gate: DeviceGate::new(()),
                     q: IrqSafeSpinLock::new(Some(q)),
                     buf: ctrl_buf,
                     notify_off: c_notify_off,
@@ -2874,7 +2874,7 @@ impl VirtioNetPci {
             return Err(VirtioPciError::NoQueues);
         }
         let ctrl = self.ctrl.as_ref().ok_or(VirtioPciError::NoQueues)?;
-        let _gate = ReqGate::acquire(&ctrl.gate);
+        let _gate = ctrl.gate.lock();
         // Layout within `buf`:
         //   0..2         hdr  (class, cmd)         device-readable
         //   16..16+N     payload                    device-readable

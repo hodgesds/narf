@@ -157,7 +157,8 @@ impl<T: Send + 'static, const N: usize> crate::transport::RingTransport<T> for S
         }
         self.tail.0.store(pos.wrapping_add(1), Ordering::Relaxed);
         slot.seq.store(pos.wrapping_add(1), Ordering::Release);
-        if let Some(w) = self.consumer_waker.lock().take() {
+        let w = self.consumer_waker.lock().take();
+        if let Some(w) = w {
             w.wake();
         }
         Ok(())
@@ -197,7 +198,8 @@ impl<T: Send + 'static, const N: usize> crate::transport::RingTransport<T> for S
                     };
                     slot.seq
                         .store(pos.wrapping_add(N as u64), Ordering::Release);
-                    if let Some(w) = self.producer_waker.lock().take() {
+                    let w = self.producer_waker.lock().take();
+                    if let Some(w) = w {
                         w.wake();
                     }
                     return Some(msg);
@@ -312,7 +314,8 @@ impl<T: Send + 'static, const N: usize> SpmcRingProducer<T, N> {
         // payload visible before the consumer observes the new
         // sequence.
         slot.seq.store(pos.wrapping_add(1), Ordering::Release);
-        if let Some(w) = self.ring.consumer_waker.lock().take() {
+        let w = self.ring.consumer_waker.lock().take();
+        if let Some(w) = w {
             w.wake();
         }
         Ok(())
@@ -333,7 +336,8 @@ impl<T: Send + 'static, const N: usize> SpmcRingProducer<T, N> {
 impl<T: Send + 'static, const N: usize> Drop for SpmcRingProducer<T, N> {
     fn drop(&mut self) {
         self.ring.producer_gone.store(true, Ordering::Release);
-        if let Some(w) = self.ring.consumer_waker.lock().take() {
+        let w = self.ring.consumer_waker.lock().take();
+        if let Some(w) = w {
             w.wake();
         }
     }
@@ -402,7 +406,8 @@ impl<T: Send + 'static, const N: usize> Clone for SpmcRingConsumer<T, N> {
 impl<T: Send + 'static, const N: usize> Drop for SpmcRingConsumer<T, N> {
     fn drop(&mut self) {
         if self.ring.consumers.fetch_sub(1, Ordering::AcqRel) == 1 {
-            if let Some(w) = self.ring.producer_waker.lock().take() {
+            let w = self.ring.producer_waker.lock().take();
+            if let Some(w) = w {
                 w.wake();
             }
         }
@@ -439,7 +444,8 @@ impl<T: Send + 'static, const N: usize> SpmcRingConsumer<T, N> {
                         // happens-before the producer's next write.
                         slot.seq
                             .store(pos.wrapping_add(N as u64), Ordering::Release);
-                        if let Some(w) = self.ring.producer_waker.lock().take() {
+                        let w = self.ring.producer_waker.lock().take();
+                        if let Some(w) = w {
                             w.wake();
                         }
                         return Ok(Some(msg));

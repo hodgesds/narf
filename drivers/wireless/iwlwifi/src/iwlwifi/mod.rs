@@ -825,7 +825,8 @@ impl rx::RxHandler for IwlRxHandler {
             }
             rx::RxKind::ScanComplete => {
                 self.device.scan_in_progress.store(false, Ordering::Release);
-                if let Some(waker) = self.device.scan_waker.lock().take() {
+                let waker = self.device.scan_waker.lock().take();
+                if let Some(waker) = waker {
                     waker.wake();
                 }
                 let _ = writeln!(narf_console::Writer, "  iwlwifi: scan complete");

@@ -44,6 +44,7 @@ pub mod hung_task;
 pub mod id;
 pub mod intrusive;
 pub mod kstat;
+pub mod lockdep;
 pub mod mutex;
 pub mod panic_cpu;
 pub mod percpu;

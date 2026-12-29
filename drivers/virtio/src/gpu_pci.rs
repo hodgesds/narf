@@ -29,7 +29,7 @@
 //! available. The small 2D setup path can retain its straightforward polled
 //! round trips without making a compositor's rendering thread busy-spin.
 
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -40,13 +40,13 @@ use narf_graphics::Framebuffer;
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceGate;
 
 use crate::pci::{
     discover, map_cap, VirtioCaps, VirtioPciError, VirtioRegion, CC_DEVICE_STATUS, CC_QUEUE_SELECT,
     CC_QUEUE_SIZE,
 };
 use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
-use crate::req_gate::ReqGate;
 use crate::{
     VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
@@ -224,19 +224,6 @@ const FALLBACK_SCANOUT_W: u32 = 1280;
 const FALLBACK_SCANOUT_H: u32 = 800;
 const _: () = assert!((FALLBACK_SCANOUT_W * FALLBACK_SCANOUT_H * 4) as usize <= MAX_SCANOUT_BYTES);
 
-/// Whether a `flush()` on `cur_cpu` would re-enter a `submit()` that the same
-/// CPU is already driving (holding `req_gate` while ticking `sleep_pumps`).
-///
-/// The FB cursor sleep-pump paints through `fb.flush()` → `gpu_pci::flush()`;
-/// when that runs on the CPU spinning inside a submit, re-acquiring `req_gate`
-/// deadlocks on the gate that CPU itself holds. `submit()` publishes its CPU in
-/// `req_gate_submit_cpu` (else `usize::MAX`); a match here means skip the nested
-/// paint. A different CPU legitimately flushing concurrently is NOT re-entrant.
-#[inline]
-pub(crate) fn flush_would_reenter(submit_cpu: usize, cur_cpu: usize) -> bool {
-    submit_cpu == cur_cpu
-}
-
 #[derive(Copy, Clone, Debug, Default)]
 pub struct DisplayMode {
     pub width: u32,
@@ -302,15 +289,9 @@ pub struct VirtioGpuPci {
     last_err: IrqSafeSpinLock<Option<VirtioPciError>>,
     /// Serialises users of the shared `req_buf`/`resp_buf` scratch and
     /// the multi-command sequences (`init_scanout`, `flush`) WITHOUT
-    /// masking interrupts while waiting — see [`crate::req_gate`].
-    req_gate: AtomicBool,
-    /// CPU currently inside [`submit`]'s completion spin (which runs
-    /// `sleep_pumps` while holding `req_gate`), or `usize::MAX` when none.
-    /// The cursor sleep-pump paints through `fb.flush()` → [`flush`] → this
-    /// same gate; on that CPU the acquire would spin forever on a gate it
-    /// already holds. `flush` consults this to skip a re-entrant nested paint
-    /// instead of deadlocking. See [`flush`].
-    req_gate_submit_cpu: AtomicUsize,
+    /// masking interrupts while waiting, and lets nothing else take the
+    /// holder's CPU: see [`narf_scheduler::device_lock`].
+    req_gate: DeviceGate,
     /// Capsets the host enumerated via `GET_CAPSET_INFO` at bring-up (empty
     /// when virgl is disabled or the host advertises none). Mirrors the Linux
     /// kernel's `vgdev->capsets[]`: the DRM `GET_CAPS` ioctl validates a
@@ -495,8 +476,7 @@ impl VirtioGpuPci {
             mode: IrqSafeSpinLock::new(DisplayMode::default()),
             ready: AtomicBool::new(false),
             last_err: IrqSafeSpinLock::new(None),
-            req_gate: AtomicBool::new(false),
-            req_gate_submit_cpu: AtomicUsize::new(usize::MAX),
+            req_gate: DeviceGate::new(()),
             capsets: IrqSafeSpinLock::new(Vec::new()),
             host_visible,
             host_visible_cursor: AtomicU64::new(0),
@@ -522,7 +502,7 @@ impl VirtioGpuPci {
         if !self.virgl_enabled() {
             return;
         }
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         let mut list: Vec<cmd::CapsetInfo> = Vec::new();
         for index in 0..MAX_CAPSETS {
             let mut request = [0u8; cmd::GET_CAPSET_INFO_LEN];
@@ -635,7 +615,7 @@ impl VirtioGpuPci {
         if !self.virgl_enabled() {
             return Err(VirtioPciError::DeviceRejectedFeatures);
         }
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         let mut request = [0u8; cmd::CTX_CREATE_LEN];
         cmd::build_ctx_create(&mut request, ctx_id, context_init, b"narf-virgl");
         self.write_raw_request(&request)?;
@@ -667,7 +647,7 @@ impl VirtioGpuPci {
         if !self.resource_blob_enabled {
             return Err(VirtioPciError::DeviceRejectedFeatures);
         }
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         // host3d(_guest) blobs are owned by the render context; a pure guest
         // blob carries ctx_id 0. Both are guest-page backed here.
         let ctx_id = if blob_mem == BLOB_MEM_GUEST {
@@ -759,7 +739,7 @@ impl VirtioGpuPci {
         if !self.resource_blob_enabled {
             return Err(VirtioPciError::DeviceRejectedFeatures);
         }
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         let mut request = [0u8; cmd::RESOURCE_CREATE_BLOB_HDR_LEN];
         let n = cmd::build_resource_create_blob(
             &mut request,
@@ -786,7 +766,7 @@ impl VirtioGpuPci {
         if !self.resource_blob_enabled {
             return Err(VirtioPciError::DeviceRejectedFeatures);
         }
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         let mut request = [0u8; cmd::RESOURCE_MAP_BLOB_LEN];
         cmd::build_resource_map_blob(&mut request, resource_id, offset);
         self.write_raw_request(&request)?;
@@ -820,7 +800,7 @@ impl VirtioGpuPci {
         {
             return Err(VirtioPciError::DeviceRejectedFeatures);
         }
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
 
         let mut create = [0u8; cmd::RESOURCE_CREATE_3D_LEN];
         cmd::build_resource_create_3d(&mut create, resource);
@@ -863,7 +843,7 @@ impl VirtioGpuPci {
         if !self.virgl_enabled() || ctx_id == 0 || resource_id == 0 {
             return Err(VirtioPciError::DeviceRejectedFeatures);
         }
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         let mut request = [0u8; cmd::CTX_RESOURCE_LEN];
         cmd::build_ctx_resource(
             &mut request,
@@ -981,7 +961,7 @@ impl VirtioGpuPci {
     /// exact fences, and recycle their slots. Serialised with every other
     /// used-ring consumer by the request gate.
     pub fn reap_fenced_completions(&self) {
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         self.reap_fenced_locked();
     }
 
@@ -1003,7 +983,7 @@ impl VirtioGpuPci {
         if !virgl_command_fits(commands.len()) {
             return Err(VirtioPciError::RequestTooLarge);
         }
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         self.ensure_fence_slots()?;
         // Recycle already-retired slots before looking for a free one.
         self.reap_fenced_locked();
@@ -1011,12 +991,6 @@ impl VirtioGpuPci {
             Some(index) => index,
             None => {
                 // Full pipeline: wait for the device to retire a slot.
-                // Publish this CPU as the gate-holding spinner so a nested
-                // cursor `flush()` skips instead of deadlocking on the gate
-                // this CPU already holds — see [`submit`] and [`flush`].
-                let prev_submit_cpu = self
-                    .req_gate_submit_cpu
-                    .swap(narf_lib::percpu::current_cpu(), Ordering::Relaxed);
                 let mut found = None;
                 let done = narf_scheduler::responsive_spin_until(
                     || {
@@ -1026,8 +1000,6 @@ impl VirtioGpuPci {
                     },
                     narf_time::Deadline::after_ms(1_000),
                 );
-                self.req_gate_submit_cpu
-                    .store(prev_submit_cpu, Ordering::Relaxed);
                 if !done {
                     return Err(VirtioPciError::CompletionTimeout);
                 }
@@ -1220,7 +1192,7 @@ impl VirtioGpuPci {
         if !self.virgl_enabled() {
             return Err(VirtioPciError::DeviceRejectedFeatures);
         }
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         let mut request = [0u8; cmd::TRANSFER_3D_LEN];
         cmd::build_transfer_3d(
             &mut request,
@@ -1246,7 +1218,7 @@ impl VirtioGpuPci {
         if !self.virgl_enabled() {
             return Err(VirtioPciError::DeviceRejectedFeatures);
         }
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         let mut request = [0u8; cmd::TRANSFER_3D_LEN];
         cmd::build_transfer_3d(
             &mut request,
@@ -1273,7 +1245,7 @@ impl VirtioGpuPci {
         if !self.virgl_enabled() || ctx_id == 0 || resource_id == 0 {
             return Err(VirtioPciError::DeviceRejectedFeatures);
         }
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         let mut request = [0u8; cmd::CTX_RESOURCE_LEN];
         cmd::build_ctx_resource(
             &mut request,
@@ -1299,7 +1271,7 @@ impl VirtioGpuPci {
         if resource_id == 0 {
             return Err(VirtioPciError::DeviceRejectedFeatures);
         }
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         // struct virtio_gpu_resource_unref = { hdr, u32 resource_id, u32 pad }
         // — the body is 8 bytes (QEMU rejects a 4-byte body: "command size
         // incorrect 28 vs 32").
@@ -1339,7 +1311,7 @@ impl VirtioGpuPci {
         if !self.virgl_enabled() || resource_id == 0 || width == 0 || height == 0 {
             return Err(VirtioPciError::DeviceRejectedFeatures);
         }
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         // SAFETY: the gate excludes every other controlQ user and the resource
         // id was created by this device.
         unsafe {
@@ -1359,7 +1331,7 @@ impl VirtioGpuPci {
         if !self.virgl_enabled() {
             return Err(VirtioPciError::DeviceRejectedFeatures);
         }
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         let mut request = [0u8; cmd::GET_CAPSET_LEN];
         cmd::build_get_capset(&mut request, capset_id, capset_version);
         self.write_raw_request(&request)?;
@@ -1403,7 +1375,7 @@ impl VirtioGpuPci {
     /// gate, so it needs no external locking — and interrupts stay
     /// enabled on this CPU for the control round-trips.
     pub fn init_scanout(&self) -> Result<(), VirtioPciError> {
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         if self.is_ready() {
             return Ok(());
         }
@@ -1496,7 +1468,7 @@ impl VirtioGpuPci {
     /// buffer, then issue TRANSFER + FLUSH so it's visible. Test
     /// hook + sanity smoke. Serialised by the device's request gate.
     pub fn paint_solid(&self, bgra: u32) -> Result<(), VirtioPciError> {
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         // SAFETY: scanout_buf is identity-mapped + sized w*h*4.
         unsafe {
             let p = self.scanout_buf.cpu_mut_ptr::<u32>();
@@ -1513,7 +1485,7 @@ impl VirtioGpuPci {
     /// that the TRANSFER + FLUSH path actually pushed pixels.
     /// Serialised by the device's request gate.
     pub fn paint_test_pattern(&self) -> Result<(), VirtioPciError> {
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         // Magenta background + cyan center square.
         // SAFETY: scanout_buf is identity-mapped + sized w*h*4.
         unsafe {
@@ -1546,20 +1518,14 @@ impl VirtioGpuPci {
         // `sleep_pumps` (to keep serial / cursor / FB alive across the up-to-
         // 2 s device round-trip). One of those pumps is the FB cursor, which
         // paints through `fb.flush()` → THIS `flush()`. On the CPU already
-        // spinning in `submit()`, re-acquiring `req_gate` here spins forever on
-        // a gate that CPU itself holds — the outer submit can never progress to
-        // release it. That is a hard deadlock: it wedged kwin's very first
-        // SETCRTC present inside `virtio.flush()` and left the compositor frozen
-        // on a black screen (it never returned to accept wayland clients). A
-        // nested cursor flush is best-effort, so skip it; the cursor repaints on
-        // the next pump tick once the gate is free.
-        if flush_would_reenter(
-            self.req_gate_submit_cpu.load(Ordering::Relaxed),
-            narf_lib::percpu::current_cpu(),
-        ) {
+        // spinning in `submit()` it would wait for a gate that CPU itself holds:
+        // that wedged kwin's very first SETCRTC present inside `virtio.flush()`
+        // and left the compositor frozen on a black screen. A nested cursor
+        // flush is best-effort, so skip it; the cursor repaints on the next pump
+        // tick once the gate is free.
+        let Some(_gate) = self.req_gate.lock_unless_here() else {
             return Ok(());
-        }
-        let _gate = ReqGate::acquire(&self.req_gate);
+        };
         // SAFETY: the device is only reachable after bring_up; the gate
         // excludes concurrent users of the request scratch.
         unsafe { self.flush_inner() }
@@ -1618,11 +1584,7 @@ impl VirtioGpuPci {
         // responsive_spin_until ticks sleep_pumps so cursor/FB stay alive
         // while waiting for the device to publish a used-ring entry. Those
         // pumps run WHILE `req_gate` is held; the cursor pump re-enters this
-        // device through `flush()`. Publish the CPU spinning here so that
-        // nested `flush()` skips instead of deadlocking on the held gate.
-        let prev_submit_cpu = self
-            .req_gate_submit_cpu
-            .swap(narf_lib::percpu::current_cpu(), Ordering::Relaxed);
+        // device through `flush()`, which finds the gate held here and skips.
         let mut q_err = false;
         let done = narf_scheduler::responsive_spin_until(
             || {
@@ -1651,8 +1613,6 @@ impl VirtioGpuPci {
             },
             narf_time::Deadline::after_ms(1_000),
         );
-        self.req_gate_submit_cpu
-            .store(prev_submit_cpu, Ordering::Relaxed);
         if q_err {
             return Err(VirtioPciError::NoQueues);
         }

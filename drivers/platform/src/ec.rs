@@ -51,6 +51,7 @@ use narf_aml::ec::{CMD_QR_EC, CMD_RD_EC, CMD_WR_EC};
 use narf_aml::ec_transaction::{self, transaction, EcPorts};
 use narf_drivers::{Driver, DriverEnv, DriverFuture};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::notifier::NotifierChain;
 
 #[derive(Debug)]
 pub enum DriverError {
@@ -382,9 +383,7 @@ pub enum PlatformEvent {
     EcQuery(u8),
 }
 
-type PlatformSubscriber = Box<dyn Fn(PlatformEvent) + Send + Sync + 'static>;
-
-static SUBSCRIBERS: IrqSafeSpinLock<Vec<PlatformSubscriber>> = IrqSafeSpinLock::new(Vec::new());
+static SUBSCRIBERS: NotifierChain<PlatformEvent> = NotifierChain::new();
 
 /// SCI dispatch counters. Useful for tests + diagnostics.
 static SCI_FIRES: AtomicU64 = AtomicU64::new(0);
@@ -497,7 +496,7 @@ pub fn subscribe_platform_event<F>(cb: F)
 where
     F: Fn(PlatformEvent) + Send + Sync + 'static,
 {
-    SUBSCRIBERS.lock().push(Box::new(cb));
+    SUBSCRIBERS.register(move |event| cb(*event));
 }
 
 fn notify(event: PlatformEvent) {
@@ -530,10 +529,7 @@ fn notify(event: PlatformEvent) {
         }
         _ => {}
     }
-    let subs = SUBSCRIBERS.lock();
-    for s in subs.iter() {
-        s(event);
-    }
+    SUBSCRIBERS.call(&event);
 }
 
 /// Number of SCIs the dispatcher has serviced.
@@ -1030,7 +1026,7 @@ pub fn dispatch_sci() -> bool {
 /// start from a clean slate.
 #[doc(hidden)]
 pub fn __test_reset_sci() {
-    SUBSCRIBERS.lock().clear();
+    SUBSCRIBERS.clear();
     SCI_FIRES.store(0, Ordering::Release);
     EC_QUERIES.store(0, Ordering::Release);
 }

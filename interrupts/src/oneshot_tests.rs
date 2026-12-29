@@ -93,8 +93,8 @@ fn smoke_oneshot_spi_masks_on_delivery_and_unmasks_after_service() -> TestResult
         let notify: Notify = Arc::new(|| {
             WAKES.fetch_add(1, Ordering::AcqRel);
         });
-        // SAFETY: the GIC is initialised at boot; the test owns this SPI.
         if let Ok(line) =
+            // SAFETY: the GIC is initialised at boot; the test owns this SPI.
             unsafe { Line::bind_spi(intid, "oneshot-spi-test", DomainId::HOST, notify) }
         {
             bound = Some(line);

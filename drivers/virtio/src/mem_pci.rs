@@ -11,8 +11,6 @@
 
 extern crate alloc;
 
-use core::sync::atomic::AtomicBool;
-
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_bus::{BusDevice, BusDeviceCap};
@@ -21,6 +19,7 @@ use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::{MemoryHotplugError, PhysAddr};
+use narf_scheduler::device_lock::DeviceGate;
 
 use crate::pci::{
     bring_up, discover, driver_ok, enable_msix_queue, map_cap, queue_max, setup_queue, VirtioCaps,
@@ -29,7 +28,6 @@ use crate::pci::{
 use crate::queue::{
     settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
 };
-use crate::req_gate::ReqGate;
 
 pub const VIRTIO_MEM_PCI_VENDOR: u16 = 0x1AF4;
 pub const VIRTIO_MEM_PCI_DEVICE: u16 = 0x1058;
@@ -97,8 +95,8 @@ pub struct VirtioMemPci {
     config: IrqSafeSpinLock<VirtioMemConfig>,
     /// Serialises `reconcile` (and with it the shared `request_dma`
     /// scratch) WITHOUT masking interrupts while waiting — see
-    /// [`crate::req_gate`].
-    req_gate: AtomicBool,
+    /// [`narf_scheduler::device_lock`].
+    req_gate: DeviceGate,
     pub irq_vector: Option<u8>,
     msix: Option<narf_bus::MsixTable>,
     pub ready: bool,
@@ -199,7 +197,7 @@ impl VirtioMemPci {
             queue_notify_off,
             online_blocks: IrqSafeSpinLock::new(Vec::new()),
             config: IrqSafeSpinLock::new(config),
-            req_gate: AtomicBool::new(false),
+            req_gate: DeviceGate::new(()),
             irq_vector: None,
             msix: None,
             ready: true,
@@ -321,7 +319,7 @@ impl VirtioMemPci {
         // it across the whole round-trip: `queue` is an IrqSafeSpinLock,
         // so a long hold would keep this CPU interrupts-masked for up to
         // the full deadline — the exact livelock class the request gate
-        // exists to avoid (see blk_pci / crate::req_gate).
+        // exists to avoid (see `narf_scheduler::device_lock`).
         let mut q_err = false;
         let done = narf_scheduler::responsive_spin_until(
             || {
@@ -413,7 +411,7 @@ impl VirtioMemPci {
     /// reconcile can wait on the device for a long time and must do so
     /// with interrupts enabled.
     pub fn reconcile(&self) -> Result<(), VirtioMemError> {
-        let _gate = ReqGate::acquire(&self.req_gate);
+        let _gate = self.req_gate.lock();
         let current = Self::read_config_stable(&self.common, &self.device_cfg)?;
         Self::validate_config(current)?;
         *self.config.lock() = current;
@@ -441,9 +439,10 @@ impl VirtioMemPci {
             let mut candidate = None;
             for index in 0..blocks {
                 let addr = current.addr + index * current.block_size;
-                if !self.online_blocks.lock().contains(&addr)
-                    && self.request(REQ_STATE, addr)? == STATE_UNPLUGGED
-                {
+                // Before the request, not beside it: a guard in the first
+                // operand of `&&` lives until the whole condition is known.
+                let online = self.online_blocks.lock().contains(&addr);
+                if !online && self.request(REQ_STATE, addr)? == STATE_UNPLUGGED {
                     candidate = Some(addr);
                     break;
                 }

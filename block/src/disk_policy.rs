@@ -554,7 +554,8 @@ static ROOT_ARG_OVERRIDE: IrqSafeSpinLock<Option<Option<ArenaString>>> = IrqSafe
 /// The single `root=` value on the command line (`None` when absent or
 /// repeated).
 fn root_arg_text() -> Option<String> {
-    if let Some(over) = ROOT_ARG_OVERRIDE.lock().clone() {
+    let over = ROOT_ARG_OVERRIDE.lock().clone();
+    if let Some(over) = over {
         return over.map(|s| String::from(s.as_str()));
     }
     let mut values = narf_boot::args().values("root");
@@ -582,7 +583,8 @@ static ESP_RW_ARG_OVERRIDE: IrqSafeSpinLock<Option<Option<ArenaString>>> =
 /// The single `narf.esp_rw=` value on the command line (`None` when absent
 /// or repeated).
 fn esp_rw_arg_text() -> Option<String> {
-    if let Some(over) = ESP_RW_ARG_OVERRIDE.lock().clone() {
+    let over = ESP_RW_ARG_OVERRIDE.lock().clone();
+    if let Some(over) = over {
         return over.map(|s| String::from(s.as_str()));
     }
     let mut values = narf_boot::args().values(ESP_RW_ARG);

@@ -104,7 +104,8 @@ fn schedule(cpu: u32) {
         narf_scheduler::spawn_with_spec(cpu_map_kthread_run(cpu), spec);
         return;
     }
-    if let Some(w) = q.waker.lock().take() {
+    let w = q.waker.lock().take();
+    if let Some(w) = w {
         w.wake();
     }
 }

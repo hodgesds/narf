@@ -220,7 +220,7 @@ fn try_shift(
     let is_first = from.serial < to.serial;
     let (first, second) = if is_first { (from, to) } else { (to, from) };
     let mut first = first.body.lock();
-    let mut second = second.body.lock();
+    let mut second = second.body.lock_nested(1);
     let (source, target): (&mut Body, &mut Body) = if is_first {
         (&mut first, &mut second)
     } else {

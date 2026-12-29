@@ -113,6 +113,7 @@ pub mod pci_rom;
 pub mod pci_slot;
 pub mod pcie;
 pub mod pcie_aer;
+mod pcie_aer_source;
 pub mod pcie_aer_stats;
 pub mod pcie_dpc;
 pub mod pcie_port;

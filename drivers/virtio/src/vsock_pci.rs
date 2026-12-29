@@ -14,13 +14,13 @@
 extern crate alloc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::AtomicBool;
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceGate;
 
 use crate::pci::{
     bring_up, discover, driver_ok, enable_msix_queue, map_cap, VirtioCaps, VirtioPciError,
@@ -30,7 +30,6 @@ use crate::pci::{
 use crate::queue::{
     keepable, settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE,
 };
-use crate::req_gate::ReqGate;
 
 /// `VIRTIO_VSOCK_F_STREAM` (bit 0): stream socket type support.
 /// Negotiated when offered (#4106); the negotiated state is
@@ -222,7 +221,7 @@ pub struct VirtioVsockPci {
     tx_queue: IrqSafeSpinLock<Option<Virtqueue>>,
     /// One packet on the transmit queue at a time: a sender takes every
     /// completion it sees for its own.
-    tx_gate: AtomicBool,
+    tx_gate: DeviceGate,
     ev_queue: IrqSafeSpinLock<Option<Virtqueue>>,
     _rx_buf: DmaBuffer,
     _tx_buf: DmaBuffer,
@@ -360,7 +359,7 @@ impl VirtioVsockPci {
             notify_off_multiplier,
             rx_queue: rx_q_lock,
             tx_queue: IrqSafeSpinLock::new(Some(tx_q)),
-            tx_gate: AtomicBool::new(false),
+            tx_gate: DeviceGate::new(()),
             ev_queue: IrqSafeSpinLock::new(Some(ev_q)),
             _rx_buf: rx_buf,
             _tx_buf: tx_buf,
@@ -402,7 +401,7 @@ impl VirtioVsockPci {
             return Err(VirtioPciError::QueueTooSmall);
         }
         hdr.len = payload.len() as u32;
-        let _gate = ReqGate::acquire(&self.tx_gate);
+        let _gate = self.tx_gate.lock();
         // Free what earlier timed-out packets left with the device.
         settle_abandoned(&self.tx_queue);
         // Stage the packet in a fresh DMA page.

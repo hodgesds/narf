@@ -597,7 +597,8 @@ fn resume_all() -> Result<(), narf_power::device_pm::DeviceSuspendError> {
     let mut ok = true;
     for c in controllers() {
         let f = &c.function;
-        if let Some(saved) = c.saved.lock().take() {
+        let saved = c.saved.lock().take();
+        if let Some(saved) = saved {
             ok &= narf_bus::pci::restore_config(&f.cap, &f.device, &saved).is_ok();
         }
         ok &= sata_map(&ConfigSpace(Arc::clone(f)), c.model).is_ok();
