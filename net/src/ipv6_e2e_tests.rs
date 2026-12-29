@@ -3032,6 +3032,10 @@ fn smoke_v6_half_open_child_takes_only_the_exact_ack() -> TestResult {
                 return TestResult::Fail("a wrong acknowledgement completed the handshake");
             }
         }
+        // A reset in the window, but not at the number that comes next.
+        if exchange(51_301, 102, 0, FLAG_RST) != [(FLAG_ACK, iss.wrapping_add(1))] {
+            return TestResult::Fail("an inexact reset did not get a challenge ACK");
+        }
         let _ = exchange(51_301, 101, iss.wrapping_add(1), FLAG_ACK);
         if !matches!(crate::tcp::core::accept(listener), Ok(Some(_))) {
             return TestResult::Fail("the exact acknowledgement did not complete the handshake");
@@ -3044,7 +3048,7 @@ fn smoke_v6_half_open_child_takes_only_the_exact_ack() -> TestResult {
             return TestResult::Fail("a passive connection does not have its listener's port");
         }
 
-        narf_lib::sysctl::ipv4::TCP_SYNCOOKIES.store(2, Ordering::Relaxed);
+        narf_lib::sysctl::tcp::INITIAL.syncookies.set(2);
         let replies = exchange(51_302, 700, 0, FLAG_SYN);
         let [(flags, cookie)] = replies[..] else {
             return TestResult::Fail("expected one SYN-ACK with a cookie");

@@ -28,7 +28,7 @@ use narf_capabilities::{Cap, Write};
 use narf_filesystem::sysfs::{kobject_add_attr, kobject_add_fallible_writable_attr, Kobject};
 use narf_filesystem::FsError;
 use narf_init::InitResult;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_power::pci_pm::{EcamSleepIo, PciSleepIo};
 
 /// `PVPANIC_PANICKED`: the kernel is dead.
@@ -115,7 +115,7 @@ impl Instance {
     }
 }
 
-static INSTANCES: IrqSafeSpinLock<Vec<Arc<Instance>>> = IrqSafeSpinLock::new(Vec::new());
+static INSTANCES: SharedRegistryLock<Vec<Arc<Instance>>> = SharedRegistryLock::new(Vec::new());
 
 /// `pvpanic_panic_notify`.
 fn notify() {
@@ -164,7 +164,7 @@ struct Function {
 }
 
 /// The bound PCI functions, for their sysfs directories and for resume.
-static PCI: IrqSafeSpinLock<Vec<Function>> = IrqSafeSpinLock::new(Vec::new());
+static PCI: SharedRegistryLock<Vec<Function>> = SharedRegistryLock::new(Vec::new());
 
 /// `pvpanic_pci_probe`.
 fn pci_probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), ProbeError> {

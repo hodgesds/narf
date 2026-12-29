@@ -1617,7 +1617,7 @@ fn coldplug_walk(kobj: &Arc<Kobject>, count: &mut usize) {
     }
     // Snapshot children so the emit above (and the recursion below) never runs
     // while holding this node's children lock.
-    let children: Vec<Arc<Kobject>> = kobj.children.lock().iter().cloned().collect();
+    let children = narf_lib::sync::tcb_vec_snapshot_pre_reserved(&kobj.children);
     for child in &children {
         coldplug_walk(child, count);
     }
@@ -2662,6 +2662,10 @@ pub(crate) fn populate_pci_function(addr: narf_bus::BusAddr) {
 }
 
 fn populate_pci(only: Option<narf_bus::BusAddr>) {
+    // A driver that publishes a device of its own has this run first. The
+    // attributes of the function are the kernel's all the same, and so is the
+    // memory behind them.
+    let _kernel = narf_scheduler::domain_scope::KernelWorkScope::enter();
     if only.is_none() {
         narf_bus::wakeup::set_sysfs_hook(pci_wakeup_sysfs_change);
         // wakeup_sources_sysfs_init: the class, and the sources attached so far.

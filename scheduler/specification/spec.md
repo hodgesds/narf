@@ -164,6 +164,12 @@ pub fn spawn_stackful_with_spec(
 /// bar is in `scheduler/src/domain_scope.rs`: no escaping
 /// allocations, no foreign tagged heap, no cross-domain/shutdown
 /// callbacks; registration state is built before the spawn.
+/// The future is dropped in `domain` too, by the executor and by the
+/// RCU callback that frees a stackful task: what it captured, and what
+/// a cancelled task still holds, is that domain's memory.
+/// `DomainTask::new(f, domain)` is the wrapper itself. Code of another
+/// domain awaits it for a future of `domain`; the output comes back by
+/// value, and a stackful task may sleep in such a poll.
 pub fn spawn_in_domain<F: Future<Output=()> + Send + 'static>(
     f: F, domain: DomainId,
 ) -> TaskId;
@@ -2727,6 +2733,11 @@ contract.
   enters a domain scope per poll (`DomainTask`, asynchronous work, device-file
   futures, sleepable BPF) keeps the windows of its inside in
   `domain_scope::CarriedWindows`.
+- **A release waits where it may.** `domain_scope::finish_release(work, domain)`
+  runs `work` in `domain`, for a `Drop` that has to wait for a device or a
+  callback. A task with a stack of its own that keeps neither its CPU nor a
+  lock waits for the end. For anybody else a task of `domain` does it, and
+  `false` says so.
 - **A waiter runs foreign work as the kernel, or not at all.** Sleep pumps,
   due soft timers and nested executor rounds run from a wait
   (`sleep_pumps::run`, `responsive_spin_until`, `block_on`,

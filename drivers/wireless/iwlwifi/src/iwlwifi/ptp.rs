@@ -176,7 +176,7 @@ pub(super) fn register(device: &Arc<dyn Gp2>) -> u32 {
     if let Some((_, index, _)) = CLOCKS.lock().iter().find(|(k, _, _)| *k == key) {
         return *index;
     }
-    let phc = Arc::new(Phc {
+    let phc = narf_lib::sync::shared_arc(Phc {
         device: Arc::downgrade(device),
         clock: IrqSafeSpinLock::new(Clock::new()),
     });

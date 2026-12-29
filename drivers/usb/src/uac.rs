@@ -1916,7 +1916,7 @@ impl UacTopology {
 
 extern crate alloc;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// One bound UAC device — slot id + AudioControl interface number.
 #[derive(Clone, Debug)]
@@ -1945,7 +1945,7 @@ pub struct UacDevice {
 
 /// System-wide registry of bound UAC devices (records carry their
 /// controller).
-pub static UAC_DEVICES: IrqSafeSpinLock<Vec<UacDevice>> = IrqSafeSpinLock::new(Vec::new());
+pub static UAC_DEVICES: SharedRegistryLock<Vec<UacDevice>> = SharedRegistryLock::new(Vec::new());
 
 /// The negotiated shape of one direction, chosen at bind time.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

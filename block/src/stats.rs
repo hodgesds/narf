@@ -17,9 +17,10 @@
 //! what another task wrote. The page cache charges the task that dirties a
 //! page, and a writer without a page cache charges itself
 //! ([`account_write`]).
-use alloc::{boxed::Box, sync::Arc};
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
-use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::shared_alloc::shared_future;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock, OnceLock};
 
 use crate::{BlockOp, BoxedCompletion};
 
@@ -266,7 +267,7 @@ pub(crate) struct Accounting {
 impl Accounting {
     pub(crate) fn new(charge_submitter: bool) -> Self {
         Self {
-            local: Arc::new(DiskStats::new()),
+            local: shared_arc(DiskStats::new()),
             raw_parent: None,
             charge_submitter,
             knobs: None,
@@ -361,8 +362,10 @@ impl Transfer {
         result
     }
 
+    /// The driver's `future`, accounted: polled and dropped with allocations
+    /// shared, as [`crate::disk_policy::PolicyGuard`] has it.
     pub(crate) fn completion(mut self, future: BoxedCompletion) -> BoxedCompletion {
-        Box::pin(async move {
+        shared_future(async move {
             let completion = future.await;
             self.succeeded = completion.result.is_ok();
             drop(self);

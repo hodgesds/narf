@@ -2435,7 +2435,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     if let Some((phandle, transport)) = live_clocks {
         narf_clk::register_provider(
             phandle,
-            Arc::new(FirmwareClockProvider::new(SharedTransport(transport))),
+            narf_lib::sync::shared_arc(FirmwareClockProvider::new(SharedTransport(transport))),
         );
     }
     Ok(())

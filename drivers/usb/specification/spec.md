@@ -156,6 +156,11 @@ buffers carry every client family's payload, so no client domain
 owns them; client payload staging keeps the client's label (ASIX
 net staging DRIVER_0). USB host is built-in only; client modules
 declare their own family (`net`/`block`/`input`).
+What the phases have in common is shared memory: endpoint tables, class
+bindings, transports, and what a pump adds to them (it opens a
+shared-allocation window). A usbfs file's requests and claims are
+DRIVER_3's: the task that runs them is spawned there, and the last user
+of the file drops them there.
 
 Each xHCI host owns its PCI requester's `DmaDevice`. All command/event and
 transfer rings, contexts, scratchpads, endpoint streams and transfer staging

@@ -19,7 +19,7 @@ use alloc::{
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 /// Driver event ABI shared by built-in and module NICs. 0: may autosuspend
@@ -274,7 +274,7 @@ impl AsyncSystemPm for DriverPm {
         })
     }
 }
-static DEVICES: IrqSafeSpinLock<TcbVec<Arc<DriverPm>>> = IrqSafeSpinLock::new(TcbVec::new());
+static DEVICES: SharedRegistryLock<TcbVec<Arc<DriverPm>>> = SharedRegistryLock::new(TcbVec::new());
 pub fn unregister(pm: &Arc<DriverPm>) {
     pm.retire();
     DEVICES.lock().retain(|entry| !Arc::ptr_eq(entry, pm));
@@ -292,7 +292,13 @@ pub fn register(
     device: BusDevice,
     ops: Arc<dyn DriverPowerOps>,
 ) -> Arc<DriverPm> {
-    let pm = create(name, cap, device, ops, Arc::new(SchedulerEnv));
+    narf_memory::debug_assert_shared(&*ops);
+    let pm = {
+        // The transitions, sysfs and the idle poll reach it, each in its own
+        // protection domain.
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
+        create(name, cap, device, ops, Arc::new(SchedulerEnv))
+    };
     DEVICES.lock().push(pm.clone());
     crate::runtime_pm_sysfs::register(device.addr, &pm.runtime);
     crate::system_pm::register_async_system_pm(name, pm.clone());

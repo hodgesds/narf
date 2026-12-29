@@ -140,7 +140,7 @@ impl ModuleDevicePm {
     /// registries is separate ([`publish`]) so tests can drive the object
     /// without making it part of real transitions.
     pub fn new(owner: u64, token: u64, callback: ModulePmFn, cookie: u64) -> Arc<Self> {
-        Arc::new(Self {
+        narf_lib::sync::shared_arc(Self {
             owner,
             token,
             callback,

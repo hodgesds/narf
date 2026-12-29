@@ -49,7 +49,7 @@ use alloc::sync::Arc;
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 
 /// Intel's PCI vendor ID.
 pub const PCI_VENDOR_ID_INTEL: u16 = 0x8086;
@@ -130,15 +130,18 @@ impl fmt::Debug for GscProxyBinding {
     }
 }
 
+/// The display side calls in from the graphics domain. The MEI side queues
+/// the message on its link, which every other client works on, so a call
+/// allocates shared memory.
 impl GscProxyBinding {
     /// `comp->ops->send(comp->mei_dev, buf, size)`.
     pub fn send(&self, message: &[u8]) -> Result<usize, i32> {
-        self.ops.send(message)
+        with_shared_alloc(|| self.ops.send(message))
     }
 
     /// `comp->ops->recv(comp->mei_dev, buf, size)`.
     pub fn recv(&self, buffer: &mut [u8]) -> Result<usize, i32> {
-        self.ops.recv(buffer)
+        with_shared_alloc(|| self.ops.recv(buffer))
     }
 
     /// The MEI client behind this binding is still connected.
@@ -155,6 +158,7 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// [`unregister_master`] takes so a stale teardown cannot withdraw a
 /// newer master.
 pub fn register_master(master: GscProxyMaster) -> u64 {
+    narf_memory::debug_assert_shared(&*master.ops);
     let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
     let old = MASTER.lock().replace((generation, master));
     // Drop the replaced ops outside the lock.

@@ -38,7 +38,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_pwm::{Polarity, PwmConfig};
 
 /// Table kind: a `gpio-leds` child.
@@ -178,7 +178,7 @@ struct Entry {
     owner: u64,
 }
 
-static TABLE: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static TABLE: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
 
 /// Position in `TABLE` of the `index`-th entry of `kind`.
 fn position(table: &[Entry], kind: u32, index: u32) -> Option<usize> {

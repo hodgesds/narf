@@ -213,7 +213,7 @@ impl<P: PortIo> ItcoWatchdog<P> {
             return None;
         }
         let (tick_lo, tick_hi) = tick_range(&info);
-        Some(Arc::new(Self {
+        Some(narf_lib::sync::shared_arc(Self {
             base: info.base as u16,
             _ports: ports,
             io,

@@ -56,7 +56,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_memory::reclaim::ReclaimCtx;
 
 use crate::cache_budget::{is_on_node, NodeBytes, LOOK};
@@ -178,7 +178,7 @@ impl Cache {
     }
 }
 
-static CACHE: IrqSafeSpinLock<Cache> = IrqSafeSpinLock::new(Cache {
+static CACHE: SharedRegistryLock<Cache> = SharedRegistryLock::new(Cache {
     entries: BTreeMap::new(),
     lru: BTreeMap::new(),
     owners: BTreeMap::new(),

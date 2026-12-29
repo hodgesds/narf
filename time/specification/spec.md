@@ -44,7 +44,9 @@
 ## 3. Public interface
 
 `phc::HardwareClock` supplies device read/set, offset/frequency adjustment,
-current frequency and maximum adjustment. `phc::register/get/unregister/indices`
+current frequency and maximum adjustment. A registered clock is shared memory
+(`narf_lib::sync::shared_arc`), as is the event queue that a reader subscribes
+and the driver's interrupt fills. `phc::register/get/unregister/indices`
 manage retained clock references without invoking driver operations under the
 registry lock. Removing an index does not redirect an already-open reference
 to a subsequently registered clock. Device drivers own register locking,

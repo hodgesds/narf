@@ -290,7 +290,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     };
     let line = Line::request(&cap, &device, driver, &chip, isr);
 
-    let card = Arc::new(Card::new(chip));
+    let card = narf_lib::sync::shared_arc(Card::new(chip));
     let info = card.info();
     let irq = line.number();
     let long_name = format!("{NAME} {} at {port:#x}, irq {irq}", info.driver);

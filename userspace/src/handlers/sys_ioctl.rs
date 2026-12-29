@@ -721,6 +721,10 @@ fn strscpy(dst: &mut [u8], src: &[u8]) {
 /// file type so `VIRTGPU_EXECBUF_FENCE_FD_IN`, `SYNC_IOC_MERGE` and
 /// `DMA_BUF_IOCTL_IMPORT_SYNC_FILE` reject arbitrary descriptors exactly
 /// like `sync_file_fdget()` does on Linux.
+///
+/// A file is made by a system call or by a merge in the graphics domain, its
+/// watch is a task of no driver, and whoever holds the descriptor closes it,
+/// so all of it is shared memory.
 struct DrmSyncFile {
     /// `sync_file->wq`: only a file observed through poll/epoll needs a
     /// completion watch.
@@ -754,6 +758,7 @@ fn sync_neg(errno: i64) -> Result<u64, narf_filesystem::FsError> {
 
 impl DrmSyncFile {
     fn single(fence: Arc<dyn narf_filesystem::DrmFence>, kind: PointKind) -> Self {
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         Self {
             ready: Default::default(),
             points: alloc::vec![SyncPoint::new(fence, kind)],
@@ -764,11 +769,13 @@ impl DrmSyncFile {
 
     /// `sync_file_create(dma_fence_get_stub())`: signalled from birth.
     fn signalled_stub() -> Self {
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         Self::single(global_stub_fence(), PointKind::Stub)
     }
 
     /// An atomic `OUT_FENCE_PTR` fence signalling at `deadline_ns`.
     fn vblank(deadline_ns: u64) -> Self {
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         Self::single(
             Arc::new(VblankFence {
                 deadline_ns,
@@ -788,6 +795,7 @@ impl DrmSyncFile {
     /// fence is itself, several become one `dma_fence_array` (context from
     /// `dma_fence_context_alloc(1)`, seqno 1, no de-duplication).
     fn from_singleton(fences: Vec<Arc<dyn narf_filesystem::DrmFence>>) -> Self {
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         match fences.len() {
             0 => Self::signalled_stub(),
             1 => Self::device(fences.into_iter().next().unwrap()),
@@ -811,6 +819,7 @@ impl DrmSyncFile {
     /// needs no watch: its level never changes again.
     fn completion_readiness(&self) -> Option<&narf_lib::readiness::Readiness> {
         if self.ready.get().is_none() {
+            let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
             let pending = self.points.iter().any(|p| !p.signalled());
             let cell = pending.then(|| Arc::new(narf_lib::readiness::Readiness::new(0)));
             if self.ready.set(cell.clone()).is_ok() {
@@ -909,6 +918,7 @@ impl DrmSyncFile {
     /// unless only one survives. The new file takes `name`
     /// (`strscpy(user_name, name)`).
     fn merge(a: &Self, b: &Self, name: &[u8]) -> Self {
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         let mut pending: Vec<&SyncPoint> = Vec::new();
         let mut timestamp = 0u64;
         for point in a.points.iter().chain(b.points.iter()) {

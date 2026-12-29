@@ -8,7 +8,7 @@
 use alloc::sync::Arc;
 use core::fmt::Write as _;
 use narf_capabilities::{Cap, Invoke, NoopOp};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_power::{service::PowerAction, suspend::SuspendError, Power};
 
 #[derive(Debug)]
@@ -28,7 +28,7 @@ impl SleepRequest {
     }
 }
 
-static LAST: IrqSafeSpinLock<Option<Arc<SleepRequest>>> = IrqSafeSpinLock::new(None);
+static LAST: SharedRegistryLock<Option<Arc<SleepRequest>>> = SharedRegistryLock::new(None);
 
 pub fn last_sleep_request() -> Option<Arc<SleepRequest>> {
     LAST.lock().clone()

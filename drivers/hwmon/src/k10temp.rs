@@ -276,7 +276,7 @@ fn probe_k10temp(dev: BusDevice, _cap: Cap<BusDeviceCap, Write>) -> Result<(), P
         description: chip.description,
         bus_loc: "pci",
     });
-    registry::register_device(alloc::sync::Arc::new(sensor));
+    registry::register_device(narf_lib::sync::shared_arc(sensor));
     Ok(())
 }
 

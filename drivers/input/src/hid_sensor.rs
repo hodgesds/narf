@@ -83,7 +83,7 @@ use alloc::vec::Vec;
 
 use narf_hid::descriptor::{parse, Field, FieldKind, ReportDescriptor};
 use narf_hid::report::{extract, pack};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 // -- Usage constants ---------------------------------------------------------
 
@@ -855,7 +855,8 @@ pub fn parse_interval_feature_report(
 
 const SENSOR_RING_CAPACITY: usize = 64;
 
-static SENSOR_RING: IrqSafeSpinLock<Option<VecDeque<SensorEvent>>> = IrqSafeSpinLock::new(None);
+static SENSOR_RING: SharedRegistryLock<Option<VecDeque<SensorEvent>>> =
+    SharedRegistryLock::new(None);
 
 /// Initialise the sensor-event ring. Idempotent.
 pub fn init_sensor_ring() {
