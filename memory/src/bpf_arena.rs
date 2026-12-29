@@ -1058,11 +1058,12 @@ fn smoke_bpf_arena_populate_and_roundtrip() -> TestResult {
     }
     // Freshly populated pages must be zeroed — arena memory is
     // program-visible and must never leak the previous owner's bytes.
-    let _scope = crate::bpf_scope::enter();
-    // SAFETY: `va` names a page this call just mapped RW; the BPF
-    // scope is open for the touch (neutral FRAME denies the key).
+    let scope = crate::bpf_scope::enter();
+    // SAFETY: the page was just mapped RW. The BPF scope is open for the
+    // touch, because neutral FRAME denies the key, and with MTE an access in
+    // a scope needs the arena's tag in the pointer.
     unsafe {
-        let p = va as *mut u64;
+        let p = page.tagged_kva as *mut u64;
         if p.read_volatile() != 0 {
             return TestResult::Fail("populated page was not zeroed");
         }
@@ -1071,6 +1072,8 @@ fn smoke_bpf_arena_populate_and_roundtrip() -> TestResult {
             return TestResult::Fail("arena page did not read back what was written");
         }
     }
+    // The rest is the kernel's own work, which the scope is not for.
+    drop(scope);
     // Idempotent, in both fields: the demand-fault path can be entered twice
     // for one page by two CPUs, and a second frame would be a second view of
     // the same arena byte.
@@ -1202,15 +1205,17 @@ fn smoke_bpf_arena_slot_packs_several_arenas() -> TestResult {
         return TestResult::Fail("populate failed");
     }
     let _scope = crate::bpf_scope::enter();
+    // With MTE an access in a scope needs the arena's tag in the pointer.
+    let (at_a, at_b) = (a.tagged(a.kva()), b.tagged(b.kva()));
     // SAFETY: both pages were just mapped RW by `populate`; BPF
     // scope open for the touches.
     unsafe {
-        (a.kva() as *mut u64).write_volatile(0xAAAA_AAAA_AAAA_AAAA);
-        (b.kva() as *mut u64).write_volatile(0xBBBB_BBBB_BBBB_BBBB);
-        if (a.kva() as *const u64).read_volatile() != 0xAAAA_AAAA_AAAA_AAAA {
+        (at_a as *mut u64).write_volatile(0xAAAA_AAAA_AAAA_AAAA);
+        (at_b as *mut u64).write_volatile(0xBBBB_BBBB_BBBB_BBBB);
+        if (at_a as *const u64).read_volatile() != 0xAAAA_AAAA_AAAA_AAAA {
             return TestResult::Fail("the second arena's write aliased the first's page");
         }
-        if (b.kva() as *const u64).read_volatile() != 0xBBBB_BBBB_BBBB_BBBB {
+        if (at_b as *const u64).read_volatile() != 0xBBBB_BBBB_BBBB_BBBB {
             return TestResult::Fail("the arenas alias each other");
         }
     }

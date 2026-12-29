@@ -1825,43 +1825,42 @@ kernel_test_in!(
 /// assertion: without it, `pk(D)` on the leaves is a field nothing consults.
 /// Note the shape differs — MTE denies a *mismatched pointer*, PKS denies a
 /// *key in the wrong scope* — so this enters a DIFFERENT domain's scope and
-/// touches SCRATCH's memory, where the aarch64 test enters SCRATCH's own
+/// touches the owner's memory, where the aarch64 test enters the owner's own
 /// scope and uses a wrong pointer.
+///
+/// The owner is a driver domain. `SCRATCH` cannot be: its key is
+/// `FRAME_TCB`'s, which every scope allows, and with frame confinement no
+/// module is placed there (`narf_modules::domain`).
 #[cfg(target_arch = "x86_64")]
 fn smoke_domain_heap_cross_domain_access_faults() -> TestResult {
     use core::alloc::Layout;
     use core::arch::asm;
-    use narf_arch::x86_64::probe;
+    use narf_arch::x86_64::{pks, probe, Pks};
     use narf_arch::DomainPrimitive;
 
-    if !narf_arch::x86_64::pks::is_active() {
+    if !pks::is_active() {
         return TestResult::Skip("PKS not active on this CPU");
     }
-    let owner_domain = DomainId::SCRATCH;
+    let owner_domain = DomainId::DRIVER_0;
     let other = DomainId::KEYS;
     let layout = Layout::from_size_align(64, 8).unwrap();
     let Some(p) = alloc(layout, owner_domain) else {
         return TestResult::Fail("domain_heap::alloc failed");
     };
-
-    // Control: reachable with PKRS all-allow, so a fault below is the key
-    // being denied rather than the page being absent.
-    // SAFETY: 64 bytes just allocated.
-    unsafe { core::ptr::write_volatile(p as *mut u64, 0xA5A5_A5A5) };
-
-    let caught = {
-        // SAFETY: PKS is active; entering another domain's scope narrows PKRS
-        // to FRAME + that domain, which must exclude SCRATCH's key.
-        let saved =
-            unsafe { narf_arch::x86_64::Pks::enter_domain(DomainId::FRAME.raw(), other.raw()) };
+    // One read of the allocation from inside the scope of `domain`.
+    let read_in = |domain: DomainId| {
+        // SAFETY: PKS is active; the scope is FRAME and `domain`, and is
+        // closed below.
+        let saved = unsafe { Pks::enter_domain(DomainId::FRAME.raw(), domain.raw()) };
         let recovery: u64;
         // SAFETY: LEA of a local label.
         unsafe {
             asm!("lea {r}, [99f + rip]", r = out(reg) recovery, options(nostack, preserves_flags));
         }
         probe::arm(recovery);
-        // SAFETY: expected to #PF on the protection key; the armed probe
-        // redirects RIP to `99:` instead of taking the fatal path.
+        // SAFETY: the page is mapped. Where the scope denies its key the read
+        // raises #PF, and the armed probe redirects RIP to `99:` instead of
+        // taking the fatal path.
         unsafe {
             asm!(
                 "mov {t}, qword ptr [{q}]",
@@ -1871,18 +1870,27 @@ fn smoke_domain_heap_cross_domain_access_faults() -> TestResult {
                 options(nostack),
             );
         }
-        let c = probe::disarm();
+        let caught = probe::disarm();
         // SAFETY: matched with the enter above.
-        unsafe { narf_arch::x86_64::Pks::exit_domain(saved) };
-        c
+        unsafe { Pks::exit_domain(saved) };
+        caught
     };
+    // Control: the owner reaches it, so a fault below is the key being denied
+    // rather than the page being absent.
+    let own = read_in(owner_domain);
+    let foreign = read_in(other);
 
     // SAFETY: matched pair.
     unsafe { free(p, layout) };
 
-    match caught.vector {
-        Some(14) => TestResult::Pass,
-        Some(_) => TestResult::Fail("a fault other than #PF was raised"),
+    // #PF error code, P and PK: a protection key refused a present page.
+    const PF_PRESENT_KEY: u64 = 0x21;
+    if own.vector.is_some() {
+        return TestResult::Fail("a domain cannot reach its own allocation");
+    }
+    match foreign.vector {
+        Some(14) if foreign.error_code & PF_PRESENT_KEY == PF_PRESENT_KEY => TestResult::Pass,
+        Some(_) => TestResult::Fail("the fault was not the protection key's"),
         None => TestResult::Fail("another domain reached this domain's allocation"),
     }
 }
