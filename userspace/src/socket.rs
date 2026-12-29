@@ -2790,11 +2790,12 @@ impl SocketFile {
     fn options_within_host(&self) {
         self.keepalive_within_host();
         self.rto_max_within_host();
-        let (nodelay, cork) = {
+        let (nodelay, cork, algorithm) = {
             let opts = self.options.lock();
-            (opts.tcp_nodelay, opts.tcp_cork)
+            (opts.tcp_nodelay, opts.tcp_cork, opts.tcp_congestion.clone())
         };
         if let Some(end) = self.end_within_host() {
+            end.set_congestion_control(&algorithm);
             end.set_nodelay(nodelay);
             end.set_cork(cork);
             end.set_port_bound(self.tcp_port_is_bound());
@@ -11063,6 +11064,9 @@ impl SocketFile {
                     return SocketOpResult::Err(SockError::PermDenied);
                 }
                 self.options.lock().tcp_congestion = String::from(n);
+                if let Some(end) = self.end_within_host() {
+                    end.set_congestion_control(n);
+                }
                 SocketOpResult::Ok(0)
             }
             // `do_ip_setsockopt` IP_TTL: optlen < 1 → EINVAL; -1 restores

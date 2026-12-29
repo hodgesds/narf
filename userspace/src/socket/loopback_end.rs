@@ -162,10 +162,15 @@ impl SocketFile {
             (112, max_pacing_rate),
             (120, end.bytes_acked),
             (128, end.bytes_received),
+            (160, end.delivery_rate),
+            (168, end.busy_us),
+            (176, end.rwnd_limited_us),
             (200, end.bytes_sent),
         ] {
             put(at, &value.to_ne_bytes());
         }
+        // `tcpi_delivery_rate_app_limited`.
+        put(7, &[u8::from(end.is_app_limited)]);
         // What waits to be read is not in the window.
         let left = |window: u32, ring: &RingBuf| window.saturating_sub(ring.len() as u32);
         Some(narf_net::tcp_stack::TcpInfoSnapshot {

@@ -442,6 +442,62 @@ kernel_test_in!(
     smoke_abi_sock_diag_tells_what_is_asked
 );
 
+/// `bbr_get_info`, `tcp_compute_delivery_rate`: an end of a connection within the host that
+/// has chosen BBR tells its figures, and TCP_INFO how fast it delivered.
+fn smoke_abi_sock_diag_tells_rates_within_the_host() -> TestResult {
+    const PORT: u16 = 46_278;
+    const TCP_INFO: u64 = 11;
+    const TCP_CONGESTION: u64 = 13;
+    const INET_DIAG_BBRINFO: u16 = 16;
+    const DELIVERY_RATE: usize = 160;
+    with_setup(|| {
+        let listener = listening(At::Inet(LOOP4), PORT)?;
+        let client = socket_for(At::Inet(LOOP4), SOCK_STREAM)?;
+        if connect_at(client, At::Inet(LOOP4), PORT) != Some(0) {
+            return Err("connect failed");
+        }
+        let (server, _) = accept(listener)?;
+        let figures = || -> Result<Option<usize>, &'static str> {
+            let asked = Asked {
+                // INET_DIAG_VEGASINFO.
+                ext: 1 << 2,
+                states: u32::MAX,
+                id: &ports(0, PORT),
+                cookie: NO_COOKIE,
+                filter: &[],
+            };
+            let found = answers(AF_INET, NLM_F_DUMP, &asked).map_err(|_| "a dump failed")?;
+            let [client] = &found[..] else {
+                return Err("the connecting end is not listed once");
+            };
+            let mut told = attributes(client).into_iter();
+            Ok(told.find_map(|(kind, data)| (kind == INET_DIAG_BBRINFO).then_some(data.len())))
+        };
+        let choose = |name: &[u8]| sockopt_set(client, IPPROTO_TCP, TCP_CONGESTION, name);
+        if choose(b"cubic")? != 0 || figures()?.is_some() {
+            return Err("CUBIC has figures of BBR");
+        }
+        if choose(b"bbr")? != 0 || figures()? != Some(20) {
+            return Err("BBR has no figures within the host");
+        }
+        if send(client, b"narf") != Some(4) {
+            return Err("send failed");
+        }
+        let mut info = [0u8; 248];
+        let (_, len) = sockopt_get(client, IPPROTO_TCP, TCP_INFO, &mut info)?;
+        let rate = &info[DELIVERY_RATE..DELIVERY_RATE + 8];
+        if (len as usize) < DELIVERY_RATE + 8 || rate == [0; 8] {
+            return Err("TCP_INFO has no delivery rate");
+        }
+        sockopt_close(&[server, client, listener]);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/dual-stack",
+    smoke_abi_sock_diag_tells_rates_within_the_host
+);
+
 /// `cgroup_sk_alloc`, `cgroup_sk_clone`: INET_DIAG_CGROUP_ID is the cgroup that the maker of
 /// the socket was in, for an accepted one that of its listener, and a filter may ask for it.
 #[cfg(feature = "cgroup")]

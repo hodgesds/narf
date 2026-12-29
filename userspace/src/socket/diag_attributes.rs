@@ -145,7 +145,9 @@ pub(super) fn describe(question: &DiagQuestion) -> Option<Description> {
     // `bbr_get_info`. A request has no bit for BBR's own attribute.
     if tcp && asks(INET_DIAG_VEGASINFO) && (1..=FIN_WAIT2).contains(&state) {
         let id = socket.kernel_tcb_id();
-        if let Some(info) = id.and_then(narf_net::tcp::dst::congestion_control_info) {
+        let within = || socket.end_within_host()?.congestion_control_info();
+        let info = id.and_then(narf_net::tcp::dst::congestion_control_info);
+        if let Some(info) = info.or_else(within) {
             put(INET_DIAG_BBRINFO, &info.map(u32::to_ne_bytes).concat());
         }
     }

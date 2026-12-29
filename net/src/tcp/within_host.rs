@@ -16,7 +16,7 @@
 //! the segments that it takes on `lo` in v7.4: the three of the handshake, data in
 //! segments of the MSS, acknowledgements, FINs and resets. Each is sent and comes in in
 //! the same namespace. The connection holds the counters, so that none of this takes a
-//! lock while data passes.
+//! lock while data passes, but for the model of BBR where a socket has chosen that.
 //!
 //! The first segments that a side gets are acknowledged at once (`tcp_in_quickack_mode`).
 //! After those, and at a side that answers, the ACK goes with the answer, when the reader
@@ -55,6 +55,7 @@ use super::tw::within as time_wait;
 pub use super::tw::within::Left;
 
 mod info;
+mod rate;
 pub use info::Info;
 
 /// [`Side::keepidle`] of a socket without TCP_KEEPIDLE: `tcp_keepalive_time`.
@@ -358,12 +359,16 @@ impl Connection {
     fn transmit(&self, at: usize, len: u32, now: u64) {
         let (side, other) = (&self.sides[at], &self.sides[1 - at]);
         let mss = self.mss(at);
-        self.pass_data(at, len as usize, now);
         side.unsent_due_ns.store(0, Relaxed);
         if len % mss != 0 {
             // `tcp_minshall_update`.
             side.small.store(true, Relaxed);
         }
+        let on_the_way = other.unacked.load(Relaxed);
+        let before = side.traffic.data_segs_out.load(Relaxed);
+        self.pass_data(at, len as usize, now);
+        let delivered = before.wrapping_sub(on_the_way.div_ceil(mss));
+        side.traffic.rate.sent(delivered, on_the_way == 0, now);
         // `tcp_event_data_sent`.
         let last = side.received_ns.load(Relaxed);
         if last != 0 && now.saturating_sub(last) < DELACK_NS {
@@ -393,7 +398,17 @@ impl Connection {
         let side = &self.sides[at];
         side.traffic.acked_ns.store(now, Relaxed);
         side.small.store(false, Relaxed);
+        let (segments, bytes) = (&side.traffic.data_segs_out, &side.traffic.bytes_sent);
+        side.traffic.rate.acked(
+            segments.load(Relaxed),
+            bytes.load(Relaxed),
+            self.rtt_us.load(Relaxed),
+            now,
+        );
         if side.unsent.load(Relaxed) == 0 {
+            if side.stalled_ns.load(Relaxed) == 0 {
+                side.traffic.busy.stop(now);
+            }
             return;
         }
         if side.corked.load(Relaxed) {
@@ -415,8 +430,15 @@ impl Connection {
     /// `tcp_sendmsg_locked`: side `at` writes `len` bytes, with MSG_MORE if `more`.
     fn write(&self, at: usize, len: u32, more: bool, now: u64) {
         let side = &self.sides[at];
-        let waiting = side.unsent.swap(0, Relaxed).saturating_add(len);
-        let rest = waiting % self.mss(at);
+        let mss = self.mss(at);
+        side.traffic.busy.start(now);
+        let before = side.unsent.swap(0, Relaxed);
+        let on_the_way = self.sides[1 - at].unacked.load(Relaxed).div_ceil(mss);
+        let sent = side.traffic.data_segs_out.load(Relaxed);
+        let idles = before < mss && on_the_way < info::INIT_CWND;
+        side.traffic.rate.begins(sent, idles);
+        let waiting = before.saturating_add(len);
+        let rest = waiting % mss;
         // `tcp_nagle_check`.
         let nagle = !side.nodelay.load(Relaxed) && side.small.load(Relaxed);
         let holds = more || nagle || side.corked.load(Relaxed);
@@ -561,7 +583,10 @@ impl Connection {
         }
         self.pass(by, 1);
         self.ctl.mib.count(TcpMib::OutRsts);
+        let now = monotonic_ns();
         for (at, side) in self.sides.iter().enumerate() {
+            side.traffic.busy.stop(now);
+            side.traffic.no_room.stop(now);
             let waits = side.rest.0.lock().waits.take();
             if let Some(entry) = waits {
                 time_wait::end(&entry);
@@ -590,6 +615,7 @@ impl End {
     /// The two ends of a connection to the address `to` of this host, that which
     /// connects first. Each takes up to `window` bytes at first before they are read, and announces
     /// its `maxseg` (TCP_MAXSEG) if that is not 0. Nothing counts before [`Self::opened`].
+    #[inline(never)]
     pub fn pair(net_ns_id: u64, to: IpAddr, window: usize, maxseg: [u32; 2]) -> [Self; 2] {
         let ctl = of(net_ns_id);
         let is_ipv6 = to.to_canonical().is_ipv6();
@@ -663,9 +689,9 @@ impl End {
         connection.pass(self.at, 1);
         let now = monotonic_ns();
         let rtt = now.saturating_sub(connection.began_ns) / 1000;
-        connection
-            .rtt_us
-            .store(rtt.clamp(1, 1_000_000) as u32, Relaxed);
+        let rtt = rtt.clamp(1, 1_000_000) as u32;
+        connection.rtt_us.store(rtt, Relaxed);
+        self.side().traffic.rate.connected(rtt);
         connection.connected_ns.store(now, Relaxed);
         self.accepted();
         connection.open.store(true, Relaxed);
@@ -759,9 +785,15 @@ impl End {
         let connection = &*self.connection;
         if self.side().stalled_ns.load(Relaxed) != 0 {
             // `tcp_ack_probe`: there is room again.
-            connection.run_timers(monotonic_ns());
-            self.side().stalled_ns.store(0, Relaxed);
-            self.side().probes.store(0, Relaxed);
+            let (side, now) = (self.side(), monotonic_ns());
+            connection.run_timers(now);
+            side.stalled_ns.store(0, Relaxed);
+            side.probes.store(0, Relaxed);
+            side.traffic.no_room.stop(now);
+            let on_the_way = self.other().unacked.load(Relaxed) != 0;
+            if !on_the_way && side.unsent.load(Relaxed) == 0 {
+                side.traffic.busy.stop(now);
+            }
         }
         if self.other().unacked.load(Relaxed) != 0 && connection.is_open() {
             connection.read(1 - self.at, all, monotonic_ns());
@@ -802,9 +834,13 @@ impl End {
     /// `tcp_check_probe_timer`: this end has more to send than the other one has room for.
     #[cold]
     pub fn stalled(&self) {
-        let since = &self.side().stalled_ns;
+        let (since, traffic) = (&self.side().stalled_ns, &self.side().traffic);
+        traffic.rate.presses();
         if since.load(Relaxed) == 0 {
-            since.store(monotonic_ns().max(1), Relaxed);
+            let now = monotonic_ns().max(1);
+            since.store(now, Relaxed);
+            traffic.busy.start(now);
+            traffic.no_room.start(now);
         }
     }
 
@@ -855,6 +891,9 @@ impl End {
         // What waits goes in the same segment (`tcp_send_fin`).
         self.side().unsent.store(0, Relaxed);
         self.side().unsent_due_ns.store(0, Relaxed);
+        let now = monotonic_ns();
+        self.side().traffic.busy.stop(now);
+        self.side().traffic.no_room.stop(now);
         // Of two FINs at the same time one sees the other.
         let last = self.other().finished.load(SeqCst) && connection.open.swap(false, SeqCst);
         if last && !connection.last_fin(1 - self.at) {
@@ -872,7 +911,7 @@ impl End {
         for side in &connection.sides {
             side.acknowledged();
         }
-        connection.came_ack(1 - self.at, monotonic_ns());
+        connection.came_ack(1 - self.at, now);
     }
 
     /// `__tcp_close`: the socket of this end is gone. With `abort`, as for data that

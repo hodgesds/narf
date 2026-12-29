@@ -5148,8 +5148,12 @@ times since the last ones, what is not acknowledged or not sent yet, the windows
 round trip of the handshake. No segment is lost and few are on the way, so that the
 congestion window stays what it is at first. `tcpi_snd_mss`, which is what `TCP_MAXSEG`
 reads there too, is the least of the MTU of `lo` and the `TCP_MAXSEG` of both sockets, at
-most half of the window. The delivery rate and the times for which a sender was busy or
-limited are zero.
+most half of the window. The delivery rate is that of what was acknowledged, for which an ACK
+is taken to need the round trip of the handshake (`tcp_rate_gen`). The end was busy while
+something waited to be sent or acknowledged, and limited by the window while the other one
+had no room (`tcp_chrono_start`). There is no send buffer, and so no time for which one was
+full. An end whose socket has chosen BBR runs its model for `INET_DIAG_BBRINFO`
+(`End::set_congestion_control`).
 TCP options configured before a wired `connect` or `listen` are applied when
 the TCB is created. Accepted sockets inherit the listener's option state and
 apply the transport-effective values to the accepted child TCB.
