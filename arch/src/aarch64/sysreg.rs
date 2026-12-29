@@ -591,6 +591,16 @@ pub unsafe fn tlbi_va_asid_inner_shareable(asid: u16, va: u64) {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// Whether this CPU sets the access flag of a page itself when it uses one without it
+/// (`cpu_has_hw_af`): `TCR_EL1.HA`, which the boot code sets where
+/// `ID_AA64MMFR1_EL1.HAFDBS` says that it can.
+#[inline]
+pub fn hw_access_flag() -> bool {
+    const TCR_HA: u64 = 1 << 39;
+    // SAFETY: TCR_EL1 is always readable at EL1.
+    unsafe { read_tcr_el1() & TCR_HA != 0 }
+}
+
 /// Number of ASID bits the CPU implements (8 or 16). Read from
 /// `ID_AA64MMFR0_EL1.ASIDBits` (bits[7:4]); 0 = 8-bit ASIDs,
 /// 2 = 16-bit ASIDs.

@@ -180,7 +180,9 @@ device resume. PAT writes require matching readback; an establishment or S3
 restore failure stops before device access, while an absent PAT uses the
 conservative disabled table. On aarch64 `boot.S` (BSP) and `smp_entry.S` (each AP) write
 `MAIR_EL1 = 0x44F004FF`, `narf_arch::aarch64::mair::MAIR_EL1_VALUE`; indices
-0..=2 are unchanged and 3/4 add Normal-NC and Device-nGnRnE.
+0..=2 are unchanged and 3/4 add Normal-NC and Device-nGnRnE. Both also set
+`TCR_EL1.HA` where `ID_AA64MMFR1_EL1.HAFDBS` is not zero, so that the CPU sets the
+access flag of a page that it uses (Linux `__cpu_setup`).
 Before allocator donation, BSP initialization separately registers usable,
 kernel-image and ACPI reclaimable/NVS RAM for cache-alias checks. Generic
 Reserved ranges remain ambiguous and are not treated as RAM. Early and late
