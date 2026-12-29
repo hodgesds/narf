@@ -11951,13 +11951,9 @@ impl SocketFile {
                         None => self.rawv6_send_hdrinc(buf, dest, local_addr, &ipc),
                     };
                 }
-                if protocol == IPPROTO_ICMPV6 && buf.len() < 4 {
-                    // `rawv6_probe_proto_opt` reads the type and the code,
-                    // `rawv6_push_pending_frames` puts the checksum behind them.
-                    return SocketOpResult::Err(match buf.len() {
-                        0 | 1 => SockError::Stack(errno::EFAULT as i32),
-                        _ => SockError::InvalidArg,
-                    });
+                if protocol == IPPROTO_ICMPV6 && buf.len() < 2 {
+                    // `rawv6_probe_proto_opt` reads the type and the code.
+                    return SocketOpResult::Err(SockError::Stack(errno::EFAULT as i32));
                 }
                 // `sock_alloc_send_pskb`.
                 if let Some(error) = self.take_pending_error() {
@@ -11965,6 +11961,11 @@ impl SocketFile {
                 }
                 let mut options = self.options.lock().clone();
                 ipc.apply(&mut options);
+                // `rawv6_push_pending_frames`.
+                let checksum = self.raw6_checksum(&options);
+                if checksum.is_some_and(|at| at + 1 >= buf.len()) {
+                    return SocketOpResult::Err(SockError::InvalidArg);
+                }
                 let local_addr = ipc.source.unwrap_or(local_addr);
                 let first_hop = ipc.headers.first_hop(&dest.0);
                 let multicast = sockopt::is_multicast_v6(&first_hop);
@@ -11986,10 +11987,6 @@ impl SocketFile {
                     // No IPv6 header has room for it.
                     return SocketOpResult::Err(SockError::InvalidArg);
                 };
-                let checksum = self.raw6_checksum(&options);
-                if checksum.is_some_and(|at| at + 1 >= buf.len()) {
-                    return SocketOpResult::Err(SockError::InvalidArg);
-                }
                 let summed = |source: [u8; 16], body: &[u8]| {
                     checksum.map(|at| {
                         let ends = (source, dest.0);
@@ -12125,7 +12122,7 @@ impl SocketFile {
                     hop_limit,
                     self.send_priority(),
                     narf_net::ipv6_stack::Icmp6TxOpts {
-                        protocol: (protocol != IPPROTO_ICMPV6).then_some(next_header),
+                        protocol: Some(next_header),
                         ..narf_net::ipv6_stack::Icmp6TxOpts::of_socket(
                             options.ipv6_dontfrag,
                             options.ipv6_mtu_discover,

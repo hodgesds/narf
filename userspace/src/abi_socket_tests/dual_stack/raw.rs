@@ -327,3 +327,78 @@ fn smoke_abi_raw6_checksum_and_header() -> TestResult {
     with_nic6(raw6_checksum_and_header)
 }
 kernel_test_in!("syscall_abi/raw", smoke_abi_raw6_checksum_and_header);
+
+fn icmp6_checksum_at_another_offset() -> Result<(), &'static str> {
+    const IPV6_CHECKSUM: u64 = 7;
+    const EINVAL: i64 = -22;
+    // One of the types for private experimentation, which no host answers.
+    const MESSAGE: [u8; 8] = [200, 0, 0x12, 0x34, 0x56, 0x78, 1, 2];
+    let sum = |body: &[u8]| narf_net::ipv6_stack::icmp6_checksum(NIC6, PEER6, body);
+    let [fd, other] = [
+        raw(AF_INET6, IPPROTO_ICMPV6)?,
+        raw(AF_INET6, IPPROTO_ICMPV6)?,
+    ];
+    let set = |value: i32| sockopt_set_int(fd, IPPROTO_RAW, IPV6_CHECKSUM, value);
+    let leaves = || {
+        if send_raw(fd, &MESSAGE, At::Inet6(PEER6)) != Some(8) {
+            return Err("a send failed");
+        }
+        Ok(one_left6()?[40..].to_vec())
+    };
+    let first = leaves()?;
+    if first[4..] != MESSAGE[4..] || sum(&first) != 0 {
+        return Err("a message did not leave with its checksum behind the code");
+    }
+    if set(4)? != 0 {
+        return Err("another offset was refused");
+    }
+    let second = leaves()?;
+    if second[..4] != MESSAGE[..4] || second[6..] != MESSAGE[6..] || sum(&second) != 0 {
+        return Err("the checksum is not at the offset that was set");
+    }
+    if send_raw(fd, &MESSAGE[..5], At::Inet6(PEER6)) != Some(EINVAL) {
+        return Err("a message without room for the checksum was not refused");
+    }
+    if set(-1)? != 0 || sockopt_get_int(fd, so::IPPROTO_IPV6, IPV6_CHECKSUM)? != -1 {
+        return Err("the checksum was not switched off");
+    }
+    if leaves()? != MESSAGE {
+        return Err("a message without a checksum did not leave as it is");
+    }
+
+    // One with a wrong checksum is for the socket that has none, from another host and from
+    // this one.
+    let mut packet = Vec::from([0x60, 0, 0, 0, 0, 8, 58, 64]);
+    packet.extend_from_slice(&PEER6);
+    packet.extend_from_slice(&NIC6);
+    packet.extend_from_slice(&MESSAGE);
+    let _ = narf_net::ipv6_stack::rx_frame(NIC, &packet);
+    if received(fd)? != MESSAGE || received(other).is_ok() {
+        return Err("a wrong checksum is not for the socket without one alone");
+    }
+    if send_raw(fd, &MESSAGE, At::Inet6(NIC6)) != Some(8) {
+        return Err("a send within the host failed");
+    }
+    if received(fd)? != MESSAGE || received(other).is_ok() {
+        return Err("a wrong checksum within the host is not for the socket without one alone");
+    }
+    if set(2)? != 0 {
+        return Err("the first offset was refused");
+    }
+    let _ = narf_net::ipv6_stack::rx_frame(NIC, &packet);
+    if received(fd).is_ok() {
+        return Err("a socket with a checksum got a message in which it is wrong");
+    }
+    sockopt_close(&[fd, other]);
+    Ok(())
+}
+
+/// `do_rawv6_setsockopt`, `rawv6_push_pending_frames`, `rawv6_rcv`: at the level IPPROTO_RAW,
+/// IPV6_CHECKSUM moves the checksum of an ICMPv6 socket, or takes it away.
+fn smoke_abi_raw6_icmp_checksum_at_another_offset() -> TestResult {
+    with_nic6(icmp6_checksum_at_another_offset)
+}
+kernel_test_in!(
+    "syscall_abi/raw",
+    smoke_abi_raw6_icmp_checksum_at_another_offset
+);

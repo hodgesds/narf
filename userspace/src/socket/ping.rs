@@ -14,7 +14,7 @@ use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use narf_lib::sysctl::ipv6::hop_limit as hop_limit_of;
 use narf_net::icmp_sock::{IcmpEchoSocket, ReplyIp};
 use narf_net::ipv6::addrs::{is_local_in, is_loopback_in, source_for};
-use narf_net::ipv6::echo::{supported, Within};
+use narf_net::ipv6::echo::{supported, Within, CHECKSUM_AT};
 use narf_net::ipv6::route::{find_in, hop_limit_in, Flow6, NextHop};
 use narf_net::ipv6::tx_headers::TxHeaders;
 use narf_net::ipv6_stack::{send_icmp6_headers_in, Icmp6SendError, Icmp6TxOpts};
@@ -461,6 +461,7 @@ impl SocketFile {
             hop_limit: u8::try_from(hop_limit).unwrap_or_else(|_| hop_limit_of(ns, "lo")),
             traffic_class: options.ext.ipv6_tclass as u8,
             headers: &headers,
+            checksum: Some(CHECKSUM_AT),
         };
         let sent = if multicast {
             self.ping6_to_group(&mut way, ipc.oif, &options, &message)

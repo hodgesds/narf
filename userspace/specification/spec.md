@@ -5454,7 +5454,8 @@ The port of a destination is the protocol of the message, 0 for that of the sock
 `IPV6_CHECKSUM` (`socket/raw6_options.rs`, `do_rawv6_setsockopt`) names the place of a checksum
 over the message and the pseudo-header: the kernel puts it into what the socket sends, and
 drops a packet for it whose checksum is wrong. It is on at 4 for mobility headers, and at 2
-for ICMPv6, where it is always there. With `IPV6_HDRINCL`, which `IPPROTO_RAW` sockets have
+for ICMPv6, where only the level `IPPROTO_RAW` moves it or, with -1, takes it away
+(`icmp6_sock::set_checks`). With `IPV6_HDRINCL`, which `IPPROTO_RAW` sockets have
 from the start, a message begins with its own IPv6 header and is sent as it is to the address
 of the send, up to the MTU of the device (`rawv6_send_hdrinc`,
 `narf_net::ipv6::raw::send_whole`).
