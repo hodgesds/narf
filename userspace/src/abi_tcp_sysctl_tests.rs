@@ -118,6 +118,7 @@ fn smoke_abi_tcp_sysctl_ranges() -> TestResult {
         ("ipv4/tcp_tw_reuse_delay", (1, 60_000)),
         ("ipv4/tcp_pingpong_thresh", (1, U8.1)),
         ("ipv4/tcp_comp_sack_nr", U8),
+        ("ipv4/tcp_comp_sack_rtt_percent", (1, 1000)),
     ];
     with_setup(|| {
         for (name, (least, most)) in keys {
@@ -335,6 +336,7 @@ fn smoke_abi_tcp_sysctls_of_a_network_namespace() -> TestResult {
             || value("ipv4/tcp_tw_reuse_delay")? != "1000"
             || value("ipv4/tcp_pingpong_thresh")? != "1"
             || value("ipv4/tcp_comp_sack_nr")? != "44"
+            || value("ipv4/tcp_comp_sack_rtt_percent")? != "33"
             || value("ipv4/tcp_comp_sack_delay_ns")? != "1000000"
             || value("ipv4/tcp_comp_sack_slack_ns")? != "10000"
             || !value("ipv4/tcp_ehash_entries")?.starts_with('-')

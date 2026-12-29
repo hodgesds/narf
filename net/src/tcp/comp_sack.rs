@@ -169,8 +169,8 @@ pub(super) fn holds_back(t: &mut Tcb) -> bool {
     true
 }
 
-/// "5 % of rtt", by the estimate of the receiver or, if that is less, of the sender, "but
-/// no more than tcp_comp_sack_delay_ns".
+/// "comp_sack_rtt_percent of rtt", by the estimate of the receiver or, if that is less,
+/// of the sender, "but no more than tcp_comp_sack_delay_ns".
 pub(crate) fn delay_ns(t: &Tcb) -> u64 {
     // Eighths of a microsecond, as `rcv_rtt_est.rtt_us` and `srtt_us`.
     let received = u64::from(t.rcv_space.rtt_us8);
@@ -178,7 +178,9 @@ pub(crate) fn delay_ns(t: &Tcb) -> u64 {
         0 => received,
         sent => received.min(sent),
     };
-    (rtt.saturating_mul(125) / 20).min(t.ctl.comp_sack_delay_ns.unsigned_long())
+    (rtt + rtt / 4)
+        .saturating_mul(u64::from(t.ctl.comp_sack_rtt_percent.unsigned()))
+        .min(t.ctl.comp_sack_delay_ns.unsigned_long())
 }
 
 /// `tcp_event_ack_sent`: a segment that goes out takes the ACKs along. Whether any waited.

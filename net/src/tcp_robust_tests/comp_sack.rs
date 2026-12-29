@@ -110,17 +110,20 @@ fn smoke_one_sack_stands_for_several_segments() -> TestResult {
 }
 kernel_test_in!("net/tcp/robust", smoke_one_sack_stands_for_several_segments);
 
-/// An ACK waits for a twentieth of the round trip as the receiver sees it, or the sender if
-/// that is shorter, and `tcp_comp_sack_delay_ns` at most.
+/// An ACK waits for `tcp_comp_sack_rtt_percent` of the round trip as the receiver sees it,
+/// or the sender if that is shorter, and `tcp_comp_sack_delay_ns` at most.
 fn smoke_compressed_sacks_wait_for_a_part_of_the_round_trip() -> TestResult {
     on_connection("tcp-rob-comprtt", |_, id| {
-        for (received_us, sent_ns, wait) in [
-            (0, 5_000_000, 0),
-            (10_000, 0, 500_000),
-            (10_000, 4_000_000, 200_000),
-            (10_000, 20_000_000, 500_000),
-            (100_000, 0, 1_000_000),
+        for (percent, received_us, sent_ns, wait) in [
+            (33, 0, 5_000_000, 0),
+            (33, 1_000, 0, 330_000),
+            (33, 1_000, 400_000, 132_000),
+            (33, 1_000, 20_000_000, 330_000),
+            (33, 10_000, 0, 1_000_000),
+            (5, 10_000, 0, 500_000),
+            (1000, 50, 0, 500_000),
         ] {
+            sysctls::INITIAL.comp_sack_rtt_percent.set(percent);
             let delay = __with_tcb_mut(id, |t| {
                 t.rcv_space.rtt_us8 = 8 * received_us;
                 t.rtt.srtt_ns = sent_ns;

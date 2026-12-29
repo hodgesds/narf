@@ -203,6 +203,7 @@ pub(crate) fn install() {
         "ipv4/tcp_tw_reuse", tw_reuse, 0, 2;
         "ipv4/tcp_pingpong_thresh", pingpong_thresh, 1, U8_MAX;
         "ipv4/tcp_comp_sack_nr", comp_sack_nr, 0, U8_MAX;
+        "ipv4/tcp_comp_sack_rtt_percent", comp_sack_rtt_percent, 1, 1000;
         // `proc_dointvec_minmax`.
         "ipv4/tcp_adv_win_scale", adv_win_scale, -31, 31;
         "ipv4/tcp_min_snd_mss", min_snd_mss, 48, 65_535;

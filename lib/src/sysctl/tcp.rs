@@ -319,6 +319,8 @@ tunables! {
     /// `tcp_comp_sack_nr`: how many segments past a gap one ACK stands for at most; 0 has
     /// each acknowledged.
     comp_sack_nr = 44;
+    /// `tcp_comp_sack_rtt_percent`: for what part of the round trip such an ACK waits.
+    comp_sack_rtt_percent = 33;
     /// `tcp_fwmark_accept`: not 0, a connection to a listener without a mark has that of
     /// its SYN.
     fwmark_accept = 0;

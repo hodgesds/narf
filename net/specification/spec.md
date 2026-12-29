@@ -4117,7 +4117,7 @@ peer's FIN brings that too, so that ours takes its ACK along. `TCP_QUICKACK`
 reads and sets that mode. In FIN-WAIT a FIN is acknowledged at once.
 After those three, one ACK stands for up to `net.ipv4.tcp_comp_sack_nr`
 segments past the gap (`tcp::comp_sack`, counted under `TCPAckCompressed`). A
-high-resolution timer sends it after a twentieth of the round trip and at most
+high-resolution timer sends it after `tcp_comp_sack_rtt_percent` of the round trip (33) and at most
 `tcp_comp_sack_delay_ns`, give or take `tcp_comp_sack_slack_ns`; a segment of
 ours takes it along; and it goes out before a range that no ACK has named among
 the first two blocks would move further back. A peer without SACK gets an ACK
