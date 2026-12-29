@@ -6380,12 +6380,12 @@ impl SocketFile {
         {
             return None;
         }
+        // `SocketFile::report_error` tells of an error on these cells too.
+        const IN_OUT_OR_ERROR: u32 =
+            narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT | narf_filesystem::POLL_ERR;
         if self.is_ping() {
             let echo = self.ping_socket();
-            let ready = arm_one(
-                echo.readiness(),
-                interest & (narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT),
-            );
+            let ready = arm_one(echo.readiness(), interest & IN_OUT_OR_ERROR);
             if ready != 0 {
                 if let Some(id) = one_shot_id {
                     echo.readiness().disarm(id);
@@ -6399,10 +6399,7 @@ impl SocketFile {
         } = &*self.state.lock()
         {
             if let Some(r) = narf_net::ipv6::icmp6_sock::readiness(*id) {
-                let ready = arm_one(
-                    &r,
-                    interest & (narf_filesystem::POLL_IN | narf_filesystem::POLL_OUT),
-                );
+                let ready = arm_one(&r, interest & IN_OUT_OR_ERROR);
                 if ready != 0 {
                     if let Some(one_id) = one_shot_id {
                         r.disarm(one_id);

@@ -40,8 +40,27 @@ impl SocketFile {
     /// `sk->sk_err = err; sk_error_report(sk)`.
     pub(super) fn report_error(&self, errno: i32) {
         self.set_pending_error(SockError::Stack(errno));
+        // Who polls a ping or a raw ICMPv6 socket waits on the cell of the network stack.
+        if self.is_ping() {
+            self.ping_socket()
+                .readiness()
+                .notify(narf_filesystem::POLL_ERR);
+        } else if let Some(cell) = self.raw_icmp6_readiness() {
+            cell.notify(narf_filesystem::POLL_ERR);
+        }
         self.dgram_readiness.notify(narf_filesystem::POLL_ERR);
         narf_net::readiness::notify(0);
+    }
+
+    fn raw_icmp6_readiness(&self) -> Option<Arc<narf_lib::readiness::Readiness>> {
+        if (self.domain, self.kind) != (AF_INET6, SOCK_RAW) {
+            return None;
+        }
+        let id = match &*self.state.lock() {
+            SocketState::Inet6Raw { icmp6_sock_id, .. } => *icmp6_sock_id,
+            _ => None,
+        };
+        id.and_then(narf_net::ipv6::icmp6_sock::readiness)
     }
 
     /// `ip_icmp_error`: an entry of the error queue that holds what the error quotes
