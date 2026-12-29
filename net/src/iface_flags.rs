@@ -36,22 +36,29 @@ const SETTABLE: u32 = 0x4 | 0x20 | IFF_NOARP | IFF_MULTICAST | 0x2000 | 0x4000 |
 /// The flags that a device has from its setup on.
 const FIXED: u32 = IFF_BROADCAST | IFF_LOOPBACK | IFF_POINTOPOINT;
 
-/// The flags of a device that nothing else of it tells.
+/// `dev->gflags`: whether programs have set `IFF_PROMISC` and `IFF_ALLMULTI`. Each is one
+/// of the references that the device counts.
+const ASKED: u32 = IFF_PROMISC | IFF_ALLMULTI;
+
+/// The flags of a device that nothing else of it tells. Small, as every copy of a device
+/// ([`NetIfaceSnapshot`]) has them, and the way of a packet holds several on the stack.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DevFlags {
-    /// The part of `dev->flags` that is [`FIXED`].
-    fixed: u32,
-    /// The part of `dev->flags` that is [`SETTABLE`].
-    own: u32,
-    /// `dev->gflags`: whether programs have set `IFF_PROMISC` and `IFF_ALLMULTI`.
-    /// Each is one of the references that the device counts.
-    asked: u32,
+    /// The parts of `dev->flags` that are [`FIXED`] and [`SETTABLE`], and [`ASKED`].
+    bits: u16,
     /// `dev->rtnl_link_initializing`: nobody is told of the device yet.
     quiet: bool,
     /// `dev->type` is `ARPHRD_NONE`: its packets have no header of the link, and it has
     /// no address. The Ethernet header and the address that the stack sees are its own.
     headerless: bool,
 }
+
+// The three parts share the bits.
+const _: () = assert!(
+    FIXED & SETTABLE == 0
+        && (FIXED | SETTABLE) & ASKED == 0
+        && FIXED | SETTABLE | ASKED <= u16::MAX as u32
+);
 
 /// Whether the holder of the RTNL is making a device that it will tell of itself.
 static SETUP: AtomicBool = AtomicBool::new(false);
@@ -99,18 +106,36 @@ pub(crate) fn told(name: &str) {
 impl DevFlags {
     /// A device as it registers: `ether_setup`, and `gen_lo_setup` for `lo`.
     pub(super) fn new(name: &str) -> Self {
-        let (fixed, own) = if name == "lo" {
-            (IFF_LOOPBACK, 0)
+        let flags = if name == "lo" {
+            IFF_LOOPBACK
         } else {
-            (IFF_BROADCAST, IFF_MULTICAST)
+            IFF_BROADCAST | IFF_MULTICAST
         };
         Self {
-            fixed,
-            own,
-            asked: 0,
+            bits: flags as u16,
             quiet: SETUP.load(Ordering::Acquire) && rtnl_is_held(),
             headerless: false,
         }
+    }
+
+    /// Those of `dev->flags` that are [`FIXED`].
+    fn fixed(self) -> u32 {
+        u32::from(self.bits) & FIXED
+    }
+
+    /// Those of `dev->flags` that are [`SETTABLE`].
+    fn own(self) -> u32 {
+        u32::from(self.bits) & SETTABLE
+    }
+
+    /// `dev->gflags`.
+    fn asked(self) -> u32 {
+        u32::from(self.bits) & ASKED
+    }
+
+    /// The flags of `part`, one of the three, are those of `flags` from now on.
+    fn set(&mut self, part: u32, flags: u32) {
+        self.bits = ((u32::from(self.bits) & !part) | (flags & part)) as u16;
     }
 }
 
@@ -149,8 +174,8 @@ impl NetIfaceSnapshot {
     /// `dev->flags`, which sysfs shows, but for `IFF_MASTER` and `IFF_SLAVE`.
     #[must_use]
     pub fn flags(&self) -> u32 {
-        let DevFlags { fixed, own, .. } = self.dev_flags;
-        fixed | changeable(own, self.link_up, self.promisc, self.allmulti)
+        let own = self.dev_flags.own();
+        self.dev_flags.fixed() | changeable(own, self.link_up, self.promisc, self.allmulti)
     }
 
     /// `netif_get_flags`, which rtnetlink and `SIOCGIFFLAGS` report:
@@ -159,7 +184,7 @@ impl NetIfaceSnapshot {
     /// `IFF_MASTER` and `IFF_SLAVE`, as [`Self::flags`].
     #[must_use]
     pub fn get_flags(&self) -> u32 {
-        let flags = (self.flags() & !(IFF_PROMISC | IFF_ALLMULTI)) | self.dev_flags.asked;
+        let flags = (self.flags() & !(IFF_PROMISC | IFF_ALLMULTI)) | self.dev_flags.asked();
         if self.link_up && !self.no_carrier() {
             flags | IFF_RUNNING | IFF_LOWER_UP
         } else {
@@ -184,10 +209,8 @@ pub(crate) fn noarp_ha(name: &str) -> Option<[u8; 6]> {
         return None;
     }
     let held = |dev: &mut NetIfaceEntry| {
-        let DevFlags {
-            own, headerless, ..
-        } = dev.dev_flags;
-        (headerless || own & IFF_NOARP != 0).then_some(dev.mac)
+        let flags = dev.dev_flags;
+        (flags.headerless || flags.own() & IFF_NOARP != 0).then_some(dev.mac)
     };
     with_features(name, held).ok().flatten()
 }
@@ -196,13 +219,13 @@ fn set_own(entry: &mut NetIfaceEntry, flags: u32) {
     if flags & IFF_NOARP != 0 {
         ANY_NOARP.store(true, Ordering::Release);
     }
-    entry.dev_flags.own = flags & SETTABLE;
+    entry.dev_flags.set(SETTABLE, flags);
 }
 
 /// The setup of a device that starts with other flags than an Ethernet device.
 pub(crate) fn setup(name: &str, set: u32, clear: u32) {
     let _ = with_features(name, |entry| {
-        set_own(entry, (entry.dev_flags.own | set) & !clear);
+        set_own(entry, (entry.dev_flags.own() | set) & !clear);
     });
 }
 
@@ -210,7 +233,7 @@ pub(crate) fn setup(name: &str, set: u32, clear: u32) {
 /// others.
 pub(crate) fn setup_as(name: &str, flags: u32) {
     let _ = with_features(name, |entry| {
-        entry.dev_flags.fixed = flags & FIXED;
+        entry.dev_flags.set(FIXED, flags);
         set_own(entry, flags);
     });
 }
@@ -232,9 +255,9 @@ pub(crate) fn become_headerless(name: &str, below: &NetIfaceSnapshot) {
     let _ = with_features(name, |entry| {
         entry.dev_flags.headerless = true;
         ANY_NOARP.store(true, Ordering::Release);
-        if below.dev_flags.fixed & IFF_POINTOPOINT != 0 {
-            entry.dev_flags.fixed = IFF_POINTOPOINT;
-            set_own(entry, (entry.dev_flags.own & !IFF_MULTICAST) | IFF_NOARP);
+        if below.dev_flags.fixed() & IFF_POINTOPOINT != 0 {
+            entry.dev_flags.set(FIXED, IFF_POINTOPOINT);
+            set_own(entry, (entry.dev_flags.own() & !IFF_MULTICAST) | IFF_NOARP);
         }
     });
 }
@@ -251,7 +274,7 @@ pub(crate) fn become_ethernet(name: &str) {
 /// The setup of a device that has the flags of the device `below`, but for those
 /// that follow from its own state.
 pub(crate) fn inherit(name: &str, below: &NetIfaceSnapshot) {
-    setup_as(name, below.dev_flags.fixed | below.dev_flags.own);
+    setup_as(name, below.dev_flags.fixed() | below.dev_flags.own());
 }
 
 /// `neigh_changeaddr`, which `arp_netdev_event` and `ndisc_netdev_event` call where
@@ -337,7 +360,7 @@ struct Held {
 
 impl Held {
     fn of(entry: &NetIfaceEntry) -> Self {
-        let DevFlags { own, asked, .. } = entry.dev_flags;
+        let (own, asked) = (entry.dev_flags.own(), entry.dev_flags.asked());
         let (promisc, allmulti) = (entry.promiscuity != 0, entry.allmulti != 0);
         Self {
             flags: changeable(own, entry.link_up, promisc, allmulti),
@@ -410,7 +433,9 @@ fn change_and_tell(admin: &AdminHandle, asked: LinkFlags, is_new: bool) -> Resul
     };
     for (flag, allmulti) in [(IFF_PROMISC, false), (IFF_ALLMULTI, true)] {
         if (old.asked ^ flags) & flag != 0 {
-            let _ = with_features(name, |entry| entry.dev_flags.asked ^= flag);
+            let _ = with_features(name, |entry| {
+                entry.dev_flags.set(flag, flags);
+            });
             let inc = if flags & flag != 0 { 1 } else { -1 };
             // `__dev_change_flags` does not return what this does.
             let _ = dev_rx_mode_ref(old.net_ns_id, old.ifindex, allmulti, inc);
@@ -452,7 +477,7 @@ pub fn change_loopback(net_ns_id: u64, asked: LinkFlags) -> Result<u32, i32> {
             (IFF_ALLMULTI, &mut entry.allmulti),
         ] {
             if (old.asked ^ flags) & flag != 0 {
-                entry.dev_flags.asked ^= flag;
+                entry.dev_flags.set(flag, flags);
                 *count = count.wrapping_add_signed(if flags & flag != 0 { 1 } else { -1 });
             }
         }
