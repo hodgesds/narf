@@ -28,7 +28,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::legacy::{LegacyController, LegacyToken};
-use crate::xhci::{self, EndpointConfig, EndpointKind, PortSpeed, Xhci, XhciError};
+use crate::xhci::{self, ControlLimit, EndpointConfig, EndpointKind, PortSpeed, Xhci, XhciError};
 
 /// Receipt for one posted bulk / interrupt / isochronous transfer,
 /// on either backend. Poll it until terminal or stop it; dropping
@@ -133,6 +133,19 @@ pub(crate) async fn next_turn(error: UsbError, patience: &narf_time::Deadline) -
     }
     narf_time::sleep_ms(1).await;
     true
+}
+
+/// How long a legacy controller is asked for the end of a control transfer, in
+/// milliseconds, and a request with a limit of its own waits for its turn. Without a
+/// limit that is longer than any device is there.
+fn patience_ms(limit: ControlLimit) -> u64 {
+    match limit {
+        ControlLimit::Stages => 5_000,
+        ControlLimit::Until(None) => u64::from(u32::MAX),
+        ControlLimit::Until(Some(deadline)) => {
+            narf_time::cycles_to_ns(deadline.remaining_cycles()).div_ceil(1_000_000)
+        }
+    }
 }
 
 /// The time to give [`next_turn`].
@@ -307,14 +320,47 @@ impl USBDevice {
     ) -> Result<usize, UsbError> {
         let patience = control_patience();
         loop {
+            let limit = ControlLimit::Stages;
             let result = self
-                .control_in_now(bm_request_type, b_request, w_value, w_index, out)
+                .control_in_now(bm_request_type, b_request, w_value, w_index, out, limit)
                 .await;
             let Err(e) = result else {
                 return result;
             };
             if !next_turn(e, &patience).await {
                 return result;
+            }
+        }
+    }
+
+    /// `usb_control_msg` from the device with a `timeout` of its own: all of it, the wait
+    /// for the requests before it included, takes no longer than `timeout_ms`. 0 is no
+    /// limit. The caller sleeps.
+    pub async fn control_in_within(
+        &self,
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        out: &mut [u8],
+        timeout_ms: u32,
+    ) -> Result<usize, UsbError> {
+        let limit = ControlLimit::after_ms(timeout_ms);
+        let patience = narf_time::Deadline::after_ms(patience_ms(limit));
+        loop {
+            let result = self
+                .control_in_now(bm_request_type, b_request, w_value, w_index, out, limit)
+                .await;
+            let Err(e) = result else {
+                return result;
+            };
+            if !next_turn(e, &patience).await {
+                let waited = e == UsbError::from_xhci(XhciError::NotReady);
+                return if waited && limit.is_over() {
+                    Err(UsbError::Timeout)
+                } else {
+                    result
+                };
             }
         }
     }
@@ -326,10 +372,11 @@ impl USBDevice {
         w_value: u16,
         w_index: u16,
         out: &mut [u8],
+        limit: ControlLimit,
     ) -> Result<usize, UsbError> {
         match &self.backend {
             Backend::Xhci(c) => c
-                .control_in_generation(
+                .control_in_limited(
                     self.slot_id,
                     self.generation,
                     bm_request_type,
@@ -337,6 +384,7 @@ impl USBDevice {
                     w_value,
                     w_index,
                     out,
+                    limit,
                 )
                 .await
                 .map_err(UsbError::from_xhci),
@@ -345,7 +393,7 @@ impl USBDevice {
                 let token = c
                     .submit_control(self.slot_id, self.generation, setup, true, out.len(), &[])
                     .await?;
-                c.wait_token(&token, Some(out), 5000).await
+                c.wait_token(&token, Some(out), patience_ms(limit)).await
             }
         }
     }
@@ -361,14 +409,46 @@ impl USBDevice {
     ) -> Result<usize, UsbError> {
         let patience = control_patience();
         loop {
+            let limit = ControlLimit::Stages;
             let result = self
-                .control_out_now(bm_request_type, b_request, w_value, w_index, data)
+                .control_out_now(bm_request_type, b_request, w_value, w_index, data, limit)
                 .await;
             let Err(e) = result else {
                 return result;
             };
             if !next_turn(e, &patience).await {
                 return result;
+            }
+        }
+    }
+
+    /// `usb_control_msg` to the device with a `timeout` of its own, as
+    /// [`Self::control_in_within`] is for one from it.
+    pub async fn control_out_within(
+        &self,
+        bm_request_type: u8,
+        b_request: u8,
+        w_value: u16,
+        w_index: u16,
+        data: &[u8],
+        timeout_ms: u32,
+    ) -> Result<usize, UsbError> {
+        let limit = ControlLimit::after_ms(timeout_ms);
+        let patience = narf_time::Deadline::after_ms(patience_ms(limit));
+        loop {
+            let result = self
+                .control_out_now(bm_request_type, b_request, w_value, w_index, data, limit)
+                .await;
+            let Err(e) = result else {
+                return result;
+            };
+            if !next_turn(e, &patience).await {
+                let waited = e == UsbError::from_xhci(XhciError::NotReady);
+                return if waited && limit.is_over() {
+                    Err(UsbError::Timeout)
+                } else {
+                    result
+                };
             }
         }
     }
@@ -380,10 +460,11 @@ impl USBDevice {
         w_value: u16,
         w_index: u16,
         data: &[u8],
+        limit: ControlLimit,
     ) -> Result<usize, UsbError> {
         match &self.backend {
             Backend::Xhci(c) => c
-                .control_out_generation(
+                .control_out_limited(
                     self.slot_id,
                     self.generation,
                     bm_request_type,
@@ -391,6 +472,7 @@ impl USBDevice {
                     w_value,
                     w_index,
                     data,
+                    limit,
                 )
                 .await
                 .map_err(UsbError::from_xhci),
@@ -406,7 +488,7 @@ impl USBDevice {
                         data,
                     )
                     .await?;
-                c.wait_token(&token, None, 5000).await
+                c.wait_token(&token, None, patience_ms(limit)).await
             }
         }
     }
