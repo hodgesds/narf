@@ -2813,7 +2813,16 @@ impl SocketFile {
             end.set_cork(cork);
             end.set_port_bound(self.tcp_port_is_bound());
         }
+        self.ip_fields_within_host();
         self.window_within_host(true);
+    }
+
+    /// Tell this end of a loopback connection what its socket says for IP headers.
+    fn ip_fields_within_host(&self) {
+        if let Some(end) = self.end_within_host() {
+            let fields = self.options.lock().ip_fields();
+            end.set_ip_fields(&fields);
+        }
     }
 
     /// Tell this end of a loopback connection the TCP_RTO_MAX_MS of its socket.
@@ -10641,6 +10650,7 @@ impl SocketFile {
         }
         if level == IPPROTO_IP || level == IPPROTO_IPV6 {
             self.update_tcb(|id, opts| narf_net::tcp::core::set_ip_fields(id, opts.ip_fields()));
+            self.ip_fields_within_host();
         }
         if level == SOL_SOCKET && name == SO_KEEPALIVE {
             self.update_tcb(|id, opts| {

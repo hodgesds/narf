@@ -48,6 +48,7 @@ use super::autotune::RcvSpace;
 #[cfg(doc)]
 use super::core::ConnectOptions;
 use super::core::{abort_tcb, lookup_tcb, remove_tcb, TIME_WAIT_NS};
+use super::ip_fields::IpFields;
 use super::snmp::segments;
 use super::state_machine::{DropCause, TcpState};
 use super::tunables::fin_time_of;
@@ -149,6 +150,8 @@ struct Side {
     rto_max_ms: AtomicU32,
     /// Its port came from a bind(), or is that of its listener.
     port_bound: AtomicBool,
+    /// `inet->uc_ttl` or `np->hop_limit` and one more, 0 for that of the namespace.
+    ttl: AtomicU32,
     traffic: info::Traffic,
     rest: RestLock,
 }
@@ -871,6 +874,26 @@ impl End {
         self.connection.run_timers(monotonic_ns());
     }
 
+    /// The socket of this end says `fields` for the IP headers of its packets.
+    pub fn set_ip_fields(&self, fields: &IpFields) {
+        let own = match self.connection.is_ipv6 {
+            true => fields.hop_limit,
+            false => fields.ttl,
+        };
+        let ttl = own.map_or(0, |ttl| u32::from(ttl) + 1);
+        self.side().ttl.store(ttl, Relaxed);
+    }
+
+    /// `ip_select_ttl`, `tcp_v6_xmit`: the TTL or hop limit of what the other end sends.
+    pub fn ttl_of_other(&self) -> u8 {
+        let connection = &self.connection;
+        match self.other().ttl.load(Relaxed).checked_sub(1) {
+            Some(own) => own as u8,
+            None if connection.is_ipv6 => crate::ipv6::conf::hop_limit(connection.net_ns_id, "lo"),
+            None => crate::ip_sysctl::default_ttl(connection.net_ns_id),
+        }
+    }
+
     /// Whether the port of this end came from a bind(), or is that of its listener.
     pub fn set_port_bound(&self, bound: bool) {
         self.side().port_bound.store(bound, Relaxed);
@@ -1166,6 +1189,33 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/tcp/within_host", small_writes_wait_for_an_ack);
+
+    /// `ip_select_ttl`, `tcp_v6_xmit`: what an end sends has the TTL of its own socket, or the
+    /// hop limit over IPv6, and without one that of the namespace.
+    fn the_ttl_is_that_of_the_other_socket() -> TestResult {
+        const NET: u64 = 0x7769_7474;
+        let ttls = |to: IpAddr, fields: IpFields| {
+            let [end, other] = End::pair(NET, to, 65_536, [0; 2]);
+            let before = end.ttl_of_other();
+            other.set_ip_fields(&fields);
+            let own = (end.ttl_of_other(), other.ttl_of_other());
+            other.set_ip_fields(&IpFields::default());
+            (before, own, end.ttl_of_other())
+        };
+        let fields = IpFields {
+            ttl: Some(9),
+            hop_limit: Some(0),
+            ..IpFields::default()
+        };
+        let default = crate::ip_sysctl::default_ttl(NET);
+        let limit = crate::ipv6::conf::hop_limit(NET, "lo");
+        let v4 = ttls(Ipv4Addr::LOCALHOST.into(), fields);
+        let v6 = ttls(core::net::Ipv6Addr::LOCALHOST.into(), fields);
+        kt_assert_eq!(v4, (default, (9, default), default));
+        kt_assert_eq!(v6, (limit, (0, limit), limit));
+        TestResult::Pass
+    }
+    kernel_test_in!("net/tcp/within_host", the_ttl_is_that_of_the_other_socket);
 
     /// `tcp_push`, `tcp_nagle_check`, `tcp_send_probe0`: MSG_MORE and TCP_CORK hold what
     /// fills no segment for 200 ms at most, and TCP_NODELAY lets each write go.
