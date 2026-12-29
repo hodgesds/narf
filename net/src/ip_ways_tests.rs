@@ -339,3 +339,24 @@ fn policies_are_passed_by_where_a_device_says_so() -> TestResult {
     })
 }
 kernel_test_in!("net/ip-ways", policies_are_passed_by_where_a_device_says_so);
+
+/// `ipv4_default_advmss`: the offered MSS is what the way has room for, no less than
+/// `net.ipv4.route.min_adv_mss` of the namespace and no more than a packet holds.
+fn the_offered_mss_has_a_floor() -> TestResult {
+    use crate::ip_pmtu::{default_advmss, show_min_adv_mss, store_min_adv_mss};
+    const NET: u64 = 0x7634_0a55;
+    let offered = |mtu| default_advmss(NET, mtu, 40);
+    let from_the_start = [offered(1500), offered(68), offered(u32::MAX)] == [1460, 256, 65_495];
+    let set = store_min_adv_mss(NET, "4000\n").is_ok()
+        && [offered(1500), offered(9000)] == [4000, 8960]
+        && show_min_adv_mss(NET) == "4000\n"
+        && store_min_adv_mss(NET, "-1").is_ok()
+        && offered(1500) == 65_495
+        && store_min_adv_mss(NET, "much").is_err();
+    crate::ip_pmtu::remove_namespace(NET);
+    if !from_the_start || !set || offered(68) != 256 {
+        return TestResult::Fail("the offered MSS does not go by min_adv_mss");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/ip-ways", the_offered_mss_has_a_floor);

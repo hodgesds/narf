@@ -3942,6 +3942,8 @@ timeout say it. TIME-WAIT hears of none.
 Where no socket says a TTL it is `net.ipv4.ip_default_ttl` (1 to 255), for every packet
 over IPv4 that a namespace sends: each has its own, a new one 64
 (`ip_sysctl::default_ttl`). `/proc/net/snmp` shows it as `DefaultTTL`.
+`net.ipv4.route.min_adv_mss` of the namespace is the least MSS that a connection offers over IPv4
+(`ip_pmtu::default_advmss`).
 
 #### Path MTUs of IPv4 (`ip_pmtu`)
 

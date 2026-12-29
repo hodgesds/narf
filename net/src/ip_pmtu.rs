@@ -34,19 +34,22 @@ pub struct PathMtu {
     pub expires_ns: u64,
 }
 
-/// `net.ipv4.route.min_pmtu` and `net.ipv4.route.mtu_expires` of one namespace.
+/// `net.ipv4.route.min_pmtu`, `mtu_expires` and `min_adv_mss` of one namespace.
 #[derive(Clone, Copy, Debug)]
 struct Limits {
     /// `ip_rt_min_pmtu`.
     least: u32,
     /// `ip_rt_mtu_expires`, in seconds.
     expires_s: u32,
+    /// `ip_rt_min_advmss`.
+    least_advmss: i32,
 }
 
-/// `DEFAULT_MIN_PMTU`, `DEFAULT_MTU_EXPIRES`.
+/// `DEFAULT_MIN_PMTU`, `DEFAULT_MTU_EXPIRES`, `DEFAULT_MIN_ADVMSS`.
 const DEFAULT: Limits = Limits {
     least: 512 + 20 + 20,
     expires_s: 10 * 60,
+    least_advmss: 256,
 };
 
 /// The limits of the namespaces where one was set.
@@ -219,6 +222,21 @@ pub fn show_mtu_expires(net_ns_id: u64) -> String {
     format!("{}\n", limits(net_ns_id).expires_s)
 }
 
+/// What `/proc/sys/net/ipv4/route/min_adv_mss` shows.
+pub fn show_min_adv_mss(net_ns_id: u64) -> String {
+    format!("{}\n", limits(net_ns_id).least_advmss)
+}
+
+/// `ipv4_default_advmss`: the MSS that this host offers over IPv4 for a way with the MTU
+/// `mtu`, of which headers take `headers`.
+pub(crate) fn default_advmss(net_ns_id: u64, mtu: u32, headers: u32) -> u32 {
+    /// `IPV4_MAX_PMTU`.
+    const MOST: u32 = 65_535;
+    // The setting is compared as an unsigned number.
+    let least = limits(net_ns_id).least_advmss as u32;
+    mtu.saturating_sub(headers).max(least).min(MOST - headers)
+}
+
 fn number(text: &str) -> Result<u32, i32> {
     let value = text.trim().parse::<i32>().ok();
     let value = value.and_then(|value| u32::try_from(value).ok());
@@ -239,6 +257,14 @@ pub fn store_min_pmtu(net_ns_id: u64, text: &str) -> Result<(), i32> {
 pub fn store_mtu_expires(net_ns_id: u64, text: &str) -> Result<(), i32> {
     let expires_s = number(text)?;
     LIMITS.lock().entry(net_ns_id).or_insert(DEFAULT).expires_s = expires_s;
+    Ok(())
+}
+
+/// A write to `min_adv_mss`, any number (`proc_dointvec`).
+pub fn store_min_adv_mss(net_ns_id: u64, text: &str) -> Result<(), i32> {
+    let least: i32 = text.trim().parse().map_err(|_| errno::EINVAL as i32)?;
+    let mut limits = LIMITS.lock();
+    limits.entry(net_ns_id).or_insert(DEFAULT).least_advmss = least;
     Ok(())
 }
 

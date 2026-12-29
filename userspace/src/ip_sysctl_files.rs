@@ -51,6 +51,12 @@ pub(crate) fn install() {
             write: |ns, s| ip_pmtu::store_mtu_expires(ns, s).map_err(sysctl_errno),
             append: None,
         },
+        NetSysctl {
+            path: "net/ipv4/route/min_adv_mss",
+            read: ip_pmtu::show_min_adv_mss,
+            write: |ns, s| ip_pmtu::store_min_adv_mss(ns, s).map_err(sysctl_errno),
+            append: None,
+        },
     ] {
         key.register();
     }

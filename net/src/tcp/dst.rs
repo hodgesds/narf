@@ -118,10 +118,6 @@ pub(crate) fn default_advmss6(net_ns_id: u64, mtu: u32) -> u32 {
 /// `tcp_dst_advmss`: the largest segment that the peer may send a connection whose device
 /// has the MTU `link`.
 fn advmss(t: &Tcb, link: Option<u32>) -> u32 {
-    /// `ip_rt_min_advmss`.
-    const LEAST: u32 = 256;
-    /// `IPV4_MAX_PMTU` and its headers.
-    const MOST: u32 = 65_535 - 40;
     let given = t.dst.metric(Metric::AdvMss);
     let mss = if given != 0 {
         given
@@ -129,8 +125,7 @@ fn advmss(t: &Tcb, link: Option<u32>) -> u32 {
         let mtu = pmtu::mtu_by(t, link).unwrap_or(1500);
         match t.is_ipv6 {
             true => default_advmss6(t.net_ns_id, mtu),
-            // `ipv4_default_advmss`.
-            false => mtu.saturating_sub(headers(t)).max(LEAST).min(MOST),
+            false => crate::ip_pmtu::default_advmss(t.net_ns_id, mtu, headers(t)),
         }
     };
     mss.clamp(u32::from(TCP_MIN_MSS), u32::from(u16::MAX))
