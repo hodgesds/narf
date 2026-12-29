@@ -1,14 +1,14 @@
-name: demo-smoke
-# TEMPORARY: the demo with an earlier kernel, before the long build is through.
+name: demo-tick
+# TEMPORARY: what a timer tick costs, in instructions.
 on:
   push:
     branches: [claude/project-thread-b1tekw]
-    paths: [".github/workflows/probe2.yml"]
+    paths: ["demo-probe/**"]
 permissions:
   contents: read
   actions: read
 jobs:
-  smoke:
+  tick:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -18,12 +18,12 @@ jobs:
       - run: |
           gh run download 52401828059 --name demo-kernel --dir k &
           gh run download 52401828059 --name demo-parts --dir p &
-          (sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends cpio busybox-static >/dev/null 2>&1) &
+          (sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends cpio qemu-system-x86 busybox-static >/dev/null 2>&1) &
           wait
-          pip install -q playwright; python3 -m playwright install --with-deps chromium >/dev/null
           b=p/demo-busybox/busybox; chmod +x $b
-          for s in 1 2; do
-            python3 packaging/qemu-wasm/build.py --kernel k/narf-frame --busybox $b --qemu p/demo-qemu --output site$s; b=/bin/busybox
-            timeout 300 python3 packaging/qemu-wasm/smoke.py --timeout 120 site$s 2>&1 | grep -v "GET /\|console:" || true
-          done
-          zcat site1/kernel.gz | strings -a | grep -c "$HOME" || true
+          python3 packaging/qemu-wasm/build.py --kernel k/narf-frame --busybox $b --qemu p/demo-qemu --output site
+          objcopy --strip-all k/narf-frame k/s
+          nm k/narf-frame | wc -l
+          a="console=ttyS0 init=/bin/busybox -- sh /init.sh"
+          timeout 400 python3 -u demo-probe/tick.py k/s site/initramfs.cpio "$a" 1,5,6 || true
+          timeout 400 python3 -u demo-probe/tick.py k/s site/initramfs.cpio "nokaslr $a" 4 k/narf-frame || true
