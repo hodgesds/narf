@@ -68,13 +68,13 @@ fn smoke_abi_pidns_proc_shows_the_namespace_of_the_mount() -> TestResult {
     const INNER_TASK: u64 = 0xD941;
     const INNER_PID: u64 = 0xD841;
     /// What readlink(2) gives of `self`.
-    fn own(root: &Arc<dyn DirOps>) -> Result<String, FsError> {
+    fn own(root: &TcbArc<dyn DirOps>) -> Result<String, FsError> {
         let link = root.lookup("self").ok_or(FsError::Unsupported)?;
         let mut text = [0u8; 24];
         let len = narf_filesystem::wait_sync(link.read(0, &mut text))?;
         Ok(String::from_utf8_lossy(&text[..len]).into_owned())
     }
-    fn lists(root: &Arc<dyn DirOps>, pid: u64) -> bool {
+    fn lists(root: &TcbArc<dyn DirOps>, pid: u64) -> bool {
         let name = pid.to_string();
         root.iter().any(|entry| entry.name == name.as_str())
     }

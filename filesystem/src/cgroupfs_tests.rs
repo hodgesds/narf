@@ -5427,7 +5427,7 @@ fn smoke_memcg_counts_swap_cache() -> TestResult {
         }
     }
 
-    fn run(cg: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+    fn run(cg: &TcbArc<dyn DirOps>) -> Result<(), &'static str> {
         let shows = |keys: [&str; 2]| {
             let stat = read_attr(cg, "memory.stat").unwrap_or_default();
             keys.map(|key| stat_value(&stat, key).map(|bytes| bytes / 4096))
@@ -6164,7 +6164,7 @@ fn smoke_memcg_page_cache_at_the_limit() -> TestResult {
     }
 
     crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::memory::MemoryController));
-    let cache = TcbTcbArc::new(PageCache::new());
+    let cache = TcbArc::new(PageCache::new());
     register_for_reclaim(&cache);
     with_root_controller("memory", "t_memcg_pagecache", |cg| {
         let pid: u64 = 4_200_000_124;

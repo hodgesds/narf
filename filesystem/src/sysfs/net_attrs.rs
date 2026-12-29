@@ -7,10 +7,9 @@
 //! one, and what that does, the network stack says ([`install_store`]).
 
 use alloc::format;
-use narf_lib::tcb_arena::TcbArc;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 

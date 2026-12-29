@@ -90,6 +90,10 @@ pub mod region_backing;
 pub mod rmap;
 pub mod ro_after_init;
 mod sealed;
+pub mod shmem;
+pub mod shmem_object;
+#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+mod shmem_tests;
 pub mod stack_highwater;
 // The slab writes intrusive free-list links + per-block canaries INTO freed
 // blocks; under KASAN those blocks are poisoned, so the slab's own accesses
@@ -128,6 +132,7 @@ mod hugetlb_tests;
 mod icache_tests;
 mod ksm_tests;
 mod leaf_owner_tests;
+mod madvise_tests;
 mod map_count_tests;
 mod may_prot_tests;
 mod memtype_tests;

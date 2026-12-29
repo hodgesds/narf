@@ -2606,11 +2606,11 @@ optional `swappiness=` (0 to 200, or `max` for anonymous memory alone), and is
 count in `memory.stat` of the cgroup they were charged to and of its ancestors, by
 who reclaimed: `pgscan_*` and `pgsteal_*` with `kswapd`, `direct` for a task that
 needed memory or lowered a limit, and `proactive` for `memory.reclaim`. Shared memory
-is `unevictable` there, as it has no swap, and so are locked pages.
+that never goes to swap is `unevictable` there, and so are locked pages.
 
-Reclaim swaps out private anonymous pages and drops clean, unmapped page cache,
-by the cgroup recorded on each page. Pages shared after a fork, tmpfs pages, and
-mapped or dirty file pages stay; dirty ones are written back meanwhile. LINUX-GAP:
+Reclaim swaps out anonymous pages and those of shared memory, and drops clean, unmapped
+page cache, by the cgroup recorded on each page. Mapped or dirty file pages stay; dirty
+ones are written back meanwhile. LINUX-GAP:
 there is no LRU list per cgroup, no throttling beyond that one cycle, and none for
 file I/O by system calls. A refused BPF charge has global reclaim run instead.
 
@@ -2671,8 +2671,9 @@ memory among them), dirty, written and mapped ones, anonymous memory, shared
 memory, reclaimable and unreclaimable slab, kernel stacks (`nr_kernel_stack` in
 KiB), page tables, those of guests and of the IOMMU, and hugetlb pages.
 `nr_mlock` is counted when a file asks for it, at most once a second: each page that
-some mapping has locked, once. Those of them that are no shared memory, and all shared
-memory (every tmpfs is `noswap`), are `nr_unevictable`; the rest of the anonymous
+some mapping has locked, once. They are `nr_unevictable`, and so is shared memory that never
+goes to swap (`noswap`, ramfs, `SHM_LOCK`, `memfd_secret`, buffers of drivers); the rest of
+the anonymous and shared
 memory and of the page cache is active or inactive: active is what was used again after
 its first use, by a hit in the page cache (hits in a row on one folio are one) or by the
 accessed bit of an anonymous page in two passes of reclaim one after the other, until
@@ -2715,7 +2716,7 @@ a fault then finds in the swap cache; `nr_swapcached`, all that are in it, which
 `nr_file_pages` counts too and `Cached` does not; `ksm_swpin_copy`, `cow_ksm` and
 `pgreuse`; `pglazyfree` and `pglazyfreed`; `compact_migrate_scanned`,
 `compact_free_scanned` and `compact_isolated`; `unevictable_pgs_*` for pages of locked
-mappings, and for those of shared memory, which has no swap and so is never evictable;
+mappings, and for those of shared memory that never goes to swap;
 `kswapd_low_wmark_hit_quickly` and `kswapd_high_wmark_hit_quickly`, sleeps of kswapd that
 were none; `direct_map_level2_splits` and `direct_map_level3_splits`, pages of the direct
 map on x86_64 that got tables in their place (none is put together again); and by node
@@ -3413,8 +3414,16 @@ managed RAM pages; a zero limit means unlimited. Files are sparse page-indexed
 objects: truncate growth creates holes, allocated pages drive `stat.blocks`
 and `statfs`, and the mount enforces block/inode limits with
 `FsError::NoSpace`. `reconfigure` permits supported live limit changes but
-rejects a limit below current use. Since NARF has no swap-backed shmem path,
-all mounts have `noswap` behaviour even when the option is omitted.
+rejects a limit below current use. The pages of a file go to swap when memory is short,
+unless the mount has `noswap`. That needs `CAP_SYS_ADMIN` in the initial user namespace
+(`EINVAL`), and a remount can repeat it but not add it. A read, a write, a fault, a splice,
+a truncate or a hole that takes a part of a page, and a `fallocate` bring a page back,
+the truncate before the new end shows;
+while a page is in swap it has its block, is data for `SEEK_DATA`, and counts as evicted for
+`cachestat`. A page that `fallocate` made and nobody wrote to is a hole for `SEEK_HOLE`; a
+`fallocate` under way keeps its pages in memory, and gives up with `ENOMEM` if reclaim asks
+for more of them than it has made. `smaps` shows what of the mapped file is in swap as
+`Swap`, not in `SwapPss`.
 
 `RamFs` shares the in-memory inode and sparse-data semantics but is always
 unlimited, unswappable, and non-resizable. It accepts `mode=` and, matching

@@ -5,10 +5,10 @@
 //! Whose the entries of sysfs are.
 
 use alloc::string::{String, ToString};
-use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_scheduler::block_on_spin;

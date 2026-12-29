@@ -13280,7 +13280,7 @@ pub fn proc_task_info(
                     let (numa_policy, numa_nodemask) = if detail.is_some() {
                         // `show_numa_map`: the mapping's policy in the process
                         // shown, else that task's.
-                        let policy = vma_policy_in(as_arc.identity(), base)
+                        let policy = told_vma_policy(as_arc.identity(), base)
                             .unwrap_or_else(|| task_policy(tid));
                         (
                             policy.mode,
@@ -13348,6 +13348,19 @@ pub fn proc_task_info(
                         numa_node_pages: detail
                             .map_or([0; narf_memory::frame::MAX_NUMA_NODES], |d| d.node_pages),
                         resident_pages: detail.map_or(0, |d| d.resident_pages),
+                        shmem_swapped: match owner {
+                            _ if detail.is_none() => 0,
+                            Some(o) => crate::mapped_file::shmem_swap_usage(
+                                as_arc,
+                                &r,
+                                &*o.ops,
+                                o.file_offset.saturating_add(base - o.base),
+                            ),
+                            None if r.perms.contains(RegionPerms::SYSV_SHM) => {
+                                shm_usage(as_arc.identity(), base, r.len >> 12).1
+                            }
+                            None => 0,
+                        },
                         kernel_page_kb: r.kernel_page_kb,
                     });
                 };

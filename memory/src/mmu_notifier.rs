@@ -21,7 +21,7 @@
 //! | Operation | Event |
 //! | --- | --- |
 //! | `munmap`, `MAP_FIXED` replacement, brk shrink (`punch_fixed*`), `unmap_region`, `unmap_huge_region` | `Unmap` |
-//! | `mremap` move / `MREMAP_DONTUNMAP`: the source range (`relocate_*`, `dontunmap_*`) | `Unmap` |
+//! | `mremap` move / `MREMAP_DONTUNMAP`: the source range (`relocate_*`, `dontunmap_*`, `alias_shared_*`) | `Unmap` |
 //! | OOM reaper (`reap_anonymous_owned`) | `Unmap` |
 //! | `unmap_mapping_range` truncate zap, `MADV_DONTNEED`, `MADV_GUARD_INSTALL` | `Clear` |
 //! | COW break (`cow_split_mode`, reached by write faults and pins) | `Clear` |

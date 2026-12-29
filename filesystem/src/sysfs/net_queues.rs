@@ -10,9 +10,8 @@
 //! They have no `uevent` file, so no program can ask for one.
 
 use alloc::string::{String, ToString};
-use narf_lib::tcb_arena::TcbArc;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use super::Kobject;
 use crate::uevent::{self, UeventAction};

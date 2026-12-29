@@ -182,7 +182,7 @@ pub(super) fn smaps_of<'a>(mm: &AddressSpace, vmas: &'a [ProcVma]) -> Vec<Smap<'
                 .checked_sub(1)
                 .map(|index| &regions[index])
                 .filter(|region| vma.end <= region.base.as_u64().saturating_add(region.len));
-            let stats = region.map_or_else(MemSizeStats::default, |region| {
+            let mut stats = region.map_or_else(MemSizeStats::default, |region| {
                 mm.mem_size_stats(&narf_memory::RegionMetadata {
                     base: VirtAddr::new(vma.start),
                     len: vma.end - vma.start,
@@ -190,6 +190,8 @@ pub(super) fn smaps_of<'a>(mm: &AddressSpace, vmas: &'a [ProcVma]) -> Vec<Smap<'
                     kernel_page_kb: region.kernel_page_kb,
                 })
             });
+            // `smap_gather_stats` leaves them out of `SwapPss`.
+            stats.swap += vma.shmem_swapped * PAGE;
             Smap {
                 vma,
                 perms: region.map_or(RegionPerms(0), |region| region.perms),

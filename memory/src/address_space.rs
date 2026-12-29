@@ -54,6 +54,9 @@ mod region_index;
 mod remote_access;
 #[path = "shared_relocation.rs"]
 mod shared_relocation;
+#[cfg(target_arch = "x86_64")]
+#[path = "shmem_unmap.rs"]
+mod shmem_unmap;
 #[path = "stack_growth.rs"]
 mod stack_growth;
 #[cfg(target_arch = "x86_64")]
@@ -360,6 +363,22 @@ fn past_shared_object(perms: RegionPerms) -> bool {
     perms.contains(RegionPerms::SHARED) && !perms.contains(RegionPerms::FILE_DEMAND)
 }
 
+/// Whether a region of these `perms` maps a file that hands out its pages one by one, in
+/// ordinary memory. The file has a reference of its own to each page and knows since the
+/// first store that it is dirty, so the region need not have one: the next fault finds the
+/// same page there.
+fn shared_on_demand(perms: RegionPerms) -> bool {
+    RegionAcct::shared_resident_accountable(perms)
+        && perms
+            .contains(RegionPerms::SHARED | RegionPerms::EXTERNAL_REFS | RegionPerms::FILE_DEMAND)
+}
+
+/// [`shared_on_demand`] for shared memory: a file of a tmpfs, a memfd, a System V segment
+/// or a shared anonymous mapping.
+fn shmem_on_demand(perms: RegionPerms) -> bool {
+    RegionAcct::is_shmem(perms) && shared_on_demand(perms)
+}
+
 /// The most pages one batch of [`AddressSpace::demand_alloc_range`] claims: a page
 /// table's worth. The claims are made with interrupts off.
 const DEMAND_BATCH_PAGES: u64 = 512;
@@ -375,15 +394,21 @@ fn dontneed_windows(lo: u64, hi: u64) -> impl Iterator<Item = (u64, u64)> {
     let mut from = lo;
     core::iter::from_fn(move || {
         let start = from;
-        from = (start | (DONTNEED_WINDOW - 1)).saturating_add(1).min(hi);
+        from = dontneed_window_end(start, hi);
         (start < hi).then_some((start, from))
     })
+}
+
+/// Where the part of [`dontneed_windows`] that begins at `from` ends.
+fn dontneed_window_end(from: u64, hi: u64) -> u64 {
+    (from | (DONTNEED_WINDOW - 1)).saturating_add(1).min(hi)
 }
 
 /// `slots` (backing for the pages from `base`) with every guard-marked page
 /// zeroed. Leaf installers treat a zero slot as lazy and leave it unmapped,
 /// so a guarded SHARED page — which keeps its borrowed frame until
-/// MADV_GUARD_REMOVE — is never mapped again by materialize or mprotect.
+/// MADV_GUARD_REMOVE, unless its file has it ([`shared_on_demand`]) — is never
+/// mapped again by materialize or mprotect.
 /// In a SHARED region (`shared`) a frame of a live device revocation is
 /// zeroed too: it is mapped again only by a fault after the revocation ends.
 fn guard_masked<'a>(
@@ -830,6 +855,12 @@ impl RegionPerms {
     /// other internal flags.
     pub const HAD_PAGES: RegionPerms = RegionPerms(1 << 34);
 
+    /// A private mapping of `/dev/zero`: anonymous memory in every respect
+    /// (`vma_set_anonymous`), which has a file all the same (`vma->vm_file`) for the few
+    /// that ask for one. Bit 35 is preserved by VMA splits, mprotect, mremap, and fork like
+    /// the other internal flags.
+    pub const ZERO_FILE: RegionPerms = RegionPerms(1 << 35);
+
     pub const PROT_MASK: RegionPerms = RegionPerms(0b111);
 
     /// `accountable_mapping`: whether a new mapping with these flags counts in
@@ -856,6 +887,13 @@ impl RegionPerms {
     #[inline]
     pub const fn prot_only(self) -> RegionPerms {
         RegionPerms(self.0 & Self::PROT_MASK.0)
+    }
+
+    /// `vma_is_anonymous`: no mapping of a file, of shared memory or of the kernel's own
+    /// pages. (A hugetlb mapping is never anonymous in this sense.)
+    #[inline]
+    pub const fn is_anonymous(self) -> bool {
+        self.0 & (Self::SHARED.0 | Self::FILE_DEMAND.0 | Self::LOCK_EXEMPT.0) == 0
     }
 
     /// `vma_pkey`.
@@ -2416,44 +2454,6 @@ impl RegionTable {
             .for_each_range_mut(start, hi, |entry| visit(&mut entry.region));
     }
 
-    fn covers_range(&self, lo: u64, hi: u64) -> bool {
-        self.covered_prefix_end(lo, hi) >= hi
-    }
-
-    /// End of the contiguous mapped prefix beginning exactly at `lo`.
-    /// Linux mlock-family operations modify earlier VMAs before reporting a
-    /// later hole, so callers need the prefix boundary rather than only a
-    /// whole-range boolean.
-    fn covered_prefix_end(&self, lo: u64, hi: u64) -> u64 {
-        let mut cursor = lo;
-        if let Some(region) = self
-            .by_base
-            .predecessor_or_equal(lo)
-            .map(|(_, entry)| &entry.region)
-        {
-            let begin = region.base.as_u64();
-            let end = begin.saturating_add(region.len);
-            if begin <= cursor && end > cursor {
-                cursor = end;
-                if cursor >= hi {
-                    return hi;
-                }
-            }
-        }
-        for (_, entry) in self.by_base.range(cursor, hi) {
-            let region = &entry.region;
-            let begin = region.base.as_u64();
-            if begin > cursor {
-                return cursor;
-            }
-            cursor = cursor.max(begin.saturating_add(region.len));
-            if cursor >= hi {
-                return hi;
-            }
-        }
-        cursor
-    }
-
     fn snapshot(&self) -> Vec<Region> {
         self.iter().cloned().collect()
     }
@@ -3178,6 +3178,50 @@ pub fn __user_huge_leaf_flags_for_test(
     user_huge_leaf_flags(perms, writable, phys)
 }
 
+/// Zero all of `page` (`folio_zero_user`). `runs`: a program has it mapped so that it can
+/// run it, and must not run what was there before. If interrupts are off, the CPUs that wait
+/// for this one are answered in between.
+///
+/// # Safety
+/// The page must not go back to the pool before this returns.
+unsafe fn zero_huge_page(page: crate::hugepage::HugeFrame, runs: bool) {
+    const PART: u64 = crate::hugepage::HUGEPAGE_2M_BYTES;
+    for at in (0..page.size_bytes()).step_by(PART as usize) {
+        let part = PhysAddr::new(page.phys() + at).kernel_mut_ptr::<u8>();
+        // SAFETY: the kernel's direct map has the page, and by the caller's contract it
+        // stays what it is.
+        unsafe { core::ptr::write_bytes(part, 0, PART as usize) };
+        if runs {
+            // SAFETY: as above.
+            unsafe { crate::icache::flush_written(part, PART as usize, true) };
+        } else {
+            crate::icache::flush_dcache_range(PhysAddr::new(page.phys() + at), PART);
+        }
+        narf_lib::sync::service_masked_work();
+    }
+}
+
+/// An empty page from the pool, of `node` if that has one, charged to the calling task's
+/// hugetlb cgroup. Called without a lock.
+fn empty_huge_page(
+    size: crate::hugepage::HugeSize,
+    node: usize,
+) -> Option<crate::hugepage::HugeFrame> {
+    let page = crate::hugepage::alloc_hugepage_on(size, node)
+        .or_else(|_| match size {
+            crate::hugepage::HugeSize::M2 => crate::hugepage::alloc_hugepage_2m(),
+            crate::hugepage::HugeSize::G1 => crate::hugepage::alloc_hugepage_1g(),
+        })
+        .ok()?;
+    if !crate::hugepage::charge_hugetlb_cgroup(&[page]) {
+        crate::hugepage::free_hugepage(page);
+        return None;
+    }
+    // SAFETY: the page is this call's alone.
+    unsafe { zero_huge_page(page, false) };
+    Some(page)
+}
+
 fn release_failed_huge_region(
     region: HugeRegion,
     error: AddressSpaceError,
@@ -3289,7 +3333,8 @@ pub struct MremapLimits {
 ///
 /// Both modes preserve the source backing. `Duplicate` clones resident
 /// translations; `DontUnmap` moves them to the destination so the retained
-/// source VMA faults its shared backing back in. The other distinction is
+/// source VMA faults its shared backing back in, and pages of shared memory
+/// go there with them. The other distinction is
 /// resource accounting and the source VMA's lock state:
 /// `Duplicate` is the historical `old_len == 0` shared-map duplication and
 /// therefore admits locked growth before a fixed target is retired;
@@ -8170,6 +8215,8 @@ impl AddressSpace {
     /// `Duplicate` clones each resident source leaf/rmap owner; `DontUnmap`
     /// moves each resident leaf/rmap owner to the destination and leaves the
     /// source translation absent until its normal shared-backing refault.
+    /// No region has a page of shared memory without an rmap owner: `Duplicate`
+    /// leaves out what has no leaf, and `DontUnmap` empties the source.
     ///
     /// The interval may begin inside a Region but must remain wholly within
     /// that one Region. File/SysV ownership above the memory crate must be
@@ -8266,7 +8313,7 @@ impl AddressSpace {
             .phys
             .try_window(first, pages)
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
-        let alias = Region {
+        let mut alias = Region {
             base: destination,
             len,
             perms: source_perms,
@@ -8313,6 +8360,15 @@ impl AddressSpace {
                 reserve_rmap_alias_slots(&reserved_phys)
                     .map_err(|_| AddressSpaceError::AllocationFailed)?;
             }
+        }
+
+        let shmem = shmem_on_demand(source_perms);
+        if shmem && mode == SharedMremapMode::Duplicate {
+            alias.phys.for_each_chunk_mut(0, pages, |at, slots| {
+                for (index, slot) in (at..).zip(slots) {
+                    *slot = leaf_phys.get(index).copied().unwrap_or(PhysAddr::new(0));
+                }
+            });
         }
 
         let leaf_view = Region {
@@ -8362,6 +8418,14 @@ impl AddressSpace {
                 return Err(AddressSpaceError::AllocationFailed);
             }
 
+            if mode == SharedMremapMode::DontUnmap {
+                // `move_page_tables`: before a leaf of the source goes.
+                self.notify_invalidate(
+                    source_lo,
+                    source_hi,
+                    crate::mmu_notifier::MmuNotifierEvent::Unmap,
+                );
+            }
             if tracks_resident_leaves {
                 match mode {
                     SharedMremapMode::Duplicate => {
@@ -8421,11 +8485,35 @@ impl AddressSpace {
         // No fallible work follows this retain. It is therefore impossible to
         // expose an extra external hold without the corresponding VMA, or a VMA
         // without its hold. Region teardown performs the exact inverse once.
-        retain_shared_frames(
-            regions
-                .get(destination_lo)
-                .expect("committed shared alias lost its VMA"),
-        );
+        if shmem && mode == SharedMremapMode::DontUnmap {
+            // The holds of the source are the destination's from here on.
+            let mut moved = 0u64;
+            let source_region = regions
+                .containing_backing_mut(source_lo)
+                .expect("shared mremap source disappeared under region lock");
+            let backing = &mut source_region.phys;
+            backing.for_each_chunk_mut(first, requested_end, |at, slots| {
+                for (index, slot) in (at - first..).zip(slots) {
+                    if slot.raw() == 0 {
+                        continue;
+                    }
+                    let offset = index as u64 * 4096;
+                    let old_va = VirtAddr::new(source_lo + offset);
+                    let new_va = VirtAddr::new(destination_lo + offset);
+                    // Behind PROT_NONE it has not gone with a leaf.
+                    let _ = crate::rmap::move_owner(*slot, self.root, old_va, new_va);
+                    *slot = PhysAddr::new(0);
+                    moved += 1;
+                }
+            });
+            regions.acct.sub_resident(source_perms, moved);
+        } else {
+            retain_shared_frames(
+                regions
+                    .get(destination_lo)
+                    .expect("committed shared alias lost its VMA"),
+            );
+        }
         if mode == SharedMremapMode::DontUnmap {
             let source_region = regions
                 .get_mut(source_region_base)
@@ -9554,12 +9642,11 @@ impl AddressSpace {
     /// zap's reason to exist — are regular regions). Callers mirror the
     /// outcome in their own owner tables.
     ///
-    /// LOCKED regions are NOT exempt. `madvise_dontneed` spares them
-    /// because it is a hint; truncate is destructive in the munmap family
-    /// (whose punch also ignores LOCKED), and a locked file mapping must
-    /// still stop serving past-EOF frames. The LOCKED bit survives on the
-    /// retained region, so pages re-faulted after re-extension re-enter
-    /// under the lock policy.
+    /// LOCKED regions are NOT exempt. `madvise_dontneed` refuses them;
+    /// truncate is destructive in the munmap family (whose punch also
+    /// ignores LOCKED), and a locked file mapping must still stop serving
+    /// past-EOF frames. The LOCKED bit survives on the retained region, so
+    /// pages re-faulted after re-extension re-enter under the lock policy.
     fn zap_mapping_range_locked_with_shared(
         &self,
         base: VirtAddr,
@@ -9680,6 +9767,7 @@ impl AddressSpace {
         self.notify_invalidate(lo, hi, crate::mmu_notifier::MmuNotifierEvent::Clear);
         let mut retired = 0u64;
         let mut shared_retired = 0u64;
+        let mut shmem_retired = 0u64;
         regions.for_each_overlapping_mut(lo, hi, |region| {
             let rb = region.base.as_u64();
             let re = rb.saturating_add(region.len);
@@ -9702,6 +9790,7 @@ impl AddressSpace {
             }
             let shared_region = region.perms.contains(RegionPerms::SHARED);
             let shared_rss = RegionAcct::shared_resident_accountable(region.perms);
+            let shmem_rss = shared_rss && RegionAcct::is_shmem(region.perms);
             region
                 .phys
                 .for_each_chunk_mut(p_first, p_last, |chunk_first, slots| {
@@ -9724,6 +9813,7 @@ impl AddressSpace {
                         *slot = PhysAddr::new(0);
                         retired += 1;
                         shared_retired += u64::from(shared_rss);
+                        shmem_retired += u64::from(shmem_rss);
                     }
                 });
         });
@@ -9758,6 +9848,10 @@ impl AddressSpace {
             .acct
             .shared_resident_pages
             .saturating_sub(shared_retired);
+        regions.acct.shmem_resident_pages = regions
+            .acct
+            .shmem_resident_pages
+            .saturating_sub(shmem_retired);
         if retired > 0 {
             // ONE cross-CPU invalidation covering the window, BEFORE any
             // frame is released for reuse and before the region lock goes —
@@ -11138,7 +11232,7 @@ impl AddressSpace {
                 return Err(AddressSpaceError::Unmapped);
             }
             // `handle_pte_marker` -> VM_FAULT_SIGSEGV. Checked before the
-            // backed-page repair: a guarded SHARED page keeps its frame (the
+            // backed-page repair: a guarded SHARED page may keep its frame (the
             // data outlives the guard, as page-cache data does on Linux) but
             // must not be mapped again until MADV_GUARD_REMOVE.
             if regions.guard_pages.contains(v) {
@@ -12015,7 +12109,39 @@ impl AddressSpace {
         fault_task: u64,
     ) -> Result<(), AddressSpaceError> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.demand_page_in(vaddr, false, write, fault_task) }
+        let served = unsafe { self.demand_page_in(vaddr, false, write, fault_task) };
+        self.or_huge_page(served, vaddr, write)
+    }
+
+    /// The answer to a fault at `vaddr`, `served` but for a huge page that the program may
+    /// read, or with `write` write to. A hugetlb mapping has all of its pages, so the access
+    /// met one whose leaf was being changed or replaced. That is over once the lock is free,
+    /// and the access is made again.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn or_huge_page(
+        &self,
+        served: Result<(), AddressSpaceError>,
+        vaddr: VirtAddr,
+        write: bool,
+    ) -> Result<(), AddressSpaceError> {
+        if served != Err(AddressSpaceError::Unmapped) {
+            return served;
+        }
+        let needed = if write {
+            RegionPerms::WRITE
+        } else {
+            RegionPerms::READ
+        };
+        let huge = self.huge_regions.lock();
+        let there = huge.iter().any(|region| {
+            region.perms.contains(needed)
+                && vaddr.as_u64().wrapping_sub(region.base.as_u64()) < region.len
+        });
+        if there {
+            Ok(())
+        } else {
+            served
+        }
     }
 
     /// Count a fault that was resolved. `task` is 0 if the kernel fills the
@@ -12719,7 +12845,8 @@ impl AddressSpace {
         fault_task: u64,
     ) -> Result<(), AddressSpaceError> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.demand_page_in(vaddr, false, write, fault_task) }
+        let served = unsafe { self.demand_page_in(vaddr, false, write, fault_task) };
+        self.or_huge_page(served, vaddr, write)
     }
 
     /// aarch64 twin of the x86_64 `demand_page_in`; see its documentation.
@@ -12934,15 +13061,6 @@ impl AddressSpace {
         _fault_task: u64,
     ) -> Result<(), AddressSpaceError> {
         Err(AddressSpaceError::NotImplemented)
-    }
-
-    /// Return whether base-page regions cover every byte in `[lo, hi)`.
-    ///
-    /// The region table is ordered by base, so coverage starts at the one
-    /// predecessor that can contain `lo` and walks only the requested span.
-    /// This helper is used by VM operations that require atomic full coverage.
-    fn regions_cover_range(regions: &RegionTable, lo: u64, hi: u64) -> bool {
-        regions.covers_range(lo, hi)
     }
 
     /// Is every byte of `[base, base + len)` backed by a mapping — ordinary
@@ -14195,60 +14313,200 @@ impl AddressSpace {
     ///    so the next user-mode access takes the demand-paging path
     ///    in `demand_alloc_page` and gets a freshly-zeroed frame.
     ///
-    /// Behavioural difference from Linux:
-    /// - MADV_DONTNEED only: eager release + lazy zero-on-fault,
-    ///   the "next access reads zero" contract. MADV_FREE takes the
-    ///   lazy path instead — see [`Self::madvise_free`].
-    /// - LOCKED regions silently keep their pages backed (madvise
-    ///   is a hint; an mlock'd page must stay resident). The region
-    ///   is treated as "touched" for the return value but no frames
-    ///   are released.
+    /// A shared mapping of a file lets go of its pages too (`zap_vma_range_batched`), and
+    /// the next access finds them in the file ([`shared_on_demand`]). Other SHARED mappings,
+    /// and those of the kernel's own pages (`LOCK_EXEMPT`), keep what they have, since
+    /// nothing would bring it back. What a private hugetlb mapping has in the range reads
+    /// as zero afterwards; a part of a huge page at the end stays as it is.
     ///
-    /// Returns:
-    /// - `Ok(())` on a successful pass or zero-length no-op.
-    /// - `Err(Unmapped)` if any page in a non-empty request is unmapped.
+    /// The mappings of the range are gone through in order ([`Self::discard_walk`]):
+    /// - `Err(OutOfRange)` at the first one that is locked, or that `base` lies in inside a
+    ///   huge page. The ones before it have given their pages back.
+    /// - `Err(Unmapped)` if there is a hole. What is mapped has given its pages back.
+    /// - `Err(AllocationFailed)` if a huge page that others hold could not be replaced
+    ///   ([`Self::clear_huge_pages`]). The rest is done.
     /// - `Err(AlignmentMismatch)` for misaligned `base`; length rounds up.
+    ///
+    /// MADV_FREE takes the lazy path instead, see [`Self::madvise_free`].
     pub fn madvise_dontneed(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError> {
-        if base.as_u64() & 0xFFF != 0 {
-            return Err(AddressSpaceError::AlignmentMismatch);
-        }
-        if len == 0 {
-            return Ok(());
-        }
-        let lo = base.as_u64();
-        let rounded_len = len
-            .checked_add(0xFFF)
-            .map(|value| value & !0xFFF)
-            .ok_or(AddressSpaceError::OutOfRange)?;
-        let hi = lo
-            .checked_add(rounded_len)
-            .filter(|end| *end <= Self::USER_HALF_END)
-            .ok_or(AddressSpaceError::OutOfRange)?;
-
-        let _quiesced = self.quiesce_swap();
-        let _vma_guard = self.vma_transaction.lock();
-        // Reject holes before clearing any backing. madvise is a hint, but
-        // Linux still reports ENOMEM when part of the requested range is not
-        // mapped; partial release before that error would be observable.
-        {
-            let regions = self.regions.lock();
-            if !Self::regions_cover_range(&regions, lo, hi) {
-                return Err(AddressSpaceError::Unmapped);
-            }
-        }
-        // A part at a time, so that neither the time with the regions locked nor
-        // the list of released frames grows with the length (Linux zaps in
-        // batches). The VMA transaction keeps interrupts off in between: answer
-        // the CPUs that wait for this one to acknowledge a shootdown.
-        for (from, to) in dontneed_windows(lo, hi) {
-            self.dontneed_window(from, to)?;
-            narf_lib::sync::service_masked_work();
-        }
-        Ok(())
+        let (lo, hi) = Self::advised_range(base, len)?;
+        self.discard(lo, hi, false, |perms| perms.contains(RegionPerms::LOCKED))
     }
 
-    /// [`Self::madvise_dontneed`] for `[lo, hi)`, which is mapped. The caller
-    /// holds the VMA transaction and keeps swap transitions out.
+    /// [`Self::madvise_dontneed`] for locked mappings as well (`MADV_DONTNEED_LOCKED`). They
+    /// stay locked, and a page that comes back is locked again.
+    pub fn madvise_dontneed_locked(
+        &self,
+        base: VirtAddr,
+        len: u64,
+    ) -> Result<(), AddressSpaceError> {
+        let (lo, hi) = Self::advised_range(base, len)?;
+        self.discard(lo, hi, false, |_| false)
+    }
+
+    /// What `madvise` returns for `MADV_COLD` and `MADV_PAGEOUT`, hints that change nothing
+    /// here: they are not for locked and hugetlb mappings (`can_madv_lru_vma`).
+    pub fn madvise_cold(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError> {
+        let (lo, hi) = Self::advised_range(base, len)?;
+        let huge = self.huge_regions.lock();
+        let regions = self.regions.lock();
+        let locked = |perms: RegionPerms| perms.contains(RegionPerms::LOCKED);
+        Self::discard_walk(&huge, &regions, lo, hi, true, locked).1
+    }
+
+    /// `mm/madvise.c::madvise_walk_vmas` for the advice that gives pages back: how far into
+    /// `[lo, hi)` it gets, and its result. The first mapping that the advice is not for ends
+    /// the walk with EINVAL (`OutOfRange`): one of base pages that `refuses` picks, or a
+    /// hugetlb one (`madvise_dontneed_free_valid_vma`) if `no_huge`, or if the walk would
+    /// begin inside one of its pages. A hole is ENOMEM (`Unmapped`) after all the rest.
+    fn discard_walk(
+        huge: &[HugeRegion],
+        regions: &RegionTable,
+        lo: u64,
+        hi: u64,
+        no_huge: bool,
+        refuses: impl Fn(RegionPerms) -> bool,
+    ) -> (u64, Result<(), AddressSpaceError>) {
+        if lo == hi {
+            return (lo, Ok(()));
+        }
+        let refused_huge = huge
+            .iter()
+            .filter(|r| r.base.as_u64() < hi && lo < r.base.as_u64().saturating_add(r.len))
+            .map(|r| (r.base.as_u64().max(lo), r.size.bytes()))
+            .filter(|(at, size)| no_huge || at & (size - 1) != 0)
+            .map(|(at, _)| at);
+        let refused = regions
+            .overlapping(lo, hi)
+            .find(|r| refuses(r.perms))
+            .map(|r| r.base.as_u64().max(lo));
+        match refused_huge.chain(refused).min() {
+            Some(stop) => (stop, Err(AddressSpaceError::OutOfRange)),
+            None if Self::mappings_covered_prefix_end(huge, regions, lo, hi) < hi => {
+                (hi, Err(AddressSpaceError::Unmapped))
+            }
+            None => (hi, Ok(())),
+        }
+    }
+
+    /// Give back the pages of `[lo, hi)`, as far as [`Self::discard_walk`] gets.
+    fn discard(
+        &self,
+        lo: u64,
+        hi: u64,
+        no_huge: bool,
+        refuses: impl Fn(RegionPerms) -> bool,
+    ) -> Result<(), AddressSpaceError> {
+        let quiesced = self.quiesce_swap();
+        let vma_guard = self.vma_transaction.lock();
+        let (stop, walked) = {
+            let huge = self.huge_regions.lock();
+            let regions = self.regions.lock();
+            Self::discard_walk(&huge, &regions, lo, hi, no_huge, refuses)
+        };
+        // A part at a time, so that neither the time with the regions locked nor
+        // the list of released frames grows with the length (Linux zaps in
+        // batches), and from one mapping to the next. The VMA transaction keeps
+        // interrupts off in between: answer the CPUs that wait for this one to
+        // acknowledge a shootdown.
+        let mut next = lo;
+        while next < stop {
+            let Some(from) = self.next_mapped(next, stop) else {
+                break;
+            };
+            next = dontneed_window_end(from, stop);
+            self.dontneed_window(from, next)?;
+            if self.root.as_u64() != 0 {
+                self.zap_shared_window(from, next, shared_on_demand)?;
+            }
+            narf_lib::sync::service_masked_work();
+        }
+        drop(vma_guard);
+        drop(quiesced);
+        self.clear_huge_pages(lo, stop).and(walked)
+    }
+
+    /// `__unmap_hugepage_range` for the huge pages that lie in `[at, hi)` as a whole: those
+    /// of private mappings read as zero from now on. Those of a shared mapping belong to its
+    /// file, which still has them.
+    ///
+    /// A private mapping has all of its pages from the start, so it has the empty ones at
+    /// once. A page that it alone has is cleared where it is. One that a device has pinned,
+    /// or that a fork has yet to copy, stays as it is for them, and the mapping gets another.
+    /// Pins and forks take their references under the lock that is held here from the look at
+    /// the references until the page is done. It is let go of after each page, and the VMA
+    /// transaction is not held, since this takes time.
+    ///
+    /// LINUX-GAP: the mapping keeps the pages, which Linux gives back to the pool, reserved
+    /// for it. If the pool has none for one that others have, that one stays where it is, and
+    /// this is `AllocationFailed`; on Linux the next access is SIGBUS.
+    fn clear_huge_pages(&self, mut at: u64, hi: u64) -> Result<(), AddressSpaceError> {
+        let mut result = Ok(());
+        // For the next page that others have too.
+        let mut spare: Option<crate::hugepage::HugeFrame> = None;
+        loop {
+            let mut huge = self.huge_regions.lock();
+            let next = huge
+                .iter()
+                .enumerate()
+                .filter(|(_, region)| !region.perms.contains(RegionPerms::SHARED))
+                .filter_map(|(place, region)| {
+                    let (base, size) = (region.base.as_u64(), region.size.bytes());
+                    let index = at.saturating_sub(base).div_ceil(size);
+                    region.frames.get(index as usize)?;
+                    let page = base + index * size;
+                    (page + size <= hi).then_some((page, place, index as usize))
+                })
+                .min();
+            let Some((page, place, index)) = next else {
+                break;
+            };
+            let region = &mut huge[place];
+            let (old, size, perms) = (region.frames[index], region.size, region.perms);
+            let end = page + size.bytes();
+            if crate::hugepage::hugepage_refs(old) == 1 {
+                // SAFETY: the mapping has the page, and the lock keeps it there. A program
+                // that stores to it at the same time loses the store or keeps it, as it would
+                // with a page that is unmapped.
+                unsafe { zero_huge_page(old, perms.contains(RegionPerms::EXEC)) };
+                at = end;
+                continue;
+            }
+            let Some(new) = spare.take_if(|spare| spare.size() == size) else {
+                drop(huge);
+                let unfit = core::mem::replace(&mut spare, empty_huge_page(size, old.node()));
+                unfit.into_iter().for_each(crate::hugepage::free_hugepage);
+                if spare.is_none() {
+                    result = Err(AddressSpaceError::AllocationFailed);
+                    at = end;
+                }
+                continue;
+            };
+            let va = VirtAddr::new(page);
+            self.notify_invalidate(page, end, crate::mmu_notifier::MmuNotifierEvent::Clear);
+            let _ = self.unmap_huge_leaf(va, size);
+            let gone = match self.map_huge_leaf(va, new.phys(), size, perms) {
+                Ok(()) => {
+                    region.frames[index] = new;
+                    old
+                }
+                Err(error) => {
+                    // The page tables that the old leaf was in are still there.
+                    let _ = self.map_huge_leaf(va, old.phys(), size, perms);
+                    result = Err(error);
+                    new
+                }
+            };
+            drop(huge);
+            crate::hugepage::free_hugepage(gone);
+            at = end;
+        }
+        spare.into_iter().for_each(crate::hugepage::free_hugepage);
+        result
+    }
+
+    /// [`Self::madvise_dontneed`] for the private pages of `[lo, hi)`, locked ones
+    /// included. The caller holds the VMA transaction and keeps swap transitions out.
     fn dontneed_window(&self, lo: u64, hi: u64) -> Result<(), AddressSpaceError> {
         let mut to_release: TcbChunks<crate::frame::PhysFrame> = TcbChunks::new();
         // Collect the frames to free outside the lock. We stamp
@@ -14266,20 +14524,7 @@ impl AddressSpace {
             if g.swap_in_transit(lo, hi) {
                 return Err(AddressSpaceError::NotImplemented);
             }
-            if !g.swap_pages.is_empty() {
-                // As below, a LOCKED region keeps its pages.
-                let mut cursor = lo;
-                while let Some(region) = g.containing(cursor) {
-                    let end = region.base.as_u64().saturating_add(region.len).min(hi);
-                    if !region.perms.contains(RegionPerms::LOCKED) {
-                        self.discard_swap_range(&mut g, cursor, end);
-                    }
-                    cursor = end;
-                    if cursor >= hi {
-                        break;
-                    }
-                }
-            }
+            self.discard_swap_range(&mut g, lo, hi);
             // Nothing below fails. Fire in this
             // region-lock hold, before any leaf or frame of the range retires.
             self.notify_invalidate(lo, hi, crate::mmu_notifier::MmuNotifierEvent::Clear);
@@ -14289,9 +14534,9 @@ impl AddressSpace {
                 if rb >= hi || re <= lo {
                     return;
                 }
-                // LOCKED region — hint is honoured as a no-op so
-                // mlock'd pages stay resident.
-                if r.perms.contains(RegionPerms::LOCKED) {
+                // The vDSO, or a ring that the kernel uses too: a fault would
+                // put an empty page in the place of theirs.
+                if r.perms.contains(RegionPerms::LOCK_EXEMPT) {
                     return;
                 }
                 // SHARED region (vDSO / vvar / SysV shmem) — its frames
@@ -14302,8 +14547,8 @@ impl AddressSpace {
                 // the cross-AS double-free behind the "marginal-buddy"
                 // corruption. Every sibling teardown path
                 // (`unmap_region`, `punch_fixed`) skips SHARED for
-                // exactly this reason; MADV_DONTNEED must too — treat it
-                // as a no-op over a borrowed mapping.
+                // exactly this reason; MADV_DONTNEED must too. What it does
+                // to the pages of files is up to `zap_shared_window`.
                 if r.perms.contains(RegionPerms::SHARED) {
                     return;
                 }
@@ -14316,9 +14561,9 @@ impl AddressSpace {
                 // Clear the whole page-aligned intersection under ONE root lock
                 // and a single upper-level walk, rather than re-locking the root
                 // and walking PML4→PT for every resident page. This is the
-                // intersection with one live private, unlocked, non-shared VMA;
-                // the region lock keeps its ownership stable while the helper
-                // clears the run. Missing leaves (unfaulted holes) are benign.
+                // intersection with one live private VMA; the region lock keeps
+                // its ownership stable while the helper clears the run. Missing
+                // leaves (unfaulted holes) are benign.
                 // LOCAL invalidation only — the extracted frames are parked
                 // in the deferred-flush quarantine below, whose broadcast
                 // runs before any parked backing can be reused.
@@ -14382,9 +14627,9 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// Page-align `[base, base + len)` for the guard calls, as
-    /// `madvise_dontneed` does. `AlignmentMismatch` / `OutOfRange` are EINVAL.
-    fn guard_range(base: VirtAddr, len: u64) -> Result<(u64, u64), AddressSpaceError> {
+    /// Page-align `[base, base + len)` for `madvise`. `AlignmentMismatch` /
+    /// `OutOfRange` are EINVAL. What lies above user memory is a hole.
+    fn advised_range(base: VirtAddr, len: u64) -> Result<(u64, u64), AddressSpaceError> {
         if base.as_u64() & 0xFFF != 0 {
             return Err(AddressSpaceError::AlignmentMismatch);
         }
@@ -14395,7 +14640,6 @@ impl AddressSpace {
             .ok_or(AddressSpaceError::OutOfRange)?;
         let hi = lo
             .checked_add(rounded)
-            .filter(|end| *end <= Self::USER_HALF_END)
             .ok_or(AddressSpaceError::OutOfRange)?;
         Ok((lo, hi))
     }
@@ -14477,7 +14721,8 @@ impl AddressSpace {
     /// `MADV_GUARD_REMOVE`, and its current contents are gone — private
     /// pages are released exactly as `MADV_DONTNEED` releases them; shared
     /// pages only lose their leaves (the frames belong to the page cache or a
-    /// shared object, whose data comes back once the guard is removed).
+    /// shared object, whose data comes back once the guard is removed). Pages that
+    /// their file hands out again are let go of, as for `MADV_DONTNEED`.
     ///
     /// Errors and partial progress follow [`Self::guard_walk`]. An address
     /// space has at most `vm.max_map_count` separate runs of guard pages; a call
@@ -14490,7 +14735,7 @@ impl AddressSpace {
     /// marker to the last page, as Linux holds the lock of the VMA: no `mremap` or
     /// `munmap` comes between a marker and its page.
     pub fn madvise_guard_install(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError> {
-        let (lo, hi) = Self::guard_range(base, len)?;
+        let (lo, hi) = Self::advised_range(base, len)?;
         if lo == hi {
             return Ok(());
         }
@@ -14523,7 +14768,12 @@ impl AddressSpace {
             .flat_map(|&(start, end)| dontneed_windows(start, end));
         for (from, to) in windows {
             // Private pages, swapped ones included.
-            if let Err(error) = self.dontneed_window(from, to) {
+            let mut zapped = self.dontneed_window(from, to);
+            if zapped.is_ok() && self.root.as_u64() != 0 {
+                zapped =
+                    self.zap_shared_window(from, to, |perms| perms.contains(RegionPerms::SHARED));
+            }
+            if let Err(error) = zapped {
                 // Never leave a marker over a page that is still mapped.
                 let mut g = self.regions.lock();
                 for &(start, end) in &spans {
@@ -14531,47 +14781,98 @@ impl AddressSpace {
                 }
                 return Err(error);
             }
-            if self.root.as_u64() != 0 {
-                self.zap_shared_window(from, to);
-            }
             narf_lib::sync::service_masked_work();
         }
         walk
     }
 
-    /// Take the leaves of the shared pages in `[lo, hi)` and their reverse-map
-    /// owners, and keep the borrowed frames (Linux `zap_vma_range`). The root is
-    /// live and the VMA transaction is held.
-    fn zap_shared_window(&self, lo: u64, hi: u64) {
-        let mut zapped = false;
-        let g = self.regions.lock();
-        for r in g.overlapping(lo, hi) {
-            if !r.perms.contains(RegionPerms::SHARED) {
-                continue;
-            }
+    /// Take the leaves of the pages in `[lo, hi)` of the shared regions that `takes`
+    /// picks by their permissions, and their reverse-map owners (Linux
+    /// `zap_vma_range`). The regions let go of pages that come back from their file
+    /// ([`shared_on_demand`]) and keep other borrowed frames. The root is live and the
+    /// VMA transaction is held. `AllocationFailed` has changed nothing.
+    fn zap_shared_window(
+        &self,
+        lo: u64,
+        hi: u64,
+        takes: fn(RegionPerms) -> bool,
+    ) -> Result<(), AddressSpaceError> {
+        let taken = |r: &Region| takes(r.perms);
+        if !self.regions.lock().overlapping_any(lo, hi, taken) {
+            return Ok(());
+        }
+        // The pages of a region in the window, as far as they may have frames.
+        let window = |r: &Region| {
             let rb = r.base.as_u64();
-            let first = ((lo.max(rb) - rb) >> 12) as usize;
             let last = ((hi.min(rb.saturating_add(r.len)) - rb) >> 12) as usize;
-            let backed_end = last.min(r.phys.len());
-            if first < backed_end {
-                // SAFETY: the region lock pins the shared region's backing; the
-                // broadcast below runs before it is released.
-                unsafe { self.unmap_region_window_local(r, first, backed_end) };
-                for (index, phys) in r.phys.indexed_range(first, backed_end) {
-                    if phys.raw() != 0 {
-                        let page = VirtAddr::new(rb + index as u64 * 4096);
-                        crate::rmap::remove(*phys, self.root, page);
+            let last = last.min(r.phys.len());
+            let first = ((lo.max(rb) - rb) >> 12) as usize;
+            (first.min(last), last)
+        };
+        // Who moves a page counts the references to it, and holds this too.
+        let _owners = lock_address_space_shared_mapping_transaction(self.identity());
+        let mut g = self.regions.lock();
+        let leaving: usize = g
+            .overlapping(lo, hi)
+            .filter(|r| taken(r) && shared_on_demand(r.perms))
+            .map(|r| {
+                let (first, last) = window(r);
+                let slots = r.phys.indexed_range(first, last);
+                slots.filter(|(_, phys)| phys.raw() != 0).count()
+            })
+            .sum();
+        let mut released: TcbChunks<PhysAddr> = TcbChunks::new();
+        released
+            .try_reserve(leaving)
+            .map_err(|_| AddressSpaceError::AllocationFailed)?;
+        // Nothing below fails.
+        self.notify_invalidate(lo, hi, crate::mmu_notifier::MmuNotifierEvent::Clear);
+        let (mut zapped, mut shmem) = (false, 0);
+        g.for_each_overlapping_mut(lo, hi, |r| {
+            let (first, last) = window(r);
+            if !taken(r) || first == last {
+                return;
+            }
+            // SAFETY: the region lock pins the shared region's backing; the
+            // broadcast below runs before it is released.
+            unsafe { self.unmap_region_window_local(r, first, last) };
+            let rb = r.base.as_u64();
+            let lets_go = shared_on_demand(r.perms);
+            let before = released.len();
+            r.phys.for_each_chunk_mut(first, last, |at, slots| {
+                for (index, slot) in (at..).zip(slots) {
+                    let phys = *slot;
+                    if phys.raw() == 0 {
+                        continue;
+                    }
+                    let page = VirtAddr::new(rb + index as u64 * 4096);
+                    crate::rmap::remove(phys, self.root, page);
+                    if lets_go {
+                        released.push(phys);
+                        *slot = PhysAddr::new(0);
                     }
                 }
-                zapped = true;
+            });
+            if RegionAcct::is_shmem(r.perms) {
+                shmem += released.len() - before;
             }
-        }
+            zapped = true;
+        });
+        // What is let go of counts as shared, and that of shared memory as that too.
+        let kind = RegionPerms::SHARED | RegionPerms::SHMEM;
+        g.acct.sub_resident(kind, shmem as u64);
+        g.acct
+            .sub_resident(RegionPerms::SHARED, (released.len() - shmem) as u64);
         // Before the region lock goes: whoever holds it next takes a page
         // without leaf and owner for one that no CPU can reach.
         if zapped {
             self.flush_region_broadcast(VirtAddr::new(lo), (hi - lo) >> 12);
         }
         drop(g);
+        for phys in released {
+            release_shared_phys(phys);
+        }
+        Ok(())
     }
 
     /// `madvise(MADV_GUARD_REMOVE)` (`madvise_guard_remove`): drop the guard
@@ -14579,7 +14880,7 @@ impl AddressSpace {
     /// as it would have (zero-fill, or the file/shared data). Locked VMAs are
     /// allowed here, unlike install. Errors as for install.
     pub fn madvise_guard_remove(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError> {
-        let (lo, hi) = Self::guard_range(base, len)?;
+        let (lo, hi) = Self::advised_range(base, len)?;
         if lo == hi {
             return Ok(());
         }
@@ -14618,55 +14919,33 @@ impl AddressSpace {
     /// demand-fault + zero path: 1.44 ms per freed-and-rewritten 4 MiB
     /// against Linux's 0.40 ms, the whole stress-ng --madvise gap.
     ///
-    /// Validation and skip rules mirror `madvise_dontneed`: ENOMEM on holes,
-    /// LOCKED and SHARED regions are honoured as no-ops. Pages already
-    /// swapped out are left untouched (they are cold; their slots free on
-    /// unmap). aarch64 keeps the eager collapse until its paging helper
-    /// lands.
+    /// Errors and partial progress are those of [`Self::madvise_dontneed`], but this is
+    /// for anonymous memory only (`madvise_free_single_vma`): a mapping of a file, of shared
+    /// memory or of huge pages ends it with `OutOfRange` like a locked one. A page that is
+    /// swapped out is dropped, which costs less than reading it back. aarch64 keeps the
+    /// eager collapse until its paging helper lands.
     pub fn madvise_free(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError> {
+        let (lo, hi) = Self::advised_range(base, len)?;
+        let refuses =
+            |perms: RegionPerms| perms.contains(RegionPerms::LOCKED) || !perms.is_anonymous();
         #[cfg(not(target_arch = "x86_64"))]
-        return self.madvise_dontneed(base, len);
+        return self.discard(lo, hi, true, refuses);
         #[cfg(target_arch = "x86_64")]
         {
-            if base.as_u64() & 0xFFF != 0 {
-                return Err(AddressSpaceError::AlignmentMismatch);
-            }
-            if len == 0 {
-                return Ok(());
-            }
-            let lo = base.as_u64();
-            let rounded_len = len
-                .checked_add(0xFFF)
-                .map(|value| value & !0xFFF)
-                .ok_or(AddressSpaceError::OutOfRange)?;
-            let hi = lo
-                .checked_add(rounded_len)
-                .filter(|end| *end <= Self::USER_HALF_END)
-                .ok_or(AddressSpaceError::OutOfRange)?;
-
-            let mut touched = false;
+            let _quiesced = self.quiesce_swap();
             let mut marked = 0u64;
-            {
-                let regions = self.regions.lock();
-                if !Self::regions_cover_range(&regions, lo, hi) {
-                    return Err(AddressSpaceError::Unmapped);
+            let (stop, walked) = {
+                let huge = self.huge_regions.lock();
+                let mut regions = self.regions.lock();
+                let (stop, walked) = Self::discard_walk(&huge, &regions, lo, hi, true, refuses);
+                if !regions.swap_in_transit(lo, stop) {
+                    self.discard_swap_range(&mut regions, lo, stop);
                 }
-                regions.for_each_overlapping(lo, hi, |r| {
+                regions.for_each_overlapping(lo, stop, |r| {
                     let rb = r.base.as_u64();
                     let re = rb.saturating_add(r.len);
-                    if rb >= hi || re <= lo {
-                        return;
-                    }
-                    touched = true;
-                    // Same no-op classes as madvise_dontneed: mlock'd pages
-                    // stay resident and dirty; SHARED frames are borrowed.
-                    if r.perms.contains(RegionPerms::LOCKED)
-                        || r.perms.contains(RegionPerms::SHARED)
-                    {
-                        return;
-                    }
                     let start_v = lo.max(rb);
-                    let end_v = hi.min(re);
+                    let end_v = stop.min(re);
                     let start_i = ((start_v - rb) >> 12) as usize;
                     let end_i = ((end_v - rb) >> 12) as usize;
                     for (first, slots) in r.phys.chunks(start_i, end_i) {
@@ -14703,18 +14982,16 @@ impl AddressSpace {
                 if marked != 0 {
                     regions.lazyfree.set(true);
                 }
-            }
-            if !touched {
-                return Err(AddressSpaceError::Unmapped);
-            }
+                (stop, walked)
+            };
             // Remote CPUs may cache these leaves with DIRTY already set,
             // letting stores skip the D-bit assist that records a rewrite.
             // One broadcast retires those entries before the mark means
             // anything to the discard pass.
             if marked > 0 {
-                self.flush_region_broadcast(base, (hi - lo) >> 12);
+                self.flush_region_broadcast(base, (stop - lo) >> 12);
             }
-            Ok(())
+            walked
         }
     }
 
@@ -15118,7 +15395,9 @@ impl AddressSpace {
     /// shape); absent lazy leaves need no descriptor update. The child's
     /// clones drop the LOCKED bits (Linux clears VM_LOCKED_MASK in the
     /// child), and SHARED regions retain either their VMA-level owner or their
-    /// explicitly registry-owned frames instead of COW owners. Runs of
+    /// explicitly registry-owned frames instead of COW owners. The child's
+    /// mappings of shared memory start without a page: a fault gets it from the
+    /// file, as in Linux, whose `vma_needs_copy` skips them. Runs of
     /// adjacent newly-shared writable pages
     /// are protected with one descriptor walk per run, and a broadcast
     /// fork that restricts more than a small ceiling of pages coalesces
@@ -15220,6 +15499,11 @@ impl AddressSpace {
         for region in parent.iter().filter(copied) {
             let phys = if vma_advice::wiped_on_fork(region.perms) {
                 Ok(crate::region_backing::RegionBacking::new())
+            } else if shmem_on_demand(region.perms) {
+                // As if reclaim had taken every page from the child.
+                let mut untouched = crate::region_backing::RegionBacking::new();
+                untouched.resize(region.phys.len(), PhysAddr::new(0));
+                Ok(untouched)
             } else {
                 region.phys.share_area();
                 region.phys.try_clone()
@@ -15999,7 +16283,8 @@ impl AddressSpace {
     /// parent's physical frames — `frame::cow::inc_ref(phys)` is called on
     /// every resident page so the frame allocator knows two owners (or more,
     /// for nested forks) share the page. The returned `AddressSpace` carries
-    /// the same `Region.phys` Vec and both regions retain their authoritative
+    /// the same `Region.phys` Vec, except for shared memory, whose pages the
+    /// child faults in from the file, and both regions retain their authoritative
     /// POSIX WRITE permission while gaining the internal COW marker. Page-table
     /// materialization combines that marker with the per-frame refcount and
     /// installs read-only leaves until each page has a sole owner.
@@ -16088,7 +16373,8 @@ impl AddressSpace {
                 // MAP_SHARED regions (POSIX shm AND borrowed device
                 // frames — framebuffers, DRM dumb buffers) are genuinely
                 // shared across fork: parent and child map the SAME
-                // physical frames, both writable, each seeing the other's
+                // physical frames, shared memory once the child has touched
+                // it, both writable, each seeing the other's
                 // writes (Linux MAP_SHARED). They must NOT be COW'd —
                 // the frames are VMA-owned or registry-owned, not
                 // COW-refcounted (the drop path likewise skips SHARED),

@@ -317,7 +317,7 @@ mod tests {
         };
         let made = events(VmEvent::UnevictablePgculled) - culled;
         let mut result = TestResult::Pass;
-        // Shared memory is never reclaimed, locked or not.
+        // Shared memory without swap is never reclaimed, locked or not.
         for (frame, moves) in [(own, 1), (shmem, 0)] {
             let phys = frame.start_address();
             let before = counted();

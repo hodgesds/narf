@@ -13,12 +13,11 @@
 //! host's root.
 
 use super::{Kobject, SysNetDir};
-use narf_lib::tcb_arena::TcbArc;
 use crate::net_owner;
 use crate::tcb_map::ArenaString;
 use crate::{FsError, FsFuture};
 use alloc::boxed::Box;
-use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 
 /// The name under which a directory keeps its own [`NodeAttrs`].
 pub(super) const SELF: &str = "";

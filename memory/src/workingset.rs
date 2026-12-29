@@ -59,7 +59,7 @@ pub(crate) fn evicted(phys: PhysAddr, pages: usize) -> u32 {
 
 /// `workingset_test_recent`: whether the page of `shadow` was taken so lately that it would
 /// still be there if the pages in use had been its.
-fn is_recent(shadow: u32, file: bool) -> bool {
+pub(crate) fn is_recent(shadow: u32, file: bool) -> bool {
     let node = (shadow >> 2) as usize & (MAX_NUMA_NODES - 1);
     let now = AGE[node].load(Ordering::Relaxed) as u32;
     let distance = now.wrapping_sub(shadow >> TIME_SHIFT) & TIME_MASK;
@@ -72,7 +72,9 @@ fn is_recent(shadow: u32, file: bool) -> bool {
     };
     if crate::swap::has_free_slots() {
         in_use += if file {
+            // Shared memory that goes to swap is on the same list.
             pages(NodeItem::AnonPages)
+                + pages(NodeItem::Shmem).saturating_sub(pages(NodeItem::ShmemStays))
         } else {
             pages(NodeItem::ActiveAnon)
         };

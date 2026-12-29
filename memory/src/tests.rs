@@ -12887,10 +12887,10 @@ fn smoke_memory_user_page_writable_gates_readonly() -> TestResult {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 kernel_test_in!("memory", smoke_memory_user_page_writable_gates_readonly);
 
-/// MADV_DONTNEED reports an unmapped hole without releasing either mapped
-/// island, and rounds a one-byte request over its containing page.
+/// MADV_DONTNEED reports an unmapped hole once it has released both mapped
+/// islands, and rounds a one-byte request over its containing page.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn smoke_memory_madvise_hole_is_atomic_and_len_rounds() -> TestResult {
+fn smoke_memory_madvise_passes_over_holes_and_len_rounds() -> TestResult {
     use crate::{AddressSpace, PhysFrame, Region, RegionPerms, VirtAddr};
 
     let a = AddressSpace::empty();
@@ -12929,30 +12929,35 @@ fn smoke_memory_madvise_hole_is_atomic_and_len_rounds() -> TestResult {
         crate::free_frame(PhysFrame::new(second));
         return TestResult::Fail("second map_region failed");
     }
+    let backed = |at: u64| {
+        a.page_backing(VirtAddr::new(at))
+            .is_some_and(|(_, phys)| phys.raw() != 0)
+    };
+    if a.madvise_dontneed(VirtAddr::new(base), 1).is_err() || backed(base) || !backed(base + 0x2000)
+    {
+        return TestResult::Fail("madvise did not round a one-byte length");
+    }
     if a.madvise_dontneed(VirtAddr::new(base), 0x3000) != Err(crate::AddressSpaceError::Unmapped) {
         return TestResult::Fail("madvise across a hole did not fail");
     }
-    if a.regions_snapshot()
-        .iter()
-        .filter(|region| region.base.as_u64() == base || region.base.as_u64() == base + 0x2000)
-        .any(|region| region.phys[0].raw() == 0)
-    {
-        return TestResult::Fail("failed madvise partially released backing");
+    if backed(base + 0x2000) {
+        return TestResult::Fail("madvise did not go on behind the hole");
     }
-    if a.madvise_dontneed(VirtAddr::new(base), 1).is_err() {
-        return TestResult::Fail("madvise did not round a one-byte length");
+    // A space without a root of its own does not free what it releases.
+    for frame in [first, second] {
+        crate::free_frame(PhysFrame::new(frame));
     }
-    if a.lookup(VirtAddr::new(base))
-        .is_some_and(|region| region.phys[0].raw() == 0)
-        && a.madvise_dontneed(VirtAddr::new(base), 0).is_ok()
-    {
+    if a.madvise_dontneed(VirtAddr::new(base), 0).is_ok() {
         TestResult::Pass
     } else {
         TestResult::Fail("rounded/zero-length madvise semantics were wrong")
     }
 }
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-kernel_test_in!("memory", smoke_memory_madvise_hole_is_atomic_and_len_rounds);
+kernel_test_in!(
+    "memory",
+    smoke_memory_madvise_passes_over_holes_and_len_rounds
+);
 
 /// Residency sampling walks a VMA once, preserves lazy-page state, rounds the
 /// byte length, and rejects a trailing hole without returning a partial view.

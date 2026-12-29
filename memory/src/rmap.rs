@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
 
-use crate::vmstat::{count_event, counts_when_mapped, kind_of, mod_node_of};
+use crate::vmstat::{count_event, counts_when_mapped, kind_of, mod_node_of, shmem_stays};
 use crate::vmstat::{NodeItem, PageKind, VmEvent};
 use crate::{PhysAddr, VirtAddr};
 
@@ -251,12 +251,14 @@ impl OwnerList {
     }
 
     /// The part of it that says whether reclaim may take the page. It leaves one of shared
-    /// memory alone, locked or not, so that does not cease to be evictable, or become it.
-    /// While a page moves to another frame, what that holds is not known, and it waits.
+    /// memory without swap alone, locked or not, so that does not cease to be evictable, or
+    /// become it. While a page moves to another frame, what that holds is not known, and it
+    /// waits.
     fn count_evictable(&mut self, key: u64) {
-        let could_go = || {
-            let kind = kind_of(PhysAddr::new(key));
-            matches!(kind, Some(PageKind::Anon | PageKind::File))
+        let could_go = || match kind_of(PhysAddr::new(key)) {
+            Some(PageKind::Anon | PageKind::File) => true,
+            Some(PageKind::Shmem) => !shmem_stays(PhysAddr::new(key)),
+            None => false,
         };
         let culled = self.is_locked() && (self.culled || could_go());
         if culled != self.culled {
