@@ -40,6 +40,7 @@
 //! | `fib_multipath_hash_seed`      | `net::multipath`, both address families |
 //! | `icmp_echo_ignore_all`         | `net::icmp_sock::handle_echo_request`  |
 //! | `icmp_echo_ignore_broadcasts`  | ditto                                  |
+//! | `icmp_ratelimit`               | `net::icmp_limit`                      |
 //! | `net/core/{r,w}mem_default`    | a new userspace socket that is not TCP |
 //! | `net/core/{r,w}mem_max`        | `SO_RCVBUF`, `SO_SNDBUF`               |
 //! | `tcp_mem`, `udp_mem`, `net/core/mem_pcpu_rsv` | `net::sk_mem`           |
@@ -137,14 +138,13 @@ pub use narf_lib::sysctl::ipv4::IP_FORWARD;
 use narf_lib::sysctl::ipv4::{TCP_MAX_ORPHANS, TCP_MEM, UDP_MEM, UDP_RMEM_MIN, UDP_WMEM_MIN};
 // icmp
 //
-// These two live in `narf_lib::sysctl` rather than here: the ICMP datapath
-// in `narf-net` has to read them on every echo request, and `narf-net` and
+// These live in `narf_lib::sysctl` rather than here: the ICMP datapath
+// in `narf-net` has to read them on every echo request or error, and `narf-net` and
 // `narf-filesystem` cannot see each other. Keeping a copy here would mean a
 // write to `/proc/sys` reading back correctly while the datapath kept
 // answering from a second, untouched copy.
-use narf_lib::sysctl::ipv4::{ICMP_ECHO_IGNORE_ALL, ICMP_ECHO_IGNORE_BROADCASTS};
+use narf_lib::sysctl::ipv4::{ICMP_ECHO_IGNORE_ALL, ICMP_ECHO_IGNORE_BROADCASTS, ICMP_RATELIMIT};
 use narf_lib::sysctl::multipath;
-static ICMP_RATELIMIT: AtomicU32 = AtomicU32::new(1000);
 /// `net.unix.max_dgram_qlen` (`unix_net_init`): how many datagrams wait at an
 /// AF_UNIX socket before a send has to. A socket keeps the value it was created
 /// with. systemd raises it to 512 before it opens any.

@@ -960,6 +960,7 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
 
 #[doc(hidden)]
 pub fn __reset_for_test() {
+    crate::icmp_limit::__reset_for_test();
     FQDIRS.lock().clear();
     QUEUE_COUNT.store(0, Ordering::Relaxed);
 }

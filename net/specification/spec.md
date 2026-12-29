@@ -2620,6 +2620,10 @@ A packet for this host of a protocol that has neither a receiver here nor a raw 
 answered with Protocol Unreachable (`ip_unknown`, `ip_protocol_deliver_rcu`), or over IPv6
 with a Parameter Problem that names the place of the number (`ICMPV6_UNK_NEXTHDR`), and
 counted (`InUnknownProtos`, `Ip6InUnknownProtos`).
+A network namespace sends 10000 IPv4 errors in a second at the most, and one destination gets
+one for each `net.ipv4.icmp_ratelimit` milliseconds, six at once (`icmp_limit`,
+`icmpv4_global_allow`, `icmpv4_xrlim_allow`). Fragmentation Needed and what stays within the
+host are not limited.
 
 Received packets with a loopback address are martians unless they arrived on
 the namespace's `lo`: IPv4 input drops a 127.0.0.0/8 source or destination

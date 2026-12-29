@@ -78,6 +78,7 @@ fn on_a_host(net: u64, name: &str, body: impl FnOnce() -> Outcome) -> TestResult
     iface::set_link_state(name, true);
     iface::add_addr(name, OWN, 24);
     arp_cache::insert(name, PEER, PEER_MAC);
+    crate::icmp_limit::__reset_for_test();
     SENT.lock().clear();
     let outcome = body();
     iface::unregister(name);
@@ -153,3 +154,30 @@ fn an_unknown_protocol_is_told_of() -> TestResult {
     })
 }
 kernel_test_in!("net/icmp", an_unknown_protocol_is_told_of);
+
+/// `icmpv4_xrlim_allow`: a sender hears of six such packets at once and of no more until
+/// `icmp_ratelimit` has passed, and of all where that is 0.
+fn a_sender_hears_of_six_packets_at_once() -> TestResult {
+    use core::sync::atomic::Ordering;
+    use narf_lib::sysctl::ipv4::ICMP_RATELIMIT;
+    const NET: u64 = 0x7636_0108;
+    const DEV: &str = "icmpans-h";
+    on_a_host(NET, DEV, || {
+        let told = |ms| {
+            ICMP_RATELIMIT.store(ms, Ordering::Relaxed);
+            let told = (0..9).filter(|_| {
+                arrives(DEV, OWN, 253, &[], b"unknown.");
+                answer().is_some()
+            });
+            told.count()
+        };
+        // No time passes for a token of an hour.
+        let told = (told(3_600_000), told(0));
+        ICMP_RATELIMIT.store(1000, Ordering::Relaxed);
+        if told != (6, 9) {
+            return Err("a sender does not hear of six packets and no more");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/icmp", a_sender_hears_of_six_packets_at_once);

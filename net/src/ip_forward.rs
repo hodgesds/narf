@@ -435,6 +435,8 @@ fn send_icmp_error(net_ns_id: u64, dst: Ipv4Addr, about: Option<&CtRef>, icmp_bo
 /// `src` overrides the source address: an error about a datagram that was
 /// addressed to this host is sourced from that destination address
 /// (`__icmp_send`: `saddr = iph->daddr` when the route is `RTCF_LOCAL`).
+///
+/// Both send only what [`crate::icmp_limit`] allows.
 pub(crate) fn send_icmp_error_nonblocking(
     net_ns_id: u64,
     dst: Ipv4Addr,
@@ -451,6 +453,12 @@ fn send_icmp_error_with(
     about: Option<&CtRef>,
     icmp_body: Vec<u8>,
 ) {
+    let allowed = icmp_body
+        .first_chunk::<2>()
+        .is_some_and(|&[kind, code]| crate::icmp_limit::allows(net_ns_id, kind, code, dst.0));
+    if !allowed {
+        return;
+    }
     // `__icmp_send`: the type of service of the packet it is about, with
     // IPTOS_PREC_INTERNETCONTROL.
     let tos = icmp_body.get(9).map_or(0, |tos| (tos & 0x1e) | 0xc0);
@@ -581,6 +589,7 @@ static REDIRECT_LOG: IrqSafeSpinLock<[RedirectPeer; REDIRECT_PEERS]> = IrqSafeSp
 /// case first, inside the window of whatever ran before it.
 #[doc(hidden)]
 pub fn __reset_redirect_log_for_test() {
+    crate::icmp_limit::__reset_for_test();
     *REDIRECT_LOG.lock() = [RedirectPeer {
         addr: [0, 0, 0, 0],
         count: 0,
