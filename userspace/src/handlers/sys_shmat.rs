@@ -237,7 +237,7 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
             if map_len != reserve_len {
                 return Err(narf_memory::AddressSpaceError::AlignmentMismatch);
             }
-            // Each page comes with its first touch (`shm_fault`).
+            // Each page comes with its first touch (`shm_fault`), so this takes no memory.
             let mut phys = narf_memory::region_backing::RegionBacking::new();
             phys.resize((map_len >> 12) as usize, narf_memory::PhysAddr::new(0));
             let region = Region {
@@ -313,8 +313,8 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
         shm_record_fixed_punch(as_key, base, base + map_len, lpid);
     }
 
-    let mut fragments = alloc::vec::Vec::new();
-    if fragments.try_reserve_exact(1).is_err() {
+    let mut fragments = ShmFragments::new();
+    if fragments.try_reserve(1).is_err() {
         let _ = as_ref.unmap_region(VirtAddr::new(base));
         shm_cancel_attach(object);
         ctx.set_return(errno_ret(ENOMEM));

@@ -205,7 +205,12 @@ pub(crate) fn sys_shmctl(ctx: &mut dyn TrapContext) {
         SHM_INFO => {
             let mut handles = alloc::vec::Vec::new();
             let (used_ids, total_pages, max_index) = {
-                let segments = SHM_SEGMENTS.lock();
+                // Room for all of them, made with the lock free.
+                let segments = narf_lib::sync::lock_with_room(
+                    || SHM_SEGMENTS.lock(),
+                    &mut handles,
+                    |segments| segments.as_ref().map_or(0, |map| map.len()),
+                );
                 segments
                     .as_ref()
                     .into_iter()
@@ -429,7 +434,7 @@ pub(crate) fn sys_shmctl(ctx: &mut dyn TrapContext) {
                 seg.removed = true;
                 seg.key = 0;
                 if seg.nattch == 0 {
-                    map.remove(&object).map(|seg| seg.handle)
+                    shm_rmid(map, &object).map(|seg| seg.handle)
                 } else {
                     None
                 }

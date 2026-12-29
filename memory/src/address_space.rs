@@ -25,6 +25,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 #[path = "demand_wait.rs"]
 mod demand_wait;
@@ -472,45 +473,26 @@ pub fn with_shared_mapping_transaction<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-fn release_rmap_alias_reservations(sorted_phys: &[PhysAddr]) {
-    let mut first = 0;
-    while first < sorted_phys.len() {
-        let phys = sorted_phys[first];
-        let mut end = first + 1;
-        while end < sorted_phys.len() && sorted_phys[end] == phys {
-            end += 1;
-        }
-        crate::rmap::release_reserved_owner_slots(phys, end - first);
-        first = end;
+fn release_rmap_alias_reservations<'a>(frames: impl IntoIterator<Item = &'a PhysAddr>) {
+    for phys in frames {
+        crate::rmap::release_reserved_owner_slots(*phys, 1);
     }
 }
 
-/// Reserve rmap owner slots for a shared-mremap Duplicate alias, one
-/// reservation per distinct frame with a count for its duplicates.
+/// Reserve one rmap owner slot for each leaf of a shared-mremap Duplicate
+/// alias, or none.
 ///
-/// No shard-grouped batch counterpart is warranted here: the sort +
-/// distinct-frame grouping already collapses the per-leaf factor, so this
-/// takes one shard lock per distinct frame rather than one per alias leaf,
-/// and the per-frame reservation carries the duplicate count in a single
-/// call. A batched reserve would only collapse distinct frames that happen
-/// to share one of the 64 shards, and it would need cross-shard failure
-/// rollback (the prefix release below) duplicated in the rmap layer for a
-/// single one-shot setup caller. The per-leaf commit that follows already
-/// uses `add_reserved_multi`.
-fn reserve_rmap_alias_slots(sorted_phys: &mut [PhysAddr]) -> Result<(), ()> {
-    sorted_phys.sort_unstable_by_key(|phys| phys.raw());
-    let mut first = 0;
-    while first < sorted_phys.len() {
-        let phys = sorted_phys[first];
-        let mut end = first + 1;
-        while end < sorted_phys.len() && sorted_phys[end] == phys {
-            end += 1;
-        }
-        if crate::rmap::try_reserve_owner_slots(phys, end - first).is_err() {
-            release_rmap_alias_reservations(&sorted_phys[..first]);
+/// No shard-grouped batch counterpart is warranted here: it would only
+/// collapse frames that happen to share one of the 64 shards, and it would
+/// need cross-shard failure rollback (the prefix release below) duplicated in
+/// the rmap layer for a single one-shot setup caller. The per-leaf commit that
+/// follows already uses `add_reserved_multi`.
+fn reserve_rmap_alias_slots(frames: &TcbChunks<PhysAddr>) -> Result<(), ()> {
+    for (at, phys) in frames.iter().enumerate() {
+        if crate::rmap::try_reserve_owner_slots(*phys, 1).is_err() {
+            release_rmap_alias_reservations(frames.iter().take(at));
             return Err(());
         }
-        first = end;
     }
     Ok(())
 }
@@ -1089,7 +1071,7 @@ struct DeferredFlush {
     /// Data frames extracted by the splitting punch path or by
     /// MADV_DONTNEED (no owning region survives them); freed COW-aware at
     /// drain, after the batch flush.
-    loose_frames: Vec<crate::frame::PhysFrame>,
+    loose_frames: TcbChunks<crate::frame::PhysFrame>,
     pages: u64,
 }
 
@@ -1462,6 +1444,9 @@ struct RegionTable {
     /// Kept under the same lock as `Region::phys` so the two authorities can
     /// never disagree at a visible transaction boundary.
     swap_pages: BTreeMap<u64, SwapPageState>,
+    /// How many of these could not be read when their area went away
+    /// ([`crate::swap::POISONED`]).
+    swap_poisoned: usize,
     /// The user pages carrying an `MADV_GUARD_INSTALL` marker — the
     /// analogue of Linux's guard PTE marker. A guarded page has no backing
     /// (private) or no leaf (shared) and every fault on it is `GuardPage`.
@@ -1516,11 +1501,30 @@ struct RegionTable {
     swap_readahead: BTreeMap<u64, u64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct RegionEntry {
     region: Region,
     mapping_id: u64,
+    /// `vm_area_alloc`: who made or split the mapping is charged for it.
+    _memory: crate::KernelCharge,
 }
+
+impl RegionEntry {
+    /// The caller holds the locks of the address space, and had room made before
+    /// ([`VMA_BYTES`]).
+    #[inline]
+    fn new(region: Region, mapping_id: u64) -> Self {
+        Self {
+            region,
+            mapping_id,
+            _memory: crate::KernelCharge::current_anyway(VMA_BYTES),
+        }
+    }
+}
+
+/// What a memory cgroup is charged for each mapping. `mmap` and `mremap` have as much ready
+/// before they take a lock ([`crate::kmem::charge_first`]).
+pub const VMA_BYTES: u64 = core::mem::size_of::<RegionEntry>() as u64;
 
 /// Maintained Linux mm-counter equivalents (`mm->total_vm`, `locked_vm`,
 /// `data_vm`, and the RSS counter). Every region insert/remove and every
@@ -1812,6 +1816,7 @@ impl RegionTable {
             demand_pages: DemandClaims::try_new()?,
             cow_pages: BTreeMap::new(),
             swap_pages: BTreeMap::new(),
+            swap_poisoned: 0,
             guard_pages: GuardRanges::new(),
             acct: RegionAcct::default(),
             commit: Committed::new(),
@@ -1853,6 +1858,7 @@ impl RegionTable {
             demand_pages: DemandClaims::empty_placeholder(),
             cow_pages: BTreeMap::new(),
             swap_pages: BTreeMap::new(),
+            swap_poisoned: 0,
             guard_pages: GuardRanges::new(),
             acct: RegionAcct::default(),
             commit: Committed::new(),
@@ -2108,13 +2114,7 @@ impl RegionTable {
             .expect("VMA publication generation exhausted");
         let replaced = self
             .by_base
-            .insert_reserved(
-                base,
-                RegionEntry {
-                    region,
-                    mapping_id: id,
-                },
-            )
+            .insert_reserved(base, RegionEntry::new(region, id))
             .map(|entry| entry.region);
         if let Some(replaced) = &replaced {
             self.acct.sub_region(replaced);
@@ -2131,13 +2131,8 @@ impl RegionTable {
             .next_mapping_id
             .checked_add(1)
             .expect("VMA publication generation exhausted");
-        self.by_base.push_sorted_reserved(
-            base,
-            RegionEntry {
-                region,
-                mapping_id: id,
-            },
-        );
+        self.by_base
+            .push_sorted_reserved(base, RegionEntry::new(region, id));
     }
 
     fn finish_sorted_build(&mut self) {
@@ -2826,6 +2821,8 @@ fn demand_map_error(error: crate::x86_64::paging::MapError) -> AddressSpaceError
         // No frame for an intermediate table — the same shape as any other
         // metadata allocation failure, and `ENOMEM` at the syscall boundary.
         MapError::FrameExhausted => AddressSpaceError::AllocationFailed,
+        // As for the page itself: wait for room below `memory.max`, and try again.
+        MapError::TableRefused(ticket) => AddressSpaceError::ReclaimPressure(ticket),
         // A 4 KiB leaf under a live 1 GiB/2 MiB page needs an explicit demote,
         // which this path does not do.
         MapError::EncounteredHugePage => AddressSpaceError::NotImplemented,
@@ -2845,6 +2842,7 @@ fn demand_map_error(error: crate::aarch64::paging::MapError) -> AddressSpaceErro
     use crate::aarch64::paging::MapError;
     match error {
         MapError::NoFrame => AddressSpaceError::AllocationFailed,
+        MapError::TableRefused(ticket) => AddressSpaceError::ReclaimPressure(ticket),
         MapError::EncounteredBlock => AddressSpaceError::NotImplemented,
         MapError::NonCanonical | MapError::UnalignedVirt | MapError::UnalignedPhys => {
             AddressSpaceError::OutOfRange
@@ -3384,6 +3382,8 @@ pub struct AddressSpace {
     /// `new_table` primitive once it lands; `PhysAddr::new(0)`
     /// acts as "not-yet-initialised" sentinel.
     pub root: PhysAddr,
+    /// `mm_struct` (`allocate_mm`): the memory cgroup of the task that made it.
+    _memory: crate::KernelCharge,
     /// Stable, never-reused identity for metadata owned outside `memory` and
     /// for binding opaque mapping receipts to this exact address space.
     /// Const-created empty spaces allocate it lazily on first observation.
@@ -3580,7 +3580,7 @@ impl Drop for MmUser {
 // themselves live on the heap. 1248: the peak RSS and size, and the shmem,
 // stack and code counters of `/proc/<pid>/status`.) A kernel that checks its
 // lock orders keeps a few words more in each lock.
-const _: () = assert!(narf_lib::lockdep::CHECKED || core::mem::size_of::<AddressSpace>() <= 1248);
+const _: () = assert!(narf_lib::lockdep::CHECKED || core::mem::size_of::<AddressSpace>() <= 1264);
 
 const MEMBARRIER_STATE_MASK: u32 = 0xFF;
 const LIVE_USER_TASKS_SHIFT: u32 = 8;
@@ -3761,6 +3761,7 @@ impl AddressSpace {
         let floor = crate::kaslr::user_mmap_slot(Self::MMAP_CURSOR_BASE);
         Self {
             root: PhysAddr::new(0),
+            _memory: crate::KernelCharge::NONE,
             address_space_id: core::sync::atomic::AtomicU64::new(0),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             context_tag: crate::asid_alloc::DomainTag::RESERVED,
@@ -5042,6 +5043,7 @@ impl AddressSpace {
         crate::as_origin::record(phys.raw(), core::panic::Location::caller());
         Ok(Self {
             root: phys,
+            _memory: crate::KernelCharge::current_anyway(core::mem::size_of::<Self>() as u64),
             address_space_id: core::sync::atomic::AtomicU64::new(0),
             context_tag: crate::asid_alloc::allocate_process_context(),
             regions: IrqSafeSpinLock::new(regions),
@@ -5099,6 +5101,7 @@ impl AddressSpace {
             .map_err(|_| AddressSpaceError::OutOfRange)?;
         Ok(Self {
             root: phys,
+            _memory: crate::KernelCharge::current_anyway(core::mem::size_of::<Self>() as u64),
             address_space_id: core::sync::atomic::AtomicU64::new(0),
             context_tag: crate::asid_alloc::allocate_process_context(),
             regions: IrqSafeSpinLock::new(regions),
@@ -8136,11 +8139,11 @@ impl AddressSpace {
 
         let tracks_resident_leaves = self.root.as_u64() != 0 && source_perms.prot_only().0 != 0;
         let mut leaf_phys = RegionBacking::new();
-        let mut reserved_phys = Vec::new();
+        let mut reserved_phys = TcbChunks::new();
         if tracks_resident_leaves {
             if mode == SharedMremapMode::Duplicate {
                 reserved_phys
-                    .try_reserve_exact(alias.phys.allocated_slots())
+                    .try_reserve(alias.phys.allocated_slots())
                     .map_err(|_| AddressSpaceError::AllocationFailed)?;
             }
             for (index, &phys) in alias.phys.indexed() {
@@ -8171,7 +8174,7 @@ impl AddressSpace {
                 }
             }
             if mode == SharedMremapMode::Duplicate {
-                reserve_rmap_alias_slots(&mut reserved_phys)
+                reserve_rmap_alias_slots(&reserved_phys)
                     .map_err(|_| AddressSpaceError::AllocationFailed)?;
             }
         }
@@ -9135,13 +9138,13 @@ impl AddressSpace {
         kept_regions
             .try_reserve_exact(replacement_count)
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
-        let mut to_free: Vec<crate::frame::PhysFrame> = Vec::new();
+        let mut to_free: TcbChunks<crate::frame::PhysFrame> = TcbChunks::new();
         to_free
-            .try_reserve_exact(private_release_count)
+            .try_reserve(private_release_count)
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
-        let mut shared_to_release: Vec<PhysAddr> = Vec::new();
+        let mut shared_to_release: TcbChunks<PhysAddr> = TcbChunks::new();
         shared_to_release
-            .try_reserve_exact(shared_release_count)
+            .try_reserve(shared_release_count)
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
         // Every preserved prefix/suffix is published only after the original
         // nodes and leaves have been retired. Prepare their arena capacity
@@ -9374,7 +9377,7 @@ impl AddressSpace {
             // `to_free` comes exclusively from `Region.phys`, whose backing
             // lists contain data frames only. The range flush above completed
             // before this batched owner drop.
-            crate::frame::free_frame_batch(&to_free);
+            to_free.pieces().for_each(crate::frame::free_frame_batch);
         }
         if let Some((frames, _, _)) = reclaimed {
             // SAFETY: detached from this root + unregistered above; the
@@ -9530,13 +9533,13 @@ impl AddressSpace {
                 private_release_count = private_release_count.saturating_add(resident);
             }
         });
-        let mut to_free: Vec<crate::frame::PhysFrame> = Vec::new();
+        let mut to_free: TcbChunks<crate::frame::PhysFrame> = TcbChunks::new();
         to_free
-            .try_reserve_exact(private_release_count)
+            .try_reserve(private_release_count)
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
-        let mut shared_to_release: Vec<PhysAddr> = Vec::new();
+        let mut shared_to_release: TcbChunks<PhysAddr> = TcbChunks::new();
         shared_to_release
-            .try_reserve_exact(shared_release_count)
+            .try_reserve(shared_release_count)
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
 
         // Commit: per overlapping region, clear the window's leaves locally
@@ -9669,7 +9672,7 @@ impl AddressSpace {
             // `to_free` comes exclusively from retained regions' phys lists
             // snapshotted under the lock above; the range flush completed
             // before this batched owner drop.
-            crate::frame::free_frame_batch(&to_free);
+            to_free.pieces().for_each(crate::frame::free_frame_batch);
         }
         Ok(ZapOutcome::Retained)
     }
@@ -9841,13 +9844,16 @@ impl AddressSpace {
         base: u64,
         pages: u64,
         punched_pages: u64,
-        frames: Vec<crate::frame::PhysFrame>,
+        frames: TcbChunks<crate::frame::PhysFrame>,
         page_tables: Vec<crate::frame::PhysFrame>,
     ) {
         enum Outcome {
             Queued,
             Drain(DeferredFlush),
-            Fallback(Vec<crate::frame::PhysFrame>, Vec<crate::frame::PhysFrame>),
+            Fallback(
+                TcbChunks<crate::frame::PhysFrame>,
+                Vec<crate::frame::PhysFrame>,
+            ),
         }
         let outcome = {
             let mut d = self.deferred_flush.lock();
@@ -9881,7 +9887,7 @@ impl AddressSpace {
                     !page_tables.is_empty(),
                 );
                 if self.root.as_u64() != 0 {
-                    crate::frame::free_frame_batch(&frames);
+                    frames.pieces().for_each(crate::frame::free_frame_batch);
                 }
                 if !page_tables.is_empty() {
                     // SAFETY: detached + unregistered by the caller; the
@@ -9918,7 +9924,8 @@ impl AddressSpace {
         if self.root.as_u64() != 0 && !batch.loose_frames.is_empty() {
             // Extracted data frames from splitting punches: COW-aware batch
             // free, same as the synchronous path's `free_frame_batch`.
-            crate::frame::free_frame_batch(&batch.loose_frames);
+            let loose = batch.loose_frames.pieces();
+            loose.for_each(crate::frame::free_frame_batch);
         }
     }
 
@@ -10359,6 +10366,8 @@ impl AddressSpace {
 
         match error {
             MapError::FrameExhausted => AddressSpaceError::AllocationFailed,
+            // For a page fault alone.
+            MapError::TableRefused(ticket) => AddressSpaceError::ReclaimPressure(ticket),
             MapError::NonCanonical => AddressSpaceError::OutOfRange,
             MapError::UnalignedVirt | MapError::UnalignedPhys => {
                 AddressSpaceError::AlignmentMismatch
@@ -10379,6 +10388,7 @@ impl AddressSpace {
 
         match error {
             MapError::NoFrame => AddressSpaceError::AllocationFailed,
+            MapError::TableRefused(ticket) => AddressSpaceError::ReclaimPressure(ticket),
             MapError::NonCanonical => AddressSpaceError::OutOfRange,
             MapError::UnalignedVirt | MapError::UnalignedPhys => {
                 AddressSpaceError::AlignmentMismatch
@@ -10545,10 +10555,21 @@ impl AddressSpace {
         self.release_region_frames(region);
     }
 
+    /// What a memory cgroup is charged at least for a copy of this
+    /// ([`Self::clone_for_fork`]): the mappings and the first tables. `fork` has as much
+    /// ready before it takes a lock ([`crate::kmem::charge_first`]).
+    pub fn fork_bytes(&self) -> u64 {
+        const TABLES: u64 = 4 * crate::frame::PAGE_SIZE;
+        let mappings = self.region_count() as u64 * VMA_BYTES;
+        TABLES + core::mem::size_of::<Self>() as u64 + mappings
+    }
+
     /// Number of mapped regions.
     #[inline]
     pub fn region_count(&self) -> usize {
-        self.regions.lock().len() + self.huge_regions.lock().len()
+        // `huge_regions` first, as everywhere.
+        let huge = self.huge_regions.lock();
+        self.regions.lock().len() + huge.len()
     }
 
     /// Return whether `vaddr` belongs to a registered base-page or hardware
@@ -11048,7 +11069,16 @@ impl AddressSpace {
             return Ok(false);
         }
         let perms = region.perms;
-        if let Err(error) = install(phys, perms) {
+        // The device that has the frame may have been suspended since it named
+        // it. The page then belongs to the mapping without a leaf, and the access
+        // that is made again finds the revocation and waits for the device.
+        let revoked = perms.contains(RegionPerms::SHARED) && device_revoke::is_revoked(phys);
+        let installed = if revoked {
+            Ok(())
+        } else {
+            install(phys, perms)
+        };
+        if let Err(error) = installed {
             // The frame is still owned by the fault path. Keep metadata lazy
             // so a later fault can retry, and let the caller release the
             // unpublished frame after this lock is dropped.
@@ -11848,6 +11878,7 @@ impl AddressSpace {
     ///
     /// `write`: the page is needed for a store. One that comes back from swap is then
     /// this mapping's alone, if there is memory for a copy; else the store faults again.
+    /// Without it a page that nobody else needs is writable too, though its slot is kept.
     ///
     /// # Safety
     /// As [`Self::demand_alloc_page`].
@@ -11879,7 +11910,13 @@ impl AddressSpace {
                     SwapInClaim::Busy => {}
                     SwapInClaim::Batch(batch) => {
                         // SAFETY: forwarded caller contract.
-                        return unsafe { self.serve_swap_fault(v, batch, write, fault_task) };
+                        let served = unsafe { self.serve_swap_fault(v, batch, write, fault_task) };
+                        match served {
+                            // The swap cache has another page for it by now: look anew.
+                            // Who is no task has waited for as long as it may.
+                            Err(AddressSpaceError::InSwap) if wait.pause() => {}
+                            served => return served,
+                        }
                     }
                 }
             }
@@ -12339,7 +12376,7 @@ impl AddressSpace {
             // `scalar` records chunk positions the per-page loop below
             // must still finish: the whole chunk when the batched
             // install reports nothing installed, or only the pages the
-            // scatter call did not reach. `to_release` records frames
+            // scatter call did not reach or was not given. `to_release` records frames
             // the caller releases after the hold, exactly as the old
             // loop did.
             let mut pending: Vec<(usize, PhysAddr, bool)> = Vec::new();
@@ -12388,6 +12425,12 @@ impl AddressSpace {
                                     Some(slot) => {
                                         if slot.raw() != 0 {
                                             pending.push((pos, phys, true));
+                                        } else if region.perms.contains(RegionPerms::SHARED)
+                                            && device_revoke::is_revoked(phys)
+                                        {
+                                            // It gets no leaf now: see
+                                            // `finish_demand_page`.
+                                            scalar.push(pos);
                                         } else {
                                             // SAFETY: the borrow ends
                                             // here; only the raw pointer
@@ -12441,6 +12484,7 @@ impl AddressSpace {
                             // `pending` is discarded — its tickets were
                             // never touched, so the loop re-validates
                             // those pages exactly as before.
+                            scalar.clear();
                             scalar.extend(0..chunk.len());
                         }
                     }
@@ -12525,7 +12569,7 @@ impl AddressSpace {
         _write: bool,
         fault_task: u64,
     ) -> Result<(), AddressSpaceError> {
-        use crate::aarch64::paging::{map_4kb, MapError};
+        use crate::aarch64::paging::{map_4kb_demand, MapError};
         let v = vaddr.as_u64() & !0xFFFu64;
         let claim = self.claim_demand_page_mode(v, force, |phys, perms| {
             // Forced PROT_NONE backing: frame only (see the x86_64 twin).
@@ -12543,7 +12587,7 @@ impl AddressSpace {
             let flags = user_leaf_flags(perms, user_page_writable(perms, phys), phys);
             // SAFETY: root valid + frame owned by this region (same
             // contract as the fresh-allocation path below).
-            match unsafe { map_4kb(self.root, va, phys, flags) } {
+            match unsafe { map_4kb_demand(self.root, va, phys, flags) } {
                 Ok(()) => {
                     // As the x86_64 twin: add a surviving owner only once.
                     if !crate::rmap::contains_owner(phys, self.root, va) {
@@ -12642,7 +12686,7 @@ impl AddressSpace {
             let flags = user_leaf_flags(perms, user_page_writable(perms, phys), phys);
             // SAFETY: as on x86_64, publication and leaf installation are one
             // region-lock transaction against this live TTBR0 root.
-            match unsafe { map_4kb(self.root, VirtAddr::new(v), phys, flags) } {
+            match unsafe { map_4kb_demand(self.root, VirtAddr::new(v), phys, flags) } {
                 Ok(()) => Ok(()),
                 Err(error) => Err(demand_map_error(error)),
             }
@@ -12686,7 +12730,7 @@ impl AddressSpace {
     /// As [`Self::demand_alloc_page`].
     #[cfg(target_arch = "aarch64")]
     pub unsafe fn demand_alloc_range(&self, vaddr: VirtAddr, pages: u64) -> usize {
-        use crate::aarch64::paging::map_4kb;
+        use crate::aarch64::paging::map_4kb_demand;
         // SAFETY: forwarded caller contract.
         unsafe {
             self.demand_range_in(vaddr.as_u64() & !0xFFF, pages, |phys, perms, va| {
@@ -12698,7 +12742,7 @@ impl AddressSpace {
                 // are one region-lock transaction against this live
                 // TTBR0 root. The enclosing unsafe block covers this
                 // closure body, which is defined inside it.
-                match map_4kb(self.root, VirtAddr::new(va), phys, flags) {
+                match map_4kb_demand(self.root, VirtAddr::new(va), phys, flags) {
                     Ok(()) => Ok(()),
                     Err(error) => Err(demand_map_error(error)),
                 }
@@ -12775,6 +12819,45 @@ impl AddressSpace {
             region.base.as_u64() < hi && lo < region.base.as_u64().saturating_add(region.len)
         });
         huge || self.regions.lock().overlapping(lo, hi).next().is_some()
+    }
+
+    /// The first address in `[lo, hi)` that lies in a mapping, ordinary or
+    /// hugetlb (`find_vma`). `None` where there is no mapping.
+    pub fn next_mapped(&self, lo: u64, hi: u64) -> Option<u64> {
+        let huge = self
+            .huge_regions
+            .lock()
+            .iter()
+            .filter(|region| {
+                region.base.as_u64() < hi && lo < region.base.as_u64().saturating_add(region.len)
+            })
+            .map(|region| region.base.as_u64())
+            .min();
+        let regular = self
+            .regions
+            .lock()
+            .overlapping(lo, hi)
+            .next()
+            .map(|region| region.base.as_u64());
+        huge.into_iter().chain(regular).min().map(|at| at.max(lo))
+    }
+
+    /// The first page in `[lo, hi)` of an ordinary mapping that has a frame. What a
+    /// mapping has no block of backing for is stepped over at once.
+    pub fn next_resident(&self, lo: u64, hi: u64) -> Option<u64> {
+        let regions = self.regions.lock();
+        let found = regions.overlapping(lo, hi).find_map(|region| {
+            let base = region.base.as_u64();
+            let end = hi.min(base.saturating_add(region.len));
+            let first = (lo.max(base) - base) >> 12;
+            let last = (end - base).div_ceil(4096);
+            region
+                .phys
+                .indexed_range(first as usize, last as usize)
+                .find(|(_, phys)| phys.raw() != 0)
+                .map(|(index, _)| base + index as u64 * 4096)
+        });
+        found
     }
 
     /// End of the contiguous mapped prefix across ordinary and explicit
@@ -13430,7 +13513,7 @@ impl AddressSpace {
             // would also map a frame the batch then frees.)
             return Err(AddressSpaceError::NotImplemented);
         }
-        let mut hits = Vec::new();
+        let mut total_pages = 0;
         // Wholesale in-place perms replacement bypasses the insert/remove
         // accounting primitives — replay each hit's flat contribution.
         let mut acct_delta = RegionAcct::default();
@@ -13453,11 +13536,11 @@ impl AddressSpace {
             downgrade |= access_downgrade(r.perms, new_perms);
             r.perms = new_perms;
             acct_delta.add_flat(r.perms, r.len);
-            hits.push(r.clone());
+            total_pages += r.len.div_ceil(0x1000);
         });
         g.acct.exchange(&acct_delta, &acct_sub);
         self.settle_commit(&mut g, Committed::new());
-        if hits.is_empty() {
+        if total_pages == 0 {
             return Err(AddressSpaceError::Unmapped);
         }
         if downgrade {
@@ -13465,19 +13548,14 @@ impl AddressSpace {
             // READ/WRITE removal: same region-lock hold as the new perms.
             self.notify_invalidate(lo, hi, crate::mmu_notifier::MmuNotifierEvent::ProtectionVma);
         }
-        // SAFETY: same identity-mapping precondition as
-        // `materialize`. Each touched region's pages were
-        // previously installed with map_4kb; we re-install with
-        // the new flag set, which on x86_64's map_4kb takes the
-        // AlreadyMapped path on the second pass. We reach the
-        // PTE-level update by tearing down + re-installing each
-        // page (cheaper than adding a per-arch in-place mutate
-        // helper, since map_4kb already handles the leaf rewrite).
-        // SAFETY: Valid memory or trusted environment
-        let total_pages = hits.iter().map(|region| (region.len + 0xFFF) >> 12).sum();
+        // Each touched region's pages were previously installed with
+        // map_4kb; their leaves are rewritten in place with the new flag
+        // set, straight from the table, as a copy of its rows would be made
+        // with the lock held.
+        let changed = g.overlapping(lo, hi);
         // SAFETY: the regions lock pins every backing slot, and `self.root`
         // satisfies the same live identity-map contract as `materialize`.
-        unsafe { self.rewrite_perms_pages(hits.iter(), total_pages, &g.guard_pages, false) };
+        unsafe { self.rewrite_perms_pages(changed, total_pages, &g.guard_pages, false) };
         drop(g);
         Ok(())
     }
@@ -13591,11 +13669,11 @@ impl AddressSpace {
         let Some(hi) = lo.checked_add(len) else {
             return alloc::vec::Vec::new();
         };
-        self.regions
-            .lock()
-            .overlapping(lo, hi)
-            .map(|r| r.perms)
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.regions.lock(),
+            |regions| regions.overlapping(lo, hi).count(),
+            |regions, perms| perms.extend(regions.overlapping(lo, hi).map(|r| r.perms)),
+        )
     }
 
     /// The mappings of base pages that `[base, base+len)` touches, in address
@@ -13609,16 +13687,18 @@ impl AddressSpace {
         let Some(hi) = lo.checked_add(len) else {
             return alloc::vec::Vec::new();
         };
-        self.regions
-            .lock()
-            .overlapping(lo, hi)
-            .map(|r| RegionMetadata {
-                base: r.base,
-                len: r.len,
-                perms: r.perms,
-                kernel_page_kb: 4,
-            })
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.regions.lock(),
+            |regions| regions.overlapping(lo, hi).count(),
+            |regions, found| {
+                found.extend(regions.overlapping(lo, hi).map(|r| RegionMetadata {
+                    base: r.base,
+                    len: r.len,
+                    perms: r.perms,
+                    kernel_page_kb: 4,
+                }));
+            },
+        )
     }
 
     /// The first mapping of base pages that `[base, base+len)` touches.
@@ -14018,7 +14098,7 @@ impl AddressSpace {
     /// [`Self::madvise_dontneed`] for `[lo, hi)`, which is mapped. The caller
     /// holds the VMA transaction and keeps swap transitions out.
     fn dontneed_window(&self, lo: u64, hi: u64) -> Result<(), AddressSpaceError> {
-        let mut to_release: Vec<crate::frame::PhysFrame> = Vec::new();
+        let mut to_release: TcbChunks<crate::frame::PhysFrame> = TcbChunks::new();
         // Collect the frames to free outside the lock. We stamp
         // `phys[i] = 0` AND tear down the leaf PTE while we hold the
         // lock, so a concurrent demand-fault observes a consistent
@@ -14145,7 +14225,7 @@ impl AddressSpace {
             // `to_release` is authoritative data backing only. The batched
             // allocator path consults COW ownership once per touched shard;
             // frames shared with another AS remain live.
-            crate::frame::free_frame_batch(&to_release);
+            to_release.pieces().for_each(crate::frame::free_frame_batch);
         }
         Ok(())
     }
@@ -14184,8 +14264,8 @@ impl AddressSpace {
         hi: u64,
         huge_stop: u64,
         allow_locked: bool,
-    ) -> (Vec<(u64, u64)>, Result<(), AddressSpaceError>) {
-        let mut spans: Vec<(u64, u64)> = Vec::new();
+    ) -> (TcbChunks<(u64, u64)>, Result<(), AddressSpaceError>) {
+        let mut spans: TcbChunks<(u64, u64)> = TcbChunks::new();
         let mut cursor = lo;
         let mut hole = false;
         let mut no_room = false;
@@ -14428,6 +14508,9 @@ impl AddressSpace {
                             // instead). Pins are taken under the region lock
                             // held here.
                             let pinned = pinned_slots_mask(run);
+                            for &phys in run {
+                                crate::swap_cache::before_lazy_free(phys);
+                            }
                             // SAFETY: identity-mapped; the run lies in a
                             // bookkept region of this AS and the region lock
                             // keeps it stable through the batched walk.
@@ -15115,7 +15198,8 @@ impl AddressSpace {
             stats.shmem_resident_pages = regions.acct.shmem_resident_pages;
             stats.stack_bytes = regions.acct.stack_bytes;
             stats.exec_bytes = stats.exec_bytes.saturating_add(regions.acct.exec_bytes);
-            stats.swapped_pages = regions.swap_pages.len() as u64;
+            let swapped = regions.swap_pages.len();
+            stats.swapped_pages = swapped.saturating_sub(regions.swap_poisoned) as u64;
             stats.writable_nonexec_bytes = stats
                 .writable_nonexec_bytes
                 .saturating_add(regions.acct.wnx_bytes);
@@ -16352,12 +16436,12 @@ impl AddressSpace {
         if in_swap_transition {
             return Err(AddressSpaceError::Pinned);
         }
-        crate::swap_cache::give_up(old_phys);
 
         let new_frame = crate::frame::alloc_user_frame_on_strict(target_node)
             .map_err(|_| AddressSpaceError::OutOfRange)?;
         let new_phys = new_frame.start_address();
         let perms = region.perms;
+        let moving = Self::start_move_in_cache(old_phys, new_phys);
         // Invalidate-everywhere → copy → install, via the shared relocation
         // core (see `relocate_leaf` for why the order is load-bearing).
         // SAFETY: live root; `page_va` maps `old_phys` in this private region;
@@ -16367,6 +16451,9 @@ impl AddressSpace {
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let relocated: Result<(), ()> = Err(());
         if relocated.is_err() {
+            if let Some(moving) = moving {
+                moving.failed();
+            }
             crate::frame::free_frame(new_frame);
             return Err(AddressSpaceError::NotImplemented);
         }
@@ -16374,6 +16461,9 @@ impl AddressSpace {
         // (Linux `mem_cgroup_migrate`); the source's final free then
         // uncharges nothing.
         crate::frame::transfer_frame_memcg(old_phys, new_phys);
+        if let Some(moving) = moving {
+            moving.done();
+        }
         region.phys[page_idx] = new_phys;
         drop(regions);
 
@@ -16385,6 +16475,17 @@ impl AddressSpace {
         self.mark_locked_pages(v, v + 4096);
         crate::frame::free_frame(crate::frame::PhysFrame::new(old_phys));
         Ok(old_node)
+    }
+
+    /// The page at `from`, which one mapping has, is about to move to the new frame at `to`.
+    /// If the swap cache has it, it stays there with its slot, or, if it cannot, leaves it.
+    /// The region lock is held.
+    fn start_move_in_cache(from: PhysAddr, to: PhysAddr) -> Option<crate::swap_cache::Moving> {
+        let moving = crate::swap_cache::start_move(from, to, 1);
+        if moving.is_none() {
+            crate::swap_cache::give_up(from);
+        }
+        moving
     }
 
     /// Move the page at `page_va` from `old_phys` to `new_phys`: tear the
@@ -16609,13 +16710,10 @@ impl AddressSpace {
         if crate::frame::cow::is_pinned(old_phys) {
             return Err(AddressSpaceError::Pinned);
         }
-        // The swap cache has it by its frame. It lets go of the page, whose slot, if an
-        // entry names it, still holds the same.
-        crate::swap_cache::give_up(old_phys);
         // A COW-shared frame has other owners; relocating it here would leave
         // their PTEs pointing at the freed source. Refuse — multi-owner
         // migration (rmap-walk every owner) is a follow-up.
-        if crate::frame::cow::count(old_phys) > 1 {
+        if crate::frame::cow::count_beside_cache(old_phys) > 1 {
             return Err(AddressSpaceError::NotImplemented);
         }
         // Also refuse a page mid-swap-transition.
@@ -16639,8 +16737,14 @@ impl AddressSpace {
                 (Some(frame), phys)
             }
         };
+        let moving = Self::start_move_in_cache(old_phys, new_phys);
+        // Somebody found it in the swap cache just now, and is about to map it.
+        let shared = moving.is_none() && crate::frame::cow::count(old_phys) > 1;
         // SAFETY: live root; page_va maps old_phys; new_phys is a live frame.
-        if unsafe { self.relocate_leaf(page_va, perms, old_phys, new_phys) }.is_err() {
+        if shared || unsafe { self.relocate_leaf(page_va, perms, old_phys, new_phys) }.is_err() {
+            if let Some(moving) = moving {
+                moving.failed();
+            }
             // Free only a frame WE allocated; a caller-provided `dst` is left for
             // the caller to release.
             if let Some(frame) = new_frame {
@@ -16652,6 +16756,9 @@ impl AddressSpace {
         // (Linux `mem_cgroup_migrate`); the source's final free then
         // uncharges nothing.
         crate::frame::transfer_frame_memcg(old_phys, new_phys);
+        if let Some(moving) = moving {
+            moving.done();
+        }
         region.phys[page_idx] = new_phys;
         drop(regions);
 
@@ -16920,9 +17027,10 @@ impl AddressSpace {
         if destinations.is_empty() {
             return Err(AddressSpaceError::InvalidNode);
         }
-        let mut candidates: Vec<(VirtAddr, usize)> = {
+        // In pieces: as many as there are pages, listed with the table locked.
+        let mut candidates: TcbChunks<(VirtAddr, usize)> = {
             let regions = self.regions.lock();
-            let mut out = Vec::new();
+            let mut out = TcbChunks::new();
             for region in regions.iter() {
                 if region.perms.contains(RegionPerms::SHARED) {
                     continue;
@@ -16992,7 +17100,7 @@ impl AddressSpace {
         let begin = start.as_u64();
         let end = begin.saturating_add(len);
         // Address, index of a hugetlb page, base pages, shared.
-        let mut candidates: Vec<(VirtAddr, Option<u64>, usize, bool)> = Vec::new();
+        let mut candidates: TcbChunks<(VirtAddr, Option<u64>, usize, bool)> = TcbChunks::new();
         let mut failed = 0usize;
         let audit = matches!(conform, Conform::Audit);
         let moves = matches!(conform, Conform::Move(..));
@@ -17772,12 +17880,19 @@ impl AddressSpace {
             for page in &pages[..count] {
                 regions.swap_pages.remove(&page.as_u64());
             }
+            regions.swap_poisoned -= Self::count_poisoned(&entries[..count]);
             crate::swap::swap_discard_batch_noalloc(&mut entries[..count], &mut slots[..count]);
             // Interrupts stay off for the whole range, as they do while the
             // resident pages of a range are unmapped: answer the CPUs that
             // wait for this one to acknowledge a shootdown.
             narf_lib::sync::service_masked_work();
         }
+    }
+
+    /// How many of `entries` are of pages that could not be read.
+    fn count_poisoned(entries: &[crate::swap::SwapPte]) -> usize {
+        let poisoned = |entry: &&crate::swap::SwapPte| **entry == crate::swap::POISONED;
+        entries.iter().filter(poisoned).count()
     }
 
     /// See [`Self::discard_swap_batches`].
@@ -17981,6 +18096,7 @@ impl AddressSpace {
                 crate::swap::swap_discard_batch_noalloc(&mut entries[..count], &mut slots[..count]);
                 return Err(AddressSpaceError::AllocationFailed);
             }
+            child_regions.swap_poisoned += Self::count_poisoned(&entries[..count]);
             for (page, _) in &leaves[..count] {
                 child_regions
                     .swap_pages
@@ -18094,6 +18210,7 @@ impl AddressSpace {
             map,
             // `should_try_to_free_swap`.
             free: write || only_type.is_some() || perms.contains(RegionPerms::LOCKED),
+            unuse: only_type.is_some(),
             ahead,
             _transition: transition,
         }))
@@ -18287,12 +18404,20 @@ impl AddressSpace {
         if count == batch.requests.len() {
             return loaded;
         }
+        // `unuse_pte`: the area can go all the same. Whoever needs the page gets `SIGBUS`.
+        let unreadable = batch.unuse
+            && matches!(loaded, Err(crate::swap::SwapError::Io))
+            && (batch.requests.first()).is_some_and(|request| crate::swap::poison(request).is_ok());
         let mut table = self.regions.lock();
         for request in &batch.requests {
             let va = request.virt.as_u64();
             if table.swap_pages.get(&va) == Some(&SwapPageState::Loading) {
                 table.swap_pages.insert(va, SwapPageState::Swapped);
             }
+        }
+        if unreadable {
+            table.swap_poisoned += 1;
+            return Ok(crate::swap::SwappedIn::default());
         }
         loaded
     }
@@ -18302,7 +18427,7 @@ impl AddressSpace {
     /// from, and is moved on; start at 0. Returns whether there is more to
     /// look at: `false` once the end was reached. A page that is in transit
     /// is passed over, so the caller repeats the walk until the area has no
-    /// slot in use.
+    /// slot in use. One that cannot be read is `SIGBUS` for its owner from now on.
     pub fn unuse_swap_area(
         &self,
         swap_type: u8,
@@ -18331,9 +18456,11 @@ impl AddressSpace {
         };
         match self.claim_swap_in(found, true, false, Some(swap_type)) {
             Ok(SwapInClaim::Batch(batch)) => {
-                if let Some(last) = batch.requests.last() {
+                if let (Some(first), Some(last)) = (batch.requests.first(), batch.requests.last()) {
                     *cursor = last.virt.as_u64() + 4096;
-                    self.load_swapped_pages(&batch)?;
+                    let loaded = self.load_swapped_pages(&batch)?;
+                    // Go on behind what came back, or behind the one that can't be read.
+                    *cursor = first.virt.as_u64() + loaded.pages.len().max(1) as u64 * 4096;
                 }
             }
             // The page moved on since the scan, or a VMA operation has the
@@ -18358,6 +18485,8 @@ struct SwapInBatch<'a> {
     map: bool,
     /// Free the slots that nobody else needs.
     free: bool,
+    /// For swapoff.
+    unuse: bool,
     ahead: SwapReadahead,
     /// Held until every record is settled again.
     _transition: vma_lock::SwapTransition<'a>,

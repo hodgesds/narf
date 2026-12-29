@@ -41,6 +41,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use narf_drivers_storage_mtd::{MtdError, MtdInfo};
 use narf_filesystem::FsError;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::compr::{self, ComprMode};
 use crate::format::*;
@@ -241,7 +242,7 @@ impl Drop for OpenInode {
 pub(crate) struct OpenInodes {
     by_ino: IrqSafeSpinLock<BTreeMap<u32, Weak<OpenInode>>>,
     /// Those that were removed, and then closed.
-    closed: IrqSafeSpinLock<Vec<u32>>,
+    closed: IrqSafeSpinLock<TcbChunks<u32>>,
     /// How many were removed and are still there (`s_remove_count`).
     removed: AtomicUsize,
 }
@@ -250,7 +251,7 @@ impl OpenInodes {
     fn new() -> Self {
         Self {
             by_ino: IrqSafeSpinLock::new(BTreeMap::new()),
-            closed: IrqSafeSpinLock::new(Vec::new()),
+            closed: IrqSafeSpinLock::new(TcbChunks::new()),
             removed: AtomicUsize::new(0),
         }
     }

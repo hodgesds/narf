@@ -758,20 +758,30 @@ pub(crate) fn exit_ptrace(task: u64) {
 }
 
 fn detach_all(tracer: u64) {
-    let mut tracees = Vec::new();
-    let mut wakes = Vec::new();
+    let own = |(&key, row): (&u64, &Tracee)| (row.tracer == tracer).then_some(key);
+    let keys = narf_lib::sync::snapshot_pre_reserved(
+        || PTRACE_STATE.lock(),
+        |state| {
+            let tracees = state.iter().flat_map(|r| &r.tracees);
+            tracees.filter_map(own).count()
+        },
+        |state, keys| {
+            let tracees = state.iter().flat_map(|r| &r.tracees);
+            keys.extend(tracees.filter_map(own));
+        },
+    );
+    let mut tracees = Vec::with_capacity(keys.len());
+    let mut wakes = Vec::with_capacity(keys.len());
     {
         let mut g = PTRACE_STATE.lock();
         let Some(r) = g.as_mut() else {
             return;
         };
-        let keys: Vec<u64> = r
-            .tracees
-            .iter()
-            .filter(|(_, row)| row.tracer == tracer)
-            .map(|(&key, _)| key)
-            .collect();
         for key in keys {
+            // Another tracer may have it by now.
+            if r.tracees.get(&key).is_none_or(|row| row.tracer != tracer) {
+                continue;
+            }
             let Some(row) = release_from_stop(r, key) else {
                 continue;
             };
@@ -822,12 +832,14 @@ pub(crate) fn tracees_of(is_tracer: impl Fn(u64) -> bool) -> Vec<u64> {
     if !any_tracees() {
         return Vec::new();
     }
-    let rows: Vec<(u64, u64)> = PTRACE_STATE.lock().as_ref().map_or_else(Vec::new, |r| {
-        r.tracees
-            .iter()
-            .map(|(&key, row)| (key, row.tracer))
-            .collect()
-    });
+    let rows = narf_lib::sync::snapshot_pre_reserved(
+        || PTRACE_STATE.lock(),
+        |state| state.as_ref().map_or(0, |r| r.tracees.len()),
+        |state, rows: &mut Vec<(u64, u64)>| {
+            let tracees = state.iter().flat_map(|r| &r.tracees);
+            rows.extend(tracees.map(|(&key, row)| (key, row.tracer)));
+        },
+    );
     rows.into_iter()
         .filter(|&(_, tracer)| is_tracer(pid_to_tid(tracer)))
         .map(|(key, _)| key)

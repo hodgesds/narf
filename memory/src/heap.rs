@@ -60,8 +60,8 @@ use crate::heap_backend::{
 /// already 50+ MiB.
 pub const BOOTSTRAP_CAPACITY: usize = 12 << 20;
 
-/// Byte storage for the bootstrap bump arena. Lives in `.bss`,
-/// 16-byte aligned for any alignment ≤ 16 to be trivially satisfiable.
+/// Byte storage for the bootstrap bump arena. Lives in `.bss`, wherever the
+/// linker puts it: `bump_alloc` aligns addresses, not offsets into it.
 #[repr(C, align(16))]
 struct HeapBacking(UnsafeCell<[u8; BOOTSTRAP_CAPACITY]>);
 // SAFETY: the cell is only ever reached through the `OFFSET` CAS
@@ -321,11 +321,18 @@ fn spill_alloc(layout: Layout) -> *mut u8 {
 pub(crate) fn bump_alloc(layout: Layout) -> *mut u8 {
     let align = layout.align().max(1);
     let size = layout.size();
+    let base = HEAP.0.get() as *mut u8;
     loop {
         let cur = OFFSET.load(Ordering::Relaxed);
+        // The address is what has to be aligned. The arena itself is aligned
+        // to 16 bytes only, so an aligned offset is not enough.
         // Checked: a huge alignment must not wrap the aligned
         // offset back into the arena and return a misaligned block.
-        let Some(aligned) = cur.checked_add(align - 1).map(|a| a & !(align - 1)) else {
+        let Some(aligned) = (base as usize)
+            .checked_add(cur)
+            .and_then(|at| at.checked_next_multiple_of(align))
+            .map(|at| at - base as usize)
+        else {
             return spill_alloc(layout);
         };
         let end = match aligned.checked_add(size) {
@@ -338,7 +345,6 @@ pub(crate) fn bump_alloc(layout: Layout) -> *mut u8 {
             .compare_exchange_weak(cur, end, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
-            let base = HEAP.0.get() as *mut u8;
             // SAFETY: the CAS above succeeded, so `aligned..end` is now
             // exclusively reserved for this caller, and `end <=
             // BOOTSTRAP_CAPACITY` was checked, so `aligned <= end <=
@@ -1013,6 +1019,30 @@ pub fn spill_stats() -> (usize, usize) {
 /// Backwards-compat alias. The constant is now BOOTSTRAP_CAPACITY,
 /// but external diagnostics may still reference HEAP_CAPACITY.
 pub const HEAP_CAPACITY: usize = BOOTSTRAP_CAPACITY;
+
+/// The bootstrap arena lies where the linker puts it, and a block of it is
+/// aligned all the same.
+fn smoke_bootstrap_blocks_are_aligned() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    // What is taken here stays taken, so take little.
+    for align in [1usize, 16, 32, 64, 256, 4096] {
+        let Ok(layout) = Layout::from_size_align(24, align) else {
+            return TestResult::Fail("layout");
+        };
+        let block = bump_alloc(layout);
+        if block.is_null() {
+            return TestResult::Skip("the bootstrap arena is used up");
+        }
+        if !in_bootstrap(block) {
+            return TestResult::Fail("a bootstrap block lies outside the arena");
+        }
+        if !ptr_aligned(block, layout) {
+            return TestResult::Fail("a bootstrap block is not aligned");
+        }
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("memory/heap", smoke_bootstrap_blocks_are_aligned);
 
 #[cfg(test)]
 mod tests {

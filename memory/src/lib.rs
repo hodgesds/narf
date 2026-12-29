@@ -87,6 +87,7 @@ pub mod reclaim;
 pub mod region_backing;
 pub mod rmap;
 pub mod ro_after_init;
+mod sealed;
 pub mod shmem;
 pub mod shmem_object;
 #[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
@@ -153,7 +154,7 @@ pub use address_space::{
     FutureLockPolicy, HugeRegion, LateUser, LockedPage, MappingReceipt, MemSizeStats, MmUser,
     MmapPlacement, MoveShared, MremapLimits, NofaultReader, NumaRegionSnapshot, PageView,
     PlacePage, Region, RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode,
-    StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT,
+    StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT, VMA_BYTES,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 
@@ -185,28 +186,10 @@ pub use domain_state::{restore_domain_state, save_domain_state, DomainSavedState
 pub use cgroup_charge::{
     __charge_pid_for_test, install_cgroup_charge_hook, install_cgroup_pid_provider,
     install_hugetlb_charge_hooks, install_page_charge_hooks, install_page_stat_hook,
-    memcg_oom_requests, KernelCharge, MemcgId, MemcgPageKind,
+    memcg_oom_requests, MemcgId, MemcgPageKind,
 };
+pub use kmem::KernelCharge;
 pub use sock_memcg::SockMemcg;
-
-/// Kernel memory charged to the memory cgroup of the task that had it
-/// allocated, see `cgroup_charge`. Nothing is charged without memory cgroups.
-#[cfg(not(feature = "cgroup"))]
-#[derive(Debug, Default)]
-pub struct KernelCharge(());
-
-#[cfg(not(feature = "cgroup"))]
-impl KernelCharge {
-    #[must_use]
-    pub fn current(_bytes: u64) -> Option<Self> {
-        Some(Self(()))
-    }
-
-    #[must_use]
-    pub fn current_anyway(_bytes: u64) -> Self {
-        Self(())
-    }
-}
 
 /// Per-arch offset that maps a physical RAM address to its
 /// **kernel** virtual address. The kernel uses this to access
@@ -312,11 +295,11 @@ pub use mempolicy::{
     active as mempolicy_active, alloc_cache_frame, alloc_cache_pages, alloc_frame_policied,
     alloc_new_mapping_frame, alloc_private_file_frame, clear_active as mempolicy_clear,
     install_policy_hook, install_stack_growth_hook, interleave_auto, interleave_node_at,
-    interleave_weight, nearest_node, request_cache_room, set_active as mempolicy_set,
-    set_interleave_auto, set_interleave_bandwidth, set_interleave_weight, shared_policy_possible,
-    Mempolicy, PolicyOf, RangePolicy, SharedPolicy, SharedPolicyFull, MPOL_BIND, MPOL_DEFAULT,
-    MPOL_F_RELATIVE_NODES, MPOL_F_STATIC_NODES, MPOL_INTERLEAVE, MPOL_LOCAL, MPOL_PREFERRED,
-    MPOL_PREFERRED_MANY, MPOL_WEIGHTED_INTERLEAVE,
+    interleave_weight, nearest_node, request_cache_room, request_device_room,
+    set_active as mempolicy_set, set_interleave_auto, set_interleave_bandwidth,
+    set_interleave_weight, shared_policy_possible, Mempolicy, PolicyOf, RangePolicy, SharedPolicy,
+    SharedPolicyFull, MPOL_BIND, MPOL_DEFAULT, MPOL_F_RELATIVE_NODES, MPOL_F_STATIC_NODES,
+    MPOL_INTERLEAVE, MPOL_LOCAL, MPOL_PREFERRED, MPOL_PREFERRED_MANY, MPOL_WEIGHTED_INTERLEAVE,
 };
 pub use numa_tier::{demotion_target, node_tier, set_node_performance, tier_nodes};
 pub use pager::{

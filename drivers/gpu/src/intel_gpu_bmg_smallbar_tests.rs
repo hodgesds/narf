@@ -771,6 +771,7 @@ fn smoke_bmg_smallbar_cpu_export_alias_and_profile_refusals() -> TestResult {
         writable: true,
         pat: 2,
         dumpable: false,
+        dontneed: false,
     }];
     assert_eq!(
         crate::intel_gpu_exec::ResidentBatch::from_vm(
@@ -1301,9 +1302,11 @@ struct Reentrant<'a> {
 }
 impl IoctlContext for Reentrant<'_> {
     fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.base.read(address, bytes)
     }
     fn write(&self, address: u64, bytes: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if address == 64 && bytes.len() == 56 && !self.entered.swap(true, Ordering::AcqRel) {
             let handle = u32_at(bytes, 28);
             self.reported.store(handle, Ordering::Release);

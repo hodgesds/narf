@@ -264,11 +264,14 @@ pub(crate) const WORKINGSET: u32 = 1 << 24;
 pub(crate) const SWAPCACHE: u32 = 1 << 23;
 /// Nobody but the swap cache has it, so it is not one of a program's.
 pub(crate) const SWAPCACHE_ONLY: u32 = 1 << 22;
+/// It is in the swap cache, and its one mapping may write to it, so that it need not be as it
+/// is in its slot.
+pub(crate) const SWAPCACHE_WRITABLE: u32 = 1 << 21;
 /// It counts as [`NodeItem::ShmemStays`].
-pub(crate) const SHMEM_STAYS: u32 = 1 << 21;
+pub(crate) const SHMEM_STAYS: u32 = 1 << 20;
 /// A file of shared memory has it, and each mapping of it has a reference of its own
 /// ([`crate::shmem`]).
-pub(crate) const SHMEM_COUNTED: u32 = 1 << 20;
+pub(crate) const SHMEM_COUNTED: u32 = 1 << 19;
 const MEMCG_MASK: u32 = SHMEM_COUNTED - 1;
 
 /// The word of a frame that holds `kind` and is charged to `memcg`, or 0 for none.
@@ -279,7 +282,13 @@ pub(crate) const fn frame_word(memcg: u32, kind: PageKind) -> u32 {
 /// The word of a frame of a graphics buffer, which is shared memory and charged to
 /// nobody.
 pub(crate) const fn graphics_word() -> u32 {
-    frame_word(0, PageKind::Shmem) | GRAPHICS | SHMEM_STAYS
+    of_graphics(frame_word(0, PageKind::Shmem))
+}
+
+/// `word` for a frame of a graphics buffer. Nothing takes its pages to swap: its driver
+/// purges them.
+pub(crate) const fn of_graphics(word: u32) -> u32 {
+    word | GRAPHICS | SHMEM_STAYS
 }
 
 /// What the frame of a program at `phys` holds. `None` for one of the kernel.

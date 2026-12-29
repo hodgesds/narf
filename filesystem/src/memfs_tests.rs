@@ -2496,6 +2496,68 @@ kernel_test_in!(
     smoke_memfs_readdir_offsets_follow_simple_offset
 );
 
+/// `shmem_rename2` with `RENAME_WHITEOUT`: the old name becomes the character
+/// device 0/0, of the owner asked for, with a readdir position of its own; for a
+/// file and a directory, in one directory and between two. A refused rename
+/// leaves none, nor its charge for an inode.
+fn smoke_memfs_rename_whiteout() -> TestResult {
+    use crate::{DirOps, FileType, FsError};
+    let fs = MemFs::new("rename-whiteout");
+    let root = fs.root();
+    let Some(Ok(other)) = poll_once(root.mkdir("other")) else {
+        return TestResult::Fail("mkdir failed");
+    };
+    let made = ["a", "b", "c"]
+        .iter()
+        .all(|name| matches!(poll_once(root.create(name)), Some(Ok(_))));
+    if !made || !matches!(poll_once(root.mkdir("d")), Some(Ok(_))) {
+        return TestResult::Fail("create failed");
+    }
+    let owner = (1000, 1001);
+    let is_whiteout = |name: &str| {
+        root.lookup(name).is_some_and(|node| {
+            node.stat().mode.file_type == FileType::Special
+                && node.stat().mode.perms == 0
+                && node.rdev() == 0
+                && node.owners() == owner
+                && node.open_instance_checked(false).err() == Some(FsError::NoDeviceAddress)
+        })
+    };
+    let rename = |old: &str, dir: &dyn DirOps, new: &str, noreplace: bool| {
+        poll_once(root.rename_whiteout(old, dir, new, noreplace, owner))
+    };
+    if rename("a", &*root, "b", true) != Some(Err(FsError::Busy))
+        || rename("absent", &*root, "b", false) != Some(Err(FsError::NotFound))
+        || is_whiteout("a")
+        || root.lookup("absent").is_some()
+    {
+        return TestResult::Fail("a refused rename changed something");
+    }
+    for (old, dir, new) in [
+        ("a", &root, "b"),
+        ("b", &root, "e"),
+        ("c", &other, "c"),
+        ("d", &other, "d"),
+    ] {
+        if rename(old, &**dir, new, false) != Some(Ok(())) {
+            return TestResult::Fail("a rename with a whiteout failed");
+        }
+        if !is_whiteout(old) || (dir.lookup(new).is_none() && dir.lookup_dir(new).is_none()) {
+            return TestResult::Fail("a name is missing after the rename");
+        }
+    }
+    let Some(Ok(entries)) = poll_once(root.readdir_async(crate::DIR_POS_FIRST, 64)) else {
+        return TestResult::Fail("readdir_async failed");
+    };
+    // Newest first: each whiteout is younger than the name moved with it.
+    let names = entries.iter().map(|entry| entry.name.as_str());
+    if !names.eq(["d", "c", "b", "e", "a", "other"]) {
+        return TestResult::Fail("a whiteout has not a readdir position of its own");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/memfs", smoke_memfs_rename_whiteout);
+
 /// `lock_rename`'s trap: a directory cannot move below itself, nor a name onto
 /// a directory that holds it, at any depth and after other moves; and the
 /// refused rename changes nothing.

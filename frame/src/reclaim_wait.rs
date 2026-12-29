@@ -754,7 +754,7 @@ mod tests {
         let asked = |mode, user| {
             set_zone_reclaim_mode(mode);
             ASKED.store(0, Ordering::Relaxed);
-            let resolved = demand_page(&space, VirtAddr::new(VA), user).is_ok();
+            let resolved = demand_page(&space, VirtAddr::new(VA), user, false).is_ok();
             (resolved, ASKED.load(Ordering::Relaxed))
         };
         let seen = [asked(1, true), asked(5, true), asked(5, false)];

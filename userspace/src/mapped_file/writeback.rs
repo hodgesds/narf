@@ -358,7 +358,7 @@ pub(super) struct FairLock {
 struct FairState {
     held: bool,
     /// Waiters in arrival order: ticket and the waker to call.
-    queue: alloc::collections::VecDeque<(u64, Option<Waker>)>,
+    queue: narf_lib::tcb_map::TcbQueue<(u64, Option<Waker>)>,
     /// Ticket the lock was handed to and not yet claimed, if any.
     granted: Option<u64>,
     next_ticket: u64,
@@ -369,7 +369,7 @@ impl FairLock {
         Self {
             state: IrqSafeSpinLock::new(FairState {
                 held: false,
-                queue: alloc::collections::VecDeque::new(),
+                queue: narf_lib::tcb_map::TcbQueue::new(),
                 granted: None,
                 next_ticket: 0,
             }),
@@ -2072,13 +2072,45 @@ pub(crate) fn fallocate_serialized<R>(
 
 /// Every file with an entry on `device` (`None`: on any device).
 fn files_on(device: Option<u64>) -> Vec<(Arc<CachedFile>, Arc<dyn FileOps>)> {
-    let pages = SHARED_FILE_PAGES.lock();
-    pages
-        .files
-        .iter()
-        .filter(|(identity, _)| device.is_none_or(|device| identity.device == device))
-        .map(|(_, slot)| writer_of(slot))
-        .collect()
+    let there = |identity: &SharedFileIdentity| device.is_none_or(|at| identity.device == at);
+    narf_lib::sync::snapshot_pre_reserved(
+        || SHARED_FILE_PAGES.lock(),
+        |pages| pages.files.keys().filter(|file| there(file)).count(),
+        |pages, out| {
+            let files = pages.files.iter().filter(|(file, _)| there(file));
+            out.extend(files.map(|(_, slot)| writer_of(slot)));
+        },
+    )
+}
+
+/// Take the entries that `is_it` says yes to out of the table. There may be one
+/// for every file, so the lists are allocated with its lock free.
+fn take_slots(is_it: impl Fn(&SharedFileIdentity, &FileSlot) -> bool) -> Vec<FileSlot> {
+    let listed = narf_lib::sync::snapshot_pre_reserved(
+        || SHARED_FILE_PAGES.lock(),
+        |pages| {
+            let files = pages.files.iter();
+            files.filter(|(file, slot)| is_it(file, slot)).count()
+        },
+        |pages, out| {
+            let files = pages.files.iter();
+            let these = files.filter(|(file, slot)| is_it(file, slot));
+            out.extend(these.map(|(file, _)| *file));
+        },
+    );
+    let mut taken = Vec::with_capacity(listed.len());
+    let mut pages = SHARED_FILE_PAGES.lock();
+    for file in listed {
+        // It may have come into use since.
+        if pages
+            .files
+            .get(&file)
+            .is_some_and(|slot| is_it(&file, slot))
+        {
+            taken.extend(pages.remove_slot(file));
+        }
+    }
+    taken
 }
 
 /// `sync(2)`, `syncfs(2)`, an unmount, a shutdown: commit every dirty
@@ -2206,20 +2238,9 @@ pub(crate) fn forget_device(device: u64) {
             break;
         }
     }
-    let gone: Vec<FileSlot> = {
-        let mut pages = SHARED_FILE_PAGES.lock();
-        let identities: Vec<SharedFileIdentity> = pages
-            .files
-            .iter()
-            .filter(|(identity, slot)| identity.device == device && slot.held == 0)
-            .map(|(identity, _)| *identity)
-            .collect();
-        identities
-            .into_iter()
-            .filter_map(|identity| pages.remove_slot(identity))
-            .collect()
-    };
-    drop(gone);
+    drop(take_slots(|identity, slot| {
+        identity.device == device && slot.held == 0
+    }));
     if lost != 0 {
         use core::fmt::Write as _;
         let _ = writeln!(
@@ -2231,20 +2252,7 @@ pub(crate) fn forget_device(device: u64) {
 
 /// Drop every entry nothing needs any more.
 fn collect_unused() {
-    let unused: Vec<FileSlot> = {
-        let mut pages = SHARED_FILE_PAGES.lock();
-        let identities: Vec<SharedFileIdentity> = pages
-            .files
-            .iter()
-            .filter(|(_, slot)| slot_is_unused(slot))
-            .map(|(identity, _)| *identity)
-            .collect();
-        identities
-            .into_iter()
-            .filter_map(|identity| pages.remove_slot(identity))
-            .collect()
-    };
-    drop(unused);
+    drop(take_slots(|_, slot| slot_is_unused(slot)));
 }
 
 /// Give up on `identity`'s unmapped dirty pages. Returns how many were
@@ -2424,15 +2432,17 @@ async fn background_pass() {
 
     // Pages nobody maps: all of them. They cannot change any more, and they
     // are memory the cache cannot release until they are on the file.
-    let idle: Vec<(Arc<CachedFile>, Arc<dyn FileOps>)> = {
-        let pages = SHARED_FILE_PAGES.lock();
-        pages
-            .files
-            .values()
-            .filter(|slot| slot.idle_dirty != 0)
-            .map(writer_of)
-            .collect()
-    };
+    let idle = narf_lib::sync::snapshot_pre_reserved(
+        || SHARED_FILE_PAGES.lock(),
+        |pages| {
+            let slots = pages.files.values();
+            slots.filter(|slot| slot.idle_dirty != 0).count()
+        },
+        |pages, out: &mut Vec<(Arc<CachedFile>, Arc<dyn FileOps>)>| {
+            let slots = pages.files.values();
+            out.extend(slots.filter(|slot| slot.idle_dirty != 0).map(writer_of));
+        },
+    );
     for (file, ops) in idle {
         if backing_off(&file) {
             continue;

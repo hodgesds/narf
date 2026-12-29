@@ -41,6 +41,9 @@ pub struct MemcgUsage {
     pub max: u64,
     /// Page cache charged here and below, tmpfs not counted.
     pub file: u64,
+    /// Objects charged here and below that a cache can let go of
+    /// ([`KernelItem::SlabReclaimable`]).
+    pub slab: u64,
 }
 
 /// What the memory controller provides. Cgroups go by their
@@ -287,6 +290,30 @@ fn has_file(id: u32) -> bool {
         .is_some_and(|usage| usage.file != 0)
 }
 
+/// `fn(id, pages)`: have the caches of objects that are charged to cgroup `id` and below
+/// let go of `pages` pages of them. Returns the pages that went.
+pub type SlabReclaimer = fn(id: u32, pages: usize) -> usize;
+
+static SLAB_RECLAIMER: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the part of cgroup reclaim that the cache of names and inodes has.
+pub fn register_slab_reclaimer(reclaimer: SlabReclaimer) {
+    SLAB_RECLAIMER.store(reclaimer as usize, Ordering::Release);
+}
+
+/// `shrink_slab_memcg`.
+fn reclaim_slab(id: u32, pages: usize) -> usize {
+    let reclaimer = SLAB_RECLAIMER.load(Ordering::Acquire);
+    let usage = ops().and_then(|ops| (ops.usage)(id));
+    if reclaimer == 0 || pages == 0 || usage.is_none_or(|usage| usage.slab == 0) {
+        return 0;
+    }
+    // SAFETY: stored only by `register_slab_reclaimer`, from a `SlabReclaimer`; the round
+    // trip through `usize` keeps the pointer.
+    let reclaimer: SlabReclaimer = unsafe { core::mem::transmute(reclaimer) };
+    reclaimer(id, pages)
+}
+
 fn reclaim_file(ctx: &ReclaimCtx, priority: u32) -> FileReclaimed {
     let reclaimer = FILE_RECLAIMER.load(Ordering::Acquire);
     if reclaimer == 0 || ctx.target_pages == 0 || !has_file(ctx.memcg as u32) {
@@ -327,14 +354,6 @@ pub fn count_faults(major: bool, count: u64) {
 /// Without memory cgroups there is nowhere to count.
 #[cfg(not(feature = "cgroup"))]
 pub fn count_faults(_major: bool, _count: u64) {}
-
-/// `bytes` bytes that cgroup `id` is charged for hold `item` on `node`, or not any more.
-#[cfg(feature = "cgroup")]
-pub(crate) fn count_kernel(id: u32, node: usize, item: KernelItem, bytes: i64) {
-    if let Some(ops) = ops().filter(|_| id != 0 && bytes != 0) {
-        (ops.count_kernel)(id, node, item, bytes);
-    }
-}
 
 /// What [`crate::active`] counted for the pages of cgroup `id`.
 pub(crate) fn count_active(id: u32, node: usize, kind: PageKind, pages: i64) {
@@ -417,6 +436,7 @@ fn reclaim(
         reclaim_file(&ctx.with_target(pages.saturating_sub(freed)), priority)
     };
     freed += more.freed;
+    freed += reclaim_slab(id, pages.saturating_sub(freed));
     let dirty = freed < pages && (file.dirty || more.dirty);
     if dirty {
         crate::reclaim::wake_flushers();

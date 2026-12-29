@@ -133,6 +133,32 @@ fn parse_sockaddr_can(addr: &SockAddr) -> Result<CanAddr, SocketOpResult> {
     })
 }
 
+/// `future`, unless a signal comes first (`None`). Nothing is
+/// waited for where the caller cannot sleep.
+fn wait_interruptible<F: core::future::Future>(future: F) -> Option<Option<F::Output>> {
+    narf_scheduler::stackful::current_stackful_waker()?;
+    crate::handlers::poll_blocking(narf_filesystem::killable::interruptible(future))
+}
+
+/// `isotp_sendmsg`, which waits for the end of the transfer
+/// with `CAN_ISOTP_WAIT_TX_DONE`.
+fn isotp_send(sock: &CanSock, buf: &[u8]) -> SocketOpResult {
+    let gen = match sock.isotp_start(buf) {
+        Ok(Some(gen)) => gen,
+        Ok(None) => return SocketOpResult::Ok(buf.len() as u64),
+        Err(e) => return sock_err(e),
+    };
+    match wait_interruptible(sock.isotp_sent(gen)) {
+        Some(Some(Err(e))) => sock_err(e),
+        // "err_event_drop": a signal ends the transfer.
+        Some(None) => {
+            sock.isotp_abandon(gen);
+            SocketOpResult::Err(SockError::Restart)
+        }
+        Some(Some(Ok(()))) | None => SocketOpResult::Ok(buf.len() as u64),
+    }
+}
+
 impl SocketFile {
     /// Protocol create past `validate_socket_create`'s
     /// checks: join the framework's socket fan-out in this
@@ -188,6 +214,9 @@ impl SocketFile {
                     },
                     None => None,
                 };
+                if sock.protocol() == CAN_ISOTP {
+                    return isotp_send(&sock, buf);
+                }
                 match sock.send_msg(buf, addr) {
                     Ok(n) => SocketOpResult::Ok(n as u64),
                     Err(e) => sock_err(e),
@@ -280,7 +309,7 @@ impl SocketFile {
     fn can_isotp_setsockopt(&self, sock: &CanSock, name: u32, value: &[u8]) -> Result<(), i32> {
         match name {
             can::isotp::OPTS => {
-                if value.len() < 12 {
+                if value.len() != 12 {
                     return Err(can::errno::EINVAL);
                 }
                 sock.set_isotp_options(can::IsotpOptions {
@@ -293,7 +322,7 @@ impl SocketFile {
                 })
             }
             can::isotp::RECV_FC => {
-                if value.len() < 3 {
+                if value.len() != 3 {
                     return Err(can::errno::EINVAL);
                 }
                 sock.set_isotp_fc_options(can::IsotpFcOptions {
@@ -302,14 +331,14 @@ impl SocketFile {
                     wftmax: value[2],
                 })
             }
-            can::isotp::TX_STMIN | can::isotp::RX_STMIN => match read_int(value) {
-                Some(us) if us >= 0 => {
-                    sock.set_isotp_stmin(name == can::isotp::TX_STMIN, us as u32)
+            can::isotp::TX_STMIN | can::isotp::RX_STMIN => match value.try_into() {
+                Ok(ns) => {
+                    sock.set_isotp_stmin(name == can::isotp::TX_STMIN, u32::from_ne_bytes(ns))
                 }
-                _ => Err(can::errno::EINVAL),
+                Err(_) => Err(can::errno::EINVAL),
             },
             can::isotp::LL_OPTS => {
-                if value.len() < 3 {
+                if value.len() != 3 {
                     return Err(can::errno::EINVAL);
                 }
                 sock.set_isotp_ll_options(can::IsotpLlOptions {
@@ -436,15 +465,15 @@ impl SocketFile {
                 put_bytes(buf, &[fc.bs, fc.stmin, fc.wftmax])
             }
             can::isotp::TX_STMIN | can::isotp::RX_STMIN => {
-                let Some((tx_us, rx_us)) = sock.isotp_stmin() else {
+                let Some((tx_ns, rx_ns)) = sock.isotp_stmin() else {
                     return SocketOpResult::Err(SockError::NoProtoOpt);
                 };
                 put_int(
                     buf,
                     if name == can::isotp::TX_STMIN {
-                        tx_us as i32
+                        tx_ns as i32
                     } else {
-                        rx_us as i32
+                        rx_ns as i32
                     },
                 )
             }
@@ -488,6 +517,14 @@ impl SocketFile {
                 None => SocketOpResult::Err(SockError::NoProtoOpt),
             },
             _ => SocketOpResult::Err(SockError::NoProtoOpt),
+        }
+    }
+
+    /// `isotp_release`: "best-effort: wait for a running pdu to
+    /// finish", until a signal comes.
+    pub(super) fn finish_can_sending(&self) {
+        if let Some(sock) = self.can_sock().filter(|sock| sock.is_isotp_sending()) {
+            let _ = wait_interruptible(sock.isotp_idle());
         }
     }
 

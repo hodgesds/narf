@@ -567,9 +567,20 @@ impl Iterator for SgIter {
 /// Snapshot of the per-page phys list, for the syscall handler
 /// that installs the user-VA mapping.
 pub fn frames_of(handle: u64) -> Option<Vec<PhysAddr>> {
-    let g = REGISTRY.lock();
+    let mut pages = Vec::new();
+    // Room for as many pages as the region has, made with the lock free.
+    let g = narf_lib::sync::lock_with_room(
+        || REGISTRY.lock(),
+        &mut pages,
+        |registry| {
+            let entry = registry.as_ref().and_then(|r| fixed_region(r, handle));
+            entry.map_or(0, |e| e.frames.len())
+        },
+    );
     let e = fixed_region(g.as_ref()?, handle)?;
-    Some(e.frames.iter().copied().map(PhysAddr::new).collect())
+    pages.extend(e.frames.iter().copied().map(PhysAddr::new));
+    drop(g);
+    Some(pages)
 }
 
 /// Total length (page-rounded) of the region.
@@ -707,17 +718,16 @@ pub fn count() -> usize {
 
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    let mut frames: Vec<u64> = {
-        let mut registry = REGISTRY.lock();
-        core::mem::take(&mut *registry)
-            .unwrap_or_default()
-            .entries
-            .into_iter()
-            .filter(|(_, entry)| entry.object.is_none())
-            .flat_map(|(_, entry)| entry.frames)
-            .filter(|phys| *phys != 0)
-            .collect()
-    };
+    // What is in it is dropped after the lock.
+    let registry = core::mem::take(&mut *REGISTRY.lock());
+    let mut frames: Vec<u64> = registry
+        .unwrap_or_default()
+        .entries
+        .into_values()
+        .filter(|entry| entry.object.is_none())
+        .flat_map(|entry| entry.frames)
+        .filter(|phys| *phys != 0)
+        .collect();
     for shard in &ANONYMOUS_PAGES {
         let refs = core::mem::take(&mut *shard.refs.lock());
         if let Some(refs) = refs {

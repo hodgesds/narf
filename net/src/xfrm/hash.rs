@@ -169,18 +169,16 @@ impl<T: Hashed<N>, const N: usize> Table<T, N> {
         &mut self.slots[at as usize].item
     }
 
-    /// Take out the entries for which `gone` holds.
-    pub(super) fn drain(&mut self, mut gone: impl FnMut(&T) -> bool) -> Vec<T> {
-        let mut out = Vec::new();
+    /// Take out the entries for which `gone` holds, and give them to `taken`.
+    pub(super) fn drain(&mut self, mut gone: impl FnMut(&T) -> bool, mut taken: impl FnMut(T)) {
         let mut at = 0;
         while let Some(slot) = self.slots.get(at) {
             if gone(&slot.item) {
-                out.push(self.remove(at as u32));
+                taken(self.remove(at as u32));
             } else {
                 at += 1;
             }
         }
-        out
     }
 
     /// The key of the entry at `at` changed for `chain`.

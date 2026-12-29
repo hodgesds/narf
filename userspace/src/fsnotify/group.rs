@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::readiness::WaitQueue;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_memory::KernelCharge;
 
 use super::mark::{self, Mark};
 use super::object::Object;
@@ -46,6 +47,12 @@ pub(crate) struct Group {
 }
 
 impl Group {
+    /// The charge for a new one, which goes with its queue. `None`: the memory cgroup of the
+    /// current task has no room for it.
+    pub(crate) fn memory() -> Option<KernelCharge> {
+        KernelCharge::current(size_of::<Self>() as u64)
+    }
+
     pub(crate) fn new(priority: Priority, kind: Kind) -> Arc<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         Arc::new(Self {
@@ -73,7 +80,11 @@ impl Group {
 
     /// All marks, in the order of what they are on.
     pub(crate) fn all_marks(&self) -> Vec<Arc<Mark>> {
-        self.marks.lock().values().cloned().collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.marks.lock(),
+            |marks| marks.len(),
+            |marks, all| all.extend(marks.values().cloned()),
+        )
     }
 
     /// `ops->freeing_mark`: `mark` has just ended.
@@ -110,6 +121,10 @@ pub(crate) trait Queued: Sized {
     /// `group->overflow_event`. Allocates nothing.
     fn overflow() -> Self;
     fn is_overflow(&self) -> bool;
+    /// The bytes that it takes.
+    fn bytes(&self) -> usize;
+    /// Have `memory`, which is charged for it, as long as it is there.
+    fn hold(&mut self, memory: KernelCharge);
     /// Let an event that waits say what `self` says as well, if one can.
     fn merge_into(&self, queue: &mut VecDeque<Self>) -> bool;
 }
@@ -135,13 +150,17 @@ struct Waiting<E> {
 /// The events of a group that nobody has read yet.
 pub(crate) struct Queue<E> {
     waiting: IrqSafeSpinLock<Waiting<E>>,
+    /// The charge of the group. The cgroup that has it pays for the events too
+    /// (`group->memcg`), whoever causes them.
+    memory: KernelCharge,
     /// `group->max_events`.
     max: usize,
 }
 
 impl<E: Queued> Queue<E> {
-    pub(crate) const fn new(max: usize) -> Self {
+    pub(crate) fn new(max: usize, memory: KernelCharge) -> Self {
         Self {
+            memory,
             waiting: IrqSafeSpinLock::new(Waiting {
                 events: VecDeque::new(),
                 overflowed: false,
@@ -153,14 +172,23 @@ impl<E: Queued> Queue<E> {
 
     /// `fsnotify_insert_event`. Whoever puts anything but [`Put::Merged`] or
     /// [`Put::Lost`] wakes the readers. Memory is taken and given back outside the
-    /// lock.
-    pub(crate) fn put(&self, event: E) -> Put {
+    /// lock. An event that the cgroup of the group has no room for is lost like one that
+    /// finds the queue full, unless that has no limit.
+    pub(crate) fn put(&self, mut event: E) -> Put {
+        let bytes = event.bytes() as u64;
+        let memory = if self.max == usize::MAX {
+            Some(self.memory.more_anyway(bytes))
+        } else {
+            self.memory.more(bytes)
+        };
+        let has_room = memory.is_some();
+        event.hold(memory.unwrap_or_default());
         loop {
             let mut waiting = self.waiting.lock();
             if waiting.closed {
                 return Put::Lost;
             }
-            let is_full = waiting.events.len() >= self.max;
+            let is_full = !has_room || waiting.events.len() >= self.max;
             if is_full && waiting.overflowed {
                 return Put::Lost;
             }

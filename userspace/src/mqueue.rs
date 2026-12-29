@@ -115,6 +115,7 @@ fn mq_errno(error: narf_filesystem::MqueueError) -> i64 {
         MqueueError::MessageTooLarge => EMSGSIZE,
         MqueueError::WouldBlock => EAGAIN,
         MqueueError::Busy => 16,
+        MqueueError::NoMemory => ENOMEM,
     }
 }
 

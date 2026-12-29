@@ -27,6 +27,7 @@ use crate::format::{self, BtrfsKey};
 use crate::inode::InodeItem;
 use crate::out_of_line::boxed;
 use crate::volume::BtrfsVolume;
+use crate::write::RenameOpts;
 
 /// Linux `STATX_BASIC_STATS` — the fields this driver populates.
 const STATX_BASIC_STATS: u32 = 0x7ff;
@@ -1151,6 +1152,199 @@ impl<B: BlockDevice + 'static> BtrfsNode<B> {
         }
     }
 
+    /// Move `old_name` to `new_name` in `new_dir`, a directory of the same
+    /// filesystem, and for an inode of the same subvolume.
+    async fn rename_into(
+        &self,
+        old_name: &str,
+        new_dir: &dyn DirOps,
+        new_name: &str,
+        opts: RenameOpts,
+    ) -> Result<(), FsError> {
+        let dest = new_dir
+            .as_any()
+            .and_then(|a| a.downcast_ref::<BtrfsNode<B>>())
+            .ok_or(FsError::CrossDevice)?;
+        let _source_path_mutation = narf_filesystem::begin_path_mutation(self, &[old_name]);
+        let _destination_path_mutation = narf_filesystem::begin_path_mutation(dest, &[new_name]);
+        self.rename_between(old_name, dest, new_name, opts).await
+    }
+
+    /// `btrfs_rename`: [`Self::rename_into`] with the paths marked as changing.
+    async fn rename_between(
+        &self,
+        old_name: &str,
+        dest: &Self,
+        new_name: &str,
+        opts: RenameOpts,
+    ) -> Result<(), FsError> {
+        let vol = self.write_volume()?;
+        let dest_vol = dest.write_volume()?;
+        if !Arc::ptr_eq(vol.core(), dest_vol.core()) {
+            return Err(FsError::CrossDevice);
+        }
+        let one_tree = vol.fs_tree_id() == dest_vol.fs_tree_id();
+        let mut victims = Vec::new();
+        let result = async {
+            // Also within one directory: the two names may both be
+            // directories. With it held, nobody else locks two unrelated
+            // directories, such as two of different subvolumes.
+            let _rename = crate::volume::killable(vol.rename_lock().lock()).await?;
+            let dirs = if !one_tree {
+                alloc::vec![Arc::clone(&self.anchor), Arc::clone(&dest.anchor)]
+            } else if dest.ino == self.ino {
+                alloc::vec![Arc::clone(&self.anchor)]
+            } else {
+                Vec::from(self.two_dirs_in_order(&vol, dest).await?)
+            };
+            let mut _dir_guards = Vec::with_capacity(dirs.len());
+            for dir in &dirs {
+                _dir_guards.push(crate::volume::killable(dir.content_lock.lock()).await?);
+            }
+            let source = self.find_child(old_name).await?;
+            let subvol = source.location.item_type != format::INODE_ITEM_KEY;
+            // "we only allow rename subvolume link between subvolumes"
+            if !one_tree && !subvol {
+                return Err(FsError::CrossDevice);
+            }
+            let moved = self.named_anchor(&vol, old_name).await?;
+            let replaced = dest.named_anchor(&dest_vol, new_name).await?;
+            // `do_renameat2`'s `trap` tests, before either inode is
+            // locked: one that is an ancestor of a directory held here
+            // would be locked child first, against an rmdir coming down.
+            // In one directory neither can be, and between two subvolumes the
+            // one replaced has at least the other subvolume in it.
+            if one_tree && dest.ino != self.ino {
+                if let Some(moved) = &moved {
+                    if crate::write::is_live_ancestor(&vol, moved.ino(), dest.ino).await? {
+                        return Err(FsError::InvalidData);
+                    }
+                }
+                if let Some(replaced) = &replaced {
+                    if crate::write::is_live_ancestor(&vol, replaced.ino(), self.ino).await? {
+                        return Err(FsError::Busy); // -ENOTEMPTY
+                    }
+                }
+            }
+            let mut children = sorted_anchors(moved.into_iter().chain(replaced).collect());
+            // A damaged directory may name itself.
+            children.retain(|child| dirs.iter().all(|dir| !Arc::ptr_eq(dir, child)));
+            let mut _child_guards = Vec::with_capacity(children.len());
+            for child in &children {
+                _child_guards.push(crate::volume::killable(child.content_lock.lock()).await?);
+            }
+            victims.extend(children.iter().map(|child| child.ino()));
+            if subvol {
+                if !dest_vol.admits_writes() {
+                    return Err(FsError::ReadOnly);
+                }
+                let (old, new) = ((self.ino, old_name), (dest.ino, new_name));
+                autogrow!(
+                    admin,
+                    vol,
+                    crate::write::exchange::rename_subvol(&vol, old, &dest_vol, new, opts).await
+                )
+            } else if dest.ino == self.ino {
+                autogrow!(
+                    namespace,
+                    vol,
+                    crate::write::rename_same_dir(&vol, self.ino, old_name, new_name, opts).await
+                )
+            } else {
+                autogrow!(
+                    namespace,
+                    vol,
+                    crate::write::rename_cross_dir(
+                        &vol, self.ino, dest.ino, old_name, new_name, opts
+                    )
+                    .await
+                )
+            }
+        }
+        .await;
+        // A replaced target's last link.
+        dest_vol.evict_unlinked(&victims).await;
+        result
+    }
+
+    /// `btrfs_rename_exchange`: `old_name` and `new_name` of `new_dir` swap what
+    /// they lead to. The other directory may be in another subvolume of the
+    /// filesystem when both names lead to subvolumes.
+    async fn exchange_with(
+        &self,
+        old_name: &str,
+        new_dir: &dyn DirOps,
+        new_name: &str,
+    ) -> Result<(), FsError> {
+        let dest = new_dir
+            .as_any()
+            .and_then(|a| a.downcast_ref::<BtrfsNode<B>>())
+            .ok_or(FsError::CrossDevice)?;
+        let vol = self.write_volume()?;
+        let dest_vol = dest.write_volume()?;
+        if !Arc::ptr_eq(vol.core(), dest_vol.core()) {
+            return Err(FsError::CrossDevice);
+        }
+        let _source_path_mutation = narf_filesystem::begin_path_mutation(self, &[old_name]);
+        let _destination_path_mutation = narf_filesystem::begin_path_mutation(dest, &[new_name]);
+        // With the rename lock held, nobody else locks two unrelated
+        // directories, such as two of different subvolumes.
+        let _rename = crate::volume::killable(vol.rename_lock().lock()).await?;
+        let one_tree = vol.fs_tree_id() == dest_vol.fs_tree_id();
+        let dirs = if !one_tree {
+            alloc::vec![Arc::clone(&self.anchor), Arc::clone(&dest.anchor)]
+        } else if dest.ino == self.ino {
+            alloc::vec![Arc::clone(&self.anchor)]
+        } else {
+            Vec::from(self.two_dirs_in_order(&vol, dest).await?)
+        };
+        let mut _dir_guards = Vec::with_capacity(dirs.len());
+        for dir in &dirs {
+            _dir_guards.push(crate::volume::killable(dir.content_lock.lock()).await?);
+        }
+        let subvols = [
+            self.find_child(old_name).await?.location.item_type != format::INODE_ITEM_KEY,
+            dest.find_child(new_name).await?.location.item_type != format::INODE_ITEM_KEY,
+        ];
+        if !one_tree && subvols != [true, true] {
+            return Err(FsError::CrossDevice);
+        }
+        let moved = self.named_anchor(&vol, old_name).await?;
+        let other = dest.named_anchor(&dest_vol, new_name).await?;
+        // `do_renameat2`'s `trap` tests, before either inode is locked: one
+        // that is an ancestor of a directory held here would be locked child
+        // first, against an rmdir coming down.
+        for (child, into) in [(&moved, dest.ino), (&other, self.ino)] {
+            if let Some(child) = child {
+                if crate::write::is_live_ancestor(&vol, child.ino(), into).await? {
+                    return Err(FsError::InvalidData);
+                }
+            }
+        }
+        let children = sorted_anchors(moved.into_iter().chain(other).collect());
+        let mut _child_guards = Vec::with_capacity(children.len());
+        for child in &children {
+            _child_guards.push(crate::volume::killable(child.content_lock.lock()).await?);
+        }
+        if !dest_vol.admits_writes() {
+            return Err(FsError::ReadOnly);
+        }
+        let (old, new) = ((self.ino, old_name), (dest.ino, new_name));
+        if subvols == [false, false] {
+            autogrow!(
+                namespace,
+                vol,
+                crate::write::exchange::exchange_inodes(&vol, old, new).await
+            )
+        } else {
+            autogrow!(
+                admin,
+                vol,
+                crate::write::exchange::exchange_subvols(&vol, old, &dest_vol, new).await
+            )
+        }
+    }
+
     /// This directory's and `dest`'s anchors in the order their locks are
     /// taken: an ancestor before its descendant (Linux `lock_two_directories`),
     /// as every operation inside one directory locks it before a directory it
@@ -1336,6 +1530,20 @@ impl<B: BlockDevice + 'static> FileOps for BtrfsNode<B> {
     /// For [`DirOps::link_node`], which has to know its own files.
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         Some(self)
+    }
+
+    /// `st_rdev`. An overlay knows a whiteout by it.
+    fn rdev(&self) -> u64 {
+        let (major, minor) = self.inode().rdev_major_minor();
+        narf_filesystem::devfs::linux_makedev(major, minor)
+    }
+
+    /// `chrdev_open`: no driver has the number of a whiteout, 0/0.
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        if self.stat().mode.file_type == FileType::Special && self.rdev() == 0 {
+            return Err(FsError::NoDeviceAddress);
+        }
+        Ok(None)
     }
 
     /// Stored file data: no `.poll`, so `epoll_ctl` refuses it. Decided per
@@ -2114,26 +2322,8 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
     fn rename<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let _path_mutation = narf_filesystem::begin_path_mutation(self, &[old_name, new_name]);
-            let vol = self.write_volume()?;
-            let mut victims = Vec::new();
-            let result = async {
-                // The two names may both be directories.
-                let _rename = crate::volume::killable(vol.rename_lock().lock()).await?;
-                namespace_locks!(
-                    vol,
-                    dir: self,
-                    children: [(self, old_name), (self, new_name)] => victims
-                );
-                autogrow!(
-                    namespace,
-                    vol,
-                    crate::write::rename_same_dir(&vol, self.ino, old_name, new_name).await
-                )
-            }
-            .await;
-            // A replaced target's last link.
-            vol.evict_unlinked(&victims).await;
-            result
+            self.rename_between(old_name, self, new_name, RenameOpts::default())
+                .await
         })
     }
 
@@ -2144,81 +2334,39 @@ impl<B: BlockDevice + 'static> DirOps for BtrfsNode<B> {
         new_name: &'a str,
         flags: u32,
     ) -> FsFuture<'a, ()> {
-        Box::pin(async move {
-            if flags != 0 {
-                return Err(FsError::Unsupported); // RENAME_NOREPLACE/EXCHANGE unhandled
-            }
-            // The destination must be a btrfs directory on the *same*
-            // filesystem and in the same subvolume tree (#3275): a
-            // rename across subvolumes is EXDEV in Linux, even in
-            // one mount.
-            let dest = new_dir
-                .as_any()
-                .and_then(|a| a.downcast_ref::<BtrfsNode<B>>())
-                .ok_or(FsError::CrossDevice)?;
-            if dest.tree_id != self.tree_id {
-                return Err(FsError::CrossDevice);
-            }
-            let vol = self.write_volume()?;
-            let dest_vol = dest.volume()?;
-            if !Arc::ptr_eq(vol.core(), dest_vol.core()) {
-                return Err(FsError::CrossDevice);
-            }
-            let _source_path_mutation = narf_filesystem::begin_path_mutation(self, &[old_name]);
-            let _destination_path_mutation =
-                narf_filesystem::begin_path_mutation(dest, &[new_name]);
-            let mut victims = Vec::new();
-            let result = async {
-                let _rename = crate::volume::killable(vol.rename_lock().lock()).await?;
-                if dest.ino == self.ino {
-                    namespace_locks!(
-                        vol,
-                        dir: self,
-                        children: [(self, old_name), (dest, new_name)] => victims
-                    );
-                    return autogrow!(
-                        namespace,
-                        vol,
-                        crate::write::rename_same_dir(&vol, self.ino, old_name, new_name).await
-                    );
-                }
-                let dirs = self.two_dirs_in_order(&vol, dest).await?;
-                let mut _dir_guards = Vec::with_capacity(dirs.len());
-                for dir in &dirs {
-                    _dir_guards.push(crate::volume::killable(dir.content_lock.lock()).await?);
-                }
-                let moved = self.named_anchor(&vol, old_name).await?;
-                let replaced = dest.named_anchor(&vol, new_name).await?;
-                // `do_renameat2`'s `trap` tests, before either inode is
-                // locked: one that is an ancestor of a directory held here
-                // would be locked child first, against an rmdir coming down.
-                if let Some(moved) = &moved {
-                    if crate::write::is_live_ancestor(&vol, moved.ino(), dest.ino).await? {
-                        return Err(FsError::InvalidData);
-                    }
-                }
-                if let Some(replaced) = &replaced {
-                    if crate::write::is_live_ancestor(&vol, replaced.ino(), self.ino).await? {
-                        return Err(FsError::Busy); // -ENOTEMPTY
-                    }
-                }
-                let children = sorted_anchors(moved.into_iter().chain(replaced).collect());
-                let mut _child_guards = Vec::with_capacity(children.len());
-                for child in &children {
-                    _child_guards.push(crate::volume::killable(child.content_lock.lock()).await?);
-                }
-                victims.extend(children.iter().map(|child| child.ino()));
-                autogrow!(
-                    namespace,
-                    vol,
-                    crate::write::rename_cross_dir(&vol, self.ino, dest.ino, old_name, new_name)
-                        .await
-                )
-            }
-            .await;
-            vol.evict_unlinked(&victims).await;
-            result
-        })
+        const RENAME_NOREPLACE: u32 = 1;
+        const RENAME_EXCHANGE: u32 = 2;
+        if flags == RENAME_EXCHANGE {
+            return Box::pin(self.exchange_with(old_name, new_dir, new_name));
+        }
+        if flags & !RENAME_NOREPLACE != 0 {
+            return Box::pin(async { Err(FsError::Unsupported) });
+        }
+        let opts = RenameOpts {
+            noreplace: flags & RENAME_NOREPLACE != 0,
+            whiteout: None,
+        };
+        Box::pin(self.rename_into(old_name, new_dir, new_name, opts))
+    }
+
+    fn supports_exchange(&self) -> bool {
+        true
+    }
+
+    /// `btrfs_rename` with `RENAME_WHITEOUT`.
+    fn rename_whiteout<'a>(
+        &'a self,
+        old_name: &'a str,
+        new_dir: &'a dyn DirOps,
+        new_name: &'a str,
+        noreplace: bool,
+        owner: (u32, u32),
+    ) -> FsFuture<'a, ()> {
+        let opts = RenameOpts {
+            noreplace,
+            whiteout: Some(owner),
+        };
+        Box::pin(self.rename_into(old_name, new_dir, new_name, opts))
     }
 
     fn link<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {

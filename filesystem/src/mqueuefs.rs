@@ -10,14 +10,16 @@
 //! queue descriptions retain the queue after unlink, and [`MqueueFs`] exposes
 //! the same live names and queue-status files through the VFS.
 
-use crate::tcb_map::{ArenaString, TcbMap};
+use crate::tcb_map::{list_locked, ArenaString, TcbMap};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 use core::sync::atomic::{AtomicU32, Ordering};
 use narf_lib::tcb_arena::TcbVec;
+use narf_memory::kmem::{KernelCharge, KernelItem};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -126,6 +128,8 @@ pub enum MqueueError {
     MessageTooLarge,
     WouldBlock,
     Busy,
+    /// No room below the `memory.max` of the caller's cgroup.
+    NoMemory,
 }
 
 /// Creation and open-file-description inputs for [`open`].
@@ -175,11 +179,18 @@ pub struct MqueueNotification {
 struct Message {
     priority: u32,
     bytes: TcbVec<u8>,
+    /// `load_msg`: the memory cgroup of the task that sent it.
+    _memory: KernelCharge,
 }
 
 #[derive(Debug)]
 struct QueueState {
-    messages: TcbVec<Message>,
+    /// By priority, the highest first, and then by the order they came in: the
+    /// tree of `struct mqueue_inode_info`, so that neither a send nor a receive
+    /// walks the queue, which holds up to `mq_maxmsg` messages.
+    messages: TcbMap<(Reverse<u32>, u64), Message>,
+    /// The number of the next message.
+    sent: u64,
     queued_bytes: usize,
     notification: Option<MqueueNotification>,
 }
@@ -204,6 +215,8 @@ struct Queue {
     /// publishes and `notify`s POLL_OUT. `notify` fires the wait-queue
     /// unconditionally so an EPOLLET consumer re-fires even at the same level.
     readiness: narf_lib::readiness::Readiness,
+    /// `mqueue_inode_cachep`: the memory cgroup of the task that made it.
+    _memory: KernelCharge,
 }
 
 impl Queue {
@@ -216,13 +229,15 @@ impl Queue {
             maxmsg: attr.maxmsg,
             msgsize: attr.msgsize,
             state: IrqSafeSpinLock::new(QueueState {
-                messages: TcbVec::new(),
+                messages: TcbMap::new(),
+                sent: 0,
                 queued_bytes: 0,
                 notification: None,
             }),
             // A fresh queue is empty: has room (writable), no message (not
             // readable).
             readiness: narf_lib::readiness::Readiness::new(POLL_OUT),
+            _memory: KernelCharge::current_anyway(size_of::<Self>() as u64),
         }
     }
 
@@ -656,16 +671,25 @@ pub fn send(
     if bytes.len() > file.queue.msgsize as usize {
         return Err(MqueueError::MessageTooLarge);
     }
+    let size = (size_of::<Message>() + bytes.len()) as u64;
+    let memory =
+        KernelCharge::waiting(KernelItem::SlabUnreclaimable, size).ok_or(MqueueError::NoMemory)?;
+    // Up to `mq_msgsize`: copied before the lock is taken.
+    let bytes = TcbVec::from(bytes);
     let mut state = file.queue.state.lock();
     if state.messages.len() >= file.queue.maxmsg as usize {
         return Err(MqueueError::WouldBlock);
     }
     let was_empty = state.messages.is_empty();
     state.queued_bytes += bytes.len();
-    state.messages.push(Message {
+    let place = (Reverse(priority), state.sent);
+    state.sent += 1;
+    let message = Message {
         priority,
-        bytes: bytes.into_iter().collect(),
-    });
+        bytes,
+        _memory: memory,
+    };
+    state.messages.insert(place, message);
     let notification = if was_empty {
         state.notification.take()
     } else {
@@ -725,16 +749,9 @@ pub fn receive(handle_id: u64, buffer_len: usize) -> Result<(Vec<u8>, u32), Mque
         return Err(MqueueError::MessageTooLarge);
     }
     let mut state = file.queue.state.lock();
-    if state.messages.is_empty() {
+    let Some((_, message)) = state.messages.pop_first() else {
         return Err(MqueueError::WouldBlock);
-    }
-    let mut best = 0;
-    for index in 1..state.messages.len() {
-        if state.messages[index].priority > state.messages[best].priority {
-            best = index;
-        }
-    }
-    let message = state.messages.remove(best);
+    };
     state.queued_bytes -= message.bytes.len();
     drop(state);
     // Draining a message makes the queue writable (and possibly empties it);
@@ -783,16 +800,21 @@ impl DirOps for MqueueDir {
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
-        with_registry(|registry| {
-            registry
-                .names
-                .keys()
-                .filter(|(namespace, _)| *namespace == self.namespace)
-                .skip(cursor)
-                .take(max)
-                .map(|(_, name)| (String::from(name.as_str()), FileType::File))
-                .collect()
-        })
+        list_locked(
+            &REGISTRY,
+            |registry| registry.as_ref().map_or(0, |r| r.names.len()),
+            |registry, out| {
+                let names = registry.iter().flat_map(|r| r.names.keys());
+                out.extend(
+                    names
+                        .filter(|(namespace, _)| *namespace == self.namespace)
+                        .skip(cursor)
+                        .take(max)
+                        .map(|(_, name)| (String::from(name.as_str()), FileType::File)),
+                );
+            },
+        )
+        .unwrap_or_default()
     }
 
     fn dir_mode(&self) -> u16 {

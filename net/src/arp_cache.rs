@@ -49,8 +49,8 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_arena::{TcbDeque, TcbString};
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::tcb_map::TcbMap;
 use alloc::string::String;
@@ -172,7 +172,7 @@ struct IfaceArpCache {
     entries: TcbMap<[u8; 4], ArpEntry>,
 }
 
-static CACHES: IrqSafeSpinLock<TcbVec<IfaceArpCache>> = IrqSafeSpinLock::new(TcbVec::new());
+static CACHES: IrqSafeSpinLock<TcbChunks<IfaceArpCache>> = IrqSafeSpinLock::new(TcbChunks::new());
 
 // ── Internal helpers ───────────────────────────────────────────────────
 
@@ -211,7 +211,7 @@ fn maybe_evict(cache: &mut TcbMap<[u8; 4], ArpEntry>) {
 }
 
 fn get_or_create_cache<'g>(
-    g: &'g mut TcbVec<IfaceArpCache>,
+    g: &'g mut TcbChunks<IfaceArpCache>,
     iface_name: &str,
 ) -> &'g mut TcbMap<[u8; 4], ArpEntry> {
     if let Some(pos) = g.iter().position(|c| c.name == iface_name) {
@@ -794,8 +794,9 @@ impl<A: Copy + Ord, T> PendingTable<A, T> {
     pub(crate) fn remove_where(
         &mut self,
         gone: impl Fn(&NeighKey<A>) -> bool,
-    ) -> Vec<NeighQueue<T>> {
-        let keys: Vec<NeighKey<A>> = self.queues.keys().filter(|k| gone(k)).cloned().collect();
+    ) -> TcbChunks<NeighQueue<T>> {
+        let keys: TcbChunks<NeighKey<A>> =
+            self.queues.keys().filter(|k| gone(k)).cloned().collect();
         keys.iter().filter_map(|k| self.remove(k)).collect()
     }
 
@@ -853,7 +854,11 @@ pub fn take_pending(net_ns_id: u64, iface_name: &str, ip: [u8; 4]) -> Vec<NeighC
 
 /// The neighbours with transmits queued, once each.
 pub fn pending_neighbours() -> Vec<(u64, String, [u8; 4])> {
-    PENDING.lock().queues.keys().cloned().collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || PENDING.lock(),
+        |pending| pending.queues.len(),
+        |pending, listed| listed.extend(pending.queues.keys().cloned()),
+    )
 }
 
 /// End the resolution of a neighbour that lost its queue to
@@ -949,7 +954,8 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<ArpSnapshot> {
         .map(|interface| interface.name)
         .collect();
     let g = CACHES.lock();
-    let mut out = Vec::new();
+    // In pieces: every device has up to `MAX_ENTRIES`.
+    let mut out = TcbChunks::new();
     let now = now_ns();
     for cache in g.iter().filter(|cache| {
         interface_names
@@ -974,7 +980,8 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<ArpSnapshot> {
             });
         }
     }
-    out
+    drop(g);
+    out.into_iter().collect()
 }
 
 /// A neighbour for a listing: address, state now, and MAC.

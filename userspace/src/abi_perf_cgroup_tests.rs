@@ -550,6 +550,8 @@ fn write_file(path: &[u8], text: &[u8]) -> Result<(), &'static str> {
 }
 
 fn read_number(path: &[u8]) -> Result<u64, &'static str> {
+    // The CPUs keep some of what a cgroup is charged for the next charge.
+    narf_memory::kmem::__drain_for_test();
     let fd = call_open(path.as_ptr() as u64, crate::fd::O_RDONLY as u64)
         .filter(|fd| *fd >= 0)
         .ok_or("opening a cgroup file failed")?;

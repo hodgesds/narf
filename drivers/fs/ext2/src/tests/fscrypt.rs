@@ -122,6 +122,7 @@ impl Cx {
 
 impl IoctlContext for Cx {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let off = address.checked_sub(BASE).ok_or(FsError::BadAddress)? as usize;
         let m = self.0.lock();
         let src = m
@@ -131,6 +132,7 @@ impl IoctlContext for Cx {
         Ok(())
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let off = address.checked_sub(BASE).ok_or(FsError::BadAddress)? as usize;
         let mut m = self.0.lock();
         let dst = m

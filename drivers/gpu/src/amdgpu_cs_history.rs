@@ -56,7 +56,8 @@ impl History {
         // history lock held. Error signalling alone permits dropping this
         // API reference, not retiring a BO, VMID or page table.
         let prune = old.filter(|f| f.engine.signalled(f.seq));
-        let mut all = self.0.lock();
+        // A program's contexts decide how long this gets.
+        let mut all = crate::tcb_map::lock_with_room(&self.0, 1).expect("submission history");
         let index = match all
             .iter()
             .position(|e| e.card == job.card && e.context == context && e.ip == ip)

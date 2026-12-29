@@ -24,8 +24,6 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::kmem::KernelItem;
-
 /// `fn(pid: u64, delta_bytes: i64) -> bool`, installed by the cgroupfs
 /// `memory` controller. Returns `false` to deny (over `memory.max`).
 static CHARGE_HOOK: AtomicUsize = AtomicUsize::new(0);
@@ -99,7 +97,7 @@ fn invoke(pid: u64, delta_bytes: i64) -> bool {
 ///
 /// `pub` rather than `pub(crate)` because not every accountable
 /// allocation goes through the frame allocator. An object that another
-/// task may drop keeps a [`KernelCharge`] instead, which returns the bytes
+/// task may drop keeps a [`KernelCharge`](crate::KernelCharge) instead, which returns the bytes
 /// to the cgroup that was charged. Callers outside this crate own the
 /// pairing: every successful `try_charge` needs exactly one [`uncharge`] on
 /// the object's teardown path *and* on the failure path in between.
@@ -114,6 +112,12 @@ pub fn try_charge(bytes: u64) -> bool {
         LAST_DENIED_PID.store(pid as usize, Ordering::Relaxed);
     }
     charged
+}
+
+/// A charge for the memory of the kernel was refused to `pid` ([`denials`]).
+pub(crate) fn note_denial(pid: u64) {
+    DENIALS.fetch_add(1, Ordering::Relaxed);
+    LAST_DENIED_PID.store(pid as usize, Ordering::Relaxed);
 }
 
 static DENIALS: AtomicUsize = AtomicUsize::new(0);
@@ -150,7 +154,7 @@ pub fn uncharge(bytes: u64) {
 // recorded cgroup, not whoever happens to be running when the last owner
 // drops the page. Of the memory of the kernel, stacks and page tables are
 // charged as whole pages ([`crate::kmem`]), and what an owner charges with a
-// [`KernelCharge`]. The rest is not, as in Linux without `__GFP_ACCOUNT`;
+// [`crate::KernelCharge`]. The rest is not, as in Linux without `__GFP_ACCOUNT`;
 // nothing in the kernel heap path can be refused by a cgroup.
 //
 // A memory cgroup is named by a `MemcgId` (Linux `mem_cgroup_id`, 1..=65535;
@@ -273,79 +277,6 @@ fn uncharge_chain(id: MemcgId, bytes: u64) -> bool {
     let f: fn(MemcgId, u64) = unsafe { core::mem::transmute(ptr) };
     f(id, bytes);
     true
-}
-
-/// Kernel memory that a task had allocated for itself, charged to its memory
-/// cgroup (Linux `GFP_KERNEL_ACCOUNT`). The heap charges nothing by itself, so
-/// the owner of an object whose number or size a task chooses keeps one of
-/// these with it. Dropping it returns the bytes to the cgroup that was
-/// charged, whichever task drops the object, and from any context in which
-/// memory can be freed.
-///
-/// `memory.stat` has the bytes in the row of a [`KernelItem`], that of the slab unless
-/// [`Self::of`] names another.
-#[derive(Debug, Default)]
-pub struct KernelCharge {
-    id: MemcgId,
-    bytes: u64,
-    /// What they count as, and on which node. `None`: nobody is charged.
-    counted: Option<(KernelItem, u8)>,
-}
-
-impl KernelCharge {
-    /// Charge `bytes` to the current task's memory cgroup. `None` when a
-    /// `memory.max` on the way up refuses them although clean page cache of
-    /// that cgroup was dropped; the caller fails with ENOMEM. Without a task
-    /// or a memory cgroup there is nothing to charge, and that is no failure.
-    /// Does not sleep.
-    #[must_use]
-    pub fn current(bytes: u64) -> Option<Self> {
-        Self::of(KernelItem::SlabUnreclaimable, bytes)
-    }
-
-    /// [`Self::current`] for memory that is `item`.
-    #[must_use]
-    pub fn of(item: KernelItem, bytes: u64) -> Option<Self> {
-        let charged = match charge_current_chain(bytes, false) {
-            Err((id, _)) => {
-                let pages = bytes.div_ceil(crate::frame::PAGE_SIZE) as usize;
-                if crate::memcg::reclaim_file_at_limit(id, pages) == 0 {
-                    return None;
-                }
-                charge_current_chain(bytes, false)
-            }
-            charged => charged,
-        };
-        let (id, _) = charged.ok()?;
-        Some(Self::counted(id, item, bytes))
-    }
-
-    fn counted(id: MemcgId, item: KernelItem, bytes: u64) -> Self {
-        let node = crate::frame::local_node();
-        crate::memcg::count_kernel(id, node, item, bytes as i64);
-        Self {
-            id,
-            bytes,
-            counted: (id != 0).then_some((item, node as u8)),
-        }
-    }
-
-    /// [`Self::current`] past any `memory.max` (`__GFP_NOFAIL`), for an object
-    /// that is there already and changes its owner.
-    #[must_use]
-    pub fn current_anyway(bytes: u64) -> Self {
-        let id = charge_current_chain(bytes, true).map_or(0, |(id, _)| id);
-        Self::counted(id, KernelItem::SlabUnreclaimable, bytes)
-    }
-}
-
-impl Drop for KernelCharge {
-    fn drop(&mut self) {
-        if let Some((item, node)) = self.counted {
-            crate::memcg::count_kernel(self.id, usize::from(node), item, -(self.bytes as i64));
-        }
-        uncharge_chain(self.id, self.bytes);
-    }
 }
 
 pub use crate::vmstat::PageKind as MemcgPageKind;
