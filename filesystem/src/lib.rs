@@ -12893,14 +12893,49 @@ struct InitramfsEntry {
     /// File contents, also borrowed from the archive.
     data: &'static [u8],
     /// File mode from the CPIO header (low bits = perms, high bits
-    /// = file type per POSIX). Stage 3 only inspects the
-    /// "is-it-a-regular-file" bit (0o100000).
+    /// = file type per POSIX). See [`Self::file_type`].
     mode: u32,
     /// mtime as `(seconds since epoch)` from the CPIO header. Stage
     /// 3 stuffs this directly into `Stat::mtime_cycles` — the units
     /// disagree but the spec already calls mtime_cycles a stub for
     /// Stage 3 and Stage 4 introduces a real wall-clock conversion.
     mtime: u64,
+    /// Device number of a block or character device.
+    rdev: u64,
+    /// The pipe of a FIFO, shared by all its openers.
+    fifo: Option<Arc<fifo::FifoShared>>,
+}
+
+impl InitramfsEntry {
+    fn file_type(&self) -> FileType {
+        initramfs_file_type(self.mode)
+    }
+
+    /// The file of this entry, whose canonical path is `path`.
+    fn file(&self, path: &str) -> Arc<dyn FileOps> {
+        Arc::new(InitramfsFile {
+            data: self.data,
+            mode: self.mode,
+            mtime: self.mtime,
+            ino: initramfs_ino(path),
+            rdev: self.rdev,
+            fifo: self.fifo.clone(),
+        })
+    }
+}
+
+/// What an archive entry of `mode` is (`do_name` and `do_symlink` in Linux
+/// `init/initramfs.c`). The data of a symlink is its target.
+fn initramfs_file_type(mode: u32) -> FileType {
+    match mode & 0o170000 {
+        0o040000 => FileType::Dir,
+        0o120000 => FileType::Symlink,
+        0o020000 => FileType::Special,
+        0o060000 => FileType::Block,
+        0o010000 => FileType::Fifo,
+        0o140000 => FileType::Socket,
+        _ => FileType::File,
+    }
 }
 
 impl fmt::Debug for InitramfsEntry {
@@ -12982,6 +13017,7 @@ impl Initramfs {
             let mode = parse_hex8(&hdr[14..22])?;
             let mtime = parse_hex8(&hdr[46..54])? as u64;
             let filesize = parse_hex8(&hdr[54..62])? as usize;
+            let rdev = devfs::linux_makedev(parse_hex8(&hdr[78..86])?, parse_hex8(&hdr[86..94])?);
             let namesize = parse_hex8(&hdr[94..102])? as usize;
 
             off += 110;
@@ -13011,15 +13047,29 @@ impl Initramfs {
             }
             let data = &archive[off..off + filesize];
 
+            // `do_header` passes over a symlink whose target is longer than
+            // PATH_MAX, and data on anything but a file or a symlink.
+            let kind = initramfs_file_type(mode);
+            let malformed = match kind {
+                FileType::File => false,
+                FileType::Symlink => filesize > 4096,
+                _ => filesize != 0,
+            };
+
             // Skip "." root entries — useful when produced by
             // `find . | cpio -o -H newc`. Not an error; just no
             // observable file to expose.
-            if name_str != "." {
+            if name_str != "." && !malformed {
                 entries.push(InitramfsEntry {
                     name: name_str,
                     data,
                     mode,
                     mtime,
+                    rdev: match kind {
+                        FileType::Special | FileType::Block => rdev,
+                        _ => 0,
+                    },
+                    fifo: (kind == FileType::Fifo).then(fifo::FifoShared::for_inode),
                 });
             }
 
@@ -13096,7 +13146,7 @@ fn canonicalize_cpio_name(raw: &str) -> &str {
 /// Walk every entry under `prefix` and report the immediate-child
 /// names (one path component below `prefix`), deduplicated. For
 /// each unique child, mark it as Dir if any deeper entry begins
-/// with `prefix/child/`, else File.
+/// with `prefix/child/`, else as the type of its own entry.
 ///
 /// Used by both [`InitramfsRoot::iter`] and the nested
 /// `InitramfsDir` wrapper. Without this, `ls /` was returning the
@@ -13109,8 +13159,7 @@ fn collect_immediate_children<'a>(
 ) -> Vec<(String, FileType)> {
     use alloc::collections::BTreeMap;
     use alloc::string::ToString;
-    // (child, has_subentries)
-    let mut seen: BTreeMap<&'a str, bool> = BTreeMap::new();
+    let mut seen: BTreeMap<&'a str, FileType> = BTreeMap::new();
     for e in entries.iter() {
         let canon = canonicalize_cpio_name(e.name);
         let rest = if prefix.is_empty() {
@@ -13130,27 +13179,18 @@ fn collect_immediate_children<'a>(
             Some(slash) => (&rest[..slash], &rest[slash + 1..]),
             None => (rest, ""),
         };
-        let has_children = !tail.is_empty() || (rest == first && (e.mode & 0o170000 == 0o040000));
-        match seen.get_mut(first) {
-            Some(flag) => {
-                *flag |= has_children;
-            }
-            None => {
-                seen.insert(first, has_children);
-            }
+        let kind = if tail.is_empty() {
+            e.file_type()
+        } else {
+            FileType::Dir
+        };
+        let known = seen.entry(first).or_insert(kind);
+        if kind == FileType::Dir {
+            *known = kind;
         }
     }
     seen.into_iter()
-        .map(|(name, is_dir)| {
-            (
-                name.to_string(),
-                if is_dir {
-                    FileType::Dir
-                } else {
-                    FileType::File
-                },
-            )
-        })
+        .map(|(name, kind)| (name.to_string(), kind))
         .collect()
 }
 
@@ -13194,12 +13234,7 @@ impl DirOps for InitramfsDir {
         let target = self.child_prefix(name);
         for e in self.entries.iter() {
             if canonicalize_cpio_name(e.name) == target {
-                return Some(TcbArc::new(InitramfsFile {
-                    data: e.data,
-                    mode: e.mode,
-                    mtime: e.mtime,
-                    ino: initramfs_ino(&target),
-                }));
+                return Some(e.file(&target));
             }
         }
         // Synthesize virtual directory for implicit subdirectories —
@@ -13217,6 +13252,8 @@ impl DirOps for InitramfsDir {
                 mode: 0o040_755,
                 mtime: 0,
                 ino: initramfs_ino(&target),
+                rdev: 0,
+                fifo: None,
             }));
         }
         None
@@ -13294,12 +13331,7 @@ impl DirOps for InitramfsRoot {
         // archive-generation flexible.
         for e in self.entries().iter() {
             if canonicalize_cpio_name(e.name) == name {
-                return Some(TcbArc::new(InitramfsFile {
-                    data: e.data,
-                    mode: e.mode,
-                    mtime: e.mtime,
-                    ino: initramfs_ino(name),
-                }));
+                return Some(e.file(name));
             }
         }
         // Synthesize a virtual directory entry for implicit directories —
@@ -13321,6 +13353,8 @@ impl DirOps for InitramfsRoot {
                 mode: 0o040_755,
                 mtime: 0,
                 ino: initramfs_ino(name),
+                rdev: 0,
+                fifo: None,
             }));
         }
         None
@@ -13384,6 +13418,8 @@ struct InitramfsFile {
     mtime: u64,
     /// `st_ino`, from the entry's canonical path — see [`initramfs_ino`].
     ino: u64,
+    rdev: u64,
+    fifo: Option<Arc<fifo::FifoShared>>,
 }
 
 /// The initramfs superblock's `st_dev` (Linux unpacks initramfs into rootfs,
@@ -13467,6 +13503,27 @@ impl FileOps for InitramfsFile {
         }
     }
 
+    fn rdev(&self) -> u64 {
+        self.rdev
+    }
+
+    fn is_stream(&self) -> bool {
+        self.fifo.is_some()
+    }
+
+    fn fifo_shared(&self) -> Option<Arc<fifo::FifoShared>> {
+        self.fifo.clone()
+    }
+
+    /// `do_dentry_open` of a device whose number no driver has claimed, and of
+    /// a socket (`no_open`), is ENXIO.
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        match initramfs_file_type(self.mode) {
+            FileType::Special | FileType::Block | FileType::Socket => Err(FsError::NoDeviceAddress),
+            _ => Ok(None),
+        }
+    }
+
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
             let off = offset as usize;
@@ -13488,11 +13545,7 @@ impl FileOps for InitramfsFile {
             size: self.data.len() as u64,
             blocks: (self.data.len() as u64).div_ceil(512),
             mode: Mode {
-                file_type: if self.mode & 0o170000 == 0o040000 {
-                    FileType::Dir
-                } else {
-                    FileType::File
-                },
+                file_type: initramfs_file_type(self.mode),
                 perms: (self.mode & 0o777) as u16,
             },
             mtime_cycles: self.mtime,
