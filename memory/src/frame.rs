@@ -10607,14 +10607,20 @@ pub fn node_for_phys(addr: u64) -> usize {
 }
 
 /// [`node_for_phys`] for a holder of an [`AllocLock`], which waits for no other lock.
-/// `None` if the list of the memory that was plugged in is in use, and the boot did not
-/// know the frame.
+/// `None` for memory that the boot did not know, if the list of what was plugged in is in
+/// use, or if that does not have it either and there is more than one node: the tables of
+/// the firmware are behind a lock too.
 pub(crate) fn try_node_for_phys(addr: u64) -> Option<usize> {
     if let Some(node) = cow::cached_node_for_phys(addr) {
         return Some(node);
     }
     let plugged = plugged_node_in(&HOTPLUG_RANGES.try_lock()?, addr);
-    Some(plugged.unwrap_or_else(|| firmware_node(addr)))
+    let online = online_node_mask();
+    plugged.or_else(|| {
+        online
+            .is_power_of_two()
+            .then(|| online.trailing_zeros() as usize)
+    })
 }
 
 /// The memory that lies on `node`, as `(start, end)` in ascending order, for a walk
@@ -11331,24 +11337,29 @@ narf_kernel_test::kernel_test_in!(
 fn smoke_node_of_a_frame_without_a_wait() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
 
-    // No memory is there, so only the list and the firmware can say something.
+    // No memory is there, so the boot does not know it.
     const NOWHERE: u64 = 1 << 51;
     let Ok(frame) = alloc_frame() else {
         return TestResult::Skip("no memory");
     };
     let phys = frame.start_address().raw();
-    let known = cow::cached_node_for_phys(phys).is_some();
+    let by_boot = cow::cached_node_for_phys(phys).is_some();
     let ranges = HOTPLUG_RANGES.lock();
     let (nowhere, here) = (try_node_for_phys(NOWHERE), try_node_for_phys(phys));
+    let plugged = plugged_node_in(&ranges, phys).is_some();
     drop(ranges);
-    let node = phys_to_node(phys);
+    let (node, later) = (phys_to_node(phys), try_node_for_phys(phys));
     free_frame(frame);
-    if nowhere.is_some() || (known && here != Some(node)) {
+    let online = online_node_mask();
+    let known = if by_boot || plugged {
+        Some(node)
+    } else {
+        (online.count_ones() == 1).then(|| online.trailing_zeros() as usize)
+    };
+    if nowhere.is_some() || (by_boot && here != Some(node)) {
         return TestResult::Fail("the node of a frame is not told as it is while the list is used");
     }
-    if try_node_for_phys(NOWHERE) != Some(phys_to_node(NOWHERE))
-        || try_node_for_phys(phys) != Some(node)
-    {
+    if later != known {
         return TestResult::Fail("the node of a frame is another one without a wait");
     }
     TestResult::Pass
