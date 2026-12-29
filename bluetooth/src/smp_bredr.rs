@@ -39,6 +39,8 @@ pub struct CrossPairing {
     pub derives_ltk: bool,
     /// How many octets of it are used.
     pub key_size: u8,
+    /// The fewest and the most that this side agrees to.
+    key_sizes: (u8, u8),
     pub peer_irk: Option<[u8; 16]>,
     pub peer_identity_addr: Option<[u8; 7]>,
     pub peer_csrk: Option<[u8; 16]>,
@@ -85,6 +87,7 @@ impl CrossPairing {
             ct2: false,
             derives_ltk: false,
             key_size: own.max_encryption_key_size,
+            key_sizes: offer.key_sizes,
             peer_irk: None,
             peer_identity_addr: None,
             peer_csrk: None,
@@ -114,7 +117,12 @@ impl CrossPairing {
         let (mut own, ours, peers) = features(offer, key_size);
         own.initiator_key_distribution = request.initiator_key_distribution & peers;
         own.responder_key_distribution = request.responder_key_distribution & ours;
-        let size = agreed_key_size(level, key_size, request.max_encryption_key_size)?;
+        let size = agreed_key_size(
+            level,
+            offer.key_sizes,
+            key_size,
+            request.max_encryption_key_size,
+        )?;
         let mut pairing = Self::new(crypto, offer, own).ok_or(PairingError::NoEntropy)?;
         pairing.initiator = false;
         pairing.asked = false;
@@ -178,6 +186,7 @@ impl CrossPairing {
             let own = self.own;
             self.key_size = agreed_key_size(
                 level,
+                self.key_sizes,
                 own.max_encryption_key_size,
                 peer.max_encryption_key_size,
             )?;

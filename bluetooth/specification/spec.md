@@ -311,7 +311,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `dev_class`, `identity`, `random_address`, `static_address` and
   `identity_resolving_keys` in `hci_debugfs.c`'s formats, from
   `ControllerInfo` and `mgmt::debug_state(index)`, and the tunable
-  `rpa_timeout` (0644, 30 to 86400 seconds). `features`, key stores
+  `rpa_timeout` (0644, 30 to 86400 seconds), `min_key_size` and
+  `max_key_size` (0644, the bounds of the LE key size that the next pairing
+  agrees to, 7 to 16 octets). `features`, key stores
   without the fields Linux prints, and every other tunable are not
   created: the bring-up reads no feature pages and the pump's other
   parameters are fixed.
@@ -564,7 +566,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   authentication or encryption command fails the link the command was
   sent for, and no other; an HCI_Reset leaves none of them waiting. LOW asks nothing of an LE link;
   MEDIUM asks for encryption, HIGH for a key from an authenticated
-  pairing, FIPS also for P-256 and 16 bytes. A BR/EDR debug key gives LOW.
+  pairing, FIPS also for P-256 and 16 bytes. A BR/EDR debug
+  key gives the link what programs have asked of it, LOW when none has
+  (Linux `conn_set_key`).
   A BR/EDR Connection Request that names this controller's own address is
   rejected (Unacceptable BD_ADDR), and an all-zero link key is neither kept
   nor reported: the link ends (reason 0x05), as soon as it is up if the key
@@ -904,7 +908,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   peer's OOB hash against its public key, exchanges the nonces
   with no confirm values, and uses the OOB randoms as the f6 R
   values. A responder whose user is still typing or comparing
-  keeps the one PDU the initiator may send meanwhile. The IO
+  keeps the one PDU the initiator may send meanwhile; a DHKey Check is
+  verified when it comes, and answered on the user's yes. The IO
   capability (and its MITM bit) is configurable
   per session via `with_io_capability`, not hardcoded.
   The feature exchange ends with Pairing Failed where the two sides
@@ -914,12 +919,20 @@ identity and complete firmware/protocol enable before generic HCI commands.
   while the link needs HIGH (`required_level`) or the peer asks for
   protection against a middleman in its Pairing Request or Security
   Request, unless this side has neither input nor output; Encryption Key
-  Size (0x06) when the shorter of the two sizes is below 7 octets, or
+  Size (0x06) when the shorter of the two sizes is below 7 octets
+  (`min_key_size` in debugfs), or
   below 16 for FIPS. The LTK has the size agreed on, with zeroes above it.
-  A response has the MITM bit of its request, or sets it when the link
-  needs it; a Pairing Request that answers a Security Request has that
-  one's. A PDU that is too short is Invalid Parameters (0x0A). Each step takes
-  the PDU it waits for (`turn`, Linux `allow_cmd`): any other is dropped and
+  What was asked of a link stays asked (`LinkCipher::pending_level`, Linux
+  `pending_sec_level`): a peer that was refused does not get the link for
+  less by asking again, until a key has been made for it or a bond's key is
+  used on it. A legacy pairing lowers it from FIPS to HIGH where this side
+  asked for the pairing.
+  A response has the MITM, keypress and CT2 bits of its request, and the
+  first also when the link needs it; a Pairing Request that answers a Security
+  Request has that one's. A PDU that is too short is Invalid Parameters
+  (0x0A). Each step takes
+  the PDU it waits for (`turn`, Linux `allow_cmd`): any other, a Keypress
+  Notification too, is dropped and
   the pairing goes on, but Identity Information, Identity Address Information
   or Signing Information out of turn is Key Rejected (0x0F), and a Pairing
   Failed always ends the pairing, and the link with Authentication Failure.

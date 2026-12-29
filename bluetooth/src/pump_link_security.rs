@@ -39,7 +39,7 @@ use super::{
     MAX_SERVICE_CHANNELS,
 };
 use crate::bond_store::FULL_KEY_SIZE;
-use crate::classic_security::{LinkKey, LK_AUTH_COMBINATION_P256, LK_DEBUG_COMBINATION};
+use crate::classic_security::{LinkKey, LK_AUTH_COMBINATION_P256};
 use crate::event::RemoteFeatures;
 use crate::gap::DISCONNECT_REASON_AUTH_FAILURE;
 use crate::l2cap::{self, BFrame, SignallingCommand, CID_SIGNALLING, CID_SMP};
@@ -97,6 +97,11 @@ pub(super) struct LinkCipher {
     /// LE only: the level this side has asked the central for with a
     /// Security Request that is not answered yet.
     asked_central: Option<u8>,
+    /// LE only: the most that either side has asked of the link since a
+    /// key was last made or used for it, which the next key has to give
+    /// (Linux `pending_sec_level`). A peer whose wish could not be met does
+    /// not get the link for less by asking again.
+    pub(super) pending_level: u8,
     /// LE only: when the pairing under way has taken too long.
     smp_deadline: Option<Deadline>,
     /// Channels left without the encryption they ask for, and when they
@@ -121,6 +126,13 @@ impl LinkCipher {
     /// How long the key is, once that is known.
     pub(super) fn key_octets(&self) -> Option<u8> {
         self.key_size
+    }
+
+    /// The LE link is asked for `level`. Returns what the next key has to
+    /// give it ([`Self::pending_level`]).
+    pub(super) fn ask_level(&mut self, level: u8) -> u8 {
+        self.pending_level = self.pending_level.max(level);
+        self.pending_level
     }
 
     /// Whether the key's length is known to be too short for any channel.
@@ -243,17 +255,27 @@ impl Connection {
 
 /// The level a BR/EDR link key gives an encrypted link (Linux
 /// `hci_conn_security`): authenticated P-256 with AES-CCM is FIPS, any
-/// other authenticated key HIGH, an unauthenticated one MEDIUM. A debug
-/// key, kept or not, gives no more than LOW (`conn_set_key`).
+/// other authenticated key HIGH, an unauthenticated one MEDIUM.
 fn classic_key_level(key: Option<&LinkKey>, enabled: u8) -> u8 {
     match key {
         None => BT_SECURITY_LOW,
-        Some(k) if k.key_type == LK_DEBUG_COMBINATION => BT_SECURITY_LOW,
         Some(k) if k.key_type == LK_AUTH_COMBINATION_P256 && enabled == ENCRYPTED_AES_CCM => {
             BT_SECURITY_FIPS
         }
         Some(k) if k.authenticated() => BT_SECURITY_HIGH,
         Some(_) => BT_SECURITY_MEDIUM,
+    }
+}
+
+/// The level of a BR/EDR link whose key has a type that says nothing of it,
+/// a debug or a unit key: what the link was asked for (Linux
+/// `conn_set_key`, `hci_auth_complete_evt`). FIPS takes AES-CCM with any key
+/// (`hci_conn_check_link_mode`).
+fn unrated_key_level(asked: u8, enabled: u8) -> u8 {
+    if asked >= BT_SECURITY_FIPS && enabled != ENCRYPTED_AES_CCM {
+        BT_SECURITY_HIGH
+    } else {
+        asked.max(BT_SECURITY_LOW)
     }
 }
 
@@ -390,6 +412,10 @@ impl PumpCore {
         if !conn.le {
             let mut bd = [0u8; 6];
             bd.copy_from_slice(&conn.peer_addr[1..7]);
+            let mut records = self.classic_pairings.iter();
+            if let Some(p) = records.find(|p| p.bd_addr == bd && p.unrated_key) {
+                return unrated_key_level(p.level_asked, conn.cipher.enabled);
+            }
             let key = crate::mgmt::link_key(self.index as u16, &bd);
             return classic_key_level(key.as_ref(), conn.cipher.enabled);
         }
@@ -940,6 +966,7 @@ impl PumpCore {
         if self.securing(conn_idx) {
             return true;
         }
+        let level = self.connections[conn_idx].cipher.ask_level(level);
         // Only the central starts LE encryption or pairing.
         if !self.central.is_link(handle) {
             return self.ask_central(conn_idx, level);
@@ -984,8 +1011,8 @@ impl PumpCore {
         true
     }
 
-    /// The central has begun to pair. The level this side had asked it
-    /// for, if it had.
+    /// The central has begun to pair, or will not. The level this side had
+    /// asked it for, if it had.
     pub(super) fn central_answered(&mut self, conn_idx: usize) -> Option<u8> {
         self.connections[conn_idx].cipher.asked_central.take()
     }

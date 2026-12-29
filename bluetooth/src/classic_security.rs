@@ -35,6 +35,8 @@
 
 use alloc::vec::Vec;
 
+use narf_filesystem::bluetooth::{BT_SECURITY_LOW, BT_SECURITY_MEDIUM};
+
 // ── IO capability / authentication requirement (§7.1.29) ───────────
 
 /// IO capability DisplayYesNo.
@@ -79,6 +81,10 @@ pub const ERR_AUTH_FAILURE: u8 = 0x05;
 
 /// Legacy combination key.
 pub const LK_COMBINATION: u8 = 0x00;
+/// Legacy unit key of the controller itself.
+pub const LK_LOCAL_UNIT: u8 = 0x01;
+/// Legacy unit key of the peer.
+pub const LK_REMOTE_UNIT: u8 = 0x02;
 /// Debug combination key: SSP with the published debug key pair.
 pub const LK_DEBUG_COMBINATION: u8 = 0x03;
 /// Unauthenticated combination key from P-192 SSP.
@@ -246,6 +252,13 @@ pub struct Pairing {
     /// The controller gave an all-zero link key before the link was up:
     /// the link ends as soon as it is.
     pub zero_key: bool,
+    /// The most that programs have asked of the link, or PAIR_DEVICE for
+    /// them (Linux `pending_sec_level`), since it had a key whose type
+    /// says what it gives.
+    pub level_asked: u8,
+    /// The link's key has a type that says nothing of its level (see
+    /// [`Self::set_key`]).
+    pub unrated_key: bool,
 }
 
 impl Pairing {
@@ -270,6 +283,21 @@ impl Pairing {
             mitm_required: false,
             initiator: false,
             zero_key: false,
+            level_asked: BT_SECURITY_LOW,
+            unrated_key: false,
+        }
+    }
+
+    /// The link has a key of `key_type` from here on (Linux
+    /// `conn_set_key`). A unit or a debug key says nothing of the level:
+    /// the link gets [`Self::level_asked`] with it.
+    pub fn set_key(&mut self, key_type: u8) {
+        self.unrated_key = matches!(
+            key_type,
+            LK_LOCAL_UNIT | LK_REMOTE_UNIT | LK_DEBUG_COMBINATION
+        );
+        if !self.unrated_key {
+            self.level_asked = BT_SECURITY_LOW;
         }
     }
 
@@ -285,6 +313,7 @@ impl Pairing {
         };
         self.mgmt_pair = true;
         self.initiator = true;
+        self.level_asked = self.level_asked.max(BT_SECURITY_MEDIUM);
     }
 }
 

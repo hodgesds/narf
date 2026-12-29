@@ -270,6 +270,7 @@ impl PumpCore {
             Some(k) => {
                 if let Some(p) = self.pairing_mut(&bd) {
                     p.pin_len = k.pin_len;
+                    p.set_key(k.key_type);
                 }
                 classic::build_link_key_reply(bd, &k.value)
             }
@@ -317,12 +318,14 @@ impl PumpCore {
             pin_len,
         };
         crate::mgmt::new_link_key(self.index, &key, new.persistent);
+        let p = self.pairing_entry(&n.bd_addr);
+        p.set_key(new.stored_type);
         if new.stored_type == sec::LK_DEBUG_COMBINATION && !crate::mgmt::keeps_debug_keys(index) {
             crate::mgmt::forget_link_key(index, &n.bd_addr);
             return;
         }
+        p.flush_key = !new.persistent;
         crate::mgmt::store_link_key(index, key);
-        self.pairing_entry(&n.bd_addr).flush_key = !new.persistent;
     }
 
     /// Whether the link key of `peer` goes with its link (Linux
@@ -452,6 +455,7 @@ impl PumpCore {
         let p = self.pairing_entry(&bd);
         p.handle = Some(handle);
         p.initiator |= initiator;
+        p.level_asked = p.level_asked.max(level);
         let running = p.auth_pending || p.encrypt_pending;
         // What is under way becomes a pairing that is kept when a channel
         // asks for that meanwhile, but not the other way round.

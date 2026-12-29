@@ -191,8 +191,8 @@ fn known_auth_req(secure: bool, auth_req: u8) -> u8 {
 /// Shortest encryption key, in octets, that a pairing agrees to (Linux
 /// `SMP_MIN_ENC_KEY_SIZE`, §2.3.4).
 pub const MIN_ENC_KEY_SIZE: u8 = 7;
-/// Longest one, which is what this side offers (Linux
-/// `SMP_MAX_ENC_KEY_SIZE`).
+/// Longest one, which is what this side offers unless it is told to offer
+/// less (Linux `SMP_MAX_ENC_KEY_SIZE`).
 pub const MAX_ENC_KEY_SIZE: u8 = 16;
 
 /// Pairing method picked from IO Capabilities + AuthReq (§2.3.5.1, table 2.8).
@@ -351,20 +351,26 @@ pub fn level_asked_for(own_io: u8, auth_req: u8) -> u8 {
     }
 }
 
-/// How long a key both sides can use for a link that is to have `level`
-/// (Linux `check_enc_key_size`): FIPS takes a full one only.
-fn agreed_key_size(level: u8, own: u8, peers: u8) -> Result<u8, PairingError> {
-    let size = own.min(peers);
-    let least = if level >= BT_SECURITY_FIPS {
-        MAX_ENC_KEY_SIZE
+/// The `BT_SECURITY_*` level of a key from `method` (Linux
+/// `smp_cmd_public_key`).
+fn level_of(method: PairingMethod) -> u8 {
+    if method == PairingMethod::JustWorks {
+        BT_SECURITY_MEDIUM
     } else {
-        MIN_ENC_KEY_SIZE
-    };
-    if (least..=MAX_ENC_KEY_SIZE).contains(&size) {
-        Ok(size)
-    } else {
-        Err(PairingError::KeySize)
+        BT_SECURITY_FIPS
     }
+}
+
+/// How long a key both sides can use for a link that is to have `level`
+/// (Linux `check_enc_key_size`): the shortest and the longest that this side
+/// agrees to are `bounds`, and FIPS takes a full one only.
+fn agreed_key_size(level: u8, bounds: (u8, u8), own: u8, peers: u8) -> Result<u8, PairingError> {
+    let size = own.min(peers);
+    let short = level >= BT_SECURITY_FIPS && size != MAX_ENC_KEY_SIZE;
+    if short || !(bounds.0..=bounds.1).contains(&size) {
+        return Err(PairingError::KeySize);
+    }
+    Ok(size)
 }
 
 /// `key`, which is held and sent last octet first, cut to the `size`
@@ -835,6 +841,9 @@ pub struct KeyOffer {
     /// Have a pairing with Secure Connections give the BR/EDR link key too:
     /// this side does Simple Pairing.
     pub cross_transport: bool,
+    /// The shortest and the longest key, in octets, that this side agrees
+    /// to (Linux `le_min_key_size`, `le_max_key_size`).
+    pub key_sizes: (u8, u8),
 }
 
 /// What mgmt's SET_SECURE_CONN has set for a controller.
@@ -857,6 +866,7 @@ impl Default for KeyOffer {
             peer_identity: false,
             secure: SecureConnections::On,
             cross_transport: false,
+            key_sizes: (MIN_ENC_KEY_SIZE, MAX_ENC_KEY_SIZE),
         }
     }
 }
@@ -1212,10 +1222,13 @@ pub struct Initiator<C: SmpCrypto> {
     /// is called.
     pub numeric_comparison: Option<u32>,
     /// The `BT_SECURITY_*` level the key has to give the link (Linux
-    /// `pending_sec_level`, see [`Self::require_level`]).
-    required_level: u8,
+    /// `pending_sec_level`, see [`Self::require_level`]), and from the
+    /// peer's public key on the one that it gives.
+    pub required_level: u8,
     /// How many octets of the key the two sides use.
     pub key_size: u8,
+    /// The fewest that this side agrees to.
+    min_key_size: u8,
     /// One of the two sides used the debug key pair.
     pub debug_key: bool,
     /// Passkey for Passkey Entry (typed in, or generated for
@@ -1355,6 +1368,7 @@ impl<C: SmpCrypto> Initiator<C> {
             numeric_comparison: None,
             required_level: BT_SECURITY_LOW,
             key_size: MAX_ENC_KEY_SIZE,
+            min_key_size: MIN_ENC_KEY_SIZE,
             debug_key: false,
             passkey: None,
             peer_oob: None,
@@ -1385,6 +1399,7 @@ impl<C: SmpCrypto> Initiator<C> {
         self.features.auth_req = offer.auth_req(self.features.auth_req);
         self.features.initiator_key_distribution = own;
         self.features.responder_key_distribution = peers;
+        (self.min_key_size, self.features.max_encryption_key_size) = offer.key_sizes;
         self.own_identity = offer.own_identity;
         self.secure_only = offer.secure == SecureConnections::Only;
     }
@@ -1695,6 +1710,7 @@ impl<C: SmpCrypto> Initiator<C> {
         // legacy key can.
         self.key_size = agreed_key_size(
             self.required_level,
+            (self.min_key_size, self.features.max_encryption_key_size),
             self.features.max_encryption_key_size,
             peer.max_encryption_key_size,
         )?;
@@ -1795,6 +1811,7 @@ impl<C: SmpCrypto> Initiator<C> {
             }
         };
         self.debug_key |= is_debug_key(&self.peer_pub_x, &self.peer_pub_y);
+        self.required_level = level_of(self.method);
 
         match self.method {
             PairingMethod::PasskeyEntryInitiatorDisplays
@@ -2138,9 +2155,12 @@ pub struct Responder<C: SmpCrypto> {
     /// The `BT_SECURITY_*` level the key has to give the link (Linux
     /// `pending_sec_level`): from HIGH on, the pairing ends with
     /// [`PairingError::AuthRequirements`] when it can only be Just Works.
+    /// From the peer's public key on it is the one that the key gives.
     pub required_level: u8,
     /// How many octets of the key the two sides use.
     pub key_size: u8,
+    /// The fewest that this side agrees to.
+    min_key_size: u8,
     /// One of the two sides used the debug key pair.
     pub debug_key: bool,
     /// What the initiator sent while our user was still being asked: its
@@ -2281,6 +2301,7 @@ impl<C: SmpCrypto> Responder<C> {
             numeric_comparison: None,
             required_level: BT_SECURITY_LOW,
             key_size: MAX_ENC_KEY_SIZE,
+            min_key_size: MIN_ENC_KEY_SIZE,
             debug_key: false,
             held: None,
             passkey: None,
@@ -2312,6 +2333,10 @@ impl<C: SmpCrypto> Responder<C> {
         self.features_local.auth_req = offer.auth_req(self.features_local.auth_req);
         self.features_local.responder_key_distribution = own;
         self.features_local.initiator_key_distribution = peers;
+        (
+            self.min_key_size,
+            self.features_local.max_encryption_key_size,
+        ) = offer.key_sizes;
         self.own_identity = offer.own_identity;
         self.secure_only = offer.secure == SecureConnections::Only;
     }
@@ -2442,10 +2467,14 @@ impl<C: SmpCrypto> Responder<C> {
             ResponderState::LegacyWaitConfirm => self.on_legacy_confirm(rx),
             ResponderState::LegacyWaitRandom => self.on_legacy_random(rx),
             ResponderState::WaitDistribution => self.on_distribution(rx),
-            // The initiator's user may be quicker than ours.
+            // The initiator's user may be quicker than ours. A DHKey Check
+            // that is wrong ends the pairing at once.
             ResponderState::WaitUserConfirm | ResponderState::WaitPasskey => {
                 if rx.payload.len() < 16 {
                     return Err(PairingError::InvalidParameters);
+                }
+                if rx.code == SMP_PAIRING_DHKEY_CHECK {
+                    self.verify_dhkey_check(rx)?;
                 }
                 self.held = Some(rx.clone());
                 Ok(Vec::new())
@@ -2620,6 +2649,10 @@ impl<C: SmpCrypto> Responder<C> {
         self.features_local.auth_req = (own & AUTH_BONDING) | (asked & !AUTH_BONDING) | mitm;
         self.key_size = agreed_key_size(
             self.required_level,
+            (
+                self.min_key_size,
+                self.features_local.max_encryption_key_size,
+            ),
             self.features_local.max_encryption_key_size,
             peer.max_encryption_key_size,
         )?;
@@ -2705,6 +2738,7 @@ impl<C: SmpCrypto> Responder<C> {
             }
         };
         self.debug_key |= is_debug_key(&self.peer_pub_x, &self.peer_pub_y);
+        self.required_level = level_of(self.method);
 
         if self.method == PairingMethod::OutOfBand {
             // The peer's OOB hash binds its public key to the
@@ -2905,18 +2939,15 @@ impl<C: SmpCrypto> Responder<C> {
         Ok(nb)
     }
 
-    fn on_dhkey_check(&mut self, rx: &Pdu) -> Result<Vec<Pdu>, PairingError> {
-        if rx.code != SMP_PAIRING_DHKEY_CHECK {
-            return Err(PairingError::Protocol);
-        }
+    /// Verify Ea = f6(MacKey, Na, Nb, R, IOcapA, A, B) (§2.2.8 table
+    /// 2.2), with R our own `r` (zero for Just Works / Numeric
+    /// Comparison, our OOB random for OOB, the passkey for Passkey
+    /// Entry). A mismatch aborts the pairing (Pairing Failed 0x0B at the
+    /// caller).
+    fn verify_dhkey_check(&mut self, rx: &Pdu) -> Result<(), PairingError> {
         if rx.payload.len() < 16 {
             return Err(PairingError::InvalidParameters);
         }
-        // Verify Ea = f6(MacKey, Na, Nb, R, IOcapA, A, B)
-        // (§2.2.8 table 2.2), with R our own `r` (zero for Just
-        // Works / Numeric Comparison, our OOB random for OOB, the
-        // passkey for Passkey Entry). A mismatch aborts the
-        // pairing (Pairing Failed 0x0B at the caller).
         let want_ea = dhkey_check_value(
             &self.crypto,
             &self.mac_key,
@@ -2933,6 +2964,14 @@ impl<C: SmpCrypto> Responder<C> {
             self.state = ResponderState::Failed;
             return Err(PairingError::BadDhKeyCheck);
         }
+        Ok(())
+    }
+
+    fn on_dhkey_check(&mut self, rx: &Pdu) -> Result<Vec<Pdu>, PairingError> {
+        if rx.code != SMP_PAIRING_DHKEY_CHECK {
+            return Err(PairingError::Protocol);
+        }
+        self.verify_dhkey_check(rx)?;
         // Answer with Eb — the swapped form (§2.2.8 table 2.2),
         // with R the peer's `r`.
         let eb = dhkey_check_value(
