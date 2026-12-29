@@ -181,6 +181,7 @@
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::device_lock::DeviceLock;
 
 use crate::hid_sensor::{self, HidSensorKind, HidSensorProfile, SensorEvent};

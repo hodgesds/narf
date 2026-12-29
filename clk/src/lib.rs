@@ -340,9 +340,9 @@ impl Clock {
 
     /// Stop the clock if the firmware left it on and no consumer holds it.
     pub fn disable_unused(&self) {
-        let counts = self.inner.counts.lock();
+        let enables = self.inner.enables.lock_chained();
         let (provider, specifier) = (&self.inner.provider, &self.inner.specifier);
-        if counts.enable == 0 && provider.is_running(specifier) {
+        if *enables == 0 && provider.is_running(specifier) {
             provider.disable(specifier);
         }
     }
