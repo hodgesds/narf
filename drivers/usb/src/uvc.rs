@@ -1035,13 +1035,14 @@ impl UvcTransport for crate::xhci::Xhci {
         crate::xhci::Xhci::release_endpoint(self, slot_id, generation, dci).await
     }
 
-    fn isoch_in<'a>(
-        &'a self,
+    async fn isoch_in(
+        &self,
         slot_id: u8,
         dci: u8,
-        out: &'a mut [u8],
-    ) -> impl Future<Output = Result<usize, crate::xhci::XhciError>> + Send + 'a {
-        crate::xhci::Xhci::isoch_in(self, slot_id, dci, out)
+        out: &mut [u8],
+    ) -> Result<usize, crate::xhci::XhciError> {
+        slot_settled(self, slot_id).await;
+        crate::xhci::Xhci::isoch_in(self, slot_id, dci, out).await
     }
 
     fn isoch_pipeline_depth(&self) -> usize {
@@ -1064,6 +1065,7 @@ impl UvcTransport for crate::xhci::Xhci {
     ) -> Result<usize, crate::xhci::XhciError> {
         let generation = self.device_generation(slot_id);
         let generation = generation.ok_or(crate::xhci::XhciError::CmdFailed(0xFD))?;
+        slot_settled(self, slot_id).await;
         let token = self.begin_bulk_in(slot_id, dci, generation, out.len())?;
         loop {
             if let Some(received) = self.poll_bulk_in(&token, out)? {
@@ -1071,6 +1073,15 @@ impl UvcTransport for crate::xhci::Xhci {
             }
             narf_scheduler::yield_now().await;
         }
+    }
+}
+
+/// Wait while another stream of the device starts or stops, for which the controller
+/// takes no transfer on any endpoint of the slot. None is lost for that.
+async fn slot_settled(controller: &crate::xhci::Xhci, slot_id: u8) {
+    let patience = narf_time::Deadline::after_ms(250);
+    while controller.slot_is_changing(slot_id) && !patience.expired() {
+        narf_scheduler::yield_now().await;
     }
 }
 
