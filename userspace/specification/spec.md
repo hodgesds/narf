@@ -5569,7 +5569,8 @@ waits until that is done (no POLL_OUT, EAGAIN; Linux `BT_SK_SUSPEND`);
 is EINVAL, though the level is kept. A listener with `L2CAP_LM_MASTER` or
 `RFCOMM_LM_MASTER` has this side ask to be the central of the BR/EDR links that
 come in, as `HCISETLINKMODE` (CAP_NET_ADMIN) does for a controller whatever
-listens; HCIGETDEVINFO shows that mode.
+listens; HCIGETDEVINFO shows that mode. While a socket has the controller for
+itself with `HCI_CHANNEL_USER`, `HCISETLINKMODE` and `HCIDEVDOWN` are EBUSY.
 `BT_SECURITY` is EINVAL on an L2CAP `SOCK_DGRAM` socket.
 
 ### 3.5 Task and process CPU time

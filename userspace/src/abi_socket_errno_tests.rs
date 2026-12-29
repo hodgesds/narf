@@ -856,6 +856,83 @@ kernel_test_in!(
     smoke_abi_socket_bluetooth_hci_raw_fan_out
 );
 
+fn fake_hci_count() -> usize {
+    1
+}
+
+fn fake_hci_info(dev: u16) -> Option<alloc::vec::Vec<u8>> {
+    (dev == 0).then(|| alloc::vec![0; 92])
+}
+
+fn fake_hci_power(dev: u16, _on: bool) -> bool {
+    dev == 0
+}
+
+fn fake_hci_link_mode(dev: u16, _mode: u32) -> Result<(), narf_filesystem::FsError> {
+    if dev == 0 {
+        Ok(())
+    } else {
+        Err(narf_filesystem::FsError::NoDevice)
+    }
+}
+
+/// `hci_dev_cmd` / `hci_dev_close`: while a socket has a controller for itself
+/// with the user channel, HCISETLINKMODE and HCIDEVDOWN are EBUSY. One that is
+/// not there is ENODEV all the same, and a raw socket takes nothing over.
+fn smoke_abi_socket_bluetooth_hci_user_channel_is_busy() -> TestResult {
+    use crate::handlers::{CAP_NET_ADMIN, CAP_NET_RAW};
+    const HCIDEVDOWN: u64 = 0x4004_48ca;
+    const HCISETLINKMODE: u64 = 0x4004_48e2;
+    const EBUSY: i64 = -16;
+    let saved = narf_filesystem::bluetooth::__test_snapshot_providers();
+    narf_filesystem::bluetooth::install_hci_ioctl_handlers(
+        fake_hci_count,
+        fake_hci_info,
+        fake_hci_power,
+    );
+    narf_filesystem::bluetooth::install_hci_link_mode_handler(fake_hci_link_mode);
+    let result = with_setup(|| {
+        hold_only(&[CAP_NET_ADMIN, CAP_NET_RAW]);
+        let (raw, raw_bound) = hci_bound(0, HCI_CHANNEL_RAW)?;
+        let ask = |dev: u8| {
+            // struct hci_dev_req: the controller, HCI_LM_MASTER.
+            let mut mode = [dev, 0, 0, 0, 1, 0, 0, 0];
+            let mode = mode.as_mut_ptr() as u64;
+            [
+                sys(Syscall::Ioctl, a2(raw, HCISETLINKMODE, mode)),
+                sys(Syscall::Ioctl, a2(raw, HCIDEVDOWN, u64::from(dev))),
+            ]
+        };
+        if raw_bound != Some(0) || ask(0) != [Some(0); 2] {
+            return Err("a controller that nobody has taken over was refused");
+        }
+        let (user, user_bound) = hci_bound(0, HCI_CHANNEL_USER)?;
+        let (absent, absent_bound) = hci_bound(1, HCI_CHANNEL_USER)?;
+        if user_bound != Some(0) || absent_bound != Some(0) {
+            return Err("bind to the user channel failed");
+        }
+        if ask(0) != [Some(EBUSY); 2] {
+            return Err("a controller with a user channel must be EBUSY");
+        }
+        if ask(1) != [Some(ENODEV); 2] {
+            return Err("an absent controller must be ENODEV before that");
+        }
+        close(user);
+        if ask(0) != [Some(0); 2] {
+            return Err("the controller stayed busy without its user channel");
+        }
+        close(absent);
+        close(raw);
+        Ok(())
+    });
+    narf_filesystem::bluetooth::__test_restore_providers(saved);
+    result
+}
+kernel_test_in!(
+    "syscall_abi/socket_errno",
+    smoke_abi_socket_bluetooth_hci_user_channel_is_busy
+);
+
 /// The replies that wait unread on a mgmt socket are bounded; a socket that is
 /// read again goes on working.
 fn smoke_abi_socket_bluetooth_mgmt_reply_limit() -> TestResult {

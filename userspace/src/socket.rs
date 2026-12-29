@@ -5578,6 +5578,9 @@ impl FileOps for SocketFile {
                     if !crate::handlers::capable(crate::handlers::CAP_NET_ADMIN) {
                         return Err(FsError::OperationNotPermitted);
                     }
+                    if cmd == HCIDEVDOWN && Self::hci_user_channel_holds(arg as u16) {
+                        return Err(FsError::Busy);
+                    }
                     if narf_filesystem::bluetooth::hci_dev_power(arg as u16, cmd == HCIDEVUP) {
                         return Ok(0);
                     }
@@ -5595,6 +5598,9 @@ impl FileOps for SocketFile {
                         .map_err(|_| FsError::BadAddress)?;
                     let dev = u16::from_le_bytes([req[0], req[1]]);
                     let mode = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
+                    if Self::hci_user_channel_holds(dev) {
+                        return Err(FsError::Busy);
+                    }
                     narf_filesystem::bluetooth::hci_set_link_mode(dev, mode)?;
                     return Ok(0);
                 }
@@ -7716,6 +7722,25 @@ impl SocketFile {
             narf_net::readiness::notify(0);
         }
         result
+    }
+
+    /// Whether controller `dev` is there and a socket has taken it over with
+    /// the user channel (Linux `HCI_USER_CHANNEL`): the ioctls leave it alone.
+    fn hci_user_channel_holds(dev: u16) -> bool {
+        if narf_filesystem::bluetooth::hci_dev_info(dev).is_none() {
+            return false;
+        }
+        let sockets: Vec<Arc<Self>> = BLUETOOTH_SOCKETS
+            .lock()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        sockets.iter().any(|socket| {
+            matches!(
+                &*socket.state.lock(),
+                SocketState::Bluetooth { dev: bound, channel: HCI_CHANNEL_USER, .. } if *bound == dev
+            )
+        })
     }
 
     /// Fan an asynchronous mgmt event (INDEX_ADDED / NEW_SETTINGS) out to every
