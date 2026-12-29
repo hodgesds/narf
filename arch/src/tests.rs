@@ -5674,7 +5674,9 @@ kernel_test_in!("arch/cache", smoke_aarch_cache_caps);
 /// Cache maintenance does what the least capable CPU needs.
 #[cfg(target_arch = "aarch64")]
 fn smoke_aarch_common_ctr() -> TestResult {
-    use crate::aarch64::cache::{common_ctr, effective_ctr, record_current_cpu, CTR_DIC, CTR_IDC};
+    use crate::aarch64::cache::{
+        common_ctr, effective_ctr, record_current_cpu, SystemCtr, CTR_DIC, CTR_IDC,
+    };
     const RES1: u64 = 1 << 31;
     const VIPT: u64 = 0b10 << 14;
     const PIPT: u64 = 0b11 << 14;
@@ -5698,6 +5700,22 @@ fn smoke_aarch_common_ctr() -> TestResult {
         || effective_ctr(little, 0) != little | CTR_IDC
     {
         return TestResult::Fail("IDC does not follow the levels of the caches");
+    }
+    // Before the CPUs are settled any may come, and later none that needs more, whether it
+    // is the first of its kind or the second.
+    let system = SystemCtr::new();
+    if system.record(big).is_err() || system.record(one_flag).is_err() {
+        return TestResult::Fail("a CPU that is started at boot was refused");
+    }
+    system.settle();
+    if system.record(one_flag).is_err() || system.record(big).is_err() {
+        return TestResult::Fail("a late CPU that needs no more was refused");
+    }
+    if system.record(little).is_ok() || system.record(little).is_ok() {
+        return TestResult::Fail("a late CPU that needs more was not refused");
+    }
+    if system.record(one_flag).is_err() {
+        return TestResult::Fail("a refused CPU changed what the others go by");
     }
     // This CPU is one of those that the system goes by.
     if record_current_cpu().is_err() {

@@ -10,7 +10,7 @@
 #![allow(dead_code)]
 
 use core::arch::asm;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct AarchCacheCaps {
@@ -39,12 +39,41 @@ const CTR_L1IP: u64 = 0b11 << 14;
 const CTR_L1IP_VIPT: u64 = 0b10 << 14;
 const CTR_DMINLINE: u64 = 0xF << 16;
 
-/// What [`record_current_cpu`] has gathered; 0 before the first.
-static SEEN_CTR: AtomicU64 = AtomicU64::new(0);
-/// Whether all CPUs that the system starts with are in [`SEEN_CTR`].
-static SETTLED: AtomicBool = AtomicBool::new(false);
-/// [`SEEN_CTR`] when that was so; 0 before.
-static SYSTEM_CTR: AtomicU64 = AtomicU64::new(0);
+/// `CTR_EL0` as the CPUs have it that came online ([`common_ctr`]), 0 before the first.
+/// With [`SETTLED`] in it, it stays as it is.
+pub(crate) struct SystemCtr(AtomicU64);
+
+/// All CPUs that the system starts with are in a [`SystemCtr`]. No bit of [`common_ctr`].
+const SETTLED: u64 = 1 << 63;
+
+static SYSTEM_CTR: SystemCtr = SystemCtr::new();
+
+impl SystemCtr {
+    pub(crate) const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    /// A CPU with `own` is about to come online: add it, or, once settled, say whether it
+    /// needs more than the others. One that must not come online is not added.
+    pub(crate) fn record(&self, own: u64) -> Result<(), &'static str> {
+        let joined = |seen: u64| common_ctr(if seen == 0 { own } else { seen }, own);
+        let added = self
+            .0
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |seen| {
+                (seen & SETTLED == 0).then(|| joined(seen))
+            });
+        match added {
+            Err(system) if joined(system) != system & !SETTLED => {
+                Err("caches need more maintenance than those of the other CPUs")
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn settle(&self) {
+        self.0.fetch_or(SETTLED, Ordering::SeqCst);
+    }
+}
 
 /// `ctr` with IDC as it is in effect: a CPU without a level to clean to needs no
 /// `DC CVAU` either (`CLIDR_EL1.LoC`, `LoUIS` and `LoUU`).
@@ -94,41 +123,24 @@ pub const fn common_ctr(a: u64, b: u64) -> u64 {
 /// online. The error says why it must not: after [`settle_system_ctr`] the caches of a
 /// CPU may not need more than those of the others (Linux `verify_local_cpu_caps`).
 pub fn record_current_cpu() -> Result<(), &'static str> {
-    let own = read_effective_ctr();
-    let joined = |seen: u64| common_ctr(if seen == 0 { own } else { seen }, own);
-    let seen = SEEN_CTR
-        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |seen| {
-            Some(joined(seen))
-        })
-        .unwrap_or_else(|seen| seen);
-    // If this is still false, `settle_system_ctr` has yet to read what was added above.
-    if SETTLED.load(Ordering::SeqCst) && joined(seen) != seen {
-        return Err("caches need more maintenance than those of the other CPUs");
-    }
-    Ok(())
+    SYSTEM_CTR.record(read_effective_ctr())
 }
 
 /// All CPUs that the system starts with are online: from now on maintenance that none of
 /// them needs is left out (Linux `setup_system_capabilities`).
 pub fn settle_system_ctr() {
-    SETTLED.store(true, Ordering::SeqCst);
-    SYSTEM_CTR.store(SEEN_CTR.load(Ordering::SeqCst), Ordering::Release);
+    SYSTEM_CTR.settle();
 }
 
 /// `CTR_EL0` as all CPUs have it (Linux `read_sanitised_ftr_reg(SYS_CTR_EL0)`). Before
 /// [`settle_system_ctr`] neither IDC nor DIC, since a CPU without them may follow.
 pub(super) fn system_ctr() -> u64 {
-    match SYSTEM_CTR.load(Ordering::Acquire) {
-        0 => {
-            let own = read_ctr_el0();
-            let seen = match SEEN_CTR.load(Ordering::Acquire) {
-                0 => own,
-                seen => seen,
-            };
-            common_ctr(seen, own) & !(CTR_IDC | CTR_DIC)
-        }
-        ctr => ctr,
+    let seen = SYSTEM_CTR.0.load(Ordering::Acquire);
+    if seen & SETTLED != 0 {
+        return seen & !SETTLED;
     }
+    let own = read_ctr_el0();
+    common_ctr(if seen == 0 { own } else { seen }, own) & !(CTR_IDC | CTR_DIC)
 }
 
 /// `icache_is_aliasing`: an instruction cache can hold a line once for each virtual

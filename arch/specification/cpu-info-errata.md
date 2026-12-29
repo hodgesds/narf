@@ -248,8 +248,9 @@ for a CPU whose `CLIDR_EL1` has no level to clean to (`cache::effective_ctr`). E
 adds its own before it comes online (`cache::record_current_cpu`), and cache maintenance
 (`asm::flush_icache_range`, `asm::sync_icache_aliases`) goes by the result. Until the CPUs
 that are started at boot are online (`cache::settle_system_ctr`), it goes by neither IDC
-nor DIC. After that, a CPU that needs more than the others does not come online. For an
-aliasing (VIPT) instruction cache `sync_icache_aliases` invalidates all of it.
+nor DIC. After that, the result stays as it is: a CPU that needs more than the others does
+not come online, and is not added. For an aliasing (VIPT) instruction cache
+`sync_icache_aliases` invalidates all of it.
 
 ### 5.3 API
 
