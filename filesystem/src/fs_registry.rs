@@ -8,6 +8,7 @@
 //! A copied descriptor owns the construction policy; callers invoke `init`
 //! without holding the registry lock and attach the result in their namespace.
 
+use crate::procfs::view::PidView;
 use crate::{FsError, FsInstance};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -110,6 +111,7 @@ pub type FsOfNamespace = fn(&MountRequest<'_>, &MadeIn) -> Result<Arc<dyn FsInst
 pub struct MadeIn {
     net_ns: u64,
     ipc_ns: Option<u64>,
+    pid_ns: Option<Arc<dyn PidView>>,
     #[cfg(feature = "cgroup")]
     cgroup_ns: Option<Arc<crate::cgroupfs::CgroupNamespace>>,
 }
@@ -121,9 +123,22 @@ impl MadeIn {
         Self {
             net_ns,
             ipc_ns,
+            pid_ns: None,
             #[cfg(feature = "cgroup")]
             cgroup_ns: None,
         }
+    }
+
+    /// This one with a PID namespace.
+    #[must_use]
+    pub fn in_pid_ns(mut self, ns: Arc<dyn PidView>) -> Self {
+        self.pid_ns = Some(ns);
+        self
+    }
+
+    /// The PID namespace, `None` for the initial one.
+    pub(crate) fn pid_ns(&self) -> Option<Arc<dyn PidView>> {
+        self.pid_ns.clone()
     }
 
     /// This one with a cgroup namespace.

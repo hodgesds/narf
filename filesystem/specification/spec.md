@@ -272,7 +272,9 @@ options, creator uid/gid and whether this is the initial mount namespace.
   system calls ask it; `init` does not, so a kernel caller may build any type.
 - `FileSystemType::of_net(name, fn(net_ns) -> Arc<dyn FsInstance>)` is a type that
   shows a network namespace, and `FileSystemType::of_namespace(name, owner,
-  fn(&MountRequest, &MadeIn))` one that shows an IPC namespace (mqueue) or a cgroup
+  fn(&MountRequest, &MadeIn))` one that shows an IPC namespace (mqueue), a PID
+  namespace (proc: `procfs::view::ProcFsOf`, which shows it to every reader through a
+  `PidView`, and that of the kernel's own mounts is the initial one) or a cgroup
   namespace (cgroup, cgroup2): `init_in(&MountRequest, &MadeIn)` makes the instance of
   the one that the context was made in, `init` that of the calling task's.
 - `registered_fstypes()` snapshots this same catalog for `/proc/filesystems`,

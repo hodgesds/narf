@@ -9179,7 +9179,7 @@ pub(crate) struct ContextNamespaces {
     /// `fc->net_ns`, `None` for the initial one.
     #[cfg(feature = "container")]
     net: Option<Arc<crate::namespaces::NetNamespace>>,
-    /// `proc_fs_context::pid_ns`.
+    /// `proc_fs_context::pid_ns`, which the filesystem then shows to every reader.
     #[cfg(feature = "container")]
     pid: Arc<crate::pid_ns::PidNamespace>,
     /// `mqueue_fs_context::ipc_ns`.
@@ -9217,6 +9217,7 @@ impl ContextNamespaces {
         let shown = {
             let net_ns = self.net.as_ref().map_or(0, |net| net.id());
             narf_filesystem::MadeIn::new(net_ns, Some(self.ipc.id()))
+                .in_pid_ns(crate::pid_ns::proc_view(Arc::clone(&self.pid)))
         };
         #[cfg(not(feature = "container"))]
         let shown = narf_filesystem::MadeIn::default();

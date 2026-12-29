@@ -2162,6 +2162,12 @@ pub struct WriteOptions {
 pub const SYNC_IO_MAX: usize = 64;
 
 pub trait FileOps: Send + Sync {
+    /// Whether what it says goes by the PID namespace of its proc filesystem
+    /// ([`procfs::view`]).
+    fn shows_processes(&self) -> bool {
+        false
+    }
+
     /// This file without the ID mapping of the mount it was reached through
     /// ([`idmap`]); `None` where there is none.
     fn unmapped(&self) -> Option<Arc<dyn FileOps>> {
@@ -4031,6 +4037,12 @@ pub enum ModeCheck {
 /// in-memory map; Stage 4 backing-store directories will need an
 /// async variant — `lookup_async` will land alongside virtiofs.
 pub trait DirOps: Send + Sync {
+    /// Whether what it has goes by the PID namespace of its proc filesystem
+    /// ([`procfs::view`]).
+    fn shows_processes(&self) -> bool {
+        false
+    }
+
     /// Whether the filesystem lets the calling task use it at all, whatever
     /// the mode and the capabilities say (`fuse_allow_current_process`; only
     /// FUSE has such a rule). The VFS asks ahead of every other permission
@@ -13567,7 +13579,7 @@ pub fn register_initcalls() {
     //         the real SysFs and pre-populates block/net/kernel subtrees.
     narf_init::register(Stage::Fs, "procfs-mount", || {
         let auth = bootstrap_mount_authority();
-        let _ = registry().mount(&auth, "/proc", procfs::ProcFs);
+        let _ = registry().mount(&auth, "/proc", procfs::view::ProcFsOf::new(None));
         let _ = registry().mount_arc(&auth, "/sys", sysfs::SysFs::for_mount(0));
         sysfs::populate_all();
         // Populate the system-wide `/proc/sys/{fs,kernel,vm,net}/*` sysctl

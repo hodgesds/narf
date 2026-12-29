@@ -644,12 +644,20 @@ pub(crate) fn current_tid() -> u64 {
     f()
 }
 
+/// `task_tgid_nr_ns(current, ns)` for `/proc/self` and `/proc/thread-self`: `None`,
+/// which is ENOENT, if the PID namespace of the filesystem does not have the caller.
+fn own_pid() -> Option<u64> {
+    let installed = CURRENT_PID_HOOK.load(Ordering::Acquire) != 0;
+    Some(current_pid()).filter(|pid| *pid != 0 || !installed)
+}
+
 /// The outer ProcessId `/proc/self` (and the `<tgid>` half of
 /// `/proc/thread-self`) resolves to: the caller's reader-view tgid
 /// translated back through the reader's namespace, falling back to the
-/// caller's outer pid.
-fn self_outer_pid() -> u64 {
-    pid_resolve(current_pid()).unwrap_or_else(current_outer_pid)
+/// caller's outer pid. `None` as [`own_pid`].
+fn self_outer_pid() -> Option<u64> {
+    let own = own_pid()?;
+    Some(pid_resolve(own).unwrap_or_else(current_outer_pid))
 }
 
 /// Resolve a `/proc/<N>` path number (reader-namespace) to the outer ProcessId,
@@ -1963,6 +1971,9 @@ pub(crate) fn lookup_registry(components: &[&str]) -> Option<ProcNodeSnapshot> {
 struct ProcSelfSymlink;
 
 impl FileOps for ProcSelfSymlink {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn ino(&self) -> u64 {
         // `self_inum` (fs/proc/self.c): one `proc_alloc_inum` number.
         proc_static_ino(PROC_ROOT_INO, "self")
@@ -1971,9 +1982,9 @@ impl FileOps for ProcSelfSymlink {
         proc_attrs()
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let pid = current_pid();
+        let pid = own_pid();
         Box::pin(async move {
-            let target = pid.to_string();
+            let target = pid.ok_or(FsError::NotFound)?.to_string();
             slice_read(target.as_bytes(), offset, buf)
         })
     }
@@ -2025,6 +2036,9 @@ fn snapshot_dir(m: &TcbMap<ArenaString, ProcNode>) -> Vec<(String, ProcNodeKind)
 struct ProcThreadSelf;
 
 impl FileOps for ProcThreadSelf {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn ino(&self) -> u64 {
         // `thread_self_inum` (fs/proc/thread_self.c).
         proc_static_ino(PROC_ROOT_INO, "thread-self")
@@ -2033,9 +2047,10 @@ impl FileOps for ProcThreadSelf {
         proc_attrs()
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        let pid = current_pid();
+        let pid = own_pid();
         let tid = current_tid();
         Box::pin(async move {
+            let pid = pid.ok_or(FsError::NotFound)?;
             // readlink returns e.g. "7/task/9" — relative, no leading slash,
             // same shape as /proc/self which readlinks to "7".
             // fs/proc/thread_self.c: sprintf(name, "%u/task/%u", tgid, pid).
@@ -2167,6 +2182,9 @@ impl core::fmt::Debug for ProcDynFile {
 }
 
 impl FileOps for ProcDynFile {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -2253,6 +2271,9 @@ impl core::fmt::Debug for ProcStaticFile {
 }
 
 impl FileOps for ProcStaticFile {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn ino(&self) -> u64 {
         proc_static_ino(PROC_ROOT_INO, self.name)
     }
@@ -2617,6 +2638,9 @@ impl core::fmt::Debug for ProcPidFile {
 }
 
 impl FileOps for ProcPidFile {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         process_inode_key(self.task, self.ino)
     }
@@ -2911,6 +2935,9 @@ impl ProcPidDir {
 }
 
 impl DirOps for ProcPidDir {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         process_inode_key(self.task, self.ino())
     }
@@ -3020,6 +3047,9 @@ const NS_NAMES: &[(&str, u8)] = &[
 ];
 
 impl DirOps for ProcNsDir {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         process_inode_key(self.task, self.ino)
     }
@@ -3113,6 +3143,9 @@ struct ProcAttrDir {
 }
 
 impl DirOps for ProcAttrDir {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         process_inode_key(self.pid, self.ino)
     }
@@ -3286,6 +3319,9 @@ impl FileOps for ProcTimensOffsets {
 pub(crate) struct ProcRoot;
 
 impl DirOps for ProcRoot {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn ino(&self) -> u64 {
         PROC_ROOT_INO
     }
@@ -3402,7 +3438,7 @@ impl DirOps for ProcRoot {
         }
         if name == "self" {
             // /proc/self resolves to the calling task's in-namespace pid translated to outer pid.
-            return Some(Arc::new(ProcPidDir::of_process(self_outer_pid())));
+            return Some(Arc::new(ProcPidDir::of_process(self_outer_pid()?)));
         }
         if name == "thread-self" {
             // /proc/thread-self → <tgid>/task/<tid> of the CALLING thread
@@ -3410,7 +3446,7 @@ impl DirOps for ProcRoot {
             // view ProcTaskDir lists, so a sibling thread lands on its own
             // entry rather than the leader's.
             let dir = pid_ext::ProcTaskDir {
-                pid: self_outer_pid(),
+                pid: self_outer_pid()?,
             };
             return dir.lookup_dir(&current_tid().to_string());
         }
@@ -3650,6 +3686,9 @@ fn in_callers_net(file: &dyn ProcFile) -> bool {
 }
 
 impl DirOps for ProcDynamicDir {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn ino(&self) -> u64 {
         let comps: Vec<&str> = self.path_components.iter().map(String::as_str).collect();
         registry_ino(&comps)
@@ -3753,6 +3792,9 @@ struct ProcPidNetDir {
 }
 
 impl DirOps for ProcPidNetDir {
+    fn shows_processes(&self) -> bool {
+        true
+    }
     fn inode_key(&self) -> crate::InodeKey {
         process_inode_key(self.outer_id, self.ino)
     }
@@ -3831,6 +3873,8 @@ pub fn poll_once<F: core::future::Future>(fut: F) -> Option<F::Output> {
 
 #[derive(Debug)]
 pub struct ProcFs;
+
+pub mod view;
 
 impl FsInstance for ProcFs {
     fn root(&self) -> Arc<dyn DirOps> {

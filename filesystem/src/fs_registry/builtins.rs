@@ -35,6 +35,13 @@ fn efivarfs(r: &MountRequest<'_>) -> Built {
         r.options, r.uid, r.gid,
     )?))
 }
+
+/// `proc_get_tree`: it shows the PID namespace that the context was made in.
+fn proc(_r: &MountRequest<'_>, made_in: &MadeIn) -> Built {
+    let view = made_in.pid_ns();
+    Ok(Arc::new(crate::procfs::view::ProcFsOf::new(view)))
+}
+
 fn cgroup(_r: &MountRequest<'_>, _made_in: &MadeIn) -> Built {
     #[cfg(feature = "cgroup")]
     {
@@ -68,11 +75,8 @@ pub(super) fn types() -> TcbVec<FileSystemType> {
             .owned_by(MountOwner::User)
             .alias(),
         FileSystemType::new("ramfs", ramfs).owned_by(MountOwner::User),
-        FileSystemType::new("proc", |_| Ok(Arc::new(crate::procfs::ProcFs)))
-            .owned_by(MountOwner::Pid),
-        FileSystemType::new("procfs", |_| Ok(Arc::new(crate::procfs::ProcFs)))
-            .owned_by(MountOwner::Pid)
-            .alias(),
+        FileSystemType::of_namespace("proc", MountOwner::Pid, proc),
+        FileSystemType::of_namespace("procfs", MountOwner::Pid, proc).alias(),
         FileSystemType::of_net("sysfs", crate::SysFs::for_mount),
         FileSystemType::new("devtmpfs", |_| Ok(Arc::new(crate::DevFs::new()))),
         FileSystemType::new("devfs", |_| Ok(Arc::new(crate::DevFs::new()))).alias(),
