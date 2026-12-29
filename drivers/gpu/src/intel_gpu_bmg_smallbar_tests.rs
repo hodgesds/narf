@@ -300,7 +300,8 @@ impl Backend {
         };
         core.now += 100;
         *request.reply.result.lock() = Some(Ok(fence.clone()));
-        if let Some(waker) = request.reply.waker.lock().take() {
+        let waker = request.reply.waker.lock().take();
+        if let Some(waker) = waker {
             waker.wake();
         }
         (fence, weak)

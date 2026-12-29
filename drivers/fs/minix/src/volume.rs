@@ -1885,7 +1885,8 @@ impl<B: BlockDevice + 'static> FsInstance for MinixVolume<B> {
             .self_weak
             .upgrade()
             .expect("MinixVolume root called after drop");
-        match *self.root_inode.lock() {
+        let root_inode = *self.root_inode.lock();
+        match root_inode {
             Some(inode) => Arc::new(super::node::MinixNode::new_with_inode(
                 volume,
                 super::MINIX_ROOT_INO,

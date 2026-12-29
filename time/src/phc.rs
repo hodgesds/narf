@@ -394,7 +394,8 @@ impl EventQueue {
         self.wake();
     }
     fn wake(&self) {
-        if let Some(w) = self.waker.lock().take() {
+        let w = self.waker.lock().take();
+        if let Some(w) = w {
             w.wake();
         }
     }
@@ -483,7 +484,9 @@ pub fn unregister(index: u32) -> bool {
         clocks.get_mut(index as usize).and_then(Option::take)
     };
     if let Some((_, state)) = &old {
-        for q in state.queues.lock().iter().filter_map(Weak::upgrade) {
+        // No event comes any more, so nobody else needs them.
+        let queues = core::mem::take(&mut *state.queues.lock());
+        for q in queues.iter().filter_map(Weak::upgrade) {
             q.defunct.store(true, Ordering::Release);
             q.wake();
         }

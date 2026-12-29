@@ -358,7 +358,8 @@ impl<T: Send + 'static> Drop for KillableWait<T> {
             });
             (self.detach)(Box::pin(async move {
                 Abandoned::new(task, finish_op).await;
-                if let Some(value) = slot.lock().take() {
+                let taken_value = slot.lock().take();
+                if let Some(value) = taken_value {
                     finish(value);
                 }
             }));

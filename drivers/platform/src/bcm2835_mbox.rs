@@ -144,6 +144,7 @@ use core::fmt::Write as _;
 
 use narf_firmware_fdt as fdt;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceLock;
 
 /// The devicetree compatible of the mailbox node.
 pub const COMPATIBLE: &str = "brcm,bcm2835-mbox";
@@ -1892,7 +1893,7 @@ struct LiveInner {
 /// itself allocates lazily on the first transaction.
 pub struct LiveFirmwareTransport {
     dma_ranges: Vec<DmaRange>,
-    inner: IrqSafeSpinLock<LiveInner>,
+    inner: DeviceLock<LiveInner>,
 }
 
 impl core::fmt::Debug for LiveFirmwareTransport {
@@ -1912,7 +1913,7 @@ impl LiveFirmwareTransport {
         }
         Some(Self {
             dma_ranges,
-            inner: IrqSafeSpinLock::new(LiveInner {
+            inner: DeviceLock::new(LiveInner {
                 buffer: None,
                 bus_addr: 0,
                 poisoned: false,
@@ -2257,7 +2258,8 @@ impl FirmwareClockTransport for Arc<LiveFirmwareTransport> {
     }
 }
 
-static BOUND: IrqSafeSpinLock<Option<Mailbox<Mmio>>> = IrqSafeSpinLock::new(None);
+/// Held while a transaction waits for the VideoCore.
+static BOUND: DeviceLock<Option<Mailbox<Mmio>>> = DeviceLock::new(None);
 /// The live property transport, shared by the clock provider,
 /// the framebuffer consumer, and the VL805 notifier (one
 /// buffer, one lock, as Linux has one firmware client).

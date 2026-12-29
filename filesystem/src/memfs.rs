@@ -4001,7 +4001,7 @@ impl MemDir {
             (destination, self)
         };
         let first = first.entries.lock();
-        let second = second.entries.lock();
+        let second = second.entries.lock_nested(1);
         LockedPair {
             second,
             first,
@@ -4017,7 +4017,8 @@ impl MemDir {
     /// parent ([`Self::lock_rename`], rule 2).
     fn validate_replacement(source: &Entry, destination: &Entry) -> Result<(), FsError> {
         match (source, destination) {
-            (Entry::Dir(_), Entry::Dir(dir)) => dir.entries.lock().kill(),
+            // With the locks of both parents, which are above it.
+            (Entry::Dir(_), Entry::Dir(dir)) => dir.entries.lock_nested(2).kill(),
             (Entry::Dir(_), _) | (_, Entry::Dir(_)) => Err(FsError::InvalidPath),
             _ => Ok(()),
         }
@@ -4658,7 +4659,7 @@ impl DirOps for MemDir {
                 Some(Entry::Fifo(_)) => Err(FsError::InvalidPath),
                 Some(Entry::Dir(d)) => {
                     // The parent, then the child ([`MemDir::lock_rename`]).
-                    d.entries.lock().kill()?;
+                    d.entries.lock_nested(1).kill()?;
                     let gone = g.remove(name);
                     self.adjust_subdirs(-1);
                     drop(g);

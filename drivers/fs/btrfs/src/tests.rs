@@ -15550,7 +15550,8 @@ fn smoke_btrfs_commit_survives_a_kill_in_every_phase() -> TestResult {
             }),
         });
         STALL_GO.store(true, Ordering::Release);
-        if let Some(waker) = STALL_WAKER.lock().take() {
+        let waker = STALL_WAKER.lock().take();
+        if let Some(waker) = waker {
             waker.wake();
         }
         let mut result = None;

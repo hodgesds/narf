@@ -27,6 +27,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
+use narf_scheduler::device_lock::{SleepingGuard, SleepingLock};
 
 use super::classifier::{count_xdp_tx_drop, ClassifyError, XdpProgram};
 use super::xdp_buff::XdpFrame;
@@ -208,31 +209,17 @@ static DEVS: IrqSafeSpinLock<TcbVec<DevXdp>> = IrqSafeSpinLock::new(TcbVec::new(
 static SKB_ANY: AtomicBool = AtomicBool::new(false);
 
 /// `rtnl_mutex` for the XDP control paths.
-static RTNL: AtomicBool = AtomicBool::new(false);
+static RTNL: SleepingLock<()> = SleepingLock::new(());
 
 /// [`xdp_rtnl_lock`]'s guard.
-#[derive(Debug)]
-pub struct XdpRtnlGuard(());
-
-impl Drop for XdpRtnlGuard {
-    fn drop(&mut self) {
-        RTNL.store(false, Ordering::Release);
-    }
-}
+pub type XdpRtnlGuard = SleepingGuard<'static, ()>;
 
 /// `rtnl_lock()` for XDP attach / detach / device registration: a sleeping
-/// lock in Linux, here a flag whose waiter runs the sleep pumps (it is held
-/// across a driver's `ndo_bpf`, which may close and reopen the device). Not
-/// re-entrant: a driver's `ndo_bpf` must not attach programs itself.
+/// lock, as in Linux (it is held across a driver's `ndo_bpf`, which may close
+/// and reopen the device). Not re-entrant: a driver's `ndo_bpf` must not attach
+/// programs itself.
 pub fn xdp_rtnl_lock() -> XdpRtnlGuard {
-    while RTNL
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        narf_scheduler::sleep_pumps::run();
-        core::hint::spin_loop();
-    }
-    XdpRtnlGuard(())
+    RTNL.lock()
 }
 
 fn refresh_skb_any(devs: &[DevXdp]) {

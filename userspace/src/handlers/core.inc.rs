@@ -863,7 +863,8 @@ pub(crate) fn parked_wait_site(task: u64) -> Option<alloc::string::String> {
         return None;
     }
     let text = location_text(site)?;
-    Some(match PARKED_WAITER.lock().get(&task).copied() {
+    let waiter = PARKED_WAITER.lock().get(&task).copied();
+    Some(match waiter {
         Some(w) if w != 0 => alloc::format!("{text} waiter {w}"),
         _ => text,
     })

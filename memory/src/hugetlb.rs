@@ -192,13 +192,19 @@ pub fn mempolicy_nodes() -> u64 {
 // ── resize lock ───────────────────────────────────────────────────
 
 /// `h->resize_lock`, one for both sizes (demotion takes both in Linux). It
-/// is held across buddy allocations, never across a sleep.
+/// is held across buddy allocations, never across a sleep, and its holder is not
+/// preempted: a task that wants it spins, and if that one ran in the holder's
+/// place the holder would not go on.
 static RESIZE: AtomicBool = AtomicBool::new(false);
 
-struct ResizeGuard;
+struct ResizeGuard {
+    // Dropped after `drop` below has released the lock.
+    _pin: narf_lib::sync::HolderPin,
+}
 
 impl ResizeGuard {
     fn lock() -> Self {
+        let pin = narf_lib::sync::pin_holder();
         while RESIZE
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
@@ -207,7 +213,7 @@ impl ResizeGuard {
             narf_lib::sync::service_masked_spin();
             core::hint::spin_loop();
         }
-        Self
+        Self { _pin: pin }
     }
 }
 

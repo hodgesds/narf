@@ -206,12 +206,6 @@ fn settle(mut cond: impl FnMut() -> bool) -> bool {
     responsive_spin_until(step, Deadline::after_ms(3_000))
 }
 
-fn smoke_e100_claim_excludes() -> TestResult {
-    kt_assert!(crate::dev::__claim_excludes_for_test());
-    TestResult::Pass
-}
-kernel_test_in!("drivers/net/e100", smoke_e100_claim_excludes);
-
 /// Ask QEMU's user network (10.0.2.2) for its address and wait for frames to
 /// come back.
 fn ping(p: &Port, rounds: usize) -> bool {

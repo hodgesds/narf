@@ -62,7 +62,7 @@ use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_drivers_backlight::{BacklightDevice, BacklightKind};
-use narf_lib::sync::SharedRegistryLock;
+use narf_scheduler::device_lock::DeviceLock;
 
 use crate::amdgpu_backlight::{
     user_level_for_percent, EdpPanelHw, EdpPanelSequencer, EdpPanelState, EdpPowerSeq,
@@ -302,7 +302,9 @@ struct BlPmState {
     pm: BacklightPm,
 }
 
-static BL_PM_STATE: SharedRegistryLock<Option<BlPmState>> = SharedRegistryLock::new(None);
+/// Held while the panel is faded and its rails settle, a third of a second in
+/// all: so not a spin lock, which would keep interrupts off meanwhile.
+static BL_PM_STATE: DeviceLock<Option<BlPmState>> = DeviceLock::new(None);
 
 // ── Production `EdpPanelHw` ───────────────────────────────────────
 
