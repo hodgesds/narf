@@ -8083,7 +8083,9 @@ fn smoke_alloc_under_lock_is_counted() -> TestResult {
     use crate::context::alloc_under_lock_count;
     use narf_lib::sync::{IrqsEnabled, SpinLock};
     let before = alloc_under_lock_count();
+    // An allocation whose address nobody sees may be optimised away.
     let lock_free = alloc::vec::Vec::<u8>::with_capacity(64);
+    core::hint::black_box(lock_free.as_ptr());
     if alloc_under_lock_count() != before {
         return TestResult::Fail("lock-free allocation counted as under-lock");
     }
@@ -8091,6 +8093,7 @@ fn smoke_alloc_under_lock_is_counted() -> TestResult {
     let lock = SpinLock::new(());
     let guard = lock.lock(IrqsEnabled);
     let under_lock = alloc::vec::Vec::<u8>::with_capacity(64);
+    core::hint::black_box(under_lock.as_ptr());
     let counted = alloc_under_lock_count();
     drop(under_lock);
     drop(guard);
