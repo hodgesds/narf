@@ -908,6 +908,29 @@ pub(crate) fn remove_interface(iface_name: &str) {
     ROUTE_TABLE.for_each(|fib| fib.retain(|a| !a.leaves_by(iface_name)));
 }
 
+/// `fib_sync_down_addr` and `fib_flush`: the routes of the main table whose preferred
+/// source is `src`, an address that namespace `net_ns_id` has no more, go, and who listens
+/// is told.
+pub(crate) fn source_gone(net_ns_id: u64, src: Ipv4Addr) {
+    let mut gone: Vec<FibAlias> = Vec::new();
+    if let Some(table) = ROUTE_TABLE.of(net_ns_id).lock().table_mut(TABLE_MAIN) {
+        table.retain(|alias: &mut FibAlias| {
+            let goes = alias.route.src_hint == Some(src);
+            if goes {
+                gone.push(alias.clone());
+            }
+            !goes
+        });
+    }
+    for alias in &gone {
+        let route = &alias.route;
+        if route.gateway.is_some() {
+            redirect::forget(Some(net_ns_id), Some(&route.iface), route.gateway);
+        }
+        crate::netlink_route::route_gone(net_ns_id, alias);
+    }
+}
+
 /// Snapshot of one route in the form `/proc/net/route` expects.
 /// Mirrors what Linux's `rt_cache_seq_show` emits per row.
 #[derive(Clone, Debug)]

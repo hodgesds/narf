@@ -359,3 +359,60 @@ fn arp_answers_for_proxy_neighbours() -> TestResult {
     })
 }
 kernel_test_in!("net/arp_neigh", arp_answers_for_proxy_neighbours);
+
+/// `fib_sync_down_addr`: a route goes with the address that it prefers as a source, unless
+/// another device has that too, and who listens is told.
+fn routes_go_with_their_preferred_source() -> TestResult {
+    use crate::ipv4::Ipv4Addr;
+    use crate::route::{self, Ipv4Net, Route, Scope, TABLE_MAIN};
+    const NET: u64 = 0x7636_00c6;
+    const A: &str = "v4src-a";
+    const B: &str = "v4src-b";
+    /// `RTNLGRP_IPV4_ROUTE`.
+    const GROUP: u32 = 1 << 6;
+    const OWN: [u8; 4] = [10, 79, 0, 1];
+    with_net4(NET, &[A, B], || {
+        for name in [A, B] {
+            iface::add_addr(name, OWN, 32);
+        }
+        for (net, src_hint) in [(80, Some(Ipv4Addr(OWN))), (81, None)] {
+            route::route_add(Route {
+                net_ns_id: NET,
+                dst: Ipv4Net {
+                    addr: Ipv4Addr([10, net, 0, 0]),
+                    prefix_len: 16,
+                },
+                gateway: Some(Ipv4Addr([10, 78, 1, 254])),
+                iface: B.into(),
+                src_hint,
+                metric: 0,
+                scope: Scope::Universe,
+                table: TABLE_MAIN,
+                protocol: 4,
+            });
+        }
+        let has = |net: u8| {
+            let routes = route::route_list_in(NET);
+            routes.iter().any(|r| r.dst.addr.0 == [10, net, 0, 0])
+        };
+        iface::del_addr(B, OWN, 32);
+        if !has(80) {
+            return Err("a route went although the address is still there");
+        }
+        let heard = told(NET, GROUP, || iface::del_addr(A, OWN, 32));
+        if has(80) || !has(81) {
+            return Err("it is not the route with the address that went");
+        }
+        // RTM_DELROUTE, RTA_DST, RTA_PREFSRC.
+        let is_it = |m: &Vec<u8>| {
+            m[4..6] == 25u16.to_ne_bytes()
+                && attr(m, 12, 1) == Some(&[10, 80, 0, 0][..])
+                && attr(m, 12, 7) == Some(&OWN[..])
+        };
+        if heard.iter().filter(|m| is_it(m)).count() != 1 {
+            return Err("nobody is told that the route went");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/arp_neigh", routes_go_with_their_preferred_source);

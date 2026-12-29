@@ -5736,6 +5736,7 @@ pub(crate) fn set_primary_ipv4(
 /// the stack sends from moves it to the next remaining address, or leaves
 /// the device with none.
 pub fn del_addr(iface_name: &str, addr: [u8; 4], prefix_len: u8) {
+    let before = crate::ifaddr::iface_addrs(iface_name);
     crate::ifaddr::iface_del_addr(iface_name, crate::ipv4::Ipv4Addr(addr), prefix_len);
     let left = crate::ifaddr::iface_addrs(iface_name);
     let next = left.first().map_or([0; 4], |next| next.addr.0);
@@ -5746,6 +5747,14 @@ pub fn del_addr(iface_name: &str, addr: [u8; 4], prefix_len: u8) {
     {
         if entry.ipv4 == addr || !left.iter().any(|held| held.addr.0 == entry.ipv4) {
             entry.ipv4 = next;
+        }
+    }
+    drop(g);
+    // `fib_del_ifaddr`: no packet leaves from an address that nobody has any more.
+    let net_ns_id = lookup(iface_name).map_or(0, |dev| dev.net_ns_id);
+    for gone in before.iter().filter(|held| !left.contains(held)) {
+        if !is_local_addr_in(net_ns_id, gone.addr.0) {
+            crate::route::source_gone(net_ns_id, gone.addr);
         }
     }
 }

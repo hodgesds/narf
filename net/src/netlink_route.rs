@@ -4443,6 +4443,16 @@ pub fn rtmsg_ifinfo(net_ns_id: u64, name: &str, msg_type: u16) {
     }
 }
 
+/// `rtmsg_fib` with RTM_DELROUTE for a route that the kernel took away itself.
+pub(crate) fn route_gone(net_ns_id: u64, alias: &crate::route::FibAlias) {
+    let ifindex = ifindex_for_name_in(net_ns_id, &alias.route.iface).unwrap_or(0);
+    let mut message = build_newroute(alias, ifindex, 0, 0);
+    clear_multipart(&mut message);
+    message[4..6].copy_from_slice(&RTM_DELROUTE.to_ne_bytes());
+    // `RTNLGRP_IPV4_ROUTE`.
+    multicast(net_ns_id, 1 << (7 - 1), &message);
+}
+
 /// `rtnl_notify` for a message of the kernel's own to namespace `net_ns_id`.
 fn multicast(net_ns_id: u64, group_mask: u32, message: &[u8]) {
     let sink = *ROUTE_EVENT_SINK.lock();

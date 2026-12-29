@@ -5412,6 +5412,9 @@ References (public-only, all IETF documents):
   (`mcast_solicit`), `retrans_time_ms` apart; a known address is asked `ucast_solicit` times
   and then the link `mcast_resolicit` times; `app_solicit` questions go to programs. Two
   answers of different hosts within `locktime` (1 s) leave the first.
+- A route of the main table goes with the address that is its preferred source, once no
+  device of the namespace has that, and RTM_DELROUTE tells of it (`route::source_gone`,
+  `fib_sync_down_addr`).
 - `route::redirect`: a learned gateway lasts `net.ipv4.route.gc_timeout` (300 s) or until
   `net.ipv4.route.flush` is written; this host sends `redirect_number` redirects to another
   one, `redirect_load` apart and each time twice as far, and again after
