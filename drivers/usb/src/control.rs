@@ -117,6 +117,11 @@ pub const fn get_descriptor(desc_type: u8, desc_index: u8, lang_id: u16, len: u1
 pub const FEATURE_ENDPOINT_HALT: u16 = 0;
 pub const FEATURE_DEVICE_REMOTE_WAKEUP: u16 = 1;
 
+/// How many milliseconds a device has for a request that sets something
+/// (`USB_CTRL_SET_TIMEOUT`): its configuration, the setting of an interface, or the halt of
+/// an endpoint.
+pub const SET_TIMEOUT_MS: u32 = 5_000;
+
 /// Build a standard CLEAR_FEATURE setup packet (USB 2.0 §9.4.1):
 /// host-to-device, recipient encoded in the low bits of
 /// `bmRequestType`, `wValue` = feature selector, `wIndex` =

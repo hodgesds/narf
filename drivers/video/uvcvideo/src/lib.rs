@@ -23,11 +23,19 @@
 //!   lists used by the V4L2 surface.
 //! - [`probe`] — USB class 0x0E detection; walks config descriptor to locate
 //!   VC and VS interfaces and their class-specific descriptor blobs.
+//! - [`topology`] — the cameras of a configuration, their chains of units and
+//!   terminals, and what each of them streams.
 //! - [`payload`] — UVC payload header decoder (BFH byte) and frame
 //!   reassembler (FID/EOF state machine).
+//! - [`decode`] — from the transfers of a stream to numbered frames, which both
+//!   drivers deliver.
+//! - [`clock`] — a frame's time by the camera's own clock.
+//! - [`messages`] — what the parameter `trace` has the log told of.
+//! - [`story`] — what it is told of a camera's descriptors.
 //! - [`xfer`] — Isochronous transfer depth scheduler + bulk fallback.
 //! - [`negotiate`] — format, frame and alternate-setting selection for
 //!   STREAMON, shared by both drivers.
+//! - [`quirks`] — what is known of single cameras.
 //! - [`format`] — Pixel-format decoders (YUYV→RGBA, NV12→RGBA, MJPEG
 //!   passthrough).
 //!
@@ -56,14 +64,21 @@ extern crate alloc;
 
 use narf_driver_macros::narf_driver;
 
+pub mod clock;
 pub mod commit;
 pub mod control;
+pub mod decode;
 pub mod descriptor;
 pub mod format;
+pub mod messages;
 pub mod negotiate;
 pub mod payload;
 pub mod probe;
+pub mod quirks;
+pub mod story;
 pub mod streaming;
+pub mod topology;
+pub mod vendor;
 pub mod xfer;
 
 #[cfg(feature = "module")]
@@ -82,6 +97,14 @@ narf_driver! {
     register: do_register => i32,
     exit: module_probe::exit,
 }
+
+/// The parameters of [`decode`], and four that the kernel reads, as the built-in
+/// driver has them.
+#[cfg(feature = "module")]
+#[used]
+#[link_section = ".narf_kparams"]
+static KPARAMS: [u8; 110] = *b"clock=CLOCK_MONOTONIC\nhwtimestamps=0\nnodrop=1\n\
+allow_privacy_override=N\nquirks=4294967295\ntimeout=5000\ntrace=0\n";
 
 /// Built-in: the USB attach cascade binds cameras (`narf-drivers-usb`).
 #[cfg(feature = "builtin")]
@@ -108,19 +131,22 @@ pub use descriptor::{
 };
 
 pub use control::{
-    bm_request_type, decode_control_value, encode_control_value, route_control, supported_controls,
-    w_index, w_value, ControlId, ControlRange, BM_REQUEST_TYPE_CLASS_IN, BM_REQUEST_TYPE_CLASS_OUT,
-    GET_CUR, GET_DEF, GET_INFO, GET_LEN, GET_MAX, GET_MIN, GET_RES, PU_BRIGHTNESS_CONTROL,
-    PU_CONTRAST_CONTROL, PU_GAIN_CONTROL, PU_SATURATION_CONTROL,
-    PU_WHITE_BALANCE_TEMPERATURE_CONTROL, SET_CUR, VS_COMMIT_CONTROL, VS_PROBE_CONTROL,
+    bm_request_type, route_control, supported_controls, w_index, w_value, ControlId, ControlRange,
+    Field, BM_REQUEST_TYPE_CLASS_IN, BM_REQUEST_TYPE_CLASS_OUT, GET_CUR, GET_DEF, GET_INFO,
+    GET_LEN, GET_MAX, GET_MIN, GET_RES, PU_BRIGHTNESS_CONTROL, PU_CONTRAST_CONTROL,
+    PU_GAIN_CONTROL, PU_SATURATION_CONTROL, PU_WHITE_BALANCE_TEMPERATURE_CONTROL, SET_CUR,
+    VS_COMMIT_CONTROL, VS_PROBE_CONTROL,
 };
 
 pub use streaming::{
-    flatten_formats, parse_streaming_descriptors, FormatDescriptor, FrameMode, PixelFmt, RawFormat,
-    StreamFormat, StreamingError,
+    flatten_formats, parse_streaming_descriptors, FormatDescriptor, FrameLen, FrameMode, PixelFmt,
+    RawFormat, StreamFormat, StreamingError,
 };
 
 pub use probe::{is_video_interface, probe_uvc, EndpointInfo, ProbeError, UvcProbeResult};
+
+pub use clock::{Clock, Host};
+pub use decode::{Decoder, DecoderConfig, Frame};
 
 pub use payload::{
     FrameReassembler, PayloadError, PayloadHeader, PushResult, ReassemblyConfig, BFH_EOF, BFH_EOH,

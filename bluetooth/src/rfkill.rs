@@ -19,7 +19,7 @@
 
 use alloc::format;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 /// The rfkill core's registration entry points.
 #[derive(Clone, Copy, Debug)]
@@ -41,7 +41,7 @@ struct Radio {
 }
 
 static BACKEND: IrqSafeSpinLock<Option<Backend>> = IrqSafeSpinLock::new(None);
-static RADIOS: IrqSafeSpinLock<Vec<Radio>> = IrqSafeSpinLock::new(Vec::new());
+static RADIOS: SharedRegistryLock<Vec<Radio>> = SharedRegistryLock::new(Vec::new());
 
 /// Connect to the rfkill core and register every controller published so
 /// far.
@@ -128,13 +128,17 @@ pub fn is_blocked(index: usize) -> bool {
 
 /// The rfkill core's switch for radio `handle` (`hci_rfkill_set_block`).
 /// Blocking powers the controller off; unblocking only lifts the refusal
-/// to power on. Returns false for an unknown radio.
+/// to power on. Returns false for an unknown radio, and for one that a socket
+/// has for itself, which goes on as it is.
 pub fn set_soft_blocked(handle: usize, blocked: bool) -> bool {
     let index = {
         let mut radios = RADIOS.lock();
         let Some(radio) = radios.iter_mut().find(|radio| radio.handle == Some(handle)) else {
             return false;
         };
+        if crate::user_channel::holds(radio.index as u16) {
+            return false;
+        }
         radio.blocked = blocked;
         radio.index
     };
