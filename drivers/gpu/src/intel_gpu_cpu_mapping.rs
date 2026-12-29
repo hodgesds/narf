@@ -10,6 +10,11 @@
 //! through the synchronous CPU revocation transaction, which cannot await a
 //! GPU copy: its commit copies with the CPU.
 //!
+//! A process gets a page of an object with each fault ([`fault`]), which counts
+//! one alias of it. A purge or a move marks the object first (`is_purged`,
+//! [`GemObject::begin_move`]) and looks at the count then, a fault does both under
+//! FRAMES: so one of the two sees the other. The aliases go with [`unmap`].
+//!
 //! Lock order: backing frames -> FRAMES; BACKINGS is a leaf lock. Frame alias
 //! callbacks use only FRAMES (and a retire). No registry lock spans a VM call,
 //! user callback, GPU operation or await.
@@ -20,12 +25,16 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 #[derive(Debug)]
 struct CpuBacking {
-    object: narf_lib::tcb_arena::TcbArc<GemObject>,
+    object: HeldRef,
     /// The CPU frames of the object's current placement; [`relocate`]
     /// replaces them.
     frames: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<u64>>,
+    /// The kernel's mappings, those of all frames at once, and faults that are
+    /// about to count an alias.
     owners: AtomicUsize,
     pending: AtomicUsize,
+    /// The sum of the counts of its rows, changed with them.
+    aliases: AtomicUsize,
     /// A [`relocate`] is moving the aliases: no retire until it settles.
     moving: AtomicBool,
     retired: AtomicBool,
@@ -108,8 +117,16 @@ fn remove_rows(
     });
 }
 
+impl CpuBacking {
+    /// Whether a process or the kernel has a frame of it. Asked under FRAMES it is
+    /// exact.
+    fn in_use(&self) -> bool {
+        self.owners.load(Ordering::Acquire) != 0 || self.aliases.load(Ordering::Acquire) != 0
+    }
+}
+
 fn retire(backing: &narf_lib::tcb_arena::TcbArc<CpuBacking>) {
-    if backing.owners.load(Ordering::Acquire) != 0 || backing.moving.load(Ordering::Acquire) {
+    if backing.in_use() || backing.moving.load(Ordering::Acquire) {
         return;
     }
     if retire_rows(backing) {
@@ -120,16 +137,11 @@ fn retire(backing: &narf_lib::tcb_arena::TcbArc<CpuBacking>) {
 /// Retire `backing` if nothing uses it. False when something does, or it has
 /// retired before.
 fn retire_rows(backing: &narf_lib::tcb_arena::TcbArc<CpuBacking>) -> bool {
-    let keys = backing.frames.lock();
+    let _keys = backing.frames.lock();
     let mut frames = FRAMES.lock();
     if backing.retired.load(Ordering::Acquire)
-        || backing.owners.load(Ordering::Acquire) != 0
+        || backing.in_use()
         || backing.moving.load(Ordering::Acquire)
-        || keys.iter().any(|phys| {
-            frames.get(phys).is_some_and(|(owner, count)| {
-                narf_lib::tcb_arena::TcbArc::ptr_eq(owner, backing) && *count != 0
-            })
-        })
     {
         return false;
     }
@@ -149,15 +161,21 @@ impl Drop for CpuMap {
     }
 }
 
-/// Called by the shared-frame metadata hooks, including unpublished forks.
-fn retain_cpu_frame(phys: u64) -> bool {
-    let mut frames = FRAMES.lock();
-    let Some((_, count)) = frames.get_mut(&phys) else {
-        return false;
-    };
+/// Count one more alias of a row of `backing`, whose lock the caller holds.
+fn count_alias(backing: &CpuBacking, count: &mut usize) {
     *count = count
         .checked_add(1)
         .expect("Intel CPU alias count overflow");
+    backing.aliases.fetch_add(1, Ordering::AcqRel);
+}
+
+/// Called by the shared-frame metadata hooks, including unpublished forks.
+fn retain_cpu_frame(phys: u64) -> bool {
+    let mut frames = FRAMES.lock();
+    let Some((backing, count)) = frames.get_mut(&phys) else {
+        return false;
+    };
+    count_alias(backing, count);
     true
 }
 fn release_cpu_frame(phys: u64) -> bool {
@@ -168,6 +186,7 @@ fn release_cpu_frame(phys: u64) -> bool {
         };
         assert!(*count != 0, "unbalanced Intel CPU alias release");
         *count -= 1;
+        backing.aliases.fetch_sub(1, Ordering::AcqRel);
         backing.clone()
     };
     // munmap, exec and exit come here under the caller's rights. This may be
@@ -203,22 +222,33 @@ pub(crate) fn revoke_window(
     narf_filesystem::mmap_relocation::revoke(start, len, vram_alias_census, refault)
 }
 
-/// True if `object` currently has any live CPU mmap or unretired shared-frame
-/// fork alias, precluding storage relocation.
+/// True if a process has a page of `object`, a fork's metadata included, or the
+/// kernel maps it, precluding storage relocation.
 pub(crate) fn has_active_aliases(object: &GemObject) -> bool {
-    let Some(backing) = live(object) else {
-        return false;
-    };
-    if backing.owners.load(Ordering::Acquire) != 0 {
-        return true;
-    }
-    let keys = backing.frames.lock();
-    let frames = FRAMES.lock();
-    keys.iter().any(|phys| {
-        frames.get(phys).is_some_and(|(owner, count)| {
-            narf_lib::tcb_arena::TcbArc::ptr_eq(owner, &backing) && *count != 0
-        })
+    live(object).is_some_and(|backing| {
+        let _frames = FRAMES.lock();
+        backing.in_use()
     })
+}
+
+/// Whether the kernel maps `object`, or a mapping of all its frames is being made.
+/// [`unmap`] does not end that.
+pub(crate) fn is_held(object: &GemObject) -> bool {
+    live(object).is_some_and(|backing| {
+        let _frames = FRAMES.lock();
+        backing.owners.load(Ordering::Acquire) != 0
+    })
+}
+
+/// Linux `ttm_bo_unmap_virtual` and `i915_gem_object_release_mmap_offset`: every
+/// process loses the pages of `object` and keeps the mapping. A fault that counted
+/// its page before can still map it: [`has_active_aliases`] says so, and the caller
+/// comes back. Call it with no lock held.
+pub(crate) fn unmap(object: &GemObject) {
+    // What the VM side allocates is not of the driver's domain.
+    narf_lib::sync::with_shared_alloc(|| {
+        narf_filesystem::mmap_relocation::unmap(core::ptr::from_ref(object) as usize);
+    });
 }
 
 /// Retire an inactive `CpuBacking` before migrating `object`'s storage to new
@@ -289,16 +319,104 @@ fn register(
     Ok(Some(backing))
 }
 
+/// Have the VM count the aliases of CPU frames here.
+pub(super) fn provide() -> Result<(), FsError> {
+    narf_filesystem::mmap_relocation::register_alias_hooks(retain_cpu_frame, release_cpu_frame)
+}
+
+/// Register all CPU frames of `object`, which stay registered at least as long as
+/// the token lives. `None` for a purged object, which has none.
+fn attach(object: &narf_lib::tcb_arena::TcbArc<GemObject>) -> Result<Option<CpuMap>, FsError> {
+    // Until the mapping counts, nothing else tells reclaim and moves of it.
+    let _placement = GemObject::pin_placement(object);
+    let whole = object.cpu_frames(0, object.size as usize)?;
+    if object.is_purged() {
+        return Ok(None);
+    }
+    provide()?;
+    let backing = loop {
+        // As long as the object: built before any lock is taken.
+        let fresh = narf_lib::tcb_arena::TcbArc::new(CpuBacking {
+            object: HeldRef::new(object.clone()),
+            frames: IrqSafeSpinLock::new(key_list(&whole)?),
+            owners: AtomicUsize::new(0),
+            pending: AtomicUsize::new(0),
+            aliases: AtomicUsize::new(0),
+            moving: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
+        });
+        make_room(&FRAMES, whole.len()).map_err(|()| FsError::OutOfMemory)?;
+        make_room(&BACKINGS, 1).map_err(|()| FsError::OutOfMemory)?;
+        if let Some(backing) = register(object, &whole, &fresh)? {
+            break backing;
+        }
+    };
+    Ok(Some(CpuMap {
+        backing,
+        published: AtomicBool::new(false),
+    }))
+}
+
+/// The CPU frame of `page` for a fault of a process, with one alias of it counted
+/// (`vm_fault_cpu`, `vm_fault_gtt`, `xe_bo_cpu_fault`). The object has its pages.
+/// BadAddress if it was purged. WouldBlock or Busy while it moves: come back.
+pub(super) fn fault(
+    object: &narf_lib::tcb_arena::TcbArc<GemObject>,
+    page: usize,
+) -> Result<u64, FsError> {
+    if object.is_moving() {
+        // Not a reason for the move to fail.
+        return Err(FsError::WouldBlock);
+    }
+    if let Some(backing) = live(object) {
+        if let Some(phys) = count_fault(&backing, page)? {
+            return Ok(phys);
+        }
+    }
+    let map = attach(object)?.ok_or(FsError::BadAddress)?;
+    count_fault(&map.backing, page)?.ok_or(FsError::WouldBlock)
+}
+
+/// [`fault`] on a registered `backing`. `None` when it has retired, or has not got
+/// its rows yet.
+fn count_fault(
+    backing: &narf_lib::tcb_arena::TcbArc<CpuBacking>,
+    page: usize,
+) -> Result<Option<u64>, FsError> {
+    let keys = backing.frames.lock();
+    let mut frames = FRAMES.lock();
+    if backing.object.is_purged() {
+        return Err(FsError::BadAddress);
+    }
+    if backing.retired.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    if backing.object.is_moving() || backing.moving.load(Ordering::Acquire) {
+        return Err(FsError::WouldBlock);
+    }
+    let phys = *keys.get(page).ok_or(FsError::BadAddress)?;
+    let Some((owner, count)) = frames.get_mut(&phys) else {
+        return Ok(None);
+    };
+    if !narf_lib::tcb_arena::TcbArc::ptr_eq(owner, backing) {
+        return Ok(None);
+    }
+    count_alias(backing, count);
+    Ok(Some(phys))
+}
+
+/// A mapping of `len` bytes of `object` from `offset`, all of them at once and for
+/// as long as it lives, as the kernel's is.
 pub(super) fn backing(
     object: narf_lib::tcb_arena::TcbArc<GemObject>,
     offset: u64,
     len: usize,
 ) -> Result<MmapBacking, FsError> {
-    // Until the mapping counts, nothing else tells reclaim and moves of it.
+    // The frames that are looked up first are those that count.
     let _placement = GemObject::pin_placement(&object);
     // Validate before registering any ownership or advertising a provider.
     let frames = object.cpu_frames(offset, len)?;
-    if object.is_purged() {
+    let Some(map) = attach(&object)? else {
         // No alias to count: every access is SIGBUS, as for the EFAULT of
         // Linux's `i915_gem_object_get_pages` in `vm_fault_cpu`, and the
         // object never gets pages again.
@@ -307,24 +425,6 @@ pub(super) fn backing(
             lifetime: Some(Arc::new(object)),
             memory_type: narf_memory::MemoryType::WriteBack,
         });
-    }
-    let whole = object.cpu_frames(0, object.size as usize)?;
-    narf_filesystem::mmap_relocation::register_alias_hooks(retain_cpu_frame, release_cpu_frame)?;
-    let backing = loop {
-        // As long as the object: built before any lock is taken.
-        let fresh = narf_lib::tcb_arena::TcbArc::new(CpuBacking {
-            object: object.clone(),
-            frames: IrqSafeSpinLock::new(key_list(&whole)?),
-            owners: AtomicUsize::new(0),
-            pending: AtomicUsize::new(0),
-            moving: AtomicBool::new(false),
-            retired: AtomicBool::new(false),
-        });
-        make_room(&FRAMES, whole.len()).map_err(|()| FsError::OutOfMemory)?;
-        make_room(&BACKINGS, 1).map_err(|()| FsError::OutOfMemory)?;
-        if let Some(backing) = register(&object, &whole, &fresh)? {
-            break backing;
-        }
     };
     let memory_type = if object.is_vram() || object.is_wc() {
         narf_memory::MemoryType::WriteCombining
@@ -333,10 +433,7 @@ pub(super) fn backing(
     };
     Ok(MmapBacking {
         frames,
-        lifetime: Some(Arc::new(CpuMap {
-            backing,
-            published: AtomicBool::new(false),
-        })),
+        lifetime: Some(Arc::new(map)),
         memory_type,
     })
 }

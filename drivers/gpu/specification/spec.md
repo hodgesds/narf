@@ -2168,12 +2168,13 @@ acquires frames and an Arc retaining their owner. Close removes only the handle.
 Neither an open nor all of them together have a limit but memory, as in Linux
 v7.4. An i915 object gets its pages with the first use: an EXECBUFFER2, PREAD,
 PWRITE or SET_DOMAIN (EFAULT for a purged one), a framebuffer that is shown, a
-dma-buf attachment or an `mmap` (a LINUX-GAP: there the first access through the
-mapping). Up to there its size does not matter, and a DONTNEED purges it at once.
+dma-buf attachment or the first access through a mapping (`vm_fault_cpu`), not the
+`mmap`. Up to there its size does not matter, and a DONTNEED purges it at once.
 Objects of up to 1 TiB have mmap offsets, which are free again when the object
 goes; a larger one is ENOSPC there. The pages are taken and cleared with no
 lock held, 16 MiB at a time. Where there are none, DONTNEED objects of any open
-that no job uses are purged, also those that a VM maps (`i915_gem_shrink`,
+that no job uses are purged, of write-back or write-combining pages, also those that
+a VM or a process maps or a dma-buf file holds (`i915_gem_shrink`,
 `xe_bo_shrink`), then the call waits for reclaim, 16 times in a row without
 progress at most, and is ENOMEM after that; no process is killed for it. The
 kernel's reclaim purges such objects as well (shrinker `intel-gem`). i915's pages
@@ -4685,6 +4686,27 @@ holds the backing, so nothing is freed with that lock held. Physical-row aliases
 fork metadata, including lazy/PROT_NONE metadata after all tokens/handles/PRIME
 fds close. Retirement requires no token or metadata alias, and retired backing
 cannot be reused. Permanent filesystem provider dispatch preserves AMD aliases.
+
+The `mmap` of a process takes no token and no frame. `FileOps::mmap_object` of the
+primary, render and dma-buf files returns the BO as a file of its own
+(`intel_gpu_gem_mapping.rs`), and the demand paging asks that for each page
+(`vm_fault_cpu`, `vm_fault_gtt`, `xe_bo_cpu_fault`), 512 around each access. A fault
+populates the BO, and counts one alias of the CPU frame. It is SIGBUS for a purged
+BO, and for a DONTNEED one of Xe. It waits while the BO moves. The mapping is
+`VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP`, and write-combining if the BO is
+in local memory, may move there or has write-combining pages; system pages keep their
+own type in it. A BO that a process maps moves only to local memory that the CPU
+reaches. Tokens are the kernel's: `dma_buf_vmap` and `mmap_backing`.
+A purge marks the BO first and then has `mmap_relocation::unmap` take its pages from
+every process; a fault checks the mark and counts its alias under the same `FRAMES`
+lock, so one of the two sees the other. Pages are freed only when no alias is
+left. Otherwise the BO stays purged, and the next pass of reclaim or the next
+eviction tries again. Reclaim marks under the lock of a handle table and unmaps with
+no driver lock held. A move of a BO that is needed still refuses while a process has
+pages of it.
+A BO is purged only while all references to it are handles, dma-buf files, CPU
+mappings (`HeldRef`) and published VM mappings. That is checked under the lock of its
+backing, under which everyone else looks up its pages.
 The registry is also the census of `revoke_window` (runtime suspend): from
 inside the VM transaction it reports every frame of the BAR window with a
 nonzero alias count, taking only `FRAMES` and allocating nothing.
