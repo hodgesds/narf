@@ -410,6 +410,43 @@ mod x86_64 {
         smoke_swap_cache_clean_page_is_not_written
     );
 
+    /// A page can be read ahead from the slot of one that was just written and stays after
+    /// all. The slot is freed, and nothing of it is left in the cache.
+    fn smoke_swap_cache_page_that_stays_leaves_no_slot() -> TestResult {
+        const BASE: u64 = 0x0000_0080_350c_0000;
+        run(|| {
+            let space = swapped(BASE, &[0x35])?;
+            let page = at(BASE, 0);
+            check(reads(&space, page, 0x35), "contents")?;
+            store_fault(&space, page)?;
+            let phys = frame(&space, page);
+            check(resident() == 0, "fixture")?;
+            let victim = crate::SwapVictim {
+                pml4_phys: space.root,
+                virt: page,
+            };
+            let mut read = false;
+            // SAFETY: the fixture's live root. The page stays with its mapping.
+            let gone = unsafe {
+                crate::swap::swap_out_batch_owned(&[victim], None, |_, keep| {
+                    let slot = entries(&space, BASE, 1);
+                    read = read_in(&[], &slot, Beside::Asked).is_ok() && cached() == 1;
+                    keep.fill(true);
+                })
+            };
+            check(gone == Ok(0) && read, "the page did not stay")?;
+            check(resident() == 0 && cached() == 0, "its slot is in use")?;
+            check(
+                frame(&space, page) == phys && holds(&space, page, 0x35),
+                "the page is another one",
+            )
+        })
+    }
+    kernel_test_in!(
+        "memory/swap_cache",
+        smoke_swap_cache_page_that_stays_leaves_no_slot
+    );
+
     /// An area can go while the cache is full of its pages: those that are mapped stay so,
     /// and what an entry still names is read back first.
     fn smoke_swap_cache_swapoff_with_full_cache() -> TestResult {
