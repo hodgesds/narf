@@ -1632,7 +1632,11 @@ mod tests {
                 DomainId::DRIVER_2,
                 Box::pin(async move {
                     let map: Arc<dyn crate::dma_buf::DmaBufVmap> = Arc::new(RecordingMap {
-                        written: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
+                        // Room for all of it: a write appends with the lock held, where a
+                        // domain gets no large block.
+                        written: narf_lib::sync::IrqSafeSpinLock::new(Vec::with_capacity(
+                            2 * (VMAP_BOUNCE + 8),
+                        )),
                         domains: seen,
                         _dropped: DropRecorder(gone),
                     });
