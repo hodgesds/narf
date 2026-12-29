@@ -41,9 +41,7 @@
 //! | `fib_multipath_use_neigh`      | `net::route`, routes with several next hops |
 //! | `fib_multipath_hash_seed`      | `net::multipath`, both address families |
 //! | `ip_default_ttl`               | `net::pkt::write_ipv4_header`          |
-//! | `icmp_echo_ignore_all`         | `net::icmp_sock::handle_echo_request`  |
-//! | `icmp_echo_ignore_broadcasts`  | ditto                                  |
-//! | the other `icmp_*`             | `net::icmp_limit`, `net::icmp_probe`, `net::ip_forward`, a value for each network namespace |
+//! | `icmp_*`                       | `net::icmp_sock`, `net::icmp_reply`, `net::icmp_limit`, `net::icmp_probe`, `net::ip_forward`, a value for each network namespace |
 //! | `tcp_window_scaling`           | `net::tcp::options` (SYN + negotiate)  |
 //! | `tcp_timestamps`               | ditto                                  |
 //! | `tcp_sack`                     | ditto                                  |
@@ -209,7 +207,6 @@ use narf_lib::sysctl::ipv4::{
 // `narf-filesystem` cannot see each other. Keeping a copy here would mean a
 // write to `/proc/sys` reading back correctly while the datapath kept
 // answering from a second, untouched copy.
-use narf_lib::sysctl::ipv4::{ICMP_ECHO_IGNORE_ALL, ICMP_ECHO_IGNORE_BROADCASTS};
 use narf_lib::sysctl::multipath;
 /// `net.unix.max_dgram_qlen` (`unix_net_init`): how many datagrams wait at an
 /// AF_UNIX socket before a send has to. A socket keeps the value it was created
@@ -1056,18 +1053,6 @@ pub fn register_all() {
         write: Some(|s| write_at_least(&UDP_WMEM_MIN, s, 1)),
         perms: 0o644,
     });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/icmp_echo_ignore_all",
-        read: || read_atomic(&ICMP_ECHO_IGNORE_ALL),
-        write: Some(|s| write_bool_atomic(&ICMP_ECHO_IGNORE_ALL, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/icmp_echo_ignore_broadcasts",
-        read: || read_atomic(&ICMP_ECHO_IGNORE_BROADCASTS),
-        write: Some(|s| write_bool_atomic(&ICMP_ECHO_IGNORE_BROADCASTS, s)),
-        perms: 0o644,
-    });
     net4::register();
     register_sysctl(SysctlEntry {
         path: "net/unix/max_dgram_qlen",
@@ -1400,8 +1385,9 @@ kernel_test_in!(
 );
 
 fn smoke_icmp_echo_ignore_all_0_1() -> TestResult {
+    use narf_lib::sysctl::ipv4_net::{set, NetKey};
     register_all();
-    ICMP_ECHO_IGNORE_ALL.store(0, Ordering::Relaxed);
+    set(0, NetKey::IcmpEchoIgnoreAll, 0);
     let snap = lookup_registry(&["sys", "net", "ipv4", "icmp_echo_ignore_all"]);
     let ok = match snap {
         Some(ProcNodeSnapshot::File(f)) => {
@@ -1417,7 +1403,7 @@ fn smoke_icmp_echo_ignore_all_0_1() -> TestResult {
         }
         _ => return TestResult::Fail("icmp_echo_ignore_all not found"),
     };
-    ICMP_ECHO_IGNORE_ALL.store(0, Ordering::Relaxed);
+    set(0, NetKey::IcmpEchoIgnoreAll, 0);
     if ok {
         TestResult::Pass
     } else {

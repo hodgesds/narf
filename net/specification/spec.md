@@ -5360,7 +5360,12 @@ References (public-only, all IETF documents):
   `net.ipv4.icmp_ratemask` and `icmp_ratelimit`, and with
   `icmp_errors_extension_mask` an error names the device that the packet
   came in on (RFC 5837). Extended echo requests (RFC 8335) of both families are
-  answered while `net.ipv4.icmp_echo_enable_probe` is on (`icmp_probe`).
+  answered while `net.ipv4.icmp_echo_enable_probe` is on (`icmp_probe`), and
+  requests for the time by ICMPv4 as echo requests are (`icmp_reply`). Which of these a
+  network namespace answers, its own `icmp_echo_ignore_all` and
+  `icmp_echo_ignore_broadcasts` say; what else is sent to many hosts at once is
+  an error. Without `icmp_ignore_bogus_error_responses`, an error about a packet to all
+  hosts of a subnet is logged and reaches no socket.
   With `fwmark_reflect` of its family an error or echo reply is routed by the
   mark that the hooks left the packet with. RX answers Echo Requests
   (RFC 4443 §2.2 source rules) and solicited NS→NA replies (RFC 4861

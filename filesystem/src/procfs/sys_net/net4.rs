@@ -58,6 +58,9 @@ fn net4_files_belong_to_their_namespace() -> narf_kernel_test::TestResult {
             ("icmp_msgs_per_sec", "10000\n"),
             ("icmp_msgs_burst", "10000\n"),
             ("fwmark_reflect", "0\n"),
+            ("icmp_echo_ignore_all", "0\n"),
+            ("icmp_echo_ignore_broadcasts", "1\n"),
+            ("icmp_ignore_bogus_error_responses", "1\n"),
         ] {
             if file(NET, path).read() != starts_at.as_bytes() {
                 return Err("a namespace does not start with Linux's defaults");
@@ -70,12 +73,14 @@ fn net4_files_belong_to_their_namespace() -> narf_kernel_test::TestResult {
         {
             return Err("a namespace has not its own value");
         }
-        let out_of_bounds: [(&str, &[u8]); 5] = [
+        let out_of_bounds: [(&str, &[u8]); 7] = [
             ("icmp_msgs_per_sec", b"-1\n"),
             ("icmp_msgs_burst", b"-1\n"),
             ("icmp_errors_extension_mask", b"2\n"),
             ("icmp_echo_enable_probe", b"2\n"),
             ("icmp_ratemask", b"2147483648\n"),
+            ("icmp_echo_ignore_all", b"2\n"),
+            ("icmp_ignore_bogus_error_responses", b"-1\n"),
         ];
         for (path, wrong) in out_of_bounds {
             if file(NET, path).write(wrong) != Err(FsError::InvalidData) {

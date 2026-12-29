@@ -62,7 +62,7 @@ pub struct SendOptions {
     pub nodefrag: bool,
 }
 
-pub(super) fn route(
+pub(crate) fn route(
     ns: u64,
     dst: [u8; 4],
     oif: u32,

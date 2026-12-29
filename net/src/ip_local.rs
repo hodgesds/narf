@@ -160,6 +160,25 @@ pub(crate) fn source_route_refused(dev: &str, src: [u8; 4], dst: [u8; 4]) {
     );
 }
 
+/// `icmp_unreach`: log that `from` sent an ICMP error of the type and the code `kind` about a
+/// packet to `dst`, which is for all hosts of a subnet, to the device `on` of a namespace.
+pub(crate) fn bogus_error(on: (u64, u32), from: [u8; 4], kind: (u8, u8), dst: [u8; 4]) {
+    use core::fmt::Write as _;
+    use core::net::Ipv4Addr;
+    if !net_ratelimit() {
+        return;
+    }
+    let (from, dst) = (Ipv4Addr::from(from), Ipv4Addr::from(dst));
+    let dev = iface::name_of_in(on.0, on.1);
+    let dev = iface::ifname_of(&dev);
+    let _ = writeln!(
+        narf_console::PriorityWriter::<4>,
+        "IPv4: {from} sent an invalid ICMP type {}, code {} error to a broadcast: {dst} on {dev}",
+        kind.0,
+        kind.1,
+    );
+}
+
 /// `__ip_do_redirect`: with `log_martians`, log that a Redirect about a packet from `src` to
 /// `dst` is not taken.
 pub(crate) fn redirect_ignored(

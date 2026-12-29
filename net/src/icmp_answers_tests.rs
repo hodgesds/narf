@@ -1,0 +1,202 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! What a host makes of the ICMP messages that it gets (`icmp_rcv` of Linux v7.4): a device
+//! in a namespace of its own, with a neighbour that sends them.
+
+use alloc::vec::Vec;
+
+use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sysctl::ipv4_net::{self, NetKey};
+
+use crate::pkt::{ip_checksum, ETH_HDR_LEN, IP_PROTO_ICMP};
+use crate::{arp_cache, iface};
+
+type Outcome = Result<(), &'static str>;
+
+const MAC: [u8; 6] = [2, 0, 0, 0, 0x84, 1];
+const PEER_MAC: [u8; 6] = [2, 0, 0, 0, 0x84, 9];
+const OWN: [u8; 4] = [10, 84, 1, 1];
+const PEER: [u8; 4] = [10, 84, 1, 9];
+const TO_ALL: [u8; 4] = [10, 84, 1, 255];
+
+static SENT: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+
+fn keep(frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
+    SENT.lock().push(frame.to_vec());
+    Ok(())
+}
+
+/// The IPv4 packets that left since the last look.
+fn sent() -> Vec<Vec<u8>> {
+    let mut frames = core::mem::take(&mut *SENT.lock());
+    frames.retain(|f| f.len() > ETH_HDR_LEN + 20 && f[12..14] == [8, 0]);
+    frames.iter().map(|f| f[ETH_HDR_LEN..].to_vec()).collect()
+}
+
+/// The ICMP message that left since the last look, if it is one and whole.
+fn answer() -> Option<Vec<u8>> {
+    let sent = sent();
+    let [packet] = &sent[..] else {
+        return None;
+    };
+    let message = packet.get(usize::from(packet[0] & 0x0f) * 4..)?;
+    let sound = packet[9] == IP_PROTO_ICMP && ip_checksum(message) == 0;
+    sound.then(|| message.to_vec())
+}
+
+/// An ICMP message of `kind` with `code`, the four bytes `rest` and `data`.
+fn message(kind: u8, code: u8, rest: [u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut message = alloc::vec![kind, code, 0, 0];
+    message.extend_from_slice(&rest);
+    message.extend_from_slice(data);
+    let sum = ip_checksum(&message);
+    message[2..4].copy_from_slice(&sum.to_be_bytes());
+    message
+}
+
+/// The device `name` gets a packet with `options`, whose length is a multiple of four, and
+/// `body` of `protocol` from [`PEER`] to `dst`.
+fn arrives(name: &str, dst: [u8; 4], protocol: u8, options: &[u8], body: &[u8]) {
+    let header = 20 + options.len();
+    let mut packet = alloc::vec![0u8; header];
+    packet[0] = 0x40 | (header / 4) as u8;
+    packet[2..4].copy_from_slice(&((header + body.len()) as u16).to_be_bytes());
+    packet[8] = 64;
+    packet[9] = protocol;
+    packet[12..16].copy_from_slice(&PEER);
+    packet[16..20].copy_from_slice(&dst);
+    packet[20..].copy_from_slice(options);
+    let sum = ip_checksum(&packet);
+    packet[10..12].copy_from_slice(&sum.to_be_bytes());
+    let mut frame = Vec::new();
+    frame.extend_from_slice(&MAC);
+    frame.extend_from_slice(&PEER_MAC);
+    frame.extend_from_slice(&[8, 0]);
+    frame.extend_from_slice(&packet);
+    frame.extend_from_slice(body);
+    crate::tcp_stack::rx_handler(name, &mut frame);
+}
+
+/// Run `body` with a new namespace `net` that has the device `name` with [`OWN`].
+fn on_a_host(net: u64, name: &str, body: impl FnOnce() -> Outcome) -> TestResult {
+    crate::create_network_namespace(net);
+    iface::register(name, MAC, keep);
+    iface::set_net_ns(name, net);
+    iface::set_link_state(name, true);
+    iface::add_addr(name, OWN, 24);
+    arp_cache::insert(name, PEER, PEER_MAC);
+    crate::icmp_limit::__reset_for_test();
+    SENT.lock().clear();
+    let outcome = body();
+    iface::unregister(name);
+    crate::release_network_namespace(net);
+    SENT.lock().clear();
+    match outcome {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+
+/// `icmp_echo`, `icmp_rcv`: the settings of a namespace say which echo requests it answers.
+fn answers_go_by_the_keys_of_the_namespace() -> TestResult {
+    const NET: u64 = 0x7636_0101;
+    const DEV: &str = "icmpans-a";
+    on_a_host(NET, DEV, || {
+        let answered = |dst| {
+            let echo = message(8, 0, [0, 7, 0, 1], b"narf");
+            arrives(DEV, dst, IP_PROTO_ICMP, &[], &echo);
+            answer() == Some(message(0, 0, [0, 7, 0, 1], b"narf"))
+        };
+        let host = [
+            NetKey::IcmpEchoIgnoreAll,
+            NetKey::IcmpEchoIgnoreBroadcasts,
+            NetKey::IcmpIgnoreBogusErrorResponses,
+        ]
+        .map(|key| (key, ipv4_net::get(0, key)));
+        if !answered(OWN) || answered(TO_ALL) {
+            return Err(
+                "by default, an echo request to all has an answer or one to this host none",
+            );
+        }
+        ipv4_net::set(NET, NetKey::IcmpEchoIgnoreBroadcasts, 0);
+        if !answered(TO_ALL) {
+            return Err("icmp_echo_ignore_broadcasts has no effect");
+        }
+        ipv4_net::set(NET, NetKey::IcmpEchoIgnoreAll, 1);
+        if answered(OWN) || answered(TO_ALL) {
+            return Err("icmp_echo_ignore_all has no effect");
+        }
+        if host.iter().any(|(key, v)| ipv4_net::get(0, *key) != *v) {
+            return Err("a namespace has changed the settings of another");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/icmp", answers_go_by_the_keys_of_the_namespace);
+
+/// `icmp_timestamp`: the answer has the time of the request and two of this host.
+fn a_request_for_the_time_is_answered() -> TestResult {
+    const DEV: &str = "icmpans-b";
+    on_a_host(0x7636_0102, DEV, || {
+        let asked = [1, 2, 3, 4];
+        let mut times = [0; 12];
+        times[..4].copy_from_slice(&asked);
+        let request = message(13, 0, [0, 7, 0, 1], &times);
+        arrives(DEV, OWN, IP_PROTO_ICMP, &[], &request);
+        let Some(answer) = answer() else {
+            return Err("a request for the time has no answer");
+        };
+        if answer.len() != 20 || answer[..2] != [14, 0] || answer[4..8] != [0, 7, 0, 1] {
+            return Err("the answer is not one to the request");
+        }
+        let time = u32::from_be_bytes([answer[12], answer[13], answer[14], answer[15]]);
+        if answer[8..12] != asked || answer[12..16] != answer[16..20] || time >= 86_400_000 {
+            return Err("the answer has the wrong times");
+        }
+        arrives(DEV, TO_ALL, IP_PROTO_ICMP, &[], &request);
+        arrives(DEV, OWN, IP_PROTO_ICMP, &[], &message(13, 0, [0; 4], &[]));
+        if !sent().is_empty() {
+            return Err("a request to all or without a time is answered");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/icmp", a_request_for_the_time_is_answered);
+
+/// `icmp_unreach`: without `icmp_ignore_bogus_error_responses`, an error about a packet to all
+/// hosts of a subnet is logged and reaches no socket.
+fn an_error_about_a_packet_to_all_is_told() -> TestResult {
+    use crate::udp_sock::{udp_bind_in, udp_close, udp_err_recv, SocketAddrV4, UdpOptions};
+    const NET: u64 = 0x7636_0103;
+    const DEV: &str = "icmpans-c";
+    const PORT: u16 = 40_084;
+    on_a_host(NET, DEV, || {
+        let Ok(socket) = udp_bind_in(NET, SocketAddrV4::new(OWN, PORT), UdpOptions::default())
+        else {
+            return Err("no socket");
+        };
+        let heard = || {
+            let mut quoted = [0; 28];
+            quoted[0] = 0x45;
+            quoted[9] = 17;
+            quoted[12..16].copy_from_slice(&OWN);
+            quoted[16..20].copy_from_slice(&TO_ALL);
+            quoted[20..22].copy_from_slice(&PORT.to_be_bytes());
+            let error = message(3, 3, [0; 4], &quoted);
+            arrives(DEV, OWN, IP_PROTO_ICMP, &[], &error);
+            udp_err_recv(&socket).is_some()
+        };
+        let by_default = heard();
+        ipv4_net::set(NET, NetKey::IcmpIgnoreBogusErrorResponses, 0);
+        let told = heard();
+        udp_close(&socket);
+        if !by_default || told {
+            return Err("icmp_ignore_bogus_error_responses has no effect");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/icmp", an_error_about_a_packet_to_all_is_told);
