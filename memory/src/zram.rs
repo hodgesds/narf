@@ -15,10 +15,11 @@
 //! seldom wait for each other, and decompressing happens under that lock, as
 //! Linux does it under the slot lock.
 //!
-//! The heap serves powers of two. A compressed page is therefore cut in two:
-//! the largest power of two that fits, and the rest. Without that, most pages
-//! would take 2 KiB or a whole page, and the pool would save much less than
-//! the compressor does (zsmalloc packs objects across pages instead).
+//! What is stored is in pages of the store's own ([`crate::zspages`]). A
+//! compressed page that is longer than half of one is cut in two: as much as
+//! two can share a page with, and the rest. Without that it would take a whole
+//! page, and the pool would save much less than the compressor does (zsmalloc
+//! packs objects across pages instead).
 //!
 //! The groups of the table are allocated by the first write to them, so an
 //! unused part of a large disk costs nothing.
@@ -32,56 +33,55 @@ use narf_lib::tcb_arena::TcbVec;
 
 use crate::compress::{lz4_decode_split, lz4_encode};
 use crate::zpool::{ZPAGE_COMPRESSED_MAX, ZPAGE_SIZE};
+use crate::zspages::{Place, ZsPages, SHARED_MAX};
 
 /// A page that compresses to more than this is kept as it is: two pieces
-/// would take a page as well (Linux `huge_class_size`).
+/// would take nearly a page as well (Linux `huge_class_size`).
 const MAX_COMPRESSED: usize = 3 * ZPAGE_SIZE / 4;
-/// The heap's smallest block.
-const MIN_BLOCK: usize = 16;
 
 /// Why a request failed.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ZramError {
     /// No such page.
     OutOfRange,
-    /// The heap is exhausted, or the limit is reached.
+    /// There is no memory, or the limit is reached.
     NoMemory,
     /// The stored bytes do not decompress.
     Corrupt,
 }
 
-/// What is stored of one page.
+/// What is stored of one page. The places are the store's to give back.
+#[derive(Clone, Copy)]
 enum Slot {
     /// Nothing: it reads as zeros.
     Empty,
     /// The page repeats this word (`ZRAM_SAME`).
     Same(u64),
-    /// The page itself in `head` (`ZRAM_HUGE`), or its LZ4 form in both.
-    Stored { head: Box<[u8]>, tail: Box<[u8]> },
+    /// The page itself in `head` (`ZRAM_HUGE`), or the `len` bytes of its LZ4
+    /// form in both ([`cut`]).
+    Stored { head: Place, tail: Place, len: u16 },
 }
 
 impl Slot {
     fn is_huge(&self) -> bool {
-        matches!(self, Slot::Stored { head, .. } if head.len() == ZPAGE_SIZE)
+        matches!(self, Slot::Stored { len, .. } if usize::from(*len) == ZPAGE_SIZE)
     }
 
-    /// Bytes of data kept, and bytes of heap they take.
-    fn sizes(&self) -> (u64, u64) {
+    /// Bytes of data kept.
+    fn size(&self) -> u64 {
         match self {
-            Slot::Stored { head, tail } => (
-                (head.len() + tail.len()) as u64,
-                block_size(head.len()) + block_size(tail.len()),
-            ),
-            _ => (0, 0),
+            Slot::Stored { len, .. } => u64::from(*len),
+            _ => 0,
         }
     }
 }
 
-/// What the heap hands out for `len` bytes.
-fn block_size(len: usize) -> u64 {
-    match len {
-        0 => 0,
-        _ => len.next_power_of_two().max(MIN_BLOCK) as u64,
+/// How much of `len` bytes is in the first piece: a whole page is in one.
+fn cut(len: usize) -> usize {
+    if len == ZPAGE_SIZE {
+        len
+    } else {
+        len.min(SHARED_MAX)
     }
 }
 
@@ -118,7 +118,6 @@ pub struct ZramStats {
 struct Counters {
     pages_stored: AtomicU64,
     compr_data_size: AtomicU64,
-    used_bytes: AtomicU64,
     max_used_pages: AtomicU64,
     same_pages: AtomicU64,
     huge_pages: AtomicU64,
@@ -130,6 +129,8 @@ struct Counters {
 pub struct ZramStore {
     groups: TcbVec<Group>,
     pages: u64,
+    /// Where what is stored is. Its lock is taken last.
+    pool: IrqSafeSpinLock<ZsPages>,
     /// Idle streams; at most `max_streams` are kept.
     streams: IrqSafeSpinLock<TcbVec<Stream>>,
     max_streams: usize,
@@ -143,15 +144,6 @@ impl core::fmt::Debug for ZramStore {
             .field("stats", &self.stats())
             .finish_non_exhaustive()
     }
-}
-
-/// `len` bytes of `from`, or `NoMemory`.
-fn copy_of(from: &[u8]) -> Result<Box<[u8]>, ZramError> {
-    let mut copy = Vec::new();
-    copy.try_reserve_exact(from.len())
-        .map_err(|_| ZramError::NoMemory)?;
-    copy.extend_from_slice(from);
-    Ok(copy.into_boxed_slice())
 }
 
 fn new_stream() -> Option<Stream> {
@@ -189,6 +181,7 @@ impl ZramStore {
         Ok(Self {
             groups,
             pages,
+            pool: IrqSafeSpinLock::new(ZsPages::new()),
             streams: IrqSafeSpinLock::new(idle),
             max_streams,
             counters: Counters::default(),
@@ -205,7 +198,7 @@ impl ZramStore {
         ZramStats {
             pages_stored: get(&c.pages_stored),
             compr_data_size: get(&c.compr_data_size),
-            used_pages: get(&c.used_bytes).div_ceil(ZPAGE_SIZE as u64),
+            used_pages: self.pool.lock().pages(),
             max_used_pages: get(&c.max_used_pages),
             same_pages: get(&c.same_pages),
             huge_pages: get(&c.huge_pages),
@@ -242,16 +235,66 @@ impl ZramStore {
                     to.copy_from_slice(&word.to_ne_bytes());
                 }
             }
-            Some(Slot::Stored { head, .. }) if head.len() == ZPAGE_SIZE => {
-                out.copy_from_slice(head);
-            }
-            Some(Slot::Stored { head, tail }) => {
-                if lz4_decode_split(head, tail, out) != Ok(ZPAGE_SIZE) {
+            Some(Slot::Stored { head, tail, len }) => {
+                let len = usize::from(*len);
+                // SAFETY: `store` wrote both before the slot was here, and they
+                // are given back only after it is taken from here, under the
+                // lock that is held.
+                let (head, tail) = unsafe { (head.bytes(cut(len)), tail.bytes(len - cut(len))) };
+                if len == ZPAGE_SIZE {
+                    out.copy_from_slice(head);
+                } else if lz4_decode_split(head, tail, out) != Ok(ZPAGE_SIZE) {
                     return Err(ZramError::Corrupt);
                 }
             }
         }
         Ok(())
+    }
+
+    /// A copy of `from` in the pool.
+    fn keep(&self, from: &[u8]) -> Result<Place, ZramError> {
+        if from.is_empty() {
+            return Ok(Place::NONE);
+        }
+        let found = self.pool.lock().take(from.len());
+        let place = match found {
+            Some(place) => place,
+            None => {
+                // Under no lock, so that the allocator may make room.
+                let frame = crate::alloc_frame().map_err(|_| ZramError::NoMemory)?;
+                self.pool.lock().take_in(frame, from.len())
+            }
+        };
+        // SAFETY: the place was just taken for as many bytes.
+        unsafe { place.fill(from) };
+        Ok(place)
+    }
+
+    /// Store `data`: a page, or one that is compressed.
+    fn store(&self, data: &[u8]) -> Result<Slot, ZramError> {
+        let (first, rest) = data.split_at(cut(data.len()));
+        let head = self.keep(first)?;
+        let tail = self.keep(rest).inspect_err(|_| {
+            self.pool.lock().give(head, first.len());
+        })?;
+        Ok(Slot::Stored {
+            head,
+            tail,
+            len: data.len() as u16,
+        })
+    }
+
+    /// Give back the places of `slot`, which is nowhere any more.
+    fn give_back(&self, slot: Slot) {
+        if let Slot::Stored { head, tail, len } = slot {
+            let len = usize::from(len);
+            let first = cut(len);
+            let mut pool = self.pool.lock();
+            pool.give(head, first);
+            if first < len {
+                pool.give(tail, len - first);
+            }
+        }
     }
 
     /// What to keep for a page with these contents.
@@ -262,20 +305,8 @@ impl ZramStore {
         let idle = self.streams.lock().pop();
         let mut stream = idle.or_else(new_stream).ok_or(ZramError::NoMemory)?;
         let slot = match lz4_encode(data, &mut stream) {
-            Ok(len) if len <= MAX_COMPRESSED => {
-                // The largest power of two in `len`, and the rest.
-                let (head, tail) = stream[..len].split_at(1 << len.ilog2());
-                copy_of(head).and_then(|head| {
-                    Ok(Slot::Stored {
-                        head,
-                        tail: copy_of(tail)?,
-                    })
-                })
-            }
-            _ => copy_of(data).map(|head| Slot::Stored {
-                head,
-                tail: Box::default(),
-            }),
+            Ok(len) if len <= MAX_COMPRESSED => self.store(&stream[..len]),
+            _ => self.store(data),
         };
         let mut streams = self.streams.lock();
         if streams.len() < self.max_streams {
@@ -297,28 +328,24 @@ impl ZramStore {
     ) -> Result<(), ZramError> {
         let (group, index) = self.group_of(page)?;
         let slot = self.encode(data)?;
-        let c = &self.counters;
-        let (_, taken) = slot.sizes();
-        // Before the old contents go, as `zram_write_page` does: the limit
-        // counts both.
-        let used = c.used_bytes.fetch_add(taken, Ordering::Relaxed) + taken;
-        let used = used.div_ceil(ZPAGE_SIZE as u64);
-        c.max_used_pages.fetch_max(used, Ordering::Relaxed);
-        if limit_pages != 0 && taken != 0 && used > limit_pages {
-            c.used_bytes.fetch_sub(taken, Ordering::Relaxed);
-            return Err(ZramError::NoMemory);
-        }
-        match self.exchange(group, index, slot) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                c.used_bytes.fetch_sub(taken, Ordering::Relaxed);
-                Err(error)
+        if matches!(slot, Slot::Stored { .. }) {
+            // Before the old contents go, as `zram_can_store_page` does: the
+            // limit counts both.
+            let used = self.pool.lock().pages();
+            self.counters
+                .max_used_pages
+                .fetch_max(used, Ordering::Relaxed);
+            if limit_pages != 0 && used > limit_pages {
+                self.give_back(slot);
+                return Err(ZramError::NoMemory);
             }
         }
+        self.exchange(group, index, slot)
+            .inspect_err(|_| self.give_back(slot))
     }
 
-    /// Put `slot`, whose memory is counted already, in place `index` of
-    /// `group`.
+    /// Put `slot` in place `index` of `group`. If that fails, it is the
+    /// caller's still.
     fn exchange(&self, group: &Group, index: usize, slot: Slot) -> Result<(), ZramError> {
         let c = &self.counters;
         // A new group is allocated before the lock is taken.
@@ -330,8 +357,7 @@ impl ZramStore {
             fresh.resize_with(SLOTS_PER_GROUP, || Slot::Empty);
         }
         c.pages_stored.fetch_add(1, Ordering::Relaxed);
-        c.compr_data_size
-            .fetch_add(slot.sizes().0, Ordering::Relaxed);
+        c.compr_data_size.fetch_add(slot.size(), Ordering::Relaxed);
         if matches!(slot, Slot::Same(_)) {
             c.same_pages.fetch_add(1, Ordering::Relaxed);
         }
@@ -356,16 +382,15 @@ impl ZramStore {
             return;
         }
         let c = &self.counters;
-        let (data, taken) = slot.sizes();
         if matches!(slot, Slot::Same(_)) {
             c.same_pages.fetch_sub(1, Ordering::Relaxed);
         }
         if slot.is_huge() {
             c.huge_pages.fetch_sub(1, Ordering::Relaxed);
         }
-        c.compr_data_size.fetch_sub(data, Ordering::Relaxed);
-        c.used_bytes.fetch_sub(taken, Ordering::Relaxed);
+        c.compr_data_size.fetch_sub(slot.size(), Ordering::Relaxed);
         c.pages_stored.fetch_sub(1, Ordering::Relaxed);
+        self.give_back(slot);
     }
 
     /// Forget `count` pages from `page`: a discard (`zram_bio_discard`), or a
@@ -394,6 +419,12 @@ impl ZramStore {
                 self.release(old);
             }
         }
+    }
+}
+
+impl Drop for ZramStore {
+    fn drop(&mut self) {
+        self.free(0, self.pages);
     }
 }
 
@@ -542,6 +573,45 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/zram", smoke_zram_store_limit);
+
+    /// Pages that compress to more than half share pages of the pool too, which
+    /// `nr_zspages` counts, and a store that goes gives all of them back.
+    fn smoke_zram_store_pages_are_counted() -> TestResult {
+        use crate::vmstat::{node_pages, NodeItem};
+        let count = || node_pages(None, NodeItem::ZsPages);
+        let before = count();
+        let Ok(store) = ZramStore::new(8, 1) else {
+            return TestResult::Fail("no store");
+        };
+        // The first part of each is noise, and the rest one byte.
+        let noise = noise(77);
+        let half = |rest: u8| page(|at| if at < 2200 { noise[at] } else { rest });
+        let contents: Vec<Box<Page>> = (1..=4).map(half).collect();
+        for (at, data) in (0..).zip(&contents) {
+            if store.write(at, data, 0).is_err() {
+                return TestResult::Fail("a write failed");
+            }
+        }
+        if !(0..)
+            .zip(&contents)
+            .all(|(at, data)| reads_as(&store, at, data))
+        {
+            return TestResult::Fail("a page read back differs");
+        }
+        let stats = store.stats();
+        if stats.compr_data_size <= 4 * SHARED_MAX as u64 || stats.used_pages != 3 {
+            return TestResult::Fail("four pages of a bit over half do not take three");
+        }
+        if count() < stats.used_pages {
+            return TestResult::Fail("the pages of the pool are not counted");
+        }
+        drop(store);
+        if count() > before {
+            return TestResult::Fail("a store that is gone has pages");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/zram", smoke_zram_store_pages_are_counted);
 
     /// The two pieces of a compressed page decode like one, wherever the cut.
     fn smoke_zram_lz4_split_input() -> TestResult {

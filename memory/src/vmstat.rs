@@ -62,9 +62,11 @@ pub enum NodeItem {
     Balloon,
     /// `NR_VMALLOC`: pages of the vmalloc area.
     Vmalloc,
+    /// `NR_ZSPAGES`: pages that hold compressed pages, of swap or of a zram disk.
+    ZsPages,
 }
 
-const ITEMS: usize = NodeItem::Vmalloc as usize + 1;
+const ITEMS: usize = NodeItem::ZsPages as usize + 1;
 
 /// The counters are kept this many times. CPUs with a different remainder share none.
 const SHARDS: usize = 64;

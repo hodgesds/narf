@@ -690,9 +690,9 @@ pub enum vmstat::NodeItem {
     /// Pages of `Shmem` that programs have mapped: from the first owner that `rmap`
     /// knows of the frame to the last, without those of graphics buffers.
     ShmemMapped,
-    /// Pages of files that are dirty or being written, pages in a balloon, and pages of
-    /// the vmalloc area.
-    WritePending, Balloon, Vmalloc,
+    /// Pages of files that are dirty or being written, pages in a balloon, pages of the
+    /// vmalloc area, and pages with what swap and zram disks have compressed.
+    WritePending, Balloon, Vmalloc, ZsPages,
 }
 pub fn vmstat::node_pages(node: Option<usize>, item: NodeItem) -> u64;
 pub fn vmstat::zone_pages(node: Option<usize>, zone: Option<Zone>, item: NodeItem) -> u64;
@@ -943,7 +943,9 @@ pub fn install_default_swap_if_unset();
 /// decompressed under a lock per group of pages. `read` allocates nothing. A
 /// page that repeats a word takes no pool memory; one that compresses to more
 /// than 3/4 is kept as it is. `limit_pages` (0: none) bounds the pool's
-/// memory at each write.
+/// memory at each write. The pool has pages of its own (`memory/src/zspages.rs`,
+/// `NR_ZSPAGES`): places of one size share a page, which goes back to the
+/// allocator with the last of them.
 pub struct ZramStore { /* … */ }
 impl ZramStore {
     pub fn new(pages: u64, streams: usize) -> Result<Self, ZramError>;
@@ -3583,9 +3585,11 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   node-local direct-compaction path before giving up, matching Linux's
   separation between kswapd and order-aware kcompactd work.
 - The zram backend owns one encoder scratch buffer under its existing pool
-  lock and reuses it across a batch. Each successful page-out fallibly allocates
-  only the exact compressed payload; encoder scratch is never charged as
-  persistent swap storage and an allocation failure leaves the batch resident.
+  lock and reuses it across a batch. Each successful page-out takes a place in a
+  page of the pool (`memory/src/zspages.rs`), and a new page only when none has a
+  free place of that size; the page is freed with its last place. Encoder scratch
+  is never charged as persistent swap storage and an allocation failure leaves the
+  batch resident.
   The zpool slot directory and zram slot-to-handle index grow in fallible
   page-sized chunks, so sustained reclaim never depends on geometrically
   doubling a multi-megabyte physically contiguous metadata vector.

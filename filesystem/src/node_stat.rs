@@ -226,6 +226,7 @@ pub(crate) fn zone_items(node: Option<usize>, zone: Option<Zone>) -> Vec<(&'stat
             zone_pages(node, zone, NodeItem::WritePending),
         ),
         ("nr_mlock", lists.mlocked),
+        ("nr_zspages", zone_pages(node, zone, NodeItem::ZsPages)),
         ("nr_free_cma", 0),
     ]
 }

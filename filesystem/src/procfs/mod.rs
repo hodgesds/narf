@@ -3888,8 +3888,8 @@ fn page_cache_stats() -> PageCacheStats {
 /// Where every allocator-managed page is, in kB: Linux's `/proc/meminfo`
 /// split, with NARF lines for what Linux has no field for. The disjoint
 /// parts (`Reserved`, `Cached`, `AnonPages`, `Slab`, `NarfHeapVmalloc`,
-/// `KernelStack`, `NarfStackCache`, `PageTables`, `SecPageTables`,
-/// `NarfUnaccounted`) sum to `MemTotal - MemFree`;
+/// `KernelStack`, `NarfStackCache`, `PageTables`, `SecPageTables`, `nr_zspages`
+/// of `/proc/vmstat`, `NarfUnaccounted`) sum to `MemTotal - MemFree`;
 /// `NarfUnaccounted` is the remainder no counter claims yet, so a growing
 /// value names a missing counter instead of hiding it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3911,6 +3911,8 @@ pub struct MemBreakdown {
     /// hugetlb pool pages taken from the buddy (boot-carved ones are in
     /// `reserved_kb`).
     pub hugetlb_kb: u64,
+    /// Pages that hold compressed pages.
+    pub zspages_kb: u64,
     pub unaccounted_kb: u64,
     /// Heap and page-cache pages the registered shrinkers can release.
     pub shrinkable_kb: u64,
@@ -3929,6 +3931,7 @@ impl MemBreakdown {
             + self.page_tables_kb
             + self.sec_page_tables_kb
             + self.hugetlb_kb
+            + self.zspages_kb
     }
 }
 
@@ -3953,6 +3956,8 @@ pub fn mem_breakdown() -> MemBreakdown {
         page_tables_kb: used.page_tables * 4,
         sec_page_tables_kb: used.sec_page_tables * 4,
         hugetlb_kb: narf_memory::hugetlb::buddy_backed_frames() * 4,
+        zspages_kb: narf_memory::vmstat::node_pages(None, narf_memory::vmstat::NodeItem::ZsPages)
+            * 4,
         unaccounted_kb: 0,
         shrinkable_kb: narf_memory::reclaim::shrinkable_pages() as u64 * 4,
         user_charged_kb: narf_memory::frame::user_charged_bytes() / 1024,

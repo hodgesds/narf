@@ -106,6 +106,7 @@ pub mod workingset;
 pub mod wx;
 pub mod zpool;
 pub mod zram;
+mod zspages;
 pub mod zswap;
 
 #[cfg(feature = "kernel-test")]

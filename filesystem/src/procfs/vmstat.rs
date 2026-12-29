@@ -7,9 +7,9 @@
 //! `/proc/vmstat` and `/proc/zoneinfo`, with the names and the order of Linux v7.4.
 //!
 //! The names are those of a kernel with `CONFIG_NUMA`, `CONFIG_SWAP`, `CONFIG_COMPACTION`,
-//! `CONFIG_TRANSPARENT_HUGEPAGE`, `CONFIG_HUGETLB_PAGE`, `CONFIG_BALLOON`, `CONFIG_KSM` and
-//! `CONFIG_NUMA_BALANCING`, and without `CONFIG_ZONE_DMA`, `CONFIG_ZONE_DEVICE`,
-//! `CONFIG_CMA`, `CONFIG_ZSMALLOC` and `CONFIG_ZSWAP`. A node has the zones DMA32 and
+//! `CONFIG_TRANSPARENT_HUGEPAGE`, `CONFIG_HUGETLB_PAGE`, `CONFIG_BALLOON`, `CONFIG_KSM`,
+//! `CONFIG_ZSMALLOC` and `CONFIG_NUMA_BALANCING`, and without `CONFIG_ZONE_DMA`,
+//! `CONFIG_ZONE_DEVICE`, `CONFIG_CMA` and `CONFIG_ZSWAP`. A node has the zones DMA32 and
 //! Normal; Movable is there and has no memory.
 
 use alloc::string::String;
@@ -328,11 +328,12 @@ mod tests {
     /// zone of a node has the lines of `zoneinfo_show_print` in their order.
     fn smoke_vmstat_and_zoneinfo_are_as_in_linux() -> TestResult {
         /// Some from every part of `vmstat_text`, first and last ones among them.
-        const NAMES: [&str; 30] = [
+        const NAMES: [&str; 31] = [
             "nr_free_pages",
             "nr_free_pages_blocks",
             "nr_zone_write_pending",
             "nr_mlock",
+            "nr_zspages",
             "nr_free_cma",
             "numa_hit",
             "numa_other",

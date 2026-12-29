@@ -102,7 +102,7 @@ fn mm_stat(device: &ZramDevice) -> String {
         device.limit_pages() * 4096,
         s.max_used_pages * 4096,
         s.same_pages,
-        // Pages freed by compaction: the pool has nothing to compact.
+        // Pages freed by compaction: the pool moves nothing.
         0,
         s.huge_pages,
         s.huge_pages_since,

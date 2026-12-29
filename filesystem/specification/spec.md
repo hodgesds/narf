@@ -2493,7 +2493,8 @@ shares of the watermarks, the counters of the zone, its NUMA events, and the cac
 CPU with its bounds. `/proc/vmstat` has the names and the order of `vmstat_text`
 (`filesystem/src/procfs/vmstat.rs` names the configuration), then `nr_unstable` and two
 counters of narf; `nodeN/vmstat` has the part up to `enum node_stat_item`.
-What programs, files and mlock(2) have counts by zone too. A block counts once in the NUMA
+What programs, files and mlock(2) have counts by zone too, and so do the pages with what
+swap and zram disks have compressed (`nr_zspages`). A block counts once in the NUMA
 events, and with all its pages in `pgalloc_*` and `pgfree`. `pgscan_*`, `pgsteal_*` and
 `nr_vmscan_write` are counted by node.
 The counters of `enum node_stat_item` are kept for each node: file pages (shared
@@ -6047,8 +6048,9 @@ longer needs it. The write policy for disks (`narf.disks=`) does not apply.
 
 LZ4 is the only `comp_algorithm`; any other is `EINVAL`, as for one that a Linux
 kernel was built without. There is no writeback (`CONFIG_ZRAM_WRITEBACK`), no
-recompression (`CONFIG_ZRAM_MULTI_COMP`) and no `block_state`. The pool has
-nothing to compact, so `compact` only checks that the device is configured.
+recompression (`CONFIG_ZRAM_MULTI_COMP`) and no `block_state`. The pool
+moves nothing between its pages, so `compact` only checks that the device is
+configured.
 
 `sysfs::kobject_add_read_effect_attr` (crate-private) is for an attribute that
 does something when it is read, like `hot_add`: its callback runs once for a
