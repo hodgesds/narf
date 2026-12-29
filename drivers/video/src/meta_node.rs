@@ -14,6 +14,10 @@ use super::*;
 pub(super) const V4L2_BUF_TYPE_META_CAPTURE: u32 = 13;
 /// `V4L2_META_FMT_UVC`: the standard part of each header.
 const V4L2_META_FMT_UVC: u32 = fourcc(b'U', b'V', b'C', b'H');
+/// `V4L2_META_FMT_UVC_MSXU_1_5` and `V4L2_META_FMT_D4XX`: all of each header, for
+/// cameras that put more into it (`UVC_GUID_MSXU_1_5`, Intel's RealSense D4xx).
+pub const V4L2_META_FMT_UVC_MSXU_1_5: u32 = fourcc(b'U', b'V', b'C', b'M');
+pub const V4L2_META_FMT_D4XX: u32 = fourcc(b'D', b'4', b'X', b'X');
 /// `UVC_METADATA_BUF_MIN_SIZE`
 const MIN_BUFFER_SIZE: u32 = 10240;
 
@@ -25,6 +29,8 @@ const HEADER_SCR: u8 = 1 << 3;
 /// video node has the size of its frames.
 #[derive(Debug)]
 pub struct MetaStream {
+    /// `uvc_device::meta_formats`
+    formats: Vec<u32>,
     dataformat: u32,
     /// `struct uvc_meta_buf` after `struct uvc_meta_buf`, for the frame that is
     /// under way.
@@ -42,11 +48,19 @@ impl MetaStream {
         dev.controls.clear();
         dev.control.max_video_frame_size = MIN_BUFFER_SIZE;
         dev.meta = Some(MetaStream {
+            formats: vec![V4L2_META_FMT_UVC],
             dataformat: V4L2_META_FMT_UVC,
             blocks: Vec::new(),
             failed: false,
             last_scr: [0; 6],
         });
+    }
+
+    /// The camera has metadata in `format` too (`uvc_meta_init`).
+    pub(crate) fn add_format(&mut self, format: u32) {
+        if !self.formats.contains(&format) {
+            self.formats.push(format);
+        }
     }
 
     /// The frame that was under way does not end any more.
@@ -86,17 +100,26 @@ pub(super) fn format(dev: &IrqSafeSpinLock<VideoDevice>, cmd: u32, b: &mut [u8])
         return errno(ENOTTY);
     };
     if cmd == VIDIOC_ENUM_FMT {
-        if rd_u32(b, 0) != 0 {
+        let Some(&format) = meta.formats.get(rd_u32(b, 0) as usize) else {
             return errno(EINVAL);
-        }
+        };
         b[8..].fill(0);
-        wr_cstr(b, 12, 32, "UVC Payload Header Metadata"); // description
-        wr_u32(b, 44, V4L2_META_FMT_UVC); // pixelformat
+        let description = match format {
+            V4L2_META_FMT_UVC_MSXU_1_5 => "UVC MSXU Metadata",
+            V4L2_META_FMT_D4XX => "Intel D4xx UVC Metadata",
+            _ => "UVC Payload Header Metadata",
+        };
+        wr_cstr(b, 12, 32, description);
+        wr_u32(b, 44, format); // pixelformat
         return 0;
     }
     let mut size = g.control.max_video_frame_size;
+    let mut dataformat = meta.dataformat;
     if cmd != VIDIOC_G_FMT {
-        // There is one format, which stands in for all others.
+        // The standard format stands in for one that the camera does not have.
+        let asked = rd_u32(b, 8);
+        let known = meta.formats.contains(&asked);
+        dataformat = if known { asked } else { V4L2_META_FMT_UVC };
         size = rd_u32(b, 12).max(MIN_BUFFER_SIZE);
     }
     if cmd == VIDIOC_S_FMT {
@@ -104,10 +127,11 @@ pub(super) fn format(dev: &IrqSafeSpinLock<VideoDevice>, cmd: u32, b: &mut [u8])
             return errno(EBUSY);
         }
         g.control.max_video_frame_size = size;
+        meta.dataformat = dataformat;
     }
     b.fill(0);
     wr_u32(b, 0, V4L2_BUF_TYPE_META_CAPTURE); // type
-    wr_u32(b, 8, meta.dataformat); // fmt.meta.dataformat
+    wr_u32(b, 8, dataformat); // fmt.meta.dataformat
     wr_u32(b, 12, size); // fmt.meta.buffersize
     0
 }

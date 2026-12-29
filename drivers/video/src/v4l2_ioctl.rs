@@ -103,7 +103,7 @@ mod names;
 pub use control_map::Mapping;
 pub use extension_unit::{is_refused, parameter, ExtensionUnit, ExtensionUnits, UnitHookFuture};
 pub(crate) use meta::complete as complete_metadata;
-pub use meta::{deliver_header, MetaStream};
+pub use meta::{deliver_header, MetaStream, V4L2_META_FMT_D4XX, V4L2_META_FMT_UVC_MSXU_1_5};
 
 // ── Linux errno values (asm-generic/errno-base.h, errno.h) ─────────────────
 

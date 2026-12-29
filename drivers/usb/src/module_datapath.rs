@@ -1221,8 +1221,12 @@ fn video_register(owner: u64, token: u64, vs_iface: u8, event: Completion) -> Re
             crate::xhci::PortSpeed::Low | crate::xhci::PortSpeed::Full
         );
         let (vendor, product) = (device.vendor_id(), device.product_id());
+        // `bcdDevice`
+        let record = crate::usbdev::find(device.controller_id(), device.slot_id());
+        let revision = record.map_or(0, |record| record.bcd_device());
         let facts = crate::module_video::DeviceFacts {
-            known: narf_drivers_video::uvc::quirks::lookup(vendor, product, 0),
+            known: narf_drivers_video::uvc::quirks::lookup(vendor, product, revision),
+            d4xx: narf_drivers_video::uvc::quirks::has_d4xx_metadata(vendor, product),
             high_speed: !slow,
         };
         (ctx.config.clone(), facts)

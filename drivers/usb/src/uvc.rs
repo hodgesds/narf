@@ -1340,12 +1340,12 @@ pub async fn control_set_with<T: UvcTransport>(
     crate::uvc_ctrl::set_values(&pipe, &bound, units, values, commit).await
 }
 
-/// What is known of the camera, by its device descriptor. Nothing if it does
-/// not tell that.
+/// What is known of the camera, by its device descriptor, and whether it is a
+/// RealSense D4xx. Nothing if it does not tell that.
 async fn known_camera<T: UvcTransport>(
     transport: &T,
     slot_id: u8,
-) -> narf_drivers_video::uvc::quirks::Known {
+) -> (narf_drivers_video::uvc::quirks::Known, bool) {
     const GET_DESCRIPTOR: u8 = 6;
     let mut device = [0u8; 18];
     let answer = transport.control_in(slot_id, 0x80, GET_DESCRIPTOR, 0x0100, 0, &mut device);
@@ -1353,7 +1353,11 @@ async fn known_camera<T: UvcTransport>(
         return Default::default();
     }
     let word = |at: usize| u16::from_le_bytes([device[at], device[at + 1]]);
-    narf_drivers_video::uvc::quirks::lookup(word(8), word(10), word(12))
+    use narf_drivers_video::uvc::quirks::{has_d4xx_metadata, lookup};
+    (
+        lookup(word(8), word(10), word(12)),
+        has_d4xx_metadata(word(8), word(10)),
+    )
 }
 
 /// Transport-generic core of [`try_bind_video_already_addressed`]:
@@ -1390,7 +1394,7 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
     // Advertise the camera's real formats/resolutions by parsing its
     // VideoStreaming class-specific descriptors.
     let probe = narf_drivers_video::uvc::probe_uvc(cfg).ok();
-    let known = known_camera(transport, slot_id).await;
+    let (known, d4xx) = known_camera(transport, slot_id).await;
     let known = crate::uvc_params::with_forced_quirks(known);
     let mut stream_formats = probe
         .as_ref()
@@ -1439,6 +1443,14 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
         formats: stream_formats,
         uvc_version,
     };
+    let units = probe.as_ref().map(|p| crate::uvc_xu::units(&p.vc_cs_blob));
+    let units = units.unwrap_or_default();
+    let control_pipe = UvcPipe {
+        transport,
+        slot_id,
+        interface: vc_iface,
+    };
+    let msxu = crate::uvc_xu::has_msxu_metadata(&control_pipe, &units).await;
     // Some cameras misbehave unless this is the first request to the
     // interface (`uvc_video_init`).
     let _ = select_alternate_setting(transport, slot_id, vs_iface, 0).await;
@@ -1460,11 +1472,9 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
         video_node,
         bound_controls.iter().map(|b| b.state).collect(),
     );
-    if let Some(p) = &probe {
-        let units = crate::uvc_xu::units(&p.vc_cs_blob);
-        let units = alloc::sync::Arc::new(CameraUnits { video_node, units });
-        narf_drivers_video::devfs_bridge::set_extension_units(video_node, units);
-    }
+    let units = alloc::sync::Arc::new(CameraUnits { video_node, units });
+    narf_drivers_video::devfs_bridge::set_extension_units(video_node, units);
+    crate::uvc_xu::add_metadata_formats(video_node, d4xx, msxu);
     let mut g = UVC_DEVICES.lock();
     let idx = g.len();
     g.push(UvcDevice {

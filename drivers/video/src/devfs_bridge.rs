@@ -420,6 +420,21 @@ fn add_meta_node(video: usize, name: &str) {
     node_sysfs::publish(number, 1, name);
 }
 
+/// The metadata node of the camera of node `index` has `format` too, as
+/// `uvc_meta_init` finds it. False if there is no such node.
+pub fn add_metadata_format(index: usize, format: u32) -> bool {
+    let meta = get_device(index).and_then(|dev| dev.lock().meta_node.clone());
+    let Some(meta) = meta else {
+        return false;
+    };
+    let mut meta = meta.lock();
+    let Some(stream) = &mut meta.meta else {
+        return false;
+    };
+    stream.add_format(format);
+    true
+}
+
 /// Start a registered video device from what its camera streams by default,
 /// which `defaults` asks it for. If an application has chosen a format by then,
 /// that one stays, and the camera is not asked.

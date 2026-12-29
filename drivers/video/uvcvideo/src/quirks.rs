@@ -82,6 +82,15 @@ pub fn lookup(vendor: u16, product: u16, revision: u16) -> Known {
     row.map_or(Known::default(), |row| row.known)
 }
 
+/// Whether the camera is one of Intel's RealSense D4xx, whose payload headers have
+/// more than the standard part (`V4L2_META_FMT_D4XX`).
+pub fn has_d4xx_metadata(vendor: u16, product: u16) -> bool {
+    const PRODUCTS: [u16; 11] = [
+        0x0ad2, 0x0ad3, 0x0ad4, 0x0b03, 0x0b07, 0x0b3a, 0x0b56, 0x0b5b, 0x0b5c, 0x1155, 0x1156,
+    ];
+    vendor == 0x8086 && PRODUCTS.contains(&product)
+}
+
 /// Correct the formats that a camera is known to describe wrongly
 /// (`uvc_parse_format`, `uvc_parse_frame`).
 pub fn correct_formats(known: Known, formats: &mut [StreamFormat]) {

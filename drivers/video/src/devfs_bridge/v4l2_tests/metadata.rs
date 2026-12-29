@@ -130,3 +130,41 @@ fn headers_come_with_their_frame() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/video/v4l2", headers_come_with_their_frame);
+
+/// `uvc_meta_init`: a camera with more in its headers has a format for that,
+/// which has all of each header.
+fn metadata_formats_are_the_cameras() -> TestResult {
+    use crate::v4l2_ioctl::V4L2_META_FMT_D4XX as D4XX;
+    let Some((video, meta)) = nodes() else {
+        return TestResult::Fail("a camera should have a metadata node");
+    };
+    let index = video.lock().index;
+    let m = Mock::new(true);
+    let set = |cmd: u32, format: u32| {
+        m.put_u32(0, META);
+        m.put_u32(8, format);
+        m.put_u32(12, 0);
+        (ioctl(&meta, &m, ioc(DIR_WR, cmd, 208)), m.get_u32(8))
+    };
+    let uvch = u32::from_le_bytes(*b"UVCH");
+    if set(5, D4XX) != (0, uvch) {
+        return TestResult::Fail("a format that the camera lacks should be UVCH");
+    }
+    if !add_metadata_format(index, D4XX) || set(64, D4XX) != (0, D4XX) || set(4, 0).1 != uvch {
+        return TestResult::Fail("TRY_FMT should find the format and leave the old one");
+    }
+    let listed = |at: u32| {
+        m.put_u32(0, at);
+        m.put_u32(4, META);
+        (ioctl(&meta, &m, ioc(DIR_WR, 2, 64)), m.get_u32(44))
+    };
+    if listed(0) != (0, uvch) || listed(1) != (0, D4XX) || listed(2).0 != eno(22) {
+        return TestResult::Fail("ENUM_FMT should list both");
+    }
+    if set(5, D4XX) != (0, D4XX) || set(4, 0).1 != D4XX {
+        return TestResult::Fail("S_FMT should take the format");
+    }
+    unregister_video(index);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/video/v4l2", metadata_formats_are_the_cameras);

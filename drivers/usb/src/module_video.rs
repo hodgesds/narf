@@ -173,6 +173,8 @@ static MODULE_CONTROL_OPS: ControlOps = ControlOps {
 #[derive(Copy, Clone, Debug, Default)]
 pub(crate) struct DeviceFacts {
     pub(crate) known: quirks::Known,
+    /// It is a RealSense D4xx.
+    pub(crate) d4xx: bool,
     pub(crate) high_speed: bool,
 }
 
@@ -245,12 +247,16 @@ pub(crate) fn register(
     let node = node as u32;
     push_port(node, owner, token, event, streaming);
     // Ioctls ask them.
+    let own_units = crate::uvc_xu::units(&probe.vc_cs_blob);
     let units = with_shared_alloc(|| {
         let units = crate::uvc_xu::units(&probe.vc_cs_blob);
         Arc::new(CameraUnits { node, units })
     });
     devfs_bridge::set_extension_units(node as usize, units);
     narf_scheduler::spawn(async move {
+        let pipe = RelayPipe::new(node);
+        let msxu = crate::uvc_xu::has_msxu_metadata(&pipe, &own_units).await;
+        crate::uvc_xu::add_metadata_formats(node as usize, device.d4xx, msxu);
         if query {
             install_controls(node, pu_unit_id, pu_bitmap, ct_unit_id, ct_bitmap).await;
         }
