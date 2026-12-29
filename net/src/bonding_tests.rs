@@ -24,9 +24,10 @@ use narf_lib::sync::IrqSafeSpinLock;
 use crate::bonding;
 use crate::iface;
 use crate::iface::flags::IFF_POINTOPOINT;
+use crate::iface::ARPHRD_NONE;
 use crate::netlink_route::link_ops::{rtnl_link_ops_get, LinkReq};
 use crate::netlink_route::{IFF_BROADCAST, IFF_MULTICAST, IFF_NOARP};
-use crate::raw_sock::{ARPHRD_ETHER, ARPHRD_NONE};
+use crate::raw_sock::ARPHRD_ETHER;
 use crate::rx_mode::BusyDriver;
 use crate::tun_pi::{tun_detach, tun_read, tun_set_iff, TunCaller, IFF_NO_PI, IFF_TUN};
 
@@ -3228,8 +3229,11 @@ fn tunnel(name: &str) -> Result<u64, &'static str> {
     let caller = TunCaller {
         net_ns_id: 0,
         net_admin: true,
+        init_net_admin: true,
         euid: 0,
         in_egroup: &no_group,
+        ifindex: 0,
+        fasync: None,
     };
     let made = tun_set_iff(name, IFF_TUN | IFF_NO_PI, &caller);
     made.map(|(id, _)| id).map_err(|_| "no tun device")
@@ -3273,7 +3277,7 @@ fn smoke_bond_of_tunnels() -> TestResult {
         if kind() != TUNNEL || show("fail_over_mac") != "active 1\n" {
             return Err("the bond is not of the type of its slave");
         }
-        if iface::lookup(BOND).is_none_or(|d| !d.link_up || !d.address().is_empty()) {
+        if iface::lookup(BOND).is_none_or(|d| !d.link_up || !d.dev_addr().is_empty()) {
             return Err("the bond did not stay up, or has an address");
         }
         if bonding::enslave(BOND, S0) != Err(22) {

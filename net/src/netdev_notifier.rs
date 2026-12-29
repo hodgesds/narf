@@ -344,6 +344,7 @@ pub fn unregister_netdevice_notifier_net(
 /// while a block runs. The first of the global ones is rtnetlink's
 /// (`rtnetlink_dev_notifier`), whatever priority others have.
 pub fn call_netdevice_notifiers_info(event: u32, info: &NetdevNotifierInfo<'_>) -> i32 {
+    let _stack = crate::crossing::into_stack();
     // `__dev_open` and `netif_set_mac_address` do this next to their events.
     if matches!(event, NETDEV_UP | NETDEV_CHANGEADDR) {
         crate::ip_output::add_device_randomness(&info.dev.mac);

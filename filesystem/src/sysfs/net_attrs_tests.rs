@@ -44,7 +44,7 @@ fn smoke_sysfs_net_attributes_are_written() -> TestResult {
             key: "test0".to_string(),
             name: "test0".to_string(),
             ifindex: 9,
-            arphrd: ARPHRD_NONE,
+            arphrd: 0xfffe,
             ifalias: b"of a test\xff".to_vec(),
             ..NetIfaceInfo::default()
         }]

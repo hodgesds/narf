@@ -412,6 +412,10 @@ pub struct NetIfaceInfo {
     /// `dev->type`: `ARPHRD_ETHER`, `ARPHRD_LOOPBACK`, or `ARPHRD_NONE` for a device
     /// whose packets have no header of the link.
     pub arphrd: u16,
+    /// `dev->addr_len`.
+    pub addr_len: u8,
+    /// `dev->broadcast`, of which [`Self::addr_len`] bytes count.
+    pub broadcast: [u8; 6],
     /// `dev->flags`, but for the bits that [`BondingAttrHooks::flags`] tells.
     pub flags: u32,
     pub name_assign_type: u8,
@@ -896,11 +900,22 @@ impl Kobject {
     /// The first half of `__kernfs_remove` of this directory: let no callback of
     /// a file here or below begin any more.
     fn close_files(&self) {
+        // One directory after the other, as `kernfs_next_descendant_post` does,
+        // and not one stack frame for each level.
+        let mut below = Vec::new();
+        self.close_own_files(&mut below);
+        while let Some(dir) = below.pop() {
+            dir.close_own_files(&mut below);
+        }
+    }
+
+    /// [`Self::close_files`] of this directory alone. Its children go to `below`.
+    fn close_own_files(&self, below: &mut Vec<Arc<Kobject>>) {
         self.removed.store(true, Ordering::Release);
         for gate in self.gates.lock().values() {
             gate.close();
         }
-        self.for_children(|child| child.close_files());
+        self.for_children(|child| below.push(child.clone()));
     }
 
     /// The second half (`kernfs_drain`): wait for the callbacks that run, let go
@@ -1508,7 +1523,17 @@ pub fn kobject_add_fallible_writable_attr<F, G>(
 /// writes the `/run/udev/data` entry userspace (libinput, kwin's DRM seat
 /// lookup) depends on. The `Weak` ref avoids a closure↔kobject refcount cycle.
 pub fn kobject_add_uevent_attr(kobj: &Arc<Kobject>, body: String) {
-    kobject_add_writable_attr(kobj, "uevent", move || body.clone(), uevent_store(kobj));
+    kobject_add_live_uevent_attr(kobj, move || body.clone());
+}
+
+/// [`kobject_add_uevent_attr`] for a device whose variables change
+/// (`uevent_ops->uevent` runs for each event and each read): `body` makes
+/// them.
+pub fn kobject_add_live_uevent_attr<F>(kobj: &Arc<Kobject>, body: F)
+where
+    F: Fn() -> String + Send + Sync + 'static,
+{
+    kobject_add_writable_attr(kobj, "uevent", body, uevent_store(kobj));
 }
 
 /// `kobject_synth_uevent`: send the uevent of `kobj` that a program asks for by
@@ -3336,6 +3361,36 @@ pub(crate) fn bonding_attr_hooks() -> Option<BondingAttrHooks> {
     *BONDING_ATTR_HOOKS.lock()
 }
 
+/// What `/sys/class/net/<dev>` asks the network stack for (frame wires it to
+/// `narf-net`). The devices go by their [`NetIfaceInfo::key`].
+#[derive(Clone, Copy, Debug)]
+pub struct NetDevAttrHooks {
+    /// A file of `tun_attr_group`; `None` for a device that is no tun or tap.
+    pub tun_attr: fn(&str, &str) -> Option<String>,
+}
+
+static NET_DEV_ATTR_HOOKS: IrqSafeSpinLock<Option<NetDevAttrHooks>> = IrqSafeSpinLock::new(None);
+
+/// Install the hooks of a network device's own files.
+pub fn install_net_dev_attrs(hooks: NetDevAttrHooks) {
+    *NET_DEV_ATTR_HOOKS.lock() = Some(hooks);
+}
+
+fn net_dev_attr_hooks() -> Option<NetDevAttrHooks> {
+    *NET_DEV_ATTR_HOOKS.lock()
+}
+
+/// `tun_attr_group`.
+fn publish_tun_attrs(kobj: &Arc<Kobject>, key: &str) {
+    let show = |key: &str, attr| net_dev_attr_hooks().and_then(|hooks| (hooks.tun_attr)(key, attr));
+    for attr in ["tun_flags", "owner", "group"] {
+        if show(key, attr).is_some() {
+            let key = String::from(key);
+            kobject_add_attr(kobj, attr, move || show(&key, attr).unwrap_or_default());
+        }
+    }
+}
+
 /// `bond_prepare_sysfs_group`: the `bonding` group of a bond device.
 fn publish_bonding_attrs(kobj: &Arc<Kobject>, name: &str) {
     let Some(hooks) = bonding_attr_hooks().filter(|hooks| (hooks.is_bond)(name)) else {
@@ -3878,6 +3933,7 @@ fn publish_net_iface_entry(
         ),
     };
     class_net.add_net_symlink(&name_owned, net_ns, class_target, &kobj);
+    publish_tun_attrs(&kobj, &info.key);
     publish_bonding_attrs(&kobj, &info.key);
     publish_bonding_slave(&kobj, &info.key);
     publish_bridge_port(devices, &kobj, &info.key);

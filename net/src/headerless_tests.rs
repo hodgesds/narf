@@ -12,12 +12,12 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::bypass::classifier::{self, Verdict, XdpAction, XdpProgram, XDP_FLAGS_SKB_MODE};
-use crate::iface;
+use crate::iface::{self, ARPHRD_NONE};
 use crate::netlink_route::link_event_tests::heard;
 use crate::netlink_route::{find_attr, IFLA_ADDRESS, IFLA_BROADCAST};
 use crate::raw_sock::{
-    self, PacketRecord, PacketSock, ARPHRD_ETHER, ARPHRD_NONE, ETH_P_ALL, PACKET_HOST,
-    PACKET_OUTGOING, SOCK_DGRAM, SOCK_RAW,
+    self, PacketRecord, PacketSock, ARPHRD_ETHER, ETH_P_ALL, PACKET_HOST, PACKET_OUTGOING,
+    SOCK_DGRAM, SOCK_RAW,
 };
 use crate::tun_pi::{tun_detach, tun_read, tun_set_iff, TunCaller, IFF_NO_PI, IFF_TAP, IFF_TUN};
 
@@ -32,8 +32,11 @@ fn create(kind: u16) -> Result<u64, &'static str> {
     let caller = TunCaller {
         net_ns_id: 0,
         net_admin: true,
+        init_net_admin: true,
         euid: 0,
         in_egroup: &no_group,
+        ifindex: 0,
+        fasync: None,
     };
     let made = tun_set_iff(DEV, kind | IFF_NO_PI, &caller);
     made.map(|(id, _)| id).map_err(|_| "no device")
@@ -116,7 +119,7 @@ fn smoke_headerless_link() -> TestResult {
         Some((
             dev.hatype() == hatype,
             hatype,
-            dev.address().len(),
+            dev.dev_addr().len(),
             has(IFLA_ADDRESS),
             has(IFLA_BROADCAST),
         ))

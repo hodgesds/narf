@@ -3814,7 +3814,7 @@ fn drop_names(mut names: TcbMap<ArenaString, DirSlot>) {
             continue;
         };
         // Whoever else has it open keeps it, and what is in it.
-        let Some(dir) = Arc::into_inner(dir) else {
+        let Some(mut dir) = Arc::into_inner(dir) else {
             continue;
         };
         let below = core::mem::replace(&mut names, dir.take_names());
@@ -3833,11 +3833,11 @@ impl fmt::Debug for MemDir {
 }
 
 impl MemDir {
-    /// Everything in the directory, for its drop. The offsets go once the lock,
-    /// which keeps interrupts off, is free: there are as many as names.
-    fn take_names(&self) -> TcbMap<ArenaString, DirSlot> {
-        let entries = core::mem::replace(&mut *self.entries.lock(), DirMap::new());
-        entries.by_name
+    /// Everything in the directory, for its drop. Nobody else has it any more, so
+    /// its lock stays free: a new directory that finds no room in its parent goes
+    /// with the parent's lock held.
+    fn take_names(&mut self) -> TcbMap<ArenaString, DirSlot> {
+        core::mem::replace(self.entries.get_mut(), DirMap::new()).by_name
     }
 
     /// Up to `max` names from the `cursor`-th on.

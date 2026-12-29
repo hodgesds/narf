@@ -960,7 +960,7 @@ impl SockHash {
             let i = *from;
             if self.live[i] {
                 if let Some(p) = self.vals[i].take() {
-                    out.push((self.key_at(i).to_vec(), p));
+                    out.push((key_out(self.key_at(i)), p));
                 }
                 self.live[i] = false;
                 self.count -= 1;
@@ -969,6 +969,12 @@ impl SockHash {
         }
         *from == self.live.len()
     }
+}
+
+/// A copy of `key` for use after the storage scope, which is open here: what
+/// the scope allocates for itself is out of reach once it ends.
+fn key_out(key: &[u8]) -> Vec<u8> {
+    narf_lib::sync::with_shared_alloc(|| key.to_vec())
 }
 
 #[derive(Debug)]
@@ -1348,7 +1354,7 @@ impl Drop for SockMap {
                     Slots::Array(v) => {
                         while from < v.len() && entries.len() < TAKEN {
                             if let Some(p) = v[from].take() {
-                                entries.push(((from as u32).to_le_bytes().to_vec(), p));
+                                entries.push((key_out(&(from as u32).to_le_bytes()), p));
                             }
                             from += 1;
                         }

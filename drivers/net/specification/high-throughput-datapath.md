@@ -28,9 +28,10 @@ per-byte work to hardware** (checksum), **amortize per-packet overhead**
   can hand a device-filled DMA page straight into `Frame::with_offset` with no
   memmove, and move-semantics through the rings preserve single-owner. The
   copy-free RX path is already expressible.
-- **An offload model**: `OffloadCapabilities { tx_checksum, rx_checksum,
-  max_tso_bytes, vlan_insert }`, `TxMeta { csum_l4, tso_mss, vlan_tag, more }`,
-  `RxMeta { csum_l3, csum_l4 }`.
+- **An offload model**: `OffloadCapabilities { tx_checksum, tx_udp_checksum,
+  rx_checksum, max_tso_bytes, max_tso6_bytes, max_uso_bytes, tunnel_gso,
+  tunnel_gso_csum, vlan_insert }`, `TxMeta { csum_l4, tso_mss, vlan_tag, more,
+  tunnel, csum_valid }`, `RxMeta { csum_l3, csum_l4 }`.
 - **Driver-side offload machinery**: `ixgbe` and `i40e` already build TSO
   context descriptors and checksum-offload TX descriptors and honor
   `TxMeta::tso_mss`/`csum_l4`. e1000 now consumes IPv4 TCP TSO requests with a
@@ -41,8 +42,10 @@ per-byte work to hardware** (checksum), **amortize per-packet overhead**
 
 1. **Offload coverage remains uneven.** TCP emits negotiated IPv4 TSO
    super-frames and checksum requests, and e1000 consumes its bounded IPv4
-   profile. IPv6 TSO, UDP checksum-offload integration, and equivalent live
-   paths across every advertising driver remain open.
+   profile. The stack also sends long frames of TCP over IPv6 and of UDP
+   (`UDP_SEGMENT`), and datagrams without their checksum, to a device that
+   advertises them; only tun devices, and what is stacked on one, do. Equivalent
+   live paths across every advertising driver remain open.
 2. **No RX coalescing (GRO/LRO).** Each received segment traverses the stack
    individually; `RxMeta` has no GRO/hash fields.
 3. **No batching across the driver↔stack boundary.** The handoff is one

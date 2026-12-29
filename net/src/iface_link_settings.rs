@@ -20,8 +20,7 @@ pub type LinkSettings = (Option<u32>, Option<LinkDuplex>);
 
 const UNKNOWN: LinkSettings = (None, None);
 
-/// `veth_get_link_ksettings`, `tun_default_link_ksettings`: `SPEED_10000`,
-/// `DUPLEX_FULL`.
+/// `veth_get_link_ksettings`: `SPEED_10000`, `DUPLEX_FULL`.
 const MADE_UP: LinkSettings = (Some(10_000), Some(LinkDuplex::Full));
 
 /// How many devices may be stacked (`MAX_NEST_DEV`).
@@ -39,15 +38,14 @@ fn of_nested(name: &str, depth: u8) -> Option<LinkSettings> {
     if dev.name == "lo" || is_wireless(name) {
         return None;
     }
-    if crate::tun_pi::is_tun(name) {
-        return Some(MADE_UP);
-    }
     let kept = (dev.speed_mbps, dev.duplex);
     let Some(ops) = link_ops::ops_of(name) else {
         return of_driver(name, kept);
     };
     match ops.kind {
         "veth" => Some(MADE_UP),
+        // `tun_get_link_ksettings`: what was set last.
+        "tun" => of_driver(name, kept),
         // `bond_ethtool_get_link_ksettings`: the bond keeps what its slaves add up to.
         "bond" => Some(kept),
         "bridge" => Some((of_ports(&dev, depth), None)),

@@ -767,6 +767,7 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
                 carrier: true,
                 ifindex: 1,
                 arphrd: 772,
+                addr_len: 6,
                 flags: 0x9,
                 name_assign_type: 2,
                 tx_queue_len: 1000,
@@ -781,6 +782,8 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
                 carrier: true,
                 ifindex: 7,
                 arphrd: 1,
+                addr_len: 6,
+                broadcast: [0xff; 6],
                 flags: 0x1303,
                 name_assign_type: 1,
                 carrier_changes: 3,
@@ -1000,6 +1003,7 @@ fn smoke_sysfs_net_boot_add_uses_canonical_device_paths() -> TestResult {
                 carrier: true,
                 ifindex: 1,
                 arphrd: 772,
+                addr_len: 6,
                 flags: 0x9,
                 name_assign_type: 2,
                 tx_queue_len: 1000,
@@ -1014,6 +1018,8 @@ fn smoke_sysfs_net_boot_add_uses_canonical_device_paths() -> TestResult {
                 carrier: true,
                 ifindex: 2,
                 arphrd: 1,
+                addr_len: 6,
+                broadcast: [0xff; 6],
                 flags: 0x1002,
                 name_assign_type: 1,
                 tx_queue_len: 1000,
@@ -1033,6 +1039,7 @@ fn smoke_sysfs_net_boot_add_uses_canonical_device_paths() -> TestResult {
             },
         ];
         let mut second = devices[1].clone();
+        second.key = "eth1".to_string();
         second.name = "eth1".to_string();
         second.ifindex = 3;
         second.mac[5] = 0x57;
@@ -1167,6 +1174,8 @@ fn smoke_sysfs_net_wireless_phy80211_symlink_and_devtype() -> TestResult {
             carrier: false,
             ifindex: 3,
             arphrd: 1,
+            addr_len: 6,
+            broadcast: [0xff; 6],
             flags: 0x1002,
             name_assign_type: 1,
             tx_queue_len: 1000,

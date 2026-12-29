@@ -954,6 +954,7 @@ static NEIGH_GC_WORK: narf_scheduler::workqueue::DelayedWork =
     );
 
 fn neigh_gc_fn(_: narf_scheduler::workqueue::WorkRef) {
+    let _stack = crate::crossing::into_stack();
     let _ = neigh_periodic_gc(now_ns());
     arm_gc();
 }

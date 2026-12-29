@@ -1042,7 +1042,8 @@ Growth checks locked bytes first (`EAGAIN`), then page-rounded `RLIMIT_AS` and
 private-writable non-stack `RLIMIT_DATA` (`ENOMEM`), including Linux's
 soft-DATA-zero/hard-limit compatibility rule. Fixed replacement conditionally
 takes the address space's shared-backing shard only when the target overlaps
-borrowed backing; file/SysV owner rows are retired on success and on typed
+borrowed backing, and `munmap` and private `MAP_FIXED` mappings do the same. The
+shard always comes before the file owners' rows; file/SysV owner rows are retired on success and on typed
 post-punch failure, and eager locked-tail population runs after all IRQ-safe
 transactions are released. Cross-address-space MOVE_ALL migration exclusively
 acquires every shard in ascending order.

@@ -50,7 +50,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface::NetIfaceSnapshot;
 use crate::pkt::{
@@ -553,6 +553,7 @@ fn finalize(mut h: Held) -> Released {
         meta.incr_checksum_unnecessary();
     }
     meta.gro_segs = h.segs;
+    meta.gro_size = if h.segs > 1 { h.mss as u16 } else { 0 };
     Released {
         iface: h.iface,
         net_ns_id: h.net_ns_id,
@@ -853,19 +854,18 @@ pub fn gro_flush() {
 /// `gro_flush_normal(gro, flush_old)`: [`gro_flush`], or with `flush_old` only of what is
 /// held since an earlier jiffy, for a NAPI instance that will be polled again soon.
 pub(crate) fn gro_flush_normal(flush_old: bool) {
-    with_shared_alloc(|| {
-        let drained = {
-            let mut node = NODES[cpu()].lock();
-            if flush_old {
-                node.flush_old(narf_scheduler::narf_time::timer::jiffies())
-            } else {
-                node.flush()
-            }
-        };
-        for r in &drained {
-            deliver(r);
+    let _stack = crate::crossing::into_stack();
+    let drained = {
+        let mut node = NODES[cpu()].lock();
+        if flush_old {
+            node.flush_old(narf_scheduler::narf_time::timer::jiffies())
+        } else {
+            node.flush()
         }
-    });
+    };
+    for r in &drained {
+        deliver(r);
+    }
 }
 
 /// `napi->gro.bitmask`: whether GRO holds a flow of this CPU.

@@ -237,6 +237,11 @@ pub mod narf_lib {
             alloc::sync::Arc::new(value)
         }
 
+        /// `with_shared_alloc`, for the same reason: `f` as it is.
+        pub fn with_shared_alloc<R>(f: impl FnOnce() -> R) -> R {
+            f()
+        }
+
         const EMPTY: u8 = 0;
         const BUSY: u8 = 1;
         const READY: u8 = 2;

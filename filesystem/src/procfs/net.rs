@@ -2412,7 +2412,7 @@ fn smoke_nf_conntrack_one_entry_one_line() -> TestResult {
         l4proto: "icmp",
         l4proto_num: 1,
         timeout: 29,
-        state: "NEW",
+        state: "",
         orig_sport: 8 << 8,
         orig_dport: 77,
         reply_sport: 0,

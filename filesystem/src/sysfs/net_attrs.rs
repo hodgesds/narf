@@ -79,7 +79,6 @@ fn errno(errno: i32) -> FsError {
 const NAME_UNKNOWN: u8 = 0;
 
 const ARPHRD_LOOPBACK: u16 = 772;
-const ARPHRD_NONE: u16 = 0xfffe;
 
 /// `NETDEVICE_SHOW_RO` and its like: what `text` says of the device as it is now.
 /// EINVAL for one that is gone.
@@ -132,13 +131,14 @@ fn line(value: impl core::fmt::Display) -> String {
     format!("{value}\n")
 }
 
-fn address(bytes: [u8; 6], arphrd: u16) -> String {
-    if arphrd == ARPHRD_NONE {
-        // `sysfs_format_mac` of no bytes.
-        return line("");
+/// `sysfs_format_mac` of an address with the length `len`.
+fn address(bytes: [u8; 6], len: u8) -> String {
+    let mut text = String::new();
+    for at in 0..usize::from(len) {
+        let colon = if at == 0 { "" } else { ":" };
+        text.push_str(&format!("{colon}{:02x}", bytes.get(at).unwrap_or(&0)));
     }
-    let [a, b, c, d, e, f] = bytes;
-    format!("{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}\n")
+    line(text)
 }
 
 /// `net_class_attrs` for the device `info` with the directory `kobj`.
@@ -162,20 +162,13 @@ pub(super) fn publish(kobj: &Arc<Kobject>, info: &NetIfaceInfo) {
     read_only(kobj, key, "addr_assign_type", |dev| {
         line(dev.addr_assign_type)
     });
-    read_only(kobj, key, "addr_len", |dev| {
-        line(if dev.arphrd == ARPHRD_NONE { 0 } else { 6 })
-    });
+    read_only(kobj, key, "addr_len", |dev| line(dev.addr_len));
     read_only(kobj, key, "dev_id", |dev| format!("{:#x}\n", dev.dev_id));
     read_only(kobj, key, "dev_port", |dev| line(dev.dev_port));
     read_only(kobj, key, "link_mode", |dev| line(dev.link_mode));
-    read_only(kobj, key, "address", |dev| address(dev.mac, dev.arphrd));
+    read_only(kobj, key, "address", |dev| address(dev.mac, dev.addr_len));
     read_only(kobj, key, "broadcast", |dev| {
-        let byte = if dev.arphrd == ARPHRD_LOOPBACK {
-            0
-        } else {
-            0xff
-        };
-        address([byte; 6], dev.arphrd)
+        address(dev.broadcast, dev.addr_len)
     });
     read_only(kobj, key, "operstate", |dev| {
         let state = match dev {

@@ -158,6 +158,9 @@ pub mod bypass;
 pub mod can;
 pub mod cbpf;
 mod creator;
+mod crossing;
+#[cfg(feature = "kernel-test")]
+mod crossing_tests;
 pub mod dhcp;
 pub mod dns;
 pub mod dummy;
@@ -334,7 +337,11 @@ pub mod tls_client;
 pub mod tls_crypto;
 pub mod tls_x25519;
 pub mod tls_x509;
+#[cfg(feature = "kernel-test")]
+mod tun_dev_tests;
 pub mod tun_pi;
+#[cfg(feature = "kernel-test")]
+mod tun_vnet_tests;
 pub mod txq;
 pub mod udp_cork;
 pub mod udp_gso;
@@ -349,6 +356,7 @@ pub mod veth;
 #[cfg(any(test, feature = "kernel-test"))]
 mod veth_tests;
 pub mod vlan;
+pub(crate) mod vnet_hdr;
 pub mod vxlan;
 pub mod watchdog;
 pub mod wireguard;
@@ -996,6 +1004,7 @@ impl<I: Interface + 'static> RegisterControl<'_, I> {
         self,
     ) -> Result<Result<Cap<NetIface, Write>, ControlRegisterError>, narf_capabilities::CapError>
     {
+        let _stack = crate::crossing::into_stack();
         let name = String::from(self.iface.name());
         let namespace = self.iface.control_namespace();
         if namespace.is_none()
@@ -1094,6 +1103,7 @@ impl Registry {
         iface: I,
     ) -> Result<Cap<NetIface, Write>, RegisterError> {
         authority.check_live()?;
+        let _stack = crate::crossing::into_stack();
         let name = String::from(iface.name());
         let control_namespace = iface.control_namespace();
         let mut q = narf_lib::sync::lock_with_spare(|| self.inner.lock(), 1);
@@ -1519,9 +1529,10 @@ pub struct TxTiming {
 pub struct TxMeta {
     /// L4 checksum offload. `None` = no offload.
     pub csum_l4: Option<L4CsumKind>,
-    /// TCP Segmentation Offload: maximum segment size in bytes.
-    /// When `Some`, implies L3 + L4 checksum offload as well.
-    /// `None` = no TSO.
+    /// Segmentation offload: the payload of each segment but the last, in
+    /// bytes. It is TCP's, or with [`L4CsumKind::Udp`] that of UDP datagrams
+    /// (`SKB_GSO_UDP_L4`). When `Some`, implies L3 + L4 checksum offload as
+    /// well. `None` = no segmentation.
     pub tso_mss: Option<u16>,
     /// 802.1Q VLAN tag to insert (12-bit VID + 3-bit PCP + CFI).
     /// `None` = no VLAN insertion.
@@ -1538,6 +1549,25 @@ pub struct TxMeta {
     /// as is; any other encrypts in software or drops it (see
     /// [`crate::xfrm::device`]).
     pub xfrm: Option<crate::xfrm::device::XfrmTxOffload>,
+    /// The packet to segment is inside a UDP tunnel (`SKB_GSO_UDP_TUNNEL`).
+    /// Only with `tso_mss`, and for a device with
+    /// [`OffloadCapabilities::tunnel_gso`].
+    pub tunnel: Option<TxTunnel>,
+    /// The frame was received here and its checksum was right
+    /// (`CHECKSUM_UNNECESSARY`). A device has nothing to do for it.
+    pub csum_valid: bool,
+}
+
+/// Where the headers are in a frame of [`TxMeta::tunnel`], from its IP header.
+/// A VLAN tag that is put before that changes nothing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TxTunnel {
+    /// The tunnel's UDP header.
+    pub outer_l4: u16,
+    /// The IP header of the packet inside.
+    pub inner_l3: u16,
+    /// `SKB_GSO_UDP_TUNNEL_CSUM`: the tunnel's UDP header has a checksum.
+    pub csum: bool,
 }
 
 impl TxMeta {
@@ -1549,6 +1579,8 @@ impl TxMeta {
             vlan_tag: None,
             more: false,
             xfrm: None,
+            tunnel: None,
+            csum_valid: false,
         }
     }
 
@@ -1560,6 +1592,8 @@ impl TxMeta {
             vlan_tag: None,
             more: false,
             xfrm: None,
+            tunnel: None,
+            csum_valid: false,
         }
     }
 
@@ -1571,6 +1605,8 @@ impl TxMeta {
             vlan_tag: None,
             more: false,
             xfrm: None,
+            tunnel: None,
+            csum_valid: false,
         }
     }
 
@@ -1604,6 +1640,9 @@ pub struct RxMeta {
     /// Number of wire segments coalesced into this frame by GRO (software) or
     /// LRO (hardware). 0 or 1 means the frame was not coalesced.
     pub gro_segs: u16,
+    /// The payload of each of them but the last (`skb_shinfo(skb)->gso_size`),
+    /// 0 if it is not known.
+    pub gro_size: u16,
     /// Flow hash the device (RSS) or software computed over the 4-tuple, for
     /// queue steering. 0 = none provided.
     pub rx_hash: u32,
@@ -1685,10 +1724,77 @@ pub fn vlan_reinsert(bytes: &[u8], tci: u16) -> Vec<u8> {
 pub struct OffloadCapabilities {
     /// TCP/UDP checksum generation for unfragmented IPv4/IPv6 packets.
     pub tx_checksum: bool,
+    /// With `tx_checksum`: the stack leaves the checksum of its UDP datagrams
+    /// to the device too, and not only that of its TCP segments.
+    pub tx_udp_checksum: bool,
     /// RX checksum verification metadata may be supplied.
     pub rx_checksum: bool,
-    /// Largest complete Ethernet TSO packet, or zero when unsupported.
+    /// Largest complete Ethernet TSO packet, or zero when unsupported. For TCP
+    /// over IPv4.
     pub max_tso_bytes: u32,
+    /// The same for TCP over IPv6 (`NETIF_F_TSO6`).
+    pub max_tso6_bytes: u32,
+    /// The driver switches TSO for IPv4 and for IPv6 apart. For any other
+    /// ethtool has one switch for the two, which is `max_tso_bytes`.
+    pub tso6_apart: bool,
+    /// The same for UDP over either (`NETIF_F_GSO_UDP_L4`).
+    pub max_uso_bytes: u32,
+    /// The three also hold for a packet inside a UDP tunnel
+    /// (`NETIF_F_GSO_UDP_TUNNEL`), ...
+    pub tunnel_gso: bool,
+    /// ... and for a tunnel whose UDP header has a checksum
+    /// (`NETIF_F_GSO_UDP_TUNNEL_CSUM`).
+    pub tunnel_gso_csum: bool,
     /// Hardware insertion of `TxMeta::vlan_tag`.
     pub vlan_insert: bool,
+}
+
+impl OffloadCapabilities {
+    /// A device that does nothing itself.
+    pub const NONE: Self = Self {
+        tx_checksum: false,
+        tx_udp_checksum: false,
+        rx_checksum: false,
+        max_tso_bytes: 0,
+        max_tso6_bytes: 0,
+        tso6_apart: false,
+        max_uso_bytes: 0,
+        tunnel_gso: false,
+        tunnel_gso_csum: false,
+        vlan_insert: false,
+    };
+
+    /// `netdev_increment_features`: what a device can take that sends through
+    /// this one and `other`, of which each does what it can and has the rest
+    /// done for it. A tag is not left to either.
+    pub(crate) fn either(self, other: Self) -> Self {
+        Self {
+            tx_checksum: self.tx_checksum | other.tx_checksum,
+            tx_udp_checksum: self.tx_udp_checksum | other.tx_udp_checksum,
+            rx_checksum: false,
+            max_tso_bytes: self.max_tso_bytes.max(other.max_tso_bytes),
+            max_tso6_bytes: self.max_tso6_bytes.max(other.max_tso6_bytes),
+            tso6_apart: self.tso6_apart | other.tso6_apart,
+            max_uso_bytes: self.max_uso_bytes.max(other.max_uso_bytes),
+            tunnel_gso: self.tunnel_gso | other.tunnel_gso,
+            tunnel_gso_csum: self.tunnel_gso_csum | other.tunnel_gso_csum,
+            vlan_insert: false,
+        }
+    }
+
+    /// `skb_gso_ok`: whether the device cuts a frame of `len` bytes as `gso`
+    /// says.
+    pub(crate) fn cuts(&self, gso: &gso::Gso, len: usize) -> bool {
+        let longest = match gso.kind {
+            gso::GsoKind::Tcp4 => self.max_tso_bytes,
+            gso::GsoKind::Tcp6 => self.max_tso6_bytes,
+            gso::GsoKind::UdpL4 => self.max_uso_bytes,
+            gso::GsoKind::UdpFragments => 0,
+        };
+        let tunnel = match gso.tunnel {
+            None => true,
+            Some(tunnel) => self.tunnel_gso && (self.tunnel_gso_csum || !tunnel.csum),
+        };
+        tunnel && len <= longest as usize
+    }
 }

@@ -53,6 +53,8 @@ pub(crate) mod can;
 #[cfg(all(feature = "kernel-test", feature = "cgroup"))]
 mod cgroup_tests;
 mod confirm;
+#[cfg(feature = "kernel-test")]
+mod crossing_tests;
 mod diag_attributes;
 mod flow_label;
 mod inet6_dgram;
@@ -3920,6 +3922,8 @@ impl SocketFile {
     /// `net_ns_id`, the device's namespace, and is a member of the group
     /// `group_mask` names.
     fn broadcast_netlink_route_kernel(net_ns_id: u64, group_mask: u32, message: &[u8]) {
+        // The readers are system calls, the publisher may be in any domain.
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         for socket in netlink_port::netlink_sockets() {
             if socket.protocol != NETLINK_ROUTE
                 || socket.netlink_groups.load(Ordering::Acquire) & group_mask == 0
@@ -6163,9 +6167,7 @@ impl FileOps for SocketFile {
                 }
                 SIOCGIFHWADDR => {
                     ifreq[16..40].fill(0);
-                    ifreq[16..18].copy_from_slice(&iface.hatype().to_ne_bytes());
-                    let address = iface.address();
-                    ifreq[18..18 + address.len()].copy_from_slice(address);
+                    ifreq[16..32].copy_from_slice(&iface.mac_address());
                 }
                 SIOCGIFINDEX => {
                     // The device of the socket's own namespace
@@ -6224,13 +6226,8 @@ impl FileOps for SocketFile {
                             admin.set_mtu(mtu).map_err(map_admin_ioctl_error)?;
                         }
                         SIOCSIFHWADDR => {
-                            const ARPHRD_ETHER: u16 = 1;
-                            let family = u16::from_ne_bytes(ifreq[16..18].try_into().unwrap());
-                            if family != ARPHRD_ETHER {
-                                return Err(FsError::InvalidPath);
-                            }
-                            admin
-                                .set_mac(ifreq[18..24].try_into().unwrap())
+                            let sa: [u8; 16] = ifreq[16..32].try_into().unwrap();
+                            narf_net::iface::set_mac_address(&admin, &iface, &sa)
                                 .map_err(map_admin_ioctl_error)?;
                         }
                         _ => unreachable!(),
@@ -9301,6 +9298,7 @@ impl SocketFile {
             }
         };
         let child = SocketFile::with_protocol(AF_BLUETOOTH, self.kind, self.protocol);
+        let local = self.bt_accepted_sockaddr_body(&accepted);
         {
             let mut state = child.state.lock();
             if let SocketState::BluetoothConn {
@@ -9312,7 +9310,7 @@ impl SocketFile {
             } = &mut *state
             {
                 *channel = Some(accepted);
-                *bound = Some(self.bt_accepted_sockaddr_body(&accepted));
+                *bound = Some(local);
                 // `l2cap_sock_init` / `rfcomm_sock_init` with a parent.
                 *sec_level = parent_level;
                 *link_mode = parent_mode;
@@ -10232,6 +10230,8 @@ impl SocketFile {
     }
 
     fn broadcast_netlink_generic(net_ns_id: u64, group: u32, message: &[u8]) {
+        // The readers are system calls, the publisher may be in any domain.
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         let targets = live_sockets(&NETLINK_SOCKETS);
         for socket in targets {
             if socket.protocol != NETLINK_GENERIC
@@ -10251,6 +10251,8 @@ impl SocketFile {
     /// group). `false` when no such socket exists or its queue is full
     /// (`netlink_unicast` → -ECONNREFUSED / the dropped skb).
     fn unicast_netlink_generic(net_ns_id: u64, portid: u32, message: &[u8]) -> bool {
+        // The readers are system calls, the publisher may be in any domain.
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         let target = netlink_port::netlink_sockets().into_iter().find(|socket| {
             socket.protocol == NETLINK_GENERIC
                 && socket.net_ns_id() == net_ns_id

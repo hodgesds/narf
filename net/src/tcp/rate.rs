@@ -12,7 +12,7 @@
 
 use narf_scheduler::narf_time::{monotonic_ns, now_cycles, ns_to_cycles};
 
-use super::core::{send_mss, Tcb};
+use super::core::{send_mss, tso_max, Tcb};
 use super::dst;
 use super::mib::{self, Mib};
 use super::mtu_probe::{self, Cut};
@@ -266,10 +266,10 @@ pub(super) fn autocorks(t: &mut Tcb) -> bool {
         return false;
     }
     let mss = send_mss(t);
-    let most = match t.egress.as_ref() {
-        Some(egress) if !t.is_ipv6 => egress.dev.offloads.max_tso_bytes,
-        _ => 0,
-    };
+    let most = t
+        .egress
+        .as_ref()
+        .map_or(0, |egress| tso_max(&egress.dev, t.is_ipv6));
     if t.send_buf.unsent_len() >= piece(t, most, mss) as usize {
         return false;
     }

@@ -48,9 +48,6 @@ pub(crate) struct DevFlags {
     bits: u16,
     /// `dev->rtnl_link_initializing`: nobody is told of the device yet.
     quiet: bool,
-    /// `dev->type` is `ARPHRD_NONE`: its packets have no header of the link, and it has
-    /// no address. The Ethernet header and the address that the stack sees are its own.
-    headerless: bool,
 }
 
 // The three parts share the bits.
@@ -114,7 +111,6 @@ impl DevFlags {
         Self {
             bits: flags as u16,
             quiet: SETUP.load(Ordering::Acquire) && rtnl_is_held(),
-            headerless: false,
         }
     }
 
@@ -155,20 +151,11 @@ fn changeable(own: u32, up: bool, promisc: bool, allmulti: bool) -> u32 {
 }
 
 impl NetIfaceSnapshot {
-    /// Whether [`Self::hatype`] is `ARPHRD_NONE`.
+    /// `!dev_has_header(dev)`: the Ethernet header that the stack has before its packets
+    /// is made up.
     #[must_use]
     pub fn is_headerless(&self) -> bool {
-        self.dev_flags.headerless
-    }
-
-    /// `dev->dev_addr`, of `dev->addr_len` bytes.
-    #[must_use]
-    pub fn address(&self) -> &[u8] {
-        if self.is_headerless() {
-            &[]
-        } else {
-            &self.mac
-        }
+        !self.dev_type.has_header
     }
 
     /// `dev->flags`, which sysfs shows, but for `IFF_MASTER` and `IFF_SLAVE`.
@@ -209,8 +196,8 @@ pub(crate) fn noarp_ha(name: &str) -> Option<[u8; 6]> {
         return None;
     }
     let held = |dev: &mut NetIfaceEntry| {
-        let flags = dev.dev_flags;
-        (flags.headerless || flags.own() & IFF_NOARP != 0).then_some(dev.mac)
+        let noarp = !dev.dev_type.has_header || dev.dev_flags.own() & IFF_NOARP != 0;
+        noarp.then_some(dev.mac)
     };
     with_features(name, held).ok().flatten()
 }
@@ -238,32 +225,36 @@ pub(crate) fn setup_as(name: &str, flags: u32) {
     });
 }
 
-/// Whether the device `name` is of the type `ARPHRD_NONE`.
+/// Whether the packets of the device `name` have no header of the link.
 pub(crate) fn is_headerless(name: &str) -> bool {
-    with_features(name, |entry| entry.dev_flags.headerless) == Ok(true)
+    with_features(name, |entry| !entry.dev_type.has_header) == Ok(true)
 }
 
-/// [`setup_as`] for a device of the type `ARPHRD_NONE`.
+/// The setup of a device of the type `ARPHRD_NONE` that has these flags.
 pub(crate) fn setup_headerless(name: &str, flags: u32) {
-    setup_as(name, flags);
-    let _ = with_features(name, |entry| entry.dev_flags.headerless = true);
-    retyped(name);
+    set_dev_type(
+        name,
+        DevType {
+            flags,
+            ..DevType::POINT_TO_POINT
+        },
+    );
 }
 
 /// The device `name` is of another type than before, and so are the hardware addresses
 /// of its multicast groups.
-fn retyped(name: &str) {
+pub(super) fn retyped(name: &str) {
     if let Some(net_ns_id) = net_ns_of(name) {
         crate::igmp::retyped(net_ns_id, name);
         crate::ipv6::mcast::retyped(net_ns_id, name);
     }
 }
 
-/// `bond_setup_by_slave`: the device `name` becomes one of the type `ARPHRD_NONE`, and
-/// a point-to-point device if the device `below` is one.
+/// `bond_setup_by_slave`: the device `name` becomes one of the type of the device `below`,
+/// whose packets have no header of the link, and a point-to-point device if that is one.
 pub(crate) fn become_headerless(name: &str, below: &NetIfaceSnapshot) {
     let _ = with_features(name, |entry| {
-        entry.dev_flags.headerless = true;
+        entry.dev_type = below.dev_type;
         ANY_NOARP.store(true, Ordering::Release);
         if below.dev_flags.fixed() & IFF_POINTOPOINT != 0 {
             entry.dev_flags.set(FIXED, IFF_POINTOPOINT);
@@ -273,14 +264,10 @@ pub(crate) fn become_headerless(name: &str, below: &NetIfaceSnapshot) {
     retyped(name);
 }
 
-/// `ether_setup` of a device that was of the type `ARPHRD_NONE`.
+/// `ether_setup` of a device that was of another type.
 pub(crate) fn become_ethernet(name: &str) {
-    setup_as(name, IFF_BROADCAST | IFF_MULTICAST);
-    let _ = with_features(name, |entry| {
-        entry.dev_flags.headerless = false;
-        entry.mtu = 1500;
-    });
-    retyped(name);
+    set_dev_type(name, DevType::ETHERNET);
+    let _ = with_features(name, |entry| entry.mtu = 1500);
 }
 
 /// The setup of a device that has the flags of the device `below`, but for those

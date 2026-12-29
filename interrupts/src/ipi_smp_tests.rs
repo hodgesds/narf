@@ -41,9 +41,14 @@ use narf_scheduler::{Affinity, CpuId, TaskSpec};
 
 use crate::{VECTOR_RESCHED, VECTOR_TLB_SHOOTDOWN};
 
+/// Wait up to `ns` for `done`, serving other CPUs' requests as any masked wait
+/// must. The harness may run this CPU with interrupts masked, and a peer whose
+/// last task just ended may be waiting for it to answer a flush: until it does,
+/// the peer does not start the next task.
 fn wait_for(ns: u64, mut done: impl FnMut() -> bool) -> bool {
     let deadline = narf_time::now_cycles().saturating_add(narf_time::ns_to_cycles(ns));
     loop {
+        narf_lib::sync::service_masked_spin();
         if done() {
             return true;
         }
@@ -380,15 +385,6 @@ fn call_nop(arg: u64) -> u64 {
     arg
 }
 
-/// Serve other CPUs' requests until `done`, as any masked wait must. The
-/// test harness may run the boot CPU with interrupts masked.
-fn serve_until(ns: u64, done: impl Fn() -> bool) -> bool {
-    wait_for(ns, || {
-        narf_lib::sync::service_masked_spin();
-        done()
-    })
-}
-
 /// The boot CPU sends shootdowns to a peer while the peer runs `request`
 /// against the boot CPU, both with interrupts masked. `request` returns
 /// whether it was served; a count of the others is returned.
@@ -413,7 +409,7 @@ fn shoot_against(cpu: usize, request: fn(usize) -> bool) -> Result<u64, &'static
         },
         pinned(cpu),
     );
-    if !serve_until(1_000_000_000, || MASKED_READY.load(Ordering::SeqCst)) {
+    if !wait_for(1_000_000_000, || MASKED_READY.load(Ordering::SeqCst)) {
         return Err("the peer never started");
     }
     let target = narf_lib::cpumask::CpuMask::single(cpu);
@@ -424,7 +420,7 @@ fn shoot_against(cpu: usize, request: fn(usize) -> bool) -> Result<u64, &'static
             unsafe { crate::x86_64::ipi::shoot_range_mask(USER_VA, 1, 0, &target) };
         }
     });
-    if !serve_until(20_000_000_000, || MASKED_DONE.load(Ordering::SeqCst)) {
+    if !wait_for(20_000_000_000, || MASKED_DONE.load(Ordering::SeqCst)) {
         return Err("the peer never finished");
     }
     Ok(MASKED_FAILED.load(Ordering::SeqCst))
@@ -497,7 +493,7 @@ fn smoke_hrtimer_cancel_serves_the_callback() -> TestResult {
     let at = narf_time::monotonic_ns() + 1_000_000;
     // SAFETY: the timer is a static.
     unsafe { hrtimer_start_on(&CANCEL_TIMER, cpu, at, 0, HrtimerMode::ABS) };
-    let running = serve_until(1_000_000_000, || {
+    let running = wait_for(1_000_000_000, || {
         CANCEL_CALLBACK.load(Ordering::SeqCst) == 1
     });
     narf_lib::sync::without_interrupts(|| hrtimer_cancel(&CANCEL_TIMER));
@@ -1544,11 +1540,7 @@ fn smoke_tlb_flush_cannot_move_between_its_halves() -> TestResult {
         },
         pinned(cpu),
     );
-    // The harness may run this CPU masked, and it is a target of each flush.
-    let done = wait_for(2_000_000_000, || {
-        narf_lib::sync::service_masked_spin();
-        SECTION_DONE.load(Ordering::SeqCst)
-    });
+    let done = wait_for(2_000_000_000, || SECTION_DONE.load(Ordering::SeqCst));
     install_senders(false);
     if !done {
         return TestResult::Fail("the peer did not finish its flushes");
@@ -1643,12 +1635,8 @@ fn smoke_tlb_long_kernel_range_drops_global_entries() -> TestResult {
         },
         pinned(cpu),
     );
-    let reached = |phase: usize| {
-        wait_for(2_000_000_000, || {
-            narf_lib::sync::service_masked_spin();
-            shared.0.load(Ordering::SeqCst) == phase
-        })
-    };
+    let reached =
+        |phase: usize| wait_for(2_000_000_000, || shared.0.load(Ordering::SeqCst) == phase);
     let cached = reached(1);
     let (first, here) = narf_lib::sync::without_interrupts(|| {
         let first = read_word(va);

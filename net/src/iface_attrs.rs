@@ -107,7 +107,7 @@ pub fn store(key: &str, attr: &str, data: &[u8], asks: Asks<'_>) -> Result<(), i
         attr,
         "tx_queue_len" | "gro_flush_timeout" | "napi_defer_hard_irqs"
     );
-    if attr == "carrier" && !can_change_carrier(&dev.name) {
+    if attr == "carrier" && !dev_type::can_change_carrier(&dev.name) {
         return Err(EOPNOTSUPP);
     }
     if (of_host && !asks(None)) || !asks(Some(dev.net_ns_id)) {
@@ -132,7 +132,7 @@ pub fn store(key: &str, attr: &str, data: &[u8], asks: Asks<'_>) -> Result<(), i
         "netdev_group" => dev.with(|entry| entry.netdev_group = value as u32),
         "carrier" => {
             if dev.with(|entry| entry.link_up)? {
-                change_carrier(&dev.name, value != 0)
+                dev_change_carrier(&dev.name, value != 0)
             } else {
                 Err(EINVAL)
             }
@@ -243,26 +243,6 @@ pub(crate) fn alias_of(net_ns_id: u64, name: &str) -> Option<Vec<u8>> {
     };
     let alias = dev.with(|entry| entry.ifalias.clone()).ok()?;
     Some(alias).filter(|alias| !alias.is_empty())
-}
-
-/// `netdev_ops->ndo_change_carrier`: dummy, tun and tap devices have it.
-fn can_change_carrier(name: &str) -> bool {
-    crate::dummy::is_dummy(name) || crate::tun_pi::queues_of(name).is_some()
-}
-
-/// `netif_change_carrier`. A tun device without a file has no carrier to give
-/// (`tun_net_change_carrier`).
-pub(crate) fn change_carrier(name: &str, carrier: bool) -> Result<(), i32> {
-    if !can_change_carrier(name) {
-        return Err(EOPNOTSUPP);
-    }
-    if !netif_device_present(name) {
-        return Err(ENODEV);
-    }
-    if carrier && crate::tun_pi::queues_of(name) == Some(0) {
-        return Err(EPERM);
-    }
-    set_carrier(name, carrier)
 }
 
 fn set_carrier(name: &str, carrier: bool) -> Result<(), i32> {

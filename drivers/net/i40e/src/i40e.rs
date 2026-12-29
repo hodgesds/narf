@@ -2854,6 +2854,7 @@ impl narf_net::Interface for I40eNicIface {
             rx_checksum: true,
             max_tso_bytes: offload::MAX_TSO_BYTES as u32,
             vlan_insert: false,
+            ..narf_net::OffloadCapabilities::NONE
         }
     }
     fn rx_ring(&self) -> &IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>> {

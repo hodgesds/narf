@@ -374,6 +374,8 @@ struct LinkInfo {
     /// Hardware address bytes (6 for ethernet; empty for loopback, which
     /// carries no IFLA_ADDRESS).
     mac: Vec<u8>,
+    /// `dev->broadcast`, as long as `mac`.
+    broadcast: Vec<u8>,
     mtu: u32,
     carrier: bool,
     tx_queue_len: u32,
@@ -478,7 +480,7 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool, ext_mask:
     }
     if !link.mac.is_empty() {
         push_rtattr(&mut body, IFLA_ADDRESS, &link.mac);
-        push_rtattr(&mut body, IFLA_BROADCAST, &[0xFF; 6]);
+        push_rtattr(&mut body, IFLA_BROADCAST, &link.broadcast);
     }
     push_rtattr(&mut body, IFLA_MTU, &link.mtu.to_le_bytes());
     let mut qdisc = Vec::from(link.qdisc.as_bytes());
@@ -1275,6 +1277,7 @@ fn loopback_link(net_ns_id: u64) -> LinkInfo {
             name: alloc::string::String::from("lo"),
             ifname: lo.ifname.clone(),
             mac: Vec::new(),
+            broadcast: Vec::new(),
             mtu: lo.mtu,
             carrier: true,
             tx_queue_len: 1000,
@@ -1295,6 +1298,7 @@ fn loopback_link(net_ns_id: u64) -> LinkInfo {
         name: alloc::string::String::from("lo"),
         ifname: ifname.clone(),
         mac: Vec::new(),
+        broadcast: Vec::new(),
         mtu: 65536,
         carrier: true,
         tx_queue_len: crate::iface::lookup_in(net_ns_id, "lo").map_or(1000, |lo| lo.tx_queue_len),
@@ -1362,7 +1366,8 @@ fn link_of(net_ns_id: u64, nic: &crate::iface::NetIfaceSnapshot) -> LinkInfo {
         arphrd: nic.hatype(),
         name: nic.name.clone(),
         ifname: nic.ifname.clone(),
-        mac: nic.address().to_vec(),
+        mac: nic.dev_addr(),
+        broadcast: nic.broadcast_addr(),
         mtu: nic.mtu,
         carrier: nic.carrier,
         tx_queue_len: nic.tx_queue_len,
@@ -1416,6 +1421,7 @@ fn ring_links(net_ns_id: u64) -> Vec<LinkInfo> {
         ifname: alloc::sync::Arc::from(nic.name.as_str()),
         name: nic.name,
         mac: nic.mac.to_vec(),
+        broadcast: alloc::vec![0xff; 6],
         mtu: nic.mtu,
         carrier: nic.link_up,
         tx_queue_len: 1000,
@@ -2732,7 +2738,7 @@ fn admin_errno(error: crate::AdminError) -> i32 {
 /// `do_setlink` → `dev_set_mac_address` → `eth_prepare_mac_addr_change`
 /// rejects a multicast / all-zero address with `-EADDRNOTAVAIL`; every other
 /// admin failure keeps the shared mapping.
-fn link_admin_errno(error: crate::AdminError) -> i32 {
+pub(crate) fn link_admin_errno(error: crate::AdminError) -> i32 {
     match error {
         crate::AdminError::InvalidMac => EADDRNOTAVAIL,
         other => admin_errno(other),
@@ -3514,9 +3520,11 @@ fn apply_mutation(
                 let master = u32::from_ne_bytes(master);
                 with_extack(msg, || do_set_master(device_ns, &iface_name, master))?;
             }
+            // `do_setlink` → `netif_change_carrier` (`NLA_U8`).
             if let Some(carrier) = find_attr(request, 16, IFLA_CARRIER) {
-                let carrier = *carrier.first().ok_or(EINVAL)? != 0;
-                crate::iface::attrs::change_carrier(&iface_name, carrier)?;
+                const ERANGE: i32 = 34;
+                let carrier = *carrier.first().ok_or(ERANGE)? != 0;
+                crate::iface::dev_change_carrier(admin.iface_name(), carrier)?;
             }
             // `do_setlink` → `netif_change_tx_queue_len` (`NLA_U32`).
             if let Some(len) = find_attr(request, 16, IFLA_TXQLEN) {
