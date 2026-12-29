@@ -2901,6 +2901,9 @@ fn local_input(received: Received<'_>) -> bool {
     let (hooks_ns, hooks_dev) = hooks_at.unwrap_or((net_ns_id, iface));
     let mut fragmented = false;
     let mut chain = Chain::new(net_ns_id, iface, packet, l2_dst);
+    // [`exthdrs::hop_by_hop`] has looked at the options for every hop. Those that a datagram
+    // of fragments begins with are none, as they are not right behind the IPv6 header.
+    let has_options = chain.next_header() == NEXT_HEADER_HBH;
     // The chains see fragments, unless connections are tracked: then they see
     // the datagram once it is whole (`ipv6_defrag`).
     if crate::netfilter::filter::tracks_ipv6(hooks_ns) {
@@ -2934,8 +2937,7 @@ fn local_input(received: Received<'_>) -> bool {
     if hooks_at.is_some() {
         crate::ipvlan::nf_input(iface, chain.packet.len());
     }
-    if chain.next_header() == NEXT_HEADER_HBH {
-        // [`exthdrs::hop_by_hop`] has looked at them.
+    if has_options {
         let len = (usize::from(chain.packet[IPV6_HDR_LEN + 1]) + 1) * 8;
         chain.pass(len);
     }

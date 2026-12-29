@@ -365,7 +365,7 @@ impl<'a> Chain<'a> {
                 care_of,
             },
         );
-        self.sec_path = Some(sec_path.ok_or(None)?);
+        self.sec_path = Some(sec_path.ok_or(Refused::None)?);
         Ok(())
     }
 
@@ -459,6 +459,12 @@ impl<'a> Chain<'a> {
     /// or dropped.
     pub(super) fn go_on(&mut self) -> bool {
         let dst = self.dst();
+        // `::1` is no address that a packet from a link comes to, whatever the table of
+        // addresses has.
+        if dst == addrs::LOOPBACK {
+            self.count(Ip6::InAddrErrors);
+            return false;
+        }
         if addrs::is_local_in(self.net_ns_id, &dst)
             || anycast::is_for(self.net_ns_id, self.iface, &dst)
         {
@@ -469,11 +475,6 @@ impl<'a> Chain<'a> {
             }
             self.packet.to_mut()[7] -= 1;
             return true;
-        }
-        // `::1` is no address that a packet from a link comes to.
-        if dst == addrs::LOOPBACK {
-            self.count(Ip6::InAddrErrors);
-            return false;
         }
         let transit = Transit {
             net_ns_id: self.net_ns_id,
