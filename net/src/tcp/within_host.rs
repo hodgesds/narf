@@ -44,6 +44,7 @@ use narf_scheduler::narf_time::monotonic_ns;
 
 use crate::iface;
 
+use super::autotune::RcvSpace;
 #[cfg(doc)]
 use super::core::ConnectOptions;
 use super::core::{abort_tcb, lookup_tcb, remove_tcb, TIME_WAIT_NS};
@@ -128,6 +129,8 @@ struct Side {
     /// `tp->advmss`: what its segments may hold as it has announced it, less the option of
     /// timestamps.
     advmss: u32,
+    /// What it takes at most before it is read: the `max_window` of the other side.
+    window: AtomicU32,
     /// What there is in place of a socket: `TCP_DEFER_ACCEPT` waits for data.
     request: AtomicU8,
     /// `keepalive_time_when` in seconds, 0 without SO_KEEPALIVE.
@@ -222,11 +225,9 @@ struct Connection {
     is_ipv6: bool,
     /// Whether the segments have the option of timestamps.
     timestamps: bool,
-    /// What a side takes at most before it is read.
-    window: u32,
     /// `rx_opt.mss_clamp`: TCP_MAXSEG, and the MTU that `lo` had at first.
     mss_clamp: u32,
-    /// `mss_cache`, and the [`iface::mtu_changes`] that it is of.
+    /// What the MTU and that leave for data, and the [`iface::mtu_changes`] that it is of.
     mss: AtomicU32,
     mtu_changes: AtomicU32,
     /// When data last passed.
@@ -263,10 +264,15 @@ fn options_len(timestamps: bool) -> u32 {
     }
 }
 
-/// `tcp_bound_to_half_wnd`: `mss`, or half of the largest `window` of the other side, which
-/// is never one of the few bytes that Linux takes whole.
+/// `tcp_bound_to_half_wnd`: `mss`, or half of the largest `window` of the other side, or
+/// all of one that is tiny.
 fn bound_to_half(window: u32, mss: u32) -> u32 {
-    mss.min(window / 2)
+    let cutoff = match window > MSS_DEFAULT {
+        true => window / 2,
+        false => window,
+    };
+    // `68U - tp->tcp_header_len`, with timestamps.
+    mss.min(cutoff.max(68 - 32))
 }
 
 /// `tcp_probe0_when`: how many probes for room there are in `ns`, the first after
@@ -282,16 +288,17 @@ fn window_probes(ns: u64, most_ms: u64) -> u32 {
 }
 
 impl Connection {
-    fn mss(&self) -> u32 {
+    /// `mss_cache` of the side `at`: what its segments hold.
+    fn mss(&self, at: usize) -> u32 {
         let changes = iface::mtu_changes();
         if self.mtu_changes.load(Relaxed) != changes {
             // `tcp_current_mss`: the route has another MTU.
             let mss = mss_of_lo(self.net_ns_id, self.is_ipv6, self.mss_clamp);
-            let mss = mss - options_len(self.timestamps);
-            self.mss.store(bound_to_half(self.window, mss), Relaxed);
+            self.mss.store(mss - options_len(self.timestamps), Relaxed);
             self.mtu_changes.store(changes, Relaxed);
         }
-        self.mss.load(Relaxed)
+        let window = self.sides[1 - at].window.load(Relaxed);
+        bound_to_half(window, self.mss.load(Relaxed))
     }
 
     fn is_open(&self) -> bool {
@@ -304,16 +311,17 @@ impl Connection {
         self.ctl.mib.add(TcpMib::InSegs, n);
     }
 
-    fn pass_data(&self, len: usize) {
-        self.pass(segments(len, u16::try_from(self.mss()).ok()));
+    /// Side `at` sends `len` bytes of data.
+    fn pass_data(&self, at: usize, len: usize) {
+        self.pass(segments(len, u16::try_from(self.mss(at)).ok()));
     }
 
     /// `tcp_write_xmit`: side `at` sends `len` bytes, and with them its ACK. They come in
     /// at the other side.
     fn transmit(&self, at: usize, len: u32, now: u64) {
         let (side, other) = (&self.sides[at], &self.sides[1 - at]);
-        let mss = self.mss();
-        self.pass_data(len as usize);
+        let mss = self.mss(at);
+        self.pass_data(at, len as usize);
         side.unsent_due_ns.store(0, Relaxed);
         if len % mss != 0 {
             // `tcp_minshall_update`.
@@ -326,7 +334,7 @@ impl Connection {
         }
         let acknowledges = side.acknowledged();
         other.measure(len, mss, options_len(self.timestamps));
-        let at_once = other.receive(len, self.window, now);
+        let at_once = other.receive(len, other.window.load(Relaxed), now);
         if acknowledges {
             self.came_ack(1 - at, now);
         }
@@ -370,7 +378,7 @@ impl Connection {
     fn write(&self, at: usize, len: u32, more: bool, now: u64) {
         let side = &self.sides[at];
         let waiting = side.unsent.swap(0, Relaxed).saturating_add(len);
-        let rest = waiting % self.mss();
+        let rest = waiting % self.mss(at);
         // `tcp_nagle_check`.
         let nagle = !side.nodelay.load(Relaxed) && side.small.load(Relaxed);
         let holds = more || nagle || side.corked.load(Relaxed);
@@ -542,7 +550,7 @@ pub struct End {
 
 impl End {
     /// The two ends of a connection to the address `to` of this host, that which
-    /// connects first. Each takes up to `window` bytes before they are read, and announces
+    /// connects first. Each takes up to `window` bytes at first before they are read, and announces
     /// its `maxseg` (TCP_MAXSEG) if that is not 0. Nothing counts before [`Self::opened`].
     pub fn pair(net_ns_id: u64, to: IpAddr, window: usize, maxseg: [u32; 2]) -> [Self; 2] {
         let ctl = of(net_ns_id);
@@ -557,20 +565,19 @@ impl End {
         });
         let mss_clamp = announced[0].min(announced[1]);
         let window = u32::try_from(window).unwrap_or(u32::MAX);
-        let mss = bound_to_half(window, mss_clamp - options_len(timestamps));
         let connection = TcbArc::new(Connection {
             ctl,
             net_ns_id,
             is_ipv6,
             timestamps,
-            window,
             mss_clamp,
-            mss: AtomicU32::new(mss),
+            mss: AtomicU32::new(mss_clamp - options_len(timestamps)),
             mtu_changes: AtomicU32::new(mtu_changes),
             active_ns: AtomicU64::new(0),
             open: AtomicBool::new(false),
             sides: announced.map(|mss| Side {
                 advmss: mss - options_len(timestamps),
+                window: AtomicU32::new(window),
                 ..Side::default()
             }),
         });
@@ -633,7 +640,28 @@ impl End {
 
     /// `tp->mss_cache`: what the segments of this end hold.
     pub fn mss(&self) -> u32 {
-        self.connection.mss()
+        self.connection.mss(self.at)
+    }
+
+    /// `sk_rcvbuf`: this end takes up to `bytes` from now on before they are read.
+    pub fn set_window(&self, bytes: u32) {
+        self.side().window.store(bytes, Relaxed);
+    }
+
+    /// `tcp_rcv_space_adjust`: the other end has read something of this one by `now_us`,
+    /// which `space` has counted, and `waiting` bytes wait still. What it takes from now on
+    /// in place of `limit` bytes, if that is more.
+    pub fn adjust_window(
+        &self,
+        space: &mut RcvSpace,
+        now_us: u64,
+        waiting: u32,
+        limit: u32,
+    ) -> Option<u32> {
+        let (other, ctl) = (self.other(), &self.connection.ctl);
+        let limit = space.adjust(now_us, waiting, 0, other.advmss, limit, ctl)?;
+        other.window.fetch_max(limit, Relaxed);
+        Some(limit)
     }
 
     /// `tp->advmss`: what those of the other end may hold.
@@ -670,7 +698,7 @@ impl End {
     pub fn sent_urgent(&self, before: usize) {
         let connection = &*self.connection;
         let waits = self.side().unsent.load(Relaxed) != 0;
-        if (waits || before % connection.mss() as usize == 0) && connection.is_open() {
+        if (waits || before % self.mss() as usize == 0) && connection.is_open() {
             connection.push(self.at, 1, monotonic_ns());
         }
     }
@@ -829,7 +857,8 @@ impl End {
         if len == 0 || !after_fin || !self.is_established() {
             return;
         }
-        connection.pass_data(len.min(connection.window as usize));
+        let window = self.other().window.load(Relaxed);
+        connection.pass_data(self.at, len.min(window as usize));
         connection.reset(1 - self.at);
     }
 }
@@ -1046,7 +1075,7 @@ mod tests {
         let [end, other] = End::pair(NET, Ipv4Addr::LOCALHOST.into(), 65_536, [1012, 0]);
         let connection = &*end.connection;
         let segments = || connection.ctl.mib.get(TcpMib::OutSegs);
-        let mss = connection.mss();
+        let mss = connection.mss(0);
         end.opened();
         let start = monotonic_ns();
         connection.write(0, 100, true, start);

@@ -93,6 +93,7 @@ mod sockopt;
 mod syn_wait;
 mod tcp_diag;
 pub(crate) mod tcp_port;
+mod tcp_window;
 mod tstamp;
 mod udp_demux;
 mod udp_diag;
@@ -2785,6 +2786,7 @@ impl SocketFile {
             end.set_cork(cork);
             end.set_port_bound(self.tcp_port_is_bound());
         }
+        self.window_within_host(true);
     }
 
     /// Tell this end of a loopback connection the TCP_RTO_MAX_MS of its socket.
@@ -10910,6 +10912,8 @@ impl SocketFile {
                     // Linux uses max(SOCK_MIN_RCVBUF / 2, val). Its standard
                     // 64-bit skb layout yields the user-visible floor 1152.
                     opts.tcp_window_clamp = v.max(1152);
+                    drop(opts);
+                    self.window_within_host(false);
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -15220,6 +15224,8 @@ impl SocketFile {
 
 // ── In-kernel SPSC byte ring ────────────────────────────────────
 
+/// What a ring for a stream takes at first, and is written to it at once at most. That of a
+/// TCP connection grows ([`tcp_window`]).
 const RING_CAP: usize = 64 * 1024;
 
 /// What a ring takes for the `sk_sndbuf` of its sender until the first send
@@ -15556,8 +15562,9 @@ struct RingSample {
 struct RingInner {
     /// Demand-grown stream storage. An idle connection owns no 64 KiB backing
     /// allocation; capacity grows only as bytes are queued and is capped by
-    /// [`RING_CAP`].
+    /// [`Self::window`].
     buf: VecDeque<u8>,
+    window: tcp_window::Window,
     /// Record queue for connected SOCK_SEQPACKET/SOCK_DGRAM pairs.
     packets: VecDeque<PacketRecord>,
     /// Sum of the charges of [`Self::packets`] ([`send_room::dgram_truesize`]),
@@ -15649,7 +15656,7 @@ impl RingInner {
     /// cap that bounds loopback-INET streams.
     fn has_space(&self) -> bool {
         let stream = if self.stream_units.is_empty() {
-            self.buf.len() < RING_CAP && !self.starved
+            self.buf.len() < self.window.room() && !self.starved
         } else {
             self.stream_wmem.saturating_mul(4) <= self.sndbuf
         };
@@ -15684,7 +15691,7 @@ impl RingInner {
     fn grow_for_tcp(&mut self, n: usize) -> Result<usize, SockError> {
         const LEAST: usize = narf_memory::PAGE_SIZE as usize;
         let (len, now) = (self.buf.len(), self.buf.capacity());
-        let mut capacity = ring_capacity_for(&self.buf, n, RING_CAP);
+        let mut capacity = ring_capacity_for(&self.buf, n, self.window.room());
         let mut fits = n;
         if let Some(mem) = self.tcp.as_mut() {
             if !mem.hold(capacity, Want::Receive { queued: len }) {
@@ -15699,6 +15706,14 @@ impl RingInner {
             }
         }
         if capacity > now && self.buf.try_reserve_exact(capacity - len).is_err() {
+            if now != 0 {
+                // There is no room for a larger window: what is read makes some.
+                if let Some(mem) = self.tcp.as_mut() {
+                    mem.release_to(now, 0);
+                }
+                self.starved = true;
+                return Ok(n.min(now - len));
+            }
             self.release_tcp_memory();
             return Err(SockError::NoMemory);
         }
@@ -15760,6 +15775,7 @@ impl RingBuf {
         Self {
             inner: IrqSafeSpinLock::new(RingInner {
                 buf: VecDeque::new(),
+                window: tcp_window::Window::new(),
                 packets: VecDeque::new(),
                 packet_wmem: 0,
                 memory: send_room::MemoryStock::default(),
@@ -16086,18 +16102,39 @@ impl RingBuf {
         self.queue(src, None, false)
     }
 
-    /// Queue what there is room for, as segments of the end `from`.
+    /// Queue what there is room for, as segments of the end `from`. The lock is not held
+    /// for more than [`RING_CAP`] bytes.
     fn queue(&self, src: &[u8], from: Option<&End>, more: bool) -> Result<usize, SockError> {
+        let mut done = 0;
+        loop {
+            let left = &src[done..];
+            let part = &left[..left.len().min(RING_CAP)];
+            let last = part.len() == left.len();
+            let n = match self.queue_part(part, from, more || !last) {
+                Err(_) if done != 0 => 0,
+                n => n?,
+            };
+            done += n;
+            if last || n < part.len() {
+                return Ok(done);
+            }
+        }
+    }
+
+    fn queue_part(&self, src: &[u8], from: Option<&End>, more: bool) -> Result<usize, SockError> {
         // Hold `publish` across the mutation so the sampled level and its
         // publication are one atomic step (see `publish_sampled`).
         let mut g = self.inner.lock();
-        let avail = RING_CAP.saturating_sub(g.buf.len());
+        let avail = g.window.room().saturating_sub(g.buf.len());
         let mut n = core::cmp::min(src.len(), avail);
         if n > g.buf.capacity() - g.buf.len() {
             n = g.grow_for_tcp(n)?;
         }
         g.buf.extend(src[..n].iter().copied());
         g.stream_write_seq = g.stream_write_seq.saturating_add(n as u64);
+        if self.writer.is_some() && n != 0 {
+            g.data_came();
+        }
         let sample = self.sample(&mut g);
         drop(g);
         if let Some(end) = from {
@@ -16331,6 +16368,9 @@ impl RingBuf {
         drop(g.buf.drain(..n));
         if n != 0 {
             g.release_tcp_memory();
+            if let Some(writer) = &self.writer {
+                g.data_read(n, writer);
+            }
         }
         let end = start.saturating_add(n as u64);
         if !preserve_cred_boundary {

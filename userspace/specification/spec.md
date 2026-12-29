@@ -5096,6 +5096,12 @@ blocking `connect` waits, a non-blocking one is `EINPROGRESS`, `TCP_SYNCNT` ends
 finds a full queue counts as `ListenOverflows` and `ListenDrops`, and for one that finds
 room the socket gets the two rings of a connection within the host in place of its TCB,
 with the epoll registrations that this had (`Readiness::move_persistent`).
+The window of an end begins as what its receive buffer gives, 64 KiB by default, and grows up
+to half of `tcp_rmem[2]` while its reader takes more in each round trip, unless `SO_RCVBUF`
+was set or `tcp_moderate_rcvbuf` is 0 (`socket/tcp_window.rs`, `tcp_rcv_space_adjust`).
+`TCP_WINDOW_CLAMP` lowers it. The ring takes as much, and never less than 64 KiB: past a
+smaller window that is what waits in the send buffer of the other end. The segments that are
+counted hold half of the largest window at most.
 The first send to an end that has closed the connection succeeds and brings a reset,
 which is `EPIPE` (`socket/loopback_end.rs`). Once both ends have sent a FIN, or one a
 reset, `getpeername` is `ENOTCONN`. The end that sent the first FIN is in TIME-WAIT then, or

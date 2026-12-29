@@ -175,6 +175,9 @@ impl SocketFile {
                 self.update_tcb(|id, opts| {
                     let _ = narf_net::tcp::core::set_buffer_limits(id, None, Some(opts.rcvbuf));
                 });
+                if self.kind == SOCK_STREAM {
+                    self.window_within_host(false);
+                }
                 self.bt_buffers_changed();
                 OK
             }
