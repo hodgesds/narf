@@ -11843,6 +11843,7 @@ impl AddressSpace {
     ///
     /// `write`: the page is needed for a store. One that comes back from swap is then
     /// this mapping's alone, if there is memory for a copy; else the store faults again.
+    /// Without it a page that nobody else needs is writable too, though its slot is kept.
     ///
     /// # Safety
     /// As [`Self::demand_alloc_page`].
@@ -14423,6 +14424,9 @@ impl AddressSpace {
                             // instead). Pins are taken under the region lock
                             // held here.
                             let pinned = pinned_slots_mask(run);
+                            for &phys in run {
+                                crate::swap_cache::before_lazy_free(phys);
+                            }
                             // SAFETY: identity-mapped; the run lies in a
                             // bookkept region of this AS and the region lock
                             // keeps it stable through the batched walk.

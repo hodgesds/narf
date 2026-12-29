@@ -1026,9 +1026,12 @@ pub trait SwapBackend: Send + Sync {
     fn compact(&self, max_pages: usize) -> usize;
 }
 /// The swap cache (`mm/swap_state.c`): the pages in memory that have a slot, by slot, for
-/// everybody whose swap entry names it. A page in it is as it is in its slot. The cache
-/// has a reference to it, so that every mapping of it is read-only and a write takes it
-/// out or copies it; hence the region of a page that came back from swap is marked `COW`.
+/// everybody whose swap entry names it. If an entry names its slot, a page is as it is
+/// there. The cache has a reference to it, so that every mapping of it is read-only and a
+/// write takes it out or copies it; hence the region of a page that came back from swap is
+/// marked `COW`. A page that one mapping alone needs is writable there: it goes back to its
+/// slot only if the leaf shows that nobody wrote to it, and leaves the cache before `fork`
+/// shares it.
 /// Slot, count of entries and page are changed under one lock. A page is read with no
 /// lock held, and whoever meets it meanwhile waits. A page that cannot be read is
 /// `SwapError::Io`, and `AddressSpaceError::Bus` for each access.

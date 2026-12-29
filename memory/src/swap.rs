@@ -2234,8 +2234,8 @@ unsafe fn commit_swap_in_batch(
 ///   6. Writes every frame to its slot in **one** `write_batch` call.
 ///   7. Frees the now-evicted physical frames back to the buddy.
 ///
-/// A page that the swap cache has is in a slot already, unchanged. It goes back
-/// to that one: steps 2, 3 and 6 are not for it.
+/// A page that the swap cache has is in a slot already. If nobody wrote to it since it was
+/// read, it goes back to that one: steps 2, 3 and 6 are not for it.
 ///
 /// This is Linux's reclaim order (`shrink_folio_list`: `try_to_unmap`, then
 /// `try_to_unmap_flush_dirty`, then `pageout`, then the free): the backend
@@ -2371,6 +2371,18 @@ pub(crate) unsafe fn swap_out_batch_owned(
     let mut old_slots: Vec<SwapPte> = Vec::new();
     if crate::swap_cache::has_pages() {
         resolved.retain(|(victim, phys)| {
+            if crate::swap_cache::is_writable(*phys) {
+                // SAFETY: the caller's live root. A write fault finds the owner's record and
+                // waits, and then makes a leaf that is still there writable.
+                let unwritten = unsafe {
+                    crate::paging::protect_unwritten_4kb(victim.pml4_phys, victim.virt, *phys)
+                };
+                if unwritten {
+                    crate::swap_cache::still_unwritten(*phys);
+                } else {
+                    crate::swap_cache::give_up(*phys);
+                }
+            }
             let slot = crate::swap_cache::slot_to_go_back_to(*phys, 1);
             if let Some(entry) = slot {
                 cached.push((*victim, *phys));
@@ -2970,8 +2982,8 @@ pub(crate) fn swap_in_batch_owned(
     let read = crate::swap_cache::read_in(&entries, how.ahead, Beside::Ahead)?;
     entries.truncate(read.pages.len());
 
-    // Whether each page is this mapping's alone. If not, others find it in the
-    // cache, so a write has to come through a fault.
+    // Whether each page is this mapping's alone, though the cache may keep it. If not,
+    // others find it there, so a write has to come through a fault.
     let mut free = how.free || crate::swap_cache::is_given_up_on_load(entries[0]);
     let commits: Vec<SwapInCommit> = requests
         .iter()
@@ -2984,7 +2996,7 @@ pub(crate) fn swap_in_batch_owned(
                 virt: request.virt,
                 expected_raw: *raw,
                 phys: page.phys(),
-                flags: if alone {
+                flags: if alone || crate::swap_cache::is_exclusive(page) {
                     request.flags
                 } else {
                     request.flags.without(crate::paging::PtFlags::WRITABLE)
@@ -2999,6 +3011,12 @@ pub(crate) fn swap_in_batch_owned(
         return Err(SwapError::MapFailed);
     }
     let major = read.major;
+    // The caller keeps everybody from these pages until `publish` is done.
+    for commit in &commits {
+        if how.map && commit.flags.contains(crate::paging::PtFlags::WRITABLE) {
+            crate::swap_cache::may_write(commit.phys);
+        }
+    }
     let pages: Vec<PhysAddr> = (read.pages.into_iter())
         .map(CachedPage::into_mapping)
         .collect();

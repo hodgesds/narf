@@ -389,6 +389,65 @@ mod x86_64 {
     }
     kernel_test_in!("memory/swap_cache", smoke_swap_cache_write_after_read_back);
 
+    /// A page that one process alone has can be written to as soon as it is back, though it
+    /// keeps its slot. If it was, it is written to swap again, and else it is not. A child
+    /// never sees what the parent writes after the fork.
+    fn smoke_swap_cache_sole_owner_writes_at_once() -> TestResult {
+        const BASE: u64 = 0x0000_0080_350e_0000;
+        run(|| {
+            let space = swapped(BASE, &[0x37, 0x38, 0x39])?;
+            let before = entries(&space, BASE, 3);
+            for (page, byte) in [(0, 0x37), (1, 0x38), (2, 0x39)] {
+                check(reads(&space, at(BASE, page), byte), "contents")?;
+                check(is_writable(&space, at(BASE, page)), "a store faults")?;
+            }
+            check(cached() == 3 && resident() == 3, "the slots did not stay")?;
+            let store = |page: VirtAddr, byte: u8| {
+                let phys = frame(&space, page);
+                // SAFETY: the fixture's live root, and a frame that it alone has.
+                unsafe {
+                    core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>(), byte, PAGE_SIZE as usize);
+                    crate::x86_64::paging::__test_write_through_4kb(space.root, page)
+                }
+            };
+            check(store(at(BASE, 1), 0x3a), "the store faults")?;
+            swap_out(&space, BASE, 3)?;
+            check(
+                WRITTEN.load(Ordering::Relaxed) == 4,
+                "not only the page that was written to goes to swap again",
+            )?;
+            let after = entries(&space, BASE, 3);
+            check(
+                (after[0], after[2]) == (before[0], before[2]),
+                "a page did not go back to its slot",
+            )?;
+            check(cached() == 0 && resident() == 3, "the cache kept a page")?;
+            check(reads(&space, at(BASE, 1), 0x3a), "the store is lost")?;
+
+            check(reads(&space, at(BASE, 0), 0x37), "contents after that")?;
+            check(store(at(BASE, 1), 0x3b), "the store faults")?;
+            let child = fork(&space)?;
+            for page in [at(BASE, 0), at(BASE, 1)] {
+                check(!is_writable(&space, page), "the parent writes to the child")?;
+            }
+            for (page, byte) in [(0, 0x37), (1, 0x3b)] {
+                let shared = frame(&child, at(BASE, page));
+                // SAFETY: a frame that both have, through its kernel alias.
+                let first = unsafe { shared.kernel_ptr::<u8>().read_volatile() };
+                check(first == byte, "the child has something else")?;
+            }
+            store_fault(&space, at(BASE, 1))?;
+            check(
+                frame(&space, at(BASE, 1)) != frame(&child, at(BASE, 1)),
+                "a page that both have is not copied",
+            )
+        })
+    }
+    kernel_test_in!(
+        "memory/swap_cache",
+        smoke_swap_cache_sole_owner_writes_at_once
+    );
+
     /// A page that nobody wrote to goes back to its slot, and is not written again.
     fn smoke_swap_cache_clean_page_is_not_written() -> TestResult {
         const BASE: u64 = 0x0000_0080_3502_0000;

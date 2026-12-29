@@ -14,11 +14,15 @@
 //! as the page is here, also when no swap entry names it any more: then the page goes back
 //! to swap without being written.
 //!
-//! The rule that makes this safe: **a page in the cache is as it is in its slot.** So
-//! nobody may write to it. Its reference to the frame ([`cow`]) makes it a shared page for
-//! every mapping, which maps it read-only, and a write first takes it out of the cache
-//! ([`reuse`]) or copies it. A page can therefore leave the cache at any time, and whoever
-//! has an entry for the slot reads it again.
+//! The rule that makes this safe: **a page in the cache is as it is in its slot, if anybody
+//! has an entry for that.** So nobody may write to it. Its reference to the frame ([`cow`])
+//! makes it a shared page for every mapping, which maps it read-only, and a write first takes
+//! it out of the cache ([`reuse`]) or copies it. A page can therefore leave the cache at any
+//! time, and whoever has an entry for the slot reads it again.
+//!
+//! A page that one mapping alone needs may be writable there at once ([`may_write`]). No
+//! entry names its slot then, and none will before it is known whether the page was written
+//! to ([`is_writable`]): the slot is of use again only if it was not.
 //!
 //! What the cache has for a slot is a word in the table of the area
 //! ([`crate::swap`]), under the same lock as the count of the entries that name the slot,
@@ -48,6 +52,7 @@ use crate::swap::{
 };
 use crate::vmstat::{
     count_event, mod_node_of, NodeItem, ReclaimTally, VmEvent, SWAPCACHE, SWAPCACHE_ONLY,
+    SWAPCACHE_WRITABLE,
 };
 use crate::PhysAddr;
 
@@ -277,7 +282,9 @@ fn mark(phys: PhysAddr) {
 
 /// It is no longer.
 fn unmark(phys: PhysAddr) {
-    let clear = |word: u32| (word & SWAPCACHE != 0).then_some(word & !(SWAPCACHE | SWAPCACHE_ONLY));
+    let clear = |word: u32| {
+        (word & SWAPCACHE != 0).then_some(word & !(SWAPCACHE | SWAPCACHE_ONLY | SWAPCACHE_WRITABLE))
+    };
     if let Some((before, _)) = cow::change_frame_word(phys, clear) {
         if before & SWAPCACHE_ONLY != 0 {
             count_only(phys, -1);
@@ -458,12 +465,12 @@ fn look(swap: &mut SwapAreas, entry: SwapPte) -> Look {
     let Some((word, refs)) = slot_state(swap, entry) else {
         return Look::Gone;
     };
+    if refs == 0 {
+        return Look::Gone;
+    }
     if let Some(phys) = page_in(word) {
         cow::inc_ref(phys);
         return Look::Page(CachedPage { phys, entry });
-    }
-    if refs == 0 {
-        return Look::Gone;
     }
     if word & BUSY != 0 {
         return Look::Busy;
@@ -724,6 +731,54 @@ pub(crate) fn make_private(page: &CachedPage, free: bool) -> bool {
     true
 }
 
+/// Whether nobody but the mapping that `page` is for needs it, though the cache keeps it
+/// (`pte_swp_exclusive`, which Linux has to note in the entry). The mapping may write to it
+/// then, if [`may_write`] is called before anybody else can get at the page.
+pub(crate) fn is_exclusive(page: &CachedPage) -> bool {
+    let mut swap = SWAP.lock();
+    let refs = state_of(&mut swap, page.phys).map(|(_, refs)| refs);
+    refs == Some(1) && cow::count(page.phys) == 2
+}
+
+/// The one mapping of the page at `phys` is writable. No effect on a page that is not in the
+/// cache.
+pub(crate) fn may_write(phys: PhysAddr) {
+    cow::change_frame_word(phys, |word| {
+        (word & SWAPCACHE != 0).then_some(word | SWAPCACHE_WRITABLE)
+    });
+}
+
+/// Whether the page at `phys` is in the cache and may have been written to since it was read.
+#[inline]
+pub(crate) fn is_writable(phys: PhysAddr) -> bool {
+    has_pages() && cow::frame_memcg_word(phys) & SWAPCACHE_WRITABLE != 0
+}
+
+/// Nobody has written to the page at `phys`, and its mapping is read-only now.
+pub(crate) fn still_unwritten(phys: PhysAddr) {
+    cow::change_frame_word(phys, |word| {
+        (word & SWAPCACHE_WRITABLE != 0).then_some(word & !SWAPCACHE_WRITABLE)
+    });
+}
+
+/// Before somebody else gets the page at `phys` from its mapping (`fork`): the cache lets go
+/// of one that may have been written to. It is the mapping's alone then, as one that was
+/// never swapped out.
+#[inline]
+pub(crate) fn before_sharing(phys: PhysAddr) {
+    if is_writable(phys) {
+        give_up(phys);
+    }
+}
+
+/// The page at `phys` is no longer wanted as it is (`madvise_free_single_vma`): it leaves the
+/// cache, if only its mapping needs it.
+pub(crate) fn before_lazy_free(phys: PhysAddr) {
+    if has_pages() && !reuse(phys) {
+        before_sharing(phys);
+    }
+}
+
 /// A write fault on the page at `phys`: if only the mapping and the cache have it, and no
 /// swap entry names its slot, it leaves the cache, and the mapping writes to it in place
 /// (`wp_can_reuse_anon_folio`, `folio_free_swap`).
@@ -780,7 +835,7 @@ pub(crate) fn start_move(from: PhysAddr, to: PhysAddr, owners: u32) -> Option<Mo
     }
     let mut swap = SWAP.lock();
     let (entry, _) = state_of(&mut swap, from)?;
-    if cow::count(from).max(1) != owners + 1 {
+    if cow::count(from).max(1) != owners + 1 || is_writable(from) {
         return None;
     }
     swap.replace_page(entry, to, READING);
@@ -838,7 +893,7 @@ pub(crate) fn slot_to_go_back_to(phys: PhysAddr, owners: u32) -> Option<SwapPte>
     }
     let mut swap = SWAP.lock();
     let (entry, _) = state_of(&mut swap, phys)?;
-    if cow::count(phys) != owners + 1 {
+    if cow::count(phys) != owners + 1 || is_writable(phys) {
         return None;
     }
     let area = swap.area_mut(entry.swap_type)?;
