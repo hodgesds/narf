@@ -3412,18 +3412,24 @@ fn record_user_block(head: PhysAddr, id: u32, kind: PageKind, bytes: u64) {
     crate::cgroup_charge::page_stat(id, node, kind, bytes as i64);
 }
 
-/// The `bytes` block at `head` is being freed: count it no more, and return the
-/// memory-cgroup charge recorded on it. Allocation-free.
+/// The `bytes` block at `head` is being freed: take it off its list, count it no more, and
+/// return the memory-cgroup charge recorded on it. Allocation-free.
 #[inline]
 fn uncharge_freed_block(head: PhysAddr, bytes: u64) {
     let word = cow::take_frame_memcg(head);
+    crate::lru::remove_all([(head, word)]);
+    uncharge_freed_word(head, word, bytes);
+}
+
+/// The part of [`uncharge_freed_block`] once the block is on no list. `word` was its word.
+#[inline]
+fn uncharge_freed_word(head: PhysAddr, word: u32, bytes: u64) {
     let Some((id, kind)) = crate::vmstat::split_frame_word(word) else {
         if word != 0 {
             crate::kmem::uncharge_frame(head, word, bytes / PAGE_SIZE);
         }
         return;
     };
-    crate::lru::remove(head, word);
     count_staying(head, word, -((bytes / PAGE_SIZE) as i64));
     let node = phys_to_node(head.raw());
     crate::vmstat::count_kind(node, head, kind, -((bytes / PAGE_SIZE) as i64));
@@ -5822,6 +5828,45 @@ fn buddy_return_unreferenced_frame(f: PhysFrame) {
 
 /// Complete work that must precede publication of a final-owner frame.
 fn buddy_prepare_unreferenced_frame(phys: PhysAddr) {
+    assert_unmapped(phys);
+    // Memory-cgroup uncharge: only here, where the frame is genuinely
+    // returned to the buddy — i.e. the COW refcount has reached 0 — does
+    // it balance the single charge taken when the page was allocated. The
+    // intermediate `dec_ref > 0` frees above (fork-shared pages) take no
+    // uncharge, matching the fact that `clone_for_fork` `inc_ref`s
+    // rather than re-allocating (no second charge was ever taken). The
+    // charge goes back to the cgroup recorded on the frame, whichever task
+    // is running now; a kernel frame has one only from `kmem`.
+    uncharge_freed_block(phys, PAGE_SIZE);
+    // Optional scrub of the frame's contents on its way back to the
+    // buddy. The frame's COW refcount just hit 0 and it is NOT yet on
+    // any free list, so we hold exclusive access — no lock needed and
+    // no allocator can hand it out mid-scrub.
+    scrub_freed_frame(phys);
+}
+
+/// [`buddy_prepare_unreferenced_frame`] for many. As in `folios_put_refs`, up to
+/// [`crate::lru::BATCH`] of them leave the lists of reclaim under one hold of the lock, if
+/// they are on those of one cgroup and node.
+#[inline(never)]
+fn buddy_prepare_unreferenced_frames(released: &[PhysAddr]) {
+    for part in released.chunks(crate::lru::BATCH) {
+        let mut words = [0u32; crate::lru::BATCH];
+        for (word, &phys) in words.iter_mut().zip(part) {
+            assert_unmapped(phys);
+            *word = cow::take_frame_memcg(phys);
+        }
+        crate::lru::remove_all(part.iter().copied().zip(words));
+        for (&phys, word) in part.iter().zip(words) {
+            uncharge_freed_word(phys, word, PAGE_SIZE);
+            scrub_freed_frame(phys);
+        }
+    }
+}
+
+/// A frame that nobody has any more is mapped nowhere.
+#[inline]
+fn assert_unmapped(phys: PhysAddr) {
     // DEBUG_VM analogue of Linux `free_pages_prepare`'s "nonzero mapcount"
     // `bad_page` check (mm/page_alloc.c): a frame genuinely returning to the
     // buddy (COW refcount just reached 0) must have no reverse-map owners. A
@@ -5886,20 +5931,8 @@ fn buddy_prepare_unreferenced_frame(phys: PhysAddr) {
             );
         }
     }
-    // Memory-cgroup uncharge: only here, where the frame is genuinely
-    // returned to the buddy — i.e. the COW refcount has reached 0 — does
-    // it balance the single charge taken when the page was allocated. The
-    // intermediate `dec_ref > 0` frees above (fork-shared pages) take no
-    // uncharge, matching the fact that `clone_for_fork` `inc_ref`s
-    // rather than re-allocating (no second charge was ever taken). The
-    // charge goes back to the cgroup recorded on the frame, whichever task
-    // is running now; a kernel frame has one only from `kmem`.
-    uncharge_freed_block(phys, PAGE_SIZE);
-    // Optional scrub of the frame's contents on its way back to the
-    // buddy. The frame's COW refcount just hit 0 and it is NOT yet on
-    // any free list, so we hold exclusive access — no lock needed and
-    // no allocator can hand it out mid-scrub.
-    scrub_freed_frame(phys);
+    #[cfg(not(any(debug_assertions, feature = "rmap-free-audit")))]
+    let _ = phys;
 }
 
 /// Resolve the allocator destination after final-owner accounting/scrub:
@@ -5926,7 +5959,7 @@ fn buddy_unreferenced_route(f: PhysFrame) -> Option<(usize, buddy::Zone, u64)> {
 /// touched shard per window) and publishes through `FRAME_RETURN_CHUNK` spills.
 /// Two such windows are on the deepest call path of the kernel, which
 /// `build/frame-worst-path.txt` bounds.
-const FREE_BATCH_WINDOW: usize = 248;
+const FREE_BATCH_WINDOW: usize = 232;
 
 /// Return one window (`<= FREE_BATCH_WINDOW`) of already-filtered final-owner
 /// candidates. No heap allocation occurs: released frames are collected into a
@@ -5962,9 +5995,7 @@ fn free_released_window(released: &[PhysAddr]) -> usize {
     // From here no allocation is permitted: every entry has already lost its
     // final owner. Complete scalar-equivalent accounting/scrub with the COW
     // shard locks dropped, then publish through fixed-size stack chunks.
-    for &phys in released {
-        buddy_prepare_unreferenced_frame(phys);
-    }
+    buddy_prepare_unreferenced_frames(released);
     if !ALLOC.initialised.load(Ordering::Acquire) {
         return 0;
     }

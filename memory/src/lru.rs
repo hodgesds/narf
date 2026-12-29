@@ -1092,23 +1092,36 @@ pub fn drain_all() {
 
 // ── Pages that leave ───────────────────────────────────────────────
 
-/// `__page_cache_release`: the page at `phys` is freed, or moves to another frame. Its word,
-/// which was `word`, is gone already. Before anything else has the frame, and before the
-/// charge for it ends. Returns what found its owner. For any context.
+/// The page at `phys` moves to another frame. Its word, which was `word`, is gone already.
+/// Before anything else has the frame. Returns what found its owner. For any context.
 pub(crate) fn remove(phys: PhysAddr, word: u32) -> FileKey {
-    let Some((pfn, links)) = links_of(phys) else {
-        return [0; 3];
-    };
-    if let (true, Some(lru), Some((id, _))) =
-        (word & LRU != 0, Lru::of_word(word), split_frame_word(word))
-    {
-        let mut held = Held::lock(id, node_for_phys(phys.raw()));
-        let Held { lists, guard, .. } = &mut held;
-        lists.unlink(guard, lru, pfn, links);
-    }
-    let key = links.key();
-    links.clear();
+    let key = links_of(phys).map_or([0; 3], |(_, links)| links.key());
+    remove_all([(phys, word)]);
     key
+}
+
+/// `__page_cache_release`, for several pages as `folios_put_refs` does it: they are freed.
+/// Each comes with what its word was, which is gone already; those of the kernel are passed
+/// over. Before anything else has their frames, and before the charges for them end.
+/// For any context.
+#[inline]
+pub(crate) fn remove_all(pages: impl IntoIterator<Item = (PhysAddr, u32)>) {
+    let mut held: Option<Held> = None;
+    for (phys, word) in pages {
+        // The heap has other things in the descriptors of its frames.
+        if word & KIND_BITS == 0 {
+            continue;
+        }
+        let Some((pfn, links)) = links_of(phys) else {
+            continue;
+        };
+        if let Some(lru) = Lru::of_word(word).filter(|_| word & LRU != 0) {
+            if let Some(Held { lists, guard, .. }) = Held::relock(&mut held, word, phys) {
+                lists.unlink(guard, lru, pfn, links);
+            }
+        }
+        links.clear();
+    }
 }
 
 /// The page of a file at `phys` is found by `key`, for who reclaims

@@ -241,6 +241,50 @@ fn smoke_lru_freed_page_leaves_its_list() -> TestResult {
 }
 kernel_test_in!("memory/lru", smoke_lru_freed_page_leaves_its_list);
 
+/// Pages of several cgroups that are freed together leave the lists of each, whether they are
+/// on one or off it, and those that stay keep their order.
+fn smoke_lru_pages_freed_together_leave_their_lists() -> TestResult {
+    /// More than leave under one hold of a lock.
+    const EACH: usize = BATCH + 3;
+    result((|| {
+        let groups = Groups::new(&[None, Some(0)])?;
+        let ids = [groups.id(0), groups.id(1)];
+        let mut stay = [Pages::of_files(2, ids[0])?, Pages::of_files(2, ids[1])?];
+        let node = stay[0].node();
+        let mut go = Pages(Vec::new());
+        for _ in 0..EACH {
+            for (id, stay) in ids.into_iter().zip(&mut stay) {
+                go.0.extend(Pages::of_files(1, id)?.0.drain(..));
+                if stay.0.len() < 4 {
+                    stay.0.extend(Pages::of_files(1, id)?.0.drain(..));
+                }
+            }
+        }
+        if (go.0.iter()).any(|page| node_for_phys(page.start_address().raw()) != node) {
+            return Err(TestResult::Skip("the pages are on several nodes"));
+        }
+        let off = isolate_page(go.at(1)).ok_or(TestResult::Fail("no page to take"))?;
+        crate::frame::free_frame_batch(&core::mem::take(&mut go.0));
+        check(
+            put_back([&off], 0, 0, |_| false) == (0, 0),
+            "a page came back that was freed meanwhile",
+        )?;
+        let left = [0, 1].map(|at| {
+            let there = on_list(ids[at], node, Lru::InactiveFile);
+            let stays = (stay[at].0.iter()).map(PhysFrame::start_address);
+            there.into_iter().eq(stays) && lruvec(ids[at], node).size(Lru::InactiveFile) == 4
+        });
+        check(
+            left == [true; 2],
+            "the lists do not have just the pages that stay",
+        )
+    })())
+}
+kernel_test_in!(
+    "memory/lru",
+    smoke_lru_pages_freed_together_leave_their_lists
+);
+
 /// A page that is locked in memory is out of the way of reclaim, and is not active however
 /// often it is used. It is the newest of the others when it is not locked any more.
 fn smoke_lru_locked_page_is_out_of_the_way() -> TestResult {
