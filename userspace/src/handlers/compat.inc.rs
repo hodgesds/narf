@@ -20272,6 +20272,32 @@ struct ScmSendAncillary {
 /// are resolved in the sender's table and explicit `SCM_CREDENTIALS` are
 /// authenticated before any payload is published.
 fn parse_scm_send_ancillary(ctrl_ptr: u64, ctrl_len: usize) -> Result<ScmSendAncillary, i64> {
+    if ctrl_len == 0 {
+        return parse_send_ancillary(&[]);
+    }
+    if ctrl_ptr == 0 {
+        return Err(EFAULT);
+    }
+    if ctrl_len > MAX_USER_COPY {
+        return Err(EINVAL);
+    }
+    // `____sys_sendmsg` reports a failed `sock_kmalloc` as ENOBUFS.
+    let mut ctrl = MessageBuffer::<64>::try_new(ctrl_len).map_err(|_| ENOBUFS)?;
+    // SAFETY: ctrl sized to ctrl_len; copy_from_user range-validates + SMAP.
+    if unsafe { copy_from_user(&mut ctrl, ctrl_ptr) }.is_err() {
+        return Err(EFAULT);
+    }
+    parse_send_ancillary(&ctrl)
+}
+
+/// Those of the control messages `ctrl` that are about IP, or the errno of a bad one.
+pub(crate) fn ip_messages(ctrl: &[u8]) -> Result<crate::socket::SendIpCmsg, i64> {
+    parse_send_ancillary(ctrl).map(|said| said.ip)
+}
+
+/// What the control messages `ctrl` say.
+#[inline(never)]
+fn parse_send_ancillary(ctrl: &[u8]) -> Result<ScmSendAncillary, i64> {
     const SOL_SOCKET: i32 = 1;
     const SCM_RIGHTS: i32 = 1;
     const SCM_CREDENTIALS: i32 = 2;
@@ -20294,21 +20320,7 @@ fn parse_scm_send_ancillary(ctrl_ptr: u64, ctrl_len: usize) -> Result<ScmSendAnc
         priority: None,
         tls: None,
     };
-    if ctrl_len == 0 {
-        return Ok(out);
-    }
-    if ctrl_ptr == 0 {
-        return Err(EFAULT);
-    }
-    if ctrl_len > MAX_USER_COPY {
-        return Err(EINVAL);
-    }
-    // `____sys_sendmsg` reports a failed `sock_kmalloc` as ENOBUFS.
-    let mut ctrl = MessageBuffer::<64>::try_new(ctrl_len).map_err(|_| ENOBUFS)?;
-    // SAFETY: ctrl sized to ctrl_len; copy_from_user range-validates + SMAP.
-    if unsafe { copy_from_user(&mut ctrl, ctrl_ptr) }.is_err() {
-        return Err(EFAULT);
-    }
+    let ctrl_len = ctrl.len();
     let task = current_task_id();
     // Walk cmsg records (8-byte aligned).
     let mut off = 0usize;
@@ -20529,6 +20541,7 @@ fn install_ipv6_ancillary(
             ancillary.ifindex,
             ancillary.pkt_len,
         ));
+        records.extend(sock.recv_drops_cmsg(ancillary.dropcount));
         push_udp_gro_cmsg(&mut records, sock.udp_gro_enabled(), ancillary.gso_size);
         crate::socket::push_ip6_cmsgs(&mut records, &ancillary, asked);
         // What came over IPv4 has the records of IPv4 next (`ip_cmsg_recv_offset`).
@@ -20605,6 +20618,7 @@ fn install_ipv4_ancillary(
             rx.ifindex,
             rx.pkt_len,
         ));
+        records.extend(sock.recv_drops_cmsg(rx.dropcount));
         push_udp_gro_cmsg(&mut records, udp_gro, rx.gso_size);
         push_ip_cmsgs(&mut records, &rx, opts);
         // `ip_cmsg_recv_retopts`: MSG_CTRUNC for options that no answer can have.

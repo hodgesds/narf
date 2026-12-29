@@ -83,6 +83,8 @@ pub const RTM_GETTCLASS: u16 = 42;
 pub const RTM_GETTFILTER: u16 = 46;
 pub const RTM_GETACTION: u16 = 50;
 pub const RTM_GETADDRLABEL: u16 = 74;
+const RTM_NEWMDB: u16 = 84;
+const RTM_DELMDB: u16 = 85;
 pub const RTM_GETMDB: u16 = 86;
 pub const RTM_NEWNSID: u16 = 88;
 pub const RTM_DELNSID: u16 = 89;
@@ -123,8 +125,15 @@ pub const IFLA_TXQLEN: u16 = 13;
 pub const IFLA_OPERSTATE: u16 = 16;
 pub const IFLA_LINKMODE: u16 = 17;
 pub const IFLA_STATS64: u16 = 23;
+/// `struct rtnl_link_stats`: the same in 32 bits each.
+pub const IFLA_STATS: u16 = 7;
 pub const IFLA_GROUP: u16 = 27;
+const IFLA_PERM_ADDRESS: u16 = 54;
 pub const IFLA_AF_SPEC: u16 = 26;
+/// In `IFLA_EXT_MASK`: a link message is to be without statistics.
+const RTEXT_FILTER_SKIP_STATS: u32 = 1 << 3;
+/// A link message has the names of the device and nothing else.
+const RTEXT_FILTER_NAME_ONLY: u32 = 1 << 8;
 pub const IFLA_CARRIER: u16 = 33;
 /// `IFLA_XDP` and its nested `IFLA_XDP_*`.
 pub const IFLA_XDP: u16 = 43;
@@ -159,6 +168,8 @@ pub const IFA_F_TEMPORARY: u32 = 0x01;
 pub const IFA_F_DEPRECATED: u32 = 0x20;
 pub const IFA_F_TENTATIVE: u32 = 0x40;
 pub const IFA_F_PERMANENT: u32 = 0x80;
+/// Another address of the device is the primary one of its prefix.
+pub const IFA_F_SECONDARY: u32 = 0x01;
 /// `INFINITY_LIFE_TIME` (`include/net/addrconf.h`).
 const INFINITY_LIFE_TIME: u32 = 0xFFFF_FFFF;
 
@@ -249,6 +260,7 @@ pub const AF_INET6: u8 = 10;
 pub const RTPROT_KERNEL: u8 = 2;
 pub const RTN_UNICAST: u8 = 1;
 pub const RTN_LOCAL: u8 = 2;
+pub const RTN_ANYCAST: u8 = 4;
 pub const RTN_MULTICAST: u8 = 5;
 pub const RTN_BLACKHOLE: u8 = 6;
 pub const RTN_UNREACHABLE: u8 = 7;
@@ -260,6 +272,8 @@ pub const NUD_STALE: u16 = 0x04;
 pub const NUD_DELAY: u16 = 0x08;
 pub const NUD_PROBE: u16 = 0x10;
 pub const NUD_FAILED: u16 = 0x20;
+pub const NUD_NOARP: u16 = 0x40;
+pub const NUD_PERMANENT: u16 = 0x80;
 pub const NTF_ROUTER: u8 = 0x80;
 pub const FR_ACT_TO_TBL: u8 = 1;
 
@@ -410,6 +424,18 @@ fn link_stats64(stats: Option<&crate::iface::IfaceCounterSnapshot>) -> Vec<u8> {
     bytes
 }
 
+/// `copy_rtnl_link_stats`: the lower half of each number of [`link_stats64`] but the last,
+/// `rx_otherhost_dropped`, which `struct rtnl_link_stats` has not.
+fn link_stats(stats64: &[u8]) -> Vec<u8> {
+    const NUMBERS: usize = 24;
+    let numbers = stats64.chunks_exact(8).take(NUMBERS);
+    let halves = numbers.flat_map(|number| {
+        let number = number.first_chunk().map_or(0, |n| u64::from_ne_bytes(*n));
+        (number as u32).to_ne_bytes()
+    });
+    halves.collect()
+}
+
 /// The number of the master of the device `name` (`netdev_master_upper_dev_get`).
 fn master_ifindex(name: &str) -> Option<u32> {
     let dev = crate::iface::uid_of(name)?;
@@ -420,8 +446,8 @@ fn master_ifindex(name: &str) -> Option<u32> {
 /// Build one `RTM_NEWLINK` message. Payload is `struct ifinfomsg` +
 /// IFLA_IFNAME / IFLA_ADDRESS / IFLA_MTU attributes.
 /// `net_admin`: the reader is `capable(CAP_NET_ADMIN)`, see
-/// [`link_ops::fill_link`].
-fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool) -> Vec<u8> {
+/// [`link_ops::fill_link`]. `ext_mask` is `IFLA_EXT_MASK` of its request.
+fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool, ext_mask: u32) -> Vec<u8> {
     // struct ifinfomsg: family(u8) pad(u8) type(u16) index(i32) flags(u32) change(u32)
     let mut body = Vec::new();
     body.push(0u8); // ifi_family = AF_UNSPEC
@@ -443,6 +469,9 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool) -> Vec<u8
     let mut name_bytes = link.ifname.as_bytes().to_vec();
     name_bytes.push(0);
     push_rtattr(&mut body, IFLA_IFNAME, &name_bytes);
+    if ext_mask & RTEXT_FILTER_NAME_ONLY != 0 {
+        return frame_message(RTM_NEWLINK, NLM_F_MULTI, seq, pid, &body);
+    }
     if !link.mac.is_empty() {
         push_rtattr(&mut body, IFLA_ADDRESS, &link.mac);
         push_rtattr(&mut body, IFLA_BROADCAST, &[0xFF; 6]);
@@ -461,7 +490,12 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool) -> Vec<u8
     push_rtattr(&mut body, IFLA_LINKMODE, &[link.link_mode]);
     push_rtattr(&mut body, IFLA_GROUP, &link.netdev_group.to_ne_bytes());
     push_rtattr(&mut body, IFLA_CARRIER, &[u8::from(link.carrier)]);
-    push_rtattr(&mut body, IFLA_STATS64, &link_stats64(link.stats.as_ref()));
+    body.extend_from_slice(&link_limits::fill(link));
+    if ext_mask & RTEXT_FILTER_SKIP_STATS == 0 {
+        let stats = link_stats64(link.stats.as_ref());
+        push_rtattr(&mut body, IFLA_STATS64, &stats);
+        push_rtattr(&mut body, IFLA_STATS, &link_stats(&stats));
+    }
     // `put_master_ifindex`: the master upper device (`netdev_master_upper_dev_get`).
     if let Some(master) = master_ifindex(&link.name) {
         push_rtattr(&mut body, IFLA_MASTER, &master.to_ne_bytes());
@@ -470,8 +504,13 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool) -> Vec<u8
     // kind: IFLA_LINK_NETNSID, IFLA_LINK and IFLA_LINKINFO.
     let info = link_ops::fill_link(&link.name, link.ifindex, link.nets, net_admin);
     body.extend_from_slice(&info);
+    // `dev->perm_addr`, for a device whose driver tells it.
+    let permanent = crate::nic::with_control(&link.name, |nic| nic.permanent_mac()).ok();
+    if let Some(mac) = permanent.filter(|mac| *mac != [0; 6]) {
+        push_rtattr(&mut body, IFLA_PERM_ADDRESS, &mac);
+    }
     push_rtattr(&mut body, IFLA_XDP, &rtnl_xdp_fill(&link.name));
-    let af_spec = inet6_link::fill_link_af(link);
+    let af_spec = af_spec::fill(link, ext_mask);
     if !af_spec.is_empty() {
         push_rtattr(&mut body, IFLA_AF_SPEC, &af_spec);
     }
@@ -601,7 +640,20 @@ struct AddrInfo {
     prefix_len: u8,
     /// IPv4 address in [a, b, c, d] order.
     addr: [u8; 4],
+    /// `ifa_address`: the other end of the link, or the address.
+    peer: [u8; 4],
+    /// `IFA_F_SECONDARY`.
+    secondary: bool,
+    /// The other flags that it was given ([`crate::ifaddr::kept_flags`]).
+    given: u32,
     label: alloc::string::String,
+}
+
+impl AddrInfo {
+    fn flags(&self) -> u32 {
+        let secondary = if self.secondary { IFA_F_SECONDARY } else { 0 };
+        self.given | IFA_F_PERMANENT | secondary
+    }
 }
 
 /// Build one `RTM_NEWADDR` message. Payload is `struct ifaddrmsg` +
@@ -612,18 +664,14 @@ fn build_newaddr(a: &AddrInfo, seq: u32, pid: u32) -> Vec<u8> {
     body.push(AF_INET); // ifa_family
     body.push(a.prefix_len); // ifa_prefixlen
                              // ifa_flags: the low byte of the IFA_FLAGS word below (static → PERMANENT).
-    body.push(IFA_F_PERMANENT as u8);
+    body.push(a.flags() as u8);
     // ifa_scope: 0 = RT_SCOPE_UNIVERSE for a routable addr, 254 =
     // RT_SCOPE_HOST for loopback (127.0.0.0/8).
     let scope = if a.addr[0] == 127 { 254u8 } else { 0u8 };
     body.push(scope);
     body.extend_from_slice(&a.ifindex.to_ne_bytes()); // ifa_index
 
-    push_rtattr(
-        &mut body,
-        IFA_ADDRESS,
-        &peer_of(&a.label, a.addr, a.prefix_len),
-    );
+    push_rtattr(&mut body, IFA_ADDRESS, &a.peer);
     push_rtattr(&mut body, IFA_LOCAL, &a.addr);
     let mut label_bytes = a.label.as_bytes().to_vec();
     label_bytes.push(0);
@@ -634,7 +682,7 @@ fn build_newaddr(a: &AddrInfo, seq: u32, pid: u32) -> Vec<u8> {
     // preferred/valid lifetimes (`set_ifa_lifetime`). systemd-resolved's
     // `link_address_update_rtnl` fails the whole manager with ENODATA when
     // IFA_FLAGS is missing.
-    push_rtattr(&mut body, IFA_FLAGS, &IFA_F_PERMANENT.to_ne_bytes());
+    push_rtattr(&mut body, IFA_FLAGS, &a.flags().to_ne_bytes());
     push_rtattr(
         &mut body,
         IFA_CACHEINFO,
@@ -690,7 +738,12 @@ fn build_ifaddr6(ifa: &crate::ipv6::addrs::Ifa, ifindex: u32, seq: u32, pid: u32
         crate::ipv6::addrs::ipv6_addr_scope(&addr.addr),
     ));
     body.extend_from_slice(&ifindex.to_ne_bytes());
-    push_rtattr(&mut body, IFA_ADDRESS, &addr.addr);
+    if let Some(peer) = &ifa.peer {
+        push_rtattr(&mut body, IFA_LOCAL, &addr.addr);
+        push_rtattr(&mut body, IFA_ADDRESS, peer);
+    } else {
+        push_rtattr(&mut body, IFA_ADDRESS, &addr.addr);
+    }
     if ifa.rt_priority != 0 {
         push_rtattr(&mut body, IFA_RT_PRIORITY, &ifa.rt_priority.to_ne_bytes());
     }
@@ -874,6 +927,7 @@ struct NeighInfo<'a> {
     ifindex: u32,
     state: u16,
     flags: u8,
+    usage: neigh_event::Usage,
 }
 
 fn build_newneigh(neigh: &NeighInfo<'_>, seq: u32, pid: u32) -> Vec<u8> {
@@ -889,7 +943,26 @@ fn build_newneigh(neigh: &NeighInfo<'_>, seq: u32, pid: u32) -> Vec<u8> {
     if let Some(mac) = neigh.mac {
         push_rtattr(&mut body, NDA_LLADDR, &mac);
     }
+    neigh.usage.push(&mut body);
     frame_message(RTM_NEWNEIGH, NLM_F_MULTI, seq, pid, &body)
+}
+
+/// `neigh_app_ns`: the programs that enter neighbours are asked for the address of the
+/// neighbour `ip`, an address of either family, on `iface`.
+pub(crate) fn ask_programs(net_ns_id: u64, iface: &str, ip: &[u8]) {
+    let Some(ifindex) = ifindex_for_name_in(net_ns_id, iface) else {
+        return;
+    };
+    // `struct ndmsg`.
+    let family = if ip.len() == 4 { AF_INET } else { AF_INET6 };
+    let mut body = alloc::vec![family, 0, 0, 0];
+    body.extend_from_slice(&ifindex.to_ne_bytes());
+    body.extend_from_slice(&NUD_INCOMPLETE.to_ne_bytes());
+    body.extend_from_slice(&[0, 0]);
+    push_rtattr(&mut body, NDA_DST, ip);
+    let message = frame_message(RTM_GETNEIGH, NLM_F_REQUEST, 0, 0, &body);
+    // `RTNLGRP_NEIGH`.
+    multicast(net_ns_id, 1 << (3 - 1), &message);
 }
 
 fn build_qdisc_msg(
@@ -1237,17 +1310,31 @@ fn own_loopback(net_ns_id: u64) -> Option<crate::iface::NamespaceLoopback> {
 /// The IPv4 addresses of [`loopback_link`]: 127.0.0.1/8 at first in the initial
 /// namespace, none in another one.
 fn loopback_addrs(net_ns_id: u64) -> Vec<AddrInfo> {
-    let (ifname, addrs) = match own_loopback(net_ns_id) {
-        Some(lo) => (lo.ifname, lo.ipv4),
-        None => (crate::iface::ifname_of("lo"), ipv4_addrs_of("lo")),
+    let ifname = match own_loopback(net_ns_id) {
+        Some(lo) => lo.ifname,
+        None => crate::iface::ifname_of("lo"),
     };
-    let address = |(addr, prefix_len)| AddrInfo {
-        ifindex: crate::iface::LOOPBACK_IFINDEX,
-        prefix_len,
-        addr,
-        label: alloc::string::String::from(&*ifname),
+    let mut addrs = addr4::held(net_ns_id, "lo", crate::iface::LOOPBACK_IFINDEX, &ifname);
+    // The first address of the initial one is there before the table of addresses.
+    let of_the_device = match net_ns_id {
+        0 => ipv4_addrs_of("lo").first().copied(),
+        _ => None,
     };
-    addrs.into_iter().map(address).collect()
+    if let Some((addr, prefix_len)) = of_the_device {
+        if !addrs.iter().any(|held| held.addr == addr) {
+            let first = AddrInfo {
+                ifindex: crate::iface::LOOPBACK_IFINDEX,
+                prefix_len,
+                addr,
+                peer: addr,
+                secondary: false,
+                given: 0,
+                label: alloc::string::String::from(&*ifname),
+            };
+            addrs.insert(0, first);
+        }
+    }
+    addrs
 }
 
 /// A registered device of `net_ns_id`, under the ifindex it registered with:
@@ -1289,25 +1376,21 @@ fn link_of(net_ns_id: u64, nic: &crate::iface::NetIfaceSnapshot) -> LinkInfo {
 
 /// The IPv4 addresses of a registered device.
 fn addrs_of(nic: &crate::iface::NetIfaceSnapshot) -> Vec<AddrInfo> {
-    let mut addrs = Vec::new();
-    let mut push = |addr: [u8; 4], prefix_len: u8| {
-        addrs.push(AddrInfo {
-            ifindex: nic.ifindex,
-            prefix_len,
-            addr,
-            label: alloc::string::String::from(&*nic.ifname),
-        });
-    };
-    let configured = crate::iface::get_addrs(&nic.name);
-    for (address, prefix_len) in &configured {
-        if address.0 != [0; 4] {
-            push(address.0, *prefix_len);
-        }
-    }
+    // Not of a namespace's own `lo`, which is no registered device.
+    let mut addrs = addr4::held(0, &nic.name, nic.ifindex, &nic.ifname);
+    addrs.retain(|held| held.addr != [0; 4]);
     // Preserve the boot-time primary address for legacy drivers that have
     // not yet mirrored it into the multi-address registry.
-    if nic.ipv4 != [0; 4] && !configured.iter().any(|(address, _)| address.0 == nic.ipv4) {
-        push(nic.ipv4, 24);
+    if nic.ipv4 != [0; 4] && !addrs.iter().any(|held| held.addr == nic.ipv4) {
+        addrs.push(AddrInfo {
+            ifindex: nic.ifindex,
+            prefix_len: 24,
+            addr: nic.ipv4,
+            peer: nic.ipv4,
+            secondary: false,
+            given: 0,
+            label: alloc::string::String::from(&*nic.ifname),
+        });
     }
     addrs
 }
@@ -1360,6 +1443,19 @@ fn append_attr(message: &mut Vec<u8>, kind: u16, payload: &[u8]) {
     message[0..4].copy_from_slice(&len.to_ne_bytes());
 }
 
+/// Add an attribute to a finished message before the others: behind the header of its
+/// family, which has `head` bytes.
+fn prepend_attr(message: &mut Vec<u8>, head: usize, kind: u16, payload: &[u8]) {
+    let mut attr = Vec::new();
+    push_rtattr(&mut attr, kind, payload);
+    let at = (NLMSG_HDRLEN + nlmsg_align(head)).min(message.len());
+    let behind = message.split_off(at);
+    message.extend(attr);
+    message.extend(behind);
+    let len = message.len() as u32;
+    message[0..4].copy_from_slice(&len.to_ne_bytes());
+}
+
 /// Build the reply message stream for a dump request `req`. Returns one
 /// `Vec<u8>` per netlink message (the socket layer delivers each as a
 /// separate datagram, matching how the kernel dumps stream over
@@ -1379,7 +1475,7 @@ pub fn build_dump_in(net_ns_id: u64, req: &[u8]) -> Vec<Vec<u8>> {
 /// `NETLINK_GET_STRICT_CHK`, `ext_ack` its `NETLINK_EXT_ACK`; `nets` resolves the
 /// namespace that the request asks about; `net_admin` is the reader's
 /// `CAP_NET_ADMIN`.
-fn build_get_in(
+pub(crate) fn build_get_in(
     net_ns_id: u64,
     req: &[u8],
     strict: bool,
@@ -1406,6 +1502,10 @@ fn build_get_in(
     // nlmsg_pid=0; the requester's port ID is not echoed in reply headers.
     let pid = 0;
     let mut out = Vec::new();
+    if let Some(answer) = get_one(net_ns_id, req, strict, nets, &mut None) {
+        out.push(answer.unwrap_or_else(|errno| build_error(errno, seq, pid, req)));
+        return out;
+    }
     match hdr.msg_type {
         RTM_GETLINK => {
             // `rtnl_getlink`: IFLA_TARGET_NETNSID names the namespace of the
@@ -1441,14 +1541,13 @@ fn build_get_in(
                 }
             });
             if let Some(link) = selected {
-                let mut message = build_newlink(link, seq, pid, net_admin);
+                let ext_mask = tb[dump::IFLA_EXT_MASK].map_or(0, |attr| dump::attr_u32(req, attr));
+                let mut message = build_newlink(link, seq, pid, net_admin, ext_mask);
                 clear_multipart(&mut message);
-                if let Some((_, id)) = &target {
-                    append_attr(
-                        &mut message,
-                        link_ops::IFLA_TARGET_NETNSID,
-                        &id.to_ne_bytes(),
-                    );
+                let brief = ext_mask & RTEXT_FILTER_NAME_ONLY != 0;
+                if let Some((_, id)) = target.as_ref().filter(|_| !brief) {
+                    let kind = link_ops::IFLA_TARGET_NETNSID;
+                    prepend_attr(&mut message, 16, kind, &id.to_ne_bytes());
                 }
                 out.push(message);
             } else {
@@ -1556,16 +1655,12 @@ fn build_get_in(
             let reply = stats::get(net_ns_id, req, seq, strict);
             out.push(reply.unwrap_or_else(|errno| build_error(errno, seq, pid, req)));
         }
-        netconf::RTM_GETNETCONF => {
-            // LINUX-GAP: `inet_netconf_get_devconf` is not there.
-            let reply = match req.get(NLMSG_HDRLEN).copied() {
-                Some(AF_INET6) => netconf::get(net_ns_id, req, strict, seq),
-                _ => Err(EOPNOTSUPP),
-            };
-            out.push(reply.unwrap_or_else(|errno| build_error(errno, seq, pid, req)));
+        // These are for dumps alone.
+        addr_groups::RTM_GETMULTICAST | addr_groups::RTM_GETANYCAST | neightbl::RTM_GETNEIGHTBL => {
+            out.push(build_error(EOPNOTSUPP, seq, pid, req));
         }
-        // LINUX-GAP: the other RTM_GET* doits (inet6_rtm_getaddr, neigh_get,
-        // tc_get_qdisc, rtm_get_nexthop, ...) are not implemented; a request
+        // LINUX-GAP: other RTM_GET* doits (neigh_get, tc_get_qdisc,
+        // rtm_get_nexthop, ...) are not implemented; a request
         // without NLM_F_DUMP is answered with the (non-strict) dump.
         msg_type if dump::is_dump_type(msg_type) => {
             return dump::run(net_ns_id, req, false, ext_ack, nets, net_admin);
@@ -1575,6 +1670,31 @@ fn build_get_in(
         }
     }
     out
+}
+
+/// The answer of a doit to `req`, a `RTM_GET*` without `NLM_F_DUMP`, whose errors have a
+/// text, which is left in `msg`. `None` for the other requests.
+fn get_one(
+    net_ns_id: u64,
+    req: &[u8],
+    strict: bool,
+    nets: Option<&dyn link_ops::LinkNets>,
+    msg: &mut Option<&'static str>,
+) -> Option<Result<Vec<u8>, i32>> {
+    let hdr = parse_hdr(req)?;
+    let family = *req.get(NLMSG_HDRLEN)?;
+    Some(match (hdr.msg_type, family) {
+        (RTM_GETADDRLABEL, AF_INET6) => addrlabel::get(net_ns_id, req, strict, hdr.seq, msg),
+        (RTM_GETADDRLABEL, _) => Err(EOPNOTSUPP),
+        (RTM_GETADDR, AF_INET6) => addr6::get(net_ns_id, req, strict, nets, hdr.seq, msg),
+        (RTM_GETADDR, _) => Err(EOPNOTSUPP),
+        (netconf::RTM_GETNETCONF, AF_INET) => netconf4::get(net_ns_id, req, strict, hdr.seq, msg),
+        (netconf::RTM_GETNETCONF, AF_INET6) => netconf::get(net_ns_id, req, strict, hdr.seq, msg),
+        (netconf::RTM_GETNETCONF, _) => Err(EOPNOTSUPP),
+        (RTM_GETMDB, dump::AF_BRIDGE) => mdb::get(net_ns_id, req, hdr.seq, msg),
+        (RTM_GETMDB, _) => Err(EOPNOTSUPP),
+        _ => return None,
+    })
 }
 
 /// The route `ip_route_output_key_hash_rcu` produces for an RTM_GETROUTE
@@ -2670,63 +2790,6 @@ fn change_own_loopback_link(
     Ok(())
 }
 
-/// `inet6_rtm_newaddr` / `inet6_rtm_deladdr` on a namespace's own `lo`.
-/// While it is up it holds `::1/128` (`addrconf_notify` → `init_loopback`)
-/// besides any address configured on it. An error carries its
-/// extended-ACK text.
-fn change_own_loopback_ipv6(
-    msg_type: u16,
-    flags: u16,
-    net_ns_id: u64,
-    addr: [u8; 16],
-    prefix_len: u8,
-) -> Result<(), (i32, Option<&'static str>)> {
-    let up = crate::ipv6::addrs::has_loopback(net_ns_id);
-    let builtin = builtin_loopback_ipv6();
-    let mut configured: Vec<([u8; 16], u8)> = crate::ipv6::addrs::list_iface_in(net_ns_id, "lo")
-        .iter()
-        .map(|existing| (existing.addr, existing.prefix_len))
-        .collect();
-    if up {
-        configured.push((builtin.addr, builtin.prefix_len));
-    }
-    if msg_type == RTM_NEWADDR {
-        // `ipv6_get_ifaddr` matches the address alone.
-        if configured.iter().any(|(existing, _)| *existing == addr) {
-            return validate_new_addr_flags(true, flags)
-                .map_err(|errno| (errno, Some("ipv6: address already assigned")));
-        }
-        if prefix_len > 128 {
-            return Err((EINVAL, Some("ipv6: Invalid prefix length")));
-        }
-        crate::ipv6::conf::may_have_addresses(net_ns_id, "lo").map_err(|errno| (errno, None))?;
-        return crate::ipv6::addrs::add_for_task_in(
-            net_ns_id,
-            crate::ipv6::addrs::Ipv6IfAddr {
-                iface: alloc::string::String::from("lo"),
-                addr,
-                prefix_len,
-                state: crate::ipv6::addrs::AddrState::Preferred,
-                scope: crate::ipv6::addrs::scope_of(&addr),
-                preferred_deadline_ns: u64::MAX,
-                valid_deadline_ns: u64::MAX,
-                temporary: false,
-            },
-        )
-        .map_err(|errno| (errno, None));
-    }
-    // `inet6_addr_del` matches prefix length and address. The built-in
-    // `::1` belongs to the device's up state and is not deleted here.
-    if !crate::ipv6::addrs::list_iface_in(net_ns_id, "lo")
-        .iter()
-        .any(|existing| existing.addr == addr && existing.prefix_len == prefix_len)
-    {
-        return Err((EADDRNOTAVAIL, Some("ipv6: address not found")));
-    }
-    crate::ipv6::addrs::remove_in(net_ns_id, "lo", &addr);
-    Ok(())
-}
-
 /// `inet_rtm_newaddr` (net/ipv4/devinet.c) and `inet6_rtm_newaddr`
 /// (net/ipv6/addrconf.c): an existing address is `-EEXIST` under
 /// `NLM_F_EXCL` or without `NLM_F_REPLACE`. A new address is inserted even
@@ -2842,6 +2905,9 @@ fn rtnl_newlink_create(
     if !authority.net_admin {
         return Err(EPERM);
     }
+    // `rtnl_create_link`.
+    let af_spec = find_attr(request, 16, IFLA_AF_SPEC).unwrap_or(&[]);
+    af_spec::validate(req.dev_net(), None, af_spec)?;
     let _ = link_ops::take_extack();
     let name = (ops.newlink)(req, data).inspect_err(|_| {
         *msg = link_ops::take_extack();
@@ -3025,7 +3091,7 @@ fn change_net_namespace(
     }
     crate::iface::forget_configuration(name);
     // `inetdev_init` in the new namespace.
-    narf_lib::sysctl::ipv4::init_device_conf(name);
+    narf_lib::sysctl::ipv4::init_device_conf(net_ns_id, name);
     crate::iface::set_iface_ipv4_fields(name, [0; 4], [0; 4]);
     crate::iface::dev_change_net_namespace_as(name, net_ns_id, pat, new_ifindex)
 }
@@ -3353,16 +3419,11 @@ fn apply_mutation(
             // implies that a name change has been requested."
             let rename = ifname.filter(|_| req.ifindex > 0);
             // `validate_linkmsg`.
-            let af_spec = find_attr(request, 16, IFLA_AF_SPEC);
-            let inet6 = af_spec.and_then(inet6_link::of_link);
-            let inet6 = inet6
-                .map(|raw| inet6_link::validate(authority.net_ns_id, &iface_name, raw))
-                .transpose()?;
+            let af_spec = find_attr(request, 16, IFLA_AF_SPEC).unwrap_or(&[]);
+            af_spec::validate(authority.net_ns_id, Some(&iface_name), af_spec)?;
             if let Some(net_ns_id) = authority.own_loopback(&iface_name)? {
                 change_own_loopback_link(request, net_ns_id, authority, rename)?;
-                if let Some(inet6) = inet6 {
-                    inet6_link::set_link_af(net_ns_id, "lo", inet6, msg)?;
-                }
+                af_spec::set(net_ns_id, "lo", af_spec, msg)?;
                 events.extend(link_message(net_ns_id, "lo", RTM_NEWLINK));
                 return Ok(());
             }
@@ -3442,9 +3503,7 @@ fn apply_mutation(
                 crate::iface::change_tx_queue_len(admin.iface_name(), u32::from_ne_bytes(len))?;
             }
             set_group(request, admin.iface_name())?;
-            if let Some(inet6) = inet6 {
-                inet6_link::set_link_af(device_ns, admin.iface_name(), inet6, msg)?;
-            }
+            af_spec::set(device_ns, admin.iface_name(), af_spec, msg)?;
             if let Some(xdp) = find_attr(request, 16, IFLA_XDP) {
                 setlink_xdp(admin.iface_name(), xdp)?;
             }
@@ -3505,27 +3564,6 @@ fn apply_mutation(
                         *msg = Some("ipv4: Device not found");
                         return Err(ENODEV);
                     };
-                    if let Some(net_ns_id) = authority.own_loopback(&iface_name)? {
-                        let exists = crate::iface::namespace_loopback(net_ns_id)
-                            .is_some_and(|lo| lo.ipv4.contains(&(addr, prefix_len)));
-                        if let Err(errno) = validate_new_addr_flags(exists, hdr.flags) {
-                            *msg = Some("ipv4: Address already assigned");
-                            return Err(errno);
-                        }
-                        return crate::iface::change_namespace_loopback(
-                            net_ns_id,
-                            crate::iface::LoopbackChange::AddIpv4(addr, prefix_len),
-                        )
-                        .map(|_| ());
-                    }
-                    let admin = authority.for_iface(&iface_name)?;
-                    let exists = ipv4_addrs_of(admin.iface_name())
-                        .iter()
-                        .any(|(existing, prefix)| *existing == addr && *prefix == prefix_len);
-                    if let Err(errno) = validate_new_addr_flags(exists, hdr.flags) {
-                        *msg = Some("ipv4: Address already assigned");
-                        return Err(errno);
-                    }
                     // `inet_rtm_to_ifa`: `ifa_flags` from the header, replaced
                     // by the full 32-bit IFA_FLAGS attribute when present.
                     let ifa_flags = find_attr(request, 8, IFA_FLAGS)
@@ -3539,9 +3577,41 @@ fn apply_mutation(
                             .ok_or(EINVAL)?,
                         None => addr,
                     };
-                    return admin
-                        .add_ipv4_flags(addr, peer, prefix_len, ifa_flags)
-                        .map_err(admin_errno);
+                    if let Some(net_ns_id) = authority.own_loopback(&iface_name)? {
+                        let exists = crate::iface::namespace_loopback(net_ns_id)
+                            .is_some_and(|lo| lo.ipv4.contains(&(addr, prefix_len)));
+                        if let Err(errno) = validate_new_addr_flags(exists, hdr.flags) {
+                            *msg = Some("ipv4: Address already assigned");
+                            return Err(errno);
+                        }
+                        let new =
+                            crate::iface::LoopbackChange::AddIpv4(addr, prefix_len, ifa_flags);
+                        let add =
+                            || crate::iface::change_namespace_loopback(net_ns_id, new).map(|_| ());
+                        if exists {
+                            return add();
+                        }
+                        let group = (&peer, ifa_flags);
+                        return crate::igmp::add_address(net_ns_id, "lo", group, msg, add);
+                    }
+                    let admin = authority.for_iface(&iface_name)?;
+                    let exists = ipv4_addrs_of(admin.iface_name())
+                        .iter()
+                        .any(|(existing, prefix)| *existing == addr && *prefix == prefix_len);
+                    if let Err(errno) = validate_new_addr_flags(exists, hdr.flags) {
+                        *msg = Some("ipv4: Address already assigned");
+                        return Err(errno);
+                    }
+                    let add = || {
+                        admin
+                            .add_ipv4_flags(addr, peer, prefix_len, ifa_flags)
+                            .map_err(admin_errno)
+                    };
+                    if exists {
+                        return add();
+                    }
+                    let (net_ns_id, group) = (authority.net_ns_id, (&peer, ifa_flags));
+                    return crate::igmp::add_address(net_ns_id, &iface_name, group, msg, add);
                 }
                 // `inet_rtm_deladdr`: find the device, then delete the first
                 // address every supplied selector matches.
@@ -3595,134 +3665,31 @@ fn apply_mutation(
                     *msg = Some("ipv4: Address not found");
                     return Err(EADDRNOTAVAIL);
                 };
-                return match (own_loopback, admin) {
-                    (Some(net_ns_id), _) => crate::iface::change_namespace_loopback(
-                        net_ns_id,
-                        crate::iface::LoopbackChange::DelIpv4(addr, prefix),
-                    )
-                    .map(|_| ()),
-                    (None, Some(admin)) => admin.del_ipv4(addr, prefix).map_err(admin_errno),
-                    (None, None) => Err(ENODEV),
-                };
-            }
-            // IPv6 (`inet6_rtm_newaddr` / `inet6_rtm_deladdr`): `extract_addr`
-            // prefers IFA_LOCAL; with neither attribute the request is a bare
-            // -EINVAL before any device lookup.
-            let addr: [u8; 16] = local
-                .or(address)
-                .ok_or(EINVAL)?
-                .get(..16)
-                .ok_or(EINVAL)?
-                .try_into()
-                .map_err(|_| EINVAL)?;
-            if hdr.msg_type == RTM_DELADDR && prefix_len > 128 {
-                // `inet6_addr_del`.
-                *msg = Some("ipv6: Invalid prefix length");
-                return Err(EINVAL);
-            }
-            let Some(iface_name) = iface_name_for_index_in(authority.net_ns_id, ifindex) else {
-                *msg = Some("ipv6: Unable to find the interface");
-                return Err(ENODEV);
-            };
-            if let Some(net_ns_id) = authority.own_loopback(&iface_name)? {
-                let result =
-                    change_own_loopback_ipv6(hdr.msg_type, hdr.flags, net_ns_id, addr, prefix_len);
-                return result.map_err(|(errno, text)| {
-                    *msg = text;
-                    errno
-                });
-            }
-            let admin = authority.for_iface(&iface_name)?;
-            let configured = |iface: &str| {
-                let mut addrs: Vec<([u8; 16], u8)> = crate::ipv6::addrs::list_iface(iface)
-                    .iter()
-                    .map(|existing| (existing.addr, existing.prefix_len))
-                    .collect();
-                if iface == "lo" && crate::ipv6::addrs::has_loopback(0) {
-                    let builtin = builtin_loopback_ipv6();
-                    addrs.push((builtin.addr, builtin.prefix_len));
-                }
-                addrs
-            };
-            if hdr.msg_type == RTM_NEWADDR {
-                use crate::ipv6::addrs::{
-                    allows_optimistic, IFA_F_MANAGETEMPADDR, IFA_F_NODAD, IFA_F_OPTIMISTIC,
-                };
-                // `inet6_rtm_newaddr`: IFA_FLAGS instead of `ifa_flags` when
-                // present.
-                let word = |raw: &[u8], at: usize| {
-                    let bytes: Option<[u8; 4]> =
-                        raw.get(at..at + 4).and_then(|v| v.try_into().ok());
-                    bytes.map(u32::from_ne_bytes)
-                };
-                let flags = find_attr(request, 8, IFA_FLAGS)
-                    .and_then(|raw| word(raw, 0))
-                    .unwrap_or(u32::from(request[NLMSG_HDRLEN + 2]));
-                if flags & IFA_F_NODAD != 0
-                    && flags & IFA_F_OPTIMISTIC != 0
-                    && allows_optimistic(authority.net_ns_id, admin.iface_name())
-                {
-                    *msg = Some("IFA_F_NODAD and IFA_F_OPTIMISTIC are mutually exclusive");
-                    return Err(EINVAL);
-                }
-                // `ipv6_get_ifaddr` matches the address alone.
-                let exists = configured(admin.iface_name())
-                    .iter()
-                    .any(|(existing, _)| *existing == addr);
-                if exists {
-                    if let Err(errno) = validate_new_addr_flags(true, hdr.flags) {
-                        *msg = Some("ipv6: address already assigned");
-                        return Err(errno);
+                let before = addr4::held(authority.net_ns_id, &iface_name, ifindex, &ifname);
+                let group = peer_of(&iface_name, addr, prefix);
+                match (own_loopback, admin) {
+                    (Some(net_ns_id), _) => {
+                        crate::iface::change_namespace_loopback(
+                            net_ns_id,
+                            crate::iface::LoopbackChange::DelIpv4(addr, prefix),
+                        )?;
                     }
-                } else if prefix_len > 128 {
-                    // `inet6_addr_add`.
-                    *msg = Some("ipv6: Invalid prefix length");
-                    return Err(EINVAL);
-                } else if flags & IFA_F_MANAGETEMPADDR != 0 && prefix_len != 64 {
-                    *msg = Some(
-                        "ipv6: address with \"mngtmpaddr\" flag must have a prefix length of 64",
-                    );
-                    return Err(EINVAL);
-                }
-                let lifetimes = find_attr(request, 8, IFA_CACHEINFO);
-                let lifetime = |at: usize| {
-                    lifetimes
-                        .and_then(|raw| word(raw, at))
-                        .unwrap_or(INFINITY_LIFE_TIME)
-                };
-                let config = crate::ipv6::addrs::Ifa6Config {
-                    flags,
-                    // `struct ifa_cacheinfo`.
-                    preferred_lft: lifetime(0),
-                    valid_lft: lifetime(4),
-                    rt_priority: find_attr(request, 8, IFA_RT_PRIORITY)
-                        .and_then(|raw| word(raw, 0))
-                        .unwrap_or(0),
-                    proto: find_attr(request, 8, IFA_PROTO)
-                        .and_then(|raw| raw.first().copied())
-                        .unwrap_or(0),
-                };
-                if config.valid_lft == 0 || config.preferred_lft > config.valid_lft {
-                    *msg = Some("ipv6: address lifetime invalid");
-                    return Err(EINVAL);
-                }
-                return admin.add_ipv6(addr, prefix_len, config).map_err(|error| {
-                    let errno = admin_errno(error);
-                    if errno == EACCES {
-                        *msg = Some("ipv6: IPv6 is disabled on this device");
+                    (None, Some(admin)) => {
+                        admin.del_ipv4(addr, prefix).map_err(admin_errno)?;
                     }
-                    errno
-                });
+                    (None, None) => return Err(ENODEV),
+                }
+                if crate::ip_local::is_multicast(group) {
+                    crate::igmp::end_address(authority.net_ns_id, &iface_name, &group);
+                }
+                let left = addr4::held(authority.net_ns_id, &iface_name, ifindex, &ifname);
+                events.extend(addr4::told(&before, &left, (addr, prefix)));
+                return Ok(());
             }
-            // `inet6_addr_del` matches prefix length and address.
-            if !configured(admin.iface_name())
-                .iter()
-                .any(|(existing, prefix)| *existing == addr && *prefix == prefix_len)
-            {
-                *msg = Some("ipv6: address not found");
-                return Err(EADDRNOTAVAIL);
+            match hdr.msg_type {
+                RTM_NEWADDR => addr6::newaddr(request, hdr.flags, authority, msg),
+                _ => addr6::deladdr(request, authority, msg),
             }
-            admin.del_ipv6(addr, prefix_len).map_err(admin_errno)
         }
         RTM_NEWROUTE | RTM_DELROUTE => {
             if request.len() < NLMSG_HDRLEN + 12 {
@@ -4075,6 +4042,13 @@ fn apply_mutation(
             }
             dump::fdb_apply(authority.net_ns_id, request, hdr.msg_type == RTM_NEWNEIGH)
         }
+        RTM_NEWNEIGH | RTM_DELNEIGH if proxy_neigh::is_named(request) => {
+            if !authority.net_admin {
+                return Err(EPERM);
+            }
+            let enters = hdr.msg_type == RTM_NEWNEIGH;
+            proxy_neigh::apply(authority.net_ns_id, request, enters, msg)
+        }
         RTM_NEWNEIGH | RTM_DELNEIGH => {
             if request.len() < NLMSG_HDRLEN + 12 {
                 return Err(EINVAL);
@@ -4121,13 +4095,23 @@ fn apply_mutation(
                     .del_ipv4_neighbor(dst.try_into().map_err(|_| EINVAL)?)
                     .map_err(admin_errno),
                 (RTM_NEWNEIGH, AF_INET) if dst.len() == 4 => admin
-                    .set_ipv4_neighbor(dst.try_into().map_err(|_| EINVAL)?, mac.ok_or(EINVAL)?)
+                    .set_ipv4_neighbor(
+                        dst.try_into().map_err(|_| EINVAL)?,
+                        mac.ok_or(EINVAL)?,
+                        state & (NUD_PERMANENT | NUD_NOARP) != 0,
+                    )
                     .map_err(admin_errno),
                 (RTM_DELNEIGH, AF_INET6) if dst.len() == 16 => admin
                     .del_ipv6_neighbor(dst.try_into().map_err(|_| EINVAL)?)
                     .map_err(admin_errno),
                 (RTM_NEWNEIGH, AF_INET6) if dst.len() == 16 => {
-                    let state = if state & NUD_REACHABLE != 0 {
+                    let lasts = state & (NUD_PERMANENT | NUD_NOARP) != 0;
+                    if lasts && mac.is_none() {
+                        // `__neigh_update`.
+                        *msg = Some("No link layer address given");
+                        return Err(EINVAL);
+                    }
+                    let state = if lasts || state & NUD_REACHABLE != 0 {
                         crate::ipv6::ndp::NeighState::Reachable
                     } else if state & NUD_STALE != 0 {
                         crate::ipv6::ndp::NeighState::Stale
@@ -4146,6 +4130,7 @@ fn apply_mutation(
                             mac,
                             state,
                             flags & NTF_ROUTER != 0,
+                            lasts,
                         )
                         .map_err(admin_errno)
                 }
@@ -4153,18 +4138,26 @@ fn apply_mutation(
             }
         }
         RTM_NEWRULE | RTM_DELRULE => rule::apply(request, &hdr, authority, msg, events),
-        // RTM_NEWADDRLABEL / RTM_DELADDRLABEL, RTM_NEWMDB / RTM_DELMDB.
-        72 | 73 => {
+        addrlabel::RTM_NEWADDRLABEL | addrlabel::RTM_DELADDRLABEL => {
             if !authority.net_admin {
                 return Err(EPERM);
             }
-            dump::addrlabel_apply(authority.net_ns_id, request, hdr.msg_type == 72)
+            let add = hdr.msg_type == addrlabel::RTM_NEWADDRLABEL;
+            let replace = hdr.flags & NLM_F_REPLACE != 0;
+            addrlabel::change(authority.net_ns_id, request, add, replace, msg)
         }
-        84 | 85 => {
+        neightbl::RTM_SETNEIGHTBL => {
             if !authority.net_admin {
                 return Err(EPERM);
             }
-            dump::mdb_apply(authority.net_ns_id, request, hdr.msg_type == 84)
+            neightbl::set(authority.net_ns_id, request, msg)
+        }
+        RTM_NEWMDB | RTM_DELMDB => {
+            if !authority.net_admin {
+                return Err(EPERM);
+            }
+            let add = hdr.msg_type == RTM_NEWMDB;
+            mdb::change(authority.net_ns_id, request, add, hdr.flags, msg)
         }
         RTM_NEWQDISC | RTM_DELQDISC => apply_qdisc_mutation(request, hdr.msg_type, authority),
         RTM_DELLINK => rtnl_dellink(request, authority, msg, events),
@@ -4193,6 +4186,11 @@ fn is_mutation(msg_type: u16) -> bool {
             | RTM_DELRULE
             | RTM_NEWNSID
             | RTM_DELNSID
+            | addrlabel::RTM_NEWADDRLABEL
+            | addrlabel::RTM_DELADDRLABEL
+            | neightbl::RTM_SETNEIGHTBL
+            | RTM_NEWMDB
+            | RTM_DELMDB
     )
 }
 
@@ -4376,10 +4374,21 @@ pub fn build_replies_and_notifications_in(
             ));
             continue;
         }
-        if hdr.msg_type == RTM_GETNSID {
-            let mut msg = None;
-            let strict = options.strict_check;
-            match nsid::getid(request, net_ns_id, strict, options.nets, &mut msg) {
+        let mut msg = None;
+        let strict = options.strict_check;
+        let one = if hdr.msg_type == RTM_GETNSID {
+            Some(nsid::getid(
+                request,
+                net_ns_id,
+                strict,
+                options.nets,
+                &mut msg,
+            ))
+        } else {
+            get_one(net_ns_id, request, strict, options.nets, &mut msg)
+        };
+        if let Some(answer) = one {
+            match answer {
                 Ok(reply) => {
                     replies.push(reply);
                     if wants_ack {
@@ -4428,7 +4437,7 @@ pub fn build_replies_and_notifications_in(
 /// multicast (`rtnl_fill_ifinfo`, kernel-originated: seq and pid 0) for
 /// `RTNLGRP_LINK` (legacy mask 1).
 fn link_notification(link: &LinkInfo, msg_type: u16) -> (u32, Vec<u8>) {
-    let mut message = build_newlink(link, 0, 0, true);
+    let mut message = build_newlink(link, 0, 0, true, 0);
     clear_multipart(&mut message);
     message[4..6].copy_from_slice(&msg_type.to_ne_bytes());
     message[6..8].copy_from_slice(&0u16.to_ne_bytes());
@@ -4485,6 +4494,16 @@ pub fn rtmsg_ifinfo(net_ns_id: u64, name: &str, msg_type: u16) {
     }
 }
 
+/// `rtmsg_fib` with RTM_DELROUTE for a route that the kernel took away itself.
+pub(crate) fn route_gone(net_ns_id: u64, alias: &crate::route::FibAlias) {
+    let ifindex = ifindex_for_name_in(net_ns_id, &alias.route.iface).unwrap_or(0);
+    let mut message = build_newroute(alias, ifindex, 0, 0);
+    clear_multipart(&mut message);
+    message[4..6].copy_from_slice(&RTM_DELROUTE.to_ne_bytes());
+    // `RTNLGRP_IPV4_ROUTE`.
+    multicast(net_ns_id, 1 << (7 - 1), &message);
+}
+
 /// `rtnl_notify` for a message of the kernel's own to namespace `net_ns_id`.
 fn multicast(net_ns_id: u64, group_mask: u32, message: &[u8]) {
     let sink = *ROUTE_EVENT_SINK.lock();
@@ -4538,9 +4557,8 @@ fn ifaddr6_message(ifa: &crate::ipv6::addrs::Ifa, ifindex: u32) -> Vec<u8> {
     message
 }
 
-/// Multicast the state of an IPv6 address the kernel changed on its own, as
-/// `msg_type` (RTM_NEWADDR, RTM_DELADDR): the end of its duplicate address
-/// detection. NetworkManager waits for it.
+/// Multicast the state of an IPv6 address as `msg_type` (RTM_NEWADDR, RTM_DELADDR), whoever
+/// changed it. NetworkManager waits for the end of its duplicate address detection.
 pub(crate) fn rtmsg_ifaddr6(net_ns_id: u64, msg_type: u16, ifa: &crate::ipv6::addrs::Ifa) {
     let Some(sink) = *ROUTE_EVENT_SINK.lock() else {
         return;
@@ -4595,23 +4613,6 @@ pub(crate) fn rtmsg_routes6(net_ns_id: u64, msg_type: u16, groups: &[crate::ipv6
         message[4..6].copy_from_slice(&msg_type.to_ne_bytes());
         sink(net_ns_id, IPV6_ROUTE_GROUP, &message);
     }
-}
-
-/// The address an RTM_NEWADDR `request` for IPv6 configured, with the flags
-/// and lifetimes it has now.
-fn configured_ifaddr6(net_ns_id: u64, request: &[u8]) -> Option<Vec<u8>> {
-    let ifindex = u32::from_ne_bytes(
-        request
-            .get(NLMSG_HDRLEN + 4..NLMSG_HDRLEN + 8)?
-            .try_into()
-            .ok()?,
-    );
-    let addr = find_attr(request, 8, IFA_LOCAL).or_else(|| find_attr(request, 8, IFA_ADDRESS))?;
-    let iface = iface_name_for_index_in(net_ns_id, ifindex)?;
-    let known = crate::ipv6::addrs::shown_in(net_ns_id);
-    let mut of_device = known.iter().filter(|ifa| ifa.addr.iface == iface);
-    let ifa = of_device.find(|ifa| addr.get(..16) == Some(&ifa.addr.addr[..]))?;
-    Some(ifaddr6_message(ifa, ifindex))
 }
 
 fn cap_acknowledgement(message: &mut Vec<u8>) {
@@ -4740,22 +4741,18 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
     let (msg_type, group) = match hdr.msg_type {
         RTM_NEWLINK | RTM_SETLINK => (RTM_NEWLINK, 1),
         RTM_DELLINK => (RTM_DELLINK, 1),
+        // Nobody is told of proxy neighbours.
+        RTM_NEWNEIGH | RTM_DELNEIGH if proxy_neigh::is_named(request) => return None,
         RTM_NEWNEIGH | RTM_DELNEIGH => (hdr.msg_type, 1u32 << (3 - 1)),
-        RTM_NEWADDR | RTM_DELADDR => {
-            let group = if family == AF_INET6 { 9 } else { 5 };
-            (hdr.msg_type, 1u32 << (group - 1))
-        }
+        // [`crate::ipv6::addrs`] tells of an IPv6 address itself.
+        RTM_NEWADDR | RTM_DELADDR if family == AF_INET6 => return None,
+        RTM_NEWADDR | RTM_DELADDR => (hdr.msg_type, 1u32 << (5 - 1)),
         RTM_NEWROUTE | RTM_DELROUTE => {
             let group = if family == AF_INET6 { 11 } else { 7 };
             (hdr.msg_type, 1u32 << (group - 1))
         }
         _ => return None,
     };
-    if hdr.msg_type == RTM_NEWADDR && family == AF_INET6 {
-        if let Some(message) = configured_ifaddr6(net_ns_id, request) {
-            return Some((group, message));
-        }
-    }
     let mut message = if matches!(hdr.msg_type, RTM_NEWLINK | RTM_SETLINK) {
         let requested_ifindex = request
             .get(20..24)
@@ -4772,7 +4769,7 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
                     || requested_name.is_some_and(|name| *name == *link.ifname)
             })
             .map(|link| {
-                let mut message = build_newlink(&link, 0, 0, true);
+                let mut message = build_newlink(&link, 0, 0, true, 0);
                 clear_multipart(&mut message);
                 message
             })
@@ -4791,10 +4788,21 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
     message.resize(nlmsg_align(declared_len), 0);
     if matches!(msg_type, RTM_NEWADDR | RTM_DELADDR) {
         complete_addr_notification(&mut message);
+        addr4::note_flags(net_ns_id, &mut message);
     }
     Some((group, message))
 }
 
+#[path = "netlink_route/addr4.rs"]
+pub(crate) mod addr4;
+#[path = "netlink_route/addr6.rs"]
+mod addr6;
+#[path = "netlink_route/addr_groups.rs"]
+pub mod addr_groups;
+#[path = "netlink_route/addrlabel.rs"]
+pub(crate) mod addrlabel;
+#[path = "netlink_route/af_spec.rs"]
+mod af_spec;
 #[path = "netlink_route/bridge.rs"]
 pub(crate) mod bridge;
 mod cached4;
@@ -4802,18 +4810,30 @@ mod cached4;
 mod devices;
 #[path = "netlink_route/dump.rs"]
 mod dump;
-pub(crate) use dump::{addrlabel_of, addrlabel_remove_namespace};
+pub(crate) use dump::{fdb_notify, vxlan_fdb_notify, FdbChange};
 mod getroute6;
 #[path = "netlink_route/inet6_link.rs"]
 pub(crate) mod inet6_link;
+mod link_limits;
 #[path = "netlink_route/link_ops.rs"]
 pub mod link_ops;
+#[path = "netlink_route/mcaddr4.rs"]
+pub mod mcaddr4;
+pub(crate) mod mdb;
 mod multipath;
+#[path = "netlink_route/nduseropt.rs"]
+pub(crate) mod nduseropt;
+pub(crate) mod neigh_event;
+mod neightbl;
+pub use neightbl::proc_stat as neigh_proc_stat;
 #[path = "netlink_route/netconf.rs"]
 pub mod netconf;
+#[path = "netlink_route/netconf4.rs"]
+pub mod netconf4;
 mod next_hop;
 #[path = "netlink_route/nsid.rs"]
 pub mod nsid;
+mod proxy_neigh;
 mod rule;
 #[path = "netlink_route/stats.rs"]
 pub mod stats;
@@ -4832,5 +4852,7 @@ mod dump_tests;
 mod metrics_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod multipath_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod neightbl_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod rule_tests;

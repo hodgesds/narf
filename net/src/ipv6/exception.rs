@@ -111,6 +111,10 @@ impl<V> ExceptionTable<V> {
             .map(|((_, dst), (_, value))| (dst, value))
     }
 
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     /// Every destination, by its namespace, and what it has.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&Key, &V)> {
         self.entries.iter().map(|(key, (_, value))| (key, value))
@@ -127,7 +131,6 @@ impl<V> ExceptionTable<V> {
     }
 
     /// Destinations held for `net_ns_id`.
-    #[cfg(any(test, feature = "kernel-test"))]
     pub(crate) fn held_in(&self, net_ns_id: u64) -> usize {
         self.held.get(&net_ns_id).copied().unwrap_or(0)
     }

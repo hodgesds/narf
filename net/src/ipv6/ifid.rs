@@ -5,9 +5,8 @@
 //! The interface identifiers of the addresses that a device makes itself
 //! (`ipv6_generate_eui64`, `ipv6_generate_stable_address`, net/ipv6/addrconf.c).
 
-use core::sync::atomic::Ordering;
-
 use narf_lib::sysctl::ipv6::{self as sysctl, Key};
+use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
 
 use super::{addrs, conf};
 
@@ -45,8 +44,8 @@ pub(super) fn stable(
     data[..16].copy_from_slice(&secret);
     data[16..24].copy_from_slice(&prefix[..8]);
     data[24..30].copy_from_slice(&mac);
-    let retries = sysctl::IDGEN_RETRIES.load(Ordering::Relaxed);
-    for retry in retry..=u8::try_from(retries).unwrap_or(u8::MAX) {
+    let retries = net6::get(net_ns_id, NetKey::IdgenRetries);
+    for retry in retry..=u8::MAX {
         data[56] = retry;
         let digest = narf_crypto::pbkdf2_sha1::sha1_transform(&data);
         let mut id = [0u8; 8];
@@ -54,6 +53,9 @@ pub(super) fn stable(
         id[4..].copy_from_slice(&digest[1].to_ne_bytes());
         if !is_reserved(&id) {
             return Some(addrs::slaac_compose(prefix, 64, &id));
+        }
+        if i64::from(retry) >= retries {
+            break;
         }
     }
     None

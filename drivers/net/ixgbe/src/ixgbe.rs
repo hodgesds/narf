@@ -2231,17 +2231,12 @@ impl Ixgbe {
             return 0;
         };
         let len = (desc.length as usize).min(out.len()).min(RX_BUF_LEN);
-        let buf_phys = queue.rx_slots.lock()[head].dma_addr().raw();
+        // The slot keeps its buffer while `head_g` is held.
+        let buf = queue.rx_slots.lock()[head].cpu_ptr_at::<u8>(0);
         for (i, b) in out[..len].iter_mut().enumerate() {
-            // SAFETY: identity-mapped DMA buffer; `buf_phys` is the
-            // descriptor-published frame address and `i < len <= RX_BUF_LEN`,
-            // so the byte read stays within the device-owned buffer.
-            // SAFETY: Valid MMIO bounds or trusted driver environment
-            *b = unsafe {
-                core::ptr::read_volatile((queue.rx_slots.lock()[head]).cpu_ptr_at::<u8>(
-                    (buf_phys + i as u64) - (queue.rx_slots.lock()[head]).dma_addr().raw(),
-                ))
-            };
+            // SAFETY: `buf` is the CPU's mapping of the slot's buffer of
+            // `RX_BUF_LEN` bytes, and `i < len <= RX_BUF_LEN`.
+            *b = unsafe { core::ptr::read_volatile(buf.add(i)) };
         }
         self.rx_rearm(q, queue, head);
         *head_g = ((head + 1) % ring_len) as u32;

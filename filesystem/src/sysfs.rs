@@ -3409,19 +3409,29 @@ fn sync_net_kobjects(key: &str, publish: impl Fn(&Arc<Kobject>, &Arc<Kobject>)) 
     }
 }
 
-/// `/sys/class/net/<port>/brport/*` hooks (frame wires these to `narf-net`'s
-/// bridge). They call devices by their [`NetIfaceInfo::key`].
+/// `/sys/class/net/<port>/brport/*` and `/sys/class/net/<bridge>/bridge/*` hooks
+/// (frame wires these to `narf-net`'s bridge). They call devices by their
+/// [`NetIfaceInfo::key`].
 #[derive(Clone, Copy, Debug)]
 pub struct BridgePortHooks {
     pub is_bridge: fn(&str) -> bool,
     /// The bridge that a device is a port of.
     pub bridge_of: fn(&str) -> Option<String>,
-    /// The files (`brport_attrs`), each with its mode.
+    /// The files of a port (`brport_attrs`), each with its mode.
     pub attrs: &'static [(&'static str, u16)],
     /// `None` for a file that cannot be read.
     pub show: fn(&str, &str) -> Option<String>,
     pub store: fn(&str, &str, &[u8]) -> Result<(), crate::FsError>,
+    /// The files of a bridge (`bridge_attrs`), likewise.
+    pub bridge_attrs: &'static [(&'static str, u16)],
+    pub bridge_show: fn(&str, &str) -> Option<String>,
+    pub bridge_store: fn(&str, &str, &[u8]) -> Result<(), crate::FsError>,
+    /// `brforward`: the forwarding table of a bridge from this byte on.
+    pub bridge_forward: BridgeForwardFn,
 }
+
+/// What reads a forwarding table into a buffer.
+type BridgeForwardFn = fn(&str, u64, &mut [u8]) -> Result<usize, crate::FsError>;
 
 static BRIDGE_PORT_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<BridgePortHooks>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
@@ -3435,14 +3445,69 @@ fn bridge_port_hooks() -> Option<BridgePortHooks> {
     *BRIDGE_PORT_HOOKS.lock()
 }
 
-/// `br_sysfs_addbr` (its `brif`), `br_sysfs_addif` and the end of a port: the
-/// directory `brport` of a port with a link to its bridge, and a link to it in
-/// the bridge's `brif`.
+/// The files `attrs`, each with its mode, of the directory `dir` that the bridge
+/// or the port `key` has; `show` and `store` pick what the hooks have for them.
+fn publish_bridge_attrs(
+    dir: &Arc<Kobject>,
+    key: &str,
+    attrs: &'static [(&'static str, u16)],
+    show: fn(&BridgePortHooks) -> BridgeShowFn,
+    store: fn(&BridgePortHooks) -> BridgeStoreFn,
+) {
+    for &(attr, mode) in attrs {
+        dir.modes.lock().insert(attr, mode);
+        let of = String::from(key);
+        let show = move || {
+            bridge_port_hooks()
+                .and_then(|hooks| show(&hooks)(&of, attr))
+                .ok_or(FsError::InvalidData)
+        };
+        if mode & 0o200 == 0 {
+            kobject_add_fallible_attr(dir, attr, show);
+            continue;
+        }
+        let of = String::from(key);
+        kobject_add_fallible_writable_attr(dir, attr, show, move |buf: &[u8]| {
+            let hooks = bridge_port_hooks().ok_or(FsError::NoDevice)?;
+            store(&hooks)(&of, attr, buf)
+        });
+    }
+}
+
+/// What [`BridgePortHooks`] has to show a file.
+type BridgeShowFn = fn(&str, &str) -> Option<String>;
+
+/// What [`BridgePortHooks`] has to store a file.
+type BridgeStoreFn = fn(&str, &str, &[u8]) -> Result<(), crate::FsError>;
+
+/// `br_sysfs_addbr` (its `bridge` and `brif`), `br_sysfs_addif` and the end of a
+/// port: the directory `brport` of a port with a link to its bridge, and a link
+/// to it in the bridge's `brif`.
 fn publish_bridge_port(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
     let Some(hooks) = bridge_port_hooks() else {
         return;
     };
     if (hooks.is_bridge)(key) {
+        let dir = get_or_create_child(kobj, "bridge");
+        publish_bridge_attrs(
+            &dir,
+            key,
+            hooks.bridge_attrs,
+            |hooks| hooks.bridge_show,
+            |hooks| hooks.bridge_store,
+        );
+        // `bridge_forward`, beside that directory.
+        let of = String::from(key);
+        let read = move |offset: u64, buf: &mut [u8]| {
+            let hooks = bridge_port_hooks().ok_or(FsError::NoDevice)?;
+            (hooks.bridge_forward)(&of, offset, buf)
+        };
+        kobject_add_bin_attr(kobj, "brforward", Arc::new(|_, _| 0));
+        let ops = bin_ops::BinOps {
+            read: Some(Arc::new(read)),
+            ..Default::default()
+        };
+        bin_ops::set(kobj, "brforward", ops);
         let _ = get_or_create_child(kobj, "brif");
     }
     let Some(bridge) = (hooks.bridge_of)(key) else {
@@ -3450,24 +3515,13 @@ fn publish_bridge_port(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
         return;
     };
     let dir = get_or_create_child(kobj, "brport");
-    for &(attr, mode) in hooks.attrs {
-        dir.modes.lock().insert(attr, mode);
-        let port = String::from(key);
-        let show = move || {
-            bridge_port_hooks()
-                .and_then(|hooks| (hooks.show)(&port, attr))
-                .ok_or(FsError::InvalidData)
-        };
-        if mode & 0o200 == 0 {
-            kobject_add_fallible_attr(&dir, attr, show);
-            continue;
-        }
-        let port = String::from(key);
-        kobject_add_fallible_writable_attr(&dir, attr, show, move |buf: &[u8]| {
-            let hooks = bridge_port_hooks().ok_or(FsError::NoDevice)?;
-            (hooks.store)(&port, attr, buf)
-        });
-    }
+    publish_bridge_attrs(
+        &dir,
+        key,
+        hooks.attrs,
+        |hooks| hooks.show,
+        |hooks| hooks.store,
+    );
     let Some(bridge) = net_snapshot(&bridge) else {
         return;
     };

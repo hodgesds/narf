@@ -548,6 +548,7 @@ pub(crate) struct Range {
     card: u32,
     entry: u64,
     address: u64,
+    bytes: u64,
     /// `None` in its drop alone.
     memory: Option<DmaBuffer>,
 }
@@ -567,6 +568,7 @@ impl Range {
             card,
             entry,
             address,
+            bytes,
             memory: Some(memory),
         })
     }
@@ -574,8 +576,10 @@ impl Range {
     pub(crate) fn address(&self) -> u64 {
         self.address
     }
+    /// What was asked for. The memory behind it can be longer, but the GPU has
+    /// no entries for the rest.
     pub(crate) fn size(&self) -> u64 {
-        self.memory.as_ref().map_or(0, |memory| memory.len() as u64)
+        self.bytes
     }
     /// The CPU's mapping of [`Range::size`] bytes.
     pub(crate) fn cpu(&self) -> *mut u8 {

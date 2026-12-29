@@ -214,6 +214,17 @@ pub(super) fn windows_bar_timers<F: Fixture>() -> Result<(), &'static str> {
         if !f.received().is_empty() {
             return Err("foreign BAR advanced");
         }
+        // Neither does a QoS header that ends before its QoS Control field,
+        // of a whole frame or of a later fragment.
+        for fragment in [0, 1] {
+            let mut short = c[..24].to_vec();
+            short[22] = short[22] & 0xf0 | fragment;
+            f.inject(&short, 0, 0);
+            f.pump();
+            if !f.received().is_empty() {
+                return Err("a QoS frame without QoS Control was taken");
+            }
+        }
         f.inject(&bar(0, 3), 0, 0);
         f.pump();
         if f.received() != vec![held] {

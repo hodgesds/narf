@@ -328,6 +328,26 @@ fn publish_in_transaction<T>(
     published
 }
 
+/// [`publish_in_transaction`] for a private mapping. A `MAP_FIXED` one retires what
+/// is there: `publish` is then called with the shared-mapping transaction held if
+/// some of that is a shared mapping, and is told so. That transaction comes before
+/// the rows of the file owners, which `publish` locks.
+fn publish_private_in_transaction<T>(
+    as_ref: &AddressSpace,
+    base: u64,
+    len: u64,
+    check: &SplitCheck<'_>,
+    publish: impl FnOnce(bool) -> Result<T, narf_memory::AddressSpaceError>,
+) -> Result<T, narf_memory::AddressSpaceError> {
+    publish_in_transaction(as_ref, base, len, check, false, || {
+        if !check.destructive_fixed {
+            return publish(false);
+        }
+        // SAFETY: `publish_in_transaction` holds the VMA transaction.
+        unsafe { as_ref.with_shared_transaction_over(VirtAddr::new(base), len, publish) }
+    })
+}
+
 pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     const PROT_READ: u32 = 0x1;
     const PROT_WRITE: u32 = 0x2;
@@ -1057,7 +1077,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             }
         }
         let mut unpublished = Some(frames);
-        let mapped = publish_in_transaction(&as_ref, base, len, &split_check, false, || {
+        let mapped = publish_private_in_transaction(&as_ref, base, len, &split_check, |held| {
             let frames = unpublished.take().unwrap_or_default();
             crate::mapped_file::publish_current_unowned_mapping(
                 as_ref.identity(),
@@ -1081,6 +1101,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                             explicit_lock,
                             mlock_authority.limit_bytes,
                             mlock_authority.bypass_limit,
+                            held,
                         )
                     }
                 },
@@ -1945,7 +1966,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         })
         .map(|_| ())
     } else if let Some(ops) = private_file_ops.as_ref() {
-        publish_in_transaction(&as_ref, base, len, &split_check, false, || {
+        publish_private_in_transaction(&as_ref, base, len, &split_check, |held| {
             crate::mapped_file::publish_current_mapping(
                 as_ref.identity(),
                 crate::mapped_file::MappingOwnerRegistration {
@@ -1972,6 +1993,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                 explicit_lock,
                                 mlock_authority.limit_bytes,
                                 mlock_authority.bypass_limit,
+                                held,
                             )
                         } else {
                             as_ref.map_region_locked_limited_receipt(
@@ -2014,17 +2036,17 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         })
         .map(|_| ())
     } else if fixed {
-        publish_in_transaction(&as_ref, base, len, &split_check, false, || {
+        publish_private_in_transaction(&as_ref, base, len, &split_check, |held| {
             crate::mapped_file::publish_current_unowned_mapping(
                 as_ref.identity(),
                 base,
                 len,
                 destructive_fixed,
                 || {
-                    // SAFETY: the VMA transaction is held. This mapping is
-                    // private, so no shared transaction is required. The
-                    // file-owner and SysV transactions remain locked until
-                    // their corresponding target punches commit.
+                    // SAFETY: the VMA transaction is held, and the shared one
+                    // where the target needs it. The file-owner and SysV
+                    // transactions remain locked until their corresponding
+                    // target punches commit.
                     unsafe {
                         if anonymous {
                             if destructive_fixed {
@@ -2033,6 +2055,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     explicit_lock,
                                     mlock_authority.limit_bytes,
                                     mlock_authority.bypass_limit,
+                                    held,
                                 )
                             } else {
                                 as_ref.map_private_anonymous_region_locked_limited(
@@ -2050,6 +2073,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     explicit_lock,
                                     mlock_authority.limit_bytes,
                                     mlock_authority.bypass_limit,
+                                    held,
                                 )
                                 .map(Some)
                         } else {
@@ -4277,6 +4301,57 @@ mod tests {
     kernel_test_in!(
         "userspace/writeback",
         smoke_mmap_shared_write_survives_munmap
+    );
+
+    /// A shared file mapping goes by munmap, and by a private mapping put on top of
+    /// it, anonymous or of a file. Each takes the shared-mapping transaction before
+    /// the rows of the file owners, as making the shared mapping does. The test
+    /// harness fails a test in which the checker of lock orders finds otherwise.
+    fn smoke_retiring_a_shared_mapping_keeps_the_lock_order() -> TestResult {
+        const MAP_PRIVATE_FIXED: u64 = 0x02 | 0x10;
+        const MAP_ANONYMOUS: u64 = 0x20;
+        let (aspace, _file, fd) = match fallback_test_setup(vec![0; 4096]) {
+            Ok(setup) => setup,
+            Err(result) => return result,
+        };
+        let result = [None, Some(MAP_ANONYMOUS), Some(0)]
+            .into_iter()
+            .try_for_each(|on_top| {
+                let (base, _) = mmap_shared_faulted(&aspace, fd, 4096)?;
+                let anonymous = on_top == Some(MAP_ANONYMOUS);
+                let handler: fn(&mut dyn TrapContext) = match on_top {
+                    None => crate::handlers::sys_munmap,
+                    Some(_) => sys_mmap,
+                };
+                // munmap(2) looks at the first two only.
+                let args = SyscallArgs {
+                    arg0: base,
+                    arg1: 4096,
+                    arg2: 3,
+                    arg3: MAP_PRIVATE_FIXED | on_top.unwrap_or(0),
+                    arg4: if anonymous { u64::MAX } else { u64::from(fd) },
+                    ..SyscallArgs::default()
+                };
+                call_syscall(handler, args)?;
+                let now = aspace.lookup(VirtAddr::new(base));
+                let retired = match on_top {
+                    None => now.is_none(),
+                    Some(_) => now.is_some_and(|now| !now.perms.contains(RegionPerms::SHARED)),
+                };
+                if !retired {
+                    return Err(TestResult::Fail("the shared mapping is still there"));
+                }
+                Ok(())
+            });
+        fallback_test_teardown();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(result) => result,
+        }
+    }
+    kernel_test_in!(
+        "userspace/writeback",
+        smoke_retiring_a_shared_mapping_keeps_the_lock_order
     );
 
     /// `munmap` of a large dirty MAP_SHARED mapping — the path the lockup

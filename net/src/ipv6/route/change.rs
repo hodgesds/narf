@@ -104,6 +104,7 @@ pub(crate) fn insert_share_in(
     let routes = ROUTES.of_mut(net_ns_id);
     let mut tables = routes.lock();
     let g = tables.new_table(table);
+    let (prefix, len) = (route.prefix, route.prefix_len);
     let entry = NamespacedRoute {
         kind: share.kind,
         weight: share.weight,
@@ -121,6 +122,8 @@ pub(crate) fn insert_share_in(
         }
         if replace {
             replace_at(g, node, equals, entry, any_iface)?;
+            crate::ipv6_stack::path_mtus_forget(net_ns_id, &prefix, len);
+            tables.changed();
             drop(tables);
             super::recheck_carrier(net_ns_id, &iface, linkdown);
             forget_orphaned_redirects();
@@ -132,7 +135,7 @@ pub(crate) fn insert_share_in(
             r.iface == entry.route.iface && r.gateway == entry.route.gateway
         });
         if let Some(twin) = twin {
-            held[twin].route.valid_deadline_ns = entry.route.valid_deadline_ns;
+            held[twin].route.end_with(&entry.route);
             return Err(EEXIST as i32);
         }
     }
@@ -140,6 +143,8 @@ pub(crate) fn insert_share_in(
         return Err(ENOENT as i32);
     }
     insert_sorted(g, entry);
+    crate::ipv6_stack::path_mtus_forget(net_ns_id, &prefix, len);
+    tables.changed();
     drop(tables);
     super::recheck_carrier(net_ns_id, &iface, linkdown);
     Ok(())
@@ -218,6 +223,8 @@ pub(crate) fn delete_in(net_ns_id: u64, which: &RouteKey<'_>, any_iface: bool) -
             i == first || (sibling && (any_iface || which.iface == Some(r.route.iface.as_str())));
         !goes
     });
+    crate::ipv6_stack::path_mtus_forget(net_ns_id, &which.prefix, which.prefix_len);
+    tables.changed();
     drop(tables);
     forget_orphaned_redirects();
     true
@@ -279,6 +286,46 @@ fn on_link(g: &Fib6, gateway: &[u8; 16], oif: Option<&str>) -> Option<Option<Str
     None
 }
 
+impl Route {
+    /// `fib6_add_rt2node` for a route that is there already: it ends when the same one that
+    /// comes now does, unless it has no end.
+    pub(super) fn end_with(&mut self, new: &Self) {
+        if self.valid_deadline_ns != 0 {
+            self.valid_deadline_ns = new.valid_deadline_ns;
+        }
+    }
+}
+
+/// `addrconf_prefix_route`: `route` is one that the kernel makes for an address, which
+/// stands beside those with another metric or out of another device. Returns whether it is
+/// new; one that is there keeps who made it.
+pub(crate) fn add_own_in(net_ns_id: u64, route: Route) -> bool {
+    let iface = route.iface.clone();
+    let linkdown = super::without_carrier(net_ns_id, &iface);
+    {
+        let routes = ROUTES.of_mut(net_ns_id);
+        let mut tables = routes.lock();
+        let g = &mut tables.main;
+        let twin = super::position(g, &route.prefix, route.prefix_len, |r| {
+            r.route.iface == route.iface
+                && r.route.metric == route.metric
+                && r.route.gateway.is_none()
+        });
+        if let Some((node, at)) = twin {
+            g.items_mut(node)[at].route.end_with(&route);
+            return false;
+        }
+        let entry = NamespacedRoute {
+            linkdown,
+            ..NamespacedRoute::new(net_ns_id, route, false)
+        };
+        insert_sorted(g, entry);
+        tables.changed();
+    }
+    super::recheck_carrier(net_ns_id, &iface, linkdown);
+    true
+}
+
 /// The kernel's own route to the prefix of an address: the address is valid
 /// until `deadline_ns` (0 is for ever), or with `None` gone
 /// (`cleanup_prefix_route`).
@@ -299,6 +346,7 @@ pub(crate) fn own_prefix_route_in(net_ns_id: u64, own: &Route, deadline_ns: Opti
         Some(deadline_ns) => g.items_mut(node)[at].route.valid_deadline_ns = deadline_ns,
         None => {
             g.remove(node, at);
+            tables.changed();
         }
     }
 }
@@ -349,6 +397,9 @@ pub struct Flow6<'a> {
     pub proto: u8,
     pub sport: u16,
     pub dport: u16,
+    /// What the socket asks of a source while it has none (`rt6_srcprefs2flags`), see
+    /// [`crate::ipv6::addrs::source_preferring`].
+    pub prefs: u32,
     /// The packet itself if it came in, and for an ICMPv6 error from here the
     /// one that it is about: that goes the way of its flow (`mp_hash`).
     pub packet: Option<&'a [u8]>,
@@ -403,14 +454,15 @@ impl<'a> Flow6<'a> {
             proto: keys.proto,
             sport: keys.sport,
             dport: keys.dport,
+            prefs: 0,
             packet: Some(packet),
             mp_hash: 0,
         }
     }
 
     /// `rt6_multipath_hash`, for the packets to `dst`.
-    pub(super) fn multipath_hash(&self, dst: &[u8; 16]) -> u32 {
-        if self.mp_hash != 0 && narf_lib::sysctl::multipath::hash_policy(true).0 == 0 {
+    pub(super) fn multipath_hash(&self, net_ns_id: u64, dst: &[u8; 16]) -> u32 {
+        if self.mp_hash != 0 && narf_lib::sysctl::multipath::hash_policy(net_ns_id, true).0 == 0 {
             return self.mp_hash;
         }
         let own = Keys {
@@ -422,7 +474,7 @@ impl<'a> Flow6<'a> {
             sport: self.sport,
             dport: self.dport,
         };
-        crate::multipath::hash(&own, self.packet)
+        crate::multipath::hash(net_ns_id, &own, self.packet)
     }
 }
 

@@ -17,12 +17,13 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::core::{conn_index6_on, conn_index_on, conn_key, Tcb};
+use super::flow_label::{self, SocketLabel};
 use super::mib::{self, Mib};
 use super::pmtu::of_route;
 use super::state_machine::TcpState;
-use super::txhash;
 use crate::ip_output::IP_PMTUDISC_WANT;
 use crate::ip_sysctl::{self, Key};
+use crate::ipv6::flowlabel::Auto;
 use crate::ipv6::tx_headers::flowinfo;
 use crate::pkt::{set_ipv4_checksum, ETH_HDR_LEN, IPV4_HDR_LEN};
 use crate::pkt_ipv6::IPV6_HDR_LEN;
@@ -52,14 +53,8 @@ pub struct IpFields {
     pub tclass: u8,
     /// `np->min_hopcount` (`IPV6_MINHOPCOUNT`).
     pub min_hop_limit: u8,
-    /// `np->flow_label`: that of the address which the socket was connected to
-    /// (`IPV6_FLOWINFO_SEND`).
-    pub flow_label: u32,
-    /// `IPV6_AUTOFLOWLABEL`, once it was set: whether packets without a flow label get one of
-    /// the transmit hash ([`super::txhash`]).
-    pub auto_flow_label: Option<bool>,
-    /// `REPFLOW`: the connections that the socket accepts have the flow labels of their peers.
-    pub reflects: bool,
+    /// What it says of flow labels.
+    pub label: SocketLabel,
     /// `sk_txrehash` (`SO_TXREHASH`): whether a timeout changes the transmit hash.
     pub txrehash: bool,
     /// `IP_RECVERR` and `IPV6_RECVERR`: the socket hears of ICMP errors at once.
@@ -79,9 +74,7 @@ impl Default for IpFields {
             hop_limit: None,
             tclass: 0,
             min_hop_limit: 0,
-            flow_label: 0,
-            auto_flow_label: None,
-            reflects: false,
+            label: SocketLabel::default(),
             txrehash: true,
             recverr: false,
             recverr6: false,
@@ -99,7 +92,7 @@ impl IpFields {
             let own = if v6 { &mut self.tclass } else { &mut self.tos };
             *own = (tos & !ECN_MASK) | (*own & ECN_MASK);
         }
-        self.flow_label = 0;
+        self.label.own = 0;
         self
     }
 
@@ -121,13 +114,13 @@ impl IpFields {
     /// The flow label of the IPv6 packet `packet` of a connection with the transmit hash
     /// `hash` and the flow label `own`, 0 for none.
     fn label(&self, net_ns_id: u64, own: u32, hash: u32, packet: &[u8]) -> u32 {
-        txhash::flow_label(net_ns_id, own, self.auto_flow_label, hash, packet)
+        flow_label::make(net_ns_id, own, self.label.auto, hash, packet)
     }
 
     /// That of the first segment of a new connection in namespace `net_ns_id`.
     pub fn first_flow_label(&self, net_ns_id: u64) -> u32 {
-        let hash = txhash::TxHash::default().hash;
-        self.label(net_ns_id, self.flow_label, hash, &[])
+        let hash = super::txhash::TxHash::default().hash;
+        self.label(net_ns_id, self.label.own, hash, &[])
     }
 
     /// Write them into the IP header of `packet`, one of a handshake in namespace
@@ -135,7 +128,7 @@ impl IpFields {
     pub(super) fn write(&self, net_ns_id: u64, packet: &mut [u8]) {
         match packet.first().map(|byte| byte >> 4) {
             Some(6) => {
-                let label = self.label(net_ns_id, self.flow_label, 0, packet);
+                let label = self.label(net_ns_id, self.label.own, 0, packet);
                 write6(packet, (self.tclass, label), self.hop_limit);
             }
             _ => write4(packet, self.tos, self.ttl_in(net_ns_id), true, 0),
@@ -202,6 +195,7 @@ pub(super) fn set(t: &mut Tcb, fields: IpFields) {
         MINIMUM_ASKED.store(true, Ordering::Relaxed);
     }
     super::pkt_options::want(&fields.wanted);
+    flow_label::set(t, &fields);
     t.ip = fields;
 }
 
@@ -268,15 +262,15 @@ pub(super) fn stamp(t: &Tcb, flags: u8, answers: bool, frame: &mut [u8]) {
     let own = if t.is_ipv6 { t.ip.tclass } else { t.ip.tos };
     let syn = flags & FLAG_SYN != 0;
     if answers || (is_request(t) && !syn) {
-        let label = if answers { txhash::answer_label(t) } else { 0 };
+        let label = if answers { flow_label::of_answer(t) } else { 0 };
         let fields = (t.rcv_tos & !ECN_MASK, label, t.txhash.hash);
         stamp_answer(t.net_ns_id, fields, &of_route(t), packet);
         return;
     }
     if t.is_ipv6 {
         let hop_limit = t.ip.hop_limit.or_else(|| of_route(t).hop_limit());
-        let own_label = txhash::own_label(t);
-        let label = t.ip.label(t.net_ns_id, own_label, t.txhash.hash, packet);
+        let label =
+            t.ip.label(t.net_ns_id, t.label6.own(), t.txhash.hash, packet);
         write6(packet, (own, label), hop_limit);
         return;
     }
@@ -322,7 +316,7 @@ pub(super) fn stamp_answer(
     match packet.first().map(|byte| byte >> 4) {
         Some(4) => write4(packet, tos, route.ttl(net_ns_id), true, 0),
         Some(6) => {
-            let label = txhash::flow_label(net_ns_id, flow_label, None, hash, packet);
+            let label = flow_label::make(net_ns_id, flow_label, Auto::Host, hash, packet);
             write6(packet, (tos, label), route.hop_limit());
         }
         _ => {}
@@ -342,11 +336,12 @@ fn write4(packet: &mut [u8], tos: u8, ttl: u8, whole: bool, id: u16) {
     set_ipv4_checksum(header);
 }
 
-fn write6(packet: &mut [u8], (tclass, flow_label): (u8, u32), hop_limit: Option<u8>) {
+/// `ip6_flow_hdr`, with the flow label `label`.
+fn write6(packet: &mut [u8], (tclass, label): (u8, u32), hop_limit: Option<u8>) {
     let Some(header) = packet.get_mut(..IPV6_HDR_LEN) else {
         return;
     };
-    let word = (6 << 28) | flowinfo(tclass, flow_label);
+    let word = (6 << 28) | flowinfo(tclass, label);
     header[..4].copy_from_slice(&word.to_be_bytes());
     if let Some(hop_limit) = hop_limit {
         header[7] = hop_limit;

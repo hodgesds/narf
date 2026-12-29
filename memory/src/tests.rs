@@ -269,6 +269,7 @@ fn smoke_memory_fixed_anonymous_mmaps_coalesce() -> TestResult {
                     false,
                     u64::MAX,
                     false,
+                    false,
                 )
             }
         });
@@ -1511,15 +1512,23 @@ fn smoke_paging_scatter_range_maps_present_and_skips_lazy() -> TestResult {
     }
     #[cfg(feature = "kernel-test")]
     let walks_before = __range_pt_walks_for_test();
+    let mut installed = 0;
     // SAFETY: permission-only rewrite of the same isolated-root backing.
     if unsafe {
-        rewrite_4kb_scatter_range(pml4, base, &backing, |_, _| {
-            PtFlags::USER | PtFlags::NO_EXEC
-        })
+        rewrite_4kb_scatter_range(
+            pml4,
+            base,
+            &backing,
+            |_, _| PtFlags::USER | PtFlags::NO_EXEC,
+            |_| installed += 1,
+        )
     }
     .is_err()
     {
         return TestResult::Fail("scatter range permission rewrite failed");
+    }
+    if installed != 0 {
+        return TestResult::Fail("scatter rewrite reported a leaf that was there");
     }
     #[cfg(feature = "kernel-test")]
     {
@@ -1701,15 +1710,21 @@ fn smoke_aarch64_paging_scatter_and_range_unmap() -> TestResult {
             return TestResult::Fail("aarch64 scatter translation mismatch");
         }
     }
+    let (mut cleared, mut installed) = (0u32, 0u32);
     let barriers_before_rewrite = __batch_barrier_counts_for_test();
     let walks_before_rewrite = __range_l3_walks_for_test();
     // SAFETY: this is a permission-only replacement of the same live backing
     // in the isolated root. The helper must perform one break-before-make
     // transaction for both present leaves while preserving the lazy hole.
     if unsafe {
-        crate::aarch64::paging::rewrite_4kb_scatter_range(root, base, &backing, |_, _| {
-            PtFlags::AP_RO_EL0 | PtFlags::UXN | PtFlags::PXN
-        })
+        crate::aarch64::paging::rewrite_4kb_scatter_range(
+            root,
+            base,
+            &backing,
+            |_, _| PtFlags::AP_RO_EL0 | PtFlags::UXN | PtFlags::PXN,
+            |page| cleared |= 1 << page,
+            |page| installed |= 1 << page,
+        )
     }
     .is_err()
     {
@@ -1718,6 +1733,13 @@ fn smoke_aarch64_paging_scatter_and_range_unmap() -> TestResult {
         // SAFETY: no CPU has ever installed this isolated root.
         unsafe { free_user_ttbr0_tree(root) };
         return TestResult::Fail("aarch64 scatter permission rewrite failed");
+    }
+    if (cleared, installed) != (0b101, 0b101) {
+        // SAFETY: cleanup of a root never installed in TTBR0.
+        let _ = unsafe { unmap_4kb_range(root, base, 3) };
+        // SAFETY: no CPU has ever installed this isolated root.
+        unsafe { free_user_ttbr0_tree(root) };
+        return TestResult::Fail("aarch64 rewrite did not report the leaves it replaced");
     }
     let barriers_after_rewrite = __batch_barrier_counts_for_test();
     if barriers_after_rewrite.0 != barriers_before_rewrite.0 + 1
@@ -14336,6 +14358,102 @@ fn smoke_shared_frame_replacement_updates_all_aliases() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_shared_frame_replacement_updates_all_aliases);
+
+/// A page that more address spaces map than a CPU may hold unrelated locks moves
+/// in all of them: their tables are locked at the same time. The test harness fails a
+/// test in which the checker of lock orders refuses that, or stops for want of room.
+fn smoke_shared_frame_moves_in_many_address_spaces() -> TestResult {
+    use crate::address_space::migrate_shared_frame_locked;
+    use crate::{AddressSpace, PhysFrame, Region, RegionPerms, VirtAddr};
+    use alloc::sync::Arc;
+    use alloc::vec::Vec;
+
+    const SPACES: u64 = 60;
+    let at = |space: u64| VirtAddr::new(0x0000_4092_0000_0000 + space * 4096);
+    let Ok(old) = crate::alloc_frame() else {
+        return TestResult::Skip("source allocation failed");
+    };
+    let Ok(new) = crate::alloc_frame() else {
+        crate::free_frame(old);
+        return TestResult::Skip("target allocation failed");
+    };
+    let (old, new) = (old.start_address(), new.start_address());
+    let mut spaces = Vec::new();
+    let mut mapped = true;
+    for space in 0..SPACES {
+        let aspace = Arc::new(AddressSpace::empty());
+        mapped &= aspace
+            .map_region(Region {
+                base: at(space),
+                len: 4096,
+                perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::SHARED,
+                phys: alloc::vec![old].into(),
+            })
+            .is_ok();
+        spaces.push(aspace);
+    }
+    let moved = crate::with_shared_mapping_transaction(|| {
+        // SAFETY: both frames live on past the transaction, the address spaces
+        // have no page tables, and nobody has references to hand on.
+        unsafe { migrate_shared_frame_locked(&spaces, old, new, SPACES as usize) }
+    });
+    let everywhere = spaces.iter().zip(0..).all(|(aspace, space)| {
+        aspace
+            .lookup(at(space))
+            .is_some_and(|region| region.phys.first() == Some(&new))
+    });
+    drop(spaces);
+    crate::free_frame(PhysFrame::new(old));
+    crate::free_frame(PhysFrame::new(new));
+    if !mapped || moved.is_err() || !everywhere {
+        return TestResult::Fail("the page did not move in every address space");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_shared_frame_moves_in_many_address_spaces);
+
+/// The shared-mapping transaction is held over a range with a shared mapping in it,
+/// however little of it, and over no other.
+fn smoke_shared_transaction_covers_shared_targets() -> TestResult {
+    use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
+
+    const BASE: u64 = 0x0000_4093_0000_0000;
+    const PAGE: u64 = 4096;
+    let aspace = AddressSpace::empty();
+    let region = |page: u64, pages: u64, extra: RegionPerms| Region {
+        base: VirtAddr::new(BASE + page * PAGE),
+        len: pages * PAGE,
+        perms: RegionPerms::READ | RegionPerms::WRITE | extra,
+        phys: alloc::vec![PhysAddr::new(0); pages as usize].into(),
+    };
+    // Pages 0 and 1 are private, 2 to 4 shared, 5 on are free.
+    if aspace.map_region(region(0, 2, RegionPerms(0))).is_err()
+        || aspace
+            .map_region(region(2, 3, RegionPerms::SHARED))
+            .is_err()
+    {
+        return TestResult::Fail("the fixture's mappings were refused");
+    }
+    for (page, pages, shared) in [
+        (0, 1, false),
+        (0, 2, false),
+        (0, 3, true),
+        (3, 1, true),
+        (4, 9, true),
+        (5, 9, false),
+    ] {
+        let base = VirtAddr::new(BASE + page * PAGE);
+        let said = aspace.with_vma_transaction(|| {
+            // SAFETY: the VMA transaction is held.
+            unsafe { aspace.with_shared_transaction_over(base, pages * PAGE, |held| held) }
+        });
+        if said != shared {
+            return TestResult::Fail("the transaction does not go by what the range holds");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_shared_transaction_covers_shared_targets);
 
 /// Metadata-alias census consulted by `with_revoked_shared_frames` tests.
 #[cfg(feature = "kernel-test")]
