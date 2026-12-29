@@ -81,6 +81,7 @@ fn smoke_slab_above_largest_block_round_trips() -> TestResult {
         });
         // SAFETY: allocated above with this layout, freed once.
         unsafe { dealloc(ptr, layout) };
+        crate::deferred_free::drain_all_for_test();
         let after = large_detail().vmalloc_frames;
         let free_after = zone_free(Zone::Dma32) + zone_free(Zone::Normal);
 
