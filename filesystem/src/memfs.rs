@@ -3128,10 +3128,8 @@ impl FileOps for MemFile {
     /// this inode. A page in swap was evicted, and it was so lately if a little more memory
     /// would have kept it.
     ///
-    /// `nr_dirty` equals `nr_cache` because a tmpfs page has nowhere to be
-    /// written back TO. Reporting 0 here would
-    /// tell a caller these pages could be dropped cheaply, which is the one
-    /// thing that is never true of them.
+    /// None is dirty: `shmem_aops` has `noop_dirty_folio`, which leaves the tag that
+    /// `filemap_cachestat` counts alone.
     fn cachestat_range(&self, first: u64, last: u64) -> Option<CacheStat> {
         let data = self.data.lock();
         let mut found = CacheStat {
@@ -3144,7 +3142,6 @@ impl FileOps for MemFile {
         for (_, page) in data.pages.range_inclusive(&first, &last) {
             if page.page.in_memory().is_some() {
                 found.nr_cache += 1;
-                found.nr_dirty += 1;
             } else {
                 found.nr_evicted += 1;
                 found.nr_recently_evicted += u64::from(page.page.went_lately());

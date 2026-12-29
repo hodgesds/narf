@@ -110,7 +110,7 @@ impl FileOps for AnonymousSharedFile {
         let (nr_cache, nr_evicted) = self.object.usage(first, last.saturating_add(1));
         Some(narf_filesystem::CacheStat {
             nr_cache,
-            nr_dirty: nr_cache,
+            nr_dirty: 0,
             nr_writeback: 0,
             nr_evicted,
             nr_recently_evicted: 0,
@@ -685,6 +685,7 @@ pub(crate) fn shmem_swap_usage(
 
 /// `__mincore_unmapped_range` for shared memory: set the byte in `out`, which has one for each
 /// page from `start` on, of those pages that are in memory though `space` has not mapped them.
+/// Who could not write to the file is told that all are (`can_do_mincore`).
 pub(crate) fn add_resident_shmem(space: &AddressSpace, start: u64, out: &mut [u8]) {
     let end = start.saturating_add(out.len() as u64 * 4096);
     for region in space.regions_metadata_snapshot() {
@@ -694,8 +695,17 @@ pub(crate) fn add_resident_shmem(space: &AddressSpace, start: u64, out: &mut [u8
         if pages.is_empty() || !segment && !region.perms.contains(RegionPerms::SHMEM) {
             continue;
         }
+        let owns = || {
+            shared_file_at(space.identity(), base)
+                .is_some_and(|(ops, _)| ops.owners().0 == crate::handlers::current_fs_ids().0)
+                || crate::handlers::capable(crate::handlers::CAP_FOWNER)
+        };
+        let told = region.perms.may(RegionPerms::WRITE) || owns();
         for va in pages.step_by(4096) {
             let slot = &mut out[((va - start) >> 12) as usize];
+            if !told {
+                *slot = 1;
+            }
             if *slot != 0 {
                 continue;
             }
