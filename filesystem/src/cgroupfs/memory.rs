@@ -60,6 +60,8 @@
 //!   (`narf_memory::active`), counted per node and cgroup like the pages.
 //!   So are the pages of files that a program has mapped, that are dirty, and
 //!   that are being written (`file_mapped`, `file_dirty`, `file_writeback`).
+//!   The locked ones are `unevictable`, beside shared memory; the reader counts
+//!   them (`crate::node_stat`).
 //!   Keys NARF does not track per cgroup (those of the kernel's own memory and
 //!   of zswap) read `0`, in Linux's order. The pages that reclaim looks at (`pgscan`) and
 //!   takes (`pgsteal`) count in the cgroup they are charged to and its
@@ -144,6 +146,9 @@ const STAT_ZERO_MID: &[&str] = &["zswap", "zswapped", "zswap_incomp"];
 /// What is done with the pages of files ([`MemoryState::file_uses`]), in the order of
 /// [`FileUse`], for `memory.stat` and `memory.numa_stat`.
 const FILE_USES: [&str; 3] = ["file_mapped", "file_dirty", "file_writeback"];
+
+/// The bytes that mlock(2) keeps in memory, by node: anonymous ones, and those of files.
+type LockedOnNodes = [[u64; 2]; MAX_NUMA_NODES];
 
 /// The keys after these, before the LRU lists. There is no swap cache, and no huge page
 /// of a program.
@@ -1348,6 +1353,14 @@ impl Controller for MemoryController {
     }
 }
 
+/// How many of `all` pages are inactive, active and unevictable, if `active` were used
+/// again and `locked` are locked, whether these were used again or not.
+pub(crate) fn split_lists(all: u64, active: u64, locked: u64) -> [u64; 3] {
+    let locked = locked.min(all);
+    let active = active.min(all - locked);
+    [all - locked - active, active, locked]
+}
+
 /// `ROWS` counters for each node, of a new cgroup.
 fn by_node<const ROWS: usize>() -> TcbVec<[AtomicU64; ROWS]> {
     let mut nodes = TcbVec::new();
@@ -1407,12 +1420,12 @@ pub struct MemoryState {
     pages: [[AtomicU64; PAGE_KINDS]; MAX_NUMA_NODES],
     /// Bytes of `pages` that are active, by node: anonymous ones, and those of files.
     active: [[AtomicU64; 2]; MAX_NUMA_NODES],
-    /// What happened to pages charged here and below, by node and by the row of
-    /// [`NODE_EVENTS`].
-    node_events: TcbVec<[AtomicU64; NODE_EVENTS.len()]>,
     /// Bytes of `pages` by what is done with them, by node and by the row of
     /// [`FILE_USES`].
     file_uses: TcbVec<[AtomicU64; FILE_USES.len()]>,
+    /// What happened to pages charged here and below, by node and by the row of
+    /// [`NODE_EVENTS`].
+    node_events: TcbVec<[AtomicU64; NODE_EVENTS.len()]>,
     /// The same on all nodes, by the row of [`VM_EVENTS`].
     vm_events: [AtomicU64; VM_EVENTS.len()],
     /// The event files whose watchers are yet to be told.
@@ -1866,23 +1879,21 @@ impl MemoryState {
             .sum()
     }
 
-    /// How many of `bytes` anonymous ones (`list` 0) or ones of files (1) on `node` are
-    /// inactive and active. The two counters are read one after the other.
-    fn node_lists(&self, node: usize, list: usize, bytes: u64) -> [u64; 2] {
-        let active = self.active[node][list].load(Ordering::Acquire).min(bytes);
-        [bytes - active, active]
+    /// [`split_lists`] for the anonymous pages (`list` 0) or those of files (1) on `node`,
+    /// `locked` bytes of which are locked. The counters are read one after the other.
+    fn node_lists(&self, node: usize, list: usize, locked: u64) -> [u64; 3] {
+        let kind = [MemcgPageKind::Anon, MemcgPageKind::File][list];
+        let active = self.active[node][list].load(Ordering::Acquire);
+        split_lists(self.node_pages(node, kind), active, locked)
     }
 
-    /// [`Self::node_lists`] of all nodes for the pages of `kind`.
-    fn lists(&self, list: usize, kind: MemcgPageKind) -> [u64; 2] {
+    /// [`Self::node_lists`] of all nodes.
+    fn lists(&self, list: usize, locked: &LockedOnNodes) -> [u64; 3] {
         (0..MAX_NUMA_NODES)
-            .map(|node| self.node_lists(node, list, self.node_pages(node, kind)))
-            .fold(
-                [0; 2],
-                |[inactive, active], [more_inactive, more_active]| {
-                    [inactive + more_inactive, active + more_active]
-                },
-            )
+            .map(|node| self.node_lists(node, list, locked[node][list]))
+            .fold([0u64; 3], |sum, more| {
+                core::array::from_fn(|at| sum[at] + more[at])
+            })
     }
 
     /// Charge (`delta > 0`) or uncharge (`delta < 0`) this single level,
@@ -1967,15 +1978,16 @@ impl MemoryState {
         for key in NO_SUCH_PAGES {
             line(key, 0);
         }
-        // Every tmpfs is mounted with `noswap`, so shmem is unevictable, as it is on
-        // Linux then.
-        let [inactive, active] = self.lists(0, MemcgPageKind::Anon);
+        let locked = crate::node_stat::locked_in_memcg(self.memcg_id());
+        let [inactive, active, locked_anon] = self.lists(0, &locked);
         line("inactive_anon", inactive);
         line("active_anon", active);
-        let [inactive, active] = self.lists(1, MemcgPageKind::File);
+        let [inactive, active, locked_file] = self.lists(1, &locked);
         line("inactive_file", inactive);
         line("active_file", active);
-        line("unevictable", shmem);
+        // Every tmpfs is mounted with `noswap`, so shmem is unevictable, as it is on
+        // Linux then.
+        line("unevictable", shmem + locked_anon + locked_file);
         for key in STAT_ZERO_TAIL {
             line(key, 0);
         }
@@ -2041,6 +2053,8 @@ impl MemoryState {
         for key in NO_SUCH_PAGES {
             line(key, &|_| 0);
         }
+        let locked = crate::node_stat::locked_in_memcg(self.memcg_id());
+        let lists = |nid: usize, which: usize| self.node_lists(nid, which, locked[nid][which]);
         for (which, keys) in [
             ["inactive_anon", "active_anon"],
             ["inactive_file", "active_file"],
@@ -2048,18 +2062,13 @@ impl MemoryState {
         .into_iter()
         .enumerate()
         {
-            let bytes = |nid| {
-                if which == 0 {
-                    anon(nid)
-                } else {
-                    file_only(nid)
-                }
-            };
             for (list, key) in keys.into_iter().enumerate() {
-                line(key, &|nid| self.node_lists(nid, which, bytes(nid))[list]);
+                line(key, &|nid| lists(nid, which)[list]);
             }
         }
-        line("unevictable", &shmem);
+        line("unevictable", &|nid| {
+            shmem(nid) + lists(nid, 0)[2] + lists(nid, 1)[2]
+        });
         for key in NUMA_ZERO_TAIL {
             line(key, &|_| 0);
         }

@@ -104,8 +104,8 @@ fn locked_pages(node: Option<usize>, zone: Option<Zone>) -> Locked {
 /// Count the pages that `spaces` have locked, by node and zone ([`place`]): each once,
 /// however many of them have it. As many entries as there are places.
 fn count_locked(spaces: &[Arc<AddressSpace>]) -> Vec<Locked> {
-    fn count(places: &mut [Locked], frame: PhysAddr) {
-        let node = narf_memory::frame::node_for_phys(frame.raw());
+    let mut places = alloc::vec![Locked::default(); PLACES];
+    each_locked(spaces, |frame, node| {
         let at = place(node, Zone::of_phys(frame.raw()));
         let (Some(kind), Some(there)) = (kind_of(frame), places.get_mut(at)) else {
             return;
@@ -115,9 +115,16 @@ fn count_locked(spaces: &[Arc<AddressSpace>]) -> Vec<Locked> {
             PageKind::File => &mut there.file,
             PageKind::Shmem => &mut there.shmem,
         } += 1;
-    }
+    });
+    places
+}
 
-    let mut places = alloc::vec![Locked::default(); PLACES];
+/// Tell `visit` the pages that `spaces` have locked, with their nodes: each once, however
+/// many of them have it.
+fn each_locked(spaces: &[Arc<AddressSpace>], mut visit: impl FnMut(PhysAddr, usize)) {
+    let mut found = |frame: PhysAddr| {
+        visit(frame, narf_memory::frame::node_for_phys(frame.raw()));
+    };
     let mut pages = Vec::with_capacity(256);
     // Of these others may tell too.
     let mut shared: Vec<u64> = Vec::new();
@@ -129,7 +136,7 @@ fn count_locked(spaces: &[Arc<AddressSpace>]) -> Vec<Locked> {
                 if page.shared && shared.try_reserve(1).is_ok() {
                     shared.push(page.frame.raw());
                 } else {
-                    count(&mut places, page.frame);
+                    found(page.frame);
                 }
             }
         }
@@ -137,9 +144,40 @@ fn count_locked(spaces: &[Arc<AddressSpace>]) -> Vec<Locked> {
     shared.sort_unstable();
     shared.dedup();
     for frame in shared {
-        count(&mut places, PhysAddr::new(frame));
+        found(PhysAddr::new(frame));
     }
-    places
+}
+
+/// The bytes of anonymous memory and of files that mlock(2) keeps in memory on each node,
+/// of what is charged to memory cgroup `id` and those below it. Shared memory is left out:
+/// no reclaim takes it, locked or not.
+#[cfg(feature = "cgroup-memory")]
+pub(crate) fn locked_in_memcg(id: u32) -> [[u64; 2]; FRAME_MAX_NUMA_NODES] {
+    // Mostly nobody has any.
+    if locked_pages(None, None).pages() == 0 {
+        return [[0; 2]; FRAME_MAX_NUMA_NODES];
+    }
+    count_locked_in_memcg(&narf_scheduler::all_address_spaces(), id)
+}
+
+/// [`locked_in_memcg`], as far as `spaces` have it.
+#[cfg(feature = "cgroup-memory")]
+pub(crate) fn count_locked_in_memcg(
+    spaces: &[Arc<AddressSpace>],
+    id: u32,
+) -> [[u64; 2]; FRAME_MAX_NUMA_NODES] {
+    let mut bytes = [[0; 2]; FRAME_MAX_NUMA_NODES];
+    each_locked(spaces, |frame, node| {
+        let list = match kind_of(frame) {
+            Some(PageKind::Anon) => 0,
+            Some(PageKind::File) => 1,
+            Some(PageKind::Shmem) | None => return,
+        };
+        if narf_memory::memcg::frame_within(frame, id) {
+            bytes[node.min(FRAME_MAX_NUMA_NODES - 1)][list] += narf_memory::PAGE_SIZE;
+        }
+    });
+    bytes
 }
 
 /// The pages that reclaim may take and those it may not (the lists of a `lruvec`).

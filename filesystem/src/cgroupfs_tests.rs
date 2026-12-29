@@ -5592,6 +5592,76 @@ kernel_test_in!(
     smoke_memcg_counts_the_use_of_file_pages
 );
 
+/// The pages that a program has locked are the unevictable ones of the cgroup that they
+/// are charged to, and of those above it, each once. They are on neither other list.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_tells_locked_pages() -> TestResult {
+    use narf_memory::{frame, AddressSpace, Region, RegionPerms, VirtAddr, PAGE_SIZE};
+
+    use crate::cgroupfs::memory::split_lists;
+    use crate::node_stat::count_locked_in_memcg;
+
+    const PID: u64 = 4_200_000_196;
+    const BASE: u64 = 0x0000_0080_01b0_0000;
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    with_root_controller("memory", "t_memcg_locked", |cg| {
+        if attach_pid(cg, PID).is_err() {
+            return TestResult::Fail("attach pid failed");
+        }
+        let run = || -> Result<(), &'static str> {
+            // SAFETY: paging and the frame allocator are live in the kernel suite.
+            let space = unsafe { AddressSpace::new_for_user() }.map_err(|_| "new_for_user")?;
+            set_test_pid(PID);
+            let pages = [frame::alloc_user_frame(), frame::alloc_user_frame()];
+            set_test_pid(0);
+            let [Ok(first), Ok(second)] = pages else {
+                pages.into_iter().flatten().for_each(frame::free_frame);
+                return Err("no memory");
+            };
+            let id = frame::cow::frame_memcg(first.start_address());
+            let region = Region {
+                base: VirtAddr::new(BASE),
+                len: 2 * PAGE_SIZE,
+                perms: RegionPerms::READ | RegionPerms::WRITE,
+                phys: alloc::vec![first.start_address(), second.start_address()].into(),
+            };
+            // They go with the address space.
+            space.map_region(region).map_err(|_| "map")?;
+            let spaces = [Arc::new(space)];
+            let sum = |of: u32| {
+                let nodes = count_locked_in_memcg(&spaces, of);
+                nodes.iter().fold([0; 2], |sum: [u64; 2], node| {
+                    [sum[0] + node[0], sum[1] + node[1]]
+                })
+            };
+            let before = sum(id);
+            spaces[0]
+                .mlock_range_onfault(VirtAddr::new(BASE), PAGE_SIZE)
+                .map_err(|_| "mlock")?;
+            if id == 0 || before != [0; 2] {
+                return Err("pages count as locked that are not");
+            }
+            if sum(id) != [PAGE_SIZE, 0] {
+                return Err("a cgroup is not told its locked pages");
+            }
+            if sum(u32::MAX) != [0; 2] {
+                return Err("a cgroup is told the locked pages of another");
+            }
+            // Of ten bytes seven were active, and four are locked.
+            if split_lists(10, 7, 4) != [0, 6, 4] || split_lists(2, 0, 4) != [0, 0, 2] {
+                return Err("locked pages are on another list too");
+            }
+            Ok(())
+        };
+        let result = with_test_pid_provider(run);
+        task_exited(PID);
+        result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_tells_locked_pages);
+
 /// Anonymous memory for the reclaim tests: user frames that a pass of reclaim
 /// for a cgroup may take, first in first out.
 #[cfg(feature = "cgroup-memory")]

@@ -2491,7 +2491,7 @@ optional `swappiness=` (0 to 200, or `max` for anonymous memory alone), and is
 count in `memory.stat` of the cgroup they were charged to and of its ancestors, by
 who reclaimed: `pgscan_*` and `pgsteal_*` with `kswapd`, `direct` for a task that
 needed memory or lowered a limit, and `proactive` for `memory.reclaim`. Shared memory
-is `unevictable` there, as it has no swap.
+is `unevictable` there, as it has no swap, and so are locked pages.
 
 Reclaim swaps out private anonymous pages and drops clean, unmapped page cache,
 by the cgroup recorded on each page. Pages shared after a fork, tmpfs pages, and
@@ -2558,7 +2558,9 @@ accessed bit of an anonymous page in two passes of reclaim one after the other, 
 reclaim meets it while inactive ones are few (`inactive_is_low`), or in a pass for a
 memory cgroup. `memory.stat` and `memory.numa_stat` have the active and inactive ones of
 a cgroup and those below it (`MemcgOps::count_active`), and `file_mapped`, `file_dirty`
-and `file_writeback` (`MemcgOps::count_file_use`). `hugetlb` is in `memory.numa_stat`
+and `file_writeback` (`MemcgOps::count_file_use`). Its locked pages are `unevictable`
+there and on neither other list; they are counted when the file is read, if any page was
+locked in the last second. `hugetlb` is in `memory.numa_stat`
 alone, since there is no `memory_hugetlb_accounting`. `pgactivate`, `pgdeactivate` and
 `pgrefill` count that (`memory/src/active.rs`). A page that comes back soon after reclaim
 took it is active at once: `workingset_refault_*`, `workingset_activate_*` and
