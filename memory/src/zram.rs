@@ -146,11 +146,14 @@ impl core::fmt::Debug for ZramStore {
     }
 }
 
+/// In shared memory: the next writer can run in another domain than the one that makes it.
 fn new_stream() -> Option<Stream> {
-    let mut stream = Vec::new();
-    stream.try_reserve_exact(ZPAGE_COMPRESSED_MAX).ok()?;
-    stream.resize(ZPAGE_COMPRESSED_MAX, 0u8);
-    Some(stream.into_boxed_slice())
+    narf_lib::sync::with_shared_alloc(|| {
+        let mut stream = Vec::new();
+        stream.try_reserve_exact(ZPAGE_COMPRESSED_MAX).ok()?;
+        stream.resize(ZPAGE_COMPRESSED_MAX, 0u8);
+        Some(stream.into_boxed_slice())
+    })
 }
 
 /// `page_same_filled`: the word `page` repeats.
