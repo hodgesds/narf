@@ -20,8 +20,7 @@
 //! * **boolean** (the `*_AUTO` controls, auto-exposure priority, privacy):
 //!   GET_CUR, and GET_DEF except for auto-exposure priority and privacy,
 //!   where UVC makes it optional and Linux never asks (their default is
-//!   0); a camera that stalls GET_DEF keeps its current value as the
-//!   default. UVC defines no range for them;
+//!   0). UVC defines no range for them;
 //! * **menu**: auto exposure reads its supported modes from GET_RES (UVC 1.5
 //!   §4.2.2.1.2 has no GET_MIN/GET_MAX for it) and reports V4L2 menu indexes
 //!   instead of `bAutoExposureMode` bits. What a camera offers against the
@@ -369,16 +368,23 @@ async fn query_one<P: UvcControlPipe>(
             state.value = cur.clamp(min, max);
         }
         ControlKind::Boolean => {
-            let cur = camera.value(id, GET_CUR).await?;
+            state.max = 1;
             // Linux `uvc_ctrls[]` gives auto-exposure priority and privacy
             // no GET_DEF (UVC makes it optional for them) and reports a
             // default of 0; the other booleans answer it.
             let def = if matches!(id, ControlId::AePriority | ControlId::Privacy) {
                 0
             } else {
-                camera.value(id, GET_DEF).await.unwrap_or(cur)
+                match limit(camera, id, GET_DEF).await {
+                    Ok(def) => def,
+                    Err(_) => {
+                        // It can be set nevertheless (`uvc_ctrl_clamp`).
+                        state.flags |= V4L2_CTRL_FLAG_DISABLED;
+                        return Some(state);
+                    }
+                }
             };
-            state.max = 1;
+            let cur = camera.value(id, GET_CUR).await?;
             state.default = i32::from(def != 0);
             state.value = i32::from(cur != 0);
         }
@@ -635,12 +641,17 @@ mod tests {
 
     /// A control whose limits the camera does not tell is listed, and cannot be set.
     fn smoke_uvc_a_control_without_limits_is_disabled() -> TestResult {
-        // Brightness, whose limits every request asks for, and which refuses them.
+        // Brightness, and the switch for an automatic white balance.
         let camera = Refusing(Some(7));
-        let controls = narf_scheduler::block_on(query_controls(&camera, 0x0100, 2, 1, 0, 0));
-        let [control] = controls.as_slice() else {
-            return TestResult::Fail("the control should be listed");
+        let bits = 1 | 1 << 12;
+        let controls = narf_scheduler::block_on(query_controls(&camera, 0x0100, 2, bits, 0, 0));
+        let [control, switch] = controls.as_slice() else {
+            return TestResult::Fail("the controls should be listed");
         };
+        let switch = &switch.state;
+        if switch.flags & V4L2_CTRL_FLAG_DISABLED == 0 || switch.validate(1) != Ok(1) {
+            return TestResult::Fail("a switch without a default is marked, and can be set");
+        }
         let state = &control.state;
         if state.flags & V4L2_CTRL_FLAG_DISABLED == 0 || (state.min, state.max) != (0, 0) {
             return TestResult::Fail("the control should be marked");
