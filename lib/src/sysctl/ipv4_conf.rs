@@ -3,10 +3,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The settings that IPv4 has for each device (`struct ipv4_devconf`, net/ipv4/devinet.c of
-//! v6.17), by their numbers, as `IFLA_INET_CONF` has them.
-//!
-//! What the stack asks for is in [`super::ipv4`], and those have a file under
-//! `net.ipv4.conf`. A device has the others too: they are kept as they were set, and shown.
+//! v7.4), by their numbers, as `IFLA_INET_CONF` has them. All have a file under
+//! `net.ipv4.conf`. `bootp_relay` and `tag` have no effect, as on Linux: nothing asks for them.
 //! Each network namespace has its `conf.all`, its `conf.default` and its `lo`.
 
 use alloc::borrow::Cow;
@@ -21,7 +19,7 @@ use crate::sync::SharedRegistryLock;
 /// `IPV4_DEVCONF_MAX`: how many settings a device has.
 pub const MAX: usize = 33;
 
-/// Those that the kernel itself speaks of, with their numbers (`IPV4_DEVCONF_*`).
+/// The settings, with their numbers (`IPV4_DEVCONF_*`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Key {
@@ -29,16 +27,36 @@ pub enum Key {
     McForwarding = 2,
     ProxyArp = 3,
     AcceptRedirects = 4,
+    SecureRedirects = 5,
     SendRedirects = 6,
+    SharedMedia = 7,
     RpFilter = 8,
+    AcceptSourceRoute = 9,
+    BootpRelay = 10,
     LogMartians = 11,
+    Tag = 12,
+    ArpFilter = 13,
+    MediumId = 14,
     NoXfrm = 15,
     NoPolicy = 16,
+    ForceIgmpVersion = 17,
+    ArpAnnounce = 18,
+    ArpIgnore = 19,
+    PromoteSecondaries = 20,
+    ArpAccept = 21,
+    ArpNotify = 22,
     AcceptLocal = 23,
     SrcValidMark = 24,
+    ProxyArpPvlan = 25,
     RouteLocalnet = 26,
+    /// Milliseconds, as the next.
+    Igmpv2UnsolicitedReportInterval = 27,
+    Igmpv3UnsolicitedReportInterval = 28,
     IgnoreLinkdown = 29,
+    DropUnicastInL2Multicast = 30,
+    DropGratuitousArp = 31,
     BcForwarding = 32,
+    ArpEvictNocarrier = 33,
 }
 
 /// `ipv4_devconf`, or with `default` `ipv4_devconf_dflt`.
@@ -264,6 +282,24 @@ pub(super) fn both(iface: &str, key: Key) -> (u32, u32) {
     (all, dev.values[key.at()])
 }
 
+/// `IN_DEV_ORCONF`: `key` is on for all devices of the namespace of `iface`, or for itself.
+pub fn either(iface: &str, key: Key) -> bool {
+    let (all, own) = both(iface, key);
+    all != 0 || own != 0
+}
+
+/// `IN_DEV_ANDCONF`: `key` is on for all devices and for `iface`.
+pub fn everywhere(iface: &str, key: Key) -> bool {
+    let (all, own) = both(iface, key);
+    all != 0 && own != 0
+}
+
+/// `IN_DEV_MAXCONF`: the larger of the value for all devices and that of `iface`.
+pub fn larger(iface: &str, key: Key) -> i32 {
+    let (all, own) = both(iface, key);
+    (all as i32).max(own as i32)
+}
+
 /// Set the value at `at` of the device `iface` alone (`ipv4_devconf_set`). Returns the one
 /// that it had.
 fn set_at(net_ns_id: u64, iface: &str, at: usize, v: u32) -> u32 {
@@ -405,6 +441,15 @@ fn tell(net_ns_id: u64, target: Target<'_>, key: Key) {
 /// nobody has set the value. Returns whether the namespace is there.
 pub fn write(net_ns_id: u64, target: Target<'_>, key: Key, v: u32) -> bool {
     let at = key.at();
+    // Those that a device has from its start, whatever `conf.default` says after that.
+    let from_the_start = matches!(
+        key,
+        Key::Forwarding
+            | Key::NoXfrm
+            | Key::NoPolicy
+            | Key::PromoteSecondaries
+            | Key::DropUnicastInL2Multicast
+    );
     let old = match target {
         Target::All if key == Key::Forwarding => return forward_all(net_ns_id, v),
         Target::All => {
@@ -416,8 +461,8 @@ pub fn write(net_ns_id: u64, target: Target<'_>, key: Key, v: u32) -> bool {
         Target::Default => {
             let mut state = STATE.lock();
             let old = state.set_default(net_ns_id, at, v);
-            // `devinet_sysctl_forward` has nothing of it.
-            if key != Key::Forwarding {
+            // `devinet_conf_proc`; `devinet_sysctl_forward` has nothing of it.
+            if !from_the_start {
                 let devices = state.devices.values_mut();
                 let own = devices.filter(|dev| dev.net_ns_id == net_ns_id);
                 for dev in own.filter(|dev| dev.set & (1 << at) == 0) {

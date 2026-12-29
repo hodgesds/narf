@@ -292,7 +292,7 @@ pub mod multipath {
 pub mod ipv4 {
     use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-    use super::ipv4_conf::{self, Key, IGNORE_LINKDOWN_DEVICES, RP_FILTER_DEVICES};
+    use super::ipv4_conf::{self, either, Key, IGNORE_LINKDOWN_DEVICES, RP_FILTER_DEVICES};
 
     /// `net.ipv4.ip_forward`, which Linux aliases to
     /// `net.ipv4.conf.all.forwarding`. Non-zero means: route packets that are
@@ -358,26 +358,20 @@ pub mod ipv4 {
     /// `net.ipv4.conf.default.log_martians`, seeding new devices.
     pub static LOG_MARTIANS_DEFAULT: AtomicU32 = AtomicU32::new(0);
 
-    /// `net.ipv4.conf.all.ignore_routes_with_linkdown`. Kept, and obeyed by
-    /// nothing: only the device's own value counts
-    /// (`IN_DEV_IGNORE_ROUTES_WITH_LINKDOWN` is `IN_DEV_CONF_GET`).
+    /// `net.ipv4.conf.all.ignore_routes_with_linkdown`. On for a device when this or its
+    /// own value is (`IN_DEV_IGNORE_ROUTES_WITH_LINKDOWN` is `IN_DEV_ORCONF`).
     pub static IGNORE_LINKDOWN_ALL: AtomicU32 = AtomicU32::new(0);
 
     /// `net.ipv4.conf.default.ignore_routes_with_linkdown`, seeding new devices.
     pub static IGNORE_LINKDOWN_DEFAULT: AtomicU32 = AtomicU32::new(0);
 
-    /// `IN_DEV_ORCONF`: `key` is on for all devices of the namespace of `iface`, or for
-    /// itself.
-    fn either(iface: &str, key: Key) -> bool {
-        let (all, own) = ipv4_conf::both(iface, key);
-        all != 0 || own != 0
-    }
-
     /// Whether a route out of `iface` goes unused while that has no carrier.
     /// Takes no lock while no device is set so (the Linux default).
     pub fn ignores_routes_with_linkdown(iface: &str) -> bool {
-        IGNORE_LINKDOWN_DEVICES.load(Ordering::Acquire) != 0
-            && device_ignore_linkdown_value(iface) != 0
+        let anywhere = IGNORE_LINKDOWN_DEVICES.load(Ordering::Acquire) != 0
+            || IGNORE_LINKDOWN_ALL.load(Ordering::Relaxed) != 0
+            || IGNORE_LINKDOWN_DEFAULT.load(Ordering::Relaxed) != 0;
+        anywhere && either(iface, Key::IgnoreLinkdown)
     }
 
     /// `IN_DEV_RPFILTER(in_dev)` for `iface`: the larger of `conf.all` and

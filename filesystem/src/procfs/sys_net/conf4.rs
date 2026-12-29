@@ -18,16 +18,50 @@ use super::super::{register_proc, ProcFile};
 use super::conf6::Dir;
 use crate::FsError;
 
-/// The settings that the stack obeys, by the names of their files.
-const KEYS: [(&str, Key); 8] = [
+/// Every setting by the name of its file (`devinet_vars`).
+const KEYS: [(&str, Key); ipv4_conf::MAX] = [
     ("forwarding", Key::Forwarding),
-    ("send_redirects", Key::SendRedirects),
+    ("mc_forwarding", Key::McForwarding),
+    ("bc_forwarding", Key::BcForwarding),
+    ("accept_redirects", Key::AcceptRedirects),
+    ("secure_redirects", Key::SecureRedirects),
+    ("shared_media", Key::SharedMedia),
     ("rp_filter", Key::RpFilter),
+    ("send_redirects", Key::SendRedirects),
+    ("accept_source_route", Key::AcceptSourceRoute),
     ("accept_local", Key::AcceptLocal),
     ("src_valid_mark", Key::SrcValidMark),
-    ("route_localnet", Key::RouteLocalnet),
+    ("proxy_arp", Key::ProxyArp),
+    ("medium_id", Key::MediumId),
+    ("bootp_relay", Key::BootpRelay),
     ("log_martians", Key::LogMartians),
+    ("tag", Key::Tag),
+    ("arp_filter", Key::ArpFilter),
+    ("arp_announce", Key::ArpAnnounce),
+    ("arp_ignore", Key::ArpIgnore),
+    ("arp_accept", Key::ArpAccept),
+    ("arp_notify", Key::ArpNotify),
+    ("arp_evict_nocarrier", Key::ArpEvictNocarrier),
+    ("proxy_arp_pvlan", Key::ProxyArpPvlan),
+    ("force_igmp_version", Key::ForceIgmpVersion),
+    (
+        "igmpv2_unsolicited_report_interval",
+        Key::Igmpv2UnsolicitedReportInterval,
+    ),
+    (
+        "igmpv3_unsolicited_report_interval",
+        Key::Igmpv3UnsolicitedReportInterval,
+    ),
     ("ignore_routes_with_linkdown", Key::IgnoreLinkdown),
+    ("drop_gratuitous_arp", Key::DropGratuitousArp),
+    ("disable_xfrm", Key::NoXfrm),
+    ("disable_policy", Key::NoPolicy),
+    ("promote_secondaries", Key::PromoteSecondaries),
+    ("route_localnet", Key::RouteLocalnet),
+    (
+        "drop_unicast_in_l2_multicast",
+        Key::DropUnicastInL2Multicast,
+    ),
 ];
 
 #[derive(Clone, Debug)]
@@ -118,12 +152,17 @@ impl ProcFile for Conf4 {
         super::super::slice_read(self.show()?.as_bytes(), offset, buf)
     }
 
+    /// `DEVINET_SYSCTL_RO_ENTRY`: only a multicast router changes `mc_forwarding`.
     fn writable(&self) -> bool {
-        true
+        self.key != Key::McForwarding
     }
 
     fn perms(&self) -> u16 {
-        0o644
+        if self.writable() {
+            0o644
+        } else {
+            0o444
+        }
     }
 
     /// `net_ctl_set_ownership`.
@@ -140,6 +179,9 @@ impl ProcFile for Conf4 {
     /// `devinet_conf_proc`, `devinet_sysctl_forward`: both run `proc_dointvec`, which takes
     /// every number.
     fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
+        if !self.writable() {
+            return Err(FsError::ReadOnly);
+        }
         let target = self.target()?;
         let text = core::str::from_utf8(buf).map_err(|_| FsError::InvalidData)?;
         let text = text.trim_matches(|c: char| c.is_whitespace() || c == '\0');
@@ -238,3 +280,85 @@ narf_kernel_test::kernel_test_in!(
     "filesystem/procfs/sys_net",
     conf4_files_belong_to_their_namespace
 );
+
+/// `devinet_vars`, `ipv4_devconf`, `ipv4_devconf_dflt`: every setting has its file, which starts
+/// as on Linux and takes every number, and `mc_forwarding` is there to be read alone. What is
+/// written to `conf.default` reaches the devices, but for four settings.
+fn conf4_has_all_files_of_linux() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    const NET: u64 = 0x7636_00b6;
+    const DEV: &str = "smoke-conf4-c";
+    // Those that do not start at 0, for all and for new devices.
+    let start = |name: &str| match name {
+        "accept_redirects"
+        | "secure_redirects"
+        | "send_redirects"
+        | "shared_media"
+        | "arp_evict_nocarrier" => ("1\n", "1\n"),
+        "accept_source_route" => ("0\n", "1\n"),
+        "igmpv2_unsolicited_report_interval" => ("10000\n", "10000\n"),
+        "igmpv3_unsolicited_report_interval" => ("1000\n", "1000\n"),
+        _ => ("0\n", "0\n"),
+    };
+    let run = || {
+        for (at, (name, key)) in KEYS.into_iter().enumerate() {
+            if KEYS[..at]
+                .iter()
+                .any(|(other, had)| *other == name || *had == key)
+            {
+                return Err("two files are for one setting");
+            }
+            let file = |dir: Dir| Conf4 {
+                dir,
+                key,
+                namespace: Some((NET, (0, 0))),
+            };
+            let dev = file(Dir::Device(String::from(DEV)));
+            let (all, default) = start(name);
+            if file(Dir::All).read() != all.as_bytes()
+                || file(Dir::Default).read() != default.as_bytes()
+                || dev.read() != default.as_bytes()
+            {
+                return Err("a setting does not start as on Linux");
+            }
+            if key == Key::McForwarding {
+                if dev.perms() != 0o444 || dev.write(b"1\n") != Err(FsError::ReadOnly) {
+                    return Err("mc_forwarding can be written");
+                }
+                continue;
+            }
+            if file(Dir::Default).write(b"-7\n").is_err() {
+                return Err("a setting does not take every number");
+            }
+            let stays = matches!(
+                name,
+                "forwarding"
+                    | "disable_xfrm"
+                    | "disable_policy"
+                    | "promote_secondaries"
+                    | "drop_unicast_in_l2_multicast"
+            );
+            if (dev.read() == b"-7\n") == stays {
+                return Err("conf.default does not reach the devices as on Linux");
+            }
+            if dev.write(b"5\n").is_err() || dev.read() != b"5\n" {
+                return Err("a device has not its own value");
+            }
+        }
+        Ok(())
+    };
+    // Not what the initial namespace has by now.
+    let inherit = &narf_lib::sysctl::core::DEVCONF_INHERIT_INIT_NET;
+    let had = inherit.swap(2, core::sync::atomic::Ordering::Relaxed);
+    ipv4_conf::init_namespace(NET, 0);
+    inherit.store(had, core::sync::atomic::Ordering::Relaxed);
+    ipv4_conf::init_device(NET, DEV);
+    let outcome = run();
+    ipv4_conf::forget_device(DEV);
+    ipv4_conf::remove_namespace(NET);
+    match outcome {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+narf_kernel_test::kernel_test_in!("filesystem/procfs/sys_net", conf4_has_all_files_of_linux);

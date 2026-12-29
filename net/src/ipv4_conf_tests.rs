@@ -341,7 +341,7 @@ fn a_namespace_starts_as_it_is_told() -> TestResult {
     const MAKER: u64 = 0x7636_0030;
     const NET: u64 = 0x7636_0032;
     /// Nothing in the stack looks at it.
-    const KEY: Key = Key::ProxyArp;
+    const KEY: Key = Key::Tag;
     let (inherit, initial) = (INHERIT.load(Ordering::Relaxed), conf::all(0, KEY));
     crate::create_network_namespace(MAKER);
     let _ = conf::write(0, Target::All, KEY, 5);
