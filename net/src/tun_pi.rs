@@ -803,7 +803,7 @@ use narf_lib::sync::{shared_arc, with_shared_alloc, SharedRegistryLock};
 
 use crate::gso::{self, Gso, Offload};
 use crate::netdev_notifier as nn;
-use crate::raw_sock::{SkFilterProg, SkFilterSkb};
+use crate::raw_sock::{SkFilterProg, SkFilterSkb, TxTstamp};
 use crate::tcb_map::TcbMap;
 use crate::txq::{TxBackpressure, TxCharge, TxQueue, TxQueueGeometry, TxRefusal};
 use crate::vnet_hdr::{self, VnetHdr};
@@ -1481,6 +1481,7 @@ pub fn tun_set_iff(
         iface::set_dev_type(&name, iface::DevType::POINT_TO_POINT);
     }
     iface::set_send_info(&name, id, tun_hard_start_xmit);
+    iface::set_owned_send_context(&name, id, tun_xmit_frame);
     iface::set_change_carrier(&name, id, tun_net_change_carrier);
     // `tun_get_drvinfo`.
     iface::set_driver_info(
@@ -1922,7 +1923,14 @@ fn tun_hard_start_xmit(
     meta: crate::TxMeta,
     _info: iface::TxSkbInfo,
 ) -> Result<(), ()> {
-    tun_net_xmit(cookie, tun_select_queue(cookie, frame), frame, &meta)
+    let queue = tun_select_queue(cookie, frame);
+    tun_net_xmit(cookie, queue, frame, &meta, None)
+}
+
+/// The same for a frame of its own, which can ask for a time stamp.
+fn tun_xmit_frame(cookie: u64, frame: crate::Frame, meta: crate::TxMeta) -> Result<(), ()> {
+    let queue = tun_select_queue(cookie, frame.payload());
+    tun_net_xmit(cookie, queue, frame.payload(), &meta, frame.tx_tstamp())
 }
 
 /// `__skb_get_hash_symmetric` of a frame with its Ethernet header.
@@ -1979,7 +1987,13 @@ fn tun_select_queue(cookie: u64, frame: &[u8]) -> u16 {
 /// `validate_xmit_skb` and then `tun_net_xmit`: what `meta` leaves to the
 /// device and the readers of this one cannot do is done first. `Err` when the
 /// frame, or a segment of it, is dropped.
-fn tun_net_xmit(cookie: u64, queue: u16, frame: &[u8], meta: &crate::TxMeta) -> Result<(), ()> {
+fn tun_net_xmit(
+    cookie: u64,
+    queue: u16,
+    frame: &[u8],
+    meta: &crate::TxMeta,
+    stamp: Option<&Arc<TxTstamp>>,
+) -> Result<(), ()> {
     if !active() || frame.len() < crate::pkt::ETH_HDR_LEN {
         return Err(());
     }
@@ -1996,7 +2010,7 @@ fn tun_net_xmit(cookie: u64, queue: u16, frame: &[u8], meta: &crate::TxMeta) -> 
         let protocol = crate::raw_sock::tx_protocol(frame);
         let l3 = crate::pkt::ETH_HDR_LEN;
         gso::segment(frame, l3, protocol, &gso, &mut |segment| {
-            let queued = tun_queue_frame(cookie, queue, &segment, Offload::default());
+            let queued = tun_queue_frame(cookie, queue, &segment, Offload::default(), stamp);
             result = result.and(queued);
         })
         .ok_or(())?;
@@ -2005,14 +2019,20 @@ fn tun_net_xmit(cookie: u64, queue: u16, frame: &[u8], meta: &crate::TxMeta) -> 
     if let Some(csum) = offload.csum.filter(|_| !can.csum) {
         let mut whole = frame.to_vec();
         gso::complete_checksum(&mut whole, csum);
-        return tun_queue_frame(cookie, queue, &whole, Offload::default());
+        return tun_queue_frame(cookie, queue, &whole, Offload::default(), stamp);
     }
-    tun_queue_frame(cookie, queue, frame, offload)
+    tun_queue_frame(cookie, queue, frame, offload, stamp)
 }
 
 /// `tun_net_xmit`: run the filters, and queue what they leave of the frame for
 /// the reader of `queue`. `Err` when the frame is dropped.
-fn tun_queue_frame(cookie: u64, queue: u16, frame: &[u8], offload: Offload) -> Result<(), ()> {
+fn tun_queue_frame(
+    cookie: u64,
+    queue: u16,
+    frame: &[u8],
+    offload: Offload,
+    stamp: Option<&Arc<TxTstamp>>,
+) -> Result<(), ()> {
     let queue = usize::from(queue);
     let (kind, name, txflt, classic, ebpf) = {
         let g = DEVS.lock();
@@ -2074,6 +2094,10 @@ fn tun_queue_frame(cookie: u64, queue: u16, frame: &[u8], offload: Offload) -> R
         data: with_shared_alloc(|| data.to_vec()),
         offload: offload.moved(-(start as isize)).cut_to(data.len()),
     };
+    // `skb_tx_timestamp`, whether there is room or not.
+    if let Some(stamp) = stamp {
+        stamp.tx_handed_off();
+    }
     let mut g = DEVS.lock();
     let dev = g.iter_mut().find(|d| d.cookie == cookie).ok_or(())?;
     let size = dev.ring_size;
@@ -2150,7 +2174,7 @@ impl TxBackpressure for TunTx {
         }
         // `skb_orphan`: the frame, and the sender's charge with it, goes when
         // the packet is copied.
-        tun_net_xmit(self.cookie, q, frame.payload(), &meta)
+        tun_net_xmit(self.cookie, q, frame.payload(), &meta, frame.tx_tstamp())
             .map_err(|()| (TxRefusal::Dropped, None))
     }
 
@@ -2164,7 +2188,7 @@ impl TxBackpressure for TunTx {
         if self.tx_queue(q).is_some_and(|txq| txq.is_stopped()) {
             return Err(TxRefusal::Busy);
         }
-        tun_net_xmit(self.cookie, q, frame, &meta).map_err(|()| TxRefusal::Dropped)
+        tun_net_xmit(self.cookie, q, frame, &meta, None).map_err(|()| TxRefusal::Dropped)
     }
 
     fn tx_uses_picked_queue(&self) -> bool {

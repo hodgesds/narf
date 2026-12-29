@@ -759,15 +759,20 @@ impl TxReq {
         network_offset: Option<usize>,
     ) -> (Arc<TxTstamp>, Option<u64>) {
         let hw = self.wants_hw() && dev.takes_tx_timing();
+        // A device without a link header has none to show.
+        let start = match network_offset {
+            Some(at) if !dev.dev_type.has_header && at <= frame.len() => at,
+            _ => 0,
+        };
         self.frame_tstamp_on(
-            frame,
+            &frame[start..],
             DevRef {
                 name: dev.name.clone(),
                 ifindex: dev.ifindex,
                 hatype: dev.hatype(),
             },
             protocol,
-            network_offset,
+            network_offset.map(|at| at - start),
             hw,
         )
     }
