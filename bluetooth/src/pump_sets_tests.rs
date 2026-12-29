@@ -157,6 +157,28 @@ fn smoke_pump_set_that_is_not_in_use() -> TestResult {
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_set_that_is_not_in_use);
 
+/// An instance goes when ADD_EXT_ADV_DATA has data for it that are refused,
+/// and one that is on the air goes off it first.
+fn smoke_pump_refused_data_end_the_set() -> TestResult {
+    run_fixture(|| {
+        let radio = Obedient::powered(EXTENDED)?;
+        radio.set(ADD_ADVERTISING, &instance(1, 0))?;
+        let _ = told(&radio)?;
+        // A record that is longer than the data.
+        let refused = answer(ADD_EXT_ADV_DATA, &[1, 2, 0, 5, 0xFF]).is_empty();
+        if !refused || answer(READ_ADV_FEATURES, &[]).get(8) != Some(&0) {
+            return Err("the instance has stayed with data that are refused");
+        }
+        if told(&radio)? != ("E".into(), alloc::vec![switch(0, 1, 0)])
+            || identity::advertised(0).is_some()
+        {
+            return Err("the instance has gone, and its set is on the air");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_refused_data_end_the_set);
+
 /// A link ends the set that it came of and no other, and that goes on when the
 /// link has ended. A call takes all of them off the air until it has ended, and
 /// an instance that the controller does not go on with is removed.

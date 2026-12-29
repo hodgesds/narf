@@ -856,6 +856,10 @@ pub(super) fn add_data(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
         None
     };
     if let Some(status) = refused {
+        // With the data from before it may be on the air.
+        if adv_sets::used(index) && !adv_sets::overridden(index, id) {
+            let _ = adv_sets::take_off(index, id);
+        }
         with(index, |s| s.remove(id));
         return refuse(status);
     }
