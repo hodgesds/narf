@@ -159,7 +159,8 @@ pub(super) async fn ctrl_query(
         return Ok(Some(errno(EACCES)));
     }
     let turn = dev.lock().control_lock.clone();
-    let _turn = turn.lock().await;
+    let turn = interruptible(turn.lock()).await;
+    let _turn = turn.ok_or(FsError::Restart)?;
     let Ok((length, info)) = control_info(&*units, unit, selector).await else {
         return Ok(Some(errno(ENOENT)));
     };

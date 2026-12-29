@@ -182,7 +182,8 @@ fn take_header(g: &mut VideoDevice, header: &[u8], sof: u16, ns: u64) {
     if length == standard && (!has_scr || *scr == meta.last_scr[..]) {
         return;
     }
-    if room.saturating_sub(meta.blocks.len()) < length + 8 + 2 {
+    let block = length + 8 + 2;
+    if room.saturating_sub(meta.blocks.len()) < block || meta.blocks.try_reserve(block).is_err() {
         meta.failed = true;
         return;
     }

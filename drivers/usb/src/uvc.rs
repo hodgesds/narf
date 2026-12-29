@@ -810,7 +810,8 @@ pub struct UvcDevice {
 pub static UVC_DEVICES: IrqSafeSpinLock<Vec<UvcDevice>> = IrqSafeSpinLock::new(Vec::new());
 
 impl UvcDevice {
-    /// Reassembler configuration for the currently negotiated stream
+    /// What the frames of the currently negotiated stream look like, and the
+    /// bounds that the reassembler holds them to
     /// (#1334): the negotiated `dwMaxVideoFrameSize`, held to what a
     /// frame can have ([`negotiated_frame_limit`]), bounds
     /// accumulation and completes stream-based segments on buffer
@@ -821,11 +822,6 @@ impl UvcDevice {
     /// `bmFramingInfo`. With no negotiation on record the legacy
     /// config is returned (FID/EOF machine, no picture size) — the pump
     /// then behaves exactly as before this lane.
-    pub(crate) fn reassembly_config(&self) -> ReassemblyConfig {
-        self.decoder_config().bounds
-    }
-
-    /// What the frames of the negotiated stream look like.
     pub(crate) fn decoder_config(&self) -> DecoderConfig {
         self.negotiated
             .map_or_else(DecoderConfig::default, |negotiated| {
@@ -2959,7 +2955,8 @@ impl crate::uvc_status::Camera for ListenedCamera {
     }
 
     fn controls(&self, node: usize) -> Option<crate::uvc_status::BoundControls> {
-        bound_controls(uvc_index_for_video_node(node)?)
+        let idx = uvc_index_for_video_node(node).filter(|idx| self.0.contains(idx));
+        bound_controls(idx?)
     }
 
     async fn begin(

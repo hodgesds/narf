@@ -412,8 +412,10 @@ pub(super) async fn ctrl_map(
         ctx.read(arg, &mut b)?;
         (rd_u64(&b, 64), rd_u32(&b, 72))
     };
-    if let Err(e) = add(dev, ctx, &mut b, menu, count).await {
-        return Ok(Some(errno(e)));
+    match add(dev, ctx, &mut b, menu, count).await {
+        Ok(()) => {}
+        Err(ERESTARTSYS) => return Err(FsError::Restart),
+        Err(e) => return Ok(Some(errno(e))),
     }
     if short {
         b[72..88].fill(0); // reserved
@@ -468,7 +470,8 @@ async fn add(
 
     wait_for_controls(dev).await;
     let turn = dev.lock().control_lock.clone();
-    let _turn = turn.lock().await;
+    let turn = interruptible(turn.lock()).await;
+    let _turn = turn.ok_or(ERESTARTSYS)?;
     let known = unit::control_info(&*units, unit, selector).await;
     let (len, info) = known.map_err(|_| ENOENT)?;
     let (bits, offset) = (usize::from(bits), usize::from(offset));

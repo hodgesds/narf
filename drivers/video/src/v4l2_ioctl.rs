@@ -76,8 +76,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
 
 use narf_filesystem::{
-    dma_buf::DmaBufVmap, killable::interruptible, FileOps, FileType, FsError, FsFuture,
-    IoctlContext, MmapLifetime, Mode, Stat, POLL_ERR, POLL_IN, POLL_PRI,
+    dma_buf::DmaBufVmap,
+    killable::{interruptible, killable},
+    FileOps, FileType, FsError, FsFuture, IoctlContext, MmapLifetime, Mode, Stat, POLL_ERR,
+    POLL_IN, POLL_PRI,
 };
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -120,6 +122,8 @@ const EACCES: i64 = 13;
 const ERANGE: i64 = 34;
 const EBADR: i64 = 53;
 const ENOBUFS: i64 = 105;
+/// The request is made again after the signal. [`dispatch`] says so to the caller.
+const ERESTARTSYS: i64 = 512;
 
 /// Encode a negative errno as the `u64` ioctl return value.
 #[inline]
@@ -1771,6 +1775,9 @@ pub fn dispatch<'a>(
         };
         // The caller's memory may take a while to come.
         drop(turn);
+        if ret == errno(ERESTARTSYS) {
+            return Err(FsError::Restart);
+        }
 
         let answers = ret == 0 || is_ext_ctrls(cmd) && ret != errno(ENOTTY);
         if dir & IOC_READ != 0 && answers {
@@ -3124,7 +3131,8 @@ async fn read_control(
 ///
 /// Nothing is sent to the camera ([`ControlOps`]) before all of the request is
 /// found good. What is remembered of a control is what the camera took. One
-/// request has all controls of the camera to itself.
+/// request has all controls of the camera to itself, and a signal ends the wait
+/// for that.
 async fn access_controls(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     op: ExtCtrlOp,
@@ -3138,7 +3146,8 @@ async fn access_controls(
         _ => count,
     };
     let turn = dev.lock().control_lock.clone();
-    let _turn = turn.lock().await;
+    let turn = interruptible(turn.lock()).await;
+    let _turn = turn.ok_or((ERESTARTSYS, count))?;
     for at in 0..wanted.len() {
         let readable = accessible(dev, op, which, wanted, at).await;
         // `uvc_ctrl_check_access` looks no further than the first control that
@@ -3250,8 +3259,13 @@ fn is_restored(id: u32, mapped: bool) -> bool {
 /// stream has them set again. If it refuses, it streams nevertheless.
 async fn restore_controls(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) {
     let dev = controls_of(dev);
+    if dev.lock().set_values.is_empty() {
+        return;
+    }
     let turn = dev.lock().control_lock.clone();
-    let _turn = turn.lock().await;
+    let Some(_turn) = killable(turn.lock()).await else {
+        return;
+    };
     let (node, ops, values) = {
         let g = dev.lock();
         (g.index, g.control_ops, g.set_values.clone())
@@ -3611,7 +3625,9 @@ async fn subscribe_event(
         return errno(EINVAL);
     }
     let turn = dev.lock().control_lock.clone();
-    let _turn = turn.lock().await;
+    let Some(_turn) = interruptible(turn.lock()).await else {
+        return errno(ERESTARTSYS);
+    };
     let initial = flags & V4L2_EVENT_SUB_FL_SEND_INITIAL != 0;
     let _use = initial.then(|| CameraUse::of(dev));
     let value = match initial {
