@@ -221,6 +221,29 @@ impl AllocContext {
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct AllocFlags(u32);
 
+/// As Linux's `%pGg` names a `gfp_t`.
+impl core::fmt::Display for AllocFlags {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:#x}(", self.0)?;
+        let mut separator = "";
+        for (flag, name) in [
+            (Self::NO_FS, "NOFS"),
+            (Self::NO_IO, "NOIO"),
+            (Self::ATOMIC, "ATOMIC"),
+            (Self::MEMALLOC, "MEMALLOC"),
+        ] {
+            if self.contains(flag) {
+                write!(f, "{separator}{name}")?;
+                separator = "|";
+            }
+        }
+        if separator.is_empty() {
+            f.write_str("KERNEL")?;
+        }
+        f.write_str(")")
+    }
+}
+
 impl AllocFlags {
     /// No restriction: may enter filesystem reclaim (Linux `GFP_KERNEL`).
     pub const NONE: Self = Self(0);
