@@ -44,6 +44,7 @@ use crate::tcp::sack::SackBlock;
 use crate::tcp::state_machine::TcpState;
 use crate::tcp::tw;
 use crate::tcp::window::receive_window;
+use alloc::sync::Arc;
 use narf_lib::tcb_arena::TcbArc;
 
 mod comp_sack;

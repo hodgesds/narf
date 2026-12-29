@@ -242,7 +242,7 @@ fn smoke_cgroup_goes_through_many_tasks() -> TestResult {
         }
     }
     let pids = || FIRST..FIRST + COUNT;
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
     with_cgroup(
         "t_many_tasks",
         |cg| {
@@ -285,7 +285,7 @@ fn smoke_cgroup_pids_counts_until_the_process_is_reaped() -> TestResult {
 
     const PID: u64 = 4_100_000_131;
     const LATER: u64 = 4_100_000_132;
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
     super::with_root_controller("pids", "t_pids_zombie", |cg| {
         let result = (|| {
             let child = mkdir(cg, "child")?;
@@ -344,7 +344,7 @@ fn smoke_cgroup_pids_limit_and_its_events() -> TestResult {
     use alloc::vec::Vec;
 
     const PID: u64 = 4_100_000_141;
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
     super::with_root_controller("pids", "t_pids_events", |cg| {
         let result = (|| {
             let write = |value: &str| {
@@ -414,7 +414,7 @@ kernel_test_in!(
 /// one that is read down.
 #[cfg(feature = "cgroup-pids")]
 fn smoke_cgroup_stat_counts_controllers() -> TestResult {
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
     super::with_root_controller("pids", "t_stat_subsys", |cg| {
         let result = (|| {
             let child = mkdir(cg, "child")?;
@@ -524,7 +524,7 @@ fn smoke_cgroup_stat_counts_what_is_dying() -> TestResult {
     use crate::cgroupfs::task_released;
 
     const PID: u64 = 4_100_000_171;
-    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    crate::cgroupfs::register_controller(TcbArc::new(crate::cgroupfs::pids::PidsController));
     super::with_root_controller("pids", "t_dying", |cg| {
         let result = (|| {
             write_attr(cg, "cgroup.subtree_control", b"+pids")

@@ -27,7 +27,6 @@ use alloc::format;
 use alloc::string::String;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;

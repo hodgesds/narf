@@ -2132,7 +2132,7 @@ struct Zombie {
     /// Where it was, which `/proc/<pid>/cgroup` shows on.
     cgroup: Arc<Cgroup>,
     /// The states that count it still ([`ControllerState::counts_zombies`]).
-    counting: TcbVec<Arc<dyn ControllerState>>,
+    counting: TcbVec<TcbArc<dyn ControllerState>>,
     /// The cgroup is not gone before that, nor is what the controllers had for the process,
     /// whatever is removed or turned off (`css_set::dfl_cgrp`, `css_set::subsys`).
     _refs: (Option<Arc<Refs>>, TcbVec<Arc<Css>>),
@@ -3053,7 +3053,7 @@ fn enable_threaded(cg: &Arc<Cgroup>) -> Result<(), FsError> {
 
 /// `kill_css`: `state` is what the controller `name` had for a cgroup that was removed, or
 /// that it was turned off for. The state counts as dying until nobody refers to it.
-fn go_offline(name: &str, state: &Arc<dyn ControllerState>) {
+fn go_offline(name: &str, state: &TcbArc<dyn ControllerState>) {
     let css = dying::kill(state);
     // Pages still charged to a memory cgroup keep uncharging it, and those above it,
     // until they are freed.
