@@ -5594,7 +5594,9 @@ coverage are recorded in
 
 `procfs::sys_net` serves `/proc/sys/net`. The keys below `conf/<device>/` are a
 device's, and those that the socket layer registers for itself
-(`net/core/rps_default_mask`, `net/core/somaxconn`, `net/ipv4/ping_group_range`,
+(`rps_default_mask`, `somaxconn`, `optmem_max`, `txrehash`, `txq_reselection_ms`,
+`tstamp_allow_data` and `bypass_prot_mem` of `net/core`, `net/unix/max_dgram_qlen`,
+`net/ipv4/ping_group_range`,
 `net/ipv4/tcp_*` but `tcp_mem` and `tcp_max_orphans`,
 `net/vsock/child_ns_mode`) are its reader's network
 namespace's; the others hold for the machine, where Linux has them once for each

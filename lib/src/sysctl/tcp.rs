@@ -5,8 +5,8 @@
 // net/core/net_namespace.c (preinit_net_sysctl) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
-//! `net.ipv4.tcp_*` and `net.core.somaxconn`, of which each network namespace has its
-//! own values (`struct netns_ipv4`).
+//! `net.ipv4.tcp_*` and those keys of `net.core` that sockets go by, of which each
+//! network namespace has its own values (`struct netns_ipv4`, `struct netns_core`).
 //!
 //! The values live here because the TCP stack in `narf-net` reads them and
 //! `narf-userspace` publishes them under `/proc/sys`. A connection keeps the
@@ -120,8 +120,8 @@ pub enum CongestionControlError {
 
 macro_rules! tunables {
     ($($(#[$doc:meta])* $field:ident = $default:expr;)*) => {
-        /// What one network namespace has. The names are those of the files without
-        /// `tcp_`, and of `net.core.somaxconn`.
+        /// What one network namespace has. The names are those of the files, without
+        /// `tcp_`.
         #[derive(Debug)]
         pub struct Tunables {
             $($(#[$doc])* pub $field: Value,)*
@@ -162,6 +162,17 @@ macro_rules! tunables {
 tunables! {
     /// `net.core.somaxconn`: the most that listen(2) takes for its backlog.
     somaxconn = 4096;
+    /// `net.core.txrehash`: what `SO_TXREHASH` is for a new socket.
+    txrehash = 1;
+    /// `net.core.txq_reselection_ms`: the milliseconds after which a connection chooses
+    /// the transmit queue of its device again. 0 has it keep the one it chose.
+    txq_reselection_ms = 1000;
+    /// `net.core.tstamp_allow_data`: not 0, a socket whose maker had no CAP_NET_RAW
+    /// gets the packet back with its transmit timestamp.
+    tstamp_allow_data = 1;
+    /// `net.core.bypass_prot_mem`: not 0, what a new socket holds is its memory
+    /// cgroup's alone and does not count against `tcp_mem` and `udp_mem`.
+    bypass_prot_mem = 0;
     /// `tcp_max_syn_backlog`: with [`syncookies`](Self::syncookies) 0, a listener
     /// keeps the last quarter of this many half-open connections for peers that it
     /// knows (`tcp_conn_request`). Set by [`Tunables::size_by`].

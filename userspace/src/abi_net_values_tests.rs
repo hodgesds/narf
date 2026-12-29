@@ -116,7 +116,7 @@ fn smoke_abi_net_values_of_a_namespace() -> TestResult {
         Ok(())
     });
     for ((_, which, _), before) in keys.into_iter().zip(before) {
-        let _ = which.write(0, &format!("{before}"));
+        which.set(0, before);
     }
     result
 }

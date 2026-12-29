@@ -3083,8 +3083,8 @@ The protocol-independent half of `SO_TIMESTAMPING` for every socket family
   `complete_tx_timestamp(name, event)` is `skb_tstamp_tx` with
   `skb_hwtstamps` by cookie; an `event.error` frees the request silently.
   Reports follow `__skb_tstamp_tx` / `__skb_complete_tx_timestamp`
-  (`OPT_TSONLY`, `OPT_STATS`, `OPT_ID`, `net.core.tstamp_allow_data` via
-  `set_tstamp_allow_data`) and reach the `ErrQueue` as `TstampSkb`.
+  (`OPT_TSONLY`, `OPT_STATS`, `OPT_ID`, `net.core.tstamp_allow_data` of the socket's
+  namespace) and reach the `ErrQueue` as `TstampSkb`.
 - `TcpTsMark` / `tcp_ack_tstamp(mark)` and `TcpOptStats::encode()`
   (`tcp_get_timestamping_opt_stats`, 64-bit layout) serve TCP (§3.7).
 - Receive: `sock_recv_timestamp(mode, tsflags, &RxSkbTstamp, data)` and
@@ -3573,8 +3573,11 @@ object goes, whoever removes it, and a refusal is Linux's errno.
 
 ### 3.7a TCP sysctls (`narf_lib::sysctl::tcp`)
 
-`net.ipv4.tcp_*` and `net.core.somaxconn` have a value for each network namespace
-(`struct netns_ipv4`). `narf_lib::sysctl::tcp::of(net_ns_id)` gives those of one, and
+`net.ipv4.tcp_*` and `somaxconn`, `txrehash`, `txq_reselection_ms`,
+`tstamp_allow_data` and `bypass_prot_mem` of `net.core` have a value for each network
+namespace (`struct netns_ipv4`, `struct netns_core`). A connection chooses the transmit
+queue of its device again after `txq_reselection_ms` (`TxBinding`), and what a socket
+holds that began with `bypass_prot_mem` counts for its memory cgroup alone (`SkMem`). `narf_lib::sysctl::tcp::of(net_ns_id)` gives those of one, and
 a connection keeps them as `Tcb::ctl`, so that a segment takes no lock to read one:
 what a namespace changes holds for its connections at once, save what a connection
 takes when it begins (`tcp::tunables::init_sock`: the bounds of its timeout,

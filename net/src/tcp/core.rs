@@ -670,6 +670,16 @@ fn cached_egress_for_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> Option<CachedEgress
 pub struct TxBinding {
     pub queue: u16,
     pub account: Arc<crate::txq::TxAccount>,
+    /// `sk_tx_queue_mapping_jiffies`: when it was chosen (monotonic ns).
+    pub chosen_ns: u64,
+}
+
+impl TxBinding {
+    /// `sk_tx_queue_get`: whether the queue is to be chosen again.
+    fn is_old(&self, now_ns: u64, sysctls: &Namespace) -> bool {
+        let after_ms = sysctls.txq_reselection_ms.get().max(0) as u64;
+        after_ms != 0 && now_ns.saturating_sub(self.chosen_ns) > after_ms * 1_000_000
+    }
 }
 
 /// How long a connection waits for a transmit wake before it probes the
@@ -7327,34 +7337,43 @@ fn unsend(t: &mut Tcb, seq: u32, len: u32, fin: bool) -> bool {
 
 /// The connection's transmit-queue binding, made from the first frame it
 /// sends: `netdev_pick_tx` (XPS, else the driver's `ndo_select_queue`)
-/// maps the flow to a queue once and the connection keeps it
+/// maps the flow to a queue and the connection keeps it
 /// (`sk_tx_queue_set`), so its waits and its byte account are on the
-/// queue its frames actually use.
+/// queue its frames actually use. After `net.core.txq_reselection_ms` it chooses
+/// again; frames that are in the queue it had stay on that one's account.
 fn tx_binding(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
     dev: crate::iface::DevUid,
     driver: &dyn crate::txq::TxBackpressure,
     frame: &[u8],
 ) -> Option<TxBinding> {
+    let now = narf_scheduler::narf_time::monotonic_ns();
     let info = {
         let t = arc.lock();
-        if let Some(bind) = t.tx_bind.clone() {
-            return Some(bind);
+        let kept = t.tx_bind.as_ref().filter(|bind| !bind.is_old(now, &t.ctl));
+        if let Some(bind) = kept {
+            return Some(bind.clone());
         }
         tcb_skb_info(&t)
     };
     let queue = crate::xps::netdev_pick_tx(dev, driver, frame, info);
     let state = driver.tx_queue(queue)?;
     let mut t = arc.lock();
-    let id = t.id;
-    Some(
-        t.tx_bind
-            .get_or_insert_with(|| TxBinding {
-                queue,
-                account: crate::txq::TxAccount::new(id, state),
-            })
-            .clone(),
-    )
+    let same = t
+        .tx_bind
+        .as_mut()
+        .filter(|bind| bind.queue == queue && Arc::ptr_eq(bind.account.queue(), &state));
+    if let Some(bind) = same {
+        bind.chosen_ns = now;
+        return Some(bind.clone());
+    }
+    let bind = TxBinding {
+        queue,
+        account: crate::txq::TxAccount::new(t.id, state),
+        chosen_ns: now,
+    };
+    t.tx_bind = Some(bind.clone());
+    Some(bind)
 }
 
 /// `send_data` through the driver's backpressure contract. On

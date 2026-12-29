@@ -63,9 +63,10 @@
 //! - everything else registered below.
 //!
 //! `net.ipv4.{ip_local_port_range, ip_local_reserved_ports,
-//! ip_unprivileged_port_start}`, `net.ipv4.tcp_*` and `net.core.somaxconn` differ
-//! between network namespaces, which this crate cannot tell apart: `narf-userspace`
-//! registers them (`local_port_files`, `tcp_sysctl`). `tcp_mem` and `tcp_max_orphans`
+//! ip_unprivileged_port_start}`, `net.ipv4.tcp_*` and `net.core.{somaxconn, txrehash,
+//! txq_reselection_ms, tstamp_allow_data, bypass_prot_mem}` differ between network
+//! namespaces, which this crate cannot tell apart: `narf-userspace` registers them
+//! (`local_port_files`, `tcp_sysctl`). `tcp_mem` and `tcp_max_orphans`
 //! are one for the machine and are here.
 //!
 //! ## Write validation
@@ -1086,14 +1087,12 @@ fn smoke_net_values_of_each_namespace() -> TestResult {
         (NetValue::UnixMaxDgramQlen, 10),
     ] {
         let initial = value.get(0);
-        let written = value.write(NET_NS, "1024").and(value.write(NET_NS, "1025"));
+        value.set(NET_NS, 1024);
+        value.set(NET_NS, 1025);
         let changed = value.get(NET_NS);
-        let refused = ["-1", "2147483648", "x", ""]
-            .iter()
-            .all(|text| matches!(value.write(NET_NS, text), Err(FsError::InvalidData)));
         let others = (value.get(0), value.get(NET_NS - 1));
         super::net_values::forget(NET_NS);
-        if written.is_err() || changed != 1025 || !refused {
+        if changed != 1025 {
             return TestResult::Fail("a namespace does not take a number of its own");
         }
         if others != (initial, at_first) || value.get(NET_NS) != at_first {

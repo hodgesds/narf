@@ -14,7 +14,6 @@ use narf_lib::sync::SharedRegistryLock;
 use narf_lib::tcb_arena::TcbVec;
 
 use super::sys_net::{OPTMEM_MAX, UNIX_MAX_DGRAM_QLEN};
-use crate::FsError;
 
 /// One of the numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,14 +64,11 @@ impl NetValue {
         own.map_or(self.at_first(), |entry| entry.value)
     }
 
-    /// `proc_dointvec_minmax` with `SYSCTL_ZERO`: set it from `text`.
-    pub fn write(self, net_ns: u64, text: &str) -> Result<(), FsError> {
-        let value = text.parse::<i32>().ok();
-        let value = value.and_then(|value| u32::try_from(value).ok());
-        let value = value.ok_or(FsError::InvalidData)?;
+    /// Set the number in network namespace `net_ns`.
+    pub fn set(self, net_ns: u64, value: u32) {
         if net_ns == 0 {
             self.of_initial().store(value, Ordering::Relaxed);
-            return Ok(());
+            return;
         }
         let mut changed = CHANGED.lock();
         let own = changed
@@ -86,7 +82,6 @@ impl NetValue {
                 value,
             }),
         }
-        Ok(())
     }
 }
 

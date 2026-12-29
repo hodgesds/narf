@@ -1878,8 +1878,8 @@ pub struct SockOptions {
 
 impl SockOptions {
     /// Those of a new socket (`sock_init_data`, `inet6_create`,
-    /// `tcp_init_sock`, `mptcp_init_sock`), in the host's namespace.
-    fn of_new_socket(domain: u16, kind: u32, protocol: u32) -> Self {
+    /// `tcp_init_sock`, `mptcp_init_sock`) in network namespace `net_ns_id`.
+    fn of_new_socket(domain: u16, kind: u32, protocol: u32, net_ns_id: u64) -> Self {
         let (sndbuf, rcvbuf) = narf_filesystem::procfs::sys_net::socket_buffer_defaults();
         let mut options = Self {
             sndbuf,
@@ -1889,17 +1889,18 @@ impl SockOptions {
             ..Self::default()
         };
         if has_tcp_options(domain, kind, protocol) {
-            options.take_tcp_sysctls(&narf_lib::sysctl::tcp::INITIAL);
+            options.take_tcp_sysctls(&narf_lib::sysctl::tcp::of(net_ns_id));
         }
         options
     }
 
-    /// `tcp_init_sock`: the buffers and the congestion control of a socket that is
-    /// made in the namespace of `sysctls`.
+    /// `tcp_init_sock`, `inet_create`: the buffers, the congestion control and
+    /// `SO_TXREHASH` of a socket that is made in the namespace of `sysctls`.
     fn take_tcp_sysctls(&mut self, sysctls: &narf_lib::sysctl::tcp::Tunables) {
         self.sndbuf = sysctls.wmem[1].unsigned();
         self.rcvbuf = sysctls.rmem[1].unsigned();
         self.tcp_congestion = String::from(sysctls.congestion_control_name());
+        self.ext.txrehash = sysctls.txrehash.get() as u8;
     }
 
     /// TCP_MAXSEG, or the MSS of a socket without it.
@@ -3144,7 +3145,7 @@ impl SocketFile {
         } else {
             SocketState::Fresh
         };
-        let options = SockOptions::of_new_socket(domain, kind, protocol);
+        let options = SockOptions::of_new_socket(domain, kind, protocol, net_ns_id);
         let sndbuf = options.sndbuf as usize;
         let socket = Arc::new_cyclic(|self_weak| Self {
             domain,
@@ -3178,11 +3179,15 @@ impl SocketFile {
             err_rmem: core::sync::atomic::AtomicUsize::new(0),
             // `sk_is_tcp`; `skb_may_tx_timestamp` asks for the opener's
             // CAP_NET_RAW.
-            tstamp: Arc::new(narf_net::sock_tstamp::SockTstamp::new(
-                matches!(domain, AF_INET | AF_INET6) && kind == SOCK_STREAM,
-                crate::handlers::capable(crate::handlers::CAP_NET_RAW),
-                self_weak.clone() as Weak<dyn narf_net::sock_tstamp::ErrQueue>,
-            )),
+            tstamp: {
+                let tstamp = narf_net::sock_tstamp::SockTstamp::new(
+                    matches!(domain, AF_INET | AF_INET6) && kind == SOCK_STREAM,
+                    crate::handlers::capable(crate::handlers::CAP_NET_RAW),
+                    self_weak.clone() as Weak<dyn narf_net::sock_tstamp::ErrQueue>,
+                );
+                tstamp.set_net_ns(net_ns_id);
+                Arc::new(tstamp)
+            },
             send_tscmsg: IrqSafeSpinLock::new(BTreeMap::new()),
             loopback_tx_seq: AtomicU32::new(0),
             tcp_rx_tstamp: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -4375,6 +4380,7 @@ impl SocketFile {
         };
         if let Some(retired) = retired {
             retired.notify();
+            self.tstamp.set_net_ns(id);
             // A socket gets its namespace when it is made, before anyone sets an
             // option on it.
             if has_tcp_options(self.domain, self.kind, self.protocol) {

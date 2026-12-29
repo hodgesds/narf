@@ -5,7 +5,8 @@
 // kernel/sysctl.c (proc_get_long) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
-//! `/proc/sys/net/ipv4/tcp_*` and `/proc/sys/net/core/somaxconn`, which each network
+//! `/proc/sys/net/ipv4/tcp_*` and `somaxconn`, `txrehash`, `txq_reselection_ms`,
+//! `tstamp_allow_data` and `bypass_prot_mem` of `/proc/sys/net/core`, which each network
 //! namespace has its own of. The values are in [`narf_lib::sysctl::tcp`].
 //!
 //! `tcp_mem` and `tcp_max_orphans` are the machine's: `narf-filesystem` has them.
@@ -22,7 +23,7 @@ use narf_lib::sysctl::tcp::{
 use crate::net_sysctl::{NetSysctl, Writers};
 
 const INT_MIN: i64 = i32::MIN as i64;
-const INT_MAX: i64 = i32::MAX as i64;
+pub(crate) const INT_MAX: i64 = i32::MAX as i64;
 const U8_MAX: i64 = u8::MAX as i64;
 /// `proc_dointvec_jiffies`: seconds that fit an int as jiffies (`INT_MAX / HZ`, with
 /// `HZ` 1000).
@@ -65,13 +66,15 @@ fn show(ns: u64, of_file: Number) -> String {
     format!("{}\n", of_file(&of(ns)).get())
 }
 
-/// Take the first number of `text`, if it is within the bounds.
+/// The first number of `text`, if it is within the bounds.
+pub(crate) fn bounded(text: &str, least: i64, most: i64) -> Result<i64, FsError> {
+    let value = number(text).map(|(value, _)| value);
+    let value = value.filter(|value| (least..=most).contains(value));
+    value.ok_or(FsError::InvalidData)
+}
+
 fn store(ns: u64, text: &str, least: i64, most: i64, of_file: Number) -> Result<(), FsError> {
-    let (value, _) = number(text).ok_or(FsError::InvalidData)?;
-    if !(least..=most).contains(&value) {
-        return Err(FsError::InvalidData);
-    }
-    of_file(&of(ns)).set(value);
+    of_file(&of(ns)).set(bounded(text, least, most)?);
     Ok(())
 }
 
@@ -124,6 +127,12 @@ pub(crate) fn install() {
     }
     install! {
         "core/somaxconn", somaxconn, 0, INT_MAX;
+        // `proc_dou8vec_minmax`.
+        "core/txrehash", txrehash, 0, 1;
+        "core/tstamp_allow_data", tstamp_allow_data, 0, 1;
+        "core/bypass_prot_mem", bypass_prot_mem, 0, 1;
+        // `proc_dointvec_ms_jiffies`.
+        "core/txq_reselection_ms", txq_reselection_ms, 0, INT_MAX;
         // `proc_dointvec`.
         "ipv4/tcp_max_syn_backlog", max_syn_backlog, INT_MIN, INT_MAX;
         "ipv4/tcp_challenge_ack_limit", challenge_ack_limit, INT_MIN, INT_MAX;

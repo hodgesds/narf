@@ -154,16 +154,6 @@ pub const SKBTX_ANY_TSTAMP: u8 =
 const EINVAL: i32 = 22;
 const EOPNOTSUPP: i32 = 95;
 
-/// `net.core.tstamp_allow_data` (default 1): a socket without
-/// `CAP_NET_RAW` may receive the looped packet with its timestamp. NARF has
-/// no sysctl node for it yet; tests flip it here.
-static TSTAMP_ALLOW_DATA: AtomicBool = AtomicBool::new(true);
-
-/// Set `net.core.tstamp_allow_data`.
-pub fn set_tstamp_allow_data(allow: bool) {
-    TSTAMP_ALLOW_DATA.store(allow, Ordering::Relaxed);
-}
-
 // ── the socket's state ──────────────────────────────────────────────
 
 /// One `sk_error_queue` skb a timestamp produced
@@ -304,6 +294,8 @@ pub struct SockTstamp {
     tstamp_new: AtomicBool,
     tcp: AtomicBool,
     net_raw: bool,
+    /// `sock_net(sk)`.
+    net_ns_id: AtomicU64,
     sink: Weak<dyn ErrQueue>,
 }
 
@@ -329,8 +321,14 @@ impl SockTstamp {
             tstamp_new: AtomicBool::new(false),
             tcp: AtomicBool::new(tcp),
             net_raw,
+            net_ns_id: AtomicU64::new(0),
             sink,
         }
+    }
+
+    /// The socket is in network namespace `net_ns_id`, and not in the initial one.
+    pub fn set_net_ns(&self, net_ns_id: u64) {
+        self.net_ns_id.store(net_ns_id, Ordering::Relaxed);
     }
 
     /// `READ_ONCE(sk->sk_tsflags)`.
@@ -443,7 +441,11 @@ impl SockTstamp {
 
     /// `skb_may_tx_timestamp(sk, tsonly)`.
     fn may_tx_timestamp(&self, tsonly: bool) -> bool {
-        tsonly || TSTAMP_ALLOW_DATA.load(Ordering::Relaxed) || self.net_raw
+        tsonly || self.net_raw || {
+            let net_ns_id = self.net_ns_id.load(Ordering::Relaxed);
+            let sysctls = narf_lib::sysctl::tcp::of(net_ns_id);
+            sysctls.tstamp_allow_data.is_on()
+        }
     }
 
     /// `sk_clone_lock` → `sock_copy`: an accepted child starts with its

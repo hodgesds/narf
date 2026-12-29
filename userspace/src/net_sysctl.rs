@@ -25,17 +25,23 @@ use crate::namespaces::NetNamespace;
 
 /// Install the numbers of [`narf_filesystem::procfs::net_values`].
 pub(crate) fn install() {
-    use narf_filesystem::procfs::net_values::NetValue::{OptmemMax, UnixMaxDgramQlen};
+    use narf_filesystem::procfs::net_values::NetValue::{self, OptmemMax, UnixMaxDgramQlen};
+    // `proc_dointvec_minmax` with `SYSCTL_ZERO`.
+    fn store(which: NetValue, ns: u64, text: &str) -> Result<(), FsError> {
+        let value = crate::tcp_sysctl::bounded(text, 0, crate::tcp_sysctl::INT_MAX)?;
+        which.set(ns, value as u32);
+        Ok(())
+    }
     let optmem_max = NetSysctl {
         path: "net/core/optmem_max",
         read: |ns| alloc::format!("{}\n", OptmemMax.get(ns)),
-        write: |ns, text| OptmemMax.write(ns, text),
+        write: |ns, text| store(OptmemMax, ns, text),
         append: None,
     };
     let max_dgram_qlen = NetSysctl {
         path: "net/unix/max_dgram_qlen",
         read: |ns| alloc::format!("{}\n", UnixMaxDgramQlen.get(ns)),
-        write: |ns, text| UnixMaxDgramQlen.write(ns, text),
+        write: |ns, text| store(UnixMaxDgramQlen, ns, text),
         append: None,
     };
     optmem_max.register();
