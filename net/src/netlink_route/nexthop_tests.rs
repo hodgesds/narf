@@ -606,3 +606,66 @@ kernel_test_in!(
     "net/nexthop",
     an_object_through_an_own_address_has_its_scope
 );
+
+/// The packets of each member of a group are counted and shown to those who ask for them,
+/// and with NHA_HW_STATS_ENABLE that no device counts its own (`nla_put_nh_group_stats`).
+/// An object that is no group has no such setting.
+fn a_group_counts_the_packets_of_its_members() -> TestResult {
+    const NET: u64 = 0x6e73_72a1;
+    const NHA_OP_FLAGS: u16 = 14;
+    const NHA_GROUP_STATS: u16 = 15;
+    const NHA_HW_STATS_ENABLE: u16 = 16;
+    const NHA_HW_STATS_USED: u16 = 17;
+    const NESTED: u16 = 1 << 15;
+    let shown = |op_flags: u32| {
+        let mut body = body(0, false, 10, &[(NHA_OP_FLAGS, &op_flags.to_ne_bytes())]);
+        body[2] = 0;
+        answers(NET, RTM_GETNEXTHOP, 0, &body).pop()
+    };
+    let word = |value: u32| Some(value.to_ne_bytes().to_vec());
+    with_devices(NET, |oifs| {
+        let on = 1u32.to_ne_bytes();
+        let members = entries(&[(1, 1), (2, 1)]);
+        let counting = [(NHA_GROUP, &members[..]), (NHA_HW_STATS_ENABLE, &on[..])];
+        let oif = oifs[0].to_ne_bytes();
+        let single = [(NHA_OIF, &oif[..]), (NHA_HW_STATS_ENABLE, &on[..])];
+        let made = [
+            add(NET, CREATE, &via4(1, oifs[0])),
+            add(NET, CREATE, &via4(2, oifs[1])),
+            add(NET, CREATE, &body(0, false, 10, &counting)),
+            add(NET, CREATE, &body(AF_INET, false, 3, &single)),
+        ];
+        if made != [0, 0, 0, -EINVAL] {
+            return Err("statistics of a group were refused, or taken for an object that is none");
+        }
+        let group = crate::nexthop::find(NET, 10).ok_or("no group")?;
+        // The first member has the lower half of the hashes.
+        for hash in [0, 1, 2, u32::MAX >> 1] {
+            group.shape.select(None, false, || hash);
+        }
+        let mut counts = Vec::new();
+        for (id, packets) in [(1u32, 3u32), (2, 1)] {
+            let mut entry = Vec::new();
+            for (kind, value) in [(1, id), (2, packets), (3, 0)] {
+                push_rtattr(&mut entry, kind, &value.to_ne_bytes());
+            }
+            push_rtattr(&mut counts, 1 | NESTED, &entry);
+        }
+        let (plain, asked) = (shown(0), shown(3));
+        let of = |message: &Option<Vec<u8>>, kind: u16| {
+            let message = message.as_ref();
+            message.and_then(|message| find_rtattr(message, HDR, kind))
+        };
+        if plain.is_none() || of(&plain, NHA_GROUP_STATS | NESTED).is_some() {
+            return Err("statistics are shown to those who did not ask");
+        }
+        if of(&asked, NHA_GROUP_STATS | NESTED) != Some(counts)
+            || of(&asked, NHA_HW_STATS_ENABLE) != word(1)
+            || of(&asked, NHA_HW_STATS_USED) != word(0)
+        {
+            return Err("the packets of the members are not shown as they were counted");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/nexthop", a_group_counts_the_packets_of_its_members);
