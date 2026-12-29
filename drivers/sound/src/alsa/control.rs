@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_filesystem::{FsFuture, POLL_ERR, POLL_IN, POLL_NVAL, POLL_OUT};
 use narf_lib::{
     readiness::Readiness,
-    sync::IrqSafeSpinLock,
+    sync::{shared_arc, SharedRegistryLock},
     tcb_map::{TcbChunks, TcbMap, TcbQueue},
 };
 mod user;
@@ -30,7 +30,8 @@ struct Events {
 pub(crate) struct Control {
     card: u32,
     id: u64,
-    events: IrqSafeSpinLock<Events>,
+    /// Filled by the driver whose control changed, in its own domain.
+    events: SharedRegistryLock<Events>,
     ready: Readiness,
     active: AtomicBool,
     /// The card was removed.
@@ -44,7 +45,8 @@ impl core::fmt::Debug for Control {
     }
 }
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-static CLIENTS: IrqSafeSpinLock<TcbChunks<Weak<Control>>> = IrqSafeSpinLock::new(TcbChunks::new());
+static CLIENTS: SharedRegistryLock<TcbChunks<Weak<Control>>> =
+    SharedRegistryLock::new(TcbChunks::new());
 /// The file that holds an element locked, and its process.
 #[derive(Clone, Copy)]
 struct Lock {
@@ -52,7 +54,7 @@ struct Lock {
     pid: u32,
 }
 /// The locked elements, by card and number.
-static LOCKS: IrqSafeSpinLock<TcbMap<(u32, u32), Lock>> = IrqSafeSpinLock::new(TcbMap::new());
+static LOCKS: SharedRegistryLock<TcbMap<(u32, u32), Lock>> = SharedRegistryLock::new(TcbMap::new());
 /// `snd_ctl_elem_lock`.
 fn lock(card: u32, num: u32, owner: u64, pid: u32) -> Result<(), FsError> {
     let mut locks = LOCKS.lock();
@@ -160,10 +162,10 @@ impl Drop for Control {
 }
 impl Control {
     pub(crate) fn new(card: u32) -> Arc<Self> {
-        let c = Arc::new(Self {
+        let c = shared_arc(Self {
             card,
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
-            events: IrqSafeSpinLock::new(Events {
+            events: SharedRegistryLock::new(Events {
                 subscribed: false,
                 queue: TcbQueue::new(),
             }),
@@ -171,6 +173,7 @@ impl Control {
             active: AtomicBool::new(false),
             gone: AtomicBool::new(false),
         });
+        narf_memory::debug_assert_shared(&*c);
         CLIENTS.lock().push(Arc::downgrade(&c));
         c
     }

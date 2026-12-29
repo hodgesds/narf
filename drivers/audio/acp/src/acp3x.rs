@@ -522,7 +522,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     };
     let card = narf_drivers_sound::register_hardware_card_at(
         info,
-        Arc::new(Card(dev.clone())),
+        narf_lib::sync::shared_arc(Card(dev.clone())),
         Some(device.addr),
     );
     *CONTROLLER.lock() = Some((dev.clone(), card));

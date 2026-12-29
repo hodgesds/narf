@@ -87,7 +87,7 @@ impl VramClearer {
             !core::mem::replace(&mut state.draining, true)
         };
         if start {
-            narf_scheduler::spawn(self.clone().drain());
+            crate::domain::spawn(self.clone().drain());
         }
         Ok(fence)
     }

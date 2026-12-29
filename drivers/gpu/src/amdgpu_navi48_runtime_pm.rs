@@ -275,6 +275,9 @@ impl Navi48Pm {
     }
 }
 impl RuntimePmOps for Navi48Pm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     /// amdgpu_pmops_runtime_idle: checks, then pm_runtime_autosuspend.
     fn runtime_idle(&self) -> RpmFuture<'_> {
         Box::pin(async {

@@ -235,6 +235,14 @@ fn same(a: &Made, b: &Made) -> bool {
 
 /// Bring `dri/` in step with the registry.
 fn refresh() {
+    // The cards are the drivers' to read; the rows and the files stay behind
+    // for a reader of any domain.
+    let _scope = crate::domain::enter();
+    narf_lib::sync::with_shared_alloc(sync_with_registry);
+}
+
+/// Make and remove device directories until they match the registry.
+fn sync_with_registry() {
     let Some(dri) = dri_dir() else {
         return;
     };

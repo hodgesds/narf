@@ -1351,9 +1351,10 @@ RX. Used by `verification/` to test the contract without hardware.
 
 Every network namespace has its own `lo` (Linux `loopback_net_init`). The
 initial namespace's is the `iface::register_loopback_iface` registration.
-`create_network_namespace(net_ns_id)` is the `setup_net` hook the namespace
-constructor calls, before the namespace is published; it gives the new
-namespace a `lo` at `iface::LOOPBACK_IFINDEX` (1) that is down, has
+`create_network_namespace_from(net_ns_id, creator)` is the `setup_net` hook the
+namespace constructor calls, before the namespace is published, with the namespace
+of the task that asks for it (`create_network_namespace` is the same for the initial
+one). It gives the new namespace its TCP sysctls (§3.7a) and a `lo` at `iface::LOOPBACK_IFINDEX` (1) that is down, has
 `IFF_LOOPBACK` only and no address, with a 64 KiB MTU.
 `release_network_namespace` removes it. `iface::lookup_in(ns, "lo")` and
 `iface::by_index_in(ns, 1)` resolve to it, and so do the device ioctls and
@@ -2650,8 +2651,9 @@ Data past a gap is held in `tcp::socket_buf::RecvBuf` as an ordered map of
 disjoint runs, each charged the memory it takes plus the 576 bytes of an skb's
 own structures (`SKB_TRUESIZE_OVERHEAD`). Together with the in-order data they
 stay within `sk_rcvbuf` (`RecvBuf::can_ingest`), and the same sum counts against
-`tcp_mem`. Past `sk_rcvbuf` `tcp::mem` first joins the runs that touch
-(`tcp_collapse_ofo_queue`); if that is not enough, or past `tcp_mem`, it drops the
+`tcp_mem`. Past `sk_rcvbuf` `tcp::mem` first joins the runs that touch, if an eighth
+of `sk_rcvbuf` was queued since it last did (`tp->rcv_collapse_credit`,
+`tcp_collapse_ofo_queue`); if that is not enough, or past `tcp_mem`, it drops the
 runs furthest from the gap (`tcp_prune_ofo_queue`), and no SACK block names what
 was dropped. The peer's FIN drops all of them. The in-order data of both buffers is
 in pages (`ByteQueue`, lib spec §3.20) and a run is of at most 16 KiB, as segments
@@ -2662,7 +2664,9 @@ IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
 initial sequence number plus one is answered with a reset, one outside the
 64 KiB window the SYN-ACK advertised, with a timestamp that fails PAWS or with
 an echo no SYN-ACK of ours carried with an ACK, a RST that fails any check is
-ignored, and none of these changes the child. A peer that sends its SYN again
+ignored, and none of these changes the child. The acknowledgement number of a RST
+does not count: at exactly the sequence number that comes next it ends the child,
+elsewhere in the window it gets a challenge ACK. A peer that sends its SYN again
 gets the SYN-ACK again at once; another SYN in the window, with or without an
 ACK, is answered with a reset and ends the child (`embryonic_reset`).
 Random bytes come through `ip_output::install_random_hook(fill, ready, stir)`;
@@ -2673,6 +2677,12 @@ from the seeded pool, and `random_ready` whether that is seeded. The hash keys
 behind initial sequence numbers, SYN cookies, ephemeral ports, IP IDs and RPS are
 drawn once (`OnceKey`); one drawn before the pool is seeded is replaced when it
 is.
+The TSval of a segment is a clock of milliseconds plus an offset (`tcp::ts_offset`,
+`OptionsState::ts_offset`), the upper half of the hash whose lower half is in the
+initial sequence number (`secure_tcp_seq_and_ts_off`): two ends of a connection
+always have the same one, SYN cookies and TIME-WAIT included. It is taken off a
+TSecr before that is compared with the clock. `net.ipv4.tcp_timestamps` 1 stands for
+this, 2 for timestamps without the offset and 0 for none.
 With its SYN queue full a listener answers a SYN with a cookie and keeps
 nothing for it (`tcp::syncookies`, Linux `net/ipv4/syncookies.c`): the
 SYN-ACK's sequence number is a keyed hash over the namespace, both ends and
@@ -2712,7 +2722,9 @@ older by up to an RTO, is processed (`tcp_disordered_ack_check`). Challenge
 ACKs, those for an in-window RST among them, and answers to segments that carry
 no data go out at most once per `net.ipv4.tcp_invalid_ratelimit` (500 ms) per
 connection, and challenge ACKs about `net.ipv4.tcp_challenge_ack_limit` (no
-limit) a second for the host. TIME-WAIT answers every segment but a reset and a
+limit) a second for the network namespace: from half the limit to one and a half
+times it, drawn for each second, in the arithmetic of a `u32` as in Linux, so that 0
+stands for a number of all of them. TIME-WAIT answers every segment but a reset and a
 bare ACK at `RCV.NXT` under the same limit, and a reset that fails PAWS does not
 end it (`tcp_timewait_state_process`). `tcp::mib` counts refusals, challenge
 ACKs and the answers held back. The advertised window ends at the furthest edge
@@ -3507,6 +3519,27 @@ object goes, whoever removes it, and a refusal is Linux's errno.
 | list of next hops of an IPv4 route (`fib_info`), neighbour, nexthop, conntrack entry, xfrm state and policy, qdisc, class and filter, bridge `fdb`/`mdb`, vxlan `fdb`, WireGuard peer | no, as in Linux | their own limits |
 | what the kernel makes itself: address or route from an advertisement, device of a driver | no | |
 
+### 3.7a TCP sysctls (`narf_lib::sysctl::tcp`)
+
+`net.ipv4.tcp_*` and `net.core.somaxconn` have a value for each network namespace
+(`struct netns_ipv4`). `narf_lib::sysctl::tcp::of(net_ns_id)` gives those of one, and
+a connection keeps them as `Tcb::ctl`, so that a segment takes no lock to read one:
+what a namespace changes holds for its connections at once, save what a connection
+takes when it begins (`tcp::tunables::init_sock`: the bounds of its timeout,
+reordering, buffers, congestion control). A new namespace has Linux's defaults
+(`tcp_sk_init`), but the buffer sizes and the congestion control of the initial one.
+`tcp_mem` and `tcp_max_orphans` are one for the machine
+(`narf_lib::sysctl::ipv4`).
+
+`narf_lib::sysctl::ipv4::init_memory_limits(free, all)` sets what goes by the memory
+of the machine as `tcp_init` does. Linux's table of established connections has a
+bucket for each 128 KiB, rounded up to a power of two, from 512 to 524288;
+`tcp_max_syn_backlog` is a 128th of that and at least 128, `tcp_max_orphans` half of
+it. `tcp_rmem[2]` (at least 128 KiB, at most 32 MiB) and `tcp_wmem[2]` (64 KiB to
+4 MiB) are a 128th of the free memory. There is no such table here:
+`tcp_ehash_entries` and `tcp_child_ehash_entries` are the size that the limits of a
+namespace go by.
+
 ### 3.7 In-kernel TCP socket calls and errno (`tcp_stack`)
 
 The kernel-TCP socket paths (`SocketState::InetWired` and
@@ -3597,7 +3630,9 @@ flushes at a driver's RX-poll completion. Any TCP option layout is eligible
 when every segment carries the same option bytes; control, urgent,
 fragmented, out-of-order, or non-IP traffic bypasses GRO.
 
-TCP socket buffers start at 256 KiB and autotune as Linux does. Receive:
+TCP socket buffers start with `tcp_rmem[1]` and `tcp_wmem[1]` (`tcp_init_sock`), the
+send buffer has room for the first window at least once the connection is open
+(`tcp_init_buffer_space`), and both autotune as Linux does. Receive:
 `tcp_rcv_space_adjust`/`tcp_rcvbuf_grow` run on every read; once per receiver
 round trip (estimated by `tcp_rcv_rtt_measure_ts` and `tcp_rcv_rtt_measure`)
 a reader that consumed more than in the previous round has its window limit
@@ -3858,6 +3893,36 @@ ACK for data that fills a gap, or part of one, is not delayed.
 `tcp::mib` counts these events per network namespace under Linux's names;
 `/proc/net/netstat` shows all of Linux's `TcpExt` columns, 0 where NARF
 counts nothing.
+
+`tcp::snmp` counts for the `Tcp` line of `/proc/net/snmp`, in `Tunables::mib` of the
+connection's namespace (`narf_lib::sysctl::tcp_mib`), so that a segment takes no lock
+for it. `AttemptFails` has opens that a reset, an error or a timeout ended
+(`tcp_done`) and requests of a listener that a reset or a new SYN did
+(`tcp_check_req`), not those whose SYN-ACK nobody answered nor sockets closed
+before their SYN was answered. `EstabResets` has connections that left ESTABLISHED or
+CLOSE-WAIT for CLOSED (`tcp_set_state`). `InSegs` has every segment, bad ones too,
+`InErrs` those with a wrong checksum or data offset and a SYN in ESTABLISHED,
+`OutSegs` every segment but repeated data and SYNs, a frame that a device cuts as
+the segments it makes, and `RetransSegs` the repeated ones, among them SYN-ACKs, which
+are in both. `CurrEstab` is counted when it is read.
+
+A connection between two sockets of the host counts the segments that it takes on `lo`
+(`tcp::within_host`), each as sent and as received: a SYN, a SYN-ACK and an ACK, or the
+reset that refuses it; data in segments of the MSS that the MTU of `lo` and TCP_MAXSEG
+leave; a FIN and its ACK where an end shuts down or closes. The first segments that a side
+gets are acknowledged at once (`tcp_in_quickack_mode`). After those, and at a side that
+answers, the ACK goes with its data, once the reader has taken all, or more than one
+segment, when half a window waits for it, or after 40 ms. The end of a write that fills no
+segment waits for the ACK of the one before (`tcp_nagle_check`), or up to 200 ms with
+TCP_CORK or MSG_MORE, and is one segment with what is written until then or the FIN; the
+reader has it at once. A reset, with `OutRsts` and `EstabResets`, is what a close with
+unread data, one with SO_LINGER and no time, one with a TCP_LINGER2 below 0 before the
+other end's FIN, `connect(AF_UNSPEC)`, a listener that stops before it accepted, and data
+for a closed socket bring. The probes of an idle connection
+with SO_KEEPALIVE, and of one whose reader leaves no room, are counted with their answers
+when it is used again, ends or the file is read. The connection holds its counters
+and its MSS, and looks at the MTU again only after some MTU has changed, so that data
+takes no lock for this.
 
 When the peer closes its window over data in flight, the retransmissions are
 its window probes: they back off, count as no timeout, and end the connection

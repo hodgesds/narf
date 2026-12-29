@@ -282,7 +282,7 @@ fn spawn_thermal(monitor: power::thermal::Monitor, subscriptions: Vec<ih::Subscr
     let monitor = alloc::sync::Arc::new(narf_lib::mutex::SharedMutex::new(monitor));
     for mut subscription in subscriptions {
         let monitor = monitor.clone();
-        narf_scheduler::spawn(async move {
+        crate::domain::spawn(async move {
             while let Ok(iv) = subscription.wait().await {
                 let outcome = {
                     let mut monitor = monitor.lock().await;

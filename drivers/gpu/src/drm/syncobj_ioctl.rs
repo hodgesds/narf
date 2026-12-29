@@ -651,7 +651,7 @@ impl EventFd {
             Some(fence) if !fence.is_signalled() => {
                 // On any CPU, as Linux runs the callback wherever the fence
                 // signals (`syncobj_eventfd_entry_fence_func`).
-                narf_scheduler::spawn_with_spec(
+                crate::domain::spawn_with_spec(
                     signal_eventfd(fence, self.file),
                     narf_scheduler::TaskSpec::kernel_any(),
                 );
@@ -664,7 +664,7 @@ impl EventFd {
 fn signal_file(file: Arc<dyn FileOps>) {
     if !file.signal_eventfd() {
         // What write(2) does, on whichever CPU the writer runs.
-        narf_scheduler::spawn_with_spec(
+        crate::domain::spawn_with_spec(
             async move {
                 let _ = file.write(0, &1u64.to_le_bytes()).await;
             },
@@ -761,7 +761,7 @@ pub fn dispatch_sync(
 /// handle to the same object.
 #[derive(Debug)]
 pub struct SyncobjFile {
-    core: narf_lib::tcb_arena::TcbArc<SyncObjCore>,
+    core: crate::domain::Owned<narf_lib::tcb_arena::TcbArc<SyncObjCore>>,
 }
 
 impl SyncobjFile {
@@ -775,7 +775,9 @@ impl SyncobjFile {
 /// (`AMDGPU_FENCE_TO_HANDLE_GET_SYNCOBJ_FD`).
 pub fn syncobj_file(core: narf_lib::tcb_arena::TcbArc<SyncObjCore>) -> Arc<dyn FileOps> {
     // Shared header: installed into the caller's fd table.
-    narf_filesystem::ioctl_domain::shared_file(SyncobjFile { core })
+    narf_filesystem::ioctl_domain::shared_file(SyncobjFile {
+        core: crate::domain::owned(core),
+    })
 }
 
 impl FileOps for SyncobjFile {

@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::tcb_map::TcbChunks;
 
 use crate::abs::{ABS_PRESSURE, ABS_TOOL_WIDTH, ABS_X, ABS_Y};
@@ -482,7 +482,7 @@ impl Inner {
 pub struct Mousedev {
     minor: Minor,
     /// Taken after the device's own lock and before that of `mice`.
-    inner: IrqSafeSpinLock<Inner>,
+    inner: SharedRegistryLock<Inner>,
 }
 
 impl core::fmt::Debug for Mousedev {
@@ -499,9 +499,9 @@ impl Mousedev {
         if !is_match(caps) {
             return None;
         }
-        Some(Arc::new(Self {
+        Some(shared_arc(Self {
             minor: MINORS.take()?,
-            inner: IrqSafeSpinLock::new(Inner::new()),
+            inner: SharedRegistryLock::new(Inner::new()),
         }))
     }
 
@@ -597,7 +597,7 @@ struct Mix {
 static MIX_OPENS: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
 
 /// The innermost lock here.
-static MIX: IrqSafeSpinLock<Mix> = IrqSafeSpinLock::new(Mix {
+static MIX: SharedRegistryLock<Mix> = SharedRegistryLock::new(Mix {
     clients: TcbChunks::new(),
     buttons: 0,
     members: Vec::new(),
@@ -697,7 +697,7 @@ impl MouseReader {
     /// `mousedev_open`. `None` if the device is gone, or does not point.
     pub fn open(node: Arc<DeviceNode>) -> Option<Self> {
         let mouse = Arc::clone(node.mouse()?);
-        let readiness = Arc::new(Readiness::new(WRITABLE));
+        let readiness = shared_arc(Readiness::new(WRITABLE));
         let client = Client::new(Arc::clone(&readiness));
         let id = client.id;
         {
@@ -720,7 +720,7 @@ impl MouseReader {
 
     /// The same for `mice`, which opens every device there is.
     pub fn open_mice() -> Self {
-        let readiness = Arc::new(Readiness::new(WRITABLE));
+        let readiness = shared_arc(Readiness::new(WRITABLE));
         let client = Client::new(Arc::clone(&readiness));
         let id = client.id;
         let _opens = MIX_OPENS.lock();

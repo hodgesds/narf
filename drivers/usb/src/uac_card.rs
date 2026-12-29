@@ -465,7 +465,7 @@ pub fn register_card(state: &Arc<UacCardState>) -> Result<u32, SoundError> {
         playback_count: if state.playback.is_some() { 1 } else { 0 },
         capture_count: if state.capture.is_some() { 1 } else { 0 },
     };
-    let device: Arc<dyn PcmDevice> = Arc::new(UsbAudioCard(state.clone()));
+    let device: Arc<dyn PcmDevice> = narf_lib::sync::shared_arc(UsbAudioCard(state.clone()));
     let idx = sound::register_hardware_card(info, device);
     *state.card_index.lock() = Some(idx);
     Ok(idx)
@@ -1334,7 +1334,9 @@ fn spawn_pump(
     let capture = dir.capture;
     let slot = card.slot_id;
     let dci = dir.choice.dci;
-    narf_scheduler::spawn(async move {
+    // The ring and the lease are the stream's, which `/dev/snd` made in the
+    // audio domain.
+    let pump = async move {
         let ctrl = card.xhci();
         loop {
             if !shared.is_current(gen) {
@@ -1365,5 +1367,6 @@ fn spawn_pump(
             }
             narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
         }
-    });
+    };
+    narf_scheduler::spawn_in_domain(pump, narf_lib::id::DomainId::DRIVER_3);
 }

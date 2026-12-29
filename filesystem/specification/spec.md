@@ -1843,7 +1843,14 @@ instance domain at the implementation entry (`enter_instance` /
 `scope_future`). On a stackful task, as every system call is, the
 scope may span a sleep: the domain goes with the task. Elsewhere it
 pins the CPU. A FRAME file's retained state is shared-heap and
-FRAME-reachable from every scope. The census in
+FRAME-reachable from every scope. What the caller keeps leaves the
+domain as shared memory: the file (`shared_file`), a mapping's frame
+list and owner (`shared_mmap_backing`, `shared_lifetime`, and
+`driver_lifetime` for the owner in `mmap_published`), and a returned
+buffer (`shared_vec`, an error and no panic when there is no memory).
+What the file keeps goes into one `InstanceOwned`, which is dropped in
+the instance domain. A `Drop` body cannot do that: the fields of a file
+are dropped after it, when its scope has ended. The census in
 `docs/BUILTIN_DOMAIN_SCOPING.md` ends at zero undeclared. See
 `filesystem/src/ioctl_domain.rs`.
 What a file of the block family (`DRIVER_1`: disks, loop, zram, nbd,
@@ -5315,6 +5322,8 @@ derive protocol in-use, TIME-WAIT, and allocation counts from the same
 namespace-scoped socket snapshots as the protocol tables. The `mem` fields are the
 pages of a protocol in all namespaces, and `orphan` its closed connections
 (`narf_net::sk_mem`, `narf_net::tcp::mem`).
+The `Tcp` line of `/proc/net/snmp` has the counters of the namespace
+(`narf_lib::sysctl::tcp_mib`, `narf_net::tcp::snmp`).
 `/proc/net/netstat` emits positionally paired `TcpExt`, `IpExt`, and
 `MPTcpExt` header/value rows; `TcpExt` has every Linux column, 0 where NARF
 does not count. It consumes the namespace-scoped SNMP snapshot and leaves unavailable
@@ -5612,7 +5621,8 @@ coverage are recorded in
 
 `procfs::sys_net` serves `/proc/sys/net`. The keys below `conf/<device>/` are a
 device's, and those that the socket layer registers for itself
-(`net/core/rps_default_mask`, `net/ipv4/ping_group_range`,
+(`net/core/rps_default_mask`, `net/core/somaxconn`, `net/ipv4/ping_group_range`,
+`net/ipv4/tcp_*` but `tcp_mem` and `tcp_max_orphans`,
 `net/vsock/child_ns_mode`) are its reader's network
 namespace's; the others hold for the machine, where Linux has them once for each
 network namespace. `net/ipv6/conf` is that of the namespace whose task opens a file:

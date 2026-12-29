@@ -45,7 +45,7 @@ use alloc::sync::Arc;
 use core::fmt;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 
 pub use crate::gsc_proxy::DisplayComponent;
 
@@ -107,9 +107,15 @@ impl fmt::Debug for HdcpBinding {
 impl HdcpBinding {
     /// One command and its reply (`mei_cldev_send` then
     /// `mei_cldev_recv`). Returns the reply length.
+    ///
+    /// The display side calls in from the graphics domain, and the MEI side
+    /// queues the message on a link that it shares with its other clients, so
+    /// the exchange allocates shared memory.
     pub fn exchange(&self, command: &[u8], reply: &mut [u8]) -> Result<usize, i32> {
-        self.ops.send(command)?;
-        self.ops.recv(reply)
+        with_shared_alloc(|| {
+            self.ops.send(command)?;
+            self.ops.recv(reply)
+        })
     }
 
     /// The MEI client behind this binding is still connected.
@@ -125,6 +131,7 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// per CSME) and returns the new generation, which
 /// [`unregister_master`] takes.
 pub fn register_master(master: HdcpMaster) -> u64 {
+    narf_memory::debug_assert_shared(&*master.ops);
     let generation = GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
     let old = MASTER.lock().replace((generation, master));
     drop(old);

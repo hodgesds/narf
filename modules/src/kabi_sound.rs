@@ -747,6 +747,8 @@ pub(crate) fn card_register(
     if version != abi::CTL_ABI_VERSION {
         return Err(abi::EPROTO);
     }
+    // The card's capabilities and names are read by the sound core.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     let info = snd_abi::decode_card(info).ok_or(EINVAL)?;
     if info.driver.is_empty()
         || info.id.is_empty()
@@ -841,7 +843,7 @@ pub(crate) fn card_register(
         return Err(ENODEV);
     }
     let generation = NEXT_GENERATION.fetch_add(1, Ordering::AcqRel);
-    let card = Arc::new(ModuleCard {
+    let card = narf_lib::sync::shared_arc(ModuleCard {
         ch: if dev == 0 {
             OpChannel::new_virtual(owner, callback, cookie)
         } else {

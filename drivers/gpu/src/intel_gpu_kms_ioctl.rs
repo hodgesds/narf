@@ -2323,7 +2323,7 @@ pub(crate) async fn dispatch(
                     let queue = queue.clone();
                     // Scheduler admission is infallible (TaskId, not Result);
                     // the independent task survives cancellation of this ioctl.
-                    let _worker = narf_scheduler::spawn_stackful(async move {
+                    let _worker = crate::domain::spawn_stackful(async move {
                         let mut worker = queue::DisplayWorker { display, mode };
                         queue.run(&mut worker).await;
                     });

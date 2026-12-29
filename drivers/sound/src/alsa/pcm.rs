@@ -17,7 +17,7 @@ use narf_filesystem::{FsFuture, MmapLifetime, POLL_ERR, POLL_IN, POLL_NVAL, POLL
 use narf_lib::{
     mutex::{Mutex, MutexGuard},
     readiness::Readiness,
-    sync::IrqSafeSpinLock,
+    sync::{shared_arc, SharedRegistryLock},
     tcb_map::TcbChunks,
 };
 
@@ -44,13 +44,14 @@ const MAX_TRANSFER: usize = 256 * 1024;
 
 /// Page-aligned, zeroed, separately owned memory. User mappings outlive both
 /// HW_FREE and close through FileOps::mmap_lifetime. No Rust references are
-/// ever formed to bytes concurrently writable by userspace.
+/// ever formed to bytes concurrently writable by userspace. A mapping ends
+/// under the rights of its process, so the owner is shared memory.
 #[derive(Debug)]
 struct Pages(narf_io::DmaBuffer);
 impl Pages {
     fn new(len: usize) -> Result<Arc<Self>, FsError> {
         narf_io::alloc_staging(len, narf_lib::id::DomainId::DRIVER_3)
-            .map(|b| Arc::new(Self(b)))
+            .map(|b| shared_arc(Self(b)))
             .map_err(|_| FsError::OutOfMemory)
     }
     fn read(&self, offset: usize, out: &mut [u8]) {
@@ -303,7 +304,12 @@ impl core::fmt::Debug for Pcm {
             .finish()
     }
 }
-static STREAMS: IrqSafeSpinLock<TcbChunks<Weak<Pcm>>> = IrqSafeSpinLock::new(TcbChunks::new());
+/// The open streams, for the pump, for procfs and for the removal of a card.
+/// Each of them runs in its own protection domain, so the streams are shared
+/// memory; what the hardware's driver keeps for one is behind
+/// `crate::domain`.
+static STREAMS: SharedRegistryLock<TcbChunks<Weak<Pcm>>> =
+    SharedRegistryLock::new(TcbChunks::new());
 
 /// Every open stream file.
 fn streams() -> Vec<Arc<Pcm>> {
@@ -474,11 +480,12 @@ fn pump() {
 impl Pcm {
     pub(crate) fn new(card: u32, device: u32, capture: bool) -> Arc<Self> {
         let pcm = Self::unlisted(card, device, capture);
+        narf_memory::debug_assert_shared(&*pcm);
         STREAMS.lock().push(Arc::downgrade(&pcm));
         pcm
     }
     fn unlisted(card: u32, device: u32, capture: bool) -> Arc<Self> {
-        Arc::new(Self {
+        shared_arc(Self {
             card,
             device,
             capture,

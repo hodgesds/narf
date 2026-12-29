@@ -13,7 +13,8 @@ use alloc::vec::Vec;
 use narf_bus::{BarKind, BusDevice, BusDeviceCap, MmioRegion, PcieAddr, PortRegion};
 use narf_capabilities::{Cap, Write};
 use narf_interrupts::SyncHandler;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::id::DomainId;
+use narf_lib::sync::{shared_arc, SharedRegistryLock};
 use narf_power::device_pm::DeviceSuspendError;
 use narf_power::pci_intx::Intx;
 use narf_power::system_pm::{
@@ -138,6 +139,10 @@ pub trait PciCard: Send + Sync + 'static {
 struct Sleeper<T>(Arc<T>);
 
 impl<T: PciCard> AsyncSystemPm for Sleeper<T> {
+    fn domain(&self) -> DomainId {
+        narf_drivers_sound::domain::SOUND
+    }
+
     fn prepare_suspend(&self) -> SystemPmFuture<'_> {
         Box::pin(async {
             narf_drivers_sound::suspend_hardware_card(self.0.index())
@@ -219,7 +224,7 @@ struct Bound<T, C> {
 /// The cards that a driver has bound.
 pub struct Cards<T, C> {
     driver: &'static str,
-    bound: IrqSafeSpinLock<Vec<Bound<T, C>>>,
+    bound: SharedRegistryLock<Vec<Bound<T, C>>>,
 }
 
 impl<T, C> core::fmt::Debug for Cards<T, C> {
@@ -234,7 +239,7 @@ impl<T: PciCard, C> Cards<T, C> {
     pub const fn new(driver: &'static str) -> Self {
         Self {
             driver,
-            bound: IrqSafeSpinLock::new(Vec::new()),
+            bound: SharedRegistryLock::new(Vec::new()),
         }
     }
 
@@ -250,7 +255,7 @@ impl<T: PciCard, C> Cards<T, C> {
     /// The hook runs with interrupts on, since codecs take up to a second to
     /// wake.
     pub fn add(&self, at: PcieAddr, card: Arc<T>, line: Line<C>) {
-        register_async_system_pm(&self.sleeper(at), Arc::new(Sleeper(card.clone())));
+        register_async_system_pm(&self.sleeper(at), shared_arc(Sleeper(card.clone())));
         self.bound.lock().push(Bound { at, card, line });
     }
 
@@ -267,8 +272,13 @@ impl<T: PciCard, C> Cards<T, C> {
         };
         narf_drivers_sound::unregister_hardware_card(card.index());
         unregister_async_system_pm(&self.sleeper(at));
-        card.disconnect();
-        drop(line);
+        // The driver's own state goes away in its own domain, though the bus
+        // lets go of the card.
+        narf_drivers_sound::domain::call(|| {
+            card.disconnect();
+            drop(line);
+            drop(card);
+        });
     }
 
     fn sleeper(&self, at: PcieAddr) -> alloc::string::String {

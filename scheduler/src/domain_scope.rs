@@ -730,25 +730,38 @@ impl Drop for ResumedWindows<'_> {
 /// sleeping inside a poll while the scope pins preemption — a
 /// poll that awaits is fine, the scope ends at `Pending`.
 ///
-/// Not for stackful tasks: a stackful poll switches stacks and
-/// may sleep or be preempted inside the switch, while this guard
-/// and its per-CPU preemption pin live on the executor's stack.
+/// Not a stackful task's own declaration: a stackful poll switches
+/// stacks and may sleep or be preempted inside the switch, while a
+/// scope around it would live on the executor's stack.
 /// Stackful work declares its domain with
 /// `spawn_stackful_in_domain` / `StackfulOptions::declared_domain`,
 /// which enters [`StackfulDomainScope`] on the task's own stack
 /// around each poll. `StackfulOptions::domain` alone still only
 /// stamps the reported domain (the `USERSPACE_K` user-task case).
+/// A stackful task may await a `DomainTask`, though: the scope is
+/// then entered on that task's stack ([`NestedDomainScope`]), with
+/// no preemption pin.
+///
+/// The future is dropped inside `domain` as well. What it captured before the
+/// spawn, a future it was boxed as, and all that a cancelled task still
+/// holds are the domain's memory, while the executor drops a finished task
+/// under its own rights.
 #[derive(Debug)]
 pub struct DomainTask<F> {
     domain: DomainId,
     windows: CarriedWindows,
-    inner: Pin<narf_lib::tcb_arena::TcbBox<F>>,
+    inner: Pin<narf_lib::tcb_arena::TcbBox<DropInDomain<F>>>,
 }
 
 impl<F> DomainTask<F> {
     /// Wrap `f` to run each poll inside `domain`. `FRAME` is a
     /// no-op scope, so an undeclared task runs exactly as before.
+    ///
+    /// Code of another domain that has to await a future of `domain`
+    /// awaits it through this too, a stackful task included: the scope is
+    /// per poll, and the output comes back by value.
     pub fn new(f: F, domain: DomainId) -> Self {
+        let f = DropInDomain::new(f, domain);
         Self {
             domain,
             windows: CarriedWindows::new(),
@@ -763,17 +776,114 @@ impl<F> DomainTask<F> {
     }
 }
 
-impl<F: Future<Output = ()>> Future for DomainTask<F> {
-    type Output = ();
+impl<F: Future> Future for DomainTask<F> {
+    type Output = F::Output;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
         // SAFETY: `inner` is never moved out of the pinned
         // `DomainTask`; projecting the pin to it is the
         // standard structural pinning of the future field.
         let this = unsafe { self.get_unchecked_mut() };
-        let _scope = BuiltinDomainScope::enter(this.domain);
+        let _scope = declared_scope(this.domain);
         let _windows = this.windows.resume();
         this.inner.as_mut().poll(cx)
+    }
+}
+
+/// End in `domain` what the last user of an object has let go of: the requests
+/// of a closed file that a device still works on, a driver whose callback still
+/// runs. For a `Drop` or a removal that has to wait. Returns whether `work` is
+/// over.
+///
+/// It is if the caller may sleep, as a system call and the exit of a process
+/// may: the caller waits, so that nothing of the object is in use when it goes
+/// on, as after `->release` in Linux. Whoever cannot give up the CPU (a poll on
+/// the executor's stack, the holder of a spin lock or of a
+/// [`DeviceLock`](crate::device_lock::DeviceLock), an interrupt) leaves `work` to
+/// a task of `domain`, as `fput` in Linux leaves a file to `delayed_fput`
+/// (`fs/file_table.c`). So `work` owns all that it uses.
+///
+/// Other tasks run while the caller waits, on its CPU too, and `work` may wait for
+/// one of them, but not for something that the caller holds.
+pub fn finish_release<F>(work: F, domain: DomainId) -> bool
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    if !release_waits() {
+        crate::spawn_in_domain(work, domain);
+        return false;
+    }
+    let _scope = declared_scope(domain);
+    crate::block_on_any(work);
+    true
+}
+
+/// Whether [`finish_release`] would wait here: the caller has a stack of its
+/// own and may give up the CPU.
+pub fn release_waits() -> bool {
+    crate::stackful::current_stackful_stack_top() != 0
+        && crate::device_lock::may_run_others()
+        && narf_lib::context::may_sleep()
+}
+
+/// The scope of one poll, or of the drop, of a declared future. `FRAME`
+/// opens none. On a stackful task, which may await a [`DomainTask`], a poll
+/// can sleep, so the scope must be the kind that holds no preemption pin.
+fn declared_scope(domain: DomainId) -> Option<NestedDomainScope> {
+    (domain != DomainId::FRAME).then(|| NestedDomainScope::enter(domain))
+}
+
+/// A future dropped inside `domain`, for the reason that [`DomainTask`]
+/// gives; its polls are the holder's to scope. A stackful task that declares
+/// a domain is one: [`StackfulDomainScope`] covers its polls, and its memory
+/// goes back through RCU, in whatever domain the grace period ends.
+pub(crate) struct DropInDomain<F> {
+    future: core::mem::ManuallyDrop<F>,
+    domain: DomainId,
+}
+
+impl<F> DropInDomain<F> {
+    #[inline]
+    pub(crate) fn new(future: F, domain: DomainId) -> Self {
+        Self {
+            future: core::mem::ManuallyDrop::new(future),
+            domain,
+        }
+    }
+
+    /// The future back, before it was ever polled.
+    pub(crate) fn into_inner(self) -> F {
+        let mut this = core::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is never used or dropped again, so the future is
+        // moved out once.
+        unsafe { core::mem::ManuallyDrop::take(&mut this.future) }
+    }
+}
+
+impl<F: Future> Future for DropInDomain<F> {
+    type Output = F::Output;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
+        // SAFETY: `future` is structurally pinned: it is moved only by
+        // `into_inner`, which takes an unpinned `Self`, and dropped in place.
+        let future = unsafe { self.map_unchecked_mut(|this| &mut *this.future) };
+        future.poll(cx)
+    }
+}
+
+impl<F> core::fmt::Debug for DropInDomain<F> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DropInDomain")
+            .field("domain", &self.domain)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<F> Drop for DropInDomain<F> {
+    fn drop(&mut self) {
+        let _scope = declared_scope(self.domain);
+        // SAFETY: dropped once, here; `into_inner` forgets `self`.
+        unsafe { core::mem::ManuallyDrop::drop(&mut self.future) };
     }
 }
 
@@ -1054,6 +1164,146 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("scheduler/domain", smoke_domain_task_enters_per_poll);
+
+    /// What a declared task captured, or still holds when it is cancelled,
+    /// is dropped inside its domain by both kinds of task, and a future of
+    /// another domain gives its output back by value.
+    fn smoke_domain_task_drops_in_its_domain() -> TestResult {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicU64, Ordering};
+        use core::task::{Context, Poll};
+
+        struct Recorder(Arc<AtomicU64>);
+        impl Drop for Recorder {
+            fn drop(&mut self) {
+                self.0.store(
+                    u64::from(narf_arch::current_domain_byte()),
+                    Ordering::Release,
+                );
+            }
+        }
+        let expected = u64::from(DomainId::DRIVER_2.raw());
+        let mut cx = Context::from_waker(core::task::Waker::noop());
+
+        let seen = Arc::new(AtomicU64::new(u64::MAX));
+        let held = Recorder(seen.clone());
+        let mut parked = alloc::boxed::Box::pin(DomainTask::new(
+            async move {
+                let _held = held;
+                core::future::pending::<()>().await;
+            },
+            DomainId::DRIVER_2,
+        ));
+        if parked.as_mut().poll(&mut cx) != Poll::Pending {
+            return TestResult::Fail("the task did not park");
+        }
+        drop(parked);
+        if seen.load(Ordering::Acquire) != expected {
+            return TestResult::Fail("a cancelled task was dropped outside its domain");
+        }
+
+        let seen = Arc::new(AtomicU64::new(u64::MAX));
+        drop(DropInDomain::new(
+            Recorder(seen.clone()),
+            DomainId::DRIVER_2,
+        ));
+        if seen.load(Ordering::Acquire) != expected {
+            return TestResult::Fail("a stackful task's future was dropped outside its domain");
+        }
+        let seen = Arc::new(AtomicU64::new(u64::MAX));
+        drop(DropInDomain::new(Recorder(seen.clone()), DomainId::DRIVER_2).into_inner());
+        if seen.load(Ordering::Acquire) != u64::from(DomainId::FRAME.raw()) {
+            return TestResult::Fail("a future taken back was not the caller's");
+        }
+
+        let mut answer = alloc::boxed::Box::pin(DomainTask::new(
+            async { narf_arch::current_domain_byte() },
+            DomainId::DRIVER_2,
+        ));
+        if answer.as_mut().poll(&mut cx) != Poll::Ready(DomainId::DRIVER_2.raw()) {
+            return TestResult::Fail("the output of a domain's future did not come back");
+        }
+        if narf_arch::current_domain_byte() != DomainId::FRAME.raw() {
+            return TestResult::Fail("a drop left its scope open");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("scheduler/domain", smoke_domain_task_drops_in_its_domain);
+
+    /// The end of an object is over when a task that may sleep goes on, and is
+    /// left to a task of the domain by one that keeps its CPU. Either way it
+    /// runs, and what it holds is dropped, in the domain.
+    fn smoke_release_waits_where_it_may() -> TestResult {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicU64, Ordering};
+
+        /// Reports the domain that it is dropped in.
+        struct Held(Arc<AtomicU64>);
+        impl Drop for Held {
+            fn drop(&mut self) {
+                let here = 1 << narf_arch::current_domain_byte();
+                self.0.fetch_or(here, Ordering::AcqRel);
+            }
+        }
+        fn work(ended: &Arc<AtomicU64>) -> impl Future<Output = ()> + Send + 'static {
+            let held = Held(ended.clone());
+            async move {
+                let _held = held;
+                narf_time::sleep_ms(2).await;
+            }
+        }
+        const FAULT: u64 = 1 << 32;
+        const WAITED: u64 = 1 << 33;
+        const DONE: u64 = 1 << 34;
+
+        let kept = Arc::new(AtomicU64::new(0));
+        let slept = Arc::new(AtomicU64::new(0));
+        let state = Arc::new(AtomicU64::new(0));
+        let (in_task, in_task_kept, in_task_slept) = (state.clone(), kept.clone(), slept.clone());
+        crate::spawn_stackful_with_spec(
+            async move {
+                let outside = narf_arch::current_domain_byte();
+                let left = {
+                    let _cpu = crate::preempt_disable();
+                    finish_release(work(&in_task_kept), DomainId::DRIVER_3)
+                };
+                let waited = finish_release(work(&in_task_slept), DomainId::DRIVER_3);
+                let ended = in_task_slept.load(Ordering::Acquire) != 0;
+                let mut end = DONE;
+                if waited && ended {
+                    end |= WAITED;
+                }
+                if left || narf_arch::current_domain_byte() != outside {
+                    end |= FAULT;
+                }
+                in_task.store(end, Ordering::Release);
+            },
+            crate::TaskSpec::kernel_any(),
+            crate::StackfulOptions::default(),
+        );
+        let end = narf_time::monotonic_ns() + 2_000_000_000;
+        let over = || {
+            state.load(Ordering::Acquire) != 0
+                && kept.load(Ordering::Acquire) != 0
+                && slept.load(Ordering::Acquire) != 0
+        };
+        while !over() && narf_time::monotonic_ns() < end {
+            let _ = crate::poll_one_round();
+            core::hint::spin_loop();
+        }
+        let in_domain = 1 << DomainId::DRIVER_3.raw();
+        if kept.load(Ordering::Acquire) != in_domain || slept.load(Ordering::Acquire) != in_domain {
+            return TestResult::Fail("a release did not end in its domain");
+        }
+        match state.load(Ordering::Acquire) {
+            end if end == DONE | WAITED => TestResult::Pass,
+            0 => TestResult::Fail("the task did not finish"),
+            end if end & WAITED == 0 => TestResult::Fail("a task that may sleep did not wait"),
+            _ => TestResult::Fail("a task that keeps its CPU waited, or lost its domain"),
+        }
+    }
+    kernel_test_in!("scheduler/domain", smoke_release_waits_where_it_may);
+
     /// Even a gate record claiming every prerequisite cannot close
     /// FRAME on a stack that is not keyed to the domain: the gated
     /// entry verifies the executing stack itself (and then the

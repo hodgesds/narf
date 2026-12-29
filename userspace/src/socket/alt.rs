@@ -504,7 +504,7 @@ impl SocketFile {
                 }
                 match alt_proto::alt_listen(
                     id,
-                    narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize),
+                    narf_lib::sysctl::tcp::of(self.alt_net_ns()).clamp_backlog(backlog as usize),
                 ) {
                     Ok(()) => {
                         wake_alt_socket(id);

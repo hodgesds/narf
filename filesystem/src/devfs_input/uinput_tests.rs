@@ -597,6 +597,66 @@ fn smoke_uinput_force_feedback() -> TestResult {
 }
 kernel_test_in!("filesystem/devfs_input", smoke_uinput_force_feedback);
 
+/// The close of a client's file returns when its effects are erased
+/// (`evdev_release`, `input_ff_flush`): here, when the daemon has said so.
+fn smoke_evdev_close_waits_for_its_effects() -> TestResult {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    run(|| {
+        let (daemon, client) = rumble_daemon(1)?;
+        let effect = FfEffect::rumble(1, 1, 0, 0);
+        let mut upload = client.upload(&effect);
+        check(step(&mut upload).is_none(), "waits")?;
+        let id = daemon.read().map_err(|_| "no request")?[0].2;
+        let _ = daemon.end(uapi::UI_END_FF_UPLOAD, id, 0);
+        check(step(&mut upload) == Some(Ok(0)), "the upload is done")?;
+        drop(upload);
+
+        let Client { file, .. } = client;
+        let closed = alloc::sync::Arc::new(AtomicBool::new(false));
+        let task = closed.clone();
+        narf_scheduler::spawn_stackful_with_spec(
+            async move {
+                drop(file);
+                task.store(true, Ordering::Release);
+            },
+            narf_scheduler::TaskSpec::kernel_any(),
+            narf_scheduler::StackfulOptions::default(),
+        );
+        let turn = || {
+            let _ = narf_scheduler::poll_one_round();
+            core::hint::spin_loop();
+        };
+        let end = narf_time::Deadline::after_ms(2_000);
+        let mut events = Vec::new();
+        while !events.iter().any(|event: &Record| event.0 == EV_UINPUT) {
+            check(!end.expired(), "no erase")?;
+            turn();
+            events.extend(daemon.read().unwrap_or_default());
+        }
+        for _ in 0..100 {
+            turn();
+        }
+        check(
+            !closed.load(Ordering::Acquire),
+            "the close left the effect to somebody else",
+        )?;
+        let id = events.last().ok_or("no erase")?.2;
+        check(
+            daemon.end(uapi::UI_END_FF_ERASE, id, 0) == Ok(0),
+            "UI_END_FF_ERASE",
+        )?;
+        while !closed.load(Ordering::Acquire) {
+            check(!end.expired(), "the close does not return")?;
+            turn();
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "filesystem/devfs_input",
+    smoke_evdev_close_waits_for_its_effects
+);
+
 fn smoke_uinput_destroy_ends_waiting_upload() -> TestResult {
     run(|| {
         let (daemon, client) = rumble_daemon(1)?;

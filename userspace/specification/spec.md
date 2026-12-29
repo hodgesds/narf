@@ -5014,6 +5014,19 @@ and the reserved ports govern every port the kernel picks for a TCP, UDP, SCTP,
 DCCP or MPTCP socket of either family (`narf_net::local_ports`), and
 `IP_LOCAL_PORT_RANGE` narrows it for one socket.
 
+`/proc/sys/net/ipv4/tcp_*` and `/proc/sys/net/core/somaxconn` (`tcp_sysctl.rs`) are
+such sysctls too, over `narf_lib::sysctl::tcp`, but `tcp_mem` and `tcp_max_orphans`,
+which the machine has once. Each takes what Linux's `proc_handler` for it takes, by
+`proc_get_long`; anything else is `EINVAL`. `tcp_congestion_control` is `ENOENT` for
+an algorithm that there is not. `tcp_available_congestion_control`,
+`tcp_ehash_entries` and, outside the initial namespace,
+`tcp_allowed_congestion_control` are 0444, for root too
+(`net_sysctl::Writers`, `EACCES`). An algorithm that the latter does not name takes
+`CAP_NET_ADMIN` over the socket's network namespace (`TCP_CONGESTION`, `EPERM`). A
+TCP socket starts with the buffers and the congestion control of its namespace, and
+`TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`, `TCP_SYNCNT`, `TCP_LINGER2`,
+`TCP_RTO_MAX_MS` and `TCP_RTO_MIN_US` read as its sysctls until they are set.
+
 A followed pathname permission probe of `/proc/<pid>/ns/<flavour>` resolves
 the retained nsfs object, rather than treating its rendered
 `<flavour>:[inode]` text as an ordinary symlink target. `AT_SYMLINK_NOFOLLOW`

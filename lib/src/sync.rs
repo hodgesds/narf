@@ -1384,6 +1384,41 @@ where
     }
 }
 
+/// What `map` makes of each element of the table under `lock`, in order, into
+/// storage reserved outside the lock: the locked section never allocates, as
+/// long as `map` does not. A list of any length can be read this way. Under
+/// the lock an allocation may not wait or map memory, and in a driver domain
+/// the largest that is kept ready for that is 32 KiB.
+pub fn collect_pre_reserved<L, T, U>(
+    lock: &IrqSafeSpinLock<L>,
+    table: impl Fn(&L) -> &[T],
+    map: impl Fn(&T) -> U,
+) -> alloc::vec::Vec<U> {
+    loop {
+        let len = table(&lock.lock()).len();
+        let mut out = alloc::vec::Vec::new();
+        if out.try_reserve_exact(len).is_err() {
+            // Fall back to the allocating copy rather than fail a
+            // snapshot the old code served.
+            return table(&lock.lock()).iter().map(&map).collect();
+        }
+        let guard = lock.lock();
+        let elements = table(&guard);
+        if elements.len() > out.capacity() {
+            continue;
+        }
+        out.extend(elements.iter().map(&map));
+        return out;
+    }
+}
+
+/// [`vec_snapshot_pre_reserved`] for a TCB-arena registry.
+pub fn tcb_vec_snapshot_pre_reserved<T: Clone>(
+    lock: &IrqSafeSpinLock<crate::tcb_arena::TcbVec<T>>,
+) -> alloc::vec::Vec<T> {
+    collect_pre_reserved(lock, |elements| elements.as_slice(), T::clone)
+}
+
 /// [`vec_reserve_outside_lock`] for a [`SharedRegistryLock`]: the
 /// spare storage is allocated in shared (FRAME-keyed) memory with no
 /// lock held, so the swapped-in buffer stays shared whoever called,

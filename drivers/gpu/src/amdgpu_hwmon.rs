@@ -170,6 +170,8 @@ pub(crate) fn publish(
     names: Vec<&'static str>,
     show: fn(&'static str) -> Result<String, narf_filesystem::FsError>,
 ) -> Option<u32> {
+    // The shows read the driver's state: they run in the domain that adds them.
+    let _scope = crate::domain::enter();
     let (node, index) = register_node()?;
     for name in names {
         narf_filesystem::sysfs::kobject_add_fallible_attr(&node, name, move || show(name));
@@ -200,6 +202,7 @@ pub(crate) fn publish_writable(
     store: fn(&'static str, &[u8]) -> Result<(), narf_filesystem::FsError>,
 ) -> Option<u32> {
     use narf_filesystem::sysfs::{kobject_add_fallible_attr, kobject_add_fallible_writable_attr};
+    let _scope = crate::domain::enter();
     let (node, index) = register_node()?;
     for name in names {
         if writable.contains(&name) {
@@ -233,6 +236,7 @@ pub(crate) fn publish_under_device(
         get_or_create_child, kobject_add_attr, kobject_add_fallible_attr,
         kobject_add_fallible_writable_attr,
     };
+    let _scope = crate::domain::enter();
     let hwmon_dir = get_or_create_child(parent, "hwmon");
     let node = get_or_create_child(&hwmon_dir, &format!("hwmon{index}"));
     kobject_add_attr(&node, "name", || "amdgpu\n".into());

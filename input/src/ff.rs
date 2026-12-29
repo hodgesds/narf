@@ -23,7 +23,7 @@ use core::ops::Range;
 use core::pin::Pin;
 
 use narf_lib::mutex::Mutex;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, with_shared_alloc, SharedRegistryLock};
 use narf_time::timer::{
     jiffies, jiffies_to_ns, msecs_to_jiffies, timer_reduce, TimerList, TimerRef,
 };
@@ -285,7 +285,7 @@ pub struct FfDevice {
     native: CapBitmap,
     /// `ff->mutex`: held for the length of an upload or erase.
     changing: Mutex<()>,
-    slots: IrqSafeSpinLock<Vec<Option<Slot>>>,
+    slots: SharedRegistryLock<Vec<Option<Slot>>>,
 }
 
 impl core::fmt::Debug for FfDevice {
@@ -301,6 +301,7 @@ impl FfDevice {
     /// are the `ffbit` of `caps`. Declares `EV_FF`, and rumble on a device
     /// that can stand a periodic effect in for it.
     pub fn new(caps: &mut DeviceCaps, max_effects: u16, driver: Arc<dyn FfDriver>) -> Self {
+        narf_memory::debug_assert_shared(&*driver);
         let native = caps.ffbit.clone();
         caps.declare_ff();
         if native.get(FF_PERIODIC) {
@@ -311,7 +312,9 @@ impl FfDevice {
             supported: caps.ffbit.clone(),
             native,
             changing: Mutex::new(()),
-            slots: IrqSafeSpinLock::new((0..max_effects.min(MAX_EFFECTS)).map(|_| None).collect()),
+            slots: SharedRegistryLock::new(with_shared_alloc(|| {
+                (0..max_effects.min(MAX_EFFECTS)).map(|_| None).collect()
+            })),
         }
     }
 
@@ -343,8 +346,8 @@ impl FfDevice {
         }
 
         let _serial = self.changing.lock().await;
-        // Linux erases these before the close that ended their client
-        // returns, so a program that opens the device again finds room.
+        // The close that ended their client may have left these to a task. A
+        // program that opens the device again finds room all the same.
         self.erase_closed().await;
         let old = self.claim(&mut effect, owner)?;
         self.driver.upload(effect, old).await?;
@@ -756,7 +759,7 @@ impl Mixer {
 /// Force feedback for hardware without effect memory.
 pub struct Memless {
     sink: Arc<dyn RumbleSink>,
-    mixer: IrqSafeSpinLock<Mixer>,
+    mixer: SharedRegistryLock<Mixer>,
 }
 
 impl core::fmt::Debug for Memless {
@@ -766,7 +769,7 @@ impl core::fmt::Debug for Memless {
 }
 
 /// Every memless device, for the timer they share.
-static MEMLESS: IrqSafeSpinLock<Vec<Weak<Memless>>> = IrqSafeSpinLock::new(Vec::new());
+static MEMLESS: SharedRegistryLock<Vec<Weak<Memless>>> = SharedRegistryLock::new(Vec::new());
 static MEMLESS_TIMER: TimerList = TimerList::new(memless_timer, 0);
 
 /// `ml_effect_timer`, for whichever devices are due.
@@ -795,9 +798,10 @@ impl Memless {
     /// `input_ff_create_memless` for a device that rumbles: declares the
     /// effects this can play on it and returns its slots.
     pub fn attach(caps: &mut DeviceCaps, sink: Arc<dyn RumbleSink>) -> FfDevice {
-        let device = Arc::new(Self {
+        narf_memory::debug_assert_shared(&*sink);
+        let device = shared_arc(Self {
             sink,
-            mixer: IrqSafeSpinLock::new(Mixer::new()),
+            mixer: SharedRegistryLock::new(Mixer::new()),
         });
         {
             let mut devices = MEMLESS.lock();

@@ -6495,7 +6495,7 @@ fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusD
     // the callbacks receive none.
     narf_power::device_pm::register_device_pm_ops(
         &ctrl_name,
-        alloc::sync::Arc::new(NvmePm { instance, cap }),
+        narf_lib::sync::shared_arc(NvmePm { instance, cap }),
     );
     // `/dev/nvme<C>`: admin passthrough (smartctl / nvme-cli) for this
     // controller. devfs gates it on every one of its namespaces being

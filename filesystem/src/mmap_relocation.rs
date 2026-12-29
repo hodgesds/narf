@@ -183,6 +183,8 @@ pub fn revoke(
     census: DeviceAliasCensus,
     refault: Arc<dyn DeviceFrameRefault>,
 ) -> Result<DeviceFrameRevocation, FsError> {
+    // The fault path of every address space keeps it.
+    narf_memory::debug_assert_shared(&*refault);
     let hook = *REVOCATION.lock();
     if let Some(hook) = hook {
         return hook(start, len, census, refault);
