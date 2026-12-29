@@ -3773,7 +3773,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
     is rolled back included, `mprotect`, a write fault's copy, KSM, NUMA hints,
     compaction and migration;
   - when the page stays in its object: munmap, MAP_FIXED, a truncate zap and
-    `MADV_GUARD_INSTALL` over SHARED mappings;
+    `MADV_GUARD_INSTALL` over SHARED mappings, and reclaim that takes a page of
+    shared memory from a mapping (`unmap_shmem_page`);
   - when a fault may fill the address again and no VMA transaction is held:
     reclaim of `MADV_FREE` pages;
   - when a present leaf loses write access: fork, one that fails included,
@@ -4262,7 +4263,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   reclaim marks it under the file's lock; from then on nobody gets it to map it or to write
   to it. It unmaps the page from every address space that the reverse map names, with the
   translations retired on every CPU, and goes on only if the file and reclaim alone have a
-  reference and there is no pin. Then it writes the frame, and puts the entry of the slot in
+  reference and there is no pin. So a mapping that has the page without an owner keeps it
+  in memory: that of a fork child which has not touched it, or one with a guard marker there. Then it writes the frame, and puts the entry of the slot in
   the page's place, unless somebody asked for the page meanwhile, who then has it back. A
   store through any mapping is therefore in the frame before that is written. A mapping
   that has the page locked, a pin, and a use since the last look keep the page. Reading
