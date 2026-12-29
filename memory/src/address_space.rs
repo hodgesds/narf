@@ -11875,7 +11875,13 @@ impl AddressSpace {
                     SwapInClaim::Busy => {}
                     SwapInClaim::Batch(batch) => {
                         // SAFETY: forwarded caller contract.
-                        return unsafe { self.serve_swap_fault(v, batch, write, fault_task) };
+                        let served = unsafe { self.serve_swap_fault(v, batch, write, fault_task) };
+                        match served {
+                            // The swap cache has another page for it by now, or is busy
+                            // with this one: look anew, as above.
+                            Err(AddressSpaceError::InSwap) if wait.pause() || !wait.gave_up() => {}
+                            served => return served,
+                        }
                     }
                 }
             }
@@ -15114,10 +15120,8 @@ impl AddressSpace {
             stats.shmem_resident_pages = regions.acct.shmem_resident_pages;
             stats.stack_bytes = regions.acct.stack_bytes;
             stats.exec_bytes = stats.exec_bytes.saturating_add(regions.acct.exec_bytes);
-            stats.swapped_pages = (regions
-                .swap_pages
-                .len()
-                .saturating_sub(regions.swap_poisoned)) as u64;
+            let swapped = regions.swap_pages.len();
+            stats.swapped_pages = swapped.saturating_sub(regions.swap_poisoned) as u64;
             stats.writable_nonexec_bytes = stats
                 .writable_nonexec_bytes
                 .saturating_add(regions.acct.wnx_bytes);

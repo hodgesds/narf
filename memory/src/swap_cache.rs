@@ -501,9 +501,13 @@ fn get_or_add(entry: SwapPte, ahead: usize) -> Result<(CachedPage, bool), SwapEr
         })?;
         let phys = frame.start_address();
         if !make_room(phys) {
-            // The kernel itself has no page left. The access is made again.
+            let node = node_for_phys(phys.raw());
             crate::frame::free_frame(frame);
-            return Err(SwapError::Busy);
+            // The kernel itself has no page left. The needed page waits for reclaim, as when
+            // there is none for it.
+            let ticket = (ahead == 0).then(|| crate::reclaim::request_cycle_ticket(node));
+            let ticket = ticket.flatten();
+            return Err(ticket.map_or(SwapError::MapFailed, SwapError::ReclaimPressure));
         }
         let added = insert(&mut SWAP.lock(), entry, phys);
         if added {
