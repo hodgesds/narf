@@ -1779,7 +1779,10 @@ pub fn find_video_streaming_endpoints(cfg: &[u8]) -> Vec<UvcStreamingEndpoint> {
             let ep_num = ep_addr & 0x0f;
             if ep_addr & 0x80 != 0 && ep_num != 0 {
                 let raw_max_packet = u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]);
-                let max_packet_size = raw_max_packet & 0x07ff;
+                let companion = crate::xhci::companion_after(cfg, i);
+                // An eUSB2 endpoint with double bandwidth has its packets there.
+                let packet = companion.and_then(|companion| companion.double_packet);
+                let max_packet_size = packet.unwrap_or(raw_max_packet) & 0x07ff;
                 let transactions_per_interval = if transport == UvcStreamingTransport::Isochronous {
                     (((raw_max_packet >> 11) & 0x03) + 1) as u8
                 } else {
@@ -1802,7 +1805,7 @@ pub fn find_video_streaming_endpoints(cfg: &[u8]) -> Vec<UvcStreamingEndpoint> {
                             u32::from(max_packet_size)
                         },
                         interval: cfg[i + 6],
-                        companion: crate::xhci::companion_after(cfg, i),
+                        companion,
                     });
                 }
             }

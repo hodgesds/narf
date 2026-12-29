@@ -106,7 +106,7 @@ const CONFIG_BUF: usize = 4096;
 /// Largest single transfer the datapath accepts (`MAX_TRANSFER`).
 const MAX_TRANSFER: usize = 4096;
 /// The same for one of an isochronous endpoint (`MAX_INTERVAL`).
-const MAX_INTERVAL: usize = 48 * 1024;
+const MAX_INTERVAL: usize = 192 * 1024;
 /// Streaming transfers kept posted: the xHCI isochronous pipeline depth.
 const TD_DEPTH: usize = 4;
 /// Consecutive failed transfers after which a bulk stream has ended. Packets

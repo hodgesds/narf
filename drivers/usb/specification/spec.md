@@ -1228,10 +1228,15 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   (`uvc_parse_vendor_control`).
 - `find_video_streaming_endpoints(config)` returns each UVC bulk/isochronous IN
   endpoint with its owning interface and alternate setting. What an isochronous one
-  carries is what its SuperSpeed companion descriptor says, or its packets of a
-  microframe (`negotiate::interval_payload`, `usb_endpoint_max_periodic_payload`), up
-  to 48 KiB in a transfer; the Isoch TRB has the burst counts of
-  `xhci_queue_isoc_tx` (`drivers/usb/src/xhci/burst.rs`).
+  carries is what its SuperSpeed, SuperSpeedPlus or eUSB2 companion descriptor says, or
+  its packets of a microframe (`negotiate::interval_payload`,
+  `usb_endpoint_max_periodic_payload`), up to 192 KiB in a transfer. The TRBs of a
+  transfer are those of `xhci_queue_isoc_tx` (`burst::Td`): none crosses a 64 KiB
+  boundary, the first has the burst counts, a short packet is told at each, and the
+  controller gets all of them at once. The transfer ends with the first event of any of
+  them (`process_isoc_td`). `xhci::context_params` makes the Endpoint Context as
+  `xhci_endpoint_init` does: no Mult at a controller with large intervals, and double
+  bandwidth of an eUSB2 endpoint only at a controller that has it.
   `select_video_streaming_iso_endpoint(endpoints, payload)` chooses the smallest
   alternate that satisfies the PROBE-accepted payload; when no isochronous
   alternate qualifies, activation falls back to

@@ -164,9 +164,10 @@ pub fn __reset_host_for_test() {
 
 /// Largest single transfer or control data stage. One xHCI endpoint page.
 pub const MAX_TRANSFER: usize = 4096;
-/// Largest isochronous IN transfer: what a SuperSpeed endpoint sends in one service
-/// interval, three bursts of 16 packets of 1024 bytes.
-pub const MAX_INTERVAL: usize = 48 * 1024;
+/// Largest isochronous IN transfer: what an endpoint sends in one service interval. A
+/// SuperSpeed one has up to 48 KiB, three bursts of 16 packets of 1024 bytes; one of
+/// SuperSpeedPlus says itself how much it has.
+pub const MAX_INTERVAL: usize = 192 * 1024;
 /// Largest configuration descriptor copied to a module.
 pub const MAX_CONFIG_DESCRIPTOR: usize = 4096;
 /// Most endpoints one `configure` request may name (DCI 2..=31).

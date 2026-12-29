@@ -94,7 +94,7 @@ impl Xhci {
 
 #[cfg(feature = "kernel-test")]
 mod tests {
-    use super::super::bulk_owner::{Direction, Endpoint, Error, IsochPool, State};
+    use super::super::bulk_owner::{Direction, Endpoint, Error, IsochPool, Posted, State};
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -129,7 +129,7 @@ mod tests {
         // All that an isochronous endpoint has in flight ends at once.
         let mut pool = IsochPool::new();
         for (slot, trb) in [(1, 0x2000), (2, 0x2010)] {
-            let begun = pool.begin_on(slot, id, Direction::In, 512, || trb);
+            let begun = pool.begin_on(slot, id, Direction::In, 512, || Posted::one(trb));
             if begun.is_err() {
                 return TestResult::Fail("a packet should begin");
             }

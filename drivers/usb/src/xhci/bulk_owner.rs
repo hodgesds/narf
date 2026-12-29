@@ -32,6 +32,49 @@ pub enum Error {
     Completion(u8),
 }
 
+/// The most TRBs that a TD has before its last one: a service interval of
+/// [`super::burst::MAX_INTERVAL`] bytes in pieces that end at 64 KiB boundaries.
+pub(super) const MOST_BEFORE: usize = 3;
+
+/// Where a TD is on its ring. Its last TRB, the one with IOC, stands for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Posted {
+    pub last: u64,
+    /// The TRBs before it, in order, with the bytes of each; the rest is zero.
+    pub before: [(u64, u32); MOST_BEFORE],
+}
+impl Posted {
+    /// A TD of the one TRB at `trb`.
+    pub const fn one(trb: u64) -> Self {
+        Self {
+            last: trb,
+            before: [(0, 0); MOST_BEFORE],
+        }
+    }
+
+    fn earlier(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
+        self.before.iter().copied().filter(|&(trb, _)| trb != 0)
+    }
+
+    /// The bytes of a TD of `length` bytes before the TRB at `trb`, and in that TRB.
+    /// `None` if the TRB is not one of the TD.
+    fn place(&self, trb: u64, length: usize) -> Option<(usize, usize)> {
+        let mut ahead = 0;
+        for (one, bytes) in self.earlier() {
+            if one == trb {
+                return Some((ahead, bytes as usize));
+            }
+            ahead += bytes as usize;
+        }
+        (self.last == trb).then(|| (ahead, length.saturating_sub(ahead)))
+    }
+}
+
+/// The TRB that a Transfer Event names.
+fn origin(event: &[u32; 4]) -> u64 {
+    (u64::from(event[0]) | u64::from(event[1]) << 32) & !15
+}
+
 #[derive(Debug)]
 pub struct Token {
     generation: u64,
@@ -42,6 +85,7 @@ pub struct Token {
     /// endpoint ring (#833).
     stream: u32,
     trb: u64,
+    posted: Posted,
     length: usize,
     direction: Direction,
 }
@@ -65,12 +109,11 @@ impl Token {
         self.direction
     }
     pub(super) fn matches(&self, event: &[u32; 4]) -> bool {
-        let pointer = u64::from(event[0]) | u64::from(event[1]) << 32;
         event[3] & (0x3f << 10) == 32 << 10
             && event[3] & (1 << 2) == 0 // This TD never uses Event Data.
             && event[3] >> 24 == u32::from(self.slot)
             && event[3] & (0x1f << 16) == u32::from(self.endpoint) << 16
-            && pointer & !15 == self.trb
+            && self.posted.place(origin(event), self.length).is_some()
     }
 }
 
@@ -104,6 +147,9 @@ struct Pending {
     completion: super::completion::Latch,
     serial: u64,
     trb: u64,
+    posted: Posted,
+    /// The last TRB of a TD that ended before it had its event too.
+    closed: bool,
     poisoned: bool,
     stopping: bool,
 }
@@ -114,6 +160,9 @@ pub(super) struct State {
     pending: Option<Pending>,
     /// Bytes that the last TD had moved when the device stalled it.
     stalled_after: usize,
+    /// The last TRB of a TD that ended at an earlier one. A controller may still have
+    /// an event for it, which belongs to no TD.
+    behind: Option<u64>,
 }
 impl State {
     pub const fn new() -> Self {
@@ -121,6 +170,7 @@ impl State {
             next: 1,
             pending: None,
             stalled_after: 0,
+            behind: None,
         }
     }
     pub fn stalled_after(&self) -> usize {
@@ -150,6 +200,7 @@ impl State {
             endpoint: pending.identity.dci,
             stream: pending.identity.stream,
             trb: pending.trb,
+            posted: pending.posted,
             length: 0,
             direction: Direction::In,
         })
@@ -160,21 +211,39 @@ impl State {
     /// stopping quarantine: the isoch pool applies quarantine
     /// only after no slot matched exactly, so a stopping TD never
     /// swallows a sibling's genuine completion (#2060).
+    ///
+    /// A TD of several TRBs ends with the first event of any of them, a short packet or
+    /// an error (`process_isoc_td`); what its last TRB says after that changes nothing.
     pub(super) fn record_exact(&mut self, event: super::event_wait::Event) -> bool {
         let Some(pending) = self.pending.as_mut() else {
             return false;
         };
-        if super::completion::transfer_matches(
-            &event,
-            pending.identity.slot,
-            pending.identity.dci,
-            pending.trb,
-        ) {
-            pending.completion.record(event);
-            true
-        } else {
-            false
+        let (slot, dci) = (pending.identity.slot, pending.identity.dci);
+        let names = |trb| super::completion::transfer_matches(&event, slot, dci, trb);
+        let ended = pending.completion.peek().map(|first| origin(&first));
+        if names(pending.trb) {
+            if ended.is_some_and(|trb| trb != pending.trb) {
+                pending.closed = true;
+            } else {
+                pending.completion.record(event);
+            }
+            return true;
         }
+        let earlier = pending.posted.earlier().any(|(trb, _)| names(trb));
+        if earlier && ended.is_none() {
+            pending.completion.record(event);
+        }
+        earlier
+    }
+
+    /// Whether `event` is the one that a TD which ended early left behind. It is taken
+    /// once.
+    fn take_behind(&mut self, event: &super::event_wait::Event) -> bool {
+        let left = self.behind.is_some_and(|trb| trb == origin(event));
+        if left {
+            self.behind = None;
+        }
+        left
     }
 
     /// True when this state is mid-stop and `event` is a Transfer
@@ -212,6 +281,19 @@ impl State {
         length: usize,
         publish: impl FnOnce() -> u64,
     ) -> Result<Token, Error> {
+        // One TRB carries at most 64 KiB; the caller's page bounds the rest.
+        self.begin_td(id, direction, length, 65536, || Posted::one(publish()))
+    }
+
+    /// [`State::begin`] for a TD of up to `most` bytes in several TRBs.
+    fn begin_td(
+        &mut self,
+        id: Endpoint,
+        direction: Direction,
+        length: usize,
+        most: usize,
+        publish: impl FnOnce() -> Posted,
+    ) -> Result<Token, Error> {
         if self.active() {
             return Err(Error::Busy);
         }
@@ -227,8 +309,7 @@ impl State {
         }
         // A zero-length OUT TD is a zero-length packet (xHCI §4.11.2.2);
         // an IN TD always has room for data.
-        // One TRB carries at most 64 KiB; the caller's page bounds the rest.
-        if length > 65536 || (length == 0 && direction == Direction::In) {
+        if length > most || (length == 0 && direction == Direction::In) {
             return Err(Error::BadLength);
         }
         let serial = self.next;
@@ -238,11 +319,15 @@ impl State {
             completion: super::completion::Latch::new(),
             serial,
             trb: 0,
+            posted: Posted::one(0),
+            closed: false,
             poisoned: false,
             stopping: false,
         });
-        let trb = publish();
-        self.pending.as_mut().unwrap().trb = trb;
+        let posted = publish();
+        let trb = posted.last;
+        let pending = self.pending.as_mut().unwrap();
+        (pending.trb, pending.posted) = (trb, posted);
         Ok(Token {
             generation,
             serial,
@@ -250,6 +335,7 @@ impl State {
             endpoint,
             stream,
             trb,
+            posted,
             length,
             direction,
         })
@@ -473,19 +559,30 @@ impl State {
         if !token.matches(event) {
             return Ok(None);
         }
+        let Some((ahead, own)) = token.posted.place(origin(event), token.length) else {
+            return Ok(None);
+        };
         let code = (event[2] >> 24) as u8;
         if code != 1 && code != 13 {
             self.pending.as_mut().unwrap().poisoned = true;
             return Err(Error::Completion(code));
         }
+        // What is left is said of the TRB that the event names (`sum_trb_lengths`).
         let residue = (event[2] & 0xff_ffff) as usize;
-        if residue > token.length {
+        if residue > own {
             self.pending.as_mut().unwrap().poisoned = true;
             return Err(Error::Malformed);
         }
-        let transferred = token.length - residue;
+        let transferred = if code == 1 && residue == 0 {
+            token.length
+        } else {
+            ahead + own - residue
+        };
         consume(transferred);
-        self.pending = None;
+        let closed = self.pending.take().is_some_and(|pending| pending.closed);
+        if origin(event) != token.trb && !closed {
+            self.behind = Some(token.trb);
+        }
         Ok(Some(transferred))
     }
 }
@@ -561,10 +658,18 @@ impl IsochPool {
         id: Endpoint,
         direction: Direction,
         length: usize,
-        publish: impl FnOnce() -> u64,
+        publish: impl FnOnce() -> Posted,
     ) -> Result<Token, Error> {
         let state = self.slots.get_mut(slot).ok_or(Error::Stale)?;
-        state.begin(id, direction, length, publish)
+        let token = state.begin_td(id, direction, length, super::burst::MAX_INTERVAL, publish)?;
+        // From now on an event for one of these TRBs is this TD's.
+        for state in self.slots.iter_mut() {
+            let again = |trb| token.posted.place(trb, length).is_some();
+            if state.behind.is_some_and(again) {
+                state.behind = None;
+            }
+        }
+        Ok(token)
     }
 
     /// Route a Transfer Event to the slot whose TD it names.
@@ -579,7 +684,8 @@ impl IsochPool {
                 return true;
             }
         }
-        self.slots.iter().any(|slot| slot.quarantines(&event))
+        self.slots.iter_mut().any(|slot| slot.take_behind(&event))
+            || self.slots.iter().any(|slot| slot.quarantines(&event))
     }
 
     pub fn take_matching(

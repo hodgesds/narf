@@ -4,10 +4,9 @@
 
 //! The bursts of an isochronous transfer (xHCI 1.2 §4.11.2.3).
 
-use super::PortSpeed;
+use super::{PortSpeed, Xhci, TRB_CH, TRB_IOC, TRB_ISP, TRB_TYPE_NORMAL, TRB_TYPE_SHIFT};
 
-/// The most that an isochronous endpoint sends in one service interval at SuperSpeed:
-/// three bursts of 16 packets of 1024 bytes.
+/// The most that an isochronous endpoint sends in one service interval.
 pub(crate) const MAX_INTERVAL: usize = narf_bus::module_usb::MAX_INTERVAL;
 
 /// Transfer Burst Count and Transfer Last Burst Packet Count of an Isoch TRB with
@@ -25,10 +24,72 @@ pub(super) fn trb_bits(speed: PortSpeed, max_burst: u8, packets: u32) -> u32 {
     ((bursts & 0x3) << 7) | ((in_last & 0xf) << 16)
 }
 
+/// The length in dword 2 of a TRB.
+pub(super) const LENGTH: u32 = 0x1_ffff;
+
+/// An isochronous TD: `len` bytes at `phys` in packets of `max_packet` bytes.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Td {
+    pub phys: u64,
+    pub len: u32,
+    pub max_packet: u16,
+    /// HCIVERSION, on which the TD Size depends.
+    pub version: u16,
+    /// Of [`trb_bits`].
+    pub bursts: u32,
+    /// Whether the device sends.
+    pub input: bool,
+}
+
+impl Td {
+    /// The TRBs of the TD without their cycle bits, as `xhci_queue_isoc_tx` makes them:
+    /// none crosses a 64 KiB boundary, the first one is an Isoch TRB and the others are
+    /// Normal ones, all but the last are chained, and a short packet is told at each.
+    pub fn trbs(&self) -> impl Iterator<Item = [u32; 4]> + '_ {
+        const WINDOW: u32 = 0x1_0000;
+        let mut sent = 0;
+        core::iter::from_fn(move || {
+            let left = self.len - sent;
+            if left == 0 {
+                return None;
+            }
+            let at = self.phys + u64::from(sent);
+            let bytes = left.min(WINDOW - (at as u32 & (WINDOW - 1)));
+            let mut words = if sent == 0 {
+                let mut words = Xhci::isoch_trb_words(at, bytes, 0);
+                words[3] |= self.bursts;
+                words
+            } else {
+                let kind = (TRB_TYPE_NORMAL << TRB_TYPE_SHIFT) | TRB_IOC;
+                [at as u32, (at >> 32) as u32, bytes, kind]
+            };
+            if bytes < left {
+                words[2] |= self.size_behind(sent, bytes).min(31) << 17;
+                words[3] = (words[3] & !TRB_IOC) | TRB_CH;
+            }
+            if self.input && bytes < self.len {
+                words[3] |= TRB_ISP;
+            }
+            sent += bytes;
+            Some(words)
+        })
+    }
+
+    /// The TD Size of a TRB of `bytes` bytes behind `sent` others, if it is not the last
+    /// one (`xhci_td_remainder`).
+    fn size_behind(&self, sent: u32, bytes: u32) -> u32 {
+        if self.version < 0x100 {
+            return (self.len - sent) >> 10;
+        }
+        let packet = u32::from(self.max_packet).max(1);
+        self.len.div_ceil(packet) - (sent + bytes) / packet
+    }
+}
+
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
-    use crate::xhci::companion_after;
+    use crate::xhci::{companion_after, context_params, EndpointConfig, EndpointKind};
     use narf_drivers_video::uvc::negotiate::{interval_payload, streaming_alts};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -70,4 +131,103 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/xhci", smoke_xhci_isochronous_bursts);
+
+    /// The interval of a SuperSpeedPlus or eUSB2 endpoint is what its own companion
+    /// says, in the choice of a setting and in the Endpoint Context.
+    fn smoke_xhci_long_intervals() -> TestResult {
+        const LARGE: u32 = 1 << 4;
+        const DOUBLE: u32 = 1 << 11;
+        let mut config = alloc::vec![9, 4, 1, 1, 1, 0x0E, 0x02, 0x00, 0];
+        config.extend_from_slice(&[7, 5, 0x81, 0x05, 0x00, 0x04, 1]);
+        config.extend_from_slice(&[6, 0x30, 15, 0x80, 1, 0]);
+        // 96 KiB.
+        config.extend_from_slice(&[8, 0x31, 0, 0, 0x00, 0x80, 0x01, 0x00]);
+        config.extend_from_slice(&[9, 4, 1, 2, 1, 0x0E, 0x02, 0x00, 0]);
+        config.extend_from_slice(&[7, 5, 0x81, 0x05, 0x00, 0x00, 1]);
+        // A descriptor of the class comes first; then six packets of 1024 bytes.
+        config.extend_from_slice(&[5, 0x25, 1, 0, 0]);
+        config.extend_from_slice(&[8, 0x12, 0x00, 0x04, 0x00, 0x18, 0x00, 0x00]);
+        let payloads: alloc::vec::Vec<u32> = streaming_alts(&config, 1)
+            .iter()
+            .map(|alt| alt.payload)
+            .collect();
+        if payloads != [96 * 1024, 6 * 1024] {
+            return TestResult::Fail("a companion does not say what its setting carries");
+        }
+        let found = crate::uvc::find_video_streaming_endpoints(&config);
+        let packets: alloc::vec::Vec<u16> = found.iter().map(|e| e.max_packet_size).collect();
+        if packets != [1024, 1024] {
+            return TestResult::Fail("both settings of the camera should be found");
+        }
+        let endpoint = |at: usize, max_packet| EndpointConfig {
+            ep_addr: 0x81,
+            max_packet,
+            kind: EndpointKind::IsochIn,
+            interval: 1,
+            companion: companion_after(&config, at),
+        };
+        let says = |speed, endpoint, params2, intel| {
+            context_params(speed, endpoint, params2, intel)
+                .map(|p| (p.max_esit_payload, p.max_burst, p.mult, p.max_packet))
+        };
+        let plus = endpoint(9, 1024);
+        if says(PortSpeed::SuperPlus, plus, LARGE, false) != Some((96 * 1024, 15, 0, 1024)) {
+            return TestResult::Fail("the SuperSpeedPlus interval is not in the context");
+        }
+        if says(PortSpeed::Super, plus, LARGE, false) != Some((1, 15, 0, 1024)) {
+            return TestResult::Fail("a link at SuperSpeed has wBytesPerInterval");
+        }
+        let double = endpoint(39, 0);
+        if says(PortSpeed::High, double, DOUBLE, false) != Some((6 * 1024, 2, 1, 1024)) {
+            return TestResult::Fail("double bandwidth is not in the context");
+        }
+        let large = says(PortSpeed::High, double, DOUBLE | LARGE, false);
+        let intel = says(PortSpeed::High, double, DOUBLE | LARGE, true);
+        if [large, intel].map(|p| p.map(|p| p.2)) != [Some(0), Some(1)] {
+            return TestResult::Fail("Mult is for controllers without large intervals");
+        }
+        if says(PortSpeed::High, double, LARGE, true).is_some() {
+            return TestResult::Fail("a controller without double bandwidth took it");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/xhci", smoke_xhci_long_intervals);
+
+    /// No TRB of a transfer crosses a 64 KiB boundary.
+    fn smoke_xhci_isochronous_transfer_of_several_trbs() -> TestResult {
+        let td = Td {
+            phys: 0x1_2345_F000,
+            len: 96 * 1024,
+            max_packet: 1024,
+            version: 0x110,
+            bursts: 15 << 16,
+            input: true,
+        };
+        let (isoch, normal): (u32, u32) = ((5 << 10) | (1 << 31) | (15 << 16), 1 << 10);
+        let (chain, short, end): (u32, u32, u32) = (1 << 4, 1 << 2, 1 << 5);
+        let trbs: alloc::vec::Vec<[u32; 4]> = td.trbs().collect();
+        let expected: [[u32; 4]; 3] = [
+            // 92 and 28 packets are to come.
+            [0x2345_F000, 1, 4096 | (31 << 17), isoch | chain | short],
+            [0x2346_0000, 1, 65536 | (28 << 17), normal | chain | short],
+            [0x2347_0000, 1, 28 * 1024, normal | short | end],
+        ];
+        if trbs != expected {
+            return TestResult::Fail("the TRBs are not those of xhci_queue_isoc_tx");
+        }
+        let small = Td {
+            len: 48 * 1024,
+            phys: 0x2_0000,
+            ..td
+        };
+        let one: alloc::vec::Vec<[u32; 4]> = small.trbs().collect();
+        if one != [[0x2_0000, 0, 48 * 1024, isoch | end]] {
+            return TestResult::Fail("a transfer within one window has one TRB");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/xhci",
+        smoke_xhci_isochronous_transfer_of_several_trbs
+    );
 }

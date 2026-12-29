@@ -155,22 +155,48 @@ pub struct StreamingAlt {
 
 /// What the isochronous endpoint whose descriptor is at the start of `rest` carries in
 /// a service interval (`usb_endpoint_max_periodic_payload`): what the companion
-/// descriptor behind it says at SuperSpeed, where a burst has several packets, and
-/// else `wMaxPacketSize` times the transactions of a microframe.
+/// descriptor behind it says at SuperSpeed, where a burst has several packets, what the
+/// one behind that says at SuperSpeedPlus, what the companion of an eUSB2 endpoint with
+/// double bandwidth says, and else `wMaxPacketSize` times the transactions of a
+/// microframe.
 pub fn interval_payload(rest: &[u8]) -> u32 {
-    let [len, _, _, _, low, high, ..] = *rest else {
+    let [len, _, address, _, low, high, ..] = *rest else {
         return 0;
     };
     let raw = u16::from_le_bytes([low, high]);
     let packet = u32::from(raw & 0x07ff);
     let behind = rest.get(usize::from(len)..).unwrap_or(&[]);
+    if raw == 0 && address & 0x80 != 0 {
+        return double_bandwidth(behind);
+    }
     let [6..=255, 0x30, burst, attributes, low, high, ..] = *behind else {
         return packet * (1 + u32::from((raw >> 11) & 0x3));
     };
+    if attributes & 0x80 != 0 {
+        let next = behind.get(usize::from(behind[0])..).unwrap_or(&[]);
+        if let [8..=255, 0x31, _, _, b0, b1, b2, b3, ..] = *next {
+            return u32::from_le_bytes([b0, b1, b2, b3]);
+        }
+    }
     // `usb_parse_ss_endpoint_companion` holds it to the bursts.
     let bursts = u32::from(attributes & 0x03).min(2) + 1;
     let most = packet * (u32::from(burst.min(15)) + 1) * bursts;
     u32::from(u16::from_le_bytes([low, high])).min(most)
+}
+
+/// What the eUSB2 companion says that is in `behind` before the next endpoint or
+/// interface (`usb_parse_eusb2_isoc_endpoint_companion`), 0 without one.
+fn double_bandwidth(mut behind: &[u8]) -> u32 {
+    while let [len, kind, ..] = *behind {
+        if matches!(kind, 0x04 | 0x05) {
+            break;
+        }
+        if let [8..=255, 0x12, _, _, b0, b1, b2, b3, ..] = *behind {
+            return u32::from_le_bytes([b0, b1, b2, b3]);
+        }
+        behind = behind.get(usize::from(len.max(2))..).unwrap_or(&[]);
+    }
+    0
 }
 
 /// Every alternate setting of interface `vs_iface` that carries an IN

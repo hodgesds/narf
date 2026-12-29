@@ -323,8 +323,16 @@ const TRB_TC: u32 = 1 << 1; // Toggle Cycle (Link TRB only, §6.4.4.1)
 /// for our use case — we don't track the device's frame counter.
 const TRB_SIA: u32 = 1 << 31;
 /// CH — Chain bit, bit 4 of dword3.
-#[allow(dead_code)]
 const TRB_CH: u32 = 1 << 4;
+/// ISP — Interrupt on Short Packet, bit 2 of dword3.
+const TRB_ISP: u32 = 1 << 2;
+
+/// HCCPARAMS2 (xHCI 1.1 on, §5.3.9) in the capability registers.
+const CAP_HCCPARAMS2: u64 = 0x1c;
+/// Large ESIT Payload Capability: intervals of more than 48 KiB, and no Mult field.
+const HCC2_LEC: u32 = 1 << 4;
+/// Double bandwidth of a high-speed isochronous endpoint of an eUSB2 device.
+const HCC2_EUSB2_DIC: u32 = 1 << 11;
 
 /// Doorbell array entry size = 4 bytes; entry 0 is the host
 /// controller's command-ring doorbell, entries 1..MAX_SLOTS map
@@ -546,6 +554,8 @@ pub struct Xhci {
     dma: DmaDevice,
     pub mmio: MmioRegion,
     pub caps: XhciCaps,
+    /// Whether Intel made the controller.
+    intel: bool,
     /// Offset to the operational registers.
     op_off: u64,
     /// Offset to the runtime registers (interrupters live here).
@@ -996,6 +1006,11 @@ pub struct SsCompanion {
     /// wBytesPerInterval: maximum bytes per service interval
     /// for periodic endpoints; 0 for non-periodic.
     pub bytes_per_interval: u16,
+    /// dwBytesPerInterval of the SuperSpeedPlus or eUSB2 isochronous companion.
+    pub long_interval: Option<u32>,
+    /// wMaxPacketSize of the eUSB2 companion. The endpoint descriptor of an endpoint
+    /// with double bandwidth has none (USB 2.0 Double Isochronous IN Bandwidth ECN).
+    pub double_packet: Option<u16>,
 }
 
 impl SsCompanion {
@@ -1010,7 +1025,31 @@ impl SsCompanion {
             max_burst: desc[2],
             mult: desc[3] & 0x03,
             bytes_per_interval: u16::from_le_bytes([desc[4], desc[5]]),
+            long_interval: None,
+            double_packet: None,
         })
+    }
+
+    /// The eUSB2 companion of the endpoint descriptor at the start of `rest`, before the
+    /// next endpoint or interface (`usb_parse_eusb2_isoc_endpoint_companion`).
+    fn double_bandwidth(rest: &[u8]) -> Option<Self> {
+        let mut behind = rest.get(usize::from(*rest.first()?)..)?;
+        while let [len, kind, ..] = *behind {
+            if matches!(kind, 0x04 | 0x05) {
+                return None;
+            }
+            if let [8..=255, 0x12, p0, p1, b0, b1, b2, b3, ..] = *behind {
+                return Some(Self {
+                    max_burst: 2,
+                    mult: 1,
+                    bytes_per_interval: 0,
+                    long_interval: Some(u32::from_le_bytes([b0, b1, b2, b3])),
+                    double_packet: Some(u16::from_le_bytes([p0, p1])),
+                });
+            }
+            behind = behind.get(usize::from(len.max(2))..)?;
+        }
+        None
     }
 
     /// The descriptor of an isochronous endpoint with packets of `max_packet` bytes,
@@ -1023,6 +1062,7 @@ impl SsCompanion {
             max_burst: self.max_burst,
             mult,
             bytes_per_interval: bytes as u16,
+            ..self
         }
     }
 }
@@ -1039,12 +1079,28 @@ pub fn companion_after(cfg: &[u8], ep_offset: usize) -> Option<SsCompanion> {
     if ep_len < 7 {
         return None;
     }
-    let companion = SsCompanion::parse(cfg.get(ep_offset + ep_len..)?)?;
-    let (attributes, size) = (cfg[ep_offset + 3], [cfg[ep_offset + 4], cfg[ep_offset + 5]]);
-    if attributes & 0x03 != 1 {
+    let rest = &cfg[ep_offset..];
+    let &[_, _, address, attributes, low, high, ..] = rest else {
+        return None;
+    };
+    let (isochronous, size) = (attributes & 0x03 == 1, u16::from_le_bytes([low, high]));
+    if isochronous && size == 0 && address & 0x80 != 0 {
+        return SsCompanion::double_bandwidth(rest);
+    }
+    let behind = rest.get(ep_len..)?;
+    let companion = SsCompanion::parse(behind)?;
+    if !isochronous {
         return Some(companion);
     }
-    Some(companion.isochronous(u16::from_le_bytes(size) & 0x7ff))
+    let mut companion = companion.isochronous(size & 0x7ff);
+    // Bit 7: a SuperSpeedPlus companion follows (`USB_SS_SSP_ISOC_COMP`).
+    if behind[3] & 0x80 != 0 {
+        let next = behind.get(usize::from(behind[0])..).unwrap_or(&[]);
+        if let [8..=255, 0x31, _, _, b0, b1, b2, b3, ..] = *next {
+            companion.long_interval = Some(u32::from_le_bytes([b0, b1, b2, b3]));
+        }
+    }
+    Some(companion)
 }
 
 /// Endpoint Context dword 0 bits for `MaxPStreams` (xHCI 1.2 §6.2.3
@@ -1159,13 +1215,64 @@ pub(crate) fn endpoint_context_params_ss(
         let ceiling = u32::from(params.max_packet)
             * (u32::from(companion.max_burst) + 1)
             * (u32::from(mult) + 1);
-        let esit = u32::from(companion.bytes_per_interval);
-        if esit == 0 || esit > ceiling {
+        let mut esit = u32::from(companion.bytes_per_interval);
+        // `usb_endpoint_max_periodic_payload`: the SuperSpeedPlus companion says it.
+        let plus = speed == PortSpeed::SuperPlus && ep.kind.is_isochronous();
+        if let Some(long) = companion.long_interval.filter(|_| plus) {
+            esit = long;
+            if long > burst::MAX_INTERVAL as u32 {
+                return None;
+            }
+        } else if esit > ceiling {
+            return None;
+        }
+        if esit == 0 {
             return None;
         }
         params.mult = mult;
         params.max_esit_payload = esit;
     }
+    Some(params)
+}
+
+/// What the Endpoint Context of `ep` says at a controller with these HCCPARAMS2, as
+/// `xhci_endpoint_init` has it. One with large intervals takes no Mult, but Intel's do
+/// for an eUSB2 device with double bandwidth (`xhci_get_endpoint_mult`), whose burst is
+/// always of three packets (`xhci_get_endpoint_max_burst`). `None` if the controller has
+/// no double bandwidth.
+pub(crate) fn context_params(
+    speed: PortSpeed,
+    ep: EndpointConfig,
+    hcc_params2: u32,
+    intel: bool,
+) -> Option<EndpointContextParams> {
+    let Some(companion) = ep.companion else {
+        return endpoint_context_params(speed, ep);
+    };
+    let large = hcc_params2 & HCC2_LEC != 0;
+    let Some(packet) = companion.double_packet else {
+        let mut params = endpoint_context_params_ss(speed, ep, companion)?;
+        if large {
+            params.mult = 0;
+        }
+        return Some(params);
+    };
+    if speed != PortSpeed::High
+        || ep.kind != EndpointKind::IsochIn
+        || hcc_params2 & HCC2_EUSB2_DIC == 0
+    {
+        return None;
+    }
+    let ep = EndpointConfig {
+        max_packet: packet & 0x7ff,
+        ..ep
+    };
+    let mut params = endpoint_context_params(speed, ep)?;
+    params.max_burst = companion.max_burst;
+    params.mult = if !large || intel { companion.mult } else { 0 };
+    params.max_esit_payload = companion
+        .long_interval
+        .filter(|bytes| (1..=burst::MAX_INTERVAL as u32).contains(bytes))?;
     Some(params)
 }
 
@@ -2300,6 +2407,7 @@ impl Xhci {
             dma,
             mmio,
             caps,
+            intel: device.id.vendor == INTEL_VENDOR,
             op_off,
             rts_off: rtsoff as u64,
             db_off: dboff as u64,
@@ -2739,6 +2847,14 @@ impl Xhci {
 
     pub fn version(&self) -> u16 {
         self.caps.hciversion
+    }
+    /// HCCPARAMS2, 0 at a controller that is older than it (`xhci_gen_setup`).
+    fn hcc_params2(&self) -> u32 {
+        if self.version() <= 0x100 {
+            return 0;
+        }
+        // SAFETY: identity-mapped MMIO; the capability registers of xHCI 1.1 have it.
+        unsafe { self.mmio.read32(CAP_HCCPARAMS2) }
     }
     pub fn max_slots(&self) -> u8 {
         self.caps.max_slots
@@ -6201,15 +6317,12 @@ impl Xhci {
             if !(2..=31).contains(&dci) {
                 return Err(XhciError::CmdFailed(0xFB));
             }
-            let params = match ep.companion {
-                // SS slot with a companion: burst/mult/ESIT from
-                // the companion, not the USB 2.0 product. A
-                // companion on a non-SS slot is a descriptor-walk
-                // bug and refuses rather than being ignored.
-                Some(companion) => endpoint_context_params_ss(speed, ep, companion),
-                None => endpoint_context_params(speed, ep),
-            }
-            .ok_or(XhciError::CmdFailed(0xFB))?;
+            // SS slot with a companion: burst/mult/ESIT from
+            // the companion, not the USB 2.0 product. A
+            // companion on a non-SS slot is a descriptor-walk
+            // bug and refuses rather than being ignored.
+            let params = context_params(speed, ep, self.hcc_params2(), self.intel)
+                .ok_or(XhciError::CmdFailed(0xFB))?;
             max_dci = max_dci.max(dci as u32);
             add_mask |= 1 << dci;
             let usable = usable_streams.map_or(0, |counts| counts[ep_index]);
@@ -6276,10 +6389,14 @@ impl Xhci {
             let mut isoch_bufs: [Option<DmaBuffer>; ISOCH_PIPELINE_DEPTH] =
                 [None, None, None, None];
             if ep.kind.is_isochronous() {
-                // A SuperSpeed endpoint sends several bursts in an interval.
+                // A SuperSpeed endpoint sends several bursts in an interval. The TRBs of
+                // the TD keep to the 64 KiB boundaries ([`burst::Td`]).
                 let interval = params.max_esit_payload as usize;
                 for slot in isoch_bufs.iter_mut() {
-                    *slot = Some(stream_scratch_for(&self.dma, interval.max(4096))?);
+                    let bytes = interval.max(4096).next_power_of_two();
+                    let buffer = dma_alloc_coherent(&self.dma, bytes, DomainId::HOST)
+                        .map_err(|_| XhciError::NoMemory)?;
+                    *slot = Some(buffer);
                 }
             }
 
@@ -6817,6 +6934,7 @@ impl Xhci {
                 let packets = length.div_ceil(usize::from(ep.max_packet).max(1));
                 burst::trb_bits(speed, max_burst, packets as u32)
             };
+            let max_packet = ep.max_packet;
             let EndpointState {
                 isoch,
                 isoch_bufs,
@@ -6865,8 +6983,15 @@ impl Xhci {
                         }
                         dma.sync(0, length);
                         device_dma_barrier();
-                        let len = length as u32;
-                        enqueue_isoch_on(tr, pcs, enq, dma.dma_addr().raw(), len, bursts)
+                        let td = burst::Td {
+                            phys: dma.dma_addr().raw(),
+                            len: length as u32,
+                            max_packet,
+                            version,
+                            bursts,
+                            input: direction == BulkDirection::In,
+                        };
+                        enqueue_isoch_on(tr, pcs, enq, &td)
                     },
                 )
                 .map_err(bulk_error)?
@@ -8488,54 +8613,68 @@ fn enqueue_normal_on(tr: &DmaBuffer, pcs: &mut u32, enq: &mut usize, phys: u64, 
 /// (5 = Isoch, xHCI 1.2 §6.4.1.3 Table 6-49) and the SIA bit set
 /// so the controller schedules in the next available frame instead
 /// of waiting for a host-specified Frame ID. `bursts` has TBC and
-/// TLBPC ([`burst::trb_bits`]). Returns the Isoch TRB's address: the Transfer
-/// Event for this transfer points back at it (§6.4.2.1), which is
+/// TLBPC ([`burst::trb_bits`]). Returns the addresses of the TD's TRBs: a Transfer
+/// Event for this transfer points back at one of them (§6.4.2.1), which is
 /// what the isoch owner state pointer-matches on (#885).
+///
+/// A TD of several TRBs is the controller's all at once: the cycle bit of its first TRB
+/// is written last (`giveback_first_trb`). A Link TRB within it has the chain bit.
 fn enqueue_isoch_on(
     tr: &DmaBuffer,
     pcs: &mut u32,
     enq: &mut usize,
-    phys: u64,
-    len: u32,
-    bursts: u32,
-) -> u64 {
-    // Slot CTRL_TR_TRBS-1 is the Link TRB planted at ring
-    // construction; same wrap rule as the Normal path.
-    if *enq == CTRL_TR_TRBS - 1 {
-        let link_off = ((CTRL_TR_TRBS - 1) * 16) as u64;
-        let link_d3 = (TRB_TYPE_LINK << TRB_TYPE_SHIFT) | TRB_TC | (*pcs & TRB_CYCLE_BIT);
-        // SAFETY: identity-mapped DMA, offset in-page.
+    td: &burst::Td,
+) -> bulk_owner::Posted {
+    let hand_over = |offset: u64, word: u32| {
+        // SAFETY: identity-mapped DMA; every offset is of a TRB of the ring's page.
         unsafe {
-            core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(link_off + 12), link_d3);
+            core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(offset + 12), word);
         }
-        tr.sync(link_off as usize, 16);
+        tr.sync(offset as usize, 16);
         device_dma_barrier();
-        *enq = 0;
-        *pcs ^= 1;
+    };
+    let mut posted = bulk_owner::Posted::default();
+    let mut first = None;
+    for (index, words) in td.trbs().enumerate() {
+        // Slot CTRL_TR_TRBS-1 is the Link TRB planted at ring
+        // construction; same wrap rule as the Normal path.
+        if *enq == CTRL_TR_TRBS - 1 {
+            let chain = if index == 0 { 0 } else { TRB_CH };
+            let cycle = *pcs & TRB_CYCLE_BIT;
+            hand_over(
+                ((CTRL_TR_TRBS - 1) * 16) as u64,
+                (TRB_TYPE_LINK << TRB_TYPE_SHIFT) | TRB_TC | chain | cycle,
+            );
+            *enq = 0;
+            *pcs ^= 1;
+        }
+        let trb_off = (*enq * 16) as u64;
+        let trb_addr = tr.dma_addr().raw() + trb_off;
+        // SAFETY: identity-mapped DMA; offset in-page.
+        unsafe {
+            core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off), words[0]);
+            core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off + 4), words[1]);
+            core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off + 8), words[2]);
+        }
+        tr.sync(trb_off as usize, 16);
+        device_dma_barrier();
+        let last_word = words[3] | (*pcs & TRB_CYCLE_BIT);
+        if index == 0 {
+            first = Some((trb_off, last_word));
+        } else {
+            hand_over(trb_off, last_word);
+        }
+        if words[3] & TRB_CH == 0 {
+            posted.last = trb_addr;
+        } else if let Some(place) = posted.before.get_mut(index) {
+            *place = (trb_addr, words[2] & burst::LENGTH);
+        }
+        *enq += 1;
     }
-    let trb_off = (*enq * 16) as u64;
-    let trb_addr = tr.dma_addr().raw() + trb_off;
-    // TRB words from the pure encoder (xHCI 1.2 §6.4.1.3), pinned
-    // by the isoch tests — same words the branch's
-    // `ep_enqueue_isoch` wrote before #1703's free-fn split.
-    let mut words = Xhci::isoch_trb_words(phys, len, *pcs);
-    words[3] |= bursts;
-    // SAFETY: identity-mapped DMA; offset in-page.
-    unsafe {
-        core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off), words[0]);
-        core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off + 4), words[1]);
-        core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off + 8), words[2]);
+    if let Some((offset, word)) = first {
+        hand_over(offset, word);
     }
-    tr.sync(trb_off as usize, 16);
-    device_dma_barrier();
-    // SAFETY: same.
-    unsafe {
-        core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off + 12), words[3]);
-    }
-    tr.sync(trb_off as usize, 16);
-    device_dma_barrier();
-    *enq += 1;
-    trb_addr
+    posted
 }
 
 /// xHCI controller handle. Wrapped in `Arc` so callers can hold a
