@@ -54,7 +54,7 @@ narf_driver! {
         author: "narf",
         description: "Broadcom GENET v5 Ethernet (BCM2711)",
         target_domain: "net",
-        required_caps: "BusDevice:Write,NetIface:Write,DmaBuffer:Write",
+        required_caps: "BusDevice:Write,Clock:Write,NetIface:Write,DmaBuffer:Write",
     },
     register: do_register => i32,
     exit: module_probe::exit,

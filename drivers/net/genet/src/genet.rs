@@ -8,7 +8,7 @@
 //   encoding (bcmgenet_put_tx_csum) and feature set: NETIF_F_HW_CSUM
 //   + NETIF_F_RXCSUM, no TSO.
 // - drivers/net/ethernet/broadcom/genet/bcmgenet.c (GPL-2.0-only)
-//   System sleep (bcmgenet_suspend, bcmgenet_resume).
+//   System sleep (bcmgenet_suspend, bcmgenet_resume and their noirq halves).
 // - arch/arm/boot/dts/broadcom/bcm2711.dtsi, bcm2711-rpi-4-b.dts
 //   (GPL-2.0) Node shapes and values mirrored in the fixture tests.
 // U-Boot source for portions of this file:
@@ -64,7 +64,8 @@
 //!
 //! A system sleep stops the MAC and its DMA and powers the PHY down; resume
 //! resets the MAC and builds empty rings (`engine.rs`, shared with the
-//! loadable module). Linux offers Wake-on-LAN only with a third interrupt,
+//! loadable module). Once the interrupts are off, an internal PHY loses its
+//! power and the main clock (`enet`) stops. Linux offers Wake-on-LAN only with a third interrupt,
 //! which the BCM2711 node does not have.
 //!
 //! What this slice does not do, by design:
@@ -91,6 +92,7 @@ use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
 
 use alloc::sync::Arc;
 use narf_bus::MmioRegion;
+use narf_clk::{Clock, ClockError};
 use narf_firmware_fdt as fdt;
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
@@ -110,13 +112,14 @@ use crate::publish::{publish_link, publish_netdev_with_context, IfName, LinkSamp
 
 // ── DT parsing ────────────────────────────────────────────────────
 
-/// PHY interface mode from the DT `phy-mode` property. Only the
-/// RGMII modes the Pi 4 uses are supported (U-Boot: "We only
-/// support RGMII (as used on the RPi4)").
+/// PHY interface mode from the DT `phy-mode` property: the
+/// RGMII modes the Pi 4 uses (U-Boot: "We only
+/// support RGMII (as used on the RPi4)") and the PHY inside the chip.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PhyMode {
     Rgmii,
     RgmiiRxid,
+    Internal,
 }
 
 impl PhyMode {
@@ -124,6 +127,7 @@ impl PhyMode {
         match s {
             "rgmii" => Some(Self::Rgmii),
             "rgmii-rxid" => Some(Self::RgmiiRxid),
+            "internal" => Some(Self::Internal),
             _ => None,
         }
     }
@@ -181,6 +185,44 @@ fn phy_addr_of(blob: &[u8], phandle: u32) -> Option<u8> {
     out.filter(|a| *a < 32)
 }
 
+fn is_node(node: &fdt::Path<'_>, path: &str) -> bool {
+    let mut full = alloc::string::String::new();
+    for i in 0..node.depth() as usize {
+        full.push('/');
+        full.push_str(node.segment(i).unwrap_or(""));
+    }
+    full == path
+}
+
+/// The main clock of the node at `path`, `enet`, if it has one
+/// (`devm_clk_get_optional`).
+fn enet_clock(blob: &[u8], path: &str) -> Result<Option<Clock>, ClockError> {
+    let (mut clocks, mut names) = (None, None);
+    fdt::walk_with_translation(blob, |node_path, props, _, _| {
+        if !is_node(node_path, path) {
+            return;
+        }
+        for (name, value) in props {
+            match name {
+                "clocks" => clocks = Some(value.to_vec()),
+                "clock-names" => names = Some(value.to_vec()),
+                _ => {}
+            }
+        }
+    });
+    let Some(clocks) = clocks else {
+        return Ok(None);
+    };
+    narf_clk::register_dt_fixed_clocks(blob);
+    let specs = narf_clk::parse_dt_clocks(&clocks, names.as_deref(), |phandle| {
+        narf_clk::dt_provider_cells(blob, phandle)
+    })?;
+    match narf_clk::resolve_dt_clock_by_name(&specs, "enet") {
+        Err(ClockError::NotFound) => Ok(None),
+        clock => clock.map(Some),
+    }
+}
+
 /// Parse the GENET node at `path` (the bus DT-match probe
 /// contract: whole blob + node path).
 pub fn parse_node(blob: &[u8], path: &str) -> Result<DtNode, DtError> {
@@ -189,12 +231,7 @@ pub fn parse_node(blob: &[u8], path: &str) -> Result<DtNode, DtError> {
         if found.is_some() {
             return;
         }
-        let mut full = alloc::string::String::new();
-        for i in 0..node_path.depth() as usize {
-            full.push('/');
-            full.push_str(node_path.segment(i).unwrap_or(""));
-        }
-        if full != path {
+        if !is_node(node_path, path) {
             return;
         }
         found = Some(parse_props(blob, props, cells, translator));
@@ -313,6 +350,8 @@ pub enum GenetError {
     UnsupportedRevision,
     NoMacAddress,
     PhyNotFound,
+    /// The main clock does not run.
+    Clock,
     MdioTimeout,
     MdioReadFail,
     NoMemory,
@@ -393,6 +432,13 @@ impl<I: GenetIo> Phy for Mdio<I> {
 pub struct Genet {
     io: MmioIo,
     mdio: Mdio<MmioIo>,
+    /// The PHY is inside the chip.
+    internal_phy: bool,
+    /// The main clock. It runs except while the port is `dark`.
+    clk: Option<Clock>,
+    /// Without its clock, and an internal PHY without power. No register
+    /// answers.
+    dark: AtomicBool,
     mac: [u8; 6],
     rx_bufs: DmaBuffer,
     tx_bufs: DmaBuffer,
@@ -556,7 +602,7 @@ impl Genet {
             return;
         }
         if let Some(speed) = link.speed_mbps.filter(|_| link.link_up) {
-            engine::adjust_link(&self.io, speed);
+            engine::adjust_link(&self.io, self.internal_phy, speed);
         }
         publish_link(self.ifname(), link.to_link_sample());
         *self.observed.lock() = link;
@@ -581,8 +627,7 @@ impl Genet {
     /// the interrupts and power the PHY down.
     ///
     /// The BCM2711 has no Wake-on-LAN here because its device tree node has no
-    /// third interrupt, without which Linux does not offer it. The clocks stay
-    /// as the firmware set them; no driver owns them.
+    /// third interrupt, without which Linux does not offer it.
     fn sleep(&self) -> Result<(), DevicePmError> {
         {
             let _state = self.state.lock();
@@ -606,18 +651,53 @@ impl Genet {
         Ok(())
     }
 
+    /// `bcmgenet_suspend_noirq` without Wake-on-LAN: an internal PHY loses its
+    /// power, then the main clock stops.
+    fn power_off(&self) {
+        if !self.asleep.load(Ordering::Acquire) || self.dark.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if self.internal_phy {
+            engine::internal_phy_power(&self.io, delay_us, false);
+        }
+        if let Some(clk) = &self.clk {
+            clk.disable_unprepare();
+        }
+    }
+
+    /// `bcmgenet_resume_noirq`: the clock, then the PHY, before anything of the
+    /// MAC.
+    fn power_on(&self) -> Result<(), DevicePmError> {
+        if !self.dark.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Some(clk) = &self.clk {
+            clk.prepare_enable()
+                .map_err(|_| DevicePmError::DriverError)?;
+        }
+        if self.internal_phy {
+            engine::internal_phy_power(&self.io, delay_us, true);
+        }
+        self.dark.store(false, Ordering::Release);
+        Ok(())
+    }
+
     /// `bcmgenet_resume`: reset the MAC and build empty rings. The link
     /// observer sets the speed when the PHY has negotiated again.
     fn wake(&self) -> Result<(), DevicePmError> {
         if !self.asleep.load(Ordering::Acquire) {
             return Ok(());
         }
+        if self.dark.load(Ordering::Acquire) {
+            // The clock did not come back. Everything stays off.
+            return Err(DevicePmError::DriverError);
+        }
         let _phy = self.wait_for_phy().ok_or(DevicePmError::Busy)?;
         if !rev_is_v5(self.io.read32(SYS_REV_CTRL)) {
             // The MAC is gone. Everything stays off.
             return Err(DevicePmError::DriverError);
         }
-        engine::prepare(&self.io, delay_us, Some(self.mac));
+        engine::prepare(&self.io, delay_us, self.internal_phy, Some(self.mac));
         if self.phy_power(true).is_err() {
             log("the PHY did not power up");
         }
@@ -696,25 +776,50 @@ impl Genet {
     /// minus its generic-PHY startup: autonegotiation is left to
     /// the PHY's power-on defaults and observed, not restarted).
     pub fn bring_up(region: MmioRegion, node: &DtNode) -> Result<Arc<Self>, GenetError> {
-        Self::bring_up_for(narf_io::DmaDevice::coherent(), region, node)
+        Self::bring_up_for(narf_io::DmaDevice::coherent(), region, node, None)
     }
 
-    /// Bring up with the firmware-described DMA requester and coherence.
+    /// Bring up with the firmware-described DMA requester and coherence, and
+    /// the main clock of the node, which runs while the port does.
     pub fn bring_up_for(
         dma: narf_io::DmaDevice,
         region: MmioRegion,
         node: &DtNode,
+        clk: Option<Clock>,
+    ) -> Result<Arc<Self>, GenetError> {
+        if let Some(clk) = &clk {
+            clk.prepare_enable().map_err(|_| GenetError::Clock)?;
+        }
+        let result = Self::bring_up_clocked(dma, region, node, clk.clone());
+        if result.is_err() {
+            if let Some(clk) = &clk {
+                clk.disable_unprepare();
+            }
+        }
+        result
+    }
+
+    fn bring_up_clocked(
+        dma: narf_io::DmaDevice,
+        region: MmioRegion,
+        node: &DtNode,
+        clk: Option<Clock>,
     ) -> Result<Arc<Self>, GenetError> {
         let io = MmioIo { region };
         if !rev_is_v5(io.read32(SYS_REV_CTRL)) {
             return Err(GenetError::UnsupportedRevision);
+        }
+        let internal_phy = node.phy_mode == PhyMode::Internal;
+        if internal_phy {
+            engine::internal_phy_power(&io, delay_us, true);
         }
         // Quiesce every interrupt source before anything else can
         // assert one (Linux `bcmgenet_intr_disable` in
         // `init_umac`): firmware may have left sources unmasked
         // and latched, and the GIC lines are not bound yet. The
         // DMA-done sources are armed in `dt_probe`, after binding.
-        let mac = engine::prepare(&io, delay_us, node.mac).ok_or(GenetError::NoMacAddress)?;
+        let mac = engine::prepare(&io, delay_us, internal_phy, node.mac)
+            .ok_or(GenetError::NoMacAddress)?;
         let rx_bufs = dma
             .alloc_coherent_masked(TOTAL_DESCS * BUF_LENGTH, DomainId::DRIVER_0, GENET_DMA_MASK)
             .map_err(|_| GenetError::NoMemory)?;
@@ -725,6 +830,9 @@ impl Genet {
         let dev = Arc::new(Self {
             io,
             mdio: Mdio::new(io, node.phy_addr),
+            internal_phy,
+            clk,
+            dark: AtomicBool::new(false),
             mac,
             rx_bufs,
             tx_bufs,
@@ -752,7 +860,7 @@ impl Genet {
         }
         let link = dev.link();
         if let Some(speed) = link.speed_mbps.filter(|_| link.link_up) {
-            if !engine::adjust_link(&io, speed) {
+            if !engine::adjust_link(&io, internal_phy, speed) {
                 return Err(GenetError::LinkDown);
             }
         }
@@ -773,6 +881,13 @@ impl Drop for PhyClaim<'_> {
 impl narf_power::device_pm::DevicePmOps for Genet {
     fn suspend(&self) -> Result<(), DevicePmError> {
         self.sleep()
+    }
+    fn suspend_noirq(&self) -> Result<(), DevicePmError> {
+        self.power_off();
+        Ok(())
+    }
+    fn resume_noirq(&self) -> Result<(), DevicePmError> {
+        self.power_on()
     }
     fn resume(&self) -> Result<(), DevicePmError> {
         self.wake()
@@ -981,6 +1096,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // keeps firmware state (Pi 4); a declared rail that cannot
     // resolve or enable fails the probe rather than reading an
     // unpowered PHY.
+    let clk = enet_clock(blob, path).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     let phy_rail = match node.phy_supply {
         Some(phandle) => {
             narf_regulator::register_dt_fixed_regulators(blob);
@@ -1013,7 +1129,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: boot reserved every enabled shared-dma-pool in this DTB.
     let dma = unsafe { narf_bus::dma::platform_from_dt(blob, path, GENET_DMA_MASK) }
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    let dev = match Genet::bring_up_for(dma, mmio, &node) {
+    let dev = match Genet::bring_up_for(dma, mmio, &node, clk) {
         Ok(d) => d,
         Err(e) => {
             let _ = writeln!(

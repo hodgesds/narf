@@ -465,6 +465,9 @@ fn memory_genet() -> Option<(Genet, DmaBuffer)> {
     let dev = Genet {
         io,
         mdio: Mdio::new(io, 1),
+        internal_phy: false,
+        clk: None,
+        dark: AtomicBool::new(false),
         mac: [0xdc, 0xa6, 0x32, 0x01, 0x02, 0x03],
         rx_bufs: ring()?,
         tx_bufs: ring()?,
@@ -583,6 +586,145 @@ fn smoke_genet_sleep_and_resume() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/net/genet", smoke_genet_sleep_and_resume);
+
+/// The main clock of a model.
+#[derive(Debug, Default)]
+struct MainClock(AtomicBool);
+
+impl narf_clk::ClockProvider for MainClock {
+    fn rate(&self, _: &[u32]) -> Result<u64, ClockError> {
+        Err(ClockError::RateUnknown)
+    }
+    fn enable(&self, _: &[u32]) -> Result<(), ClockError> {
+        self.0.store(true, Ordering::Release);
+        Ok(())
+    }
+    fn disable(&self, _: &[u32]) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// `bcmgenet_suspend_noirq` and `bcmgenet_resume_noirq` for an internal PHY:
+/// `GENET_POWER_PASSIVE` and the main clock.
+fn smoke_genet_internal_phy_sleeps_without_power() -> TestResult {
+    use narf_power::device_pm::DevicePmOps;
+    let Some((mut dev, _mem)) = memory_genet() else {
+        return TestResult::Skip("no memory for the rings");
+    };
+    let main = Arc::new(MainClock::default());
+    let clk = Clock::from_provider(main.clone(), Vec::new());
+    if clk.prepare_enable().is_err() {
+        return TestResult::Fail("the clock of the model does not run");
+    }
+    dev.internal_phy = true;
+    dev.clk = Some(clk);
+    let io = dev.io;
+    let runs = || main.0.load(Ordering::Acquire);
+    // EXT_EXT_PWR_MGMT: PHY_EN, RD, SD, RX and TX, IDDQ_GLBL_PWR, DLL and BIAS.
+    const POWER: u64 = 0x80;
+    const DOWN: u32 = 0x001f_0083;
+    power_on(&io);
+    // Bits that are not of the power stay: EXT_ENERGY_DET_MASK goes.
+    io.write32(POWER, 1 << 9);
+    if dev.suspend_noirq().is_err() || !runs() || io.read32(POWER) != 1 << 9 {
+        return TestResult::Fail("a port that runs lost its power");
+    }
+
+    if DevicePmOps::suspend(&dev).is_err() || !runs() || io.read32(POWER) != 1 << 9 {
+        return TestResult::Fail("the power went before the interrupts");
+    }
+    if dev.suspend_noirq().is_err() || runs() || io.read32(POWER) != DOWN | 1 << 9 {
+        return TestResult::Fail("the PHY or the clock runs in the sleep");
+    }
+    io.write32(POWER, DOWN | 1 << 12 | 1 << 9);
+    if dev.wake() != Err(DevicePmError::DriverError) {
+        return TestResult::Fail("the MAC was used without its clock");
+    }
+    if dev.resume_noirq().is_err() || !runs() || io.read32(POWER) != 1 << 9 {
+        return TestResult::Fail("the PHY or the clock did not come back");
+    }
+    if DevicePmOps::resume(&dev).is_err()
+        || io.read32(SYS_PORT_CTRL) != PORT_MODE_INT_EPHY
+        || io.read32(UMAC_CMD) & (CMD_TX_EN | CMD_RX_EN) != CMD_TX_EN | CMD_RX_EN
+    {
+        return TestResult::Fail("the port did not resume");
+    }
+
+    // The order of `bcmgenet_power_up`: the reset ends 1 ms after the power came.
+    let writes = IrqSafeSpinLock::new(Vec::new());
+    let log = PowerLog(&writes);
+    engine::internal_phy_power(&log, no_wait, true);
+    engine::internal_phy_power(&log, no_wait, false);
+    if *writes.lock() != [(POWER, 1 << 8), (POWER, 0), (POWER, DOWN)] {
+        return TestResult::Fail("the power of the PHY changes in another order");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/net/genet",
+    smoke_genet_internal_phy_sleeps_without_power
+);
+
+/// Registers that read 0 and write down what they get.
+struct PowerLog<'a>(&'a IrqSafeSpinLock<Vec<(u64, u32)>>);
+
+impl GenetIo for PowerLog<'_> {
+    fn read32(&self, _: u64) -> u32 {
+        0
+    }
+    fn write32(&self, offset: u64, value: u32) {
+        self.0.lock().push((offset, value));
+    }
+}
+
+/// `devm_clk_get_optional(dev, "enet")`.
+fn smoke_genet_main_clock_of_the_node() -> TestResult {
+    const CLOCK: u32 = 0x6e67;
+    let (one, reg, clock) = (be(&[1]), be(&[0, 0x1000]), be(&[CLOCK]));
+    let zero = be(&[0]);
+    let node = |name, names| TreeNode {
+        name,
+        props: names,
+        children: &[],
+    };
+    let named: &[(&str, &[u8])] = &[
+        ("reg", &reg[..]),
+        ("clocks", &clock[..]),
+        ("clock-names", b"enet\0"),
+    ];
+    let other: &[(&str, &[u8])] = &[
+        ("reg", &reg[..]),
+        ("clocks", &clock[..]),
+        ("clock-names", b"enet-wol\0"),
+    ];
+    let fixed = be(&[125_000_000]);
+    let provider: &[(&str, &[u8])] = &[
+        ("compatible", b"fixed-clock\0"),
+        ("#clock-cells", &zero[..]),
+        ("clock-frequency", &fixed[..]),
+        ("phandle", &clock[..]),
+    ];
+    let tree = build_rooted(
+        &[("#address-cells", &one[..]), ("#size-cells", &one[..])],
+        &[
+            node("clock", provider),
+            node("ethernet@0", named),
+            node("ethernet@1", other),
+            node("ethernet@2", &[]),
+        ],
+    );
+    let main = enet_clock(&tree, "/ethernet@0");
+    let none = ["/ethernet@1", "/ethernet@2"].map(|path| enet_clock(&tree, path));
+    narf_clk::unregister_provider(CLOCK);
+    if !matches!(main, Ok(Some(clk)) if clk.phandle() == Some(CLOCK)) {
+        return TestResult::Fail("the main clock was not found");
+    }
+    if !matches!(none, [Ok(None), Ok(None)]) {
+        return TestResult::Fail("another clock was taken for the main one");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/genet", smoke_genet_main_clock_of_the_node);
 
 /// `genphy_resume` and `genphy_config_aneg`: out of the power-down first, then
 /// `BMCR_ANENABLE | BMCR_ANRESTART`.

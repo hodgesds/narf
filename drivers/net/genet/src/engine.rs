@@ -3,7 +3,8 @@
 // Linux sources for portions of this file:
 // - drivers/net/ethernet/broadcom/genet/bcmgenet.c (GPL-2.0-only)
 //   The stop sequence of a system sleep (bcmgenet_netif_stop,
-//   bcmgenet_dma_teardown) and the start after it (bcmgenet_resume).
+//   bcmgenet_dma_teardown) and the start after it (bcmgenet_resume), and the
+//   power of an internal PHY (bcmgenet_power_down, bcmgenet_power_up).
 // - drivers/net/phy/broadcom.c, phy_device.c (GPL-2.0)
 //   The power-down bit of the PHY.
 // U-Boot source for portions of this file:
@@ -37,6 +38,9 @@ const BMCR_PDOWN: u16 = 0x0800;
 const BMCR_ANENABLE: u16 = 0x1000;
 /// How long the PHY stays in reset after a power-down.
 const PHY_WAKE_US: u64 = 40;
+
+/// How long an internal PHY takes for a change of its power.
+const PHY_POWER_US: u64 = 1000;
 
 /// The software side of the two rings.
 pub(crate) struct RingState {
@@ -95,14 +99,21 @@ fn disable_dma<I: GenetIo>(io: &I, delay_us: Delay) {
 /// Take the MAC out of whatever state it is in: every interrupt source masked
 /// (Linux `bcmgenet_intr_disable` in `init_umac`), the MAC reset, its address
 /// set and DMA off. Without `mac` the address is the one that firmware left;
-/// `None` when that is not valid.
+/// `None` when that is not valid. An `internal` PHY has power already
+/// ([`internal_phy_power`]).
 pub(crate) fn prepare<I: GenetIo>(
     io: &I,
     delay_us: Delay,
+    internal: bool,
     mac: Option<[u8; 6]>,
 ) -> Option<[u8; 6]> {
     intrl2_disable_all(io);
-    io.write32(SYS_PORT_CTRL, PORT_MODE_EXT_GPHY);
+    let port_mode = if internal {
+        PORT_MODE_INT_EPHY
+    } else {
+        PORT_MODE_EXT_GPHY
+    };
+    io.write32(SYS_PORT_CTRL, port_mode);
     umac_reset(io, delay_us);
     let mac = mac.or_else(|| {
         let mac = mac_from_regs(io.read32(UMAC_MAC0), io.read32(UMAC_MAC1));
@@ -192,17 +203,22 @@ pub(crate) fn start_rings<I: GenetIo>(io: &I, buffer: impl Fn(usize) -> u64) -> 
 /// RGMII OOB control, then the UMAC speed field. TX/RX enable
 /// is preserved across the speed change. False for a rate that the MAC does
 /// not have.
-pub(crate) fn adjust_link<I: GenetIo>(io: &I, speed_mbps: u32) -> bool {
+pub(crate) fn adjust_link<I: GenetIo>(io: &I, internal: bool, speed_mbps: u32) -> bool {
     let Some(speed) = umac_speed(speed_mbps) else {
         return false;
     };
-    // Both supported modes are RGMII with the PHY supplying
+    // Both external modes are RGMII with the PHY supplying
     // the RX clock delay (rgmii-rxid) or board delay (rgmii);
     // U-Boot sets ID_MODE_DIS for both.
+    let rgmii = if internal {
+        0
+    } else {
+        RGMII_MODE_EN | ID_MODE_DIS
+    };
     let reg = io.read32(EXT_RGMII_OOB_CTRL);
     io.write32(
         EXT_RGMII_OOB_CTRL,
-        (reg & !OOB_DISABLE) | RGMII_LINK | RGMII_MODE_EN | ID_MODE_DIS,
+        (reg & !OOB_DISABLE) | RGMII_LINK | rgmii,
     );
     let cmd = io.read32(UMAC_CMD);
     let cmd = (cmd & !(CMD_SPEED_MASK << CMD_SPEED_SHIFT)) | (speed << CMD_SPEED_SHIFT);
@@ -244,6 +260,24 @@ pub(crate) fn stop<I: GenetIo>(io: &I, delay_us: Delay) -> bool {
     mac_off(io, delay_us, CMD_TX_EN);
     intrl2_disable_all(io);
     transmit && receive
+}
+
+/// The PHY inside a GENET v5: `bcmgenet_power_down` and `bcmgenet_power_up` for
+/// `GENET_POWER_PASSIVE`, with `bcmgenet_phy_power_set`. Off, only leakage flows
+/// (`EXT_IDDQ_GLBL_PWR`) and the PHY forgets its settings. The MAC may do nothing
+/// while its PHY has no power.
+pub(crate) fn internal_phy_power<I: GenetIo>(io: &I, delay_us: Delay, on: bool) {
+    let down = EXT_PWR_DOWN_PHY_ALL | EXT_IDDQ_GLBL_PWR | EXT_PWR_DOWN_DLL | EXT_PWR_DOWN_BIAS;
+    let reg = io.read32(EXT_EXT_PWR_MGMT);
+    if on {
+        let reg = reg & !(down | EXT_ENERGY_DET_MASK);
+        io.write32(EXT_EXT_PWR_MGMT, reg | EXT_PHY_RESET);
+        delay_us(PHY_POWER_US);
+        io.write32(EXT_EXT_PWR_MGMT, reg & !EXT_PHY_RESET);
+    } else {
+        io.write32(EXT_EXT_PWR_MGMT, reg | down);
+    }
+    delay_us(PHY_POWER_US);
 }
 
 /// Power the PHY down for a sleep, or up again with a new negotiation:

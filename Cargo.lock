@@ -2289,6 +2289,7 @@ name = "narf-drivers-net-genet"
 version = "7.0.0"
 dependencies = [
  "narf-bus",
+ "narf-clk",
  "narf-console",
  "narf-driver-macros",
  "narf-drivers",
