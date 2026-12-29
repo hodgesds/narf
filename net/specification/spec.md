@@ -4932,8 +4932,13 @@ beyond the first 4096 of each.
 and protocol, `RTM_GETMDB` has one group or all of them with the time that is left and the
 ports with routers, in messages of about 8 KiB, and `RTNLGRP_MDB` hears of every change.
 `/sys/class/net/<bridge>/bridge/` has the files of `br_sysfs_br.c` that the bridge has a
-value for. LINUX-GAP: `mcast_vlan_snooping` cannot be turned on, as a port has one VLAN, and
-`gc_timer`, `no_linklocal_learn`, `vlan_protocol` and `vlan_stats_*` have no file.
+value for, and `/sys/class/net/<bridge>/brforward` its forwarding table as `struct
+__fdb_entry`, the addresses of the ports first (`bridge_sysfs_forward`). `group_addr` is where
+BPDUs go and come from: 01:80:c2:00:00:0X but for 1 to 3. With `no_linklocal_learn`, the first
+bit of `IFLA_BR_MULTI_BOOLOPT`, the senders of link-local frames are not learned. `gc_timer` is
+the time until the work that ages the addresses of all bridges runs, every 10 seconds.
+LINUX-GAP: `mcast_vlan_snooping` cannot be turned on, as a port has one VLAN, and
+`vlan_protocol` and `vlan_stats_*` have no file.
 
 ### Bridge ports (`bridge::port`, Linux `br_setport`)
 
@@ -5002,7 +5007,7 @@ its `IFLA_BRIDGE_MODE`, as no driver has one. So are changes of a port's VLANs,
 visible name;
 options NARF does not have get no file. A write needs CAP_NET_ADMIN, takes a
 number as `simple_strtoul` does (-EINVAL without a digit) and has the limits of
-the netlink option. The bridge's own directory `bridge/` is missing.
+the netlink option.
 
 ### TUN/TAP devices (`tun_pi`, Linux `drivers/net/tun.c`)
 

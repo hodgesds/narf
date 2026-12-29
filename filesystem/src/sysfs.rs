@@ -3374,7 +3374,12 @@ pub struct BridgePortHooks {
     pub bridge_attrs: &'static [(&'static str, u16)],
     pub bridge_show: fn(&str, &str) -> Option<String>,
     pub bridge_store: fn(&str, &str, &[u8]) -> Result<(), crate::FsError>,
+    /// `brforward`: the forwarding table of a bridge from this byte on.
+    pub bridge_forward: BridgeForwardFn,
 }
+
+/// What reads a forwarding table into a buffer.
+type BridgeForwardFn = fn(&str, u64, &mut [u8]) -> Result<usize, crate::FsError>;
 
 static BRIDGE_PORT_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<BridgePortHooks>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
@@ -3436,6 +3441,18 @@ fn publish_bridge_port(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
             |hooks| hooks.bridge_show,
             |hooks| hooks.bridge_store,
         );
+        // `bridge_forward`, beside that directory.
+        let of = String::from(key);
+        let read = move |offset: u64, buf: &mut [u8]| {
+            let hooks = bridge_port_hooks().ok_or(FsError::NoDevice)?;
+            (hooks.bridge_forward)(&of, offset, buf)
+        };
+        kobject_add_bin_attr(kobj, "brforward", Arc::new(|_, _| 0));
+        let ops = bin_ops::BinOps {
+            read: Some(Arc::new(read)),
+            ..Default::default()
+        };
+        bin_ops::set(kobj, "brforward", ops);
         let _ = get_or_create_child(kobj, "brif");
     }
     let Some(bridge) = (hooks.bridge_of)(key) else {

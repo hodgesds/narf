@@ -632,6 +632,9 @@ fn install_procfs_net_hooks() {
                     errno => bond_store_errno(errno),
                 })
             },
+            bridge_forward: |name, offset, buf| {
+                narf_net::bridge::bridge_sysfs_forward(name, offset, buf).map_err(bond_store_errno)
+            },
         },
     ));
     narf_net::bridge::install_port_sysfs_hook(narf_filesystem::sysfs::sync_bridge_port);

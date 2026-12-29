@@ -4194,6 +4194,13 @@ fn smoke_sysfs_bridge_port_dir() -> TestResult {
             ("br0", "multicast_querier", b"1") => Ok(()),
             _ => Err(crate::FsError::OutOfRange),
         },
+        bridge_forward: |name, offset, buf| match (name, offset) {
+            ("br0", 16) => {
+                buf[..16].fill(7);
+                Ok(16)
+            }
+            _ => Err(crate::FsError::InvalidData),
+        },
     }));
     PORT.store(false, Ordering::Relaxed);
     crate::sysfs::sync_net_iface("br0", false);
@@ -4219,6 +4226,15 @@ fn smoke_sysfs_bridge_port_dir() -> TestResult {
             || own.attr_store("root_id", b"1").is_some()
         {
             return Err("the files of a bridge do not read and store as they should");
+        }
+        let mut entry = [0; 32];
+        let mut forward =
+            |offset| crate::sysfs::bin_ops::read(&bridge, "brforward", offset, &mut entry);
+        if !matches!(forward(16), Some(Ok(16))) || !matches!(forward(8), Some(Err(_))) {
+            return Err("brforward does not give the forwarding table");
+        }
+        if port.has_attr("brforward") || bridge.bin_attr_names() != ["brforward"] {
+            return Err("brforward is not beside the directory of a bridge");
         }
         PORT.store(true, Ordering::Relaxed);
         crate::sysfs::sync_bridge_port("port0");

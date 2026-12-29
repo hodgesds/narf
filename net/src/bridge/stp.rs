@@ -46,7 +46,7 @@ const PATH_COSTS: core::ops::RangeInclusive<u32> = 1..=65535;
 /// `BR_MAX_PORT_PRIORITY`.
 const MAX_PORT_PRIORITY: u32 = 0xffff >> super::port::BR_PORT_BITS;
 
-/// `br->group_addr`: where BPDUs go.
+/// `br->group_addr` of a new bridge: where BPDUs go.
 pub(super) const GROUP_ADDR: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0];
 /// `LLC_SAP_BSPAN` twice, and an unnumbered information frame.
 const LLC: [u8; 3] = [0x42, 0x42, 0x03];
@@ -140,8 +140,9 @@ impl ConfigBpdu {
 /// What the state machine leaves to be done without the lock.
 #[derive(Debug, Default)]
 pub(super) struct Actions {
-    /// BPDUs, each with the port it leaves through.
+    /// BPDUs, each with the port it leaves through, and the address they go to.
     bpdus: Vec<(DevUid, Vec<u8>)>,
+    group: [u8; 6],
     /// `br_ifinfo_notify(RTM_NEWLINK, NULL, p)`: ports whose state changed.
     notify: Vec<DevUid>,
     /// `br_fdb_cleanup_by_dst` and `br_multicast_disable_port`: ports that
@@ -160,7 +161,7 @@ impl Actions {
         mdb.settle();
         sync_carrier(bridge);
         for (port, bpdu) in self.bpdus {
-            send_bpdu(port, &bpdu);
+            send_bpdu(port, &self.group, &bpdu);
         }
         for port in self.notify {
             crate::netlink_route::bridge::ifinfo_notify(crate::netlink_route::RTM_NEWLINK, port);
@@ -169,13 +170,13 @@ impl Actions {
 }
 
 /// `br_send_bpdu`.
-fn send_bpdu(port: DevUid, bpdu: &[u8]) {
+fn send_bpdu(port: DevUid, group: &[u8; 6], bpdu: &[u8]) {
     let Some(dev) = iface::lookup_uid(port) else {
         return;
     };
     let len = LLC.len() + bpdu.len();
     let mut frame = Vec::with_capacity(crate::pkt::ETH_HDR_LEN + len);
-    frame.extend_from_slice(&GROUP_ADDR);
+    frame.extend_from_slice(group);
     frame.extend_from_slice(&dev.mac);
     frame.extend_from_slice(&(len as u16).to_be_bytes());
     frame.extend_from_slice(&LLC);
@@ -221,6 +222,7 @@ pub(super) fn with<R>(
             now: now_ms(),
             out: &mut out,
         });
+        out.group = br.group_addr;
         br.mdb.sync(br.up, &br.ports, &out.flush, out.selected);
         let next = br.next_deadline();
         (

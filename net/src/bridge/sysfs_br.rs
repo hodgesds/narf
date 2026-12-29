@@ -2,26 +2,26 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! `/sys/class/net/<bridge>/bridge/`: `net/bridge/br_sysfs_br.c` of v7.4. The files are those
-//! of `bridge_attrs` for which NARF's bridge has something to say; what it does not have
-//! (`no_linklocal_learn`, statistics of VLANs, another `vlan_protocol`) has no file.
+//! `/sys/class/net/<bridge>/bridge/` and `brforward`: `net/bridge/br_sysfs_br.c` of v7.4. The
+//! files are those of `bridge_attrs` for which NARF's bridge has something to say; what it
+//! does not have (statistics of VLANs, another `vlan_protocol`) has no file.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::sysfs::bridge_id;
 use super::{
-    bridge_by_name, bridge_changelink, put_attr, stp, EINVAL, ERANGE, IFLA_BR_AGEING_TIME,
-    IFLA_BR_FDB_FLUSH, IFLA_BR_FORWARD_DELAY, IFLA_BR_GROUP_FWD_MASK, IFLA_BR_HELLO_TIME,
-    IFLA_BR_MAX_AGE, IFLA_BR_MCAST_HASH_ELASTICITY, IFLA_BR_MCAST_HASH_MAX,
+    bridge_by_name, bridge_changelink, put_attr, stp, EINVAL, ENODEV, ERANGE, IFLA_BR_AGEING_TIME,
+    IFLA_BR_FDB_FLUSH, IFLA_BR_FORWARD_DELAY, IFLA_BR_GROUP_ADDR, IFLA_BR_GROUP_FWD_MASK,
+    IFLA_BR_HELLO_TIME, IFLA_BR_MAX_AGE, IFLA_BR_MCAST_HASH_ELASTICITY, IFLA_BR_MCAST_HASH_MAX,
     IFLA_BR_MCAST_IGMP_VERSION, IFLA_BR_MCAST_LAST_MEMBER_CNT, IFLA_BR_MCAST_LAST_MEMBER_INTVL,
     IFLA_BR_MCAST_MEMBERSHIP_INTVL, IFLA_BR_MCAST_MLD_VERSION, IFLA_BR_MCAST_QUERIER,
     IFLA_BR_MCAST_QUERIER_INTVL, IFLA_BR_MCAST_QUERY_INTVL, IFLA_BR_MCAST_QUERY_RESPONSE_INTVL,
     IFLA_BR_MCAST_QUERY_USE_IFADDR, IFLA_BR_MCAST_ROUTER, IFLA_BR_MCAST_SNOOPING,
     IFLA_BR_MCAST_STARTUP_QUERY_CNT, IFLA_BR_MCAST_STARTUP_QUERY_INTVL,
-    IFLA_BR_MCAST_STATS_ENABLED, IFLA_BR_NF_CALL_ARPTABLES, IFLA_BR_NF_CALL_IP6TABLES,
-    IFLA_BR_NF_CALL_IPTABLES, IFLA_BR_PRIORITY, IFLA_BR_STP_STATE, IFLA_BR_VLAN_DEFAULT_PVID,
-    IFLA_BR_VLAN_FILTERING,
+    IFLA_BR_MCAST_STATS_ENABLED, IFLA_BR_MULTI_BOOLOPT, IFLA_BR_NF_CALL_ARPTABLES,
+    IFLA_BR_NF_CALL_IP6TABLES, IFLA_BR_NF_CALL_IPTABLES, IFLA_BR_PRIORITY, IFLA_BR_STP_STATE,
+    IFLA_BR_VLAN_DEFAULT_PVID, IFLA_BR_VLAN_FILTERING, NO_LL_LEARN,
 };
 use crate::netdev_notifier as nn;
 use crate::netlink_route::{link_ops, rtmsg_ifinfo, RTM_NEWLINK};
@@ -44,8 +44,10 @@ pub const BRIDGE_SYSFS_ATTRS: &[(&str, u16)] = &[
     ("hello_timer", 0o444),
     ("tcn_timer", 0o444),
     ("topology_change_timer", 0o444),
-    ("group_addr", 0o444),
+    ("gc_timer", 0o444),
+    ("group_addr", 0o644),
     ("flush", 0o200),
+    ("no_linklocal_learn", 0o644),
     ("multicast_router", 0o644),
     ("multicast_snooping", 0o644),
     ("multicast_querier", 0o644),
@@ -130,8 +132,10 @@ pub fn bridge_sysfs_show(name: &str, attr: &str) -> Option<String> {
         "hello_timer" => timer(bridge.hello_timer),
         "tcn_timer" => timer(bridge.tcn_timer),
         "topology_change_timer" => timer(bridge.topology_change_timer),
+        "gc_timer" => timer(bridge.gc_timer()),
+        "no_linklocal_learn" => (bridge.options & NO_LL_LEARN).into(),
         "group_addr" => {
-            let [a, b, c, d, e, f] = stp::GROUP_ADDR;
+            let [a, b, c, d, e, f] = bridge.group_addr;
             return Some(alloc::format!(
                 "{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{f:02x}\n"
             ));
@@ -165,10 +169,89 @@ fn kstrtoul(buf: &[u8]) -> Result<u64, i32> {
     u64::from_str_radix(digits, radix).map_err(|_| ERANGE)
 }
 
+/// `mac_pton`: the address that `buf` begins with, two digits for each byte.
+fn mac_pton(buf: &[u8]) -> Option<[u8; 6]> {
+    let mut mac = [0; 6];
+    for (i, byte) in mac.iter_mut().enumerate() {
+        let digit = |at: usize| char::from(*buf.get(i * 3 + at)?).to_digit(16);
+        *byte = (digit(0)? << 4 | digit(1)?) as u8;
+        if i < 5 && buf.get(i * 3 + 2) != Some(&b':') {
+            return None;
+        }
+    }
+    Some(mac)
+}
+
+/// `brforward_read`, `br_fdb_fillbuf`: what is behind the first `offset` bytes of the
+/// forwarding table of the bridge `name`, as many whole `struct __fdb_entry` as `buf` has room
+/// for. Returns their length. The addresses of the ports come first.
+pub fn bridge_sysfs_forward(name: &str, offset: u64, buf: &mut [u8]) -> Result<usize, i32> {
+    /// `sizeof(struct __fdb_entry)`.
+    const ENTRY: usize = 16;
+    if offset % ENTRY as u64 != 0 {
+        return Err(EINVAL);
+    }
+    let bridge = bridge_by_name(name).ok_or(ENODEV)?;
+    let mut skip = offset / ENTRY as u64;
+    let mut entries = buf.chunks_exact_mut(ENTRY);
+    let mut len = 0;
+    let mut put = |mac: &[u8; 6], port_no: u16, is_local: bool, age_ms: u64| {
+        if skip > 0 {
+            skip -= 1;
+            return true;
+        }
+        let Some(entry) = entries.next() else {
+            return false;
+        };
+        let [port, port_hi] = port_no.to_le_bytes();
+        entry.fill(0);
+        entry[..6].copy_from_slice(mac);
+        entry[6] = port;
+        entry[7] = is_local.into();
+        entry[8..12].copy_from_slice(&((age_ms / 10) as u32).to_ne_bytes());
+        entry[12] = port_hi;
+        len += ENTRY;
+        true
+    };
+    // `br_fdb_add_local`, which has one entry for each address.
+    let mut own: Vec<[u8; 6]> = Vec::new();
+    for port in bridge.ports.iter() {
+        let Some(mac) = crate::iface::lookup_uid(port.uid).map(|dev| dev.mac) else {
+            continue;
+        };
+        if !own.contains(&mac) {
+            own.push(mac);
+            put(&mac, port.port_no, true, 0);
+        }
+    }
+    let (now, hold_time) = (crate::l2_fdb::now_ms(), bridge.hold_time());
+    bridge.fdb.walk(|mac, entry| {
+        let port = bridge.ports.iter().find(|port| port.uid == entry.dst);
+        let Some(port) = port.filter(|_| !own.contains(mac)) else {
+            return true;
+        };
+        match entry.is_static {
+            true => put(mac, port.port_no, false, 0),
+            // `has_expired`.
+            false if entry.age_ms(now) >= hold_time => true,
+            false => put(mac, port.port_no, false, entry.age_ms(now)),
+        }
+    });
+    Ok(len)
+}
+
 /// `store_bridge_parm`: the setting as `ip link set <bridge> type bridge` sets it. Listeners
 /// are told of the bridge then.
 pub fn bridge_sysfs_store(name: &str, attr: &str, buf: &[u8]) -> Result<(), i32> {
-    let value = kstrtoul(buf)?;
+    // `group_addr_store` alone takes no number.
+    let addr = match attr {
+        "group_addr" => Some(mac_pton(buf).ok_or(EINVAL)?),
+        _ => None,
+    };
+    let value = match addr {
+        Some(_) => 0,
+        None => kstrtoul(buf)?,
+    };
     let _rtnl = crate::rtnl::rtnl_lock();
     if let Some((_, kind)) = MULTICAST.iter().find(|(file, _)| *file == attr) {
         let bridge = bridge_by_name(name).ok_or(EINVAL)?;
@@ -184,6 +267,14 @@ pub fn bridge_sysfs_store(name: &str, attr: &str, buf: &[u8]) -> Result<(), i32>
             "ageing_time" => put_attr(&mut data, IFLA_BR_AGEING_TIME, &whole.to_ne_bytes()),
             "stp_state" => put_attr(&mut data, IFLA_BR_STP_STATE, &whole.to_ne_bytes()),
             "flush" => put_attr(&mut data, IFLA_BR_FDB_FLUSH, &[]),
+            "group_addr" => put_attr(&mut data, IFLA_BR_GROUP_ADDR, &addr.unwrap_or_default()),
+            "no_linklocal_learn" => {
+                // `struct br_boolopt_multi`.
+                let on = if value != 0 { NO_LL_LEARN } else { 0 };
+                let mut options = Vec::from(on.to_ne_bytes());
+                options.extend_from_slice(&NO_LL_LEARN.to_ne_bytes());
+                put_attr(&mut data, IFLA_BR_MULTI_BOOLOPT, &options);
+            }
             "group_fwd_mask" | "priority" | "default_pvid" => {
                 let kind = match attr {
                     "group_fwd_mask" => IFLA_BR_GROUP_FWD_MASK,

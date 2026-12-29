@@ -508,10 +508,11 @@ mod kernel_smoke {
     use narf_lib::sync::IrqSafeSpinLock;
 
     use super::super::{
-        add_port, adopt_address, br_handle_frame, bridge_dellink, fdb_dump, forward,
-        BRIDGE_LINK_OPS, BR_STATE_BLOCKING, BR_STATE_FORWARDING, BR_STATE_LEARNING,
-        BR_STATE_LISTENING, EBUSY, IFLA_BR_FORWARD_DELAY, IFLA_BR_GROUP_FWD_MASK,
-        IFLA_BR_HELLO_TIME, IFLA_BR_MAX_AGE, IFLA_BR_ROOT_ID, IFLA_BR_ROOT_PORT, IFLA_BR_STP_STATE,
+        add_port, adopt_address, br_handle_frame, bridge_changelink, bridge_dellink, fdb_dump,
+        forward, BRIDGE_LINK_OPS, BR_STATE_BLOCKING, BR_STATE_FORWARDING, BR_STATE_LEARNING,
+        BR_STATE_LISTENING, EBUSY, IFLA_BR_FORWARD_DELAY, IFLA_BR_GC_TIMER, IFLA_BR_GROUP_ADDR,
+        IFLA_BR_GROUP_FWD_MASK, IFLA_BR_HELLO_TIME, IFLA_BR_MAX_AGE, IFLA_BR_MULTI_BOOLOPT,
+        IFLA_BR_ROOT_ID, IFLA_BR_ROOT_PORT, IFLA_BR_STP_STATE,
     };
     use super::*;
     use crate::netlink_route as rt;
@@ -651,8 +652,13 @@ mod kernel_smoke {
     /// `port` receives a BPDU that names [`ROOT`] as root and sender, by its
     /// port `from`: one second old, with the default times.
     fn hear(port: &str, from: u8) -> Result<(), &'static str> {
+        hear_at(&stp::GROUP_ADDR, port, from)
+    }
+
+    /// [`hear`], with the address `group` as its destination.
+    fn hear_at(group: &[u8; 6], port: &str, from: u8) -> Result<(), &'static str> {
         let mut bpdu = [0u8; 60];
-        bpdu[..6].copy_from_slice(&stp::GROUP_ADDR);
+        bpdu[..6].copy_from_slice(group);
         bpdu[6..12].copy_from_slice(&ROOT[2..]);
         bpdu[13] = 38;
         bpdu[14..17].copy_from_slice(&[0x42, 0x42, 0x03]);
@@ -760,6 +766,137 @@ mod kernel_smoke {
         let result = changelink.map_or(Err(-1), |change| change(BRIDGE, Some(&data)));
         result.err().unwrap_or(0)
     }
+
+    /// `group_addr_store`, `br_stp_rcv`: the address of BPDUs can be another link-local one,
+    /// in sysfs and by netlink.
+    fn a_bridge_has_another_group_address() -> TestResult {
+        use crate::bridge::{bridge_sysfs_show as show, bridge_sysfs_store as store};
+        const OTHER: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0x0d];
+        result((|| {
+            setup()?;
+            set_stp(1)?;
+            for refused in [
+                &b"01:80:c2:00:00:02"[..],
+                b"01:80:c2:00:00:10",
+                b"01:80:c2:00:00:0",
+                b"01-80-c2-00-00-0d",
+            ] {
+                if store(BRIDGE, "group_addr", refused) != Err(EINVAL) {
+                    return Err("an address that BPDUs cannot have is taken");
+                }
+            }
+            if store(BRIDGE, "group_addr", b"01:80:c2:00:00:0d\n") != Ok(())
+                || show(BRIDGE, "group_addr").as_deref() != Some("01:80:c2:00:00:0d\n")
+                || get_bridge(IFLA_BR_GROUP_ADDR)? != OTHER
+            {
+                return Err("group_addr is not set");
+            }
+            hear(P0, 5)?;
+            let own = get_bridge(IFLA_BR_ROOT_ID)?;
+            hear_at(&OTHER, P0, 5)?;
+            if own == ROOT || get_bridge(IFLA_BR_ROOT_ID)? != ROOT {
+                return Err("BPDUs do not go by group_addr");
+            }
+            let mut data = Vec::new();
+            put_attr(&mut data, IFLA_BR_GROUP_ADDR, &stp::GROUP_ADDR);
+            bridge_changelink(BRIDGE, Some(&data)).map_err(|_| "IFLA_BR_GROUP_ADDR")?;
+            if get_bridge(IFLA_BR_GROUP_ADDR)? != stp::GROUP_ADDR {
+                return Err("IFLA_BR_GROUP_ADDR does nothing");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", a_bridge_has_another_group_address);
+
+    /// `br_boolopt_multi_toggle`, `__br_handle_local_finish`: with `no_linklocal_learn` the
+    /// senders of link-local frames are not learned. Options that no bridge has are refused.
+    fn link_local_senders_are_not_learned() -> TestResult {
+        use crate::bridge::{bridge_sysfs_show as show, bridge_sysfs_store as store};
+        result((|| {
+            setup()?;
+            let is_learned = |station: u8| -> Result<bool, &'static str> {
+                let mut frame = [0u8; 60];
+                frame[..6].copy_from_slice(&[0x01, 0x80, 0xc2, 0, 0, 0x0e]);
+                frame[6..12].copy_from_slice(&[0x02, 0, 0, 0xfe, 4, station]);
+                receive(P0, &mut frame)?;
+                let table = fdb_dump(BRIDGE);
+                Ok(table.iter().any(|(mac, ..)| mac[..] == frame[6..12]))
+            };
+            let by_default = is_learned(1)?;
+            if store(BRIDGE, "no_linklocal_learn", b"1\n") != Ok(()) || is_learned(2)? {
+                return Err("no_linklocal_learn does nothing");
+            }
+            // The value of the first option, and which options there are.
+            let shown = show(BRIDGE, "no_linklocal_learn");
+            if shown.as_deref() != Some("1\n")
+                || get_bridge(IFLA_BR_MULTI_BOOLOPT)?[..4] != 1u32.to_ne_bytes()
+                || get_bridge(IFLA_BR_MULTI_BOOLOPT)?[4..] != 0x1fu32.to_ne_bytes()
+            {
+                return Err("no_linklocal_learn is not told of");
+            }
+            let set = |values: u32, mask: u32| {
+                let mut options = Vec::from(values.to_ne_bytes());
+                options.extend_from_slice(&mask.to_ne_bytes());
+                let mut data = Vec::new();
+                put_attr(&mut data, IFLA_BR_MULTI_BOOLOPT, &options);
+                bridge_changelink(BRIDGE, Some(&data))
+            };
+            if set(0, 1 << 5) != Err(EINVAL) || set(2, 2) != Err(EOPNOTSUPP) || set(0, 3) != Ok(())
+            {
+                return Err("wrong options are taken, or right ones are not");
+            }
+            if !by_default || !is_learned(3)? {
+                return Err("the sender of a link-local frame is not learned");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", link_local_senders_are_not_learned);
+
+    /// `br_fdb_fillbuf`, `gc_timer_show`: the forwarding table in whole entries of 16 bytes,
+    /// first the addresses of the ports, and the time until the next look at old ones.
+    fn a_bridge_shows_its_forwarding_table() -> TestResult {
+        use crate::bridge::{bridge_sysfs_forward as forward, bridge_sysfs_show as show};
+        result((|| {
+            setup()?;
+            if !learns(9)? {
+                return Err("the port does not learn");
+            }
+            let mut table = [0xffu8; 72];
+            if forward(BRIDGE, 0, &mut table) != Ok(48) {
+                return Err("the table has not the two ports and the station");
+            }
+            let entry = |n: usize| (&table[n * 16..][..8], &table[n * 16 + 12..][..4]);
+            for (n, start) in [
+                [0x02, 0, 0, 0xfe, 0, 1, 1, 1],
+                [0x02, 0, 0, 0xfe, 0, 2, 2, 1],
+                [0x02, 0, 0, 0xfe, 2, 9, 1, 0],
+            ]
+            .iter()
+            .enumerate()
+            {
+                if entry(n) != (&start[..], &[0; 4][..]) {
+                    return Err("an entry has not the layout of struct __fdb_entry");
+                }
+            }
+            let mut rest = [0; 40];
+            if forward(BRIDGE, 32, &mut rest) != Ok(16)
+                || rest[..8] != table[32..40]
+                || forward(BRIDGE, 48, &mut rest) != Ok(0)
+                || forward(BRIDGE, 8, &mut rest) != Err(EINVAL)
+            {
+                return Err("the table is not read on in whole entries");
+            }
+            // At most ten seconds, in USER_HZ.
+            let timer = show(BRIDGE, "gc_timer");
+            let left = timer.and_then(|text| text.trim_end().parse::<u64>().ok());
+            if left.is_none_or(|left| left > 1_000) || get_bridge(IFLA_BR_GC_TIMER)?.len() != 8 {
+                return Err("gc_timer does not say when addresses leave");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", a_bridge_shows_its_forwarding_table);
 
     /// Whether the bridge learns a station the first port hears.
     fn learns(station: u8) -> Result<bool, &'static str> {

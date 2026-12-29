@@ -16,7 +16,7 @@ extern crate alloc;
 
 use crate::tcb_map::TcbMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time;
@@ -177,6 +177,31 @@ impl<D: Copy> Fdb<D> {
         table.entries.iter().map(|(m, e)| (*m, *e)).collect()
     }
 
+    /// Show `visit` every entry, by their addresses, until it answers no. It runs without the
+    /// lock, on copies of [`WALK_BATCH`] entries at a time.
+    pub(crate) fn walk(&self, mut visit: impl FnMut(&[u8; 6], &FdbEntry<D>) -> bool) {
+        let mut from = [0u8; 6];
+        loop {
+            let mut batch: Vec<_> = {
+                let table = self.table.lock();
+                let entries = table.entries.range(from..).take(WALK_BATCH + 1);
+                entries.map(|(mac, entry)| (*mac, *entry)).collect()
+            };
+            let next = if batch.len() > WALK_BATCH {
+                batch.pop()
+            } else {
+                None
+            };
+            if !batch.iter().all(|(mac, entry)| visit(mac, entry)) {
+                return;
+            }
+            match next {
+                Some((mac, _)) => from = mac,
+                None => return,
+            }
+        }
+    }
+
     /// Drop every entry `keep` refuses. The lock is released between batches
     /// of [`WALK_BATCH`], as `br_fdb_cleanup` lets others run.
     pub(crate) fn retain(&self, keep: impl Fn(&FdbEntry<D>) -> bool) {
@@ -211,7 +236,14 @@ impl<D: Copy> Fdb<D> {
         if ageing_ms == 0 || self.learned() == 0 {
             return;
         }
-        self.retain(|e| e.is_static || now_ms.saturating_sub(e.updated_ms) < ageing_ms);
+        self.retain(|e| e.is_static || e.age_ms(now_ms) < ageing_ms);
+    }
+}
+
+impl<D> FdbEntry<D> {
+    /// For how long the address was not seen, in milliseconds.
+    pub(crate) fn age_ms(&self, now_ms: u64) -> u64 {
+        now_ms.saturating_sub(self.updated_ms)
     }
 }
 
@@ -254,8 +286,17 @@ fn age_fn(_: workqueue::WorkRef) {
     start_ageing();
 }
 
+/// When the next pass is, in monotonic milliseconds.
+static NEXT_AGEING_MS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn next_ageing_ms() -> u64 {
+    NEXT_AGEING_MS.load(Ordering::Relaxed)
+}
+
 /// Start the periodic ageing (boot, once).
 pub(crate) fn start_ageing() {
+    let next = now_ms() + AGE_INTERVAL_NS / 1_000_000;
+    NEXT_AGEING_MS.store(next, Ordering::Relaxed);
     let delay = narf_time::timer::ns_to_jiffies(AGE_INTERVAL_NS);
     // SAFETY: the delayed work is a static.
     unsafe {

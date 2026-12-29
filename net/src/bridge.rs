@@ -61,7 +61,9 @@ pub(crate) use sysfs::renamed as sysfs_renamed;
 pub use sysfs::{
     brport_sysfs_show, brport_sysfs_store, install_port_sysfs_hook, BRPORT_SYSFS_ATTRS,
 };
-pub use sysfs_br::{bridge_sysfs_show, bridge_sysfs_store, BRIDGE_SYSFS_ATTRS};
+pub use sysfs_br::{
+    bridge_sysfs_forward, bridge_sysfs_show, bridge_sysfs_store, BRIDGE_SYSFS_ATTRS,
+};
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
@@ -135,6 +137,14 @@ const DEFAULT_TIMES: stp::Times = stp::Times {
 const DEFAULT_AGEING_TIME: u64 = 300_000;
 const DEFAULT_PRIORITY: u16 = 0x8000;
 
+/// `br_boolopt_id`: the bits of `IFLA_BR_MULTI_BOOLOPT`. The first one keeps a bridge from
+/// learning the senders of link-local frames; the fourth is for switches that take groups
+/// over, and no driver here does.
+const NO_LL_LEARN: u32 = 1 << 0;
+const MDB_OFFLOAD_FAIL_NOTIFICATION: u32 = 1 << 3;
+/// All bits below `BR_BOOLOPT_MAX`.
+const BOOL_OPTIONS: u32 = (1 << 5) - 1;
+
 /// STP port state (`BR_STATE_*`).
 pub const BR_STATE_DISABLED: u8 = 0;
 pub const BR_STATE_LISTENING: u8 = 1;
@@ -203,6 +213,10 @@ struct Bridge {
     /// Whether a port forwards, which is the carrier the device is to have.
     carrier: bool,
     group_fwd_mask: u16,
+    /// `br->group_addr`: where BPDUs go, and come from.
+    group_addr: [u8; 6],
+    /// Which of [`BOOL_OPTIONS`] are on.
+    options: u32,
     vlan_filtering: u8,
     vlan_default_pvid: u16,
     ports: TcbVec<Port>,
@@ -242,6 +256,8 @@ impl Bridge {
             topology_change_timer: None,
             carrier: false,
             group_fwd_mask: 0,
+            group_addr: stp::GROUP_ADDR,
+            options: 0,
             vlan_filtering: 0,
             vlan_default_pvid: 1,
             ports: TcbVec::new(),
@@ -258,6 +274,12 @@ impl Bridge {
         } else {
             self.ageing_time
         }
+    }
+
+    /// `br->gc_work`: when the addresses that were not seen for that long leave. One work does
+    /// it for all bridges ([`l2_fdb`]); one that is down waits for none.
+    fn gc_timer(&self) -> Option<u64> {
+        self.up.then(l2_fdb::next_ageing_ms)
     }
 }
 
@@ -333,6 +355,9 @@ struct BridgeData {
     stp_state: Option<u32>,
     priority: Option<u16>,
     group_fwd_mask: Option<u16>,
+    group_addr: Option<[u8; 6]>,
+    /// `struct br_boolopt_multi`: the values, and which of them are meant.
+    options: Option<(u32, u32)>,
     /// The settings of [`ATTRIBUTES`].
     multicast: BTreeMap<u16, u64>,
     vlan_filtering: Option<u8>,
@@ -384,6 +409,12 @@ fn parse_data(raw: &[u8]) -> Result<BridgeData, i32> {
             IFLA_BR_STP_STATE => data.stp_state = Some(u32v(value)?),
             IFLA_BR_PRIORITY => data.priority = Some(u16v(value)?),
             IFLA_BR_GROUP_FWD_MASK => data.group_fwd_mask = Some(u16v(value)?),
+            // `br_policy`: at most an address.
+            IFLA_BR_GROUP_ADDR if value.len() > 6 => return Err(ERANGE),
+            IFLA_BR_GROUP_ADDR => {
+                data.group_addr = Some(value.try_into().map_err(|_| EINVAL)?);
+            }
+            IFLA_BR_MULTI_BOOLOPT => data.options = Some(bool_options(value)?),
             IFLA_BR_FDB_FLUSH => data.fdb_flush = true,
             IFLA_BR_FDB_MAX_LEARNED => data.fdb_max_learned = Some(u32v(value)?),
             // `br_policy`: NLA_REJECT.
@@ -400,6 +431,24 @@ fn parse_data(raw: &[u8]) -> Result<BridgeData, i32> {
         off += (len + 3) & !3;
     }
     Ok(data)
+}
+
+/// `br_boolopt_multi_toggle`: the values of `struct br_boolopt_multi` in `raw`, and which of
+/// them are meant.
+fn bool_options(raw: &[u8]) -> Result<(u32, u32), i32> {
+    if raw.len() != 8 {
+        return Err(ERANGE);
+    }
+    let (values, mask) = (number(raw, 4)? as u32, number(&raw[4..], 4)? as u32);
+    if mask & !BOOL_OPTIONS != 0 {
+        link_ops::set_extack("bridge: Unknown boolean option");
+        return Err(EINVAL);
+    }
+    if values & mask & !(NO_LL_LEARN | MDB_OFFLOAD_FAIL_NOTIFICATION) != 0 {
+        link_ops::set_extack("bridge: option not supported");
+        return Err(EOPNOTSUPP);
+    }
+    Ok((values, mask))
 }
 
 /// `br_changelink`, in its order: what stands before a refused value is set.
@@ -435,6 +484,13 @@ fn change(stp: &mut stp::Stp<'_>, data: &BridgeData) -> Result<(), i32> {
             return Err(EINVAL);
         }
         bridge.group_fwd_mask = v;
+    }
+    if let Some(addr) = data.group_addr {
+        // Not those of pause frames, slow protocols and 802.1X.
+        if link_local(&addr).is_none_or(|last| matches!(last, 1..=3)) {
+            return Err(EINVAL);
+        }
+        bridge.group_addr = addr;
     }
     Ok(())
 }
@@ -520,6 +576,12 @@ fn bridge_changelink(name: &str, data: Option<&[u8]>) -> Result<(), i32> {
             mdb.configure_setting(*kind, *value)?;
         }
     }
+    if let Some((values, mask)) = data.options {
+        let set = |stp: &mut stp::Stp<'_>| {
+            stp.br.options = stp.br.options & !mask | values & mask;
+        };
+        stp::with(|b| b.name == name, set);
+    }
     if let Some(max) = data.fdb_max_learned {
         stp::with(|b| b.name == name, |stp| stp.br.fdb_max_learned = max);
     }
@@ -562,6 +624,7 @@ fn bridge_fill_info(name: &str) -> Option<Vec<u8>> {
         (IFLA_BR_HELLO_TIMER, bridge.hello_timer),
         (IFLA_BR_TCN_TIMER, bridge.tcn_timer),
         (IFLA_BR_TOPOLOGY_CHANGE_TIMER, bridge.topology_change_timer),
+        (IFLA_BR_GC_TIMER, bridge.gc_timer()),
     ] {
         put_attr(&mut out, kind, &stp::timer_value(timer, now).to_ne_bytes());
     }
@@ -611,7 +674,11 @@ fn bridge_fill_info(name: &str) -> Option<Vec<u8>> {
         IFLA_BR_TOPOLOGY_CHANGE_DETECTED,
         &[u8::from(bridge.topology_change_detected)],
     );
-    put_attr(&mut out, IFLA_BR_GROUP_ADDR, &[0x01, 0x80, 0xc2, 0, 0, 0]);
+    put_attr(&mut out, IFLA_BR_GROUP_ADDR, &bridge.group_addr);
+    // `br_boolopt_multi_get`.
+    let mut options = Vec::from(bridge.options.to_ne_bytes());
+    options.extend_from_slice(&BOOL_OPTIONS.to_ne_bytes());
+    put_attr(&mut out, IFLA_BR_MULTI_BOOLOPT, &options);
     fill_multicast(&bridge.mdb, &mut out);
     put_attr(&mut out, IFLA_BR_NF_CALL_IPTABLES, &[0]);
     put_attr(&mut out, IFLA_BR_NF_CALL_IP6TABLES, &[0]);
@@ -1089,13 +1156,15 @@ fn br_handle_frame(
                 // `br_handle_local_finish`: the port's own stack gets it.
                 let own = bridge.ports.iter().find(|p| p.uid == port.uid);
                 if own.is_some_and(|p| {
-                    p.has(port::BR_LEARNING)
+                    bridge.options & NO_LL_LEARN == 0
+                        && p.has(port::BR_LEARNING)
                         && matches!(p.state, BR_STATE_LEARNING | BR_STATE_FORWARDING)
                 }) {
                     let src: [u8; 6] = frame[6..12].try_into().unwrap();
                     learn(&bridge, src, port.uid);
                 }
-                if address == 0x00 {
+                // `br_stp_rcv`.
+                if frame.starts_with(&bridge.group_addr) {
                     port::receive_bpdu(&bridge_name, port.uid, frame);
                 }
                 return Pass(None);
