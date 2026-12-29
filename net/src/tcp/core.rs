@@ -6045,7 +6045,7 @@ fn emit_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool, our_ts: u32) -> bool
     let window = window::syn_field(&arc.lock(), ack_too);
     let frame = build_tcb_frame(
         &iface,
-        &ends,
+        arc,
         iface.mac,
         our_iss,
         if ack_too { ack } else { 0 },
