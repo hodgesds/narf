@@ -876,6 +876,67 @@ mod fill_protocol {
         smoke_page_cache_page_read_again_counts
     );
 
+    /// A page that a write makes, whole or read first, does not count as one that came back,
+    /// though reclaim took it before: what it held is overwritten.
+    fn smoke_page_cache_page_made_for_a_write_is_no_refault() -> TestResult {
+        use narf_memory::reclaim::{ReclaimCtx, ReclaimFlags};
+        use narf_memory::vmstat::{events, VmEvent};
+
+        fn at_once<T>(future: impl Future<Output = T>) -> Option<T> {
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            match core::pin::pin!(future).poll(&mut cx) {
+                Poll::Ready(value) => Some(value),
+                Poll::Pending => None,
+            }
+        }
+
+        reset_globals();
+        narf_memory::workingset::init();
+        let ctx = ReclaimCtx {
+            flags: ReclaimFlags::KSWAPD,
+            ..ReclaimCtx::global(1)
+        };
+        let again = || events(VmEvent::WorkingsetRefaultFile);
+        let fill = |folio: CacheFolio| core::future::ready(Ok(folio));
+        for (way, counts) in [(0, 1), (1, 0), (2, 0)] {
+            // Of its own for each: reclaim passes over a page that came back.
+            let cache = Arc::new(PageCache::with_capacity(0));
+            let pages = FileMapping::new(cache.clone(), 7, 43);
+            let read = at_once(pages.get_or_fill(4, fill));
+            if !matches!(read, Some(Ok(_))) {
+                return TestResult::Fail("a page is not read");
+            }
+            drop(read);
+            // The first pass may find the page used.
+            if cache.shrink_for(&ctx, 1) + cache.shrink_for(&ctx, 1) != 1 {
+                return TestResult::Fail("a page that was read is not taken");
+            }
+            let before = again();
+            let made = match way {
+                0 => matches!(at_once(pages.get_or_fill(4, fill)), Some(Ok(_))),
+                1 => matches!(at_once(pages.get_or_fill_to_write(4, fill)), Some(Ok(_))),
+                _ => {
+                    if let Some(fills) = pages.start_fills(4, 5, 1) {
+                        fills.for_write().publish(&[7; 4096]);
+                    }
+                    pages.lookup(4).is_some()
+                }
+            };
+            if !made {
+                return TestResult::Fail("a page is not made again");
+            }
+            if again() - before != counts {
+                return TestResult::Fail("not just the page that is read again counts");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "filesystem/page_cache",
+        smoke_page_cache_page_made_for_a_write_is_no_refault
+    );
+
     /// Invalidation is per key. A write that invalidates the page being
     /// filled voids THAT fill (its bytes are returned to its caller but never
     /// cached, and a parked waiter refills); a write to another page voids

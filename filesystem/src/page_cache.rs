@@ -1287,6 +1287,15 @@ pub struct PageCache {
     bdi: OnceLock<Arc<BackingDevInfo>>,
 }
 
+/// What a page that is not in the cache yet is made for, which decides whether it may have
+/// come back ([`workingset`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MadeFor {
+    Reading,
+    /// `__GFP_WRITE`, which `FGP_WRITEBEGIN` brings.
+    Writing,
+}
+
 /// Result of [`PageCache::get_or_fill`].
 #[derive(Clone, Debug)]
 pub struct Filled {
@@ -1495,6 +1504,22 @@ impl PageCache {
         F: FnOnce(CacheFolio) -> Fut,
         Fut: Future<Output = Result<CacheFolio, FsError>>,
     {
+        self.get_or_fill_for(MadeFor::Reading, key, order, fill)
+            .await
+    }
+
+    /// [`Self::get_or_fill`], and what the folio is for if it is not there yet.
+    async fn get_or_fill_for<F, Fut>(
+        &self,
+        made_for: MadeFor,
+        key: PageKey,
+        order: u8,
+        fill: F,
+    ) -> Result<Filled, FsError>
+    where
+        F: FnOnce(CacheFolio) -> Fut,
+        Fut: Future<Output = Result<CacheFolio, FsError>>,
+    {
         let pages = 1u64
             .checked_shl(u32::from(order))
             .ok_or(FsError::InvalidData)?;
@@ -1556,7 +1581,7 @@ impl PageCache {
         // without the cache, or waits outside them ([`wait_for_folio`]).
         let folio = CacheFolio::alloc_order_zeroed(order).ok_or(FsError::OutOfMemory)?;
         let folio = Arc::new(fill(folio).await?);
-        let published = guard.publish(folio.clone());
+        let published = guard.publish(made_for, folio.clone());
         Ok(Filled {
             folio: FolioRef {
                 base: head,
@@ -1569,7 +1594,13 @@ impl PageCache {
 
     /// Replace the ticket `ticket` at `head` with `folio`. Returns `false`
     /// (and leaves the index alone) when an invalidation removed the ticket.
-    fn publish(&self, head: PageKey, ticket: u64, folio: Arc<CacheFolio>) -> bool {
+    fn publish(
+        &self,
+        made_for: MadeFor,
+        head: PageKey,
+        ticket: u64,
+        folio: Arc<CacheFolio>,
+    ) -> bool {
         let page_count = folio.page_count();
         let node = folio.node();
         let waiters;
@@ -1584,7 +1615,16 @@ impl PageCache {
                 _ => return false,
             }
             // Before anybody else can find it (`filemap_add_folio`).
-            file.refault(head.page_off, folio.frame.start_address(), page_count);
+            match made_for {
+                MadeFor::Reading => {
+                    file.refault(head.page_off, folio.frame.start_address(), page_count);
+                }
+                // "evicting other data from the working set, only to cache data that will
+                // get overwritten with something else, is a waste of memory."
+                MadeFor::Writing => {
+                    file.forget(head.page_off, head.page_off + page_count as u64);
+                }
+            }
             let old = core::mem::replace(
                 &mut slot.state,
                 SlotState::Resident {
@@ -2946,9 +2986,9 @@ struct FillTicket<'a> {
 }
 
 impl FillTicket<'_> {
-    fn publish(self, folio: Arc<CacheFolio>) -> bool {
+    fn publish(self, made_for: MadeFor, folio: Arc<CacheFolio>) -> bool {
         let this = core::mem::ManuallyDrop::new(self);
-        this.cache.publish(this.head, this.ticket, folio)
+        this.cache.publish(made_for, this.head, this.ticket, folio)
     }
 }
 
@@ -3071,7 +3111,36 @@ impl FileMapping {
         F: FnOnce(CacheFolio) -> Fut,
         Fut: Future<Output = Result<CacheFolio, FsError>>,
     {
-        let filled = self.cache.get_or_fill(self.key(page), 0, fill).await?;
+        self.get_or_fill_for(MadeFor::Reading, page, fill).await
+    }
+
+    /// [`Self::get_or_fill`] by a write to the page (`FGP_WRITEBEGIN`): one that is made
+    /// for that does not count as read again, whatever was there before.
+    pub async fn get_or_fill_to_write<F, Fut>(
+        &self,
+        page: u64,
+        fill: F,
+    ) -> Result<FileFolio, FsError>
+    where
+        F: FnOnce(CacheFolio) -> Fut,
+        Fut: Future<Output = Result<CacheFolio, FsError>>,
+    {
+        self.get_or_fill_for(MadeFor::Writing, page, fill).await
+    }
+
+    async fn get_or_fill_for<F, Fut>(
+        &self,
+        made_for: MadeFor,
+        page: u64,
+        fill: F,
+    ) -> Result<FileFolio, FsError>
+    where
+        F: FnOnce(CacheFolio) -> Fut,
+        Fut: Future<Output = Result<CacheFolio, FsError>>,
+    {
+        let cache = &self.cache;
+        let filled = cache.get_or_fill_for(made_for, self.key(page), 0, fill);
+        let filled = filled.await?;
         let published = filled.published();
         Ok(Self::wrap(filled.into_folio(), published))
     }
@@ -3091,6 +3160,7 @@ impl FileMapping {
             first: start,
             tickets,
             folios: Vec::new(),
+            made_for: MadeFor::Reading,
         };
         // The folios come from outside the lock, and those that there is no
         // memory for are left to whoever needs them.
@@ -3340,9 +3410,16 @@ pub struct PageFills {
     first: u64,
     tickets: Vec<u64>,
     folios: Vec<CacheFolio>,
+    made_for: MadeFor,
 }
 
 impl PageFills {
+    /// The pages are for a write, as with [`FileMapping::get_or_fill_to_write`].
+    pub fn for_write(mut self) -> Self {
+        self.made_for = MadeFor::Writing;
+        self
+    }
+
     /// The first page.
     pub fn first(&self) -> u64 {
         self.first
@@ -3370,7 +3447,8 @@ impl PageFills {
                 folio[..bytes.len()].copy_from_slice(bytes);
             }
             let key = self.mapping.key(first + index as u64);
-            self.mapping.cache.publish(key, ticket, Arc::new(folio));
+            let cache = &self.mapping.cache;
+            cache.publish(self.made_for, key, ticket, Arc::new(folio));
         }
     }
 }

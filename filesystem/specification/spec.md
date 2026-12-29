@@ -2534,7 +2534,9 @@ memory cgroup. `memory.stat` and `memory.numa_stat` have the active and inactive
 a cgroup and those below it (`MemcgOps::count_active`). `pgactivate`, `pgdeactivate` and
 `pgrefill` count that (`memory/src/active.rs`). A page that comes back soon after reclaim
 took it is active at once: `workingset_refault_*`, `workingset_activate_*` and
-`workingset_restore_*` (`memory/src/workingset.rs`). `workingset_nodes` and
+`workingset_restore_*` (`memory/src/workingset.rs`). A page of a file that a write makes
+is none that came back (`FileMapping::get_or_fill_to_write`, `PageFills::for_write`,
+`filemap_add_folio`). `workingset_nodes` and
 `workingset_nodereclaim` are 0: there are no tree nodes for such pages. `memory.stat`
 counts all these events for a cgroup and those below it, with `pswpin` and `pswpout`, and
 `pglazyfree` and `pglazyfreed` for pages given up with `MADV_FREE`, in

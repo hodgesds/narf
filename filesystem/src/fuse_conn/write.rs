@@ -227,7 +227,7 @@ impl FuseHandle {
                 let (start, part) = part_in(page, offset, data);
                 folio.write(start, part);
             } else if let Some(fill) = pages.start_fills(page, page + 1, 1) {
-                fills.push(fill);
+                fills.push(fill.for_write());
             } else {
                 match killable(pages.wait_fill(page)).await {
                     // Somebody read it meanwhile.
