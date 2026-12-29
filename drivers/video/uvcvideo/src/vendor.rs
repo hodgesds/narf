@@ -28,6 +28,11 @@ const CAMERAS: [(u16, u16); 9] = [
     (0x2833, 0x0211),
 ];
 
+/// Whether the camera is one of those.
+pub(crate) fn is_listed(vendor: u16, product: u16) -> bool {
+    CAMERAS.contains(&(vendor, product))
+}
+
 /// Visit each descriptor of a configuration.
 fn each(config: &mut [u8], mut visit: impl FnMut(&mut [u8])) {
     let mut rest = config;
@@ -64,7 +69,7 @@ fn standard_unit(descriptor: &mut [u8]) {
 /// the interfaces of such a camera are of class Video, and its units have the
 /// descriptors of the class.
 pub fn as_video(vendor: u16, product: u16, mut config: Vec<u8>) -> Vec<u8> {
-    let listed = CAMERAS.contains(&(vendor, product));
+    let listed = is_listed(vendor, product);
     if !listed && vendor != LOGITECH {
         return config;
     }

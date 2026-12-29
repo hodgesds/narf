@@ -13,6 +13,9 @@
 //! `uvc_scan_fallback`, `uvc_register_terms`).
 
 use alloc::vec::Vec;
+use core::fmt;
+
+use super::story::{Listener, Story};
 
 use super::descriptor::{
     CS_INTERFACE, ITT_CAMERA, ITT_MEDIA_TRANSPORT_INPUT, ITT_VENDOR_SPECIFIC, OTT_DISPLAY,
@@ -122,49 +125,99 @@ fn descriptors(mut blob: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-/// `uvc_parse_standard_control`: the units and terminals of a camera. `None` if a
-/// descriptor is too short for what it says.
-fn entities(blob: &[u8]) -> Option<Vec<Entity<'_>>> {
-    let mut found: Vec<Entity<'_>> = Vec::new();
+/// How long a descriptor of a VideoControl interface is at least with what it says of
+/// itself, and its name, for a camera of UVC `version`. `None` for one of no kind that is
+/// known.
+fn least(descriptor: &[u8], version: u16) -> Option<(usize, &'static str)> {
+    let byte = |at: usize| usize::from(descriptor.get(at).copied().unwrap_or(0));
+    let len = descriptor.len();
+    Some(match descriptor[2] {
+        VC_HEADER => (12 + byte(11), "HEADER"),
+        VC_INPUT_TERMINAL => {
+            let len = match u16::from_le_bytes([byte(4) as u8, byte(5) as u8]) {
+                ITT_CAMERA => 15 + byte(14),
+                ITT_MEDIA_TRANSPORT_INPUT => 10 + byte(8) + byte(9 + byte(8)),
+                _ => 8,
+            };
+            (len, "INPUT_TERMINAL")
+        }
+        VC_OUTPUT_TERMINAL => (9, "OUTPUT_TERMINAL"),
+        VC_SELECTOR_UNIT => (6 + byte(4), "SELECTOR_UNIT"),
+        VC_PROCESSING_UNIT => {
+            // `bmVideoStandards` came with UVC 1.1.
+            let fixed = if version >= 0x0110 { 10 } else { 9 };
+            let size = if len >= 8 { byte(7) } else { 0 };
+            (fixed + size, "PROCESSING_UNIT")
+        }
+        VC_EXTENSION_UNIT => {
+            let sources = byte(21);
+            (24 + sources + byte(22 + sources), "EXTENSION_UNIT")
+        }
+        _ => return None,
+    })
+}
+
+/// `uvc_parse_standard_control`: the units and terminals of the camera with VideoControl
+/// interface `control`. `None` if a descriptor is too short for what it says.
+fn entities<'b>(blob: &'b [u8], control: u8, story: &mut Story<'_>) -> Option<Vec<Entity<'b>>> {
+    let device = story.device();
+    let mut found: Vec<Entity<'b>> = Vec::new();
+    let mut version = 0;
     for descriptor in descriptors(blob) {
         if descriptor[1] != CS_INTERFACE {
             continue;
         }
-        let kind = |at: usize| {
-            Some(u16::from_le_bytes([
-                *descriptor.get(at)?,
-                descriptor[at + 1],
-            ]))
+        let Some((least, name)) = least(descriptor, version) else {
+            story.descr(format_args!(
+                "Found an unknown CS_INTERFACE descriptor ({})",
+                descriptor[2]
+            ));
+            continue;
         };
+        let is_input = descriptor[2] == VC_INPUT_TERMINAL;
+        let kind = match *descriptor {
+            [_, _, VC_INPUT_TERMINAL | VC_OUTPUT_TERMINAL, _, low, high, ..] => {
+                u16::from_le_bytes([low, high])
+            }
+            _ => 0,
+        };
+        // An input terminal of a type that there is none of is looked at no further.
+        let shortest = if is_input { 8 } else { least };
+        let no_type = match descriptor[2] {
+            VC_INPUT_TERMINAL => kind & 0x7f00 == 0 || kind & OUTPUT != 0,
+            VC_OUTPUT_TERMINAL => kind & 0xff00 == 0,
+            _ => false,
+        };
+        let short = descriptor.len() < shortest;
+        if no_type && !short {
+            story.descr(format_args!(
+                "device {device} videocontrol interface {control} {name} {} has invalid type \
+                 0x{kind:04x}, skipping",
+                descriptor[3]
+            ));
+            continue;
+        }
+        if short || descriptor.len() < least {
+            story.descr(format_args!(
+                "device {device} videocontrol interface {control} {name} error"
+            ));
+            return None;
+        }
         let pins = |at: usize| {
             let count = usize::from(*descriptor.get(at)?);
             descriptor.get(at + 1..at + 1 + count)
         };
         let (kind, sources) = match descriptor[2] {
-            VC_INPUT_TERMINAL => {
-                descriptor.get(7)?;
-                let kind = kind(4)?;
-                if kind & 0x7f00 == 0 || kind & OUTPUT != 0 {
-                    continue;
-                }
-                (kind, &[][..])
-            }
-            VC_OUTPUT_TERMINAL => {
-                descriptor.get(8)?;
-                let kind = kind(4)?;
-                if kind & 0xff00 == 0 {
-                    continue;
-                }
-                (kind | OUTPUT, &descriptor[7..8])
-            }
+            VC_INPUT_TERMINAL => (kind, &[][..]),
+            VC_OUTPUT_TERMINAL => (kind | OUTPUT, &descriptor[7..8]),
             VC_SELECTOR_UNIT => (SELECTOR, pins(4)?),
-            VC_PROCESSING_UNIT => {
-                let size = usize::from(*descriptor.get(7)?);
-                descriptor.get(8 + size)?;
-                (PROCESSING, &descriptor[4..5])
-            }
+            VC_PROCESSING_UNIT => (PROCESSING, &descriptor[4..5]),
             VC_EXTENSION_UNIT => (EXTENSION, pins(21)?),
-            _ => continue,
+            // The header.
+            _ => {
+                version = u16::from_le_bytes([descriptor[3], descriptor[4]]);
+                continue;
+            }
         };
         let id = match u16::from(descriptor[3]) {
             0 => INVALID,
@@ -189,28 +242,57 @@ fn by_id(entities: &[Entity<'_>], id: u8) -> Option<usize> {
 }
 
 /// `uvc_scan_chain_entity`: add entity `at` to `chain`, if it can be in it.
-fn add(entities: &mut [Entity<'_>], chain: &mut Vec<usize>, at: usize) -> Result<(), NoChain> {
+fn add(
+    entities: &mut [Entity<'_>],
+    chain: &mut Vec<usize>,
+    at: usize,
+    story: &mut Story<'_>,
+) -> Result<(), NoChain> {
     let there = |kind: u16, several: bool| {
         let mut others = chain.iter().map(|other| &entities[*other]);
         others.any(|other| other.is(kind) && (!several || other.sources.len() != 1))
     };
     let entity = &entities[at];
-    let fits = match entity.kind & !OUTPUT {
-        EXTENSION => entity.sources.len() == 1,
-        PROCESSING => !there(PROCESSING, false),
-        // One with a single input selects nothing.
-        SELECTOR => entity.sources.len() == 1 || !there(SELECTOR, true),
-        ITT_VENDOR_SPECIFIC
-        | ITT_CAMERA
-        | ITT_MEDIA_TRANSPORT_INPUT
-        | OTT_VENDOR_SPECIFIC
-        | OTT_DISPLAY
-        | OTT_MEDIA_TRANSPORT_OUTPUT
-        | TT_STREAMING => true,
-        _ => false,
-    };
-    if !fits {
-        return Err(NoChain);
+    let id = entity.id;
+    match entity.kind & !OUTPUT {
+        EXTENSION => {
+            story.go_on(format_args!(" <- XU {id}"));
+            if entity.sources.len() != 1 {
+                story.descr(format_args!(
+                    "Extension unit {id} has more than 1 input pin"
+                ));
+                return Err(NoChain);
+            }
+        }
+        PROCESSING => {
+            story.go_on(format_args!(" <- PU {id}"));
+            if there(PROCESSING, false) {
+                story.descr(format_args!("Found multiple Processing Units in chain"));
+                return Err(NoChain);
+            }
+        }
+        SELECTOR => {
+            story.go_on(format_args!(" <- SU {id}"));
+            // One with a single input selects nothing.
+            if entity.sources.len() != 1 && there(SELECTOR, true) {
+                story.descr(format_args!("Found multiple Selector Units in chain"));
+                return Err(NoChain);
+            }
+        }
+        OTT_VENDOR_SPECIFIC | OTT_DISPLAY | OTT_MEDIA_TRANSPORT_OUTPUT => {
+            story.go_on(format_args!(" OT {id}"));
+        }
+        TT_STREAMING if entity.is_output() => story.go_on(format_args!(" OT {id}")),
+        ITT_VENDOR_SPECIFIC | ITT_CAMERA | ITT_MEDIA_TRANSPORT_INPUT | TT_STREAMING => {
+            story.go_on(format_args!(" <- IT {id}"));
+            story.end_line();
+        }
+        kind => {
+            story.descr(format_args!(
+                "Unsupported entity type 0x{kind:04x} found in chain"
+            ));
+            return Err(NoChain);
+        }
     }
     join(entities, chain, at);
     Ok(())
@@ -228,43 +310,73 @@ fn forward(
     chain: &mut Vec<usize>,
     at: usize,
     previous: Option<usize>,
+    story: &mut Story<'_>,
 ) -> Result<(), NoChain> {
     let id = entities[at].id;
+    let mut found = false;
     for next in 0..entities.len() {
         let mut sources = entities[next].sources.iter();
         if !sources.any(|source| u16::from(*source) == id) || Some(next) == previous {
             continue;
         }
+        let other = entities[next].id;
         if entities[next].chained {
-            return Err(NoChain);
+            return Err(again(other, story));
         }
+        let begin = if found { "" } else { " (->" };
         match entities[next].kind & !OUTPUT {
             EXTENSION => {
                 if entities[next].sources.len() != 1 {
+                    story.descr(format_args!(
+                        "Extension unit {other} has more than 1 input pin"
+                    ));
                     return Err(NoChain);
                 }
                 if entities[at].is_output() {
                     // An output has none after it: the unit gets the same data.
                     let source = entities[at].sources[0];
                     if by_id(entities, source).is_none() {
+                        story.descr(format_args!(
+                            "Can't connect extension unit {other} in chain"
+                        ));
                         continue;
                     }
                     entities[next].sources[0] = source;
                 }
                 join(entities, chain, next);
+                story.go_on(format_args!("{begin} XU {other}"));
+                found = true;
             }
             OTT_VENDOR_SPECIFIC | OTT_DISPLAY | OTT_MEDIA_TRANSPORT_OUTPUT | TT_STREAMING => {
                 if entities[next].is_input() {
+                    story.descr(format_args!("Unsupported input terminal {other}"));
                     return Err(NoChain);
                 }
-                if !entities[at].is_output() {
-                    join(entities, chain, next);
+                if entities[at].is_output() {
+                    story.descr(format_args!(
+                        "Unsupported connection between output terminals {id} and {other}"
+                    ));
+                    continue;
                 }
+                join(entities, chain, next);
+                story.go_on(format_args!("{begin} OT {other}"));
+                found = true;
             }
             _ => {}
         }
     }
+    if found {
+        story.go_on(format_args!(")"));
+    }
     Ok(())
+}
+
+/// Entity `id` cannot be in a chain twice, nor in two.
+fn again(id: u16, story: &mut Story<'_>) -> NoChain {
+    story.descr(format_args!(
+        "Found reference to entity {id} already in chain"
+    ));
+    NoChain
 }
 
 /// `uvc_scan_chain_backward`: where entity `at` gets its data from. `None` at the
@@ -273,36 +385,59 @@ fn backward(
     entities: &mut [Entity<'_>],
     chain: &mut Vec<usize>,
     at: usize,
+    story: &mut Story<'_>,
 ) -> Result<Option<usize>, NoChain> {
     let sources = entities[at].sources.clone();
     if entities[at].is(SELECTOR) && sources.len() != 1 {
-        for source in sources {
-            let term = by_id(entities, source).ok_or(NoChain)?;
-            if !entities[term].is_input() || entities[term].chained {
+        story.go_on(format_args!(" <- IT"));
+        for (input, source) in sources.into_iter().enumerate() {
+            let term = by_id(entities, source).filter(|term| entities[*term].is_input());
+            let Some(term) = term else {
+                story.descr(format_args!(
+                    "Selector unit {} input {input} isn't connected to an input terminal",
+                    entities[at].id
+                ));
                 return Err(NoChain);
+            };
+            if entities[term].chained {
+                return Err(again(entities[term].id, story));
             }
+            story.go_on(format_args!(" {}", entities[term].id));
             join(entities, chain, term);
-            forward(entities, chain, term, Some(at))?;
+            // What is wrong there does not matter to the chain.
+            let _ = forward(entities, chain, term, Some(at), story);
         }
+        story.end_line();
         return Ok(None);
     }
     match sources.first() {
         None | Some(0) => Ok(None),
-        Some(source) => by_id(entities, *source).map(Some).ok_or(NoChain),
+        Some(source) => {
+            let found = by_id(entities, *source);
+            if found.is_none() {
+                story.descr(format_args!("Found reference to unknown entity {source}"));
+            }
+            found.map(Some).ok_or(NoChain)
+        }
     }
 }
 
 /// `uvc_scan_chain`: the chain that ends at output `end`.
-fn scan(entities: &mut [Entity<'_>], end: usize) -> Result<Vec<usize>, NoChain> {
+fn scan(
+    entities: &mut [Entity<'_>],
+    end: usize,
+    story: &mut Story<'_>,
+) -> Result<Vec<usize>, NoChain> {
+    story.go_on(format_args!("Scanning UVC chain:"));
     let mut chain = Vec::new();
     let (mut next, mut previous) = (Some(end), None);
     while let Some(at) = next {
         if entities[at].chained {
-            return Err(NoChain);
+            return Err(again(entities[at].id, story));
         }
-        add(entities, &mut chain, at)?;
-        forward(entities, &mut chain, at, previous)?;
-        next = backward(entities, &mut chain, at)?;
+        add(entities, &mut chain, at, story)?;
+        forward(entities, &mut chain, at, previous, story)?;
+        next = backward(entities, &mut chain, at, story)?;
         previous = Some(at);
     }
     Ok(chain)
@@ -310,7 +445,7 @@ fn scan(entities: &mut [Entity<'_>], end: usize) -> Result<Vec<usize>, NoChain> 
 
 /// `uvc_scan_fallback`: with one input and one output, all units with one input
 /// are between them, whatever they say of their sources.
-fn fallback(entities: &mut [Entity<'_>]) -> Option<Vec<usize>> {
+fn fallback(entities: &mut [Entity<'_>], story: &mut Story<'_>) -> Option<Vec<usize>> {
     let only = |is: fn(&Entity<'_>) -> bool| {
         let mut all = (0..entities.len()).filter(|at| is(&entities[*at]));
         all.next().filter(|_| all.next().is_none())
@@ -325,21 +460,53 @@ fn fallback(entities: &mut [Entity<'_>]) -> Option<Vec<usize>> {
     order.push(input);
     let mut chain = Vec::new();
     for at in order {
-        add(entities, &mut chain, at).ok()?;
+        add(entities, &mut chain, at, story).ok()?;
     }
+    let ends = Ends(entities, &chain);
+    story.probe(format_args!(
+        "Found a video chain by fallback heuristic ({ends})"
+    ));
     Some(chain)
 }
 
+/// `uvc_print_chain`: the ids of the inputs and outputs of a chain, up to three of each.
+struct Ends<'e>(&'e [Entity<'e>], &'e [usize]);
+
+impl fmt::Display for Ends<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (output, before) in [(false, ""), (true, " -> ")] {
+            f.write_str(before)?;
+            let all = self.1.iter().filter_map(|at| self.0.get(*at));
+            let ends = all.filter(|e| if output { e.is_output() } else { e.is_input() });
+            for (count, end) in ends.take(4).enumerate() {
+                let comma = if count == 0 { "" } else { "," };
+                match count {
+                    3 => write!(f, "{comma}...")?,
+                    _ => write!(f, "{comma}{}", end.id)?,
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// `uvc_scan_device`.
-fn chains(entities: &mut [Entity<'_>]) -> Vec<Vec<usize>> {
+fn chains(entities: &mut [Entity<'_>], story: &mut Story<'_>) -> Vec<Vec<usize>> {
     let mut chains = Vec::new();
     for end in 0..entities.len() {
         if entities[end].is_output() && !entities[end].chained {
-            chains.extend(scan(entities, end).ok());
+            let chain = scan(entities, end, story);
+            story.end_line();
+            if let Ok(chain) = &chain {
+                let ends = Ends(entities, chain);
+                story.probe(format_args!("Found a valid video chain ({ends})"));
+            }
+            chains.extend(chain.ok());
         }
     }
     if chains.is_empty() {
-        chains.extend(fallback(entities));
+        chains.extend(fallback(entities, story));
+        story.end_line();
     }
     chains
 }
@@ -390,15 +557,17 @@ fn interfaces(config: &[u8]) -> Vec<Interface> {
     found
 }
 
-/// The nodes of the camera with the VideoControl descriptors `blob`, whose
+/// The nodes of the camera with the VideoControl interface `control`, whose
 /// VideoStreaming interfaces are `streaming`.
-fn nodes(blob: &[u8], streaming: &[&Interface]) -> Vec<Stream> {
-    let Some(mut entities) = entities(blob) else {
+fn nodes(control: &Interface, streaming: &[&Interface], story: &mut Story<'_>) -> Vec<Stream> {
+    let blob = &control.descriptors[..];
+    let Some(mut entities) = entities(blob, control.number, story) else {
+        story.probe(format_args!("Unable to parse UVC descriptors"));
         return Vec::new();
     };
     let header = descriptors(blob).find(|d| d[2] == VC_HEADER);
     let mut out: Vec<Stream> = Vec::new();
-    for chain in chains(&mut entities) {
+    for chain in chains(&mut entities, story) {
         let mut all = header.unwrap_or_default().to_vec();
         for at in &chain {
             let entity = &entities[*at];
@@ -433,7 +602,65 @@ fn nodes(blob: &[u8], streaming: &[&Interface]) -> Vec<Stream> {
 /// The cameras of a configuration, with what they stream. One whose descriptors
 /// make no chain streams nothing.
 pub fn cameras(config: &[u8]) -> Vec<Camera> {
+    look(config, &mut Story::default())
+}
+
+/// [`cameras`], with `listener` told of what is in the descriptors of device number
+/// `device`, a camera with the quirks `quirks`, and of what is wrong with them.
+pub fn tell_cameras(config: &[u8], device: u8, quirks: u32, listener: Listener<'_>) {
+    look(config, &mut Story::of(device, quirks, listener));
+}
+
+/// The subclass of the interface `number`, of whatever class.
+fn subclass(mut config: &[u8], number: u8) -> Option<u8> {
+    while let [len @ 2.., kind, ..] = *config {
+        let (descriptor, rest) = config.split_at_checked(usize::from(len))?;
+        if let (0x04, [_, _, other, _, _, _, subclass, ..]) = (kind, descriptor) {
+            if *other == number {
+                return Some(*subclass);
+            }
+        }
+        config = rest;
+    }
+    None
+}
+
+/// What `uvc_parse_standard_control` and `uvc_parse_streaming` find of the interfaces
+/// `names`, of which `claimed` belong to a camera already.
+fn tell_streams(
+    config: &[u8],
+    names: &[u8],
+    streaming: &[&Interface],
+    claimed: &mut Vec<u8>,
+    story: &mut Story<'_>,
+) {
+    let device = story.device();
+    for (place, name) in names.iter().enumerate() {
+        match subclass(config, *name) {
+            None => story.descr(format_args!(
+                "device {device} interface {place} doesn't exists"
+            )),
+            Some(USB_VIDEO_SUBCLASS_VIDEOSTREAMING) if claimed.contains(name) => {
+                story.descr(format_args!(
+                    "device {device} interface {name} is already claimed"
+                ));
+            }
+            Some(USB_VIDEO_SUBCLASS_VIDEOSTREAMING) => {
+                claimed.push(*name);
+                let mut own = streaming.iter().filter(|own| own.number == *name);
+                let descriptors = own.next().map(|own| &own.descriptors[..]);
+                story.formats(*name, descriptors.unwrap_or_default());
+            }
+            Some(_) => story.descr(format_args!(
+                "device {device} interface {name} isn't a video streaming interface"
+            )),
+        }
+    }
+}
+
+fn look(config: &[u8], story: &mut Story<'_>) -> Vec<Camera> {
     let all = interfaces(config);
+    let mut claimed = Vec::new();
     let of = |subclass: u8| all.iter().filter(move |other| other.subclass == subclass);
     let streaming: Vec<&Interface> = of(USB_VIDEO_SUBCLASS_VIDEOSTREAMING).collect();
     // The interfaces that the header of a VideoControl interface names.
@@ -450,10 +677,11 @@ pub fn cameras(config: &[u8]) -> Vec<Camera> {
             streaming.find(|other| other.number == *name)
         };
         let own: Vec<&Interface> = names.iter().filter_map(of_name).collect();
+        tell_streams(config, &names, &streaming, &mut claimed, story);
         Camera {
             control: control.number,
             descriptors: control.descriptors.clone(),
-            streams: nodes(&control.descriptors, &own),
+            streams: nodes(control, &own, story),
         }
     });
     cameras.collect()

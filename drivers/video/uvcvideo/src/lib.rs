@@ -31,6 +31,7 @@
 //!   drivers deliver.
 //! - [`clock`] — a frame's time by the camera's own clock.
 //! - [`messages`] — what the parameter `trace` has the log told of.
+//! - [`story`] — what it is told of a camera's descriptors.
 //! - [`xfer`] — Isochronous transfer depth scheduler + bulk fallback.
 //! - [`negotiate`] — format, frame and alternate-setting selection for
 //!   STREAMON, shared by both drivers.
@@ -74,6 +75,7 @@ pub mod negotiate;
 pub mod payload;
 pub mod probe;
 pub mod quirks;
+pub mod story;
 pub mod streaming;
 pub mod topology;
 pub mod vendor;

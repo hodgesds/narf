@@ -87,6 +87,14 @@ pub fn lookup(vendor: u16, product: u16, revision: u16) -> Known {
     row.map_or(Known::default(), |row| row.known)
 }
 
+/// Whether `uvc_ids` has the camera by its ids, and not by its class alone.
+pub fn is_listed(vendor: u16, product: u16, revision: u16) -> bool {
+    let named = |row: &Row| (row.vendor, row.product) == (vendor, product);
+    ROWS.iter().any(|row| named(row) && revision <= row.last)
+        || has_d4xx_metadata(vendor, product)
+        || crate::vendor::is_listed(vendor, product)
+}
+
 /// Whether the camera is one of Intel's RealSense D4xx, whose payload headers have
 /// more than the standard part (`V4L2_META_FMT_D4XX`).
 pub fn has_d4xx_metadata(vendor: u16, product: u16) -> bool {

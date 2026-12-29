@@ -6,9 +6,11 @@
 
 #![cfg(target_arch = "x86_64")]
 
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use crate::uvc::topology::cameras;
+use crate::uvc::messages::Flag;
+use crate::uvc::topology::{cameras, tell_cameras};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 /// Interface `number` of the video class.
@@ -304,3 +306,147 @@ fn smoke_uvc_cameras_of_a_vendor_class() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/video/uvc", smoke_uvc_cameras_of_a_vendor_class);
+
+/// What the log is told of device 5 with the interfaces `parts`.
+fn told(parts: &[Vec<u8>]) -> Vec<(Flag, String)> {
+    let mut config = alloc::vec![9, 2, 0, 0, 1, 1, 0, 0x80, 50];
+    config.extend(parts.concat());
+    let mut lines = Vec::new();
+    tell_cameras(&config, 5, 0, &mut |flag, line| {
+        lines.push((flag, line.to_string()))
+    });
+    lines
+}
+
+fn is_told(lines: &[(Flag, String)], expected: &[(Flag, &str)]) -> bool {
+    let lines = lines.iter().map(|(flag, line)| (*flag, line.as_str()));
+    lines.eq(expected.iter().copied())
+}
+
+/// With `PROBE` and `DESCR` in `trace` the log has the way from the output of a camera to
+/// its input, and what is wrong with its units.
+fn smoke_uvc_trace_tells_of_the_chains() -> TestResult {
+    let entities: [&[u8]; 5] = [
+        &camera(1),
+        &processing(2, 1),
+        &extension(4, 2),
+        &extension(6, 2),
+        &output(3, 4),
+    ];
+    let lines = told(&[control(0, &[1, 7], &entities), streaming(1, 3)]);
+    let expected = [
+        (
+            Flag::Descr,
+            "device 5 videostreaming interface 1 has no supported formats defined",
+        ),
+        (Flag::Descr, "device 5 interface 1 doesn't exists"),
+        // The terminal of a stream has bit 15 in its id.
+        (
+            Flag::Probe,
+            "Scanning UVC chain: OT 32771 <- XU 4 <- PU 2 (-> XU 6) <- IT 1",
+        ),
+        (Flag::Probe, "Found a valid video chain (1 -> 32771)"),
+    ];
+    if !is_told(&lines, &expected) {
+        return TestResult::Fail("the log does not have the chain of a camera");
+    }
+    let entities: [&[u8]; 2] = [&camera(1), &output(3, 9)];
+    let lines = told(&[control(0, &[], &entities)]);
+    let expected = [
+        (Flag::Probe, "Scanning UVC chain: OT 32771"),
+        (Flag::Descr, "Found reference to unknown entity 9"),
+        (Flag::Probe, " OT 32771 <- IT 1"),
+        (
+            Flag::Probe,
+            "Found a video chain by fallback heuristic (1 -> 32771)",
+        ),
+    ];
+    if !is_told(&lines, &expected) {
+        return TestResult::Fail("the log does not say why a camera makes no chain");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/video/uvc", smoke_uvc_trace_tells_of_the_chains);
+
+/// With `DESCR` the log has the formats of a stream with their frames, and says which
+/// descriptor cannot be read.
+fn smoke_uvc_trace_tells_of_the_formats() -> TestResult {
+    let mut whole = interface(1, 2);
+    whole.extend([14, 0x24, 1, 1, 0, 0, 0x81, 0, 3, 0, 0, 0, 1, 0]);
+    whole.extend([27, 0x24, 4, 1, 1]);
+    whole.extend(crate::uvc::GUID_FORMAT_YUY2);
+    whole.extend([16, 1, 0, 0, 0, 0]);
+    let mut short = whole.clone();
+    whole.extend([30, 0x24, 5, 1, 0, 128, 2, 224, 1]);
+    whole.extend([0; 12]);
+    whole.extend(333_333u32.to_le_bytes());
+    whole.push(1);
+    whole.extend(333_333u32.to_le_bytes());
+    // A stream-based format.
+    whole.extend([24, 0x24, 0x12, 2]);
+    whole.extend([0; 20]);
+    // A frame without the interval that it says it has.
+    short.extend([26, 0x24, 5, 1, 0, 128, 2, 224, 1]);
+    short.extend([0; 16]);
+    short.push(1);
+    let lines = [whole, short].map(|stream| told(&[control(0, &[1], &[]), stream]));
+    let found = "Found format YUYV little-endian (0x56595559)";
+    let expected = [
+        (
+            Flag::Descr,
+            "device 5 videostreaming interface 1 FORMAT 18 is not supported",
+        ),
+        (Flag::Descr, found),
+        (Flag::Descr, "- 640x480 (30.0 fps)"),
+    ];
+    if !is_told(&lines[0], &expected) {
+        return TestResult::Fail("the log does not have the formats of a stream");
+    }
+    let expected = [
+        (Flag::Descr, found),
+        (
+            Flag::Descr,
+            "device 5 videostreaming interface 1 FRAME error",
+        ),
+    ];
+    if !is_told(&lines[1], &expected) {
+        return TestResult::Fail("the log does not say that a frame is too short");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/video/uvc", smoke_uvc_trace_tells_of_the_formats);
+
+/// `uvc_parse_standard_control`: a camera with a unit or terminal that is shorter than
+/// what it says of itself has no node. From UVC 1.1 on a Processing Unit has a byte more.
+fn smoke_uvc_descriptors_have_all_that_they_say() -> TestResult {
+    let nodes = |version: u8, unit: &[u8], terminal: &[u8]| {
+        let mut control = control(0, &[1], &[terminal, unit, &output(3, 2)]);
+        // The low byte of `bcdUVC`.
+        control[9 + 3] = version;
+        let parts = [control, streaming(1, 3)];
+        let lines = told(&parts);
+        let nodes: usize = found(&parts).iter().map(|(_, nodes)| nodes.len()).sum();
+        (nodes, lines)
+    };
+    let (old, terminal) = (processing(2, 1), camera(1));
+    let newer = [&[12][..], &old[1..], &[0]].concat();
+    let wrong = "device 5 videocontrol interface 0 PROCESSING_UNIT error";
+    if nodes(0, &old, &terminal).0 != 1 || nodes(0x10, &newer, &terminal).0 != 1 {
+        return TestResult::Fail("a camera with whole descriptors has its node");
+    }
+    let (count, lines) = nodes(0x10, &old, &terminal);
+    if count != 0 || !lines.iter().any(|(_, line)| line == wrong) {
+        return TestResult::Fail("a Processing Unit of UVC 1.1 has bmVideoStandards");
+    }
+    // Its `bmControls` go on for longer than it does.
+    let mut long = terminal;
+    long[14] = 4;
+    if nodes(0, &old, &long).0 != 0 {
+        return TestResult::Fail("a terminal is shorter than it says");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/video/uvc",
+    smoke_uvc_descriptors_have_all_that_they_say
+);

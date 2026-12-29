@@ -10880,7 +10880,13 @@ fn uvc_fixture_config_blob_inner(
         // multiplier 0, bControlSize 2, bmControls (2 bytes),
         // iProcessing 0.
         let [p0, p1] = pu_controls.to_le_bytes();
-        cfg.extend_from_slice(&[11, 0x24, 0x05, 2, 1, 0, 0, 2, p0, p1, 0]);
+        // From UVC 1.1 on bmVideoStandards is behind it.
+        let newer = bcd_uvc >= 0x0110;
+        let len = if newer { 12 } else { 11 };
+        cfg.extend_from_slice(&[len, 0x24, 0x05, 2, 1, 0, 0, 2, p0, p1, 0]);
+        if newer {
+            cfg.push(0);
+        }
     }
     // Output Terminal (id 3), which streams what comes from the last unit.
     let source = if controls.is_some() { 2 } else { 1 };
