@@ -1286,7 +1286,7 @@ pub fn bt_iso_available() -> bool {
 // ── Test support ──────────────────────────────────────────────────────────
 
 /// Every provider slot above. A slot added to this module belongs here too.
-static PROVIDER_SLOTS: [&AtomicUsize; 45] = [
+static PROVIDER_SLOTS: [&AtomicUsize; 46] = [
     &MGMT_HANDLER,
     &HCI_SEND,
     &HCI_DRAIN,
