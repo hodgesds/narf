@@ -8,7 +8,7 @@
 
 use alloc::vec::Vec;
 
-use narf_lib::sysctl::ipv4_conf;
+use narf_lib::sysctl::ipv4_conf::{self, Key, Settable, Target};
 
 use super::dump::{AF_BRIDGE, ERANGE};
 use super::{
@@ -89,8 +89,22 @@ fn validate_inet(net_ns_id: u64, name: &str, attrs: &[u8]) -> Result<(), i32> {
     if (1..4).contains(&conf.len()) {
         return Err(ERANGE);
     }
-    let known = |number: u16| (1..=ipv4_conf::MAX).contains(&usize::from(number));
-    if nested(conf).any(|(number, v)| v.len() < 4 || !known(number)) {
+    // `inet_devconf_policy`, with NL_VALIDATE_STRICT.
+    let mut taken = 0;
+    for (number, v) in nested(conf) {
+        let key = Key::of_number(usize::from(number)).ok_or(EINVAL)?;
+        let v = i32::from_ne_bytes(v.try_into().map_err(|_| EINVAL)?);
+        match key.settable() {
+            Settable::Nothing => return Err(EINVAL),
+            Settable::Within(least, most) if !(least..=most).contains(&i64::from(v)) => {
+                return Err(ERANGE);
+            }
+            Settable::Any | Settable::Within(..) => {}
+        }
+        taken += rta_align(4 + 4);
+    }
+    // Something is left behind the last one.
+    if taken < conf.len() {
         return Err(EINVAL);
     }
     Ok(())
@@ -105,12 +119,14 @@ pub(super) fn set(
 ) -> Result<(), i32> {
     for (family, attrs) in nested(af_spec) {
         match family {
-            // `inet_set_link_af`. No listener to RTNLGRP_IPV4_NETCONF is told.
+            // `inet_set_link_af`. A listener to RTNLGRP_IPV4_NETCONF is told as of a write to
+            // the file.
             INET => {
                 for (number, v) in nested(inet_conf(attrs).unwrap_or(&[])) {
-                    if let Some(v) = v.first_chunk::<4>() {
+                    let key = Key::of_number(usize::from(number));
+                    if let Some((key, v)) = key.zip(v.first_chunk::<4>()) {
                         let v = u32::from_ne_bytes(*v);
-                        ipv4_conf::set_number(net_ns_id, name, usize::from(number), v);
+                        let _ = ipv4_conf::write(net_ns_id, Target::Device(name), key, v);
                     }
                 }
             }

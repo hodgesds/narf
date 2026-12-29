@@ -123,9 +123,84 @@ fn default_cell(at: usize) -> &'static AtomicU32 {
     }
 }
 
+/// Every setting in the order of the numbers.
+const KEYS: [Key; MAX] = [
+    Key::Forwarding,
+    Key::McForwarding,
+    Key::ProxyArp,
+    Key::AcceptRedirects,
+    Key::SecureRedirects,
+    Key::SendRedirects,
+    Key::SharedMedia,
+    Key::RpFilter,
+    Key::AcceptSourceRoute,
+    Key::BootpRelay,
+    Key::LogMartians,
+    Key::Tag,
+    Key::ArpFilter,
+    Key::MediumId,
+    Key::NoXfrm,
+    Key::NoPolicy,
+    Key::ForceIgmpVersion,
+    Key::ArpAnnounce,
+    Key::ArpIgnore,
+    Key::PromoteSecondaries,
+    Key::ArpAccept,
+    Key::ArpNotify,
+    Key::AcceptLocal,
+    Key::SrcValidMark,
+    Key::ProxyArpPvlan,
+    Key::RouteLocalnet,
+    Key::Igmpv2UnsolicitedReportInterval,
+    Key::Igmpv3UnsolicitedReportInterval,
+    Key::IgnoreLinkdown,
+    Key::DropUnicastInL2Multicast,
+    Key::DropGratuitousArp,
+    Key::BcForwarding,
+    Key::ArpEvictNocarrier,
+];
+
+const _: () = {
+    let mut at = 0;
+    while at < MAX {
+        assert!(KEYS[at] as usize == at + 1);
+        at += 1;
+    }
+};
+
+/// What a link request may set a setting to (`inet_devconf_policy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settable {
+    /// Any 32 bits.
+    Any,
+    /// As a number with a sign.
+    Within(i64, i64),
+    Nothing,
+}
+
 impl Key {
     fn at(self) -> usize {
         self as usize - 1
+    }
+
+    /// The setting with this number.
+    pub fn of_number(number: usize) -> Option<Self> {
+        KEYS.get(number.checked_sub(1)?).copied()
+    }
+
+    /// `inet_devconf_policy` for this setting. A write to its file has no such bounds.
+    pub fn settable(self) -> Settable {
+        match self {
+            Self::McForwarding => Settable::Nothing,
+            Self::Tag
+            | Self::Igmpv2UnsolicitedReportInterval
+            | Self::Igmpv3UnsolicitedReportInterval => Settable::Any,
+            Self::MediumId => Settable::Within(-1, i32::MAX as i64),
+            Self::RpFilter | Self::ArpAnnounce | Self::ArpAccept => Settable::Within(0, 2),
+            Self::ForceIgmpVersion => Settable::Within(0, 3),
+            Self::ArpIgnore => Settable::Within(0, 8),
+            _ => Settable::Within(0, 1),
+        }
     }
 }
 
@@ -325,14 +400,6 @@ pub fn set_device(iface: &str, key: Key, v: u32) {
     set_at(0, iface, key.at(), v);
 }
 
-/// [`set_device`] by the number of the setting, for a device of namespace `net_ns_id`
-/// (`inet_set_link_af`). A number that means none sets nothing.
-pub fn set_number(net_ns_id: u64, iface: &str, number: usize, v: u32) {
-    if (1..=MAX).contains(&number) {
-        set_at(net_ns_id, iface, number - 1, v);
-    }
-}
-
 /// `inet_fill_link_af`: the values of a device of namespace `net_ns_id` in the order of
 /// their numbers.
 pub fn devconf(net_ns_id: u64, iface: &str) -> [u32; MAX] {
@@ -424,7 +491,8 @@ pub enum Target<'a> {
     Device(&'a str),
 }
 
-/// Hears of a setting that a write to a file of namespace `net_ns_id` has changed.
+/// Hears of a setting that a write to a file or a link request of namespace `net_ns_id` has
+/// changed.
 pub type Listener = fn(net_ns_id: u64, target: Target<'_>, key: Key);
 
 static LISTENER: AtomicUsize = AtomicUsize::new(0);
@@ -444,8 +512,9 @@ fn tell(net_ns_id: u64, target: Target<'_>, key: Key) {
 }
 
 /// A write of `v` to a file of namespace `net_ns_id` (`devinet_conf_proc`,
-/// `devinet_sysctl_forward`). One to `conf.default` changes the devices too for which
-/// nobody has set the value. Returns whether the namespace is there.
+/// `devinet_sysctl_forward`), or for a device what a link request does (`inet_set_link_af`).
+/// One to `conf.default` changes the devices too for which nobody has set the value. Returns
+/// whether the namespace is there.
 pub fn write(net_ns_id: u64, target: Target<'_>, key: Key, v: u32) -> bool {
     let at = key.at();
     // Those that a device has from its start, whatever `conf.default` says after that.

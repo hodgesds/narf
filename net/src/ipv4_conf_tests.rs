@@ -292,6 +292,12 @@ fn link_messages_have_and_set_ipv4() -> TestResult {
                 inet(&[&off[..], &nest(RP_FILTER, &[0; 2])].concat()),
                 EINVAL,
             ),
+            // `inet_devconf_policy`: more than rp_filter may be, and mc_forwarding.
+            (
+                inet(&[&off[..], &nest(RP_FILTER, &3u32.to_ne_bytes())].concat()),
+                ERANGE,
+            ),
+            (inet(&[&off[..], &nest(2, &[0; 4])].concat()), EINVAL),
             (with(nest(u16::from(AF_INET), &nest(1, &[0; 2]))), ERANGE),
             (with(nest(99, &[])), EAFNOSUPPORT),
             (with(nest(7, &[])), EOPNOTSUPP),
@@ -300,6 +306,15 @@ fn link_messages_have_and_set_ipv4() -> TestResult {
             if set(&families) != errno || value(RP_FILTER) != Some(2) {
                 return Err("a request with a wrong part has another errno, or did something");
             }
+        }
+        let messages = told(net, || {
+            let _ = set(&inet(&off));
+        });
+        let own = messages
+            .iter()
+            .find(|m| about(core::slice::from_ref(*m)).len() == 1);
+        if own.is_none_or(|m| attrs_of(m, 4) != [1, 3] || word(m, 4, 3) != Some(0)) {
+            return Err("nobody hears of a setting that a link request changes");
         }
         let _ = iface::set_mtu(DEV, 67);
         if set(&inet(&off)) != EAFNOSUPPORT || shown().is_some() {
