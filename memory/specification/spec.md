@@ -1673,6 +1673,8 @@ impl RegionPerms {
     /// mprotect makes it read-only.
     pub const HAD_PAGES: RegionPerms;
     pub const fn may(self, prot: RegionPerms) -> bool;
+    /// `vma_is_anonymous`: neither SHARED nor FILE_DEMAND nor LOCK_EXEMPT.
+    pub const fn is_anonymous(self) -> bool;
     /// Linux VM_SPECIAL analogue; never memory-lock eligible.
     pub const LOCK_EXEMPT: RegionPerms;
     /// `VM_GROWSDOWN`: a stack, which grows down to an access below it.
@@ -2021,6 +2023,30 @@ impl AddressSpace {
         vaddr: VirtAddr,
         pages: u64,
     ) -> usize;
+    /// `madvise(MADV_DONTNEED)`, `MADV_DONTNEED_LOCKED`, `MADV_FREE`, and the
+    /// result of `MADV_COLD` and `MADV_PAGEOUT`, which change nothing. They go
+    /// through the mappings of the range in order (`madvise_walk_vmas`). The first
+    /// one that the advice is not for ends the walk with `OutOfRange` (EINVAL), those
+    /// before it done: a LOCKED one, but for `MADV_DONTNEED_LOCKED`; for `MADV_FREE` one
+    /// that is not anonymous too; a hugetlb one, for `MADV_DONTNEED` only if the
+    /// range begins inside one of its pages. A hole is `Unmapped` (ENOMEM) once
+    /// all the rest is done; what lies above user memory is one. A misaligned
+    /// start is `AlignmentMismatch` (EINVAL). `VM_PFNMAP` and seals are the
+    /// caller's to look for.
+    ///
+    /// `MADV_DONTNEED` releases private pages, the swapped ones too, and the next
+    /// access finds an empty page or the file's. A SHARED mapping whose file hands
+    /// out its pages one by one (EXTERNAL_REFS, FILE_DEMAND, ordinary memory) lets go
+    /// of them, and finds them in the file again: that knows since the first store
+    /// that a page is dirty. Other SHARED mappings and private LOCK_EXEMPT ones (the
+    /// vDSO) keep theirs. The huge pages of a private hugetlb mapping that lie in the
+    /// range as a whole are cleared in place. `MADV_FREE` gives resident pages up
+    /// lazily (aarch64: releases them) and drops swapped ones.
+    pub fn madvise_dontneed(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError>;
+    pub fn madvise_dontneed_locked(&self, base: VirtAddr, len: u64)
+        -> Result<(), AddressSpaceError>;
+    pub fn madvise_free(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError>;
+    pub fn madvise_cold(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError>;
     /// `madvise(MADV_GUARD_INSTALL)` / `madvise(MADV_GUARD_REMOVE)`
     /// (`mm/madvise.c`). Markers are per page and keyed by VA, like Linux's
     /// guard PTE markers: fork copies them, mremap moves them (a truncated
@@ -2029,8 +2055,8 @@ impl AddressSpace {
     /// releases private pages as MADV_DONTNEED does; a SHARED page keeps its
     /// borrowed frame but loses its leaf and its rmap owner, and no installer
     /// (fault repair, `materialize`, mprotect, mremap) maps it until the marker
-    /// is removed. Of shared memory the region lets go of the frame too, as for
-    /// MADV_DONTNEED, and the next fault finds the page in its file. No page is
+    /// is removed. Where the next fault finds the page in its file, the region lets
+    /// go of the frame too, as for MADV_DONTNEED. No page is
     /// mapped under a marker once install returned: with
     /// the markers it cancels the demand claims of their pages, and it holds the
     /// VMA transaction, with swap batches kept out, until the last page is gone.
@@ -3654,9 +3680,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
     in another frame: every move of `mremap`, `MREMAP_DONTUNMAP` and a move that
     is rolled back included, `mprotect`, a write fault's copy, KSM, NUMA hints,
     compaction and migration;
-  - when the page stays in its object: munmap, MAP_FIXED, a truncate zap and
-    `MADV_GUARD_INSTALL` over SHARED mappings, and reclaim that takes a page of
-    shared memory from a mapping (`unmap_shmem_page`);
+  - when the page stays in its object: munmap, MAP_FIXED, a truncate zap,
+    `MADV_DONTNEED` and `MADV_GUARD_INSTALL` over SHARED mappings, and reclaim that
+    takes a page of shared memory from a mapping (`unmap_shmem_page`);
   - when a fault may fill the address again and no VMA transaction is held:
     reclaim of `MADV_FREE` pages;
   - when a present leaf loses write access: fork, one that fails included, and

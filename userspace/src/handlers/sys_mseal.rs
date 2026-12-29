@@ -83,6 +83,28 @@ pub(crate) fn first_sealed(address_space_id: u64, start: u64, end: u64) -> Optio
     Some(first.0.max(start))
 }
 
+/// Where in `[start, end)` `mm/madvise.c::can_madvise_modify` first refuses to
+/// discard pages: the first sealed part of an anonymous mapping that the
+/// program may not write to.
+pub(crate) fn first_undiscardable(
+    space: &narf_memory::AddressSpace,
+    start: u64,
+    end: u64,
+) -> Option<u64> {
+    use narf_memory::RegionPerms;
+
+    first_sealed(space.identity(), start, end)?;
+    space
+        .regions_metadata_intersecting(narf_memory::VirtAddr::new(start), end - start)
+        .iter()
+        .filter(|region| region.perms.is_anonymous() && !region.perms.contains(RegionPerms::WRITE))
+        .find_map(|region| {
+            let base = region.base.as_u64();
+            let end = base.saturating_add(region.len).min(end);
+            first_sealed(space.identity(), base.max(start), end)
+        })
+}
+
 /// Seal `[start, end)`.
 fn add_sealed(address_space_id: u64, start: u64, end: u64) -> Result<(), RangeMapFull> {
     let mut g = SEALED.lock();

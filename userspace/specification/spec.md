@@ -1204,13 +1204,24 @@ signal, `ESRCH` without such a process.
 
 `mprotect(2)` requires a page-aligned address, rounds a nonzero length
 upward, and validates complete coverage across base and hardware-huge VMAs
-before changing any permission. `madvise(MADV_DONTNEED|MADV_FREE)` applies the
-same length rounding and full-coverage rule to base-page mappings before
-discarding resident private backing. `MADV_DONTNEED` also takes the pages of
-shared memory (tmpfs, memfd, SysV, shared anonymous) from a mapping that is not
-locked; the next access finds them in the file. Both treat a page-aligned zero-length
-request as a successful no-op; failed hole validation leaves every mapped
-fragment unchanged. A private mapping that is locked and
+before changing any permission. `madvise` rounds the length in the same way, and
+a page-aligned zero-length request is a successful no-op. `MADV_DONTNEED`,
+`MADV_DONTNEED_LOCKED` and `MADV_FREE` go through the mappings of the range in
+order (`madvise_walk_vmas`) and end with an error at the first one that the advice
+is not for, those before it done: `EINVAL` for a locked one
+(`MADV_DONTNEED_LOCKED` takes it too), a `VM_PFNMAP` one, for `MADV_FREE` one that
+is not anonymous memory, and for a range that begins inside a huge page; `EPERM`
+for a sealed anonymous one that the program may not write to, which holds for
+`MADV_GUARD_INSTALL`, `MADV_DONTFORK` and `MADV_WIPEONFORK` as well. A hole is
+passed over, and `ENOMEM` once the rest is done. A shared mapping of a file lets go
+of its pages like a private one, and the next access finds them in the file with
+all that was stored; what was stored there is written back whether or not the page is
+mapped. The huge pages of a private `MAP_HUGETLB` mapping that lie in the range as a
+whole read as zero afterwards. `MADV_COLD` and `MADV_PAGEOUT` do nothing, and return
+what that walk returns, `EINVAL` for hugetlb mappings included. `process_madvise(2)`
+is the same call for each of its ranges (`do_madvise`), whatever the advice: it
+returns the bytes of the ranges before the first one that fails, or its error if that
+is the first (`vector_madvise`). A private mapping that is locked and
 becomes writable gets pages of its own at once (`mprotect_fixup`), not with
 `MLOCK_ONFAULT`. `mprotect` is `EACCES`, and changes nothing, for a range with
 a mapping that may not have the access (`RegionPerms::may`, Linux's
@@ -4686,8 +4697,8 @@ Remote access stops at their first page: ptrace's PEEK/POKE and
 LOCK_EXEMPT` region whose frames are not RAM, which these are); `vmsplice`
 cannot pin their pages (`EFAULT`); a shared futex is `EFAULT` while a private
 one needs no page; `MADV_POPULATE_READ`/`WRITE` is `EINVAL` there. A
-`VM_PFNMAP` row also makes `MADV_DONTNEED`, `MADV_FREE`, `MADV_COLD` and
-`MADV_PAGEOUT` `EINVAL` (`madvise_dontneed_free_valid_vma`,
+`VM_PFNMAP` row also makes `MADV_DONTNEED`, `MADV_DONTNEED_LOCKED`, `MADV_FREE`,
+`MADV_COLD` and `MADV_PAGEOUT` `EINVAL` (`madvise_dontneed_free_valid_vma`,
 `can_madv_lru_vma`) after the VMAs before it were acted on. `mlock` succeeds
 and leaves them unlocked and uncharged (`VM_SPECIAL`: `LOCK_EXEMPT`).
 `move_pages` reports `-ENOENT` for their pages and refuses to move them with

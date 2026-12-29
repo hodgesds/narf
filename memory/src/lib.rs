@@ -128,6 +128,7 @@ mod guard_tests;
 mod hugetlb_tests;
 mod ksm_tests;
 mod leaf_owner_tests;
+mod madvise_tests;
 mod map_count_tests;
 mod may_prot_tests;
 mod memtype_tests;

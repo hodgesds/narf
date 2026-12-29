@@ -12892,25 +12892,9 @@ pub(crate) fn utimes_read_timeval(tv_ptr: u64) -> Result<UtimesSpec, i64> {
     Ok(Some([(s0, u0 * 1_000), (s1, u1 * 1_000)]))
 }
 
-// ── iovec / mm helpers shared by process_madvise and migrate_pages ───
+// ── mm helpers shared by process_madvise and migrate_pages ───────────
 //
 // process_vm_readv / process_vm_writev live in `remote_vm.rs`.
-
-/// Read `count` `struct iovec { void *base; size_t len; }` (16 B each).
-fn read_iovecs(arr_ptr: u64, count: usize) -> Option<alloc::vec::Vec<(u64, u64)>> {
-    let mut out = alloc::vec::Vec::with_capacity(count);
-    for i in 0..count {
-        let entry = arr_ptr.checked_add((i as u64) * 16)?;
-        let mut buf = [0u8; 16];
-        // SAFETY: copy_from_user range-validates `entry` and SMAP-brackets
-        // the 16-byte iovec read in the caller's address space.
-        unsafe { copy_from_user(&mut buf, entry) }.ok()?;
-        let base = u64::from_le_bytes(buf[0..8].try_into().unwrap());
-        let len = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-        out.push((base, len));
-    }
-    Some(out)
-}
 
 /// Do `a` and `b` share one `mm`? Always true within a thread group
 /// (CLONE_THREAD requires CLONE_VM); otherwise compare address spaces, which

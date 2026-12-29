@@ -536,3 +536,83 @@ fn smoke_hugetlb_mapping_is_cut_and_moves() -> TestResult {
     feature = "kernel-test"
 ))]
 kernel_test_in!("memory/hugetlb", smoke_hugetlb_mapping_is_cut_and_moves);
+
+/// `madvise_dontneed_free_valid_vma` for huge pages: `MADV_DONTNEED` that begins inside
+/// one is EINVAL, and of one at the end that is not all in the range nothing is lost. What
+/// a private mapping has in the range reads as zero, a shared one's file still has its
+/// pages. `MADV_FREE` is not for huge pages.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "kernel-test"
+))]
+fn smoke_hugetlb_dontneed_clears_whole_pages() -> TestResult {
+    use crate::{AddressSpace, AddressSpaceError, HugeRegion, PhysAddr, RegionPerms, VirtAddr};
+
+    const PAGES: usize = 4;
+    const PAGE: u64 = HUGEPAGE_2M_BYTES;
+    const HERE: u64 = 0x0000_5000_e000_0000;
+    const STAMP: u64 = 0x6e61_7266_6d61_6476;
+
+    with_free_pages(PAGES, || {
+        // SAFETY: paging is live and this test alone uses the fresh root.
+        let space = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no root")?;
+        let mut words = alloc::vec::Vec::new();
+        // Three private pages, and a shared one.
+        for (first, pages, sharing) in [(0, 3, RegionPerms(0)), (3, 1, RegionPerms::SHARED)] {
+            let mut frames = alloc::vec::Vec::new();
+            for _ in 0..pages {
+                let frame = alloc_hugepage_2m().map_err(|_| "the grown pool had no page")?;
+                let last = PhysAddr::new(frame.phys() + PAGE - 8).kernel_mut_ptr::<u64>();
+                // SAFETY: the last word of a page that this test owns.
+                unsafe { last.write(STAMP) };
+                words.push(last);
+                frames.push(frame);
+            }
+            // SAFETY: fresh root, aligned address and owned pages, which the call takes
+            // over whether or not it succeeds.
+            unsafe {
+                space.map_huge_region(HugeRegion {
+                    base: VirtAddr::new(HERE + first * PAGE),
+                    index: 0,
+                    len: pages * PAGE,
+                    perms: RegionPerms::READ | RegionPerms::WRITE | sharing,
+                    size: M2,
+                    frames,
+                })
+            }
+            .map_err(|_| "mapping the huge pages failed")?;
+        }
+        // Which pages have their contents.
+        let kept = || {
+            [0, 1, 2, 3].map(|page: usize| {
+                // SAFETY: the mapping keeps the page, and nothing writes to it now.
+                unsafe { words[page].read() == STAMP }
+            })
+        };
+        let dontneed = |from: u64, len| space.madvise_dontneed(VirtAddr::new(from), len);
+
+        let refused = Err(AddressSpaceError::OutOfRange);
+        if dontneed(HERE + 0x1000, PAGE) != refused
+            || space.madvise_free(VirtAddr::new(HERE), PAGE) != refused
+            || space.madvise_cold(VirtAddr::new(HERE), PAGE) != refused
+            || kept() != [true; 4]
+        {
+            return Err("advice that is not for the huge pages is not EINVAL, or changed one");
+        }
+        if dontneed(HERE + PAGE, PAGE + 0x1000) != Ok(()) || kept() != [true, false, true, true] {
+            return Err("MADV_DONTNEED did not clear the one page that is all in the range");
+        }
+        // What lies before the mappings is a hole.
+        if dontneed(HERE - 0x1000, 4 * PAGE + 0x1000) != Err(AddressSpaceError::Unmapped)
+            || kept() != [false, false, false, true]
+        {
+            return Err("MADV_DONTNEED kept a private page, or cleared one of a shared mapping");
+        }
+        Ok(())
+    })
+}
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "kernel-test"
+))]
+kernel_test_in!("memory/hugetlb", smoke_hugetlb_dontneed_clears_whole_pages);
