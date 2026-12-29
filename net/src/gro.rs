@@ -50,7 +50,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface::NetIfaceSnapshot;
 use crate::pkt::{
@@ -551,6 +551,7 @@ fn finalize(mut h: Held) -> Released {
         meta.incr_checksum_unnecessary();
     }
     meta.gro_segs = h.segs;
+    meta.gro_size = if h.segs > 1 { h.mss as u16 } else { 0 };
     Released {
         iface: h.iface,
         net_ns_id: h.net_ns_id,
@@ -832,12 +833,11 @@ fn deliver(r: &Released) {
 /// domain; what the sockets get is shared memory, as for a frame that is not
 /// held.
 pub fn gro_flush() {
-    with_shared_alloc(|| {
-        let drained = NODES[cpu()].lock().flush();
-        for r in &drained {
-            deliver(r);
-        }
-    });
+    let _stack = crate::crossing::into_stack();
+    let drained = NODES[cpu()].lock().flush();
+    for r in &drained {
+        deliver(r);
+    }
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

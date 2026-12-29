@@ -192,7 +192,10 @@ unsafe fn rebind_shared_frames(
         // Canonical order: shared transaction -> region tables, ascending by
         // identity. No other path holds two region tables without holding a
         // shared transaction shard, which this transaction excludes.
-        let mut tables: Vec<_> = spaces.iter().map(|space| space.regions.lock()).collect();
+        let mut tables: Vec<_> = spaces
+            .iter()
+            .map(|space| space.regions.lock_in_set())
+            .collect();
         let mut found = Vec::new();
         for (s, table) in tables.iter().enumerate() {
             let root = spaces[s].root;
@@ -349,6 +352,7 @@ unsafe fn rebind_shared_frames(
             if result.is_ok() && alias.tracked {
                 crate::rmap::remove_without_shrink(old[alias.frame], space.root, alias.va);
                 crate::rmap::add_reserved(phys, space.root, alias.va);
+                space.mark_if_locked(alias.perms, phys, alias.va.raw());
             }
             let Some(flags) = alias.leaf else {
                 continue;

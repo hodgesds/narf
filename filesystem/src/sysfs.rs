@@ -404,8 +404,9 @@ pub struct NetIfaceInfo {
     /// The ifindex rtnetlink reports for this device (`lo` is 1), a number of its
     /// network namespace.
     pub ifindex: u32,
-    /// Loopback (`ARPHRD_LOOPBACK`) rather than Ethernet (`ARPHRD_ETHER`).
+    /// Loopback (`ARPHRD_LOOPBACK`) rather than what `link` says.
     pub loopback: bool,
+    pub link: NetLinkType,
     /// `dev->promiscuity != 0`: `IFF_PROMISC` is set in `dev->flags`.
     pub promisc: bool,
     /// `dev->allmulti != 0`: `IFF_ALLMULTI` is set in `dev->flags`.
@@ -432,6 +433,40 @@ pub struct NetIfaceInfo {
     pub is_wireless: bool,
     pub stats: NetIfaceStats,
     pub pci_parent: Option<NetPciParent>,
+}
+
+/// What kind of link an interface is. The default is Ethernet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NetLinkType {
+    /// `dev->type`, one of `ARPHRD_*`.
+    pub arphrd: u16,
+    pub addr_len: u8,
+    /// `dev->flags` of a device that is down.
+    pub flags: u32,
+}
+
+impl Default for NetLinkType {
+    /// `ether_setup`: `IFF_BROADCAST` and `IFF_MULTICAST`.
+    fn default() -> Self {
+        Self {
+            arphrd: 1,
+            addr_len: 6,
+            flags: IFF_BROADCAST | 0x1000,
+        }
+    }
+}
+
+const IFF_BROADCAST: u32 = 0x2;
+
+/// `sysfs_format_mac` of an address that `link` says the length of.
+fn format_mac(addr: [u8; 6], link: NetLinkType) -> String {
+    let mut text = String::new();
+    for at in 0..usize::from(link.addr_len) {
+        let colon = if at == 0 { "" } else { ":" };
+        text.push_str(&format!("{colon}{:02x}", addr.get(at).unwrap_or(&0)));
+    }
+    text.push('\n');
+    text
 }
 
 /// Hook type: the interface of a [`NetIfaceInfo::key`].
@@ -877,11 +912,22 @@ impl Kobject {
     /// The first half of `__kernfs_remove` of this directory: let no callback of
     /// a file here or below begin any more.
     fn close_files(&self) {
+        // One directory after the other, as `kernfs_next_descendant_post` does,
+        // and not one stack frame for each level.
+        let mut below = Vec::new();
+        self.close_own_files(&mut below);
+        while let Some(dir) = below.pop() {
+            dir.close_own_files(&mut below);
+        }
+    }
+
+    /// [`Self::close_files`] of this directory alone. Its children go to `below`.
+    fn close_own_files(&self, below: &mut Vec<Arc<Kobject>>) {
         self.removed.store(true, Ordering::Release);
         for gate in self.gates.lock().values() {
             gate.close();
         }
-        self.for_children(|child| child.close_files());
+        self.for_children(|child| below.push(child.clone()));
     }
 
     /// The second half (`kernfs_drain`): wait for the callbacks that run, let go
@@ -1450,18 +1496,23 @@ pub fn kobject_add_fallible_writable_attr<F, G>(
 /// writes the `/run/udev/data` entry userspace (libinput, kwin's DRM seat
 /// lookup) depends on. The `Weak` ref avoids a closure↔kobject refcount cycle.
 pub fn kobject_add_uevent_attr(kobj: &Arc<Kobject>, body: String) {
+    kobject_add_live_uevent_attr(kobj, move || body.clone());
+}
+
+/// [`kobject_add_uevent_attr`] for a device whose variables change
+/// (`uevent_ops->uevent` runs for each event and each read): `body` makes
+/// them.
+pub fn kobject_add_live_uevent_attr<F>(kobj: &Arc<Kobject>, body: F)
+where
+    F: Fn() -> String + Send + Sync + 'static,
+{
     let weak = Arc::downgrade(kobj);
-    kobject_add_writable_attr(
-        kobj,
-        "uevent",
-        move || body.clone(),
-        move |data: &[u8]| {
-            if let Some(k) = weak.upgrade() {
-                kobject_emit_uevent_from_write(&k, data);
-            }
-            Ok(())
-        },
-    );
+    kobject_add_writable_attr(kobj, "uevent", body, move |data: &[u8]| {
+        if let Some(k) = weak.upgrade() {
+            kobject_emit_uevent_from_write(&k, data);
+        }
+        Ok(())
+    });
 }
 
 /// Emit a uevent for `kobj` with `action`.
@@ -3340,6 +3391,38 @@ pub(crate) fn bonding_attr_hooks() -> Option<BondingAttrHooks> {
     *BONDING_ATTR_HOOKS.lock()
 }
 
+/// What `/sys/class/net/<dev>` asks the network stack for (frame wires it to
+/// `narf-net`). The devices go by their [`NetIfaceInfo::key`].
+#[derive(Clone, Copy, Debug)]
+pub struct NetDevAttrHooks {
+    /// `dev_change_carrier` for the task that writes `carrier`.
+    pub change_carrier: fn(&str, bool) -> Result<(), FsError>,
+    /// A file of `tun_attr_group`; `None` for a device that is no tun or tap.
+    pub tun_attr: fn(&str, &str) -> Option<String>,
+}
+
+static NET_DEV_ATTR_HOOKS: IrqSafeSpinLock<Option<NetDevAttrHooks>> = IrqSafeSpinLock::new(None);
+
+/// Install the hooks of a network device's own files.
+pub fn install_net_dev_attrs(hooks: NetDevAttrHooks) {
+    *NET_DEV_ATTR_HOOKS.lock() = Some(hooks);
+}
+
+fn net_dev_attr_hooks() -> Option<NetDevAttrHooks> {
+    *NET_DEV_ATTR_HOOKS.lock()
+}
+
+/// `tun_attr_group`.
+fn publish_tun_attrs(kobj: &Arc<Kobject>, key: &str) {
+    let show = |key: &str, attr| net_dev_attr_hooks().and_then(|hooks| (hooks.tun_attr)(key, attr));
+    for attr in ["tun_flags", "owner", "group"] {
+        if show(key, attr).is_some() {
+            let key = String::from(key);
+            kobject_add_attr(kobj, attr, move || show(&key, attr).unwrap_or_default());
+        }
+    }
+}
+
 /// `bond_prepare_sysfs_group`: the `bonding` group of a bond device.
 fn publish_bonding_attrs(kobj: &Arc<Kobject>, name: &str) {
     let Some(hooks) = bonding_attr_hooks().filter(|hooks| (hooks.is_bond)(name)) else {
@@ -3409,19 +3492,29 @@ fn sync_net_kobjects(key: &str, publish: impl Fn(&Arc<Kobject>, &Arc<Kobject>)) 
     }
 }
 
-/// `/sys/class/net/<port>/brport/*` hooks (frame wires these to `narf-net`'s
-/// bridge). They call devices by their [`NetIfaceInfo::key`].
+/// `/sys/class/net/<port>/brport/*` and `/sys/class/net/<bridge>/bridge/*` hooks
+/// (frame wires these to `narf-net`'s bridge). They call devices by their
+/// [`NetIfaceInfo::key`].
 #[derive(Clone, Copy, Debug)]
 pub struct BridgePortHooks {
     pub is_bridge: fn(&str) -> bool,
     /// The bridge that a device is a port of.
     pub bridge_of: fn(&str) -> Option<String>,
-    /// The files (`brport_attrs`), each with its mode.
+    /// The files of a port (`brport_attrs`), each with its mode.
     pub attrs: &'static [(&'static str, u16)],
     /// `None` for a file that cannot be read.
     pub show: fn(&str, &str) -> Option<String>,
     pub store: fn(&str, &str, &[u8]) -> Result<(), crate::FsError>,
+    /// The files of a bridge (`bridge_attrs`), likewise.
+    pub bridge_attrs: &'static [(&'static str, u16)],
+    pub bridge_show: fn(&str, &str) -> Option<String>,
+    pub bridge_store: fn(&str, &str, &[u8]) -> Result<(), crate::FsError>,
+    /// `brforward`: the forwarding table of a bridge from this byte on.
+    pub bridge_forward: BridgeForwardFn,
 }
+
+/// What reads a forwarding table into a buffer.
+type BridgeForwardFn = fn(&str, u64, &mut [u8]) -> Result<usize, crate::FsError>;
 
 static BRIDGE_PORT_HOOKS: narf_lib::sync::IrqSafeSpinLock<Option<BridgePortHooks>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
@@ -3435,14 +3528,69 @@ fn bridge_port_hooks() -> Option<BridgePortHooks> {
     *BRIDGE_PORT_HOOKS.lock()
 }
 
-/// `br_sysfs_addbr` (its `brif`), `br_sysfs_addif` and the end of a port: the
-/// directory `brport` of a port with a link to its bridge, and a link to it in
-/// the bridge's `brif`.
+/// The files `attrs`, each with its mode, of the directory `dir` that the bridge
+/// or the port `key` has; `show` and `store` pick what the hooks have for them.
+fn publish_bridge_attrs(
+    dir: &Arc<Kobject>,
+    key: &str,
+    attrs: &'static [(&'static str, u16)],
+    show: fn(&BridgePortHooks) -> BridgeShowFn,
+    store: fn(&BridgePortHooks) -> BridgeStoreFn,
+) {
+    for &(attr, mode) in attrs {
+        dir.modes.lock().insert(attr, mode);
+        let of = String::from(key);
+        let show = move || {
+            bridge_port_hooks()
+                .and_then(|hooks| show(&hooks)(&of, attr))
+                .ok_or(FsError::InvalidData)
+        };
+        if mode & 0o200 == 0 {
+            kobject_add_fallible_attr(dir, attr, show);
+            continue;
+        }
+        let of = String::from(key);
+        kobject_add_fallible_writable_attr(dir, attr, show, move |buf: &[u8]| {
+            let hooks = bridge_port_hooks().ok_or(FsError::NoDevice)?;
+            store(&hooks)(&of, attr, buf)
+        });
+    }
+}
+
+/// What [`BridgePortHooks`] has to show a file.
+type BridgeShowFn = fn(&str, &str) -> Option<String>;
+
+/// What [`BridgePortHooks`] has to store a file.
+type BridgeStoreFn = fn(&str, &str, &[u8]) -> Result<(), crate::FsError>;
+
+/// `br_sysfs_addbr` (its `bridge` and `brif`), `br_sysfs_addif` and the end of a
+/// port: the directory `brport` of a port with a link to its bridge, and a link
+/// to it in the bridge's `brif`.
 fn publish_bridge_port(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
     let Some(hooks) = bridge_port_hooks() else {
         return;
     };
     if (hooks.is_bridge)(key) {
+        let dir = get_or_create_child(kobj, "bridge");
+        publish_bridge_attrs(
+            &dir,
+            key,
+            hooks.bridge_attrs,
+            |hooks| hooks.bridge_show,
+            |hooks| hooks.bridge_store,
+        );
+        // `bridge_forward`, beside that directory.
+        let of = String::from(key);
+        let read = move |offset: u64, buf: &mut [u8]| {
+            let hooks = bridge_port_hooks().ok_or(FsError::NoDevice)?;
+            (hooks.bridge_forward)(&of, offset, buf)
+        };
+        kobject_add_bin_attr(kobj, "brforward", Arc::new(|_, _| 0));
+        let ops = bin_ops::BinOps {
+            read: Some(Arc::new(read)),
+            ..Default::default()
+        };
+        bin_ops::set(kobj, "brforward", ops);
         let _ = get_or_create_child(kobj, "brif");
     }
     let Some(bridge) = (hooks.bridge_of)(key) else {
@@ -3450,24 +3598,13 @@ fn publish_bridge_port(devices: &Arc<Kobject>, kobj: &Arc<Kobject>, key: &str) {
         return;
     };
     let dir = get_or_create_child(kobj, "brport");
-    for &(attr, mode) in hooks.attrs {
-        dir.modes.lock().insert(attr, mode);
-        let port = String::from(key);
-        let show = move || {
-            bridge_port_hooks()
-                .and_then(|hooks| (hooks.show)(&port, attr))
-                .ok_or(FsError::InvalidData)
-        };
-        if mode & 0o200 == 0 {
-            kobject_add_fallible_attr(&dir, attr, show);
-            continue;
-        }
-        let port = String::from(key);
-        kobject_add_fallible_writable_attr(&dir, attr, show, move |buf: &[u8]| {
-            let hooks = bridge_port_hooks().ok_or(FsError::NoDevice)?;
-            (hooks.store)(&port, attr, buf)
-        });
-    }
+    publish_bridge_attrs(
+        &dir,
+        key,
+        hooks.attrs,
+        |hooks| hooks.show,
+        |hooks| hooks.store,
+    );
     let Some(bridge) = net_snapshot(&bridge) else {
         return;
     };
@@ -3800,6 +3937,7 @@ fn publish_net_iface_entry(
         ),
     };
     class_net.add_net_symlink(&name_owned, net_ns, class_target);
+    publish_tun_attrs(&kobj, &info.key);
     publish_bonding_attrs(&kobj, &info.key);
     publish_bonding_slave(&kobj, &info.key);
     publish_bridge_port(devices, &kobj, &info.key);
@@ -3864,8 +4002,10 @@ fn publish_net_iface_entry(
         let iflink = hook.and_then(|hook| hook(&live));
         format!("{}\n", iflink.unwrap_or(ifindex))
     });
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "type", move || {
-        format!("{}\n", if loopback { 772 } else { 1 })
+        let arphrd = net_snapshot(&live).unwrap_or_default().link.arphrd;
+        format!("{}\n", if loopback { 772 } else { arphrd })
     });
     let live = info.key.clone();
     kobject_add_attr(&kobj, "name_assign_type", move || {
@@ -3881,7 +4021,11 @@ fn publish_net_iface_entry(
             net_snapshot(&live).map_or(0, |info| info.addr_assign_type)
         )
     });
-    kobject_add_attr(&kobj, "addr_len", || "6\n".to_string());
+    let live = info.key.clone();
+    kobject_add_attr(&kobj, "addr_len", move || {
+        let link = net_snapshot(&live).unwrap_or_default().link;
+        format!("{}\n", link.addr_len)
+    });
     let live = info.key.clone();
     kobject_add_attr(&kobj, "dev_id", move || {
         format!("{:#x}\n", net_snapshot(&live).map_or(0, |info| info.dev_id))
@@ -3903,20 +4047,13 @@ fn publish_net_iface_entry(
     });
     let live = info.key.clone();
     kobject_add_attr(&kobj, "address", move || {
-        net_snapshot(&live).map_or_else(String::new, |info| {
-            let mac = info.mac;
-            format!(
-                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\n",
-                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-            )
-        })
+        net_snapshot(&live).map_or_else(String::new, |info| format_mac(info.mac, info.link))
     });
+    let live = info.key.clone();
     kobject_add_attr(&kobj, "broadcast", move || {
-        if loopback {
-            "00:00:00:00:00:00\n".to_string()
-        } else {
-            "ff:ff:ff:ff:ff:ff\n".to_string()
-        }
+        let link = net_snapshot(&live).unwrap_or_default().link;
+        let ethernet = !loopback && link.flags & IFF_BROADCAST != 0;
+        format_mac(if ethernet { [0xff; 6] } else { [0; 6] }, link)
     });
     let live = info.key.clone();
     kobject_add_attr(&kobj, "operstate", move || match net_snapshot(&live) {
@@ -3925,12 +4062,22 @@ fn publish_net_iface_entry(
         _ => "down\n".to_string(),
     });
     let live = info.key.clone();
-    kobject_add_attr(&kobj, "carrier", move || {
-        format!(
-            "{}\n",
-            u8::from(net_snapshot(&live).is_some_and(|info| info.carrier))
-        )
-    });
+    let key = info.key.clone();
+    kobject_add_writable_attr(
+        &kobj,
+        "carrier",
+        move || {
+            format!(
+                "{}\n",
+                u8::from(net_snapshot(&live).is_some_and(|info| info.carrier))
+            )
+        },
+        // `carrier_store`.
+        move |buf| {
+            let hooks = net_dev_attr_hooks().ok_or(crate::FsError::OperationNotSupported)?;
+            (hooks.change_carrier)(&key, kstrtoull10(buf)? != 0)
+        },
+    );
     let live = info.key.clone();
     kobject_add_attr(&kobj, "speed", move || {
         format!(
@@ -4025,8 +4172,8 @@ fn publish_net_iface_entry(
     });
     let live = info.key.clone();
     kobject_add_attr(&kobj, "flags", move || {
-        // `dev->flags`: IFF_BROADCAST | IFF_MULTICAST (+ IFF_UP once
-        // up), or IFF_UP | IFF_LOOPBACK for `lo`. The volatile
+        // `dev->flags`: those of its kind of link (+ IFF_UP once up), or
+        // IFF_UP | IFF_LOOPBACK for `lo`. The volatile
         // IFF_RUNNING / IFF_LOWER_UP are never stored there — only
         // `dev_get_flags` (rtnetlink, SIOCGIFFLAGS) adds them.
         let snap = net_snapshot(&live);
@@ -4034,7 +4181,8 @@ fn publish_net_iface_entry(
         let mut flags: u32 = if loopback {
             0x1 | 0x8
         } else {
-            0x2 | 0x1000 | if up { 0x1 } else { 0 }
+            let kind = snap.as_ref().map(|i| i.link).unwrap_or_default();
+            kind.flags | if up { 0x1 } else { 0 }
         };
         // `__dev_set_promiscuity` / `__dev_set_allmulti` keep IFF_PROMISC
         // (0x100) / IFF_ALLMULTI (0x200) in `dev->flags` while their

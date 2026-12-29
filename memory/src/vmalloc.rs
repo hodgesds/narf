@@ -292,11 +292,15 @@ pub fn __reset_for_test() {
 /// heap allocator it backs. `free_run` reclaims VA — unlike the ioremap bump.
 struct VaMap {
     words: [u64; VALLOC_WORDS],
-    /// One bit per page marking the FIRST page of a live allocation.
-    /// This is what makes an exact-size, exactly-once free checkable:
-    /// a valid free names a start bit, covers only used pages, has no
-    /// interior start bit, and ends at a free page or the next start.
+    /// One bit per page marking the FIRST page of an allocation, for as
+    /// long as its pages are used. This is what makes an exact-size free
+    /// checkable: a valid free names a start bit, covers only used pages,
+    /// has no interior start bit, and ends at a free page or the next start.
     starts: [u64; VALLOC_WORDS],
+    /// The start bits of the allocations that nobody has freed yet, which
+    /// makes the free of each happen once. Apart from `starts`, since a freed
+    /// range waits for its unmap and still ends the one below it.
+    live: [u64; VALLOC_WORDS],
     /// Pages in use: the bits set in `words`.
     used_pages: usize,
 }
@@ -306,6 +310,7 @@ impl VaMap {
         Self {
             words: [0; VALLOC_WORDS],
             starts: [0; VALLOC_WORDS],
+            live: [0; VALLOC_WORDS],
             used_pages: 0,
         }
     }
@@ -317,6 +322,9 @@ impl VaMap {
     }
     fn is_start(&self, page: usize) -> bool {
         page < VALLOC_PAGES && self.starts[page / 64] & (1u64 << (page % 64)) != 0
+    }
+    fn is_live(&self, page: usize) -> bool {
+        page < VALLOC_PAGES && self.live[page / 64] & (1u64 << (page % 64)) != 0
     }
     /// First-fit run of `n` contiguous free pages; marks them used. Skips
     /// fully-allocated words to keep the scan short under churn.
@@ -343,6 +351,7 @@ impl VaMap {
                         self.words[p / 64] |= 1u64 << (p % 64);
                     }
                     self.starts[run_start / 64] |= 1u64 << (run_start % 64);
+                    self.live[run_start / 64] |= 1u64 << (run_start % 64);
                     self.used_pages += n;
                     return Some(run_start);
                 }
@@ -391,22 +400,22 @@ impl VaMap {
     }
 
     /// Claim a live allocation for freeing: validate the exact run
-    /// and consume its start bit, so a second `vfree` of the same
+    /// and consume its live bit, so a second `vfree` of the same
     /// range (or a wrong-size one) is refused before it can defer an
     /// unmap of frames that may since have been reallocated. The used
     /// bits stay set — VA sequestered — until `finish_free`.
     fn claim_free(&mut self, base: usize, n: usize) -> bool {
-        if !self.is_start(base) || !self.exact_run(base, n) {
+        if !self.is_live(base) || !self.is_start(base) || !self.exact_run(base, n) {
             return false;
         }
-        self.starts[base / 64] &= !(1u64 << (base % 64));
+        self.live[base / 64] &= !(1u64 << (base % 64));
         true
     }
 
     /// Whether a claimed run is still exactly the used run it was
-    /// claimed as (start bit already consumed by `claim_free`).
+    /// claimed as (live bit already consumed by `claim_free`).
     fn retiring_run(&self, base: usize, n: usize) -> bool {
-        !self.is_start(base) && self.exact_run(base, n)
+        !self.is_live(base) && self.is_start(base) && self.exact_run(base, n)
     }
 
     /// Release a claimed run's VA after its frames are unmapped.
@@ -417,6 +426,7 @@ impl VaMap {
         for p in base..base + n {
             self.words[p / 64] &= !(1u64 << (p % 64));
         }
+        self.starts[base / 64] &= !(1u64 << (base % 64));
         self.used_pages = self.used_pages.saturating_sub(n);
         true
     }
@@ -563,8 +573,13 @@ pub(crate) fn valloc_large(size: usize) -> Option<NonNull<u8>> {
     // takes one more last-level table, and it can cross one 1 GiB boundary,
     // which makes two tables above them.
     let tables = n.div_ceil(512) + 3;
-    if n + tables > crate::frame::frames_above_high_watermark() {
-        return None;
+    let too_many = || n + tables > crate::frame::frames_above_high_watermark();
+    if too_many() {
+        // Freed ranges keep their frames until a drain.
+        crate::deferred_free::drain();
+        if too_many() {
+            return None;
+        }
     }
     valloc_with(size, true)
 }
@@ -650,7 +665,7 @@ fn valloc_with(size: usize, keep_reserve: bool) -> Option<NonNull<u8>> {
 /// `ptr` must have come from `valloc` and `size` be the same size passed there.
 pub unsafe fn vfree(ptr: NonNull<u8>, size: usize) {
     // Claim before deferring: validate alignment, window, and the
-    // exact live run, consuming its start bit under the map lock.
+    // exact live run, consuming its live bit under the map lock.
     // A double free, interior pointer, or wrong size is refused and
     // leaked here — never deferred into an unmap of frames that may
     // have been reallocated by drain time. The lock is a leaf (the
@@ -686,7 +701,7 @@ pub unsafe fn vfree(ptr: NonNull<u8>, size: usize) {
 pub(crate) unsafe fn vfree_now(base: u64, size: usize) {
     let n = size.div_ceil(4096);
     // Re-validate the claimed run before unmapping anything: if the
-    // bitmap no longer shows exactly this used run with its start
+    // bitmap no longer shows exactly this used run with its live
     // bit consumed, the entry is corrupt — leak it whole rather
     // than unmap a neighbour's frames.
     let base_page = if base & 0xFFF == 0 && (valloc_base()..valloc_limit()).contains(&base) {
@@ -801,7 +816,7 @@ fn smoke_vmalloc_invalid_frees_are_refused() -> TestResult {
         return TestResult::Fail("invalid vfree reached the deferred queue");
     }
     // The exact free claims and defers; a second identical free is
-    // refused because the start bit is already consumed.
+    // refused because the live bit is already consumed.
     // SAFETY: matching valloc pointer and size.
     unsafe { vfree(p, 8192) };
     // SAFETY: double free; must be refused.
@@ -820,6 +835,41 @@ fn smoke_vmalloc_invalid_frees_are_refused() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("memory", smoke_vmalloc_invalid_frees_are_refused);
+
+/// Ranges side by side are freed in any order while the ones before them wait
+/// for their unmap, and all of them come back. Regression: a freed range lost
+/// its start at once, so the range below it seemed to go on through it, its own
+/// free was refused, and it was mapped for ever.
+fn smoke_vfree_of_neighbours_gives_all_back() -> TestResult {
+    const RANGES: usize = 6;
+    const SIZE: usize = 8192;
+    for from_above in [false, true] {
+        let mut ranges = [None; RANGES];
+        for range in &mut ranges {
+            *range = valloc(SIZE);
+        }
+        let refused = invalid_frees();
+        let mut order: [usize; RANGES] = core::array::from_fn(|at| at);
+        if from_above {
+            order.reverse();
+        }
+        for at in order {
+            if let Some(range) = ranges[at] {
+                // SAFETY: matching pointer and size, freed once.
+                unsafe { vfree(range, SIZE) };
+            }
+        }
+        crate::deferred_free::drain_all_for_test();
+        if ranges.iter().any(Option::is_none) {
+            return TestResult::Skip("valloc unavailable");
+        }
+        if invalid_frees() != refused {
+            return TestResult::Fail("the free of a range beside a freed one was refused");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory", smoke_vfree_of_neighbours_gives_all_back);
 
 /// A request that no run of the window can serve is refused. Regression: the
 /// second look, after a drain, waited for the map lock that the first still

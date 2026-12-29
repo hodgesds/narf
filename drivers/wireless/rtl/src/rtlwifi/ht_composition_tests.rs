@@ -545,6 +545,12 @@ fn smoke_rtl8188ee_ht20_rx_ba_reorders_ampdu_and_bar_before_pn() -> TestResult {
             if h.received() != vec![e201, e202] {
                 return Err("EE BA hole fill order");
             }
+            // A QoS header that ends before its QoS Control field is dropped.
+            h.packet.emit(&f201[..24]).unwrap();
+            h.pump();
+            if !h.received().is_empty() || !h.device.link_up() {
+                return Err("EE QoS frame without QoS Control");
+            }
             // BAR moves the window past a missing SN204 and releases SN205.
             let (f205, e205) = qos(&h, 205, 6, 205, 25)?;
             h.packet.emit_native(&f205, 0x53, PAGGR, None).unwrap();

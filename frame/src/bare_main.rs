@@ -6689,6 +6689,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     {
         narf_scheduler::release_boot_tasks();
         narf_lib::sysctl::tcp::configure_for_tests();
+        // IPv4 and IPv6 hear of devices from here on. `install_all_hooks`, which
+        // does this on other boots, is behind this block.
+        cross_crate_init::start_net_events();
+        cross_crate_init::install_net_settings();
         // The application processors started their ticks before the TSC was
         // calibrated, from a fixed LAPIC count that is 160 us on QEMU: each
         // took over 6000 timer interrupts a second for the whole suite.

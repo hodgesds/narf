@@ -84,7 +84,16 @@ impl SocketFile {
             optname,
             data,
         )
-        .map_err(|e| e as u32)
+        .map_err(|e| e as u32)?;
+        if let SocketState::Inet6Raw {
+            icmp6_sock_id: Some(id),
+            ..
+        } = &*self.state.lock()
+        {
+            // A raw ICMPv6 socket is with the network stack.
+            narf_net::ipv6::icmp6_sock::set_owner(*id, self.xfrm_weak());
+        }
+        Ok(())
     }
 
     /// `setsockopt(UDP_ENCAP)`.
@@ -101,6 +110,8 @@ impl SocketFile {
     /// `xfrm_nlmsg_multicast`: queue a kernel event on every
     /// `NETLINK_XFRM` socket in `group` that hears `net_ns_id`. Whether any took it.
     pub(super) fn broadcast_netlink_xfrm(net_ns_id: u64, group: u32, message: &[u8]) -> bool {
+        // The readers are system calls, the publisher may be in any domain.
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         let targets = live_sockets(&NETLINK_SOCKETS);
         let mut delivered = false;
         for socket in targets {

@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use super::{
     asked_flow, build_route_v6, clear_multipart, link_ops, valid_getroute_req, Hop6, LinkInfo,
     Node6, EINVAL, ENETUNREACH, ENODEV, NLMSG_HDRLEN, RTA_DST, RTA_IIF, RTA_OIF, RTA_SRC,
-    RTN_LOCAL,
+    RTN_ANYCAST, RTN_LOCAL,
 };
 use crate::ipv6::addrs::{scope_of, source_for, AddrScope};
 use crate::ipv6::route::{taken_in, Flow6};
@@ -79,6 +79,7 @@ pub(super) fn answer(
         sport: sent.sport,
         dport: sent.dport,
         packet: None,
+        prefs: 0,
         mp_hash: 0,
     };
     let taken = taken_in(net_ns_id, &dst, bound, &flow).map_err(no_route_errno)?;
@@ -89,7 +90,7 @@ pub(super) fn answer(
     if iif == 0
         && oif != 0
         && only_there
-        && kind != RTN_LOCAL
+        && !matches!(kind, RTN_LOCAL | RTN_ANYCAST)
         && bound != Some(taken.own.iface.as_str())
     {
         return Err(ENETUNREACH);

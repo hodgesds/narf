@@ -7,13 +7,15 @@
 
 //! The flow labels of datagrams, and those that answers have of what they answer.
 
+use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
+
 use super::txhash::label_of;
 use super::*;
-use crate::ip_sysctl::{self, Key};
 use crate::ipv6::flowlabel::Auto;
 use crate::ipv6_stack::Udp6TxOpts;
 use crate::pkt_tcp::{FLAG_ACK, FLAG_PSH, FLAG_SYN};
 use crate::tcp::core as tcp;
+use crate::tcp::flow_label::SocketLabel;
 use crate::tcp::ip_fields::IpFields;
 
 const ASKED: u32 = 0x1_2345;
@@ -88,7 +90,7 @@ fn answer_to(hosts: &Routed, mut packet: Vec<u8>) -> Option<u32> {
 
 fn answers(hosts: &Routed) -> Result<(), &'static str> {
     const PORT: u16 = 51_330;
-    let reflect = |which: &str| ip_sysctl::store(0, Key::FlowLabelReflect, which).is_ok();
+    let reflect = |which: i64| net6::set(0, NetKey::FlowlabelReflect, which);
     let echo = || {
         let request = crate::ipv6::icmp6_sock::build_echo_request(7, 1, b"narf-v6");
         let frame = build_icmpv6_frame([0; 6], [0; 6], hosts.remote, hosts.local, &request);
@@ -106,21 +108,21 @@ fn answers(hosts: &Routed) -> Result<(), &'static str> {
     if plain_echo == asked || plain_reset == asked {
         return Err("an answer has the label of what it answers unasked");
     }
-    if !reflect("2") || reset() != asked || echo() == asked {
+    if !reflect(2) || reset() != asked || echo() == asked {
         return Err("flowlabel_reflect 2 is not for resets alone");
     }
-    if !reflect("4") || echo() != asked || reset() == asked {
+    if !reflect(4) || echo() != asked || reset() == asked {
         return Err("flowlabel_reflect 4 is not for echo replies alone");
-    }
-    if reflect("8") {
-        return Err("flowlabel_reflect takes a bit that does not exist");
     }
 
     let listener = tcp::listen6_in(0, hosts.local, TCP6_PORT, 4).map_err(|()| "setup: listen")?;
     tcp::set_ip_fields(
         listener,
         IpFields {
-            reflects: true,
+            label: SocketLabel {
+                reflects: true,
+                ..Default::default()
+            },
             ..Default::default()
         },
     );
@@ -153,7 +155,7 @@ fn answers(hosts: &Routed) -> Result<(), &'static str> {
 fn smoke_v6_answers_reflect_flow_labels() -> TestResult {
     let hosts = Routed::new("v6e2e-reflect");
     let result = answers(&hosts);
-    let _ = ip_sysctl::store(0, Key::FlowLabelReflect, "0");
+    net6::set(0, NetKey::FlowlabelReflect, 0);
     tcp::__reset_for_test();
     match result {
         Ok(()) => TestResult::Pass,

@@ -53,6 +53,8 @@ pub const ICMP_TIME_EXCEEDED: u8 = 11;
 pub const ICMP_PARAMETER_PROBLEM: u8 = 12;
 pub const ICMP_TIMESTAMP: u8 = 13;
 pub const ICMP_TIMESTAMP_REPLY: u8 = 14;
+pub const ICMP_ADDRESS: u8 = 17;
+pub const ICMP_ADDRESS_REPLY: u8 = 18;
 
 // ── Destination Unreachable codes (RFC 792 + RFC 1812) ────────────
 

@@ -1011,6 +1011,9 @@ pub enum FsError {
     /// Maps to Linux `EFBIG`, distinct from a range the caller got wrong
     /// (`EINVAL`).
     FileTooLarge,
+    /// A message is longer than the device can pass on in one piece. Maps to
+    /// Linux `EMSGSIZE`.
+    MessageTooLong,
     /// A caller-supplied list or record is longer than the interface accepts.
     /// Maps to Linux `E2BIG` (7 on every architecture,
     /// `include/uapi/asm-generic/errno-base.h`).
@@ -1501,23 +1504,42 @@ pub trait UserIo {
 /// [`MessageOps::write_message`].
 pub type MessageFetch<'a> = dyn FnMut(usize, &mut [u8]) -> Result<(), FsError> + 'a;
 
+/// Whether the waiter `id` of [`FileOps::arm_readiness_persistent`] is a
+/// subscription of `O_ASYNC`. A file that keeps a list for signals alone
+/// (`struct fasync_struct`) tells those from poll and epoll waiters by it.
+#[must_use]
+pub const fn is_fasync_waiter_id(id: u64) -> bool {
+    // Task waiters have small ids, and epoll bit 63.
+    id >> 62 == 1
+}
+
+/// Puts the part of a message that begins at an offset into the caller's
+/// buffer, for [`MessageOps::read_message`].
+pub type MessageCopy<'a> = dyn FnMut(usize, &[u8]) -> Result<(), FsError> + 'a;
+
 /// `read(2)` and `write(2)` of a device that passes whole messages, one in each
 /// call, like `/dev/fuse`. The syscall layer cuts nothing up on the way and
 /// fills no buffer for a message longer than the next one.
 pub trait MessageOps {
     /// Give the next message of at most `max` bytes, the length of the caller's
-    /// buffer, to `copy`, which puts it there, and return its length.
+    /// buffer, to `copy`, whole or in parts, and return its length.
     /// `WouldBlock` has a blocking caller wait for `POLL_IN` or `POLL_HUP`.
-    fn read_message(
-        &self,
-        max: usize,
-        copy: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
-    ) -> Result<usize, FsError>;
+    fn read_message(&self, max: usize, copy: &mut MessageCopy<'_>) -> Result<usize, FsError>;
 
     /// Take a message of `len` bytes whole, or refuse it. `fetch` copies the
     /// part of it that begins at its first argument. A device looks at the front
     /// before it finds room for the rest.
     fn write_message(&self, len: usize, fetch: &mut MessageFetch<'_>) -> Result<usize, FsError>;
+
+    /// [`Self::write_message`] for a `writev(2)`, whose buffers have the lengths
+    /// `parts`. Few devices care how the caller laid the message out.
+    fn write_message_parts(
+        &self,
+        parts: &[usize],
+        fetch: &mut MessageFetch<'_>,
+    ) -> Result<usize, FsError> {
+        self.write_message(parts.iter().sum(), fetch)
+    }
 }
 
 /// Fault-contained userspace access for device ioctls, including nested
@@ -1593,6 +1615,17 @@ pub trait IoctlContext: Sync {
     /// task.
     fn net_ns(&self) -> Option<Arc<dyn NetNs>> {
         None
+    }
+    /// The network namespace that the network layer calls `id`. `None` when
+    /// there is none.
+    fn net_ns_by_id(&self, _id: u64) -> Option<Arc<dyn NetNs>> {
+        None
+    }
+    /// Linux `open_related_ns(&net->ns, get_net_ns)`: a new descriptor, with
+    /// `O_CLOEXEC`, of the network namespace that the network layer calls
+    /// `id`. Who may have it is the driver's question.
+    fn install_net_ns(&self, _id: u64) -> Result<i32, FsError> {
+        Err(FsError::OperationNotSupported)
     }
     /// Linux `inode_owner_or_capable(idmap, inode)` for an inode owned by
     /// `uid`/`gid`: the caller's fsuid owns it, or it holds `CAP_FOWNER`
@@ -3010,6 +3043,14 @@ pub trait FileOps: Send + Sync {
     /// [`Self::with_readiness`]; composite / behind-a-lock files override.
     fn disarm_readiness(&self, task_id: u64) -> bool {
         self.with_readiness(&mut |cell| cell.disarm(task_id))
+    }
+
+    /// Whether `O_ASYNC` makes the process that sets it the one that gets the
+    /// signal, if the file has no owner yet. The `fasync` of some devices does
+    /// (`__f_setown` without `force`); for any other file `F_SETOWN` has to come
+    /// first.
+    fn fasync_sets_owner(&self) -> bool {
+        false
     }
 
     /// Acknowledge readiness after `poll` or an event multiplexer has actually

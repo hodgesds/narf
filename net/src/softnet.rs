@@ -31,6 +31,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::rps::NETDEV_MAX_BACKLOG;
+use crate::tun_pi::WriteCharge;
 
 /// `dev_weight` (`net.core.dev_weight`): the waiting frames one round takes.
 const DEV_WEIGHT: usize = 64;
@@ -54,6 +55,12 @@ pub(crate) enum Entry {
         queue: Option<u16>,
         pkt_type: u8,
     },
+    /// The Ethernet frame that a file with `IFF_NAPI` wrote to its tun device,
+    /// which is counted ([`crate::tun_pi::napi_receive`]).
+    Napi {
+        offload: crate::gso::Offload,
+        queue: Option<u16>,
+    },
     /// An IPv6 packet, without a link header.
     Ipv6,
     /// An IP packet an SA decapsulated on an xfrm interface that left the
@@ -68,6 +75,8 @@ struct Waiting {
     dev: DevUid,
     entry: Entry,
     frame: Vec<u8>,
+    /// What the frame takes of its sender's buffer until it is received.
+    charge: Option<WriteCharge>,
 }
 
 /// `softnet_data->input_pkt_queue` of one CPU.
@@ -93,7 +102,19 @@ static BACKLOG: [IrqSafeSpinLock<Backlog>; MAX_CPUS] = [const {
 ///
 /// The security path of a packet around `frame` does not carry over
 /// (`skb_scrub_packet`).
-pub(crate) fn netif_rx(dev: &NetIfaceSnapshot, mut frame: Vec<u8>, entry: Entry) -> bool {
+pub(crate) fn netif_rx(dev: &NetIfaceSnapshot, frame: Vec<u8>, entry: Entry) -> bool {
+    netif_rx_charged(dev, frame, entry, None)
+}
+
+/// [`netif_rx`] of a frame that takes `charge` of its sender's buffer until the
+/// stack is done with it.
+pub(crate) fn netif_rx_charged(
+    dev: &NetIfaceSnapshot,
+    mut frame: Vec<u8>,
+    entry: Entry,
+    charge: Option<WriteCharge>,
+) -> bool {
+    let _stack = crate::crossing::into_stack();
     // `local_bh_disable`: the task that receives the CPU's backlog keeps the
     // CPU until the round is over.
     let _bh = narf_scheduler::preempt_disable();
@@ -106,17 +127,20 @@ pub(crate) fn netif_rx(dev: &NetIfaceSnapshot, mut frame: Vec<u8>, entry: Entry)
                 iface::note_rx_drop(&dev.name, 1);
                 return false;
             }
+            narf_memory::debug_assert_shared(frame.as_slice());
             backlog.queue.push_back(Waiting {
                 net_ns_id: dev.net_ns_id,
                 dev: dev.uid,
                 entry,
                 frame,
+                charge,
             });
             return true;
         }
         backlog.draining = true;
     }
     deliver(dev, &mut frame, entry);
+    drop(charge);
     if !process_backlog(cpu) {
         defer(cpu);
     }
@@ -126,6 +150,7 @@ pub(crate) fn netif_rx(dev: &NetIfaceSnapshot, mut frame: Vec<u8>, entry: Entry)
 /// `process_backlog`: receive up to [`DEV_WEIGHT`] waiting frames. `true`
 /// when none is left and the queue is released.
 fn process_backlog(cpu: usize) -> bool {
+    let _stack = crate::crossing::into_stack();
     let _bh = narf_scheduler::preempt_disable();
     for _ in 0..DEV_WEIGHT {
         let next = {
@@ -143,6 +168,7 @@ fn process_backlog(cpu: usize) -> bool {
         if let Some(dev) = dev.filter(|dev| dev.net_ns_id == waiting.net_ns_id) {
             deliver(&dev, &mut waiting.frame, waiting.entry);
         }
+        drop(waiting.charge);
     }
     let mut backlog = BACKLOG[cpu].lock();
     backlog.draining = !backlog.queue.is_empty();
@@ -193,6 +219,9 @@ fn deliver(dev: &NetIfaceSnapshot, frame: &mut [u8], entry: Entry) {
             queue,
             pkt_type,
         } => crate::rx_core::netif_receive_handed(dev, frame, &meta, queue, pkt_type),
+        Entry::Napi { offload, queue } => {
+            crate::tun_pi::napi_receive(dev, frame, &offload, queue);
+        }
         Entry::Ipv6 => {
             let _ = crate::ipv6_stack::rx_frame_csum(dev.net_ns_id, &dev.name, frame, false);
         }

@@ -259,6 +259,7 @@ fn current(entry: &NetIfaceEntry, token: MonitorRxToken) -> bool {
 /// IP, XDP, or interface frame-ring callback is invoked. The publication
 /// lock makes mode/down/removal atomic with hook delivery.
 pub fn on_monitor_frame_from(token: MonitorRxToken, frame: &[u8]) -> bool {
+    let _stack = crate::crossing::into_stack();
     // Radiotap version, extent and at least a frame-control word. Native
     // adapters own richer metadata/802.11 validation before reaching here.
     if frame.len() < 10 || frame[0] != 0 {

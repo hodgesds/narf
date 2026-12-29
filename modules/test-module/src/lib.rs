@@ -75,9 +75,11 @@ static MODINFO_AUTHOR: [u8; 17] = *b"author=narf-test\0";
 #[link_section = ".modinfo"]
 static MODINFO_DESCRIPTION: [u8; 47] = *b"description=NARF loader end-to-end test module\0";
 
+// A driver domain: `scratch` (key 15) is refused while frame confinement
+// is on, which is the default.
 #[used]
 #[link_section = ".modinfo"]
-static MODINFO_TARGET_DOMAIN: [u8; 22] = *b"target_domain=scratch\0";
+static MODINFO_TARGET_DOMAIN: [u8; 22] = *b"target_domain=driver4\0";
 
 #[used]
 #[link_section = ".modinfo"]

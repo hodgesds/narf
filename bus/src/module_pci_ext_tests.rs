@@ -213,7 +213,15 @@ kernel_test_in!(
 
 fn module_mapped_dma_is_masked_shared_with_the_handle_and_freed() -> TestResult {
     let mut words = alloc::vec![0u32; 1024];
-    let (device, cfg) = function(&mut words);
+    let (mut device, cfg) = function(&mut words);
+    // In the domain of the host bridge, where a function's DMA configuration
+    // comes from on aarch64. Under no bridge it does not count as coherent.
+    let addr = crate::PcieAddr::new(0, 0x7d, 0, 0);
+    device.addr = crate::BusAddr::Pcie(addr);
+    device.kind = crate::BusKind::Pcie {
+        addr,
+        cfg_phys: cfg,
+    };
     // SAFETY: as above.
     let _mapping =
         unsafe { crate::ecam::__test_windows(&[(cfg, words.as_mut_ptr().cast(), 4096)]) };

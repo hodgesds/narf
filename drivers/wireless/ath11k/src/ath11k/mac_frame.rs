@@ -406,7 +406,7 @@ pub struct ChannelSwitchIe {
 
 impl ChannelSwitchIe {
     pub fn parse(d: &[u8]) -> Option<Self> {
-        (d.len() == 3 && d[0] <= 1).then_some(Self {
+        (d.len() == 3 && d[0] <= 1).then(|| Self {
             mode: d[0] != 0,
             new_channel: d[1],
             count: d[2],
@@ -425,7 +425,7 @@ pub struct ExtChannelSwitchIe {
 
 impl ExtChannelSwitchIe {
     pub fn parse(d: &[u8]) -> Option<Self> {
-        (d.len() == 4 && d[0] <= 1).then_some(Self {
+        (d.len() == 4 && d[0] <= 1).then(|| Self {
             mode: d[0] != 0,
             operating_class: d[1],
             new_channel: d[2],
@@ -447,7 +447,7 @@ pub struct WideBwChannelSwitchIe {
 
 impl WideBwChannelSwitchIe {
     pub fn parse(d: &[u8]) -> Option<Self> {
-        (d.len() == 3).then_some(Self {
+        (d.len() == 3).then(|| Self {
             width: d[0],
             center_freq_seg0_idx: d[1],
             center_freq_seg1_idx: d[2],
