@@ -125,10 +125,10 @@ fn smoke_sockopts_that_go_by_the_state() -> TestResult {
         if order != Order::Apart {
             return Err("TCP_INFO took state with options held");
         }
-        // TCP_CLOSE, and every counter zero.
+        // TCP_CLOSE, and nothing counted.
         if !matches!(result, SocketOpResult::OptValue { n: 288 })
             || info[0] != 7
-            || info[1..].iter().any(|&byte| byte != 0)
+            || info[120..148].iter().any(|&byte| byte != 0)
         {
             return Err("TCP_INFO of a fresh socket is not that of a closed one");
         }

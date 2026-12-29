@@ -11400,8 +11400,7 @@ impl SocketFile {
                 write_u32(buf, of_tcb.map_or(own, |clamp| clamp as u32))
             }
             (IPPROTO_TCP, TCP_INFO) => {
-                // Nothing here comes from `options`, which `state` is not
-                // taken under.
+                // `state` is not taken under `options`.
                 drop(opts);
                 // Linux UAPI `struct tcp_info`; retain the current full size so
                 // newer callers can probe it, while unknown metrics stay zero.
@@ -11409,6 +11408,7 @@ impl SocketFile {
                 let put32 = |dst: &mut [u8; 288], off: usize, value: u32| {
                     dst[off..off + 4].copy_from_slice(&value.to_ne_bytes());
                 };
+                self.tcp_info_at_start(&mut info);
                 let mut within = None;
                 let wired = match &*self.state.lock() {
                     SocketState::InetWired { tcb_id, .. }
@@ -11427,11 +11427,8 @@ impl SocketFile {
                         backlog,
                         ..
                     } => {
-                        info[0] = 0x0A;
-                        // "listeners aliased fields: tcpi_unacked -> Number of children
-                        // ready for accept(), tcpi_sacked -> max backlog".
-                        put32(&mut info, 24, pending.waiting().established as u32);
-                        put32(&mut info, 28, *backlog);
+                        let ready = pending.waiting().established as u32;
+                        Self::tcp_info_of_listener(&mut info, ready, *backlog);
                         None
                     }
                     SocketState::InetConnected { rx, tx, .. }
@@ -11439,10 +11436,7 @@ impl SocketFile {
                         within = Some((rx.clone(), tx.clone()));
                         None
                     }
-                    _ => {
-                        info[0] = 0x07;
-                        None
-                    }
+                    _ => None,
                 };
                 let within =
                     within.and_then(|(rx, tx)| self.tcp_info_within_host(&rx, &tx, &mut info));

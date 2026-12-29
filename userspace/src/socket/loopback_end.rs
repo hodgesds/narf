@@ -182,6 +182,44 @@ impl SocketFile {
         })
     }
 
+    /// `tcp_get_info` of a socket without a connection: what `tcp_init_sock` gave it.
+    #[inline(never)]
+    pub(super) fn tcp_info_at_start(&self, info: &mut [u8; 288]) {
+        let max_pacing_rate = self.options.lock().ext.max_pacing_rate;
+        let mut put = |at: usize, value: &[u8]| info[at..at + value.len()].copy_from_slice(value);
+        put(0, &[tcp_diag::CLOSE]);
+        // `tcpi_delivery_rate_app_limited`.
+        put(7, &[1]);
+        put(104, &max_pacing_rate.to_ne_bytes());
+        put(112, &max_pacing_rate.to_ne_bytes());
+        for (at, value) in [
+            // `tcpi_rto` of `TCP_TIMEOUT_INIT`, and `tcpi_rttvar` of a quarter of it.
+            (8, 1_000_000),
+            (72, 250_000),
+            (16, self.last_mss()),
+            // `TCP_INFINITE_SSTHRESH`.
+            (76, 0x7fff_ffff),
+            // `TCP_INIT_CWND`.
+            (80, 10),
+            (88, self.tcp_sysctls().reordering.unsigned()),
+            // `tcpi_min_rtt`.
+            (148, u32::MAX),
+        ] {
+            put(at, &value.to_ne_bytes());
+        }
+    }
+
+    /// What `tcp_get_info` leaves of that for a listener: its rates, window and reordering.
+    /// "listeners aliased fields: tcpi_unacked -> Number of children ready for accept(),
+    /// tcpi_sacked -> max backlog".
+    pub(super) fn tcp_info_of_listener(info: &mut [u8; 288], ready: u32, backlog: u32) {
+        info[..80].fill(0);
+        info[148..152].fill(0);
+        info[0] = 10;
+        info[24..28].copy_from_slice(&ready.to_ne_bytes());
+        info[28..32].copy_from_slice(&backlog.to_ne_bytes());
+    }
+
     /// `tcp_get_info` of the connection `id` with another host: what it has counted.
     #[inline(never)]
     pub(super) fn tcp_info_of_traffic(id: u32, info: &mut [u8; 288]) {
