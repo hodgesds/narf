@@ -2202,7 +2202,7 @@ impl MemFile {
     /// Give the file `page` at `index`, where it has none.
     fn add_page(&self, data: &mut FileData, index: u64, page: FilePage) {
         self.data.info.list(|| {
-            let file: TcbWeak<dyn ShmemFile> = TcbArc::downgrade(&self.data);
+            let file: TcbWeak<dyn ShmemFile> = TcbArc::<FilePages>::downgrade(&self.data);
             file
         });
         data.pages.insert(index, page);
