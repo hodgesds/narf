@@ -273,7 +273,7 @@ impl Decoder {
         done: &mut impl FnMut(Frame),
     ) -> Option<(u8, &'p [u8])> {
         let (header, flags, data) = match *payload {
-            [header @ 2.., flags, ..] if usize::from(header) <= payload.len() => {
+            [header, flags, ..] if header >= 2 && usize::from(header) <= payload.len() => {
                 (header, flags, &payload[usize::from(header)..])
             }
             _ => {

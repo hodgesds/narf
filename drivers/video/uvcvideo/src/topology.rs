@@ -625,7 +625,10 @@ fn interfaces(config: &[u8]) -> Vec<Interface> {
     let mut seen = Vec::new();
     let mut inside = false;
     let mut rest = config;
-    while let [len @ 2.., kind, ..] = *rest {
+    while let [len, kind, ..] = *rest {
+        if len < 2 {
+            break;
+        }
         let Some((descriptor, next)) = rest.split_at_checked(usize::from(len)) else {
             break;
         };
@@ -716,7 +719,10 @@ pub fn tell_camera(config: &[u8], control: u8, camera: Known, listener: Listener
 
 /// The subclass of the interface `number`, of whatever class.
 fn subclass(mut config: &[u8], number: u8) -> Option<u8> {
-    while let [len @ 2.., kind, ..] = *config {
+    while let [len, kind, ..] = *config {
+        if len < 2 {
+            break;
+        }
         let (descriptor, rest) = config.split_at_checked(usize::from(len))?;
         if let (0x04, [_, _, other, _, _, _, subclass, ..]) = (kind, descriptor) {
             if *other == number {
