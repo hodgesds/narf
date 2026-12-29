@@ -73,7 +73,7 @@ fn smoke_coredump_vm_dumpable_bind_split_replace_and_frozen_disclosure() -> Test
         mappings: narf_lib::tcb_arena::TcbVec::new(),
         active: narf_lib::tcb_arena::TcbVec::new(),
     };
-    state.publish(state.prepare(&[bind], false).unwrap());
+    state.publish(state.prepare(&[bind]).unwrap());
     // The submitted graph is fixed before a subsequent disclosure change.
     let old = ResidentBatch::from_vm(
         GtPlatform::Battlemage,
@@ -88,7 +88,7 @@ fn smoke_coredump_vm_dumpable_bind_split_replace_and_frozen_disclosure() -> Test
     wire[32..40].copy_from_slice(&0x11000u64.to_le_bytes());
     wire[44..48].copy_from_slice(&0u32.to_le_bytes());
     let replace = Bind::read(&wire, &vm, &gem, GtPlatform::Battlemage).unwrap();
-    state.publish(state.prepare(&[replace], false).unwrap());
+    state.publish(state.prepare(&[replace]).unwrap());
     assert_eq!(state.mappings.len(), 3);
     assert!(state.mappings[0].dumpable && state.mappings[2].dumpable);
     assert!(!state.mappings[1].dumpable);
