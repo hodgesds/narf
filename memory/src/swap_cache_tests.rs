@@ -111,8 +111,7 @@ kernel_test_in!(
 
 /// Swapped-out pages of address spaces. These are inactive: a page is read through the swap
 /// fault path and its frame's kernel alias.
-#[cfg(target_arch = "x86_64")]
-mod x86_64 {
+mod spaces {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -123,9 +122,9 @@ mod x86_64 {
     use super::super::*;
     use super::{check, entry, Check};
     use crate::address_space::{AddressSpace, AddressSpaceError, Region, RegionPerms};
+    use crate::paging::flags_at;
     use crate::swap::swap_entry_at;
     use crate::vmstat::{events, node_pages};
-    use crate::x86_64::paging::{flags_at, PtFlags};
     use crate::zpool::ZPAGE_SIZE;
     use crate::{VirtAddr, ZramBackend};
 
@@ -281,7 +280,7 @@ mod x86_64 {
 
     fn is_writable(space: &AddressSpace, page: VirtAddr) -> bool {
         // SAFETY: the fixture's live root.
-        unsafe { flags_at(space.root, page) }.is_some_and(|flags| flags.contains(PtFlags::WRITABLE))
+        unsafe { flags_at(space.root, page) }.is_some_and(|flags| flags.may_write())
     }
 
     /// What the write-protection fault of a store does.
@@ -693,6 +692,7 @@ mod x86_64 {
     kernel_test_in!("memory/swap_cache", smoke_swap_cache_advice_reads_pages);
 
     /// A page that moves to another frame is not found under the old one.
+    #[cfg(target_arch = "x86_64")]
     fn smoke_swap_cache_lets_go_of_a_page_that_moves() -> TestResult {
         const BASE: u64 = 0x0000_0080_3509_0000;
         run(|| {
@@ -711,6 +711,7 @@ mod x86_64 {
             check(holds(&space, page, 0xb1), "contents after that")
         })
     }
+    #[cfg(target_arch = "x86_64")]
     kernel_test_in!(
         "memory/swap_cache",
         smoke_swap_cache_lets_go_of_a_page_that_moves

@@ -772,7 +772,6 @@ pub fn alloc_frame_policied(local: usize) -> Result<PhysFrame, FrameAllocError> 
 /// made, or makes, itself. `ahead` is the page's distance from the faulting
 /// one: a page read ahead has its own place in an interleave cycle (Linux
 /// `swap_vma_readahead` counts `ilx` on).
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn alloc_frame_policied_uncharged(
     local: usize,
     ahead: u64,

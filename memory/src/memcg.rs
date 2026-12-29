@@ -191,7 +191,6 @@ pub(crate) fn charge(id: u32, bytes: u64, pid: u64) -> Result<u32, u32> {
 // charge back.
 
 /// Charge up to `pages` of swap to `id`; returns how many fit.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn swap_charge(id: u32, pages: u64) -> u64 {
     match ops() {
         Some(ops) if id != 0 => (ops.swap_charge)(id, pages),
@@ -205,7 +204,6 @@ pub(crate) fn swap_uncharge(id: u32, pages: u64) {
     }
 }
 
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn swap_failed(id: u32, pages: u64) {
     if let Some(ops) = ops().filter(|_| id != 0 && pages != 0) {
         (ops.swap_failed)(id, pages);
@@ -228,14 +226,12 @@ fn swap_room(id: u32) -> u64 {
 /// Which pages page-out may take: those charged to one cgroup and below, or
 /// any; and never those of a cgroup that may take no more swap. Remembers the
 /// last answer, since neighbouring pages mostly belong together.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) struct SwapScope {
     /// 0 is everything.
     root: u32,
     last: Option<(u32, bool)>,
 }
 
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 impl SwapScope {
     pub(crate) fn new(root: u32) -> Self {
         Self { root, last: None }

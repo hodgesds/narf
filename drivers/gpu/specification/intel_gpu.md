@@ -8145,8 +8145,8 @@ deciding under the region lock that pins are taken under:
 - `migrate_frame` reports the new `MigrateError::Pinned` for a pinned frame,
   and each owner's repoint rechecks the pin before it moves.
 
-The paths are x86_64-only (aarch64 has no swap PTEs, and its `MADV_FREE` is
-eager). Fixtures:
+The paths are the same on x86_64 and aarch64, but for `migrate_frame`, which is
+x86_64 only. Fixtures:
 `memory::smoke_dma_pin_swap_out_skips_pinned_page`,
 `smoke_dma_pin_swap_commit_refuses_racing_pin` (a kernel-test seam lands the
 pin between commit and publication),

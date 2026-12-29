@@ -506,6 +506,14 @@ const fn abort_is_translation_fault(fsc: u64) -> bool {
     (fsc & 0b11_1100) == FSC_TRANSLATION_FAULT_TOP
 }
 
+/// Whether an abort's fault status says that the page is there, but nobody has used it since
+/// its access flag was cleared (top four bits `0b0010`; Linux `fault_info`, "access flag
+/// fault"). A CPU with `TCR_EL1.HA` sets the flag itself and never says so.
+const fn abort_is_access_flag_fault(fsc: u64) -> bool {
+    const FSC_ACCESS_FLAG_FAULT_TOP: u64 = 0b00_1000;
+    (fsc & 0b11_1100) == FSC_ACCESS_FLAG_FAULT_TOP
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rust_aarch64_sync_dispatch(frame: &mut TrapFrame) {
     dispatch_sync(frame);
@@ -837,7 +845,7 @@ fn in_user_half(a: u64) -> bool {
 
 /// Attempt to heal an abort whose faulting address is `far`, using the active
 /// user address space: demand-page a fresh translation-fault page, grow the
-/// stack down to it, or COW-split a write permission fault.
+/// stack down to it, note the first use of a page, or COW-split a write permission fault.
 /// Returns `true` iff the fault was fully recovered and the faulting
 /// instruction can be re-executed via `eret`.
 ///
@@ -857,7 +865,8 @@ fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) ->
     //   bit  6  (WnR)  : 0 = read, 1 = write
     //   bits [5:0] DFSC: fault status code. Top 4 bits 0b0011 indicate a
     //                    permission fault (level in the low 2 bits); 0b0001
-    //                    indicates a translation fault (no PTE at that level).
+    //                    indicates a translation fault (no PTE at that level),
+    //                    0b0010 an access flag fault.
     let iss = esr & 0x01FF_FFFF;
     const ISS_WNR: u64 = 1 << 6;
     const DFSC_MASK: u64 = 0x3F;
@@ -866,6 +875,7 @@ fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) ->
     let dfsc = iss & DFSC_MASK;
     let is_perm_fault = (dfsc & 0b11_1100) == DFSC_PERMISSION_FAULT_TOP;
     let is_translation_fault = abort_is_translation_fault(dfsc);
+    let is_access_flag_fault = abort_is_access_flag_fault(dfsc);
 
     // The kernel took the abort, on a user page that a copy touched. What the
     // address space needs to serve it (page tables, regions, a file's pages) is
@@ -922,6 +932,18 @@ fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) ->
             }
         }
     }
+    // The leaf is there. An access that is not allowed faults again, with the access flag set,
+    // and is told apart then.
+    if is_access_flag_fault || (is_write && is_perm_fault) {
+        if let Some(as_arc) = narf_userspace::active_user_as() {
+            let v = narf_memory::VirtAddr::new(far);
+            if as_arc.serve_present_leaf(v, is_write) || is_access_flag_fault {
+                // Served without I/O: a minor fault.
+                note_fault_event(frame, far, account_minor_fault);
+                return HealOutcome::Healed;
+            }
+        }
+    }
     if is_write && is_perm_fault {
         if let Some(as_arc) = narf_userspace::active_user_as() {
             let v = narf_memory::VirtAddr::new(far);
@@ -935,10 +957,15 @@ fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) ->
                 // SAFETY: same identity-map argument; the region was just
                 // touched by the split.
                 let remapped = unsafe { as_arc.remap_page(v) };
-                // A page of a shared file can leave the mapping between this fault
-                // and the remap, or the mapping can go: the retried access faults
-                // again and finds that out.
-                if remapped == Err(narf_memory::AddressSpaceError::Unmapped) {
+                // Reclaim can take the page between this fault and the remap. Its
+                // leaf is then a swap entry: the retried access faults again and
+                // pages it back in. A page of a shared file can leave the mapping,
+                // or the mapping can go, which the retried access finds out.
+                if matches!(
+                    remapped,
+                    Err(narf_memory::AddressSpaceError::InSwap
+                        | narf_memory::AddressSpaceError::Unmapped)
+                ) {
                     return HealOutcome::Healed;
                 }
                 if remapped.is_ok() {
@@ -2570,6 +2597,11 @@ fn smoke_aarch64_instruction_abort_is_demand_healable() -> TestResult {
     // neither: they must not be mistaken for a missing translation.
     if abort_is_translation_fault(0b00_1000) || abort_is_translation_fault(0b00_0000) {
         return TestResult::Fail("a non-translation fault status was misclassified");
+    }
+    // An access flag fault finds the page there, at any level, and is none of the others.
+    let told = |class: u64| (0..4u64).all(|level| abort_is_access_flag_fault((class << 2) | level));
+    if !told(0b0010) || told(0b0000) || told(0b0001) || told(0b0011) {
+        return TestResult::Fail("an access flag fault is not told from the others");
     }
     TestResult::Pass
 }

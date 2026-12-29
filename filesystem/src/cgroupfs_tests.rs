@@ -5246,7 +5246,7 @@ kernel_test_in!(
 /// Pages move between `memory.current` and `memory.swap.current` of the cgroup
 /// they belong to, whoever swaps them out or in, and `memory.swap.max` keeps
 /// the rest in memory.
-#[cfg(all(feature = "cgroup-memory", target_arch = "x86_64"))]
+#[cfg(feature = "cgroup-memory")]
 fn smoke_memcg_swap_out_and_in() -> TestResult {
     use alloc::vec::Vec;
     use narf_memory::swap::SwapError;
@@ -5394,12 +5394,12 @@ fn smoke_memcg_swap_out_and_in() -> TestResult {
     }
     result
 }
-#[cfg(all(feature = "cgroup-memory", target_arch = "x86_64"))]
+#[cfg(feature = "cgroup-memory")]
 kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_swap_out_and_in);
 
 /// A page that comes back into the swap cache is charged to the cgroup that swapped it out,
 /// whoever has it read, and is `swapcached` there. It is `anon` once it is mapped.
-#[cfg(all(feature = "cgroup-memory", target_arch = "x86_64"))]
+#[cfg(feature = "cgroup-memory")]
 fn smoke_memcg_counts_swap_cache() -> TestResult {
     use narf_memory::swap::{SwapBackend, SwapError, SwapSlot};
     use narf_memory::{
@@ -5507,7 +5507,7 @@ fn smoke_memcg_counts_swap_cache() -> TestResult {
     }
     result
 }
-#[cfg(all(feature = "cgroup-memory", target_arch = "x86_64"))]
+#[cfg(feature = "cgroup-memory")]
 kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_counts_swap_cache);
 
 /// `memory.stat` counts the page faults of a process in its cgroup and in those above, and
@@ -5522,8 +5522,6 @@ fn smoke_memcg_counts_faults_and_lazyfree() -> TestResult {
         let stat = read_attr(cg, "memory.stat").unwrap_or_default();
         KEYS.map(|key| stat_value(&stat, key).unwrap_or(u64::MAX / 2))
     };
-    // Only x86_64 has pages that are given up.
-    #[cfg(target_arch = "x86_64")]
     let give_up = || -> Result<[u64; 2], &'static str> {
         use narf_memory::{AddressSpace, Region, RegionPerms, VirtAddr};
         const BASE: u64 = 0x0000_0080_3700_0000;
@@ -5554,8 +5552,6 @@ fn smoke_memcg_counts_faults_and_lazyfree() -> TestResult {
         let taken = space.discard_lazyfree_pages(16) as u64;
         Ok([3, taken])
     };
-    #[cfg(not(target_arch = "x86_64"))]
-    let give_up = || -> Result<[u64; 2], &'static str> { Ok([0, 0]) };
 
     crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
     with_root_controller("memory", "t_memcg_faults", |parent| {

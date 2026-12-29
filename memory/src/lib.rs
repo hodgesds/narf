@@ -68,6 +68,9 @@ pub mod ksm;
 pub mod kstack;
 #[cfg(target_arch = "x86_64")]
 pub mod kvm_pv;
+mod leaf;
+#[cfg(target_arch = "aarch64")]
+mod leaf_aarch64_tests;
 mod leaf_lock;
 pub mod memcg;
 pub mod mempolicy;
@@ -136,8 +139,6 @@ mod swap_order_tests;
 mod swap_vma_tests;
 mod tests;
 
-#[cfg(target_arch = "x86_64")]
-pub use address_space::SharedSwapOut;
 pub use address_space::{
     install_address_space_drop_hook, install_address_space_fork_hook,
     install_address_space_unused_hook, install_file_batch_fault_hook, install_file_fault_hook,
@@ -149,7 +150,7 @@ pub use address_space::{
     FutureLockPolicy, HugeRegion, LateUser, LockedPage, MappingReceipt, MemSizeStats, MmUser,
     MmapPlacement, MoveShared, MremapLimits, NofaultReader, NumaRegionSnapshot, PageView,
     PlacePage, Region, RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode,
-    StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT,
+    SharedSwapOut, StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 
@@ -328,7 +329,6 @@ pub use swap::{
     RemoveSwapError, SwapAreaDesc, SwapAreaSpec, SwapBackend, SwapError, SwapPte, SwapStats,
     SwapTier, ZramBackend, MAX_SWAP_AREAS, SWAP_BATCH_PAGES_DEFAULT, SWAP_BATCH_PAGES_MAX,
 };
-#[cfg(target_arch = "x86_64")]
 pub use swap::{
     move_swap_batch, move_swap_folio, swap_in_batch, swap_in_folio, swap_in_pte, swap_out_batch,
     swap_out_folio, swap_out_plan, SwapBatchReport, SwapFolio, SwapInRequest, SwapMoveRequest,

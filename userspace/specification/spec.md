@@ -4558,9 +4558,7 @@ meanwhile, since the resolution may sleep and end on another CPU
 and its sample has both.
 `PERF_COUNT_SW_EMULATION_FAULTS` has
 no countable source (no instruction-emulation path in the tree) and
-`PERF_COUNT_SW_BPF_OUTPUT` is a sink, not a counter; both open and stay 0. On
-aarch64 a major fault on a swapped page has no counting site
-yet (swap-in batching lives only in the x86_64 demand path).
+`PERF_COUNT_SW_BPF_OUTPUT` is a sink, not a counter; both open and stay 0.
 Hardware events require a real programmable PMU. Task-scoped events follow
 scheduler execution across CPUs; per-CPU events count on their named CPU.
 

@@ -29,8 +29,6 @@
 //! The cache does not know who maps a page or what it is for. Page tables, reverse map and
 //! memory of a file are its callers' affair.
 
-#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -718,7 +716,8 @@ pub(crate) fn give_up(phys: PhysAddr) {
     }
 }
 
-/// Free the page at `phys` if nobody but the cache has it. Whether that was so.
+/// Free the page at `phys` if nobody but the cache has it, for compaction. Whether that was so.
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn free_unmapped(phys: PhysAddr) -> bool {
     if !is_cached(phys) || cow::count(phys) > 1 {
         return false;
