@@ -323,3 +323,37 @@ sets the window aside, so the module's allocations there are its own.
 Registries that built-in drivers use as well hold shared memory by type or at
 the constructor: the clock providers and handles, the per-interface sysctl
 values, the ends of an IPC ring, and the default IOMMU domain of a group.
+
+## Display, video, sound, input, USB and power
+
+These drivers run their files, pumps and service tasks in DRIVER_2 or DRIVER_3.
+Three rules decide where an object goes:
+
+- What another domain reads or clones is shared memory, and the function that
+  takes it checks that with `narf_memory::debug_assert_shared`.
+- What only the driver uses stays the driver's. Its tasks are spawned in its
+  domain, and whoever else calls it crosses into that domain first.
+- What the driver keeps in a file is dropped in its domain (`InstanceOwned`).
+
+| Object | Memory | Who enters what |
+|---|---|---|
+| mapping of a DRM, OA, fbdev, V4L2 or PCM file | frame list and owner shared (`shared_mmap_backing`) | the owner's drop enters the file's domain |
+| GPU jobs, fences, commits, presenter queues | the graphics domain's | tasks spawned there; power callbacks and last unmaps enter it |
+| DRM device, connectors, hwmon and debugfs nodes of a GPU | shared | checked by `drm_registry`; callbacks run in the publisher's domain |
+| GPU I2C buses | shared; the controller is the driver's | `GraphicsBus` enters DRIVER_2 for every transfer |
+| audio component of a display driver, pin callback of the codec | shared | each half enters the other's domain (`display_audio`) |
+| V4L2 nodes, their buffers and queued frames | shared | an ioctl's dispatch opens a window |
+| sound card backends and streams | the driver's | `DomainCard` and `DomainStream` enter DRIVER_3 for every call and the drop |
+| ALSA streams, PCM links, control clients, locks and user elements | shared (`SharedRegistryLock`, `SharedMutex`) | none |
+| evdev, joydev, mousedev, hidraw nodes, routes and sinks | shared | none |
+| HID transports; the driver on top | shared | the driver's probe, reports and drop run in DRIVER_3 (`hid_device`) |
+| usbfs file, claims and URBs | the file's (DRIVER_3); pipes shared | the engine task runs in DRIVER_3 |
+| xHCI endpoint tables, class driver bindings | shared | an input pump opens a window for them |
+| input device that an interrupt discovers (ALPS bare PS/2) | shared | registered by the driver's task |
+| power callbacks, subscribers, cooling devices, extensions | shared | the core enters the domain that the callback names |
+| Thunderbolt routers, tunnels, authorizations | shared | the connection manager's polls open a window |
+| backlight, I2C adapters and clients, platform event tables | shared | none |
+
+A driver that spawns a task over memory that its ioctls or its probe filled
+spawns it in that domain. A callback that the kernel makes under other rights
+starts with the domain's `enter()` or `call()`.

@@ -340,6 +340,8 @@ static REGISTRY: IrqSafeSpinLock<RegistryState> = IrqSafeSpinLock::new(RegistryS
 ///
 /// Linux ref: `drm_dev_register` (drivers/gpu/drm/drm_drv.c).
 pub fn register_drm_card(card: Arc<dyn DrmCard>) -> u32 {
+    // The class population, devfs and the console keep and drop the card.
+    narf_memory::debug_assert_shared(&*card);
     let mut g = REGISTRY.lock();
     let index = g.cards.len() as u32;
     g.cards.push(DrmCardEntry {
@@ -364,6 +366,7 @@ pub fn register_drm_card_with_state(
     card: Arc<dyn DrmCard>,
     mode_state: crate::drm::card::Card,
 ) -> u32 {
+    narf_memory::debug_assert_shared(&*card);
     let mut g = REGISTRY.lock();
     let index = g.cards.len() as u32;
     g.cards.push(DrmCardEntry {

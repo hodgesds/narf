@@ -469,6 +469,85 @@ pub fn shared_file<T: FileOps + 'static>(file: T) -> Arc<dyn FileOps> {
     Arc::new(file)
 }
 
+/// What a file of `instance` keeps, dropped inside `instance`.
+///
+/// The last reference to an open file goes away in the fd table, at `exit`
+/// or in a socket's queue, under the rights of whoever held it. A `Drop` of
+/// the file can enter the instance domain for its own body, but Rust drops
+/// the fields after that body, when the scope has ended, and a field that an
+/// ioctl filled is the instance's memory. So the state of such a file is one
+/// `InstanceOwned`, whose drop glue runs with the scope open. Reads go
+/// through `Deref` and need the scope that every entry point enters.
+pub struct InstanceOwned<T> {
+    /// `None` only inside `drop`.
+    inner: Option<T>,
+    instance: DomainId,
+}
+
+impl<T> InstanceOwned<T> {
+    pub fn new(instance: DomainId, inner: T) -> Self {
+        Self {
+            inner: Some(inner),
+            instance,
+        }
+    }
+}
+
+impl<T> core::fmt::Debug for InstanceOwned<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("InstanceOwned")
+            .field("instance", &self.instance)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> core::ops::Deref for InstanceOwned<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &T {
+        self.inner.as_ref().expect("state held until drop")
+    }
+}
+
+impl<T> core::ops::DerefMut for InstanceOwned<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        self.inner.as_mut().expect("state held until drop")
+    }
+}
+
+impl<T> Drop for InstanceOwned<T> {
+    fn drop(&mut self) {
+        if let Some(inner) = self.inner.take() {
+            let _scope = enter_instance(self.instance);
+            drop(inner);
+        }
+    }
+}
+
+/// `values` for the caller of a file of `instance` (a frame list, the bytes
+/// of an attribute), which reads and frees them under its own rights: the
+/// same buffer if it is shared memory already, else a shared copy. The caller
+/// often chose the length, so no memory is an error here and does not stop
+/// the kernel. Call it inside the instance scope that built `values`.
+pub fn shared_vec<T: Copy>(instance: DomainId, values: Vec<T>) -> Result<Vec<T>, FsError> {
+    if instance == DomainId::FRAME
+        || values.capacity() == 0
+        || narf_memory::is_shared(values.as_slice())
+    {
+        return Ok(values);
+    }
+    narf_lib::sync::with_shared_alloc(|| {
+        let mut shared = Vec::new();
+        shared
+            .try_reserve_exact(values.len())
+            .map_err(|_| FsError::OutOfMemory)?;
+        shared.extend_from_slice(&values);
+        Ok(shared)
+    })
+}
+
 /// The owner of a mapping's frames, behind a shared `Arc` header. The
 /// syscall layer keeps it for the life of the mapping and drops it from
 /// `munmap` or exit, under the caller's rights; the drop of the driver's own
@@ -530,19 +609,7 @@ pub fn shared_mmap_backing(
         lifetime,
         memory_type,
     } = backing;
-    let frames = if frames.is_empty() || narf_memory::is_shared(frames.as_slice()) {
-        frames
-    } else {
-        // As long as the mapping, which the caller chose: refuse rather than
-        // stop the kernel.
-        narf_lib::sync::with_shared_alloc(|| {
-            let mut shared = Vec::new();
-            shared.try_reserve_exact(frames.len())?;
-            shared.extend_from_slice(&frames);
-            Ok(shared)
-        })
-        .map_err(|_: alloc::collections::TryReserveError| FsError::OutOfMemory)?
-    };
+    let frames = shared_vec(instance, frames)?;
     Ok(crate::MmapBacking {
         frames,
         lifetime: lifetime.map(|owner| shared_lifetime(instance, owner)),
@@ -1445,6 +1512,42 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("filesystem/ioctl-domain", smoke_mmap_backing_is_shared);
+
+    /// The state of a file is dropped, down to its last field, inside the
+    /// domain whose ioctls filled it, whoever drops the file; and a buffer
+    /// that an entry point returns is the caller's to read.
+    fn smoke_file_state_drops_in_its_domain() -> TestResult {
+        let dropped = Arc::new(AtomicU64::new(u64::MAX));
+        let _caller =
+            narf_scheduler::domain_scope::BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+        let (state, bytes) = {
+            let _instance = enter_instance(DomainId::DRIVER_3);
+            (
+                InstanceOwned::new(
+                    DomainId::DRIVER_3,
+                    alloc::vec![DropRecorder(dropped.clone())],
+                ),
+                shared_vec(DomainId::DRIVER_3, alloc::vec![1u8, 2, 3]),
+            )
+        };
+        if state.len() != 1 {
+            return TestResult::Fail("the state is not what the file put in");
+        }
+        drop(state);
+        if dropped.load(Ordering::Acquire) != u64::from(DomainId::DRIVER_3.raw()) {
+            return TestResult::Fail("a file's field was dropped outside its domain");
+        }
+        match bytes {
+            Ok(bytes) if bytes == [1, 2, 3] && narf_memory::is_shared(bytes.as_slice()) => {
+                TestResult::Pass
+            }
+            _ => TestResult::Fail("a returned buffer is not the caller's to read"),
+        }
+    }
+    kernel_test_in!(
+        "filesystem/ioctl-domain",
+        smoke_file_state_drops_in_its_domain
+    );
 
     /// What an ioctl of a block device leaves behind is used by every task;
     /// the ones of other drivers keep their own memory.

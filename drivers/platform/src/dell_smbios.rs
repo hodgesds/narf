@@ -32,7 +32,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::dell_laptop::DellSmbiosCmd;
 
@@ -229,7 +229,7 @@ impl DellSmbios {
 }
 
 /// The bound layer (set once by [`init`]).
-static SMBIOS: IrqSafeSpinLock<Option<Arc<DellSmbios>>> = IrqSafeSpinLock::new(None);
+static SMBIOS: SharedRegistryLock<Option<Arc<DellSmbios>>> = SharedRegistryLock::new(None);
 
 /// The bound dell-smbios layer, if [`init`] bound one.
 pub fn get() -> Option<Arc<DellSmbios>> {

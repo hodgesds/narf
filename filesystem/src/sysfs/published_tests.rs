@@ -461,3 +461,47 @@ kernel_test_in!(
     "filesystem/sysfs/published",
     smoke_removal_under_a_lock_does_not_wait
 );
+
+/// A driver may ask for the PCI devices to be published, and for the names of
+/// all PCI drivers. The table of their matches is over the 32 KiB that a
+/// domain can be given while a lock is held, so it is not copied under one.
+fn smoke_a_driver_lists_and_publishes_the_pci_bus() -> TestResult {
+    static TABLE: IrqSafeSpinLock<TcbVec<[u64; 4]>> = IrqSafeSpinLock::new(TcbVec::new());
+    const ENTRIES: u64 = 1500;
+    for n in 0..ENTRIES {
+        narf_lib::sync::tcb_vec_reserve_outside_lock(&TABLE, 1);
+        TABLE.lock().push([n; 4]);
+    }
+    let names = narf_bus::pci_driver_core::driver_names();
+    let devices = narf_bus::snapshot().len();
+    let (table, seen_names, seen_devices) = {
+        let _driver = BuiltinDomainScope::enter(PUBLISHER);
+        populate_pci_devices();
+        if here() != PUBLISHER.raw() {
+            return TestResult::Fail("publishing the PCI devices left the driver's domain");
+        }
+        let table = narf_lib::sync::tcb_vec_snapshot_pre_reserved(&TABLE);
+        let in_order = table
+            .iter()
+            .zip(0..ENTRIES)
+            .all(|(entry, n)| *entry == [n; 4]);
+        (
+            in_order && table.len() as u64 == ENTRIES,
+            narf_bus::pci_driver_core::driver_names() == names,
+            narf_bus::snapshot().len(),
+        )
+    };
+    let filled = core::mem::take(&mut *TABLE.lock());
+    drop(filled);
+    if !table {
+        return TestResult::Fail("the copy of a long table is not the table");
+    }
+    if !seen_names || seen_devices != devices {
+        return TestResult::Fail("a driver sees another PCI bus than the kernel");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/sysfs/published",
+    smoke_a_driver_lists_and_publishes_the_pci_bus
+);

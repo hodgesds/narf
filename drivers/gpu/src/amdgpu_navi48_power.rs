@@ -120,7 +120,7 @@ pub(crate) fn thermal_alert(limit: u16) {
     let Some(lease) = ALERTS.claim(generation) else {
         return;
     };
-    narf_scheduler::spawn(async move {
+    crate::domain::spawn(async move {
         let _lease = alert_delay(
             lease,
             narf_time::SleepUntil::new(narf_time::Deadline::after_ms(SWCTF_DELAY_MS).as_instant()),

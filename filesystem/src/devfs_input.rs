@@ -347,20 +347,15 @@ impl InputEventFile {
     }
 
     /// End this client, if it has effects its driver has to be told to
-    /// erase, and return the telling.
+    /// erase, and return the telling. The client's grab and its use of the
+    /// device end after its effects, as in `evdev_release`.
     fn take_effects(&mut self) -> Option<impl Future<Output = ()> + Send + 'static> {
-        let node = {
-            let reader = self.reader.as_ref().filter(|reader| reader.is_valid())?;
-            let left = reader
-                .node()
-                .ff()
-                .is_some_and(|ff| ff.disown(reader.client_id()));
-            left.then(|| Arc::clone(reader.node()))?
-        };
-        // The client is gone, whatever its effects still wait for.
-        self.reader = None;
+        let reader = self.reader.take_if(|reader| {
+            let ff = reader.node().ff().filter(|_| reader.is_valid());
+            ff.is_some_and(|ff| ff.disown(reader.client_id()))
+        })?;
         Some(async move {
-            if let Some(ff) = node.ff() {
+            if let Some(ff) = reader.node().ff() {
                 ff.flush_closed().await;
             }
         })
@@ -648,12 +643,12 @@ impl FileOps for InputEventFile {
 
 impl Drop for InputEventFile {
     /// `evdev_release`: a client's force-feedback effects go with the last
-    /// descriptor of its open file. Linux lets that close wait for the
-    /// driver; here a task sees to it.
+    /// descriptor of its open file, and a system call that closes it waits for
+    /// the driver (`input_ff_flush`).
     fn drop(&mut self) {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_3);
         if let Some(erased) = self.take_effects() {
-            narf_scheduler::spawn(erased);
+            narf_scheduler::domain_scope::finish_release(erased, narf_lib::id::DomainId::DRIVER_3);
         }
     }
 }

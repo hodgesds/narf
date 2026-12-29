@@ -49,7 +49,7 @@ use narf_hid::quirks::{self, Id};
 use narf_input::evdev::bus;
 use narf_input::hid_device::{HidDevice, HidDriver, HidInfo, HidIoError, ReportType};
 use narf_lib::mutex::Mutex;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 mod nodes;
 mod publish;
@@ -135,7 +135,11 @@ pub(crate) fn probe(hid: &Arc<HidDevice>) -> Option<Arc<dyn HidDriver>> {
     // Built-in domain scoping (#4011 S4): pad service tasks declare
     // DRIVER_3 ("input"); they talk to their own device over its
     // transport and the input core's FRAME-heap state.
-    narf_scheduler::spawn_in_domain(pad.clone().start(), narf_lib::id::DomainId::DRIVER_3);
+    // What it registers is read from every domain.
+    narf_scheduler::spawn_in_domain(
+        narf_lib::shared_alloc::SharedAllocFuture::new(pad.clone().start()),
+        narf_lib::id::DomainId::DRIVER_3,
+    );
     Some(Arc::new(Binding(pad)))
 }
 
@@ -181,7 +185,7 @@ impl fmt::Display for Fault {
 // ── Addresses and players ─────────────────────────────────────────────
 
 /// `ps_devices_list`: the controllers there are, by address.
-static ADDRESSES: IrqSafeSpinLock<Vec<[u8; 6]>> = IrqSafeSpinLock::new(Vec::new());
+static ADDRESSES: SharedRegistryLock<Vec<[u8; 6]>> = SharedRegistryLock::new(Vec::new());
 
 /// A controller's place in that list.
 struct Claim([u8; 6]);
@@ -225,7 +229,7 @@ fn parse_address(uniq: &str) -> Option<[u8; 6]> {
 }
 
 /// `ps_player_id_allocator`: which player ids are taken.
-static PLAYERS: IrqSafeSpinLock<Vec<bool>> = IrqSafeSpinLock::new(Vec::new());
+static PLAYERS: SharedRegistryLock<Vec<bool>> = SharedRegistryLock::new(Vec::new());
 
 /// The lowest player id that was free.
 struct Player(usize);

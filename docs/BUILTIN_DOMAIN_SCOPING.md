@@ -98,7 +98,7 @@ Before declaring a domain, its dispatch path must be shown to not:
 | Wireless watchdog work (`drivers/wireless/core`) | DRIVER_0 "net" (9) | **scoped** — step is the owning driver's dynamic-mechanism/radio state under its device mutex, FRAME-heap state + DRIVER_0-tagged coherent DMA; module wifi callbacks nest via call gate; no foreign tagged heap, private slot or BPF window; async per-poll scope |
 | CAN protocol timer work (`net::can`, `CAN_TIMER_WORK`) | DRIVER_0 "net" (9) | **scoped** — 1 ms delayed work ticking BCM/ISO-TP/J1939 socket timers over FRAME-heap socket state, allocating shared memory; no foreign tagged heap, private slot or BPF window declared on the path. Recorded here after the fact: it landed scoped without a census row, so its audit is this row, not a pre-landing one |
 | Block / storage driver tasks + IRQ work | DRIVER_1 "block" (10) | **scoped in part** — kblockd run/rerun/poll works declare DRIVER_1 (audit in `block/src/dispatch.rs`), the NVMe IRQ handler declares DRIVER_1 at install, and block ioctls declare per instance (row below); probe/submit paths still run in caller context |
-| Graphics / GPU work | DRIVER_2 "graphics" (11) | **scoped** for the DRM/GPU client pumps: intel KMS restore-on-master-release, VirtGpuResource host-unref (backing BO travels with the task, dropped only on host ack, leaked on failure) and the Phoenix client service are declared DRIVER_2; card/heap registration is the FRAME bind phase before the service spawns; BOs are created in syscall context on the shared heap and completions/fences cross by value/atomic. GPU module host callbacks nest via call gate; GPU IRQ bottom halves, fence routers, idle/TDR, power/DC, HPD and DP-AUX tasks also declare DRIVER_2; GPU client/presenter tasks and shutdown-reaching thermal tasks remain unscoped |
+| Graphics / GPU work | DRIVER_2 "graphics" (11) | **scoped** for the DRM/GPU client pumps: intel KMS restore-on-master-release, VirtGpuResource host-unref (backing BO travels with the task, dropped only on host ack, leaked on failure) and the Phoenix client service are declared DRIVER_2; card/heap registration is the FRAME bind phase before the service spawns; BOs are created in syscall context on the shared heap and completions/fences cross by value/atomic. GPU module host callbacks nest via call gate; GPU IRQ bottom halves, fence routers, idle/TDR, power/DC, HPD and DP-AUX tasks also declare DRIVER_2, and so do the command-submission queues, the client and presenter tasks, clear and transfer drains, cursor and KMS commit workers, ring watchdogs, deferred frees and the display monitor (`drivers/gpu/src/domain.rs`). System and runtime PM callbacks name the domain and run there. The display bring-up task of the APUs stays FRAME: all of its state is behind a `SharedMutex`. Shutdown-reaching thermal tasks remain unscoped |
 | Crypto accelerators (CCP etc.) | DRIVER_4 "crypto" (13) / KEYS (6) | **scoped in part** — hwrng feeder declares DRIVER_4; CSPRNG reseed and keyring GC work run in KEYS; CCP dispatch itself unscoped — audit owed; DMA coherent labels already name the owning domain (CCP `DRIVER_4`, audio/bluetooth `DRIVER_3`; #5556 and the #5590 follow-up), and the CCP module declares `target_domain: "crypto"` |
 | Audio / bluetooth / input pumps | DRIVER_3 "input" (12) | **scoped** — Bluetooth pump declared DRIVER_3 with socket fan-out through shared queues, mgmt/socket callers nesting DRIVER_3 in `with_core`, BNEP net delivery nesting DRIVER_0 around shared frames; Goodix GT9xx registration in a FRAME bind task pre-spawn, poll pump declared DRIVER_3; I2C-HID bind phase FRAME (bring-up + HID/evdev/sensor registration), report loop nested DRIVER_3, teardown FRAME; USB supervisors are FRAME bind-all tasks whose runtime phases nest DRIVER_3 (input/serial pumps, resume, LED sync, Bluetooth wake), DRIVER_0 (NIC wake) and FRAME (enumeration/bind polls). DMA labels name DRIVER_3 throughout the family: btintel-pcie coherent rings, HDA CORB/RIRB, ACP, native PCM/IRQ, ens137x and the ALSA PCM staging pages; the bluetooth (`btintel_pcie`, `btusb`) and audio (ACP, HDA, snd-dummy) modules declare `target_domain: "input"`, so kabi DMA allocations inherit DRIVER_3 from the caller domain instead of the former `net`/`scratch` labels; btusb allocates no DMA of its own and rides the USB host controller's; audio/input service tasks, HID/ISH/SFH/PlayStation pumps, the i8042 IRQ thread and the Berlin/SMBus stackful pumps also declare DRIVER_3 |
 | ACPI / platform / power / AML | ACPI (7) | **scoped** — key 7 (formerly reserved OBSERVE; observability merges into TRACER) assigned to ACPI/platform. AML evaluation nests ACPI whoever called it; namespace/result/registry allocation is on the shared seam; region handlers nest their family (EC/IPMI/PCC ACPI, GPIO/SMBus/GenericSerialBus DRIVER_3); Notify handlers nest their registered domain (platform/power ACPI, input/hotkey DRIVER_3, module shim FRAME re-nesting the module domain); thermal monitor, SCI drain, EC resync, GPIO _AEI drain, AMD PMF, power monitor, SBS AC poll, PWM fan worker and MCE poll are declared ACPI; cooling callbacks nest their device domain (hwmon DRIVER_3, iwlwifi DRIVER_0, ACPI fans/devfreq ACPI) and critical shutdown nests a FRAME crossing |
@@ -141,9 +141,10 @@ above enters its instance domain at the implementation entry of
 its other entry points — read/write (prologue scope + per-poll
 `scope_future`), poll/readiness arm/disarm, mmap
 validate/backing/frames/lifetime/fault, flush/fsync, stat and the
-remaining `FileOps` surface, and release (`Drop` bodies; field
-frees route cross-domain through the slab's deferred ring, never
-touching the owner page). The sg `UserIo` read/write path enters
+remaining `FileOps` surface, and release (`Drop` bodies, and the
+fields, which `InstanceOwned` drops in the instance domain: a field
+that is read or run by its own drop must not be freed under the
+closer's rights). The sg `UserIo` read/write path enters
 DRIVER_1 with the context crossed back to the caller
 (`scope_user_io`), as an ioctl's copies do. GPU fence check
 entries (`is_signalled`/`status`/`context`/`seqno`/
@@ -256,9 +257,8 @@ bound from the FRAME supervisor and hand data to declared pumps by value.
   keyring GC / vmgenid work, GPU IRQ bottom halves / fence
   routers / idle+TDR/power tasks, ACPI/AML and thermal on key 7,
   host/bus controllers on HOST (4), and virtio per-type labels
-  (rows above). Still unscoped: GPU client/presenter tasks,
-  shutdown-reaching thermal tasks, block probe/submit paths in
-  caller context, and CCP dispatch.
+  (rows above). Still unscoped: shutdown-reaching thermal tasks,
+  block probe/submit paths in caller context, and CCP dispatch.
 - A driver's own service tasks may stay undeclared, and in the net
   and wireless drivers they do (census above). A task that takes over
   memory from declared code must declare the same domain, or that

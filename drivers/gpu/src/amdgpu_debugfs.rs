@@ -283,6 +283,8 @@ fn show_firmware_info(card: u32, out: &mut String) -> Result<(), FsError> {
 }
 
 fn refresh() {
+    // The files' callbacks run in the domain that adds them.
+    let _scope = crate::domain::enter();
     let Some(card) = info_card() else {
         return;
     };
