@@ -38,6 +38,7 @@ pub(crate) mod udp;
 pub use mcast4::IpMcMembership;
 pub(super) use mcast4::{host_joined_v4, ip_mc_sf_allow};
 pub use mcast6::Ip6McMembership;
+#[cfg(target_arch = "x86_64")]
 pub(crate) use mcast6::FILTER_HEADER;
 pub(super) use mcast6::{host_joined_v6, inet6_mc_check};
 

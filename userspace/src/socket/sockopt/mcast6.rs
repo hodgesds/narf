@@ -431,7 +431,7 @@ impl SocketFile {
     pub(crate) fn is_group_filter(&self, level: u32, name: u32) -> bool {
         let applies = match level {
             IPPROTO_IP => self.ip_level_applies(),
-            IPPROTO_IPV6 => self.family() == AF_INET6,
+            IPPROTO_IPV6 => self.domain == AF_INET6,
             _ => false,
         };
         applies && name == MCAST_MSFILTER

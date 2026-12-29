@@ -1067,7 +1067,7 @@ impl SocketFile {
                 connected,
                 ipc,
             };
-            return self.inet_dgram_send_mcast(buf, send, ip_options, gso_size, edt_ns);
+            return self.inet_dgram_send_mcast(buf, send, ip_options, gso_size, edt_ns, leaves);
         }
         let mut sent = self.udp_flow(&self.options.lock(), source, local_port, dest.1);
         // `get_rttos(&ipc, inet)`.
@@ -1494,6 +1494,8 @@ impl SocketFile {
     /// when `ipc.oif` is 0, and `mc_addr` only when no source was given.
     /// avahi names every mDNS packet's interface this way and never sets
     /// IP_MULTICAST_IF.
+    ///
+    /// `leaves` is as for [`Self::udp_send4`].
     fn inet_dgram_send_mcast(
         self: &Arc<Self>,
         buf: &[u8],
@@ -1501,6 +1503,7 @@ impl SocketFile {
         ip_options: Option<HeaderOptions>,
         gso_size: u16,
         edt_ns: u64,
+        leaves: &mut bool,
     ) -> SocketOpResult {
         let ns = self.net_ns_id();
         let Inet4Send {

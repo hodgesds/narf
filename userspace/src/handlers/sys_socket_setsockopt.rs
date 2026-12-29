@@ -76,7 +76,7 @@ pub(crate) fn sys_socket_setsockopt(ctx: &mut dyn TrapContext) {
     }
     // `ipv6_flowlabel_get` tells the program which label it was given; a fault then is
     // no error.
-    if sock.family() == crate::socket::AF_INET6
+    if sock.domain == crate::socket::AF_INET6
         && level == crate::socket::IPPROTO_IPV6
         && name == crate::socket::IPV6_FLOWLABEL_MGR
     {

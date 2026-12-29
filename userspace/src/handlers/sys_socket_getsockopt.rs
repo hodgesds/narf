@@ -154,7 +154,7 @@ pub(crate) fn sys_socket_getsockopt(ctx: &mut dyn TrapContext) {
     }
     // `IPV6_FLOWLABEL_MGR` reads the request that it answers.
     const FLOW_LABEL_REQUEST: usize = narf_net::ipv6::flowlabel::Request::LEN;
-    if sock.family() == crate::socket::AF_INET6
+    if sock.domain == crate::socket::AF_INET6
         && level == crate::socket::IPPROTO_IPV6
         && name == crate::socket::IPV6_FLOWLABEL_MGR
         && stage_len >= FLOW_LABEL_REQUEST
