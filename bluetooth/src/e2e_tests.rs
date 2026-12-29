@@ -576,8 +576,12 @@ fn smoke_e2e_smp_phase2_ltk_derivation() -> TestResult {
     if r.ltk == [0u8; 16] {
         return TestResult::Fail("LTK should be derived (non-zero) by f5");
     }
-    if r.state != ResponderState::WaitDhKeyCheck {
-        return TestResult::Fail("state did not advance to WaitDhKeyCheck");
+    // Just Works goes on when the user says so.
+    if r.state != ResponderState::WaitUserConfirm
+        || r.confirm_numeric_comparison(true).is_err()
+        || r.state != ResponderState::WaitDhKeyCheck
+    {
+        return TestResult::Fail("the user's yes did not advance to WaitDhKeyCheck");
     }
 
     // 5) Peer DHKey Check (Ea per §2.2.8 table 2.2, IOcapA =

@@ -1033,6 +1033,12 @@ feeding that interface flushes the current CPU's GRO table at poll completion.
 Enabling one interface never changes receive semantics for another interface;
 `NetIfaceSnapshot::software_gro` records the selected state.
 
+A driver may hand its frames over, and flush GRO, from its own protection
+domain. The stack allocates shared memory for as long as it has the frame
+(`tcp_stack::rx_handler*`, `gro_flush`), because what it keeps belongs to a socket
+that any task may read. `net_tx_action`, the CAN timer and a transmit watchdog's
+reset do the same.
+
 `gro::napi_gro_receive(dev, name, net_ns_id, frame, meta, queue)` is where
 every received frame whose XDP verdict was PASS enters the stack
 (`napi_gro_receive` → `dev_gro_receive`), before RPS and the receive core:
