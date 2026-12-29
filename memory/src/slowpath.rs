@@ -528,11 +528,12 @@ mod tests {
     }
     kernel_test_in!("memory/slowpath", smoke_slowpath_lets_the_dying_end);
 
-    /// Whoever may sleep waits for a page above the `min` mark. Under a spinlock, in an
+    /// Whoever may sleep waits for a page above the `min` mark, also for one that a program
+    /// asks for. Under a spinlock, in an
     /// atomic scope, in one for work on top of others and inside reclaim the reserve is
     /// there at once.
     fn smoke_slowpath_is_for_those_who_may_sleep() -> TestResult {
-        use crate::frame::{alloc_frame, free_frame, zone_total};
+        use crate::frame::{alloc_frame, alloc_frame_above_min, free_frame, zone_total};
 
         const ZONES: [Zone; 2] = [Zone::Dma32, Zone::Normal];
         static MARKS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
@@ -552,20 +553,20 @@ mod tests {
             },
             ..COUNTS
         };
-        let rounds = || {
+        let rounds = |allocate: fn() -> Answer| {
             RECLAIMS.store(0, Ordering::Relaxed);
             for (zone, mark) in ZONES.into_iter().zip(&MARKS) {
                 // More than there is.
                 let before = swap_min(zone, zone_total(zone) as u64 * 4);
                 mark.store(before as usize, Ordering::Relaxed);
             }
-            let page = alloc_frame().map(free_frame);
+            let page = allocate().map(free_frame);
             lower();
             page.ok().map(|()| RECLAIMS.load(Ordering::Relaxed))
         };
         CPU.store(narf_lib::percpu::current_cpu(), Ordering::Relaxed);
         let before = install_waiter(Some(&HELPS));
-        let waits = rounds();
+        let waits = [rounds(alloc_frame), rounds(alloc_frame_above_min)];
         let mut at_once = [None; 4];
         {
             static LOCK: narf_lib::sync::IrqSafeSpinLock<()> =
@@ -580,12 +581,12 @@ mod tests {
         ];
         for (seen, scope) in at_once[1..].iter_mut().zip(scopes) {
             let inside = scope();
-            *seen = Some(rounds() == Some(0));
+            *seen = Some(rounds(alloc_frame) == Some(0));
             drop(inside);
         }
         install_waiter(before);
         CPU.store(usize::MAX, Ordering::Relaxed);
-        if waits != Some(1) {
+        if waits != [Some(1); 2] {
             return TestResult::Fail("a page of the kernel was not reclaimed for before it came");
         }
         if at_once != [Some(true); 4] {

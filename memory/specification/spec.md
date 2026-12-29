@@ -879,7 +879,9 @@ pub fn memcg::count_file_use(phys: PhysAddr, file_use: FileUse, pages: i64);
 /// caches alone.
 pub struct direct_reclaim::Caller { pub may_swap: bool, pub kernel_thread: bool }
 pub fn direct_reclaim::direct_reclaim(ticket: ReclaimTicket, caller: Caller) -> usize;
-/// Memory of the kernel whose amount a program decides (`AllocContext::KernelAboveMin`),
+/// Memory of the kernel whose amount a program decides (`AllocContext::KernelAboveMin`)
+/// never comes out of the reserve. A single page is waited for in a task that may sleep
+/// (`slowpath`). Otherwise it,
 /// once refused, takes 32 clean pages of files that nobody has mapped back in place and
 /// asks again, where the caller may sleep and has stack enough left, by this hook, and
 /// holds no spinlock. So does an allocation of the kernel heap before it fails, up to four

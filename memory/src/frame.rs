@@ -3181,12 +3181,30 @@ pub fn alloc_shmem_frame(
 }
 
 /// [`alloc_frame`] for memory whose amount a program decides; see
-/// [`AllocContext::KernelAboveMin`].
+/// [`AllocContext::KernelAboveMin`]. A task that may sleep waits for it like for any page
+/// of the kernel, unless it is in a scope of a filesystem or of I/O: nobody waits for
+/// memory that can be refused.
 #[cfg_attr(feature = "frame-alloc-audit", track_caller)]
 pub fn alloc_frame_above_min() -> Result<PhysFrame, FrameAllocError> {
     #[cfg(feature = "frame-alloc-audit")]
     crate::buddy::audit_note_alloc_caller(core::panic::Location::caller());
-    alloc_frame_on_inner_ctx(current_cpu_node(), AllocContext::KernelAboveMin)
+    crate::slowpath::might_reclaim();
+    let node = current_cpu_node();
+    let first = alloc_frame_on_inner_ctx(node, AllocContext::KernelAboveMin);
+    if first.is_ok() || !crate::context::alloc_flags().may_enter_fs() {
+        return first;
+    }
+    let Some(waiter) = crate::slowpath::waiter() else {
+        return first;
+    };
+    let wanted = crate::slowpath::Wanted {
+        node: reclaim_node(node),
+        order: 0,
+        low: false,
+    };
+    crate::slowpath::alloc(waiter, wanted, &mut |_| {
+        alloc_frame_on_inner_ctx(node, AllocContext::KernelAboveMin)
+    })
 }
 
 /// `1 << order` contiguous pages like [`alloc_frame_above_min`]. A refused block
