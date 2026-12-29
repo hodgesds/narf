@@ -273,7 +273,8 @@ impl SocketFile {
             ee[12..16].copy_from_slice(&record.tstamp_key.to_ne_bytes());
             ee
         });
-        let mac_off = if self.kind == SOCK_DGRAM {
+        let has_header = record.hatype != narf_net::raw_sock::ARPHRD_NONE;
+        let mac_off = if self.kind == SOCK_DGRAM && has_header {
             u32::from(record.net_off) + 14
         } else {
             0

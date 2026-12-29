@@ -413,7 +413,8 @@ fn mtu_changed(dev: &NetIfaceSnapshot, old: Option<u32>) {
 #[inline(never)]
 fn make_addresses(dev: &NetIfaceSnapshot) {
     let (net_ns_id, name) = (dev.net_ns_id, dev.name.as_str());
-    if dev.name == "lo" || dev.hatype() != crate::raw_sock::ARPHRD_ETHER {
+    let is_ether = dev.hatype() == crate::raw_sock::ARPHRD_ETHER;
+    if dev.name == "lo" || !(is_ether || dev.is_headerless()) {
         return;
     }
     let mode = sysctl::device_in(net_ns_id, name, Key::AddrGenMode);

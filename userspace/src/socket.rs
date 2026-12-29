@@ -5775,16 +5775,10 @@ impl FileOps for SocketFile {
                     ifreq[16..20].copy_from_slice(&iface.tx_queue_len.to_ne_bytes());
                 }
                 SIOCGIFHWADDR => {
-                    const ARPHRD_ETHER: u16 = 1;
-                    const ARPHRD_LOOPBACK: u16 = 772;
                     ifreq[16..40].fill(0);
-                    let hardware = if name == "lo" {
-                        ARPHRD_LOOPBACK
-                    } else {
-                        ARPHRD_ETHER
-                    };
-                    ifreq[16..18].copy_from_slice(&hardware.to_ne_bytes());
-                    ifreq[18..24].copy_from_slice(&iface.mac);
+                    ifreq[16..18].copy_from_slice(&iface.hatype().to_ne_bytes());
+                    let address = iface.address();
+                    ifreq[18..18 + address.len()].copy_from_slice(address);
                 }
                 SIOCGIFINDEX => {
                     // The device of the socket's own namespace

@@ -48,6 +48,9 @@ pub(crate) struct DevFlags {
     asked: u32,
     /// `dev->rtnl_link_initializing`: nobody is told of the device yet.
     quiet: bool,
+    /// `dev->type` is `ARPHRD_NONE`: its packets have no header of the link, and it has
+    /// no address. The Ethernet header and the address that the stack sees are its own.
+    headerless: bool,
 }
 
 /// Whether the holder of the RTNL is making a device that it will tell of itself.
@@ -101,6 +104,7 @@ impl DevFlags {
             own,
             asked: 0,
             quiet: SETUP.load(Ordering::Acquire) && rtnl_is_held(),
+            headerless: false,
         }
     }
 }
@@ -121,6 +125,22 @@ fn changeable(own: u32, up: bool, promisc: bool, allmulti: bool) -> u32 {
 }
 
 impl NetIfaceSnapshot {
+    /// Whether [`Self::hatype`] is `ARPHRD_NONE`.
+    #[must_use]
+    pub fn is_headerless(&self) -> bool {
+        self.dev_flags.headerless
+    }
+
+    /// `dev->dev_addr`, of `dev->addr_len` bytes.
+    #[must_use]
+    pub fn address(&self) -> &[u8] {
+        if self.is_headerless() {
+            &[]
+        } else {
+            &self.mac
+        }
+    }
+
     /// `dev->flags`, which sysfs shows, but for `IFF_MASTER` and `IFF_SLAVE`.
     #[must_use]
     pub fn flags(&self) -> u32 {
@@ -182,6 +202,12 @@ pub(crate) fn setup_as(name: &str, flags: u32) {
         entry.dev_flags.fixed = flags & FIXED;
         set_own(entry, flags);
     });
+}
+
+/// [`setup_as`] for a device of the type `ARPHRD_NONE`.
+pub(crate) fn setup_headerless(name: &str, flags: u32) {
+    setup_as(name, flags);
+    let _ = with_features(name, |entry| entry.dev_flags.headerless = true);
 }
 
 /// The setup of a device that has the flags of the device `below`, but for those

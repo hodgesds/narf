@@ -40,10 +40,11 @@
 //! ## NARF specifics
 //!
 //! * NARF's stack is Ethernet-framed throughout, so the device presents
-//!   itself as an Ethernet device whose neighbours never need resolution
-//!   (Linux's `IFF_NOARP`: [`noarp_ha`] answers the ARP / ND lookups) and
-//!   strips / adds the link header at the device boundary. The device type
-//!   reported to userspace is therefore Ethernet, not `ARPHRD_NONE`.
+//!   itself to the stack as an Ethernet device whose neighbours never need
+//!   resolution (Linux's `IFF_NOARP`: [`noarp_ha`] answers the ARP / ND
+//!   lookups) and strips / adds the link header at the device boundary.
+//!   Programs see a device of the type `ARPHRD_NONE`, and packet sockets no
+//!   link header (`crate::iface::flags::setup_headerless`).
 //! * The outer UDP socket is an encapsulation hook in front of the UDP
 //!   demultiplexers ([`encap_rcv_v4`] / [`encap_rcv_v6`], Linux's
 //!   `encap_rcv`); the IPv4 port is also reserved in the in-kernel socket
@@ -492,7 +493,7 @@ fn create(
     DEVICE_COUNT.fetch_add(1, Ordering::AcqRel);
     crate::iface::set_ndo_open_stop(&name, wg_open_stop);
     // `wg_setup`.
-    crate::iface::flags::setup_as(&name, IFF_POINTOPOINT | IFF_NOARP);
+    crate::iface::flags::setup_headerless(&name, IFF_POINTOPOINT | IFF_NOARP);
     // A software tunnel has carrier whenever it is up.
     crate::iface::set_link_metadata(&name, true, None, None);
     Ok(name)

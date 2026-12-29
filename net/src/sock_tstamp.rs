@@ -759,6 +759,15 @@ impl TxReq {
         network_offset: Option<usize>,
     ) -> (Arc<TxTstamp>, Option<u64>) {
         let hw = self.wants_hw() && dev.takes_tx_timing();
+        // The report has the packet as the device's packets are.
+        let header = crate::pkt::ETH_HDR_LEN;
+        let (frame, network_offset) = match frame.get(header..) {
+            Some(packet) if dev.is_headerless() => (
+                packet,
+                network_offset.map(|offset| offset.saturating_sub(header)),
+            ),
+            _ => (frame, network_offset),
+        };
         self.frame_tstamp_on(
             frame,
             DevRef {

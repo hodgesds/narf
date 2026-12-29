@@ -73,6 +73,8 @@ pub const PACKET_MR_PROMISC: u16 = 1;
 pub const PACKET_MR_ALLMULTI: u16 = 2;
 pub const PACKET_MR_UNICAST: u16 = 3;
 
+/// `ARPHRD_NONE`: the device has neither a link-layer header nor an address.
+pub const ARPHRD_NONE: u16 = 0xfffe;
 /// `ARPHRD_ETHER` / `ARPHRD_LOOPBACK`.
 pub const ARPHRD_ETHER: u16 = 1;
 pub const ARPHRD_LOOPBACK: u16 = 772;
@@ -161,6 +163,8 @@ pub struct NetDev {
     pub name: String,
     /// `dev->name`: the one that programs see.
     pub ifname: Arc<str>,
+    /// The address in the Ethernet headers that the stack has for the device;
+    /// `dev->dev_addr` has [`Self::addr_len`] bytes of it.
     pub dev_addr: [u8; 6],
     /// `dev->type`.
     pub hatype: u16,
@@ -188,10 +192,48 @@ impl NetDev {
         }
     }
 
-    /// `dev->addr_len`: `ETH_ALEN` for both Ethernet and loopback.
+    /// `dev->addr_len`: `ETH_ALEN` for both Ethernet and loopback, and 0 for
+    /// `ARPHRD_NONE`.
     #[must_use]
     pub fn addr_len(&self) -> usize {
-        6
+        if self.is_headerless() {
+            0
+        } else {
+            6
+        }
+    }
+
+    /// `!dev_has_header(dev)`: the frames that the stack has for it begin with an
+    /// Ethernet header that is not of the packet.
+    fn is_headerless(&self) -> bool {
+        self.hatype == ARPHRD_NONE
+    }
+
+    /// `dev->hard_header_len`.
+    fn hard_header_len(&self) -> usize {
+        if self.is_headerless() {
+            0
+        } else {
+            ETH_HDR_LEN
+        }
+    }
+
+    /// What a socket sends on a device without a link-layer header, as the frame that
+    /// the stack has for it. A protocol of 0 or `ETH_P_ALL` is that of the packet if
+    /// `parse` (`packet_parse_headers`, `ip_tunnel_parse_protocol`).
+    fn frame_of_packet(&self, packet: &[u8], proto: u16, parse: bool) -> (Vec<u8>, u16) {
+        let proto = match packet.first().map(|byte| byte >> 4) {
+            _ if !parse || !matches!(proto, 0 | ETH_P_ALL) => proto,
+            Some(4) if packet.len() >= 20 => crate::pkt::ETHERTYPE_IPV4,
+            Some(6) if packet.len() >= 40 => crate::pkt::ETHERTYPE_IPV6,
+            _ => 0,
+        };
+        let mut frame = Vec::with_capacity(ETH_HDR_LEN + packet.len());
+        frame.extend_from_slice(&self.dev_addr);
+        frame.extend_from_slice(&self.dev_addr);
+        frame.extend_from_slice(&proto.to_be_bytes());
+        frame.extend_from_slice(packet);
+        (frame, proto)
     }
 
     /// `skb->pkt_type` for a frame received on this device (`eth_type_trans`),
@@ -590,7 +632,11 @@ impl PacketSock {
                 num.to_be(),
                 dev.hatype,
                 dev.addr_len() as u8,
-                dev.dev_addr,
+                if dev.is_headerless() {
+                    [0; 6]
+                } else {
+                    dev.dev_addr
+                },
                 Some(String::from(&*dev.ifname)),
             ),
             None => (ifindex, num.to_be(), 0, 0, [0; 6], None),
@@ -782,7 +828,18 @@ impl PacketSock {
         let spkt = self.sock_type == SOCK_PACKET;
         // `dev_has_header(dev)` holds for Ethernet and loopback: a SOCK_DGRAM
         // receiver starts at the network header, everyone else at the MAC
-        // header.
+        // header. A device without a header has both in the same place.
+        let without_header;
+        let skb = if dev.is_headerless() {
+            without_header = Skb {
+                frame: &skb.frame[skb.net_off..],
+                net_off: 0,
+                ..*skb
+            };
+            &without_header
+        } else {
+            skb
+        };
         let data_off = if self.sock_type == SOCK_DGRAM {
             skb.net_off
         } else {
@@ -844,7 +901,8 @@ impl PacketSock {
         let data = skb.frame[data_off..data_off + snaplen].to_vec();
         let mut addr = [0u8; 8];
         // `dev_parse_header` → `eth_header_parse`: the source MAC.
-        if dev.hatype != ARPHRD_IEEE80211_RADIOTAP {
+        let has_source = !dev.is_headerless() && dev.hatype != ARPHRD_IEEE80211_RADIOTAP;
+        if has_source {
             addr[..6].copy_from_slice(&skb.frame[6..12]);
         }
         let mut dev_name = [0u8; 14];
@@ -888,11 +946,7 @@ impl PacketSock {
             ifindex,
             hatype: dev.hatype,
             pkttype: skb.pkt_type,
-            halen: if dev.hatype == ARPHRD_IEEE80211_RADIOTAP {
-                0
-            } else {
-                6
-            },
+            halen: if has_source { 6 } else { 0 },
             addr,
             protocol,
             net_off: (skb.net_off - data_off) as u16,
@@ -975,11 +1029,11 @@ impl PacketSock {
         self.sendmsg_sockc(data, name, sockc, launch_time_ns, priority)
     }
 
-    /// The link-layer header that a frame to send brings itself, on top of the
-    /// device's MTU.
-    fn snd_reserve(&self) -> usize {
+    /// The link-layer header that a frame to send on `dev` brings itself, on top of
+    /// the device's MTU.
+    fn snd_reserve(&self, dev: &NetDev) -> usize {
         if self.sock_type == SOCK_RAW {
-            ETH_HDR_LEN
+            dev.hard_header_len()
         } else {
             0
         }
@@ -1039,12 +1093,18 @@ impl PacketSock {
         if !dev.up {
             return Err(errno::ENETDOWN);
         }
-        if len > dev.mtu as usize + self.snd_reserve() + VLAN_HLEN {
+        if len > dev.mtu as usize + self.snd_reserve(&dev) + VLAN_HLEN {
             return Err(errno::EMSGSIZE);
         }
         // `dev_hard_header` → `eth_header`, which only loopback lets go
-        // without a destination.
-        if self.sock_type == SOCK_DGRAM && daddr.is_none() && dev.hatype != ARPHRD_LOOPBACK {
+        // without a destination. A device without a header has nothing to make,
+        // but takes no empty packet.
+        let refused = if dev.is_headerless() {
+            len == 0
+        } else {
+            self.sock_type == SOCK_DGRAM && daddr.is_none() && dev.hatype != ARPHRD_LOOPBACK
+        };
+        if refused {
             return Err(errno::EINVAL);
         }
         Ok((dev, proto, daddr))
@@ -1077,10 +1137,14 @@ impl PacketSock {
             return self.sendmsg_spkt(data, name);
         }
         let len = data.len();
-        let (dev, proto, daddr) = self.snd_target(len, name)?;
-        let reserve = self.snd_reserve();
+        let (dev, mut proto, daddr) = self.snd_target(len, name)?;
+        let reserve = self.snd_reserve(&dev);
         let mtu = dev.mtu as usize;
-        let frame = if self.sock_type == SOCK_DGRAM {
+        let frame = if dev.is_headerless() {
+            let (frame, parsed) = dev.frame_of_packet(data, proto, self.sock_type == SOCK_RAW);
+            proto = parsed;
+            frame
+        } else if self.sock_type == SOCK_DGRAM {
             // `dev_hard_header` → `eth_header`.
             let mut frame = Vec::with_capacity(ETH_HDR_LEN + len);
             frame.extend_from_slice(&daddr.unwrap_or_default());
@@ -1211,7 +1275,7 @@ impl PacketSock {
         if !dev.up {
             return Err(errno::ENETDOWN);
         }
-        if len > dev.mtu as usize + ETH_HDR_LEN + VLAN_HLEN {
+        if len > dev.mtu as usize + dev.hard_header_len() + VLAN_HLEN {
             return Err(errno::EMSGSIZE);
         }
         Ok((dev, proto))
@@ -1221,10 +1285,10 @@ impl PacketSock {
     fn sendmsg_spkt(self: &Arc<Self>, data: &[u8], name: Option<&[u8]>) -> Result<usize, i32> {
         let len = data.len();
         let (dev, proto) = self.spkt_target(len, name)?;
-        if len < ETH_HDR_LEN {
+        if len < dev.hard_header_len().max(1) {
             return Err(errno::EINVAL);
         }
-        if len > dev.mtu as usize + ETH_HDR_LEN && !extra_vlan_len_allowed(&dev, data) {
+        if len > dev.mtu as usize + dev.hard_header_len() && !extra_vlan_len_allowed(&dev, data) {
             return Err(errno::EMSGSIZE);
         }
         let Some(snap) = crate::iface::by_index_in(self.net_ns_id, dev.ifindex) else {
@@ -1232,6 +1296,13 @@ impl PacketSock {
         };
         // Legacy packet_sendmsg_spkt deliberately ignores dev_queue_xmit's
         // return value; only modern packet_snd maps NET_XMIT_DROP to ENOBUFS.
+        let framed;
+        let data = if dev.is_headerless() {
+            framed = dev.frame_of_packet(data, proto, false).0;
+            &framed
+        } else {
+            data
+        };
         let _ = snap.xmit_from_sock(data, proto, crate::iface::TxSkbInfo::default(), self);
         Ok(len)
     }
@@ -1360,7 +1431,7 @@ pub fn eth_skb_pkt_type_for(frame: &[u8], dev_addr: [u8; 6], hatype: u16) -> u8 
 /// `hatype`.
 pub(crate) fn eth_skb_pkt_type(frame: &[u8], dev_addr: [u8; 6], hatype: u16) -> u8 {
     let dest = &frame[0..6];
-    if dest == dev_addr {
+    if hatype == ARPHRD_NONE || dest == dev_addr {
         PACKET_HOST
     } else if dest[0] & 1 != 0 {
         let broadcast = if hatype == ARPHRD_LOOPBACK {

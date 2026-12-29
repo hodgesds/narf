@@ -1519,8 +1519,7 @@ device has already sends none.
 
 `iface::flags` has the flags of a device. An entry holds those that nothing else
 tells: which of `IFF_BROADCAST`, `IFF_LOOPBACK` and `IFF_POINTOPOINT` it was set up
-with (`flags::setup_as`; tun, WireGuard and xfrm devices have the flags of their
-Linux drivers, with the type of an Ethernet device), `IFF_MULTICAST`,
+with (`flags::setup_as`), `IFF_MULTICAST`,
 `IFF_NOARP`, `IFF_DEBUG` and the others that `__dev_change_flags` takes over,
 and which of `IFF_PROMISC` and `IFF_ALLMULTI`
 programs have set (`dev->gflags`). `NetIfaceSnapshot::flags()` is `dev->flags`,
@@ -1537,6 +1536,18 @@ answer, the noted flags stay and nobody is told. A device with `IFF_NOARP`
 (`flags::is_noarp`) asks for no neighbours and detects no duplicate addresses: each
 neighbour has the device's own address, unless one was set by hand. A change of the
 flag forgets all neighbours of the device (`neigh_changeaddr`).
+
+Tun, WireGuard and xfrm devices have the flags of their Linux drivers and the type
+`ARPHRD_NONE` (`flags::setup_headerless`, `NetIfaceSnapshot::is_headerless`): no
+link-layer header and no address, which `NetIfaceSnapshot::address()`, link messages,
+`SIOCGIFHWADDR` and sysfs show. In the stack a frame of such a device still begins with
+an Ethernet header, which the device takes off and puts on. Packet sockets see the
+packet without it: SOCK_RAW and SOCK_DGRAM get the same bytes, `sll_halen` is 0, a
+received packet is `PACKET_HOST`, a classic filter has both headers at the start of the
+packet, and `packet_snd` takes a packet as the device sends it, with the protocol of the
+sockaddr or, for SOCK_RAW without one, of the packet (`ip_tunnel_parse_protocol`).
+A bridge, a bond, macvlan, ipvlan and MACsec take only devices of the type
+`ARPHRD_ETHER`.
 
 `iface::attrs::store(key, attr, data, asks)` is a write to a file of
 `/sys/class/net/<dev>/` (`netdev_store`): `data` is a number as `kstrtoul` reads it, or
@@ -4629,9 +4640,9 @@ own code with the driver's observable behaviour.
   `link_ops::ensure_builtin`): `ip link add <name> type wireguard` creates
   the device in the sender's namespace (`device::create(name, net_ns_id,
   mtu, ifindex)`), default MTU 1420, `MIN_MTU`..`MAX_MTU` (68..65475)
-  else -EINVAL; no `IFLA_INFO_DATA`. The device is Ethernet-framed in
-  NARF (the stack has no `ARPHRD_NONE` path), so `ip link` shows
-  `link/ether` with a random local address; `arp_cache::lookup` /
+  else -EINVAL; no `IFLA_INFO_DATA`. The device is of the type `ARPHRD_NONE`
+  (§ flags of a device) and Ethernet-framed in the stack, with a random local
+  address there that programs do not see; `arp_cache::lookup` /
   `ipv6::ndp::neigh_lookup_in` answer its neighbours at once
   (`device::noarp_ha`, Linux `IFF_NOARP`).
 - *Socket namespace* (`creating_net`): the namespace the device was

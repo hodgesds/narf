@@ -1736,7 +1736,8 @@ fn ifnamsiz(mut name: String) -> String {
 
 /// `NETIF_F_VLAN_CHALLENGED`, which ipvlan devices have, or no Ethernet device.
 fn vlan_challenged(real: &NetIfaceSnapshot) -> bool {
-    real.hatype() != crate::raw_sock::ARPHRD_ETHER || crate::ipvlan::is_ipvlan(&real.name)
+    let has_tags = real.hatype() == crate::raw_sock::ARPHRD_ETHER || real.is_headerless();
+    !has_tags || crate::ipvlan::is_ipvlan(&real.name)
 }
 
 /// `register_vlan_device`: an 802.1Q VLAN device on `real` named by the

@@ -600,7 +600,7 @@ pub fn tun_set_iff(
     iface::set_offloads(&name, crate::OffloadCapabilities::default());
     if kind == TunKind::Tun {
         // `tun_net_initialize`.
-        iface::flags::setup_as(&name, IFF_POINTOPOINT | IFF_NOARP | IFF_MULTICAST);
+        iface::flags::setup_headerless(&name, IFF_POINTOPOINT | IFF_NOARP | IFF_MULTICAST);
     }
     iface::set_link_metadata(&name, true, None, None);
     {

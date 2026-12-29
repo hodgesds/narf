@@ -3925,8 +3925,8 @@ impl NetIfaceSnapshot {
     }
 
     /// `dev->type`: `ARPHRD_LOOPBACK` for `lo`, `ARPHRD_CAN` for a
-    /// CAN netdev, radiotap for a monitor interface, else
-    /// `ARPHRD_ETHER`.
+    /// CAN netdev, radiotap for a monitor interface, `ARPHRD_NONE` for a
+    /// tun, WireGuard or xfrm device, else `ARPHRD_ETHER`.
     #[must_use]
     pub fn hatype(&self) -> u16 {
         if self.ifindex == 1 || self.name == "lo" {
@@ -3935,6 +3935,8 @@ impl NetIfaceSnapshot {
             crate::raw_sock::ARPHRD_IEEE80211_RADIOTAP
         } else if self.link_layer == LinkLayer::Can {
             crate::raw_sock::ARPHRD_CAN
+        } else if self.is_headerless() {
+            crate::raw_sock::ARPHRD_NONE
         } else {
             crate::raw_sock::ARPHRD_ETHER
         }

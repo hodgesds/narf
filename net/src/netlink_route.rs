@@ -1274,7 +1274,7 @@ fn link_of(net_ns_id: u64, nic: &crate::iface::NetIfaceSnapshot) -> LinkInfo {
         arphrd: nic.hatype(),
         name: nic.name.clone(),
         ifname: nic.ifname.clone(),
-        mac: nic.mac.to_vec(),
+        mac: nic.address().to_vec(),
         mtu: nic.mtu,
         carrier: nic.carrier,
         tx_queue_len: nic.tx_queue_len,
@@ -1941,7 +1941,7 @@ fn complete_addr_notification(message: &mut Vec<u8>) {
     message[0..4].copy_from_slice(&len.to_ne_bytes());
 }
 
-fn find_attr(request: &[u8], fixed_len: usize, kind: u16) -> Option<&[u8]> {
+pub(crate) fn find_attr(request: &[u8], fixed_len: usize, kind: u16) -> Option<&[u8]> {
     find_nla(request.get(NLMSG_HDRLEN + fixed_len..)?, kind)
 }
 
