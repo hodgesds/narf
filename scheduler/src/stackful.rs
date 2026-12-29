@@ -6764,6 +6764,8 @@ pub unsafe fn exit_current_stackful() -> ! {
             poison_context(&raw mut (*p).ctx);
             (*p).completed.store(true, Ordering::Release);
             let exec_ctx = (*p).exec_ctx.load(Ordering::Acquire);
+            // The scopes of a task end with it, whatever of its stack is given up here.
+            let _ = narf_memory::context::leave_scopes();
             CURRENT_STACKFUL_TASK.inner[cpu].store(core::ptr::null_mut(), Ordering::Release);
             if !exec_ctx.is_null() {
                 // Save the abandoned continuation into this CPU's dead
