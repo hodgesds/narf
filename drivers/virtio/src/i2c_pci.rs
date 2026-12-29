@@ -500,7 +500,8 @@ impl VirtioSleep for Arc<VirtioI2cPci> {
     /// `virtio_i2c_restore`. The adapter gets its queue back after a transfer
     /// that had to reset the device, too.
     fn restore(&self) -> Result<(), DevicePmError> {
-        if let Some(parked) = self.parked.lock().take() {
+        let parked = self.parked.lock().take();
+        if let Some(parked) = parked {
             // SAFETY: the driver owns the device and the queue memory.
             unsafe { unpark(&self.common, self.negotiated, parked, &[(0, &self.queue)]) }
                 .map_err(pm_error)?;

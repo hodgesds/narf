@@ -1724,7 +1724,8 @@ impl Rtl8127Nic {
         configure_phy(&self.mmio);
         self.reset_work()?;
         let _ = self.set_wol_opts(self.wol_opts());
-        if let Some(full) = self.slowed_from.lock().take() {
+        let slowed_from = self.slowed_from.lock().take();
+        if let Some(full) = slowed_from {
             let mut regs = crate::features::MmioRegs(&self.mmio);
             // SAFETY: as above.
             let _ = unsafe { crate::rtl8168::gphy::speed_up(&mut regs, full) };

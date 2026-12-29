@@ -310,7 +310,8 @@ fn after_every_reset(io: &impl FixupIo, pass: Pass, dev: &BusDevice) {
         (INTEL, 0x5ad6) if pass == Pass::Final => *APL_L1SS.lock() = l1ss_link(io, dev),
         (INTEL, 0x5ad6) => {
             // The firmware of some Chromebooks loses these two headers.
-            if let Some(link) = *APL_L1SS.lock() {
+            let link = *APL_L1SS.lock();
+            if let Some(link) = link {
                 for (off, header) in [link.l1ss, link.previous] {
                     if io.read32(dev, off) != Some(header) {
                         io.write32(dev, off, header);

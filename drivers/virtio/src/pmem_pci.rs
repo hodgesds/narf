@@ -299,7 +299,8 @@ impl VirtioPmemPci {
     /// `virtio_pmem_restore`.
     pub(crate) fn restore(&self) -> Result<(), VirtioPciError> {
         let _gate = self.req_gate.lock();
-        if let Some(parked) = self.parked.lock().take() {
+        let parked = self.parked.lock().take();
+        if let Some(parked) = parked {
             // SAFETY: the driver owns the device and the queue memory.
             unsafe { unpark(&self.common, self.negotiated, parked, &[(0, &self.queue)]) }?;
             self.ready.store(true, Ordering::Release);

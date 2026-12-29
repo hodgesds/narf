@@ -1165,7 +1165,8 @@ impl AtlNic {
         unsafe { self.mmio.write32(crate::wol::REG_GPHY_CTRL, release) };
         delay_us(crate::wol::PHY_RESET_WAIT_US);
         // `atl1c_phy_setup_adv`: the modes from before the slow link.
-        if let Some((advertise, ctrl1000)) = self.slowed_from.lock().take() {
+        let slowed_from = self.slowed_from.lock().take();
+        if let Some((advertise, ctrl1000)) = slowed_from {
             let _ = self.phy_write(crate::wol::MII_ADVERTISE, advertise);
             let _ = self.phy_write(crate::wol::MII_CTRL1000, ctrl1000);
         }

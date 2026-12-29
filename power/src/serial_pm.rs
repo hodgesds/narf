@@ -53,7 +53,8 @@ impl DevicePmOps for PortSleep {
     }
 
     fn resume(&self) -> Result<(), DevicePmError> {
-        if let Some(settings) = self.settings.lock().take() {
+        let settings = self.settings.lock().take();
+        if let Some(settings) = settings {
             self.uart.resume(&settings);
         }
         Ok(())
