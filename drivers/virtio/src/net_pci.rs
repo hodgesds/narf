@@ -4461,7 +4461,12 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
             async move {
                 loop {
                     let _ = narf_interrupts::wait_for_irq(cfg_v).await;
-                    if with_at(idx, |c| c.handle_config_change()).is_none() {
+                    // The link state goes to the interface registry and to
+                    // netlink sockets: shared memory.
+                    let handled = narf_lib::sync::with_shared_alloc(|| {
+                        with_at(idx, |c| c.handle_config_change())
+                    });
+                    if handled.is_none() {
                         return;
                     }
                 }
