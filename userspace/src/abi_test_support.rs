@@ -122,6 +122,8 @@ impl TrapContext for AbiCtx {
 /// test; pair with [`teardown`].
 #[inline(never)]
 pub fn setup() {
+    // No connection of another test holds a port of this one.
+    narf_net::tcp::tw::__clear();
     TASK_SLOT.store(FAKE_TASK, Ordering::Relaxed);
     TASK_CPU.store(narf_lib::percpu::current_cpu(), Ordering::Relaxed);
     *TEST_AS.lock() = None;

@@ -79,10 +79,11 @@ const EFI_DTB_TABLE_GUID: uefi::Guid = guid!("b1b621d5-f19c-41a5-830b-d9152c69aa
 const EFI_ACPI_20_TABLE_GUID: uefi::Guid = guid!("8868e871-e4f1-11d3-bc22-0080c73c8881");
 const EFI_ACPI_TABLE_GUID: uefi::Guid = guid!("eb9d2d30-2d88-11d3-9a16-0090273fc14d");
 /// Most `/memory` ranges in a synthesized DTB (see
-/// [`synthesize_dtb`]). The kernel's normalized map holds at most
-/// 16 regions total and reservations cut ranges further, so eight
-/// merged ranges leave headroom; a more fragmented map keeps its
-/// eight largest ranges rather than failing the boot.
+/// [`synthesize_dtb`]). The kernel takes its RAM from the EFI memory
+/// map and reads `/memory` only when that map did not reach it. It
+/// reads at most 16 ranges there and reservations cut them further,
+/// so eight merged ranges leave headroom; a more fragmented map keeps
+/// its eight largest ranges rather than failing the boot.
 const MAX_SYNTH_MEMORY_RANGES: usize = 8;
 /// Most memory-map entries considered when merging the usable
 /// ranges for a synthesized DTB. AAVMF's map is a few dozen

@@ -132,7 +132,8 @@ implemented native controls and both compact and verbose feature bitsets.
 Existing network namespace checks and `CAP_NET_ADMIN` policy precede mutations.
 `SIOCSHWTSTAMP`/`SIOCGHWTSTAMP` report the effective ALL/NONE RX and ON/OFF TX
 configuration. `SO_TIMESTAMPING` (`_OLD`/`_NEW`, `struct so_timestamping`)
-works on AF_PACKET, UDP, ping and TCP sockets (`sock_set_timestamping`); a
+works on AF_PACKET, UDP, TCP, raw and ping sockets of both families
+(`sock_set_timestamping`); a
 send's `SO_TIMESTAMPING` / `SCM_TS_OPT_ID` control messages apply to it
 (`__sock_cmsg_send`). TX reports (`SCHED`, `SND` software and hardware, TCP
 `ACK`; `OPT_ID`, `OPT_TSONLY`, `OPT_STATS`, `OPT_TX_SWHW`) share the error
@@ -140,7 +141,8 @@ queue with ICMP errors and are read with `MSG_ERRQUEUE`: `SCM_TIMESTAMPING{,_NEW
 (+ `SCM_TIMESTAMPING_OPT_STATS`) then `PACKET_TX_TIMESTAMP`, `IP_RECVERR`
 (with `ip_cmsg_recv` under `OPT_CMSG`) or `IPV6_RECVERR`, raising POLLERR.
 Datagrams the socket layer loops back in-process are stamped as `lo` stamps
-them (`SCHED`, `SND`; TCP's `ACK` at once). Receives report
+them (`SCHED`, `SND`; TCP's `ACK` at once), with the statistics of the connection
+within the host (`End::opt_stats`). Receives report
 `SCM_TIMESTAMPING` (software and driver hardware stamps,
 `SCM_TIMESTAMPING_PKTINFO`) per `__sock_recv_timestamp` / `tcp_recv_timestamp`.
 
@@ -1390,7 +1392,14 @@ listener wakes waiters already armed on it with that terminal level. A Unix
 listener instead stays listening across `shutdown()`: a receive shutdown
 polls `EPOLLIN|EPOLLRDNORM|EPOLLRDHUP` (plus `EPOLLHUP` once both directions
 shut), refuses new connects, and keeps queued connections acceptable. A peer's `SHUT_RD` leaves a read-only watcher quiet
-until input, receive shutdown, or a pending error arrives. NARF also wakes
+until input, receive shutdown, or a pending error arrives. The FIN of the
+other end of a TCP connection, by `shutdown` or `close`, shuts down one way of
+the end that gets it, within the host as from elsewhere, so that this end polls
+`EPOLLHUP` only once it has sent its own FIN or its connection was reset
+(`RingBuf::shutdown_tcp`). On TCP within the
+host a peer's `SHUT_RD` is not told at all: its reader gets what is queued and
+then the end of the stream, the sender goes on, and only when that peer has sent
+its FIN too does data for it bring a reset. NARF also wakes
 a writer on a full, closed send ring with `POLLOUT` so it can observe
 `EPIPE`. Final close with unread data preserves the one-shot reset.
 
@@ -4993,6 +5002,16 @@ netfilter hooks let the handshake through as it would pass `lo`
 (`loopback_handshake_passes`). Otherwise the socket is connecting, as if nobody
 answered: `EINPROGRESS` where it does not block, and `ETIMEDOUT` in the end.
 
+`SO_ORIGINAL_DST` (80) of `SOL_IP` says where the first segment of a connection went,
+as connection tracking has it, whatever its destination became
+(`socket/original_dst.rs`, `getorigdst`), and of `SOL_IPV6` for an IPv6 connection
+(`ipv6_getorigdst`). An AF_INET6 socket with an IPv4 connection asks `SOL_IP` and gets
+a `sockaddr_in`. Neither UDP nor any other protocol but TCP and SCTP has the option
+(`ENOPROTOOPT`); `EINVAL` when `optlen` does not hold the whole address, which is left
+as it was; `ENOENT` when the connection is not tracked. Both ends of a connection
+within the host have the address of the end that accepted, while its namespace tracks
+connections of that family.
+
 AF_INET and AF_NETLINK sockets retain the creator's network-namespace object,
 not only its numeric id. Accepted sockets inherit that same object.
 Task exit removes the task-table reference, while namespace fds and sockets
@@ -5044,8 +5063,9 @@ and the reserved ports govern every port the kernel picks for a TCP, UDP, SCTP,
 DCCP or MPTCP socket of either family (`narf_net::local_ports`), and
 `IP_LOCAL_PORT_RANGE` narrows it for one socket.
 
-`/proc/sys/net/ipv4/tcp_*` and `/proc/sys/net/core/somaxconn` (`tcp_sysctl.rs`) are
-such sysctls too, over `narf_lib::sysctl::tcp`, but `tcp_mem` and `tcp_max_orphans`,
+`/proc/sys/net/ipv4/tcp_*`, `/proc/sys/net/core/somaxconn` and
+`/proc/sys/net/core/txrehash`, which is what `SO_TXREHASH` of a new TCP socket is
+(`tcp_sysctl.rs`), are such sysctls too, over `narf_lib::sysctl::tcp`, but `tcp_mem` and `tcp_max_orphans`,
 which the machine has once. Each takes what Linux's `proc_handler` for it takes, by
 `proc_get_long`; anything else is `EINVAL`. `tcp_congestion_control` is `ENOENT` for
 an algorithm that there is not. `tcp_available_congestion_control`,
@@ -5102,7 +5122,8 @@ AF_INET one takes an IPv4 connection before an AF_INET6 one, and one on the
 address before one on any (`compute_score`). The accepted socket has the family
 of its listener, whatever that of the connecting one; `accept`, `getsockname`,
 `getpeername`, `/proc/net/tcp6` and `sock_diag` give the addresses of an AF_INET6
-socket v4-mapped.
+socket v4-mapped. Both list the ends of a connection within the host as those of
+any other, in the state that `TCP_INFO` gives (`socket/tcp_diag.rs`).
 
 Two stream sockets share a port, for AF_INET and AF_INET6 alike, when they are
 bound to distinct interfaces, when both have `SO_REUSEPORT` and one uid
@@ -5111,12 +5132,57 @@ bound to distinct interfaces, when both have `SO_REUSEPORT` and one uid
 at the time of the test, for both sockets. A port that the kernel picks is shared
 with none of them (`inet_csk_find_open_port`). `listen` asks again: `EADDRINUSE`
 when another socket began to listen on the port since the bind
-(`inet_csk_listen_start`); the socket stays bound. The listeners of an
-`SO_REUSEPORT` group share the connections that arrive over loopback. A listener
-holds one of those more than its backlog (`sk_acceptq_is_full`). A blocking
-`connect` then waits for room as long as Linux would send the SYN again
-(`TCP_SYNCNT`), or for `SO_SNDTIMEO`; after that, and at once for a non-blocking
-socket, it is `ETIMEDOUT`.
+(`inet_csk_listen_start`); the socket stays bound. A connect within the host takes
+its port first and then looks for its listener as a SYN of another host does
+(`narf_net::reuseport`). `socket/reuseport.rs` keeps the `SO_REUSEPORT` group of a
+TCP or UDP socket and its place in the chain. `SO_ATTACH_REUSEPORT_CBPF` and
+`SO_ATTACH_REUSEPORT_EBPF` (a `BPF_PROG_TYPE_SOCKET_FILTER`) give the group a
+program and `SO_DETACH_REUSEPORT_BPF` takes it away, with the errnos of
+`reuseport_attach_prog` and `reuseport_detach_prog`. A listener
+holds one connection more than its backlog (`sk_acceptq_is_full`), those of other
+hosts and those of this one together (`narf_net::tcp::backlog`). The SYN of a further
+connect within the host is dropped, and the socket is in `SYN_SENT` with a TCB of the
+stack whose timer sends the SYN again (`socket/syn_wait.rs`, `ConnectOptions::on_syn`): a
+blocking `connect` waits, a non-blocking one is `EINPROGRESS`, `TCP_SYNCNT` ends both with
+`ETIMEDOUT`. Each SYN looks for a listener anew. One that finds none is refused, one that
+finds a full queue counts as `ListenOverflows` and `ListenDrops`, and for one that finds
+room the socket gets the two rings of a connection within the host in place of its TCB,
+with the epoll registrations that this had (`Readiness::move_persistent`).
+The window of an end begins as what its receive buffer gives, 64 KiB by default, and grows up
+to half of `tcp_rmem[2]` while its reader takes more in each round trip, unless `SO_RCVBUF`
+was set or `tcp_moderate_rcvbuf` is 0 (`socket/tcp_window.rs`, `tcp_rcv_space_adjust`).
+`TCP_WINDOW_CLAMP` lowers it. The ring takes as much, and never less than 64 KiB: past a
+smaller window that is what waits in the send buffer of the other end. The segments that are
+counted hold half of the largest window at most.
+The first send to an end that has closed the connection succeeds and brings a reset,
+which is `EPIPE` (`socket/loopback_end.rs`). Once both ends have sent a FIN, or one a
+reset, `getpeername` is `ENOTCONN`. The end that sent the first FIN is in TIME-WAIT then, or
+in FIN-WAIT-2 while its socket is closed and the other end is open: the listings have it
+without a socket, and it holds its port as one with another host does
+(`SocketFile::left_within_host`, `narf_net::tcp::tw`). A socket that lets go of its connection with
+connect(2) to AF_UNSPEC has an `ECONNRESET` itself (`tcp_disconnect`), until a call takes
+it or the next connect.
+With `TCP_DEFER_ACCEPT` the listener's end of such a connection is half-open at
+first (`socket/accept_queue.rs`), as with one from elsewhere (`narf_net::tcp::defer`):
+the client is connected, and `accept` returns the connection when data or a FIN has
+come, in that order, or when the timeouts that the option stands for are over. Until
+then it counts against the SYN queue, with the half-open ones of other hosts. An
+overflow drops the SYN of any connection within the host or, with SYN cookies, has
+it accepted at once. Data does not establish a connection while the accept queue is
+full: `accept` does when it has made room, or with `net.ipv4.tcp_abort_on_overflow` the
+connection is reset. Each time that there is none counts as `ListenOverflows` and
+`ListenDrops`, and after as many timeouts as a SYN-ACK is sent again (`TCP_SYNCNT`,
+`tcp_synack_retries`, `SynAckTimer`) the listener forgets the connection: a client whose
+data nobody took is reset then, another one when it sends some. One that waits counts as young until its first timeout, and
+`/proc/net/tcp` shows it as `SYN_RECV`. If the listener closes first, the client learns
+of that when it sends. One that its client resets is gone, and `accept` does not return
+it.
+An end of a connection within the host that closes with unread data or an `SO_LINGER`
+of 0 seconds, or disconnects (`connect` to AF_UNSPEC), resets it, and so does a listener
+that stops, for the connections it has not accepted. The other end then has the error of
+`tcp_reset` (`RingBuf::reset_peer`): `ECONNRESET`, or `EPIPE` after a FIN. The first call
+that comes upon it returns it, once: a receive after the data that came before the reset,
+a send or `SO_ERROR` at once. Until then `poll` has `POLLERR`.
 
 The TCP socket-option compatibility surface validates and round-trips Linux
 `TCP_SYNCNT`, `TCP_LINGER2`, `TCP_DEFER_ACCEPT`, `TCP_WINDOW_CLAMP`,
@@ -5125,15 +5191,38 @@ The TCP socket-option compatibility surface validates and round-trips Linux
 zero for `TCP_IS_MPTCP`. Unknown protocol options return `ENOPROTOOPT` and are
 never accepted without effect.
 `getsockopt(TCP_INFO)` returns the current Linux UAPI `struct tcp_info` size,
-honors short-buffer truncation, and fills transport metrics from the live TCB;
-untracked statistics are zero.
+honors short-buffer truncation, and fills transport metrics from the live TCB,
+with the segments and bytes that it sent and received, and its losses and timeouts
+(`narf_net::tcp::traffic`). The time since data was sent or came in last counts from
+when the connection opened if there was none, and without a connection from the start of
+the clock (`tcp_jiffies32` less 0).
+`narf_net::tcp::delivery` has the delivery rate, by a mark on each segment that is sent
+(`tcp_rate_gen`), and the times for which the connection was busy, or limited by the
+peer's window or by the send buffer (`tcp_chrono_start`). A socket without a connection
+shows what one begins with (`tcp_init_sock`). A listener has the number of
+connections that wait for `accept` in `tcpi_unacked` and its backlog, as `listen` limited
+it, in `tcpi_sacked`. The ends of a connection within the host have what they counted
+(`narf_net::tcp::within_host::End::info`): the segments and bytes sent and received, the
+times since the last ones, what is not acknowledged or not sent yet, the windows and the
+round trip of the handshake. No segment is lost and few are on the way, so that the
+congestion window stays what it is at first. `tcpi_snd_mss`, which is what `TCP_MAXSEG`
+reads there too, is the least of the MTU of `lo` and the `TCP_MAXSEG` of both sockets, at
+most half of the window. The delivery rate is that of what was acknowledged, for which an ACK
+is taken to need the round trip of the handshake (`tcp_rate_gen`). The end was busy while
+something waited to be sent or acknowledged, and limited by the window while the other one
+had no room (`tcp_chrono_start`). There is no send buffer, and so no time for which one was
+full. An end whose socket has chosen BBR runs its model for `INET_DIAG_BBRINFO`
+(`End::set_congestion_control`).
 TCP options configured before a wired `connect` or `listen` are applied when
 the TCB is created. Accepted sockets inherit the listener's option state and
 apply the transport-effective values to the accepted child TCB.
 The pre-connect `TCP_SYNCNT` value is passed into active-open TCB creation.
-`TCP_NOTSENT_LOWAT`, `TCP_DEFER_ACCEPT`, and `TCP_THIN_LINEAR_TIMEOUTS` are
-forwarded to live TCBs and control write backpressure, accept readiness, and
-RTO backoff respectively. `TCP_THIN_DUPACK` matches current Linux as an
+`TCP_NOTSENT_LOWAT`, `TCP_DEFER_ACCEPT`, `TCP_WINDOW_CLAMP`, and
+`TCP_THIN_LINEAR_TIMEOUTS` are forwarded to live TCBs and control write
+backpressure, accept readiness, the largest window offered, and RTO backoff
+respectively. A connection reads its own `TCP_WINDOW_CLAMP`, which is at most its
+receive buffer; one that is opened later starts with it and with `SO_RCVBUF`, so
+that its SYN offers no more. `TCP_THIN_DUPACK` matches current Linux as an
 accepted no-op that reads back zero.
 
 The TCP socket-option compatibility surface validates and round-trips Linux
@@ -5153,6 +5242,16 @@ one it was made from, which can be set once (`EBUSY`), and to "global" from a
 "global" one only (`EPERM`); it is written in the namespace itself, a `net.*`
 sysctl like `ip_local_port_range`. AF_VSOCK ports below 1024 need
 CAP_NET_BIND_SERVICE (`EACCES`).
+
+An AF_INET6 one of SCTP, DCCP or MPTCP on `::` takes connections over IPv4 too
+unless `IPV6_V6ONLY` is set, opens them to v4-mapped addresses, and has v4-mapped
+names for them (`socket/alt_addr.rs`, `alt_proto::place`). Who shares a port is as for
+TCP (`inet_rcv_saddr_equal`); for SCTP 0.0.0.0 is any address to an AF_INET6 socket
+(`sctp_inet6_cmp_addr`). DCCP and MPTCP take and refuse addresses as TCP does, and
+have the address of the connection as their own afterwards. SCTP keeps the one it was
+bound to, takes a `sockaddr_in` on an AF_INET6 socket that is not IPv6-only, and
+says `EINVAL` of every sockaddr that it cannot use (`sctp_sockaddr_af`,
+`sctp_verify_addr`). The name of a peer stays when the peer closes.
 
 What waits at a receiver is limited. An MPTCP stream holds half of the
 receiver's `SO_RCVBUF` and the sender's `SO_SNDBUF`; an AF_VSOCK stream the
@@ -5174,9 +5273,9 @@ A listener holds one connection more than its backlog. The next one is
 MPTCP. A socket that does not ask for a port gets one that nobody has.
 
 AF_INET `SOCK_DGRAM` with `IPPROTO_ICMP` is a distinct unprivileged echo
-endpoint rather than a UDP or raw-ICMP alias. Socket creation assigns a
-namespace-scoped echo identifier, returned in the `sin_port` field of local
-addresses. `sendto` accepts Echo Request datagrams, derives the wire
+endpoint rather than a UDP or raw-ICMP alias (`socket/ping.rs`). bind(2) names its
+echo identifier as the port, or its first connect or send gives it one
+(`ping_get_port`); it is the `sin_port` of the local address. `sendto` accepts Echo Request datagrams, derives the wire
 identifier and checksum from that socket, and routes through the ICMP echo
 path; Echo Replies that carry the identifier are returned as datagrams with
 their peer address, and dropped while the unread ones fill `SO_RCVBUF`. When
@@ -5184,6 +5283,17 @@ no identifier is free, bind(2) is `EADDRINUSE` and connect(2) and the send
 calls are `EAGAIN`. `MSG_PEEK`, readiness (`POLLIN` once a reply is queued and `POLLOUT`
 while live), `FIONREAD`, connect/disconnect, and shutdown use the same durable
 per-socket state. Other ICMP types and `listen`/`accept` are unsupported.
+A disconnect gives back an address and an identifier that bind(2) did not name.
+
+AF_INET6 `SOCK_DGRAM` with `IPPROTO_ICMPV6` is the same over IPv6
+(`net/ipv6/ping.c`), and shares its identifiers with AF_INET. It is an IPv6-only
+socket. bind(2) takes `::` and addresses of this host, a link-local one with its
+scope; a group or a v4-mapped address is `EINVAL`. A send takes an Echo Request or
+Extended Echo Request of code 0 to an IPv6 address, else `EINVAL`. The messages of
+`ip6_datagram_send_ctl` count, but for a source and extension headers. A request to an
+address of this host is answered before the send returns. `/proc/net/icmp` and
+`/proc/net/icmp6` list the sockets with an identifier. `SO_REUSEADDR` is on at first
+for ping and raw sockets (`INET_PROTOSW_REUSE`).
 
 AF_INET `SOCK_DGRAM` (UDP) follows Linux `net/ipv4/{af_inet,udp,
 datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
@@ -5191,7 +5301,8 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
   `AF_UNSPEC`+`INADDR_ANY` (`EAFNOSUPPORT`), and a local, broadcast,
   multicast or wildcard address (`EADDRNOTAVAIL`); a second bind is `EINVAL`.
   Port 0 allocates a port of `ip_local_port_range`, searched from a random one
-  (`udp_lib_get_port`), that conflicts with no binding of either family.
+  (`udp_lib_get_port`), that no socket has whose address and device overlap,
+  whatever options would let two share a port that both name.
   Bindings conflict (`EADDRINUSE`) when
   their addresses overlap (`INADDR_ANY` overlaps everything) and their
   devices are compatible, unless both set `SO_REUSEADDR`, or both set
@@ -5228,6 +5339,33 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
   reaches only a socket with `IP_RECVERR` / `IPV6_RECVERR`
   (`__udp4_lib_err`, `__udp6_lib_err`), and reading an error from the error
   queue makes the next one there the pending one (`sock_dequeue_err_skb`).
+  With an ICMP error come the control messages that the socket asked for, about the
+  packet of the error (`SocketFile::recv_error_cmsgs`): timestamps, `IPV6_PKTINFO`,
+  `IPV6_HOPLIMIT`, `IPV6_TCLASS` and `IPV6_ORIGDSTADDR`, or over IPv4 `IP_PKTINFO`,
+  `IP_TTL`, `IP_TOS` and `IP_ORIGDSTADDR`, and `IP_RECVERR` or `IPV6_RECVERR` last.
+  `IP_RECVERR_RFC4884` puts where the extensions of the error begin into `ee_data`. A
+  local error has none of them.
+- An IPv6 message that is too long for one packet leaves a local error with the length
+  that would do (`SocketFile::ip6_too_long`, `ipv6_local_error`), and with
+  `IPV6_DONTFRAG` and `IPV6_RECVPATHMTU` the next receive returns 0 and an
+  `IPV6_PATHMTU` message (`ipv6_recv_rxpmtu`).
+- Raw and ping sockets hear of ICMP errors about what they sent (`socket/raw_err.rs`:
+  `raw_err`, `ping_err`, `rawv6_err`): each with `IP_RECVERR` / `IPV6_RECVERR`, a
+  connected one without of the hard ones. The entry holds the ICMP message, for
+  `IP_HDRINCL` the whole packet; a ping socket is told of a source quench and a redirect
+  as `EREMOTEIO`. A pending error is reported by the next send or receive and by
+  `POLLERR`.
+- An ICMP error that ends the handshake of a TCP socket is in its error queue too,
+  whatever `IP_RECVERR` says, with the segment from its TCP header on (`opening4`,
+  `opening6`; `tcp_v4_err`, `tcp_v6_err`), and so is that nobody answers for the next
+  hop. To read it there takes it out of `SO_ERROR`.
+- `IP_PKTOPTIONS` and `IPV6_2292PKTOPTIONS` of a stream socket are control messages in
+  the buffer of `getsockopt` for what it asked to receive (`socket/pkt_options.rs`):
+  with IPv4 how the segment arrived that opened an accepted connection, with IPv6 also
+  what the last segment in order had, and its whole packet if that had extension headers
+  or a flow label that the socket asked for (`narf_net::tcp::pkt_options`,
+  `tcp_v6_do_rcv`), first the SYN. A connection that the socket opened begins with no
+  device and a TTL of 1. Other sockets have `ENOPROTOOPT`.
 - `shutdown` with an invalid `how` is `EINVAL`, and on an unconnected socket
   sets the bits but returns `ENOTCONN`. `listen`/`accept` are `EOPNOTSUPP`.
   `getsockname` on an unbound socket is `0.0.0.0:0`. Addresses are returned
@@ -5248,7 +5386,8 @@ reported on received datagrams, and used as the outbound interface selector.
 `IPV6_V6ONLY` requires a full integer option and may be changed only before
 the socket owns a local port, matching `do_ipv6_setsockopt`'s `inet_num`
 guard; connected stream sockets and raw sockets have one too. A new AF_INET6
-socket has the value of `/proc/sys/net/ipv6/bindv6only` (`inet6_create`), and a
+socket has the value of `/proc/sys/net/ipv6/bindv6only` in its network namespace
+(`inet6_create`), which starts with 0, and a
 `bind` to an address that is neither `::` nor v4-mapped sets the option
 (`__inet6_bind`). A datagram bind
 reads the option, and looks whether the socket is bound, with
@@ -5258,6 +5397,13 @@ middle of the other. A connect autobinds first, and then checks the option
 against a mapped peer. V6ONLY rejects a mapped bind with `EINVAL`, mapped
 connect/send with `ENETUNREACH`, and a connect to an AF_INET address with
 `EAFNOSUPPORT`.
+
+`IP_MTU`, `IPV6_MTU` and `IPV6_PATHMTU` show the MTU of the route from a connected
+socket to its peer (`SocketFile::dst_mtu`): of `lo` for an address of this host, for a
+v4-mapped peer that of IPv4, for a TCP connection the one its segments go by. A socket
+without a peer has none (`ENOTCONN`). An ICMP error about the size of a datagram changes it
+(`narf_net::ip_pmtu`); `IP_PMTUDISC_DONT` is not told of the error. A new socket has
+`IP_PMTUDISC_DONT` where `net.ipv4.ip_no_pmtu_disc` is not 0, else `IP_PMTUDISC_WANT`.
 
 Without V6ONLY an AF_INET6 datagram socket carries IPv4 as an AF_INET one does.
 It receives IPv4 datagrams, from this host and from others, on `::` and on a
@@ -5275,8 +5421,12 @@ unless it may bind any. An AF_UNSPEC address counts as none, and `::` is this
 host, 127.0.0.1 for a socket bound to a v4-mapped address, which reaches no IPv6
 one (`EAFNOSUPPORT`). `socket/udp_demux.rs` decides for both families who gets a
 datagram: the socket on its address before one on any, and of those a connected
-one, one bound to the interface and then an AF_INET one first (`compute_score`);
-a `SO_REUSEPORT` group, the sockets of one uid, shares the flows. A datagram to
+one, one bound to the interface, an AF_INET one and one with `SO_INCOMING_CPU` for
+this CPU first (`compute_score`), and the newest of equal ones. A packet for a socket
+with a peer, UDP or TCP, sets that option to its CPU. A `SO_REUSEPORT`
+group, the sockets of one uid, shares the flows, or goes by its program. A
+connect that gives a socket its address takes it out of its group
+(`udp_lib_rehash`). A datagram to
 an IPv4 group or broadcast address goes to every matching socket of both
 families (`__udp4_lib_mcast_deliver`), and an ICMP error to the one that would
 get the answer.
@@ -5285,20 +5435,37 @@ With an IPv4 datagram `recvmsg` on an AF_INET6 socket gives `IPV6_PKTINFO` with
 the v4-mapped destination, if asked for, and then the IPv4 control messages that
 the socket asked for with its `IPPROTO_IP` options, but not `IPV6_HOPLIMIT`,
 `IPV6_TCLASS` and `IPV6_ORIGDSTADDR`, which come with IPv6 ones
-(`udpv6_recvmsg`). An error about an IPv4 datagram, which the socket asks for
+(`udpv6_recvmsg`). For an IPv4 packet with options, `recvmsg` gives them as `IP_RECVOPTS`,
+and as `IP_RETOPTS` those to set for an answer; if there can be none, it sets `MSG_CTRUNC`
+(`ip_cmsg_recv_retopts`). An error about an IPv4 datagram, which the socket asks for
 with `IP_RECVERR`, is an `IPV6_RECVERR` message with v4-mapped addresses
 (`ipv6_recv_error`). A raw IPv6 socket carries no IPv4 (`EADDRNOTAVAIL` from
 `bind`).
 
-`IPV6_ADDRFORM` with AF_INET makes a TCP or UDP socket that is connected to a
-v4-mapped address an AF_INET one for good (`socket/addrform.rs`).
-`SocketFile::family` is the family that a socket has now, `domain` the one it was
-made with. The socket keeps its connection, port, options and the IPv4 datagrams
-that wait, leaves its IPv6 groups, and has AF_INET addresses, options and
-`SO_DOMAIN`. It is `ENOTCONN` for a socket without a peer, `EADDRNOTAVAIL` for one
-with an IPv6 peer, `EBUSY` with a `TCP_ULP` or in a sockmap, and `ENOPROTOOPT` for
-a raw socket. It alone locks both tables of bound UDP sockets at once, the IPv6
-one first.
+The `SOL_IP` and `SOL_IPV6` control messages of `sendmsg` count for the one
+message of a datagram, raw or ping socket (`socket/send_ctl.rs`). They are read
+once it is known where the message goes, those of the other version not at all.
+Over IPv4 (`ip_cmsg_send`): `IP_TTL`, `IP_TOS`, which is its priority too,
+`IP_PKTINFO`, `IP_RETOPTS` and `IP_PROTOCOL`. Over IPv6
+(`ip6_datagram_send_ctl`): `IPV6_HOPLIMIT`, `IPV6_TCLASS`, `IPV6_DONTFRAG`,
+`IPV6_FLOWINFO`, `IPV6_PKTINFO`, and the extension headers `IPV6_HOPOPTS`,
+`IPV6_DSTOPTS`, `IPV6_RTHDRDSTOPTS` and `IPV6_RTHDR` of type 2, which need
+CAP_NET_RAW (`EPERM`) but for the last; the RFC 2292 names do as well. Another
+length, a value out of range, hop-by-hop options twice or an unknown message is
+`EINVAL`. `SO_MARK` as a message is the mark of the send and needs CAP_NET_RAW or
+CAP_NET_ADMIN.
+
+`IP_OPTIONS` gives every packet of such a socket options (`narf_net::ip_options`:
+checked, `EINVAL`, and compiled as `ip_options_compile`), and the options with the
+names of the extension headers give it those (`ipv6_set_opt_hdr`), unless a message
+of the send has its own. A stream socket checks `IP_OPTIONS` and reads them back,
+its segments have none, and it has no such extension headers. With
+`IPV6_FLOWINFO_SEND` the flow label is that of the `sockaddr` of the send or of the
+connect, for TCP too. A packet that is not bound to a device leaves by that of
+`IPV6_PKTINFO`, then by `IPV6_MULTICAST_IF` or `IPV6_UNICAST_IF`.
+
+An AF_INET6 socket stays one for good: `IPV6_ADDRFORM` is `ENOPROTOOPT`, to set and
+to get, as in Linux 7.4 (`do_ipv6_setsockopt`).
 
 IPv4 and IPv6 UDP bindings share one atomic port reservation space
 (`socket/inet_port.rs`). This mirrors Linux's `udp_v4_get_port` and
@@ -5328,11 +5495,12 @@ the copy of the options until the TCB is in it, so an option set meanwhile is in
 that copy or finds the TCB. A listener's TCB gets its options the same way. A
 kTLS context's transmit side is taken before its receive side.
 
-`AF_INET/SOCK_RAW` with `IPPROTO_ICMP` or `IPPROTO_UDP` transmits the
-caller’s transport header and payload on the selected IPv4 route. A raw UDP
+`AF_INET/SOCK_RAW` transmits what the caller gives as the payload of an IPv4 packet of the
+socket's protocol, whatever that is, on the selected IPv4 route. A raw UDP
 probe supplies its own ports, length and checksum and can select its hop
 limit with `IP_TTL`. With `IP_HDRINCL`
-the caller supplies the IPv4 header and its options. Each matching raw socket
+the caller supplies the IPv4 header, its protocol and its options, as always with
+`IPPROTO_RAW`. Each matching raw socket
 in the receiving network namespace obtains the complete IPv4 datagram with
 the IPv4 header, filtered by protocol, bound address, connected peer and
 bound device. A matching UDP datagram socket also receives the payload
@@ -5345,6 +5513,23 @@ requires `CAP_NET_RAW` in the network namespace's owning user namespace.
 
 AF_INET6 registers `SOCK_RAW` with `IPPROTO_ICMPV6` (58) and other raw protocols;
 opening one requires `CAP_NET_RAW` authority and must not return `EAFNOSUPPORT`.
+The port in the local name of a raw socket is its protocol (`inet_create`).
+The port of a destination is the protocol of the message, 0 for that of the socket. Only an
+`IPPROTO_RAW` socket may name another one, else it is `EINVAL` (`rawv6_sendmsg`).
+`IPV6_CHECKSUM` (`socket/raw6_options.rs`, `do_rawv6_setsockopt`) names the place of a checksum
+over the message and the pseudo-header: the kernel puts it into what the socket sends, and
+drops a packet for it whose checksum is wrong. It is on at 4 for mobility headers, and at 2
+for ICMPv6, where only the level `IPPROTO_RAW` moves it or, with -1, takes it away
+(`icmp6_sock::set_checks`). With `IPV6_HDRINCL`, which `IPPROTO_RAW` sockets have
+from the start, a message begins with its own IPv6 header and is sent as it is to the address
+of the send, up to the MTU of the device (`rawv6_send_hdrinc`,
+`narf_net::ipv6::raw::send_whole`).
+Those of other protocols than ICMPv6 send their payload in an IPv6 packet of the protocol,
+without a checksum of the kernel's, and get what comes in for it from other hosts
+(`narf_net::ipv6::raw`) and from this one, each matching socket its copy
+(`inet6_raw::deliver`). A socket filter of a raw socket sees each packet, ICMPv6 too,
+from its transport header on before it is queued, and says how much of it is kept
+(`Icmp6Rx::kept_by`).
 Native IPv6 raw sockets retain 128-bit local and peer addresses, link-local /
 scope-id routing, and Linux RFC 3542 input filtering via `setsockopt`/`getsockopt`
 with `IPPROTO_ICMPV6` level and `ICMP6_FILTER` (256-bit type mask where bit 0
@@ -6121,6 +6306,8 @@ AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
   with `CAP_NET_ADMIN` carries `INET_DIAG_ULP_INFO` (`"tls"` +
   `tls_get_info`: version, cipher, `TLS_CONF_*` per direction, zero-copy,
   no-pad, max payload) for TLS sockets.
+  A request with the bit of `INET_DIAG_VEGASINFO` gets `INET_DIAG_BBRINFO` for
+  a connection with another host that uses BBR (`bbr_get_info`).
 - TLS and sockmap are mutually exclusive (Linux v7.3). On a socket some
   sockmap holds (`ktls_psock_attached()`, §3.10) `TLS_TX` / `TLS_RX` and
   TLS `recvmsg` are `EINVAL`, like Linux's psock checks in

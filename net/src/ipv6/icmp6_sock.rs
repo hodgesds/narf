@@ -27,7 +27,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::pkt_ipv6::{Icmpv6Header, ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST};
+use crate::pkt_ipv6::{Icmpv6Header, ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST, NEXT_HEADER_ICMPV6};
+use crate::rx_headers::RxHeaders;
 
 /// One inbound ICMPv6 message captured by a raw socket.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +44,86 @@ pub struct Icmp6Msg {
     /// The IPv6 header's hop limit (IPV6_HOPLIMIT); Neighbor Discovery
     /// requires 255 (RFC 4861 §6.1.2).
     pub hop_limit: u8,
+    /// As in [`Icmp6Rx`].
+    pub flowinfo: u32,
+    pub tstamp_ns: i64,
+    pub hwtstamp_ns: Option<u64>,
+    /// What else control messages show of the packet.
+    pub headers: RxHeaders,
+}
+
+/// The IPv6 header and the arrival of an ICMPv6 message.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Icmp6Rx {
+    pub src: [u8; 16],
+    pub dst: [u8; 16],
+    /// `inet6_iif(skb)`, 0 when that is not known.
+    pub ifindex: u32,
+    pub hop_limit: u8,
+    /// `ip6_flowinfo`: the traffic class and the flow label.
+    pub flowinfo: u32,
+    /// `skb->tstamp` (CLOCK_REALTIME nanoseconds) and the driver's `skb_hwtstamps`.
+    pub tstamp_ns: i64,
+    pub hwtstamp_ns: Option<u64>,
+}
+
+impl Icmp6Rx {
+    /// A message from `src` to `dst` that arrives now.
+    #[must_use]
+    pub fn between(src: [u8; 16], dst: [u8; 16]) -> Self {
+        Self {
+            src,
+            dst,
+            tstamp_ns: crate::sock_tstamp::now_real_ns(),
+            ..Self::default()
+        }
+    }
+
+    /// How many bytes of `message` of `protocol`, which arrived so, the filter of a socket
+    /// keeps (`sk_filter`). At `SKF_NET_OFF` it sees the IPv6 header.
+    #[must_use]
+    pub fn kept_by(
+        &self,
+        filter: &crate::raw_sock::SkFilter,
+        net_ns_id: u64,
+        protocol: u8,
+        message: &[u8],
+    ) -> usize {
+        let headers = super::tx_headers::TxHeaders {
+            flow_label: self.flowinfo & 0xf_ffff,
+            ..Default::default()
+        };
+        let class = (self.flowinfo >> 20) as u8;
+        let packet = headers.whole(
+            &self.src,
+            &self.dst,
+            protocol,
+            self.hop_limit,
+            class,
+            message,
+        );
+        let kind = crate::pkt::ETHERTYPE_IPV6;
+        crate::icmp_sock::kept_of(filter, net_ns_id, (&packet, message), kind, self.ifindex)
+    }
+}
+
+/// What a raw socket is bound and connected to (`raw_v6_match`); zeros for anything.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Raw6Place {
+    pub local: [u8; 16],
+    pub peer: [u8; 16],
+    pub ifindex: u32,
+}
+
+impl Raw6Place {
+    fn hears(&self, rx: &Icmp6Rx) -> bool {
+        const ANY: [u8; 16] = [0; 16];
+        // `inet6_mc_check`: all groups, as IPV6_MULTICAST_ALL has it at first.
+        let to_group = rx.dst[0] == 0xff;
+        (self.local == ANY || self.local == rx.dst || to_group)
+            && (self.peer == ANY || self.peer == rx.src)
+            && (self.ifindex == 0 || rx.ifindex == 0 || self.ifindex == rx.ifindex)
+    }
 }
 
 #[derive(Debug)]
@@ -56,6 +137,11 @@ struct Sock {
     queue: VecDeque<Icmp6Msg>,
     /// Echo session id used to match Echo Replies to Echo Requests.
     echo_id: u16,
+    place: Raw6Place,
+    /// `sk->sk_filter`.
+    sk_filter: Option<crate::raw_sock::SkFilter>,
+    /// `raw6_sk(sk)->checksum`: a message with a wrong checksum is not for it.
+    checks: bool,
     readiness: Arc<Readiness>,
 }
 
@@ -76,6 +162,9 @@ pub fn open_in(net_ns_id: u64, echo_id: u16) -> u32 {
         filter: [0u32; 8],
         queue: VecDeque::new(),
         echo_id,
+        place: Raw6Place::default(),
+        sk_filter: None,
+        checks: true,
         readiness: Arc::new(Readiness::new(crate::raw_sock::POLL_OUT)),
     };
     SOCKS.lock().insert(id, Arc::new(IrqSafeSpinLock::new(s)));
@@ -87,6 +176,31 @@ pub fn set_net_ns(id: u32, net_ns_id: u64) {
     let sock = SOCKS.lock().get(&id).cloned();
     if let Some(sock) = sock {
         sock.lock().net_ns_id = net_ns_id;
+    }
+}
+
+/// Bind or connect a socket.
+pub fn set_place(id: u32, place: Raw6Place) {
+    let sock = SOCKS.lock().get(&id).cloned();
+    if let Some(sock) = sock {
+        sock.lock().place = place;
+    }
+}
+
+/// `sk->sk_filter`: what sees each message for the socket before it is queued.
+pub fn set_sk_filter(id: u32, filter: Option<crate::raw_sock::SkFilter>) {
+    let sock = SOCKS.lock().get(&id).cloned();
+    if let Some(sock) = sock {
+        let _before = core::mem::replace(&mut sock.lock().sk_filter, filter);
+    }
+}
+
+/// `IPV6_CHECKSUM` at the level IPPROTO_RAW: whether the socket has a checksum, and gets no
+/// message in which it is wrong.
+pub fn set_checks(id: u32, checks: bool) {
+    let sock = SOCKS.lock().get(&id).cloned();
+    if let Some(sock) = sock {
+        sock.lock().checks = checks;
     }
 }
 
@@ -157,24 +271,61 @@ pub fn on_rx_on(
     code: u8,
     body: &[u8],
 ) {
+    let rx = Icmp6Rx {
+        ifindex,
+        hop_limit,
+        ..Icmp6Rx::between(src_ip, dst_ip)
+    };
+    deliver_as(net_ns_id, &rx, (typ, code), body, true);
+}
+
+/// Give the ICMPv6 message `body` of namespace `net_ns_id` to the raw sockets that it
+/// matches (`raw6_local_deliver`), and an Echo Reply to the ping socket that it answers.
+pub fn deliver(net_ns_id: u64, rx: &Icmp6Rx, body: &[u8]) {
+    if let [typ, code, ..] = *body {
+        deliver_as(net_ns_id, rx, (typ, code), body, true);
+        super::echo::received(net_ns_id, rx, body);
+    }
+}
+
+/// The same for a message whose checksum is wrong, which only raw sockets without
+/// `IPV6_CHECKSUM` get (`rawv6_rcv`).
+pub fn deliver_damaged(net_ns_id: u64, rx: &Icmp6Rx, body: &[u8]) {
+    if let [typ, code, ..] = *body {
+        deliver_as(net_ns_id, rx, (typ, code), body, false);
+    }
+}
+
+/// `sum_is_right` says whether the message has the checksum that it should have.
+fn deliver_as(
+    net_ns_id: u64,
+    rx: &Icmp6Rx,
+    (typ, code): (u8, u8),
+    body: &[u8],
+    sum_is_right: bool,
+) {
     let socks: Vec<Arc<IrqSafeSpinLock<Sock>>> = narf_lib::sync::snapshot_pre_reserved(
         || SOCKS.lock(),
         |socks| socks.len(),
         |socks, all| all.extend(socks.values().cloned()),
     );
     let msg = Icmp6Msg {
-        src_ip,
-        dst_ip,
+        src_ip: rx.src,
+        dst_ip: rx.dst,
         typ,
         code,
         body: body.to_vec(),
-        ifindex,
-        hop_limit,
+        ifindex: rx.ifindex,
+        hop_limit: rx.hop_limit,
+        flowinfo: rx.flowinfo,
+        tstamp_ns: rx.tstamp_ns,
+        hwtstamp_ns: rx.hwtstamp_ns,
+        headers: crate::rx_headers::current(),
     };
     for arc in &socks {
         let mut g = arc.lock();
         // `net_eq(net, sock_net(sk))`.
-        if g.net_ns_id != net_ns_id {
+        if g.net_ns_id != net_ns_id || !g.place.hears(rx) || (g.checks && !sum_is_right) {
             continue;
         }
         let w = (typ / 32) as usize;
@@ -191,14 +342,31 @@ pub fn on_rx_on(
                 continue;
             }
         }
+        let mut msg = msg.clone();
+        if let Some(filter) = g.sk_filter.clone() {
+            // The program runs without the lock.
+            drop(g);
+            match rx.kept_by(&filter, net_ns_id, NEXT_HEADER_ICMPV6, body) {
+                0 => continue,
+                kept => msg.body.truncate(kept),
+            }
+            g = arc.lock();
+        }
         // Cap the queue to 64 messages; oldest drops.
         if g.queue.len() >= 64 {
             g.queue.pop_front();
         }
-        g.queue.push_back(msg.clone());
+        g.queue.push_back(msg);
         g.readiness.set(crate::raw_sock::POLL_IN, 0);
         g.readiness.notify(crate::raw_sock::POLL_IN);
     }
+}
+
+/// The next inbound message, which stays there (MSG_PEEK).
+pub fn peek_msg(id: u32) -> Option<Icmp6Msg> {
+    let arc = SOCKS.lock().get(&id).cloned()?;
+    let msg = arc.lock().queue.front().cloned();
+    msg
 }
 
 /// Take the next inbound message. Returns `None` if the queue is empty.
