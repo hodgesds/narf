@@ -59,6 +59,7 @@ pub mod hibernate;
 pub mod iosf_mbi;
 pub mod laptop_state;
 pub mod lps0;
+pub mod lpss_iosf;
 pub mod mem_sleep;
 pub mod monitor;
 pub mod nonboot_cpu;

@@ -87,6 +87,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::PhysAddr;
 use narf_power::acpi_device_pm::{acpi_dev_resume, acpi_dev_suspend};
 use narf_power::device_pm::{DevicePmError, DevicePmOps};
+use narf_power::lpss_iosf;
 
 use crate::{SpiBus, SpiError, SpiMode};
 
@@ -556,6 +557,9 @@ impl DevicePmOps for LpssSpiPm {
         }
         drop(private);
         let status = self.acpi.as_deref().map_or(0, acpi_dev_suspend);
+        if self.acpi.is_some() {
+            lpss_iosf::enter_d3_state();
+        }
         if status != 0 {
             // The core does not resume a device whose late suspend failed.
             let _ = self.resume_early();
@@ -567,6 +571,7 @@ impl DevicePmOps for LpssSpiPm {
     /// `acpi_lpss_resume`.
     fn resume_early(&self) -> Result<(), DevicePmError> {
         if let Some(path) = &self.acpi {
+            lpss_iosf::exit_d3_state();
             if acpi_dev_resume(path) != 0 {
                 return Err(DevicePmError::DriverError);
             }
@@ -658,6 +663,7 @@ fn probe_one(path: &str, variant: LpssVariant) -> Option<()> {
         return None;
     }
     crate::registry::register_unique(drv.clone());
+    lpss_iosf::init();
     let pm = LpssSpiPm {
         spi: drv,
         acpi: Some(path.to_string()),

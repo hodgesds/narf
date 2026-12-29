@@ -35,6 +35,7 @@ use narf_lib::sync::OnceLock;
 use narf_power::acpi_pm_domain::{AcpiCompanion, Wake};
 use narf_power::device_pm::{DevicePmError, DevicePmOps};
 use narf_power::iosf_mbi::{PmicAccess, PmicBus};
+use narf_power::lpss_iosf;
 use narf_power::runtime_pm::{
     active_auto, RpmActiveRef, RpmEnv, RpmError, RpmFuture, RpmStatus, RuntimePmDevice,
     RuntimePmOps,
@@ -233,25 +234,37 @@ pub(crate) fn disable<R: DwRegs>(regs: &R) {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Power {
     pub(crate) acpi: Option<AcpiCompanion>,
+    /// It belongs to an LPSS that `drivers/acpi/x86/lpss.c` drives, whose DMA
+    /// controllers follow the other devices.
+    pub(crate) lpss: bool,
 }
 
 impl Power {
     pub(crate) fn acpi(path: &str) -> Self {
         Self {
             acpi: Some(AcpiCompanion::new(path)),
+            lpss: false,
         }
     }
 
     /// `acpi_dev_suspend`. With `wakeup` the device may signal that it wants to run
     /// again.
     fn down(&self, wakeup: bool) -> bool {
-        self.acpi
+        let done = self
+            .acpi
             .as_ref()
-            .is_none_or(|acpi| acpi.suspend(wakeup, Wake::default()).is_ok())
+            .is_none_or(|acpi| acpi.suspend(wakeup, Wake::default()).is_ok());
+        if self.lpss {
+            lpss_iosf::enter_d3_state();
+        }
+        done
     }
 
     /// `acpi_dev_resume`. A failure shows in [`DwSleep::start`].
     pub(crate) fn up(&self) {
+        if self.lpss {
+            lpss_iosf::exit_d3_state();
+        }
         if let Some(acpi) = &self.acpi {
             let _ = acpi.resume();
         }

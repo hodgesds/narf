@@ -39,6 +39,9 @@ const WRITE_BIT: u32 = 0x0100_0000;
 pub const UNIT_PMC: u8 = 0x04;
 /// `BT_MBI_UNIT_GFX`, which is the business of a graphics driver.
 const UNIT_GFX: u8 = 0x06;
+/// `MBI_CFG_WRITE`, `MBI_CR_WRITE`.
+pub const CFG_WRITE: u8 = 0x05;
+pub const CR_WRITE: u8 = 0x07;
 /// `MBI_REG_READ`, `MBI_REG_WRITE`.
 pub const REG_READ: u8 = 0x10;
 pub const REG_WRITE: u8 = 0x11;

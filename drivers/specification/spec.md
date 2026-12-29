@@ -576,6 +576,9 @@ registration, and the register cache across suspend.
   (`_SEM`, `i2c-designware-baytrail.c`). The driver gets the bus from it
   (`narf_power::iosf_mbi`) for a transfer and whenever it programs the controller.
   Such a controller is never stopped at run time.
+- An LPSS controller that sleeps on these two chips takes the DMA controllers of the
+  LPSS with it if it is the last one, and wakes them before itself
+  (`narf_power::lpss_iosf`).
 - The PSP uses the bus of an `AMDI0019` too (`amdpsp`,
   `i2c-designware-amdpsp.c`). A transfer gets it from the PSP and keeps it for
   100 ms. While the PSP uses it, the CPU asks again every 25 ms, for up to 10 s.

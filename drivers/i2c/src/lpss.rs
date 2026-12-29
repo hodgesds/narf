@@ -73,6 +73,7 @@ use narf_lib::mutex::Mutex as AsyncMutex;
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use narf_memory::PhysAddr;
 use narf_power::iosf_mbi::PmicBus;
+use narf_power::lpss_iosf;
 use narf_power::runtime_pm::{RuntimePmDevice, SchedulerEnv};
 use narf_scheduler::{block_on_spin, responsive_spin_until};
 
@@ -945,6 +946,14 @@ pub fn probe_all() -> usize {
     count
 }
 
+/// `acpi_dev_uid_to_integer`, with 0 for what is no number.
+fn uid_number(uid: &narf_aml::Value) -> u64 {
+    match uid {
+        narf_aml::Value::String(text) => text.parse().unwrap_or(0),
+        number => number.as_integer(),
+    }
+}
+
 fn probe_one(hid: &str, path: &str) -> Option<()> {
     use core::fmt::Write;
 
@@ -997,6 +1006,8 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
             narf_console::Writer,
             "  lpss-i2c: {path}: I2C bus managed by PUNIT"
         );
+        let uid = narf_aml::eval::evaluate_object(&format!("{path}._UID"), &[]);
+        lpss_iosf::ignore_shared_i2c(uid.map_or(0, |uid| uid_number(&uid)));
         Some(bus)
     } else {
         None
@@ -1022,8 +1033,12 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
 
     // The ACPI PM domain powers the device on before the probe
     // (acpi_lpss_activate).
-    let power = Power::acpi(path);
+    let mut power = Power::acpi(path);
     power.up();
+    power.lpss = matches!(wrapper, Wrapper::Acpi { .. });
+    if power.lpss {
+        lpss_iosf::init();
+    }
     wrapper.wait_d3_to_d0();
 
     let irq_vec = res.gsi.and_then(|gsi| try_route_irq(gsi, res.irq_flags));
