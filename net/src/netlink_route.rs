@@ -4067,7 +4067,8 @@ fn apply_mutation(
             if !authority.net_admin {
                 return Err(EPERM);
             }
-            dump::fdb_apply(authority.net_ns_id, request, hdr.msg_type == RTM_NEWNEIGH)
+            let add = hdr.msg_type == RTM_NEWNEIGH;
+            dump::fdb_apply(authority.net_ns_id, request, add, msg)
         }
         RTM_NEWNEIGH | RTM_DELNEIGH => {
             if request.len() < NLMSG_HDRLEN + 12 {

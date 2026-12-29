@@ -387,8 +387,19 @@ pub const IFLA_VXLAN_GBP: u16 = 26;
 /// unicast remote as `IFLA_VXLAN_GROUP` with a unicast address.
 const IFLA_VXLAN_REMOTE: u16 = IFLA_VXLAN_GROUP;
 
-/// MAC to remote address.
-type VxlanFdb = Fdb<[u8; 4]>;
+pub(crate) mod object;
+
+/// Where frames to an address go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Remote {
+    /// The other end of the tunnel.
+    Ip([u8; 4]),
+    /// The other ends that a group of next hop objects has ([`object`]), with the state
+    /// that the entry was given.
+    Object { id: u32, state: u16 },
+}
+
+type VxlanFdb = Fdb<Remote>;
 
 #[derive(Clone, Debug)]
 struct VxlanDev {
@@ -780,7 +791,12 @@ fn vxlan_hard_start_xmit(
     } else {
         iface::lookup_uid(dev.link).ok_or(())?.ifindex
     };
-    let dst_ip = dev.fdb.lookup(&dst_mac).or(dev.remote).ok_or(())?;
+    let (dst_ip, own_port) = match object::lookup(&dev.fdb, &dst_mac) {
+        Some(Remote::Object { id, .. }) => object::select(dev.net_ns_id, id, frame).ok_or(())?,
+        Some(Remote::Ip(ip)) => (ip, None),
+        None => (dev.remote.ok_or(())?, None),
+    };
+    let dst_port = own_port.unwrap_or(dev.params.dst_port);
     let header = encode_header(dev.params.vni).ok_or(())?;
     let mut payload = Vec::with_capacity(HEADER_LEN + frame.len());
     payload.extend_from_slice(&header);
@@ -806,7 +822,7 @@ fn vxlan_hard_start_xmit(
     crate::udp_sock::udp_send_from(
         dev.net_ns_id,
         src_port,
-        crate::udp_sock::SocketAddrV4::new(dst_ip, dev.params.dst_port),
+        crate::udp_sock::SocketAddrV4::new(dst_ip, dst_port),
         &payload,
         &options,
         None,
@@ -851,7 +867,8 @@ pub fn encap_rcv_v4(
         // `vxlan_snoop`.
         let src_mac: [u8; 6] = inner[6..12].try_into().unwrap();
         if src_mac[0] & 1 == 0 {
-            fdb.learn(src_mac, src_ip, l2_fdb::now_ms(), limits(&params));
+            let remote = Remote::Ip(src_ip);
+            fdb.learn(src_mac, remote, l2_fdb::now_ms(), limits(&params));
         }
     }
     if let Some(ndev) = iface::lookup(&name).filter(|d| d.link_up) {
@@ -905,7 +922,7 @@ fn fdb_of(name: &str) -> Option<(TcbArc<VxlanFdb>, FdbLimits)> {
 /// table holds `IFLA_VXLAN_LIMIT` entries.
 pub fn vxlan_fdb_add(name: &str, mac: [u8; 6], dst: [u8; 4]) -> Result<(), i32> {
     let (fdb, limits) = fdb_of(name).ok_or(ENODEV)?;
-    if fdb.set(mac, dst, true, limits) {
+    if fdb.set(mac, Remote::Ip(dst), true, limits) {
         Ok(())
     } else {
         Err(ENOSPC)
@@ -922,14 +939,17 @@ pub fn vxlan_fdb_del(name: &str, mac: [u8; 6]) -> Result<(), i32> {
     }
 }
 
-/// FDB dump: (mac, dst, static).
+/// FDB dump: (mac, dst, static). Those of [`object::entries`] are apart.
 pub fn vxlan_fdb_dump(name: &str) -> Vec<([u8; 6], [u8; 4], bool)> {
     let Some((fdb, _)) = fdb_of(name) else {
         return Vec::new();
     };
     fdb.dump()
         .into_iter()
-        .map(|(mac, e)| (mac, e.dst, e.is_static))
+        .filter_map(|(mac, e)| match e.dst {
+            Remote::Ip(dst) => Some((mac, dst, e.is_static)),
+            Remote::Object { .. } => None,
+        })
         .collect()
 }
 

@@ -1618,6 +1618,13 @@ RTM_GETNEXTHOPBUCKET shows one bucket, or dumps them by group, member, device or
 A packet reads its bucket without a lock. The buckets change with the lock of the
 namespace's objects held, one group at a time.
 
+**Addresses behind a tunnel** (`vxlan::object`). An entry of a vxlan device's forwarding
+table leads to a group of the other ends of tunnels in place of a remote (NDA_NH_ID,
+`bridge fdb add ... nhid`), of the family of the device's own remote (`EAFNOSUPPORT`).
+Each flow goes to the end that its hash falls to, and to the UDP port of that if it has
+one (NHA_DST_PORT). The entry is not learned over, does not age, takes only another
+group in place of the first, and goes with the group (`vxlan_nexthop_event`).
+
 **Routes through an object.** RTA_NH_ID gives a route of either family the next hops
 of an object, in place of a device, a gateway or RTA_MULTIPATH; with one of these, or
 where there is no such object, the request is `EINVAL`, as it is for an object that

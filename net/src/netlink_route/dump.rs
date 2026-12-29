@@ -103,6 +103,8 @@ pub enum Pol {
     MinS32(i32),
     /// `NLA_POLICY_MAX(NLA_U32, max)`.
     MaxU32(u32),
+    /// `NLA_POLICY_MIN(NLA_BE16, min)`.
+    MinBe16(u16),
     /// `NLA_POLICY_MASK(NLA_U32, mask)`.
     MaskU32(u32),
     Flag,
@@ -124,7 +126,7 @@ impl Pol {
     fn exact_len(self) -> usize {
         match self {
             Pol::U8 => 1,
-            Pol::U16 => 2,
+            Pol::U16 | Pol::MinBe16(_) => 2,
             Pol::U32 | Pol::S32 | Pol::MinU32(_) | Pol::MinS32(_) => 4,
             Pol::MaxU32(_) | Pol::MaskU32(_) => 4,
             _ => 0,
@@ -284,7 +286,7 @@ fn validate_nla(
                 return fail(ERANGE);
             }
         }
-        Pol::MaxU32(_) | Pol::MaskU32(_) => {
+        Pol::MaxU32(_) | Pol::MaskU32(_) | Pol::MinBe16(_) => {
             if attrlen < exact {
                 return fail(ERANGE);
             }
@@ -302,6 +304,10 @@ fn validate_nla(
             Err(ERANGE)
         }
         Pol::MaxU32(max) if read_u32(data, 0) > max => {
+            extack.set_attr("integer out of range", attr_off);
+            Err(ERANGE)
+        }
+        Pol::MinBe16(min) if u16::from_be(read_u16(data, 0)) < min => {
             extack.set_attr("integer out of range", attr_off);
             Err(ERANGE)
         }
@@ -2114,10 +2120,26 @@ fn dump_tclass(d: &mut Dump<'_>) -> Result<(), i32> {
 
 const NDA_DST: u16 = 1;
 const NDA_LLADDR: u16 = 2;
+const NDA_NH_ID: u16 = 13;
 const NTF_SELF: u8 = 0x02;
 const NTF_MASTER: u8 = 0x04;
 const NUD_PERMANENT: u16 = 0x80;
 const RTM_NEWNEIGH: u16 = 28;
+
+/// Where the frames to an address behind a tunnel go.
+enum FdbDst {
+    Ip([u8; 4]),
+    /// NDA_NH_ID.
+    Object(u32),
+}
+
+fn fdb_state(is_static: bool) -> u16 {
+    if is_static {
+        NUD_PERMANENT
+    } else {
+        NUD_REACHABLE
+    }
+}
 
 /// One `RTM_NEWNEIGH` of the bridge family (`br_fdb_fill_info`).
 fn fdb_message(
@@ -2125,19 +2147,14 @@ fn fdb_message(
     ifindex: u32,
     master: Option<u32>,
     mac: [u8; 6],
-    dst: Option<[u8; 4]>,
-    is_static: bool,
+    dst: Option<FdbDst>,
+    state: u16,
 ) -> Vec<u8> {
     let mut body = Vec::new();
     body.push(AF_BRIDGE);
     body.push(0);
     body.extend_from_slice(&0u16.to_ne_bytes());
     body.extend_from_slice(&(ifindex as i32).to_ne_bytes());
-    let state = if is_static {
-        NUD_PERMANENT
-    } else {
-        NUD_REACHABLE
-    };
     body.extend_from_slice(&state.to_ne_bytes());
     body.push(if master.is_some() {
         NTF_MASTER
@@ -2145,10 +2162,13 @@ fn fdb_message(
         NTF_SELF
     });
     body.push(0);
-    if let Some(dst) = dst {
+    if let Some(FdbDst::Ip(dst)) = dst {
         push_rtattr(&mut body, NDA_DST, &dst);
     }
     push_rtattr(&mut body, NDA_LLADDR, &mac);
+    if let Some(FdbDst::Object(id)) = dst {
+        push_rtattr(&mut body, NDA_NH_ID, &id.to_ne_bytes());
+    }
     if let Some(master) = master {
         push_rtattr(&mut body, NDA_MASTER as u16, &master.to_ne_bytes());
     }
@@ -2183,7 +2203,7 @@ fn dump_fdb(d: &mut Dump<'_>) -> Result<(), i32> {
                 Some(link.ifindex),
                 mac,
                 None,
-                is_static,
+                fdb_state(is_static),
             ));
         }
         for (mac, dst, is_static) in crate::vxlan::vxlan_fdb_dump(&link.name) {
@@ -2192,9 +2212,13 @@ fn dump_fdb(d: &mut Dump<'_>) -> Result<(), i32> {
                 link.ifindex,
                 None,
                 mac,
-                Some(dst),
-                is_static,
+                Some(FdbDst::Ip(dst)),
+                fdb_state(is_static),
             ));
+        }
+        for (mac, id, state) in crate::vxlan::object::entries(&link.name) {
+            let dst = Some(FdbDst::Object(id));
+            messages.push(fdb_message(d.seq, link.ifindex, None, mac, dst, state));
         }
         d.push_rest(messages.into_iter(), 0)?;
         d.place.index = 0;
@@ -2580,8 +2604,13 @@ fn nested_attrs(payload: &[u8]) -> Vec<(u16, &[u8])> {
 
 /// `rtnl_fdb_add` / `rtnl_fdb_del` (`bridge fdb add/del`): a bridge
 /// entry by its port and master, or a vxlan entry by its device and
-/// destination.
-pub fn fdb_apply(net_ns_id: u64, request: &[u8], add: bool) -> Result<(), i32> {
+/// destination, which is a remote or a group of next hop objects.
+pub fn fdb_apply(
+    net_ns_id: u64,
+    request: &[u8],
+    add: bool,
+    msg: &mut Option<&'static str>,
+) -> Result<(), i32> {
     if !has_payload(request, NDMSG_LEN) {
         return Err(EINVAL);
     }
@@ -2590,8 +2619,16 @@ pub fn fdb_apply(net_ns_id: u64, request: &[u8], add: bool) -> Result<(), i32> {
     let mut mac = None;
     let mut master = None;
     let mut dst = None;
+    let mut nh_id = None;
+    let mut has_dst = false;
     for (kind, payload) in request_attrs(request, NDMSG_LEN) {
+        // NDA_DST, NDA_PORT, NDA_VNI, NDA_IFINDEX.
+        has_dst |= matches!(kind, NDA_DST | 6..=8);
         match kind {
+            NDA_NH_ID if payload.len() == 4 => {
+                nh_id = payload.first_chunk::<4>().map(|b| u32::from_ne_bytes(*b))
+            }
+            NDA_NH_ID => return Err(EINVAL),
             NDA_LLADDR if payload.len() == 6 => mac = <[u8; 6]>::try_from(payload).ok(),
             9 if payload.len() == 4 => {
                 // NDA_MASTER
@@ -2603,7 +2640,29 @@ pub fn fdb_apply(net_ns_id: u64, request: &[u8], add: bool) -> Result<(), i32> {
     }
     let mac = mac.ok_or(EINVAL)?;
     let dev = crate::iface::by_index_in(net_ns_id, ifindex).ok_or(ENODEV)?;
+    let nlflags = read_u16(request, 6);
+    if nh_id.is_some() && has_dst {
+        // `vxlan_fdb_parse`.
+        *msg = Some("DST, VNI, ifindex and port are mutually exclusive with NH_ID");
+        return Err(EINVAL);
+    }
+    let is_vxlan = crate::vxlan::is_vxlan(&dev.name);
+    if let Some(id) = nh_id.filter(|id| is_vxlan && add && *id != 0) {
+        if state & (NUD_PERMANENT | NUD_REACHABLE) == 0 {
+            return Err(EINVAL);
+        }
+        return crate::vxlan::object::add(&dev.name, mac, id, state, nlflags, msg);
+    }
+    // Deleted without what it leads to.
+    if is_vxlan && !add && dst.is_none() && master.is_none() {
+        return crate::vxlan::vxlan_fdb_del(&dev.name, mac);
+    }
     if let Some(dst) = dst {
+        if add {
+            if let Some(done) = crate::vxlan::object::instead_of(&dev.name, &mac, nlflags) {
+                return done;
+            }
+        }
         return if add {
             crate::vxlan::vxlan_fdb_add(&dev.name, mac, dst)
         } else {

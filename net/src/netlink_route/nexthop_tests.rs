@@ -203,6 +203,7 @@ fn an_object_needs_room_once() -> TestResult {
             onlink: false,
             blackhole: false,
             fdb: true,
+            dst_port: 0,
         })
     };
     let group = |ids: &[u32]| What::Group {
@@ -438,3 +439,133 @@ fn an_object_goes_with_its_device() -> TestResult {
     result
 }
 kernel_test_in!("net/nexthop", an_object_goes_with_its_device);
+
+/// An address behind a tunnel leads to a group of ends (NDA_NH_ID), each flow to one of
+/// them and to the port of that, and goes with the group (`vxlan_fdb_nh_update`,
+/// `vxlan_fdb_nh_path_select`, `vxlan_nexthop_event`).
+fn an_address_behind_a_tunnel_goes_with_its_group() -> TestResult {
+    use crate::vxlan::{object, IFLA_VXLAN_ID, IFLA_VXLAN_PORT};
+    const NET: u64 = 0x6e73_729d;
+    const DEV: &str = "nhvxlan0";
+    const NDA_NH_ID: u16 = 13;
+    const OTHER: [u8; 4] = [192, 0, 2, 2];
+    let mac = |i: u8| [0x02, 0, 0, 0xfd, 0, i];
+    let run = || -> Result<(), &'static str> {
+        let mut data = Vec::new();
+        push_rtattr(&mut data, IFLA_VXLAN_ID, &77u32.to_ne_bytes());
+        push_rtattr(&mut data, IFLA_VXLAN_PORT, &4789u16.to_be_bytes());
+        let ops = link_ops::rtnl_link_ops_get("vxlan").ok_or("no vxlan kind")?;
+        let req = link_ops::LinkReq {
+            ifname: Some(DEV),
+            net_ns_id: NET,
+            ..link_ops::LinkReq::default()
+        };
+        (ops.newlink)(&req, Some(&data)).map_err(|_| "no vxlan device")?;
+        let ifindex = crate::iface::ifindex_of(DEV).ok_or("no vxlan device")?;
+        const FLAG: &[u8] = &[];
+        let port = 4790u16.to_be_bytes();
+        let end = |family: u8, id: u32, router: &[u8], more: &[(u16, &[u8])]| {
+            let mut attrs = alloc::vec![(NHA_FDB, FLAG), (NHA_GATEWAY, router)];
+            attrs.extend_from_slice(more);
+            add(NET, CREATE, &body(family, false, id, &attrs))
+        };
+        let group = |id: u32, members: &[(u32, u16)]| {
+            let members = entries(members);
+            let attrs = [(NHA_GROUP, &members[..]), (NHA_FDB, FLAG)];
+            add(NET, CREATE, &body(0, false, id, &attrs))
+        };
+        const NHA_DST_PORT: u16 = 18;
+        let made = [
+            end(AF_INET, 1, &ROUTER, &[]),
+            end(AF_INET, 2, &OTHER, &[(NHA_DST_PORT, &port)]),
+            end(AF_INET6, 3, &ROUTER6, &[]),
+            end(AF_INET, 4, &ROUTER, &[(NHA_DST_PORT, &[0; 2])]),
+            group(10, &[(1, 1), (2, 1)]),
+            group(11, &[(3, 1)]),
+        ];
+        if made != [0, 0, 0, -(narf_lib::errno::ERANGE as i32), 0, 0] {
+            return Err("the ends of tunnels are not taken as in Linux");
+        }
+        let shown = get(NET, 2).ok_or("an object is not shown")?;
+        // RT_SCOPE_LINK.
+        if find_rtattr(&shown, HDR, NHA_DST_PORT).as_deref() != Some(&port[..])
+            || shown[NLMSG_HDRLEN + 1] != 253
+        {
+            return Err("the port of an end is not shown");
+        }
+        let ask = |msg_type: u16, flags: u16, mac: [u8; 6], attrs: &[(u16, &[u8])]| {
+            let mut body = alloc::vec![dump::AF_BRIDGE, 0, 0, 0];
+            body.extend_from_slice(&ifindex.to_ne_bytes());
+            // NUD_PERMANENT, NTF_SELF.
+            body.extend_from_slice(&[0x80, 0, 2, 0]);
+            push_rtattr(&mut body, NDA_LLADDR, &mac);
+            for (kind, value) in attrs {
+                push_rtattr(&mut body, *kind, value);
+            }
+            request_in(NET, msg_type, flags, &body)
+        };
+        let through = |id: u32| id.to_ne_bytes();
+        let new = |flags: u16, i: u8, id: u32| {
+            let id = through(id);
+            ask(RTM_NEWNEIGH, flags, mac(i), &[(NDA_NH_ID, &id)])
+        };
+        let ten = through(10);
+        let both = [(NDA_NH_ID, &ten[..]), (NDA_DST, &ROUTER[..])];
+        let refused = [
+            ask(RTM_NEWNEIGH, CREATE, mac(1), &both),
+            new(CREATE, 1, 9),
+            new(CREATE, 1, 1),
+            new(CREATE, 1, 11),
+            new(0, 1, 10),
+        ];
+        let family = -(narf_lib::errno::EAFNOSUPPORT as i32);
+        if refused != [-EINVAL, -EINVAL, -EINVAL, family, -ENOENT] {
+            return Err("an address leads to an object that is no group of ends");
+        }
+        let taken = [
+            new(CREATE, 1, 10),
+            new(CREATE, 1, 10),
+            ask(RTM_NEWNEIGH, CREATE, mac(2), &[(NDA_DST, &ROUTER)]),
+            new(NLM_F_CREATE | NLM_F_REPLACE, 2, 10),
+        ];
+        if taken != [0, -EEXIST, 0, -EOPNOTSUPP] {
+            return Err("an address does not lead to its group");
+        }
+        if object::entries(DEV) != [(mac(1), 10, 0x80)] {
+            return Err("the entries of a device are not as they were given");
+        }
+        // Each flow, here by its UDP port, has one of the two.
+        let mut seen = [0u32; 2];
+        for i in 0..1000u16 {
+            let mut frame = [0u8; 42];
+            frame[12..15].copy_from_slice(&[0x08, 0, 0x45]);
+            frame[16..18].copy_from_slice(&28u16.to_be_bytes());
+            frame[23] = 17;
+            frame[26..34].copy_from_slice(&[10, 0, 0, 1, 10, 0, 0, 2]);
+            frame[34..36].copy_from_slice(&(1000 + i).to_be_bytes());
+            match object::select(NET, 10, &frame) {
+                Some((ip, None)) if ip == ROUTER => seen[0] += 1,
+                Some((ip, Some(4790))) if ip == OTHER => seen[1] += 1,
+                _ => return Err("a frame goes to no end of the group"),
+            }
+        }
+        if seen.iter().any(|count| *count < 300) {
+            return Err("the ends do not share the flows");
+        }
+        if del(NET, 10) != 0 || !object::entries(DEV).is_empty() {
+            return Err("an address outlived its group");
+        }
+        Ok(())
+    };
+    crate::create_network_namespace(NET);
+    let result = run();
+    crate::release_network_namespace(NET);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "net/nexthop",
+    an_address_behind_a_tunnel_goes_with_its_group
+);

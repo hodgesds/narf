@@ -60,6 +60,8 @@ pub(crate) struct Info {
     pub(crate) blackhole: bool,
     /// `fdb_nh`: the address of a tunnel's other end, for no route.
     pub(crate) fdb: bool,
+    /// Its UDP port, 0 for that of the tunnel's device.
+    pub(crate) dst_port: u16,
 }
 
 impl Info {
@@ -265,6 +267,11 @@ impl Shape {
             Self::Single(_) => 1,
             Self::Group(group) => 1 + group.members.len(),
         }
+    }
+
+    /// `nexthop_has_v4`: a group with an IPv4 member.
+    pub(crate) fn has_v4(&self) -> bool {
+        matches!(self, Self::Group(_)) && self.infos().any(|info| info.family == AF_INET)
     }
 
     /// `nexthop_is_blackhole`.
@@ -982,8 +989,13 @@ pub(crate) fn for_route(net_ns_id: u64, id: u32) -> Option<TcbArc<Nexthop>> {
 }
 
 /// `__remove_nexthop_fib`: the routes through those of `changed` that are gone go too,
-/// and those through the others hear of it.
+/// and those through the others hear of it. So do the addresses behind a tunnel.
 pub(crate) fn forget_routes(net_ns_id: u64, changed: &[Changed]) {
+    for gone in changed.iter().filter(|nh| nh.gone) {
+        if matches!(&gone.shown.shape, Shape::Group(group) if group.fdb) {
+            crate::vxlan::object::forget(net_ns_id, gone.shown.id);
+        }
+    }
     let has = |gone: bool| changed.iter().any(|nh| nh.routed && nh.gone == gone);
     if has(true) {
         crate::route::forget_objects(net_ns_id);

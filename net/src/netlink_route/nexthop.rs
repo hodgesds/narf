@@ -43,6 +43,7 @@ pub(super) const NHA_OP_FLAGS: u16 = 14;
 const NHA_GROUP_STATS: u16 = 15;
 const NHA_HW_STATS_ENABLE: u16 = 16;
 const NHA_HW_STATS_USED: u16 = 17;
+const NHA_DST_PORT: u16 = 18;
 
 /// `NHA_RES_GROUP_*`. The times are in hundredths of a second, as all that follow.
 const RES_GROUP_BUCKETS: u16 = 1;
@@ -80,7 +81,7 @@ const NEXTHOP_GROUP: u32 = 1 << (32 - 1);
 
 /// `rtm_nh_policy_new`.
 const NEW_POLICY: dump::Policy = dump::Policy {
-    maxtype: NHA_HW_STATS_ENABLE,
+    maxtype: NHA_DST_PORT,
     strict_start: 0,
     entry: |ty| match ty {
         NHA_ID | NHA_OIF => dump::Pol::U32,
@@ -89,6 +90,7 @@ const NEW_POLICY: dump::Policy = dump::Policy {
         NHA_BLACKHOLE | NHA_FDB => dump::Pol::Flag,
         NHA_ENCAP | NHA_RES_GROUP => dump::Pol::Nested,
         NHA_HW_STATS_ENABLE => dump::Pol::MaxU32(1),
+        NHA_DST_PORT => dump::Pol::MinBe16(1),
         _ => dump::Pol::Unspec(0),
     },
 };
@@ -305,6 +307,12 @@ fn config(
             return refuse(msg, "Unsupported nexthop flags in ancillary header");
         }
     }
+    if has(NHA_DST_PORT) && !(has(NHA_FDB) && has(NHA_GATEWAY)) {
+        return refuse(
+            msg,
+            "Destination port can only be set on fdb nexthops that have a gateway",
+        );
+    }
     let what = if let Some(raw) = attrs.raw(NHA_GROUP) {
         if family != 0 {
             return refuse(msg, "Invalid family for group");
@@ -362,6 +370,7 @@ fn group(attrs: &Attrs<'_>, raw: &[u8], msg: &mut Option<&'static str>) -> Resul
         NHA_GATEWAY,
         NHA_ENCAP_TYPE,
         NHA_ENCAP,
+        NHA_DST_PORT,
     ];
     let has = |kind: u16| attrs.raw(kind).is_some();
     if others.into_iter().any(has) || (!is_resilient && has(NHA_RES_GROUP)) {
@@ -417,6 +426,7 @@ fn single(
         onlink: flags & RTNH_F_ONLINK != 0,
         blackhole,
         fdb,
+        dst_port: attrs.u16(NHA_DST_PORT).map_or(0, u16::from_be),
     };
     if blackhole {
         if [NHA_GATEWAY, NHA_OIF, NHA_ENCAP, NHA_ENCAP_TYPE]
@@ -781,8 +791,9 @@ pub(super) fn build(shown: &Shown, msg_type: u16, flags: u16, seq: u32, op_flags
         Shape::Group(_) => (0, 0, 0),
         Shape::Single(info) => {
             let scope = match info.gateway {
-                _ if info.blackhole || info.fdb => 0,
-                None if info.family == AF_INET => RT_SCOPE_HOST,
+                _ if info.blackhole => 0,
+                // `nexthop_create`: nobody looks for the way to the end of a tunnel.
+                None if info.family == AF_INET && !info.fdb => RT_SCOPE_HOST,
                 _ => RT_SCOPE_LINK,
             };
             let onlink = if info.onlink { RTNH_F_ONLINK } else { 0 };
@@ -799,6 +810,9 @@ pub(super) fn build(shown: &Shown, msg_type: u16, flags: u16, seq: u32, op_flags
                 push_rtattr(&mut body, NHA_BLACKHOLE, &[]);
             } else if info.fdb {
                 push_rtattr(&mut body, NHA_FDB, &[]);
+                if info.dst_port != 0 {
+                    push_rtattr(&mut body, NHA_DST_PORT, &info.dst_port.to_be_bytes());
+                }
             } else {
                 push_rtattr(&mut body, NHA_OIF, &info.ifindex.to_ne_bytes());
             }
