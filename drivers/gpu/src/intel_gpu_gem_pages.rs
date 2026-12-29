@@ -278,6 +278,7 @@ pub(super) fn register(table: &TcbArc<HandleTable>) -> Result<(), FsError> {
     if !REGISTERED.swap(true, Ordering::AcqRel) {
         narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
             name: "intel-gem",
+            holds: narf_memory::reclaim::Holds::Other,
             count: |_| UNNEEDED.load(Ordering::Acquire),
             // A piece of write-combining pages goes whole.
             scan: |_, pages| shrink(pages).min(pages),
