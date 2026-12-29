@@ -299,7 +299,8 @@ impl NodeCache {
         }
     }
 
-    /// Bytes both generations hold.
+    /// Test-only: bytes both generations hold.
+    #[cfg(feature = "kernel-test")]
     fn bytes(&self) -> usize {
         self.young_bytes.total() + self.old_bytes.total()
     }
@@ -393,17 +394,20 @@ impl NodeCache {
         }
     }
 
+    /// Test-only: [`Self::shrink_on`] for every NUMA node.
+    #[cfg(feature = "kernel-test")]
+    fn shrink(&mut self, max_bytes: usize) -> usize {
+        self.shrink_on(&ReclaimCtx::global(0), max_bytes)
+    }
+
     /// Give back at most `max_bytes` (the shrinker's share): the old
     /// generation first, whose nodes nothing has used since the last
     /// turn-over, then the young one. Returns the bytes released.
     ///
     /// Allocation-free. Dropping an entry does not move the epoch: what is
     /// left is still current, and a fill in flight may still publish.
-    fn shrink(&mut self, max_bytes: usize) -> usize {
-        self.shrink_on(&ReclaimCtx::global(0), max_bytes)
-    }
-
-    /// [`Self::shrink`], with a NUMA node in `ctx` only of what lies there.
+    ///
+    /// With a NUMA node in `ctx` only of what lies there.
     fn shrink_on(&mut self, ctx: &ReclaimCtx, max_bytes: usize) -> usize {
         let mut freed = 0;
         let mut looks = LOOK;
