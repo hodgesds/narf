@@ -2453,10 +2453,11 @@ nothing. Every mount shows them (`,nsdelegate,…`). With `nsdelegate`, a file
 opened inside a cgroup namespace gets `EPERM` for a write to any of its namespace
 root's files but `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control`,
 `memory.oom.group` and `memory.reclaim`, and `ENOENT` moving a process whose
-source or destination cgroup is outside its namespace. `favordynmods` and
-`memory_recursiveprot` are recorded and shown only (`cgroup_threadgroup_rwsem` is
+source or destination cgroup is outside its namespace. With `memory_recursiveprot`, what
+children do not claim of the `memory.min` and `memory.low` of the cgroup above them goes
+to all of them. `favordynmods` is recorded and shown only (`cgroup_threadgroup_rwsem` is
 one lock, as in Linux v6.17, and no move waits for a grace
-period; `memory.min`/`memory.low` are not enforced). `cgroup_favordynmods=` on the
+period). `cgroup_favordynmods=` on the
 kernel command line sets `favordynmods` for every mount. `/sys/kernel/cgroup/delegate` and
 `features` list the delegatable files and the accepted options.
 
@@ -2581,7 +2582,9 @@ of files are dropped, after they were unmapped where a program has them. Dirty o
 and are written back meanwhile. A cgroup gets its lists when it is made
 (`lru::memcg_online`), and its pages go to those of its parent when it is removed.
 `memory.min` keeps as much of a cgroup, and `memory.low` as long as others have pages to
-give (`MemcgOps::protection`, `effective_protection`). LINUX-GAP:
+give (`MemcgOps::protection`). A cgroup has as much of its setting as those above it have
+for it: if siblings use more protection than the one above them has, each gets a part by
+what it uses (`effective_protection` of `mm/page_counter.c`). LINUX-GAP:
 there is no throttling beyond that one cycle, and none for
 file I/O by system calls. A refused BPF charge has global reclaim run instead.
 

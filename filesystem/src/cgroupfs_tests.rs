@@ -1463,6 +1463,89 @@ fn smoke_cgroup_memory() -> TestResult {
 #[cfg(feature = "cgroup-memory")]
 kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_memory);
 
+/// `effective_protection`: siblings that use more protection than the cgroup above them has
+/// get a part of it each. What they leave goes to nobody, or to all with
+/// `memory_recursiveprot`. In a pass for the one above, only their own settings count.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_cgroup_memory_protection_is_shared_by_siblings() -> TestResult {
+    use crate::cgroupfs::{memory, root_flags, with_chain_states};
+    const PAGE: u64 = 4096;
+    const PIDS: [u64; 2] = [4_200_000_031, 4_200_000_032];
+    const NAMES: [&str; 2] = ["one", "other"];
+    const PAGES: [u64; 2] = [16, 48];
+    crate::cgroupfs::register_controller(Arc::new(memory::MemoryController));
+    with_root_controller("memory", "t_mem_protection", |above| {
+        if write_attr(above, "cgroup.subtree_control", b"+memory").is_err() {
+            return TestResult::Fail("enable memory on the cgroup above failed");
+        }
+        let flags = root_flags::__set_flags_for_test(0);
+        let mut ids = [0; 2];
+        let mut groups = Vec::new();
+        let outcome = (|| {
+            for (at, name) in NAMES.iter().enumerate() {
+                let Some(Ok(group)) = poll_once(above.mkdir(name)) else {
+                    return Err("mkdir failed");
+                };
+                attach_pid(&group, PIDS[at]).map_err(|_| "attach failed")?;
+                groups.push(group);
+                ids[at] = memory::charge_page_for_test(PIDS[at], PAGES[at] * PAGE)
+                    .map_err(|_| "a charge without a limit was refused")?;
+            }
+            let mut chain = Vec::new();
+            with_chain_states(PIDS[0], "memory", |state| chain.push(state.clone()));
+            let top = chain
+                .get(1)
+                .and_then(|state| state.as_any().downcast_ref::<memory::MemoryState>())
+                .map_or(0, memory::MemoryState::memcg_id);
+            if ids.contains(&0) || top == 0 {
+                return Err("a cgroup has no id");
+            }
+            let set = |group: &Arc<dyn DirOps>, name: &str, pages: u64| {
+                write_attr(group, name, alloc::format!("{}", pages * PAGE).as_bytes())
+                    .map_err(|_| "a protection was refused")
+            };
+            let has = |root| ids.map(|id| memory::protection_for_test(root, id));
+            set(above, "memory.low", 16)?;
+            set(&groups[0], "memory.low", 16)?;
+            set(&groups[1], "memory.low", 16)?;
+            if has(0) != [Some([0, 8]), Some([0, 8])] {
+                return Err("two that claim too much do not get half each");
+            }
+            if has(top) != [Some([0, 16]), Some([0, 16])] {
+                return Err("reclaim for the cgroup above shares its own protection out");
+            }
+            set(&groups[1], "memory.low", 0)?;
+            set(&groups[0], "memory.min", 16)?;
+            if has(0) != [Some([0, 16]), Some([0, 0])] {
+                return Err("one has not what the other left, or what nobody gave it");
+            }
+            set(&groups[0], "memory.low", 4)?;
+            if has(0) != [Some([0, 4]), Some([0, 0])] {
+                return Err("a cgroup has more than it claims");
+            }
+            root_flags::__set_flags_for_test(root_flags::MEMORY_RECURSIVE_PROT);
+            // 12 of 16 pages are left, for 12 and 48 that nobody claims.
+            if has(0) != [Some([0, 4 + 2]), Some([0, 9])] {
+                return Err("memory_recursiveprot does not hand out what is left");
+            }
+            Ok(())
+        })();
+        root_flags::__set_flags_for_test(flags);
+        for (at, name) in NAMES.iter().enumerate() {
+            memory::uncharge_page_for_test(ids[at], PAGES[at] * PAGE);
+            task_exited(PIDS[at]);
+            let _ = poll_once(above.rmdir(name));
+        }
+        let _ = write_attr(above, "cgroup.subtree_control", b"-memory");
+        outcome.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_memory_protection_is_shared_by_siblings
+);
+
 // Regression: every `memory.*` limit file systemd 257 reads back during
 // `cgroup_context_dump` must return its string content with NO read error.
 // `read_attr` returns `None` if any `FileOps::read` yields an `Err` — the
