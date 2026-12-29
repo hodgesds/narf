@@ -1150,7 +1150,8 @@ impl HciTransport for UsbHciTransport {
         // Poll the staged iso-IN TD without waiting, as `recv_acl` polls
         // its bulk-IN TD; its completion wakes the pump. A TD is staged
         // only while a SCO link is up (Linux `btusb_work`).
-        let token = match self.sco_rx.lock().take() {
+        let staged = self.sco_rx.lock().take();
+        let token = match staged {
             Some(token) => token,
             None => {
                 if self.sco_links.lock().is_empty() {

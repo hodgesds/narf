@@ -87,7 +87,7 @@ extern crate alloc;
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceLock;
 
 // ── PCI device ids we recognise ─────────────────────────────────────
 
@@ -773,7 +773,9 @@ impl Smbus {
 
 // ── Driver-match registration ────────────────────────────────────────
 
-static CONTROLLER: IrqSafeSpinLock<Option<Smbus>> = IrqSafeSpinLock::new(None);
+/// Held across a transaction, some milliseconds: so not a spin lock, which would
+/// keep interrupts off for the length of it.
+static CONTROLLER: DeviceLock<Option<Smbus>> = DeviceLock::new(None);
 
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
     // Class match catches all class-0x0C devices; verify subclass

@@ -253,7 +253,8 @@ impl Drop for OpenFileDescription {
                 let _ = ops.disarm_readiness(self.fasync_waiter_id);
             }
         }
-        if let Some(file) = *self.locked_file.lock() {
+        let file = *self.locked_file.lock();
+        if let Some(file) = file {
             locks::remove_description(file, self.lock_owner());
         }
         // `__fput` → `fsnotify_close`: IN_CLOSE_WRITE when the description

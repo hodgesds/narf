@@ -193,6 +193,8 @@ narf_pcie_state 023c89c8
 narf_phc_clock_event b9f44310
 narf_phc_register be975be6
 narf_phc_unregister 06ad64a4
+narf_preempt_disable 654d4288
+narf_preempt_enable 96dcb341
 narf_printk 73fd64f5
 narf_pwm_register_controller abf66fdc
 narf_pwm_unregister_controller b4853558
@@ -208,6 +210,9 @@ narf_register_sdio_driver cbbcba32
 narf_register_usb_driver 1e0ef505
 narf_serial_register_dt 066a7f21
 narf_serial_unregister_dt 24757e9e
+narf_sleep_lock_begin c30a23f3
+narf_sleep_lock_end 3c438ccf
+narf_sleep_lock_wait ee82de29
 narf_smbios_read 8c2e395a
 narf_snd_card_register 9dd1dc98
 narf_snd_card_unregister a1a2311e

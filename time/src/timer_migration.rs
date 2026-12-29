@@ -220,6 +220,11 @@ impl TmigrGroup {
         self.state.lock()
     }
 
+    /// [`Self::lock`] with the lock of a child of this group held.
+    fn lock_above_child(&'static self) -> GGuard {
+        self.state.lock_nested(1)
+    }
+
     fn migr(&self) -> MigrState {
         MigrState::unpack(self.migr_state.load(Ordering::Acquire))
     }
@@ -426,7 +431,7 @@ fn update_events(
             // Child, then parent: no walk can carry an older view of the
             // child up while this one holds the child's lock.
             let mut cg = child.lock();
-            let g = group.lock();
+            let g = group.lock_above_child();
             let first = child.next_groupevt(&mut cg);
             let (nextexp, cpu) =
                 first.map_or((NONE, 0), |e| (e.expires(), e.cpu.load(Ordering::Relaxed)));

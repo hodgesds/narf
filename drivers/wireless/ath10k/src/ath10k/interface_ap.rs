@@ -50,7 +50,9 @@ impl Host {
     }
     fn policy(&self) -> Result<ApPolicy, Error> {
         #[cfg(any(test, feature = "kernel-test"))]
-        if let Some(database) = self.database.lock().clone() {
+        let database = self.database.lock().clone();
+        #[cfg(any(test, feature = "kernel-test"))]
+        if let Some(database) = database {
             return ApPolicy::scoped(database);
         }
         ApPolicy::installed()

@@ -9903,7 +9903,7 @@ impl Drop for MountNamespace {
 #[derive(Debug)]
 enum MountStore {
     /// Private storage, as `copy_mnt_ns` gives an `unshare(CLONE_NEWNS)`.
-    Owned(VfsRegistry),
+    Owned(Box<VfsRegistry>),
     /// `init_mnt_ns` — the live global mount table.
     Registry,
 }
@@ -10191,7 +10191,7 @@ impl MountNamespace {
             id,
             owner,
             copied: new_ids,
-            store: MountStore::Owned(VfsRegistry {
+            store: MountStore::Owned(Box::new(VfsRegistry {
                 inner: IrqSafeSpinLock::new(copied),
                 lookup,
                 mountinfo_generation: core::sync::atomic::AtomicU64::new(1),
@@ -10202,7 +10202,7 @@ impl MountNamespace {
                 entered: core::sync::atomic::AtomicBool::new(false),
                 user_ns: owner_id,
                 ns: id,
-            }),
+            })),
         });
         ns_tree_add(
             id,

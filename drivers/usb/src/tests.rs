@@ -5795,7 +5795,8 @@ impl crate::fingerprint::FpTransport for FakeFpTransport {
             dci,
             data: data_vec.clone(),
         });
-        let n = match *self.bulk_out_short.lock() {
+        let short = *self.bulk_out_short.lock();
+        let n = match short {
             Some(short) => short.min(data_vec.len()),
             None => data_vec.len(),
         };
@@ -5974,7 +5975,8 @@ fn smoke_fp_ctrl_transfer_ioctl() -> TestResult {
     use narf_filesystem::FsError;
     __reset_fp_for_test();
     let idx = __test_register_device(7, FpVendor::Goodix, 3, 2);
-    let dev = match FP_DEVICES.lock().get(idx).cloned() {
+    let registered = FP_DEVICES.lock().get(idx).cloned();
+    let dev = match registered {
         Some(d) => d,
         None => {
             __reset_fp_for_test();
