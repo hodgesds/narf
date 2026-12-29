@@ -458,6 +458,7 @@ fn vfs_writev(ctx: &mut dyn TrapContext, rwf: u64) {
                     ctx.set_return(errno_ret(copy_fs_errno(error)));
                     return;
                 }
+                keep_reset(&endpoint.ops, error);
                 break;
             }
         }

@@ -498,6 +498,8 @@ fn tune_tcb(id: u32, iss: u32, irs: u32, mss: u16, rcvbuf: usize) {
         t.send_buf.unacked_head_seq = iss;
         t.irs = irs;
         t.rcv_nxt = irs;
+        t.opts.our_mss = mss;
+        t.recv_buf.limit = rcvbuf;
         t.first_window_advertised();
         t.snd_wl1 = irs;
         t.snd_wl2 = iss;
@@ -506,9 +508,7 @@ fn tune_tcb(id: u32, iss: u32, irs: u32, mss: u16, rcvbuf: usize) {
         t.opts.our_wscale = TEST_WSCALE;
         t.opts.peer_wscale = TEST_WSCALE;
         t.opts.peer_mss = mss;
-        t.opts.our_mss = mss;
         t.cong.mss = u32::from(mss);
-        t.recv_buf.limit = rcvbuf;
         t.nagle_enabled = false;
     });
 }

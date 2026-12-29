@@ -181,11 +181,16 @@ pub(super) fn desync_ns(net_ns_id: u64, name: &str, room_ns: u64) -> u64 {
 }
 
 /// The MTU that a router advertised: the device sends no longer packets, if it is one
-/// that it can have. Returns whether it is another than before.
-pub(super) fn set_router_mtu(net_ns_id: u64, name: &str, mtu: u32) -> bool {
+/// that it can have, and neither do the routes through it. Returns whether it is another
+/// than before.
+pub(super) fn set_router_mtu(net_ns_id: u64, name: &str, router: [u8; 16], mtu: u32) -> bool {
     let link = iface::lookup_in(net_ns_id, name).map_or(0, |dev| dev.mtu);
-    if (IPV6_MIN_MTU..=link).contains(&mtu) {
-        limit_mtu(net_ns_id, name, i32::try_from(mtu).unwrap_or(i32::MAX));
+    let limit = i32::try_from(mtu).unwrap_or(i32::MAX);
+    if (IPV6_MIN_MTU..=link).contains(&mtu) && sysctl::device_in(net_ns_id, name, Key::Mtu) != limit
+    {
+        limit_mtu(net_ns_id, name, limit);
+        super::route::mtu::router_said(net_ns_id, name, router, mtu);
+        super::route::mtu::device_changed(net_ns_id, name, mtu, mtu);
     }
     with(net_ns_id, name, |state| {
         core::mem::replace(&mut state.ra_mtu, mtu) != mtu
@@ -377,8 +382,7 @@ fn came_up(dev: &NetIfaceSnapshot) {
     make_addresses(dev);
     addrs::dad_run(net_ns_id, name);
     // It may have changed while the device was down.
-    let mtu = i32::try_from(dev.mtu).unwrap_or(i32::MAX);
-    sysctl::set_device_in(net_ns_id, name, Key::Mtu, mtu);
+    take_mtu(dev);
     inet6_link::notify(net_ns_id, name);
 }
 
@@ -394,6 +398,18 @@ pub(super) fn went_down(net_ns_id: u64, name: &str) {
     }
 }
 
+/// `idev->cnf.mtu6` is the MTU of the device, and the routes through it go by that.
+fn take_mtu(dev: &NetIfaceSnapshot) {
+    let (net_ns_id, name) = (dev.net_ns_id, dev.name.as_str());
+    let before = sysctl::device_in(net_ns_id, name, Key::Mtu);
+    let mtu = i32::try_from(dev.mtu).unwrap_or(i32::MAX);
+    if before != mtu {
+        let before = u32::try_from(before).unwrap_or(0);
+        super::route::mtu::device_changed(net_ns_id, name, dev.mtu, before);
+    }
+    sysctl::set_device_in(net_ns_id, name, Key::Mtu, mtu);
+}
+
 /// `addrconf_notify` for NETDEV_CHANGEMTU: IPv6 is over on a device whose MTU is too
 /// small for it, and starts anew where that was so before.
 fn mtu_changed(dev: &NetIfaceSnapshot, old: Option<u32>) {
@@ -403,8 +419,7 @@ fn mtu_changed(dev: &NetIfaceSnapshot, old: Option<u32>) {
         addrs::flush(net_ns_id, name);
         return;
     }
-    let mtu = i32::try_from(dev.mtu).unwrap_or(i32::MAX);
-    sysctl::set_device_in(net_ns_id, name, Key::Mtu, mtu);
+    take_mtu(dev);
     if old.is_some_and(|old| old < IPV6_MIN_MTU) && dev.link_up {
         came_up(dev);
     }

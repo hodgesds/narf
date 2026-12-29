@@ -12,12 +12,15 @@
 
 use super::inet6_dgram::{self, INET6_DGRAM_BOUND};
 use super::inet_dgram::{self, INET_DGRAM_BOUND};
+use super::reuseport::Candidates;
 use super::*;
+use core::net::IpAddr;
+use narf_net::reuseport::{self, Packet};
+use narf_net::udp_sock::RxIpMeta;
 
 /// Every datagram socket of a family bound to a port, per `(net_ns_id, port)`,
-/// newest first. Newest-first is the order `udp_lib_get_port` leaves the hash
-/// chain in (`hlist_add_head_rcu`), and it decides score ties. Any number of
-/// them may share one, and get the copies of a datagram to a group.
+/// newest first. A lookup goes by their places in the hash chain (`InChain`). Any
+/// number of them may share one, and get the copies of a datagram to a group.
 pub(super) type DgramMap = BTreeMap<(u64, u16), TcbQueue<Arc<SocketFile>>>;
 
 /// Sockets that were found under the lock of a table.
@@ -43,9 +46,6 @@ pub(super) struct BindView<A> {
     pub(super) addr: A,
     pub(super) peer: Option<(A, u16)>,
     pub(super) dev: u32,
-    /// The SO_REUSEPORT group of the socket, by what its address and device do
-    /// not tell: the uid and IPV6_V6ONLY (`udp_reuseport_add_sock`).
-    pub(super) group: Option<(u32, bool)>,
     /// `sk->sk_family == PF_INET`.
     pub(super) inet: bool,
 }
@@ -59,56 +59,73 @@ impl<A: Copy + PartialEq + Default> BindView<A> {
             && self.peer.is_none_or(|peer| peer == packet.from)
             && (self.dev == 0 || packet.dev == 0 || self.dev == packet.dev)
     }
+}
 
-    /// `compute_score`, `None` for a socket that does not take the datagram.
-    /// Sockets on the very address count more than any on the wildcard one,
-    /// which Linux looks at only when there is none of those.
-    fn score(&self, packet: &Arrival<A>) -> Option<u32> {
-        self.takes(packet).then(|| {
-            32 * u32::from(self.addr == packet.to.0)
-                + 8 * u32::from(self.peer.is_some())
-                + 4 * u32::from(self.dev != 0)
-                + u32::from(self.inet)
-        })
+impl BindView<u32> {
+    /// `compute_score` of `net/ipv4/udp.c`, but for SO_INCOMING_CPU.
+    fn score(&self) -> u32 {
+        1 + u32::from(self.inet) + 8 * u32::from(self.peer.is_some()) + 4 * u32::from(self.dev != 0)
     }
 }
 
-/// The highest score that a socket of `table` has for `packet`, and the first
-/// with it, or the whole SO_REUSEPORT group of that one.
-fn best_of<A: Copy + PartialEq + Default>(
+impl BindView<[u8; 16]> {
+    /// `compute_score` of `net/ipv6/udp.c`, but for SO_INCOMING_CPU.
+    fn score(&self) -> u32 {
+        2 * u32::from(self.peer.is_some()) + u32::from(self.dev != 0)
+    }
+}
+
+/// How a socket is bound for datagrams with addresses `A`, `None` for one that
+/// takes none of them.
+type View<A> = fn(&SocketFile) -> Option<BindView<A>>;
+
+/// The sockets of `table` that can take `packet` (`udp4_lib_lookup2`).
+fn candidates_of<A: Copy + PartialEq + Default>(
     table: &DgramTable,
     packet: &Arrival<A>,
-    view: fn(&SocketFile) -> Option<BindView<A>>,
-) -> Option<(u32, Found)> {
+    view: View<A>,
+    score: fn(&BindView<A>) -> u32,
+    found: &mut Candidates,
+) {
     let table = table.lock();
-    let sockets = table.as_ref()?.get(&(packet.ns, packet.to.1))?;
-    let scored: TcbChunks<_> = sockets
-        .iter()
-        .filter_map(|socket| {
-            let view = view(socket)?;
-            let group = view.group.filter(|_| view.peer.is_none());
-            Some((view.score(packet)?, group, socket))
-        })
-        .collect();
-    let best = scored.iter().map(|(score, ..)| *score).max()?;
-    let mut equal = scored.into_iter().filter(|(score, ..)| *score == best);
-    let (_, group, first) = equal.next()?;
-    let mut found = Found::from_iter([first.clone()]);
-    if group.is_some() {
-        let others = equal.filter(|(_, theirs, _)| *theirs == group);
-        found.extend(others.map(|(.., socket)| socket.clone()));
-    }
-    Some((best, found))
+    let sockets = table
+        .as_ref()
+        .and_then(|map| map.get(&(packet.ns, packet.to.1)));
+    found.extend(sockets.into_iter().flatten().filter_map(|socket| {
+        let view = view(socket).filter(|view| view.takes(packet))?;
+        let exact = view.addr == packet.to.0;
+        Some(socket.candidate(exact, score(&view), view.peer.is_some()))
+    }));
 }
 
-/// `reuseport_select_sock`: the socket of `group` for a flow from `src` and
-/// `sport`, the same for all of its datagrams.
-fn pick(mut group: Found, src: u32, sport: u16) -> Option<Arc<SocketFile>> {
-    if group.is_empty() {
-        return None;
-    }
-    let hash = src.wrapping_mul(0x9E37_79B9) ^ u32::from(sport).wrapping_mul(0x85EB_CA6B);
-    Some(group.swap_remove(hash as usize % group.len()))
+/// A datagram that a socket is looked up for, as the program of a group sees
+/// it: what its IP header said, and what is in it.
+pub(super) type Datagram<'a> = (RxIpMeta, &'a [u8]);
+
+/// The one of `found` that takes a datagram `from` one end `to` the other.
+fn choose(
+    found: Candidates,
+    (ns, ifindex): (u64, u32),
+    from: (IpAddr, u16),
+    to: (IpAddr, u16),
+    datagram: Option<Datagram<'_>>,
+) -> Option<Arc<SocketFile>> {
+    let len = datagram.map_or(0, |(_, payload)| payload.len());
+    let mut header = [0; 8];
+    header[..2].copy_from_slice(&from.1.to_be_bytes());
+    header[2..4].copy_from_slice(&to.1.to_be_bytes());
+    header[4..6].copy_from_slice(&((8 + len) as u16).to_be_bytes());
+    let packet = datagram.map(|(meta, payload)| Packet {
+        src: from.0,
+        dst: to.0,
+        protocol: IPPROTO_UDP as u8,
+        ttl: meta.ttl,
+        tos: meta.tos,
+        ifindex,
+        header: &header,
+        payload,
+    });
+    reuseport::lookup(found, reuseport::flow_hash(ns, from, to), packet.as_ref())
 }
 
 /// Add the sockets of `table` that get a copy of a datagram to several
@@ -116,7 +133,7 @@ fn pick(mut group: Found, src: u32, sport: u16) -> Option<Arc<SocketFile>> {
 fn copies_of<A: Copy + PartialEq + Default>(
     table: &DgramTable,
     packet: &Arrival<A>,
-    view: fn(&SocketFile) -> Option<BindView<A>>,
+    view: View<A>,
     found: &mut Found,
 ) {
     let table = table.lock();
@@ -130,15 +147,20 @@ fn copies_of<A: Copy + PartialEq + Default>(
     found.extend(taking.cloned());
 }
 
-/// `__udp4_lib_lookup`: the socket that an IPv4 datagram is for.
-pub(super) fn lookup4(packet: &Arrival<u32>) -> Option<Arc<SocketFile>> {
-    let inet = best_of(&INET_DGRAM_BOUND, packet, inet_dgram::view_of);
-    let inet6 = best_of(&INET6_DGRAM_BOUND, packet, inet6_dgram::view4_of);
-    let (_, group) = [inet, inet6]
-        .into_iter()
-        .flatten()
-        .max_by_key(|(score, _)| *score)?;
-    pick(group, packet.from.0, packet.from.1)
+/// `__udp4_lib_lookup`: the socket that an IPv4 datagram is for. One that an
+/// ICMP error is about has no `datagram`.
+pub(super) fn lookup4(
+    packet: &Arrival<u32>,
+    datagram: Option<Datagram<'_>>,
+) -> Option<Arc<SocketFile>> {
+    let mut found = Candidates::new();
+    let score = BindView::<u32>::score;
+    let (inet, inet6): (View<u32>, View<u32>) = (inet_dgram::view_of, inet6_dgram::view4_of);
+    candidates_of(&INET_DGRAM_BOUND, packet, inet, score, &mut found);
+    candidates_of(&INET6_DGRAM_BOUND, packet, inet6, score, &mut found);
+    let end = |(ip, port): (u32, u16)| (IpAddr::V4(ip.into()), port);
+    let on = (packet.ns, packet.dev);
+    choose(found, on, end(packet.from), end(packet.to), datagram)
 }
 
 /// The sockets that get a copy of an IPv4 datagram to a group or a broadcast
@@ -157,12 +179,17 @@ pub(super) fn copies4(packet: &Arrival<u32>) -> Found {
 }
 
 /// `__udp6_lib_lookup`: the socket that an IPv6 datagram is for.
-pub(super) fn lookup6(packet: &Arrival<[u8; 16]>) -> Option<Arc<SocketFile>> {
-    let (_, group) = best_of(&INET6_DGRAM_BOUND, packet, inet6_dgram::view_of)?;
-    let src = packet.from.0.chunks_exact(4).fold(0u32, |hash, word| {
-        hash.rotate_left(5) ^ u32::from_be_bytes([word[0], word[1], word[2], word[3]])
-    });
-    pick(group, src, packet.from.1)
+pub(super) fn lookup6(
+    packet: &Arrival<[u8; 16]>,
+    datagram: Option<Datagram<'_>>,
+) -> Option<Arc<SocketFile>> {
+    let mut found = Candidates::new();
+    let score = BindView::<[u8; 16]>::score;
+    let view: View<[u8; 16]> = inet6_dgram::view_of;
+    candidates_of(&INET6_DGRAM_BOUND, packet, view, score, &mut found);
+    let end = |(ip, port): ([u8; 16], u16)| (IpAddr::V6(ip.into()), port);
+    let on = (packet.ns, packet.dev);
+    choose(found, on, end(packet.from), end(packet.to), datagram)
 }
 
 /// The sockets that get a copy of an IPv6 datagram to a group

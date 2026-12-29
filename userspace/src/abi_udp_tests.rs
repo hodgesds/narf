@@ -867,6 +867,7 @@ fn smoke_abi_udp_soft_errors_need_recverr() -> TestResult {
                 info: 0,
                 offender_ip: LO,
                 payload: b"query".to_vec(),
+                rx: Default::default(),
             });
             getsockopt_int(&tx, SOL_SOCKET, SO_ERROR).map(i64::from)
         };
@@ -940,6 +941,10 @@ fn smoke_abi_udp6_reads_icmpv6_errors() -> TestResult {
                 errno: (-EHOSTUNREACH) as i32,
                 fatal: false,
                 payload: b"a question".to_vec(),
+                rx: narf_net::icmp_err::ErrorRx {
+                    ifindex: 7,
+                    ..Default::default()
+                },
             });
         };
         unreachable();
