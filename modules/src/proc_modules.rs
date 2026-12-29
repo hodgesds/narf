@@ -24,8 +24,8 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::procfs::kallsyms::{kallsyms_show_value, CAP_SYSLOG};
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
@@ -176,7 +176,7 @@ impl FileOps for ProcModulesOpenFile {
 /// the file.
 pub fn install_proc_modules() {
     use crate::registry;
-    let f = Arc::new(ProcModulesFile::new(registry::snapshot));
+    let f = alloc::sync::Arc::new(ProcModulesFile::new(registry::snapshot));
     narf_filesystem::procfs::register_proc("modules", f);
     // /proc/kallsyms module phase (#4161): the loader retained
     // each module's defined symtab; publish it under the same
