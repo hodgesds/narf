@@ -42,8 +42,8 @@
 //! only definitions in the firmware link, and it changes no production
 //! behavior. Values mirror the Stage-2 single-CPU behavior `arch`
 //! reports — CPU id 0 (BSP; `arch/src/lib.rs::narf_arch_cpu_id`) and
-//! domain 0 (`DomainId::FRAME`, the initial `CURRENT_DOMAIN` value
-//! `arch/src/lib.rs::narf_arch_current_domain` returns) — the same
+//! domain 0 (`DomainId::FRAME`, the initial `ROUTING` value
+//! `arch/src/routing.rs::narf_arch_current_domain` returns) — the same
 //! values `narf-lib`'s own `#[cfg(test)]` hook bodies return
 //! (`lib/src/percpu.rs::narf_arch_cpu_id_hook`,
 //! `lib/src/assert.rs::current_domain`).
@@ -64,7 +64,7 @@ extern "Rust" fn narf_arch_cpu_id() -> usize {
 
 /// The domain byte this CPU is currently reporting. No domain scopes
 /// on host: 0 (`DomainId::FRAME`), as `arch` reports from its
-/// zero-initialised `CURRENT_DOMAIN` table.
+/// zero-initialised `ROUTING` table.
 #[no_mangle]
 extern "Rust" fn narf_arch_current_domain() -> u8 {
     0
@@ -78,3 +78,14 @@ extern "Rust" fn narf_arch_shared_alloc_enter() {}
 /// See [`narf_arch_shared_alloc_enter`].
 #[no_mangle]
 extern "Rust" fn narf_arch_shared_alloc_exit() {}
+
+/// The kernel's own allocation routing, for a call that one CPU makes on
+/// another. Nothing to exchange here.
+#[no_mangle]
+extern "Rust" fn narf_arch_routing_neutral() -> u16 {
+    0
+}
+
+/// See [`narf_arch_routing_neutral`].
+#[no_mangle]
+extern "Rust" fn narf_arch_routing_restore(_saved: u16) {}

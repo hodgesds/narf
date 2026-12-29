@@ -107,7 +107,7 @@ pub mod conntrack {
     use core::ops::Deref;
     use core::sync::atomic::{AtomicU32, Ordering};
 
-    use crate::sync::IrqSafeSpinLock;
+    use crate::sync::SharedRegistryLock;
 
     /// `nf_conntrack_max`: the most flows one network namespace tracks,
     /// IPv4 and IPv6 together. The network stack's boot sizes it by RAM
@@ -195,8 +195,8 @@ pub mod conntrack {
     pub static INITIAL: Tunables = Tunables::defaults();
 
     /// Those of the other namespaces, by id, once something asked for them.
-    static PRIVATE: IrqSafeSpinLock<BTreeMap<u64, Arc<Tunables>>> =
-        IrqSafeSpinLock::new(BTreeMap::new());
+    static PRIVATE: SharedRegistryLock<BTreeMap<u64, Arc<Tunables>>> =
+        SharedRegistryLock::new(BTreeMap::new());
 
     /// The [`Tunables`] of one namespace. Tracking keeps them, so that a
     /// packet takes no lock to read them.

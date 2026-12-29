@@ -16,6 +16,7 @@ where
     P: FnMut(),
 {
     let mut future = core::pin::pin!(future);
+    let windows = narf_scheduler::domain_scope::CarriedWindows::new();
     core::future::poll_fn(|cx| {
         crate::YIELD_TIMEOUT_POLLS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         // Phase scopes (#4011 S4): enumeration/bind runs nested
@@ -29,6 +30,7 @@ where
             let _bind = narf_scheduler::domain_scope::NestedDomainScope::enter(
                 narf_lib::id::DomainId::FRAME,
             );
+            let _windows = windows.resume();
             future.as_mut().poll(cx)
         };
         match polled {

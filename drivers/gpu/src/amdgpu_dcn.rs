@@ -67,8 +67,6 @@
 //! MMIO sequencing (disable scanout → reprogram → re-enable)
 //! lives in `amdgpu::set_mode` once this codec lands.
 
-use core::sync::atomic::{compiler_fence, Ordering};
-
 use narf_driver_runtime::MmioRegion;
 
 use crate::amdgpu::Family;
@@ -1029,12 +1027,10 @@ pub unsafe fn execute_modeset(regs: &MmioRegion, seq: &[DcnWrite]) {
         unsafe {
             regs.write32(MM_INDEX, w.addr);
         }
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: same.
         unsafe {
             regs.write32(MM_DATA, w.value);
         }
-        compiler_fence(Ordering::SeqCst);
     }
 }
 

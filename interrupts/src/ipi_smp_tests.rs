@@ -309,6 +309,23 @@ fn smoke_ipi_polling_idle_wakes_on_irq() -> TestResult {
 }
 kernel_test_in!("interrupts/ipi_rate", smoke_ipi_polling_idle_wakes_on_irq);
 
+/// Unmap `pages` pages from `base` as the drain of a `vfree` does, and free
+/// their frames. `vfree` itself only queues the range (`deferred_free`), and any
+/// CPU may be the one that drains the queue. Returns how many were mapped.
+///
+/// # Safety
+/// `root` is the live kernel root, and `base` a live `valloc` allocation of that
+/// many pages which nothing references any more. The caller still owes its
+/// `vfree`, which skips the pages that are gone.
+unsafe fn unmap_as_vfree(root: PhysAddr, base: u64, pages: u64) -> u64 {
+    // SAFETY: forwarded; `valloc` maps no global leaf.
+    unsafe {
+        narf_memory::paging::unmap_kernel_pages(root, VirtAddr::new(base), pages, &mut |pa| {
+            narf_memory::frame::free_frame(narf_memory::frame::PhysFrame::new(pa))
+        })
+    }
+}
+
 /// Unmapping a 200-page kernel range sends one shootdown per peer, not one
 /// per page or per lock hold (Linux: one `flush_tlb_kernel_range` per
 /// `vunmap`).
@@ -318,6 +335,9 @@ fn smoke_ipi_rate_kernel_unmap_is_one_shootdown() -> TestResult {
         return TestResult::Skip("needs a second CPU");
     }
     let me = narf_lib::percpu::current_cpu() as u32;
+    let Some(root) = narf_memory::bpf_text::kernel_root_for_mapping() else {
+        return TestResult::Skip("no kernel root");
+    };
     let Some(ptr) = narf_memory::vmalloc::valloc(PAGES * 4096) else {
         return TestResult::Skip("vmalloc window exhausted");
     };
@@ -325,18 +345,20 @@ fn smoke_ipi_rate_kernel_unmap_is_one_shootdown() -> TestResult {
     unsafe { core::ptr::write_bytes(ptr.as_ptr(), 0x5a, PAGES * 4096) };
     let before = crate::x86_64::ipi::cpu_stats(me);
     // SAFETY: allocated above with this size and no longer referenced.
-    unsafe { narf_memory::vmalloc::vfree(ptr, PAGES * 4096) };
+    let unmapped = unsafe { unmap_as_vfree(root, ptr.as_ptr() as u64, PAGES as u64) };
     let after = crate::x86_64::ipi::cpu_stats(me);
+    // SAFETY: as above. Only the addresses and the page tables are left.
+    unsafe { narf_memory::vmalloc::vfree(ptr, PAGES * 4096) };
     let requests = after.kernel_requests - before.kernel_requests;
     report(format_args!(
-        "vfree of {PAGES} pages: {requests} kernel shootdown requests, {} IPIs",
+        "unmap of {unmapped} pages: {requests} kernel shootdown requests, {} IPIs",
         after.ipis_sent - before.ipis_sent
     ));
-    // One for the leaves, plus at most one for each page table that the vfree
-    // emptied and freed.
-    let first = ptr.as_ptr() as u64;
-    let tables = ((first + PAGES as u64 * 4096 - 1) >> 21) - (first >> 21) + 1;
-    if requests > 1 + tables {
+    if unmapped != PAGES as u64 {
+        return TestResult::Fail("the unmap did not find every page");
+    }
+    // None if the host has every peer scheduled out (`try_flush_preempted`).
+    if requests > 1 {
         return TestResult::Fail("a kernel unmap sent more than one shootdown");
     }
     TestResult::Pass
@@ -1475,6 +1497,9 @@ fn smoke_tlb_flush_cannot_move_between_its_halves() -> TestResult {
     let Some(&cpu) = peers().first() else {
         return TestResult::Skip("needs a second CPU");
     };
+    let Some(root) = narf_memory::bpf_text::kernel_root_for_mapping() else {
+        return TestResult::Skip("no kernel root");
+    };
     let Some(ptr) = narf_memory::vmalloc::valloc(4096) else {
         return TestResult::Skip("vmalloc window exhausted");
     };
@@ -1500,18 +1525,21 @@ fn smoke_tlb_flush_cannot_move_between_its_halves() -> TestResult {
                     1 => unsafe { paging::invlpg_global_range(va, 1) },
                     // SAFETY: CPL=0.
                     2 => unsafe { paging::flush_user_tlb_all_cpus() },
-                    3 => {
-                        if let Some(ptr) = core::ptr::NonNull::new(kva as *mut u8) {
-                            // SAFETY: allocated with this size and not used again.
-                            unsafe { narf_memory::vmalloc::vfree(ptr, 4096) };
-                        }
-                    }
+                    // SAFETY: allocated with this size and not used again but
+                    // for the `vfree` below.
+                    3 => unsafe {
+                        unmap_as_vfree(root, kva, 1);
+                    },
                     4 => tlb_shootdown::shootdown(req),
                     5 => tlb_shootdown::shootdown_owned(0, req),
                     _ => tlb_shootdown::shootdown_owned_freeing_tables(0, req),
                 }
             }
             SECTION_STEP.store(0, Ordering::SeqCst);
+            if let Some(ptr) = core::ptr::NonNull::new(kva as *mut u8) {
+                // SAFETY: allocated with this size and not used again.
+                unsafe { narf_memory::vmalloc::vfree(ptr, 4096) };
+            }
             SECTION_DONE.store(true, Ordering::SeqCst);
         },
         pinned(cpu),

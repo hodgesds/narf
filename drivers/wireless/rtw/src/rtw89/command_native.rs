@@ -279,15 +279,7 @@ impl super::dma_stop::Port for StopPort<'_> {
     }
 }
 fn barrier() {
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: device DMA ownership requires the outer-shareable domain.
-    unsafe {
-        core::arch::asm!("dmb osh", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    narf_driver_macros::barrier::dma_mb();
 }
 impl Native {
     /// # Safety

@@ -10,18 +10,18 @@
 //! one. Kept per CPU, the module's id stayed behind: whatever ran there next
 //! passed for the module, and the module itself passed for the kernel. A task
 //! with a stack of its own has the state with it (`KernelTask::callback`). The
-//! executor's own stack never leaves its CPU, so its state is that CPU's.
+//! executor's own stack never leaves its CPU, so its state is that CPU's. The
+//! module ids are in [`narf_arch::ModuleContext`], which the scheduler carries
+//! over a switch and an interrupt starts without.
 
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::sleep_pumps::NestedBlock;
 
-/// The state of one stack.
+/// What the callback on one stack keeps of its CPU.
 #[derive(Debug)]
 pub(crate) struct CallbackState {
-    /// [`Owner`]s, by number. 0 is the kernel.
-    owners: [AtomicU64; 2],
     /// Levels of [`pin`] not undone yet.
     pins: AtomicU32,
     /// Levels of [`hold`] not undone yet.
@@ -31,7 +31,6 @@ pub(crate) struct CallbackState {
 impl CallbackState {
     pub(crate) const fn new() -> Self {
         Self {
-            owners: [const { AtomicU64::new(0) }; 2],
             pins: AtomicU32::new(0),
             holds: AtomicU32::new(0),
         }
@@ -46,9 +45,9 @@ static EXECUTOR: [CallbackState; narf_lib::percpu::MAX_CPUS] =
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Owner {
     /// The one whose init function runs.
-    Init = 0,
+    Init,
     /// The one whose callback runs.
-    Callback = 1,
+    Callback,
 }
 
 /// Run `f` on the state of the caller's stack. Interrupts are masked, so that
@@ -66,29 +65,37 @@ fn with_state<R>(f: impl FnOnce(&CallbackState) -> R) -> R {
 
 /// The module `which` names for the caller's stack, 0 for the kernel.
 pub fn owner(which: Owner) -> u64 {
-    with_state(|state| state.owners[which as usize].load(Ordering::Acquire))
+    let context = narf_arch::module_context();
+    match which {
+        Owner::Init => context.init,
+        Owner::Callback => context.callback,
+    }
 }
 
 /// Replace it, and return the one before, for the caller to put back.
 pub fn swap_owner(which: Owner, id: u64) -> u64 {
-    with_state(|state| state.owners[which as usize].swap(id, Ordering::AcqRel))
+    match which {
+        Owner::Init => narf_arch::swap_module_init(id),
+        Owner::Callback => narf_arch::swap_module_callback(id),
+    }
 }
 
 /// Tasks polled in the middle of a callback's wait run on its stack and are not
 /// the module. Until this is dropped the stack is the kernel's.
 #[derive(Debug)]
-pub(crate) struct KernelMeanwhile([u64; 2]);
+pub(crate) struct KernelMeanwhile(narf_arch::ModuleContext);
 
 impl KernelMeanwhile {
     pub(crate) fn new() -> Self {
-        Self([swap_owner(Owner::Init, 0), swap_owner(Owner::Callback, 0)])
+        Self(narf_arch::replace_module_context(
+            narf_arch::ModuleContext::default(),
+        ))
     }
 }
 
 impl Drop for KernelMeanwhile {
     fn drop(&mut self) {
-        let _ = swap_owner(Owner::Init, self.0[0]);
-        let _ = swap_owner(Owner::Callback, self.0[1]);
+        let _ = narf_arch::replace_module_context(self.0);
     }
 }
 
@@ -169,7 +176,7 @@ pub fn give_back(before: Kept) -> bool {
 
 mod tests {
     use super::*;
-    use core::sync::atomic::AtomicBool;
+    use core::sync::atomic::{AtomicBool, AtomicU64};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     /// A callback's module is its stack's: another task of the CPU does not pass

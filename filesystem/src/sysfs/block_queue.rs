@@ -30,6 +30,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
     get_or_create_child, kobject_add_attr, kobject_add_writable_attr, kstrtoull10, Kobject,
+    SettleRemovals,
 };
 use crate::FsError;
 
@@ -175,6 +176,7 @@ fn add_scheduler_attr(
 fn update_iosched(queue: &Arc<Kobject>, dev: &Weak<dyn BlockDeviceSync>, knobs: &Arc<QueueKnobs>) {
     /// Of two stores at once, the later one here sees both choices made.
     static UPDATE: IrqSafeSpinLock<()> = IrqSafeSpinLock::new(());
+    let _settle = SettleRemovals::after_unlock();
     let _guard = UPDATE.lock();
     if knobs.scheduler() != Some(Scheduler::MqDeadline) {
         queue.remove_child("iosched");

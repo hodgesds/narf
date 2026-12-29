@@ -447,7 +447,7 @@ fn device_attrs(node: &Arc<Kobject>, dev: &AcpiSysfsDevice) {
         node.modes.lock().insert("eject", 0o200);
         node.store_attrs.lock().insert(
             "eject",
-            Arc::new(|buf: &[u8]| {
+            crate::published::store(|buf: &[u8]| {
                 if buf.first() != Some(&b'1') {
                     return Err(FsError::InvalidData);
                 }

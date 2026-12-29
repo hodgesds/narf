@@ -83,7 +83,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_capabilities::{CapKind, CapType};
-use narf_lib::sync::{IrqSafeSpinLock, IrqsEnabled, SpinLock};
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, IrqsEnabled, SpinLock};
 
 // ── Ring<T, N> ──────────────────────────────────────────────────────
 //
@@ -293,7 +293,9 @@ pub fn channel<T: Send + 'static + Retag, const N: usize>() -> (Producer<T, N>, 
     // `MaybeUninit`), so we allocate uninitialised and write only the header
     // fields in place.
     let () = Ring::<T, N>::POW2_GUARD;
-    let mut arc: Arc<MaybeUninit<Ring<T, N>>> = Arc::new_uninit();
+    // Shared memory: the two ends usually belong to two protection domains,
+    // and neither may be the one that makes the ring.
+    let mut arc: Arc<MaybeUninit<Ring<T, N>>> = with_shared_alloc(Arc::new_uninit);
     // SAFETY: a freshly-created `Arc::new_uninit` is uniquely owned, so
     // `get_mut` yields the sole mutable reference to the allocation.
     let slot = Arc::get_mut(&mut arc).expect("fresh Arc<_> is unique");

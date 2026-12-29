@@ -40,8 +40,9 @@ not evidence, and suppressing stderr is what removed the distinction.
 ## What *was* broken
 
 One thing, and it was introduced by the commit that made
-`current_domain()` real rather than being longstanding: `CURRENT_DOMAIN`,
-the per-CPU byte that hook reads, is not in either `KernelContext`. It was
+`current_domain()` real rather than being longstanding: the per-CPU byte
+that hook reads (today half of `routing::AllocRouting`, whose other half is
+the open shared-allocation windows) is not in either `KernelContext`. It was
 the one piece of domain state a switch dropped.
 
 Silent when wrong, which is the worst property to have here. Nothing

@@ -66,11 +66,12 @@
 //! | 0x5400  | RAL  | Receive Address Low (MAC[0..4])   |
 //! | 0x5404  | RAH  | Receive Address High (MAC[4..6] + valid bit) |
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicI32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 use alloc::sync::Arc;
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
 use narf_capabilities::{Cap, Write};
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_io::{alloc_coherent, pool::DmaPool, DmaBuffer};
 use narf_ipc::{channel, Consumer, Producer};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -1018,7 +1019,7 @@ impl RxDesc {
             return None;
         }
         // Pair the device's DD write with the loads that follow it.
-        compiler_fence(Ordering::SeqCst);
+        dma_rmb();
         let addr = word(0);
         Some(Self {
             addr,
@@ -3033,7 +3034,7 @@ impl E1000 {
                 break;
             }
             // Pair the device's DD write with the CPU's later buffer reuse.
-            compiler_fence(Ordering::SeqCst);
+            dma_rmb();
             let completed = state.owned[slot].take();
             state.completion_slot[slot] = slot;
             let reclaimed = state.cursor.complete_oldest();
@@ -3052,7 +3053,7 @@ impl E1000 {
         if state.doorbell_tail == tail {
             return;
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: identity-mapped MMIO; `tail` is a descriptor-ring index.
         unsafe {
             self.mmio.write32(REG_TDT, tail as u32);
@@ -3081,7 +3082,7 @@ impl E1000 {
         state.completion_slot[ticket.slot] = ticket.slot;
         // The descriptor and retained buffer must be globally visible before
         // a later MMIO doorbell lets hardware fetch them.
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // Batch a TCP burst into one VM-exit/MMIO doorbell. Force a kick at the
         // one-slot-empty limit so an interrupted producer cannot fill the
         // software ring with descriptors hardware has never seen.
@@ -3152,7 +3153,7 @@ impl E1000 {
         debug_assert!(state.owned[final_ticket.slot].is_none());
         state.owned[final_ticket.slot] = Some(owned);
 
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         if kick || state.cursor.in_flight >= TX_RING_USABLE {
             self.kick_tx_locked(state);
         }
@@ -3560,7 +3561,7 @@ impl E1000 {
                 // already at the last freed slot.
                 if dropped != 0 {
                     let last_freed = (head + RX_RING_LEN - 1) % RX_RING_LEN;
-                    compiler_fence(Ordering::SeqCst);
+                    dma_wmb();
                     // SAFETY: identity-mapped MMIO.
                     unsafe {
                         self.mmio.write32(REG_RDT, last_freed as u32);
@@ -3655,7 +3656,7 @@ impl E1000 {
             // are consumed in ring order, so every slot up to `head`
             // is available.
             let new_head = ((head + 1) % RX_RING_LEN) as u32;
-            compiler_fence(Ordering::SeqCst);
+            dma_wmb();
             // SAFETY: identity-mapped MMIO.
             unsafe {
                 self.mmio.write32(REG_RDT, head as u32);
@@ -3775,7 +3776,7 @@ impl E1000 {
         self.rx_discarding.store(discarding, Ordering::Relaxed);
         if drained != 0 {
             let last_rearmed = (head + RX_RING_LEN - 1) % RX_RING_LEN;
-            compiler_fence(Ordering::SeqCst);
+            dma_wmb();
             // SAFETY: identity-mapped MMIO; `last_rearmed` is the final RX
             // descriptor made available in this batch.
             unsafe {

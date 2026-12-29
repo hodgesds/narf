@@ -176,6 +176,89 @@ fn smoke_acpi_iort_synthetic_decode() -> TestResult {
 }
 kernel_test_in!("acpi/iort", smoke_acpi_iort_synthetic_decode);
 
+/// What QEMU's `build_iort` writes for a root complex behind an SMMUv3, and a
+/// reserved range: a mapping names its node by the offset in the table and
+/// has the number of IDs minus one, and the streams of a reserved range are
+/// no requesters.
+fn smoke_acpi_iort_mappings_and_reserved_ranges() -> TestResult {
+    use crate::{IortIdMapping, IortRmr, IortSmmuv3};
+    use alloc::vec::Vec;
+    const SMMU: u32 = 48;
+
+    fn node(kind: u8, identifier: u32, body: &[u8], mappings: &[[u32; 5]]) -> Vec<u8> {
+        let len = 16 + body.len() + mappings.len() * 20;
+        let mut node = alloc::vec![kind];
+        node.extend_from_slice(&(len as u16).to_le_bytes());
+        node.push(3);
+        for word in [identifier, mappings.len() as u32, 16 + body.len() as u32] {
+            node.extend_from_slice(&word.to_le_bytes());
+        }
+        node.extend_from_slice(body);
+        for word in mappings.iter().flatten() {
+            node.extend_from_slice(&word.to_le_bytes());
+        }
+        node
+    }
+
+    let mut smmu = [0u8; 52];
+    smmu[..8].copy_from_slice(&0x0905_0000u64.to_le_bytes());
+    // Normal write-back memory, one range right after the three words.
+    let mut reserved = Vec::new();
+    for word in [5u32 << 2, 1, 28] {
+        reserved.extend_from_slice(&word.to_le_bytes());
+    }
+    reserved.extend_from_slice(&0x8_0000_0000u64.to_le_bytes());
+    reserved.extend_from_slice(&0x2_0000u64.to_le_bytes());
+    reserved.extend_from_slice(&[0; 4]);
+
+    let table = |revision: u8| {
+        let mut table = alloc::vec![0u8; SMMU as usize];
+        table[..4].copy_from_slice(b"IORT");
+        table[8] = revision;
+        table[36..40].copy_from_slice(&3u32.to_le_bytes());
+        table[40..44].copy_from_slice(&SMMU.to_le_bytes());
+        // Identifier 7: nothing refers to it.
+        table.extend(node(4, 7, &smmu, &[]));
+        table.extend(node(2, 1, &[0; 20], &[[0, 0xFFFF, 0x100, SMMU, 0]]));
+        table.extend(node(6, 2, &reserved, &[[0, 1, 0x108, SMMU, 0]]));
+        table
+    };
+
+    if crate::__test_parse_iort_body(&table(5)) != 1 {
+        return TestResult::Fail("the SMMU was not found");
+    }
+    let mut smmus = [IortSmmuv3::default(); 2];
+    let mut mappings = [IortIdMapping::default(); 4];
+    let mut rmrs = [IortRmr::default(); 4];
+    if crate::copy_iort_smmuv3(&mut smmus) != 1 || smmus[0].node != SMMU {
+        return TestResult::Fail("the SMMU is not known by its offset");
+    }
+    if crate::copy_iort_id_mappings(&mut mappings) != 1
+        || mappings[0].id_count != 0x1_0000
+        || mappings[0].output_ref != SMMU
+    {
+        return TestResult::Fail("the root complex's mapping differs");
+    }
+    let expected = IortRmr {
+        base: 0x8_0000_0000,
+        len: 0x2_0000,
+        flags: 5 << 2,
+        sid_base: 0x108,
+        sid_count: 2,
+        smmu: SMMU,
+    };
+    if crate::copy_iort_rmrs(&mut rmrs) != 1 || rmrs[0] != expected {
+        return TestResult::Fail("the reserved range differs");
+    }
+    // Before revision 5 the node had another layout.
+    crate::__test_parse_iort_body(&table(3));
+    if crate::copy_iort_rmrs(&mut rmrs) != 0 {
+        return TestResult::Fail("a reserved range of an old table was read");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("acpi/iort", smoke_acpi_iort_mappings_and_reserved_ranges);
+
 fn smoke_acpi_dmar_synthetic_decode() -> TestResult {
     use crate::DmarDrhd;
     use alloc::vec::Vec;

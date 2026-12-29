@@ -181,6 +181,10 @@ pub const HCI_IO_CAPABILITY_REQUEST_NEGATIVE_REPLY: u16 = opcode(OGF_LINK_CONTRO
 /// by mgmt SET_LINK_SECURITY (issue #815).
 pub const HCI_WRITE_AUTHENTICATION_ENABLE: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x0020);
 pub const HCI_WRITE_SIMPLE_PAIRING_MODE: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x0056);
+/// HCI_Write_Simple_Pairing_Debug_Mode (§7.6.4). 1-byte parameter: 0x01 =
+/// pair with the debug key pair of the specification, 0x00 = with keys of
+/// the controller's own.
+pub const HCI_WRITE_SIMPLE_PAIRING_DEBUG_MODE: u16 = opcode(OGF_TESTING, 0x0004);
 pub const HCI_WRITE_INQUIRY_MODE: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x0045);
 pub const HCI_WRITE_PAGE_TIMEOUT: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x0018);
 pub const HCI_WRITE_SCAN_ENABLE: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x001A);
