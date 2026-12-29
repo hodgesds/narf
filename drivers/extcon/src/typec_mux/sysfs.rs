@@ -102,7 +102,8 @@ pub(crate) fn unpublish(dev: &ClassDevice) {
         software_node_notify_remove(&node, fwnode);
     }
     class_register(dev.class_name()).remove_symlink(dev.name());
-    let container = match dev.parent.lock().take() {
+    let parent = dev.parent.lock().take();
+    let container = match parent {
         Some(parent) => parent
             .get_child(dev.class_name())
             .map(|c| (Some(parent), c)),

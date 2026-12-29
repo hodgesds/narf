@@ -115,11 +115,12 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use narf_bus::{map_bar, BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_io::{DmaBuffer, DmaDirection};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceGate;
 
-use crate::req_gate::ReqGate;
 use narf_drivers_storage_core::sd_proto::{R1Status, Scr, SwitchStatus};
 use narf_drivers_storage_core::sd_proto::{ACMD41_S18R, OCR_S18A};
 
@@ -1100,11 +1101,11 @@ pub struct Sdhci {
     /// updated only after a SWITCH verifies via CMD13.
     pub emmc_access: IrqSafeSpinLock<u8>,
     /// Serialises polled SD transfers across callers. Spun on WITHOUT
-    /// masking interrupts — see [`crate::req_gate::ReqGate`] for why
+    /// masking interrupts — see [`DeviceGate`] for why
     /// this replaces holding `CONTROLLER` across a multi-block PIO
     /// loop (each block issues polled commands with 100 ms–1 s
     /// deadlines; the aggregate hold scales with the block count).
-    req_gate: AtomicBool,
+    req_gate: DeviceGate,
     /// `broken-cd` (Pi 4 EMMC2): no card-detect pin, so the slot
     /// counts as populated and identification decides.
     broken_cd: bool,
@@ -1226,7 +1227,7 @@ impl Sdhci {
             dma: IrqSafeSpinLock::new(None),
             emmc: IrqSafeSpinLock::new(None),
             emmc_access: IrqSafeSpinLock::new(0),
-            req_gate: AtomicBool::new(false),
+            req_gate: DeviceGate::new(()),
             broken_cd,
             dma_constraint,
             irq: alloc::sync::Arc::new(IrqState::new()),
@@ -2368,14 +2369,13 @@ impl Sdhci {
         len: usize,
         write_data: Option<&[u8]>,
     ) -> Result<(DmaMode, u64, Option<u64>), SdhciError> {
-        use core::sync::atomic::{compiler_fence, Ordering};
         let mut guard = self.dma.lock();
         let engine = guard.as_mut().ok_or(SdhciError::BadLength)?;
         let mode = engine.mode();
         if let Some(data) = write_data {
             engine.bounce.as_mut_slice()[..len].copy_from_slice(&data[..len]);
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         engine.bounce.sync_for_device(
             0,
             len,
@@ -2385,7 +2385,7 @@ impl Sdhci {
                 DmaDirection::FromDevice
             },
         );
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         let bounce_addr = engine.bounce_addr();
         let table_addr = if mode.is_adma() {
             engine.build_table(len)?;
@@ -2402,12 +2402,11 @@ impl Sdhci {
     /// Complete one DMA chunk: sync the bounce buffer for the CPU
     /// and copy read data out. Short engine-lock phase.
     fn dma_complete_chunk(&self, len: usize, read_out: Option<&mut [u8]>) {
-        use core::sync::atomic::{compiler_fence, Ordering};
         let mut guard = self.dma.lock();
         let Some(engine) = guard.as_mut() else {
             return;
         };
-        compiler_fence(Ordering::SeqCst);
+        dma_rmb();
         engine.bounce.sync_for_cpu(
             0,
             len,
@@ -2417,7 +2416,7 @@ impl Sdhci {
                 DmaDirection::ToDevice
             },
         );
-        compiler_fence(Ordering::SeqCst);
+        dma_rmb();
         if let Some(out) = read_out {
             out[..len].copy_from_slice(&engine.bounce.as_slice()[..len]);
         }
@@ -2785,7 +2784,9 @@ impl Sdhci {
                 }
                 Err(_) => None,
             }
-        } else if let Some(removed) = self.card.lock().take() {
+        } else {
+            // Let go of the slot before the wait below: it lasts up to 100 ms.
+            let removed = self.card.lock().take()?;
             // Quiesce the lines a torn transfer may have left
             // inhibited; best-effort — the next insertion's
             // identify surfaces a timeout if a line stays stuck.
@@ -2796,8 +2797,6 @@ impl Sdhci {
                 narf_time::Deadline::after_ms(100),
             );
             Some(CardDetectAction::Removed(removed))
-        } else {
-            None
         }
     }
 }
@@ -2808,7 +2807,7 @@ impl Sdhci {
 /// long enough to read the installed device's address
 /// (`probed_sdhci`) — NEVER across a transfer, whose polled SD
 /// commands run 100 ms–1 s deadlines per block. See
-/// [`crate::req_gate`] for the livelock this prevents.
+/// [`narf_scheduler::device_lock`].
 static CONTROLLER: IrqSafeSpinLock<Option<Sdhci>> = IrqSafeSpinLock::new(None);
 
 /// The probed host controller, WITHOUT holding `CONTROLLER` for the
@@ -2986,13 +2985,12 @@ fn unpublish_card() {
 /// Serialises block-registry publication/withdrawal of `sdhci0`
 /// (#3940). Publishing runs a partition scan whose LBA 0 read takes
 /// the request gate, so publication can never hold that gate; this
-/// separate gate (spun on without masking interrupts, like
-/// [`ReqGate`]) is what orders a publish against a concurrent
+/// separate gate is what orders a publish against a concurrent
 /// unpublish — e.g. the card poll observing a removal in the window
 /// between a resume dropping the request gate and publishing the
 /// card it found. Lock order is publish gate → request gate (the
 /// scan's read); nothing takes them in the reverse order.
-static PUBLISH_GATE: AtomicBool = AtomicBool::new(false);
+static PUBLISH_GATE: DeviceGate = DeviceGate::new(());
 
 /// Identity of the card currently published as `sdhci0`, if any.
 /// Touched only under [`PUBLISH_GATE`], and only briefly — never
@@ -3006,8 +3004,9 @@ static PUBLISHED_CARD: IrqSafeSpinLock<Option<SdCard>> = IrqSafeSpinLock::new(No
 /// withdrawn first. Must be called WITHOUT the request gate held —
 /// the partition scan re-enters `with_controller` (#3940).
 fn publish_card_if_current(card: SdCard) {
-    let _publish_gate = ReqGate::acquire(&PUBLISH_GATE);
-    if let Some(published) = *PUBLISHED_CARD.lock() {
+    let _publish_gate = PUBLISH_GATE.lock();
+    let published = *PUBLISHED_CARD.lock();
+    if let Some(published) = published {
         if pm::card_identity_matches(&published, &card) {
             return;
         }
@@ -3032,8 +3031,9 @@ fn publish_card_if_current(card: SdCard) {
 /// withdraws: fixture paths publish through bare `publish_card`,
 /// and withdrawing an absent registration is a no-op.
 fn unpublish_card_if_current(card: SdCard) {
-    let _publish_gate = ReqGate::acquire(&PUBLISH_GATE);
-    if let Some(published) = *PUBLISHED_CARD.lock() {
+    let _publish_gate = PUBLISH_GATE.lock();
+    let published = *PUBLISHED_CARD.lock();
+    if let Some(published) = published {
         if !pm::card_identity_matches(&published, &card) {
             return;
         }
@@ -3221,7 +3221,7 @@ fn with_controller_inner<R>(f: impl FnOnce(&Sdhci) -> R, is_io: bool) -> Option<
         return None;
     }
     let (r, action) = {
-        let _gate = ReqGate::acquire(&ctrl.req_gate);
+        let _gate = ctrl.req_gate.lock();
         // #839: re-check under the gate — the idle monitor may have
         // gated the controller after the suspend check; ungate
         // (re-init + re-identify + verify) before touching the
@@ -3261,7 +3261,7 @@ pub fn __install_for_test(transport: alloc::sync::Arc<dyn SdhciTransport>) {
         dma: IrqSafeSpinLock::new(None),
         emmc: IrqSafeSpinLock::new(None),
         emmc_access: IrqSafeSpinLock::new(0),
-        req_gate: AtomicBool::new(false),
+        req_gate: DeviceGate::new(()),
         broken_cd: false,
         dma_constraint: DmaConstraint::Unconstrained,
         irq: alloc::sync::Arc::new(IrqState::new()),

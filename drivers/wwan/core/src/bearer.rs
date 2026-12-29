@@ -240,7 +240,7 @@ pub fn parse_mbim_ntb(ntb: &[u8]) -> Result<Vec<MbimDatagram<'_>>, WwanError> {
 
 /// Synchronous NTB emitter for one bearer's data channel. The
 /// production implementation bridges to the USB bulk-OUT transfer
-/// with `narf_scheduler::block_on` (the same bridge cdc_ncm's send
+/// with `narf_scheduler::block_on_any` (the same bridge cdc_ncm's send
 /// trampoline uses); fixtures record the bytes.
 pub trait BearerTxSink: Send + Sync {
     /// Emit one framed NTB on the bearer's data channel.
@@ -595,8 +595,7 @@ fn mbim_send_ctx(cookie: u64, frame: &[u8], _meta: narf_net::TxMeta) -> Result<(
     let bearer = (cookie >> 8) as usize;
     let session = (cookie & 0xFF) as u8;
     // Resolve the sink + sequence under the lock; send outside it
-    // (the production sink bridges to async USB with block_on, which
-    // must never run under an IrqSafeSpinLock).
+    // (the production sink bridges to async USB, which waits).
     let (tx, sequence) = {
         let mut g = BEARERS.lock();
         let Some(rec) = g.get_mut(bearer) else {

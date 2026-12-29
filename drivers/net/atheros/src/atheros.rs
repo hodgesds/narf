@@ -53,6 +53,9 @@
 use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
+use core::sync::atomic::{AtomicBool, Ordering};
+use alloc::sync::Arc;
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_driver_runtime::{
     map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId, Lock as IrqSafeSpinLock,
     MmioRegion, Write,
@@ -803,7 +806,7 @@ impl AtlNic {
                 d.addr_hi,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: same.
         unsafe {
             core::ptr::write_volatile(
@@ -812,7 +815,7 @@ impl AtlNic {
                 d.word0,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         // Doorbell: bump the TPD producer index via REG_RING_COUNT's
         // upper 16 bits would be wrong — the chip auto-prefetches as
@@ -856,6 +859,8 @@ impl AtlNic {
         if word2 & RRS_OWN == 0 {
             return None;
         }
+        // Read the buffer only after the status that says it is filled.
+        dma_rmb();
 
         let len = (word2 & RRS_LEN_MASK) as usize;
         let rfd_slot = ((word2 & RRS_RFD_INDEX_MASK) >> RRS_RFD_INDEX_SHIFT) as usize;
@@ -896,7 +901,7 @@ impl AtlNic {
                 0,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         *head_g = (*head_g + 1) % (RRS_RING_LEN as u32);
         Some(out)

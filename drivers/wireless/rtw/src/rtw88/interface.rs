@@ -364,7 +364,9 @@ impl<I: Io + 'static> Device<I> {
     /// a previous monitor session can never publish after this.
     fn close_capture(&self) {
         #[cfg(feature = "builtin")]
-        if let Some(token) = self.monitor_token.lock().take() {
+        let token = self.monitor_token.lock().take();
+        #[cfg(feature = "builtin")]
+        if let Some(token) = token {
             narf_net::iface::end_monitor_rx(token);
         }
     }
@@ -1019,7 +1021,8 @@ impl<I: Io + 'static> Device<I> {
             }
         };
         // Owner/ring guards are gone before raw socket delivery.
-        if let Some(token) = *self.monitor_token.lock() {
+        let current_token = *self.monitor_token.lock();
+        if let Some(token) = current_token {
             if self.closed() || self.monitor_mode() != IFTYPE_MONITOR {
                 self.close_capture();
                 return;

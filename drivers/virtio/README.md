@@ -42,8 +42,8 @@ working.
   common-cfg register offsets, `enable_msix_queue` helper used by
   every live driver to bind one queue to one MSI-X vector.
 - [`queue.rs`](./src/queue.rs) — split-virtqueue layout
-  (`VirtqueueLayout`), descriptor / avail / used helpers, fence wrapper
-  for consistent in/out memory ordering.
+  (`VirtqueueLayout`, built from the ring's own `DmaBuffer`), descriptor /
+  avail / used helpers, and the `virtio_{wmb,rmb,mb}` barriers.
 
 ## MSI-X
 

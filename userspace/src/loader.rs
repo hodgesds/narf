@@ -301,6 +301,7 @@ pub unsafe fn load_elf_into_at(
 ///
 /// Returns the entry point. Demand-paged segments fault in on first touch
 /// after the new image starts; there is no eager page-in.
+#[inline(never)]
 pub(crate) unsafe fn load_elf_into_at_file<S: crate::elf::ExecBytes + ?Sized>(
     src: &S,
     addr_space: &AddressSpace,
@@ -726,6 +727,7 @@ pub unsafe fn load_elf_bytes(
 ///
 /// # Safety
 /// Same contract as [`load_elf_bytes`].
+#[inline(never)]
 pub unsafe fn load_elf_bytes_file<S: crate::elf::ExecBytes + ?Sized>(
     src: &S,
     file: Option<&TcbArc<dyn narf_filesystem::FileOps>>,

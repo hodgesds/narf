@@ -1083,7 +1083,8 @@ fn admin_sink(name: &str, up: bool) {
 }
 
 fn test_open_stop(_name: &str, up: bool) {
-    if let Some(dev) = TEST_DEV.lock().clone() {
+    let dev = TEST_DEV.lock().clone();
+    if let Some(dev) = dev {
         dev.request_admin(up);
     }
 }

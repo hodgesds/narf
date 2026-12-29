@@ -290,7 +290,9 @@ impl SocketFile {
     /// `netlink_rcv_wake`.
     pub(super) fn netlink_uncharge(&self, truesize: usize) {
         self.netlink_rmem.fetch_sub(truesize, Ordering::AcqRel);
-        self.netlink_send_waiters.lock().wake();
+        // They wake as they are dropped, with nothing locked.
+        let waiters = core::mem::take(&mut *self.netlink_send_waiters.lock());
+        drop(waiters);
     }
 
     /// `netlink_overrun`: a message from the kernel, or to a group, was lost.

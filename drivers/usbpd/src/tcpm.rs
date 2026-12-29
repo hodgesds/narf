@@ -686,50 +686,59 @@ impl SourcePort {
         // EPR path first — an EPR_Request Accept stashes the
         // contract triple directly (no Fixed/Programmable pending
         // request exists for an AVS Accept).
-        let (object_position, voltage_mv, op_current_ma) =
-            if let Some(triple) = self.pending_epr_contract.lock().take() {
-                triple
-            } else if let Some(prdo) = self.pending_pps_request.lock().take() {
-                (prdo.object_position, prdo.voltage_mv, prdo.op_current_ma)
-            } else {
-                let pending = match self.pending_request.lock().take() {
-                    Some(r) => r,
-                    None => {
-                        // We're in TransitionSupply without a stashed
-                        // request — impossible unless the state
-                        // machine was poked externally. Bounce.
-                        self.set_state(SourceState::HardReset);
-                        return Err(SourceError::Protocol);
-                    }
-                };
-                let policy = self.policy.lock().clone();
-                let pdo = policy
-                    .pdos
-                    .get(
-                        pending
-                            .object_position
-                            .checked_sub(1)
-                            .map(|x| x as usize)
-                            .unwrap_or(usize::MAX),
-                    )
-                    .copied()
-                    .ok_or(SourceError::Protocol)?;
-                let voltage_mv = match pdo {
-                    SourcePdo::Fixed { voltage_mv, .. } => voltage_mv,
-                    SourcePdo::Variable { max_voltage_mv, .. } => max_voltage_mv,
-                    SourcePdo::Augmented { max_voltage_mv, .. } => max_voltage_mv,
-                    SourcePdo::Battery { max_voltage_mv, .. } => max_voltage_mv,
-                    // An EPR AVS PDO at an SPR position is malformed
-                    // policy: EPR contracts arrive via the EPR stash
-                    // branch above, never through a plain Request.
-                    // Bounce to HardReset like the no-pending case.
-                    SourcePdo::EprAvs { .. } => {
-                        self.set_state(SourceState::HardReset);
-                        return Err(SourceError::Protocol);
-                    }
-                };
-                (pending.object_position, voltage_mv, pending.op_current_ma)
+        // The programmable request stays stashed when an EPR contract wins,
+        // so it is taken only then. Each result is bound before the `if`: a
+        // guard in its head would be held through the fallback.
+        let epr = self.pending_epr_contract.lock().take();
+        let pps = if epr.is_none() {
+            self.pending_pps_request.lock().take()
+        } else {
+            None
+        };
+        let (object_position, voltage_mv, op_current_ma) = if let Some(triple) = epr {
+            triple
+        } else if let Some(prdo) = pps {
+            (prdo.object_position, prdo.voltage_mv, prdo.op_current_ma)
+        } else {
+            let pending = self.pending_request.lock().take();
+            let pending = match pending {
+                Some(r) => r,
+                None => {
+                    // We're in TransitionSupply without a stashed
+                    // request — impossible unless the state
+                    // machine was poked externally. Bounce.
+                    self.set_state(SourceState::HardReset);
+                    return Err(SourceError::Protocol);
+                }
             };
+            let policy = self.policy.lock().clone();
+            let pdo = policy
+                .pdos
+                .get(
+                    pending
+                        .object_position
+                        .checked_sub(1)
+                        .map(|x| x as usize)
+                        .unwrap_or(usize::MAX),
+                )
+                .copied()
+                .ok_or(SourceError::Protocol)?;
+            let voltage_mv = match pdo {
+                SourcePdo::Fixed { voltage_mv, .. } => voltage_mv,
+                SourcePdo::Variable { max_voltage_mv, .. } => max_voltage_mv,
+                SourcePdo::Augmented { max_voltage_mv, .. } => max_voltage_mv,
+                SourcePdo::Battery { max_voltage_mv, .. } => max_voltage_mv,
+                // An EPR AVS PDO at an SPR position is malformed
+                // policy: EPR contracts arrive via the EPR stash
+                // branch above, never through a plain Request.
+                // Bounce to HardReset like the no-pending case.
+                SourcePdo::EprAvs { .. } => {
+                    self.set_state(SourceState::HardReset);
+                    return Err(SourceError::Protocol);
+                }
+            };
+            (pending.object_position, voltage_mv, pending.op_current_ma)
+        };
         let h = Header::control(
             CtrlMsg::PsRdy,
             self.data_role(),

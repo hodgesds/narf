@@ -56,16 +56,18 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{
-    compiler_fence, AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
+    AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
 use core::task::{Context, Poll, Waker};
 
 use narf_bus::MmioRegion;
+use narf_driver_macros::barrier::dma_wmb;
 use narf_io::pool::DmaPool;
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbDeque;
+use narf_lib::waker_list::WakerSlot;
 use narf_time::device_timer::DeviceTimer;
 use narf_time::timer as wheel;
 
@@ -167,7 +169,7 @@ struct CmdSlot {
     /// when it was reaped from process context. The owner's pickup
     /// latency is measured against it.
     isr_completed: AtomicU64,
-    waker: IrqSafeSpinLock<Option<Waker>>,
+    waker: WakerSlot,
     res: IrqSafeSpinLock<Option<CmdResources>>,
 }
 
@@ -185,17 +187,14 @@ impl CmdSlot {
             deadline_ns: AtomicU64::new(u64::MAX),
             fires_at_submit: AtomicU64::new(0),
             isr_completed: AtomicU64::new(0),
-            waker: IrqSafeSpinLock::new(None),
+            waker: WakerSlot::new(),
             res: IrqSafeSpinLock::new(None),
         }
     }
 
-    /// Wake the owner, if any, by reference: safe in interrupt context
-    /// (no `Waker` is dropped here).
+    /// Wake the owner, if any. For interrupts too.
     fn wake(&self) {
-        if let Some(w) = self.waker.lock().as_ref() {
-            w.wake_by_ref();
-        }
+        self.waker.wake();
     }
 }
 
@@ -568,11 +567,20 @@ impl IoQueue {
     }
 
     /// Have the first that waits for a tag look: a command that nobody owns
-    /// is over, and its tag is to be reclaimed in process context. By
-    /// reference, as this is called in interrupts.
+    /// is over, and its tag is to be reclaimed in process context. The waiter
+    /// keeps its place. For interrupts too.
     fn wake_tag_waiter(&self) {
-        if let Some((_, w)) = self.tags.lock().waiters.front() {
+        let first = {
+            let tags = self.tags.lock();
+            tags.waiters.front().map(|(_, w)| w.clone())
+        };
+        if let Some(w) = first {
             w.wake_by_ref();
+            // It may have become the last reference meanwhile, which an
+            // interrupt must not drop.
+            if !narf_lib::context::may_sleep() {
+                narf_lib::deferred_wake::push_pending([Some(w)]);
+            }
         }
     }
 
@@ -632,7 +640,7 @@ impl IoQueue {
         // Publish the PRP list / payload before the state that lets a
         // completion (or teardown) act on the slot, and before the SQE +
         // doorbell that let the device fetch them.
-        compiler_fence(Ordering::Release);
+        dma_wmb();
         slot.state.store(INFLIGHT, Ordering::Release);
         let now_in_flight = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
         self.peak_in_flight
@@ -924,15 +932,7 @@ impl IoQueue {
     /// Register `waker` to be woken by the command's completion, reset or
     /// timeout. The caller re-checks [`Self::poll_cmd`] afterwards.
     pub fn register_waker(&self, tag: u16, waker: &Waker) {
-        let mut g = self.slots[tag as usize].waker.lock();
-        match g.as_ref() {
-            Some(w) if w.will_wake(waker) => {}
-            _ => {
-                let old = g.replace(waker.clone());
-                drop(g);
-                drop(old);
-            }
-        }
+        self.slots[tag as usize].waker.set(waker);
     }
 
     /// Report command `tag`'s timeout (Linux `nvme_timeout`'s log line),
@@ -1002,7 +1002,7 @@ impl IoQueue {
         let slot = &self.slots[tag as usize];
         // Drop the owner's waker: it must not be woken for a command it no
         // longer waits on.
-        let old = self.slots[tag as usize].waker.lock().take();
+        let old = self.slots[tag as usize].waker.take();
         drop(old);
         loop {
             match slot.state.load(Ordering::Acquire) {
@@ -1050,7 +1050,7 @@ impl IoQueue {
     fn reap(&self, tag: u16, free_pages: bool) {
         let slot = &self.slots[tag as usize];
         let res = slot.res.lock().take();
-        let old = slot.waker.lock().take();
+        let old = slot.waker.take();
         drop(old);
         if free_pages {
             self.release_resources(res);

@@ -222,7 +222,8 @@ fn idle_activity() -> Result<(), &'static str> {
         return Err("control requests did not restart the quiet window");
     }
     netdev.unregister();
-    for generation in WOKEN.lock().drain(..) {
+    let woken = core::mem::take(&mut *WOKEN.lock());
+    for generation in woken {
         let _ = generation.device.radio.try_lock().map(|mut r| r.retire());
     }
     Ok(())

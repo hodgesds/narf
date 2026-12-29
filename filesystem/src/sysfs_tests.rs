@@ -1851,6 +1851,8 @@ fn smoke_sysfs_block_refresh_removes_stale_links() -> TestResult {
         let replacement = canonical.get_child("smoke-refresh0").unwrap();
         if TcbArc::ptr_eq(&first, &replacement)
             || first.attr_show("size").as_deref() != Some("0\n")
+        if Arc::ptr_eq(&first, &replacement)
+            || first.attr_show_result("size") != Err(crate::FsError::NoDevice)
             || replacement.attr_show("size").as_deref() != Some("16\n")
             || replacement
                 .get_child("queue")
@@ -2042,7 +2044,7 @@ fn smoke_sysfs_device_mapper_lifecycle() -> TestResult {
         if crate::device_mapper::__dispatch_for_test(4, &mut request(RENAMED)).is_err()
             || canonical.get_child("dm-250").is_some()
             || devnums.get_symlink("253:250").is_some()
-            || dm.attr_show("name").as_deref() != Some("")
+            || dm.attr_show_result("name") != Err(crate::FsError::NoDevice)
         {
             return TestResult::Fail("DM_REMOVE left a live sysfs projection");
         }

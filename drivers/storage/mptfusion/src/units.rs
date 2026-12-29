@@ -18,7 +18,7 @@ use core::fmt::Write;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use core::task::{Context, Poll, Waker};
+use core::task::{Context, Poll};
 
 use narf_block::scsi as t10;
 use narf_block::scsi_device::{self, ScsiDevice};
@@ -30,6 +30,7 @@ use narf_drivers_storage_core::{scsi_scan, scsi_unit};
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::waker_list::WakerSlot;
 
 use crate::adapter::{Adapter, Gate, Host, Pass, MEMBER};
 use narf_lib::tcb_arena::TcbArc;
@@ -622,20 +623,18 @@ impl Adapter {
 /// Wakes the monitor before its period is up.
 pub(crate) struct Work {
     kicked: AtomicBool,
-    waker: IrqSafeSpinLock<Option<Waker>>,
+    waker: WakerSlot,
 }
 
 pub(crate) static WORK: Work = Work {
     kicked: AtomicBool::new(false),
-    waker: IrqSafeSpinLock::new(None),
+    waker: WakerSlot::new(),
 };
 
 impl Work {
     pub fn kick(&self) {
         self.kicked.store(true, Ordering::Release);
-        if let Some(w) = self.waker.lock().as_ref() {
-            w.wake_by_ref();
-        }
+        self.waker.wake();
     }
 }
 
@@ -644,8 +643,7 @@ struct WorkOrPeriod(narf_time::SleepUntil);
 impl Future for WorkOrPeriod {
     type Output = ();
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let old = WORK.waker.lock().replace(cx.waker().clone());
-        drop(old);
+        WORK.waker.set(cx.waker());
         if WORK.kicked.swap(false, Ordering::AcqRel) {
             return Poll::Ready(());
         }

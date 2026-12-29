@@ -86,6 +86,7 @@ use narf_block::scsi_device::{
     self, host_status, ResetScope, ScsiData, ScsiDevice, ScsiInfo, ScsiResult, ScsiTransport,
 };
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::{give_way, KeepCpu};
 
 /// Maximum payload (in target blocks) we'll cram into a single
 /// BOT command. Larger requests are chunked into a sequence of
@@ -3100,18 +3101,12 @@ impl UsbMscBlockDevice {
 ///
 /// Callers include contexts inside an executor poll: the HID supervisor
 /// task scans partitions inline right after binding (`register_msc_block_device`),
-/// and a FAT volume on the stick is driven from kernel tasks and syscalls.
-/// `block_on` panics there by design, so those use `block_on_spin`. That is
-/// safe for this future: every xHCI wait (`await_event`) drains the event
-/// ring itself, self-wakes through `yield_now` and is bounded at 250 ms, so
-/// it needs neither the executor nor an interrupt to make progress. Outside
-/// a poll the cooperative `block_on` keeps its idle behaviour.
+/// and a FAT volume on the stick is driven from kernel tasks and syscalls. Every
+/// xHCI wait (`await_event`) drains the event ring itself and is bounded at
+/// 250 ms, so it needs neither the executor nor an interrupt to make progress.
+/// With a claim on the interface ([`MscIoClaim`]) no other task runs meanwhile.
 fn sync_bridge<F: core::future::Future>(fut: F) -> F::Output {
-    if narf_scheduler::current_task_id() != narf_scheduler::TaskId::NONE {
-        narf_scheduler::block_on_spin(fut)
-    } else {
-        narf_scheduler::block_on(fut)
-    }
+    narf_scheduler::block_on_any(fut)
 }
 
 /// [`sync_bridge`] for a user's command, which may take as long as the user
@@ -3125,7 +3120,7 @@ fn patient_bridge<F: core::future::Future>(fut: F, mut between: impl FnMut() -> 
         if let Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
             return out;
         }
-        if !between() || !narf_scheduler::cooperative_yield() {
+        if !between() || !give_way() {
             // Nothing to give way to, as in a task that binds a device.
             let mut again = false;
             narf_scheduler::responsive_spin_until(
@@ -3159,7 +3154,13 @@ static MSC_IO_WAITING: [AtomicU32; MSC_IO_SLOTS] = [const { AtomicU32::new(0) };
 /// that has to recover a device that does not answer.
 const MSC_IO_CLAIM_MS: u64 = 2_000;
 
-struct MscIoClaim(Option<usize>);
+struct MscIoClaim {
+    idx: Option<usize>,
+    /// Not with a user's command, whose sender lets other tasks run. Everyone
+    /// else keeps the CPU: a waiter that cannot leave it would wait in vain for
+    /// a holder that has to run there.
+    _cpu: Option<KeepCpu>,
+}
 
 /// This CPU, for [`MSC_IO_LONG`].
 fn cpu_mark() -> u32 {
@@ -3197,7 +3198,10 @@ impl MscIoClaim {
     fn acquire(controller: u8, slot_id: u8, patience_ms: u64, yields: bool) -> Option<Self> {
         let idx = usize::from(controller) * 256 + usize::from(slot_id);
         let Some(busy) = MSC_IO_BUSY.get(idx) else {
-            return Some(Self(None));
+            return Some(Self {
+                idx: None,
+                _cpu: None,
+            });
         };
         let mut deadline = narf_time::Deadline::after_ms(patience_ms);
         let moment = || narf_time::Deadline::after_ms(5);
@@ -3208,14 +3212,19 @@ impl MscIoClaim {
             }
             let leave =
                 yields && MSC_IO_WAITING[idx].load(Ordering::Acquire) != 0 && !theirs.expired();
+            let cpu = (!yields).then(KeepCpu::new);
             if !leave
                 && busy
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
             {
-                return Some(Self(Some(idx)));
+                return Some(Self {
+                    idx: Some(idx),
+                    _cpu: cpu,
+                });
             }
-            let yielded = narf_scheduler::cooperative_yield();
+            drop(cpu);
+            let yielded = give_way();
             // A caller that cannot leave its CPU waits in vain for a holder
             // that would have to run there. (Block requests from tasks wait in
             // `held_back`, and do not get here meanwhile.)
@@ -3234,7 +3243,7 @@ impl MscIoClaim {
 
     /// Have the others wait until the claim is dropped.
     fn hold_long(&self) {
-        if let Some(idx) = self.0 {
+        if let Some(idx) = self.idx {
             MSC_IO_LONG[idx].store(cpu_mark(), Ordering::Release);
         }
     }
@@ -3242,7 +3251,7 @@ impl MscIoClaim {
 
 impl Drop for MscIoClaim {
     fn drop(&mut self) {
-        if let Some(idx) = self.0 {
+        if let Some(idx) = self.idx {
             MSC_IO_LONG[idx].store(0, Ordering::Release);
             MSC_IO_BUSY[idx].store(false, Ordering::Release);
         }

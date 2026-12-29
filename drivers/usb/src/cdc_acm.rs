@@ -461,10 +461,10 @@ impl CdcAcmPort {
         }
         let coding_bytes = coding.encode();
         // The control transfer is issued synchronously by
-        // parking on the xHCI command ring via `block_on`. No
+        // waiting on the xHCI command ring (`block_on_any`). No
         // lock is held across the bridge (the cache update below
         // takes the lock only after the transfer completes).
-        let res = narf_scheduler::block_on(async {
+        let res = narf_scheduler::block_on_any(async {
             self.xhci
                 .control_out(
                     self.dev.slot_id,
@@ -489,7 +489,7 @@ impl CdcAcmPort {
     /// device did not accept the request (#759).
     pub fn set_control_lines(&self, dtr: bool, rts: bool) -> Result<(), CdcError> {
         let state: u16 = if dtr { CTRL_DTR } else { 0 } | if rts { CTRL_RTS } else { 0 };
-        let res = narf_scheduler::block_on(async {
+        let res = narf_scheduler::block_on_any(async {
             self.xhci
                 .control_out(
                     self.dev.slot_id,
@@ -519,7 +519,7 @@ impl CdcAcmPort {
             return Err(CdcError::Unsupported);
         }
         let setup = build_send_break(self.dev.comm_iface, duration_ms);
-        let res = narf_scheduler::block_on(async {
+        let res = narf_scheduler::block_on_any(async {
             self.xhci
                 .control_out(
                     self.dev.slot_id,

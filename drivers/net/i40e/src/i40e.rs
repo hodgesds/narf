@@ -143,7 +143,7 @@ mod tests;
 
 extern crate alloc;
 
-use core::sync::atomic::{compiler_fence, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::sync::Arc;
 
@@ -1259,15 +1259,7 @@ pub const fn mac_is_invalid(mac: [u8; 6]) -> bool {
 
 /// Order CPU access to coherent DMA against the peripheral on both arches.
 fn dma_barrier() {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: orders outer-shareable memory without accessing any object.
-    unsafe {
-        core::arch::asm!("dmb osh", options(nostack, preserves_flags))
-    };
-    #[cfg(not(target_arch = "aarch64"))]
-    core::sync::atomic::fence(Ordering::SeqCst);
-    compiler_fence(Ordering::SeqCst);
+    narf_driver_macros::barrier::dma_mb();
 }
 
 // ── Errors ──────────────────────────────────────────────────────────

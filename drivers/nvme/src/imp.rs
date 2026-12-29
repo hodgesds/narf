@@ -59,6 +59,7 @@ use core::cell::UnsafeCell;
 use core::future::Future;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbArc;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -69,6 +70,7 @@ use narf_block::{
 };
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
 use narf_capabilities::{Cap, Write};
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_interrupts::affinity::IrqAffinityDesc;
 use narf_interrupts::group_cpus::{
     irq_calc_affinity_vectors, irq_create_affinity_masks, IrqAffinity,
@@ -264,7 +266,9 @@ pub enum AdminOpcode {
     AsyncEventRequest = 0x0C,
 }
 
-fn nvme_admin_irq() {}
+fn nvme_admin_irq(_cookie: u64) -> narf_interrupts::IrqStatus {
+    narf_interrupts::IrqStatus::Handled
+}
 
 /// Test hook: make the next [`Controller::bring_up`] fail its Identify
 /// Controller command after CC.EN=1, as a controller that rejects or never
@@ -444,6 +448,9 @@ impl Cqe {
     #[inline]
     fn sample(mut word: impl FnMut(usize) -> u64) -> Self {
         let hi = word(1);
+        // The result, and the data the command transferred, are read only
+        // after the phase tag (Linux `dma_rmb` in `nvme_poll_cq`).
+        dma_rmb();
         let lo = word(0);
         Self {
             cmd_specific: lo as u32,
@@ -1670,7 +1677,7 @@ impl Controller {
             }
             // Publish the list before the SQE + doorbell that let
             // the controller fetch it.
-            compiler_fence(Ordering::Release);
+            dma_wmb();
             let sqe = req::dsm_sqe(ns.nsid, page_dma, chunk.len());
             // The range-list page is persistent DMA memory that
             // outlives the command.
@@ -2110,7 +2117,13 @@ impl Controller {
                 if programmed {
                     self.irq_vector = Some(v);
                     self.admin_irq_vector = Some(v);
-                    narf_interrupts::install_handler(v, nvme_admin_irq);
+                    narf_interrupts::IrqAction {
+                        name: "nvme-admin",
+                        cookie: 0,
+                        handler: nvme_admin_irq,
+                        domain: narf_lib::id::DomainId::DRIVER_1,
+                    }
+                    .install(v);
                 } else {
                     // The admin queue has no vector: `admin_irq_vector`
                     // stays `None` (its commands are polled anyway, and the AER
@@ -3419,7 +3432,7 @@ impl Controller {
             core::ptr::write_bytes(page.cpu_mut_ptr::<u8>(), 0, 4096);
             core::ptr::copy_nonoverlapping(wire.as_ptr(), page.cpu_mut_ptr::<u8>(), wire.len());
         }
-        compiler_fence(Ordering::Release);
+        dma_wmb();
         let mut sqe = Sqe::zero();
         sqe.cdw0 = AdminOpcode::SetFeatures as u32;
         sqe.prp1 = page.dma_addr().raw();
@@ -4832,7 +4845,7 @@ fn admin_identify(
     // SAFETY: `page` is a live 4 KiB coherent buffer no command currently
     // targets (the previous Identify into it completed).
     unsafe { core::ptr::write_bytes(page.cpu_mut_ptr::<u8>(), 0, 4096) };
-    compiler_fence(Ordering::Release);
+    dma_wmb();
     let mut sqe = Sqe::zero();
     sqe.cdw0 = AdminOpcode::Identify as u32;
     sqe.nsid = nsid;
@@ -4844,7 +4857,7 @@ fn admin_identify(
 
 /// Copy the 4 KiB Identify result out of `page`.
 fn identify_page_bytes(page: &DmaBuffer) -> Vec<u8> {
-    compiler_fence(Ordering::Acquire);
+    dma_rmb();
     let mut raw = alloc::vec![0u8; 4096];
     // SAFETY: the controller finished writing `page` (its CQE was consumed);
     // `raw` is a fresh heap buffer that cannot overlap it.
@@ -5920,7 +5933,7 @@ fn sync_io(
                 }
                 // Publish the payload before the SQE + doorbell that lets
                 // the device DMA-read it.
-                compiler_fence(Ordering::Release);
+                dma_wmb();
             }
             ctrl.nvm_io_ns_at(
                 ns,
@@ -5935,7 +5948,7 @@ fn sync_io(
                 // The CQ poll inside `nvm_io_ns_at` is what makes the
                 // device's writes visible; fence so the compiler cannot
                 // hoist this bulk copy above it.
-                compiler_fence(Ordering::Acquire);
+                dma_rmb();
                 // SAFETY: as above, with `dst[at..at + bytes]` in bounds.
                 // Bulk copy rather than a per-byte volatile loop: the
                 // payload is coherent DMA memory, not MMIO.

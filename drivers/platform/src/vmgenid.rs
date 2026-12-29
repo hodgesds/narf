@@ -190,19 +190,25 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     let line = unsafe { SharedLine::get_spi(intid, trigger) }.map_err(|_| BadDevice)?;
     // SAFETY: the node says that these bytes are the device's; they are only
     // read. `devm_platform_get_and_ioremap_resource`.
-    let mapping =
-        unsafe { ioremap(base, SIZE as u64, MmioAttrs::Device) }.map_err(|_| BadDevice)?;
+    let claim = unsafe { narf_bus::claim_mmio(base, SIZE as u64, path) }.map_err(|_| BadDevice)?;
     // SAFETY: just mapped, and never unmapped.
-    let mut generation = unsafe { Generation::new(String::from(path), mapping.va()) };
+    let mut generation = unsafe { Generation::new(String::from(path), claim.region().virt) };
     csprng::add_uncredited(&generation.id);
     generation.node = Some(of_device(path, base));
     GENERATIONS.lock().push(generation);
-    if line.request_irq("vmgenid", 0, of_interrupt).is_err() {
+    let action = narf_interrupts::IrqAction {
+        name: "vmgenid",
+        cookie: 0,
+        handler: of_interrupt,
+        domain: narf_lib::id::DomainId::ACPI,
+    };
+    if line.request_irq(action).is_err() {
         GENERATIONS
             .lock()
             .retain(|generation| generation.path != path);
         return Err(BadDevice);
     }
+    claim.keep();
     LINES.lock().push(line);
     Ok(())
 }

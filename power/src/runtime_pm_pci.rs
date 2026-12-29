@@ -477,7 +477,8 @@ pub fn link_pci_dev_pm(node: &PciRuntimeNode, dev_pm: Option<&Arc<crate::pci_pm:
             *node.pci.dev_pm.lock() = Some(pm.clone());
         }
         None => {
-            if let Some(pm) = node.pci.dev_pm.lock().take() {
+            let taken_pm = node.pci.dev_pm.lock().take();
+            if let Some(pm) = taken_pm {
                 pm.set_runtime_pm(None);
             }
         }

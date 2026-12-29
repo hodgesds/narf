@@ -25,9 +25,10 @@
 //! host bridge's devicetree `interrupt-map`). On the GIC, EOI also
 //! deactivates (EOImode 0), so a level SPI masked before EOI stays pending
 //! and is delivered on unmask.
-use crate::dispatch::{self, IrqStatus};
+use crate::dispatch::{IrqAction, IrqStatus};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbArc;
 
@@ -68,7 +69,7 @@ pub struct Line {
     /// object cannot unsize into `TcbArc`.
     state: TcbArc<State>,
     vector: u8,
-    name: &'static str,
+    action: IrqAction,
 }
 impl core::fmt::Debug for Line {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -117,10 +118,21 @@ fn handler(cookie: u64) -> IrqStatus {
     IrqStatus::Handled
 }
 
+/// The hard half for `state`, in the domain its `notify` closure lives in.
+fn action(state: &TcbArc<State>, name: &'static str, domain: DomainId) -> IrqAction {
+    IrqAction {
+        name,
+        cookie: &**state as *const State as u64,
+        handler,
+        domain,
+    }
+}
+
 impl Line {
     /// Bind `gsi` level-triggered/active-low (PCI INTx) to a fresh vector,
     /// left **masked**: call [`Self::unmask`] once the device's interrupt
-    /// sources are configured.
+    /// sources are configured. `notify` runs in hard-IRQ context, in
+    /// `domain`: the one the closure and what it captured were allocated in.
     ///
     /// # Safety
     /// MADT/IOAPIC initialization precedes this call, and the caller
@@ -128,10 +140,11 @@ impl Line {
     pub unsafe fn bind_exclusive(
         gsi: u32,
         name: &'static str,
+        domain: DomainId,
         notify: Notify,
     ) -> Result<Self, Error> {
         // SAFETY: forwarded.
-        unsafe { Self::bind_exclusive_polarity(gsi, true, name, notify) }
+        unsafe { Self::bind_exclusive_polarity(gsi, true, name, domain, notify) }
     }
 
     /// [`Self::bind_exclusive`] with the route's polarity from firmware (a
@@ -144,6 +157,7 @@ impl Line {
         gsi: u32,
         active_low: bool,
         name: &'static str,
+        domain: DomainId,
         notify: Notify,
     ) -> Result<Self, Error> {
         #[cfg(target_arch = "x86_64")]
@@ -174,14 +188,13 @@ impl Line {
                 vector,
                 wake: AtomicBool::new(false),
             });
-            let cookie = &*state as *const State as u64;
-            dispatch::install_handler_named(vector, name, cookie, handler);
+            let action = action(&state, name, domain);
+            action.install(vector);
             // SAFETY: fresh vector with its handler installed; route masked.
             if !unsafe {
                 crate::shared_intx::activate_gsi(gsi, vector, polarity | TRIGGER_LEVEL | MASKED)
             } {
-                dispatch::remove_handler(vector, name, cookie);
-                dispatch::synchronize_irq(vector);
+                action.remove(vector);
                 crate::shared_intx::release_exclusive(gsi);
                 let _ = crate::vector::free(vector);
                 return Err(Error::Route);
@@ -189,12 +202,12 @@ impl Line {
             Ok(Self {
                 state,
                 vector,
-                name,
+                action,
             })
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
-            let _ = (gsi, active_low, name, notify);
+            let _ = (gsi, active_low, name, domain, notify);
             Err(Error::Unsupported)
         }
     }
@@ -206,9 +219,14 @@ impl Line {
     /// # Safety
     /// The GIC is initialized, and the caller exclusively owns the device
     /// whose interrupt resolves to `intid` (a level-high SPI).
-    pub unsafe fn bind_spi(intid: u32, name: &'static str, notify: Notify) -> Result<Self, Error> {
+    pub unsafe fn bind_spi(
+        intid: u32,
+        name: &'static str,
+        domain: DomainId,
+        notify: Notify,
+    ) -> Result<Self, Error> {
         // SAFETY: forwarded.
-        unsafe { Self::bind_spi_trigger(intid, true, name, notify) }
+        unsafe { Self::bind_spi_trigger(intid, true, name, domain, notify) }
     }
 
     /// [`Self::bind_spi`] for an SPI of either sense (`level` false: edge
@@ -222,6 +240,7 @@ impl Line {
         intid: u32,
         level: bool,
         name: &'static str,
+        domain: DomainId,
         notify: Notify,
     ) -> Result<Self, Error> {
         #[cfg(target_arch = "aarch64")]
@@ -256,17 +275,17 @@ impl Line {
                 let _ = crate::vector::free(vector);
                 return Err(Error::Route);
             }
-            let cookie = &*state as *const State as u64;
-            dispatch::install_handler_named(vector, name, cookie, handler);
+            let action = action(&state, name, domain);
+            action.install(vector);
             Ok(Self {
                 state,
                 vector,
-                name,
+                action,
             })
         }
         #[cfg(not(target_arch = "aarch64"))]
         {
-            let _ = (intid, level, name, notify);
+            let _ = (intid, level, name, domain, notify);
             Err(Error::Unsupported)
         }
     }
@@ -334,9 +353,7 @@ impl Drop for Line {
                 narf_acpi::ioapic::MASKED,
             );
         }
-        let cookie = &*self.state as *const State as u64;
-        dispatch::remove_handler(self.vector, self.name, cookie);
-        dispatch::synchronize_irq(self.vector);
+        self.action.remove(self.vector);
         crate::shared_intx::release_exclusive(self.state.source);
         let _ = crate::vector::free(self.vector);
     }

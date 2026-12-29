@@ -34,6 +34,7 @@ narf-bus          = { path = "../../../bus" }
 # The ACPI flash smoke.
 narf-aml          = { path = "../../../aml" }
 narf-memory       = { path = "../../../memory" }
+narf-scheduler    = { path = "../../../scheduler" }
 narf-time         = { path = "../../../time" }
 # SPI NOR and SPI NAND run their spi-mem operations on a SPI device lease,
 # and bind the devices the SPI core creates.

@@ -160,7 +160,8 @@ pub(super) fn unpublish(sw: &UsbRoleSwitch) {
         software_node_notify_remove(&node, fwnode);
     }
     class_dir().remove_symlink(sw.name());
-    let container = match sw.parent.lock().take() {
+    let parent = sw.parent.lock().take();
+    let container = match parent {
         Some(parent) => parent.get_child("usb_role").map(|c| (Some(parent), c)),
         None => Some((None, virtual_container())),
     };

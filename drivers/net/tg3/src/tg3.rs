@@ -55,6 +55,9 @@ use core::fmt::Write as _;
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use alloc::sync::Arc;
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_driver_runtime::{
     map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId, Lock as IrqSafeSpinLock,
     MmioRegion, Write,
@@ -359,7 +362,7 @@ mod pm {
     /// TG3_64BIT_REG_LOW` = 0x304); writing the base (0x300) would
     /// land in the HIGH word the chip ignores. The caller must
     /// have made the descriptor writes visible first (the
-    /// `compiler_fence` in `transmit`, Linux's `wmb()` before the
+    /// `dma_wmb` in `transmit`, Linux's `wmb()` before the
     /// mailbox write).
     pub fn ring_tx_doorbell_plan(bank: &impl RegBank, prod: u32) {
         bank.write32(REG_MAILBOX_SNDHOST_PROD_IDX_0 + TG3_64BIT_REG_LOW, prod);
@@ -1190,7 +1193,7 @@ impl Tg3Nic {
                 core::ptr::write_volatile(slot, TxBufferDesc::default());
             }
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         // Stage 3: host-coalescing status block. Linux allocates
         // `TG3_HW_STATUS_SIZE` bytes of coherent memory per NAPI
@@ -1209,7 +1212,7 @@ impl Tg3Nic {
                 core::ptr::write_volatile(status_block.cpu_mut_ptr_at::<u8>(i as u64), 0);
             }
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         let _ = writeln!(
             narf_console::Writer,
@@ -1495,7 +1498,7 @@ impl Tg3Nic {
             );
             core::ptr::write_volatile(p, d);
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         // Stamp the post time before the doorbell makes the
         // descriptor visible to the chip: the watchdog ages the
@@ -1657,7 +1660,7 @@ impl Tg3Nic {
                 core::ptr::write_volatile(self.status_block.cpu_mut_ptr_at::<u8>(i as u64), 0);
             }
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // 4. Reset the software cursors now that the rings are
         // fresh.
         self.reset_tx_software_state();
@@ -1691,6 +1694,8 @@ impl Tg3Nic {
         if d.type_flags == 0 && d.err_vlan == 0 {
             return None;
         }
+        // Read the buffer only after the status that says it is filled.
+        dma_rmb();
         let err = d.err_vlan & RXD_ERR_MASK != 0;
 
         let len = (d.idx_len & 0xFFFF) as usize;
@@ -1729,7 +1734,7 @@ impl Tg3Nic {
             );
             core::ptr::write_volatile(p, rearmed);
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         *head_g = (*head_g + 1) % (RX_STD_RING_LEN as u32);
         if err {
             None

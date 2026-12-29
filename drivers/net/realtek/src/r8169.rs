@@ -64,8 +64,12 @@
 
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbArc;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use alloc::sync::Arc;
 
 use crate::features::RegFile as _;
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_ipc::{channel, Consumer, Producer};
 use narf_net::iface::STACK_REGISTERS_MC_GROUPS;
 use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
@@ -999,7 +1003,7 @@ impl RtlNic {
                 );
             }
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
     }
 
     /// `rtl_alloc_irq` (r8169_main.c:5322): one vector, trying the
@@ -1206,7 +1210,7 @@ impl RtlNic {
                 d.addr_hi,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // Post time for the watchdog (see `tx_stalled`), stamped under
         // `tx_head` and before OWN is published: once the chip can see
         // the descriptor it may complete it at once, and `reap_tx`
@@ -1222,7 +1226,7 @@ impl RtlNic {
                 d.flags_len,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         head_g.cur = head_g.cur.wrapping_add(1);
         let avail = RING_LEN - head_g.in_flight();
         drop(head_g);
@@ -1431,7 +1435,7 @@ impl RtlNic {
             }
             // dma_rmb: read nothing else from the descriptor or buffer
             // until OWN is known clear.
-            compiler_fence(Ordering::SeqCst);
+            dma_rmb();
             let out = rx_classify(status).map(|len| {
                 let mut v = alloc::vec::Vec::with_capacity(len);
                 // SAFETY: the slot's coherent buffer holds at least
@@ -1511,13 +1515,13 @@ impl RtlNic {
                     .cpu_mut_ptr_at::<u32>((desc_addr + 12) - (self.rx_ring).dma_addr().raw()),
                 (buf_phys >> 32) as u32,
             );
-            compiler_fence(Ordering::SeqCst);
+            dma_wmb();
             core::ptr::write_volatile(
                 (self.rx_ring).cpu_mut_ptr_at::<u32>((desc_addr) - (self.rx_ring).dma_addr().raw()),
                 flags,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
     }
 
     /// RX error/drop counters: `(rx_errors, rx_length_errors,
@@ -1940,7 +1944,7 @@ impl RtlNic {
         }
         if self.is_up() {
             let _stopped = self.poll_gate.stop();
-            run_sync(self.down());
+            narf_scheduler::block_on_any(self.down());
         }
         crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
         Ok(())
@@ -1966,7 +1970,7 @@ impl RtlNic {
         }
         let _ = self.set_wol_opts(self.wol_opts());
         self.suspended.store(false, Ordering::Release);
-        let r = run_sync(self.up_path());
+        let r = narf_scheduler::block_on_any(self.up_path());
         crate::publish::publish_link(self.ifname(), r8169_link_sample(self.phy_status()));
         r
     }
@@ -2031,7 +2035,7 @@ impl RtlNic {
     pub fn shutdown(&self) {
         if self.is_up() {
             let _stopped = self.poll_gate.stop();
-            run_sync(self.down());
+            narf_scheduler::block_on_any(self.down());
         }
         let mut regs = crate::features::MmioRegs(&self.mmio);
         // SAFETY: this controller owns BAR2.
@@ -2295,18 +2299,6 @@ fn wol_regs_for(ver: u32) -> (crate::features::WolMagic, crate::features::WolPme
         _ => crate::features::WolPmeReg::None,
     };
     (magic, pme)
-}
-
-/// Drive a chip future to completion from a synchronous PM / shutdown
-/// callback: the halting bridge (`block_on`, idles between interrupts)
-/// outside an executor poll, the spinning one inside (AGENTS.md bridge
-/// rules: `block_on` must never run inside a poll).
-fn run_sync<F: core::future::Future>(fut: F) -> F::Output {
-    if narf_scheduler::current_task_id() == narf_scheduler::TaskId::NONE {
-        narf_scheduler::block_on(fut)
-    } else {
-        narf_scheduler::block_on_spin(fut)
-    }
 }
 
 /// `rtl_shutdown` for every bound controller (reboot / power-off hook).

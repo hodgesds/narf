@@ -794,7 +794,8 @@ fn dispatch_routed(
                     // the vCPU back: no fd, no orphan vCPU the
                     // VMM can never name.
                     let id = id as u32;
-                    if let Err(e) = bridge.lock().create_vcpu(file.vm, id) {
+                    let created = bridge.lock().create_vcpu(file.vm, id);
+                    if let Err(e) = created {
                         vm.destroy_vcpu(id);
                         return Err(e);
                     }

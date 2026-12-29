@@ -51,6 +51,7 @@ use narf_aml::ec::{CMD_QR_EC, CMD_RD_EC, CMD_WR_EC};
 use narf_aml::ec_transaction::{self, transaction, EcPorts};
 use narf_drivers::{Driver, DriverEnv, DriverFuture};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::notifier::NotifierChain;
 
 #[derive(Debug)]
 pub enum DriverError {
@@ -171,6 +172,15 @@ pub fn init() {
         real = false;
         (EC_COMMAND_PORT, EC_DATA_PORT, None)
     };
+    if real {
+        // `acpi_ec_probe`: as in Linux an EC works without them, and the bus
+        // prints who has a port. AML and the driver share the EC.
+        for (port, name) in [(data, "EC data"), (ctrl, "EC cmd")] {
+            if let Ok(claim) = narf_bus::claim_ports(port, 1, name) {
+                claim.keep();
+            }
+        }
+    }
     *GLOBAL_EC.lock() = Some(AcpiEc::new(ctrl, data));
     // "Use the global lock for all EC transactions?" — the driver's and
     // the AML EmbeddedControl handler's alike (one shared gate).
@@ -373,9 +383,7 @@ pub enum PlatformEvent {
     EcQuery(u8),
 }
 
-type PlatformSubscriber = Box<dyn Fn(PlatformEvent) + Send + Sync + 'static>;
-
-static SUBSCRIBERS: IrqSafeSpinLock<Vec<PlatformSubscriber>> = IrqSafeSpinLock::new(Vec::new());
+static SUBSCRIBERS: NotifierChain<PlatformEvent> = NotifierChain::new();
 
 /// SCI dispatch counters. Useful for tests + diagnostics.
 static SCI_FIRES: AtomicU64 = AtomicU64::new(0);
@@ -488,7 +496,7 @@ pub fn subscribe_platform_event<F>(cb: F)
 where
     F: Fn(PlatformEvent) + Send + Sync + 'static,
 {
-    SUBSCRIBERS.lock().push(Box::new(cb));
+    SUBSCRIBERS.register(move |event| cb(*event));
 }
 
 fn notify(event: PlatformEvent) {
@@ -521,10 +529,7 @@ fn notify(event: PlatformEvent) {
         }
         _ => {}
     }
-    let subs = SUBSCRIBERS.lock();
-    for s in subs.iter() {
-        s(event);
-    }
+    SUBSCRIBERS.call(&event);
 }
 
 /// Number of SCIs the dispatcher has serviced.
@@ -1021,7 +1026,7 @@ pub fn dispatch_sci() -> bool {
 /// start from a clean slate.
 #[doc(hidden)]
 pub fn __test_reset_sci() {
-    SUBSCRIBERS.lock().clear();
+    SUBSCRIBERS.clear();
     SCI_FIRES.store(0, Ordering::Release);
     EC_QUERIES.store(0, Ordering::Release);
 }
@@ -1161,7 +1166,13 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
         ] {
             narf_acpi::events::install_fixed_event_handler(event);
         }
-        narf_interrupts::install_handler_named(vector, "acpi", 0, sci_irq);
+        narf_interrupts::IrqAction {
+            name: "acpi",
+            cookie: 0,
+            handler: sci_irq,
+            domain: narf_lib::id::DomainId::ACPI,
+        }
+        .install(vector);
 
         // ACPICA `acpi_ev_fixed_event_initialize` + `acpi_enable_event`:
         // clear every fixed/GPE status latch firmware left behind

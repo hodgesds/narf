@@ -22,6 +22,7 @@ extern crate alloc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceLock;
 
 use crate::class::led_devices;
 
@@ -146,8 +147,9 @@ impl EngineState {
 /// engine resolution.
 pub const TICK_MS: u32 = 100;
 
-static ENGINE: IrqSafeSpinLock<alloc::vec::Vec<EngineState>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+/// Held while an LED is set, which on an I2C or EC LED waits for the device: so
+/// not a spin lock, which would mask interrupts meanwhile.
+static ENGINE: DeviceLock<alloc::vec::Vec<EngineState>> = DeviceLock::new(alloc::vec::Vec::new());
 
 /// Current audio-mute state, as reported by the sound subsystem.
 ///
@@ -804,9 +806,10 @@ fn resolve_pending_defaults_for(trigger_name: &str) {
 /// take per-device locks).
 pub fn tick() {
     let devs = led_devices();
-    let mut eng = ENGINE.lock();
 
     for dev in &devs {
+        // Taken for one LED at a time: setting one may be an I2C transfer.
+        let mut eng = ENGINE.lock();
         let trigger = dev.current_trigger();
         let dev_name = dev.name();
         if matches!(trigger, Trigger::None) {
@@ -844,9 +847,9 @@ pub fn tick() {
         }
 
         let max = dev.max_brightness();
-        // Release ENGINE lock transiently? No — we hold it for the
-        // whole snapshot pass; set_brightness must not re-enter here.
-        // This is safe because set_brightness never calls tick().
+        // The engine stays locked, so that `install_trigger` cannot turn the
+        // LED off and have this turn it on again after. `set_brightness` never
+        // comes back to the engine.
         let b = match trigger {
             Trigger::Module(_) => {
                 compute_brightness_for(&trigger, led_trigger_id(dev_name), state.ticks, max)

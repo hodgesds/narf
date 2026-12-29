@@ -3192,7 +3192,7 @@ fn sg_pages(
     let mut frames = alloc::vec::Vec::new();
     for _ in 0..n {
         let b = narf_io::alloc_coherent(4096, DomainId::DRIVER_0).ok()?;
-        frames.push(narf_memory::PhysAddr::new(b.dma_addr().raw()));
+        frames.push(b.phys_addr());
         keep.push(b);
     }
     let list = narf_io::sg::PageList::new(frames, len, DomainId::DRIVER_0).ok()?;

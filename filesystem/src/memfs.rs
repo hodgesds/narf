@@ -3896,7 +3896,8 @@ impl MemDir {
     /// before the move.
     fn validate_replacement(source: &Entry, destination: &Entry) -> Result<(), FsError> {
         match (source, destination) {
-            (Entry::Dir(_), Entry::Dir(dir)) => dir.entries.lock().kill(),
+            // With the locks of both parents, which are above it.
+            (Entry::Dir(_), Entry::Dir(dir)) => dir.entries.lock_nested(2).kill(),
             (Entry::Dir(_), _) | (_, Entry::Dir(_)) => Err(FsError::InvalidPath),
             _ => Ok(()),
         }
@@ -3999,9 +4000,9 @@ impl MemDir {
         let above_source = destination.child_towards(self);
         let self_first = (self as *const Self as usize) < (destination as *const Self as usize);
         let (mut first, mut second) = if self_first {
-            (self.entries.lock(), destination.entries.lock())
+            (self.entries.lock(), destination.entries.lock_nested(1))
         } else {
-            (destination.entries.lock(), self.entries.lock())
+            (destination.entries.lock(), self.entries.lock_nested(1))
         };
         let (source_entries, destination_entries) = if self_first {
             (&mut first, &mut second)
@@ -4485,7 +4486,7 @@ impl DirOps for MemDir {
                 Some(Entry::Symlink(_)) => Err(FsError::InvalidPath),
                 Some(Entry::Fifo(_)) => Err(FsError::InvalidPath),
                 Some(Entry::Dir(d)) => {
-                    d.entries.lock().kill()?;
+                    d.entries.lock_nested(1).kill()?;
                     g.remove(name);
                     self.adjust_subdirs(-1);
                     drop(g);

@@ -13,8 +13,6 @@
 //! inspect bridges and a client it holds no capability for. Nothing here
 //! changes ACS or any other register.
 
-use core::sync::atomic::{compiler_fence, Ordering};
-
 use narf_io::p2pdma::{HostBridgeDev, P2pTopology};
 
 use crate::device::{BusDevice, BusKind};
@@ -58,16 +56,14 @@ fn is_root_port(device: &BusDevice) -> bool {
     else {
         return false;
     };
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: the PCI Express Capabilities word (cap + 2), aligned and inside
     // the function's identity-mapped config window; read only.
     let flags = unsafe {
         match crate::ecam::ptr_for(cfg_phys, offset + 2) {
-            Some(p) => core::ptr::read_volatile(p as *const u16),
+            Some(p) => narf_arch::mmio::read16(p as u64),
             None => u16::MAX,
         }
     };
-    compiler_fence(Ordering::SeqCst);
     flags != u16::MAX && (flags & PCI_EXP_FLAGS_TYPE) >> 4 == PCI_EXP_TYPE_ROOT_PORT
 }
 

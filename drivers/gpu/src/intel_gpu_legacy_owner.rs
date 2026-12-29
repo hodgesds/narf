@@ -1580,11 +1580,11 @@ impl Owner {
         }
         loop {
             let idle = self.gt_idle().await;
-            match self
+            let step = self
                 .sleep
                 .lock()
-                .drain_step(idle, narf_time::monotonic_ns())
-            {
+                .drain_step(idle, narf_time::monotonic_ns());
+            match step {
                 DrainStep::Wait => {}
                 DrainStep::Idle => break,
                 DrainStep::Wedged => {

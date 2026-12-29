@@ -241,11 +241,16 @@ fn wait_in_task_poll<F: Future>(
         if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
             break out;
         }
+        // Not this task's own work: it runs as the kernel's.
         if nest {
-            let _ = narf_lib::deferred_wake::drain_and_wake();
+            narf_scheduler::domain_scope::run_kernel_work(|| {
+                let _ = narf_lib::deferred_wake::drain_and_wake();
+            });
             let _ = narf_scheduler::poll_one_round_nested();
         } else {
-            let _ = narf_time::hrtimer::hrtimer_run_softirq();
+            narf_scheduler::domain_scope::run_kernel_work(|| {
+                let _ = narf_time::hrtimer::hrtimer_run_softirq();
+            });
         }
         if !flag.0.load(Ordering::Acquire) {
             narf_scheduler::sleep_pumps::run();

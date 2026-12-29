@@ -94,6 +94,7 @@ const OP_SET_BREDR: u16 = 0x002a;
 const OP_SET_STATIC_ADDRESS: u16 = 0x002b;
 const OP_SET_SCAN_PARAMS: u16 = 0x002c;
 const OP_SET_SECURE_CONN: u16 = 0x002d;
+const OP_SET_DEBUG_KEYS: u16 = 0x002e;
 const OP_SET_PRIVACY: u16 = 0x002f;
 const OP_LOAD_IRKS: u16 = 0x0030;
 const OP_ADD_DEVICE: u16 = 0x0033;
@@ -206,6 +207,8 @@ const SETTING_BREDR: u32 = 1 << 7;
 const SETTING_LE: u32 = 1 << 9;
 const SETTING_ADVERTISING: u32 = 1 << 10;
 const SETTING_SECURE_CONN: u32 = 1 << 11;
+/// Debug keys are kept (Linux `HCI_KEEP_DEBUG_KEYS`).
+const SETTING_DEBUG_KEYS: u32 = 1 << 12;
 const SETTING_PRIVACY: u32 = 1 << 13;
 const SETTING_STATIC_ADDRESS: u32 = 1 << 15;
 const SETTING_WIDEBAND_SPEECH: u32 = 1 << 17;
@@ -395,6 +398,21 @@ static CLASS_SET: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTreeSet
 /// note on the issue.
 static DISCOV_TIMEOUT: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTreeSet::new());
 
+/// Controllers whose own half of every pairing is the debug key pair of the
+/// specification (SET_DEBUG_KEYS 0x02, Linux `HCI_USE_DEBUG_KEYS`).
+static USE_DEBUG_KEYS: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTreeSet::new());
+
+/// Whether controller `index` pairs with the debug key pair.
+pub(crate) fn uses_debug_keys(index: u16) -> bool {
+    USE_DEBUG_KEYS.lock().contains(&index)
+}
+
+/// Whether controller `index` keeps the debug keys that a pairing gives,
+/// whichever side brought the debug key pair.
+pub(crate) fn keeps_debug_keys(index: u16) -> bool {
+    current_settings(index) & SETTING_DEBUG_KEYS != 0
+}
+
 /// Advertising mode recorded by SET_ADVERTISING (0x0029), keyed by
 /// HCI index: 0 = off, 1 = on respecting the connectable setting,
 /// 2 = connectable. The settings bitmap carries only the on/off
@@ -522,6 +540,7 @@ pub fn __test_reset() {
     NAME_SET.lock().clear();
     CLASS_SET.lock().clear();
     DISCOV_TIMEOUT.lock().clear();
+    USE_DEBUG_KEYS.lock().clear();
     ADVERTISING.lock().clear();
     APPEARANCE.lock().clear();
     SELECTED_PHY.lock().clear();
@@ -706,7 +725,8 @@ fn set_mode(index: u16, opcode: u16, params: &[u8], bit: u32, max_val: u8) -> Ve
         // The instance goes with the global mode (see
         // ADV_INSTANCE): LE off drops recorded advertising, and
         // userspace is told the instance is gone.
-        if let Some(instances) = ADV_INSTANCE.lock().remove(&index) {
+        let instances = ADV_INSTANCE.lock().remove(&index);
+        if let Some(instances) = instances {
             for inst in instances {
                 narf_filesystem::bluetooth::publish_mgmt_event(&frame(
                     EV_ADVERTISING_REMOVED,
@@ -825,7 +845,8 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
     // means the controller default, so the common power-on issues
     // no extra command.
     if settings & SETTING_LE != 0 {
-        if let Some(selected) = SELECTED_PHY.lock().get(&index).copied() {
+        let selected = SELECTED_PHY.lock().get(&index).copied();
+        if let Some(selected) = selected {
             issue(
                 index,
                 op::HCI_LE_SET_DEFAULT_PHY,
@@ -844,7 +865,8 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
 /// may already be stopped (a connect is in flight, or the pump is
 /// gone); the mgmt state is cleared either way.
 fn stop_discovery_quiet(index: u16) {
-    if let Some(disc_type) = DISCOVERING.lock().remove(&index) {
+    let disc_type = DISCOVERING.lock().remove(&index);
+    if let Some(disc_type) = disc_type {
         LIMITED_DISCOVERY.lock().remove(&index);
         let _ = crate::pump::central_stop_scan(index as usize);
         narf_filesystem::bluetooth::publish_mgmt_event(&discovering(index, disc_type, false));
@@ -1880,6 +1902,7 @@ const SUPPORTED_SETTINGS: u32 = SETTING_POWERED
     | SETTING_LE
     | SETTING_ADVERTISING
     | SETTING_SECURE_CONN
+    | SETTING_DEBUG_KEYS
     | SETTING_PRIVACY
     | SETTING_STATIC_ADDRESS
     | SETTING_WIDEBAND_SPEECH;
@@ -2000,7 +2023,14 @@ fn apply_single_setting(index: u16, bit: u32, on: bool) -> Result<(), u8> {
         SETTING_LINK_SECURITY => {
             issue(index, op::HCI_WRITE_AUTHENTICATION_ENABLE, &[v]).map(|_| ())
         }
-        SETTING_SSP => issue(index, op::HCI_WRITE_SIMPLE_PAIRING_MODE, &[v]).map(|_| ()),
+        SETTING_SSP => {
+            // Without Simple Pairing there is no debug key pair to use
+            // (Linux `hci_write_ssp_mode_sync`).
+            if !on && simple_pairing(index) && uses_debug_keys(index) {
+                let _ = issue(index, op::HCI_WRITE_SIMPLE_PAIRING_DEBUG_MODE, &[0]);
+            }
+            issue(index, op::HCI_WRITE_SIMPLE_PAIRING_MODE, &[v]).map(|_| ())
+        }
         SETTING_LE => {
             // LE_Host_Supported + Simultaneous_LE_Host_Supported
             // (always 0: no simultaneous LE host, §7.3.66).
@@ -3283,14 +3313,61 @@ fn set_privacy(index: u16, params: &[u8]) -> Vec<u8> {
     )
 }
 
+/// Record whether controller `index` keeps debug keys, and tell userspace
+/// when that is new. Returns the settings.
+fn keep_debug_keys(index: u16, keep: bool) -> u32 {
+    let changed = keeps_debug_keys(index) != keep;
+    let settings = set_setting_bit(index, SETTING_DEBUG_KEYS, keep);
+    if changed {
+        narf_filesystem::bluetooth::publish_mgmt_event(&new_settings(index, settings));
+    }
+    settings
+}
+
+/// SET_DEBUG_KEYS (0x002e, Linux `set_debug_keys`): 0x00 drops the debug
+/// keys that a peer's use of the debug key pair gives, as soon as the
+/// pairing is over; 0x01 keeps them; 0x02 keeps them and has this side use
+/// that key pair itself, over LE in SMP and over BR/EDR in the controller
+/// (Write Simple Pairing Debug Mode). Allowed while powered off.
+fn set_debug_keys(index: u16, params: &[u8]) -> Vec<u8> {
+    if (index as usize) >= controller::controller_count() {
+        return cmd_status(index, OP_SET_DEBUG_KEYS, STATUS_INVALID_INDEX);
+    }
+    let &[mode @ 0..=2] = params else {
+        return cmd_status(index, OP_SET_DEBUG_KEYS, STATUS_INVALID_PARAMS);
+    };
+    let settings = keep_debug_keys(index, mode != 0);
+    let use_them = mode == 2;
+    let changed = {
+        let mut using = USE_DEBUG_KEYS.lock();
+        if use_them {
+            using.insert(index)
+        } else {
+            using.remove(&index)
+        }
+    };
+    if changed && settings & SETTING_POWERED != 0 && settings & SETTING_SSP != 0 {
+        // As in Linux, a controller that refuses goes on with its own keys.
+        let mode = [u8::from(use_them)];
+        let _ = issue(index, op::HCI_WRITE_SIMPLE_PAIRING_DEBUG_MODE, &mode);
+    }
+    cmd_complete(
+        index,
+        OP_SET_DEBUG_KEYS,
+        STATUS_SUCCESS,
+        &settings.to_le_bytes(),
+    )
+}
+
 /// LOAD_LINK_KEYS (0x0012): `debug_keys (1) + key_count (2, LE) +
 /// key_count * (addr (6) + type (1) + key_type (1) + value (16) +
 /// pin_len (1))` (BlueZ `doc/mgmt-api.txt`; Linux `load_link_keys`).
 /// bluetoothd sends the keys it stored at start-up. The list
 /// replaces the controller's link keys wholesale. The length must
-/// be exact, `debug_keys` 0 or 1, every address BR/EDR and every key
-/// type a defined one (0..=8); debug-combination and blocked keys are
-/// skipped.
+/// be exact and `debug_keys` 0 or 1, which says from here on whether debug
+/// keys are kept. An entry whose address is not BR/EDR or whose key type
+/// is no defined one (0..=8) is skipped, and so are blocked keys and debug
+/// keys, which need a new pairing.
 /// Allowed while powered off, so keys are in place before the
 /// first connection.
 fn load_link_keys(index: u16, params: &[u8]) -> Vec<u8> {
@@ -3307,10 +3384,11 @@ fn load_link_keys(index: u16, params: &[u8]) -> Vec<u8> {
     if debug_keys > 1 || count > MAX_LINK_KEYS || params.len() != 3 + count * ENTRY {
         return cmd_status(index, OP_LOAD_LINK_KEYS, STATUS_INVALID_PARAMS);
     }
+    let _ = keep_debug_keys(index, debug_keys == 1);
     let mut store = LinkKeyStore::new();
     for e in params[3..].chunks_exact(ENTRY) {
         if e[6] != ADDR_BREDR || e[7] > crate::classic_security::LK_AUTH_COMBINATION_P256 {
-            return cmd_status(index, OP_LOAD_LINK_KEYS, STATUS_INVALID_PARAMS);
+            continue;
         }
         let mut value = [0u8; 16];
         value.copy_from_slice(&e[8..24]);
@@ -3336,7 +3414,8 @@ fn load_link_keys(index: u16, params: &[u8]) -> Vec<u8> {
 /// bytes each (mgmt(7)). The length must match the count exactly
 /// or INVALID_PARAMS (kernel). Entries are validated like the
 /// kernel (`ltk_is_valid` + key-type switch): initiator must be
-/// 0/1, the address must be LE public or a static LE random, key
+/// 0/1, the encryption size at most 16 (of a shorter key only that much
+/// is used), the address LE public or a static LE random, key
 /// types 0x00/0x01 (unauth/auth) and 0x02/0x03 (P-256 unauth/auth)
 /// are accepted, 0x04 (debug), a blocked key and anything else is
 /// skipped — the kernel skips invalid entries with a warning and still
@@ -3364,7 +3443,7 @@ fn load_long_term_keys(index: u16, params: &[u8]) -> Vec<u8> {
         let addr_type = e[6];
         let key_type = e[7];
         let master = e[8];
-        if master > 1 {
+        if master > 1 || e[9] > crate::smp::MAX_ENC_KEY_SIZE {
             continue;
         }
         let mut addr = [0u8; 6];
@@ -3409,6 +3488,7 @@ fn load_long_term_keys(index: u16, params: &[u8]) -> Vec<u8> {
             ediv: u16::from_le_bytes([e[10], e[11]]),
             rand,
             authenticated,
+            debug: false,
             peer_irk: identity::by_address(index, &peer).map(|i| i.key),
             peer_identity_addr: None,
             peer_csrk: None,
@@ -3781,10 +3861,15 @@ pub(crate) fn new_long_term_key(index: usize, bond: &crate::bond_store::Bond) {
     } else {
         ADDR_LE_PUBLIC
     });
+    // MGMT_LTK_P256_DEBUG, whatever the method was, or
     // MGMT_LTK_P256_UNAUTH / MGMT_LTK_P256_AUTH: every pairing here is
     // LE Secure Connections, whose one key serves both roles (initiator
     // 0).
-    data.push(if bond.authenticated { 0x03 } else { 0x02 });
+    data.push(match (bond.debug, bond.authenticated) {
+        (true, _) => 0x04,
+        (false, true) => 0x03,
+        (false, false) => 0x02,
+    });
     data.push(0);
     data.push(bond.key_size);
     data.extend_from_slice(&bond.ediv.to_le_bytes());
@@ -3927,7 +4012,7 @@ pub(crate) fn auth_failed(index: usize, peer: &[u8; 7]) {
 /// USER_CONFIRM_NEG_REPLY. `confirm_hint` 0 is a full numeric
 /// comparison — the user confirms the displayed value matches the
 /// peer's; `confirm_hint` 1 is a plain yes or no to a Just Works
-/// pairing, whose value is 0.
+/// pairing, whose value need not be compared.
 pub fn user_confirm_request(index: usize, peer: [u8; 7], value: u32, confirm_hint: bool) {
     let mut data = Vec::with_capacity(12);
     data.extend_from_slice(&peer[1..7]);
@@ -4365,6 +4450,7 @@ const COMMANDS: &[u16] = &[
     OP_SET_STATIC_ADDRESS,
     OP_SET_SCAN_PARAMS,
     OP_SET_SECURE_CONN,
+    OP_SET_DEBUG_KEYS,
     OP_SET_PRIVACY,
     OP_LOAD_IRKS,
     OP_ADD_DEVICE,
@@ -4595,6 +4681,7 @@ fn handle_inner(command: &[u8], trusted: bool) -> Vec<Vec<u8>> {
         OP_SET_ADVERTISING => alloc::vec![set_advertising(index, params)],
         OP_SET_BREDR => alloc::vec![set_bredr(index, params)],
         OP_SET_STATIC_ADDRESS => alloc::vec![set_static_address(index, params)],
+        OP_SET_DEBUG_KEYS => alloc::vec![set_debug_keys(index, params)],
         OP_SET_PRIVACY => alloc::vec![set_privacy(index, params)],
         OP_LOAD_LINK_KEYS => alloc::vec![load_link_keys(index, params)],
         OP_LOAD_LONG_TERM_KEYS => alloc::vec![load_long_term_keys(index, params)],
@@ -4716,6 +4803,7 @@ pub fn forget_settings(index: u16) {
     BLOCKED.lock().remove(&index);
     STATIC_ADDR.lock().remove(&index);
     PRIVACY.lock().remove(&index);
+    USE_DEBUG_KEYS.lock().remove(&index);
     identity::forget(index);
     crate::autoconnect::forget(index as usize);
 }
@@ -8086,6 +8174,7 @@ mod tests {
                 ediv: 0,
                 rand: [0; 8],
                 authenticated: false,
+                debug: false,
                 peer_irk: Some([0x7A; 16]),
                 peer_identity_addr: Some(named),
                 peer_csrk: None,
@@ -8267,6 +8356,9 @@ mod tests {
         last_sent(lt).is_some_and(|(o, p)| o == opcode && p == params)
     }
 
+    /// The address of [`bredr_fixture`]'s controller.
+    const BREDR_OWN: [u8; 6] = [0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F];
+
     /// Powered controller with the event sink installed; CONNECTABLE
     /// and BONDABLE on when asked. Returns the previous sink.
     fn bredr_fixture(
@@ -8278,7 +8370,11 @@ mod tests {
         Option<narf_filesystem::bluetooth::MgmtEventSink>,
         bool,
     ) {
-        let (lt, index) = setup_controller(controller::ControllerInfo::default());
+        let own = controller::ControllerInfo {
+            bd_addr: BREDR_OWN,
+            ..Default::default()
+        };
+        let (lt, index) = setup_controller(own);
         let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
         let mut ok = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
         if connectable {
@@ -8747,12 +8843,7 @@ mod tests {
             && link_key(index, &dbg_bd).is_none();
         let mut short = good.clone();
         short.pop();
-        let bad = [
-            short,
-            list(2, &[entry(&bd, 0x00, 0x05)]),
-            list(0, &[entry(&bd, 0x01, 0x05)]),
-            list(0, &[entry(&bd, 0x00, 0x09)]),
-        ];
+        let bad = [short, list(2, &[entry(&bd, 0x00, 0x05)])];
         let rejected = bad.iter().all(|p| {
             is_cmd_status(
                 &handle(&mgmt_cmd(OP_LOAD_LINK_KEYS, index, p)),
@@ -8761,6 +8852,16 @@ mod tests {
             )
         });
         let still = link_key(index, &bd).is_some();
+        // An entry with no BR/EDR address or no defined type is passed over.
+        let mixed = [
+            entry(&dbg_bd, 0x01, 0x05),
+            entry(&dbg_bd, 0x00, 0x09),
+            entry(&bd, 0x00, 0x05),
+        ];
+        let r = handle(&mgmt_cmd(OP_LOAD_LINK_KEYS, index, &list(0, &mixed)));
+        let passed_over = is_cmd_complete(&r, OP_LOAD_LINK_KEYS, STATUS_SUCCESS)
+            && link_key(index, &bd).is_some()
+            && link_key(index, &dbg_bd).is_none();
         let powered = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
         feed(&lt, index, bredr_event(EventCode::LinkKeyRequest, &bd));
         let answered = sent_last(
@@ -8777,7 +8878,7 @@ mod tests {
         if !loaded {
             return TestResult::Fail("LOAD_LINK_KEYS did not load the key / skip the debug key");
         }
-        if !rejected || !still {
+        if !rejected || !still || !passed_over {
             return TestResult::Fail("LOAD_LINK_KEYS validation wrong");
         }
         if !powered || !answered || !none {
@@ -8789,6 +8890,150 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_load_link_keys);
+
+    /// SET_DEBUG_KEYS says whether debug keys are kept, and whether this side
+    /// uses the debug key pair itself, of which a powered controller is told.
+    /// LOAD_LINK_KEYS says the first as well. NEW_SETTINGS follows a change
+    /// only. A debug link key is reported as one not to store, and lasts as
+    /// long as its link where debug keys are kept, else no time at all.
+    fn smoke_mgmt_set_debug_keys() -> TestResult {
+        let (lt, index, previous, ok) = bredr_fixture(true, true);
+        lt.enqueue_event(cc(op::HCI_WRITE_SIMPLE_PAIRING_MODE, 0, &[]));
+        let ssp = handle(&mgmt_cmd(OP_SET_SSP, index, &[1]));
+        let ssp_ok = is_cmd_complete(&ssp, OP_SET_SSP, STATUS_SUCCESS);
+        let told = || {
+            let mut events = CAPTURED.lock();
+            let any = events
+                .iter()
+                .any(|e| u16::from_le_bytes([e[0], e[1]]) == EV_NEW_SETTINGS);
+            events.clear();
+            any
+        };
+        // Done, a change of the settings, keeps debug keys, uses the pair.
+        let set = |mode: u8| {
+            let _ = told();
+            let r = handle(&mgmt_cmd(OP_SET_DEBUG_KEYS, index, &[mode]));
+            (
+                is_cmd_complete(&r, OP_SET_DEBUG_KEYS, STATUS_SUCCESS),
+                told(),
+                keeps_debug_keys(index),
+                uses_debug_keys(index),
+            )
+        };
+        let mode_sent = |mode: u8| sent_last(&lt, op::HCI_WRITE_SIMPLE_PAIRING_DEBUG_MODE, &[mode]);
+        let kept = set(1) == (true, true, true, false) && set(1) == (true, false, true, false);
+        lt.enqueue_event(cc(op::HCI_WRITE_SIMPLE_PAIRING_DEBUG_MODE, 0, &[]));
+        let used = set(2) == (true, false, true, true) && mode_sent(1);
+        lt.enqueue_event(cc(op::HCI_WRITE_SIMPLE_PAIRING_DEBUG_MODE, 0, &[]));
+        let off = set(0) == (true, true, false, false) && mode_sent(0);
+        let bad = [&[3u8][..], &[], &[1, 0]].iter().all(|p| {
+            let r = handle(&mgmt_cmd(OP_SET_DEBUG_KEYS, index, p));
+            is_cmd_status(&r, OP_SET_DEBUG_KEYS, STATUS_INVALID_PARAMS)
+        });
+        let load = |keep: u8| {
+            let r = handle(&mgmt_cmd(OP_LOAD_LINK_KEYS, index, &[keep, 0, 0]));
+            is_cmd_complete(&r, OP_LOAD_LINK_KEYS, STATUS_SUCCESS)
+                && told()
+                && keeps_debug_keys(index) == (keep == 1)
+        };
+        let loaded = load(1) && load(0);
+
+        let bd = [0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6];
+        let key = [0xDBu8; 16];
+        let mut notify = bd_then(&bd, &key);
+        notify.push(0x03); // debug combination key
+        let mut reported = alloc::vec![0x00];
+        reported.extend_from_slice(&bd_then(&bd, &[0x00, 0x03]));
+        reported.extend_from_slice(&key);
+        reported.push(0);
+        let mut lasts = true;
+        for (mode, link) in [(0u8, 0x0041u16), (1, 0x0042)] {
+            let _ = set(mode);
+            feed(&lt, index, bredr_conn_complete(0, link, &bd));
+            let event = bredr_event(EventCode::LinkKeyNotification, &notify);
+            feed(&lt, index, event);
+            lasts &= captured(EV_NEW_LINK_KEY, index, &reported)
+                && link_key(index, &bd).is_some() == (mode == 1);
+            feed(&lt, index, disconnection_complete_event(link));
+            lasts &= link_key(index, &bd).is_none();
+        }
+        bredr_teardown(previous);
+        if !ok || !ssp_ok {
+            return TestResult::Fail("fixture setup failed");
+        }
+        if !kept || !off || !bad {
+            return TestResult::Fail("SET_DEBUG_KEYS did not set whether debug keys are kept");
+        }
+        if !used {
+            return TestResult::Fail("the controller was not told to use the debug key pair");
+        }
+        if !loaded {
+            return TestResult::Fail("LOAD_LINK_KEYS did not set whether debug keys are kept");
+        }
+        if !lasts {
+            return TestResult::Fail("a debug link key lasted other than userspace said");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_set_debug_keys);
+
+    /// Nobody connects under this controller's own address, and an all-zero
+    /// link key is none: it is neither kept nor reported and the link ends,
+    /// also when the key comes before the link is up. A key for a peer with
+    /// no link is ignored.
+    fn smoke_mgmt_bredr_own_address_and_zero_key() -> TestResult {
+        let (lt, index, previous, ok) = bredr_fixture(true, true);
+        let request = bd_then(&BREDR_OWN, &[0x0C, 0x02, 0x5A, 0x01]);
+        let event = bredr_event(EventCode::ConnectionRequest, &request);
+        feed(&lt, index, event);
+        let refused = sent_last(
+            &lt,
+            op::HCI_REJECT_CONNECTION_REQUEST,
+            &bd_then(&BREDR_OWN, &[0x0F]),
+        );
+        let key_event = |bd: &[u8; 6], key: [u8; 16]| {
+            let mut notify = bd_then(bd, &key);
+            notify.push(0x04); // unauthenticated combination P-192
+            bredr_event(EventCode::LinkKeyNotification, &notify)
+        };
+        let unknown = |bd: &[u8; 6]| {
+            link_key(index, bd).is_none()
+                && !CAPTURED
+                    .lock()
+                    .iter()
+                    .any(|e| u16::from_le_bytes([e[0], e[1]]) == EV_NEW_LINK_KEY)
+        };
+        let bd = [0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6];
+        feed(&lt, index, bredr_conn_complete(0, 0x0051, &bd));
+        feed(&lt, index, key_event(&bd, [0; 16]));
+        let ended = sent_last(&lt, op::HCI_DISCONNECT, &[0x51, 0x00, 0x05]) && unknown(&bd);
+
+        let early = [0xE7, 0xE8, 0xE9, 0xEA, 0xEB, 0xEC];
+        feed(&lt, index, bredr_event(EventCode::PinCodeRequest, &early));
+        feed(&lt, index, key_event(&early, [0; 16]));
+        feed(&lt, index, bredr_conn_complete(0, 0x0052, &early));
+        let ended_early =
+            sent_last(&lt, op::HCI_DISCONNECT, &[0x52, 0x00, 0x05]) && unknown(&early);
+
+        let nobody = [0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6];
+        feed(&lt, index, key_event(&nobody, [0x77; 16]));
+        let ignored = unknown(&nobody);
+        bredr_teardown(previous);
+        if !ok {
+            return TestResult::Fail("fixture setup failed");
+        }
+        if !refused {
+            return TestResult::Fail("a connection from our own address was not refused");
+        }
+        if !ended || !ended_early {
+            return TestResult::Fail("a link with an all-zero key was not ended");
+        }
+        if !ignored {
+            return TestResult::Fail("a key for a peer with no link was recorded");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_bredr_own_address_and_zero_key);
 
     /// Connection Requests that are refused (Linux
     /// `hci_conn_request_evt`): a controller that is not

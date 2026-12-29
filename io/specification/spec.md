@@ -172,6 +172,10 @@ impl DmaBuffer {
     pub fn sync_for_device(&self, offset: usize, len: usize, dir: DmaDirection);
     pub fn sync_for_cpu(&self, offset: usize, len: usize, dir: DmaDirection);
 }
+/// `arch::barrier`: `dma_wmb`, `dma_rmb`, `dma_mb`. Coherent memory needs no
+/// maintenance, but its accesses still need ordering against the device: the
+/// descriptor before its ownership bit, the completion before its payload.
+pub use narf_arch::barrier;
 /// CPU-only staging for block requests (Linux bio pages), without exposing a
 /// physical DMA address or preventing IOMMU initialization. Hardware consumers
 /// map the pages into their requester's domain; software devices use CPU views.
@@ -380,10 +384,24 @@ pub trait IommuHw: Send + Sync {                      // one per unit type
     /// Invalidate + completion wait; Ok = no cached translation survives.
     fn flush_iotlb(&self, domain_id: u16, iova: u64, len: u64) -> Result<(), IoError>;
     fn sync_map(&self, domain_id: u16, iova: u64, len: u64) -> Result<(), IoError>; // default Ok
-    /// IVMD unity / RMRR ranges; attach maps them 1:1 first. Default empty.
+    /// IVMD unity / RMRR / RMR ranges, and the interrupt doorbell where the
+    /// unit translates it; attach maps them 1:1 first. Default empty.
     fn direct_mappings(&self, bdf: Bdf) -> Vec<DirectMapping>;
+    /// What bdf cannot use for DMA (get_resv_regions). Default empty.
+    fn reserved_ranges(&self, bdf: Bdf) -> Result<Vec<ReservedRange>, IoError>;
+    /// A unit that is sent every mapping, and forgets a domain with its last
+    /// requester (virtio-iommu). Default false: it walks the page table.
+    fn holds_mappings(&self) -> bool;
+    fn map_range(&self, domain_id: u16, iova: u64, phys: u64, len: u64, perms: IommuPerms)
+        -> Result<(), IoError>;                       // default Ok
+    fn map_range_again(/* the same */) -> Result<(), IoError>; // no error if it is there already
+    fn unmap_range(&self, domain_id: u16, iova: u64, len: u64) -> Result<(), IoError>; // default Ok
 }
 pub struct DirectMapping { pub start: u64, pub end: u64, pub perms: IommuPerms } // [start, end)
+pub struct ReservedRange { pub start: u64, pub last: u64, pub msi: bool }        // [start, last]
+/// The ITS doorbell page, which arm-smmu-v3 and virtio-iommu put in
+/// direct_mappings (Linux IOMMU_RESV_SW_MSI). None without an ITS and on x86_64.
+pub fn msi_page() -> Option<DirectMapping>;       // perms WRITE | MMIO
 pub enum IoError { /* … */ Timeout }              // invalidation did not complete
 pub const PER_DOMAIN_CMDLINE_KEY: &str = "iommu.passthrough";
 // Default true (translated, #4014). Last recognised token wins:
@@ -415,7 +433,7 @@ impl IommuDomain {
     pub fn page_table_root(&self) -> Option<(PageTableFormat, u64)>;
     pub fn quarantined_pages(&self) -> u64;
 }
-pub struct IovaAllocator;  // new / reserve / alloc(pages, limit_pfn, size_aligned) /
+pub struct IovaAllocator;  // new / reserve / try_reserve / alloc(pages, limit_pfn, size_aligned) /
                            // alloc_fixed / free / quarantine
 impl DmaDevice { pub fn with_iommu_domain(self, d: Arc<IommuDomain>) -> Self;
                  pub fn iommu_domain(&self) -> Option<&Arc<IommuDomain>>; }
@@ -749,6 +767,15 @@ the allocating APIs.
   (invalidate + completion wait) → IOVA freed → frames freed. A failed
   flush quarantines the IOVA and leaks the frames (`DmaBuffer` drop);
   neither is reused while a stale translation may exist.
+- `IommuDomain::attach` keeps the `reserved_ranges` of the requester out
+  of the domain's DMA addresses. It refuses a requester whose unit does
+  not say what they are, and one that would join a domain with a mapping
+  in them.
+- A unit that `holds_mappings` gets all live mappings of a domain with
+  its first requester (Linux `viommu_replay_mappings`), sent with the
+  domain locked, so that none of them is unmapped meanwhile. A mapping
+  made while the domain has no requester is only recorded, and an unmap
+  then has nothing to invalidate.
 - Dropping a `DmaBuffer` tears down the IOMMU mapping before freeing
   physical storage. **IOTLB invalidation must complete before
   `PhysFrame` is returned to `memory/`.** Completion mechanism:
@@ -799,6 +826,13 @@ the allocating APIs.
   devicetree `iommus` property; `bus/` exposes a StreamID lookup by
   BDF. NARF does not synthesize StreamIDs — they are device-tree
   facts.
+  An IORT ID mapping names its SMMU by the offset of the node, covers one ID
+  more than its count field says, and a range that ends where another begins is
+  one shorter (`iort_id_map`).
+- **An attached stream reaches, 1:1, the page of the ITS doorbell** (as
+  registers, write only), since the SMMU translates interrupt messages too,
+  **and the memory that an IORT RMR node reserves for it**. A stream that is
+  not attached is blocked, reserved memory or not.
 - DMA coherency: `narf_bus::dma::configure` reads `dma-coherent` /
   `dma-noncoherent` (host bridge node for PCI); non-coherent devices use
   `alloc_coherent_for` and a reserved Normal-NC pool (§3). Non-coherent

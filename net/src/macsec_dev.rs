@@ -1909,7 +1909,8 @@ pub(crate) fn macsec_del_txsa(dev: &TcbArc<MacsecDev>, an: u8) -> Result<()> {
             |c| ops.del_txsa(c),
         )?;
     }
-    if let Some(sa) = dev.secy.lock().tx_sc.sa[an_i].take() {
+    let taken_sa = dev.secy.lock().tx_sc.sa[an_i].take();
+    if let Some(sa) = taken_sa {
         sa.set_active(false);
     }
     Ok(())

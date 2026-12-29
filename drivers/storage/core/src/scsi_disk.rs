@@ -41,8 +41,8 @@ use narf_io::sg::Segment;
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::{give_way, KeepCpu};
 
-use crate::req_gate::{give_way, KeepCpu};
 use crate::scsi_cmd::{
     self as cmd, disposition, BlockLimits, CapacityExt, DataDir, Disposition, Failure, HostStatus,
     Payload, Provisioning, ScsiCmd, ScsiResult, UnitChange,
@@ -856,7 +856,8 @@ impl ScsiDisk {
     fn take_bounce(&self) -> Bounce<'_> {
         loop {
             let cpu = KeepCpu::new();
-            if let Some(b) = self.bounce.lock().pop() {
+            let buffer = self.bounce.lock().pop();
+            if let Some(b) = buffer {
                 return Bounce {
                     disk: self,
                     buf: Some(b),

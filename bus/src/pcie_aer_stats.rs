@@ -12,7 +12,7 @@
 //! an AER capability (`pci_aer_init` allocates `aer_info`); the root-port
 //! totals are visible on Root Ports and Root Complex Event Collectors.
 //!
-//! [`crate::pcie_aer::collect_events`] and [`crate::pcie_aer::aer_isr`]
+//! [`crate::pcie_aer::collect_events`] and [`crate::pcie_aer::service_root_ports`]
 //! feed them as they consume latched status.
 
 use alloc::string::String;

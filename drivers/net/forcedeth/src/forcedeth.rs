@@ -110,6 +110,9 @@
 use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use alloc::sync::Arc;
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_driver_runtime::{
     map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId, Lock as IrqSafeSpinLock,
     MmioRegion, Write,
@@ -1290,7 +1293,7 @@ impl ForcedethNic {
                 d.buf,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: same.
         unsafe {
             core::ptr::write_volatile(
@@ -1299,7 +1302,7 @@ impl ForcedethNic {
                 d.flaglen,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         // Ring the TX kick doorbell. Per forcedeth.c `nv_start_xmit_*`:
         // OR the kick bit into the persistent txrxctl base.
@@ -1380,6 +1383,8 @@ impl ForcedethNic {
             if flaglen & RXD_AVAIL != 0 {
                 return None;
             }
+            // Read the buffer only after the flag that says it is filled.
+            dma_rmb();
 
             let pool = &self.rx_pool[slot];
             let mut hdr = [0u8; RX_HDR_PEEK];
@@ -1414,7 +1419,7 @@ impl ForcedethNic {
                     d,
                 );
             }
-            compiler_fence(Ordering::SeqCst);
+            dma_wmb();
 
             *head_g = (*head_g + 1) % (RING_LEN as u32);
             if frame.is_some() {

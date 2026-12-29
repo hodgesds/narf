@@ -53,13 +53,15 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_drivers_i2c::xfer::errno::{EBUSY, EINVAL, EIO, ENODEV, EPROTO, EREMOTEIO, ETIMEDOUT};
+use narf_filesystem::ioctl_domain::{enter_instance, scope_future};
 use narf_filesystem::sysfs::{
     get_or_create_child, get_root, kobject_add_attr, kobject_add_fallible_attr,
     kobject_add_uevent_attr, kobject_emit_uevent, Kobject,
 };
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::id::DomainId;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
 
 use crate::drm_dp_helper::{DpAux, DP_AUX_MAX_PAYLOAD_BYTES, E2BIG};
 use narf_lib::tcb_arena::TcbArc;
@@ -87,7 +89,12 @@ struct NodeMeta {
 #[derive(Debug)]
 pub struct AuxDev {
     index: u32,
-    aux: Arc<DpAux>,
+    /// `None` only while the device is dropped.
+    aux: Option<Arc<DpAux>>,
+    /// The protection domain that registered the channel, whose memory the
+    /// channel and its driver's state may be: the transfers and the drop of
+    /// the last reference run there, whoever holds the file.
+    domain: DomainId,
     /// Cleared by `drm_dp_aux_unregister_devnode`.
     live: AtomicBool,
     meta: IrqSafeSpinLock<NodeMeta>,
@@ -101,7 +108,7 @@ impl AuxDev {
 
     /// The channel.
     pub fn aux(&self) -> &Arc<DpAux> {
-        &self.aux
+        self.aux.as_ref().expect("there until the drop")
     }
 
     fn rdev(&self) -> u64 {
@@ -114,6 +121,13 @@ impl AuxDev {
         } else {
             Err(FsError::NoDevice)
         }
+    }
+}
+
+impl Drop for AuxDev {
+    fn drop(&mut self) {
+        let _scope = enter_instance(self.domain);
+        drop(self.aux.take());
     }
 }
 
@@ -181,13 +195,16 @@ pub fn register_devnode(aux: &Arc<DpAux>, parent: Option<&str>) -> Option<u32> {
     init();
     let (dev, dir) = {
         let mut published = PUBLISHED.lock();
-        if let Some(p) = published.iter().find(|p| Arc::ptr_eq(&p.dev.aux, aux)) {
+        if let Some(p) = published.iter().find(|p| Arc::ptr_eq(p.dev.aux(), aux)) {
             return Some(p.dev.index);
         }
         let index = (0..DRM_AUX_MINORS).find(|i| !published.iter().any(|p| p.dev.index == *i))?;
         let dev = TcbArc::new(AuxDev {
+        // The device file: whoever opens it holds and drops it.
+        let dev = shared_arc(AuxDev {
             index,
-            aux: aux.clone(),
+            aux: Some(aux.clone()),
+            domain: DomainId::new(narf_arch::current_domain_byte() & 0xF),
             live: AtomicBool::new(true),
             meta: IrqSafeSpinLock::new(NodeMeta {
                 uid: 0,
@@ -217,7 +234,7 @@ pub fn register_devnode(aux: &Arc<DpAux>, parent: Option<&str>) -> Option<u32> {
     // name_show: ENODEV once the channel is unregistered.
     kobject_add_fallible_attr(&dir, "name", move || {
         shown.live()?;
-        Ok(format!("{}\n", shown.aux.name()))
+        Ok(format!("{}\n", shown.aux().name()))
     });
     let devt = format!("{AUX_MAJOR}:{index}\n");
     kobject_add_attr(&dir, "dev", move || devt.clone());
@@ -249,7 +266,7 @@ pub fn register_devnode(aux: &Arc<DpAux>, parent: Option<&str>) -> Option<u32> {
 pub fn unregister_devnode(aux: &Arc<DpAux>) {
     let entry = {
         let mut published = PUBLISHED.lock();
-        let Some(i) = published.iter().position(|p| Arc::ptr_eq(&p.dev.aux, aux)) else {
+        let Some(i) = published.iter().position(|p| Arc::ptr_eq(p.dev.aux(), aux)) else {
             return;
         };
         published.remove(i)
@@ -272,7 +289,7 @@ pub fn devnode_of(aux: &Arc<DpAux>) -> Option<TcbArc<AuxDev>> {
     PUBLISHED
         .lock()
         .iter()
-        .find(|p| Arc::ptr_eq(&p.dev.aux, aux))
+        .find(|p| Arc::ptr_eq(p.dev.aux(), aux))
         .map(|p| p.dev.clone())
 }
 
@@ -338,7 +355,7 @@ pub async fn read(dev: &AuxDev, offset: u64, buf: &mut [u8]) -> Result<usize, Fs
     while done < total {
         let todo = (total - done).min(DP_AUX_MAX_PAYLOAD_BYTES);
         let mut chunk = [0u8; DP_AUX_MAX_PAYLOAD_BYTES];
-        res = dev.aux.dpcd_read(pos as u32, &mut chunk[..todo]).await;
+        res = dev.aux().dpcd_read(pos as u32, &mut chunk[..todo]).await;
         match res {
             Ok(n) if n > 0 => {
                 let n = n.min(todo);
@@ -366,7 +383,7 @@ pub async fn write(dev: &AuxDev, offset: u64, buf: &[u8]) -> Result<usize, FsErr
         let todo = (total - done).min(DP_AUX_MAX_PAYLOAD_BYTES);
         let mut chunk = [0u8; DP_AUX_MAX_PAYLOAD_BYTES];
         chunk[..todo].copy_from_slice(&buf[done..done + todo]);
-        res = dev.aux.dpcd_write(pos as u32, &mut chunk[..todo]).await;
+        res = dev.aux().dpcd_write(pos as u32, &mut chunk[..todo]).await;
         match res {
             Ok(n) if n > 0 => {
                 let n = n.min(todo);
@@ -405,11 +422,11 @@ pub fn llseek(offset: i64, whence: u32, pos: u64) -> Result<u64, i64> {
 
 impl FileOps for AuxDev {
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
-        Box::pin(read(self, offset, buf))
+        scope_future(self.domain, Box::pin(read(self, offset, buf)))
     }
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
-        Box::pin(write(self, offset, buf))
+        scope_future(self.domain, Box::pin(write(self, offset, buf)))
     }
 
     fn llseek_pos(&self, offset: i64, whence: u32, pos: u64) -> Option<Result<u64, i64>> {

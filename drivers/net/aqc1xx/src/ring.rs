@@ -47,8 +47,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, Ordering};
-
+use narf_driver_macros::barrier::dma_wmb;
 use narf_driver_runtime::{DmaBuffer, DomainId};
 use narf_net::bypass::classifier::{
     XdpBuff, XdpFrame, XdpFrameBuf, XdpFrameInfo, XdpFrameSeg, XdpMemType, XdpRedirectTarget,
@@ -162,7 +161,7 @@ impl AqPage {
                 core::ptr::write_volatile(self.buf.cpu_mut_ptr_at::<u8>((off + i) as u64), *b)
             };
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
     }
 
     /// The kernel address of byte `off` of the page.

@@ -1014,7 +1014,8 @@ fn prepare_boxed() -> Result<alloc::boxed::Box<(Loader, Arc<Pool>)>, Error> {
             crate::amdgpu_phoenix_handoff::gate(family, enabled),
         )?;
     }
-    let boot_range = if let Some(boot) = *BOOT_FB.lock() {
+    let boot_fb = *BOOT_FB.lock();
+    let boot_range = if let Some(boot) = boot_fb {
         let size = (boot.pitch as u64)
             .checked_mul(boot.height as u64)
             .filter(|n| *n != 0)
@@ -1343,6 +1344,36 @@ async unsafe fn run_graphics_phoenix(boot: &mut crate::amdgpu_phoenix_boot::Phoe
         }
     }
 }
+/// Strix's cold-boot owner, boxed in a frame that is gone before the boot
+/// future runs its stages (see `build_phoenix_boot`). A refusal is reported.
+#[inline(never)]
+fn build_strix_boot(
+    pool: &Pool,
+    mes_start: [u64; 2],
+) -> Option<alloc::boxed::Box<crate::amdgpu_strix_boot::StrixColdBoot>> {
+    use core::fmt::Write as _;
+    let authority = crate::amdgpu::pci_authority()?;
+    let device = crate::amdgpu::pci_device()?;
+    let boot = crate::amdgpu::with_controller(|gpu| {
+        // SAFETY: this display owner holds the whole GPU after the boot
+        // handoff: no other graphics owner exists, the pool is its free
+        // carve-out, and the PSP has loaded the graphics set. Construction
+        // performs no register I/O.
+        unsafe {
+            crate::amdgpu_strix_boot::StrixColdBoot::new(gpu, authority, pool, &device, mes_start)
+        }
+    })?;
+    match boot {
+        Ok(boot) => Some(alloc::boxed::Box::new(boot)),
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "amdgpu: strix graphics refused: {error:?}"
+            );
+            None
+        }
+    }
+}
 /// Bring Strix's graphics engines up on the display path's pool, once its
 /// PSP session loaded the graphics set and the RLC autoload completed. A
 /// failure is reported and leaves the display as it is; the owner is returned
@@ -1357,30 +1388,12 @@ async unsafe fn run_graphics_phoenix(boot: &mut crate::amdgpu_phoenix_boot::Phoe
 async fn graphics_boot_strix(
     pool: &Pool,
     mes_start: [u64; 2],
-) -> Option<crate::amdgpu_strix_boot::StrixColdBoot> {
-    use core::fmt::Write as _;
-    let authority = crate::amdgpu::pci_authority()?;
-    let device = crate::amdgpu::pci_device()?;
-    let boot = crate::amdgpu::with_controller(|gpu| {
-        // SAFETY: this display owner holds the whole GPU after the boot
-        // handoff: no other graphics owner exists, the pool is its free
-        // carve-out, and the PSP has loaded the graphics set. Construction
-        // performs no register I/O.
-        unsafe {
-            crate::amdgpu_strix_boot::StrixColdBoot::new(gpu, authority, pool, &device, mes_start)
-        }
-    })?;
-    let mut boot = match boot {
-        Ok(boot) => boot,
-        Err(error) => {
-            let _ = writeln!(
-                narf_console::Writer,
-                "amdgpu: strix graphics refused: {error:?}"
-            );
-            return None;
-        }
-    };
-    // SAFETY: as above, and the RLC autoload has completed.
+) -> Option<alloc::boxed::Box<crate::amdgpu_strix_boot::StrixColdBoot>> {
+    // Boxed and built out of line, as Phoenix's (`graphics_boot_phoenix`): by
+    // value the owner takes this future's poll frame over the stack budget.
+    let mut boot = build_strix_boot(pool, mes_start)?;
+    // SAFETY: the owner is new, this display owner holds the whole GPU,
+    // and the RLC autoload has completed.
     unsafe { run_graphics_strix(&mut boot) }.await;
     Some(boot)
 }
@@ -3143,7 +3156,7 @@ struct Display {
     /// Unreachable until the firmware lane lands `Firmware::open_strix`
     /// and the Strix `set_graphics` arm: no Strix set can be loaded today,
     /// so `start()` never fills this in.
-    graphics_strix: Option<crate::amdgpu_strix_boot::StrixColdBoot>,
+    graphics_strix: Option<alloc::boxed::Box<crate::amdgpu_strix_boot::StrixColdBoot>>,
     /// Strix owners a mode 2 recovery replaced; same quarantine policy.
     /// Unread until the Strix recovery lane lands (`recover()` has no
     /// Strix arm yet — it falls through to `Busy`); the recovery lane
@@ -3178,7 +3191,7 @@ impl Graphics {
         self.0.as_mut()?.graphics_phoenix.as_deref_mut()
     }
     pub(crate) fn get_strix(&mut self) -> Option<&mut crate::amdgpu_strix_boot::StrixColdBoot> {
-        self.0.as_mut()?.graphics_strix.as_mut()
+        self.0.as_mut()?.graphics_strix.as_deref_mut()
     }
     /// The native coordinator's PMFW mailbox for the APU telemetry owner:
     /// that coordinator owns the mailbox, so its table messages go through it.
@@ -3190,7 +3203,7 @@ impl Graphics {
         if let Some(phoenix) = display.graphics_phoenix.as_deref_mut() {
             return Some(Coordinator::Phoenix(phoenix.smu_mut()));
         }
-        if let Some(strix) = display.graphics_strix.as_mut() {
+        if let Some(strix) = display.graphics_strix.as_deref_mut() {
             return Some(Coordinator::Strix(strix.smu_mut()));
         }
         let raphael = display.graphics.as_mut()?;
@@ -3446,8 +3459,11 @@ pub(crate) fn start() -> bool {
                                 {
                                     display.gb_addr_config = Some(report.topology.gb_addr_config);
                                 }
-                                serve_clients_phoenix(graphics, display.loader.phoenix_versions())
-                                    .await;
+                                crate::out_of_line::boxed!(serve_clients_phoenix(
+                                    graphics,
+                                    display.loader.phoenix_versions()
+                                ))
+                                .await;
                                 crate::out_of_line::boxed!(gate_graphics_phoenix(graphics)).await;
                             }
                         }
@@ -3461,8 +3477,13 @@ pub(crate) fn start() -> bool {
                     }
                 } else {
                     let firmware = display.loader.graphics_versions();
-                    display.graphics =
-                        crate::out_of_line::boxed!(graphics_boot(&display.pool, firmware)).await;
+                    // Raphael's owner is not boxed: it is put in its place in a
+                    // frame of its own.
+                    let (graphics, pool) = (&mut display.graphics, &display.pool);
+                    crate::out_of_line::boxed!(async move {
+                        *graphics = crate::out_of_line::boxed!(graphics_boot(pool, firmware)).await;
+                    })
+                    .await;
                     if let Some(graphics) = display.graphics.as_mut() {
                         crate::out_of_line::boxed!(media_boot(graphics, &mut display.loader)).await;
                         display.gb_addr_config =

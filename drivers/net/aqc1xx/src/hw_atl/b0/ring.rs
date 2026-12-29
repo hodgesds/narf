@@ -11,8 +11,7 @@
 //! descriptors in use, PTP timestamp bits, cpu-id/DCA programming).
 
 #![allow(dead_code)]
-
-use core::sync::atomic::{compiler_fence, Ordering};
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 
 use super::*;
 use crate::hw::{
@@ -109,7 +108,7 @@ impl RxdWb {
             return None;
         }
         // Pair the NIC's completion write with the loads that follow it.
-        compiler_fence(Ordering::SeqCst);
+        dma_rmb();
         let type_ = dword(0);
         let rss_hash = dword(1);
         let next_vlan = dword(3);
@@ -514,7 +513,7 @@ pub fn hw_atl_b0_hw_ring_tx_xmit(hw: &mut AqHw, ring: &mut AqRing, frags: u32) -
         ring.write_desc(ring.sw_tail, txd.words());
         ring.sw_tail = ring.next_dx(ring.sw_tail);
     }
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     tx_ring_tail_update(hw, ring);
     hw.err_from_flags()
 }
@@ -545,7 +544,7 @@ pub fn hw_atl_b0_hw_ring_rx_fill(
         ring.write_desc(sw_tail_old, build_rx_desc(sw_tail_old as usize, pa).words());
         sw_tail_old = ring.next_dx(sw_tail_old);
     }
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     set_rx_tail(hw, ring.idx, sw_tail_old);
     hw.err_from_flags()
 }

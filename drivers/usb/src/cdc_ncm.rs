@@ -2695,7 +2695,7 @@ pub fn send_frame(idx: usize, eth_frame: &[u8]) -> Result<usize, NcmError> {
         let Some(c) = controller_of(idx) else {
             return Err(NcmError::Truncated);
         };
-        let resumed = narf_scheduler::block_on(resume_ncm_port(&c, hub_slot, port));
+        let resumed = narf_scheduler::block_on_any(resume_ncm_port(&c, hub_slot, port));
         if !resumed {
             return Err(NcmError::Truncated);
         }
@@ -2718,16 +2718,14 @@ pub fn send_frame(idx: usize, eth_frame: &[u8]) -> Result<usize, NcmError> {
     if in_max > 0 && ntb.len() > in_max as usize {
         return Err(NcmError::NtbTooLarge);
     }
-    // The net stack's `SendFn` is sync — bridge to the now-async
-    // bulk_out via block_on. Safe here because the trampoline is
-    // called from netstack TX paths that are not themselves inside
-    // an executor poll.
+    // The net stack's `SendFn` is sync — bridge to the async
+    // bulk_out. The caller may be a task's poll.
     let c = match controller_of(idx) {
         Some(c) => c,
         None => return Err(NcmError::Truncated),
     };
     let outcome =
-        narf_scheduler::block_on(async move { c.bulk_out(slot_id, bulk_out_dci, &ntb).await });
+        narf_scheduler::block_on_any(async move { c.bulk_out(slot_id, bulk_out_dci, &ntb).await });
     match outcome {
         Ok(n) => Ok(n),
         Err(_) => Err(NcmError::Truncated),
@@ -2773,14 +2771,13 @@ pub fn recv_frame(idx: usize, scratch: &mut [u8]) -> Result<Option<&[u8]>, NcmEr
         let dev = g.get(idx).filter(|d| !d.detached).ok_or(NcmError::NotNcm)?;
         (dev.slot_id, dev.bulk_in_dci, dev.ntb32)
     };
-    // Sync entry-point on the net RX path; bridge to async bulk_in
-    // via block_on. Called from non-executor contexts.
+    // Sync entry-point on the net RX path; bridge to async bulk_in.
     let c = match controller_of(idx) {
         Some(c) => c,
         None => return Err(NcmError::Truncated),
     };
     let outcome =
-        narf_scheduler::block_on(async { c.bulk_in(slot_id, bulk_in_dci, scratch).await });
+        narf_scheduler::block_on_any(async { c.bulk_in(slot_id, bulk_in_dci, scratch).await });
     let n = match outcome {
         Ok(n) => n,
         Err(_) => return Err(NcmError::Truncated),

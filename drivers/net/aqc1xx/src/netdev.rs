@@ -636,7 +636,8 @@ pub fn register_netdev(nic: &TcbArc<AqNic>) -> AqResult {
     aq_ndev_install_admin_target(nic);
     // netdev_ops->ndo_bpf / ndo_xdp_xmit.
     aq_xdp_register(nic);
-    if let Some(tx_cons) = nic.ndev.tx_pump.lock().take() {
+    let tx_cons = nic.ndev.tx_pump.lock().take();
+    if let Some(tx_cons) = tx_cons {
         let n = nic.clone();
         narf_scheduler::spawn(async move {
             aq_ndev_tx_pump(n, tx_cons).await;

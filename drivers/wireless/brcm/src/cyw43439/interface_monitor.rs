@@ -44,10 +44,12 @@ impl Host {
         }
     }
     fn close_capture(&self) {
-        if let Some(capture) = self.capture.lock().take() {
+        let capture = self.capture.lock().take();
+        if let Some(capture) = capture {
             capture.retire();
         }
-        if let Some(token) = self.token.lock().take() {
+        let token = self.token.lock().take();
+        if let Some(token) = token {
             narf_net::iface::end_monitor_rx(token);
         }
     }
@@ -61,7 +63,8 @@ impl Host {
         self.selection.lock().take();
     }
     fn wake(&self) {
-        if let Some(signal) = self.signal.lock().clone() {
+        let signal = self.signal.lock().clone();
+        if let Some(signal) = signal {
             signal.raise();
         }
     }

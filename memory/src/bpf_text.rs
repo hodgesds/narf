@@ -1018,7 +1018,8 @@ pub fn free(a: TextAlloc) {
     // here means the pack is already gone.
     let _ = fill_traps(&a);
 
-    if let Some(hook) = RECLAIM_HOOK.lock().as_ref().copied() {
+    let hook = RECLAIM_HOOK.lock().as_ref().copied();
+    if let Some(hook) = hook {
         hook(a);
         return;
     }

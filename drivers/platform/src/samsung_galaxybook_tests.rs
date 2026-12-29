@@ -74,7 +74,8 @@ impl AcpiMethods for Firmware {
             (0x82, 0xe9, 0x90) => *self.limit.lock() = b[8],
             _ => out[5] = 0xff,
         }
-        if let Some(f) = *self.fault.lock() {
+        let f = *self.fault.lock();
+        if let Some(f) = f {
             let mut corrupted = out.to_vec();
             f(&mut corrupted);
             out = narf_aml::shared_bytes(&corrupted);

@@ -1613,11 +1613,8 @@ pub(super) fn remember_rebind(name: &str) {
 /// `narf_net::iface::rebind_name` still holds it, else a fresh one. The
 /// flag reports a rebind, whose restored operator state is kept.
 pub(super) fn generation_name() -> (&'static str, bool) {
-    match REBIND
-        .lock()
-        .take()
-        .and_then(|name| narf_net::iface::rebind_name(&name))
-    {
+    let kept = REBIND.lock().take();
+    match kept.and_then(|name| narf_net::iface::rebind_name(&name)) {
         Some(name) => (name, true),
         None => (narf_net::iface::reserve_name("wlan%d"), false),
     }

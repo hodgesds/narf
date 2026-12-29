@@ -427,7 +427,8 @@ fn smoke_btrfs_pwrite_then_map_store_then_pread() -> TestResult {
             pread(fd, &mut buf, m_from)?;
             if let Some(at) = buf.iter().position(|b| *b != 0xaf) {
                 let verdict = diagnose(fx, 0, &model, m_from + at as u64, buf[at]);
-                if let Some(detail) = INTEG_VERDICT.lock().take() {
+                let detail = INTEG_VERDICT.lock().take();
+                if let Some(detail) = detail {
                     use core::fmt::Write as _;
                     let _ = writeln!(narf_console::Writer, "INTEG-CASE2 fd {fd}: {detail}");
                 }
@@ -831,7 +832,8 @@ fn smoke_btrfs_integrity_replay() -> TestResult {
         }
         Ok(())
     });
-    if let Some(verdict) = INTEG_VERDICT.lock().take() {
+    let verdict = INTEG_VERDICT.lock().take();
+    if let Some(verdict) = verdict {
         use core::fmt::Write as _;
         let _ = writeln!(narf_console::Writer, "INTEG-REPLAY {verdict}");
     }

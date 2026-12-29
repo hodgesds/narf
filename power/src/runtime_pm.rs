@@ -397,7 +397,7 @@ impl RuntimePmDevice {
         }
         if status == RpmStatus::Active && !i.counted_in_parent {
             if let Some(parent) = &self.parent {
-                let mut p = parent.inner.lock();
+                let mut p = parent.inner.lock_nested(1);
                 if p.disable_depth == 0 && !p.ignore_children && p.status != RpmStatus::Active {
                     return Err(RpmError::Busy);
                 }
@@ -406,7 +406,7 @@ impl RuntimePmDevice {
             }
         } else if status == RpmStatus::Suspended && i.counted_in_parent {
             if let Some(parent) = &self.parent {
-                let mut p = parent.inner.lock();
+                let mut p = parent.inner.lock_nested(1);
                 p.child_count = p.child_count.saturating_sub(1);
             }
             i.counted_in_parent = false;
@@ -1102,7 +1102,7 @@ impl RuntimePmDevice {
             let mut parent = None;
             if i.counted_in_parent {
                 if let Some(p) = &self.parent {
-                    let mut pi = p.inner.lock();
+                    let mut pi = p.inner.lock_nested(1);
                     pi.child_count = pi.child_count.saturating_sub(1);
                     parent = (!pi.ignore_children).then(|| p.clone());
                 }
@@ -1221,7 +1221,7 @@ impl RuntimePmDevice {
                             i.resumes += 1;
                             i.last_busy_ns = now;
                             if let Some(p) = &parent_ref {
-                                p.inner.lock().child_count += 1;
+                                p.inner.lock_nested(1).child_count += 1;
                                 i.counted_in_parent = true;
                             }
                         }

@@ -695,7 +695,8 @@ fn resume_owner(owner: &Bootstrap) {
             &owner.device,
             narf_bus::pci::PciPowerState::D0,
         );
-        if let Some(shell) = owner.shell.lock().clone() {
+        let shell = owner.shell.lock().clone();
+        if let Some(shell) = shell {
             shell.admission().close();
         }
     }

@@ -196,6 +196,8 @@ impl NativeEnvironment {
                 .map_err(prepare::Error::Access)?,
         );
         if let Some(device) = self.device.lock().as_ref().and_then(TcbWeak::upgrade) {
+        let device = self.device.lock().upgrade();
+        if let Some(device) = device {
             *device.lifecycle.wakeup.lock() = Some(reason);
             // cfg80211_report_wowlan_wakeup.
             crate::platform::wireless::nl80211::report_wowlan_wakeup(

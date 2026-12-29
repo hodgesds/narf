@@ -15,10 +15,12 @@
 //!
 //! Contract:
 //! - **read32 / read16 / read8**: single naturally-aligned MMIO load.
-//!   On aarch64 framed by `dmb ishld` so subsequent loads observe the
-//!   value; on x86_64 the volatile load is sufficient.
+//!   On aarch64 followed by `dmb oshld` (Linux `readl`'s `dma_rmb`), so
+//!   coherent DMA memory read afterwards is at least as new as the
+//!   register; on x86_64 the volatile load is sufficient.
 //! - **write32 / write16 / write8**: single naturally-aligned MMIO
-//!   store. On aarch64 framed by `dmb ishst` (before) and `dsb st`
+//!   store. On aarch64 framed by `dmb oshst` (before, Linux `writel`'s
+//!   `dma_wmb`: descriptors reach the device first) and `dsb st`
 //!   (after) so the write actually leaves the store buffer for the
 //!   peripheral interconnect; on x86_64 volatile-store + the
 //!   surrounding compiler_fence is enough.
@@ -34,28 +36,12 @@
 
 use core::sync::atomic::{compiler_fence, Ordering};
 
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn dmb_ishld() {
-    // SAFETY: dmb is always legal at any privilege level.
-    unsafe {
-        core::arch::asm!("dmb ishld", options(nostack, preserves_flags, nomem));
-    }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn dmb_ishst() {
-    // SAFETY: same.
-    unsafe {
-        core::arch::asm!("dmb ishst", options(nostack, preserves_flags, nomem));
-    }
-}
+use crate::barrier::{dma_rmb, dma_wmb};
 
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 unsafe fn dsb_st() {
-    // SAFETY: same.
+    // SAFETY: dsb is always legal at any privilege level.
     unsafe {
         core::arch::asm!("dsb st", options(nostack, preserves_flags, nomem));
     }
@@ -78,12 +64,7 @@ pub unsafe fn read64(va: u64) -> u64 {
     compiler_fence(Ordering::SeqCst);
     // SAFETY: caller-asserted; volatile defeats the load combiner.
     let v = unsafe { core::ptr::read_volatile(va as *const u64) };
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: barrier always legal.
-    unsafe {
-        dmb_ishld();
-    }
-    compiler_fence(Ordering::SeqCst);
+    dma_rmb();
     v
 }
 
@@ -97,12 +78,7 @@ pub unsafe fn read32(va: u64) -> u32 {
     compiler_fence(Ordering::SeqCst);
     // SAFETY: caller-asserted; volatile defeats the load combiner.
     let v = unsafe { core::ptr::read_volatile(va as *const u32) };
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: barrier always legal.
-    unsafe {
-        dmb_ishld();
-    }
-    compiler_fence(Ordering::SeqCst);
+    dma_rmb();
     v
 }
 
@@ -115,12 +91,7 @@ pub unsafe fn read16(va: u64) -> u16 {
     compiler_fence(Ordering::SeqCst);
     // SAFETY: caller-asserted.
     let v = unsafe { core::ptr::read_volatile(va as *const u16) };
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: barrier always legal.
-    unsafe {
-        dmb_ishld();
-    }
-    compiler_fence(Ordering::SeqCst);
+    dma_rmb();
     v
 }
 
@@ -133,12 +104,7 @@ pub unsafe fn read8(va: u64) -> u8 {
     compiler_fence(Ordering::SeqCst);
     // SAFETY: caller-asserted.
     let v = unsafe { core::ptr::read_volatile(va as *const u8) };
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: barrier always legal.
-    unsafe {
-        dmb_ishld();
-    }
-    compiler_fence(Ordering::SeqCst);
+    dma_rmb();
     v
 }
 
@@ -151,12 +117,7 @@ pub unsafe fn read8(va: u64) -> u8 {
 /// caller owns the device exclusively for the duration.
 #[inline]
 pub unsafe fn write32(va: u64, value: u32) {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: barrier always legal.
-    unsafe {
-        dmb_ishst();
-    }
+    dma_wmb();
     // SAFETY: caller-asserted; volatile defeats the store combiner.
     unsafe {
         core::ptr::write_volatile(va as *mut u32, value);
@@ -184,12 +145,7 @@ pub unsafe fn write32(va: u64, value: u32) {
 /// aligned; the caller owns the device exclusively for the duration.
 #[inline]
 pub unsafe fn write64(va: u64, value: u64) {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: barrier always legal.
-    unsafe {
-        dmb_ishst();
-    }
+    dma_wmb();
     // SAFETY: caller-asserted; volatile defeats the store combiner, and an
     // aligned u64 store is a single access on both targets.
     unsafe {
@@ -210,12 +166,7 @@ pub unsafe fn write64(va: u64, value: u64) {
 /// See [`write32`].
 #[inline]
 pub unsafe fn write16(va: u64, value: u16) {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: barrier always legal.
-    unsafe {
-        dmb_ishst();
-    }
+    dma_wmb();
     // SAFETY: caller-asserted.
     unsafe {
         core::ptr::write_volatile(va as *mut u16, value);
@@ -234,12 +185,7 @@ pub unsafe fn write16(va: u64, value: u16) {
 /// See [`write32`].
 #[inline]
 pub unsafe fn write8(va: u64, value: u8) {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: barrier always legal.
-    unsafe {
-        dmb_ishst();
-    }
+    dma_wmb();
     // SAFETY: caller-asserted.
     unsafe {
         core::ptr::write_volatile(va as *mut u8, value);

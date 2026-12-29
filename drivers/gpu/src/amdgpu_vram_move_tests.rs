@@ -872,7 +872,8 @@ fn a_moved_buffers_source_waits_for_the_jobs_of_its_spaces() -> TestResult {
     vm.note_job(1);
     let held = fx.pool.available();
     let end_move = || {
-        if let Some(fence) = fx.engine.fence.lock().clone() {
+        let fence = fx.engine.fence.lock().clone();
+        if let Some(fence) = fence {
             fence.signal();
         }
         object.prune_retired();

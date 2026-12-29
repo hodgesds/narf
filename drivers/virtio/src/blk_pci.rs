@@ -12,7 +12,7 @@
 //! itself with `bus::register_pci_driver` for vendor 0x1AF4, device
 //! 0x1041 (modern virtio-blk).
 
-use core::sync::atomic::{compiler_fence, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -20,6 +20,7 @@ use narf_interrupts::group_cpus::IrqAffinity;
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::{DeviceGate, DeviceGuard};
 
 use crate::pci::{
     discover, map_cap, VirtioCaps, VirtioPciError, VirtioRegion, CC_CONFIG_GENERATION,
@@ -555,16 +556,15 @@ impl VirtioBlkPci {
         // Allocate the queue backing page.
         let q_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_1)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let q_phys = q_buf.dma_addr().raw();
-        let layout = VirtqueueLayout::new(qsize, q_phys).ok_or(VirtioPciError::QueueTooSmall)?;
+        let layout = VirtqueueLayout::new(qsize, &q_buf).ok_or(VirtioPciError::QueueTooSmall)?;
 
         // Program queue addresses. Use the 64-bit split-write helper.
         // SAFETY: identity-mapped MMIO.
         unsafe {
             common.write16(CC_QUEUE_SIZE, qsize);
-            common.write64_split(CC_QUEUE_DESC, layout.desc_table);
-            common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring);
-            common.write64_split(CC_QUEUE_DEVICE, layout.used_ring);
+            common.write64_split(CC_QUEUE_DESC, layout.desc_table().raw());
+            common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring().raw());
+            common.write64_split(CC_QUEUE_DEVICE, layout.used_ring().raw());
         }
         // SAFETY: same.
         let queue_notify_off = unsafe { common.read16(CC_QUEUE_NOTIFY_OFF) };
@@ -599,32 +599,20 @@ impl VirtioBlkPci {
                 Ok(b) => b,
                 Err(_) => break,
             };
-            let Some(lay) = VirtqueueLayout::new(qs, buf.dma_addr().raw()) else {
+            let Some(lay) = VirtqueueLayout::new(qs, &buf) else {
                 break;
             };
             // SAFETY: identity-mapped MMIO, queue idx selected.
             let nof = unsafe {
                 common.write16(CC_QUEUE_SIZE, qs);
-                common.write64_split(CC_QUEUE_DESC, lay.desc_table);
-                common.write64_split(CC_QUEUE_DRIVER, lay.avail_ring);
-                common.write64_split(CC_QUEUE_DEVICE, lay.used_ring);
+                common.write64_split(CC_QUEUE_DESC, lay.desc_table().raw());
+                common.write64_split(CC_QUEUE_DRIVER, lay.avail_ring().raw());
+                common.write64_split(CC_QUEUE_DEVICE, lay.used_ring().raw());
                 let nof = common.read16(CC_QUEUE_NOTIFY_OFF);
                 common.write16(CC_QUEUE_ENABLE, 1);
                 nof
             };
             extra_raw.push((idx, qs, lay, buf, nof));
-        }
-
-        // 7. DRIVER_OK.
-        // SAFETY: same.
-        unsafe {
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE
-                    | VIRTIO_STATUS_DRIVER
-                    | VIRTIO_STATUS_FEATURES_OK
-                    | VIRTIO_STATUS_DRIVER_OK) as u8,
-            );
         }
 
         // 8. Per-request header/status slots: one per chain the queue can
@@ -670,6 +658,20 @@ impl VirtioBlkPci {
             extra_q_bufs.push(buf);
         }
 
+        // Nothing may fail from here on: the device would go on using queues
+        // and buffers that the error path frees.
+        // 7. DRIVER_OK.
+        // SAFETY: identity-mapped MMIO.
+        unsafe {
+            common.write8(
+                CC_DEVICE_STATUS,
+                (VIRTIO_STATUS_ACKNOWLEDGE
+                    | VIRTIO_STATUS_DRIVER
+                    | VIRTIO_STATUS_FEATURES_OK
+                    | VIRTIO_STATUS_DRIVER_OK) as u8,
+            );
+        }
+
         Ok(Self {
             dma,
             common,
@@ -702,7 +704,6 @@ impl VirtioBlkPci {
                 let before = self.common.read8(CC_CONFIG_GENERATION);
                 let low = self.device_cfg.read32(0);
                 let high = self.device_cfg.read32(4);
-                compiler_fence(Ordering::Acquire);
                 let after = self.common.read8(CC_CONFIG_GENERATION);
                 (before, low, high, after)
             }
@@ -795,7 +796,7 @@ impl VirtioBlkPci {
         unsafe {
             core::ptr::copy_nonoverlapping(data.as_ptr(), payload.cpu_mut_ptr::<u8>(), data.len());
         }
-        compiler_fence(Ordering::Release);
+        crate::queue::virtio_wmb();
         if self.features.read_only {
             return Err(VirtioPciError::DeviceRejectedFeatures);
         }
@@ -888,7 +889,7 @@ impl VirtioBlkPci {
             out.len(),
         )?;
         crate::blk_mq::ok(status)?;
-        compiler_fence(Ordering::Acquire);
+        crate::queue::virtio_rmb();
         // SAFETY: live coherent buffer the device finished writing.
         unsafe {
             core::ptr::copy_nonoverlapping(payload.cpu_ptr::<u8>(), out.as_mut_ptr(), out.len());
@@ -945,7 +946,7 @@ impl VirtioBlkPci {
         crate::blk_mq::ok(status)?;
         // The completion made the device's writes visible; fence so the
         // bulk copy cannot be hoisted above it.
-        compiler_fence(Ordering::Acquire);
+        crate::queue::virtio_rmb();
         // SAFETY: a live coherent buffer of `bytes` bytes, separately
         // allocated so it cannot overlap `out`.
         unsafe {
@@ -987,7 +988,7 @@ pub async fn read_sector_irq_async(sector: u64) -> Result<[u8; 512], VirtioPciEr
     )
     .await?;
     crate::blk_mq::ok(status)?;
-    compiler_fence(Ordering::Acquire);
+    crate::queue::virtio_rmb();
     let mut out = [0u8; 512];
     // SAFETY: a live 512-byte coherent buffer the device finished writing.
     unsafe {
@@ -1009,7 +1010,7 @@ pub async fn write_sector_irq_async(sector: u64, data: [u8; 512]) -> Result<(), 
     unsafe {
         core::ptr::copy_nonoverlapping(data.as_ptr(), payload.cpu_mut_ptr::<u8>(), 512);
     }
-    compiler_fence(Ordering::Release);
+    crate::queue::virtio_wmb();
     let status = crate::blk_mq::submit_async(
         mq,
         crate::blk_mq::BlkOp::Write,
@@ -1201,8 +1202,14 @@ impl narf_block::BlockDeviceSync for VirtioBlkBlockSync {
 /// can exist, and no shared reference can overlap it.
 struct InstalledDevice {
     /// Serialises device round-trips and every reference into `dev`.
-    /// Spun on with interrupts ENABLED — see [`ReqGate`].
-    req_gate: core::sync::atomic::AtomicBool,
+    /// Taken with interrupts ENABLED, instead of `CONTROLLER`: that is an
+    /// `IrqSafeSpinLock`, and held across a device round-trip it masks
+    /// interrupts on the holder and on every CPU that waits. Under a filesystem
+    /// workload the stall watchdog caught three CPUs `SPIN-NOT-POLLING` on it,
+    /// with work queued on every ready queue. The device's own `queue` lock
+    /// still protects the virtqueue, so this gate only has to cover the shared
+    /// scratch pool.
+    req_gate: DeviceGate,
     dev: core::cell::UnsafeCell<VirtioBlkPci>,
 }
 
@@ -1219,76 +1226,6 @@ const _: () = {
 
 static CONTROLLER: IrqSafeSpinLock<Option<&'static InstalledDevice>> = IrqSafeSpinLock::new(None);
 
-/// RAII holder for a device's request gate.
-///
-/// The synchronous block paths hold this instead of `CONTROLLER`.
-/// `CONTROLLER` is an `IrqSafeSpinLock`, so holding it across a device
-/// round-trip masks interrupts on the waiting CPU for the whole transfer
-/// and forces every other CPU to spin with interrupts masked too. With a
-/// filesystem workload — a desktop session loading thousands of small
-/// files — that starves timers and RCU and livelocks the machine: the
-/// stall watchdog caught three CPUs `SPIN-NOT-POLLING` on this exact lock
-/// with work queued on every ready queue. Adding vCPUs made it worse,
-/// because it is a thundering herd rather than a race.
-///
-/// The device's own `queue` lock still provides virtqueue mutual
-/// exclusion, and `read_sectors` already releases it between completion
-/// polls, so this gate only has to cover the shared scratch pool.
-struct ReqGate<'a>(&'a core::sync::atomic::AtomicBool);
-
-impl<'a> ReqGate<'a> {
-    /// Acquire the gate. Interrupts keep their caller-supplied state so timer
-    /// ticks, RCU quiescent states and the sleep pumps continue to run while we
-    /// wait.
-    ///
-    /// On contention we do NOT pure-`spin_loop`: the gate holder may be a
-    /// stackful task that was preempted mid-round-trip and is homed on THIS
-    /// CPU, so spinning would monopolize the very CPU it needs to run on and
-    /// livelock (the `no_park_backstop` thundering-herd convoy — the stall
-    /// watchdog catches N CPUs `SPIN-NOT-POLLING` here with the gate held but no
-    /// CPU in the critical section). After a short spin burst (cheap when the
-    /// gate is held only briefly by a holder running on another CPU) we
-    /// COOPERATIVELY YIELD so the executor can run the homed holder; it then
-    /// completes and releases the gate, and we retry on re-poll. Yielding uses
-    /// the well-tested own-stack yield path, not `no_preempt`.
-    fn acquire(flag: &'a core::sync::atomic::AtomicBool) -> ReqGate<'a> {
-        loop {
-            // Fast path: brief spin for a gate held only momentarily by a
-            // holder running on another CPU.
-            for _ in 0..128 {
-                if flag
-                    .compare_exchange_weak(
-                        false,
-                        true,
-                        core::sync::atomic::Ordering::Acquire,
-                        core::sync::atomic::Ordering::Relaxed,
-                    )
-                    .is_ok()
-                {
-                    return ReqGate(flag);
-                }
-                core::hint::spin_loop();
-            }
-            // Still contended: the holder may be descheduled and homed on THIS
-            // CPU. Yield to the executor so it can run it. Falls back to a spin
-            // when there is no stackful task to yield (e.g. early boot, or a
-            // non-x86_64 build without the own-stack model).
-            if !narf_scheduler::cooperative_yield() {
-                // Can't yield: drain pending TLB shootdowns while spinning
-                // (see `narf_lib::sync::service_masked_spin`).
-                narf_lib::sync::service_masked_spin();
-                core::hint::spin_loop();
-            }
-        }
-    }
-}
-
-impl Drop for ReqGate<'_> {
-    fn drop(&mut self) {
-        self.0.store(false, core::sync::atomic::Ordering::Release);
-    }
-}
-
 /// The installed slot, WITHOUT holding `CONTROLLER` for the caller's use
 /// of it.
 ///
@@ -1304,9 +1241,9 @@ fn probed_slot() -> Option<&'static InstalledDevice> {
 ///
 /// Returns the gate guard alongside the reference so the caller cannot
 /// accidentally drop the guard while still holding the device.
-fn probed_device() -> Option<(ReqGate<'static>, &'static VirtioBlkPci)> {
+fn probed_device() -> Option<(DeviceGuard<'static, ()>, &'static VirtioBlkPci)> {
     let slot = probed_slot()?;
-    let gate = ReqGate::acquire(&slot.req_gate);
+    let gate = slot.req_gate.lock();
     // SAFETY: `gate` is held for as long as the returned reference, and
     // the gate admits one holder at a time, so no other reference into
     // the cell — shared or exclusive — can overlap this one.
@@ -1379,7 +1316,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // exists, so this happens once per boot.
     let slot: &'static InstalledDevice =
         alloc::boxed::Box::leak(alloc::boxed::Box::new(InstalledDevice {
-            req_gate: core::sync::atomic::AtomicBool::new(false),
+            req_gate: DeviceGate::new(()),
             dev: core::cell::UnsafeCell::new(dev),
         }));
     *CONTROLLER.lock() = Some(slot);
@@ -1475,7 +1412,7 @@ pub fn enable_msix_for_probed(
     // one holder at a time, so this cannot alias a shared reference handed
     // to a live transfer.
     let slot = probed_slot().ok_or(VirtioPciError::NoQueues)?;
-    let _gate = ReqGate::acquire(&slot.req_gate);
+    let _gate = slot.req_gate.lock();
     // SAFETY: `_gate` is held for the whole borrow and admits a single
     // holder, so this `&mut` is exclusive.
     let dev = unsafe { &mut *slot.dev.get() };
@@ -1491,7 +1428,7 @@ pub fn enable_msix_for_probed(
 /// proper Wave-3b API has the registry hand back a typed handle.
 pub fn with_controller_mut<R>(f: impl FnOnce(&mut VirtioBlkPci) -> R) -> Option<R> {
     let slot = probed_slot()?;
-    let _gate = ReqGate::acquire(&slot.req_gate);
+    let _gate = slot.req_gate.lock();
     // SAFETY: `_gate` is held for the whole borrow and admits a single
     // holder, so this `&mut` cannot alias any other reference into the cell.
     Some(f(unsafe { &mut *slot.dev.get() }))

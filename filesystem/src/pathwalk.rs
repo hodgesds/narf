@@ -693,7 +693,7 @@ pub fn rename_dentry_same_dir(
     };
     let _first = DENTRY_WRITERS[first].lock();
     let _second = if second != first {
-        Some(DENTRY_WRITERS[second].lock())
+        Some(DENTRY_WRITERS[second].lock_nested(1))
     } else {
         None
     };

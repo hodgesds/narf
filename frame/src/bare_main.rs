@@ -2086,6 +2086,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         }
     }
 
+    // A debug kernel says when locks are taken in an order that can deadlock.
+    // In the kernel-test image the harness asks after each test.
+    #[cfg(not(feature = "kernel-test"))]
+    narf_lib::lockdep::set_report_hook(|report| {
+        let _ = writeln!(console::Writer, "WARNING: {report}");
+    });
+
     // aarch64 feature probe — mirrors the x86_64 block above. Gates
     // the MTE/GICv3/PAC enable on actual silicon support so the same
     // kernel image boots across CPU variants.
@@ -6320,6 +6327,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 )
             ))]
             {
+                // Before the first driver asks for a port.
+                narf_memory::ioport::note_standard();
+                narf_memory::ioport::note_fixed(0xCF8, 8, "PCI conf1");
                 init_hpet_and_calibrate_tsc();
 
                 // Anchor CLOCK_REALTIME to CMOS RTC now that the TSC timebase is
@@ -6759,7 +6769,10 @@ fn init_hpet_and_calibrate_tsc() {
             narf_memory::ioremap::MmioAttrs::Device,
         )
     } {
-        Ok(m) => narf_time::hpet::set_base_phys(m.virt),
+        Ok(m) => {
+            narf_memory::iomem::note_fixed(m.phys, m.len, "HPET 0");
+            narf_time::hpet::set_base_phys(m.virt);
+        }
         Err(e) => {
             let _ = writeln!(console::Writer, "  hpet: ioremap failed: {e:?}");
         }

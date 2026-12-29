@@ -744,7 +744,8 @@ pub fn close(state: &XdpSocketState) {
             }
         }
     }
-    if let Some(seq) = state.claim_seq.lock().take() {
+    let seq = state.claim_seq.lock().take();
+    if let Some(seq) = seq {
         narf_net::bypass::unregister_flow(seq);
     }
 }

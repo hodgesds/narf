@@ -24,7 +24,8 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
+use narf_driver_macros::barrier::dma_wmb;
 
 use crate::defs::*;
 use crate::platform::{self, ffi, net::TxMeta, network, BusDevice, DmaBuffer, Lock, MmioRegion};
@@ -231,7 +232,7 @@ impl Genet {
         self.io.write32(desc + DMA_DESC_ADDRESS_LO, dma_addr as u32);
         self.io
             .write32(desc + DMA_DESC_ADDRESS_HI, (dma_addr >> 32) as u32);
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         self.io.write32(desc + DMA_DESC_LENGTH_STATUS, status);
     }
 
@@ -401,7 +402,7 @@ impl Genet {
         let addr = self.buf_addr(&self.tx_bufs, index);
         self.desc_write(GENET_TX_OFF, index, addr, status);
         state.tx_prod = state.tx_prod.wrapping_add(1) & 0xffff;
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         self.io.write32(TDMA_PROD_INDEX, state.tx_prod);
         Ok(())
     }
@@ -432,7 +433,7 @@ impl Genet {
         let addr = self.buf_addr(&self.rx_bufs, index);
         self.desc_write(GENET_RX_OFF, index, addr, rx_desc_status());
         state.rx_cons = state.rx_cons.wrapping_add(1) & 0xffff;
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         self.io.write32(RDMA_CONS_INDEX, state.rx_cons);
         Some(copied)
     }

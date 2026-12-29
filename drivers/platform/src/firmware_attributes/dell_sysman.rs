@@ -724,7 +724,7 @@ pub fn probe(bus: Arc<dyn WmiBus>) -> Result<Arc<DellSysman>, FsError> {
     )?;
     let drv = Arc::new(DellSysman {
         bus,
-        gate: OpGate::new(),
+        gate: OpGate::new(()),
         state: IrqSafeSpinLock::new(State {
             current_admin_password: Secret::new(String::new()),
             current_system_password: Secret::new(String::new()),

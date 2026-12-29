@@ -51,7 +51,7 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::usb_sysfs::{kobj_lookup, up_to_root};
 use crate::usb_sysfs_ext::kstrtobool;
@@ -126,7 +126,7 @@ struct Port {
     child: Option<String>,
 }
 
-static PORTS: IrqSafeSpinLock<Vec<Port>> = IrqSafeSpinLock::new(Vec::new());
+static PORTS: SharedRegistryLock<Vec<Port>> = SharedRegistryLock::new(Vec::new());
 
 fn with_port<R>(hub: HubId, port1: u8, f: impl FnOnce(&mut Port) -> R) -> Option<R> {
     PORTS

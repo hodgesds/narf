@@ -45,7 +45,7 @@ use narf_filesystem::{
     POLL_HUP, POLL_OUT,
 };
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::usbdev::{self, Owner, RootHub, UsbDev};
 use crate::xhci::PortSpeed;
@@ -382,7 +382,7 @@ type SharedMeta = Arc<IrqSafeSpinLock<Meta>>;
 /// `/dev/bus/usb/BBB/DDD` must outlive the lookup that served it. A new
 /// device in the same bus and device numbers starts over at devtmpfs's
 /// `0600 root:root`, as its node is created anew on Linux.
-static NODES: IrqSafeSpinLock<Vec<(NodeKey, SharedMeta)>> = IrqSafeSpinLock::new(Vec::new());
+static NODES: SharedRegistryLock<Vec<(NodeKey, SharedMeta)>> = SharedRegistryLock::new(Vec::new());
 
 fn meta_for(target: &Target) -> SharedMeta {
     let key = target.key();
@@ -777,10 +777,11 @@ pub struct Shared {
 pub struct UsbfsFile(Arc<Shared>);
 
 static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
-static OPEN: IrqSafeSpinLock<Vec<Weak<Shared>>> = IrqSafeSpinLock::new(Vec::new());
+static OPEN: SharedRegistryLock<Vec<Weak<Shared>>> = SharedRegistryLock::new(Vec::new());
 
 /// Port claims (`hub->ports[i]->port_owner`): hub, port, owning file.
-static PORT_OWNERS: IrqSafeSpinLock<Vec<(NodeKey, u8, u64)>> = IrqSafeSpinLock::new(Vec::new());
+static PORT_OWNERS: SharedRegistryLock<Vec<(NodeKey, u8, u64)>> =
+    SharedRegistryLock::new(Vec::new());
 
 fn open_files() -> Vec<Arc<Shared>> {
     let mut open = OPEN.lock();
@@ -2014,7 +2015,8 @@ impl Shared {
             sync: 0,
             out,
         };
-        if let Err(e) = self.state.lock().engine.submit(submit) {
+        let submitted = self.state.lock().engine.submit(submit);
+        if let Err(e) = submitted {
             uncharge(charge_bytes);
             return Err(e);
         }

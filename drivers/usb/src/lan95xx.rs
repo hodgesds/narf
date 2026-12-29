@@ -1165,8 +1165,7 @@ pub fn tx_target(idx: usize) -> Option<(u8, u8, u16)> {
 
 /// Ship one built TX segment on the device's bulk-OUT endpoint.
 /// The net stack's send hook is sync; bridge to the async
-/// bulk_out via block_on (called from TX paths that are not
-/// inside an executor poll — same contract as r8152's send).
+/// bulk_out from whatever context the caller is in.
 fn lan95xx_send_segment(
     controller: u8,
     slot_id: u8,
@@ -1174,8 +1173,9 @@ fn lan95xx_send_segment(
     seg: &[u8],
 ) -> Result<(), ()> {
     let c = crate::xhci::controller_by_id(controller).ok_or(())?;
-    let n = narf_scheduler::block_on(async move { c.bulk_out(slot_id, bulk_out_dci, seg).await })
-        .map_err(|_| ())?;
+    let n =
+        narf_scheduler::block_on_any(async move { c.bulk_out(slot_id, bulk_out_dci, seg).await })
+            .map_err(|_| ())?;
     if n != seg.len() {
         return Err(());
     }
@@ -1195,7 +1195,7 @@ fn lan95xx_send_frame(idx: usize, frame: &[u8], meta: narf_net::TxMeta) -> Resul
     // needs a zero-length terminator.
     if needs_zlp(seg.len(), out_max_packet) {
         let c = crate::xhci::controller_by_id(controller).ok_or(())?;
-        narf_scheduler::block_on(async move { c.bulk_out(slot_id, bulk_out_dci, &[]).await })
+        narf_scheduler::block_on_any(async move { c.bulk_out(slot_id, bulk_out_dci, &[]).await })
             .map_err(|_| ())?;
     }
     Ok(())
@@ -1225,10 +1225,7 @@ pub fn lan95xx_offloads() -> narf_net::OffloadCapabilities {
 /// multicast hash filter + `MAC_CR` receive-mode bits from the
 /// stack's `DeviceConfig` (Linux `smsc95xx_set_multicast`).
 /// The trait is sync while the hardware path is async, so
-/// `configure` bridges via `block_on` (same contract as the
-/// send path: the caller is not inside an executor poll, and
-/// no lock is held across the `block_on` — AGENTS.md lock
-/// rule). The record's tracked `mac_cr` is updated only after
+/// `configure` bridges like the send path, with no lock held. The record's tracked `mac_cr` is updated only after
 /// all three writes succeed; a failed write leaves hardware
 /// partly programmed and the record unchanged, and the stack
 /// keeps its old metadata on `Err` (per the `DeviceConfig`
@@ -1278,7 +1275,7 @@ impl narf_net::iface::DeviceControl for Lan95xxDeviceControl {
         };
         let prog = lan95xx_multicast_program(mac_cr, config.promiscuous, config.all_multicast, &mc);
         let device = self.device.clone();
-        let ok = narf_scheduler::block_on(async move {
+        let ok = narf_scheduler::block_on_any(async move {
             // Linux's order: HASHH, HASHL, then MAC_CR.
             reg_write(&device, HASHH, prog.hash_hi).await?;
             reg_write(&device, HASHL, prog.hash_lo).await?;

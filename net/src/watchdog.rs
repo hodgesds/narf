@@ -126,7 +126,9 @@ fn watchdog_work_fn(r: WorkRef) {
     // strong reference.
     let inner = unsafe { Arc::from_raw(from_work(r)) };
     if let Some(dev) = inner.dev.upgrade() {
-        dev.tx_timeout();
+        // The rings and tables of the reset device are used by every task that
+        // transmits: shared memory, as when `ethtool` resets it.
+        narf_lib::sync::with_shared_alloc(|| dev.tx_timeout());
     }
 }
 

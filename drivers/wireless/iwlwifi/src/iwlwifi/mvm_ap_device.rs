@@ -134,7 +134,8 @@ impl Device {
         self.ap_host.stage_early(self, authority, operation)
     }
     async fn stop_ap_locked(&self, state: &mut State) -> Result<(), &'static str> {
-        if let Some(owner) = self.ap_host.active.lock().take() {
+        let owner = self.ap_host.active.lock().take();
+        if let Some(owner) = owner {
             owner.retire();
         }
         let ap = state.ap.take();
@@ -187,7 +188,8 @@ impl Device {
         .await
     }
     pub(super) fn ap_request_stop(&self) {
-        if let Some(owner) = self.ap_host.active.lock().clone() {
+        let owner = self.ap_host.active.lock().clone();
+        if let Some(owner) = owner {
             owner.retire();
         }
         if !self.stopping.swap(true, Ordering::AcqRel) {

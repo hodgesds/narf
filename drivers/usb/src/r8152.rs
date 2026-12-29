@@ -6849,11 +6849,10 @@ pub fn tx_target(idx: usize) -> Option<(u8, u8)> {
 
 /// Ship one built TX segment on the device's bulk-OUT endpoint.
 /// The net stack's send hook is sync; bridge to the async
-/// bulk_out via block_on (called from TX paths that are not
-/// inside an executor poll — same contract as CDC-NCM's send).
+/// bulk_out from whatever context the caller is in.
 fn rtl_send_segment(controller: u8, slot_id: u8, bulk_out_dci: u8, seg: &[u8]) -> Result<(), ()> {
     let c = crate::xhci::controller_by_id(controller).ok_or(())?;
-    narf_scheduler::block_on(async move { c.bulk_out(slot_id, bulk_out_dci, seg).await })
+    narf_scheduler::block_on_any(async move { c.bulk_out(slot_id, bulk_out_dci, seg).await })
         .map_err(|_| ())?;
     Ok(())
 }
@@ -6891,7 +6890,7 @@ fn rtl_send_frame(idx: usize, frame: &[u8], meta: narf_net::TxMeta) -> Result<()
         let Some(c) = crate::xhci::controller_by_id(controller) else {
             return Err(());
         };
-        let resumed = narf_scheduler::block_on(resume_r8152_port(&c, hub_slot, port));
+        let resumed = narf_scheduler::block_on_any(resume_r8152_port(&c, hub_slot, port));
         if !resumed {
             return Err(());
         }

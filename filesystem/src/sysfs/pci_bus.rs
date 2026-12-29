@@ -41,7 +41,7 @@ use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 use super::pci_dev::{add_store_attr, device_kobj, errno};
 use super::{
-    bin_ops, get_or_create_child, get_root, kobject_add_attr, kobject_add_writable_attr,
+    get_or_create_child, get_root, kobject_add_attr, kobject_add_writable_attr,
     kobject_emit_uevent, kobject_emit_uevent_env, pci_host_name, pci_slot_name, Kobject,
 };
 use crate::uevent::UeventAction;
@@ -224,7 +224,6 @@ fn removed(d: &BusDevice) {
     let slot = pci_slot_name(addr);
     if let Some(kobj) = device_kobj(addr) {
         kobject_emit_uevent(&kobj, UeventAction::Remove);
-        clear_bin_ops(&kobj);
         // device_del → acpi_device_notify_remove → acpi_unbind_one.
         super::acpi_bus::acpi_unbind_one(&kobj);
     }

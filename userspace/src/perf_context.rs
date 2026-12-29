@@ -116,6 +116,9 @@ impl<T> EventsOf<T> {
 struct List<T>(IrqSafeSpinLock<EventsOf<T>>);
 
 impl<T> List<T> {
+    // The lists of the CPUs and those of the tasks are two classes of locks: one
+    // of each is held at a time (`lock`).
+    #[track_caller]
     const fn new() -> Self {
         Self(IrqSafeSpinLock::new(EventsOf::new()))
     }

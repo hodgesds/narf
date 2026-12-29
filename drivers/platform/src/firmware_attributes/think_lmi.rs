@@ -1013,7 +1013,7 @@ fn analyze(bus: Arc<dyn WmiBus>, config: Config) -> Result<ThinkLmi, FsError> {
         settings,
         pwdcfg,
         cert_guid,
-        gate: OpGate::new(),
+        gate: OpGate::new(()),
         state: IrqSafeSpinLock::new(Mutable {
             pending_changes: false,
             save_mode: SAVE_SINGLE,

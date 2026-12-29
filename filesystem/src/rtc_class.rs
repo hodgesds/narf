@@ -56,10 +56,12 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 use narf_lib::tcb_arena::TcbArc;
+use core::task::{Context, Poll};
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::waker_list::WakerSlot;
 use narf_time::hrtimer::{self, ClockId, HrTimer, HrtimerMode, HrtimerRestart};
 
 use crate::devfs_rtc::{rtc_time_from_unix, RtcTime, RTC_TIME_LEN};
@@ -329,15 +331,13 @@ fn take_irq_data() -> u64 {
 // ── The timer work (`rtc->irqwork`) ────────────────────────────────────
 
 static KICKED: AtomicBool = AtomicBool::new(false);
-static WORKER: IrqSafeSpinLock<Option<Waker>> = IrqSafeSpinLock::new(None);
+static WORKER: WakerSlot = WakerSlot::new();
 static WORKER_SPAWNED: AtomicBool = AtomicBool::new(false);
 
 /// `schedule_work(&rtc->irqwork)`.
 fn kick() {
     KICKED.store(true, Ordering::Release);
-    if let Some(w) = WORKER.lock().as_ref() {
-        w.wake_by_ref();
-    }
+    WORKER.wake();
 }
 
 /// `rtc_update_irq` from the hardware alarm interrupt: run the timer work.
@@ -353,7 +353,7 @@ impl Future for Kicked {
         if KICKED.swap(false, Ordering::AcqRel) {
             return Poll::Ready(());
         }
-        *WORKER.lock() = Some(cx.waker().clone());
+        WORKER.set(cx.waker());
         if KICKED.swap(false, Ordering::AcqRel) {
             Poll::Ready(())
         } else {
@@ -569,7 +569,8 @@ pub fn register_hardware(hw: TcbArc<dyn RtcHardware>) {
     if !WORKER_SPAWNED.swap(true, Ordering::AcqRel) {
         narf_scheduler::spawn(worker());
     }
-    if let Some(rtc0) = RTC0.lock().clone() {
+    let rtc0 = RTC0.lock().clone();
+    if let Some(rtc0) = rtc0 {
         add_name_attr(&rtc0);
         if can_wake {
             add_wakealarm_attr(&rtc0);
@@ -587,7 +588,8 @@ pub fn unregister_hardware() {
     core.hw = None;
     core.irq_freq = 1;
     drop(core);
-    if let Some(rtc0) = RTC0.lock().clone() {
+    let rtc0 = RTC0.lock().clone();
+    if let Some(rtc0) = rtc0 {
         kobject_remove_attr(&rtc0, "wakealarm");
         add_name_attr(&rtc0);
     }

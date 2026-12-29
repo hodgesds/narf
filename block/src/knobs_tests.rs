@@ -51,7 +51,8 @@ struct Held {
 impl Held {
     fn complete(&self) {
         self.done.store(true, Ordering::Release);
-        if let Some(w) = self.waker.lock().take() {
+        let w = self.waker.lock().take();
+        if let Some(w) = w {
             w.wake();
         }
     }

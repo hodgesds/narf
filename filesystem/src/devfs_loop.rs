@@ -675,7 +675,8 @@ fn change_backing(device: &TcbArc<LoopDevice>, file: OpenedFile) -> Result<(), F
             if sectors(&*old.file) != sectors(&*backing.file) {
                 return Err(FsError::InvalidData);
             }
-            *backing.file_name.lock() = *old.file_name.lock();
+            let file_name = *old.file_name.lock();
+            *backing.file_name.lock() = file_name;
         }
         let old = state.backing.replace(Arc::new(backing));
         state.update_dio();

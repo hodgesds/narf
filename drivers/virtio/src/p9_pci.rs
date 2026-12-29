@@ -16,8 +16,6 @@
 
 extern crate alloc;
 
-use core::sync::atomic::{compiler_fence, Ordering};
-
 use alloc::vec::Vec;
 
 use narf_bus::{BusDevice, BusDeviceCap};
@@ -25,12 +23,13 @@ use narf_capabilities::{Cap, Write};
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceLock;
 
 use crate::pci::{
     discover, enable_msix_queue, map_cap, VirtioCaps, VirtioPciError, VirtioRegion,
     CC_DEVICE_STATUS, CC_NUM_QUEUES, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
-use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::queue::{settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 use crate::{
     VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
@@ -161,7 +160,16 @@ impl VirtioP9Pci {
         let (q_buf, mut requestq, request_notify_off) = unsafe { setup_queue(&dma, &common, 0) }?;
 
         requestq.set_event_idx(event_idx);
-        // SAFETY: same.
+        let pool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_1)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+        // SAFETY: page-sized DMA.
+        unsafe {
+            core::ptr::write_bytes(pool.cpu_mut_ptr::<u8>(), 0, 8192);
+        }
+
+        // Nothing may fail from here on: the device would go on using queues
+        // and buffers that the error path frees.
+        // SAFETY: identity-mapped MMIO.
         unsafe {
             common.write8(
                 CC_DEVICE_STATUS,
@@ -170,13 +178,6 @@ impl VirtioP9Pci {
                     | VIRTIO_STATUS_FEATURES_OK
                     | VIRTIO_STATUS_DRIVER_OK) as u8,
             );
-        }
-
-        let pool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_1)
-            .map_err(|_| VirtioPciError::BarMapFailed)?;
-        // SAFETY: page-sized DMA.
-        unsafe {
-            core::ptr::write_bytes(pool.cpu_mut_ptr::<u8>(), 0, 8192);
         }
 
         Ok(Self {
@@ -217,6 +218,10 @@ impl VirtioP9Pci {
         if req.is_empty() || req.len() > 0x1000 || resp_max > 0x1000 {
             return Err(VirtioPciError::QueueTooSmall);
         }
+        // An earlier request that timed out may still have the shared buffer.
+        if !settle_abandoned(&self.requestq) {
+            return Err(VirtioPciError::CompletionTimeout);
+        }
         let pool_phys = self.pool.dma_addr().raw();
         let req_phys = pool_phys;
         let resp_phys = pool_phys + 0x1000;
@@ -247,7 +252,6 @@ impl VirtioP9Pci {
             q.add_buffer(&descs).ok_or(VirtioPciError::QueueTooSmall)?
         };
         let off = (self.request_notify_off as u64) * (self.notify_off_multiplier as u64);
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(off, 0);
@@ -282,6 +286,9 @@ impl VirtioP9Pci {
             return Err(VirtioPciError::NoQueues);
         }
         if !done {
+            if let Some(q) = self.requestq.lock().as_mut() {
+                q.abandon(head, None);
+            }
             return Err(VirtioPciError::QueueTooSmall);
         }
         let n = (used_len as usize).min(resp_max);
@@ -414,8 +421,7 @@ unsafe fn setup_queue(
     let qsize = if qsize == 0 { 4 } else { qsize.min(qsize_max) };
     let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_1)
         .map_err(|_| VirtioPciError::BarMapFailed)?;
-    let layout =
-        VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;
+    let layout = VirtqueueLayout::new(qsize, &buf).ok_or(VirtioPciError::QueueTooSmall)?;
     // Shared queue-setup helper (#4102): size clamp already done
     // above; programming, NO_VECTOR and enable are the core's.
     // SAFETY: identity-mapped MMIO; layout over buf.
@@ -425,7 +431,9 @@ unsafe fn setup_queue(
     Ok((buf, q, notify_off))
 }
 
-static CONTROLLER: IrqSafeSpinLock<Option<VirtioP9Pci>> = IrqSafeSpinLock::new(None);
+/// Held across a request, which the device answers when it likes: so not a
+/// spin lock, which would keep interrupts off meanwhile.
+static CONTROLLER: DeviceLock<Option<VirtioP9Pci>> = DeviceLock::new(None);
 
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
     if CONTROLLER.lock().is_some() {

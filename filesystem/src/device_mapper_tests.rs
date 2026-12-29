@@ -174,7 +174,7 @@ fn lifecycle() -> Result<(), &'static str> {
     Ok(())
 }
 fn dm_crypt_lifecycle() -> TestResult {
-    struct Restore(u8);
+    struct Restore(narf_arch::AllocRouting);
     impl Drop for Restore {
         fn drop(&mut self) {
             narf_scheduler::exit_domain_scope(self.0);

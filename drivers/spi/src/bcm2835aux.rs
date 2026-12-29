@@ -512,7 +512,8 @@ impl<R: AuxRegs> AuxSpi<R> {
             }
             core::hint::spin_loop();
         }
-        if let Some(x) = self.xfer.lock().take() {
+        let taken_x = self.xfer.lock().take();
+        if let Some(x) = taken_x {
             let copy = core::cmp::min(rx.len(), x.rx.len());
             rx[..copy].copy_from_slice(&x.rx[..copy]);
         }
@@ -702,17 +703,12 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: the DT node is this driver's exclusive claim (the
     // bus DT-match registry binds a node at most once) and `reg`
     // is the firmware-described register window.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(
-            node.reg,
-            node.reg_size,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    // SAFETY: region.va() is the live mapping just made; the
+    let region = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size, path) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?
+        .keep();
+    // SAFETY: region.virt is the live mapping just made; the
     // mapping is cache-owned and outlives the registered bus.
-    let regs = unsafe { MmioRegs::new(region.va()) };
+    let regs = unsafe { MmioRegs::new(region.virt) };
     let mut bus = AuxSpi::with_core_clock(String::from(path), regs, core_hz);
     bus.clock = Some(clock);
     let bus = Arc::new(bus);
@@ -738,9 +734,12 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
                     blob,
                     path,
                     0,
-                    "bcm2835-aux-spi",
-                    u64::from(hwirq),
-                    aux_spi_irq,
+                    narf_interrupts::IrqAction {
+                        name: "bcm2835-aux-spi",
+                        cookie: u64::from(hwirq),
+                        handler: aux_spi_irq,
+                        domain: narf_lib::id::DomainId::DRIVER_3,
+                    },
                     true,
                 )
             }

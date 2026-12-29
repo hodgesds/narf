@@ -345,9 +345,27 @@ pub fn run_subsystem(wanted: &str) -> Summary {
 /// a fixed-id lookup left behind is every later test's identity — and the
 /// identity a real user task's syscalls resolve through, on any CPU.
 fn run_test(run: fn() -> TestResult) -> TestResult {
+    // What the kernel did before belongs to no test, but is as wrong.
+    let before = lock_reports("before this test");
     let result = run();
     narf_userspace::handlers::__test_reset_task_id_lookup();
+    if lock_reports("in this test") || before {
+        if let TestResult::Fail(why) = result {
+            let _ = writeln!(Writer, "  (and it failed: {why})");
+        }
+        return TestResult::Fail("locks were taken in an order that can deadlock (printed above)");
+    }
     result
+}
+
+/// Print what the checker of lock orders found. Whether it found anything.
+fn lock_reports(when: &str) -> bool {
+    let mut any = false;
+    while let Some(report) = narf_lib::lockdep::take_report() {
+        let _ = writeln!(Writer, "  [LOCKDEP {when}] {report}");
+        any = true;
+    }
+    any
 }
 
 /// Distinct subsystem names in registration order. Useful to

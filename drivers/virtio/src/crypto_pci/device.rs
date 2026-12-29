@@ -33,14 +33,14 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
-use core::task::{Context, Poll, Waker};
+use core::task::{Context, Poll};
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::waker_list::WakerList;
+use narf_lib::waker_list::{WakerList, WakerSlot};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::engine::{Queue, Reply, Transport, XportError, XportFuture};
@@ -112,7 +112,7 @@ pub fn negotiate(offered: u64) -> Option<u64> {
 struct ReqState {
     state: AtomicU8,
     used: AtomicU32,
-    waker: IrqSafeSpinLock<Option<Waker>>,
+    waker: WakerSlot,
     /// Device-readable bytes then device-writable bytes. Locked only in
     /// process context.
     buf: IrqSafeSpinLock<DmaBuffer>,
@@ -123,9 +123,7 @@ struct ReqState {
 impl ReqState {
     fn finish(&self, state: u8) {
         self.state.store(state, Ordering::Release);
-        if let Some(w) = self.waker.lock().as_ref() {
-            w.wake_by_ref();
-        }
+        self.waker.wake();
     }
 }
 
@@ -252,7 +250,7 @@ impl HwQueue {
         let st = Arc::new(ReqState {
             state: AtomicU8::new(POSTED),
             used: AtomicU32::new(0),
-            waker: IrqSafeSpinLock::new(None),
+            waker: WakerSlot::new(),
             buf: IrqSafeSpinLock::new(buf),
             out_len: out.len(),
             in_len,
@@ -378,12 +376,7 @@ impl Future for ReqFuture {
                 this.q.reap();
                 return Poll::Ready(r);
             }
-            {
-                let mut w = st.waker.lock();
-                if !w.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
-                    *w = Some(cx.waker().clone());
-                }
-            }
+            st.waker.set(cx.waker());
             if this.q.process_used() > 0 {
                 continue;
             }
@@ -404,7 +397,7 @@ impl Future for ReqFuture {
 impl Drop for ReqFuture {
     fn drop(&mut self) {
         if let Some(st) = self.st.take() {
-            let w = st.waker.lock().take();
+            let w = st.waker.take();
             drop(w);
             drop(st);
             self.q.reap();
@@ -806,8 +799,7 @@ impl VirtioCryptoPci {
             .dma
             .alloc_coherent(4096, DomainId::DRIVER_4)
             .map_err(|_| VirtioPciError::OutOfMemory)?;
-        let layout = VirtqueueLayout::new(size, ring.dma_addr().raw())
-            .ok_or(VirtioPciError::QueueTooSmall)?;
+        let layout = VirtqueueLayout::new(size, &ring).ok_or(VirtioPciError::QueueTooSmall)?;
         let irq = msix_slot.is_some_and(|slot| {
             // SAFETY: as above.
             unsafe { bind_queue_msix_vector(common, index, slot) }
@@ -819,9 +811,9 @@ impl VirtioCryptoPci {
                 common.write16(CC_QUEUE_MSIX_VECTOR, VIRTIO_MSI_NO_VECTOR);
             }
             common.write16(CC_QUEUE_SIZE, size);
-            common.write64_split(CC_QUEUE_DESC, layout.desc_table);
-            common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring);
-            common.write64_split(CC_QUEUE_DEVICE, layout.used_ring);
+            common.write64_split(CC_QUEUE_DESC, layout.desc_table().raw());
+            common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring().raw());
+            common.write64_split(CC_QUEUE_DEVICE, layout.used_ring().raw());
             common.read16(CC_QUEUE_NOTIFY_OFF) as u64 * mult
         };
         // SAFETY: `ring` is a zeroed page of coherent DMA memory this
@@ -897,7 +889,8 @@ impl VirtioCryptoPci {
         // After the reset completes the device no longer reads or
         // writes any ring or buffer (§2.4).
         let _ = reset(&self.regs.common);
-        if let Some(mut st) = self.irq.lock().take() {
+        let st = self.irq.lock().take();
+        if let Some(mut st) = st {
             // SAFETY: the driver owns the device; handlers are removed
             // and synchronised below before their state is freed.
             unsafe { st.table.disable() };

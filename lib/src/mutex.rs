@@ -93,6 +93,7 @@ pub struct HeldState {
 }
 
 impl<T> Mutex<T> {
+    #[track_caller]
     pub const fn new(data: T) -> Self {
         Self {
             inner: IrqSafeSpinLock::new(MutexInner {
@@ -196,6 +197,7 @@ pub struct SharedMutex<T: ?Sized> {
 }
 
 impl<T> SharedMutex<T> {
+    #[track_caller]
     pub const fn new(data: T) -> Self {
         Self {
             inner: Mutex::new(data),

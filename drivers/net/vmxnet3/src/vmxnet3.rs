@@ -83,8 +83,9 @@
 
 use alloc::sync::Arc;
 use core::fmt::Write;
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_driver_runtime::{
     map_bar, BusDevice, BusDeviceCap, Cap, DmaBuffer, DomainId, Lock as IrqSafeSpinLock,
     MmioRegion, Write as WriteCap,
@@ -644,7 +645,6 @@ impl Vmxnet3Nic {
             vd.write32(REG_DSAL, (shared_pa & 0xFFFF_FFFF) as u32);
             vd.write32(REG_DSAH, (shared_pa >> 32) as u32);
         }
-        compiler_fence(Ordering::SeqCst);
 
         // 11. ACTIVATE_DEV. The device reads DriverShared.devRead +
         //     the queue-desc table, validates the layout, and either
@@ -851,7 +851,7 @@ impl Vmxnet3Nic {
             };
             // Pair the device's completion write with the CPU's later
             // buffer reuse.
-            compiler_fence(Ordering::SeqCst);
+            dma_rmb();
             let idx = comp.txd_idx();
             if (idx as usize) < TX_RING_LEN && state.free < TX_RING_LEN as u32 {
                 state.free += 1;
@@ -914,7 +914,7 @@ impl Vmxnet3Nic {
                 staged,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: same slot, dword2 word.
         unsafe {
             core::ptr::write_volatile(
@@ -929,7 +929,7 @@ impl Vmxnet3Nic {
         }
         state.free -= 1;
         drop(state);
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // Linux writes `next2fill` to TXPROD after posting
         // (`vmxnet3_tq_xmit`); QEMU processes the queue on the write.
         self.ring_tx_doorbell(next_head);
@@ -1001,7 +1001,7 @@ impl Vmxnet3Nic {
             };
             // Pair the device's completion write with the CPU's later
             // buffer reads (Linux: `dma_rmb()` after reading gen).
-            compiler_fence(Ordering::SeqCst);
+            dma_rmb();
             let idx = comp.rxd_idx();
             if (idx as usize) < RX_RING_LEN {
                 let len = comp.len();
@@ -1102,7 +1102,7 @@ impl Vmxnet3Nic {
             events
         };
         if events != 0 {
-            compiler_fence(Ordering::SeqCst);
+            dma_rmb();
             if events & VMXNET3_ECR_LINK != 0 {
                 self.check_link_and_publish();
             }
@@ -1135,7 +1135,7 @@ impl Vmxnet3Nic {
             unsafe {
                 self.vd.write32(REG_CMD, VMXNET3_CMD_GET_QUEUE_STATUS);
             }
-            compiler_fence(Ordering::SeqCst);
+            dma_rmb();
             // SAFETY: queue-desc page; the RxQueueDesc follows the
             // TxQueueDesc immediately; `status` is device-written.
             unsafe {
@@ -1204,7 +1204,6 @@ impl Vmxnet3Nic {
         // the readback reflects completion status — 0 = success.
         // vmxnet3_drv.c line 3262 writes without checking; we do the
         // same and rely on a subsequent RESET if the NIC is wedged.
-        compiler_fence(Ordering::SeqCst);
     }
 
     /// Reset the device — restores it to a post-power-on state, ready
@@ -1222,7 +1221,6 @@ impl Vmxnet3Nic {
         unsafe {
             self.vd.write32(REG_CMD, VMXNET3_CMD_RESET_DEV);
         }
-        compiler_fence(Ordering::SeqCst);
     }
 
     /// Full error-recovery sequence: quiesce, reset, re-activate.
@@ -1347,7 +1345,6 @@ impl Vmxnet3Nic {
             self.vd.write32(REG_DSAL, (shared_pa & 0xFFFF_FFFF) as u32);
             self.vd.write32(REG_DSAH, (shared_pa >> 32) as u32);
         }
-        compiler_fence(Ordering::SeqCst);
 
         // SAFETY: identity-mapped MMIO.
         unsafe {
@@ -1384,7 +1381,7 @@ impl Vmxnet3Nic {
             (*shared_ptr).devRead.intrConf.intrCtrl =
                 (u32::from_le(ctrl) & !VMXNET3_IC_DISABLE_ALL).to_le();
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         // The link may have changed across the reset; re-sample and
         // republish rather than trusting the probe-time value.

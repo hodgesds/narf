@@ -1033,6 +1033,12 @@ feeding that interface flushes the current CPU's GRO table at poll completion.
 Enabling one interface never changes receive semantics for another interface;
 `NetIfaceSnapshot::software_gro` records the selected state.
 
+A driver may hand its frames over, and flush GRO, from its own protection
+domain. The stack allocates shared memory for as long as it has the frame
+(`tcp_stack::rx_handler*`, `gro_flush`), because what it keeps belongs to a socket
+that any task may read. `net_tx_action`, the CAN timer and a transmit watchdog's
+reset do the same.
+
 `gro::napi_gro_receive(dev, name, net_ns_id, frame, meta, queue)` is where
 every received frame whose XDP verdict was PASS enters the stack
 (`napi_gro_receive` → `dev_gro_receive`), before RPS and the receive core:
@@ -2126,8 +2132,8 @@ NETDEV_CHANGENAME (NARF has no rename) and driver rebinds
 `RtnlGuard` (`rtnl_unlock` on drop), with `rtnl_trylock`,
 `rtnl_is_locked`, `rtnl_is_held` (`lockdep_rtnl_is_held`) and
 `assert_rtnl` (`ASSERT_RTNL`). It masks no interrupts, so driver ops may
-wait on hardware under it; a waiter yields its stackful task
-(`cooperative_yield`) or runs the sleep pumps, and the holder keeps
+wait on hardware under it; a waiter lets the holder go on
+(`device_lock::wait_for_holder`), and the holder keeps
 `sleep_pumps::block_nested()` for the hold. It is re-entrant for its owner
 (the current task, else the CPU), and must not be taken under an
 `IrqSafeSpinLock` or from an interrupt handler. The MACsec core

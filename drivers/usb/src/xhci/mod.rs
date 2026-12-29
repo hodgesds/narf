@@ -68,12 +68,13 @@
 //! after Disable Slot (`reclaim_slot`), and full controller
 //! recovery with live devices (`recover_controller`).
 
-use core::sync::atomic::{compiler_fence, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_arch::barrier::dma_wmb;
 use narf_bus::{
-    enable_msix, map_bar, BarKind, BusAddr, BusDevice, BusDeviceCap, BusKind, DeviceId, MmioRegion,
+    enable_msix, map_bar, BusAddr, BusDevice, BusDeviceCap, BusKind, DeviceId, MmioRegion,
     MsixTable,
 };
 use narf_capabilities::{Cap, Write};
@@ -623,8 +624,8 @@ pub struct Xhci {
     /// don't burn `MaxSlots+1` empty slots up-front.
     devices: IrqSafeSpinLock<alloc::vec::Vec<Option<Device>>>,
     slots: IrqSafeSpinLock<bulk_owner::Slots>,
-    /// A controller reset holds `slots` for its whole length
-    /// (`lock_slots`).
+    /// A controller reset has closed `slots` (`lock_slots`). Set and
+    /// read with `slots` locked.
     slots_resetting: core::sync::atomic::AtomicBool,
     command_completions: IrqSafeSpinLock<completion::Commands>,
     /// Demuxed event queues populated by `xhci_isr` (and by
@@ -1217,21 +1218,16 @@ impl Xhci {
     /// after MSI-X enable), but a transient hardware fault on real
     /// silicon could still trip HCE — recover instead of giving up.
     fn soft_recover(&self) -> Result<(), XhciError> {
-        // Hold the reservation lock through this synchronous reset so an
-        // Address Device attempt cannot publish ownership concurrently.
-        // Entry paths use `lock_slots`: a boot-context sleep pump may poll a
-        // peer USB task here, and that peer must fail rather than spin
-        // recursively.
         let slots = self.lock_slots()?;
         if slots.any_reserved() || self.command_completions.lock().active() {
             return Err(XhciError::NotReady);
         }
-        // Keep the reservation held across both halves of the dance:
-        // `slots` stays in scope (as `_reservation`) until the
-        // restart completes, so no Address Device attempt or command
-        // submission can publish against the half-reset controller.
-        let _reservation = slots;
-        let _resetting = SlotsResetting::begin(&self.slots_resetting);
+        // Closes the slot table until the restart completes, so no
+        // Address Device attempt or command submission can publish
+        // against the half-reset controller. The table is not locked
+        // meanwhile: a reset takes up to seconds, and runs the sleep
+        // pumps, which may poll a USB task on this very CPU.
+        let _resetting = SlotsResetting::begin(slots, &self.slots_resetting);
         self.stop_and_reset_hardware()?;
         self.reprogram_and_restart()
     }
@@ -1239,9 +1235,7 @@ impl Xhci {
     /// The slot table, for one short step (Linux takes `xhci->lock` for
     /// it). Another CPU that holds it for such a step is waited for:
     /// failing there would leave the caller's slot or endpoint claimed for
-    /// good. Only a controller reset holds it long, and it runs the sleep
-    /// pumps, which may poll a USB task on this very CPU: that one, and
-    /// everybody else until the reset is over, gets `NotReady`.
+    /// good. During a controller reset everybody gets `NotReady`.
     fn lock_slots(
         &self,
     ) -> Result<narf_lib::sync::IrqSafeSpinLockGuard<'_, bulk_owner::Slots>, XhciError> {
@@ -1431,7 +1425,7 @@ impl Xhci {
         self.transfer_events.lock().clear();
 
         // Restart.
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: same.
         unsafe {
             mmio.write32(op_off + OP_USBCMD, USBCMD_RS | USBCMD_INTE);
@@ -1488,9 +1482,10 @@ impl Xhci {
     /// Full controller recovery with live devices — the path
     /// `soft_recover` refuses (it bails when any slot is reserved).
     ///
-    /// Sequence, under the slot reservation (held throughout, so
-    /// command submission and Address Device fail `NotReady`
-    /// instead of publishing against a dying controller):
+    /// Sequence, with the slot table closed throughout
+    /// ([`SlotsResetting`]), so command submission and Address
+    /// Device fail `NotReady` instead of publishing against a dying
+    /// controller:
     ///   1. Invalidate every slot generation — in-flight operations
     ///      fail their next generation check rather than completing
     ///      against wiped state.
@@ -1518,8 +1513,8 @@ impl Xhci {
     /// retry the whole sequence.
     pub fn recover_controller(&self) -> Result<u64, XhciError> {
         let mut slots = self.lock_slots()?;
-        let _resetting = SlotsResetting::begin(&self.slots_resetting);
         slots.invalidate_all();
+        let _resetting = SlotsResetting::begin(slots, &self.slots_resetting);
 
         self.stop_and_reset_hardware()?;
 
@@ -1557,10 +1552,8 @@ impl Xhci {
 
         self.command_completions.lock().clear();
         self.cmd_last_completion.store(0, Ordering::Release);
-        slots.reset();
-        // `slots` stays in scope until the restart completes, so the
-        // reservation is held across `reprogram_and_restart` as the
-        // fn-level contract states.
+        // Still closed to everyone else, until the restart completes.
+        self.slots.lock().reset();
         self.reprogram_and_restart()?;
 
         self.fatal_error.store(false, Ordering::Release);
@@ -2070,7 +2063,7 @@ impl Xhci {
         // Run! Leave INTE=0 for now — arm_interrupts sets USBCMD.INTE and
         // IR_IMAN.IE only after the ISR is registered and CONTROLLERS has
         // this instance, preventing an early MSI from wedging IMAN.IP=1.
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: same.
         unsafe {
             mmio.write32(op_off + OP_USBCMD, USBCMD_RS);
@@ -2368,7 +2361,6 @@ impl Xhci {
             self.mmio
                 .write32(self.op_off + OP_USBCMD, cmd | USBCMD_INTE);
         }
-        compiler_fence(Ordering::SeqCst);
         // Drain and acknowledge whatever latched during bring-up, EINT
         // or not, so edge-triggered MSI/MSI-X never wedges with IP=1.
         let _ = irq::service(&InterruptRegs(self), true);
@@ -2687,12 +2679,15 @@ impl Xhci {
             _ => return None,
         };
         let devfn = (addr.device << 3) | addr.function;
+        let action = narf_interrupts::IrqAction {
+            name: "xhci-intx",
+            cookie: 0,
+            handler: intx_isr,
+            domain: narf_lib::id::DomainId::HOST,
+        };
         // SAFETY: GIC init precedes PCI probes; intx_isr services
         // every registered controller and quiesces IMAN.IP.
-        let line = unsafe {
-            narf_bus::brcmstb::request_intx(addr.bus, devfn, pin, "xhci-intx", 0, intx_isr)
-        }
-        .ok()?;
+        let line = unsafe { narf_bus::brcmstb::request_intx(addr.bus, devfn, pin, action) }.ok()?;
         let vector = line.vector();
         INTX_LINES.lock().push(line);
         Some(vector)
@@ -3271,7 +3266,6 @@ impl Xhci {
                 dword3,
             );
         }
-        compiler_fence(Ordering::SeqCst);
         self.cmd_ring.sync(trb_off as usize, 16);
         device_dma_barrier();
         *enq_g += 1;
@@ -4040,13 +4034,13 @@ impl Xhci {
             device_dma_barrier();
             entry.take()
         };
-        // Release all of the slot's DMA while the reservation is
-        // held, so no new Address Device can observe the slot as
-        // simultaneously reclaimed and still DMA-backed.
-        drop(device);
         self.purge_slot_events(slot_id);
-        slots.reclaim(slot_id).map_err(bulk_error)?;
-        Ok(())
+        let reclaimed = slots.reclaim(slot_id).map_err(bulk_error);
+        drop(slots);
+        // Only this value still names the slot's DMA pages, now that its
+        // DCBAA entry is zero, so they are given back with nothing locked.
+        drop(device);
+        reclaimed
     }
 
     /// Canonical enqueue cursor for an endpoint ring: a cursor on
@@ -4950,7 +4944,7 @@ impl Xhci {
                 );
             }
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         self.submit_input_context(input, &mut claim, TRB_TYPE_CONFIGURE_ENDPOINT_CMD)
             .await
@@ -5030,7 +5024,7 @@ impl Xhci {
                 ep0_d1,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         self.evaluate_input(input, &mut claim).await?;
         // Update cache.
@@ -7996,15 +7990,7 @@ fn next_device_generation() -> Result<u64, XhciError> {
 /// Order device-visible DMA, including devices outside ARM's inner-shareable
 /// CPU domain. Cache maintenance remains owned by the host-controller API.
 fn device_dma_barrier() {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: orders normal-memory DMA against device accesses, no pointers.
-    unsafe {
-        core::arch::asm!("dmb osh", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    core::sync::atomic::fence(Ordering::SeqCst);
-    compiler_fence(Ordering::SeqCst);
+    narf_arch::barrier::dma_mb();
 }
 
 fn bulk_error(error: bulk_owner::Error) -> XhciError {
@@ -8138,11 +8124,17 @@ impl cmd_abort::Bus for CommandRingAbort<'_> {
 }
 
 /// [`Xhci::slots_resetting`] for the length of a controller reset, on every
-/// way out of it. Declared after the slot-table guard, so it ends first.
+/// way out of it.
 struct SlotsResetting<'a>(&'a core::sync::atomic::AtomicBool);
 impl<'a> SlotsResetting<'a> {
-    fn begin(flag: &'a core::sync::atomic::AtomicBool) -> Self {
+    /// Close the slot table and unlock it. Whoever has it locked before this is
+    /// through with it, and nobody is let in after.
+    fn begin<T>(
+        slots: narf_lib::sync::IrqSafeSpinLockGuard<'_, T>,
+        flag: &'a core::sync::atomic::AtomicBool,
+    ) -> Self {
         flag.store(true, Ordering::Release);
+        drop(slots);
         Self(flag)
     }
 }
@@ -8152,23 +8144,13 @@ impl Drop for SlotsResetting<'_> {
     }
 }
 
-/// Take `lock`, waiting for a holder on another CPU; `None` while a
-/// [`SlotsResetting`] is held along with it.
+/// Take `lock`; `None` between the two ends of a [`SlotsResetting`].
 fn lock_unless_resetting<'a, T>(
     lock: &'a IrqSafeSpinLock<T>,
     resetting: &core::sync::atomic::AtomicBool,
 ) -> Option<narf_lib::sync::IrqSafeSpinLockGuard<'a, T>> {
-    loop {
-        if let Some(guard) = lock.try_lock() {
-            return Some(guard);
-        }
-        if resetting.load(Ordering::Acquire) {
-            return None;
-        }
-        // `try_lock` answers nobody by itself.
-        narf_lib::sync::service_masked_spin();
-        core::hint::spin_loop();
-    }
+    let guard = lock.lock();
+    (!resetting.load(Ordering::Acquire)).then_some(guard)
 }
 
 struct AddressAttempt<'a> {
@@ -8373,7 +8355,6 @@ fn enqueue_normal_on(tr: &DmaBuffer, pcs: &mut u32, enq: &mut usize, phys: u64, 
     unsafe {
         core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off + 12), d3);
     }
-    compiler_fence(Ordering::SeqCst);
     tr.sync(trb_off as usize, 16);
     device_dma_barrier();
     *enq += 1;
@@ -8423,7 +8404,6 @@ fn enqueue_isoch_on(tr: &DmaBuffer, pcs: &mut u32, enq: &mut usize, phys: u64, l
     unsafe {
         core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off + 12), words[3]);
     }
-    compiler_fence(Ordering::SeqCst);
     tr.sync(trb_off as usize, 16);
     device_dma_barrier();
     *enq += 1;
@@ -8690,22 +8670,14 @@ pub fn probe_platform(base: u64, len: u64) -> Result<(), narf_bus::ProbeError> {
     // SAFETY: the DT node is the claiming driver's exclusive
     // claim and `base`/`len` are its firmware-described
     // register window.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(base, len, narf_memory::ioremap::MmioAttrs::Device)
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    let mmio = MmioRegion {
-        phys: narf_memory::PhysAddr::new(base),
-        virt: region.va(),
-        len,
-        kind: BarKind::Mmio64 {
-            prefetchable: false,
-        },
-    };
-    // SAFETY: caller owns the window exclusively (above).
-    let dev = unsafe { Xhci::bring_up_mmio(&device, &cap, mmio) }
+    let claim = unsafe { narf_bus::claim_mmio(base, len, "xhci-hcd") }
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    register_controller(dev, &device, &cap)
+    // SAFETY: caller owns the window exclusively (above).
+    let dev = unsafe { Xhci::bring_up_mmio(&device, &cap, claim.region()) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    register_controller(dev, &device, &cap)?;
+    claim.keep();
+    Ok(())
 }
 
 /// xHCI suspend handler — halts the controller (R/S bit cleared

@@ -682,7 +682,8 @@ impl core::fmt::Debug for DevVhost {
 impl Drop for DevVhost {
     fn drop(&mut self) {
         let _instance_scope = crate::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_0);
-        if let Some(handle) = *self.handle.lock() {
+        let handle = *self.handle.lock();
+        if let Some(handle) = handle {
             if let Some(hooks) = VHOST_HOOKS.lock().as_ref() {
                 (hooks.close)(handle);
             }
