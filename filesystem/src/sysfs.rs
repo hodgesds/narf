@@ -5108,6 +5108,10 @@ fn populate_numa_node(node_dir: &Arc<Kobject>, node: u32) -> Arc<Kobject> {
 /// hotplug transition. Kobjects persist while offline, matching Linux's
 /// memory-block identity; their state closures query the live topology.
 pub fn refresh_memory_blocks() {
+    // The task of a driver that brings memory has this run. The files of blocks and nodes
+    // are the kernel's all the same: a write to `nodeN/reclaim` goes through the memory of
+    // everybody.
+    let _kernel = narf_scheduler::domain_scope::KernelWorkScope::enter();
     let root = get_root();
     let devices = get_or_create_child(&root, "devices");
     let system = get_or_create_child(&devices, "system");

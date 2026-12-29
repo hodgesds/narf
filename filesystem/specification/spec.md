@@ -655,8 +655,10 @@ record the domain that publishes them (`published.rs`), run in it for whoever
 opens the file, and are dropped in it. The text of a `show` reaches the reader
 as a shared copy; an asynchronous debugfs `show` is polled in that domain. A
 debugfs refresh hook runs in the domain that set it. What the kernel itself
-publishes (FRAME, or the kernel side of a system call) runs as its caller. A
-callback that needs a further domain enters it itself.
+publishes (FRAME, or the kernel side of a system call) runs as its caller, and
+so do the files of PCI functions, memory blocks and nodes, whichever driver has
+them made: `populate_pci_function` and `refresh_memory_blocks` run as the kernel.
+A callback that needs a further domain enters it itself.
 
 `sysfs::kobject_remove_attr`, `Kobject::remove_child` (which removes everything
 below the directory too) and `DebugDir::remove` and `clear` let no callback of the
