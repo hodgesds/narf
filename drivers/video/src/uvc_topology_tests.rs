@@ -154,7 +154,7 @@ kernel_test_in!(
 
 /// What descriptors say wrongly: a source that is not there is found by
 /// elimination (`uvc_scan_fallback`), a chain that ends in itself is none, and
-/// without any chain the first interface streams.
+/// without any chain nothing streams (`uvc_scan_device`).
 fn smoke_uvc_chains_of_odd_cameras() -> TestResult {
     let entities: [&[u8]; 3] = [&camera(1), &processing(2, 9), &output(3, 8)];
     let odd = found(&[control(0, &[1], &entities), streaming(1, 3)]);
@@ -173,8 +173,13 @@ fn smoke_uvc_chains_of_odd_cameras() -> TestResult {
         streaming(1, 3),
         streaming(2, 5),
     ]);
-    if round != [(0, alloc::vec![(1, alloc::vec![1, 2, 3, 5])])] {
-        return TestResult::Fail("without a chain the first interface streams");
+    if round != [(0, Vec::new())] {
+        return TestResult::Fail("without a chain nothing streams");
+    }
+    // An interface that no terminal leads to does not stream either.
+    let lone = found(&[control(0, &[1], &[]), streaming(1, 1)]);
+    if lone != [(0, Vec::new())] {
+        return TestResult::Fail("without a terminal nothing streams");
     }
     // Neither an interface nor a descriptor that is cut off is a reason to stop.
     let mut cut = control(0, &[7], &[&camera(1)]);

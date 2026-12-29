@@ -10787,12 +10787,16 @@ fn uvc_fixture_config_blob_stream_based(with_mjpeg: bool) -> Vec<u8> {
     vc_header[3..5].copy_from_slice(&0x0150u16.to_le_bytes());
     vc_header[7..11].copy_from_slice(&48_000_000u32.to_le_bytes());
     cfg.extend_from_slice(&vc_header);
+    // Camera Terminal 1 without controls, and Output Terminal 3.
+    cfg.extend_from_slice(&[18, 0x24, 0x02, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 3]);
+    cfg.extend_from_slice(&[0, 0, 0]);
+    cfg.extend_from_slice(&[9, 0x24, 0x03, 3, 0x01, 0x01, 0, 1, 0]);
     // Interface 1 alt 0: VideoStreaming, zero bandwidth.
     cfg.extend_from_slice(&[9, 4, 1, 0, 0, 0x0E, 0x02, 0x00, 0]);
-    // VS_INPUT_HEADER: endpoint 0x81, terminal 1.
+    // VS_INPUT_HEADER: endpoint 0x81, terminal 3.
     let formats = 1 + u8::from(with_mjpeg);
     let len = 38 + if with_mjpeg { 41 } else { 0 };
-    cfg.extend_from_slice(&[14, 0x24, 0x01, formats, len, 0, 0x81, 0, 1, 0, 0, 0, 1, 0]);
+    cfg.extend_from_slice(&[14, 0x24, 0x01, formats, len, 0, 0x81, 0, 3, 0, 0, 0, 1, 0]);
     // VS_FORMAT_STREAM_BASED: index 1, fixture GUID, dwPacketLength 188.
     cfg.extend_from_slice(&[24, 0x24, 0x12, 1]);
     cfg.extend_from_slice(b"STREAM-BASED-FIX");
@@ -10835,25 +10839,28 @@ fn uvc_fixture_config_blob_inner(
     vc_header[3..5].copy_from_slice(&bcd_uvc.to_le_bytes());
     vc_header[7..11].copy_from_slice(&clock_hz.to_le_bytes());
     cfg.extend_from_slice(&vc_header);
-    if let Some((ct_controls, pu_controls)) = controls {
-        // Camera Terminal (id 1, ITT_CAMERA 0x0201): focal lengths
-        // 0, bControlSize 3, bmControls (3 bytes), iTerminal 0.
-        let [c0, c1, c2, _] = ct_controls.to_le_bytes();
-        cfg.extend_from_slice(&[
-            19, 0x24, 0x02, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 3, c0, c1, c2, 0,
-        ]);
+    // Camera Terminal (id 1, ITT_CAMERA 0x0201): focal lengths
+    // 0, bControlSize 3, bmControls (3 bytes), iTerminal 0.
+    let [c0, c1, c2, _] = controls.map_or(0, |controls| controls.0).to_le_bytes();
+    cfg.extend_from_slice(&[
+        19, 0x24, 0x02, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 3, c0, c1, c2, 0,
+    ]);
+    if let Some((_, pu_controls)) = controls {
         // Processing Unit (id 2, source = terminal 1): max
         // multiplier 0, bControlSize 2, bmControls (2 bytes),
         // iProcessing 0.
         let [p0, p1] = pu_controls.to_le_bytes();
         cfg.extend_from_slice(&[11, 0x24, 0x05, 2, 1, 0, 0, 2, p0, p1, 0]);
     }
+    // Output Terminal (id 3), which streams what comes from the last unit.
+    let source = if controls.is_some() { 2 } else { 1 };
+    cfg.extend_from_slice(&[9, 0x24, 0x03, 3, 0x01, 0x01, 0, source, 0]);
     // Interface 1 alt 0: VideoStreaming, zero bandwidth.
     cfg.extend_from_slice(&[9, 4, 1, 0, 0, 0x0E, 0x02, 0x00, 0]);
     // VS_INPUT_HEADER: 1 format, CS total 67 + 4 per interval (71 for
-    // the usual single interval), endpoint 0x81, terminal 1.
+    // the usual single interval), endpoint 0x81, terminal 3.
     let cs_total = 67 + 4 * intervals.len() as u8;
-    cfg.extend_from_slice(&[14, 0x24, 0x01, 1, cs_total, 0, 0x81, 0, 1, 0, 0, 0, 1, 0]);
+    cfg.extend_from_slice(&[14, 0x24, 0x01, 1, cs_total, 0, 0x81, 0, 3, 0, 0, 0, 1, 0]);
     // VS_FORMAT_UNCOMPRESSED: index 1, 1 frame, YUY2 GUID, 16 bpp.
     cfg.extend_from_slice(&[27, 0x24, 0x04, 1, 1]);
     cfg.extend_from_slice(&crate::uvc::GUID_FORMAT_YUY2);

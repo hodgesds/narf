@@ -430,13 +430,12 @@ fn nodes(blob: &[u8], streaming: &[&Interface]) -> Vec<Stream> {
     out
 }
 
-/// The cameras of a configuration, with what they stream. A camera whose
-/// descriptors make no chain has its first VideoStreaming interface, with all
-/// units.
+/// The cameras of a configuration, with what they stream. One whose descriptors
+/// make no chain streams nothing.
 pub fn cameras(config: &[u8]) -> Vec<Camera> {
     let all = interfaces(config);
     let of = |subclass: u8| all.iter().filter(move |other| other.subclass == subclass);
-    let streaming = || of(USB_VIDEO_SUBCLASS_VIDEOSTREAMING);
+    let streaming: Vec<&Interface> = of(USB_VIDEO_SUBCLASS_VIDEOSTREAMING).collect();
     // The interfaces that the header of a VideoControl interface names.
     let named = |control: &Interface| {
         let header = descriptors(&control.descriptors).find(|d| d[2] == VC_HEADER);
@@ -444,26 +443,17 @@ pub fn cameras(config: &[u8]) -> Vec<Camera> {
         let names = header.and_then(|h| h.get(12..12 + usize::from(count?)));
         names.unwrap_or_default().to_vec()
     };
-    let controls = || of(USB_VIDEO_SUBCLASS_VIDEOCONTROL);
-    let cameras = controls().map(|control| {
+    let cameras = of(USB_VIDEO_SUBCLASS_VIDEOCONTROL).map(|control| {
         let names = named(control);
-        let of_name = |name: &u8| streaming().find(|other| other.number == *name);
+        let of_name = |name: &u8| {
+            let mut streaming = streaming.iter().copied();
+            streaming.find(|other| other.number == *name)
+        };
         let own: Vec<&Interface> = names.iter().filter_map(of_name).collect();
-        let mut streams = nodes(&control.descriptors, &own);
-        if streams.is_empty() {
-            let taken: Vec<u8> = controls().flat_map(named).collect();
-            let free = |other: &&Interface| !taken.contains(&other.number);
-            let first = own.first().copied().or_else(|| streaming().find(free));
-            streams.extend(first.map(|first| Stream {
-                interface: first.number,
-                descriptors: first.descriptors.clone(),
-                chain: control.descriptors.clone(),
-            }));
-        }
         Camera {
             control: control.number,
             descriptors: control.descriptors.clone(),
-            streams,
+            streams: nodes(&control.descriptors, &own),
         }
     });
     cameras.collect()

@@ -308,6 +308,13 @@ kernel_test_in!(
     smoke_module_datapath_control_request_lifecycle
 );
 
+/// Camera Terminal 1 without controls, and Output Terminal 3, which streams what
+/// comes from it.
+const UVC_MODULE_ENDS: [u8; 27] = [
+    18, 0x24, 0x02, 1, 0x01, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, // the camera
+    9, 0x24, 0x03, 3, 0x01, 0x01, 0, 1, 0, // the output
+];
+
 /// A UVC camera as a module sees it: VC interface 0; VS interface 1 with
 /// one YUY2 640x480 format, a zero-bandwidth alt 0, alt 1 isochronous IN
 /// 0x81 at 512 bytes and alt 2 at 2 x 1024 bytes (high-bandwidth, mult
@@ -318,8 +325,9 @@ fn uvc_module_config() -> alloc::vec::Vec<u8> {
     cfg.extend_from_slice(&[9, 2, 0, 0, 3, 1, 0, 0x80, 50]);
     cfg.extend_from_slice(&[9, 4, 0, 0, 0, 0x0E, 0x01, 0x00, 0]);
     cfg.extend_from_slice(&[13, 0x24, 0x01, 0x00, 0x01, 13, 0, 0x40, 0x9C, 0x47, 0, 1, 1]);
+    cfg.extend_from_slice(&UVC_MODULE_ENDS);
     cfg.extend_from_slice(&[9, 4, 1, 0, 0, 0x0E, 0x02, 0x00, 0]);
-    cfg.extend_from_slice(&[14, 0x24, 0x01, 1, 71, 0, 0x81, 0, 1, 0, 0, 0, 1, 0]);
+    cfg.extend_from_slice(&[14, 0x24, 0x01, 1, 71, 0, 0x81, 0, 3, 0, 0, 0, 1, 0]);
     cfg.extend_from_slice(&[27, 0x24, 0x04, 1, 1]);
     cfg.extend_from_slice(&crate::uvc::GUID_FORMAT_YUY2);
     cfg.extend_from_slice(&[16, 1, 0, 0, 0, 0]);
@@ -534,6 +542,7 @@ fn smoke_module_datapath_video_nodes_of_two_cameras() -> TestResult {
     let mut cfg = first.clone();
     cfg.extend([9, 4, 3, 0, 0, 0x0E, 0x01, 0x00, 0]);
     cfg.extend([13, 0x24, 1, 0, 1, 13, 0, 0, 0, 0, 0, 1, 4]);
+    cfg.extend(UVC_MODULE_ENDS);
     let second = cfg.len();
     cfg.extend_from_slice(&first[stream..end]);
     cfg[second + 2] = 4;

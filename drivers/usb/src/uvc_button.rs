@@ -90,6 +90,9 @@ mod tests {
             let mut config = alloc::vec![9, 2, 0, 0, 2, 1, 0, 0x80, 50];
             config.extend([9, 4, 0, 0, 0, 14, 1, 0, 0]);
             config.extend([13, 0x24, 1, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1]);
+            // An input that is no camera, and what streams it.
+            config.extend([8, 0x24, 2, 1, 0x00, 0x02, 0, 0]);
+            config.extend([9, 0x24, 3, 3, 0x01, 0x01, 0, 1, 0]);
             config.extend([9, 4, 1, 0, 0, 14, 2, 0, 0]);
             config.extend([13, 0x24, 1, 0, 13, 0, 0x81, 0, 3, 0, support, usage, 0]);
             config
