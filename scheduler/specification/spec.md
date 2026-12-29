@@ -2749,6 +2749,8 @@ contract.
   CPUs (`lib::sync::service_masked_spin`), since the work could want the
   waiter's lock. A masked interrupt flag alone does not count as a lock:
   aarch64 system calls and early boot run that way.
+  Only a kernel test's model of a device (`sleep_pumps::register_device_model`)
+  goes on there too, as the hardware would. It takes no lock of a driver.
 - The synchronous-wake and `sched_yield` direct-transfer paths restore the
   callee's saved
   architecture domain state, reported domain byte, shared-allocation

@@ -9,6 +9,7 @@
 
 use super::*;
 use crate::mount_opts::Discard;
+use crate::write::drop_tree::drop_step;
 use narf_filesystem::{DirOps, FileOps, FsInstance};
 
 type Vol = Arc<BtrfsVolume<narf_block::SyncBlock>>;
@@ -512,9 +513,10 @@ kernel_test_in!(
 
 /// A commit that fails before it publishes freed nothing, whatever it was
 /// about to free. The delete of a subvolume that fails leaves the subvolume
-/// in place, and the next commit, which takes the same generation, must not
-/// TRIM its blocks: they used to stay pinned by the failed commit, and that
-/// superblock released them to the discard queue.
+/// in place, and so does a step of the drop that gives back the space of a
+/// deleted one. The next commit, which takes the same generation, must not
+/// TRIM the subvolume's blocks: they used to stay pinned by the failed commit,
+/// and that superblock released them to the discard queue.
 fn a_failed_commit_leaves_nothing_to_trim() -> Result<(), &'static str> {
     let _trim = TrimGuard::arm();
     let device = writable_sparse(FIXTURE_FST_SPARSE);
@@ -568,44 +570,58 @@ fn a_failed_commit_leaves_nothing_to_trim() -> Result<(), &'static str> {
             None,
         ))
     };
-    drain()?;
-    RECORDED_TRIMS.lock().clear();
-    if !vol.pinned_extents().is_empty() {
-        return Err("extents stayed pinned after a sync");
-    }
-    let generation = vol.superblock().generation;
+    // Nothing of the subvolume is freed by `failing`, whose commit fails, nor
+    // by the commit after it, which writes the file `next`.
+    let frees_nothing = |failing: &dyn Fn() -> bool, next: &str| -> Result<(), &'static str> {
+        drain()?;
+        RECORDED_TRIMS.lock().clear();
+        if !vol.pinned_extents().is_empty() {
+            return Err("extents stayed pinned after a sync");
+        }
+        let generation = vol.superblock().generation;
+        vol.arm_fail_before_publish();
+        if !failing() {
+            return Err("the operation did not fail with the commit's error");
+        }
+        if vol.transaction_aborted() || vol.superblock().generation != generation {
+            return Err("the failed commit aborted or published: this test needs neither");
+        }
+        let left_pinned = !vol.pinned_extents().is_empty();
 
-    vol.arm_fail_before_publish();
-    if !matches!(delete(), Some(Err(FsError::Io(_)))) {
-        return Err("the delete did not fail with the commit's error");
-    }
-    if vol.transaction_aborted() || vol.superblock().generation != generation {
-        return Err("the failed commit aborted or published: this test needs neither");
-    }
-    let left_pinned = !vol.pinned_extents().is_empty();
-
-    // The next commit takes the failed one's generation number.
-    put(&create(&root, "other.bin")?, &pattern(9000, 37))?;
-    sync(&vol)?;
-    if vol.superblock().generation == generation {
-        return Err("nothing was committed after the failed delete");
-    }
-    drain()?;
-    let recorded = recorded_trims();
-    if in_use.iter().any(|&(lba, n)| covers(&recorded, lba, n)) {
-        return Err("a failed subvolume delete had the subvolume's blocks TRIMmed");
-    }
-    if left_pinned {
-        return Err("a commit that failed before publishing left its frees pinned");
-    }
-
-    // The same delete, not failed, does TRIM them: the check above can fail.
+        // The next commit takes the failed one's generation number.
+        put(&create(&root, next)?, &pattern(9000, 37))?;
+        sync(&vol)?;
+        if vol.superblock().generation == generation {
+            return Err("nothing was committed after the failed operation");
+        }
+        drain()?;
+        let recorded = recorded_trims();
+        if in_use.iter().any(|&(lba, n)| covers(&recorded, lba, n)) {
+            return Err("a failed commit had the subvolume's blocks TRIMmed");
+        }
+        if left_pinned {
+            return Err("a commit that failed before publishing left its frees pinned");
+        }
+        Ok(())
+    };
+    frees_nothing(
+        &|| matches!(delete(), Some(Err(FsError::Io(_)))),
+        "after-delete.bin",
+    )?;
     if !matches!(delete(), Some(Ok(()))) {
         return Err("the subvolume could not be deleted after the failed try");
     }
-    // Its blocks go with its trees, which the background drops.
+    sync(&vol)?;
+    // The commit that frees the blocks is the drop's.
+    let step = || poll_once(drop_step(&vol, id, 4096, &mut None));
+    frees_nothing(
+        &|| matches!(step(), Some(Err(FsError::Io(_)))),
+        "after-drop.bin",
+    )?;
+
+    // The same drop, not failed, does TRIM them: the check above can fail.
     if !drop_deleted_subvolumes(&vol) {
-        return Err("the pass over deleted subvolumes did not finish");
+        return Err("the deleted subvolume was not dropped");
     }
     sync(&vol)?;
     drain()?;

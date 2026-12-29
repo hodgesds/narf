@@ -19,8 +19,10 @@ use super::{exthdrs, icmp_limit, ndp, pneigh};
 use crate::iface;
 use crate::ip_forward::{self as ipf, Ip6ForwardDecision};
 use crate::ipv6_stack::{self, Icmp6ErrorKind};
+use crate::macvlan::port::xmit_lower;
 use crate::netfilter::conntrack::CtRef;
 use crate::netfilter::HookPoint;
+use crate::pkt::{ETHERTYPE_IPV6, ETH_HDR_LEN};
 use crate::pkt_ipv6::{
     append_nd_option, ICMPV6_REDIRECT, ICMPV6_ROUTER_SOLICITATION, IPV6_HDR_LEN,
     ND_OPT_REDIRECTED_HEADER, ND_OPT_TARGET_LINK_LAYER_ADDR,
@@ -41,6 +43,7 @@ pub(crate) struct Transit<'a> {
     pub(crate) mark: u32,
     /// A routing header has sent it here (`opt->srcrt`).
     pub(crate) source_routed: bool,
+    pub(crate) rx: ipf::Received,
 }
 
 /// What becomes of a [`Transit`].
@@ -95,6 +98,7 @@ pub(crate) fn forward(transit: Transit<'_>) -> Fate {
         ref ct,
         mark,
         source_routed,
+        rx,
     } = transit;
     let counters = mib::of(net_ns_id, iface_in);
     let (src, dst) = (addr_at(packet, 8), addr_at(packet, 24));
@@ -185,7 +189,13 @@ pub(crate) fn forward(transit: Transit<'_>) -> Fate {
     let locked = of_route.mtu().filter(|_| of_route.mtu_locked);
     let mtu = locked.unwrap_or_else(|| super::conf::mtu(&egress));
     let mtu = mtu.max(IPV6_MIN_MTU);
-    let hop_limit = match ipf::ip6_forward_decision(true, packet, mtu) {
+    // `ip6_pkt_too_big`: of a packet that GRO merged, each segment has to fit.
+    let segment = rx
+        .merged
+        .and_then(|merged| merged.segment_len(packet, 0, ETHERTYPE_IPV6));
+    let fits = segment.is_some_and(|len| len <= mtu as usize);
+    let hop_limit = match ipf::ip6_forward_decision(true, packet, if fits { u32::MAX } else { mtu })
+    {
         Ip6ForwardDecision::Forward { hop_limit } => hop_limit,
         Ip6ForwardDecision::PacketTooBig(mtu) => {
             counters.ip(Ip6::InTooBigErrors, 1);
@@ -230,16 +240,29 @@ pub(crate) fn forward(transit: Transit<'_>) -> Fate {
     }
     outgoing.sent(packet.len(), false, false);
     let mac = ndp::neigh_lookup_in(net_ns_id, &egress_name, &next_hop);
-    let Some(frame) = ipf::ip6_forward_frame(packet, hop_limit, mac.unwrap_or([0; 6]), egress.mac)
+    let Some(mut frame) =
+        ipf::ip6_forward_frame(packet, hop_limit, mac.unwrap_or([0; 6]), egress.mac)
     else {
         return Fate::Dropped;
     };
+    let meta = rx
+        .merged
+        .and_then(|merged| merged.tx(&mut frame, ETH_HDR_LEN, ETHERTYPE_IPV6))
+        .unwrap_or_else(|| rx.meta());
     if mac.is_none() {
         ipf::IP6_FORWARD_NEIGH_MISS_COUNT.fetch_add(1, Ordering::Relaxed);
-        ipf::ip6_forward_queue(net_ns_id, iface_in, egress_name, next_hop, frame, mark);
+        ipf::ip6_forward_queue(
+            net_ns_id,
+            iface_in,
+            egress_name,
+            next_hop,
+            frame,
+            mark,
+            meta,
+        );
         return Fate::Handled;
     }
-    if iface::send_on(&egress_name, &frame).is_ok() {
+    if xmit_lower(&egress, &frame, meta, iface::TxSkbInfo::default()).is_ok() {
         ipf::IP6_FORWARDED_COUNT.fetch_add(1, Ordering::Relaxed);
     }
     Fate::Handled

@@ -214,6 +214,30 @@ impl FuseConnection {
         reply.into_result()
     }
 
+    /// [`Self::request`] for or with the attributes of `nodeid`. None of its errors
+    /// becomes `Unsupported`, which would say that the filesystem has no such
+    /// attributes; one that has no `FsError` is `EIO`.
+    pub(super) async fn request_attributes(
+        self: &Arc<Self>,
+        opcode: FuseOpcode,
+        nodeid: u64,
+        body: &[u8],
+    ) -> Result<Vec<u8>, FsError> {
+        let reply = self.exchange(opcode, nodeid, body).await?;
+        match reply.error {
+            0 => Ok(reply.body),
+            -38 => Err(FsError::NotImplemented),
+            -95 => Err(FsError::OperationNotSupported),
+            -11 => Err(FsError::TryAgain),
+            -17 => Err(FsError::AlreadyExists),
+            -24 => Err(FsError::TooManyOpenFiles),
+            error => Err(match errno_to_fs_error(error) {
+                FsError::Unsupported => FsError::Io(narf_block::BlockError::IOError),
+                error => error,
+            }),
+        }
+    }
+
     /// The FUSE_INIT is on its way: from here on requests wait for its end.
     pub(super) fn init_started(&self) {
         if !self.initialized.load(Ordering::Acquire) {

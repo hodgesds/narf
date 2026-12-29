@@ -2453,6 +2453,83 @@ kernel_test_in!(
     smoke_ipv4_forward_enabled_routes_and_decrements_ttl
 );
 
+/// `ip_finish_output_gso`: a packet that GRO made of three segments leaves as
+/// three, none longer than those that came, or whole by a device that cuts it.
+fn smoke_ipv4_forward_cuts_what_gro_merged() -> TestResult {
+    full_reset(RT_IFACE, RT_LOCAL_IP, RT_GW);
+    make_router();
+    narf_lib::sysctl::ipv4::__reset_for_test();
+    narf_lib::sysctl::ipv4::set_all_forwarding(true);
+
+    let payload: Vec<u8> = (0..2500u32).map(|n| (n / 7) as u8).collect();
+    let mut merged = build_tcp_frame(TcpFrameSpec {
+        src_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x63],
+        dst_mac: [0x02, 0x00, 0x00, 0x00, 0x00, 0x05],
+        src_ip: FWD_SRC_IP,
+        dst_ip: RT_FOREIGN_IP,
+        src_port: 40001,
+        dst_port: 17801,
+        seq: 1000,
+        ack: 1,
+        flags: 0x18,
+        window: 1024,
+        payload: &payload,
+    });
+    let meta = crate::RxMeta {
+        csum_l4: true,
+        gro_segs: 3,
+        ..crate::RxMeta::default()
+    };
+    let mut again = merged.clone();
+    drain_captured();
+    crate::tcp_stack::rx_handler_meta(None, RT_IFACE, &mut merged, &meta, None, false);
+    let out = captured_forwarded();
+    let cuts = crate::OffloadCapabilities {
+        tx_checksum: true,
+        max_tso_bytes: 65_549,
+        ..Default::default()
+    };
+    crate::iface::set_offloads(RT_IFACE, cuts);
+    crate::tcp_stack::rx_handler_meta(None, RT_IFACE, &mut again, &meta, None, false);
+    let whole = captured_forwarded();
+    crate::iface::set_offloads(RT_IFACE, Default::default());
+
+    narf_lib::sysctl::ipv4::__reset_for_test();
+
+    if out.len() != 3 {
+        return TestResult::Fail("the merged packet did not leave as three");
+    }
+    let mut sent = Vec::new();
+    for packet in &out {
+        let (ip, tcp) = packet.split_at(IPV4_HDR_LEN);
+        let seq = 1000 + sent.len() as u32;
+        if ip_checksum(ip) != 0
+            || ipv4_pseudo_checksum(FWD_SRC_IP, RT_FOREIGN_IP, tcp) != 0
+            || tcp[4..8] != seq.to_be_bytes()
+        {
+            return TestResult::Fail("a segment's checksums or sequence number");
+        }
+        sent.extend_from_slice(&tcp[TCP_HDR_MIN..]);
+    }
+    if sent != payload {
+        return TestResult::Fail("the segments are not the payload");
+    }
+    let [whole] = whole.as_slice() else {
+        return TestResult::Fail("a device that cuts packets did not get one");
+    };
+    let (ip, tcp) = whole.split_at(IPV4_HDR_LEN);
+    let len = tcp.len() as u16;
+    let seed = crate::pkt_tcp::ipv4_tcp_pseudo_seed(FWD_SRC_IP, RT_FOREIGN_IP, len);
+    if ip_checksum(ip) != 0
+        || tcp[16..18] != seed.to_be_bytes()
+        || tcp[TCP_HDR_MIN..] != payload[..]
+    {
+        return TestResult::Fail("the long packet is not as its device expects it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/e2e", smoke_ipv4_forward_cuts_what_gro_merged);
+
 // A packet out of hops is answered with Time Exceeded rather than routed on.
 // This is both what makes traceroute work through the box and the bound that
 // terminates a routing loop.

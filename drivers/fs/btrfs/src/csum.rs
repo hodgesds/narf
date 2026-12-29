@@ -224,10 +224,13 @@ pub(crate) async fn read_checked_for_cache<B: BlockDevice + 'static>(
     Ok((checked, fully_verified))
 }
 
-/// Verify that every physical `sectorsize` block of a file's regular extents
-/// matches its stored data checksum. For compressed extents btrfs checksums the
-/// sector-padded compressed payload, not the inflated bytes. `Ok(true)` if all
-/// present csums match; `Ok(false)` on any mismatch or missing csum.
+/// Verify that every physical `sectorsize` block a file's regular extent items
+/// refer to matches its stored data checksum. An uncompressed item refers to the
+/// part of its disk extent that the file has: the rest has no checksums once a
+/// log replay brought the extent (`replay_one_extent`). A compressed item needs
+/// all of it, and btrfs checksums the sector-padded compressed payload, not the
+/// inflated bytes. `Ok(true)` if all these csums match; `Ok(false)` on any
+/// mismatch or missing csum.
 pub async fn verify_file_data_csums<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     tree_root: u64,
@@ -245,10 +248,21 @@ pub async fn verify_file_data_csums<B: BlockDevice + 'static>(
         if disk_bytenr == 0 {
             continue; // hole
         }
+        let extent_offset = format::le64(body, 37)?;
         // The file offset `disk_bytenr` itself would sit at.
-        let file_base = key.offset.saturating_sub(format::le64(body, 37)?);
-        let mut off = 0u64;
-        while off < disk_num_bytes {
+        let file_base = key.offset.saturating_sub(extent_offset);
+        let (mut off, end) = if body[16] == format::COMPRESS_NONE {
+            let end = extent_offset
+                .checked_add(format::le64(body, 45)?)
+                .ok_or(FsError::InvalidData)?;
+            (extent_offset, end)
+        } else {
+            (0, disk_num_bytes)
+        };
+        if end > disk_num_bytes {
+            return Err(FsError::InvalidData);
+        }
+        while off < end {
             let logical = disk_bytenr + off;
             match find_csum(vol, csum_root, logical, sectorsize).await? {
                 Some(stored)

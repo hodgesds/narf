@@ -39,6 +39,7 @@ narf_driver_macros::narf_driver! {
         author: "narf",
         description: "AMD GPU PCI registration",
         target_domain: "graphics",
+        required_caps: "BusDevice:Write",
     },
     register: register_driver => i32,
 }
@@ -66,7 +67,7 @@ unsafe extern "C" {
         prog_if: u8,
         probe: usize,
     ) -> i32;
-    fn narf_pci_config_read32(dev: u64, offset: u16, out: *mut u32) -> i32;
+    fn narf_pci_identity(dev: u64, out: *mut u8, len: usize) -> i32;
     fn narf_pci_enable(dev: u64, cmd_bits: u16) -> i32;
     fn narf_bar_map(dev: u64, bar_idx: u8) -> u64;
     fn narf_gpu_register(
@@ -124,17 +125,20 @@ extern "C" fn gpu_callback(token: u64, generation: u64, op: u32, _arg: u64) -> i
 #[cfg(feature = "module")]
 extern "C" fn probe(device: u64, _reserved: u64) -> i32 {
     use core::sync::atomic::Ordering;
-    // Vendor/device from config space: class-match rows reach
+    // Vendor/device from the identity record (`narf_pci_config_read32`
+    // does not read the standard header): class-match rows reach
     // every display function, so a non-AMD or unlisted board must
     // decline here (unlisted AMD boards need IP discovery, which
     // is not in the .ko yet — refuse rather than guess).
-    let mut id = 0u32;
-    // SAFETY: `device` is the probe token; `id` is live storage.
-    let rc = unsafe { narf_pci_config_read32(device, 0, &mut id) };
+    let mut id = [0u8; 16];
+    // SAFETY: `device` is the probe token; `id` is live storage of the
+    // length given.
+    let rc = unsafe { narf_pci_identity(device, id.as_mut_ptr(), id.len()) };
     if rc != 0 {
         return rc;
     }
-    let (vendor, did) = (id as u16, (id >> 16) as u16);
+    let vendor = u16::from_le_bytes([id[0], id[1]]);
+    let did = u16::from_le_bytes([id[2], id[3]]);
     if vendor != pci::AMD_VENDOR || !pci::pci_matches().any(|known| known == did) {
         return -19; // ENODEV
     }

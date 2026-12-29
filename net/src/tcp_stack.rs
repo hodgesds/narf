@@ -29,7 +29,7 @@
 use crate::tcb_map::TcbMap;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::arp_cache;
 use crate::arp_rules;
@@ -510,16 +510,7 @@ fn rx_handler_with(
     meta: &crate::RxMeta,
     queue: Option<u16>,
 ) {
-    with_shared_alloc(|| receive_frame(ingress, iface_name, frame, native, meta, queue));
-}
-fn receive_frame(
-    ingress: Option<&iface::NetIfaceSnapshot>,
-    iface_name: &str,
-    frame: &mut [u8],
-    native: bool,
-    meta: &crate::RxMeta,
-    queue: Option<u16>,
-) {
+    let _stack = crate::crossing::into_stack();
     if frame.len() < ETH_HDR_LEN {
         return;
     }
@@ -655,11 +646,10 @@ fn receive_frame(
 /// `skb_defer_rx_timestamp` stopped it.
 pub(crate) fn phy_rx_reinject(name: &str, frame: &mut [u8], meta: &crate::RxMeta) {
     // Shared, as in [`rx_handler_with`].
-    with_shared_alloc(|| {
-        let dev = iface::lookup(name);
-        let net_ns_id = dev.as_ref().map_or(0, |d| d.net_ns_id);
-        crate::rx_core::netif_receive_skb(dev.as_ref(), Some(name), net_ns_id, frame, meta, None);
-    });
+    let _stack = crate::crossing::into_stack();
+    let dev = iface::lookup(name);
+    let net_ns_id = dev.as_ref().map_or(0, |d| d.net_ns_id);
+    crate::rx_core::netif_receive_skb(dev.as_ref(), Some(name), net_ns_id, frame, meta, None);
 }
 
 /// The protocol handlers' half of `__netif_receive_skb_core`
@@ -723,6 +713,9 @@ struct RxCsum {
     /// (`skb_record_rx_queue`), which a forwarded packet's transmit queue
     /// follows (`skb_tx_hash`).
     rx_queue: Option<u16>,
+    /// What GRO made the packet of. If it is forwarded, it leaves as those
+    /// segments again (`ip_finish_output_gso`).
+    merged: Option<crate::gso::Merged>,
 }
 
 impl RxCsum {
@@ -732,6 +725,7 @@ impl RxCsum {
         Self {
             l4: meta.csum_unnecessary(),
             rx_queue: None,
+            merged: crate::gso::Merged::of(meta),
         }
     }
 }
@@ -803,10 +797,32 @@ fn dispatch_l3_proto(
                 // RFC 4443 §2.4(e.3) companion at L2: never forward
                 // or answer a frame that arrived by link-layer
                 // multicast/broadcast.
-                let _ = crate::ip_forward::try_forward6_csum(net_ns_id, iface, body, csum.l4);
+                forward_merged(body, ETHERTYPE_IPV6, csum.merged, |packet, merged| {
+                    let rx = crate::ip_forward::Received {
+                        csum_valid: csum.l4,
+                        merged,
+                    };
+                    let _ = crate::ip_forward::try_forward6_from(net_ns_id, iface, packet, rx);
+                });
             }
         }
         _ => {}
+    }
+}
+
+/// Hand the IP packet `packet` to `forward` with what GRO made it of. IPsec
+/// takes the segments one by one.
+fn forward_merged(
+    packet: &[u8],
+    protocol: u16,
+    merged: Option<crate::gso::Merged>,
+    mut forward: impl FnMut(&[u8], Option<crate::gso::Merged>),
+) {
+    let cut = merged
+        .filter(|_| crate::xfrm::active())
+        .and_then(|merged| merged.cut(packet, 0, protocol, &mut |segment| forward(&segment, None)));
+    if cut.is_none() {
+        forward(packet, merged);
     }
 }
 
@@ -831,6 +847,7 @@ fn ipv6_deliver_locally(net_ns_id: u64, iface: &str, body: &[u8]) -> bool {
 /// the RX pump parks, so coalesced data is never stranded waiting for the next
 /// segment that may not arrive.
 pub fn gro_flush() {
+    let _stack = crate::crossing::into_stack();
     crate::gro::gro_flush();
 }
 
@@ -1148,16 +1165,22 @@ fn ip_rcv_finish(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHead
                     }
                     return;
                 }
-                let passing = crate::ip_forward::Passing {
-                    mark: ctx.mark,
-                    rx_queue: csum.rx_queue,
-                    frag_max_size: ctx.frag_max_size,
-                    ct: ctx.ct.clone(),
-                    source_route,
-                    options,
-                    to_all,
-                };
-                crate::ip_forward::try_forward_from(to_ns, to_dev, decided, passing);
+                forward_merged(decided, ETHERTYPE_IPV4, csum.merged, |packet, merged| {
+                    let passing = crate::ip_forward::Passing {
+                        mark: ctx.mark,
+                        rx_queue: csum.rx_queue,
+                        frag_max_size: ctx.frag_max_size,
+                        rx: crate::ip_forward::Received {
+                            csum_valid: ctx.csum_unnecessary,
+                            merged,
+                        },
+                        ct: ctx.ct.clone(),
+                        source_route,
+                        options,
+                        to_all,
+                    };
+                    crate::ip_forward::try_forward_from(to_ns, to_dev, packet, passing);
+                });
                 return;
             }
         }
@@ -1288,6 +1311,7 @@ pub(crate) fn xfrm_rcv_ipv4(
     let csum = RxCsum {
         l4: csum_unnecessary,
         rx_queue: None,
+        merged: None,
     };
     let path = crate::xfrm::input::current();
     let is_same = path

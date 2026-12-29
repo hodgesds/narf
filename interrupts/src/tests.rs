@@ -845,9 +845,14 @@ fn smoke_hpet_line_is_quiet_under_a_running_pit() -> TestResult {
     const STORM: u64 = 2_000;
 
     fn quiet(vector: u8, limit: u64, what: &str) -> Result<(), TestResult> {
-        let before = crate::fire_count(vector);
+        // An interrupt that the CPU latched while the runner had interrupts off
+        // is from before the window.
         // SAFETY: the vector's handler is installed.
         unsafe { narf_arch::enable_interrupts() };
+        for _ in 0..64 {
+            core::hint::spin_loop();
+        }
+        let before = crate::fire_count(vector);
         let start = narf_time::Instant::now();
         while narf_time::Instant::now().cycles_since(start) < narf_time::ns_to_cycles(WINDOW_NS) {
             core::hint::spin_loop();

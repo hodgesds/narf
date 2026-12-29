@@ -18,6 +18,7 @@ narf_driver_macros::narf_driver! {
         author: "narf",
         description: "Intel GPU PCI registration",
         target_domain: "graphics",
+        required_caps: "BusDevice:Write",
     },
     register: register_driver => i32,
 }

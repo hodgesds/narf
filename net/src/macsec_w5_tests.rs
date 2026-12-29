@@ -116,6 +116,7 @@ impl Lower {
                 rx_checksum: true,
                 max_tso_bytes: 32_768,
                 vlan_insert: true,
+                ..crate::OffloadCapabilities::NONE
             },
         );
         crate::iface::set_hw_features(&name, hw, features);

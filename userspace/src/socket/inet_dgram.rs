@@ -446,6 +446,7 @@ fn enqueue(
     let rcvbuf = sock.options.lock().rcvbuf as usize;
     let charge = payload.len() + DGRAM_TRUESIZE_OVERHEAD;
     rx.dropcount = sock.dropcount();
+    narf_memory::debug_assert_shared(payload.as_slice());
     let mut st = sock.state.lock();
     match &mut *st {
         SocketState::InetDgram { inbox, rmem, .. } => {

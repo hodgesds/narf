@@ -6179,6 +6179,8 @@ pub fn __wait_off_this_cpu_for_test(
             let _ = poll_one_round();
             let _ = narf_time::hrtimer::hrtimer_run_softirq();
         }
+        // This CPU may run masked, and a peer may wait for its answer.
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     };
     KTHREADS_ON_BOOT_CPU.store(on_boot_cpu, Ordering::Release);
@@ -14353,6 +14355,8 @@ pub mod sleep_pumps {
     /// into the wake→dispatch hop (the redis PING p99 tail). Excluded from
     /// `run_io`, included in `run`.
     static NESTED_SLOTS: [AtomicUsize; MAX_PUMPS] = [Z; MAX_PUMPS];
+    /// The device models of kernel tests ([`register_device_model`]).
+    static MODEL_SLOTS: [AtomicUsize; MAX_PUMPS] = [Z; MAX_PUMPS];
 
     fn register_in(slots: &[AtomicUsize], p: Pump) {
         let p_addr = p as usize;
@@ -14377,6 +14381,24 @@ pub mod sleep_pumps {
     /// executor loop already does (e.g. the executor-step pump).
     pub fn register_nested_only(p: Pump) {
         register_in(&NESTED_SLOTS, p);
+    }
+
+    /// Register a kernel test's model of a device: what the hardware does by
+    /// itself while a driver waits for it. It runs in every nested wait, also
+    /// where the other pumps do not because the waiter holds a spin lock, as a
+    /// driver may that waits for a register. So it takes no lock of a driver.
+    #[doc(hidden)]
+    pub fn register_device_model(p: Pump) {
+        register_in(&MODEL_SLOTS, p);
+    }
+
+    /// Let the device models go on, with the kernel's rights. Only a kernel test
+    /// has any.
+    pub(crate) fn step_device_models() {
+        if MODEL_SLOTS[0].load(Ordering::Acquire) != 0 {
+            let _scope = crate::domain_scope::KernelWorkScope::enter();
+            run_slots(&MODEL_SLOTS);
+        }
     }
 
     fn run_slots(slots: &[AtomicUsize]) {
@@ -14404,6 +14426,7 @@ pub mod sleep_pumps {
     /// ([`run_kernel_work`](crate::domain_scope::run_kernel_work)).
     pub fn run() {
         narf_lib::sync::service_masked_spin();
+        step_device_models();
         crate::domain_scope::run_kernel_work(run_here);
     }
 
@@ -14591,6 +14614,7 @@ fn bridge_pump() {
         // The pumps and timers may want what a stopped CPU holds.
         return;
     }
+    sleep_pumps::step_device_models();
     domain_scope::run_kernel_work(|| {
         sleep_pumps::run_here();
         let _ = narf_time::hrtimer::hrtimer_run_softirq();
