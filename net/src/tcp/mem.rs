@@ -10,7 +10,7 @@
 //!
 //! A connection holds pages ([`crate::sk_mem`]) for the storage of its two
 //! buffers, not for the bytes in them: a buffer that has room takes more without
-//! asking, and [`super::socket_buf::ring_trim`] frees what an emptied one has.
+//! asking, and [`narf_lib::byte_queue::ByteQueue::trim`] frees what an emptied one has.
 //! Whoever lets a buffer grow asks here first, whoever took something out calls
 //! [`settle`].
 //!
@@ -20,8 +20,9 @@
 //! - A segment that `sk_rcvbuf` has no room for, with what the pieces past a gap
 //!   take, has those joined that touch. If that is not enough, or there is no
 //!   memory, it costs the out-of-order data after it. If that is not enough
-//!   either it is dropped, unless the reader has nothing at all to read, and the
-//!   ACK closes the window: the peer probes, and does not take it for a loss.
+//!   either it is dropped, unless the reader has nothing at all to read. The ACK
+//!   closes the window in both cases: the peer probes, and does not take it for a
+//!   loss.
 
 use core::sync::atomic::{AtomicI64, Ordering};
 
@@ -33,7 +34,8 @@ use narf_scheduler::narf_time;
 use super::congestion::seq_leq;
 use super::core::Tcb;
 use super::mib::{self, Mib};
-use super::socket_buf::OFO_RUN_OVERHEAD;
+use super::socket_buf::ofo_overhead;
+use super::window;
 use crate::sk_mem::{count, MemMib, Want, TCP_MEM};
 
 /// `HZ / 5`, the longest wait of `sk_stream_wait_memory` for memory alone.
@@ -80,28 +82,30 @@ pub(super) fn queue_to_send(t: &mut Tcb, data: &[u8]) -> usize {
             break;
         }
         // Less, and without room for more.
-        let need = t.send_buf.len() + n;
+        let need = t.send_buf.least_capacity(n);
         if capacity > need {
             capacity = need;
         } else if n > PAGE_SIZE as usize {
             n /= 2;
-            capacity = (t.send_buf.len() + n).max(t.send_buf.capacity());
+            capacity = t.send_buf.least_capacity(n);
         } else {
             // `tcp_wmem_schedule`: a connection with less than `tcp_wmem[0]`
             // queued gets that much, or it might never go on.
             let len = t.send_buf.len();
             let least = t.ctl.wmem[0].unsigned() as usize;
-            n = n.min((t.send_buf.capacity() - len).max(least.saturating_sub(len)));
-            t.send_buf.reserve(len + n);
+            n = n.min(t.send_buf.room().max(least.saturating_sub(len)));
+            t.send_buf.reserve(t.send_buf.least_capacity(n));
             break;
         }
     }
+    // Pages that the account allows and the machine does not have at once are
+    // waited for like those that it does not allow.
+    let n = t.send_buf.push(&data[..n]);
     if n != 0 {
         t.mem_wait_deadline_cycles = 0;
     } else if !data.is_empty() && t.send_buf.len() < t.send_buf.limit {
         wait_for_memory(t);
     }
-    t.send_buf.push(&data[..n]);
     settle(t);
     n
 }
@@ -149,31 +153,20 @@ pub(super) fn may_queue_segment(t: &mut Tcb, seq: u32, len: usize) -> bool {
         return true;
     }
     let in_order = seq_leq(seq, t.rcv_nxt);
-    let window = t.recv_buf.window();
-    if !in_order && seq.wrapping_sub(t.rcv_nxt) >= window {
-        // Out of the window, so it is not queued either.
-        return true;
-    }
-    let len = len.min(window as usize);
     let mut capacity = t.recv_buf.capacity_for(len);
     if t.mem.under_pressure() {
-        capacity = capacity.min(t.recv_buf.in_order_capacity().max(need_in_order(t, len)));
+        capacity = capacity.min(t.recv_buf.least_capacity(len));
     }
     let growth = if in_order {
         capacity - t.recv_buf.in_order_capacity()
     } else {
-        len + OFO_RUN_OVERHEAD
+        len + ofo_overhead(len)
     };
     let ok = hold_for_segment(t, seq, len, growth, in_order);
     if ok && in_order {
         t.recv_buf.reserve(capacity);
     }
     ok
-}
-
-/// The storage that `len` more bytes in order need at least.
-fn need_in_order(t: &Tcb, len: usize) -> usize {
-    t.recv_buf.in_order_len() + len
 }
 
 /// [`count`] for the connection `t`. One that was removed counts nothing: its
@@ -200,6 +193,7 @@ fn hold_for_segment(t: &mut Tcb, seq: u32, len: usize, growth: usize, in_order: 
     count_for(t, |c| c.tcp_prune_called += 1);
     // `tcp_prune_queue`.
     if !t.recv_buf.can_ingest(len, in_order) {
+        window::overrun(t);
         let joined = t.recv_buf.collapse_out_of_order();
         if joined != 0 {
             mib::count(t, Mib::RcvCollapsed, joined);
@@ -225,36 +219,22 @@ fn hold_for_segment(t: &mut Tcb, seq: u32, len: usize, growth: usize, in_order: 
         }
     }
     count_for(t, |c| c.tcp_rcv_pruned += 1);
-    if in_order && !t.recv_buf.has_data() {
-        // `sk_forced_mem_schedule`: or the connection would never go on.
-        let total = held(t) + growth;
-        t.mem.hold_anyway(total);
-        return true;
+    if !in_order {
+        count_for(t, |c| c.tcp_ofo_drop += 1);
+        return false;
     }
-    // `ICSK_ACK_NOMEM`.
-    t.ack_no_memory = in_order;
-    count_for(t, |c| {
-        if in_order {
-            c.tcp_rcvq_drop += 1;
-        } else {
-            c.tcp_ofo_drop += 1;
-        }
-    });
-    false
-}
-
-/// `__tcp_select_window`: the window to offer. Short of memory it does not grow
-/// past four segments while the buffer is half full, but what has been offered
-/// stays so.
-pub(super) fn offered_window(t: &Tcb) -> u32 {
-    let free = t.recv_buf.window();
-    if free as usize >= t.recv_buf.limit / 2 || !t.mem.under_pressure() {
-        return free;
+    // `ICSK_ACK_NOMEM` and `ICSK_ACK_NOW`.
+    t.ack_no_memory = true;
+    t.ack_now = true;
+    super::delack::schedule(t);
+    if t.recv_buf.has_data() {
+        count_for(t, |c| c.tcp_rcvq_drop += 1);
+        return false;
     }
-    let offered = t.rcv_adv.wrapping_sub(t.rcv_nxt);
-    let offered = if (offered as i32) < 0 { 0 } else { offered };
-    let few = 4 * u32::from(t.opts.our_mss);
-    free.min(few.max(offered))
+    // `sk_forced_mem_schedule`: or the connection would never go on.
+    let total = held(t) + growth;
+    t.mem.hold_anyway(total);
+    true
 }
 
 /// `tcp_should_expand_sndbuf`, as far as memory goes.

@@ -78,22 +78,39 @@ pub fn release_network_namespace(net_ns_id: u64) {
     if net_ns_id == 0 {
         return;
     }
+    release_before_devices(net_ns_id);
+    // `default_device_ops` exits before the protocols: once its devices are
+    // gone, no frame can make state for this namespace again.
+    netlink_route::link_ops::remove_namespace(net_ns_id);
+    release_protocols(net_ns_id);
+}
+
+/// What ends before the devices. Out of line, so that its locals are not on the stack under
+/// the end of a device, which goes deep.
+#[inline(never)]
+fn release_before_devices(net_ns_id: u64) {
     netlink_route::nsid::remove_namespace(net_ns_id);
     // `wg_netns_pre_exit`: devices whose socket lived here.
     wireguard::device::netns_pre_exit(net_ns_id);
-    // `default_device_ops` exits before the protocols: once its devices are
-    // gone, no frame can make state for this namespace again.
     tun_pi::remove_namespace(net_ns_id);
-    netlink_route::link_ops::remove_namespace(net_ns_id);
+}
+
+/// What the protocols have of the namespace. Out of line as [`release_before_devices`] is.
+#[inline(never)]
+fn release_protocols(net_ns_id: u64) {
     tcp::core::remove_namespace(net_ns_id);
     udp_sock::remove_namespace(net_ns_id);
     local_ports::remove_namespace(net_ns_id);
     arp_cache::remove_namespace_pending(net_ns_id);
     raw_sock::remove_namespace(net_ns_id);
     icmp_sock::remove_namespace(net_ns_id);
+    icmp_limit::remove_namespace(net_ns_id);
+    ip_unknown::remove_namespace(net_ns_id);
     ip_fragment::remove_namespace(net_ns_id);
     sk_mem::remove_namespace(net_ns_id);
     ip_output::remove_namespace(net_ns_id);
+    ip_sysctl::remove_namespace(net_ns_id);
+    ip_pmtu::remove_namespace(net_ns_id);
     dhcp::remove_namespace(net_ns_id);
     alt_proto::remove_namespace(net_ns_id);
     route::remove_namespace(net_ns_id);
@@ -108,6 +125,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     ipv6::conf::remove_namespace(net_ns_id);
     narf_lib::sysctl::ipv6::remove_namespace(net_ns_id);
     netlink_route::addrlabel_remove_namespace(net_ns_id);
+    tcp::metrics::flush(net_ns_id);
     narf_lib::sysctl::tcp::remove_namespace(net_ns_id);
     // Last, so that nothing above gives it an id again.
     netlink_route::nsid::removed_namespace(net_ns_id);
@@ -139,13 +157,21 @@ pub mod gro;
 pub mod gso;
 pub mod http;
 pub mod http2;
+#[cfg(any(test, feature = "kernel-test"))]
+mod icmp_answers_tests;
+pub mod icmp_err;
+pub mod icmp_limit;
 pub mod icmp_sock;
 pub mod iface;
 pub mod ifaddr;
 pub mod ip_forward;
 pub mod ip_fragment;
 pub mod ip_local;
+pub mod ip_options;
 pub mod ip_output;
+pub mod ip_pmtu;
+pub mod ip_sysctl;
+pub mod ip_unknown;
 pub mod ipv4;
 pub mod ipv6;
 #[cfg(any(test, feature = "kernel-test"))]
@@ -197,6 +223,7 @@ pub mod nic_protocol;
 pub mod nic_wire;
 mod obj_memory;
 mod per_net;
+pub mod ping_table;
 pub mod pkt;
 pub mod pkt_coap;
 pub mod pkt_dhcp;
@@ -217,6 +244,7 @@ pub mod quic;
 pub mod raw_sock;
 pub mod readiness;
 pub mod resolv_conf;
+pub mod reuseport;
 pub mod route;
 #[cfg(any(test, feature = "kernel-test"))]
 mod route_tests;
@@ -224,6 +252,7 @@ pub mod rps;
 pub mod rss;
 pub mod rtnl;
 pub mod rx_core;
+pub mod rx_headers;
 pub mod rx_mode;
 pub mod sock_tstamp;
 // The scaling harness reads the slab counters, so it follows the feature
@@ -918,7 +947,7 @@ impl<I: Interface + 'static> RegisterControl<'_, I> {
         {
             return Ok(Err(ControlRegisterError::NotControl));
         }
-        let mut entries = self.registry.inner.lock();
+        let mut entries = narf_lib::sync::lock_with_spare(|| self.registry.inner.lock(), 1);
         if let Some(parent) = self.parent {
             let valid = entries
                 .iter()
@@ -1007,7 +1036,7 @@ impl Registry {
         authority.check_live()?;
         let name = String::from(iface.name());
         let control_namespace = iface.control_namespace();
-        let mut q = self.inner.lock();
+        let mut q = narf_lib::sync::lock_with_spare(|| self.inner.lock(), 1);
         if q.iter().any(|e| e.name == name) {
             return Err(RegisterError::DuplicateName);
         }
@@ -1109,7 +1138,8 @@ impl Registry {
 
     /// Snapshot every driver-backed interface without exposing its frame rings.
     pub fn snapshots(&self) -> Vec<InterfaceSnapshot> {
-        self.inner
+        let found: narf_lib::tcb_map::TcbChunks<InterfaceSnapshot> = self
+            .inner
             .lock()
             .iter()
             .filter(|entry| entry.iface.control_namespace().is_none())
@@ -1120,7 +1150,8 @@ impl Registry {
                 link_up: entry.iface.link_up(),
                 is_loopback: entry.iface.is_loopback(),
             })
-            .collect()
+            .collect();
+        found.into_iter().collect()
     }
 }
 

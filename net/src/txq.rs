@@ -91,9 +91,9 @@
 //! frames up to what BQL allows (`qdisc_avail_bulklimit`).
 
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use narf_lib::tcb_arena::{TcbBox, TcbDeque, TcbString, TcbVec};
+use narf_lib::tcb_arena::{TcbBox, TcbDeque, TcbString};
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
@@ -207,6 +207,18 @@ pub struct TxSkbInfo {
     /// earliest time the `fq` qdisc may hand this frame to the driver.
     /// 0 = no pacing delay. Other qdiscs ignore it, as in Linux.
     pub edt_ns: u64,
+    /// `skb->hash` that its connection gave it (`skb_set_hash_from_sk`), 0 for
+    /// none: then the frame's addresses and ports count.
+    pub hash: u32,
+    /// `sk_tx_queue_get`: the queue that its connection is on, if there is one.
+    pub queue: Option<u16>,
+}
+
+impl TxSkbInfo {
+    /// Whether the frame goes to a queue that the driver cannot tell from it.
+    pub(crate) fn picks_queue(&self) -> bool {
+        self.hash != 0 || self.queue.is_some()
+    }
 }
 
 /// `TC_PRIO_MAX`.
@@ -368,8 +380,8 @@ struct QdiscDev {
 #[derive(Debug, Default)]
 struct QdiscState {
     /// `q->gso_skb`: frames the driver refused, sent first.
-    requeued: TcbDeque<QdiscSkb>,
-    bands: [TcbDeque<QdiscSkb>; PFIFO_FAST_BANDS],
+    requeued: TcbQueue<QdiscSkb>,
+    bands: [TcbQueue<QdiscSkb>; PFIFO_FAST_BANDS],
     /// The `fq_codel` instance, allocated only while that qdisc is
     /// grafted (`fq_codel_init`'s flow table).
     fq: Option<TcbBox<crate::fq_codel::FqCodelQueue<QdiscSkb>>>,
@@ -381,10 +393,10 @@ struct QdiscState {
 
 impl QdiscState {
     fn band_dequeue(&mut self) -> Option<QdiscSkb> {
-        self.bands.iter_mut().find_map(TcbDeque::pop_front)
+        self.bands.iter_mut().find_map(TcbQueue::pop_front)
     }
-    fn take_all(&mut self) -> Vec<QdiscSkb> {
-        let mut out: Vec<QdiscSkb> = Vec::new();
+    fn take_all(&mut self) -> TcbChunks<QdiscSkb> {
+        let mut out = TcbChunks::new();
         while let Some(skb) = self.requeued.pop_front() {
             out.push(skb);
         }
@@ -406,9 +418,9 @@ impl QdiscState {
 #[derive(Debug, Default)]
 struct WakeLists {
     /// Connections refused by a stopped queue.
-    waiters: TcbVec<u32>,
+    waiters: TcbChunks<u32>,
     /// Throttled connections whose bytes have completed.
-    tsq: TcbVec<u32>,
+    tsq: TcbChunks<u32>,
 }
 
 /// Per-queue transmit state shared by a driver and the stack: Linux
@@ -757,7 +769,7 @@ impl TxQueue {
             // Waiters stay put if the queue stopped again; the next wake
             // sets `wake_pending` and takes them.
             let waiters = if self.xmit_stopped() {
-                narf_lib::tcb_arena::TcbVec::new()
+                TcbChunks::new()
             } else {
                 core::mem::take(&mut lists.waiters)
             };
@@ -1141,16 +1153,11 @@ impl TxQueue {
         // and counted), then install the fresh flow table; anything
         // enqueued into the old instance in between is dropped too.
         self.qdisc_graft(dev, QdiscKind::FqCodel, handle, params.limit);
-        let stale = {
-            let mut state = self.qdisc.lock();
-            let stale = state
-                .fq
-                .as_mut()
-                .map(|fq| fq.take_all())
-                .unwrap_or_default();
-            state.fq = Some(TcbBox::new(crate::fq_codel::FqCodelQueue::new(params)));
-            stale
-        };
+        // `tc` says how many flows the table has room for: it is made, and the
+        // old one freed, with the qdisc unlocked.
+        let table = TcbBox::new(crate::fq_codel::FqCodelQueue::new(params));
+        let old = self.qdisc.lock().fq.replace(table);
+        let stale = old.map(|mut fq| fq.take_all()).unwrap_or_default();
         if !stale.is_empty() {
             let bytes: u64 = stale.iter().map(|d| u64::from(d.pkt_len)).sum();
             self.qlen.fetch_sub(stale.len() as u32, Ordering::SeqCst);
@@ -1175,16 +1182,11 @@ impl TxQueue {
         params: crate::fq::FqParams,
     ) {
         self.qdisc_graft(dev, QdiscKind::Fq, handle, params.limit);
-        let stale = {
-            let mut state = self.qdisc.lock();
-            let stale = state
-                .fq_pacing
-                .as_mut()
-                .map(|fq| fq.take_all())
-                .unwrap_or_default();
-            state.fq_pacing = Some(TcbBox::new(crate::fq::FqQueue::new(params)));
-            stale
-        };
+        // `tc` says how many flows the table has room for: it is made, and the
+        // old one freed, with the qdisc unlocked.
+        let table = TcbBox::new(crate::fq::FqQueue::new(params));
+        let old = self.qdisc.lock().fq_pacing.replace(table);
+        let stale = old.map(|mut fq| fq.take_all()).unwrap_or_default();
         if !stale.is_empty() {
             let bytes: u64 = stale.iter().map(|d| u64::from(d.pkt_len)).sum();
             self.qlen.fetch_sub(stale.len() as u32, Ordering::SeqCst);
@@ -1757,13 +1759,13 @@ pub fn set_dev_weight(weight: Option<u32>, rx_bias: Option<u32>, tx_bias: Option
 /// on that CPU's high-priority workqueue pool. Raising is one queued work
 /// (`raise_softirq_irqoff`); running it takes the whole list.
 struct OutputQueue {
-    list: IrqSafeSpinLock<TcbVec<Arc<TxQueue>>>,
+    list: IrqSafeSpinLock<TcbChunks<Arc<TxQueue>>>,
     work: WorkStruct,
 }
 
 static OUTPUT_QUEUES: [OutputQueue; MAX_CPUS] = [const {
     OutputQueue {
-        list: IrqSafeSpinLock::new(TcbVec::new()),
+        list: IrqSafeSpinLock::new(TcbChunks::new()),
         // Built-in domain scoping (#4011 S4, census in
         // `docs/BUILTIN_DOMAIN_SCOPING.md`): `net_tx_action` runs in
         // DRIVER_0 ("net"). Audit: the path is qdisc dequeue (FRAME
@@ -2005,7 +2007,7 @@ pub fn dev_qdisc_change_tx_queue_len(dev: &crate::iface::NetIfaceSnapshot) {
         if q.qdisc_kind() != QdiscKind::PfifoFast {
             return;
         }
-        let mut freed = Vec::new();
+        let mut freed = TcbChunks::new();
         {
             let mut state = q.qdisc.lock();
             for band in &mut state.bands {
@@ -2136,28 +2138,24 @@ impl Drop for TxCharge {
 }
 
 /// `tcp_small_queue_check`'s limit: the larger of two segments and about a
-/// millisecond at the pacing rate (`sk_pacing_rate >> sk_pacing_shift`, shift
-/// 10), capped by `tcp_limit_output_bytes`. The pacing rate is
-/// `tcp_update_pacing_rate`'s: 200% of `cwnd / srtt` in slow start, 120%
-/// after, and unlimited before the first RTT sample.
-pub fn tsq_limit(segment: u32, cwnd: u32, ssthresh: u32, srtt_us: u64, cap: u32) -> u32 {
-    let rate = pacing_rate(cwnd, ssthresh, srtt_us, u64::MAX);
+/// millisecond at the pacing `rate` (`sk_pacing_rate >> sk_pacing_shift`, shift
+/// 10), capped by `tcp_limit_output_bytes`.
+pub fn tsq_limit(segment: u32, rate: u64, cap: u32) -> u32 {
     (u64::from(segment) * 2).max(rate >> 10).min(u64::from(cap)) as u32
 }
 
 /// `tcp_update_pacing_rate`: the connection's pacing rate in bytes/s,
-/// 200% of `cwnd / srtt` in slow start and 120% after, unlimited
-/// (`u64::MAX`) before the first RTT sample, and never above
+/// `percent` of `cwnd / srtt` (`tcp_pacing_ss_ratio`, `tcp_pacing_ca_ratio`),
+/// unlimited (`u64::MAX`) before the first RTT sample, and never above
 /// `max_pacing_rate` (`SO_MAX_PACING_RATE`, `sk_max_pacing_rate`).
 /// This is the rate EDT stamps are spaced by for the AIMD algorithms;
 /// BBR overrides it from its bottleneck-bandwidth model
 /// (`CongestionControl::pacing_rate`).
-pub fn pacing_rate(cwnd: u32, ssthresh: u32, srtt_us: u64, max_pacing_rate: u64) -> u64 {
-    let ratio: u64 = if cwnd < ssthresh / 2 { 200 } else { 120 };
+pub fn pacing_rate(cwnd: u32, percent: u32, srtt_us: u64, max_pacing_rate: u64) -> u64 {
     let rate = if srtt_us == 0 {
         u64::MAX
     } else {
-        (u64::from(cwnd) * ratio / 100).saturating_mul(1_000_000) / srtt_us
+        (u64::from(cwnd) * u64::from(percent) / 100).saturating_mul(1_000_000) / srtt_us
     };
     rate.min(max_pacing_rate)
 }
@@ -2490,42 +2488,36 @@ mod tests {
     /// `tcp_limit_output_bytes` as the ceiling.
     fn tsq_limit_follows_linux_rule() -> TestResult {
         const CAP: u32 = 4 << 20;
+        let rate = |cwnd, percent, srtt_us| pacing_rate(cwnd, percent, srtt_us, u64::MAX);
         // No RTT sample: unlimited pacing rate, so the cap.
-        kt_assert_eq!(tsq_limit(65_536, 14_600, u32::MAX, 0, CAP), CAP);
+        kt_assert_eq!(tsq_limit(65_536, rate(14_600, 200, 0), CAP), CAP);
         // Slow start, cwnd 1 MiB, srtt 10 ms: 200% of 104.8 MB/s >> 10.
-        let rate = 1_048_576u64 * 2 * 1_000_000 / 10_000;
+        let expected = 1_048_576u64 * 2 * 1_000_000 / 10_000;
         kt_assert_eq!(
-            tsq_limit(1448, 1 << 20, u32::MAX, 10_000, CAP),
-            (rate >> 10) as u32
-        );
-        // Congestion avoidance uses 120%.
-        let rate = (1_048_576u64 * 120 / 100) * 1_000_000 / 10_000;
-        kt_assert_eq!(
-            tsq_limit(1448, 1 << 20, 1 << 20, 10_000, CAP),
-            (rate >> 10) as u32
+            tsq_limit(1448, rate(1 << 20, 200, 10_000), CAP),
+            (expected >> 10) as u32
         );
         // A slow flow is still allowed two segments.
-        kt_assert_eq!(tsq_limit(65_536, 14_600, 14_600, 200_000, CAP), 131_072);
+        kt_assert_eq!(tsq_limit(65_536, rate(14_600, 120, 200_000), CAP), 131_072);
         // A 100 Gbit/s flow (cwnd 125 MB at 10 ms) hits the cap, not a
         // figure sized for a slower link.
-        kt_assert_eq!(tsq_limit(65_536, 125_000_000, 1, 10_000, CAP), CAP);
+        kt_assert_eq!(tsq_limit(65_536, rate(125_000_000, 120, 10_000), CAP), CAP);
         // About 1 ms of a 25 Gbit/s flow: 3.125 MB/ms * 1.2 * 1000/1024.
-        let limit = tsq_limit(65_536, 31_250_000, 1, 10_000, 64 << 20);
+        let limit = tsq_limit(65_536, rate(31_250_000, 120, 10_000), 64 << 20);
         kt_assert!((3_500_000..3_800_000).contains(&limit));
         TestResult::Pass
     }
     kernel_test_in!("net/txq", tsq_limit_follows_linux_rule);
 
-    /// `tcp_update_pacing_rate` + EDT stamping: slow start paces at
-    /// 200% of cwnd/srtt, congestion avoidance at 120%,
-    /// `SO_MAX_PACING_RATE` caps it, no RTT sample is unlimited, and
+    /// `tcp_update_pacing_rate` + EDT stamping: the rate is a percentage
+    /// of cwnd/srtt, `SO_MAX_PACING_RATE` caps it, no RTT sample is unlimited, and
     /// consecutive stamps are spaced by len/rate from the first.
     fn pacing_rate_and_edt_stamp_follow_linux() -> TestResult {
-        // cwnd 146000, srtt 10 ms: 14.6 MB/s; slow start doubles it.
-        kt_assert_eq!(pacing_rate(146_000, u32::MAX, 10_000, u64::MAX), 29_200_000);
-        kt_assert_eq!(pacing_rate(146_000, 146_000, 10_000, u64::MAX), 17_520_000);
-        kt_assert_eq!(pacing_rate(146_000, u32::MAX, 10_000, 1_000_000), 1_000_000);
-        kt_assert_eq!(pacing_rate(146_000, u32::MAX, 0, u64::MAX), u64::MAX);
+        // cwnd 146000, srtt 10 ms: 14.6 MB/s.
+        kt_assert_eq!(pacing_rate(146_000, 200, 10_000, u64::MAX), 29_200_000);
+        kt_assert_eq!(pacing_rate(146_000, 120, 10_000, u64::MAX), 17_520_000);
+        kt_assert_eq!(pacing_rate(146_000, 200, 10_000, 1_000_000), 1_000_000);
+        kt_assert_eq!(pacing_rate(146_000, 200, 0, u64::MAX), u64::MAX);
         // 1500 bytes at 1.5 MB/s is 1 ms of transmission time.
         let mut wstamp = 0;
         kt_assert_eq!(edt_stamp(&mut wstamp, 5_000, 1_500, 1_500_000), 5_000);

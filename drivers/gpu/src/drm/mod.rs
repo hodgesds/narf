@@ -38,6 +38,7 @@ pub mod fb_cmd;
 pub mod gem;
 pub mod hdr;
 pub mod ioctl;
+pub mod objects;
 pub mod prime;
 pub mod render_node;
 pub mod scheduler;

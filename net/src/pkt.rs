@@ -297,7 +297,8 @@ pub fn parse_ipv4(buf: &[u8]) -> Option<(Ipv4Header, &[u8])> {
 }
 
 /// Write a 20-byte IPv4 header. Caller fills in the payload after
-/// the header window then calls `set_ipv4_checksum` to finalize.
+/// the header window then calls `set_ipv4_checksum` to finalize. The TTL is
+/// that of the initial network namespace ([`crate::ip_sysctl::default_ttl`]).
 pub fn write_ipv4_header(
     out: &mut [u8],
     total_len: u16,

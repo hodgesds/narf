@@ -1159,7 +1159,9 @@ static int r_bigio(void) {
     // 3. SIOCINQ counts queued bytes; MSG_PEEK reads without consuming.
     c = r_mode_dial(NETSERVE_HOST, R_BIGIO_PORT, 3, &cfg);
     if (c < 0) return failf("bigio 3 connect", 0, 0);
-    const int inq_len = 100000;
+    //    All of them fit in the window of a new socket: 64 KiB, half of
+    //    `net.ipv4.tcp_rmem[1]`, and it does not grow before anything is read.
+    const int inq_len = 50000;
     int q = -1;
     for (int i = 0; i < 100 && q != inq_len; i++) {
         q = r_inq(c);

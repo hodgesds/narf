@@ -51,6 +51,7 @@ use narf_filesystem::{
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::dir::{check_dir_entry, for_each_entry_checked, ftype};
+use super::dir_mut::RenameOpts;
 use super::inode::{Inode, S_IFMT};
 use super::superblock::compat;
 use super::volume::Ext2Volume;
@@ -248,6 +249,56 @@ impl<B: BlockDevice + 'static> Ext2Node<B> {
         let mut state = self.state.lock();
         state.inode = Some(inode);
         state.stat = stat;
+    }
+
+    /// The inode number of `new_dir`, which must be a directory of this volume.
+    fn rename_target(&self, new_dir: &dyn DirOps) -> Result<u32, FsError> {
+        let (volume_id, _, new_parent) = new_dir.dcache_identity();
+        if volume_id != Arc::as_ptr(&self.volume) as *const () as usize {
+            return Err(FsError::Unsupported);
+        }
+        u32::try_from(new_parent).map_err(|_| FsError::InvalidData)
+    }
+
+    /// Move `old_name` to `new_name` in `new_dir`, a directory of this volume.
+    async fn rename_into(
+        &self,
+        old_name: &str,
+        new_dir: &dyn DirOps,
+        new_name: &str,
+        opts: RenameOpts,
+    ) -> Result<(), FsError> {
+        let new_parent = self.rename_target(new_dir)?;
+        let _old_mutation = narf_filesystem::begin_path_mutation(self, &[old_name]);
+        let _new_mutation = narf_filesystem::begin_path_mutation(new_dir, &[new_name]);
+        let old_parent = self.state.lock().inode_no;
+        let new_node = self.volume.iget(new_parent).await?;
+        let (old_disk, new_disk) = self.prepare_rename(old_name, &new_node, new_name).await?;
+        // RENAME_NOREPLACE is decided under the update lock: a look here,
+        // before it, missed a name created in between and the rename
+        // replaced it.
+        self.volume
+            .dir_rename_with((old_parent, &old_disk), (new_parent, &new_disk), opts)
+            .await
+    }
+
+    /// Exchange `old_name` with `new_name` in `new_dir`, a directory of this
+    /// volume.
+    async fn exchange_with(
+        &self,
+        old_name: &str,
+        new_dir: &dyn DirOps,
+        new_name: &str,
+    ) -> Result<(), FsError> {
+        let new_parent = self.rename_target(new_dir)?;
+        let _old_mutation = narf_filesystem::begin_path_mutation(self, &[old_name]);
+        let _new_mutation = narf_filesystem::begin_path_mutation(new_dir, &[new_name]);
+        let old_parent = self.state.lock().inode_no;
+        let new_node = self.volume.iget(new_parent).await?;
+        let (old_disk, new_disk) = self.prepare_exchange(old_name, &new_node, new_name).await?;
+        self.volume
+            .dir_exchange((old_parent, &old_disk), (new_parent, &new_disk))
+            .await
     }
 
     fn create_leaf<'a>(
@@ -2703,13 +2754,13 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         self.mknod_with_attrs(name, file_type, rdev, 0o600, 0, 0)
     }
 
-    /// `ext4_mknod`. LINUX-GAP: FIFOs and sockets, no device nodes: opening one
-    /// here would lead to no device.
+    /// `ext4_mknod`. LINUX-GAP: FIFOs, sockets and whiteouts, no other device
+    /// nodes: opening one here would lead to no device.
     fn mknod_with_attrs<'a>(
         &'a self,
         name: &'a str,
         file_type: FileType,
-        _rdev: u64,
+        rdev: u64,
         perms: u16,
         uid: u32,
         gid: u32,
@@ -2717,6 +2768,11 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         let inode = match file_type {
             FileType::Fifo => Inode::new_fifo(perms),
             FileType::Socket => Inode::new_socket(perms),
+            FileType::Special if rdev == 0 => {
+                let mut whiteout = Inode::new_whiteout();
+                whiteout.mode |= perms & 0o7777;
+                whiteout
+            }
             _ => return Box::pin(async { Err(FsError::Unsupported) }),
         };
         self.create_leaf(name, inode, uid, gid)
@@ -2830,7 +2886,7 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
     /// link counts and a moved directory's `..`. Without this every cross-directory move on ext2/ext4 fell back to
     /// EXDEV (directories) or a link+unlink emulation (files). A
     /// `RENAME_NOREPLACE` rename comes here within one directory too, so the
-    /// flag reaches `dir_rename`.
+    /// flag reaches `dir_rename`. `RENAME_EXCHANGE` is `ext4_cross_rename`.
     fn rename_to<'a>(
         &'a self,
         old_name: &'a str,
@@ -2839,31 +2895,45 @@ impl<B: BlockDevice + 'static> DirOps for Ext2Node<B> {
         flags: u32,
     ) -> FsFuture<'a, ()> {
         const RENAME_NOREPLACE: u32 = 1;
-        Box::pin(async move {
-            // RENAME_EXCHANGE / RENAME_WHITEOUT are not implemented here; the
-            // VFS answers EINVAL for them, as Linux does for an unsupported
-            // flag.
-            if flags & !RENAME_NOREPLACE != 0 {
-                return Err(FsError::Unsupported);
-            }
-            let (volume_id, _, new_parent) = new_dir.dcache_identity();
-            if volume_id != Arc::as_ptr(&self.volume) as *const () as usize {
-                return Err(FsError::Unsupported);
-            }
-            let new_parent = u32::try_from(new_parent).map_err(|_| FsError::InvalidData)?;
-            let _old_mutation = narf_filesystem::begin_path_mutation(self, &[old_name]);
-            let _new_mutation = narf_filesystem::begin_path_mutation(new_dir, &[new_name]);
-            let old_parent = self.state.lock().inode_no;
-            let new_node = self.volume.iget(new_parent).await?;
-            let (old_disk, new_disk) = self.prepare_rename(old_name, &new_node, new_name).await?;
-            // RENAME_NOREPLACE is decided under the update lock: a look
-            // here, before it, missed a name created in between and the
-            // rename replaced it.
-            let noreplace = flags & RENAME_NOREPLACE != 0;
-            self.volume
-                .dir_rename(old_parent, &old_disk, new_parent, &new_disk, noreplace)
-                .await
-        })
+        const RENAME_EXCHANGE: u32 = 2;
+        if flags == RENAME_EXCHANGE && self.supports_exchange() {
+            return Box::pin(self.exchange_with(old_name, new_dir, new_name));
+        }
+        // The VFS answers EINVAL, as `ext4_rename2` and `ext2_rename` do for a
+        // flag that they do not take.
+        if flags & !RENAME_NOREPLACE != 0 {
+            return Box::pin(async { Err(FsError::Unsupported) });
+        }
+        let opts = RenameOpts {
+            noreplace: flags & RENAME_NOREPLACE != 0,
+            whiteout: None,
+        };
+        Box::pin(self.rename_into(old_name, new_dir, new_name, opts))
+    }
+
+    /// A mount as `ext2` has the flags of `ext2_rename`, which are
+    /// `RENAME_NOREPLACE` alone.
+    fn supports_exchange(&self) -> bool {
+        !self.volume.is_ext2_type()
+    }
+
+    /// `ext4_rename` with `RENAME_WHITEOUT`.
+    fn rename_whiteout<'a>(
+        &'a self,
+        old_name: &'a str,
+        new_dir: &'a dyn DirOps,
+        new_name: &'a str,
+        noreplace: bool,
+        owner: (u32, u32),
+    ) -> FsFuture<'a, ()> {
+        if self.volume.is_ext2_type() {
+            return Box::pin(async { Err(FsError::Unsupported) });
+        }
+        let opts = RenameOpts {
+            noreplace,
+            whiteout: Some(owner),
+        };
+        Box::pin(self.rename_into(old_name, new_dir, new_name, opts))
     }
 
     fn rmdir<'a>(&'a self, name: &'a str) -> FsFuture<'a, ()> {

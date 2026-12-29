@@ -728,6 +728,7 @@ fn build_one(
     crate::ethtool::ensure_genl_registered();
     crate::macsec::genl::ensure_registered();
     crate::netdev_genl::ensure_registered();
+    crate::tcp::metrics_genl::ensure_registered();
     crate::wireguard::netlink::ensure_registered();
     if request.len() < NLMSG_HDRLEN {
         return Err(());

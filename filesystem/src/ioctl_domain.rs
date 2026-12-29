@@ -320,6 +320,9 @@ impl IoctlContext for ScopedIoctlContext<'_> {
     fn nonblocking(&self) -> bool {
         self.service(|inner| inner.nonblocking())
     }
+    fn in_compat_syscall(&self) -> bool {
+        self.service(|inner| inner.in_compat_syscall())
+    }
     fn writable(&self) -> bool {
         self.service(|inner| inner.writable())
     }
@@ -371,6 +374,9 @@ impl IoctlContext for ScopedIoctlContext<'_> {
     }
     fn address_space_identity(&self) -> Option<u64> {
         self.service(|inner| inner.address_space_identity())
+    }
+    fn next_mapped(&self, start: u64, end: u64) -> Option<u64> {
+        self.service(|inner| inner.next_mapped(start, end))
     }
     fn remote_mm(&self) -> Option<Arc<dyn RemoteMm>> {
         self.service(|inner| inner.remote_mm())

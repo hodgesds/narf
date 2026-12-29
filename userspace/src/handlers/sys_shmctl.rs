@@ -427,7 +427,7 @@ pub(crate) fn sys_shmctl(ctx: &mut dyn TrapContext) {
                 seg.removed = true;
                 seg.key = 0;
                 if seg.nattch == 0 {
-                    map.remove(&object).map(|seg| seg.handle)
+                    shm_rmid(map, &object).map(|seg| seg.handle)
                 } else {
                     None
                 }

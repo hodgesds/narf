@@ -128,12 +128,7 @@ fn open_usage(table: &narf_lib::tcb_arena::TcbArc<GemTable>) -> OpenUsage {
 
 /// Every open of `card` that holds a handle table, largest holder first.
 pub(crate) fn opens(card: u32) -> Vec<OpenUsage> {
-    let tables: Vec<narf_lib::tcb_arena::TcbArc<GemTable>> = GEM_TABLES
-        .lock()
-        .iter()
-        .filter(|(c, _)| *c == card)
-        .filter_map(|(_, table)| table.upgrade())
-        .collect();
+    let tables = card_tables(card);
     let mut opens: Vec<OpenUsage> = tables.iter().map(open_usage).collect();
     opens.sort_by_key(|o| core::cmp::Reverse(o.vram + o.system));
     opens

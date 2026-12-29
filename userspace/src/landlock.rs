@@ -548,7 +548,8 @@ fn check_path(task: u64, path: &str, found: Found<'_>, request: u32) -> Result<(
     }
 }
 
-/// `get_mode_access`: the right that making a file of this type takes.
+/// `get_mode_access`: the right that making a file of this type takes. A whiteout
+/// (the character device 0/0) counts as a regular file; its callers say so.
 fn make_right(kind: FileType) -> u32 {
     match kind {
         FileType::Symlink => access_fs::MAKE_SYM,
@@ -609,6 +610,8 @@ pub(crate) struct Name<'a> {
 pub(crate) enum Refer {
     Link,
     Rename,
+    /// A rename that leaves a whiteout under the old name.
+    Whiteout,
     Exchange,
 }
 
@@ -643,6 +646,10 @@ pub(crate) fn path_refer(
     if action != Refer::Link {
         request_old |= remove_right(old.found);
         request_new |= remove_right(new.found);
+    }
+    // "Whiteout objects are guarded with MAKE_REG", in the directory it is left in.
+    if action == Refer::Whiteout {
+        request_old |= access_fs::MAKE_REG;
     }
 
     let old_dir = path::directory(path::parent_of(old.path), old.parent).ok_or(EACCES)?;
@@ -839,7 +846,7 @@ pub(crate) fn tcp_socket(
     const SIN_BODY: usize = 14;
     const SIN6_BODY: usize = 22;
     // `sk_is_tcp`.
-    let family = socket.family();
+    let family = socket.domain;
     if !matches!(family, AF_INET | AF_INET6)
         || socket.kind != SOCK_STREAM
         || !matches!(socket.protocol, 0 | IPPROTO_TCP)

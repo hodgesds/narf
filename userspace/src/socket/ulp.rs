@@ -57,6 +57,15 @@ pub(super) static ULPS: &[UlpOps] = &[UlpOps {
     release: espintcp_release,
 }];
 
+/// `tcp_get_available_ulp`: the names for `TCP_ULP`, `net.ipv4.tcp_available_ulp`.
+pub(crate) fn available_ulps() -> String {
+    ULPS.iter()
+        .map(|ulp| ulp.name)
+        .chain(["tls"])
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl SocketFile {
     fn ulp_attached(&self) -> Option<&'static UlpOps> {
         ULPS.iter().find(|u| (u.attached)(self))

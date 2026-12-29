@@ -10728,6 +10728,11 @@ pub trait FrameAlloc: Send + Sync {
     }
     /// Snapshot of allocator usage.
     fn stats(&self) -> FrameStats;
+    /// Whether this is the shipped buddy, which needs no pointer load.
+    #[doc(hidden)]
+    fn is_shipped_buddy(&self, _: crate::sealed::Seal) -> bool {
+        false
+    }
 }
 
 /// Cap-marker for `install_frame_alloc`. The runtime kind variant
@@ -10767,6 +10772,9 @@ impl FrameAlloc for BuddyFrameAlloc {
     }
     fn stats(&self) -> FrameStats {
         buddy_stats()
+    }
+    fn is_shipped_buddy(&self, _: crate::sealed::Seal) -> bool {
+        true
     }
 }
 
@@ -10865,9 +10873,11 @@ const FRAME_ALLOC_BUDDY: u8 = 1;
 const FRAME_ALLOC_CUSTOM: u8 = 2;
 static FRAME_ALLOC_KIND: AtomicU8 = AtomicU8::new(FRAME_ALLOC_NONE);
 
+/// By its type: neither the address of an allocator without fields nor that of
+/// its vtable, of which there can be several, says which one it is.
 #[inline]
 fn is_default_buddy(alloc: &'static dyn FrameAlloc) -> bool {
-    core::ptr::eq(alloc, &BUDDY_FRAME_ALLOC as &dyn FrameAlloc)
+    alloc.is_shipped_buddy(crate::sealed::Seal)
 }
 
 /// Install a `FrameAlloc` impl. Cap-gated on `Cap<MemAlloc, Grant>`.

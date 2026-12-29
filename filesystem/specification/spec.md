@@ -599,18 +599,26 @@ idempotent; `unregister_provider` removes the family from every devtmpfs view.
 Callbacks run outside the provider lock. Builtin nodes have one descriptor
 for type, construction and visibility; `iter` and `enumerate` expose the same
 live entries, with duplicate names suppressed. Static names precede providers,
-then the block registry, then udev-created runtime nodes. Existing USB serial,
+then the block registry. Existing USB serial,
 video and RFCOMM installation wrappers adapt to this provider API.
 
-The existing `/dev/disk/by-*` and `/dev/input/by-*` writable symlink
-overlays support same-directory atomic rename, including replacement of an
-alias, so udev can publish a staged symlink. An overlay takes precedence over
-a generated alias of the same name and enumeration lists that name once. A
+What drivers and tables answer is a view, which programs see through a
+`devfs::DynamicDirectory` (`devfs/tree.rs`), one for each directory. It has what
+programs made there, and the names of the view's nodes that are gone. As in a
+tmpfs, any name can be given, replaced, exchanged or removed, and any directory
+takes any node. A name that a program gave comes before one of the view, except
+that a device number that a program registers at the name of its device opens the
+device. A device under another name finds its driver by its first one; when
+the driver has it no more, the node stays and an open is `ENXIO`. A directory of a
+view that is renamed takes along the nodes it has at that moment and shows no view
+any more. `sysfs::kobject_emit_uevent` tells devtmpfs of each device that is added
+or removed (`devtmpfs_create_node`, `devtmpfs_delete_node`): the device gets its
+own name back, and the directories on the way are made if they are gone, but
+nothing that a program put there is replaced. udev publishes an alias as a symlink
+that it renames over the generated one. A
 generated `by-label`, `by-uuid` or `by-partuuid` alias that several disks carry
 names a built-in one before a removable one, as `root=` does.
-Protected static root paths cannot be replaced: renaming a staged symlink to
-a static symlink with the same destination only consumes the staged entry,
-preserving the static inode and target. `/dev/rtc0` ownership and permissions
+`/dev/rtc0` ownership and permissions
 persist across lookups so authorized udev metadata updates survive closing
 the original fd; device identity and RTC operations remain fixed.
 `rtc_class` ports the Linux RTC class core behind `/dev/rtc0`: exclusive
@@ -1070,6 +1078,8 @@ impl FsError {
 // without SA_RESTART. Maps to EINTR where a call cannot be run again.
 // FsError::NoKey: an fscrypt key is absent (an encrypted file opened or a
 // directory changed while locked, a key the keyring does not hold). ENOKEY.
+// FsError::ConnectionReset: the peer reset the connection of a socket that is
+// read or written. ECONNRESET.
 
 pub fn begin_path_mutation(
     parent: &dyn DirOps,
@@ -1177,7 +1187,8 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   both sides of the swap so a reader sampling across it retries. The move
   returns `None` when nothing was cached for the old name (a cold dcache);
   a negative dentry for the old name is left alone, since the name is still
-  absent. Cross-directory renames and `RENAME_EXCHANGE` keep the unhash +
+  absent, or the name of a whiteout that no lookup has met. Cross-directory
+  renames and `RENAME_EXCHANGE` keep the unhash +
   republish path: the moved dentry's parent pointer cannot be re-pointed
   at the `DirOps` layer, where the new parent dentry is not in hand. The
   in-memory filesystems (memfs, tmpfs, ramfs — one shared `MemDir`
@@ -1191,7 +1202,11 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   the superblock's `rename_lock`. Moving a directory below itself is
   `InvalidPath` (EINVAL), replacing one that holds the source `Busy`
   (ENOTEMPTY). A `MemDir` that was removed or replaced takes no more names
-  (`NotFound`, Linux `S_DEAD`).
+  (`NotFound`, Linux `S_DEAD`). Whoever holds the names of two directories took
+  them from above to below: `rmdir` and a rename that replaces a directory lock
+  the parent and then the child, and a rename between two directories, only
+  with `rename_lock` held, the one above the other first, else by address, and
+  the replaced one last (`MemDir::lock_rename`).
 - Path resolution first attempts an RCU dentry walk. Hash buckets are immutable
   QSBR publications keyed by directory identity and component name. Each step
   samples the child sequence and then validates the parent sequence, forming
@@ -1361,9 +1376,11 @@ pub trait FileOps {
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>>;
     fn mmap_private_pfn(&self, offset: u64) -> Option<PrivatePfnMap>; // default None
     fn mmap_vm_flags(&self, offset: u64) -> MmapVmFlags; // default: none set
+    fn mmap_object(&self, offset: u64, len: usize) -> Option<Result<MmapObject, FsError>>; // default None
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>); // default no-op
     fn mmap_is_ram(&self) -> bool;
     fn supports_mmap_fault(&self) -> bool;
+    fn mmap_fault_policy(&self) -> MmapFaultPolicy; // default { around: 1, kill: true }
     fn prepare_shared_writable_mmap(&self) -> Option<FsFuture<'_, ()>>; // default None
     /// Linux `mapping_map_writable`: a writable shared mapping is counted
     /// while what this returns is held, or refused.
@@ -1419,6 +1436,7 @@ pub enum InstallFdError { NoDescriptor /* EMFILE */, Report(FsError) }
 
 // IoctlContext additions (defaults: None / Err / false):
 fn fsuid(&self) -> Option<u32>;  // current_fsuid(): fscrypt v2 key claims
+fn in_compat_syscall(&self) -> bool; // the arguments have the 32-bit layout
 fn want_write(&self) -> Result<(), FsError>; // mnt_want_write_file: ReadOnly
                                  // where the descriptor's mount is (default: Ok)
 fn euid(&self) -> Option<u32>;   // current_euid()
@@ -1470,6 +1488,10 @@ pub trait RemoteMm: Send + Sync + Debug {
 
 pub trait MmapLifetime: Any + Send + Sync {} // blanket impl; providers downcast
 
+pub struct MmapObject { pub file: Arc<dyn FileOps>, pub memory_type: MemoryType,
+                        pub vm_flags: MmapVmFlags }
+pub struct MmapFaultPolicy { pub around: u64, pub kill: bool }
+
 pub mod mmap_relocation {
     pub type RelocationHook = fn(&[u64], &[u64], fn(u64) -> usize,
                                  &mut dyn FnMut() -> Result<(), FsError>)
@@ -1483,6 +1505,9 @@ pub mod mmap_relocation {
     pub fn install_alias_hooks(retain: fn(u64) -> bool, release: fn(u64) -> bool);
     pub fn retain_alias(phys: u64) -> bool;   // false: not a device alias
     pub fn release_alias(phys: u64) -> bool;
+    pub fn install_unmap(hook: fn(usize));                // VM owner (userspace)
+    pub fn replace_unmap(hook: Option<fn(usize)>) -> Option<fn(usize)>; // tests
+    pub fn unmap(identity: usize);            // FileOps::mmap_backing_identity
 }
 
 pub mod dma_buf {
@@ -1581,6 +1606,9 @@ device work that was given up on: a GPU job that hung its ring, and one
 abandoned behind such a job or submitted on a context that caused a hang.
 `poll_readiness_at` defaults to `poll_readiness`; offset-sensitive device
 descriptions such as `/dev/kmsg` override it so EOF is not reported readable.
+`poll_readiness_for(offset, interest)` defaults to `poll_readiness_at`; a file
+whose answer depends on what the caller asks for (`poll_requested_events`), such
+as a video node, overrides it, and wrappers forward it.
 `llseek(offset, whence) -> Option<Result<u64, i64>>` defaults to `None`
 (generic byte-position `lseek`); a device whose position is not a byte offset
 returns `Some` and fully answers `lseek(2)` after the `SEEK_MAX` check — today
@@ -1934,6 +1962,28 @@ carries a VMA's `MmapVmFlags` as `vm_flags` and the `madvise` flags the
 syscall layer keeps for it as `advice` (`VM_SEQ_READ`, `VM_RAND_READ`,
 `VM_HUGEPAGE`, `VM_NOHUGEPAGE`, bits 0 to 3), which smaps prints among the
 other `VmFlags` in the order of their Linux bits.
+`mmap_object` is for a `MAP_SHARED` mapping whose driver sets a
+`vm_ops->fault`: the pages of the object come with the faults and can be taken
+back. The syscall layer asks it before `mmap_shared_backing`; an error is the
+`mmap`'s, and `None` (the default) leaves the mapping to the frames that are
+there now. The mapping holds `MmapObject::file`, in which the object lies at the
+offsets of the mapped file. Its `mmap_fault_async` names a frame for each fault,
+with one alias of it counted already, as `retain_alias` would, and its `stat`
+size bounds the object. `memory_type` and `vm_flags` hold for the whole mapping;
+`no_split` is not supported there. `mmap_fault_policy` says how many pages a
+fault brings in (the aligned window around it, a power of two, of which each page
+that can not be had is left out), and whether the kernel may kill a process for
+the memory of one (`kill: false`: `OutOfMemory` waits for a reclaim cycle without
+that authority and the fault is tried again; every other error is SIGBUS).
+Overlay and idmapped files forward both.
+`mmap_relocation::unmap(identity)` is `unmap_mapping_range` over the object whose
+`mmap_backing_identity` is `identity`: the pages go from every process, and each
+is given back with `release_alias` after the TLB flush. The mappings stay, and the
+next access faults. A page that a fault has in hand, or that a fork copies, can
+be mapped after the call has passed: a provider refuses new faults first, frees
+nothing while its count of the aliases is not zero, and calls again. It is
+called with no spinlock held; reclaim calls it in its `MemallocScope`, whose
+reserve serves the list of address spaces.
 `mmap_published` runs once per successful device mapping, after its PTEs and
 owner are materialized and while that address space's shared-mapping
 transaction is held; a provider may treat its lifetime token as revocable only
@@ -2015,9 +2065,8 @@ character or block dev_t remains stat-able and available to `O_PATH`, but an
 ordinary open returns `ENXIO`; it never exposes fabricated EOF or
 write-discard I/O. This covers
 udev coldplug nodes, `/dev/{char,block}/MAJOR:MINOR`, and journald's
-`/dev/log -> /run/systemd/journal/dev-log`; static device aliases retain
-precedence over dynamic names and absent optional hardware nodes are not
-advertised by readdir. Static aliases include `/dev/fd -> /proc/self/fd` and
+`/dev/log -> /run/systemd/journal/dev-log`. Absent optional hardware nodes are
+not advertised by readdir. Static aliases include `/dev/fd -> /proc/self/fd` and
 `/dev/{stdin,stdout,stderr}` to the corresponding proc-fd entries. They are
 ordinary devtmpfs symlinks; their targets may cross from devtmpfs to procfs,
 so the VFS-level resolver, rather than a filesystem-local walk, owns the
@@ -3029,6 +3078,15 @@ shared (a member of a peer group), slave (it receives from a master group),
 both, private, or unbindable; a clone of it is what `clone_mnt` gives a copy.
 `change_propagation_at(path, type, recursive)` is `do_change_type`, `false`
 where nothing is mounted. `share_group(from, to)` is `do_set_group`.
+
+What attaches, moves, detaches or copies mounts, or changes their propagation,
+holds one lock for all mount tables (`propagation::topology`, Linux
+`namespace_sem`) and then that of a table, and mountinfo that of its table. Both
+sleep, so their callers may not hold a spinlock: a namespace can have
+`fs.mount-max` mounts, 100000 by default, and the work lists are as long.
+Everything else (path resolution, a walk's mount crossings, `flags_at`, `list`)
+reads the routing snapshot, which each of those changes publishes once, and
+waits for nobody.
 
 - Attaching a tree on a shared mount makes each of its mounts shared and puts
   a copy at the same place in every mount that receives from that one: a peer
@@ -4353,6 +4411,20 @@ suppresses subsequent `FUSE_SYNCFS` requests, matching Linux.
 between two directories of one filesystem. FUSE translates the target
 directory inode into `fuse_rename_in.newdir` / the `FUSE_LINK` request
 node and uses `FUSE_RENAME2` when Linux `RENAME_*` flags are present.
+`DirOps::rename_whiteout` is `rename_to` with `RENAME_WHITEOUT`: the old name
+becomes the character device 0/0 with mode 0, owned by the user and group that
+the caller passes, in the same step as the move. memfs, devtmpfs, ext3/ext4 and
+btrfs make it; FUSE asks its server for it (`FUSE_RENAME2`). An overlay refuses the
+flag, as Linux does, and so does every filesystem that keeps the default.
+`RENAME_EXCHANGE` is a flag of `rename_to`, which `DirOps::supports_exchange`
+announces: memfs, devtmpfs, ext3/ext4, btrfs, exfat, minix, FUSE, and an overlay
+whose upper has it.
+
+devtmpfs renames as `shmem_rename2` does, within a directory and between two, the
+nodes of programs and of the kernel. `DirOps::devtmpfs_dir` gives a rename the
+other directory. One spinlock comes before the locks of two directories, so their
+order does not matter, and a directory knows its parent, so none goes below
+itself. What the drivers have at the two names is asked before the locks.
 Operations spanning distinct connections or mounts report `EXDEV`.
 
 `FileOps` and `DirOps` expose set/get/list/remove extended-attribute
@@ -5237,8 +5309,12 @@ the solicited-node groups of the addresses and those of all routers. `mcfilter6`
 heading alone.
 
 `/proc/net/tcp` rows follow Linux `get_tcp4_sock` column order through the
-congestion-window and slow-start-threshold tail. Timer, probe, RTO, delayed-ACK,
-and congestion values come from the TCP snapshot hook. The uid and inode
+congestion-window and slow-start-threshold tail, and `/proc/net/tcp6` rows are the
+same with IPv6 addresses. The row of a half-open connection of a listener and of
+one without a socket in TIME-WAIT or FIN-WAIT-2 (`TcpRow`) ends after the reference count (`get_openreq4`,
+`get_timewait4_sock`), and `sockstat` counts neither as a socket in use. Timer,
+probe, RTO, delayed-ACK, and congestion values come from the TCP snapshot hook. The
+uid and inode
 columns of `/proc/net/{tcp,tcp6,udp,udp6}` are the owning socket's `sk_uid`
 (creator fsuid) and sockfs inode — the inode `/proc/<pid>/fd/<n>` names as
 `socket:[ino]`; a TCB that outlives its socket, and kernel-internal endpoints,
@@ -5248,7 +5324,10 @@ kernel's own UDP endpoints.
 endpoints in the selected namespace. Stack-backed listeners appear only once;
 unconnected or merely-bound streams are omitted. Ring receive queues report
 buffered bytes (pending connections for listeners), with no synthetic packet
-retransmission or timer values. Closing the socket removes its inode from the
+retransmission or timer values. An end whose own side alone is shut down is in
+FIN_WAIT2 and one with a peer that shut down in CLOSE_WAIT; past both it is gone.
+One that waits for accept(2) has the inode 0 and the uid of its listener, and then
+those of who accepts it. Closing the socket removes its inode from the
 table. IPv6 socket table headers use Linux's `remote_address` label, including
 `tcp6`, `udp6`, and `raw6`, so lsof accepts their inode-bearing rows.
 `/proc/net/sockstat` and `sockstat6` expose Linux's line and field names and

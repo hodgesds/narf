@@ -189,6 +189,37 @@ kernel_test_in!(
     smoke_network_namespace_transport_tables_are_isolated
 );
 
+/// A network namespace ends whatever number of packet sockets others have open.
+fn smoke_net_namespace_leaves_many_packet_sockets() -> TestResult {
+    use crate::raw_sock::{remove_namespace, snapshot_in, PacketSock, SOCK_RAW};
+
+    const STAYS: u64 = 603;
+    const ENDS: u64 = 604;
+    const SOCKETS: usize = 5000;
+    let open = |net_ns: u64| -> alloc::vec::Vec<_> {
+        (0..SOCKETS)
+            .map(|_| PacketSock::create(net_ns, SOCK_RAW, 0, 212_992))
+            .collect()
+    };
+    let stay = open(STAYS);
+    let end = open(ENDS);
+    remove_namespace(ENDS);
+    let left = (snapshot_in(STAYS).len(), snapshot_in(ENDS).len());
+    remove_namespace(STAYS);
+    let none = snapshot_in(STAYS).is_empty();
+    for sock in stay.iter().chain(&end) {
+        sock.release();
+    }
+    if left != (SOCKETS, 0) || !none {
+        return TestResult::Fail("a namespace took the wrong sockets with it");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "net/namespace",
+    smoke_net_namespace_leaves_many_packet_sockets
+);
+
 fn smoke_net_loopback_register() -> TestResult {
     use crate::{bootstrap_authority, register_loopback_named, registry, Loopback};
 
@@ -7440,7 +7471,7 @@ kernel_test_in!("net/tcp", smoke_tcp_options_parse_finds_all);
 fn smoke_tcp_options_negotiate_picks_lower_mss() -> TestResult {
     use crate::tcp::options::{OptionsState, ParsedOptions};
     let mut state = OptionsState::new();
-    state.our_mss = 1460;
+    state.user_mss = 1460;
     let peer = ParsedOptions {
         mss: Some(536),
         ..Default::default()
@@ -7801,17 +7832,19 @@ kernel_test_in!("net/tcp", smoke_tcp_setsockopt_keepalive_round_trip);
 fn smoke_tcp_setsockopt_maxseg_floor() -> TestResult {
     use crate::tcp::core::{__install_test_tcb, getsockopt_int, setsockopt_int, TCP_MAXSEG};
     use crate::tcp::state_machine::TcpState;
-    let id = __install_test_tcb(
-        [10, 0, 2, 15],
-        2468,
-        [10, 0, 2, 2],
-        80,
-        TcpState::Established,
-    );
+    let id = __install_test_tcb([10, 0, 2, 15], 2468, [10, 0, 2, 2], 80, TcpState::Listen);
     setsockopt_int(id, TCP_MAXSEG, 100).expect("clamp");
     let v = getsockopt_int(id, TCP_MAXSEG).unwrap_or(0);
-    if v < 536 {
-        return TestResult::Fail("MAXSEG should clamp at MIN_MSS = 536");
+    if v != 100 {
+        return TestResult::Fail("a TCP_MAXSEG of 100 did not hold");
+    }
+    setsockopt_int(id, TCP_MAXSEG, 1).expect("clamp");
+    if getsockopt_int(id, TCP_MAXSEG) != Ok(88) {
+        return TestResult::Fail("TCP_MAXSEG goes below TCP_MIN_MSS");
+    }
+    setsockopt_int(id, TCP_MAXSEG, 0).expect("default");
+    if getsockopt_int(id, TCP_MAXSEG) != Ok(536) {
+        return TestResult::Fail("a socket without TCP_MAXSEG has none of 536 bytes");
     }
     TestResult::Pass
 }
@@ -7861,13 +7894,14 @@ fn smoke_tcp_transport_options_reach_live_tcb() -> TestResult {
 }
 kernel_test_in!("net/tcp", smoke_tcp_transport_options_reach_live_tcb);
 
-/// A closed advertised window must reopen after any successful read, even if
-/// the peer could only deliver a one-byte persist probe. Waiting for an MSS
-/// here leaves the sender backed off for up to `TCP_RTO_MAX`.
+/// A closed window reopens with the read that makes room for a window worth
+/// offering, however small the buffer is, and the peer is told at once: waiting
+/// for its probe would leave it backed off for up to `TCP_RTO_MAX`.
 fn smoke_tcp_zero_window_reopens_after_single_byte_read() -> TestResult {
-    use crate::tcp::core::{__install_test_tcb, __with_tcb_mut, receive_window_update_due};
+    use crate::tcp::core::{__install_test_tcb, __with_tcb_mut};
     use crate::tcp::socket_buf::RecvBuf;
     use crate::tcp::state_machine::TcpState;
+    use crate::tcp::window::read_calls_for_ack;
 
     let id = __install_test_tcb(
         [10, 0, 2, 15],
@@ -7879,9 +7913,10 @@ fn smoke_tcp_zero_window_reopens_after_single_byte_read() -> TestResult {
     let reopens = __with_tcb_mut(id, |t| {
         t.recv_buf = RecvBuf::new(1);
         t.rcv_wnd = 0;
+        t.rcv_adv = t.rcv_nxt;
         let _ = t.recv_buf.accept(t.rcv_nxt, b"x", t.rcv_nxt);
         let mut byte = [0u8; 1];
-        t.recv_buf.read(&mut byte) == 1 && receive_window_update_due(t)
+        t.recv_buf.read(&mut byte) == 1 && read_calls_for_ack(t)
     })
     .unwrap_or(false);
     if !reopens {
@@ -7921,10 +7956,9 @@ fn smoke_tcp_sendbuf_full_slices() -> TestResult {
     use crate::tcp::socket_buf::SendBuf;
     let mut s = SendBuf::new(1024, 0);
     s.write(b"abcdef");
-    let (a, b) = s.full_slices();
-    let total = a.len() + b.len();
+    let total: usize = s.bytes_at(0, usize::MAX).map(<[u8]>::len).sum();
     if total != 6 {
-        return TestResult::Fail("full_slices must cover every buffered byte");
+        return TestResult::Fail("bytes_at must cover every buffered byte");
     }
     TestResult::Pass
 }
@@ -7935,12 +7969,8 @@ fn smoke_tcp_unsent_slices_track_offset() -> TestResult {
     let mut s = SendBuf::new(1024, 0);
     s.write(b"abcdef");
     s.mark_sent(3);
-    let (a, b) = s.unsent_slices(10);
-    let mut got = alloc::vec::Vec::new();
-    got.extend_from_slice(a);
-    got.extend_from_slice(b);
-    if got != b"def" {
-        return TestResult::Fail("unsent_slices must skip the sent prefix");
+    if !s.unsent(10).flatten().eq(b"def") {
+        return TestResult::Fail("unsent must skip the sent prefix");
     }
     TestResult::Pass
 }

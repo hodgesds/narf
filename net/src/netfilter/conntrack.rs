@@ -32,6 +32,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::conntrack::{self as sysctl, timeout_ns, Tunables};
+use narf_lib::tcb_map::TcbChunks;
 
 use super::filter::Filter;
 use super::namespace::NetfilterNamespace;
@@ -806,7 +807,7 @@ impl<A: Address> Conntrack<A> {
     /// the number of entries removed.
     pub fn reap_expired(&self, now_ns: u64) -> usize {
         let mut flows = self.flows.lock();
-        let stale: alloc::vec::Vec<u64> = flows
+        let stale: TcbChunks<u64> = flows
             .by_id
             .iter()
             .filter(|(_, e)| e.lock().expires_at_ns <= now_ns)
@@ -1466,6 +1467,11 @@ pub(crate) fn looped6(net_ns_id: u64, packet: &[u8]) -> Option<CtRef<[u8; 16]>> 
 /// Whether anything in namespace `net_ns_id` needs the IPv4 flows tracked.
 pub(crate) fn in_use(net_ns_id: u64) -> bool {
     where_used(net_ns_id, L3Proto::Ipv4, |_| Some(())).is_some()
+}
+
+/// [`in_use`] for the IPv6 flows.
+pub(super) fn in_use6(net_ns_id: u64) -> bool {
+    where_used(net_ns_id, L3Proto::Ipv6, |_| Some(())).is_some()
 }
 
 /// PRE_ROUTING, `ipv4_conntrack_defrag`: a flow is known by its ports, which

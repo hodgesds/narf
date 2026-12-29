@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use narf_lib::errno::{EEXIST, ENOENT, ENOMEM, EPERM};
+use narf_lib::tcb_map::TcbChunks;
 use narf_scheduler::narf_time::monotonic_ns;
 
 use super::{
@@ -26,6 +27,7 @@ use crate::multipath::Keys;
 use crate::netlink_route::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
 use crate::obj_memory::ObjMemory;
 use crate::prefix_trie::{At, Place};
+use crate::route::metrics::Metrics;
 use crate::route::{refusal, RouteBy, TABLE_MAIN};
 
 /// The routes an RTM_DELROUTE names (`struct fib6_config`).
@@ -45,7 +47,7 @@ pub(crate) struct RouteKey<'a> {
 
 impl RouteKey<'_> {
     /// The place of the first route of `held` that this names.
-    fn first(&self, held: &[NamespacedRoute]) -> Option<usize> {
+    fn first(&self, held: &TcbChunks<NamespacedRoute>) -> Option<usize> {
         held.iter().map(|r| &r.route).position(|r| {
             self.iface.is_none_or(|iface| r.iface == iface)
                 && self.gateway.is_none_or(|gw| r.gateway == Some(gw))
@@ -63,13 +65,23 @@ impl NamespacedRoute {
 }
 
 /// The routes of one prefix with `metric`, which are by metric.
-fn of_metric(held: &[NamespacedRoute], metric: u32) -> Range<usize> {
+fn of_metric(held: &TcbChunks<NamespacedRoute>, metric: u32) -> Range<usize> {
     held.partition_point(|r| r.route.metric < metric)
         ..held.partition_point(|r| r.route.metric <= metric)
 }
 
-/// `fib6_add_rt2node`: add `route` of type `kind` (`RTN_*`), which has `weight`
-/// among its siblings, to `table` as an RTM_NEWROUTE with `nlflags` asks.
+/// What a route to insert has besides its next hop.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Share {
+    /// Its type, `RTN_*`.
+    pub(crate) kind: u8,
+    /// Its share of the packets among its siblings.
+    pub(crate) weight: u16,
+    pub(crate) metrics: Metrics,
+}
+
+/// `fib6_add_rt2node`: add `route`, which has `share` besides its next hop, to
+/// `table` as an RTM_NEWROUTE with `nlflags` asks.
 ///
 /// Another route of the prefix and metric is `EEXIST` under NLM_F_EXCL, and one
 /// to the same next hop always. NLM_F_REPLACE puts the new one in the place of
@@ -78,11 +90,10 @@ fn of_metric(held: &[NamespacedRoute], metric: u32) -> Range<usize> {
 /// NLM_F_CREATE is set too. Without NLM_F_CREATE a route is still added. A
 /// caller that may not change `any_iface` takes no route out of another device
 /// away (`EPERM`). `ENOMEM` when the memory cgroup of the task has no room for it.
-pub(crate) fn insert_in(
+pub(crate) fn insert_share_in(
     net_ns_id: u64,
     table: u32,
-    kind: u8,
-    weight: u16,
+    share: Share,
     route: Route,
     nlflags: u16,
     any_iface: bool,
@@ -94,8 +105,9 @@ pub(crate) fn insert_in(
     let mut tables = routes.lock();
     let g = tables.new_table(table);
     let entry = NamespacedRoute {
-        kind,
-        weight,
+        kind: share.kind,
+        weight: share.weight,
+        metrics: share.metrics.into(),
         linkdown,
         _memory: memory,
         ..NamespacedRoute::new(net_ns_id, route, false)
@@ -103,7 +115,7 @@ pub(crate) fn insert_in(
     let replace = nlflags & NLM_F_REPLACE != 0;
     let node = g.find(key(&entry.route.prefix), entry.route.prefix_len);
     let equals = node.map(|node| (node, of_metric(g.items(node), entry.route.metric)));
-    if let Some((node, equals)) = equals.filter(|(_, equals)| !equals.is_empty()) {
+    if let Some((node, mut equals)) = equals.filter(|(_, equals)| !equals.is_empty()) {
         if nlflags & NLM_F_EXCL != 0 {
             return Err(EEXIST as i32);
         }
@@ -114,11 +126,13 @@ pub(crate) fn insert_in(
             forget_orphaned_redirects();
             return Ok(());
         }
-        let twin = g.items_mut(node)[equals]
-            .iter_mut()
-            .find(|r| r.route.iface == entry.route.iface && r.route.gateway == entry.route.gateway);
+        let held = g.items_mut(node);
+        let twin = equals.find(|at| {
+            let r = &held[*at].route;
+            r.iface == entry.route.iface && r.gateway == entry.route.gateway
+        });
         if let Some(twin) = twin {
-            twin.route.valid_deadline_ns = entry.route.valid_deadline_ns;
+            held[twin].route.valid_deadline_ns = entry.route.valid_deadline_ns;
             return Err(EEXIST as i32);
         }
     }
@@ -129,6 +143,25 @@ pub(crate) fn insert_in(
     drop(tables);
     super::recheck_carrier(net_ns_id, &iface, linkdown);
     Ok(())
+}
+
+/// [`insert_share_in`] for a route without metrics.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn insert_in(
+    net_ns_id: u64,
+    table: u32,
+    kind: u8,
+    weight: u16,
+    route: Route,
+    nlflags: u16,
+    any_iface: bool,
+) -> Result<(), i32> {
+    let share = Share {
+        kind,
+        weight,
+        metrics: Metrics::default(),
+    };
+    insert_share_in(net_ns_id, table, share, route, nlflags, any_iface)
 }
 
 /// Put `entry` in the place of one of `equals`, and take away the siblings of
@@ -274,7 +307,7 @@ pub(crate) fn own_prefix_route_in(net_ns_id: u64, own: &Route, deadline_ns: Opti
 /// `hash` (31 bits) take. One whose router is silent is not taken instead of
 /// it, but for a router (`answering` is false).
 pub(super) fn select_path(
-    held: &[NamespacedRoute],
+    held: &TcbChunks<NamespacedRoute>,
     at: usize,
     hash: u32,
     answering: bool,
@@ -319,6 +352,9 @@ pub struct Flow6<'a> {
     /// The packet itself if it came in, and for an ICMPv6 error from here the
     /// one that it is about: that goes the way of its flow (`mp_hash`).
     pub packet: Option<&'a [u8]>,
+    /// `mp_hash`: with `net.ipv6.fib_multipath_hash_policy` 0, what chooses between equal
+    /// routes instead of the rest; 0 for nothing.
+    pub mp_hash: u32,
 }
 
 impl<'a> Flow6<'a> {
@@ -368,11 +404,15 @@ impl<'a> Flow6<'a> {
             sport: keys.sport,
             dport: keys.dport,
             packet: Some(packet),
+            mp_hash: 0,
         }
     }
 
     /// `rt6_multipath_hash`, for the packets to `dst`.
     pub(super) fn multipath_hash(&self, dst: &[u8; 16]) -> u32 {
+        if self.mp_hash != 0 && narf_lib::sysctl::multipath::hash_policy(true).0 == 0 {
+            return self.mp_hash;
+        }
         let own = Keys {
             v6: true,
             src: key(&self.src),
@@ -392,8 +432,11 @@ pub(crate) struct Group {
     pub(crate) table: u32,
     /// `fib6_type`.
     pub(crate) kind: u8,
-    /// The siblings, or the one route.
-    pub(crate) routes: Vec<Sibling>,
+    /// Those of the first.
+    pub(crate) metrics: Metrics,
+    /// The siblings, or the one route. In pieces, as they are listed with the
+    /// tables locked.
+    pub(crate) routes: TcbChunks<Sibling>,
 }
 
 /// One of the routes that rtnetlink shows as one.
@@ -417,35 +460,39 @@ impl Sibling {
 
 impl Group {
     /// The route at `at` of `held` in the table `table`, with its siblings.
-    pub(super) fn around(table: u32, held: &[NamespacedRoute], at: usize) -> Self {
+    pub(super) fn around(table: u32, held: &TcbChunks<NamespacedRoute>, at: usize) -> Self {
         let shares = held[at].shares();
         let equals = if shares {
             of_metric(held, held[at].route.metric)
         } else {
             at..at + 1
         };
-        let siblings = held[equals].iter().filter(|r| !shares || r.shares());
+        let siblings = equals.map(|at| &held[at]);
+        let siblings = siblings.filter(|r| !shares || r.shares());
         Self {
             table,
             kind: held[at].kind,
+            metrics: held[at].metrics.get(),
             routes: siblings.map(Sibling::of).collect(),
         }
     }
 
     /// The route at `at` of `held` in the table `table`, with the siblings behind
     /// it. `None` if it is itself one of those of a route in front of it.
-    fn beginning(table: u32, held: &[NamespacedRoute], at: usize) -> Option<Self> {
+    fn beginning(table: u32, held: &TcbChunks<NamespacedRoute>, at: usize) -> Option<Self> {
         let first = &held[at];
         let equals = of_metric(held, first.route.metric);
         let shares = first.shares();
-        if shares && held[equals.start..at].iter().any(NamespacedRoute::shares) {
+        if shares && (equals.start..at).any(|before| held[before].shares()) {
             return None;
         }
         let end = if shares { equals.end } else { at + 1 };
-        let siblings = held[at..end].iter().filter(|r| !shares || r.shares());
+        let siblings = (at..end).map(|at| &held[at]);
+        let siblings = siblings.filter(|r| !shares || r.shares());
         Some(Self {
             table,
             kind: first.kind,
+            metrics: first.metrics.get(),
             routes: siblings.map(Sibling::of).collect(),
         })
     }
@@ -460,7 +507,8 @@ impl Group {
         Self {
             table,
             kind,
-            routes: alloc::vec![alone],
+            metrics: Metrics::default(),
+            routes: [alone].into_iter().collect(),
         }
     }
 }

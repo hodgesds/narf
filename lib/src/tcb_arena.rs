@@ -34,7 +34,7 @@
 //! reachable from every scope exactly like FRAME, but never
 //! keyed to a registering domain.
 
-use core::alloc::Layout;
+use core::alloc::{AllocError, Allocator, Layout};
 use core::fmt;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
@@ -173,6 +173,52 @@ unsafe fn dealloc(ptr: *mut u8, layout: Layout, arena: bool) {
     FALLBACK_LIVE.fetch_sub(1, Ordering::Relaxed);
     // SAFETY: caller contract forwarded.
     unsafe { alloc::alloc::dealloc(ptr, layout) };
+}
+
+/// The arena for the collections of the standard library that take an allocator.
+/// They keep no flag of which heap a block came from, so it lies in front of the
+/// block.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TcbAlloc;
+
+impl TcbAlloc {
+    /// What to allocate for `layout` with the flag in front, and how far behind
+    /// the flag the block starts.
+    fn with_flag(layout: Layout) -> Option<(Layout, usize)> {
+        let flag = Layout::new::<bool>();
+        let (whole, at) = flag.extend(layout).ok()?;
+        Some((whole.pad_to_align(), at))
+    }
+}
+
+// SAFETY: a block is a fresh allocation of its own until `deallocate`, a copy of
+// `TcbAlloc` is the same allocator, and `layout` fits a block that it asked for.
+unsafe impl Allocator for TcbAlloc {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let (whole, at) = Self::with_flag(layout).ok_or(AllocError)?;
+        let (raw, arena) = alloc(whole);
+        let raw = NonNull::new(raw).ok_or(AllocError)?;
+        // SAFETY: `whole` is the flag and, `at` bytes behind it, a block of
+        // `layout`, both in the allocation just made.
+        let block = unsafe {
+            raw.cast::<bool>().write(arena);
+            raw.add(at)
+        };
+        Ok(NonNull::slice_from_raw_parts(block, layout.size()))
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        let Some((whole, at)) = Self::with_flag(layout) else {
+            return;
+        };
+        // SAFETY: `allocate` made this block for `layout`, so the same sum gives
+        // its flag and the allocation that both are in. The caller gives it up.
+        unsafe {
+            let raw = ptr.sub(at);
+            let arena = raw.cast::<bool>().read();
+            dealloc(raw.as_ptr(), whole, arena);
+        }
+    }
 }
 
 /// A `Vec`-shaped buffer whose storage lives in the TCB arena:
@@ -724,18 +770,27 @@ impl<T: ?Sized + core::marker::Unsize<U>, U: ?Sized> core::ops::CoerceUnsized<Tc
 }
 impl<T> TcbBox<T> {
     pub fn new(value: T) -> Self {
+        match Self::try_new(value) {
+            Ok(boxed) => boxed,
+            Err(_) => panic!("TcbBox allocation failure"),
+        }
+    }
+    /// [`Self::new`], or `value` back where there is no memory for it.
+    pub fn try_new(value: T) -> Result<Self, T> {
         let layout = Layout::new::<T>();
         let (raw, arena) = alloc(layout);
-        let ptr = NonNull::new(raw.cast::<T>()).expect("TcbBox allocation failure");
+        let Some(ptr) = NonNull::new(raw.cast::<T>()) else {
+            return Err(value);
+        };
         // SAFETY: fresh allocation of T's layout (dangling for ZST).
         unsafe { ptr.as_ptr().write(value) };
-        Self {
+        Ok(Self {
             ptr,
             arena,
             size: layout.size(),
             align: layout.align(),
             _marker: PhantomData,
-        }
+        })
     }
     pub fn into_inner(self) -> T {
         // SAFETY: ptr holds a live T; forget prevents double drop.
@@ -1123,8 +1178,7 @@ impl<T> TcbDeque<T> {
         if needed <= self.buf.capacity() {
             return Ok(());
         }
-        self.grow_to(needed.max(self.buf.capacity() * 2).max(8));
-        Ok(())
+        self.grow_to(needed.max(self.buf.capacity().saturating_mul(2)).max(8))
     }
     pub fn reserve(&mut self, additional: usize) {
         self.try_reserve(additional)
@@ -1134,11 +1188,12 @@ impl<T> TcbDeque<T> {
         if self.len < self.buf.capacity() {
             return;
         }
-        self.grow_to((self.buf.capacity() * 2).max(8));
+        self.grow_to((self.buf.capacity() * 2).max(8))
+            .expect("TcbDeque allocation failure");
     }
-    fn grow_to(&mut self, new_cap: usize) {
+    fn grow_to(&mut self, new_cap: usize) -> Result<(), ()> {
         let mut next: TcbVec<core::mem::MaybeUninit<T>> = TcbVec::new();
-        next.reserve(new_cap);
+        next.try_reserve_exact(new_cap)?;
         // Extend length over uninit slots; `resize_with`
         // needs no `T: Copy` bound (unlike `resize`).
         next.resize_with(new_cap, core::mem::MaybeUninit::uninit);
@@ -1150,6 +1205,7 @@ impl<T> TcbDeque<T> {
         }
         self.buf = next;
         self.head = 0;
+        Ok(())
     }
     pub fn push_back(&mut self, value: T) {
         self.grow_if_full();
@@ -1262,6 +1318,17 @@ impl<T> TcbDeque<T> {
         self.len -= 1;
         Some(value)
     }
+    /// Put `value` at logical `index`, shifting the tail up
+    /// (`VecDeque::insert` parity). Panics past the end.
+    pub fn insert(&mut self, index: usize, value: T) {
+        assert!(index <= self.len, "TcbDeque insert out of bounds");
+        self.push_back(value);
+        let cap = self.buf.capacity();
+        for i in (index + 1..self.len).rev() {
+            let (a, b) = ((self.head + i - 1) % cap, (self.head + i) % cap);
+            self.buf.as_mut_slice().swap(a, b);
+        }
+    }
     pub fn contains(&self, value: &T) -> bool
     where
         T: PartialEq,
@@ -1350,6 +1417,11 @@ pub struct TcbDequeIter<'a, T> {
     deque: &'a TcbDeque<T>,
     index: usize,
     end: usize,
+}
+impl<T> Clone for TcbDequeIter<'_, T> {
+    fn clone(&self) -> Self {
+        Self { ..*self }
+    }
 }
 impl<'a, T> Iterator for TcbDequeIter<'a, T> {
     type Item = &'a T;

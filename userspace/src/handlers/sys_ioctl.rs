@@ -170,6 +170,8 @@ impl narf_filesystem::NetNs for CallerNetNs {
 
 pub(super) struct DeviceIoctlContext {
     nonblocking: bool,
+    /// The call came through an entry point of the i386 ABI.
+    compat: bool,
     /// The descriptor's access mode allows writing (`FMODE_WRITE`).
     writable: bool,
     /// The mount that the descriptor was opened on takes no changes.
@@ -201,6 +203,7 @@ impl DeviceIoctlContext {
     pub(super) fn new(status_flags: u32) -> Self {
         Self {
             nonblocking: status_flags & crate::fd::O_NONBLOCK != 0,
+            compat: false,
             writable: crate::fd::opened_for_writing(status_flags),
             mount_read_only: false,
             restart_deadline_ns: core::sync::atomic::AtomicU64::new(0),
@@ -319,6 +322,10 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
         current_address_space().map(|space| space.identity())
     }
 
+    fn next_mapped(&self, start: u64, end: u64) -> Option<u64> {
+        current_address_space()?.next_mapped(start, end)
+    }
+
     fn remote_mm(&self) -> Option<Arc<dyn narf_filesystem::RemoteMm>> {
         current_address_space()
             .map(|space| Arc::new(GrabbedMm(space)) as Arc<dyn narf_filesystem::RemoteMm>)
@@ -326,6 +333,9 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
 
     fn nonblocking(&self) -> bool {
         self.nonblocking
+    }
+    fn in_compat_syscall(&self) -> bool {
+        self.compat
     }
     fn writable(&self) -> bool {
         self.writable
@@ -2658,6 +2668,7 @@ pub(crate) fn sys_ioctl(ctx: &mut dyn TrapContext) {
     }
 
     let mut ioctl_context = DeviceIoctlContext::new(status_flags);
+    ioctl_context.compat = ctx.in_ia32_syscall();
     ioctl_context.mount_read_only = file_want_write(file.as_deref()).is_err();
     let ioctl_result = poll_blocking(ops.ioctl_user_scoped(cmd, arg as u64, &ioctl_context))
         .unwrap_or(Err(narf_filesystem::FsError::WouldBlock));
@@ -3316,6 +3327,7 @@ mod pin_tests {
                 }
                 let context = DeviceIoctlContext {
                     nonblocking: false,
+                    compat: false,
                     writable: true,
                     mount_read_only: false,
                     restart_deadline_ns: core::sync::atomic::AtomicU64::new(0),

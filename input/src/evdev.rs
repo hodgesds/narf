@@ -37,6 +37,7 @@ use core::task::{Context, Poll, Waker};
 use narf_lib::readiness::Readiness;
 use narf_lib::shared_alloc::{shared_clone, SharedAllocScope};
 use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::tcb_map::TcbChunks;
 use narf_time::timer::{jiffies, msecs_to_jiffies, timer_reduce, TimerList, TimerRef};
 
 use crate::ff::FfDevice;
@@ -340,6 +341,7 @@ pub mod key {
     pub const KEY_STOPCD: u16 = 166;
     pub const KEY_BRIGHTNESSDOWN: u16 = 224;
     pub const KEY_BRIGHTNESSUP: u16 = 225;
+    pub const KEY_CAMERA: u16 = 212;
     pub const KEY_SEARCH: u16 = 217;
 }
 
@@ -1296,7 +1298,7 @@ struct DeviceNodeInner {
     /// following, inherited by the first client to open (boot-time
     /// key/lid priming).
     backlog: alloc::collections::VecDeque<EvdevEvent>,
-    clients: Vec<ClientRing>,
+    clients: TcbChunks<ClientRing>,
     /// The client holding `EVIOCGRAB` (`evdev->grab`), by slot.
     grab: Option<usize>,
     /// Input-core device state for the `EVIOCG*` state ioctls.
@@ -1319,7 +1321,7 @@ impl DeviceNodeInner {
     fn new(caps: &mut DeviceCaps) -> Self {
         Self {
             backlog: alloc::collections::VecDeque::with_capacity(RING_CAP),
-            clients: Vec::new(),
+            clients: TcbChunks::new(),
             grab: None,
             state: DeviceState::new(caps),
             keymap: core::mem::take(&mut caps.keymap),

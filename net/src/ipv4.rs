@@ -40,7 +40,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::iface;
 use crate::pkt::{
@@ -183,7 +183,7 @@ pub fn bind_address(
         gateway,
         dns: dns_vec,
     };
-    let mut g = BINDINGS.lock();
+    let mut g = lock_with_spare(|| BINDINGS.lock(), 1);
     g.retain(|b| b.iface_name != iface_name);
     g.push(binding);
 }
@@ -277,6 +277,7 @@ pub fn ipv4_send(
             dst.0,
         );
     }
+    frame[ETH_HDR_LEN + 8] = crate::ip_sysctl::default_ttl(snap.net_ns_id);
     frame[ETH_HDR_LEN + IPV4_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN + payload.len()]
         .copy_from_slice(payload);
     set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + IPV4_HDR_LEN]);

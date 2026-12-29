@@ -1593,10 +1593,8 @@ fn dump_fib4(d: &mut Dump<'_>) -> Result<(), i32> {
             return Err(ENOENT);
         }
     }
-    if !filter.dump_routes {
-        // Only cached exceptions (RTM_F_CLONED); NARF keeps no PMTU/redirect
-        // exception routes.
-        return Ok(());
+    if !filter.dump_routes || d.place.begun {
+        return dump_cached4(d, &filter);
     }
     let flags = filter.entry_flags();
     let only = (filter.table_id != 0).then_some(filter.table_id);
@@ -1618,7 +1616,37 @@ fn dump_fib4(d: &mut Dump<'_>) -> Result<(), i32> {
             push_alias(d, &filter, flags, &alias, &mut numbers)?;
         }
     }
-    Ok(())
+    d.place.begun = true;
+    dump_cached4(d, &filter)
+}
+
+/// `fib_dump_info_fnhe`: the destinations whose path MTU is known, each as a route of
+/// its own.
+fn dump_cached4(d: &mut Dump<'_>, filter: &FibDumpFilter) -> Result<(), i32> {
+    /// So many destinations at a time.
+    const TAKEN: usize = 32;
+    if !filter.dump_exceptions {
+        return Ok(());
+    }
+    let flags = filter.entry_flags();
+    let mut numbers = Numbers::new(d.net_ns_id);
+    loop {
+        let found = crate::ip_pmtu::behind(d.net_ns_id, d.place.last, TAKEN);
+        if found.is_empty() {
+            return Ok(());
+        }
+        for (place, dst, known) in found {
+            let cached = super::cached4::Cached::of(d.net_ns_id, dst, known)
+                .filter(|cached| filter.table_id == 0 || filter.table_id == cached.table)
+                .and_then(|cached| Some((numbers.of(&cached.iface)?, cached)))
+                .filter(|(oif, cached)| filter.matches(cached.protocol, RTN_UNICAST, *oif));
+            if let Some((oif, cached)) = cached {
+                d.push(cached.message(oif, d.seq), flags)?;
+            }
+            d.place.last = Some(place);
+        }
+        d.reader.cond_resched();
+    }
 }
 
 /// `fn_trie_dump_leaf` for one route, if `filter` lets it pass.
@@ -1713,6 +1741,7 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
                     table: *table,
                     kind: RTN_UNICAST,
                     rtm_flags: RTM_F_CLONED,
+                    metrics: Default::default(),
                     mtu: *mtu,
                     hops: &[Hop6 {
                         route,
@@ -1765,6 +1794,7 @@ fn group_messages(
             table: group.table,
             kind: group.kind,
             rtm_flags: 0,
+            metrics: group.metrics,
             mtu: None,
             hops,
             packets: None,
@@ -2348,8 +2378,13 @@ pub fn addrlabel_apply(net_ns_id: u64, request: &[u8], add: bool) -> Result<(), 
         at += len.next_multiple_of(4);
     }
     let prefix = prefix.ok_or(EINVAL)?;
-    let mut tables = ADDRLABELS.lock();
-    let entries = tables.entry(net_ns_id).or_insert_with(addrlabel_defaults);
+    // The initial namespace may have any number.
+    let mut tables = narf_lib::sync::lock_with_spare_in(
+        || ADDRLABELS.lock(),
+        |tables| tables.get_or_insert_with(net_ns_id, addrlabel_defaults),
+        1,
+    );
+    let entries = tables.get_or_insert_with(net_ns_id, addrlabel_defaults);
     if add {
         let label = label.ok_or(EINVAL)?;
         let full = net_ns_id != 0 && entries.len() >= MAX_ADDRLABELS;

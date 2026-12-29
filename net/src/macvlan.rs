@@ -33,7 +33,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare_in, IrqSafeSpinLock};
 
 use crate::iface::{self, DevUid, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
@@ -331,7 +331,7 @@ fn register(
     let uid = iface::uid_of(&name).ok_or(ENODEV)?;
     let key: Arc<str> = Arc::from(name.as_str());
     {
-        let mut state = port.state.lock();
+        let mut state = lock_with_spare_in(|| port.state.lock(), |state| &mut state.vlans, 1);
         state.passthru = passthru;
         state.vlans.push(Vlan {
             id,
@@ -535,8 +535,11 @@ pub(crate) fn transfer_features(name: &str, lower: &NetIfaceSnapshot) {
 
 /// The kernel's own names of the devices of `port`.
 fn names_on(port: &Port) -> Vec<Arc<str>> {
-    let state = port.state.lock();
-    state.vlans.iter().map(|vlan| vlan.name.clone()).collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || port.state.lock(),
+        |state| state.vlans.len(),
+        |state, names| names.extend(state.vlans.iter().map(|vlan| vlan.name.clone())),
+    )
 }
 
 /// `macvlan_device_event`.
@@ -643,20 +646,24 @@ pub(crate) fn put(out: &mut Vec<u8>, kind: u16, payload: &[u8]) {
 /// `macvlan_fill_info`.
 fn macvlan_fill_info(name: &str) -> Option<Vec<u8>> {
     let (id, _, port) = by_name(name)?;
+    let sources: Vec<_> = narf_lib::sync::snapshot_pre_reserved(
+        || port.state.lock(),
+        |state| state.sources_of(id).count(),
+        |state, sources| sources.extend(state.sources_of(id)),
+    );
+    let mut data = Vec::new();
+    for addr in &sources {
+        put(&mut data, IFLA_MACVLAN_MACADDR, addr);
+    }
+    let count = sources.len() as u32;
+    let mut out = Vec::with_capacity(data.len() + 128);
     let state = port.state.lock();
     let vlan = state.vlan(id)?;
-    let mut out = Vec::new();
     put(&mut out, IFLA_MACVLAN_MODE, &vlan.mode.to_ne_bytes());
     put(&mut out, IFLA_MACVLAN_FLAGS, &vlan.flags.to_ne_bytes());
-    let sources = state.sources_of(id);
-    let count = sources.len() as u32;
     put(&mut out, IFLA_MACVLAN_MACADDR_COUNT, &count.to_ne_bytes());
     if count > 0 {
-        let mut nest = Vec::new();
-        for addr in sources {
-            put(&mut nest, IFLA_MACVLAN_MACADDR, &addr);
-        }
-        put(&mut out, IFLA_MACVLAN_MACADDR_DATA, &nest);
+        put(&mut out, IFLA_MACVLAN_MACADDR_DATA, &data);
     }
     let (wanted, used) = (vlan.bc_queue_len_req, state.bc_queue_len_used);
     put(&mut out, IFLA_MACVLAN_BC_QUEUE_LEN, &wanted.to_ne_bytes());
