@@ -265,6 +265,11 @@ pub fn sys_mq_open(ctx: &mut dyn TrapContext) {
         Some((owner, group)) => crate::handlers::accessor_for_inode(task, owner, group),
         None => crate::handlers::current_accessor(task),
     };
+    // The queue is made with a lock held: the memory cgroup has room before that.
+    if !fd::room_to_open(task, 1) {
+        ctx.set_return(err(ENOMEM));
+        return;
+    }
     let file = match mqueuefs::open(
         ns,
         &name,

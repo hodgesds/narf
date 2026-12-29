@@ -842,8 +842,8 @@ fn open_files() -> Result<(), &'static str> {
     check(refused == ENOMEM, "a file past memory.max is not ENOMEM")
 }
 
-/// Past `memory.max` a call that makes a file, a pipe or a timer makes nothing, and has the
-/// errno that Linux has for it.
+/// Past `memory.max` a call that makes a file, a message queue, a pipe or a timer makes
+/// nothing, and has the errno that Linux has for it.
 fn new_files_past_the_limit() -> Result<(), &'static str> {
     const CLOCK_MONOTONIC: u64 = 1;
     let mut out = [0u32; 2];
@@ -859,6 +859,8 @@ fn new_files_past_the_limit() -> Result<(), &'static str> {
             a3(u64::MAX, core::ptr::from_ref(&mask) as u64, 8, 0),
             -12,
         ),
+        // `newque`: ENOMEM.
+        (Syscall::Msgget, a1(0, 0o1600), -12),
         // `create_pipe_files`: ENFILE.
         (Syscall::Pipe2, a1(to, 0), -23),
         // `__shmem_get_inode`: ENOSPC.
