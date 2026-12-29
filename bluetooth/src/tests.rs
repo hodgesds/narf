@@ -175,12 +175,13 @@ fn smoke_controller_bringup_drives_mandatory_sequence() -> TestResult {
         0x00,
         &[0x04, 0x0C, 0x02],
     ));
-    // LE features (§7.8.3), the last bring-up read.
-    lt.enqueue_event(make_command_complete(
+    // LE features (§7.8.3) and states (§7.8.27), the last bring-up reads.
+    for opcode in [
         op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
-        0x00,
-        &[0; 8],
-    ));
+        op::HCI_LE_READ_SUPPORTED_STATES,
+    ] {
+        lt.enqueue_event(make_command_complete(opcode, 0x00, &[0; 8]));
+    }
 
     let controller = Controller::new(lt.clone());
     let cap = bootstrap_bluetooth_authority();
@@ -226,6 +227,7 @@ fn smoke_controller_bringup_drives_mandatory_sequence() -> TestResult {
         op::HCI_READ_LOCAL_NAME,
         op::HCI_READ_CLASS_OF_DEVICE,
         op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
+        op::HCI_LE_READ_SUPPORTED_STATES,
     ];
     if sent.len() != want.len() {
         return TestResult::Fail("wrong number of commands emitted");
@@ -741,14 +743,20 @@ fn smoke_smp_initiator_just_works_walk() -> TestResult {
         return TestResult::Fail("should be in Done once the link is encrypted");
     }
 
-    // Re-feeding a PDU after Done → Protocol error.
+    // A PDU after Done is dropped, but a key that nobody waits for is not.
     let extra = crate::smp::Pdu {
         code: SMP_PAIRING_RANDOM,
         payload: vec![0u8; 16],
     };
-    match init.feed(&extra) {
-        Err(PairingError::Protocol) => {}
-        _ => return TestResult::Fail("post-Done feed should be Protocol error"),
+    if init.feed(&extra) != Ok(Vec::new()) || init.state != PairingState::Done {
+        return TestResult::Fail("a PDU out of turn changed a pairing that is done");
+    }
+    let key = crate::smp::Pdu {
+        code: crate::smp::SMP_SIGNING_INFORMATION,
+        payload: vec![0u8; 16],
+    };
+    if init.feed(&key) != Err(PairingError::KeyRejected) {
+        return TestResult::Fail("a key that was not agreed on was taken");
     }
     TestResult::Pass
 }
@@ -1256,6 +1264,70 @@ fn smoke_smp_just_works_waits_for_the_user() -> TestResult {
 }
 kernel_test_in!("bluetooth/smp", smoke_smp_just_works_waits_for_the_user);
 
+/// A peer that has what this side handed out over another channel pairs with
+/// the key pair that it is about, in either role, and gets an authenticated
+/// key. One that only says so pairs as the capabilities allow (Linux
+/// `sc_send_public_key`, `sc_select_method`).
+fn smoke_smp_local_oob_data() -> TestResult {
+    use crate::smp::{
+        Initiator, IoCapability, LocalOob, PairingMethod, PairingState, Responder, ResponderState,
+    };
+
+    let none = IoCapability::NoInputNoOutput;
+    for holder_starts in [true, false] {
+        let crypto = GateCrypto::new(0xC0);
+        let Some(local) = LocalOob::draw(&crypto, false) else {
+            return TestResult::Fail("no local data");
+        };
+        let data = local.data(&crypto);
+        let mut i = Initiator::with_io_capability(GateCrypto::new(0xA0), [1; 7], [2; 7], none);
+        let mut r = Responder::with_io_capability(GateCrypto::new(0xB0), [1; 7], [2; 7], none);
+        if holder_starts {
+            i.set_peer_oob(data);
+            r.set_local_oob(local);
+        } else {
+            i.set_local_oob(local);
+            r.set_peer_oob(data);
+        }
+        let mut to_r = alloc::vec![i.start()];
+        for _ in 0..6 {
+            let mut to_i = Vec::new();
+            for pdu in core::mem::take(&mut to_r) {
+                match r.feed(&pdu) {
+                    Ok(out) => to_i.extend(out),
+                    Err(_) => return TestResult::Fail("the responder refused"),
+                }
+            }
+            for pdu in to_i {
+                match i.feed(&pdu) {
+                    Ok(out) => to_r.extend(out),
+                    Err(_) => return TestResult::Fail("the initiator refused"),
+                }
+            }
+        }
+        if i.method != PairingMethod::OutOfBand
+            || i.state != PairingState::AuthComplete
+            || r.state != ResponderState::AuthComplete
+            || i.ltk != r.ltk
+        {
+            return TestResult::Fail("the two sides did not pair with the data");
+        }
+    }
+
+    // Nothing was handed out here.
+    let mut r = Responder::with_io_capability(GateCrypto::new(0xB0), [1; 7], [2; 7], none);
+    let mut i = Initiator::with_io_capability(GateCrypto::new(0xA0), [1; 7], [2; 7], none);
+    i.set_peer_oob(crate::smp::OobData {
+        hash: [1; 16],
+        randomizer: [2; 16],
+    });
+    if r.feed(&i.start()).is_err() || r.method != PairingMethod::JustWorks {
+        return TestResult::Fail("data that nobody handed out decided about the method");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bluetooth/smp", smoke_smp_local_oob_data);
+
 /// What either role makes of a peer with `io`, `auth_req` and `key_size`,
 /// itself with `own_io` on a link that needs `level`.
 fn judge_features(
@@ -1313,8 +1385,21 @@ fn smoke_smp_protection_is_given_or_refused() -> TestResult {
         (none, BT_SECURITY_HIGH, display as u8, mitm, refused),
         (display, BT_SECURITY_HIGH, none as u8, plain, refused),
         (display, BT_SECURITY_HIGH, display as u8, plain, compare),
-        // Without Secure Connections there is no pairing.
-        (none, BT_SECURITY_MEDIUM, none as u8, AUTH_BONDING, refused),
+        // Without Secure Connections, two displays cannot compare numbers.
+        (
+            none,
+            BT_SECURITY_MEDIUM,
+            none as u8,
+            AUTH_BONDING,
+            just_works,
+        ),
+        (
+            display,
+            BT_SECURITY_HIGH,
+            display as u8,
+            AUTH_BONDING,
+            refused,
+        ),
     ] {
         let peer = PairingFeatureExchange {
             io_capability: peer_io,
@@ -1619,8 +1704,9 @@ fn smoke_smp_keys_as_offered() -> TestResult {
     if r.peer_irk != Some(me.irk) || r.peer_identity_addr != Some(me.address) || !r.bonded {
         return TestResult::Fail("the identity did not reach the peer as it is");
     }
-    // IdKey and Sign from the initiator, Sign from the responder.
-    if agreed != [0x06, 0x04] || sent != 4 {
+    // IdKey and Sign from the initiator, Sign from the responder. Both also
+    // offer EncKey, which Secure Connections do not hand out.
+    if agreed != [0x07, 0x05] || sent != 4 {
         return TestResult::Fail("other keys were exchanged than offered");
     }
     let loose = KeyOffer {
@@ -6330,12 +6416,13 @@ fn seed_bringup_sequence(lt: &LoopbackTransport, bd_addr: [u8; 6]) {
         0x00,
         &[0x04, 0x0C, 0x02],
     ));
-    // LE features (§7.8.3), the last bring-up read.
-    lt.enqueue_event(make_command_complete(
+    // LE features (§7.8.3) and states (§7.8.27), the last bring-up reads.
+    for opcode in [
         op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
-        0x00,
-        &[0; 8],
-    ));
+        op::HCI_LE_READ_SUPPORTED_STATES,
+    ] {
+        lt.enqueue_event(make_command_complete(opcode, 0x00, &[0; 8]));
+    }
 }
 
 /// `bring_up_all` is what turns a registered transport into a usable
