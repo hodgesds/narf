@@ -1823,9 +1823,22 @@ instance domain at the implementation entry (`enter_instance` /
 `scope_future`). On a stackful task, as every system call is, the
 scope may span a sleep: the domain goes with the task. Elsewhere it
 pins the CPU. A FRAME file's retained state is shared-heap and
-FRAME-reachable from every scope. The census in
+FRAME-reachable from every scope. What the caller keeps leaves the
+domain as shared memory: the file (`shared_file`), a mapping's frame
+list and owner (`shared_mmap_backing`, `shared_lifetime`, and
+`driver_lifetime` for the owner in `mmap_published`), and a returned
+buffer (`shared_vec`, an error and no panic when there is no memory).
+What the file keeps goes into one `InstanceOwned`, which is dropped in
+the instance domain. A `Drop` body cannot do that: the fields of a file
+are dropped after it, when its scope has ended. The census in
 `docs/BUILTIN_DOMAIN_SCOPING.md` ends at zero undeclared. See
 `filesystem/src/ioctl_domain.rs`.
+What a file of the block family (`DRIVER_1`: disks, loop, zram, nbd,
+device-mapper, sg, NVMe, MTD) allocates in its instance scope is shared memory:
+an ioctl there leaves behind a disk, a partition, a mapping table or a request,
+which filesystems, swap, the block workers and sysfs use in domains of their
+own. The rights are the instance's all the same, and key material takes itself
+out (`narf_memory::OwnAllocScope`). Every other instance keeps its own memory.
 `caller_file(fd: i32) -> Result<Arc<dyn FileOps>, FsError>` is the lookup for a
 request that names a descriptor and arrives without an `IoctlContext`, such as
 a netlink message: the calling process's table, `BadFd` for a descriptor that is
@@ -4487,6 +4500,11 @@ exporter's `FileOps::inode_attrs` returns such an inode.
 `dma_buf_ops.vmap`: `DmaBufVmap::write(offset, data)` stores into the buffer,
 wherever its exporter keeps it, until the mapping is dropped. The default,
 `None`, is for an exporter whose buffer is the RAM that `mmap_backing` returns.
+The importer is another driver, in another domain. An exporter with an instance
+domain passes the future through `ioctl_domain::scope_vmap(domain, future)`: the
+mapping it gives out has a shared header, and each `write` and the drop enter
+the exporter's domain. Data in the importer's own memory is copied through a
+shared buffer of at most 16 KiB on the way.
 
 An exporter owns one `DmaBufObject` per underlying buffer, shared by every fd
 and handle naming that buffer, and forwards `FileOps::ioctl_user` to
@@ -5142,7 +5160,9 @@ link target plus live offset, status flags, mount ID, and inode identity, so
 carries the open file itself (`ProcFdSnapshot::file`), and `fdinfo/<fd>` ends
 with whatever that file's `FileOps::show_fdinfo` writes — Linux's
 `file_operations::show_fdinfo`, which DRM device files use for the
-`drm-*` usage keys. The default writes nothing.
+`drm-*` usage keys. The default writes nothing. A file with an instance domain
+uses `ioctl_domain::scope_fdinfo(domain, out, show)`: `show` writes its lines in
+that domain, and the reader's text grows in shared memory.
 `procfs::current_process_id()` and `procfs::process_comm(pid)` expose the
 caller's process id and a process's name to drivers through the same hooks
 procfs reads them with.
@@ -5238,6 +5258,8 @@ derive protocol in-use, TIME-WAIT, and allocation counts from the same
 namespace-scoped socket snapshots as the protocol tables. The `mem` fields are the
 pages of a protocol in all namespaces, and `orphan` its closed connections
 (`narf_net::sk_mem`, `narf_net::tcp::mem`).
+The `Tcp` line of `/proc/net/snmp` has the counters of the namespace
+(`narf_lib::sysctl::tcp_mib`, `narf_net::tcp::snmp`).
 `/proc/net/netstat` emits positionally paired `TcpExt`, `IpExt`, and
 `MPTcpExt` header/value rows; `TcpExt` has every Linux column, 0 where NARF
 does not count. It consumes the namespace-scoped SNMP snapshot and leaves unavailable
@@ -5535,7 +5557,8 @@ coverage are recorded in
 
 `procfs::sys_net` serves `/proc/sys/net`. The keys below `conf/<device>/` are a
 device's, and those that the socket layer registers for itself
-(`net/core/rps_default_mask`, `net/ipv4/ping_group_range`,
+(`net/core/rps_default_mask`, `net/core/somaxconn`, `net/ipv4/ping_group_range`,
+`net/ipv4/tcp_*` but `tcp_mem` and `tcp_max_orphans`,
 `net/vsock/child_ns_mode`) are its reader's network
 namespace's; the others hold for the machine, where Linux has them once for each
 network namespace. `net/ipv6/conf` is that of the namespace whose task opens a file:

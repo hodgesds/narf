@@ -2877,10 +2877,8 @@ fn handle_tcp6(
     segment: &[u8],
     csum_unnecessary: bool,
 ) -> bool {
-    if segment.len() < crate::pkt_tcp::TCP_HDR_MIN {
-        return true;
-    }
     if !csum_unnecessary && pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_TCP, segment) != 0 {
+        crate::tcp::snmp::received_corrupt(net_ns_id, segment);
         return true;
     }
     let dif = crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0);

@@ -40,7 +40,7 @@
 //! least `MIN_PERIOD_SIZE` (64 bytes), 1..=1024 periods, 1..=2
 //! channels.
 
-use alloc::{boxed::Box, sync::Arc, vec};
+use alloc::{boxed::Box, vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::format::{ChannelCount, HwParams, SampleFormat, SampleRate};
@@ -103,7 +103,7 @@ pub fn register_if_enabled(cmdline: &str) -> Option<u32> {
             playback_count: 1,
             capture_count: 1,
         },
-        Arc::new(DummyCard),
+        narf_lib::sync::shared_arc(DummyCard),
     ))
 }
 

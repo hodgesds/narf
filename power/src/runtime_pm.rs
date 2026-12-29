@@ -43,6 +43,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 
+use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{TcbString, TcbVec};
 
@@ -125,6 +126,11 @@ pub type RpmFuture<'a> = Pin<Box<dyn Future<Output = Result<(), RpmError>> + Sen
 /// to the caller without suspending. Implementations never retain an
 /// IRQ-safe lock across an await.
 pub trait RuntimePmOps: Send + Sync {
+    /// The protection domain of the driver's state, which the core enters
+    /// around every callback ([`DomainId::FRAME`]: none).
+    fn domain(&self) -> DomainId {
+        DomainId::FRAME
+    }
     fn runtime_suspend(&self) -> RpmFuture<'_>;
     fn runtime_resume(&self) -> RpmFuture<'_>;
     fn runtime_idle(&self) -> RpmFuture<'_> {
@@ -271,7 +277,11 @@ impl RuntimePmDevice {
         env: Arc<dyn RpmEnv>,
     ) -> Arc<Self> {
         let no_callbacks = ops.is_none();
-        Arc::new(Self {
+        if let Some(ops) = &ops {
+            narf_memory::debug_assert_shared(&**ops);
+        }
+        // The core's work and timer tasks, sysfs and the children hold it.
+        narf_lib::sync::shared_arc(Self {
             name: TcbString::copy_from_str(name),
             ops,
             parent,
@@ -992,7 +1002,7 @@ impl RuntimePmDevice {
         };
         if let Some(ops) = callback {
             let guard = Notification(self);
-            let result = ops.runtime_idle().await;
+            let result = crate::callback::future(ops.domain(), || ops.runtime_idle()).await;
             drop(guard);
             result?;
         }
@@ -1064,7 +1074,9 @@ impl RuntimePmDevice {
                 };
                 let guard = Transition(self);
                 let result = match &ops {
-                    Some(ops) => map_callback(ops.runtime_suspend().await),
+                    Some(ops) => map_callback(
+                        crate::callback::future(ops.domain(), || ops.runtime_suspend()).await,
+                    ),
                     None => Ok(()),
                 };
                 core::mem::forget(guard);
@@ -1216,7 +1228,9 @@ impl RuntimePmDevice {
                 };
                 let guard = Transition(self);
                 let result = match &ops {
-                    Some(ops) => map_callback(ops.runtime_resume().await),
+                    Some(ops) => map_callback(
+                        crate::callback::future(ops.domain(), || ops.runtime_resume()).await,
+                    ),
                     None => Ok(()),
                 };
                 core::mem::forget(guard);

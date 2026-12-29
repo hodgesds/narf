@@ -32,7 +32,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Context, Poll, Waker};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_power::device_pm::DevicePmError;
 use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture};
 
@@ -89,7 +89,7 @@ struct Entry {
 }
 
 /// The domains with a running task.
-static DOMAINS: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static DOMAINS: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
 
 pub(crate) type TaskFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 

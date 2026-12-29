@@ -415,8 +415,8 @@ So the surface is small and grows deliberately. Today:
 | `narf_acpi_find_devices_by_hid` | `(*const u8, usize, *mut u8, usize, *mut usize, *mut usize) -> i32` | NUL-separated device paths matching a HID; null buffer + len 0 is a size query; requires `PlatformDriver` |
 | `narf_acpi_register_notify_handler` | `(*const u8, usize, usize, u64) -> i32` | subscribe a handler to ACPI notify events on a path; `-ENODEV` unknown path, `-EEXIST` duplicate; requires `PlatformDriver` |
 | `narf_acpi_unregister_notify_handler` | `(*const u8, usize, usize) -> i32` | remove a notify subscription; `-ENODEV` when absent; requires `PlatformDriver` |
-| `narf_led_register` | `(*const u8, usize, u32, usize, usize, usize, u64, *const u8, usize) -> i32` | publish an LED with set/get/trigger callbacks and an optional default trigger; requires `PlatformDriver` |
-| `narf_led_unregister` | `(*const u8, usize) -> i32` | remove an LED, single-color or multicolor (driven off first); `-ENODEV` when absent; requires `PlatformDriver` |
+| `narf_led_register` | `(*const u8, usize, u32, usize, usize, usize, u64, *const u8, usize) -> i32` | publish an LED with set/get/trigger callbacks and an optional default trigger (if the name is taken, as `<name>_1` and so on); requires `PlatformDriver` |
+| `narf_led_unregister` | `(*const u8, usize) -> i32` | remove an LED, single-color or multicolor, by the name it was registered with (driven off first); `-ENODEV` when absent; requires `PlatformDriver` |
 | `narf_led_register_multicolor` | `(*const u8, usize, *const u32, usize, u32, usize, u64, *const u8, usize) -> i32` | publish a multicolor LED: name, `LED_COLOR_ID_*` channel table, max brightness, `set_channels(cookie, levels, n)`, cookie, optional default trigger; sysfs gains `multi_index` / `multi_intensity`; requires `PlatformDriver` |
 | `narf_led_register_trigger` | `(*const u8, usize, usize, u64) -> i32` | publish a trigger: `compute(cookie, value, max) -> level`; requires `PlatformDriver` |
 | `narf_led_unregister_trigger` | `(*const u8, usize) -> i32` | remove a trigger; `-EBUSY` while LEDs use it; requires `PlatformDriver` |

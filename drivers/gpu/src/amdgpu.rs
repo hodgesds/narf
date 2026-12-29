@@ -3911,7 +3911,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             device.id.subsystem_id,     // cfg offset 0x2E, populated at ECAM probe
             vbios_version,
         );
-        crate::drm_registry::register_drm_card(alloc::sync::Arc::new(amdgpu_card));
+        crate::drm_registry::register_drm_card(narf_lib::sync::shared_arc(amdgpu_card));
     } else {
         use core::fmt::Write as _;
         let _ = writeln!(
@@ -3925,6 +3925,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // current scaffold doesn't do — registered as best-effort.
     narf_power::device_pm::register_device_pm_hibernation(
         "amdgpu",
+        crate::domain::GRAPHICS,
         amdgpu_suspend_handler,
         amdgpu_resume_handler,
         narf_power::device_pm::HibernationFns {

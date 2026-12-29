@@ -79,8 +79,8 @@ surfaces with a step that executes wherever the machine allows it
 and prints `SKIP` with the reason where it does not.
 
 The pre-existing smokes also assert less than the contract:
-`smoke_domain_heap_cross_domain_access_faults` checks only the
-fault vector, not the `PF_PK`/`PF_W` error-code bits, and nothing
+`smoke_domain_heap_cross_domain_access_faults` checks a read alone
+(vector, `PF_P` and `PF_PK`), not a write with `PF_W`, and nothing
 checked WD-only versus AD semantics or the per-CPU CR4 cache.
 
 ## The instrument

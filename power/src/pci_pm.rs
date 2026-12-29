@@ -72,7 +72,8 @@ use narf_bus::pci_fixup::Pass;
 use narf_bus::pci_state::{PortPower, SavedPciState};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
 use narf_lib::tcb_arena::TcbVec;
 
 use crate::device_pm::{DevicePmError, DevicePmOps, HibernationFns, PmFn};
@@ -572,6 +573,7 @@ impl PciDevPm {
     }
 
     fn build(cap: Cap<BusDeviceCap, Write>, device: BusDevice) -> Arc<Self> {
+        let _shared = SharedAllocScope::enter();
         let io: Arc<dyn PciSleepIo> = Arc::new(EcamSleepIo::new(cap, device));
         let bridge = narf_bus::pci::bridge_bus_range(&device).is_some();
         let platform: Arc<dyn PciPlatformWake> =
@@ -589,6 +591,9 @@ impl PciDevPm {
         platform: Option<Arc<dyn PciPlatformWake>>,
         power_manageable: bool,
     ) -> Arc<Self> {
+        // The transitions, the PME poll, the ACPI notifiers and sysfs use the
+        // function, each in its own protection domain.
+        let _shared = SharedAllocScope::enter();
         // pci_pm_init: D1 / D2 support only without pci_no_d1d2 (here the
         // parent bridge's; the function's own quirk is set afterwards and
         // then gates the transitions).
@@ -936,6 +941,9 @@ impl PciDevPm {
 
     /// The function's `pm_request_resume` for a PME found by polling.
     pub fn set_resume_request(&self, request: Option<Arc<dyn Fn() + Send + Sync>>) {
+        if let Some(request) = &request {
+            narf_memory::debug_assert_shared(&**request);
+        }
         *self.resume_request.lock() = request;
     }
 
@@ -946,7 +954,7 @@ impl PciDevPm {
         *self.runtime.lock() = rpm.map(Arc::downgrade);
         let request: Option<Arc<dyn Fn() + Send + Sync>> = rpm.map(|rpm| {
             let rpm = Arc::downgrade(rpm);
-            Arc::new(move || {
+            shared_arc(move || {
                 if let Some(rpm) = rpm.upgrade() {
                     let _ = rpm.request_resume();
                 }
@@ -1847,6 +1855,13 @@ impl PciSystemPm {
         &self.pci
     }
 
+    /// One callback of the driver, in the driver's domain; the bus layer's
+    /// own work keeps the caller's rights.
+    fn with_driver<R>(&self, call: impl FnOnce(&dyn DevicePmOps) -> R) -> R {
+        let _scope = crate::callback::scope(self.driver.domain());
+        call(&*self.driver)
+    }
+
     fn driver_left_low_power(&self) -> bool {
         !self.async_prepared && self.pci.driver_left_low_power()
     }
@@ -1867,7 +1882,7 @@ impl DevicePmOps for PciSystemPm {
     /// function that has to be resumed first does not get it. The core then
     /// applies its runtime-suspended and may-wakeup gates below.
     fn prepare(&self) -> Result<bool, DevicePmError> {
-        if !self.driver.prepare()? || self.pci.pci_dev_need_resume() {
+        if !self.with_driver(|driver| driver.prepare())? || self.pci.pci_dev_need_resume() {
             return Ok(false);
         }
         self.pci.pci_dev_adjust_pme();
@@ -1880,24 +1895,24 @@ impl DevicePmOps for PciSystemPm {
     }
     /// `device_may_wakeup(&dev->dev)`.
     fn may_wakeup(&self) -> bool {
-        self.pci.device_may_wakeup() || self.driver.may_wakeup()
+        self.pci.device_may_wakeup() || self.with_driver(|driver| driver.may_wakeup())
     }
     /// `pci_pm_suspend` (the device is runtime-resumed first in Linux).
     fn suspend(&self) -> PmResult {
         self.pci.begin_sleep();
         self.pci.suspend_ptm();
-        self.driver.suspend()
+        self.with_driver(|driver| driver.suspend())
     }
     /// `pci_pm_suspend_late`.
     fn suspend_late(&self) -> PmResult {
         self.pci.bus_suspend_late();
-        self.driver.suspend_late()
+        self.with_driver(|driver| driver.suspend_late())
     }
     /// `pci_pm_suspend_noirq`: the driver's callback, then the state saved
     /// unless the driver did, `pci_prepare_to_sleep`, and the state marked
     /// unknown.
     fn suspend_noirq(&self) -> PmResult {
-        self.driver.suspend_noirq()?;
+        self.with_driver(|driver| driver.suspend_noirq())?;
         if !self.driver_left_low_power() {
             self.pci.bus_suspend_noirq();
         }
@@ -1907,65 +1922,65 @@ impl DevicePmOps for PciSystemPm {
     /// driver's callback.
     fn resume_noirq(&self) -> PmResult {
         self.pci.bus_resume_noirq();
-        self.driver.resume_noirq()
+        self.with_driver(|driver| driver.resume_noirq())
     }
     /// `pci_pm_resume_early` (`pm_generic_resume_early`).
     fn resume_early(&self) -> PmResult {
-        self.driver.resume_early()
+        self.with_driver(|driver| driver.resume_early())
     }
     /// `pci_pm_resume`: wake off again, then the driver's callback.
     fn resume(&self) -> PmResult {
         self.pci.bus_resume();
-        self.driver.resume()
+        self.with_driver(|driver| driver.resume())
     }
     /// `pci_pm_complete`.
     fn complete(&self) {
         self.pci.bus_complete();
-        self.driver.complete();
+        self.with_driver(|driver| driver.complete());
     }
     /// `pci_pm_freeze`.
     fn freeze(&self) -> PmResult {
         self.pci.bus_freeze();
-        self.driver.freeze()
+        self.with_driver(|driver| driver.freeze())
     }
     /// No `pci_pm_freeze_late`.
     fn freeze_late(&self) -> PmResult {
-        self.driver.freeze_late()
+        self.with_driver(|driver| driver.freeze_late())
     }
     /// `pci_pm_freeze_noirq`: the state saved unless the driver did; no
     /// D-state change.
     fn freeze_noirq(&self) -> PmResult {
-        self.driver.freeze_noirq()?;
+        self.with_driver(|driver| driver.freeze_noirq())?;
         self.pci.bus_freeze_noirq();
         Ok(())
     }
     /// `pci_pm_thaw_noirq`.
     fn thaw_noirq(&self) -> PmResult {
         self.pci.bus_thaw_noirq();
-        self.driver.thaw_noirq()
+        self.with_driver(|driver| driver.thaw_noirq())
     }
     /// No `pci_pm_thaw_early`.
     fn thaw_early(&self) -> PmResult {
-        self.driver.thaw_early()
+        self.with_driver(|driver| driver.thaw_early())
     }
     /// `pci_pm_thaw`.
     fn thaw(&self) -> PmResult {
-        self.driver.thaw()
+        self.with_driver(|driver| driver.thaw())
     }
     /// `pci_pm_poweroff`.
     fn poweroff(&self) -> PmResult {
         self.pci.begin_sleep();
-        self.driver.poweroff()
+        self.with_driver(|driver| driver.poweroff())
     }
     /// `pci_pm_poweroff_late`.
     fn poweroff_late(&self) -> PmResult {
         self.pci.bus_suspend_late();
-        self.driver.poweroff_late()
+        self.with_driver(|driver| driver.poweroff_late())
     }
     /// `pci_pm_poweroff_noirq`: as `pci_pm_suspend_noirq`, without marking
     /// the state unknown.
     fn poweroff_noirq(&self) -> PmResult {
-        self.driver.poweroff_noirq()?;
+        self.with_driver(|driver| driver.poweroff_noirq())?;
         if !self.driver_left_low_power() {
             self.pci.bus_poweroff_noirq();
         }
@@ -1974,16 +1989,16 @@ impl DevicePmOps for PciSystemPm {
     /// `pci_pm_restore_noirq`.
     fn restore_noirq(&self) -> PmResult {
         self.pci.bus_restore_noirq();
-        self.driver.restore_noirq()
+        self.with_driver(|driver| driver.restore_noirq())
     }
     /// No `pci_pm_restore_early`.
     fn restore_early(&self) -> PmResult {
-        self.driver.restore_early()
+        self.with_driver(|driver| driver.restore_early())
     }
     /// `pci_pm_restore`.
     fn restore(&self) -> PmResult {
         self.pci.bus_restore();
-        self.driver.restore()
+        self.with_driver(|driver| driver.restore())
     }
 }
 
@@ -2152,7 +2167,8 @@ fn register_prepared_pci_pm(
     sync: Option<(PmFn, PmFn, Option<HibernationFns>)>,
 ) -> Arc<PciSystemPm> {
     let pci = PciDevPm::new(cap, device);
-    let shim = Arc::new(AsyncPreparedPm {
+    // The fan-out holds and calls them under its own rights.
+    let shim = shared_arc(AsyncPreparedPm {
         cap,
         device,
         pci: pci.clone(),
@@ -2160,7 +2176,7 @@ fn register_prepared_pci_pm(
         sync,
         wake_owned: AtomicBool::new(false),
     });
-    let layer = Arc::new(PciSystemPm::new_async_prepared(pci, shim));
+    let layer = shared_arc(PciSystemPm::new_async_prepared(pci, shim));
     crate::device_pm::register_device_pm_ops(name, layer.clone());
     layer
 }
@@ -2173,7 +2189,7 @@ pub fn register_pci_driver_pm(
     pci: Arc<PciDevPm>,
     driver: Arc<dyn DevicePmOps>,
 ) -> Arc<PciSystemPm> {
-    let layer = Arc::new(PciSystemPm::new(pci, driver));
+    let layer = shared_arc(PciSystemPm::new(pci, driver));
     crate::device_pm::register_device_pm_ops(name, layer.clone());
     layer
 }

@@ -485,7 +485,7 @@ pub(crate) async fn publish(mut prepared: Prepared, card: u32) -> Result<(), FsE
     drop(owner);
     // What the clients last asked for, before or during a reset.
     kick();
-    narf_scheduler::spawn(async move {
+    crate::domain::spawn(async move {
         while active() && META.lock().is_some_and(|m| m.generation == meta.generation) {
             let _ = vblank(CRTC);
             narf_time::SleepUntil::new(narf_time::Deadline::after_ms(1).as_instant()).await;
@@ -704,7 +704,7 @@ fn kick() {
         return;
     }
     drop(mailbox);
-    narf_scheduler::spawn(worker());
+    crate::domain::spawn(worker());
 }
 /// Take `frame` for display. False when it can never be shown. The pipe
 /// needs no graphics queue: frames are shown while the GPU resets or after

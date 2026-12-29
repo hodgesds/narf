@@ -585,7 +585,7 @@ fn register_transport(controller: &alloc::sync::Arc<BtIntelPcie>) {
     *TRANSPORT.lock() = Some(t.clone());
     narf_power::device_pm::register_device_pm_ops(
         "btintel-pcie",
-        alloc::sync::Arc::new(BtIntelPciePm::new(controller.clone(), t)),
+        narf_lib::sync::shared_arc(BtIntelPciePm::new(controller.clone(), t)),
     );
     // This runs outside the probe: say whose registration it is, so that the
     // bus puts the function into D3 after the firmware sleeps.

@@ -7,13 +7,17 @@
 //! own callbacks then stop the block. After the resume, a program goes on
 //! with `SNDRV_PCM_IOCTL_RESUME`.
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::{boxed::Box, vec::Vec};
 use narf_power::system_pm::{register_async_system_pm, AsyncSystemPm, SystemPmFuture};
 
 /// Sound core indices of the cards on one function.
 struct Cards(Vec<u32>);
 
 impl AsyncSystemPm for Cards {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_drivers_sound::domain::SOUND
+    }
+
     fn prepare_suspend(&self) -> SystemPmFuture<'_> {
         Box::pin(async {
             for card in &self.0 {
@@ -32,5 +36,5 @@ impl AsyncSystemPm for Cards {
 
 /// Pause the streams of `cards` before each system sleep.
 pub(crate) fn pause_streams_for_sleep(name: &str, cards: Vec<u32>) {
-    register_async_system_pm(name, Arc::new(Cards(cards)));
+    register_async_system_pm(name, narf_lib::sync::shared_arc(Cards(cards)));
 }

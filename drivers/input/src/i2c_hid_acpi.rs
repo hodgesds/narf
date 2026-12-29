@@ -21,7 +21,7 @@ use core::fmt;
 use narf_aml::Value;
 use narf_bus::wakeup::{device_may_wakeup, pm_wakeup_event, WakeupDevice};
 use narf_drivers_platform::amd_pmc_quirks::Dmi;
-use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::sync::{OnceLock, SharedRegistryLock};
 use narf_power::acpi_device_pm::AcpiFirmware;
 use narf_power::acpi_pm_domain::{AcpiCompanion, Wake};
 use narf_power::device_pm::{DevicePmError, DevicePmOps};
@@ -36,7 +36,7 @@ const DSM_REVISION: u64 = 1;
 const DSM_DESCRIPTOR: u64 = 1;
 
 /// The devices that a driver has.
-static DEVICES: IrqSafeSpinLock<Vec<Arc<I2cHidAcpi>>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<Arc<I2cHidAcpi>>> = SharedRegistryLock::new(Vec::new());
 
 /// `struct i2c_hid_acpi`.
 pub(crate) struct I2cHidAcpi {
@@ -167,6 +167,10 @@ impl I2cHidAcpi {
 /// `i2c_hid_core_pm` in `acpi_general_pm_domain`. As i2c-hid has no early resume,
 /// the domain powers its device on in the normal phase.
 impl DevicePmOps for I2cHidAcpi {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
+
     fn suspend(&self) -> Result<(), DevicePmError> {
         Ok(())
     }

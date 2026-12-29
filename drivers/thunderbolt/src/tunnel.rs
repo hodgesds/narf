@@ -17,7 +17,7 @@ use super::{
     topology::{router_operation, Domain, Port, Router},
 };
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Endpoint {
@@ -57,7 +57,7 @@ pub struct TunnelInfo {
     /// against that link's budget.
     pub consumed_mbps: u32,
 }
-static DISPLAYS: IrqSafeSpinLock<Vec<TunnelInfo>> = IrqSafeSpinLock::new(Vec::new());
+static DISPLAYS: SharedRegistryLock<Vec<TunnelInfo>> = SharedRegistryLock::new(Vec::new());
 pub(crate) fn forget_domain(id: u32) {
     DISPLAYS.lock().retain(|t| t.domain != id);
 }
@@ -120,7 +120,7 @@ pub fn live_tunnel_count() -> usize {
 /// snapshots are gone. Recorded by `topology::run` on exit; read by
 /// the device-PM handler, which keeps refusing suspend while any
 /// domain is marked (see `pm.rs`).
-static ORPHANED_PATH_DOMAINS: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+static ORPHANED_PATH_DOMAINS: SharedRegistryLock<Vec<u32>> = SharedRegistryLock::new(Vec::new());
 
 /// Record whether `domain`'s CM exited leaving tunnel path writes
 /// unrolled-back. Called once per domain from `topology::run`'s exit
@@ -222,7 +222,7 @@ pub(crate) enum Quiesce {
     All,
 }
 
-static PM_DOMAINS: IrqSafeSpinLock<Vec<PmDomain>> = IrqSafeSpinLock::new(Vec::new());
+static PM_DOMAINS: SharedRegistryLock<Vec<PmDomain>> = SharedRegistryLock::new(Vec::new());
 
 fn pm_domain_mut(domains: &mut Vec<PmDomain>, domain: u32) -> &mut PmDomain {
     let index = match domains.iter().position(|d| d.domain == domain) {

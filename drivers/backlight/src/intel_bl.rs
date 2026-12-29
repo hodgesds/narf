@@ -21,7 +21,6 @@
 extern crate alloc;
 
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
 use core::fmt::Write as FmtWrite;
 
 use crate::{BacklightDevice, BacklightKind};
@@ -230,7 +229,7 @@ pub fn install(mmio: MmioRegion) {
         "  intel-backlight: registered, max_duty={}",
         dev.max
     );
-    crate::register_backlight(Arc::new(dev));
+    crate::register_backlight(narf_lib::sync::shared_arc(dev));
 }
 
 /// Install the Broxton / Gemini Lake backlight on the VBT's `controller`
@@ -246,7 +245,7 @@ pub fn install_bxt(mmio: MmioRegion, controller: u8) {
         dev.offset / BXT_CONTROLLER_STRIDE,
         dev.max
     );
-    crate::register_backlight(Arc::new(dev));
+    crate::register_backlight(narf_lib::sync::shared_arc(dev));
 }
 
 /// Install an Intel backlight device with the SPT PWM layout
@@ -267,5 +266,5 @@ pub fn install_spt(mmio: MmioRegion) {
         "  intel-backlight: registered (SPT), max_duty={}",
         dev.max
     );
-    crate::register_backlight(Arc::new(dev));
+    crate::register_backlight(narf_lib::sync::shared_arc(dev));
 }

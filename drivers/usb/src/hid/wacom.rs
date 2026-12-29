@@ -794,9 +794,9 @@ pub const WACOM_VENDOR_ID: u16 = 0x056A;
 /// installs the bound device's node here for the duration of one
 /// report decode so events land on that device's evdev node as
 /// well as the legacy global ring. Single-threaded pump context.
-static EVDEV_SINK: narf_lib::sync::IrqSafeSpinLock<
+static EVDEV_SINK: narf_lib::sync::SharedRegistryLock<
     Option<alloc::sync::Arc<narf_input::evdev::DeviceNode>>,
-> = narf_lib::sync::IrqSafeSpinLock::new(None);
+> = narf_lib::sync::SharedRegistryLock::new(None);
 
 fn sink_abs(axis: u16, value: i32) {
     if let Some(node) = EVDEV_SINK.lock().as_ref() {

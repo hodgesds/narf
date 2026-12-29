@@ -35,7 +35,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::TaskId;
 use narf_time::Deadline;
 
@@ -639,7 +639,7 @@ struct InReset {
     task: TaskId,
 }
 
-static IN_RESET: IrqSafeSpinLock<Vec<InReset>> = IrqSafeSpinLock::new(Vec::new());
+static IN_RESET: SharedRegistryLock<Vec<InReset>> = SharedRegistryLock::new(Vec::new());
 
 /// The right to resume a device that needs a reset then. Until it is dropped,
 /// the other tasks that want the device wait in [`wait_for_reset`].

@@ -31,7 +31,7 @@ use narf_aml::{AmlError, Value};
 use narf_filesystem::sysfs::kobject_emit_uevent;
 use narf_filesystem::FsError;
 use narf_filesystem::UeventAction;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 pub use narf_power::power_supply_ext::PublishedBattery as Battery;
 use narf_power::power_supply_ext::{self as ext, BatteryListener};
 
@@ -55,7 +55,7 @@ struct Registered {
 }
 
 /// `battery_hook_list`, newest first (`list_add`).
-static HOOKS: IrqSafeSpinLock<Vec<Registered>> = IrqSafeSpinLock::new(Vec::new());
+static HOOKS: SharedRegistryLock<Vec<Registered>> = SharedRegistryLock::new(Vec::new());
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static SUBSCRIBED: AtomicBool = AtomicBool::new(false);
 
@@ -93,6 +93,7 @@ fn unregister_unlocked(id: u64, hook: &Arc<dyn BatteryHook>) {
 /// initcalls, which run one at a time, and the callbacks evaluate AML,
 /// which must not run under a spinlock.
 pub fn battery_hook_register(hook: Arc<dyn BatteryHook>) -> HookId {
+    narf_memory::debug_assert_shared(&*hook);
     if !SUBSCRIBED.swap(true, Ordering::AcqRel) {
         ext::subscribe_batteries(BatteryListener {
             added: battery_hook_add_battery,

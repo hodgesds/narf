@@ -593,7 +593,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     };
     let card = narf_drivers_sound::register_hardware_card_at(
         info,
-        Arc::new(Card(dev.clone())),
+        narf_lib::sync::shared_arc(Card(dev.clone())),
         Some(device.addr),
     );
     *CONTROLLER.lock() = Some((dev.clone(), card));
@@ -626,7 +626,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         pci_did: Some(DEVICE),
         domain: narf_drivers::BoundKind::Audio.default_domain(),
     });
-    narf_power::device_pm::register_device_pm("acp3x-pdm", pm_suspend, pm_resume);
+    narf_power::device_pm::register_device_pm_in_domain(
+        "acp3x-pdm",
+        narf_drivers_sound::domain::SOUND,
+        pm_suspend,
+        pm_resume,
+    );
     crate::sleep::pause_streams_for_sleep("acp3x-pdm", alloc::vec![card]);
     Ok(())
 }

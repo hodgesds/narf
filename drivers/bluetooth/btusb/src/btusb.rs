@@ -1865,7 +1865,7 @@ pub async fn try_bind_btusb_already_addressed(
     // second dongle must not replace the first's entry.
     narf_power::device_pm::register_device_pm_ops(
         &alloc::format!("btusb-hci{}", hci_index),
-        Arc::new(BtUsbPm { hci_index }),
+        narf_lib::sync::shared_arc(BtUsbPm { hci_index }),
     );
 
     {

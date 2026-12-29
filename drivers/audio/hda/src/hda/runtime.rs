@@ -24,7 +24,11 @@ use core::{
 use narf_bus::{bar, BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_io::{dma_alloc_coherent, DmaBuffer, DmaDevice};
-use narf_lib::{id::DomainId, sync::IrqSafeSpinLock};
+use narf_lib::{
+    id::DomainId,
+    shared_alloc::SharedAllocFuture,
+    sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock},
+};
 use narf_time::Deadline;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -227,14 +231,17 @@ pub fn set_power_save(seconds: i32) {
     if POWER_SAVE_S.swap(seconds, Ordering::Relaxed) == seconds {
         return;
     }
-    let devs: Vec<Arc<IntelHda>> = CONTROLLERS
-        .lock()
-        .iter()
-        .map(|(_, dev, _)| dev.clone())
-        .collect();
-    for dev in devs {
-        dev.apply_power_save(seconds);
-    }
+    // Whoever writes the parameter.
+    narf_drivers_sound::domain::call(|| {
+        let devs: Vec<Arc<IntelHda>> = CONTROLLERS
+            .lock()
+            .iter()
+            .map(|(_, dev, _)| dev.clone())
+            .collect();
+        for dev in devs {
+            dev.apply_power_save(seconds);
+        }
+    });
 }
 
 /// The `power_save_controller` module parameter.
@@ -2529,6 +2536,10 @@ impl core::future::Future for PmIdle<'_> {
 /// controller.
 struct HdaSystemPm;
 impl narf_power::device_pm::DevicePmOps for HdaSystemPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_drivers_sound::domain::SOUND
+    }
+
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
         use narf_power::device_pm::DeviceSuspendError as E;
         let devs: Vec<Arc<IntelHda>> = CONTROLLERS
@@ -2600,6 +2611,10 @@ pub(super) struct HdaRuntimePm {
     pub(super) dev: Arc<IntelHda>,
 }
 impl narf_power::runtime_pm::RuntimePmOps for HdaRuntimePm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_drivers_sound::domain::SOUND
+    }
+
     fn runtime_suspend(&self) -> narf_power::runtime_pm::RpmFuture<'_> {
         let dev = self.dev.clone();
         Box::pin(async move {
@@ -2678,8 +2693,10 @@ impl Drop for IntelHda {
     }
 }
 
-static CONTROLLERS: IrqSafeSpinLock<Vec<(narf_bus::BusAddr, Arc<IntelHda>, u32)>> =
-    IrqSafeSpinLock::new(Vec::new());
+/// Read by parameter writes, power transitions and the shell, each in its own
+/// domain.
+static CONTROLLERS: SharedRegistryLock<Vec<(narf_bus::BusAddr, Arc<IntelHda>, u32)>> =
+    SharedRegistryLock::new(Vec::new());
 pub fn controller() -> Option<Arc<IntelHda>> {
     let all = CONTROLLERS.lock();
     all.iter()
@@ -2953,9 +2970,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             device.id.device,
         ));
         // Built-in domain scoping (#4011 S4): audio tasks declare
-        // DRIVER_3 (see the stream service below).
+        // DRIVER_3 (see the stream service below). A probe registers the
+        // controller with the bus, the interrupt core and the sound core, so
+        // what it makes is shared memory, as it is for the bus's own probe.
         narf_scheduler::spawn_in_domain(
-            deferred_i915_probe(device, cap),
+            SharedAllocFuture::new(deferred_i915_probe(device, cap)),
             narf_lib::id::DomainId::DRIVER_3,
         );
         return Ok(());
@@ -2972,9 +2991,10 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
                 error
             ));
             // Linux returns 0 from the probe and keeps the device ("keep
-            // things up") while the delayed probe work retries.
+            // things up") while the delayed probe work retries. Shared memory,
+            // as for the deferred probe above.
             narf_scheduler::spawn_in_domain(
-                retry_probe(device, cap),
+                SharedAllocFuture::new(retry_probe(device, cap)),
                 narf_lib::id::DomainId::DRIVER_3,
             );
             Ok(())
@@ -3071,7 +3091,7 @@ async fn retry_probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) {
 /// Publish a brought-up controller: sound card, service tasks, bound-driver
 /// record and system PM.
 fn register_controller(device: &BusDevice, dev: IntelHda) -> Result<(), narf_bus::ProbeError> {
-    let dev = Arc::new(dev);
+    let dev = shared_arc(dev);
     if !dev.ready {
         return Err(narf_bus::ProbeError::NotForThisDriver);
     }
@@ -3101,7 +3121,7 @@ fn register_controller(device: &BusDevice, dev: IntelHda) -> Result<(), narf_bus
     };
     let card = narf_drivers_sound::register_hardware_card_at(
         info,
-        Arc::new(super::stream::Card(dev.clone())),
+        shared_arc(super::stream::Card(dev.clone())),
         Some(device.addr),
     );
     dev.card.store(card, Ordering::Release);
@@ -3184,7 +3204,7 @@ fn register_controller(device: &BusDevice, dev: IntelHda) -> Result<(), narf_bus
     // System power management (#779): one registry entry fans out
     // over every probed controller. Registration is idempotent on
     // the name, so re-probe is safe.
-    narf_power::device_pm::register_device_pm_ops("hda", Arc::new(HdaSystemPm));
+    narf_power::device_pm::register_device_pm_ops("hda", shared_arc(HdaSystemPm));
     // A deferred or retried probe does not run inside the bus's probe, so the
     // registration does not know its function yet.
     narf_power::device_pm::device_pm_add_device("hda", device.addr);

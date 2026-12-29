@@ -932,9 +932,9 @@ pub(crate) fn note_pump(
     got_report: bool,
     error: Option<&dyn core::fmt::Debug>,
 ) {
-    static SEEN: narf_lib::sync::IrqSafeSpinLock<
+    static SEEN: narf_lib::sync::SharedRegistryLock<
         alloc::collections::BTreeSet<(&'static str, u8, u8, bool)>,
-    > = narf_lib::sync::IrqSafeSpinLock::new(alloc::collections::BTreeSet::new());
+    > = narf_lib::sync::SharedRegistryLock::new(alloc::collections::BTreeSet::new());
     let event = match (got_report, error) {
         (_, Some(_)) => false,
         (true, None) => true,

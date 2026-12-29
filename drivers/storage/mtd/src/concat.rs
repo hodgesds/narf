@@ -233,6 +233,6 @@ pub fn create(subdev: Vec<Arc<MtdInfo>>, name: &str) -> Result<Arc<MtdInfo>, Mtd
         ecc_step_size: first.ecc_step_size(),
         bitflip_threshold: first.bitflip_threshold(),
     };
-    let ops = Arc::new(Concat { subdev });
+    let ops = narf_lib::sync::shared_arc(Concat { subdev });
     MtdInfo::new_master(name, geometry, ops)
 }

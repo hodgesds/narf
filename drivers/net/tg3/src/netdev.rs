@@ -15,7 +15,7 @@ use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_interrupts::dispatch::IrqStatus;
 use narf_ipc::{channel, Consumer, Producer};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_net::iface::{self, LinkDuplex};
 use narf_net::napi::{self, PollGate, SoftirqEnd, SoftirqHandoff};
 use narf_net::{Frame, RX_RING_N, TX_RING_N};
@@ -61,7 +61,7 @@ impl core::fmt::Debug for Port {
 
 /// Every bound port. The index is the cookie of its interrupt and of the
 /// stack's transmit function; entries are never removed.
-static PORTS: IrqSafeSpinLock<Vec<Arc<Port>>> = IrqSafeSpinLock::new(Vec::new());
+static PORTS: SharedRegistryLock<Vec<Arc<Port>>> = SharedRegistryLock::new(Vec::new());
 
 fn port(index: usize) -> Option<Arc<Port>> {
     PORTS.lock().get(index).cloned()

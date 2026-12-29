@@ -21,12 +21,11 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_aml::acpi_scan;
 use narf_bus::wakeup::{self, WakeupDevice};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_power::acpi_device_pm::AcpiPm;
 use narf_power::device_pm::{self, DevicePmError, DevicePmOps};
 
@@ -51,7 +50,7 @@ struct Device {
     wakeup: WakeupDevice,
 }
 
-static DEVICES: IrqSafeSpinLock<Vec<Device>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<Device>> = SharedRegistryLock::new(Vec::new());
 
 fn leak(name: &str) -> &'static str {
     Box::leak(String::from(name).into_boxed_str())
@@ -91,7 +90,7 @@ pub(crate) fn init() {
     }
     if !devices.is_empty() {
         *DEVICES.lock() = devices;
-        device_pm::register_device_pm_ops("acpi-button", Arc::new(ButtonPm));
+        device_pm::register_device_pm_ops("acpi-button", narf_lib::sync::shared_arc(ButtonPm));
     }
 }
 

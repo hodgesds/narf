@@ -39,7 +39,7 @@
 use super::{ring::Error, topology::Domain, topology::Router};
 use alloc::{boxed::Box, format, string::String, vec::Vec};
 use core::fmt;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// A UUID in XDomain wire order: the 16 bytes of a Linux `uuid_t`,
 /// whose first three fields are big-endian in the byte array, as in
@@ -1180,7 +1180,7 @@ pub struct PeerInfo {
     pub transmit_path: u32,
 }
 
-static PEERS: IrqSafeSpinLock<Vec<PeerInfo>> = IrqSafeSpinLock::new(Vec::new());
+static PEERS: SharedRegistryLock<Vec<PeerInfo>> = SharedRegistryLock::new(Vec::new());
 
 /// Snapshot of every XDomain peer on every domain.
 pub fn peers() -> Vec<PeerInfo> {

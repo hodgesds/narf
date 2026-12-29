@@ -33,7 +33,7 @@ use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_power::device_pm::DevicePmError;
 
 use narf_input::evdev::{
@@ -1376,8 +1376,8 @@ impl VirtioSleep for Sleep {
 /// the second device doesn't get silently swallowed (the prior
 /// shape returned `Ok(())` without binding when one was already
 /// installed, leaving the second card present but inert).
-static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<VirtioInputPci>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static CONTROLLERS: SharedRegistryLock<alloc::vec::Vec<VirtioInputPci>> =
+    SharedRegistryLock::new(alloc::vec::Vec::new());
 
 pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf_bus::ProbeError> {
     narf_bus::pci::set_command(

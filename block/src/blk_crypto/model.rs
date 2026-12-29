@@ -30,7 +30,8 @@ use core::future::Future;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_crypto::api::{self, Dir, SkcipherTfm};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 use zeroize::Zeroizing;
 
 use super::profile::{CryptoCaps, CryptoLlOps, CryptoProfile};
@@ -153,8 +154,15 @@ fn unwrap(kek: &[u8; 32], blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, BlkCryptoEr
         .map_err(|_| BlkCryptoError::BadMessage)
 }
 
+/// What a driver writes into the key registers. The model's registers are
+/// ordinary shared memory.
+fn key_registers(key: &BlkCryptoKey) -> Zeroizing<Vec<u8>> {
+    key.with_bytes(|bytes| Zeroizing::new(with_shared_alloc(|| bytes.to_vec())))
+}
+
 impl ModelEngine {
     pub fn new(num_slots: u32) -> Result<Arc<Self>, BlkCryptoError> {
+        let _shared = SharedAllocScope::enter();
         Ok(Arc::new(Self {
             slots: IrqSafeSpinLock::new((0..num_slots).map(|_| None).collect()),
             long_term_kek: random32()?,
@@ -207,8 +215,8 @@ impl ModelEngine {
 
     fn key_material(&self, key: &BlkCryptoKey) -> Result<Zeroizing<Vec<u8>>, BlkCryptoError> {
         match key.config().key_type {
-            KeyType::Raw => Ok(Zeroizing::new(key.bytes().to_vec())),
-            KeyType::HwWrapped => self.inline_key_of(key.bytes(), key.config().mode),
+            KeyType::Raw => Ok(key_registers(key)),
+            KeyType::HwWrapped => self.inline_key_of(&key_registers(key), key.config().mode),
         }
     }
 
@@ -328,6 +336,7 @@ impl ModelInlineDevice {
     /// A device of `lbs`-byte blocks holding `image` (padded to whole
     /// blocks), with an engine of `caps`.
     pub fn new(lbs: u32, mut image: Vec<u8>, caps: ModelCaps) -> Result<Arc<Self>, BlkCryptoError> {
+        let _shared = SharedAllocScope::enter();
         let lbs_bytes = lbs as usize;
         image.resize(image.len().div_ceil(lbs_bytes) * lbs_bytes, 0);
         let engine = ModelEngine::new(caps.num_slots)?;

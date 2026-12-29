@@ -65,7 +65,7 @@
 //!   stays polled while the child line is masked.
 
 use narf_firmware_fdt as fdt;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use super::{
     publish_installed, DmaConstraint, IrqState, MmioTransport, Sdhci, SdhciTransport, CONTROLLER,
@@ -390,13 +390,13 @@ impl<T: SdhciTransport> SdhciTransport for Iproc32Transport<T> {
 }
 
 /// Bound DT interrupt line, kept for the kernel's lifetime.
-static IRQ_LINES: IrqSafeSpinLock<alloc::vec::Vec<narf_interrupts::shared_intx::SharedLine>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static IRQ_LINES: SharedRegistryLock<alloc::vec::Vec<narf_interrupts::shared_intx::SharedLine>> =
+    SharedRegistryLock::new(alloc::vec::Vec::new());
 
 /// Bound ARMCTRL child line (legacy Arasan host, NO_AUTOEN).
-static LEGACY_IRQ_LINES: IrqSafeSpinLock<
+static LEGACY_IRQ_LINES: SharedRegistryLock<
     alloc::vec::Vec<narf_interrupts::bcm2835_intc::ChildLine>,
-> = IrqSafeSpinLock::new(alloc::vec::Vec::new());
+> = SharedRegistryLock::new(alloc::vec::Vec::new());
 
 /// Handler context behind the IRQ cookie: the ioremapped
 /// register window plus the core's status latch. Boxed once at

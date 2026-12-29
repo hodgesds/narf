@@ -23,10 +23,9 @@
 //! [`bring_up`]).
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_power::device_pm::DevicePmError;
 use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture, SystemSleepState};
 
@@ -72,7 +71,7 @@ pub(crate) fn ports_above(slots: &[u8], port_of: impl Fn(u8) -> Option<(u8, u8)>
 }
 
 /// What [`arm`] did on each controller whose bus sleeps.
-static ARMED: IrqSafeSpinLock<Vec<(u8, Armed)>> = IrqSafeSpinLock::new(Vec::new());
+static ARMED: SharedRegistryLock<Vec<(u8, Armed)>> = SharedRegistryLock::new(Vec::new());
 
 pub(crate) fn keep_armed(controller: u8, armed: Armed) {
     ARMED.lock().push((controller, armed));
@@ -368,7 +367,10 @@ impl AsyncSystemPm for UsbSystemPm {
 }
 
 pub(crate) fn register() {
-    narf_power::system_pm::register_async_system_pm("usb-bus", Arc::new(UsbSystemPm));
+    narf_power::system_pm::register_async_system_pm(
+        "usb-bus",
+        narf_lib::sync::shared_arc(UsbSystemPm),
+    );
 }
 
 #[cfg(feature = "kernel-test")]

@@ -27,7 +27,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use narf_aml::eval::evaluate_method;
 use narf_aml::find_all_devices_by_hid;
 use narf_aml::sync::register_notify_handler;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::notifier::NotifierChain;
 
 /// Lid state.
@@ -104,7 +104,7 @@ impl LidDevice {
     }
 }
 
-static LIDS: IrqSafeSpinLock<Vec<Arc<LidDevice>>> = IrqSafeSpinLock::new(Vec::new());
+static LIDS: SharedRegistryLock<Vec<Arc<LidDevice>>> = SharedRegistryLock::new(Vec::new());
 static SUBSCRIBERS: NotifierChain<LidEvent> = NotifierChain::new();
 
 /// All discovered lid devices.

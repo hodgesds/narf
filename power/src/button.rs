@@ -33,12 +33,12 @@
 use alloc::sync::Arc;
 
 use narf_input::evdev::{self, DeviceCaps, DeviceNode};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// Linux `KEY_POWER`.
 pub const KEY_POWER: u16 = evdev::key::KEY_POWER;
 
-static NODE: IrqSafeSpinLock<Option<Arc<DeviceNode>>> = IrqSafeSpinLock::new(None);
+static NODE: SharedRegistryLock<Option<Arc<DeviceNode>>> = SharedRegistryLock::new(None);
 
 /// What one press did.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

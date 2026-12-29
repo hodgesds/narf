@@ -104,7 +104,7 @@ pub(crate) const PM_NAME: &str = "usb4-native-cm";
 /// harmless — it reports `Ok` for as long as no paths are live,
 /// orphaned, or awaiting replay.
 pub(crate) fn register() {
-    narf_power::device_pm::register_device_pm_ops(PM_NAME, alloc::sync::Arc::new(CmPm));
+    narf_power::device_pm::register_device_pm_ops(PM_NAME, narf_lib::sync::shared_arc(CmPm));
 }
 
 /// The CM's `dev_pm_ops` (`nhi_pm_ops` over `tb_cm_ops`).

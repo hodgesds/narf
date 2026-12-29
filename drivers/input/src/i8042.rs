@@ -142,8 +142,8 @@ impl Default for State {
 pub static STATE: State = State::new();
 
 /// Evdev `DeviceNode` for the i8042 keyboard. Registered in `init()`.
-static KBD_EVDEV_NODE: narf_lib::sync::IrqSafeSpinLock<Option<Arc<DeviceNode>>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static KBD_EVDEV_NODE: narf_lib::sync::SharedRegistryLock<Option<Arc<DeviceNode>>> =
+    narf_lib::sync::SharedRegistryLock::new(None);
 
 /// Evdev id of the registered keyboard node, if any. `init()`
 /// used to discard it (`let (_dev_id, node)`), so no production
@@ -578,6 +578,9 @@ fn resume_channels() -> Result<(), DevicePmError> {
 struct I8042Pm;
 
 impl DevicePmOps for I8042Pm {
+    fn domain(&self) -> DomainId {
+        DomainId::DRIVER_3
+    }
     fn suspend(&self) -> Result<(), DevicePmError> {
         pm_suspend()
     }
@@ -656,7 +659,7 @@ fn resume_decode_state() {
 /// registry. Called once from `register_i8042_initcalls` after
 /// keyboard init succeeds; idempotent on the name.
 pub fn register_device_pm() {
-    narf_power::device_pm::register_device_pm_ops("i8042", Arc::new(I8042Pm));
+    narf_power::device_pm::register_device_pm_ops("i8042", narf_lib::sync::shared_arc(I8042Pm));
 }
 
 /// Return the evdev `DeviceNode` for the i8042 keyboard if registered.
@@ -862,8 +865,8 @@ static LED_TX: narf_lib::sync::IrqSafeSpinLock<LedTx> =
 /// order. Production value: a bounded trace (recording stops at the
 /// cap). Test value: fixtures assert the exact byte stream without
 /// a port to observe.
-static LED_TX_LOG: narf_lib::sync::IrqSafeSpinLock<alloc::vec::Vec<u8>> =
-    narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static LED_TX_LOG: narf_lib::sync::SharedRegistryLock<alloc::vec::Vec<u8>> =
+    narf_lib::sync::SharedRegistryLock::new(alloc::vec::Vec::new());
 
 /// Recording cap for `LED_TX_LOG`.
 const LED_TX_LOG_CAP: usize = 256;

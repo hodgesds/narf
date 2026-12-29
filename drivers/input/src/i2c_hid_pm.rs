@@ -71,7 +71,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_bus::wakeup::{device_may_wakeup, WakeupDevice};
 use narf_drivers_i2c::I2cBus;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_power::device_pm::DeviceSuspendError;
 use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture};
 
@@ -178,7 +178,7 @@ impl I2cHidPmDevice {
 
 /// Bound devices, in bind order. Populated by the pump at probe
 /// time; read (cloned, lock dropped) by the PM hooks.
-static PM_DEVICES: IrqSafeSpinLock<Vec<I2cHidPmDevice>> = IrqSafeSpinLock::new(Vec::new());
+static PM_DEVICES: SharedRegistryLock<Vec<I2cHidPmDevice>> = SharedRegistryLock::new(Vec::new());
 
 /// Resume generation, bumped once per device resume (issue
 /// #2805). The PM hooks rebuild a throwaway driver from the
@@ -396,7 +396,10 @@ pub fn register_pm() {
     if HOOK_REGISTERED.swap(true, Ordering::AcqRel) {
         return;
     }
-    narf_power::system_pm::register_async_system_pm("i2c-hid", Arc::new(I2cHidSystemPm));
+    narf_power::system_pm::register_async_system_pm(
+        "i2c-hid",
+        narf_lib::sync::shared_arc(I2cHidSystemPm),
+    );
     narf_power::system::register_shutdown_hook("i2c-hid", shutdown);
 }
 
@@ -467,6 +470,10 @@ pub fn __devices_for_test() -> Vec<I2cHidPmDevice> {
 struct I2cHidSystemPm;
 
 impl AsyncSystemPm for I2cHidSystemPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
+
     fn prepare_suspend<'a>(&'a self) -> SystemPmFuture<'a> {
         Box::pin(async move {
             // Attempt every device even if one fails, so a single

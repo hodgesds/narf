@@ -55,6 +55,7 @@ use narf_crypto::api::{
     self as api, AeadImpl, AkcipherImpl, AlgInfo, CryptoError, CryptoFuture, Dir, HashImpl, Imp,
     Kind, SigImpl, SkcipherImpl, TestState,
 };
+use narf_lib::shared_alloc::SharedAllocScope;
 use zeroize::Zeroizing;
 
 use super::der;
@@ -601,6 +602,9 @@ fn build(eng: &Arc<Engine>, spec: &Spec, suffix: &str) -> Built {
 /// Register every algorithm `eng`'s device advertises and the crypto
 /// API can name, with driver names ending in `-{suffix}`.
 pub fn register_algs(eng: &Arc<Engine>, suffix: &str) -> Registration {
+    // The registry's users run in every domain, and each drops what it drops
+    // in its own.
+    let _shared = SharedAllocScope::enter();
     let mut reg = Registration {
         suffix: String::from(suffix),
         ..Registration::default()

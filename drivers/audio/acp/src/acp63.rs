@@ -368,6 +368,10 @@ impl Controller {
 /// resume powers it up and programs a paused capture again.
 struct AcpSystemPm;
 impl narf_power::device_pm::DevicePmOps for AcpSystemPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_drivers_sound::domain::SOUND
+    }
+
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
         let dev = CONTROLLER.lock().as_ref().map(|(dev, _)| dev.clone());
         if let Some(dev) = dev {
@@ -400,6 +404,10 @@ struct AcpRuntimePm {
     dev: Arc<Controller>,
 }
 impl narf_power::runtime_pm::RuntimePmOps for AcpRuntimePm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_drivers_sound::domain::SOUND
+    }
+
     fn runtime_suspend(&self) -> narf_power::runtime_pm::RpmFuture<'_> {
         let dev = self.dev.clone();
         Box::pin(async move {
@@ -755,7 +763,7 @@ fn probe_63(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf
     };
     let card = narf_drivers_sound::register_hardware_card_at(
         info,
-        Arc::new(Card(dev.clone())),
+        narf_lib::sync::shared_arc(Card(dev.clone())),
         Some(device.addr),
     );
     *CONTROLLER.lock() = Some((dev.clone(), card));
@@ -798,7 +806,10 @@ fn probe_63(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf
     // System power management (#779): one registry entry for the
     // single PDM controller. Registration is idempotent on the
     // name, so re-probe is safe.
-    narf_power::device_pm::register_device_pm_ops("acp63-pdm", Arc::new(AcpSystemPm));
+    narf_power::device_pm::register_device_pm_ops(
+        "acp63-pdm",
+        narf_lib::sync::shared_arc(AcpSystemPm),
+    );
     crate::sleep::pause_streams_for_sleep("acp63-pdm", alloc::vec![card]);
     Ok(())
 }
@@ -1176,7 +1187,10 @@ mod tests {
         };
         let dev = fixture.dev.as_ref().unwrap().clone();
         let _cguard = ControllerGuard::install(&dev);
-        narf_power::device_pm::register_device_pm_ops("acp63-pdm", Arc::new(AcpSystemPm));
+        narf_power::device_pm::register_device_pm_ops(
+            "acp63-pdm",
+            narf_lib::sync::shared_arc(AcpSystemPm),
+        );
         if !narf_power::device_pm::suspend_all_devices().ok()
             || !dev.suspended.load(Ordering::Acquire)
         {

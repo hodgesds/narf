@@ -30,7 +30,6 @@
 //! others go on after it resumed.
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
@@ -219,7 +218,10 @@ pub(crate) fn register_unchecked(owner: u64, token: u64, name: &[u8], spec: Disk
     };
     // Outside the lock: registration may read the disk (disk policy), which
     // re-enters this module's request callback.
-    narf_block::register_block_device(disk.name, Arc::new(ModuleDisk(disk.clone())));
+    narf_block::register_block_device(
+        disk.name,
+        narf_lib::sync::shared_arc(ModuleDisk(disk.clone())),
+    );
     0
 }
 

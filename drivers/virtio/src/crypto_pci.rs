@@ -40,7 +40,7 @@ use alloc::vec::Vec;
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, SharedRegistryLock};
 
 use crate::pci::VirtioPciError;
 
@@ -71,7 +71,7 @@ pub struct CryptoDevice {
     pub reg: Registration,
 }
 
-static DEVICES: IrqSafeSpinLock<Vec<Arc<CryptoDevice>>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<Arc<CryptoDevice>>> = SharedRegistryLock::new(Vec::new());
 
 /// The bound devices.
 pub fn devices() -> Vec<Arc<CryptoDevice>> {
@@ -116,12 +116,12 @@ pub fn attach(
     .map_err(|_| VirtioPciError::BarMapFailed)?;
     // SAFETY: the bus hands each function to one driver; `remove`
     // resets and gives it back before any re-attach.
-    let pci = Arc::new(unsafe { VirtioCryptoPci::bring_up(device, cap) }?);
+    let pci = shared_arc(unsafe { VirtioCryptoPci::bring_up(device, cap) }?);
     let xport: Arc<dyn engine::Transport> = pci.clone();
     let engine = Engine::new(xport, pci.cfg, pci.format());
     let index = free_index();
     let reg = register_algs(&engine, &suffix(index));
-    let dev = Arc::new(CryptoDevice {
+    let dev = shared_arc(CryptoDevice {
         index,
         pci,
         engine,

@@ -22,7 +22,7 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::FsError;
 use narf_hid::quirks;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::xhci::PortSpeed;
 
@@ -31,7 +31,7 @@ static JOYSTICK: AtomicU32 = AtomicU32::new(0);
 static KEYBOARD: AtomicU32 = AtomicU32::new(0);
 
 /// The `usbhid.quirks` strings, as given.
-static QUIRKS: IrqSafeSpinLock<String> = IrqSafeSpinLock::new(String::new());
+static QUIRKS: SharedRegistryLock<String> = SharedRegistryLock::new(String::new());
 
 /// One `0xVID:0xPID:0xQUIRKS` (`hid_quirks_init`).
 fn parse_quirk(text: &str) -> Option<(u16, u16, u32)> {

@@ -1856,7 +1856,12 @@ pub fn probe(
         pci_did: Some(device.id.device),
         domain: bound_domain,
     });
-    narf_power::device_pm::register_device_pm("intel-ish", pm_suspend, pm_resume);
+    narf_power::device_pm::register_device_pm_in_domain(
+        "intel-ish",
+        narf_lib::id::DomainId::DRIVER_3,
+        pm_suspend,
+        pm_resume,
+    );
     // Built-in domain scoping (#4011 S4): input pump tasks declare
     // DRIVER_3, the census domain for audio/input. Audit: the pump
     // services its own sensor hub over MMIO/DMA and delivers reports

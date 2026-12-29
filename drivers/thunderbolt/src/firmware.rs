@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use narf_aml::Value;
 use narf_bus::device_link::{device_link_add, DL_FLAG_STATELESS};
 use narf_bus::BusDevice;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// USB4 `_OSC` control bits, in capabilities DWORD 2 of the USB4
 /// `_OSC` handshake (ACPI specification, USB4 `_OSC`): bit 0 is USB3
@@ -30,7 +30,7 @@ pub(crate) const CONTROL_REQUEST: u32 = CONTROL_USB3 | CONTROL_DP | CONTROL_PCIE
 
 /// The host interfaces of the native domains, until [`add_links_once`] has
 /// linked the tunneled ports to them.
-static HOSTS: IrqSafeSpinLock<Vec<BusDevice>> = IrqSafeSpinLock::new(Vec::new());
+static HOSTS: SharedRegistryLock<Vec<BusDevice>> = SharedRegistryLock::new(Vec::new());
 
 pub(crate) fn retain_host(nhi: BusDevice) {
     HOSTS.lock().push(nhi);

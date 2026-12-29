@@ -4626,15 +4626,10 @@ pub async fn supervisor(controller: Arc<LegacyController>) {
         // doorbell back.
         controller.ack_advance();
         controller.reap();
-        {
-            // Runtime phase (#4011 S4): the raw-HID pump is
-            // DRIVER_3; enumeration/bind/detach in this loop is
-            // the FRAME bind-all phase of the supervisor task.
-            let _scope = narf_scheduler::domain_scope::StackfulNestedScope::enter(
-                narf_lib::id::DomainId::DRIVER_3,
-            );
-            crate::hid::raw::pump_legacy(controller.id).await;
-        }
+        // Runtime phase (#4011 S4): the raw-HID pump is DRIVER_3;
+        // enumeration/bind/detach in this loop is the FRAME bind-all phase
+        // of the supervisor task.
+        crate::in_input_family(crate::hid::raw::pump_legacy(controller.id)).await;
         // The ports of a deauthorized or hub-less root hub, and disabled
         // ones, count as empty.
         let bus = crate::usbdev::legacy_busnum(controller.id);

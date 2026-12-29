@@ -23,7 +23,7 @@ use core::task::{Poll, Waker};
 
 use async_trait::async_trait;
 use narf_bus::wakeup;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_lib::waker_list::WakerList;
 use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture};
 use narf_time::Deadline;
@@ -248,7 +248,7 @@ impl Adapter {
 }
 
 /// The adapters of the drivers that use this module.
-static ADAPTERS: IrqSafeSpinLock<Vec<Arc<Adapter>>> = IrqSafeSpinLock::new(Vec::new());
+static ADAPTERS: SharedRegistryLock<Vec<Arc<Adapter>>> = SharedRegistryLock::new(Vec::new());
 
 /// The adapter in `(controller, slot)`.
 pub(crate) fn of(controller: u8, slot: u8) -> Option<Arc<Adapter>> {
@@ -562,7 +562,7 @@ impl AsyncSystemPm for UsbnetPm {
 /// Register the adapters' part of a system sleep. Called once from the
 /// Stage::Subsys initcalls of this crate.
 pub(crate) fn register_pm() {
-    narf_power::system_pm::register_async_system_pm("usbnet", Arc::new(UsbnetPm));
+    narf_power::system_pm::register_async_system_pm("usbnet", narf_lib::sync::shared_arc(UsbnetPm));
 }
 
 /// `device_can_wakeup(&udev->dev)`.

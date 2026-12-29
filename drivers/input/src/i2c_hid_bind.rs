@@ -98,7 +98,7 @@ use narf_drivers_gpio::{GpioIrqConfig, GpioPull};
 use narf_drivers_i2c::I2cBus;
 use narf_input::evdev::{DeviceId, DeviceNode};
 use narf_lib::readiness::WaitQueue;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::tcb_arena::TcbVec;
 use narf_power::acpi_pm_domain::AcpiCompanion;
 
@@ -195,11 +195,16 @@ impl PumpRecovery {
 #[derive(Debug)]
 pub struct BoundNodes {
     ids: Vec<DeviceId>,
+    /// An Elan touchpad's mute LED, which goes with its node.
+    mute_led: Option<crate::hid_elan::MuteLed>,
 }
 
 impl BoundNodes {
     pub fn new() -> Self {
-        Self { ids: Vec::new() }
+        Self {
+            ids: Vec::new(),
+            mute_led: None,
+        }
     }
 
     /// Register a node and remember its id for later unregister.
@@ -215,6 +220,7 @@ impl BoundNodes {
     /// Unregister every node this device owns. Idempotent —
     /// `unregister_device` is a no-op for unknown ids.
     pub fn unregister_all(&mut self) {
+        self.mute_led = None;
         for id in self.ids.drain(..) {
             narf_input::evdev::ROUTER.unregister_device(id);
         }
@@ -253,7 +259,7 @@ pub fn release_device(bound: &mut BoundNodes, bus: &Arc<dyn I2cBus>, addr: u8) {
 /// pump is still alive — two pumps would both read the same
 /// device and double-deliver every report. The pump removes its
 /// path on exit.
-static BOUND_PATHS: IrqSafeSpinLock<Vec<String>> = IrqSafeSpinLock::new(Vec::new());
+static BOUND_PATHS: SharedRegistryLock<Vec<String>> = SharedRegistryLock::new(Vec::new());
 
 /// With no usable GPIO IRQ, read at most once per 16 ms polling interval.
 /// IRQ-wired devices have no timer wake while waiting for input.
@@ -1187,7 +1193,7 @@ async fn pump_task_inner(
             &hid_desc,
             report_desc_blob.clone(),
         ),
-        Arc::new(crate::i2c_hid_transport::I2cHidTransport::new({
+        narf_lib::sync::shared_arc(crate::i2c_hid_transport::I2cHidTransport::new({
             let mut raw = I2cHidDriver::from_descriptor(
                 driver.bus().clone(),
                 driver.addr(),
@@ -1440,7 +1446,7 @@ async fn pump_task_inner(
                     // Publishes /sys/class/leds/elan:red:mute/;
                     // brightness writes land on the node's LED_MUTE
                     // bit, which the pump syncs to hardware below.
-                    crate::hid_elan::register_mute_led(node.clone());
+                    bound.mute_led = Some(crate::hid_elan::register_mute_led(node.clone()));
                     // LED-change wake (issue #2824, G42): the
                     // class device's brightness write must reach
                     // the device even when no Elan report follows.

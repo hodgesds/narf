@@ -9,6 +9,7 @@ use alloc::string::ToString;
 use alloc::vec;
 use narf_bus::wakeup;
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_power::acpi_device_pm::AcpiPm;
 
 const PATH: &str = "\\_SB.I2CA.TPL0";

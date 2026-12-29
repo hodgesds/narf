@@ -39,6 +39,8 @@ where
                 let _runtime = narf_scheduler::domain_scope::NestedDomainScope::enter(
                     narf_lib::id::DomainId::DRIVER_3,
                 );
+                // The bindings a pump updates are the other phase's too.
+                let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
                 pump();
                 cx.waker().wake_by_ref();
                 Poll::Pending

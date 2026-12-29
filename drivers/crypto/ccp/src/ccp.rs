@@ -99,7 +99,7 @@ use narf_bus::{BusDevice, BusDeviceCap, MatchKind, MmioRegion, PciMatch, ProbeEr
 use narf_capabilities::{Cap, Write};
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
-use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::sync::{shared_arc, SharedRegistryLock};
 use narf_power::device_pm::{DevicePmError, DevicePmOps};
 
 use crate::amd_ccp::{
@@ -1241,7 +1241,7 @@ pub fn register_dma(dev: &Arc<CcpDevice>, name: &str) -> Result<Arc<DmaDevice>, 
             max_segment: u64::from(u32::MAX),
             phandle: None,
         },
-        Arc::new(CcpDma { dev: dev.clone() }),
+        narf_lib::sync::shared_arc(CcpDma { dev: dev.clone() }),
     )
 }
 
@@ -1377,7 +1377,7 @@ impl DevicePmOps for SpPm {
 
 /// Called in the probe, which names the function of the registration.
 fn register_pm(name: &str, dev: Option<Arc<CcpDevice>>) {
-    narf_power::device_pm::register_device_pm_ops(name, Arc::new(SpPm(dev)));
+    narf_power::device_pm::register_device_pm_ops(name, shared_arc(SpPm(dev)));
 }
 
 fn device_name(device: &BusDevice) -> String {
@@ -1396,7 +1396,7 @@ pub fn probe_psp(device: BusDevice, _cap: Cap<BusDeviceCap, Write>) -> Result<()
     Ok(())
 }
 
-static PROBED: IrqSafeSpinLock<Vec<Bound>> = IrqSafeSpinLock::new(Vec::new());
+static PROBED: SharedRegistryLock<Vec<Bound>> = SharedRegistryLock::new(Vec::new());
 
 /// CCPs bound so far.
 pub fn probed() -> Vec<Arc<CcpDevice>> {

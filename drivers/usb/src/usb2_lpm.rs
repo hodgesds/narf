@@ -31,7 +31,7 @@ use alloc::vec::Vec;
 
 use narf_filesystem::sysfs::{kobject_add_writable_attr, Kobject};
 use narf_filesystem::{fsopts, FsError};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::usb_power::DEV_CLASS_HUB;
 use crate::usb_sysfs_ext::kstrtobool;
@@ -262,7 +262,7 @@ pub(crate) async fn enable_all(xhci: &Xhci) {
 }
 
 /// Devices with a written `usb2_hardware_lpm`: controller, slot, generation.
-static WRITTEN: IrqSafeSpinLock<Vec<(u8, u8, u64)>> = IrqSafeSpinLock::new(Vec::new());
+static WRITTEN: SharedRegistryLock<Vec<(u8, u8, u64)>> = SharedRegistryLock::new(Vec::new());
 
 /// Whether the supervisor of `controller` has a written `usb2_hardware_lpm` to
 /// carry out.

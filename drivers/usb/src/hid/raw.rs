@@ -42,7 +42,7 @@ use narf_hid::quirks::{self, Id};
 use narf_hid::{FieldKind, ReportDescriptor};
 use narf_input::hid_device::{self, HidDevice, HidInfo, HidIoError, HidTransport, ReportType};
 use narf_lib::mutex::Mutex;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::pump_gate::PumpGate;
 use super::usbkbd;
@@ -474,7 +474,7 @@ struct RawBinding {
     user: User,
 }
 
-static RAW: IrqSafeSpinLock<Vec<Arc<RawBinding>>> = IrqSafeSpinLock::new(Vec::new());
+static RAW: SharedRegistryLock<Vec<Arc<RawBinding>>> = SharedRegistryLock::new(Vec::new());
 
 /// The bindings that `wanted` says, out of the list.
 fn take(wanted: impl Fn(&RawBinding) -> bool) -> Vec<Arc<RawBinding>> {
@@ -660,7 +660,7 @@ impl<'a> Parent<'a> {
             .max(usize::from(in_ep.max_packet))
             .clamp(1, MAX_TRANSFER) as u32;
         let transport = UsbHidTransport::new(usb.clone(), hi.number, hi.out_ep, flags);
-        let transport = Arc::new(transport);
+        let transport = narf_lib::sync::shared_arc(transport);
         let dev = hid_device::register(self.hid_info(hi, rdesc), transport.clone());
         if hi.is_boot_keyboard() {
             // Before the input driver, which lights those that are to be on.
@@ -1172,7 +1172,7 @@ struct Published {
     raw: Arc<RawHidHandle>,
 }
 
-static PUBLISHED: IrqSafeSpinLock<Vec<Published>> = IrqSafeSpinLock::new(Vec::new());
+static PUBLISHED: SharedRegistryLock<Vec<Published>> = SharedRegistryLock::new(Vec::new());
 
 /// Remove the published devices that `gone` says, outside the lock.
 fn withdraw(gone: impl Fn(&Published) -> bool) {
@@ -1272,7 +1272,7 @@ pub async fn register_binder_interface(xhci: &Xhci, slot: u8, iface: u8) -> Opti
     );
     Some(RawHidHandle(hid_device::register(
         parent.hid_info(&hi, rdesc),
-        Arc::new(transport),
+        narf_lib::sync::shared_arc(transport),
     )))
 }
 

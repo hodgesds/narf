@@ -717,6 +717,7 @@ static FB0_NODE: IrqSafeSpinLock<Option<Arc<dyn FileOps>>> = IrqSafeSpinLock::ne
 /// Register the `/dev/fb0` file node. Called from the `fb-devfs`
 /// initcall after the scanout-picker confirms a backend is active.
 pub fn register_fb0(node: Arc<dyn FileOps>) {
+    narf_memory::debug_assert_shared(&*node);
     *FB0_NODE.lock() = Some(node);
 }
 
@@ -819,6 +820,8 @@ static DRI_DIR: IrqSafeSpinLock<Option<Arc<dyn DirOps>>> = IrqSafeSpinLock::new(
 ///
 /// Linux ref: `drm_dev_register` (drivers/gpu/drm/drm_drv.c).
 pub fn register_dri_dir(dir: Arc<dyn DirOps>) {
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
+    narf_memory::debug_assert_shared(&*dir);
     // udev manages `/dev/dri/by-path` itself; see `devfs/delegate.rs`.
     *DRI_DIR.lock() = Some(Arc::new(delegate::DelegateDir {
         inner: dir,
@@ -840,6 +843,8 @@ static SND_DIR: IrqSafeSpinLock<Option<Arc<dyn DirOps>>> = IrqSafeSpinLock::new(
 /// Called once from `narf_drivers_sound::sound_fs_initcall()` after the
 /// first card is probed.  Idempotent.
 pub fn register_snd_dir(dir: Arc<dyn DirOps>) {
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
+    narf_memory::debug_assert_shared(&*dir);
     // udev manages `/dev/snd/by-path` itself; see `devfs/delegate.rs`.
     *SND_DIR.lock() = Some(Arc::new(delegate::DelegateDir {
         inner: dir,
@@ -973,6 +978,7 @@ pub fn register_nvme_controller(
     node: Arc<dyn FileOps>,
     namespaces: Vec<&'static str>,
 ) {
+    narf_memory::debug_assert_shared(&*node);
     NVME_CTRL_NODES.lock().insert(
         instance,
         NvmeCtrlNode {
@@ -1157,6 +1163,7 @@ static NVME_NS_NODES: IrqSafeSpinLock<TcbMap<&'static str, Arc<dyn FileOps>>> =
 
 /// Register the namespace ioctl handler for block name `name`.
 pub fn register_nvme_namespace(name: &'static str, node: Arc<dyn FileOps>) {
+    narf_memory::debug_assert_shared(&*node);
     NVME_NS_NODES.lock().insert(name, node);
 }
 
@@ -1205,6 +1212,8 @@ static TPMRM0_NODE: IrqSafeSpinLock<Option<Arc<dyn FileOps>>> = IrqSafeSpinLock:
 
 /// Register both TPM device nodes at once.  Called by `tpm::devfs_bridge::register_dev_nodes()`.
 pub fn register_tpm(tpm0: Arc<dyn FileOps>, tpmrm0: Arc<dyn FileOps>) {
+    narf_memory::debug_assert_shared(&*tpm0);
+    narf_memory::debug_assert_shared(&*tpmrm0);
     *TPM0_NODE.lock() = Some(tpm0);
     *TPMRM0_NODE.lock() = Some(tpmrm0);
 }

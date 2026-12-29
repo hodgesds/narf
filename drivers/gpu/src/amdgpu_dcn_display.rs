@@ -276,6 +276,8 @@ static FLUSH: SharedRegistryLock<Option<ScanoutFlush>> = SharedRegistryLock::new
 pub fn flush_active_scanout() {
     let flush = *FLUSH.lock();
     if let Some(flush) = flush {
+        // The text console calls this; the owner's state is the driver's.
+        let _scope = crate::domain::enter();
         flush();
     }
 }

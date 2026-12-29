@@ -8944,6 +8944,7 @@ pub fn spawn_stackful_with_spec<F>(f: F, spec: TaskSpec, opts: StackfulOptions) 
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    let f = domain_scope::DropInDomain::new(f, opts.declared_domain.unwrap_or(DomainId::FRAME));
     let mut adapter = stackful::StackfulAdapter::with_options(f, opts);
     adapter.apply_options();
     spawn_with_spec_reported_domain(adapter, spec, opts.declared_domain.unwrap_or(opts.domain))
@@ -8959,7 +8960,9 @@ pub fn try_spawn_stackful_with_spec<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let adapter = stackful::StackfulAdapter::try_with_options(f, opts)?;
+    let f = domain_scope::DropInDomain::new(f, opts.declared_domain.unwrap_or(DomainId::FRAME));
+    let adapter = stackful::StackfulAdapter::try_with_options(f, opts)
+        .map_err(domain_scope::DropInDomain::into_inner)?;
     Ok(spawn_with_spec_reported_domain(
         adapter,
         spec,

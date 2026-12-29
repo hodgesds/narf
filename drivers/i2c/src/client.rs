@@ -35,8 +35,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_aml::serial_bus::{self, SerialBusKind};
 use narf_bus::wakeup::{self, WakeupDevice};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, SharedRegistryLock};
 
+use crate::registry::AdapterUser;
 use crate::smbus::{I2cFunc, SmbusOp};
 use crate::{I2cBus, I2cError};
 
@@ -61,6 +62,10 @@ pub struct I2cClient {
     acpi_irq: Option<AcpiIrq>,
     /// The client as a wakeup device, once it was one.
     wakeup: IrqSafeSpinLock<Option<WakeupDevice>>,
+    /// The client's hold on its parent device: `del_adapter` waits until the
+    /// last reference to the client is gone. `None` if the adapter was not
+    /// registered yet.
+    parent: Option<AdapterUser>,
 }
 
 /// The interrupt `i2c_acpi_get_irq` finds in an ACPI client's `_CRS`: the
@@ -147,7 +152,7 @@ impl I2cClient {
     }
 }
 
-static CLIENTS: IrqSafeSpinLock<Vec<Arc<I2cClient>>> = IrqSafeSpinLock::new(Vec::new());
+static CLIENTS: SharedRegistryLock<Vec<Arc<I2cClient>>> = SharedRegistryLock::new(Vec::new());
 
 /// `i2c_check_addr_validity` for a 7-bit address: everything but the
 /// general-call address 0x00 (and anything over 7 bits).
@@ -255,15 +260,20 @@ fn instantiate_with(
     if !addr_valid(addr) {
         return Err(I2cError::InvalidArgs);
     }
-    let client = Arc::new(I2cClient {
-        bus: bus.clone(),
-        addr,
-        kind,
-        bound: AtomicBool::new(false),
-        userspace,
-        acpi_handle,
-        acpi_irq,
-        wakeup: IrqSafeSpinLock::new(None),
+    let parent = crate::registry::client_user(bus)?;
+    // Whoever made the names, a driver of any domain reads the client.
+    let client = with_shared_alloc(|| {
+        Arc::new(I2cClient {
+            bus: bus.clone(),
+            addr,
+            kind: kind.clone(),
+            bound: AtomicBool::new(false),
+            userspace,
+            acpi_handle: acpi_handle.clone(),
+            acpi_irq: acpi_irq.clone(),
+            parent,
+            wakeup: IrqSafeSpinLock::new(None),
+        })
     });
     {
         let mut g = CLIENTS.lock();
@@ -274,6 +284,12 @@ fn instantiate_with(
     }
     // `device_register(&client->dev)`: the `<nr>-<addr>` sysfs device.
     crate::i2c_dev::client_added(&client);
+    // `del_adapter` may have looked for the adapter's clients before this one
+    // was in the list, and would wait for it for ever.
+    if client.parent.as_ref().is_some_and(|a| a.is_leaving()) {
+        unregister_device(&client);
+        return Err(I2cError::BadHardware);
+    }
     Ok(client)
 }
 

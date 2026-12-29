@@ -419,7 +419,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         restore: || with_controller(VirtioRngPci::restore).unwrap_or(Ok(())),
     };
     crate::sleep::register(HWRNG_NAME, cap, device, sleep);
-    let _ = narf_crypto::hwrng::register(HWRNG_NAME, 0, alloc::sync::Arc::new(VirtioHwRng));
+    let _ = narf_crypto::hwrng::register(HWRNG_NAME, 0, narf_lib::sync::shared_arc(VirtioHwRng));
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: alloc::string::String::from("vrng0"),
         kind: narf_drivers::BoundKind::Rng,

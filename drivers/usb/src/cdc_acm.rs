@@ -872,7 +872,10 @@ impl narf_power::system_pm::AsyncSystemPm for AcmSystemPm {
 /// the USB crate's Stage::Subsys initcalls; registration is
 /// idempotent on the hook name.
 pub fn register_pm() {
-    narf_power::system_pm::register_async_system_pm("cdc-acm", Arc::new(AcmSystemPm));
+    narf_power::system_pm::register_async_system_pm(
+        "cdc-acm",
+        narf_lib::sync::shared_arc(AcmSystemPm),
+    );
 }
 
 /// (hub index, port) pairs with a live ACM binding — the

@@ -14,14 +14,15 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocFuture;
+use narf_lib::sync::SharedRegistryLock;
 
 struct Pending {
     device: BusDevice,
     cap: Cap<BusDeviceCap, Write>,
     nhi: Nhi,
 }
-static PENDING: IrqSafeSpinLock<Vec<Pending>> = IrqSafeSpinLock::new(Vec::new());
+static PENDING: SharedRegistryLock<Vec<Pending>> = SharedRegistryLock::new(Vec::new());
 pub(crate) fn retain(device: BusDevice, cap: Cap<BusDeviceCap, Write>, nhi: Nhi) {
     PENDING.lock().push(Pending { device, cap, nhi });
 }
@@ -110,7 +111,7 @@ pub(crate) fn start() -> narf_init::InitResult {
     super::pm::register();
     narf_power::system_pm::register_async_system_pm(
         super::pm::PM_NAME,
-        alloc::sync::Arc::new(super::sleep::CmSleep),
+        narf_lib::sync::shared_arc(super::sleep::CmSleep),
     );
     for (domain, pending) in native {
         // The registration acts for this function, so the PCI bus puts it
@@ -126,8 +127,10 @@ pub(crate) fn start() -> narf_init::InitResult {
         // programs router/tunnel config through it; downstream
         // PCIe/USB/DP devices bind in their own families, and
         // tbnet payload staging labels DRIVER_0 at its own seam.
+        // What it finds is shared memory: the routers and tunnels are
+        // read by sysfs and the sleep hooks, the peers by the network.
         narf_scheduler::spawn_in_domain(
-            super::sleep::run(
+            SharedAllocFuture::new(super::sleep::run(
                 domain as u32,
                 Box::pin(async move {
                     // Dropped last, when the controller has been shut down.
@@ -227,7 +230,7 @@ pub(crate) fn start() -> narf_init::InitResult {
                         "usb4: domain {domain} stopped: {result:?}"
                     );
                 }),
-            ),
+            )),
             narf_lib::id::DomainId::HOST,
         );
     }

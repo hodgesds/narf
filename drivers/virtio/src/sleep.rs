@@ -14,7 +14,6 @@
 //! A device that keeps its registers in D3hot is left as it is
 //! (`vp_supports_pm_no_reset`), except for a hibernation.
 
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -87,7 +86,7 @@ pub(crate) fn register<S: VirtioSleep + 'static>(
         driver,
         kept: AtomicBool::new(false),
     };
-    register_device_pm_ops(name, Arc::new(pm));
+    register_device_pm_ops(name, narf_lib::sync::shared_arc(pm));
 }
 
 impl<S: VirtioSleep> DevicePmOps for VirtioPciPm<S> {

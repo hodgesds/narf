@@ -2278,7 +2278,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         device,
         cap,
     };
-    narf_power::device_pm::register_device_pm_ops(dev.ifname(), Arc::new(sleep));
+    narf_power::device_pm::register_device_pm_ops(dev.ifname(), narf_lib::sync::shared_arc(sleep));
     narf_net::iface::install_rx_drain(mlx4_rx_pump_step);
     let _ = narf_net::iface::set_software_gro(&name, true);
 

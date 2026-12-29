@@ -1374,7 +1374,7 @@ impl Navi31Submitter {
     /// errors but never supplies a physical-retirement receipt.
     pub(crate) fn start_watchdog(this: &narf_lib::tcb_arena::TcbArc<Self>) {
         let weak = narf_lib::tcb_arena::TcbArc::downgrade(this);
-        narf_scheduler::spawn(async move {
+        crate::domain::spawn(async move {
             use core::fmt::Write as _;
             let mut watched = [None; RING_IDS];
             loop {
@@ -2189,7 +2189,7 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
                 .enqueue(job, || current().filter(|s| s.epoch == self.epoch))
                 .inspect_err(|_| self.jobs.lock().discard_reservation(ticket))?;
             if let Some(this) = worker {
-                narf_scheduler::spawn(crate::amdgpu_cs::serve_queue(
+                crate::domain::spawn(crate::amdgpu_cs::serve_queue(
                     this,
                     move |s| &s.queues[id],
                     move |s| Navi31Submitter::drain(s, id),

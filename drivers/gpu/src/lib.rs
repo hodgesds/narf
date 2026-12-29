@@ -188,6 +188,7 @@ pub mod amdgpu_rdna2_cp;
     any(feature = "amdgpu", feature = "intel")
 ))]
 mod creator;
+pub(crate) mod domain;
 pub mod fixture_deadline;
 pub mod fixture_poll_budget;
 #[cfg(feature = "amdgpu")]

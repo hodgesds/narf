@@ -586,7 +586,7 @@ impl Device {
         })?;
         narf_power::system_pm::register_async_system_pm(
             "iwlwifi-mld",
-            Arc::new(SystemPm(self.clone())),
+            narf_lib::sync::shared_arc(SystemPm(self.clone())),
         );
         super::ptp::register(&(self.clone() as Arc<dyn super::ptp::Gp2>));
         let device = self.clone();

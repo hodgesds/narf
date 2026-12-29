@@ -27,7 +27,7 @@ extern crate alloc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_bus::MmioRegion;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::uart_8250::{Uart8250, UartBase};
 
@@ -90,7 +90,7 @@ pub trait PortPower: Send + Sync {
 }
 
 type Powered = (UartBase, Arc<dyn PortPower>);
-static POWER: IrqSafeSpinLock<Vec<Powered>> = IrqSafeSpinLock::new(Vec::new());
+static POWER: SharedRegistryLock<Vec<Powered>> = SharedRegistryLock::new(Vec::new());
 
 /// The port whose handles have the address `base` needs `power` to be used.
 pub fn set_power(base: UartBase, power: Arc<dyn PortPower>) {

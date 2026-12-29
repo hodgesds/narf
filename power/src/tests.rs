@@ -3020,6 +3020,7 @@ fn smoke_device_pm_hibernation_fanouts() -> TestResult {
     pm::register_device_pm("a", hib_a_suspend, hib_a_resume);
     pm::register_device_pm_hibernation(
         "b",
+        narf_lib::id::DomainId::FRAME,
         hib_b_suspend,
         hib_b_resume,
         HibernationFns {

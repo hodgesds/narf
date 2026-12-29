@@ -401,7 +401,12 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         pci_did: Some(crate::acp63::DEVICE),
         domain: narf_drivers::BoundKind::Audio.default_domain(),
     });
-    narf_power::device_pm::register_device_pm("acp63-sdw", pm_suspend, pm_resume);
+    narf_power::device_pm::register_device_pm_in_domain(
+        "acp63-sdw",
+        narf_drivers_sound::domain::SOUND,
+        pm_suspend,
+        pm_resume,
+    );
     Ok(())
 }
 

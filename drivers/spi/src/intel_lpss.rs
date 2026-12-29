@@ -681,7 +681,7 @@ fn probe_one(path: &str, variant: LpssVariant) -> Option<()> {
         spi: drv,
         acpi: Some(path.to_string()),
     };
-    narf_power::device_pm::register_device_pm_ops(path, Arc::new(pm));
+    narf_power::device_pm::register_device_pm_ops(path, narf_lib::sync::shared_arc(pm));
     let _ = writeln!(
         narf_console::Writer,
         "  intel-lpss-spi: {} registered mmio={:#x}+{:#x}",

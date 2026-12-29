@@ -71,11 +71,14 @@ use crate::route;
 use crate::tcp::congestion::{CcState, CongestionControl, Cubic, LossEvent, Reno};
 use crate::tcp::core::{
     self, __with_tcb, __with_tcb_mut, accept, close, connect_start_in, handle_segment, listen,
-    lookup_tcb, send, send_errno, shutdown, tick_retransmit, ConnectOptions, KEEPALIVE_IDLE_NS,
+    lookup_tcb, send, send_errno, shutdown, tick_retransmit, ConnectOptions,
 };
 use crate::tcp::retransmit::{RttEstimator, RTO_MAX_NS, RTO_MIN_NS};
 use crate::tcp::sack::{SackBlock, SackBook, SenderScoreboard};
 use crate::tcp::state_machine::{Shutdown, TcpState};
+
+/// The two hours of `tcp_keepalive_time`.
+const KEEPALIVE_IDLE_NS: u64 = 7_200_000_000_000;
 
 // ── Shared TX-capture cell ─────────────────────────────────────────────────
 //

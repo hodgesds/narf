@@ -4844,7 +4844,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // open. Classic 8254x parts register nothing. Detach
     // unregisters.
     if ptp_capable(dev.did) {
-        let phc = narf_time::phc::register(Arc::new(E1000PhcDevice(Arc::downgrade(&dev))));
+        let phc = narf_time::phc::register(narf_lib::sync::shared_arc(E1000PhcDevice(
+            Arc::downgrade(&dev),
+        )));
         dev.phc_index.store(phc as i32, Ordering::Release);
         narf_filesystem::devfs_ptp::register();
     }

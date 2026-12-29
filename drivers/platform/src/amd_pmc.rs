@@ -48,7 +48,6 @@
 //! Linux hands the RTC's alarm to Cezanne's PMFW on every suspend-to-idle. Here
 //! that is done when the SoC can reach S0i3 ([`State::reaches_s0i3`]).
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::rtc_class::errno::EINVAL;
 use narf_lib::mutex::{Mutex, MutexGuard};
@@ -939,7 +938,10 @@ pub fn init() -> Result<(), PmcError> {
         }
         let quirk = listed.map(|(_, quirk)| quirk);
         if disable_8042_wakeup(root.id.device, quirk) {
-            narf_power::device_pm::register_device_pm_ops("amd_pmc", Arc::new(Irq1Pm));
+            narf_power::device_pm::register_device_pm_ops(
+                "amd_pmc",
+                narf_lib::sync::shared_arc(Irq1Pm),
+            );
         }
         quirk.unwrap_or_default()
     };
@@ -955,7 +957,10 @@ pub fn init() -> Result<(), PmcError> {
     });
     BOUND.store(true, Ordering::Release);
     narf_power::lps0::register(&HOOKS);
-    narf_power::system_pm::register_async_system_pm("amd_pmc", Arc::new(SuspendHold));
+    narf_power::system_pm::register_async_system_pm(
+        "amd_pmc",
+        narf_lib::sync::shared_arc(SuspendHold),
+    );
     debugfs::register(
         info.scratch.is_some(),
         stb::probe(&PMC, debugfs::boot_cpu()),

@@ -26,7 +26,6 @@
 
 use super::*;
 
-use alloc::sync::Arc;
 use narf_acpi::gpe_wake;
 use narf_bus::wakeup::set_acpi_s2idle_wakeup;
 use narf_bus::wakeup_count::{pm_system_cancel_wakeup, pm_wakeup_pending};
@@ -118,7 +117,7 @@ pub(super) fn register() {
             Ok(())
         },
     );
-    device_pm::register_device_pm_ops("acpi-ec", Arc::new(EcPm));
+    device_pm::register_device_pm_ops("acpi-ec", narf_lib::sync::shared_arc(EcPm));
     narf_power::s2idle::s2idle_set_ops(narf_power::s2idle::S2idleOps {
         prepare,
         wake,

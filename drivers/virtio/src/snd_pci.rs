@@ -1717,6 +1717,10 @@ fn probed() -> Option<Arc<VirtioSoundPci>> {
 struct Streams;
 
 impl AsyncSystemPm for Streams {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_drivers_sound::domain::SOUND
+    }
+
     fn prepare_suspend(&self) -> SystemPmFuture<'_> {
         alloc::boxed::Box::pin(async {
             let card = *CARD_INDEX.lock();
@@ -1810,11 +1814,11 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             playback_count: 1,
             capture_count: u32::from(dev.capture_info.is_some()),
         },
-        Arc::new(sound_card::Card(dev)),
+        narf_lib::sync::shared_arc(sound_card::Card(dev)),
         Some(device.addr),
     );
     *CARD_INDEX.lock() = Some(card);
-    register_async_system_pm("virtio-snd", Arc::new(Streams));
+    register_async_system_pm("virtio-snd", narf_lib::sync::shared_arc(Streams));
     let sleep = Calls {
         freeze: || probed().map_or(Ok(()), |dev| dev.freeze()),
         restore: || probed().map_or(Ok(()), |dev| dev.restore()),
