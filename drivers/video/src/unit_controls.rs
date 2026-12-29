@@ -9,8 +9,9 @@
 //! Linux ref: `__uvc_ctrl_load_cur`, `__uvc_ctrl_get`, `uvc_ctrl_set` and
 //! `uvc_ctrl_commit_entity` in `drivers/media/usb/uvc/uvc_ctrl.c` (v7.4).
 
-use super::extension_unit::{GET_CUR, SET_CUR};
+use super::extension_unit::{GET_CUR, GET_DEF, GET_MAX, GET_MIN, SET_CUR};
 use super::*;
+use crate::uvc::control::ControlKind;
 
 /// Which UVC control a V4L2 control is in, and which of its fields it is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -45,6 +46,9 @@ impl Place {
         (self.unit, self.selector) == (unit, selector)
     }
 }
+
+/// What a control without a step is asked for.
+const LIMITS: [u8; 3] = [GET_DEF, GET_MIN, GET_MAX];
 
 /// What is known of a UVC control (`struct uvc_control`).
 #[derive(Debug)]
@@ -205,13 +209,15 @@ impl Field {
     /// (`uvc_mapping_get_s32`).
     fn value(&self, data: &[u8]) -> i32 {
         match &self.codec {
+            // A rectangle is none.
+            Codec::Standard(id) if id.kind() == ControlKind::Rect => 0,
             Codec::Standard(id) => id.value_in(data).unwrap_or(0),
             Codec::Mapped(mapping) => mapping.value(data),
         }
     }
 
     /// Put `value` into `data` (`uvc_mapping_set_s32`).
-    fn put(&self, value: i32, data: &mut [u8]) {
+    pub(super) fn put(&self, value: i32, data: &mut [u8]) {
         match &self.codec {
             Codec::Standard(id) => id.put_in(value, data),
             Codec::Mapped(mapping) => mapping.put(value, data),
@@ -228,7 +234,7 @@ impl Field {
 
     /// `__uvc_ctrl_load_cur`: what the UVC control is. The camera is asked if that is not
     /// known. One that cannot be read is zeroes.
-    async fn load(&self, dev: &IrqSafeSpinLock<VideoDevice>) -> Result<Vec<u8>, i64> {
+    pub(super) async fn load(&self, dev: &IrqSafeSpinLock<VideoDevice>) -> Result<Vec<u8>, i64> {
         let mut data = {
             let mut g = dev.lock();
             let known = g.known_at(self.place, self.size());
@@ -247,6 +253,22 @@ impl Field {
         known.data.clone_from(&data);
         known.loaded = true;
         Ok(data)
+    }
+
+    /// `uvc_ctrl_populate_cache`: the answer to `request`, one of [`LIMITS`], for the UVC
+    /// control. All of them are asked for.
+    pub(super) async fn limit(&self, request: u8) -> Result<Vec<u8>, i64> {
+        let units = self.units.as_ref().ok_or(EIO)?;
+        let (unit, selector) = self.place;
+        let mut found = Err(EINVAL);
+        for limit in LIMITS {
+            let answer = units.query(limit, unit, selector, vec![0; self.size()]);
+            let answer = answer.await?;
+            if limit == request {
+                found = Ok(answer);
+            }
+        }
+        found
     }
 
     /// `__uvc_ctrl_get`.
@@ -301,18 +323,16 @@ impl Dirty {
 pub(super) struct Changes(Vec<Dirty>);
 
 impl Changes {
-    /// `uvc_ctrl_set`: give the control with `id`, at `at` in the request, the value
-    /// `value`, which is good. What else the UVC control holds stays, for which the
-    /// camera is asked if that is not known.
-    pub(super) async fn set(
+    /// The data that the request has for the UVC control of `field`, which is that of the
+    /// control with `id`, at `at` in the request. What else the UVC control holds stays,
+    /// for which the camera is asked if that is not known.
+    pub(super) async fn data_of(
         &mut self,
         dev: &IrqSafeSpinLock<VideoDevice>,
-        field: Option<Field>,
+        field: Option<&Field>,
         (at, id): (usize, u32),
-        value: i32,
-    ) -> Result<(), i64> {
-        let field = field.filter(Field::has_camera);
-        let place = field.as_ref().map(|field| field.place);
+    ) -> Result<&mut Vec<u8>, i64> {
+        let place = field.map(|field| field.place);
         let same = |other: &Dirty| {
             let other = other.field.as_ref();
             other.is_some_and(|other| Some(other.place) == place)
@@ -320,13 +340,13 @@ impl Changes {
         let known = match self.0.iter().position(same) {
             Some(known) => known,
             None => {
-                let data = match &field {
+                let data = match field {
                     Some(field) if field.is_whole() => vec![0; field.size()],
                     Some(field) => field.load(dev).await?,
                     None => Vec::new(),
                 };
                 self.0.push(Dirty {
-                    field: field.clone(),
+                    field: field.cloned(),
                     data,
                     first: at,
                     ids: Vec::new(),
@@ -335,11 +355,8 @@ impl Changes {
             }
         };
         let dirty = &mut self.0[known];
-        if let Some(field) = &field {
-            field.put(value, &mut dirty.data);
-        }
         dirty.ids.push(id);
-        Ok(())
+        Ok(&mut dirty.data)
     }
 
     /// Those of each unit, in the order in which `dev` has its controls.

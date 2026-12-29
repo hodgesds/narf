@@ -1293,12 +1293,14 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   time waits, which a signal or `VIDIOC_STREAMOFF` ends. `poll` for a frame
   reports `POLLERR` while nothing streams or no buffer was queued yet; `poll`
   for `POLLPRI` alone tells of events and nothing else.
-- Every standard control that is one number in `uvc_ctrl_mappings` of Linux v7.4
+- Every standard control in `uvc_ctrl_mappings` of Linux v7.4
   is one of the node's, with its data type (`ControlId::field`). Several may be
   fields of one UVC control (pan and tilt, the components of the white balance):
   each request goes to the camera once for all of them, and a set leaves the
   others. The items of the power line menu are those that the camera takes
-  (`uvc_ctrl_filter_plf_mapping`).
+  (`uvc_ctrl_filter_plf_mapping`). The region of interest is a `struct v4l2_rect` in the
+  memory of the program (`V4L2_CTRL_FLAG_HAS_PAYLOAD`, `v4l2_ioctl::Payloads`), for
+  32-bit programs too, and is listed with `V4L2_CTRL_FLAG_NEXT_COMPOUND` alone.
 - The class driver tells the V4L2 layer which controls there are, each with its unit
   and selector (`v4l2_ioctl::Place`), and carries requests to any unit
   (`v4l2_ioctl::ExtensionUnits::query`). What a program reads and sets is up to
@@ -1306,11 +1308,12 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   alike. A chain with several Camera Terminals has the controls of all
   (`uvc::control_units`); an id that several units have is that of the first in the
   chain, and which control decides about another is a matter of one unit
-  (`uvc_find_control`). A request sends each UVC control once, in the order of the units in the chain
-  and of the controls in each (`__uvc_ctrl_commit`), and stops at the first that the
-  camera refuses. The value of a UVC control is asked for once, and again after the
+  (`uvc_find_control`). A request sends each UVC control once, in the order of the units
+  in the chain and of the controls in each (`__uvc_ctrl_commit`), and stops at the first
+  that the camera refuses. The value of a UVC control is asked for once, and again after the
   camera said at its status endpoint that it changed; one that GET_INFO calls
-  auto-update is asked for in each request (`__uvc_ctrl_load_cur`). Files hear of the controls of a unit that took all that was for it.
+  auto-update is asked for in each request (`__uvc_ctrl_load_cur`). Files hear of the
+  controls of a unit that took all that was for it.
 - A camera's nodes have its name, the product and the function
   (`uvc_device::name`), the port that it is at in `bus_info`
   (`usb_make_path`), and the directory of its VideoControl interface as their

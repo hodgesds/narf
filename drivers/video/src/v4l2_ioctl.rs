@@ -125,6 +125,7 @@ const ENOTTY: i64 = 25;
 const ENOMEM: i64 = 12;
 const EACCES: i64 = 13;
 const ERANGE: i64 = 34;
+const ENOSPC: i64 = 28;
 const EBADR: i64 = 53;
 const ENOBUFS: i64 = 105;
 /// The request is made again after the signal. [`dispatch`] says so to the caller.
@@ -269,6 +270,9 @@ const V4L2_CTRL_TYPE_INTEGER: u32 = 1;
 const V4L2_CTRL_TYPE_BOOLEAN: u32 = 2;
 const V4L2_CTRL_TYPE_MENU: u32 = 3;
 const V4L2_CTRL_TYPE_CTRL_CLASS: u32 = 6;
+const V4L2_CTRL_TYPE_BITMASK: u32 = 8;
+/// The only compound type (`V4L2_CTRL_COMPOUND_TYPES`) that a camera has.
+const V4L2_CTRL_TYPE_RECT: u32 = 0x0107;
 const V4L2_CTRL_FLAG_NEXT_CTRL: u32 = 0x8000_0000;
 const V4L2_CTRL_FLAG_NEXT_COMPOUND: u32 = 0x4000_0000;
 /// `v4l2_queryctrl.flags`: the camera does not tell its limits.
@@ -280,6 +284,9 @@ const V4L2_CTRL_FLAG_INACTIVE: u32 = 0x0010;
 pub const V4L2_CTRL_FLAG_WRITE_ONLY: u32 = 0x0040;
 /// `v4l2_queryctrl.flags`: the camera says itself what the limits are.
 pub const V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX: u32 = 0x1000;
+/// The value is in the memory of the program (`v4l2_ext_control::ptr`).
+pub const V4L2_CTRL_FLAG_HAS_PAYLOAD: u32 = 0x0100;
+
 /// `v4l2_ext_controls.which`, where it is no class of controls.
 const V4L2_CTRL_WHICH_CUR_VAL: u32 = 0;
 const V4L2_CTRL_WHICH_DEF_VAL: u32 = 0x0f00_0000;
@@ -654,6 +661,8 @@ impl ControlState {
                 Ok(value)
             }
             V4L2_CTRL_TYPE_BOOLEAN => Ok(value.clamp(0, 1)),
+            V4L2_CTRL_TYPE_BITMASK => limits.map(|()| value & self.max),
+            V4L2_CTRL_TYPE_RECT => Ok(value),
             _ => {
                 limits?;
                 let signed = standard_of(self).is_none_or(ControlId::is_signed);
@@ -1942,8 +1951,8 @@ async fn handle_control(
     events: &Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> Result<u64, FsError> {
     Ok(match cmd {
-        VIDIOC_G_CTRL => one_ctrl(dev, b, ExtCtrlOp::Get, events).await,
-        VIDIOC_S_CTRL => one_ctrl(dev, b, ExtCtrlOp::Set, events).await,
+        VIDIOC_G_CTRL => one_ctrl(dev, b, ctx, ExtCtrlOp::Get, events).await,
+        VIDIOC_S_CTRL => one_ctrl(dev, b, ctx, ExtCtrlOp::Set, events).await,
         VIDIOC_QUERYCTRL => queryctrl(dev, b).await,
         VIDIOC_QUERY_EXT_CTRL => query_ext_ctrl(dev, b).await,
         VIDIOC_QUERYMENU => querymenu(dev, b).await,
@@ -3078,7 +3087,10 @@ async fn accessible(
             V4L2_CTRL_WHICH_CUR_VAL => control.flags & V4L2_CTRL_FLAG_WRITE_ONLY == 0,
             V4L2_CTRL_WHICH_DEF_VAL => !has_no_default(&control),
             V4L2_CTRL_WHICH_MIN_VAL | V4L2_CTRL_WHICH_MAX_VAL => true,
-            _ => control.ctrl_type != V4L2_CTRL_TYPE_INTEGER,
+            _ => !matches!(
+                control.ctrl_type,
+                V4L2_CTRL_TYPE_INTEGER | V4L2_CTRL_TYPE_RECT
+            ),
         });
     }
     if control.flags & V4L2_CTRL_FLAG_READ_ONLY != 0 {
@@ -3117,6 +3129,9 @@ async fn current_value(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     control: &ControlState,
 ) -> Result<i32, i64> {
+    if control.ctrl_type == V4L2_CTRL_TYPE_RECT {
+        return Ok(0);
+    }
     let field = dev.lock().field_of(control);
     let value = match field.filter(|field| field.has_camera()) {
         Some(field) => field.get(dev).await?,
@@ -3131,6 +3146,62 @@ fn note_value(dev: &mut VideoDevice, control: &ControlState, value: i32) {
     let mut controls = dev.controls.iter_mut();
     if let Some(own) = controls.find(|c| (c.id, c.place) == (control.id, control.place)) {
         own.value = value;
+    }
+}
+
+/// Where a program has the values of a request's controls that are more than a number
+/// (`v4l2_ext_control::ptr`).
+struct Payloads<'a> {
+    ctx: &'a dyn IoctlContext,
+    /// For each control the size that the program says, and the address.
+    places: Vec<(u32, u64)>,
+}
+
+/// `sizeof(struct v4l2_rect)`
+const SZ_RECT: usize = 16;
+
+impl Payloads<'_> {
+    /// `uvc_mapping_get_xctrl_compound`: give the program the rectangle that `which` asks
+    /// of `field`, for the control at `at` of the request.
+    async fn give(
+        &mut self,
+        dev: &IrqSafeSpinLock<VideoDevice>,
+        which: u32,
+        field: &unit_controls::Field,
+        at: usize,
+    ) -> Result<(), i64> {
+        let (size, address) = self.places[at];
+        if size < SZ_RECT as u32 {
+            self.places[at].0 = SZ_RECT as u32;
+            return Err(ENOSPC);
+        }
+        let data = match which {
+            V4L2_CTRL_WHICH_DEF_VAL => field.limit(extension_unit::GET_DEF).await?,
+            V4L2_CTRL_WHICH_MIN_VAL => field.limit(extension_unit::GET_MIN).await?,
+            V4L2_CTRL_WHICH_MAX_VAL => field.limit(extension_unit::GET_MAX).await?,
+            _ => field.load(dev).await?,
+        };
+        let rect = crate::uvc::control::region(&data).ok_or(EIO)?;
+        let mut raw = [0u8; SZ_RECT];
+        for (at, number) in rect.into_iter().enumerate() {
+            wr_i32(&mut raw, at * 4, number);
+        }
+        self.ctx.write(address, &raw).map_err(|_| EFAULT)
+    }
+
+    /// `uvc_mapping_set_xctrl_compound`: put the rectangle of the control at `at` of the
+    /// request into `data`, the UVC control.
+    fn take(&self, at: usize, data: &mut [u8]) -> Result<(), i64> {
+        let (size, address) = self.places[at];
+        if size != SZ_RECT as u32 {
+            return Err(EINVAL);
+        }
+        let mut raw = [0u8; SZ_RECT];
+        self.ctx.read(address, &mut raw).map_err(|_| EFAULT)?;
+        let rect = [0, 4, 8, 12].map(|at| rd_i32(&raw, at));
+        let region = data.get_mut(..8).ok_or(EIO)?;
+        crate::uvc::control::set_region(rect, region);
+        Ok(())
     }
 }
 
@@ -3172,6 +3243,7 @@ async fn access_controls(
     op: ExtCtrlOp,
     which: u32,
     wanted: &mut [(u32, i32)],
+    payloads: &mut Payloads<'_>,
     events: &Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> Result<(), (i64, u32)> {
     let count = wanted.len() as u32;
@@ -3191,7 +3263,7 @@ async fn access_controls(
         }
     }
     if op == ExtCtrlOp::Set {
-        let changes = match set_controls(dev, wanted).await {
+        let changes = match set_controls(dev, wanted, payloads).await {
             Ok(changes) => changes,
             Err((e, at)) => {
                 dev.lock().request_is_over(|_| true);
@@ -3202,8 +3274,8 @@ async fn access_controls(
         return committed.map_err(|(e, at)| (e, at as u32));
     }
     let done = match op {
-        ExtCtrlOp::Get => read_controls(dev, which, wanted).await,
-        _ => set_controls(dev, wanted).await.map(|_| ()),
+        ExtCtrlOp::Get => read_controls(dev, which, wanted, payloads).await,
+        _ => set_controls(dev, wanted, payloads).await.map(|_| ()),
     };
     dev.lock().request_is_over(|_| true);
     done.map_err(|(e, at)| (e, at as u32))
@@ -3214,8 +3286,20 @@ async fn read_controls(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     which: u32,
     wanted: &mut [(u32, i32)],
+    payloads: &mut Payloads<'_>,
 ) -> Result<(), (i64, usize)> {
     for (at, (id, value)) in wanted.iter_mut().enumerate() {
+        let region = {
+            let g = dev.lock();
+            let control = g.control_with(*id);
+            let control = control.filter(|c| c.ctrl_type == V4L2_CTRL_TYPE_RECT);
+            control.and_then(|control| g.field_of(&control))
+        };
+        if let Some(field) = region {
+            let given = payloads.give(dev, which, &field, at).await;
+            given.map_err(|e| (e, at))?;
+            continue;
+        }
         let read = read_control(dev, which, *id).await;
         *value = read.map_err(|e| (e, at))?;
     }
@@ -3226,33 +3310,43 @@ async fn read_controls(
 async fn set_controls(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     wanted: &mut [(u32, i32)],
+    payloads: &Payloads<'_>,
 ) -> Result<Changes, (i64, usize)> {
     let mut changes = Changes::default();
     for (at, (id, value)) in wanted.iter_mut().enumerate() {
-        let set = set_control(dev, &mut changes, (at, *id), value).await;
+        let set = set_control(dev, &mut changes, (at, *id), value, payloads).await;
         set.map_err(|e| (e, at))?;
     }
     Ok(changes)
 }
 
 /// `uvc_ctrl_set`: the request has control `id`, at `at` in it, be `value`, which
-/// becomes the value that the control can have.
+/// becomes the value that the control can have, or what `payloads` has for it. Nothing is
+/// sent yet.
 async fn set_control(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     changes: &mut Changes,
     (at, id): (usize, u32),
     value: &mut i32,
+    payloads: &Payloads<'_>,
 ) -> Result<(), i64> {
-    let field = {
+    let (control, field) = {
         let g = dev.lock();
         let control = g.control_with(id).ok_or(EINVAL)?;
         *value = match g.mapping_of(&control) {
             Some(mapping) => mapping.clamp(&control, *value)?,
             None => control.validate(*value)?,
         };
-        g.field_of(&control)
+        (control, g.field_of(&control))
     };
-    changes.set(dev, field, (at, id), *value).await
+    let field = field.filter(|field| field.has_camera());
+    let data = changes.data_of(dev, field.as_ref(), (at, id)).await?;
+    match field {
+        Some(_) if control.ctrl_type == V4L2_CTRL_TYPE_RECT => payloads.take(at, data)?,
+        Some(field) => field.put(*value, data),
+        None => {}
+    }
+    Ok(())
 }
 
 /// `__uvc_ctrl_commit`: send what `changes` has, in the order of the units, until the
@@ -3310,9 +3404,12 @@ async fn commit_unit(
 fn remember(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, taken: &[u32], wanted: &[(u32, i32)]) {
     let mut g = dev.lock();
     for id in taken {
-        // The last value for a control is the one that was sent.
+        // The last value for a control is the one that was sent. That of a compound one
+        // is where a program has it.
         let sent = wanted.iter().rev().find(|(other, _)| other == id);
-        if let (Some(control), Some((_, value))) = (g.control_with(*id), sent) {
+        let control = g.control_with(*id);
+        let control = control.filter(|c| c.ctrl_type != V4L2_CTRL_TYPE_RECT);
+        if let (Some(control), Some((_, value))) = (control, sent) {
             note_value(&mut g, &control, *value);
         }
     }
@@ -3353,11 +3450,18 @@ async fn restore_controls(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) {
 async fn one_ctrl(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     b: &mut [u8],
+    ctx: &dyn IoctlContext,
     op: ExtCtrlOp,
     events: &Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> u64 {
     let mut wanted = [(rd_u32(b, 0), rd_i32(b, 4))];
-    let done = access_controls(dev, op, V4L2_CTRL_WHICH_CUR_VAL, &mut wanted, events);
+    // There is no room for more than a number.
+    let mut payloads = Payloads {
+        ctx,
+        places: vec![(0, 0)],
+    };
+    let which = V4L2_CTRL_WHICH_CUR_VAL;
+    let done = access_controls(dev, op, which, &mut wanted, &mut payloads, events);
     match done.await {
         Ok(()) => {
             wr_i32(b, 4, wanted[0].1);
@@ -3392,6 +3496,10 @@ async fn send_ctrl_events(
         if master_of(&control).is_some_and(|(master, _)| named(master)) {
             changes |= V4L2_EVENT_CTRL_CH_FLAGS;
         }
+        let value = match control.ctrl_type {
+            V4L2_CTRL_TYPE_RECT => 0,
+            _ => value,
+        };
         send_ctrl_event(dev, &control, value, changes, Some(from)).await;
     }
 }
@@ -3556,9 +3664,9 @@ async fn queryctrl(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64
 }
 
 /// `uvc_query_v4l2_ctrl`: resolve a `QUERYCTRL`/`QUERY_EXT_CTRL` id: the control itself,
-/// or with `V4L2_CTRL_FLAG_NEXT_CTRL` the one with the smallest id above it. Every
-/// control here is a simple (non-compound) one, so `NEXT_COMPOUND` alone
-/// finds nothing and together with `NEXT_CTRL` walks the same list.
+/// or with `V4L2_CTRL_FLAG_NEXT_CTRL` and `NEXT_COMPOUND` the one with the smallest id
+/// above it, of those that are a number or of the others. The heading of a class comes
+/// before the first of its numbers.
 async fn find_ctrl(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     raw_id: u32,
@@ -3571,11 +3679,17 @@ async fn find_ctrl(
     let id = raw_id & !(V4L2_CTRL_FLAG_NEXT_CTRL | V4L2_CTRL_FLAG_NEXT_COMPOUND);
     let found = {
         let g = dev.lock();
-        if next {
-            let above = headings(&g.controls).chain(g.controls.iter().copied());
-            above.filter(|c| c.id > id).min_by_key(|c| c.id)
-        } else if compound {
-            None
+        if next || compound {
+            let asked = |c: &&ControlState| match c.ctrl_type {
+                V4L2_CTRL_TYPE_RECT => compound,
+                _ => next,
+            };
+            let above = g.controls.iter().filter(|c| c.id > id).filter(asked);
+            let found = above.min_by_key(|c| c.id).copied();
+            let heading = headings(&g.controls).find(|heading| {
+                next && heading.id > id && found.is_some_and(|found| heading.id < found.id)
+            });
+            heading.or(found)
         } else {
             listed(&g.controls, id)
         }
@@ -3584,7 +3698,7 @@ async fn find_ctrl(
 }
 
 /// `VIDIOC_QUERY_EXT_CTRL`: the 64-bit form of `QUERYCTRL` that v4l2-ctl and
-/// libv4l2 try first. Every control is a single 32-bit element.
+/// libv4l2 try first. Every control is a single element, of 32 bits or a rectangle.
 async fn query_ext_ctrl(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     let c = match find_ctrl(dev, rd_u32(b, 0)).await {
         Ok(control) => control,
@@ -3601,7 +3715,11 @@ async fn query_ext_ctrl(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -
     wr_i64(b, 56, i64::from(c.step)); // step
     wr_i64(b, 64, i64::from(c.default)); // default_value
     wr_u32(b, 72, c.flags); // flags
-    wr_u32(b, 76, 4); // elem_size
+    let size = match c.ctrl_type {
+        V4L2_CTRL_TYPE_RECT => SZ_RECT as u32,
+        _ => 4,
+    };
+    wr_u32(b, 76, size); // elem_size
     wr_u32(b, 80, 1); // elems
     wr_u32(b, 84, 0); // nr_of_dims
     0
@@ -3664,7 +3782,7 @@ fn check_which(op: ExtCtrlOp, which: u32, wanted: &[(u32, i32)]) -> Result<(), u
 /// `VIDIOC_G/S/TRY_EXT_CTRLS`: the `v4l2_ext_controls` in `b`, whose controls
 /// are in an array in the caller's memory. All of the request is written back,
 /// also if it fails, so that the application sees where. The array is the same in
-/// the 32-bit ABI.
+/// the 32-bit ABI, but for the addresses in it.
 async fn ext_ctrls(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     b: &mut [u8],
@@ -3680,14 +3798,30 @@ async fn ext_ctrls(
     }
     let entries = array.chunks_exact(SZ_EXT_CONTROL);
     let mut wanted: Vec<(u32, i32)> = entries.map(|e| (rd_u32(e, 0), rd_i32(e, 12))).collect();
+    // `v4l2_compat_get_array_args`: a 32-bit program has shorter addresses.
+    let short = ctx.in_compat_syscall();
+    let places = array.chunks_exact(SZ_EXT_CONTROL).map(|e| {
+        let address = if short {
+            u64::from(rd_u32(e, 12))
+        } else {
+            rd_u64(e, 12)
+        };
+        (rd_u32(e, 4), address)
+    });
+    let mut payloads = Payloads {
+        ctx,
+        places: places.collect(),
+    };
     let done = match check_which(op, which, &wanted) {
-        Ok(()) => access_controls(dev, op, which, &mut wanted, events).await,
+        Ok(()) => access_controls(dev, op, which, &mut wanted, &mut payloads, events).await,
         Err(index) => Err((EINVAL, index)),
     };
     let entries = array.chunks_exact_mut(SZ_EXT_CONTROL);
-    for (e, (_, value)) in entries.zip(&wanted) {
+    // A program that has too little room for a value learns how much there has to be.
+    for ((e, (_, value)), (size, _)) in entries.zip(&wanted).zip(&payloads.places) {
+        wr_u32(e, 4, *size); // size
         wr_u32(e, 8, 0); // reserved2
-        wr_i32(e, 12, *value); // value
+        wr_i32(e, 12, *value); // value, or the low half of ptr
     }
     let (ret, index) = match done {
         Ok(()) => (0, 0),

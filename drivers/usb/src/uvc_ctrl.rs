@@ -22,6 +22,8 @@
 //!   GET_DEF except for auto-exposure priority and privacy,
 //!   where UVC makes it optional and Linux never asks (their default is
 //!   0). UVC defines no range for them;
+//! * **bit mask** (what the camera adjusts by the region of interest): GET_DEF,
+//!   GET_MIN and GET_MAX, which has the bits that there are;
 //! * **menu**: auto exposure reads its supported modes from GET_RES (UVC 1.5
 //!   §4.2.2.1.2 has no GET_MIN/GET_MAX for it) and reports V4L2 menu indexes
 //!   instead of `bAutoExposureMode` bits. What a camera offers against the
@@ -51,7 +53,8 @@ use narf_drivers_video::uvc::quirks::known_info;
 use narf_drivers_video::uvc::ControlId;
 use narf_drivers_video::v4l2_ioctl::{
     ControlState, INFO_ASYNCHRONOUS, INFO_AUTO_UPDATE, V4L2_CTRL_FLAG_DISABLED,
-    V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX, V4L2_CTRL_FLAG_READ_ONLY, V4L2_CTRL_FLAG_WRITE_ONLY,
+    V4L2_CTRL_FLAG_HAS_PAYLOAD, V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX, V4L2_CTRL_FLAG_READ_ONLY,
+    V4L2_CTRL_FLAG_WRITE_ONLY,
 };
 
 const EIO: i64 = 5;
@@ -62,8 +65,8 @@ const EPIPE: i64 = 32;
 const ERANGE: i64 = 34;
 const EREMOTE: i64 = 66;
 
-/// The most bytes that a standard control has: pan and tilt.
-const MAX_SIZE: usize = 8;
+/// The most bytes that a standard control has: the region of interest.
+const MAX_SIZE: usize = 10;
 
 /// The VideoControl interface's default pipe, as the control code sees it:
 /// class requests addressed to one unit. A request that fails has a positive
@@ -241,7 +244,7 @@ async fn power_line_menu<P: UvcControlPipe>(
 /// `ids` say they have, and build the V4L2 control list from them, in the order of the
 /// units and of their descriptors (`uvc_ctrl_init_chain`). Several of them may have one
 /// id, which is that of the first for a program (`uvc_find_control`). A control whose
-/// limits the camera does not tell is listed as [`disabled`], never with an invented
+/// limits the camera does not tell is listed as disabled, never with an invented
 /// range.
 pub async fn query_controls<P: UvcControlPipe>(
     pipe: &P,
@@ -311,7 +314,11 @@ fn with_flags(id: ControlId, mut state: ControlState, info: Option<u8>) -> Contr
     }
     state.info = info & (INFO_AUTO_UPDATE | INFO_ASYNCHRONOUS);
     // UVC has GET_MIN and GET_MAX for these alone.
-    if id.kind() == ControlKind::Integer && id != ControlId::IrisRelative {
+    let ranged = matches!(
+        id.kind(),
+        ControlKind::Integer | ControlKind::Bitmask | ControlKind::Rect
+    );
+    if ranged && id != ControlId::IrisRelative {
         state.flags |= V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX;
     }
     state
@@ -348,6 +355,12 @@ async fn query_one<P: UvcControlPipe>(
         ControlKind::Boolean if matches!(id, ControlId::AePriority | ControlId::Privacy) => &[],
         ControlKind::Menu if id == ControlId::AeMode => &[GET_DEF, GET_RES],
         ControlKind::Boolean | ControlKind::Menu => &[GET_DEF],
+        ControlKind::Bitmask => &[GET_DEF, GET_MIN, GET_MAX],
+        // Its limits have the same form as its value, and are asked for with it.
+        ControlKind::Rect => {
+            state.flags |= V4L2_CTRL_FLAG_HAS_PAYLOAD;
+            return Some(state);
+        }
     };
     let mut answers = [0; 4];
     for (answer, request) in answers.iter_mut().zip(requests) {
@@ -367,6 +380,9 @@ async fn query_one<P: UvcControlPipe>(
             state.step = step;
         }
         ControlKind::Boolean => (state.max, state.step) = (1, 1),
+        // The bits that the camera has (`uvc_get_ctrl_bitmap`).
+        ControlKind::Bitmask => state.max = answers[2],
+        ControlKind::Rect => {}
         ControlKind::Menu => {
             state.step = 1;
             if id == ControlId::AeMode {
@@ -672,6 +688,19 @@ mod tests {
         let time = controls.first().map(|c| (c.max, c.validate(500)));
         if time != Some((-1, Ok(500))) {
             return TestResult::Fail("the greatest exposure time has no sign");
+        }
+        // The region of interest has a rectangle and a bit mask.
+        let units = [ControlUnit {
+            terminal: true,
+            ..processing(1, 1 << 21)
+        }];
+        let controls = query_controls(&camera, 0x0150, (0, 0), &units);
+        let controls = narf_scheduler::block_on(controls);
+        let payloads = controls
+            .iter()
+            .map(|c| c.flags & V4L2_CTRL_FLAG_HAS_PAYLOAD);
+        if !payloads.eq([V4L2_CTRL_FLAG_HAS_PAYLOAD, 0]) {
+            return TestResult::Fail("the region of interest has two controls");
         }
         TestResult::Pass
     }

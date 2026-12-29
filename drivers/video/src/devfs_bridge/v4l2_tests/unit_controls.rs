@@ -304,3 +304,113 @@ fn the_camera_is_asked_once() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/video/v4l2", the_camera_is_asked_once);
+
+/// `uvc_ctrl_mappings`: the region of interest is a rectangle in the memory of the
+/// program, and beside it a bit mask of what the camera adjusts by it.
+fn the_region_of_interest_is_a_rectangle() -> TestResult {
+    use ControlId::{Brightness, RoiAuto, RoiRect};
+    const EXT_CTRLS: usize = 256;
+    const RECT: usize = 320;
+    let dev = small();
+    let index = dev.lock().index;
+    let units = FakeUnits::of(&dev);
+    let control = |id: ControlId| {
+        let mut control = integer(1, id);
+        control.ctrl_type = id.kind().v4l2_type();
+        (control.min, control.max, control.step) = (0, 0, 0);
+        control.flags = crate::v4l2_ioctl::V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX;
+        control
+    };
+    let mut rect = control(RoiRect);
+    rect.flags |= crate::v4l2_ioctl::V4L2_CTRL_FLAG_HAS_PAYLOAD;
+    let mut auto = control(RoiAuto);
+    auto.max = 0b1001;
+    set_controls(index, vec![integer(2, Brightness), rect, auto]);
+    let [rect, auto, brightness] = [RoiRect, RoiAuto, Brightness].map(ControlId::v4l2_id);
+    // Lines 2 to 5, columns 1 to 9, and bit 3.
+    units.hold((1, 0x14), &[2, 0, 1, 0, 5, 0, 9, 0, 8, 0]);
+    let mut m = Mock::new(true);
+    // The request `nr` for the rectangle, for which the program says that it has `size`
+    // bytes. The errno, and that size afterwards.
+    let ask = |m: &Mock, nr: u32, size: u32| {
+        let array = [rect, size, 0, ARG as u32 + RECT as u32, 0];
+        for (i, word) in array.into_iter().enumerate() {
+            m.put_u32(EXT_CTRLS + i * 4, word);
+        }
+        if m.compat {
+            // What follows a short address is none of the kernel's.
+            m.put_u32(EXT_CTRLS + 16, 77);
+        }
+        let address = ARG as u32 + EXT_CTRLS as u32;
+        let (request, size) = if m.compat {
+            ([0, 1, 0, 0, 0, address, 0, 0], 24)
+        } else {
+            ([0, 1, 0, 0, 0, 0, address, 0], 32)
+        };
+        for (i, word) in request.into_iter().enumerate() {
+            m.put_u32(i * 4, word);
+        }
+        (
+            ioctl(&dev, m, ioc(DIR_WR, nr, size)),
+            m.get_u32(EXT_CTRLS + 4),
+        )
+    };
+    let shown = |m: &Mock| [0, 4, 8, 12].map(|off| m.get_i32(RECT + off));
+    for compat in [false, true] {
+        m.compat = compat;
+        for off in [0, 4, 8, 12] {
+            m.put_u32(RECT + off, 0);
+        }
+        if ask(&m, 71, 16) != (0, 16) || shown(&m) != [1, 2, 9, 4] {
+            return TestResult::Fail("G_EXT_CTRLS should give the rectangle");
+        }
+    }
+    m.compat = false;
+    if ask(&m, 71, 4) != (eno(28), 16) || ask(&m, 72, 20).0 != eno(22) {
+        return TestResult::Fail("the size should be that of a rectangle");
+    }
+    for (off, value) in [(0, 3), (4, 4), (8, 5), (12, 6)] {
+        m.put_u32(RECT + off, value);
+    }
+    if ask(&m, 72, 16).0 != 0 || units.held((1, 0x14)) != Some(vec![4, 0, 3, 0, 9, 0, 7, 0, 8, 0]) {
+        return TestResult::Fail("S_EXT_CTRLS should set the rectangle alone");
+    }
+    if ext_ctrls(&dev, &m, 72, 0, &[(auto, 0b11)]).1 != [1]
+        || units.held((1, 0x14)) != Some(vec![4, 0, 3, 0, 9, 0, 7, 0, 1, 0])
+    {
+        return TestResult::Fail("only the bits that the camera has should be set");
+    }
+    // A number is all that VIDIOC_G_CTRL and VIDIOC_S_CTRL have.
+    for (nr, want) in [(27, eno(28)), (28, eno(22))] {
+        m.put_u32(0, rect);
+        m.put_u32(4, 0);
+        if ioctl(&dev, &m, ioc(DIR_WR, nr, 8)) != want {
+            return TestResult::Fail("a rectangle is no number");
+        }
+    }
+    let query = |id: u32| {
+        m.put_u32(0, id);
+        let ret = ioctl(&dev, &m, ioc(DIR_WR, 103, 232));
+        // The id, the type, whether it has a payload, and the size of its value.
+        let told = [0, 4, 72, 76].map(|off| m.get_u32(off));
+        (ret == 0).then_some((told[0], told[1], told[2] & 0x100 != 0, told[3]))
+    };
+    let (next, compound) = (0x8000_0000, 0x4000_0000);
+    if query(compound) != Some((rect, 0x107, true, 16))
+        || query(compound | rect).is_some()
+        || query(next | brightness) != Some((auto, 8, false, 4))
+        || query(next | compound | brightness) != Some((rect, 0x107, true, 16))
+    {
+        return TestResult::Fail("a rectangle is listed with NEXT_COMPOUND alone");
+    }
+    // No rectangle, which its last line and column say.
+    let told = crate::v4l2_ioctl::control_changed(index, (1, 0x14), &[9, 0, 1, 0, 5, 0, 9, 0]);
+    narf_scheduler::block_on(told);
+    units.hold((1, 0x14), &[9, 0, 1, 0, 5, 0, 9, 0, 0, 0]);
+    if ask(&m, 71, 16).0 != eno(5) {
+        return TestResult::Fail("a camera that tells no rectangle should be EIO");
+    }
+    unregister_video(index);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/video/v4l2", the_region_of_interest_is_a_rectangle);

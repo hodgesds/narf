@@ -77,6 +77,7 @@ pub const CT_PANTILT_RELATIVE_CONTROL: u8 = 0x0E;
 pub const CT_ROLL_ABSOLUTE_CONTROL: u8 = 0x0F;
 pub const CT_ROLL_RELATIVE_CONTROL: u8 = 0x10;
 pub const CT_PRIVACY_CONTROL: u8 = 0x11;
+pub const CT_REGION_OF_INTEREST_CONTROL: u8 = 0x14;
 
 // ── VC interface control selectors (UVC 1.5 §A.9.1) ─────────────────
 
@@ -157,11 +158,10 @@ impl ControlRange {
 /// Maps to the UVC processing-unit or camera-terminal selector plus
 /// the unit ID of the entity that owns the control.
 ///
-/// These are the standard controls of `uvc_ctrl_mappings` in Linux v7.4 that
-/// are one number. Several of them may be fields of one UVC control, like the
-/// pan and the tilt of a camera ([`ControlId::field`]). The digital
-/// multiplier and its limit, the analog video standard and its lock and the
-/// scanning mode have no V4L2 control.
+/// These are the standard controls of `uvc_ctrl_mappings` in Linux v7.4. Several of
+/// them may be fields of one UVC control, like the pan and the tilt of a camera
+/// ([`ControlId::field`]). The digital multiplier and its limit, the analog video
+/// standard and its lock and the scanning mode have no V4L2 control.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ControlId {
     Brightness,
@@ -200,10 +200,15 @@ pub enum ControlId {
     TiltAbsolute,
     PanSpeed,
     TiltSpeed,
+    /// The part of the picture that the camera adjusts itself by, a rectangle
+    /// ([`region`]).
+    RoiRect,
+    /// What it adjusts by that part.
+    RoiAuto,
 }
 
 /// Every control, those of the Processing Unit first, by their selectors.
-const CONTROLS: [ControlId; 29] = [
+const CONTROLS: [ControlId; 31] = [
     ControlId::Backlight,
     ControlId::Brightness,
     ControlId::Contrast,
@@ -233,6 +238,8 @@ const CONTROLS: [ControlId; 29] = [
     ControlId::PanSpeed,
     ControlId::TiltSpeed,
     ControlId::Privacy,
+    ControlId::RoiRect,
+    ControlId::RoiAuto,
 ];
 
 /// How a field of a UVC control holds a value.
@@ -376,6 +383,7 @@ impl ControlId {
             ControlId::ZoomContinuous => (CT_ZOOM_RELATIVE_CONTROL, true),
             ControlId::PanAbsolute | ControlId::TiltAbsolute => (CT_PANTILT_ABSOLUTE_CONTROL, true),
             ControlId::PanSpeed | ControlId::TiltSpeed => (CT_PANTILT_RELATIVE_CONTROL, true),
+            ControlId::RoiRect | ControlId::RoiAuto => (CT_REGION_OF_INTEREST_CONTROL, true),
         }
     }
 
@@ -429,6 +437,9 @@ impl ControlId {
             ControlId::IrisRelative => CAMERA + 18,
             ControlId::PanSpeed => CAMERA + 32,
             ControlId::TiltSpeed => CAMERA + 33,
+            // `V4L2_CID_USER_UVC_BASE`
+            ControlId::RoiRect => USER + 0x11e0 + 1,
+            ControlId::RoiAuto => USER + 0x11e0 + 2,
         }
     }
 
@@ -458,6 +469,8 @@ impl ControlId {
             ControlId::IrisRelative => "Iris, Relative",
             ControlId::PanSpeed => "Pan, Speed",
             ControlId::TiltSpeed => "Tilt, Speed",
+            ControlId::RoiRect => "Region of Interest Rectangle",
+            ControlId::RoiAuto => "Region of Interest Auto Ctrls",
             ControlId::Hue => "Hue",
             ControlId::Sharpness => "Sharpness",
             ControlId::Gamma => "Gamma",
@@ -542,6 +555,9 @@ pub enum ControlKind {
     Integer,
     Boolean,
     Menu,
+    Bitmask,
+    /// A `struct v4l2_rect` in the memory of the program.
+    Rect,
 }
 
 /// `V4L2_CTRL_TYPE_INTEGER` (videodev2.h).
@@ -550,6 +566,10 @@ pub const V4L2_CTRL_TYPE_INTEGER: u32 = 1;
 pub const V4L2_CTRL_TYPE_BOOLEAN: u32 = 2;
 /// `V4L2_CTRL_TYPE_MENU`.
 pub const V4L2_CTRL_TYPE_MENU: u32 = 3;
+/// `V4L2_CTRL_TYPE_BITMASK`.
+pub const V4L2_CTRL_TYPE_BITMASK: u32 = 8;
+/// `V4L2_CTRL_TYPE_RECT`.
+pub const V4L2_CTRL_TYPE_RECT: u32 = 0x0107;
 
 impl ControlKind {
     /// The `v4l2_ctrl_type` value.
@@ -558,6 +578,8 @@ impl ControlKind {
             ControlKind::Integer => V4L2_CTRL_TYPE_INTEGER,
             ControlKind::Boolean => V4L2_CTRL_TYPE_BOOLEAN,
             ControlKind::Menu => V4L2_CTRL_TYPE_MENU,
+            ControlKind::Bitmask => V4L2_CTRL_TYPE_BITMASK,
+            ControlKind::Rect => V4L2_CTRL_TYPE_RECT,
         }
     }
 }
@@ -590,6 +612,8 @@ impl ControlId {
             | ControlId::AePriority
             | ControlId::Privacy => ControlKind::Boolean,
             ControlId::PowerLineFrequency | ControlId::AeMode => ControlKind::Menu,
+            ControlId::RoiAuto => ControlKind::Bitmask,
+            ControlId::RoiRect => ControlKind::Rect,
             _ => ControlKind::Integer,
         }
     }
@@ -612,6 +636,9 @@ impl ControlId {
             ControlId::ExposureTimeAbsolute => field(4, 0, Codec::Unsigned(4)),
             ControlId::PowerLineFrequency => field(1, 0, Codec::Bits(2)),
             ControlId::AeMode => field(1, 0, Codec::Bits(4)),
+            // Four numbers of 16 bits, see [`region`].
+            ControlId::RoiRect => field(10, 0, Codec::Unsigned(4)),
+            ControlId::RoiAuto => field(10, 8, Codec::Unsigned(2)),
             _ => match self.kind() {
                 ControlKind::Boolean => field(1, 0, Codec::Bits(1)),
                 _ => field(2, 0, Codec::Unsigned(2)),
@@ -651,6 +678,8 @@ impl ControlId {
                 | ControlId::PanSpeed
                 | ControlId::TiltSpeed
                 | ControlId::Privacy
+                | ControlId::RoiRect
+                | ControlId::RoiAuto
         )
     }
 
@@ -662,7 +691,8 @@ impl ControlId {
     /// Whether a camera that forgets its controls has this one set again
     /// (`UVC_CTRL_FLAG_RESTORE`): it says what the camera is like, not what it is to do.
     pub fn is_restored(self) -> bool {
-        self.has_value() && !self.is_speed()
+        let region = matches!(self, ControlId::RoiRect | ControlId::RoiAuto);
+        self.has_value() && !self.is_speed() && !region
     }
 
     /// Whether the value is a speed, so that the least one is the greatest one
@@ -702,6 +732,7 @@ impl ControlId {
             ControlId::ZoomContinuous => 10,
             ControlId::PanAbsolute | ControlId::TiltAbsolute => 11,
             ControlId::PanSpeed | ControlId::TiltSpeed => 12,
+            ControlId::RoiRect | ControlId::RoiAuto => 21,
         }
     }
 
@@ -754,6 +785,34 @@ impl ControlId {
     pub fn put_in(self, value: i32, data: &mut [u8]) {
         let raw = self.v4l2_to_uvc(value).unwrap_or(value);
         self.field().set(raw, data);
+    }
+}
+
+/// `uvc_get_rect`: the left, top, width and height of the region of interest in `data`,
+/// the UVC control, which has its first and last lines and columns. `None` if that is no
+/// rectangle.
+pub fn region(data: &[u8]) -> Option<[i32; 4]> {
+    let at = |at: usize| {
+        Some(i32::from(u16::from_le_bytes([
+            *data.get(at)?,
+            *data.get(at + 1)?,
+        ])))
+    };
+    let [top, left, bottom, right] = [at(0)?, at(2)?, at(4)?, at(6)?];
+    (left <= right && top <= bottom).then_some([left, top, right - left + 1, bottom - top + 1])
+}
+
+/// `uvc_set_rect`: put the left, top, width and height `rect` into `data`, the UVC
+/// control of the region of interest.
+pub fn set_region([left, top, width, height]: [i32; 4], data: &mut [u8]) {
+    // Without a sign, as a sum with `v4l2_rect::height` is.
+    let last = |first: i32, count: i32| {
+        let last = first.wrapping_add(count).wrapping_sub(1) as u32;
+        last.min(0xffff) as i32
+    };
+    let values = [top, left, last(top, height), last(left, width)];
+    for (place, value) in data.chunks_exact_mut(2).zip(values) {
+        place.copy_from_slice(&(value.min(0xffff) as u16).to_le_bytes());
     }
 }
 
