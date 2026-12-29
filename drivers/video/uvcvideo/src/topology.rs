@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use super::story::{Known, Listener, Story};
+use super::streaming::{parse_streaming_descriptors, PixelFmt, StreamFormat};
 
 use super::descriptor::{
     CS_INTERFACE, ITT_CAMERA, ITT_MEDIA_TRANSPORT_INPUT, ITT_VENDOR_SPECIFIC, OTT_DISPLAY,
@@ -34,6 +35,31 @@ pub struct Camera {
     pub descriptors: Vec<u8>,
     /// What it streams, in the order in which Linux registers the nodes.
     pub streams: Vec<Stream>,
+}
+
+impl Camera {
+    /// The streams that have a node, with their formats. `None` if one of them has formats and
+    /// none that is known: the camera is not used then (`uvc_video_init`). A stream that
+    /// describes no format is not one of the camera's (`uvc_parse_streaming`, which does not
+    /// count a stream-based one either).
+    pub fn usable_streams(&self) -> Option<Vec<(&Stream, Vec<StreamFormat>)>> {
+        let mut usable = Vec::new();
+        for stream in &self.streams {
+            let formats = parse_streaming_descriptors(&stream.descriptors).unwrap_or_default();
+            let counts = |format: &StreamFormat| format.pixel_fmt != PixelFmt::StreamBased;
+            if !formats.iter().any(counts) {
+                continue;
+            }
+            let known = |format: &StreamFormat| {
+                format.pixel_fmt.v4l2_fourcc().is_some() && !format.frames.is_empty()
+            };
+            if !formats.iter().any(known) {
+                return None;
+            }
+            usable.push((stream, formats));
+        }
+        Some(usable)
+    }
 }
 
 /// One node of a camera.

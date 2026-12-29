@@ -1279,7 +1279,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   node; the nodes of a camera share its status endpoint, and all of them go with
   the slot. Their requests wait for each other's on the default pipe. A camera whose descriptors make
   no chain gets no node (`uvc_scan_device`). A camera that cannot be used does not keep the
-  others of the device from being bound. A module registers a node for each stream
+  others of the device from being bound. It cannot be used if one of its streams has formats and
+  none that is known (`uvc_video_init`); a stream that describes no format is left out
+  (`uvc_parse_streaming`). `Camera::usable_streams` tells both drivers. A module registers a node for each stream
   with `narf_usb_video_register`; its streams take turns on the default pipe.
 - The V4L2 surface drives that composition. Bind
   (`try_bind_video_already_addressed`) retains the parsed `StreamFormat`

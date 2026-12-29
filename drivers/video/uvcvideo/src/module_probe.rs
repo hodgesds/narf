@@ -66,7 +66,6 @@ use crate::messages::{tell, Flag};
 use crate::negotiate::{self, Link, StreamingAlt};
 use crate::payload::ReassemblyConfig;
 use crate::quirks;
-use crate::streaming::parse_streaming_descriptors;
 use crate::topology;
 
 const NAME: &[u8] = b"uvcvideo-module";
@@ -1129,13 +1128,10 @@ fn probe(token: u64) -> Result<(), i32> {
     };
     let mut all = Vec::new();
     for camera in topology::cameras(&config) {
-        for stream in &camera.streams {
-            let formats = parse_streaming_descriptors(&stream.descriptors);
-            if formats.is_ok_and(|formats| !formats.is_empty()) {
-                let mut state = State::new(camera.control, stream.interface);
-                state.one_setting = negotiate::one_setting(&config, stream.interface);
-                all.push(state);
-            }
+        for (stream, _) in camera.usable_streams().unwrap_or_default() {
+            let mut state = State::new(camera.control, stream.interface);
+            state.one_setting = negotiate::one_setting(&config, stream.interface);
+            all.push(state);
         }
     }
     if all.is_empty() {

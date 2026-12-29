@@ -238,3 +238,47 @@ kernel_test_in!(
     "drivers/usb/uvc",
     smoke_uvc_one_camera_does_without_the_other
 );
+
+/// `uvc_register_chains`: a camera of which one stream has no known format is not used, and
+/// another one of the device is. A stream that describes no format takes nothing from the rest.
+fn smoke_uvc_a_camera_is_used_with_all_its_streams() -> TestResult {
+    narf_drivers_video::devfs_bridge::__reset_for_test();
+    crate::uvc::__reset_uvc_for_test();
+    let transport = FixtureTransport::new(false, false, Vec::new());
+    let mut config = two_cameras(&streaming_interface(4, 0x83, 3));
+    let second = config.windows(4).position(|bytes| bytes == [9, 4, 2, 0]);
+    let Some(second) = second else {
+        return TestResult::Fail("the first camera should have a second stream");
+    };
+    // The GUID of its format, after the interface and its header.
+    let format = second + 9 + 14;
+    config[format + 5..][..16].fill(0xee);
+    let bind = crate::uvc::bind_cameras_with_transport(&transport, 7, &config, None);
+    if narf_scheduler::block_on(bind) != Ok(alloc::vec![alloc::vec![0]]) {
+        return TestResult::Fail("only the second camera should be bound");
+    }
+    let mut cameras = narf_drivers_video::uvc::topology::cameras(&config);
+    if cameras
+        .first()
+        .map(|camera| camera.usable_streams().is_none())
+        != Some(true)
+    {
+        return TestResult::Fail("the first camera should have no use");
+    }
+    let camera = &mut cameras[0];
+    // The header alone.
+    for stream in camera.streams.iter_mut().filter(|s| s.interface == 2) {
+        stream.descriptors.truncate(14);
+    }
+    let usable = camera.usable_streams().map(|streams| streams.len());
+    if usable != Some(1) {
+        return TestResult::Fail("a stream without formats should leave the other one");
+    }
+    narf_drivers_video::devfs_bridge::__reset_for_test();
+    crate::uvc::__reset_uvc_for_test();
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/uvc",
+    smoke_uvc_a_camera_is_used_with_all_its_streams
+);

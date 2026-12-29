@@ -1590,16 +1590,10 @@ impl<T: UvcTransport> BoundDevice<'_, T> {
         if camera.streams.is_empty() {
             return Err(UvcError::NoStreamingEndpoint);
         }
-        // `uvc_parse_streaming`, `uvc_video_init`: a stream without a format that
-        // V4L2 has a name for is none, and gets no node.
-        let described = camera.streams.iter().filter_map(|stream| {
-            let formats = narf_drivers_video::uvc::parse_streaming_descriptors(&stream.descriptors);
-            let mut formats = formats.unwrap_or_default();
-            narf_drivers_video::uvc::quirks::correct_formats(self.known, &mut formats);
-            let named = narf_drivers_video::v4l2_ioctl::uvc_to_v4l2_formats(&formats);
-            (!named.is_empty()).then_some((stream, formats))
-        });
-        let described: Vec<_> = described.collect();
+        let mut described = camera.usable_streams().unwrap_or_default();
+        for (_, formats) in &mut described {
+            narf_drivers_video::uvc::quirks::correct_formats(self.known, formats);
+        }
         if described.is_empty() {
             return Err(UvcError::NoFormat);
         }
