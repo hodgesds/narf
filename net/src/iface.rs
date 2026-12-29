@@ -43,8 +43,8 @@ mod rename;
 pub(crate) mod walk;
 pub use admin::{set_open_stop_target, OpenStopEvent, OpenStopTarget};
 pub use dev_type::{
-    change_dev_type, dev_change_carrier, set_change_carrier, set_dev_type, sysfs_change_carrier,
-    ChangeCarrierFn, DevType, ARPHRD_NONE,
+    change_dev_type, dev_change_carrier, set_change_carrier, set_dev_type, set_mac_address,
+    sysfs_change_carrier, ChangeCarrierFn, DevType, ARPHRD_NONE,
 };
 pub use index::{lookup_port, lookup_uid, port_of, redirect_port, stable_ifindex, uid_of, DevUid};
 pub use monitor::{
