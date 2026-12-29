@@ -263,9 +263,8 @@ impl Policies {
         let from = by_source.find(p.saddr, p.slen)?;
         let there = by_source.items(from);
         let first = there.partition_point(|h| h.rank < held.rank);
-        let more = there[first..]
-            .iter()
-            .position(|h| Arc::ptr_eq(&h.pol, &held.pol))?;
+        let mut there = there.iter().skip(first);
+        let more = there.position(|h| Arc::ptr_eq(&h.pol, &held.pol))?;
         by_source.remove(from, first + more);
         if by_source.len() == 0 {
             tree.remove(to, 0);
@@ -276,11 +275,13 @@ impl Policies {
         Some(())
     }
 
-    /// Take out the policies for which `gone` holds, with their directions.
+    /// Move the policies for which `gone` holds to `out`, with their directions.
+    /// The caller, who holds the lock, has made room there.
     pub(super) fn drain(
         &mut self,
         gone: impl Fn(&XfrmPolicy) -> bool,
-    ) -> Vec<(u8, Arc<XfrmPolicy>)> {
+        out: &mut Vec<(u8, Arc<XfrmPolicy>)>,
+    ) {
         self.trees.retain(|_, tree| {
             tree.retain(|by_source| {
                 by_source.retain(|h| !gone(&h.pol));
@@ -288,11 +289,12 @@ impl Policies {
             });
             tree.len() != 0
         });
-        let out = self.all.drain(|h| gone(&h.pol));
-        for h in &out {
-            self.count[usize::from(h.dir)] -= 1;
-        }
-        out.into_iter().map(|h| (h.dir, h.pol)).collect()
+        let count = &mut self.count;
+        let taken = |h: Held| {
+            count[usize::from(h.dir)] -= 1;
+            out.push((h.dir, h.pol));
+        };
+        self.all.drain(|h| gone(&h.pol), taken);
     }
 
     /// Put `new`, a copy of `old` that differs in its templates only, in the

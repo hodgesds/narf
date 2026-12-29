@@ -174,8 +174,8 @@ impl SocketFile {
 
 /// The datagrams that wait in `inbox`, as an AF_INET socket reads them. One that
 /// came over IPv6, before the connect, has no name there and is dropped.
-fn inbox_in_inet(inbox: VecDeque<DgramPacket6>, rmem: &mut UdpRmem) -> VecDeque<DgramPacket> {
-    let mut kept = VecDeque::with_capacity(inbox.len());
+fn inbox_in_inet(inbox: TcbQueue<DgramPacket6>, rmem: &mut UdpRmem) -> TcbQueue<DgramPacket> {
+    let mut kept = TcbQueue::new();
     for packet in inbox {
         match (packet.inet4_rx, mapped_v4(&packet.peer_addr)) {
             (Some(rx), Some(peer)) => kept.push_back(DgramPacket {

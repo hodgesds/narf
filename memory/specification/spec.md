@@ -243,8 +243,8 @@ pub fn install_page_charge_hooks(
     uncharge: fn(MemcgId, u64),
     oom: fn(MemcgId, u64) -> bool,
 );
-/// (feature `cgroup`) Kernel memory charged to the current task's memory
-/// cgroup by its owner; None = refused at memory.max. Drop uncharges that
+/// Kernel memory charged to the current task's memory cgroup by its owner, by
+/// bytes from the stock of the CPU; None = refused at memory.max. Drop uncharges that
 /// cgroup. memory.stat has it as slab_unreclaimable, or as what `of` names.
 pub struct KernelCharge { .. }
 impl KernelCharge {
@@ -276,23 +276,35 @@ pub enum kmem::KernelItem {
     Stack, PageTables, SecPageTables, Percpu, Vmalloc,
     SlabReclaimable, SlabUnreclaimable, Other,
 }
-/// Whole pages of the kernel that the cgroup of the task that called `charge`
-/// pays for until this is dropped, through a stock of each CPU. At memory.max
-/// `charge` reclaims, waits, and has the OOM killer asked; `None` is a refusal
-/// after that. Who may not wait is let through. Without feature `cgroup` it
-/// charges nothing.
-pub struct kmem::KernelPages { .. }
-impl kmem::KernelPages {
+/// More ways to have a `KernelCharge`. At memory.max `waiting` reclaims, waits,
+/// and has the OOM killer asked; `None` is a refusal after that. Who may not wait
+/// is let through, and so is `anyway`, for what is made with locks held.
+impl KernelCharge {
     pub const NONE: Self;
-    pub fn charge(item: KernelItem, node: usize, pages: u32) -> Option<Self>;
+    pub fn of(item: KernelItem, bytes: u64) -> Option<Self>;
+    pub fn waiting(item: KernelItem, bytes: u64) -> Option<Self>;
+    pub fn waiting_on(item: KernelItem, node: usize, bytes: u64) -> Option<Self>;
+    pub fn anyway(item: KernelItem, bytes: u64) -> Self;
+    /// For the cgroup that is charged for `self`, whichever task asks.
+    pub fn more(&self, bytes: u64) -> Option<Self>;
+    pub fn more_anyway(&self, bytes: u64) -> Self;
 }
+/// Have up to 64 pages ready on this CPU for what is charged `anyway` next, as
+/// `waiting` has room made. With no lock held. `false`: fail with ENOMEM.
+pub fn kmem::charge_first(size: u64) -> bool;
+/// (feature `cgroup`) A process may be in another memory cgroup than before.
+pub fn kmem::tasks_moved();
 /// The same for a frame just allocated, until that is freed.
 pub fn kmem::charge_frame(frame: PhysFrame, item: KernelItem) -> bool;
+/// The same for a block that is allocated with locks held, whatever the limit.
+/// `charge_first` makes the room before they are taken.
+pub fn kmem::charge_block_anyway(frame: PhysFrame, order: u8, item: KernelItem);
 /// Reclaim and wait for room if page tables that the current task made took a
 /// cgroup past its memory.max; whether there is room. With no lock held.
 pub fn kmem::make_up_for_tables() -> bool;
-/// (feature `cgroup`) Pages that the CPUs keep charged for `root` and below.
-pub fn kmem::stocked(root: u32) -> u64;
+/// (feature `cgroup`) Bytes that the CPUs keep charged for `root` and below, and
+/// what they have not told `memory.stat` yet: node, row and bytes.
+pub fn kmem::stocked(root: u32, uncounted: impl FnMut(usize, KernelItem, i64)) -> u64;
 pub fn sock_memcg::stocked(root: u32) -> u64;
 pub fn alloc_folio(order: u8) -> Option<Folio>;     // 2^order base frames
 /// Contiguous kernel block with every byte at or below `limit_phys`
@@ -535,6 +547,10 @@ pub fn alloc_cache_pages(order: u8, ctx: AllocContext) -> Result<PhysFrame, Fram
 /// A cache page was refused and the filesystem did not say why: ask for room
 /// where the task's policy, or its full memory cgroup, needs it.
 pub fn request_cache_room() -> Option<ReclaimTicket>;
+/// A page fault found the buffer of a device without its pages, and there was no
+/// memory for them: ask for a cycle that kills no process (`VM_FAULT_OOM` after
+/// `__GFP_RETRY_MAYFAIL`).
+pub fn request_device_room() -> Option<ReclaimTicket>;
 /// The page a private mapping of a file keeps: the mapping's policy. Charged to
 /// the current task, like the next.
 pub fn alloc_private_file_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError>;
@@ -1457,6 +1473,8 @@ pub unsafe fn revoke_device_frames(spaces: &[Arc<AddressSpace>], start: PhysAddr
 /// ordinary repair installs the same frame and adds its rmap owner once);
 /// no waiter, a refused wait or a refault error is AddressSpaceError::Bus.
 /// mremap moves only resident leaves, so a revoked alias stays unmapped.
+/// A FILE_DEMAND fault whose hook names a revoked frame publishes the slot and its
+/// rmap owner without a leaf: the access made again waits as above.
 /// Lock order: shared transaction -> region tables -> revocation registry
 /// (a leaf lock).
 
@@ -1773,6 +1791,9 @@ impl AddressSpace {
     /// Ordinary child leaves may remain absent and fault in from retained
     /// Region backing; huge mappings are copied and installed eagerly.
     pub unsafe fn clone_for_fork(&self) -> Result<Self, AddressSpaceError>;
+    /// What a memory cgroup is charged at least for that copy; `fork` has as much
+    /// ready before (`kmem::charge_first`).
+    pub fn fork_bytes(&self) -> u64;
     /// Back one anonymous/file-demand page. An already-backed not-present
     /// fault fallibly reserves the rmap hash row and any alias capacity before
     /// attempting one root-locked leaf install. Success consumes that reservation
@@ -1915,6 +1936,8 @@ impl AddressSpace {
     pub fn mapping_at(&self, vaddr: VirtAddr) -> Option<RegionMetadata>;
     /// Whether the page containing `va` carries a guard marker.
     pub fn is_guard_page(&self, va: VirtAddr) -> bool;
+    /// The first page in `[lo, hi)` of an ordinary mapping that has a frame.
+    pub fn next_resident(&self, lo: u64, hi: u64) -> Option<u64>;
     /// Materialize only current regions intersecting a page-aligned user range.
     /// The region lock is held through the page-table walk.
     pub unsafe fn materialize_range(
@@ -3046,16 +3069,21 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   kernel allocation can fail on a cgroup limit. Some are charged afterwards by
   who made them (`kmem`): the kernel stack of a new task and a page of a pipe,
   which are refused at `memory.max` as a user page is, and the page tables of a
-  program. Those are made with locks held, so they are charged past the limit,
-  and the page fault or `fork` that made them reclaims and waits before it
-  returns. The word of such a frame has the cgroup and what the frame holds, and
-  its free gives the charge back like that of a user page. These charges, and
-  only these, go through a stock of 64 pages for each CPU, which counts in
-  `memory.current` and is taken back at a limit, when the CPU serves another
-  cgroup, and when the cgroup is removed. An object whose number or size
-  a task chooses is charged by its owner instead, with a `KernelCharge` that
-  lives as long as the object (Linux `GFP_KERNEL_ACCOUNT`); its bytes count in
-  `memory.current` and are not user memory. The buffers of a socket are charged
+  program. A page fault past the limit is refused its page table
+  (`MapError::TableRefused`), gives back what it has, waits and is tried again.
+  Another call that makes page tables does so with locks held and gets them; it
+  reclaims and waits before it returns (`make_up_for_tables`). The word of such a
+  frame has the cgroup and what the frame holds, and its free gives the charge
+  back like that of a user page. An object whose number or size a task chooses is
+  charged by bytes, with a `KernelCharge` that lives as long as the object
+  (Linux `SLAB_ACCOUNT`, `GFP_KERNEL_ACCOUNT`). All these charges go through a
+  stock of each CPU, which has up to 64 pages for each of four cgroups and what
+  their objects add to `memory.stat`, under a lock of that CPU alone. What is in
+  it counts in `memory.current` and goes back at a limit, when the CPU serves a
+  fifth cgroup, and when the cgroup is removed. Each CPU remembers the cgroup of
+  the process that it charged for last, until any process moves
+  (`tasks_moved`). An address space and each of its mappings are such objects
+  (`VMA_BYTES`). The buffers of a socket are charged
   to the cgroup of the task that made it, with a `SockMemcg`. The charged `MemcgId` is
   recorded per frame (a 4-byte word per boot-managed frame beside the flat COW
   table, a sharded map for hot-plugged RAM; Linux `folio->memcg_data`) and the
@@ -4137,7 +4165,12 @@ breakdown. Modules in tree:
   magazines + central per-class lists, `try_alloc_atomic` /
   `try_dealloc_atomic` for IRQ-context callers.
 - `heap.rs` — hybrid bootstrap-bump → slab `#[global_allocator]`,
-  `BOOTSTRAP_CAPACITY = 8 << 20`.
+  `BOOTSTRAP_CAPACITY = 12 << 20`. The arena lies where the linker puts it, and
+  its blocks are aligned by their address.
+- `heap_backend.rs`, `frame.rs` — the slots of the heap and frame allocators. A
+  shipped implementation is known by a method that no other crate can override
+  (`sealed.rs`), never by the address of its static, which has no size and may
+  share its address with another.
 - `hugepage.rs` — boot-reserved, protected-range-aware, per-NUMA-node 2 MiB /
   1 GiB pools (cmdline `hugepages_2m=N` / `hugepages_1g=N`) with hstate
   accounting; `hugetlb.rs` resizes them at runtime (buddy-backed growth,

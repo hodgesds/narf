@@ -14,7 +14,7 @@
 //! retains Linux's immediate `EAGAIN`/`ENOMSG` behavior.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 #[cfg(feature = "kernel-test")]
@@ -23,6 +23,9 @@ use core::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use core::task::Waker;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbQueue;
+use narf_memory::kmem::charge_first;
+use narf_memory::KernelCharge;
 
 use crate::syscall::{SyscallReturn, TrapContext};
 
@@ -337,6 +340,14 @@ struct SemSet {
     /// SEM_UNDO adjustments are owned by the semaphore array in Linux.  Keep
     /// them under the same per-set lock so unrelated arrays never contend.
     undos: SemUndoTable,
+    /// `sem_alloc`: the memory cgroup of the task that made it.
+    _memory: KernelCharge,
+}
+
+/// What a memory cgroup is charged for a set of `nsems` semaphores.
+fn sem_set_bytes(nsems: usize) -> u64 {
+    let each = size_of::<i32>() + size_of::<u64>() + 2 * size_of::<usize>();
+    (size_of::<SemSet>() + nsems * each) as u64
 }
 
 type SemSetRef = Arc<IrqSafeSpinLock<SemSet>>;
@@ -346,6 +357,8 @@ struct SemUndo {
     /// Linux stores one dense `semadj[]` per undo owner and semaphore set.
     /// Keeping the same shape makes the per-operation member lookup O(1).
     adjustments: Vec<i32>,
+    /// `find_alloc_undo`: the memory cgroup of its owner.
+    _memory: KernelCharge,
 }
 
 type SemUndoTable = Vec<SemUndo>;
@@ -1123,7 +1136,15 @@ fn ensure_sem_undo_set(set: &mut SemSet, owner: u64) -> Result<usize, i64> {
         .try_reserve_exact(set.sems.len())
         .map_err(|_| ENOMEM)?;
     adjustments.resize(set.sems.len(), 0);
-    set.undos.insert(insert_at, SemUndo { owner, adjustments });
+    let bytes = size_of::<SemUndo>() + adjustments.len() * size_of::<i32>();
+    set.undos.insert(
+        insert_at,
+        SemUndo {
+            owner,
+            adjustments,
+            _memory: KernelCharge::current_anyway(bytes as u64),
+        },
+    );
     Ok(insert_at)
 }
 
@@ -3374,6 +3395,9 @@ pub fn sys_semget(ctx: &mut dyn TrapContext) {
         if nsems == 0 {
             break Err(EINVAL);
         }
+        if !charge_first(sem_set_bytes(nsems)) {
+            break Err(ENOMEM);
+        }
         let created = with_sem_state(|state| {
             // Another creator may have published this key while we inspected
             // the old object. Retry so its permissions and size are checked.
@@ -3419,6 +3443,7 @@ pub fn sys_semget(ctx: &mut dyn TrapContext) {
                 ncnt,
                 zcnt,
                 undos: Vec::new(),
+                _memory: KernelCharge::current_anyway(sem_set_bytes(nsems)),
             }))
             .map_err(|_| ENOMEM)?;
             let id = state.ids.entry(ipc_ns).or_default().allocate(semmni())?;
@@ -4191,7 +4216,7 @@ pub fn sys_semctl(ctx: &mut dyn TrapContext) {
 struct MsgQueue {
     removed: bool,
     key: u32,
-    msgs: VecDeque<QueuedMessage>,
+    msgs: TcbQueue<QueuedMessage>,
     uid: u32,
     gid: u32,
     cuid: u32,
@@ -4216,6 +4241,8 @@ struct MsgQueue {
     wake_head: Option<MsgWaitId>,
     wake_tail: Option<MsgWaitId>,
     counters: Arc<MsgNamespaceCounters>,
+    /// `newque`: the memory cgroup of the task that made it.
+    _memory: KernelCharge,
 }
 
 type MsgQueueRef = Arc<IrqSafeSpinLock<MsgQueue>>;
@@ -4223,6 +4250,13 @@ type MsgQueueRef = Arc<IrqSafeSpinLock<MsgQueue>>;
 struct QueuedMessage {
     mtype: i64,
     payload: Vec<u8>,
+    /// `alloc_msg`: the memory cgroup of the task that sent it.
+    _memory: KernelCharge,
+}
+
+/// What a memory cgroup is charged for a message with `len` bytes.
+fn message_bytes(len: usize) -> u64 {
+    (size_of::<QueuedMessage>() + len) as u64
 }
 
 #[repr(align(64))]
@@ -4498,7 +4532,7 @@ pub fn sys_msgget(ctx: &mut dyn TrapContext) {
         let queue = Arc::try_new(IrqSafeSpinLock::new(MsgQueue {
             removed: false,
             key,
-            msgs: VecDeque::new(),
+            msgs: TcbQueue::new(),
             uid,
             gid,
             cuid: uid,
@@ -4518,6 +4552,7 @@ pub fn sys_msgget(ctx: &mut dyn TrapContext) {
             wake_head: None,
             wake_tail: None,
             counters: Arc::clone(&counters),
+            _memory: KernelCharge::current_anyway(size_of::<MsgQueue>() as u64),
         }))
         .map_err(|_| ENOMEM)?;
         let id = state
@@ -4606,7 +4641,7 @@ pub fn sys_msgsnd(ctx: &mut dyn TrapContext) {
             return;
         }
         let mut payload = Vec::new();
-        if payload.try_reserve_exact(msgsz).is_err() {
+        if !charge_first(message_bytes(msgsz)) || payload.try_reserve_exact(msgsz).is_err() {
             clear_wait(task, WaitKind::MsgSend, ipc_ns, msqid);
             ctx.set_return(err(ENOMEM));
             return;
@@ -4682,12 +4717,13 @@ pub fn sys_msgsnd(ctx: &mut dyn TrapContext) {
                     );
                 }
                 Ok(false)
-            } else if q.msgs.try_reserve(1).is_err() {
+            } else if q.msgs.try_reserve_one().is_err() {
                 Err(ENOMEM)
             } else {
                 q.msgs.push_back(QueuedMessage {
                     mtype,
                     payload: pending_payload.take().expect("pending SysV message"),
+                    _memory: KernelCharge::current_anyway(message_bytes(msgsz)),
                 });
                 q.current_bytes += msgsz;
                 q.stime = now_seconds();

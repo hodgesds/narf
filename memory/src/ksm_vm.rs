@@ -16,6 +16,8 @@
 
 use alloc::vec::Vec;
 
+use narf_lib::tcb_map::TcbChunks;
+
 use super::{user_leaf_flags, user_page_writable, AddressSpace, AddressSpaceError, RegionPerms};
 use crate::mmu_notifier::MmuNotifierEvent;
 use crate::{PhysAddr, VirtAddr};
@@ -71,7 +73,10 @@ impl AddressSpace {
         let _vma_guard = self.vma_transaction.lock();
         let huge = self.huge_regions.lock();
         let mut g = self.regions.lock();
-        let mut spans = Vec::new();
+        let mut spans = TcbChunks::new();
+        spans
+            .try_reserve(g.overlapping(lo, hi).count())
+            .map_err(|_| AddressSpaceError::AllocationFailed)?;
         let mut any = false;
         g.for_each_overlapping(lo, hi, |r| {
             if set && !ksm_compatible(r.perms) {
@@ -102,11 +107,16 @@ impl AddressSpace {
     /// `[base, end)` of every region, for the whole-space flag updates of
     /// `PR_SET_MEMORY_MERGE`.
     pub(crate) fn ksm_region_spans(&self) -> Vec<(u64, u64)> {
-        self.regions
-            .lock()
-            .iter()
-            .map(|r| (r.base.as_u64(), r.base.as_u64().saturating_add(r.len)))
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.regions.lock(),
+            |regions| regions.len(),
+            |regions, spans| {
+                let spans_of = regions
+                    .iter()
+                    .map(|r| (r.base.as_u64(), r.base.as_u64().saturating_add(r.len)));
+                spans.extend(spans_of);
+            },
+        )
     }
 
     /// The first resident page at or after `from` in a mergeable region.
@@ -279,7 +289,7 @@ impl AddressSpace {
         hi: u64,
         is_ksm: impl Fn(PhysAddr) -> bool,
     ) -> Result<(), AddressSpaceError> {
-        let mut pages = Vec::new();
+        let mut pages = TcbChunks::new();
         {
             let g = self.regions.lock();
             for r in g.overlapping(lo, hi) {

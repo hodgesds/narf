@@ -12,7 +12,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_lib::tcb_arena::TcbVec;
 
 use super::{FuseConnection, FuseInode};
@@ -103,18 +103,26 @@ impl FuseConnection {
 
     /// `fuse_try_prune_one_inode`: forget the names of `nodes`.
     pub(super) fn prune_entries(&self, nodes: &[u64]) {
-        let gone: Vec<Entry> = {
+        let is_of_them =
+            |entry: &Entry| (entry.node.as_ref()).is_some_and(|node| nodes.contains(&node.nodeid));
+        let names: Vec<Name> = narf_lib::sync::snapshot_pre_reserved(
+            || self.entries.lock(),
+            |cache| cache.entries.values().filter(|e| is_of_them(e)).count(),
+            |cache, names| {
+                let of_them = cache.entries.iter().filter(|(_, e)| is_of_them(e));
+                names.extend(of_them.map(|(name, _)| name.clone()));
+            },
+        );
+        let mut gone: Vec<Entry> = Vec::with_capacity(names.len());
+        {
             let mut cache = self.entries.lock();
-            let names: Vec<Name> = cache
-                .entries
-                .iter()
-                .filter(|(_, entry)| {
-                    (entry.node.as_ref()).is_some_and(|node| nodes.contains(&node.nodeid))
-                })
-                .map(|(name, _)| name.clone())
-                .collect();
-            names.iter().filter_map(|name| cache.remove(name)).collect()
-        };
+            for name in &names {
+                // One that has another node by now is new.
+                if cache.entries.get(name).is_some_and(is_of_them) {
+                    gone.extend(cache.remove(name));
+                }
+            }
+        }
         drop(gone);
     }
 }
@@ -241,7 +249,7 @@ static REGISTERED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn register(cache: &SharedCache) {
     {
-        let mut registry = REGISTRY.lock();
+        let mut registry = lock_with_spare(|| REGISTRY.lock(), 1);
         registry.retain(|weak| weak.strong_count() > 0);
         registry.push(Arc::downgrade(cache));
     }
@@ -284,7 +292,11 @@ fn shrinker_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr: usize) -> usize {
     let mut freed_bytes = 0usize;
     let want = nr.saturating_mul(4096);
     while freed_bytes < want {
-        let caches: Vec<SharedCache> = REGISTRY.lock().iter().filter_map(Weak::upgrade).collect();
+        let caches: Vec<SharedCache> = narf_lib::sync::snapshot_pre_reserved(
+            || REGISTRY.lock(),
+            |caches| caches.len(),
+            |caches, live| live.extend(caches.iter().filter_map(Weak::upgrade)),
+        );
         let mut progressed = false;
         for cache in caches {
             if freed_bytes >= want {

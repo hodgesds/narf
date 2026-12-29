@@ -422,11 +422,19 @@ pub fn lookup_loop_file(name: &str) -> Option<Arc<dyn FileOps>> {
 /// registry; the enumeration dedupes by name.
 pub fn enumerate_loop_devices() -> Vec<(String, FileType)> {
     ensure_preallocated();
-    DEVICES
-        .lock()
+    loop_devices()
         .iter()
         .map(|d| (d.name.to_string(), FileType::Block))
         .collect()
+}
+
+/// Every loop device there is, bound or not.
+fn loop_devices() -> Vec<Arc<LoopDevice>> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || DEVICES.lock(),
+        |devices| devices.len(),
+        |devices, listed| listed.extend(devices.iter().cloned()),
+    )
 }
 
 // ── binding lifecycle ───────────────────────────────────────────────
@@ -1250,7 +1258,7 @@ fn control_ioctl(cmd: u32, arg: u64) -> Result<u64, FsError> {
         LOOP_CTL_GET_FREE => {
             ensure_preallocated();
             // Lowest unbound existing device first.
-            let existing: Vec<Arc<LoopDevice>> = DEVICES.lock().iter().cloned().collect();
+            let existing = loop_devices();
             if let Some(device) = existing.iter().find(|d| !d.is_bound()) {
                 return Ok(u64::from(device.number));
             }

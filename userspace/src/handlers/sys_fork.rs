@@ -174,6 +174,12 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
         }
     };
 
+    // `dup_mm`: the memory cgroup has no room for the copy → ENOMEM.
+    if !narf_memory::kmem::charge_first(parent_as.fork_bytes()) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
+
     // SAFETY: clone_for_fork's contract — paging is live; the
     // frame allocator was initialised at boot.
     // SAFETY: Valid memory or trusted environment

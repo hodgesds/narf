@@ -15,7 +15,7 @@ use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::{InodeKey, Mount, MountLookup};
 
@@ -59,7 +59,7 @@ pub struct Watcher {
 static IS_WATCHED: AtomicBool = AtomicBool::new(false);
 static WATCHER: IrqSafeSpinLock<Option<Watcher>> = IrqSafeSpinLock::new(None);
 /// The changes of mount tables that are still locked, or were just now.
-static CHANGES: IrqSafeSpinLock<TcbVec<MountChange>> = IrqSafeSpinLock::new(TcbVec::new());
+static CHANGES: IrqSafeSpinLock<TcbVec<TcbVec<MountChange>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Tell `watcher` from now on.
 pub fn watch(watcher: Watcher) {
@@ -106,14 +106,21 @@ pub(crate) fn note_mounts(ns: u64, old: &[MountLookup], new: &[Mount]) {
         attached: false,
         detached: true,
     }));
-    CHANGES.lock().append(&mut changes);
+    if !changes.is_empty() {
+        lock_with_spare(|| CHANGES.lock(), 1).push(changes);
+    }
 }
 
 /// `notify_mnt_list`, once the tables are unlocked.
 pub(crate) fn tell_mounts() {
     if let Some(watcher) = watcher() {
         let changes = core::mem::take(&mut *CHANGES.lock());
-        (watcher.mounts)(&changes);
+        if changes.is_empty() {
+            (watcher.mounts)(&[]);
+        }
+        for changes in &changes {
+            (watcher.mounts)(changes);
+        }
     }
 }
 

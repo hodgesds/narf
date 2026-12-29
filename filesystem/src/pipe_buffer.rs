@@ -190,6 +190,8 @@ pub struct PipeBufs {
     // Match Linux's two-entry tmp_page cache. Only exclusively owned drained
     // pages may be reused; tee/splice references must retain their contents.
     spare: [Option<OwnedPage>; 2],
+    /// What `frames` has room for is charged to who made the room (`pipe->bufs`).
+    _memory: narf_memory::KernelCharge,
 }
 
 impl Default for PipeBufs {
@@ -208,7 +210,12 @@ impl PipeBufs {
             slots,
             bytes: 0,
             spare: [None, None],
+            _memory: narf_memory::KernelCharge::current_anyway(Self::array_bytes(slots)),
         }
+    }
+    /// What an array of `slots` buffers takes.
+    pub const fn array_bytes(slots: usize) -> u64 {
+        (slots * core::mem::size_of::<PipeFrame>()) as u64
     }
     pub fn len(&self) -> usize {
         self.bytes
@@ -243,12 +250,14 @@ impl PipeBufs {
         }
     }
 
-    pub fn resize(&mut self, slots: usize) -> Result<(), u64> {
+    /// `pipe_resize_ring`. `memory` is charged for the array of `slots` buffers.
+    pub fn resize(&mut self, slots: usize, memory: narf_memory::KernelCharge) -> Result<(), u64> {
         if slots < self.frames.len() {
             return Err(16u64);
         }
         if slots > self.frames.capacity() {
             self.frames.reserve(slots - self.frames.len());
+            self._memory = memory;
         }
         self.slots = slots;
         Ok(())

@@ -55,6 +55,7 @@ const PAGE_FLIP_EVENT: u32 = 0x1;
 struct Kernel;
 impl IoctlContext for Kernel {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         // SAFETY: every address the replay passes names a live local buffer
         // of at least this length.
         unsafe {
@@ -67,6 +68,7 @@ impl IoctlContext for Kernel {
         Ok(())
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         // SAFETY: as `read`.
         unsafe {
             core::ptr::copy_nonoverlapping(source.as_ptr(), address as *mut u8, source.len());

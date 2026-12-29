@@ -410,9 +410,24 @@ impl Iterator for SgIter {
 /// Snapshot of the per-page phys list, for the syscall handler
 /// that installs the user-VA mapping.
 pub fn frames_of(handle: u64) -> Option<Vec<PhysAddr>> {
-    let g = REGISTRY.lock();
+    let entry = |registry: &Option<Registry>| {
+        let entries = &registry.as_ref()?.entries;
+        entries
+            .get(&handle)
+            .filter(|e| !e.removed)
+            .map(|e| e.frames.len())
+    };
+    let mut pages = Vec::new();
+    // Room for as many pages as the region has, made with the lock free.
+    let g = narf_lib::sync::lock_with_room(
+        || REGISTRY.lock(),
+        &mut pages,
+        |registry| entry(registry).unwrap_or(0),
+    );
     let e = g.as_ref()?.entries.get(&handle).filter(|e| !e.removed)?;
-    Some(e.frames.iter().copied().map(PhysAddr::new).collect())
+    pages.extend(e.frames.iter().copied().map(PhysAddr::new));
+    drop(g);
+    Some(pages)
 }
 
 /// Total length (page-rounded) of the region.

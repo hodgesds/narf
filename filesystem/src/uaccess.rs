@@ -47,6 +47,7 @@ fn access_ok(addr: u64, len: usize) -> bool {
 /// Syscall context: not in an interrupt, with the calling task's address
 /// space active and no spin lock held, because a fault in the copy may sleep.
 /// `uptr` itself may be anything.
+#[cfg_attr(debug_assertions, track_caller)]
 pub unsafe fn copy_in(uptr: usize, dst: &mut [u8]) -> Result<(), FsError> {
     if uptr == 0 || !access_ok(uptr as u64, dst.len()) {
         return Err(FsError::BadAddress);
@@ -61,6 +62,7 @@ pub unsafe fn copy_in(uptr: usize, dst: &mut [u8]) -> Result<(), FsError> {
 ///
 /// # Safety
 /// As [`copy_in`].
+#[cfg_attr(debug_assertions, track_caller)]
 pub unsafe fn copy_out(uptr: usize, src: &[u8]) -> Result<(), FsError> {
     if uptr == 0 || !access_ok(uptr as u64, src.len()) {
         return Err(FsError::BadAddress);
@@ -75,10 +77,12 @@ pub unsafe fn copy_out(uptr: usize, src: &[u8]) -> Result<(), FsError> {
 /// # Safety
 /// The kernel side must be valid for `len` bytes; the user side must have
 /// passed [`access_ok`].
+#[cfg_attr(debug_assertions, track_caller)]
 unsafe fn guarded_copy(dst: *mut u8, src: *const u8, len: usize) -> Result<(), FsError> {
     if len == 0 {
         return Ok(());
     }
+    narf_lib::context::might_fault();
     // SAFETY: forwarded from the caller; the arch helper arms the per-CPU
     // recovery probe and opens the user-access window itself.
     #[cfg(target_arch = "x86_64")]

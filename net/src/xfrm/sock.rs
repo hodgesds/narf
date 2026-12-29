@@ -44,6 +44,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use super::policy::{validate_tmpls, verify_policy_info, XfrmPolicy};
 use super::selector::{addr_any, addr_equal, selector_match, Flow};
@@ -414,14 +415,17 @@ const V4MAPPED_PREFIX: [u8; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
 /// The encapsulation type of the UDP socket a datagram to
 /// `daddr:dport` reaches, if it set `UDP_ENCAP` to an ESP type.
 pub fn encap_for(net_ns_id: u64, family: u16, daddr: &XAddr, dport: u16) -> Option<u16> {
-    let socks: Vec<(Arc<dyn XfrmSock>, u16)> = SOCKS
-        .lock()
-        .with_port(net_ns_id, IPPROTO_UDP, dport)
-        .filter_map(|e| {
-            let ty = e.encap.filter(|&ty| ty != UDP_ENCAP_L2TPINUDP)?;
-            Some((e.sock.upgrade()?, ty))
-        })
-        .collect();
+    let socks: Vec<(Arc<dyn XfrmSock>, u16)> = narf_lib::sync::snapshot_pre_reserved(
+        || SOCKS.lock(),
+        |socks| socks.with_port(net_ns_id, IPPROTO_UDP, dport).count(),
+        |socks, held| {
+            let on_port = socks.with_port(net_ns_id, IPPROTO_UDP, dport);
+            held.extend(on_port.filter_map(|e| {
+                let ty = e.encap.filter(|&ty| ty != UDP_ENCAP_L2TPINUDP)?;
+                Some((e.sock.upgrade()?, ty))
+            }));
+        },
+    );
     socks.iter().find_map(|(s, ty)| {
         let b = s.xfrm_binding()?;
         bound_to(&b, net_ns_id, family, IPPROTO_UDP, daddr, dport).then_some(*ty)
@@ -439,14 +443,17 @@ pub fn sock_policy(net_ns_id: u64, dir: u8, fl: &Flow, if_id: u32) -> Option<Arc
     } else {
         (fl.saddr, fl.sport)
     };
-    let socks: Vec<(Arc<dyn XfrmSock>, Arc<XfrmPolicy>)> = SOCKS
-        .lock()
-        .with_port(net_ns_id, fl.proto, port)
-        .filter_map(|e| {
-            let pol = e.pols[usize::from(dir)].as_ref()?;
-            Some((e.sock.upgrade()?, pol.clone()))
-        })
-        .collect();
+    let socks: Vec<(Arc<dyn XfrmSock>, Arc<XfrmPolicy>)> = narf_lib::sync::snapshot_pre_reserved(
+        || SOCKS.lock(),
+        |socks| socks.with_port(net_ns_id, fl.proto, port).count(),
+        |socks, held| {
+            let on_port = socks.with_port(net_ns_id, fl.proto, port);
+            held.extend(on_port.filter_map(|e| {
+                let pol = e.pols[usize::from(dir)].as_ref()?;
+                Some((e.sock.upgrade()?, pol.clone()))
+            }));
+        },
+    );
     for (s, pol) in &socks {
         let Some(b) = s.xfrm_binding() else {
             continue;
@@ -482,7 +489,8 @@ pub(crate) fn policy_counts(net_ns_id: u64) -> [u32; 3] {
 /// The namespace's live socket policies with their direction.
 pub(crate) fn socket_policies(net_ns_id: u64) -> Vec<(u8, Arc<XfrmPolicy>)> {
     let socks = SOCKS.lock();
-    let mut out = Vec::new();
+    // In pieces, as there are as many as programs make.
+    let mut out = TcbChunks::new();
     for e in socks.entries.values().filter(|e| e.net_ns_id == net_ns_id) {
         for (d, p) in e.pols.iter().enumerate() {
             if let Some(p) = p {
@@ -490,7 +498,8 @@ pub(crate) fn socket_policies(net_ns_id: u64) -> Vec<(u8, Arc<XfrmPolicy>)> {
             }
         }
     }
-    out
+    drop(socks);
+    out.into_iter().collect()
 }
 
 /// A place among the socket policies: the key of a socket and the number of its
@@ -518,9 +527,13 @@ pub(crate) fn socket_policies_behind(
 
 /// Forget the namespace's sockets.
 pub(crate) fn remove_namespace(net_ns_id: u64) {
-    let mut socks = SOCKS.lock();
     let of_ns = |(id, e): (&usize, &Entry)| (e.net_ns_id == net_ns_id).then_some(*id);
-    let gone: Vec<usize> = socks.entries.iter().filter_map(of_ns).collect();
+    let gone: Vec<usize> = narf_lib::sync::snapshot_pre_reserved(
+        || SOCKS.lock(),
+        |socks| socks.entries.len(),
+        |socks, gone| gone.extend(socks.entries.iter().filter_map(of_ns)),
+    );
+    let mut socks = SOCKS.lock();
     for id in gone {
         let _ = socks.remove(id);
     }
