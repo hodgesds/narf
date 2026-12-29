@@ -4873,6 +4873,7 @@ fn register_netdev<Io: RtIo + Sync, Irq: DpIrq, Q: RtQmi>(
         narf_power::system_pm::register_async_system_pm(name, pm);
     }
     let (mac, cookie) = (dev.mac(), dev.dispatch_cookie());
+    let _setup = narf_net::iface::DriverSetup::begin();
     if requested {
         narf_net::iface::register_requested(name, mac, cookie, transport.send_context)
             .map_err(|_| WirelessError::Busy)?;

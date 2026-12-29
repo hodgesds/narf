@@ -787,6 +787,9 @@ pub fn free_hugepage(frame: HugeFrame) {
     // taken so the controller's own lock never nests inside it.
     #[cfg(feature = "cgroup")]
     crate::cgroup_charge::hugetlb_uncharge(frame.phys);
+    // The page may stay in the pool, and its next owner fills it anew
+    // (`arch_clear_hugetlb_flags`).
+    crate::icache::flush_dcache_range(crate::PhysAddr::new(frame.phys), frame.size_bytes());
     let node = frame.node().min(MAX_NUMA_NODES - 1);
     let release = {
         let mut pool = POOL.lock();

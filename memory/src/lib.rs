@@ -56,6 +56,7 @@ pub mod heap;
 pub mod heap_backend;
 pub mod hugepage;
 pub mod hugetlb;
+pub mod icache;
 pub mod iomem;
 pub mod ioport;
 mod ioremap_cache;
@@ -65,9 +66,13 @@ pub mod kasan;
 pub mod kaslr;
 pub mod kmem;
 pub mod ksm;
+mod ksm_pages;
 pub mod kstack;
 #[cfg(target_arch = "x86_64")]
 pub mod kvm_pv;
+mod leaf;
+#[cfg(target_arch = "aarch64")]
+mod leaf_aarch64_tests;
 mod leaf_lock;
 pub mod memcg;
 pub mod mempolicy;
@@ -88,6 +93,10 @@ pub mod region_backing;
 pub mod rmap;
 pub mod ro_after_init;
 mod sealed;
+pub mod shmem;
+pub mod shmem_object;
+#[cfg(feature = "kernel-test")]
+mod shmem_tests;
 pub mod stack_highwater;
 // The slab writes intrusive free-list links + per-block canaries INTO freed
 // blocks; under KASAN those blocks are poisoned, so the slab's own accesses
@@ -103,6 +112,7 @@ pub mod sock_memcg;
 pub mod spd5;
 pub mod swap;
 pub mod swap_block;
+pub mod swap_cache;
 pub mod tcb_arena;
 pub mod text_poke;
 pub mod tlb_shootdown;
@@ -115,14 +125,17 @@ pub mod zram;
 mod zspages;
 pub mod zswap;
 
+mod asid_tests;
 #[cfg(feature = "kernel-test")]
 mod commit_vma_tests;
 mod device_revoke_tests;
 mod dma_pin_tests;
 mod guard_tests;
 mod hugetlb_tests;
+mod icache_tests;
 mod ksm_tests;
 mod leaf_owner_tests;
+mod madvise_tests;
 mod map_count_tests;
 mod may_prot_tests;
 mod memtype_tests;
@@ -138,8 +151,6 @@ mod swap_order_tests;
 mod swap_vma_tests;
 mod tests;
 
-#[cfg(target_arch = "x86_64")]
-pub use address_space::SharedSwapOut;
 pub use address_space::{
     install_address_space_drop_hook, install_address_space_fork_hook,
     install_address_space_unused_hook, install_file_batch_fault_hook, install_file_fault_hook,
@@ -151,7 +162,7 @@ pub use address_space::{
     FutureLockPolicy, HugeRegion, LateUser, LockedPage, MappingReceipt, MemSizeStats, MmUser,
     MmapPlacement, MoveShared, MremapLimits, NofaultReader, NumaRegionSnapshot, PageView,
     PlacePage, Region, RegionMetadata, RegionPerms, RemoteAccess, RemoteBuf, SharedMremapMode,
-    StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT, VMA_BYTES,
+    SharedSwapOut, StackGrowthLimits, VmaAdvice, ZapOutcome, DEFAULT_MAX_MAP_COUNT, VMA_BYTES,
 };
 pub use memtype::{ram_alias_refusals, MemoryType};
 
@@ -312,7 +323,6 @@ pub use swap::{
     RemoveSwapError, SwapAreaDesc, SwapAreaSpec, SwapBackend, SwapError, SwapPte, SwapStats,
     SwapTier, ZramBackend, MAX_SWAP_AREAS, SWAP_BATCH_PAGES_DEFAULT, SWAP_BATCH_PAGES_MAX,
 };
-#[cfg(target_arch = "x86_64")]
 pub use swap::{
     move_swap_batch, move_swap_folio, swap_in_batch, swap_in_folio, swap_in_pte, swap_out_batch,
     swap_out_folio, swap_out_plan, SwapBatchReport, SwapFolio, SwapInRequest, SwapMoveRequest,

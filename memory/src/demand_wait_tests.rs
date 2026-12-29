@@ -372,7 +372,8 @@ fn smoke_demand_page_for_fault_counts_minor() -> TestResult {
         const FAULT_TASK: u64 = 0x5EED_F001;
         // SAFETY: live fresh user root (built above); this unpublished mm
         // has no running user, like a stopped tracee's remote-page fault.
-        let filled = unsafe { space.demand_alloc_page_for_fault(VirtAddr::new(BASE), FAULT_TASK) };
+        let filled =
+            unsafe { space.demand_alloc_page_for_fault(VirtAddr::new(BASE), false, FAULT_TASK) };
         if filled.is_err() {
             return Err("fault-served anonymous demand fill failed");
         }

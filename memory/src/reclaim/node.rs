@@ -14,8 +14,8 @@
 //! or has no CPU, is not further away than [`set_node_reclaim_distance`] says, and has
 //! more cache than `vm.min_unmapped_ratio` or `vm.min_slab_ratio` leaves there.
 //!
-//! With the value 1 that takes clean pages of files that nobody has mapped, and what the
-//! caches of the kernel can give. The value 4 has mapped ones unmapped too, and 4 with 2
+//! With the value 1 that takes clean pages of files that nobody has mapped, those that only
+//! the swap cache has, and what the caches of the kernel can give. The value 4 has mapped ones unmapped too, and 4 with 2
 //! has anonymous memory swapped out. Dirty pages of files are never written by the one
 //! who reclaims: the flusher is woken for them.
 //!
@@ -291,6 +291,10 @@ fn make_room(node: usize, pages: usize, mode: u32, reach: Reach, limits: Reclaim
     for _ in 0..=NODE_RECLAIM_PRIORITY {
         let before = freed;
         freed += shrink_all_ctx(&pass(freed, cache));
+        // These are in swap already, and nobody has them mapped.
+        if swappiness() != 0 {
+            freed += crate::swap_cache::reclaim(&pass(freed, cache));
+        }
         if unmap && freed < target {
             let mut more = || {
                 freed += unmap_files(&pass(freed, cache));
@@ -721,7 +725,6 @@ mod tests {
     /// With the value 4 whoever prepares pages for a program outside a page fault has
     /// room made for them first, by the policy of each page: `mlock`, and a system call
     /// that fills pages before they are mapped.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_node_reclaim_makes_room_outside_a_fault() -> TestResult {
         use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
 
@@ -792,7 +795,6 @@ mod tests {
         }
         TestResult::Pass
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!(
         "memory/reclaim",
         smoke_node_reclaim_makes_room_outside_a_fault

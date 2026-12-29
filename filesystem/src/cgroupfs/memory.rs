@@ -58,7 +58,7 @@
 //!   (`narf_memory::active`), counted per node and cgroup like the pages.
 //!   So are the pages of files that a program has mapped, that are dirty, and
 //!   that are being written (`file_mapped`, `file_dirty`, `file_writeback`).
-//!   The locked ones are `unevictable`, beside shared memory; the reader counts
+//!   The locked ones are `unevictable`, beside shared memory without swap; the reader counts
 //!   them (`crate::node_stat`).
 //!   Keys of what NARF does not have (those of zswap) read `0`, in Linux's order. The pages that reclaim looks at (`pgscan`) and
 //!   takes (`pgsteal`) count in the cgroup they are charged to and its
@@ -142,9 +142,13 @@ const FILES: &[&str] = &[
 /// `memory_stats[]`).
 const STAT_ZERO_MID: &[&str] = &["zswap", "zswapped", "zswap_incomp"];
 
-/// What is done with the pages of files ([`MemoryState::file_uses`]), in the order of
-/// [`FileUse`], for `memory.stat` and `memory.numa_stat`.
-const FILE_USES: [&str; 3] = ["file_mapped", "file_dirty", "file_writeback"];
+/// What is done with the pages of files, and what the swap cache has
+/// ([`MemoryState::file_uses`]), in the order of [`FileUse`], for `memory.stat` and
+/// `memory.numa_stat`.
+const FILE_USES: [&str; 4] = ["file_mapped", "file_dirty", "file_writeback", "swapcached"];
+/// [`FileUse`] has one more, which has no row of its own: pages of the swap cache that
+/// nobody has mapped are not `anon` (`NR_ANON_MAPPED`).
+const FILE_USES_COUNTED: usize = FileUse::ShmemStays as usize + 1;
 
 /// Memory of the kernel ([`MemoryState::kernel`]), in the order of [`KernelItem`].
 const KERNEL_ROWS: [&str; KernelItem::COUNT] = [
@@ -160,9 +164,8 @@ const KERNEL_ROWS: [&str; KernelItem::COUNT] = [
 /// The bytes that mlock(2) keeps in memory, by node: anonymous ones, and those of files.
 type LockedOnNodes = [[u64; 2]; MAX_NUMA_NODES];
 
-/// The keys after these, before the LRU lists. There is no swap cache, and no huge page
-/// of a program.
-const NO_SUCH_PAGES: &[&str] = &["swapcached", "anon_thp", "file_thp", "shmem_thp"];
+/// The keys after these, before the LRU lists. There is no huge page of a program.
+const NO_SUCH_PAGES: &[&str] = &["anon_thp", "file_thp", "shmem_thp"];
 
 /// A counter of what happened to pages: its key, and the event that counts there. `None`
 /// is not tracked.
@@ -767,6 +770,7 @@ static MEMCG_OPS: MemcgOps = MemcgOps {
     swap_charge: charge_swap,
     swap_uncharge: uncharge_swap,
     swap_room,
+    swap_full,
     swap_failed,
     sock_get,
     sock_put,
@@ -956,6 +960,23 @@ fn swap_room(id: u32) -> u64 {
     room
 }
 
+/// `mem_cgroup_swap_full`: whether cgroup `id`, or one above it, has used half of the swap
+/// that it may.
+fn swap_full(id: u32) -> bool {
+    let mut full = false;
+    walk_levels(id, |m| {
+        let used = m.swap_current.load(Ordering::Acquire);
+        let high = *m.swap_high.lock();
+        let max = *m.swap_max.lock();
+        full = [high, max]
+            .into_iter()
+            .flatten()
+            .any(|limit| used.saturating_mul(2) >= limit);
+        !full
+    });
+    full
+}
+
 fn swap_failed(id: u32, pages: u64) {
     if let Some((state, _)) = memcg_by_id(id) {
         if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
@@ -996,10 +1017,9 @@ fn count_task_event(pid: u64, event: VmEvent, n: u64) {
 /// `mem_cgroup_update_lru_size` for the active lists. Runs with any lock held.
 fn count_active(id: u32, node: usize, kind: MemcgPageKind, pages: i64) {
     let list = match kind {
-        MemcgPageKind::Anon => 0,
+        // As shared memory goes to swap too.
+        MemcgPageKind::Anon | MemcgPageKind::Shmem => 0,
         MemcgPageKind::File => 1,
-        // On neither list: no tmpfs has swap.
-        MemcgPageKind::Shmem => return,
     };
     let node = node.min(MAX_NUMA_NODES - 1);
     let bytes = pages.unsigned_abs() * narf_memory::PAGE_SIZE;
@@ -1519,7 +1539,7 @@ pub struct MemoryState {
     active: [[AtomicU64; 2]; MAX_NUMA_NODES],
     /// Bytes of `pages` by what is done with them, by node and by the row of
     /// [`FILE_USES`].
-    file_uses: TcbVec<[AtomicU64; FILE_USES.len()]>,
+    file_uses: TcbVec<[AtomicU64; FILE_USES_COUNTED]>,
     /// Bytes of memory of the kernel charged here and below, by node and by the row of
     /// [`KERNEL_ROWS`].
     kernel: TcbVec<[AtomicU64; KERNEL_ROWS.len()]>,
@@ -1982,12 +2002,24 @@ impl MemoryState {
             .sum()
     }
 
-    /// [`split_lists`] for the anonymous pages (`list` 0) or those of files (1) on `node`,
+    /// [`split_lists`] for what goes to swap (`list` 0) or the pages of files (1) on `node`,
     /// `locked` bytes of which are locked. The counters are read one after the other.
     fn node_lists(&self, node: usize, list: usize, locked: u64) -> [u64; 3] {
-        let kind = [MemcgPageKind::Anon, MemcgPageKind::File][list];
+        let all = if list == 0 {
+            let shmem = self.node_pages(node, MemcgPageKind::Shmem);
+            self.node_pages(node, MemcgPageKind::Anon)
+                + shmem.saturating_sub(self.shmem_stays(node))
+        } else {
+            self.node_pages(node, MemcgPageKind::File)
+        };
         let active = self.active[node][list].load(Ordering::Acquire);
-        split_lists(self.node_pages(node, kind), active, locked)
+        split_lists(all, active, locked)
+    }
+
+    /// The bytes of shared memory on `node` that never go to swap
+    /// (`mapping_set_unevictable`).
+    fn shmem_stays(&self, node: usize) -> u64 {
+        self.file_use(node, FileUse::ShmemStays as usize)
     }
 
     /// [`Self::node_lists`] of all nodes.
@@ -2067,7 +2099,10 @@ impl MemoryState {
             s.push(' ');
             s.push_str(&format!("{value}\n"));
         };
-        line("anon", anon);
+        let cache_only: u64 = (0..MAX_NUMA_NODES)
+            .map(|nid| self.swap_cache_only(nid))
+            .sum();
+        line("anon", anon.saturating_sub(cache_only));
         line("file", file);
         line("kernel", kernel);
         for item in [
@@ -2100,9 +2135,8 @@ impl MemoryState {
         let [inactive, active, locked_file] = self.lists(1, &locked);
         line("inactive_file", inactive);
         line("active_file", active);
-        // Every tmpfs is mounted with `noswap`, so shmem is unevictable, as it is on
-        // Linux then.
-        line("unevictable", shmem + locked_anon + locked_file);
+        let stays: u64 = (0..MAX_NUMA_NODES).map(|nid| self.shmem_stays(nid)).sum();
+        line("unevictable", stays + locked_anon + locked_file);
         // `hugetlb` is a key only with the mount option `memory_hugetlb_accounting`
         // (`memcg_accounts_hugetlb`), which there is not.
         let reclaimable = of_kernel(KernelItem::SlabReclaimable);
@@ -2126,6 +2160,11 @@ impl MemoryState {
     fn file_use(&self, node: usize, row: usize) -> u64 {
         let bytes = self.file_uses[node][row].load(Ordering::Relaxed);
         (bytes as i64).max(0) as u64
+    }
+
+    /// The bytes of the swap cache on `node` that nobody has mapped.
+    fn swap_cache_only(&self, node: usize) -> u64 {
+        self.file_use(node, FileUse::SwapCacheOnly as usize)
     }
 
     /// The bytes of memory of the kernel, by node and by the row of [`KERNEL_ROWS`], with
@@ -2174,7 +2213,9 @@ impl MemoryState {
         let shmem = |nid| self.node_pages(nid, MemcgPageKind::Shmem);
         let (kernel_on, _) = self.kernel_on_nodes();
         let of_kernel = |nid: usize, item: KernelItem| kernel_on[nid][item as usize].max(0) as u64;
-        line("anon", &anon);
+        line("anon", &|nid| {
+            anon(nid).saturating_sub(self.swap_cache_only(nid))
+        });
         line("file", &|nid| file_only(nid) + shmem(nid));
         for item in [
             KernelItem::Stack,
@@ -2205,7 +2246,7 @@ impl MemoryState {
             }
         }
         line("unevictable", &|nid| {
-            shmem(nid) + lists(nid, 0)[2] + lists(nid, 1)[2]
+            self.shmem_stays(nid) + lists(nid, 0)[2] + lists(nid, 1)[2]
         });
         for item in [KernelItem::SlabReclaimable, KernelItem::SlabUnreclaimable] {
             line(KERNEL_ROWS[item as usize], &|nid| of_kernel(nid, item));

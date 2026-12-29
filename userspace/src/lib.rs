@@ -187,6 +187,8 @@ mod vsock_files;
 pub mod xdp_socket;
 
 mod abi_9p_fault_tests;
+#[cfg(target_arch = "aarch64")]
+mod abi_access_flag_tests;
 mod abi_af_alg_tests;
 mod abi_af_key_tests;
 mod abi_aio_tests;
@@ -271,6 +273,10 @@ mod abi_mq_descriptor_tests;
 mod abi_net_caps_tests;
 // Network namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]
+mod abi_net_owner_tests;
+#[cfg(feature = "container")]
+mod abi_net_values_tests;
+#[cfg(feature = "container")]
 mod abi_netns_lo_tests;
 mod abi_new_inode_tests;
 mod abi_nft_tests;
@@ -319,7 +325,6 @@ pub use tests::proc_tcp::{
 };
 mod abi_socket_tests;
 mod abi_sound_tests;
-#[cfg(target_arch = "x86_64")]
 mod abi_swap_tests;
 mod abi_sync_file_tests;
 mod abi_test_support;
@@ -409,6 +414,7 @@ pub fn fork_mapped_file_address_space(
     mapped_file::fork_address_space(parent_id, child_id);
     // A mapping under `MADV_DONTFORK` is not in the child, nor is its owner.
     mapped_file::withhold_dont_fork(parent, child_id);
+    handlers::fork_address_space_shm(parent, child)?;
     // The others keep their memory policies and seals.
     let withheld = mapped_file::withheld_mappings(parent)?;
     handlers::fork_address_space_mbind_ranges(parent_id, child_id, &withheld)

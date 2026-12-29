@@ -88,7 +88,6 @@ impl LateUser {
     /// [`Self::of`] what `find` gives, a reference that may be the last one: that of an
     /// address space without a user, as a fork has it that fails late, goes to the worker.
     /// `find` is asked once there is memory for that.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(super) fn take(find: impl FnOnce() -> Option<Arc<AddressSpace>>) -> Option<Self> {
         let mut held = Held::empty()?;
         let space = find()?;
@@ -136,7 +135,7 @@ pub fn put_last_users() {
 }
 
 /// Test-only: run `body` with the workers kept out, and do their work here after it.
-#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+#[cfg(feature = "kernel-test")]
 pub(super) fn __put_last_users_after<R>(body: impl FnOnce() -> R) -> R {
     fn nobody() {}
     let hook = HOOK.swap(nobody as fn() as usize, Ordering::AcqRel);
@@ -146,7 +145,7 @@ pub(super) fn __put_last_users_after<R>(body: impl FnOnce() -> R) -> R {
     result
 }
 
-#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+#[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
     use crate::{Region, RegionPerms, VirtAddr};

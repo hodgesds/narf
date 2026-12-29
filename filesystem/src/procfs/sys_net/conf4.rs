@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 use narf_lib::sysctl::ipv4_conf::{self, Key, Target};
 
-use super::super::net::{caller_is_net_admin, callers_net_ns_id, resolve_namespace};
+use super::super::net::callers_net_ns_id;
 use super::super::{register_proc, ProcFile};
 use super::conf6::Dir;
 use crate::FsError;
@@ -68,9 +68,8 @@ const KEYS: [(&str, Key); ipv4_conf::MAX] = [
 struct Conf4 {
     dir: Dir,
     key: Key,
-    /// The namespace that a lookup bound the file to, which it does not keep alive,
-    /// and the host's ids of the root the file belongs to.
-    namespace: Option<(u64, (u32, u32))>,
+    /// The namespace that a lookup bound the file to, which it does not keep alive.
+    namespace: Option<u64>,
 }
 
 /// Publish the files of the device `iface`, or those of `all` and `default`, and
@@ -102,10 +101,7 @@ pub(super) fn register(iface: Option<&str>) {
 
 impl Conf4 {
     fn net_ns_id(&self) -> u64 {
-        match self.namespace {
-            Some((id, _)) => id,
-            None => callers_net_ns_id().unwrap_or(0),
-        }
+        self.namespace.or_else(callers_net_ns_id).unwrap_or(0)
     }
 
     /// `grab_header`: the device of an open file may be gone, or be in another namespace
@@ -137,9 +133,9 @@ impl ProcFile for Conf4 {
         if target.is_some() {
             return None;
         }
-        let namespace = resolve_namespace(None)?;
+        let namespace = Some(callers_net_ns_id()?);
         Some(Arc::new(Self {
-            namespace: Some((namespace.id(), namespace.root())),
+            namespace,
             ..self.clone()
         }))
     }
@@ -163,17 +159,6 @@ impl ProcFile for Conf4 {
         } else {
             0o444
         }
-    }
-
-    /// `net_ctl_set_ownership`.
-    fn owners(&self) -> (u32, u32) {
-        self.namespace.map_or((0, 0), |(_, root)| root)
-    }
-
-    /// `net_ctl_permissions`: CAP_NET_ADMIN over the namespace is as good as being the
-    /// owner.
-    fn grants_owner_mode(&self) -> bool {
-        caller_is_net_admin(self.net_ns_id())
     }
 
     /// `devinet_conf_proc`, `devinet_sysctl_forward`: both run `proc_dointvec`, which takes
@@ -204,7 +189,7 @@ fn conf4_files_belong_to_their_namespace() -> narf_kernel_test::TestResult {
     let file = |namespace: u64, dir: Dir, key: Key| Conf4 {
         dir,
         key,
-        namespace: Some((namespace, (0, 0))),
+        namespace: Some(namespace),
     };
     let run = || {
         let before = ipv4_conf::all(0, Key::Forwarding);
@@ -311,7 +296,7 @@ fn conf4_has_all_files_of_linux() -> narf_kernel_test::TestResult {
             let file = |dir: Dir| Conf4 {
                 dir,
                 key,
-                namespace: Some((NET, (0, 0))),
+                namespace: Some(NET),
             };
             let dev = file(Dir::Device(String::from(DEV)));
             let (all, default) = start(name);

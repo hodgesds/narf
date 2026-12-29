@@ -182,8 +182,8 @@ disturb bits 59:56.
 
 Three things had to hold, and were checked rather than assumed:
 
-  * **TBI1 is on.** `boot.S:219` loads `0x62 << 32` — bits 33, 37, 38, so
-    IPS=40-bit with TBI0 and TBI1 set. Without it a tagged base is
+  * **TBI1 is on.** `boot.S` loads `0x72 << 32` — bits 33, 36, 37, 38, so
+    IPS=40-bit and 16-bit ASIDs with TBI0 and TBI1 set. Without it a tagged base is
     non-canonical and every arena access faults immediately, not at the
     TCF flip. `smoke_bpf_arena_tagged_base_reaches_the_same_bytes` pins
     it, because a cleared TBI1 would otherwise surface as a boot hang.

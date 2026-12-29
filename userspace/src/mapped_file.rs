@@ -27,6 +27,8 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_filesystem::{FileOps, FsError, FsFuture, MmapLifetime, Mode, Stat};
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
 use narf_lib::tcb_map::TcbChunks;
+use narf_memory::shmem::ShmemError;
+use narf_memory::shmem_object::ShmemObject;
 use narf_memory::{
     AddressSpace, AddressSpaceError, FileFaultError, MappingReceipt, PhysAddr, RegionPerms,
     VirtAddr, VmaAdvice, ZapOutcome,
@@ -38,103 +40,26 @@ use crate::fd::{Description, OpenFileDescription};
 mod futex_index;
 pub(crate) use futex_index::{Identity as SharedFutexIdentity, Key as SharedFutexKey};
 
-const ANON_SHARED_INLINE_PAGES: usize = 4;
-
 /// The unnamed shmem inode behind one `MAP_SHARED | MAP_ANONYMOUS` mapping.
 ///
 /// This deliberately is not a full MemFs inode. Linux uses an unlinked shmem
 /// file here, but the hot stress-ng shape creates tens of thousands of
 /// three-page objects: giving every one its own superblock, quota tables,
-/// xattrs, timestamps and B-tree node makes kernel metadata rival the resident
-/// pages. Four atomic slots cover that common shape without another allocation;
-/// larger objects spill into the same fallible sparse backing used by VMAs.
+/// xattrs and timestamps makes kernel metadata rival the resident
+/// pages. A [`ShmemObject`] has a list as long as its pages need.
 struct AnonymousSharedFile {
     len: u64,
-    inline: [AtomicU64; ANON_SHARED_INLINE_PAGES],
-    overflow: IrqSafeSpinLock<narf_memory::region_backing::RegionBacking>,
-    policy: narf_memory::SharedPolicy,
-    commit: narf_memory::commit::SharedCommit,
+    object: ShmemObject,
 }
 
-impl AnonymousSharedFile {
-    fn new(len: u64, commit: narf_memory::commit::SharedCommit) -> Self {
-        Self {
-            len,
-            inline: [const { AtomicU64::new(0) }; ANON_SHARED_INLINE_PAGES],
-            overflow: IrqSafeSpinLock::new(narf_memory::region_backing::RegionBacking::new()),
-            policy: narf_memory::SharedPolicy::new(),
-            commit,
-        }
-    }
-
-    fn allocate_zeroed(&self, index: usize) -> Result<narf_memory::PhysFrame, FsError> {
-        let index = index as u64;
-        // Shared anonymous memory is shmem: charged to the memory cgroup of
-        // the task that faults it in, uncharged by its final free.
-        // The memory policy places it (`shmem_get_pgoff_policy`).
-        // `shmem_inode_acct_blocks` comes before.
-        self.commit.add_page().map_err(|_| FsError::NoSpace)?;
-        let frame =
-            narf_memory::frame::alloc_shmem_frame(self.policy.at(index), index).map_err(|_| {
-                self.commit.remove_page();
-                FsError::OutOfMemory
-            })?;
-        // SAFETY: this fresh allocator frame is exclusively owned here and is
-        // reachable through the kernel direct map.
-        unsafe {
-            core::ptr::write_bytes(frame.start_address().kernel_mut_ptr::<u8>(), 0, 4096);
-        }
-        Ok(frame)
-    }
-
-    fn inline_fault(&self, index: usize) -> Result<u64, FsError> {
-        let slot = &self.inline[index];
-        let existing = slot.load(Ordering::Acquire);
-        if existing != 0 {
-            return Ok(existing);
-        }
-        let frame = self.allocate_zeroed(index)?;
-        let candidate = frame.start_address().raw();
-        match slot.compare_exchange(0, candidate, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => Ok(candidate),
-            Err(winner) => {
-                narf_memory::free_frame(frame);
-                self.commit.remove_page();
-                Ok(winner)
-            }
-        }
-    }
-
-    fn overflow_fault(&self, index: usize) -> Result<u64, FsError> {
-        let mut backing = self.overflow.lock();
-        if let Some(existing) = backing.get(index).filter(|phys| phys.raw() != 0) {
-            return Ok(existing.raw());
-        }
-        backing
-            .reserve_slot(index)
-            .map_err(|_| FsError::OutOfMemory)?;
-        let frame = self.allocate_zeroed(index)?;
-        let phys = frame.start_address();
-        *backing
-            .get_mut(index)
-            .expect("reserved anonymous-shmem slot disappeared") = phys;
-        Ok(phys.raw())
-    }
-}
-
-impl Drop for AnonymousSharedFile {
-    fn drop(&mut self) {
-        for slot in &self.inline {
-            let phys = slot.load(Ordering::Relaxed);
-            if phys != 0 {
-                narf_memory::free_frame(narf_memory::PhysFrame::new(PhysAddr::new(phys)));
-            }
-        }
-        for (_, phys) in self.overflow.lock().indexed() {
-            if phys.raw() != 0 {
-                narf_memory::free_frame(narf_memory::PhysFrame::new(*phys));
-            }
-        }
+/// What a fault, or a system call, says of an object's page that cannot be had.
+pub(crate) fn shmem_fs_error(error: ShmemError) -> FsError {
+    match error {
+        ShmemError::NoMemory(_) => FsError::OutOfMemory,
+        ShmemError::NoRoom => FsError::NoSpace,
+        ShmemError::PastEnd => FsError::BadAddress,
+        ShmemError::Io => FsError::Io(narf_block::BlockError::IOError),
+        ShmemError::Busy => FsError::Busy,
     }
 }
 
@@ -161,8 +86,36 @@ impl FileOps for AnonymousSharedFile {
     }
 
     fn with_shared_policy(&self, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool {
-        f(&self.policy);
+        f(self.object.policy());
         true
+    }
+
+    fn is_shmem(&self) -> bool {
+        true
+    }
+
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
+    fn read_ahead<'a>(&'a self, offset: u64, len: u64, _needed: u64) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let end = offset.saturating_add(len).div_ceil(4096);
+            narf_memory::shmem::read_ahead(self.object.file(), offset >> 12, end);
+            Ok(())
+        })
+    }
+
+    /// For the pages in swap that `smaps` shows.
+    fn cachestat_range(&self, first: u64, last: u64) -> Option<narf_filesystem::CacheStat> {
+        let (nr_cache, nr_evicted) = self.object.usage(first, last.saturating_add(1));
+        Some(narf_filesystem::CacheStat {
+            nr_cache,
+            nr_dirty: 0,
+            nr_writeback: 0,
+            nr_evicted,
+            nr_recently_evicted: 0,
+        })
     }
 
     fn supports_mmap_fault(&self) -> bool {
@@ -170,16 +123,21 @@ impl FileOps for AnonymousSharedFile {
     }
 
     fn mmap_fault(&self, offset: u64) -> Result<u64, FsError> {
-        if offset & 0xfff != 0 || offset >= self.len {
+        if offset & 0xfff != 0 {
             return Err(FsError::BadAddress);
         }
-        let index = usize::try_from(offset >> 12).map_err(|_| FsError::BadAddress)?;
-        if index < ANON_SHARED_INLINE_PAGES {
-            self.inline_fault(index)
-        } else {
-            self.overflow_fault(index)
-        }
+        (self.object.map(offset >> 12))
+            .map(PhysAddr::raw)
+            .map_err(shmem_fs_error)
     }
+}
+
+/// Have up to `pages` pages of `ops`, which [`new_anonymous_shared_file`] made, written to
+/// swap.
+pub(crate) fn __test_write_out_anonymous(ops: &dyn FileOps, pages: usize) -> usize {
+    ops.as_any()
+        .and_then(|file| file.downcast_ref::<AnonymousSharedFile>())
+        .map_or(0, |file| file.object.write_out(pages))
 }
 
 /// `shmem_zero_setup` for a mapping of `len` bytes, in `space`. It counts in
@@ -198,7 +156,8 @@ pub(crate) fn new_anonymous_shared_file(
         // `shmem_acct_size`.
         SharedCommit::of_size(len, Some(space.total_vm())).map_err(|_| FsError::OutOfMemory)?
     };
-    Arc::try_new(AnonymousSharedFile::new(len, commit))
+    let object = ShmemObject::new(len.div_ceil(4096), commit);
+    Arc::try_new(AnonymousSharedFile { len, object })
         .map(|file| file as Arc<dyn FileOps>)
         .map_err(|_| FsError::OutOfMemory)
 }
@@ -740,6 +699,138 @@ pub(crate) struct ProcMapping {
     pub(crate) provenance: Option<Arc<MappingProvenance>>,
     pub(crate) vm_flags: narf_filesystem::MmapVmFlags,
     pub(crate) madvise: u8,
+    pub(crate) ops: Arc<dyn FileOps>,
+}
+
+/// `shmem_swap_usage`: how many pages of the file of `ops`, which `region` maps from `offset`
+/// on, are in swap. Nothing if that is no shared memory. For a private mapping that can be
+/// written, only where it has no page of its own (`smaps_pte_hole`).
+pub(crate) fn shmem_swap_usage(
+    space: &AddressSpace,
+    region: &narf_memory::RegionMetadata,
+    ops: &dyn FileOps,
+    offset: u64,
+) -> u64 {
+    use narf_memory::PageView;
+
+    if !ops.is_shmem() || region.len == 0 {
+        return 0;
+    }
+    let first = offset >> 12;
+    let pages = region.len.div_ceil(4096);
+    let swapped = |first: u64, last: u64| {
+        ops.cachestat_range(first, last)
+            .map_or(0, |found| found.nr_evicted)
+    };
+    let all = swapped(first, first.saturating_add(pages - 1));
+    if all == 0
+        || region.perms.contains(RegionPerms::SHARED)
+        || !region.perms.contains(RegionPerms::WRITE)
+    {
+        return all;
+    }
+    let mut views = [PageView::default(); 64];
+    let mut sum = 0;
+    for done in (0..pages).step_by(views.len()) {
+        let views = &mut views[..(pages - done).min(64) as usize];
+        space.page_views(VirtAddr::new(region.base.as_u64() + done * 4096), views);
+        for (index, view) in (first + done..).zip(views.iter()) {
+            if !view.is(PageView::PRESENT | PageView::SWAPPED) {
+                sum += swapped(index, index);
+            }
+        }
+    }
+    sum
+}
+
+/// `__mincore_unmapped_range` for shared memory: set the byte in `out`, which has one for each
+/// page from `start` on, of those pages that are in memory though `space` has not mapped them.
+/// Who could not write to the file is told that all are (`can_do_mincore`).
+pub(crate) fn add_resident_shmem(space: &AddressSpace, start: u64, out: &mut [u8]) {
+    let end = start.saturating_add(out.len() as u64 * 4096);
+    for region in space.regions_metadata_snapshot() {
+        let segment = region.perms.contains(RegionPerms::SYSV_SHM);
+        let base = region.base.as_u64();
+        let pages = base.max(start)..end.min(base.saturating_add(region.len));
+        if pages.is_empty() || !segment && !region.perms.contains(RegionPerms::SHMEM) {
+            continue;
+        }
+        let owns = || {
+            shared_file_at(space.identity(), base)
+                .is_some_and(|(ops, _)| ops.owners().0 == crate::handlers::current_fs_ids().0)
+                || crate::handlers::capable(crate::handlers::CAP_FOWNER)
+        };
+        let told = region.perms.may(RegionPerms::WRITE) || owns();
+        for va in pages.step_by(4096) {
+            let slot = &mut out[((va - start) >> 12) as usize];
+            if !told {
+                *slot = 1;
+            }
+            if *slot != 0 {
+                continue;
+            }
+            let resident = if segment {
+                crate::handlers::shm_usage(space.identity(), va, 1).0
+            } else {
+                shared_file_at(space.identity(), va)
+                    .and_then(|(ops, offset)| ops.cachestat_range(offset >> 12, offset >> 12))
+                    .map_or(0, |found| found.nr_cache)
+            };
+            *slot = u8::from(resident != 0);
+        }
+    }
+}
+
+/// How far into `region` of `space` the shared memory that it maps has pages, in bytes. This
+/// process need not have them mapped: reclaim unmaps a page, and somebody else may have
+/// brought it back.
+pub(crate) fn dumped_shmem_len(space: &AddressSpace, region: &narf_memory::Region) -> u64 {
+    let pages = region.len >> 12;
+    let base = region.base.as_u64();
+    let segment = region.perms.contains(RegionPerms::SYSV_SHM);
+    if pages == 0 || !segment && !region.perms.contains(RegionPerms::SHMEM) {
+        return 0;
+    }
+    let file = shared_file_at(space.identity(), base);
+    let from = |page: u64| {
+        if segment {
+            let va = base + page * 4096;
+            return crate::handlers::shm_usage(space.identity(), va, pages - page) != (0, 0);
+        }
+        file.as_ref().is_some_and(|(ops, offset)| {
+            let first = offset >> 12;
+            ops.cachestat_range(first + page, first + pages - 1)
+                .is_some_and(|found| found.nr_cache + found.nr_evicted != 0)
+        })
+    };
+    // The last such page, by halves.
+    let (mut below, mut above) = (0, pages);
+    while below < above {
+        let middle = below + (above - below) / 2;
+        if from(middle) {
+            below = middle + 1;
+        } else {
+            above = middle;
+        }
+    }
+    below * 4096
+}
+
+/// Fault in the page of shared memory at `va` of `space`, if there is one, for a core dump
+/// (`get_dump_page`). Whether there was.
+pub(crate) fn fault_dumped_shmem(space: &AddressSpace, va: u64) -> bool {
+    let there = match shared_file_at(space.identity(), va) {
+        Some((ops, offset)) => {
+            let index = offset >> 12;
+            ops.is_shmem()
+                && ops
+                    .cachestat_range(index, index)
+                    .is_some_and(|found| found.nr_cache + found.nr_evicted != 0)
+        }
+        None => crate::handlers::shm_usage(space.identity(), va, 1) != (0, 0),
+    };
+    // SAFETY: the dumping task's own space, whose tables are live.
+    there && unsafe { space.demand_alloc_page(VirtAddr::new(va)) }.is_ok()
 }
 
 /// Copy both kinds of procfs metadata under the same owner-table lock. An
@@ -771,6 +862,7 @@ fn copy_rows(
                 provenance: owner.provenance.clone(),
                 vm_flags: owner.vm_flags,
                 madvise: owner.madvise,
+                ops: Arc::clone(&owner.ops),
             }));
             return snapshot;
         }
@@ -1229,24 +1321,44 @@ pub(crate) fn shared_policy_at(
     shared.then_some(policy)
 }
 
+/// What keeps the policies of its pages itself.
+enum PolicyKeeper {
+    File(Arc<dyn FileOps>),
+    /// A System V segment, by its handle.
+    Segment(u64),
+}
+
 /// The pages `[first, last)` of a file that keeps its own policies, and where
 /// they are mapped.
 pub(crate) struct PolicyFile {
-    ops: Arc<dyn FileOps>,
+    keeper: PolicyKeeper,
     base: u64,
     first: u64,
     last: u64,
 }
 
-/// The files mapped in `[start, end)` that keep their own policies, in address
-/// order, for [`set_shared_policy`]. The error is no memory for the list.
+/// The files mapped in `[start, end)` that keep their own policies, segments among
+/// them, in address order, for [`set_shared_policy`]. The error is no memory for the list.
 pub(crate) fn shared_policy_files(
     address_space_id: u64,
     start: u64,
     end: u64,
 ) -> Result<Vec<PolicyFile>, narf_memory::SharedPolicyFull> {
     let mut files = Vec::new();
+    let segments = crate::handlers::shm_policy_ranges(address_space_id, start, end)?;
+    files
+        .try_reserve(segments.len())
+        .map_err(|_| narf_memory::SharedPolicyFull)?;
+    files.extend(
+        (segments.into_iter()).map(|(handle, base, first, last)| PolicyFile {
+            keeper: PolicyKeeper::Segment(handle),
+            base,
+            first,
+            last,
+        }),
+    );
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
+        files.sort_unstable_by_key(|file| file.base);
         return Ok(files);
     };
     // One row at a time, so that the list grows with the rows unlocked.
@@ -1264,13 +1376,14 @@ pub(crate) fn shared_policy_files(
         let to = m.base.saturating_add(m.len).min(end);
         let first = m.file_offset.wrapping_add(base - m.base) >> 12;
         files.push(PolicyFile {
-            ops: Arc::clone(&m.ops),
+            keeper: PolicyKeeper::File(Arc::clone(&m.ops)),
             base,
             first,
             last: first.saturating_add(to.saturating_sub(base) >> 12),
         });
         from = to;
     }
+    files.sort_unstable_by_key(|file| file.base);
     Ok(files)
 }
 
@@ -1284,15 +1397,19 @@ pub(crate) fn set_shared_policy(
 ) -> Result<(), u64> {
     for file in files {
         let mut done = Ok(());
-        file.ops
-            .with_shared_policy(&mut |shared| done = shared.set(file.first, file.last, policy));
+        let set = &mut |shared: &narf_memory::SharedPolicy| {
+            done = shared.set(file.first, file.last, policy);
+        };
+        match &file.keeper {
+            PolicyKeeper::File(ops) => ops.with_shared_policy(set),
+            PolicyKeeper::Segment(handle) => crate::handlers::with_shm_policy(*handle, set),
+        };
         done.map_err(|narf_memory::SharedPolicyFull| file.base)?;
     }
     Ok(())
 }
 
-/// Retain the actual owner for mmap identity tests, outside the futex hot path.
-#[cfg(target_arch = "x86_64")]
+/// The file that a shared mapping has at `va`, and the offset in it.
 pub(crate) fn shared_file_at(address_space_id: u64, va: u64) -> Option<(Arc<dyn FileOps>, u64)> {
     let bucket = existing_mapping_owners(address_space_id)?;
     let owners = bucket.lock();
@@ -2719,8 +2836,11 @@ struct FaultExpansion {
 pub(crate) fn demand_frame(address_space_id: u64, vaddr: u64) -> Result<u64, FileFaultError> {
     // The faulting task's id rides along so the fill counts as a minor
     // (page-cache hit) or major (file read) fault for that task.
-    let (phys, expansion) =
-        demand_frame_inner(address_space_id, vaddr, crate::handlers::current_task_id())?;
+    let task = crate::handlers::current_task_id();
+    let (phys, expansion) = match demand_frame_inner(address_space_id, vaddr, task) {
+        Err(FileFaultError::NoOwner) => (segment_frame(address_space_id, vaddr, task)?, None),
+        other => other?,
+    };
     if let Some(expansion) = expansion {
         // A recorded batch (#737 step 2) outranks the fixed window:
         // the caller once named this whole range as its upcoming scan,
@@ -2741,6 +2861,20 @@ pub(crate) fn demand_frame(address_space_id: u64, vaddr: u64) -> Result<u64, Fil
         );
     }
     Ok(phys)
+}
+
+/// [`demand_frame_inner`] for a page of a System V segment, which is no file here.
+fn segment_frame(address_space_id: u64, vaddr: u64, task: u64) -> Result<u64, FileFaultError> {
+    let watch = FillWatch::start();
+    match crate::handlers::shm_fault(address_space_id, vaddr & !0xFFF) {
+        None => Err(FileFaultError::NoOwner),
+        Some(Ok(phys)) => {
+            note_file_fault(task, watch.was_read());
+            Ok(phys)
+        }
+        Some(Err(ShmemError::NoMemory(_))) => Err(FileFaultError::NoMemory(None)),
+        Some(Err(_)) => Err(FileFaultError::Bus),
+    }
 }
 
 /// The batch fill hook installed in `narf-memory` beside
@@ -2767,7 +2901,11 @@ pub(crate) fn demand_frames_batch(address_space_id: u64, first_vaddr: u64, out: 
         } else {
             // Batch prefetch, never a fault: fault_task 0, so the fill
             // counts nothing even when it reads from the file.
-            if let Ok((phys, _)) = demand_frame_inner(address_space_id, vaddr, 0) {
+            let found = match demand_frame_inner(address_space_id, vaddr, 0) {
+                Err(FileFaultError::NoOwner) => segment_frame(address_space_id, vaddr, 0),
+                other => other.map(|(phys, _)| phys),
+            };
+            if let Ok(phys) = found {
                 out[index] = phys;
             }
             index += 1;
@@ -2923,6 +3061,8 @@ struct FillWatch {
     /// The bytes the calling thread has read from disks, and how often it has
     /// slept.
     before: (u64, u64),
+    /// [`narf_memory::shmem::reads_here`].
+    swapped_in: (usize, u64),
 }
 
 impl FillWatch {
@@ -2936,12 +3076,14 @@ impl FillWatch {
     fn start() -> Self {
         Self {
             before: Self::now(),
+            swapped_in: narf_memory::shmem::reads_here(),
         }
     }
 
-    /// A page that is in memory is there without either.
+    /// A page that is in memory is there without any of these.
     fn was_read(&self) -> bool {
-        Self::now() != self.before
+        let (cpu, reads) = narf_memory::shmem::reads_here();
+        Self::now() != self.before || cpu == self.swapped_in.0 && reads != self.swapped_in.1
     }
 }
 
@@ -3371,38 +3513,47 @@ pub(crate) fn populate_file_cache(ops: &Arc<dyn FileOps>, offset: u64, len: u64)
 /// the primitive, to the file's current `i_size`. Private mappings are
 /// skipped (their faults copy through `load_file_demand_page` directly
 /// and never consult this cache) and so are direct-provider owners
-/// (no writeback state); anonymous ranges have no owner and are a no-op.
+/// (no writeback state); anonymous ranges have no owner and are a no-op. What a file of
+/// shared memory has in swap is read into the swap cache (`shmem_swapin_range`).
 pub(crate) fn populate_mapped_range(address_space_id: u64, base: u64, len: u64) {
+    /// Of a mapping: its base, its length, where in the file it begins, whether the cache
+    /// here has its pages, and the file.
+    type Row = (u64, u64, u64, bool, Arc<dyn FileOps>);
+
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
         return;
     };
     let end = base.saturating_add(len);
     // Those that the range meets.
     let covers = |mapping: &&MappingOwner| {
-        mapping.fallback
-            && !mapping.private_copy
-            && mapping.base < end
-            && base < mapping.base.saturating_add(mapping.len)
+        mapping.base < end && base < mapping.base.saturating_add(mapping.len)
     };
     let owners = narf_lib::sync::snapshot_pre_reserved(
         || bucket.lock(),
         |owners| owners.iter().filter(covers).count(),
-        |owners, out: &mut Vec<(u64, u64, u64, Arc<dyn FileOps>)>| {
+        |owners, out: &mut Vec<Row>| {
             out.extend(owners.iter().filter(covers).map(|mapping| {
                 (
                     mapping.base,
                     mapping.len,
                     mapping.file_offset,
+                    mapping.fallback && !mapping.private_copy,
                     Arc::clone(&mapping.ops),
                 )
             }));
         },
     );
-    for (owner_base, owner_len, file_offset, ops) in owners {
+    for (owner_base, owner_len, file_offset, cached, ops) in owners {
         let start = base.max(owner_base);
         let stop = end.min(owner_base.saturating_add(owner_len));
-        if start < stop {
-            populate_file_cache(&ops, file_offset + (start - owner_base), stop - start);
+        if start >= stop {
+            continue;
+        }
+        let offset = file_offset + (start - owner_base);
+        if cached {
+            populate_file_cache(&ops, offset, stop - start);
+        } else if ops.is_shmem() {
+            let _ = crate::handlers::poll_blocking(ops.read_ahead(offset, stop - start, 0));
         }
     }
 }
@@ -3988,7 +4139,7 @@ pub(crate) fn populate_range(
             });
             while cur < stop {
                 let page = VirtAddr::new(cur);
-                // First: a guarded page of a shared mapping keeps its frame.
+                // First: a guarded page of a shared mapping may keep its frame.
                 if aspace.is_guard_page(page) {
                     return Err(PopulateError::Fault);
                 }
@@ -5602,6 +5753,7 @@ pub(crate) fn note_file_written(
                         core::slice::from_raw_parts_mut(page.phys.kernel_mut_ptr::<u8>(), 4096)
                     };
                     frame[in_page..in_page + n].copy_from_slice(&bytes[done..done + n]);
+                    narf_memory::icache::flush_dcache_page(page.phys);
                     if page.wb_pins == 0 && page.wb_seq <= stamp.seq {
                         // The file has these bytes: the page's dirty state
                         // is whatever it was.

@@ -1,0 +1,467 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+// Related Linux source (v7.4): arch/arm64/include/asm/pgtable.h, include/linux/pgtable.h.
+
+//! Leaves of user pages: how a page is aged, given up, and replaced by a swap entry.
+//!
+//! x86_64 and aarch64 have the same tables here, four levels of 512 entries, so the steps are
+//! the same for both. What differs is behind [`crate::paging`]: which bits a leaf has, and who
+//! has to forget what about it. Leaves of 2 MiB and more are left alone.
+//!
+//! A leaf changes with one atomic update, because the hardware may set its accessed or dirty
+//! bit at any moment and does not know the lock of the page tables.
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use crate::paging::{self, FlushRun, MapError, PageTable, PageTableEntry, PtFlags};
+use crate::{PhysAddr, VirtAddr};
+
+/// The entry for `virt` in a table with `level` levels of tables below it.
+const fn index(virt: VirtAddr, level: u32) -> usize {
+    ((virt.as_u64() >> (12 + 9 * level)) & 0x1ff) as usize
+}
+
+/// The table with the 4 KiB leaf of `virt`. `None` if there is none, or a huge leaf in its
+/// place. The caller keeps the tables under `root`, which is live, in place.
+fn leaf_table(root: PhysAddr, virt: VirtAddr) -> Option<*mut PageTable> {
+    let mut table = root;
+    for level in (1..=3).rev() {
+        let entries = table.kernel_ptr::<PageTable>();
+        // SAFETY: the root by the caller's contract, and below it a table that an entry
+        // of the one above names. The kernel's map of memory covers them.
+        let entry = unsafe { (&raw const (*entries).entries[index(virt, level)]).read_volatile() };
+        table = entry.next_table()?;
+    }
+    Some(table.kernel_mut_ptr::<PageTable>())
+}
+
+/// The slot of the 4 KiB leaf of `virt`, whatever it holds. The caller keeps the tables
+/// under `root`, which is live, in place.
+///
+/// Nothing is allocated: a swap entry only ever stands where a page was mapped, so its tables
+/// are there.
+pub(crate) fn walk_to_leaf(root: PhysAddr, virt: VirtAddr) -> Option<*mut u64> {
+    let table = leaf_table(root, virt)?;
+    // SAFETY: `leaf_table` returned a live table, and the index is within it.
+    Some(unsafe { (&raw mut (*table).entries[index(virt, 0)]).cast::<u64>() })
+}
+
+/// Run `f` on the present 4 KiB leaf that maps `virt`, with the lock of the page tables held,
+/// so that no unmap frees the page or a table meanwhile. `None` if there is none.
+///
+/// # Safety
+/// `root` must be live and identity-reachable.
+pub(crate) unsafe fn with_leaf<R>(
+    root: PhysAddr,
+    virt: VirtAddr,
+    f: impl FnOnce(&AtomicU64) -> R,
+) -> Option<R> {
+    if !paging::is_canonical(virt) {
+        return None;
+    }
+    let _tables = paging::pt_lock_for(root).lock();
+    let leaf = walk_to_leaf(root, virt)?;
+    // SAFETY: a leaf is an aligned `u64` in a live table, which the lock keeps in place.
+    let slot = unsafe { &*(leaf as *const AtomicU64) };
+    PageTableEntry::from_raw(slot.load(Ordering::Relaxed))
+        .is_present()
+        .then(|| f(slot))
+}
+
+/// Run `f` on each present 4 KiB leaf of the `pages` pages from `base` on, with its page index
+/// and address, all under one hold of the lock of the page tables.
+///
+/// # Safety
+/// As [`with_leaf`].
+unsafe fn for_each_leaf(
+    root: PhysAddr,
+    base: VirtAddr,
+    pages: u64,
+    mut f: impl FnMut(u64, VirtAddr, &AtomicU64),
+) -> Result<(), MapError> {
+    if base.as_u64() & 0xFFF != 0 {
+        return Err(MapError::UnalignedVirt);
+    }
+    let last = (pages.max(1) - 1)
+        .checked_mul(4096)
+        .and_then(|span| base.as_u64().checked_add(span))
+        .ok_or(MapError::NonCanonical)?;
+    // Both ends in the same half of the address space.
+    if !paging::is_canonical(base)
+        || !paging::is_canonical(VirtAddr::new(last))
+        || (base.as_u64() ^ last) >> 47 != 0
+    {
+        return Err(MapError::NonCanonical);
+    }
+    let _tables = paging::pt_lock_for(root).lock();
+    let mut table = None;
+    for page in 0..pages {
+        let virt = VirtAddr::new(base.as_u64() + page * 4096);
+        let slot = index(virt, 0);
+        if page == 0 || slot == 0 {
+            table = leaf_table(root, virt);
+        }
+        let Some(table) = table else {
+            continue;
+        };
+        // SAFETY: a live table, which the lock keeps in place; a leaf is an aligned `u64`.
+        let slot = unsafe { &*(&raw const (*table).entries[slot]).cast::<AtomicU64>() };
+        if PageTableEntry::from_raw(slot.load(Ordering::Relaxed)).is_present() {
+            f(page, virt, slot);
+        }
+    }
+    Ok(())
+}
+
+/// `ptep_test_and_clear_young`: whether the page at `virt` was used since this was last asked.
+/// `None` without a present 4 KiB leaf.
+///
+/// The bit is a hint, so nobody is made to forget a translation, and none is waited for: a CPU
+/// that still has it may use the page without setting the bit again. The page then looks idle
+/// for a while. If it is swapped out for that, its next use reads it back.
+///
+/// # Safety
+/// As [`with_leaf`].
+pub unsafe fn test_and_clear_accessed(root: PhysAddr, virt: VirtAddr) -> Option<bool> {
+    let accessed = PtFlags::ACCESSED.bits();
+    // SAFETY: forwarded.
+    unsafe {
+        with_leaf(root, virt, |leaf| {
+            leaf.fetch_and(!accessed, Ordering::Relaxed) & accessed != 0
+        })
+    }
+}
+
+/// `ptep_clear_flush_young`: [`test_and_clear_accessed`] for reclaim, which asks again soon.
+/// Where the architecture asks for it, the CPUs are told to forget a page that was used. Nobody
+/// waits until they have.
+///
+/// # Safety
+/// As [`with_leaf`].
+pub unsafe fn test_and_clear_accessed_for_reclaim(root: PhysAddr, virt: VirtAddr) -> Option<bool> {
+    // SAFETY: forwarded.
+    let accessed = unsafe { test_and_clear_accessed(root, virt) };
+    if accessed == Some(true) {
+        paging::forget_accessed(virt);
+    }
+    accessed
+}
+
+/// Test-only: have the page at `virt` look used, as an access does that kernel tests cannot
+/// make through page tables no CPU has loaded. Returns whether it has a present 4 KiB leaf.
+///
+/// # Safety
+/// As [`with_leaf`].
+#[doc(hidden)]
+pub unsafe fn __set_accessed_for_test(root: PhysAddr, virt: VirtAddr) -> bool {
+    // SAFETY: forwarded.
+    unsafe {
+        with_leaf(root, virt, |leaf| {
+            leaf.fetch_or(PtFlags::ACCESSED.bits(), Ordering::Relaxed);
+        })
+    }
+    .is_some()
+}
+
+/// Store software-defined non-present leaves (swap entries) for user pages
+/// that have no leaf yet, building the page tables above them: `fork` copying
+/// a swap entry to the child, and mremap moving one. All of them are stored,
+/// or none: a failure clears the ones already written. Tables that a failed
+/// call built stay, empty, until the address space or a later unmap frees
+/// them.
+///
+/// A page whose leaf is not empty fails the call with
+/// [`MapError::AlreadyMapped`]. No invalidation is needed: a not-present
+/// translation is never cached.
+///
+/// # Safety
+/// `root` must be a live, identity-reachable user root, and the caller
+/// must keep every named page's mapping stable (the owning region lock).
+pub(crate) unsafe fn install_nonpresent_leaves(
+    root: PhysAddr,
+    leaves: &[(VirtAddr, u64)],
+) -> Result<(), MapError> {
+    let _tables = paging::pt_lock_for(root).lock();
+    let mut failure = None;
+    let mut stored = 0usize;
+    for &(virt, raw) in leaves {
+        debug_assert!(raw != 0 && !PageTableEntry::from_raw(raw).is_present());
+        // SAFETY: forwarded live-root contract, with the root lock held.
+        match unsafe { user_leaf_slot(root, virt, None) } {
+            Ok(slot) if slot.raw() == 0 => *slot = PageTableEntry::from_raw(raw),
+            Ok(_) => {
+                failure = Some(MapError::AlreadyMapped);
+                break;
+            }
+            Err(error) => {
+                failure = Some(error);
+                break;
+            }
+        }
+        stored += 1;
+    }
+    let Some(error) = failure else {
+        return Ok(());
+    };
+    for &(virt, _) in &leaves[..stored] {
+        // SAFETY: as above; this call stored the leaf, so its tables exist.
+        if let Ok(slot) = unsafe { user_leaf_slot(root, virt, None) } {
+            *slot = PageTableEntry::EMPTY;
+        }
+    }
+    Err(error)
+}
+
+/// [`install_nonpresent_leaves`] for one page that `fork` left without a leaf, in the
+/// address space of anybody. The current task swaps the page out and has nothing to do
+/// with the page tables that it may need, so whoever is charged for `space` is charged
+/// for those. They stay, empty, if the leaf is taken back.
+///
+/// # Safety
+/// `root` must be a live, identity-reachable user root, and the record of the page
+/// on its way to swap must keep everybody else from its leaf.
+pub(crate) unsafe fn install_swap_leaf(
+    root: PhysAddr,
+    virt: VirtAddr,
+    raw: u64,
+    space: &crate::KernelCharge,
+) -> Result<(), MapError> {
+    debug_assert!(raw != 0 && !PageTableEntry::from_raw(raw).is_present());
+    let _tables = paging::pt_lock_for(root).lock();
+    // SAFETY: forwarded live-root contract, with the root lock held.
+    let slot = unsafe { user_leaf_slot(root, virt, Some(space)) }?;
+    if slot.raw() != 0 {
+        return Err(MapError::AlreadyMapped);
+    }
+    *slot = PageTableEntry::from_raw(raw);
+    Ok(())
+}
+
+/// How many page tables are missing above the leaf of user page `virt`.
+///
+/// # Safety
+/// As [`with_leaf`], and the region lock keeps the tables.
+pub(crate) unsafe fn missing_tables(root: PhysAddr, virt: VirtAddr) -> usize {
+    let mut table = root;
+    for level in (1..=3).rev() {
+        let entries = table.kernel_ptr::<PageTable>();
+        // SAFETY: the root by the caller's contract, and below it a table that an entry
+        // of the one above names. The kernel's map of memory covers them.
+        let entry = unsafe { (&raw const (*entries).entries[index(virt, level)]).read_volatile() };
+        if !entry.is_present() {
+            return level as usize;
+        }
+        // A huge leaf is where the tables would be.
+        let Some(next) = entry.next_table() else {
+            break;
+        };
+        table = next;
+    }
+    0
+}
+
+/// The level-1 slot of user page `virt`, building the tables above it, for which the
+/// current task is charged, or whoever is for `space` if there is one.
+///
+/// # Safety
+/// `root` is a live, identity-reachable root whose [`paging::pt_lock_for`] lock
+/// the caller holds for as long as it uses the slot.
+unsafe fn user_leaf_slot<'a>(
+    root: PhysAddr,
+    virt: VirtAddr,
+    space: Option<&crate::KernelCharge>,
+) -> Result<&'a mut PageTableEntry, MapError> {
+    if !paging::is_canonical(virt) {
+        return Err(MapError::NonCanonical);
+    }
+    if virt.as_u64() & 0xFFF != 0 {
+        return Err(MapError::UnalignedVirt);
+    }
+    let mut table = root;
+    for level in (1..=3).rev() {
+        // SAFETY: `table` is the root, or a table a present entry of its
+        // parent names; both are identity-reachable, and the root lock
+        // excludes every other mutator.
+        let entries = unsafe { &mut *table.kernel_mut_ptr::<PageTable>() };
+        let slot = &mut entries.entries[index(virt, level)];
+        // SAFETY: a live slot under the root lock.
+        table = unsafe { paging::ensure_user_table(slot, virt, space)? };
+    }
+    // SAFETY: as above, for the level-1 table.
+    let leaves = unsafe { &mut *table.kernel_mut_ptr::<PageTable>() };
+    Ok(&mut leaves.entries[index(virt, 0)])
+}
+
+/// `count_memcg_events` in `lru_lazyfree`, for so many pages of a memory cgroup, 0 being
+/// none.
+fn count_lazyfree((id, pages): (u32, u64)) {
+    crate::memcg::count_event(id, 0, crate::vmstat::VmEvent::Pglazyfree, pages);
+}
+
+/// Mark every present 4 KiB leaf in the run as MADV_FREE'd: set the software
+/// [`PtFlags::LAZYFREE`] bit and make the page look neither used nor written, while the
+/// leaf stays present. A page that is not written afterwards can go
+/// without IO ([`lazyfree_take_clean_4kb_range`]). How a store shows is up to the
+/// architecture: on x86_64 the CPU sets the dirty bit of the leaf, without a fault; on
+/// aarch64 the leaf is read-only, and the fault that a store takes makes it writable
+/// again (`AddressSpace::serve_present_leaf`).
+///
+/// This CPU has forgotten the old translations when this returns, on aarch64 every CPU has.
+/// The caller MUST have the others forget them (`flush_region_broadcast`) before it relies on
+/// the marks: a CPU that still knows the page as written would write to it without a trace.
+///
+/// A leaf at a page index (from `base`) that `markable` rejects is left
+/// exactly as it is: the address-space caller rejects frames pinned for
+/// device access, whose device writes never show in the leaf (see
+/// [`lazyfree_cancel_4kb`]). `markable` runs under the root lock, so it must
+/// take no lock; callers decide from state they gathered beforehand.
+///
+/// Returns the number of leaves marked.
+///
+/// # Safety
+/// As [`with_leaf`], and the run lies inside a bookkept region of this address space.
+pub unsafe fn lazyfree_mark_4kb_range(
+    root: PhysAddr,
+    base: VirtAddr,
+    pages: u64,
+    mut markable: impl FnMut(u64) -> bool,
+) -> Result<u64, MapError> {
+    let mut marked = 0;
+    let mut given_up = 0;
+    let mut of_cgroup = (0, 0);
+    let mut flush = FlushRun::new(pages);
+    let mark = |page: u64, virt: VirtAddr, leaf: &AtomicU64| {
+        if !markable(page) {
+            return;
+        }
+        let given = |raw| Some(PageTableEntry::from_raw(raw).given_up().raw());
+        let Ok(old) = leaf.fetch_update(Ordering::AcqRel, Ordering::Relaxed, given) else {
+            return;
+        };
+        let old = PageTableEntry::from_raw(old);
+        marked += 1;
+        if !old.is_given_up() {
+            given_up += 1;
+            // Pages beside each other are mostly of one cgroup.
+            let id = crate::memcg::of_frame(old.addr());
+            if id != of_cgroup.0 {
+                count_lazyfree(of_cgroup);
+                of_cgroup = (id, 0);
+            }
+            of_cgroup.1 += 1;
+        }
+        flush.page(virt);
+    };
+    // SAFETY: forwarded.
+    unsafe { for_each_leaf(root, base, pages, mark)? };
+    flush.finish();
+    // `folio_mark_lazyfree`: one that was given up before counts no more.
+    crate::vmstat::count_event(crate::vmstat::VmEvent::Pglazyfree, given_up);
+    count_lazyfree(of_cgroup);
+    Ok(marked)
+}
+
+/// Drop the marks of the present 4 KiB leaf mapping `virt` which say that the page was not
+/// written ([`PtFlags::UNWRITTEN`]), returning whether [`PtFlags::LAZYFREE`] was among them.
+/// Called when a page is pinned or written through the kernel alias: that
+/// write never shows in this leaf, which is what Linux covers by
+/// taking a writable, dirty PTE for a `FOLL_WRITE` pin (`follow_page_pte`,
+/// `FOLL_TOUCH`). Only software bits change, atomically, so a concurrent
+/// hardware update is kept and no TLB invalidation is needed.
+///
+/// # Safety
+/// As [`with_leaf`].
+pub unsafe fn lazyfree_cancel_4kb(root: PhysAddr, virt: VirtAddr) -> bool {
+    let marks = PtFlags::UNWRITTEN.bits();
+    // SAFETY: forwarded.
+    unsafe {
+        with_leaf(root, virt, |leaf| {
+            leaf.fetch_and(!marks, Ordering::AcqRel) & PtFlags::LAZYFREE.bits() != 0
+        })
+    }
+    .unwrap_or(false)
+}
+
+/// What [`lazyfree_take_clean_4kb_range`] does with a page that MADV_FREE gave up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LazyFree {
+    /// Retire it.
+    Take,
+    /// It is in use after all: it stays, and is not given up any more.
+    Keep,
+    /// Leave it for another pass.
+    Leave,
+}
+
+/// Retire the still-clean [`PtFlags::LAZYFREE`] leaves in the run: each such
+/// leaf is atomically swapped to EMPTY and reported through `take(phys, va)`;
+/// a leaf of a page that was stored to after MADV_FREE
+/// instead has its LAZYFREE bit cleared and stays mapped. The atomic swap
+/// orders against the page walker's locked D-bit assist on x86_64: an assist that
+/// lands first is visible in the swapped-out entry (the page is kept), one
+/// that starts after the swap finds the leaf empty and takes the ordinary
+/// demand-fault path instead of writing. Non-LAZYFREE leaves are untouched.
+///
+/// What becomes of the clean leaf at a page index (from `base`) is for `verdict` to
+/// say. With [`LazyFree::Keep`] it is never retired: its LAZYFREE bit is cleared and
+/// it stays mapped, as for a dirty leaf. The address-space caller has frames kept that
+/// are pinned for device access; like `markable` above, the callback runs under the
+/// root lock and must take no lock. Linux backs off such a page in `try_to_unmap_one`
+/// (`ref_count != 1 + map_count`) and relies on the pinner marking the folio
+/// dirty; a device write never shows in this leaf and NARF pins
+/// carry no dirty mark, so the mark is dropped instead.
+///
+/// As for [`lazyfree_mark_4kb_range`], the caller MUST have the other CPUs forget the
+/// run before freeing any reported frame: they may still hold a read translation for it.
+///
+/// Returns the number of leaves retired.
+///
+/// # Safety
+/// As [`lazyfree_mark_4kb_range`].
+pub unsafe fn lazyfree_take_clean_4kb_range(
+    root: PhysAddr,
+    base: VirtAddr,
+    pages: u64,
+    mut verdict: impl FnMut(u64) -> LazyFree,
+    mut take: impl FnMut(PhysAddr, VirtAddr),
+) -> Result<u64, MapError> {
+    let given_up = PtFlags::LAZYFREE.bits();
+    let mut taken = 0;
+    let mut flush = FlushRun::new(pages);
+    let retire = |page: u64, virt: VirtAddr, leaf: &AtomicU64| {
+        let now = PageTableEntry::from_raw(leaf.load(Ordering::Relaxed));
+        if !now.is_given_up() {
+            return;
+        }
+        let what = if now.is_written() {
+            // Since MADV_FREE: the page is live again.
+            LazyFree::Keep
+        } else {
+            verdict(page)
+        };
+        match what {
+            LazyFree::Take => {}
+            LazyFree::Keep => {
+                // The MMU ignores the bit, so no translation needs to be forgotten.
+                leaf.fetch_and(!given_up, Ordering::AcqRel);
+                return;
+            }
+            LazyFree::Leave => return,
+        }
+        let old = PageTableEntry::from_raw(leaf.swap(0, Ordering::AcqRel));
+        if old.is_written() {
+            // A store came between the look and the swap: the page is live. The lock of
+            // the tables is still held, so no software changed the leaf since.
+            leaf.store(old.raw() & !given_up, Ordering::Release);
+            return;
+        }
+        take(old.addr(), virt);
+        taken += 1;
+        flush.page(virt);
+    };
+    // SAFETY: forwarded.
+    unsafe { for_each_leaf(root, base, pages, retire)? };
+    flush.finish();
+    Ok(taken)
+}

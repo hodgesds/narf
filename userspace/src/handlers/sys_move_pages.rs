@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
+use narf_memory::migrate::{migrate_shared_private_page, shared_private_page, MigrateError};
+
 #[allow(unused_imports)]
 use super::*;
 
@@ -49,8 +51,8 @@ pub(crate) fn migrate_registry_shared_page(
 
 /// Give the registry's page `old` the fresh frame `new`, in every one of
 /// `spaces`, and free `old`. `Pinned` (`-EBUSY`) when someone else has the page
-/// too: a mapping in an address space outside `spaces`, which a fork's child
-/// is until its task exists, or a pin. `new` is freed on failure.
+/// too: a mapping in an address space outside `spaces`, a fault that is about
+/// to map it, or a pin. `new` is freed on failure.
 ///
 /// The caller holds [`narf_memory::with_shared_mapping_transaction`], under
 /// which every mapping reference changes.
@@ -62,6 +64,10 @@ pub(crate) fn move_registry_frame(
 ) -> Result<(), narf_memory::AddressSpaceError> {
     let old_phys = narf_memory::PhysAddr::new(old);
     let new_phys = new.start_address();
+    if !(vtable.begin_move)(old) {
+        narf_memory::free_frame(new);
+        return Err(narf_memory::AddressSpaceError::Pinned);
+    }
     // SAFETY: the caller's transaction covers the reference count and the
     // hand-over below, the registry owns `old`, `new` is this call's own fresh
     // frame, and the snapshot's references keep the roots live.
@@ -74,6 +80,7 @@ pub(crate) fn move_registry_frame(
         )
     };
     if let Err(error) = moved {
+        (vtable.end_move)(old);
         narf_memory::free_frame(new);
         return Err(error);
     }
@@ -86,22 +93,6 @@ pub(crate) fn move_registry_frame(
     narf_memory::frame::transfer_frame_memcg(old_phys, new_phys);
     narf_memory::free_frame(narf_memory::PhysFrame::new(old_phys));
     Ok(())
-}
-
-/// Move the page at `va` of `space`, in frame `phys`, which a fork shares, to `node` for
-/// everybody who has it. LINUX-GAP: `None` for one that KSM merged, of which the caller
-/// gets a copy.
-fn move_shared_page(
-    space: &AddressSpace,
-    va: u64,
-    phys: narf_memory::PhysAddr,
-    node: usize,
-) -> Option<Result<(), narf_memory::migrate::MigrateError>> {
-    use narf_memory::migrate::{migrate_shared_private_page, MigrateError};
-    match migrate_shared_private_page(space, VirtAddr::new(va), phys, node) {
-        Err(MigrateError::MultiOwner) => None,
-        moved => Some(moved.map(|_| ())),
-    }
 }
 
 /// `move_pages(pid, count, pages, nodes, status, flags)` — query or move
@@ -236,19 +227,19 @@ pub(crate) fn sys_move_pages(ctx: &mut dyn TrapContext) {
                 (result, done) = (errno_ret(EACCES), i);
                 break;
             }
-            // A page that a fork shares, where the page is not there already.
-            let shared = narf_memory::migrate::shared_private_page(&as_ref, VirtAddr::new(va))
+            // A private page that others have too, after a fork or because KSM merged it,
+            // where it is not there already.
+            let shared = shared_private_page(&as_ref, VirtAddr::new(va))
                 .filter(|phys| numa_node_for_phys(phys.raw()) != target as u32);
             if vm_flags.refuses_gup() {
                 -EFAULT as i32
             } else if shared.is_some() && !all {
                 -EACCES as i32
-            } else if let Some(moved) =
-                shared.and_then(|phys| move_shared_page(&as_ref, va, phys, target as usize))
-            {
-                match moved {
-                    Ok(()) => target,
-                    Err(narf_memory::migrate::MigrateError::Pinned) => -EBUSY as i32,
+            } else if let Some(phys) = shared {
+                let at = VirtAddr::new(va);
+                match migrate_shared_private_page(&as_ref, at, phys, target as usize) {
+                    Ok(_) => target,
+                    Err(MigrateError::Pinned) => -EBUSY as i32,
                     Err(_) => {
                         // `migrate_pages` failed: this page and the rest.
                         (result, done) = (SyscallReturn::ok((count - i) as u64), i);

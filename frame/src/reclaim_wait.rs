@@ -545,10 +545,10 @@ pub(crate) fn reclaim_in_place(what: InPlaceFor, reclaim: &mut dyn FnMut()) {
 /// others cannot be reached.
 ///
 /// A page fault begins with interrupts off, and Linux turns them on for the rest
-/// of it too: other CPUs wait for this one to invalidate its translations. On aarch64
-/// the hardware does that, and `f` does not swap, so there they stay as they are.
+/// of it too: on x86_64 other CPUs wait for this one to invalidate its translations, and
+/// on both the swap device needs its interrupts.
 fn as_the_kernel<R>(f: impl FnOnce() -> R) -> R {
-    let masked = cfg!(target_arch = "x86_64") && !narf_arch::interrupts_enabled();
+    let masked = !narf_arch::interrupts_enabled();
     if masked {
         // SAFETY: as [`park_until_reclaim`], which lets interrupts in on this CPU while
         // the task is switched out: the trap frame is on the task's own stack, and no
@@ -729,7 +729,11 @@ fn reclaim_or_wait(
     (*reclaimed && reclaim()) || wait()
 }
 
-fn try_demand_page(aspace: &AddressSpace, vaddr: VirtAddr) -> Result<(), AddressSpaceError> {
+fn try_demand_page(
+    aspace: &AddressSpace,
+    vaddr: VirtAddr,
+    write: bool,
+) -> Result<(), AddressSpaceError> {
     narf_userspace::publish_mempolicy_for_fault(vaddr.as_u64());
     // SAFETY: callers are the architecture page-fault/data-abort paths with
     // the faulting task's address-space root active and the kernel RAM mapping
@@ -737,7 +741,11 @@ fn try_demand_page(aspace: &AddressSpace, vaddr: VirtAddr) -> Result<(), Address
     // The faulting task's id rides along so the resolution counts as a
     // minor/major fault for that task.
     let result = unsafe {
-        aspace.demand_alloc_page_for_fault(vaddr, narf_userspace::handlers::current_task_id())
+        aspace.demand_alloc_page_for_fault(
+            vaddr,
+            write,
+            narf_userspace::handlers::current_task_id(),
+        )
     };
     narf_userspace::clear_mempolicy_for_fault();
     result
@@ -787,16 +795,19 @@ fn retry_after_pressure(
 /// access of a process that is
 /// exiting reclaims and waits only once: its memory may be what the others wait for
 /// (`task_is_dying` in `try_charge_memcg`).
+///
+/// `write`: the access was a store.
 pub(crate) fn demand_page(
     aspace: &AddressSpace,
     vaddr: VirtAddr,
     user: bool,
+    write: bool,
 ) -> Result<(), AddressSpaceError> {
     let mut asked = 0u32;
     let mut reclaimed = false;
     make_room_for_page(aspace, vaddr);
     let result = retry_after_pressure(
-        || try_demand_page(aspace, vaddr),
+        || try_demand_page(aspace, vaddr, write),
         |ticket| {
             reclaim_or_wait(
                 &mut reclaimed,
@@ -946,7 +957,6 @@ mod tests {
 
     /// With the value 4 of `vm.zone_reclaim_mode` a page fault has room made first for the
     /// page it is for, whether a program or a system call made the access.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_reclaim_makes_room_for_any_fault() -> TestResult {
         use core::sync::atomic::AtomicU64;
         use narf_memory::reclaim::{set_make_room_hook, set_zone_reclaim_mode, zone_reclaim_mode};
@@ -975,7 +985,7 @@ mod tests {
         let asked = |mode, user| {
             set_zone_reclaim_mode(mode);
             ASKED.store(0, Ordering::Relaxed);
-            let resolved = demand_page(&space, VirtAddr::new(VA), user).is_ok();
+            let resolved = demand_page(&space, VirtAddr::new(VA), user, false).is_ok();
             (resolved, ASKED.load(Ordering::Relaxed))
         };
         let seen = [asked(1, true), asked(5, true), asked(5, false)];
@@ -986,7 +996,6 @@ mod tests {
         }
         TestResult::Pass
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!("frame/reclaim_wait", smoke_reclaim_makes_room_for_any_fault);
 
     /// A refused task reclaims itself first and tries again at once if that freed

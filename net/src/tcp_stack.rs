@@ -635,7 +635,13 @@ fn rx_handler_with(
         // `xdp_ok_fwd_dev` (target down, past MTU + 18), then
         // `generic_xdp_tx` through the target's ordinary transmit.
         crate::bypass::classifier::Verdict::Redirect { ifindex } => {
-            if crate::bypass::classifier::xdp_do_generic_redirect(ifindex, &frame[..len]).is_err() {
+            if crate::bypass::classifier::xdp_do_generic_redirect(
+                ifindex,
+                bypass_iface,
+                &frame[..len],
+            )
+            .is_err()
+            {
                 crate::bypass::classifier::count_xdp_tx_drop();
             }
             return;
@@ -659,6 +665,7 @@ fn rx_handler_with(
             crate::bypass::classifier::xdp_do_generic_redirect_multi(
                 &ports[..n],
                 ingress,
+                bypass_iface,
                 &frame[..len],
             );
             return;
@@ -807,7 +814,7 @@ fn dispatch_l3_proto(
         return;
     };
     eth.ethertype = protocol;
-    let _link = crate::reuseport::received::frame(&eth);
+    let _link = crate::reuseport::received::frame(&eth, iface_name);
     match protocol {
         ETHERTYPE_ARP => handle_arp_input(body, net_ns_id, iface_name, Some(eth.dst)),
         ETHERTYPE_IPV4 => {
@@ -945,7 +952,7 @@ fn arp_process(
         }
     };
     let Some(dev) = dev else { return };
-    if crate::ipvlan::is_noarp(&dev.name) {
+    if iface::flags::is_noarp(&dev.name) {
         return; // `arp_rcv`: IFF_NOARP.
     }
     if ethernet_dst.is_some_and(|dst| dst[0] & 1 == 0 && dst != dev.mac) {

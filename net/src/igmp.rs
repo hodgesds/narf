@@ -480,12 +480,34 @@ fn registered(net_ns_id: u64, name: &str) -> Option<NetIfaceSnapshot> {
     iface::lookup_in(net_ns_id, name).filter(has_room)
 }
 
+/// `arp_mc_map`: whether the groups of the device have hardware addresses.
+fn maps_groups(dev: &NetIfaceSnapshot) -> bool {
+    dev.name != "lo" && dev.hatype() == ARPHRD_ETHER
+}
+
+/// `ip_mc_remap`: the device is of another type. It filters for no group any more
+/// (`dev_mc_flush`), and the groups have other addresses, or none.
+pub(crate) fn retyped(net_ns_id: u64, name: &str) {
+    let Some(maps) = registered(net_ns_id, name).map(|dev| maps_groups(&dev)) else {
+        return;
+    };
+    change(net_ns_id, name, |dev, _, _| dev.maps = maps);
+    for_each_group(net_ns_id, name, |dev, addr, conf, _| {
+        if let Some(slot) = dev.groups.get_mut(addr) {
+            slot.group.loaded = false;
+        }
+        if dev.up {
+            dev.added(addr, false, conf);
+        }
+    });
+}
+
 /// `inetdev_init`: the device has IPv4 from now on. Returns whether it does have it.
 fn came(net_ns_id: u64, name: &str) -> bool {
     let Some(dev) = registered(net_ns_id, name) else {
         return false;
     };
-    let maps = name != "lo" && dev.hatype() == ARPHRD_ETHER;
+    let maps = maps_groups(&dev);
     let seed = random_below(NEVER);
     {
         let devices = DEVICES.of_mut(net_ns_id);

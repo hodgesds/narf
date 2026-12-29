@@ -12,13 +12,14 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::{fork_family, missing_tables, swap_out_of_all, AddressSpace, LateUser, SharedSwapOut};
+use super::{fork_family, swap_out_of_all, AddressSpace, LateUser, SharedSwapOut};
 use crate::address_space::late_put::__put_last_users_after;
 use crate::address_space::{AddressSpaceError, Region, RegionPerms, UserPagePin};
 use crate::frame::cow;
+use crate::leaf::{__set_accessed_for_test, missing_tables};
 use crate::migrate::{migrate_shared_private_page, MigrateError};
+use crate::paging::{flags_at, translate};
 use crate::reclaim::AnonScan;
-use crate::x86_64::paging::{__set_accessed_for_test, translate};
 use crate::{PhysAddr, VirtAddr, ZramBackend};
 
 const PAGE: u64 = 0x1000;
@@ -145,7 +146,7 @@ fn swap_out(
 }
 
 /// One slot serves both, neither maps the frame any more, and both read back
-/// what they had into frames of their own.
+/// what they had, and share it again.
 fn smoke_swap_shared_page_leaves_every_owner() -> TestResult {
     const BASE: u64 = 0x0000_0080_3400_0000;
     run(|| {
@@ -165,9 +166,17 @@ fn smoke_swap_shared_page_leaves_every_owner() -> TestResult {
         check(crate::swap_stats().resident == 1, "the parent's slot went")?;
         check(reads(&parent, at, 0x61), "the parent's contents")?;
         check(
-            frame(&parent, at) != frame(&child, at),
-            "swap-in shared a writable frame",
+            both_have(both, at, frame(&parent, at)),
+            "swap-in shares no page",
         )?;
+        for space in both {
+            // SAFETY: the fixture's live root.
+            let flags = unsafe { flags_at(space.root, at) };
+            check(
+                flags.is_some_and(|flags| !flags.may_write()),
+                "swap-in shared a writable frame",
+            )?;
+        }
         let other = page(BASE, 1);
         check(
             both_have(both, other, frame(&parent, other)),
@@ -354,6 +363,9 @@ fn pass(space: &AddressSpace) -> usize {
 
 /// `run`, and nobody is left in the family that `body` returns.
 fn run_family(body: impl FnOnce() -> Result<u64, TestResult>) -> TestResult {
+    if !cfg!(target_arch = "x86_64") {
+        return TestResult::Skip("a page that a child never touched stays in memory here");
+    }
     run(|| {
         let family = body()?;
         check(family != 0, "a fork made no family")?;
@@ -383,8 +395,8 @@ fn smoke_swap_page_that_a_child_never_touched() -> TestResult {
         check(reads(&child, at, 0x71), "the child's contents")?;
         check(reads(&parent, at, 0x71), "the parent's contents")?;
         check(
-            frame(&parent, at) != frame(&child, at),
-            "swap-in shared a writable frame",
+            both_have([&parent, &child], at, frame(&parent, at)),
+            "swap-in shares no page",
         )?;
         let family = parent.fork_family();
         drop(parent);
@@ -427,7 +439,10 @@ fn smoke_swap_page_that_nobody_maps() -> TestResult {
         let last = child.fork()?;
         drop(child);
         let phys = frame(&last, at);
-        check(cow::count(phys) <= 1, "somebody else has the page")?;
+        check(
+            cow::count_beside_cache(phys) <= 1,
+            "somebody else has the page",
+        )?;
         check(pass(&last) == 2, "a page of its last holder stayed")?;
         check(reads(&last, at, 0x73), "the last contents")?;
         check(reads(&last, other, 0x74), "the last other contents")?;

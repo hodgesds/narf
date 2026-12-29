@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Swap-out of the pages that several address spaces share after a fork.
+//! Swap-out of the pages that several mappings share, after a fork or because KSM merged
+//! them.
 //!
 //! Such a page is free only once none of them has it, so it goes for all of
 //! them in one step or for none: the reverse map names those that have a leaf,
@@ -16,13 +17,19 @@
 //! While every holder's page is marked, none of them can get another holder: fork,
 //! mremap and munmap wait for the marks (`vma_lock`), migration refuses the page,
 //! a write that would copy it is made again later, and so is the first access to a
-//! page without a leaf. Then the references of the frame tell whether all holders
-//! are marked. One that nobody found, or that came or went meanwhile, does not fit
-//! the count, and the page stays.
+//! page without a leaf. A merged page is locked for that time as well
+//! ([`crate::ksm_pages::try_lock`]), so that ksmd finds it no other mapping, and it goes
+//! this way also when it has one mapping left. Then the references of the frame tell
+//! whether all holders are marked. One that nobody found, or that came or went
+//! meanwhile, does not fit the count, and the page stays.
 
 #[cfg(feature = "kernel-test")]
 #[path = "swap_shared_tests.rs"]
 mod tests;
+
+#[cfg(feature = "kernel-test")]
+#[path = "ksm_swap_tests.rs"]
+mod ksm_tests;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -30,11 +37,12 @@ use alloc::vec::Vec;
 use super::fork_family::{self, ASK_DIRECT};
 use super::{vma_lock, AddressSpace, LateUser, SwapPageState};
 use crate::frame::cow;
+use crate::leaf::{missing_tables, test_and_clear_accessed_for_reclaim};
+use crate::paging::translate;
 use crate::reclaim::{AnonScan, ReclaimFlags};
 use crate::rmap::Owner;
 use crate::swap::{SharedVictim, SwapError, SwapVictim};
-use crate::vmstat::ReclaimTally;
-use crate::x86_64::paging::{missing_tables, test_and_clear_accessed, translate};
+use crate::vmstat::{kind_of, PageKind, ReclaimTally};
 use crate::{PhysAddr, VirtAddr};
 
 /// Pages looked at under one hold of a region lock.
@@ -65,7 +73,10 @@ impl AddressSpace {
             Some(leaf) if leaf == phys => (true, 0),
             // As fork leaves it. An owner without a leaf is about to have one, or
             // waits for a NUMA hint fault.
-            None if !crate::rmap::contains_owner(phys, self.root, page) => {
+            // LINUX-GAP: aarch64 does not build the page tables that this can take.
+            None if cfg!(target_arch = "x86_64")
+                && !crate::rmap::contains_owner(phys, self.root, page) =>
+            {
                 // SAFETY: as above.
                 (false, unsafe { missing_tables(self.root, page) })
             }
@@ -97,7 +108,7 @@ impl AddressSpace {
     fn shared_page_used(&self, va: VirtAddr) -> Option<bool> {
         let _table = self.regions.lock();
         // SAFETY: the region lock keeps this live root's tables.
-        unsafe { test_and_clear_accessed(self.root, va) }
+        unsafe { test_and_clear_accessed_for_reclaim(self.root, va) }
     }
 
     /// The swap entry in the leaf of `va` owns the page from here on. False if a
@@ -166,7 +177,8 @@ impl AddressSpace {
         let table = self.regions.lock();
         // One without a leaf may be nobody else's by now. No other pass takes it.
         let is_meant = |va: u64, phys: PhysAddr| {
-            !untouched && cow::count(phys) > 1 || forked && self.is_untouched(va)
+            let shared = cow::count_beside_cache(phys) > 1 || crate::ksm::is_merged(phys);
+            !untouched && shared || forked && self.is_untouched(va)
         };
         let first = table
             .by_base
@@ -192,6 +204,7 @@ impl AddressSpace {
                 }
                 look.looked += 1;
                 if phys.raw() != 0
+                    && !crate::ksm::is_zero_page(phys)
                     && !table.swap_pages.contains_key(&va)
                     && scan.covers(phys)
                     && is_meant(va, phys)
@@ -394,11 +407,16 @@ impl SharedSwapOut {
         if cow::is_pinned(phys) || !scan.covers(phys) || !scope.takes(phys) {
             return false;
         }
-        self.asked += crate::rmap::owner_count(phys).max(1);
-        // One that KSM merged would stay, for its tree has a reference too.
-        if crate::ksm::is_merged(phys) {
+        // Any number of mappings can have the zero page, and it stays. A page of shared
+        // memory goes its own way ([`crate::shmem`]).
+        if crate::ksm::is_zero_page(phys) || kind_of(phys) == Some(PageKind::Shmem) {
             return false;
         }
+        self.asked += crate::rmap::owner_count(phys).max(1);
+        // `folio_trylock`
+        let Some(_ksm) = crate::ksm_pages::try_lock(phys) else {
+            return false;
+        };
         let done = &self.done;
         if crate::rmap::any_owner(phys, |owner| done.contains(&owner.root.as_u64())) {
             return false;
@@ -459,7 +477,7 @@ impl SharedSwapOut {
             let family = self.space(holder.root).map_or(0, AddressSpace::fork_family);
             self.meet(family, scan);
         }
-        let references = cow::count(phys).max(1) as usize;
+        let references = cow::count_beside_cache(phys).max(1) as usize;
         if holders.len() < references {
             let families: BTreeSet<u64> = (holders.iter())
                 .filter_map(|holder| self.space(holder.root))
@@ -565,7 +583,7 @@ fn swap_out_of_all(
     // With all of them marked the count is settled. More references than that
     // are somebody's who was not found, or no mapping's, as a pipe's to a page.
     let result = if victims.len() == pages.len()
-        && cow::count(phys).max(1) as usize == pages.len()
+        && cow::count_beside_cache(phys).max(1) as usize == pages.len()
         && !cow::is_pinned(phys)
         && missing <= *tables
         && unused(pages, &victims, phys, scan, tally)

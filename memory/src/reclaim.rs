@@ -2164,10 +2164,8 @@ impl ReclaimCtx {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AnonWalk {
     /// Where the walk began, and where it goes on; `None` before the first scan.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) at: Option<(u64, u64)>,
     /// It passed the top of the address space and comes from below.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) wrapped: bool,
     /// It is back where it began: everything was looked at.
     pub done: bool,
@@ -2201,7 +2199,6 @@ impl AnonScan {
     };
 
     /// The counter for the pages that the scan looks at.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) fn tally(&self) -> crate::vmstat::ReclaimTally {
         let ctx = ReclaimCtx {
             flags: self.by,
@@ -2211,7 +2208,6 @@ impl AnonScan {
     }
 
     /// Whether to look at the page in frame `phys` at all.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) fn covers(&self, phys: PhysAddr) -> bool {
         self.node.is_none_or(|node| {
             // SAFETY: the kernel provides the topology hook, and `phys` is a page's.
@@ -2222,7 +2218,6 @@ impl AnonScan {
 
     /// Whether to take the page at `phys`, whose accessed bit was as given; `None` is a
     /// page without a leaf. One that is active stays for this time ([`crate::active`]).
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) fn takes(&self, phys: PhysAddr, accessed: Option<bool>) -> bool {
         accessed
             .is_some_and(|accessed| self.used || crate::active::may_go(self.memcg, phys, accessed))
@@ -2884,14 +2879,38 @@ pub fn reclaim_anon_pages_ctx(ctx: &ReclaimCtx) -> usize {
     if ctx.target_pages == 0 {
         return 0;
     }
+    // What nobody has mapped goes first: it is in swap already.
+    let unmapped = crate::swap_cache::reclaim(ctx);
+    if unmapped >= ctx.target_pages {
+        return unmapped;
+    }
     crate::active::look_at_lists(ctx.node);
-    // `&'static dyn AnonReclaimer` is Copy, so drop the registry lock before
-    // calling into the (possibly allocating) policy.
-    let reclaimer = match *ANON_RECLAIMER.lock() {
-        Some(r) => r,
-        None => return 0,
-    };
-    reclaimer.reclaim_anon(ctx)
+    with_shared_memory(ctx, unmapped, |rest| {
+        // `&'static dyn AnonReclaimer` is Copy, so drop the registry lock before
+        // calling into the (possibly allocating) policy.
+        let reclaimer = *ANON_RECLAIMER.lock();
+        reclaimer.map_or(0, |reclaimer| reclaimer.reclaim_anon(rest))
+    })
+}
+
+/// Take pages of shared memory, as many as that has of all anonymous memory, and what is
+/// left of the target of `ctx` through `reclaim_anon`. If that finds too few, shared memory
+/// makes up for it. `freed` pages are free already. Returns how many are in the end.
+fn with_shared_memory(
+    ctx: &ReclaimCtx,
+    freed: usize,
+    reclaim_anon: impl FnOnce(&ReclaimCtx) -> usize,
+) -> usize {
+    let left = |freed: usize| ctx.with_target(ctx.target_pages.saturating_sub(freed));
+    let share = crate::shmem::share(left(freed).target_pages);
+    let mut freed = freed + crate::shmem::reclaim(&ctx.with_target(share));
+    if freed < ctx.target_pages {
+        freed += reclaim_anon(&left(freed));
+    }
+    if share != 0 && freed < ctx.target_pages {
+        freed += crate::shmem::reclaim(&left(freed));
+    }
+    freed
 }
 
 /// Worker-partitioned [`reclaim_anon_pages_ctx`] for parallel
@@ -2901,12 +2920,28 @@ pub fn reclaim_anon_pages_worker(ctx: &ReclaimCtx, worker: usize, workers: usize
     if ctx.target_pages == 0 || worker >= workers.max(1) {
         return 0;
     }
-    crate::active::look_at_lists(ctx.node);
-    let reclaimer = match *ANON_RECLAIMER.lock() {
-        Some(r) => r,
-        None => return 0,
+    // One of them goes through the swap cache.
+    let unmapped = if worker == 0 {
+        crate::swap_cache::reclaim(ctx)
+    } else {
+        0
     };
-    reclaimer.reclaim_anon_worker(ctx, worker, workers)
+    if unmapped >= ctx.target_pages {
+        return unmapped;
+    }
+    crate::active::look_at_lists(ctx.node);
+    let reclaim_anon = |rest: &ReclaimCtx| {
+        let reclaimer = *ANON_RECLAIMER.lock();
+        reclaimer.map_or(0, |reclaimer| {
+            reclaimer.reclaim_anon_worker(rest, worker, workers)
+        })
+    };
+    if worker == 0 {
+        // And one through shared memory.
+        with_shared_memory(ctx, unmapped, reclaim_anon)
+    } else {
+        reclaim_anon(ctx)
+    }
 }
 
 /// Test-only: clear the installed anon reclaimer so a test's mock never leaks

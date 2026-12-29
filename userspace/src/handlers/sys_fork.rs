@@ -219,6 +219,8 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     //   `clone_for_fork`), so its `region.phys[i]` frame cannot be freed by
     //   compaction/migration (free happens only at refcount 0); it stays valid to
     //   fault in later even if the parent's copy is relocated.
+    // - A page of shared memory comes from its file, which the child's owner rows
+    //   and attachments name since `clone_for_fork`.
     // `clone_for_fork` has already write-protected the present parent leaves
     // whose backing became newly shared. Repeated forks therefore do not
     // re-walk pages that were already COW read-only.
@@ -474,9 +476,9 @@ fn do_fork(ctx: &mut dyn TrapContext, vfork: bool) {
     // by the optional container feature. A child always shares its parent's
     // current mount namespace until it explicitly unshares a new one.
     crate::handlers::mount_ns_inherit(parent_pid, child_tid.raw());
-    // `dup_mmap` -> `shm_open`: the child has the parent's System V attachments,
-    // each counted in `shm_nattch`. A vfork child's memory is a copy here too.
-    shm_fork_process(&parent_as, &child_as, child_pid.raw(), false);
+    // `clone_for_fork` gave the child the parent's System V attachments
+    // (`fork_address_space_shm`). A vfork child's memory is a copy here too.
+    shm_fork_process(&parent_as, &child_as, child_pid.raw());
 
     #[cfg(feature = "container")]
     {

@@ -255,7 +255,7 @@ pub(crate) fn run_process_with(
     let original_root = unsafe { narf_arch::x86_64::cr::read_cr3() };
     // SAFETY: as above, at EL1.
     #[cfg(target_arch = "aarch64")]
-    let original_root = unsafe { narf_arch::aarch64::sysreg::read_ttbr0_el1() };
+    let original_root = unsafe { narf_memory::aarch64::context::save() };
     narf_userspace::syscall::__test_clear_global();
     narf_userspace::user_task::__test_clear_hooks();
     narf_userspace::user_task::__test_clear_execve_hook();
@@ -320,7 +320,7 @@ pub(crate) fn run_process_with(
     // SAFETY: as above.
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        narf_arch::aarch64::sysreg::write_ttbr0_el1(original_root);
+        narf_memory::aarch64::context::restore(original_root);
     }
     let exited = narf_userspace::task::task_has_exited(id.raw());
     let task = cputime.sample();

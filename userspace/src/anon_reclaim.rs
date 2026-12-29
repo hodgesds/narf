@@ -13,13 +13,11 @@
 //! toward a page target, and installs it with [`install`]. An out-of-tree crate
 //! could register a different policy the same way.
 
-#[cfg(target_arch = "x86_64")]
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use narf_memory::reclaim::{AnonReclaimer, ReclaimCtx};
-#[cfg(target_arch = "x86_64")]
-use narf_memory::reclaim::{AnonScan, AnonWalk, ReclaimFlags, KSWAPD_THREADS_MAX};
-#[cfg(target_arch = "x86_64")]
+use narf_memory::reclaim::{
+    AnonReclaimer, AnonScan, AnonWalk, ReclaimCtx, ReclaimFlags, KSWAPD_THREADS_MAX,
+};
 use narf_memory::{LateUser, SharedSwapOut, FRAME_MAX_NUMA_NODES as MAX_NUMA_NODES};
 use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
@@ -29,7 +27,6 @@ struct TaskAnonReclaimer;
 
 static TASK_ANON_RECLAIMER: TaskAnonReclaimer = TaskAnonReclaimer;
 
-#[cfg(target_arch = "x86_64")]
 impl AnonReclaimer for TaskAnonReclaimer {
     fn reclaim_anon(&self, ctx: &ReclaimCtx) -> usize {
         if ctx.flags.contains(ReclaimFlags::NO_SWAP) {
@@ -55,7 +52,6 @@ impl AnonReclaimer for TaskAnonReclaimer {
 
 /// The node that `ctx` reclaims from, unless it is the only one or the pages of a
 /// memory cgroup are wanted: then the address spaces are gone through.
-#[cfg(target_arch = "x86_64")]
 fn one_of_several_nodes(ctx: &ReclaimCtx) -> Option<usize> {
     let several = narf_memory::online_node_mask().count_ones() > 1;
     ctx.node
@@ -64,7 +60,6 @@ fn one_of_several_nodes(ctx: &ReclaimCtx) -> Option<usize> {
 
 /// Where the look through the frames of a node goes on, for each worker of its
 /// kswapd.
-#[cfg(target_arch = "x86_64")]
 static NODE_CURSORS: [[AtomicU64; KSWAPD_THREADS_MAX]; MAX_NUMA_NODES] =
     [const { [const { AtomicU64::new(0) }; KSWAPD_THREADS_MAX] }; MAX_NUMA_NODES];
 
@@ -75,7 +70,6 @@ static NODE_CURSORS: [[AtomicU64; KSWAPD_THREADS_MAX]; MAX_NUMA_NODES] =
 /// through, a part of them for each call, and the reverse map says whose page a
 /// frame holds. So the pages of other nodes cost nothing, and every process gives
 /// its share.
-#[cfg(target_arch = "x86_64")]
 fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usize) -> usize {
     use narf_memory::PhysAddr;
 
@@ -134,7 +128,7 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
     let mut seen: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     let mut found: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
     let mut pages: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
-    // Frames that several address spaces share after a fork.
+    // Frames that several mappings share after a fork, or because KSM merged them.
     let mut shared: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     let mut of_all = SharedSwapOut::new();
     if found.try_reserve_exact(LOOK).is_err()
@@ -152,15 +146,15 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
         for phys in frames.by_ref().take(LOOK) {
             looked += 1;
             last = Some(phys);
-            let frame = PhysAddr::new(phys);
-            if let Some(owner) = narf_memory::rmap::sole_owner(frame) {
-                // A fork child that has not touched the page is no owner.
-                if swap && narf_memory::frame::cow::count(frame) > 1 {
-                    shared.push(phys);
-                } else {
-                    found.push((owner.root.as_u64(), owner.va.as_u64()));
-                }
-            } else if swap && narf_memory::rmap::owner_count(frame) > 1 {
+            let page = PhysAddr::new(phys);
+            // A page that KSM merged goes with those that are shared, also with one owner.
+            let merged = narf_memory::ksm::is_merged(page);
+            // A fork child that has not touched the page is no owner.
+            let shares = swap && narf_memory::frame::cow::count_beside_cache(page) > 1;
+            let owner = narf_memory::rmap::sole_owner(page).filter(|_| !merged && !shares);
+            if let Some(owner) = owner {
+                found.push((owner.root.as_u64(), owner.va.as_u64()));
+            } else if swap && (merged || narf_memory::rmap::owner_count(page) != 0) {
                 shared.push(phys);
             }
         }
@@ -188,7 +182,8 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
         freed += of_all.swap_out_frames(&shared, target.saturating_sub(freed), scan);
     }
     drop(of_all);
-    if swap && freed < target && worker == 0 && (!direct || last_try) {
+    let unlisted = cfg!(target_arch = "x86_64") && worker == 0 && (!direct || last_try);
+    if swap && freed < target && unlisted {
         freed += swap_out_unlisted_pages(node, target - freed, scan);
     }
     freed
@@ -200,7 +195,6 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
 ///
 /// That means looking through address spaces, so a call goes through a part of them and
 /// the next one goes on there.
-#[cfg(target_arch = "x86_64")]
 fn swap_out_unlisted_pages(node: usize, wanted: usize, scan: AnonScan) -> usize {
     /// The first task of the next call, for each node.
     static NEXT: [AtomicU64; MAX_NUMA_NODES] = [const { AtomicU64::new(0) }; MAX_NUMA_NODES];
@@ -239,7 +233,6 @@ fn swap_out_unlisted_pages(node: usize, wanted: usize, scan: AnonScan) -> usize 
 /// `root`: of those at `pages`, in ascending order, the ones that `scan` takes.
 /// `first`: nobody has asked yet for what it gave up with MADV_FREE, which means
 /// going through all of it.
-#[cfg(target_arch = "x86_64")]
 fn swap_out_pages(
     ctx: &ReclaimCtx,
     scan: AnonScan,
@@ -279,7 +272,6 @@ fn swap_out_pages(
 
 /// Pages of an address space looked at under one hold of its region lock, which
 /// keeps interrupts off.
-#[cfg(target_arch = "x86_64")]
 const CGROUP_SCAN_PAGES: usize = 4096;
 
 /// Take up to `ctx.target_pages` pages back that are charged to the cgroup of
@@ -291,7 +283,6 @@ const CGROUP_SCAN_PAGES: usize = 4096;
 /// first. A process that moved away left its pages charged here, and finding
 /// them means looking through everybody's memory, so that is kept for the last
 /// try.
-#[cfg(target_arch = "x86_64")]
 fn reclaim_from_cgroup(ctx: &ReclaimCtx) -> usize {
     use narf_memory::reclaim::plan_reclaim_ranges;
     use narf_scheduler::TaskId;
@@ -367,7 +358,6 @@ fn reclaim_from_cgroup(ctx: &ReclaimCtx) -> usize {
     freed
 }
 
-#[cfg(target_arch = "x86_64")]
 impl TaskAnonReclaimer {
     /// `partition`: this kswapd worker's (index, count); candidate
     /// ranges are filtered to virtual addresses whose hash bucket
@@ -463,14 +453,6 @@ impl TaskAnonReclaimer {
             }
         }
         freed
-    }
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-impl AnonReclaimer for TaskAnonReclaimer {
-    fn reclaim_anon(&self, _ctx: &ReclaimCtx) -> usize {
-        // Swap is x86_64-only today; nothing to reclaim elsewhere.
-        0
     }
 }
 

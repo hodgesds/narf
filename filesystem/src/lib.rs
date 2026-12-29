@@ -130,6 +130,7 @@ pub mod ioctl_domain;
 pub mod memfs;
 pub mod mmap_relocation;
 pub mod mqueuefs;
+pub mod net_owner;
 mod node_stat;
 pub mod ntty;
 pub mod overlay_access;
@@ -220,8 +221,8 @@ pub use fileattr::{FileAttr, FS_COMMON_FL};
 pub use fs_registry::{
     lookup_fstype, register_block_fstype, register_block_fstype_alias_ctx,
     register_block_fstype_ctx, register_fs_type, register_fstype, registered_fstypes,
-    try_register_fs_type, unregister_fs_type_if, FileSystemType, FsBuilder, FsInit, MountOwner,
-    MountRequest,
+    try_register_fs_type, unregister_fs_type_if, FileSystemType, FsBuilder, FsInit, MadeIn,
+    MountOwner, MountRequest,
 };
 pub use fuse::{
     FuseInHeader, FuseInitFlag, FuseInitIn, FuseInitOut, FuseOpcode, FuseOutHeader,
@@ -2262,6 +2263,12 @@ pub struct WriteOptions {
 pub const SYNC_IO_MAX: usize = 64;
 
 pub trait FileOps: Send + Sync {
+    /// Whether what it says goes by the PID namespace of its proc filesystem
+    /// ([`procfs::view`]).
+    fn shows_processes(&self) -> bool {
+        false
+    }
+
     /// Whether the filesystem has charged a memory cgroup for the inode by itself. If not,
     /// who looks the file up pays for this object while a name of it is cached.
     fn inode_is_charged(&self) -> bool {
@@ -2576,11 +2583,11 @@ pub trait FileOps: Send + Sync {
         (0, 0)
     }
 
-    /// Whether the calling task gets what the mode gives the owner although it
-    /// is not the owner (`net_ctl_permissions`: CAP_NET_ADMIN over the
-    /// namespace that a `net.*` sysctl belongs to).
-    fn grants_owner_mode(&self) -> bool {
-        false
+    /// Whether the calling task may read and write the file, where it has a check
+    /// of its own (`inode_operations::permission`) in place of its owners, mode and
+    /// ACL, which no CAP_DAC_OVERRIDE passes over: a sysctl (`proc_sys_permission`).
+    fn permission(&self, _read: bool, _write: bool) -> Option<bool> {
+        None
     }
 
     /// Update `st_uid` / `st_gid`. Default returns Unsupported;
@@ -4174,6 +4181,12 @@ pub enum ModeCheck {
 /// in-memory map; Stage 4 backing-store directories will need an
 /// async variant — `lookup_async` will land alongside virtiofs.
 pub trait DirOps: Send + Sync {
+    /// Whether what it has goes by the PID namespace of its proc filesystem
+    /// ([`procfs::view`]).
+    fn shows_processes(&self) -> bool {
+        false
+    }
+
     /// [`FileOps::inode_is_charged`] for a directory.
     fn inode_is_charged(&self) -> bool {
         false
@@ -5112,16 +5125,26 @@ pub trait DirOps: Send + Sync {
 
 /// [`FsInstance::inode_identity`] of the filesystems whose nodes are global, so
 /// that every mount shows the same ones. No object has such an address.
-/// LINUX-GAP: proc is one superblock for each PID namespace, and sysfs one for
-/// each network namespace.
+/// LINUX-GAP: proc is one superblock for each PID namespace.
 pub mod shared_inodes {
     pub const DEVTMPFS: usize = 1;
+    /// Of the initial network namespace. Every other one's has inodes of its own.
     pub const SYSFS: usize = 2;
     pub const PROC: usize = 3;
     pub const CGROUP2: usize = 4;
     pub const DEBUGFS: usize = 5;
     pub const SECURITYFS: usize = 6;
     pub const MQUEUE: usize = 7;
+    pub const TRACEFS: usize = 8;
+}
+
+/// What the filesystems of types with one superblock say
+/// ([`FsInstance::superblock_identity`]) whose mounts are objects of their own here.
+pub(crate) mod single_superblock {
+    pub const EFIVARFS: (usize, u64) = (0, 1);
+    pub const PSTORE: (usize, u64) = (0, 2);
+    pub const CONFIGFS: (usize, u64) = (0, 3);
+    pub const FUSECTL: (usize, u64) = (0, 4);
 }
 
 /// One mounted filesystem.
@@ -5176,6 +5199,14 @@ pub trait FsInstance: Send + Sync + 'static {
     /// that `self` keeps from being used again, or one of those numbers.
     fn inode_identity(&self) -> usize {
         self.backing_identity()
+    }
+
+    /// What tells the superblock from others (`sget_fc`): filesystem objects that say
+    /// the same are one on Linux. Differs from [`Self::inode_identity`] for a type with
+    /// several superblocks that show the same inodes, or with one that is several
+    /// objects here.
+    fn superblock_identity(&self) -> (usize, u64) {
+        (self.inode_identity(), 0)
     }
 
     /// Whether every mount of this filesystem is read-only regardless of the
@@ -9408,6 +9439,9 @@ enum Placement {
     /// propagated copy — goes on top. It is appended, and covers whatever was
     /// mounted at or below its mountpoint before it (see [`covering_mount`]).
     OnTop,
+    /// `do_add_mount`: `mount(2)` of a filesystem goes on top, but not on the root
+    /// of a mount of the same superblock ([`is_same_on_top`]).
+    New,
     /// The kernel's own assembly of the initial tree slots a filesystem in
     /// BENEATH the mounts it already made below the mountpoint: the root at
     /// `/` after /dev, /proc and /sys, the installed root at /mnt after its
@@ -9421,7 +9455,7 @@ enum Placement {
 /// [`Placement::Beneath`] is after the mounts already at that path (it is
 /// still stacked on them) and before the first later one below it.
 fn attach_index(mounts: &[Mount], path: &str, placement: Placement) -> usize {
-    if placement == Placement::OnTop {
+    if placement != Placement::Beneath {
         return mounts.len();
     }
     let stacked = mounts
@@ -9432,6 +9466,17 @@ fn attach_index(mounts: &[Mount], path: &str, placement: Placement) -> usize {
         .iter()
         .position(|m| path_is_proper_descendant(&m.path, path))
         .map_or(mounts.len(), |offset| stacked + offset)
+}
+
+/// Whether the mount on top at `path` shows the superblock of `fs`, "the same
+/// filesystem on the same mount point". A mount that the kernel made before init
+/// (one without a [`Mount::devname`]) does not count: an init that mounts /sys itself
+/// finds nothing there on Linux.
+fn is_same_on_top(mounts: &[Mount], path: &str, fs: &dyn FsInstance) -> bool {
+    let superblock = fs.superblock_identity();
+    covering_mount(mounts, path).is_some_and(|top| {
+        top.path == path && top.devname.is_some() && top.fs.superblock_identity() == superblock
+    })
 }
 
 #[inline]
@@ -10134,6 +10179,12 @@ pub trait NsOwner: Send + Sync + core::fmt::Debug {
     /// namespace — so an owner that predates the tree needs no change.
     fn ns_id(&self) -> u64 {
         0
+    }
+
+    /// The host's user and group id of root in it; the host's root for an id that
+    /// has no mapping (`net_ns_get_ownership`).
+    fn root_ids(&self) -> (u32, u32) {
+        (0, 0)
     }
 }
 
@@ -10842,7 +10893,7 @@ impl MountNamespace {
         devname: Option<&str>,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
         self.store()
-            .attach_arc(authority, path, fs, flags, devname, Placement::OnTop)
+            .mount_arc_on_top(authority, path, fs, flags, devname)
     }
 
     /// Bind an arbitrary directory into this private namespace.
@@ -11227,6 +11278,9 @@ impl FsInstance for BindMount {
     fn inode_identity(&self) -> usize {
         self.source.inode_identity()
     }
+    fn superblock_identity(&self) -> (usize, u64) {
+        self.source.superblock_identity()
+    }
     fn fs_type(&self) -> &str {
         self.source.fs_type()
     }
@@ -11376,6 +11430,9 @@ impl FsInstance for FileMount {
     }
     fn inode_identity(&self) -> usize {
         self.source.inode_identity()
+    }
+    fn superblock_identity(&self) -> (usize, u64) {
+        self.source.superblock_identity()
     }
     fn root_file(&self) -> Option<Arc<dyn FileOps>> {
         Some(self.file.clone())
@@ -11974,7 +12031,8 @@ impl VfsRegistry {
 
     /// Attach `fs` at `path` on top of whatever is mounted there or below
     /// it, as `mount(2)` does (`do_add_mount` -> `graft_tree`): the mounts
-    /// made below `path` before it are covered until it goes.
+    /// made below `path` before it are covered until it goes. With a `devname`, that
+    /// is `mount(2)`'s source, `Busy` where the same superblock is on top already.
     pub fn mount_arc_on_top(
         &self,
         authority: &Cap<MountPoint, Grant>,
@@ -11983,7 +12041,12 @@ impl VfsRegistry {
         flags: u64,
         devname: Option<&str>,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
-        self.attach_arc(authority, path, fs, flags, devname, Placement::OnTop)
+        let placement = if devname.is_some() {
+            Placement::New
+        } else {
+            Placement::OnTop
+        };
+        self.attach_arc(authority, path, fs, flags, devname, placement)
     }
 
     fn attach_arc(
@@ -13895,8 +13958,8 @@ pub fn register_initcalls() {
     //         the real SysFs and pre-populates block/net/kernel subtrees.
     narf_init::register(Stage::Fs, "procfs-mount", || {
         let auth = bootstrap_mount_authority();
-        let _ = registry().mount(&auth, "/proc", procfs::ProcFs);
-        let _ = registry().mount(&auth, "/sys", sysfs::SysFs::new());
+        let _ = registry().mount(&auth, "/proc", procfs::view::ProcFsOf::new(None));
+        let _ = registry().mount_arc(&auth, "/sys", sysfs::SysFs::for_mount(0));
         sysfs::populate_all();
         // Populate the system-wide `/proc/sys/{fs,kernel,vm,net}/*` sysctl
         // keys and the `/proc/{stat,vmstat,…}` aggregate views. Without

@@ -89,7 +89,8 @@ pub(super) fn fill(link: &LinkInfo) -> Vec<u8> {
     push_rtattr(&mut out, IFLA_NETNS_IMMUTABLE, &[u8::from(is_loopback)]);
     push_rtattr(&mut out, IFLA_HEADROOM, &[0; 2]);
     push_rtattr(&mut out, IFLA_TAILROOM, &[0; 2]);
-    push_rtattr(&mut out, IFLA_PROTO_DOWN, &[0]);
+    let proto_down = dev.as_ref().is_some_and(|dev| dev.proto_down);
+    push_rtattr(&mut out, IFLA_PROTO_DOWN, &[u8::from(proto_down)]);
     // `struct rtnl_link_ifmap`: nothing here has its registers told of.
     push_rtattr(&mut out, IFLA_MAP, &[0; 32]);
     out

@@ -697,7 +697,6 @@ mod charged {
         /// task makes: whoever is charged for `self` is charged for it, past any limit if there
         /// is no room, until the frame is freed. The locks may be held that [`charge_table`]
         /// allows.
-        #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
         pub(crate) fn charge_table(&self, phys: PhysAddr) {
             let Some(ops) = memcg::installed().filter(|_| self.id != 0) else {
                 return;
@@ -890,7 +889,6 @@ mod uncharged {
             Self::NONE
         }
 
-        #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
         pub(crate) fn charge_table(&self, _phys: PhysAddr) {}
 
         pub fn is_charged_to(&self, _id: u32) -> bool {
@@ -939,3 +937,19 @@ pub use uncharged::{
 };
 #[cfg(not(feature = "cgroup"))]
 pub(crate) use uncharged::{charge_table, uncharge_frame};
+
+/// The new frame at `phys` is a page table of a program. Whoever is charged for `space` is
+/// charged for it ([`KernelCharge::charge_table`]), or the current task without one
+/// ([`charge_table`], which refuses nothing here).
+pub(crate) fn charge_table_to(
+    space: Option<&KernelCharge>,
+    phys: crate::PhysAddr,
+) -> Result<(), crate::reclaim::ReclaimTicket> {
+    match space {
+        Some(space) => {
+            space.charge_table(phys);
+            Ok(())
+        }
+        None => charge_table(phys, false),
+    }
+}

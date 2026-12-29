@@ -188,7 +188,10 @@ fn smoke_ipvlan_kind() -> TestResult {
             return Err("an ipvlan without a lower device not -EINVAL");
         }
         below.add(A, &below.0, &[]).map_err(|_| "newlink")?;
-        if (IPVLAN_LINK_OPS.fill_info)(A) != Some(l3.clone()) || !ipvlan::is_noarp(A) {
+        // `ipvlan_open` has the flag by the mode.
+        let before = ipvlan::is_noarp(A);
+        iface::try_set_link_state(A, true).map_err(|_| "open")?;
+        if (IPVLAN_LINK_OPS.fill_info)(A) != Some(l3.clone()) || before || !ipvlan::is_noarp(A) {
             return Err("the mode is not l3 by default");
         }
         // On an ipvlan device it means the lower device of that.

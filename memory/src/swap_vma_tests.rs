@@ -13,8 +13,7 @@
 //! The fixtures are inactive address spaces: a page is written through its
 //! frame's kernel alias, and read back through the swap fault path.
 
-#[cfg(target_arch = "x86_64")]
-mod x86_64 {
+mod spaces {
     use alloc::vec::Vec;
 
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -126,8 +125,8 @@ mod x86_64 {
 
     // ── fork ─────────────────────────────────────────────────────────────
 
-    /// Parent and child each read a swapped page back into a frame of their
-    /// own, whichever comes first, and the slot lives until both have.
+    /// Parent and child each read a swapped page back, whichever comes first, and
+    /// the slot lives until both have. What one writes to it the other does not see.
     fn smoke_swap_fork_shares_slots() -> TestResult {
         const BASE: u64 = 0x0000_0080_3300_0000;
         run(|| {
@@ -151,7 +150,9 @@ mod x86_64 {
                 check(reads(&child, va(BASE, page), byte), "child contents")?;
             }
             check(resident() == 3, "the child freed the parent's slots")?;
-            // The two copies are separate frames.
+            // SAFETY: the fixture's live root.
+            unsafe { child.cow_split_on_write(va(BASE, 0)) }
+                .map_err(|_| TestResult::Fail("the child's store"))?;
             let (_, frame) = child
                 .page_backing(va(BASE, 0))
                 .ok_or(TestResult::Fail("child page has no backing"))?;
@@ -214,8 +215,8 @@ mod x86_64 {
             swap_out(&parent, BASE, 0, 2)?;
             check(reads(&parent, va(BASE, 1), 0x52), "contents after fork")?;
             // SAFETY: the fixture's live root.
-            let writable = unsafe { crate::x86_64::paging::flags_at(parent.root, va(BASE, 1)) }
-                .is_some_and(|flags| flags.contains(crate::x86_64::paging::PtFlags::WRITABLE));
+            let writable = unsafe { crate::paging::flags_at(parent.root, va(BASE, 1)) }
+                .is_some_and(|flags| flags.may_write());
             check(writable, "a solely owned page came back read-only")
         })
     }
@@ -236,7 +237,7 @@ mod x86_64 {
             unsafe { parent.cow_split_on_write(va(BASE, 0)) }
                 .map_err(|_| TestResult::Fail("COW split"))?;
             // SAFETY: the fixture's live root.
-            let leaf = unsafe { crate::x86_64::paging::translate(parent.root, va(BASE, 0)) };
+            let leaf = unsafe { crate::paging::translate(parent.root, va(BASE, 0)) };
             check(leaf.is_none(), "the split left a leaf to the shared frame")?;
             // SAFETY: the fixture's live root and private resident page.
             let done = unsafe { parent.swap_out_private_batch(va(BASE, 0), 1) };
@@ -319,7 +320,7 @@ mod x86_64 {
                     "the wrong pages were read back",
                 )?;
                 // SAFETY: the fixture's live root.
-                let leaf = unsafe { crate::x86_64::paging::translate(owner.root, va(HIDDEN, 0)) };
+                let leaf = unsafe { crate::paging::translate(owner.root, va(HIDDEN, 0)) };
                 check(leaf.is_none(), "a PROT_NONE page became accessible")?;
                 owner
                     .mprotect_range(va(HIDDEN, 0), PAGE, RegionPerms::READ)
@@ -467,9 +468,11 @@ mod x86_64 {
     kernel_test_in!("memory/swap", smoke_swap_entries_keep_their_page_table);
 
     /// MADV_DONTNEED drops swapped pages, but like resident ones not those of
-    /// a locked mapping.
-    fn smoke_swap_dontneed_keeps_locked() -> TestResult {
+    /// a locked mapping, where it ends. MADV_DONTNEED_LOCKED drops them too, and
+    /// MADV_FREE does not keep a swapped page either.
+    fn smoke_swap_dontneed_ends_at_locked() -> TestResult {
         const BASE: u64 = 0x0000_0080_33E8_0000;
+        const NEXT: u64 = BASE + 0x10_0000;
         run(|| {
             let space = space()?;
             map(&space, BASE, &[0x95, 0x96])?;
@@ -477,15 +480,32 @@ mod x86_64 {
             space
                 .mlock_range_onfault(va(BASE, 1), PAGE)
                 .map_err(|_| TestResult::Fail("mlock2(MLOCK_ONFAULT)"))?;
-            space
-                .madvise_dontneed(va(BASE, 0), 2 * PAGE)
-                .map_err(|_| TestResult::Fail("MADV_DONTNEED"))?;
-            check(resident() == 1, "wrong slots freed")?;
+            let both = space.madvise_dontneed(va(BASE, 0), 2 * PAGE);
+            check(
+                both == Err(AddressSpaceError::OutOfRange) && resident() == 1,
+                "MADV_DONTNEED did not end at the locked page",
+            )?;
             check(reads(&space, va(BASE, 0), 0), "dropped page is not zero")?;
-            check(reads(&space, va(BASE, 1), 0x96), "locked page was dropped")
+            check(
+                space.madvise_dontneed_locked(va(BASE, 1), PAGE) == Ok(()) && resident() == 0,
+                "MADV_DONTNEED_LOCKED kept the slot of a locked page",
+            )?;
+            check(reads(&space, va(BASE, 1), 0), "locked page was not dropped")?;
+
+            map(&space, NEXT, &[0x97, 0x98])?;
+            swap_out(&space, NEXT, 0, 1)?;
+            check(
+                space.madvise_free(va(NEXT, 0), PAGE) == Ok(()) && resident() == 0,
+                "MADV_FREE kept the slot of a swapped page",
+            )?;
+            check(reads(&space, va(NEXT, 0), 0), "freed page is not zero")?;
+            check(
+                reads(&space, va(NEXT, 1), 0x98),
+                "MADV_FREE took another page",
+            )
         })
     }
-    kernel_test_in!("memory/swap", smoke_swap_dontneed_keeps_locked);
+    kernel_test_in!("memory/swap", smoke_swap_dontneed_ends_at_locked);
 
     // ── core dumps ───────────────────────────────────────────────────────
 

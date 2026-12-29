@@ -9,6 +9,7 @@
 
 use alloc::vec::Vec;
 use core::ops::Index;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::PhysAddr;
 
@@ -29,6 +30,44 @@ struct Block {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BackingAllocError;
 
+/// Where in which area an anonymous page belongs (`folio->mapping` and `folio->index`): the
+/// same page of a parent and of its child is in one place, any two others are in two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AnonPlace {
+    pub(crate) area: u64,
+    pub(crate) page: u64,
+}
+
+/// The number of an area (`anon_vma->root`), which a mapping gets once it is asked for, and
+/// which its pieces and the copies that a fork makes of it have too. 0 is none yet.
+#[derive(Debug, Default)]
+struct AreaId(AtomicU64);
+
+static NEXT_AREA: AtomicU64 = AtomicU64::new(1);
+
+impl AreaId {
+    fn peek(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn get(&self) -> u64 {
+        let known = self.peek();
+        if known != 0 {
+            return known;
+        }
+        let new = NEXT_AREA.fetch_add(1, Ordering::Relaxed);
+        self.0
+            .compare_exchange(0, new, Ordering::AcqRel, Ordering::Acquire)
+            .map_or_else(|there| there, |_| new)
+    }
+}
+
+impl Clone for AreaId {
+    fn clone(&self) -> Self {
+        Self(AtomicU64::new(self.peek()))
+    }
+}
+
 /// Sparse page-offset map. Slots are grouped in 64-page blocks in a sorted
 /// directory. Lookup is logarithmic in allocated blocks. Sequential growth is
 /// amortized; a distant fault allocates one block, irrespective of its offset.
@@ -42,6 +81,10 @@ pub struct RegionBacking {
     /// How far into its 64-page bucket page 0 is. A stack that grew begins anywhere
     /// in one ([`Self::prepend`]); the slots before it stay zero.
     head: usize,
+    area: AreaId,
+    /// Which page of the area page 0 is. Counted from where the area began, so it may be
+    /// below 0, as two's complement.
+    area_page: u64,
     #[cfg(any(test, feature = "kernel-test"))]
     fail_next_reserve: bool,
 }
@@ -63,6 +106,8 @@ impl RegionBacking {
             blocks: Vec::new(),
             len: 0,
             head: 0,
+            area: AreaId(AtomicU64::new(0)),
+            area_page: 0,
             #[cfg(any(test, feature = "kernel-test"))]
             fail_next_reserve: false,
         }
@@ -98,9 +143,27 @@ impl RegionBacking {
             blocks,
             len: phys.len(),
             head: 0,
+            area: AreaId::default(),
+            area_page: 0,
             #[cfg(any(test, feature = "kernel-test"))]
             fail_next_reserve: false,
         })
+    }
+
+    /// Where the anonymous page `index` belongs.
+    pub(crate) fn anon_place(&self, index: usize) -> AnonPlace {
+        AnonPlace {
+            area: self.area.get(),
+            page: self.area_page.wrapping_add(index as u64),
+        }
+    }
+
+    /// A fork is about to copy this. If it ever had a page, the copy is of the same area
+    /// (`anon_vma_fork`). Else each of the two has pages of its own, once it has any.
+    pub(crate) fn share_area(&self) {
+        if !self.blocks.is_empty() {
+            self.area.get();
+        }
     }
 
     /// Logical prefix length. This is NOT the number of allocated slots.
@@ -278,6 +341,7 @@ impl RegionBacking {
     /// page `pages + i`. No slot moves and nothing is allocated, so a stack that grows
     /// page by page does not copy its backing each time.
     pub fn prepend(&mut self, pages: usize) {
+        self.area_page = self.area_page.wrapping_sub(pages as u64);
         if self.len == 0 {
             // Without a slot all pages are lazy, and more of them are too.
             self.clear();
@@ -296,6 +360,8 @@ impl RegionBacking {
     pub fn try_window(&self, first: usize, pages: usize) -> Result<Self, BackingAllocError> {
         let end = first.saturating_add(pages).min(self.len);
         let mut copy = Self::new();
+        copy.area = self.area.clone();
+        copy.area_page = self.area_page.wrapping_add(first as u64);
         copy.len = end.saturating_sub(first);
         // An unaligned source block may straddle two destination blocks, and
         // neighboring source chunks may share the boundary block. Count the
@@ -344,6 +410,8 @@ impl RegionBacking {
             blocks,
             len: self.len,
             head: self.head,
+            area: self.area.clone(),
+            area_page: self.area_page,
             #[cfg(any(test, feature = "kernel-test"))]
             fail_next_reserve: false,
         })
@@ -430,7 +498,17 @@ impl RegionBacking {
             *self.get_mut(index).unwrap() = p;
         }
         self.len = end;
+        self.join_area(first, other);
         other.clear();
+    }
+
+    /// The pages of `other` come to page `at` of this one, which is of their area now if it
+    /// was of none (`__vma_merge`, `dup_anon_vma`).
+    fn join_area(&mut self, at: usize, other: &Self) {
+        if self.area.peek() == 0 && other.area.peek() != 0 {
+            self.area = other.area.clone();
+            self.area_page = other.area_page.wrapping_sub(at as u64);
+        }
     }
 
     /// Put `other`'s slots `pages` pages into this backing, at or past its
@@ -448,6 +526,7 @@ impl RegionBacking {
         if other.len != 0 {
             self.len = self.len.max(pages + other.len);
         }
+        self.join_area(pages, other);
         Ok(())
     }
 
@@ -474,6 +553,54 @@ impl RegionBacking {
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use super::*;
+
+    /// A page is in the same place in a copy, and in a piece that was cut off, moved or
+    /// joined again. Two areas have no place in common.
+    fn places_follow_the_pages() -> Result<(), &'static str> {
+        let page = |n: u64| PhysAddr::new(n * 4096);
+        let untouched = RegionBacking::new();
+        untouched.share_area();
+        if untouched.area.peek() != 0 {
+            return Err("a mapping without a page has an area");
+        }
+        let parent: RegionBacking = (1..=8).map(page).collect();
+        parent.share_area();
+        let mut child = parent.try_clone().map_err(|_| "clone failed")?;
+        let third = parent.anon_place(2);
+        if child.anon_place(2) != third || child.anon_place(3) == third {
+            return Err("a fork has the page in another place");
+        }
+        let mut tail = child.try_window(2, 6).map_err(|_| "split failed")?;
+        if tail.anon_place(0) != third {
+            return Err("a piece has the page in another place");
+        }
+        child.prepend(5);
+        if child.anon_place(7) != third {
+            return Err("a mapping that grew down has the page in another place");
+        }
+        let mut joined: RegionBacking = (1..=2).map(page).collect();
+        joined.append(&mut tail);
+        if joined.anon_place(2) != third {
+            return Err("a joined piece has the page in another place");
+        }
+        let other: RegionBacking = (1..=8).map(page).collect();
+        if other.anon_place(2) == third {
+            return Err("two areas have one place");
+        }
+        Ok(())
+    }
+    #[cfg(feature = "kernel-test")]
+    fn smoke_region_backing_places_follow_the_pages() -> narf_kernel_test::TestResult {
+        match places_follow_the_pages() {
+            Ok(()) => narf_kernel_test::TestResult::Pass,
+            Err(why) => narf_kernel_test::TestResult::Fail(why),
+        }
+    }
+    #[cfg(feature = "kernel-test")]
+    narf_kernel_test::kernel_test_in!(
+        "memory/region_backing",
+        smoke_region_backing_places_follow_the_pages
+    );
 
     fn distant_and_split() -> Result<(), &'static str> {
         let mut backing = RegionBacking::new();
