@@ -1031,7 +1031,6 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
         tcp_out_rsts: tcp(TcpMib::OutRsts),
         tcp_in_csum_errors: tcp(TcpMib::InCsumErrors),
         tcp_ext,
-        ..Default::default()
     }
 }
 

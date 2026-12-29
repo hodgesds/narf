@@ -118,10 +118,13 @@ fn drops_are_told(domain: u16, protocol: u32, arrives: fn(u64)) -> Outcome {
     Ok(())
 }
 
+/// Lets a packet arrive in a network namespace.
+type Arrival = fn(u64);
+
 /// `sk_drops_inc`: a raw socket counts the packets for which its receive buffer had no room,
 /// and keeps those that came first.
 fn a_raw_socket_tells_what_it_dropped() -> TestResult {
-    let kinds: [(u16, u32, fn(u64)); 3] = [
+    let kinds: [(u16, u32, Arrival); 3] = [
         (AF_INET, PROTOCOL.into(), packet_of_ipv4),
         (AF_INET6, PROTOCOL.into(), packet_of_ipv6),
         (AF_INET6, IPPROTO_ICMPV6, message_of_icmpv6),
@@ -155,7 +158,7 @@ fn refusal(family: u16) -> Vec<u8> {
 /// was dropped. Without the policy the socket gets it.
 fn a_packet_that_the_policy_refuses_is_a_drop() -> TestResult {
     use narf_net::xfrm::sock::{IPV6_XFRM_POLICY, IP_XFRM_POLICY};
-    let kinds: [(u16, u32, i32, fn(u64)); 3] = [
+    let kinds: [(u16, u32, i32, Arrival); 3] = [
         (AF_INET, PROTOCOL.into(), IP_XFRM_POLICY, packet_of_ipv4),
         (AF_INET6, PROTOCOL.into(), IPV6_XFRM_POLICY, packet_of_ipv6),
         (
