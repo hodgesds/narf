@@ -713,7 +713,6 @@ mod tests {
     /// With the value 4 whoever prepares pages for a program outside a page fault has
     /// room made for them first, by the policy of each page: `mlock`, and a system call
     /// that fills pages before they are mapped.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_node_reclaim_makes_room_outside_a_fault() -> TestResult {
         use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
 
@@ -784,7 +783,6 @@ mod tests {
         }
         TestResult::Pass
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!(
         "memory/reclaim",
         smoke_node_reclaim_makes_room_outside_a_fault

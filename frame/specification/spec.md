@@ -180,7 +180,14 @@ device resume. PAT writes require matching readback; an establishment or S3
 restore failure stops before device access, while an absent PAT uses the
 conservative disabled table. On aarch64 `boot.S` (BSP) and `smp_entry.S` (each AP) write
 `MAIR_EL1 = 0x44F004FF`, `narf_arch::aarch64::mair::MAIR_EL1_VALUE`; indices
-0..=2 are unchanged and 3/4 add Normal-NC and Device-nGnRnE.
+0..=2 are unchanged and 3/4 add Normal-NC and Device-nGnRnE. Both also set
+`TCR_EL1.AS`, so that all bits of a 16-bit ASID count, and `TCR_EL1.HA` where
+`ID_AA64MMFR1_EL1.HAFDBS` is not zero, so that the CPU sets the access flag of a page
+that it uses (Linux `__cpu_setup`). On other CPUs the use takes
+an access flag fault, which `try_heal_user_abort` serves with
+`AddressSpace::serve_present_leaf`, as it does the first store after `MADV_FREE`:
+both are minor faults. An abort is served for its address without the tag in the top
+byte (`untagged_addr`), and one of cache maintenance is no store (`is_write_abort`).
 Before allocator donation, BSP initialization separately registers usable,
 kernel-image and ACPI reclaimable/NVS RAM for cache-alias checks. Generic
 Reserved ranges remain ambiguous and are not treated as RAM. Early and late
@@ -373,7 +380,7 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   It does not reclaim itself where it may not sleep, or with less than half of its
   kernel stack left. It writes to swap only for an access from user mode, or for a
   system call that waits with no lock held: a copy can be inside the driver of the
-  swap device. On x86_64 interrupts are on meanwhile. It runs with the rights and
+  swap device. Interrupts are on meanwhile. It runs with the rights and
   the allocation routing of the kernel (`KernelWorkScope`), since such a copy, or
   whoever allocates, can be a driver in its own domain.
   Each waiting fault links an entry from its own kernel stack into its NUMA

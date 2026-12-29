@@ -14,8 +14,7 @@
 //! `mm/rmap.c` `try_to_unmap_one` (anon-exclusive share and the MADV_FREE
 //! reference test), `mm/gup.c` `follow_page_pte` (`FOLL_TOUCH` dirtying).
 
-#[cfg(target_arch = "x86_64")]
-mod x86_64 {
+mod spaces {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
     // The racing-pin test drives `swap::__test_after_swap_commit`, which
@@ -33,8 +32,8 @@ mod x86_64 {
     use crate::mmu_notifier::{
         MmuInterval, MmuIntervalNotifier, MmuIntervalNotifierOps, MmuNotifierRange,
     };
+    use crate::paging::{flags_at, translate, PtFlags};
     use crate::vmstat::{events, VmEvent};
-    use crate::x86_64::paging::{flags_at, translate, PtFlags};
     use crate::{PhysAddr, VirtAddr};
 
     const PAGE: u64 = 0x1000;
@@ -354,11 +353,8 @@ mod x86_64 {
             return TestResult::Fail("pin D refused");
         };
         // SAFETY: the test's live root; the page lies in its bookkept region.
-        let remarked = unsafe {
-            crate::x86_64::paging::lazyfree_mark_4kb_local_range(space.root, va(BASE, 3), 1, |_| {
-                true
-            })
-        };
+        let remarked =
+            unsafe { crate::leaf::lazyfree_mark_4kb_range(space.root, va(BASE, 3), 1, |_| true) };
         if remarked != Ok(1) || !lazyfree(&space, va(BASE, 3)) {
             return TestResult::Fail("fixture re-mark of the pinned page");
         }

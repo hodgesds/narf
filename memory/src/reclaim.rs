@@ -2159,10 +2159,8 @@ impl ReclaimCtx {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct AnonWalk {
     /// Where the walk began, and where it goes on; `None` before the first scan.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) at: Option<(u64, u64)>,
     /// It passed the top of the address space and comes from below.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) wrapped: bool,
     /// It is back where it began: everything was looked at.
     pub done: bool,
@@ -2196,7 +2194,6 @@ impl AnonScan {
     };
 
     /// The counter for the pages that the scan looks at.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) fn tally(&self) -> crate::vmstat::ReclaimTally {
         let ctx = ReclaimCtx {
             flags: self.by,
@@ -2206,7 +2203,6 @@ impl AnonScan {
     }
 
     /// Whether to look at the page in frame `phys` at all.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) fn covers(&self, phys: PhysAddr) -> bool {
         self.node.is_none_or(|node| {
             // SAFETY: the kernel provides the topology hook, and `phys` is a page's.
@@ -2217,7 +2213,6 @@ impl AnonScan {
 
     /// Whether to take the page at `phys`, whose accessed bit was as given; `None` is a
     /// page without a leaf. One that is active stays for this time ([`crate::active`]).
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) fn takes(&self, phys: PhysAddr, accessed: Option<bool>) -> bool {
         accessed
             .is_some_and(|accessed| self.used || crate::active::may_go(self.memcg, phys, accessed))

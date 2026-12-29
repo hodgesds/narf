@@ -537,7 +537,6 @@ kernel_test_in!("shmem", smoke_shmem_pinned_pages_outlive_the_region);
 /// reference for the mapping, and the registry finds the segment by them. `SHM_RSS` and
 /// `SHM_SWP` say where they are. They go to swap and come back, but not while `SHM_LOCK`
 /// keeps them, and the segment leaves nothing behind.
-#[cfg(target_arch = "x86_64")]
 fn smoke_shmem_segment_pages_come_at_first_touch_and_go_to_swap() -> TestResult {
     use crate::{object_of, syscall_vtable};
     use narf_memory::shmem::{release_mapping, ShmemError};
@@ -610,7 +609,6 @@ fn smoke_shmem_segment_pages_come_at_first_touch_and_go_to_swap() -> TestResult 
         Ok(()) => TestResult::Pass,
     }
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!(
     "shmem",
     smoke_shmem_segment_pages_come_at_first_touch_and_go_to_swap

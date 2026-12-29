@@ -20,8 +20,7 @@
 //! leaf has been replaced: any CPU store that raced the unmap lands in the
 //! frame exactly like that before the shootdown completes.
 
-#[cfg(target_arch = "x86_64")]
-mod x86_64 {
+mod spaces {
     use alloc::sync::Arc;
     use alloc::vec::Vec;
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -33,8 +32,8 @@ mod x86_64 {
     use crate::mmu_notifier::{
         MmuInterval, MmuIntervalNotifier, MmuIntervalNotifierOps, MmuNotifierRange,
     };
+    use crate::paging::{flags_at, translate};
     use crate::swap::{SwapBackend, SwapError, SwapSlot};
-    use crate::x86_64::paging::{flags_at, translate};
     use crate::zpool::ZPAGE_SIZE;
     use crate::{AddressSpaceError, PhysAddr, VirtAddr, ZramBackend};
 
@@ -439,6 +438,7 @@ mod x86_64 {
         {
             hook_fail("materialize mapped a frame a swap batch still held");
         }
+        #[cfg(target_arch = "x86_64")]
         // SAFETY: the fixture's live root; the refusal must come first, so
         // the destination is never installed.
         if unsafe {

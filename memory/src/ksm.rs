@@ -1015,7 +1015,6 @@ pub fn unshare_range(aspace: &AddressSpace, base: u64, len: u64) -> Result<(), K
 /// be mapped anywhere. Any other belongs to the area that has it first, and to those of its
 /// forks. That a KSM page had one slot for areas that have nothing to do with each other is
 /// no reason for them to share memory now: ksmd looks whether to merge them again.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn needs_copy(page: &CachedPage, place: AnonPlace) -> bool {
     if is_merged(page.phys()) {
         return run() & KSM_RUN_UNMERGE != 0 || ksm_pages::node_of(page.phys()).is_none();

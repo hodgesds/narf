@@ -94,7 +94,8 @@ x86 domain-enforcer encoding and keeping domain tags disjoint from processes.
 
 Each `AddressSpace::new_for_user` reserves one lifetime tag from 17 through the
 architectural maximum (4095 on x86_64; the maximum encoded by
-`ID_AA64MMFR0_EL1.ASIDBits` on aarch64). On x86_64, boot enables CR4.PCIDE on
+`ID_AA64MMFR0_EL1.ASIDBits` on aarch64, where every CPU sets `TCR_EL1.AS` to
+use as many bits as it has). On x86_64, boot enables CR4.PCIDE on
 the BSP and every AP independently of the domain backend, then enables process
 PCIDs only if every online CPU also advertises INVPCID. This all-CPU gate makes
 a nonzero process PCID uniformly installable and retireable; otherwise every

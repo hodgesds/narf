@@ -1047,7 +1047,8 @@ pub trait SwapBackend: Send + Sync {
 /// write takes it out or copies it; hence the region of a page that came back from swap is
 /// marked `COW`. A page that one mapping alone needs is writable there: it goes back to its
 /// slot only if the leaf shows that nobody wrote to it, and leaves the cache before `fork`
-/// shares it.
+/// shares it. On aarch64, whose leaves do not tell, it comes back read-only
+/// (`paging::NOTES_WRITES`).
 /// Slot, count of entries and page are changed under one lock. A page is read with no
 /// lock held, and whoever meets it meanwhile waits. A page that cannot be read is
 /// `SwapError::Io`, and `AddressSpaceError::Bus` for each access.
@@ -1429,8 +1430,8 @@ impl UserPagePin {
 ///   - migrate::migrate_frame returns MigrateError::Pinned for a pinned
 ///     frame, single- or multi-owner, and repoint_shared_page refuses a
 ///     pinned source under the owner's region lock.
-/// These reclaim paths are x86_64-only; aarch64 MADV_FREE is eager
-/// MADV_DONTNEED.
+/// All of this holds on x86_64 and aarch64 alike, but for compaction, which is
+/// x86_64 only.
 
 // ── Interval notifiers over user ranges (`mmu_notifier`) ─────────────────
 // Linux mm/mmu_notifier.c interval API for device mirrors of user memory.
@@ -1758,6 +1759,24 @@ impl aarch64::paging::PtFlags {
     pub const ATTR_NORMAL_NC: PtFlags;     // AttrIndx 3
     pub const ATTR_DEVICE_NGNRNE: PtFlags; // AttrIndx 4
     pub const ATTR_MASK: PtFlags;          // bits 4:2
+    pub const NOT_GLOBAL: PtFlags;         // nG, bit 11: in every user leaf
+    pub const OLD: PtFlags;                // to map_4kb_scatter_range: no access flag
+}
+
+// What both architectures' `PtFlags` have for the leaves of user pages; `memory/src/leaf.rs`
+// holds the steps on them, which are the same for both.
+impl PtFlags {
+    pub const ACCESSED: PtFlags;   // A (bit 5) / AF (bit 10)
+    pub const LAZYFREE: PtFlags;   // software: given up with MADV_FREE
+    pub const UNWRITTEN: PtFlags;  // software marks that say "not written since"
+    pub const USER_RW: PtFlags;
+    pub const fn read_only(self) -> PtFlags;
+    pub const fn may_write(self) -> bool;
+}
+impl AddressSpace {
+    /// aarch64: the fault of an access that found the leaf there, with its access flag
+    /// clear or without the right to be written. Returns whether a store may go on.
+    pub fn serve_present_leaf(&self, vaddr: VirtAddr, write: bool) -> bool;
 }
 
 pub enum FutureLockPolicy { None, Eager, OnFault }
@@ -2600,7 +2619,8 @@ pub unsafe fn aarch64::paging::map_4kb_scatter_range(
 
 /// Rewrite a contiguous scatter-backed aarch64 run under one root lock. All
 /// old leaves are cleared and invalidated before any replacement is installed;
-/// zero backing entries remain lazy holes.
+/// zero backing entries remain lazy holes. A leaf that keeps its frame keeps its
+/// access flag, set or clear (`pte_modify`).
 pub unsafe fn aarch64::paging::rewrite_4kb_scatter_range(
     root: PhysAddr,
     base: VirtAddr,
@@ -3967,7 +3987,7 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   every unpublished frame and returns the allocator's exact reclaim ticket;
   the fault path restores `Loading -> Swapped`, parks, and retries the batch
   only after that ticket's kswapd cycle completes.
-- Live anonymous-private x86_64 swap uses region-table transitions
+- Live anonymous-private swap uses region-table transitions
   `Evicting -> Swapped -> Loading -> Resident`. Publication transfers the
   corresponding `Region::phys` ownership after the backend write and before
   any frame is freed; page-in republishes Region ownership before retiring
@@ -4160,6 +4180,31 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   break-before-make across the whole run: the invalidate barrier sequence
   completes before replacement descriptors are stored, and one publication
   barrier makes the replacement run visible.
+- User leaves are not global (nG), so a translation is found only under the ASID it
+  was made for, and `TLBI ASIDE1IS` retires all of an address space's.
+- A swap entry is a leaf that is not valid, laid out as `__swp_entry` of Linux: the
+  type in bits 10:6, the offset in bits 61:12, and bit 4 set, which Linux leaves
+  free, so that no entry is zero. Bits 3:0 and 11 stay clear: 1:0 make it invalid,
+  and the others are marks of Linux's (exclusive, userfaultfd, present-invalid).
+  Swap-out exchanges the valid leaf for the entry atomically, then invalidates the
+  address space's ASID on every CPU and waits for it, and only then reads the
+  frame: this is the break of break-before-make. Swap-in stores a valid leaf over
+  an invalid one, which no TLB caches, and publishes it with one `DSB ISHST` /
+  `ISB`; if the page can be executed, its contents reach the instruction caches
+  first (`__sync_icache_dcache`).
+- The access flag is what ages a page (`ptep_test_and_clear_young`). A leaf is
+  mapped with it set; reclaim and `clear_refs` clear it, and reclaim then sends a
+  `TLBI VAALE1IS` without waiting for it (`__ptep_clear_flush_young`).
+  The next use sets it again: the CPU does so itself where `TCR_EL1.HA` is on
+  (`ID_AA64MMFR1_EL1.HAFDBS`), and elsewhere the access flag fault does, through
+  `AddressSpace::serve_present_leaf`. A translation whose flag is clear is never
+  cached, so setting it needs no invalidation. Pages that a fault maps beside its
+  own have it clear if the CPU can set it (`arch_wants_old_prefaulted_pte`).
+- There is no dirty bit in use: a leaf counts as written while it is writable.
+  `MADV_FREE` therefore makes a leaf read-only with the `LAZYFREE` mark (bit 55,
+  ignored by the hardware). The first store faults, and `serve_present_leaf` takes
+  the mark away and gives the right to write back; more rights for the same frame
+  need no break-before-make. Block leaves are neither aged nor swapped.
 - MTE: memory tag is 4 bits, stored in the top byte of the address plus
   tag storage. We assign one tag per domain.
 - MAIR_EL1 = `0x44F004FF` (`narf_arch::aarch64::mair`): Normal, Device-nGnRE,

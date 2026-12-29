@@ -3085,7 +3085,6 @@ fn memcg_limit_hit(node: usize, id: u32, pid: u64, bytes: u64) -> FrameAllocErro
 /// `ahead` is the page's distance from the one that is needed. A page that is
 /// only read ahead does not have its cgroup reclaimed when that is at its
 /// `memory.max`.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn alloc_swapped_in(id: u32, ahead: usize) -> Result<PhysFrame, FrameAllocError> {
     let needed = ahead == 0;
     let node = current_cpu_node();
@@ -4877,9 +4876,8 @@ pub fn drain_compaction_gated() -> u64 {
 }
 
 /// If a higher-order allocation failed, run synchronous direct compaction on
-/// `node` and retry the allocation once. x86_64 only — migration needs the rmap
-/// and accessed-bit machinery that aarch64 lacks; other arches pass the result
-/// through unchanged.
+/// `node` and retry the allocation once. x86_64 only, as the migration of pages
+/// (`relocate_page`) is; other arches pass the result through unchanged.
 #[cfg(target_arch = "x86_64")]
 fn retry_after_direct_compaction(
     r: Result<PhysFrame, FrameAllocError>,

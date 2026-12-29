@@ -14,8 +14,9 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{swap_out_of_all, AddressSpace, LateUser, SharedSwapOut};
 use crate::address_space::{AddressSpaceError, Region, RegionPerms, UserPagePin};
+use crate::leaf::__set_accessed_for_test;
+use crate::paging::{flags_at, translate};
 use crate::reclaim::AnonScan;
-use crate::x86_64::paging::{__set_accessed_for_test, translate, PtFlags};
 use crate::{PhysAddr, VirtAddr, ZramBackend};
 
 const PAGE: u64 = 0x1000;
@@ -152,9 +153,9 @@ fn smoke_swap_shared_page_leaves_every_owner() -> TestResult {
         )?;
         for space in both {
             // SAFETY: the fixture's live root.
-            let flags = unsafe { crate::x86_64::paging::flags_at(space.root, at) };
+            let flags = unsafe { flags_at(space.root, at) };
             check(
-                flags.is_some_and(|flags| !flags.contains(PtFlags::WRITABLE)),
+                flags.is_some_and(|flags| !flags.may_write()),
                 "swap-in shared a writable frame",
             )?;
         }

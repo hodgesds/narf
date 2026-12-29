@@ -285,6 +285,9 @@ pub unsafe fn aarch64::mmio::{read_u32, write_u32, read_u8, write_u8};
 pub unsafe fn aarch64::sysreg::read_ttbr0_el1() -> u64;
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn aarch64::sysreg::write_ttbr0_el1(value: u64);
+/// Whether this CPU sets access flags itself (`TCR_EL1.HA`, `cpu_has_hw_af`).
+#[cfg(target_arch = "aarch64")]
+pub fn aarch64::sysreg::hw_access_flag() -> bool;
 
 /// Full-register SMCCC conduit (DEN0028E §2.6) for SiP firmware services
 /// that use more than `x0..x3` (Qualcomm SCM: `x1` arginfo, `x2..x5`
