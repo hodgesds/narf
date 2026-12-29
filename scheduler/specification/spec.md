@@ -889,6 +889,9 @@ pub mod lock_order {                             // for narf_lib::lockdep
   `SleepingLock` and `rtnl_lock` use it. It is empty in a kernel that does not
   check. `lock_order::RECLAIM_CLASS` puts reclaim into that order as a class of its
   own (Linux `fs_reclaim`), for `narf_memory::slowpath`.
+- `current_is_realtime()` says of the running task whether it has a real-time or a
+  deadline policy (Linux `rt_or_dl_task(current)`), without a lock: `narf_memory` asks
+  under its own.
 - The memalloc scopes on a CPU are those of the stack that runs. A task takes its own
   along when it gives up the CPU and when the timer takes it, and a round of tasks
   that is polled on top of a wait begins without those of the waiter. Pumps and timer

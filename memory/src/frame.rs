@@ -2800,6 +2800,20 @@ fn reserve_permits(
     reserve_permits_zoned(ctx, node, default_zone(), pages, true)
 }
 
+/// `claim` for a caller that leaves the reserve below `min` alone. A task with a real-time
+/// or a deadline policy may have half of that (`ALLOC_MIN_RESERVE` in
+/// `alloc_flags_slowpath`).
+#[inline]
+fn claim_above_min(min: u64, claim: impl Fn(u64) -> Option<ReserveClaim>) -> Option<ReserveClaim> {
+    claim(min).or_else(|| {
+        if crate::slowpath::is_realtime() {
+            claim(min - min / 2)
+        } else {
+            None
+        }
+    })
+}
+
 /// Zone-aware central reserve gate. The watermarks consulted are the
 /// REQUESTED zone's. The request draws from the zone the early-phys ceiling
 /// maps it to: while the ceiling is in force a Normal request is served
@@ -2835,20 +2849,22 @@ fn reserve_permits_zoned(
     if flags.contains(crate::context::AllocFlags::ATOMIC) {
         return Ok(ReserveClaim::INERT);
     }
-    let floor = if ctx.may_use_reserve() {
-        atomic_reserve_floor(zone)
-    } else {
-        crate::reclaim::watermark_min_zone(zone)
+    let claim = |floor| {
+        if any_zone {
+            claim_zone_headroom(zone, pages, floor)
+        } else {
+            try_reserve_claim_on(
+                &RESERVE_CLAIMS[zone.index()],
+                || zone_free(zone) as u64,
+                pages,
+                floor,
+            )
+        }
     };
-    let claim = if any_zone {
-        claim_zone_headroom(zone, pages, floor)
+    let claim = if ctx.may_use_reserve() {
+        claim(atomic_reserve_floor(zone))
     } else {
-        try_reserve_claim_on(
-            &RESERVE_CLAIMS[zone.index()],
-            || zone_free(zone) as u64,
-            pages,
-            floor,
-        )
+        claim_above_min(crate::reclaim::watermark_min_zone(zone), claim)
     };
     if let Some(claim) = claim {
         return Ok(claim);
@@ -2910,18 +2926,21 @@ fn reserve_permits_strict(ctx: AllocContext, node: usize) -> Result<ReserveClaim
     if crate::reclaim::under_low_watermark_node(node) {
         crate::reclaim::wake_kswapd(node);
     }
-    let floor = if ctx.may_use_reserve() {
-        atomic_reserve_floor(zone).min(crate::reclaim::watermark_min_node_zone(node, zone) / 4)
-    } else {
-        crate::reclaim::watermark_min_node_zone(node, zone)
+    let min = crate::reclaim::watermark_min_node_zone(node, zone);
+    let claim = |floor| {
+        try_reserve_claim_on(
+            &RESERVE_CLAIMS_NODE[node][zone.index()],
+            || node_zone_free(node, zone) as u64,
+            1,
+            floor,
+        )
     };
-    try_reserve_claim_on(
-        &RESERVE_CLAIMS_NODE[node][zone.index()],
-        || node_zone_free(node, zone) as u64,
-        1,
-        floor,
-    )
-    .ok_or_else(|| {
+    let claim = if ctx.may_use_reserve() {
+        claim(atomic_reserve_floor(zone).min(min / 4))
+    } else {
+        claim_above_min(min, claim)
+    };
+    claim.ok_or_else(|| {
         crate::reclaim::request_reclaim(node, 1);
         FrameAllocError::Exhausted
     })

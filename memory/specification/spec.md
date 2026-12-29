@@ -961,11 +961,14 @@ pub fn direct_reclaim::set_in_place_hook(hook: fn(InPlaceFor, &mut dyn FnMut()))
 /// have made room. A process that was killed may be waiting for what it holds, and gives
 /// its memory back only when its tasks have ended; so after `oom::VICTIM_NS` the task has a
 /// page below the mark.
+/// A task with a real-time or a deadline policy that may sleep has a page above half of the
+/// `min` mark before it waits or is refused, for the kernel and for programs
+/// (`ALLOC_MIN_RESERVE`, `alloc_flags_slowpath`).
 /// Where not even half of the `min` reserve is left, the task waits for kswapd in one round
 /// and reclaims in the next all the same.
 /// After 10 seconds in one allocation the log says so.
 pub const slowpath::COSTLY_ORDER: u8 = 3;
-pub struct slowpath::Waiter { /* fn pointers: may_wait, is_dying, reclaim, pause, writes,
+pub struct slowpath::Waiter { /* fn pointers: may_wait, is_dying, is_realtime, reclaim, pause, writes,
                                  kill, deadlocked, now, stalled */ }
 pub fn slowpath::install_waiter(waiter: Option<&'static Waiter>) -> Option<&'static Waiter>;
 /// The lock class of reclaim (`fs_reclaim_acquire`, `might_alloc`), in a kernel that checks

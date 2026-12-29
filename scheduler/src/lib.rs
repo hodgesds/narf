@@ -3479,6 +3479,17 @@ pub(crate) fn current_priority(cpu: usize) -> CurrentPriority {
     .unwrap_or(CurrentPriority::Unknown)
 }
 
+/// Whether the task that runs on this CPU has a real-time or a deadline policy, or for now
+/// the priority of one (Linux `rt_or_dl_task(current)`). Takes no lock.
+pub fn current_is_realtime() -> bool {
+    let current =
+        narf_lib::sync::without_interrupts(|| current_priority(narf_lib::percpu::current_cpu()));
+    matches!(
+        current,
+        CurrentPriority::Known(SchedClass::Realtime | SchedClass::Deadline, _)
+    )
+}
+
 /// The reading side of the [`CurrentSched`] seqlock: `read` of `cpu`'s
 /// snapshot, from any CPU, if it is one whole snapshot and names `running`,
 /// the task that `CURRENT_TASK` says runs there.

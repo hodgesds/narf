@@ -590,6 +590,7 @@ pub(crate) static KERNEL_MEMORY: narf_memory::slowpath::Waiter = narf_memory::sl
         narf_userspace::handlers::current_task_fatal_signal_pending()
             || narf_userspace::handlers::current_process_exiting()
     },
+    is_realtime: narf_scheduler::current_is_realtime,
     reclaim: reclaim_for_the_kernel,
     pause,
     writes: narf_userspace::oom::unwritten_file_pages,

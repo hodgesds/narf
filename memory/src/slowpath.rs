@@ -20,6 +20,9 @@
 //! which is what the others leave alone for them. So has reclaim itself, down to the
 //! last page.
 //!
+//! A task with a real-time or a deadline policy has the upper half of the reserve before it
+//! waits, for memory of the kernel and of programs (`alloc_flags_slowpath`).
+//!
 //! What reclaim for the allocation may enter is said by the scopes around it.
 //!
 //! | Scope | Clean pages | Swap | Caches of filesystems, OOM killer |
@@ -86,6 +89,9 @@ pub struct Waiter {
     /// Whether it was killed or exits, so that its memory comes back once it goes on
     /// (`task_will_free_mem`).
     pub is_dying: fn() -> bool,
+    /// Whether it has a real-time or a deadline policy (`rt_or_dl_task`). Asked under any
+    /// lock.
+    pub is_realtime: fn() -> bool,
     /// Reclaim with the rights of the kernel, as far as its stack allows.
     pub reclaim: fn(&mut dyn FnMut(Caller)),
     /// Sleep until the cycle of the ticket is over, for so many milliseconds at most.
@@ -129,6 +135,13 @@ pub(crate) fn waiter() -> Option<&'static Waiter> {
 /// Whether the caller may wait for memory, and is killed or exits.
 pub(crate) fn is_dying() -> bool {
     waiter().is_some_and(|waiter| (waiter.is_dying)())
+}
+
+/// Whether the caller may sleep, but is a task with a real-time or a deadline policy.
+pub(crate) fn is_realtime() -> bool {
+    // SAFETY: as in `install_waiter`.
+    let waiter = unsafe { WAITER.load(Ordering::Acquire).as_ref() };
+    context::alloc_flags().may_wait() && waiter.is_some_and(|waiter| (waiter.is_realtime)())
 }
 
 /// What is to be had.
@@ -359,6 +372,7 @@ mod tests {
     const COUNTS: Waiter = Waiter {
         may_wait: || true,
         is_dying: || false,
+        is_realtime: || false,
         reclaim: |_| {
             RECLAIMS.fetch_add(1, Ordering::Relaxed);
         },
@@ -656,6 +670,73 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/slowpath", smoke_slowpath_is_for_those_who_may_sleep);
+
+    /// With half of the reserve left a task with a real-time policy has a page at once,
+    /// where another one reclaims first, or is refused.
+    fn smoke_slowpath_realtime_has_half_of_the_reserve() -> TestResult {
+        use core::sync::atomic::AtomicBool;
+
+        use crate::frame::{alloc_frame, alloc_user_frame, free_frame, zone_free};
+
+        const ZONES: [Zone; 2] = [Zone::Dma32, Zone::Normal];
+        static MARKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        static CPU: AtomicUsize = AtomicUsize::new(usize::MAX);
+        static REALTIME: AtomicBool = AtomicBool::new(false);
+        fn is_here() -> bool {
+            narf_lib::percpu::current_cpu() == CPU.load(Ordering::Relaxed)
+        }
+        fn lower() {
+            for (zone, mark) in ZONES.into_iter().zip(&MARKS) {
+                swap_min(zone, mark.load(Ordering::Relaxed));
+            }
+        }
+        static HELPS: Waiter = Waiter {
+            may_wait: is_here,
+            is_realtime: || is_here() && REALTIME.load(Ordering::Relaxed),
+            reclaim: |_| {
+                RECLAIMS.fetch_add(1, Ordering::Relaxed);
+                lower();
+            },
+            ..COUNTS
+        };
+        // Whether a page for a program came, one for the kernel, and after how many passes
+        // of reclaim.
+        let pages = || {
+            RECLAIMS.store(0, Ordering::Relaxed);
+            for (zone, mark) in ZONES.into_iter().zip(&MARKS) {
+                // What is free is below it and above half of it.
+                let before = swap_min(zone, zone_free(zone) as u64 * 3 / 2);
+                mark.store(before, Ordering::Relaxed);
+            }
+            let of_a_program = alloc_user_frame().map(free_frame).is_ok();
+            let of_the_kernel = alloc_frame().map(free_frame).is_ok();
+            lower();
+            (
+                of_a_program,
+                of_the_kernel,
+                RECLAIMS.load(Ordering::Relaxed),
+            )
+        };
+        CPU.store(narf_lib::percpu::current_cpu(), Ordering::Relaxed);
+        let before = install_waiter(Some(&HELPS));
+        let others = pages();
+        REALTIME.store(true, Ordering::Relaxed);
+        let realtime = pages();
+        REALTIME.store(false, Ordering::Relaxed);
+        install_waiter(before);
+        CPU.store(usize::MAX, Ordering::Relaxed);
+        if others != (false, true, 1) {
+            return TestResult::Fail("the reserve is open to everybody");
+        }
+        if realtime != (true, true, 0) {
+            return TestResult::Fail("a real-time task has no part of the reserve");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "memory/slowpath",
+        smoke_slowpath_realtime_has_half_of_the_reserve
+    );
 
     /// With hardly anything left a task waits for kswapd first, and then reclaims itself:
     /// a round that only waited is no sign that nothing can be freed.
