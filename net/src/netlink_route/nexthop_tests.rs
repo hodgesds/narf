@@ -80,11 +80,15 @@ pub(super) fn del(net_ns_id: u64, id: u32) -> i32 {
     request_in(net_ns_id, RTM_DELNEXTHOP, 0, &body)
 }
 
+/// The port of who asks for [`answers`].
+pub(super) const PORT: u32 = 77;
+
 /// The answers to a request.
 pub(super) fn answers(net_ns_id: u64, msg_type: u16, flags: u16, body: &[u8]) -> Vec<Vec<u8>> {
     let request = frame_message(msg_type, NLM_F_REQUEST | flags, 9, 0, body);
     let options = ReplyOptions {
         net_admin: true,
+        portid: PORT,
         ..ReplyOptions::default()
     };
     build_replies_with_options_in(net_ns_id, &request, None, options).unwrap_or_default()

@@ -205,8 +205,8 @@ fn parse_nested<'a>(
     Ok(Some(Attrs { request, tb }))
 }
 
-/// Apply an RTM_NEWNEXTHOP or RTM_DELNEXTHOP. The listeners are told what changed;
-/// returns the same messages, for a sender with NLM_F_ECHO.
+/// Apply an RTM_NEWNEXTHOP or RTM_DELNEXTHOP. The listeners are told what changed, and
+/// a sender with NLM_F_ECHO by the answers that this returns.
 #[inline(never)]
 pub(super) fn change(
     request: &[u8],
@@ -219,12 +219,12 @@ pub(super) fn change(
         return Err(EPERM);
     }
     let net_ns_id = authority.net_ns_id;
+    let sender = &authority.sender;
     let mut told = Vec::new();
     // `nexthop_notify`.
-    let mut tell = |shown: &Shown, msg_type: u16| {
+    let tell = |shown: &Shown, msg_type: u16, told: &mut Vec<Vec<u8>>| {
         let message = build(shown, msg_type, hdr.flags, hdr.seq, 0);
-        super::multicast(net_ns_id, NEXTHOP_GROUP, &message);
-        told.push(message);
+        sender.notify(net_ns_id, NEXTHOP_GROUP, message, told);
     };
     if hdr.msg_type == RTM_NEWNEXTHOP {
         let attrs = parse(request, &NEW_POLICY, msg)?;
@@ -245,11 +245,11 @@ pub(super) fn change(
             accepted.map_err(|refusal| explained(refusal, msg))?;
         }
         let shown = nexthop::insert(net_ns_id, config, super::room_in(net_ns_id), msg)?;
-        tell(&shown, RTM_NEWNEXTHOP);
+        tell(&shown, RTM_NEWNEXTHOP, &mut told);
         if !users.is_empty() {
             crate::route::objects_changed(net_ns_id);
             crate::ipv6::route::objects_changed(net_ns_id);
-            super::via_nexthop::tell_replaced(net_ns_id, &users);
+            super::via_nexthop::tell_replaced(net_ns_id, &users, sender, &mut told);
         }
         if let Some(dev) = dev {
             nexthop::recheck_device(net_ns_id, &dev);
@@ -268,7 +268,7 @@ pub(super) fn change(
             } else {
                 RTM_NEWNEXTHOP
             };
-            tell(&object.shown, msg_type);
+            tell(&object.shown, msg_type, &mut told);
         }
         nexthop::forget_routes(net_ns_id, &changed);
     }

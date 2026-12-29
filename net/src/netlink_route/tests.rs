@@ -1358,6 +1358,7 @@ fn delegated_admin_can_set_mtu_but_unprivileged_socket_gets_eperm() -> narf_kern
             strict_check: false,
             net_admin: false,
             nets: None,
+            portid: 0,
         },
     )
     .unwrap();

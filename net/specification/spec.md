@@ -1586,6 +1586,13 @@ handle delegated for one interface neither adds, replaces nor deletes such a
 route. LINUX-GAP: tunnels (RTA_ENCAP) and gateways of the other family (RTA_VIA)
 are `EOPNOTSUPP`.
 
+**Who hears of a change** (`nlmsg_notify`). The messages about the routes, rules, IPv4
+addresses, namespace ids and next hop objects that a request changed have the port of
+its sender and its sequence number. With NLM_F_ECHO the sender gets them as answers,
+before the ACK, and does not hear them as a listener too; so it is for a device that the
+request made or deleted. Messages about neighbours, IPv6 addresses and a device that
+only changed name nobody and are not echoed, as in Linux.
+
 **Next hop objects** (`nexthop`, `ip nexthop`). RTM_NEWNEXTHOP makes one with a
 number of the namespace, or the next free one if it asks for none: a device with or
 without a gateway, a blackhole, the other end of a tunnel (NHA_FDB), or a group of
@@ -1599,8 +1606,7 @@ objects of a device that is set down, loses its carrier or is unregistered
 (`nh_netdev_event`), without a message, and all with their namespace. RTM_GETNEXTHOP
 answers for one number, or dumps them in the order of these, by family, device,
 master (NHA_MASTER) or groups alone (NHA_GROUPS), with the packets of each member if
-asked (NHA_OP_FLAGS). RTNLGRP_NEXTHOP hears of what is made, changed and deleted, and
-so does a sender with NLM_F_ECHO. All but the reading needs CAP_NET_ADMIN over the
+asked (NHA_OP_FLAGS). RTNLGRP_NEXTHOP hears of what is made, changed and deleted. All but the reading needs CAP_NET_ADMIN over the
 namespace. An object counts towards the 65536 addresses, routes and rules that a
 namespace other than the initial one has at most, and so does each member of a group.
 LINUX-GAP: tunnels (NHA_ENCAP) are `EOPNOTSUPP`.

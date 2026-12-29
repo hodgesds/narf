@@ -3061,6 +3061,7 @@ fn rtnl_dellink(
         net_admin: true,
         net_ns_id: net.net_ns_id,
         nets: authority.nets,
+        sender: authority.sender,
     });
     let own = authority.net_ns_id;
     let authority = there.as_ref().unwrap_or(authority);
@@ -3083,7 +3084,7 @@ fn rtnl_dellink(
             let event = link_message(net_ns_id, &dev, RTM_DELLINK);
             dellink(&dev)?;
             if net_ns_id == own {
-                events.extend(event);
+                events.extend(event.map(|event| authority.sender.stamp_link(event)));
             } else if let Some((group, message)) = event {
                 multicast(net_ns_id, group, &message);
             }
@@ -3150,6 +3151,77 @@ struct MutationAuthority<'a> {
     net_admin: bool,
     net_ns_id: u64,
     nets: Option<&'a dyn link_ops::LinkNets>,
+    sender: Sender,
+}
+
+/// Whose request makes a change (`struct nl_info`).
+#[derive(Clone, Copy, Debug, Default)]
+struct Sender {
+    portid: u32,
+    seq: u32,
+    /// NLM_F_ECHO (`nlmsg_report`): it is told by an answer, and not as a listener too.
+    report: bool,
+}
+
+impl Sender {
+    fn stamp(&self, message: &mut [u8]) {
+        message[8..12].copy_from_slice(&self.seq.to_ne_bytes());
+        message[12..16].copy_from_slice(&self.portid.to_ne_bytes());
+    }
+
+    /// The message about a device that it made or deleted, which names it only if it is
+    /// to be told (`rtmsg_ifinfo_build_skb`).
+    fn stamp_link(&self, mut event: (u32, Vec<u8>)) -> (u32, Vec<u8>) {
+        if self.report {
+            self.stamp(&mut event.1);
+        }
+        event
+    }
+
+    /// `nlmsg_notify`: tell the listeners, and with NLM_F_ECHO the sender by an answer
+    /// in place of that.
+    fn notify(
+        &self,
+        net_ns_id: u64,
+        group_mask: u32,
+        mut message: Vec<u8>,
+        answers: &mut Vec<Vec<u8>>,
+    ) {
+        /// No receive queue has room for more.
+        const ANSWERS: usize = 1 << 16;
+        self.stamp(&mut message);
+        if !self.report {
+            multicast(net_ns_id, group_mask, &message);
+            return;
+        }
+        let sink = *ROUTE_REPORT_SINK.lock();
+        match sink {
+            Some(sink) => sink(net_ns_id, group_mask, &message, self.portid),
+            None => multicast(net_ns_id, group_mask, &message),
+        }
+        if answers.len() < ANSWERS {
+            answers.push(message);
+        }
+    }
+}
+
+/// Whether the message about a change has the port and the sequence number of whoever
+/// asked for it. Those about neighbours and IPv6 addresses have none
+/// (`__neigh_notify`, `inet6_ifa_notify`), and links see to it themselves.
+fn names_sender(message: &[u8]) -> bool {
+    match parse_hdr(message).map(|hdr| hdr.msg_type) {
+        Some(RTM_NEWROUTE | RTM_DELROUTE | RTM_NEWRULE | RTM_DELRULE) => true,
+        Some(RTM_NEWNSID | RTM_DELNSID) => true,
+        Some(RTM_NEWADDR | RTM_DELADDR) => message.get(NLMSG_HDRLEN) == Some(&AF_INET),
+        _ => false,
+    }
+}
+
+/// Whether the sender with port `portid` of `request` got the notification `message` by
+/// an answer, and does not hear it as a listener (`nlmsg_notify`).
+pub fn is_echoed(request: &[u8], message: &[u8], portid: u32) -> bool {
+    let echo = parse_hdr(request).is_some_and(|hdr| hdr.flags & NLM_F_ECHO != 0);
+    echo && portid != 0 && message.get(12..16) == Some(&portid.to_ne_bytes()[..])
 }
 
 impl MutationAuthority<'_> {
@@ -3346,7 +3418,11 @@ fn apply_mutation(
                 // `register_netdevice`'s RTM_NEWLINK for the new device.
                 match target_ns {
                     Some(net_ns_id) => rtmsg_ifinfo(net_ns_id, &name, RTM_NEWLINK),
-                    None => events.extend(link_message(authority.net_ns_id, &name, RTM_NEWLINK)),
+                    None => {
+                        // `rtnl_configure_link`.
+                        let event = link_message(authority.net_ns_id, &name, RTM_NEWLINK);
+                        events.extend(event.map(|event| authority.sender.stamp_link(event)));
+                    }
                 }
                 return Ok(());
             };
@@ -4220,6 +4296,9 @@ pub struct ReplyOptions<'a> {
     /// Resolves the network namespaces that a link request names; without it
     /// such a request is -EINVAL.
     pub nets: Option<&'a dyn link_ops::LinkNets>,
+    /// The sender's port, which the messages about its changes have as `nlmsg_pid`; 0
+    /// for none. With NLM_F_ECHO these are among the replies too.
+    pub portid: u32,
 }
 
 pub fn build_replies_with_options(
@@ -4330,33 +4409,42 @@ pub fn build_replies_and_notifications_in(
                 net_admin: options.net_admin,
                 net_ns_id,
                 nets: options.nets,
+                sender: Sender {
+                    portid: options.portid,
+                    seq: hdr.seq,
+                    report: hdr.flags & NLM_F_ECHO != 0,
+                },
             };
             let mut msg = None;
             let mut events = Vec::new();
             let result = if matches!(hdr.msg_type, RTM_NEWNEXTHOP | RTM_DELNEXTHOP) {
-                // The listeners are told by it. LINUX-GAP: NLM_F_ECHO of the others.
-                nexthop::change(request, &hdr, &authority, &mut msg).map(|told| {
-                    if hdr.flags & NLM_F_ECHO != 0 {
-                        replies.extend(told);
-                    }
-                })
+                // The listeners are told by it.
+                let told = nexthop::change(request, &hdr, &authority, &mut msg);
+                told.map(|answers| replies.extend(answers))
             } else {
                 apply_mutation(request, &authority, &mut msg, &mut events)
             };
             match result {
                 Ok(()) => {
+                    let has_events = matches!(
+                        hdr.msg_type,
+                        RTM_NEWLINK | RTM_SETLINK | RTM_DELLINK | RTM_NEWNSID
+                    ) || !events.is_empty();
+                    if !has_events {
+                        events.extend(request_notification(net_ns_id, request, &hdr));
+                    }
+                    for (_, message) in &mut events {
+                        if names_sender(message) {
+                            authority.sender.stamp(message);
+                        }
+                        if is_echoed(request, message, options.portid) {
+                            replies.push(message.clone());
+                        }
+                    }
                     if wants_ack {
                         replies.push(build_ack(hdr.seq, request));
                     }
-                    if matches!(
-                        hdr.msg_type,
-                        RTM_NEWLINK | RTM_SETLINK | RTM_DELLINK | RTM_NEWNSID
-                    ) || !events.is_empty()
-                    {
-                        notifications.extend(events);
-                    } else {
-                        notifications.extend(request_notification(net_ns_id, request, &hdr));
-                    }
+                    notifications.extend(events);
                 }
                 Err(errno) => {
                     // A device that moved before a later change failed.
@@ -4473,6 +4561,18 @@ pub type RouteEventSink = fn(net_ns_id: u64, group_mask: u32, message: &[u8]);
 
 static ROUTE_EVENT_SINK: narf_lib::sync::IrqSafeSpinLock<Option<RouteEventSink>> =
     narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Delivery for a multicast about the change that the socket with port `except` asked
+/// for: as [`RouteEventSink`], but not to that one.
+pub type RouteReportSink = fn(net_ns_id: u64, group_mask: u32, message: &[u8], except: u32);
+
+static ROUTE_REPORT_SINK: narf_lib::sync::IrqSafeSpinLock<Option<RouteReportSink>> =
+    narf_lib::sync::IrqSafeSpinLock::new(None);
+
+/// Install the sink for [`RouteReportSink`].
+pub fn install_report_sink(sink: RouteReportSink) {
+    *ROUTE_REPORT_SINK.lock() = Some(sink);
+}
 
 /// Install the kernel-originated multicast sink, returning the previous one
 /// so an in-kernel test that captures events can restore the socket layer's.

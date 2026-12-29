@@ -15,7 +15,7 @@ use narf_lib::tcb_arena::TcbArc;
 use super::nexthop::{explained, RTNH_F_ONLINK};
 use super::{
     build_newroute, build_route_v6, find_attr, multipath, next_hop, push_rtattr, Hop6,
-    MutationAuthority, Node6, AF_INET6, EINVAL, EPERM, ESRCH, NLMSG_HDRLEN, NLM_F_REPLACE,
+    MutationAuthority, Node6, Sender, AF_INET6, EINVAL, EPERM, ESRCH, NLMSG_HDRLEN, NLM_F_REPLACE,
     RTA_GATEWAY, RTA_OIF, RTM_DELROUTE, RTM_NEWROUTE, RTN_BLACKHOLE,
 };
 use crate::ipv6::route::{Group, RouteKey};
@@ -239,8 +239,14 @@ pub(super) fn message6(group: &Group, seq: u32, pid: u32) -> Vec<u8> {
 }
 
 /// `nexthop_replace_notify`: the objects `users` lead elsewhere now. The listeners that
-/// see routes with their next hops are told each route through these.
-pub(super) fn tell_replaced(net_ns_id: u64, users: &[TcbArc<Nexthop>]) {
+/// see routes with their next hops are told each route through these, and a `sender`
+/// with NLM_F_ECHO by `answers`.
+pub(super) fn tell_replaced(
+    net_ns_id: u64,
+    users: &[TcbArc<Nexthop>],
+    sender: &Sender,
+    answers: &mut Vec<Vec<u8>>,
+) {
     if !nexthop_compat_mode(net_ns_id) {
         return;
     }
@@ -248,7 +254,7 @@ pub(super) fn tell_replaced(net_ns_id: u64, users: &[TcbArc<Nexthop>]) {
         let nh = nh.as_ref();
         nh.is_some_and(|nh| crate::nexthop::is_among(users, nh))
     };
-    let tell = |(mask, message): Event| super::multicast(net_ns_id, mask, &message);
+    let mut tell = |(mask, message): Event| sender.notify(net_ns_id, mask, message, answers);
     let mut next = Some(Place::start_of(0));
     while let Some(place) = next {
         let (routes, more) = crate::route::aliases_from(net_ns_id, place, None);

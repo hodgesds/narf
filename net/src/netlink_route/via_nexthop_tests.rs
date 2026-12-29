@@ -14,7 +14,7 @@ use narf_lib::sysctl::multipath::set_nexthop_compat_mode;
 use super::multipath_tests::{shares, with_devices, DEVS};
 use super::nexthop_tests::{
     add, answers, body, del, group, via4, via6, CREATE, NHA_BLACKHOLE, NHA_FDB, NHA_GATEWAY,
-    NHA_OIF, REPLACE, ROUTER, ROUTER6,
+    NHA_OIF, PORT, REPLACE, ROUTER, ROUTER6,
 };
 use super::rule_tests::route_body;
 use super::tests::{find_rtattr, request_in};
@@ -500,3 +500,55 @@ fn a_rule_asks_for_the_device_that_a_flow_takes() -> TestResult {
     })
 }
 kernel_test_in!("net/nexthop", a_rule_asks_for_the_device_that_a_flow_takes);
+
+/// `nlmsg_notify`: NLM_F_ECHO has the sender told of its change before the ACK, with the
+/// message that the listeners get. It has the port of the sender and the number of the
+/// request, but for changes of IPv6 addresses, which have none and no echo.
+fn a_sender_is_told_of_its_change() -> TestResult {
+    const NET: u64 = 0x6e73_729e;
+    const ECHO: u16 = CREATE | NLM_F_ECHO | NLM_F_ACK;
+    const SEQ: u32 = 9;
+    let ask = |msg_type: u16, flags: u16, body: &[u8]| -> Vec<(u16, u32, u32)> {
+        let heads = answers(NET, msg_type, flags, body);
+        let heads = heads.iter().filter_map(|message| parse_hdr(message));
+        heads.map(|hdr| (hdr.msg_type, hdr.seq, hdr.pid)).collect()
+    };
+    let ack = (NLMSG_ERROR, SEQ, 0);
+    let told = |msg_type: u16| (msg_type, SEQ, PORT);
+    with_devices(NET, |oifs| {
+        let address = |family: u8, len: u8, ip: &[u8]| {
+            let mut body = alloc::vec![family, len, 0, 0];
+            body.extend_from_slice(&oifs[0].to_ne_bytes());
+            push_rtattr(&mut body, IFA_ADDRESS, ip);
+            push_rtattr(&mut body, IFA_LOCAL, ip);
+            body
+        };
+        // FR_ACT_TO_TBL.
+        let mut rule = alloc::vec![AF_INET, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0];
+        push_rtattr(&mut rule, FRA_TABLE, &100u32.to_ne_bytes());
+        let mut mine = NEAR6;
+        mine[15] = 1;
+        let asked = [
+            ask(RTM_NEWNEXTHOP, ECHO, &via4(1, oifs[0])),
+            ask(RTM_NEWROUTE, ECHO, &route4(1)),
+            ask(RTM_NEWRULE, ECHO, &rule),
+            ask(RTM_NEWADDR, ECHO, &address(AF_INET, 24, &[10, 9, 8, 7])),
+        ];
+        let kinds = [RTM_NEWNEXTHOP, RTM_NEWROUTE, RTM_NEWRULE, RTM_NEWADDR];
+        if asked != kinds.map(|kind| alloc::vec![told(kind), ack]) {
+            return Err("a sender with NLM_F_ECHO is not told of its change");
+        }
+        // The routes that follow the object are told to it too.
+        let follows = ask(RTM_NEWNEXTHOP, REPLACE | NLM_F_ECHO, &via4(1, oifs[1]));
+        if follows != [told(RTM_NEWNEXTHOP), told(RTM_NEWROUTE)] {
+            return Err("a sender is not told which routes follow an object");
+        }
+        if ask(RTM_NEWADDR, ECHO, &address(AF_INET6, 64, &mine)) != [ack]
+            || ask(RTM_DELROUTE, NLM_F_ACK, &route4(1)) != [ack]
+        {
+            return Err("a sender is told what it did not ask for");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/nexthop", a_sender_is_told_of_its_change);
