@@ -559,6 +559,13 @@ impl FakeUsbHci {
                     &[0, 0, 0x19, 0, 0, 0, 0, 0, 0],
                 ));
             }
+            op::HCI_LE_READ_SUPPORTED_STATES => {
+                // Status + LE states: every combination of Core 4.2.
+                self.enqueue_event(Self::cc(
+                    op::HCI_LE_READ_SUPPORTED_STATES,
+                    &[0, 0xFF, 0xFF, 0xFF, 0x1F, 0xFF, 0x03, 0, 0],
+                ));
+            }
             _ => {
                 // Unmodelled command: recorded, unanswered (see
                 // module docs).
@@ -840,8 +847,9 @@ fn attach_firmware_bringup() -> Result<Arc<FakeUsbHci>, &'static str> {
         op::HCI_READ_LOCAL_NAME,
         op::HCI_READ_CLASS_OF_DEVICE,
         op::HCI_LE_READ_LOCAL_SUPPORTED_FEATURES,
+        op::HCI_LE_READ_SUPPORTED_STATES,
     ];
-    if sent.len() != 17 || sent[9..] != want_tail {
+    if sent.len() != 18 || sent[9..] != want_tail {
         return Err("bring-up command order/count drifted");
     }
     // Every control transfer's Setup packet must equal the
