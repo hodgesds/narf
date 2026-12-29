@@ -4913,12 +4913,23 @@ fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
                 stat_value(&stat, "anon")?,
                 stat_value(&stat, "file")?,
                 stat_value(&stat, "shmem")?,
-                stat_value(&stat, "active_file")?,
+                stat_value(&stat, "inactive_file")?,
             ])
         };
+        const LISTS: [&str; 4] = [
+            "inactive_anon",
+            "active_anon",
+            "inactive_file",
+            "active_file",
+        ];
+        let lists = |cg: &Arc<dyn DirOps>| {
+            let stat = read_attr(cg, "memory.stat").unwrap_or_default();
+            LISTS.map(|key| stat_value(&stat, key).unwrap_or(u64::MAX / 2))
+        };
+        let lists_base = [lists(&child), lists(parent)];
         let (Some(child_base), Some(parent_base)) = (snapshot(&child), snapshot(parent)) else {
             cleanup();
-            return TestResult::Fail("memory.stat lacks anon/file/shmem/active_file");
+            return TestResult::Fail("memory.stat lacks anon/file/shmem/inactive_file");
         };
         const ANON: usize = 4;
         const FILE: usize = 3;
@@ -4955,6 +4966,13 @@ fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
                 ]
             };
             let held = (snapshot(&child), snapshot(parent));
+            // A page that is used again is active, for each cgroup above as well.
+            for frame in [anon[0], cache[0]] {
+                for _ in 0..2 {
+                    narf_memory::active::mark_accessed(frame.start_address(), 1);
+                }
+            }
+            let used = [lists(&child), lists(parent)];
             let numa = read_attr(&child, "memory.numa_stat").unwrap_or_default();
             let stat = read_attr(&child, "memory.stat").unwrap_or_default();
             for frame in anon.iter().chain(cache.iter()) {
@@ -4966,8 +4984,14 @@ fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
             if held.1 != Some(grew(parent_base)) {
                 return Err("parent memory.stat did not include the child's pages");
             }
+            let more = [ANON as u64 - 1, 1, FILE as u64 - 1, 1].map(|pages| pages * page);
+            for (base, used) in lists_base.iter().zip(&used) {
+                if (0..LISTS.len()).any(|list| used[list] != base[list] + more[list]) {
+                    return Err("memory.stat does not tell active pages from inactive ones");
+                }
+            }
             let nodes = narf_memory::hugetlb::memory_nodes().count_ones() as usize;
-            for key in ["anon", "file", "shmem"] {
+            for key in ["anon", "file", "shmem"].into_iter().chain(LISTS) {
                 match (numa_stat_value(&numa, key), stat_value(&stat, key)) {
                     (Some((total, listed)), Some(value)) if total == value && listed == nodes => {}
                     _ => return Err("memory.numa_stat does not sum to memory.stat per node"),
@@ -4982,11 +5006,12 @@ fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
             Ok(())
         });
         let after = (snapshot(&child), snapshot(parent));
+        let lists_after = [lists(&child), lists(parent)];
         cleanup();
         if let Err(message) = result {
             return TestResult::Fail(message);
         }
-        if after != (Some(child_base), Some(parent_base)) {
+        if after != (Some(child_base), Some(parent_base)) || lists_after != lists_base {
             return TestResult::Fail("freeing the pages did not return memory.stat to its base");
         }
         TestResult::Pass

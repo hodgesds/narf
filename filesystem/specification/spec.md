@@ -2512,7 +2512,9 @@ memory (every tmpfs is `noswap`), are `nr_unevictable`; the rest of the anonymou
 memory and of the page cache is active or inactive: active is what was used again after
 its first use, by a hit in the page cache (hits in a row on one folio are one) or by the
 accessed bit of an anonymous page in two passes of reclaim one after the other, until
-reclaim meets it while inactive ones are few (`inactive_is_low`). `pgactivate`,
+reclaim meets it while inactive ones are few (`inactive_is_low`). `memory.stat` and
+`memory.numa_stat` have the active and inactive ones of a cgroup and those below it
+(`MemcgOps::count_active`). `pgactivate`,
 `pgdeactivate` and `pgrefill` count that (`memory/src/active.rs`).
 `/proc/zoneinfo`, `nodeN/vmstat` and `nodeN/meminfo` have them of the node,
 `/proc/vmstat` and `/proc/meminfo` of all (`filesystem/src/node_stat.rs`).
