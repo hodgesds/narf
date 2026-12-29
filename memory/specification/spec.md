@@ -1583,8 +1583,7 @@ impl UserPagePin {
 ///     pinned source under the owner's region lock. It also refuses a
 ///     destination whose contents are not the source's any more: an owner that
 ///     the others left has written to the page, and keeps it.
-/// All of this holds on x86_64 and aarch64 alike, but for compaction, which is
-/// x86_64 only.
+/// All of this holds on x86_64 and aarch64 alike.
 
 // ── Interval notifiers over user ranges (`mmu_notifier`) ─────────────────
 // Linux mm/mmu_notifier.c interval API for device mirrors of user memory.

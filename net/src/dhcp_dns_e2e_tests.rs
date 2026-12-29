@@ -697,13 +697,13 @@ fn smoke_dhcp_default_route_installed() -> TestResult {
         }
     };
 
-    if result.nexthop.0 != gw {
+    if result.nexthop.v4() != Some(gw) {
         return TestResult::Fail("default route nexthop != 192.168.1.1");
     }
 
     // Also check that gateway is reported as the raw gateway field.
     match result.gateway {
-        Some(g) if g.0 == gw => {}
+        Some(g) if g.v4() == Some(gw) => {}
         _ => return TestResult::Fail("RouteResult.gateway != 192.168.1.1"),
     }
 

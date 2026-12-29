@@ -1129,17 +1129,17 @@ mod tests {
     // frame. A copy taken after the flush carries the marker; a copy taken before
     // it (the torn-write bug that corrupted the KDE greeter's heap under SMP)
     // does not.
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
     static RACE_VA: u64 = 0x0000_0080_00A0_0000;
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
     static RACE_OLD_PHYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
     static RACE_HOOK_CALLS: core::sync::atomic::AtomicUsize =
         core::sync::atomic::AtomicUsize::new(0);
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
     const RACE_MARKER: u32 = 0xA5A5_5A5A;
 
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
     fn racing_writer_hook(req: crate::tlb_shootdown::ShootdownRequest) {
         use core::sync::atomic::Ordering;
         if req.addr == Some(RACE_VA) {
@@ -1152,7 +1152,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
     fn smoke_migrate_frame_flushes_before_copy() -> TestResult {
         use super::migrate_frame;
         use crate::{Region, RegionPerms, VirtAddr};
@@ -1233,7 +1233,7 @@ mod tests {
         crate::rmap::__reset_for_test();
         result
     }
-    #[cfg(any(test, feature = "kernel-test"))]
+    #[cfg(all(target_arch = "x86_64", any(test, feature = "kernel-test")))]
     kernel_test_in!("memory/migrate", smoke_migrate_frame_flushes_before_copy);
 
     // A resolver backed by several test-owned address spaces, so a fork-shared
@@ -1514,18 +1514,12 @@ mod tests {
     /// The resolver of `TEST_AS_LIST`. On the last look-up of `LOOKUPS_LEFT` the
     /// second space there unmaps `WRITTEN_VA`, and the first one, now alone with
     /// the page, writes to it.
-    #[cfg(target_arch = "x86_64")]
     struct WritingResolver;
-    #[cfg(target_arch = "x86_64")]
     static WRITING_RESOLVER: WritingResolver = WritingResolver;
-    #[cfg(target_arch = "x86_64")]
     static LOOKUPS_LEFT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-    #[cfg(target_arch = "x86_64")]
     const WRITTEN_VA: u64 = 0x0000_0080_00B8_0000;
-    #[cfg(target_arch = "x86_64")]
     const WRITTEN: u32 = 0x5EE0_57A2;
 
-    #[cfg(target_arch = "x86_64")]
     impl AddressSpaceResolver for WritingResolver {
         fn resolve(&self, root: PhysAddr) -> Option<Arc<AddressSpace>> {
             let spaces = TEST_AS_LIST.lock().clone();
@@ -1551,7 +1545,6 @@ mod tests {
 
     /// An owner that is left alone with the page while it migrates writes to it in
     /// place, and what it wrote stays.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_migrate_frame_multi_keeps_last_write() -> TestResult {
         use super::migrate_frame;
         use crate::{Region, RegionPerms, VirtAddr};
@@ -1617,7 +1610,7 @@ mod tests {
             return TestResult::Fail("migration lost a write by the last owner");
         }
         // SAFETY: the test's own live root.
-        if unsafe { crate::x86_64::paging::translate(parent.root, va) } != Some(phys) {
+        if unsafe { crate::paging::translate(parent.root, va) } != Some(phys) {
             return TestResult::Fail("the page has no leaf, or that of another frame");
         }
         if migrated.is_ok() || phys != p {
@@ -1625,7 +1618,6 @@ mod tests {
         }
         TestResult::Pass
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_migrate_frame_multi_keeps_last_write);
 
     fn smoke_compact_block_evacuates_movable() -> TestResult {

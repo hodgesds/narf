@@ -139,6 +139,13 @@ impl<D: Copy> Fdb<D> {
         true
     }
 
+    /// `mac` was seen again, and its entry stays what it is.
+    pub(crate) fn seen(&self, mac: &[u8; 6], now_ms: u64) {
+        if let Some(entry) = self.table.lock().entries.get_mut(mac) {
+            entry.updated_ms = now_ms;
+        }
+    }
+
     /// An administrator's entry (`bridge fdb add` / `replace`). `false` when
     /// the table is full.
     pub(crate) fn set(&self, mac: [u8; 6], dst: D, is_static: bool, limits: FdbLimits) -> bool {

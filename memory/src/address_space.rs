@@ -16601,11 +16601,11 @@ impl AddressSpace {
         dst: PhysAddr,
     ) -> Result<(), ()> {
         // On aarch64 with its TLBI for all CPUs.
+        use crate::paging::map_4kb;
         #[cfg(target_arch = "aarch64")]
         use crate::paging::unmap_4kb as unmap_4kb_local;
         #[cfg(target_arch = "x86_64")]
         use crate::paging::unmap_4kb_local;
-        use crate::paging::{map_4kb, sync_code};
 
         if self.root.as_u64() == 0 {
             return Err(());
@@ -16652,10 +16652,21 @@ impl AddressSpace {
             core::slice::from_raw_parts(expected_src.kernel_ptr::<u8>(), size)
                 == core::slice::from_raw_parts(dst.kernel_ptr::<u8>(), size)
         };
+        // The caches for instructions hear of the copy, also of a page that is
+        // not run now, as in `relocate_leaf`.
+        #[cfg(target_arch = "aarch64")]
+        if unchanged {
+            // SAFETY: the kernel's mapping of a live frame, which is one page.
+            unsafe {
+                narf_arch::aarch64::asm::flush_icache_range(
+                    dst.kernel_ptr::<u8>() as u64,
+                    crate::frame::PAGE_SIZE,
+                );
+            }
+        }
         // Install a READ-ONLY leaf for `dst`: the page stays COW-shared, so a
         // write must fault into cow_split against dst's refcount.
         let flags = user_leaf_flags(perms, false, dst);
-        sync_code(dst, flags);
         // SAFETY: live root; the leaf was removed above.
         let installed =
             unchanged && (!mapped || unsafe { map_4kb(self.root, page_va, dst, flags) }.is_ok());
