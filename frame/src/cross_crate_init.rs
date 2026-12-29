@@ -456,6 +456,11 @@ fn net_iface_info(
             || wireless.iter().any(|iface| iface.name() == nic.name));
     narf_filesystem::sysfs::NetIfaceInfo {
         loopback: nic.name == "lo",
+        link: narf_filesystem::sysfs::NetLinkType {
+            arphrd: nic.dev_type.arphrd,
+            addr_len: nic.dev_type.addr_len,
+            flags: nic.dev_type.flags,
+        },
         key: narf_net::iface::sysfs_key(nic.net_ns_id, &nic.name).into_owned(),
         net_ns: nic.net_ns_id,
         name: alloc::string::String::from(&*nic.ifname),
@@ -618,6 +623,15 @@ fn install_procfs_net_hooks() {
         },
     ));
     narf_net::bridge::install_port_sysfs_hook(narf_filesystem::sysfs::sync_bridge_port);
+    narf_filesystem::sysfs::install_net_dev_attrs(narf_filesystem::sysfs::NetDevAttrHooks {
+        change_carrier: |key, carrier| {
+            if !caller_net_admin() {
+                return Err(narf_filesystem::FsError::OperationNotPermitted);
+            }
+            narf_net::iface::sysfs_change_carrier(key, carrier).map_err(bond_store_errno)
+        },
+        tun_attr: narf_net::tun_pi::tun_sysfs_show,
+    });
     // /dev/net/tun (#4092): chardev hooks into the tun device core.
     narf_filesystem::devfs_misc::install_tun_hooks(narf_userspace::tun_dev::hooks());
     // /dev/vhost-* (#4107): chardev hooks into the vhost core.
