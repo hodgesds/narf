@@ -17,6 +17,7 @@ use crate::socket::SocketFile;
 use alloc::vec::Vec;
 
 mod alt_proto;
+mod confirm;
 mod diag;
 mod error_queue;
 mod headers;

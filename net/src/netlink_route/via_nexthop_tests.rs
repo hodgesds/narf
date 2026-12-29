@@ -197,6 +197,57 @@ fn an_ipv4_route_follows_its_object() -> TestResult {
 }
 kernel_test_in!("net/nexthop", an_ipv4_route_follows_its_object);
 
+/// `nh_rt_cache_flush`, `fib_nh_common_release`: whoever keeps a way looks it up again when
+/// the object on it says something else or goes, and what is known of the path MTU there is
+/// forgotten.
+fn kept_ways_follow_an_object() -> TestResult {
+    const NET: u64 = 0x6e73_72ae;
+    const FAR: [u8; 4] = [198, 51, 100, 7];
+    let changes = || {
+        let of_ipv6 = crate::ipv6::route::changes_in(NET);
+        (crate::route::changes_in(NET), of_ipv6)
+    };
+    with_devices(NET, |oifs| {
+        let made = [
+            add(NET, CREATE, &via4(1, oifs[0])),
+            add(NET, CREATE, &via6(2, oifs[0])),
+            new(NET, &route4(1)),
+            new(NET, &route6(2)),
+        ];
+        if made != [0; 4] {
+            return Err("a route through an object was refused");
+        }
+        let learns = || {
+            crate::ip_pmtu::update(NET, FAR, 1200);
+            crate::ip_pmtu::known(NET, FAR).is_some()
+        };
+        let before = changes();
+        if !learns() || add(NET, REPLACE, &via4(1, oifs[1])) != 0 {
+            return Err("an object was not replaced, or no path MTU is learned");
+        }
+        if changes().0 == before.0 || crate::ip_pmtu::known(NET, FAR).is_some() {
+            return Err("a kept way stays where the object led before");
+        }
+        let before = changes();
+        if add(NET, REPLACE, &via6(2, oifs[1])) != 0 || changes().1 == before.1 {
+            return Err("a kept IPv6 way stays where the object led before");
+        }
+        let before = changes();
+        if !learns() || del(NET, 1) != 0 || del(NET, 2) != 0 {
+            return Err("an object was not deleted");
+        }
+        let after = changes();
+        if after.0 == before.0 || after.1 == before.1 {
+            return Err("a kept way outlived the object on it");
+        }
+        if crate::ip_pmtu::known(NET, FAR).is_some() {
+            return Err("a path MTU outlived the object on its way");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/nexthop", kept_ways_follow_an_object);
+
 /// `fib_check_nexthop`, `fib6_check_nexthop`: which objects a route can lead through.
 fn a_route_takes_no_object_that_does_not_fit() -> TestResult {
     const NET: u64 = 0x6e73_7295;

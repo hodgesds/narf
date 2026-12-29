@@ -2,23 +2,22 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md (`net/ipv4/ip_options.c`).
 
-//! The options of an IPv4 header (RFC 791, 3.1): what a host writes into those of a packet
-//! that is for it (`__ip_options_compile`), and those that an answer has for them
-//! (`__ip_options_echo`), as in Linux v7.4. What a socket sends is [`sent`]'s.
+//! The options of an IPv4 header (RFC 791, 3.1): what a host or a router writes into those of
+//! a packet that comes in (`__ip_options_compile`), what a router adds when it passes the
+//! packet on (`ip_forward_options`), and those that an answer has for them
+//! (`__ip_options_echo`, `ip_options_build`), as in Linux v7.4. Where the source route leads is
+//! [`crate::ip_srr`]'s, and what a socket sends is [`sent`]'s.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::iface;
-use crate::ip_forward::{icmp_error_permitted, send_icmp_error_nonblocking};
-use crate::ipv4::Ipv4Addr;
-use crate::pkt_icmp_extra::{build_error, ICMP_PARAMETER_PROBLEM};
 
 mod sent;
 pub use sent::IpOptions;
 
-const IPOPT_END: u8 = 0;
-const IPOPT_NOOP: u8 = 1;
+pub(crate) const IPOPT_END: u8 = 0;
+pub(crate) const IPOPT_NOOP: u8 = 1;
 const IPOPT_RR: u8 = 7;
 const IPOPT_TIMESTAMP: u8 = 68;
 const IPOPT_LSRR: u8 = 131;
@@ -32,12 +31,12 @@ const TS_TSANDADDR: u8 = 1;
 const TS_PRESPEC: u8 = 3;
 
 /// Where the options begin.
-const OPTIONS: usize = 20;
+pub(crate) const OPTIONS: usize = 20;
 /// `MAX_IPOPTLEN`.
 pub const MAX_LEN: usize = 40;
 
 /// `inet_current_timestamp`: the milliseconds since midnight, as the network has them.
-fn current_timestamp() -> [u8; 4] {
+pub(crate) fn current_timestamp() -> [u8; 4] {
     const DAY_MS: i64 = 86_400_000;
     let now = crate::sock_tstamp::now_real_ns() / 1_000_000;
     (now.rem_euclid(DAY_MS) as u32).to_be_bytes()
@@ -62,23 +61,42 @@ pub(crate) fn header_len(packet: &[u8]) -> usize {
     len.min(packet.len())
 }
 
+/// What `struct ip_options` says of the options of a packet that came in, for its way on.
+/// The places count from the start of the header.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Compiled {
+    /// Where the source route is, and whether it is a strict one.
+    pub(crate) srr: Option<(usize, bool)>,
+    /// Where the record of the route is, if the address there is to be that which the packet
+    /// leaves by.
+    rr: Option<usize>,
+    /// The same of the timestamps.
+    ts: Option<usize>,
+    /// Routers are to look at the packet.
+    pub(crate) router_alert: bool,
+    pub(crate) changed: bool,
+}
+
 /// `__ip_options_compile`: look at the options of `header`, which is as long as it says, and
 /// write into them that the packet was here at `now`, at the address that `here` gives. If
 /// they are wrong, where.
-fn compile(
+pub(crate) fn compile(
     net_ns_id: u64,
     header: &mut [u8],
     now: [u8; 4],
     here: impl Fn() -> [u8; 4],
-) -> Result<(), u8> {
+) -> Result<Compiled, u8> {
     let end = header.len();
-    let (mut has_srr, mut has_rr, mut has_ts, mut has_cipso) = (false, false, false, false);
+    let mut found = Compiled::default();
+    let (mut has_rr, mut has_ts, mut has_cipso) = (false, false, false);
     let mut at = OPTIONS;
     while at < end {
         let kind = header[at];
         match kind {
             IPOPT_END => {
-                header[at..].fill(IPOPT_END);
+                let rest = &mut header[at..];
+                found.changed |= rest.iter().any(|b| *b != IPOPT_END);
+                rest.fill(IPOPT_END);
                 break;
             }
             IPOPT_NOOP => {
@@ -103,10 +121,10 @@ fn compile(
                     return wrong(2);
                 }
                 // RFC 1812, 5.2.4.1: there is one at most.
-                if has_srr {
+                if found.srr.is_some() {
                     return wrong(0);
                 }
-                has_srr = true;
+                found.srr = Some((at, kind == IPOPT_SSRR));
             }
             IPOPT_RR => {
                 if has_rr {
@@ -125,6 +143,8 @@ fn compile(
                     }
                     option[slot - 1..slot + 3].copy_from_slice(&here());
                     option[2] += 4;
+                    found.changed = true;
+                    found.rr = Some(at);
                 }
                 has_rr = true;
             }
@@ -153,6 +173,7 @@ fn compile(
                         TS_TSONLY => Some(slot - 1),
                         TS_TSANDADDR => {
                             option[slot - 1..slot + 3].copy_from_slice(&here());
+                            found.ts = Some(at);
                             Some(slot + 3)
                         }
                         TS_PRESPEC => {
@@ -164,6 +185,7 @@ fn compile(
                     if let Some(time_at) = time_at {
                         option[time_at..time_at + 4].copy_from_slice(&now);
                         option[2] += size as u8;
+                        found.changed = true;
                     }
                 } else if flag != TS_PRESPEC {
                     // How many hosts had no room.
@@ -172,10 +194,16 @@ fn compile(
                         return wrong(3);
                     }
                     option[3] = flag | ((overflow + 1) << 4);
+                    found.changed = true;
                 }
                 has_ts = true;
             }
-            IPOPT_RA if len < 4 => return wrong(1),
+            IPOPT_RA => {
+                if len < 4 {
+                    return wrong(1);
+                }
+                found.router_alert |= option[2..4] == [0, 0];
+            }
             IPOPT_CIPSO => {
                 if has_cipso {
                     return wrong(0);
@@ -189,7 +217,7 @@ fn compile(
         }
         at += len;
     }
-    Ok(())
+    Ok(found)
 }
 
 /// `cipso_v4_validate` of a kernel without NetLabel: which byte of the label is wrong.
@@ -213,53 +241,25 @@ fn cipso_validate(option: &[u8]) -> Result<(), usize> {
     Ok(())
 }
 
-fn address(packet: &[u8], at: usize) -> [u8; 4] {
-    [packet[at], packet[at + 1], packet[at + 2], packet[at + 3]]
-}
-
-/// `fib_compute_spec_dst`: the address of this host that `packet`, which came in on `dev`, was
-/// sent to, or for one that is for many hosts the one that this host has for its sender.
-fn own_address(net_ns_id: u64, dev: &str, packet: &[u8]) -> [u8; 4] {
-    let (src, dst) = (address(packet, 12), address(packet, 16));
-    if iface::is_local_addr_in(net_ns_id, dst) {
-        return dst;
-    }
-    let route = crate::route::route_lookup_in(net_ns_id, Ipv4Addr(src));
-    route
-        .map(|route| route.src.0)
-        .filter(|own| src != [0; 4] && *own != [0; 4])
-        .or_else(|| iface::lookup_in(net_ns_id, dev).map(|dev| dev.ipv4))
-        .unwrap_or_default()
-}
-
-/// `ip_rcv_options` for `packet`, whose header is whole and has options and which came in on
-/// `dev` for this host: they then say that it was here. `for_us` is whether its frame was for
-/// this host alone. Returns `false` for a packet that is dropped because something is wrong
-/// with them, of which its sender hears.
-#[cold]
-#[inline(never)]
-pub(crate) fn receive(net_ns_id: u64, dev: &str, for_us: bool, packet: &mut [u8]) -> bool {
-    let end = header_len(packet);
-    let mut header = [0u8; OPTIONS + MAX_LEN];
-    header[..end].copy_from_slice(&packet[..end]);
-    let here = || own_address(net_ns_id, dev, packet);
-    let compiled = compile(net_ns_id, &mut header[..end], current_timestamp(), here);
-    header[10..12].fill(0);
-    let sum = crate::pkt::ip_checksum(&header[..end]);
-    header[10..12].copy_from_slice(&sum.to_be_bytes());
-    packet[..end].copy_from_slice(&header[..end]);
-    let Err(pointer) = compiled else {
-        return true;
+/// `ip_forward_options`: `packet`, whose checksum is made anew afterwards, leaves by `own`,
+/// which its record of the route is to have. Of the timestamps that is so if the packet
+/// goes on by its source route, as `routed` says.
+pub(crate) fn go_on(packet: &mut [u8], options: Compiled, routed: bool, own: [u8; 4]) {
+    let mut write = |option: usize, back: usize| {
+        let slot = packet
+            .get(option + 2)
+            .map(|slot| option + usize::from(*slot));
+        let slot = slot.and_then(|slot| slot.checked_sub(back));
+        if let Some(place) = slot.and_then(|slot| packet.get_mut(slot..slot + 4)) {
+            place.copy_from_slice(&own);
+        }
     };
-    // `__icmp_send`: not about what was sent to many.
-    let dst = address(packet, 16);
-    let one = for_us && iface::is_local_addr_in(net_ns_id, dst);
-    if one && icmp_error_permitted(packet, end) {
-        let rest = u32::from(pointer) << 24;
-        let error = build_error(ICMP_PARAMETER_PROBLEM, 0, rest, packet);
-        send_icmp_error_nonblocking(net_ns_id, Ipv4Addr(address(packet, 12)), Some(dst), error);
+    if let Some(rr) = options.rr {
+        write(rr, 5);
     }
-    false
+    if let Some(ts) = options.ts.filter(|_| routed) {
+        write(ts, 9);
+    }
 }
 
 /// The options of a packet that came in, as its receiver sees them.
@@ -273,18 +273,15 @@ pub struct RxOptions {
 
 impl Default for RxOptions {
     fn default() -> Self {
-        Self::NONE
+        Self {
+            src: [0; 4],
+            len: 0,
+            data: [0; MAX_LEN],
+        }
     }
 }
 
 impl RxOptions {
-    /// Those of a packet without any.
-    pub(crate) const NONE: Self = Self {
-        src: [0; 4],
-        len: 0,
-        data: [0; MAX_LEN],
-    };
-
     /// Those of a packet from `src`: `options` as they are in its header.
     pub fn new(src: [u8; 4], options: &[u8]) -> Self {
         let mut own = Self {
@@ -312,25 +309,31 @@ impl RxOptions {
         here: [u8; 4],
     ) -> Self {
         let Some((options, destination)) = sent else {
-            return Self::NONE;
+            return Self::default();
         };
         let mut header = [0; OPTIONS];
         header[12..16].copy_from_slice(&src);
         let mut header = options.insert(&header, 0, *destination);
+        // What a socket sends was looked at when it was set.
         let _ = compile(net_ns_id, &mut header, current_timestamp(), || here);
-        Self::new(src, of(&header))
+        Self::new(src, header.get(OPTIONS..).unwrap_or_default())
+    }
+
+    /// Those that the answer has.
+    pub(crate) fn echo(&self, net_ns_id: u64) -> Option<Echo> {
+        echo(net_ns_id, self.src, self.raw())
     }
 
     /// IP_RETOPTS (`ip_cmsg_recv_retopts`): what a program sets as IP_OPTIONS to answer;
     /// `None` where it cannot.
     pub fn to_answer(&self, net_ns_id: u64) -> Option<Vec<u8>> {
-        echo(net_ns_id, self.src, self.raw()).map(|echo| echo.undo())
+        self.echo(net_ns_id).map(|echo| echo.undo())
     }
 }
 
 /// The options of an answer. The places count from the first of them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Echo {
+pub(crate) struct Echo {
     data: Vec<u8>,
     /// The first hop of the way back, and where the others are.
     srr: Option<([u8; 4], usize)>,
@@ -349,7 +352,7 @@ struct Stamp {
 
 /// `__ip_options_echo`: the options of the answer to a packet from `src` with `options`, for
 /// which [`compile`] was run. `None` where there can be no answer.
-fn echo(net_ns_id: u64, src: [u8; 4], options: &[u8]) -> Option<Echo> {
+pub(crate) fn echo(net_ns_id: u64, src: [u8; 4], options: &[u8]) -> Option<Echo> {
     let mut answer = Echo::default();
     let end = options.len();
     let [mut rr, mut ts, mut srr, mut cipso] = [None::<&[u8]>; 4];
@@ -436,7 +439,7 @@ fn echo(net_ns_id: u64, src: [u8; 4], options: &[u8]) -> Option<Echo> {
         if let Some((first, others)) = back.split_first() {
             data.extend_from_slice(&[option[0], (3 + back.len() * 4) as u8, 4]);
             others.iter().for_each(|hop| data.extend_from_slice(hop));
-            // Who asked is the last hop.
+            // Who asked is the last hop ([`Echo::build`]).
             data.extend_from_slice(&[0; 4]);
             answer.srr = Some((*first, at));
         }
@@ -449,9 +452,57 @@ fn echo(net_ns_id: u64, src: [u8; 4], options: &[u8]) -> Option<Echo> {
 }
 
 impl Echo {
+    pub(crate) fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Where the answer goes first, if it has a source route.
+    pub(crate) fn first_hop(&self) -> Option<[u8; 4]> {
+        self.srr.map(|(first, _)| first)
+    }
+
+    /// `ip_options_build`: the options as they leave at `now` from the address `own` to `to`.
+    fn build(&self, own: [u8; 4], to: [u8; 4], now: [u8; 4]) -> Vec<u8> {
+        let mut data = self.data.clone();
+        let mut write = |option: usize, back: usize, what: [u8; 4]| {
+            let slot = (option + usize::from(data[option + 2])).checked_sub(back);
+            if let Some(place) = slot.and_then(|slot| data.get_mut(slot..slot + 4)) {
+                place.copy_from_slice(&what);
+            }
+        };
+        if let Some(rr) = self.rr {
+            write(rr, 5, own);
+        }
+        if let Some(ts) = self.ts {
+            if ts.address {
+                write(ts.at, 9, own);
+            }
+            if ts.time {
+                write(ts.at, 5, now);
+            }
+        }
+        if let Some((_, at)) = self.srr {
+            let end = at + usize::from(data[at + 1]);
+            data[end - 4..end].copy_from_slice(&to);
+        }
+        data
+    }
+
+    /// Put the options behind the 20 bytes of `header`, which has the room for them and no
+    /// more, of an answer from `own` to `to`, with the checksum of all.
+    pub(crate) fn write(&self, header: &mut [u8], own: [u8; 4], to: [u8; 4]) {
+        if self.len() > 0 {
+            header[0] = 0x40 | (header.len() / 4) as u8;
+            header[OPTIONS..].copy_from_slice(&self.build(own, to, current_timestamp()));
+        }
+        header[10..12].fill(0);
+        let sum = crate::pkt::ip_checksum(header);
+        header[10..12].copy_from_slice(&sum.to_be_bytes());
+    }
+
     /// `ip_options_undo`: the options as a program that wants to answer sets them
     /// (IP_RETOPTS).
-    fn undo(&self) -> Vec<u8> {
+    pub(crate) fn undo(&self) -> Vec<u8> {
         let mut data = self.data.clone();
         if let Some((first, at)) = self.srr {
             let end = at + usize::from(data[at + 1]);

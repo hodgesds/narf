@@ -26,6 +26,7 @@ use super::{
 use crate::ipv6::ndp::{self, FailedNeigh, NeighState};
 use crate::netlink_route::RTM_DELROUTE;
 use crate::nexthop::{Info, Nexthop, Shape};
+use crate::prefix_trie::Prefixes;
 use crate::route::{refusal, TABLE_MAIN};
 
 impl NamespacedRoute {
@@ -80,7 +81,9 @@ impl NamespacedRoute {
             return Some(self.route.clone());
         };
         let shape = nh.shape();
-        let info = shape.select(oif.name(), oif.is_only(), || flow.multipath_hash(dst))?;
+        let info = shape.select(oif.name(), oif.is_only(), || {
+            flow.multipath_hash(self.net_ns_id, dst)
+        })?;
         Some(self.by(info))
     }
 
@@ -96,7 +99,9 @@ impl NamespacedRoute {
             return Some(Cow::Borrowed(&self.route));
         };
         let shape = nh.shape();
-        let choice = shape.choose(oif.name(), oif.is_only(), || flow.multipath_hash(dst))?;
+        let choice = shape.choose(oif.name(), oif.is_only(), || {
+            flow.multipath_hash(self.net_ns_id, dst)
+        })?;
         Some(Cow::Owned(self.by(choice.info)))
     }
 
@@ -109,6 +114,19 @@ impl NamespacedRoute {
         let shape = nh.shape();
         let info = shape.through(iface, router)?;
         Some(self.by(info))
+    }
+
+    /// How long after it left a question unanswered its router is asked again; of those of
+    /// an object, the one that is asked again first.
+    pub(super) fn probe_wait_ns(&self) -> u64 {
+        let wait_ns = |iface: &str| super::router_probe_ns(self.net_ns_id, iface);
+        let Some(nh) = &self.nh else {
+            return wait_ns(&self.route.iface);
+        };
+        let mut first = u64::MAX;
+        nh.shape()
+            .each_device(|iface| first = first.min(wait_ns(iface)));
+        first
     }
 
     /// Whether some next hop is out of `iface` through `router`.
@@ -164,8 +182,9 @@ impl Ways {
         }
     }
 
-    /// Each once, and in their order.
-    pub(super) fn sorted(self) -> Vec<Way> {
+    /// Those that a route of its own leads through, and those of the objects whose router
+    /// is one of `due`: each once, and in their order.
+    pub(super) fn sorted(self, due: &[FailedNeigh]) -> Vec<Way> {
         let mut own: Vec<Way> = self.own.into_iter().collect();
         let mut objects: Vec<_> = self.objects.into_iter().collect();
         objects.sort_unstable_by_key(TcbArc::as_ptr);
@@ -176,7 +195,8 @@ impl Ways {
                 let router = info.gateway6()?;
                 Some((info.net_ns_id, String::from(&*info.iface), router))
             };
-            own.extend(shape.infos().filter_map(of));
+            let asked = shape.infos().filter(|info| info.is_through(due));
+            own.extend(asked.filter_map(of));
         }
         own.sort_unstable();
         own.dedup();
@@ -191,34 +211,68 @@ pub(super) fn silent_routers() -> Vec<FailedNeigh> {
 }
 
 /// `rt6_nh_find_match`: a route through an object is silent while all its routers are
-/// among `silent`. Each object is asked once, however many routes lead through it.
-pub(super) fn note_silence(routes: &mut Tables, silent: &[FailedNeigh], now_ns: u64) {
-    let mut known: BTreeMap<*const Nexthop, bool> = BTreeMap::new();
-    let is_silent = |shape: Shape| shape.infos().all(|info| info.is_through(silent));
+/// among `silent`. Each object is asked once, however many routes lead through it. Returns
+/// whether one of `failed`, which are in their order, is a router of some route.
+pub(super) fn note_silence(
+    routes: &mut Tables,
+    silent: &[FailedNeigh],
+    failed: &[FailedNeigh],
+    now_ns: u64,
+) -> bool {
+    let mut found = false;
+    let mut known: BTreeMap<*const Nexthop, (bool, bool)> = BTreeMap::new();
+    // Whether all routers of an object are silent, and whether one has just failed.
+    let mut look = |shape: Shape| {
+        let has_failed = shape.infos().any(|info| info.is_through(failed));
+        found |= has_failed;
+        let is_silent = shape.infos().all(|info| info.is_through(silent));
+        (is_silent, has_failed)
+    };
     for r in routes.iter_mut() {
         let Some(nh) = &r.nh else {
             continue;
         };
-        let is_silent = known
+        let (is_silent, has_failed) = *known
             .entry(TcbArc::as_ptr(nh))
-            .or_insert_with(|| is_silent(nh.shape()));
-        if *is_silent {
-            r.silent_since.get_or_insert(now_ns);
+            .or_insert_with(|| look(nh.shape()));
+        if is_silent {
+            if has_failed || r.silent_since.is_none() {
+                r.silent_since = Some(now_ns);
+            }
             SILENT.store(true, Ordering::Release);
         } else {
             r.silent_since = None;
         }
     }
+    found
 }
 
-/// Objects of namespace `net_ns_id` lead elsewhere: their routes may answer now, and
-/// what routers no longer in them redirected is forgotten.
-pub(crate) fn objects_changed(net_ns_id: u64) {
+/// The objects of namespace `net_ns_id` that `of` picks lead elsewhere: their routes may
+/// answer now, nothing is known of the path MTUs there yet (`fib6_nh_release`), what
+/// routers no longer in them redirected is forgotten, and whoever keeps a way through them
+/// looks it up again (`nh_rt_cache_flush`).
+pub(crate) fn objects_changed(net_ns_id: u64, of: impl Fn(&TcbArc<Nexthop>) -> bool) {
     if SILENT.load(Ordering::Acquire) {
         let silent = silent_routers();
         let routes = ROUTES.of(net_ns_id);
-        note_silence(&mut routes.lock(), &silent, monotonic_ns());
+        note_silence(&mut routes.lock(), &silent, &[], monotonic_ns());
     }
+    let mut nets = Prefixes::default();
+    {
+        let routes = ROUTES.of(net_ns_id);
+        let tables = routes.lock();
+        let picked = |r: &&NamespacedRoute| r.nh.as_ref().is_some_and(&of);
+        for r in tables.routes().filter(picked) {
+            nets.note(key(&r.route.prefix), r.route.prefix_len);
+        }
+    }
+    ways_changed(net_ns_id, &nets);
+}
+
+/// The routes to `nets` have gone, or lead elsewhere.
+fn ways_changed(net_ns_id: u64, nets: &Prefixes) {
+    crate::ipv6_stack::path_mtus_forget_within(net_ns_id, nets);
+    super::cache_flush(net_ns_id);
     forget_orphaned_redirects();
 }
 
@@ -260,6 +314,8 @@ pub(crate) fn take_through_in(net_ns_id: u64, which: &RouteKey<'_>, nh_id: u32) 
     held[at].nh.as_ref()?;
     let gone = Group::around(which.table, held, at);
     g.remove(node, at);
+    crate::ipv6_stack::path_mtus_forget(net_ns_id, &which.prefix, which.prefix_len);
+    tables.changed();
     drop(tables);
     forget_orphaned_redirects();
     Some(gone)
@@ -291,6 +347,7 @@ pub(crate) fn tell_gone(net_ns_id: u64, gone: &[Group]) {
 /// one object in the order in which the listeners hear of them, the last one first.
 pub(crate) fn take_objects(net_ns_id: u64) -> Vec<Group> {
     let mut gone = TcbChunks::new();
+    let mut nets = Prefixes::default();
     {
         let routes = ROUTES.of(net_ns_id);
         let mut tables = routes.lock();
@@ -298,13 +355,8 @@ pub(crate) fn take_objects(net_ns_id: u64) -> Vec<Group> {
             table.retain(|r| {
                 let stays = r.nh.as_ref().is_none_or(|nh| !nh.is_dead());
                 if !stays {
-                    let alone = Group::of_one(id, r.kind, r.route.clone());
-                    gone.push(Group {
-                        metrics: r.metrics.get(),
-                        nh: r.nh.clone(),
-                        added: r.added,
-                        ..alone
-                    });
+                    nets.note(key(&r.route.prefix), r.route.prefix_len);
+                    gone.push(Group::alone(id, r));
                 }
                 stays
             });
@@ -314,7 +366,7 @@ pub(crate) fn take_objects(net_ns_id: u64) -> Vec<Group> {
             forget(*id, table);
         }
     }
-    forget_orphaned_redirects();
+    ways_changed(net_ns_id, &nets);
     let mut gone: Vec<Group> = gone.into_iter().collect();
     gone.sort_unstable_by_key(|group| Reverse(group.added));
     gone

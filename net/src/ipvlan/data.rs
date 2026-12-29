@@ -554,6 +554,7 @@ fn ipvlan_process_v4_outbound(
         return Ok(());
     }
     let (name, len, mtu) = (dev.name.clone(), frame.len(), dev.mtu);
+    let source = crate::pkt::source_of(&frame);
     let send = move |mac: Option<[u8; 6]>| {
         if let Some(mac) = mac {
             frame[..6].copy_from_slice(&mac);
@@ -562,7 +563,7 @@ fn ipvlan_process_v4_outbound(
         }
     };
     let send = alloc::boxed::Box::new(send);
-    crate::tcp_stack::neigh_output_on(ns, &name, nexthop, len, send);
+    crate::tcp_stack::neigh_output_for(ns, &name, nexthop, source, (len, send));
     Ok(())
 }
 

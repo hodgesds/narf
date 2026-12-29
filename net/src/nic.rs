@@ -1713,6 +1713,15 @@ mod tests {
         {
             return TestResult::Fail("GPERMADDR failed");
         }
+        // IFLA_PERM_ADDRESS of a link message.
+        let heard = crate::ipv6_conf_tests::told(0, 1, || {
+            crate::netlink_route::rtmsg_ifinfo(0, &name.0, crate::netlink_route::RTM_NEWLINK);
+        });
+        let mut wanted = [10u16.to_ne_bytes(), 54u16.to_ne_bytes()].concat();
+        wanted.extend_from_slice(&[2, 1, 2, 3, 4, 5]);
+        if !heard.iter().any(|m| m.windows(10).any(|at| at == wanted)) {
+            return TestResult::Fail("a link message lacks the permanent address");
+        }
         let mut small = alloc::vec![0; 13];
         put(&mut small, 0, 0x20);
         put(&mut small, 4, 5);

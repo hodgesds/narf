@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/ip_sockglue.c (ip_cmsg_recv_opts,
-// ip_cmsg_recv_retopts), net/ipv4/ip_input.c (ip_rcv_options) of v7.4.
+// ip_cmsg_recv_retopts, ip_ra_control), net/ipv4/ip_input.c (ip_call_ra_chain).
 // Linux kernel credits: see LICENSES.md.
 
 //! Linux syscall ABI conformance — the options of IPv4 packets that a socket hears of
-//! (IP_RECVOPTS, IP_RETOPTS).
+//! (IP_RECVOPTS, IP_RETOPTS), and packets with a Router Alert (IP_ROUTER_ALERT).
 
 use alloc::vec::Vec;
 
-use narf_lib::sysctl::ipv4::set_device_rp_filter;
+use narf_lib::sysctl::ipv4_conf::{self, Key};
 use narf_net::iface;
 use narf_net::pkt::ip_checksum;
 
@@ -17,6 +17,8 @@ use crate::abi_test_support::*;
 
 const AF_INET: u64 = 2;
 const SOCK_DGRAM: u64 = 2;
+const SOCK_RAW: u64 = 3;
+const IP_ROUTER_ALERT: u64 = 5;
 const IP_RECVOPTS: u64 = 6;
 const IP_RETOPTS: u64 = 7;
 
@@ -103,12 +105,13 @@ fn receive(fd: u64) -> Option<Got> {
     Some((data.get(..n)?.to_vec(), records))
 }
 
-/// Run `body` with the device `name`.
-fn with_device(name: &str, body: impl FnOnce() -> Outcome) -> TestResult {
+/// Run `body` with the device `name`, a router's.
+fn on_a_router(name: &str, body: impl FnOnce() -> Outcome) -> TestResult {
     iface::register(name, MAC, discard);
     iface::set_link_state(name, true);
     iface::add_addr(name, OWN, 24);
-    set_device_rp_filter(name, 0);
+    ipv4_conf::set_device(name, Key::Forwarding, 1);
+    ipv4_conf::set_device(name, Key::RpFilter, 0);
     let outcome = with_setup(body);
     iface::unregister(name);
     outcome
@@ -119,7 +122,7 @@ fn with_device(name: &str, body: impl FnOnce() -> Outcome) -> TestResult {
 fn smoke_abi_the_options_of_a_datagram_are_told() -> TestResult {
     const DEV: &str = "ipopts-a";
     const PORT: u16 = 47_385;
-    with_device(DEV, || {
+    on_a_router(DEV, || {
         let fd = socket(SOCK_DGRAM, 0)?;
         let mut address = [0u8; 16];
         address[..2].copy_from_slice(&(AF_INET as u16).to_ne_bytes());
@@ -220,4 +223,100 @@ fn smoke_abi_options_within_the_host_are_told() -> TestResult {
 kernel_test_in!(
     "syscall_abi/socket",
     smoke_abi_options_within_the_host_are_told
+);
+
+/// `ip_ra_control`, `ip_call_ra_chain`: a raw socket gets the packets of its protocol with a
+/// Router Alert that this host would pass on.
+fn smoke_abi_router_alerts_go_to_raw_sockets() -> TestResult {
+    const DEV: &str = "ipopts-b";
+    const RSVP: u8 = 46;
+    const ALERT: [u8; 4] = [148, 4, 0, 0];
+    const OTHER: [u8; 4] = [10, 85, 1, 77];
+    on_a_router(DEV, || {
+        let datagrams = socket(SOCK_DGRAM, 0)?;
+        let refused = set(datagrams, IP_ROUTER_ALERT, 1);
+        let _ = call(Syscall::Close.raw(), a0(datagrams));
+        let fd = socket(SOCK_RAW, u64::from(RSVP))?;
+        let arrive = |options: &[u8]| arrives(DEV, OTHER, RSVP, options, b"path");
+        arrive(&ALERT);
+        let unasked = receive(fd);
+        let first = [1, 1].map(|on| set(fd, IP_ROUTER_ALERT, on));
+        let sent = arrive(&ALERT);
+        let got = receive(fd);
+        arrive(&[]);
+        arrive(&[148, 4, 0, 1]);
+        let others = receive(fd);
+        let last = [0, 0].map(|on| set(fd, IP_ROUTER_ALERT, on));
+        arrive(&ALERT);
+        let after = receive(fd);
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        if refused != Some(-22) || first != [Some(0), Some(-98)] || last != [Some(0), Some(-105)] {
+            return Err("IP_ROUTER_ALERT has not the errno of Linux");
+        }
+        if got.map(|(packet, _)| packet) != Some(sent) {
+            return Err("a packet with a Router Alert does not go to the socket");
+        }
+        if unasked.is_some() || others.is_some() || after.is_some() {
+            return Err("the socket gets packets that it does not ask for");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_router_alerts_go_to_raw_sockets
+);
+
+/// `raw6_local_deliver`: a raw IPv6 socket gets what is behind the headers of the packets of
+/// its protocol.
+fn smoke_abi_raw_ipv6_sockets_get_their_protocol() -> TestResult {
+    use narf_net::ipv6::addrs::{self, AddrScope, AddrState, Ipv6IfAddr};
+    const AF_INET6: u64 = 10;
+    const DEV: &str = "ipopts-c";
+    const OWN6: [u8; 16] = [0x20, 1, 0xd, 0xb8, 0, 0x85, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    const PROTOCOL: u8 = 253;
+    on_a_router(DEV, || {
+        addrs::add(Ipv6IfAddr {
+            iface: DEV.into(),
+            addr: OWN6,
+            prefix_len: 64,
+            state: AddrState::Preferred,
+            scope: AddrScope::Global,
+            preferred_deadline_ns: u64::MAX,
+            valid_deadline_ns: u64::MAX,
+            temporary: false,
+        });
+        let args = a2(AF_INET6, SOCK_RAW, u64::from(PROTOCOL));
+        let Some(fd) = call(Syscall::SocketOpen.raw(), args).and_then(|fd| u64::try_from(fd).ok())
+        else {
+            return Err("no socket");
+        };
+        let arrive = |protocol: u8| {
+            let mut packet = [0u8; 44];
+            (packet[0], packet[5], packet[6], packet[7]) = (0x60, 4, protocol, 64);
+            packet[8..24].copy_from_slice(&OWN6);
+            packet[23] = 9;
+            packet[24..40].copy_from_slice(&OWN6);
+            packet[40..].copy_from_slice(b"raw6");
+            let mut frame = Vec::new();
+            frame.extend_from_slice(&MAC);
+            frame.extend_from_slice(&[2, 0, 0, 0, 0x85, 9]);
+            frame.extend_from_slice(&[0x86, 0xdd]);
+            frame.extend_from_slice(&packet);
+            narf_net::tcp_stack::rx_handler(DEV, &mut frame);
+        };
+        arrive(PROTOCOL);
+        let got = receive(fd);
+        arrive(PROTOCOL - 1);
+        let other = receive(fd);
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        if got.map(|(data, _)| data) != Some(b"raw6".to_vec()) || other.is_some() {
+            return Err("a raw socket does not get the packets of its protocol alone");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/socket",
+    smoke_abi_raw_ipv6_sockets_get_their_protocol
 );

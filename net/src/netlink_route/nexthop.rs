@@ -247,11 +247,11 @@ pub(super) fn change(
             let accepted = nexthop::users_accept(net_ns_id, &users, &config.what);
             accepted.map_err(|refusal| explained(refusal, msg))?;
         }
+        let old = nexthop::find(net_ns_id, config.id).filter(|_| !users.is_empty());
         let shown = nexthop::insert(net_ns_id, config, super::room_in(net_ns_id), msg)?;
         tell(&shown, RTM_NEWNEXTHOP, &mut told);
         if !users.is_empty() {
-            crate::route::objects_changed(net_ns_id);
-            crate::ipv6::route::objects_changed(net_ns_id);
+            nexthop::note_replaced(net_ns_id, old.as_ref().map(|old| &old.shape), &users);
             super::via_nexthop::tell_replaced(net_ns_id, &users, sender, &mut told);
         }
         if let Some(dev) = dev {

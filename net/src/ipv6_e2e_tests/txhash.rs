@@ -63,7 +63,7 @@ fn syns(id: u32, times: usize) -> Result<Vec<(u32, Vec<u8>)>, &'static str> {
             return Err("a timeout did not send one SYN");
         };
         let hash = arc.lock().txhash.hash;
-        if label_of(syn) != crate::ip_sysctl::flow_label_of(0, hash) {
+        if label_of(syn) != crate::ipv6::flowlabel::of_hash(0, hash) {
             return Err("a SYN does not have the flow label of the transmit hash");
         }
         seen.push((label_of(syn), syn[..6].to_vec()));
@@ -152,7 +152,7 @@ fn a_fin_comes_again(hosts: &Routed) -> Result<(), &'static str> {
     };
     let hash = || lookup_tcb(id).map(|arc| arc.lock().txhash.hash);
     let opened = hash().ok_or("the connection is gone")?;
-    if synack != crate::ip_sysctl::flow_label_of(0, opened) {
+    if synack != crate::ipv6::flowlabel::of_hash(0, opened) {
         return Err("the connection does not have the transmit hash of its SYN-ACK");
     }
     let before = mib::get(0, Mib::DuplicateDataRehash);
@@ -162,7 +162,7 @@ fn a_fin_comes_again(hosts: &Routed) -> Result<(), &'static str> {
     }
     let first = answer(101, ack, FLAG_ACK | FLAG_FIN, 5).ok_or("no answer to an old FIN")?;
     let moved = hash().ok_or("the connection is gone")?;
-    if moved == opened || first.0 != crate::ip_sysctl::flow_label_of(0, moved) {
+    if moved == opened || first.0 != crate::ipv6::flowlabel::of_hash(0, moved) {
         return Err("the answer to an old segment with a new flow label goes the same way");
     }
     let _ = answer(101, ack, FLAG_ACK | FLAG_FIN, 5);

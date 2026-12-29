@@ -28,13 +28,16 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_map::TcbChunks;
 
 use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
-use narf_lib::sysctl::ipv6::{device, device_in, Key};
+use narf_lib::sysctl::ipv6::{all, device, device_in, Key};
+use narf_lib::sysctl::neigh6::{self, Gc, Stat, Var, ND};
 
 use crate::netlink_dump::behind;
+use crate::netlink_route::neigh_event::{self, Event, Usage};
 use crate::pkt_ipv6::{
     self, append_nd_option, iter_nd_options, neighbor_advertisement, neighbor_solicitation,
     router_solicitation, ICMPV6_NEIGHBOR_ADVERTISEMENT, ICMPV6_NEIGHBOR_SOLICITATION,
@@ -43,33 +46,42 @@ use crate::pkt_ipv6::{
 };
 
 use super::addrs::{self, solicited_node_multicast};
+pub(crate) use super::ra::take as take_ra;
 pub use super::ra::{on_ra, on_ra_in, RaInfo, RaPrefix};
 use super::route;
 use super::timer;
 
 // ── `nd_tbl` (`net/ipv6/ndisc.c`) ───────────────────────────────────
+//
+// Its settings are `net.ipv6.neigh.*` ([`neigh6`]).
 
-/// `gc_thresh1`: below this many neighbours none is collected for idleness.
-const GC_THRESH1: usize = 128;
-/// `gc_thresh3`: the neighbours the table holds, machine-wide.
+/// `gc_thresh3` at the start: the neighbours the table of a namespace holds.
 pub const GC_THRESH3: usize = 1024;
-/// GC_STALETIME: how long a neighbour stays after its last use.
-const GC_STALETIME_NS: u64 = 60_000_000_000;
-/// DELAY_PROBE_TIME.
-const DELAY_PROBE_TIME_NS: u64 = 5_000_000_000;
 
-/// RETRANS_TIME of the device, which a router may have set.
-fn retrans_ns(net_ns_id: u64, iface: &str) -> u64 {
-    u64::from(super::conf::get(net_ns_id, iface).retrans_ms) * 1_000_000
+/// A time of the device.
+fn time_ns(net_ns_id: u64, iface: &str, var: Var) -> u64 {
+    u64::from(neigh6::count(net_ns_id, iface, var)) * 1_000_000
 }
 
-/// BASE_REACHABLE_TIME of the device.
-fn reachable_ns(net_ns_id: u64, iface: &str) -> u64 {
-    u64::from(super::conf::get(net_ns_id, iface).reachable_ms) * 1_000_000
+/// How long an answer may take: RETRANS_TIME of the device, which a router may have
+/// set, and HZ/100 or more.
+pub(super) fn retrans_ns(net_ns_id: u64, iface: &str) -> u64 {
+    time_ns(net_ns_id, iface, Var::RetransTime).max(10_000_000)
 }
 
-/// MCAST_PROBES while the address is unknown, UCAST_PROBES once it is.
-const MAX_PROBES: u8 = 3;
+/// `parms->reachable_time` of the device: between a half of BASE_REACHABLE_TIME and one
+/// and a half of it.
+pub(crate) fn reachable_ms(net_ns_id: u64, iface: &str) -> u32 {
+    table_reachable_ms(net_ns_id, Some(iface))
+}
+
+/// [`reachable_ms`], or with `None` that of `neigh.default` of the namespace.
+pub(crate) fn table_reachable_ms(net_ns_id: u64, iface: Option<&str>) -> u32 {
+    ND.reachable_ms(net_ns_id, iface).unwrap_or_else(|| {
+        let random = addrs::random_below(1 << 32) as u32;
+        ND.draw_reachable_ms(net_ns_id, iface, random)
+    })
+}
 
 /// Neighbor cache state (RFC 4861 §7.3.2).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -106,11 +118,17 @@ pub struct Neigh {
 struct NamespacedNeigh {
     net_ns_id: u64,
     neigh: Neigh,
-    /// Solicitations sent for the resolution or probe under way
-    /// (`neigh->probes`); 0 when there is none.
-    probes: u8,
-    /// Last use or update (`neigh->used`).
+    /// How far the questions of the resolution or probe under way have come
+    /// (`neigh->probes`): it asks the known address UCAST_PROBES times, which a
+    /// resolution has none for, then programs APP_PROBES times, then the group.
+    probes: u32,
+    /// When a packet was last sent to it (`neigh->used`), or when it was entered.
     used_ns: u64,
+    /// When it was last known to be there (`neigh->confirmed`): it said so itself, or
+    /// [`neigh_confirm`] was called. Before the start of the clock for one that has never been.
+    confirmed_ns: i64,
+    /// The last change of its state or its address (`neigh->updated`).
+    updated_ns: u64,
 }
 
 impl NamespacedNeigh {
@@ -124,11 +142,55 @@ impl NamespacedNeigh {
     }
 
     fn new(net_ns_id: u64, neigh: Neigh, now_ns: u64) -> Self {
-        Self {
+        let mut own = Self {
             net_ns_id,
             neigh,
             probes: 0,
             used_ns: now_ns,
+            confirmed_ns: now_ns as i64,
+            updated_ns: now_ns,
+        };
+        if !own.connected(now_ns) {
+            own.never_confirmed(now_ns);
+        }
+        own
+    }
+
+    /// `neigh_alloc`: the last confirmation is long over.
+    fn never_confirmed(&mut self, now_ns: u64) {
+        let reachable = time_ns(self.net_ns_id, &self.neigh.iface, Var::BaseReachableTime);
+        self.confirmed_ns = now_ns as i64 - 2 * reachable as i64;
+    }
+
+    /// For how long nobody has confirmed it.
+    fn unconfirmed_ns(&self, now_ns: u64) -> u64 {
+        u64::try_from(now_ns as i64 - self.confirmed_ns).unwrap_or(0)
+    }
+
+    /// For how long it has not been used, or confirmed if that was later
+    /// (`neigh_periodic_work`).
+    fn idle_ns(&self, now_ns: u64) -> u64 {
+        let unused = now_ns.saturating_sub(self.used_ns);
+        unused.min(self.unconfirmed_ns(now_ns))
+    }
+
+    /// NUD_IN_TIMER: something happens to it by itself.
+    fn in_timer(&self, now_ns: u64) -> bool {
+        match self.neigh.state {
+            NeighState::Reachable => self.connected(now_ns) && !self.is_permanent(),
+            NeighState::Stale | NeighState::Failed => false,
+            NeighState::Incomplete | NeighState::Delay | NeighState::Probe => true,
+        }
+    }
+
+    /// What messages tell of it at `now_ns`.
+    fn usage(&self, now_ns: u64) -> Usage {
+        Usage {
+            confirmed_ns: self.unconfirmed_ns(now_ns),
+            used_ns: now_ns.saturating_sub(self.used_ns),
+            updated_ns: now_ns.saturating_sub(self.updated_ns),
+            references: u32::from(self.in_timer(now_ns)),
+            probes: self.probes,
         }
     }
 
@@ -142,33 +204,92 @@ impl NamespacedNeigh {
         n.state == NeighState::Reachable && (n.deadline_ns == 0 || now_ns < n.deadline_ns)
     }
 
-    /// How much is lost when the entry goes, as the ARP cache ranks its own:
-    /// a stale address is asked for again, a confirmed one is in use.
-    fn rank(&self, now_ns: u64) -> u8 {
-        match self.neigh.state {
-            _ if self.connected(now_ns) => 4,
-            NeighState::Failed => 0,
-            NeighState::Reachable | NeighState::Stale => 1,
-            NeighState::Incomplete => 2,
-            NeighState::Delay | NeighState::Probe => 3,
-        }
+    /// What listeners are told of it.
+    fn event(&self) -> Event {
+        Event::of_ipv6(self.net_ns_id, &self.neigh, self.usage(now_ns()))
+    }
+
+    /// Whoever entered it wants it to stay (`NUD_PERMANENT`, `NUD_NOARP`).
+    fn is_permanent(&self) -> bool {
+        self.neigh.state == NeighState::Reachable && self.neigh.deadline_ns == 0
+    }
+
+    fn setting(&self, var: Var) -> u32 {
+        neigh6::count(self.net_ns_id, &self.neigh.iface, var)
+    }
+
+    /// How long it is reachable from its last confirmation on.
+    fn reachable_ns(&self) -> u64 {
+        u64::from(reachable_ms(self.net_ns_id, &self.neigh.iface)) * 1_000_000
+    }
+
+    /// The state is `state` from now on, until something happens at `deadline_ns`.
+    fn enter(&mut self, state: NeighState, deadline_ns: u64, now_ns: u64) {
+        self.neigh.state = state;
+        self.neigh.deadline_ns = deadline_ns;
+        self.updated_ns = now_ns;
+    }
+
+    /// The address is to be verified after DELAY_PROBE_TIME. Returns when.
+    fn delay(&mut self, now_ns: u64) -> u64 {
+        let wait = time_ns(self.net_ns_id, &self.neigh.iface, Var::DelayFirstProbeTime);
+        let deadline_ns = now_ns.saturating_add(wait);
+        self.enter(NeighState::Delay, deadline_ns, now_ns);
+        deadline_ns
     }
 
     /// `neigh_invalidate`: nobody answered.
-    fn fail(&mut self) {
-        self.neigh.state = NeighState::Failed;
+    fn fail(&mut self, now_ns: u64) {
+        self.enter(NeighState::Failed, 0, now_ns);
         self.neigh.mac = None;
-        self.neigh.deadline_ns = 0;
-        self.probes = 0;
     }
 
-    /// The first solicitation of a resolution is on its way.
-    fn start_resolution(&mut self, now_ns: u64) {
-        self.neigh.state = NeighState::Incomplete;
-        let wait = retrans_ns(self.net_ns_id, &self.neigh.iface);
-        self.neigh.deadline_ns = now_ns.saturating_add(wait);
-        self.probes = 1;
+    /// `neigh_max_probes`.
+    fn max_probes(&self) -> u32 {
+        let last = if self.neigh.state == NeighState::Probe {
+            Var::McastResolicit
+        } else {
+            Var::McastSolicit
+        };
+        self.setting(Var::UcastSolicit)
+            .saturating_add(self.setting(Var::AppSolicit))
+            .saturating_add(self.setting(last))
+    }
+
+    /// `ndisc_solicit`: whom the next question goes to.
+    fn ask(&mut self) -> NeighProbe {
+        let asked = self.probes;
+        self.probes = asked.saturating_add(1);
+        let known = self.setting(Var::UcastSolicit);
+        let programs = self.setting(Var::AppSolicit);
+        NeighProbe {
+            net_ns_id: self.net_ns_id,
+            iface: self.neigh.iface.clone(),
+            target: self.neigh.ip,
+            mac: self.neigh.mac.filter(|_| asked < known),
+            programs: asked
+                .checked_sub(known)
+                .is_some_and(|asked| asked < programs),
+        }
+    }
+
+    /// `__neigh_event_send`: ask for the address, unless nobody is to be asked.
+    fn start_resolution(&mut self, now_ns: u64) -> Resolution {
         self.used_ns = now_ns;
+        let programs = self.setting(Var::AppSolicit) != 0;
+        if !programs && self.setting(Var::McastSolicit) == 0 {
+            self.fail(now_ns);
+            return Resolution::Refused;
+        }
+        let wait = retrans_ns(self.net_ns_id, &self.neigh.iface);
+        self.enter(NeighState::Incomplete, now_ns.saturating_add(wait), now_ns);
+        // The first question is the caller's.
+        self.probes = self.setting(Var::UcastSolicit).saturating_add(1);
+        if programs {
+            Resolution::AskPrograms
+        } else {
+            Resolution::Started
+        }
     }
 
     /// `__neigh_update` for what a message on the link said. Returns the
@@ -181,6 +302,10 @@ impl NamespacedNeigh {
         };
         let known = self.neigh.mac;
         let mut router = up.router;
+        if up.confirmed && known.or(up.lladdr).is_some() {
+            // Also if it keeps another address than the one that was said.
+            self.confirmed_ns = now_ns as i64;
+        }
         let (mac, state) = match (known, up.lladdr) {
             // Nothing known and nothing said.
             (None, None) => return None,
@@ -201,20 +326,22 @@ impl NamespacedNeigh {
             // The same address, unconfirmed, changes nothing.
             (Some(known), _) => (known, self.neigh.state),
         };
+        if state != self.neigh.state || known != Some(mac) {
+            self.updated_ns = now_ns;
+        }
+        if known != Some(mac) && state != NeighState::Reachable {
+            self.never_confirmed(now_ns);
+        }
         if state == NeighState::Reachable && up.confirmed {
-            let time = reachable_ns(self.net_ns_id, &self.neigh.iface);
-            self.neigh.deadline_ns = now_ns.saturating_add(time);
-            self.probes = 0;
+            self.neigh.deadline_ns = now_ns.saturating_add(self.reachable_ns());
         } else if state != self.neigh.state || known != Some(mac) {
             self.neigh.deadline_ns = 0;
-            self.probes = 0;
         }
         self.neigh.mac = Some(mac);
         self.neigh.state = state;
         if let Some(is_router) = router {
             self.neigh.is_router = is_router;
         }
-        self.used_ns = now_ns;
         known.is_none().then_some(mac)
     }
 }
@@ -247,39 +374,95 @@ fn iface_namespace(iface: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Make room for one more neighbour: at [`GC_THRESH3`], the namespace that
-/// holds the most loses the one of least use to it (`neigh_forced_gc`).
-/// Returns that one, for the caller to [`lost`] once the table is unlocked.
-///
-/// LINUX-GAP: `neigh_alloc` refuses the new neighbour if no other can go
-/// ("neighbor table overflow"), which lets whoever fills the table keep
-/// everybody else from reaching a new neighbour.
-fn make_room(table: &mut TcbChunks<NamespacedNeigh>, now_ns: u64) -> Option<FailedNeigh> {
-    if table.is_empty() || table.len() < GC_THRESH3 && table.try_reserve_one().is_ok() {
+/// How often `neigh_forced_gc` runs above `gc_thresh2`, and how long a neighbour is safe from it.
+const FLUSH_NS: u64 = 5_000_000_000;
+
+/// `neigh_alloc`: make room for one more neighbour of namespace `net_ns_id`, among those that
+/// nobody entered to stay (`exempt_from_gc`). Above its `gc_thresh2` now and then, and at
+/// `gc_thresh3` always, those go that did not answer, and those that have not changed for some
+/// seconds and wait for nothing (`neigh_forced_gc`). Returns those that went, for the caller to
+/// pass to [`lost`] once the table is unlocked, or `None` if there is no room: none could go
+/// or there is no memory, and the new one is refused.
+#[must_use]
+fn make_room(
+    table: &mut TcbChunks<NamespacedNeigh>,
+    net_ns_id: u64,
+    now_ns: u64,
+) -> Option<TcbChunks<NamespacedNeigh>> {
+    let mut gone = TcbChunks::new();
+    if table.try_reserve_one().is_err() {
         return None;
     }
-    let mut held: BTreeMap<u64, usize> = BTreeMap::new();
-    for e in table.iter() {
-        *held.entry(e.net_ns_id).or_insert(0) += 1;
-    }
-    let largest = held.iter().max_by_key(|(_, n)| **n).map(|(ns, _)| *ns)?;
-    let victim = table
+    let (second, third) = (
+        ND.threshold(net_ns_id, Gc::Thresh2),
+        ND.threshold(net_ns_id, Gc::Thresh3),
+    );
+    let ours = table
         .iter()
-        .enumerate()
-        .filter(|(_, e)| e.net_ns_id == largest)
-        .min_by_key(|(_, e)| (e.rank(now_ns), e.used_ns))
-        .map(|(i, _)| i)?;
-    let gone = table.swap_remove(victim);
-    Some((gone.net_ns_id, gone.neigh.iface, gone.neigh.ip))
+        .filter(|e| e.net_ns_id == net_ns_id && !e.is_permanent());
+    let held = ours.count();
+    let since = now_ns.saturating_sub(ND.flushed_ns(net_ns_id));
+    if held < third && (held < second || since <= FLUSH_NS) {
+        ND.add_stat(net_ns_id, Stat::Allocs, 1);
+        return Some(gone);
+    }
+    // The new one counts already.
+    let surplus = (held + 1).saturating_sub(second).max(1);
+    table.retain(|e| {
+        if e.net_ns_id != net_ns_id {
+            return true;
+        }
+        let idle = match e.neigh.state {
+            NeighState::Failed => true,
+            NeighState::Reachable | NeighState::Stale => {
+                !e.connected(now_ns) && now_ns.saturating_sub(e.updated_ns) > FLUSH_NS
+            }
+            NeighState::Incomplete | NeighState::Delay | NeighState::Probe => false,
+        };
+        if !idle || gone.len() >= surplus {
+            return true;
+        }
+        gone.push(e.clone());
+        false
+    });
+    ND.flushes(net_ns_id, now_ns);
+    if gone.is_empty() && held >= third {
+        ND.add_stat(net_ns_id, Stat::TableFulls, 1);
+        return None;
+    }
+    ND.add_stat(net_ns_id, Stat::Allocs, 1);
+    Some(gone)
 }
 
-/// `neigh_destroy`: a neighbour left the table for another, and the packets
-/// that wait for it leave with it. Nobody is told: this runs in the middle of
-/// somebody else's packet.
-fn lost(gone: Option<FailedNeigh>) {
-    if let Some((net_ns_id, iface, ip)) = gone {
-        crate::ipv6_stack::drop_pending6(net_ns_id, iface, ip);
+/// `neigh_destroy`: neighbours left the table for another, and the packets
+/// that wait for them leave with them. Their senders are not told: this runs in the middle
+/// of somebody else's packet.
+fn lost(gone: TcbChunks<NamespacedNeigh>) {
+    tell_gone(&gone);
+    for e in gone {
+        crate::ipv6_stack::drop_pending6(e.net_ns_id, e.neigh.iface, e.neigh.ip);
     }
+}
+
+/// `neigh_cleanup_and_release`: listeners are told of those that went.
+fn tell_gone(gone: &TcbChunks<NamespacedNeigh>) {
+    for e in gone {
+        neigh_event::tell(&e.event().gone());
+    }
+}
+
+/// Take the neighbours that `goes` picks out of the table, and tell of them.
+#[inline(never)]
+fn forget_where(goes: impl Fn(&NamespacedNeigh) -> bool) {
+    let mut gone = TcbChunks::new();
+    NEIGH.lock().retain(|e| {
+        let stays = !goes(e);
+        if !stays {
+            gone.push(e.clone());
+        }
+        stays
+    });
+    tell_gone(&gone);
 }
 
 /// Insert / update a neighbor entry (`neigh_add`). What waits for the
@@ -288,9 +471,40 @@ pub fn neigh_upsert(entry: Neigh) {
     neigh_upsert_in(iface_namespace(&entry.iface), entry);
 }
 
-pub fn neigh_upsert_in(net_ns_id: u64, entry: Neigh) {
+/// `neigh_add`: `entry` as a program enters it. One that `lasts` (`NUD_PERMANENT`,
+/// `NUD_NOARP`) is valid for ever, others are asked again as if they had been heard of.
+/// Whether there was room for it.
+#[must_use]
+pub(crate) fn enter_in(net_ns_id: u64, mut entry: Neigh, lasts: bool) -> bool {
     let now = now_ns();
-    let mut gone = None;
+    let wait_ns = match entry.state {
+        NeighState::Reachable if !lasts => {
+            u64::from(reachable_ms(net_ns_id, &entry.iface)) * 1_000_000
+        }
+        NeighState::Delay => time_ns(net_ns_id, &entry.iface, Var::DelayFirstProbeTime),
+        NeighState::Probe => retrans_ns(net_ns_id, &entry.iface),
+        _ => {
+            entry.deadline_ns = 0;
+            return enter(net_ns_id, entry);
+        }
+    };
+    entry.deadline_ns = now.saturating_add(wait_ns).max(1);
+    let due_ns = entry.deadline_ns;
+    let entered = enter(net_ns_id, entry);
+    timer::arm_at(due_ns);
+    entered
+}
+
+/// [`neigh_upsert`] in namespace `net_ns_id`. A new one for which there is no room is not
+/// entered.
+pub fn neigh_upsert_in(net_ns_id: u64, entry: Neigh) {
+    let _ = enter(net_ns_id, entry);
+}
+
+/// Whether there was room for `entry`.
+fn enter(net_ns_id: u64, entry: Neigh) -> bool {
+    let now = now_ns();
+    let mut gone = TcbChunks::new();
     let (iface, ip, mac) = (entry.iface.clone(), entry.ip, entry.mac);
     {
         let mut g = NEIGH.lock();
@@ -298,10 +512,28 @@ pub fn neigh_upsert_in(net_ns_id: u64, entry: Neigh) {
             .iter_mut()
             .find(|e| e.is(net_ns_id, &entry.iface, &entry.ip))
         {
-            *e = NamespacedNeigh::new(net_ns_id, entry, now);
+            let mut new = NamespacedNeigh::new(net_ns_id, entry, now);
+            (new.used_ns, new.probes) = (e.used_ns, e.probes);
+            if new.neigh.mac == e.neigh.mac {
+                if new.neigh.state != NeighState::Reachable {
+                    new.confirmed_ns = e.confirmed_ns;
+                }
+                if new.neigh.state == e.neigh.state {
+                    new.updated_ns = e.updated_ns;
+                }
+            }
+            *e = new;
         } else {
-            gone = make_room(&mut g, now);
-            g.push(NamespacedNeigh::new(net_ns_id, entry, now));
+            let entry = NamespacedNeigh::new(net_ns_id, entry, now);
+            if entry.is_permanent() {
+                ND.add_stat(net_ns_id, Stat::Allocs, 1);
+            } else {
+                let Some(went) = make_room(&mut g, net_ns_id, now) else {
+                    return false;
+                };
+                gone = went;
+            }
+            g.push(entry);
         }
     }
     lost(gone);
@@ -310,6 +542,7 @@ pub fn neigh_upsert_in(net_ns_id: u64, entry: Neigh) {
         None => crate::ipv6_stack::neighbor_failed(net_ns_id, &iface, ip),
     }
     timer::arm_gc();
+    true
 }
 
 /// `ndisc_update`: apply what a message on the link said about `(iface, ip)`,
@@ -317,15 +550,22 @@ pub fn neigh_upsert_in(net_ns_id: u64, entry: Neigh) {
 /// the table.
 fn neigh_update_in(net_ns_id: u64, iface: &str, ip: [u8; 16], up: NeighUpdate) -> bool {
     let now = now_ns();
-    let mut gone = None;
-    let resolved = {
+    ND.add_stat(net_ns_id, Stat::Lookups, 1);
+    let mut gone = TcbChunks::new();
+    let mut ends = 0;
+    let (resolved, event) = {
         let mut g = NEIGH.lock();
-        let at = match g.iter().position(|e| e.is(net_ns_id, iface, &ip)) {
+        let known = g.iter().position(|e| e.is(net_ns_id, iface, &ip));
+        ND.add_stat(net_ns_id, Stat::Hits, usize::from(known.is_some()));
+        let at = match known {
             // `ndisc_recv_na`: too late an answer is none.
             Some(at) if !up.create && g[at].neigh.state == NeighState::Failed => return false,
             Some(at) => at,
             None if up.create => {
-                gone = make_room(&mut g, now);
+                let Some(went) = make_room(&mut g, net_ns_id, now) else {
+                    return false;
+                };
+                gone = went;
                 g.push(NamespacedNeigh::new(
                     net_ns_id,
                     Neigh {
@@ -342,9 +582,22 @@ fn neigh_update_in(net_ns_id: u64, iface: &str, ip: [u8; 16], up: NeighUpdate) -
             }
             None => return false,
         };
-        g[at].update(&up, now)
+        let e = &mut g[at];
+        let shown = |e: &NamespacedNeigh| (e.neigh.state, e.neigh.mac, e.neigh.is_router);
+        let before = shown(e);
+        let resolved = e.update(&up, now);
+        if e.connected(now) {
+            ends = e.neigh.deadline_ns;
+        }
+        (resolved, (shown(e) != before).then(|| e.event().held()))
     };
     lost(gone);
+    if let Some(event) = event {
+        neigh_event::tell(&event);
+    }
+    if ends != 0 {
+        timer::arm_at(ends);
+    }
     timer::arm_gc();
     if let Some(mac) = resolved {
         crate::ipv6_stack::neighbor_resolved(net_ns_id, iface, ip, mac);
@@ -359,6 +612,10 @@ pub(crate) enum Resolution {
     Known([u8; 6]),
     /// The caller sends the first solicitation; the timer repeats it.
     Started,
+    /// The caller asks the programs that enter neighbours, as `app_solicit` says.
+    AskPrograms,
+    /// Nobody is to be asked, neither programs nor the link, or there is no room for it.
+    Refused,
     /// Solicitations are being sent already.
     UnderWay,
 }
@@ -367,19 +624,22 @@ pub(crate) enum Resolution {
 /// `Incomplete` unless it is being asked for already.
 pub(crate) fn begin_resolution(net_ns_id: u64, iface: &str, ip: [u8; 16]) -> Resolution {
     let now = now_ns();
-    let mut gone = None;
-    {
+    let mut gone = TcbChunks::new();
+    let begun = {
         let mut g = NEIGH.lock();
         if let Some(e) = g.iter_mut().find(|e| e.is(net_ns_id, iface, &ip)) {
             if let Some(mac) = e.neigh.mac {
                 return Resolution::Known(mac);
             }
-            if e.probes != 0 {
+            if e.neigh.state == NeighState::Incomplete && e.neigh.deadline_ns != 0 {
                 return Resolution::UnderWay;
             }
-            e.start_resolution(now);
+            e.start_resolution(now)
         } else {
-            gone = make_room(&mut g, now);
+            let Some(went) = make_room(&mut g, net_ns_id, now) else {
+                return Resolution::Refused;
+            };
+            gone = went;
             let mut e = NamespacedNeigh::new(
                 net_ns_id,
                 Neigh {
@@ -392,14 +652,15 @@ pub(crate) fn begin_resolution(net_ns_id: u64, iface: &str, ip: [u8; 16]) -> Res
                 },
                 now,
             );
-            e.start_resolution(now);
+            let begun = e.start_resolution(now);
             g.push(e);
+            begun
         }
-    }
+    };
     lost(gone);
     timer::arm_at(now.saturating_add(retrans_ns(net_ns_id, iface)));
     timer::arm_gc();
-    Resolution::Started
+    begun
 }
 
 /// Look up the MAC for `(iface, ip)`. Returns `None` if no entry or
@@ -421,22 +682,17 @@ pub fn neigh_lookup_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> Option<[u8
         return Some(ha);
     }
     let now = now_ns();
-    let (mac, delayed) = {
+    let (mac, due) = {
         let mut g = NEIGH.lock();
         let e = g.iter_mut().find(|e| e.is(net_ns_id, iface, ip))?;
         let mac = e.neigh.mac?;
         e.used_ns = now;
         let stale =
             matches!(e.neigh.state, NeighState::Reachable | NeighState::Stale) && !e.connected(now);
-        if stale {
-            e.neigh.state = NeighState::Delay;
-            e.neigh.deadline_ns = now.saturating_add(DELAY_PROBE_TIME_NS);
-            e.probes = 0;
-        }
-        (mac, stale)
+        (mac, stale.then(|| e.delay(now)))
     };
-    if delayed {
-        timer::arm_at(now.saturating_add(DELAY_PROBE_TIME_NS));
+    if let Some(due) = due {
+        timer::arm_at(due);
     }
     Some(mac)
 }
@@ -450,16 +706,47 @@ pub(crate) fn state_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> Option<Nei
 
 /// The neighbours whose state `of` picks, in their order.
 pub(crate) fn in_state(of: impl Fn(NeighState) -> bool) -> Vec<FailedNeigh> {
+    picked(|e| of(e.neigh.state))
+}
+
+/// The neighbours that left all questions unanswered longer ago than the
+/// `router_probe_interval` of their device, in their order (`rt6_probe`).
+pub(super) fn to_ask_again() -> Vec<FailedNeigh> {
+    let now = now_ns();
+    picked(|e| {
+        e.neigh.state == NeighState::Failed
+            && now.saturating_sub(e.updated_ns)
+                > route::router_probe_ns(e.net_ns_id, &e.neigh.iface)
+    })
+}
+
+fn picked(of: impl Fn(&NamespacedNeigh) -> bool) -> Vec<FailedNeigh> {
     let mut picked: Vec<FailedNeigh> = narf_lib::sync::snapshot_pre_reserved(
         || NEIGH.lock(),
-        |held| held.iter().filter(|e| of(e.neigh.state)).count(),
+        |held| held.iter().filter(|e| of(e)).count(),
         |held, picked| {
-            let of_state = held.iter().filter(|e| of(e.neigh.state));
-            picked.extend(of_state.map(|e| (e.net_ns_id, e.neigh.iface.clone(), e.neigh.ip)));
+            let those = held.iter().filter(|e| of(e));
+            picked.extend(those.map(|e| (e.net_ns_id, e.neigh.iface.clone(), e.neigh.ip)));
         },
     );
     picked.sort_unstable();
     picked
+}
+
+/// `neigh_confirm`: somebody who sends to the neighbour `ip` knows that it is there. One that
+/// is reachable is so for another reachable time from now on, and one that waits to be asked
+/// is not asked ([`timer_pass`]).
+pub fn neigh_confirm(net_ns_id: u64, iface: &str, ip: &[u8; 16]) {
+    let now = now_ns();
+    let mut table = NEIGH.lock();
+    let Some(e) = table.iter_mut().find(|e| e.is(net_ns_id, iface, ip)) else {
+        return;
+    };
+    e.confirmed_ns = now as i64;
+    if e.connected(now) && !e.is_permanent() {
+        // The timer looks again when the old time is over.
+        e.neigh.deadline_ns = now.saturating_add(e.reachable_ns());
+    }
 }
 
 /// Snapshot the cache.
@@ -481,13 +768,27 @@ pub fn neigh_list_in(net_ns_id: u64) -> Vec<Neigh> {
     )
 }
 
-/// The next few of [`neigh_list_in`], each with its number: behind the one with
+/// The neighbours of namespace `net_ns_id`.
+pub(crate) fn entries_in(net_ns_id: u64) -> usize {
+    let table = NEIGH.lock();
+    let ours = table.iter().filter(|e| e.net_ns_id == net_ns_id);
+    ours.count()
+}
+
+/// Those of one device.
+pub(crate) fn count_on(net_ns_id: u64, iface: &str) -> usize {
+    let table = NEIGH.lock();
+    let on = |e: &&NamespacedNeigh| e.net_ns_id == net_ns_id && e.neigh.iface == iface;
+    table.iter().filter(on).count()
+}
+
+/// The next few of [`neigh_list_in`], each with its number and its use: behind the one with
 /// the address `last`, which had the number `index`, or the first ones.
 pub(crate) fn neigh_list_from(
     net_ns_id: u64,
     index: usize,
     last: Option<[u8; 16]>,
-) -> Vec<(usize, Neigh)> {
+) -> Vec<(usize, Neigh, Usage)> {
     const TAKEN: usize = 32;
     let now = now_ns();
     let neighs = NEIGH.lock();
@@ -502,7 +803,7 @@ pub(crate) fn neigh_list_from(
         .skip(from)
         .filter(|(_, e)| e.net_ns_id == net_ns_id)
         .take(TAKEN)
-        .map(|(at, e)| (at, e.shown(now)))
+        .map(|(at, e)| (at, e.shown(now), e.usage(now)))
         .collect()
 }
 
@@ -524,17 +825,6 @@ pub fn neigh_remove_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> bool {
     removed
 }
 
-/// End the resolution of `(iface, ip)`, which lost its queue to another
-/// neighbour, unless a packet has been queued on it again since.
-pub(crate) fn neigh_forget_incomplete_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) {
-    // Lock order: `NEIGH` before the queues. Nothing else holds both.
-    let mut g = NEIGH.lock();
-    if crate::ipv6_stack::has_pending6(net_ns_id, iface, *ip) {
-        return;
-    }
-    g.retain(|e| !(e.is(net_ns_id, iface, ip) && e.neigh.mac.is_none()));
-}
-
 /// Mark an entry `Stale` if it was `Reachable` for longer than its
 /// deadline (RFC 4861 §7.3.3 reachable-timer expiry).
 pub fn age_tick(now_ns: u64) {
@@ -550,18 +840,22 @@ pub(crate) struct NeighProbe {
     /// Ask this address whether it still is the neighbour's; `None` asks the
     /// target's solicited-node group for one.
     pub(crate) mac: Option<[u8; 6]>,
+    /// Ask the programs that listen instead (`neigh_app_ns`).
+    pub(crate) programs: bool,
 }
 
 /// A neighbour that did not answer: its namespace, interface and address.
 pub(crate) type FailedNeigh = (u64, String, [u8; 16]);
 
 /// `neigh_timer_handler` for every neighbour whose deadline has passed: ask
-/// again, or give up after [`MAX_PROBES`] solicitations without an answer.
+/// again, or give up after as many solicitations without an answer as `*_solicit` say.
+/// Listeners are told of those that are stale, asked again or given up.
 /// Returns the solicitations to send, the neighbours given up and the next
 /// deadline of one that waits for an answer.
 pub(crate) fn timer_pass(now_ns: u64) -> (Vec<NeighProbe>, Vec<FailedNeigh>, Option<u64>) {
     let mut probes = Vec::new();
     let mut failed = Vec::new();
+    let mut events = Vec::new();
     let mut next: Option<u64> = None;
     let mut wait = |deadline_ns: u64| {
         next = Some(next.map_or(deadline_ns, |at| at.min(deadline_ns)));
@@ -571,63 +865,112 @@ pub(crate) fn timer_pass(now_ns: u64) -> (Vec<NeighProbe>, Vec<FailedNeigh>, Opt
         if n.deadline_ns == 0 || matches!(n.state, NeighState::Stale | NeighState::Failed) {
             continue;
         }
-        if n.state == NeighState::Reachable {
-            if now_ns >= n.deadline_ns {
-                n.state = NeighState::Stale;
-                n.deadline_ns = 0;
-            }
-            continue;
-        }
         if now_ns < n.deadline_ns {
             wait(n.deadline_ns);
             continue;
         }
-        if n.state == NeighState::Delay {
-            n.state = NeighState::Probe;
-            e.probes = 0;
-        }
-        if e.probes >= MAX_PROBES {
-            failed.push((e.net_ns_id, n.iface.clone(), n.ip));
-            e.fail();
+        if n.state == NeighState::Reachable {
+            // One that has just been used is verified, another is when it is used.
+            let lately = time_ns(e.net_ns_id, &n.iface, Var::DelayFirstProbeTime);
+            if now_ns <= e.used_ns.saturating_add(lately) {
+                wait(e.delay(now_ns));
+            } else {
+                e.enter(NeighState::Stale, 0, now_ns);
+                events.push(e.event().held());
+            }
             continue;
         }
-        e.probes += 1;
-        n.deadline_ns = now_ns.saturating_add(retrans_ns(e.net_ns_id, &n.iface));
-        probes.push(NeighProbe {
-            net_ns_id: e.net_ns_id,
-            iface: n.iface.clone(),
-            target: n.ip,
-            mac: n.mac,
-        });
-        wait(n.deadline_ns);
+        let is_suspected = n.state == NeighState::Delay;
+        if is_suspected {
+            let lately = time_ns(e.net_ns_id, &e.neigh.iface, Var::DelayFirstProbeTime);
+            let since = e.unconfirmed_ns(now_ns);
+            if since <= lately {
+                // It is there, as whoever sends to it says.
+                let ends = now_ns.saturating_add(e.reachable_ns().saturating_sub(since));
+                e.enter(NeighState::Reachable, ends.max(1), now_ns);
+                events.push(e.event());
+                wait(ends);
+                continue;
+            }
+            e.enter(NeighState::Probe, 0, now_ns);
+            e.probes = 0;
+        }
+        if e.probes >= e.max_probes() {
+            failed.push((e.net_ns_id, e.neigh.iface.clone(), e.neigh.ip));
+            e.fail(now_ns);
+            events.push(e.event().held());
+            ND.add_stat(e.net_ns_id, Stat::ResFailed, 1);
+            continue;
+        }
+        if is_suspected {
+            events.push(e.event());
+        }
+        let next_ns = now_ns.saturating_add(retrans_ns(e.net_ns_id, &e.neigh.iface));
+        e.neigh.deadline_ns = next_ns;
+        probes.push(e.ask());
+        wait(next_ns);
     }
+    neigh_event::tell_all(&events);
     (probes, failed, next)
 }
 
-/// `neigh_periodic_work`: with [`GC_THRESH1`] neighbours or more, remove those
+/// When `neigh_periodic_work` last drew the reachable times (`tbl->last_rand`), and how
+/// often it does.
+static LAST_DRAWN_NS: AtomicU64 = AtomicU64::new(0);
+const DRAW_NS: u64 = 300 * 1_000_000_000;
+
+/// `tbl->last_rand`.
+pub(crate) fn drawn_ns() -> u64 {
+    LAST_DRAWN_NS.load(Ordering::Relaxed)
+}
+
+/// `neigh_periodic_work`: with `gc_thresh1` neighbours or more, remove those
 /// that did not answer, and those that are neither confirmed nor being asked
-/// for, are no default router and have not been used for
-/// [`GC_STALETIME_NS`]. Removes the default routers whose lifetime has ended
-/// too. Returns whether any of either is left.
+/// for, are no default router and have not been used for `gc_stale_time`. Removes the
+/// default routers whose lifetime has ended too. Returns whether any of either is left.
 pub(crate) fn gc_pass(now_ns: u64) -> bool {
+    if now_ns.saturating_sub(drawn_ns()) > DRAW_NS {
+        LAST_DRAWN_NS.store(now_ns, Ordering::Relaxed);
+        ND.redraw_reachable_times();
+    }
+    ND.count_periodic_run();
     // Lock order: `ROUTERS` before `NEIGH`. Nothing else holds both.
     let mut routers = ROUTERS.lock();
     routers.retain(|e| now_ns < e.router.deadline_ns);
     let mut g = NEIGH.lock();
-    if g.len() >= GC_THRESH1 {
-        g.retain(|e| match e.neigh.state {
-            NeighState::Failed => false,
-            NeighState::Incomplete | NeighState::Delay | NeighState::Probe => true,
-            NeighState::Reachable | NeighState::Stale => {
-                e.connected(now_ns)
-                    || now_ns.saturating_sub(e.used_ns) < GC_STALETIME_NS
-                    || routers
-                        .iter()
-                        .any(|r| e.is(r.net_ns_id, &r.router.iface, &r.router.addr))
+    // Each namespace whose table has `gc_thresh1` or more.
+    let mut held: BTreeMap<u64, usize> = BTreeMap::new();
+    for e in g.iter() {
+        *held.entry(e.net_ns_id).or_insert(0) += 1;
+    }
+    held.retain(|net_ns_id, n| *n >= ND.threshold(*net_ns_id, Gc::Thresh1));
+    let mut gone = TcbChunks::new();
+    if !held.is_empty() {
+        g.retain(|e| {
+            let stays = match e.neigh.state {
+                _ if !held.contains_key(&e.net_ns_id) => true,
+                NeighState::Failed => false,
+                NeighState::Incomplete | NeighState::Delay | NeighState::Probe => true,
+                NeighState::Reachable | NeighState::Stale => {
+                    e.connected(now_ns)
+                        || e.idle_ns(now_ns)
+                            < time_ns(e.net_ns_id, &e.neigh.iface, Var::GcStaleTime)
+                        || routers
+                            .iter()
+                            .any(|r| e.is(r.net_ns_id, &r.router.iface, &r.router.addr))
+                }
+            };
+            if !stays {
+                gone.push(e.event().gone());
             }
+            stays
         });
     }
-    !g.is_empty() || !routers.is_empty()
+    let is_left = !g.is_empty() || !routers.is_empty();
+    drop(g);
+    drop(routers);
+    neigh_event::tell_soon(gone);
+    is_left
 }
 
 // ── Default router list (RFC 4861 §6.3.4) ───────────────────────────
@@ -684,16 +1027,17 @@ pub(super) fn router_remove_in(net_ns_id: u64, iface: &str, addr: &[u8; 16]) {
     });
 }
 
-/// `rt6_purge_dflt_routers`: the namespace has become a router. The default routes
-/// that others advertised go, but for those out of a device that listens to them
-/// whether or not it is a router itself (`accept_ra` 2).
+/// `rt6_purge_dflt_routers`: the namespace has become a router. The routes that others
+/// advertised go, but for those out of a device that listens to them whether or not it is a
+/// router itself (`accept_ra` 2).
 pub(super) fn purge_default_routers(net_ns_id: u64) {
+    let listens = |iface: &str| device(iface, Key::AcceptRa) == 2;
     for r in routers_in(net_ns_id) {
-        if device(&r.iface, Key::AcceptRa) != 2 {
+        if !listens(&r.iface) {
             router_remove_in(net_ns_id, &r.iface, &r.addr);
-            route::forget_learned_in(net_ns_id, &[0u8; 16], 0, &r.iface, Some(r.addr));
         }
     }
+    route::purge_learned_in(net_ns_id, listens);
 }
 
 // ── Outbound message builders ───────────────────────────────────────
@@ -745,7 +1089,7 @@ pub fn build_unsolicited_na(target: [u8; 16], src_mac: [u8; 6]) -> Vec<u8> {
 
 /// `ndisc_send_na`: an advertisement of `target` with `flags`, and with the hardware
 /// address `lladdr`.
-fn advertisement(flags: u32, target: [u8; 16], lladdr: Option<[u8; 6]>) -> Vec<u8> {
+pub(super) fn advertisement(flags: u32, target: [u8; 16], lladdr: Option<[u8; 6]>) -> Vec<u8> {
     let mut opts = Vec::new();
     if let Some(lladdr) = lladdr {
         let _ = append_nd_option(&mut opts, ND_OPT_TARGET_LINK_LAYER_ADDR, &lladdr);
@@ -906,19 +1250,9 @@ pub(crate) fn on_ns_in(
         }
         // RFC 4861 §7.2.3: remember who asks, the packets they are about to
         // send have to be answered.
+        count_question(net_ns_id, to_group);
         if sll.is_some() {
-            neigh_update_in(
-                net_ns_id,
-                iface,
-                src_ip,
-                NeighUpdate {
-                    lladdr: sll,
-                    confirmed: false,
-                    replace: true,
-                    router: None,
-                    create: true,
-                },
-            );
+            heard_solicitation(net_ns_id, iface, src_ip, sll);
         }
         // Solicited NA (RFC 4861 §7.2.4), unicast to the solicitation's
         // source: with our hardware address, which overrides another, where
@@ -939,7 +1273,44 @@ pub(crate) fn on_ns_in(
             dst_mac: sll.or(src_mac_opt),
         };
     }
-    NdRxResult::Ignored
+    let asked = super::pneigh::Asked {
+        source: src_ip,
+        target,
+        lladdr: sll.or(src_mac_opt),
+        to_group,
+    };
+    super::pneigh::asked(net_ns_id, iface, asked)
+}
+
+/// Somebody asks for an address of this host, `to_group` or where it knows it.
+pub(super) fn count_question(net_ns_id: u64, to_group: bool) {
+    let stat = if to_group {
+        Stat::RcvProbesMcast
+    } else {
+        Stat::RcvProbesUcast
+    };
+    ND.add_stat(net_ns_id, stat, 1);
+}
+
+/// `ndisc_update` with what a solicitation said of `source`, who sent it.
+pub(super) fn heard_solicitation(
+    net_ns_id: u64,
+    iface: &str,
+    source: [u8; 16],
+    lladdr: Option<[u8; 6]>,
+) {
+    neigh_update_in(
+        net_ns_id,
+        iface,
+        source,
+        NeighUpdate {
+            lladdr,
+            confirmed: false,
+            replace: true,
+            router: None,
+            create: true,
+        },
+    );
 }
 
 /// Process an inbound Neighbor Advertisement (`ndisc_recv_na`): update the
@@ -985,6 +1356,15 @@ pub(crate) fn on_na_in(net_ns_id: u64, iface: &str, src_ip: [u8; 16], body: &[u8
             return NdRxResult::DadConflict(target);
         }
         // Our own address is no neighbour of ours.
+        return NdRxResult::Ignored;
+    }
+    // Our own answer for a proxy neighbour of this device says nothing of the node, which
+    // may be there and have answered itself.
+    let own = tll.is_some() && tll == crate::iface::mac_in(net_ns_id, iface);
+    if own
+        && all(net_ns_id, Key::Forwarding) != 0
+        && super::pneigh::is_proxied(net_ns_id, iface, &target)
+    {
         return NdRxResult::Ignored;
     }
     let known = neigh_update_in(
@@ -1045,7 +1425,7 @@ fn takes_untracked(net_ns_id: u64, iface: &str, src_ip: &[u8; 16]) -> bool {
     }
 }
 
-fn is_known(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> bool {
+pub(super) fn is_known(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> bool {
     NEIGH.lock().iter().any(|e| e.is(net_ns_id, iface, ip))
 }
 
@@ -1071,6 +1451,13 @@ pub(crate) fn on_rs_in(net_ns_id: u64, iface: &str, src_ip: [u8; 16], body: &[u8
             },
         );
     }
+}
+
+/// The link-layer address of a neighbour that has a valid one (`NUD_VALID`).
+pub(super) fn known_address(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> Option<[u8; 6]> {
+    let neighbours = NEIGH.lock();
+    let neighbour = neighbours.iter().find(|e| e.is(net_ns_id, iface, ip))?;
+    neighbour.neigh.mac
 }
 
 /// Whether the link-layer address of a neighbour is known, and is `mac` if one
@@ -1150,6 +1537,8 @@ pub fn on_redirect_in(net_ns_id: u64, iface: &str, src_ip: [u8; 16], body: &[u8]
     if !route::redirect_in(net_ns_id, iface, src_ip, dest, target) {
         return NdRxResult::Ignored;
     }
+    // "Redirect received -> path was valid."
+    neigh_confirm(net_ns_id, iface, &src_ip);
     if tll.is_some() {
         neigh_update_in(
             net_ns_id,
@@ -1182,18 +1571,18 @@ pub fn __reset_for_test() {
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     NEIGH.lock().retain(|entry| entry.net_ns_id != net_ns_id);
     ROUTERS.lock().retain(|entry| entry.net_ns_id != net_ns_id);
+    super::pneigh::remove_namespace(net_ns_id);
 }
 
 /// `neigh_ifdown`: forget the neighbours and routers of `iface`, which was set
 /// down, and what waited for an answer.
 pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
     let of_device = |ns: u64, name: &str| ns == net_ns_id && name == iface;
-    NEIGH
-        .lock()
-        .retain(|entry| !of_device(entry.net_ns_id, &entry.neigh.iface));
+    forget_where(|entry| of_device(entry.net_ns_id, &entry.neigh.iface));
     ROUTERS
         .lock()
         .retain(|entry| !of_device(entry.net_ns_id, &entry.router.iface));
+    super::pneigh::device_down(net_ns_id, iface);
     if iface != "lo" {
         crate::ipv6_stack::remove_interface(iface);
     }
@@ -1202,9 +1591,9 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
 /// `neigh_changeaddr`, `neigh_carrier_down`: forget the neighbours of `iface`, those that
 /// were entered for ever too with `permanent`, and what waited for their answer.
 pub(super) fn forget_neighbours(net_ns_id: u64, iface: &str, permanent: bool) {
-    NEIGH.lock().retain(|e| {
-        let stays = e.neigh.state == NeighState::Reachable && e.neigh.deadline_ns == 0;
-        e.net_ns_id != net_ns_id || e.neigh.iface != iface || (stays && !permanent)
+    forget_where(|e| {
+        let is_here = e.net_ns_id == net_ns_id && e.neigh.iface == iface;
+        is_here && (permanent || !e.is_permanent())
     });
     if iface != "lo" {
         crate::ipv6_stack::remove_interface(iface);
@@ -1213,6 +1602,7 @@ pub(super) fn forget_neighbours(net_ns_id: u64, iface: &str, permanent: bool) {
 
 /// Forget the neighbours and routers of an interface that is unregistered.
 pub(crate) fn remove_interface(iface: &str) {
-    NEIGH.lock().retain(|entry| entry.neigh.iface != iface);
+    forget_where(|entry| entry.neigh.iface == iface);
     ROUTERS.lock().retain(|entry| entry.router.iface != iface);
+    super::pneigh::remove_interface(iface);
 }

@@ -153,7 +153,8 @@ impl FibAlias {
     }
 
     /// `fib_select_multipath`: this route through the one next hop that `flow`
-    /// takes. One out of a device that the flow names goes first; else each has
+    /// takes. One out of a device that the flow names goes first, of several the one that
+    /// the hash falls to, if it does; else each has
     /// as many of the hashes as its weight says, but for one whose source
     /// address the sender has already. `None` where an object that it leads through
     /// has changed since the route was found, and has no way for `flow` any more.
@@ -168,11 +169,18 @@ impl FibAlias {
             let mut hops = self.hops.iter();
             hops.position(|hop| hop.serves(flow) && name.is_none_or(|name| hop.iface == name))
         };
-        let named = flow.oif.or(flow.preferred);
-        let at = named
-            .and_then(|name| first(Some(name)))
-            .or_else(|| self.by_hash(flow))
-            .or_else(|| first(None));
+        let at = match (flow.oif, flow.preferred) {
+            (Some(name), _) => first(Some(name)).or_else(|| self.by_hash(flow)),
+            (None, Some(name)) => {
+                let by_hash = self.by_hash(flow);
+                by_hash
+                    .filter(|at| self.hops[*at].iface == name)
+                    .or_else(|| first(Some(name)))
+                    .or(by_hash)
+            }
+            (None, None) => self.by_hash(flow),
+        };
+        let at = at.or_else(|| first(None));
         Some(self.only(at.unwrap_or(0)))
     }
 
@@ -248,13 +256,16 @@ impl Flow4<'_> {
             sport: self.sport,
             dport: self.dport,
         };
-        crate::multipath::hash(&own, self.packet)
+        crate::multipath::hash(self.net_ns_id, &own, self.packet)
     }
 }
 
 /// `fib_sync_up`: `iface` is up, so the next hops out of it are used again.
 pub(crate) fn device_up(net_ns_id: u64, iface: &str) {
-    ROUTE_TABLE.of(net_ns_id).lock().retain(|alias| {
+    let fib = ROUTE_TABLE.of(net_ns_id);
+    let mut fib = fib.lock();
+    fib.changed();
+    fib.retain(|alias| {
         for hop in alias.hops.iter().filter(|hop| hop.iface == iface) {
             hop.note(false, false);
         }

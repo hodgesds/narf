@@ -288,3 +288,65 @@ kernel_test_in!(
     "syscall_abi/receive-headers",
     smoke_abi_receive_headers_within_the_host
 );
+
+/// `fl_create`, `fl6_merge_options`: a datagram with a label of its socket has the extension
+/// headers that the label was asked for with, and of its own only those for the destination.
+fn smoke_abi_receive_headers_of_a_label() -> TestResult {
+    const PORT: u16 = 46_344;
+    const FLOWLABEL_MGR: u64 = 32;
+    const FLOWINFO_SEND: u64 = 33;
+    const LABEL: [u8; 4] = [0, 4, 0x43, 0x21];
+    // `struct in6_flowlabel_req` that makes a label for all, and behind it a control message.
+    let request = |kind: i32, header: &[u8; 8]| {
+        let mut request = Vec::from(LOOP6);
+        request.extend_from_slice(&LABEL);
+        request.extend_from_slice(&[0, 255]);
+        request.extend_from_slice(&1u16.to_ne_bytes());
+        request.extend_from_slice(&[0; 8]);
+        request.extend_from_slice(&24u64.to_ne_bytes());
+        request.extend_from_slice(&SOL_IPV6.to_ne_bytes());
+        request.extend_from_slice(&kind.to_ne_bytes());
+        request.extend_from_slice(header);
+        request
+    };
+    with_setup(|| {
+        let rx = bound(At::Inet6(LOOP6), SOCK_DGRAM, PORT)?;
+        ask_for(rx, &[RECVHOPOPTS, RECVDSTOPTS])?;
+        let tx = socket_for(At::Inet6(LOOP6), SOCK_DGRAM)?;
+        let ask = |request: &[u8]| sockopt_set(tx, so::IPPROTO_IPV6, FLOWLABEL_MGR, request);
+        if ask(&request(DSTOPTS, &DST))? != EINVAL {
+            return Err("a label goes with options for the destination");
+        }
+        let mut cut = request(HOPOPTS, &HOP);
+        cut.pop();
+        if ask(&cut)? != EINVAL || ask(&request(HOPOPTS, &HOP))? != 0 {
+            return Err("a label does not go with hop-by-hop options, or with some cut short");
+        }
+        if sockopt_set_int(tx, so::IPPROTO_IPV6, FLOWINFO_SEND, 1)? != 0 {
+            return Err("IPV6_FLOWINFO_SEND was refused");
+        }
+        let mut to = sockaddr(At::Inet6(LOOP6), PORT);
+        to[4..8].copy_from_slice(&LABEL);
+        // Another PadN than that of the label.
+        let own = [0, 0, 1, 4, 9, 9, 9, 9];
+        let messages: [(i32, i32, &[u8]); 2] =
+            [(SOL_IPV6, HOPOPTS, &own), (SOL_IPV6, DSTOPTS, &DST)];
+        if send_to(tx, b"data", &to, &messages) != Some(4) {
+            return Err("sendmsg failed");
+        }
+        let got = receive(rx)?.ok_or("the datagram did not arrive")?;
+        let wanted = [
+            (SOL_IPV6, HOPOPTS, HOP.to_vec()),
+            (SOL_IPV6, DSTOPTS, dst_before(17).to_vec()),
+        ];
+        if got.control != wanted {
+            return Err("the datagram has not the headers of its label");
+        }
+        sockopt_close(&[rx, tx]);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/receive-headers",
+    smoke_abi_receive_headers_of_a_label
+);

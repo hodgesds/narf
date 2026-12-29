@@ -105,26 +105,30 @@ pub(super) fn refresh(t: &mut Tcb) {
     t.dst = metrics.into();
 }
 
+/// `ip6_default_advmss`: the MSS that this host offers over IPv6 for a way with the MTU
+/// `mtu`, at least `net.ipv6.route.min_adv_mss`.
+pub(crate) fn default_advmss6(net_ns_id: u64, mtu: u32) -> u32 {
+    use narf_lib::sysctl::ipv6_net::{get, NetKey};
+    /// `GSO_BY_FRAGS - 1`: "any MSS, rely only on pmtu discovery".
+    const ANY: u32 = 0xFFFE;
+    let least = u32::try_from(get(net_ns_id, NetKey::RouteMinAdvMss)).unwrap_or(0);
+    match mtu.saturating_sub(60).max(least) {
+        mss if mss > 65_535 - 20 => ANY,
+        mss => mss,
+    }
+}
+
 /// `tcp_dst_advmss`: the largest segment that the peer may send a connection whose device
 /// has the MTU `link`.
 fn advmss(t: &Tcb, link: Option<u32>) -> u32 {
-    /// `ip_rt_min_advmss` and `ip6_rt_min_advmss`.
-    const LEAST: (u32, u32) = (256, 1280 - 60);
-    /// `IPV4_MAX_PMTU` and its headers.
-    const MOST: u32 = 65_535 - 40;
-    /// `GSO_BY_FRAGS - 1`: "any MSS, rely only on pmtu discovery".
-    const ANY: u32 = 0xFFFE;
     let given = t.dst.metric(Metric::AdvMss);
     let mss = if given != 0 {
         given
     } else {
-        // `ipv4_default_advmss`, `ip6_default_advmss`.
         let mtu = pmtu::mtu_by(t, link).unwrap_or(1500);
-        let mss = mtu.saturating_sub(headers(t));
         match t.is_ipv6 {
-            true if mss.max(LEAST.1) > 65_535 - 20 => ANY,
-            true => mss.max(LEAST.1),
-            false => mss.max(LEAST.0).min(MOST),
+            true => default_advmss6(t.net_ns_id, mtu),
+            false => crate::ip_pmtu::default_advmss(t.net_ns_id, mtu, headers(t)),
         }
     };
     mss.clamp(u32::from(TCP_MIN_MSS), u32::from(u16::MAX))

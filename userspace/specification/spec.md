@@ -1888,7 +1888,8 @@ has no option memory left, returns `ENOBUFS`. The option memory of a socket
 (`sk_omem_alloc`) is its filter, the multicast groups it joined, and the control
 messages and `AF_ALG` keys of the calls being served; all of it stays below
 `net.core.optmem_max`. A filter that does not fit is `ENOMEM`, an IPv4 group
-`ENOBUFS`, an IPv6 group `ENOMEM`. `sendmmsg` resolves its
+`ENOBUFS`, an IPv6 group or anycast address `ENOMEM`, and the list of sources of an
+IPv6 group `ENOBUFS`. `sendmmsg` resolves its
 socket even when `vlen` is zero, caps `vlen` to 1024, returns the exact first
 message or `msg_len` write-back error when no message completed, and suppresses
 a later error only in favor of the number of already-completed messages.
@@ -5294,6 +5295,19 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
   (broadcast without `SO_BROADCAST`), `EMSGSIZE` (payload > 65507), a pending
   socket error, `EPIPE` after `SHUT_WR` (no `SIGPIPE`). A broadcast is also
   delivered to every matching local listener.
+- The checksum of a datagram of more than 76 bytes from another host is looked at when it is
+  read (`socket/udp_rcv.rs`); until then it waits and is charged as any other. `recvmsg`, with
+  `MSG_PEEK` too, drops wrong ones and gives the next that is right (`udp_recvmsg`,
+  `udpv6_recvmsg`). So do `SIOCINQ` and, for a socket without `O_NONBLOCK`, `poll`
+  (`first_packet_length`), which count them for UDP of IPv4. For a socket with a filter it is
+  looked at on arrival. One without a checksum over IPv6 is for a socket with
+  `UDP_NO_CHECK6_RX` (`UdpSum::Missing`).
+- A UDP socket counts the datagrams that it drops: for a full `SO_RCVBUF`, its filter or a
+  wrong checksum (`udp_drops_inc`). A raw one counts those for a full `SO_RCVBUF` and over
+  IPv6 for a wrong checksum (`sk_drops_inc`), a raw ICMPv6 one in
+  `narf_net::ipv6::icmp6_sock` (`SocketFile::all_drops`). `/proc/net/udp`, `udp6`, `raw` and
+  `raw6`, `SO_MEMINFO` and, for UDP, sock_diag show how many, and with `SO_RXQ_OVFL` a datagram has a control message with the number of
+  those dropped before it, if there were any.
 - Receive-side socket selection is `__udp4_lib_lookup`: exact-address sockets
   before wildcard ones, connected sockets only for their peer and outranking
   unconnected ones, device-bound sockets only for their device, ties to the
@@ -5386,8 +5400,8 @@ source then only as a v4-mapped address (`EINVAL`, `ip_cmsg_send`). What a
 socket sends over IPv4 is from an address of this host, whether the socket is
 bound to it or `IP_PKTINFO` names it (`ENETUNREACH`,
 `ip_route_output_key_hash_rcu`), unless it has `IP_TRANSPARENT`; over IPv6
-`IPV6_PKTINFO` names one of this host's (`EINVAL`, `ip6_datagram_send_ctl`),
-unless it may bind any. An AF_UNSPEC address counts as none, and `::` is this
+`IPV6_PKTINFO` names one of this host's, an anycast address too (`EINVAL`,
+`ip6_datagram_send_ctl`), unless it may bind any. An AF_UNSPEC address counts as none, and `::` is this
 host, 127.0.0.1 for a socket bound to a v4-mapped address, which reaches no IPv6
 one (`EAFNOSUPPORT`). `socket/udp_demux.rs` decides for both families who gets a
 datagram: the socket on its address before one on any, and of those a connected
@@ -5404,13 +5418,19 @@ get the answer.
 With an IPv4 datagram `recvmsg` on an AF_INET6 socket gives `IPV6_PKTINFO` with
 the v4-mapped destination, if asked for, and then the IPv4 control messages that
 the socket asked for with its `IPPROTO_IP` options, but not `IPV6_HOPLIMIT`,
-`IPV6_TCLASS` and `IPV6_ORIGDSTADDR`, which come with IPv6 ones
-(`udpv6_recvmsg`). For an IPv4 packet with options, `recvmsg` gives them as `IP_RECVOPTS`,
-and as `IP_RETOPTS` those to set for an answer; if there can be none, it sets `MSG_CTRUNC`
+`IPV6_TCLASS`, `IPV6_FLOWINFO` and `IPV6_ORIGDSTADDR`, which come with IPv6 ones
+(`udpv6_recvmsg`). `IPV6_FLOWINFO` has the traffic class and the flow label as they are in
+the header, for a packet that has one of them. A raw IPv6 socket of IPPROTO_RAW with
+`IPV6_ROUTER_ALERT` gets, whole, each packet that a router is to pass on and whose Router
+Alert option has that value (`ip6_call_ra_chain`), of its device if it is bound to one and
+of its own namespace if it has `IPV6_ROUTER_ALERT_ISOLATE`; the packet is not passed on.
+A raw IPv4 socket with `IP_ROUTER_ALERT` gets those of its own protocol so
+(`ip_call_ra_chain`). For a packet with options, `recvmsg` gives them as `IP_RECVOPTS`, and as
+`IP_RETOPTS` those to set for an answer; if there can be none, it sets `MSG_CTRUNC`
 (`ip_cmsg_recv_retopts`). An error about an IPv4 datagram, which the socket asks for
 with `IP_RECVERR`, is an `IPV6_RECVERR` message with v4-mapped addresses
-(`ipv6_recv_error`). A raw IPv6 socket carries no IPv4 (`EADDRNOTAVAIL` from
-`bind`).
+(`ipv6_recv_error`). A raw IPv6 socket gets what is behind all headers of the packets of
+its protocol (`raw6_local_deliver`). It carries no IPv4 (`EADDRNOTAVAIL` from `bind`).
 
 The `SOL_IP` and `SOL_IPV6` control messages of `sendmsg` count for the one
 message of a datagram, raw or ping socket (`socket/send_ctl.rs`). They are read
@@ -5425,6 +5445,13 @@ length, a value out of range, hop-by-hop options twice or an unknown message is
 `EINVAL`. `SO_MARK` as a message is the mark of the send and needs CAP_NET_RAW or
 CAP_NET_ADMIN.
 
+With `MSG_CONFIRM` such a socket says that the other end has answered
+(`dst_confirm_neigh`, `socket/confirm.rs`): the neighbour on the way there is known to be
+there, as if it had said so itself, once the message is sent. `MSG_PROBE` looks up the way
+and gives its error, but sends nothing and returns the length; with `MSG_CONFIRM` it
+confirms the neighbour. Of a datagram that is put together with `MSG_MORE` or `UDP_CORK`
+the flags of the first part count.
+
 `IP_OPTIONS` gives every packet of such a socket options (`narf_net::ip_options`:
 checked, `EINVAL`, and compiled as `ip_options_compile`), and the options with the
 names of the extension headers give it those (`ipv6_set_opt_hdr`), unless a message
@@ -5436,6 +5463,26 @@ connect, for TCP too. A packet that is not bound to a device leaves by that of
 
 An AF_INET6 socket stays one for good: `IPV6_ADDRFORM` is `ENOPROTOOPT`, to set and
 to get, as in Linux 7.4 (`do_ipv6_setsockopt`).
+
+An AF_INET6 socket that is no TCP socket joins multicast groups of a device
+(`IPV6_ADD_MEMBERSHIP`, `MCAST_JOIN_GROUP`) and may name the sources that it
+excludes there (`MCAST_BLOCK_SOURCE`) or those alone that it wants
+(`MCAST_JOIN_SOURCE_GROUP`), or set and read all at once (`MCAST_MSFILTER`, a
+`struct group_filter`): at most `net.ipv6.mld_max_msf`, and as many as its option
+memory has room for. The last wanted source that goes, or a filter that wants
+nobody, leaves the group. A datagram reaches the socket only from a source that it
+hears (`inet6_mc_check`), and the device only one that some socket there hears.
+`IPV6_JOIN_ANYCAST`, of a TCP socket too, shares an address of a subnet of the
+host, or any on a router, and needs CAP_NET_ADMIN over the network namespace.
+All of it ends with the socket, and an accepted connection has none of what its
+listener joined (`socket/sockopt/mcast6.rs`).
+
+The IPv4 groups of a socket are kept the same way, at most
+`net.ipv4.igmp_max_memberships` with `igmp_max_msf` sources each, by the options
+that name a device by its address (`IP_ADD_MEMBERSHIP`, `IP_BLOCK_SOURCE`,
+`IP_ADD_SOURCE_MEMBERSHIP`, `IP_MSFILTER`) and by the `MCAST_*` options of level
+IP. A datagram or raw socket hears a group that it has not joined on the device
+while `IP_MULTICAST_ALL` is set (`ip_mc_sf_allow`, `socket/sockopt/mcast4.rs`).
 
 IPv4 and IPv6 UDP bindings share one atomic port reservation space
 (`socket/inet_port.rs`). This mirrors Linux's `udp_v4_get_port` and
@@ -5740,7 +5787,8 @@ open to any user, but without `CAP_NET_RAW` the socket sends only the commands
 and receives only the events of Linux's `hci_sec_filter`; a raw socket that set
 no `HCI_FILTER` receives nothing. `HCI_CHANNEL_CONTROL` is open too: a socket
 bound without `CAP_NET_ADMIN` stays untrusted and gets the read-only mgmt
-commands and the adapter events. Every raw and user socket has its own queue of
+commands and the adapter events. A mgmt socket gets no event for what it has
+changed itself, and the late end of a command goes to its own socket alone. Every raw and user socket has its own queue of
 at most 256 unread packets.
 
 AF_BLUETOOTH L2CAP/RFCOMM sockets (issue #814) support the server side:
@@ -5783,7 +5831,17 @@ last or what the link got since, and the link's key length. Asking it for
 more with `BT_SECURITY` has the link secured again, and what the socket sends
 waits until that is done (no POLL_OUT, EAGAIN; Linux `BT_SK_SUSPEND`);
 `L2CAP_LM` only sets the level. While the socket is connecting `BT_SECURITY`
-is EINVAL, though the level is kept.
+is EINVAL, though the level is kept. A listener with `L2CAP_LM_MASTER` or
+`RFCOMM_LM_MASTER` has this side ask to be the central of the BR/EDR links that
+come in, as `HCISETLINKMODE` (CAP_NET_ADMIN) does for a controller whatever
+listens; HCIGETDEVINFO shows that mode. While a socket has the controller for
+itself with `HCI_CHANNEL_USER`, `HCISETLINKMODE` and `HCIDEVDOWN` are EBUSY and
+`HCIDEVUP` is EALREADY. A bind to that channel takes the controller
+(`hci_sock_bind`): ENODEV without one, EBUSY while it is on or another socket
+has it, EUSERS while another one is just taking it, ERFKILL while it is blocked.
+The socket gets every packet of it and the native stack none, and it is off and
+there for the others again when the socket is closed. A bound HCI socket is not
+bound again (EALREADY) unless its controller has gone.
 `BT_SECURITY` is EINVAL on an L2CAP `SOCK_DGRAM` socket.
 
 ### 3.5 Task and process CPU time
@@ -6101,7 +6159,9 @@ compat_msghdr` / `compat_mmsghdr`, their `compat_iovec`s and their
   MSG_CTRUNC, and the fds that did not fit are closed again.
 
 setsockopt (366) and getsockopt (365) move the old SO_RCVTIMEO/SO_SNDTIMEO
-as an `old_timeval32`. `socketcall` (102) reads its 32-bit argument words
+as an `old_timeval32`, and the group options from `MCAST_JOIN_GROUP` to
+`MCAST_MSFILTER` with the first address right behind the interface
+(`struct compat_group_req` and its like). `socketcall` (102) reads its 32-bit argument words
 (`nas[]`) and serves each call as its direct entry.
 
 The native handlers read and write a `struct msghdr` through user pointers.

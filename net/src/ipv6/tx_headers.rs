@@ -93,6 +93,11 @@ impl TxHeaders {
         self.len() == 0
     }
 
+    /// Whether there is not even a `dst0` that is not sent for want of `routing`.
+    pub fn is_none(&self) -> bool {
+        self.is_empty() && self.dst0.is_empty()
+    }
+
     /// The headers and `l4`, of `protocol`, for `destination`.
     pub(crate) fn packet<'a>(
         &self,

@@ -571,6 +571,15 @@ fn an_address_behind_a_tunnel_goes_with_its_group() -> TestResult {
         if seen.iter().any(|count| *count < 300) {
             return Err("the ends do not share the flows");
         }
+        // With NUD_REACHABLE it goes when it was not seen for long.
+        let changed = object::add(DEV, mac(1), 10, NUD_REACHABLE, 0, &mut None);
+        if changed != Ok(()) || object::entries(DEV) != [(mac(1), 10, NUD_REACHABLE)] {
+            return Err("an entry does not take the state of a request");
+        }
+        crate::vxlan::vxlan_tick(crate::l2_fdb::now_ms() + 1_000_000);
+        if !object::entries(DEV).is_empty() || new(CREATE, 1, 10) != 0 {
+            return Err("an entry that is not permanent does not age");
+        }
         if del(NET, 10) != 0 || !object::entries(DEV).is_empty() {
             return Err("an address outlived its group");
         }

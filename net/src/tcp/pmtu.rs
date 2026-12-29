@@ -103,7 +103,7 @@ pub(super) fn refresh(t: &mut Tcb) {
     look(t);
     let mss = path_mss(t);
     if mss < t.cong.mss {
-        t.cong.shrink_mss(mss);
+        t.cong.scale_mss(mss);
     }
 }
 
@@ -121,6 +121,7 @@ pub(crate) fn fragmentation_needed(
 ) {
     let key = conn_key(net_ns_id, peer.0, peer.1, local.0, local.1);
     let Some(arc) = conn_index_on(key, dif) else {
+        crate::icmp_mib::count(net_ns_id, crate::icmp_mib::Count::InErrors);
         return;
     };
     // "We are not interested in TCP_LISTEN and open_requests (SYN-ACKs send out by

@@ -30,28 +30,36 @@ use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use super::addr_groups::{self, RTM_GETANYCAST, RTM_GETMULTICAST};
+use super::addrlabel;
 use super::devices::{self, Device, Numbers};
 use super::link_ops::{LinkNet, LinkNets};
+use super::mcaddr4;
+use super::mdb;
 use super::nsid::{self, net_by_id_capable};
 use super::{
-    append_attr, build_error, build_ifaddr6, build_newaddr, build_newaddr_v6, build_newlink,
-    build_newneigh, build_newroute, build_qdisc_messages, build_route_v6, build_tclass_messages,
-    builtin_loopback_ipv6, frame_message, nlmsg_align, parse_hdr, push_rtattr, rta_align, rule,
-    Hop6, LinkInfo, NeighInfo, Node6, AF_INET, AF_INET6, EAFNOSUPPORT, EINVAL, ENODEV, ENOENT,
-    EOPNOTSUPP, NLMSG_HDRLEN, NLM_F_MULTI, NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE, NUD_PROBE,
-    NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR, RTM_GETADDRLABEL, RTM_GETLINK,
+    build_error, build_ifaddr6, build_newaddr, build_newaddr_v6, build_newlink, build_newneigh,
+    build_newroute, build_qdisc_messages, build_route_v6, build_tclass_messages,
+    builtin_loopback_ipv6, frame_message, nlmsg_align, parse_hdr, prepend_attr, push_rtattr,
+    rta_align, rule, Hop6, LinkInfo, NeighInfo, Node6, AF_INET, AF_INET6, EAFNOSUPPORT, EINVAL,
+    ENODEV, ENOENT, EOPNOTSUPP, NLMSG_HDRLEN, NLM_F_MULTI, NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE,
+    NUD_PROBE, NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR, RTM_GETADDRLABEL, RTM_GETLINK,
     RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETNEXTHOPBUCKET, RTM_GETNSID, RTM_GETQDISC,
     RTM_GETROUTE, RTM_GETRULE, RTM_GETTCLASS, RTM_GETTFILTER, RTM_NEWNEXTHOP, RTN_UNICAST,
 };
 
+use super::neightbl::{self, RTM_GETNEIGHTBL};
 use super::netconf::{self, RTM_GETNETCONF};
+use super::netconf4;
 use super::stats::{self, RTM_GETSTATS};
 use super::via_nexthop;
 use crate::fib_rules;
 use crate::iface::walk::{base_seq, Counted};
+use crate::ipv6::conf;
 use crate::netlink_dump::{self, Callback, Reader, Skb, Walk};
 use crate::nexthop::Gateway;
 use crate::prefix_trie as trie;
+use narf_lib::sysctl::ipv4_conf::Target;
 
 pub use crate::netlink_dump::ExtAck;
 
@@ -172,7 +180,7 @@ pub fn attr_u32(req: &[u8], attr: (usize, usize)) -> u32 {
 }
 
 /// `nla_data` / `nla_len` of a parsed attribute.
-fn attr_payload(req: &[u8], attr: (usize, usize)) -> &[u8] {
+pub(super) fn attr_payload(req: &[u8], attr: (usize, usize)) -> &[u8] {
     req.get(attr.0..attr.0 + attr.1).unwrap_or(&[])
 }
 
@@ -321,7 +329,7 @@ fn validate_nla(
 }
 
 /// `__nla_validate_parse` over `len` bytes of attributes starting at `head`.
-fn nla_parse(
+pub(super) fn nla_parse(
     req: &[u8],
     head: usize,
     len: isize,
@@ -434,7 +442,7 @@ fn ifla_entry(ty: u16) -> Pol {
         53 => Pol::Str(127),                      // IFLA_ALT_IFNAME, ALTIFNAMSIZ-1
         49 => Pol::MinS32(1),                     // IFLA_NEW_IFINDEX
         56 => Pol::NulStr(0),                     // IFLA_PARENT_DEV_NAME
-        54 | 59 | 60 | 61 | 67 | 68 | 69 => Pol::Reject, // PERM_ADDRESS TSO_MAX_* ALLMULTI NETNS_IMMUTABLE HEADROOM TAILROOM
+        54 | 59 | 60 | 61 | 66..=69 => Pol::Reject, // PERM_ADDRESS TSO_MAX_* ALLMULTI PACING_OFFLOAD_HORIZON NETNS_IMMUTABLE HEADROOM TAILROOM
         _ => Pol::Unspec(0),
     }
 }
@@ -454,7 +462,7 @@ const IFA_IPV4_POLICY: Policy = Policy {
 };
 
 /// `ifa_ipv6_policy` (net/ipv6/addrconf.c).
-const IFA_IPV6_POLICY: Policy = Policy {
+pub const IFA_IPV6_POLICY: Policy = Policy {
     maxtype: 11,
     strict_start: 0,
     entry: |ty| match ty {
@@ -577,6 +585,10 @@ enum Table {
     Addr4,
     /// `inet6_dump_ifaddr`.
     Addr6,
+    /// `inet_dump_ifmcaddr`.
+    McAddr4,
+    /// `inet6_dump_ifmcaddr`, `inet6_dump_ifacaddr`.
+    AddrGroups(addr_groups::Kind),
     /// `inet_dump_fib`.
     Route4,
     /// `inet6_dump_fib`.
@@ -611,8 +623,12 @@ enum Table {
     Nsid,
     /// `rtnl_stats_dump`.
     Stats,
-    /// `inet6_netconf_dump_devconf`, which `rtnl_dump_all` runs too.
+    /// `inet_netconf_dump_devconf`.
+    Netconf4,
+    /// `inet6_netconf_dump_devconf`.
     Netconf6,
+    /// `neightbl_dump_info`.
+    NeighTables,
 }
 
 /// The `rtnl_msg_handlers[family][type].dumpit` table for the families
@@ -629,6 +645,9 @@ fn registered(msg_type: u16, family: u8) -> Option<&'static [Table]> {
         (RTM_GETADDR, 0) => &[Table::Addr4, Table::Addr6],
         (RTM_GETADDR, AF_INET) => &[Table::Addr4],
         (RTM_GETADDR, AF_INET6) => &[Table::Addr6],
+        (RTM_GETMULTICAST, AF_INET) => &[Table::McAddr4],
+        (RTM_GETMULTICAST, AF_INET6) => &[Table::AddrGroups(addr_groups::Kind::Multicast)],
+        (RTM_GETANYCAST, AF_INET6) => &[Table::AddrGroups(addr_groups::Kind::Anycast)],
         (RTM_GETROUTE, 0) => &[Table::Route4, Table::Route6, Table::Ipmr, Table::Ip6mr],
         (RTM_GETROUTE, AF_INET) => &[Table::Route4],
         (RTM_GETROUTE, AF_INET6) => &[Table::Route6],
@@ -647,7 +666,10 @@ fn registered(msg_type: u16, family: u8) -> Option<&'static [Table]> {
         (RTM_GETNEXTHOPBUCKET, 0) => &[Table::NexthopBucket],
         (RTM_GETNSID, 0) => &[Table::Nsid],
         (RTM_GETSTATS, 0) => &[Table::Stats],
-        (RTM_GETNETCONF, 0 | AF_INET6) => &[Table::Netconf6],
+        (RTM_GETNETCONF, 0) => &[Table::Netconf4, Table::Netconf6],
+        (RTM_GETNETCONF, AF_INET) => &[Table::Netconf4],
+        (RTM_GETNETCONF, AF_INET6) => &[Table::Netconf6],
+        (RTM_GETNEIGHTBL, 0) => &[Table::NeighTables],
         _ => return None,
     })
 }
@@ -664,6 +686,8 @@ pub fn is_dump_type(msg_type: u16) -> bool {
         msg_type,
         RTM_GETLINK
             | RTM_GETADDR
+            | RTM_GETMULTICAST
+            | RTM_GETANYCAST
             | RTM_GETROUTE
             | RTM_GETNEIGH
             | RTM_GETRULE
@@ -678,6 +702,7 @@ pub fn is_dump_type(msg_type: u16) -> bool {
             | RTM_GETNSID
             | RTM_GETSTATS
             | RTM_GETNETCONF
+            | RTM_GETNEIGHTBL
     )
 }
 
@@ -714,6 +739,10 @@ struct Place {
     device: Option<alloc::string::String>,
     /// The last id of a namespace.
     nsid: Option<i32>,
+    /// The last address label.
+    label: Option<addrlabel::Place>,
+    /// The next groups of a bridge.
+    mdb: mdb::Place,
     /// The first part of a listing with two is done.
     begun: bool,
 }
@@ -728,6 +757,8 @@ impl Default for Place {
             last: None,
             device: None,
             nsid: None,
+            label: None,
+            mdb: mdb::Place::default(),
             begun: false,
         }
     }
@@ -793,7 +824,7 @@ impl Dump<'_> {
     }
 
     /// [`Self::push_checked`] with the id of [`Self::set_target`] as attribute
-    /// `kind`.
+    /// `kind`, which is the first.
     fn push_target(
         &mut self,
         mut message: Vec<u8>,
@@ -801,7 +832,12 @@ impl Dump<'_> {
         kind: usize,
     ) -> Result<(), i32> {
         if let Some((_, id)) = &self.target {
-            append_attr(&mut message, kind as u16, &id.to_ne_bytes());
+            // `struct ifaddrmsg` and `struct ifinfomsg`.
+            let head = match kind {
+                IFA_TARGET_NETNSID => IFADDRMSG_LEN,
+                _ => 16,
+            };
+            prepend_attr(&mut message, head, kind as u16, &id.to_ne_bytes());
         }
         self.push_checked(message, extra_flags)
     }
@@ -863,18 +899,19 @@ impl Walk for Listing {
     }
 
     fn done_apart(&self) -> bool {
-        match self.tables {
+        !matches!(
+            self.tables,
             [Table::Addr6
-            | Table::Route6
-            | Table::Neigh
-            | Table::Rule
-            | Table::Stats
-            | Table::Nexthop
-            | Table::NexthopBucket] => false,
-            // With `PF_UNSPEC` it is `rtnl_dump_all`.
-            [Table::Netconf6] => self.family != AF_INET6,
-            _ => true,
-        }
+                | Table::Route6
+                | Table::Neigh
+                | Table::Rule
+                | Table::Stats
+                | Table::Netconf4
+                | Table::Netconf6
+                | Table::NeighTables
+                | Table::Nexthop
+                | Table::NexthopBucket]
+        )
     }
 }
 
@@ -883,8 +920,8 @@ impl Table {
     /// largest message.
     fn min_alloc(self) -> usize {
         match self {
-            // A link with all its attributes and statistics, or a
-            // bridge with all its multicast groups in one message.
+            // A link with all its attributes and statistics, or many
+            // multicast groups of a bridge.
             Self::Link | Self::LinkBridge | Self::Stats | Self::Mdb => 16384,
             Self::Qdisc | Self::Tclass | Self::Route4 | Self::Route6 => 8192,
             _ => 4096,
@@ -899,6 +936,8 @@ impl Table {
             Self::LinkIpmr => dump_ipmr_link(d),
             Self::Addr4 => dump_addr4(d),
             Self::Addr6 => dump_addr6(d),
+            Self::McAddr4 => dump_mcaddr4(d),
+            Self::AddrGroups(kind) => dump_addr_groups(d, kind),
             Self::Route4 => dump_fib4(d),
             Self::Route6 => dump_fib6(d),
             Self::Ipmr => dump_mr(d, RTNL_FAMILY_IPMR),
@@ -916,7 +955,9 @@ impl Table {
             Self::NexthopBucket => dump_nexthop_bucket(d),
             Self::Nsid => dump_nsid(d),
             Self::Stats => dump_stats(d),
-            Self::Netconf6 => dump_netconf6(d),
+            Self::Netconf4 => dump_netconf(d, false),
+            Self::Netconf6 => dump_netconf(d, true),
+            Self::NeighTables => dump_neigh_tables(d),
         }
     }
 }
@@ -1017,7 +1058,7 @@ fn dump_nsid(d: &mut Dump<'_>) -> Result<(), i32> {
 const IFINFOMSG_LEN: usize = 16;
 const IFLA_MASTER: usize = 10;
 const IFLA_LINKINFO: usize = 18;
-const IFLA_EXT_MASK: usize = 29;
+pub(super) const IFLA_EXT_MASK: usize = 29;
 const IFLA_TARGET_NETNSID: usize = 46;
 
 /// Nonzero `__ifi_pad`, `ifi_type`, `ifi_flags`, or `ifi_change`.
@@ -1078,6 +1119,7 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
     let mut flags = 0;
     let mut master_idx = 0i32;
     let mut kind_ops: Option<&'static str> = None;
+    let mut ext_mask = 0;
     match valid_dump_ifinfo_req(d) {
         Err(err) if d.strict => return Err(err),
         Err(_) => {} // non-strict: `goto walk_entries`
@@ -1091,7 +1133,7 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
                             return Err(err);
                         }
                     }
-                    IFLA_EXT_MASK => {}
+                    IFLA_EXT_MASK => ext_mask = attr_u32(d.req, attr),
                     IFLA_MASTER => master_idx = attr_u32(d.req, attr) as i32,
                     // `linkinfo_to_kind_ops`: a registered kind filters the
                     // dump to its devices; an unknown one does not filter.
@@ -1138,7 +1180,10 @@ fn dump_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
         if kind_ops.is_some_and(|kind| link.kind != Some(kind)) {
             return Ok(());
         }
-        let message = build_newlink(&link, d.seq, 0, d.net_admin);
+        let message = build_newlink(&link, d.seq, 0, d.net_admin, ext_mask);
+        if ext_mask & super::RTEXT_FILTER_NAME_ONLY != 0 {
+            return d.push_checked(message, flags);
+        }
         d.push_target(message, flags, IFLA_TARGET_NETNSID)
     });
     // A pass holds no lock over all devices: what changed meanwhile marks the
@@ -1163,35 +1208,104 @@ fn dump_stats(d: &mut Dump<'_>) -> Result<(), i32> {
     result
 }
 
-/// `inet6_netconf_dump_devconf`: the settings of each device, and then those for all
-/// and for new ones. Whether the devices changed meanwhile is not told of.
-fn dump_netconf6(d: &mut Dump<'_>) -> Result<(), i32> {
+/// `inet_netconf_dump_devconf`, or for `v6` `inet6_netconf_dump_devconf`: the settings of
+/// each device that has the family, and then those for all and for new ones. Whether the
+/// devices changed meanwhile is not told of.
+fn dump_netconf(d: &mut Dump<'_>, v6: bool) -> Result<(), i32> {
     /// `sizeof(struct netconfmsg)`.
     const NETCONFMSG_LEN: usize = 1;
     if d.strict {
+        let (header, data) = if v6 {
+            (
+                "ipv6: Invalid header for netconf dump request",
+                "ipv6: Invalid data after header in netconf dump request",
+            )
+        } else {
+            (
+                "ipv4: Invalid header for netconf dump request",
+                "ipv4: Invalid data after header in netconf dump request",
+            )
+        };
         if !has_payload(d.req, NETCONFMSG_LEN) {
-            d.cb.extack
-                .set("ipv6: Invalid header for netconf dump request");
+            d.cb.extack.set(header);
             return Err(EINVAL);
         }
         if has_attrs(d.req, NETCONFMSG_LEN) {
-            d.cb.extack
-                .set("ipv6: Invalid data after header in netconf dump request");
+            d.cb.extack.set(data);
             return Err(EINVAL);
         }
     }
     let (net_ns_id, seq) = (d.net_ns_id, d.seq);
     d.for_each_device(|d, device| {
-        let place = netconf::Place::Device(device.name());
-        let message = netconf::dumped(net_ns_id, place, device.ifindex() as i32, seq);
+        let (name, ifindex) = (device.name(), device.ifindex() as i32);
+        let message = if v6 && conf::is_there(net_ns_id, name) {
+            netconf::dumped(net_ns_id, netconf::Place::Device(name), ifindex, seq)
+        } else if !v6 && netconf4::is_there(net_ns_id, name) {
+            netconf4::dumped(net_ns_id, Target::Device(name), ifindex, seq)
+        } else {
+            return Ok(());
+        };
         d.push(message, 0)
     })?;
-    let rest = [
-        (netconf::Place::All, netconf::NETCONFA_IFINDEX_ALL),
-        (netconf::Place::Default, netconf::NETCONFA_IFINDEX_DEFAULT),
-    ];
-    let messages = rest.map(|(place, ifindex)| netconf::dumped(net_ns_id, place, ifindex, seq));
+    let (all, default) = (
+        netconf::NETCONFA_IFINDEX_ALL,
+        netconf::NETCONFA_IFINDEX_DEFAULT,
+    );
+    let messages = if v6 {
+        [
+            netconf::dumped(net_ns_id, netconf::Place::All, all, seq),
+            netconf::dumped(net_ns_id, netconf::Place::Default, default, seq),
+        ]
+    } else {
+        [
+            netconf4::dumped(net_ns_id, Target::All, all, seq),
+            netconf4::dumped(net_ns_id, Target::Default, default, seq),
+        ]
+    };
     d.push_rest(messages.into_iter(), 0)
+}
+
+/// `neightbl_dump_info`: each neighbour table, and behind it its values for each device.
+fn dump_neigh_tables(d: &mut Dump<'_>) -> Result<(), i32> {
+    // `neightbl_valid_dump_info`.
+    if d.strict {
+        let wrong = if !has_payload(d.req, neightbl::NDTMSG_LEN) {
+            Some("Invalid header for neighbor table dump request")
+        } else if d.req[NLMSG_HDRLEN + 1..NLMSG_HDRLEN + 4] != [0; 3] {
+            Some("Invalid values in header for neighbor table dump request")
+        } else if has_attrs(d.req, neightbl::NDTMSG_LEN) {
+            Some("Invalid data after header in neighbor table dump request")
+        } else {
+            None
+        };
+        if let Some(wrong) = wrong {
+            d.cb.extack.set(wrong);
+            return Err(EINVAL);
+        }
+    }
+    let (net_ns_id, seq, wanted) = (d.net_ns_id, d.seq, d.family);
+    while let Some(family) = neightbl::FAMILIES.get(d.place.index).copied() {
+        if wanted == 0 || wanted == family {
+            if !d.place.begun {
+                d.push(neightbl::of_table(net_ns_id, family, seq), 0)?;
+                d.place.begun = true;
+            }
+            d.for_each_device(|d, device| {
+                let name = device.name();
+                if !neightbl::has_parms(net_ns_id, family, name) {
+                    return Ok(());
+                }
+                let ifindex = device.ifindex();
+                let message = neightbl::of_device(net_ns_id, family, name, ifindex, seq);
+                d.push(message, 0)
+            })?;
+        }
+        *d.place = Place {
+            index: d.place.index + 1,
+            ..Place::default()
+        };
+    }
+    Ok(())
 }
 
 /// `inet6_valid_dump_ifinfo`, the strict-only validator of
@@ -1214,6 +1328,10 @@ fn dump_inet6_ifinfo(d: &mut Dump<'_>) -> Result<(), i32> {
         }
     }
     d.for_each_device(|d, device| {
+        // `__in6_dev_get`: one whose MTU is below 1280 has no IPv6.
+        if !conf::is_there(d.net_ns_id, device.name()) {
+            return Ok(());
+        }
         let message = super::inet6_link::fill_ifinfo(&d.link(device), d.seq, NLM_F_MULTI);
         d.push(message, 0)
     })
@@ -1408,25 +1526,35 @@ fn dump_addr6(d: &mut Dump<'_>) -> Result<(), i32> {
     }
     let net = d.net();
     d.cb.seq = base_seq(net, Counted::Ipv6);
-    if !d.place.begun {
-        if crate::ipv6::addrs::has_loopback(net) && (ifindex == 0 || ifindex == 1) {
+    // `::1`, which the table does not have, is the last of the addresses of `lo`.
+    let loopback = |d: &mut Dump<'_>| -> Result<(), i32> {
+        if d.place.begun {
+            return Ok(());
+        }
+        if crate::ipv6::addrs::has_built_in_loopback(net) && (ifindex == 0 || ifindex == 1) {
             let message = build_newaddr_v6(&builtin_loopback_ipv6(), 1, d.seq, 0);
             d.push_target(message, flags, IFA_TARGET_NETNSID)?;
         }
         d.place.begun = true;
-    }
+        Ok(())
+    };
     // `inet6_dump_addr` walks the devices of one namespace only.
     let mut numbers = Numbers::new(net);
     loop {
         let addrs = crate::ipv6::addrs::list_from(net, d.place.index, d.place.last);
         if addrs.is_empty() {
+            loopback(d)?;
             // As in `dump_ifinfo`.
             d.cb.seq = base_seq(net, Counted::Ipv6);
             return Ok(());
         }
         for (at, ifa) in addrs {
             let addr = &ifa.addr;
-            let shown = numbers.of(&addr.iface).filter(|number| {
+            let number = numbers.of(&addr.iface);
+            if number.is_some_and(|number| number > 1) {
+                loopback(d)?;
+            }
+            let shown = number.filter(|number| {
                 addr.state != crate::ipv6::addrs::AddrState::Invalid
                     && (ifindex == 0 || ifindex == *number)
             });
@@ -1438,6 +1566,62 @@ fn dump_addr6(d: &mut Dump<'_>) -> Result<(), i32> {
         }
         d.reader.cond_resched();
     }
+}
+
+/// The device alone that a dump of addresses asks for, 0 for all of them, and the flags of
+/// its messages (`inet_valid_dump_ifaddr_req`, `inet6_valid_dump_ifaddr_req`).
+fn asked_device(d: &mut Dump<'_>, v6: bool) -> Result<(u32, u16), i32> {
+    if !d.strict {
+        return Ok((0, 0));
+    }
+    let only = valid_dump_ifaddr_req(d, v6)?;
+    if only == 0 {
+        return Ok((0, 0));
+    }
+    if !d.dev_exists(only) {
+        return Err(ENODEV);
+    }
+    Ok((only, NLM_F_DUMP_FILTERED))
+}
+
+/// `inet_dump_addr` for the multicast groups of the devices.
+fn dump_mcaddr4(d: &mut Dump<'_>) -> Result<(), i32> {
+    let (only, flags) = asked_device(d, false)?;
+    let (net, seq) = (d.net(), d.seq);
+    d.cb.seq = base_seq(net, Counted::Ipv4);
+    d.for_each_device(|d, device| {
+        if only != 0 && only != device.ifindex() {
+            return Ok(());
+        }
+        let entries = mcaddr4::of_device(net, device.name());
+        for entry in entries.iter().skip(d.place.index) {
+            d.push_target(mcaddr4::dumped(seq, entry), flags, IFA_TARGET_NETNSID)?;
+            d.place.index += 1;
+        }
+        d.place.index = 0;
+        Ok(())
+    })
+}
+
+/// `inet6_dump_addr` for the multicast groups or the anycast addresses of the devices.
+fn dump_addr_groups(d: &mut Dump<'_>, kind: addr_groups::Kind) -> Result<(), i32> {
+    let (only, flags) = asked_device(d, true)?;
+    let (net, seq) = (d.net(), d.seq);
+    d.cb.seq = base_seq(net, Counted::Ipv6);
+    d.for_each_device(|d, device| {
+        let ifindex = device.ifindex();
+        if only != 0 && only != ifindex {
+            return Ok(());
+        }
+        let entries = addr_groups::of_device(net, kind, device.name(), ifindex);
+        for entry in entries.iter().skip(d.place.index) {
+            let message = addr_groups::dumped(kind, seq, entry);
+            d.push_target(message, flags, IFA_TARGET_NETNSID)?;
+            d.place.index += 1;
+        }
+        d.place.index = 0;
+        Ok(())
+    })
 }
 
 // ── RTM_GETROUTE ────────────────────────────────────────────────────────
@@ -1942,10 +2126,6 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
         Err(err) if d.strict => return Err(err),
         Err(_) => (0, 0),
     };
-    // `pneigh_dump_table`: NARF keeps no proxy neighbour entries.
-    if proxy {
-        return Ok(());
-    }
     let flags = if dev_idx != 0 || master_idx != 0 {
         NLM_F_DUMP_FILTERED
     } else {
@@ -1958,6 +2138,47 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
     };
     let family = d.family;
     let mut numbers = Numbers::new(d.net_ns_id);
+    // `pneigh_dump_table`, of `arp_tbl` and then of `nd_tbl`.
+    while proxy && (family == 0 || family == AF_INET) && !d.place.begun {
+        let entries = crate::arp_pneigh::list_from(d.net_ns_id, d.place.index);
+        if entries.is_empty() {
+            (d.place.index, d.place.begun) = (0, true);
+            break;
+        }
+        for entry in entries {
+            // One for every device has the number 0, which no filter lets through.
+            let ifindex = match entry.iface.as_deref() {
+                Some(iface) => numbers.of(iface),
+                None => Some(0),
+            };
+            if let Some(ifindex) = ifindex.filter(|ifindex| keep(*ifindex)) {
+                d.push(super::proxy_neigh::build4(&entry, ifindex, d.seq), flags)?;
+            }
+            d.place.index += 1;
+        }
+        d.reader.cond_resched();
+    }
+    let wants6 = proxy && (family == 0 || family == AF_INET6);
+    let ns = d.net_ns_id;
+    let of_v6 = |at| crate::ipv6::pneigh::list_from(ns, at);
+    let mut entries = if wants6 {
+        of_v6(d.place.index)
+    } else {
+        Vec::new()
+    };
+    while !entries.is_empty() {
+        for entry in core::mem::take(&mut entries) {
+            if let Some(ifindex) = numbers.of(&entry.iface).filter(|ifindex| keep(*ifindex)) {
+                d.push(super::proxy_neigh::build(&entry, ifindex, d.seq), flags)?;
+            }
+            d.place.index += 1;
+        }
+        d.reader.cond_resched();
+        entries = of_v6(d.place.index);
+    }
+    if proxy {
+        return Ok(());
+    }
     // `neigh_dump_table` over `arp_tbl`: the table resolution uses, the
     // one `/proc/net/arp` lists. `neigh_fill_info` carries NDA_LLADDR
     // only for a NUD_VALID entry.
@@ -1974,10 +2195,11 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
             (d.place.device, d.place.last) = (Some(device), None);
         }
         d.place.index = at;
-        for (ip, state, mac) in entries {
+        for entry in entries {
             use crate::arp_cache::ArpState;
-            let (state, valid) = match state {
+            let (state, valid) = match entry.state {
                 ArpState::Incomplete => (NUD_INCOMPLETE, false),
+                ArpState::Reachable if entry.lasts => (super::NUD_PERMANENT, true),
                 ArpState::Reachable => (NUD_REACHABLE, true),
                 ArpState::Stale => (NUD_STALE, true),
                 ArpState::Delay => (NUD_DELAY, true),
@@ -1987,16 +2209,17 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
             if let Some(ifindex) = ifindex {
                 let neigh = NeighInfo {
                     family: AF_INET,
-                    dst: &ip,
-                    mac: valid.then_some(mac),
+                    dst: &entry.ip,
+                    mac: valid.then_some(entry.mac),
                     ifindex,
                     state,
                     flags: 0,
+                    usage: entry.usage,
                 };
                 d.push(build_newneigh(&neigh, d.seq, 0), flags)?;
             }
             let mut last = [0; 16];
-            last[..4].copy_from_slice(&ip);
+            last[..4].copy_from_slice(&entry.ip);
             d.place.last = Some(last);
         }
         d.reader.cond_resched();
@@ -2009,9 +2232,12 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
         if entries.is_empty() {
             return Ok(());
         }
-        for (at, entry) in entries {
+        for (at, entry, usage) in entries {
             let state = match entry.state {
                 crate::ipv6::ndp::NeighState::Incomplete => NUD_INCOMPLETE,
+                crate::ipv6::ndp::NeighState::Reachable if entry.deadline_ns == 0 => {
+                    super::NUD_PERMANENT
+                }
                 crate::ipv6::ndp::NeighState::Reachable => NUD_REACHABLE,
                 crate::ipv6::ndp::NeighState::Stale => NUD_STALE,
                 crate::ipv6::ndp::NeighState::Delay => NUD_DELAY,
@@ -2026,6 +2252,7 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
                     ifindex,
                     state,
                     flags: if entry.is_router { NTF_ROUTER } else { 0 },
+                    usage,
                 };
                 d.push(build_newneigh(&neigh, d.seq, 0), flags)?;
             }
@@ -2179,10 +2406,14 @@ const NUD_PERMANENT: u16 = 0x80;
 const RTM_NEWNEIGH: u16 = 28;
 
 /// Where the frames to an address behind a tunnel go.
-enum FdbDst {
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FdbDst {
     Ip(Gateway),
-    /// NDA_NH_ID.
-    Object(u32),
+    /// NDA_NH_ID, and the state that the entry was given.
+    Object {
+        id: u32,
+        state: u16,
+    },
 }
 
 fn fdb_state(is_static: bool) -> u16 {
@@ -2220,13 +2451,86 @@ fn fdb_message(
         _ => {}
     }
     push_rtattr(&mut body, NDA_LLADDR, &mac);
-    if let Some(FdbDst::Object(id)) = dst {
+    if let Some(FdbDst::Object { id, .. }) = dst {
         push_rtattr(&mut body, NDA_NH_ID, &id.to_ne_bytes());
     }
     if let Some(master) = master {
         push_rtattr(&mut body, NDA_MASTER as u16, &master.to_ne_bytes());
     }
     frame_message(RTM_NEWNEIGH, NLM_F_MULTI, seq, 0, &body)
+}
+
+/// What becomes of an address in the forwarding table of a bridge or a VXLAN device.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FdbChange {
+    /// It is new, or behind another port.
+    Learned,
+    /// Somebody has entered it, or changed its entry.
+    Set { is_static: bool },
+    /// It was not seen for the ageing time and is gone (`has_expired`).
+    Aged,
+    /// It is gone.
+    Gone { is_static: bool },
+}
+
+impl FdbChange {
+    fn is_static(self) -> bool {
+        match self {
+            Self::Learned | Self::Aged => false,
+            Self::Set { is_static } | Self::Gone { is_static } => is_static,
+        }
+    }
+}
+
+/// `fdb_notify`: listeners hear what became of `mac` behind `port`, a port of the bridge
+/// `master`. Call without the lock on the table. A port that is gone has no number to name it
+/// by, and nobody is told.
+#[inline(never)]
+pub(crate) fn fdb_notify(
+    master: &str,
+    mac: [u8; 6],
+    port: crate::iface::DevUid,
+    change: FdbChange,
+) {
+    let Some(port) = crate::iface::lookup_uid(port) else {
+        return;
+    };
+    let Some(master) = super::ifindex_for_name_in(port.net_ns_id, master) else {
+        return;
+    };
+    let state = fdb_state(change.is_static());
+    let message = fdb_message(0, port.ifindex, Some(master), mac, None, state);
+    fdb_tell(port.net_ns_id, message, change);
+}
+
+/// `vxlan_fdb_notify`: listeners hear what became of `mac`, whose frames go to `dst`, in the
+/// table of the VXLAN device `name`. Call without the lock on the table.
+#[inline(never)]
+pub(crate) fn vxlan_fdb_notify(name: &str, mac: [u8; 6], dst: FdbDst, change: FdbChange) {
+    let Some(dev) = crate::iface::lookup(name) else {
+        return;
+    };
+    let state = match dst {
+        FdbDst::Ip(_) => fdb_state(change.is_static()),
+        FdbDst::Object { state, .. } => state,
+    };
+    let message = fdb_message(0, dev.ifindex, None, mac, Some(dst), state);
+    fdb_tell(dev.net_ns_id, message, change);
+}
+
+/// Tell the listeners in namespace `net_ns_id` of `change` with `message`, which is one of a
+/// dump.
+fn fdb_tell(net_ns_id: u64, mut message: Vec<u8>, change: FdbChange) {
+    super::clear_multipart(&mut message);
+    if matches!(change, FdbChange::Aged | FdbChange::Gone { .. }) {
+        message[4..6].copy_from_slice(&super::RTM_DELNEIGH.to_ne_bytes());
+    }
+    if matches!(change, FdbChange::Aged) {
+        // `ndm_state`.
+        message[NLMSG_HDRLEN + 8..][..2].copy_from_slice(&NUD_STALE.to_ne_bytes());
+    }
+    // `RTNLGRP_NEIGH`.
+    super::multicast(net_ns_id, 1 << (3 - 1), &message);
 }
 
 /// `rtnl_fdb_dump`: the forwarding tables of the namespace's bridges
@@ -2271,7 +2575,7 @@ fn dump_fdb(d: &mut Dump<'_>) -> Result<(), i32> {
             ));
         }
         for (mac, id, state) in crate::vxlan::object::entries(&link.name) {
-            let dst = Some(FdbDst::Object(id));
+            let dst = Some(FdbDst::Object { id, state });
             messages.push(fdb_message(d.seq, link.ifindex, None, mac, dst, state));
         }
         d.push_rest(messages.into_iter(), 0)?;
@@ -2312,7 +2616,7 @@ fn dump_action(d: &mut Dump<'_>) -> Result<(), i32> {
 // ── RTM_GETADDRLABEL / RTM_GETMDB / RTM_GETNEXTHOP{,BUCKET} ─────────────
 
 const IFADDRLBLMSG_LEN: usize = 12;
-const BR_PORT_MSG_LEN: usize = 8;
+pub(super) const BR_PORT_MSG_LEN: usize = 8;
 
 /// `ip6addrlbl_dump` / `ip6addrlbl_valid_dump_req` (net/ipv6/addrlabel.c).
 fn dump_addrlabel(d: &mut Dump<'_>) -> Result<(), i32> {
@@ -2339,158 +2643,22 @@ fn dump_addrlabel(d: &mut Dump<'_>) -> Result<(), i32> {
             return Err(EINVAL);
         }
     }
-    let messages: Vec<Vec<u8>> = addrlabel_table(d.net())
-        .into_iter()
-        .map(|(prefix, prefixlen, label)| {
-            let mut body = vec![AF_INET6, 0, prefixlen, 0];
-            body.extend_from_slice(&0i32.to_ne_bytes());
-            body.extend_from_slice(&0u32.to_ne_bytes());
-            push_rtattr(&mut body, 1, &prefix); // IFAL_ADDRESS
-            push_rtattr(&mut body, 2, &label.to_ne_bytes()); // IFAL_LABEL
-            frame_message(72, NLM_F_MULTI, d.seq, 0, &body) // RTM_NEWADDRLABEL
-        })
-        .collect();
-    d.push_rest(messages.into_iter(), 0)
-}
-/// One address-label entry: prefix, prefix length, label.
-type AddrLabel = ([u8; 16], u8, u32);
-
-/// The address-label tables (`ip6addrlbl_table` of each namespace),
-/// keyed by namespace id.
-type AddrLabelTables = crate::tcb_map::TcbMap<u64, narf_lib::tcb_arena::TcbVec<AddrLabel>>;
-
-static ADDRLABELS: narf_lib::sync::IrqSafeSpinLock<AddrLabelTables> =
-    narf_lib::sync::IrqSafeSpinLock::new(crate::tcb_map::TcbMap::new());
-
-/// Linux's default label table (`ip6addrlbl_init_table`).
-static ADDRLABEL_DEFAULTS: [AddrLabel; 10] = {
-    /// The prefix that begins with the words `a` and `b` and goes on with zeros.
-    const fn of(a: u16, b: u16, prefixlen: u8, label: u32) -> AddrLabel {
-        let prefix = core::net::Ipv6Addr::new(a, b, 0, 0, 0, 0, 0, 0);
-        (prefix.octets(), prefixlen, label)
-    }
-    let v4_mapped = core::net::Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0, 0);
-    [
-        of(0, 0, 0, 1),            // ::/0
-        of(0xfc00, 0, 7, 5),       // fc00::/7
-        of(0xfec0, 0, 10, 11),     // fec0::/10
-        of(0x2002, 0, 16, 2),      // 2002::/16
-        of(0x3ffe, 0, 16, 12),     // 3ffe::/16
-        of(0x2001, 0, 32, 6),      // 2001::/32
-        of(0x2001, 0x0010, 28, 7), // 2001:10::/28
-        (v4_mapped.octets(), 96, 4),
-        of(0, 0, 96, 3), // ::/96
-        (crate::ipv6::addrs::LOOPBACK, 128, 0),
-    ]
-};
-
-fn addrlabel_defaults() -> narf_lib::tcb_arena::TcbVec<AddrLabel> {
-    ADDRLABEL_DEFAULTS.into()
-}
-
-/// `ipv6_addr_label`: the label of the longest prefix that `addr` is in. A destination and
-/// a good source for it have the same (RFC 6724 §5). A namespace whose table nobody has
-/// asked for has the defaults.
-/// LINUX-GAP: a label for one device alone (`ifal_index`).
-pub(crate) fn addrlabel_of(net_ns_id: u64, addr: &[u8; 16]) -> u32 {
-    /// `IPV6_ADDR_LABEL_DEFAULT`.
-    const NO_LABEL: u32 = u32::MAX;
-    let tables = ADDRLABELS.lock();
-    let entries: &[AddrLabel] = match tables.get(&net_ns_id) {
-        Some(table) => table,
-        None => &ADDRLABEL_DEFAULTS,
-    };
-    entries
-        .iter()
-        .filter(|(prefix, len, _)| crate::ipv6::route::match_prefix(addr, prefix, *len))
-        .max_by_key(|(_, len, _)| *len)
-        .map_or(NO_LABEL, |(_, _, label)| *label)
-}
-
-/// `ip6addrlbl_net_exit`: namespace `net_ns_id` ended.
-pub(crate) fn addrlabel_remove_namespace(net_ns_id: u64) {
-    let table = ADDRLABELS.lock().remove(&net_ns_id);
-    // Freed without the lock.
-    drop(table);
-}
-
-/// The address-label table of a namespace, seeded with the defaults
-/// when first asked.
-fn addrlabel_table(net_ns_id: u64) -> Vec<AddrLabel> {
-    ADDRLABELS
-        .lock()
-        .entry(net_ns_id)
-        .or_insert_with(addrlabel_defaults)
-        .clone()
-        .into()
-}
-
-/// How many labels a namespace other than the initial one can have: each choice of a
-/// source looks through them, with interrupts off.
-const MAX_ADDRLABELS: usize = 64;
-
-/// `ip6addrlbl_add` / `ip6addrlbl_del`: one entry of the table.
-pub fn addrlabel_apply(net_ns_id: u64, request: &[u8], add: bool) -> Result<(), i32> {
-    const ENOBUFS: i32 = 105;
-    if !has_payload(request, IFADDRLBLMSG_LEN) || request[NLMSG_HDRLEN] != AF_INET6 {
-        return Err(EINVAL);
-    }
-    let prefixlen = request[NLMSG_HDRLEN + 2];
-    if prefixlen > 128 {
-        return Err(EINVAL);
-    }
-    let mut prefix = None;
-    let mut label = None;
-    let mut at = NLMSG_HDRLEN + IFADDRLBLMSG_LEN;
-    while at + 4 <= request.len() {
-        let len = usize::from(u16::from_ne_bytes([request[at], request[at + 1]]));
-        let kind = u16::from_ne_bytes([request[at + 2], request[at + 3]]);
-        if len < 4 || at + len > request.len() {
-            return Err(EINVAL);
+    let (net_ns_id, seq) = (d.net(), d.seq);
+    loop {
+        let entries = addrlabel::dumped(net_ns_id, d.place.label, seq, NLM_F_MULTI);
+        if entries.is_empty() {
+            return Ok(());
         }
-        let payload = &request[at + 4..at + len];
-        match kind {
-            1 if payload.len() == 16 => prefix = <[u8; 16]>::try_from(payload).ok(),
-            2 if payload.len() == 4 => {
-                label = payload.first_chunk::<4>().map(|b| u32::from_ne_bytes(*b))
-            }
-            _ => {}
+        for (place, message) in entries {
+            d.push(message, 0)?;
+            d.place.label = Some(place);
         }
-        at += len.next_multiple_of(4);
-    }
-    let prefix = prefix.ok_or(EINVAL)?;
-    // The initial namespace may have any number.
-    let mut tables = narf_lib::sync::lock_with_spare_in(
-        || ADDRLABELS.lock(),
-        |tables| tables.get_or_insert_with(net_ns_id, addrlabel_defaults),
-        1,
-    );
-    let entries = tables.get_or_insert_with(net_ns_id, addrlabel_defaults);
-    if add {
-        let label = label.ok_or(EINVAL)?;
-        let full = net_ns_id != 0 && entries.len() >= MAX_ADDRLABELS;
-        match entries
-            .iter_mut()
-            .find(|(p, len, _)| *p == prefix && *len == prefixlen)
-        {
-            Some(entry) => entry.2 = label,
-            None if full => return Err(ENOBUFS),
-            None => entries.push((prefix, prefixlen, label)),
-        }
-        Ok(())
-    } else {
-        let before = entries.len();
-        entries.retain(|(p, len, _)| !(*p == prefix && *len == prefixlen));
-        if entries.len() == before {
-            Err(ENOENT)
-        } else {
-            Ok(())
-        }
+        d.reader.cond_resched();
     }
 }
 
 /// `rtnl_mdb_dump` / `rtnl_mdb_valid_dump_req` (net/core/rtnetlink.c):
-/// one message a bridge, with its groups (`br_mdb_dump`).
+/// each bridge with its groups, in as many messages as they take (`br_mdb_dump`).
 fn dump_mdb(d: &mut Dump<'_>) -> Result<(), i32> {
     if d.strict {
         if !has_payload(d.req, BR_PORT_MSG_LEN) {
@@ -2510,46 +2678,19 @@ fn dump_mdb(d: &mut Dump<'_>) -> Result<(), i32> {
     }
     d.for_each_device(|d, device| {
         let link = d.link(device);
-        let entries = crate::bridge::mdb_dump(&link.name);
-        if entries.is_empty() {
+        let Some(groups) = crate::bridge::mdb_of(&link.name) else {
             return Ok(());
-        }
-        // `br_mdb_dump`: one message for the bridge, its groups nested
-        // in MDBA_MDB, each entry a `struct br_mdb_entry`.
-        let mut nested = Vec::new();
-        for (group, port, permanent) in entries {
-            let Some(port) = crate::iface::lookup_uid(port) else {
-                continue;
-            };
-            if port.net_ns_id != d.net() {
-                continue;
+        };
+        loop {
+            let (body, next) = mdb::dumped(link.ifindex, &groups, d.place.mdb);
+            let message = frame_message(RTM_GETMDB, NLM_F_MULTI, d.seq, 0, &body);
+            d.push(message, 0)?;
+            d.place.mdb = next.unwrap_or_default();
+            if next.is_none() {
+                return Ok(());
             }
-            let mut info = Vec::with_capacity(28);
-            info.extend_from_slice(&port.ifindex.to_ne_bytes());
-            info.push(if permanent { 0 } else { 1 }); // MDB_PERMANENT / MDB_TEMPORARY
-            info.push(0); // flags
-            info.extend_from_slice(&0u16.to_ne_bytes()); // vid
-            info.extend_from_slice(&0x0800u16.to_be_bytes()); // ETH_P_IP
-            info.extend_from_slice(&0u16.to_ne_bytes());
-            info.extend_from_slice(&group);
-            info.resize(28, 0);
-            let mut entry = Vec::new();
-            push_rtattr(&mut entry, 1, &info); // MDBA_MDB_ENTRY_INFO
-            push_rtattr(&mut nested, 1, &entry); // MDBA_MDB_ENTRY
+            d.reader.cond_resched();
         }
-        if nested.is_empty() {
-            return Ok(());
-        }
-        let mut body = Vec::new();
-        body.push(AF_BRIDGE);
-        body.push(0);
-        body.extend_from_slice(&0u16.to_ne_bytes());
-        body.extend_from_slice(&(link.ifindex as i32).to_ne_bytes());
-        push_rtattr(&mut body, 1, &nested); // MDBA_MDB
-        let message = frame_message(84, NLM_F_MULTI, d.seq, 0, &body); // RTM_NEWMDB
-        d.push_rest(core::iter::once(message), 0)?;
-        d.place.index = 0;
-        Ok(())
     })
 }
 
@@ -2630,7 +2771,7 @@ fn dump_buckets(d: &mut Dump<'_>, msg: &mut Option<&'static str>) -> Result<(), 
 }
 
 /// The attributes of a request after a header of `header` bytes:
-/// (kind, payload) pairs, nested ones flattened one level where asked.
+/// (kind, payload) pairs.
 fn request_attrs(request: &[u8], header: usize) -> Vec<(u16, &[u8])> {
     let mut out = Vec::new();
     let mut at = NLMSG_HDRLEN + header;
@@ -2641,21 +2782,6 @@ fn request_attrs(request: &[u8], header: usize) -> Vec<(u16, &[u8])> {
             break;
         }
         out.push((kind, &request[at + 4..at + len]));
-        at += len.next_multiple_of(4);
-    }
-    out
-}
-
-fn nested_attrs(payload: &[u8]) -> Vec<(u16, &[u8])> {
-    let mut out = Vec::new();
-    let mut at = 0;
-    while at + 4 <= payload.len() {
-        let len = usize::from(u16::from_ne_bytes([payload[at], payload[at + 1]]));
-        let kind = u16::from_ne_bytes([payload[at + 2], payload[at + 3]]) & 0x3fff;
-        if len < 4 || at + len > payload.len() {
-            break;
-        }
-        out.push((kind, &payload[at + 4..at + len]));
         at += len.next_multiple_of(4);
     }
     out
@@ -2738,49 +2864,5 @@ pub fn fdb_apply(
         crate::bridge::fdb_add(&bridge.name, mac, dev.uid, state == NUD_PERMANENT)
     } else {
         crate::bridge::fdb_del(&bridge.name, mac)
-    }
-}
-
-/// `br_mdb_add` / `br_mdb_del` (`bridge mdb add/del`).
-pub fn mdb_apply(net_ns_id: u64, request: &[u8], add: bool) -> Result<(), i32> {
-    if !has_payload(request, BR_PORT_MSG_LEN) {
-        return Err(EINVAL);
-    }
-    let ifindex = read_u32(request, NLMSG_HDRLEN + 4);
-    let bridge = crate::iface::by_index_in(net_ns_id, ifindex).ok_or(ENODEV)?;
-    let mut done = false;
-    for (kind, payload) in request_attrs(request, BR_PORT_MSG_LEN) {
-        if kind != 1 {
-            continue; // MDBA_MDB
-        }
-        for (kind, entry) in nested_attrs(payload) {
-            if kind != 1 {
-                continue; // MDBA_MDB_ENTRY
-            }
-            for (kind, info) in nested_attrs(entry) {
-                if kind != 1 || info.len() < 16 {
-                    continue; // MDBA_MDB_ENTRY_INFO
-                }
-                let port_ifindex =
-                    u32::from_ne_bytes(info[..4].first_chunk::<4>().copied().unwrap_or([0; 4]));
-                let proto = u16::from_be_bytes([info[8], info[9]]);
-                if proto != 0x0800 {
-                    return Err(EOPNOTSUPP);
-                }
-                let group: [u8; 4] = info[12..16].try_into().map_err(|_| EINVAL)?;
-                let port = crate::iface::by_index_in(net_ns_id, port_ifindex).ok_or(ENODEV)?;
-                if add {
-                    crate::bridge::mdb_add(&bridge.name, group, port.uid)?;
-                } else {
-                    crate::bridge::mdb_del(&bridge.name, group, port.uid)?;
-                }
-                done = true;
-            }
-        }
-    }
-    if done {
-        Ok(())
-    } else {
-        Err(EINVAL)
     }
 }

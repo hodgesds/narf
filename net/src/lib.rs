@@ -60,6 +60,7 @@ pub fn create_network_namespace(net_ns_id: u64) {
 /// `net.ipv4.tcp_child_ehash_entries`).
 pub fn create_network_namespace_from(net_ns_id: u64, creator: u64) {
     if net_ns_id != 0 {
+        narf_lib::sysctl::ipv4_conf::init_namespace(net_ns_id, creator);
         narf_lib::sysctl::ipv6::init_namespace(net_ns_id, creator);
         narf_lib::sysctl::tcp::init_namespace(net_ns_id, creator);
     }
@@ -102,10 +103,14 @@ fn release_protocols(net_ns_id: u64) {
     udp_sock::remove_namespace(net_ns_id);
     local_ports::remove_namespace(net_ns_id);
     arp_cache::remove_namespace_pending(net_ns_id);
+    arp_pneigh::remove_namespace(net_ns_id);
     raw_sock::remove_namespace(net_ns_id);
     icmp_sock::remove_namespace(net_ns_id);
     icmp_limit::remove_namespace(net_ns_id);
+    icmp_mib::remove_namespace(net_ns_id);
     ip_unknown::remove_namespace(net_ns_id);
+    ip_mib::remove_namespace(net_ns_id);
+    udp_rx::remove_namespace(net_ns_id);
     ip_fragment::remove_namespace(net_ns_id);
     sk_mem::remove_namespace(net_ns_id);
     ip_output::remove_namespace(net_ns_id);
@@ -114,6 +119,7 @@ fn release_protocols(net_ns_id: u64) {
     dhcp::remove_namespace(net_ns_id);
     alt_proto::remove_namespace(net_ns_id);
     route::remove_namespace(net_ns_id);
+    narf_lib::sysctl::ipv4_conf::remove_namespace(net_ns_id);
     ipv6::addrs::remove_namespace(net_ns_id);
     ipv6::route::remove_namespace(net_ns_id);
     nexthop::remove_namespace(net_ns_id);
@@ -124,9 +130,10 @@ fn release_protocols(net_ns_id: u64) {
     xfrm::remove_namespace(net_ns_id);
     netfilter::namespace::remove(net_ns_id);
     iface::release_namespace(net_ns_id);
+    igmp::remove_namespace(net_ns_id);
     ipv6::conf::remove_namespace(net_ns_id);
     narf_lib::sysctl::ipv6::remove_namespace(net_ns_id);
-    netlink_route::addrlabel_remove_namespace(net_ns_id);
+    netlink_route::addrlabel::remove_namespace(net_ns_id);
     tcp::metrics::flush(net_ns_id);
     narf_lib::sysctl::tcp::remove_namespace(net_ns_id);
     // Last, so that nothing above gives it an id again.
@@ -136,6 +143,13 @@ fn release_protocols(net_ns_id: u64) {
 pub mod alt_proto;
 pub mod arp;
 pub mod arp_cache;
+#[cfg(any(test, feature = "kernel-test"))]
+mod arp_neigh_tests;
+mod arp_pneigh;
+mod arp_proxy;
+mod arp_rules;
+#[cfg(any(test, feature = "kernel-test"))]
+mod arp_rules_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod bench;
 pub mod bonding;
@@ -162,26 +176,66 @@ pub mod http2;
 #[cfg(any(test, feature = "kernel-test"))]
 mod icmp_answers_tests;
 pub mod icmp_err;
+mod icmp_ext4;
 pub mod icmp_limit;
+pub mod icmp_mib;
+pub mod icmp_probe;
+mod icmp_reply;
 pub mod icmp_sock;
 pub mod iface;
 pub mod ifaddr;
+pub mod igmp;
+#[cfg(any(test, feature = "kernel-test"))]
+mod igmp_tests;
 pub mod ip_forward;
 pub mod ip_fragment;
+mod ip_input_rules;
 pub mod ip_local;
+pub mod ip_mib;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ip_mib_tests;
 pub mod ip_options;
 pub mod ip_output;
 pub mod ip_pmtu;
+mod ip_srr;
 pub mod ip_sysctl;
 pub mod ip_unknown;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ip_ways_tests;
 pub mod ipv4;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv4_conf_tests;
 pub mod ipv6;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_addr_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_anycast_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_conf_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_devconf_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_exthdrs_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_flowlabel_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_ioam6_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_limits_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_mcast_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_neigh_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_net_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_pneigh_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_route_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_rpl_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_seg6_tests;
 pub mod ipv6_stack;
 pub mod ipvlan;
 #[cfg(any(test, feature = "kernel-test"))]
@@ -225,6 +279,7 @@ pub mod nic;
 pub mod nic_protocol;
 pub mod nic_wire;
 mod obj_memory;
+mod packet_memory;
 mod per_net;
 pub mod ping_table;
 pub mod pkt;
@@ -284,6 +339,9 @@ pub mod tun_pi;
 pub mod txq;
 pub mod udp_cork;
 pub mod udp_gso;
+pub mod udp_rx;
+#[cfg(any(test, feature = "kernel-test"))]
+mod udp_rx_tests;
 pub mod udp_sock;
 pub mod unix_park;
 pub mod urgent_state;

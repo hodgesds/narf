@@ -257,6 +257,19 @@ pub(crate) struct Choice<'a> {
     bucket: Option<&'a resilient::Bucket>,
 }
 
+impl<'a> Choice<'a> {
+    /// A packet takes it, and counts.
+    pub(crate) fn take(self) -> &'a TcbArc<Info> {
+        if let Some(packets) = self.packets {
+            packets.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(bucket) = self.bucket {
+            bucket.set_busy();
+        }
+        self.info
+    }
+}
+
 /// What an object says now. A copy shares it.
 #[derive(Clone, Debug)]
 pub(crate) enum Shape {
@@ -273,6 +286,22 @@ impl Shape {
         };
         let members = members.into_iter().flatten();
         one.into_iter().chain(members.map(|member| &member.info))
+    }
+
+    /// Call `f` with each device that packets can leave by, once.
+    pub(crate) fn each_device(&self, mut f: impl FnMut(&str)) {
+        let group = match self {
+            Self::Single(info) => return f(&info.iface),
+            Self::Group(group) => group,
+        };
+        let mut last: Option<&str> = None;
+        for at in group.by_way.iter() {
+            let iface: &str = &group.members[*at as usize].info.iface;
+            if last != Some(iface) {
+                f(iface);
+            }
+            last = Some(iface);
+        }
     }
 
     /// The buckets of a group that has some.
@@ -333,14 +362,7 @@ impl Shape {
         only: bool,
         hash: impl FnOnce() -> u32,
     ) -> Option<&TcbArc<Info>> {
-        let choice = self.choose(named, only, hash)?;
-        if let Some(packets) = choice.packets {
-            packets.fetch_add(1, Ordering::Relaxed);
-        }
-        if let Some(bucket) = choice.bucket {
-            bucket.set_busy();
-        }
-        Some(choice.info)
+        self.choose(named, only, hash).map(Choice::take)
     }
 
     /// The next hop of a flow: one out of `named` before others, or that one alone if
@@ -578,6 +600,29 @@ impl Changed {
             routed: nh.is_routed(),
             made: held.made,
         }
+    }
+}
+
+/// Next hops that no object has any more, in the order of [`Info::way`].
+#[derive(Debug)]
+pub(crate) struct Gone(Vec<TcbArc<Info>>);
+
+impl Gone {
+    /// Those of the objects that said `shapes`. A group has none of its own.
+    fn of<'a>(shapes: impl Iterator<Item = &'a Shape>) -> Self {
+        let own = shapes.filter_map(|shape| match shape {
+            Shape::Single(info) => Some(info.clone()),
+            Shape::Group(_) => None,
+        });
+        let mut held: Vec<_> = own.collect();
+        held.sort_unstable_by(|a, b| a.way().cmp(&b.way()));
+        Self(held)
+    }
+
+    /// Whether one of them is out of `iface` through `router`.
+    pub(crate) fn has(&self, iface: &str, router: &[u8]) -> bool {
+        let way = (iface, Some(router));
+        self.0.binary_search_by(|info| info.way().cmp(&way)).is_ok()
     }
 }
 
@@ -1091,16 +1136,37 @@ pub(crate) fn forget_routes(net_ns_id: u64, changed: &[Changed]) -> Vec<Group6> 
         }
     }
     let has = |gone: bool| changed.iter().any(|nh| nh.routed && nh.gone == gone);
+    if has(true) || has(false) {
+        // `fib_nh_common_release`.
+        let gone = changed.iter().filter(|nh| nh.gone);
+        let gone = Gone::of(gone.map(|nh| &nh.shown.shape));
+        crate::route::redirect::forget_ways(net_ns_id, &gone);
+    }
     let mut routes = Vec::new();
     if has(true) {
         crate::route::forget_objects(net_ns_id);
         routes = crate::ipv6::route::take_objects(net_ns_id);
     }
     if has(false) {
-        crate::route::objects_changed(net_ns_id);
-        crate::ipv6::route::objects_changed(net_ns_id);
+        let left = changed.iter().filter(|nh| !nh.gone);
+        let mut left: Vec<u32> = left.map(|nh| nh.shown.id).collect();
+        left.sort_unstable();
+        routes_lead_elsewhere(net_ns_id, |nh| left.binary_search(&nh.id).is_ok());
     }
     routes
+}
+
+/// `nh_rt_cache_flush`: the object that said `old` says something else now, and leads the
+/// routes through `users` there.
+pub(crate) fn note_replaced(net_ns_id: u64, old: Option<&Shape>, users: &Users) {
+    // `fib_nh_common_release`: the next hop itself was changed for another one.
+    crate::route::redirect::forget_ways(net_ns_id, &Gone::of(old.into_iter()));
+    routes_lead_elsewhere(net_ns_id, |nh| users.place_of(nh).is_some());
+}
+
+fn routes_lead_elsewhere(net_ns_id: u64, of: impl Fn(&TcbArc<Nexthop>) -> bool) {
+    crate::route::objects_changed(net_ns_id, &of);
+    crate::ipv6::route::objects_changed(net_ns_id, &of);
 }
 
 /// `rtm_del_nexthop`: remove the object `id` with all that is only there for it. What

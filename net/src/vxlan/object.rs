@@ -12,13 +12,18 @@ use narf_lib::errno;
 use narf_lib::tcb_arena::TcbArc;
 
 use super::{fdb_of, Remote, VxlanFdb, DEVS, ENODEV, ENOSPC, EOPNOTSUPP};
-use crate::netlink_route::{NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
+use crate::netlink_route::{
+    vxlan_fdb_notify, FdbChange, NLM_F_APPEND, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE,
+};
 use crate::nexthop::{self, Gateway, Shape};
 
 const EINVAL: i32 = errno::EINVAL as i32;
 const EEXIST: i32 = errno::EEXIST as i32;
 const ENOENT: i32 = errno::ENOENT as i32;
 const EAFNOSUPPORT: i32 = errno::EAFNOSUPPORT as i32;
+
+const NUD_NOARP: u16 = 0x40;
+const NUD_PERMANENT: u16 = 0x80;
 
 /// The entry for frames to addresses that no other one has.
 const OTHERS: [u8; 6] = [0; 6];
@@ -78,10 +83,7 @@ pub(crate) fn add(
         if nlflags & NLM_F_APPEND != 0 {
             return Err(refuse((EOPNOTSUPP, "Cannot append to a nexthop fdb")));
         }
-        if !replaces {
-            return Ok(());
-        }
-        if !is_one_address {
+        if replaces && !is_one_address {
             let text = "Cannot replace non-unicast fdb entries";
             return Err(refuse((EOPNOTSUPP, text)));
         }
@@ -90,14 +92,26 @@ pub(crate) fn add(
     } else if replaces && !is_one_address {
         return Err(EOPNOTSUPP);
     }
-    let limits = super::limits(&dev.params);
-    check(dev.net_ns_id, id, dev.is_v6()).map_err(refuse)?;
-    // It is no learned one: it stays until somebody deletes it, or the object goes.
-    if dev.fdb.set(mac, Remote::Object { id, state }, true, limits) {
-        Ok(())
-    } else {
-        Err(ENOSPC)
+    // Without NLM_F_REPLACE an entry that is there takes the state alone.
+    let id = match held {
+        Some(Remote::Object { id: own, .. }) if !replaces => own,
+        _ => {
+            check(dev.net_ns_id, id, dev.is_v6()).map_err(refuse)?;
+            id
+        }
+    };
+    let new = Remote::Object { id, state };
+    if held == Some(new) {
+        return Ok(());
     }
+    // `vxlan_cleanup`, `vxlan_stop`: one that is not to stay goes when its address was not
+    // seen for the ageing time, or with the device set down.
+    let is_static = state & (NUD_PERMANENT | NUD_NOARP) != 0;
+    if !dev.fdb.set(mac, new, is_static, super::limits(&dev.params)) {
+        return Err(ENOSPC);
+    }
+    vxlan_fdb_notify(name, mac, new.into(), FdbChange::Set { is_static });
+    Ok(())
 }
 
 /// What a request for a plain remote does where `mac` leads to an object: nothing
@@ -165,6 +179,10 @@ pub(crate) fn forget(net_ns_id: u64, id: u32) {
         },
     );
     for fdb in tables {
-        fdb.retain(|entry| !matches!(entry.dst, Remote::Object { id: of, .. } if of == id));
+        // `vxlan_fdb_nh_flush` tells nobody of them.
+        fdb.retain(
+            |entry| !matches!(entry.dst, Remote::Object { id: of, .. } if of == id),
+            |_, _| {},
+        );
     }
 }

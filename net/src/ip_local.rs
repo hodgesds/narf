@@ -145,6 +145,62 @@ pub(crate) fn handle_martian(
     );
 }
 
+/// `ip_rcv_options`: with `log_martians`, log that `dev` takes no packet from `src` to `dst`
+/// that has a source route.
+pub(crate) fn source_route_refused(dev: &str, src: [u8; 4], dst: [u8; 4]) {
+    use core::fmt::Write as _;
+    use core::net::Ipv4Addr;
+    if !narf_lib::sysctl::ipv4::log_martians(dev) || !net_ratelimit() {
+        return;
+    }
+    let (src, dst) = (Ipv4Addr::from(src), Ipv4Addr::from(dst));
+    let _ = writeln!(
+        narf_console::PriorityWriter::<6>,
+        "IPv4: source route option {src} -> {dst}"
+    );
+}
+
+/// `icmp_unreach`: log that `from` sent an ICMP error of the type and the code `kind` about a
+/// packet to `dst`, which is for all hosts of a subnet, to the device `on` of a namespace.
+pub(crate) fn bogus_error(on: (u64, u32), from: [u8; 4], kind: (u8, u8), dst: [u8; 4]) {
+    use core::fmt::Write as _;
+    use core::net::Ipv4Addr;
+    if !net_ratelimit() {
+        return;
+    }
+    let (from, dst) = (Ipv4Addr::from(from), Ipv4Addr::from(dst));
+    let dev = iface::name_of_in(on.0, on.1);
+    let dev = iface::ifname_of(&dev);
+    let _ = writeln!(
+        narf_console::PriorityWriter::<4>,
+        "IPv4: {from} sent an invalid ICMP type {}, code {} error to a broadcast: {dst} on {dev}",
+        kind.0,
+        kind.1,
+    );
+}
+
+/// `__ip_do_redirect`: with `log_martians`, log that a Redirect about a packet from `src` to
+/// `dst` is not taken.
+pub(crate) fn redirect_ignored(
+    said: &crate::route::redirect::Redirect<'_>,
+    src: [u8; 4],
+    dst: [u8; 4],
+) {
+    use core::fmt::Write as _;
+    use core::net::Ipv4Addr;
+    use narf_console::PriorityWriter;
+    if !narf_lib::sysctl::ipv4::log_martians(said.dev) || !net_ratelimit() {
+        return;
+    }
+    let [from, gateway, src, dst] = [said.from, said.gateway, src, dst].map(Ipv4Addr::from);
+    let dev = iface::ifname_of(said.dev);
+    let _ = writeln!(
+        PriorityWriter::<6>,
+        "IPv4: Redirect from {from} on {dev} about {gateway} ignored\n  \
+         Advised path = {src} -> {dst}"
+    );
+}
+
 /// Whether `ip_route_input_slow` or `ip_mc_validate_source` calls a packet of
 /// `protocol` that came in on `iface_in` martian, and for which address. Such
 /// a packet is neither delivered nor forwarded:
@@ -264,10 +320,8 @@ pub fn is_broadcast_or_multicast_on(iface_name: &str, dst: [u8; 4]) -> bool {
 pub fn deliver_locally_in(net_ns_id: u64, dst: [u8; 4]) -> bool {
     // Broadcast and multicast are delivered locally in Linux too —
     // `ip_route_input_slow` returns RTN_BROADCAST/RTN_MULTICAST and
-    // `ip_local_deliver` still runs. NARF keeps no IPv4 multicast
-    // membership table, so it cannot apply `ip_check_mc_rcv`'s group
-    // filter and accepts every group, as a host in all-groups promiscuous
-    // mode would. Narrowing that needs IGMP membership state first.
+    // `ip_local_deliver` still runs. Whether the device is in the group
+    // (`ip_check_mc_rcu`) has been asked before.
     if is_limited_broadcast(dst) || is_multicast(dst) || is_loopback(dst) {
         return true;
     }
