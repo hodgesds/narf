@@ -29,8 +29,9 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_lib::sysctl::ipv6::{device, device_in, Key};
 
 use crate::netlink_dump::behind;
@@ -234,7 +235,7 @@ struct NeighUpdate {
     create: bool,
 }
 
-static NEIGH: IrqSafeSpinLock<TcbVec<NamespacedNeigh>> = IrqSafeSpinLock::new(TcbVec::new());
+static NEIGH: IrqSafeSpinLock<TcbChunks<NamespacedNeigh>> = IrqSafeSpinLock::new(TcbChunks::new());
 
 fn now_ns() -> u64 {
     narf_scheduler::narf_time::monotonic_ns()
@@ -253,11 +254,8 @@ fn iface_namespace(iface: &str) -> u64 {
 /// LINUX-GAP: `neigh_alloc` refuses the new neighbour if no other can go
 /// ("neighbor table overflow"), which lets whoever fills the table keep
 /// everybody else from reaching a new neighbour.
-fn make_room(
-    table: &mut narf_lib::tcb_arena::TcbVec<NamespacedNeigh>,
-    now_ns: u64,
-) -> Option<FailedNeigh> {
-    if table.len() < GC_THRESH3 {
+fn make_room(table: &mut TcbChunks<NamespacedNeigh>, now_ns: u64) -> Option<FailedNeigh> {
+    if table.is_empty() || table.len() < GC_THRESH3 && table.try_reserve_one().is_ok() {
         return None;
     }
     let mut held: BTreeMap<u64, usize> = BTreeMap::new();
@@ -452,12 +450,14 @@ pub fn neigh_list() -> Vec<Neigh> {
 /// somebody has looked since.
 pub fn neigh_list_in(net_ns_id: u64) -> Vec<Neigh> {
     let now = now_ns();
-    NEIGH
-        .lock()
-        .iter()
-        .filter(|e| e.net_ns_id == net_ns_id)
-        .map(|e| e.shown(now))
-        .collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || NEIGH.lock(),
+        |neighs| neighs.len(),
+        |neighs, listed| {
+            let here = neighs.iter().filter(|e| e.net_ns_id == net_ns_id);
+            listed.extend(here.map(|e| e.shown(now)));
+        },
+    )
 }
 
 /// The next few of [`neigh_list_in`], each with its number: behind the one with
@@ -471,7 +471,7 @@ pub(crate) fn neigh_list_from(
     let now = now_ns();
     let neighs = NEIGH.lock();
     let from = last.map_or(0, |last| {
-        behind(&neighs, index, |e| {
+        behind(neighs.iter(), index, |e| {
             e.net_ns_id == net_ns_id && e.neigh.ip == last
         })
     });
@@ -631,22 +631,25 @@ pub fn routers() -> Vec<DefaultRouter> {
 }
 
 pub fn routers_in(net_ns_id: u64) -> Vec<DefaultRouter> {
-    ROUTERS
-        .lock()
-        .iter()
-        .filter(|e| e.net_ns_id == net_ns_id)
-        .map(|e| e.router.clone())
-        .collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || ROUTERS.lock(),
+        |routers| routers.len(),
+        |routers, listed| {
+            let here = routers.iter().filter(|e| e.net_ns_id == net_ns_id);
+            listed.extend(here.map(|e| e.router.clone()));
+        },
+    )
 }
 
 pub(super) fn router_upsert_in(net_ns_id: u64, r: DefaultRouter) {
-    let mut g = ROUTERS.lock();
+    let mut g = lock_with_spare(|| ROUTERS.lock(), 1);
     if let Some(e) = g
         .iter_mut()
         .find(|e| e.net_ns_id == net_ns_id && e.router.iface == r.iface && e.router.addr == r.addr)
     {
         e.router.deadline_ns = r.deadline_ns;
-    } else {
+    } else if g.try_reserve(1).is_ok() {
+        // Without memory for it the next advertisement brings it again.
         g.push(NamespacedRouter {
             net_ns_id,
             router: r,

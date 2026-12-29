@@ -66,9 +66,10 @@ pub(crate) fn rename_at(
     ctx.set_return(SyscallReturn::ok(ret as u64));
 }
 
-/// `RENAME_NOREPLACE` / `RENAME_EXCHANGE` (include/uapi/linux/fs.h).
+/// The flags of renameat2(2) (include/uapi/linux/fs.h).
 const RENAME_NOREPLACE: u32 = 1;
 const RENAME_EXCHANGE: u32 = 2;
+const RENAME_WHITEOUT: u32 = 4;
 
 /// `fs/namei.c::do_renameat2` + `vfs_rename`, in their order. Returns 0 or a
 /// negative errno.
@@ -367,8 +368,11 @@ fn rename_impl(
     }
     let task = current_task_id();
     // `security_path_rename`, before `vfs_rename`.
+    let whiteout = flags & RENAME_WHITEOUT != 0;
     let action = if exchange {
         crate::landlock::Refer::Exchange
+    } else if whiteout {
+        crate::landlock::Refer::Whiteout
     } else {
         crate::landlock::Refer::Rename
     };
@@ -496,6 +500,21 @@ fn rename_impl(
     }
 
     let renaming = watched(&old_side, &new_side, new_kind.is_some());
+    if whiteout {
+        let ret = whiteout_rename(old_path, &old_side, new_path, &new_side, noreplace);
+        if ret == 0 {
+            crate::fd::names::renamed(
+                &open_file_name(old_path),
+                &open_file_name(new_path),
+                old_is_dir,
+                &new_side.parent,
+            );
+            if let Some(renaming) = renaming {
+                renaming.done();
+            }
+        }
+        return ret;
+    }
     // Both paths must split into the same parent directory for
     // `DirOps::rename`; a differing parent goes through `cross_dir_rename`.
     // RENAME_NOREPLACE was checked above with nothing locked, so a name
@@ -578,5 +597,55 @@ fn rename_impl(
         // The backend never completed the future — treat as the source
         // having vanished, as the old parent-re-resolution path did.
         None => -ENOENT,
+    }
+}
+
+/// `->rename` with `RENAME_WHITEOUT`. The whiteout is born as a file that the
+/// caller makes in the old directory is (`inode_init_owner`, `posix_acl_create`),
+/// with mode 0. Returns 0 or a negative errno.
+#[inline(never)]
+fn whiteout_rename(
+    old_path: &str,
+    old: &RenameSide,
+    new_path: &str,
+    new: &RenameSide,
+    noreplace: bool,
+) -> i64 {
+    use narf_filesystem::{FileType, FsError};
+    let born = inherit_acls_from_parent(&*old.parent, 0, false);
+    let renamed = poll_blocking(old.parent.rename_whiteout(
+        &old.leaf,
+        &*new.parent,
+        &new.leaf,
+        noreplace,
+        (born.uid, born.gid),
+    ));
+    match renamed {
+        Some(Ok(())) => {}
+        Some(Err(FsError::Unsupported)) => return -EINVAL,
+        Some(Err(FsError::Busy | FsError::AlreadyExists)) if noreplace => return -EEXIST,
+        Some(Err(error)) => return rename_errno(error) as i64,
+        // The task was killed.
+        None => return -EINTR,
+    }
+    // The access ACL that a default one gives the whiteout. Its mode lets
+    // nobody in, with the ACL or without: the rename stands if it fails. A
+    // server has seen to its own whiteout.
+    if born.access.is_some()
+        && !matches!(old.parent.mode_check(), narf_filesystem::ModeCheck::Server)
+    {
+        if let Some(Ok(node)) = poll_blocking(old.parent.lookup_async(&old.leaf)) {
+            let mode = node.stat().mode;
+            if mode.file_type == FileType::Special && mode.perms == 0 && node.rdev() == 0 {
+                let _ = init_access_acl(&*node, &born);
+            }
+        }
+    }
+    // `IS_DIRSYNC(dir)`: both directories commit before returning.
+    let synced = dirsync_parent(old_path, &*old.parent)
+        .and_then(|()| dirsync_parent(new_path, &*new.parent));
+    match synced {
+        Ok(()) => 0,
+        Err(error) => rename_errno(error) as i64,
     }
 }

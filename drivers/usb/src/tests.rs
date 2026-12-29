@@ -5928,12 +5928,14 @@ impl MemCtx {
 
 impl narf_filesystem::IoctlContext for MemCtx {
     fn read(&self, address: u64, dest: &mut [u8]) -> Result<(), narf_filesystem::FsError> {
+        narf_lib::context::might_fault();
         let off = self.offset(address, dest.len())?;
         dest.copy_from_slice(&self.mem.lock()[off..off + dest.len()]);
         Ok(())
     }
 
     fn write(&self, address: u64, src: &[u8]) -> Result<(), narf_filesystem::FsError> {
+        narf_lib::context::might_fault();
         let off = self.offset(address, src.len())?;
         self.mem.lock()[off..off + src.len()].copy_from_slice(src);
         Ok(())

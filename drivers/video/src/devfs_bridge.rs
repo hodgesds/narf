@@ -1428,12 +1428,14 @@ pub mod v4l2_tests {
     }
     impl IoctlContext for Mock {
         fn read(&self, a: u64, b: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             let m = self.mem.lock();
             let a = a as usize;
             b.copy_from_slice(m.get(a..a + b.len()).ok_or(FsError::BadAddress)?);
             Ok(())
         }
         fn write(&self, a: u64, b: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             let mut m = self.mem.lock();
             let a = a as usize;
             m.get_mut(a..a + b.len())

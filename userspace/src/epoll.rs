@@ -1411,16 +1411,21 @@ impl EpollInstance {
     /// those that were not there, because another epoll is about to watch this
     /// one. The caller holds [`NESTING`].
     fn track(&self, files: &mut BTreeSet<usize>) {
-        let watched: Vec<Watch> = {
-            let g = self.inner.lock();
+        {
+            let _interest = self.inner.lock();
             if self.tracked.swap(true, Ordering::AcqRel) {
                 return;
             }
-            g.interest
-                .values()
-                .map(|item| self.watch_key(&item.registration))
-                .collect()
-        };
+        }
+        // What registers from here on enters itself, and is found entered.
+        let watched = narf_lib::sync::snapshot_pre_reserved(
+            || self.inner.lock(),
+            |g| g.interest.len(),
+            |g, watched: &mut Vec<Watch>| {
+                let items = g.interest.values();
+                watched.extend(items.map(|item| self.watch_key(&item.registration)));
+            },
+        );
         // From here on the set changes only with NESTING held.
         for (done, watch) in watched.into_iter().enumerate() {
             resched_after(done);
@@ -1438,16 +1443,17 @@ impl EpollInstance {
 
     /// The files this epoll watches; for one that is an epoll, a reference.
     fn watched_files(&self) -> Vec<(usize, Option<Weak<dyn FileOps>>)> {
-        self.inner
-            .lock()
-            .interest
-            .values()
-            .map(|item| {
-                let registration = &item.registration;
-                let nested = registration.nests.then(|| registration.file.clone());
-                (registration.file_key(), nested)
-            })
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.inner.lock(),
+            |g| g.interest.len(),
+            |g, files| {
+                files.extend(g.interest.values().map(|item| {
+                    let registration = &item.registration;
+                    let nested = registration.nests.then(|| registration.file.clone());
+                    (registration.file_key(), nested)
+                }));
+            },
+        )
     }
 
     /// Retire one exact registration. Pairing the active-state transition with
@@ -2337,13 +2343,14 @@ impl FileOps for EpollInstance {
     /// `ep_show_fdinfo`: one `tfd:` line per registered descriptor.
     fn show_fdinfo(&self, out: &mut alloc::string::String) {
         use core::fmt::Write as _;
-        let registrations: Vec<Arc<EpollRegistration>> = self
-            .inner
-            .lock()
-            .interest
-            .values()
-            .map(|item| Arc::clone(&item.registration))
-            .collect();
+        let registrations = narf_lib::sync::snapshot_pre_reserved(
+            || self.inner.lock(),
+            |g| g.interest.len(),
+            |g, registrations: &mut Vec<Arc<EpollRegistration>>| {
+                let items = g.interest.values();
+                registrations.extend(items.map(|item| Arc::clone(&item.registration)));
+            },
+        );
         for registration in registrations {
             let Some(file) = registration.file.upgrade() else {
                 continue;

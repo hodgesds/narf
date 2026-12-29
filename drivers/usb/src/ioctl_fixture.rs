@@ -54,6 +54,7 @@ impl FixtureCtx {
 
 impl narf_filesystem::IoctlContext for FixtureCtx {
     fn read(&self, a: u64, b: &mut [u8]) -> Result<(), narf_filesystem::FsError> {
+        narf_lib::context::might_fault();
         let m = self.mem.lock();
         let a = a as usize;
         b.copy_from_slice(
@@ -63,6 +64,7 @@ impl narf_filesystem::IoctlContext for FixtureCtx {
         Ok(())
     }
     fn write(&self, a: u64, b: &[u8]) -> Result<(), narf_filesystem::FsError> {
+        narf_lib::context::might_fault();
         let mut m = self.mem.lock();
         let a = a as usize;
         m.get_mut(a..a + b.len())

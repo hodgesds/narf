@@ -418,3 +418,69 @@ kernel_test_in!(
     "drivers/gpu/drm/fb_legacy",
     fb_damage_clips_blob_and_merge_follow_drm_damage_helper
 );
+
+/// `drm_mode_object_add` and `drm_property_create_blob`: a program may have
+/// as many framebuffers and blobs as there is memory for, and its close lets
+/// go of them all in steps.
+fn a_card_has_no_fixed_number_of_objects() -> TestResult {
+    const MANY: usize = 5000;
+    const OPEN: u64 = 0x7e57_f002;
+    let mut card = Card::new("narf-many", "many objects", (1, 0, 0));
+    // Never dereferenced or freed, as above.
+    let handle = card
+        .register_dumb_backing(0x8000_0000, 64 * 32 * 4, 1)
+        .unwrap();
+    let card = narf_lib::sync::IrqSafeSpinLock::new(card);
+    let mut last = 0;
+    for _ in 0..MANY {
+        let Ok(mut held) = super::objects::lock_with_room(&card, |card| &mut card.framebuffers)
+        else {
+            return TestResult::Fail("no room for a framebuffer");
+        };
+        let Ok(fb) = held.addfb2(64, 32, 0x3432_5258, 256, handle) else {
+            return TestResult::Fail("a framebuffer was refused");
+        };
+        held.set_fb_creator(fb, OPEN);
+        let Ok(blob) = held.create_property_blob(alloc::vec![1]) else {
+            return TestResult::Fail("a blob was refused");
+        };
+        held.set_blob_owner(blob, OPEN);
+        last = blob;
+    }
+    let mut card = card.lock();
+    let Ok(other) = card.addfb2(64, 32, 0x3432_5258, 256, handle) else {
+        return TestResult::Fail("another framebuffer was refused");
+    };
+    if card.dumb_backing(handle).map(|b| b.refcount) != Some(MANY as u32 + 2) {
+        return TestResult::Fail("not every framebuffer holds the buffer");
+    }
+    // The CRTC's mode keeps the last blob.
+    let timing = crate::drm::ioctl::DrmModeModeInfo::default();
+    card.set_committed_mode(1, Some((timing, Some(last))));
+    let (first, from) = card.release_some_framebuffers(OPEN, 0, 100);
+    let Some(from) = from.filter(|_| first == 100) else {
+        return TestResult::Fail("the close did not go in steps");
+    };
+    if card.release_some_framebuffers(OPEN, from, MANY) != (MANY - 100, None) {
+        return TestResult::Fail("the close left framebuffers");
+    }
+    if card.framebuffers.len() != 1 || card.framebuffer(other).is_err() {
+        return TestResult::Fail("the close took another program's framebuffer");
+    }
+    let mut from = Some(0);
+    while let Some(after) = from {
+        from = card.release_file_blobs(OPEN, after, 100);
+    }
+    if card.property_blobs.len() != 1 || card.property_blob(last).is_none() {
+        return TestResult::Fail("not just the blob in use was left");
+    }
+    card.set_committed_mode(1, None);
+    if !card.property_blobs.is_empty() {
+        return TestResult::Fail("a blob that nothing names was left");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/drm/fb_legacy",
+    a_card_has_no_fixed_number_of_objects
+);

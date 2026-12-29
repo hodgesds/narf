@@ -33,6 +33,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbDeque;
+use narf_lib::tcb_map::TcbChunks;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv6::{device_in, Key};
@@ -50,6 +51,7 @@ use crate::pkt_ipv6::{
     NEXT_HEADER_DESTINATION_OPTIONS, NEXT_HEADER_FRAGMENT, NEXT_HEADER_HBH, NEXT_HEADER_ICMPV6,
     NEXT_HEADER_ROUTING, NEXT_HEADER_TCP, NEXT_HEADER_UDP,
 };
+use crate::xfrm::input::{current_sas, SecPathSas};
 
 /// Result of walking the next-header chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,6 +127,8 @@ struct FragKey {
 struct FragBuf {
     /// The fragments, joined where they touch, by offset.
     runs: crate::ip_fragment::Runs,
+    /// The IPsec SAs that every fragment here came through.
+    sec_path: SecPathSas,
     /// The datagram's length as far as it is known (`q.len`).
     len: usize,
     /// Bytes queued (`q.meat`).
@@ -187,7 +191,7 @@ impl Frags6 {
         &mut self,
         net_ns_id: u64,
         due: impl Fn(&FragBuf) -> bool,
-        expired: &mut Vec<ExpiredReassembly>,
+        expired: &mut TcbChunks<ExpiredReassembly>,
     ) {
         while let Some(key) = self.by_age.values().next().copied() {
             if !self.queues.get(&key).is_some_and(&due) {
@@ -395,7 +399,7 @@ pub(crate) fn process_fragment_in(
         return (None, Vec::new());
     }
 
-    let mut expired = Vec::new();
+    let mut expired = TcbChunks::new();
     let mut started = None;
     let done = {
         let mut all = FRAGS.lock();
@@ -423,6 +427,7 @@ pub(crate) fn process_fragment_in(
                 frags.by_age.insert(age, key);
                 slot.insert(FragBuf {
                     runs: crate::ip_fragment::Runs::new(),
+                    sec_path: SecPathSas::default(),
                     len: 0,
                     meat: 0,
                     nh: 0,
@@ -443,7 +448,14 @@ pub(crate) fn process_fragment_in(
     if let Some(deadline_ns) = started {
         crate::ipv6::timer::arm_at(deadline_ns);
     }
-    (done, expired)
+    let done = done.and_then(|buf| {
+        let whole = crate::ip_fragment::assemble(&[], &buf.runs, buf.len);
+        if whole.is_none() {
+            mib::of(net_ns_id, fragment.iface).ip(Ip6::ReasmFails, 1);
+        }
+        Some((buf.nh, whole?, !buf.csum_none))
+    });
+    (done, expired.into_iter().collect())
 }
 
 /// `ip6_frag_queue`: enter `fragment`, the bytes `offset..end` of the
@@ -456,7 +468,7 @@ fn queue_fragment(
     offset: usize,
     end: usize,
     more: bool,
-) -> Option<ReassembledCsum> {
+) -> Option<FragBuf> {
     let buf = frags.queues.get_mut(key)?;
     // A last fragment that disagrees with an earlier one about where the
     // datagram ends or ends before data already here, a piece reaching past
@@ -470,12 +482,21 @@ fn queue_fragment(
         frags.remove(key);
         return None;
     }
-    match crate::ip_fragment::queue_insert(&mut buf.runs, offset, end, fragment.payload) {
+    let inserted = crate::ip_fragment::queue_insert(
+        &mut buf.runs,
+        &mut buf.sec_path,
+        current_sas(),
+        offset,
+        end,
+        fragment.payload,
+    );
+    match inserted {
         crate::ip_fragment::Insert::Ok => {}
-        crate::ip_fragment::Insert::Dup => return None,
+        crate::ip_fragment::Insert::Dup | crate::ip_fragment::Insert::NoMemory => return None,
         // RFC 5722 / RFC 8200 §4.5: overlapping fragments abandon the whole
-        // reassembly.
-        crate::ip_fragment::Insert::Overlap => {
+        // reassembly, and so do those of one datagram that came through
+        // different SAs.
+        crate::ip_fragment::Insert::Overlap | crate::ip_fragment::Insert::MixedSecPath => {
             frags.remove(key);
             return None;
         }
@@ -503,18 +524,13 @@ fn queue_fragment(
     if !(buf.first_in && buf.last_in && buf.meat == buf.len) {
         return None;
     }
-    let buf = frags.remove(key)?;
-    let mut assembled = Vec::with_capacity(buf.len);
-    for run in buf.runs.values() {
-        assembled.extend_from_slice(run);
-    }
-    Some((buf.nh, assembled, !buf.csum_none))
+    frags.remove(key)
 }
 
 /// `ip6_frag_expire`: abandon every reassembly that has not completed within
 /// 60 seconds and tell its sender. Returns when the next one is due.
 pub(crate) fn expire_reassemblies(now_ns: u64) -> Option<u64> {
-    let mut expired = Vec::new();
+    let mut expired = TcbChunks::new();
     let next = {
         let mut all = FRAGS.lock();
         for (net_ns_id, frags) in all.iter_mut() {
@@ -525,28 +541,26 @@ pub(crate) fn expire_reassemblies(now_ns: u64) -> Option<u64> {
             .map(|oldest| oldest.deadline_ns)
             .min()
     };
-    send_reassembly_timeouts(&expired);
+    expired.iter().for_each(send_reassembly_timeout);
     next
 }
 
-/// #1727(c): Time Exceeded code 1 for each reassembly that timed out (Linux
+/// #1727(c): Time Exceeded code 1 for a reassembly that timed out (Linux
 /// `ip6_expire_frag_queue`), in the namespace and by the interface its
-/// fragments came from. Each goes through `send_icmp6_error_in` (§2.4(e)/(f)
-/// apply). Failures drop silently — the fragments are already gone.
+/// fragments came from. It goes through `send_icmp6_error_in` (§2.4(e)/(f)
+/// apply). A failure drops silently: the fragments are already gone.
 #[inline(never)]
-fn send_reassembly_timeouts(expired: &[ExpiredReassembly]) {
-    for e in expired {
-        let counters = mib::of(e.net_ns_id, &e.iface);
-        counters.ip(Ip6::ReasmTimeout, 1);
-        counters.ip(Ip6::ReasmFails, 1);
-        let _ = send_icmp6_error_in(
-            e.net_ns_id,
-            &e.iface,
-            e.dst,
-            Icmp6ErrorKind::TimeExceeded(1),
-            &e.invoking,
-        );
-    }
+fn send_reassembly_timeout(e: &ExpiredReassembly) {
+    let counters = mib::of(e.net_ns_id, &e.iface);
+    counters.ip(Ip6::ReasmTimeout, 1);
+    counters.ip(Ip6::ReasmFails, 1);
+    let _ = send_icmp6_error_in(
+        e.net_ns_id,
+        &e.iface,
+        e.dst,
+        Icmp6ErrorKind::TimeExceeded(1),
+        &e.invoking,
+    );
 }
 
 /// `fqdir_exit`: a dead namespace's reassemblies are freed without an error.
@@ -2748,7 +2762,7 @@ fn rx_frame_l2_at_csum(
                 csum_unnecessary,
             },
         );
-        send_reassembly_timeouts(&expired);
+        expired.iter().for_each(send_reassembly_timeout);
         counters.ip(Ip6::ReasmReqds, 1);
         let (next_nh, body, reasm_csum_unnecessary) = match assembled {
             Some(t) => {

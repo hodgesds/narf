@@ -34,11 +34,11 @@
 //! another (`crate::group_exec`).
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::cell::Cell;
 use core::task::Waker;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 /// A signal ended the wait for a lock, which is not held.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +51,7 @@ struct State {
     shared: usize,
     /// So many wait to hold it alone. No other sharer gets in before them.
     wanted: usize,
-    waiters: Vec<(u64, Waker)>,
+    waiters: TcbChunks<(u64, Waker)>,
 }
 
 impl State {
@@ -77,7 +77,7 @@ impl Default for SleepLock {
             alone: false,
             shared: 0,
             wanted: 0,
-            waiters: Vec::new(),
+            waiters: TcbChunks::new(),
         }))
     }
 }
@@ -141,7 +141,7 @@ impl SleepLock {
 }
 
 /// They look again, and wait on if somebody else was faster.
-fn wake(waiters: Vec<(u64, Waker)>) {
+fn wake(waiters: TcbChunks<(u64, Waker)>) {
     for (_, waker) in waiters {
         waker.wake();
     }

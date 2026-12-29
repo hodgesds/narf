@@ -10,12 +10,13 @@ use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::sync::{Arc, Weak};
 use core::ops::Range;
 use core::sync::atomic::{AtomicU32, Ordering};
-use core::task::{Poll, Waker};
+use core::task::Poll;
 
 use narf_block::knobs::DeviceLimits;
 use narf_block::registry::BlockDeviceSync;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
+use narf_lib::waker_list::WakerList;
 
 /// What a program has to know of a block device to do direct I/O on it, in
 /// bytes.
@@ -50,15 +51,13 @@ pub fn limits_of(rdev: u64) -> Option<BlockLimits> {
     Some(BlockLimits::of(&*entry.dev))
 }
 
-struct Writing {
-    /// The blocks being written; no two overlap.
-    ranges: TcbVec<Range<u64>>,
-    waiters: TcbVec<Waker>,
-}
-
 /// Which blocks of a device are being written, for whoever writes parts of
 /// blocks past the page cache.
-pub struct BlockClaims(IrqSafeSpinLock<Writing>);
+pub struct BlockClaims {
+    /// The blocks being written; no two overlap.
+    ranges: IrqSafeSpinLock<TcbChunks<Range<u64>>>,
+    waiters: WakerList,
+}
 
 impl core::fmt::Debug for BlockClaims {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -74,10 +73,10 @@ impl Default for BlockClaims {
 
 impl BlockClaims {
     pub const fn new() -> Self {
-        Self(IrqSafeSpinLock::new(Writing {
-            ranges: TcbVec::new(),
-            waiters: TcbVec::new(),
-        }))
+        Self {
+            ranges: IrqSafeSpinLock::new(TcbChunks::new()),
+            waiters: WakerList::new(),
+        }
     }
 
     /// Have `blocks` to oneself for a write, as its folio lock gives a block
@@ -86,19 +85,25 @@ impl BlockClaims {
     /// The holder must not claim blocks of the same device again.
     pub async fn claim(&self, blocks: Range<u64>) -> Claimed<'_> {
         core::future::poll_fn(|cx| {
-            let mut writing = self.0.lock();
-            let taken = writing
-                .ranges
-                .iter()
-                .any(|range| range.start < blocks.end && blocks.start < range.end);
-            if !taken {
-                writing.ranges.push(blocks.clone());
+            let take = || {
+                let mut ranges = self.ranges.lock();
+                let taken = ranges
+                    .iter()
+                    .any(|range| range.start < blocks.end && blocks.start < range.end);
+                if !taken {
+                    ranges.push(blocks.clone());
+                }
+                !taken
+            };
+            if take() {
                 return Poll::Ready(());
             }
-            if !writing.waiters.iter().any(|w| w.will_wake(cx.waker())) {
-                writing.waiters.push(cx.waker().clone());
+            self.waiters.add(cx.waker());
+            if take() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
             }
-            Poll::Pending
         })
         .await;
         Claimed {
@@ -117,16 +122,13 @@ pub struct Claimed<'a> {
 
 impl Drop for Claimed<'_> {
     fn drop(&mut self) {
-        let waiters = {
-            let mut writing = self.claims.0.lock();
-            if let Some(at) = writing.ranges.iter().position(|r| *r == self.blocks) {
-                writing.ranges.swap_remove(at);
+        {
+            let mut ranges = self.claims.ranges.lock();
+            if let Some(at) = ranges.iter().position(|r| *r == self.blocks) {
+                ranges.swap_remove(at);
             }
-            core::mem::take(&mut writing.waiters)
-        };
-        for waiter in waiters {
-            waiter.wake();
         }
+        self.claims.waiters.wake_all();
     }
 }
 
@@ -193,7 +195,7 @@ mod tests {
     use super::*;
     use core::future::Future;
     use core::pin::pin;
-    use core::task::Context;
+    use core::task::{Context, Waker};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     /// Writes that meet in a block take turns; others do not wait.
@@ -217,7 +219,7 @@ mod tests {
         if second.as_mut().poll(&mut cx).is_pending() {
             return TestResult::Fail("a block was not given back");
         }
-        let left = claims.0.lock().ranges.len();
+        let left = claims.ranges.lock().len();
         if left != 0 {
             return TestResult::Fail("a claim outlived its guard");
         }

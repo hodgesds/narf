@@ -78,7 +78,7 @@
 //! when the context is dropped (socket close) or a direction is rekeyed.
 
 use super::*;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, Ordering};
@@ -244,8 +244,9 @@ struct TxState {
     queue: Option<TxQueue>,
     /// Plaintext of the open (`MSG_MORE`) record.
     open: Zeroizing<Vec<u8>>,
-    /// Sealed bytes TCP has not taken.
-    pending: VecDeque<u8>,
+    /// Sealed records TCP has not taken, and how much of the first it has.
+    pending: TcbQueue<Vec<u8>>,
+    pending_sent: usize,
     /// `tx_max_payload_len`.
     max_payload: usize,
 }
@@ -258,7 +259,7 @@ struct RxState {
     /// The `RxStop::Decrypt` failure was counted when its asynchronous
     /// request completed (`tls_decrypt_done`).
     decrypt_counted: bool,
-    list: VecDeque<RxRec>,
+    list: TcbQueue<RxRec>,
     /// What `list` holds of kernel memory ([`RxRec::charge`]).
     held: usize,
     stop: RxStop,
@@ -319,7 +320,8 @@ impl Ktls {
                 cipher: None,
                 queue: None,
                 open: Zeroizing::new(Vec::new()),
-                pending: VecDeque::new(),
+                pending: TcbQueue::new(),
+                pending_sent: 0,
                 max_payload: k::TLS_MAX_PAYLOAD_SIZE,
             }),
             rx: IrqSafeSpinLock::new(RxState {
@@ -327,7 +329,7 @@ impl Ktls {
                 raw: Vec::new(),
                 dev_seq: 0,
                 decrypt_counted: false,
-                list: VecDeque::new(),
+                list: TcbQueue::new(),
                 held: 0,
                 stop: RxStop::More,
                 eof: false,
@@ -638,9 +640,19 @@ impl SocketFile {
         } else {
             (Stat::RxRekeyOk, Stat::RxRekeyError)
         };
+        // The ciphertext of a few records, for as long as the socket lives: under
+        // the lock there may be no memory for so much in one piece.
+        let mut raw = Vec::new();
+        if !tx_dir && raw.try_reserve_exact(RAW_CAP).is_err() {
+            return Err(SockError::NoMemory);
+        }
         // Lock order: tx before rx.
         let mut tx = ctx.tx.lock();
         let mut rx = ctx.rx.lock();
+        if rx.raw.capacity() < raw.capacity() {
+            raw.append(&mut rx.raw);
+            core::mem::swap(&mut rx.raw, &mut raw);
+        }
         let (this, alt) = if tx_dir {
             (
                 tx.cipher.as_ref().map(|c| c.id()),
@@ -678,9 +690,7 @@ impl SocketFile {
             // records first (`tls_sw_release_resources_tx` of the old one).
             if let Some(mut q) = tx.queue.take() {
                 if let Ok(recs) = q.wait() {
-                    for r in recs {
-                        tx.pending.extend(r);
-                    }
+                    tx.pending.extend(recs);
                 }
             }
             tx.cipher = Some(cipher);
@@ -865,20 +875,22 @@ impl SocketFile {
         if let Some(q) = tx.queue.as_mut() {
             match q.ready() {
                 Ok(recs) => {
-                    for r in recs {
-                        tx.pending.extend(r);
-                    }
+                    tx.pending.extend(recs);
                 }
                 Err(e) => return Err(err(e.into())),
             }
         }
-        while !tx.pending.is_empty() {
-            let (head, _) = tx.pending.as_slices();
-            match self.do_send(head, MSG_NOSIGNAL, None) {
+        while let Some(record) = tx.pending.front() {
+            let rest = record.get(tx.pending_sent..).unwrap_or(&[]);
+            if rest.is_empty() {
+                // An asynchronous record is queued with its bytes later.
+                tx.pending.pop_front();
+                tx.pending_sent = 0;
+                continue;
+            }
+            match self.do_send(rest, MSG_NOSIGNAL, None) {
                 Ok(0) | Err(SockError::WouldBlock) => return Ok(false),
-                Ok(n) => {
-                    tx.pending.drain(..n);
-                }
+                Ok(n) => tx.pending_sent += n,
                 Err(e) => return Err(e),
             }
         }
@@ -919,7 +931,7 @@ impl SocketFile {
         tx.open.clear();
         match sealed {
             Ok((wire, false)) => {
-                tx.pending.extend(wire);
+                tx.pending.push_back(wire);
                 let _ = self.ktls_flush_locked(tx);
                 // `tls_encrypt_done` → `tls_err_abort`.
                 if let Some(e) = tx.queue.as_ref().map(|q| q.error()).filter(|&e| e != 0) {
@@ -1021,9 +1033,14 @@ impl SocketFile {
         if rx.eof || rx.transport.is_some() {
             return;
         }
-        let mut tmp = Zeroizing::new(alloc::vec![0u8; 0]);
+        const PIECE: usize = 16 * 1024;
+        let mut tmp = Zeroizing::new(Vec::new());
+        if tmp.try_reserve_exact(PIECE).is_err() {
+            // The data stays in TCP, and the socket readable.
+            return;
+        }
         while rx.raw.len() < RAW_CAP {
-            tmp.resize(RAW_CAP - rx.raw.len(), 0);
+            tmp.resize(PIECE.min(RAW_CAP - rx.raw.len()), 0);
             match self.do_recv(&mut tmp, 0) {
                 Ok((0, _)) => {
                     rx.eof = true;
@@ -1793,9 +1810,7 @@ impl SocketFile {
                 let mut tx = ctx.tx.lock();
                 if let Some(q) = tx.queue.as_mut() {
                     if let Ok(recs) = q.wait() {
-                        for r in recs {
-                            tx.pending.extend(r);
-                        }
+                        tx.pending.extend(recs);
                     }
                 }
             }

@@ -13,9 +13,11 @@ struct RestartWait {
 }
 impl IoctlContext for RestartWait {
     fn read(&self, address: u64, data: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.cpu.read(address, data)
     }
     fn write(&self, address: u64, data: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.cpu.write(address, data)
     }
     fn read_u64_acquire(&self, address: u64) -> Result<u64, FsError> {

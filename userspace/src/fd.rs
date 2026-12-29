@@ -2826,7 +2826,11 @@ pub fn ops_held_by_other_task(
     for shard in TABLES.iter() {
         // Clone the shard's table Arcs out from under its lock, so the
         // per-table locks below are never taken while a shard lock is held.
-        let tables: Vec<Arc<TableBinding>> = shard.tables.lock().values().cloned().collect();
+        let tables = narf_lib::sync::snapshot_pre_reserved(
+            || shard.tables.lock(),
+            |tables| tables.len(),
+            |tables, out: &mut Vec<Arc<TableBinding>>| out.extend(tables.values().cloned()),
+        );
         for table in tables {
             if let Some(own) = own.as_ref() {
                 if Arc::ptr_eq(&table.table, &own.table) {

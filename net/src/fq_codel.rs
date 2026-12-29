@@ -26,8 +26,8 @@
 //! selector/mask) is not implemented and is refused by the `tc`
 //! surface rather than accepted and ignored.
 
-use alloc::vec::Vec;
-use narf_lib::tcb_arena::{TcbDeque, TcbVec};
+use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 use narf_net_aqm::{Action, BufferbloatPolicy, CodelParams, CodelState, HeadSample, Policy};
 
@@ -135,7 +135,7 @@ enum List {
 
 #[derive(Debug)]
 struct Flow<T> {
-    queue: TcbDeque<Queued<T>>,
+    queue: TcbQueue<Queued<T>>,
     backlog: u32,
     deficit: i32,
     codel: CodelState,
@@ -145,7 +145,7 @@ struct Flow<T> {
 impl<T> Default for Flow<T> {
     fn default() -> Self {
         Self {
-            queue: TcbDeque::new(),
+            queue: TcbQueue::new(),
             backlog: 0,
             deficit: 0,
             codel: CodelState::default(),
@@ -168,8 +168,8 @@ struct Current {
 pub struct FqCodelQueue<T> {
     params: FqCodelParams,
     flows: TcbVec<Flow<T>>,
-    new_flows: TcbDeque<usize>,
-    old_flows: TcbDeque<usize>,
+    new_flows: TcbQueue<usize>,
+    old_flows: TcbQueue<usize>,
     current: Option<Current>,
     qlen: u32,
     backlog: u32,
@@ -181,7 +181,7 @@ pub struct FqCodelQueue<T> {
 /// the one just queued, as in Linux), for the caller to free/count.
 #[derive(Debug)]
 pub struct Enqueued<T> {
-    pub dropped: Vec<T>,
+    pub dropped: TcbChunks<T>,
 }
 
 /// What a dequeue did: the packet to transmit (ECN-marked in place
@@ -190,7 +190,7 @@ pub struct Enqueued<T> {
 #[derive(Debug)]
 pub struct Dequeued<T> {
     pub pkt: Option<T>,
-    pub dropped: Vec<T>,
+    pub dropped: TcbChunks<T>,
 }
 
 impl<T> FqCodelQueue<T> {
@@ -200,8 +200,8 @@ impl<T> FqCodelQueue<T> {
         Self {
             params,
             flows,
-            new_flows: TcbDeque::new(),
-            old_flows: TcbDeque::new(),
+            new_flows: TcbQueue::new(),
+            old_flows: TcbQueue::new(),
             current: None,
             qlen: 0,
             backlog: 0,
@@ -271,7 +271,7 @@ impl<T> FqCodelQueue<T> {
         self.qlen += 1;
         self.backlog = self.backlog.saturating_add(len);
 
-        let mut dropped = Vec::new();
+        let mut dropped = TcbChunks::new();
         let memory_limited = self.backlog > self.params.memory_limit;
         while (self.qlen > self.params.limit || self.backlog > self.params.memory_limit)
             && (dropped.len() as u32) < self.params.drop_batch.max(1)
@@ -310,7 +310,7 @@ impl<T> FqCodelQueue<T> {
     /// (`INET_ECN_set_ce`); failure drops it, as Linux does.
     pub fn dequeue(&mut self, now_ms: u64, mark: &mut dyn FnMut(&mut T) -> bool) -> Dequeued<T> {
         let policy = Policy::FqCodel(self.params.codel());
-        let mut dropped = Vec::new();
+        let mut dropped = TcbChunks::new();
         loop {
             let Some(cur) = self.pick_flow() else {
                 return Dequeued { pkt: None, dropped };
@@ -382,8 +382,8 @@ impl<T> FqCodelQueue<T> {
     }
 
     /// `qdisc_reset`: every queued packet, for the caller to drop.
-    pub fn take_all(&mut self) -> Vec<T> {
-        let mut out = Vec::with_capacity(self.qlen as usize);
+    pub fn take_all(&mut self) -> TcbChunks<T> {
+        let mut out = TcbChunks::new();
         for flow in &mut self.flows {
             while let Some(q) = flow.queue.pop_front() {
                 out.push(q.pkt);
@@ -548,7 +548,7 @@ pub fn ecn_mark_ce(frame: &mut [u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
+    use alloc::{vec, vec::Vec};
 
     fn params() -> FqCodelParams {
         FqCodelParams {
@@ -646,7 +646,7 @@ mod tests {
         // At t=200 the queue has stood above target for the whole
         // interval: CoDel drops the head, then sends the next.
         let d = q.dequeue(200, &mut |_| false);
-        assert_eq!(d.dropped, vec![1]);
+        assert!(d.dropped.into_iter().eq([1]));
         assert_eq!(d.pkt, Some(2));
         assert_eq!(q.stats().drops, 1);
     }
@@ -687,7 +687,7 @@ mod tests {
         // The 5th packet (a new sparse flow) pushes qlen over the
         // limit: the bulk flow's head is shed, not the newcomer.
         let e = q.enqueue(2, 60, 0, ("sparse", 0));
-        assert_eq!(e.dropped, vec![("bulk", 0)]);
+        assert!(e.dropped.into_iter().eq([("bulk", 0)]));
         assert_eq!(q.stats().drop_overlimit, 1);
         assert_eq!(q.qlen(), 4);
         // Memory limit likewise.
@@ -697,7 +697,7 @@ mod tests {
         });
         q.enqueue(1, 1_000, 0, "a");
         let e = q.enqueue(1, 1_000, 0, "b");
-        assert_eq!(e.dropped, vec!["a"]);
+        assert!(e.dropped.into_iter().eq(["a"]));
         assert_eq!(q.stats().drop_overmemory, 1);
     }
 
@@ -706,7 +706,7 @@ mod tests {
         let mut q = FqCodelQueue::new(params());
         q.enqueue(1, 60, 0, "a");
         q.enqueue(2, 60, 0, "b");
-        let mut all = q.take_all();
+        let mut all: Vec<_> = q.take_all().into_iter().collect();
         all.sort();
         assert_eq!(all, vec!["a", "b"]);
         assert_eq!(q.qlen(), 0);

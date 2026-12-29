@@ -331,10 +331,8 @@ pub fn on_dns_in(
         return;
     }
     let id = u16::from_be_bytes([payload[0], payload[1]]);
-    *DNS_REPLY.lock() = Some(DnsReplySlot {
-        id,
-        data: payload.to_vec(),
-    });
+    let data = payload.to_vec();
+    *DNS_REPLY.lock() = Some(DnsReplySlot { id, data });
 }
 
 fn take_dns_reply(want_id: u16) -> Option<alloc::vec::Vec<u8>> {

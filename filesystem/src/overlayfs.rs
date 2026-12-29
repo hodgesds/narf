@@ -3675,6 +3675,10 @@ impl FileOps for OverlayFile {
         self.active().supports_mmap_fault()
     }
 
+    fn mmap_fault_policy(&self) -> crate::MmapFaultPolicy {
+        self.active().mmap_fault_policy()
+    }
+
     fn mmap_fault_async<'a>(&'a self, offset: u64) -> FsFuture<'a, u64> {
         Box::pin(async move { self.active().mmap_fault_async(offset).await })
     }
@@ -3755,6 +3759,9 @@ impl FileOps for OverlayFile {
 
     fn mmap_backing(&self, offset: u64, len: usize) -> Result<crate::MmapBacking, FsError> {
         self.active().mmap_backing(offset, len)
+    }
+    fn mmap_object(&self, offset: u64, len: usize) -> Option<Result<crate::MmapObject, FsError>> {
+        self.active().mmap_object(offset, len)
     }
     fn mmap_shared_backing(
         &self,

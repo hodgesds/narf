@@ -4007,7 +4007,8 @@ async fn subscribe_event(
     } else {
         None
     };
-    let mut g = dev.lock();
+    // A program decides how many files listen.
+    let mut g = narf_lib::sync::lock_with_spare_in(|| dev.lock(), |g| &mut g.listeners, 1);
     let mut file = events.lock();
     file.subs.push(Subscription {
         id,

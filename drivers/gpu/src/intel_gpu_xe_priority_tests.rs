@@ -218,6 +218,7 @@ fn smoke_xe_priority_publication_rechecks_and_failed_copyout_consume_no_queue() 
     struct Revoke<'a>(&'a Cpu);
     impl IoctlContext for Revoke<'_> {
         fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             self.0.read(address, bytes)?;
             if address == 8240 {
                 NICE.store(false, Ordering::Release);
@@ -225,6 +226,7 @@ fn smoke_xe_priority_publication_rechecks_and_failed_copyout_consume_no_queue() 
             Ok(())
         }
         fn write(&self, address: u64, bytes: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             self.0.write(address, bytes)
         }
         fn nonblocking(&self) -> bool {

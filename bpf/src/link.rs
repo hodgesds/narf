@@ -57,7 +57,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_capabilities::{Cap, Grant};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_net::bypass::classifier::ClassifyError;
 use narf_net::iface::DevUid;
 use narf_tracing::dispatch::{ProbeHandlerInstall, RegisterError};
@@ -190,7 +190,7 @@ static OWNERS: IrqSafeSpinLock<Vec<(ClaimKey, Owner, bool, u32)>> =
 /// attaches so `BPF_PROG_QUERY` can name it. `false` if it is already claimed —
 /// including by an entry whose detach is still in flight.
 fn claim(target: &ClaimKey, owner: Owner, prog_id: u32) -> bool {
-    let mut g = OWNERS.lock();
+    let mut g = lock_with_spare(|| OWNERS.lock(), 1);
     if g.iter().any(|(t, _, _, _)| t == target) {
         return false;
     }

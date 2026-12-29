@@ -152,10 +152,7 @@ fn map_page(space: u64, ops: &Arc<dyn FileOps>, offset: u64) -> Option<PhysAddr>
         offset,
         Arc::clone(ops),
         None,
-        Some(FileWriteback {
-            offset,
-            phys: alloc::vec![phys],
-        }),
+        true,
     );
     Some(phys)
 }
