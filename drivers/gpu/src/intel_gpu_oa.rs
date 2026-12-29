@@ -2441,7 +2441,7 @@ impl File {
     }
     async fn ioctl(&self, cmd: u32, arg: u64, user: &dyn IoctlContext) -> Result<u64, Error> {
         let _stream_lock = self.session.lock.lock().await;
-        let session = &self.session;
+        let session: &Arc<Session> = &self.session;
         if let Some(error) = session.stream.lock().terminal {
             return Err(error.into());
         }

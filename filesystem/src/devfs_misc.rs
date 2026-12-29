@@ -306,6 +306,10 @@ impl core::fmt::Debug for TunIffCaller<'_> {
 pub type TunSetIffFn =
     fn(&str, u16, &TunIffCaller<'_>) -> Result<(u64, alloc::string::String), i32>;
 
+/// `TUNATTACHFILTER`: the file's id, the `struct sock_fprog` and the
+/// instructions that it names.
+pub type TunAttachFilterFn = fn(u64, [u8; 16], &[u8]) -> Result<(), i32>;
+
 /// A packet for its reader: `zeros` bytes of nothing, the end of a long virtio
 /// header, stand after the first `at` of `bytes`.
 #[derive(Debug, Default)]
@@ -338,7 +342,7 @@ pub struct TunHooks {
     pub set_tx_filter: fn(u64, u16, &[u8]) -> Result<u64, i32>,
     /// `TUNATTACHFILTER` with the `struct sock_fprog` and the instructions
     /// that it names.
-    pub attach_filter: fn(u64, [u8; 16], &[u8]) -> Result<(), i32>,
+    pub attach_filter: TunAttachFilterFn,
     /// `TUNDETACHFILTER`.
     pub detach_filter: fn(u64) -> Result<(), i32>,
     /// `TUNGETFILTER`.
