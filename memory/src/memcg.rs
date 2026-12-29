@@ -304,17 +304,25 @@ pub fn register_slab_reclaimer(reclaimer: SlabReclaimer) {
     SLAB_RECLAIMER.store(reclaimer as usize, Ordering::Release);
 }
 
-/// `shrink_slab_memcg`.
-fn reclaim_slab(id: u32, pages: usize) -> usize {
+/// `shrink_slab` for a cgroup: put the pressure of a pass at `priority` for cgroup `id` on the
+/// objects that are charged to it or to one below it. The caches do not know on which node
+/// they are, so a pass over `node` counts those of all. Returns the pages that went.
+#[inline(never)]
+pub(crate) fn shrink_slab(id: u32, node: usize, priority: u32) -> u64 {
     let reclaimer = SLAB_RECLAIMER.load(Ordering::Acquire);
-    let usage = ops().and_then(|ops| (ops.usage)(id));
-    if reclaimer == 0 || pages == 0 || usage.is_none_or(|usage| usage.slab == 0) {
+    let Some(usage) = ops().and_then(|ops| (ops.usage)(id)) else {
+        return 0;
+    };
+    if reclaimer == 0 {
         return 0;
     }
     // SAFETY: stored only by `register_slab_reclaimer`, from a `SlabReclaimer`; the round
     // trip through `usize` keeps the pointer.
     let reclaimer: SlabReclaimer = unsafe { core::mem::transmute(reclaimer) };
-    reclaimer(id, pages)
+    let deferred = &crate::lru::lruvec(id, node).deferred;
+    crate::reclaim::shrink_objects(usage.slab / crate::PAGE_SIZE, deferred, priority, |pages| {
+        reclaimer(id, pages)
+    })
 }
 
 /// `event` happened to `pages` pages of cgroup `id` on `node`.
@@ -395,10 +403,7 @@ fn reclaim(id: u32, pages: usize, swappiness: Option<u64>, flags: ReclaimFlags) 
         flags,
         ..ReclaimCtx::for_memcg(id, pages)
     };
-    let Reclaimed { mut freed, dirty } = crate::vmscan::shrink(&ctx, swappiness);
-    if swappiness != crate::reclaim::SWAPPINESS_ANON_ONLY {
-        freed += reclaim_slab(id, pages.saturating_sub(freed));
-    }
+    let Reclaimed { freed, dirty } = crate::vmscan::shrink(&ctx, swappiness);
     let dirty = freed < pages && dirty;
     if dirty {
         crate::reclaim::wake_flushers();

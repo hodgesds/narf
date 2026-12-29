@@ -1480,7 +1480,7 @@ fn smoke_cgroup_memory_protection_is_shared_by_siblings() -> TestResult {
         }
         let flags = root_flags::__set_flags_for_test(0);
         let mut ids = [0; 2];
-        let mut groups = Vec::new();
+        let mut groups = alloc::vec::Vec::new();
         let outcome = (|| {
             for (at, name) in NAMES.iter().enumerate() {
                 let Some(Ok(group)) = poll_once(above.mkdir(name)) else {
@@ -1491,7 +1491,7 @@ fn smoke_cgroup_memory_protection_is_shared_by_siblings() -> TestResult {
                 ids[at] = memory::charge_page_for_test(PIDS[at], PAGES[at] * PAGE)
                     .map_err(|_| "a charge without a limit was refused")?;
             }
-            let mut chain = Vec::new();
+            let mut chain = alloc::vec::Vec::new();
             with_chain_states(PIDS[0], "memory", |state| chain.push(state.clone()));
             let top = chain
                 .get(1)

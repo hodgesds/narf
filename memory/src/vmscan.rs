@@ -1052,7 +1052,7 @@ impl<'a> Pass<'a> {
         lru::count_state(id, node, rotate_kind, rotated);
     }
 
-    /// `shrink_node_memcgs`, without the caches of objects.
+    /// `shrink_node_memcgs`, but for the caches of objects ([`Self::shrink_slab`]).
     fn shrink_memcgs(&mut self, node: usize) {
         let cursor = &lru::lruvec(self.memcg, node).cursor;
         let partial = !(self.kswapd || self.full_walk);
@@ -1116,8 +1116,19 @@ impl<'a> Pass<'a> {
         let before = self.freed;
         self.prepare(node);
         self.shrink_memcgs(node);
+        self.freed += self.shrink_slab(node);
         if self.freed == before && self.cache_trim {
             self.cache_trim_failed = true;
+        }
+    }
+
+    /// `shrink_slab`: the objects feel the pressure of the pass as the lists do. Those of the
+    /// cgroup that it is for and of all below it are asked for together.
+    fn shrink_slab(&self, node: usize) -> u64 {
+        if self.memcg == 0 {
+            crate::reclaim::shrink_slab(self.ctx, node, self.priority)
+        } else {
+            crate::memcg::shrink_slab(self.memcg, node, self.priority)
         }
     }
 
@@ -1162,9 +1173,10 @@ const fn isolated(file: bool) -> NodeItem {
     }
 }
 
-/// Free up to about the target of `ctx` of the pages on the lists that it covers, by
-/// `swappiness`: `do_try_to_free_pages`, or `balance_pgdat` for a pass of kswapd. It can be a
-/// few more, since pages go in clusters.
+/// Free up to about the target of `ctx` of what it covers, by `swappiness`: pages on the lists,
+/// and objects in the caches of the kernel. This is `do_try_to_free_pages`, or `balance_pgdat`
+/// for a pass of kswapd. It can be some more, since pages go in clusters, and each cache gives
+/// what the pass asks of it.
 ///
 /// With [`ReclaimFlags::NO_UNMAP`] only pages go that nobody has mapped, and the pass neither
 /// allocates, waits nor writes, so the caller may hold locks that sleep. Without it the caller

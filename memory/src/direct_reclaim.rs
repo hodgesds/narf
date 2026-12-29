@@ -301,13 +301,9 @@ mod tests {
         kernel_thread: false,
     };
 
-    /// What a task gets at least: the caches of the kernel have a share in each pass,
-    /// whether they give it or not.
-    const ENOUGH: usize = BATCH - 2;
-
-    /// More than all other caches have.
+    /// The first pass asks for [`BATCH`] pages of that.
     fn count(_ctx: &ReclaimCtx) -> usize {
-        1 << 40
+        BATCH << 11
     }
 
     fn scan(ctx: &ReclaimCtx, pages: usize) -> usize {
@@ -368,7 +364,7 @@ mod tests {
             let before = [VmEvent::AllocstallMovable, VmEvent::SlabsScanned].map(events);
             let freed = with_reserve(false, || direct_reclaim(ticket(Constraint::None), USER));
             let after = [VmEvent::AllocstallMovable, VmEvent::SlabsScanned].map(events);
-            if !(ENOUGH..=BATCH).contains(&freed) {
+            if freed != BATCH {
                 return Err("a task did not get its pages back itself");
             }
             if after[0] != before[0] + 1 || after[1] <= before[1] {
@@ -428,7 +424,7 @@ mod tests {
             if events(VmEvent::AllocstallMovable) != stalls {
                 return Err("reclaim that did not happen is counted");
             }
-            if with_reserve(false, try_it) < ENOUGH {
+            if with_reserve(false, try_it) != BATCH {
                 return Err("a task does not reclaim once it may");
             }
             Ok(())
@@ -544,7 +540,7 @@ mod tests {
             if by_task != 0 || events(VmEvent::PgscanDirectThrottle) != throttled + 1 {
                 return Err("a task went on although the reserve is all but gone");
             }
-            if by_kernel < ENOUGH {
+            if by_kernel != BATCH {
                 return Err("a thread of the kernel was held up");
             }
             Ok(())

@@ -1240,9 +1240,8 @@ mod allocation_failure_tests {
     static NEVER: TestBackend = TestBackend(0);
     static SECOND: TestBackend = TestBackend(2);
 
-    /// More than all other caches have.
     fn count(_ctx: &ReclaimCtx) -> usize {
-        1 << 40
+        1 << 16
     }
 
     /// kswapd, which a failure wakes, is not meant.

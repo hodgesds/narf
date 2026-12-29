@@ -806,8 +806,11 @@ pub fn vmstat::events(event: VmEvent) -> u64;
 pub struct vmstat::ReclaimTally { .. }
 pub fn register_shrinker(shrinker: Shrinker);
 /// The per-shrinker scan token guards `scan` only, never `count`
-/// or another shrinker's scan; a busy shrinker is excluded from
-/// the proportional shares by peeking the token. Those that hold pages of files run for
+/// or another shrinker's scan; a busy shrinker is left out, and what a pass would
+/// have asked it for is deferred. A pass asks each for twice the part of its pages that it
+/// looks at of a list, in batches of 8 pages; what is less waits for a later pass
+/// (`do_shrink_slab`). A pass for a cgroup asks for the objects that are charged there in the
+/// same way (`memcg::register_slab_reclaimer`). Those that hold pages of files run for
 /// `vm.drop_caches` alone: reclaim takes such pages from the lists (`vmscan`).
 /// What could be freed without swap: pages of files on the lists, and objects.
 pub fn shrinkable_pages() -> usize;
@@ -815,8 +818,8 @@ pub fn shrinkable_pages() -> usize;
 pub fn shrinkable_objects() -> usize;
 /// `try_to_free` by its older name.
 pub fn shrink_all(target_pages: usize) -> usize;
-/// The objects in the caches of the kernel and the pages on the lists each give their part,
-/// by how much there is of either; nothing is unmapped or swapped out. `try_to_free_ctx`
+/// Pages on the lists and objects in the caches of the kernel, under the same pressure; nothing
+/// is unmapped or swapped out. It can be some more than the target. `try_to_free_ctx`
 /// does the same as far as the flags of its pass allow. A pass
 /// that frees less than its target calls `wake_flushers`: what it could not
 /// free of the page cache is dirty (Linux `shrink_inactive_list` →

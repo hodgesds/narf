@@ -235,6 +235,8 @@ pub(crate) struct Lruvec {
     pub(crate) cost: IrqSafeSpinLock<[Cost; 2]>,
     /// Where partial walks through the cgroups below go on (`mem_cgroup_reclaim_iter`).
     pub(crate) cursor: AtomicU32,
+    /// `nr_deferred` of the objects that are charged to the cgroup and those below it.
+    pub(crate) deferred: AtomicU64,
 }
 
 impl Lruvec {
@@ -257,6 +259,7 @@ impl Lruvec {
             refaults: [const { AtomicU64::new(0) }; 2],
             cost: IrqSafeSpinLock::new([NO_COST; 2]),
             cursor: AtomicU32::new(0),
+            deferred: AtomicU64::new(0),
         }
     }
 
@@ -454,6 +457,7 @@ pub fn memcg_online(id: u32, parent: u32) -> bool {
             count.store(0, Ordering::Relaxed);
         }
         *lists.cost.lock() = [Cost::default(); 2];
+        lists.deferred.store(0, Ordering::Relaxed);
     }
     group.parent.store(parent, Ordering::Release);
     group.online.store(1, Ordering::Release);

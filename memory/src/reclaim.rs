@@ -1951,10 +1951,9 @@ impl AnonScan {
 // The lists of pages (`crate::lru`) have what programs and files have in memory. Most
 // caches of the kernel hold reclaimable state on the *heap*, like dentries and inodes.
 // A shrinker is the general Linux mechanism for
-// those: a subsystem registers a `{count, scan}` pair; under pressure the
-// reclaimer asks each how much it holds and tells it to shed a slice,
-// applying pressure *proportional* to each shrinker's size so a big cache
-// gives back more than a small one.
+// those: a subsystem registers a `{count, scan}` pair; a pass of reclaim
+// asks each how much it holds and tells it to shed as large a part of that
+// as the pass looks at of the lists.
 //
 // Callbacks are plain `fn` pointers (no captured state): a subsystem
 // registers module-level functions that act on its own global cache
@@ -2088,35 +2087,82 @@ pub fn shrink_all(target_pages: usize) -> usize {
     try_to_free(target_pages)
 }
 
-/// Drive all shrinkers but those of files' pages to free at most the target of `ctx`,
-/// distributing the pressure in proportion to each shrinker's current size (Linux's
-/// proportional-pressure model). Returns the total number of base pages
-/// actually freed, which can fall short of but never exceeds the target.
-///
-/// Shrinkers already being scanned by a
-/// concurrent pass are skipped via their scan token; proportional
-/// shares are computed over the shrinkers this pass actually
-/// claimed, so a busy shrinker does not eat this pass's budget
-/// (the busy pass is already shedding it).
-///
-/// Allocation-free: the registry array is copied out under the lock
-/// (it is `Copy`), then the lock is dropped before invoking any `scan`
-/// — a shrinker's `scan` may take its own locks, and must never run
-/// while the registry lock is held. This is why the whole path avoids
-/// `Vec`: it is callable while memory is scarce. The
-/// callback contract is strict: every `scan(n)` must itself cap physical
-/// release and its report at `n`; the defensive clamp below prevents a broken
-/// callback from corrupting the caller's accounting, but cannot undo excess
-/// physical release.
-pub fn shrink_all_ctx(ctx: &ReclaimCtx) -> usize {
-    if ctx.target_pages == 0 {
+/// `SHRINK_BATCH`, 128 objects, which fill about so many pages.
+const SHRINK_BATCH: u64 = 8;
+
+/// `nr_deferred`: by node and slot, the pages that passes had to ask a shrinker for, and that
+/// were too few for a call or not to be had.
+static DEFERRED: [[AtomicU64; MAX_SHRINKERS]; crate::frame::MAX_NUMA_NODES] =
+    [const { [const { AtomicU64::new(0) }; MAX_SHRINKERS] }; crate::frame::MAX_NUMA_NODES];
+
+/// `do_shrink_slab`: a cache has `freeable` pages, and a pass is at `priority`. It asks for
+/// twice the part that it looks at of a list, and for its part of what `deferred` has from
+/// before, in batches. `scan` gives back up to so many pages and says how many. Returns how
+/// many that were.
+pub(crate) fn shrink_objects(
+    freeable: u64,
+    deferred: &AtomicU64,
+    priority: u32,
+    mut scan: impl FnMut(usize) -> usize,
+) -> u64 {
+    if freeable == 0 {
         return 0;
     }
-    let mut snap = *SHRINKERS.lock();
-    for entry in &mut snap {
-        *entry = entry.filter(|shrinker| shrinker.holds != Holds::File);
+    let before = deferred.swap(0, Ordering::Relaxed);
+    // `delta = (freeable >> priority) * 4 / DEFAULT_SEEKS`
+    let more = (freeable >> priority).saturating_mul(2);
+    let most = freeable.saturating_mul(2);
+    let mut left = (before >> priority).saturating_add(more).min(most);
+    let mut scanned = 0;
+    let mut freed = 0;
+    while left >= SHRINK_BATCH || left >= freeable {
+        let part = left.min(SHRINK_BATCH);
+        let gone = (scan(part as usize) as u64).min(part);
+        left -= part;
+        scanned += part;
+        freed += gone;
+        if gone == 0 {
+            // `SHRINK_STOP`: it is busy, or has only what is in use.
+            break;
+        }
     }
-    shrink_snapshot(&snap, ctx)
+    count_event(VmEvent::SlabsScanned, scanned);
+    let rest = before.saturating_add(more).saturating_sub(scanned);
+    deferred.fetch_add(rest.min(most), Ordering::Relaxed);
+    freed
+}
+
+/// `shrink_slab` for all cgroups: put the pressure of a pass at `priority` for `ctx` on each
+/// shrinker but those of files' pages, as far as it has something of `node`. Returns the base
+/// pages that went.
+///
+/// One that a pass on another CPU asks just now is left out, and what it would have been asked
+/// for is deferred. Nothing is allocated, and no lock is held when a shrinker runs.
+#[inline(never)]
+pub(crate) fn shrink_slab(ctx: &ReclaimCtx, node: usize, priority: u32) -> u64 {
+    let ctx = ReclaimCtx {
+        node: Some(node),
+        ..*ctx
+    };
+    let mut freed = 0;
+    for (slot, deferred) in DEFERRED[node].iter().enumerate() {
+        let shrinker = SHRINKERS.lock()[slot];
+        let Some(shrinker) = shrinker.filter(|shrinker| shrinker.holds != Holds::File) else {
+            continue;
+        };
+        let freeable = (shrinker.count)(&ctx) as u64;
+        // One that is unregistered meanwhile is asked once more: its functions stay.
+        if !claim_scan_token(slot) {
+            let later = (freeable >> priority).saturating_mul(2);
+            deferred.fetch_add(later, Ordering::Relaxed);
+            continue;
+        }
+        freed += shrink_objects(freeable, deferred, priority, |pages| {
+            (shrinker.scan)(&ctx.with_target(pages), pages)
+        });
+        release_scan_token(slot);
+    }
+    freed
 }
 
 /// A write of `what` to `vm.drop_caches` (`drop_caches_sysctl_handler`): with 1 the
@@ -2187,6 +2233,10 @@ fn drop_all_that(wanted: fn(Holds) -> bool) -> usize {
     freed
 }
 
+/// Have the shrinkers in `snap` free at most the target of `ctx`, each by how much it has.
+/// Returns the base pages that went. One that another pass asks just now is left out, and has
+/// no part. Every `scan(n)` must itself stop at `n` pages: the sum here is kept within the
+/// target, but what went too much is gone.
 fn shrink_snapshot(snap: &[Option<Shrinker>; MAX_SHRINKERS], ctx: &ReclaimCtx) -> usize {
     let target_pages = ctx.target_pages;
     if target_pages == 0 {
@@ -2262,10 +2312,18 @@ pub fn __unregister_shrinker_for_test(name: &str) -> bool {
     for slot in g.iter_mut() {
         if matches!(slot, Some(s) if s.name == name) {
             *slot = None;
+            forget_deferred();
             return true;
         }
     }
     false
+}
+
+/// Test-only: a slot is about to have another shrinker.
+fn forget_deferred() {
+    for deferred in DEFERRED.iter().flatten() {
+        deferred.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Test-only: register a scoped mock at the front of the scan order without
@@ -2291,6 +2349,7 @@ pub fn __register_shrinker_first_for_test(s: Shrinker) -> bool {
         g[index] = g[index - 1];
     }
     g[0] = Some(s);
+    forget_deferred();
     true
 }
 
@@ -2342,39 +2401,12 @@ pub fn try_to_free_ctx(ctx: &ReclaimCtx) -> usize {
 
 /// [`try_to_free_ctx`] by another `swappiness` than the global one.
 pub(crate) fn free_by(ctx: &ReclaimCtx, swappiness: u64) -> usize {
-    // Direct reclaim runs under the memalloc scope (Linux `PF_MEMALLOC`
-    // during shrink): its allocations may draw the reserve and must not
-    // re-enter reclaim, request OOM, or wake kswapd.
-    let _scope = crate::context::MemallocScope::reclaim();
-    let target = ctx.target_pages;
-    if target == 0 {
-        return 0;
+    let went = crate::vmscan::shrink(ctx, swappiness);
+    if went.dirty && went.freed < ctx.target_pages {
+        // What is left is dirty: have it written, and a later pass can free it.
+        wake_flushers();
     }
-    // `shrink_slab` puts as much pressure on the objects as there is on the lists, so they
-    // have a share by what there is of each.
-    let objects = if swappiness == SWAPPINESS_ANON_ONLY {
-        0
-    } else {
-        shrinkable_pages_ctx(ctx)
-    };
-    let mut freed = 0;
-    if objects != 0 {
-        let all = objects.saturating_add(crate::vmscan::reclaimable_pages(ctx));
-        let share = (target as u128 * objects as u128).div_ceil(all as u128) as usize;
-        freed += shrink_all_ctx(&ctx.with_target(share));
-    }
-    if freed < target {
-        let pages = crate::vmscan::shrink(&ctx.with_target(target - freed), swappiness);
-        freed += pages.freed;
-        if pages.dirty && freed < target {
-            // What is left is dirty: have it written, and a later pass can free it.
-            wake_flushers();
-        }
-    }
-    if freed < target && objects != 0 {
-        freed += shrink_all_ctx(&ctx.with_target(target - freed));
-    }
-    freed
+    went.freed
 }
 
 /// The free pages of `node`, and the high marks of its zones together, as
@@ -2853,6 +2885,53 @@ mod shrinker_tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/reclaim", smoke_reclaim_shrinker_page_budget);
+
+    /// A cache gives twice the part that a pass looks at of a list, and what is less than a
+    /// batch is asked for with the next pass. The last ones ask for all of it, however little
+    /// that is, and one that gives nothing is not asked again in the same pass.
+    fn smoke_reclaim_shrinker_pressure_by_priority() -> TestResult {
+        use super::{shrink_objects, AtomicU64, SHRINK_BATCH};
+
+        let deferred = AtomicU64::new(0);
+        let pass = |freeable, priority, gives: bool| {
+            let mut calls = 0;
+            let freed = shrink_objects(freeable, &deferred, priority, |pages| {
+                calls += 1;
+                if gives {
+                    pages
+                } else {
+                    0
+                }
+            });
+            (freed, calls, deferred.load(Ordering::Relaxed))
+        };
+        const LARGE: u64 = 64 << 12;
+        if pass(LARGE, 12, true) != (128, 128 / SHRINK_BATCH, 0) {
+            return TestResult::Fail("a large cache is not asked for its part");
+        }
+        // 2 pages of 4096 are less than a batch.
+        for asked in [2, 4, 6] {
+            if pass(1 << 12, 12, true) != (0, 0, asked) {
+                return TestResult::Fail("a part that is too small is not kept for later");
+            }
+        }
+        if pass(1 << 12, 9, true) != (16, 2, 6) {
+            return TestResult::Fail("a pass that looks at more does not ask for more");
+        }
+        deferred.store(0, Ordering::Relaxed);
+        if pass(3, 1, true) != (0, 0, 2) || pass(3, 0, true) != (6, 1, 2) {
+            return TestResult::Fail("the last pass does not ask a small cache for all it has");
+        }
+        deferred.store(0, Ordering::Relaxed);
+        if pass(LARGE, 12, false) != (0, 1, 128 - SHRINK_BATCH) {
+            return TestResult::Fail("a cache that gives nothing is asked again and again");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "memory/reclaim",
+        smoke_reclaim_shrinker_pressure_by_priority
+    );
 
     fn production_count(_ctx: &ReclaimCtx) -> usize {
         1

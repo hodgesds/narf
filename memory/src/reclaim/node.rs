@@ -264,10 +264,10 @@ fn make_room(node: usize, pages: usize, mode: u32, reach: Reach, limits: Reclaim
     let mut freed = 0;
     for _ in 0..=NODE_RECLAIM_PRIORITY {
         let before = freed;
-        // What nobody has mapped goes first.
-        freed += try_to_free_ctx(&pass(freed, cache.union(ReclaimFlags::NO_UNMAP)));
-        if unmap && freed < target {
-            let mut more = || {
+        let mut may_unmap = false;
+        if unmap {
+            let mut whole = || {
+                may_unmap = true;
                 // An anonymous page is written when it is swapped out, so without the
                 // value 2 only what programs gave up goes, and pages of files.
                 let swaps =
@@ -280,9 +280,12 @@ fn make_room(node: usize, pages: usize, mode: u32, reach: Reach, limits: Reclaim
                 freed += try_to_free_ctx(&pass(freed, flags));
             };
             match reach {
-                Reach::Inside => run_in_place(InPlaceFor::Unmapping, &mut more),
-                Reach::Outside | Reach::OutsideNoSwap => more(),
+                Reach::Inside => run_in_place(InPlaceFor::Unmapping, &mut whole),
+                Reach::Outside | Reach::OutsideNoSwap => whole(),
             }
+        }
+        if !may_unmap {
+            freed += try_to_free_ctx(&pass(freed, cache.union(ReclaimFlags::NO_UNMAP)));
         }
         if freed >= pages || freed == before {
             break;
@@ -559,8 +562,9 @@ mod tests {
     static PASSES: AtomicUsize = AtomicUsize::new(0);
     static FLAGS: AtomicU32 = AtomicU32::new(0);
 
+    /// The first pass asks for a batch of pages of that.
     fn count(_ctx: &ReclaimCtx) -> usize {
-        1 << 40
+        1 << 16
     }
 
     /// Says that it has freed something, but frees nothing.
@@ -654,7 +658,7 @@ mod tests {
             events(VmEvent::ZoneReclaimFailed) + events(VmEvent::ZoneReclaimSuccess),
             __test_drive_node_under_low_watermark(node),
         );
-        make_room_near(node, u64::MAX, None, 1, Reach::Inside);
+        make_room_near(node, u64::MAX, None, 1, Reach::OutsideNoSwap);
         __test_restore_watermark_lows(saved);
         let flags = ReclaimFlags(FLAGS.load(Ordering::Relaxed));
         if flags.contains(ReclaimFlags::NO_UNMAP) {
