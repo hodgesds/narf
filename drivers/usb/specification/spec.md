@@ -739,6 +739,10 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   rather than risking silent misattribution. The UVC pump seam
   advertises the same depth, so the pipelined receive
   (`pump_video_frames_pipelined`) runs against hardware.
+- `Xhci::release_endpoint` (`drivers/usb/src/xhci/release.rs`) takes an endpoint
+  off a slot whatever is in flight on it: it ends the transfers with a receipt of
+  its own (`State::token`), stopping a running endpoint and resetting a halted
+  one, and drops the endpoint once nothing is retained there.
 - `Xhci::configure_endpoints` accepts new, distinct endpoint DCIs and refuses
   replacement of an existing endpoint without quiescence. It serializes slot
   configuration with new bulk submissions and preserves the highest existing
@@ -1238,9 +1242,13 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   device non-streaming. If activation fails after COMMIT succeeded, the
   VideoStreaming interface is returned to alternate setting 0 before the
   error propagates. `VIDIOC_STREAMOFF` awaits the reverse teardown
-  (`deactivate_video_stream`: capture-pump stop request, then
-  `SET_INTERFACE` to alternate setting 0) before local buffer state is
-  reset, and so does the last close of the open that has the buffer queue.
+  (`deactivate_video_stream`: capture-pump stop request, the end of the
+  transfers in flight, `Xhci::release_endpoint` for the endpoint, then
+  `SET_INTERFACE` to alternate setting 0, or `CLEAR_FEATURE(ENDPOINT_HALT)`
+  for an interface with one setting) before local buffer state is
+  reset, and so does the last close of the open that has the buffer queue. The
+  next STREAMON configures the endpoint anew. A bulk transfer to a camera waits
+  until it ends or STREAMOFF ends it.
 - The buffer queue is videobuf2's: MMAP, USERPTR (pinned from `VIDIOC_QBUF`
   or `VIDIOC_PREPARE_BUF` on) and DMABUF memory, up to 32 buffers from
   `VIDIOC_REQBUFS` and `VIDIOC_CREATE_BUFS`, as long as there is memory for,
@@ -1304,8 +1312,8 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   `VIDIOC_S_PRIORITY` keeps opens of a lower priority from changing anything
   (`EBUSY`).
   The composition (bind, negotiate, activate, deactivate, pump)
-  is generic over the narrow `UvcTransport` seam (control in/out,
-  endpoint configuration, isochronous receive, bulk receive); production implements
+  is generic over the narrow `UvcTransport` seam (control in/out, endpoint
+  configuration and release, isochronous receive, bulk receive); production implements
   it on `Xhci`, and the end-to-end kernel fixture
   (`smoke_uvc_streamon_composition_e2e`) implements it on a modelled
   camera and asserts the transfer conversation through the real V4L2

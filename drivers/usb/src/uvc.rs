@@ -838,7 +838,7 @@ impl UvcDevice {
 /// `crate::tests`) runs the *same* bind / negotiate / activate /
 /// deactivate / pump code against a modelled device implementing this
 /// trait, so the composition is validated without silicon. The seam is
-/// deliberately narrow — six operations, no controller state — so a
+/// deliberately narrow — a few operations, no controller state — so a
 /// modelled transport stays a faithful device conversation (control
 /// transfers, endpoint configuration, isochronous packets, bulk
 /// transfers), not a
@@ -888,6 +888,13 @@ pub trait UvcTransport: Sync {
         &'a self,
         slot_id: u8,
         endpoints: &'a [crate::xhci::EndpointConfig],
+    ) -> impl Future<Output = Result<(), crate::xhci::XhciError>> + Send + 'a;
+    /// End what is in flight on endpoint `dci` and give the endpoint back, so
+    /// that it can be configured again. One that is not configured is gone.
+    fn release_endpoint<'a>(
+        &'a self,
+        slot_id: u8,
+        dci: u8,
     ) -> impl Future<Output = Result<(), crate::xhci::XhciError>> + Send + 'a;
     /// Receive one isochronous IN packet into `out`; returns the byte
     /// count (0 = no packet this service interval).
@@ -1021,6 +1028,12 @@ impl UvcTransport for crate::xhci::Xhci {
         crate::xhci::Xhci::configure_endpoints(self, slot_id, endpoints)
     }
 
+    async fn release_endpoint(&self, slot_id: u8, dci: u8) -> Result<(), crate::xhci::XhciError> {
+        let generation = self.device_generation(slot_id);
+        let generation = generation.ok_or(crate::xhci::XhciError::CmdFailed(0xFD))?;
+        crate::xhci::Xhci::release_endpoint(self, slot_id, generation, dci).await
+    }
+
     fn isoch_in<'a>(
         &'a self,
         slot_id: u8,
@@ -1040,13 +1053,23 @@ impl UvcTransport for crate::xhci::Xhci {
         crate::xhci::ISOCH_PIPELINE_DEPTH
     }
 
-    fn bulk_in<'a>(
-        &'a self,
+    /// A camera may have nothing to send for a long time. The transfer waits as
+    /// a URB does, until [`UvcTransport::release_endpoint`] ends it.
+    async fn bulk_in(
+        &self,
         slot_id: u8,
         dci: u8,
-        out: &'a mut [u8],
-    ) -> impl Future<Output = Result<usize, crate::xhci::XhciError>> + Send + 'a {
-        crate::xhci::Xhci::bulk_in(self, slot_id, dci, out)
+        out: &mut [u8],
+    ) -> Result<usize, crate::xhci::XhciError> {
+        let generation = self.device_generation(slot_id);
+        let generation = generation.ok_or(crate::xhci::XhciError::CmdFailed(0xFD))?;
+        let token = self.begin_bulk_in(slot_id, dci, generation, out.len())?;
+        loop {
+            if let Some(received) = self.poll_bulk_in(&token, out)? {
+                return Ok(received);
+            }
+            narf_scheduler::yield_now().await;
+        }
     }
 }
 
@@ -1283,7 +1306,7 @@ fn bound_control_for(
     let entry = device
         .controls
         .iter()
-        .find(|c| c.state.id == id)
+        .find(|c| c.id.v4l2_id() == id)
         .ok_or(ERRNO_ENODEV)?;
     Ok((
         entry.id,
@@ -1824,17 +1847,26 @@ pub async fn activate_video_stream_with<T: UvcTransport>(
 
         companion: None,
     };
+    // A stream before may have left it behind.
+    let _ = transport.release_endpoint(slot_id, endpoint.dci).await;
     transport
         .configure_endpoints(slot_id, &[endpoint_config])
         .await
         .map_err(|_| UvcError::ConfigureEndpointFailed)?;
     let (interface, setting) = (endpoint.interface_number, endpoint.alternate_setting);
-    if quirks & narf_drivers_video::uvc::quirks::WAKE_AUTOSUSPEND != 0 {
-        // The camera does not come back from a suspend otherwise.
-        let _ = select_alternate_setting(transport, slot_id, interface, setting).await;
-        let _ = select_alternate_setting(transport, slot_id, interface, 0).await;
+    // An interface with one setting is in it already (`uvc_video_start_transfer`).
+    if setting != 0 {
+        if quirks & narf_drivers_video::uvc::quirks::WAKE_AUTOSUSPEND != 0 {
+            // The camera does not come back from a suspend otherwise.
+            let _ = select_alternate_setting(transport, slot_id, interface, setting).await;
+            let _ = select_alternate_setting(transport, slot_id, interface, 0).await;
+        }
+        let selected = select_alternate_setting(transport, slot_id, interface, setting).await;
+        if let Err(error) = selected {
+            let _ = transport.release_endpoint(slot_id, endpoint.dci).await;
+            return Err(error);
+        }
     }
-    select_alternate_setting(transport, slot_id, interface, setting).await?;
 
     let mut devices = UVC_DEVICES.lock();
     let device = devices
@@ -1858,26 +1890,23 @@ pub async fn deactivate_video_stream(
     xhci_dev: &crate::xhci::Xhci,
     idx: usize,
 ) -> Result<(), UvcError> {
-    deactivate_video_stream_with(xhci_dev, idx).await
+    let stopped = deactivate_video_stream_with(xhci_dev, idx).await;
+    pump_ended(idx).await;
+    stopped
 }
 
 /// Transport-generic core of [`deactivate_video_stream`].
 ///
-/// Requests the current generation's capture pump to stop first (it
-/// observes `capture_stop_requested` at its next wake — a pump parked
-/// in a transfer on the now-silent interface may not wake until the
-/// next stream sources packets, which is safe: the generation
-/// protocol in [`pump_video_frames_with`] keeps a late-waking pump
-/// from delivering into, or consuming the lifecycle state of, any
-/// successor stream), then
-/// selects the zero-bandwidth alternate setting 0 on the
-/// VideoStreaming interface — the exact reverse of activation's
-/// `configure_endpoints` → `SET_INTERFACE(alt)` order, minus endpoint
-/// deconfiguration (xHCI has no drop-endpoint path in-tree; alt 0
-/// already stops the device sourcing packets). The software
-/// `active_stream` record is cleared before the control transfer: if
-/// SET_INTERFACE fails the stream is unusable either way, and a stale
-/// record would wedge every later STREAMON with `AlreadyStreaming`.
+/// Requests the current generation's capture pump to stop first, then ends the
+/// transfers in flight and gives the endpoint back
+/// ([`UvcTransport::release_endpoint`]), so that the next stream can have it,
+/// and last has the camera stop: the order of `uvc_video_stop_streaming`, with
+/// `usb_set_interface`, which lets the host controller go first. A pump that
+/// waits for a transfer gets an error for it and exits; the generation protocol
+/// in [`pump_video_frames_with`] keeps a late one from delivering into any
+/// successor stream. The software `active_stream` record is cleared before the
+/// control transfer: if that fails the stream is unusable either way, and a
+/// stale record would wedge every later STREAMON with `AlreadyStreaming`.
 pub async fn deactivate_video_stream_with<T: UvcTransport>(
     transport: &T,
     idx: usize,
@@ -1894,10 +1923,43 @@ pub async fn deactivate_video_stream_with<T: UvcTransport>(
         device.negotiated = None;
         (device.slot_id, device.active_stream.take())
     };
-    if let Some(endpoint) = active {
-        select_alternate_setting(transport, slot_id, endpoint.interface_number, 0).await?;
+    let Some(endpoint) = active else {
+        return Ok(());
+    };
+    // If that fails, the next stream tries again.
+    let _ = transport.release_endpoint(slot_id, endpoint.dci).await;
+    if endpoint.alternate_setting != 0 {
+        return select_alternate_setting(transport, slot_id, endpoint.interface_number, 0).await;
     }
+    // Nothing says how a camera with one setting learns that its stream has
+    // ended. Windows clears the halt of the endpoint, and Linux with it.
+    let address = u16::from(endpoint.endpoint_address);
+    let cleared = transport.control_out(
+        slot_id,
+        crate::control::RT_DIR_OUT
+            | crate::control::RT_TYPE_STANDARD
+            | crate::control::RT_RECIP_ENDPOINT,
+        crate::control::REQ_CLEAR_FEATURE,
+        crate::control::FEATURE_ENDPOINT_HALT,
+        address,
+        &[],
+    );
+    let _ = cleared.await;
     Ok(())
+}
+
+/// Wait until no pump receives for the camera any more. Its transfers have ended
+/// ([`deactivate_video_stream_with`]), so that takes no time to speak of.
+async fn pump_ended(idx: usize) {
+    let patience = narf_time::Deadline::after_ms(1_000);
+    let receives = || {
+        let devices = UVC_DEVICES.lock();
+        let device = devices.get(idx).filter(|device| !device.detached);
+        device.is_some_and(|device| device.capture_pump_generation != 0)
+    };
+    while receives() && !patience.expired() {
+        narf_time::sleep_ms(1).await;
+    }
 }
 
 /// Result of a complete UVC streaming negotiation and alternate activation.
@@ -2049,8 +2111,7 @@ pub async fn commit_and_activate_video_stream_with<T: UvcTransport>(
 /// already marked or no stream has ever been activated.
 ///
 /// The claim is generation-scoped, not a boolean: a pump of an older
-/// generation still marked — e.g. parked in a transfer that only the
-/// new stream's packets will resolve — never blocks the claim. The
+/// generation still marked never blocks the claim. The
 /// stale pump retires itself at its next wake (see
 /// [`pump_video_frames_with`]); until then two pumps may briefly
 /// coexist, which the generation checks in the pump make harmless.
@@ -2835,7 +2896,13 @@ fn video_stream_start(
 fn video_stream_stop(node: usize) -> narf_drivers_video::v4l2_ioctl::StreamHookFuture {
     Box::pin(async move {
         match uvc_index_for_video_node(node).and_then(controller_of) {
-            Some(controller) => stream_stop_with(&*controller, node).await,
+            Some(controller) => {
+                let stopped = stream_stop_with(&*controller, node).await;
+                if let Some(idx) = uvc_index_for_video_node(node) {
+                    pump_ended(idx).await;
+                }
+                stopped
+            }
             None => {
                 // Controller is gone, so the device is too: only the
                 // software teardown remains.

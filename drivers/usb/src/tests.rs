@@ -10085,6 +10085,8 @@ struct FixtureState {
     isoch_max_in_flight: usize,
     /// Modelled UVC unit controls, keyed by (unit, selector).
     controls: Vec<FixtureControl>,
+    /// The endpoints that the controller has, by DCI.
+    endpoints: Vec<u8>,
 }
 
 /// Modelled UVC device behind the [`crate::uvc::UvcTransport`] seam.
@@ -10119,6 +10121,7 @@ impl FixtureTransport {
                 isoch_in_flight: 0,
                 isoch_max_in_flight: 0,
                 controls: Vec::new(),
+                endpoints: Vec::new(),
             }),
         }
     }
@@ -10452,7 +10455,17 @@ impl crate::uvc::UvcTransport for FixtureTransport {
             state.log.push(FixtureXfer::ConfigureEndpoints {
                 ep_addr: endpoint.ep_addr,
             });
+            // As the controller does, which gives none out twice.
+            if state.endpoints.contains(&endpoint.dci()) {
+                return Err(crate::xhci::XhciError::NotReady);
+            }
+            state.endpoints.push(endpoint.dci());
         }
+        Ok(())
+    }
+
+    async fn release_endpoint(&self, _slot_id: u8, dci: u8) -> Result<(), crate::xhci::XhciError> {
+        self.state.lock().endpoints.retain(|&there| there != dci);
         Ok(())
     }
 
@@ -15296,3 +15309,6 @@ fn smoke_uvc_bandwidth_is_estimated() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/uvc", smoke_uvc_bandwidth_is_estimated);
+
+#[path = "uvc_stream_tests.rs"]
+mod uvc_streams;

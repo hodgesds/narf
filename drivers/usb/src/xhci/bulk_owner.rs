@@ -139,6 +139,22 @@ impl State {
         self.pending.as_ref().map(|pending| pending.trb)
     }
 
+    /// A receipt for the retained TD, for who ends it while the first receipt
+    /// is with somebody else. It is good for a stop alone: the TD's length and
+    /// direction are not in it.
+    pub(super) fn token(&self) -> Option<Token> {
+        self.pending.as_ref().map(|pending| Token {
+            generation: pending.identity.generation,
+            serial: pending.serial,
+            slot: pending.identity.slot,
+            endpoint: pending.identity.dci,
+            stream: pending.identity.stream,
+            trb: pending.trb,
+            length: 0,
+            direction: Direction::In,
+        })
+    }
+
     /// Latch `event` into the retained TD's completion iff it
     /// pointer-matches that TD. Unlike [`State::record`], no
     /// stopping quarantine: the isoch pool applies quarantine
@@ -511,6 +527,12 @@ impl IsochPool {
     /// Any TD in flight on this endpoint.
     pub fn active(&self) -> bool {
         self.slots.iter().any(State::active)
+    }
+
+    /// A receipt for one of the TDs in flight ([`State::token`]). Stopping it
+    /// ends all of them.
+    pub fn token(&self) -> Option<Token> {
+        self.slots.iter().find_map(State::token)
     }
 
     /// First slot with no TD in flight, if any. Advisory: the

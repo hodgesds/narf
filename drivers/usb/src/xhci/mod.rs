@@ -107,6 +107,7 @@ mod isoch_tests;
 #[cfg(feature = "kernel-test")]
 #[path = "recovery_tests.rs"]
 mod recovery_tests;
+mod release;
 #[cfg(feature = "kernel-test")]
 #[path = "root_port_tests.rs"]
 mod root_port_tests;
