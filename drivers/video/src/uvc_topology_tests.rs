@@ -10,7 +10,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::uvc::messages::Flag;
-use crate::uvc::topology::{cameras, tell_cameras};
+use crate::uvc::story::Known;
+use crate::uvc::topology::{cameras, tell_camera};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 /// Interface `number` of the video class.
@@ -223,6 +224,11 @@ fn smoke_uvc_known_cameras_lose_wrong_controls() -> TestResult {
             [terminal[15], terminal[16], terminal[17]],
         )
     };
+    let mut twice = cameras(&config);
+    let removed = [0, 1].map(|_| prune_controls((0x5986, 0x0241), &mut twice));
+    if removed != [alloc::vec![(0, 2, 2)], Vec::new()] {
+        return TestResult::Fail("the log should hear of the control of the unit once");
+    }
     let whole = [0xff; 3];
     let known = [
         ((0x13d3, 0x509b), ([0xff, 0xfd], whole)),
@@ -307,12 +313,24 @@ fn smoke_uvc_cameras_of_a_vendor_class() -> TestResult {
 }
 kernel_test_in!("drivers/video/uvc", smoke_uvc_cameras_of_a_vendor_class);
 
-/// What the log is told of device 5 with the interfaces `parts`.
+/// What the log is told of the camera with the VideoControl interface 0 of device 5, which
+/// has the interfaces `parts`.
 fn told(parts: &[Vec<u8>]) -> Vec<(Flag, String)> {
+    told_of(0, None, parts)
+}
+
+/// The same of the camera with the VideoControl interface `control` and the endpoint
+/// `status`.
+fn told_of(control: u8, status: Option<u8>, parts: &[Vec<u8>]) -> Vec<(Flag, String)> {
     let mut config = alloc::vec![9, 2, 0, 0, 1, 1, 0, 0x80, 50];
     config.extend(parts.concat());
+    let camera = Known {
+        device: 5,
+        quirks: 0,
+        status,
+    };
     let mut lines = Vec::new();
-    tell_cameras(&config, 5, 0, &mut |flag, line| {
+    tell_camera(&config, control, camera, &mut |flag, line| {
         lines.push((flag, line.to_string()))
     });
     lines
@@ -449,4 +467,103 @@ fn smoke_uvc_descriptors_have_all_that_they_say() -> TestResult {
 kernel_test_in!(
     "drivers/video/uvc",
     smoke_uvc_descriptors_have_all_that_they_say
+);
+
+/// The log has each camera of a device by itself, with its status endpoint between its units
+/// and its chains, and a stream belongs to the first camera that names it.
+fn smoke_uvc_each_camera_is_told_of_by_itself() -> TestResult {
+    let entities: [&[u8]; 2] = [&camera(1), &output(3, 1)];
+    let mut parts = alloc::vec![
+        control(0, &[1], &entities),
+        streaming(1, 3),
+        control(2, &[1, 3], &entities),
+        streaming(3, 3),
+    ];
+    let nodes: Vec<Vec<u8>> = found(&parts)
+        .into_iter()
+        .map(|(_, nodes)| nodes.into_iter().map(|node| node.0).collect())
+        .collect();
+    if nodes != [[1], [3]] {
+        return TestResult::Fail("a stream has one camera");
+    }
+    let none = "has no supported formats defined";
+    let expected = |lines: &[&str]| -> Vec<String> {
+        let chain = [
+            "Found a Status endpoint (addr 83)",
+            "Scanning UVC chain: OT 32771 <- IT 1",
+            "Found a valid video chain (1 -> 32771)",
+        ];
+        lines
+            .iter()
+            .chain(&chain)
+            .map(|line| line.to_string())
+            .collect()
+    };
+    let lines = |control: u8, parts: &[Vec<u8>]| -> Vec<String> {
+        let lines = told_of(control, Some(0x83), parts).into_iter();
+        lines.map(|(_, line)| line).collect()
+    };
+    let one = alloc::format!("device 5 videostreaming interface 1 {none}");
+    let three = alloc::format!("device 5 videostreaming interface 3 {none}");
+    let taken = "device 5 interface 1 is already claimed";
+    if lines(0, &parts) != expected(&[&one]) || lines(2, &parts) != expected(&[taken, &three]) {
+        return TestResult::Fail("the log should have one camera at a time");
+    }
+    // The first one makes no chain and lets go of its stream.
+    parts[0] = control(0, &[1], &[&output(3, 1)]);
+    if lines(2, &parts) != expected(&[&one, &three]) {
+        return TestResult::Fail("a stream of a camera that is none is free");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/video/uvc",
+    smoke_uvc_each_camera_is_told_of_by_itself
+);
+
+/// `uvc_parse_control`, `uvc_parse_streaming`: which descriptors are looked at.
+fn smoke_uvc_descriptors_are_those_of_the_first_setting() -> TestResult {
+    let entities: [&[u8]; 2] = [&camera(1), &output(3, 1)];
+    let header = streaming(1, 3).split_off(9);
+    let endpoint = [7, 5, 0x81, 2, 0, 2, 0];
+    // The class-specific descriptors are behind the endpoint, and those of another
+    // setting do not count.
+    let mut behind = interface(1, 2);
+    behind.extend(endpoint);
+    behind.extend(&header);
+    let mut setting = interface(1, 2);
+    setting[3] = 1;
+    setting.extend(&header);
+    let parts = [control(0, &[1], &entities), behind, setting];
+    let lines = told(&parts);
+    let first = lines.first().map(|(_, line)| line.as_str());
+    if first != Some("trying extra data from endpoint 0") || found(&parts)[0].1.len() != 1 {
+        return TestResult::Fail("a stream may have its descriptors behind the endpoint");
+    }
+    let mut late = interface(1, 2);
+    late.extend(endpoint);
+    let mut setting = interface(1, 2);
+    setting[3] = 1;
+    setting.extend(&header);
+    if !found(&[control(0, &[1], &entities), late, setting])[0]
+        .1
+        .is_empty()
+    {
+        return TestResult::Fail("only the first setting describes a stream");
+    }
+    // A descriptor that is shorter than any can be, with more behind it.
+    let mut short = control(0, &[1], &[]);
+    short.extend([2, 0x24]);
+    short.extend(entities.concat());
+    let parts = [short, streaming(1, 3)];
+    let lines = told(&parts);
+    let last = lines.last().map(|(_, line)| line.as_str());
+    if last != Some("Unable to parse UVC descriptors") || !found(&parts)[0].1.is_empty() {
+        return TestResult::Fail("a camera with a broken descriptor is none");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/video/uvc",
+    smoke_uvc_descriptors_are_those_of_the_first_setting
 );

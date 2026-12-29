@@ -1484,9 +1484,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   `uvc_video_stats_dump` and as it was when the file was opened
   (`narf_drivers_video::stream_stats`). The decoder counts it for both drivers
   (`uvc::messages::Totals`), and the loadable one tells it with `narf_usb_video_stats`. What
-  is in the descriptors of a device, the way from the output of a camera to its inputs and
+  is in the descriptors of each camera of a device, the way from the output of a camera to its inputs and
   what is wrong with either is told by the kernel for both drivers, when the device is
-  bound or offered (`uvc_names::introduce`, `uvc::topology::tell_cameras`).
+  bound or offered (`uvc_names::introduce`, `uvc::topology::tell_camera`).
 - UVC payload headers (1.5 §2.4.3.3) are decoded by
   `uvc::UvcPayloadHeader::parse` (mirrored by `narf-drivers-video`'s
   `PayloadHeader::decode`) for every format class: frame-based

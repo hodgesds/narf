@@ -6,6 +6,8 @@
 //! `drivers/media/usb/uvc/uvc_driver.c` in Linux v7.4, with the values of
 //! `UVC_QUIRK_*`.
 
+use alloc::vec::Vec;
+
 use crate::control::{
     CT_PANTILT_ABSOLUTE_CONTROL, CT_PANTILT_RELATIVE_CONTROL, CT_ZOOM_ABSOLUTE_CONTROL,
 };
@@ -137,8 +139,10 @@ pub fn correct_formats(known: Known, formats: &mut [StreamFormat]) {
 }
 
 /// Take out of the descriptors of a device, by its `idVendor` and `idProduct`, the
-/// controls that it is known not to have (`uvc_ctrl_prune_entity`).
-pub fn prune_controls(ids: (u16, u16), cameras: &mut [Camera]) {
+/// controls that it is known not to have (`uvc_ctrl_prune_entity`). Answers each with the
+/// VideoControl interface of its camera, its unit and its bit in `bmControls`.
+pub fn prune_controls(ids: (u16, u16), cameras: &mut [Camera]) -> Vec<(u8, u8, usize)> {
+    let mut removed = Vec::new();
     // The descriptor that names the control, and its bit in `bmControls`.
     let (subtype, bit) = match ids {
         // Gain.
@@ -149,9 +153,16 @@ pub fn prune_controls(ids: (u16, u16), cameras: &mut [Camera]) {
         (0x5986, 0x0241) => (VC_PROCESSING_UNIT, 2),
         // Zoom.
         (0x06f8, 0x3005) => (VC_INPUT_TERMINAL, 9),
-        _ => return,
+        _ => return removed,
     };
-    for stream in cameras.iter_mut().flat_map(|camera| &mut camera.streams) {
+    let streams = cameras.iter_mut().flat_map(|camera| {
+        let control = camera.control;
+        camera
+            .streams
+            .iter_mut()
+            .map(move |stream| (control, stream))
+    });
+    for (camera, stream) in streams {
         let mut rest = &mut stream.chain[..];
         while let Some(&len) = rest.first() {
             let Some((descriptor, next)) = rest.split_at_mut_checked(usize::from(len).max(1))
@@ -171,14 +182,21 @@ pub fn prune_controls(ids: (u16, u16), cameras: &mut [Camera]) {
             let named = size != 0 && descriptor[2] == subtype;
             let bytes = descriptor.get(size).filter(|_| named);
             let there = bytes.is_some_and(|bytes| bit < 8 * usize::from(*bytes));
+            let mask = 1 << (bit % 8);
             if let Some(controls) = descriptor.get_mut(size + 1 + bit / 8) {
-                if there {
-                    *controls &= !(1 << (bit % 8));
+                if there && *controls & mask != 0 {
+                    *controls &= !mask;
+                    // Several streams may have the unit in their chain.
+                    let place = (camera, descriptor[3], bit);
+                    if !removed.contains(&place) {
+                        removed.push(place);
+                    }
                 }
             }
             rest = next;
         }
     }
+    removed
 }
 
 /// What GET_INFO should answer for control `selector` of `unit` of a camera that is

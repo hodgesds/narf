@@ -1497,7 +1497,7 @@ pub async fn bind_cameras_with_transport<T: UvcTransport>(
         return Err(UvcError::SetConfigFailed);
     }
     let (known, d4xx, ids, bcd_usb) = known_camera(transport, slot_id).await;
-    narf_drivers_video::uvc::quirks::prune_controls(ids, &mut cameras);
+    let removed = narf_drivers_video::uvc::quirks::prune_controls(ids, &mut cameras);
     let device = BoundDevice {
         transport,
         slot_id,
@@ -1508,16 +1508,18 @@ pub async fn bind_cameras_with_transport<T: UvcTransport>(
         ids,
         endpoints: find_video_streaming_endpoints(cfg, transport.link(slot_id, bcd_usb)),
     };
-    crate::uvc_names::introduce(
-        (transport.controller_id(), slot_id),
-        cfg,
-        ids,
-        device.known.quirks,
-        transport.high_speed(slot_id),
-    );
     let mut bound = Vec::new();
     let mut failed = None;
     for camera in &cameras {
+        crate::uvc_names::introduce(
+            (transport.controller_id(), slot_id),
+            cfg,
+            ids,
+            camera.control,
+            device.known.quirks,
+            transport.high_speed(slot_id),
+        );
+        crate::uvc_names::tell_removed(&removed, camera.control);
         match Box::pin(device.bind(camera)).await {
             Ok(nodes) => {
                 narf_drivers_video::uvc_dbg!(Probe, "UVC device initialized");

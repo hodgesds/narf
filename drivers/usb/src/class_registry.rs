@@ -701,16 +701,12 @@ fn dispatch_module_probe(device: &Arc<USBDevice>, vid: u16, pid: u16, config: &[
         if !crate::module_datapath::open(owner, token, Arc::clone(device), config) {
             continue;
         }
-        let is_camera = name.starts_with("uvcvideo");
-        if is_camera {
+        if name.starts_with("uvcvideo") {
             crate::uvc_names::introduce_offered(device, (vid, pid), config);
         }
         let rc = narf_bus::module_usb::call_module_usb_probe(owner, probe, token);
         use core::fmt::Write as _;
         if rc == 0 {
-            if is_camera {
-                narf_drivers_video::uvc_dbg!(Probe, "UVC device initialized");
-            }
             let _ = writeln!(
                 narf_console::Writer,
                 "  usb-class-registry: {:04x}:{:04x} claimed by module {}",

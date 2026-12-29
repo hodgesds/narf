@@ -223,7 +223,7 @@ pub(crate) fn register(
         ..device
     };
     let mut cameras = topology::cameras(config);
-    quirks::prune_controls(device.ids, &mut cameras);
+    let removed = quirks::prune_controls(device.ids, &mut cameras);
     let find = |camera: &topology::Camera| {
         let mut streams = camera.streams.iter();
         streams.position(|stream| stream.interface == vs_iface)
@@ -324,6 +324,9 @@ pub(crate) fn register(
     let button = status
         .as_ref()
         .and_then(|_| Button::of(device.place, config, control));
+    if alone {
+        crate::uvc_names::tell_removed(&removed, control);
+    }
     push_port(Port {
         camera: control,
         stream_iface: vs_iface,
@@ -331,6 +334,9 @@ pub(crate) fn register(
         link: device.link,
         ..Port::new(node, owner, token, event, streaming)
     });
+    if has_all_nodes(camera, &nodes_of(owner, token, control).unwrap_or_default()) {
+        narf_drivers_video::uvc_dbg!(Probe, "UVC device initialized");
+    }
     // Ioctls ask them.
     let own_units = crate::uvc_xu::units(&camera.descriptors);
     let units = with_shared_alloc(|| {
@@ -368,6 +374,16 @@ pub(crate) fn register(
         drop(held);
     });
     Ok(node)
+}
+
+/// Whether `nodes` are those of all streams of `camera` that a driver gives one, which are
+/// those with a format.
+fn has_all_nodes(camera: &topology::Camera, nodes: &[usize]) -> bool {
+    let formats = |stream: &&topology::Stream| {
+        let formats = narf_drivers_video::uvc::parse_streaming_descriptors(&stream.descriptors);
+        formats.is_ok_and(|formats| !formats.is_empty())
+    };
+    camera.streams.iter().filter(formats).count() == nodes.len()
 }
 
 /// Requests can go to the camera of `node` from now on.

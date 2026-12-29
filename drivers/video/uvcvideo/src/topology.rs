@@ -15,7 +15,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use super::story::{Listener, Story};
+use super::story::{Known, Listener, Story};
 
 use super::descriptor::{
     CS_INTERFACE, ITT_CAMERA, ITT_MEDIA_TRANSPORT_INPUT, ITT_VENDOR_SPECIFIC, OTT_DISPLAY,
@@ -220,8 +220,8 @@ fn entities<'b>(blob: &'b [u8], control: u8, story: &mut Story<'_>) -> Option<Ve
             }
         };
         let id = match u16::from(descriptor[3]) {
-            0 => INVALID,
             id if kind & OUTPUT != 0 && kind & TT_STREAMING != 0 => id | OUTPUT,
+            0 => INVALID,
             id => id,
         };
         let taken = found.iter().any(|other| other.id == id);
@@ -511,63 +511,140 @@ fn chains(entities: &mut [Entity<'_>], story: &mut Story<'_>) -> Vec<Vec<usize>>
     chains
 }
 
-/// An interface of the video class with its class-specific descriptors.
+/// An interface of the video class, in its first setting.
 struct Interface {
     number: u8,
     subclass: u8,
+    /// Its class-specific descriptors, as far as they are looked at.
     descriptors: Vec<u8>,
+    /// The bytes behind them that no parser of a VideoStreaming interface gets to.
+    left: usize,
+    /// It has none of its own, and they are those of this endpoint.
+    endpoint: Option<usize>,
+    /// A descriptor among those of a VideoControl interface is shorter than any can be.
+    broken: bool,
+}
+
+impl Interface {
+    /// `extra` has what follows the interface descriptor, and then what follows each of its
+    /// endpoints (`usb_host_interface::extra`, `usb_host_endpoint::extra`).
+    fn new(number: u8, subclass: u8, extra: &[Vec<u8>]) -> Self {
+        let mut this = Interface {
+            number,
+            subclass,
+            descriptors: Vec::new(),
+            left: 0,
+            endpoint: None,
+            broken: false,
+        };
+        let Some((own, endpoints)) = extra.split_first() else {
+            return this;
+        };
+        if subclass == USB_VIDEO_SUBCLASS_VIDEOSTREAMING {
+            this.look_at_stream(own, endpoints);
+        } else {
+            this.look_at_control(own);
+        }
+        this
+    }
+
+    /// `uvc_parse_control`: those of the class count, whatever is between them.
+    fn look_at_control(&mut self, mut rest: &[u8]) {
+        while let [len, kind, _, ..] = *rest {
+            let Some((descriptor, next)) = rest.split_at_checked(usize::from(len).max(1)) else {
+                break;
+            };
+            if len < 3 {
+                self.broken = true;
+                break;
+            }
+            if kind == CS_INTERFACE {
+                self.descriptors.extend_from_slice(descriptor);
+            }
+            rest = next;
+        }
+    }
+
+    /// `uvc_parse_streaming`: the first ones of the class that follow each other. The Pico
+    /// iMage webcam has them behind its endpoint.
+    fn look_at_stream(&mut self, own: &[u8], endpoints: &[Vec<u8>]) {
+        let mut rest = own;
+        if own.is_empty() {
+            let is_class = |extra: &Vec<u8>| matches!(extra[..], [_, CS_INTERFACE, _, ..]);
+            self.endpoint = endpoints.iter().position(is_class);
+            rest = self.endpoint.map_or(own, |at| &endpoints[at]);
+        }
+        while let [len, kind, _, ..] = *rest {
+            let Some((descriptor, next)) = rest.split_at_checked(usize::from(len).max(1)) else {
+                break;
+            };
+            if kind == CS_INTERFACE && len >= 3 {
+                self.descriptors.extend_from_slice(descriptor);
+            } else if !self.descriptors.is_empty() {
+                break;
+            }
+            rest = next;
+        }
+        self.left = if self.descriptors.is_empty() {
+            0
+        } else {
+            rest.len()
+        };
+    }
 }
 
 fn interfaces(config: &[u8]) -> Vec<Interface> {
-    let mut found: Vec<Interface> = Vec::new();
-    let mut inside = None;
+    // The number and the subclass of each, and what follows it and its endpoints.
+    let mut found: Vec<(u8, u8, Vec<Vec<u8>>)> = Vec::new();
+    let mut seen = Vec::new();
+    let mut inside = false;
     let mut rest = config;
-    while let [len, kind, ..] = *rest {
+    while let [len @ 2.., kind, ..] = *rest {
         let Some((descriptor, next)) = rest.split_at_checked(usize::from(len)) else {
             break;
         };
-        if len < 2 {
-            break;
-        }
         rest = next;
-        match (kind, descriptor) {
-            (0x04, &[_, _, number, _, _, class, subclass, ..]) => {
-                let there = found.iter().position(|other| other.number == number);
-                inside = match there {
-                    _ if class != USB_CLASS_VIDEO => None,
-                    None => {
-                        found.push(Interface {
-                            number,
-                            subclass,
-                            descriptors: Vec::new(),
-                        });
-                        Some(found.len() - 1)
-                    }
-                    there => there,
-                };
+        if let (0x04, &[_, _, number, _, _, class, subclass, ..]) = (kind, descriptor) {
+            inside = class == USB_CLASS_VIDEO && !seen.contains(&number);
+            seen.push(number);
+            if inside {
+                found.push((number, subclass, alloc::vec![Vec::new()]));
             }
-            (CS_INTERFACE, [_, _, _, ..]) => {
-                if let Some(at) = inside {
-                    found[at].descriptors.extend_from_slice(descriptor);
-                }
+        } else if let Some((_, _, extra)) = found.last_mut().filter(|_| inside) {
+            if kind == 0x05 {
+                extra.push(Vec::new());
+            } else if let Some(last) = extra.last_mut() {
+                last.extend_from_slice(descriptor);
             }
-            _ => {}
         }
     }
+    let found = found.iter();
     found
+        .map(|(number, subclass, extra)| Interface::new(*number, *subclass, extra))
+        .collect()
 }
 
 /// The nodes of the camera with the VideoControl interface `control`, whose
-/// VideoStreaming interfaces are `streaming`.
-fn nodes(control: &Interface, streaming: &[&Interface], story: &mut Story<'_>) -> Vec<Stream> {
+/// VideoStreaming interfaces are `streaming`. `None` if its descriptors make no chain.
+fn nodes(
+    control: &Interface,
+    streaming: &[&Interface],
+    story: &mut Story<'_>,
+) -> Option<Vec<Stream>> {
     let blob = &control.descriptors[..];
-    let Some(mut entities) = entities(blob, control.number, story) else {
+    let entities = entities(blob, control.number, story);
+    let Some(mut entities) = entities.filter(|_| !control.broken) else {
         story.probe(format_args!("Unable to parse UVC descriptors"));
-        return Vec::new();
+        return None;
     };
+    story.status();
     let header = descriptors(blob).find(|d| d[2] == VC_HEADER);
     let mut out: Vec<Stream> = Vec::new();
-    for chain in chains(&mut entities, story) {
+    let chains = chains(&mut entities, story);
+    if chains.is_empty() {
+        return None;
+    }
+    for chain in chains {
         let mut all = header.unwrap_or_default().to_vec();
         for at in &chain {
             let entity = &entities[*at];
@@ -596,19 +673,19 @@ fn nodes(control: &Interface, streaming: &[&Interface], story: &mut Story<'_>) -
             });
         }
     }
-    out
+    Some(out)
 }
 
 /// The cameras of a configuration, with what they stream. One whose descriptors
 /// make no chain streams nothing.
 pub fn cameras(config: &[u8]) -> Vec<Camera> {
-    look(config, &mut Story::default())
+    look(config, None, &mut Story::default())
 }
 
-/// [`cameras`], with `listener` told of what is in the descriptors of device number
-/// `device`, a camera with the quirks `quirks`, and of what is wrong with them.
-pub fn tell_cameras(config: &[u8], device: u8, quirks: u32, listener: Listener<'_>) {
-    look(config, &mut Story::of(device, quirks, listener));
+/// [`cameras`], with `listener` told of what is in the descriptors of the camera with the
+/// VideoControl interface `control`, and of what is wrong with them.
+pub fn tell_camera(config: &[u8], control: u8, camera: Known, listener: Listener<'_>) {
+    look(config, Some(control), &mut Story::of(camera, listener));
 }
 
 /// The subclass of the interface `number`, of whatever class.
@@ -625,16 +702,18 @@ fn subclass(mut config: &[u8], number: u8) -> Option<u8> {
     None
 }
 
-/// What `uvc_parse_standard_control` and `uvc_parse_streaming` find of the interfaces
-/// `names`, of which `claimed` belong to a camera already.
-fn tell_streams(
+/// `uvc_parse_standard_control` for the header of a camera: those of the interfaces `names`
+/// that it streams from. None of them is in `claimed`, which has those of the cameras before
+/// it, and now its own.
+fn claim<'i>(
     config: &[u8],
     names: &[u8],
-    streaming: &[&Interface],
+    streaming: &[&'i Interface],
     claimed: &mut Vec<u8>,
     story: &mut Story<'_>,
-) {
+) -> Vec<&'i Interface> {
     let device = story.device();
+    let mut own = Vec::new();
     for (place, name) in names.iter().enumerate() {
         match subclass(config, *name) {
             None => story.descr(format_args!(
@@ -647,18 +726,26 @@ fn tell_streams(
             }
             Some(USB_VIDEO_SUBCLASS_VIDEOSTREAMING) => {
                 claimed.push(*name);
-                let mut own = streaming.iter().filter(|own| own.number == *name);
-                let descriptors = own.next().map(|own| &own.descriptors[..]);
-                story.formats(*name, descriptors.unwrap_or_default());
+                let mut all = streaming.iter().copied();
+                if let Some(interface) = all.find(|other| other.number == *name) {
+                    if let Some(endpoint) = interface.endpoint {
+                        story.descr(format_args!("trying extra data from endpoint {endpoint}"));
+                    }
+                    story.formats(*name, &interface.descriptors, interface.left);
+                    own.push(interface);
+                }
             }
             Some(_) => story.descr(format_args!(
                 "device {device} interface {name} isn't a video streaming interface"
             )),
         }
     }
+    own
 }
 
-fn look(config: &[u8], story: &mut Story<'_>) -> Vec<Camera> {
+/// The cameras of `config`, with `story` told of the one with the VideoControl interface
+/// `heard`, or of all.
+fn look(config: &[u8], heard: Option<u8>, story: &mut Story<'_>) -> Vec<Camera> {
     let all = interfaces(config);
     let mut claimed = Vec::new();
     let of = |subclass: u8| all.iter().filter(move |other| other.subclass == subclass);
@@ -670,19 +757,25 @@ fn look(config: &[u8], story: &mut Story<'_>) -> Vec<Camera> {
         let names = header.and_then(|h| h.get(12..12 + usize::from(count?)));
         names.unwrap_or_default().to_vec()
     };
-    let cameras = of(USB_VIDEO_SUBCLASS_VIDEOCONTROL).map(|control| {
-        let names = named(control);
-        let of_name = |name: &u8| {
-            let mut streaming = streaming.iter().copied();
-            streaming.find(|other| other.number == *name)
+    let mut cameras = Vec::new();
+    for control in of(USB_VIDEO_SUBCLASS_VIDEOCONTROL) {
+        let mut silence = Story::default();
+        let story = match heard {
+            Some(heard) if heard != control.number => &mut silence,
+            _ => &mut *story,
         };
-        let own: Vec<&Interface> = names.iter().filter_map(of_name).collect();
-        tell_streams(config, &names, &streaming, &mut claimed, story);
-        Camera {
+        let before = claimed.len();
+        let own = claim(config, &named(control), &streaming, &mut claimed, story);
+        let streams = nodes(control, &own, story);
+        if streams.is_none() {
+            // It lets go of them (`uvc_delete`).
+            claimed.truncate(before);
+        }
+        cameras.push(Camera {
             control: control.number,
             descriptors: control.descriptors.clone(),
-            streams: nodes(control, &own, story),
-        }
-    });
-    cameras.collect()
+            streams: streams.unwrap_or_default(),
+        });
+    }
+    cameras
 }

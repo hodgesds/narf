@@ -295,6 +295,15 @@ pub struct FrameMode {
     pub default_frame_interval: u32,
 }
 
+/// `clamp` of Linux, which takes limits the wrong way round too: the last one goes first.
+pub(crate) fn clamp(value: u32, first: u32, last: u32) -> u32 {
+    if value >= last {
+        last
+    } else {
+        value.max(first)
+    }
+}
+
 impl FrameMode {
     /// As `uvc_parse_frame` leaves a frame: no interval is 0, and the default
     /// one is not outside the others.
@@ -311,9 +320,7 @@ impl FrameMode {
             [only] => (Some(*only), Some(*only)),
         };
         if let (Some(first), Some(last)) = (first, last) {
-            if first <= last {
-                self.default_frame_interval = self.default_frame_interval.clamp(first, last);
-            }
+            self.default_frame_interval = clamp(self.default_frame_interval, first, last);
         }
         self
     }

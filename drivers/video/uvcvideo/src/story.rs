@@ -19,7 +19,7 @@ use crate::descriptor::{
 };
 use crate::messages::Flag;
 use crate::quirks::FORCE_Y8;
-use crate::streaming::PixelFmt;
+use crate::streaming::{clamp, PixelFmt};
 
 /// `UVC_VS_STILL_IMAGE_FRAME` and `UVC_VS_FORMAT_MPEG2TS`.
 const STILL_IMAGE_FRAME: u8 = 0x03;
@@ -28,16 +28,23 @@ const FORMAT_MPEG2TS: u8 = 0x0a;
 /// Who hears of it: a line without its line feed, and the bit that it is for.
 pub type Listener<'a> = &'a mut dyn FnMut(Flag, fmt::Arguments<'_>);
 
+/// What is known of a camera beside its descriptors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Known {
+    /// `usb_device::devnum`
+    pub device: u8,
+    pub quirks: u32,
+    /// The address of its status endpoint, if it has one that is listened to.
+    pub status: Option<u8>,
+}
+
 /// What is being told, or nothing if nobody listens.
 #[derive(Default)]
 pub(crate) struct Story<'a> {
     listener: Option<Listener<'a>>,
     /// A line for `PROBE` that is not at its end yet.
     line: String,
-    /// `usb_device::devnum`.
-    device: u8,
-    /// The quirks of the camera.
-    quirks: u32,
+    camera: Known,
 }
 
 /// The bytes of a descriptor from `at` on, 0 for those that it does not have.
@@ -62,17 +69,23 @@ impl fmt::Display for Fourcc {
 }
 
 impl<'a> Story<'a> {
-    pub(crate) fn of(device: u8, quirks: u32, listener: Listener<'a>) -> Self {
+    pub(crate) fn of(camera: Known, listener: Listener<'a>) -> Self {
         Story {
             listener: Some(listener),
             line: String::new(),
-            device,
-            quirks,
+            camera,
         }
     }
 
     pub(crate) fn device(&self) -> u8 {
-        self.device
+        self.camera.device
+    }
+
+    /// The units of the camera are read, and the endpoint comes next (`uvc_parse_control`).
+    pub(crate) fn status(&mut self) {
+        if let Some(address) = self.camera.status {
+            self.descr(format_args!("Found a Status endpoint (addr {address:02x})"));
+        }
     }
 
     /// A line of its own, which ends the one that goes on.
@@ -107,15 +120,15 @@ impl<'a> Story<'a> {
 
     /// Something is wrong with a descriptor of the VideoStreaming interface `number`.
     fn wrong(&mut self, number: u8, what: fmt::Arguments<'_>) {
-        let device = self.device;
+        let device = self.device();
         self.descr(format_args!(
             "device {device} videostreaming interface {number} {what}"
         ));
     }
 
     /// `uvc_parse_streaming`: the formats of the VideoStreaming interface `number` with
-    /// the class-specific descriptors `rest`.
-    pub(crate) fn formats(&mut self, number: u8, mut rest: &[u8]) {
+    /// the class-specific descriptors `rest`, behind which are `left` bytes more.
+    pub(crate) fn formats(&mut self, number: u8, mut rest: &[u8], left: usize) {
         if self.listener.is_none() {
             return;
         }
@@ -169,8 +182,8 @@ impl<'a> Story<'a> {
                 false => behind(rest),
             };
         }
-        if !rest.is_empty() {
-            let left = rest.len();
+        let left = rest.len() + left;
+        if left != 0 {
             self.wrong(
                 number,
                 format_args!("has {left} bytes of trailing descriptor garbage"),
@@ -187,6 +200,9 @@ impl<'a> Story<'a> {
             VS_FORMAT_MJPEG => (11, Some(VS_FRAME_MJPEG)),
             _ => (9, None),
         };
+        if rest.len() < 4 {
+            return None;
+        }
         if rest.len() < least {
             self.wrong(number, format_args!("FORMAT error"));
             return None;
@@ -200,7 +216,7 @@ impl<'a> Story<'a> {
             }
         };
         if kind == VS_FORMAT_DV && rest[8] & 0x7f > 2 {
-            let (device, dv) = (self.device, rest[8]);
+            let (device, dv) = (self.device(), rest[8]);
             self.descr(format_args!(
                 "device {device} videostreaming interface {number}: unknown DV format {dv}"
             ));
@@ -210,7 +226,7 @@ impl<'a> Story<'a> {
         let Some(mut fourcc) = format.v4l2_fourcc() else {
             return Some(behind(rest));
         };
-        let halved = self.quirks & FORCE_Y8 != 0 && format == PixelFmt::Yuyv;
+        let halved = self.camera.quirks & FORCE_Y8 != 0 && format == PixelFmt::Yuyv;
         if halved {
             fourcc = u32::from_le_bytes(*b"GREY");
         }
@@ -240,7 +256,7 @@ impl<'a> Story<'a> {
     }
 
     /// `uvc_parse_frame`. Whether the descriptor has all of it.
-    fn frame(&mut self, kind: u8, factor: u32, frame: &[u8]) -> bool {
+    fn frame(&mut self, kind: u8, factor: u16, frame: &[u8]) -> bool {
         // Where the default interval is, and how many others there are.
         let default = if kind == VS_FRAME_FRAME_BASED { 17 } else { 21 };
         let told = frame.get(default + 4).copied().unwrap_or(0);
@@ -250,13 +266,11 @@ impl<'a> Story<'a> {
         }
         let last = if told == 0 { 1 } else { count - 1 };
         let interval = |at: usize| word(frame, 26 + 4 * at).max(1);
-        // `clamp` of Linux, which takes limits the wrong way round.
-        let default = word(frame, default).max(interval(0));
-        let default = default.min(interval(last));
-        let size = |at: usize| u32::from(u16::from_le_bytes([frame[at], frame[at + 1]]));
+        let default = clamp(word(frame, default), interval(0), interval(last));
+        let size = |at: usize| u16::from_le_bytes([frame[at], frame[at + 1]]);
         self.descr(format_args!(
             "- {}x{} ({}.{} fps)",
-            size(5) * factor,
+            size(5).wrapping_mul(factor),
             size(7),
             10_000_000 / default,
             (100_000_000 / default) % 10

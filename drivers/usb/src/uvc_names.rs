@@ -18,6 +18,7 @@ use narf_drivers_video::uvc::quirks::{
     DISABLE_AUTOSUSPEND, IGNORE_SELECTOR_UNIT, NO_RESET_RESUME, PROBE_EXTRAFIELDS,
     RESTORE_CTRLS_ON_INIT,
 };
+use narf_drivers_video::uvc::story::Known;
 use narf_drivers_video::uvc::topology::{self, Camera};
 
 use crate::usbdev::UsbDev;
@@ -144,7 +145,7 @@ fn units(mut descriptors: &[u8]) -> Vec<u8> {
     ids
 }
 
-/// [`introduce`] for a device that is offered to the loadable driver.
+/// [`introduce`] for each camera of a device that is offered to the loadable driver.
 pub(crate) fn introduce_offered(device: &crate::device::USBDevice, ids: (u16, u16), config: &[u8]) {
     use crate::xhci::PortSpeed;
     let place = (device.controller_id(), device.slot_id());
@@ -152,16 +153,20 @@ pub(crate) fn introduce_offered(device: &crate::device::USBDevice, ids: (u16, u1
     let known = narf_drivers_video::uvc::quirks::lookup(ids.0, ids.1, revision);
     let known = crate::uvc_params::with_forced_quirks(known);
     let high_speed = !matches!(device.speed(), PortSpeed::Low | PortSpeed::Full);
-    introduce(place, config, ids, known.quirks, high_speed);
+    for camera in topology::cameras(config) {
+        introduce(place, config, ids, camera.control, known.quirks, high_speed);
+    }
 }
 
-/// What `uvc_probe` has the log say of the device in slot `slot` with the configuration
-/// `config` before its cameras have nodes: that it is there, whether by its `ids`
-/// (`idVendor`, `idProduct`) or as any camera, and what is in its descriptors.
+/// What `uvc_probe` has the log say of the camera with the VideoControl interface `control`
+/// before it has nodes, for the device in slot `slot` with the configuration `config`: that
+/// it is there, whether by its `ids` (`idVendor`, `idProduct`) or as any camera, and what is
+/// in its descriptors.
 pub(crate) fn introduce(
     (controller, slot): (u8, u8),
     config: &[u8],
     (vendor, product): (u16, u16),
+    control: u8,
     quirks: u32,
     high_speed: bool,
 ) {
@@ -177,7 +182,6 @@ pub(crate) fn introduce(
     };
     let device = crate::usbdev::find(controller, slot);
     let path = device.as_ref().map_or("", |device| device.devpath.as_str());
-    let number = device.as_ref().map_or(0, |device| device.devnum);
     let revision = device.as_ref().map_or(0, |device| device.bcd_device());
     if narf_drivers_video::uvc::quirks::is_listed(vendor, product, revision) {
         tell(
@@ -190,15 +194,23 @@ pub(crate) fn introduce(
             format_args!("Probing generic UVC device {path}"),
         );
     }
-    topology::tell_cameras(config, number, quirks, &mut tell);
-    for camera in topology::cameras(config) {
-        let endpoint = crate::uvc_status::endpoint(config, camera.control, quirks, high_speed);
-        if let Some(endpoint) = endpoint {
-            tell(
-                Flag::Descr,
-                format_args!("Found a Status endpoint (addr {:02x})", endpoint.ep_addr),
-            );
-        }
+    let status = crate::uvc_status::endpoint(config, control, quirks, high_speed);
+    let camera = Known {
+        device: device.as_ref().map_or(0, |device| device.devnum),
+        quirks,
+        status: status.map(|endpoint| endpoint.ep_addr),
+    };
+    topology::tell_camera(config, control, camera, &mut tell);
+}
+
+/// `uvc_ctrl_prune_entity`: which controls the camera with the VideoControl interface
+/// `control` is known not to have, of those that were `removed`.
+pub(crate) fn tell_removed(removed: &[(u8, u8, usize)], control: u8) {
+    for (_, unit, index) in removed.iter().filter(|removed| removed.0 == control) {
+        narf_drivers_video::uvc_dbg!(
+            Control,
+            "{unit}/{index} control is black listed, removing it"
+        );
     }
 }
 
