@@ -11921,7 +11921,8 @@ fn smoke_uvc_requests_have_a_time_limit() -> TestResult {
     let mut limited = core::mem::take(&mut transport.state.lock().limited);
     // The standard requests have no selector.
     limited.retain(|(_, selector, _)| *selector != 0);
-    let (streams, units): (Vec<_>, Vec<_>) = limited.iter().partition(|(unit, ..)| *unit == 0);
+    let (streams, units): (Vec<(u16, u16, u32)>, Vec<_>) =
+        limited.into_iter().partition(|(unit, ..)| *unit == 0);
     if streams.is_empty() || streams.iter().any(|(.., limit)| *limit != streaming) {
         return TestResult::Fail("PROBE has the time that the parameter says");
     }

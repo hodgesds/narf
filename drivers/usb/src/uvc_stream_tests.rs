@@ -153,6 +153,13 @@ fn two_cameras(last: &[u8]) -> Vec<u8> {
     config
 }
 
+/// How many controls the video node `node` has.
+fn controls_of(node: usize) -> Option<usize> {
+    let device = narf_drivers_video::devfs_bridge::get_device(node)?;
+    let controls = device.lock().controls.len();
+    Some(controls)
+}
+
 /// `uvc_register_chains`: each stream has a node, with the controls of its chain,
 /// and streams at an endpoint of its own beside the others.
 fn smoke_uvc_every_stream_has_a_node() -> TestResult {
@@ -168,13 +175,17 @@ fn smoke_uvc_every_stream_has_a_node() -> TestResult {
     if narf_scheduler::block_on(bind) != Ok(alloc::vec![alloc::vec![0, 1], alloc::vec![2]]) {
         return TestResult::Fail("each camera should have a node for each stream");
     }
-    let found: Vec<(u8, u8, usize)> = {
+    let bound: Vec<(u8, u8, usize)> = {
         let devices = UVC_DEVICES.lock();
         let of = devices.iter();
-        of.map(|d| (d.vc_iface, d.vs_iface, d.controls.len()))
+        of.map(|d| (d.vc_iface, d.vs_iface, d.video_node)).collect()
+    };
+    let found: Vec<(u8, u8, Option<usize>)> = {
+        let of = bound.iter();
+        of.map(|&(vc, vs, node)| (vc, vs, controls_of(node)))
             .collect()
     };
-    if found != [(0, 1, 1), (0, 2, 0), (3, 4, 0)] {
+    if found != [(0, 1, Some(1)), (0, 2, Some(0)), (3, 4, Some(0))] {
         return TestResult::Fail("a node should have the controls of its own chain");
     }
     let mut nodes: Vec<usize> = UVC_DEVICES.lock().iter().map(|d| d.video_node).collect();
