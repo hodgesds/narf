@@ -7022,6 +7022,18 @@ fn smoke_fdtable_concurrent_open_close_per_task() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test!(smoke_fdtable_concurrent_open_close_per_task);
 
+/// Poll rounds until `done`, or give up after 5 billion cycles, which is a second
+/// or more. A number of rounds is no limit for a task that another CPU may run:
+/// rounds with nothing to do here are over before that CPU has started.
+#[cfg(target_arch = "x86_64")]
+fn poll_until_or_5g_cycles(done: impl Fn() -> bool) {
+    let start = narf_time::Instant::now();
+    while !done() && narf_time::Instant::now().cycles_since(start) < 5_000_000_000 {
+        narf_scheduler::poll_one_round();
+        core::hint::spin_loop();
+    }
+}
+
 /// Multiple tasks waiting on DIFFERENT IRQ vectors. Each
 /// vector has a single waker slot (per the contract), so each
 /// task gets its own vector. After firing each vector's IRQ,
@@ -7039,13 +7051,14 @@ fn smoke_irq_per_vector_independent_waiters() -> TestResult {
     static COMPLETED: AtomicU32 = AtomicU32::new(0);
     COMPLETED.store(0, Ordering::Release);
 
-    async fn waiter(v: u8) {
-        let _ = narf_interrupts::wait::wait_for_irq(v).await;
+    async fn waiter(wait: narf_interrupts::wait::WaitForIrq) {
+        let _ = wait.await;
         COMPLETED.fetch_add(1, Ordering::AcqRel);
     }
 
+    // The waits count from here, whenever the tasks run first.
     for v in VECTORS.iter().copied() {
-        narf_scheduler::spawn_stackful(waiter(v));
+        narf_scheduler::spawn_stackful(waiter(narf_interrupts::wait::wait_for_irq(v)));
     }
     // Let waiters poll once to register their wakers.
     for _ in 0..4 {
@@ -7056,12 +7069,7 @@ fn smoke_irq_per_vector_independent_waiters() -> TestResult {
     for v in VECTORS.iter().copied() {
         narf_interrupts::dispatch::on_irq(v);
     }
-    for _ in 0..16 {
-        narf_scheduler::poll_one_round();
-        if (COMPLETED.load(Ordering::Acquire) as usize) >= VECTORS.len() {
-            break;
-        }
-    }
+    poll_until_or_5g_cycles(|| COMPLETED.load(Ordering::Acquire) as usize >= VECTORS.len());
     if (COMPLETED.load(Ordering::Acquire) as usize) != VECTORS.len() {
         return TestResult::Fail("a per-vector waiter didn't resolve after its IRQ fired");
     }
@@ -7070,11 +7078,8 @@ fn smoke_irq_per_vector_independent_waiters() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test!(smoke_irq_per_vector_independent_waiters);
 
-/// A pre-armed IRQ (fire_count already advanced) resolves a
-/// freshly-constructed WaitForIrq immediately on first poll if
-/// the baseline check sees the count past the snapshot. Covers
-/// the "IRQ fired between wait construction and first poll"
-/// path.
+/// Interrupts that came before a `WaitForIrq` was made do not resolve it, and one
+/// that comes after does, also when the task that waits has not run yet.
 #[cfg(target_arch = "x86_64")]
 fn smoke_irq_wait_resolves_when_already_fired() -> TestResult {
     use core::sync::atomic::{AtomicBool, Ordering};
@@ -7083,7 +7088,7 @@ fn smoke_irq_wait_resolves_when_already_fired() -> TestResult {
     static DONE: AtomicBool = AtomicBool::new(false);
     DONE.store(false, Ordering::Release);
 
-    // Bump the fire_count BEFORE the waiter is constructed.
+    // Bump the fire_count BEFORE the wait is constructed.
     let pre_baseline = narf_interrupts::dispatch::fire_count(VECTOR);
     narf_interrupts::dispatch::on_irq(VECTOR);
     narf_interrupts::dispatch::on_irq(VECTOR);
@@ -7092,28 +7097,22 @@ fn smoke_irq_wait_resolves_when_already_fired() -> TestResult {
         return TestResult::Fail("on_irq didn't advance fire_count");
     }
 
-    async fn waiter() {
-        // The WaitForIrq snapshots fire_count at construction;
-        // first poll's second baseline-read sees the increment
-        // we made AFTER construction is impossible here, but
-        // since wait_for_irq() snapshots inside the function
-        // body BEFORE the first poll, an already-pre-armed
-        // count means we wait for the NEXT increment.
-        let _ = narf_interrupts::wait::wait_for_irq(VECTOR).await;
+    async fn waiter(wait: narf_interrupts::wait::WaitForIrq) {
+        let _ = wait.await;
         DONE.store(true, Ordering::Release);
     }
 
-    narf_scheduler::spawn_stackful(waiter());
-    // Poll once to register the waker.
+    // The wait counts from here, not from the task's first poll, which may come
+    // before the next interrupt or after it.
+    let wait = narf_interrupts::wait::wait_for_irq(VECTOR);
+    narf_scheduler::spawn_stackful(waiter(wait));
     narf_scheduler::poll_one_round();
+    if DONE.load(Ordering::Acquire) {
+        return TestResult::Fail("an IRQ from before the wait resolved it");
+    }
     // Now fire one more IRQ — waiter must resolve.
     narf_interrupts::dispatch::on_irq(VECTOR);
-    for _ in 0..16 {
-        narf_scheduler::poll_one_round();
-        if DONE.load(Ordering::Acquire) {
-            break;
-        }
-    }
+    poll_until_or_5g_cycles(|| DONE.load(Ordering::Acquire));
     if !DONE.load(Ordering::Acquire) {
         return TestResult::Fail("waiter didn't resolve after subsequent IRQ fire");
     }

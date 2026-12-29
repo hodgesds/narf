@@ -34,18 +34,19 @@
 //!   (power-line frequency, auto exposure), as Linux `uvc_ctrl.c` maps
 //!   them; a menu control accepts only the items its mask lists. The control list is
 //!   built from the device's real PU/CT descriptors at bind (see
-//!   [`crate::uvc::control::supported_controls`]) with ranges read
-//!   from the hardware via GET_MIN/GET_MAX/GET_RES/GET_DEF; when the
-//!   device carries [`ControlOps`] (installed by its class driver),
-//!   G_CTRL/S_CTRL route through them to hardware GET_CUR/SET_CUR
-//!   and a failed transfer fails the ioctl instead of echoing a
-//!   cached value. Devices with no hooks keep cache-only behaviour.
+//!   [`crate::uvc::control::supported_controls`]), and the camera tells the
+//!   range of each when a request first needs it
+//!   (GET_MIN/GET_MAX/GET_RES/GET_DEF). Each has the
+//!   unit and the selector that it is at ([`Place`]), where G_CTRL and S_CTRL
+//!   read and set it ([`ExtensionUnits::query`]), and a failed transfer fails
+//!   the ioctl. The controls of a node without a camera keep what they are
+//!   set to.
 //! - `VIDIOC_G/S/TRY_EXT_CTRLS`, and `V4L2_EVENT_CTRL` with
 //!   `VIDIOC_SUBSCRIBE_EVENT` / `UNSUBSCRIBE_EVENT` / `DQEVENT`.
 //! - `VIDIOC_ENUMINPUT` / `G_INPUT` / `S_INPUT`.
 //! - `VIDIOC_G_PRIORITY` / `S_PRIORITY`.
 //!
-//! ## Linux reference (validated against `/usr/src/linux` v7.0.0-rc3)
+//! ## Linux reference (v7.4)
 //!
 //! - `include/uapi/linux/videodev2.h` — ioctl numbers and struct layouts.
 //! - `include/uapi/asm-generic/ioctl.h` — `_IOC` bit encoding.
@@ -77,7 +78,7 @@ use core::task::Poll;
 
 use narf_filesystem::{
     dma_buf::DmaBufVmap, killable::interruptible, FileOps, FileType, FsError, FsFuture,
-    IoctlContext, MmapLifetime, Mode, Stat, POLL_ERR, POLL_HUP, POLL_IN, POLL_PRI,
+    IoctlContext, MmapLifetime, Mode, Stat, POLL_ERR, POLL_IN, POLL_PRI,
 };
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -85,9 +86,31 @@ use narf_memory::address_space::UserPagePin;
 use narf_memory::frame::{alloc_frame_above_min, free_frame, PhysFrame};
 use narf_memory::PhysAddr;
 
-use crate::devfs_bridge::VideoDevice;
+use crate::devfs_bridge::{controls_of, CameraUse, VideoDevice};
 use crate::uvc::commit::VsProbeCommit;
 use crate::uvc::{ControlId, RawFormat};
+
+#[path = "compat_ioctl32.rs"]
+mod compat32;
+#[path = "control_map.rs"]
+mod control_map;
+#[path = "extension_unit.rs"]
+mod extension_unit;
+#[path = "meta_node.rs"]
+mod meta;
+#[path = "v4l2_names.rs"]
+mod names;
+#[path = "unit_controls.rs"]
+mod unit_controls;
+
+pub use control_map::{map_standard, Mapping};
+pub(crate) use extension_unit::UnitInfo;
+pub use extension_unit::{is_refused, parameter, ExtensionUnit, ExtensionUnits, UnitHookFuture};
+pub(crate) use meta::complete as complete_metadata;
+pub use meta::{deliver_header, MetaStream, V4L2_META_FMT_D4XX, V4L2_META_FMT_UVC_MSXU_1_5};
+pub(crate) use unit_controls::Known;
+pub use unit_controls::{standard_guid, Place, ASK_DEF, ASK_MAX, ASK_MIN, ASK_RES};
+use unit_controls::{Changes, Dirty};
 
 // ── Linux errno values (asm-generic/errno-base.h, errno.h) ─────────────────
 
@@ -102,8 +125,11 @@ const ENOTTY: i64 = 25;
 const ENOMEM: i64 = 12;
 const EACCES: i64 = 13;
 const ERANGE: i64 = 34;
+const ENOSPC: i64 = 28;
 const EBADR: i64 = 53;
 const ENOBUFS: i64 = 105;
+/// The request is made again after the signal. [`dispatch`] says so to the caller.
+const ERESTARTSYS: i64 = 512;
 
 /// Encode a negative errno as the `u64` ioctl return value.
 #[inline]
@@ -188,6 +214,7 @@ const VIDIOC_QUERY_EXT_CTRL: u32 = vidioc(IOC_READ_WRITE, 103, SZ_QUERY_EXT_CTRL
 // ── V4L2 enums / flags (videodev2.h) ───────────────────────────────────────
 
 const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
+const V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE: u32 = 9;
 const V4L2_MEMORY_MMAP: u32 = 1;
 const V4L2_MEMORY_USERPTR: u32 = 2;
 const V4L2_MEMORY_DMABUF: u32 = 4;
@@ -195,6 +222,7 @@ const V4L2_FIELD_NONE: u32 = 1;
 const V4L2_COLORSPACE_SRGB: u32 = 8;
 
 const V4L2_CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
+const V4L2_CAP_META_CAPTURE: u32 = 0x0080_0000;
 const V4L2_CAP_STREAMING: u32 = 0x0400_0000;
 const V4L2_CAP_EXT_PIX_FORMAT: u32 = 0x0020_0000;
 const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000;
@@ -242,15 +270,23 @@ const V4L2_CTRL_TYPE_INTEGER: u32 = 1;
 const V4L2_CTRL_TYPE_BOOLEAN: u32 = 2;
 const V4L2_CTRL_TYPE_MENU: u32 = 3;
 const V4L2_CTRL_TYPE_CTRL_CLASS: u32 = 6;
+const V4L2_CTRL_TYPE_BITMASK: u32 = 8;
+/// The only compound type (`V4L2_CTRL_COMPOUND_TYPES`) that a camera has.
+const V4L2_CTRL_TYPE_RECT: u32 = 0x0107;
 const V4L2_CTRL_FLAG_NEXT_CTRL: u32 = 0x8000_0000;
 const V4L2_CTRL_FLAG_NEXT_COMPOUND: u32 = 0x4000_0000;
+/// `v4l2_queryctrl.flags`: the camera does not tell its limits.
+pub const V4L2_CTRL_FLAG_DISABLED: u32 = 0x0001;
 /// `v4l2_queryctrl.flags`: the control cannot be set.
 pub const V4L2_CTRL_FLAG_READ_ONLY: u32 = 0x0004;
 /// Another control has it, so setting it does nothing.
 const V4L2_CTRL_FLAG_INACTIVE: u32 = 0x0010;
-const V4L2_CTRL_FLAG_WRITE_ONLY: u32 = 0x0040;
+pub const V4L2_CTRL_FLAG_WRITE_ONLY: u32 = 0x0040;
 /// `v4l2_queryctrl.flags`: the camera says itself what the limits are.
 pub const V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX: u32 = 0x1000;
+/// The value is in the memory of the program (`v4l2_ext_control::ptr`).
+pub const V4L2_CTRL_FLAG_HAS_PAYLOAD: u32 = 0x0100;
+
 /// `v4l2_ext_controls.which`, where it is no class of controls.
 const V4L2_CTRL_WHICH_CUR_VAL: u32 = 0;
 const V4L2_CTRL_WHICH_DEF_VAL: u32 = 0x0f00_0000;
@@ -319,6 +355,8 @@ const MAX_BUFFERS: usize = 32;
 const SZ_CAPABILITY: usize = 104;
 const SZ_FMTDESC: usize = 64;
 const SZ_FORMAT: usize = 208;
+/// `struct v4l2_pix_format`.
+const SZ_PIX_FORMAT: usize = 48;
 const SZ_REQUESTBUFFERS: usize = 20;
 const SZ_BUFFER: usize = 88;
 const SZ_STREAMPARM: usize = 204;
@@ -450,9 +488,7 @@ impl PixFormat {
     /// Maximum image size in bytes (`v4l2_pix_format.sizeimage`).
     ///
     /// 2 bytes a pixel for a compressed format; `frame_bytes` also looks at
-    /// what the camera says. No frame is longer than [`MAX_FRAME_BYTES`].
-    ///
-    /// [`MAX_FRAME_BYTES`]: crate::uvc::MAX_FRAME_BYTES
+    /// what the camera says.
     pub fn sizeimage(&self) -> u32 {
         let pixels = u64::from(self.width) * u64::from(self.height);
         let bytes = match self.fourcc {
@@ -461,7 +497,7 @@ impl PixFormat {
             other => RawFormat::named(other)
                 .map_or(pixels.saturating_mul(2), |raw| raw.frame_bytes(pixels)),
         };
-        bytes.min(u64::from(crate::uvc::MAX_FRAME_BYTES)) as u32
+        bytes.min(u64::from(u32::MAX)) as u32
     }
 }
 
@@ -536,9 +572,25 @@ pub struct ControlState {
     /// Menu controls: bit *i* set when item *i* is usable (Linux
     /// `uvc_control_mapping::menu_mask`). 0 for other types.
     pub menu_mask: u64,
+    /// The requests by which the camera tells the limits and the default, [`ASK_DEF`] and
+    /// the like. The first request of a program that needs them has them sent. 0 if they
+    /// stand here.
+    pub asks: u8,
     /// Menu controls: item names indexed by value. Empty for other types.
     pub menu: &'static [&'static str],
+    /// The bits of GET_INFO that no flag stands for: [`INFO_AUTO_UPDATE`] and
+    /// [`INFO_ASYNCHRONOUS`].
+    pub info: u8,
+    /// Where the camera has it. `None` for a control of a node without a camera, whose
+    /// value is `value`.
+    pub place: Option<Place>,
 }
+
+/// `UVC_CONTROL_CAP_AUTOUPDATE`: the camera changes the control by itself.
+pub const INFO_AUTO_UPDATE: u8 = 1 << 3;
+/// `UVC_CONTROL_CAP_ASYNCHRONOUS`: the camera takes its time to set the control,
+/// and says at its status endpoint when it has.
+pub const INFO_ASYNCHRONOUS: u8 = 1 << 4;
 
 impl ControlState {
     /// An integer control with no flags.
@@ -562,32 +614,69 @@ impl ControlState {
             default,
             value,
             menu_mask: 0,
+            asks: 0,
             menu: &[],
+            info: 0,
+            place: None,
         }
     }
 
-    /// Validate a value an application sets, as Linux `uvc_ctrl_clamp()`
-    /// does: integers go to the nearest step and booleans to 0 or 1, both
-    /// within the limits; a menu value outside `[min, max]` fails `ERANGE`
-    /// and one whose item the mask leaves out fails `EINVAL`. `Err`
-    /// carries the positive errno.
+    /// This control as control `control` of the standard, in unit `unit`.
+    pub fn of(mut self, unit: u8, control: ControlId) -> Self {
+        self.place = Some(Place::standard(unit, control));
+        self
+    }
+
+    /// `uvc_ctrl_clamp`: the value that the control gets for `value`. An integer goes to
+    /// the nearest step and then into the limits, and a boolean is 0 or 1. An item that
+    /// UVC does not give the menu is `ERANGE`, and one that this camera lacks `EINVAL`.
+    /// `Err` carries the positive errno.
     pub fn validate(&self, value: i32) -> Result<i32, i64> {
         match self.ctrl_type {
             V4L2_CTRL_TYPE_MENU => {
-                if value < self.min || value > self.max {
+                // The camera says which modes of the auto exposure it has.
+                let told = standard_of(self) == Some(ControlId::AeMode);
+                let items = if told { 0b1111 } else { self.menu_mask };
+                let item = value as u32;
+                if value < 0
+                    || items == 0
+                    || !(items.trailing_zeros()..=items.ilog2()).contains(&item)
+                {
                     return Err(ERANGE);
                 }
-                if !(0..64).contains(&value) || self.menu_mask & (1u64 << value) == 0 {
+                if self.menu_mask & (1u64 << item) == 0 {
                     return Err(EINVAL);
                 }
                 Ok(value)
             }
             V4L2_CTRL_TYPE_BOOLEAN => Ok(value.clamp(0, 1)),
+            V4L2_CTRL_TYPE_BITMASK => Ok(value & self.max),
+            V4L2_CTRL_TYPE_RECT => Ok(value),
             _ => {
-                let (min, step) = (i64::from(self.min), i64::from(self.step.max(1)));
-                let steps = (i64::from(value.clamp(self.min, self.max)) - min + step / 2) / step;
-                Ok((min + steps * step).min(i64::from(self.max)) as i32)
+                let signed = standard_of(self).is_none_or(ControlId::is_signed);
+                Ok(self.nearest(signed, value))
             }
+        }
+    }
+
+    /// The nearest step to `value` within the limits. If these are the wrong way round,
+    /// a value goes to one of them as with Linux's `clamp()`.
+    fn nearest(&self, signed: bool, value: i32) -> i32 {
+        let (min, max) = (self.min, self.max);
+        let step = (self.step as u32).max(1);
+        // `DIV_ROUND_CLOSEST` of numbers without a sign.
+        let above = value.wrapping_sub(min) as u32;
+        let steps = above.wrapping_add(step / 2) / step;
+        let value = min.wrapping_add(steps.wrapping_mul(step) as i32);
+        let (over, under) = if signed {
+            (value >= max, value <= min)
+        } else {
+            (value as u32 >= max as u32, value as u32 <= min as u32)
+        };
+        match (over, under) {
+            (true, _) => max,
+            (false, true) => min,
+            _ => value,
         }
     }
 
@@ -604,6 +693,11 @@ impl ControlState {
         }
         self.menu.get(index as usize).copied()
     }
+}
+
+/// `uvc_map_get_name`: what V4L2 calls its standard control `id`.
+pub fn control_name(id: u32) -> &'static str {
+    names::control(id).unwrap_or("Unknown Control")
 }
 
 /// Future returned by a [`StreamOps`] hook. `Err` carries the positive
@@ -647,44 +741,6 @@ pub struct StreamOps {
     pub stop: fn(node: usize) -> StreamHookFuture,
 }
 
-/// Future returned by a [`ControlOps`] hook. `Ok` carries the
-/// device-confirmed value; `Err` carries the positive Linux errno
-/// the ioctl fails with (e.g. `EIO` when the device rejects or
-/// cannot complete the control transfer).
-pub type ControlHookFuture = Pin<Box<dyn Future<Output = Result<i32, i64>> + Send>>;
-
-/// Hardware control hooks for a video device, installed by the class
-/// driver that owns the hardware (e.g. the USB Video Class driver in
-/// `narf-drivers-usb`) via
-/// [`crate::devfs_bridge::set_control_ops`], alongside the
-/// descriptor-built control list installed via
-/// [`crate::devfs_bridge::set_controls`].
-///
-/// The contract:
-///
-/// - `get` issues a UVC GET_CUR for the control with V4L2 id `id`
-///   (routed through `uvc::control::route_control` to the owning
-///   Processing Unit / Camera Terminal) and returns the
-///   device-reported value. It is awaited by `VIDIOC_G_CTRL` and
-///   `VIDIOC_G_EXT_CTRLS` *before* the cached value is reported;
-///   an `Err` fails the ioctl with that errno and the cache is left
-///   untouched.
-/// - `set` clamps `value` into the descriptor-reported range first
-///   (the V4L2 layer does that before calling), issues a UVC
-///   SET_CUR, and returns the device-confirmed value. It is awaited
-///   by `VIDIOC_S_CTRL` / `VIDIOC_S_EXT_CTRLS`; an `Err` fails the
-///   ioctl and the cache is left untouched — a failed SET_CUR must
-///   never echo a value the hardware never took (that silent lie is
-///   what #809 removes).
-///
-/// Devices with no hooks keep the historical cache-only behaviour
-/// (synthetic/fixture nodes with no hardware behind them).
-#[derive(Copy, Clone, Debug)]
-pub struct ControlOps {
-    pub get: fn(node: usize, id: u32) -> ControlHookFuture,
-    pub set: fn(node: usize, id: u32, value: i32) -> ControlHookFuture,
-}
-
 /// A change of a control that a file has not heard of yet (`v4l2_kevent`).
 #[derive(Debug)]
 struct EventRecord {
@@ -710,7 +766,7 @@ struct Subscription {
 #[derive(Debug)]
 pub struct FdEvents {
     subs: Vec<Subscription>,
-    /// Number of the next event.
+    /// Number of the last event, the first being 1.
     seq: u32,
     /// `enum v4l2_priority`, see [`VideoDevice::opens`].
     pub(crate) priority: u32,
@@ -731,7 +787,12 @@ impl FdEvents {
         Self::default()
     }
 
-    /// Whether the file waits for events at all.
+    /// Whether the file subscribed to control `id`.
+    fn hears(&self, id: u32) -> bool {
+        self.subs.iter().any(|sub| sub.id == id)
+    }
+
+    /// Whether the file subscribed to any event.
     pub fn has_subscriptions(&self) -> bool {
         !self.subs.is_empty()
     }
@@ -755,22 +816,22 @@ impl FdEvents {
             let changes = rd_u32(&old.payload, 0) | rd_u32(&payload, 0);
             wr_u32(&mut payload, 0, changes);
         }
+        self.seq = self.seq.wrapping_add(1);
         sub.pending = Some(EventRecord {
             seq: self.seq,
             at_ns: narf_time::monotonic_ns(),
             payload,
         });
-        self.seq = self.seq.wrapping_add(1);
     }
 
     /// The oldest event, the control it is about, and how many there are
     /// after it.
     fn dequeue(&mut self) -> Option<(u32, EventRecord, u32)> {
         // Numbers go round, so the oldest is the one furthest back.
-        let next = self.seq;
+        let last = self.seq;
         let age = |sub: &&mut Subscription| {
             let event = sub.pending.as_ref();
-            event.map(|event| next.wrapping_sub(event.seq))
+            event.map(|event| last.wrapping_sub(event.seq))
         };
         let waiting = self.subs.iter_mut().filter(|sub| sub.pending.is_some());
         let sub = waiting.max_by_key(age)?;
@@ -825,11 +886,12 @@ pub struct V4l2Buffer {
     /// The memory of an MMAP buffer.
     pub own: Option<Arc<PoolFrames>>,
     /// The pages of a USERPTR buffer.
-    pins: Vec<UserPagePin>,
+    pub(crate) pins: Vec<UserPagePin>,
     /// The dma-buf that a DMABUF buffer captures into.
     import: Option<Import>,
-    /// The last frame did not get into the buffer (`VB2_BUF_STATE_ERROR`).
-    failed: bool,
+    /// The last frame is damaged, or did not get into the buffer
+    /// (`VB2_BUF_STATE_ERROR`).
+    pub(crate) failed: bool,
 }
 
 /// `frames` as a list, if there is memory for it.
@@ -846,21 +908,52 @@ fn frame_list(frames: impl ExactSizeIterator<Item = PhysFrame>) -> Option<Vec<Ph
 pub struct PoolFrames(Vec<PhysFrame>);
 
 impl PoolFrames {
-    /// `pages` zeroed pages.
-    fn alloc(pages: usize) -> Option<Arc<Self>> {
+    /// Room for `pages` pages, if there is as much RAM as that at all (`vmalloc`).
+    fn with_room(pages: usize) -> Option<Self> {
+        if pages > narf_memory::frame::stats().total {
+            return None;
+        }
         let mut pool = Self(Vec::new());
         pool.0.try_reserve_exact(pages).ok()?;
+        Some(pool)
+    }
+
+    /// Add `pages` zeroed pages, for which there is room. `false` if there is no
+    /// memory for them.
+    fn grow(&mut self, pages: usize) -> bool {
         for _ in 0..pages {
             narf_memory::reclaim::make_room_first(narf_memory::reclaim::RoomFor::Task);
-            let frame = alloc_frame_above_min().ok()?;
+            let Ok(frame) = alloc_frame_above_min() else {
+                return false;
+            };
             // SAFETY: the frame is new and nobody else's; its direct-map
             // pointer is a writable kernel VA for the whole page.
             unsafe {
                 core::ptr::write_bytes(frame.start_address().kernel_mut_ptr::<u8>(), 0, PAGE);
             }
-            pool.0.push(frame);
+            self.0.push(frame);
         }
-        Some(Arc::new(pool))
+        true
+    }
+
+    /// The memory of a buffer of `length` bytes. `cleared` counts the pages since
+    /// others got to run.
+    async fn alloc(length: u32, cleared: &mut usize) -> Option<Self> {
+        const AT_ONCE: usize = 4096;
+        let pages = (length as usize).div_ceil(PAGE);
+        let mut pool = Self::with_room(pages)?;
+        while pool.0.len() < pages {
+            if *cleared >= AT_ONCE {
+                *cleared = 0;
+                narf_scheduler::yield_now().await;
+            }
+            let now = (pages - pool.0.len()).min(AT_ONCE - *cleared);
+            if !pool.grow(now) {
+                return None;
+            }
+            *cleared += now;
+        }
+        Some(pool)
     }
 }
 
@@ -923,16 +1016,31 @@ async fn import_dmabuf(file: Arc<dyn FileOps>, len: usize) -> Option<(Vec<PhysFr
     Some((frames, import))
 }
 
+impl VideoDevice {
+    /// What the application that mapped `control` said of it.
+    fn mapping_of(&self, control: &ControlState) -> Option<Arc<Mapping>> {
+        self.mappings.iter().find(|m| m.is(control)).cloned()
+    }
+
+    /// The `enum v4l2_buf_type` of the node's queue.
+    pub(crate) fn buf_type(&self) -> u32 {
+        match self.meta {
+            Some(_) => meta::V4L2_BUF_TYPE_META_CAPTURE,
+            None => V4L2_BUF_TYPE_VIDEO_CAPTURE,
+        }
+    }
+}
+
 impl V4l2Buffer {
-    /// The buffer at `index` of a queue, of `length` bytes. `None` if there is
-    /// no memory for an MMAP buffer; the others get theirs with QBUF.
-    fn new(index: usize, memory: u32, length: u32) -> Option<Self> {
+    /// The buffer at `index` of a queue, of `length` bytes. An MMAP buffer has the
+    /// memory `pool`; the others get theirs with QBUF. `None` if there is no
+    /// memory for it.
+    fn new(index: usize, memory: u32, length: u32, pool: Option<PoolFrames>) -> Option<Self> {
         let mut own = None;
         let mut frames = Vec::new();
-        if memory == V4L2_MEMORY_MMAP {
-            let pool = PoolFrames::alloc((length as usize).div_ceil(PAGE))?;
+        if let Some(pool) = pool {
             frames = frame_list(pool.0.iter().copied())?;
-            own = Some(pool);
+            own = Some(Arc::new(pool));
         }
         Some(V4l2Buffer {
             frames,
@@ -964,6 +1072,28 @@ impl V4l2Buffer {
         self.state = QState::Dequeued;
         self.prepared = false;
         self.failed = false;
+    }
+
+    /// `__vb2_buf_userptr_put` and `__vb2_buf_dmabuf_put` after new memory was
+    /// refused: the buffer has none. The caller lets go of what it had without the
+    /// device lock, see [`Import`].
+    fn give_up_memory(&mut self) -> Memory {
+        if self.memory == V4L2_MEMORY_DMABUF && self.import.is_none() {
+            return Memory::default();
+        }
+        Memory {
+            m: core::mem::take(&mut self.m),
+            offset: core::mem::take(&mut self.offset),
+            length: core::mem::take(&mut self.length),
+            frames: core::mem::take(&mut self.frames),
+            pins: core::mem::take(&mut self.pins),
+            import: self.import.take(),
+        }
+    }
+
+    /// Whether the memory is somebody else's dma-buf.
+    pub(crate) fn is_imported(&self) -> bool {
+        self.import.is_some()
     }
 
     /// `vb2_buffer_in_use`: whether anybody but the pool uses the memory.
@@ -1077,6 +1207,7 @@ fn pixelfmt_fourcc(p: crate::uvc::PixelFmt) -> Option<(u32, &'static str, bool)>
         PixelFmt::Raw(raw) => (raw.fourcc, raw.description, false),
         PixelFmt::FrameBased => (fourcc(b'H', b'2', b'6', b'4'), "H.264", true),
         PixelFmt::Hevc => (fourcc(b'H', b'E', b'V', b'C'), "HEVC", true),
+        PixelFmt::Dv => (fourcc(b'd', b'v', b's', b'd'), "1394", true),
         // Stream-based transports have no V4L2 fourcc (#2524,
         // Linux parity): Linux `uvc_parse_format()`
         // (`drivers/media/usb/uvc/uvc_driver.c`) rejects
@@ -1170,21 +1301,24 @@ pub fn fraction_to_interval(numerator: u32, denominator: u32) -> u32 {
 pub const DEFAULT_FRAME_INTERVAL: u32 = 333_333;
 
 /// `uvc_try_frame_interval`: the interval a frame size supports nearest
-/// `want`. A discrete list answers its closest entry (the later one on a tie,
-/// as Linux's walk does), a continuous range clamps `want` into it and rounds
-/// to the nearest step.
+/// `want`. A discrete list, which cameras sort, is walked for as long as it comes
+/// closer (the later one on a tie). A continuous range answers the nearest step from
+/// its start, up to its end; what is asked for before the start is the camera's to
+/// correct.
 pub fn nearest_frame_interval(size: &FrameSize, want: u32) -> u32 {
     if let Some((min, max, step)) = size.continuous {
-        let clamped = want.clamp(min, max);
-        if step == 0 {
-            return clamped;
-        }
-        let steps = (u64::from(clamped - min) + u64::from(step) / 2) / u64::from(step);
-        return (u64::from(min) + steps * u64::from(step)).min(u64::from(max)) as u32;
+        let step = step.max(1);
+        let steps = want.wrapping_sub(min).wrapping_add(step / 2) / step;
+        return steps.wrapping_mul(step).wrapping_add(min).min(max);
     }
-    let intervals = size.intervals.iter().rev().copied();
-    let nearest = intervals.min_by_key(|interval| interval.abs_diff(want));
-    nearest.unwrap_or(size.default_interval)
+    let (mut nearest, mut distance) = (size.default_interval, u32::MAX);
+    for &interval in &size.intervals {
+        if interval.abs_diff(want) > distance {
+            break;
+        }
+        (nearest, distance) = (interval, interval.abs_diff(want));
+    }
+    nearest
 }
 
 /// What to ask a camera for to get frames of `size` in `format`: those three
@@ -1346,6 +1480,9 @@ pub(crate) fn release(
             return;
         }
         let ops = g.stream_ops.filter(|_| g.streaming);
+        if g.streaming {
+            g.stats.stop(narf_time::monotonic_ns());
+        }
         let stop = ops.map(|ops| (ops.stop, g.index));
         g.cancel_queue();
         let buffers = core::mem::take(&mut g.buffers);
@@ -1543,7 +1680,8 @@ fn expbuf(
 /// Mirrors `video_usercopy`: copy the `_IOC_SIZE(cmd)` user struct into a
 /// kernel staging buffer (when the command carries a write direction), run the
 /// handler against it, then copy it back out (when the command carries a read
-/// direction and the handler succeeded).
+/// direction and the handler succeeded). A 32-bit caller's structures are
+/// converted on the way ([`compat32`]).
 ///
 /// Returns `Ok(0)` on success, `Ok(-errno as u64)` for a V4L2-level failure,
 /// or propagates [`FsError::BadAddress`] (→ `EFAULT`) on a user-pointer fault.
@@ -1554,20 +1692,55 @@ pub fn dispatch<'a>(
     ctx: &'a dyn IoctlContext,
     events: Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> FsFuture<'a, u64> {
-    let request = async move {
+    // In a box of its own: it is too large to be moved about on the stack.
+    let request = Box::pin(async move {
         // An unplugged camera answers nothing (v4l2-dev.c: `v4l2_ioctl`
         // returns -ENODEV once the video device is unregistered).
         if dev.lock().disconnected {
             return Ok(errno(ENODEV));
         }
+        // `v4l2_translate_cmd`
+        let asked = cmd;
+        let cmd = if ctx.in_compat_syscall() {
+            compat32::translate(asked)
+        } else {
+            asked
+        };
+        let asks_camera = asks_camera(cmd) && dev.lock().meta.is_none();
+        let _use = asks_camera.then(|| CameraUse::of(&dev));
+        // The nodes of a chain have their controls together.
+        let chain = controls_of(&dev);
+        if let Some(answer) = extension_unit::ctrl_query(&chain, cmd, arg, ctx).await? {
+            return Ok(answer);
+        }
+        if let Some(answer) = control_map::ctrl_map(&chain, cmd, arg, ctx).await? {
+            return Ok(answer);
+        }
         let dir = ioc_dir(cmd);
         let mut buf = vec![0u8; ioc_size(cmd)];
         if dir & IOC_WRITE != 0 {
-            ctx.read(arg, &mut buf)?;
+            let input = copied_in(cmd);
+            if cmd == asked {
+                ctx.read(arg, &mut buf[..input])?;
+            } else {
+                let read = compat32::get(ctx, arg, asked, &mut buf)?;
+                if read != 0 {
+                    return Ok(read);
+                }
+                buf[input..].fill(0);
+            }
+        }
+        let refused = check_array(ctx, cmd, &buf)?;
+        if refused != 0 {
+            return Ok(refused);
+        }
+
+        if dev.lock().meta.is_some() && !meta::knows(cmd) {
+            return Ok(errno(ENOTTY));
         }
 
         if is_control_request(cmd) {
-            wait_for_controls(&dev).await;
+            wait_for_controls(&chain).await;
         }
         let queue_lock = dev.lock().queue_lock.clone();
         let turn = if changes_queue(cmd) {
@@ -1590,19 +1763,112 @@ pub fn dispatch<'a>(
         if is_queue_request(cmd) {
             wait_for_release(&dev).await;
         }
-        let ret = handle(&dev, cmd, &mut buf, arg, ctx, &events).await?;
+        let ret = if is_control_request(cmd) {
+            handle_control(&chain, cmd, &mut buf, ctx, &events).await?
+        } else {
+            handle(&dev, cmd, &mut buf, ctx, &events).await?
+        };
         // The caller's memory may take a while to come.
         drop(turn);
+        if ret == errno(ERESTARTSYS) {
+            return Err(FsError::Restart);
+        }
 
-        if ret == 0 && dir & IOC_READ != 0 {
-            ctx.write(arg, &buf)?;
+        let answers = ret == 0 || is_ext_ctrls(cmd) && ret != errno(ENOTTY);
+        if dir & IOC_READ != 0 && answers {
+            if cmd == asked {
+                ctx.write(arg, &buf)?;
+            } else {
+                compat32::put(ctx, arg, asked, &buf)?;
+            }
         }
         Ok::<u64, FsError>(ret)
-    };
+    });
     // The capture pump fills the buffers that a request sets up, and the
     // class driver takes the device away: what a request leaves in the
     // device is shared memory.
     Box::pin(narf_lib::shared_alloc::SharedAllocFuture::new(request))
+}
+
+/// `uvc_v4l2_unlocked_ioctl`: the requests that may ask the camera for something.
+/// Streaming is a use of its own.
+fn asks_camera(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        control_map::UVCIOC_CTRL_MAP
+            | control_map::UVCIOC_CTRL_MAP32
+            | extension_unit::UVCIOC_CTRL_QUERY
+            | extension_unit::UVCIOC_CTRL_QUERY32
+            | VIDIOC_G_CTRL
+            | VIDIOC_G_EXT_CTRLS
+            | VIDIOC_G_INPUT
+            | VIDIOC_QUERYCTRL
+            | VIDIOC_QUERYMENU
+            | VIDIOC_QUERY_EXT_CTRL
+            | VIDIOC_S_CTRL
+            | VIDIOC_S_EXT_CTRLS
+            | VIDIOC_S_FMT
+            | VIDIOC_S_INPUT
+            | VIDIOC_S_PARM
+            | VIDIOC_TRY_EXT_CTRLS
+            | VIDIOC_TRY_FMT
+    )
+}
+
+/// The requests with `INFO_FL_ALWAYS_COPY` that a camera has: the application
+/// gets `error_idx` when they fail.
+fn is_ext_ctrls(cmd: u32) -> bool {
+    matches!(
+        cmd,
+        VIDIOC_G_EXT_CTRLS | VIDIOC_S_EXT_CTRLS | VIDIOC_TRY_EXT_CTRLS
+    )
+}
+
+/// `INFO_FL_CLEAR`: how much of its structure a request takes from the caller.
+/// The rest is for the answer and starts as zeros.
+fn copied_in(cmd: u32) -> usize {
+    match cmd {
+        VIDIOC_QUERYBUF => 76,               // up to length
+        VIDIOC_EXPBUF => 16,                 // up to flags
+        VIDIOC_G_PARM => 4,                  // type
+        VIDIOC_ENUMINPUT => 4,               // index
+        VIDIOC_G_CTRL => 4,                  // id
+        VIDIOC_QUERYCTRL => 4,               // id
+        VIDIOC_QUERY_EXT_CTRL => 4,          // id
+        VIDIOC_QUERYMENU => 8,               // up to index
+        VIDIOC_CROPCAP | VIDIOC_G_CROP => 4, // type
+        VIDIOC_G_SELECTION => 28,            // up to r
+        VIDIOC_ENUM_FRAMESIZES => 8,         // up to pixel_format
+        VIDIOC_ENUM_FRAMEINTERVALS => 16,    // up to height
+        _ => ioc_size(cmd),
+    }
+}
+
+/// `check_array_args`: the array that the structure `b` of a request points to
+/// has a limit, and has to be there. The planes of a multi-planar buffer are looked
+/// at before the queue, which has none, refuses the buffer. [`ext_ctrls`] reads the
+/// controls itself.
+fn check_array(ctx: &dyn IoctlContext, cmd: u32, b: &[u8]) -> Result<u64, FsError> {
+    const VIDEO_MAX_PLANES: usize = 8;
+    if is_ext_ctrls(cmd) && rd_u32(b, 4) > V4L2_CID_MAX_CTRLS {
+        return Ok(errno(EINVAL));
+    }
+    if matches!(
+        cmd,
+        VIDIOC_PREPARE_BUF | VIDIOC_QUERYBUF | VIDIOC_QBUF | VIDIOC_DQBUF
+    ) && matches!(rd_u32(b, 4), 9 | 10)
+    {
+        let planes = rd_u32(b, 72) as usize;
+        if planes > VIDEO_MAX_PLANES {
+            return Ok(errno(EINVAL));
+        }
+        // `struct v4l2_plane`, and `struct v4l2_plane32`.
+        let size = if ctx.in_compat_syscall() { 60 } else { 64 };
+        if planes != 0 {
+            ctx.read(rd_u64(b, 64), &mut vec![0u8; planes * size])?;
+        }
+    }
+    Ok(0)
 }
 
 /// The requests with `INFO_FL_PRIO`: those that change what others see.
@@ -1632,10 +1898,11 @@ fn s_priority(
     if !(V4L2_PRIORITY_BACKGROUND..=V4L2_PRIORITY_RECORD).contains(&new) {
         return errno(EINVAL);
     }
-    let mut g = dev.lock();
+    let opens = dev.lock().opens.clone();
+    let mut opens = opens.lock();
     let old = core::mem::replace(&mut events.lock().priority, new);
-    g.opens[old as usize] = g.opens[old as usize].saturating_sub(1);
-    g.opens[new as usize] += 1;
+    opens[old as usize] = opens[old as usize].saturating_sub(1);
+    opens[new as usize] += 1;
     0
 }
 
@@ -1676,6 +1943,29 @@ async fn wait_for_controls(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) {
     }
 }
 
+/// Run one request of [`is_control_request`], for which `dev` is the node that has the
+/// controls of the chain ([`controls_of`]).
+async fn handle_control(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    cmd: u32,
+    b: &mut [u8],
+    ctx: &dyn IoctlContext,
+    events: &Arc<IrqSafeSpinLock<FdEvents>>,
+) -> Result<u64, FsError> {
+    Ok(match cmd {
+        VIDIOC_G_CTRL => one_ctrl(dev, b, ctx, ExtCtrlOp::Get, events).await,
+        VIDIOC_S_CTRL => one_ctrl(dev, b, ctx, ExtCtrlOp::Set, events).await,
+        VIDIOC_QUERYCTRL => queryctrl(dev, b).await,
+        VIDIOC_QUERY_EXT_CTRL => query_ext_ctrl(dev, b).await,
+        VIDIOC_QUERYMENU => querymenu(dev, b).await,
+        VIDIOC_G_EXT_CTRLS => ext_ctrls(dev, b, ctx, ExtCtrlOp::Get, events).await?,
+        VIDIOC_S_EXT_CTRLS => ext_ctrls(dev, b, ctx, ExtCtrlOp::Set, events).await?,
+        VIDIOC_TRY_EXT_CTRLS => ext_ctrls(dev, b, ctx, ExtCtrlOp::Try, events).await?,
+        VIDIOC_SUBSCRIBE_EVENT => subscribe_event(dev, b, events).await,
+        _ => errno(ENOTTY),
+    })
+}
+
 /// Run one request against the staging buffer `b`, which has already been
 /// copied in (if the command carries a write direction). The handler fills `b`
 /// in place for copy-out.
@@ -1683,11 +1973,11 @@ async fn handle(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     cmd: u32,
     b: &mut [u8],
-    arg: u64,
     ctx: &dyn IoctlContext,
     events: &Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> Result<u64, FsError> {
-    // `check_fmt`: a camera has the single-planar capture queue alone.
+    // `check_fmt`: a node has one queue, the single-planar one for video.
+    let own_type = dev.lock().buf_type();
     let buf_type = match cmd {
         VIDIOC_ENUM_FMT | VIDIOC_QUERYBUF | VIDIOC_PREPARE_BUF | VIDIOC_QBUF | VIDIOC_DQBUF
         | VIDIOC_REQBUFS => 4,
@@ -1696,8 +1986,15 @@ async fn handle(
         | VIDIOC_CROPCAP | VIDIOC_G_SELECTION => 0,
         _ => usize::MAX,
     };
-    if buf_type != usize::MAX && rd_u32(b, buf_type) != V4L2_BUF_TYPE_VIDEO_CAPTURE {
-        return Ok(errno(EINVAL));
+    if buf_type != usize::MAX {
+        // `v4l_g_selection` and `v4l_cropcap` take the multi-planar type for the
+        // other one, and leave it in the answer.
+        let either = matches!(cmd, VIDIOC_CROPCAP | VIDIOC_G_SELECTION);
+        match rd_u32(b, buf_type) {
+            asked if asked == own_type => {}
+            V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE if either => {}
+            _ => return Ok(errno(EINVAL)),
+        }
     }
     // `vb2_ioctl_qbuf` and its like. QUERYBUF is for everybody, and REQBUFS and
     // CREATE_BUFS look at their arguments first.
@@ -1715,6 +2012,11 @@ async fn handle(
     }
     Ok(match cmd {
         VIDIOC_QUERYCAP => query_cap(dev, b),
+        VIDIOC_ENUM_FMT | VIDIOC_G_FMT | VIDIOC_S_FMT | VIDIOC_TRY_FMT
+            if own_type == meta::V4L2_BUF_TYPE_META_CAPTURE =>
+        {
+            meta::format(dev, cmd, b)
+        }
         VIDIOC_ENUM_FMT => enum_fmt(dev, b),
         VIDIOC_G_FMT => g_fmt(dev, b),
         VIDIOC_S_FMT => s_fmt(dev, b, true).await,
@@ -1732,15 +2034,6 @@ async fn handle(
         VIDIOC_STREAMOFF => streamon(dev, b, false).await,
         VIDIOC_G_PARM => g_parm(dev, b),
         VIDIOC_S_PARM => s_parm(dev, b).await,
-        VIDIOC_G_CTRL => one_ctrl(dev, b, ExtCtrlOp::Get, events).await,
-        VIDIOC_S_CTRL => one_ctrl(dev, b, ExtCtrlOp::Set, events).await,
-        VIDIOC_QUERYCTRL => queryctrl(dev, b),
-        VIDIOC_QUERY_EXT_CTRL => query_ext_ctrl(dev, b),
-        VIDIOC_QUERYMENU => querymenu(dev, b),
-        VIDIOC_G_EXT_CTRLS => ext_ctrls(dev, b, arg, ctx, ExtCtrlOp::Get, events).await?,
-        VIDIOC_S_EXT_CTRLS => ext_ctrls(dev, b, arg, ctx, ExtCtrlOp::Set, events).await?,
-        VIDIOC_TRY_EXT_CTRLS => ext_ctrls(dev, b, arg, ctx, ExtCtrlOp::Try, events).await?,
-        VIDIOC_SUBSCRIBE_EVENT => subscribe_event(dev, b, events),
         VIDIOC_UNSUBSCRIBE_EVENT => unsubscribe_event(b, events),
         VIDIOC_DQEVENT => dqevent(dev, b, ctx, events).await?,
         VIDIOC_G_PRIORITY => {
@@ -1752,26 +2045,43 @@ async fn handle(
         // `v4l_g_crop` asks for the crop rectangle, see `g_selection`.
         VIDIOC_G_CROP => errno(EINVAL),
         VIDIOC_G_SELECTION => g_selection(dev, b),
-        VIDIOC_ENUMINPUT => enuminput(b),
-        VIDIOC_G_INPUT => g_input(b),
-        VIDIOC_S_INPUT => s_input(dev, b),
+        VIDIOC_ENUMINPUT => enuminput(dev, b),
+        VIDIOC_G_INPUT => g_input(dev, b).await,
+        VIDIOC_S_INPUT => s_input(dev, b).await,
         _ => errno(ENOTTY),
     })
 }
 
 fn query_cap(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
-    let (name, idx) = {
+    let (name, bus, is_meta, has_meta) = {
         let g = dev.lock();
-        (g.name.clone(), g.index)
+        let is_meta = g.meta.is_some();
+        (
+            g.name.clone(),
+            match g.camera.bus_info.as_str() {
+                "" => alloc::format!("usb-narf-{}", g.index),
+                known => known.into(),
+            },
+            is_meta,
+            is_meta || g.meta_node.is_some(),
+        )
     };
     wr_cstr(b, 0, 16, "uvcvideo"); // driver[16]
     wr_cstr(b, 16, 32, &name); // card[32]
-    let bus = alloc::format!("usb-narf-{}", idx);
     wr_cstr(b, 48, 32, &bus); // bus_info[32]
     wr_u32(b, 80, V4L2_VERSION); // version
-    let caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING | V4L2_CAP_EXT_PIX_FORMAT;
-    wr_u32(b, 84, caps | V4L2_CAP_DEVICE_CAPS); // capabilities
-    wr_u32(b, 88, caps); // device_caps
+    let common = V4L2_CAP_STREAMING | V4L2_CAP_EXT_PIX_FORMAT;
+    // The capabilities are those of all nodes of the camera.
+    let mut all = common | V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_DEVICE_CAPS;
+    if has_meta {
+        all |= V4L2_CAP_META_CAPTURE;
+    }
+    let own = match is_meta {
+        true => V4L2_CAP_META_CAPTURE,
+        false => V4L2_CAP_VIDEO_CAPTURE,
+    };
+    wr_u32(b, 84, all); // capabilities
+    wr_u32(b, 88, common | own); // device_caps
     0
 }
 
@@ -1824,7 +2134,7 @@ fn g_fmt(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
 /// [`PixFormat::sizeimage`].
 fn frame_bytes(format: &FmtEntry, size: &FrameSize) -> u32 {
     let told = if format.compressed {
-        size.max_frame_bytes.min(crate::uvc::MAX_FRAME_BYTES)
+        size.max_frame_bytes
     } else {
         0
     };
@@ -1834,10 +2144,13 @@ fn frame_bytes(format: &FmtEntry, size: &FrameSize) -> u32 {
 /// Ask the camera for `wish`. A node without one takes it as it is.
 async fn probe_camera(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
-    wish: VsProbeCommit,
+    mut wish: VsProbeCommit,
 ) -> Result<VsProbeCommit, i64> {
     let (ops, node, answer) = {
         let g = dev.lock();
+        if g.camera.wants_frame_size {
+            wish.max_video_frame_size = g.control.max_video_frame_size;
+        }
         (g.stream_ops, g.index, agreed(&g.formats, wish))
     };
     let Some(ops) = ops else {
@@ -1853,51 +2166,96 @@ async fn try_format(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     (fourcc, width, height): (u32, u32, u32),
 ) -> Result<(PixFormat, VsProbeCommit), i64> {
-    let (chosen, wish) = {
+    let asked = (width, height);
+    let chosen = {
         let g = dev.lock();
-        let entry = g.formats.iter().find(|f| f.fourcc == fourcc);
-        let entry = entry.or_else(|| {
+        let at = g.formats.iter().position(|f| f.fourcc == fourcc);
+        let at = at.or_else(|| {
             let default = g.default_format;
-            let mut formats = g.formats.iter();
-            formats.find(|f| f.index == default)
+            g.formats.iter().position(|f| f.index == default)
         });
-        let entry = entry.or(g.formats.first()).ok_or(EINVAL)?;
-        // The size that shares the most area with the request.
-        let area = |w: u32, h: u32| {
-            let (w, h) = (w.min(0xffff), h.min(0xffff));
-            u64::from(w) * u64::from(h)
-        };
+        let at = at.unwrap_or(0);
+        let entry = g.formats.get(at).ok_or(EINVAL)?;
+        // The size that shares the most area with the request, all in 16 bits a
+        // side and 32 bits together.
+        let (width, height) = (width & 0xffff, height & 0xffff);
         let size = entry.sizes.iter().min_by_key(|s| {
-            let common = area(s.width.min(width), s.height.min(height));
-            area(s.width, s.height) + area(width, height) - 2 * common
+            let common = s.width.min(width) * s.height.min(height); // below 2^32
+            let areas = s.width.wrapping_mul(s.height).wrapping_add(width * height);
+            areas.wrapping_sub(common.wrapping_mul(2))
         });
-        let size = size.ok_or(EINVAL)?;
-        (
-            pix_format(entry, size),
-            wish(entry, size, size.default_interval),
-        )
+        size.map(|size| {
+            let interval = size.default_interval;
+            let wish = wish(entry, size, interval);
+            (at, pix_format(entry, size), wish, interval.max(1))
+        })
     };
+    let Some((at, mut format, wish, interval)) = chosen else {
+        crate::uvc_dbg!(Format, "Unsupported size {}x{}", asked.0, asked.1);
+        return Err(EINVAL);
+    };
+    crate::uvc_dbg!(
+        Format,
+        "Using default frame interval {}.{} us ({}.{} fps)",
+        interval / 10,
+        interval % 10,
+        10_000_000 / interval,
+        (100_000_000 / interval) % 10
+    );
     let control = probe_camera(dev, wish).await?;
     // Some cameras answer a format or frame that they do not have. They are
     // taken to have accepted what they were asked for.
-    let g = dev.lock();
-    let answered = named(&g.formats, &control);
-    let format = answered.map_or(chosen, |(format, size)| pix_format(format, size));
+    let (is_format, is_frame) = {
+        let g = dev.lock();
+        let mut formats = g.formats.iter();
+        let answered = formats.find(|f| f.index == control.format_index);
+        let entry = answered.or(g.formats.get(at)).ok_or(EINVAL)?;
+        let mut sizes = entry.sizes.iter();
+        let size = sizes.find(|s| s.index == control.frame_index);
+        format.fourcc = entry.fourcc;
+        if let Some(size) = size {
+            format = pix_format(entry, size);
+        }
+        (answered.is_some(), size.is_some())
+    };
+    if !is_format {
+        crate::uvc_dbg!(
+            Format,
+            "Unknown bFormatIndex {}, using default",
+            control.format_index
+        );
+    }
+    if !is_frame {
+        crate::uvc_dbg!(
+            Format,
+            "Unknown bFrameIndex {}, using default",
+            control.frame_index
+        );
+    }
     Ok((format, control))
 }
 
+/// `uvc_ioctl_s_fmt`, and `uvc_ioctl_try_fmt` unless `commit`. The format stays
+/// while there are buffers, which is looked at once the camera has answered.
 async fn s_fmt(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8], commit: bool) -> u64 {
-    // S_FMT is not allowed while buffers are allocated (vb2: EBUSY).
-    if commit && !dev.lock().buffers.is_empty() {
-        return errno(EBUSY);
-    }
     let request = (rd_u32(b, 16), rd_u32(b, 8), rd_u32(b, 12));
+    crate::uvc_dbg!(
+        Format,
+        "Trying format 0x{:08x} ({}): {}x{}",
+        request.0,
+        request.0.to_le_bytes().escape_ascii(),
+        request.1,
+        request.2
+    );
     let (format, control) = match try_format(dev, request).await {
         Ok(answer) => answer,
         Err(e) => return errno(e),
     };
     let mut g = dev.lock();
     if commit {
+        if !g.buffers.is_empty() {
+            return errno(EBUSY);
+        }
         g.format = format;
         g.control = control;
     }
@@ -1966,20 +2324,20 @@ fn enum_frameintervals(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) ->
 /// `__vb2_queue_alloc`: `count` buffers of `length` bytes, the first of them at
 /// `first` in the queue, or as many as there is memory for.
 async fn alloc_buffers(first: usize, count: usize, memory: u32, length: u32) -> Vec<V4l2Buffer> {
-    /// How much memory is cleared before others get to run.
-    const AT_ONCE: usize = 16 << 20;
     let mut buffers = Vec::new();
     let mut cleared = 0;
     for index in first..first + count {
-        let Some(buffer) = V4l2Buffer::new(index, memory, length) else {
+        let mut pool = None;
+        if memory == V4L2_MEMORY_MMAP {
+            pool = PoolFrames::alloc(length, &mut cleared).await;
+            if pool.is_none() {
+                break;
+            }
+        }
+        let Some(buffer) = V4l2Buffer::new(index, memory, length, pool) else {
             break;
         };
-        cleared += buffer.frames.len() * PAGE;
         buffers.push(buffer);
-        if cleared >= AT_ONCE {
-            cleared = 0;
-            narf_scheduler::yield_now().await;
-        }
     }
     buffers
 }
@@ -2039,6 +2397,41 @@ async fn reqbufs(
     0
 }
 
+/// `v4l_sanitize_format` for a `v4l2_pix_format`: the fields after `priv` count
+/// only if that says so, and colours that there are not become the defaults.
+fn sanitize_pix_format(pix: &mut [u8]) {
+    const COLORSPACES: core::ops::RangeInclusive<u32> = 1..=12;
+    const YCBCR_ENCS: core::ops::RangeInclusive<u32> = 1..=8;
+    const QUANTIZATIONS: core::ops::RangeInclusive<u32> = 1..=2;
+    const XFER_FUNCS: core::ops::RangeInclusive<u32> = 1..=7;
+    if rd_u32(pix, 28) != V4L2_PIX_FMT_PRIV_MAGIC {
+        wr_u32(pix, 28, V4L2_PIX_FMT_PRIV_MAGIC);
+        pix[32..].fill(0);
+    }
+    if !COLORSPACES.contains(&rd_u32(pix, 24)) {
+        wr_u32(pix, 24, 0);
+        pix[36..48].fill(0);
+    }
+    let hsv = [
+        fourcc(b'H', b'S', b'V', b'3'),
+        fourcc(b'H', b'S', b'V', b'4'),
+    ];
+    let encodings = if hsv.contains(&rd_u32(pix, 8)) {
+        128..=129
+    } else {
+        YCBCR_ENCS
+    };
+    // `ycbcr_enc`, `quantization` and `xfer_func`; the first two are looked at
+    // as bytes.
+    for (at, valid) in [(36, encodings), (40, QUANTIZATIONS), (44, XFER_FUNCS)] {
+        let value = rd_u32(pix, at);
+        let value = if at == 44 { value } else { value & 0xff };
+        if !valid.contains(&value) {
+            wr_u32(pix, at, 0);
+        }
+    }
+}
+
 /// `vb2_ioctl_create_bufs`: more buffers, of a size that the caller chooses.
 async fn create_bufs(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
@@ -2046,7 +2439,9 @@ async fn create_bufs(
     events: &Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> u64 {
     let (count, memory) = (rd_u32(b, 4) as usize, rd_u32(b, 8));
-    let length = rd_u32(b, 44); // format.fmt.pix.sizeimage
+    let is_meta = dev.lock().meta.is_some();
+    // format.fmt.meta.buffersize or format.fmt.pix.sizeimage
+    let length = rd_u32(b, if is_meta { 28 } else { 44 });
     if !is_memory(memory) {
         return errno(EINVAL);
     }
@@ -2074,10 +2469,6 @@ async fn create_bufs(
                 return errno(EINVAL);
             }
         }
-        // No frame is longer, so there is no memory for a longer buffer.
-        if memory == V4L2_MEMORY_MMAP && length > crate::uvc::MAX_FRAME_BYTES {
-            return errno(ENOMEM);
-        }
         let count = count.min(MAX_BUFFERS - first);
         let mut buffers = alloc_buffers(first, count, memory, length).await;
         if buffers.is_empty() {
@@ -2091,7 +2482,9 @@ async fn create_bufs(
     }
     wr_u32(b, 0, first as u32); // index
     wr_u32(b, 4, created as u32); // count
-    wr_u32(b, 24 + 28, V4L2_PIX_FMT_PRIV_MAGIC); // format.fmt.pix.priv
+    if !is_meta {
+        sanitize_pix_format(&mut b[24..24 + SZ_PIX_FORMAT]); // format.fmt.pix
+    }
     b[224..].fill(0);
     wr_u32(b, 224, BUF_CAPS | V4L2_BUF_CAP_SUPPORTS_MAX_NUM_BUFFERS); // capabilities
     wr_u32(b, 232, MAX_BUFFERS as u32); // max_num_buffers
@@ -2099,7 +2492,7 @@ async fn create_bufs(
 }
 
 /// `__fill_v4l2_buffer`: the `v4l2_buffer` that describes `buf` at `index`.
-fn write_buffer_desc(b: &mut [u8], index: u32, buf: &V4l2Buffer) {
+fn write_buffer_desc(b: &mut [u8], buf_type: u32, index: u32, buf: &V4l2Buffer) {
     b.fill(0);
     let mut flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
     if buf.mapped() {
@@ -2114,7 +2507,7 @@ fn write_buffer_desc(b: &mut [u8], index: u32, buf: &V4l2Buffer) {
     }
     let us = buf.timestamp_ns / 1_000;
     wr_u32(b, 0, index); // index
-    wr_u32(b, 4, V4L2_BUF_TYPE_VIDEO_CAPTURE); // type
+    wr_u32(b, 4, buf_type); // type
     wr_u32(b, 8, buf.bytesused); // bytesused
     wr_u32(b, 12, flags); // flags
     wr_u32(b, 16, V4L2_FIELD_NONE); // field
@@ -2132,11 +2525,12 @@ fn querybuf(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     let Some(buf) = g.buffers.get(index as usize) else {
         return errno(EINVAL);
     };
-    write_buffer_desc(b, index, buf);
+    write_buffer_desc(b, g.buf_type(), index, buf);
     0
 }
 
 /// The memory that an application brings for a buffer.
+#[derive(Default)]
 struct Memory {
     m: u64,
     offset: usize,
@@ -2146,19 +2540,27 @@ struct Memory {
     import: Option<Import>,
 }
 
+/// What a buffer has already of the memory that an application brought, and its
+/// length.
+enum Held {
+    Nothing,
+    User(u64, u32),
+    DmaBuf(Arc<dyn FileOps>, u32),
+}
+
 /// `__prepare_userptr` and `__prepare_dmabuf`: hold the memory that the
 /// `v4l2_buffer` `b` names for a buffer of at least `min_length` bytes. `None`
-/// if it is what the buffer has already, `current` being its address and length.
+/// if it is what the buffer has already.
 async fn get_memory(
     b: &[u8],
     ctx: &dyn IoctlContext,
     min_length: u32,
-    current: Option<(u64, u32)>,
+    held: Held,
 ) -> Result<Option<Memory>, i64> {
     let mut length = rd_u32(b, 72);
     if rd_u32(b, 60) == V4L2_MEMORY_USERPTR {
         let address = rd_u64(b, 64);
-        if current == Some((address, length)) {
+        if matches!(held, Held::User(at, len) if (at, len) == (address, length)) {
             return Ok(None);
         }
         if length < min_length {
@@ -2193,6 +2595,11 @@ async fn get_memory(
     if length < min_length {
         return Err(EINVAL);
     }
+    if let Held::DmaBuf(old, len) = &held {
+        if core::ptr::addr_eq(Arc::as_ptr(old), Arc::as_ptr(&file)) && *len == length {
+            return Ok(None);
+        }
+    }
     let import = import_dmabuf(file, length as usize).await;
     let (frames, import) = import.ok_or(EFAULT)?;
     Ok(Some(Memory {
@@ -2215,7 +2622,7 @@ async fn prepare(
     queue: bool,
 ) -> Result<usize, i64> {
     let index = rd_u32(b, 0) as usize;
-    let (memory, min_length, current) = {
+    let (kind, min_length, held) = {
         let mut g = dev.lock();
         let failed = g.queue_error;
         let buf = g.buffers.get_mut(index).ok_or(EINVAL)?;
@@ -2240,13 +2647,27 @@ async fn prepare(
             return Ok(index);
         }
         (buf.bytesused, buf.sequence, buf.timestamp_ns) = (0, 0, 0);
-        let current = (!buf.pins.is_empty()).then_some((buf.m, buf.length));
-        (buf.memory, buf.min_length, current)
+        let held = match &buf.import {
+            Some(import) => Held::DmaBuf(import._file.clone(), buf.length),
+            None if !buf.pins.is_empty() => Held::User(buf.m, buf.length),
+            None => Held::Nothing,
+        };
+        (buf.memory, buf.min_length, held)
     };
-    let mut memory = match memory {
-        V4L2_MEMORY_MMAP => None,
-        _ => get_memory(b, ctx, min_length, current).await?,
-    };
+    let mut memory = None;
+    if kind != V4L2_MEMORY_MMAP {
+        memory = match get_memory(b, ctx, min_length, held).await {
+            Ok(memory) => memory,
+            Err(e) => {
+                let mut g = dev.lock();
+                let buf = g.buffers.get_mut(index).filter(|buf| !buf.prepared);
+                let old = buf.map(V4l2Buffer::give_up_memory);
+                drop(g);
+                drop(old);
+                return Err(e);
+            }
+        };
+    }
     {
         let mut g = dev.lock();
         let buf = g.buffers.get_mut(index).ok_or(EINVAL)?;
@@ -2257,6 +2678,9 @@ async fn prepare(
             core::mem::swap(&mut buf.frames, &mut new.frames);
             core::mem::swap(&mut buf.pins, &mut new.pins);
             core::mem::swap(&mut buf.import, &mut new.import);
+        } else if kind == V4L2_MEMORY_DMABUF {
+            // The same dma-buf may have another descriptor now.
+            buf.m = u64::from(rd_u32(b, 64));
         }
         buf.prepared = true;
     }
@@ -2308,33 +2732,36 @@ fn first_in(g: &VideoDevice, state: QState) -> Option<usize> {
 }
 
 /// Fill the first queued buffer with `data`, the frame with number `sequence`,
-/// which was captured at `ts_ns`, and mark it `Done`. Returns `false` if no
-/// buffer is queued. The driver calls this the moment a frame completes, so the
-/// timestamp reflects capture time, not dequeue time.
+/// which was captured at `ts_ns`, and mark it `Done`. Returns whether it is
+/// damaged, by what the driver says or as it is too long, and `None` if no
+/// buffer is queued.
 pub(crate) fn fill_queued_buffer(
     dev: &mut VideoDevice,
     data: &[u8],
     ts_ns: u64,
     sequence: u32,
-) -> bool {
-    let Some(idx) = first_in(dev, QState::Queued) else {
-        return false;
-    };
+    damaged: bool,
+) -> Option<bool> {
+    let idx = first_in(dev, QState::Queued)?;
     let buf = &mut dev.buffers[idx];
     let used = buf.fill(data);
     // As in Linux a frame that is too long for its buffer is damaged.
-    buf.failed = used.is_none_or(|used| (used as usize) < data.len());
+    buf.failed = damaged || used.is_none_or(|used| (used as usize) < data.len());
     buf.bytesused = used.unwrap_or(0);
     buf.sequence = sequence;
     buf.timestamp_ns = ts_ns;
     buf.state = QState::Done;
-    true
+    Some(buf.failed)
 }
 
 #[doc(hidden)]
 /// Test-only: have `dev` stream into one queued buffer of a page.
 pub fn __stream_for_test(dev: &mut VideoDevice) {
-    let buffer = V4l2Buffer::new(0, V4L2_MEMORY_MMAP, PAGE as u32);
+    let mut pool = PoolFrames(Vec::new());
+    if !pool.grow(1) {
+        return;
+    }
+    let buffer = V4l2Buffer::new(0, V4L2_MEMORY_MMAP, PAGE as u32, Some(pool));
     dev.buffers = buffer.into_iter().collect();
     dev.buffers[0].state = QState::Queued;
     dev.streaming = true;
@@ -2410,16 +2837,17 @@ async fn dqbuf(
             if g.waiting_in_dqbuf && wait.is_none() {
                 return Ok(errno(EBUSY));
             }
-            if !g.streaming && !g.disconnected {
+            if !g.streaming {
                 return Ok(errno(EINVAL));
             }
-            // The stream died or the camera was unplugged.
+            // The stream died.
             if g.queue_error {
                 return Ok(errno(EIO));
             }
             if let Some(index) = first_in(&g, QState::Done) {
+                let buf_type = g.buf_type();
                 let buf = &mut g.buffers[index];
-                write_buffer_desc(b, index as u32, buf);
+                write_buffer_desc(b, buf_type, index as u32, buf);
                 wr_u32(b, 12, rd_u32(b, 12) & !V4L2_BUF_FLAG_DONE);
                 buf.state = QState::Dequeued;
                 buf.prepared = false;
@@ -2442,7 +2870,7 @@ async fn dqbuf(
 
 async fn streamon(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8], on: bool) -> u64 {
     // arg points to an `int` buf-type.
-    if rd_u32(b, 0) != V4L2_BUF_TYPE_VIDEO_CAPTURE {
+    if rd_u32(b, 0) != dev.lock().buf_type() {
         return errno(EINVAL);
     }
     if on {
@@ -2480,6 +2908,7 @@ async fn streamon(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8], on: boo
                 return errno(if e > 0 { e } else { EIO });
             }
         }
+        restore_controls(dev).await;
         let mut g = dev.lock();
         if g.disconnected {
             // Unplugged meanwhile: nothing would end the stream any more.
@@ -2495,6 +2924,9 @@ async fn streamon(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8], on: boo
     let (ops, node) = {
         let mut g = dev.lock();
         let ops = g.stream_ops.filter(|_| g.streaming);
+        if g.streaming {
+            g.stats.stop(narf_time::monotonic_ns());
+        }
         g.streaming = false;
         (ops, g.index)
     };
@@ -2517,6 +2949,12 @@ fn g_parm(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
 async fn s_parm(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     // capture.timeperframe sits at offset 12 (capability, capturemode).
     let wanted = fraction_to_interval(rd_u32(b, 12), rd_u32(b, 16));
+    crate::uvc_dbg!(
+        Format,
+        "Setting frame interval to {}/{} ({wanted})",
+        rd_u32(b, 12),
+        rd_u32(b, 16)
+    );
     let wish = {
         let g = dev.lock();
         if g.streaming {
@@ -2570,14 +3008,24 @@ const CLASSES: [(u32, &str); 2] = [
     (0x009a_0001, "Camera Controls"),
 ];
 
-/// The control that decides whether control `id` does anything, and the value
-/// it has to have for that (`uvc_control_mapping::master_id`).
-fn master_of(id: u32) -> Option<(u32, i32)> {
+/// Which of the standard's controls `control` is.
+fn standard_of(control: &ControlState) -> Option<ControlId> {
+    match control.place {
+        Some(place) => place.control,
+        None => ControlId::from_v4l2_id(control.id),
+    }
+}
+
+/// The control that decides whether `control` does anything, and the value it has to
+/// have for that (`uvc_control_mapping::master_id`).
+fn master_of(control: &ControlState) -> Option<(u32, i32)> {
     /// `V4L2_EXPOSURE_MANUAL`.
     const MANUAL: i32 = 1;
-    let (master, manual) = match ControlId::from_v4l2_id(id)? {
+    let (master, manual) = match standard_of(control)? {
         ControlId::Hue => (ControlId::HueAuto, 0),
-        ControlId::WhiteBalanceTemperature => (ControlId::WhiteBalanceAuto, 0),
+        ControlId::WhiteBalanceTemperature | ControlId::BlueBalance | ControlId::RedBalance => {
+            (ControlId::WhiteBalanceAuto, 0)
+        }
         ControlId::ExposureTimeAbsolute => (ControlId::AeMode, MANUAL),
         ControlId::Focus => (ControlId::AutoFocus, 0),
         _ => return None,
@@ -2585,29 +3033,149 @@ fn master_of(id: u32) -> Option<(u32, i32)> {
     Some((master.v4l2_id(), manual))
 }
 
-/// The controls of a node as an application sees them (`uvc_query_v4l2_ctrl`):
-/// with a heading for each class, and marked where another control has them.
-fn listed(controls: &[ControlState]) -> impl Iterator<Item = ControlState> + '_ {
+/// The controls that `master` decides about (`uvc_control_mapping::slave_ids`).
+fn slaves_of(master: &ControlState) -> &'static [ControlId] {
+    match standard_of(master) {
+        Some(ControlId::HueAuto) => &[ControlId::Hue],
+        Some(ControlId::AeMode) => &[ControlId::ExposureTimeAbsolute],
+        Some(ControlId::WhiteBalanceAuto) => &[ControlId::WhiteBalanceTemperature],
+        Some(ControlId::WhiteBalanceComponentAuto) => {
+            &[ControlId::BlueBalance, ControlId::RedBalance]
+        }
+        Some(ControlId::AutoFocus) => &[ControlId::Focus],
+        _ => &[],
+    }
+}
+
+/// `__uvc_find_control`: the control with `id` in the unit that has `other`.
+fn beside(controls: &[ControlState], other: &ControlState, id: u32) -> Option<ControlState> {
+    let unit = other.place.map(|place| place.unit);
+    let mut there = controls
+        .iter()
+        .filter(|c| c.place.map(|place| place.unit) == unit);
+    there.find(|c| c.id == id).copied()
+}
+
+/// The headings of the classes that `controls` are of (`__uvc_query_v4l2_class`).
+fn headings(controls: &[ControlState]) -> impl Iterator<Item = ControlState> + '_ {
     let present = move |heading: u32| {
         let mut classes = controls.iter().map(|c| class_of(c.id));
         classes.any(|class| class == class_of(heading))
     };
     let headings = CLASSES.into_iter().filter(move |(id, _)| present(*id));
-    let headings = headings.map(|(id, name)| ControlState {
+    headings.map(|(id, name)| ControlState {
         ctrl_type: V4L2_CTRL_TYPE_CTRL_CLASS,
         flags: V4L2_CTRL_FLAG_READ_ONLY | V4L2_CTRL_FLAG_WRITE_ONLY,
         ..ControlState::integer(id, name, 0, 0, 0, 0, 0)
+    })
+}
+
+/// The heading or the control with `id`.
+fn listed(controls: &[ControlState], id: u32) -> Option<ControlState> {
+    let heading = headings(controls).find(|c| c.id == id);
+    heading.or_else(|| controls.iter().find(|c| c.id == id).copied())
+}
+
+/// `uvc_ctrl_populate_cache`: `control` with its limits, for which the camera is asked if
+/// it has not told them yet.
+async fn limited(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    control: &ControlState,
+) -> Result<ControlState, i64> {
+    let field = dev.lock().field_of(control);
+    match field {
+        Some(field) => field.limited(dev, *control).await,
+        None => Ok(*control),
+    }
+}
+
+/// `__uvc_queryctrl_boundaries`: [`limited`]. If something went wrong on the way, the
+/// camera is asked once more (`MAX_QUERY_RETRIES`).
+async fn boundaries(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    control: &ControlState,
+) -> Result<ControlState, i64> {
+    match limited(dev, control).await {
+        Err(EIO) => limited(dev, control).await,
+        told => told,
+    }
+}
+
+/// `__uvc_query_v4l2_ctrl`: `control` as an application sees it, with its limits, and
+/// marked where another one of its unit has it. One whose limits the camera did not tell
+/// is marked from then on, and has none until it tells them.
+async fn queried(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    mut control: ControlState,
+) -> Result<ControlState, i64> {
+    let master = master_of(&control).and_then(|(master, manual)| {
+        let found = beside(&dev.lock().controls, &control, master)?;
+        Some((found, manual))
     });
-    headings.chain(controls.iter().map(move |c| {
-        let mut c = *c;
-        if let Some((master, manual)) = master_of(c.id) {
-            let mut masters = controls.iter().filter(|c| c.id == master);
-            if masters.any(|c| c.value != manual) {
-                c.flags |= V4L2_CTRL_FLAG_INACTIVE;
-            }
+    let master = master.filter(|(master, _)| master.flags & V4L2_CTRL_FLAG_WRITE_ONLY == 0);
+    if let Some((master, manual)) = master {
+        let mut value = current_value(dev, &master).await;
+        if value == Err(EIO) {
+            value = current_value(dev, &master).await;
         }
-        c
-    }))
+        match value {
+            Ok(value) if value != manual => control.flags |= V4L2_CTRL_FLAG_INACTIVE,
+            // A camera that does not tell has it unmarked.
+            Ok(_) | Err(EIO) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if control.ctrl_type == V4L2_CTRL_TYPE_RECT {
+        return Ok(control);
+    }
+    if let Ok(limited) = boundaries(dev, &control).await {
+        return Ok(limited);
+    }
+    let same = |own: &&mut ControlState| (own.id, own.place) == (control.id, control.place);
+    if let Some(own) = dev.lock().controls.iter_mut().find(same) {
+        own.flags |= V4L2_CTRL_FLAG_DISABLED;
+    }
+    control.flags |= V4L2_CTRL_FLAG_DISABLED;
+    (control.min, control.max, control.step, control.default) = (0, 0, 0, 0);
+    Ok(control)
+}
+
+/// `uvc_ctrl_clamp`: the value that `control` gets for `value`. The camera is asked for
+/// the limits if they decide about that and it has not told them yet, and without an
+/// answer the error is its.
+async fn clamped(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    control: &ControlState,
+    value: i32,
+) -> Result<i32, i64> {
+    let mapping = dev.lock().mapping_of(control);
+    let clamp = |control: &ControlState| match &mapping {
+        Some(mapping) => mapping.clamp(control, value),
+        None => control.validate(value),
+    };
+    let by_camera = match control.ctrl_type {
+        V4L2_CTRL_TYPE_INTEGER | V4L2_CTRL_TYPE_BITMASK => true,
+        V4L2_CTRL_TYPE_MENU => {
+            // What is no item of the menu needs no answer of the camera.
+            clamp(control)?;
+            tells_items(control, mapping.as_deref())
+        }
+        _ => false,
+    };
+    if by_camera {
+        clamp(&limited(dev, control).await?)
+    } else {
+        clamp(control)
+    }
+}
+
+/// Whether the camera says which items of the menu `control` it has
+/// (`UVC_CTRL_DATA_TYPE_BITMASK`).
+fn tells_items(control: &ControlState, mapping: Option<&Mapping>) -> bool {
+    match mapping {
+        Some(mapping) => mapping.tells_items(),
+        None => standard_of(control) == Some(ControlId::AeMode),
+    }
 }
 
 /// What a control request does with the controls it names.
@@ -2618,133 +3186,402 @@ enum ExtCtrlOp {
     Try,
 }
 
+/// Whether `control` has no GET_DEF in UVC (`uvc_ctrls`).
+fn has_no_default(control: &ControlState) -> bool {
+    use ControlId::{AePriority, IrisRelative, Privacy};
+    matches!(
+        standard_of(control),
+        Some(AePriority | IrisRelative | Privacy)
+    )
+}
+
 /// `uvc_ctrl_is_accessible`: whether a request may do `op` to the control at
-/// `at` of `wanted`, the ids and values that it names.
-fn accessible(
-    controls: &[ControlState],
+/// `at` of `wanted`, the ids and values that it names. `Ok(true)` says that it
+/// can be read for `which`.
+async fn accessible(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     op: ExtCtrlOp,
+    which: u32,
     wanted: &[(u32, i32)],
     at: usize,
-) -> Result<(), i64> {
-    let id = wanted[at].0;
-    let control = listed(controls).find(|c| c.id == id).ok_or(EINVAL)?;
+) -> Result<bool, i64> {
+    let limits = matches!(which, V4L2_CTRL_WHICH_MIN_VAL | V4L2_CTRL_WHICH_MAX_VAL);
+    let control = listed(&dev.lock().controls, wanted[at].0).ok_or(EINVAL)?;
+    if control.ctrl_type == V4L2_CTRL_TYPE_CTRL_CLASS {
+        return Err(if limits { EINVAL } else { EACCES });
+    }
+    if limits && control.flags & V4L2_CTRL_FLAG_HAS_WHICH_MIN_MAX == 0 {
+        return Err(EINVAL);
+    }
+    if op == ExtCtrlOp::Get {
+        // `uvc_ctrl_is_readable`.
+        return Ok(match which {
+            V4L2_CTRL_WHICH_CUR_VAL => control.flags & V4L2_CTRL_FLAG_WRITE_ONLY == 0,
+            V4L2_CTRL_WHICH_DEF_VAL => !has_no_default(&control),
+            V4L2_CTRL_WHICH_MIN_VAL | V4L2_CTRL_WHICH_MAX_VAL => true,
+            _ => !matches!(
+                control.ctrl_type,
+                V4L2_CTRL_TYPE_INTEGER | V4L2_CTRL_TYPE_RECT
+            ),
+        });
+    }
+    if control.flags & V4L2_CTRL_FLAG_READ_ONLY != 0 {
+        return Err(EACCES);
+    }
+    if op != ExtCtrlOp::Set {
+        return Ok(false);
+    }
+    let Some((master, manual)) = master_of(&control) else {
+        return Ok(false);
+    };
+    // The request may hand the control over itself.
+    let handed = wanted.iter().rev().find(|(id, _)| *id == master);
+    let value = match handed {
+        Some((_, value)) => *value,
+        None => {
+            let master = beside(&dev.lock().controls, &control, master);
+            match master.filter(|c| c.flags & V4L2_CTRL_FLAG_WRITE_ONLY == 0) {
+                // Without an answer of the camera it is let through.
+                Some(master) => current_value(dev, &master).await.unwrap_or(manual),
+                None => manual,
+            }
+        }
+    };
+    if value == manual {
+        Ok(false)
+    } else {
+        Err(EACCES)
+    }
+}
+
+/// `__uvc_ctrl_get`: the value that the camera has for `control`, and where there is
+/// no camera behind the node the one it was set to. A failed transfer fails the
+/// request and leaves what is known of the control alone.
+async fn current_value(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    control: &ControlState,
+) -> Result<i32, i64> {
+    if control.ctrl_type == V4L2_CTRL_TYPE_RECT {
+        return Ok(0);
+    }
+    let field = dev.lock().field_of(control);
+    let value = match field.filter(|field| field.has_camera()) {
+        Some(field) => field.get(dev).await?,
+        None => return Ok(control.value),
+    };
+    note_value(&mut dev.lock(), control, value);
+    Ok(value)
+}
+
+/// Control `control` is `value` now.
+fn note_value(dev: &mut VideoDevice, control: &ControlState, value: i32) {
+    let mut controls = dev.controls.iter_mut();
+    if let Some(own) = controls.find(|c| (c.id, c.place) == (control.id, control.place)) {
+        own.value = value;
+    }
+}
+
+/// Where a program has the values of a request's controls that are more than a number
+/// (`v4l2_ext_control::ptr`).
+struct Payloads<'a> {
+    ctx: &'a dyn IoctlContext,
+    /// For each control the size that the program says, and the address.
+    places: Vec<(u32, u64)>,
+}
+
+/// `sizeof(struct v4l2_rect)`
+const SZ_RECT: usize = 16;
+
+impl Payloads<'_> {
+    /// `uvc_mapping_get_xctrl_compound`: give the program the rectangle that `which` asks
+    /// of `field`, for the control at `at` of the request.
+    async fn give(
+        &mut self,
+        dev: &IrqSafeSpinLock<VideoDevice>,
+        which: u32,
+        field: &unit_controls::Field,
+        at: usize,
+    ) -> Result<(), i64> {
+        let (size, address) = self.places[at];
+        if size < SZ_RECT as u32 {
+            self.places[at].0 = SZ_RECT as u32;
+            return Err(ENOSPC);
+        }
+        let data = match which {
+            V4L2_CTRL_WHICH_DEF_VAL => field.limit(dev, extension_unit::GET_DEF).await?,
+            V4L2_CTRL_WHICH_MIN_VAL => field.limit(dev, extension_unit::GET_MIN).await?,
+            V4L2_CTRL_WHICH_MAX_VAL => field.limit(dev, extension_unit::GET_MAX).await?,
+            _ => field.load(dev).await?,
+        };
+        let rect = crate::uvc::control::region(&data).ok_or(EIO)?;
+        let mut raw = [0u8; SZ_RECT];
+        for (at, number) in rect.into_iter().enumerate() {
+            wr_i32(&mut raw, at * 4, number);
+        }
+        self.ctx.write(address, &raw).map_err(|_| EFAULT)
+    }
+
+    /// `uvc_mapping_set_xctrl_compound`: put the rectangle of the control at `at` of the
+    /// request into `data`, the UVC control.
+    fn take(&self, at: usize, data: &mut [u8]) -> Result<(), i64> {
+        let (size, address) = self.places[at];
+        if size != SZ_RECT as u32 {
+            return Err(EINVAL);
+        }
+        let mut raw = [0u8; SZ_RECT];
+        self.ctx.read(address, &mut raw).map_err(|_| EFAULT)?;
+        let rect = [0, 4, 8, 12].map(|at| rd_i32(&raw, at));
+        let region = data.get_mut(..8).ok_or(EIO)?;
+        crate::uvc::control::set_region(rect, region);
+        Ok(())
+    }
+}
+
+/// `uvc_ctrl_get`: what `which` asks of control `id`.
+async fn read_control(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    which: u32,
+    id: u32,
+) -> Result<i32, i64> {
+    let control = listed(&dev.lock().controls, id).ok_or(EINVAL)?;
     if control.ctrl_type == V4L2_CTRL_TYPE_CTRL_CLASS {
         return Err(EACCES);
     }
-    if op != ExtCtrlOp::Get && control.flags & V4L2_CTRL_FLAG_READ_ONLY != 0 {
-        return Err(EACCES);
+    match which {
+        V4L2_CTRL_WHICH_DEF_VAL => Ok(boundaries(dev, &control).await?.default),
+        V4L2_CTRL_WHICH_MIN_VAL => Ok(boundaries(dev, &control).await?.min),
+        V4L2_CTRL_WHICH_MAX_VAL => Ok(boundaries(dev, &control).await?.max),
+        _ => current_value(dev, &control).await,
     }
-    if op == ExtCtrlOp::Set {
-        if let Some((master, manual)) = master_of(id) {
-            // The request may hand the control over itself.
-            let handed = wanted.iter().rev().find(|(id, _)| *id == master);
-            let inactive = match handed {
-                Some((_, value)) => *value != manual,
-                None => control.flags & V4L2_CTRL_FLAG_INACTIVE != 0,
-            };
-            if inactive {
-                return Err(EACCES);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The value that the camera has for control `id`, and where there is no
-/// camera behind the node the one it was set to. A failed transfer fails the
-/// request and leaves what is known of the control alone.
-async fn current_value(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, id: u32) -> Result<i32, i64> {
-    let (node, ops, value) = {
-        let g = dev.lock();
-        let control = g.controls.iter().find(|c| c.id == id).ok_or(EINVAL)?;
-        (g.index, g.control_ops, control.value)
-    };
-    let Some(ops) = ops else {
-        return Ok(value);
-    };
-    let value = (ops.get)(node, id).await?;
-    if let Some(control) = dev.lock().controls.iter_mut().find(|c| c.id == id) {
-        control.value = value;
-    }
-    Ok(value)
 }
 
 /// `uvc_ioctl_g_ext_ctrls` and `uvc_ioctl_s_try_ext_ctrls`: read or change the
 /// controls `wanted`, each an id and a value, and say what they are then. The
 /// error comes with the `error_idx` of the request.
 ///
-/// Nothing is sent to the camera ([`ControlOps`]) before all of the request is
-/// found good. What is remembered of a control is what the camera took.
+/// No value is sent to the camera before all of the request is found good. What is
+/// remembered of a control is what the camera took. One request has all controls of the
+/// camera to itself, and a signal ends the wait for that.
 async fn access_controls(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     op: ExtCtrlOp,
     which: u32,
     wanted: &mut [(u32, i32)],
+    payloads: &mut Payloads<'_>,
     events: &Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> Result<(), (i64, u32)> {
     let count = wanted.len() as u32;
-    let (node, ops) = {
-        let g = dev.lock();
-        let index = |at: usize| match op {
-            ExtCtrlOp::Try => at as u32,
-            _ => count,
-        };
-        for at in 0..wanted.len() {
-            accessible(&g.controls, op, wanted, at).map_err(|e| (e, index(at)))?;
-        }
-        if op != ExtCtrlOp::Get {
-            for (at, (id, value)) in wanted.iter_mut().enumerate() {
-                let control = g.controls.iter().find(|c| c.id == *id);
-                let valid = control.ok_or(EINVAL).and_then(|c| c.validate(*value));
-                *value = valid.map_err(|e| (e, index(at)))?;
-            }
-        }
-        (g.index, g.control_ops)
+    let index = |at: usize| match op {
+        ExtCtrlOp::Try => at as u32,
+        _ => count,
     };
+    let turn = dev.lock().control_lock.clone();
+    let turn = interruptible(turn.lock()).await;
+    let _turn = turn.ok_or((ERESTARTSYS, count))?;
     for at in 0..wanted.len() {
-        let (id, value) = wanted[at];
-        let index = at as u32;
-        wanted[at].1 = match op {
-            ExtCtrlOp::Try => value,
-            ExtCtrlOp::Get => {
-                let limits = {
-                    let g = dev.lock();
-                    let control = g.controls.iter().find(|c| c.id == id).copied();
-                    control.ok_or((EINVAL, index))?
-                };
-                match which {
-                    V4L2_CTRL_WHICH_DEF_VAL => limits.default,
-                    V4L2_CTRL_WHICH_MIN_VAL => limits.min,
-                    V4L2_CTRL_WHICH_MAX_VAL => limits.max,
-                    _ => current_value(dev, id).await.map_err(|e| (e, index))?,
-                }
-            }
-            ExtCtrlOp::Set => {
-                let taken = match ops {
-                    Some(ops) => (ops.set)(node, id, value).await.map_err(|e| (e, index))?,
-                    None => value,
-                };
-                let mut g = dev.lock();
-                if let Some(control) = g.controls.iter_mut().find(|c| c.id == id) {
-                    control.value = taken;
-                }
-                send_ctrl_events(&mut g, id, wanted, events);
-                taken
+        let readable = accessible(dev, op, which, wanted, at).await;
+        // `uvc_ctrl_check_access` looks no further than the first control that
+        // can be read.
+        if readable.map_err(|e| (e, index(at)))? {
+            break;
+        }
+    }
+    if op == ExtCtrlOp::Set {
+        let changes = match set_controls(dev, wanted, payloads).await {
+            Ok(changes) => changes,
+            Err((e, at)) => {
+                dev.lock().request_is_over(|_| true);
+                return Err((e, index(at)));
             }
         };
+        let committed = commit_controls(dev, changes, wanted, events).await;
+        return committed.map_err(|(e, at)| (e, at as u32));
+    }
+    let done = match op {
+        ExtCtrlOp::Get => read_controls(dev, which, wanted, payloads).await,
+        _ => set_controls(dev, wanted, payloads).await.map(|_| ()),
+    };
+    dev.lock().request_is_over(|_| true);
+    done.map_err(|(e, at)| (e, at as u32))
+}
+
+/// Read the controls `wanted`. The error comes with the place of the one that it is for.
+async fn read_controls(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    which: u32,
+    wanted: &mut [(u32, i32)],
+    payloads: &mut Payloads<'_>,
+) -> Result<(), (i64, usize)> {
+    for (at, (id, value)) in wanted.iter_mut().enumerate() {
+        let region = {
+            let g = dev.lock();
+            let control = g.control_with(*id);
+            let control = control.filter(|c| c.ctrl_type == V4L2_CTRL_TYPE_RECT);
+            control.and_then(|control| g.field_of(&control))
+        };
+        if let Some(field) = region {
+            let given = payloads.give(dev, which, &field, at).await;
+            given.map_err(|e| (e, at))?;
+            continue;
+        }
+        let read = read_control(dev, which, *id).await;
+        *value = read.map_err(|e| (e, at))?;
     }
     Ok(())
+}
+
+/// [`set_control`] for all of `wanted`.
+async fn set_controls(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    wanted: &mut [(u32, i32)],
+    payloads: &Payloads<'_>,
+) -> Result<Changes, (i64, usize)> {
+    let mut changes = Changes::default();
+    for (at, (id, value)) in wanted.iter_mut().enumerate() {
+        let set = set_control(dev, &mut changes, (at, *id), value, payloads).await;
+        set.map_err(|e| (e, at))?;
+    }
+    Ok(changes)
+}
+
+/// `uvc_ctrl_set`: the request has control `id`, at `at` in it, be `value`, which
+/// becomes the value that the control can have, or what `payloads` has for it. Nothing is
+/// sent yet.
+async fn set_control(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    changes: &mut Changes,
+    (at, id): (usize, u32),
+    value: &mut i32,
+    payloads: &Payloads<'_>,
+) -> Result<(), i64> {
+    let (control, field) = {
+        let g = dev.lock();
+        let control = g.control_with(id).ok_or(EINVAL)?;
+        (control, g.field_of(&control))
+    };
+    *value = clamped(dev, &control, *value).await?;
+    let field = field.filter(|field| field.has_camera());
+    let data = changes.data_of(dev, field.as_ref(), (at, id)).await?;
+    let Some(field) = field else {
+        return Ok(());
+    };
+    if control.ctrl_type == V4L2_CTRL_TYPE_RECT {
+        payloads.take(at, data)?;
+    } else {
+        field.put(*value, data);
+    }
+    field.note_modified(dev);
+    Ok(())
+}
+
+/// `__uvc_ctrl_commit`: send what `changes` has, in the order of the units, until the
+/// camera refuses one. Files hear of the controls of each unit that took all that is for
+/// it. The error comes with the place in the request of the first control that was sent
+/// with the one that it is for.
+async fn commit_controls(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    changes: Changes,
+    wanted: &[(u32, i32)],
+    events: &Arc<IrqSafeSpinLock<FdEvents>>,
+) -> Result<(), (i64, usize)> {
+    let units: Vec<Vec<Dirty>> = changes.by_unit(&dev.lock());
+    let mut committed = Ok(());
+    // The units that files have heard of. What they were asked for that stays known.
+    let mut told = Vec::new();
+    for unit in units {
+        let id = unit[0].unit();
+        match commit_unit(dev, &unit, wanted, events).await {
+            Ok(taken) => {
+                dev.lock().request_is_over(|other| Some(other) == id);
+                send_ctrl_events(dev, &taken, wanted, events).await;
+                told.push(id);
+            }
+            Err(failed) => {
+                committed = Err(failed);
+                break;
+            }
+        }
+    }
+    dev.lock()
+        .request_is_over(|other| !told.contains(&Some(other)));
+    committed
+}
+
+/// `uvc_ctrl_commit_entity`: send the changes of one unit, and say which controls it
+/// took.
+async fn commit_unit(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    unit: &[Dirty],
+    wanted: &[(u32, i32)],
+    events: &Arc<IrqSafeSpinLock<FdEvents>>,
+) -> Result<Vec<u32>, (i64, usize)> {
+    let mut taken = Vec::new();
+    for dirty in unit {
+        dirty.send(dev).await.map_err(|e| (e, dirty.first))?;
+        remember(dev, &dirty.ids, wanted);
+        note_setter(dev, &dirty.ids, events);
+        taken.extend_from_slice(&dirty.ids);
+    }
+    Ok(taken)
+}
+
+/// The camera took the controls `taken`, with the values of `wanted`.
+fn remember(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, taken: &[u32], wanted: &[(u32, i32)]) {
+    let mut g = dev.lock();
+    for id in taken {
+        // The last value for a control is the one that was sent. That of a compound one
+        // is where a program has it.
+        let sent = wanted.iter().rev().find(|(other, _)| other == id);
+        let control = g.control_with(*id);
+        let control = control.filter(|c| c.ctrl_type != V4L2_CTRL_TYPE_RECT);
+        if let (Some(control), Some((_, value))) = (control, sent) {
+            note_value(&mut g, &control, *value);
+        }
+    }
+}
+
+/// `uvc_ctrl_restore_values`: a camera that forgets its controls when it starts to
+/// stream has those set again that programs set or tried, of all its chains and in the
+/// order of its units. If it refuses one, the rest is left, and it streams nevertheless.
+async fn restore_controls(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) {
+    let (units, chains) = {
+        let g = dev.lock();
+        if !g.camera.forgets_controls {
+            return;
+        }
+        (g.camera.entities.clone(), g.chains.clone())
+    };
+    let chains: Vec<Arc<IrqSafeSpinLock<VideoDevice>>> =
+        chains.lock().iter().filter_map(Weak::upgrade).collect();
+    for unit in units {
+        // A unit is in one chain at most.
+        let mut chains = chains.iter();
+        let chain = chains.find(|chain| chain.lock().camera.units.contains(&unit));
+        let Some(chain) = chain else {
+            continue;
+        };
+        if !unit_controls::restore_unit(chain, unit).await {
+            return;
+        }
+    }
 }
 
 /// `VIDIOC_G_CTRL` and `VIDIOC_S_CTRL`: a request for one control.
 async fn one_ctrl(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     b: &mut [u8],
+    ctx: &dyn IoctlContext,
     op: ExtCtrlOp,
     events: &Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> u64 {
     let mut wanted = [(rd_u32(b, 0), rd_i32(b, 4))];
-    let done = access_controls(dev, op, V4L2_CTRL_WHICH_CUR_VAL, &mut wanted, events);
+    // There is no room for more than a number.
+    let mut payloads = Payloads {
+        ctx,
+        places: vec![(0, 0)],
+    };
+    let which = V4L2_CTRL_WHICH_CUR_VAL;
+    let done = access_controls(dev, op, which, &mut wanted, &mut payloads, events);
     match done.await {
         Ok(()) => {
             wr_i32(b, 4, wanted[0].1);
@@ -2754,61 +3591,163 @@ async fn one_ctrl(
     }
 }
 
-/// `uvc_ctrl_send_events`: the file `from` set control `id`, one of those that
-/// its request names.
-fn send_ctrl_events(
-    g: &mut VideoDevice,
-    id: u32,
+/// `uvc_ctrl_send_events`: the file `from` had the camera set the controls
+/// `taken`, by the request `wanted`. A control that the camera sets in its own
+/// time is not told of until then.
+async fn send_ctrl_events(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    taken: &[u32],
     wanted: &[(u32, i32)],
     from: &Arc<IrqSafeSpinLock<FdEvents>>,
 ) {
     let named = |id: u32| wanted.iter().any(|(other, _)| *other == id);
-    let master = |id: u32| master_of(id).map(|(master, _)| master);
-    let ids = g.controls.iter().map(|c| c.id);
-    let slaves = ids.filter(|slave| master(*slave) == Some(id) && !named(*slave));
-    let slaves: Vec<u32> = slaves.collect();
-    for slave in slaves {
-        let changes = V4L2_EVENT_CTRL_CH_FLAGS | V4L2_EVENT_CTRL_CH_VALUE;
-        send_ctrl_event(g, slave, changes, from);
+    // In the order of the request.
+    for &(id, value) in wanted.iter().filter(|(id, _)| taken.contains(id)) {
+        let control = dev.lock().control_with(id);
+        let Some(control) = control.filter(|c| c.info & INFO_ASYNCHRONOUS == 0) else {
+            continue;
+        };
+        for slave in slaves_of(&control) {
+            if !named(slave.v4l2_id()) {
+                send_slave_event(dev, &control, *slave, Some(from)).await;
+            }
+        }
+        let mut changes = V4L2_EVENT_CTRL_CH_VALUE;
+        if master_of(&control).is_some_and(|(master, _)| named(master)) {
+            changes |= V4L2_EVENT_CTRL_CH_FLAGS;
+        }
+        let value = match control.ctrl_type {
+            V4L2_CTRL_TYPE_RECT => 0,
+            _ => value,
+        };
+        send_ctrl_event(dev, &control, value, changes, Some(from)).await;
     }
-    let mut changes = V4L2_EVENT_CTRL_CH_VALUE;
-    if master(id).is_some_and(named) {
-        changes |= V4L2_EVENT_CTRL_CH_FLAGS;
-    }
-    send_ctrl_event(g, id, changes, from);
 }
 
-/// `uvc_ctrl_send_event`: tell every file that subscribed to control `id`. The
-/// file `from` knows the value that it set, but not what else came of that.
-fn send_ctrl_event(
-    g: &mut VideoDevice,
-    id: u32,
-    changes: u32,
+/// `uvc_ctrl_set_handle`: the camera says later when it has set those of `taken`
+/// that take time, and `from` is the file that knows of the value.
+fn note_setter(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    taken: &[u32],
     from: &Arc<IrqSafeSpinLock<FdEvents>>,
 ) {
-    let Some(control) = listed(&g.controls).find(|c| c.id == id) else {
+    let mut g = dev.lock();
+    for id in taken {
+        let control = g.control_with(*id);
+        if control.is_some_and(|c| c.info & INFO_ASYNCHRONOUS != 0) {
+            g.setters.retain(|(other, _)| other != id);
+            g.setters.push((*id, Arc::downgrade(from)));
+        }
+    }
+}
+
+/// `uvc_ctrl_status_event`: the camera of `/dev/video<node>` says that the control
+/// of `place`, a unit and a selector, has another value, `data`. All files that
+/// subscribed to one of its fields hear of it, but the one that set the control.
+pub async fn control_changed(node: usize, place: (u8, u8), data: &[u8]) {
+    let Some(dev) = crate::devfs_bridge::get_device(node) else {
         return;
     };
-    let payload = ctrl_event(&control, changes);
+    // The first node of its chain hears it for all.
+    if dev.lock().chain.is_some() {
+        return;
+    }
+    let turn = dev.lock().control_lock.clone();
+    let _turn = turn.lock().await;
+    let (changed, from) = {
+        let mut g = dev.lock();
+        let changed = g.values_in(place, data);
+        let is_changed = |id: u32| changed.iter().any(|(other, _)| other.id == id);
+        let set = g.setters.iter().find(|(id, _)| is_changed(*id));
+        let from = set.and_then(|(_, file)| file.upgrade());
+        g.setters.retain(|(id, _)| !is_changed(*id));
+        g.unload(place);
+        for (control, value) in &changed {
+            note_value(&mut g, control, *value);
+        }
+        (changed, from)
+    };
+    for (control, value) in changed {
+        for slave in slaves_of(&control) {
+            send_slave_event(&dev, &control, *slave, from.as_ref()).await;
+        }
+        let changes = V4L2_EVENT_CTRL_CH_VALUE;
+        send_ctrl_event(&dev, &control, value, changes, from.as_ref()).await;
+    }
+}
+
+/// `uvc_ctrl_send_slave_event`: control `master` changed, which decides about `slave` of
+/// its unit, and with it perhaps the value that the camera has for that one.
+async fn send_slave_event(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    master: &ControlState,
+    slave: ControlId,
+    from: Option<&Arc<IrqSafeSpinLock<FdEvents>>>,
+) {
+    let slave = beside(&dev.lock().controls, master, slave.v4l2_id());
+    let Some(slave) = slave else {
+        return;
+    };
+    let (value, changes) = match current_value(dev, &slave).await {
+        Ok(value) => (value, V4L2_EVENT_CTRL_CH_FLAGS | V4L2_EVENT_CTRL_CH_VALUE),
+        Err(_) => (0, V4L2_EVENT_CTRL_CH_FLAGS),
+    };
+    send_ctrl_event(dev, &slave, value, changes, from).await;
+}
+
+/// `uvc_ctrl_send_event`: tell every file that subscribed to `control` that it is
+/// `value`. The file `from` knows the value that it set, but not what else came of that.
+async fn send_ctrl_event(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    control: &ControlState,
+    value: i32,
+    changes: u32,
+    from: Option<&Arc<IrqSafeSpinLock<FdEvents>>>,
+) {
+    let heard = {
+        let g = dev.lock();
+        // Nobody can subscribe to one whose id is that of a control of another unit.
+        let own = g.control_with(control.id).map(|c| c.place) == Some(control.place);
+        let mut files = g.listeners.iter().filter_map(|file| file.upgrade());
+        own && files.any(|file| file.lock().hears(control.id))
+    };
+    if !heard {
+        return;
+    }
+    let payload = ctrl_event(dev, control, value, changes).await;
     let value_alone = changes & V4L2_EVENT_CTRL_CH_FLAGS == 0;
+    let mut g = dev.lock();
     g.listeners.retain(|file| {
         let file = file.upgrade();
         if let Some(file) = &file {
-            let own = Arc::ptr_eq(file, from);
-            file.lock().queue(id, payload, own && value_alone);
+            let own = from.is_some_and(|from| Arc::ptr_eq(file, from));
+            file.lock().queue(control.id, payload, own && value_alone);
         }
         file.is_some()
     });
-    g.readiness.notify(POLL_PRI);
+    g.wake_subscribers();
 }
 
-/// `uvc_ctrl_fill_event`: `struct v4l2_event_ctrl`, in the 64 bytes that
+/// `uvc_ctrl_fill_event`: `struct v4l2_event_ctrl` for `control`, in the 64 bytes that
 /// `v4l2_event` has for it.
-fn ctrl_event(c: &ControlState, changes: u32) -> [u8; 64] {
+async fn ctrl_event(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    control: &ControlState,
+    value: i32,
+    changes: u32,
+) -> [u8; 64] {
+    // Without an answer about the control that decides, there are no limits.
+    let c = queried(dev, *control).await.unwrap_or(ControlState {
+        min: 0,
+        max: 0,
+        step: 0,
+        default: 0,
+        ..*control
+    });
     let mut p = [0u8; 64];
     wr_u32(&mut p, 0, changes); // changes
     wr_u32(&mut p, 4, c.ctrl_type); // type
-    wr_i32(&mut p, 8, c.value); // value (union @8)
+    wr_i32(&mut p, 8, value); // value (union @8)
     wr_u32(&mut p, 16, c.flags); // flags
     wr_i32(&mut p, 20, c.min); // minimum
     wr_i32(&mut p, 24, c.max); // maximum
@@ -2817,13 +3756,25 @@ fn ctrl_event(c: &ControlState, changes: u32) -> [u8; 64] {
     p
 }
 
-fn queryctrl(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
-    let Some(c) = find_ctrl(dev, rd_u32(b, 0)) else {
-        return errno(EINVAL);
+/// `uvc_map_get_name`: V4L2's name for a control that is one of its own.
+fn write_name(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, c: &ControlState, b: &mut [u8]) {
+    let g = dev.lock();
+    let name = match (names::control(c.id), g.mapping_of(c)) {
+        (Some(name), _) => name,
+        (None, Some(mapping)) => return wr_cstr(b, 8, 32, mapping.name()),
+        (None, None) => c.name,
+    };
+    wr_cstr(b, 8, 32, name); // name[32]
+}
+
+async fn queryctrl(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
+    let c = match find_ctrl(dev, rd_u32(b, 0)).await {
+        Ok(control) => control,
+        Err(e) => return errno(e),
     };
     wr_u32(b, 0, c.id); // id (resolved, for NEXT_CTRL)
     wr_u32(b, 4, c.ctrl_type); // type
-    wr_cstr(b, 8, 32, c.name); // name[32]
+    write_name(dev, &c, b);
     wr_i32(b, 40, c.min); // minimum
     wr_i32(b, 44, c.max); // maximum
     wr_i32(b, 48, c.step); // step
@@ -2832,44 +3783,66 @@ fn queryctrl(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     0
 }
 
-/// Resolve a `QUERYCTRL`/`QUERY_EXT_CTRL` id: the control itself, or with
-/// `V4L2_CTRL_FLAG_NEXT_CTRL` the one with the smallest id above it. Every
-/// control here is a simple (non-compound) one, so `NEXT_COMPOUND` alone
-/// finds nothing and together with `NEXT_CTRL` walks the same list
-/// (v4l2-ctrls-api.c `v4l2_query_ext_ctrl()`).
-fn find_ctrl(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, raw_id: u32) -> Option<ControlState> {
+/// `uvc_query_v4l2_ctrl`: resolve a `QUERYCTRL`/`QUERY_EXT_CTRL` id: the control itself,
+/// or with `V4L2_CTRL_FLAG_NEXT_CTRL` and `NEXT_COMPOUND` the one with the smallest id
+/// above it, of those that are a number or of the others. The heading of a class comes
+/// before the first of its numbers.
+async fn find_ctrl(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    raw_id: u32,
+) -> Result<ControlState, i64> {
+    let turn = dev.lock().control_lock.clone();
+    let turn = interruptible(turn.lock()).await;
+    let _turn = turn.ok_or(ERESTARTSYS)?;
     let next = raw_id & V4L2_CTRL_FLAG_NEXT_CTRL != 0;
     let compound = raw_id & V4L2_CTRL_FLAG_NEXT_COMPOUND != 0;
     let id = raw_id & !(V4L2_CTRL_FLAG_NEXT_CTRL | V4L2_CTRL_FLAG_NEXT_COMPOUND);
-    let g = dev.lock();
-    let mut controls = listed(&g.controls);
-    if next {
-        controls.filter(|c| c.id > id).min_by_key(|c| c.id)
-    } else if compound {
-        None
-    } else {
-        controls.find(|c| c.id == id)
+    let found = {
+        let g = dev.lock();
+        if next || compound {
+            let asked = |c: &&ControlState| match c.ctrl_type {
+                V4L2_CTRL_TYPE_RECT => compound,
+                _ => next,
+            };
+            let above = g.controls.iter().filter(|c| c.id > id).filter(asked);
+            let found = above.min_by_key(|c| c.id).copied();
+            let heading = headings(&g.controls).find(|heading| {
+                next && heading.id > id && found.is_some_and(|found| heading.id < found.id)
+            });
+            heading.or(found)
+        } else {
+            listed(&g.controls, id)
+        }
+    };
+    if found.is_none() && !next && !compound {
+        crate::uvc_dbg!(Control, "Control 0x{id:08x} not found");
     }
+    queried(dev, found.ok_or(EINVAL)?).await
 }
 
 /// `VIDIOC_QUERY_EXT_CTRL`: the 64-bit form of `QUERYCTRL` that v4l2-ctl and
-/// libv4l2 try first. Every control is a single 32-bit element.
-fn query_ext_ctrl(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
-    let Some(c) = find_ctrl(dev, rd_u32(b, 0)) else {
-        return errno(EINVAL);
+/// libv4l2 try first. Every control is a single element, of 32 bits or a rectangle.
+async fn query_ext_ctrl(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
+    let c = match find_ctrl(dev, rd_u32(b, 0)).await {
+        Ok(control) => control,
+        Err(e) => return errno(e),
     };
     for byte in b.iter_mut() {
         *byte = 0;
     }
     wr_u32(b, 0, c.id); // id
     wr_u32(b, 4, c.ctrl_type); // type
-    wr_cstr(b, 8, 32, c.name); // name[32]
+    write_name(dev, &c, b);
     wr_i64(b, 40, i64::from(c.min)); // minimum
     wr_i64(b, 48, i64::from(c.max)); // maximum
-    wr_u64(b, 56, c.step.max(0) as u64); // step
+    wr_i64(b, 56, i64::from(c.step)); // step
     wr_i64(b, 64, i64::from(c.default)); // default_value
     wr_u32(b, 72, c.flags); // flags
-    wr_u32(b, 76, 4); // elem_size
+    let size = match c.ctrl_type {
+        V4L2_CTRL_TYPE_RECT => SZ_RECT as u32,
+        _ => 4,
+    };
+    wr_u32(b, 76, size); // elem_size
     wr_u32(b, 80, 1); // elems
     wr_u32(b, 84, 0); // nr_of_dims
     0
@@ -2879,22 +3852,44 @@ fn query_ext_ctrl(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 
 /// `EINVAL` for a non-menu control or an item the camera does not offer,
 /// which is how applications skip the gaps in a menu (v4l2-ctrls-api.c
 /// `v4l2_querymenu()`).
-fn querymenu(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
+async fn querymenu(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     let id = rd_u32(b, 0);
     let index = rd_u32(b, 4);
-    let name = {
-        let g = dev.lock();
-        g.controls
-            .iter()
-            .find(|c| c.id == id)
-            .and_then(|c| c.menu_item(index))
+    let turn = dev.lock().control_lock.clone();
+    let Some(_turn) = interruptible(turn.lock()).await else {
+        return errno(ERESTARTSYS);
     };
-    let Some(name) = name else {
+    let (control, mapped) = {
+        let g = dev.lock();
+        let Some(control) = g.control_with(id) else {
+            return errno(EINVAL);
+        };
+        (control, g.mapping_of(&control))
+    };
+    // What is no item of the menu needs no answer of the camera.
+    if control.ctrl_type != V4L2_CTRL_TYPE_MENU
+        || index >= 64
+        || control.menu_mask & (1u64 << index) == 0
+    {
+        return errno(EINVAL);
+    }
+    let control = if tells_items(&control, mapped.as_deref()) {
+        match limited(dev, &control).await {
+            Ok(limited) => limited,
+            Err(e) => return errno(e),
+        }
+    } else {
+        control
+    };
+    let there = control.menu_mask & (1u64 << index) != 0;
+    let name = match &mapped {
+        Some(mapping) => mapping.item_name(index),
+        None => control.menu_item(index),
+    };
+    let Some(name) = name.filter(|_| there) else {
         return errno(EINVAL);
     };
-    for byte in b[8..].iter_mut() {
-        *byte = 0;
-    }
+    b[8..].fill(0);
     wr_cstr(b, 8, 32, name); // name[32]
     0
 }
@@ -2925,34 +3920,47 @@ fn check_which(op: ExtCtrlOp, which: u32, wanted: &[(u32, i32)]) -> Result<(), u
 
 /// `VIDIOC_G/S/TRY_EXT_CTRLS`: the `v4l2_ext_controls` in `b`, whose controls
 /// are in an array in the caller's memory. All of the request is written back,
-/// also if it fails, so that the application sees where.
+/// also if it fails, so that the application sees where. The array is the same in
+/// the 32-bit ABI, but for the addresses in it.
 async fn ext_ctrls(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     b: &mut [u8],
-    arg: u64,
     ctx: &dyn IoctlContext,
     op: ExtCtrlOp,
     events: &Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> Result<u64, FsError> {
     let (which, count) = (rd_u32(b, 0), rd_u32(b, 4));
     let address = rd_u64(b, 24);
-    if count > V4L2_CID_MAX_CTRLS {
-        return Ok(errno(EINVAL));
-    }
     let mut array = vec![0u8; count as usize * SZ_EXT_CONTROL];
     if count != 0 {
         ctx.read(address, &mut array)?;
     }
     let entries = array.chunks_exact(SZ_EXT_CONTROL);
     let mut wanted: Vec<(u32, i32)> = entries.map(|e| (rd_u32(e, 0), rd_i32(e, 12))).collect();
+    // `v4l2_compat_get_array_args`: a 32-bit program has shorter addresses.
+    let short = ctx.in_compat_syscall();
+    let places = array.chunks_exact(SZ_EXT_CONTROL).map(|e| {
+        let address = if short {
+            u64::from(rd_u32(e, 12))
+        } else {
+            rd_u64(e, 12)
+        };
+        (rd_u32(e, 4), address)
+    });
+    let mut payloads = Payloads {
+        ctx,
+        places: places.collect(),
+    };
     let done = match check_which(op, which, &wanted) {
-        Ok(()) => access_controls(dev, op, which, &mut wanted, events).await,
+        Ok(()) => access_controls(dev, op, which, &mut wanted, &mut payloads, events).await,
         Err(index) => Err((EINVAL, index)),
     };
     let entries = array.chunks_exact_mut(SZ_EXT_CONTROL);
-    for (e, (_, value)) in entries.zip(&wanted) {
+    // A program that has too little room for a value learns how much there has to be.
+    for ((e, (_, value)), (size, _)) in entries.zip(&wanted).zip(&payloads.places) {
+        wr_u32(e, 4, *size); // size
         wr_u32(e, 8, 0); // reserved2
-        wr_i32(e, 12, *value); // value
+        wr_i32(e, 12, *value); // value, or the low half of ptr
     }
     let (ret, index) = match done {
         Ok(()) => (0, 0),
@@ -2963,13 +3971,12 @@ async fn ext_ctrls(
     if count != 0 {
         ctx.write(address, &array)?;
     }
-    ctx.write(arg, b)?;
     Ok(ret)
 }
 
 /// `uvc_ioctl_subscribe_event`: from now on the file hears of the changes of a
 /// control, and with `V4L2_EVENT_SUB_FL_SEND_INITIAL` also what it is now.
-fn subscribe_event(
+async fn subscribe_event(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     b: &mut [u8],
     events: &Arc<IrqSafeSpinLock<FdEvents>>,
@@ -2978,25 +3985,39 @@ fn subscribe_event(
     if rd_u32(b, 0) != V4L2_EVENT_CTRL {
         return errno(EINVAL);
     }
-    // A program decides how many files listen.
-    let mut g = narf_lib::sync::lock_with_spare_in(|| dev.lock(), |g| &mut g.listeners, 1);
-    let Some(control) = listed(&g.controls).find(|c| c.id == id) else {
-        return errno(EINVAL);
+    let turn = dev.lock().control_lock.clone();
+    let Some(_turn) = interruptible(turn.lock()).await else {
+        return errno(ERESTARTSYS);
     };
-    let mut file = events.lock();
-    if file.subs.iter().any(|sub| sub.id == id) {
+    let initial = flags & V4L2_EVENT_SUB_FL_SEND_INITIAL != 0;
+    // `v4l2_event_subscribe`: one that is there stays as it is.
+    if events.lock().hears(id) {
         return 0;
     }
+    let Some(control) = listed(&dev.lock().controls, id) else {
+        return errno(EINVAL);
+    };
+    // A heading is subscribed to, but nothing ever comes of it.
+    let first = if initial && control.ctrl_type != V4L2_CTRL_TYPE_CTRL_CLASS {
+        let _use = CameraUse::of(dev);
+        let (value, changes) = match current_value(dev, &control).await {
+            Ok(value) => (value, V4L2_EVENT_CTRL_CH_FLAGS | V4L2_EVENT_CTRL_CH_VALUE),
+            Err(_) => (0, V4L2_EVENT_CTRL_CH_FLAGS),
+        };
+        Some(ctrl_event(dev, &control, value, changes).await)
+    } else {
+        None
+    };
+    // A program decides how many files listen.
+    let mut g = narf_lib::sync::lock_with_spare_in(|| dev.lock(), |g| &mut g.listeners, 1);
+    let mut file = events.lock();
     file.subs.push(Subscription {
         id,
         feedback: flags & V4L2_EVENT_SUB_FL_ALLOW_FEEDBACK != 0,
         pending: None,
     });
-    // A heading is subscribed to, but nothing ever comes of it.
-    if flags & V4L2_EVENT_SUB_FL_SEND_INITIAL != 0 && control.ctrl_type != V4L2_CTRL_TYPE_CTRL_CLASS
-    {
-        let changes = V4L2_EVENT_CTRL_CH_FLAGS | V4L2_EVENT_CTRL_CH_VALUE;
-        file.queue(id, ctrl_event(&control, changes), false);
+    if let Some(payload) = first {
+        file.queue(id, payload, false);
     }
     drop(file);
     let mut listeners = g.listeners.iter();
@@ -3005,7 +4026,7 @@ fn subscribe_event(
         g.listeners.retain(|file| file.strong_count() != 0);
         g.listeners.push(Arc::downgrade(events));
     }
-    g.readiness.notify(POLL_PRI);
+    g.wake_subscribers();
     0
 }
 
@@ -3065,14 +4086,10 @@ async fn dqevent(
         if ctx.nonblocking() {
             return Ok(errno(ENOENT));
         }
-        if dev.lock().disconnected {
-            return Ok(errno(ENODEV));
-        }
         let over = core::future::poll_fn(|cx| {
             // The waker is there before the look, so no event gets past it.
-            let _ = wait.readiness.arm(wait.id, POLL_PRI | POLL_HUP, cx.waker());
-            let event = events.lock().has_events();
-            if event || dev.lock().disconnected {
+            let _ = wait.readiness.arm(wait.id, POLL_PRI, cx.waker());
+            if events.lock().has_events() {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -3123,33 +4140,67 @@ fn g_selection(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     0
 }
 
-fn enuminput(b: &mut [u8]) -> u64 {
-    // Single camera input only.
-    if rd_u32(b, 0) != 0 {
-        return errno(EINVAL);
+/// `uvc_ioctl_enum_input`: the inputs that the selector unit has, or the one that
+/// there is.
+fn enuminput(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
+    let index = rd_u32(b, 0) as usize;
+    let g = dev.lock();
+    let input = match g.camera.inputs.get(index) {
+        Some(Some((name, camera))) => (name.as_str(), *camera),
+        None if index == 0 && g.camera.inputs.is_empty() => ("Camera", true),
+        _ => return errno(EINVAL),
+    };
+    b[4..].fill(0);
+    wr_cstr(b, 4, 32, input.0); // name[32]
+    if input.1 {
+        wr_u32(b, 36, V4L2_INPUT_TYPE_CAMERA); // type
     }
-    wr_cstr(b, 4, 32, "Camera"); // name[32]
-    wr_u32(b, 36, V4L2_INPUT_TYPE_CAMERA); // type
-    wr_u32(b, 40, 0); // audioset
-    wr_u32(b, 44, 0); // tuner
-    wr_u64(b, 48, 0); // std (v4l2_std_id)
-    wr_u32(b, 56, 0); // status
-    wr_u32(b, 60, 0); // capabilities
     0
 }
 
-fn g_input(b: &mut [u8]) -> u64 {
-    // Current input index is always 0.
-    wr_u32(b, 0, 0);
+/// `UVC_SU_INPUT_SELECT_CONTROL`
+const INPUT_SELECT: u8 = 1;
+
+/// The selector unit of the camera, with how many inputs it has. `None` if there
+/// is nothing to choose.
+fn selector(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) -> Option<(Arc<dyn ExtensionUnits>, u8, u32)> {
+    let g = dev.lock();
+    let units = g.extension_units.clone()?;
+    Some((units, g.camera.selector?, g.camera.inputs.len() as u32))
+}
+
+/// `uvc_ioctl_g_input`.
+async fn g_input(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
+    let mut input = 0;
+    if let Some((units, unit, _)) = selector(dev) {
+        let answer = units.query(extension_unit::GET_CUR, unit, INPUT_SELECT, vec![0]);
+        match answer.await.as_deref() {
+            // The unit counts from 1.
+            Ok(&[pin]) => input = u32::from(pin).wrapping_sub(1),
+            Ok(_) => return errno(EIO),
+            Err(e) => return errno(*e),
+        }
+    }
+    wr_u32(b, 0, input);
     0
 }
 
-fn s_input(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
+/// `uvc_ioctl_s_input`.
+async fn s_input(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     if !dev.lock().buffers.is_empty() {
         return errno(EBUSY);
     }
-    if rd_u32(b, 0) != 0 {
+    let input = rd_u32(b, 0);
+    let Some((units, unit, inputs)) = selector(dev) else {
+        return if input == 0 { 0 } else { errno(EINVAL) };
+    };
+    if input >= inputs {
         return errno(EINVAL);
     }
-    0
+    let pin = vec![input as u8 + 1];
+    let set = units.query(extension_unit::SET_CUR, unit, INPUT_SELECT, pin);
+    match set.await {
+        Ok(_) => 0,
+        Err(e) => errno(e),
+    }
 }
