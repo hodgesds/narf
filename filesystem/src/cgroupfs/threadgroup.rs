@@ -339,7 +339,7 @@ impl Drop for Attach {
                 super::release(id);
             }
             done += 1;
-            if done.is_multiple_of(super::STEP) {
+            if done % super::STEP == 0 {
                 rest();
             }
         }
