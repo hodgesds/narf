@@ -102,9 +102,7 @@ fn share(
     read_only: bool,
     policy: PolicyOptions,
 ) -> Result<Arc<Volume>, FsError> {
-    // The superblock of one type is not found for the other, and the device is
-    // held for it (`setup_bdev_super`, EBUSY).
-    if existing.is_read_only() != read_only || existing.is_ext2_type() != policy.ext2_type {
+    if existing.is_read_only() != read_only {
         return Err(FsError::Busy);
     }
     // The shared superblock is the one the new mount will write through,

@@ -103,28 +103,14 @@ fn ext_factory(
 
 /// Register named mount constructors without mounting a volume.
 pub fn register_fstypes() {
-    narf_filesystem::register_block_fstype_ctx("ext2", build_ext2);
+    narf_filesystem::register_block_fstype_ctx("ext2", build_named);
     narf_filesystem::register_block_fstype_ctx("ext3", build_named);
     // `ext4-module-only` leaves the name to `ext4.ko`.
     #[cfg(not(feature = "ext4-module-only"))]
     narf_filesystem::register_block_fstype_ctx("ext4", build_named);
 }
 
-/// `mount -t ext2 <source>`: the rename flags are those of `fs/ext2`.
-fn build_ext2(
-    request: &narf_filesystem::MountRequest<'_>,
-) -> Result<alloc::sync::Arc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
-    build_typed(request, true)
-}
-
-/// `mount -t ext3 <source>` and `mount -t ext4 <source>`.
-fn build_named(
-    request: &narf_filesystem::MountRequest<'_>,
-) -> Result<alloc::sync::Arc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
-    build_typed(request, false)
-}
-
-/// The device's volume, honouring a read-only
+/// `mount -t ext4 <source>`: the device's volume, honouring a read-only
 /// request (`MS_RDONLY`, or `ro` in the data). A read-write request the
 /// volume cannot honour fails the way Linux's does:
 /// - a feature Linux does not know: `ext4_fill_super`'s EINVAL;
@@ -134,9 +120,8 @@ fn build_named(
 ///   device under `narf.disks=`: EROFS, which makes libmount retry
 ///   read-only ("write-protected, mounted read-only"), so mountinfo stays
 ///   truthful.
-fn build_typed(
+fn build_named(
     request: &narf_filesystem::MountRequest<'_>,
-    ext2_type: bool,
 ) -> Result<alloc::sync::Arc<dyn narf_filesystem::FsInstance>, narf_filesystem::FsError> {
     use narf_filesystem::FsError;
     use volume::sb_state::Refusal;
@@ -153,8 +138,7 @@ fn build_typed(
         .strip_prefix("/dev/")
         .unwrap_or(request.source);
     let dev = narf_block::find_block_device(name).ok_or(FsError::NotFound)?;
-    let mut policy = mount_opts::parse_policy(request.options);
-    policy.ext2_type = ext2_type;
+    let policy = mount_opts::parse_policy(request.options);
     let volume = registry::mount_with_options(dev, read_only, noload, policy)?;
     if !read_only && volume.is_read_only() {
         return match volume.refusal() {

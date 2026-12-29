@@ -437,8 +437,6 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// `data_err=abort` in force: a failed ordered-data write at journal
     /// commit aborts the journal instead of committing (`jbd.rs`).
     data_err_abort: core::sync::atomic::AtomicBool,
-    /// `PolicyOptions::ext2_type` of the mount that made the volume.
-    ext2_type: bool,
     /// The gate rules this mount was made under.
     profile: sb_state::GateProfile,
     /// Why the gate refused a read-write mount, if it did.
@@ -1127,7 +1125,6 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             access_times: IrqSafeSpinLock::new(()),
             errors_policy: core::sync::atomic::AtomicU8::new(errors_policy.code()),
             data_err_abort: core::sync::atomic::AtomicBool::new(data_err_abort),
-            ext2_type: policy.ext2_type,
             profile,
             refusal,
             mount_state,
