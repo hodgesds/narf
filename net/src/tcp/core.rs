@@ -758,11 +758,7 @@ fn cached_egress_for_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> Option<CachedEgress
     if let Some(egress) = arc.lock().egress.clone() {
         return Some(egress);
     }
-    let snapshot = {
-        let t = arc.lock();
-        iface_for_tcb(&t)?
-    };
-    let resolved = CachedEgress::from(snapshot);
+    let resolved = CachedEgress::from(way_out(arc)?);
     let mut t = arc.lock();
     Some(t.egress.get_or_insert(resolved).clone())
 }
@@ -5638,6 +5634,8 @@ pub fn set_route_by(id: u32, mut by: crate::route::RouteBy) -> Result<(), ()> {
         t.remote_mac = mac.unwrap_or([0; 6]);
         t.nexthop = found.nexthop;
         t.egress = Some(found.dev.into());
+    } else {
+        t.neigh.route_is_lost = true;
     }
     Ok(())
 }
@@ -5776,6 +5774,27 @@ fn iface_for_tcb(t: &Tcb) -> Option<crate::iface::NetIfaceSnapshot> {
     }
     let route = route6(t.net_ns_id, &t.remote_addr6, t.oif, &flow6(t));
     route.ok().map(|(dev, _)| dev)
+}
+
+/// `__sk_dst_check`, `__ip_queue_xmit`: the device that the next segment leaves by. A
+/// connection over IPv4 that has lost its route looks for another one with each segment, and
+/// the segment is counted if there is none.
+fn way_out(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> Option<iface::NetIfaceSnapshot> {
+    {
+        let t = arc.lock();
+        let dev = iface_for_tcb(&t);
+        let is_lost = t.neigh.route_is_lost || (dev.is_none() && t.egress.is_some());
+        if !is_lost || t.is_ipv6 || t.unheard || t.state == TcpState::TimeWait {
+            return dev;
+        }
+    }
+    dst_reset(arc);
+    let t = arc.lock();
+    if t.neigh.route_is_lost {
+        crate::ip_mib::count(t.net_ns_id, crate::ip_mib::Ip::OutNoRoutes);
+        return None;
+    }
+    iface_for_tcb(&t)
 }
 
 /// A segment of `t`, with what its socket says for the IP header.
@@ -6047,7 +6066,7 @@ fn syn_flags(ack_too: bool) -> u8 {
 /// Send a SYN, or with `ack_too` a SYN-ACK, whose timestamp is `our_ts`.
 /// `false` when the connection has no device to send on.
 fn emit_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool, our_ts: u32) -> bool {
-    let Some(iface) = iface_for_tcb(&arc.lock()) else {
+    let Some(iface) = way_out(arc) else {
         return false;
     };
     let (our_iss, ack, mss, our_wscale, peer_tsval, policy) = {
@@ -6114,7 +6133,7 @@ fn record_syn(t: &mut Tcb, flags: u8) {
 }
 
 pub(super) fn send_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, extra_flags: u8) {
-    let iface = match iface_for_tcb(&arc.lock()) {
+    let iface = match way_out(arc) {
         Some(i) => i,
         None => return,
     };
@@ -6187,7 +6206,7 @@ pub(super) fn answer_rst(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, ack: u32, ac
 }
 
 fn send_rst_as(arc: &Arc<IrqSafeSpinLock<Tcb>>, seq: u32, ack: u32, ack_flag: bool, answers: bool) {
-    let iface = match iface_for_tcb(&arc.lock()) {
+    let iface = match way_out(arc) {
         Some(i) => i,
         None => return,
     };
@@ -6677,11 +6696,13 @@ fn dst_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
         (way, ends.0, ends.1)
     };
     let Ok(iface::Ipv4Egress { dev, nexthop, .. }) = ipv4_tcp_route(&way, local, peer) else {
+        // `inet_csk_route_req`, `__ip_queue_xmit`: without one nothing is sent
+        // ([`way_out`]).
         let mut t = arc.lock();
-        if t.in_syn_queue {
-            // `inet_csk_route_req` finds none: the SYN-ACK is not sent.
-            t.egress = None;
-        }
+        t.egress = None;
+        t.tx_bind = None;
+        t.neigh.reset();
+        t.neigh.route_is_lost = true;
         return;
     };
     let mac = crate::arp_cache::lookup(&dev.name, nexthop).unwrap_or([0; 6]);
@@ -6807,7 +6828,7 @@ fn fire_retransmit(
         }
         (seq, end, payload, fin, t.rcv_nxt, window, opts)
     };
-    let iface = iface_for_tcb(&arc.lock());
+    let iface = way_out(arc);
     // Without a route nothing is sent, and the timer backs off as if it had
     // been (`tcp_retransmit_skb` returns a negative error).
     let (sent, refused) = match iface {
@@ -6894,8 +6915,7 @@ pub(super) fn send_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>, counter: Mib) -> bool 
         delack::sent(&mut t);
         (t.snd_una.wrapping_sub(1), window, opts, t.rcv_nxt)
     };
-    let iface = iface_for_tcb(&arc.lock());
-    let Some(iface) = iface else {
+    let Some(iface) = way_out(arc) else {
         return false;
     };
     let frame = build_tcb_frame(
@@ -6964,6 +6984,8 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     // first call to `send_data` resolves it only after this loop chose MSS
     // chunks, delaying TSO until a later ACK-driven pump.
     let Some(egress) = cached_egress_for_tcb(arc) else {
+        // `tcp_write_xmit` sent nothing: the timer tries again.
+        recovery::check_probe_timer(&mut arc.lock());
         return;
     };
     // A driver that implements the transmit-queue contract can refuse a
@@ -9927,7 +9949,7 @@ fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, tail: Option<u32>) -> bool {
         }
         (seq, end, payload, fin, window, t.rcv_nxt, opts, counter)
     };
-    let iface = iface_for_tcb(&arc.lock());
+    let iface = way_out(arc);
     let sent = iface.is_some_and(|iface| {
         let frame = build_tcb_frame(
             &iface,

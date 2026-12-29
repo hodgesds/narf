@@ -29,6 +29,8 @@ pub(super) struct Neighbour {
     is_known: bool,
     /// The next hop over IPv6, once a segment has looked for it.
     next6: Option<[u8; 16]>,
+    /// There was no route to it when it was last looked for.
+    pub(super) route_is_lost: bool,
 }
 
 impl Neighbour {
@@ -39,7 +41,10 @@ impl Neighbour {
 
     /// `__sk_dst_reset`: the connection has another way.
     pub(super) fn reset(&mut self) {
-        (self.looked_ns, self.is_known, self.next6) = (0, false, None);
+        *self = Self {
+            confirms: self.confirms,
+            ..Self::default()
+        };
     }
 }
 
