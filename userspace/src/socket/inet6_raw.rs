@@ -260,10 +260,12 @@ pub(super) fn deliver(packet: &Received<'_>) -> bool {
     };
     let mut matched = false;
     for socket in proc_sockets::raw6_sockets_in(ns, u32::from(packet.protocol)) {
-        let (limit, dev, filter) = {
+        let (limit, dev, filter, checksum) = {
             let options = socket.options.lock();
+            let checksum = socket.raw6_checksum(&options).is_some();
             let limit = options.rcvbuf as usize;
-            (limit, options.bindtodevice_index, options.sk_filter())
+            let filter = options.sk_filter();
+            (limit, options.bindtodevice_index, filter, checksum)
         };
         let mut state = socket.state.lock();
         let SocketState::Inet6Raw {
@@ -285,6 +287,11 @@ pub(super) fn deliver(packet: &Received<'_>) -> bool {
         }
         matched = true;
         if *rx_bytes >= limit {
+            continue;
+        }
+        // `rawv6_rcv_skb`: a socket that has a checksum gets no packet with a wrong one.
+        let ends = (packet.source, packet.destination);
+        if checksum && raw6_options::checksum_of(ends, packet.protocol, packet.body) != 0 {
             continue;
         }
         let kept = match filter {

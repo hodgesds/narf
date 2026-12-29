@@ -319,6 +319,10 @@ pub struct SockOptExt {
     pub ipv6_autoflowlabel: Option<bool>,
     pub ipv6_minhopcount: i32,
     pub ipv6_router_alert: bool,
+    /// `HDRINCL` and `raw6_sk(sk)->offset` (below 0 without a checksum) of a raw socket,
+    /// if they were set ([`super::raw6_options`]).
+    pub ipv6_hdrincl: Option<bool>,
+    pub ipv6_checksum: Option<i32>,
     pub ipv6_router_alert_isolate: bool,
     pub ipv6_recverr_rfc4884: bool,
     pub ipv6_srcprefs: u32,
@@ -430,6 +434,8 @@ impl Default for SockOptExt {
             ipv6_autoflowlabel: None,
             ipv6_minhopcount: 0,
             ipv6_router_alert: false,
+            ipv6_hdrincl: None,
+            ipv6_checksum: None,
             ipv6_router_alert_isolate: false,
             ipv6_recverr_rfc4884: false,
             ipv6_srcprefs: 0,
@@ -901,6 +907,16 @@ impl SocketFile {
             SOL_RAW if self.domain == AF_INET && self.kind == SOCK_RAW => {
                 Some(self.icmp_filter_set(name, value))
             }
+            SOL_RAW if self.domain == AF_INET6 && self.kind == SOCK_RAW => {
+                Some(self.raw6_set(level, name, value))
+            }
+            IPPROTO_IPV6
+                if self.domain == AF_INET6
+                    && self.kind == SOCK_RAW
+                    && raw6_options::is_one(name) =>
+            {
+                Some(self.raw6_set(level, name, value))
+            }
             IPPROTO_IP if self.ip_level_applies() => self.ip_set(name, value),
             IPPROTO_IP if self.domain == AF_INET6 => Some(ENOPROTOOPT_R),
             IPPROTO_IPV6 if self.domain == AF_INET6 => self.ipv6_set(name, value),
@@ -928,6 +944,13 @@ impl SocketFile {
             SOL_SOCKET => self.sol_socket_get(name, buf),
             SOL_RAW if self.domain == AF_INET && self.kind == SOCK_RAW => {
                 Some(self.icmp_filter_get(name, buf))
+            }
+            SOL_RAW | IPPROTO_IPV6
+                if self.domain == AF_INET6
+                    && self.kind == SOCK_RAW
+                    && (level == SOL_RAW || raw6_options::is_one(name)) =>
+            {
+                Some(self.raw6_get(name, buf))
             }
             IPPROTO_IP if self.ip_level_applies() => self.ip_get(name, buf),
             IPPROTO_IPV6 if self.domain == AF_INET6 => self.ipv6_get(name, buf),

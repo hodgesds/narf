@@ -72,6 +72,7 @@ mod pkt_options;
 mod pmtu;
 #[cfg(feature = "kernel-test")]
 mod queue_limit_tests;
+mod raw6_options;
 mod raw_err;
 #[cfg(feature = "kernel-test")]
 mod rcvlowat_tests;
@@ -11930,6 +11931,13 @@ impl SocketFile {
                     Ok(ipc) => ipc,
                     Err(e) => return SocketOpResult::Err(e),
                 };
+                if self.raw6_includes_header() {
+                    // `sock_alloc_send_pskb`.
+                    return match self.take_pending_error() {
+                        Some(error) => SocketOpResult::Err(error),
+                        None => self.rawv6_send_hdrinc(buf, dest, local_addr, &ipc),
+                    };
+                }
                 if protocol == IPPROTO_ICMPV6 && buf.len() < 4 {
                     // `rawv6_probe_proto_opt` reads the type and the code,
                     // `rawv6_push_pending_frames` puts the checksum behind them.
@@ -11965,6 +11973,16 @@ impl SocketFile {
                     // No IPv6 header has room for it.
                     return SocketOpResult::Err(SockError::InvalidArg);
                 };
+                let checksum = self.raw6_checksum(&options);
+                if checksum.is_some_and(|at| at + 1 >= buf.len()) {
+                    return SocketOpResult::Err(SockError::InvalidArg);
+                }
+                let summed = |source: [u8; 16], body: &[u8]| {
+                    checksum.map(|at| {
+                        let ends = (source, dest.0);
+                        raw6_options::with_checksum(ends, next_header, at, body)
+                    })
+                };
                 let is_local = dest.0 == LOOPBACK_V6
                     || (first_hop == dest.0
                         && narf_net::ipv6::addrs::is_local_in(self.net_ns_id(), &dest.0));
@@ -11973,13 +11991,19 @@ impl SocketFile {
                         narf_lib::sysctl::ipv6::hop_limit(self.net_ns_id(), "lo")
                     });
                     let fields = (hop_limit, options.ext.ipv6_tclass as u8);
+                    let source = match local_addr == [0; 16] {
+                        true => dest.0,
+                        false => local_addr,
+                    };
+                    let whole = summed(source, buf);
+                    let body = whole.as_deref().unwrap_or(buf);
                     let received = match narf_net::ipv6_stack::raw_passes_loopback(
                         self.net_ns_id(),
                         dest.0,
                         next_header,
                         fields,
                         &ipc.headers,
-                        buf,
+                        body,
                     ) {
                         Ok(received) => received,
                         Err(narf_net::ipv6_stack::Icmp6SendError::MessageTooLong) => {
@@ -11987,15 +12011,11 @@ impl SocketFile {
                         }
                         Err(_) => return SocketOpResult::Err(SockError::PermDenied),
                     };
-                    self.rawv6_stamp_on_lo(next_header, fields, &ipc.headers, buf);
+                    self.rawv6_stamp_on_lo(next_header, fields, &ipc.headers, body);
                     if !received {
                         // Dropped on its way in, which the sender does not see.
                         return SocketOpResult::Ok(buf.len() as u64);
                     }
-                    let source = match local_addr == [0; 16] {
-                        true => dest.0,
-                        false => local_addr,
-                    };
                     let _ = inet6_raw::deliver(&narf_net::ipv6::raw::Received {
                         net_ns_id: self.net_ns_id(),
                         iface: "lo",
@@ -12004,7 +12024,7 @@ impl SocketFile {
                         protocol: next_header,
                         hop_limit: fields.0,
                         traffic_class: fields.1,
-                        body: buf,
+                        body,
                     });
                     return SocketOpResult::Ok(buf.len() as u64);
                 }
@@ -12081,12 +12101,14 @@ impl SocketFile {
                 };
                 let sockc = self.send_sockc();
                 let tstamp = narf_net::sock_tstamp::TxReq::ip_append(&self.tstamp, &sockc);
+                let whole = summed(source, buf);
+                let body = whole.as_deref().unwrap_or(buf);
                 match narf_net::ipv6_stack::send_icmp6_headers_in(
                     net_ns_id,
                     &iface_name,
                     source,
                     dest.0,
-                    buf,
+                    body,
                     hop_limit,
                     self.send_priority(),
                     narf_net::ipv6_stack::Icmp6TxOpts {

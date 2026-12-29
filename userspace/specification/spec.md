@@ -5449,6 +5449,13 @@ requires `CAP_NET_RAW` in the network namespace's owning user namespace.
 AF_INET6 registers `SOCK_RAW` with `IPPROTO_ICMPV6` (58) and other raw protocols;
 opening one requires `CAP_NET_RAW` authority and must not return `EAFNOSUPPORT`.
 The port in the local name of a raw socket is its protocol (`inet_create`).
+`IPV6_CHECKSUM` (`socket/raw6_options.rs`, `do_rawv6_setsockopt`) names the place of a checksum
+over the message and the pseudo-header: the kernel puts it into what the socket sends, and
+drops a packet for it whose checksum is wrong. It is on at 4 for mobility headers, and at 2
+for ICMPv6, where it is always there. With `IPV6_HDRINCL`, which `IPPROTO_RAW` sockets have
+from the start, a message begins with its own IPv6 header and is sent as it is to the address
+of the send, up to the MTU of the device (`rawv6_send_hdrinc`,
+`narf_net::ipv6::raw::send_whole`).
 Those of other protocols than ICMPv6 send their payload in an IPv6 packet of the protocol,
 without a checksum of the kernel's, and get what comes in for it from other hosts
 (`narf_net::ipv6::raw`) and from this one, each matching socket its copy

@@ -14,7 +14,7 @@ use narf_net::ipv6::{addrs, ndp, route};
 pub(super) const NIC6: [u8; 16] = own(1);
 pub(super) const PEER6: [u8; 16] = own(2);
 /// Another node on the link.
-const NODE6: [u8; 16] = own(3);
+pub(super) const NODE6: [u8; 16] = own(3);
 
 const IPPROTO_ICMP: u64 = 1;
 const IPPROTO_ICMPV6: u64 = 58;
