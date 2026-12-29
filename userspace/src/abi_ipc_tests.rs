@@ -5194,7 +5194,7 @@ fn smoke_abi_ipc_long_segment_takes_what_is_touched() -> TestResult {
         let id = call(Syscall::Shmget.raw(), a2(0, LEN, flags))
             .filter(|id| *id > 0)
             .ok_or("a segment of a terabyte was refused")? as u64;
-        let verdict = (|| {
+        let verdict = (|| -> Result<(), &'static str> {
             let vtable = crate::handlers::shmem_vtable().ok_or("setup: no shmem registry")?;
             let handle = crate::handlers::__test_shm_handle(id).ok_or("setup: no segment")?;
             let usage = || (vtable.usage)(handle, 0, u64::MAX);

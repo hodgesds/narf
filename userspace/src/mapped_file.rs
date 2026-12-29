@@ -3517,6 +3517,10 @@ pub(crate) fn populate_file_cache(ops: &Arc<dyn FileOps>, offset: u64, len: u64)
 /// (no writeback state); anonymous ranges have no owner and are a no-op. What a file of
 /// shared memory has in swap is read into the swap cache (`shmem_swapin_range`).
 pub(crate) fn populate_mapped_range(address_space_id: u64, base: u64, len: u64) {
+    /// Of a mapping: its base, its length, where in the file it begins, whether the cache
+    /// here has its pages, and the file.
+    type Row = (u64, u64, u64, bool, Arc<dyn FileOps>);
+
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
         return;
     };
@@ -3528,7 +3532,7 @@ pub(crate) fn populate_mapped_range(address_space_id: u64, base: u64, len: u64) 
     let owners = narf_lib::sync::snapshot_pre_reserved(
         || bucket.lock(),
         |owners| owners.iter().filter(covers).count(),
-        |owners, out: &mut Vec<(u64, u64, u64, bool, Arc<dyn FileOps>)>| {
+        |owners, out: &mut Vec<Row>| {
             out.extend(owners.iter().filter(covers).map(|mapping| {
                 (
                     mapping.base,
