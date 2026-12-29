@@ -1236,10 +1236,12 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   several streams. `uvc::topology::cameras` makes the chains of units and terminals
   (`uvc_scan_device` of Linux v7.4), and each output that streams has a
   `/dev/video<N>` node with the controls, inputs and Extension Units of its chain
-  (`uvc_register_terms`). `bind_cameras_with_transport` has one `UvcDevice` for each
+  (`uvc_register_terms`). The first node of a chain has its controls, who subscribed
+  to them and what was set for the others too (`CameraInfo::chain_of`,
+  `devfs_bridge::controls_of`, `uvc_video_chain`), and all share the priorities of
+  their files. `bind_cameras_with_transport` has one `UvcDevice` for each
   node; the nodes of a camera share its status endpoint, and all of them go with
-  the slot. Their requests wait for each other's on the default pipe, and transfers
-  wait while an endpoint of the slot comes or goes. A camera whose descriptors make
+  the slot. Their requests wait for each other's on the default pipe. A camera whose descriptors make
   no chain gets no node (`uvc_scan_device`). A camera that cannot be used does not keep the
   others of the device from being bound. A module registers a node for each stream
   with `narf_usb_video_register`; its streams take turns on the default pipe.

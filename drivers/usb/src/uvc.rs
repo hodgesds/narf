@@ -1602,20 +1602,24 @@ impl<T: UvcTransport> BoundDevice<'_, T> {
                 control: control.ok_or(UvcError::ProbeFailed)?,
             });
         }
+        let mut firsts = alloc::vec![None; chains.len()];
         let nodes = ready.into_iter().map(|stream| {
             let (_, controls) = &chains[stream.chain];
-            self.publish(vc_iface, clock_frequency, stream, controls, msxu)
+            let first = &mut firsts[stream.chain];
+            self.publish(vc_iface, clock_frequency, stream, controls, first, msxu)
         });
         Ok(nodes.collect())
     }
 
-    /// `uvc_register_video`: give `stream` its nodes and its registry entry.
+    /// `uvc_register_video`: give `stream` its nodes and its registry entry. `first` is
+    /// the first node of its chain, which has the controls for the others.
     fn publish(
         &self,
         vc_iface: u8,
         clock_frequency: u32,
         stream: ReadyStream<'_>,
         (bound_controls, pu_unit_id, ct_unit_id): &(Vec<BoundUvcControl>, u8, u8),
+        first: &mut Option<usize>,
         msxu: bool,
     ) -> usize {
         let ReadyStream {
@@ -1625,20 +1629,24 @@ impl<T: UvcTransport> BoundDevice<'_, T> {
             control,
             ..
         } = stream;
-        let camera = crate::uvc_names::describe(
+        let mut camera = crate::uvc_names::describe(
             (self.transport.controller_id(), self.slot_id),
             self.cfg,
             vc_iface,
             descriptors,
             self.known.quirks,
         );
+        camera.chain_of = *first;
         let formats = narf_drivers_video::v4l2_ioctl::uvc_to_v4l2_formats(&vs.formats);
         let video_node =
             narf_drivers_video::devfs_bridge::register_camera(camera, formats, Some(control));
-        narf_drivers_video::devfs_bridge::set_controls(
-            video_node,
-            bound_controls.iter().map(|b| b.state).collect(),
-        );
+        if first.is_none() {
+            *first = Some(video_node);
+            narf_drivers_video::devfs_bridge::set_controls(
+                video_node,
+                bound_controls.iter().map(|b| b.state).collect(),
+            );
+        }
         let units = crate::uvc_xu::units(descriptors);
         let units = alloc::sync::Arc::new(CameraUnits { video_node, units });
         narf_drivers_video::devfs_bridge::set_extension_units(video_node, units);

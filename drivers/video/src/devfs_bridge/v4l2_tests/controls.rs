@@ -288,3 +288,60 @@ fn the_camera_tells_what_changed() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/video/v4l2", the_camera_tells_what_changed);
+
+/// `uvc_video_chain`: the nodes that stream from one chain of units have its controls
+/// together, with whoever subscribed to them, and the priorities of their files.
+fn nodes_of_a_chain_share_its_controls() -> TestResult {
+    let register = |chain_of| {
+        let camera = CameraInfo {
+            chain_of,
+            ..Default::default()
+        };
+        register_camera(camera, Vec::new(), None)
+    };
+    let first = register(None);
+    // The third is told of the second, and has its controls from the first.
+    let second = register(Some(first));
+    let third = register(Some(second));
+    let other = register(None);
+    let all = [first, second, third, other];
+    let [Some(one), Some(two), Some(three), Some(alone)] = all.map(get_device) else {
+        return TestResult::Fail("the nodes should be there");
+    };
+    let brightness = ControlState::integer(BRIGHTNESS, "Brightness", 0, 100, 1, 1, 1);
+    set_controls(first, vec![brightness]);
+    let m = Mock::new(true);
+    let new_file = || Arc::new(IrqSafeSpinLock::new(FdEvents::new()));
+    let files = [new_file(), new_file()];
+    if !subscribe(&two, &m, &files[0], BRIGHTNESS) || !subscribe(&three, &m, &files[1], BRIGHTNESS)
+    {
+        return TestResult::Fail("each node should have the controls of the chain");
+    }
+    let (ret, ..) = ext_ctrls(&one, &m, 72, 0, &[(BRIGHTNESS, 10)]);
+    if ret != 0
+        || heard(&two, &m, &files[0]) != Some([BRIGHTNESS, 10, 1])
+        || heard(&three, &m, &files[1]) != Some([BRIGHTNESS, 10, 1])
+    {
+        return TestResult::Fail("files of all nodes should hear of a control");
+    }
+    // What the camera says comes to each of its nodes, and is told once.
+    for node in [first, second, third] {
+        let own = vec![(BRIGHTNESS, 20)];
+        let told = crate::v4l2_ioctl::control_changed(node, (2, 2), &[], own);
+        narf_scheduler::block_on(told);
+    }
+    if heard(&two, &m, &files[0]) != Some([BRIGHTNESS, 20, 1]) || files[0].lock().has_events() {
+        return TestResult::Fail("a file should hear once what the camera tells");
+    }
+    one.lock().opens.lock()[3] += 1;
+    let highest = [&two, &three, &alone].map(|dev| dev.lock().highest_priority());
+    one.lock().opens.lock()[3] -= 1;
+    if highest != [3, 3, 0] {
+        return TestResult::Fail("the priority is that of the chain");
+    }
+    for node in all {
+        unregister_video(node);
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/video/v4l2", nodes_of_a_chain_share_its_controls);

@@ -85,7 +85,7 @@ use narf_memory::address_space::UserPagePin;
 use narf_memory::frame::{alloc_frame_above_min, free_frame, PhysFrame};
 use narf_memory::PhysAddr;
 
-use crate::devfs_bridge::{CameraUse, VideoDevice};
+use crate::devfs_bridge::{controls_of, CameraUse, VideoDevice};
 use crate::uvc::commit::VsProbeCommit;
 use crate::uvc::{ControlId, RawFormat};
 
@@ -1700,10 +1700,12 @@ pub fn dispatch<'a>(
         };
         let asks_camera = asks_camera(cmd) && dev.lock().meta.is_none();
         let _use = asks_camera.then(|| CameraUse::of(&dev));
-        if let Some(answer) = extension_unit::ctrl_query(&dev, cmd, arg, ctx).await? {
+        // The nodes of a chain have their controls together.
+        let chain = controls_of(&dev);
+        if let Some(answer) = extension_unit::ctrl_query(&chain, cmd, arg, ctx).await? {
             return Ok(answer);
         }
-        if let Some(answer) = control_map::ctrl_map(&dev, cmd, arg, ctx).await? {
+        if let Some(answer) = control_map::ctrl_map(&chain, cmd, arg, ctx).await? {
             return Ok(answer);
         }
         let dir = ioc_dir(cmd);
@@ -1730,7 +1732,7 @@ pub fn dispatch<'a>(
         }
 
         if is_control_request(cmd) {
-            wait_for_controls(&dev).await;
+            wait_for_controls(&chain).await;
         }
         let queue_lock = dev.lock().queue_lock.clone();
         let turn = if changes_queue(cmd) {
@@ -1753,7 +1755,11 @@ pub fn dispatch<'a>(
         if is_queue_request(cmd) {
             wait_for_release(&dev).await;
         }
-        let ret = handle(&dev, cmd, &mut buf, ctx, &events).await?;
+        let ret = if is_control_request(cmd) {
+            handle_control(&chain, cmd, &mut buf, ctx, &events).await?
+        } else {
+            handle(&dev, cmd, &mut buf, ctx, &events).await?
+        };
         // The caller's memory may take a while to come.
         drop(turn);
 
@@ -1922,6 +1928,29 @@ async fn wait_for_controls(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) {
     }
 }
 
+/// Run one request of [`is_control_request`], for which `dev` is the node that has the
+/// controls of the chain ([`controls_of`]).
+async fn handle_control(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    cmd: u32,
+    b: &mut [u8],
+    ctx: &dyn IoctlContext,
+    events: &Arc<IrqSafeSpinLock<FdEvents>>,
+) -> Result<u64, FsError> {
+    Ok(match cmd {
+        VIDIOC_G_CTRL => one_ctrl(dev, b, ExtCtrlOp::Get, events).await,
+        VIDIOC_S_CTRL => one_ctrl(dev, b, ExtCtrlOp::Set, events).await,
+        VIDIOC_QUERYCTRL => queryctrl(dev, b),
+        VIDIOC_QUERY_EXT_CTRL => query_ext_ctrl(dev, b),
+        VIDIOC_QUERYMENU => querymenu(dev, b),
+        VIDIOC_G_EXT_CTRLS => ext_ctrls(dev, b, ctx, ExtCtrlOp::Get, events).await?,
+        VIDIOC_S_EXT_CTRLS => ext_ctrls(dev, b, ctx, ExtCtrlOp::Set, events).await?,
+        VIDIOC_TRY_EXT_CTRLS => ext_ctrls(dev, b, ctx, ExtCtrlOp::Try, events).await?,
+        VIDIOC_SUBSCRIBE_EVENT => subscribe_event(dev, b, events).await,
+        _ => errno(ENOTTY),
+    })
+}
+
 /// Run one request against the staging buffer `b`, which has already been
 /// copied in (if the command carries a write direction). The handler fills `b`
 /// in place for copy-out.
@@ -1990,15 +2019,6 @@ async fn handle(
         VIDIOC_STREAMOFF => streamon(dev, b, false).await,
         VIDIOC_G_PARM => g_parm(dev, b),
         VIDIOC_S_PARM => s_parm(dev, b).await,
-        VIDIOC_G_CTRL => one_ctrl(dev, b, ExtCtrlOp::Get, events).await,
-        VIDIOC_S_CTRL => one_ctrl(dev, b, ExtCtrlOp::Set, events).await,
-        VIDIOC_QUERYCTRL => queryctrl(dev, b),
-        VIDIOC_QUERY_EXT_CTRL => query_ext_ctrl(dev, b),
-        VIDIOC_QUERYMENU => querymenu(dev, b),
-        VIDIOC_G_EXT_CTRLS => ext_ctrls(dev, b, ctx, ExtCtrlOp::Get, events).await?,
-        VIDIOC_S_EXT_CTRLS => ext_ctrls(dev, b, ctx, ExtCtrlOp::Set, events).await?,
-        VIDIOC_TRY_EXT_CTRLS => ext_ctrls(dev, b, ctx, ExtCtrlOp::Try, events).await?,
-        VIDIOC_SUBSCRIBE_EVENT => subscribe_event(dev, b, events).await,
         VIDIOC_UNSUBSCRIBE_EVENT => unsubscribe_event(b, events),
         VIDIOC_DQEVENT => dqevent(dev, b, ctx, events).await?,
         VIDIOC_G_PRIORITY => {
@@ -3212,6 +3232,7 @@ fn is_restored(id: u32, mapped: bool) -> bool {
 /// `uvc_ctrl_restore_values`: a camera that forgets its controls when it starts to
 /// stream has them set again. If it refuses, it streams nevertheless.
 async fn restore_controls(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) {
+    let dev = controls_of(dev);
     let turn = dev.lock().control_lock.clone();
     let _turn = turn.lock().await;
     let (node, ops, values) = {
@@ -3297,6 +3318,10 @@ pub async fn control_changed(node: usize, place: (u8, u8), data: &[u8], own: Vec
     let Some(dev) = crate::devfs_bridge::get_device(node) else {
         return;
     };
+    // The first node of its chain hears it for all.
+    if dev.lock().chain.is_some() {
+        return;
+    }
     let turn = dev.lock().control_lock.clone();
     let _turn = turn.lock().await;
     let mut changed = own;
@@ -3380,7 +3405,7 @@ fn send_ctrl_event(
         }
         file.is_some()
     });
-    g.readiness.notify(POLL_PRI);
+    g.wake_subscribers();
 }
 
 /// `uvc_ctrl_fill_event`: `struct v4l2_event_ctrl`, in the 64 bytes that
@@ -3605,7 +3630,7 @@ async fn subscribe_event(
         g.listeners.retain(|file| file.strong_count() != 0);
         g.listeners.push(Arc::downgrade(events));
     }
-    g.readiness.notify(POLL_PRI);
+    g.wake_subscribers();
     0
 }
 

@@ -149,6 +149,8 @@ struct Port {
     token: u64,
     /// The VideoControl interface of its camera.
     camera: u8,
+    /// Its VideoStreaming interface.
+    stream_iface: u8,
     event: Completion,
     /// Sequence number of the latest request; never 0 once one was made.
     seq: u32,
@@ -263,13 +265,25 @@ pub(crate) fn register(
         },
     };
     let control = camera.control;
-    let info = crate::uvc_names::describe(
+    // Another stream of the same chain has the controls for both.
+    let first = {
+        let shares = |port: &&Port| {
+            let mut streams = camera.streams.iter();
+            (port.owner, port.token, port.camera) == (owner, token, control)
+                && streams.any(|s| s.interface == port.stream_iface && s.chain == stream.chain)
+        };
+        let ports = PORTS.lock();
+        ports.iter().find(shares).map(|port| port.node as usize)
+    };
+    let query = query && first.is_none();
+    let mut info = crate::uvc_names::describe(
         device.place,
         config,
         control,
         &stream.chain,
         device.known.quirks,
     );
+    info.chain_of = first;
     let node = devfs_bridge::register_camera(info, formats, None);
     // No synthetic default table: the controls the camera really has are
     // queried through the relay once the module can answer, and control
@@ -308,6 +322,7 @@ pub(crate) fn register(
         .and_then(|_| Button::of(device.place, config, control));
     push_port(Port {
         camera: control,
+        stream_iface: vs_iface,
         opening: !all.is_empty(),
         ..Port::new(node, owner, token, event, streaming)
     });
@@ -395,6 +410,7 @@ impl Port {
             owner,
             token,
             camera: 0,
+            stream_iface: 0,
             event,
             seq: 0,
             op: 0,

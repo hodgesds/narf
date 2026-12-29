@@ -139,6 +139,11 @@ pub struct VideoDevice {
     /// The values that applications gave to controls of a camera that forgets them
     /// ([`CameraInfo::forgets_controls`]), one for each control.
     pub(crate) set_values: Vec<(u32, i32)>,
+    /// The first node of the same chain of units (`uvc_video_chain`), if this is not
+    /// it: the controls, who subscribed to them and what was set are there for all.
+    pub(crate) chain: Option<Arc<SharedDevice>>,
+    /// What wakes the readers of the other nodes of the chain, at the first one.
+    pub(crate) siblings: Vec<Arc<Readiness>>,
     /// Whether `VIDIOC_STREAMON` is active.
     pub streaming: bool,
     /// Hardware streaming hooks installed by the owning class driver
@@ -213,6 +218,9 @@ pub struct CameraInfo {
     /// The start of a stream has the camera forget its controls
     /// (`UVC_QUIRK_RESTORE_CTRLS_ON_INIT`).
     pub forgets_controls: bool,
+    /// A node that streams from the same chain of units, with which this one shares
+    /// the controls and the priorities of its files.
+    pub chain_of: Option<usize>,
 }
 
 impl VideoDevice {
@@ -248,6 +256,8 @@ impl VideoDevice {
             mappings: Vec::new(),
             setters: Vec::new(),
             set_values: Vec::new(),
+            chain: None,
+            siblings: Vec::new(),
             streaming: false,
             stream_ops: None,
             buffers: Vec::new(),
@@ -276,6 +286,13 @@ impl VideoDevice {
         let initial = crate::v4l2_ioctl::initial_format(&self.formats, Some(control));
         (self.format, self.control) = initial;
         self.default_format = self.control.format_index;
+    }
+
+    /// Something came for files that subscribed, of this node or another of the chain.
+    pub(crate) fn wake_subscribers(&self) {
+        for readiness in self.siblings.iter().chain([&self.readiness]) {
+            readiness.notify(POLL_PRI);
+        }
     }
 
     /// `v4l2_prio_max`: the highest priority of an open, 0 without one.
@@ -440,11 +457,22 @@ pub fn register_camera(
     } else {
         formats
     };
+    let chain = camera.chain_of.and_then(get_device);
+    let chain = chain.map(|first| controls_of(&first));
     let new = |idx| {
         let mut dev = VideoDevice::with_formats(idx, camera.name.clone(), formats);
         dev.camera = camera.clone();
         if let Some(control) = control {
             dev.set_control(control);
+        }
+        if let Some(first) = chain {
+            {
+                let mut first = first.lock();
+                dev.opens = first.opens.clone();
+                first.siblings.push(dev.readiness.clone());
+            }
+            dev.controls = Vec::new();
+            dev.chain = Some(first);
         }
         dev
     };
@@ -537,6 +565,12 @@ pub fn set_stream_ops(index: usize, ops: crate::v4l2_ioctl::StreamOps) -> bool {
 pub(crate) struct Uses {
     now: AtomicU32,
     all: AtomicU32,
+}
+
+/// The node that has the controls of the chain that `dev` streams from.
+pub(crate) fn controls_of(dev: &Arc<SharedDevice>) -> Arc<SharedDevice> {
+    let first = dev.lock().chain.clone();
+    first.unwrap_or_else(|| dev.clone())
 }
 
 /// One use of a camera (`uvc_pm_get`), which ends with this (`uvc_pm_put`).
