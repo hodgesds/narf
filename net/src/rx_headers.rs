@@ -111,6 +111,12 @@ impl RxHeaders {
         Self::of(&packet, packet.len(), 0)
     }
 
+    /// The flow label.
+    #[must_use]
+    pub fn flow_label(&self) -> u32 {
+        self.flowinfo & crate::ipv6::tx_headers::FLOWLABEL_MASK
+    }
+
     /// The length of the extension headers, which a receive queue holds with the packet.
     #[must_use]
     pub fn size(&self) -> usize {

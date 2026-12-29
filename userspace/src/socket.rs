@@ -7706,6 +7706,8 @@ impl SocketFile {
                 let result = self.handle_setsockopt(level, name, value);
                 if level == SOL_SOCKET && self.is_ping() {
                     self.ping_changed();
+                } else if level == SOL_SOCKET && (self.domain, self.kind) == (AF_INET6, SOCK_RAW) {
+                    self.raw6_moved();
                 }
                 return result;
             }

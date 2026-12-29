@@ -3232,7 +3232,8 @@ replaces the other and `SO_DETACH_FILTER` removes either.
 `PacketSock::set_sk_filter`; `run_filter` hands an eBPF program a
 `raw_sock::SkFilterSkb` (`data` from the socket's data offset, protocol,
 packet type, ifindex) and its return is the snap length, 0 dropping.
-LINUX-GAP: other socket families keep an attached filter but do not run it
+Raw and ping sockets of both address families run theirs too.
+LINUX-GAP: other sockets keep an attached filter but do not run it
 on receive (`sk_filter` in `tcp_v4_rcv` / `udp_queue_rcv_skb`), as for
 classic filters.
 
