@@ -701,6 +701,9 @@ fn dispatch_module_probe(device: &Arc<USBDevice>, vid: u16, pid: u16, config: &[
         if !crate::module_datapath::open(owner, token, Arc::clone(device), config) {
             continue;
         }
+        if name.starts_with("uvcvideo") {
+            crate::uvc_names::introduce_offered(device, (vid, pid), config);
+        }
         let rc = narf_bus::module_usb::call_module_usb_probe(owner, probe, token);
         use core::fmt::Write as _;
         if rc == 0 {

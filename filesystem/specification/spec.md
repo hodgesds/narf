@@ -1436,6 +1436,7 @@ pub enum InstallFdError { NoDescriptor /* EMFILE */, Report(FsError) }
 
 // IoctlContext additions (defaults: None / Err / false):
 fn fsuid(&self) -> Option<u32>;  // current_fsuid(): fscrypt v2 key claims
+fn in_compat_syscall(&self) -> bool; // the arguments have the 32-bit layout
 fn want_write(&self) -> Result<(), FsError>; // mnt_want_write_file: ReadOnly
                                  // where the descriptor's mount is (default: Ok)
 fn euid(&self) -> Option<u32>;   // current_euid()
@@ -1605,6 +1606,9 @@ device work that was given up on: a GPU job that hung its ring, and one
 abandoned behind such a job or submitted on a context that caused a hang.
 `poll_readiness_at` defaults to `poll_readiness`; offset-sensitive device
 descriptions such as `/dev/kmsg` override it so EOF is not reported readable.
+`poll_readiness_for(offset, interest)` defaults to `poll_readiness_at`; a file
+whose answer depends on what the caller asks for (`poll_requested_events`), such
+as a video node, overrides it, and wrappers forward it.
 `llseek(offset, whence) -> Option<Result<u64, i64>>` defaults to `None`
 (generic byte-position `lseek`); a device whose position is not a byte offset
 returns `Some` and fully answers `lseek(2)` after the `SEEK_MAX` check — today
