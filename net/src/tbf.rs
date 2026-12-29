@@ -32,8 +32,7 @@
 //! accounting, and link-layer overhead (`linklayer`/`overhead`
 //! rate tables). Packet length is charged as given.
 
-use alloc::vec::Vec;
-use narf_lib::tcb_arena::TcbDeque;
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 /// `tbf` parameters (`struct tc_tbf_qopt` fields this queue
 /// keeps; rates are bytes/s, as Linux's `psched_ratecfg`).
@@ -163,7 +162,7 @@ impl Bucket {
 #[derive(Debug)]
 pub struct TbfQueue<T> {
     params: TbfParams,
-    queue: TcbDeque<Queued<T>>,
+    queue: TcbQueue<Queued<T>>,
     backlog: u32,
     bucket: Bucket,
     peak_bucket: Bucket,
@@ -189,7 +188,7 @@ impl<T> TbfQueue<T> {
             bucket: Bucket::full(params.burst),
             peak_bucket: Bucket::full(params.peak_burst),
             params,
-            queue: TcbDeque::new(),
+            queue: TcbQueue::new(),
             backlog: 0,
             stats: TbfStats::default(),
         }
@@ -282,8 +281,8 @@ impl<T> TbfQueue<T> {
 
     /// `qdisc_reset`: every queued packet, for the caller to
     /// drop; buckets refill to full, as at init.
-    pub fn take_all(&mut self) -> Vec<T> {
-        let mut out: Vec<T> = Vec::new();
+    pub fn take_all(&mut self) -> TcbChunks<T> {
+        let mut out = TcbChunks::new();
         while let Some(q) = self.queue.pop_front() {
             out.push(q.pkt);
         }
@@ -316,7 +315,6 @@ impl<T> TbfQueue<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
 
     /// 1000 bytes/s, 300-byte burst, 10 kB queue: one 100-byte
     /// packet per 100 ms once the burst is spent.
@@ -518,7 +516,7 @@ mod tests {
         for _ in 0..4 {
             q.dequeue(0).pkt.unwrap();
         }
-        assert_eq!(q.take_all(), vec![4, 5]);
+        assert!(q.take_all().into_iter().eq([4, 5]));
         assert_eq!(q.qlen(), 0);
         assert_eq!(q.backlog(), 0);
         // Buckets full again: a fresh burst leaves at once.

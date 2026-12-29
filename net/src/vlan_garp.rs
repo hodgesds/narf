@@ -32,7 +32,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_scheduler::narf_time::timer::{self, TimerList, TimerRef};
 
 use crate::iface::DevUid;
@@ -513,7 +513,7 @@ pub fn garp_init_applicant(uid: DevUid) -> Result<(), i32> {
         uid,
         state: IrqSafeSpinLock::new(State::default()),
     });
-    PORTS.lock().push((uid, app.clone()));
+    lock_with_spare(|| PORTS.lock(), 1).push((uid, app.clone()));
     join_timer_arm(&app);
     Ok(())
 }

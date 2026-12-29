@@ -371,7 +371,7 @@ fn smoke_drm_page_flip_async_flag_follows_linux() -> TestResult {
     }
     if let Some(ms) = crate::drm_registry::mode_state(idx) {
         let mut card = ms.lock();
-        if let Some(f) = card.framebuffers.iter_mut().find(|f| f.id == fbs.shown) {
+        if let Some(f) = card.framebuffers.get_mut(fbs.shown) {
             f.modifier = 0x0b00_0000_0000_0003;
         }
     }

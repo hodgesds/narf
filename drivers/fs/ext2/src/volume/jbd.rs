@@ -839,13 +839,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // committing copy, read below: the log and the checkpoint both
         // carry it.
         let _sb = jbd.sb_lock.lock().await;
-        let blocks: Vec<(u64, Arc<[u8]>)> = jbd
-            .blocks
-            .lock()
-            .committing
-            .iter()
-            .map(|(&b, d)| (b, d.clone()))
-            .collect();
+        let blocks: Vec<(u64, Arc<[u8]>)> = narf_lib::sync::snapshot_pre_reserved(
+            || jbd.blocks.lock(),
+            |held| held.committing.len(),
+            |held, blocks| blocks.extend(held.committing.iter().map(|(&b, d)| (b, d.clone()))),
+        );
         if journal.flushed {
             journal
                 .update_sb_log_tail(&mut io, tid, head)

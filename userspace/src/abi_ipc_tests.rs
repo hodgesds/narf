@@ -2286,47 +2286,60 @@ kernel_test_in!("syscall_abi", smoke_abi_ipc_sysctl_limits_are_enforced);
 /// (`proc_ipc_dointvec_minmax_orphans`), and while it is set `shm_close`
 /// destroys a segment whose last attachment goes away even though nothing
 /// called IPC_RMID — which is the point, since a crashed process cannot then
-/// leak a segment that outlives every user of it.
+/// leak a segment that outlives every user of it. One that nobody has
+/// attached yet stays for as long as the task that made it lives
+/// (`shm_try_destroy_orphaned`), and goes with it (`exit_shm`).
 fn smoke_abi_ipc_shm_rmid_forced_destroys_orphans() -> TestResult {
     with_setup(|| {
         crate::sysvipc::__test_reset_limits();
-        let stat_size = 112;
-        let mut stat = alloc::vec![0u8; stat_size];
-        let seg = match call(Syscall::Shmget.raw(), a3(0, 4096, IPC_CREAT | 0o600, 0)) {
-            Some(id) if id >= 0 => id as u64,
-            // A build with no shmem backing answers ENOSYS; nothing to test.
-            _ => {
-                crate::sysvipc::__test_reset_limits();
-                return Ok(());
-            }
-        };
-        let stat_cmd = |id: u64, stat: &mut [u8]| {
+        let mut stat = alloc::vec![0u8; 112];
+        let mut there = |id: u64| {
             call(
                 Syscall::Shmctl.raw(),
                 a3(id, IPC_STAT, stat.as_mut_ptr() as u64, 0),
-            )
+            ) == Some(0)
         };
-        if stat_cmd(seg, &mut stat) != Some(0) {
+        let make = || match call(Syscall::Shmget.raw(), a3(0, 4096, IPC_CREAT | 0o600, 0)) {
+            Some(id) if id >= 0 => Some(id as u64),
+            _ => None,
+        };
+        let creator_exits = || {
+            let task = crate::handlers::current_task_id();
+            crate::handlers::exit_shm(task, task);
+        };
+        // A build with no shmem backing answers ENOSYS; nothing to test.
+        let Some(orphan) = make() else {
             crate::sysvipc::__test_reset_limits();
-            let _ = call(Syscall::Shmctl.raw(), a3(seg, IPC_RMID, 0, 0));
-            return Err("setup: shmctl IPC_STAT on a fresh segment failed");
+            return Ok(());
+        };
+        creator_exits();
+        let kept_without_the_limit = there(orphan);
+        let fresh = make();
+        let forced = ipc_sysctl_write(b"/proc/sys/kernel/shm_rmid_forced\0", b"1\n") > 0;
+        let orphan_after = there(orphan);
+        let fresh_after = fresh.is_some_and(&mut there);
+        creator_exits();
+        let fresh_at_exit = fresh.is_some_and(&mut there);
+        crate::sysvipc::__test_reset_limits();
+        for id in fresh.into_iter().chain([orphan]) {
+            let _ = call(Syscall::Shmctl.raw(), a3(id, IPC_RMID, 0, 0));
         }
-        // The segment has no attachments, so the write sweeps it.
-        if ipc_sysctl_write(b"/proc/sys/kernel/shm_rmid_forced\0", b"1\n") <= 0 {
-            crate::sysvipc::__test_reset_limits();
-            let _ = call(Syscall::Shmctl.raw(), a3(seg, IPC_RMID, 0, 0));
+        if !kept_without_the_limit || fresh.is_none() {
+            return Err("a segment must outlive its creator while shm_rmid_forced is 0");
+        }
+        if !forced {
             return Err("writing shm_rmid_forced failed");
         }
-        let after = stat_cmd(seg, &mut stat);
-        crate::sysvipc::__test_reset_limits();
-        match after {
-            Some(v) if v == EINVAL => Ok(()),
-            Some(0) => {
-                let _ = call(Syscall::Shmctl.raw(), a3(seg, IPC_RMID, 0, 0));
-                Err("shm_rmid_forced did not destroy an already-orphaned segment")
-            }
-            _ => Err("shmctl IPC_STAT after the sweep returned an unexpected status"),
+        if orphan_after {
+            return Err("shm_rmid_forced did not destroy an already-orphaned segment");
         }
+        if !fresh_after {
+            return Err("shm_rmid_forced destroyed a segment whose creator lives");
+        }
+        if fresh_at_exit {
+            return Err("a segment that nobody attached outlived its creator");
+        }
+        Ok(())
     })
 }
 kernel_test_in!(

@@ -406,8 +406,11 @@ pub(crate) fn take_marks(object: &Object) {
 pub(crate) fn marked(is_one: impl Fn(&Object) -> bool) -> Vec<Object> {
     let mut found = Vec::new();
     for shard in &TABLE {
-        let table = shard.0.lock();
-        found.extend(table.keys().filter(|object| is_one(object)).copied());
+        found.extend(narf_lib::sync::snapshot_pre_reserved(
+            || shard.0.lock(),
+            |table| table.keys().filter(|object| is_one(object)).count(),
+            |table, out| out.extend(table.keys().filter(|object| is_one(object)).copied()),
+        ));
     }
     found
 }

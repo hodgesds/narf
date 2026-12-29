@@ -45,6 +45,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 use crate::ip_output::{get_random_u32, get_random_u32_below};
 use crate::local_ports::{LocalPorts, PortSet};
@@ -171,12 +172,12 @@ struct Endpoint {
     backlog: usize,
     peer: Option<u32>,
     /// Pending accepted endpoint ids (listener).
-    pending: narf_lib::tcb_arena::TcbDeque<u32>,
+    pending: TcbQueue<u32>,
     /// Stream bytes received.
     rx_stream: VecDeque<u8>,
     /// The lengths of the messages in `rx_stream` (`VIRTIO_VSOCK_SEQ_EOM`), for
     /// `SOCK_SEQPACKET`.
-    rx_lens: narf_lib::tcb_arena::TcbDeque<u32>,
+    rx_lens: TcbQueue<u32>,
     /// Messages received, by their number. A message is in the receive buffer,
     /// or still in the send buffer of its sender (`charged_to`).
     rx_msgs: TcbMap<u64, Message>,
@@ -213,9 +214,9 @@ impl Endpoint {
             bound: false,
             backlog: 0,
             peer: None,
-            pending: narf_lib::tcb_arena::TcbDeque::new(),
+            pending: TcbQueue::new(),
             rx_stream: VecDeque::new(),
-            rx_lens: narf_lib::tcb_arena::TcbDeque::new(),
+            rx_lens: TcbQueue::new(),
             rx_msgs: TcbMap::new(),
             next_msg: 0,
             in_flight: TcbMap::new(),
@@ -419,7 +420,7 @@ fn fill_receive_buffer(g: &mut Registry, dest: u32) -> Vec<u32> {
         return Vec::new();
     };
     let window = ep.window();
-    let mut taken = Vec::new();
+    let mut taken = TcbChunks::new();
     for (msg, message) in ep.rx_msgs.iter_mut() {
         if ep.rmem >= window {
             break;
@@ -435,7 +436,11 @@ fn fill_receive_buffer(g: &mut Registry, dest: u32) -> Vec<u32> {
 
 /// Take messages of `dest`, given as (sender, number, bytes), out of the send
 /// buffers they were in. Returns the senders that are still there.
-fn uncharge(g: &mut Registry, dest: u32, taken: &[(u32, u64, usize)]) -> Vec<u32> {
+fn uncharge<'a>(
+    g: &mut Registry,
+    dest: u32,
+    taken: impl IntoIterator<Item = &'a (u32, u64, usize)>,
+) -> Vec<u32> {
     let mut senders = BTreeSet::new();
     for (sender, msg, bytes) in taken {
         if let Some(ep) = g.get_mut(sender) {
@@ -923,7 +928,7 @@ pub fn alt_close(id: u32) -> Vec<u32> {
     let mut told = BTreeSet::new();
     for (id, ep) in &gone {
         // Messages that nobody will receive leave the send buffers they are in.
-        let unread: Vec<_> = ep
+        let unread: TcbChunks<_> = ep
             .rx_msgs
             .iter()
             .filter_map(|(msg, m)| Some((m.charged_to?, *msg, m.truesize())))
