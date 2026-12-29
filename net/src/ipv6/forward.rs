@@ -43,6 +43,18 @@ pub(crate) struct Transit<'a> {
     pub(crate) source_routed: bool,
 }
 
+/// What becomes of a [`Transit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fate {
+    /// It was forwarded, answered with an error, or waits for its neighbour.
+    Handled,
+    /// It is dropped, and nobody is told.
+    Dropped,
+    /// It is for this host to handle (`ip6_input`), as neighbour discovery with a node that
+    /// this host answers for is.
+    Input,
+}
+
 /// What `ip6_forward` does with a packet for an address that this host answers for.
 enum Proxied {
     /// Neighbour discovery, which is for this host to handle.
@@ -74,10 +86,8 @@ fn proxied(packet: &[u8], dst: &[u8; 16]) -> Proxied {
 }
 
 /// `ip6_route_input` and `dst_input` for a packet that is for no address of this host.
-/// Returns whether the packet was handled: forwarded, answered with an error, or queued
-/// for its neighbour; else it is dropped, and nobody is told.
 #[inline(never)]
-pub(crate) fn forward(transit: Transit<'_>) -> bool {
+pub(crate) fn forward(transit: Transit<'_>) -> Fate {
     let Transit {
         net_ns_id,
         iface_in,
@@ -107,53 +117,53 @@ pub(crate) fn forward(transit: Transit<'_>) -> bool {
             if let Some(code) = ipf::unreachable_code6(why) {
                 tell(Icmp6ErrorKind::DestinationUnreachable(code));
             }
-            return true;
+            return Fate::Handled;
         }
     };
     if !sysctl::forwards(net_ns_id, iface_in) {
         counters.ip(Ip6::InAddrErrors, 1);
-        return false;
+        return Fate::Dropped;
     }
     // `xfrm6_policy_check(NULL, XFRM_POLICY_FWD, skb)`.
     if crate::xfrm::active() && !crate::xfrm::input::forward_check6(net_ns_id, iface_in, packet) {
         counters.ip(Ip6::InDiscards, 1);
-        return false;
+        return Fate::Dropped;
     }
     // Packets with a Router Alert go to the programs that ask for them as they are.
     if let Some(value) = ipv6_stack::router_alert(packet) {
         let ifindex = crate::iface::lookup_in(net_ns_id, iface_in).map_or(0, |dev| dev.ifindex);
         if super::icmp6_sock::on_alert(net_ns_id, ifindex, value, packet) {
-            return true;
+            return Fate::Handled;
         }
     }
     if packet[7] <= 1 {
         counters.ip(Ip6::InHdrErrors, 1);
         ipf::IP6_TIME_EXCEEDED_COUNT.fetch_add(1, Ordering::Relaxed);
         tell(Icmp6ErrorKind::TimeExceeded(0));
-        return true;
+        return Fate::Handled;
     }
     if pneigh::is_proxied(net_ns_id, iface_in, &dst) {
         match proxied(packet, &dst) {
-            Proxied::Input => return ipv6_stack::input(net_ns_id, iface_in, packet),
+            Proxied::Input => return Fate::Input,
             Proxied::Unreachable => {
                 // `dst_link_failure`.
                 tell(Icmp6ErrorKind::DestinationUnreachable(3));
                 counters.ip(Ip6::InDiscards, 1);
-                return true;
+                return Fate::Handled;
             }
             Proxied::Forward => {}
         }
     }
     let Some(egress) = iface::lookup_in(net_ns_id, &egress_name) else {
-        return false;
+        return Fate::Dropped;
     };
     if !egress.link_up {
-        return false;
+        return Fate::Dropped;
     }
     let decision = ipf::ip6_forward_decision(true, packet, u32::MAX);
     if decision == Ip6ForwardDecision::Drop {
         counters.ip(Ip6::InAddrErrors, 1);
-        return false;
+        return Fate::Dropped;
     }
     if egress_name == iface_in && !source_routed && !crate::xfrm::input::has_sec_path() {
         if icmp_limit::allows_redirect(net_ns_id, &dst) {
@@ -161,12 +171,12 @@ pub(crate) fn forward(transit: Transit<'_>) -> bool {
         }
     } else if addrs::scope_of(&src) == AddrScope::Host {
         counters.ip(Ip6::InAddrErrors, 1);
-        return false;
+        return Fate::Dropped;
     } else if ndp::is_link_local(&src) {
         // ICMPV6_NOT_NEIGHBOUR: beyond the scope of its source.
         tell(Icmp6ErrorKind::DestinationUnreachable(2));
         counters.ip(Ip6::InAddrErrors, 1);
-        return true;
+        return Fate::Handled;
     }
     let outgoing = mib::of(net_ns_id, &egress_name);
     outgoing.ip(Ip6::OutForwDatagrams, 1);
@@ -178,9 +188,9 @@ pub(crate) fn forward(transit: Transit<'_>) -> bool {
             outgoing.ip(Ip6::FragFails, 1);
             ipf::IP6_PACKET_TOO_BIG_COUNT.fetch_add(1, Ordering::Relaxed);
             tell(Icmp6ErrorKind::PacketTooBig(mtu));
-            return true;
+            return Fate::Handled;
         }
-        Ip6ForwardDecision::Drop | Ip6ForwardDecision::TimeExceeded => return false,
+        Ip6ForwardDecision::Drop | Ip6ForwardDecision::TimeExceeded => return Fate::Dropped,
     };
     let xfrm = crate::xfrm::active();
     if xfrm || crate::netfilter::filter::meets_ipv6(net_ns_id) {
@@ -198,34 +208,34 @@ pub(crate) fn forward(transit: Transit<'_>) -> bool {
             ct.clone(),
         );
         if passed.is_none() {
-            return true;
+            return Fate::Handled;
         }
         // One that an outbound policy covers leaves transformed (`xfrm6_route_forward`).
         if xfrm
             && crate::xfrm::output::forward(net_ns_id, &leaving)
                 == crate::xfrm::output::Out::Consumed
         {
-            return true;
+            return Fate::Handled;
         }
     }
     if ipv6_stack::is_discarded(&egress) {
-        return true;
+        return Fate::Handled;
     }
     outgoing.sent(packet.len(), false, false);
     let mac = ndp::neigh_lookup_in(net_ns_id, &egress_name, &next_hop);
     let Some(frame) = ipf::ip6_forward_frame(packet, hop_limit, mac.unwrap_or([0; 6]), egress.mac)
     else {
-        return false;
+        return Fate::Dropped;
     };
     if mac.is_none() {
         ipf::IP6_FORWARD_NEIGH_MISS_COUNT.fetch_add(1, Ordering::Relaxed);
         ipf::ip6_forward_queue(net_ns_id, iface_in, egress_name, next_hop, frame, mark);
-        return true;
+        return Fate::Handled;
     }
     if iface::send_on(&egress_name, &frame).is_ok() {
         ipf::IP6_FORWARDED_COUNT.fetch_add(1, Ordering::Relaxed);
     }
-    true
+    Fate::Handled
 }
 
 /// `ndisc_send_redirect`: `packet` leaves by the device that it came in on, so that its
