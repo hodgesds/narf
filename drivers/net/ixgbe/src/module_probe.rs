@@ -875,6 +875,7 @@ fn link_pass(state: &DeviceState, bank: &mut Bar0, ctx: &mut LinkCtx) {
         info,
         state: ls,
         published,
+        rar0: _,
     } = ctx;
     ls.tick = (now / LINK_TICK_NS) as u32;
     let eicr = link::ack_other_causes(bank);
