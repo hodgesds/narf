@@ -101,7 +101,8 @@ fn legacy_user_leaf_flags(perms: RegionPerms, writable: bool) -> crate::aarch64:
     } else {
         PtFlags::AP_RO_EL0
     };
-    flags = flags | PtFlags::PXN;
+    // The mapping belongs to the address space's ASID.
+    flags = flags | PtFlags::PXN | PtFlags::NOT_GLOBAL;
     if !perms.contains(RegionPerms::EXEC) {
         flags = flags | PtFlags::UXN;
     } else if perms.contains(RegionPerms::GUARDED) {

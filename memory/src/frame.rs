@@ -945,6 +945,21 @@ fn note_refused_free(frame: u64, order: u8, refusal: buddy::FreeRefusal) {
     console_write(&buf.bytes[..buf.len]);
 }
 
+/// Whether the instruction caches are known to hold what the frame at `phys`
+/// contains (`PG_dcache_clean`). See [`crate::icache`].
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub(crate) fn icache_synced(phys: PhysAddr) -> bool {
+    FRAME_INDEX.icache_synced(phys.raw() >> PAGE_SHIFT)
+}
+
+/// Say of the frame at `phys`, which the caller holds, what [`icache_synced`] tells.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+pub(crate) fn set_icache_synced(phys: PhysAddr, synced: bool) {
+    FRAME_INDEX.set_icache_synced(phys.raw() >> PAGE_SHIFT, synced);
+}
+
 /// Turn a live order-`order` block into `2^order` order-0 frames that may be
 /// freed one at a time (Linux `split_page`). `false`, changing nothing, when
 /// `frame` does not head a live block of that order.

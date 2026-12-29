@@ -3091,9 +3091,10 @@ fn user_leaf_flags(
     } else {
         PtFlags::AP_RO_EL0
     };
-    // No user page is executable at EL1, whatever EL0 may do with it: Linux's
-    // user protections all carry `PTE_PXN` (`asm/pgtable-prot.h`).
-    flags = flags | PtFlags::PXN;
+    // No user page is executable at EL1, whatever EL0 may do with it, and none is
+    // global, so that it is known by the ASID of its address space alone: Linux's
+    // user protections all carry `PTE_PXN` and `PTE_NG` (`asm/pgtable-prot.h`).
+    flags = flags | PtFlags::PXN | PtFlags::NOT_GLOBAL;
     if !perms.contains(RegionPerms::EXEC) {
         flags = flags | PtFlags::UXN;
     } else if perms.contains(RegionPerms::GUARDED) {
@@ -3391,10 +3392,14 @@ pub struct AddressSpace {
     /// for binding opaque mapping receipts to this exact address space.
     /// Const-created empty spaces allocate it lazily on first observation.
     address_space_id: core::sync::atomic::AtomicU64,
-    /// Lifetime-scoped process PCID/ASID. Tag 0 is the safe fallback and
+    /// Lifetime-scoped process PCID. Tag 0 is the safe fallback and
     /// selects the flushing context-switch path.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
     context_tag: crate::asid_alloc::DomainTag,
+    /// `mm_context_t.id`: the ASID and its generation, 0 before this address
+    /// space first runs (`crate::aarch64::context`).
+    #[cfg(target_arch = "aarch64")]
+    context_id: core::sync::atomic::AtomicU64,
     regions: IrqSafeSpinLock<RegionTable>,
     /// [`Self::total_vm_hint`]; written with the lock of `regions` held.
     total_vm_pages: core::sync::atomic::AtomicU64,
@@ -3793,8 +3798,10 @@ impl AddressSpace {
             root: PhysAddr::new(0),
             _memory: crate::KernelCharge::NONE,
             address_space_id: core::sync::atomic::AtomicU64::new(0),
-            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            #[cfg(target_arch = "x86_64")]
             context_tag: crate::asid_alloc::DomainTag::RESERVED,
+            #[cfg(target_arch = "aarch64")]
+            context_id: core::sync::atomic::AtomicU64::new(0),
             regions: RegionTable::new().into_lock(),
             total_vm_pages: core::sync::atomic::AtomicU64::new(0),
             huge_regions: IrqSafeSpinLock::new(Vec::new()),
@@ -4219,13 +4226,19 @@ impl AddressSpace {
         ordinary_mutation_needs_remote_tlb(self.translation_tag(), self.is_vm_shared())
     }
 
-    /// Lifetime PCID/ASID allocated to this address space, or zero on the
-    /// flushing fallback. The tag remains owned until final `Drop` retires it.
+    /// The PCID or ASID of this address space, or zero. A PCID is owned until
+    /// final `Drop` retires it, and zero is the flushing fallback. An ASID can
+    /// change whenever the address space is activated, and zero means that it
+    /// never was.
     #[inline]
     pub fn translation_tag(&self) -> u16 {
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
         {
             self.context_tag.tag
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            crate::aarch64::context::asid_of(&self.context_id)
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
@@ -4233,7 +4246,7 @@ impl AddressSpace {
         }
     }
 
-    /// Test-only: give up this address space's lifetime PCID/ASID and run it
+    /// Test-only: give up this address space's lifetime PCID and run it
     /// on the tag-0 flushing fallback, the context `allocate_process_context`
     /// hands out on tag exhaustion and to every address space on a machine
     /// without PCIDE+INVPCID. Lets SMP cases cover that path where process
@@ -4241,13 +4254,11 @@ impl AddressSpace {
     ///
     /// # Safety
     /// No CPU may have activated this address space yet.
+    #[cfg(target_arch = "x86_64")]
     #[doc(hidden)]
     pub unsafe fn __test_use_flushing_context(&mut self) {
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        {
-            crate::asid_alloc::release_process_context(self.context_tag);
-            self.context_tag = crate::asid_alloc::DomainTag::RESERVED;
-        }
+        crate::asid_alloc::release_process_context(self.context_tag);
+        self.context_tag = crate::asid_alloc::DomainTag::RESERVED;
     }
 
     /// `membarrier(2)` registration state for this address space — Linux's
@@ -5146,7 +5157,7 @@ impl AddressSpace {
             root: phys,
             _memory: crate::KernelCharge::current_anyway(core::mem::size_of::<Self>() as u64),
             address_space_id: core::sync::atomic::AtomicU64::new(0),
-            context_tag: crate::asid_alloc::allocate_process_context(),
+            context_id: core::sync::atomic::AtomicU64::new(0),
             regions: regions.into_lock(),
             total_vm_pages: core::sync::atomic::AtomicU64::new(0),
             huge_regions: IrqSafeSpinLock::new(Vec::new()),
@@ -6269,6 +6280,14 @@ impl AddressSpace {
         region: &HugeRegion,
         page_size: u64,
     ) -> Result<(), (usize, AddressSpaceError)> {
+        for (i, frame) in region.frames.iter().enumerate() {
+            let va = VirtAddr::new(region.base.as_u64() + i as u64 * page_size);
+            let phys = PhysAddr::new(frame.phys());
+            let writable = region.perms.contains(RegionPerms::WRITE);
+            let flags = user_huge_leaf_flags(region.perms, writable, phys);
+            // SAFETY: the region owns its aligned huge frames.
+            unsafe { crate::aarch64::paging::sync_user_exec(va, phys, page_size, flags) };
+        }
         let _pt_guard = crate::aarch64::paging::pt_lock_for(self.root).lock();
         for (i, frame) in region.frames.iter().enumerate() {
             let va = VirtAddr::new(region.base.as_u64() + i as u64 * page_size);
@@ -16751,19 +16770,9 @@ impl AddressSpace {
                 crate::frame::PAGE_SIZE as usize,
             );
         }
-        // The caches for instructions do not see what was stored (`__sync_icache_dcache`).
-        // A page that is not run now can be later: a program that writes code tells the
-        // caches of it before mprotect(2) lets it run, and that was for the old frame.
-        #[cfg(target_arch = "aarch64")]
-        {
-            // SAFETY: the kernel's mapping of a live frame, which is one page.
-            unsafe {
-                narf_arch::aarch64::asm::flush_icache_range(
-                    new_phys.kernel_ptr::<u8>() as u64,
-                    crate::frame::PAGE_SIZE,
-                );
-            }
-        }
+        // `new_phys` is not known to the instruction caches of aarch64 yet, whatever was
+        // known of `old_phys`, so the next leaf that can run it deals with it: the one
+        // below, or a later one if the page cannot be run now (`crate::icache`).
         let map_result = if mapped {
             let flags = user_leaf_flags(perms, user_page_writable(perms, new_phys), new_phys);
             // SAFETY: as above; the leaf slot is empty and the root is live.
@@ -17937,9 +17946,10 @@ impl AddressSpace {
     }
 
     /// Make this address-space the active one. On x86_64, a nonzero lifetime
-    /// PCID uses CR3.NOFLUSH; on aarch64 the lifetime ASID is encoded in TTBR0.
-    /// Tag-0 exhaustion and unsupported-hardware fallbacks flush on root
-    /// changes.
+    /// PCID uses CR3.NOFLUSH; tag-0 exhaustion and unsupported-hardware
+    /// fallbacks flush on root changes. On aarch64 the root is loaded with an
+    /// ASID of the current generation, which it gets here if it has none
+    /// (Linux `check_and_switch_context`).
     ///
     /// # Safety invariants (x86_64)
     /// - `self.root` must have been constructed via `new_for_user`,
@@ -18025,19 +18035,12 @@ impl AddressSpace {
             // before a kernel task or maintenance boundary; the kernel itself
             // executes and accesses physical memory through TTBR1's shared
             // high half.
-            // A lifetime-scoped nonzero ASID keeps this address space's cached
-            // translations across switches. Pool exhaustion falls back to
-            // ASID 0 and the local full-invalidation path.
-            // Interrupts stay off, as on x86_64: that invalidation is local, so
-            // it must run on the CPU whose TTBR0 was written.
-            narf_lib::sync::without_interrupts(|| {
-                // SAFETY: `new_for_user` created `self.root` as a live L0
-                // table; TTBR1 carries the executing kernel across this
-                // low-half switch.
-                unsafe {
-                    crate::aarch64::paging::write_ttbr0_el1_asid(self.root, self.context_tag.tag);
-                }
-            });
+            // The ASID keeps this address space's cached translations across
+            // switches.
+            // SAFETY: `new_for_user` created `self.root` as a live L0
+            // table; TTBR1 carries the executing kernel across this
+            // low-half switch.
+            unsafe { crate::aarch64::context::activate(self.root, &self.context_id) };
             Ok(())
         }
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -18621,9 +18624,9 @@ impl Drop for AddressSpace {
     /// absent child leaf first: no CPU can walk the root.
     ///
     /// Safety: the scheduler's active-mm handoff strongly owns every installed
-    /// root. Reaching Drop therefore proves every CPU has switched away. A
-    /// nonzero lifetime PCID/ASID is invalidated below before backing or the
-    /// allocator slot can be reused; tag-0 switches flush on root changes.
+    /// root. Reaching Drop therefore proves every CPU has switched away. Its
+    /// nonzero PCID or ASID is invalidated below before backing or the PCID
+    /// can be reused; tag-0 switches flush on root changes.
     /// Kernel-half PML4 entries on x86_64 are never reclaimed.
     fn drop(&mut self) {
         // Retire interval notifiers before any frame is released (Linux
@@ -18632,18 +18635,23 @@ impl Drop for AddressSpace {
         // Release any deferred-flush quarantine first: its regions own data
         // frames (and detached page tables) that the region-table walk below
         // will never see — without this drain they would leak at every
-        // process exit. The lifetime-tag retirement below already provides
+        // process exit. The tag retirement below already provides
         // the final invalidation ordering the quarantine's own drain also
         // performs.
         self.flush_deferred();
         // Nonzero process tags preserve translations across context switches.
         // Last-Arc ownership proves the root is inactive; retire the complete
-        // lifetime tag BEFORE any data or table frame can be reused. Releasing
+        // tag BEFORE any data or table frame can be reused. Releasing
         // the allocator bit here also prevents a second call at the end.
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
         {
             crate::asid_alloc::release_process_context(self.context_tag);
             self.context_tag = crate::asid_alloc::DomainTag::RESERVED;
+        }
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: last-Arc ownership, as above.
+        unsafe {
+            crate::aarch64::context::retire(&mut self.context_id);
         }
         {
             // Serialize externally owned aliases only through authoritative
