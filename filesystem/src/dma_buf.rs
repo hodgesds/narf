@@ -37,11 +37,11 @@
 //! `drivers/dma-buf/dma-resv.c`, `include/uapi/linux/dma-buf.h`.
 
 use crate::{DrmFence, FileOps, FsError, FsFuture, InstallFdError, IoctlContext};
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbArc;
+use narf_lib::sync::{tcb_vec_snapshot_pre_reserved, IrqSafeSpinLock};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// A new dma-buf inode: `dma_buf_getfile` makes one
 /// `alloc_anon_inode(dma_buf_mnt->mnt_sb)` per buffer and renumbers it from a
@@ -257,25 +257,6 @@ impl Drop for DmaResvRetired {
 // invalidates its observation that all mapped reservations are clear.
 static KERNEL_FENCE_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-/// [`narf_lib::sync::vec_snapshot_pre_reserved`] for a `TcbVec`
-/// registry: the snapshot buffer is reserved with the lock released,
-/// so the locked section only clones elements and never allocates.
-fn tcb_snapshot_pre_reserved<T: Clone>(lock: &IrqSafeSpinLock<TcbVec<T>>) -> Vec<T> {
-    loop {
-        let len = lock.lock().len();
-        let mut out = Vec::new();
-        if out.try_reserve_exact(len).is_err() {
-            return lock.lock().iter().cloned().collect();
-        }
-        let guard = lock.lock();
-        if guard.len() > out.capacity() {
-            continue;
-        }
-        out.extend(guard.iter().cloned());
-        return out;
-    }
-}
-
 /// [`narf_lib::sync::vec_reserve_outside_lock`] for a `TcbVec`
 /// registry: replacement arena storage is allocated with no lock
 /// held, then the live elements move into it under the lock.
@@ -344,7 +325,7 @@ impl DmaResv {
     pub fn snapshot(&self) -> DmaResvSnapshot<'_> {
         // Snapshot storage is reserved with the reservation lock
         // released; the locked section only clones entries.
-        let entries = tcb_snapshot_pre_reserved(&self.fences);
+        let entries = tcb_vec_snapshot_pre_reserved(&self.fences);
         let generation = self.generation.load(core::sync::atomic::Ordering::Acquire);
         DmaResvSnapshot {
             owner: self,
@@ -439,7 +420,7 @@ impl DmaResv {
     }
     /// Linux dma_resv_get_fences: no foreign callback under the lock.
     pub fn fences(&self, usage: DmaResvUsage) -> Vec<TcbArc<dyn DrmFence>> {
-        let candidates: Vec<_> = tcb_snapshot_pre_reserved(&self.fences)
+        let candidates: Vec<_> = tcb_vec_snapshot_pre_reserved(&self.fences)
             .into_iter()
             .filter(|entry| entry.usage <= usage)
             .map(|entry| entry.fence.fence.clone())
@@ -469,18 +450,18 @@ pub trait DmaBufAttachOps: Send + Sync {
 pub struct DmaBufObject {
     pub resv: DmaResv,
     /// `dmabuf->poll` and its fence callbacks.
-    poll: Arc<DmaBufPoll>,
+    poll: TcbArc<DmaBufPoll>,
     name: IrqSafeSpinLock<Option<TcbVec<u8>>>,
     /// Dynamic importers, held weakly: the importer's attachment owns its
     /// ops and detaches them when it drops.
-    importers: IrqSafeSpinLock<TcbVec<Weak<dyn DmaBufAttachOps>>>,
+    importers: IrqSafeSpinLock<TcbVec<TcbWeak<dyn DmaBufAttachOps>>>,
 }
 
 impl Default for DmaBufObject {
     fn default() -> Self {
         Self {
             resv: DmaResv::new(),
-            poll: Arc::new(DmaBufPoll::default()),
+            poll: TcbArc::new(DmaBufPoll::default()),
             name: IrqSafeSpinLock::new(None),
             importers: IrqSafeSpinLock::new(TcbVec::new()),
         }
@@ -506,7 +487,7 @@ struct DmaBufPoll {
 impl DmaBufPoll {
     /// `dma_buf_poll_add_cb` for `event` on `fence`, unless that event's
     /// callback is already in flight ("Check that callback isn't busy").
-    fn add_cb(self: &Arc<Self>, event: u32, fence: TcbArc<dyn DrmFence>) {
+    fn add_cb(self: &TcbArc<Self>, event: u32, fence: TcbArc<dyn DrmFence>) {
         use core::sync::atomic::Ordering;
         if self.active.fetch_or(event, Ordering::AcqRel) & event != 0 {
             return;
@@ -515,7 +496,7 @@ impl DmaBufPoll {
         // It looks at the fence the way the pollers do, in their system calls,
         // and `active` and the wait queue are shared with those already.
         narf_scheduler::spawn_with_spec(
-            Self::fence_cb(Arc::downgrade(self), event, fence),
+            Self::fence_cb(TcbArc::downgrade(self), event, fence),
             narf_scheduler::TaskSpec::kernel_any(),
         );
     }
@@ -524,7 +505,7 @@ impl DmaBufPoll {
     /// signals, `dma_buf_poll_cb` wakes the `event` waiters and clears the
     /// callback's `active` for the next poll. Linux holds the dma-buf file
     /// until then; this lets go when the buffer goes.
-    async fn fence_cb(poll: Weak<Self>, event: u32, fence: TcbArc<dyn DrmFence>) {
+    async fn fence_cb(poll: TcbWeak<Self>, event: u32, fence: TcbArc<dyn DrmFence>) {
         use core::future::Future;
         use core::sync::atomic::Ordering;
         while !fence.is_signalled() {
@@ -658,7 +639,7 @@ impl DmaBufObject {
     /// `dma_buf_dynamic_attach`'s `list_add` of an attachment whose
     /// importer has `invalidate_mappings` (after the exporter's `attach`
     /// op admitted it).
-    pub fn attach_dynamic(&self, importer: Weak<dyn DmaBufAttachOps>) {
+    pub fn attach_dynamic(&self, importer: TcbWeak<dyn DmaBufAttachOps>) {
         // Importer-list storage is reserved with the list lock
         // released; the locked section only retains and pushes.
         let mut importer = Some(importer);
@@ -674,10 +655,10 @@ impl DmaBufObject {
     }
 
     /// `dma_buf_detach` of a dynamic attachment: no later move notifies it.
-    pub fn detach_dynamic(&self, importer: &Weak<dyn DmaBufAttachOps>) {
+    pub fn detach_dynamic(&self, importer: &TcbWeak<dyn DmaBufAttachOps>) {
         self.importers
             .lock()
-            .retain(|live| live.strong_count() != 0 && !Weak::ptr_eq(live, importer));
+            .retain(|live| live.strong_count() != 0 && !TcbWeak::ptr_eq(live, importer));
     }
 
     /// Live dynamic attachments.
@@ -695,10 +676,11 @@ impl DmaBufObject {
     /// not told. The callbacks run after the attachment list lock is
     /// released. Returns how many importers were notified.
     pub fn invalidate_mappings(&self) -> usize {
-        let importers: Vec<Arc<dyn DmaBufAttachOps>> = tcb_snapshot_pre_reserved(&self.importers)
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let importers: Vec<TcbArc<dyn DmaBufAttachOps>> =
+            tcb_vec_snapshot_pre_reserved(&self.importers)
+                .iter()
+                .filter_map(TcbWeak::upgrade)
+                .collect();
         for importer in &importers {
             importer.invalidate_mappings();
         }
@@ -887,13 +869,13 @@ mod poll_tests {
     /// A device fence whose completion hint is its interrupt.
     struct Fence {
         done: AtomicBool,
-        irq: Arc<narf_lib::readiness::Readiness>,
+        irq: TcbArc<narf_lib::readiness::Readiness>,
     }
     impl Fence {
         fn pending() -> TcbArc<Self> {
             TcbArc::new(Self {
                 done: AtomicBool::new(false),
-                irq: Arc::new(narf_lib::readiness::Readiness::new(0)),
+                irq: TcbArc::new(narf_lib::readiness::Readiness::new(0)),
             })
         }
     }
@@ -906,12 +888,15 @@ mod poll_tests {
         }
         fn completion_hint(
             &self,
-            _this: &TcbArc<dyn DrmFence>,
+            this: &TcbArc<dyn DrmFence>,
             _deadline_ns: u64,
         ) -> Option<FsFuture<'static, bool>> {
+            let _ = this;
             let irq = self.irq.clone();
             Some(alloc::boxed::Box::pin(core::future::poll_fn(move |cx| {
-                irq.arm(POLLER + 1, POLL_IN, cx.waker()).map(|_| Ok(true))
+                irq
+                    .arm(POLLER + 1, POLL_IN, cx.waker())
+                    .map(|_| Ok(true))
             })))
         }
     }

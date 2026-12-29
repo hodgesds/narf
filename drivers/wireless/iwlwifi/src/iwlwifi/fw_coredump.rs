@@ -47,6 +47,10 @@ pub(in crate::iwlwifi) fn replaces(existing_at_ns: Option<u64>, now_ns: u64) -> 
 /// `dev_coredumpsg` for `device` (its PCI name). Returns whether the dump
 /// was kept.
 pub(in crate::iwlwifi) fn publish(device: String, bytes: Vec<u8>) -> bool {
+    // Read through debugfs from any domain; the worker that takes the dump
+    // runs in the driver's, and so does what it hands over.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
+    let (device, bytes) = (device.clone(), bytes.clone());
     if !REGISTERED.swap(true, Ordering::AcqRel) {
         INO_BASE.store(
             narf_filesystem::debugfs::alloc_ino_range(INO_SPAN),

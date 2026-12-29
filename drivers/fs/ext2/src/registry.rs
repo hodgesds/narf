@@ -43,7 +43,7 @@ use narf_driver_runtime::DomainId;
 use narf_filesystem::fs_registry::mount_wait;
 use narf_filesystem::FsError;
 use narf_lib::mutex::Mutex;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::mount_opts::PolicyOptions;
 use crate::volume::Ext2Volume;
@@ -68,7 +68,8 @@ struct Entry {
     registered: Registration,
 }
 
-static MOUNTED: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::new());
+static MOUNTED: SharedRegistryLock<alloc::vec::Vec<Entry>> =
+    SharedRegistryLock::new(alloc::vec::Vec::new());
 
 fn device_key(dev: &TcbArc<dyn BlockDeviceSync>) -> usize {
     TcbArc::as_ptr(dev) as *const () as usize

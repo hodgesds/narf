@@ -30,7 +30,8 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use narf_filesystem::sysfs::{get_or_create_child, get_root, Kobject};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::tcb_arena::TcbArc;
 
 /// One firmware node.
@@ -357,7 +358,7 @@ struct Swnode {
     kobj: TcbArc<Kobject>,
 }
 
-static SWNODES: IrqSafeSpinLock<Vec<Swnode>> = IrqSafeSpinLock::new(Vec::new());
+static SWNODES: SharedRegistryLock<Vec<Swnode>> = SharedRegistryLock::new(Vec::new());
 
 fn swnode_kset() -> TcbArc<Kobject> {
     // swnode_kset = kset_create_and_add("software_nodes", NULL, kernel_kobj)
@@ -375,6 +376,9 @@ pub fn software_node_register(
     parent: Option<&Fwnode>,
     properties: Vec<PropertyEntry>,
 ) -> Result<Fwnode, i64> {
+    let _shared = SharedAllocScope::enter();
+    // Its strings may be the caller's own memory.
+    let properties = properties.clone();
     if name.is_empty() || name.contains('/') {
         return Err(narf_lib::errno::EINVAL);
     }

@@ -33,7 +33,7 @@ struct Pci {
     writes: AtomicU32,
     saves: AtomicU32,
     restores: AtomicU32,
-    env: Arc<ManualEnv>,
+    env: TcbArc<ManualEnv>,
 }
 impl PciPmIo for Pci {
     fn power_state(&self) -> Result<Option<PciPowerState>, PciError> {
@@ -72,7 +72,7 @@ struct Driver {
     suspend: AtomicU8,
     resume: AtomicU8,
     live_vram: AtomicBool,
-    env: Arc<ManualEnv>,
+    env: TcbArc<ManualEnv>,
     cost: AtomicU32,
     dropped: AtomicU32,
 }
@@ -109,9 +109,9 @@ impl RuntimePmOps for Driver {
     }
 }
 struct Fixture {
-    env: Arc<ManualEnv>,
+    env: TcbArc<ManualEnv>,
     pci: Arc<Pci>,
-    driver: Arc<Driver>,
+    driver: TcbArc<Driver>,
     node: PciRuntimeNode,
     epoch: Arc<AtomicU64>,
     control: narf_lib::tcb_arena::TcbArc<Control>,
@@ -129,7 +129,7 @@ impl Fixture {
             restores: AtomicU32::new(0),
             env: env.clone(),
         });
-        let driver = Arc::new(Driver {
+        let driver = TcbArc::new(Driver {
             suspend: AtomicU8::new(OK),
             resume: AtomicU8::new(OK),
             live_vram: AtomicBool::new(false),

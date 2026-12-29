@@ -904,6 +904,8 @@ pub(crate) fn install(
     dc::hand_suspend_to_owner(&bar);
     narf_power::system_pm::register_async_system_pm(PM_NAME, TcbArc::new(SystemPm));
     narf_power::device_pm::register_device_pm_ops(PM_NAME, TcbArc::new(SystemPm));
+    narf_power::system_pm::register_async_system_pm(PM_NAME, TcbArc::new(SystemPm));
+    narf_power::device_pm::register_device_pm_ops(PM_NAME, TcbArc::new(SystemPm));
     log("Gen9 display suspend owner installed: the panel turns off for system sleep");
     true
 }
@@ -1098,6 +1100,9 @@ async fn resume_installed() -> Result<(), Gen9SuspendError> {
 struct SystemPm;
 
 impl narf_power::system_pm::AsyncSystemPm for SystemPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     fn prepare_suspend(&self) -> narf_power::system_pm::SystemPmFuture<'_> {
         self.prepare_suspend_target(SystemSleepState::S3)
     }
@@ -1127,6 +1132,9 @@ impl narf_power::system_pm::AsyncSystemPm for SystemPm {
 }
 
 impl narf_power::device_pm::DevicePmOps for SystemPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     /// `intel_display_power_suspend_late`, interrupts gated. Refuses only a
     /// suspend whose asynchronous preparation did not turn the panel off.
     fn suspend(&self) -> Result<(), narf_power::device_pm::DeviceSuspendError> {

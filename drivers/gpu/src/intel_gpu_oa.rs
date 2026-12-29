@@ -1152,7 +1152,7 @@ pub(crate) struct PinnedContext {
 
 /// DRM_XE_OBSERVATION with observation_type OA.
 pub(crate) async fn observation(
-    backend: Option<Arc<dyn UserBackend>>,
+    backend: Option<TcbArc<dyn UserBackend>>,
     op: u64,
     param: u64,
     user: &dyn IoctlContext,
@@ -1178,7 +1178,7 @@ fn device_of(backend: Option<&dyn UserBackend>) -> Result<Device, Error> {
 /// xe_oa_stream_open_ioctl, xe_oa_stream_open_ioctl_locked and the
 /// host-only part of xe_oa_stream_init, in source order.
 pub(crate) async fn open(
-    backend: Option<Arc<dyn UserBackend>>,
+    backend: Option<TcbArc<dyn UserBackend>>,
     param: u64,
     user: &dyn IoctlContext,
     queues: QueueLookup<'_>,
@@ -1348,10 +1348,10 @@ pub(crate) async fn open(
     }
     // Shared header: installed into the caller's fd table.
     let file = narf_filesystem::ioctl_domain::shared_file(File {
-        session,
-        backend,
+        session: crate::domain::owned(session),
+        backend: crate::domain::owned(backend),
         gate,
-        syncobjs,
+        syncobjs: crate::domain::owned(syncobjs),
     });
     let fd = user.install_file(file, false)?;
     pending.committed = true;
@@ -1391,7 +1391,7 @@ pub(crate) fn map_i915_format(format_id: u64) -> Option<Format> {
 
 /// DRM_IOCTL_I915_PERF_OPEN: 16 bytes struct drm_i915_perf_open_param.
 pub(crate) async fn i915_open(
-    backend: Option<Arc<dyn UserBackend>>,
+    backend: Option<TcbArc<dyn UserBackend>>,
     param: u64,
     user: &dyn IoctlContext,
     pin: ContextPin<'_>,
@@ -1576,10 +1576,10 @@ pub(crate) async fn i915_open(
 
     // Shared header: installed into the caller's fd table.
     let file = narf_filesystem::ioctl_domain::shared_file(File {
-        session,
-        backend,
+        session: crate::domain::owned(session),
+        backend: crate::domain::owned(backend),
         gate,
-        syncobjs: None,
+        syncobjs: crate::domain::owned(None),
     });
     let cloexec = (flags & I915_PERF_FLAG_FD_CLOEXEC) != 0;
     let fd = user.install_file(file, cloexec)?;
@@ -2406,14 +2406,16 @@ impl Drop for PageMapping {
 }
 
 pub(crate) struct File {
-    session: Arc<Session>,
-    backend: Arc<dyn UserBackend>,
+    session: crate::domain::Owned<Arc<Session>>,
+    backend: crate::domain::Owned<TcbArc<dyn UserBackend>>,
     gate: Gate,
-    syncobjs: Option<narf_lib::tcb_arena::TcbArc<narf_lib::sync::SharedRegistryLock<SyncObjTable>>>,
+    syncobjs: crate::domain::Owned<
+        Option<narf_lib::tcb_arena::TcbArc<narf_lib::sync::SharedRegistryLock<SyncObjTable>>>,
+    >,
 }
 impl core::fmt::Debug for File {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("OaFile").field(&self.session).finish()
+        f.debug_tuple("OaFile").field(&*self.session).finish()
     }
 }
 impl Drop for File {
@@ -2441,7 +2443,7 @@ impl File {
     }
     async fn ioctl(&self, cmd: u32, arg: u64, user: &dyn IoctlContext) -> Result<u64, Error> {
         let _stream_lock = self.session.lock.lock().await;
-        let session = &self.session;
+        let session: &Arc<Session> = &self.session;
         if let Some(error) = session.stream.lock().terminal {
             return Err(error.into());
         }
@@ -2633,7 +2635,8 @@ impl FileOps for File {
             return Err(FsError::InvalidData);
         }
         let pages = self.session.pages.lock().clone();
-        pages.ok_or(FsError::NoDevice)?.map(len / 4096)
+        let backing = pages.ok_or(FsError::NoDevice)?.map(len / 4096)?;
+        narf_filesystem::ioctl_domain::shared_mmap_backing(crate::domain::GRAPHICS, backing)
     }
     /// vm_flags_mod(.., VM_MAYWRITE | VM_MAYEXEC): read is the ceiling.
     fn mmap_max_prot(&self, _offset: u64) -> u32 {

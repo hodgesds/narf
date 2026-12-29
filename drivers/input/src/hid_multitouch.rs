@@ -127,7 +127,7 @@ use narf_input::{
     abs, btn, push_global, AbsoluteEvent, ButtonEvent, InputEvent, PointerButtons, PointerEvent,
     TouchEvent, TouchState,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_time::device_timer::DeviceTimer;
 use narf_time::timer as wheel;
 
@@ -1572,7 +1572,7 @@ impl MtDevice {
 /// bind paths (USB / i2c-HID) push here after their probe succeeds;
 /// the test harness reads [`attached_device_count`] to assert the
 /// claim happened.
-static DEVICES: IrqSafeSpinLock<Vec<Arc<MtDevice>>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<Arc<MtDevice>>> = SharedRegistryLock::new(Vec::new());
 
 /// Stats counters surfaced for the boot panel + tests. Bumped from
 /// the per-report pumps; readers see relaxed-ordering snapshots.

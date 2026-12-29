@@ -652,9 +652,8 @@ LUKS authentication: neither encrypted-root designation nor
 manager must use ordinary block registration and enforce caller permission,
 mapping read-only state, discard opt-in, and table lifetime separately.
 `from_dm_crypt_hex(inner, hex, params)` accepts the fault-contained kernel copy
-of a Linux table key. Decoding, key copying, cryptographic use and destruction
-enter KEYS using paired logical and hardware domain scopes, with preemption
-disabled; backing metadata queries and I/O remain in the caller's domain.
+of a Linux table key. The key is stored, used and destroyed in KEYS, using
+paired logical and hardware domain scopes, with preemption disabled; backing metadata queries and I/O remain in the caller's domain.
 The scopes restore caller state on success and error and never cross await.
 
 `dm_crypt::crypt_ctr(params, len_sectors, lookup)` constructs a target from a
@@ -808,6 +807,7 @@ pub struct BlkCryptoKey;                         // zeroized; identity = id()
 impl BlkCryptoKey {
     pub fn new(bytes, key_type, mode, dun_bytes, data_unit_size, flags)
         -> Result<Self, BlkCryptoError>;         // blk_crypto_init_key rules
+    pub fn with_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R; // f runs in KEYS
 }
 pub struct BioCryptContext { pub key: Arc<BlkCryptoKey>, pub dun: [u64; 4] }
 pub struct InlineCrypt { pub slot: Option<u32>, pub key, pub dun }
@@ -844,6 +844,11 @@ pub mod model;   // ModelEngine / ModelInlineDevice: a register-level model
 `BlockDeviceSync` carries `crypto_profile()` and `inline_crypt_io(write,
 lba, n, data, &InlineCrypt)` (defaults: none / refuse); `SyncBlock` and
 `PartitionBlockDevice` forward both (a partition shares its disk's profile).
+A key is shared by every domain that submits with it, so the object is shared
+memory and the bytes are in KEYS: `with_bytes`, for a driver that programs a
+keyslot, runs its closure there. The closure reaches shared memory and device
+registers, not the memory of another domain, and must not sleep. The fallback's
+keyed transform is used, wiped and freed in KEYS as well.
 The fallback en/decrypts each data unit with the mode's crypto API algorithm
 under the IV of its DUN (little-endian words), into a bounce buffer for a
 write and in place for a read; it takes raw keys only, so a hardware-wrapped

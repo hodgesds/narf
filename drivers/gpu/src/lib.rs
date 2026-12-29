@@ -26,6 +26,7 @@
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
+#![feature(arbitrary_self_types)]
 
 extern crate alloc;
 
@@ -188,6 +189,7 @@ pub mod amdgpu_rdna2_cp;
     any(feature = "amdgpu", feature = "intel")
 ))]
 mod creator;
+pub(crate) mod domain;
 pub mod fixture_deadline;
 pub mod fixture_poll_budget;
 #[cfg(feature = "amdgpu")]

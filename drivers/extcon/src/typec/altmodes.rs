@@ -53,6 +53,7 @@ use narf_filesystem::sysfs::{
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::FsError;
 use narf_lib::errno::{EINVAL, ENODEV, EOVERFLOW, EPERM};
+use narf_lib::shared_alloc::SharedAllocScope;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::bus::{self, TypecAltmodeDriver, TypecAltmodeOps, TypecCableOps};
@@ -317,6 +318,9 @@ impl TypecAltmode {
     /// visibility (writable on a partner mode with `activate` on a port
     /// with mode control).
     pub fn set_ops(self: &Arc<Self>, ops: Option<Arc<dyn TypecAltmodeOps>>) {
+        if let Some(ops) = &ops {
+            narf_memory::debug_assert_shared(&**ops);
+        }
         let node = {
             let mut g = self.st.lock();
             g.ops = ops;
@@ -465,6 +469,7 @@ fn register(
     parent: AltmodeParent,
     desc: &TypecAltmodeDesc,
 ) -> Result<Arc<TypecAltmode>, i64> {
+    let _shared = SharedAllocScope::enter();
     if !parent_exists(conn, parent) {
         return Err(ENODEV);
     }

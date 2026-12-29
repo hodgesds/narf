@@ -337,7 +337,7 @@ fn ensure_preallocated() {
 
 impl LoopDevice {
     fn new(number: u32) -> Self {
-        let name: &'static str = Box::leak(format!("loop{number}").into_boxed_str());
+        let name = narf_lib::shared_alloc::shared_static_str(&format!("loop{number}"));
         Self {
             number,
             name,
@@ -564,7 +564,7 @@ fn bind(
         if state.backing.is_some() {
             return Err(FsError::Busy);
         }
-        state.backing = Some(Arc::new(backing));
+        state.backing = Some(narf_lib::sync::shared_arc(backing));
         state.offset = info.offset;
         state.size_limit = info.size_limit;
         state.flags = info.flags;
@@ -678,7 +678,7 @@ fn change_backing(device: &TcbArc<LoopDevice>, file: OpenedFile) -> Result<(), F
             let file_name = *old.file_name.lock();
             *backing.file_name.lock() = file_name;
         }
-        let old = state.backing.replace(Arc::new(backing));
+        let old = state.backing.replace(narf_lib::sync::shared_arc(backing));
         state.update_dio();
         (old, state.flags & LO_FLAGS_PARTSCAN != 0)
     };
@@ -792,7 +792,8 @@ fn on_another_stack<T: Send + 'static>(
         return Err(NoStack);
     }
     request.times += 1;
-    let answer: Arc<IrqSafeSpinLock<Answer<T>>> = Arc::new(IrqSafeSpinLock::new((None, None)));
+    let answer: Arc<IrqSafeSpinLock<Answer<T>>> =
+        narf_lib::sync::shared_arc(IrqSafeSpinLock::new((None, None)));
     let worker = answer.clone();
     let task = async move {
         let result = request.run(work);

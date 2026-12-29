@@ -46,6 +46,7 @@
 //! include/uapi/linux/i2c-dev.h, include/uapi/linux/i2c.h.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -58,15 +59,14 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::client::{self, I2cClient};
 use crate::msg_flags::*;
-use crate::registry::{self, I2cAdapter};
+use crate::registry::{self, AdapterUser, I2cAdapter};
 use crate::smbus::I2cFunc;
 use crate::xfer::{self, errno::*};
 use crate::I2cMsg;
-use narf_lib::tcb_arena::TcbArc;
 
 /// `I2C_MAJOR` (include/linux/i2c-dev.h).
 pub const I2C_MAJOR: u32 = 89;
@@ -143,9 +143,9 @@ struct Published {
     node: TcbArc<I2cDevNode>,
 }
 
-static PUBLISHED: IrqSafeSpinLock<Vec<TcbArc<Published>>> = IrqSafeSpinLock::new(Vec::new());
-static CLIENT_DIRS: IrqSafeSpinLock<Vec<(Arc<I2cClient>, TcbArc<Kobject>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static PUBLISHED: SharedRegistryLock<Vec<TcbArc<Published>>> = SharedRegistryLock::new(Vec::new());
+static CLIENT_DIRS: SharedRegistryLock<Vec<(Arc<I2cClient>, TcbArc<Kobject>)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// The relative symlink sysfs stores for a link in directory `from_dir`
 /// to `to` (both `/sys/...`), as `kernfs_get_target_path` writes it: up
@@ -504,6 +504,7 @@ fn new_device_store(adapter: &Arc<I2cAdapter>, buf: &[u8]) -> Result<(), FsError
     match client::new_userspace_device(adapter.bus(), addr, kind) {
         Ok(_) => Ok(()),
         Err(crate::I2cError::Busy) => Err(FsError::Busy),
+        Err(_) if adapter.is_leaving() => Err(FsError::NoDevice),
         Err(_) => Err(FsError::InvalidData),
     }
 }
@@ -597,6 +598,8 @@ pub fn open_client(adapter: &Arc<I2cAdapter>) -> Result<TcbArc<dyn FileOps>, FsE
         .filter(|_| adapter.is_live())
         .ok_or(FsError::NoDevice)?;
     Ok(TcbArc::new(I2cDevFile {
+        // i2cdev_open → i2c_get_adapter.
+        adapter: AdapterUser::new(adapter).ok_or(FsError::NoDevice)?,
         node: entry.node.clone(),
         client: IrqSafeSpinLock::new(Client::default()),
     }))
@@ -614,6 +617,8 @@ struct Client {
 
 #[derive(Debug)]
 struct I2cDevFile {
+    /// Put back when the file is closed (`i2cdev_release`).
+    adapter: AdapterUser,
     node: TcbArc<I2cDevNode>,
     client: IrqSafeSpinLock<Client>,
 }
@@ -641,7 +646,7 @@ fn errno_fs(errno: i32) -> FsError {
 
 impl I2cDevFile {
     fn adapter(&self) -> &Arc<I2cAdapter> {
-        &self.node.adapter
+        &self.adapter
     }
 
     /// `i2c_master_recv` / `i2c_master_send` through the anonymous client.

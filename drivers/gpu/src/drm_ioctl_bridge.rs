@@ -28,13 +28,13 @@
 extern crate alloc;
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_filesystem::{dma_buf::DmaResvUsage, FsError, IoctlContext};
 use narf_io::DmaBuffer;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use crate::drm::ioctl::{dispatch, DrmIoctlError, DrmIoctlResult, IoctlCmd};
 use crate::drm::render_node::DrmFileCtx;
@@ -248,7 +248,6 @@ pub(crate) struct VirtGpuFence {
     /// by whichever query observes it, so the reap instant is the signal
     /// time NARF can report.
     signalled_at_ns: AtomicU64,
-    self_weak: TcbWeak<Self>,
 }
 
 impl VirtGpuFence {
@@ -256,11 +255,10 @@ impl VirtGpuFence {
         transport: Arc<narf_drivers_virtio::gpu_pci::SubmittedFence>,
         context: u64,
     ) -> TcbArc<Self> {
-        TcbArc::new_cyclic(|self_weak| Self {
+        TcbArc::new(Self {
             transport,
             context,
             signalled_at_ns: AtomicU64::new(0),
-            self_weak: self_weak.clone(),
         })
     }
 
@@ -337,11 +335,10 @@ impl crate::drm::syncobj::DmaFence for VirtGpuFence {
     /// A sync_file of a device fence holds the fence itself.
     fn drm_leaves(
         &self,
-        _this: &TcbArc<dyn crate::drm::syncobj::DmaFence>,
-    ) -> Option<Vec<TcbArc<dyn narf_filesystem::DrmFence>>> {
-        Some(vec![
-            self.self_weak.upgrade()? as TcbArc<dyn narf_filesystem::DrmFence>
-        ])
+        this: &narf_lib::tcb_arena::TcbArc<dyn crate::drm::syncobj::DmaFence>,
+    ) -> Option<Vec<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DrmFence>>> {
+        let _ = this;
+        None
     }
 }
 
@@ -630,9 +627,7 @@ impl VirtGpuRenderState {
             context_ring_mask: AtomicU64::new(0),
             context_explicit_debug_name: AtomicBool::new(false),
             context_ready: AtomicBool::new(false),
-            syncobjs: narf_lib::sync::SharedRegistryLock::new(
-                crate::drm::syncobj::SyncObjTable::new(),
-            ),
+            syncobjs: narf_lib::sync::SharedRegistryLock::new(crate::drm::syncobj::SyncObjTable::new()),
             pending_execbuf_fences: narf_lib::sync::IrqSafeSpinLock::new(Vec::new()),
         }
     }

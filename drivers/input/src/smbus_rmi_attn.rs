@@ -922,8 +922,8 @@ pub fn bind_and_spawn() -> AttnBindOutcome {
     // its ATTN line, and reports contacts by value into the
     // node's preallocated rings. Its pump state is allocated in
     // scope and only the pump touches it. No registration, AML,
-    // or cross-domain callback runs here (the PM hook above is a
-    // separate, unscoped registration).
+    // or cross-domain callback runs here (the power core calls the
+    // hook above in the same domain).
     narf_scheduler::spawn_stackful_in_domain(
         pump_task(probe, session_state, node, irq_line),
         narf_lib::id::DomainId::DRIVER_3,
@@ -957,6 +957,10 @@ fn register_rmi_pm() {
 struct RmiSystemPm;
 
 impl narf_power::system_pm::AsyncSystemPm for RmiSystemPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
+    }
+
     fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
         alloc::boxed::Box::pin(async move {
             let snapshot = PM_DEVICE.lock().clone();

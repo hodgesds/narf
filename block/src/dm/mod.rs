@@ -30,12 +30,13 @@
 //! the request's result.
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
 
 use crate::dm_crypt::{errno, CtrError, DEVICE_LOOKUP};
 use crate::encrypted::EncryptedBlockDevice;
@@ -385,7 +386,7 @@ impl<'a> TableBuilder<'a> {
             read_only,
             slots: Vec::new(),
             devices: Vec::new(),
-            event: Arc::new(TableEvent::default()),
+            event: shared_arc(TableEvent::default()),
         }
     }
 
@@ -398,6 +399,9 @@ impl<'a> TableBuilder<'a> {
         len: u64,
         params: &str,
     ) -> Result<(), TableError> {
+        // A table is loaded in the domain of the control device and used in
+        // that of every reader and writer of the mapped one.
+        let _shared = SharedAllocScope::enter();
         let bare = |message| TableError {
             target: None,
             message,
@@ -503,6 +507,7 @@ impl Table {
     /// A table of one `crypt` target: the already opened `crypt`, which
     /// maps `device`.
     pub fn from_crypt(crypt: EncryptedBlockDevice, device: TcbArc<TableDevice>) -> Self {
+        let _shared = SharedAllocScope::enter();
         let target = crypt::CryptTarget::new(crypt, device.clone());
         Self {
             slots: alloc::vec![Slot {

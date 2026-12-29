@@ -250,8 +250,10 @@ pub(crate) fn publish_tcpc_connector(
     dr_set: Option<narf_drivers_extcon::typec::DrSetFn>,
 ) -> Arc<narf_drivers_extcon::typec::TypecConnector> {
     // Connector names are boot-lifetime objects.
-    let name = alloc::boxed::Box::leak(alloc::format!("typec-{}", label).into_boxed_str());
-    let conn = Arc::new(narf_drivers_extcon::typec::TypecConnector::new(name));
+    let name = narf_lib::shared_alloc::shared_static_str(&alloc::format!("typec-{}", label));
+    let conn = narf_lib::sync::with_shared_alloc(|| {
+        Arc::new(narf_drivers_extcon::typec::TypecConnector::new(name))
+    });
     conn.set_capability(typec_devices::tcpm_port_capability());
     conn.set_dr_set(dr_set);
     narf_drivers_extcon::class::register(conn.clone());

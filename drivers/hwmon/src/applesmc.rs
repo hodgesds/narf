@@ -378,5 +378,5 @@ pub fn register_smc_driver() {
         description: "Apple System Management Controller",
         bus_loc: "acpi:APP0001",
     });
-    crate::registry::register_device(alloc::sync::Arc::new(AppleSmc::new(ports)));
+    crate::registry::register_device(narf_lib::sync::shared_arc(AppleSmc::new(ports)));
 }

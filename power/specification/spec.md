@@ -771,6 +771,7 @@ exists.
 pub async fn suspend(target: SuspendTarget, cap: &Cap<Power, Suspend>) -> SuspendOutcome;
 
 pub trait AsyncSystemPm: Send + Sync {
+    fn domain(&self) -> DomainId { DomainId::FRAME } // where the driver's state is
     fn prepare_suspend(&self) -> SystemPmFuture<'_>;
     fn prepare_suspend_target(&self, target: SystemSleepState) -> SystemPmFuture<'_>;
     fn resume_from_suspend(&self) -> SystemPmFuture<'_>;
@@ -864,6 +865,7 @@ supported, and armed or under a `pm_test` level.
 
 ```rust
 pub trait DevicePmOps: Send + Sync {
+    fn domain(&self) -> DomainId { DomainId::FRAME } // where the driver's state is
     fn suspend(&self) -> Result<(), DevicePmError>;
     fn resume(&self) -> Result<(), DevicePmError>;
     fn freeze(&self) -> Result<(), DevicePmError> { self.suspend() }    // PMSG_FREEZE
@@ -889,6 +891,9 @@ pub struct HibernationFns { pub freeze: PmFn, pub thaw: PmFn, pub poweroff: PmFn
 pub fn register_device_pm(name: &str, suspend: PmFn, resume: PmFn);
 pub fn register_device_pm_hibernation(name: &str, suspend: PmFn, resume: PmFn, h: HibernationFns);
 pub fn register_device_pm_ops(name: &str, ops: TcbArc<dyn DevicePmOps>);
+pub fn register_device_pm_in_domain(name: &str, domain: DomainId, suspend: PmFn, resume: PmFn);
+pub fn register_device_pm_hibernation(name: &str, domain: DomainId, suspend: PmFn, resume: PmFn, h: HibernationFns);
+pub fn register_device_pm_ops(name: &str, ops: Arc<dyn DevicePmOps>);
 pub fn device_pm_add_device(name: &str, addr: BusAddr) -> bool;   // registration acts for addr
 pub fn set_device_pm_parent(name: &str, parent: &str) -> bool;    // dev->parent by name
 pub fn set_device_pm_async(name: &str, enable: bool) -> bool;     // async for a named-parent entry
@@ -903,6 +908,19 @@ pub fn restore_all_devices() -> FanoutReport;   // forward
 pub fn set_hibernate_recovering(recovering: bool);
 pub fn hibernate_is_recovering() -> bool;       // pm_hibernate_is_recovering
 ```
+
+**Protection domains.** A transition runs in the task that asked for it, and
+the state that a callback touches is the memory of the driver's own domain. So
+`DevicePmOps`, `AsyncSystemPm` and the runtime-PM operations name that domain
+(`domain()`, `FRAME` by default: no crossing). It is asked once, at the
+registration. The core enters it for every callback, for every poll of an
+asynchronous one, and to drop the object. The object itself is cloned and
+dropped by the fan-out under its own rights, so it is shared memory
+(`narf_lib::sync::shared_arc`), and a registration of one that is not stops in
+a debug build (`narf_memory::debug_assert_shared`). Thermal policies, cooling
+devices, supply extensions, wake notifiers, battery and AC subscribers and
+devfreq profiles are checked the same way. Linux has no counterpart: its
+kernel is one address space.
 
 The hibernation callbacks default as `SET_SYSTEM_SLEEP_PM_OPS` sets them,
 for trait implementations and plain registrations alike: freeze and

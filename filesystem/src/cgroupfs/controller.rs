@@ -36,12 +36,12 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
-use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::FsError;
+use narf_lib::tcb_arena::TcbArc;
 
 /// A globally-registered resource controller. Stateless itself; it is
 /// a factory for per-cgroup [`ControllerState`].
@@ -53,7 +53,7 @@ pub trait Controller: Send + Sync + 'static {
     /// Create per-cgroup state. `parent` is the same controller's state
     /// on the nearest ancestor cgroup that also has it active, for
     /// value inheritance (`None` if this is the topmost active level).
-    fn new_state(&self, parent: Option<Arc<dyn ControllerState>>) -> Arc<dyn ControllerState>;
+    fn new_state(&self, parent: Option<TcbArc<dyn ControllerState>>) -> TcbArc<dyn ControllerState>;
 }
 
 /// What a level says to one more task that is about to be forked into it.
@@ -152,6 +152,7 @@ static CONTROLLERS: IrqSafeSpinLock<TcbVec<TcbArc<dyn Controller>>> =
 /// userspace mounts cgroupfs. Idempotent on name: a second registration
 /// of the same name is ignored.
 pub fn register_controller(c: TcbArc<dyn Controller>) {
+    narf_memory::debug_assert_shared(&*c);
     let mut g = CONTROLLERS.lock();
     if g.iter().any(|existing| existing.name() == c.name()) {
         return;

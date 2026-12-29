@@ -19,7 +19,7 @@ const LR: u32 = 2;
 /// Forwards to the fixture's backend and publishes GPUSVM, as the GT owner
 /// does under `narf.intel.svm=1`.
 #[derive(Debug)]
-struct Mirroring(Arc<dyn UserBackend>);
+struct Mirroring(TcbArc<dyn UserBackend>);
 impl UserBackend for Mirroring {
     fn status(&self) -> Option<UserStatus> {
         self.0.status()
@@ -266,7 +266,7 @@ fn smoke_xe_svm_option_off_refusal_and_mirror_bind_admission() -> TestResult {
             hwconfig: None,
             topology: None,
             vram: None,
-            backend: Some(Arc::new(Facts {
+            backend: Some(TcbArc::new(Facts {
                 platform,
                 svm: opted,
             })),
@@ -546,7 +546,7 @@ fn smoke_xe_svm_gpu_fault_populates_zaps_and_refaults() -> TestResult {
     let platform = GtPlatform::Integrated(crate::intel_gpu::Generation::LunarLake);
     let (w, arena, mut gt, mut registered) = lnl_gt();
     let (mailbox, mut info) = setup(&mut gt, &w, platform);
-    info.backend = Some(Arc::new(Mirroring(info.backend.take().unwrap())));
+    info.backend = Some(TcbArc::new(Mirroring(info.backend.take().unwrap())));
     let file = RenderFile::new();
     let user = Cpu::new();
     let baseline = registered_intervals();
@@ -754,7 +754,7 @@ kernel_test_in!(
 /// USM state, as the GT owner does under `narf.intel.svm=1` on a USM device.
 #[derive(Debug)]
 struct MirroringUsm(
-    Arc<dyn UserBackend>,
+    TcbArc<dyn UserBackend>,
     narf_lib::tcb_arena::TcbArc<crate::intel_gpu_xe_usm::Usm>,
 );
 impl UserBackend for MirroringUsm {
@@ -972,7 +972,7 @@ fn smoke_xe_svm_guc_fault_rebinds_running_job_and_acks() -> TestResult {
     let usm = crate::intel_gpu_xe_usm::Usm::new();
     let (w, arena, mut gt, mut registered) = lnl_gt_with(Some(usm.clone()));
     let (mailbox, mut info) = setup(&mut gt, &w, platform);
-    info.backend = Some(Arc::new(MirroringUsm(
+    info.backend = Some(TcbArc::new(MirroringUsm(
         info.backend.take().unwrap(),
         usm.clone(),
     )));
@@ -1288,7 +1288,7 @@ fn smoke_xe_madvise_args_split_zap_and_autoreset() -> TestResult {
         hwconfig: None,
         topology: None,
         vram: None,
-        backend: Some(Arc::new(Facts {
+        backend: Some(TcbArc::new(Facts {
             platform: lnl,
             svm: true,
         })),
@@ -1485,7 +1485,7 @@ fn smoke_xe_madvise_without_svm_and_battlemage_system_pages() -> TestResult {
             hwconfig: None,
             topology: None,
             vram: None,
-            backend: Some(Arc::new(Facts {
+            backend: Some(TcbArc::new(Facts {
                 platform,
                 svm: opted,
             })),
@@ -1540,7 +1540,7 @@ fn smoke_xe_madvise_without_svm_and_battlemage_system_pages() -> TestResult {
         hwconfig: None,
         topology: None,
         vram: None,
-        backend: Some(Arc::new(Facts {
+        backend: Some(TcbArc::new(Facts {
             platform: GtPlatform::Battlemage,
             svm: true,
         })),

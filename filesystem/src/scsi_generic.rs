@@ -37,7 +37,6 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_block::scsi_device::{self, host_status, Change, ScsiData, ScsiDevice, ScsiResult};
@@ -60,6 +59,7 @@ use crate::sysfs::{
     kobject_add_uevent_attr, kobject_emit_uevent, Kobject,
 };
 use crate::uevent::UeventAction;
+use narf_lib::tcb_arena::TcbArc;
 use crate::{
     FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat, UserIo, POLL_HUP, POLL_IN,
     POLL_OUT, POLL_RDNORM, POLL_WRNORM,

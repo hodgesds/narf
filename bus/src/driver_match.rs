@@ -245,7 +245,7 @@ pub fn register(m: PciMatch) {
 /// Snapshot of currently-registered drivers. The bus crate clones
 /// out of the lock so callers can iterate without holding it.
 pub fn registered() -> Vec<PciMatch> {
-    REGISTRY.lock().iter().cloned().collect()
+    narf_lib::sync::tcb_vec_snapshot_pre_reserved(&REGISTRY)
 }
 
 /// Number of registered drivers — handy for tests + diagnostics.
@@ -416,7 +416,7 @@ pub fn bound_count() -> usize {
 /// `frame` does exactly that, because early sysfs population runs
 /// before `Stage::Device` probing binds anything).
 pub fn bound_devices() -> Vec<(BusDevice, &'static str)> {
-    BOUND.lock().iter().map(|b| (b.device, b.name)).collect()
+    narf_lib::sync::collect_pre_reserved(&BOUND, |bound| bound.as_slice(), |b| (b.device, b.name))
 }
 
 /// Detach the device at `addr`: drop its binding record and, when
@@ -517,8 +517,7 @@ pub fn shutdown_bound(
     state: SystemState,
 ) -> Result<usize, CapError> {
     authority.check_live()?;
-    let bound: Vec<(BusDevice, &'static str)> =
-        BOUND.lock().iter().map(|b| (b.device, b.name)).collect();
+    let bound = bound_devices();
     let hooks = SHUTDOWN_FNS.lock().clone();
     let mut ran = 0;
     for (device, name) in bound.into_iter().rev() {

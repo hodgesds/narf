@@ -6,6 +6,7 @@
 //! report and UAPI vectors: errno order, LRI emission, buffer landing,
 //! wrap/clear/head, status loss, authority and reset/suspend teardown.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use crate::intel_gpu_guc_boot::BootError;
 use crate::intel_gpu_rcs::{GpuAllocator, SubmitError};
 use core::{
@@ -280,10 +281,10 @@ impl core::fmt::Debug for Backend {
     }
 }
 impl Backend {
-    fn new(device: Device) -> Arc<Self> {
+    fn new(device: Device) -> TcbArc<Self> {
         Self::over(device, Hw::new())
     }
-    fn over(device: Device, hw: Arc<Hw>) -> Arc<Self> {
+    fn over(device: Device, hw: Arc<Hw>) -> TcbArc<Self> {
         let unit = Unit::new(
             Allocator(hw.clone()),
             device.platform,
@@ -306,7 +307,7 @@ impl Backend {
             .unwrap()
         });
         hw.take();
-        Arc::new(Self {
+        TcbArc::new(Self {
             device,
             hw,
             unit: SharedRegistryLock::new(Some(unit)),
@@ -972,7 +973,7 @@ kernel_test_in!(
     smoke_oa_lri_groups_and_ordered_ring_jobs
 );
 
-fn open_stream(backend: &Arc<Backend>, wire: &Wire, props: &[(u32, u64)]) -> TcbArc<dyn FileOps> {
+fn open_stream(backend: &TcbArc<Backend>, wire: &Wire, props: &[(u32, u64)]) -> TcbArc<dyn FileOps> {
     let at = wire.chain(0x1000, props);
     assert_eq!(
         ready(open(Some(backend.clone()), at, wire, &none, ALLOW, None)),
@@ -984,7 +985,7 @@ fn open_stream(backend: &Arc<Backend>, wire: &Wire, props: &[(u32, u64)]) -> Tcb
 /// since d9594ad0d1 and cannot open system-wide. The caller passes the queue
 /// id as property 7 in `props` and the resolver that answers it.
 fn open_stream_on_queue(
-    backend: &Arc<Backend>,
+    backend: &TcbArc<Backend>,
     wire: &Wire,
     props: &[(u32, u64)],
     queues: QueueLookup<'_>,
@@ -1369,10 +1370,10 @@ fn smoke_oa_descriptor_authority_blocking_config_and_reopen() -> TestResult {
     let session = session_of(&backend);
     AUTHORITY.store(false, Ordering::Release);
     let file = File {
-        session: session.clone(),
-        backend: backend.clone(),
+        session: crate::domain::owned(session.clone()),
+        backend: crate::domain::owned(backend.clone()),
         gate,
-        syncobjs: None,
+        syncobjs: crate::domain::owned(None),
     };
     assert_eq!(file.poll_readiness(), POLL_ERR | POLL_HUP);
     let mut out = [0u8; 256];
@@ -1680,10 +1681,10 @@ fn smoke_oa_mmap_source_checks_then_private_pfn_backing() -> TestResult {
     }
     // Privilege precedes the size and VMA checks.
     let denied = File {
-        session: session_of(&backend),
-        backend: backend.clone(),
+        session: crate::domain::owned(session_of(&backend)),
+        backend: crate::domain::owned(backend.clone()),
         gate: DENY,
-        syncobjs: None,
+        syncobjs: crate::domain::owned(None),
     };
     assert_eq!(
         denied.validate_mmap(0, 4096, READ | 2, 1),
@@ -2163,7 +2164,7 @@ impl PinModel {
 
 /// Drive `i915_open` with a property list, as the smoke test does by hand.
 fn open_i915_props(
-    backend: &Arc<Backend>,
+    backend: &TcbArc<Backend>,
     wire: &Wire,
     props: &[(u64, u64)],
     pin: ContextPin<'_>,
@@ -2184,7 +2185,7 @@ fn open_i915_props(
 }
 
 /// The session an `i915_open` attached to the fixture backend's unit.
-fn attached_session(backend: &Arc<Backend>) -> Arc<Session> {
+fn attached_session(backend: &TcbArc<Backend>) -> Arc<Session> {
     backend
         .unit
         .lock()

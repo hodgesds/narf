@@ -48,7 +48,8 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use narf_filesystem::sysfs::Kobject;
 use narf_lib::errno::{EEXIST, EOPNOTSUPP, EPROBE_DEFER};
 use narf_lib::mutex::Mutex;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::tcb_arena::TcbArc;
 
 use crate::fwnode::{
@@ -208,7 +209,7 @@ impl core::fmt::Debug for UsbRoleSwitch {
     }
 }
 
-static SWITCHES: IrqSafeSpinLock<Vec<Arc<UsbRoleSwitch>>> = IrqSafeSpinLock::new(Vec::new());
+static SWITCHES: SharedRegistryLock<Vec<Arc<UsbRoleSwitch>>> = SharedRegistryLock::new(Vec::new());
 
 impl UsbRoleSwitch {
     /// The device name, `<desc->name or dev_name(parent)>-role-switch`.
@@ -278,6 +279,8 @@ impl UsbRoleSwitch {
 /// publish it as `desc.parent` says. `-EEXIST` when a registered switch
 /// already has the name (`device_register` of a duplicate class device).
 pub fn usb_role_switch_register(desc: UsbRoleSwitchDesc) -> Result<Arc<UsbRoleSwitch>, i64> {
+    let _shared = SharedAllocScope::enter();
+    narf_memory::debug_assert_shared(&*desc.ops);
     let name = format!(
         "{}-role-switch",
         desc.name.as_deref().unwrap_or(desc.parent_name.as_str())

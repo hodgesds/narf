@@ -60,7 +60,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_scheduler::device_lock::DeviceLock;
 
 use crate::{MtdError, MtdInfo, MtdType, MTD_WRITEABLE};
@@ -504,7 +504,7 @@ struct Registry {
     attaching: [Option<usize>; UBI_MAX_DEVICES],
 }
 
-static UBI_DEVICES: IrqSafeSpinLock<Registry> = IrqSafeSpinLock::new(Registry {
+static UBI_DEVICES: SharedRegistryLock<Registry> = SharedRegistryLock::new(Registry {
     devs: [const { None }; UBI_MAX_DEVICES],
     attaching: [None; UBI_MAX_DEVICES],
 });
@@ -824,7 +824,7 @@ pub fn attach_mtd_dev(
         "available PEBs: {}, total reserved PEBs: {}, PEBs reserved for bad PEB handling: {}",
         ubi.avail_pebs, ubi.rsvd_pebs, ubi.beb_rsvd_pebs
     ));
-    let dev = Arc::new(UbiDevice {
+    let dev = narf_lib::sync::shared_arc(UbiDevice {
         ubi_num: num,
         mtd: mtd.clone(),
         lock: DeviceLock::new(ubi),

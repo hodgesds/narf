@@ -3,8 +3,9 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! PM upcalls use the same module lifetime/domain gate as packet callbacks.
-use alloc::{format, vec::Vec};
+use alloc::{format, sync::Arc, vec::Vec};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 type Callback = extern "C" fn(u64, u32) -> i32;
 struct Driver {
     owner: u64,
@@ -27,14 +28,11 @@ impl narf_power::driver_pm::DriverPowerOps for Driver {
 struct Entry {
     owner: u64,
     token: u64,
-    pm: narf_lib::tcb_arena::TcbArc<narf_power::driver_pm::DriverPm>,
+    pm: TcbArc<narf_power::driver_pm::DriverPm>,
 }
 static DEVICES: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<Entry>> =
     IrqSafeSpinLock::new(narf_lib::tcb_arena::TcbVec::new());
-pub fn lookup(
-    owner: u64,
-    token: u64,
-) -> Option<narf_lib::tcb_arena::TcbArc<narf_power::driver_pm::DriverPm>> {
+pub fn lookup(owner: u64, token: u64) -> Option<TcbArc<narf_power::driver_pm::DriverPm>> {
     DEVICES
         .lock()
         .iter()
@@ -56,7 +54,7 @@ pub fn register(owner: u64, token: u64, callback: Callback) -> i32 {
         &format!("module-{owner}-{token}"),
         cap,
         device,
-        narf_lib::tcb_arena::TcbArc::new(Driver {
+        TcbArc::new(Driver {
             owner,
             token,
             callback,

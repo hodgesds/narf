@@ -70,6 +70,7 @@
 //! alias freeze, and a DG2 object with Flat-CCS metadata stays refused).
 
 use alloc::boxed::Box;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -106,7 +107,7 @@ pub(crate) fn mmap_migrate_opted_in() -> bool {
 /// The exporting device: what migration and the runtime-PM reference use.
 pub(crate) struct Exporter {
     pub(crate) platform: GtPlatform,
-    pub(crate) backend: Arc<dyn UserBackend>,
+    pub(crate) backend: TcbArc<dyn UserBackend>,
     /// A migration may move the export while a process maps it
     /// ([`MMAP_MIGRATE_OPTION`]).
     pub(crate) mapped_moves: bool,
@@ -204,7 +205,7 @@ pub(crate) struct Attachment {
     serial: SharedMutex<()>,
     pinned: AtomicBool,
     wakeref: SharedRegistryLock<Option<Box<dyn core::any::Any + Send>>>,
-    mapping: Arc<MoveNotify>,
+    mapping: narf_lib::tcb_arena::TcbArc<MoveNotify>,
 }
 
 impl core::fmt::Debug for Attachment {
@@ -299,9 +300,10 @@ fn attach_with<T: P2pTopology>(
         return Err(FsError::Unsupported);
     }
     object.prime_attach(peer2peer.is_some());
-    let mapping = Arc::new(MoveNotify::new());
+    let mapping = narf_lib::tcb_arena::TcbArc::new(MoveNotify::new());
     if dynamic {
-        let weak: Weak<MoveNotify> = Arc::downgrade(&mapping);
+        let weak: narf_lib::tcb_arena::TcbWeak<MoveNotify> =
+            narf_lib::tcb_arena::TcbArc::downgrade(&mapping);
         object.dma_buf.attach_dynamic(weak);
     }
     Ok(Attachment {
@@ -531,8 +533,9 @@ impl Drop for Attachment {
     /// Consuming requests retain their independent DMA mappings and pins.
     fn drop(&mut self) {
         if self.dynamic {
-            let weak: Weak<MoveNotify> = Arc::downgrade(&self.mapping);
-            let ops: Weak<dyn DmaBufAttachOps> = weak;
+            let weak: narf_lib::tcb_arena::TcbWeak<MoveNotify> =
+                narf_lib::tcb_arena::TcbArc::downgrade(&self.mapping);
+            let ops: narf_lib::tcb_arena::TcbWeak<dyn DmaBufAttachOps> = weak;
             self.object.dma_buf.detach_dynamic(&ops);
         }
         if self.pinned.swap(false, Ordering::AcqRel) {
@@ -785,7 +788,7 @@ pub(crate) mod fixture {
             exporter.clone(),
             super::Exporter {
                 platform: crate::intel_gpu_gt::GtPlatform::Battlemage,
-                backend: Arc::new(NoGt),
+                backend: narf_lib::tcb_arena::TcbArc::new(NoGt),
                 mapped_moves: false,
             },
             &Fabric,

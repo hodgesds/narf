@@ -267,7 +267,7 @@ fn smoke_lnl_eu_stall_raw_query_open_cancel_reopen_and_full_reset_owner() -> Tes
     ALLOWED.store(true, Ordering::Release);
     for did in [0x6420, 0x64a0, 0x64b0] {
         let (io, arena, mut gt, base) = lnl_gt(did);
-        let backend = Arc::new(Mailbox {
+        let backend = TcbArc::new(Mailbox {
             status: SharedRegistryLock::new(Some(UserStatus {
                 epoch: gt.user_epoch().unwrap(),
                 platform: GtPlatform::Integrated(crate::intel_gpu::Generation::LunarLake),

@@ -172,7 +172,7 @@ pub static PORT_SERVICES_WITHHELD_COUNT: core::sync::atomic::AtomicU64 =
 
 /// Ports wired so far (diagnostic / fixture surface).
 pub fn wired_ports() -> Vec<WiredPort> {
-    WIRED.lock().iter().cloned().collect()
+    narf_lib::sync::tcb_vec_snapshot_pre_reserved(&WIRED)
 }
 
 /// DPC recovery outcomes driven from `service_ports` (#1845), by result.

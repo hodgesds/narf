@@ -1017,7 +1017,12 @@ async fn ctl_ioctl(
         return Err(FsError::InvalidData);
     }
     let size = if takes_no_data(cmd) { FIXED } else { size };
-    let mut b = Zeroizing::new(vec![0u8; size.max(HEADER)]);
+    // It may hold a volume key: in this domain's memory, where the rest of what
+    // a request makes is shared.
+    let mut b = {
+        let _own = narf_memory::OwnAllocScope::enter();
+        Zeroizing::new(vec![0u8; size.max(HEADER)])
+    };
     b[..FIXED].copy_from_slice(&header);
     let copied = if size > FIXED {
         ctx.read(arg + FIXED as u64, &mut b[FIXED..size])

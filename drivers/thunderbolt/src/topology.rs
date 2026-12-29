@@ -12,7 +12,7 @@ use super::{
 };
 use alloc::{boxed::Box, vec::Vec};
 use core::{fmt::Write as _, future::Future, pin::Pin};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Port {
@@ -133,7 +133,7 @@ pub struct Domain {
     pub id: u32,
     pub routers: Vec<Router>,
 }
-static DOMAINS: IrqSafeSpinLock<Vec<Domain>> = IrqSafeSpinLock::new(Vec::new());
+static DOMAINS: SharedRegistryLock<Vec<Domain>> = SharedRegistryLock::new(Vec::new());
 pub fn domains() -> Vec<Domain> {
     DOMAINS.lock().clone()
 }

@@ -70,8 +70,8 @@ struct Ops {
     idle: AtomicU8,
 }
 impl Ops {
-    fn new(name: &'static str, log: &Log) -> Arc<Self> {
-        Arc::new(Self {
+    fn new(name: &'static str, log: &Log) -> TcbArc<Self> {
+        TcbArc::new(Self {
             name,
             log: log.clone(),
             suspend: AtomicU8::new(OK),
@@ -116,10 +116,10 @@ fn device(
     name: &'static str,
     log: &Log,
     parent: Option<TcbArc<RuntimePmDevice>>,
-    env: &Arc<ManualEnv>,
-) -> (TcbArc<RuntimePmDevice>, Arc<Ops>) {
+    env: &TcbArc<ManualEnv>,
+) -> (TcbArc<RuntimePmDevice>, TcbArc<Ops>) {
     let ops = Ops::new(name, log);
-    let env: Arc<dyn RpmEnv> = env.clone();
+    let env: TcbArc<dyn RpmEnv> = env.clone();
     let dev = RuntimePmDevice::new(name, Some(ops.clone()), parent, env);
     dev.set_active().unwrap();
     dev.enable();
@@ -435,9 +435,9 @@ fn runtime_pm_pci_d3_and_state_save() -> TestResult {
             fail_save: AtomicBool::new(false),
         });
         let driver = Ops::new("drv", &l);
-        let platform: Option<Arc<dyn PciPlatformPm>> =
-            d3cold.then(|| Arc::new(Platform(l.clone())) as Arc<dyn PciPlatformPm>);
-        let env_dyn: Arc<dyn RpmEnv> = env.clone();
+        let platform: Option<TcbArc<dyn PciPlatformPm>> =
+            d3cold.then(|| TcbArc::new(Platform(l.clone())) as TcbArc<dyn PciPlatformPm>);
+        let env_dyn: TcbArc<dyn RpmEnv> = env.clone();
         let node = register_with_io(
             "gpu",
             model.clone(),
@@ -536,7 +536,7 @@ fn runtime_pm_pci_gated_platform_selects_d3cold_only_when_allowed() -> TestResul
             gone_after_suspend: AtomicBool::new(false),
             fail_save: AtomicBool::new(false),
         });
-        let wake = Arc::new(WakePlatform {
+        let wake = TcbArc::new(WakePlatform {
             log: l.clone(),
             supported: AtomicBool::new(supported),
         });
@@ -548,12 +548,12 @@ fn runtime_pm_pci_gated_platform_selects_d3cold_only_when_allowed() -> TestResul
             return TestResult::Fail("gated platform misreported its platform half");
         }
         let driver = Ops::new("drv", &l);
-        let env_dyn: Arc<dyn RpmEnv> = env.clone();
+        let env_dyn: TcbArc<dyn RpmEnv> = env.clone();
         let node = register_with_io(
             "gpu",
             model.clone(),
             driver.clone(),
-            Some(platform.clone() as Arc<dyn PciPlatformPm>),
+            Some(platform.clone() as TcbArc<dyn PciPlatformPm>),
             None,
             env_dyn,
         )
@@ -599,7 +599,7 @@ fn runtime_pm_pci_failures() -> TestResult {
         fail_save: AtomicBool::new(false),
     });
     let driver = Ops::new("drv", &l);
-    let env_dyn: Arc<dyn RpmEnv> = env.clone();
+    let env_dyn: TcbArc<dyn RpmEnv> = env.clone();
     let node = register_with_io("gpu", model.clone(), driver.clone(), None, None, env_dyn).unwrap();
     node.device.allow();
     node.device.put_noidle();
@@ -636,7 +636,7 @@ fn runtime_pm_accounting_stale_sample_cannot_recount_an_interval() -> TestResult
         fn queue_work(&self, _: TcbArc<RuntimePmDevice>) {}
         fn arm_timer(&self, _: TcbArc<RuntimePmDevice>, _: u64) {}
     }
-    let clock = Arc::new(Clock(core::sync::atomic::AtomicU64::new(0)));
+    let clock = TcbArc::new(Clock(core::sync::atomic::AtomicU64::new(0)));
     let device = RuntimePmDevice::new("accounting-order", None, None, clock.clone());
     device.set_active().unwrap();
     device.enable();
@@ -714,8 +714,8 @@ fn runtime_pm_pci_owner_feeds_the_pme_poll_list() -> TestResult {
     };
     let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
         .expect("creator-gated mint (#1538)");
-    let sleep = Arc::new(Sleep(IrqSafeSpinLock::new(0)));
-    let io: Arc<dyn PciSleepIo> = sleep.clone();
+    let sleep = TcbArc::new(Sleep(IrqSafeSpinLock::new(0)));
+    let io: TcbArc<dyn PciSleepIo> = sleep.clone();
     let dev_pm = PciDevPm::with_io(cap, device, io, None, true);
     let env = ManualEnv::new();
     let l = new_log();
@@ -726,7 +726,7 @@ fn runtime_pm_pci_owner_feeds_the_pme_poll_list() -> TestResult {
         fail_save: AtomicBool::new(false),
     });
     let driver = Ops::new("drv", &l);
-    let env_dyn: Arc<dyn RpmEnv> = env.clone();
+    let env_dyn: TcbArc<dyn RpmEnv> = env.clone();
     let Ok(node) = register_with_io("nic", model, driver.clone(), None, None, env_dyn) else {
         return TestResult::Fail("runtime PM registration");
     };

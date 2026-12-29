@@ -32,8 +32,8 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
-use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbArc;
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::{
     DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat, POLL_OUT,
@@ -718,6 +718,7 @@ static FB0_NODE: IrqSafeSpinLock<Option<TcbArc<dyn FileOps>>> = IrqSafeSpinLock:
 /// Register the `/dev/fb0` file node. Called from the `fb-devfs`
 /// initcall after the scanout-picker confirms a backend is active.
 pub fn register_fb0(node: TcbArc<dyn FileOps>) {
+    narf_memory::debug_assert_shared(&*node);
     *FB0_NODE.lock() = Some(node);
 }
 
@@ -820,6 +821,8 @@ static DRI_DIR: IrqSafeSpinLock<Option<TcbArc<dyn DirOps>>> = IrqSafeSpinLock::n
 ///
 /// Linux ref: `drm_dev_register` (drivers/gpu/drm/drm_drv.c).
 pub fn register_dri_dir(dir: TcbArc<dyn DirOps>) {
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
+    narf_memory::debug_assert_shared(&*dir);
     // udev manages `/dev/dri/by-path` itself; see `devfs/delegate.rs`.
     *DRI_DIR.lock() = Some(TcbArc::new(delegate::DelegateDir {
         inner: dir,
@@ -841,6 +844,8 @@ static SND_DIR: IrqSafeSpinLock<Option<TcbArc<dyn DirOps>>> = IrqSafeSpinLock::n
 /// Called once from `narf_drivers_sound::sound_fs_initcall()` after the
 /// first card is probed.  Idempotent.
 pub fn register_snd_dir(dir: TcbArc<dyn DirOps>) {
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
+    narf_memory::debug_assert_shared(&*dir);
     // udev manages `/dev/snd/by-path` itself; see `devfs/delegate.rs`.
     *SND_DIR.lock() = Some(TcbArc::new(delegate::DelegateDir {
         inner: dir,
@@ -974,6 +979,7 @@ pub fn register_nvme_controller(
     node: TcbArc<dyn FileOps>,
     namespaces: Vec<&'static str>,
 ) {
+    narf_memory::debug_assert_shared(&*node);
     NVME_CTRL_NODES.lock().insert(
         instance,
         NvmeCtrlNode {
@@ -1158,6 +1164,7 @@ static NVME_NS_NODES: IrqSafeSpinLock<TcbMap<&'static str, TcbArc<dyn FileOps>>>
 
 /// Register the namespace ioctl handler for block name `name`.
 pub fn register_nvme_namespace(name: &'static str, node: TcbArc<dyn FileOps>) {
+    narf_memory::debug_assert_shared(&*node);
     NVME_NS_NODES.lock().insert(name, node);
 }
 
@@ -1206,6 +1213,8 @@ static TPMRM0_NODE: IrqSafeSpinLock<Option<TcbArc<dyn FileOps>>> = IrqSafeSpinLo
 
 /// Register both TPM device nodes at once.  Called by `tpm::devfs_bridge::register_dev_nodes()`.
 pub fn register_tpm(tpm0: TcbArc<dyn FileOps>, tpmrm0: TcbArc<dyn FileOps>) {
+    narf_memory::debug_assert_shared(&*tpm0);
+    narf_memory::debug_assert_shared(&*tpmrm0);
     *TPM0_NODE.lock() = Some(tpm0);
     *TPMRM0_NODE.lock() = Some(tpmrm0);
 }
@@ -2087,11 +2096,7 @@ impl DirOps for DevEmptyDir {
     fn enumerate(&self, _cursor: usize, _max: usize) -> Vec<(String, FileType)> {
         Vec::new()
     }
-    fn symlink<'a>(
-        &'a self,
-        _name: &'a str,
-        _target: &'a str,
-    ) -> FsFuture<'a, TcbArc<dyn FileOps>> {
+    fn symlink<'a>(&'a self, _name: &'a str, _target: &'a str) -> FsFuture<'a, TcbArc<dyn FileOps>> {
         Box::pin(async move { Err(FsError::ReadOnly) })
     }
 }
@@ -2114,10 +2119,7 @@ pub(crate) fn dynamic_lookup_file(
     }
 }
 
-fn dynamic_lookup_dir(
-    nodes: &IrqSafeSpinLock<DynamicMap>,
-    name: &str,
-) -> Option<TcbArc<dyn DirOps>> {
+fn dynamic_lookup_dir(nodes: &IrqSafeSpinLock<DynamicMap>, name: &str) -> Option<TcbArc<dyn DirOps>> {
     match nodes.lock().get(name).cloned()? {
         DynamicNode::Directory(dir) => Some(dir as TcbArc<dyn DirOps>),
         DynamicNode::Node(_) | DynamicNode::Symlink { .. } => None,

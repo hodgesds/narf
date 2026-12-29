@@ -45,7 +45,7 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicI32, Ordering};
 
-use crate::os::{narf_console, narf_net, narf_scheduler, narf_time};
+use crate::os::{narf_console, narf_lib, narf_net, narf_scheduler, narf_time};
 use narf_net::nic::{
     HwTstampConfig, HWTSTAMP_FILTER_ALL, HWTSTAMP_FILTER_NONE, HWTSTAMP_FILTER_PTP_V1_L4_DELAY_REQ,
     HWTSTAMP_FILTER_PTP_V1_L4_EVENT, HWTSTAMP_FILTER_PTP_V1_L4_SYNC,
@@ -1753,7 +1753,7 @@ pub fn aq_ptp_init(nic: &mut AqNicInner, idx_ptp_vec: u32, owner: TcbWeak<AqNic>
     ptp.ptp_info = AqPtpClockInfo::default();
     let info = mbox.info;
     aq_ptp_gpio_init(&mut ptp.ptp_info, &info);
-    let clock = Arc::new(AqPtpClock {
+    let clock = narf_lib::sync::shared_arc(AqPtpClock {
         nic: owner,
         n_ext_ts: ptp.ptp_info.n_ext_ts,
         n_per_out: ptp.ptp_info.n_per_out,

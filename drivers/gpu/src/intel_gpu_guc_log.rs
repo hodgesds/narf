@@ -357,7 +357,7 @@ impl Captured {
 }
 struct Node {
     index: u32,
-    backend: Arc<dyn UserBackend>,
+    backend: TcbArc<dyn UserBackend>,
     gate: Gate,
     format: Format,
 }
@@ -370,7 +370,7 @@ impl core::fmt::Debug for Node {
 }
 struct File {
     index: u32,
-    backend: Arc<dyn UserBackend>,
+    backend: TcbArc<dyn UserBackend>,
     gate: Gate,
     format: Format,
     size: AtomicU64,

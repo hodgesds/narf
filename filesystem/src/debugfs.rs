@@ -65,9 +65,9 @@
 //! `get_next_ino()` on the one superblock.
 
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat};
+use narf_lib::tcb_arena::TcbArc;
 use alloc::boxed::Box;
 use alloc::string::String;
-use narf_lib::tcb_arena::TcbArc;
 
 mod blk_mq;
 mod sched_boost;
@@ -437,6 +437,7 @@ pub fn alloc_ino_range(count: u64) -> u64 {
 /// appears as `/sys/kernel/debug/<name>` in every debugfs mount. A name
 /// already present (or `sched` or `tracing`) is `AlreadyExists`.
 pub fn register_dir(name: &'static str, dir: TcbArc<dyn DirOps>) -> Result<(), FsError> {
+    narf_memory::debug_assert_shared(&*dir);
     DebugDir::root().mount(name, dir)
 }
 

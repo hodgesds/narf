@@ -7,6 +7,7 @@
 //! xe_guc_log.{c,h}, abi/guc_log_abi.h. No extraction or decoder assumptions.
 
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use core::{
     future::Future,
     sync::atomic::{AtomicBool, AtomicU32, AtomicUsize},
@@ -348,8 +349,8 @@ struct Backend {
     incarnation: AtomicU64,
 }
 impl Backend {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self {
             memory: Memory::new(),
             calls: AtomicUsize::new(0),
             pending: AtomicBool::new(false),
@@ -359,7 +360,7 @@ impl Backend {
             incarnation: AtomicU64::new(99),
         })
     }
-    fn node(self: &Arc<Self>, index: u32) -> Node {
+    fn node(self: &TcbArc<Self>, index: u32) -> Node {
         Node {
             index,
             backend: self.clone(),

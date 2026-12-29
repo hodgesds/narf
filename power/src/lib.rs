@@ -25,6 +25,8 @@
 
 extern crate alloc;
 
+use narf_lib::tcb_arena::TcbArc;
+
 pub mod ac;
 pub mod acpi_device_pm;
 mod acpi_supply_glue;
@@ -36,6 +38,7 @@ pub mod autosleep;
 pub mod battery;
 pub mod battery_quirks;
 pub mod button;
+mod callback;
 #[cfg(target_arch = "x86_64")]
 pub mod cpu_frequency;
 #[cfg(target_arch = "x86_64")]
@@ -170,10 +173,11 @@ pub trait PowerSource: Send + Sync {
     fn name(&self) -> &'static str;
 }
 
-static SOURCES: IrqSafeSpinLock<TcbVec<TcbArc<dyn PowerSource>>> =
-    IrqSafeSpinLock::new(TcbVec::new());
+static SOURCES: SharedRegistryLock<TcbVec<TcbArc<dyn PowerSource>>> =
+    SharedRegistryLock::new(TcbVec::new());
 
 pub fn register_source(source: TcbArc<dyn PowerSource>) {
+    narf_memory::debug_assert_shared(&*source);
     SOURCES.lock().push(source);
 }
 
@@ -654,10 +658,9 @@ use core::fmt::Write;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
-use narf_lib::tcb_arena::TcbArc;
 
 use narf_capabilities::{Cap, CapKind, CapType, Grant};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 pub use narf_power_core::{
@@ -798,7 +801,8 @@ impl GovernorPolicy for EnergyAware {
 // `Box<dyn GovernorPolicy>` slot. `IrqSafeSpinLock<Option<...>>` so
 // `init()` can install `Performance` and `install_governor` can swap it
 // without an extra allocation per query.
-static GOVERNOR: IrqSafeSpinLock<Option<Box<dyn GovernorPolicy>>> = IrqSafeSpinLock::new(None);
+static GOVERNOR: SharedRegistryLock<Option<Box<dyn GovernorPolicy>>> =
+    SharedRegistryLock::new(None);
 
 /// Install a governor. Cap-gated on `Cap<Governor, Grant>`. Replaces
 /// the previous active governor; the displaced `Box` is dropped.
@@ -933,7 +937,7 @@ pub fn register_device_pm<D: DeviceRuntimePm>(
     let idx = t.len();
     t.push(PmEntry {
         handle: *cap,
-        dev: Box::new(dev),
+        dev: narf_lib::sync::shared_box(dev),
         suspended: AtomicBool::new(false),
     });
     Ok(DeviceHandle(idx))

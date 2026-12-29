@@ -34,7 +34,7 @@ use narf_aml::Value;
 use narf_filesystem::sysfs::firmware_attributes::{self as class, eio};
 use narf_filesystem::sysfs::Kobject;
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use super::{
     attr_ro, attr_rw, attr_wo, kstrtoint, line, require_admin, sysfs_match_string, to_newline,
@@ -284,7 +284,7 @@ impl core::fmt::Debug for ThinkLmi {
     }
 }
 
-static BOUND: IrqSafeSpinLock<Option<Arc<ThinkLmi>>> = IrqSafeSpinLock::new(None);
+static BOUND: SharedRegistryLock<Option<Arc<ThinkLmi>>> = SharedRegistryLock::new(None);
 
 /// The admin credentials one firmware conversation needs, copied out of
 /// the state lock.

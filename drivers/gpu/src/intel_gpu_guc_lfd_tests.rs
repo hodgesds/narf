@@ -30,7 +30,7 @@ fn configure(memory: &Memory) {
         memory.put(offset, 0);
     }
 }
-fn lfd_node(backend: &Arc<Backend>, index: u32) -> Node {
+fn lfd_node(backend: &TcbArc<Backend>, index: u32) -> Node {
     let mut node = backend.node(index);
     node.format = Format::Lfd;
     node

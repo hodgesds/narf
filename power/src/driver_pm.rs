@@ -12,13 +12,15 @@ use crate::{
     runtime_pm::{RpmError, RpmFuture, RpmStatus, RuntimePmDevice, RuntimePmOps, SchedulerEnv},
     system_pm::{AsyncSystemPm, SystemPmFuture},
 };
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{
+    boxed::Box,
+};
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
-use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::tcb_arena::{TcbString, TcbVec};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 /// Driver event ABI shared by built-in and module NICs. 0: may autosuspend
 /// (0=yes,-16=busy); 1: resume; 2: pending PME (0/1); 3: configured WAKE_*;
@@ -272,7 +274,7 @@ impl AsyncSystemPm for DriverPm {
         })
     }
 }
-static DEVICES: IrqSafeSpinLock<TcbVec<TcbArc<DriverPm>>> = IrqSafeSpinLock::new(TcbVec::new());
+static DEVICES: SharedRegistryLock<TcbVec<TcbArc<DriverPm>>> = SharedRegistryLock::new(TcbVec::new());
 pub fn unregister(pm: &TcbArc<DriverPm>) {
     pm.retire();
     DEVICES.lock().retain(|entry| !TcbArc::ptr_eq(entry, pm));
@@ -290,7 +292,13 @@ pub fn register(
     device: BusDevice,
     ops: TcbArc<dyn DriverPowerOps>,
 ) -> TcbArc<DriverPm> {
-    let pm = create(name, cap, device, ops, Arc::new(SchedulerEnv));
+    narf_memory::debug_assert_shared(&*ops);
+    let pm = {
+        // The transitions, sysfs and the idle poll reach it, each in its own
+        // protection domain.
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
+        create(name, cap, device, ops, TcbArc::new(SchedulerEnv))
+    };
     DEVICES.lock().push(pm.clone());
     crate::runtime_pm_sysfs::register(device.addr, &pm.runtime);
     crate::system_pm::register_async_system_pm(name, pm.clone());
@@ -320,7 +328,7 @@ fn create(
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
     ops: TcbArc<dyn DriverPowerOps>,
-    env: Arc<dyn crate::runtime_pm::RpmEnv>,
+    env: TcbArc<dyn crate::runtime_pm::RpmEnv>,
 ) -> TcbArc<DriverPm> {
     let parent = narf_bus::pci::upstream_bridge(&device)
         .and_then(|b| crate::runtime_pm_pci::bridge_node(&b, &env));
@@ -329,7 +337,7 @@ fn create(
         cap,
         device,
         ops,
-        runtime: RuntimePmDevice::new(name, Some(Arc::new(Runtime(weak.clone()))), parent, env),
+        runtime: RuntimePmDevice::new(name, Some(TcbArc::new(Runtime(weak.clone()))), parent, env),
         system: AtomicBool::new(false),
         polling: AtomicBool::new(false),
         retired: AtomicBool::new(false),

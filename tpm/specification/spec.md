@@ -171,7 +171,9 @@ consumers:
   (§3.1) has been submitted on the probed device: a registered
   device is a *started* device. The production transport is the
   platform probe (`drivers/platform` TPM driver, Stage::Subsys
-  initcall); the registry itself never probes hardware.
+  initcall); the registry itself never probes hardware. `device` is
+  shared memory (`narf_lib::sync::shared_arc`), because its users
+  call it in domains of their own.
 - `list() -> Vec<Arc<dyn TpmDevice>>` — snapshot of the registered
   devices. `frame::measure` dispatches hardware PCR extends to the
   first registered device. An empty registry means measured boot

@@ -42,13 +42,15 @@ struct Model {
     recovered: Vec<u8>,
     control_reply: Vec<u8>,
     control_stall: bool,
+    /// How long the controller takes to stop a TD.
+    stop_ms: u64,
 }
 
 struct FakePipe(IrqSafeSpinLock<Model>);
 
 impl FakePipe {
-    fn new() -> Arc<Self> {
-        Arc::new(Self(IrqSafeSpinLock::new(Model::default())))
+    fn new() -> TcbArc<Self> {
+        TcbArc::new(Self(IrqSafeSpinLock::new(Model::default())))
     }
 
     fn respond(&self, ep: u8, bytes: &[u8]) {
@@ -107,6 +109,10 @@ impl Pipe for FakePipe {
     }
 
     async fn stop(&self, receipt: u64) -> Result<(), UsbError> {
+        let ms = self.0.lock().stop_ms;
+        if ms != 0 {
+            narf_time::sleep_ms(ms).await;
+        }
         self.0.lock().posted.retain(|p| p.0 != receipt);
         Ok(())
     }
@@ -265,7 +271,7 @@ fn device() -> Arc<UsbDev> {
 
 struct Fx {
     dev: Arc<UsbDev>,
-    pipe: Arc<FakePipe>,
+    pipe: TcbArc<FakePipe>,
     file: TcbArc<UsbfsFile>,
     mem: Mem,
 }
@@ -281,7 +287,7 @@ fn fixture() -> Fx {
     let pipe = FakePipe::new();
     let file = __open_for_test(
         Target::Device(dev.clone()),
-        Some(pipe.clone() as Arc<dyn Pipe>),
+        Some(pipe.clone() as TcbArc<dyn Pipe>),
         true,
     );
     Fx {
@@ -320,7 +326,7 @@ impl Fx {
     fn open_another(&self) -> TcbArc<UsbfsFile> {
         __open_for_test(
             Target::Device(self.dev.clone()),
-            Some(self.pipe.clone() as Arc<dyn Pipe>),
+            Some(self.pipe.clone() as TcbArc<dyn Pipe>),
             true,
         )
     }
@@ -489,7 +495,7 @@ fn smoke_usbfs_readonly_is_eperm() -> TestResult {
     let dev = device();
     let ro = __open_for_test(
         Target::Device(dev),
-        Some(FakePipe::new() as Arc<dyn Pipe>),
+        Some(FakePipe::new() as TcbArc<dyn Pipe>),
         false,
     );
     let mem = Mem::new();
@@ -1332,3 +1338,102 @@ fn smoke_usbfs_authorization() -> TestResult {
     verdict(r)
 }
 kernel_test_in!("drivers/usb/usbfs", smoke_usbfs_authorization);
+
+// ── protection domains ──────────────────────────────────────────────────
+
+/// The transfers of an open file are the USB domain's: the hub's task, which
+/// takes the device away, and the process, which closes the file, reach them
+/// with other rights.
+fn smoke_usbfs_file_crosses_domains() -> TestResult {
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+
+    let fx = fixture();
+    let baseline = __memory_used_for_test();
+    let r = (|| {
+        let _caller = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+        if !narf_memory::is_shared(&*fx.file) || !narf_memory::is_shared(&*fx.file.0) {
+            return Err("an open file is the USB domain's own memory");
+        }
+        {
+            // As the syscall layer calls a file of that domain.
+            let _instance = BuiltinDomainScope::enter(fx.file.ioctl_domain());
+            urb(&fx, URB_TYPE_BULK, 0x84, 0, DATA, 64);
+            fx.ioctl(USBDEVFS_SUBMITURB, URB).map_err(|_| "submit")?;
+            if __memory_used_for_test() == baseline {
+                return Err("the URB is not charged");
+            }
+            fx.pipe.respond(0x84, &[1, 2, 3]);
+            if reap(&fx) != Ok((0, 3)) {
+                return Err("the URB does not complete");
+            }
+        }
+        Ok(())
+    })();
+    let Fx { file, .. } = fx;
+    let shared = TcbArc::downgrade(&file.0);
+    {
+        let _caller = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+        drop(file);
+    }
+    let r = r.and_then(|()| {
+        if shared.strong_count() == 0 && __memory_used_for_test() == baseline {
+            Ok(())
+        } else {
+            Err("a close from another domain left something of the file")
+        }
+    });
+    verdict(r)
+}
+kernel_test_in!("drivers/usb/usbfs", smoke_usbfs_file_crosses_domains);
+
+/// A close with a request on the controller returns when the request is over,
+/// and until then nobody else gets the interface (`releaseintf`,
+/// `destroy_all_async`).
+fn smoke_usbfs_close_waits_for_its_requests() -> TestResult {
+    use core::sync::atomic::AtomicU32;
+    const ENDED: u32 = 1;
+    const EARLY: u32 = 2;
+
+    let fx = fixture();
+    let baseline = __memory_used_for_test();
+    urb(&fx, URB_TYPE_BULK, 0x84, 0, DATA, 64);
+    if fx.ioctl(USBDEVFS_SUBMITURB, URB).is_err() || fx.dev.owner(2).is_none() {
+        return verdict(Err("a request claims its interface"));
+    }
+    fx.pipe.0.lock().stop_ms = 20;
+    let Fx {
+        file, pipe, dev, ..
+    } = fx;
+    let closed = shared_arc(AtomicU32::new(0));
+    let (task, busy) = (closed.clone(), pipe.clone());
+    narf_scheduler::spawn_stackful_with_spec(
+        async move {
+            drop(file);
+            let over = busy.0.lock().posted.is_empty();
+            task.store(if over { ENDED } else { EARLY }, Ordering::Release);
+        },
+        narf_scheduler::TaskSpec::kernel_any(),
+        narf_scheduler::StackfulOptions::default(),
+    );
+    let end = narf_time::Deadline::after_ms(2_000);
+    let mut free_early = false;
+    while closed.load(Ordering::Acquire) == 0 && !end.expired() {
+        // In this order: it is given back after the last request.
+        let free = dev.owner(2).is_none();
+        free_early |= free && !pipe.0.lock().posted.is_empty();
+        let _ = narf_scheduler::poll_one_round();
+        core::hint::spin_loop();
+    }
+    verdict(match closed.load(Ordering::Acquire) {
+        ENDED if free_early => Err("the interface was free with a request still on it"),
+        ENDED if dev.owner(2).is_some() => Err("the close kept the interface"),
+        ENDED if __memory_used_for_test() != baseline => Err("the close kept the request"),
+        ENDED => Ok(()),
+        EARLY => Err("the close did not wait for its request"),
+        _ => Err("the close did not return"),
+    })
+}
+kernel_test_in!(
+    "drivers/usb/usbfs",
+    smoke_usbfs_close_waits_for_its_requests
+);

@@ -138,7 +138,7 @@ pub trait PciPlatformPm: Send + Sync {
 /// it on resume. `power_off` / `power_on` are
 /// `platform_pci_set_power_state(D3cold / D0)`.
 pub struct GatedPlatformPm {
-    platform: Arc<dyn crate::pci_pm::PciPlatformWake>,
+    platform: TcbArc<dyn crate::pci_pm::PciPlatformWake>,
     allowed: AtomicBool,
 }
 impl fmt::Debug for GatedPlatformPm {
@@ -149,8 +149,8 @@ impl fmt::Debug for GatedPlatformPm {
     }
 }
 impl GatedPlatformPm {
-    pub fn new(platform: Arc<dyn crate::pci_pm::PciPlatformWake>) -> Arc<Self> {
-        Arc::new(Self {
+    pub fn new(platform: TcbArc<dyn crate::pci_pm::PciPlatformWake>) -> TcbArc<Self> {
+        TcbArc::new(Self {
             platform,
             allowed: AtomicBool::new(false),
         })
@@ -202,7 +202,7 @@ impl PciPlatformPm for GatedPlatformPm {
 /// ([`crate::pci_acpi::DeferredAcpiPciPlatform`], as `pci_acpi_setup`
 /// sets the companion up at device add). Pass the result to
 /// [`register_pci_device`] and keep a clone to gate D3cold per park.
-pub fn acpi_platform_pm(cap: Cap<BusDeviceCap, Write>, device: BusDevice) -> Arc<GatedPlatformPm> {
+pub fn acpi_platform_pm(cap: Cap<BusDeviceCap, Write>, device: BusDevice) -> TcbArc<GatedPlatformPm> {
     GatedPlatformPm::new(crate::pci_acpi::DeferredAcpiPciPlatform::new(cap, device))
 }
 
@@ -217,8 +217,8 @@ pub enum PciTarget {
 /// Linux `pci_bus_type.pm` runtime callbacks around one driver.
 pub struct PciRuntimePm {
     io: Arc<dyn PciPmIo>,
-    driver: Option<Arc<dyn RuntimePmOps>>,
-    platform: Option<Arc<dyn PciPlatformPm>>,
+    driver: Option<TcbArc<dyn RuntimePmOps>>,
+    platform: Option<TcbArc<dyn PciPlatformPm>>,
     /// `pci_dev->state_saved`, cleared before the driver's suspend.
     state_saved: AtomicBool,
     current: IrqSafeSpinLock<PciTarget>,
@@ -237,8 +237,8 @@ impl fmt::Debug for PciRuntimePm {
 impl PciRuntimePm {
     pub fn new(
         io: Arc<dyn PciPmIo>,
-        driver: Option<Arc<dyn RuntimePmOps>>,
-        platform: Option<Arc<dyn PciPlatformPm>>,
+        driver: Option<TcbArc<dyn RuntimePmOps>>,
+        platform: Option<TcbArc<dyn PciPlatformPm>>,
     ) -> Self {
         Self {
             io,
@@ -350,7 +350,9 @@ impl RuntimePmOps for PciRuntimePm {
     fn runtime_idle(&self) -> RpmFuture<'_> {
         Box::pin(async move {
             match &self.driver {
-                Some(driver) => driver.runtime_idle().await,
+                Some(driver) => {
+                    crate::callback::future(driver.domain(), || driver.runtime_idle()).await
+                }
                 None => Ok(()),
             }
         })
@@ -363,7 +365,7 @@ impl RuntimePmOps for PciRuntimePm {
                 return self.io.save_state().map_err(Self::pci_error);
             };
             self.state_saved.store(false, Ordering::Release);
-            driver.runtime_suspend().await?;
+            crate::callback::future(driver.domain(), || driver.runtime_suspend()).await?;
             if self.state_saved.load(Ordering::Acquire) {
                 return Ok(());
             }
@@ -380,7 +382,9 @@ impl RuntimePmOps for PciRuntimePm {
         Box::pin(async move {
             self.resume_early().await?;
             match &self.driver {
-                Some(driver) => driver.runtime_resume().await,
+                Some(driver) => {
+                    crate::callback::future(driver.domain(), || driver.runtime_resume()).await
+                }
                 None => Ok(()),
             }
         })
@@ -391,7 +395,7 @@ impl RuntimePmOps for PciRuntimePm {
 #[derive(Clone, Debug)]
 pub struct PciRuntimeNode {
     pub device: TcbArc<RuntimePmDevice>,
-    pub pci: Arc<PciRuntimePm>,
+    pub pci: TcbArc<PciRuntimePm>,
 }
 
 static BRIDGES: IrqSafeSpinLock<TcbVec<(PcieAddr, TcbArc<RuntimePmDevice>)>> =
@@ -399,7 +403,7 @@ static BRIDGES: IrqSafeSpinLock<TcbVec<(PcieAddr, TcbArc<RuntimePmDevice>)>> =
 
 /// The shared runtime-PM node of `bridge` and its ancestors: active and
 /// enabled, with runtime PM forbidden (an unbound Linux bridge).
-pub fn bridge_node(bridge: &BusDevice, env: &Arc<dyn RpmEnv>) -> Option<TcbArc<RuntimePmDevice>> {
+pub fn bridge_node(bridge: &BusDevice, env: &TcbArc<dyn RpmEnv>) -> Option<TcbArc<RuntimePmDevice>> {
     let BusKind::Pcie { addr, .. } = bridge.kind else {
         return None;
     };
@@ -432,12 +436,12 @@ pub fn register_pci_device(
     name: &str,
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
-    driver: Arc<dyn RuntimePmOps>,
-    platform: Option<Arc<dyn PciPlatformPm>>,
-    env: Arc<dyn RpmEnv>,
+    driver: TcbArc<dyn RuntimePmOps>,
+    platform: Option<TcbArc<dyn PciPlatformPm>>,
+    env: TcbArc<dyn RpmEnv>,
 ) -> Result<PciRuntimeNode, RpmError> {
     let parent = narf_bus::pci::upstream_bridge(&device).and_then(|b| bridge_node(&b, &env));
-    let io: Arc<dyn PciPmIo> = Arc::new(EcamPciPm::new(cap, device));
+    let io: Arc<dyn PciPmIo> = narf_lib::sync::shared_arc(EcamPciPm::new(cap, device));
     let node = register_with_io(name, io, driver, platform, parent, env)?;
     crate::runtime_pm_sysfs::register(device.addr, &node.device);
     Ok(node)
@@ -447,13 +451,14 @@ pub fn register_pci_device(
 pub fn register_with_io(
     name: &str,
     io: Arc<dyn PciPmIo>,
-    driver: Arc<dyn RuntimePmOps>,
-    platform: Option<Arc<dyn PciPlatformPm>>,
+    driver: TcbArc<dyn RuntimePmOps>,
+    platform: Option<TcbArc<dyn PciPlatformPm>>,
     parent: Option<TcbArc<RuntimePmDevice>>,
-    env: Arc<dyn RpmEnv>,
+    env: TcbArc<dyn RpmEnv>,
 ) -> Result<PciRuntimeNode, RpmError> {
-    let pci = Arc::new(PciRuntimePm::new(io, Some(driver), platform));
-    let ops: Arc<dyn RuntimePmOps> = pci.clone();
+    narf_memory::debug_assert_shared(&*driver);
+    let pci = TcbArc::new(PciRuntimePm::new(io, Some(driver), platform));
+    let ops: TcbArc<dyn RuntimePmOps> = pci.clone();
     let device = RuntimePmDevice::new(name, Some(ops), parent, env);
     device.set_active()?;
     device.enable();

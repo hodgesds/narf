@@ -258,6 +258,36 @@ which such code deadlocked: waiting for a timer callback inside that callback
 waker with the list locked.
 
 ## No-gaps follow-up (same PR, redispatch)
+## Device classes, block devices and algorithms
+
+A class registry is filled by a driver from its own domain and used by system
+calls, sysfs, workers and other drivers. What it takes in is shared memory, and
+its publish function says so with `narf_memory::debug_assert_shared`: a driver
+that builds the object with a plain `Arc::new` stops there, at its own call, and
+not in some later reader.
+| Registry | What is shared | Publish function |
+|---|---|---|
+| block devices, partitions, SCSI units | device, name, identity, metadata, statistics | `block::registry`, `partition`, `scsi_device::add` |
+| requests of a block device | what the driver allocates in `submit`, in a poll and in the drop, and the future itself | `disk_policy::PolicyGuard`, `dispatch::Entry` |
+| device-mapper tables | table, targets, devices, events | `dm::TableBuilder` |
+| loop, zram, nbd, sg, mtdblock | device, backing file, name | their `add` |
+| NVMe controllers | queues, namespaces and I/O path that a reset or rescan installs | `ControllerGuard` |
+| inline-encryption profiles | profile and driver operations | `CryptoProfile::new` |
+| crypto algorithms, templates, hardware random sources | implementation, description | `crypto::api::register`, `hwrng::register` |
+| virtio-crypto engine | queues, requests, sessions | `register_algs`, `HwQueue::post` |
+| clocks, PWM, regulators, DMA engines, TPMs, accelerators, I3C buses | provider, and the core's handles and names | their `register*` |
+| hwmon, cooling, LEDs and triggers, watchdogs, extcon, Type-C, PTP clocks | device, class object, event queues | their `register*` |
+| MTD devices, partitions, UBI, nvmem | device, operations, names | `MtdInfo::new_master`, `registry::add_device` |
+| firmware blobs | name, version, backing | `firmware::registry::publish` |
+| bound drivers | names, firmware records | `drivers::bound` |
+| devfs, debugfs, procfs, cgroup, RTC nodes | the file or directory | their `register*` |
+Key material is the opposite case. It is never shared, and whatever holds it
+enters its owner's domain to read, use, wipe and free it: `KeyBytes`,
+`CryptEngine` and the `KeyedTfm` of the blk-crypto fallback do that in KEYS.
+`narf_memory::OwnAllocScope` closes the windows that callers have open. The
+session cache of virtio-crypto recognises a key by a salted SHA-256 and keeps
+none.
+## Published attributes
 
 - `TcbArc`/`TcbBox`/`TcbWeak` are `?Sized` with unsize
   coercion, so trait-object registry payloads
@@ -441,3 +471,37 @@ sets the window aside, so the module's allocations there are its own.
 Registries that built-in drivers use as well hold shared memory by type or at
 the constructor: the clock providers and handles, the per-interface sysctl
 values, the ends of an IPC ring, and the default IOMMU domain of a group.
+
+## Display, video, sound, input, USB and power
+
+These drivers run their files, pumps and service tasks in DRIVER_2 or DRIVER_3.
+Three rules decide where an object goes:
+
+- What another domain reads or clones is shared memory, and the function that
+  takes it checks that with `narf_memory::debug_assert_shared`.
+- What only the driver uses stays the driver's. Its tasks are spawned in its
+  domain, and whoever else calls it crosses into that domain first.
+- What the driver keeps in a file is dropped in its domain (`InstanceOwned`).
+
+| Object | Memory | Who enters what |
+|---|---|---|
+| mapping of a DRM, OA, fbdev, V4L2 or PCM file | frame list and owner shared (`shared_mmap_backing`) | the owner's drop enters the file's domain |
+| GPU jobs, fences, commits, presenter queues | the graphics domain's | tasks spawned there; power callbacks and last unmaps enter it |
+| DRM device, connectors, hwmon and debugfs nodes of a GPU | shared | checked by `drm_registry`; callbacks run in the publisher's domain |
+| GPU I2C buses | shared; the controller is the driver's | `GraphicsBus` enters DRIVER_2 for every transfer |
+| audio component of a display driver, pin callback of the codec | shared | each half enters the other's domain (`display_audio`) |
+| V4L2 nodes, their buffers and queued frames | shared | an ioctl's dispatch opens a window |
+| sound card backends and streams | the driver's | `DomainCard` and `DomainStream` enter DRIVER_3 for every call and the drop |
+| ALSA streams, PCM links, control clients, locks and user elements | shared (`SharedRegistryLock`, `SharedMutex`) | none |
+| evdev, joydev, mousedev, hidraw nodes, routes and sinks | shared | none |
+| HID transports; the driver on top | shared | the driver's probe, reports and drop run in DRIVER_3 (`hid_device`) |
+| usbfs file, claims and URBs | the file's (DRIVER_3); pipes shared | the engine task runs in DRIVER_3 |
+| xHCI endpoint tables, class driver bindings | shared | an input pump opens a window for them |
+| input device that an interrupt discovers (ALPS bare PS/2) | shared | registered by the driver's task |
+| power callbacks, subscribers, cooling devices, extensions | shared | the core enters the domain that the callback names |
+| Thunderbolt routers, tunnels, authorizations | shared | the connection manager's polls open a window |
+| backlight, I2C adapters and clients, platform event tables | shared | none |
+
+A driver that spawns a task over memory that its ioctls or its probe filled
+spawns it in that domain. A callback that the kernel makes under other rights
+starts with the domain's `enter()` or `call()`.

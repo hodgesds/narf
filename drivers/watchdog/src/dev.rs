@@ -31,7 +31,8 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_scheduler::{Priority, SchedClass, TaskSpec};
 
 use crate::class::{WatchdogDevice, WatchdogInfo};
@@ -98,7 +99,7 @@ pub(crate) struct Node {
     state: IrqSafeSpinLock<State>,
 }
 
-static NODES: IrqSafeSpinLock<Vec<Arc<Node>>> = IrqSafeSpinLock::new(Vec::new());
+static NODES: SharedRegistryLock<Vec<Arc<Node>>> = SharedRegistryLock::new(Vec::new());
 
 /// Every registered device, by id.
 pub(crate) fn nodes() -> Vec<Arc<Node>> {
@@ -587,6 +588,10 @@ async fn keep_until_opened(n: Arc<Node>) {
 
 /// `watchdog_register_device`.
 pub(crate) fn register(dev: Arc<dyn WatchdogDevice>) {
+    // Opened by any program, pinged by `watchdogd` and halted by the power
+    // code: all of what follows is shared.
+    narf_memory::debug_assert_shared(&*dev);
+    let _shared = SharedAllocScope::enter();
     let n = {
         let mut g = NODES.lock();
         if let Some(i) = g.iter().position(|n| n.dev.name() == dev.name()) {

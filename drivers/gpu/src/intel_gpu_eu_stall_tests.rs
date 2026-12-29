@@ -752,10 +752,10 @@ impl core::fmt::Debug for Backend {
     }
 }
 impl Backend {
-    fn new() -> Arc<Self> {
+    fn new() -> TcbArc<Self> {
         let layout = info(1, 4);
         let (shared, io, collector) = fixture(layout);
-        Arc::new(Self {
+        TcbArc::new(Self {
             layout,
             shared,
             io,

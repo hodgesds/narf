@@ -189,7 +189,7 @@ fn smoke_ccs_real_sysfs_requires_current_admin_and_queues_without_hardware() -> 
     // The already-created callbacks resolve the backend when invoked, rather
     // than capturing its absence before asynchronous GT bring-up.
     let control = Control::new(index).unwrap();
-    card.install_user_backend(Arc::new(Backend(control.clone())))
+    card.install_user_backend(TcbArc::new(Backend(control.clone())))
         .unwrap();
     control.publish(41, (0xf, 1)).unwrap();
     assert_eq!(node.attr_show("num_cslices").as_deref(), Some("4\n"));

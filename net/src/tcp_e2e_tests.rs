@@ -1369,7 +1369,9 @@ kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_fast_retransmit_server_data);
 
 fn tcp_e2e_tail_loss(early_retrans: u32) -> Result<(), &'static str> {
     reset();
-    narf_lib::sysctl::ipv4::TCP_EARLY_RETRANS.store(early_retrans, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL
+        .early_retrans
+        .set(i64::from(early_retrans));
     let c = open()?;
     settle();
     set_fault(Fault::DropNthData {
@@ -1398,7 +1400,7 @@ fn tcp_e2e_tail_loss(early_retrans: u32) -> Result<(), &'static str> {
 
 fn smoke_tcp_e2e_tail_loss_rto() -> TestResult {
     let result = tcp_e2e_tail_loss(0);
-    narf_lib::sysctl::ipv4::TCP_EARLY_RETRANS.store(3, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.early_retrans.set(3);
     finish(result)
 }
 kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_tail_loss_rto);

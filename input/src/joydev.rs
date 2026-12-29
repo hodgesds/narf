@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, with_shared_alloc, SharedRegistryLock};
 
 use crate::abs::{ABS_THROTTLE, ABS_WHEEL, ABS_X, ABS_Y, ABS_Z};
 use crate::btn::{
@@ -303,7 +303,7 @@ impl Inner {
 pub struct Joydev {
     minor: Minor,
     /// Taken with the device's own lock held, if both are.
-    inner: IrqSafeSpinLock<Inner>,
+    inner: SharedRegistryLock<Inner>,
 }
 
 impl core::fmt::Debug for Joydev {
@@ -320,9 +320,9 @@ impl Joydev {
         if !is_match(caps) {
             return None;
         }
-        Some(Arc::new(Self {
+        Some(shared_arc(Self {
             minor: MINORS.take()?,
-            inner: IrqSafeSpinLock::new(Inner::new(caps)),
+            inner: SharedRegistryLock::new(Inner::new(caps)),
         }))
     }
 
@@ -413,11 +413,12 @@ impl JoystickReader {
     pub fn open(node: Arc<DeviceNode>) -> Option<Self> {
         let joydev = Arc::clone(node.joystick()?);
         let id = NEXT_CLIENT.fetch_add(1, Ordering::Relaxed);
-        let readiness = Arc::new(Readiness::new(0));
+        let readiness = shared_arc(Readiness::new(0));
+        // Filled in the protection domain of whoever reports the event.
         let client = Client {
             id,
             readiness: Arc::clone(&readiness),
-            queue: VecDeque::with_capacity(QUEUE_LEN),
+            queue: with_shared_alloc(|| VecDeque::with_capacity(QUEUE_LEN)),
             startup: 0,
         };
         node.with_view(|view| {

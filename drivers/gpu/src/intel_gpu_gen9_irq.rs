@@ -1695,6 +1695,9 @@ const PM_NAME: &str = "intel-gen9-irq";
 struct SystemPm;
 
 impl narf_power::system_pm::AsyncSystemPm for SystemPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     fn prepare_suspend(&self) -> narf_power::system_pm::SystemPmFuture<'_> {
         alloc::boxed::Box::pin(async {
             if let Some(installed) = owner() {

@@ -52,7 +52,7 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::chardev::MTD_CHAR_MAJOR;
 use crate::MtdInfo;
@@ -97,7 +97,7 @@ struct Published {
     glue_base: Option<TcbArc<Kobject>>,
 }
 
-static PUBLISHED: IrqSafeSpinLock<Vec<Published>> = IrqSafeSpinLock::new(Vec::new());
+static PUBLISHED: SharedRegistryLock<Vec<Published>> = SharedRegistryLock::new(Vec::new());
 
 pub(crate) fn sys_child(path: &[&str]) -> TcbArc<Kobject> {
     let mut k = get_root();

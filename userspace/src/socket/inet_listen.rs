@@ -8,11 +8,12 @@
 //! them may share it is for `tcp_port` to say.
 
 use super::{SockError, SockOptions, SocketFile, INET6_LISTENERS, INET_LISTENERS};
+use narf_lib::tcb_arena::TcbArc;
 use alloc::collections::{BTreeMap, VecDeque};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbArc;
 
 /// The listening sockets by (network namespace, address, port): several with
 /// SO_REUSEPORT, or bound to different devices.
@@ -76,9 +77,13 @@ pub(super) fn listener6(ip: [u8; 16], to: Arriving) -> Option<TcbArc<SocketFile>
 }
 
 /// `sk_acceptq_is_full`: a listener holds one connection more than its backlog,
-/// which `listen` limits to `net.core.somaxconn`.
-pub(super) fn accept_queue_is_full(pending: &VecDeque<TcbArc<SocketFile>>, backlog: u32) -> bool {
-    pending.len() > narf_lib::sysctl::ipv4::clamp_backlog(backlog as usize)
+/// which `listen` limits to `net.core.somaxconn` of the listener's namespace.
+pub(super) fn accept_queue_is_full(
+    pending: &VecDeque<TcbArc<SocketFile>>,
+    backlog: u32,
+    net_ns_id: u64,
+) -> bool {
+    pending.len() > narf_lib::sysctl::tcp::of(net_ns_id).clamp_backlog(backlog as usize)
 }
 
 impl SocketFile {

@@ -29,6 +29,7 @@ use narf_interrupts::dispatch::IrqStatus;
 use narf_interrupts::shared_intx::{SharedLine, Trigger};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbArc;
+use narf_lib::sync::SharedRegistryLock;
 use narf_memory::ioremap::{ioremap, MmioAttrs};
 use narf_scheduler::workqueue::{schedule_work, WorkFn, WorkRef, WorkStruct};
 
@@ -47,7 +48,7 @@ struct Generation {
     node: Option<TcbArc<Kobject>>,
 }
 
-static GENERATIONS: IrqSafeSpinLock<Vec<Generation>> = IrqSafeSpinLock::new(Vec::new());
+static GENERATIONS: SharedRegistryLock<Vec<Generation>> = SharedRegistryLock::new(Vec::new());
 
 impl Generation {
     /// # Safety
@@ -103,7 +104,7 @@ fn notify(path: &str, _value: u64) {
 const COMPATIBLE: &str = "microsoft,vmgenid";
 
 /// The interrupts of the device tree's nodes, held for good.
-static LINES: IrqSafeSpinLock<Vec<SharedLine>> = IrqSafeSpinLock::new(Vec::new());
+static LINES: SharedRegistryLock<Vec<SharedLine>> = SharedRegistryLock::new(Vec::new());
 
 /// Looks at every ID. A new one makes it allocate, so not in the interrupt.
 // Built-in domain scoping (#4011 S4): the changed-ID work declares

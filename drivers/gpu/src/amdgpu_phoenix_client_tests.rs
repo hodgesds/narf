@@ -1,4 +1,5 @@
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use narf_driver_runtime::DmaBuffer;
 use narf_driver_runtime::{alloc_coherent, DomainId};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -87,7 +88,7 @@ kernel_test_in!(
     "drivers/gpu/phoenix-client",
     phoenix_client_layout_uses_nbio77_and_no_hdp52_read_cache
 );
-fn fixture() -> (Arc<Backend>, DmaBuffer) {
+fn fixture() -> (TcbArc<Backend>, DmaBuffer) {
     let bar = alloc_coherent(4096, DomainId::DRIVER_2).unwrap();
     let wb = alloc_coherent(4096, DomainId::DRIVER_2).unwrap();
     for i in (0..4096).step_by(8) {

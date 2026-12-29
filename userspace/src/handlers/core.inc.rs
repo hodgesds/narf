@@ -1754,6 +1754,7 @@ pub fn init_per_task_state() {
     crate::ping_group::install();
     // `net.netfilter.nf_conntrack_*`, which each network namespace has its own of.
     crate::conntrack_sysctl::install();
+    crate::tcp_sysctl::install();
     // `/proc/narf/tasks`: scheduler tasks `/proc` does not list, and what
     // they still hold (see `narf_tasks_report`).
     narf_filesystem::procfs::register_proc("narf/tasks", Arc::new(NarfTasksFile));
@@ -3207,7 +3208,7 @@ fn open_impl_reserved(
     // still -EBADF, as `fdget` masks FMODE_PATH — see sys_getdents_common).
     if flags & O_PATH != 0 {
         let ops = if let Some(dirops) = ops.as_dir() {
-            narf_lib::tcb_arena::TcbArc::new(DirFdFile { dir: dirops }) as TcbArc<dyn narf_filesystem::FileOps>
+            TcbArc::new(DirFdFile { dir: dirops }) as TcbArc<dyn narf_filesystem::FileOps>
         } else {
             ops
         };
@@ -3559,7 +3560,7 @@ fn open_impl_reserved(
                 return;
             }
         };
-        narf_lib::tcb_arena::TcbArc::new(DirFdFile { dir: dirops }) as TcbArc<dyn narf_filesystem::FileOps>
+        TcbArc::new(DirFdFile { dir: dirops }) as TcbArc<dyn narf_filesystem::FileOps>
     } else {
         ops
     };
@@ -4136,7 +4137,7 @@ fn open_fifo(
 
     // Build + install the per-open handle. This registers the direction's
     // open count, which is exactly what the peer rendezvous observes.
-    let handle = narf_lib::tcb_arena::TcbArc::new(narf_filesystem::fifo::FifoHandle::open_owned(
+    let handle = TcbArc::new(narf_filesystem::fifo::FifoHandle::open_owned(
         shared.clone(),
         inode_owner,
         node_ino,
@@ -5715,7 +5716,7 @@ pub(crate) fn memfd_arc_from_fd(
     fd: u32,
 ) -> Option<narf_lib::tcb_arena::TcbArc<crate::linux_compat::MemFdFile>> {
     let arc_ops = fd::with_table(task, |t| t.get(fd).map(|e| e.ops.clone())).flatten()?;
-    let raw = narf_lib::tcb_arena::TcbArc::as_ptr(&arc_ops) as *const () as usize;
+    let raw = TcbArc::as_ptr(&arc_ops) as *const () as usize;
     arc_shard_get(&MEMFD_ARCS, raw)
 }
 
@@ -6096,7 +6097,7 @@ fn filename_create_check(path: &str, last: LastComponent) -> Result<(), i64> {
 pub(crate) fn resolve_parent_dir_async(
     abs: &str,
 ) -> Option<(
-    TcbArc<dyn narf_filesystem::DirOps>,
+    narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DirOps>,
     alloc::string::String,
 )> {
     let (dir, leaf, ()) = resolve_parent_dir_and(abs, |_| ())?;
@@ -6109,7 +6110,7 @@ fn resolve_parent_dir_and<R>(
     abs: &str,
     about: impl FnOnce(&dyn narf_filesystem::FsInstance) -> R,
 ) -> Option<(
-    TcbArc<dyn narf_filesystem::DirOps>,
+    narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DirOps>,
     alloc::string::String,
     R,
 )> {
@@ -6260,7 +6261,7 @@ fn unix_inode_key(
     inode: narf_filesystem::InodeKey,
 ) -> UnixNodeKey {
     (
-        narf_lib::tcb_arena::TcbArc::as_ptr(superblock) as usize,
+        TcbArc::as_ptr(superblock) as usize,
         inode,
         None,
         alloc::string::String::new(),
@@ -6335,7 +6336,7 @@ pub(crate) fn unix_find_path(path: &str) -> Result<(Option<UnixNodeKey>, Option<
 
 /// The inode of a socket that [`unix_find_path`] found, on its mount.
 pub(crate) struct UnixInode {
-    node: TcbArc<dyn narf_filesystem::FileOps>,
+    node: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>,
     mnt_flags: u64,
     active: Option<narf_lib::tcb_arena::TcbArc<narf_filesystem::SuperActive>>,
 }
@@ -6356,7 +6357,7 @@ impl UnixInode {
 fn unix_node_at(
     path_ref: &str,
 ) -> Option<(
-    TcbArc<dyn narf_filesystem::FileOps>,
+    narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>,
     Option<UnixNodeKey>,
 )> {
     // Linux pathname AF_UNIX sockets are named by their dentry/inode.  This
@@ -6421,7 +6422,7 @@ pub(crate) fn unix_socket_node(
     path: &str,
 ) -> Option<(
     alloc::string::String,
-    TcbArc<dyn narf_filesystem::FileOps>,
+    narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>,
     Option<UnixNodeKey>,
 )> {
     let abs = resolve_from_pin(current_task_id(), path);
@@ -7136,7 +7137,7 @@ fn readlink_impl(
 /// symlink, then the target copied out (EFAULT only at the copy).
 fn readlink_node(
     ctx: &mut dyn TrapContext,
-    file: &TcbArc<dyn narf_filesystem::FileOps>,
+    file: &narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>,
     buf_ptr: *mut u8,
     buf_len: usize,
 ) {
@@ -10991,7 +10992,7 @@ const XATTR_REPLACE: u64 = 2;
 /// other files may have too: it is reached as an object ([`xattr_at_path`]).
 fn xattr_fd_key(
     fd: u32,
-    ops: Option<&TcbArc<dyn narf_filesystem::FileOps>>,
+    ops: Option<&narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>>,
 ) -> Option<alloc::string::String> {
     let task = current_task_id();
     crate::mqueue::fd_name(task, fd)
@@ -11003,7 +11004,7 @@ fn xattr_fd_key(
 /// once that name is gone.
 fn xattr_name_key(
     name: &crate::fd::names::FileName,
-    ops: Option<&TcbArc<dyn narf_filesystem::FileOps>>,
+    ops: Option<&narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>>,
 ) -> Option<alloc::string::String> {
     if ops.is_some_and(|ops| leads_to(name, ops, false)) {
         Some(alloc::string::String::from(&*name.path))
@@ -11529,8 +11530,8 @@ fn chown_setattr_check(
 /// attributes, but path resolution hands back `DirOps` for one, so the
 /// `FileOps` form alone can never see it.
 pub(crate) enum XattrTarget {
-    File(TcbArc<dyn narf_filesystem::FileOps>),
-    Dir(TcbArc<dyn narf_filesystem::DirOps>),
+    File(narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>),
+    Dir(narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::DirOps>),
 }
 
 /// The inode of a descriptor that an xattr call is about, and the open file.
@@ -11556,7 +11557,7 @@ fn xattr_want_write(path: &str, held: Option<&HeldXattr>) -> Result<(), i64> {
 }
 
 impl XattrTarget {
-    fn of(file: TcbArc<dyn narf_filesystem::FileOps>) -> Self {
+    fn of(file: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>) -> Self {
         match file.as_dir() {
             Some(dir) => Self::Dir(dir),
             None => Self::File(file),
@@ -11968,7 +11969,7 @@ fn xattr_caps_remove_check(name: &str, target: Option<&XattrTarget>, task: u64) 
 /// filesystem the link lives on, because only it holds the mount table. The
 /// in-filesystem resolver restarts an absolute target at its own mount root,
 /// which is correct for what it can see and wrong for anything else.
-fn xattr_file(path: &str) -> Option<TcbArc<dyn narf_filesystem::FileOps>> {
+fn xattr_file(path: &str) -> Option<narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>> {
     // Resolve in the CALLER's mount namespace, not the global registry: a
     // sandboxed service (e.g. the udev worker) names a node through its private
     // namespace (`/run/systemd/mount-rootfs/dev/dri/card0`), which the global
@@ -12773,7 +12774,7 @@ fn utimes_fd(
     ctx: &mut dyn TrapContext,
     task: u64,
     (ops, description): (
-        TcbArc<dyn narf_filesystem::FileOps>,
+        narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps>,
         alloc::sync::Arc<fd::OpenFileDescription>,
     ),
     times: UtimesSpec,
@@ -16982,7 +16983,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // through `pid_owner` below; UTS/IPC/net read the child's installed
     // credential, which is this namespace too.
     #[cfg(feature = "container")]
-    let child_ns_owner: Option<alloc::sync::Arc<dyn narf_filesystem::NsOwner>> =
+    let child_ns_owner: Option<Arc<dyn narf_filesystem::NsOwner>> =
         match prepared_user_ns.as_ref() {
             Some(user_ns) => Some(user_ns.clone()),
             None => ns_owner_for(parent_pid),
@@ -17449,8 +17450,8 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
     // it; a CLONE_FILES child sees it through the intentionally shared table,
     // matching Linux copy_files followed by pidfd_prepare.
     if let (Some(st), Some(reserved_fd)) = (pidfd_state, reserved_pidfd) {
-        let file: TcbArc<dyn narf_filesystem::FileOps> =
-            narf_lib::tcb_arena::TcbArc::new(crate::pidfd::PidFdFile::new(st));
+        let file: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FileOps> =
+            TcbArc::new(crate::pidfd::PidFdFile::new(st));
         let installed = crate::fd::with_table(parent_pid, |table| {
             table.install_reserved_batch(alloc::vec![(
                 reserved_fd,
@@ -19594,7 +19595,7 @@ fn park_reexecute_on_io_until(
 /// keyed registration.
 pub(crate) fn park_on_wait_entry(
     ctx: &mut dyn TrapContext,
-    owner: impl FnOnce() -> Option<alloc::sync::Arc<dyn narf_lib::readiness::ReadinessOwner>>,
+    owner: impl FnOnce() -> Option<Arc<dyn narf_lib::readiness::ReadinessOwner>>,
     interest: u32,
     deadline: u64,
 ) -> Option<bool> {
@@ -23421,7 +23422,7 @@ impl narf_filesystem::cgroupfs::Credential for CgroupCred {
 
 /// `current_cred()` for a cgroup file that is opened or a clone into a cgroup.
 #[cfg(feature = "cgroup")]
-fn cgroup_current_cred() -> Arc<dyn narf_filesystem::cgroupfs::Credential> {
+fn cgroup_current_cred() -> TcbArc<dyn narf_filesystem::cgroupfs::Credential> {
     Arc::new(CgroupCred(crate::cred::snapshot(current_task_id())))
 }
 

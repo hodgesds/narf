@@ -19,12 +19,13 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
-use narf_lib::tcb_arena::TcbArc;
 
+use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{TcbString, TcbVec};
 
 use crate::device_pm::DevicePmError;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Object-safe future returned by an asynchronous system-PM driver hook.
 pub type SystemPmFuture<'a> = Pin<Box<dyn Future<Output = Result<(), DevicePmError>> + Send + 'a>>;
@@ -75,6 +76,12 @@ impl SystemSleepState {
 /// A failing `prepare` must leave its own device usable; the coordinator
 /// resumes every earlier successful hook before returning to the caller.
 pub trait AsyncSystemPm: Send + Sync {
+    /// The protection domain of the driver's state, which the core enters
+    /// around every callback ([`DomainId::FRAME`]: none). Asked once, when
+    /// the callbacks are registered.
+    fn domain(&self) -> DomainId {
+        DomainId::FRAME
+    }
     /// Complete asynchronous protocol/firmware work before synchronous
     /// device quiesce gates the corresponding interrupt sources.
     fn prepare_suspend<'a>(&'a self) -> SystemPmFuture<'a>;
@@ -93,6 +100,7 @@ pub trait AsyncSystemPm: Send + Sync {
 struct Entry {
     name: TcbString,
     ops: TcbArc<dyn AsyncSystemPm>,
+    domain: DomainId,
 }
 
 impl fmt::Debug for Entry {
@@ -107,18 +115,26 @@ static REGISTRY: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::n
 
 /// Register or replace a named asynchronous system-PM hook.  Replacing by
 /// name makes driver re-probe idempotent without perturbing parent/child
-/// ordering.
+/// ordering. The coordinator clones and drops `ops` under its own rights, so
+/// a driver that registers from its own domain builds it with
+/// `narf_lib::sync::shared_arc`.
 pub fn register_async_system_pm(name: &str, ops: TcbArc<dyn AsyncSystemPm>) {
-    let mut registry = REGISTRY.lock();
+    narf_memory::debug_assert_shared(&*ops);
     let entry = Entry {
         name: TcbString::copy_from_str(name),
+        domain: ops.domain(),
         ops,
     };
-    if let Some(slot) = registry.iter_mut().find(|slot| slot.name.as_str() == name) {
-        *slot = entry;
-    } else {
-        registry.push(entry);
-    }
+    let _replaced = {
+        let mut registry = REGISTRY.lock();
+        match registry.iter_mut().find(|slot| slot.name.as_str() == name) {
+            Some(slot) => Some(core::mem::replace(slot, entry)),
+            None => {
+                registry.push(entry);
+                None
+            }
+        }
+    };
 }
 
 /// Withdraw a device before its owner/module context is retired.
@@ -166,7 +182,9 @@ impl AsyncSystemPmTransition {
     pub async fn resume(&self) -> Vec<AsyncPrepareFailure> {
         let mut failures = Vec::new();
         for entry in self.prepared.iter().rev() {
-            if let Err(error) = entry.ops.resume_from_suspend().await {
+            let resumed =
+                crate::callback::future(entry.domain, || entry.ops.resume_from_suspend()).await;
+            if let Err(error) = resumed {
                 crate::device_pm::pm_dev_err(entry.name.as_str(), "resume", "", error);
                 failures.push(AsyncPrepareFailure {
                     name: String::from(entry.name.as_str()),
@@ -200,7 +218,9 @@ async fn prepare_entries(
     let mut prepared = TcbVec::new();
     prepared.reserve(snapshot.len());
     for entry in snapshot.iter().rev() {
-        match entry.ops.prepare_suspend_target(target).await {
+        let prepare =
+            crate::callback::future(entry.domain, || entry.ops.prepare_suspend_target(target));
+        match prepare.await {
             Ok(()) => prepared.push(entry.clone()),
             Err(error) => {
                 return AsyncSystemPmTransition {

@@ -1146,7 +1146,7 @@ impl Owner {
                 continue;
             }
             if !published {
-                let backend = Arc::new(Backend(this.clone()));
+                let backend = TcbArc::new(Backend(this.clone()));
                 if this.card.install_user_backend(backend).is_err() {
                     log(this.index, "render backend already installed");
                     return;
@@ -1435,7 +1435,7 @@ pub(crate) fn start_pending() {
             narf_power::system_pm::register_async_system_pm(&name, pm.clone());
             narf_power::device_pm::register_device_pm_ops(&name, pm);
         }
-        narf_scheduler::spawn(async move { Owner::run(owner).await });
+        crate::domain::spawn(async move { Owner::run(owner).await });
     }
 }
 
@@ -1610,6 +1610,9 @@ impl core::fmt::Debug for SleepPm {
 }
 
 impl narf_power::system_pm::AsyncSystemPm for SleepPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     fn prepare_suspend(&self) -> narf_power::system_pm::SystemPmFuture<'_> {
         alloc::boxed::Box::pin(async move {
             self.0.prepare_sleep().await;
@@ -1629,6 +1632,9 @@ impl narf_power::system_pm::AsyncSystemPm for SleepPm {
 }
 
 impl narf_power::device_pm::DevicePmOps for SleepPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     /// The late step, interrupts gated: refuses a GT the asynchronous
     /// preparation did not stop.
     fn suspend(&self) -> Result<(), narf_power::device_pm::DeviceSuspendError> {

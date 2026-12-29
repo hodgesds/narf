@@ -133,6 +133,7 @@ pub fn register() {
         "ath10k",
         narf_lib::tcb_arena::TcbArc::new(SystemPm),
     );
+    narf_power::system_pm::register_async_system_pm("ath10k", narf_lib::sync::shared_arc(SystemPm));
 }
 
 #[cfg(feature = "builtin")]

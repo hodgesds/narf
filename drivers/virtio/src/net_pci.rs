@@ -151,7 +151,7 @@ use narf_io::pool::DmaPool;
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::cpumask::CpuMask;
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::tcb_arena::TcbArc;
 use narf_scheduler::device_lock::DeviceGate;
 
@@ -3812,8 +3812,8 @@ pub(crate) fn virtnet_affinity_masks(online: &CpuMask, curr_queue_pairs: usize) 
 //
 // `pub(crate)` so the e2e re-entrancy regression test can assert the lock
 // is released while a `with_*` closure runs (`smoke_e2e_net_with_at_*`).
-pub(crate) static CONTROLLERS: IrqSafeSpinLock<alloc::vec::Vec<Option<TcbArc<VirtioNetPci>>>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+pub(crate) static CONTROLLERS: SharedRegistryLock<alloc::vec::Vec<Option<TcbArc<VirtioNetPci>>>> =
+    SharedRegistryLock::new(alloc::vec::Vec::new());
 
 /// Symmetric per-flow hash of an Ethernet frame → TX pair index in
 /// `0..npairs`. Returns `None` for frames that aren't IPv4/TCP-UDP (ARP,

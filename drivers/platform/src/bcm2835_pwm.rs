@@ -497,7 +497,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             None => String::from("unknown (set_config refuses)"),
         },
     );
-    let dev = Arc::new(Pwm::new(
+    let dev = narf_lib::sync::shared_arc(Pwm::new(
         Mmio {
             va: region.virt as usize,
         },

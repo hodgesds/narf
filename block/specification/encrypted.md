@@ -209,12 +209,13 @@ proof required by root designation or `register_encrypted_root`.
 
 The hex constructor accepts a fault-contained kernel copy of Linux's table
 key and rejects invalid encoding. Both constructors query backing geometry in
-the caller's domain, then enter KEYS for key decoding/copying. Crypto access
-and key destruction also enter KEYS. These synchronous, preemption-pinned
+the caller's domain. KEYS does not reach the memory of that domain, so the key
+is read there, 128 bytes at a time into a zeroizing buffer on the stack, and
+stored in KEYS. Crypto access and key destruction also enter KEYS. These
+synchronous, preemption-pinned
 scopes pair the scheduler's logical scope with the active hardware domain
 backend and restore the caller's state on every return; they never span an
-await or backing-device operation. The hex temporary is zeroized before the
-scope exits. Existing key-construction domain assertions remain enforced.
+await or backing-device operation. The decoded temporary is zeroized in KEYS. Existing key-construction domain assertions remain enforced.
 
 All offsets and the fixed mapping length use Linux's 512-byte sector units.
 The payload offset must align to the backing LBA; the nonempty length must
@@ -297,8 +298,16 @@ share a key: it generates each run's IVs (at most 512 bytes) into a
 zeroizing stack buffer and hands the run to the driver as one request
 (`SkcipherTfm::crypt_units_sync`), so no sector allocates and CPU drivers
 enter their SIMD section once per run. No lock is held across a request.
-Keys live only in the transforms' and IV generators' zeroizing storage,
-set inside a KEYS scope.
+
+A table is loaded in the domain of the control device, used in that of every
+reader and writer of the mapped one, and dropped by whoever is last. So the
+engine itself is shared memory, and the key is not: it lives only in the
+transforms' and IV generators' zeroizing storage, which is KEYS memory.
+`CryptEngine::set_key`, `crypt` and the engine's drop enter KEYS themselves
+(`KeysScope`, which also closes a shared-allocation window that the block layer
+has open around the call), and no accessor hands the key out. `crypt` works in
+place on shared memory; a buffer of the caller's own domain goes through a
+zeroizing shared one, since KEYS cannot reach it.
 
 ## 4. Operation: Read/Write Flow
 

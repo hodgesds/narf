@@ -6,6 +6,7 @@
 //! IntelAux transport, arbitration and worker. No protocol callbacks replace
 //! probe, readback, mode/enable programming or PPS/T8 completion.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use crate::intel_gpu_aux::{AUX_CTL_DONE, AUX_CTL_MSGSIZE_SHIFT, AUX_CTL_SEND_BUSY};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use core::task::{Context, Poll, Waker};

@@ -121,7 +121,7 @@ use narf_filesystem::sysfs::{
     class_device_register, class_register, get_or_create_child, get_root, kobject_add_attr,
     kobject_add_writable_attr,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::hid_sensor::{self, HidSensorKind, SensorEvent};
 use narf_lib::tcb_arena::TcbArc;
@@ -300,7 +300,8 @@ pub fn format_sampling_frequency_hz(interval_ms: u32) -> String {
 }
 
 /// All published sensors, in registration order.
-static REGISTRY: IrqSafeSpinLock<Vec<Arc<PublishedSensor>>> = IrqSafeSpinLock::new(Vec::new());
+static REGISTRY: SharedRegistryLock<Vec<Arc<PublishedSensor>>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// The IIO `name` for a sensor kind (Linux `hid-sensor-*` `indio_dev->name`).
 fn iio_name(kind: HidSensorKind) -> &'static str {

@@ -11,6 +11,7 @@
 //! independently of the production constants. The models supply only
 //! hardware acknowledgements.
 use super::*;
+use narf_lib::tcb_arena::TcbArc;
 use crate::intel_gpu::Generation;
 use crate::intel_gpu_gt::GtPlatform;
 use crate::intel_gpu_modeset::{Framebuffer, Mode, ModesetError, PixelFormat};
@@ -1842,10 +1843,10 @@ fn smoke_xe3lpd_gt_scanout_create_flag_follows_display_profile() -> TestResult {
             hwconfig: None,
             topology: None,
             vram: None,
-            backend: Some(Arc::new(ProfileBackend(false))),
+            backend: Some(TcbArc::new(ProfileBackend(false))),
         };
         assert_eq!(xe_gem_create(&info, &gem, 2, 2), Err(FsError::InvalidData));
-        info.backend = Some(Arc::new(ProfileBackend(true)));
+        info.backend = Some(TcbArc::new(ProfileBackend(true)));
         assert_eq!(xe_gem_create(&info, &gem, 2, 1), Err(FsError::InvalidData));
         let handle = xe_gem_create(&info, &gem, 2, 2).unwrap();
         let object = gem.object(handle).unwrap();

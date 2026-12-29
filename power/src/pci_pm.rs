@@ -62,17 +62,18 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
-use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_bus::msi::SavedMsi;
 use narf_bus::msix::SavedMsix;
 use narf_bus::pci::{PciError, SavedPciConfig};
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
+use narf_lib::shared_alloc::SharedAllocScope;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 
 use crate::device_pm::{DevicePmError, DevicePmOps, HibernationFns, PmFn};
+use narf_lib::tcb_arena::TcbWeak;
 
 /// `-EIO`, `-ENODEV`, `-EINVAL`.
 const EIO: i32 = 5;
@@ -392,8 +393,8 @@ pub struct PciDevPm {
     me: Weak<PciDevPm>,
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
-    io: Arc<dyn PciSleepIo>,
-    platform: Option<Arc<dyn PciPlatformWake>>,
+    io: TcbArc<dyn PciSleepIo>,
+    platform: Option<TcbArc<dyn PciPlatformWake>>,
     /// `pm_cap` / `pme_support` / `d1_support` / `d2_support`.
     caps: Option<Caps>,
     /// `pci_power_manageable`: a function without a subordinate bus (a
@@ -417,7 +418,7 @@ pub struct PciDevPm {
     /// PM layer is linked, [`crate::runtime_pm_pci::link_pci_dev_pm`]).
     runtime: IrqSafeSpinLock<Option<TcbWeak<crate::runtime_pm::RuntimePmDevice>>>,
     /// `pm_request_resume(&dev->dev)` for a PME the poll list found.
-    resume_request: IrqSafeSpinLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    resume_request: IrqSafeSpinLock<Option<TcbArc<dyn Fn() + Send + Sync>>>,
 }
 
 impl fmt::Debug for PciDevPm {
@@ -437,9 +438,10 @@ impl PciDevPm {
     /// one for it ([`crate::pci_acpi::DeferredAcpiPciPlatform`]: resolved
     /// now, or once the platform's Power grant is installed).
     pub fn new(cap: Cap<BusDeviceCap, Write>, device: BusDevice) -> Arc<Self> {
-        let io: Arc<dyn PciSleepIo> = Arc::new(EcamSleepIo::new(cap, device));
+        let _shared = SharedAllocScope::enter();
+        let io: TcbArc<dyn PciSleepIo> = TcbArc::new(EcamSleepIo::new(cap, device));
         let bridge = narf_bus::pci::bridge_bus_range(&device).is_some();
-        let platform: Arc<dyn PciPlatformWake> =
+        let platform: TcbArc<dyn PciPlatformWake> =
             crate::pci_acpi::DeferredAcpiPciPlatform::new(cap, device);
         Self::with_io(cap, device, io, Some(platform), !bridge)
     }
@@ -449,10 +451,13 @@ impl PciDevPm {
     pub fn with_io(
         cap: Cap<BusDeviceCap, Write>,
         device: BusDevice,
-        io: Arc<dyn PciSleepIo>,
-        platform: Option<Arc<dyn PciPlatformWake>>,
+        io: TcbArc<dyn PciSleepIo>,
+        platform: Option<TcbArc<dyn PciPlatformWake>>,
         power_manageable: bool,
     ) -> Arc<Self> {
+        // The transitions, the PME poll, the ACPI notifiers and sysfs use the
+        // function, each in its own protection domain.
+        let _shared = SharedAllocScope::enter();
         // pci_pm_init: D1 / D2 support only without pci_no_d1d2 (here the
         // parent bridge's; the function's own quirk is set afterwards and
         // then gates the transitions).
@@ -748,7 +753,10 @@ impl PciDevPm {
     }
 
     /// The function's `pm_request_resume` for a PME found by polling.
-    pub fn set_resume_request(&self, request: Option<Arc<dyn Fn() + Send + Sync>>) {
+    pub fn set_resume_request(&self, request: Option<TcbArc<dyn Fn() + Send + Sync>>) {
+        if let Some(request) = &request {
+            narf_memory::debug_assert_shared(&**request);
+        }
         *self.resume_request.lock() = request;
     }
 
@@ -757,13 +765,13 @@ impl PciDevPm {
     /// its resume (`RuntimePmDevice::request_resume`).
     pub fn set_runtime_pm(&self, rpm: Option<&TcbArc<crate::runtime_pm::RuntimePmDevice>>) {
         *self.runtime.lock() = rpm.map(TcbArc::downgrade);
-        let request: Option<Arc<dyn Fn() + Send + Sync>> = rpm.map(|rpm| {
+        let request: Option<TcbArc<dyn Fn() + Send + Sync>> = rpm.map(|rpm| {
             let rpm = TcbArc::downgrade(rpm);
-            Arc::new(move || {
+            TcbArc::new(move || {
                 if let Some(rpm) = rpm.upgrade() {
                     let _ = rpm.request_resume();
                 }
-            }) as Arc<dyn Fn() + Send + Sync>
+            }) as TcbArc<dyn Fn() + Send + Sync>
         });
         *self.resume_request.lock() = request;
     }
@@ -1298,6 +1306,13 @@ impl PciSystemPm {
         &self.pci
     }
 
+    /// One callback of the driver, in the driver's domain; the bus layer's
+    /// own work keeps the caller's rights.
+    fn with_driver<R>(&self, call: impl FnOnce(&dyn DevicePmOps) -> R) -> R {
+        let _scope = crate::callback::scope(self.driver.domain());
+        call(&*self.driver)
+    }
+
     /// The driver's noirq callback returned with the state unsaved and the
     /// function in a low-power state of its own choosing: Linux warns ("State
     /// of device not saved") and skips the bus layer (`goto Fixup`).
@@ -1320,7 +1335,7 @@ impl DevicePmOps for PciSystemPm {
     /// driver's `.prepare` decides direct-complete; the core then
     /// applies its runtime-suspended and may-wakeup gates below.
     fn prepare(&self) -> Result<bool, DevicePmError> {
-        self.driver.prepare()
+        self.with_driver(|driver| driver.prepare())
     }
     /// `pm_runtime_suspended(&dev->dev)`, as the runtime-PM owner
     /// linked by `runtime_pm_pci::link_pci_dev_pm` reports it.
@@ -1329,7 +1344,7 @@ impl DevicePmOps for PciSystemPm {
     }
     /// `device_may_wakeup(&dev->dev)`.
     fn may_wakeup(&self) -> bool {
-        self.pci.device_may_wakeup() || self.driver.may_wakeup()
+        self.pci.device_may_wakeup() || self.with_driver(|driver| driver.may_wakeup())
     }
     /// `pci_pm_suspend`: `skip_bus_pm` cleared, `state_saved` cleared (the
     /// device is runtime-resumed first in Linux), then the driver's
@@ -1337,17 +1352,17 @@ impl DevicePmOps for PciSystemPm {
     fn suspend(&self) -> PmResult {
         self.pci.skip_bus_pm.store(false, Ordering::Release);
         self.pci.state_saved.store(false, Ordering::Release);
-        self.driver.suspend()
+        self.with_driver(|driver| driver.suspend())
     }
     /// `pci_pm_suspend_late` (`pm_generic_suspend_late`).
     fn suspend_late(&self) -> PmResult {
-        self.driver.suspend_late()
+        self.with_driver(|driver| driver.suspend_late())
     }
     /// `pci_pm_suspend_noirq`: the driver's `.suspend_noirq`, then
     /// `pci_pm_suspend_noirq_common` (`pci_save_state` unless the driver
     /// saved, `pci_prepare_to_sleep`) and the state marked unknown.
     fn suspend_noirq(&self) -> PmResult {
-        self.driver.suspend_noirq()?;
+        self.with_driver(|driver| driver.suspend_noirq())?;
         if self.driver_left_low_power() || self.pci.pci_pm_suspend_noirq_common() {
             return Ok(());
         }
@@ -1358,11 +1373,11 @@ impl DevicePmOps for PciSystemPm {
     /// `pci_pme_restore`), then the driver's `.resume_noirq`.
     fn resume_noirq(&self) -> PmResult {
         self.pci.pci_pm_default_resume_early();
-        self.driver.resume_noirq()
+        self.with_driver(|driver| driver.resume_noirq())
     }
     /// `pci_pm_resume_early` (`pm_generic_resume_early`).
     fn resume_early(&self) -> PmResult {
-        self.driver.resume_early()
+        self.with_driver(|driver| driver.resume_early())
     }
     /// `pci_pm_resume`: the standard config again if it is still saved (the
     /// suspend error path), `pci_pm_default_resume` (wake off), then the
@@ -1373,18 +1388,18 @@ impl DevicePmOps for PciSystemPm {
             pci.pci_restore_standard_config();
         }
         pci.pci_pm_default_resume();
-        self.driver.resume()
+        self.with_driver(|driver| driver.resume())
     }
     /// `pci_pm_complete`'s `pm_generic_complete`: the driver's
     /// `.complete`. Its `pci_dev_complete_resume` and the runtime-resume
     /// of a function firmware left in reset-power-on are not modelled.
     fn complete(&self) {
-        self.driver.complete();
+        self.with_driver(|driver| driver.complete());
     }
     /// `pci_pm_freeze`: `state_saved` cleared, the driver's `.freeze`.
     fn freeze(&self) -> PmResult {
         self.pci.state_saved.store(false, Ordering::Release);
-        self.driver.freeze()
+        self.with_driver(|driver| driver.freeze())
     }
     /// No `pci_pm_freeze_late`.
     fn freeze_late(&self) -> PmResult {
@@ -1393,7 +1408,7 @@ impl DevicePmOps for PciSystemPm {
     /// `pci_pm_freeze_noirq`: the driver's `.freeze_noirq`, save unless the
     /// driver did, state unknown; no D-state change.
     fn freeze_noirq(&self) -> PmResult {
-        self.driver.freeze_noirq()?;
+        self.with_driver(|driver| driver.freeze_noirq())?;
         if !self.pci.state_saved() {
             self.pci.pci_save_state();
         }
@@ -1404,7 +1419,7 @@ impl DevicePmOps for PciSystemPm {
     fn thaw_noirq(&self) -> PmResult {
         self.pci.pci_pm_power_up_and_verify_state();
         self.pci.pci_restore_state();
-        self.driver.thaw_noirq()
+        self.with_driver(|driver| driver.thaw_noirq())
     }
     /// No `pci_pm_thaw_early`.
     fn thaw_early(&self) -> PmResult {
@@ -1412,23 +1427,23 @@ impl DevicePmOps for PciSystemPm {
     }
     /// `pci_pm_thaw`: the driver's `.thaw`.
     fn thaw(&self) -> PmResult {
-        self.driver.thaw()
+        self.with_driver(|driver| driver.thaw())
     }
     /// `pci_pm_poweroff`: as `pci_pm_suspend`, with the driver's
     /// `.poweroff`.
     fn poweroff(&self) -> PmResult {
         self.pci.skip_bus_pm.store(false, Ordering::Release);
         self.pci.state_saved.store(false, Ordering::Release);
-        self.driver.poweroff()
+        self.with_driver(|driver| driver.poweroff())
     }
     /// `pci_pm_poweroff_late` (`pm_generic_poweroff_late`).
     fn poweroff_late(&self) -> PmResult {
-        self.driver.poweroff_late()
+        self.with_driver(|driver| driver.poweroff_late())
     }
     /// `pci_pm_poweroff_noirq`: as `pci_pm_suspend_noirq`, without marking
     /// the state unknown.
     fn poweroff_noirq(&self) -> PmResult {
-        self.driver.poweroff_noirq()?;
+        self.with_driver(|driver| driver.poweroff_noirq())?;
         if !self.driver_left_low_power() {
             let _ = self.pci.pci_pm_suspend_noirq_common();
         }
@@ -1438,7 +1453,7 @@ impl DevicePmOps for PciSystemPm {
     /// driver's `.restore_noirq`.
     fn restore_noirq(&self) -> PmResult {
         self.pci.pci_pm_default_resume_early();
-        self.driver.restore_noirq()
+        self.with_driver(|driver| driver.restore_noirq())
     }
     /// No `pci_pm_restore_early`.
     fn restore_early(&self) -> PmResult {
@@ -1452,7 +1467,7 @@ impl DevicePmOps for PciSystemPm {
             pci.pci_restore_standard_config();
         }
         pci.pci_pm_default_resume();
-        self.driver.restore()
+        self.with_driver(|driver| driver.restore())
     }
 }
 
@@ -1477,7 +1492,7 @@ pub struct AsyncPreparedPm {
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
     pci: Arc<PciDevPm>,
-    wow_armed: Arc<dyn Fn() -> bool + Send + Sync>,
+    wow_armed: TcbArc<dyn Fn() -> bool + Send + Sync>,
     sync: Option<(PmFn, PmFn, Option<HibernationFns>)>,
     /// This shim attached the wakeup source (a driver that already ran
     /// `device_set_wakeup_enable` itself, iwlwifi's `.set_wakeup`, keeps
@@ -1570,7 +1585,7 @@ pub fn register_async_prepared_pci_pm(
     name: &str,
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
-    wow_armed: Arc<dyn Fn() -> bool + Send + Sync>,
+    wow_armed: TcbArc<dyn Fn() -> bool + Send + Sync>,
 ) -> TcbArc<PciSystemPm> {
     register_prepared_pci_pm(name, cap, device, wow_armed, None)
 }
@@ -1585,7 +1600,7 @@ pub fn register_sync_pci_pm(
     device: BusDevice,
     suspend: PmFn,
     resume: PmFn,
-    wow_armed: Arc<dyn Fn() -> bool + Send + Sync>,
+    wow_armed: TcbArc<dyn Fn() -> bool + Send + Sync>,
 ) -> TcbArc<PciSystemPm> {
     register_prepared_pci_pm(name, cap, device, wow_armed, Some((suspend, resume, None)))
 }
@@ -1602,7 +1617,7 @@ pub fn register_sync_pci_pm_hibernation(
     suspend: PmFn,
     resume: PmFn,
     hibernation: HibernationFns,
-    wow_armed: Arc<dyn Fn() -> bool + Send + Sync>,
+    wow_armed: TcbArc<dyn Fn() -> bool + Send + Sync>,
 ) -> TcbArc<PciSystemPm> {
     register_prepared_pci_pm(
         name,
@@ -1617,10 +1632,11 @@ fn register_prepared_pci_pm(
     name: &str,
     cap: Cap<BusDeviceCap, Write>,
     device: BusDevice,
-    wow_armed: Arc<dyn Fn() -> bool + Send + Sync>,
+    wow_armed: TcbArc<dyn Fn() -> bool + Send + Sync>,
     sync: Option<(PmFn, PmFn, Option<HibernationFns>)>,
 ) -> TcbArc<PciSystemPm> {
     let pci = PciDevPm::new(cap, device);
+    // The fan-out holds and calls them under its own rights.
     let shim = TcbArc::new(AsyncPreparedPm {
         cap,
         device,

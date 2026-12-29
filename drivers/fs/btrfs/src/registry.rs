@@ -25,7 +25,7 @@ use narf_block::{BlockDeviceSync, DiskIdentity, SyncBlock};
 use narf_driver_runtime::DomainId;
 use narf_filesystem::FsError;
 use narf_lib::mutex::Mutex;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::out_of_line::boxed;
 use crate::volume::{BtrfsVolume, Subvol, VolCore};
@@ -130,7 +130,7 @@ fn place_of(dev: &TcbArc<dyn BlockDeviceSync>) -> Option<Place> {
 }
 
 /// Live filesystem instances by fsid.
-static CORES: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::new());
+static CORES: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
 
 /// Serialises lookup-or-create, so two concurrent first mounts of one
 /// filesystem cannot each build an instance (Linux holds `uuid_mutex` and the

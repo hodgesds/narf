@@ -53,7 +53,7 @@ use narf_filesystem::sysfs::{
 use narf_filesystem::uevent::UeventAction;
 use narf_lib::errno::{EBUSY, EINVAL, EIO, ENOMEM, ETIMEDOUT};
 use narf_lib::mutex::Mutex;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::tcb_arena::TcbArc;
 
 /// The ACPI id of the platform IPC device (`intel_scu_acpi_ids`).
@@ -118,7 +118,7 @@ impl core::fmt::Debug for IntelScuIpcDev {
 }
 
 /// `ipcdev`: only one for now, as Linux says.
-static IPCDEV: IrqSafeSpinLock<Option<Arc<IntelScuIpcDev>>> = IrqSafeSpinLock::new(None);
+static IPCDEV: SharedRegistryLock<Option<Arc<IntelScuIpcDev>>> = SharedRegistryLock::new(None);
 /// `ipclock`: one command at a time.
 static IPCLOCK: Mutex<()> = Mutex::new(());
 

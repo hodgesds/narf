@@ -17,7 +17,7 @@ use core::task::Poll;
 use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::procfs::sys_net::{
-    socket_buffer_defaults, RMEM_DEFAULT, RMEM_MAX, UNIX_MAX_DGRAM_QLEN, WMEM_DEFAULT, WMEM_MAX,
+    RMEM_DEFAULT, RMEM_MAX, UNIX_MAX_DGRAM_QLEN, WMEM_DEFAULT, WMEM_MAX,
 };
 use narf_filesystem::{FileOps, POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT};
 use narf_kernel_test::{kernel_test_in, TestResult};
@@ -448,7 +448,8 @@ fn smoke_socket_buffers_follow_their_sysctls() -> TestResult {
                 && sizes(AF_INET, SOCK_DGRAM) == (Some(40_000), Some(30_000)),
             "a new socket does not have wmem_default and rmem_default",
         )?;
-        let (wmem, rmem) = socket_buffer_defaults(true);
+        let tcp = &narf_lib::sysctl::tcp::INITIAL;
+        let (wmem, rmem) = (tcp.wmem[1].unsigned(), tcp.rmem[1].unsigned());
         check(
             sizes(AF_INET, SOCK_STREAM) == (Some(wmem), Some(rmem)),
             "a new TCP socket does not have tcp_wmem[1] and tcp_rmem[1]",

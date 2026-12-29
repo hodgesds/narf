@@ -67,6 +67,7 @@ use narf_filesystem::sysfs::{
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::FsError;
 use narf_lib::errno::{EEXIST, EINVAL, EIO, ENODEV, EOPNOTSUPP};
+use narf_lib::shared_alloc::SharedAllocScope;
 
 use super::altmodes::AltmodeParent;
 use super::{ConnectorState, Orientation, PortDataCaps, TypecConnector, TypecDataRole};
@@ -998,6 +999,7 @@ pub fn typec_register_partner(
     conn: &Arc<TypecConnector>,
     desc: TypecPartnerDesc,
 ) -> Result<(), i64> {
+    let _shared = SharedAllocScope::enter();
     {
         let mut g = conn.inner.lock();
         if g.class.id.is_none() {
@@ -1160,6 +1162,7 @@ fn publish_cable(conn: &Arc<TypecConnector>) {
 /// `typec_register_cable`: `-ENODEV` on a port that is not registered,
 /// `-EEXIST` when the port already has a cable.
 pub fn typec_register_cable(conn: &Arc<TypecConnector>, desc: TypecCableDesc) -> Result<(), i64> {
+    let _shared = SharedAllocScope::enter();
     {
         let mut g = conn.inner.lock();
         if g.class.id.is_none() {
@@ -1254,6 +1257,7 @@ fn publish_plug(conn: &Arc<TypecConnector>, index: u8) {
 /// `typec_register_plug` with `typec_plug_desc.index` (0 = SOP', 1 =
 /// SOP''): `-ENODEV` without a cable, `-EEXIST` for a plug already there.
 pub fn typec_register_plug(conn: &Arc<TypecConnector>, index: u8) -> Result<(), i64> {
+    let _shared = SharedAllocScope::enter();
     {
         let mut g = conn.inner.lock();
         let c = g.class.cable.as_mut().ok_or(ENODEV)?;

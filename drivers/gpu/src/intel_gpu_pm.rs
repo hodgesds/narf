@@ -1144,6 +1144,9 @@ fn pm_to_device_error(e: PmError) -> DeviceSuspendError {
 pub struct IntelGpuPmOps;
 
 impl DevicePmOps for IntelGpuPmOps {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     fn suspend(&self) -> Result<(), DeviceSuspendError> {
         production_suspend().map_err(pm_to_device_error)
     }

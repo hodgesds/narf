@@ -5,6 +5,7 @@
 //! Tests for Graphics Main GT (GT0) telemetry and sysfs attributes.
 
 use alloc::{format, sync::Arc};
+use narf_lib::tcb_arena::TcbArc;
 use narf_filesystem::sysfs::{Kobject, __reset_for_test};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -70,7 +71,7 @@ impl UserBackend for MockBackend {
 
 #[derive(Debug)]
 struct MockCard {
-    backend: Option<Arc<dyn UserBackend>>,
+    backend: Option<TcbArc<dyn UserBackend>>,
 }
 
 impl DrmCard for MockCard {
@@ -110,7 +111,7 @@ impl DrmCard for MockCard {
         "D0"
     }
 
-    fn intel_user_backend(&self) -> Option<Arc<dyn UserBackend>> {
+    fn intel_user_backend(&self) -> Option<narf_lib::tcb_arena::TcbArc<dyn UserBackend>> {
         self.backend.clone()
     }
 }
@@ -135,7 +136,7 @@ fn sample_slpc_status() -> SlpcStatus {
 fn smoke_intel_main_gt_telemetry_live() -> TestResult {
     __reset_for_test();
 
-    let backend = Arc::new(MockBackend {
+    let backend = TcbArc::new(MockBackend {
         epoch: 1,
         slpc: Some(sample_slpc_status()),
         rc6_ms: Some(4500),
@@ -226,7 +227,7 @@ kernel_test_in!(
 fn smoke_intel_main_gt_telemetry_offline_fallback() -> TestResult {
     __reset_for_test();
 
-    let backend = Arc::new(MockBackend {
+    let backend = TcbArc::new(MockBackend {
         epoch: 0, // Uninitialized / offline
         slpc: None,
         rc6_ms: None,
@@ -254,7 +255,7 @@ fn smoke_intel_main_gt_telemetry_offline_fallback() -> TestResult {
 
     // Live epoch, no SLPC status: caps/range/profile read empty instead of
     // invented constants; measured act and residency still publish.
-    let backend = Arc::new(MockBackend {
+    let backend = TcbArc::new(MockBackend {
         epoch: 1,
         slpc: None,
         rc6_ms: Some(123),

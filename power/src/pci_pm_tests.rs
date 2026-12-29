@@ -152,7 +152,7 @@ fn device(slot: u8) -> BusDevice {
 struct Fixture {
     cap: Cap<BusDeviceCap, Write>,
     log: Log,
-    model: Arc<Model>,
+    model: TcbArc<Model>,
     pci: Arc<PciDevPm>,
     driver: TcbArc<Driver>,
     layer: PciSystemPm,
@@ -212,17 +212,17 @@ fn fixture(slot: u8, pmc: Option<u16>, pmcsr: u16, platform: bool) -> Fixture {
 fn fixture_with_log(slot: u8, pmc: Option<u16>, pmcsr: u16, platform: bool, log: Log) -> Fixture {
     let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
         .expect("creator-gated mint (#1538)");
-    let model = Arc::new(Model {
+    let model = TcbArc::new(Model {
         pmc,
         pmcsr: IrqSafeSpinLock::new(pmcsr),
         log: log.clone(),
     });
-    let platform: Option<Arc<dyn PciPlatformWake>> = if platform {
-        Some(Arc::new(Platform(log.clone())))
+    let platform: Option<TcbArc<dyn PciPlatformWake>> = if platform {
+        Some(TcbArc::new(Platform(log.clone())))
     } else {
         None
     };
-    let io: Arc<dyn PciSleepIo> = model.clone();
+    let io: TcbArc<dyn PciSleepIo> = model.clone();
     let pci = PciDevPm::with_io(cap, device(slot), io, platform, true);
     let driver = TcbArc::new(Driver {
         log: log.clone(),
@@ -565,7 +565,7 @@ fn smoke_power_pci_pme_poll_list_scan() -> TestResult {
     let f = fixture(32, Some(pmc(0b01001)), 0x0000, false);
     static RESUMES: AtomicU32 = AtomicU32::new(0);
     RESUMES.store(0, Ordering::Release);
-    f.pci.set_resume_request(Some(Arc::new(|| {
+    f.pci.set_resume_request(Some(TcbArc::new(|| {
         RESUMES.fetch_add(1, Ordering::AcqRel);
     })));
     let r = (|| {
@@ -629,7 +629,7 @@ fn smoke_power_pci_acpi_wake_dev() -> TestResult {
     let f = fixture(33, Some(pmc(0b01001)), 0x0000, false);
     static RESUMES: AtomicU32 = AtomicU32::new(0);
     RESUMES.store(0, Ordering::Release);
-    f.pci.set_resume_request(Some(Arc::new(|| {
+    f.pci.set_resume_request(Some(TcbArc::new(|| {
         RESUMES.fetch_add(1, Ordering::AcqRel);
     })));
     let r = (|| {
@@ -705,12 +705,12 @@ fn smoke_power_pci_dev_wait_no_d3_and_no_d1d2() -> TestResult {
         }
     }
     let log: Log = Arc::new(IrqSafeSpinLock::new(Vec::new()));
-    let slow = Arc::new(Slow {
+    let slow = TcbArc::new(Slow {
         pmcsr: IrqSafeSpinLock::new(0x0000),
         not_ready: AtomicU32::new(0),
         log: log.clone(),
     });
-    let io: Arc<dyn PciSleepIo> = slow.clone();
+    let io: TcbArc<dyn PciSleepIo> = slow.clone();
     let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
         .expect("creator-gated mint (#1538)");
     let pci = PciDevPm::with_io(cap, device(40), io, None, true);
@@ -794,7 +794,7 @@ impl PciPlatformWake for PlatformPm {
 struct ShimFixture {
     cap: Cap<BusDeviceCap, Write>,
     log: Log,
-    model: Arc<Model>,
+    model: TcbArc<Model>,
     pci: Arc<PciDevPm>,
     layer: PciSystemPm,
     wow: Arc<core::sync::atomic::AtomicBool>,
@@ -811,14 +811,14 @@ fn shim_fixture(slot: u8, pme: u16, wake_valid: bool) -> ShimFixture {
     let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
         .expect("creator-gated mint (#1538)");
     let log: Log = Arc::new(IrqSafeSpinLock::new(Vec::new()));
-    let model = Arc::new(Model {
+    let model = TcbArc::new(Model {
         pmc: Some(pmc(pme)),
         pmcsr: IrqSafeSpinLock::new(0),
         log: log.clone(),
     });
-    let io: Arc<dyn PciSleepIo> = model.clone();
-    let platform: Option<Arc<dyn PciPlatformWake>> =
-        Some(Arc::new(PlatformPm(log.clone(), wake_valid)));
+    let io: TcbArc<dyn PciSleepIo> = model.clone();
+    let platform: Option<TcbArc<dyn PciPlatformWake>> =
+        Some(TcbArc::new(PlatformPm(log.clone(), wake_valid)));
     let pci = PciDevPm::with_io(cap, device(slot), io, platform, true);
     let wow = Arc::new(core::sync::atomic::AtomicBool::new(false));
     let wow_read = wow.clone();
@@ -826,7 +826,7 @@ fn shim_fixture(slot: u8, pme: u16, wake_valid: bool) -> ShimFixture {
         cap,
         device: *pci.device(),
         pci: pci.clone(),
-        wow_armed: Arc::new(move || wow_read.load(Ordering::Acquire)),
+        wow_armed: TcbArc::new(move || wow_read.load(Ordering::Acquire)),
         sync: None,
         wake_owned: core::sync::atomic::AtomicBool::new(false),
     });

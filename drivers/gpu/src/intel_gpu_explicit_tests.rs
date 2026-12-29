@@ -126,8 +126,8 @@ kernel_test_in!(
     smoke_explicit_output_transaction_and_real_terminal_fence
 );
 
-fn setup(platform: GtPlatform, gt: &GuCGt<Window, Arena>) -> (Arc<Mailbox>, DeviceInfo) {
-    let backend = Arc::new(Mailbox {
+fn setup(platform: GtPlatform, gt: &GuCGt<Window, Arena>) -> (TcbArc<Mailbox>, DeviceInfo) {
+    let backend = TcbArc::new(Mailbox {
         status: IrqSafeSpinLock::new(Some(UserStatus {
             epoch: gt.user_epoch().unwrap(),
             platform,

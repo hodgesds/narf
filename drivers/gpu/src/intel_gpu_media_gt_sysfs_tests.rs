@@ -5,6 +5,7 @@
 //! Tests for Standalone Media GT (GT1) telemetry and sysfs attributes.
 
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use narf_filesystem::sysfs::{Kobject, __reset_for_test};
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -75,7 +76,7 @@ impl UserBackend for MockBackend {
 
 #[derive(Debug)]
 struct MockCard {
-    backend: Option<Arc<dyn UserBackend>>,
+    backend: Option<TcbArc<dyn UserBackend>>,
 }
 
 impl DrmCard for MockCard {
@@ -115,7 +116,7 @@ impl DrmCard for MockCard {
         "D0"
     }
 
-    fn intel_user_backend(&self) -> Option<Arc<dyn UserBackend>> {
+    fn intel_user_backend(&self) -> Option<narf_lib::tcb_arena::TcbArc<dyn UserBackend>> {
         self.backend.clone()
     }
 }
@@ -235,7 +236,7 @@ fn smoke_intel_media_gt_telemetry_from_backend() -> TestResult {
 fn smoke_intel_media_gt_sysfs_card_and_tile_attributes() -> TestResult {
     __reset_for_test();
 
-    let backend = Arc::new(MockBackend {
+    let backend = TcbArc::new(MockBackend {
         media_gt: Some(sample_media_gt_status()),
         slpc: Some(sample_slpc_status()),
         rc6_ms: Some(54321),

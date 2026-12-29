@@ -439,7 +439,7 @@ fn start_hotplug(boot: &mut boot::ColdBoot) {
     }
     match boot.arm_display_hpd() {
         Ok(subscription) => {
-            narf_scheduler::spawn(crate::amdgpu_navi22_display::serve_hpd(
+            crate::domain::spawn(crate::amdgpu_navi22_display::serve_hpd(
                 subscription,
                 |hpd| async move {
                     if let Some(boot) = OWNER.lock().await.as_mut() {
@@ -801,7 +801,7 @@ async unsafe fn suspend_device(
         result
     };
     crate::suspend_transition::Retained::new(operation, cancelled, |cleanup| {
-        narf_scheduler::spawn(cleanup);
+        crate::domain::spawn(cleanup);
     })
     .await
 }
@@ -1033,7 +1033,7 @@ async unsafe fn resume_device(runtime: bool) -> Result<(), boot::Error> {
         operation,
         alloc::sync::Arc::new(AtomicBool::new(false)),
         |cleanup| {
-            narf_scheduler::spawn(cleanup);
+            crate::domain::spawn(cleanup);
         },
     )
     .await
@@ -1180,6 +1180,9 @@ impl Drop for SystemPmReference {
 
 struct SystemPm;
 impl narf_power::system_pm::AsyncSystemPm for SystemPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     fn prepare_suspend<'a>(&'a self) -> narf_power::system_pm::SystemPmFuture<'a> {
         alloc::boxed::Box::pin(async {
             // device_prepare: a runtime-PM reference for the transition,
@@ -1210,7 +1213,7 @@ impl narf_power::system_pm::AsyncSystemPm for SystemPm {
                 operation,
                 alloc::sync::Arc::new(AtomicBool::new(false)),
                 |cleanup| {
-                    narf_scheduler::spawn(cleanup);
+                    crate::domain::spawn(cleanup);
                 },
             )
             .await
@@ -1352,7 +1355,7 @@ pub async fn start_fault_service() -> Result<(), boot::Error> {
         .map_err(boot::Error::MemoryHubs)?;
     drop(owner);
     for mut subscription in subscriptions {
-        narf_scheduler::spawn(async move {
+        crate::domain::spawn(async move {
             while let Ok(iv) = subscription.wait().await {
                 let Some(fault) = crate::amdgpu_gmc_navi22::Fault::from_iv(&iv) else {
                     continue;
@@ -1507,6 +1510,8 @@ pub fn set_hw_cursor(enabled: bool) {
 /// an off-screen move. Never waits for the owner. False (software sprite)
 /// while the hardware cursor is not enabled or nothing is lit.
 fn scanout_cursor(image: (u32, u32, &[u32]), position: Option<(i32, i32)>) -> bool {
+    // The text console calls this.
+    let _scope = crate::domain::enter();
     // DRM's cursor plane owns the hardware cursor while a client drives it.
     if DRM_CURSOR_OWNED.load(Ordering::Acquire) {
         return true;
@@ -1580,7 +1585,7 @@ pub(crate) fn request_display_cursor(
         !core::mem::replace(&mut c.running, true)
     };
     if spawn {
-        narf_scheduler::spawn(drm_cursor_task());
+        crate::domain::spawn(drm_cursor_task());
     }
     true
 }
@@ -2620,7 +2625,7 @@ pub unsafe fn spawn_display_monitor() {
         crate::amdgpu_navi22_recovery::recoveries(),
         Ordering::Release,
     );
-    narf_scheduler::spawn(async {
+    crate::domain::spawn(async {
         let mut poll = Some(MONITOR_MS);
         loop {
             monitor_wait(poll).await;
@@ -3066,7 +3071,7 @@ pub fn release_client_scanout_async() {
     let dropped = PRESENT.committed.lock().take();
     drop(dropped);
     release_drm_cursor();
-    narf_scheduler::spawn(async {
+    crate::domain::spawn(async {
         // A present may hold an armed flip (OWNER released while it
         // latches); returning to the owned surface is refused until it
         // completes. Retry for up to ~1 s rather than leaving the pipe on
@@ -3250,7 +3255,7 @@ pub(crate) fn present_damaged(
         *next = Some(frame);
     }
     if !PRESENT.presenting.swap(true, Ordering::AcqRel) {
-        narf_scheduler::spawn(presenter());
+        crate::domain::spawn(presenter());
     }
     true
 }
@@ -3292,7 +3297,7 @@ pub(crate) fn present_planes_as(
         *next = Some(frame);
     }
     if !PRESENT.presenting.swap(true, Ordering::AcqRel) {
-        narf_scheduler::spawn(presenter());
+        crate::domain::spawn(presenter());
     }
     true
 }
@@ -3322,7 +3327,7 @@ fn present_committed_again() {
         *next = Some(frame);
     }
     if !PRESENT.presenting.swap(true, Ordering::AcqRel) {
-        narf_scheduler::spawn(presenter());
+        crate::domain::spawn(presenter());
     }
 }
 

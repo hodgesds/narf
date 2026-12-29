@@ -45,6 +45,8 @@ use crate::tcp::state_machine::TcpState;
 use narf_lib::tcb_arena::TcbArc;
 
 mod dual_stack;
+mod snmp;
+mod ts_offset;
 
 static CAPTURE: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
 
@@ -864,8 +866,8 @@ fn frame_seq_ack(f: &[u8]) -> (u32, u32) {
 /// `tcp_check_req`: a half-open child completes only on the acknowledgement
 /// of our initial sequence number plus one. Any other number is reset with
 /// `<SEQ=SEG.ACK><CTL=RST>`, a segment outside the advertised window gets an
-/// ACK, a RST failing either check is ignored, and after all of them the
-/// real peer still completes the handshake, timestamps included.
+/// ACK, a RST there is ignored, and after all of them the real peer still
+/// completes the handshake, timestamps included.
 fn smoke_half_open_child_takes_only_the_exact_ack() -> TestResult {
     const IFACE: &str = "tcp-rob-ack";
     const PORT: u16 = 7_798;
@@ -923,11 +925,11 @@ fn smoke_half_open_child_takes_only_the_exact_ack() -> TestResult {
         return TestResult::Fail("an out-of-window segment was not answered with our ACK");
     }
 
-    // Resets that fail either check.
+    // Resets outside the window.
     inject(Seg {
         flags: FLAG_RST | FLAG_ACK,
-        ack: iss,
-        ..syn(local, PORT, peer, 45_100, 101)
+        ack: iss.wrapping_add(1),
+        ..syn(local, PORT, peer, 45_100, 99)
     });
     inject(Seg {
         flags: FLAG_RST,
@@ -1004,6 +1006,87 @@ fn smoke_half_open_child_reset_by_its_peer() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tcp/robust", smoke_half_open_child_reset_by_its_peer);
+
+/// `tcp_check_req`: a reset in the window of a half-open child, but not at exactly
+/// the sequence number we acknowledged, is answered with a challenge ACK, with data
+/// or without, once per `tcp_invalid_ratelimit`, and changes nothing. At exactly that
+/// number it ends the child whatever it acknowledges, and is not answered.
+fn smoke_half_open_child_challenges_an_inexact_reset() -> TestResult {
+    const IFACE: &str = "tcp-rob-ackrst2";
+    const PORT: u16 = 7_809;
+    let local = [10, 0, 148, 1];
+    let peer = reset(IFACE, local);
+    let result = (|| -> Result<(), &'static str> {
+        let listener = listen(local, PORT, 4).map_err(|()| "setup: listen failed")?;
+        // The flags and numbers of what comes back for one segment.
+        let exchange = |seq, ack, flags, payload| {
+            let _ = drain();
+            inject(Seg {
+                flags,
+                ack,
+                payload,
+                ..syn(local, PORT, peer, 45_102, seq)
+            });
+            let frames = drain();
+            let answers = tcp_frames(&frames);
+            let answers = answers.iter().map(|f| (frame_flags(f), frame_seq_ack(f)));
+            answers.collect::<Vec<_>>()
+        };
+        let none: &[u8] = &[];
+        let [(_, (iss, 101))] = exchange(100, 0, FLAG_SYN, none)[..] else {
+            return Err("setup: expected one SYN-ACK");
+        };
+        let child = tcp_core::snapshot()
+            .iter()
+            .find(|t| t.remote_port == 45_102)
+            .map(|t| t.id)
+            .ok_or("setup: no half-open child")?;
+        let queued = || __with_tcb(listener, |t| t.syn_queue_len);
+        let stats = [Mib::ChallengeAck, Mib::AckSkippedChallenge];
+        let challenge = (FLAG_ACK, (iss.wrapping_add(1), 101));
+        for (seq, ack, flags, payload) in [
+            (102, 0, FLAG_RST, none),
+            (10_101, iss.wrapping_add(1), FLAG_RST | FLAG_ACK, none),
+            // Its number is before the window, its data reaches into it.
+            (99, 0, FLAG_RST, b"data".as_slice()),
+        ] {
+            let _ = __with_tcb_mut(child, |t| t.last_oow_ack_cycles = 0);
+            let mut answers = Vec::new();
+            let counts = counted(stats, || {
+                answers = exchange(seq, ack, flags, payload);
+                answers.extend(exchange(seq, ack, flags, payload));
+            });
+            if answers != [challenge] || counts != [1, 1] {
+                return Err("an inexact reset did not get one challenge ACK in a while");
+            }
+            if queued() != Some(1) {
+                return Err("an inexact reset ended the half-open child");
+            }
+        }
+        let mut answers = Vec::new();
+        let counts = counted([Mib::EmbryonicRsts, Mib::ChallengeAck], || {
+            answers = exchange(101, iss.wrapping_add(77), FLAG_RST | FLAG_ACK, none);
+        });
+        if queued() != Some(0) || counts != [1, 0] {
+            return Err("a reset at the exact number did not end the half-open child");
+        }
+        if !answers.is_empty() {
+            return Err("a reset that ended the half-open child was answered");
+        }
+        Ok(())
+    })();
+    tcp_core::__reset_for_test();
+    let _ = drain();
+    iface::unregister(IFACE);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_half_open_child_challenges_an_inexact_reset
+);
 
 /// RFC 9293 §3.10.7.3 (`tcp_rcv_synsent_state_process`): while connecting,
 /// an acknowledgement of anything but our SYN is reset and changes nothing;
@@ -1506,10 +1589,10 @@ kernel_test_in!("net/tcp/robust", smoke_paws_failures_are_told_apart);
 
 /// The limits on challenge ACKs are the sysctls' and what they hold back is
 /// counted: `tcp_invalid_ratelimit` for a connection,
-/// `tcp_challenge_ack_limit` for the host.
+/// `tcp_challenge_ack_limit` for a namespace, where a number that is not above 0 is
+/// next to no limit, as the sum wraps in Linux.
 fn smoke_challenge_ack_limits_are_sysctls() -> TestResult {
-    use ::core::sync::atomic::Ordering;
-    use narf_lib::sysctl::ipv4;
+    use narf_lib::sysctl::{ipv4, tcp};
     const IFACE: &str = "tcp-rob-challenge";
     const PORT: u16 = 40_128;
     let local = [10, 0, 134, 1];
@@ -1532,21 +1615,38 @@ fn smoke_challenge_ack_limits_are_sysctls() -> TestResult {
         (counts, tcp_frames(&drain()).len())
     };
     let by_default = two_syns();
-    ipv4::TCP_INVALID_RATELIMIT.store(0, Ordering::Relaxed);
+    tcp::INITIAL.invalid_ratelimit.set(0);
     let each = two_syns();
-    ipv4::TCP_CHALLENGE_ACK_LIMIT.store(0, Ordering::Relaxed);
-    let none = two_syns();
+    // The limit of another namespace is not this one's.
+    const OTHER: u64 = 0x7463_7003;
+    tcp::init_namespace(OTHER, 0);
+    tcp::of(OTHER).challenge_ack_limit.set(1);
+    let elsewhere = two_syns();
+    tcp::remove_namespace(OTHER);
+    // One for a second, in which none was asked for yet.
+    let limited = |limit| {
+        tcp::INITIAL.challenge_ack_limit.set(limit);
+        tcp::INITIAL
+            .challenge_second
+            .store(u64::MAX, ::core::sync::atomic::Ordering::Relaxed);
+        two_syns()
+    };
+    let (one, negative) = (limited(1), limited(-1));
     ipv4::__reset_for_test();
     tcp_core::remove_tcb(id);
     iface::unregister(IFACE);
     if by_default != ([2, 1, 1], 1) {
         return TestResult::Fail("two challenge ACKs went out within tcp_invalid_ratelimit");
     }
-    if each != ([2, 2, 0], 2) {
+    if each != ([2, 2, 0], 2) || elsewhere != each {
         return TestResult::Fail("tcp_invalid_ratelimit = 0 still holds answers back");
     }
-    if none != ([2, 0, 0], 0) {
-        return TestResult::Fail("tcp_challenge_ack_limit does not limit the host");
+    // The second may end between the two.
+    if one != ([2, 1, 0], 1) && one != ([2, 2, 0], 2) {
+        return TestResult::Fail("tcp_challenge_ack_limit does not limit a namespace");
+    }
+    if negative != ([2, 2, 0], 2) {
+        return TestResult::Fail("a tcp_challenge_ack_limit below 0 holds answers back");
     }
     TestResult::Pass
 }
@@ -2098,8 +2198,6 @@ const COOKIE_IFACE: &str = "tcp-rob-cookie";
 
 fn syn_cookie_handshake() -> Result<(), &'static str> {
     use crate::tcp::mib::get;
-    use ::core::sync::atomic::Ordering;
-    use narf_lib::sysctl::ipv4::TCP_SYNCOOKIES;
     const PORT: u16 = 7_800;
     let local = [10, 0, 127, 1];
     let peer = reset(COOKIE_IFACE, local);
@@ -2265,7 +2363,7 @@ fn syn_cookie_handshake() -> Result<(), &'static str> {
     // Switched off, no cookie is given and none is taken back.
     let (cookie, opts) = offer(45_204, 900)?;
     let tsval = opts.timestamps.map_or(0, |(tsval, _)| tsval);
-    TCP_SYNCOOKIES.store(0, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.syncookies.set(0);
     inject(syn(local, PORT, peer, 45_205, 900));
     if !tcp_frames(&drain()).is_empty() {
         return Err("a SYN past the queue was answered with cookies off");
@@ -3309,7 +3407,7 @@ fn smoke_receive_buffer_autotunes_past_default() -> TestResult {
     if limit <= DEFAULT_RCV_BUF {
         return TestResult::Fail("receive buffer did not grow for a reader that kept pace");
     }
-    if limit > 6_291_456 / 2 {
+    if limit > narf_lib::sysctl::tcp::INITIAL.rmem[2].unsigned() as usize / 2 {
         return TestResult::Fail("receive buffer grew past tcp_rmem[2]");
     }
     // The larger window must reach the peer: the read's window update
@@ -4333,11 +4431,12 @@ kernel_test_in!(
 /// per-connection limit holds for them: the connection stops at the limit
 /// with ring to spare, and its own completions resume it.
 fn smoke_tx_copied_frames_are_charged_and_throttled() -> TestResult {
-    use ::core::sync::atomic::Ordering;
     let (nic, id, _) = backpressure_conn("txbp11", [10, 105, 0, 1], 7_932);
-    narf_lib::sysctl::ipv4::TCP_LIMIT_OUTPUT_BYTES.store(4000, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.limit_output_bytes.set(4000);
     let sent = send(id, &pattern(60_000));
-    narf_lib::sysctl::ipv4::TCP_LIMIT_OUTPUT_BYTES.store(4 << 20, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL
+        .limit_output_bytes
+        .set(4 << 20);
     if sent != Ok(60_000) {
         return TestResult::Fail("the send buffer did not take the data");
     }
@@ -4931,8 +5030,7 @@ kernel_test_in!("net/tcp/robust", smoke_one_timer_probe_then_rto);
 /// for a lone segment; never later than the timeout; only with SACK and
 /// `tcp_early_retrans` 3 or 4.
 fn smoke_loss_probe_timeout_as_linux() -> TestResult {
-    use ::core::sync::atomic::Ordering;
-    use narf_lib::sysctl::ipv4::TCP_EARLY_RETRANS;
+    let early_retrans = &narf_lib::sysctl::tcp::INITIAL.early_retrans;
     let local = [10, 83, 0, 1];
     let (id, _, mss) = sack_conn("tlppto", local, 40_212);
     // RTO is 10 + 200 ms, the probe of a lone segment 20 + 200: capped.
@@ -4946,10 +5044,10 @@ fn smoke_loss_probe_timeout_as_linux() -> TestResult {
         Some((XmitTimer::LossProbe, 1..=22)) => {}
         _ => return TestResult::Fail("the probe timeout is not 2 * SRTT + 2 ms"),
     }
-    TCP_EARLY_RETRANS.store(0, Ordering::Relaxed);
+    early_retrans.set(0);
     let _ = send(id, &pattern(mss));
     let off = xmit_timer(id);
-    TCP_EARLY_RETRANS.store(3, Ordering::Relaxed);
+    early_retrans.set(3);
     if !matches!(off, Some((XmitTimer::Rto, 150..=210))) {
         return TestResult::Fail("tcp_early_retrans = 0 left a loss probe armed");
     }
@@ -6188,7 +6286,7 @@ fn smoke_dsack_is_sent_once() -> TestResult {
     if arrive(360, 400) != Some(Vec::new()) {
         return TestResult::Fail("data dropped for want of a window was SACKed");
     }
-    narf_lib::sysctl::ipv4::TCP_DSACK.store(0, ::core::sync::atomic::Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.dsack.set(0);
     let silent = arrive(0, 100);
     narf_lib::sysctl::ipv4::__reset_for_test();
     if silent != Some(Vec::new()) {
@@ -6363,7 +6461,9 @@ kernel_test_in!(
 /// has 0 there and takes the sysctl, for which ip-sysctl says 131 seconds.
 fn smoke_tcp_syn_timeout_without_syncnt_is_the_sysctls() -> TestResult {
     const SECOND: u64 = 1_000_000_000;
-    let limits = [0, 6, 1].map(crate::tcp::recovery::syn_timeout_ns);
+    let limits = [0, 6, 1].map(|retries| {
+        crate::tcp::recovery::syn_timeout_ns(retries, &narf_lib::sysctl::tcp::INITIAL)
+    });
     if limits != [131 * SECOND, 131 * SECOND, 3 * SECOND] {
         return TestResult::Fail("wrong time until an unanswered connect ends");
     }

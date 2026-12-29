@@ -1470,3 +1470,41 @@ fn smoke_uevent_reader_that_listens_to_all() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("uevent_e2e", smoke_uevent_reader_that_listens_to_all);
+
+/// A driver announces its device from its own domain. The event is kept for a
+/// reader of several namespaces, which reads and drops it in its own.
+fn smoke_uevent_of_a_driver_is_the_readers() -> TestResult {
+    use narf_lib::id::DomainId;
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+    #[derive(Debug)]
+    struct All {
+        nsid: i32,
+    }
+    impl uevent::UeventEar for All {
+        fn heard_from(&self, _net_ns: Option<u64>) -> Vec<Option<i32>> {
+            alloc::vec![Some(self.nsid)]
+        }
+    }
+    let mut reader = UeventReader::new();
+    reader.listen_all(Some(Arc::new(All { nsid: 9 })));
+    {
+        let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_3);
+        uevent::emit(
+            UeventAction::Add,
+            "/devices/virtual/driver-smoke".to_string(),
+            "driver-smoke".to_string(),
+        );
+    }
+    let _reader = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+    let got = reader.drain_heard(usize::MAX);
+    drop(reader);
+    if got
+        .iter()
+        .any(|(event, nsid)| event.subsystem.as_str() == "driver-smoke" && *nsid == Some(9))
+    {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("the reader did not get the driver's event")
+    }
+}
+kernel_test_in!("uevent_e2e", smoke_uevent_of_a_driver_is_the_readers);

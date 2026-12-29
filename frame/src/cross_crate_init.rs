@@ -907,12 +907,18 @@ fn sock_mem_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SockMem {
 }
 
 fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
+    use narf_lib::sysctl::tcp_mib::TcpMib;
     // SNMP counters live in atomic globals across the net stack;
     // until those land in narf_net, surface a baseline MIB with
     // the static defaults RFC 1213 specifies as well-known. The reassembly
     // counters are real (`IPSTATS_MIB_REASM*`, per network namespace), as
-    // are the output fragmentation counters (`IPSTATS_MIB_FRAG*`) and the
-    // `TcpExt` ones TCP keeps.
+    // are the output fragmentation counters (`IPSTATS_MIB_FRAG*`), those of
+    // the `Tcp` line and the `TcpExt` ones TCP keeps.
+    let ctl = narf_lib::sysctl::tcp::of(net_ns_id);
+    let tcp = |counter: TcpMib| ctl.mib.get(counter);
+    // `TCP_MIB_CURRESTAB`, with the ends of connections within the host.
+    let established = narf_net::tcp::core::established_in(net_ns_id)
+        + narf_userspace::socket::tcp_established_within_host(net_ns_id);
     let reasm = narf_net::ip_fragment::stats_in(net_ns_id);
     let frag = narf_net::ip_output::frag_stats_in(net_ns_id);
     let mem = narf_net::sk_mem::mib_in(net_ns_id);
@@ -935,6 +941,17 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
         tcp_rto_min: 200,
         tcp_rto_max: 120_000,
         tcp_max_conn: -1i64 as u64, // unbounded
+        tcp_active_opens: tcp(TcpMib::ActiveOpens),
+        tcp_passive_opens: tcp(TcpMib::PassiveOpens),
+        tcp_attempt_fails: tcp(TcpMib::AttemptFails),
+        tcp_estab_resets: tcp(TcpMib::EstabResets),
+        tcp_curr_estab: established as u64,
+        tcp_in_segs: tcp(TcpMib::InSegs),
+        tcp_out_segs: tcp(TcpMib::OutSegs),
+        tcp_retrans_segs: tcp(TcpMib::RetransSegs),
+        tcp_in_errs: tcp(TcpMib::InErrs),
+        tcp_out_rsts: tcp(TcpMib::OutRsts),
+        tcp_in_csum_errors: tcp(TcpMib::InCsumErrors),
         tcp_ext,
         ..Default::default()
     }
@@ -954,6 +971,52 @@ fn smoke_netstat_has_a_column_per_tcp_counter() -> narf_kernel_test::TestResult 
 narf_kernel_test::kernel_test_in!(
     "filesystem/procfs/net",
     smoke_netstat_has_a_column_per_tcp_counter
+);
+
+/// `/proc/net/snmp` has the counters of the `Tcp` line of its own namespace.
+#[cfg(feature = "kernel-test")]
+fn smoke_snmp_has_the_tcp_counters_of_a_namespace() -> narf_kernel_test::TestResult {
+    use narf_lib::sysctl::{tcp, tcp_mib::TcpMib};
+    const NET: u64 = 0x736e_6d71;
+    tcp::init_namespace(NET, 0);
+    let ctl = tcp::of(NET);
+    for (counter, n) in [
+        (TcpMib::ActiveOpens, 1),
+        (TcpMib::PassiveOpens, 2),
+        (TcpMib::AttemptFails, 3),
+        (TcpMib::EstabResets, 4),
+        (TcpMib::InSegs, 5),
+        (TcpMib::OutSegs, 6),
+        (TcpMib::RetransSegs, 7),
+        (TcpMib::InErrs, 8),
+        (TcpMib::OutRsts, 9),
+        (TcpMib::InCsumErrors, 10),
+    ] {
+        ctl.mib.add(counter, n);
+    }
+    let m = snmp_adapter(NET);
+    tcp::remove_namespace(NET);
+    let shown = [
+        m.tcp_active_opens,
+        m.tcp_passive_opens,
+        m.tcp_attempt_fails,
+        m.tcp_estab_resets,
+        m.tcp_in_segs,
+        m.tcp_out_segs,
+        m.tcp_retrans_segs,
+        m.tcp_in_errs,
+        m.tcp_out_rsts,
+        m.tcp_in_csum_errors,
+    ];
+    if shown != [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] || m.tcp_curr_estab != 0 {
+        return narf_kernel_test::TestResult::Fail("a Tcp counter shows under another name");
+    }
+    narf_kernel_test::TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!(
+    "filesystem/procfs/net",
+    smoke_snmp_has_the_tcp_counters_of_a_namespace
 );
 
 fn tcp6_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::Tcb6Snapshot> {

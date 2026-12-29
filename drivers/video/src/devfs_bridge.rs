@@ -47,7 +47,7 @@ use narf_filesystem::{
     POLL_ERR, POLL_HUP, POLL_IN, POLL_PRI,
 };
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::uvc::commit::VsProbeCommit;
 
@@ -294,8 +294,8 @@ impl VideoDevice {
 
 // ── Global registry ───────────────────────────────────────────────────────
 
-static VIDEO_NODES: IrqSafeSpinLock<Vec<Arc<IrqSafeSpinLock<VideoDevice>>>> =
-    IrqSafeSpinLock::new(Vec::new());
+static VIDEO_NODES: SharedRegistryLock<Vec<Arc<IrqSafeSpinLock<VideoDevice>>>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Register a new UVC camera device; returns the allocated video<N> index.
 ///
@@ -306,7 +306,8 @@ static VIDEO_NODES: IrqSafeSpinLock<Vec<Arc<IrqSafeSpinLock<VideoDevice>>>> =
 /// `drivers/media/v4l2-core/v4l2-dev.c`.
 pub fn register_video(name: &str) -> usize {
     let idx = alloc_index();
-    let dev = Arc::new(IrqSafeSpinLock::new(VideoDevice::new(idx, name.into())));
+    let dev =
+        with_shared_alloc(|| Arc::new(IrqSafeSpinLock::new(VideoDevice::new(idx, name.into()))));
     VIDEO_NODES.lock().push(dev);
 
     // Register sysfs kobject: /sys/class/video4linux/video<N>/
@@ -327,15 +328,20 @@ pub fn register_video_with_formats(
 ) -> usize {
     let idx = alloc_index();
     let formats = if formats.is_empty() {
-        crate::v4l2_ioctl::default_formats()
+        with_shared_alloc(crate::v4l2_ioctl::default_formats)
     } else {
         formats
     };
-    let mut dev = VideoDevice::with_formats(idx, name.into(), formats);
-    if let Some(control) = control {
-        dev.set_control(control);
-    }
-    VIDEO_NODES.lock().push(Arc::new(IrqSafeSpinLock::new(dev)));
+    // The class driver, the files and the capture pump are of three domains.
+    narf_memory::debug_assert_shared(formats.as_slice());
+    let dev = with_shared_alloc(|| {
+        let mut dev = VideoDevice::with_formats(idx, name.into(), formats);
+        if let Some(control) = control {
+            dev.set_control(control);
+        }
+        Arc::new(IrqSafeSpinLock::new(dev))
+    });
+    VIDEO_NODES.lock().push(dev);
     register_sysfs(idx, name);
     idx
 }
@@ -529,6 +535,7 @@ impl Drop for VideoOpen {
     fn drop(&mut self) {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         if self.counted {
             let mut dev = self.dev.lock();
             let priority = self.events.lock().priority as usize;
@@ -754,6 +761,8 @@ impl FileOps for VideoFile {
     fn mmap_backing(&self, offset: u64, len: usize) -> Result<MmapBacking, FsError> {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+        // The list and the owner are the mapping's, which any domain ends.
+        let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         let (frames, memory) = crate::v4l2_ioctl::map_buffer(&self.dev, offset, len)?;
         let mapping = BufferMapping {
             _memory: memory,
@@ -1213,6 +1222,55 @@ pub mod v4l2_tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/video/v4l2", querycap_reports_capture_streaming);
+
+    /// A program's request, the capture pump and the unplug run in three
+    /// domains: what a request leaves in the device, and what a mapping
+    /// keeps, is shared memory.
+    fn buffers_are_shared_by_the_domains() -> TestResult {
+        use narf_lib::id::DomainId;
+        use narf_scheduler::domain_scope::BuiltinDomainScope;
+
+        let dev = fresh("c");
+        let m = Mock::new(true);
+        let _caller = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+        let file = VideoFile::new(dev.clone());
+        m.put_u32(0, 1);
+        m.put_u32(4, 1);
+        m.put_u32(8, 1);
+        let made = {
+            let _instance = BuiltinDomainScope::enter(DomainId::DRIVER_2);
+            ioctl_ev(&dev, &m, ioc(DIR_WR, 8, 20), &file.open.events)
+        };
+        if made != 0 {
+            return TestResult::Fail("REQBUFS");
+        }
+        {
+            let g = dev.lock();
+            let Some(own) = g.buffers.first().and_then(|buf| buf.own.as_ref()) else {
+                return TestResult::Fail("REQBUFS made no buffer");
+            };
+            if !narf_memory::is_shared(g.buffers.as_slice()) || !narf_memory::is_shared(&**own) {
+                return TestResult::Fail("the capture pump cannot reach a buffer");
+            }
+        }
+        let Ok(mapping) = file.mmap_backing(0, 4096) else {
+            return TestResult::Fail("mmap");
+        };
+        let owner_shared = mapping
+            .lifetime
+            .as_ref()
+            .is_some_and(|owner| narf_memory::is_shared(&**owner));
+        if !narf_memory::is_shared(mapping.frames.as_slice()) || !owner_shared {
+            return TestResult::Fail("a mapping holds the driver's own memory");
+        }
+        drop(file);
+        drop(mapping);
+        if !dev.lock().buffers.is_empty() {
+            return TestResult::Fail("the last mapping did not end the open");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/v4l2", buffers_are_shared_by_the_domains);
 
     fn enum_fmt_lists_and_rejects() -> TestResult {
         let dev = fresh("c");

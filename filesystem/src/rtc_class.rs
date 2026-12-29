@@ -55,8 +55,7 @@ use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Context, Poll};
-use narf_lib::tcb_arena::TcbArc;
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_arena::{TcbArc, TcbVec};
 
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -559,6 +558,7 @@ fn update_pie_hrtimer(enabled: bool, freq: u32) -> bool {
 /// `devm_rtc_register_device` for the alarm hardware of rtc0. Starts the
 /// timer work, resets the periodic rate and shows `wakealarm`.
 pub fn register_hardware(hw: TcbArc<dyn RtcHardware>) {
+    narf_memory::debug_assert_shared(&*hw);
     let can_wake = hw.can_wake();
     {
         let mut core = CORE.lock();
@@ -618,13 +618,14 @@ pub fn rtc_name(id: u32) -> String {
 /// Register a secondary RTC, allocating the lowest free id
 /// from 1. Returns the id.
 pub fn register_secondary_hardware(hw: TcbArc<dyn RtcHardware>) -> u32 {
+    narf_memory::debug_assert_shared(&*hw);
     let id = {
         let mut secondary = SECONDARY.lock();
         let mut id = 1u32;
         while secondary.iter().any(|(existing, _)| *existing == id) {
             id += 1;
         }
-        secondary.push((id, hw.clone()));
+        secondary.push((id, TcbArc::clone(&hw)));
         secondary.sort_by_key(|(existing, _)| *existing);
         id
     };
@@ -646,7 +647,7 @@ fn publish_secondary_sysfs(id: u32, hw: &TcbArc<dyn RtcHardware>) {
     let dev = format!("254:{id}\n");
     kobject_add_attr(&node, "dev", move || dev.clone());
     kobject_add_attr(&node, "hctosys", || String::from("0\n"));
-    let hw = hw.clone();
+    let hw = TcbArc::clone(hw);
     kobject_add_attr(&node, "since_epoch", move || match hw.read_time() {
         Ok(at) => format!("{at}\n"),
         Err(_) => String::new(),
@@ -737,7 +738,7 @@ fn secondary_hardware(id: u32) -> Option<TcbArc<dyn RtcHardware>> {
         .lock()
         .iter()
         .find(|(existing, _)| *existing == id)
-        .map(|(_, hw)| hw.clone())
+        .map(|(_, hw)| TcbArc::clone(hw))
 }
 
 /// rtc_read_time for secondary RTC `id`; EINVAL for an
@@ -1454,9 +1455,7 @@ pub fn __set_clock_for_test(clock: Option<fn() -> i64>) {
 /// Swap the registered hardware without starting the worker or touching
 /// sysfs, returning the previous one; resets the timers and the rates.
 #[doc(hidden)]
-pub fn __swap_hardware_for_test(
-    hw: Option<TcbArc<dyn RtcHardware>>,
-) -> Option<TcbArc<dyn RtcHardware>> {
+pub fn __swap_hardware_for_test(hw: Option<TcbArc<dyn RtcHardware>>) -> Option<TcbArc<dyn RtcHardware>> {
     let mut core = CORE.lock();
     core.aie = Timer::default();
     core.uie = Timer::default();

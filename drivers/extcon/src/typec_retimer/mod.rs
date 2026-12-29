@@ -37,7 +37,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_lib::errno::{EEXIST, ENODEV, EOPNOTSUPP};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::fwnode::{fwnode_connection_find_matches, Fwnode};
 use crate::typec_mux::{
@@ -107,7 +108,7 @@ impl TypecRetimerDev {
 }
 
 /// The class's device list (`retimer_class`).
-static CLASS: IrqSafeSpinLock<Vec<Arc<TypecRetimerDev>>> = IrqSafeSpinLock::new(Vec::new());
+static CLASS: SharedRegistryLock<Vec<Arc<TypecRetimerDev>>> = SharedRegistryLock::new(Vec::new());
 
 /// `typec_retimer_register`: name the retimer `<desc.name or
 /// parent>-retimer`, add it to the class and publish it as
@@ -116,6 +117,8 @@ static CLASS: IrqSafeSpinLock<Vec<Arc<TypecRetimerDev>>> = IrqSafeSpinLock::new(
 /// state, as class work started outside the caller
 /// ([`crate::typec::retry_deferred_typec_muxes`]).
 pub fn typec_retimer_register(desc: TypecRetimerDesc) -> Result<Arc<TypecRetimerDev>, i64> {
+    let _shared = SharedAllocScope::enter();
+    narf_memory::debug_assert_shared(&*desc.ops);
     let name = format!(
         "{}-retimer",
         desc.name.as_deref().unwrap_or(desc.parent_name.as_str())

@@ -37,15 +37,15 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
-use narf_lib::tcb_arena::TcbArc;
 
+use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{TcbString, TcbVec};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Linux `enum rpm_status` (without `RPM_INVALID` / `RPM_BLOCKED`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -126,6 +126,11 @@ pub type RpmFuture<'a> = Pin<Box<dyn Future<Output = Result<(), RpmError>> + Sen
 /// to the caller without suspending. Implementations never retain an
 /// IRQ-safe lock across an await.
 pub trait RuntimePmOps: Send + Sync {
+    /// The protection domain of the driver's state, which the core enters
+    /// around every callback ([`DomainId::FRAME`]: none).
+    fn domain(&self) -> DomainId {
+        DomainId::FRAME
+    }
     fn runtime_suspend(&self) -> RpmFuture<'_>;
     fn runtime_resume(&self) -> RpmFuture<'_>;
     fn runtime_idle(&self) -> RpmFuture<'_> {
@@ -239,9 +244,9 @@ pub struct RpmState {
 /// Linux `struct device`'s runtime-PM half.
 pub struct RuntimePmDevice {
     name: TcbString,
-    ops: Option<Arc<dyn RuntimePmOps>>,
+    ops: Option<TcbArc<dyn RuntimePmOps>>,
     parent: Option<TcbArc<RuntimePmDevice>>,
-    env: Arc<dyn RpmEnv>,
+    env: TcbArc<dyn RpmEnv>,
     inner: IrqSafeSpinLock<Inner>,
 }
 
@@ -267,11 +272,15 @@ impl RuntimePmDevice {
     /// autosuspend off. `ops == None` is `pm_runtime_no_callbacks`.
     pub fn new(
         name: &str,
-        ops: Option<Arc<dyn RuntimePmOps>>,
+        ops: Option<TcbArc<dyn RuntimePmOps>>,
         parent: Option<TcbArc<RuntimePmDevice>>,
-        env: Arc<dyn RpmEnv>,
+        env: TcbArc<dyn RpmEnv>,
     ) -> TcbArc<Self> {
         let no_callbacks = ops.is_none();
+        if let Some(ops) = &ops {
+            narf_memory::debug_assert_shared(&**ops);
+        }
+        // The core's work and timer tasks, sysfs and the children hold it.
         TcbArc::new(Self {
             name: TcbString::copy_from_str(name),
             ops,
@@ -984,7 +993,7 @@ impl RuntimePmDevice {
         };
         if let Some(ops) = callback {
             let guard = Notification(self);
-            let result = ops.runtime_idle().await;
+            let result = crate::callback::future(ops.domain(), || ops.runtime_idle()).await;
             drop(guard);
             result?;
         }
@@ -1006,7 +1015,7 @@ impl RuntimePmDevice {
                 enum Next {
                     Out(Result<RpmOk, RpmError>),
                     Wait,
-                    Callback(Option<Arc<dyn RuntimePmOps>>),
+                    Callback(Option<TcbArc<dyn RuntimePmOps>>),
                 }
                 let next = {
                     let mut i = self.inner.lock();
@@ -1056,7 +1065,9 @@ impl RuntimePmDevice {
                 };
                 let guard = Transition(self);
                 let result = match &ops {
-                    Some(ops) => map_callback(ops.runtime_suspend().await),
+                    Some(ops) => map_callback(
+                        crate::callback::future(ops.domain(), || ops.runtime_suspend()).await,
+                    ),
                     None => Ok(()),
                 };
                 core::mem::forget(guard);
@@ -1140,7 +1151,7 @@ impl RuntimePmDevice {
                     Out(Result<RpmOk, RpmError>),
                     Wait,
                     ResumeParent(TcbArc<RuntimePmDevice>),
-                    Callback(Option<Arc<dyn RuntimePmOps>>),
+                    Callback(Option<TcbArc<dyn RuntimePmOps>>),
                 }
                 let now = self.env.now_ns();
                 let next = {
@@ -1208,7 +1219,9 @@ impl RuntimePmDevice {
                 };
                 let guard = Transition(self);
                 let result = match &ops {
-                    Some(ops) => map_callback(ops.runtime_resume().await),
+                    Some(ops) => map_callback(
+                        crate::callback::future(ops.domain(), || ops.runtime_resume()).await,
+                    ),
                     None => Ok(()),
                 };
                 core::mem::forget(guard);
@@ -1357,8 +1370,8 @@ impl fmt::Debug for ManualEnv {
     }
 }
 impl ManualEnv {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self {
+    pub fn new() -> TcbArc<Self> {
+        TcbArc::new(Self {
             inner: IrqSafeSpinLock::new(ManualInner::default()),
         })
     }

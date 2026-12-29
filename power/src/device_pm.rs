@@ -88,14 +88,14 @@
 //! of [`set_device_pm_parent`].
 
 extern crate alloc;
-use narf_lib::tcb_arena::TcbArc;
 
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::{TcbString, TcbVec};
+use narf_lib::tcb_arena::{TcbArc, TcbString, TcbVec};
 
 /// Suspend / resume handler signature. Driver-supplied,
 /// no-arg, no-state — handlers reach into their own per-device
@@ -117,6 +117,12 @@ pub type PmFn = fn() -> Result<(), DeviceSuspendError>;
 /// Handlers run on the boot CPU with interrupts gated — they MUST
 /// NOT schedule, sleep on the scheduler, or call back into power.
 pub trait DevicePmOps: Send + Sync {
+    /// The protection domain of the driver's state, which the core enters
+    /// around every callback ([`DomainId::FRAME`]: none). Asked once, when
+    /// the callbacks are registered.
+    fn domain(&self) -> DomainId {
+        DomainId::FRAME
+    }
     /// `.prepare` (`dpm_prepare`): run parents first, before any
     /// `suspend`. `Ok(true)` asks the core for direct-complete — leave
     /// this device runtime-suspended across the sleep transition,
@@ -445,6 +451,9 @@ pub struct DevicePmEntry {
     pub ops: Option<TcbArc<dyn DevicePmOps>>,
     /// The fn-pointer form's hibernation callbacks, if it has its own.
     pub hibernation: Option<HibernationFns>,
+    /// Entered around every callback: [`DevicePmOps::domain`], or what
+    /// [`register_device_pm_in_domain`] was given.
+    domain: DomainId,
     /// `dev->power.is_suspended` / `is_late_suspended` /
     /// `is_noirq_suspended`, shared by every snapshot of this
     /// registration.
@@ -454,6 +463,21 @@ pub struct DevicePmEntry {
     topo: Topology,
 }
 impl DevicePmEntry {
+    /// A registration, whose name and flags are shared memory whichever
+    /// domain registers: the fan-out, sysfs and another registration read
+    /// them.
+    fn new(name: &str, domain: DomainId, suspend: PmFn, resume: PmFn) -> Self {
+        narf_lib::sync::with_shared_alloc(|| Self {
+            name: String::from(name),
+            suspend,
+            resume,
+            ops: None,
+            hibernation: None,
+            domain,
+            phases: Default::default(),
+            topo: Topology::default(),
+        })
+    }
     /// One callback, timed when `pm_print_times` is on
     /// (`dpm_show_time`) and announced when `pm_debug_messages` is.
     fn run(&self, phase: Phase) -> Result<(), DeviceSuspendError> {
@@ -473,6 +497,7 @@ impl DevicePmEntry {
     }
 
     fn run_inner(&self, phase: Phase) -> Result<(), DeviceSuspendError> {
+        let _scope = crate::callback::scope(self.domain);
         if let Some(ops) = self.ops.as_ref() {
             return match phase {
                 Phase::Suspend => ops.suspend(),
@@ -509,6 +534,7 @@ impl DevicePmEntry {
     }
     /// `device_complete`: a fn-pointer registration has no `.complete`.
     fn complete(&self) {
+        let _scope = crate::callback::scope(self.domain);
         if let Some(ops) = self.ops.as_ref() {
             ops.complete();
         }
@@ -516,15 +542,18 @@ impl DevicePmEntry {
     /// `device_prepare`: a fn-pointer registration has no `.prepare`
     /// and never direct-completes.
     fn prepare(&self) -> Result<bool, DeviceSuspendError> {
+        let _scope = crate::callback::scope(self.domain);
         match self.ops.as_ref() {
             Some(ops) => ops.prepare(),
             None => Ok(false),
         }
     }
     fn runtime_suspended(&self) -> bool {
+        let _scope = crate::callback::scope(self.domain);
         self.ops.as_ref().is_some_and(|ops| ops.runtime_suspended())
     }
     fn may_wakeup(&self) -> bool {
+        let _scope = crate::callback::scope(self.domain);
         self.ops.as_ref().is_some_and(|ops| ops.may_wakeup())
     }
     fn flags(&self) -> u8 {
@@ -591,33 +620,25 @@ static REGISTRY: IrqSafeSpinLock<TcbVec<DevicePmEntry>> = IrqSafeSpinLock::new(T
 /// Registration order matters: earlier = closer-to-bus-root.
 /// Suspend runs in reverse; resume in forward order.
 pub fn register_device_pm(name: &str, suspend: PmFn, resume: PmFn) {
-    register_entry(DevicePmEntry {
-        name: String::from(name),
-        suspend,
-        resume,
-        ops: None,
-        hibernation: None,
-        phases: Default::default(),
-        topo: Topology::default(),
-    });
+    register_device_pm_in_domain(name, DomainId::FRAME, suspend, resume);
 }
-/// [`register_device_pm`] with the driver's own hibernation callbacks
-/// (a driver whose thaw must not resume, as amdgpu's does not).
+/// [`register_device_pm`] for a driver whose state is the memory of `domain`:
+/// both callbacks run there.
+pub fn register_device_pm_in_domain(name: &str, domain: DomainId, suspend: PmFn, resume: PmFn) {
+    register_entry(DevicePmEntry::new(name, domain, suspend, resume));
+}
+/// [`register_device_pm_in_domain`] with the driver's own hibernation
+/// callbacks (a driver whose thaw must not resume, as amdgpu's does not).
 pub fn register_device_pm_hibernation(
     name: &str,
+    domain: DomainId,
     suspend: PmFn,
     resume: PmFn,
     hibernation: HibernationFns,
 ) {
-    register_entry(DevicePmEntry {
-        name: String::from(name),
-        suspend,
-        resume,
-        ops: None,
-        hibernation: Some(hibernation),
-        phases: Default::default(),
-        topo: Topology::default(),
-    });
+    let mut entry = DevicePmEntry::new(name, domain, suspend, resume);
+    entry.hibernation = Some(hibernation);
+    register_entry(entry);
 }
 /// Add or replace `entry`. A replaced registration keeps its topology; a
 /// registration made in a probe also acts for the probed device.
@@ -647,7 +668,12 @@ fn register_entry(mut entry: DevicePmEntry) {
 /// The trait object is stored as `TcbArc<dyn DevicePmOps>`; the
 /// fan-out clones a fresh `Arc` before invoking the callback so
 /// the registry lock isn't held across the device call.
+///
+/// The fan-out clones and drops `ops` under its own rights, so a driver that
+/// registers from its own domain builds it with
+/// `narf_lib::sync::shared_arc`.
 pub fn register_device_pm_ops(name: &str, ops: TcbArc<dyn DevicePmOps>) {
+    narf_memory::debug_assert_shared(&*ops);
     // Stub fn-pointers that should never be called — the trait
     // takes precedence in the fan-out.
     fn unreachable_suspend() -> Result<(), DeviceSuspendError> {
@@ -656,15 +682,9 @@ pub fn register_device_pm_ops(name: &str, ops: TcbArc<dyn DevicePmOps>) {
     fn unreachable_resume() -> Result<(), DeviceSuspendError> {
         Err(DeviceSuspendError::DriverError)
     }
-    register_entry(DevicePmEntry {
-        name: String::from(name),
-        suspend: unreachable_suspend,
-        resume: unreachable_resume,
-        ops: Some(ops),
-        hibernation: None,
-        phases: Default::default(),
-        topo: Topology::default(),
-    });
+    let mut entry = DevicePmEntry::new(name, ops.domain(), unreachable_suspend, unreachable_resume);
+    entry.ops = Some(ops);
+    register_entry(entry);
 }
 
 /// Apply `f` to the registration `name`; `false` when there is none.
@@ -1705,3 +1725,57 @@ fn smoke_device_pm_logs_a_failed_resume() -> narf_kernel_test::TestResult {
     TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!("power", smoke_device_pm_logs_a_failed_resume);
+
+/// The callbacks of a driver run, and its object is dropped, in the domain
+/// that it declares, whoever starts the transition.
+#[cfg(feature = "kernel-test")]
+fn smoke_device_pm_callbacks_run_in_their_domain() -> narf_kernel_test::TestResult {
+    use core::sync::atomic::{AtomicU8, Ordering};
+    use narf_kernel_test::TestResult;
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+
+    static SUSPENDED_IN: AtomicU8 = AtomicU8::new(0);
+    static DROPPED_IN: AtomicU8 = AtomicU8::new(0);
+    const DRIVER: DomainId = DomainId::DRIVER_3;
+    struct Dev;
+    impl DevicePmOps for Dev {
+        fn domain(&self) -> DomainId {
+            DRIVER
+        }
+        fn suspend(&self) -> Result<(), DevicePmError> {
+            SUSPENDED_IN.store(narf_arch::current_domain_byte(), Ordering::Release);
+            Ok(())
+        }
+        fn resume(&self) -> Result<(), DevicePmError> {
+            Ok(())
+        }
+    }
+    impl Drop for Dev {
+        fn drop(&mut self) {
+            DROPPED_IN.store(narf_arch::current_domain_byte(), Ordering::Release);
+        }
+    }
+    SUSPENDED_IN.store(0, Ordering::Release);
+    DROPPED_IN.store(0, Ordering::Release);
+    let _isolated = __test_isolate_registry();
+    let _caller = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+    {
+        let _driver = BuiltinDomainScope::enter(DRIVER);
+        register_device_pm_ops("in-domain", TcbArc::new(Dev));
+    }
+    let suspended = suspend_all_devices().ok();
+    let resumed = resume_all_devices().ok();
+    unregister_device_pm("in-domain");
+    if !suspended || !resumed {
+        return TestResult::Fail("the transition failed");
+    }
+    if SUSPENDED_IN.load(Ordering::Acquire) != DRIVER.raw() {
+        return TestResult::Fail("a suspend callback ran with its caller's rights");
+    }
+    if DROPPED_IN.load(Ordering::Acquire) != DRIVER.raw() {
+        return TestResult::Fail("a driver's callbacks were dropped with the caller's rights");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+narf_kernel_test::kernel_test_in!("power", smoke_device_pm_callbacks_run_in_their_domain);

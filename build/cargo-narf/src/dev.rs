@@ -20533,7 +20533,9 @@ mod dma_addr_source_guard {
             let Some(name) = bound_name(stmt) else {
                 continue;
             };
-            let dirty = device(stmt) || tainted.iter().any(|t| mentions(stmt, t));
+            // The value alone: `let a = other;` names `a` and does not read it.
+            let value = stmt.split_once('=').map_or("", |(_, value)| value);
+            let dirty = device(value) || tainted.iter().any(|t| mentions(value, t));
             tainted.retain(|t| *t != name);
             if dirty && !SANCTIONED.iter().any(|k| stmt.contains(k)) {
                 tainted.push(name);
@@ -20552,6 +20554,13 @@ mod dma_addr_source_guard {
         assert_eq!(device_addresses_used_as_physical(bad).len(), 1);
         let direct = concat!("let p = PhysAddr", "::new(buf.dma_addr", "_at(8).raw());");
         assert_eq!(device_addresses_used_as_physical(direct).len(), 1);
+        // A new binding made from the old one is still the device's address.
+        let rebound = concat!(
+            "let a = buf.dma_addr",
+            "().raw(); let a = a + 16; PhysAddr",
+            "::new(a);",
+        );
+        assert_eq!(device_addresses_used_as_physical(rebound).len(), 1);
         // The name means something else in the next function, after a new
         // binding, and as a field.
         for good in [

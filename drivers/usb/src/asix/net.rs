@@ -32,7 +32,7 @@ use core::task::{Poll, Waker};
 use narf_lib::tcb_arena::{TcbArc, TcbVec, TcbWeak};
 
 use narf_drivers_net_core::publish::{self, IfName, LinkSample};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
 use narf_lib::waker_list::WakerList;
 use narf_net::iface::{self, DeviceConfig, DeviceControl};
 use narf_net::nic::{
@@ -213,7 +213,8 @@ pub struct Port {
     permanent: [u8; 6],
     ifname: IfName,
     wanted: IrqSafeSpinLock<Wanted>,
-    requests: IrqSafeSpinLock<VecDeque<Arc<Request>>>,
+    /// Asked for from the control path, in its own domain.
+    requests: SharedRegistryLock<VecDeque<Arc<Request>>>,
     /// There is something for the control task.
     control: Wakers,
     /// Something changed that decides whether transfers run.
@@ -243,7 +244,8 @@ pub struct Port {
     told: AtomicU8,
 
     /// The frames to be sent, the first of them maybe on its way.
-    frames: IrqSafeSpinLock<VecDeque<Frame>>,
+    /// Filled by the network stack in its domain, sent by the port's task.
+    frames: SharedRegistryLock<VecDeque<Frame>>,
     txq: TcbArc<TxQueue>,
     pub selftest: selftest::Listener,
     pub troubles: Troubles,
@@ -545,7 +547,7 @@ impl Port {
     }
 
     fn request(&self, ask: Ask) -> Arc<Request> {
-        let request = Arc::new(Request {
+        let request = shared_arc(Request {
             ask,
             answer: IrqSafeSpinLock::new(None),
             answered: Wakers::new(),
@@ -1395,7 +1397,7 @@ pub fn publish_port(chip: Chip, place: Option<Place>, bus_info: String) -> TcbAr
             up: true,
             ..wanted.clone()
         }),
-        requests: IrqSafeSpinLock::new(VecDeque::new()),
+        requests: SharedRegistryLock::new(VecDeque::new()),
         control: Wakers::new(),
         state: Wakers::new(),
         sending: Wakers::new(),
@@ -1412,7 +1414,7 @@ pub fn publish_port(chip: Chip, place: Option<Place>, bus_info: String) -> TcbAr
         // NETIF_MSG_DRV | NETIF_MSG_PROBE | NETIF_MSG_LINK
         msglevel: AtomicU32::new(7),
         told: AtomicU8::new(0),
-        frames: IrqSafeSpinLock::new(VecDeque::new()),
+        frames: SharedRegistryLock::new(VecDeque::new()),
         txq: TxQueue::new(TxQueueGeometry {
             ring_len: most + 1,
             max_frame_descs: 1,

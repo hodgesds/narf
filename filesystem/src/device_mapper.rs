@@ -33,7 +33,6 @@ use narf_block::{
     encrypted::EncryptedBlockDevice,
     registry::{BlockDeviceSync, BlockIoError},
 };
-use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 
@@ -42,6 +41,7 @@ mod live;
 
 pub use control::Control;
 use live::LiveDevice;
+use narf_lib::tcb_arena::TcbArc;
 
 /// Linux registers device-mapper dynamically; NARF uses the first number of
 /// the dynamic block range, as an ordinary Linux boot gets.
@@ -260,9 +260,9 @@ fn publish(
         }
         None => (0..MAX_MINORS).find(|n| free(*n)).ok_or(FsError::NoSpace)?,
     };
-    let registry_name = *NAMES
-        .lock()
-        .get_or_insert_with(minor, || Box::leak(format!("dm-{minor}").into_boxed_str()));
+    let registry_name = *NAMES.lock().get_or_insert_with(minor, || {
+        narf_lib::shared_alloc::shared_static_str(&format!("dm-{minor}"))
+    });
     if narf_block::find_block_device(registry_name).is_some() {
         return Err(FsError::AlreadyExists);
     }
@@ -361,7 +361,7 @@ pub fn activate_boot_root(
         return Err(BlockIoError::DeviceRemoved);
     }
     let device = TableDevice::new(entry.dev.clone(), entry.name, backing_dev, entry.dev_id);
-    let table = Arc::new(Table::from_crypt(crypt, device));
+    let table = narf_lib::sync::shared_arc(Table::from_crypt(crypt, device));
     let live = LiveDevice::new();
     live.bind(table.clone(), false)
         .map_err(|_| BlockIoError::DriverError)?;

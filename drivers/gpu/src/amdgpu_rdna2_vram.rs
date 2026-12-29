@@ -184,7 +184,7 @@ impl Engine {
             state.kick()
         };
         if start {
-            narf_scheduler::spawn(self.clone().drain());
+            crate::domain::spawn(self.clone().drain());
         }
     }
     fn enqueue(

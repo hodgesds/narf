@@ -39,6 +39,7 @@
 extern crate alloc;
 
 use alloc::format;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -48,11 +49,11 @@ use narf_filesystem::sysfs::{
     kobject_emit_uevent, kobject_emit_uevent_env, Kobject,
 };
 use narf_filesystem::uevent::UeventAction;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::cable::Cable;
 use crate::fwnode::relative_link;
-use narf_lib::tcb_arena::TcbArc;
 
 // ── Event sink (subscriber) ────────────────────────────────────────
 
@@ -100,7 +101,8 @@ pub trait ExtconDevice: Send + Sync {
 ///
 /// Linux analogue: `extcon_dev_list` (a kernel-linked list in
 /// `drivers/extcon/extcon.c`).
-pub static REGISTRY: IrqSafeSpinLock<Vec<Arc<dyn ExtconDevice>>> = IrqSafeSpinLock::new(Vec::new());
+pub static REGISTRY: SharedRegistryLock<Vec<Arc<dyn ExtconDevice>>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Register an extcon device, making it visible to the rest of the
 /// kernel and publishing it as `/sys/class/extcon/extcon<N>`.
@@ -113,6 +115,10 @@ pub fn register(dev: Arc<dyn ExtconDevice>) {
 /// [`register`] below the provider's device node, which then holds the
 /// class device in its `extcon/` directory and is its `device` link.
 pub fn register_with_parent(dev: Arc<dyn ExtconDevice>, parent: Option<TcbArc<Kobject>>) {
+    // Notified by its driver, read by sysfs and by the consumers of its
+    // cables, each in its own domain.
+    narf_memory::debug_assert_shared(&*dev);
+    let _shared = SharedAllocScope::enter();
     REGISTRY.lock().push(dev.clone());
     let stale = take_stale();
     let id = {
@@ -258,7 +264,7 @@ struct ClassEntry {
     node: Option<TcbArc<Kobject>>,
 }
 
-static DEVICES: IrqSafeSpinLock<Vec<ClassEntry>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<ClassEntry>> = SharedRegistryLock::new(Vec::new());
 
 /// Whether `a` and `b` are the same device object.
 fn same(a: &dyn ExtconDevice, b: &dyn ExtconDevice) -> bool {
@@ -344,11 +350,7 @@ fn state_show(dev: &dyn ExtconDevice) -> String {
 /// `device_register` of `extcon<id>`: the node with `uevent` (empty: no
 /// device number, no named type), `subsystem`, `device`, `name`, `state`
 /// and the `cable.<i>` groups, the class link, then `KOBJ_ADD`.
-fn publish(
-    dev: &Arc<dyn ExtconDevice>,
-    id: u32,
-    parent: Option<&TcbArc<Kobject>>,
-) -> TcbArc<Kobject> {
+fn publish(dev: &Arc<dyn ExtconDevice>, id: u32, parent: Option<&TcbArc<Kobject>>) -> TcbArc<Kobject> {
     let class = class_dir();
     // get_device_parent: the parent's `extcon/` glue directory.
     let container = match parent {

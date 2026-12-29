@@ -725,7 +725,7 @@ pub(crate) fn hwmon_register(
     if !narf_bus::driver_match::module_device_live(owner, dev) {
         return Err(ENODEV);
     }
-    let device = Arc::new(ModuleHwmon {
+    let device = narf_lib::sync::shared_arc(ModuleHwmon {
         name: narf_lib::tcb_arena::TcbString::copy_from_str(&info.name),
         labels: info.labels.iter().map(|(l, v)| (intern(l), *v)).collect(),
         ch: OpChannel::new(owner, dev, callback, cookie),

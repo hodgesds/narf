@@ -27,7 +27,6 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_block::registry::{BlockDeviceSync, BlockIoError};
@@ -36,6 +35,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::zram::{ZramError, ZramStats, ZramStore};
 
 use crate::{FileOps, FsError, FsFuture, IoctlContext, Stat};
+use narf_lib::tcb_arena::TcbArc;
 
 const PAGE: usize = 4096;
 /// Block major. Linux takes a free one at load time; this one is free here.
@@ -148,7 +148,7 @@ pub fn add() -> Result<u32, FsError> {
         let mut names = NAMES.lock();
         while names.len() <= number as usize {
             let name = format!("zram{}", names.len());
-            names.push(Box::leak(name.into_boxed_str()));
+            names.push(narf_lib::shared_alloc::shared_static_str(&name));
         }
         let device = TcbArc::new(ZramDevice {
             number,
@@ -183,9 +183,7 @@ pub fn remove(number: u32) -> Result<(), FsError> {
     narf_block::unregister_block_device(device.name);
     crate::sysfs::refresh_block_devices();
     // Last: until here, `add` must not take the number.
-    DEVICES
-        .lock()
-        .retain(|other| !TcbArc::ptr_eq(other, &device));
+    DEVICES.lock().retain(|other| !TcbArc::ptr_eq(other, &device));
     Ok(())
 }
 

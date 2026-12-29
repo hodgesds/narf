@@ -244,8 +244,8 @@ impl core::fmt::Debug for Navi48Pm {
     }
 }
 impl Navi48Pm {
-    pub(crate) fn new(runpm: i32, mode: Mode, backend: Box<dyn Backend>) -> Arc<Self> {
-        Arc::new(Self {
+    pub(crate) fn new(runpm: i32, mode: Mode, backend: Box<dyn Backend>) -> TcbArc<Self> {
+        TcbArc::new(Self {
             runpm,
             mode,
             backend,
@@ -276,6 +276,9 @@ impl Navi48Pm {
     }
 }
 impl RuntimePmOps for Navi48Pm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        crate::domain::GRAPHICS
+    }
     /// amdgpu_pmops_runtime_idle: checks, then pm_runtime_autosuspend.
     fn runtime_idle(&self) -> RpmFuture<'_> {
         Box::pin(async {
@@ -445,7 +448,8 @@ pub async unsafe fn register(runpm: i32, console_on_gpu: bool) -> Option<Mode> {
         return Some(mode);
     }
     let ops = Navi48Pm::new(runpm, mode, Box::new(Hardware { pci, authority }));
-    let env: Arc<dyn RpmEnv> = Arc::new(SchedulerEnv);
+    let env: narf_lib::tcb_arena::TcbArc<dyn RpmEnv> =
+        narf_lib::tcb_arena::TcbArc::new(SchedulerEnv);
     let node = narf_power::runtime_pm_pci::register_pci_device(
         "amdgpu-navi48",
         authority,

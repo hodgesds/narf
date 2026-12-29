@@ -5094,7 +5094,8 @@ fn map_nvme_err(e: NvmeError) -> BlockError {
 
 // ── PCI driver-match registration ─────────────────────────────────────
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::SharedAllocScope;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 /// QEMU NVMe vendor / device IDs (Red Hat / NVMe controller).
 pub const QEMU_NVME_VENDOR: u16 = 0x1B36;
@@ -5295,8 +5296,8 @@ const _: () = {
 /// position (slots are only appended or replaced in place). Held only long
 /// enough to copy a `&'static` slot reference out — NEVER across a device
 /// round-trip. See [`InstalledController`].
-static CONTROLLERS: IrqSafeSpinLock<Vec<&'static InstalledController>> =
-    IrqSafeSpinLock::new(Vec::new());
+static CONTROLLERS: SharedRegistryLock<Vec<&'static InstalledController>> =
+    SharedRegistryLock::new(Vec::new());
 
 fn controller_bdf(ctrl: &Controller) -> Option<narf_bus::PcieAddr> {
     match ctrl.device?.addr {
@@ -5420,6 +5421,12 @@ pub struct ControllerGuard {
     /// one that wanted this controller would spin on top of the holder's
     /// stack until `GATE_STALL_FAIL_MS` (`sleep_pumps::NestedBlock`).
     _nested: narf_scheduler::sleep_pumps::NestedBlock,
+    /// What a holder puts into the controller (its queues after a reset, its
+    /// namespaces after a rescan, the published I/O path) is used in every
+    /// protection domain that submits, so it is shared memory whichever
+    /// domain the holder is in: an `NVME_IOCTL_RESET` runs in the device
+    /// file's. A field, so that `Drop` below still publishes inside it.
+    _shared: SharedAllocScope,
 }
 
 impl ControllerGuard {
@@ -5428,6 +5435,7 @@ impl ControllerGuard {
         Self {
             slot,
             _nested: narf_scheduler::sleep_pumps::block_nested(),
+            _shared: SharedAllocScope::enter(),
         }
     }
 }
@@ -5806,6 +5814,8 @@ const NVME_SYNC_SCRATCH_BYTES: usize = 128 * 1024;
 /// the largest size, then to one page; transfers are then split to that size.
 /// The caller holds `slot`'s gate, which is what serialises the contents.
 fn slot_scratch(slot: &InstalledController) -> Option<&'static DmaBuffer> {
+    // The slot keeps it for every later caller.
+    let _shared = SharedAllocScope::enter();
     let mut g = slot.scratch.lock();
     if g.is_none() {
         *g = dma_alloc_coherent(&slot.dma, NVME_SYNC_SCRATCH_BYTES, DomainId::DRIVER_1)
@@ -6413,6 +6423,9 @@ fn register_queue_stats_proc() {
 /// each behind the registry's `narf.disks` guard), the bound-driver record,
 /// device PM, and the `/dev/nvme<C>` controller node.
 fn register_controller(instance: u32, device: narf_bus::BusDevice, cap: Cap<BusDeviceCap, Write>) {
+    // A rescan ioctl registers from the device file's domain; the registries
+    // are read and called from all.
+    let _shared = SharedAllocScope::enter();
     let bus_path = match device.addr {
         narf_bus::BusAddr::Pcie(a) => ns::bdf_string(a),
         _ => alloc::string::String::new(),
@@ -7583,7 +7596,7 @@ pub fn register_pci_driver() {
 
 /// Controllers [`reset_prepare`] stopped, which [`reset_done`] rebuilds
 /// (one already suspended by system PM stays to PM).
-static RESET_PREPARED: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+static RESET_PREPARED: SharedRegistryLock<Vec<u32>> = SharedRegistryLock::new(Vec::new());
 
 /// `pci_error_handlers::reset_prepare` (Linux `nvme_reset_prepare` →
 /// `nvme_disable_prepare_reset(dev, false)` + `nvme_sync_queues`): stop

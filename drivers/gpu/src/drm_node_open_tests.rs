@@ -209,3 +209,73 @@ fn drm_master_ioctls_check_the_caller() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/gpu/drm/node", drm_master_ioctls_check_the_caller);
+
+/// A buffer is made and mapped by the driver in the graphics domain. The
+/// process keeps the mapping, and ends it with the rights of a system call.
+fn drm_mapping_is_shared_memory() -> TestResult {
+    use crate::drm_uapi::{
+        DrmModeCreateDumbUapi, DrmModeMapDumbUapi, DRM_IOCTL_MODE_CREATE_DUMB,
+        DRM_IOCTL_MODE_MAP_DUMB,
+    };
+    use narf_lib::id::DomainId;
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+
+    let index = register_card();
+    let _caller = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+    let Some(file) = DriDir
+        .lookup(&alloc::format!("card{index}"))
+        .and_then(open_node)
+    else {
+        return TestResult::Fail("the test card did not open");
+    };
+    if !narf_memory::is_shared(&*file) {
+        return TestResult::Fail("an open DRM file is the driver's own memory");
+    }
+    let mut create = DrmModeCreateDumbUapi {
+        height: 32,
+        width: 64,
+        bpp: 32,
+        ..Default::default()
+    };
+    if file
+        .ioctl(
+            DRM_IOCTL_MODE_CREATE_DUMB,
+            core::ptr::from_mut(&mut create) as usize,
+        )
+        .is_err()
+    {
+        return TestResult::Fail("CREATE_DUMB");
+    }
+    let mut map = DrmModeMapDumbUapi {
+        handle: create.handle,
+        ..Default::default()
+    };
+    if file
+        .ioctl(
+            DRM_IOCTL_MODE_MAP_DUMB,
+            core::ptr::from_mut(&mut map) as usize,
+        )
+        .is_err()
+    {
+        return TestResult::Fail("MAP_DUMB");
+    }
+    let len = create.size as usize;
+    let Ok(backing) = file.mmap_backing(map.offset, len) else {
+        return TestResult::Fail("mmap");
+    };
+    let owner_shared = backing
+        .lifetime
+        .as_ref()
+        .is_some_and(|owner| narf_memory::is_shared(&**owner));
+    let list_shared = narf_memory::is_shared(backing.frames.as_slice());
+    let frames_shared = file
+        .mmap_frames(map.offset, len)
+        .is_ok_and(|frames| narf_memory::is_shared(frames.as_slice()));
+    drop(file);
+    drop(backing);
+    if !owner_shared || !list_shared || !frames_shared {
+        return TestResult::Fail("a DRM mapping holds the driver's own memory");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/gpu/drm/node", drm_mapping_is_shared_memory);

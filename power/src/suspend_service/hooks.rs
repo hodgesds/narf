@@ -70,10 +70,9 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
-use narf_lib::tcb_arena::TcbArc;
 
 use narf_crypto::aead::{chacha20_poly1305_open, chacha20_poly1305_seal};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_lib::tcb_arena::TcbVec;
 use zeroize::Zeroizing;
 
@@ -81,6 +80,7 @@ use super::custody::Secret32;
 use super::format::{ImageStore, TAG_LEN};
 use super::image::{derive_hook_anchor_key, derive_hook_key};
 use super::{ServiceError, TrustedImage};
+use narf_lib::tcb_arena::TcbArc;
 
 /// Maximum state one hook may seal per mode per suspend
 /// (design §5.2 rule 3: hook state is small by definition).
@@ -492,13 +492,14 @@ impl<'a> RegionCursor<'a> {
 
 // ── Registry ─────────────────────────────────────────────────────────
 
-static HOOK_REGISTRY: IrqSafeSpinLock<TcbVec<TcbArc<dyn SuspendStateHook>>> =
-    IrqSafeSpinLock::new(TcbVec::new());
+static HOOK_REGISTRY: SharedRegistryLock<TcbVec<TcbArc<dyn SuspendStateHook>>> =
+    SharedRegistryLock::new(TcbVec::new());
 
 /// Register (or replace, by name) a suspend state hook. Follows the
 /// `system_pm` registry shape: idempotent re-registration by name,
 /// registration order preserved (it defines fan-out order).
 pub fn register_suspend_state_hook(hook: TcbArc<dyn SuspendStateHook>) {
+    narf_memory::debug_assert_shared(&*hook);
     let mut registry = HOOK_REGISTRY.lock();
     if let Some(slot) = registry.iter_mut().find(|h| h.name() == hook.name()) {
         *slot = hook;

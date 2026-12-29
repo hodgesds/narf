@@ -39,9 +39,7 @@
 //! (which `sync`, `fsync` and unmount issue) or when the MTD device
 //! goes, not on the last close.
 
-use alloc::boxed::Box;
 use alloc::format;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -50,7 +48,7 @@ use narf_lib::tcb_arena::{TcbArc, TcbVec};
 use narf_block::registry::{
     register_block_device, unregister_block_device, BlockCaps, BlockDeviceSync, BlockIoError,
 };
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_scheduler::device_lock::DeviceLock;
 
 use crate::{MtdError, MtdInfo, MtdType, MTD_NO_ERASE, MTD_WRITEABLE};
@@ -296,7 +294,7 @@ struct Disk {
     name: &'static str,
 }
 
-static DISKS: IrqSafeSpinLock<TcbVec<Disk>> = IrqSafeSpinLock::new(TcbVec::new());
+static DISKS: SharedRegistryLock<Vec<Disk>> = SharedRegistryLock::new(Vec::new());
 
 /// `mtdblock_add_mtd()`: register `mtdblockN` for a new MTD device.
 pub(crate) fn device_added(mtd: &Arc<MtdInfo>) {
@@ -316,7 +314,7 @@ pub(crate) fn device_added(mtd: &Arc<MtdInfo>) {
     // Registry names are 'static; a device index comes back only
     // after its device went, so this leaks one short string per
     // re-registration.
-    let name: &'static str = Box::leak(String::into_boxed_str(format!("mtdblock{index}")));
+    let name: &'static str = narf_lib::shared_alloc::shared_static_str(&format!("mtdblock{index}"));
     {
         let mut disks = DISKS.lock();
         if disks.iter().any(|d| Arc::ptr_eq(&d.mtd, mtd)) {

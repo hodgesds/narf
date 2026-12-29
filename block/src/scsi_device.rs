@@ -17,7 +17,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use narf_lib::shared_alloc::shared_clone;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::disk_policy;
 use crate::scsi::{self, STATUS_CHECK_CONDITION};
@@ -44,7 +46,6 @@ pub mod host_status {
     pub const DID_TRANSPORT_DISRUPTED: u8 = 0x0e;
 }
 use host_status::{DID_NO_CONNECT, DID_OK};
-use narf_lib::tcb_arena::TcbArc;
 
 /// A command's data and which way it goes.
 #[derive(Debug)]
@@ -667,8 +668,11 @@ pub const DEFAULT_SG_TIMEOUT_MS: u32 = 60_000;
 
 /// Register a logical unit (`scsi_sysfs_add_sdev`).
 pub fn add(info: ScsiInfo, transport: Arc<dyn ScsiTransport>) -> TcbArc<ScsiDevice> {
+    // Found by the block worker or an ioctl of the family that scanned the
+    // bus, and used by `/dev/sg`, sysfs and every opener of the disk.
+    narf_memory::debug_assert_shared(&*transport);
     let device = TcbArc::new(ScsiDevice {
-        info,
+        info: shared_clone(&info),
         transport,
         gone: AtomicBool::new(false),
         sg_timeout: AtomicU32::new(0),

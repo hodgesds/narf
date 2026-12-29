@@ -45,7 +45,7 @@ use narf_filesystem::sysfs::{
     get_or_create_child, kobject_add_attr, kobject_add_writable_attr, Kobject,
 };
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_power::runtime_pm::RpmStatus;
 use narf_power::runtime_pm_sysfs::{self, RpmSysfsState, RuntimePmSysfs};
 
@@ -121,7 +121,7 @@ impl Entry {
     }
 }
 
-static DEVICES: IrqSafeSpinLock<Vec<Entry>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<Entry>> = SharedRegistryLock::new(Vec::new());
 
 fn key_of(dev: &UsbDev) -> (u8, u8, u64) {
     (dev.controller, dev.slot, dev.generation)

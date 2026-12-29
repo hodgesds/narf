@@ -131,7 +131,7 @@ impl Fake {
 /// A registered fake device, removed on drop.
 struct Dev {
     df: TcbArc<Devfreq>,
-    fake: Arc<Fake>,
+    fake: TcbArc<Fake>,
 }
 
 impl Drop for Dev {
@@ -165,8 +165,8 @@ impl Dev {
     }
 }
 
-fn fake(table: &Arc<OppTable>, initial: u64) -> Arc<Fake> {
-    Arc::new(Fake {
+fn fake(table: &Arc<OppTable>, initial: u64) -> TcbArc<Fake> {
+    TcbArc::new(Fake {
         table: table.clone(),
         freq: AtomicU64::new(initial),
         targets: AtomicU32::new(0),
@@ -841,7 +841,7 @@ fn smoke_devfreq_passive_follows_parent() -> TestResult {
     {
         return TestResult::Fail("a CPU follower without cpufreq must be -EPROBE_DEFER");
     }
-    set_cpufreq_source(Some(Arc::new(OneCpu(table(&[500, 1000, 2000])))));
+    set_cpufreq_source(Some(TcbArc::new(OneCpu(table(&[500, 1000, 2000])))));
     let added = add_with("devfreq-t-cpu", &ct, "passive", profile(10), cpu(), None);
     let Ok(cf) = added else {
         set_cpufreq_source(None);

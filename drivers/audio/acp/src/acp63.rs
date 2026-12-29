@@ -314,6 +314,10 @@ impl Controller {
 /// post-`init` baseline.
 struct AcpSystemPm;
 impl narf_power::device_pm::DevicePmOps for AcpSystemPm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_drivers_sound::domain::SOUND
+    }
+
     fn suspend(&self) -> Result<(), narf_power::device_pm::DevicePmError> {
         use narf_power::device_pm::DeviceSuspendError as E;
         let dev = CONTROLLER.lock().as_ref().map(|(dev, _)| dev.clone());
@@ -351,6 +355,10 @@ struct AcpRuntimePm {
     dev: Arc<Controller>,
 }
 impl narf_power::runtime_pm::RuntimePmOps for AcpRuntimePm {
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_drivers_sound::domain::SOUND
+    }
+
     fn runtime_suspend(&self) -> narf_power::runtime_pm::RpmFuture<'_> {
         let dev = self.dev.clone();
         Box::pin(async move {
@@ -726,7 +734,7 @@ fn probe_63(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), narf
     };
     let card = narf_drivers_sound::register_hardware_card_at(
         info,
-        Arc::new(Card(dev.clone())),
+        narf_lib::sync::shared_arc(Card(dev.clone())),
         Some(device.addr),
     );
     *CONTROLLER.lock() = Some((dev.clone(), card));

@@ -24,6 +24,7 @@
 //! `kernel_syscall_entry` through a synthetic `AbiCtx`.
 
 use crate::abi_test_support::*;
+use narf_lib::tcb_arena::TcbArc;
 
 // Wire values not in the shared harness set.
 
@@ -2368,9 +2369,7 @@ fn smoke_abi_fsx2_recursive_bind_preserves_descendant_mounts_pos() -> TestResult
             let root: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
                 narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new("rbind-root"));
             let child: narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance> =
-                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new(
-                    "rbind-child",
-                ));
+                narf_lib::tcb_arena::TcbArc::new(narf_filesystem::VirtiofsMount::new("rbind-child"));
             if ns.mount_arc(&auth, "/abi-rbind-source", root).is_err()
                 || ns
                     .mount_arc(&auth, "/abi-rbind-source/sys/fs/cgroup", child)
@@ -2898,11 +2897,7 @@ fn smoke_abi_fsx2_mount_listings_print_linux_fs_types() -> TestResult {
             ),
             ("/abi-fstn-fuse", fuse("portal"), "fuse.portal"),
             ("/abi-fstn-fuse-plain", fuse("fuse"), "fuse"),
-            (
-                "/abi-fstn-ovl",
-                narf_lib::tcb_arena::TcbArc::new(overlay),
-                "overlay",
-            ),
+            ("/abi-fstn-ovl", narf_lib::tcb_arena::TcbArc::new(overlay), "overlay"),
             // The session overlay over an installed root stands in for it.
             ("/abi-fstn-rootov", root_overlay, "btrfs"),
         ];
@@ -4001,10 +3996,7 @@ fn smoke_abi_fsx2_statmount_reports_fs_type_and_subtype_apart() -> TestResult {
             narf_lib::tcb_arena::TcbArc::new(narf_filesystem::fuse_conn::FuseFs::new(subtype, conn))
                 as narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>
         };
-        let fixtures: [(
-            &str,
-            narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>,
-        ); 3] = [
+        let fixtures: [(&str, narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>); 3] = [
             ("/abi-smst-portal", fuse("portal")),
             ("/abi-smst-fuse", fuse("fuse")),
             (

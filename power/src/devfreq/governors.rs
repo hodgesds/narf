@@ -14,7 +14,6 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbArc;
 
@@ -372,7 +371,7 @@ async fn cpufreq_unregister(df: &TcbArc<Devfreq>) {
 /// under the child's lock taken inside the parent's.
 fn devfreq_register(df: &TcbArc<Devfreq>, parent: &TcbArc<Devfreq>) {
     let weak = TcbArc::downgrade(df);
-    let id = parent.register_transition_notifier(Arc::new(move |t, freqs| {
+    let id = parent.register_transition_notifier(TcbArc::new(move |t, freqs| {
         let weak = weak.clone();
         Box::pin(async move {
             let follow = match t {

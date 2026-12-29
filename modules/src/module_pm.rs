@@ -46,13 +46,14 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, Ordering};
-use narf_lib::tcb_arena::TcbArc;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_power::device_pm::DevicePmError;
 use narf_power::system_pm::{AsyncSystemPm, SystemPmFuture, SystemSleepState};
+use narf_lib::tcb_arena::TcbArc;
 
 /// The module's device PM callback.
 pub type ModulePmFn = extern "C" fn(cookie: u64, event: u32, arg: u32) -> i32;
