@@ -2219,7 +2219,7 @@ impl CeTargetFake {
         self.pipes[idx].rx_next = self.pipes[idx].rx_next.wrapping_add(1);
         // Publish before the interrupt: the host reads the payload
         // only after the status length is visible.
-        super::hal::dma_wmb();
+        super::super::hal::dma_wmb();
         super::super::ce::raise_ce(1 << ce);
         true
     }

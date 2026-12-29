@@ -1648,11 +1648,8 @@ impl VirtioGpuPci {
         if !late() {
             return Ok(());
         }
-        // As in `submit`: a cursor pump that flushes on this CPU must see that
-        // the gate is held here.
-        let prev_submit_cpu = self
-            .req_gate_submit_cpu
-            .swap(narf_lib::percpu::current_cpu(), Ordering::Relaxed);
+        // As in `submit`: a cursor pump that runs meanwhile finds the gate held
+        // here and skips its flush.
         let returned = narf_scheduler::responsive_spin_until(
             || {
                 self.reap_fenced_locked();
@@ -1660,8 +1657,6 @@ impl VirtioGpuPci {
             },
             narf_time::Deadline::after_ms(1_000),
         );
-        self.req_gate_submit_cpu
-            .store(prev_submit_cpu, Ordering::Relaxed);
         if returned {
             Ok(())
         } else {
