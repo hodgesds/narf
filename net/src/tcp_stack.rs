@@ -1042,7 +1042,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
     let mut sent_to = None;
     {
         use crate::ip_local::{handle_martian, martian, Martian};
-        let decided = ctx.packet();
+        let mut decided = ctx.packet();
         if let Some((ip, _)) = parse_ipv4(decided) {
             // `ip_route_input_slow` → `martian_source` /
             // `martian_destination`, then `fib_validate_source`, for local
@@ -1058,6 +1058,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
                 return;
             }
             let mut source_route = SourceRoute::Nothing;
+            let mut options = Default::default();
             // `ip_rcv_options`.
             if decided[0] & 0x0f > 5 {
                 let arrival = crate::ip_srr::Arrival {
@@ -1067,11 +1068,18 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
                     mark: ctx.mark,
                     about: ctx.ct.as_ref(),
                 };
-                let Some((way, now)) = crate::ip_srr::receive(&arrival, decided) else {
+                let mut packet = decided.to_vec();
+                let Some(received) = crate::ip_srr::receive(&arrival, &mut packet) else {
                     return;
                 };
-                source_route = way;
-                sent_to = Some(now).filter(|now| *now != dst);
+                source_route = received.way;
+                options = received.options;
+                sent_to = Some(received.dst).filter(|now| *now != dst);
+                if options.changed {
+                    // The packet says that it was here.
+                    ctx.packet_mut().copy_from_slice(&packet);
+                    decided = ctx.packet();
+                }
             }
             if !crate::ip_input_rules::takes(to_ns, to_dev, eth.dst, decided) {
                 return;
@@ -1090,6 +1098,7 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
                     frag_max_size: ctx.frag_max_size,
                     ct: ctx.ct.clone(),
                     source_route,
+                    options,
                     to_all,
                 };
                 crate::ip_forward::try_forward_from(to_ns, to_dev, decided, passing);
@@ -1242,11 +1251,10 @@ fn local_deliver_finish(
         Some(t) => t,
         None => return,
     };
-    if let Some(protocol) = crate::icmp_sock::raw::Protocol::from_number(u32::from(ip.protocol)) {
-        // Linux raw_local_deliver runs before the transport validates its
-        // header. UDP datagram sockets still receive through handle_udp.
-        protocol.deliver_rx(net_ns_id, iface_in, eth, &body[..usize::from(ip.total_len)]);
-    }
+    // Linux raw_local_deliver runs before the transport validates its
+    // header. UDP datagram sockets still receive through handle_udp.
+    let whole = &body[..usize::from(ip.total_len)];
+    crate::icmp_sock::raw::deliver_rx(net_ns_id, iface_in, eth, whole);
     // IPsec: ESP / AH / ESP-in-UDP, and the inbound policy check.
     if crate::xfrm::active()
         && crate::xfrm::input::local_deliver4(
@@ -1289,6 +1297,7 @@ fn local_deliver_finish(
                 ttl,
                 tos,
                 flow_label: 0,
+                options: crate::ip_options::RxOptions::new(ip.src_ip, crate::ip_options::of(body)),
             },
             // The arrival interface, Linux's `dif`. `handle_ipv4` has
             // carried the NAME all along; only the index was missing, which
@@ -1309,6 +1318,7 @@ fn local_deliver_finish(
                 ifindex: iface::ifindex_of(iface_in).unwrap_or(0),
                 dst: ip.dst_ip,
                 mark,
+                options: crate::ip_options::RxOptions::new(ip.src_ip, crate::ip_options::of(body)),
                 ..Default::default()
             },
             csum_verified,

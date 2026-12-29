@@ -134,6 +134,8 @@ pub enum DefragUser {
     ConntrackIn,
     /// `IP_DEFRAG_CONNTRACK_OUT`: tracking, at LOCAL_OUT.
     ConntrackOut,
+    /// `IP_DEFRAG_CALL_RA_CHAIN`: a packet with a Router Alert that a program asks for.
+    RouterAlert,
 }
 
 impl DefragUser {
@@ -827,6 +829,7 @@ fn send_reasm_timeout(e: &Expired) {
         iif: Some(&e.iif),
         mark: 0,
         about: None,
+        known: crate::ip_srr::ALL,
     };
     let error = build_time_exceeded(TE_FRAGMENT_REASSEMBLY_TIMEOUT, head);
     crate::ip_forward::send_icmp_error(&tell, error);

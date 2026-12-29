@@ -3,25 +3,22 @@
 // Linux kernel credits: see LICENSES.md (`net/ipv4/ip_options.c`).
 
 //! The source route of an IPv4 packet that comes in (IPOPT_LSRR, IPOPT_SSRR): whether the
-//! device takes it, and where the packet goes next (`ip_options_compile`, `ip_rcv_options`,
+//! device takes it, and where the packet goes next (`ip_rcv_options`,
 //! `ip_options_rcv_srr` and `ip_forward_options` of Linux v7.4).
 
 use narf_lib::sysctl::ipv4_conf::{self as conf, Key};
 
 use crate::ip_forward::{icmp_error_permitted, send_icmp_error, Tell};
 use crate::ip_local::martian;
+use crate::ip_options::{self, Compiled};
 use crate::ipv4::Ipv4Addr;
 use crate::netfilter::conntrack::CtRef;
 use crate::netlink_route::RTN_UNICAST;
 use crate::pkt_icmp_extra::{build_error, ICMP_PARAMETER_PROBLEM};
 use crate::route::{self, Flow4};
 
-const IPOPT_END: u8 = 0;
-const IPOPT_NOOP: u8 = 1;
-const IPOPT_LSRR: u8 = 131;
-const IPOPT_SSRR: u8 = 137;
-/// Where the options begin.
-const OPTIONS: usize = 20;
+/// All options of a header were looked at.
+pub(crate) const ALL: usize = 60;
 
 /// What the source route of a packet means for its way.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,55 +49,29 @@ pub(crate) struct Arrival<'a> {
     pub(crate) about: Option<&'a CtRef>,
 }
 
-/// `ip_options_compile`: where the source route is in the header of `packet`, and whether it
-/// is a strict one. If the options are wrong, where.
-fn find(packet: &[u8]) -> Result<Option<(usize, bool)>, u8> {
-    let end = (usize::from(packet[0] & 0x0f) * 4).min(packet.len());
-    let mut found = None;
-    let mut at = OPTIONS;
-    while at < end {
-        let kind = packet[at];
-        match kind {
-            IPOPT_END => break,
-            IPOPT_NOOP => {
-                at += 1;
-                continue;
-            }
-            _ => {}
-        }
-        let len = if at + 1 < end {
-            usize::from(packet[at + 1])
-        } else {
-            0
-        };
-        // The header has 60 bytes at most.
-        let pointer = at as u8;
-        if len < 2 || at + len > end {
-            return Err(pointer);
-        }
-        if matches!(kind, IPOPT_LSRR | IPOPT_SSRR) {
-            if len < 3 {
-                return Err(pointer + 1);
-            }
-            if packet[at + 2] < 4 {
-                return Err(pointer + 2);
-            }
-            if found.is_some() {
-                return Err(pointer);
-            }
-            found = Some((at, kind == IPOPT_SSRR));
-        }
-        at += len;
-    }
-    Ok(found)
-}
-
 fn address(packet: &[u8], at: usize) -> [u8; 4] {
     [packet[at], packet[at + 1], packet[at + 2], packet[at + 3]]
 }
 
-/// A Parameter Problem about the byte `pointer` of `packet`.
-fn tell_of(arrival: &Arrival<'_>, packet: &[u8], pointer: u8) {
+/// `fib_compute_spec_dst`: the address of this host that `packet` came to, or for one that is
+/// for many hosts or for another the one that this host has for its sender.
+fn own_address(arrival: &Arrival<'_>, packet: &[u8]) -> [u8; 4] {
+    let (src, dst) = (address(packet, 12), address(packet, 16));
+    if crate::iface::is_local_addr_in(arrival.net_ns_id, dst) {
+        return dst;
+    }
+    let to_sender = Flow4::to(arrival.net_ns_id, Ipv4Addr(src));
+    let route = route::route_output(&to_sender).ok();
+    route
+        .map(|route| route.src.0)
+        .filter(|own| *own != [0; 4])
+        .or_else(|| crate::icmp_ext4::address_for(arrival.dev, Ipv4Addr(src)))
+        .unwrap_or_default()
+}
+
+/// A Parameter Problem about the byte `pointer` of `packet`, whose header was looked at up to
+/// `known`.
+fn tell_of(arrival: &Arrival<'_>, packet: &[u8], pointer: u8, known: usize) {
     let header = usize::from(packet[0] & 0x0f) * 4;
     if !arrival.for_us || !icmp_error_permitted(packet, header) {
         return;
@@ -114,6 +85,7 @@ fn tell_of(arrival: &Arrival<'_>, packet: &[u8], pointer: u8) {
         iif: Some(arrival.dev),
         mark: arrival.mark,
         about: arrival.about,
+        known,
     };
     let rest = u32::from(pointer) << 24;
     send_icmp_error(&tell, build_error(ICMP_PARAMETER_PROBLEM, 0, rest, packet));
@@ -150,21 +122,61 @@ fn kind_of(arrival: &Arrival<'_>, packet: &[u8], dst: [u8; 4]) -> Kind {
     }
 }
 
+/// What `ip_rcv_options` makes of a packet.
+#[derive(Debug)]
+pub(crate) struct Received {
+    pub(crate) way: SourceRoute,
+    /// The destination that it has now.
+    pub(crate) dst: [u8; 4],
+    pub(crate) options: Compiled,
+}
+
 /// `ip_rcv_options` for `packet`, whose header is whole and has options, and which has a
-/// route. Returns what its source route means and the destination that it has now;
-/// `None` for a packet that is dropped, of which its sender hears if something is wrong.
+/// route. They then say that it was here. `None` for a packet that is dropped, of which its
+/// sender hears if something is wrong.
 #[cold]
 #[inline(never)]
-pub(crate) fn receive(arrival: &Arrival<'_>, packet: &[u8]) -> Option<(SourceRoute, [u8; 4])> {
-    let mut dst = address(packet, 16);
-    let (at, strict) = match find(packet) {
-        Ok(None) => return Some((SourceRoute::Nothing, dst)),
-        Ok(Some(found)) => found,
+pub(crate) fn receive(arrival: &Arrival<'_>, packet: &mut [u8]) -> Option<Received> {
+    let header = ip_options::header_len(packet);
+    let now = ip_options::current_timestamp();
+    let mut looked_at = [0u8; 60];
+    looked_at[..header].copy_from_slice(&packet[..header]);
+    let own = || own_address(arrival, packet);
+    let compiled = ip_options::compile(arrival.net_ns_id, &mut looked_at[..header], now, own);
+    packet[..header].copy_from_slice(&looked_at[..header]);
+    let options = match compiled {
+        Ok(options) => options,
         Err(pointer) => {
-            tell_of(arrival, packet, pointer);
+            stamp(packet, header);
+            tell_of(arrival, packet, pointer, usize::from(pointer));
             return None;
         }
     };
+    if options.changed {
+        stamp(packet, header);
+    }
+    let (way, dst) = match options.srr {
+        Some(srr) => follow(arrival, packet, srr)?,
+        None => (SourceRoute::Nothing, address(packet, 16)),
+    };
+    Some(Received { way, dst, options })
+}
+
+/// `ip_send_check`.
+fn stamp(packet: &mut [u8], header: usize) {
+    packet[10..12].fill(0);
+    let sum = crate::pkt::ip_checksum(&packet[..header]);
+    packet[10..12].copy_from_slice(&sum.to_be_bytes());
+}
+
+/// `ip_options_rcv_srr`: what the source route of `packet`, which is at `at` and may be a
+/// strict one, means, and the destination that the packet has now.
+fn follow(
+    arrival: &Arrival<'_>,
+    packet: &[u8],
+    (at, strict): (usize, bool),
+) -> Option<(SourceRoute, [u8; 4])> {
+    let mut dst = address(packet, 16);
     if !conf::everywhere(arrival.dev, Key::AcceptSourceRoute) {
         crate::ip_local::source_route_refused(arrival.dev, address(packet, 12), dst);
         return None;
@@ -177,7 +189,7 @@ pub(crate) fn receive(arrival: &Arrival<'_>, packet: &[u8]) -> Option<(SourceRou
         Kind::Unicast if !strict => return Some((SourceRoute::OfOthers, dst)),
         Kind::Unicast => {
             // A strict one names every hop, and this is none of them.
-            tell_of(arrival, packet, 16);
+            tell_of(arrival, packet, 16, ALL);
             return None;
         }
         Kind::Other => return None,
@@ -186,7 +198,7 @@ pub(crate) fn receive(arrival: &Arrival<'_>, packet: &[u8]) -> Option<(SourceRou
     let mut pointer = usize::from(packet[at + 2]);
     while pointer <= space {
         if pointer + 3 > space {
-            tell_of(arrival, packet, at as u8 + 2);
+            tell_of(arrival, packet, at as u8 + 2, ALL);
             return None;
         }
         let slot = at + pointer - 1;

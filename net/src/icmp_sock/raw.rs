@@ -5,13 +5,64 @@
 //! IPv4 raw ICMP and UDP sockets (Linux net/ipv4/raw.c).
 
 use super::*;
+use core::sync::atomic::AtomicU64;
 use narf_lib::sync::OnceLock;
 
 const ENETUNREACH: i32 = narf_lib::errno::ENETUNREACH as i32;
 
-type RxHook = fn(u64, &str, &crate::pkt::EthHeader, &[u8]);
-static ICMP_RX: OnceLock<RxHook> = OnceLock::new();
-static UDP_RX: OnceLock<RxHook> = OnceLock::new();
+/// `raw_v4_input` for an IPv4 packet that came to a device of a namespace: whether a socket
+/// wants it.
+type RxHook = fn(u64, &str, &crate::pkt::EthHeader, &[u8]) -> bool;
+static RX: OnceLock<RxHook> = OnceLock::new();
+/// A bit for each protocol that there was a raw socket of: packets of the others cost nothing.
+static SOCKETS_OF: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// `ip_call_ra_chain` for an IPv4 packet with a Router Alert that came to a device of a
+/// namespace to be passed on: whether a socket of its protocol asks for such ones, and with
+/// the packet it gets it.
+type AlertHook = fn(u64, &str, u8, Option<&[u8]>) -> bool;
+static ALERT: OnceLock<AlertHook> = OnceLock::new();
+
+/// There is a raw socket of `protocol`: `hook` gets the packets of it.
+pub fn install_rx_hook(protocol: u8, hook: RxHook) {
+    let _ = RX.set(hook);
+    let bit = 1 << (protocol % 64);
+    SOCKETS_OF[usize::from(protocol / 64)].fetch_or(bit, Ordering::Release);
+}
+
+/// `raw_local_deliver`: `ip`, a whole packet for this host, goes to the raw sockets of its
+/// protocol. Returns whether there is one that it is for.
+pub(crate) fn deliver_rx(ns: u64, device: &str, eth: &crate::pkt::EthHeader, ip: &[u8]) -> bool {
+    let Some(protocol) = ip.get(9).copied() else {
+        return false;
+    };
+    let sockets = SOCKETS_OF[usize::from(protocol / 64)].load(Ordering::Acquire);
+    sockets & (1 << (protocol % 64)) != 0 && RX.get().is_some_and(|hook| hook(ns, device, eth, ip))
+}
+
+/// A raw socket asks for packets with a Router Alert (IP_ROUTER_ALERT): `hook` gets them.
+pub fn install_alert_hook(hook: AlertHook) {
+    let _ = ALERT.set(hook);
+}
+
+/// `ip_call_ra_chain`: `packet`, which has a Router Alert and is to be passed on, goes to the
+/// sockets that ask for it, whole. Returns whether there is one: then it is not passed on.
+pub(crate) fn on_alert(ns: u64, device: &str, packet: &[u8]) -> bool {
+    let (Some(hook), Some(protocol)) = (ALERT.get(), packet.get(9).copied()) else {
+        return false;
+    };
+    if !hook(ns, device, protocol, None) {
+        return false;
+    }
+    if !crate::ip_fragment::is_fragment(packet) {
+        return hook(ns, device, protocol, Some(packet));
+    }
+    let user = crate::ip_fragment::DefragUser::RouterAlert;
+    if let Some(whole) = crate::ip_fragment::ip_defrag_user(ns, user, device, packet, false) {
+        hook(ns, device, protocol, Some(&whole.packet));
+    }
+    true
+}
 
 /// Transport headers supplied by the caller in the raw IPv4 output path.
 #[derive(Clone, Copy, Debug)]
@@ -27,24 +78,6 @@ impl Protocol {
             n if n == u32::from(IP_PROTO_ICMP) => Some(Self::Icmp),
             n if n == u32::from(IP_PROTO_UDP) => Some(Self::Udp),
             _ => None,
-        }
-    }
-
-    fn rx_hook(self) -> &'static OnceLock<RxHook> {
-        match self {
-            Self::Icmp => &ICMP_RX,
-            Self::Udp => &UDP_RX,
-        }
-    }
-
-    /// Install the socket fanout on first use of this protocol.
-    pub fn install_rx_hook(self, hook: RxHook) {
-        let _ = self.rx_hook().set(hook);
-    }
-
-    pub(crate) fn deliver_rx(self, ns: u64, device: &str, eth: &crate::pkt::EthHeader, ip: &[u8]) {
-        if let Some(hook) = self.rx_hook().get() {
-            hook(ns, device, eth, ip);
         }
     }
 }

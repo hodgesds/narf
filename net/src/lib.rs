@@ -157,6 +157,7 @@ pub mod ip_forward;
 pub mod ip_fragment;
 mod ip_input_rules;
 pub mod ip_local;
+pub mod ip_options;
 pub mod ip_output;
 mod ip_srr;
 #[cfg(any(test, feature = "kernel-test"))]

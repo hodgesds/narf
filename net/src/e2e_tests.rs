@@ -470,6 +470,7 @@ fn smoke_e2e_udp_send_recv_loopback() -> TestResult {
             ttl: 64,
             tos: 0,
             flow_label: 0,
+            options: Default::default(),
         },
     );
 
@@ -1136,6 +1137,7 @@ fn smoke_e2e_udp_reuseport_load_balance() -> TestResult {
                 ttl: 64,
                 tos: 0,
                 flow_label: 0,
+                options: Default::default(),
             },
         );
     }

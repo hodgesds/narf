@@ -20573,9 +20573,9 @@ fn put_cmsgs(msg_ptr: u64, records: &[(i32, i32, alloc::vec::Vec<u8>)]) -> bool 
 
 /// IPv4 receive control messages, `ip_cmsg_recv_offset`
 /// (net/ipv4/ip_sockglue.c), in its order: IP_PKTINFO (struct in_pktinfo),
-/// IP_TTL (int), IP_TOS (one byte), IP_ORIGDSTADDR (sockaddr_in). Linux
-/// writes IP_RECVOPTS/IP_RETOPTS only for a packet with IP options, PASSSEC
-/// only with an LSM peer label, IP_CHECKSUM only for CHECKSUM_COMPLETE and
+/// IP_TTL (int), IP_TOS (one byte), IP_RECVOPTS and IP_RETOPTS (the options of
+/// the packet and those of an answer, for a packet that has some),
+/// IP_ORIGDSTADDR (sockaddr_in). Linux writes PASSSEC only with an LSM peer label, IP_CHECKSUM only for CHECKSUM_COMPLETE and
 /// IP_RECVFRAGSIZE only for a reassembled packet; none of those arise here,
 /// so — as on Linux for such a packet — they produce nothing.
 fn install_ipv4_ancillary(
@@ -20586,6 +20586,7 @@ fn install_ipv4_ancillary(
     udp_gro: bool,
 ) -> bool {
     let mut records = alloc::vec::Vec::new();
+    let mut unanswerable = false;
     if let Some(rx) = rx {
         // `sock_recv_cmsgs` → `__sock_recv_timestamp`.
         records.extend(sock.recv_tstamp_cmsgs(
@@ -20596,12 +20597,14 @@ fn install_ipv4_ancillary(
         ));
         push_udp_gro_cmsg(&mut records, udp_gro, rx.gso_size);
         push_ip_cmsgs(&mut records, &rx, opts);
+        // `ip_cmsg_recv_retopts`: MSG_CTRUNC for options that no answer can have.
+        unanswerable = opts.retopts && rx.options.to_answer(opts.net_ns_id).is_none();
     }
-    put_cmsgs(msg_ptr, &records)
+    put_cmsgs(msg_ptr, &records) || unanswerable
 }
 
 /// `ip_cmsg_recv_offset`'s records for `rx` the socket asked for, in its
-/// order: IP_PKTINFO, IP_TTL, IP_TOS, IP_ORIGDSTADDR.
+/// order: IP_PKTINFO, IP_TTL, IP_TOS, IP_RECVOPTS, IP_RETOPTS, IP_ORIGDSTADDR.
 fn push_ip_cmsgs(
     records: &mut alloc::vec::Vec<(i32, i32, alloc::vec::Vec<u8>)>,
     rx: &crate::socket::Inet4RxInfo,
@@ -20610,6 +20613,8 @@ fn push_ip_cmsgs(
     const SOL_IP: i32 = 0;
     const IP_TOS: i32 = 1;
     const IP_TTL: i32 = 2;
+    const IP_RECVOPTS: i32 = 6;
+    const IP_RETOPTS: i32 = 7;
     const IP_PKTINFO: i32 = 8;
     const IP_ORIGDSTADDR: i32 = 20;
     {
@@ -20625,6 +20630,15 @@ fn push_ip_cmsgs(
         }
         if opts.recvtos {
             records.push((SOL_IP, IP_TOS, alloc::vec![rx.tos]));
+        }
+        if !rx.options.raw().is_empty() {
+            if opts.recvopts {
+                records.push((SOL_IP, IP_RECVOPTS, rx.options.raw().to_vec()));
+            }
+            let answer = opts.retopts.then(|| rx.options.to_answer(opts.net_ns_id));
+            if let Some(answer) = answer.flatten() {
+                records.push((SOL_IP, IP_RETOPTS, answer));
+            }
         }
         if opts.origdstaddr {
             let mut sin = alloc::vec![0u8; 16];

@@ -190,6 +190,58 @@ fn source_routes_are_followed_or_refused() -> TestResult {
 }
 kernel_test_in!("net/ip-ways", source_routes_are_followed_or_refused);
 
+/// `__ip_options_compile`, `ip_forward_options`: a router writes its address and the time into
+/// the options of what it passes on, as far as there is room.
+fn a_router_writes_into_the_options() -> TestResult {
+    in_a_router(|| {
+        let passed = |options: &[u8]| {
+            let sent = arrives(FAR, options);
+            let packet = sent.first().map(|(_, packet)| packet.clone());
+            packet.filter(|packet| ip_checksum(&packet[..20 + options.len()]) == 0)
+        };
+        let record = [7, 11, 4, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        let Some(packet) = passed(&record) else {
+            return Err("a packet with a record of its route does not pass");
+        };
+        if packet[20..23] != [7, 11, 8] || packet[23..27] != B_IP || packet[27..32] != record[7..] {
+            return Err("the route is not recorded");
+        }
+        let full = [7, 7, 8, 1, 2, 3, 4, 1];
+        if passed(&full).is_none_or(|packet| packet[20..28] != full) {
+            return Err("a full record is changed");
+        }
+        let times = [68, 12, 5, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        let Some(packet) = passed(&times) else {
+            return Err("a packet with timestamps does not pass");
+        };
+        let time = u32::from_be_bytes([packet[28], packet[29], packet[30], packet[31]]);
+        if packet[22] != 13 || packet[24..28] != A_IP || time == 0 || time >= 86_400_000 {
+            return Err("the address and the time are not recorded");
+        }
+        let full = [68, 8, 9, 0x20, 1, 2, 3, 4];
+        if passed(&full).is_none_or(|packet| packet[23] != 0x30 || packet[24..28] != full[4..]) {
+            return Err("a router without room for its time is not counted");
+        }
+        for (options, at) in [
+            ([7, 7, 3, 0, 0, 0, 0, 1], 22),
+            ([7, 8, 6, 0, 0, 0, 0, 0], 22),
+            ([1, 1, 1, 1, 7, 4, 4, 0], 26),
+            ([68, 3, 5, 0, 0, 0, 0, 0], 21),
+            ([68, 8, 9, 0xf0, 0, 0, 0, 0], 23),
+            ([68, 8, 5, 1, 0, 0, 0, 0], 22),
+            ([1, 1, 1, 1, 1, 130, 9, 0], 25),
+            ([1, 1, 1, 1, 1, 1, 1, 7], 27),
+        ] {
+            crate::icmp_limit::__reset_for_test();
+            if passed(&options).is_some() || told() != Some((12, 0, at)) {
+                return Err("a wrong option is not told of");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ip-ways", a_router_writes_into_the_options);
+
 /// `ip_forward`: a router passes on what came to it alone (PACKET_HOST).
 fn a_frame_for_many_is_not_passed_on() -> TestResult {
     in_a_router(|| {

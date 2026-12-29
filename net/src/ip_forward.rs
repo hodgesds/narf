@@ -53,6 +53,7 @@ use narf_scheduler::narf_time;
 
 use crate::iface;
 use crate::ifaddr;
+use crate::ip_options::Compiled;
 use crate::ip_srr::SourceRoute;
 use crate::ipv4::Ipv4Addr;
 use crate::netfilter::conntrack::CtRef;
@@ -98,6 +99,8 @@ pub(crate) struct Passing {
     /// The flow that PRE_ROUTING found the packet to be of.
     pub(crate) ct: Option<CtRef>,
     pub(crate) source_route: SourceRoute,
+    /// What the options of the packet ask of a router.
+    pub(crate) options: Compiled,
     /// For all hosts of a subnet of this host (`bc_forwarding`).
     pub(crate) to_all: bool,
 }
@@ -120,6 +123,7 @@ pub(crate) fn try_forward_from(
         frag_max_size,
         ct,
         source_route,
+        options,
         to_all,
     } = passing;
     // `IN_DEV_FORWARD(in_dev)` — the INGRESS interface's own setting, not
@@ -171,7 +175,13 @@ pub(crate) fn try_forward_from(
         iif: Some(iface_in),
         mark,
         about: ct.as_ref(),
+        known: crate::ip_srr::ALL,
     };
+
+    // `ip_call_ra_chain`: a packet with a Router Alert goes to the programs that ask for it.
+    if options.router_alert && crate::icmp_sock::raw::on_alert(net_ns_id, iface_in, packet) {
+        return true;
+    }
 
     // ── TTL ──
     //
@@ -280,6 +290,8 @@ pub(crate) fn try_forward_from(
     };
     if owned.len() >= ihl {
         crate::ip_srr::go_on(&mut owned, source_route, route.src.0);
+        let routed = matches!(source_route, SourceRoute::Onward { .. });
+        crate::ip_options::go_on(&mut owned, options, routed, route.src.0);
     }
     {
         let mut ctx = crate::netfilter::PktCtx::new_ipv4(
@@ -466,6 +478,9 @@ pub(crate) struct Tell<'a> {
     pub(crate) mark: u32,
     /// The flow of the packet, of which the message is then too.
     pub(crate) about: Option<&'a CtRef>,
+    /// Up to where in the header the options of the packet are right. The message has those
+    /// that an answer has to them ([`crate::ip_options::echo`]).
+    pub(crate) known: usize,
 }
 
 impl Tell<'_> {
@@ -478,6 +493,7 @@ impl Tell<'_> {
             iif: None,
             mark: 0,
             about: None,
+            known: crate::ip_srr::ALL,
         }
     }
 }
@@ -496,10 +512,19 @@ impl Tell<'_> {
 /// next hop queues the error on the neighbour.
 pub(crate) fn send_icmp_error(tell: &Tell<'_>, icmp_body: Vec<u8>) {
     use narf_lib::sysctl::ipv4_net::{is_on, NetKey};
-    let (net_ns_id, dst) = (tell.net_ns_id, tell.to);
+    let (net_ns_id, asker) = (tell.net_ns_id, tell.to);
     let Some(&[kind, code]) = icmp_body.first_chunk::<2>() else {
         return;
     };
+    // `ip_options_echo`: the packet that it is about is behind the header.
+    let quoted = icmp_body.get(8..).unwrap_or_default();
+    let header = crate::ip_options::header_len(quoted).min(tell.known);
+    let options = quoted.get(MIN_HDR..header).unwrap_or_default();
+    let Some(options) = crate::ip_options::echo(net_ns_id, asker.0, options) else {
+        return;
+    };
+    // The first hop of a source route takes it.
+    let dst = options.first_hop().map_or(asker, Ipv4Addr);
     let of_lo = tell.iif == Some("lo");
     let Some(limited) = crate::icmp_limit::allows(net_ns_id, kind, code, of_lo) else {
         return;
@@ -507,7 +532,7 @@ pub(crate) fn send_icmp_error(tell: &Tell<'_>, icmp_body: Vec<u8>) {
     let inbound = || {
         let iif = tell.iif?;
         is_on(net_ns_id, NetKey::IcmpErrorsUseInboundIfaddr)
-            .then(|| crate::icmp_ext4::address_for(iif, dst))
+            .then(|| crate::icmp_ext4::address_for(iif, asker))
             .flatten()
     };
     let src_override = tell.from.or_else(inbound);
@@ -564,10 +589,12 @@ pub(crate) fn send_icmp_error(tell: &Tell<'_>, icmp_body: Vec<u8>) {
     }
     let src = src_override.unwrap_or(src);
     let mtu = egress.mtu;
-    let Some(icmp_body) = crate::icmp_ext4::fit(net_ns_id, tell.iif, icmp_body, mtu) else {
+    let Some(icmp_body) = crate::icmp_ext4::fit(net_ns_id, tell.iif, icmp_body, mtu, options.len())
+    else {
         return;
     };
-    let ip_total = MIN_HDR + icmp_body.len();
+    let header = MIN_HDR + options.len();
+    let ip_total = header + icmp_body.len();
     let mut frame = alloc::vec![0u8; ETH_HDR_LEN + ip_total];
     // The destination MAC is filled in once the next hop resolves.
     write_eth_header(&mut frame, [0u8; 6], egress.mac, ETHERTYPE_IPV4);
@@ -579,8 +606,8 @@ pub(crate) fn send_icmp_error(tell: &Tell<'_>, icmp_body: Vec<u8>) {
         dst.0,
     );
     frame[ETH_HDR_LEN + 1] = tos;
-    crate::pkt::set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + MIN_HDR]);
-    frame[ETH_HDR_LEN + MIN_HDR..].copy_from_slice(&icmp_body);
+    options.write(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + header], src, asker.0);
+    frame[ETH_HDR_LEN + header..].copy_from_slice(&icmp_body);
     crate::icmp_mib::sent(net_ns_id, kind);
     // `icmp_push_reply`: the error passes LOCAL_OUT and POST_ROUTING as one of the
     // flow that it is about (`nf_ct_attach`), so it is translated with that.

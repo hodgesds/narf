@@ -2318,6 +2318,7 @@ pub(crate) struct Inet4RxInfo {
     pub spec_dst: u32,
     pub ttl: u8,
     pub tos: u8,
+    pub options: narf_net::ip_options::RxOptions,
     /// Segment size of a coalesced UDP GSO datagram delivered whole to a
     /// `UDP_GRO` socket (`skb_shinfo(skb)->gso_size` under
     /// `SKB_GSO_UDP_L4`); 0 for an ordinary datagram. `udp_cmsg_recv`
@@ -2348,7 +2349,11 @@ pub(crate) struct Inet4CmsgOptions {
     pub pktinfo: bool,
     pub recvttl: bool,
     pub recvtos: bool,
+    pub recvopts: bool,
+    pub retopts: bool,
     pub origdstaddr: bool,
+    /// The namespace of the socket, which an answer would be from.
+    pub net_ns_id: u64,
 }
 
 /// Which IPv6 receive control messages a socket asked for (`np->rxopt`).
@@ -2916,8 +2921,8 @@ impl SocketFile {
                 id: narf_net::alt_proto::alt_create(alt_kind),
             }
         } else if domain == AF_INET && kind == SOCK_RAW {
-            if let Some(transport) = narf_net::icmp_sock::raw::Protocol::from_number(protocol) {
-                transport.install_rx_hook(inet_raw::deliver);
+            if let Ok(protocol) = u8::try_from(protocol) {
+                narf_net::icmp_sock::raw::install_rx_hook(protocol, inet_raw::deliver);
             }
             SocketState::InetRaw {
                 rx_bytes: 0,
@@ -4238,11 +4243,15 @@ impl SocketFile {
     }
 
     pub(crate) fn inet4_cmsg_options(&self) -> Inet4CmsgOptions {
+        let net_ns_id = self.net_ns_id();
         let o = self.options.lock();
         Inet4CmsgOptions {
             pktinfo: o.ip_pktinfo,
             recvttl: o.ip_recvttl,
             recvtos: o.ext.ip_recvtos,
+            recvopts: o.ext.ip_recvopts,
+            retopts: o.ext.ip_retopts,
+            net_ns_id,
             origdstaddr: o.ext.ip_origdstaddr,
         }
     }
@@ -11557,6 +11566,7 @@ impl SocketFile {
                             spec_dst: dst,
                             ttl: rx.ttl,
                             tos: rx.tos,
+                            options: rx.options,
                             gso_size: 0,
                             // `sock_recv_cmsgs`: the reply's arrival stamps.
                             tstamp_ns: if rx.tstamp_ns != 0 {

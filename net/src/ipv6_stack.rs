@@ -3126,6 +3126,7 @@ fn dispatch_l4(net_ns_id: u64, iface: &str, at: usize, err_ctx: Icmp6ErrorCtx<'_
         ttl: ip.hop_limit,
         tos: ip.traffic_class,
         flow_label: ip.flow_label,
+        options: Default::default(),
     };
     let (proto, l4) = (whole[err_ctx.nhoff], whole.get(at..).unwrap_or_default());
     // IPsec: ESP / AH / ESP-in-UDP, and the inbound policy check.

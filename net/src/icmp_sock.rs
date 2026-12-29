@@ -152,6 +152,8 @@ pub struct EchoRxMeta {
     pub code: u8,
     /// `skb->mark`.
     pub mark: u32,
+    /// The options of its IP header.
+    pub options: crate::ip_options::RxOptions,
     /// `skb->tstamp` (CLOCK_REALTIME nanoseconds) and the driver's
     /// `skb_hwtstamps`, set when the reply is queued (`sock_recv_cmsgs`).
     pub tstamp_ns: i64,

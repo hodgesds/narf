@@ -256,3 +256,70 @@ fn messages_are_counted_by_their_type() -> TestResult {
     })
 }
 kernel_test_in!("net/icmp", messages_are_counted_by_their_type);
+
+/// `ip_options_echo`, `ip_options_build`: the answer has the options of the request, with
+/// this host in them, and goes back over the hosts of its source route.
+fn an_answer_has_the_options_of_the_question() -> TestResult {
+    use narf_lib::sysctl::ipv4_conf::{self as conf, Key, Target};
+    const NET: u64 = 0x7636_0105;
+    const DEV: &str = "icmpans-e";
+    const NEAR: [u8; 4] = [10, 84, 1, 7];
+    on_a_host(NET, DEV, || {
+        arp_cache::insert(DEV, NEAR, PEER_MAC);
+        let ask = |options: &[u8]| {
+            let echo = message(8, 0, [0, 7, 0, 1], b"narf");
+            arrives(DEV, OWN, IP_PROTO_ICMP, options, &echo);
+            sent().pop().unwrap_or_default()
+        };
+        // A record of the route with room for three hosts, and one of two times.
+        let mut options = [0u8; 28];
+        options[..3].copy_from_slice(&[7, 15, 4]);
+        options[15..19].copy_from_slice(&[68, 12, 5, 0]);
+        options[27] = 1;
+        let packet = ask(&options);
+        if packet.len() != 48 + 12 || packet[0] != 0x4c || ip_checksum(&packet[..48]) != 0 {
+            return Err("an answer has no options, or its header is wrong");
+        }
+        let route = &packet[20..35];
+        if route[..3] != [7, 15, 12] || route[3..7] != OWN || route[7..11] != OWN {
+            return Err("the route of the request and of the answer is not recorded");
+        }
+        let times = &packet[35..47];
+        let time = |at: usize| u32::from_be_bytes([0, 1, 2, 3].map(|n| times[at + n]));
+        if times[..4] != [68, 12, 13, 0] || time(4) == 0 || time(4) > 86_400_000 {
+            return Err("the time of the request is not there");
+        }
+        if time(8) < time(4) && time(8) > 1000 || packet[47] != 0 {
+            return Err("the time of the answer is not there");
+        }
+        // Over PEER, which has sent it, and NEAR to here.
+        let _ = conf::write(NET, Target::All, Key::AcceptSourceRoute, 1);
+        conf::set_device(DEV, Key::AcceptSourceRoute, 1);
+        let mut options = [1u8; 12];
+        options[1..4].copy_from_slice(&[131, 11, 12]);
+        options[4..8].copy_from_slice(&[10, 84, 1, 8]);
+        options[8..12].copy_from_slice(&NEAR);
+        let packet = ask(&options);
+        if packet.len() != 32 + 12 || packet[16..20] != NEAR || packet[12..16] != OWN {
+            return Err("an answer does not go back by the source route");
+        }
+        if packet[20..23] != [131, 11, 4]
+            || packet[23..27] != [10, 84, 1, 8]
+            || packet[27..31] != PEER
+        {
+            return Err("an answer does not have the way back");
+        }
+        // The first of two mistakes is told of, with the options before it.
+        let wrong = [68, 8, 5, 0, 0, 0, 0, 0, 7, 7, 3, 0, 0, 0, 0, 1];
+        let packet = ask(&wrong);
+        if packet.len() != 28 + 8 + 36 + 12 || packet[28..30] != [12, 0] || packet[32] != 30 {
+            return Err("a wrong option is not told of");
+        }
+        // The record has room for one host and a bit more, which is no room for the second.
+        if !ask(&[7, 9, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0]).is_empty() {
+            return Err("an answer has options that have no room for this host");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/icmp", an_answer_has_the_options_of_the_question);

@@ -24,17 +24,18 @@ const MAX_ICMP_ERROR: usize = 576;
 /// `icmp_ext_max_len`: the longest extension there is.
 const MOST: usize = 44;
 
-/// The error `body` as it leaves for a path with the MTU `mtu`, about a packet that came in
-/// on `iif`, if on any. `None` where not even the header of the packet has room.
+/// The error `body` as it leaves for a path with the MTU `mtu` behind a header with `options`
+/// bytes of options, about a packet that came in on `iif`, if on any. `None` where not even the header of the packet has room.
 pub(crate) fn fit(
     net_ns_id: u64,
     iif: Option<&str>,
     mut body: Vec<u8>,
     mtu: u32,
+    options: usize,
 ) -> Option<Vec<u8>> {
     let room = (mtu as usize)
         .min(MAX_ICMP_ERROR)
-        .saturating_sub(IP_HEADER + HEADER);
+        .saturating_sub(IP_HEADER + options + HEADER);
     if room <= IP_HEADER {
         return None;
     }
@@ -107,7 +108,7 @@ fn errors_of_ipv4_name_the_device_if_asked_to() -> narf_kernel_test::TestResult 
     }
     let run = || {
         let packet = alloc::vec![7u8; 100];
-        let error = |kind, mtu| fit(NET, Some(NAME), build_error(kind, 0, 0, &packet), mtu);
+        let error = |kind, mtu| fit(NET, Some(NAME), build_error(kind, 0, 0, &packet), mtu, 0);
         let sound = |body: &[u8]| ip_checksum(body) == 0;
         let small = error(ICMP_TIME_EXCEEDED, 68).unwrap_or_default();
         if small.len() != 68 - 20 || !sound(&small) || error(ICMP_TIME_EXCEEDED, 48).is_some() {

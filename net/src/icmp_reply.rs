@@ -13,8 +13,8 @@ use crate::iface;
 use crate::ip_output::{self, IP_PMTUDISC_DONT};
 use crate::netfilter::Verdict;
 use crate::pkt::{
-    ip_checksum, set_ipv4_checksum, write_eth_header, write_ipv4_header, ETHERTYPE_IPV4,
-    ETH_HDR_LEN, ICMP_ECHO_REPLY, IPV4_HDR_LEN, IP_PROTO_ICMP,
+    ip_checksum, write_eth_header, write_ipv4_header, ETHERTYPE_IPV4, ETH_HDR_LEN, ICMP_ECHO_REPLY,
+    IPV4_HDR_LEN, IP_PROTO_ICMP,
 };
 use crate::pkt_icmp_extra::ICMP_TIMESTAMP_REPLY;
 
@@ -28,13 +28,6 @@ pub(crate) struct Question<'a> {
     pub(crate) src: [u8; 4],
     pub(crate) dst: [u8; 4],
     pub(crate) meta: &'a EchoRxMeta,
-}
-
-/// `inet_current_timestamp`: the milliseconds since midnight, of a clock with `real_ns`
-/// nanoseconds since 1970.
-fn since_midnight_ms(real_ns: i64) -> u32 {
-    const DAY_MS: i64 = 86_400_000;
-    (real_ns / 1_000_000).rem_euclid(DAY_MS) as u32
 }
 
 impl Question<'_> {
@@ -71,7 +64,7 @@ impl Question<'_> {
             count(self.net_ns_id, Count::InErrors);
             return;
         };
-        let now = since_midnight_ms(crate::sock_tstamp::now_real_ns()).to_be_bytes();
+        let now = crate::ip_options::current_timestamp();
         let mut answer = [0; HEADER + 12];
         answer[..HEADER].copy_from_slice(head);
         answer[..2].copy_from_slice(&[ICMP_TIMESTAMP_REPLY, 0]);
@@ -85,6 +78,9 @@ impl Question<'_> {
     /// who asked, if the limits allow it.
     fn reply(&self, head: &[u8], payload: &[u8]) {
         let (net_ns_id, asker, asked, meta) = (self.net_ns_id, self.src, self.dst, self.meta);
+        let Some(options) = meta.options.echo(net_ns_id) else {
+            return;
+        };
         // The limit of the host first.
         let limited = crate::icmp_limit::allows(net_ns_id, head[0], head[1], false);
         let Some(limited) = limited else {
@@ -108,11 +104,13 @@ impl Question<'_> {
             },
             ..Default::default()
         };
-        let Ok(route) = raw::route(net_ns_id, asker, 0, &sent.flow(IP_PROTO_ICMP)) else {
+        // The first hop of a source route takes it.
+        let first = options.first_hop().unwrap_or(asker);
+        let Ok(route) = raw::route(net_ns_id, first, 0, &sent.flow(IP_PROTO_ICMP)) else {
             return;
         };
         let iface::Ipv4Egress { dev, nexthop, src } = route;
-        if !limited.allows(net_ns_id, asker, &dev.name) {
+        if !limited.allows(net_ns_id, first, &dev.name) {
             return;
         }
         // This runs in the RX path: an unresolved neighbour queues the reply rather than
@@ -124,11 +122,12 @@ impl Question<'_> {
         };
 
         let icmp_len = head.len() + payload.len();
-        let ip_total = IPV4_HDR_LEN + icmp_len;
+        let header = IPV4_HDR_LEN + options.len();
+        let ip_total = header + icmp_len;
         // The socket that ICMP sends by has IP_PMTUDISC_DONT (`icmp_sk_init`): no DF, an ID
         // from `__ip_select_ident`, and fragments when the echoed payload exceeds the MTU.
         let mtu = ip_output::fragsize(IP_PMTUDISC_DONT, dev.mtu);
-        let fits = ip_output::append_check(IP_PMTUDISC_DONT, mtu, icmp_len).is_ok();
+        let fits = ip_output::append_check(IP_PMTUDISC_DONT, mtu, options.len() + icmp_len).is_ok();
         let Some(wire_len) = u16::try_from(ip_total).ok().filter(|_| fits) else {
             count(net_ns_id, Count::OutErrors);
             return;
@@ -139,7 +138,7 @@ impl Question<'_> {
         // a buffer of the zero-copy pool of the queue the driver picks.
         let mut frame = if dst_mac.is_some() && ip_total <= dev.mtu as usize {
             let id = u16::from_be_bytes([head[4], head[5]]);
-            let probe = crate::rss::flow_probe_ipv4(dev.ipv4, asker, IP_PROTO_ICMP, id, 0);
+            let probe = crate::rss::flow_probe_ipv4(dev.ipv4, first, IP_PROTO_ICMP, id, 0);
             dev.tx_buf(frame_len, &probe, iface::TxSkbInfo::default())
         } else {
             iface::TxBuf::mem(frame_len)
@@ -152,13 +151,13 @@ impl Question<'_> {
         );
         let packet = &mut frame[ETH_HDR_LEN..];
         let reply_src = own.unwrap_or(src);
-        write_ipv4_header(packet, wire_len, IP_PROTO_ICMP, reply_src, asker);
+        write_ipv4_header(packet, wire_len, IP_PROTO_ICMP, reply_src, first);
         packet[1] = meta.tos;
         let ip = &mut packet[..IPV4_HDR_LEN];
         ip_output::make_header(net_ns_id, ip, IP_PMTUDISC_DONT, mtu, None);
-        set_ipv4_checksum(ip);
+        options.write(&mut packet[..header], reply_src, asker);
 
-        let icmp = &mut packet[IPV4_HDR_LEN..ip_total];
+        let icmp = &mut packet[header..ip_total];
         icmp[..head.len()].copy_from_slice(head);
         icmp[head.len()..].copy_from_slice(payload);
         icmp[2..4].fill(0);

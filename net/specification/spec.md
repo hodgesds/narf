@@ -2570,8 +2570,17 @@ payload over `UDP_MAX_PAYLOAD` (65507) regardless of `SO_SNDBUF`, require
 `SO_BROADCAST` for exactly those broadcast destinations, drop an arriving
 datagram when the receive queue is full, and drop received datagrams whose
 length field is shorter than the header or longer than the segment.
-After the source of an IPv4 packet is checked, `ip_srr` reads its options: a wrong length
-or a wrong source route is answered with a Parameter Problem, and a source route is taken
+The options of an IPv4 packet that comes in are looked at before anything else is done with
+it (`ip_options`, `__ip_options_compile`): each has to be as long as it says and to have room
+where its pointer leads. The host writes its address into a record of the route, and the time
+into timestamps, and counts itself where a timestamp has no room; a router writes the address
+by which the packet leaves. What is wrong is told to the sender with the place of the byte.
+ICMP answers and errors carry the options of the packet that they are about, as
+`__ip_options_echo` makes them: the source route turned around, the record and the timestamps
+with this host, and the label of CIPSO. A packet to be passed on with a Router Alert goes to
+the raw sockets of its protocol that ask for it instead (`raw::on_alert`), whole.
+
+A wrong source route is answered with a Parameter Problem too, and one is taken (`ip_srr`)
 only if `accept_source_route` is set in `net.ipv4.conf.all` and for the device. It is
 followed as by `ip_options_rcv_srr`: from one address of this host to the next, and on to
 the first that is of another, where forwarding is on, with the address of this host in its
