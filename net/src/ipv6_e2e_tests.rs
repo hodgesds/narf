@@ -3552,8 +3552,8 @@ fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
 kernel_test_in!("net/ipv6_e2e", smoke_v6_tcp_follows_the_path_mtu);
 
 /// `ip6_fragment`, `icmpv6_err`: an echo request that exceeds the path MTU goes
-/// to the router in fragments, and a Packet Too Big about it, not about one
-/// that was never sent, makes them smaller.
+/// to the router in fragments, and a Packet Too Big about an ICMPv6 message, this one or
+/// another, makes them smaller.
 fn smoke_v6_large_echo_follows_the_path_mtu() -> TestResult {
     let hosts = Routed::new("v6e2e-pmtu-echo");
     // The packets of one echo request, if they are fragments of it.
@@ -3582,8 +3582,8 @@ fn smoke_v6_large_echo_follows_the_path_mtu() -> TestResult {
     let mut stranger = sent[0].clone();
     stranger[IPV6_HDR_LEN + 8 + 4] ^= 1; // another identifier
     hosts.too_big(1400, &stranger);
-    if ipv6_stack::path_mtus_held_in(0) != 0 {
-        return TestResult::Fail("a message that was never sent set the path MTU");
+    if ipv6_stack::path_mtus_held_in(0) != 1 {
+        return TestResult::Fail("a quoted ICMPv6 message did not set the path MTU");
     }
     hosts.too_big(1400, &sent[0]);
     let _ = drain_v6();

@@ -654,6 +654,21 @@ fn smoke_socket_inet_raw_icmp_hdrincl_and_peer_rx() -> TestResult {
     {
         return TestResult::Fail("raw send changed the supplied packet or looped it back");
     }
+    // `raw_send_hdrinc` does not look at the version.
+    let mut other = datagram;
+    other[0] = 0x56;
+    let sent = sock.dispatch_op(SocketOp::Send {
+        buf: &other,
+        flags: 0,
+        addr: Some(build_sockaddr_in(u32::from_be_bytes(PEER), 0)),
+    });
+    let first = ICMP_TX_CAPTURE
+        .lock()
+        .pop()
+        .and_then(|wire| wire.get(ETH_HDR_LEN).copied());
+    if !matches!(sent, SocketOpResult::Ok(32)) || first != Some(0x56) {
+        return TestResult::Fail("a header of another version was not sent as it is");
+    }
 
     wire[..6].copy_from_slice(&MAC);
     wire[6..12].copy_from_slice(&PEER_MAC);

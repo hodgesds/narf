@@ -147,7 +147,8 @@ pub fn send(
             return Err(IcmpError2::InvalidHeader);
         }
         let ihl = usize::from(data[0] & 15) * 4;
-        if data[0] >> 4 != 4 || ihl < IPV4_HDR_LEN || ihl > total {
+        // `raw_send_hdrinc` looks at the length alone, and not at the version.
+        if ihl < IPV4_HDR_LEN || ihl > total {
             return Err(IcmpError2::InvalidHeader);
         }
         ip.copy_from_slice(data);

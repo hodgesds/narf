@@ -813,7 +813,7 @@ pub fn icmp_raw_recv(sock: &Arc<IcmpRawSocket>) -> Option<IcmpDatagram> {
 pub enum IcmpError2 {
     /// A netfilter rule dropped the packet on its way out (-EPERM).
     NotPermitted,
-    /// The supplied IP_HDRINCL header does not describe an IPv4 ICMP datagram.
+    /// The supplied IP_HDRINCL header is too short, or longer than the datagram.
     InvalidHeader,
     NoInterface,
     NetworkUnreachable,

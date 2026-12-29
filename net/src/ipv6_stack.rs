@@ -32,7 +32,6 @@ use crate::tcb_map::TcbMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use narf_lib::tcb_arena::TcbDeque;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv6::{device_in, Key};
@@ -1864,7 +1863,6 @@ fn xmit_icmp6(
     }
     let counters = mib::of(iface.net_ns_id, &iface.name);
     if protocol == NEXT_HEADER_ICMPV6 {
-        note_large_icmp6(iface.net_ns_id, dst_ip, body);
         counters.icmp_message(body.first().copied().unwrap_or(0), true);
     }
     let info = crate::iface::TxSkbInfo {
@@ -2009,43 +2007,6 @@ fn path_mtu_by(
     // `rt6_exceptions_update_pmtu`: at most that of the device.
     let learned = learned_path_mtu(iface.net_ns_id, destination).map(|mtu| mtu.min(device));
     learned.or(route.mtu()).unwrap_or(device).min(MOST)
-}
-
-/// The last ICMPv6 messages this host sent of its own accord that are larger
-/// than every link carries, so that a Packet Too Big can be about them: namespace, destination, type and code,
-/// and the word after the checksum (an echo's identifier and sequence number).
-type LargeIcmp6 = (u64, [u8; 16], [u8; 2], [u8; 4]);
-
-static LARGE_ICMP6: IrqSafeSpinLock<TcbDeque<LargeIcmp6>> = IrqSafeSpinLock::new(TcbDeque::new());
-
-/// How many of them are remembered.
-const MAX_LARGE_ICMP6: usize = 64;
-
-fn large_icmp6(net_ns_id: u64, destination: [u8; 16], message: &[u8]) -> Option<LargeIcmp6> {
-    let head = message.get(..8)?;
-    Some((
-        net_ns_id,
-        destination,
-        [head[0], head[1]],
-        [head[4], head[5], head[6], head[7]],
-    ))
-}
-
-/// Remember `message` if it is large. An echo reply is not: whoever asked chose
-/// where it goes and what it says.
-fn note_large_icmp6(net_ns_id: u64, destination: [u8; 16], message: &[u8]) {
-    if message.first() == Some(&ICMPV6_ECHO_REPLY)
-        || IPV6_HDR_LEN + message.len() <= crate::pkt_ipv6::ICMPV6_MIN_MTU
-    {
-        return;
-    }
-    if let Some(sent) = large_icmp6(net_ns_id, destination, message) {
-        let mut last = LARGE_ICMP6.lock();
-        if last.len() >= MAX_LARGE_ICMP6 {
-            last.pop_front();
-        }
-        last.push_back(sent);
-    }
 }
 
 /// Originate one ICMPv6 message on `iface_name`: resolve the
@@ -3748,12 +3709,9 @@ fn learned_path_mtu(net_ns_id: u64, destination: &[u8; 16]) -> Option<u32> {
 }
 
 /// `icmpv6_notify` for a Packet Too Big: the quoted packet has to be one that
-/// a UDP socket or a TCP connection here sent, or one of the last large
-/// ICMPv6 messages but a reply. Then its destination's path MTU is the one reported, if that is
-/// smaller than before, for the next ten minutes.
-///
-/// LINUX-GAP: `icmpv6_err` believes a quoted ICMPv6 message whether or not it
-/// was sent, so that anybody can set the path MTU to any destination.
+/// a UDP socket or a TCP connection here sent, or an ICMPv6 message, about which nobody
+/// here is asked (`icmpv6_err`). Then its destination's path MTU is the one reported, if
+/// that is smaller than before, for the next ten minutes.
 #[inline(never)]
 fn update_path_mtu(net_ns_id: u64, iface: &str, ifindex: u32, hop_limit: u8, body: &[u8]) {
     // ICMPv6 error body: type/code/checksum, 32-bit MTU, then the invoking
@@ -3787,7 +3745,8 @@ fn update_path_mtu(net_ns_id: u64, iface: &str, ifindex: u32, hop_limit: u8, bod
     };
     let source_port = u16::from_be_bytes([head[0], head[1]]);
     let destination_port = u16::from_be_bytes([head[2], head[3]]);
-    if !crate::ipv6::addrs::is_local_in(net_ns_id, &sent.src_ip) {
+    let icmp6 = l4.proto == NEXT_HEADER_ICMPV6;
+    if !icmp6 && !crate::ipv6::addrs::is_local_in(net_ns_id, &sent.src_ip) {
         return;
     }
     let ours = match l4.proto {
@@ -3829,9 +3788,7 @@ fn update_path_mtu(net_ns_id: u64, iface: &str, ifindex: u32, hop_limit: u8, bod
             mtu,
             narf_scheduler::narf_time::monotonic_ns().saturating_add(PMTU_EXPIRES_NS),
         ),
-        NEXT_HEADER_ICMPV6 => large_icmp6(net_ns_id, sent.dst_ip, head)
-            .is_some_and(|quoted| LARGE_ICMP6.lock().contains(&quoted)),
-        _ => false,
+        _ => icmp6,
     };
     if !ours {
         return;
@@ -3930,7 +3887,6 @@ pub fn raw_checksum(buf: &[u8]) -> u16 {
 pub fn __reset_for_test() {
     FRAGS.lock().clear();
     PMTU.lock().clear();
-    LARGE_ICMP6.lock().clear();
     let gone = PENDING6.lock().remove_where(|_| true);
     drop(gone);
     ICMP6_ERROR_RATE_LIMIT.__reset_for_test();

@@ -2926,8 +2926,7 @@ socket `IPV6_MTU`, and learned destination PMTU, which from
 message sets the last one when it quotes a packet that a UDP socket of the
 namespace sends (`install_udp6_socket_hook`, `__udp6_lib_err`), a WireGuard
 device's, a TCP segment on its way (`tcp::core::packet_too_big6`,
-`tcp_v6_err`) or one of the last 64 ICMPv6 messages above 1280 bytes that are
-no echo replies, and
+`tcp_v6_err`) or any ICMPv6 message, whether this host sent it or not (`icmpv6_err`), and
 reports an MTU of at least 1280 that is smaller than the known
 one. It lasts ten minutes (`ip6_rt_mtu_expires`), for at most 5120
 destinations per namespace; the oldest makes room. An IPv6 TCP connection
