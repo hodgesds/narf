@@ -20504,6 +20504,12 @@ fn install_ipv6_ancillary(
                 i32::from(ancillary.traffic_class).to_ne_bytes().to_vec(),
             ));
         }
+        if asked.flowinfo {
+            records.extend(crate::socket::flowinfo_cmsg(
+                ancillary.traffic_class,
+                ancillary.flow_label,
+            ));
+        }
         if asked.origdstaddr {
             let destination = ancillary.destination;
             // `__ipv6_addr_needs_scope_id`.

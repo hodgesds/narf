@@ -1069,6 +1069,8 @@ pub struct RxIpMeta {
     pub ttl: u8,
     /// IPv4 TOS byte, or IPv6 traffic class.
     pub tos: u8,
+    /// IPv6 flow label (`IPV6_FLOWINFO`), 0 for IPv4.
+    pub flow_label: u32,
 }
 
 /// Deliver a received UDP datagram to matching socket(s).
@@ -1478,7 +1480,11 @@ fn smoke_udp_recv_loopback_inject() -> TestResult {
         [10, 0, 0, 1],
         [0, 0, 0, 0],
         &seg,
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            flow_label: 0,
+        },
     );
 
     let mut buf = [0u8; 64];
@@ -1517,7 +1523,11 @@ fn smoke_udp_connected_mode_filters_peer() -> TestResult {
         [10, 0, 0, 99],
         [0, 0, 0, 0],
         &seg,
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            flow_label: 0,
+        },
     );
 
     let mut buf = [0u8; 64];
@@ -1566,7 +1576,11 @@ fn smoke_udp_rcvbuf_full_drops_newest() -> TestResult {
             [10, 0, 0, 1],
             [0, 0, 0, 0],
             &seg(9001, port, &[b]),
-            RxIpMeta { ttl: 64, tos: 0 },
+            RxIpMeta {
+                ttl: 64,
+                tos: 0,
+                flow_label: 0,
+            },
         );
     }
     let mut got = alloc::vec::Vec::new();
@@ -1600,7 +1614,11 @@ fn smoke_udp_large_datagram_under_mtu() -> TestResult {
         [10, 0, 0, 1],
         [0, 0, 0, 0],
         &seg,
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            flow_label: 0,
+        },
     );
 
     let mut buf = alloc::vec![0u8; 1500];
@@ -1644,7 +1662,11 @@ fn smoke_udp_reuseport_load_balance() -> TestResult {
             [10, 0, 0, 1],
             [0, 0, 0, 0],
             &seg,
-            RxIpMeta { ttl: 64, tos: 0 },
+            RxIpMeta {
+                ttl: 64,
+                tos: 0,
+                flow_label: 0,
+            },
         );
     }
 
@@ -1692,7 +1714,11 @@ fn smoke_udp_deliver_accepts_large_datagram() -> TestResult {
         [10, 0, 0, 5],
         [0, 0, 0, 0],
         &seg,
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            flow_label: 0,
+        },
     );
 
     let mut buf = alloc::vec![0u8; 1100];
@@ -1762,7 +1788,11 @@ fn smoke_udp_deliver_validates_length_field() -> TestResult {
         [10, 0, 0, 1],
         [0, 0, 0, 0],
         &[0u8; 7],
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            flow_label: 0,
+        },
     );
     // Length field bigger than the segment: short packet, dropped.
     let mut long = seg(9001, port, b"data");
@@ -1771,7 +1801,11 @@ fn smoke_udp_deliver_validates_length_field() -> TestResult {
         [10, 0, 0, 1],
         [0, 0, 0, 0],
         &long,
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            flow_label: 0,
+        },
     );
     // Length field smaller than the header: dropped.
     let mut tiny = seg(9001, port, b"data");
@@ -1780,7 +1814,11 @@ fn smoke_udp_deliver_validates_length_field() -> TestResult {
         [10, 0, 0, 1],
         [0, 0, 0, 0],
         &tiny,
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            flow_label: 0,
+        },
     );
     if udp_recv(&sock, &mut buf) != Err(UdpError::WouldBlock) {
         udp_close(&sock);
@@ -1793,7 +1831,11 @@ fn smoke_udp_deliver_validates_length_field() -> TestResult {
         [10, 0, 0, 1],
         [0, 0, 0, 0],
         &padded,
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            flow_label: 0,
+        },
     );
     let r = udp_recv(&sock, &mut buf);
     udp_close(&sock);
@@ -1815,7 +1857,11 @@ fn smoke_udp_recv_truncates_to_buffer() -> TestResult {
         [10, 0, 0, 1],
         [0, 0, 0, 0],
         &seg(9001, port, b"0123456789"),
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            flow_label: 0,
+        },
     );
     let mut small = [0u8; 4];
     let first = udp_recv(&sock, &mut small);
@@ -1843,13 +1889,21 @@ fn smoke_udp_disconnect_accepts_any_peer() -> TestResult {
         [10, 0, 0, 2],
         [0, 0, 0, 0],
         &seg(9002, port, b"p"),
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            flow_label: 0,
+        },
     );
     deliver(
         [10, 0, 0, 3],
         [0, 0, 0, 0],
         &seg(9003, port, b"x"),
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            flow_label: 0,
+        },
     );
     let mut buf = [0u8; 4];
     let peer_ok = udp_recv(&sock, &mut buf) == Ok((1, SocketAddrV4::new([10, 0, 0, 2], 9002)));
@@ -1859,7 +1913,11 @@ fn smoke_udp_disconnect_accepts_any_peer() -> TestResult {
         [10, 0, 0, 3],
         [0, 0, 0, 0],
         &seg(9003, port, b"y"),
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            flow_label: 0,
+        },
     );
     let after = udp_recv(&sock, &mut buf);
     udp_close(&sock);
@@ -1971,7 +2029,11 @@ fn smoke_udp_snapshot_rows() -> TestResult {
         [10, 0, 0, 2],
         [0, 0, 0, 0],
         &seg(9002, port, b"q"),
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            flow_label: 0,
+        },
     );
     let connected = row(port);
     udp_close(&sock);
@@ -2020,7 +2082,11 @@ fn smoke_udp_namespace_isolation() -> TestResult {
         [10, 0, 0, 1],
         [0, 0, 0, 0],
         &seg(9001, port, b"g"),
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            flow_label: 0,
+        },
         0,
     );
     let mut buf = [0u8; 4];
@@ -2065,7 +2131,11 @@ fn smoke_udp_bindtodevice_rx_scoring() -> TestResult {
             [10, 0, 0, 1],
             [0, 0, 0, 0],
             &seg(9001, port, b"5"),
-            RxIpMeta { ttl: 64, tos: 0 },
+            RxIpMeta {
+                ttl: 64,
+                tos: 0,
+                flow_label: 0,
+            },
             5,
         );
     }
@@ -2076,7 +2146,11 @@ fn smoke_udp_bindtodevice_rx_scoring() -> TestResult {
         [10, 0, 0, 1],
         [0, 0, 0, 0],
         &seg(9001, port, b"6"),
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            flow_label: 0,
+        },
         6,
     );
     let unbound_got = take(&unbound) && !take(&pinned);

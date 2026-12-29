@@ -13724,7 +13724,11 @@ fn smoke_abi_socket_pktinfo_spec_dst_is_the_route_back() -> TestResult {
                 PORT,
                 b"mdns",
                 b,
-                narf_net::udp_sock::RxIpMeta { ttl: 255, tos: 0 },
+                narf_net::udp_sock::RxIpMeta {
+                    ttl: 255,
+                    tos: 0,
+                    flow_label: 0,
+                },
             ) {
                 return Err("the group datagram arriving on B reached no socket");
             }
@@ -15005,7 +15009,11 @@ fn smoke_abi_inet6_dgram_recvmsg_tclass_cmsg() -> TestResult {
             PORT,
             payload,
             1,
-            narf_net::udp_sock::RxIpMeta { ttl: 37, tos: 0x2e },
+            narf_net::udp_sock::RxIpMeta {
+                ttl: 37,
+                tos: 0x2e,
+                flow_label: 0,
+            },
         ) {
             Ok(())
         } else {

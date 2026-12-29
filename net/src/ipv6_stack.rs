@@ -1369,6 +1369,19 @@ fn passes_out(
     )
 }
 
+/// The flow label of a datagram from `source` to `destination`, with their ports
+/// (`ip6_make_flowlabel`).
+pub fn udp_flow_label(
+    net_ns_id: u64,
+    auto: flowlabel::Auto,
+    source: (&[u8; 16], u16),
+    destination: (&[u8; 16], u16),
+) -> u32 {
+    let ends = (source.0, destination.0);
+    let ports = (source.1, destination.1);
+    flowlabel::complete(net_ns_id, 0, auto, ends, NEXT_HEADER_UDP, ports)
+}
+
 /// Whether the netfilter hooks let a UDP datagram from this host to itself
 /// through, which the socket layer hands over without sending a packet on
 /// `lo`: out of `lo`, and back in. `Err` when it does not get out.
@@ -3110,6 +3123,7 @@ fn dispatch_l4(net_ns_id: u64, iface: &str, at: usize, err_ctx: Icmp6ErrorCtx<'_
     let meta = crate::udp_sock::RxIpMeta {
         ttl: ip.hop_limit,
         tos: ip.traffic_class,
+        flow_label: ip.flow_label,
     };
     let (proto, l4) = (whole[err_ctx.nhoff], whole.get(at..).unwrap_or_default());
     // IPsec: ESP / AH / ESP-in-UDP, and the inbound policy check.
@@ -3337,8 +3351,18 @@ fn handle_icmp6(
     counters.icmp_message(hdr.typ, false);
     // `rawv6_local_deliver`, to the sockets of the arrival device's namespace: before and
     // whatever the host does about the message.
-    icmp6_sock::on_rx_on(
-        net_ns_id, ifindex, hop_limit, src_ip, dst_ip, hdr.typ, hdr.code, body,
+    let flowinfo = ctx.invoking.first_chunk::<4>();
+    let flowinfo = flowinfo.map_or(0, |word| u32::from_be_bytes(*word) & 0x0fff_ffff);
+    icmp6_sock::on_rx_with(
+        net_ns_id,
+        icmp6_sock::Arrived {
+            ifindex,
+            hop_limit,
+            flowinfo,
+        },
+        (src_ip, dst_ip),
+        (hdr.typ, hdr.code),
+        body,
     );
     match hdr.typ {
         ICMPV6_DESTINATION_UNREACHABLE | ICMPV6_TIME_EXCEEDED | ICMPV6_PARAMETER_PROBLEM => {

@@ -467,7 +467,11 @@ fn smoke_e2e_udp_send_recv_loopback() -> TestResult {
         [127, 0, 0, 1], // src IP
         SERVER_IP,
         &seg,
-        crate::udp_sock::RxIpMeta { ttl: 64, tos: 0 },
+        crate::udp_sock::RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            flow_label: 0,
+        },
     );
 
     let mut buf = vec![0u8; 64];
@@ -1129,7 +1133,11 @@ fn smoke_e2e_udp_reuseport_load_balance() -> TestResult {
             [10, 0, 0, 1],
             [0, 0, 0, 0],
             &seg,
-            crate::udp_sock::RxIpMeta { ttl: 64, tos: 0 },
+            crate::udp_sock::RxIpMeta {
+                ttl: 64,
+                tos: 0,
+                flow_label: 0,
+            },
         );
     }
 

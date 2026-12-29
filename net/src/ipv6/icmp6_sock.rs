@@ -43,6 +43,17 @@ pub struct Icmp6Msg {
     /// The IPv6 header's hop limit (IPV6_HOPLIMIT); Neighbor Discovery
     /// requires 255 (RFC 4861 §6.1.2).
     pub hop_limit: u8,
+    /// The traffic class and the flow label (`ip6_flowinfo`), which IPV6_TCLASS and
+    /// IPV6_FLOWINFO report.
+    pub flowinfo: u32,
+}
+
+/// How a message arrived: see [`Icmp6Msg`].
+#[derive(Clone, Copy, Debug)]
+pub struct Arrived {
+    pub ifindex: u32,
+    pub hop_limit: u8,
+    pub flowinfo: u32,
 }
 
 #[derive(Debug)]
@@ -157,6 +168,23 @@ pub fn on_rx_on(
     code: u8,
     body: &[u8],
 ) {
+    let arrived = Arrived {
+        ifindex,
+        hop_limit,
+        flowinfo: 0,
+    };
+    on_rx_with(net_ns_id, arrived, (src_ip, dst_ip), (typ, code), body);
+}
+
+/// [`on_rx_on`] for a message of the type and code `kind` between the addresses `ends`.
+pub fn on_rx_with(
+    net_ns_id: u64,
+    arrived: Arrived,
+    ends: ([u8; 16], [u8; 16]),
+    kind: (u8, u8),
+    body: &[u8],
+) {
+    let ((src_ip, dst_ip), (typ, code)) = (ends, kind);
     let socks: Vec<Arc<IrqSafeSpinLock<Sock>>> = SOCKS.lock().values().cloned().collect();
     let msg = Icmp6Msg {
         src_ip,
@@ -164,8 +192,9 @@ pub fn on_rx_on(
         typ,
         code,
         body: body.to_vec(),
-        ifindex,
-        hop_limit,
+        ifindex: arrived.ifindex,
+        hop_limit: arrived.hop_limit,
+        flowinfo: arrived.flowinfo,
     };
     for arc in &socks {
         let mut g = arc.lock();

@@ -1284,7 +1284,11 @@ fn local_deliver_finish(
             ip.src_ip,
             ip.dst_ip,
             payload,
-            crate::udp_sock::RxIpMeta { ttl, tos },
+            crate::udp_sock::RxIpMeta {
+                ttl,
+                tos,
+                flow_label: 0,
+            },
             // The arrival interface, Linux's `dif`. `handle_ipv4` has
             // carried the NAME all along; only the index was missing, which
             // is why SO_BINDTODEVICE could not be checked on receive.

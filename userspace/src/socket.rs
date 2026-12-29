@@ -2357,6 +2357,7 @@ pub(crate) struct Inet6CmsgOptions {
     pub pktinfo: bool,
     pub hoplimit: bool,
     pub tclass: bool,
+    pub flowinfo: bool,
     pub origdstaddr: bool,
 }
 
@@ -2541,6 +2542,7 @@ struct DgramPacket6 {
     destination: [u8; 16],
     hop_limit: i32,
     traffic_class: u8,
+    flow_label: u32,
     payload: Vec<u8>,
     /// `UDP_GRO` segment size of a coalesced loopback GSO datagram; 0
     /// otherwise (see [`Inet4RxInfo::gso_size`]).
@@ -2556,6 +2558,15 @@ struct DgramPacket6 {
     inet4_rx: Option<Inet4RxInfo>,
 }
 
+/// `ip6_datagram_recv_specific_ctl`, IPV6_FLOWINFO: the traffic class and the flow label as
+/// they are in the header, for a packet that has one of them.
+pub(crate) fn flowinfo_cmsg(traffic_class: u8, flow_label: u32) -> Option<(i32, i32, Vec<u8>)> {
+    let flowinfo = u32::from(traffic_class) << 20 | flow_label;
+    const SOL_IPV6: i32 = 41;
+    let kind = sockopt::IPV6_FLOWINFO as i32;
+    (flowinfo != 0).then(|| (SOL_IPV6, kind, flowinfo.to_be_bytes().to_vec()))
+}
+
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct Inet6RecvAncillary {
     pub destination: [u8; 16],
@@ -2563,6 +2574,7 @@ pub(crate) struct Inet6RecvAncillary {
     pub ifindex: u32,
     pub hop_limit: i32,
     pub traffic_class: u8,
+    pub flow_label: u32,
     /// The `UDP_GRO` cmsg's segment size, or 0 for no cmsg.
     pub gso_size: u16,
     /// Arrival time, as [`Inet4RxInfo::tstamp_ns`].
@@ -4245,6 +4257,7 @@ impl SocketFile {
             pktinfo: options.ipv6_recvpktinfo,
             hoplimit: options.ipv6_recvhoplimit,
             tclass: options.ext.ipv6_recvtclass,
+            flowinfo: options.ext.ipv6_flowinfo,
             origdstaddr: options.ext.ipv6_recvorigdstaddr,
         }
     }
@@ -12012,7 +12025,8 @@ impl SocketFile {
                                 dport: port.map_or(0, |b| u16::from_be_bytes([b[0], b[1]])),
                                 ifindex: msg.ifindex,
                                 hop_limit: i32::from(msg.hop_limit),
-                                traffic_class: 0,
+                                traffic_class: (msg.flowinfo >> 20) as u8,
+                                flow_label: msg.flowinfo & 0x000f_ffff,
                                 gso_size: 0,
                                 tstamp_ns: rx_tstamp_now_ns(),
                                 hwtstamp_ns: None,
@@ -12063,6 +12077,7 @@ impl SocketFile {
                 destination: dest.0,
                 hop_limit: 64,
                 traffic_class: 0,
+                flow_label: 0,
                 payload: buf.to_vec(),
                 gso_size: 0,
                 tstamp_ns: rx_tstamp_now_ns(),
@@ -20108,6 +20123,7 @@ fn smoke_ipv6_socket_options_and_ancillary_are_per_datagram() -> TestResult {
         (IPV6_RECVPKTINFO, 1u32),
         (IPV6_RECVHOPLIMIT, 1),
         (sockopt::IPV6_RECVTCLASS, 1),
+        (sockopt::IPV6_FLOWINFO, 1),
         (IPV6_RECVERR, 1),
         (IPV6_DONTFRAG, 1),
         (IPV6_UNICAST_HOPS, 37),
@@ -20128,6 +20144,7 @@ fn smoke_ipv6_socket_options_and_ancillary_are_per_datagram() -> TestResult {
         ifindex: 9,
         hop_limit: 37,
         traffic_class: 0x2e,
+        flow_label: 0x12345,
         gso_size: 0,
         tstamp_ns: 0,
         hwtstamp_ns: None,
@@ -20138,12 +20155,16 @@ fn smoke_ipv6_socket_options_and_ancillary_are_per_datagram() -> TestResult {
     if asked.pktinfo
         && asked.hoplimit
         && asked.tclass
+        && asked.flowinfo
+        && flowinfo_cmsg(0, 0).is_none()
+        && flowinfo_cmsg(0x2e, 0x12345) == Some((41, 11, alloc::vec![2, 0xe1, 0x23, 0x45]))
         && !asked.origdstaddr
         && socket.take_inet6_recv_ancillary().is_some_and(|value| {
             value.destination == ancillary.destination
                 && value.ifindex == 9
                 && value.hop_limit == 37
                 && value.traffic_class == 0x2e
+                && value.flow_label == 0x12345
         })
         && socket.take_inet6_recv_ancillary().is_none()
     {

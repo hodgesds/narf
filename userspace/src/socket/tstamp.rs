@@ -388,6 +388,11 @@ impl SocketFile {
                     let tc = (ip6[0] & 0x0f) << 4 | ip6[1] >> 4;
                     out.push((SOL_IPV6, 67, i32::from(tc).to_ne_bytes().to_vec()));
                 }
+                if asked.flowinfo {
+                    let word = u32::from_be_bytes([ip6[0], ip6[1], ip6[2], ip6[3]]);
+                    let tc = (word >> 20) as u8;
+                    out.extend(super::flowinfo_cmsg(tc, word & 0x000f_ffff));
+                }
                 offender[8..24].copy_from_slice(&saddr);
                 // `ipv6_iface_scope_id`: a link-local address names the
                 // interface.

@@ -5222,8 +5222,9 @@ get the answer.
 With an IPv4 datagram `recvmsg` on an AF_INET6 socket gives `IPV6_PKTINFO` with
 the v4-mapped destination, if asked for, and then the IPv4 control messages that
 the socket asked for with its `IPPROTO_IP` options, but not `IPV6_HOPLIMIT`,
-`IPV6_TCLASS` and `IPV6_ORIGDSTADDR`, which come with IPv6 ones
-(`udpv6_recvmsg`). An error about an IPv4 datagram, which the socket asks for
+`IPV6_TCLASS`, `IPV6_FLOWINFO` and `IPV6_ORIGDSTADDR`, which come with IPv6 ones
+(`udpv6_recvmsg`). `IPV6_FLOWINFO` has the traffic class and the flow label as they are in
+the header, for a packet that has one of them. An error about an IPv4 datagram, which the socket asks for
 with `IP_RECVERR`, is an `IPV6_RECVERR` message with v4-mapped addresses
 (`ipv6_recv_error`). A raw IPv6 socket carries no IPv4 (`EADDRNOTAVAIL` from
 `bind`).

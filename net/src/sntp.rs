@@ -1119,7 +1119,16 @@ mod tests {
         seg[2..4].copy_from_slice(&client_port.to_be_bytes());
         seg[4..6].copy_from_slice(&udp_len.to_be_bytes());
         seg[UDP_HDR_LEN..].copy_from_slice(&payload);
-        udp_deliver(E2E_SERVER, E2E_LOCAL, &seg, RxIpMeta { ttl: 64, tos: 0 });
+        udp_deliver(
+            E2E_SERVER,
+            E2E_LOCAL,
+            &seg,
+            RxIpMeta {
+                ttl: 64,
+                tos: 0,
+                flow_label: 0,
+            },
+        );
         Ok(())
     }
 
