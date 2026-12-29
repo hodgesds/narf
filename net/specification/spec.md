@@ -1508,7 +1508,8 @@ through `nl_groups` or `NETLINK_ADD_MEMBERSHIP` receive them.
 `build_replies_and_notifications_in(net_ns_id, datagram, admin, options) ->
 (replies, notifications)` builds the one of a create once the device is set up
 (`rtmsg_ifinfo`), which names the device it made (also from a `"<kind>%d"`
-pattern). Every other change of a link, and its end, goes to the event sink as it
+pattern). With `IFLA_MASTER` that one goes to the event sink before the device gets its
+master, and the master is a change of its own (`rtnl_newlink_create`). Every other change of a link, and its end, goes to the event sink as it
 is made: a request with several changes sends a message for each, and
 `netif_state_change` at its end for a group, options of the device's kind,
 `IFLA_AF_SPEC` or `IFLA_XDP`, also where a later attribute was refused

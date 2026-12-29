@@ -2804,7 +2804,8 @@ fn resolve_link(
 /// device (CAP_NET_ADMIN only: a delegated handle names an existing
 /// interface) in the namespace that the request names for it
 /// ([`link_ops::LinkReq::dev_net`]), then `rtnl_configure_link` applies the
-/// header's flags and `IFLA_MASTER` enslaves it.
+/// header's flags and `IFLA_MASTER` enslaves it. The caller tells of the device,
+/// unless it has a master: then it is told of here.
 fn rtnl_newlink_create(
     request: &[u8],
     ops: Option<&'static link_ops::RtnlLinkOps>,
@@ -2818,13 +2819,15 @@ fn rtnl_newlink_create(
         return Err(EOPNOTSUPP);
     }
     const ERANGE: i32 = 34;
-    let master = match find_attr(request, 16, IFLA_MASTER) {
-        Some(raw) => {
-            let raw: [u8; 4] = raw.get(..4).ok_or(ERANGE)?.try_into().map_err(|_| ERANGE)?;
-            Some(u32::from_ne_bytes(raw))
-        }
-        None => None,
+    let number = |attr: u16| -> Result<Option<u32>, i32> {
+        let Some(raw) = find_attr(request, 16, attr) else {
+            return Ok(None);
+        };
+        let raw: [u8; 4] = raw.get(..4).ok_or(ERANGE)?.try_into().map_err(|_| ERANGE)?;
+        Ok(Some(u32::from_ne_bytes(raw)))
     };
+    let master = number(IFLA_MASTER)?;
+    let group = number(IFLA_GROUP)?;
     let Some(ops) = ops else {
         *msg = Some("Unknown device type");
         return Err(EOPNOTSUPP);
@@ -2837,11 +2840,13 @@ fn rtnl_newlink_create(
     let name = (ops.newlink)(req, data).inspect_err(|_| {
         *msg = link_ops::take_extack();
     })?;
-    if req.ifname.is_some() {
-        let _ = crate::iface::with_features(&name, |dev| {
+    // `rtnl_create_link`.
+    let _ = crate::iface::with_features(&name, |dev| {
+        if req.ifname.is_some() {
             dev.name_assign_type = crate::iface::NET_NAME_USER;
-        });
-    }
+        }
+        dev.netdev_group = group.unwrap_or(dev.netdev_group);
+    });
     let asked = LinkFlags::of(&request[NLMSG_HDRLEN..]);
     if let Err(e) = rtnl_configure_link(&name, asked) {
         if let Some(dellink) = ops.dellink {
@@ -2850,6 +2855,9 @@ fn rtnl_newlink_create(
         return Err(e);
     }
     if let Some(master) = master {
+        // `rtnl_configure_link` has told of the device before it gets a master, which
+        // is a change of its own.
+        rtmsg_ifinfo(req.dev_net(), &name, RTM_NEWLINK);
         // One of the device's own namespace.
         if let Err(e) = do_set_master(req.dev_net(), &name, master) {
             *msg = link_ops::take_extack();
@@ -3335,9 +3343,11 @@ fn apply_mutation(
             let Some(iface_name) = resolve_link(request, hdr.msg_type, hdr.flags, device_ns)?
             else {
                 let name = rtnl_newlink_create(request, ops, &req, info_data, authority, msg)?;
-                set_group(request, &name)?;
+                if find_attr(request, 16, IFLA_MASTER).is_some() {
+                    return Ok(());
+                }
                 crate::iface::flags::told(&name);
-                // `register_netdevice`'s RTM_NEWLINK for the new device.
+                // `rtnl_configure_link`'s RTM_NEWLINK for the new device.
                 match target_ns {
                     Some(net_ns_id) => rtmsg_ifinfo(net_ns_id, &name, RTM_NEWLINK),
                     None => events.extend(link_change_message(

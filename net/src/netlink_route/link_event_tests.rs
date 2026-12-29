@@ -13,8 +13,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 use super::{
     build_replies_with_options, clear_event_sink, find_attr, frame_message, install_event_sink,
     link_ops, push_rtattr, ReplyOptions, IFF_RUNNING, IFF_UP, IFLA_EVENT, IFLA_GROUP, IFLA_IFNAME,
-    IFLA_MTU, IFLA_TXQLEN, NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST, RTM_DELLINK,
-    RTM_NEWLINK, RTM_SETLINK,
+    IFLA_MASTER, IFLA_MTU, IFLA_TXQLEN, NLM_F_ACK, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REQUEST,
+    RTM_DELLINK, RTM_NEWLINK, RTM_SETLINK,
 };
 use crate::iface;
 
@@ -210,3 +210,84 @@ fn smoke_link_events_of_a_new_link() -> TestResult {
     }
 }
 kernel_test_in!("net/netlink_route", smoke_link_events_of_a_new_link);
+
+/// `rtnl_newlink_create`: `rtnl_configure_link` tells of the new device before
+/// `do_set_master` gives it its master, which is a message of its own. A device that
+/// does not get it is gone again, and that is told as well.
+fn smoke_link_events_of_a_new_link_with_a_master() -> TestResult {
+    const MASTER: &str = "lneventb0";
+    const CREATE: u16 = NLM_F_CREATE | NLM_F_EXCL;
+    let kind = |kind: &[u8]| {
+        let mut info = Vec::new();
+        push_rtattr(&mut info, link_ops::IFLA_INFO_KIND, kind);
+        info
+    };
+    let (bridge, dummy) = (kind(b"bridge\0"), kind(b"dummy\0"));
+    let result = (|| {
+        let attrs = [
+            (IFLA_IFNAME, &b"lneventb0\0"[..]),
+            (link_ops::IFLA_LINKINFO, &bridge[..]),
+        ];
+        send(RTM_NEWLINK, CREATE, 0, false, &attrs);
+        let index = iface::ifindex_of(MASTER).ok_or("no bridge")?;
+        let create = |master: u32| {
+            let (master, group) = (master.to_ne_bytes(), 9u32.to_ne_bytes());
+            let attrs = [
+                (IFLA_IFNAME, &b"lnevent0\0"[..]),
+                (IFLA_MASTER, &master[..]),
+                (IFLA_GROUP, &group[..]),
+                (link_ops::IFLA_LINKINFO, &dummy[..]),
+            ];
+            heard(DEV, || send(RTM_NEWLINK, CREATE, 0, false, &attrs)).1
+        };
+        let messages = create(index);
+        let master = |message: &Vec<u8>| find_attr(message, 16, IFLA_MASTER).map(<[u8]>::to_vec);
+        let Some((first, others)) = messages.split_first() else {
+            return Err("nobody is told of a new device with a master");
+        };
+        if word(first, 28) != ALL
+            || master(first).is_some()
+            || find_attr(first, 16, IFLA_GROUP) != Some(&9u32.to_ne_bytes()[..])
+        {
+            return Err("the first message is not that of the device without a master");
+        }
+        if !others
+            .iter()
+            .any(|m| master(m) == Some(index.to_ne_bytes().to_vec()))
+            || others.iter().any(|m| word(m, 28) == ALL)
+        {
+            return Err("the master is not a change of its own");
+        }
+        send(
+            RTM_DELLINK,
+            0,
+            iface::ifindex_of(DEV).unwrap_or(0),
+            false,
+            &[],
+        );
+        if iface::lookup(DEV).is_some() {
+            return Err("the device did not go");
+        }
+        let kinds: Vec<u16> = create(0x7fff_fff0)
+            .iter()
+            .map(|message| u16::from_ne_bytes([message[4], message[5]]))
+            .collect();
+        if kinds != [RTM_NEWLINK, RTM_DELLINK] || iface::lookup(DEV).is_some() {
+            return Err("a device without the master that was asked for: not told of and gone");
+        }
+        Ok(())
+    })();
+    for name in [DEV, MASTER] {
+        if let Some(index) = iface::ifindex_of(name) {
+            send(RTM_DELLINK, 0, index, false, &[]);
+        }
+    }
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(e) => TestResult::Fail(e),
+    }
+}
+kernel_test_in!(
+    "net/netlink_route",
+    smoke_link_events_of_a_new_link_with_a_master
+);
