@@ -31,6 +31,8 @@ pub(crate) mod admin;
 pub mod attrs;
 #[path = "iface_boot_names.rs"]
 mod boot_names;
+#[path = "iface_driver_setup.rs"]
+mod driver_setup;
 #[path = "iface_flags.rs"]
 pub mod flags;
 #[path = "iface_index.rs"]
@@ -46,6 +48,7 @@ mod rename;
 #[path = "iface_walk.rs"]
 pub(crate) mod walk;
 pub use admin::{set_open_stop_target, OpenStopEvent, OpenStopTarget};
+pub use driver_setup::DriverSetup;
 pub use index::{lookup_port, lookup_uid, port_of, redirect_port, stable_ifindex, uid_of, DevUid};
 pub use link_settings::{link_settings, LinkSettings};
 pub use monitor::{
@@ -1237,6 +1240,16 @@ pub(crate) fn swap_net_sysfs_hook(hook: usize) -> usize {
 }
 
 pub(crate) fn net_sysfs_notify(event: NetSysfsEvent<'_>) {
+    match event {
+        // It gets the device once the driver is through with it.
+        NetSysfsEvent::Added(name) | NetSysfsEvent::Updated(name)
+            if driver_setup::is_pending(name) =>
+        {
+            return;
+        }
+        NetSysfsEvent::Removed(name) => driver_setup::forget(name),
+        _ => {}
+    }
     let v = NET_SYSFS_HOOK.load(Ordering::Acquire);
     if v == 0 {
         return;
@@ -1889,6 +1902,7 @@ fn register_inner(
     // hook reaches into the procfs registry, which must not be entered under
     // this lock.
     dev_conf_event(&name, true);
+    driver_setup::holds_back(&name, registered.is_some());
     net_sysfs_notify(NetSysfsEvent::Added(&name));
     if let Some(dev) = registered {
         use crate::netdev_notifier as nn;

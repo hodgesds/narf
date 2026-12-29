@@ -832,6 +832,7 @@ pub fn adopt(
 /// `register_netdev`: the interface, with the queues it starts with.
 pub fn publish_port(port: &Arc<Port>, bus_info: String) {
     let dev = &port.dev;
+    let _setup = narf_net::iface::DriverSetup::begin();
     let name = publish::publish_netdev_with_context(
         dev.mac,
         port.cookie,

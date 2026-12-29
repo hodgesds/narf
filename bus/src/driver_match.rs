@@ -802,6 +802,8 @@ pub fn probe_all(
             // Registrations the probe makes belong to `d`.
             let result = {
                 let _probe = crate::device_link::enter_probe(d.addr);
+                // A network device is told of when its driver has set it up.
+                let _setup = narf_net::iface::DriverSetup::begin();
                 (m.probe)(*d, cap)
             };
             if PROBE_LOG.load(core::sync::atomic::Ordering::Acquire) {
@@ -1122,6 +1124,7 @@ pub(crate) fn call_module_probe(
     // SAFETY: only `set_module_probe_call_gate` writes this atomic and it
     // stores exactly a `ModuleProbeCallGate` function address.
     let gate: ModuleProbeCallGate = unsafe { core::mem::transmute(gate) };
+    let _setup = narf_net::iface::DriverSetup::begin();
     gate(owner, thunk, dev_token, reserved)
 }
 
@@ -3672,6 +3675,7 @@ fn module_netif_register_inner(
     } else {
         "eth%d"
     };
+    let _setup = narf_net::iface::DriverSetup::begin();
     let name = narf_net::iface::register_with_context(pattern, mac, token, module_net_tx_bridge);
     let bus_info = match device.addr {
         crate::BusAddr::Pcie(address) => alloc::format!("{address:?}"),

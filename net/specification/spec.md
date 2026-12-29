@@ -536,8 +536,11 @@ calls `rtnetlink_event` for every event (`rtnetlink_dev_notifier`), `register` a
 quiet (`rtnl_link_initializing`): the first message about one is the `rtmsg_ifinfo`
 of whoever makes it. A device that is up or down now is told of before NETDEV_UP or
 NETDEV_DOWN is raised (`admin::LinkNotice`), so before what the notifiers make of it: the
-addresses, and the devices on top. A driver's device registers with the flags and features of any
-Ethernet device, so its features are a message of their own.
+addresses, and the devices on top. A driver registers its device
+first and sets it up by further calls; while an `iface::DriverSetup` of its task is held,
+nobody is told of the device, and dropping it sends the one uevent and the one
+`RTM_NEWLINK` (`register_netdev` at the end of a probe). The bus holds one around every
+probe; a driver that registers later holds its own.
 
 
 `enable_zero_copy_tx_context` preserves an owned-frame device cookie alongside

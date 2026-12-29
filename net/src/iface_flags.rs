@@ -86,6 +86,11 @@ pub(crate) fn is_quiet(name: &str) -> bool {
     with_features(name, |entry| entry.dev_flags.quiet) == Ok(true)
 }
 
+/// Nobody is told of the device `name` before it is [`told`].
+pub(super) fn hush(name: &str) {
+    let _ = with_features(name, |entry| entry.dev_flags.quiet = true);
+}
+
 /// The device `name` is set up: its changes are told of from now on.
 pub(crate) fn told(name: &str) {
     let _ = with_features(name, |entry| entry.dev_flags.quiet = false);

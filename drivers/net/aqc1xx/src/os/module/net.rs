@@ -426,6 +426,17 @@ pub mod narf_net {
         use super::super::super::ffi;
         use super::{OffloadCapabilities, RxMeta, TxMeta};
 
+        /// `narf_net::iface::DriverSetup`: the kernel tells of a module's device itself, when
+        /// the module's probe is over.
+        #[derive(Debug)]
+        pub struct DriverSetup;
+
+        impl DriverSetup {
+            pub fn begin() -> Self {
+                Self
+            }
+        }
+
         /// `SendCtxFn` / `SendFrameCtxFn`.
         pub type SendCtxFn = fn(u64, &[u8], TxMeta) -> Result<(), ()>;
         pub use super::super::super::data::SendFrameCtxFn;
