@@ -1477,11 +1477,12 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   reached via `dispatch_unbind` on the supervisor's detach path; UVC
   binding itself stays in the attach cascade, and the registry probe
   always declines. `uvc::detach_all_uvc()` is the wholesale variant
-  for controller-recovery teardown. Indices are not recycled; a
-  replugged camera republishes under a fresh index. Known remainder:
-  the `/sys/class/video4linux/video<N>` kobject has no in-tree
-  removal API, so it lingers after detach; the live paths (devfs
-  node, registry) are the ones withdrawn.
+  for controller-recovery teardown. The node leaves `/dev` and sysfs
+  (`/sys/devices/virtual/video4linux/video<N>`, its links in
+  `/sys/class/video4linux` and `/sys/dev/char`) with a `remove` uevent;
+  its buffers are freed, a `DQBUF` that waits is `EINVAL`, and an open
+  file gets `ENODEV` and `POLLHUP`. A new camera gets the lowest number
+  that no node and no open file has.
 - `cdc_acm_bridge::register_tty_acm(transport)` / `unregister_tty_acm(index)`
   are the publish/withdraw pair for CDC-ACM's `/dev/ttyACM<N>` nodes
   (major 166): the ACM bind path registers after its endpoints are

@@ -9,23 +9,16 @@
 //! When a UVC camera probes (USB class 0x0E), the driver calls
 //! [`register_video`] which:
 //!
-//! 1. Allocates the next `/dev/video<N>` index.
+//! 1. Takes the lowest free `/dev/video<N>` number.
 //! 2. Registers a [`VideoFile`] node, whose ioctls and mappings
 //!    ([`crate::v4l2_ioctl`]) stream the camera's frames.
-//! 3. Registers `/sys/class/video4linux/video<N>/` kobject with `dev`,
-//!    `name`, and `index` attributes.
+//! 3. Publishes the node in sysfs (`node_sysfs.rs`).
 //!
 //! ## FileOps
 //!
 //! - `read`, `write` → `EINVAL`: `uvc_fops` has neither.
 //! - `poll_readiness_for` → `POLL_IN` when a frame is ready, `POLL_PRI` for an
 //!   event.
-//!
-//! ## Sysfs
-//!
-//! - `/sys/class/video4linux/video<N>/dev`   → `"81:<N>\n"`
-//! - `/sys/class/video4linux/video<N>/name`  → camera device string
-//! - `/sys/class/video4linux/video<N>/index` → decimal index
 //!
 //! ## Linux reference
 //!
@@ -40,7 +33,6 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use core::future::Future;
-use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_filesystem::{
     FileOps, FileType, FsError, FsFuture, IoctlContext, MmapBacking, MmapLifetime, Mode, Stat,
@@ -50,6 +42,9 @@ use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::uvc::commit::VsProbeCommit;
+
+#[path = "node_sysfs.rs"]
+mod node_sysfs;
 
 // ── Major number ─────────────────────────────────────────────────────────
 
@@ -64,10 +59,27 @@ const READABLE: u32 = POLL_IN | POLL_RDNORM;
 
 // ── Index allocator ───────────────────────────────────────────────────────
 
-static VIDEO_NEXT_INDEX: AtomicUsize = AtomicUsize::new(0);
+/// `VIDEO_NUM_DEVICES`: how many nodes there can be.
+const MAX_NODES: usize = 256;
 
-fn alloc_index() -> usize {
-    VIDEO_NEXT_INDEX.fetch_add(1, Ordering::Relaxed)
+/// The numbers in use (`devnode_nums`). A number is free again once its node is
+/// unregistered and nobody has it open any more.
+static NUMBERS: IrqSafeSpinLock<Vec<(usize, Weak<SharedDevice>)>> =
+    IrqSafeSpinLock::new(Vec::new());
+
+type SharedDevice = IrqSafeSpinLock<VideoDevice>;
+
+/// Give the device that `new` makes the lowest free number, and register it.
+/// `None` if all numbers are taken.
+fn add_node(new: impl FnOnce(usize) -> VideoDevice) -> Option<usize> {
+    let mut numbers = NUMBERS.lock();
+    numbers.retain(|(_, node)| node.strong_count() != 0);
+    let number = (0..MAX_NODES).find(|n| numbers.iter().all(|(taken, _)| taken != n))?;
+    let node = Arc::new(IrqSafeSpinLock::new(new(number)));
+    numbers.push((number, Arc::downgrade(&node)));
+    drop(numbers);
+    VIDEO_NODES.lock().push(node);
+    Some(number)
 }
 
 // ── Per-device state ──────────────────────────────────────────────────────
@@ -269,24 +281,23 @@ impl VideoDevice {
     }
 
     /// Clear a queue error (`STREAMOFF` / `REQBUFS`, as vb2's
-    /// `__vb2_queue_cancel` does). A disconnected device stays failed.
+    /// `__vb2_queue_cancel` does).
     pub fn clear_queue_error(&mut self) {
-        if self.disconnected {
-            return;
-        }
         self.queue_error = false;
         self.readiness.set(0, POLL_ERR);
     }
 
-    /// The device was unplugged: fail the queue and every later ioctl and
-    /// wake every waiter with `POLLERR | POLLHUP`. Linux ref:
-    /// `uvc_disconnect` → `uvc_queue_cancel(queue, 1)` and
-    /// `video_unregister_device`.
-    pub fn disconnect(&mut self) {
+    /// `vb2_video_unregister_device`: the camera is gone. Every later ioctl is
+    /// `ENODEV` and `poll` says so, the stream is over, and the queue has no owner
+    /// and no buffers, which the caller lets go of without the device lock.
+    #[must_use]
+    pub(crate) fn disconnect(&mut self) -> Vec<crate::v4l2_ioctl::V4l2Buffer> {
         self.disconnected = true;
-        self.streaming = false;
-        self.queue_error = true;
+        self.cancel_queue();
+        let buffers = core::mem::take(&mut self.buffers);
+        self.give_up_queue();
         self.readiness.set(POLL_ERR | POLL_HUP, 0);
+        buffers
     }
 
     /// The queue has no buffers, stream or owner any more.
@@ -301,7 +312,8 @@ impl VideoDevice {
 static VIDEO_NODES: IrqSafeSpinLock<Vec<Arc<IrqSafeSpinLock<VideoDevice>>>> =
     IrqSafeSpinLock::new(Vec::new());
 
-/// Register a new UVC camera device; returns the allocated video<N> index.
+/// Register a new UVC camera device; returns the number of its node, or
+/// `usize::MAX`, which no node has, if there is none left.
 ///
 /// `name` is the camera device string (from the USB product descriptor
 /// or a default like `"USB Video Device"`).
@@ -309,13 +321,10 @@ static VIDEO_NODES: IrqSafeSpinLock<Vec<Arc<IrqSafeSpinLock<VideoDevice>>>> =
 /// Linux ref: `__video_register_device` in
 /// `drivers/media/v4l2-core/v4l2-dev.c`.
 pub fn register_video(name: &str) -> usize {
-    let idx = alloc_index();
-    let dev = Arc::new(IrqSafeSpinLock::new(VideoDevice::new(idx, name.into())));
-    VIDEO_NODES.lock().push(dev);
-
-    // Register sysfs kobject: /sys/class/video4linux/video<N>/
-    register_sysfs(idx, name);
-
+    let Some(idx) = add_node(|idx| VideoDevice::new(idx, name.into())) else {
+        return usize::MAX;
+    };
+    node_sysfs::publish(idx, 0, name);
     idx
 }
 
@@ -329,18 +338,22 @@ pub fn register_video_with_formats(
     formats: Vec<crate::v4l2_ioctl::FmtEntry>,
     control: Option<VsProbeCommit>,
 ) -> usize {
-    let idx = alloc_index();
     let formats = if formats.is_empty() {
         crate::v4l2_ioctl::default_formats()
     } else {
         formats
     };
-    let mut dev = VideoDevice::with_formats(idx, name.into(), formats);
-    if let Some(control) = control {
-        dev.set_control(control);
-    }
-    VIDEO_NODES.lock().push(Arc::new(IrqSafeSpinLock::new(dev)));
-    register_sysfs(idx, name);
+    let new = |idx| {
+        let mut dev = VideoDevice::with_formats(idx, name.into(), formats);
+        if let Some(control) = control {
+            dev.set_control(control);
+        }
+        dev
+    };
+    let Some(idx) = add_node(new) else {
+        return usize::MAX;
+    };
+    node_sysfs::publish(idx, 0, name);
     idx
 }
 
@@ -448,72 +461,39 @@ pub fn device_count() -> usize {
     VIDEO_NODES.lock().len()
 }
 
-/// Detach half of [`register_video`] / [`register_video_with_formats`]:
-/// remove the node with `index` from the registry, so later lookups
-/// (`get_device`, devfs resolution) no longer find it and a replug
-/// publishes under a fresh index. Returns `false` when no node with
-/// `index` is registered (already detached, or never bound) — the
-/// call is idempotent by construction.
+/// Detach half of [`register_video`] / [`register_video_with_formats`]
+/// (`uvc_unregister_video`): the node with `index` goes from the registry, `/dev`
+/// and sysfs, and its queue is given up. Returns `false` when no node with
+/// `index` is registered (already detached, or never bound).
 ///
-/// Lookup is by the node's `index` field, never by vector position,
-/// so removing one entry never renumbers another node's `/dev/video<N>`
-/// minor. Already-open file handles keep their `Arc` to the removed
-/// device; the owning class driver must have already stopped its
-/// capture pump (see `uvc::detach_uvc`), so no new frames arrive
-/// after removal. Indices are never recycled, mirroring
-/// `serial::devfs_bridge::unregister_tty_usb`.
-///
-/// Known remainder: the `/sys/class/video4linux/video<N>` kobject
-/// registered by `register_sysfs` has no in-tree removal API, so it
-/// lingers after detach; the live paths (devfs node, registry) are
-/// the ones withdrawn here.
+/// Lookup is by the node's `index` field, never by vector position, so removing
+/// one entry never renumbers another node. Who has the node open keeps the
+/// device: its ioctls are `ENODEV`, `poll` says `POLLHUP`, and a `DQBUF` that waits
+/// is `EINVAL`. The number is free again after the last close. The class driver
+/// must have stopped its capture pump already.
 pub fn unregister_video(index: usize) -> bool {
-    let mut nodes = VIDEO_NODES.lock();
-    // Open file handles keep their `Arc`: tell them the device is gone, so a
-    // reader parked in `DQBUF` or `poll` wakes instead of waiting forever.
-    for node in nodes.iter() {
-        let mut dev = node.lock();
-        if dev.index == index {
-            dev.disconnect();
-        }
+    let node = {
+        let mut nodes = VIDEO_NODES.lock();
+        let at = nodes.iter().position(|d| d.lock().index == index);
+        at.map(|at| nodes.remove(at))
+    };
+    let Some(node) = node else {
+        return false;
+    };
+    node_sysfs::withdraw(index);
+    let buffers = node.lock().disconnect();
+    // An exporter may have more to do when its dma-buf goes.
+    if buffers.iter().any(|buf| buf.is_imported()) {
+        narf_scheduler::spawn(async move { drop(buffers) });
     }
-    let before = nodes.len();
-    nodes.retain(|d| d.lock().index != index);
-    nodes.len() != before
+    true
 }
 
-/// Test-only: reset the global registry and index counter.
+/// Test-only: reset the global registry and the numbers.
 #[doc(hidden)]
 pub fn __reset_for_test() {
     VIDEO_NODES.lock().clear();
-    VIDEO_NEXT_INDEX.store(0, Ordering::Relaxed);
-}
-
-// ── Sysfs class registration ──────────────────────────────────────────────
-
-/// Register `/sys/class/video4linux/video<N>/` for one camera.
-///
-/// Linux ref: `v4l2_device_register_subdev_nodes` and
-/// `video_register_device` → `device_create` flow in
-/// `drivers/media/v4l2-core/v4l2-dev.c:__video_register_device`
-/// (GPL-2.0-or-later).
-fn register_sysfs(idx: usize, camera_name: &str) {
-    use narf_filesystem::sysfs::{class_device_register, class_register, kobject_add_attr};
-
-    let v4l2_class = class_register("video4linux");
-    let node_name = format!("video{}", idx);
-    let kobj = class_device_register(v4l2_class, &node_name);
-
-    // /sys/class/video4linux/video<N>/dev → "81:<N>\n"
-    let dev_str = format!("{}:{}\n", VIDEO_MAJOR, idx);
-    kobject_add_attr(&kobj, "dev", move || dev_str.clone());
-
-    // /sys/class/video4linux/video<N>/name → camera device string
-    let name_owned = alloc::string::String::from(camera_name);
-    kobject_add_attr(&kobj, "name", move || format!("{}\n", name_owned));
-
-    // /sys/class/video4linux/video<N>/index → decimal index
-    kobject_add_attr(&kobj, "index", move || format!("{}\n", idx));
+    NUMBERS.lock().clear();
 }
 
 // ── devfs file node ───────────────────────────────────────────────────────
@@ -890,6 +870,91 @@ pub mod tests {
         smoke_uvc_detach_unregisters_node
     );
 
+    /// The directory of a node in sysfs.
+    fn node_kobject(name: &str) -> Option<Arc<narf_filesystem::sysfs::Kobject>> {
+        let devices = narf_filesystem::sysfs::sysfs_root().get_child("devices")?;
+        let class = devices.get_child("virtual")?.get_child("video4linux")?;
+        class.get_child(name)
+    }
+
+    /// A node is in sysfs with what udev asks for, and gone with its camera.
+    fn nodes_come_and_go_in_sysfs() -> TestResult {
+        use narf_filesystem::sysfs::{class_register, sysfs_root};
+        use narf_filesystem::uevent::{UeventAction, UeventReader};
+        narf_filesystem::sysfs::__reset_for_test();
+        __reset_for_test();
+        let first = register_video("Cam A");
+        let second = register_video("A camera with a name of more than 31 bytes");
+        let Some(kobj) = node_kobject("video1") else {
+            return TestResult::Fail("video1 has no directory");
+        };
+        for (attr, want) in [
+            ("name", "A camera with a name of more th\n"),
+            ("index", "0\n"),
+            ("dev", "81:1\n"),
+            ("dev_debug", "0\n"),
+            ("uevent", "MAJOR=81\nMINOR=1\nDEVNAME=video1\n"),
+        ] {
+            if kobj.attr_show(attr).as_deref() != Some(want) {
+                return TestResult::Fail("a node should have the attributes of v4l2-dev");
+            }
+        }
+        for (text, taken, now) in [
+            ("0x1f\n", true, "31\n"),
+            ("010", true, "8\n"),
+            ("65536", false, "8\n"),
+            ("-1", false, "8\n"),
+        ] {
+            let stored = kobj.attr_store("dev_debug", text.as_bytes());
+            if stored.is_some_and(|r| r.is_ok()) != taken
+                || kobj.attr_show("dev_debug").as_deref() != Some(now)
+            {
+                return TestResult::Fail("dev_debug should take a number of 16 bits");
+            }
+        }
+        let mut events = UeventReader::new();
+        let chars = || sysfs_root().get_child("dev")?.get_child("char");
+        let linked = || chars().is_some_and(|dir| dir.get_symlink("81:1").is_some());
+        if !linked() || !unregister_video(second) {
+            return TestResult::Fail("/sys/dev/char should know the node");
+        }
+        let class = class_register("video4linux");
+        if linked() || class.get_symlink("video1").is_some() || node_kobject("video1").is_some() {
+            return TestResult::Fail("a node should leave nothing in sysfs");
+        }
+        let removed = events.drain(16).into_iter().any(|event| {
+            event.action == UeventAction::Remove
+                && event.devpath == "/devices/virtual/video4linux/video1"
+                && event.subsystem == "video4linux"
+        });
+        if !removed {
+            return TestResult::Fail("the end of a node should be a uevent");
+        }
+        unregister_video(first);
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/devfs_bridge", nodes_come_and_go_in_sysfs);
+
+    /// `devnode_find`: the lowest free number, and it is free after the last close.
+    fn numbers_are_used_again() -> TestResult {
+        __reset_for_test();
+        let first = register_video("Cam A");
+        let second = register_video("Cam B");
+        let open = VideoFile::new(get_device(first).unwrap());
+        unregister_video(first);
+        let third = register_video("Cam C");
+        drop(open);
+        let fourth = register_video("Cam D");
+        for index in [second, third, fourth] {
+            unregister_video(index);
+        }
+        if (first, second, third, fourth) != (0, 1, 2, 0) {
+            return TestResult::Fail("a number should be free after the last close");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/video/devfs_bridge", numbers_are_used_again);
+
     /// /sys/class/video4linux/video0/name returns the camera string.
     fn smoke_video_sysfs_name_attr() -> TestResult {
         narf_filesystem::sysfs::__reset_for_test();
@@ -897,11 +962,14 @@ pub mod tests {
         let _idx = register_video("TestCam");
         use narf_filesystem::sysfs::class_register;
         let class = class_register("video4linux");
-        let child = class.get_child("video0");
-        if child.is_none() {
-            return TestResult::Fail("video0 kobject not found under video4linux");
+        if class.get_symlink("video0").as_deref()
+            != Some("../../devices/virtual/video4linux/video0")
+        {
+            return TestResult::Fail("video0 should be linked under video4linux");
         }
-        let kobj = child.unwrap();
+        let Some(kobj) = node_kobject("video0") else {
+            return TestResult::Fail("video0 has no directory");
+        };
         let val = kobj.attr_show("name");
         match val {
             Some(s) if s.contains("TestCam") => TestResult::Pass,
@@ -950,7 +1018,7 @@ pub mod tests {
 pub mod v4l2_tests {
     use super::*;
     use alloc::vec;
-    use core::sync::atomic::AtomicBool;
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
     use narf_filesystem::IoctlContext;
     use narf_kernel_test::{kernel_test_in, TestResult};
@@ -1503,7 +1571,21 @@ pub mod v4l2_tests {
         if ioctl(&dev, &m, ioc(DIR_WR, 15, 88)) != 0 {
             return TestResult::Fail("QBUF after STREAMOFF should succeed again");
         }
-        // Unplug: the open handle keeps its device, which now refuses all.
+        // Unplug: the open handle keeps its device, which now refuses all. Whoever
+        // waits for a frame hears that nothing streams.
+        m.put_u32(0, 1);
+        if ioctl(&dev, &m, ioc(DIR_W, 18, 4)) != 0 {
+            return TestResult::Fail("STREAMON should succeed again");
+        }
+        let file = VideoFile::new(dev.clone());
+        let waker = Waker::from(Arc::new(Wakes(AtomicUsize::new(0))));
+        let mut cx = Context::from_waker(&waker);
+        blocking.put_u32(4, 1);
+        blocking.put_u32(60, 1);
+        let mut call = file.ioctl_user(ioc(DIR_WR, 17, 88), ARG, &blocking);
+        if call.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("DQBUF should wait for a frame");
+        }
         let index = dev.lock().index;
         if !unregister_video(index) {
             return TestResult::Fail("unregister_video should remove the node");
@@ -1515,9 +1597,12 @@ pub mod v4l2_tests {
         if ioctl(&dev, &m, ioc(DIR_W, 19, 4)) != eno(19) {
             return TestResult::Fail("ioctls on an unplugged camera should be ENODEV");
         }
-        dev.lock().clear_queue_error();
-        if !dev.lock().queue_error {
-            return TestResult::Fail("an unplugged camera's queue must stay failed");
+        if !matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(e)) if e == eno(22)) {
+            return TestResult::Fail("a DQBUF that waited should be EINVAL");
+        }
+        let g = dev.lock();
+        if g.streaming || !g.buffers.is_empty() || g.owner.is_some() {
+            return TestResult::Fail("an unplugged camera should have no queue");
         }
         TestResult::Pass
     }
@@ -3340,17 +3425,18 @@ pub mod v4l2_tests {
             return TestResult::Fail("DQEVENT should give the event");
         }
         drop(call);
-        // An unplugged camera ends the wait.
+        // Without its camera the wait goes on (`v4l2_event_dequeue` looks for an
+        // event alone), and the next request is ENODEV.
         let mut call = file.ioctl_user(ioc(DIR_R, 89, 136), ARG, &blocking);
         if call.as_mut().poll(&mut cx).is_ready() {
             return TestResult::Fail("DQEVENT should wait for the next event");
         }
-        wakes.0.store(0, Ordering::Relaxed);
         let index = dev.lock().index;
-        if !unregister_video(index) || wakes.0.load(Ordering::Relaxed) == 0 {
-            return TestResult::Fail("the end of the camera should wake DQEVENT");
+        if !unregister_video(index) || call.as_mut().poll(&mut cx).is_ready() {
+            return TestResult::Fail("the end of the camera is no event");
         }
-        if !matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(e)) if e == eno(19)) {
+        drop(call);
+        if file_ioctl(&file, &m, ioc(DIR_R, 89, 136)) != eno(19) {
             return TestResult::Fail("DQEVENT should be ENODEV without the camera");
         }
         TestResult::Pass

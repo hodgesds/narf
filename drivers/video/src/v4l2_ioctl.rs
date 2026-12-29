@@ -77,7 +77,7 @@ use core::task::Poll;
 
 use narf_filesystem::{
     dma_buf::DmaBufVmap, killable::interruptible, FileOps, FileType, FsError, FsFuture,
-    IoctlContext, MmapLifetime, Mode, Stat, POLL_ERR, POLL_HUP, POLL_IN, POLL_PRI,
+    IoctlContext, MmapLifetime, Mode, Stat, POLL_ERR, POLL_IN, POLL_PRI,
 };
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -1015,6 +1015,11 @@ impl V4l2Buffer {
             pins: core::mem::take(&mut self.pins),
             import: self.import.take(),
         }
+    }
+
+    /// Whether the memory is somebody else's dma-buf.
+    pub(crate) fn is_imported(&self) -> bool {
+        self.import.is_some()
     }
 
     /// `vb2_buffer_in_use`: whether anybody but the pool uses the memory.
@@ -2614,10 +2619,10 @@ async fn dqbuf(
             if g.waiting_in_dqbuf && wait.is_none() {
                 return Ok(errno(EBUSY));
             }
-            if !g.streaming && !g.disconnected {
+            if !g.streaming {
                 return Ok(errno(EINVAL));
             }
-            // The stream died or the camera was unplugged.
+            // The stream died.
             if g.queue_error {
                 return Ok(errno(EIO));
             }
@@ -3264,14 +3269,10 @@ async fn dqevent(
         if ctx.nonblocking() {
             return Ok(errno(ENOENT));
         }
-        if dev.lock().disconnected {
-            return Ok(errno(ENODEV));
-        }
         let over = core::future::poll_fn(|cx| {
             // The waker is there before the look, so no event gets past it.
-            let _ = wait.readiness.arm(wait.id, POLL_PRI | POLL_HUP, cx.waker());
-            let event = events.lock().has_events();
-            if event || dev.lock().disconnected {
+            let _ = wait.readiness.arm(wait.id, POLL_PRI, cx.waker());
+            if events.lock().has_events() {
                 Poll::Ready(())
             } else {
                 Poll::Pending
