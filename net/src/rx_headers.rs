@@ -13,6 +13,7 @@
 //! headers are in [`current`] of the CPU, as its hardware timestamp is
 //! ([`crate::sock_tstamp::RxTstampScope`]).
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -217,24 +218,45 @@ static CURRENT: [IrqSafeSpinLock<RxHeaders>; MAX_CPUS] =
     [const { IrqSafeSpinLock::new(RxHeaders::NONE) }; MAX_CPUS];
 
 /// While alive, this CPU runs the protocol handlers for a packet with these headers.
+///
+/// It is on the stack under all that they do, so it is small, and what makes and ends it is
+/// out of line.
 #[derive(Debug)]
 pub struct RxHeadersScope {
     cpu: usize,
-    before: RxHeaders,
+    /// Those of the packet whose handlers run already, if they are not [`RxHeaders::NONE`].
+    before: Option<Box<RxHeaders>>,
 }
 
 impl RxHeadersScope {
     #[must_use]
+    #[inline(never)]
     pub fn enter(headers: RxHeaders) -> Self {
         let cpu = current_cpu().min(MAX_CPUS - 1);
         let before = core::mem::replace(&mut *CURRENT[cpu].lock(), headers);
+        let before = (before != RxHeaders::NONE).then(|| Box::new(before));
         Self { cpu, before }
+    }
+
+    /// For [`RxHeaders::of`].
+    #[must_use]
+    #[inline(never)]
+    pub(crate) fn of(packet: &[u8], transport: usize, frag_max: u32) -> Self {
+        Self::enter(RxHeaders::of(packet, transport, frag_max))
+    }
+
+    /// For [`RxHeaders::of_ipv4`].
+    #[must_use]
+    #[inline(never)]
+    pub(crate) fn of_ipv4(frag_max: u32) -> Self {
+        Self::enter(RxHeaders::of_ipv4(frag_max))
     }
 }
 
 impl Drop for RxHeadersScope {
+    #[inline(never)]
     fn drop(&mut self) {
-        let before = core::mem::take(&mut self.before);
+        let before = self.before.take().map_or(RxHeaders::NONE, |before| *before);
         let headers = core::mem::replace(&mut *CURRENT[self.cpu].lock(), before);
         // Freed without the lock.
         drop(headers);

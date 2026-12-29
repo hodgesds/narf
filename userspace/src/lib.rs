@@ -308,7 +308,9 @@ mod abi_signal_tests;
 mod abi_socket_errno_tests;
 
 #[cfg(feature = "kernel-test")]
-pub use tests::proc_tcp::__test_proc_tcp_loopback_identity;
+pub use tests::proc_tcp::{
+    __test_proc_tcp_loopback_identity, __test_proc_tcp_time_wait_within_the_host,
+};
 mod abi_socket_tests;
 mod abi_sound_tests;
 #[cfg(target_arch = "x86_64")]

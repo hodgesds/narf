@@ -5289,9 +5289,9 @@ impl SocketFile {
                         | narf_filesystem::POLL_HUP;
                     self.set_listener_readiness_mask(bits);
                     self.listener_readiness.notify(bits);
-                    pending.take()
+                    Some(pending.take())
                 }
-                _ => AcceptQueue::default(),
+                _ => None,
             }
         };
         drop(unaccepted);

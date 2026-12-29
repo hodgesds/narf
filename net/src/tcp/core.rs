@@ -759,6 +759,10 @@ fn offload_meta(dev: &iface::NetIfaceSnapshot, tso_mss: Option<u16>, more: bool)
 /// its first segment size. `pump_send` needs that ordering: choosing chunks
 /// while `Tcb::egress` is still `None` makes the first congestion window use
 /// MSS-sized software segments even when the selected NIC supports TSO.
+///
+/// Out of line: the senders have one [`CachedEgress`] on the stack under the device's
+/// transmit path, and not those that this makes it from.
+#[inline(never)]
 fn cached_egress_for_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>) -> Option<CachedEgress> {
     {
         let mut t = arc.lock();
@@ -864,6 +868,46 @@ fn emit_tcb_frame(
     meta: crate::TxMeta,
 ) {
     let _ = emit_tcb_frame_on(arc, dev, frame, meta, None, Sending::Plain);
+}
+
+/// What the neighbour does with `frame` once it has an address, or none.
+///
+/// Out of line, as [`nexthop6`] is: a device is copied into it, which would be on the
+/// stack while the neighbour is asked for, and everything that this sends.
+#[inline(never)]
+fn send_when_resolved(
+    arc: &Arc<IrqSafeSpinLock<Tcb>>,
+    dev: &iface::NetIfaceSnapshot,
+    frame: TxFrame,
+    meta: crate::TxMeta,
+    info: crate::iface::TxSkbInfo,
+    tstamp: Option<crate::sock_tstamp::TxReq>,
+) -> crate::arp_cache::NeighCont {
+    let mut v = match frame {
+        TxFrame::Owned(v) => v,
+        // A DMA pool buffer must not sit on a neighbour queue: the queue
+        // holds a copy and the buffer goes back to its pool.
+        TxFrame::Dma(f) => {
+            let v = f.payload().to_vec();
+            dev.tx_return(f);
+            v
+        }
+    };
+    let tcb = arc.clone();
+    let dev = dev.clone();
+    Box::new(move |mac| match mac {
+        Some(mac) => {
+            {
+                let mut t = tcb.lock();
+                if t.remote_mac == [0u8; 6] {
+                    t.remote_mac = mac;
+                }
+            }
+            v[..6].copy_from_slice(&mac);
+            let _ = crate::sock_tstamp::xmit_tstamped(&dev, &v, meta, info, tstamp.as_ref());
+        }
+        None => neigh_failed(&tcb, &v),
+    })
 }
 
 /// Emit one frame and report what the device did with it.
@@ -982,45 +1026,21 @@ fn emit_tcb_frame_on(
         ))
     };
     if let Some((nexthop, flow6)) = unresolved {
-        let mut v = match frame {
-            TxFrame::Owned(v) => v,
-            // A DMA pool buffer must not sit on a neighbour queue: the queue
-            // holds a copy and the buffer goes back to its pool.
-            TxFrame::Dma(f) => {
-                let v = f.payload().to_vec();
-                dev.tx_return(f);
-                v
-            }
-        };
-        let tcb = arc.clone();
-        let dev = dev.clone();
-        let len = v.len();
-        let source = crate::pkt::source_of(&v);
-        let device = dev.name.clone();
-        let cont: crate::arp_cache::NeighCont = alloc::boxed::Box::new(move |mac| match mac {
-            Some(mac) => {
-                {
-                    let mut t = tcb.lock();
-                    if t.remote_mac == [0u8; 6] {
-                        t.remote_mac = mac;
-                    }
-                }
-                v[..6].copy_from_slice(&mac);
-                let _ = crate::sock_tstamp::xmit_tstamped(&dev, &v, meta, info, tstamp.as_ref());
-            }
-            None => neigh_failed(&tcb, &v),
-        });
+        let len = frame.len();
+        let source = crate::pkt::source_of(frame.bytes());
+        let cont = send_when_resolved(arc, dev, frame, meta, info, tstamp);
         match flow6 {
             None => {
                 let packet = (len, cont);
-                crate::tcp_stack::neigh_output_for(net_ns_id, &device, nexthop, source, packet);
+                crate::tcp_stack::neigh_output_for(net_ns_id, iface_name, nexthop, source, packet);
             }
             // It comes back to this host, which takes no connection for an address that
             // it shares (`tcp_v6_conn_request`).
-            Some((_, remote, ..)) if crate::ipv6::anycast::is_for(net_ns_id, &device, &remote) => {}
+            Some((_, remote, ..))
+                if crate::ipv6::anycast::is_for(net_ns_id, iface_name, &remote) => {}
             Some((local, remote, oif, flow)) => {
-                let nexthop = nexthop6(net_ns_id, &device, &remote, oif, &flow);
-                crate::ipv6_stack::neigh_output6(net_ns_id, &device, local, nexthop, len, cont);
+                let nexthop = nexthop6(net_ns_id, iface_name, &remote, oif, &flow);
+                crate::ipv6_stack::neigh_output6(net_ns_id, iface_name, local, nexthop, len, cont);
             }
         }
         return Ok(());
@@ -1197,6 +1217,7 @@ fn route6(
 
 /// The neighbour that packets for `remote` go to on `device`; the rest as in
 /// [`route6`].
+#[inline(never)]
 pub(super) fn nexthop6(
     net_ns_id: u64,
     device: &str,
@@ -1448,6 +1469,7 @@ impl core::fmt::Debug for Tcb {
 }
 
 impl Tcb {
+    #[inline(never)]
     pub fn new_active(
         id: u32,
         local_addr: [u8; 4],
@@ -1694,14 +1716,32 @@ impl Tcb {
         self.syn_queue_young = self.syn_queue_young.saturating_sub(usize::from(young));
     }
 
-    pub fn with_net_ns(mut self, net_ns_id: u64) -> Self {
-        self.net_ns_id = net_ns_id;
-        self.ctl = narf_lib::sysctl::tcp::of(net_ns_id);
-        self.mem.set_net_ns(net_ns_id);
-        self.way = way::Cookie::now(net_ns_id, self.is_ipv6);
-        tunables::init_sock(&mut self);
-        super::pmtu::look(&mut self);
-        self
+    /// The connection or listener that `make` returns, in network namespace `net_ns_id`
+    /// and on the heap.
+    pub(super) fn boxed(net_ns_id: u64, make: impl FnOnce() -> Self) -> Box<Self> {
+        /// A connection has some kilobytes, which are on the stack in this frame alone: a
+        /// SYN is taken, and answered, deep in the receive path.
+        #[inline(never)]
+        fn on_heap(make: impl FnOnce() -> Tcb) -> Box<Tcb> {
+            Box::new(make())
+        }
+        let mut tcb = on_heap(make);
+        tcb.net_ns_id = net_ns_id;
+        tcb.ctl = narf_lib::sysctl::tcp::of(net_ns_id);
+        tcb.mem.set_net_ns(net_ns_id);
+        tcb.way = way::Cookie::now(net_ns_id, tcb.is_ipv6);
+        tunables::init_sock(&mut tcb);
+        super::pmtu::look(&mut tcb);
+        tcb
+    }
+
+    /// `self` behind its lock, whose class is that of the caller's line. This moves it by way
+    /// of the stack, in a frame of its own as [`Self::boxed`] does. The [`Arc`] is made from
+    /// a box, which needs no further copy there.
+    #[inline(never)]
+    #[track_caller]
+    fn share(self: Box<Self>) -> Arc<IrqSafeSpinLock<Self>> {
+        Arc::from(Box::new(IrqSafeSpinLock::new(*self)))
     }
 
     /// Effective send window from RFC 9293 §3.10.7.4 — min of
@@ -2101,7 +2141,7 @@ pub(super) fn listen_index_group(
 }
 
 /// Internal: register a TCB and return its id.
-fn install_tcb(mut tcb: Tcb) -> (u32, Arc<IrqSafeSpinLock<Tcb>>) {
+fn install_tcb(mut tcb: Box<Tcb>) -> (u32, Arc<IrqSafeSpinLock<Tcb>>) {
     let id = tcb.id;
     // Compute the index key from immutable fields BEFORE moving `tcb`.
     let is_listen = tcb.state == TcpState::Listen;
@@ -2132,7 +2172,7 @@ fn install_tcb(mut tcb: Tcb) -> (u32, Arc<IrqSafeSpinLock<Tcb>>) {
         .map(|addr| (tcb.net_ns_id, addr, tcb.local_port));
     let listen_k6 =
         (is_listen && tcb.is_ipv6).then_some((tcb.net_ns_id, tcb.local_addr6, tcb.local_port));
-    let arc = Arc::new(IrqSafeSpinLock::new(tcb));
+    let arc = tcb.share();
     {
         // The timer's reference names the TCB from now on; arm it for any
         // deadline set before publication.
@@ -2655,7 +2695,7 @@ fn send_cookie_synack(child: &Arc<IrqSafeSpinLock<Tcb>>, flow: syncookies::Flow)
 /// opened the connection first.
 #[inline(never)]
 fn install_cookie_child(
-    mut child: Tcb,
+    mut child: Box<Tcb>,
     hdr: &TcpHeader,
     opts: OptionsState,
 ) -> Option<Arc<IrqSafeSpinLock<Tcb>>> {
@@ -2707,7 +2747,7 @@ fn install_cookie_child(
 
 /// Enter a passive child in the tables. Only here it takes an id: the answer
 /// to a SYN with a cookie uses none up.
-fn install_child(mut child: Tcb) -> Arc<IrqSafeSpinLock<Tcb>> {
+fn install_child(mut child: Box<Tcb>) -> Arc<IrqSafeSpinLock<Tcb>> {
     child.id = fresh_tcb_id();
     install_tcb(child).1
 }
@@ -3451,7 +3491,9 @@ pub fn listen_on_in(
     // before handing it to the protocol. The AF_INET path in `narf-userspace`
     // routes its listen here too, so this is the one place it has to happen.
     let backlog = narf_lib::sysctl::tcp::of(net_ns_id).clamp_backlog(backlog);
-    let mut tcb = Tcb::new_listener(id, local_addr, local_port, backlog).with_net_ns(net_ns_id);
+    let mut tcb = Tcb::boxed(net_ns_id, || {
+        Tcb::new_listener(id, local_addr, local_port, backlog)
+    });
     tcb.oif = oif;
     let (id, arc) = install_tcb(tcb);
     share_synq_overflow(&arc);
@@ -3491,11 +3533,11 @@ pub fn listen_inet6_in(
 ) -> Result<u32, ()> {
     let id = fresh_tcb_id();
     let backlog = narf_lib::sysctl::tcp::of(net_ns_id).clamp_backlog(backlog);
-    let mut tcb = match core::net::Ipv6Addr::from(local_addr).to_ipv4_mapped() {
+    let mapped = core::net::Ipv6Addr::from(local_addr).to_ipv4_mapped();
+    let mut tcb = Tcb::boxed(net_ns_id, || match mapped {
         Some(addr) => Tcb::new_listener(id, addr.octets(), local_port, backlog),
         None => Tcb::new_listener6(id, local_addr, local_port, backlog),
-    }
-    .with_net_ns(net_ns_id);
+    });
     tcb.v4_mapped = !tcb.is_ipv6;
     tcb.v6only = v6only;
     tcb.oif = oif;
@@ -3751,16 +3793,17 @@ pub fn connect_start_in(
             || secure_tcp_seq(net_ns_id, local_addr, remote_addr, local_port, remote_port),
             |before| before.iss,
         );
-        let mut tcb = Tcb::new_active(
-            id,
-            local_addr,
-            local_port,
-            remote_addr,
-            remote_port,
-            mac,
-            iss,
-        )
-        .with_net_ns(net_ns_id);
+        let mut tcb = Tcb::boxed(net_ns_id, || {
+            Tcb::new_active(
+                id,
+                local_addr,
+                local_port,
+                remote_addr,
+                remote_port,
+                mac,
+                iss,
+            )
+        });
         tcb.nexthop = nexthop;
         tcb.way = routes;
         tcb.oif = options.oif;
@@ -4136,16 +4179,17 @@ pub fn connect6_start_in(
             || secure_tcpv6_seq(net_ns_id, local_addr, remote_addr, local_port, remote_port),
             |before| before.iss,
         );
-        let mut tcb = Tcb::new_active6(
-            id,
-            local_addr,
-            local_port,
-            remote_addr,
-            remote_port,
-            mac,
-            iss,
-        )
-        .with_net_ns(net_ns_id);
+        let mut tcb = Tcb::boxed(net_ns_id, || {
+            Tcb::new_active6(
+                id,
+                local_addr,
+                local_port,
+                remote_addr,
+                remote_port,
+                mac,
+                iss,
+            )
+        });
         tcb.way = routes;
         tcb.route_src6 = route_src;
         tcb.txhash = txhash;
@@ -4391,19 +4435,19 @@ pub fn connect_unheard_in(
                 let (src, dst) = (src.octets(), dst.octets());
                 let key = conn_key(net_ns_id, dst, dport, src, sport);
                 let iss = secure_tcp_seq(net_ns_id, src, dst, sport, dport);
-                (
-                    conn_index_lookup(key).is_some(),
-                    Tcb::new_active(id, src, sport, dst, dport, [0; 6], iss),
-                )
+                let tcb = Tcb::boxed(net_ns_id, || {
+                    Tcb::new_active(id, src, sport, dst, dport, [0; 6], iss)
+                });
+                (conn_index_lookup(key).is_some(), tcb)
             }
             (IpAddr::V6(src), IpAddr::V6(dst)) => {
                 let (src, dst) = (src.octets(), dst.octets());
                 let key = (net_ns_id, dst, dport, src, sport);
                 let iss = secure_tcpv6_seq(net_ns_id, src, dst, sport, dport);
-                (
-                    conn_index6_lookup(key).is_some(),
-                    Tcb::new_active6(id, src, sport, dst, dport, [0; 6], iss),
-                )
+                let tcb = Tcb::boxed(net_ns_id, || {
+                    Tcb::new_active6(id, src, sport, dst, dport, [0; 6], iss)
+                });
+                (conn_index6_lookup(key).is_some(), tcb)
             }
             _ => return Err(errno::ENETUNREACH as i32),
         };
@@ -4411,7 +4455,6 @@ pub fn connect_unheard_in(
         if taken || tw::take_over(&flow, 0, options.local_port == 0).is_err() {
             return Err(errno::EADDRNOTAVAIL as i32);
         }
-        tcb = tcb.with_net_ns(net_ns_id);
         tcb.unheard = true;
         tcb.refused = options.refused;
         tcb.on_syn = options.on_syn;
@@ -7272,6 +7315,10 @@ struct Marked {
 /// undone — the segment was never sent, so it is in no retransmit queue and
 /// no timer covers it — and the connection waits for the queue's wake. The
 /// send order on the wire is the order in the send buffer.
+///
+/// Out of line: the batch sender, which goes on into the device's transmit path, does not
+/// have the locals of this one on the stack too.
+#[inline(never)]
 fn pump_send_queued(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
     egress: &CachedEgress,
@@ -7985,6 +8032,22 @@ pub(super) fn send_stateless_rst6(
     send_reply6(&way, src, dst, hdr, Reply::reset(hdr, payload_len));
 }
 
+/// What the neighbour does with the answer `frame` on `iface` once it has an address. Out
+/// of line, as [`send_when_resolved`] is.
+#[inline(never)]
+fn answer_when_resolved(
+    iface: iface::NetIfaceSnapshot,
+    mut frame: Vec<u8>,
+    info: iface::TxSkbInfo,
+) -> crate::arp_cache::NeighCont {
+    Box::new(move |mac| {
+        if let Some(mac) = mac {
+            frame[..6].copy_from_slice(&mac);
+            let _ = iface.xmit_meta_info(&frame, crate::TxMeta::plain(), info);
+        }
+    })
+}
+
 /// `tcp_v6_send_response`: `reply` to the segment `hdr` from `src` to `dst`.
 #[inline(never)]
 pub(super) fn send_reply6(way: &Way, src: [u8; 16], dst: [u8; 16], hdr: &TcpHeader, reply: Reply) {
@@ -8039,15 +8102,9 @@ pub(super) fn send_reply6(way: &Way, src: [u8; 16], dst: [u8; 16], hdr: &TcpHead
     ) {
         return;
     }
-    let info = way.skb_info();
     // It waits for an unknown neighbour, as every packet does.
     let len = frame.len();
-    let cont: crate::arp_cache::NeighCont = Box::new(move |mac| {
-        if let Some(mac) = mac {
-            frame[..6].copy_from_slice(&mac);
-            let _ = iface.xmit_meta_info(&frame, crate::TxMeta::plain(), info);
-        }
-    });
+    let cont = answer_when_resolved(iface, frame, way.skb_info());
     crate::ipv6_stack::neigh_output6(net_ns_id, &iface_name, dst, neighbor, len, cont);
 }
 
@@ -8140,12 +8197,7 @@ pub(super) fn send_reply(way: &Way, src: [u8; 4], dst: [u8; 4], hdr: &TcpHeader,
     }
     // It waits for an unknown neighbour, as every packet does.
     let (name, len) = (iface.name.clone(), frame.len());
-    let cont: crate::arp_cache::NeighCont = Box::new(move |mac| {
-        if let Some(mac) = mac {
-            frame[..6].copy_from_slice(&mac);
-            let _ = iface.xmit_meta_info(&frame, crate::TxMeta::plain(), info);
-        }
-    });
+    let cont = answer_when_resolved(iface, frame, info);
     crate::tcp_stack::neigh_output_on(way.net_ns_id, &name, nexthop, len, cont);
 }
 
@@ -8409,9 +8461,8 @@ fn answer_syn4(
     let iss = listener
         .tw_isn
         .unwrap_or_else(|| secure_tcp_seq(ns, dst, src, hdr.dst_port, hdr.src_port));
-    let child = take_syn(admission, hdr, &parsed, || {
-        passive_child4(listener, egress, src, dst, hdr, iss)
-    });
+    let child = passive_child4(listener, egress, src, dst, hdr, iss);
+    let child = take_syn(admission, hdr, &parsed, child);
     let flow = syncookies::Flow::v4(ns, src, dst, hdr.src_port, hdr.dst_port);
     answer_syn(&child, admission, flow);
 }
@@ -8449,33 +8500,31 @@ fn passive_child4(
     dst: [u8; 4],
     hdr: &TcpHeader,
     iss: u32,
-) -> Tcb {
+) -> Box<Tcb> {
     let iface::Ipv4Egress { dev, nexthop, .. } = egress;
     // Resolution may be pending; the SYN-ACK queues on the route's device.
     let mac = crate::arp_cache::lookup(&dev.name, nexthop).unwrap_or([0; 6]);
-    let mut child = Tcb::new_active(0, dst, hdr.dst_port, src, hdr.src_port, mac, iss)
-        .with_net_ns(listener.way.net_ns_id);
+    let mut child = Tcb::boxed(listener.way.net_ns_id, || {
+        Tcb::new_active(0, dst, hdr.dst_port, src, hdr.src_port, mac, iss)
+    });
     child.nexthop = nexthop;
     child.egress = Some(dev.into());
     listener.apply(&mut child);
     child
 }
 
-/// Take the SYN into the child that `make` returns (`tcp_conn_request`): one
-/// that is queued is entered in the tables, one that is answered with a cookie
-/// is not.
+/// Take the SYN into `child` (`tcp_conn_request`): one that is queued is
+/// entered in the tables, one that is answered with a cookie is not.
 ///
-/// Out of line, and done before the SYN-ACK is sent: the temporaries of a whole
-/// connection must not lie on the stack under the transmit path, which can
-/// itself deliver another segment.
+/// Out of line, and done before the SYN-ACK is sent: nothing of this lies on
+/// the stack under the transmit path, which can itself deliver another segment.
 #[inline(never)]
 fn take_syn(
     admission: SynAdmission,
     hdr: &TcpHeader,
     parsed: &ParsedOptions,
-    make: impl FnOnce() -> Tcb,
+    mut child: Box<Tcb>,
 ) -> Arc<IrqSafeSpinLock<Tcb>> {
-    let mut child = make();
     child.irs = hdr.sequence;
     child.rcv_nxt = hdr.sequence.wrapping_add(1);
     // The window of a SYN is never scaled (RFC 7323 §2.2).
@@ -8493,7 +8542,7 @@ fn take_syn(
         child.syn_young = true;
         return install_child(child);
     }
-    Arc::new(IrqSafeSpinLock::new(child))
+    child.share()
 }
 
 /// Send the SYN-ACK of `child`, from the SYN queue or as a cookie.
@@ -8590,9 +8639,8 @@ fn answer_syn6(
     let iss = listener
         .tw_isn
         .unwrap_or_else(|| secure_tcpv6_seq(ns, dst, src, hdr.dst_port, hdr.src_port));
-    let child = take_syn(admission, hdr, &parsed, || {
-        passive_child6(listener, mac, src, dst, hdr, iss)
-    });
+    let child = passive_child6(listener, mac, src, dst, hdr, iss);
+    let child = take_syn(admission, hdr, &parsed, child);
     let flow = syncookies::Flow::v6(ns, src, dst, hdr.src_port, hdr.dst_port);
     answer_syn(&child, admission, flow);
 }
@@ -8640,9 +8688,10 @@ fn passive_child6(
     dst: [u8; 16],
     hdr: &TcpHeader,
     iss: u32,
-) -> Tcb {
-    let mut child = Tcb::new_active6(0, dst, hdr.dst_port, src, hdr.src_port, mac, iss)
-        .with_net_ns(listener.way.net_ns_id);
+) -> Box<Tcb> {
+    let mut child = Tcb::boxed(listener.way.net_ns_id, || {
+        Tcb::new_active6(0, dst, hdr.dst_port, src, hdr.src_port, mac, iss)
+    });
     child.route_src6 = dst;
     listener.apply(&mut child);
     child
@@ -10232,16 +10281,18 @@ pub fn __install_test_tcb_in(
 ) -> u32 {
     let id = fresh_tcb_id();
     let iss = 0x10000;
-    let mut tcb = Tcb::new_active(
-        id,
-        local_addr,
-        local_port,
-        remote_addr,
-        remote_port,
-        [0x52, 0x54, 0, 0, 0, 1],
-        iss,
-    )
-    .with_net_ns(net_ns_id);
+    let mut tcb = Tcb::boxed(net_ns_id, || {
+        let mac = [0x52, 0x54, 0, 0, 0, 1];
+        Tcb::new_active(
+            id,
+            local_addr,
+            local_port,
+            remote_addr,
+            remote_port,
+            mac,
+            iss,
+        )
+    });
     tcb.state = state;
     tcb.snd_una = iss;
     tcb.snd_nxt = iss;

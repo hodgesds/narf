@@ -506,7 +506,11 @@ impl SocketFile {
             Some(_) => theirs.requested(),
             None => theirs.established(),
         }
-        if !pending.push_back(child, half_open) {
+        let is_established = pending.push_back(child.clone(), half_open);
+        // `/proc/net/tcp` and `sock_diag` list it from now on, as the half-open one that it
+        // may be. A connect that was refused has no row.
+        proc_sockets::track(&child);
+        if !is_established {
             return Ok(());
         }
         // Durable accept wake; poll_readiness clears on accept.

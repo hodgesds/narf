@@ -1342,10 +1342,8 @@ fn local_deliver_finish(
         Some(t) => t,
         None => return,
     };
-    let _headers = (ip.protocol != IP_PROTO_TCP).then(|| {
-        let headers = crate::rx_headers::RxHeaders::of_ipv4(frag_max_size as u32);
-        crate::rx_headers::RxHeadersScope::enter(headers)
-    });
+    let _headers = (ip.protocol != IP_PROTO_TCP)
+        .then(|| crate::rx_headers::RxHeadersScope::of_ipv4(frag_max_size as u32));
     let ihl = usize::from(body[0] & 0xf) * 4;
     let _received = crate::reuseport::received::packet(body, ihl, ip.protocol);
     // Linux raw_local_deliver runs before the transport validates its

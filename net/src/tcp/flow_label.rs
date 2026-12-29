@@ -99,8 +99,6 @@ pub(super) fn of_answer(t: &Tcb) -> u32 {
 
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
-    use alloc::boxed::Box;
-
     use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
     use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
 
@@ -160,8 +158,9 @@ mod tests {
         /// Not a namespace any test creates.
         const NET: u64 = u64::MAX - 11;
         const ASKED: u32 = 0x1_2345;
-        let t = Tcb::new_active6(1, [1; 16], 1, [2; 16], 2, [0; 6], 0);
-        let mut t = Box::new(t.with_net_ns(NET));
+        let mut t = Tcb::boxed(NET, || {
+            Tcb::new_active6(1, [1; 16], 1, [2; 16], 2, [0; 6], 0)
+        });
         t.txhash.arrived = ASKED;
         let label = |t: &Tcb| {
             let mut frame = [0; ETH_HDR_LEN + IPV6_HDR_LEN + 20];

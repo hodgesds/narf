@@ -63,7 +63,7 @@ const IPPROTO_COMP: u8 = 108;
 
 use crate::icmp_err::ErrorRx;
 use crate::ipv6::tx_headers::{flowinfo, TxHeaders};
-use crate::rx_headers::RxHeaders;
+use crate::rx_headers::RxHeadersScope;
 
 /// Result of walking the next-header chain.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3387,10 +3387,7 @@ fn dispatch_l4(net_ns_id: u64, iface: &str, at: usize, mut err_ctx: Icmp6ErrorCt
     let (proto, l4) = (whole[err_ctx.nhoff], whole.get(at..).unwrap_or_default());
     let _received = crate::reuseport::received::packet(whole, at, proto);
     let asked = proto != NEXT_HEADER_TCP || crate::tcp::pkt_options::wanted();
-    let _headers = asked.then(|| {
-        let headers = RxHeaders::of(whole, at, err_ctx.frag_max);
-        crate::rx_headers::RxHeadersScope::enter(headers)
-    });
+    let _headers = asked.then(|| RxHeadersScope::of(whole, at, err_ctx.frag_max));
     // `raw6_local_deliver`, before the transport looks at it.
     let raw = match proto {
         NEXT_HEADER_ICMPV6 => {

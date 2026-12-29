@@ -536,7 +536,8 @@ impl AcceptQueue {
 
     /// `inet_csk_listen_stop`: what was not accepted is reset.
     pub(super) fn clear(&mut self) {
-        for child in core::mem::take(&mut self.children) {
+        // One at a time: this is on the stack while a socket ends, and all that ends with it.
+        while let Some(child) = self.children.pop_front() {
             match child.half_open {
                 Some(half_open) if half_open.turn().is_none() => half_open.leave(child.socket),
                 Some(half_open) => half_open.within.removed(),
