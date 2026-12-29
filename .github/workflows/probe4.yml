@@ -4,6 +4,9 @@ on:
   push:
     branches: [claude/project-thread-b1tekw]
     paths: ["demo-probe/late.py", ".github/workflows/probe4.yml"]
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
 permissions:
   contents: read
   actions: read
@@ -25,6 +28,6 @@ jobs:
           (cd r; find . | cpio --quiet -o -H newc -R 0:0) >i.cpio
           objcopy --strip-all k/narf-frame k/s
           for slow in 512 64; do
-            timeout 600 python3 -u demo-probe/late.py k/s i.cpio "nokaslr console=ttyS0 init=/init.sh" $slow 400 k/narf-frame || true &
+            timeout 600 python3 -u demo-probe/late.py k/s i.cpio "console=ttyS0 init=/bin/busybox sh /init.sh nokaslr" $slow 400 k/narf-frame || true &
           done
           wait
