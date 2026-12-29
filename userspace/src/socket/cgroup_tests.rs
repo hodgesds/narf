@@ -493,26 +493,57 @@ fn rtnetlink(net: u64, kind: u16, fixed: &[u8], attrs: &[(u16, &[u8])]) -> i32 {
     }))
 }
 
-/// `make` in namespace `net` is charged, `unmake` gives it back, and `make` is
+/// `make` makes `what`, which is charged, `unmake` gives it back, and `make` is
 /// `refused` when there is no memory for it.
 #[cfg(feature = "container")]
 fn charged_while_kept(
+    what: &str,
     make: impl Fn() -> i32,
     unmake: impl Fn() -> i32,
     refused: i32,
 ) -> Result<(), &'static str> {
-    let before = current()?;
-    check(make() == 0, "could not make the object")?;
-    check(current()? > before, "the object is not charged")?;
-    check(unmake() == 0, "could not take the object away")?;
-    check(current()? == before, "the object stayed charged")?;
-    write_file(MAX, b"0")?;
+    // The verdict of a test is a `&'static str`; one that fails is said once.
+    let fail = |why: core::fmt::Arguments<'_>| -> Result<(), &'static str> {
+        let message: &'static str = alloc::format!("{what}: {why}").leak();
+        Err(message)
+    };
+    // In bytes. An object that finds room in a page that is charged already does not
+    // change `memory.current`.
+    let held = || stat("slab_unreclaimable");
+    let before = held()?;
+    let made = make();
+    if made != 0 {
+        return fail(format_args!("could not be made, {made}"));
+    }
+    let with = held()?;
+    if with <= before {
+        return fail(format_args!("not charged, {before} bytes and then {with}"));
+    }
+    let unmade = unmake();
+    if unmade != 0 {
+        return fail(format_args!("could not be taken away, {unmade}"));
+    }
+    let after = held()?;
+    if after != before {
+        return fail(format_args!(
+            "stayed charged, {before} bytes and then {after}"
+        ));
+    }
+    // No CPU has anything ready for the cgroup now, so that an object needs a page.
+    let pages = current()?;
+    write_file(MAX, alloc::format!("{pages}").as_bytes())?;
     let answer = make();
     write_file(MAX, b"max")?;
-    check(
-        answer == refused && current()? == before,
-        "an object past memory.max was made, or refused with another errno",
-    )
+    if answer != refused {
+        return fail(format_args!("past memory.max {answer} and not {refused}"));
+    }
+    let after = held()?;
+    if after != before || current()? != pages {
+        return fail(format_args!(
+            "refused and charged, {before} bytes and then {after}"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(feature = "container")]
@@ -546,14 +577,14 @@ fn network_objects() -> Result<(), &'static str> {
     let link = [NAME, LINKINFO];
     let add_link = || ask(RTM_NEWLINK, &[0; 16], &link);
     let del_link = || ask(RTM_DELLINK, &[0; 16], &[NAME]);
-    charged_while_kept(add_link, del_link, ENOMEM)?;
+    charged_while_kept("a device", add_link, del_link, ENOMEM)?;
 
     // `struct fib_rule_hdr` with FR_ACT_TO_TBL; FRA_PRIORITY and FRA_FWMARK.
     let rule = [2, 0, 0, 0, 100, 0, 0, 1, 0, 0, 0, 0];
     let which: [(u16, &[u8]); 2] = [(6, &[7, 0, 0, 0]), (10, &[9, 0, 0, 0])];
     let add_rule = || ask(RTM_NEWRULE, &rule, &which);
     let del_rule = || ask(RTM_DELRULE, &rule, &which);
-    charged_while_kept(add_rule, del_rule, ENOMEM)?;
+    charged_while_kept("a rule", add_rule, del_rule, ENOMEM)?;
 
     check(add_link() == 0, "no device")?;
     let ifindex = narf_net::iface::ifindex_of("memdummy0")
@@ -565,13 +596,13 @@ fn network_objects() -> Result<(), &'static str> {
     let addr4: [(u16, &[u8]); 1] = [(2, &[10, 73, 1, 2])];
     let add_addr = || ask(RTM_NEWADDR, &on, &addr4);
     let del_addr = || ask(RTM_DELADDR, &on, &addr4);
-    charged_while_kept(add_addr, del_addr, ENOBUFS)?;
+    charged_while_kept("an IPv4 address", add_addr, del_addr, ENOBUFS)?;
     on[..2].copy_from_slice(&[10, 64]);
     let ip6 = [0x20, 1, 0xd, 0xb8, 7, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
     let addr6: [(u16, &[u8]); 1] = [(2, &ip6)];
     let add_addr = || ask(RTM_NEWADDR, &on, &addr6);
     let del_addr = || ask(RTM_DELADDR, &on, &addr6);
-    charged_while_kept(add_addr, del_addr, ENOBUFS)?;
+    charged_while_kept("an IPv6 address", add_addr, del_addr, ENOBUFS)?;
 
     // `struct rtmsg` for the main table, on the link; RTA_DST and RTA_OIF.
     let up = {
@@ -586,12 +617,12 @@ fn network_objects() -> Result<(), &'static str> {
     let to4: [(u16, &[u8]); 2] = [(1, &[10, 74, 0, 0]), (4, &ifindex)];
     let add_route = || ask(RTM_NEWROUTE, &route(2, 16), &to4);
     let del_route = || ask(RTM_DELROUTE, &route(2, 16), &to4);
-    charged_while_kept(add_route, del_route, ENOBUFS)?;
+    charged_while_kept("an IPv4 route", add_route, del_route, ENOBUFS)?;
     let net6 = [0x20, 1, 0xd, 0xb8, 7, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let to6: [(u16, &[u8]); 2] = [(1, &net6), (4, &ifindex)];
     let add_route = || ask(RTM_NEWROUTE, &route(10, 64), &to6);
     let del_route = || ask(RTM_DELROUTE, &route(10, 64), &to6);
-    charged_while_kept(add_route, del_route, ENOMEM)?;
+    charged_while_kept("an IPv6 route", add_route, del_route, ENOMEM)?;
 
     // What is left goes with the namespace.
     check(
@@ -674,10 +705,15 @@ fn epoll_watches() -> Result<(), &'static str> {
     };
     let outcome = (|| {
         let before = current()?;
+        // In bytes: `memory.current` is in whole pages.
+        let slab = stat("slab_unreclaimable")?;
         check(ctl(EPOLL_CTL_ADD) == Some(0), "could not add a watch")?;
-        check(current()? > before, "a watch is not charged")?;
+        check(stat("slab_unreclaimable")? > slab, "a watch is not charged")?;
         check(ctl(EPOLL_CTL_DEL) == Some(0), "could not delete a watch")?;
-        check(current()? == before, "a deleted watch stayed charged")?;
+        check(
+            stat("slab_unreclaimable")? == slab && current()? == before,
+            "a deleted watch stayed charged",
+        )?;
         write_file(MAX, b"0")?;
         let answer = ctl(EPOLL_CTL_ADD);
         write_file(MAX, b"max")?;
