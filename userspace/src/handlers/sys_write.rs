@@ -23,6 +23,23 @@ pub(super) fn write_message(
     Ok(written)
 }
 
+/// Whether a write that ended with `errno` found no room for its message and
+/// has to wait for it (`sock_alloc_send_pskb` of a tun file).
+pub(super) fn waits_for_room(endpoint: &super::CopyFdEndpoint, errno: i64) -> bool {
+    errno == EAGAIN && !endpoint.nonblocking() && endpoint.ops.message_ops().is_some()
+}
+
+/// Sleep until there is room for a message, then let the call be issued again.
+#[inline(never)]
+pub(super) fn wait_for_room(ctx: &mut dyn TrapContext, endpoint: &super::CopyFdEndpoint) {
+    let room = narf_filesystem::POLL_OUT | narf_filesystem::POLL_ERR;
+    if has_interrupting_signal(current_task_id()) {
+        ctx.set_return(errno_ret(EINTR));
+    } else if !park_reexecute_on_fd(ctx, endpoint.ops.as_ref(), room) {
+        ctx.set_return(errno_ret(EAGAIN));
+    }
+}
+
 /// `write(fd, buf, count)` with Linux `vfs_write` validation/error ordering.
 /// Sleep until `ops.write_now(buf)` can make progress, then let the call be
 /// issued again. The object names the condition (`FileOps::arm_write_now`);
@@ -183,6 +200,7 @@ fn vfs_write(ctx: &mut dyn TrapContext) {
         });
         match written {
             Ok(written) => ctx.set_return(SyscallReturn::ok(written as u64)),
+            Err(errno) if waits_for_room(&endpoint, errno) => wait_for_room(ctx, &endpoint),
             Err(errno) => ctx.set_return(errno_ret(errno)),
         }
         return;

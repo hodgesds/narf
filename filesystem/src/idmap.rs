@@ -1708,6 +1708,14 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.net_ns()
     }
 
+    fn net_ns_by_id(&self, id: u64) -> Option<Arc<dyn crate::NetNs>> {
+        self.inner.net_ns_by_id(id)
+    }
+
+    fn install_net_ns(&self, id: u64) -> Result<i32, FsError> {
+        self.inner.install_net_ns(id)
+    }
+
     fn pin_user_pages(
         &self,
         address: u64,

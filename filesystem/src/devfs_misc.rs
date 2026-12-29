@@ -597,7 +597,7 @@ impl crate::MessageOps for DevTun {
     fn read_message(
         &self,
         max: usize,
-        copy: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
+        copy: &mut crate::MessageCopy<'_>,
     ) -> Result<usize, FsError> {
         let packet = {
             let _instance_scope =
@@ -605,7 +605,7 @@ impl crate::MessageOps for DevTun {
             let id = self.device()?;
             (tun_hooks()?.read)(id, max).map_err(errno_to_fs)?
         };
-        copy(&packet)?;
+        copy(0, &packet)?;
         Ok(packet.len())
     }
 
@@ -643,8 +643,8 @@ impl crate::MessageOps for DevTun {
 impl FileOps for DevTun {
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
-            crate::MessageOps::read_message(self, buf.len(), &mut |packet| {
-                buf[..packet.len()].copy_from_slice(packet);
+            crate::MessageOps::read_message(self, buf.len(), &mut |at, part| {
+                buf[at..at + part.len()].copy_from_slice(part);
                 Ok(())
             })
         })

@@ -14751,6 +14751,10 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
             handler_sys_read::wait_for_message(ctx, &endpoint);
             return;
         }
+        Err(errno) if is_write && handler_sys_write::waits_for_room(&endpoint, errno) => {
+            handler_sys_write::wait_for_room(ctx, &endpoint);
+            return;
+        }
         Err(narf_lib::errno::ERESTARTSYS) => {
             handler_sys_read::restart_read(ctx);
             return;
@@ -14873,8 +14877,8 @@ fn transfer_iovecs_at(
         let moved = if is_write {
             handler_sys_writev::write_message_vector(endpoint, device, iovecs)?
         } else {
-            handler_sys_read::read_message(device, count, |message| {
-                handler_sys_readv::scatter_to_iovecs(iovecs, 0, message)
+            handler_sys_read::read_message(device, count, |at, part| {
+                handler_sys_readv::scatter_to_iovecs(iovecs, at, part)
             })?
         };
         return Ok((pos, moved));

@@ -6809,7 +6809,7 @@ fn smoke_fs_fuse_undeliverable_requests_end() -> TestResult {
         return TestResult::Fail("a request was done before its answer");
     }
     let mut opcode = 0;
-    let read = device.read_message(FUSE_MIN_READ_BUFFER, &mut |message| {
+    let read = device.read_message(FUSE_MIN_READ_BUFFER, &mut |_, message| {
         opcode = pod_from_bytes::<FuseInHeader>(message).map_or(0, |header| header.opcode);
         Err(FsError::BadAddress)
     });
@@ -6823,7 +6823,7 @@ fn smoke_fs_fuse_undeliverable_requests_end() -> TestResult {
     {
         return TestResult::Fail("a request that could not be copied was not EIO");
     }
-    let empty = device.read_message(FUSE_MIN_READ_BUFFER, &mut |_| Ok(()));
+    let empty = device.read_message(FUSE_MIN_READ_BUFFER, &mut |_, _| Ok(()));
     if empty != Err(FsError::WouldBlock) {
         return TestResult::Fail("a request that ended is still queued");
     }

@@ -1447,18 +1447,18 @@ pub trait UserIo {
 /// [`MessageOps::write_message`].
 pub type MessageFetch<'a> = dyn FnMut(usize, &mut [u8]) -> Result<(), FsError> + 'a;
 
+/// Puts the part of a message that begins at an offset into the caller's
+/// buffer, for [`MessageOps::read_message`].
+pub type MessageCopy<'a> = dyn FnMut(usize, &[u8]) -> Result<(), FsError> + 'a;
+
 /// `read(2)` and `write(2)` of a device that passes whole messages, one in each
 /// call, like `/dev/fuse`. The syscall layer cuts nothing up on the way and
 /// fills no buffer for a message longer than the next one.
 pub trait MessageOps {
     /// Give the next message of at most `max` bytes, the length of the caller's
-    /// buffer, to `copy`, which puts it there, and return its length.
+    /// buffer, to `copy`, whole or in parts, and return its length.
     /// `WouldBlock` has a blocking caller wait for `POLL_IN` or `POLL_HUP`.
-    fn read_message(
-        &self,
-        max: usize,
-        copy: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
-    ) -> Result<usize, FsError>;
+    fn read_message(&self, max: usize, copy: &mut MessageCopy<'_>) -> Result<usize, FsError>;
 
     /// Take a message of `len` bytes whole, or refuse it. `fetch` copies the
     /// part of it that begins at its first argument. A device looks at the front
@@ -1544,6 +1544,17 @@ pub trait IoctlContext: Sync {
     /// task.
     fn net_ns(&self) -> Option<Arc<dyn NetNs>> {
         None
+    }
+    /// The network namespace that the network layer calls `id`. `None` when
+    /// there is none.
+    fn net_ns_by_id(&self, _id: u64) -> Option<Arc<dyn NetNs>> {
+        None
+    }
+    /// Linux `open_related_ns(&net->ns, get_net_ns)`: a new descriptor, with
+    /// `O_CLOEXEC`, of the network namespace that the network layer calls
+    /// `id`. Who may have it is the driver's question.
+    fn install_net_ns(&self, _id: u64) -> Result<i32, FsError> {
+        Err(FsError::OperationNotSupported)
     }
     /// Linux `inode_owner_or_capable(idmap, inode)` for an inode owned by
     /// `uid`/`gid`: the caller's fsuid owns it, or it holds `CAP_FOWNER`

@@ -67,8 +67,8 @@ use crate::writeback::{BackingDevInfo, InodeWritebackOps, WbInode};
 use crate::{
     DirEntry, DirOps, FileAttr, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance,
     FsIoctlReply, FsMappingRange, FsStat, FsStatx, FsStatxTimestamp, InodeAttrs, InodeKey,
-    MessageFetch, MessageOps, Mode, ModeCheck, NewTimes, NsOwner, OpenedFile, ServedCreate, Stat,
-    StatSync, WallNs, PAGE_SIZE, POLL_ERR, POLL_IN, POLL_OUT,
+    MessageCopy, MessageFetch, MessageOps, Mode, ModeCheck, NewTimes, NsOwner, OpenedFile,
+    ServedCreate, Stat, StatSync, WallNs, PAGE_SIZE, POLL_ERR, POLL_IN, POLL_OUT,
 };
 
 /// `FS_IOC_GETFLAGS`, whose argument is an `unsigned int` for a server too, and
@@ -2046,11 +2046,7 @@ impl FuseConnection {
     /// no room for a write of the negotiated size is `EINVAL`, and the queue
     /// stays as it is; `ENODEV` once the connection is gone. A request that
     /// `copy` could not pass on is `EIO` to its caller.
-    fn read_message(
-        &self,
-        max: usize,
-        copy: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
-    ) -> Result<usize, FsError> {
+    fn read_message(&self, max: usize, copy: &mut MessageCopy<'_>) -> Result<usize, FsError> {
         const EIO: i32 = 5;
         let fixed = core::mem::size_of::<FuseInHeader>() + core::mem::size_of::<FuseWriteIn>();
         if max < FUSE_MIN_READ_BUFFER.max(fixed + self.max_write() as usize) {
@@ -2064,7 +2060,7 @@ impl FuseConnection {
         }
         let message = self.take_pending_request(max)?.ok_or(FsError::WouldBlock)?;
         let header: FuseInHeader = pod_from_bytes(&message).ok_or(FsError::InvalidData)?;
-        if let Err(error) = copy(&message) {
+        if let Err(error) = copy(0, &message) {
             self.end_unread(&header, EIO);
             return Err(error);
         }
@@ -2990,11 +2986,7 @@ impl Drop for DevFuse {
 impl MessageOps for DevFuse {
     /// Daemon read: hand back exactly one complete queued request.
     /// The syscall layer parks blocking reads while the queue is empty.
-    fn read_message(
-        &self,
-        max: usize,
-        copy: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
-    ) -> Result<usize, FsError> {
+    fn read_message(&self, max: usize, copy: &mut MessageCopy<'_>) -> Result<usize, FsError> {
         self.mounted()?.read_message(max, copy)
     }
 
@@ -3015,8 +3007,8 @@ impl FileOps for DevFuse {
 
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
-            self.read_message(buf.len(), &mut |message| {
-                buf[..message.len()].copy_from_slice(message);
+            self.read_message(buf.len(), &mut |at, message| {
+                buf[at..at + message.len()].copy_from_slice(message);
                 Ok(())
             })
         })
