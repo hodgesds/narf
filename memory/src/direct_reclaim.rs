@@ -63,7 +63,8 @@ pub struct Caller {
     /// space whose last user went meanwhile.
     pub may_swap: bool,
     /// It is a thread of the kernel (`PF_KTHREAD`), which others may wait for, so it is
-    /// not held up when memory runs very low.
+    /// not held up when memory runs very low. Nor is a task a second time in one
+    /// allocation of the kernel.
     pub kernel_thread: bool,
 }
 

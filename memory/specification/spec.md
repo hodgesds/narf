@@ -941,6 +941,8 @@ pub fn direct_reclaim::set_in_place_hook(hook: fn(InPlaceFor, &mut dyn FnMut()))
 /// on top of a waiting task (`AllocFlags::NO_WAIT`), and reclaim itself, down to the last.
 /// In a scope with `NO_FS` or `NO_IO` nobody is killed; such a task, which others may wait
 /// for, has a page below the mark once the rounds are over.
+/// Where not even half of the `min` reserve is left, the task waits for kswapd in one round
+/// and reclaims in the next all the same.
 /// After 10 seconds in one allocation the log says so.
 pub const slowpath::COSTLY_ORDER: u8 = 3;
 pub struct slowpath::Waiter { /* fn pointers: may_wait, is_dying, reclaim, pause, writes,

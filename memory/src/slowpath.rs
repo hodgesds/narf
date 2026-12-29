@@ -181,6 +181,10 @@ pub(crate) fn alloc(
     let mut retries = ReclaimRetries::new();
     let mut without_a_block = 0;
     let mut pauses = None;
+    // `throttle_direct_reclaim` has a task wait for kswapd when hardly anything is left,
+    // and then reclaim all the same: without that its rounds would say nothing of what
+    // there is to free. A large block has no second round to do that in.
+    let mut has_waited = costly;
     let began = (waiter.now)();
     loop {
         let ticket = match attempt(AllocContext::KernelWaits) {
@@ -205,7 +209,13 @@ pub(crate) fn alloc(
         }
         say_if_stalled(waiter, began, order);
         let mut freed = 0;
-        (waiter.reclaim)(&mut |caller| freed = reclaim_for_kernel(ticket, caller));
+        (waiter.reclaim)(&mut |caller| {
+            let caller = Caller {
+                kernel_thread: caller.kernel_thread || has_waited,
+                ..caller
+            };
+            freed = reclaim_for_kernel(ticket, caller);
+        });
         if costly {
             return attempt(AllocContext::KernelWaits);
         }
@@ -213,6 +223,7 @@ pub(crate) fn alloc(
             pauses = Some(PAUSES_OF_THE_DYING);
             continue;
         }
+        has_waited = freed == 0;
         if freed != 0 {
             without_a_block += 1;
             // For a page it is enough that others may have been faster.
@@ -595,6 +606,53 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/slowpath", smoke_slowpath_is_for_those_who_may_sleep);
+
+    /// With hardly anything left a task waits for kswapd first, and then reclaims itself:
+    /// a round that only waited is no sign that nothing can be freed.
+    fn smoke_slowpath_reclaims_after_it_was_held_up() -> TestResult {
+        use crate::vmstat::{events, VmEvent};
+
+        const ZONES: [Zone; 2] = [Zone::Dma32, Zone::Normal];
+        /// How many attempts are refused.
+        const ROUNDS: u32 = 3;
+        let reclaims = Waiter {
+            reclaim: |reclaim| {
+                reclaim(Caller {
+                    may_swap: false,
+                    kernel_thread: false,
+                });
+            },
+            kill: |_| true,
+            ..COUNTS
+        };
+        // More than there is, so that less than half of it is free.
+        let marks = ZONES.map(|zone| swap_min(zone, crate::frame::zone_total(zone) as u64 * 4 + 4));
+        let short = user_memory_is_short(Constraint::None);
+        let before = events(VmEvent::PgscanDirectThrottle);
+        let mut refused = 0;
+        let (got, _) = ask(&reclaims, PAGE, |_| {
+            refused += 1;
+            refused > ROUNDS
+        });
+        let held_up = events(VmEvent::PgscanDirectThrottle).wrapping_sub(before);
+        for (zone, mark) in ZONES.into_iter().zip(marks) {
+            swap_min(zone, mark);
+        }
+        if !short {
+            return TestResult::Skip("the marks do not count here");
+        }
+        if !got || held_up == 0 {
+            return TestResult::Fail("a task was not held up with hardly any memory left");
+        }
+        if held_up >= u64::from(ROUNDS) {
+            return TestResult::Fail("a task that was held up did not reclaim afterwards");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "memory/slowpath",
+        smoke_slowpath_reclaims_after_it_was_held_up
+    );
 
     /// The scope of a future holds in each of its polls, and not between them.
     fn smoke_memalloc_scope_of_a_future() -> TestResult {
