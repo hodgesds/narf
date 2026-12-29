@@ -133,7 +133,8 @@ fn smoke_code_is_synced_when_it_is_mapped() -> TestResult {
 kernel_test_in!("memory/icache", smoke_code_is_synced_when_it_is_mapped);
 
 /// A debugger's store into code that `fork` shares goes to a copy, and the copy is
-/// known. A store into a page that is data now is known when that is code again.
+/// known. A store into a page that is data now is treated like the program's own: what
+/// is known of the page stays, and `flush_dcache_page` is not called.
 fn smoke_written_code_is_synced() -> TestResult {
     let Some((parent, shared)) = space_with(TEXT) else {
         return TestResult::Skip("no address space");
@@ -168,8 +169,11 @@ fn smoke_written_code_is_synced() -> TestResult {
     if unsafe { child.access_remote(BASE, RemoteBuf::Write(&[0xd6; 4]), POKE) } != 4 {
         return TestResult::Fail("the store into data failed");
     }
-    if icache_synced(own) {
-        return TestResult::Fail("a store left the page known");
+    if child.page_backing(at).map(|(_, phys)| phys) != Some(own) {
+        return TestResult::Fail("the store into data went to another page");
+    }
+    if !icache_synced(own) {
+        return TestResult::Fail("a store into data took the mark");
     }
     TestResult::Pass
 }

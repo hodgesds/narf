@@ -19,7 +19,8 @@
 //! ([`flush_written`]).
 //!
 //! A program that stores instructions through its own mapping does its own
-//! maintenance, as on Linux: it may use `DC CVAU` and `IC IVAU`.
+//! maintenance, as on Linux: it may use `DC CVAU` and `IC IVAU`. What a debugger stores
+//! into its data is treated like its own stores.
 //!
 //! x86_64 keeps instruction fetches coherent, and nothing here does anything there.
 
@@ -46,9 +47,11 @@ pub fn flush_dcache_range(phys: PhysAddr, len: u64) {
     let _ = (phys, len);
 }
 
-/// The kernel has written the `len` bytes at `ptr`, in its direct map, to a page that
-/// a program has mapped (Linux `flush_ptrace_access`). `runs` tells whether it can be
-/// run through that mapping, where no new leaf will make the bytes known.
+/// The kernel has written the `len` bytes at `ptr`, in its direct map, for a debugger or
+/// `process_vm_writev`, to a page that a program has mapped (Linux
+/// `flush_ptrace_access`). `runs` tells whether it can be run through that mapping,
+/// where no new leaf will make the bytes known. A store into data changes nothing here,
+/// like a store of the program itself.
 ///
 /// # Safety
 /// The bytes lie in one page of RAM that the caller holds.
@@ -58,16 +61,15 @@ pub unsafe fn flush_written(ptr: *const u8, len: usize, runs: bool) {
     if runs {
         // SAFETY: the caller's contract.
         unsafe { narf_arch::aarch64::asm::sync_icache_aliases(ptr as u64, len as u64) };
-    } else {
-        flush_dcache_page(PhysAddr::from_kernel_ptr(ptr));
     }
     #[cfg(not(target_arch = "aarch64"))]
     let _ = (ptr, len, runs);
 }
 
-/// [`flush_written`] for `[start, start + len)` of the address space of `root`, where
-/// the kernel wrote through its own mapping what a new program starts with: pages
-/// that can be run through their leaves are dealt with at once.
+/// The kernel has written `[start, start + len)` of the address space of `root`, through
+/// its own mapping, with what a new program starts with (Linux `copy_strings`). Pages
+/// that can be run through their leaves are dealt with at once, the others when they are
+/// mapped so ([`flush_dcache_page`]).
 ///
 /// # Safety
 /// `root` is a live root whose leaves and pages stay as they are for the call.
@@ -84,10 +86,13 @@ pub unsafe fn flush_written_user(root: PhysAddr, start: u64, len: u64) {
             // SAFETY: the caller's contract.
             let leaf = unsafe { leaf_flags_at(root, page).zip(translate(root, page)) };
             if let Some(((flags, _), phys)) = leaf {
-                let ptr = PhysAddr::new(phys.raw() + (at & 4095)).kernel_ptr::<u8>();
-                let runs = flags.bits() & PtFlags::UXN.bits() == 0;
-                // SAFETY: the caller's contract; the bytes are in one page.
-                unsafe { flush_written(ptr, (next - at) as usize, runs) };
+                if flags.bits() & PtFlags::UXN.bits() == 0 {
+                    let ptr = PhysAddr::new(phys.raw() + (at & 4095)).kernel_ptr::<u8>();
+                    // SAFETY: the caller's contract; the bytes are in one page.
+                    unsafe { flush_written(ptr, (next - at) as usize, true) };
+                } else {
+                    flush_dcache_page(phys);
+                }
             }
             at = next;
         }
