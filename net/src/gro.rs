@@ -686,7 +686,7 @@ impl Gro {
             mss: p.payload_len,
             ip_id: p.ip_id,
             fixed_id: None,
-            since: narf_time::timer::jiffies(),
+            since: narf_scheduler::narf_time::timer::jiffies(),
         });
         Disposition::Held
     }
@@ -857,7 +857,7 @@ pub(crate) fn gro_flush_normal(flush_old: bool) {
         let drained = {
             let mut node = NODES[cpu()].lock();
             if flush_old {
-                node.flush_old(narf_time::timer::jiffies())
+                node.flush_old(narf_scheduler::narf_time::timer::jiffies())
             } else {
                 node.flush()
             }
