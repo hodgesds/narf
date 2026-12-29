@@ -1265,7 +1265,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   Unit (`uvc_xu_ctrl_query`) through `v4l2_ioctl::ExtensionUnits`: only one that
   the unit's descriptor names (`ENOENT`), of the size that GET_LEN gives
   (`ENOBUFS`), and only what GET_INFO says that it supports (`EBADRQC`). The
-  controls of `uvc_ctrl_is_privacy_control` are `EACCES`.
+  controls of `uvc_ctrl_is_privacy_control` are `EACCES` unless the parameter
+  `allow_privacy_override` of uvcvideo is set. The parameter `quirks` takes the
+  place of what is known of the cameras that are bound after it.
 - `UVCIOC_CTRL_MAP` gives a field of such a control a V4L2 id
   (`drivers/video/src/control_map.rs`, `uvc_ioctl_xu_ctrl_map`): an integer, a
   boolean, a button or a menu of up to 32 items, up to 1024 for one node. It is

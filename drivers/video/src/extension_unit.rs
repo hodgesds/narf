@@ -9,6 +9,10 @@
 //! `drivers/media/usb/uvc/uvc_ctrl.c`, `uvc_v4l2_compat_ioctl32` in `uvc_v4l2.c`
 //! there (v7.4).
 
+use alloc::string::String;
+
+use narf_filesystem::sysfs::param_set_bool;
+
 use super::*;
 
 const UVCIOC_CTRL_QUERY: u32 = 0xC010_7521;
@@ -69,9 +73,21 @@ impl ExtensionUnit {
     }
 }
 
-/// Whether control `selector` of the unit with `guid` is not for applications.
-pub(super) fn is_refused(guid: &[u8; 16], selector: u8) -> bool {
-    PRIVACY_CONTROLS.contains(&(*guid, selector))
+/// The value of a parameter of uvcvideo, of the built-in driver or of the module.
+pub fn parameter(name: &str) -> Option<String> {
+    let module = narf_filesystem::sysfs::find_module_kobject("uvcvideo")?;
+    module.get_child("parameters")?.attr_show(name)
+}
+
+/// Whether control `selector` of the unit with `guid` is not for applications,
+/// as long as the parameter `allow_privacy_override` does not say otherwise.
+pub fn is_refused(guid: &[u8; 16], selector: u8) -> bool {
+    if !PRIVACY_CONTROLS.contains(&(*guid, selector)) {
+        return false;
+    }
+    let allowed = parameter("allow_privacy_override");
+    let allowed = allowed.map(|text| param_set_bool(text.trim_end().as_bytes()));
+    !matches!(allowed, Some(Ok(true)))
 }
 
 /// What a request to a unit gives back, or an errno.

@@ -101,7 +101,7 @@ mod meta;
 mod names;
 
 pub use control_map::Mapping;
-pub use extension_unit::{ExtensionUnit, ExtensionUnits, UnitHookFuture};
+pub use extension_unit::{is_refused, parameter, ExtensionUnit, ExtensionUnits, UnitHookFuture};
 pub(crate) use meta::complete as complete_metadata;
 pub use meta::{deliver_header, MetaStream};
 

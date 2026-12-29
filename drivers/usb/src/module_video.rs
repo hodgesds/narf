@@ -191,6 +191,10 @@ pub(crate) fn register(
     if event.callback.is_none() {
         return Err(EINVAL);
     }
+    let device = DeviceFacts {
+        known: crate::uvc_params::with_forced_quirks(device.known),
+        ..device
+    };
     let probe = narf_drivers_video::uvc::probe_uvc(config).map_err(|_| EINVAL)?;
     if probe.vs_interface != vs_iface {
         return Err(EINVAL);

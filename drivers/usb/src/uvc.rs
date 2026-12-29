@@ -1391,6 +1391,7 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
     // VideoStreaming class-specific descriptors.
     let probe = narf_drivers_video::uvc::probe_uvc(cfg).ok();
     let known = known_camera(transport, slot_id).await;
+    let known = crate::uvc_params::with_forced_quirks(known);
     let mut stream_formats = probe
         .as_ref()
         .map(|p| {
