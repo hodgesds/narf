@@ -10545,6 +10545,15 @@ impl AddressSpace {
         self.release_region_frames(region);
     }
 
+    /// What a memory cgroup is charged at least for a copy of this
+    /// ([`Self::clone_for_fork`]): the mappings and the first tables. `fork` has as much
+    /// ready before it takes a lock ([`crate::kmem::charge_first`]).
+    pub fn fork_bytes(&self) -> u64 {
+        const TABLES: u64 = 4 * crate::frame::PAGE_SIZE;
+        let mappings = self.region_count() as u64 * VMA_BYTES;
+        TABLES + core::mem::size_of::<Self>() as u64 + mappings
+    }
+
     /// Number of mapped regions.
     #[inline]
     pub fn region_count(&self) -> usize {

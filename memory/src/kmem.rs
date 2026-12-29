@@ -32,7 +32,8 @@
 //! A page table is made with the locks of its address space held. A page fault is refused
 //! one past the limit, gives back what it has, and is tried again once there is room.
 //! `fork` and other calls that copy or move a mapping get it, and the task makes up for it
-//! once it has let go of the locks ([`make_up_for_tables`]): `fork` fails without room.
+//! once it has let go of the locks ([`make_up_for_tables`]): `fork` fails without room. For
+//! the mappings and the first tables of the copy it has the room before.
 
 /// The rows of `memory.stat` for memory of the kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

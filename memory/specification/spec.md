@@ -1744,6 +1744,9 @@ impl AddressSpace {
     /// Ordinary child leaves may remain absent and fault in from retained
     /// Region backing; huge mappings are copied and installed eagerly.
     pub unsafe fn clone_for_fork(&self) -> Result<Self, AddressSpaceError>;
+    /// What a memory cgroup is charged at least for that copy; `fork` has as much
+    /// ready before (`kmem::charge_first`).
+    pub fn fork_bytes(&self) -> u64;
     /// Back one anonymous/file-demand page. An already-backed not-present
     /// fault fallibly reserves the rmap hash row and any alias capacity before
     /// attempting one root-locked leaf install. Success consumes that reservation

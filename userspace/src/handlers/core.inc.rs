@@ -16884,6 +16884,11 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         parent_as.mark_vm_shared();
         parent_as.clone()
     } else {
+        // `dup_mm`: the memory cgroup has no room for the copy → ENOMEM.
+        if !narf_memory::kmem::charge_first(parent_as.fork_bytes()) {
+            ctx.set_return(errno_ret(ENOMEM));
+            return;
+        }
         // SAFETY: paging is live and `parent_as` is the caller's current
         // AddressSpace; clone_for_fork duplicates its region table for the child.
         // SAFETY: Valid memory or trusted environment
