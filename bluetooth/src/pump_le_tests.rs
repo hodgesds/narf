@@ -14,12 +14,12 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::tests::run_fixture;
-use super::{cancel_connect, connect, pump_once, with_core};
+use super::{cancel_connect, connect, pump_once, test_entropy, with_core};
 use crate::controller::{self, ControllerInfo};
 use crate::event::EventCode;
 use crate::gap::CentralPhase;
 use crate::hci::{Command, Event};
-use crate::identity;
+use crate::identity::{self, Irk};
 use crate::mgmt::advertise::{allowed, OnAir};
 use crate::opcode as op;
 use crate::transport::{HciTransport, TransportError};
@@ -28,8 +28,21 @@ use crate::transport::{HciTransport, TransportError};
 const SET_POWERED: u16 = 0x0005;
 const SET_CONNECTABLE: u16 = 0x0007;
 const SET_LE: u16 = 0x000d;
+const START_DISCOVERY: u16 = 0x0023;
+const BLOCK_DEVICE: u16 = 0x0026;
 const SET_ADVERTISING: u16 = 0x0029;
+const ADD_DEVICE: u16 = 0x0033;
+const REMOVE_DEVICE: u16 = 0x0034;
 const ADD_ADVERTISING: u16 = 0x003e;
+const SET_DEVICE_FLAGS: u16 = 0x0050;
+
+/// LE features: LL Privacy, and LE Extended Advertising.
+const LL_PRIVACY: [u8; 8] = [0x40, 0, 0, 0, 0, 0, 0, 0];
+const EXTENDED: [u8; 8] = [0, 0x10, 0, 0, 0, 0, 0, 0];
+
+/// This side's identity key, and that of [`PEER`].
+const OWN_IRK: [u8; 16] = [0x5E; 16];
+const PEER_IRK: [u8; 16] = [0x3A; 16];
 
 /// LE states: all, and all but a link in either role at once with a call
 /// (bits 28 and up of §7.8.27).
@@ -169,7 +182,12 @@ impl Obedient {
 
     /// A public address is heard with a connectable advertisement.
     fn hears(&self, address: [u8; 6]) {
-        let mut params = alloc::vec![0x02, 0x01, 0x00, 0x00];
+        self.hears_as(0x00, address);
+    }
+
+    /// [`Self::hears`] with the address type `kind`.
+    fn hears_as(&self, kind: u8, address: [u8; 6]) {
+        let mut params = alloc::vec![0x02, 0x01, 0x00, kind];
         params.extend_from_slice(&address);
         params.extend_from_slice(&[0x00, 0xC4]);
         self.event(EventCode::LeMeta, &params);
@@ -277,7 +295,7 @@ fn smoke_pump_advertises_again_after_a_link() -> TestResult {
 
         let mut block = PEER.to_vec();
         block.push(0x01);
-        radio.set(0x0026, &block)?;
+        radio.set(BLOCK_DEVICE, &block)?;
         radio.links(0x41, 1, PEER);
         let _ = radio.sent();
         radio.unlinks(0x41);
@@ -443,3 +461,231 @@ fn smoke_pump_connect_by_directed_advertising() -> TestResult {
     })
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_connect_by_directed_advertising);
+
+/// Turn on privacy with [`OWN_IRK`], and know [`PEER_IRK`].
+fn know_the_keys() {
+    test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+    crate::mgmt::__test_set_privacy(0, Some(OWN_IRK));
+    let mut peer = [0u8; 7];
+    peer[1..].copy_from_slice(&PEER);
+    identity::add(
+        0,
+        Irk {
+            identity: peer,
+            key: PEER_IRK,
+            rpa: [0; 6],
+        },
+    );
+}
+
+/// The mgmt addr_info of the public LE address `address`, and `rest`.
+fn info_then(address: [u8; 6], rest: &[u8]) -> Vec<u8> {
+    let mut params = address.to_vec();
+    params.push(0x01);
+    params.extend_from_slice(rest);
+    params
+}
+
+/// A controller that resolves private addresses gets the peers that
+/// SET_DEVICE_FLAGS says so of, in their privacy mode, before the scan for
+/// them. They go when others take their place, and nothing is resolved while
+/// the list changes.
+fn smoke_pump_resolving_list_follows_the_peers() -> TestResult {
+    run_fixture(|| {
+        let radio = Obedient::powered(LL_PRIVACY)?;
+        know_the_keys();
+        // Address resolution and device privacy.
+        radio.set(SET_DEVICE_FLAGS, &info_then(PEER, &[0x06, 0, 0, 0]))?;
+        let _ = radio.sent();
+        let lists = || -> Vec<(u16, Vec<u8>)> {
+            let sent = radio.sent().into_iter();
+            let changes = sent.filter(|c| {
+                matches!(
+                    c.opcode,
+                    op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST
+                        | op::HCI_LE_REMOVE_DEVICE_FROM_FILTER_ACCEPT_LIST
+                        | op::HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST
+                        | op::HCI_LE_REMOVE_DEVICE_FROM_RESOLVING_LIST
+                        | op::HCI_LE_SET_PRIVACY_MODE
+                        | op::HCI_LE_SET_ADDRESS_RESOLUTION_ENABLE
+                )
+            });
+            changes.map(|c| (c.opcode, c.params)).collect()
+        };
+        let named = |address: [u8; 6], rest: &[u8]| {
+            let mut params = alloc::vec![0x00];
+            params.extend_from_slice(&address);
+            params.extend_from_slice(rest);
+            params
+        };
+        radio.set(ADD_DEVICE, &info_then(PEER, &[0x02]))?;
+        let mut keys = PEER_IRK.to_vec();
+        keys.extend_from_slice(&OWN_IRK);
+        let listed = [
+            (op::HCI_LE_ADD_DEVICE_TO_RESOLVING_LIST, named(PEER, &keys)),
+            (op::HCI_LE_SET_PRIVACY_MODE, named(PEER, &[0x01])),
+            (
+                op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST,
+                named(PEER, &[]),
+            ),
+            (op::HCI_LE_SET_ADDRESS_RESOLUTION_ENABLE, alloc::vec![1]),
+        ];
+        if lists() != listed {
+            return Err("the peer did not get into the lists with its key");
+        }
+        radio.set(REMOVE_DEVICE, &info_then(PEER, &[]))?;
+        radio.set(ADD_DEVICE, &info_then(OTHER, &[0x02]))?;
+        let replaced = [
+            (op::HCI_LE_SET_ADDRESS_RESOLUTION_ENABLE, alloc::vec![0]),
+            (
+                op::HCI_LE_REMOVE_DEVICE_FROM_RESOLVING_LIST,
+                named(PEER, &[]),
+            ),
+            (
+                op::HCI_LE_REMOVE_DEVICE_FROM_FILTER_ACCEPT_LIST,
+                named(PEER, &[]),
+            ),
+            (
+                op::HCI_LE_ADD_DEVICE_TO_FILTER_ACCEPT_LIST,
+                named(OTHER, &[]),
+            ),
+            (op::HCI_LE_SET_ADDRESS_RESOLUTION_ENABLE, alloc::vec![1]),
+        ];
+        if lists() != replaced {
+            return Err("the peer did not leave the lists for another");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "bluetooth/pump",
+    smoke_pump_resolving_list_follows_the_peers
+);
+
+/// With privacy, a controller that resolves addresses makes this side's own
+/// (Own_Address_Type 0x03) for advertisements, scans and calls.
+fn smoke_pump_controller_makes_the_own_address() -> TestResult {
+    run_fixture(|| {
+        let radio = Obedient::powered(LL_PRIVACY)?;
+        know_the_keys();
+        let _ = radio.sent();
+        // The octet `at` of the last command `opcode`.
+        let own_type = |opcode: u16, at: usize| {
+            let sent = radio.sent();
+            let last = sent.iter().rfind(|c| c.opcode == opcode);
+            last.and_then(|c| c.params.get(at).copied())
+        };
+        radio.set(SET_CONNECTABLE, &[1])?;
+        radio.set(SET_ADVERTISING, &[1])?;
+        if own_type(op::HCI_LE_SET_ADVERTISING_PARAMETERS, 5) != Some(0x03) {
+            return Err("an advertisement does not have the controller make the address");
+        }
+        radio.set(SET_ADVERTISING, &[0])?;
+        radio.set(ADD_DEVICE, &info_then(PEER, &[0x02]))?;
+        if own_type(op::HCI_LE_SET_SCAN_PARAMETERS, 5) != Some(0x03) {
+            return Err("a scan does not have the controller make the address");
+        }
+        // Heard at an address that the controller has resolved.
+        radio.hears_as(0x02, PEER);
+        if own_type(op::HCI_LE_CREATE_CONNECTION, 12) != Some(0x03) {
+            return Err("a call does not have the controller make the address");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "bluetooth/pump",
+    smoke_pump_controller_makes_the_own_address
+);
+
+/// A controller with LE Extended Advertising is driven with the extended scan
+/// and connect commands, and the call goes out on the PHYs that the peer was
+/// heard on.
+fn smoke_pump_extended_scan_and_connect() -> TestResult {
+    run_fixture(|| {
+        let radio = Obedient::powered(EXTENDED)?;
+        let _ = radio.sent();
+        if connect(0, peer_socket(), 0x0080, true, false) != BtConnectStatus::Pending {
+            return Err("the connect does not wait for the peer");
+        }
+        radio.settle();
+        let sent = radio.sent();
+        let has = |opcode: u16, params: &[u8]| {
+            sent.iter()
+                .any(|c| c.opcode == opcode && c.params == params)
+        };
+        // Public, accept list, LE 1M: passive, 60 ms of 60 ms.
+        let scans = has(
+            op::HCI_LE_SET_EXTENDED_SCAN_PARAMETERS,
+            &[0x00, 0x01, 0x01, 0x00, 0x60, 0x00, 0x60, 0x00],
+        ) && has(op::HCI_LE_SET_EXTENDED_SCAN_ENABLE, &[1, 1, 0, 0, 0, 0]);
+        let legacy = [op::HCI_LE_SET_SCAN_PARAMETERS, op::HCI_LE_SET_SCAN_ENABLE];
+        if !scans || sent.iter().any(|c| legacy.contains(&c.opcode)) {
+            return Err("the scan did not use the extended commands");
+        }
+        // One extended report: connectable, a public address, on LE 1M and
+        // then LE 2M, no set, TX power, RSSI, periodic interval, direct
+        // address or data.
+        let mut report = alloc::vec![0x0D, 0x01, 0x01, 0x00, 0x00];
+        report.extend_from_slice(&PEER);
+        report.extend_from_slice(&[0x01, 0x02, 0xFF, 0x7F, 0xC4, 0x00, 0x00, 0x00]);
+        report.extend_from_slice(&[0; 7]);
+        radio.event(EventCode::LeMeta, &report);
+        // No accept list, own address public, the peer, both PHYs, and the
+        // same timing for each.
+        let mut call = alloc::vec![0x00, 0x00, 0x00];
+        call.extend_from_slice(&PEER);
+        call.push(0x03);
+        let timing = [
+            0x60, 0, 0x60, 0, 0x18, 0, 0x28, 0, 0, 0, 0x2A, 0, 0, 0, 0, 0,
+        ];
+        call.extend_from_slice(&timing);
+        call.extend_from_slice(&timing);
+        let last = radio.sent().pop();
+        if last.map(|c| (c.opcode, c.params)) != Some((op::HCI_LE_EXTENDED_CREATE_CONNECTION, call))
+        {
+            return Err("the call did not go out on the PHYs of the peer");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_extended_scan_and_connect);
+
+/// The LE scan of a discovery ends when its time is over: the interleaved
+/// one goes on with an inquiry of half the length, and the one for LE is
+/// done.
+fn smoke_pump_discovery_goes_from_scan_to_inquiry() -> TestResult {
+    run_fixture(|| {
+        let radio = Obedient::powered([0; 8])?;
+        // LE, then BR/EDR and LE.
+        for (kind, inquires) in [(0x06, false), (0x07, true)] {
+            radio.set(START_DISCOVERY, &[kind])?;
+            let _ = radio.sent();
+            if with_core(0, |core| core.discovery.__test_expire()) != Some(true) {
+                return Err("the scan of the discovery has no time limit");
+            }
+            radio.settle();
+            let sent = radio.sent();
+            let stopped = sent
+                .iter()
+                .any(|c| c.opcode == op::HCI_LE_SET_SCAN_ENABLE && c.params.first() == Some(&0));
+            // The general access code, 4 times 1.28 s, any number of answers.
+            let inquiry = sent.last().is_some_and(|c| {
+                c.opcode == op::HCI_INQUIRY && c.params == [0x33, 0x8B, 0x9E, 0x04, 0x00]
+            });
+            let goes_on = with_core(0, |core| core.discovery.is_on());
+            if !stopped || inquiry != inquires || goes_on != Some(inquires) {
+                return Err("the scan did not end, or with the wrong thing after it");
+            }
+        }
+        radio.event(EventCode::InquiryComplete, &[0x00]);
+        if with_core(0, |core| core.discovery.is_on()) != Some(false) {
+            return Err("the discovery did not end with the inquiry");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "bluetooth/pump",
+    smoke_pump_discovery_goes_from_scan_to_inquiry
+);

@@ -145,6 +145,14 @@ impl Discovery {
         self.interrupted = self.is_on();
     }
 
+    /// Test-only: the time of the LE scan is over. False when none is on.
+    #[cfg(any(test, feature = "kernel-test"))]
+    pub(super) fn __test_expire(&mut self) -> bool {
+        let runs = self.scan_until.is_some();
+        self.scan_until = self.scan_until.map(|_| Deadline::after_ms(0));
+        runs
+    }
+
     /// When [`PumpCore::run_discovery_timeouts`] has something to do.
     pub(super) fn next_timeout(&self) -> Option<Deadline> {
         self.scan_until
