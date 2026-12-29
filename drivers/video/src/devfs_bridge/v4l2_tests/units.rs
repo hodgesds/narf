@@ -91,3 +91,80 @@ fn extension_units_answer_their_requests() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/video/v4l2", extension_units_answer_their_requests);
+
+/// A selector unit with the number 5, whose pin is `.0`.
+#[derive(Debug)]
+struct Selector(IrqSafeSpinLock<u8>);
+
+impl ExtensionUnits for Selector {
+    fn units(&self) -> Vec<ExtensionUnit> {
+        Vec::new()
+    }
+
+    fn query(&self, request: u8, unit: u8, selector: u8, data: Vec<u8>) -> UnitHookFuture {
+        let answer = match (request, unit, selector, data.as_slice()) {
+            (0x01, 5, 1, &[pin]) => {
+                *self.0.lock() = pin;
+                Ok(data)
+            }
+            (0x81, 5, 1, &[_]) => Ok(vec![*self.0.lock()]),
+            _ => Err(32),
+        };
+        Box::pin(async move { answer })
+    }
+}
+
+/// `uvc_ioctl_enum_input`, `_g_input` and `_s_input`: the inputs are those of the
+/// selector unit, and QUERYCAP tells where the camera is.
+fn a_selector_unit_chooses_the_input() -> TestResult {
+    __reset_for_test();
+    let camera = CameraInfo {
+        name: "Two inputs".into(),
+        bus_info: "usb-0000:00:14.0-3.2".into(),
+        inputs: vec![
+            Some(("Camera 1".into(), true)),
+            None,
+            Some(("Input 2".into(), false)),
+        ],
+        selector: Some(5),
+        ..Default::default()
+    };
+    let index = register_camera(camera, Vec::new(), None);
+    let Some(dev) = get_device(index) else {
+        return TestResult::Fail("register_camera should give a node");
+    };
+    let unit = Arc::new(Selector(IrqSafeSpinLock::new(1)));
+    set_extension_units(index, unit.clone());
+    let m = Mock::new(true);
+    if ioctl(&dev, &m, ioc(DIR_R, 0, 104)) != 0
+        || m.get_u32(48) != u32::from_le_bytes(*b"usb-")
+        || m.get_u32(64) != u32::from_le_bytes(*b"-3.2")
+    {
+        return TestResult::Fail("QUERYCAP should have the port of the camera");
+    }
+    let listed = |at: u32| {
+        m.put_u32(0, at);
+        let ret = ioctl(&dev, &m, ioc(DIR_WR, 26, 80));
+        (ret, m.get_u32(4), m.get_u32(36))
+    };
+    if listed(0) != (0, u32::from_le_bytes(*b"Came"), 2)
+        || listed(1).0 != eno(22)
+        || listed(2) != (0, u32::from_le_bytes(*b"Inpu"), 0)
+        || listed(3).0 != eno(22)
+    {
+        return TestResult::Fail("ENUMINPUT should list what the unit has");
+    }
+    let choose = |input: u32| {
+        m.put_u32(0, input);
+        ioctl(&dev, &m, ioc(DIR_WR, 39, 4))
+    };
+    if choose(3) != eno(22) || choose(2) != 0 || *unit.0.lock() != 3 {
+        return TestResult::Fail("S_INPUT should set the pin");
+    }
+    if ioctl(&dev, &m, ioc(DIR_R, 38, 4)) != 0 || m.get_u32(0) != 2 {
+        return TestResult::Fail("G_INPUT should ask the unit");
+    }
+    unregister_video(index);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/video/v4l2", a_selector_unit_chooses_the_input);

@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! What a camera's nodes say of it: its name, the port that it is at, the sysfs
+//! directory of its interface and its inputs, for the built-in driver and for the
+//! module.
+//!
+//! Linux ref: `uvc_probe`, `uvc_entity_set_name` and `uvc_scan_chain` in
+//! `drivers/media/usb/uvc/uvc_driver.c`; `usb_make_path` (v7.4).
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use narf_drivers_video::devfs_bridge::CameraInfo;
+use narf_drivers_video::uvc::quirks::IGNORE_SELECTOR_UNIT;
+
+use crate::usbdev::UsbDev;
+use crate::uvc::{CS_INTERFACE, ITT_CAMERA, VC_INPUT_TERMINAL, VC_SELECTOR_UNIT};
+
+/// `sizeof(uvc_device::name)` and of `v4l2_capability::bus_info`, with the NUL.
+const NAME_LEN: usize = 32;
+
+/// As much of `text` as a field of [`NAME_LEN`] bytes has room for.
+fn fit(mut text: String) -> String {
+    let mut end = text.len().min(NAME_LEN - 1);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text
+}
+
+/// `uvc_device::name`: the product, and what the function of the interface, or
+/// the interface itself, is called.
+fn name(device: &UsbDev, config: &[u8], vc_iface: u8) -> String {
+    let mut name = match &device.product {
+        Some(product) => fit(product.clone()),
+        None => format!(
+            "UVC Camera ({:04x}:{:04x})",
+            device.vendor(),
+            device.product_id()
+        ),
+    };
+    let interface = crate::usb_intf::alt_descriptor(config, vc_iface, 0).map(|d| d[8]);
+    let function = function_string(config, vc_iface).or(interface);
+    if let Some(function) = function.filter(|index| *index != 0) {
+        name.push_str(": ");
+        name.push_str(device.string(function).unwrap_or_default());
+    }
+    fit(name)
+}
+
+/// `iFunction` of the association that `iface` is one of, unless it is 0.
+fn function_string(config: &[u8], iface: u8) -> Option<u8> {
+    let mut rest = config;
+    while let Some(&len) = rest.first() {
+        let (descriptor, next) = rest.split_at_checked(usize::from(len))?;
+        if len < 2 {
+            return None;
+        }
+        if let [8, 0x0b, first, count, _, _, _, function] = descriptor {
+            let end = u16::from(*first) + u16::from(*count);
+            if iface >= *first && u16::from(iface) < end {
+                return Some(*function).filter(|function| *function != 0);
+            }
+        }
+        rest = next;
+    }
+    None
+}
+
+/// The inputs of the camera with the VideoControl descriptors `descriptors`, and
+/// its selector unit unless its `quirks` say that it is not to be asked.
+fn inputs(mut descriptors: &[u8], quirks: u32) -> (Vec<Option<(String, bool)>>, Option<u8>) {
+    let mut terminals: Vec<(u8, bool)> = Vec::new();
+    let mut selector: Option<(u8, Vec<u8>)> = None;
+    while let Some(&len) = descriptors.first() {
+        let Some((descriptor, rest)) = descriptors.split_at_checked(usize::from(len)) else {
+            break;
+        };
+        match *descriptor {
+            [_, CS_INTERFACE, VC_INPUT_TERMINAL, id, low, high, _, _, ..] => {
+                // Without the bit that says that it is an input.
+                let kind = u16::from_le_bytes([low, high]) & 0x7fff;
+                terminals.push((id, kind == ITT_CAMERA));
+            }
+            [_, CS_INTERFACE, VC_SELECTOR_UNIT, id, pins, ref sources @ ..]
+                if selector.is_none() && sources.len() > usize::from(pins) =>
+            {
+                selector = Some((id, sources[..usize::from(pins)].to_vec()));
+            }
+            [] | [_] => break,
+            _ => {}
+        }
+        descriptors = rest;
+    }
+    let called = |&(id, camera): &(u8, bool)| {
+        let kind = if camera { "Camera" } else { "Input" };
+        (format!("{kind} {id}"), camera)
+    };
+    match selector.filter(|_| quirks & IGNORE_SELECTOR_UNIT == 0) {
+        Some((unit, sources)) => {
+            let source = |id: &u8| terminals.iter().find(|terminal| terminal.0 == *id);
+            let inputs = sources.iter().map(|id| source(id).map(called));
+            (inputs.collect(), Some(unit))
+        }
+        None => (
+            terminals
+                .first()
+                .map(called)
+                .into_iter()
+                .map(Some)
+                .collect(),
+            None,
+        ),
+    }
+}
+
+/// What is known of the camera in slot `slot`, with the configuration `config`,
+/// whose VideoControl interface `vc_iface` has the descriptors `descriptors`.
+pub(crate) fn describe(
+    (controller, slot): (u8, u8),
+    config: &[u8],
+    vc_iface: u8,
+    descriptors: &[u8],
+    quirks: u32,
+) -> CameraInfo {
+    let (inputs, selector) = inputs(descriptors, quirks);
+    let mut info = CameraInfo {
+        name: String::from("USB Video Device"),
+        inputs,
+        selector,
+        ..Default::default()
+    };
+    let Some(device) = crate::usbdev::find(controller, slot) else {
+        return info;
+    };
+    info.name = name(&device, config, vc_iface);
+    if let Some(bus) = crate::usb_sysfs::bus_name_of(controller) {
+        info.bus_info = fit(format!("usb-{bus}-{}", device.devpath));
+    }
+    let value = config.get(5).copied().unwrap_or(1);
+    info.parent = crate::usb_sysfs::published_path(controller, slot).map(|path| {
+        let interface = format!("{path}/{}:{value}.{vc_iface}", device.name());
+        crate::usb_sysfs::kobj_at(&interface)
+    });
+    info
+}
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// The inputs are those of the selector unit, unless that is not to be asked,
+    /// and the function that a camera is part of has a name of its own.
+    fn smoke_uvc_inputs_and_names() -> TestResult {
+        let descriptors = [
+            // A camera (1), a composite input (2), and a selector (5) of both and
+            // of one that is not there.
+            &[8, 0x24, 2, 1, 0x01, 0x02, 0, 0][..],
+            &[8, 0x24, 2, 2, 0x01, 0x04, 0, 0],
+            &[9, 0x24, 4, 5, 3, 1, 9, 2, 0],
+            // More than there is.
+            &[9, 0x24, 4],
+        ]
+        .concat();
+        let camera = Some((String::from("Camera 1"), true));
+        let other = Some((String::from("Input 2"), false));
+        let all = alloc::vec![camera.clone(), None, other];
+        if inputs(&descriptors, 0) != (all, Some(5)) {
+            return TestResult::Fail("the selector unit has the inputs");
+        }
+        if inputs(&descriptors, IGNORE_SELECTOR_UNIT) != (alloc::vec![camera], None) {
+            return TestResult::Fail("without a selector there is one input");
+        }
+        if inputs(&[], 0) != (Vec::new(), None) {
+            return TestResult::Fail("nothing has no inputs");
+        }
+        // An association of interfaces 1 and 2, called string 4.
+        let config = [9, 2, 0, 0, 3, 1, 0, 0x80, 50, 8, 0x0b, 1, 2, 14, 3, 0, 4];
+        let functions = [0, 1, 2, 3].map(|iface| function_string(&config, iface));
+        if functions != [None, Some(4), Some(4), None] {
+            return TestResult::Fail("the function names its own interfaces");
+        }
+        let long = fit(String::from("0123456789012345678901234567890\u{e9}"));
+        if long.len() != 31 {
+            return TestResult::Fail("a name has up to 31 bytes");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/uvc", smoke_uvc_inputs_and_names);
+}

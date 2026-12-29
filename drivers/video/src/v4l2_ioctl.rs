@@ -1983,27 +1983,29 @@ async fn handle(
         // `v4l_g_crop` asks for the crop rectangle, see `g_selection`.
         VIDIOC_G_CROP => errno(EINVAL),
         VIDIOC_G_SELECTION => g_selection(dev, b),
-        VIDIOC_ENUMINPUT => enuminput(b),
-        VIDIOC_G_INPUT => g_input(b),
-        VIDIOC_S_INPUT => s_input(dev, b),
+        VIDIOC_ENUMINPUT => enuminput(dev, b),
+        VIDIOC_G_INPUT => g_input(dev, b).await,
+        VIDIOC_S_INPUT => s_input(dev, b).await,
         _ => errno(ENOTTY),
     })
 }
 
 fn query_cap(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
-    let (name, idx, is_meta, has_meta) = {
+    let (name, bus, is_meta, has_meta) = {
         let g = dev.lock();
         let is_meta = g.meta.is_some();
         (
             g.name.clone(),
-            g.index,
+            match g.camera.bus_info.as_str() {
+                "" => alloc::format!("usb-narf-{}", g.index),
+                known => known.into(),
+            },
             is_meta,
             is_meta || g.meta_node.is_some(),
         )
     };
     wr_cstr(b, 0, 16, "uvcvideo"); // driver[16]
     wr_cstr(b, 16, 32, &name); // card[32]
-    let bus = alloc::format!("usb-narf-{}", idx);
     wr_cstr(b, 48, 32, &bus); // bus_info[32]
     wr_u32(b, 80, V4L2_VERSION); // version
     let common = V4L2_CAP_STREAMING | V4L2_CAP_EXT_PIX_FORMAT;
@@ -3596,33 +3598,67 @@ fn g_selection(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     0
 }
 
-fn enuminput(b: &mut [u8]) -> u64 {
-    // Single camera input only.
-    if rd_u32(b, 0) != 0 {
-        return errno(EINVAL);
+/// `uvc_ioctl_enum_input`: the inputs that the selector unit has, or the one that
+/// there is.
+fn enuminput(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
+    let index = rd_u32(b, 0) as usize;
+    let g = dev.lock();
+    let input = match g.camera.inputs.get(index) {
+        Some(Some((name, camera))) => (name.as_str(), *camera),
+        None if index == 0 && g.camera.inputs.is_empty() => ("Camera", true),
+        _ => return errno(EINVAL),
+    };
+    b[4..].fill(0);
+    wr_cstr(b, 4, 32, input.0); // name[32]
+    if input.1 {
+        wr_u32(b, 36, V4L2_INPUT_TYPE_CAMERA); // type
     }
-    wr_cstr(b, 4, 32, "Camera"); // name[32]
-    wr_u32(b, 36, V4L2_INPUT_TYPE_CAMERA); // type
-    wr_u32(b, 40, 0); // audioset
-    wr_u32(b, 44, 0); // tuner
-    wr_u64(b, 48, 0); // std (v4l2_std_id)
-    wr_u32(b, 56, 0); // status
-    wr_u32(b, 60, 0); // capabilities
     0
 }
 
-fn g_input(b: &mut [u8]) -> u64 {
-    // Current input index is always 0.
-    wr_u32(b, 0, 0);
+/// `UVC_SU_INPUT_SELECT_CONTROL`
+const INPUT_SELECT: u8 = 1;
+
+/// The selector unit of the camera, with how many inputs it has. `None` if there
+/// is nothing to choose.
+fn selector(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) -> Option<(Arc<dyn ExtensionUnits>, u8, u32)> {
+    let g = dev.lock();
+    let units = g.extension_units.clone()?;
+    Some((units, g.camera.selector?, g.camera.inputs.len() as u32))
+}
+
+/// `uvc_ioctl_g_input`.
+async fn g_input(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
+    let mut input = 0;
+    if let Some((units, unit, _)) = selector(dev) {
+        let answer = units.query(extension_unit::GET_CUR, unit, INPUT_SELECT, vec![0]);
+        match answer.await.as_deref() {
+            // The unit counts from 1.
+            Ok(&[pin]) => input = u32::from(pin).wrapping_sub(1),
+            Ok(_) => return errno(EIO),
+            Err(e) => return errno(*e),
+        }
+    }
+    wr_u32(b, 0, input);
     0
 }
 
-fn s_input(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
+/// `uvc_ioctl_s_input`.
+async fn s_input(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     if !dev.lock().buffers.is_empty() {
         return errno(EBUSY);
     }
-    if rd_u32(b, 0) != 0 {
+    let input = rd_u32(b, 0);
+    let Some((units, unit, inputs)) = selector(dev) else {
+        return if input == 0 { 0 } else { errno(EINVAL) };
+    };
+    if input >= inputs {
         return errno(EINVAL);
     }
-    0
+    let pin = vec![input as u8 + 1];
+    let set = units.query(extension_unit::SET_CUR, unit, INPUT_SELECT, pin);
+    match set.await {
+        Ok(_) => 0,
+        Err(e) => errno(e),
+    }
 }

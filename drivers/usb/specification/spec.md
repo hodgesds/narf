@@ -1257,6 +1257,11 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   each request goes to the camera once for all of them, and a set leaves the
   others. The items of the power line menu are those that the camera takes
   (`uvc_ctrl_filter_plf_mapping`).
+- A camera's nodes have its name, the product and the function
+  (`uvc_device::name`), the port that it is at in `bus_info`
+  (`usb_make_path`), and the directory of its VideoControl interface as their
+  parent in sysfs, with a `device` link. The inputs are those of its selector unit
+  (`drivers/usb/src/uvc_names.rs`, `uvc_ioctl_enum_input`).
 - What the camera says of a control request that it refuses
   (`VC_REQUEST_ERROR_CODE_CONTROL`) becomes the errno of the ioctl as in
   `uvc_query_ctrl`, `EPIPE` without a known reason (`uvc_ctrl::query_ctrl`). The

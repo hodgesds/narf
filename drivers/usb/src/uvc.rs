@@ -1463,11 +1463,15 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
     let Some(control) = vs.defaults(&pipe).await else {
         return Err(UvcError::ProbeFailed);
     };
-    let video_node = narf_drivers_video::devfs_bridge::register_video_with_formats(
-        "USB Video Device",
-        formats,
-        Some(control),
+    let camera = crate::uvc_names::describe(
+        (transport.controller_id(), slot_id),
+        cfg,
+        vc_iface,
+        probe.as_ref().map_or(&[][..], |p| &p.vc_cs_blob[..]),
+        known.quirks,
     );
+    let video_node =
+        narf_drivers_video::devfs_bridge::register_camera(camera, formats, Some(control));
     narf_drivers_video::devfs_bridge::set_controls(
         video_node,
         bound_controls.iter().map(|b| b.state).collect(),

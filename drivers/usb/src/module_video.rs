@@ -175,6 +175,8 @@ pub(crate) struct DeviceFacts {
     pub(crate) known: quirks::Known,
     /// It is a RealSense D4xx.
     pub(crate) d4xx: bool,
+    /// The controller and the slot that it is at.
+    pub(crate) place: (u8, u8),
     pub(crate) high_speed: bool,
 }
 
@@ -232,7 +234,14 @@ pub(crate) fn register(
             quirks: device.known.quirks,
         },
     };
-    let node = devfs_bridge::register_video_with_formats("USB Video Device", formats, None);
+    let camera = crate::uvc_names::describe(
+        device.place,
+        config,
+        probe.vc_interface,
+        &probe.vc_cs_blob,
+        device.known.quirks,
+    );
+    let node = devfs_bridge::register_camera(camera, formats, None);
     // No synthetic default table: the controls the camera really has are
     // queried through the relay once the module can answer, and control
     // ioctls wait (bounded) for them, because applications enumerate

@@ -34,6 +34,7 @@ use alloc::vec::Vec;
 
 use core::future::Future;
 
+use narf_filesystem::sysfs::Kobject;
 use narf_filesystem::{
     FileOps, FileType, FsError, FsFuture, IoctlContext, MmapBacking, MmapLifetime, Mode, Stat,
     POLL_ERR, POLL_HUP, POLL_IN, POLL_PRI, POLL_RDNORM,
@@ -93,6 +94,8 @@ pub struct VideoDevice {
     pub index: usize,
     /// Camera description string (e.g. "USB 2.0 Camera").
     pub name: String,
+    /// What the nodes of the camera say of it.
+    pub(crate) camera: CameraInfo,
     /// Current negotiated capture format (`VIDIOC_G/S_FMT`).
     pub format: crate::v4l2_ioctl::PixFormat,
     /// Supported pixel formats for `VIDIOC_ENUM_FMT`.
@@ -180,6 +183,23 @@ pub struct VideoDevice {
     pub disconnected: bool,
 }
 
+/// What a camera's class driver knows of the device, which its nodes tell.
+#[derive(Clone, Debug, Default)]
+pub struct CameraInfo {
+    /// `uvc_device::name`, of which nodes tell up to 31 bytes.
+    pub name: String,
+    /// `usb_make_path`: `usb-<controller>-<port>`. Empty if it is not known.
+    pub bus_info: String,
+    /// The sysfs directory of the interface that the nodes belong to. Without one
+    /// they are under `/sys/devices/virtual`.
+    pub parent: Option<Arc<Kobject>>,
+    /// Its inputs, each with its name and whether it is a camera. `None` for one
+    /// that does not lead to a terminal. Without any there is one camera.
+    pub inputs: Vec<Option<(String, bool)>>,
+    /// The unit that chooses the input, if the camera has one that may be asked.
+    pub selector: Option<u8>,
+}
+
 impl VideoDevice {
     pub fn new(index: usize, name: String) -> Self {
         Self::with_formats(index, name, crate::v4l2_ioctl::default_formats())
@@ -196,6 +216,10 @@ impl VideoDevice {
         let (format, control) = crate::v4l2_ioctl::initial_format(&formats, None);
         VideoDevice {
             index,
+            camera: CameraInfo {
+                name: name.clone(),
+                ..Default::default()
+            },
             name,
             format,
             formats,
@@ -365,7 +389,7 @@ pub fn register_video(name: &str) -> usize {
     let Some(idx) = add_node(|idx| VideoDevice::new(idx, name.into())) else {
         return usize::MAX;
     };
-    node_sysfs::publish(idx, 0, name);
+    node_sysfs::publish(idx, 0, name, None);
     idx
 }
 
@@ -379,13 +403,27 @@ pub fn register_video_with_formats(
     formats: Vec<crate::v4l2_ioctl::FmtEntry>,
     control: Option<VsProbeCommit>,
 ) -> usize {
+    let camera = CameraInfo {
+        name: name.into(),
+        ..Default::default()
+    };
+    register_camera(camera, formats, control)
+}
+
+/// [`register_video_with_formats`] for a camera of which `camera` tells.
+pub fn register_camera(
+    camera: CameraInfo,
+    formats: Vec<crate::v4l2_ioctl::FmtEntry>,
+    control: Option<VsProbeCommit>,
+) -> usize {
     let formats = if formats.is_empty() {
         crate::v4l2_ioctl::default_formats()
     } else {
         formats
     };
     let new = |idx| {
-        let mut dev = VideoDevice::with_formats(idx, name.into(), formats);
+        let mut dev = VideoDevice::with_formats(idx, camera.name.clone(), formats);
+        dev.camera = camera.clone();
         if let Some(control) = control {
             dev.set_control(control);
         }
@@ -394,20 +432,21 @@ pub fn register_video_with_formats(
     let Some(idx) = add_node(new) else {
         return usize::MAX;
     };
-    node_sysfs::publish(idx, 0, name);
-    add_meta_node(idx, name);
+    node_sysfs::publish(idx, 0, &camera.name, camera.parent.as_ref());
+    add_meta_node(idx, &camera);
     idx
 }
 
 /// `uvc_meta_register`: give the camera of node `video` a metadata node. It has to do
 /// without if there is no number left.
-fn add_meta_node(video: usize, name: &str) {
+fn add_meta_node(video: usize, camera: &CameraInfo) {
     let Some(dev) = get_device(video) else {
         return;
     };
     let opens = dev.lock().opens.clone();
     let new = |idx| {
-        let mut meta = VideoDevice::new(idx, name.into());
+        let mut meta = VideoDevice::new(idx, camera.name.clone());
+        meta.camera = camera.clone();
         crate::v4l2_ioctl::MetaStream::attach(&mut meta);
         meta.opens = opens;
         meta
@@ -417,7 +456,7 @@ fn add_meta_node(video: usize, name: &str) {
     };
     let meta = get_device(number);
     dev.lock().meta_node = meta;
-    node_sysfs::publish(number, 1, name);
+    node_sysfs::publish(number, 1, &camera.name, camera.parent.as_ref());
 }
 
 /// The metadata node of the camera of node `index` has `format` too, as
@@ -576,7 +615,8 @@ pub fn unregister_video(index: usize) -> bool {
     let Some(node) = node else {
         return false;
     };
-    node_sysfs::withdraw(index);
+    let parent = node.lock().camera.parent.clone();
+    node_sysfs::withdraw(index, parent.as_ref());
     let (buffers, meta) = {
         let mut dev = node.lock();
         (dev.disconnect(), dev.meta_node.take())

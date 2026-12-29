@@ -190,6 +190,13 @@ pub(crate) fn bus_addr_of(controller: u8) -> Option<narf_bus::BusAddr> {
         .or_else(|| crate::legacy::controller_by_id(controller).map(|c| c.bus_addr()))
 }
 
+/// `usb_bus::bus_name` of controller `controller`: what the device that it is
+/// is called.
+pub(crate) fn bus_name_of(controller: u8) -> Option<String> {
+    let path = controller_path(bus_addr_of(controller)?);
+    path.rsplit('/').next().map(String::from)
+}
+
 /// The PCI kobject path below `/sys` of the host controller at `addr`, as
 /// `filesystem::sysfs` names PCI functions.
 fn controller_path(addr: narf_bus::BusAddr) -> String {

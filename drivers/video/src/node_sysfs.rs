@@ -4,7 +4,8 @@
 
 //! The device of a video node in sysfs (`__video_register_device` and
 //! `video_unregister_device` in `drivers/media/v4l2-core/v4l2-dev.c`, Linux v7.4):
-//! `/sys/devices/virtual/video4linux/video<N>/` with `name`, `index`, `dev_debug`,
+//! `video4linux/video<N>/` in the directory of the camera's interface, or in
+//! `/sys/devices/virtual/` if that is not known, with `name`, `index`, `dev_debug`,
 //! `dev` and `uevent`, its links in `/sys/class/video4linux` and `/sys/dev/char`,
 //! and the uevents of its coming and going.
 
@@ -15,9 +16,10 @@ use core::num::IntErrorKind;
 use core::sync::atomic::{AtomicU16, Ordering};
 
 use narf_filesystem::sysfs::{
-    class_device_unregister, class_glue::class_device_virtual, class_register, kobject_add_attr,
-    kobject_add_uevent_attr, kobject_add_writable_attr, kobject_emit_uevent,
-    register_char_dev_link, sysfs_root, Kobject,
+    class_device_unregister,
+    class_glue::{class_device_virtual, class_device_with_parent},
+    class_register, kobject_add_attr, kobject_add_uevent_attr, kobject_add_writable_attr,
+    kobject_emit_uevent, register_char_dev_link, sysfs_root, Kobject,
 };
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::FsError;
@@ -59,9 +61,13 @@ fn cut_name(name: &str) -> &str {
 }
 
 /// Publish `video<number>`, which is node `index` of its camera.
-pub(super) fn publish(number: usize, index: usize, name: &str) {
+pub(super) fn publish(number: usize, index: usize, name: &str, parent: Option<&Arc<Kobject>>) {
     let node = format!("video{number}");
-    let Some(kobj) = class_device_virtual(CLASS, &node) else {
+    let kobj = match parent {
+        Some(parent) => class_device_with_parent(parent, CLASS, &node),
+        None => class_device_virtual(CLASS, &node),
+    };
+    let Some(kobj) = kobj else {
         return;
     };
     let name = String::from(cut_name(name));
@@ -87,14 +93,17 @@ pub(super) fn publish(number: usize, index: usize, name: &str) {
     kobject_emit_uevent(&kobj, UeventAction::Add);
 }
 
-/// The directory that has the devices of the class without a parent.
-fn directory() -> Option<Arc<Kobject>> {
+/// The directory that has the devices of the class with this parent.
+fn directory(parent: Option<&Arc<Kobject>>) -> Option<Arc<Kobject>> {
+    if let Some(parent) = parent {
+        return parent.get_child(CLASS);
+    }
     let devices = sysfs_root().get_child("devices")?;
     devices.get_child("virtual")?.get_child(CLASS)
 }
 
 /// Take `video<number>` away again.
-pub(super) fn withdraw(number: usize) {
+pub(super) fn withdraw(number: usize, parent: Option<&Arc<Kobject>>) {
     let node = format!("video{number}");
     let char_devices = sysfs_root()
         .get_child("dev")
@@ -103,7 +112,7 @@ pub(super) fn withdraw(number: usize) {
         links.remove_symlink(&format!("{VIDEO_MAJOR}:{number}"));
     }
     class_device_unregister(&class_register(CLASS), &node);
-    let Some(directory) = directory() else {
+    let Some(directory) = directory(parent) else {
         return;
     };
     if let Some(kobj) = directory.get_child(&node) {
