@@ -144,7 +144,8 @@ unmap, broadcast invalidation and frame release run in
 lock held and by the matching allocators when the queue backs up or
 their VA/slot space runs out. Until drained, the VA stays mapped and
 unreused and the frames stay out of the buddy, so a stale
-translation never names reused memory; the free paths themselves
+translation never names reused memory. A retired range still ends the
+one below it, so neighbours are freed in any order; the free paths themselves
 never wait for a shootdown acknowledgement under whatever lock the
 caller holds (`GlobalAlloc::dealloc`, RCU reclaim, unload paths).
 `drain()` does nothing in an interrupt or with a spinlock held. A
