@@ -19,11 +19,19 @@
 //! has anonymous memory swapped out. Dirty pages of files are never written by the one
 //! who reclaims: the flusher is woken for them.
 //!
-//! An allocation may be made with locks held that unmapping or a swap device need. So it
-//! takes only what needs neither ([`Reach::Inside`]). Who holds no lock does the rest
-//! before it allocates ([`make_room_first`]): a page fault from user mode, `mlock` and
-//! whatever else brings pages of a program in for it, `MAP_POPULATE`, `execve`, and a
-//! system call that reads or writes a file, as it begins.
+//! An allocation of user memory is made with the locks of an address space held, and one
+//! of the kernel can be inside the driver of a swap device. So the allocation itself swaps
+//! nothing out ([`Reach::Inside`]), and has pages unmapped only where it holds no
+//! spinlock. Before that, where no spinlock is held yet and no device is waited for,
+//! [`make_room_first`] does all of it: for a page fault, also when a system call finds a
+//! page of its buffer missing, for each page of a file that is read in, for `mlock` and
+//! whatever else brings pages of a program in, for `MAP_POPULATE`, `execve`, pipes and
+//! the buffers of devices. Whoever waits there may hold any lock that sleeps, except those
+//! that the device under a swap area needs for a request, for the page it asks for could
+//! have to come back from there as well.
+//!
+//! The kernel heap makes room when it has grown on a node without room, and leaves
+//! swapping to the kswapd of that node ([`make_room_for_heap`]).
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -208,11 +216,14 @@ pub(crate) fn reclaim_alone(node: usize, reclaim: impl FnOnce() -> usize) -> Opt
 /// What the one who reclaims can do itself.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Reach {
-    /// It is in the middle of an allocation, and may hold locks that sleep: take what
-    /// nobody has mapped, and leave the rest to the flusher and to kswapd.
+    /// It is in the middle of an allocation, and can be the driver of any device: swap
+    /// nothing out, and unmap only with stack enough left.
     Inside,
-    /// It holds no lock at all, and may write to a swap device: unmap and swap out.
+    /// It has asked for all it needs, and may write to a swap device: unmap and swap out.
     Outside,
+    /// As that, but others may wait for it, as for a thread of the kernel that a device
+    /// needs (`PF_MEMALLOC_NOIO`): unmap, and swap nothing out.
+    OutsideNoSwap,
 }
 
 /// `node_reclaim`: make room for `pages` pages on `node`, which is below its low mark, if
@@ -245,7 +256,7 @@ fn node_reclaim(node: usize, pages: usize, reach: Reach) -> usize {
     match reach {
         Reach::Inside => run_in_place(InPlaceFor::Pages, &mut pass),
         // The one who called [`make_room_outside`] has seen to all that.
-        Reach::Outside => pass(),
+        Reach::Outside | Reach::OutsideNoSwap => pass(),
     }
     let Some(freed) = freed else {
         return 0;
@@ -280,18 +291,25 @@ fn make_room(node: usize, pages: usize, mode: u32, reach: Reach, limits: Reclaim
     for _ in 0..=NODE_RECLAIM_PRIORITY {
         let before = freed;
         freed += shrink_all_ctx(&pass(freed, cache));
-        if unmap && reach == Reach::Outside && freed < target {
-            freed += unmap_files(&pass(freed, cache));
-            freed += shrink_all_ctx(&pass(freed, cache));
-            // An anonymous page is written when it is swapped out, so without the value
-            // 2 only what programs gave up goes.
-            let swaps = mode & RECLAIM_WRITE != 0 && swappiness() != 0;
-            let anon = if swaps && crate::swap::has_free_slots() {
-                ReclaimFlags::DIRECT
-            } else {
-                cache
+        if unmap && freed < target {
+            let mut more = || {
+                freed += unmap_files(&pass(freed, cache));
+                freed += shrink_all_ctx(&pass(freed, cache));
+                // An anonymous page is written when it is swapped out, so without the
+                // value 2 only what programs gave up goes.
+                let swaps =
+                    reach == Reach::Outside && mode & RECLAIM_WRITE != 0 && swappiness() != 0;
+                let anon = if swaps && crate::swap::has_free_slots() {
+                    ReclaimFlags::DIRECT
+                } else {
+                    cache
+                };
+                freed += reclaim_anon_pages_ctx(&pass(freed, anon));
             };
-            freed += reclaim_anon_pages_ctx(&pass(freed, anon));
+            match reach {
+                Reach::Inside => run_in_place(InPlaceFor::Unmapping, &mut more),
+                Reach::Outside | Reach::OutsideNoSwap => more(),
+            }
         }
         if freed >= pages || freed == before {
             break;
@@ -367,8 +385,10 @@ pub(crate) fn make_room_near(
 pub enum RoomFor {
     /// The page at `va` of address space `space`.
     Page { space: u64, va: u64 },
-    /// Pages that are not mapped, or not yet: the task's own policy decides.
+    /// A page that is not mapped, or not yet: the task's own policy decides.
     Task,
+    /// `1 << order` pages of a file for the cache, by the task's own policy.
+    Cache { order: u8 },
 }
 
 type MakeRoomHook = fn(RoomFor);
@@ -382,9 +402,10 @@ pub fn set_make_room_hook(hook: MakeRoomHook) -> Option<MakeRoomHook> {
     (before != 0).then(|| unsafe { core::mem::transmute::<usize, MakeRoomHook>(before) })
 }
 
-/// Before a task that holds no lock allocates memory of a program or pages of a file:
-/// make room on the nodes that the allocation may use, as far as that itself could not,
-/// since it holds locks. Nothing without the value 4 of `vm.zone_reclaim_mode`.
+/// Before a task allocates memory of a program, pages of a file or a buffer: make room on
+/// the nodes that the allocation may use, as far as that itself could not. Nothing without
+/// the value 4 of `vm.zone_reclaim_mode`, and nothing in a context that may not wait. The
+/// module's documentation says what the caller may hold.
 #[inline]
 pub fn make_room_first(what: RoomFor) {
     if node_reclaim_unmaps() {
@@ -403,23 +424,73 @@ fn have_room_made(what: RoomFor) {
     }
 }
 
-/// [`make_room_first`], now. Call it with no lock held, with interrupts on, with the
-/// rights of the kernel, and with stack enough for a swap device.
+/// [`make_room_first`], now. Call it with interrupts on, with the rights of the kernel, and
+/// with stack enough for a swap device. `may_swap`: no swap device waits for the caller.
 #[cold]
 #[inline(never)]
-pub fn make_room_outside(what: RoomFor) {
+pub fn make_room_outside(what: RoomFor, may_swap: bool) {
     use crate::mempolicy::PolicyOf;
 
-    let of = match what {
-        RoomFor::Page { space, va } => PolicyOf::Mapping { space, va },
+    const OWN_POLICY: PolicyOf = PolicyOf::File {
+        file: None,
+        position: 0,
+    };
+    let (of, pages) = match what {
+        RoomFor::Page { space, va } => (PolicyOf::Mapping { space, va }, 1),
         // `PolicyOf::Task` would take a step of the task's interleaving.
-        RoomFor::Task => PolicyOf::File {
-            file: None,
-            position: 0,
-        },
+        RoomFor::Task => (OWN_POLICY, 1),
+        RoomFor::Cache { order } => (OWN_POLICY, 1usize << order.min(crate::buddy::MAX_ORDER)),
+    };
+    let reach = if may_swap {
+        Reach::Outside
+    } else {
+        Reach::OutsideNoSwap
     };
     let (preferred, nodes) = crate::mempolicy::zonelist_of(of);
-    make_room_near(preferred, nodes, None, 1, Reach::Outside);
+    make_room_near(preferred, nodes, None, pages, reach);
+}
+
+/// The CPUs whose heap grew on a node that was not above its low mark, as the number of
+/// pages wanted there. [`make_room_for_heap`] sees to it.
+static HEAP_WANTS: [AtomicUsize; narf_lib::percpu::MAX_CPUS] =
+    [const { AtomicUsize::new(0) }; narf_lib::percpu::MAX_CPUS];
+
+fn heap_wants() -> &'static AtomicUsize {
+    &HEAP_WANTS[narf_lib::percpu::current_cpu() % narf_lib::percpu::MAX_CPUS]
+}
+
+/// The heap takes `pages` pages of `zone` near `node`. It grows with its own locks held, so
+/// this only notes that `node` has no room for them.
+#[cold]
+#[inline(never)]
+pub(crate) fn heap_grows(node: usize, zone: Zone, pages: usize) {
+    if !is_above_low(node, zone, pages) {
+        heap_wants().fetch_max(pages, Ordering::Relaxed);
+    }
+}
+
+/// After an allocation of the heap, with none of its locks held: make room on the node of
+/// this CPU if the heap grew there without. The caller can be anywhere, also inside the
+/// driver of a swap device: the kswapd of the node swaps out for it, if that is wanted.
+#[cold]
+#[inline(never)]
+pub(crate) fn make_room_for_heap() {
+    if heap_wants().load(Ordering::Relaxed) == 0 || crate::context::in_memalloc_scope() {
+        return;
+    }
+    let pages = heap_wants().swap(0, Ordering::Relaxed);
+    let node = frame::local_node();
+    let zone = frame::strict_zone(node);
+    let mut room = false;
+    run_in_place(InPlaceFor::Heap, &mut || {
+        room = has_room(node, node, zone, pages, Some(Reach::Inside));
+    });
+    if room {
+        return;
+    }
+    if zone_reclaim_mode() & (RECLAIM_WRITE | RECLAIM_UNMAP) == RECLAIM_WRITE | RECLAIM_UNMAP {
+        super::request_reclaim(node, pages.max(BATCH));
+    }
 }
 
 #[cfg(feature = "kernel-test")]
@@ -619,6 +690,29 @@ mod tests {
         if events(VmEvent::ZoneReclaimFailed) + events(VmEvent::ZoneReclaimSuccess) == failed {
             result = Err("reclaim of a node is not counted");
         }
+        // The heap grows with its own locks held, and makes room once it has let go of
+        // them; not in a scope that reclaims already.
+        let own = |scope: bool| {
+            let saved = __test_drive_node_under_low_watermark(node);
+            heap_wants().store(0, Ordering::Relaxed);
+            heap_grows(node, frame::strict_zone(node), 1);
+            let wanted = heap_wants().load(Ordering::Relaxed);
+            let held = scope.then(crate::context::MemallocScope::reclaim);
+            make_room_for_heap();
+            drop(held);
+            let left = heap_wants().swap(0, Ordering::Relaxed);
+            __test_restore_watermark_lows(saved);
+            (wanted, left)
+        };
+        if own(true) != (1, 1) || own(false) != (1, 0) {
+            result = Err("the heap does not make room once it has grown");
+        }
+        heap_grows(node, frame::strict_zone(node), 1);
+        if is_above_low(node, frame::strict_zone(node), 1)
+            && heap_wants().swap(0, Ordering::Relaxed) != 0
+        {
+            result = Err("the heap wants room where there is enough");
+        }
         __unregister_shrinker_for_test(CACHE);
         result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
     }
@@ -639,7 +733,7 @@ mod tests {
         static SPACE: AtomicU64 = AtomicU64::new(0);
         fn note(what: RoomFor) {
             let seen = match what {
-                RoomFor::Task => &TASKS,
+                RoomFor::Task | RoomFor::Cache { .. } => &TASKS,
                 RoomFor::Page { space, va }
                     if space == SPACE.load(Ordering::Relaxed) && va & !PAGE == BASE =>
                 {

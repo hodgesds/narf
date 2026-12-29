@@ -512,6 +512,7 @@ impl CacheFolio {
         } else {
             narf_memory::frame::AllocContext::KernelAboveMin
         };
+        narf_memory::reclaim::make_room_first(narf_memory::reclaim::RoomFor::Cache { order });
         // Page cache is user memory: it is charged to the memory cgroup of the
         // task bringing it in; its final free uncharges that cgroup.
         let frame = narf_memory::alloc_cache_pages(order, ctx)?;

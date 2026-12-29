@@ -499,6 +499,14 @@ impl<B: SwapBackend> SwapBackend for ZswapBackend<B> {
     fn shrink(&self, ctx: &ReclaimCtx, max_pages: usize) -> usize {
         self.writeback_batch_on(ctx, max_pages)
     }
+
+    fn compactable_pages(&self) -> usize {
+        self.inner.lock().pool.pages().compactable() as usize
+    }
+
+    fn compact(&self, max_pages: usize) -> usize {
+        crate::zspages::compact(|f| f(self.inner.lock().pool.pages()), max_pages as u64) as usize
+    }
 }
 
 mod tests {

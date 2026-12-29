@@ -150,6 +150,52 @@ fn smoke_page_cache_reclaim_is_counted() -> TestResult {
 #[cfg(feature = "kernel-test")]
 kernel_test_in!("filesystem/page_cache", smoke_page_cache_reclaim_is_counted);
 
+/// With the value 4 of `vm.zone_reclaim_mode` the task makes room for each page of a file
+/// before it allocates it, and for a block as a whole; without it, for none.
+#[cfg(feature = "kernel-test")]
+fn smoke_page_cache_makes_room_for_each_page() -> TestResult {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use narf_memory::reclaim::{
+        set_make_room_hook, set_zone_reclaim_mode, zone_reclaim_mode, RoomFor,
+    };
+
+    static PAGES: AtomicUsize = AtomicUsize::new(0);
+    fn note(what: RoomFor) {
+        if let RoomFor::Cache { order } = what {
+            PAGES.fetch_add(1 << order, Ordering::Relaxed);
+        }
+    }
+
+    let mode = zone_reclaim_mode();
+    let Some(before) = set_make_room_hook(note) else {
+        return TestResult::Fail("nothing makes room for a task");
+    };
+    let made = |mode| {
+        set_zone_reclaim_mode(mode);
+        PAGES.store(0, Ordering::Relaxed);
+        drop(clean_folio(1));
+        let one = PAGES.load(Ordering::Relaxed);
+        drop(clean_order_folio(2, 1));
+        (one, PAGES.load(Ordering::Relaxed))
+    };
+    let (without, with) = (made(1), made(1 | 4));
+    set_zone_reclaim_mode(mode);
+    set_make_room_hook(before);
+    if without != (0, 0) {
+        return TestResult::Fail("the value 1 has pages unmapped");
+    }
+    // Others read files meanwhile.
+    if with.0 == 0 || with.1 < with.0 + 4 {
+        return TestResult::Fail("no room was made first for a page of a file");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "filesystem/page_cache",
+    smoke_page_cache_makes_room_for_each_page
+);
+
 /// Inserting past the hard ceiling evicts a cold clean page, keeping
 /// the resident set bounded.
 fn smoke_page_cache_hard_cap_evicts_clean() -> TestResult {

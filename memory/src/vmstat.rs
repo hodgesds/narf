@@ -16,6 +16,8 @@ use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use crate::buddy::{Zone, NUM_ZONES};
 use crate::frame::MAX_NUMA_NODES;
+#[cfg(feature = "cgroup")]
+use crate::kmem::KernelItem;
 use crate::reclaim::{ReclaimCtx, ReclaimFlags};
 use crate::PhysAddr;
 
@@ -274,7 +276,37 @@ pub(crate) fn counts_when_mapped(phys: PhysAddr) -> bool {
     word & GRAPHICS == 0 && word >> KIND_SHIFT == PageKind::Shmem as u32
 }
 
-/// Take the word of a frame apart. `None` for a frame of the kernel, whose word is 0.
+/// Where the word of a frame of the kernel has one more than the [`KernelItem`], above the
+/// number of the memory cgroup, if one is charged for it. It has no kind.
+#[cfg(feature = "cgroup")]
+const ITEM_SHIFT: u32 = 16;
+
+/// The word of a frame of the kernel that holds `item` and is charged to `memcg`.
+#[cfg(feature = "cgroup")]
+pub(crate) const fn kernel_word(memcg: u32, item: KernelItem) -> u32 {
+    (memcg & ((1 << ITEM_SHIFT) - 1)) | ((item as u32 + 1) << ITEM_SHIFT)
+}
+
+/// Take a [`kernel_word`] apart.
+#[cfg(feature = "cgroup")]
+pub(crate) const fn split_kernel_word(word: u32) -> Option<(u32, KernelItem)> {
+    // What is above is not for it.
+    let item = match (word >> ITEM_SHIFT) & 0xff {
+        1 => KernelItem::Stack,
+        2 => KernelItem::PageTables,
+        3 => KernelItem::SecPageTables,
+        4 => KernelItem::Percpu,
+        5 => KernelItem::Vmalloc,
+        6 => KernelItem::SlabReclaimable,
+        7 => KernelItem::SlabUnreclaimable,
+        8 => KernelItem::Other,
+        _ => return None,
+    };
+    Some((word & ((1 << ITEM_SHIFT) - 1), item))
+}
+
+/// Take the word of a frame of a program apart. `None` for a frame of the kernel, whose
+/// word is 0, or has the cgroup that is charged for it.
 pub(crate) const fn split_frame_word(word: u32) -> Option<(u32, PageKind)> {
     let kind = match word >> KIND_SHIFT {
         1 => PageKind::Anon,
@@ -663,6 +695,40 @@ impl Drop for ReclaimTally {
 mod tests {
     use super::*;
     use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// The word of a frame of the kernel has the cgroup and what the frame holds, whatever
+    /// marks are added to it, and is not taken for that of a frame of a program.
+    #[cfg(feature = "cgroup")]
+    fn smoke_vmstat_kernel_word() -> TestResult {
+        let items = [
+            KernelItem::Stack,
+            KernelItem::PageTables,
+            KernelItem::SecPageTables,
+            KernelItem::Percpu,
+            KernelItem::Vmalloc,
+            KernelItem::SlabReclaimable,
+            KernelItem::SlabUnreclaimable,
+            KernelItem::Other,
+        ];
+        for item in items {
+            for memcg in [1, 0xffff] {
+                let word = kernel_word(memcg, item);
+                if split_frame_word(word).is_some() {
+                    return TestResult::Fail("a frame of the kernel is taken for a program's");
+                }
+                let marked = [word, word | REFERENCED];
+                if marked.map(split_kernel_word) != [Some((memcg, item)); 2] {
+                    return TestResult::Fail("the word does not tell who is charged for what");
+                }
+            }
+        }
+        if split_kernel_word(0).is_some() {
+            return TestResult::Fail("a frame that nobody is charged for has a cgroup");
+        }
+        TestResult::Pass
+    }
+    #[cfg(feature = "cgroup")]
+    kernel_test_in!("memory/vmstat", smoke_vmstat_kernel_word);
 
     /// Each frame of a program counts by what it holds, on its node, until it is freed.
     fn smoke_node_counters_follow_the_frames() -> TestResult {

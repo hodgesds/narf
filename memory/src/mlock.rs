@@ -16,7 +16,7 @@
 
 use alloc::vec::Vec;
 
-use super::{user_page_writable, AddressSpace, RegionPerms, RegionTable};
+use super::{user_page_writable, AddressSpace, RegionAcct, RegionPerms};
 use crate::{PhysAddr, VirtAddr};
 
 const PAGE: u64 = 4096;
@@ -27,7 +27,7 @@ impl AddressSpace {
     /// The page at `phys` was mapped at `va`, in a region with `perms`.
     #[inline]
     pub(super) fn mark_if_locked(&self, perms: RegionPerms, phys: PhysAddr, va: u64) {
-        if RegionTable::locked_accountable(perms) {
+        if RegionAcct::locked_accountable(perms) {
             crate::rmap::set_locked(phys, self.root, VirtAddr::new(va), true);
         }
     }
@@ -51,7 +51,7 @@ impl AddressSpace {
             let mut left = SCAN;
             'scan: for region in regions.overlapping(at, hi) {
                 let base = region.base.as_u64();
-                let locked = RegionTable::locked_accountable(region.perms);
+                let locked = RegionAcct::locked_accountable(region.perms);
                 let first = (at.saturating_sub(base) / PAGE) as usize;
                 let last = (hi - base).div_ceil(PAGE) as usize;
                 if left == 0 {
@@ -86,7 +86,7 @@ impl AddressSpace {
         }
         for region in regions.overlapping(lo, hi) {
             let perms = region.perms;
-            if RegionTable::locked_accountable(perms)
+            if RegionAcct::locked_accountable(perms)
                 && !perms.contains(RegionPerms::WRITE)
                 && !perms.contains(RegionPerms::SHARED)
             {
@@ -138,7 +138,7 @@ impl AddressSpace {
                 return (from, false);
             }
             left -= 1;
-            if !RegionTable::locked_accountable(perms)
+            if !RegionAcct::locked_accountable(perms)
                 || perms.contains(RegionPerms::LOCK_ONFAULT)
                 || !perms.contains(RegionPerms::WRITE)
                 || perms.contains(RegionPerms::SHARED)

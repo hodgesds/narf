@@ -307,7 +307,7 @@ impl AddressSpace {
         {
             let huge = self.huge_regions.lock();
             let regions = self.regions.lock();
-            if regions.fits(huge.len(), 0, 0, max_map_count()) {
+            if regions.fits(huge.len(), 0, max_map_count()) {
                 return false;
             }
         }

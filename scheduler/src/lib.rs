@@ -9029,6 +9029,21 @@ pub fn spawn_user<F>(id: TaskId, f: F, spec: TaskSpec, addr_space: Arc<AddressSp
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    spawn_user_on(id, f, spec, addr_space, None)
+}
+
+/// [`spawn_user`] on a kernel stack that is there already, as `fork` makes it before
+/// anything else.
+pub fn spawn_user_on<F>(
+    id: TaskId,
+    f: F,
+    spec: TaskSpec,
+    addr_space: Arc<AddressSpace>,
+    stack: Option<stackful::UserStack>,
+) -> TaskId
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let mut spec = spec;
     assert!(
         spec.budget.is_valid(),
@@ -9063,20 +9078,14 @@ where
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let task: BoxedTask = ArenaFuture::new(stackful::StackfulAdapter::with_user_scheduling(
         f,
-        crate::StackfulOptions {
-            no_preempt: true,
-            user_preempt: true,
-            // The task's kernel-side work (syscall traps, ABI ring
-            // dispatch) runs in USERSPACE_K — the same value the
-            // authority is initialized with below, so
-            // `current_domain()` and dispatch agree.
-            domain: DomainId::USERSPACE_K,
-            ..Default::default()
-        },
+        stack,
         user_scheduling.control.clone(),
     ));
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let task: BoxedTask = ArenaFuture::new(f);
+    let task: BoxedTask = {
+        drop(stack);
+        ArenaFuture::new(f)
+    };
     // Registration merges any pending cpuset mask (fork inheritance
     // attaches before publication); the slot carries the effective
     // affinity so its first dispatch is already inside the cpuset.

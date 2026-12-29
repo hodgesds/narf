@@ -2455,21 +2455,31 @@ waits for reclaim outside the lock, and is `ENOMEM` once there is none.
 `fallocate` and hole punching take any range in such steps; a `fallocate` that
 fails or is killed takes back what it added.
 
-What the memory controller charges by itself is user memory only, as in Linux
-without `__GFP_ACCOUNT`: anonymous pages, page-cache folios a task brings in, and
+The memory controller charges user memory by itself: anonymous pages, page-cache
+folios a task brings in, and
 tmpfs/shmem pages, charged to the memory cgroup of the task that allocates
-them. Kernel memory — the heap, page tables, driver and filesystem buffers —
-is charged to no cgroup when it is allocated, so no kernel allocation can be
-refused by a cgroup limit. The owner of an object that a task has the kernel
-make may charge it (`narf_memory::KernelCharge`: perf events, queued AF_UNIX
+them. Kernel memory — the heap, driver and filesystem buffers —
+is charged to no cgroup when it is allocated, as in Linux without
+`__GFP_ACCOUNT`, so no kernel allocation can be
+refused by a cgroup limit. What a task has the kernel make for it is charged by who
+makes it: kernel stacks, page tables and the pages of a pipe in whole pages
+(`narf_memory::kmem`), and other objects by their owner
+(`narf_memory::KernelCharge`: perf events, queued AF_UNIX
 messages, BPF maps and programs, a running netlink dump, the UMEM of an XDP
-socket, sockets, epoll watches, and what the network keeps); that is `kernel` in
-`memory.stat`. Every memory cgroup has a
+socket, sockets, epoll watches, and what the network keeps). All that is `kernel` in
+`memory.stat`, which tells it apart as `kernel_stack`, `pagetables`, `percpu`,
+`vmalloc` and `slab_unreclaimable`; `memory.numa_stat` has all of these but
+`percpu` by node. `sec_pagetables` and `slab_reclaimable` are 0: no guest's page
+tables are charged, and no inode or dentry. A `fork` whose kernel stack or page tables
+find no room below `memory.max` is `ENOMEM`; a page fault that made page tables past it
+waits for room before the program goes on. Every memory cgroup has a
 `MemcgId` (Linux `mem_cgroup_id`, 1..=65535); the allocator records it on each
 charged frame, and the frame's
 final free uncharges that cgroup and its ancestors, never whichever task is
 running at the time. `memory.current` therefore equals the user memory and the
-charged objects that a cgroup's tasks allocated and still hold. A cgroup removed (rmdir, or `memory`
+charged objects that a cgroup's tasks allocated and still hold, and up to 64 pages for
+each CPU that charged kernel stacks, page tables or pipe pages last for it
+(`MEMCG_CHARGE_BATCH`), which it gives back at a limit. A cgroup removed (rmdir, or `memory`
 disabled in its parent's `subtree_control`) while pages are charged to it goes
 offline but keeps its id and counters until `memory.current` and
 `memory.swap.current` reach 0, so
@@ -6141,9 +6151,11 @@ longer needs it. The write policy for disks (`narf.disks=`) does not apply.
 
 LZ4 is the only `comp_algorithm`; any other is `EINVAL`, as for one that a Linux
 kernel was built without. There is no writeback (`CONFIG_ZRAM_WRITEBACK`), no
-recompression (`CONFIG_ZRAM_MULTI_COMP`) and no `block_state`. The pool
-moves nothing between its pages, so `compact` only checks that the device is
-configured.
+recompression (`CONFIG_ZRAM_MULTI_COMP`) and no `block_state`. The pool has the size
+classes of zsmalloc, with zspages of up to eight pages, so an object can go over the
+end of a page. `compact` moves the objects of nearly empty zspages into others and frees
+the pages (`zs_compact`), as reclaim does when memory is short; `mm_stat` has the
+pages that this freed in its seventh field.
 
 `sysfs::kobject_add_read_effect_attr` (crate-private) is for an attribute that
 does something when it is read, like `hot_add`: its callback runs once for a

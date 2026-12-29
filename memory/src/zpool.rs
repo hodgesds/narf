@@ -6,8 +6,8 @@
 //!
 //! Stores compressed copies of 4 KiB pages indexed by an opaque
 //! `ZpoolHandle`. The copies are in pages of their own
-//! ([`crate::zspages`]), as many of about the same length in one as
-//! fit, and a page goes back to the allocator with the last of them.
+//! ([`crate::zspages`]), one beside the other, and a page goes back to
+//! the allocator with the last of them, or once the others were moved.
 //! A page that does not compress is kept as it is.
 //!
 //! Eviction policy: none. The pool grows unbounded; bounded RAM
@@ -20,7 +20,7 @@ use core::mem::size_of;
 use narf_lib::tcb_arena::TcbVec;
 
 use crate::compress::{self, CompressError};
-use crate::zspages::{Place, ZsPages};
+use crate::zspages::{Place, Spare, ZsPages};
 
 /// 4 KiB — the only page size the pool understands.
 pub const ZPAGE_SIZE: usize = 4096;
@@ -172,18 +172,21 @@ impl Zpool {
             .try_reserve_exact(ZPAGE_COMPRESSED_MAX)
             .map_err(|_| ZpoolError::OutOfMemory)?;
         scratch.resize(ZPAGE_COMPRESSED_MAX, 0);
-        self.store_with_scratch(raw, &mut scratch)
+        let mut spare = Spare::new(1).ok_or(ZpoolError::OutOfMemory)?;
+        self.store_with_scratch(raw, &mut scratch, &mut spare)
     }
 
     /// Compress and store one page using caller-owned reusable scratch.
     ///
     /// The zram batch path keeps this scratch beside its locked pool. This
     /// avoids allocating and returning an order-1 buddy block for every page
-    /// merely to hold the encoder's 4,128-byte worst-case output.
+    /// merely to hold the encoder's 4,128-byte worst-case output. `spare` has
+    /// what one page needs in the pool beside its bytes.
     pub(crate) fn store_with_scratch(
         &mut self,
         raw: &[u8; ZPAGE_SIZE],
         scratch: &mut [u8],
+        spare: &mut Spare,
     ) -> Result<ZpoolHandle, ZpoolError> {
         if scratch.len() < ZPAGE_COMPRESSED_MAX {
             return Err(ZpoolError::OutOfMemory);
@@ -202,15 +205,13 @@ impl Zpool {
             &raw[..]
         };
         let len = copy.len();
-        let place = match self.pages.take(len) {
-            Some(place) => place,
-            None => {
-                let frame = crate::alloc_frame().map_err(|_| ZpoolError::OutOfMemory)?;
-                self.pages.take_in(frame, len)
-            }
-        };
+        let (place, pinned) = self
+            .pages
+            .place_for(len, spare)
+            .ok_or(ZpoolError::OutOfMemory)?;
         // SAFETY: the place was just taken for as many bytes.
-        unsafe { place.fill(copy) };
+        unsafe { pinned.fill(copy) };
+        drop(pinned);
         let slot = ZpoolSlot::Live {
             place,
             len: len as u16,
@@ -234,7 +235,7 @@ impl Zpool {
             match self.push_slot(slot) {
                 Ok(index) => index,
                 Err(error) => {
-                    self.pages.give(place, len);
+                    drop(self.pages.give(place));
                     return Err(error);
                 }
             }
@@ -252,13 +253,15 @@ impl Zpool {
         let ZpoolSlot::Live { place, len } = slot else {
             return Err(ZpoolError::InvalidHandle);
         };
+        let pinned = self.pages.pin(*place);
         // SAFETY: `store_with_scratch` wrote it, and `free` needs the pool for itself.
-        let data = unsafe { place.bytes(usize::from(*len)) };
-        if data.len() == ZPAGE_SIZE {
-            out.copy_from_slice(data);
+        let [head, tail] = unsafe { pinned.bytes(usize::from(*len)) };
+        if head.len() == ZPAGE_SIZE {
+            out.copy_from_slice(head);
             return Ok(());
         }
-        let n = compress::lz4_decode(data, out).map_err(|_| ZpoolError::DecompressFailed)?;
+        let n = compress::lz4_decode_split(head, tail, out)
+            .map_err(|_| ZpoolError::DecompressFailed)?;
         if n != ZPAGE_SIZE {
             return Err(ZpoolError::DecompressFailed);
         }
@@ -268,7 +271,7 @@ impl Zpool {
     /// Where the compressed bytes of `h` are, to know the node they lie on.
     pub(crate) fn block(&self, h: ZpoolHandle) -> Option<*const u8> {
         match self.slot(h.0 as usize)? {
-            ZpoolSlot::Live { place, len } => Some(place.start(usize::from(*len)).cast_const()),
+            ZpoolSlot::Live { place, .. } => Some(self.pages.pin(*place).start()),
             ZpoolSlot::Free(_) => None,
         }
     }
@@ -288,11 +291,16 @@ impl Zpool {
         };
         *slot = ZpoolSlot::Free(next_free);
         self.free_head = Some(h.0);
-        self.pages.give(place, len);
+        drop(self.pages.give(place));
         self.stats.compressed_bytes -= len as u64;
         self.stats.raw_bytes -= ZPAGE_SIZE as u64;
         self.stats.stored_pages -= 1;
         self.stats.eviction_count += 1;
+    }
+
+    /// The pages that the copies are in, for [`crate::zspages::compact`].
+    pub(crate) fn pages(&mut self) -> &mut ZsPages {
+        &mut self.pages
     }
 
     /// Snapshot of pool counters.
