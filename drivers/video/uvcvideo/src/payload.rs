@@ -226,10 +226,10 @@ pub const FRAMING_FID: u8 = 0x01;
 /// failing the stream.
 pub const FRAMING_EOF: u8 = 0x02;
 
-/// The most a reassembler gathers for one frame, whatever the camera
-/// negotiated: enough for an uncompressed 8K picture (7680 x 4320 pixels of 16
-/// bits).
-pub const MAX_FRAME_BYTES: u32 = 64 << 20;
+/// The most bytes that a frame can have, whatever a camera says: 2 GiB. While
+/// it streams, the buffers that the application asked for are the limit
+/// ([`crate::decode::DecoderConfig::within`]).
+pub const MAX_FRAME_BYTES: u32 = i32::MAX as u32;
 
 /// How a reassembler completes frames and bounds its buffer.
 ///
@@ -244,8 +244,7 @@ pub const MAX_FRAME_BYTES: u32 = 64 << 20;
 pub struct ReassemblyConfig {
     /// Negotiated `dwMaxVideoFrameSize` in bytes: the maximum frame
     /// (frame-based) or codec-specific segment (stream-based) size.
-    /// The camera chooses it, so it counts up to [`MAX_FRAME_BYTES`], and
-    /// 0 stands for that.
+    /// It counts up to [`MAX_FRAME_BYTES`], and 0 stands for that.
     pub max_frame_size: u32,
     /// True for `VS_FORMAT_STREAM_BASED` streams.
     pub stream_based: bool,

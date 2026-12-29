@@ -4,8 +4,8 @@
 
 //! Preserve crash identity even when a large dump cannot be completed.
 use super::*;
-use alloc::sync::Arc;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_filesystem::{FsFuture, Mode, Stat};
 use narf_kernel_test::{kernel_test_in, TestResult};

@@ -889,6 +889,32 @@ impl Readiness {
         g.mask & interest
     }
 
+    /// Another cell takes the place of this one: take the persistent registrations
+    /// off, and give each to `to` with its id, interest, waker and whether it is
+    /// exclusive. `to` runs with this cell unlocked.
+    pub fn move_persistent(&self, mut to: impl FnMut(u64, u32, &Waker, bool)) {
+        let mut moved = alloc::vec::Vec::new();
+        {
+            let mut g = self.inner.lock();
+            let ids: alloc::vec::Vec<u64> = g
+                .waiters
+                .iter()
+                .filter(|(_, waiter)| waiter.persistent)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in ids {
+                g.remove_exclusive_id(id);
+                if let Some(waiter) = g.waiters.remove(&id) {
+                    self.waiters_present.fetch_sub(1, Ordering::Relaxed);
+                    moved.push((id, waiter));
+                }
+            }
+        }
+        for (id, waiter) in &moved {
+            to(*id, waiter.interest, &waiter.waker, waiter.exclusive);
+        }
+    }
+
     /// Signal an EVENT on `bits` — a Linux wait-queue wakeup. Bumps `seq` and
     /// wakes every ordinary waiter and the oldest one exclusive waiter whose
     /// interest intersects `bits`, UNCONDITIONALLY:

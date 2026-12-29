@@ -1016,6 +1016,7 @@ fn send_to_endpoint(dev: &TcbArc<WgDevice>, ep: &Endpoint, msg: &[u8]) -> Result
                     route_src,
                     mark,
                     device_hop_limit: true,
+                    auto_label: crate::ipv6::flowlabel::Auto::Never,
                     ..Default::default()
                 },
             )

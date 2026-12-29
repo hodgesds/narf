@@ -9,8 +9,8 @@
 //! the test says so.
 
 use super::*;
-use alloc::sync::Arc;
 use crate::amdgpu_gart::tests as gart;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32};
 use narf_kernel_test::{kernel_test_in, TestResult};

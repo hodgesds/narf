@@ -265,6 +265,7 @@ fn smoke_aqc_w3_txmap_skb_tx_hash_uses_rx_queue() -> TestResult {
         priority: 5,
         rx_queue: Some(6),
         edt_ns: 0,
+        ..Default::default()
     };
     kt_assert_eq!(ndev.tx_select_queue_skb(&frame, info), 6);
     TestResult::Pass

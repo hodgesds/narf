@@ -23,6 +23,7 @@ use super::{
     SAMPLE_CPU_SLOTS,
 };
 use alloc::string::String;
+#[cfg(feature = "container")]
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};

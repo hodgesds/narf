@@ -47,10 +47,34 @@ pub struct PortUser {
     pub time_wait: bool,
 }
 
+impl PortUser {
+    pub(super) fn of(t: &Tcb) -> Self {
+        Self {
+            addr: if t.is_ipv6 {
+                LocalAddr::V6(t.local_addr6)
+            } else {
+                LocalAddr::V4(t.local_addr)
+            },
+            v6only: t.v6only,
+            oif: t.oif,
+            sharing: t.port_sharing,
+            time_wait: t.state == TcpState::TimeWait,
+        }
+    }
+}
+
 type SharedTcb = TcbArc<IrqSafeSpinLock<Tcb>>;
 
+/// Who has the port.
+#[derive(Clone)]
+enum Holder {
+    Connection(SharedTcb),
+    /// What is left of one ([`super::tw`]), which does not change any more.
+    Waiting(PortUser),
+}
+
 struct User {
-    tcb: SharedTcb,
+    holder: Holder,
     /// The port came from a bind() and not from the choice of connect().
     bound: bool,
     reuseaddr: bool,
@@ -59,8 +83,8 @@ struct User {
 /// The connections that have one port of a namespace.
 #[derive(Default)]
 struct Bucket {
-    /// By the number of the connection.
-    users: BTreeMap<u32, User>,
+    /// By the number of the connection. What is left of one has another.
+    users: BTreeMap<u64, User>,
     /// How many have a port that a bind() took: `tb->fastreuse >= 0` if any.
     bound: usize,
     /// How many do not set SO_REUSEADDR: `tb->fastreuse > 0` if none.
@@ -82,20 +106,33 @@ fn shard(port: u16) -> &'static IrqSafeSpinLock<Buckets> {
 /// Give connection `id` its local port: from now on it is among those that
 /// [`any`] looks at.
 pub(super) fn insert(net_ns_id: u64, port: u16, id: u32, bound: bool, tcb: &SharedTcb) {
-    let (tcb, reuseaddr) = (tcb.clone(), tcb.lock().port_sharing.reuseaddr);
+    let user = User {
+        holder: Holder::Connection(tcb.clone()),
+        bound,
+        reuseaddr: tcb.lock().port_sharing.reuseaddr,
+    };
+    add(net_ns_id, port, u64::from(id), user);
+}
+
+/// The same for what is left of a connection, with a `number` past every connection's.
+pub(super) fn insert_waiting(net_ns_id: u64, port: u16, number: u64, bound: bool, user: PortUser) {
+    let user = User {
+        holder: Holder::Waiting(user),
+        bound,
+        reuseaddr: user.sharing.reuseaddr,
+    };
+    add(net_ns_id, port, number, user);
+}
+
+fn add(net_ns_id: u64, port: u16, id: u64, user: User) {
     let mut buckets = shard(port).lock();
     let bucket = buckets.entry((net_ns_id, port)).or_default();
-    bucket.bound += usize::from(bound);
-    bucket.strict += usize::from(!reuseaddr);
-    let user = User {
-        tcb,
-        bound,
-        reuseaddr,
-    };
+    bucket.bound += usize::from(user.bound);
+    bucket.strict += usize::from(!user.reuseaddr);
     bucket.users.insert(id, user);
 }
 
-pub(super) fn remove(net_ns_id: u64, port: u16, id: u32) {
+pub(super) fn remove(net_ns_id: u64, port: u16, id: u64) {
     let mut buckets = shard(port).lock();
     let Some(bucket) = buckets.get_mut(&(net_ns_id, port)) else {
         return;
@@ -120,7 +157,7 @@ pub(super) fn set_reuseaddr(net_ns_id: u64, port: u16, id: u32, reuseaddr: bool)
     let Some(bucket) = buckets.get_mut(&(net_ns_id, port)) else {
         return;
     };
-    if let Some(user) = bucket.users.get_mut(&id) {
+    if let Some(user) = bucket.users.get_mut(&u64::from(id)) {
         bucket.strict -= usize::from(!user.reuseaddr);
         bucket.strict += usize::from(!reuseaddr);
         user.reuseaddr = reuseaddr;
@@ -158,30 +195,18 @@ pub fn any(net_ns_id: u64, port: u16, mut test: impl FnMut(PortUser) -> bool) ->
     const BATCH: usize = 64;
     let mut from = 0;
     loop {
-        let batch: Vec<(u32, SharedTcb)> = shard(port)
+        let batch: Vec<(u64, Holder)> = shard(port)
             .lock()
             .get(&(net_ns_id, port))
             .into_iter()
             .flat_map(|bucket| bucket.users.range(from..))
             .take(BATCH)
-            .map(|(id, user)| (*id, user.tcb.clone()))
+            .map(|(id, user)| (*id, user.holder.clone()))
             .collect();
-        for (_, tcb) in &batch {
-            let user = {
-                let t = tcb.lock();
-                PortUser {
-                    addr: if t.is_ipv6 {
-                        LocalAddr::V6(t.local_addr6)
-                    } else {
-                        LocalAddr::V4(t.local_addr)
-                    },
-                    v6only: t.v6only,
-                    oif: t.oif,
-                    sharing: t.port_sharing,
-                    // Linux moves an orphan in FIN-WAIT-2 to a timewait sock.
-                    time_wait: t.state == TcpState::TimeWait
-                        || (t.state == TcpState::FinWait2 && t.orphan),
-                }
+        for (_, holder) in &batch {
+            let user = match holder {
+                Holder::Connection(tcb) => PortUser::of(&tcb.lock()),
+                Holder::Waiting(user) => *user,
             };
             if test(user) {
                 return true;

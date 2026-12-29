@@ -97,14 +97,21 @@ impl Binding {
         }
     }
 
-    /// Whether `other` keeps this socket off its port (`udp_lib_lport_inuse`):
-    /// their addresses overlap, and they are not bound to different devices,
-    /// unless both set SO_REUSEADDR, or both SO_REUSEPORT and have one uid.
-    fn conflicts(&self, other: &Self) -> bool {
+    /// Whether a packet can come to this socket and to `other`, if they have one
+    /// port: their addresses overlap, and they are not bound to different
+    /// devices.
+    fn meets(&self, other: &Self) -> bool {
         other.net_ns_id == self.net_ns_id
-            && !(other.reuseaddr && self.reuseaddr)
             && (other.dev == 0 || self.dev == 0 || other.dev == self.dev)
             && self.addr.overlaps(other.addr)
+    }
+
+    /// Whether `other` keeps this socket off the port that it asks for
+    /// (`udp_lib_lport_inuse` without a bitmap): they meet, unless both set
+    /// SO_REUSEADDR, or both SO_REUSEPORT and have one uid.
+    fn conflicts(&self, other: &Self) -> bool {
+        self.meets(other)
+            && !(other.reuseaddr && self.reuseaddr)
             && !(other.reuseport && self.reuseport && other.uid == self.uid)
     }
 }
@@ -144,7 +151,8 @@ pub(super) fn reserve(
 }
 
 /// The port of an unbound UDP socket (`udp_lib_get_port` with port 0): one of
-/// the namespace's `ip_local_port_range` that no other socket keeps it off,
+/// the namespace's `ip_local_port_range` that no socket it meets has, whatever
+/// options allow them to share one (`udp_lib_lport_inuse` with a bitmap),
 /// reserved at once. `None` when there is none left, which bind() reports as
 /// EADDRINUSE and an autobind as EAGAIN (`inet_autobind`).
 pub(super) fn pick_and_reserve(sock: &TcbArc<SocketFile>, addr: BindAddr) -> Option<u16> {
@@ -156,7 +164,7 @@ pub(super) fn pick_and_reserve(sock: &TcbArc<SocketFile>, addr: BindAddr) -> Opt
     // One pass over the reservations for the whole walk.
     let mut taken = PortSet::default();
     for entry in reservations.iter() {
-        if binding.conflicts(&entry.binding) {
+        if binding.meets(&entry.binding) {
             taken.insert(entry.port);
         }
     }
@@ -184,6 +192,7 @@ pub(super) fn set_address(sock: &SocketFile, addr: BindAddr) {
             entry.binding.addr = addr;
         }
     }
+    sock.rehashed();
 }
 
 /// The options of `sock` that binds are compared by have changed.
@@ -201,7 +210,9 @@ impl SocketFile {
     pub(super) fn update_bind(&self) {
         match self.kind {
             SOCK_STREAM => self.tcp_update_bind(),
+            SOCK_DGRAM if self.is_ping() => self.ping_changed(),
             SOCK_DGRAM => update(self),
+            SOCK_RAW => self.raw6_moved(),
             _ => {}
         }
     }

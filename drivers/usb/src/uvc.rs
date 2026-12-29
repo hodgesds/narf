@@ -122,6 +122,8 @@ pub enum UvcError {
     /// No isochronous IN alternate setting can carry the negotiated
     /// UVC `dwMaxPayloadTransferSize`.
     NoStreamingEndpoint,
+    /// The camera describes no format that V4L2 has a name for.
+    NoFormat,
     /// xHCI rejected the selected VideoStreaming endpoint context.
     ConfigureEndpointFailed,
     /// SET_INTERFACE failed while switching from the zero-bandwidth
@@ -136,6 +138,8 @@ pub enum UvcError {
     CommitFailed,
     /// The xHCI data path failed while capturing an isochronous packet.
     CaptureFailed,
+    /// There is no memory for what a service interval of the stream carries.
+    NoMemory,
 }
 
 fn check_cs(buf: &[u8], expect: u8) -> Result<(), UvcError> {
@@ -653,8 +657,12 @@ use alloc::boxed::Box;
 
 use core::future::Future;
 
+use narf_drivers_video::uvc::decode::{Decoder, DecoderConfig, Frame};
+use narf_drivers_video::uvc::negotiate::{tell_choice, Bandwidth, Link, StreamingAlt};
+use narf_drivers_video::v4l2_ioctl::{ControlState, ExtensionUnit, ExtensionUnits, UnitHookFuture};
 use narf_lib::sync::SharedRegistryLock;
 
+use crate::uvc_ctrl::ControlUnit;
 use crate::uvc_probe::StreamingInterface;
 
 /// Transport exposed by a VideoStreaming alternate setting.
@@ -684,22 +692,12 @@ pub struct UvcStreamingEndpoint {
     pub max_payload_size: u32,
     /// Raw USB Endpoint Descriptor `bInterval`.
     pub interval: u8,
+    /// Its companion descriptor at SuperSpeed.
+    pub companion: Option<crate::xhci::SsCompanion>,
 }
 
-/// One bound UVC control: the V4L2-facing id plus the wire length
-/// the device reported for it via GET_LEN. The (unit, selector)
-/// pair is not stored here — it is derived on every access through
-/// [`narf_drivers_video::uvc::route_control`] from the device's
-/// retained PU/CT unit ids, so there is exactly one routing
-/// authority.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct UvcControl {
-    pub id: narf_drivers_video::uvc::ControlId,
-    /// Payload length in bytes (1, 2, or 4) from GET_LEN.
-    pub len: u8,
-}
-
-/// One bound UVC device — control interface plus its streaming alternates.
+/// One node of a bound UVC device: a streaming interface with its alternates, and
+/// the control interface that it belongs to. A device has as many as it has streams.
 #[derive(Clone, Debug)]
 pub struct UvcDevice {
     /// Retired entries keep their index so other cameras' in-flight work stays
@@ -708,10 +706,10 @@ pub struct UvcDevice {
     pub slot_id: u8,
     /// `bInterfaceNumber` of the VideoControl interface.
     pub vc_iface: u8,
-    /// Primary `bInterfaceNumber` of the VideoStreaming interface.
+    /// `bInterfaceNumber` of the VideoStreaming interface.
     pub vs_iface: u8,
     /// Every bulk/isochronous IN endpoint found on a VideoStreaming
-    /// alternate setting. Bind retains these until PROBE/COMMIT tells
+    /// alternate setting of the device. Bind retains these until PROBE/COMMIT tells
     /// the driver how much payload bandwidth to request.
     pub streaming_endpoints: Vec<UvcStreamingEndpoint>,
     /// Parsed VideoStreaming format table retained from bind, by which the
@@ -755,22 +753,13 @@ pub struct UvcDevice {
     /// Device clock frequency in Hz from the VC HEADER descriptor
     /// (0 when unknown).
     pub clock_frequency: u32,
+    /// What is known of this camera (`narf_drivers_video::uvc::quirks`).
+    pub quirks: u32,
+    /// It is on a bus of 480 Mbit/s or more.
+    pub high_speed: bool,
     /// Index of the xHCI controller the camera is on
     /// ([`UvcTransport::controller_id`]); `slot_id` is only unique within it.
     pub controller: u8,
-    /// Unit id of the first Processing Unit found in the VC
-    /// descriptors (0 when the device has none). PU controls route
-    /// here via `route_control`.
-    pub pu_unit_id: u8,
-    /// Unit id of the first Camera Terminal found in the VC
-    /// descriptors (0 when the device has none). CT controls route
-    /// here via `route_control`.
-    pub ct_unit_id: u8,
-    /// Controls the device's PU/CT descriptors advertise, with the
-    /// wire length each reported via GET_LEN. The V4L2 control list
-    /// installed on the `/dev/video<N>` node mirrors this table;
-    /// controls absent from it are never advertised.
-    pub controls: Vec<UvcControl>,
     /// Hub context for hub idle-suspend accounting: `Some((parent hub
     /// slot id, downstream port))` when the camera sits behind a hub,
     /// `None` on a root port. Recorded at bind (MSC/NCM/CDC-ACM
@@ -796,7 +785,8 @@ pub struct UvcDevice {
 pub static UVC_DEVICES: SharedRegistryLock<Vec<UvcDevice>> = SharedRegistryLock::new(Vec::new());
 
 impl UvcDevice {
-    /// Reassembler configuration for the currently negotiated stream
+    /// What the frames of the currently negotiated stream look like, and the
+    /// bounds that the reassembler holds them to
     /// (#1334): the negotiated `dwMaxVideoFrameSize`, held to what a
     /// frame can have ([`negotiated_frame_limit`]), bounds
     /// accumulation and completes stream-based segments on buffer
@@ -807,19 +797,11 @@ impl UvcDevice {
     /// `bmFramingInfo`. With no negotiation on record the legacy
     /// config is returned (FID/EOF machine, no picture size) — the pump
     /// then behaves exactly as before this lane.
-    pub(crate) fn reassembly_config(&self) -> ReassemblyConfig {
-        let Some(negotiated) = self.negotiated else {
-            return ReassemblyConfig::default();
-        };
-        let stream_based = self.formats.iter().any(|f| {
-            f.format_index == negotiated.format_index
-                && f.pixel_fmt == narf_drivers_video::uvc::PixelFmt::StreamBased
-        });
-        ReassemblyConfig {
-            max_frame_size: negotiated_frame_limit(&self.formats, &negotiated),
-            stream_based,
-            framing_info: negotiated.framing_info,
-        }
+    pub(crate) fn decoder_config(&self) -> DecoderConfig {
+        self.negotiated
+            .map_or_else(DecoderConfig::default, |negotiated| {
+                DecoderConfig::for_stream(&self.formats, &negotiated, self.quirks)
+            })
     }
 }
 
@@ -830,7 +812,7 @@ impl UvcDevice {
 /// `crate::tests`) runs the *same* bind / negotiate / activate /
 /// deactivate / pump code against a modelled device implementing this
 /// trait, so the composition is validated without silicon. The seam is
-/// deliberately narrow — six operations, no controller state — so a
+/// deliberately narrow — a few operations, no controller state — so a
 /// modelled transport stays a faithful device conversation (control
 /// transfers, endpoint configuration, isochronous packets, bulk
 /// transfers), not a
@@ -841,11 +823,27 @@ impl UvcDevice {
 /// fixture), so the trait requires `Sync`: the pipelined receive
 /// keeps several transfers in flight at once, each borrowing the
 /// transport, and the owned-buffer adapter below must be `Send`.
+///
+/// A request that has a limit of its own ([`UvcTransport::control_in_within`]) is a
+/// [`ControlRequest`].
 pub trait UvcTransport: Sync {
     /// Index of the controller this transport drives
     /// ([`crate::xhci::Xhci::id`]); fixtures are controller 0.
     fn controller_id(&self) -> u8 {
         0
+    }
+    /// The number of the current USB frame, if the controller tells it.
+    fn frame_number(&self) -> Option<u16> {
+        None
+    }
+    /// Whether the device is on a bus of 480 Mbit/s or more.
+    fn high_speed(&self, _slot_id: u8) -> bool {
+        true
+    }
+    /// What the settings of the device in slot `slot_id` carry beside what its
+    /// descriptors say. `bcd_usb` is of its device descriptor.
+    fn link(&self, _slot_id: u8, _bcd_usb: u16) -> Link {
+        Link::default()
     }
     /// Host-to-device control transfer with an OUT data stage.
     fn control_out<'a>(
@@ -867,11 +865,56 @@ pub trait UvcTransport: Sync {
         w_index: u16,
         out: &'a mut [u8],
     ) -> impl Future<Output = Result<usize, crate::xhci::XhciError>> + Send + 'a;
+    /// `usb_control_msg` to the device: `request` with the data stage `data`, which takes
+    /// no longer than `timeout_ms`, 0 without a limit. A transport that knows none sends it
+    /// as [`UvcTransport::control_out`].
+    fn control_out_within<'a>(
+        &'a self,
+        slot_id: u8,
+        request: ControlRequest,
+        data: &'a [u8],
+        _timeout_ms: u32,
+    ) -> impl Future<Output = Result<usize, crate::xhci::XhciError>> + Send + 'a {
+        let r = request;
+        self.control_out(
+            slot_id,
+            r.bm_request_type,
+            r.b_request,
+            r.w_value,
+            r.w_index,
+            data,
+        )
+    }
+    /// `usb_control_msg` from the device, as [`UvcTransport::control_out_within`].
+    fn control_in_within<'a>(
+        &'a self,
+        slot_id: u8,
+        request: ControlRequest,
+        out: &'a mut [u8],
+        _timeout_ms: u32,
+    ) -> impl Future<Output = Result<usize, crate::xhci::XhciError>> + Send + 'a {
+        let r = request;
+        self.control_in(
+            slot_id,
+            r.bm_request_type,
+            r.b_request,
+            r.w_value,
+            r.w_index,
+            out,
+        )
+    }
     /// Configure the given endpoints on the slot.
     fn configure_endpoints<'a>(
         &'a self,
         slot_id: u8,
         endpoints: &'a [crate::xhci::EndpointConfig],
+    ) -> impl Future<Output = Result<(), crate::xhci::XhciError>> + Send + 'a;
+    /// End what is in flight on endpoint `dci` and give the endpoint back, so
+    /// that it can be configured again. One that is not configured is gone.
+    fn release_endpoint<'a>(
+        &'a self,
+        slot_id: u8,
+        dci: u8,
     ) -> impl Future<Output = Result<(), crate::xhci::XhciError>> + Send + 'a;
     /// Receive one isochronous IN packet into `out`; returns the byte
     /// count (0 = no packet this service interval).
@@ -931,7 +974,7 @@ pub trait UvcTransport: Sync {
     /// device's packet boundary). Bulk transfers carry the same UVC
     /// payload header framing as isochronous packets (UVC §2.4.3.3),
     /// so the capture pump feeds them into the same
-    /// [`UvcFrameReassembler`] path.
+    /// [`Decoder`].
     fn bulk_in<'a>(
         &'a self,
         slot_id: u8,
@@ -940,68 +983,203 @@ pub trait UvcTransport: Sync {
     ) -> impl Future<Output = Result<usize, crate::xhci::XhciError>> + Send + 'a;
 }
 
+/// [`Link`] of a device at `speed` with `bcd_usb` in its device descriptor.
+pub(crate) fn link_of(speed: crate::xhci::PortSpeed, bcd_usb: u16) -> Link {
+    use crate::xhci::PortSpeed;
+    Link {
+        plus: speed == PortSpeed::SuperPlus,
+        double: speed == PortSpeed::High && bcd_usb == 0x0220,
+    }
+}
+
+/// What a control request says of itself, but for the length of its data stage.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ControlRequest {
+    pub bm_request_type: u8,
+    pub b_request: u8,
+    pub w_value: u16,
+    pub w_index: u16,
+}
+
+/// What becomes of a request for which the default pipe had no turn, `NotReady`, as long as
+/// `limit` lets it wait. `None` says to ask again.
+async fn next_turn(
+    result: Result<usize, crate::xhci::XhciError>,
+    limit: crate::xhci::ControlLimit,
+    patience: &narf_time::Deadline,
+) -> Option<Result<usize, crate::xhci::XhciError>> {
+    if !matches!(result, Err(crate::xhci::XhciError::NotReady)) {
+        return Some(result);
+    }
+    if limit.is_over() {
+        return Some(Err(crate::xhci::XhciError::CmdTimeout));
+    }
+    if patience.expired() {
+        return Some(result);
+    }
+    narf_time::sleep_ms(1).await;
+    None
+}
+
 impl UvcTransport for crate::xhci::Xhci {
     fn controller_id(&self) -> u8 {
         self.id()
     }
 
-    fn control_out<'a>(
-        &'a self,
+    fn frame_number(&self) -> Option<u16> {
+        Some(crate::xhci::Xhci::frame_number(self))
+    }
+
+    fn high_speed(&self, slot_id: u8) -> bool {
+        use crate::xhci::PortSpeed;
+        let device = self.device_info(slot_id);
+        !device.is_some_and(|(_, speed, _)| matches!(speed, PortSpeed::Low | PortSpeed::Full))
+    }
+
+    fn link(&self, slot_id: u8, bcd_usb: u16) -> Link {
+        let device = self.device_info(slot_id);
+        device.map_or_else(Link::default, |(_, speed, _)| link_of(speed, bcd_usb))
+    }
+
+    async fn control_out(
+        &self,
         slot_id: u8,
         bm_request_type: u8,
         b_request: u8,
         w_value: u16,
         w_index: u16,
-        data: &'a [u8],
-    ) -> impl Future<Output = Result<usize, crate::xhci::XhciError>> + Send + 'a {
-        // Fully-qualified inherent method (same name) — not this
-        // trait method.
-        crate::xhci::Xhci::control_out(
-            self,
-            slot_id,
-            bm_request_type,
-            b_request,
-            w_value,
-            w_index,
-            data,
-        )
+        data: &[u8],
+    ) -> Result<usize, crate::xhci::XhciError> {
+        let patience = narf_time::Deadline::after_ms(PIPE_PATIENCE_MS);
+        loop {
+            // Fully-qualified inherent method (same name) — not this
+            // trait method.
+            let result = crate::xhci::Xhci::control_out(
+                self,
+                slot_id,
+                bm_request_type,
+                b_request,
+                w_value,
+                w_index,
+                data,
+            )
+            .await;
+            if !matches!(result, Err(crate::xhci::XhciError::NotReady)) || patience.expired() {
+                return result;
+            }
+            narf_scheduler::yield_now().await;
+        }
     }
 
-    fn control_in<'a>(
-        &'a self,
+    async fn control_in(
+        &self,
         slot_id: u8,
         bm_request_type: u8,
         b_request: u8,
         w_value: u16,
         w_index: u16,
-        out: &'a mut [u8],
-    ) -> impl Future<Output = Result<usize, crate::xhci::XhciError>> + Send + 'a {
-        crate::xhci::Xhci::control_in(
-            self,
-            slot_id,
-            bm_request_type,
-            b_request,
-            w_value,
-            w_index,
-            out,
-        )
+        out: &mut [u8],
+    ) -> Result<usize, crate::xhci::XhciError> {
+        let patience = narf_time::Deadline::after_ms(PIPE_PATIENCE_MS);
+        loop {
+            let result = crate::xhci::Xhci::control_in(
+                self,
+                slot_id,
+                bm_request_type,
+                b_request,
+                w_value,
+                w_index,
+                out,
+            )
+            .await;
+            if !matches!(result, Err(crate::xhci::XhciError::NotReady)) || patience.expired() {
+                return result;
+            }
+            narf_scheduler::yield_now().await;
+        }
     }
 
-    fn configure_endpoints<'a>(
-        &'a self,
+    async fn control_out_within(
+        &self,
         slot_id: u8,
-        endpoints: &'a [crate::xhci::EndpointConfig],
-    ) -> impl Future<Output = Result<(), crate::xhci::XhciError>> + Send + 'a {
-        crate::xhci::Xhci::configure_endpoints(self, slot_id, endpoints)
+        request: ControlRequest,
+        data: &[u8],
+        timeout_ms: u32,
+    ) -> Result<usize, crate::xhci::XhciError> {
+        let limit = crate::xhci::ControlLimit::after_ms(timeout_ms);
+        let patience = pipe_patience(limit);
+        loop {
+            // The controller's own method of this name.
+            let sent = crate::xhci::Xhci::control_out_within(
+                self,
+                slot_id,
+                request.bm_request_type,
+                request.b_request,
+                request.w_value,
+                request.w_index,
+                data,
+                limit,
+            );
+            if let Some(result) = next_turn(sent.await, limit, &patience).await {
+                return result;
+            }
+        }
     }
 
-    fn isoch_in<'a>(
-        &'a self,
+    async fn control_in_within(
+        &self,
+        slot_id: u8,
+        request: ControlRequest,
+        out: &mut [u8],
+        timeout_ms: u32,
+    ) -> Result<usize, crate::xhci::XhciError> {
+        let limit = crate::xhci::ControlLimit::after_ms(timeout_ms);
+        let patience = pipe_patience(limit);
+        loop {
+            let read = crate::xhci::Xhci::control_in_within(
+                self,
+                slot_id,
+                request.bm_request_type,
+                request.b_request,
+                request.w_value,
+                request.w_index,
+                out,
+                limit,
+            );
+            if let Some(result) = next_turn(read.await, limit, &patience).await {
+                return result;
+            }
+        }
+    }
+
+    async fn configure_endpoints(
+        &self,
+        slot_id: u8,
+        endpoints: &[crate::xhci::EndpointConfig],
+    ) -> Result<(), crate::xhci::XhciError> {
+        let patience = narf_time::Deadline::after_ms(PIPE_PATIENCE_MS);
+        loop {
+            let result = crate::xhci::Xhci::configure_endpoints(self, slot_id, endpoints).await;
+            if !matches!(result, Err(crate::xhci::XhciError::NotReady)) || patience.expired() {
+                return result;
+            }
+            narf_scheduler::yield_now().await;
+        }
+    }
+
+    async fn release_endpoint(&self, slot_id: u8, dci: u8) -> Result<(), crate::xhci::XhciError> {
+        let generation = self.device_generation(slot_id);
+        let generation = generation.ok_or(crate::xhci::XhciError::CmdFailed(0xFD))?;
+        crate::xhci::Xhci::release_endpoint(self, slot_id, generation, dci).await
+    }
+
+    async fn isoch_in(
+        &self,
         slot_id: u8,
         dci: u8,
-        out: &'a mut [u8],
-    ) -> impl Future<Output = Result<usize, crate::xhci::XhciError>> + Send + 'a {
-        crate::xhci::Xhci::isoch_in(self, slot_id, dci, out)
+        out: &mut [u8],
+    ) -> Result<usize, crate::xhci::XhciError> {
+        crate::xhci::Xhci::isoch_in(self, slot_id, dci, out).await
     }
 
     fn isoch_pipeline_depth(&self) -> usize {
@@ -1014,14 +1192,35 @@ impl UvcTransport for crate::xhci::Xhci {
         crate::xhci::ISOCH_PIPELINE_DEPTH
     }
 
-    fn bulk_in<'a>(
-        &'a self,
+    /// A camera may have nothing to send for a long time. The transfer waits as
+    /// a URB does, until [`UvcTransport::release_endpoint`] ends it.
+    async fn bulk_in(
+        &self,
         slot_id: u8,
         dci: u8,
-        out: &'a mut [u8],
-    ) -> impl Future<Output = Result<usize, crate::xhci::XhciError>> + Send + 'a {
-        crate::xhci::Xhci::bulk_in(self, slot_id, dci, out)
+        out: &mut [u8],
+    ) -> Result<usize, crate::xhci::XhciError> {
+        let generation = self.device_generation(slot_id);
+        let generation = generation.ok_or(crate::xhci::XhciError::CmdFailed(0xFD))?;
+        let token = self.begin_bulk_in(slot_id, dci, generation, out.len())?;
+        loop {
+            if let Some(received) = self.poll_bulk_in(&token, out)? {
+                return Ok(received);
+            }
+            narf_scheduler::yield_now().await;
+        }
     }
+}
+
+/// How long a request waits for its turn on the default pipe: the nodes of a
+/// camera share it, and the controller takes one request at a time.
+const PIPE_PATIENCE_MS: u64 = 5_000;
+
+/// The same for a request with a limit of its own: as long as that lets it take, and
+/// without one for longer than any device is there.
+fn pipe_patience(limit: crate::xhci::ControlLimit) -> narf_time::Deadline {
+    let without_end = narf_time::Deadline::after_ms(u64::from(u32::MAX));
+    limit.deadline().unwrap_or(without_end)
 }
 
 /// Find the first VideoControl interface in `cfg`.
@@ -1074,59 +1273,44 @@ pub fn find_video_streaming_interface(cfg: &[u8]) -> Option<u8> {
 // Table 3-8). Bind walks the blob, builds the V4L2 control list from
 // the bitmaps (`supported_controls`, with the spec's own bit for each
 // control, not selector - 1), and reads
-// each advertised control's range from the hardware (GET_LEN →
-// GET_MIN/GET_MAX/GET_RES/GET_DEF/GET_CUR) so the V4L2 surface
+// each advertised control's range from the hardware
+// (GET_MIN/GET_MAX/GET_RES/GET_DEF/GET_CUR) so the V4L2 surface
 // reports device values, never an invented table. A control whose
-// query fails, whose length has no V4L2 integer mapping, or whose
-// device-reported range is inverted is skipped, not advertised.
+// range the camera does not tell is listed as disabled.
 
-/// One VC control unit found in a class-specific blob:
-/// `(unit_id, bmControls bitmap)`.
-pub type VcControlUnit = (u8, u32);
-
-/// First Camera Terminal / Processing Unit found in a VC
-/// class-specific blob: one [`VcControlUnit`] each, or
-/// `None` when the blob carries no such entity.
-pub type VcControlUnits = (Option<VcControlUnit>, Option<VcControlUnit>);
-
-/// First Camera Terminal / Processing Unit found in a VC
-/// class-specific blob: `(unit_id, bmControls bitmap)` each, or
-/// `None` when the blob carries no such entity. Only the first of
-/// each kind is retained — multi-PU/multi-CT topologies are not
-/// modelled (see the #809 remainder note in
-/// [`try_bind_video_with_transport`]).
-pub fn parse_vc_control_units(vc_cs_blob: &[u8]) -> VcControlUnits {
-    let mut ct: Option<(u8, u32)> = None;
-    let mut pu: Option<(u8, u32)> = None;
+/// The units with controls of the standard in the class-specific descriptors
+/// `vc_cs_blob` of a VideoControl interface, in their order there. The blob is that of
+/// one chain (`uvc::topology`), which has one Processing Unit at most, and a Camera
+/// Terminal for each camera that its selector unit chooses from.
+pub(crate) fn control_units(vc_cs_blob: &[u8]) -> Vec<ControlUnit> {
+    let mut units: Vec<ControlUnit> = Vec::new();
     let mut i = 0usize;
     while i + 3 <= vc_cs_blob.len() {
         let len = vc_cs_blob[i] as usize;
         if len < 3 || i + len > vc_cs_blob.len() {
             break;
         }
-        if vc_cs_blob[i + 1] == CS_INTERFACE {
-            match vc_cs_blob[i + 2] {
-                VC_INPUT_TERMINAL if ct.is_none() => {
-                    if let Ok(it) = InputTerminal::parse(&vc_cs_blob[i..i + len]) {
-                        if let Some(camera) = it.camera {
-                            ct = Some((it.terminal_id, camera.controls));
-                        }
-                    }
-                }
-                VC_PROCESSING_UNIT if pu.is_none() => {
-                    if let Ok(unit) = ProcessingUnit::parse(&vc_cs_blob[i..i + len]) {
-                        pu = Some((unit.unit_id, unit.controls));
-                    }
-                }
-                _ => {}
-            }
+        let descriptor = &vc_cs_blob[i..i + len];
+        let unit = match (descriptor[1], descriptor[2]) {
+            (CS_INTERFACE, VC_INPUT_TERMINAL) => InputTerminal::parse(descriptor)
+                .ok()
+                .and_then(|terminal| Some((terminal.terminal_id, true, terminal.camera?.controls))),
+            (CS_INTERFACE, VC_PROCESSING_UNIT) => ProcessingUnit::parse(descriptor)
+                .ok()
+                .map(|unit| (unit.unit_id, false, unit.controls)),
+            _ => None,
+        };
+        if let Some((id, terminal, controls)) = unit {
+            units.push(ControlUnit {
+                id,
+                terminal,
+                controls,
+            });
         }
         i += len;
     }
-    (ct, pu)
+    units
 }
-
-pub use crate::uvc_ctrl::BoundUvcControl;
 
 /// The EP0 of a live (or fixture) transport, as the code for the controls of
 /// a VideoControl ([`crate::uvc_ctrl`]) or VideoStreaming interface
@@ -1137,6 +1321,20 @@ struct UvcPipe<'t, T: UvcTransport> {
     interface: u8,
 }
 
+impl<T: UvcTransport> UvcPipe<'_, T> {
+    /// The class request `request` for `selector` of `unit`, or of the interface if that
+    /// is 0.
+    fn request(&self, request: u8, selector: u8, unit: u8) -> ControlRequest {
+        use narf_drivers_video::uvc::control::{bm_request_type, w_index, w_value};
+        ControlRequest {
+            bm_request_type: bm_request_type(request),
+            b_request: request,
+            w_value: w_value(selector),
+            w_index: w_index(unit, self.interface),
+        }
+    }
+}
+
 impl<T: UvcTransport> crate::uvc_ctrl::UvcControlPipe for UvcPipe<'_, T> {
     fn get<'a>(
         &'a self,
@@ -1144,20 +1342,14 @@ impl<T: UvcTransport> crate::uvc_ctrl::UvcControlPipe for UvcPipe<'_, T> {
         selector: u8,
         unit: u8,
         buf: &'a mut [u8],
-    ) -> impl Future<Output = Result<usize, ()>> + Send + 'a {
-        use narf_drivers_video::uvc::control::{bm_request_type, w_index, w_value};
+    ) -> impl Future<Output = Result<usize, i64>> + Send + 'a {
+        let limit = crate::uvc_params::request_timeout(u16::from(unit));
+        let request = self.request(request, selector, unit);
         async move {
-            self.transport
-                .control_in(
-                    self.slot_id,
-                    bm_request_type(request),
-                    request,
-                    w_value(selector),
-                    w_index(unit, self.interface),
-                    buf,
-                )
-                .await
-                .map_err(|_| ())
+            let read = self
+                .transport
+                .control_in_within(self.slot_id, request, buf, limit);
+            read.await.map_err(transfer_errno)
         }
     }
 
@@ -1166,233 +1358,369 @@ impl<T: UvcTransport> crate::uvc_ctrl::UvcControlPipe for UvcPipe<'_, T> {
         selector: u8,
         unit: u8,
         data: &'a [u8],
-    ) -> impl Future<Output = Result<(), ()>> + Send + 'a {
-        use narf_drivers_video::uvc::control::{bm_request_type, w_index, w_value, SET_CUR};
+    ) -> impl Future<Output = Result<(), i64>> + Send + 'a {
+        let limit = crate::uvc_params::request_timeout(u16::from(unit));
+        let request = narf_drivers_video::uvc::control::SET_CUR;
+        let request = self.request(request, selector, unit);
         async move {
-            self.transport
-                .control_out(
-                    self.slot_id,
-                    bm_request_type(SET_CUR),
-                    SET_CUR,
-                    w_value(selector),
-                    w_index(unit, self.interface),
-                    data,
-                )
-                .await
-                .map(|_| ())
-                .map_err(|_| ())
+            let sent = self
+                .transport
+                .control_out_within(self.slot_id, request, data, limit);
+            sent.await.map(|_| ()).map_err(transfer_errno)
+        }
+    }
+
+    async fn refusal(&self) -> Result<u8, i64> {
+        use narf_drivers_video::uvc::control::{GET_CUR, VC_REQUEST_ERROR_CODE_CONTROL};
+        let mut code = [0u8];
+        let request = self.request(GET_CUR, VC_REQUEST_ERROR_CODE_CONTROL, 0);
+        let limit = crate::uvc_params::CONTROL_TIMEOUT_MS;
+        let got = self
+            .transport
+            .control_in_within(self.slot_id, request, &mut code, limit);
+        match got.await.map_err(transfer_errno)? {
+            1 => {
+                narf_drivers_video::uvc_dbg!(Control, "Control error {}", code[0]);
+                Ok(code[0])
+            }
+            _ => Err(ERRNO_EPIPE),
         }
     }
 }
 
-/// Query the hardware ranges for every control the PU/CT bitmaps
-/// advertise and build the V4L2 control list from them
-/// ([`crate::uvc_ctrl::query_controls`]: each control is read the way
-/// its V4L2 type needs, and one whose answers fail is skipped).
-/// Returns `(bound_controls, pu_unit_id, ct_unit_id)`.
+/// The status that Linux has for a URB that failed like this, as an errno.
+fn transfer_errno(error: crate::xhci::XhciError) -> i64 {
+    use crate::xhci::XhciError;
+    match error {
+        XhciError::CmdFailed(6) => ERRNO_EPIPE,
+        // A transaction error is EPROTO, and babble EOVERFLOW.
+        XhciError::CmdFailed(4) => 71,
+        XhciError::CmdFailed(3) => 75,
+        XhciError::CmdFailed(0xFD) => ERRNO_ENODEV,
+        XhciError::CmdFailed(0xFE) | XhciError::NotReady => ERRNO_EBUSY,
+        XhciError::CmdTimeout => ERRNO_ETIMEDOUT,
+        _ => ERRNO_EIO,
+    }
+}
+
+/// The V4L2 controls of the units in `vc_cs_blob`, the descriptors of one chain, with
+/// what the camera with the ids `ids` says of each
+/// ([`crate::uvc_ctrl::query_controls`]).
 pub async fn query_uvc_controls<T: UvcTransport>(
     transport: &T,
     slot_id: u8,
     vc_iface: u8,
+    uvc_version: u16,
+    ids: (u16, u16),
     vc_cs_blob: &[u8],
-) -> (Vec<BoundUvcControl>, u8, u8) {
-    let (ct, pu) = parse_vc_control_units(vc_cs_blob);
-    let (ct_unit_id, ct_bitmap) = ct.unwrap_or((0, 0));
-    let (pu_unit_id, pu_bitmap) = pu.unwrap_or((0, 0));
+) -> Vec<ControlState> {
     let pipe = UvcPipe {
         transport,
         slot_id,
         interface: vc_iface,
     };
-    let bound =
-        crate::uvc_ctrl::query_controls(&pipe, pu_unit_id, pu_bitmap, ct_unit_id, ct_bitmap).await;
-    (bound, pu_unit_id, ct_unit_id)
+    let units = control_units(vc_cs_blob);
+    let controls = crate::uvc_ctrl::query_controls(&pipe, uvc_version, ids, &units).await;
+    let device = crate::usbdev::find(transport.controller_id(), slot_id);
+    let path = device.as_ref().map_or("", |device| device.devpath.as_str());
+    crate::uvc_ctrl::tell_controls(path, &units, &controls);
+    controls
 }
 
-/// The bound control for V4L2 id `id` on `/dev/video<node>`: the
-/// transfer target and the control's length and unit ids.
-fn bound_control_for(
-    node: usize,
-    id: u32,
-) -> Result<(narf_drivers_video::uvc::ControlId, u8, u8, u8, u8, u8), i64> {
-    let control_id = narf_drivers_video::uvc::ControlId::from_v4l2_id(id).ok_or(ERRNO_ENODEV)?;
-    let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
-    let devices = UVC_DEVICES.lock();
-    let device = devices
-        .get(idx)
-        .filter(|device| !device.detached)
-        .ok_or(ERRNO_ENODEV)?;
-    let entry = device
-        .controls
-        .iter()
-        .find(|c| c.id == control_id)
-        .ok_or(ERRNO_ENODEV)?;
-    Ok((
-        control_id,
-        entry.len,
-        device.slot_id,
-        device.vc_iface,
-        device.pu_unit_id,
-        device.ct_unit_id,
-    ))
-}
-
-/// Transport-generic GET_CUR for one V4L2 control id on `/dev/video<node>`.
-/// Resolves the node to its bound device, routes the id through
-/// `route_control` to the owning unit/selector, and issues the
-/// hardware GET_CUR. Returns the device-reported value as the V4L2
-/// value (an auto-exposure mode bit becomes its menu index), or the
-/// positive Linux errno on failure.
-pub async fn control_get_with<T: UvcTransport>(
+/// What is known of the camera, by its device descriptor, whether it is a
+/// RealSense D4xx, its ids and its `bcdUSB`. Nothing if it does not tell that.
+async fn known_camera<T: UvcTransport>(
     transport: &T,
-    node: usize,
-    id: u32,
-) -> Result<i32, i64> {
-    let (control_id, len, slot_id, vc_iface, pu_unit_id, ct_unit_id) = bound_control_for(node, id)?;
-    let pipe = UvcPipe {
-        transport,
-        slot_id,
-        interface: vc_iface,
-    };
-    crate::uvc_ctrl::get_value(&pipe, control_id, len, pu_unit_id, ct_unit_id).await
+    slot_id: u8,
+) -> (
+    narf_drivers_video::uvc::quirks::Known,
+    bool,
+    (u16, u16),
+    u16,
+) {
+    const GET_DESCRIPTOR: u8 = 6;
+    let mut device = [0u8; 18];
+    let answer = transport.control_in(slot_id, 0x80, GET_DESCRIPTOR, 0x0100, 0, &mut device);
+    if answer.await != Ok(18) {
+        return Default::default();
+    }
+    let word = |at: usize| u16::from_le_bytes([device[at], device[at + 1]]);
+    use narf_drivers_video::uvc::quirks::{has_d4xx_metadata, lookup};
+    (
+        lookup(word(8), word(10), word(12)),
+        has_d4xx_metadata(word(8), word(10)),
+        (word(8), word(10)),
+        word(2),
+    )
 }
 
-/// Transport-generic SET_CUR for one V4L2 control id on `/dev/video<node>`.
-/// Same resolution as [`control_get_with`]; encodes the validated
-/// value (a menu index becomes the device's value) at the control's
-/// length and returns the value the transfer carried (the device
-/// echoes nothing on SET_CUR, so the sent value is the confirmed one).
-pub async fn control_set_with<T: UvcTransport>(
-    transport: &T,
-    node: usize,
-    id: u32,
-    value: i32,
-) -> Result<i32, i64> {
-    let (control_id, len, slot_id, vc_iface, pu_unit_id, ct_unit_id) = bound_control_for(node, id)?;
-    let pipe = UvcPipe {
-        transport,
-        slot_id,
-        interface: vc_iface,
-    };
-    crate::uvc_ctrl::set_value(&pipe, control_id, len, pu_unit_id, ct_unit_id, value).await
-}
-
-/// Transport-generic core of [`try_bind_video_already_addressed`]:
-/// SET_CONFIGURATION, then record the slot/interface pair, the parsed
-/// streaming format table, and register the `/dev/video<N>` node.
-/// `hub_port` is the attach cascade's hub context (parent hub slot +
-/// downstream port, `None` on a root port); it is recorded for the
-/// hub idle-suspend accounting in #807.
+/// [`bind_cameras_with_transport`], for who wants the first node alone.
 pub async fn try_bind_video_with_transport<T: UvcTransport>(
     transport: &T,
     slot_id: u8,
     cfg: &[u8],
     hub_port: Option<(u8, u8)>,
 ) -> Result<usize, UvcError> {
-    let vc_iface = find_video_control_interface(cfg).ok_or(UvcError::NotVideo)?;
+    let bound = bind_cameras_with_transport(transport, slot_id, cfg, hub_port).await?;
+    let first = bound.iter().flatten().next().copied();
+    first.ok_or(UvcError::NoStreamingEndpoint)
+}
+
+/// Transport-generic core of [`try_bind_video_already_addressed`]:
+/// SET_CONFIGURATION, then bind each camera of the configuration, which is a
+/// VideoControl interface with what it streams (`uvc_probe` of Linux, which runs
+/// for each of them). Answers the registry indices of the nodes that each camera
+/// got; one that cannot be used does not keep the others from working.
+/// `hub_port` is the attach cascade's hub context (parent hub slot +
+/// downstream port, `None` on a root port); it is recorded for the
+/// hub idle-suspend accounting in #807.
+pub async fn bind_cameras_with_transport<T: UvcTransport>(
+    transport: &T,
+    slot_id: u8,
+    cfg: &[u8],
+    hub_port: Option<(u8, u8)>,
+) -> Result<Vec<Vec<usize>>, UvcError> {
+    let mut cameras = narf_drivers_video::uvc::topology::cameras(cfg);
+    if cameras.is_empty() {
+        return Err(UvcError::NotVideo);
+    }
     let cfg_value = if cfg.len() >= 9 { cfg[5] } else { 1 };
-    let nothing = [0u8; 0];
-    if transport
-        .control_out(
-            slot_id,
-            0x00,
-            crate::hid::STD_REQ_SET_CONFIGURATION,
-            cfg_value as u16,
-            0,
-            &nothing,
-        )
-        .await
-        .is_err()
-    {
+    let request = ControlRequest {
+        bm_request_type: 0x00,
+        b_request: crate::hid::STD_REQ_SET_CONFIGURATION,
+        w_value: u16::from(cfg_value),
+        w_index: 0,
+    };
+    let limit = crate::control::SET_TIMEOUT_MS;
+    let configured = transport.control_out_within(slot_id, request, &[], limit);
+    if configured.await.is_err() {
         return Err(UvcError::SetConfigFailed);
     }
-    let streaming_endpoints = find_video_streaming_endpoints(cfg);
-    let vs_iface = find_video_streaming_interface(cfg).ok_or(UvcError::NoStreamingEndpoint)?;
-    // Advertise the camera's real formats/resolutions by parsing its
-    // VideoStreaming class-specific descriptors; fall back to the default table
-    // (inside register_video_with_formats) if the probe or parse yields nothing.
-    let probe = narf_drivers_video::uvc::probe_uvc(cfg).ok();
-    let stream_formats = probe
-        .as_ref()
-        .map(|p| {
-            narf_drivers_video::uvc::parse_streaming_descriptors(&p.vs_cs_blob).unwrap_or_default()
-        })
-        .unwrap_or_default();
-    // The VC HEADER is the first class-specific VC descriptor; its bcdUVC
-    // selects the PROBE/COMMIT wire length. Unparseable → 1.0 behaviour.
-    let (uvc_version, clock_frequency) = probe
-        .as_ref()
-        .and_then(|p| VcHeader::parse(&p.vc_cs_blob).ok())
-        .map(|h| (h.bcd_uvc, h.clock_frequency))
-        .unwrap_or((0x0100, 0));
-    let formats = narf_drivers_video::v4l2_ioctl::uvc_to_v4l2_formats(&stream_formats);
-    // Build the V4L2 control list from the device's real PU/CT
-    // descriptors, with ranges read from the hardware (#809). The
-    // query runs against the live transport before the node is
-    // registered, so the node never advertises the synthetic
-    // default table: a camera whose descriptors advertise no
-    // controls gets an empty list. Only the first Camera Terminal
-    // and first Processing Unit are retained — multi-PU/multi-CT
-    // topologies are a known remainder, not modelled here.
-    let (bound_controls, pu_unit_id, ct_unit_id) = match &probe {
-        Some(p) => query_uvc_controls(transport, slot_id, vc_iface, &p.vc_cs_blob).await,
-        None => (Vec::new(), 0, 0),
-    };
-    let vs = StreamingInterface {
-        max_payload: max_isochronous_payload(&streaming_endpoints, vs_iface),
-        formats: stream_formats,
-        uvc_version,
-    };
-    // Some cameras misbehave unless this is the first request to the
-    // interface (`uvc_video_init`).
-    let _ = select_alternate_setting(transport, slot_id, vs_iface, 0).await;
-    let pipe = UvcPipe {
+    let (known, d4xx, ids, bcd_usb) = known_camera(transport, slot_id).await;
+    let removed = narf_drivers_video::uvc::quirks::prune_controls(ids, &mut cameras);
+    let device = BoundDevice {
         transport,
         slot_id,
-        interface: vs_iface,
-    };
-    let control = vs.defaults(&pipe).await;
-    let video_node = narf_drivers_video::devfs_bridge::register_video_with_formats(
-        "USB Video Device",
-        formats,
-        control,
-    );
-    narf_drivers_video::devfs_bridge::set_controls(
-        video_node,
-        bound_controls.iter().map(|b| b.state).collect(),
-    );
-    let mut g = UVC_DEVICES.lock();
-    let idx = g.len();
-    g.push(UvcDevice {
-        detached: false,
-        slot_id,
-        vc_iface,
-        vs_iface,
-        streaming_endpoints,
-        formats: vs.formats,
-        active_stream: None,
-        negotiated: None,
-        video_node,
-        stream_generation: 0,
-        capture_pump_generation: 0,
-        capture_stop_requested: false,
-        uvc_version,
-        clock_frequency,
-        controller: transport.controller_id(),
-        pu_unit_id,
-        ct_unit_id,
-        controls: bound_controls
-            .iter()
-            .map(|b| UvcControl {
-                id: b.id,
-                len: b.len,
-            })
-            .collect(),
+        cfg,
         hub_port,
-        last_stream: None,
-        suspended_stream: None,
-    });
-    Ok(idx)
+        known: crate::uvc_params::with_forced_quirks(known),
+        d4xx,
+        ids,
+        endpoints: find_video_streaming_endpoints(cfg, transport.link(slot_id, bcd_usb)),
+    };
+    let mut bound = Vec::new();
+    let mut failed = None;
+    for camera in &cameras {
+        crate::uvc_names::introduce(
+            (transport.controller_id(), slot_id),
+            cfg,
+            ids,
+            camera.control,
+            device.known.quirks,
+            transport.high_speed(slot_id),
+        );
+        crate::uvc_names::tell_removed(&removed, camera.control);
+        match Box::pin(device.bind(camera)).await {
+            Ok(nodes) => {
+                narf_drivers_video::uvc_dbg!(Probe, "UVC device initialized");
+                bound.push(nodes);
+            }
+            Err(error) => failed = failed.or(Some(error)),
+        }
+    }
+    match failed {
+        Some(error) if bound.is_empty() => Err(error),
+        _ => Ok(bound),
+    }
+}
+
+/// A device whose cameras are being bound.
+struct BoundDevice<'a, T> {
+    transport: &'a T,
+    slot_id: u8,
+    cfg: &'a [u8],
+    hub_port: Option<(u8, u8)>,
+    known: narf_drivers_video::uvc::quirks::Known,
+    /// It is a RealSense D4xx.
+    d4xx: bool,
+    /// `idVendor` and `idProduct`.
+    ids: (u16, u16),
+    endpoints: Vec<UvcStreamingEndpoint>,
+}
+
+/// A chain of a camera, with the controls that its nodes have.
+type ChainControls<'a> = (&'a [u8], Vec<ControlState>);
+
+/// A stream that the camera has told its defaults of.
+struct ReadyStream<'a> {
+    interface: u8,
+    /// The place of its chain among those of the camera.
+    chain: usize,
+    descriptors: &'a [u8],
+    vs: StreamingInterface,
+    control: VsProbeCommit,
+}
+
+impl<T: UvcTransport> BoundDevice<'_, T> {
+    fn pipe(&self, interface: u8) -> UvcPipe<'_, T> {
+        UvcPipe {
+            transport: self.transport,
+            slot_id: self.slot_id,
+            interface,
+        }
+    }
+
+    /// `uvc_probe`: a node for each stream of `camera` that has a format which V4L2
+    /// has a name for. A stream that the camera does not answer for leaves the
+    /// camera without any.
+    async fn bind(
+        &self,
+        camera: &narf_drivers_video::uvc::topology::Camera,
+    ) -> Result<Vec<usize>, UvcError> {
+        let vc_iface = camera.control;
+        // The VC HEADER is the first class-specific VC descriptor; its bcdUVC
+        // selects the PROBE/COMMIT wire length. Unparseable → 1.0 behaviour.
+        let header = VcHeader::parse(&camera.descriptors).ok();
+        let (uvc_version, clock_frequency) =
+            header.map_or((0x0100, 0), |h| (h.bcd_uvc, h.clock_frequency));
+        let uvc_version = match self.known.version {
+            0 => uvc_version,
+            version => version,
+        };
+        if camera.streams.is_empty() {
+            return Err(UvcError::NoStreamingEndpoint);
+        }
+        let mut described = camera.usable_streams().unwrap_or_default();
+        for (_, formats) in &mut described {
+            narf_drivers_video::uvc::quirks::correct_formats(self.known, formats);
+        }
+        if described.is_empty() {
+            return Err(UvcError::NoFormat);
+        }
+        // The controls of each chain, as its descriptors have them (#809): the
+        // nodes never advertise the synthetic default table, and a chain
+        // whose descriptors advertise no controls gets an empty list.
+        let mut chains: Vec<ChainControls<'_>> = Vec::new();
+        for (stream, _) in &described {
+            let known = chains
+                .iter()
+                .any(|(chain, _)| chain[..] == stream.chain[..]);
+            if !known {
+                let (transport, slot) = (self.transport, self.slot_id);
+                let (ids, chain) = (self.ids, &stream.chain);
+                let controls =
+                    query_uvc_controls(transport, slot, vc_iface, uvc_version, ids, chain).await;
+                chains.push((&stream.chain, controls));
+            }
+        }
+        let units = crate::uvc_xu::units(&camera.descriptors);
+        let msxu = crate::uvc_xu::has_msxu_metadata(&self.pipe(vc_iface), &units).await;
+        let high_speed = self.transport.high_speed(self.slot_id);
+        let mut ready = Vec::new();
+        for (stream, formats) in described {
+            let vs = StreamingInterface {
+                bandwidth: Bandwidth {
+                    most: max_isochronous_payload(&self.endpoints, stream.interface),
+                    high_speed,
+                    quirks: self.known.quirks,
+                },
+                formats,
+                uvc_version,
+            };
+            // Some cameras misbehave unless this is the first request to the
+            // interface (`uvc_video_init`).
+            let (transport, slot) = (self.transport, self.slot_id);
+            let _ = select_alternate_setting(transport, slot, stream.interface, 0).await;
+            // A camera that does not say what it streams is of no use.
+            let control = vs.defaults(&self.pipe(stream.interface)).await;
+            let mut places = chains.iter();
+            let chain = places.position(|(chain, _)| chain[..] == stream.chain[..]);
+            ready.push(ReadyStream {
+                interface: stream.interface,
+                chain: chain.unwrap_or(0),
+                descriptors: &stream.chain,
+                vs,
+                control: control.ok_or(UvcError::ProbeFailed)?,
+            });
+        }
+        let mut firsts = alloc::vec![None; chains.len()];
+        let nodes = ready.into_iter().map(|stream| {
+            let (_, controls) = &chains[stream.chain];
+            self.publish(camera, clock_frequency, stream, controls, &mut firsts, msxu)
+        });
+        let nodes = nodes.collect();
+        for node in firsts.into_iter().flatten() {
+            narf_drivers_video::v4l2_ioctl::map_standard(node, self.ids).await;
+        }
+        Ok(nodes)
+    }
+
+    /// `uvc_register_video`: give `stream` of `camera` its nodes and its registry entry.
+    /// `firsts` has the first node of each chain, which has the controls for the others.
+    fn publish(
+        &self,
+        camera: &narf_drivers_video::uvc::topology::Camera,
+        clock_frequency: u32,
+        stream: ReadyStream<'_>,
+        controls: &[ControlState],
+        firsts: &mut [Option<usize>],
+        msxu: bool,
+    ) -> usize {
+        let ReadyStream {
+            interface,
+            chain,
+            descriptors,
+            vs,
+            control,
+        } = stream;
+        let vc_iface = camera.control;
+        let mut camera = crate::uvc_names::describe(
+            (self.transport.controller_id(), self.slot_id),
+            self.cfg,
+            camera,
+            (interface, descriptors),
+            self.known.quirks,
+        );
+        camera.camera_of = firsts.iter().flatten().next().copied();
+        let first = &mut firsts[chain];
+        camera.chain_of = *first;
+        let formats = narf_drivers_video::v4l2_ioctl::uvc_to_v4l2_formats(&vs.formats);
+        let video_node =
+            narf_drivers_video::devfs_bridge::register_camera(camera, formats, Some(control));
+        if first.is_none() {
+            *first = Some(video_node);
+            narf_drivers_video::devfs_bridge::set_controls(video_node, controls.to_vec());
+        }
+        let units = crate::uvc_xu::units(descriptors);
+        let units = alloc::sync::Arc::new(CameraUnits { video_node, units });
+        narf_drivers_video::devfs_bridge::set_extension_units(video_node, units);
+        crate::uvc_xu::add_metadata_formats(video_node, self.d4xx, msxu);
+        let mut g = UVC_DEVICES.lock();
+        let idx = g.len();
+        g.push(UvcDevice {
+            detached: false,
+            slot_id: self.slot_id,
+            vc_iface,
+            vs_iface: interface,
+            streaming_endpoints: self.endpoints.clone(),
+            formats: vs.formats,
+            active_stream: None,
+            negotiated: None,
+            video_node,
+            stream_generation: 0,
+            capture_pump_generation: 0,
+            capture_stop_requested: false,
+            uvc_version: vs.uvc_version,
+            clock_frequency,
+            quirks: self.known.quirks,
+            high_speed: vs.bandwidth.high_speed,
+            controller: self.transport.controller_id(),
+            hub_port: self.hub_port,
+            last_stream: None,
+            suspended_stream: None,
+        });
+        idx
+    }
 }
 
 /// Bind to an already-addressed UVC device. SET_CONFIGURATION,
@@ -1405,19 +1733,35 @@ pub async fn try_bind_video_already_addressed(
     cfg: &[u8],
     hub_port: Option<(u8, u8)>,
 ) -> Result<usize, UvcError> {
-    let idx = try_bind_video_with_transport(xhci_dev, slot_id, cfg, hub_port).await?;
-    let video_node = {
-        let devices = UVC_DEVICES.lock();
-        devices
-            .get(idx)
-            .filter(|device| !device.detached)
-            .map(|device| device.video_node)
-    };
-    if let Some(video_node) = video_node {
-        narf_drivers_video::devfs_bridge::set_stream_ops(video_node, video_stream_ops());
-        narf_drivers_video::devfs_bridge::set_control_ops(video_node, video_control_ops());
+    let cameras = bind_cameras_with_transport(xhci_dev, slot_id, cfg, hub_port).await?;
+    let first = cameras.iter().flatten().next().copied();
+    for nodes in cameras {
+        let bound = {
+            let devices = UVC_DEVICES.lock();
+            let bound = nodes.iter().filter_map(|idx| devices.get(*idx));
+            let bound = bound.filter(|device| !device.detached);
+            let bound = bound.map(|d| (d.video_node, d.vc_iface, d.quirks, d.high_speed));
+            bound.collect::<Vec<_>>()
+        };
+        for (video_node, ..) in &bound {
+            narf_drivers_video::devfs_bridge::set_stream_ops(*video_node, video_stream_ops());
+        }
+        let status = bound
+            .first()
+            .and_then(|&(_, vc_iface, quirks, high_speed)| {
+                crate::uvc_status::endpoint(cfg, vc_iface, quirks, high_speed)
+            });
+        if let Some(endpoint) = status {
+            // Before anybody streams, which configures endpoints too.
+            let _ = xhci_dev.configure_endpoints(slot_id, &[endpoint]).await;
+            let place = (xhci_dev.id(), slot_id);
+            let button = bound.first();
+            let button = button.and_then(|b| crate::uvc_button::Button::of(place, cfg, b.1));
+            let camera = ListenedCamera(nodes);
+            narf_scheduler::spawn(crate::uvc_status::listen(camera, endpoint, button));
+        }
     }
-    Ok(idx)
+    first.ok_or(UvcError::NoStreamingEndpoint)
 }
 
 /// Canonical public entry-point for UVC device bind (alias for
@@ -1437,8 +1781,8 @@ pub async fn try_bind_uvc_already_addressed(
 }
 
 /// Retain every bulk/isochronous IN endpoint together with the
-/// VideoStreaming interface alternate that owns it.
-pub fn find_video_streaming_endpoints(cfg: &[u8]) -> Vec<UvcStreamingEndpoint> {
+/// VideoStreaming interface alternate that owns it, and with what it carries on `link`.
+pub fn find_video_streaming_endpoints(cfg: &[u8], link: Link) -> Vec<UvcStreamingEndpoint> {
     let mut endpoints = Vec::new();
     let mut i = 0;
     let mut vs_iface = None;
@@ -1472,7 +1816,11 @@ pub fn find_video_streaming_endpoints(cfg: &[u8]) -> Vec<UvcStreamingEndpoint> {
             let ep_num = ep_addr & 0x0f;
             if ep_addr & 0x80 != 0 && ep_num != 0 {
                 let raw_max_packet = u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]);
-                let max_packet_size = raw_max_packet & 0x07ff;
+                let companion = crate::xhci::companion_after(cfg, i);
+                // An eUSB2 endpoint with double bandwidth has its packets there.
+                let double = companion.filter(|_| link.double);
+                let packet = double.and_then(|companion| companion.double_packet);
+                let max_packet_size = packet.unwrap_or(raw_max_packet) & 0x07ff;
                 let transactions_per_interval = if transport == UvcStreamingTransport::Isochronous {
                     (((raw_max_packet >> 11) & 0x03) + 1) as u8
                 } else {
@@ -1489,9 +1837,13 @@ pub fn find_video_streaming_endpoints(cfg: &[u8]) -> Vec<UvcStreamingEndpoint> {
                         raw_max_packet,
                         max_packet_size,
                         transactions_per_interval,
-                        max_payload_size: u32::from(max_packet_size)
-                            * u32::from(transactions_per_interval),
+                        max_payload_size: if transport == UvcStreamingTransport::Isochronous {
+                            narf_drivers_video::uvc::negotiate::interval_payload(&cfg[i..], link)
+                        } else {
+                            u32::from(max_packet_size)
+                        },
                         interval: cfg[i + 6],
+                        companion,
                     });
                 }
             }
@@ -1505,7 +1857,7 @@ pub fn find_video_streaming_endpoints(cfg: &[u8]) -> Vec<UvcStreamingEndpoint> {
 /// Compatibility helper for descriptor-only callers; activation must
 /// use [`activate_video_stream`] so the owning alternate is selected.
 pub fn find_video_streaming_iso_in_ep(cfg: &[u8]) -> u8 {
-    find_video_streaming_endpoints(cfg)
+    find_video_streaming_endpoints(cfg, Link::default())
         .into_iter()
         .find(|endpoint| endpoint.transport == UvcStreamingTransport::Isochronous)
         .map_or(0, |endpoint| endpoint.dci)
@@ -1532,20 +1884,18 @@ async fn select_alternate_setting<T: UvcTransport>(
     interface: u8,
     setting: u8,
 ) -> Result<(), UvcError> {
-    transport
-        .control_out(
-            slot_id,
-            crate::control::RT_DIR_OUT
-                | crate::control::RT_TYPE_STANDARD
-                | crate::control::RT_RECIP_INTERFACE,
-            crate::control::REQ_SET_INTERFACE,
-            u16::from(setting),
-            u16::from(interface),
-            &[],
-        )
-        .await
-        .map(|_| ())
-        .map_err(|_| UvcError::SetInterfaceFailed)
+    let request = ControlRequest {
+        bm_request_type: crate::control::RT_DIR_OUT
+            | crate::control::RT_TYPE_STANDARD
+            | crate::control::RT_RECIP_INTERFACE,
+        b_request: crate::control::REQ_SET_INTERFACE,
+        w_value: u16::from(setting),
+        w_index: u16::from(interface),
+    };
+    let limit = crate::control::SET_TIMEOUT_MS;
+    let selected = transport.control_out_within(slot_id, request, &[], limit);
+    let selected = selected.await.map(|_| ());
+    selected.map_err(|_| UvcError::SetInterfaceFailed)
 }
 
 /// Choose the least-bandwidth isoch alternate that can carry the
@@ -1655,7 +2005,7 @@ pub async fn activate_video_stream_with<T: UvcTransport>(
     idx: usize,
     required_payload: u32,
 ) -> Result<UvcStreamingEndpoint, UvcError> {
-    let (slot_id, endpoint) = {
+    let (slot_id, selected, quirks) = {
         let devices = UVC_DEVICES.lock();
         let device = devices
             .get(idx)
@@ -1678,11 +2028,20 @@ pub async fn activate_video_stream_with<T: UvcTransport>(
             &device.streaming_endpoints,
             vs_iface,
             required_payload,
-        )
-        .ok_or(UvcError::NoStreamingEndpoint)?;
-        (device.slot_id, selected)
+        );
+        (device.slot_id, selected, device.quirks)
     };
-
+    // `uvc_video_start_transfer`: there is a choice if there is more than one setting.
+    if selected.is_none_or(|endpoint| endpoint.alternate_setting != 0) {
+        let chosen = selected.map(|endpoint| StreamingAlt {
+            alt: endpoint.alternate_setting,
+            endpoint: endpoint.endpoint_address,
+            isoch: endpoint.transport == UvcStreamingTransport::Isochronous,
+            payload: endpoint.max_payload_size,
+        });
+        tell_choice(&LogHost, required_payload, chosen.as_ref());
+    }
+    let endpoint = selected.ok_or(UvcError::NoStreamingEndpoint)?;
     let endpoint_config = crate::xhci::EndpointConfig {
         ep_addr: endpoint.endpoint_address,
         max_packet: endpoint.raw_max_packet,
@@ -1691,15 +2050,34 @@ pub async fn activate_video_stream_with<T: UvcTransport>(
             UvcStreamingTransport::Bulk => crate::xhci::EndpointKind::BulkIn,
         },
         interval: endpoint.interval,
-
-        companion: None,
+        companion: endpoint.companion,
     };
+    // A stream before may have left it behind.
+    let _ = transport.release_endpoint(slot_id, endpoint.dci).await;
     transport
         .configure_endpoints(slot_id, &[endpoint_config])
         .await
-        .map_err(|_| UvcError::ConfigureEndpointFailed)?;
+        .map_err(|error| match error {
+            crate::xhci::XhciError::NoMemory => {
+                no_buffers(endpoint.max_payload_size as usize);
+                UvcError::NoMemory
+            }
+            _ => UvcError::ConfigureEndpointFailed,
+        })?;
     let (interface, setting) = (endpoint.interface_number, endpoint.alternate_setting);
-    select_alternate_setting(transport, slot_id, interface, setting).await?;
+    // An interface with one setting is in it already (`uvc_video_start_transfer`).
+    if setting != 0 {
+        if quirks & narf_drivers_video::uvc::quirks::WAKE_AUTOSUSPEND != 0 {
+            // The camera does not come back from a suspend otherwise.
+            let _ = select_alternate_setting(transport, slot_id, interface, setting).await;
+            let _ = select_alternate_setting(transport, slot_id, interface, 0).await;
+        }
+        let selected = select_alternate_setting(transport, slot_id, interface, setting).await;
+        if let Err(error) = selected {
+            let _ = transport.release_endpoint(slot_id, endpoint.dci).await;
+            return Err(error);
+        }
+    }
 
     let mut devices = UVC_DEVICES.lock();
     let device = devices
@@ -1723,26 +2101,23 @@ pub async fn deactivate_video_stream(
     xhci_dev: &crate::xhci::Xhci,
     idx: usize,
 ) -> Result<(), UvcError> {
-    deactivate_video_stream_with(xhci_dev, idx).await
+    let stopped = deactivate_video_stream_with(xhci_dev, idx).await;
+    pump_ended(idx).await;
+    stopped
 }
 
 /// Transport-generic core of [`deactivate_video_stream`].
 ///
-/// Requests the current generation's capture pump to stop first (it
-/// observes `capture_stop_requested` at its next wake — a pump parked
-/// in a transfer on the now-silent interface may not wake until the
-/// next stream sources packets, which is safe: the generation
-/// protocol in [`pump_video_frames_with`] keeps a late-waking pump
-/// from delivering into, or consuming the lifecycle state of, any
-/// successor stream), then
-/// selects the zero-bandwidth alternate setting 0 on the
-/// VideoStreaming interface — the exact reverse of activation's
-/// `configure_endpoints` → `SET_INTERFACE(alt)` order, minus endpoint
-/// deconfiguration (xHCI has no drop-endpoint path in-tree; alt 0
-/// already stops the device sourcing packets). The software
-/// `active_stream` record is cleared before the control transfer: if
-/// SET_INTERFACE fails the stream is unusable either way, and a stale
-/// record would wedge every later STREAMON with `AlreadyStreaming`.
+/// Requests the current generation's capture pump to stop first, then ends the
+/// transfers in flight and gives the endpoint back
+/// ([`UvcTransport::release_endpoint`]), so that the next stream can have it,
+/// and last has the camera stop: the order of `uvc_video_stop_streaming`, with
+/// `usb_set_interface`, which lets the host controller go first. A pump that
+/// waits for a transfer gets an error for it and exits; the generation protocol
+/// in [`pump_video_frames_with`] keeps a late one from delivering into any
+/// successor stream. The software `active_stream` record is cleared before the
+/// control transfer: if that fails the stream is unusable either way, and a
+/// stale record would wedge every later STREAMON with `AlreadyStreaming`.
 pub async fn deactivate_video_stream_with<T: UvcTransport>(
     transport: &T,
     idx: usize,
@@ -1759,10 +2134,42 @@ pub async fn deactivate_video_stream_with<T: UvcTransport>(
         device.negotiated = None;
         (device.slot_id, device.active_stream.take())
     };
-    if let Some(endpoint) = active {
-        select_alternate_setting(transport, slot_id, endpoint.interface_number, 0).await?;
+    let Some(endpoint) = active else {
+        return Ok(());
+    };
+    // If that fails, the next stream tries again.
+    let _ = transport.release_endpoint(slot_id, endpoint.dci).await;
+    if endpoint.alternate_setting != 0 {
+        return select_alternate_setting(transport, slot_id, endpoint.interface_number, 0).await;
     }
+    // Nothing says how a camera with one setting learns that its stream has
+    // ended. Windows clears the halt of the endpoint, and Linux with it.
+    let request = ControlRequest {
+        bm_request_type: crate::control::RT_DIR_OUT
+            | crate::control::RT_TYPE_STANDARD
+            | crate::control::RT_RECIP_ENDPOINT,
+        b_request: crate::control::REQ_CLEAR_FEATURE,
+        w_value: crate::control::FEATURE_ENDPOINT_HALT,
+        w_index: u16::from(endpoint.endpoint_address),
+    };
+    let limit = crate::control::SET_TIMEOUT_MS;
+    let cleared = transport.control_out_within(slot_id, request, &[], limit);
+    let _ = cleared.await;
     Ok(())
+}
+
+/// Wait until no pump receives for the camera any more. Its transfers have ended
+/// ([`deactivate_video_stream_with`]), so that takes no time to speak of.
+async fn pump_ended(idx: usize) {
+    let patience = narf_time::Deadline::after_ms(1_000);
+    let receives = || {
+        let devices = UVC_DEVICES.lock();
+        let device = devices.get(idx).filter(|device| !device.detached);
+        device.is_some_and(|device| device.capture_pump_generation != 0)
+    };
+    while receives() && !patience.expired() {
+        narf_time::sleep_ms(1).await;
+    }
 }
 
 /// Result of a complete UVC streaming negotiation and alternate activation.
@@ -1781,7 +2188,11 @@ fn streaming_interface(idx: usize) -> Result<(u8, u8, StreamingInterface), UvcEr
     let vs = StreamingInterface {
         formats: device.formats.clone(),
         uvc_version: device.uvc_version,
-        max_payload: max_isochronous_payload(&device.streaming_endpoints, device.vs_iface),
+        bandwidth: Bandwidth {
+            most: max_isochronous_payload(&device.streaming_endpoints, device.vs_iface),
+            high_speed: device.high_speed,
+            quirks: device.quirks,
+        },
     };
     Ok((device.slot_id, device.vs_iface, vs))
 }
@@ -1789,7 +2200,7 @@ fn streaming_interface(idx: usize) -> Result<(u8, u8, StreamingInterface), UvcEr
 /// Store the device-accepted Probe/Commit control on the device
 /// record (see [`UvcDevice::negotiated`]) after a successful
 /// negotiation + activation, so the capture pump can derive its
-/// reassembler configuration from the negotiated stream parameters.
+/// decoder configuration from the negotiated stream parameters.
 fn retain_negotiated_stream(idx: usize, accepted: VsProbeCommit) {
     if let Some(device) = UVC_DEVICES
         .lock()
@@ -1869,6 +2280,13 @@ pub async fn commit_and_activate_video_stream_with<T: UvcTransport>(
     };
     let committed = vs.commit(&pipe, &accepted).await;
     committed.map_err(|_| UvcError::CommitFailed)?;
+    let node = {
+        let devices = UVC_DEVICES.lock();
+        devices.get(idx).map(|device| device.video_node)
+    };
+    if let Some(node) = node {
+        narf_drivers_video::stream_stats::start(node);
+    }
 
     let endpoint = match activate_video_stream_with(
         transport,
@@ -1885,7 +2303,7 @@ pub async fn commit_and_activate_video_stream_with<T: UvcTransport>(
         }
     };
     // Retain the device-accepted control before returning: the
-    // capture pump derives its reassembler configuration from it.
+    // capture pump derives its decoder configuration from it.
     // `VsProbeCommit` is `Copy`, so `accepted` is still available
     // for the return value below.
     retain_negotiated_stream(idx, accepted);
@@ -1910,8 +2328,7 @@ pub async fn commit_and_activate_video_stream_with<T: UvcTransport>(
 /// already marked or no stream has ever been activated.
 ///
 /// The claim is generation-scoped, not a boolean: a pump of an older
-/// generation still marked — e.g. parked in a transfer that only the
-/// new stream's packets will resolve — never blocks the claim. The
+/// generation still marked never blocks the claim. The
 /// stale pump retires itself at its next wake (see
 /// [`pump_video_frames_with`]); until then two pumps may briefly
 /// coexist, which the generation checks in the pump make harmless.
@@ -2017,6 +2434,164 @@ fn take_pump_exit_request(idx: usize, generation: u64) -> bool {
     false
 }
 
+/// Largest bulk transfer that a transport takes: one page of an xHCI endpoint.
+const MAX_TRANSFER: usize = 4096;
+
+/// After so many failed transfers in a row a bulk stream has ended, and an
+/// isochronous one is asked less often.
+const MAX_ERRORS: u8 = 8;
+
+/// The host that a capture pump's packets arrive at.
+struct PumpHost<'t, T> {
+    transport: &'t T,
+    /// The node that the headers and the frames go to.
+    video_node: usize,
+}
+
+impl<T: UvcTransport> narf_drivers_video::uvc::Host for PumpHost<'_, T> {
+    fn now(&self) -> u64 {
+        if narf_drivers_video::uvc::decode::REAL_TIME.load(Ordering::Relaxed) {
+            let wall = narf_time::now_wall();
+            return (wall.secs as u64)
+                .wrapping_mul(1_000_000_000)
+                .wrapping_add(u64::from(wall.nanos));
+        }
+        narf_time::monotonic_ns()
+    }
+
+    fn frame_number(&self) -> Option<u16> {
+        self.transport.frame_number()
+    }
+
+    fn header(&self, header: &[u8]) {
+        let frame = self.frame_number().unwrap_or(0);
+        narf_drivers_video::v4l2_ioctl::deliver_header(self.video_node, header, frame, self.now());
+    }
+
+    fn traces(&self, flag: narf_drivers_video::trace::Flag) -> bool {
+        crate::uvc_params::traces(flag)
+    }
+
+    fn say(&self, named: bool, line: core::fmt::Arguments<'_>) {
+        if let Some(device) = narf_drivers_video::devfs_bridge::get_device(self.video_node) {
+            narf_drivers_video::trace::say_of(&device, named, line);
+        }
+    }
+}
+
+/// Who tells the log of what is not about a packet.
+struct LogHost;
+
+impl narf_drivers_video::uvc::Host for LogHost {
+    fn now(&self) -> u64 {
+        narf_time::monotonic_ns()
+    }
+
+    fn frame_number(&self) -> Option<u16> {
+        None
+    }
+
+    fn traces(&self, flag: narf_drivers_video::trace::Flag) -> bool {
+        narf_drivers_video::trace::is_on(flag)
+    }
+
+    fn say(&self, _named: bool, line: core::fmt::Arguments<'_>) {
+        narf_drivers_video::trace::say(line);
+    }
+}
+
+/// Hands the frames of one pump to the readers of its node, as soon as each is
+/// there: the header that comes after it belongs to the next.
+struct Delivery {
+    idx: usize,
+    generation: u64,
+    video_node: usize,
+    /// The pump has to end, with this.
+    over: Option<Result<(), UvcError>>,
+}
+
+impl Delivery {
+    /// The stream has come to what `decoder` has counted, unless it has ended meanwhile.
+    fn count(&self, decoder: &Decoder) {
+        let goes_on = {
+            let devices = UVC_DEVICES.lock();
+            let device = devices.get(self.idx).filter(|device| !device.detached);
+            device.is_some_and(|device| {
+                device.stream_generation == self.generation && !device.capture_stop_requested
+            })
+        };
+        if goes_on {
+            narf_drivers_video::stream_stats::count(self.video_node, decoder.totals());
+        }
+    }
+
+    /// The transfer that completed `frame` may have straddled STREAMOFF (or a
+    /// whole stream toggle): it is dropped then rather than delivered into the
+    /// successor stream's reset queues.
+    fn frame(&mut self, frame: &Frame) {
+        if self.over.is_some() {
+            return;
+        }
+        if take_pump_exit_request(self.idx, self.generation) {
+            self.over = Some(Ok(()));
+            return;
+        }
+        match narf_drivers_video::devfs_bridge::get_device(self.video_node) {
+            Some(device) => {
+                let mut device = device.lock();
+                device.deliver(&frame.data, frame.sequence, frame.timestamp, frame.damaged);
+            }
+            None => self.over = Some(Err(UvcError::CaptureFailed)),
+        }
+    }
+}
+
+/// What `uvc_alloc_urb_buffers` has the log say without memory for packets of `len` bytes.
+fn no_buffers(len: usize) {
+    narf_drivers_video::uvc_dbg!(
+        Video,
+        "Failed to allocate URB buffers ({len} bytes per packet)"
+    );
+}
+
+/// The same once there are `count` buffers for transfers of `len` bytes.
+fn has_buffers(count: usize, endpoint: &UvcStreamingEndpoint, len: usize) {
+    let packet = match endpoint.transport {
+        UvcStreamingTransport::Isochronous => len,
+        UvcStreamingTransport::Bulk => usize::from(endpoint.max_packet_size),
+    };
+    let packet = packet.max(1);
+    narf_drivers_video::uvc_dbg!(
+        Video,
+        "Allocated {count} URB buffers of {}x{packet} bytes each",
+        len.div_ceil(packet)
+    );
+}
+
+/// What the log is told of a packet that the controller lost (`uvc_video_decode_isoc`).
+fn tell_lost(host: &impl narf_drivers_video::uvc::Host, error: crate::xhci::XhciError) {
+    if host.traces(narf_drivers_video::trace::Flag::Frame) {
+        let status = -transfer_errno(error);
+        host.say(false, format_args!("USB isochronous frame lost ({status})"));
+    }
+}
+
+/// A buffer for a transfer of `len` bytes, which may be a lot.
+fn receive_buffer(len: usize) -> Result<Vec<u8>, UvcError> {
+    let mut buffer = Vec::new();
+    if buffer.try_reserve_exact(len).is_err() {
+        no_buffers(len);
+        return Err(UvcError::NoMemory);
+    }
+    buffer.resize(len, 0);
+    Ok(buffer)
+}
+
+/// Let some service intervals pass while every packet is lost.
+async fn rest_after_errors() {
+    narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await;
+}
+
 /// Transport-generic core of the capture pump, running under the
 /// stream `generation` it was spawned for.
 ///
@@ -2046,7 +2621,7 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
     transport: &T,
     generation: u64,
 ) -> Result<(), UvcError> {
-    let (slot_id, endpoint, video_node, reassembly, controller, hub_port) = {
+    let (slot_id, endpoint, video_node, config, controller, hub_port) = {
         let devices = UVC_DEVICES.lock();
         let device = devices
             .get(idx)
@@ -2056,21 +2631,27 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
             device.slot_id,
             device.active_stream.ok_or(UvcError::NoStreamingEndpoint)?,
             device.video_node,
-            // Snapshot the negotiated stream parameters with the
-            // endpoint: the reassembler completes stream-based
-            // segments on buffer fullness at the negotiated
-            // dwMaxVideoFrameSize and caps accumulation there (#1334).
-            // A stream negotiated before this lane (or a fixture pump
-            // with no negotiation on record) yields the legacy
-            // config, so the pump behaves exactly as before.
-            device.reassembly_config(),
+            // What the frames of the negotiated stream look like. Without a
+            // negotiation on record they have no size, and end by FID and EOF.
+            device.decoder_config(),
             device.controller,
             device.hub_port,
         )
     };
-    let packet_size = usize::try_from(endpoint.max_payload_size)
-        .unwrap_or(4096)
-        .clamp(1, 4096);
+    let config = match narf_drivers_video::devfs_bridge::get_device(video_node) {
+        Some(device) => config.within(device.lock().longest_buffer()),
+        None => return Err(UvcError::CaptureFailed),
+    };
+    let packet_size = match endpoint.transport {
+        // A payload, which is all that a service interval carries.
+        UvcStreamingTransport::Isochronous => usize::try_from(endpoint.max_payload_size)
+            .unwrap_or(crate::xhci::burst::MAX_INTERVAL)
+            .clamp(1, crate::xhci::burst::MAX_INTERVAL),
+        UvcStreamingTransport::Bulk => {
+            let packet = u32::from(endpoint.max_packet_size);
+            bulk_transfer_len(config.max_payload, packet, MAX_TRANSFER)
+        }
+    };
     // #808: isochronous streams run pipelined when the transport can
     // serve concurrent transfers; bulk streams and depth-1 transports
     // stay on the single-shot loop below.
@@ -2084,15 +2665,26 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
             slot_id,
             endpoint,
             video_node,
-            reassembly,
+            config,
             controller,
             hub_port,
             packet_size,
         )
         .await;
     }
-    let mut packet = alloc::vec![0u8; packet_size];
-    let mut reassembler = UvcFrameReassembler::with_config(reassembly);
+    let mut packet = receive_buffer(packet_size)?;
+    has_buffers(1, &endpoint, packet_size);
+    let mut decoder = Decoder::new(config);
+    let host = PumpHost {
+        transport,
+        video_node,
+    };
+    let mut delivery = Delivery {
+        idx,
+        generation,
+        video_node,
+        over: None,
+    };
     let mut consecutive_errors = 0u8;
 
     loop {
@@ -2100,7 +2692,7 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
             return Ok(());
         }
         // Bulk transfers carry the same UVC payload header framing
-        // as isochronous packets, so both feed the same reassembler
+        // as isochronous packets, so both feed the same decoder
         // below; only the receive call differs.
         let transfer = match endpoint.transport {
             UvcStreamingTransport::Isochronous => {
@@ -2121,28 +2713,46 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
                 if let Some((hub_slot, port)) = hub_port {
                     crate::attach::mark_port_activity(controller, hub_slot, port);
                 }
-                if reassembler.push(&packet[..received]) == ReassemblerOutcome::FrameComplete {
-                    let frame = reassembler.take_frame();
-                    // The transfer that completed this frame may
-                    // have straddled STREAMOFF (or a whole stream
-                    // toggle): re-check before delivering, and drop
-                    // the frame rather than deliver it into the
-                    // successor stream's reset queues.
-                    if take_pump_exit_request(idx, generation) {
-                        return Ok(());
+                let data = packet.get(..received).unwrap_or(&packet);
+                let mut done = |frame: Frame| delivery.frame(&frame);
+                match endpoint.transport {
+                    UvcStreamingTransport::Isochronous => {
+                        decoder.packet(data, &host, &mut done);
                     }
-                    let device = narf_drivers_video::devfs_bridge::get_device(video_node)
-                        .ok_or(UvcError::CaptureFailed)?;
-                    device.lock().deliver_frame(frame);
+                    UvcStreamingTransport::Bulk => {
+                        decoder.transfer(data, packet_size, &host, &mut done);
+                    }
+                }
+                delivery.count(&decoder);
+                if let Some(result) = delivery.over {
+                    return result;
                 }
             }
-            Ok(_) => narf_scheduler::yield_now().await,
-            Err(_) => {
-                consecutive_errors = consecutive_errors.saturating_add(1);
-                if consecutive_errors >= 8 {
-                    return Err(UvcError::CaptureFailed);
+            // Nothing to send, or the end of a payload that filled the
+            // transfers before.
+            Ok(_) => {
+                if endpoint.transport == UvcStreamingTransport::Bulk {
+                    let mut done = |frame: Frame| delivery.frame(&frame);
+                    decoder.transfer(&[], packet_size, &host, &mut done);
+                    if let Some(result) = delivery.over {
+                        return result;
+                    }
                 }
                 narf_scheduler::yield_now().await;
+            }
+            Err(error) => {
+                if endpoint.transport == UvcStreamingTransport::Isochronous {
+                    tell_lost(&host, error);
+                }
+                decoder.lost();
+                consecutive_errors = consecutive_errors.saturating_add(1);
+                if consecutive_errors < MAX_ERRORS {
+                    narf_scheduler::yield_now().await;
+                } else if endpoint.transport == UvcStreamingTransport::Bulk {
+                    return Err(UvcError::CaptureFailed);
+                } else {
+                    rest_after_errors().await;
+                }
             }
         }
     }
@@ -2157,7 +2767,7 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
 /// round-robin with a no-op waker (the btrfs `noop_waker` idiom:
 /// the futures here are IRQ/self-waking, and the loop re-polls
 /// after every `yield_now`, so no wake is ever lost) and feeding
-/// completed packets to the reassembler strictly in submission
+/// completed packets to the decoder strictly in submission
 /// order. Only the ring head is ever consumed, so a late packet
 /// can never overtake an earlier one and frames complete in order.
 ///
@@ -2181,9 +2791,8 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
 /// is fed, and when no transfer completed, before yielding — so a
 /// stale pump consumes its in-flight completion (never leaving it
 /// queued for the successor stream) and still exits promptly with
-/// no traffic. Errors count in consumption order;
-/// eight consecutive errors end the pump with `CaptureFailed`,
-/// same as the single-shot loop.
+/// no traffic. A lost packet damages its frame and never ends the
+/// stream (`uvc_video_decode_isoc`).
 #[allow(clippy::too_many_arguments)] // pump context: identity + negotiated config + hub accounting.
 async fn pump_video_frames_pipelined<T: UvcTransport>(
     idx: usize,
@@ -2192,7 +2801,7 @@ async fn pump_video_frames_pipelined<T: UvcTransport>(
     slot_id: u8,
     endpoint: UvcStreamingEndpoint,
     video_node: usize,
-    reassembly: ReassemblyConfig,
+    config: DecoderConfig,
     controller: u8,
     hub_port: Option<(u8, u8)>,
     packet_size: usize,
@@ -2206,8 +2815,11 @@ async fn pump_video_frames_pipelined<T: UvcTransport>(
 
     // One owned packet buffer per ring slot, handed to the
     // owned-buffer receive on launch and returned with the result.
-    let mut bufs: [Option<Vec<u8>>; ISOC_DEPTH] =
-        core::array::from_fn(|_| Some(alloc::vec![0u8; packet_size]));
+    let mut bufs: [Option<Vec<u8>>; ISOC_DEPTH] = [None, None, None, None];
+    for slot in bufs.iter_mut().take(depth) {
+        *slot = Some(receive_buffer(packet_size)?);
+    }
+    has_buffers(depth, &endpoint, packet_size);
     /// One isochronous completion: the buffer back with its transfer result.
     type IsochResult = (Vec<u8>, Result<usize, crate::xhci::XhciError>);
     type IsochFut<'a> =
@@ -2215,13 +2827,17 @@ async fn pump_video_frames_pipelined<T: UvcTransport>(
     let mut in_flight: [Option<IsochFut<'_>>; ISOC_DEPTH] = [None, None, None, None];
     let mut completed: [Option<IsochResult>; ISOC_DEPTH] = [None, None, None, None];
     let mut head = 0usize;
-    // Same negotiated completion/cap config as the single-shot
-    // loop: a stream-based stream completes on buffer fullness at
-    // the negotiated dwMaxVideoFrameSize (#1334), and a bounded
-    // frame-based stream caps accumulation there. The legacy
-    // default config completes a stream-based segment that signals
-    // neither FID nor EOF only at `MAX_FRAME_BYTES`.
-    let mut reassembler = UvcFrameReassembler::with_config(reassembly);
+    let mut decoder = Decoder::new(config);
+    let host = PumpHost {
+        transport,
+        video_node,
+    };
+    let mut delivery = Delivery {
+        idx,
+        generation,
+        video_node,
+        over: None,
+    };
     let mut consecutive_errors = 0u8;
 
     loop {
@@ -2264,7 +2880,7 @@ async fn pump_video_frames_pipelined<T: UvcTransport>(
             }
         }
         // Consume the ring head — and only the head — so packets
-        // feed the reassembler in submission order.
+        // feed the decoder in submission order.
         let Some((buf, result)) = completed[head].take() else {
             // No completion yet: the exit check lives here, after
             // the poll, rather than at the loop top. A stale pump
@@ -2305,18 +2921,20 @@ async fn pump_video_frames_pipelined<T: UvcTransport>(
                 // Clamp, don't trust: a transport reporting more
                 // bytes than its buffer held must not panic the pump.
                 let n = received.min(buf.len());
-                if reassembler.push(&buf[..n]) == ReassemblerOutcome::FrameComplete {
-                    let frame = reassembler.take_frame();
-                    let device = narf_drivers_video::devfs_bridge::get_device(video_node)
-                        .ok_or(UvcError::CaptureFailed)?;
-                    device.lock().deliver_frame(frame);
+                let mut done = |frame: Frame| delivery.frame(&frame);
+                decoder.packet(&buf[..n], &host, &mut done);
+                delivery.count(&decoder);
+                if let Some(result) = delivery.over {
+                    return result;
                 }
             }
             Ok(_) => {}
-            Err(_) => {
+            Err(error) => {
+                tell_lost(&host, error);
+                decoder.lost();
                 consecutive_errors = consecutive_errors.saturating_add(1);
-                if consecutive_errors >= 8 {
-                    return Err(UvcError::CaptureFailed);
+                if consecutive_errors >= MAX_ERRORS {
+                    rest_after_errors().await;
                 }
             }
         }
@@ -2346,7 +2964,7 @@ fn noop_waker() -> core::task::Waker {
 
 /// Pull one video transfer from the bound UVC device: one iso-IN
 /// packet on an isochronous stream, one bulk-IN transfer on a bulk
-/// stream. Caller feeds it into a [`UvcFrameReassembler`] to
+/// stream. Caller feeds it into a [`Decoder`] to
 /// stitch payloads back into whole frames. Returns the byte count.
 pub fn capture_one_packet(idx: usize, out: &mut [u8]) -> Result<usize, UvcError> {
     let (slot_id, endpoint) = {
@@ -2421,7 +3039,6 @@ fn detach_matching_uvc(matches: impl Fn(&UvcDevice) -> bool) {
             device.suspended_stream = None;
             device.formats = Vec::new();
             device.streaming_endpoints = Vec::new();
-            device.controls = Vec::new();
             nodes.push(device.video_node);
         }
         nodes
@@ -2442,14 +3059,84 @@ fn detach_matching_uvc(matches: impl Fn(&UvcDevice) -> bool) {
 
 /// Linux errno values (asm-generic) returned through the stream hooks.
 const ERRNO_EIO: i64 = 5;
+const ERRNO_ENOMEM: i64 = 12;
 const ERRNO_EBUSY: i64 = 16;
 const ERRNO_ENODEV: i64 = 19;
+const ERRNO_EPIPE: i64 = 32;
+const ERRNO_ETIMEDOUT: i64 = 110;
 
 fn uvc_errno(error: UvcError) -> i64 {
     match error {
         UvcError::NotVideo => ERRNO_ENODEV,
         UvcError::AlreadyStreaming => ERRNO_EBUSY,
+        UvcError::NoMemory => ERRNO_ENOMEM,
         _ => ERRNO_EIO,
+    }
+}
+
+/// A camera of the built-in driver, for those who listen to it: its registry
+/// indices, one for each node.
+struct ListenedCamera(Vec<usize>);
+
+impl ListenedCamera {
+    /// Its live controller, and its slot there.
+    fn place(&self) -> Option<(alloc::sync::Arc<crate::xhci::Xhci>, u8)> {
+        let idx = *self.0.first()?;
+        let slot = {
+            let devices = UVC_DEVICES.lock();
+            let device = devices.get(idx).filter(|device| !device.detached)?;
+            device.slot_id
+        };
+        Some((controller_of(idx)?, slot))
+    }
+}
+
+impl crate::uvc_status::Camera for ListenedCamera {
+    type Transfer = crate::xhci::BulkToken;
+
+    fn nodes(&self) -> Option<Vec<usize>> {
+        self.place()?;
+        let devices = UVC_DEVICES.lock();
+        let nodes = self.0.iter().filter_map(|idx| devices.get(*idx));
+        Some(nodes.map(|device| device.video_node).collect())
+    }
+
+    async fn begin(
+        &self,
+        endpoint: crate::xhci::EndpointConfig,
+        len: usize,
+    ) -> Option<Self::Transfer> {
+        let (controller, slot) = self.place()?;
+        let generation = controller.device_generation(slot)?;
+        let dci = endpoint.dci();
+        // As a rule it is there since the camera was bound.
+        if controller.endpoint_kind(slot, generation, dci).is_none() {
+            let endpoints = [endpoint];
+            let there = UvcTransport::configure_endpoints(&*controller, slot, &endpoints);
+            let _ = there.await;
+        }
+        for _ in 0..crate::uvc_status::OPEN_TRIES {
+            if let Ok(transfer) = controller.begin_interrupt_in(slot, dci, generation, len) {
+                return Some(transfer);
+            }
+            narf_time::sleep_ms(1).await;
+        }
+        None
+    }
+
+    fn hear(&self, transfer: &Self::Transfer, status: &mut [u8]) -> Result<Option<usize>, ()> {
+        let (controller, _) = self.place().ok_or(())?;
+        controller.poll_bulk_in(transfer, status).map_err(|_| ())
+    }
+
+    async fn stop(&self, transfer: Self::Transfer) {
+        if let Some((controller, _)) = self.place() {
+            let _ = controller.retire_bulk(&transfer).await;
+        }
+    }
+
+    async fn close(&self, _dci: u8) {
+        // It goes with the slot.
     }
 }
 
@@ -2566,7 +3253,13 @@ fn video_stream_start(
 fn video_stream_stop(node: usize) -> narf_drivers_video::v4l2_ioctl::StreamHookFuture {
     Box::pin(async move {
         match uvc_index_for_video_node(node).and_then(controller_of) {
-            Some(controller) => stream_stop_with(&*controller, node).await,
+            Some(controller) => {
+                let stopped = stream_stop_with(&*controller, node).await;
+                if let Some(idx) = uvc_index_for_video_node(node) {
+                    pump_ended(idx).await;
+                }
+                stopped
+            }
             None => {
                 // Controller is gone, so the device is too: only the
                 // software teardown remains.
@@ -2594,40 +3287,55 @@ pub fn video_stream_ops() -> narf_drivers_video::v4l2_ioctl::StreamOps {
     }
 }
 
-// ── V4L2 control hooks (VIDIOC_G/S_CTRL composition, #809) ────────────
+// ── Requests to the units of a camera (VIDIOC_G/S_CTRL, #809) ─────────
 //
-// Installed on the bound device's /dev/video<N> node at bind time
-// (see `try_bind_video_already_addressed`). The V4L2 layer awaits
-// `get`/`set` before reporting a value, so a failed transfer fails
-// the ioctl instead of echoing a cached value the hardware never
-// took.
+// The V4L2 layer waits for the camera before it reports a value, so a failed
+// transfer fails the ioctl instead of echoing a value the hardware never took.
 
-fn video_control_get(node: usize, id: u32) -> narf_drivers_video::v4l2_ioctl::ControlHookFuture {
-    Box::pin(async move {
-        let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
-        let controller = controller_of(idx).ok_or(ERRNO_ENODEV)?;
-        control_get_with(&*controller, node, id).await
-    })
-}
-
-fn video_control_set(
+/// Transport-generic request to a unit of the camera of
+/// `/dev/video<node>` ([`crate::uvc_xu::query`]).
+pub async fn unit_query_with<T: UvcTransport>(
+    transport: &T,
     node: usize,
-    id: u32,
-    value: i32,
-) -> narf_drivers_video::v4l2_ioctl::ControlHookFuture {
-    Box::pin(async move {
-        let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
-        let controller = controller_of(idx).ok_or(ERRNO_ENODEV)?;
-        control_set_with(&*controller, node, id, value).await
-    })
+    request: u8,
+    unit: u8,
+    selector: u8,
+    data: Vec<u8>,
+) -> Result<Vec<u8>, i64> {
+    let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
+    let (slot_id, interface) = {
+        let devices = UVC_DEVICES.lock();
+        let device = devices.get(idx).filter(|device| !device.detached);
+        let device = device.ok_or(ERRNO_ENODEV)?;
+        (device.slot_id, device.vc_iface)
+    };
+    let pipe = UvcPipe {
+        transport,
+        slot_id,
+        interface,
+    };
+    crate::uvc_xu::query(&pipe, request, unit, selector, data).await
 }
 
-/// The [`narf_drivers_video::v4l2_ioctl::ControlOps`] installed on every
-/// UVC-bound `/dev/video<N>` node.
-pub fn video_control_ops() -> narf_drivers_video::v4l2_ioctl::ControlOps {
-    narf_drivers_video::v4l2_ioctl::ControlOps {
-        get: video_control_get,
-        set: video_control_set,
+/// The units of the camera of `/dev/video<video_node>`.
+#[derive(Debug)]
+struct CameraUnits {
+    video_node: usize,
+    units: Vec<ExtensionUnit>,
+}
+
+impl ExtensionUnits for CameraUnits {
+    fn units(&self) -> Vec<ExtensionUnit> {
+        self.units.clone()
+    }
+
+    fn query(&self, request: u8, unit: u8, selector: u8, data: Vec<u8>) -> UnitHookFuture {
+        let node = self.video_node;
+        Box::pin(async move {
+            let idx = uvc_index_for_video_node(node).ok_or(ERRNO_ENODEV)?;
+            let controller = controller_of(idx).ok_or(ERRNO_ENODEV)?;
+            unit_query_with(&*controller, node, request, unit, selector, data).await
+        })
     }
 }
 
@@ -2723,15 +3431,15 @@ pub(crate) async fn suspend_uvc_port(
 ) -> crate::class_registry::SuspendOutcome {
     use crate::class_registry::SuspendOutcome;
     let devices = UVC_DEVICES.lock();
-    let Some(device) = devices.iter().find(|d| {
+    let own = devices.iter().filter(|d| {
         !d.detached && d.controller == controller && d.hub_port == Some((hub_slot, port))
-    }) else {
-        return SuspendOutcome::NotMine;
-    };
-    if device.active_stream.is_some() {
-        SuspendOutcome::ParkFailed
-    } else {
-        SuspendOutcome::Parked
+    });
+    let streams: Vec<bool> = own.map(|d| d.active_stream.is_some()).collect();
+    match streams[..] {
+        [] => SuspendOutcome::NotMine,
+        // One of the camera's nodes is enough.
+        _ if streams.contains(&true) => SuspendOutcome::ParkFailed,
+        _ => SuspendOutcome::Parked,
     }
 }
 
@@ -3078,236 +3786,11 @@ pub use narf_drivers_video::uvc::commit::{
     ProbeCommitError, VsProbeCommit, FRAMING_EOF, FRAMING_FID, FRAMING_RESERVED_MASK,
 };
 
+use narf_drivers_video::uvc::negotiate::bulk_transfer_len;
 pub use narf_drivers_video::uvc::negotiate::negotiated_frame_limit;
-use narf_drivers_video::uvc::payload::append_within;
 pub use narf_drivers_video::uvc::payload::MAX_FRAME_BYTES;
 
-/// How a reassembler completes frames and bounds its buffer.
-///
-/// Mirror of `narf_drivers_video::uvc::payload::ReassemblyConfig`:
-/// the default is the legacy frame-based machine (FID/EOF completion,
-/// no bound but [`MAX_FRAME_BYTES`]). A stream-based stream
-/// configures the negotiated `dwMaxVideoFrameSize` bound plus
-/// `bmFramingInfo`, so segments complete on buffer fullness (UVC 1.5
-/// §2.4.3.7) when the device sends no usable FID/EOF. A frame-based stream may also configure
-/// a bound: the FID/EOF machine is unchanged and the bound acts as a
-/// safety net (length completion + cap) if EOF is lost.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct ReassemblyConfig {
-    /// Negotiated `dwMaxVideoFrameSize` in bytes: the maximum frame
-    /// (frame-based) or codec-specific segment (stream-based) size.
-    /// The camera chooses it, so it counts up to [`MAX_FRAME_BYTES`], and
-    /// 0 stands for that.
-    pub max_frame_size: u32,
-    /// True for `VS_FORMAT_STREAM_BASED` streams.
-    pub stream_based: bool,
-    /// Negotiated `bmFramingInfo` (D0 = FID required, D1 = EOF may be
-    /// present). Consulted only when `stream_based` is true — for
-    /// known frame-based formats the field is ignored (§4.3.1.1).
-    pub framing_info: u8,
-}
-
-impl ReassemblyConfig {
-    /// The length at which a frame is complete, marked so or not.
-    pub fn frame_limit(&self) -> usize {
-        match self.max_frame_size {
-            0 => MAX_FRAME_BYTES as usize,
-            size => size.min(MAX_FRAME_BYTES) as usize,
-        }
-    }
-
-    /// Stream-based configuration: complete on buffer fullness at
-    /// `max_frame_size`, honour FID/EOF only per `framing_info`.
-    pub fn stream_based(max_frame_size: u32, framing_info: u8) -> Self {
-        Self {
-            max_frame_size,
-            stream_based: true,
-            framing_info,
-        }
-    }
-
-    /// Frame-based configuration with a bound: the FID/EOF machine
-    /// plus length completion and the cap at `max_frame_size`.
-    pub fn bounded(max_frame_size: u32) -> Self {
-        Self {
-            max_frame_size,
-            stream_based: false,
-            framing_info: 0,
-        }
-    }
-}
-
-// ── Frame reassembler ──────────────────────────────────────────────
-//
-// Drives a sequence of iso payloads through the FID/EOF state
-// machine to reassemble whole frames. The xHCI iso ring delivers
-// one payload per packet; this reassembler accumulates them into
-// a single buffer and yields a complete frame on EOF.
-//
-// Frame-based formats (uncompressed, MJPEG, DV) and
-// temporally-encoded formats (H.264, VP8 — `VS_FORMAT_FRAME_BASED`)
-// share this machine: the §2.4.3.3 header is identical and frame
-// boundaries come from the FID toggle with EOF completion
-// (§2.4.3.7). The payload-specific D4 bit and the STI/intra-coded
-// bit are decoded on the header but do not drive completion.
-//
-// Stream-based formats (`VS_FORMAT_STREAM_BASED`) use the same
-// machine with a [`ReassemblyConfig`]: FID/EOF are honoured only
-// when the negotiated `bmFramingInfo` says they are meaningful, and
-// a segment completes when the accumulated payload reaches the
-// negotiated `dwMaxVideoFrameSize` (buffer-fullness completion,
-// §2.4.3.7) — so a stream that signals neither bit still completes
-// frames instead of growing the buffer without bound. The bound
-// also caps accumulation in every mode (see [`push`](UvcFrameReassembler::push)).
-
-#[derive(Debug)]
-pub struct UvcFrameReassembler {
-    /// In-flight frame buffer.
-    pub buffer: Vec<u8>,
-    /// Current frame's FID bit. New frames flip this.
-    pub current_fid: bool,
-    /// True if any payload in the current frame had BFH.ERR set —
-    /// drop on EOF.
-    pub frame_errored: bool,
-    /// The current frame ended at its limit, delivered or dropped. What the
-    /// camera still sends of it, up to an EOF or the next FID, is not another
-    /// frame.
-    pub frame_over: bool,
-    /// Sequence number incremented on each completed frame.
-    pub frames_completed: u64,
-    /// Total frames dropped due to error since creation.
-    pub frames_dropped: u64,
-    /// Completion / cap configuration (default: legacy FID/EOF
-    /// machine, bounded by [`MAX_FRAME_BYTES`] alone).
-    pub config: ReassemblyConfig,
-    /// Payload bytes dropped because a push would have grown the
-    /// buffer past `config.frame_limit()`.
-    pub bytes_dropped_overflow: u64,
-}
-
-impl UvcFrameReassembler {
-    pub fn new() -> Self {
-        Self::with_config(ReassemblyConfig::default())
-    }
-
-    /// Build a reassembler with an explicit completion/cap config.
-    pub fn with_config(config: ReassemblyConfig) -> Self {
-        Self {
-            buffer: Vec::new(),
-            current_fid: false,
-            frame_errored: false,
-            frame_over: false,
-            frames_completed: 0,
-            frames_dropped: 0,
-            config,
-            bytes_dropped_overflow: 0,
-        }
-    }
-
-    /// What the reassembler did with the just-pushed packet.
-    ///
-    /// Completion, in order: a meaningful EOF; the accumulation
-    /// reaching `config.frame_limit()` (buffer-fullness completion,
-    /// the stream-based rule when the device signals no boundary);
-    /// a meaningful FID flip, which drops any partial frame and
-    /// starts a new one. The append is clamped to the remaining room:
-    /// the buffer never exceeds the limit, and the bytes beyond it are
-    /// dropped (counted in `bytes_dropped_overflow`). A stream-based
-    /// segment completes there and the next one starts. Any other
-    /// frame that has bytes beyond the limit is dropped like an errored
-    /// one (`uvc_video_decode_data`), and so is a frame there is no
-    /// memory for.
-    pub fn push(&mut self, packet: &[u8]) -> ReassemblerOutcome {
-        let hdr = match UvcPayloadHeader::parse(packet) {
-            Ok(h) => h,
-            Err(_) => return ReassemblerOutcome::Skipped,
-        };
-        let payload = &packet[hdr.length as usize..];
-        // In stream-based mode FID/EOF are meaningful only when the
-        // negotiated bmFramingInfo says so (Stream Based Payload 1.5
-        // §2.1; core §4.3.1.1). For known frame-based formats the
-        // field is ignored, so both bits are always meaningful there.
-        let fid_meaningful =
-            !self.config.stream_based || self.config.framing_info & FRAMING_FID != 0;
-        let eof_meaningful =
-            !self.config.stream_based || self.config.framing_info & FRAMING_EOF != 0;
-        // FID flip means we're entering a new frame — drop the
-        // in-flight buffer (it never saw EOF).
-        if fid_meaningful && hdr.fid() != self.current_fid {
-            self.buffer.clear();
-            self.frame_errored = false;
-            self.frame_over = false;
-            self.current_fid = hdr.fid();
-        }
-        let eof = eof_meaningful && hdr.is_eof();
-        if self.frame_over {
-            self.bytes_dropped_overflow += payload.len() as u64;
-            self.frame_over = !eof;
-            return ReassemblerOutcome::Appended;
-        }
-        if hdr.is_error() {
-            self.frame_errored = true;
-        }
-        let limit = self.config.frame_limit();
-        let take = payload.len().min(limit.saturating_sub(self.buffer.len()));
-        if take < payload.len() {
-            self.bytes_dropped_overflow += (payload.len() - take) as u64;
-            // A segment of a stream may end anywhere; a picture that has
-            // more than it can have is a broken one.
-            self.frame_errored |= !self.config.stream_based;
-        }
-        if !append_within(&mut self.buffer, &payload[..take], limit) {
-            self.buffer = Vec::new();
-            self.frame_errored = true;
-        }
-
-        let full = self.buffer.len() >= limit;
-        if eof || full {
-            self.frame_over = !eof && !self.config.stream_based;
-            if self.frame_errored {
-                self.buffer.clear();
-                self.frame_errored = false;
-                self.frames_dropped += 1;
-                return ReassemblerOutcome::Errored;
-            }
-            // An EOF with nothing before it ends no frame
-            // (`uvc_video_decode_end`).
-            if !self.buffer.is_empty() {
-                self.frames_completed += 1;
-                return ReassemblerOutcome::FrameComplete;
-            }
-        }
-        ReassemblerOutcome::Appended
-    }
-
-    /// Take ownership of the just-completed frame buffer, leaving
-    /// the reassembler ready for the next one.
-    pub fn take_frame(&mut self) -> Vec<u8> {
-        let mut out = Vec::new();
-        core::mem::swap(&mut out, &mut self.buffer);
-        out
-    }
-}
-
-impl Default for UvcFrameReassembler {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// What [`UvcFrameReassembler::push`] did with a packet.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum ReassemblerOutcome {
-    /// Packet bytes appended to the in-flight buffer, or left out as the
-    /// rest of a frame that is over; no frame completed.
-    Appended,
-    /// EOF saw a clean frame — buffer has a full frame ready.
-    FrameComplete,
-    /// EOF saw an error somewhere — buffer was dropped.
-    Errored,
-    /// Packet header didn't parse — skipped (logged + dropped).
-    Skipped,
-}
+pub use narf_drivers_video::uvc::payload::ReassemblyConfig;
 
 pub static UVC_MATCH: [crate::class_registry::UsbClassMatch; 1] =
     [crate::class_registry::UsbClassMatch::class_only(

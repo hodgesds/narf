@@ -211,6 +211,7 @@ fn send(dev: &iface::NetIfaceSnapshot, tag: u8, priority: u32) -> Result<(), ()>
             priority,
             rx_queue: None,
             edt_ns: 0,
+            ..Default::default()
         },
     )
 }
@@ -1251,6 +1252,7 @@ fn txq_qdisc_counts_tso_segments() -> TestResult {
         priority: 0,
         rx_queue: None,
         edt_ns: 0,
+        ..Default::default()
     };
     let bypass = dev.xmit_meta_info(&big, tso, info);
     let after_bypass = q.qdisc_stats();
@@ -1407,6 +1409,7 @@ fn send_edt(dev: &iface::NetIfaceSnapshot, tag: u8, priority: u32, edt_ns: u64) 
             priority,
             rx_queue: None,
             edt_ns,
+            ..Default::default()
         },
     )
 }
@@ -1882,6 +1885,7 @@ fn tx_skb_udp_carries_so_priority() -> TestResult {
                     priority: 5,
                     rx_queue: None,
                     edt_ns: 0,
+                    ..Default::default()
                 }),
         "the datagram's skb->priority did not reach netdev_core_pick_tx"
     );
@@ -1969,6 +1973,7 @@ fn tx_skb_forward_keeps_rx_queue_and_tos_priority() -> TestResult {
                     priority: 6,
                     rx_queue: Some(3),
                     edt_ns: 0,
+                    ..Default::default()
                 }),
         "the forwarded frame lost its RX queue or TOS priority"
     );
@@ -2045,6 +2050,7 @@ fn tx_skb_info_reaches_the_send_hook() -> TestResult {
         priority: 5,
         rx_queue: Some(2),
         edt_ns: 0,
+        ..Default::default()
     };
     let r = [
         dev.xmit_meta_info(&frame(1), crate::TxMeta::plain(), info),

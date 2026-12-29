@@ -77,6 +77,8 @@ enum Body {
 pub struct DebugFile {
     mode: u16,
     size: u64,
+    /// See [`DebugFile::at_open`].
+    at_open: bool,
     body: Body,
 }
 
@@ -101,6 +103,7 @@ impl DebugFile {
         Self {
             mode,
             size: 0,
+            at_open: false,
             body: Body::Text {
                 show: Some(Show::Sync(shared_box(move || {
                     show.text(|show| {
@@ -123,6 +126,7 @@ impl DebugFile {
         Self {
             mode,
             size: 0,
+            at_open: false,
             body: Body::Text {
                 show: Some(Show::Async(shared_box(move || {
                     show.text_async(|show| show())
@@ -140,6 +144,7 @@ impl DebugFile {
         Self {
             mode,
             size: 0,
+            at_open: false,
             body: Body::Text {
                 show: None,
                 store: Some(published::store(store)),
@@ -156,11 +161,19 @@ impl DebugFile {
         Self {
             mode,
             size,
+            at_open: false,
             body: Body::Binary {
                 read: published::read(read),
                 write: None,
             },
         }
+    }
+
+    /// A file of [`Self::show`] whose text is made when it is opened, and stays what it
+    /// was then for that open (an `.open` that keeps the text in `private_data`).
+    pub fn at_open(mut self) -> Self {
+        self.at_open = true;
+        self
     }
 
     /// Give a text file a write handler.
@@ -190,6 +203,7 @@ struct FileNode {
     ino: u64,
     mode: u16,
     size: u64,
+    at_open: bool,
     /// Who is in a callback of `body` (`debugfs_fsdata::active_users`).
     gate: CallbackGate,
     body: Body,
@@ -426,6 +440,7 @@ impl DebugDir {
             ino: super::alloc_ino(),
             mode: file.mode & 0o7777,
             size: file.size,
+            at_open: file.at_open,
             gate: CallbackGate::new(),
             body: file.body,
         });
@@ -610,7 +625,7 @@ struct OpenFile {
 
 impl OpenFile {
     async fn rendered(&self, offset: u64) -> Result<Arc<String>, FsError> {
-        let cached = if offset == 0 {
+        let cached = if offset == 0 && !self.node.at_open {
             None
         } else {
             self.text.lock().clone()
@@ -648,6 +663,21 @@ impl FileOps for OpenFile {
     }
     fn inode_attrs(&self) -> crate::InodeAttrs {
         super::attrs()
+    }
+    /// The text of a file of [`DebugFile::at_open`] is made here.
+    fn open_instance_checked(&self, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
+        let show = match &self.node.body {
+            Body::Text {
+                show: Some(Show::Sync(show)),
+                ..
+            } if self.node.at_open => show,
+            _ => return Ok(None),
+        };
+        let text = Arc::new(self.node.run(show)?);
+        Ok(Some(TcbArc::new(OpenFile {
+            node: self.node.clone(),
+            text: IrqSafeSpinLock::new(Some(text)),
+        })))
     }
     fn read<'a>(&'a self, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         if let Body::Binary { read, .. } = &self.node.body {

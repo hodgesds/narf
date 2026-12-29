@@ -7,7 +7,9 @@
 //! `/proc/net/udp`.
 
 use super::*;
-use narf_net::netlink_diag::{UdpDiagRecord, UserUdpPlace, UserUdpSockets, AF_INET, AF_INET6};
+use narf_net::netlink_diag::{
+    DiagTraits, UdpDiagRecord, UserUdpPlace, UserUdpSockets, AF_INET, AF_INET6,
+};
 
 /// Bound sockets, each with the place behind it.
 pub(super) type Bound = Vec<(UserUdpPlace, TcbArc<SocketFile>)>;
@@ -66,7 +68,24 @@ pub(super) fn sockets_from(net_ns_id: u64, family: u8, from: UserUdpPlace) -> Us
         .collect()
 }
 
+/// The device that the socket is bound to, and what else a filter may ask.
+fn traits(socket: &SocketFile) -> (u32, DiagTraits) {
+    let port_named = match &*socket.state.lock() {
+        SocketState::InetDgram { port_locked, .. }
+        | SocketState::Inet6Dgram { port_locked, .. } => *port_locked,
+        _ => false,
+    };
+    let options = socket.options.lock();
+    let traits = DiagTraits {
+        port_named,
+        mark: options.ext.mark,
+        cgroup: socket.cgroup_id(),
+    };
+    (options.bindtodevice_index, traits)
+}
+
 fn record4(socket: &SocketFile) -> Option<UdpDiagRecord> {
+    let (ifindex, traits) = traits(socket);
     let socket = inet_dgram::snapshot_of(socket)?;
     // `inet_diag_sockid` carries IPv4 in the first word.
     let widen = |addr: [u8; 4]| {
@@ -85,10 +104,13 @@ fn record4(socket: &SocketFile) -> Option<UdpDiagRecord> {
         uid: socket.uid,
         inode: socket.inode,
         v6only: false,
+        ifindex,
+        traits,
     })
 }
 
 fn record6(socket: &SocketFile) -> Option<UdpDiagRecord> {
+    let (ifindex, traits) = traits(socket);
     let socket = inet6_dgram::snapshot_of(socket)?;
     Some(UdpDiagRecord {
         state: socket.state_code,
@@ -101,5 +123,7 @@ fn record6(socket: &SocketFile) -> Option<UdpDiagRecord> {
         uid: socket.uid,
         inode: socket.inode,
         v6only: socket.v6only,
+        ifindex,
+        traits,
     })
 }

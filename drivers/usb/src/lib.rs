@@ -101,8 +101,13 @@ pub mod usbdev;
 mod usbdev_tests;
 pub mod usbfs;
 pub mod uvc;
+mod uvc_button;
 pub mod uvc_ctrl;
+mod uvc_names;
+mod uvc_params;
 mod uvc_probe;
+mod uvc_status;
+pub mod uvc_xu;
 pub mod wbdi;
 pub mod xhci;
 pub mod xpad;
@@ -111,6 +116,8 @@ pub mod xpad;
 mod e2e_tests;
 #[cfg(test)]
 mod host_test_shims;
+#[cfg(any(feature = "kernel-test", target_arch = "x86_64"))]
+mod ioctl_fixture;
 mod tests;
 
 /// Stage::Subsys initcalls for this driver crate.
@@ -212,6 +219,7 @@ pub fn register_initcalls() {
     });
     narf_init::register(Stage::Subsys, "usb-uvc", || {
         uvc::register_initcalls();
+        uvc_params::register();
         InitResult::Ok
     });
     // UVC suspend/resume (#807): the class suspend hook for the

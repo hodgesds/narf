@@ -5,8 +5,8 @@
 //! Native P2P-device/ROC requests keep their exact source and real WDEV.
 //! No netdev, administrative UP bit or native started receipt is invented.
 use super::*;
-use alloc::sync::Arc;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use core::future::Future;
 use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::DeferredRequest;

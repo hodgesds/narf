@@ -1218,6 +1218,10 @@ impl FileOps for IdmappedFile {
         self.inner.poll_readiness_at(offset)
     }
 
+    fn poll_readiness_for(&self, offset: u64, interest: u32) -> u32 {
+        self.inner.poll_readiness_for(offset, interest)
+    }
+
     fn with_readiness(&self, f: &mut dyn FnMut(&narf_lib::readiness::Readiness)) -> bool {
         self.inner.with_readiness(f)
     }
@@ -1690,6 +1694,10 @@ impl IoctlContext for IdmappedContext<'_> {
 
     fn nonblocking(&self) -> bool {
         self.inner.nonblocking()
+    }
+
+    fn in_compat_syscall(&self) -> bool {
+        self.inner.in_compat_syscall()
     }
 
     fn writable(&self) -> bool {

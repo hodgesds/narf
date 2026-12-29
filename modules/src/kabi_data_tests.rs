@@ -241,6 +241,7 @@ fn smoke_kabi_data_owned_frames_cross_and_come_back() -> TestResult {
                 priority: 6,
                 rx_queue: Some(3),
                 edt_ns: 0,
+                ..Default::default()
             },
         ) == 0,
         SELECTED.load(SeqCst) == (u64::from(SELECT_SKB) << 56) | (3u64 << 48) | (6u64 << 32) | 3,

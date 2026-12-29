@@ -409,11 +409,12 @@ fn scan_files(fds: &mut [PollFd], files: &[Option<(TcbArc<dyn FileOps>, u64)>]) 
                 n_ready += 1;
             }
             Some((o, offset)) => {
-                let mask = o.poll_readiness_at(*offset);
                 // ERR/HUP/NVAL are always returned, even if the caller didn't
                 // ask for them (POSIX).
                 let always = (POLL_ERR | POLL_HUP | POLL_NVAL) as u16;
-                let ready = (mask as u16) & (item.events | always);
+                let interest = item.events | always;
+                let mask = o.poll_readiness_for(*offset, u32::from(interest));
+                let ready = (mask as u16) & interest;
                 item.revents = ready;
                 if ready != 0 {
                     // The scans are used only by paths that immediately
@@ -707,8 +708,9 @@ pub(crate) fn installed_poll_files_ready(task_id: u64) -> bool {
         // `.flatten()` skips the `None` slots — an ignored negative-fd entry
         // (poll skips it), never ready.
         for (ops, offset, events) in files.iter().flatten() {
-            let mask = ops.poll_readiness_at(*offset) as u16;
-            if mask & ((*events as u16) | always) != 0 {
+            let interest = (*events as u16) | always;
+            let mask = ops.poll_readiness_for(*offset, u32::from(interest)) as u16;
+            if mask & interest != 0 {
                 return true;
             }
         }

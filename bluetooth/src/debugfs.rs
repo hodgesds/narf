@@ -17,12 +17,12 @@
 //!   has no ADD_UUID.
 //! - `blocked_keys` (0444): SET_BLOCKED_KEYS' keys with their types, newest
 //!   first.
-//! - `remote_oob` (0400): ADD_REMOTE_OOB_DATA's LE (P-256) data, `present`
-//!   2 and zero P-192 values as `hci_add_remote_oob_data` keeps an LE entry.
+//! - `remote_oob` (0400): ADD_REMOTE_OOB_DATA's data, with which values are
+//!   `present` (1 P-192, 2 P-256) and zeroes for those that are not.
 //! - `use_debug_keys` (0444): `Y` when SET_DEBUG_KEYS has this side pair with
 //!   the debug key pair (`HCI_USE_DEBUG_KEYS`).
-//! - `sc_only_mode` (0444): `N` — SC-only mode is refused (`HCI_SC_ONLY` is
-//!   never set).
+//! - `sc_only_mode` (0444): `Y` in Secure Connections Only mode
+//!   (`HCI_SC_ONLY`).
 //! - `dev_class` (0444): the Class of Device (`0x%.2x%.2x%.2x`).
 //! - `identity` (0400): `hci_copy_identity_address`, the local IRK and the
 //!   current RPA; `random_address`, `static_address` (0444).
@@ -31,6 +31,11 @@
 //!   each with the private address its peer was last seen under.
 //! - `rpa_timeout` (0644, `%llu`): for how many seconds a private address of
 //!   this side is used, 30 to 86400 (EINVAL otherwise), from the next one on.
+//! - `force_no_mitm` (0644, `Y` or `N`): pairings that this side asks for
+//!   leave out the wish for protection against a middleman.
+//! - `force_bredr_smp` (0644, `Y` or `N`), for a controller that does no
+//!   Secure Connections on BR/EDR, which its first power-on shows: LE keys are
+//!   made over any encrypted BR/EDR link.
 //! - `min_key_size`, `max_key_size` (0644, `%llu`): the shortest and the
 //!   longest LE key, in octets, that the next pairing agrees to: 7 to 16, the
 //!   first not above the second (EINVAL otherwise).
@@ -49,7 +54,7 @@ use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::debugfs::{DebugDir, DebugFile};
@@ -83,7 +88,7 @@ fn field(index: usize, out: &mut String, get: Getter) -> Result<(), FsError> {
 
 /// `hdev->hw_error_code` per controller index; dropped with the
 /// controller's directory.
-static HW_ERROR: IrqSafeSpinLock<BTreeMap<usize, u8>> = IrqSafeSpinLock::new(BTreeMap::new());
+static HW_ERROR: SharedRegistryLock<BTreeMap<usize, u8>> = SharedRegistryLock::new(BTreeMap::new());
 
 /// `hci_hardware_error_evt`: keep controller `index`'s error code.
 pub(crate) fn note_hardware_error(index: usize, code: u8) {
@@ -103,21 +108,22 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `remote_oob_show`'s lines; `peer` is `[0 public / 1 random, bd_addr]`
-/// and the type printed is the mgmt address type Linux stores.
-pub(crate) fn remote_oob_text(entries: &[([u8; 7], crate::smp::OobData)]) -> String {
+/// `remote_oob_show`'s lines; `peer` starts with the mgmt address type.
+pub(crate) fn remote_oob_text(entries: &[([u8; 7], crate::mgmt::RemoteOob)]) -> String {
     let mut out = String::new();
     for (peer, data) in entries {
         let mut addr = [0u8; 6];
         addr.copy_from_slice(&peer[1..7]);
+        let (p192, p256) = (data.p192.unwrap_or_default(), data.p256.unwrap_or_default());
         out.push_str(&format!(
-            "{} (type {}) 2 {} {} {} {}\n",
+            "{} (type {}) {} {} {} {} {}\n",
             bdaddr_r(&addr),
-            peer[0] + 1,
-            hex(&[0; 16]),
-            hex(&[0; 16]),
-            hex(&data.hash),
-            hex(&data.randomizer)
+            peer[0],
+            data.present(),
+            hex(&p192.hash),
+            hex(&p192.randomizer),
+            hex(&p256.hash),
+            hex(&p256.randomizer)
         ));
     }
     out
@@ -191,6 +197,35 @@ fn store_rpa_timeout(index: u16, text: &[u8]) -> Result<(), FsError> {
         .ok_or(FsError::InvalidData)
 }
 
+/// A boolean as `kstrtobool` reads it.
+fn boolean(text: &[u8]) -> Result<bool, FsError> {
+    match text {
+        [b'1' | b'y' | b'Y' | b't' | b'T', ..] | [b'o' | b'O', b'n' | b'N', ..] => Ok(true),
+        [b'0' | b'n' | b'N' | b'f' | b'F', ..] | [b'o' | b'O', b'f' | b'F', ..] => Ok(false),
+        _ => Err(FsError::InvalidData),
+    }
+}
+
+/// `force_bredr_smp_write`: EALREADY for what it is.
+fn store_bredr_smp(index: u16, text: &[u8]) -> Result<(), FsError> {
+    let on = boolean(text)?;
+    if crate::mgmt::forces_bredr_smp(index) == on {
+        return Err(FsError::AlreadyStarted);
+    }
+    crate::mgmt::force_bredr_smp(index, on);
+    Ok(())
+}
+
+/// `force_no_mitm_write`: EALREADY for what it is.
+fn store_no_mitm(index: u16, text: &[u8]) -> Result<(), FsError> {
+    let on = boolean(text)?;
+    if crate::mgmt::leaves_out_mitm(index) == on {
+        return Err(FsError::AlreadyStarted);
+    }
+    crate::mgmt::leave_out_mitm(index, on);
+    Ok(())
+}
+
 /// `min_key_size_set`, `max_key_size_set`.
 fn store_key_size(index: u16, longest: bool, text: &[u8]) -> Result<(), FsError> {
     core::str::from_utf8(text)
@@ -236,7 +271,8 @@ const FILES: [(&str, u16, Show); 14] = [
     }),
     ("sc_only_mode", 0o444, |i, out| {
         live(i)?;
-        out.push_str("N\n");
+        let only = crate::mgmt::secure_connections(i as u16) == crate::smp::SecureConnections::Only;
+        out.push_str(if only { "Y\n" } else { "N\n" });
         Ok(())
     }),
     ("dev_class", 0o444, |i, out| {
@@ -316,6 +352,32 @@ fn refresh() {
                 store_rpa_timeout(index as u16, text)
             })
         });
+        dir.ensure_file("force_no_mitm", || {
+            DebugFile::show(0o644, move |out| {
+                live(index)?;
+                let on = crate::mgmt::leaves_out_mitm(index as u16);
+                out.push_str(if on { "Y\n" } else { "N\n" });
+                Ok(())
+            })
+            .store(move |text| {
+                live(index)?;
+                store_no_mitm(index as u16, text)
+            })
+        });
+        if crate::mgmt::lacks_bredr_secure(index as u16) {
+            dir.ensure_file("force_bredr_smp", || {
+                DebugFile::show(0o644, move |out| {
+                    live(index)?;
+                    let on = crate::mgmt::forces_bredr_smp(index as u16);
+                    out.push_str(if on { "Y\n" } else { "N\n" });
+                    Ok(())
+                })
+                .store(move |text| {
+                    live(index)?;
+                    store_bredr_smp(index as u16, text)
+                })
+            });
+        }
         for (name, longest) in [("min_key_size", false), ("max_key_size", true)] {
             dir.ensure_file(name, || {
                 DebugFile::show(0o644, move |out| {
@@ -425,11 +487,14 @@ mod tests {
     /// The `hci_debugfs.c` line formats (`%pMR`, `%*phN`, the identity
     /// address choice, newest-first IRKs, an LE OOB entry).
     fn smoke_bluetooth_debugfs_line_formats() -> TestResult {
-        let oob = crate::smp::OobData {
-            hash: [0x11; 16],
-            randomizer: [0x22; 16],
+        let oob = crate::mgmt::RemoteOob {
+            p192: None,
+            p256: Some(crate::smp::OobData {
+                hash: [0x11; 16],
+                randomizer: [0x22; 16],
+            }),
         };
-        let peer = [1, 0x06, 0x05, 0x04, 0x03, 0x02, 0xc1];
+        let peer = [2, 0x06, 0x05, 0x04, 0x03, 0x02, 0xc1];
         let zero = "00".repeat(16);
         let want = format!(
             "c1:02:03:04:05:06 (type 2) 2 {zero} {zero} {} {}\n",
@@ -507,6 +572,7 @@ mod tests {
         };
         let index = controller::register_ready_transport(transport, info);
         note_hardware_error(index, 0x2a);
+        crate::mgmt::__test_set_capable(index as u16, false);
         init();
         let result = (|| {
             let dir = narf_filesystem::debugfs::DebugFs::new()
@@ -533,6 +599,19 @@ mod tests {
                     && store_rpa_timeout(index as u16, b"60\n").is_ok()
                     && read("rpa_timeout")? == "60\n"
                     && mode("rpa_timeout")? == 0o644
+                    && read("force_no_mitm")? == "N\n"
+                    && store_no_mitm(index as u16, b"x\n").is_err()
+                    && store_no_mitm(index as u16, b"N\n") == Err(FsError::AlreadyStarted)
+                    && store_no_mitm(index as u16, b"Y\n").is_ok()
+                    && store_no_mitm(index as u16, b"on\n") == Err(FsError::AlreadyStarted)
+                    && read("force_no_mitm")? == "Y\n"
+                    && store_no_mitm(index as u16, b"0\n").is_ok()
+                    && read("force_no_mitm")? == "N\n"
+                    && read("force_bredr_smp")? == "N\n"
+                    && store_bredr_smp(index as u16, b"N\n") == Err(FsError::AlreadyStarted)
+                    && store_bredr_smp(index as u16, b"Y\n").is_ok()
+                    && read("force_bredr_smp")? == "Y\n"
+                    && mode("force_bredr_smp")? == 0o644
                     && read("min_key_size")? == "7\n"
                     && read("max_key_size")? == "16\n"
                     && store_key_size(index as u16, false, b"6\n").is_err()

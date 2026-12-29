@@ -924,8 +924,9 @@ pub fn tx_ring(iface: &Cap<NetIface, Tx>, queue: u16) -> Ring<Frame>;
   (`NetIfaceSnapshot::tx_acquire_on_queue`); an empty bound pool falls back to
   the copy path, never to another queue's pool, so each pool covers exactly
   the frames its own ring holds in flight. Before the binding exists (the
-  handshake and the first data segment) the pool is the queue the driver posts
-  the flow on: on an egress with a transmit-queue contract,
+  handshake and the first data segment) the pool is the queue the frame is
+  posted on: on an egress with a transmit-queue contract that of the
+  connection's transmit hash (`xps::netdev_pick_tx`), or without a hash
   `TxBackpressure::tx_select_queue` of the flow, placed through
   `rss::flow_probe_ipv4` / `rss::flow_probe_ipv6` (the shortest frame whose
   `flow_tuple` is the flow), so the binding then made from the first frame
@@ -1565,6 +1566,48 @@ table exists from its first route until its namespace ends; where there are 256,
 Table numbers have 32 bits
 (`RTA_TABLE`, `FRA_TABLE`), and table 0 in a route request is main.
 
+**Metrics of a route.** `route::metrics::Metrics` are the values of RTA_METRICS, each
+with a lock (`RTAX_LOCK`). A route of either family keeps those of its RTM_NEWROUTE,
+within the bounds of `ip_metrics_convert`, which refuses an unknown one (`EINVAL`),
+and dumps and RTM_GETROUTE show them. RTM_DELROUTE of an IPv4 route compares the ones
+that it names (`fib_metrics_match`), and two IPv4 routes that differ in them are two
+routes (`fib_find_info`). `tcp::dst` gives them to the connections that take the
+route: `RTAX_ADVMSS` and `RTAX_MTU` bound the segments, `RTAX_INITCWND` is the first
+window that is sent and `RTAX_INITRWND` bounds the first one that is offered, both in
+segments, `RTAX_WINDOW` is the most that is ever offered unless `TCP_WINDOW_CLAMP` says
+it, `RTAX_QUICKACK` has every segment acknowledged, a locked `RTAX_RTO_MIN` is the
+shortest timeout, and `RTAX_CC_ALGO` is the congestion control, which a socket may
+change unless it is locked (`EPERM`).
+Two count for every packet of the host that takes the route
+(`route::metrics::PacketMetrics`), datagrams, ICMP messages and segments alike.
+`RTAX_MTU` is the MTU of the way instead of that of the device
+(`ip_dst_mtu_maybe_forward`, `ip6_mtu`): an ICMP error that says less counts before it,
+and a locked one changes with no error for IPv4 and lets its packets be fragmented on
+their way, 576 bytes through a gateway if it has no number. What an IPv4 route says
+holds for forwarded packets too, over IPv6 only a locked MTU does. When the MTU of a
+device changes, an IPv6 route through it that had all of the old one, or has more than the
+new one, takes the new one, and so do the path MTUs of single destinations
+(`ipv6::route::mtu`, `rt6_mtu_change`); a locked one stays. `RTAX_HOPLIMIT` is
+the TTL or hop limit where the socket names none (`ip4_dst_hoplimit`,
+`ip6_dst_hoplimit`).
+
+**What is known of a path.** `tcp::metrics` keeps, by namespace, source and
+destination, what the last connections between two addresses found out
+(`tcp_metrics_hash`): the round trip and its variation, the congestion window, its
+threshold and the reordering. A connection says so when `tcp::tw` takes it over or it
+closes from LAST-ACK (`tcp_update_metrics`), and only one that was open has a say. The
+next connection takes the threshold and the reordering, and its first timeout from the
+round trip if that is longer than the one of its handshake (`tcp_init_metrics`). The
+values begin with those of the route; one that the route locks stays, and a locked
+`RTAX_CWND` is the most that the window may be. The table has 16384 chains (8192 on
+a machine with less than 512 MiB) of six entries at most, of which the oldest goes for
+a new one, and an entry holds for an hour. With `net.ipv4.tcp_no_metrics_save` a
+connection neither adds nor changes one, and with `tcp_no_ssthresh_metrics_save`, which
+is on, none keeps or takes a threshold. The generic netlink family `tcp_metrics` (id
+0x1C, resolved by name) shows the entries of the caller's namespace (`GET`, also as a
+dump) to anyone, and deletes those about one address or all of them (`DEL`) for a
+caller with CAP_NET_ADMIN in the initial user namespace.
+
 **Routes with several next hops.** RTA_MULTIPATH gives a route next hops, each
 with a device or a gateway that is checked as that of a route with one, its own
 RTNH_F_ONLINK and a weight of 1 to 256. An IPv4 one is one route (`route::Hop`):
@@ -1869,8 +1912,8 @@ output device (only its routes count, else on-link there; an unknown index
 is `ENODEV`) and `RTA_SRC` as the source, and answers the cloned route as
 `rt_fill_info` does: rtm_dst_len 32, `RTM_F_CLONED`, `RTPROT_UNSPEC`,
 `RTA_TABLE`, `RTA_DST`, `RTA_OIF`, `RTA_PREFSRC` (unless `RTA_SRC` fixed
-the source), `RTA_GATEWAY`, `RTA_MARK`, `RTA_UID` and `RTA_CACHEINFO`; a local
-destination is an
+the source), `RTA_GATEWAY`, `RTA_METRICS` with the path MTU if an ICMP error said
+one, `RTA_MARK`, `RTA_UID` and `RTA_CACHEINFO`; a local destination is an
 `RTN_LOCAL` route through lo in the local table. With `RTM_F_FIB_MATCH` it
 answers the matched FIB entry instead. No route is `ENETUNREACH`. For packets
 that came in by `RTA_IIF` the user is shown only if the request named one. For IPv6
@@ -1948,7 +1991,7 @@ when the generation moved between passes; a dumpit error ends the dump in
 that advertises `GENL_CMD_CAP_DUMP` needs a dumpit (`EOPNOTSUPP` without one); the
 request callback only gets do-requests. `answer(request, options, context,
 endpoint)` is the `Answer` to one request. All families here (MACsec, WireGuard,
-ethtool, netdev, `nlctrl`) and nl80211 list this way.
+ethtool, netdev, `tcp_metrics`, `nlctrl`) and nl80211 list this way.
 Generic control errors honor `NETLINK_CAP_ACK` and `NETLINK_EXT_ACK` with the
 same capped echo and diagnostic-TLV rules as rtnetlink.
 
@@ -2176,9 +2219,30 @@ Linux socket-state mask and emits `inet_diag_msg` records from the
 transport tables of the namespace, a few at a time as they are read, followed by
 `NLMSG_DONE`. `netlink_diag::answer(net_ns_id, request, user)` answers one
 request; `UserSockets::udp` gives it the sockets of programs behind a
-`UserUdpPlace`. Aligned requests may be batched, their sequences remain
+`UserUdpPlace`, and `UserSockets::tcp` those TCP sockets that the stack does not
+know, the ends of connections within the host and listeners that only it reaches,
+behind a `UserTcpPlace`. A listener has the number of connections that wait for
+accept(2) as its receive queue and its backlog as its send queue. A dump lists the
+sockets with `idiag_sport` and `idiag_dport`, where these are not 0, that the
+attribute `INET_DIAG_REQ_BYTECODE` picks (`netlink_diag/filter.rs`): the program is
+checked first (`inet_diag_bc_audit`, `EINVAL`; a mark needs CAP_NET_ADMIN, else
+`EPERM`). A request that is no dump gives one socket, the connection between the
+addresses or else the unconnected socket that takes what is sent to the local one,
+or `ENOENT`. Aligned requests may be batched, their sequences remain
 independent, and `NLM_F_ACK` adds a zero-error acknowledgement after a
 successful query that is no dump. Messages without `NLM_F_REQUEST` return `EINVAL`.
+An answer has the socket's cookie, and as attributes what shutdown(2) and the FINs
+closed, its options (`INET_DIAG_SOCKOPT`), its mark for `CAP_NET_ADMIN`, and of the type
+of service, the traffic class and `sk_priority`, the memory, `TCP_INFO` and the name of
+the congestion control those that `idiag_ext` asks for: the socket layer says them
+(`UserSockets::describe`, `inet_diag_msg_attrs_fill`, `inet_sk_diag_fill`). A connection
+without a socket has its mark alone. A dump lists the states in `idiag_states` and no
+others; with the bit of `TCP_BOUND_INACTIVE` it lists TCP sockets that are only bound. A
+request for one socket with the cookie of another is `ENOENT`, for UDP `ESTALE`.
+
+`INET_DIAG_CGROUP_ID` is the cgroup that the maker of a socket was in, of an
+accepted one that of its listener (`DiagTraits::cgroup`, `cgroup_sk_alloc`), and
+`INET_DIAG_BC_CGROUP_COND` picks sockets by it.
 Errnos follow `sock_diag_rcv_msg` / `inet_diag`: unknown message types and
 families `>= AF_MAX` return `EINVAL`; `TCPDIAG_GETSOCK` and `SOCK_DESTROY`
 return `EOPNOTSUPP`; address families and transport protocols without a
@@ -2470,6 +2534,9 @@ filters begins it and the others are dropped. One that was translated in another
 way than the first has an entry of its own by its reply alone, for a second or
 until the answer (`nf_ct_resolve_clash`).
 `/proc/net/nf_conntrack` lists the flows as `ct_seq_show` does.
+`original_dst::original_dst` and `original_dst6` find the flow that a socket is an
+end of by its two names, and give the destination of its first packet, for
+`SO_ORIGINAL_DST`.
 
 Every packet context and `NETLINK_NETFILTER` query carries an immutable
 network-namespace id (zero is the initial namespace). Rulesets, conntrack
@@ -2500,7 +2567,7 @@ interfaces and routes and traverses that namespace's `LOCAL_OUT` and
 `POST_ROUTING` netfilter hooks.
 `icmp_sock::raw::send` transmits the supplied ICMP or UDP bytes through IPv4 output,
 using the socket's namespace, bound source, output interface and PMTU mode.
-`icmp_sock::raw::Protocol::install_rx_hook` registers the protocol's socket
+`icmp_sock::raw::install_rx_hook` registers the protocol's socket
 fanout. It receives the complete reassembled IPv4 datagram after LOCAL_IN
 and before the normal ICMP or UDP handler.
 
@@ -2512,11 +2579,18 @@ holds a registry lock while waking a waiter. This permits unrelated echo flows
 to complete concurrently on distinct RX CPUs while retaining namespace-safe
 lookup when a flow moves between NIC queues.
 `icmp_sock::ping_group_range(ns)` is the namespace's `net.ipv4.ping_group_range`,
-nobody (`1 0`) by default. `socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)` is
+nobody (`1 0`) by default. `socket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP)` and
+`socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6)` are
 `EACCES` unless the caller's effective or a supplementary group is in it,
 whatever its capabilities (`ping_init_sock`). The 0644 file shows and takes ids
 of the caller's user namespace: one that has no group there is `EINVAL`, and an
 upper bound below the lower one means nobody (`ipv4_ping_group_range`).
+`ping_table` has the identifiers, which the sockets of both families have from one
+space in each namespace. `get_port` gives a socket the one that it asks for, which
+others may have if all of them set `SO_REUSEADDR`, or one that nobody has;
+`lookup` finds the socket for a reply by its family, the address and the device that
+it came to, the last one first (`ping_lookup`), and `unhash` takes the identifier back.
+`IcmpEchoSocket::set_filter` is the socket filter: it sees the ICMP message.
 `icmp_sock::icmp_echo_open()` / `icmp_echo_open_in(ns)` return `None` when
 every identifier of the namespace is held (`ping_get_port`); identifier 0 is
 never given out. The socket ABI reports that as `EADDRINUSE` from bind(2) and
@@ -2532,10 +2606,25 @@ payload.
 `ping_v4_sendmsg`'s routing: with an `oif` (SO_BINDTODEVICE, else
 IP_UNICAST_IF) only that device's routes count and its neighbour table
 resolves the next hop (`tcp_stack::neigh_output_on`), and a bound address
-is the source. `on_icmp_rx_meta` records each Echo Reply's TTL, TOS,
+is the source; `ttl`, `route_by.tos` and `ip_options` are what the header has,
+`onlink` leaves out routes with a gateway (`SO_DONTROUTE`). `on_icmp_rx_meta` records each Echo Reply's TTL, TOS,
 arrival device and destination (`EchoRxMeta`), which
 `icmp_echo_recv_reply_meta` returns for `ip_cmsg_recv` (IP_TTL, IP_TOS,
 IP_PKTINFO).
+The options of an IPv4 packet for this host are looked at before it is put together or
+delivered (`ip_options`, `__ip_options_compile`): each has to be as long as it says and to
+have room where its pointer leads. The host writes its address into a record of the route,
+and the time into timestamps, and counts itself where a timestamp has no room. What is wrong
+is told to the sender with the place of the byte (Parameter Problem).
+A packet for this host of a protocol that has neither a receiver here nor a raw socket is
+answered with Protocol Unreachable (`ip_unknown`, `ip_protocol_deliver_rcu`), or over IPv6
+with a Parameter Problem that names the place of the number (`ICMPV6_UNK_NEXTHDR`), and
+counted (`InUnknownProtos`, `Ip6InUnknownProtos`).
+A network namespace sends 10000 IPv4 errors in a second at the most, and one destination gets
+one for each `net.ipv4.icmp_ratelimit` milliseconds, six at once (`icmp_limit`,
+`icmpv4_global_allow`, `icmpv4_xrlim_allow`). Fragmentation Needed and what stays within the
+host are not limited.
+
 Received packets with a loopback address are martians unless they arrived on
 the namespace's `lo`: IPv4 input drops a 127.0.0.0/8 source or destination
 after PRE_ROUTING, before the delivery-or-forward decision
@@ -2620,33 +2709,68 @@ and the one `connect_start_in` opens with `ConnectOptions::inet6`, are AF_INET6
 sockets over IPv4 (`Tcb::v4_mapped`, `Tcb::is_inet6`): `endpoints6`,
 `snapshot6_in` and `sock_diag` give their addresses v4-mapped, and `endpoints`
 still gives the IPv4 ones. An IPv6 connection from a link-local
-peer to an unbound listener is bound to the device its SYN arrived on. Of the
-listeners that share address, port and binding (`SO_REUSEPORT`) the flow hash
-picks one, which owns the connection from its SYN until it is accepted; one on
-the address goes before one on any address, and for IPv4 an AF_INET listener
-before an AF_INET6 one on the same address (`compute_score`). A `SO_REUSEPORT`
-group has listeners of one family and one `v6only` setting. Connections are told
-apart by
+peer to an unbound listener is bound to the device its SYN arrived on.
+
+Which listener takes a SYN is for `tcp::listeners` and `reuseport::lookup`, which
+UDP sockets go by too (`udp4_lib_lookup2`). Those on the address go before those
+on any. Of these the highest score wins, and of equal ones the first in the hash
+chain: a point each for being bound to the device, for AF_INET over IPv4, and for
+a `SO_INCOMING_CPU` that is this CPU (`compute_score`). `reuseport::next_place`
+gives a new socket the head of the chain, and an AF_INET6 one with `SO_REUSEPORT`
+the tail. A socket with `SO_REUSEPORT` is in a `reuseport::Group` with those of
+its family, `v6only` setting, address, device and uid, and the first group that
+the lookup comes to takes the packet, unless one of its sockets is connected.
+Within a group the program decides (`Group::set_program`), which gets the packet
+from behind the header of TCP or UDP on, and answers with the number of the
+socket. Without one, or for a number that no socket has, a keyed hash of both ends
+does, among the sockets of this CPU first if any has `SO_INCOMING_CPU`
+(`reuseport_select_sock`). While a group has a program, `reuseport::received` keeps the
+link, IP and transport headers of the packet that a CPU runs the protocol handlers for,
+so that the program reads the packet as it was received (`run_bpf_filter`); one that a
+socket of this host sent has headers made from its addresses. The `SO_INCOMING_CPU` of a connection is the CPU of its
+last segment (`tcp::core::incoming_cpu`, `sk_incoming_cpu_update`). The listener owns the connection from its SYN until it
+is accepted. Connections are told apart by
 addresses, ports and bound device, so the same four on two devices are two
 connections. `set_bound_device(id, oif)` changes the binding of a listener or a
 connection; a connection takes a new route and next hop with it.
 `bound_device(id)` reads it, and `inet_diag` reports it as `idiag_if`.
 Passive-open children are bounded and owned until accepted. A listener's SYN
-queue (SYN-RECEIVED children, and those that `TCP_DEFER_ACCEPT` holds back) and
+queue (SYN-RECEIVED children, those that wait for data among them) and
 accept queue are each full with more entries than its `listen(2)` backlog, which
-a later `listen(2)` changes (`set_backlog`). A SYN that finds the SYN queue full
+a later `listen(2)` changes (`set_backlog`). The connections from within the host,
+which have no segments, count in both with the others (`tcp::backlog`): the socket
+layer keeps their number in the `WithinHost` that `backlog::share(id, within)` gives
+to the listener. A SYN that finds the SYN queue full
 is answered with a SYN cookie (below), one that finds the accept queue full is
 dropped. Without SYN cookies the last quarter of `net.ipv4.tcp_max_syn_backlog`
-is not given out either (`tcp_conn_request`). A handshake that completes while
+is only for peers a connection was open to in the last hour (`tcp_conn_request`,
+`tcp_peer_is_proven`). A handshake that completes while
 the accept queue is full leaves the child SYN-RECEIVED for the peer's next ACK,
-or resets it with `net.ipv4.tcp_abort_on_overflow`; a `TCP_DEFER_ACCEPT` child
-whose data finds the queue full is reset and reaped. Under `TCP_DEFER_ACCEPT` a
-child that completed without data keeps its place in the SYN queue until data or
-a FIN arrives or its time is over; one that a SYN cookie opened has no such
-place and goes to the accept queue at once. Dead accept-queue ids are pruned by
-`accept`/`listen_has_pending`, and removing a listener (close, shutdown,
-disconnect) resets and reaps every not-yet-accepted child while accepted
-connections are untouched.
+or resets it with `net.ipv4.tcp_abort_on_overflow`.
+`TCP_DEFER_ACCEPT` (`tcp::defer`) is kept as a number of timeouts of the SYN-ACK
+(`secs_to_retrans`) and reads as the seconds that these take. Until as many have
+passed, an answer to the SYN-ACK without data or a FIN is counted
+(`TCPDeferAcceptDrop`) and dropped: the child stays SYN-RECEIVED in the SYN queue,
+and its timer sends nothing. The last timeout sends the SYN-ACK once more, and the
+answer to that completes the handshake (`tcp_check_req`, `syn_ack_recalc`). A
+connection that a SYN cookie opens has no place in the SYN queue and is not held
+back, and one that `accept` returns does not have the option. A connecting socket
+with the option leaves the last ACK of its handshake to its first data, for
+200 ms at most. Connections within the host wait in the same way, in the socket
+layer (`socket/accept_queue.rs`).
+Dead accept-queue ids are pruned by `accept`/`listen_has_pending`. Removing a
+listener (close, shutdown, disconnect) resets and reaps the connections in its
+accept queue and drops the half-open ones without a segment
+(`inet_csk_listen_stop`), while accepted connections are untouched. With
+`net.ipv4.tcp_migrate_req` another listener of its `SO_REUSEPORT` group takes the
+children over (`tcp::migrate`), those that wait for `accept` in their order.
+`tcp::core::snapshot_in`, `snapshot6_in` and `connections_from` give the rows of
+`/proc/net/tcp`, `tcp6` and `sock_diag` (`tcp::listing::TcbSnapshot`). Its `kind`
+tells a socket from a half-open connection of a listener (`RowKind::Request`:
+`TCP_SYN_RECV`, the SYN-ACK timer, no queues, no inode) and from one without a socket
+in TIME-WAIT or FIN-WAIT-2 (`RowKind::TimeWait`: the time it waits yet);
+of a listener the queues are the connections that wait for `accept` and, in
+`sock_diag`, the most that may.
 Data past a gap is held in `tcp::socket_buf::RecvBuf` as an ordered map of
 disjoint runs, each charged the memory it takes plus the 576 bytes of an skb's
 own structures (`SKB_TRUESIZE_OVERHEAD`). Together with the in-order data they
@@ -2655,14 +2779,17 @@ stay within `sk_rcvbuf` (`RecvBuf::can_ingest`), and the same sum counts against
 of `sk_rcvbuf` was queued since it last did (`tp->rcv_collapse_credit`,
 `tcp_collapse_ofo_queue`); if that is not enough, or past `tcp_mem`, it drops the
 runs furthest from the gap (`tcp_prune_ofo_queue`), and no SACK block names what
-was dropped. The peer's FIN drops all of them. The in-order data of both buffers is
-in pages (`ByteQueue`, lib spec §3.20) and a run is of at most 16 KiB, as segments
-come under the connection lock: what there is no memory for at the moment is left
-out, neither acknowledged nor reported, and the peer sends it again.
+was dropped. A FIN past a gap, with data or without, is held and named like the
+data before it (`tcp::peer_fin`), and the segment that fills the gap ends the
+stream (`tcp_ofo_queue`). The peer's FIN drops all that is still held. The in-order
+data of both buffers is in pages (`ByteQueue`, lib spec §3.20) and a run is of at
+most 16 KiB, as segments come under the connection lock: what there is no memory for
+at the moment is left out, neither acknowledged nor reported, and the peer sends it
+again.
 A segment for a SYN-RECEIVED child passes `tcp_check_req`'s checks first, for
 IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
 initial sequence number plus one is answered with a reset, one outside the
-64 KiB window the SYN-ACK advertised, with a timestamp that fails PAWS or with
+window field of the SYN-ACK, with a timestamp that fails PAWS or with
 an echo no SYN-ACK of ours carried with an ACK, a RST that fails any check is
 ignored, and none of these changes the child. The acknowledgement number of a RST
 does not count: at exactly the sequence number that comes next it ends the child,
@@ -2711,25 +2838,51 @@ SYN, or an echo of a timestamp none of its SYNs carried, and goes on waiting
 (`tcp_rcv_synsent_state_process`); the first wrong acknowledgement brings the
 next SYN forward to two jiffies from then. Every other segment without RST
 passes `tcp_validate_incoming`'s checks before it is processed, for IPv4 and
-IPv6 alike: PAWS, a sequence number within the advertised window (and no data
-past it while there is data left to read), no SYN, and an acknowledgement
-number between `SND.UNA - min(largest window seen, bytes acknowledged)` and the
+IPv6 alike: PAWS, a sequence number within the receive window (and no data
+past it while there is data left to read, `tcp_sequence`), no SYN, and an
+acknowledgement number between `SND.UNA - min(largest window seen, bytes acknowledged)` and the
 highest sequence number sent (RFC 5961 §5.2). A segment that fails changes
-nothing, `ts_recent` included, and is answered with the current ACK. Dropped in
-silence are a late ACK without data that fails PAWS and, in ESTABLISHED, an
-acknowledgement of data never sent; an ACK that only repeats the latest ACK,
-older by up to an RTO, is processed (`tcp_disordered_ack_check`). Challenge
+nothing, `ts_recent` included, and is answered with the current ACK, one that
+acknowledges data never sent with a challenge ACK (`tcp_ack`). A late ACK without
+data that fails PAWS is dropped in silence; an ACK that only repeats the latest ACK,
+older by up to an RTO, is processed (`tcp_disordered_ack_check`). The receive window
+that counts here ends at the furthest edge that was ever offered
+(`tcp_max_receive_window`, `window::place`), though data is taken only within the
+present one. Challenge
 ACKs, those for an in-window RST among them, and answers to segments that carry
 no data go out at most once per `net.ipv4.tcp_invalid_ratelimit` (500 ms) per
 connection, and challenge ACKs about `net.ipv4.tcp_challenge_ack_limit` (no
 limit) a second for the network namespace: from half the limit to one and a half
 times it, drawn for each second, in the arithmetic of a `u32` as in Linux, so that 0
-stands for a number of all of them. TIME-WAIT answers every segment but a reset and a
-bare ACK at `RCV.NXT` under the same limit, and a reset that fails PAWS does not
-end it (`tcp_timewait_state_process`). `tcp::mib` counts refusals, challenge
-ACKs and the answers held back. The advertised window ends at the furthest edge
-any ACK of ours carried (`Tcb::rcv_adv`): a smaller `SO_RCVBUF` since does not
-move it back. The peer's window in a SYN or SYN-ACK is taken as it stands, never
+stands for a number of all of them.
+`tcp::tw` has what is left of a connection that is over for its socket
+(`tcp_time_wait`): one in TIME-WAIT, for a minute, and one in FIN-WAIT-2 whose socket is
+closed, for as long as below. It is found by its two ends and its device, answers
+without a socket and keeps the local port, and the connection's memory is given back. A
+socket that is still open is TCP_CLOSE then, with what is left to read. In TIME-WAIT every
+segment but a reset and a bare ACK at `RCV.NXT` is acknowledged, one without data within
+`tcp_invalid_ratelimit` only once; a SYN that is no old duplicate goes to the listener;
+and a reset at `RCV.NXT` ends it, unless it fails PAWS or `net.ipv4.tcp_rfc1337` is set. In
+FIN-WAIT-2 a segment out of the window is acknowledged within the same limit
+(`TCPACKSkippedFinWait2`), new data and a SYN in the window are reset, the peer's FIN leads
+to TIME-WAIT, and a reset in the window ends the wait (`tcp_timewait_state_process`). A
+network namespace has `net.ipv4.tcp_max_tw_buckets` of them at most, by default one for each
+256 KiB of memory up to 262144; a connection past that is over at once
+(`TCPTimeWaitOverflow`). An active open takes over the ends of one in TIME-WAIT if that had
+timestamps (`tcp_twsk_unique`): from a bound port always, and from one that the kernel picks
+as `net.ipv4.tcp_tw_reuse` says (2: on the loopback device alone), after
+`tcp_tw_reuse_delay` milliseconds. A connection within the host leaves the same
+(`tcp::tw::within`): the end that sent the first FIN, in FIN-WAIT-2 once its socket is closed
+and in TIME-WAIT after the other end's FIN. A connect within the host takes it over by the
+same rules, and a listener that takes the connect ends it at the other end (`TCP_TW_SYN`).
+`tcp::mib` counts refusals, challenge
+ACKs and the answers held back. The receive window is what is left of the last
+window that was sent (`Tcb::rcv_adv` is its edge, `tcp::window`). A segment that
+starts in it is taken whole, also past the edge when there is nothing left to
+read: `RCV.NXT` is beyond the edge then and the window closed until the next one is
+sent, so a connection holds no more than `sk_rcvbuf` and one segment. With a closed
+window data is dropped (`TCPZeroWindowDrop`) and answered at once; a FIN without data
+is taken. The peer's window in a SYN or SYN-ACK is taken as it stands, never
 scaled (RFC 7323 §2.2), and one without an MSS option stands for 536 bytes, over
 IPv6 for 1220.
 A pure ACK is numbered with the highest sequence number sent, or with the end
@@ -2799,12 +2952,12 @@ payloads above `icmp_sock::ICMP_ECHO_MAX_PAYLOAD` fail
 `IcmpError2::MsgTooLong` (Linux `EMSGSIZE`).
 
 Native IPv6 UDP transmission enforces the minimum of the interface MTU,
-socket `IPV6_MTU`, and learned destination PMTU. An ICMPv6 Packet Too Big
+socket `IPV6_MTU`, and learned destination PMTU, which from
+`IPV6_PMTUDISC_PROBE` on does not count. An ICMPv6 Packet Too Big
 message sets the last one when it quotes a packet that a UDP socket of the
 namespace sends (`install_udp6_socket_hook`, `__udp6_lib_err`), a WireGuard
 device's, a TCP segment on its way (`tcp::core::packet_too_big6`,
-`tcp_v6_err`) or one of the last 64 ICMPv6 messages above 1280 bytes that are
-no echo replies, and
+`tcp_v6_err`) or any ICMPv6 message, whether this host sent it or not (`icmpv6_err`), and
 reports an MTU of at least 1280 that is smaller than the known
 one. It lasts ten minutes (`ip6_rt_mtu_expires`), for at most 5120
 destinations per namespace; the oldest makes room. An IPv6 TCP connection
@@ -2846,7 +2999,7 @@ Option<Reassembled { packet, csum_unnecessary }>` carries each fragment's
 checksum state: as in `inet_frag_reasm_finish`, the datagram keeps
 `CHECKSUM_UNNECESSARY` only when every queued fragment had it, else its
 transport checksum is verified in software over the whole payload. IPv6
-reassembly (`ipv6_stack::process_fragment_in`) follows the same rule. Its
+reassembly (`ipv6_stack::reassemble_in`) follows the same rule. Its
 queues are keyed by (namespace, saddr, daddr, id), and by the arrival
 interface for a link-local or multicast destination. Overlapping fragments
 discard the datagram (RFC 5722); a packet that is whole despite its Fragment
@@ -2864,7 +3017,8 @@ table includes its loopback and interfaces owned by it. Driver-only interfaces
 without a namespace assignment belong to the initial namespace.
 TCP snapshots expose Linux `get_tcp4_sock` transport fields rather than
 placeholders: the active timer and USER_HZ deadline, retransmit/probe counts,
-RTO and delayed-ACK deadline, congestion window, and slow-start threshold.
+RTO, how long an ACK waits (`icsk_ack.ato`), quick and ping-pong mode,
+congestion window, and slow-start threshold.
 `tcp_info(id)` snapshots the authoritative live TCB fields used by Linux
 `TCP_INFO`: state, congestion state, negotiated options/scales, timer and RTT
 metrics, MSS/window values, queue depth, and retransmission state. Metrics the
@@ -2876,8 +3030,8 @@ Per-TCB transport controls are effective, not passive metadata:
 `TCP_NOTSENT_LOWAT` backpressures writes at the unsent-byte threshold;
 `TCP_THIN_LINEAR_TIMEOUTS` suppresses exponential RTO growth for thin flights;
 `TCP_THIN_DUPACK` is retained as Linux's accepted no-op (and reads back zero);
-and `TCP_DEFER_ACCEPT` holds ACK-only children off the accept queue until
-data arrives or the configured deadline expires.
+and `TCP_DEFER_ACCEPT` keeps connections half-open until data arrives or the
+configured time is over.
 DHCP reply and DNS side channels are keyed by the ingress interface's network
 namespace. The final namespace reference reclaims its TCP, UDP, raw, ICMP,
 ARP-resolution, DHCP, route, and netfilter state; physical interfaces return
@@ -3033,8 +3187,11 @@ The protocol-independent half of `SO_TIMESTAMPING` for every socket family
   Reports follow `__skb_tstamp_tx` / `__skb_complete_tx_timestamp`
   (`OPT_TSONLY`, `OPT_STATS`, `OPT_ID`, `net.core.tstamp_allow_data` via
   `set_tstamp_allow_data`) and reach the `ErrQueue` as `TstampSkb`.
-- `TcpTsMark` / `tcp_ack_tstamp(mark)` and `TcpOptStats::encode()`
-  (`tcp_get_timestamping_opt_stats`, 64-bit layout) serve TCP (§3.7).
+- `TcpTsMark` / `tcp_ack_tstamp(mark, ttl)` and `TcpOptStats::encode()`
+  (`tcp_get_timestamping_opt_stats`, 64-bit layout) serve TCP (§3.7). `Reported` has
+  what the statistics say of the packets: when the segment was to leave, by
+  `CLOCK_MONOTONIC`, and the TTL of the ACK in the report about that, which
+  within the host is the one that the other socket has (`End::ttl_of_other`).
 - Receive: `sock_recv_timestamp(mode, tsflags, &RxSkbTstamp, data)` and
   `tcp_recv_timestamp(mode, tsflags, sw, hw)` return the control messages
   (`(level, type, data)`) Linux emits, in its order. The receive core holds
@@ -3116,7 +3273,8 @@ replaces the other and `SO_DETACH_FILTER` removes either.
 `PacketSock::set_sk_filter`; `run_filter` hands an eBPF program a
 `raw_sock::SkFilterSkb` (`data` from the socket's data offset, protocol,
 packet type, ifindex) and its return is the snap length, 0 dropping.
-LINUX-GAP: other socket families keep an attached filter but do not run it
+Raw and ping sockets of both address families run theirs too.
+LINUX-GAP: other sockets keep an attached filter but do not run it
 on receive (`sk_filter` in `tcp_v4_rcv` / `udp_queue_rcv_skb`), as for
 classic filters.
 
@@ -3521,7 +3679,7 @@ object goes, whoever removes it, and a refusal is Linux's errno.
 
 ### 3.7a TCP sysctls (`narf_lib::sysctl::tcp`)
 
-`net.ipv4.tcp_*` and `net.core.somaxconn` have a value for each network namespace
+`net.ipv4.tcp_*`, `net.core.somaxconn` and `net.core.txrehash` have a value for each network namespace
 (`struct netns_ipv4`). `narf_lib::sysctl::tcp::of(net_ns_id)` gives those of one, and
 a connection keeps them as `Tcb::ctl`, so that a segment takes no lock to read one:
 what a namespace changes holds for its connections at once, save what a connection
@@ -3529,13 +3687,15 @@ takes when it begins (`tcp::tunables::init_sock`: the bounds of its timeout,
 reordering, buffers, congestion control). A new namespace has Linux's defaults
 (`tcp_sk_init`), but the buffer sizes and the congestion control of the initial one.
 `tcp_mem` and `tcp_max_orphans` are one for the machine
-(`narf_lib::sysctl::ipv4`).
+(`narf_lib::sysctl::ipv4`). `tcp_fack`, `tcp_adv_win_scale` and `tcp_low_latency` are there and change
+nothing, as in Linux; `tcp_early_demux` is as well, since a segment's connection is
+looked up once either way. `tcp_ecn` is kept, and connections do without ECN.
 
 `narf_lib::sysctl::ipv4::init_memory_limits(free, all)` sets what goes by the memory
 of the machine as `tcp_init` does. Linux's table of established connections has a
 bucket for each 128 KiB, rounded up to a power of two, from 512 to 524288;
-`tcp_max_syn_backlog` is a 128th of that and at least 128, `tcp_max_orphans` half of
-it. `tcp_rmem[2]` (at least 128 KiB, at most 32 MiB) and `tcp_wmem[2]` (64 KiB to
+`tcp_max_syn_backlog` is a 128th of that and at least 128, `tcp_max_tw_buckets` and
+`tcp_max_orphans` are half of it. `tcp_rmem[2]` (at least 128 KiB, at most 32 MiB) and `tcp_wmem[2]` (64 KiB to
 4 MiB) are a 128th of the free memory. There is no such table here:
 `tcp_ehash_entries` and `tcp_child_ehash_entries` are the size that the limits of a
 namespace go by.
@@ -3591,10 +3751,27 @@ fills, so an interrupted producer cannot strand descriptors indefinitely.
 The legacy `connect_in` / `send` / `recv` / `shutdown` (`Result<_, ()>`)
 remain for in-kernel callers that do not report errors.
 
-Successful `recv` / `recv_errno` calls track the last raw receive window sent
-on the connection. Once application reads cumulatively reopen at least one
-peer MSS, the stack emits an immediate pure ACK/window update; a sender is not
-left waiting for its persist timer after userspace has drained a full buffer.
+`tcp::window::select` picks the window of every segment that is sent, as
+`tcp_select_window` does. It is the free part of the receive buffer, at most
+`TCP_WINDOW_CLAMP` and what the window scale can say, and grows by two segments, or
+twice the size of a large one, with each that arrives (`rcv_ssthresh`,
+`tcp_grow_window`), down to four segments while TCP is short of memory. Less than a
+segment, or than a sixteenth of the buffer, is offered as 0. What was offered is not
+taken back, by a smaller `SO_RCVBUF` neither, unless `net.ipv4.tcp_shrink_window` is 1
+and the window has a scale, or there was no memory for the segment that is answered:
+that ACK closes the window. `TCPFromZeroWindowAdv`, `TCPToZeroWindowAdv` and
+`TCPWantZeroWindowAdv` count these. A `recv` that lets the window become at least twice
+what is left of it sends an ACK at once (`__tcp_cleanup_rbuf`), so a sender is not left
+waiting for its persist timer after userspace has drained a full buffer.
+A SYN and a SYN-ACK offer the whole segments that the buffer has room for, up to 65535
+bytes (`tcp_select_initial_window`), segments without timestamps if the peer has these in
+its SYN, and the window scale is enough for the largest buffer that the connection may
+get, or for `TCP_WINDOW_CLAMP`, `RTAX_WINDOW` or a set `SO_RCVBUF` if that is less.
+`net.ipv4.tcp_workaround_signed_windows` bounds them,
+and every window without a scale, to 32767. A connection that has opened never offers more
+than its buffer less a segment and less the part that `net.ipv4.tcp_app_win` keeps for what
+the application has not read (`tcp_init_buffer_space`), until its buffer grows with the
+traffic.
 
 Timestamps (`tcp::tstamp`): the segment holding a request's key carries it
 on every transmission (`tcp_fragment_tstamp` / `tcp_gso_tstamp` keep it with
@@ -3612,11 +3789,17 @@ not-yet-sent bytes); listeners receive `EINVAL`. User-set `SO_SNDBUF` and
 the advertised-window share of the doubled Linux-visible value).
 
 `close_linger(id, true)` is `SO_LINGER { .l_onoff = 1, .l_linger = 0 }` and
-aborts an active connection with an RST. A regular close with unread received
-data also resets, rather than presenting a clean FIN. A regular close marks a
-FIN-WAIT connection orphaned; FIN-WAIT-2 then expires after `tcp_fin_timeout`
-(60 seconds). TIME-WAIT keeps only tuple/sequence/timestamp state plus unread
-receive bytes; it releases its send/retransmit and SACK storage.
+aborts an active connection with an RST (`TCPAbortOnData`). A regular close with
+unread received data also resets (`TCPAbortOnClose`), rather than presenting a clean
+FIN. A listener, or a connect that has not succeeded, is gone without a word. Otherwise
+the connection goes on by itself, and once its FIN is acknowledged it waits for the
+peer's (`tcp::fin_wait`): for `tcp_fin_timeout` (60 seconds), or what `TCP_LINGER2`
+says, and at least three and a half retransmission timeouts. Past a minute it waits for
+the first part of that with its socket's memory. A negative `TCP_LINGER2` resets it
+instead (`TCPAbortOnLinger`).
+Data that nobody will read is answered with a reset, and ends the connection
+(RFC 1122 §4.2.2.13, `TCPAbortOnData`): in FIN-WAIT-1 and FIN-WAIT-2 after a close or
+`shutdown(SHUT_RD)`, and past the peer's FIN in any state.
 
 The core functions remain non-blocking. The userspace socket layer implements
 blocking stream `send`/`write` and `MSG_WAITALL` as a re-executed wait loop:
@@ -3641,9 +3824,103 @@ raised to twice that amount plus slow-start headroom, up to half of
 `tcp_sndbuf_expand` raises a full send buffer to twice the congestion window,
 up to `net.ipv4.tcp_wmem[2]`, unless TCP is short of memory
 (`tcp_should_expand_sndbuf`). `SO_RCVBUF`/`SO_SNDBUF` lock the respective
-buffer, and `net.ipv4.tcp_moderate_rcvbuf=0` disables receive growth. A receive
+buffer, and `net.ipv4.tcp_moderate_rcvbuf=0` disables receive growth. Where the round
+trip is below `net.ipv4.tcp_rcvbuf_low_rtt` microseconds, 1000, it grows by less
+(`tcp_rcvbuf_grow`). A receive
 limit never shrinks, a send limit only for want of memory
 (`sk_stream_moderate_sndbuf`). `tcp_info.rcv_space` reports the current receive limit.
+`SO_RCVLOWAT` (`tcp::core::set_rcvlowat`) raises the receive limit to what the reader
+waits for, unless `SO_RCVBUF` set it (`tcp_set_rcvlowat`). `PollState::rcv_full` says
+that no more comes before something is read, which ends a wait for `SO_RCVLOWAT`
+(`tcp_epollin_ready`).
+
+#### IP headers of TCP segments (`tcp::ip_fields`)
+
+`IpFields` is what a socket says for the IP headers of its segments: `IP_TTL`,
+`IP_TOS`, `IP_MTU_DISCOVER`, and over IPv6 `IPV6_UNICAST_HOPS`, `IPV6_TCLASS` and
+the flow label of the address that it was connected to (`IPV6_FLOWINFO_SEND`).
+`ConnectOptions::ip` has it for the SYN, `tcp::core::set_ip_fields` for every
+segment after a `setsockopt`, and a child takes that of its listener, SYN-ACK
+included. An IPv4 connection of an AF_INET6 socket goes by the options of IPv4.
+IPv4 segments are numbered one after another from a random start (`inet_id`), one
+number for each segment that the device makes of a large one, and only
+`IP_PMTUDISC_DO` and `IP_PMTUDISC_WANT` set DF. The SYN-ACK of a
+listener has DF and no number.
+
+Each connection has a transmit hash, a random number (`net/src/tcp/txhash.rs`,
+`sk_txhash`). A SYN-ACK and its connection have the same one, a SYN cookie is its own,
+and TIME-WAIT keeps that of the connection. Over IPv6 a segment that names no flow label
+gets one of the hash if `IPV6_AUTOFLOWLABEL` or `net.ipv6.auto_flowlabels` wants it
+(`ip6_make_flowlabel`), with the highest bit set under `net.ipv6.flowlabel_state_ranges`.
+Datagrams, raw and ICMPv6 messages that name none get one of their addresses, protocol and
+ports in the same way (`ipv6::flowlabel`), also within the host; neighbour discovery,
+messages about groups and tunnels have none. `net.ipv6.flowlabel_reflect` gives answers the
+label of what they answer: 1 the connections that a listener made afterwards accepts, 2
+resets for no socket, and 4 echo replies.
+With `net.ipv6.fib_multipath_hash_policy` 0 the hash also picks one of several equal
+routes (`Flow6::mp_hash`). A timeout that does not end the connection changes the hash
+and looks the route up again, unless `SO_TXREHASH` is 0; `tcpi_rehash` and
+`TcpTimeoutRehash` count that. A peer that sends old data again with another flow label
+has not got the ACKs, so they go another way too (`TcpDuplicateDataRehash`).
+The hash also picks the transmit queue of a connection among those that the device has for
+its priority (`xps::netdev_pick_tx`, `skb_tx_hash`), or among those that XPS names. The
+connection keeps the queue (`Tcb::tx_bind`, `sk_tx_queue_mapping`) until its hash is another
+one, or XPS may name another queue for this CPU, and nothing of it is in the device or
+unacknowledged (`tcp::core::may_change_queue`, `skb->ooo_okay`): so no segment overtakes one
+on another queue. Answers without a socket go by the hash too. A driver without a
+transmit-queue contract chooses by addresses and ports.
+
+What no socket sends has DF, no number and the default TTL or hop limit: a reset
+that answers a segment, with the segment's type of service or traffic class; an ACK
+for a request in the SYN queue, with the same; and an ACK in TIME-WAIT, with that of
+the connection. The ECN bits are left out of all three (`tcp_v4_send_reset`,
+`tcp_v4_reqsk_send_ack`, `tcp_v4_timewait_ack`, `tcp_v6_send_response`).
+With `net.ipv4.tcp_reflect_tos`, which each network namespace has for itself
+(`ip_sysctl`), the SYN-ACK and the child have the type of service or traffic class
+of the SYN, and so has the socket that accept(2) makes. With
+`net.ipv4.tcp_fwmark_accept`, also one for each namespace, these have the mark of the
+SYN if the listener has none (`inet_request_mark`): `Arrived::mark`, which is what the
+netfilter hooks left of it, or for a connection within the host `SO_MARK` of the client.
+
+`handle_segment_from` and `handle_segment6_from` take with a segment how it arrived
+(`Arrived`: device, TTL or hop limit, type of service or traffic class, mark). A listener
+or connection with `IP_MINTTL` or `IPV6_MINHOPCOUNT` drops one with less and counts
+it as `TCPMinTTLDrop`, as well as an ICMP error: over IPv4 by the TTL that the quoted
+header has left, over IPv6 by the hop limit of the error. A request and TIME-WAIT ask
+for nothing. A connection within the host has no segments: there the TTL counts at
+the connect, which ends with `ETIMEDOUT`.
+
+An ICMP error about a segment that is on its way (`tcp::icmp_error::worth`) ends a
+handshake; that of a connection that a listener has not opened yet only if it is a hard
+one (`tcp_req_err`). An open connection goes on: with `IP_RECVERR`, over IPv6
+`IPV6_RECVERR`, its socket has the error as `sk_err` at once, else `SO_ERROR` and a
+timeout say it. TIME-WAIT hears of none.
+
+Where no socket says a TTL it is `net.ipv4.ip_default_ttl` (1 to 255), for every packet
+over IPv4 that a namespace sends: each has its own, a new one 64
+(`ip_sysctl::default_ttl`). `/proc/net/snmp` shows it as `DefaultTTL`.
+
+#### Path MTUs of IPv4 (`ip_pmtu`)
+
+"Fragmentation needed" about a packet that a socket of the namespace sent sets the MTU
+of the way to its destination for `net.ipv4.route.mtu_expires` seconds
+(`ip_pmtu::update`, `__ip_rt_update_pmtu`), unless it is not less than before. Below
+`net.ipv4.route.min_pmtu` that value or the MTU so far is taken, whichever is less, and
+it is locked: it does not change until it expires, and `IP_PMTUDISC_WANT` sets no DF
+towards that destination. `net.ipv4.ip_no_pmtu_disc` says what the error is worth
+(`ip_pmtu::told`, `icmp_unreach`): with 0 its MTU, with 1 an MTU of 0, with 2 nothing,
+with 3 its MTU for TCP alone. The three files are per network namespace. The table has
+the bounds of the one of IPv6 (`ipv6::exception`).
+
+`ip_output::fragsize` goes by it for `IP_PMTUDISC_{DONT,WANT,DO}`, and by the device for
+the others; sockets with `IP_PMTUDISC_{INTERFACE,OMIT}` teach it nothing. A TCP connection
+takes the MTU of its device and of the way over either version of IP
+(`tcp::pmtu::mtu`, `tcp_sync_mss`): from the table when it begins and before it sends
+after the table changed (`ip_pmtu::generation`), and from an error about a segment on its
+way, after which it sends again what was longer (`tcp::pmtu::fragmentation_needed`,
+`tcp_v4_mtu_reduced`), but not with `IP_PMTUDISC_{DONT,INTERFACE,OMIT}`.
+`RTM_GETROUTE` shows such a destination as a cloned route with `RTAX_MTU`, `RTAX_LOCK`
+and the time that is left, in an answer and in a dump (`fib_dump_info_fnhe`).
 
 ### Transmit backpressure (`txq`)
 
@@ -3658,9 +3935,11 @@ On such an egress `tcp::core::pump_send` sends one segment at a time:
   the connection's bytes still in the device (`txq::TxAccount`, charged to
   each owned frame and returned when the frame is destroyed) may not exceed
   `txq::tsq_limit` — the larger of two segments and about 1 ms at the pacing
-  rate (`cwnd / srtt`, 200% in slow start, 120% after), capped by
-  `net.ipv4.tcp_limit_output_bytes` (4 MiB) — unless at most one segment is
-  outstanding.
+  rate, capped by `net.ipv4.tcp_limit_output_bytes` (4 MiB) — unless at most
+  one segment is outstanding.
+- A short write waits for the completion of what the connection has in the device,
+  and goes with the next ones (`tcp::rate::autocorks`, `net.ipv4.tcp_autocorking`,
+  counted as `TCPAutoCorking`).
 - The segment is marked sent and offered with `try_xmit`. `Err(Busy)` undoes
   the mark: `snd_nxt` and the send-buffer offset return to the segment's
   start, nothing enters the retransmit queue, no timer is armed and the
@@ -3714,7 +3993,7 @@ of the queue the driver picks for the flow) and sent owned
 memory sent lent), ARP requests and replies (`tcp_stack::arp_xmit`), ping
 requests and echo replies that leave whole to a resolved neighbour,
 IPv6 UDP datagrams and ICMPv6 messages that fit the MTU
-(`ipv6_stack`'s `xmit_ipv6`) and forwarded IPv4 packets that fit
+(`ipv6_stack`'s `xmit_ipv6_tstamped`) and forwarded IPv4 packets that fit
 (`ip_forward::send_ipv4`); anything else — fragments, frames waiting on a
 neighbour, ICMP errors — is built in memory.
 A zero-copy pool that runs dry is grown by `txq::TX_POOL_GROW_STEP` (8)
@@ -3723,8 +4002,9 @@ buffers from a `system_wq` work (`txq::tx_pool_grow`, counted in
 may register a pool that starts small.
 
 New TCP data is EDT-stamped from the connection's pacing rate
-(`txq::pacing_rate`, `tcp_update_pacing_rate`: 200% of cwnd/srtt in slow
-start, 120% after, capped by `SO_MAX_PACING_RATE` through
+(`tcp::rate::pacing_rate`, `tcp_update_pacing_rate`:
+`net.ipv4.tcp_pacing_ss_ratio` percent of cwnd/srtt in slow start, 200, and
+`tcp_pacing_ca_ratio` after, 120, capped by `SO_MAX_PACING_RATE` through
 `tcp::core::set_max_pacing_rate`) into `TxSkbInfo::edt_ns`
 (`txq::edt_stamp`, `tcp_wstamp_ns`). With the `fq` qdisc grafted
 (`net/src/fq.rs`, Linux `sch_fq.c`: per-flow DRR, `TC_PRIO_CONTROL`
@@ -3736,6 +4016,36 @@ bounding what pacing holds; other qdiscs ignore the stamp, as in Linux.
 rate from its bottleneck-bandwidth model instead of cwnd/srtt, so its
 EDT stamps are spaced by `pacing_gain * bw` on this qdisc; CUBIC
 remains the default and unimplemented names are refused.
+
+A device that cuts segments gets what the connection sends in about a millisecond,
+at least `net.ipv4.tcp_min_tso_segs` segments, and more on a short way: as much as it
+takes for a round trip below `2 ^ tcp_tso_rtt_log` microseconds, half of that for each
+time that again (`tcp::rate::piece`, `tcp_tso_autosize`). Data for which there is
+little room waits for the next ACK if that comes soon (`tcp::rate::waits_for_ack`,
+`tcp_tso_should_defer`, `tcp_tso_win_divisor`). The shortest round trip is that of the
+last `tcp_min_rtt_wlen` seconds, 300 (`RttEstimator::update_min`).
+
+`net.ipv4.tcp_mtu_probing` 1 looks for the largest segment that gets through once
+segments do not (`tcp::mtu_probe::black_hole`), 2 from the start: the connection sends
+segments of `tcp_base_mss`, tries one larger segment at a time until the bounds are
+`tcp_probe_threshold` bytes apart, and begins again after `tcp_probe_interval` seconds.
+The loss of such a segment is no congestion. TCPMTUPSuccess and TCPMTUPFail count them.
+No segment is smaller than `tcp_min_snd_mss`, whatever the peer asks for. A connection
+announces what its route takes (`tcp::dst::begin`): `RTAX_ADVMSS`, or the MTU of the way
+less the headers, 256 bytes at least and 1220 over IPv6 (`tcp_dst_advmss`). A socket or
+its listener with `TCP_MAXSEG` (88 to 32767, 0 for none) announces and sends no more than
+that (`tcp_mss_clamp`, `tcp_parse_options`). `TCP_MAXSEG` reads as the size of the
+connection's segments. Without a connection it reads as what was set, or else as the size
+that the last connection had (`tcp::dst::mss_cache`), or 536.
+A connection that is reset or given up leaves with its error and unread data what TCP_INFO
+tells of it (`tcp::traffic::info`), until its socket is closed.
+
+An ACK makes the congestion window larger only if the connection filled it, or half of
+it in slow start (`tcp::rate::is_limited`, `tcp_is_cwnd_limited`). With
+`net.ipv4.tcp_slow_start_after_idle`, which is on, a connection that sent nothing for
+longer than its timeout goes on with half of the window for each timeout, and one that
+does not fill its window for that time loses half of what it does not use; neither gets
+less than a new connection has. This does not hold for BBR.
 
 Traffic that is not new TCP data goes through the queue's qdisc
 (`txq`, `pfifo_fast`; see `drivers/net/specification/spec.md` §3; the
@@ -3780,14 +4090,24 @@ watchdog stops with it. e1000, igb, ixgbe, r8169, forcedeth and igc use it.
 ### Network timers
 
 Every network timer is a timer-wheel `timer_list`: one per TCP connection
-(retransmit, delayed ACK, zero-window probe, keepalive, TIME-WAIT / orphan
-FIN-WAIT-2, transmit-wait probe, deferred accept — armed for the earliest
-deadline, holding a TCB reference while pending), one per IPv4 fragment
+(retransmit, delayed ACK, zero-window probe, keepalive, orphan FIN-WAIT-2
+past a minute, transmit-wait probe, deferred accept — armed for the earliest
+deadline, holding a TCB reference while pending), one per part of the table of
+connections in TIME-WAIT (`tcp::tw`, armed for the first that ends), one per IPv4
+fragment
 queue (`ip_expire`), one per resolving neighbour (`neigh_timer_handler`:
 retransmit every `RETRANS_TIME`, give up after the probe budget), and the
 neighbour table's periodic GC (`neigh_periodic_work`: every 15 s once the
 table holds `gc_thresh1` entries, drop FAILED entries and unused ones past
 `GC_STALETIME`). No sleep pump scans connections, queues or neighbours.
+
+`SO_KEEPALIVE` (`tcp::keepalive`) is `tcp_keepalive_timer`: it runs from the
+moment a connection is open, or the option is set, in every state but
+SYN-SENT, for a child from before `accept`. The peer is quiet since its last
+data or acceptable ACK. With something unacknowledged or unsent there are no
+probes, and the timer starts over. `TCP_USER_TIMEOUT`, if set, decides in
+place of `TCP_KEEPCNT`, after one unanswered probe at least. Giving up sends
+a reset.
 
 ### TCP retransmission timeout (`tcp::retransmit`, `tcp::recovery`)
 
@@ -3803,8 +4123,7 @@ retransmission is as old as `tcp_retries2` (15) retransmissions would take
 starting from 200 ms, 924.6 s; an orphan gets `tcp_orphan_retries` (0 stands
 for 8, 102.2 s); `TCP_USER_TIMEOUT` replaces the time, and the timer is
 brought forward to it. After `tcp_retries1` (3) the route is looked up again
-and, with `tcp_mtu_probing`, the segment size lowered (nothing searches back
-up). An ACK that advances `SND.UNA` renews the budget. An active open gets
+and, with `tcp_mtu_probing`, the segment size lowered (`tcp::mtu_probe`). An ACK that advances `SND.UNA` renews the budget. An active open gets
 `tcp_syn_linear_timeouts` (4) timeouts of 1 s and then `tcp_syn_retries` (6)
 that back off, and no more time than the latter take from the first SYN on; a
 SYN-ACK gets `tcp_synack_retries` (5). After the handshake `ssthresh` is not set
@@ -3881,8 +4200,25 @@ new data, and an ACK of data that was never resent ends the recovery. That,
 an echoed timestamp from before the retransmission, or a D-SACK for every
 retransmission restores the window and `ssthresh` (`tcp_try_undo_*`).
 
-Data that arrives again turns delayed ACKs off for up to 16 segments
-(`tcp_enter_quickack_mode`).
+What arrived is acknowledged as in Linux (`tcp::delack`). The ACK goes out at
+once for the first 16 segments of a connection and for as many after data that
+came again or past the window (`tcp_enter_quickack_mode`), for the first three
+segments past a gap, and for more than one full segment if the window can move on with it
+(`__tcp_ack_snd_check`). Else data of ours takes it along, or the read that
+makes room or empties the buffer sends it (`__tcp_cleanup_rbuf`), or a timer
+does after 40 ms at first and at most `TCP_DELACK_MAX`
+(`tcp_send_delayed_ack`, counted under `DelayedACKs`). A connection whose
+application answers what it reads is in ping-pong mode, after
+`net.ipv4.tcp_pingpong_thresh` answers in a row, and has no quick mode; the
+peer's FIN brings that too, so that ours takes its ACK along. `TCP_QUICKACK`
+reads and sets that mode. In FIN-WAIT a FIN is acknowledged at once.
+After those three, one ACK stands for up to `net.ipv4.tcp_comp_sack_nr`
+segments past the gap (`tcp::comp_sack`, counted under `TCPAckCompressed`). A
+high-resolution timer sends it after `tcp_comp_sack_rtt_percent` of the round trip (33) and at most
+`tcp_comp_sack_delay_ns`, give or take `tcp_comp_sack_slack_ns`; a segment of
+ours takes it along; and it goes out before a range that no ACK has named among
+the first two blocks would move further back. A peer without SACK gets an ACK
+for each segment.
 The receiver reports what arrived twice in a D-SACK (`tcp_dsack_set`), unless
 `tcp_dsack` is 0: what of a segment lies below `RCV.NXT` or is held out of order
 already, as far as that is one range (`tcp_dsack_extend`). It is the first SACK
@@ -3904,21 +4240,25 @@ CLOSE-WAIT for CLOSED (`tcp_set_state`). `InSegs` has every segment, bad ones to
 `InErrs` those with a wrong checksum or data offset and a SYN in ESTABLISHED,
 `OutSegs` every segment but repeated data and SYNs, a frame that a device cuts as
 the segments it makes, and `RetransSegs` the repeated ones, among them SYN-ACKs, which
-are in both. `CurrEstab` is counted when it is read.
+are in both. `CurrEstab` is counted when it is read. What `tcp::tw` sends counts as the
+ACK or reset that it is (`tcp_v4_send_ack`).
 
 A connection between two sockets of the host counts the segments that it takes on `lo`
 (`tcp::within_host`), each as sent and as received: a SYN, a SYN-ACK and an ACK, or the
-reset that refuses it; data in segments of the MSS that the MTU of `lo` and TCP_MAXSEG
-leave; a FIN and its ACK where an end shuts down or closes. The first segments that a side
-gets are acknowledged at once (`tcp_in_quickack_mode`). After those, and at a side that
-answers, the ACK goes with its data, once the reader has taken all, or more than one
-segment, when half a window waits for it, or after 40 ms. The end of a write that fills no
-segment waits for the ACK of the one before (`tcp_nagle_check`), or up to 200 ms with
-TCP_CORK or MSG_MORE, and is one segment with what is written until then or the FIN; the
-reader has it at once. A reset, with `OutRsts` and `EstabResets`, is what a close with
-unread data, one with SO_LINGER and no time, one with a TCP_LINGER2 below 0 before the
-other end's FIN, `connect(AF_UNSPEC)`, a listener that stops before it accepted, and data
-for a closed socket bring. The probes of an idle connection
+reset that refuses it, and the SYNs that a listener without room drops; data in segments
+of the MSS that the MTU of `lo`, `TCP_MAXSEG` of both ends and half of the window
+(`tcp_bound_to_half_wnd`) leave; a FIN and its ACK where an end shuts down or closes. The
+first segments that a side gets are acknowledged at once (`tcp_in_quickack_mode`). After
+those, and at a side that answers, the ACK goes with its data, once the reader has taken
+all, or more than one segment, when half a window waits for it, or after 40 ms. The end of
+a write that fills no segment waits for the ACK of the one before (`tcp_nagle_check`), or up
+to 200 ms with TCP_CORK or MSG_MORE, and is one segment with what is written until then or
+the FIN; the reader has it at once. A reset, with `OutRsts` and `EstabResets`, is what a
+close with unread data, one with SO_LINGER and no time, one with a TCP_LINGER2 below 0
+before the other end's FIN, `connect(AF_UNSPEC)`, a listener that stops before it accepted,
+and data for a closed socket bring. One that TCP_DEFER_ACCEPT holds back counts in
+`PassiveOpens` once it is established, and a reset before that in `AttemptFails`. The
+probes of an idle connection
 with SO_KEEPALIVE, and of one whose reader leaves no room, are counted with their answers
 when it is used again, ends or the file is read. The connection holds its counters
 and its MSS, and looks at the MTU again only after some MTU has changed, so that data
@@ -3969,7 +4309,7 @@ socket lock protects protocol state.
 | `connect`: no answer | `ETIMEDOUT` (or the soft ICMP error) | `tcp_write_err` |
 | RST in ESTABLISHED / FIN-WAIT / CLOSING / LAST-ACK | `ECONNRESET` | `tcp_reset` |
 | RST in CLOSE-WAIT | `EPIPE` | `tcp_reset` |
-| RST in TIME-WAIT | ends TIME-WAIT; no error (unread bytes, then `0`) | `tcp_timewait_state_process` (`tcp_rfc1337` = 0) |
+| RST in TIME-WAIT | ends TIME-WAIT unless `tcp_rfc1337` is set; no error (unread bytes, then `0`) | `tcp_timewait_state_process` |
 | retransmit or keepalive give-up | `sk_err_soft` if set, else `ETIMEDOUT` | `tcp_write_err` |
 | ICMP error once established | soft only: `SO_ERROR`, or the errno of a later timeout; never aborts | `tcp_v4_err` (RFC 1122 §4.2.3.9) |
 | ICMP FRAG_NEEDED / REDIRECT / SOURCE_QUENCH; quoted seq outside `[snd_una, snd_nxt]` | ignored | `tcp_v4_err` |
@@ -5352,17 +5692,33 @@ References (public-only, all IETF documents):
   `icmpv6_err_convert`: queued for `MSG_ERRQUEUE` under `IPV6_RECVERR`, with
   what it quotes of the datagram's payload, else reported to a connected socket
   if the error is a hard one.
+- `icmp_err::install` takes the hooks for raw and ping sockets, one for each version of
+  IP. They get every ICMP and ICMPv6 error of the namespace that quotes eight bytes
+  behind the IP headers (`icmp_err::Quoted`, `icmp_socket_deliver`, `icmpv6_notify`), but
+  no "fragment reassembly time exceeded" and no unreachable code above 15 over IPv4.
+  `icmp_err::ErrorRx` is how the error arrived; the errors for UDP sockets have it too.
 - `ipv6::icmp6_sock::open_in(ns, echo_id)` opens a raw ICMPv6 socket in a
-  namespace and `set_net_ns(id, ns)` moves it; `on_rx` / `on_rx_on` take the
+  namespace and `set_net_ns(id, ns)` moves it; `deliver`, `on_rx` and `on_rx_on` take the
   namespace a message arrived in and deliver to that namespace's sockets
-  only (`raw_v6_match`).
+  only, by what `set_place` says that they are bound and connected to
+  (`raw_v6_match`). They see Echo Requests too, which the kernel answers with the
+  traffic class of the request.
+  Such a socket sees every ICMPv6 message for its host whose checksum is right,
+  those of neighbour discovery and those that the host does not take included
+  (`raw6_local_deliver`).
+- `ipv6::echo` gives Echo Replies to ping sockets (`ping_rcv`), and `Within` takes an
+  ICMPv6 message to an address of this host, or the copy of one to a group, through the
+  netfilter hooks to the raw and ping sockets, and answers an Echo Request.
+  `Within::packet` is that packet for the transmit timestamps of its sender. A message
+  that leaves has its `SO_TIMESTAMPING` request with it (`send_icmp6_headers_in`), also
+  while it waits for the neighbour, and the first of its fragments is stamped.
 - `ipv6_stack::send_icmp6_in` is the ICMPv6 transmit entry point
   (`#1536`): it resolves the link-layer destination (RFC 2464 §7
   multicast mapping for ff00::/8, neighbor-cache lookup of the first hop
   otherwise), sends a message above the path MTU in fragments (with
   `IPV6_DONTFRAG` or a DF-preserving `IPV6_MTU_DISCOVER` a raw socket gets
   `EMSGSIZE`; `Icmp6TxOpts::device_mtu`: from `IPV6_PMTUDISC_PROBE` on the device's
-  MTU counts and not the path's),
+  MTU counts and not the path's, `frag_size`: `IPV6_MTU`),
   stamps the RFC 4443 §2.3 pseudo-header checksum, and emits the
   Ethernet + IPv6 frame through the interface's device path. A unicast
   cache miss queues the complete message on the neighbour's queue (the one
@@ -5405,6 +5761,32 @@ References (public-only, all IETF documents):
   enabled. Control records use Linux `put_cmsg` truncation: a record prefix is
   copied when its header fits, `msg_controllen` reports consumed bytes, and
   `MSG_CTRUNC` reports omitted data.
+- `ipv6::tx_headers::TxHeaders` is what a send adds to the IPv6 header: the flow
+  label and the extension headers (`struct ipv6_txoptions`), each whole.
+  `send_udp_tstamped` and `send_icmp6_headers_in` write them in the order of
+  RFC 8200 §4.1. Hop-by-hop options, the destination options for the nodes of a
+  routing header and that header are in every fragment, those for the destination
+  in the payload that is cut (`ipv6_push_nfrag_opts`, `ipv6_push_frag_opts`); all
+  count for the MTU. With a routing header the packet is routed to the node that it
+  names (`fl6_update_dst`), and the checksum is for the final destination.
+  Netfilter sees the packet with its headers, before it is cut.
+- `rx_headers::RxHeaders` is what a received packet has beside its addresses, traffic
+  class and hop limit: the flow label, the extension headers and the size of the longest
+  fragment. While the protocol handlers run for a packet, `rx_headers::current` gives
+  them (`RxHeadersScope`); UDP, raw and ping sockets keep them with a message, and
+  `recvmsg` shows them as `IPV6_FLOWINFO`, `IPV6_HOPOPTS`, `IPV6_DSTOPTS`, `IPV6_RTHDR`
+  and `IPV6_RECVFRAGSIZE`, or as the `IPV6_2292*` messages, to a socket that asked for
+  them (`ip6_datagram_recv_specific_ctl`). What stays within the host has those that its
+  sender gave.
+  Of an IPv4 packet it is the size of the longest fragment, which `IP_RECVFRAGSIZE`
+  shows (`ip_cmsg_recv_fragsize`).
+- A Fragment header may be behind hop-by-hop options, destination options and a routing
+  header. The whole packet has those of the first fragment (`ip6_frag_reasm`), and what
+  was cut may begin with destination options.
+- `ip_options::IpOptions` is `struct ip_options` for IPv4: `compile` checks what a
+  socket gave, and the frame builders of UDP, ping and raw sockets put it behind the
+  header with the address of this host, the time and the last destination in their
+  places (`ip_options_build`). With a source route `dst` is the first node.
 - Neighbour discovery is taken only with hop limit 255 and unfragmented
   (RFC 4861 §7.1, RFC 6980). A Neighbor Advertisement updates an entry of the
   neighbour table and creates none; it replaces a known address only with the

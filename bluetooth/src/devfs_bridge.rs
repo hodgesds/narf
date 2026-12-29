@@ -38,7 +38,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use narf_filesystem::{FileOps, FileType, FsFuture, Mode, Stat, POLL_IN};
 
@@ -201,7 +201,8 @@ impl FileOps for RfcommPort {
 
 /// Map of minor → RfcommPort.  Analogous to Linux's `rfcomm_dev_list`
 /// (`net/bluetooth/rfcomm/tty.c:71`).
-static RFCOMM_REGISTRY: IrqSafeSpinLock<Vec<TcbArc<RfcommPort>>> = IrqSafeSpinLock::new(Vec::new());
+static RFCOMM_REGISTRY: SharedRegistryLock<Vec<TcbArc<RfcommPort>>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Allocate the next free minor number, create a port, and register it.
 /// Returns the minor number (= the N in `/dev/rfcomm<N>`).
