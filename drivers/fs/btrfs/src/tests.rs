@@ -34,7 +34,6 @@ mod dead_subvolumes;
 mod default_acl;
 mod dir_xattr;
 mod discard;
-mod exchange;
 mod extent_window;
 mod group_commit;
 mod grow_tall;

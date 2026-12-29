@@ -360,14 +360,6 @@ a name gets another the same way. A file opened with `O_EXCL`
 file of another subvolume or filesystem `EXDEV`, a 65536th link `EMLINK`. An
 `fsync` of a file without a name writes nothing: no crash would bring it back.
 
-`RENAME_EXCHANGE` (`write::exchange`, Linux `btrfs_rename_exchange`) swaps two
-names of one subvolume, or two subvolumes that are in different ones; anything
-else between two subvolumes is `EXDEV`. Two inodes swap as one operation of the
-running transaction, and an `fsync` of either commits, as after any other rename.
-With a subvolume the swap is a transaction of its own, which moves the
-`ROOT_REF` and `ROOT_BACKREF` as well. Nothing goes into itself (`EINVAL`), also
-no subvolume into one that it has below it.
-
 Deleting a subvolume (`write::destroy_subvolume`, Linux
 `btrfs_delete_subvolume`) is one transaction that does not look at its tree:
 the name and the root refs go, the subvolume leaves its entries of the uuid

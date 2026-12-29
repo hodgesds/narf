@@ -78,7 +78,6 @@ use crate::allocator::Allocator;
 
 pub(crate) mod chunk_alloc;
 pub(crate) mod drop_tree;
-pub(crate) mod exchange;
 pub(crate) mod fileops;
 mod free_space;
 #[cfg(feature = "kernel-test")]
