@@ -313,7 +313,7 @@ fn advise_mirrors(
 /// be imported, PRIME-attached or USERPTR (Linux blocks imported and
 /// exported dma-bufs from purgeable state). Declined DONTNEED still
 /// reports retained truthfully; the shrinker reclaims a recorded
-/// DONTNEED object later, once unbound, under allocation pressure.
+/// DONTNEED object later, under allocation pressure, while no job uses it.
 fn advise_purgeable(state: &State, start: u64, end: u64, dontneed: bool) -> bool {
     let mut objects: Vec<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>> = Vec::new();
     for mapping in state
@@ -454,13 +454,12 @@ pub(crate) const fn has_purging_support(s: PurgingSupport) -> bool {
 }
 
 /// Whether a DONTNEED object is shrinker-eligible under global
-/// reclaim: same eligibility as the same-open shrinker (unbound,
-/// unpinned, sole owner, no CPU alias/import/userptr/VRAM/WC).
+/// reclaim: same eligibility as the same-open shrinker (unpinned, only
+/// its handle and VMs own it, no CPU alias/import/userptr/VRAM/WC).
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PurgeEligibility {
     pub dontneed: bool,
-    pub bound: bool,
     pub pinned: bool,
     pub sole_owner: bool,
     pub cpu_alias_or_import: bool,
@@ -470,13 +469,7 @@ pub(crate) struct PurgeEligibility {
 
 #[cfg(test)]
 pub(crate) const fn purge_eligible(e: PurgeEligibility) -> bool {
-    e.dontneed
-        && !e.bound
-        && !e.pinned
-        && e.sole_owner
-        && !e.cpu_alias_or_import
-        && !e.userptr
-        && !e.vram_or_wc
+    e.dontneed && !e.pinned && e.sole_owner && !e.cpu_alias_or_import && !e.userptr && !e.vram_or_wc
 }
 
 /// Global-reclaim purge planner (#3510 remainder): under memory

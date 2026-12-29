@@ -535,19 +535,19 @@ impl GemObject {
         Ok(())
     }
 
-    /// Whether nothing but the reference of its handle keeps a DONTNEED object
-    /// from being purged. Eligible is deliberately narrow, the scoped slice of
-    /// Linux's shrinker, which also evicts VRAM and swaps: system write-back
-    /// frames only, not VM-bound, not scanout, no CPU mmap alias, no PRIME
-    /// attachment or pin, no import, no USERPTR pins, no WC pages, and no
-    /// reservation fences. The caller additionally requires the handle table to
-    /// be the sole owner, so no job, VMA or mapping can hold the frames being
-    /// freed; a later bind or submit of the purged object sees no pages, never
-    /// freed frames. CPU access of it is refused by [`Self::range`]; a CPU
-    /// mapping of it has no pages. Allocates nothing.
+    /// Whether only its handle and mappings of VMs keep the pages of a DONTNEED
+    /// object, asked with [`RESERVATIONS`] held. Eligible is deliberately narrow,
+    /// the scoped slice of Linux's shrinker, which also swaps: system write-back
+    /// frames only, not scanout, no CPU mmap alias, no PRIME attachment or pin,
+    /// no import, no USERPTR pins, no WC pages, no placement pin and no
+    /// reservation fences. The caller additionally asks [`Self::only_vms_hold`].
+    /// A mapping of a VM does not matter (`xe_bo_move_notify` unbinds it): the
+    /// tables of a job are its own, and it pins the object before it looks at the
+    /// pages, so a later one finds none. CPU access of a purged object is refused
+    /// by [`Self::range`]; a CPU mapping of it has no pages. Allocates nothing.
     fn may_purge(&self) -> bool {
-        if self.vm_bound()
-            || self.scanout()
+        if self.scanout()
+            || self.dma_pins.load(Ordering::Acquire) != 0
             || self.is_imported()
             || self.is_userptr()
             || self.is_wc()
@@ -563,6 +563,44 @@ impl GemObject {
             }
         }
         !self.dma_buf.resv.is_busy(dma_resv_usage_rw(true))
+    }
+
+    /// Whether nothing holds `this` but one reference of the caller and the
+    /// mappings that VMs have published.
+    fn only_vms_hold(this: &narf_lib::tcb_arena::TcbArc<Self>) -> bool {
+        let bound = this.vm_bind_count();
+        narf_lib::tcb_arena::TcbArc::strong_count(this) == 1 + bound as usize
+            && this.vm_bind_count() == bound
+    }
+
+    /// Give up the local memory of a DONTNEED object that would have to move out
+    /// of it, instead of a copy of what nobody needs (`xe_bo_move` with
+    /// `xe_ttm_bo_purge`). `None`: it is needed, or in use.
+    fn purge_vram(&self, allow_scanout: bool) -> Option<Released> {
+        let _reservation = RESERVATIONS.lock();
+        let _cpu = self.cpu.lock();
+        let mut backing = self.backing.lock();
+        if backing.vram.is_none()
+            || !self.idle(true)
+            || self.dma_pins.load(Ordering::Acquire) != 0
+            || (!allow_scanout && self.scanout())
+            || cpu_mapping::has_active_aliases(self)
+            || self
+                .purgeable
+                .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return None;
+        }
+        let vram = backing.vram.take();
+        let ccs = backing.ccs_backup.take();
+        self.storage.store(STORAGE_SYSTEM, Ordering::Release);
+        self.vram_page_sz.store(PAGE, Ordering::Release);
+        Some(Released {
+            ccs,
+            vram,
+            frames: narf_lib::tcb_map::TcbChunks::new(),
+        })
     }
 
     /// Make device writes visible to CPU reads: CLFLUSH evicts any stale
@@ -1705,6 +1743,10 @@ impl GemObject {
         // the move (dma_buf_invalidate_mappings). Their submitted work is in
         // the shared reservation, which the swap finds idle or refuses.
         this.dma_buf.invalidate_mappings();
+        if let Some(released) = this.purge_vram(allow_scanout) {
+            drop(released);
+            return Ok(this.size);
+        }
         let requires_ccs = {
             let backing = this.backing.lock();
             let Some(vram) = &backing.vram else {
@@ -1745,6 +1787,7 @@ impl GemObject {
                 return Ok(());
             }
             if !this.idle(true)
+                || this.is_purged()
                 || this.dma_pins.load(Ordering::Acquire) != 0
                 || cpu_mapping::has_active_aliases(this)
             {
@@ -1795,6 +1838,8 @@ impl GemObject {
             || this.is_userptr()
             || this.is_wc()
             || this.is_imported()
+            // xe_gpuvm_validate: a purged object gets no storage again.
+            || this.is_purged()
         {
             return Err(FsError::Unsupported);
         }
@@ -1996,7 +2041,9 @@ impl Drop for PendingCharge {
 #[derive(Debug)]
 struct Handles {
     next: u32,
-    bytes: u64,
+    /// Objects that VMs still mapped when their handle was closed. Reclaim finds
+    /// them here.
+    closed: narf_lib::tcb_map::TcbChunks<narf_lib::tcb_arena::TcbWeak<GemObject>>,
     objects: narf_lib::tcb_map::TcbMap<u32, narf_lib::tcb_arena::TcbArc<GemObject>>,
     reserved: narf_lib::tcb_map::TcbMap<u32, u64>,
 }
@@ -2033,7 +2080,7 @@ impl GemState {
             pending_budget: IrqSafeSpinLock::new(None),
             handles: narf_lib::tcb_arena::TcbArc::new(IrqSafeSpinLock::new(Handles {
                 next: HANDLE_BASE,
-                bytes: 0,
+                closed: narf_lib::tcb_map::TcbChunks::new(),
                 objects: narf_lib::tcb_map::TcbMap::new(),
                 reserved: narf_lib::tcb_map::TcbMap::new(),
             })),
@@ -2123,10 +2170,7 @@ impl GemState {
         handle: u32,
         object: narf_lib::tcb_arena::TcbArc<GemObject>,
     ) -> Result<(), FsError> {
-        let size = object.size;
-        let mut handles = self.handles.lock();
-        handles.objects.insert(handle, object);
-        handles.bytes += size;
+        self.handles.lock().objects.insert(handle, object);
         Ok(())
     }
 
@@ -2523,7 +2567,6 @@ impl GemState {
                 let handle = handles.next;
                 handles.next = next;
                 handles.objects.insert(handle, object.clone());
-                handles.bytes += size;
                 Ok(handle)
             }
             (None, _) => Err(FsError::OutOfMemory),
@@ -2555,18 +2598,27 @@ impl GemState {
         let handle = handles.next;
         handles.next = handle.checked_add(1).ok_or(FsError::OutOfMemory)?;
         handles.objects.insert(handle, object.clone());
-        handles.bytes += object.size;
         Ok(handle)
     }
 
     pub fn close(&self, handle: u32) -> Result<(), FsError> {
         let mut handles = self.handles.lock();
         let object = handles.objects.remove(&handle).ok_or(FsError::NotFound)?;
-        if !object.is_purged() {
-            handles.bytes -= object.size;
-        }
         // Other owners (VMA, VM, jobs) retain this backing independently.
         drop(handles);
+        if object.vm_bound() {
+            // Without memory for it reclaim merely misses the object.
+            let room = narf_lib::tcb_map::lock_with_chunk(
+                || self.handles.lock(),
+                |handles| &mut handles.closed,
+            );
+            if let Ok(mut handles) = room {
+                handles.closed.retain(|object| object.strong_count() != 0);
+                handles
+                    .closed
+                    .push(narf_lib::tcb_arena::TcbArc::downgrade(&object));
+            }
+        }
         drop(object);
         Ok(())
     }
@@ -2717,7 +2769,6 @@ impl VramPublication<'_> {
         // One transfer under handles+budget: never double charge, no gap.
         totals.count -= 1;
         totals.bytes -= self.size;
-        handles.bytes += self.size;
         drop(totals);
         let mut charge = quota.take().expect("verified pending charge");
         charge.active = false;
@@ -2862,7 +2913,6 @@ mod tests {
         assert!(!object.is_purged());
         drop(object);
         assert_eq!(gem.fixture_shrink_purgeable(), PAGE);
-        assert_eq!(gem.handles.lock().bytes, 0);
         let object = gem.object(handle).unwrap();
         assert!(object.is_purged());
         assert!(!object.madvise_purgeable(false));
