@@ -12,7 +12,7 @@ everything from pinned source and put both beside the demo.
 | `stage.py` | Adds notices, the kernel's source with its crates, and compressed copies, among them a Brotli kernel that is two fifths smaller. Puts all but the page and the service worker in a directory named after its contents. |
 | `page.py` | Carries the page of another copy, with its images, over to a public copy. |
 | `narf.caddy` | Serves the result at `/narf` with Caddy. |
-| `check.py` | Checks a running server: redirect, headers, types, compression and caching. |
+| `check.py` | Checks a running server: redirect, security headers, types, compression and caching. |
 
 The `browser-demo` workflow runs them, boots the site behind Caddy at `/narf`
 in Chromium, Firefox and WebKit, and keeps it as the artifact
@@ -60,6 +60,10 @@ example.org {
 ```
 
 Then reload Caddy and run `check.py https://example.org/narf`.
+
+`narf.caddy` lets the page run and load nothing but its own files, and no other
+site can show it in a frame. A page that you change must keep its scripts and
+images beside it.
 
 An update is unpacked over the old copy. The page is checked for changes on
 each visit and names the directory with the new files, so no cache has to be
