@@ -446,7 +446,13 @@ impl E100 {
         cookie: u64,
         handler: fn(u64) -> narf_interrupts::dispatch::IrqStatus,
     ) -> bool {
-        let Some(irq) = Intx::request(&self.cap, &self.device, "e100", cookie, handler) else {
+        let action = narf_interrupts::IrqAction {
+            name: "e100",
+            cookie,
+            handler,
+            domain: DomainId::DRIVER_0,
+        };
+        let Some(irq) = Intx::request(&self.cap, &self.device, action) else {
             return false;
         };
         self.vector.store(irq.vector(), Ordering::Release);

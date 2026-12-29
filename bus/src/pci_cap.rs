@@ -26,8 +26,6 @@
 //! | 0x11  | MSI-X                     |
 //! | 0x13  | Conventional PCI Hot-Plug |
 
-use core::sync::atomic::{compiler_fence, Ordering};
-
 use narf_memory::PhysAddr;
 
 use crate::device::{BusDevice, BusKind};
@@ -151,28 +149,22 @@ impl Iterator for CapIter {
 
 #[inline]
 unsafe fn cfg_read8(cfg: PhysAddr, off: u64) -> u8 {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: caller asserts the byte is readable.
-    let v = unsafe {
+    unsafe {
         match crate::ecam::ptr_for(cfg, off) {
-            Some(p) => core::ptr::read_volatile(p as *const u8),
+            Some(p) => narf_arch::mmio::read8(p as u64),
             None => u8::MAX,
         }
-    };
-    compiler_fence(Ordering::SeqCst);
-    v
+    }
 }
 
 #[inline]
 unsafe fn cfg_read16(cfg: PhysAddr, off: u64) -> u16 {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: caller asserts the word is readable + 2-byte aligned.
-    let v = unsafe {
+    unsafe {
         match crate::ecam::ptr_for(cfg, off) {
-            Some(p) => core::ptr::read_volatile(p as *const u16),
+            Some(p) => narf_arch::mmio::read16(p as u64),
             None => u16::MAX,
         }
-    };
-    compiler_fence(Ordering::SeqCst);
-    v
+    }
 }

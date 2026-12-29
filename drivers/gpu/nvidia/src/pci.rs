@@ -33,7 +33,7 @@
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_driver_runtime::{
     map_bar, BusDevice, BusDeviceCap, Cap, Lock as IrqSafeSpinLock, MmioRegion, Write,
@@ -151,7 +151,6 @@ impl NvidiaDevice {
         // captured; offset 0 is the universal PMC_BOOT_0 register.
         // SAFETY: Valid MMIO bounds or trusted driver environment
         let boot0_raw = unsafe { regs.read32(crate::mc::PMC_BOOT_0) };
-        compiler_fence(Ordering::SeqCst);
         if !Boot0::looks_present(boot0_raw) {
             return Err(ProbeError::DeviceGone);
         }

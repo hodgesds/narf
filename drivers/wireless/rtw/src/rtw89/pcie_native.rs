@@ -38,9 +38,9 @@ impl Native<'_> {
             };
             let pointer =
                 narf_bus::ecam::ptr_for(cfg_phys, u64::from(address)).ok_or(Error::Access)?;
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            narf_driver_macros::barrier::dma_wmb();
             let value = operation(pointer);
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            narf_driver_macros::barrier::dma_rmb();
             Ok(value)
         })
         .map_err(|_| Error::Access)?

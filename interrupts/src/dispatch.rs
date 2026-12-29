@@ -57,6 +57,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use core::task::Waker;
 
 use alloc::vec::Vec;
+use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tracepoint;
 
@@ -553,6 +554,45 @@ pub fn install_handler_named_domain_once(
         name,
         domain: if domain < 16 { domain } else { 0 },
     });
+}
+
+/// One handler to request, with everything the interrupt core needs to run
+/// it (Linux `struct irqaction`).
+///
+/// The request calls take this rather than loose arguments so that no
+/// handler is installed without a [`domain`](Self::domain).
+#[derive(Copy, Clone, Debug)]
+pub struct IrqAction {
+    pub name: &'static str,
+    /// Passed to `handler` on every delivery; with `name` it is the key
+    /// that removes the action again.
+    pub cookie: u64,
+    pub handler: SyncHandler,
+    /// The protection domain whose memory the handler touches: its
+    /// driver's, or [`DomainId::FRAME`] for a handler that touches none
+    /// (an interrupt controller's demultiplexer). The handler is denied
+    /// every other driver domain.
+    pub domain: DomainId,
+}
+
+impl IrqAction {
+    /// Add the action to `vector`'s chain.
+    pub fn install(&self, vector: u8) {
+        install_handler_named_domain(
+            vector,
+            self.name,
+            self.cookie,
+            self.handler,
+            self.domain.raw(),
+        );
+    }
+
+    /// Take the action out of `vector`'s chain and wait for a running
+    /// handler, so that its cookie may go.
+    pub fn remove(&self, vector: u8) {
+        remove_handler(vector, self.name, self.cookie);
+        synchronize_irq(vector);
+    }
 }
 
 /// Back-compat shim: install with a `fn()` signature. Wraps the

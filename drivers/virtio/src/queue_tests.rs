@@ -15,11 +15,18 @@
 //! `head >= vring.num` and frees through its `desc_state[]` array
 //! for the same reason.
 
-use narf_io::{alloc_coherent, DmaBuffer};
+use alloc::sync::Arc;
+
+use narf_io::{alloc_coherent, CoherentPool, DmaBuffer, DmaCoherence, DmaDevice};
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::id::DomainId;
+use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
+use crate::iommu_pci::events::{EventQueue, Fault};
+use crate::iommu_pci::requests::{probe_area, RequestQueue, POOL_LEN, STATUS_IOERR, STATUS_OK};
+use crate::queue::{
+    settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
+};
 use crate::rng_pci::EntropyQueue;
 
 const CAPACITY: u16 = 8;
@@ -37,7 +44,7 @@ fn desc() -> VirtqDesc {
 /// alive for the queue's lifetime.
 fn make_queue() -> Option<(DmaBuffer, Virtqueue)> {
     let buf = alloc_coherent(4096, DomainId::HOST).ok()?;
-    let layout = VirtqueueLayout::new(CAPACITY, buf.dma_addr().raw())?;
+    let layout = VirtqueueLayout::new(CAPACITY, &buf)?;
     // SAFETY: layout was just produced by VirtqueueLayout::new over
     // `buf`, a freshly allocated DMA-coherent page the caller keeps
     // alive alongside the queue.
@@ -48,7 +55,7 @@ fn make_queue() -> Option<(DmaBuffer, Virtqueue)> {
 /// Read descriptor `id` straight from the DMA table, as the device
 /// sees it.
 fn read_desc(buf: &DmaBuffer, id: u16) -> VirtqDesc {
-    let table = narf_memory::PhysAddr::new(buf.dma_addr().raw()).kernel_mut_ptr::<VirtqDesc>();
+    let table = buf.cpu_mut_ptr::<VirtqDesc>();
     // SAFETY: id < CAPACITY in every caller; the table is the first
     // CAPACITY entries of the DMA page `buf` owns.
     unsafe { core::ptr::read_volatile(table.add(id as usize)) }
@@ -57,7 +64,7 @@ fn read_desc(buf: &DmaBuffer, id: u16) -> VirtqDesc {
 /// Rewrite descriptor `id` in the DMA table — the hostile device
 /// forging chain links.
 fn write_desc(buf: &DmaBuffer, id: u16, desc: VirtqDesc) {
-    let table = narf_memory::PhysAddr::new(buf.dma_addr().raw()).kernel_mut_ptr::<VirtqDesc>();
+    let table = buf.cpu_mut_ptr::<VirtqDesc>();
     // SAFETY: id < CAPACITY in every caller; see read_desc.
     unsafe { core::ptr::write_volatile(table.add(id as usize), desc) }
 }
@@ -196,10 +203,10 @@ kernel_test_in!(
 /// Publish `avail_event` the way the device does: the trailing u16 of
 /// the used ring, after `flags`, `idx` and `CAPACITY` used elements.
 fn set_avail_event(buf: &DmaBuffer, value: u16) -> bool {
-    let Some(layout) = VirtqueueLayout::new(CAPACITY, buf.dma_addr().raw()) else {
+    let Some(layout) = VirtqueueLayout::new(CAPACITY, buf) else {
         return false;
     };
-    let used = narf_memory::PhysAddr::new(layout.used_ring).kernel_mut_ptr::<u16>();
+    let used = layout.used_ptr();
     // SAFETY: the used ring lies inside the DMA page `buf` owns and is
     // sized for CAPACITY elements plus the trailing avail_event u16.
     unsafe { core::ptr::write_volatile(used.add(2 + CAPACITY as usize * 4), value) }
@@ -291,21 +298,73 @@ kernel_test_in!(
 /// Complete descriptor `id` with `len` written bytes, as the device does:
 /// used element `slot`, then the used index past it.
 fn complete(buf: &DmaBuffer, slot: u16, id: u32, len: u32) -> bool {
-    let Some(layout) = VirtqueueLayout::new(CAPACITY, buf.dma_addr().raw()) else {
+    let Some(layout) = VirtqueueLayout::new(CAPACITY, buf) else {
         return false;
     };
-    let used = narf_memory::PhysAddr::new(layout.used_ring);
+    let ring = layout.used_ptr().cast::<u8>();
     let at = 4 + usize::from(slot % CAPACITY) * 8;
     // SAFETY: the used ring lies inside the DMA page `buf` owns, with
     // CAPACITY 8-byte elements after its 4-byte header.
     unsafe {
-        let ring = used.kernel_mut_ptr::<u8>();
         core::ptr::write_volatile(ring.add(at).cast::<[u32; 2]>(), [id, len]);
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         core::ptr::write_volatile(ring.add(2).cast::<u16>(), slot.wrapping_add(1));
     }
     true
 }
+
+/// The ring is written through the buffer's CPU mapping, and the device is
+/// given its DMA address. Two pages stand for the two views, as they are two
+/// addresses behind an IOMMU: what the queue writes must land in the CPU's,
+/// never at the device address taken for a physical one.
+fn smoke_virtqueue_uses_each_address_on_its_own_side() -> TestResult {
+    let (Ok(mut device_view), Ok(cpu_view)) = (
+        alloc_coherent(4096, DomainId::HOST),
+        alloc_coherent(4096, DomainId::HOST),
+    ) else {
+        return TestResult::Skip("alloc_coherent failed");
+    };
+    device_view.as_mut_slice().fill(0x5a);
+    let device_page = device_view.phys_addr().raw();
+    // SAFETY: both pages are owned here, outlive the pool and its buffer, and
+    // no device is told of either, so nothing depends on their being one.
+    let pool = unsafe {
+        CoherentPool::from_mapping(device_page, cpu_view.cpu_mut_ptr::<u8>() as usize, 4096)
+    };
+    let Ok(pool) = pool else {
+        return TestResult::Fail("pool over an owned page");
+    };
+    let dma = DmaDevice::new(DmaCoherence::NonCoherent, Some(pool), None);
+    let Ok(ring) = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::HOST) else {
+        return TestResult::Skip("pool allocation refused");
+    };
+    let Some(layout) = VirtqueueLayout::new(CAPACITY, &ring) else {
+        return TestResult::Fail("layout");
+    };
+    if layout.desc_table().raw() != device_page {
+        return TestResult::Fail("the device was not given the DMA address");
+    }
+    // SAFETY: `ring` outlives the queue and carries no other one.
+    let mut q = unsafe { Virtqueue::new(layout) };
+    let Some(head) = q.add_buffer(&[desc()]) else {
+        return TestResult::Fail("add_buffer failed");
+    };
+    if read_desc(&cpu_view, head).addr != desc().addr {
+        return TestResult::Fail("the descriptor is not in the CPU's view");
+    }
+    if device_view.as_slice().iter().any(|b| *b != 0x5a) {
+        return TestResult::Fail("the CPU wrote through the device address");
+    }
+    // A ring that does not fit its buffer has no layout.
+    if VirtqueueLayout::new(256, &ring).is_some() {
+        return TestResult::Fail("a ring larger than its page was laid out");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/queue",
+    smoke_virtqueue_uses_each_address_on_its_own_side
+);
 
 /// The entropy buffer stays with the queue: the device always has a request for
 /// it or its bytes wait there, and a late answer serves whoever reads next.
@@ -317,6 +376,7 @@ fn smoke_virtio_rng_request_outlives_its_reader() -> TestResult {
         return TestResult::Skip("alloc_coherent failed");
     };
     let entropy = buf.dma_addr().raw();
+    let entropy_cpu = buf.cpu_mut_ptr::<[u8; 64]>();
     let mut rng = EntropyQueue::new(queue, buf);
     let kicks = core::cell::Cell::new(0);
     let kick = || kicks.set(kicks.get() + 1);
@@ -335,9 +395,7 @@ fn smoke_virtio_rng_request_outlives_its_reader() -> TestResult {
     // The device answers after the reader gave up, and claims too much.
     // SAFETY: the entropy buffer is a page that `rng` owns.
     unsafe {
-        narf_memory::PhysAddr::new(entropy)
-            .kernel_mut_ptr::<[u8; 64]>()
-            .write_volatile([0xa5; 64]);
+        entropy_cpu.write_volatile([0xa5; 64]);
     }
     if !complete(&ring, 0, 0, 9999) {
         return TestResult::Fail("layout");
@@ -377,4 +435,246 @@ fn smoke_virtio_rng_request_outlives_its_reader() -> TestResult {
 kernel_test_in!(
     "drivers/virtio/rng-pci",
     smoke_virtio_rng_request_outlives_its_reader
+);
+
+/// A request that timed out is still the device's: its descriptors and its
+/// buffer may not be reused before the device returns the chain, and the late
+/// completion must not pass for another request's.
+fn smoke_virtqueue_keeps_an_abandoned_request_for_the_device() -> TestResult {
+    let (Some((buf, mut q)), Ok(data)) = (make_queue(), alloc_coherent(4096, DomainId::HOST))
+    else {
+        return TestResult::Skip("alloc_coherent failed");
+    };
+    let data = Arc::new(data);
+    let Some(late) = q.add_buffer(&[desc()]) else {
+        return TestResult::Fail("add_buffer failed");
+    };
+    q.abandon(late, Some(data.clone()));
+    if !q.has_abandoned() || q.abandoned_returned() {
+        return TestResult::Fail("the device had not returned the chain");
+    }
+    let Some(next) = q.add_buffer(&[desc()]) else {
+        return TestResult::Fail("second add_buffer failed");
+    };
+    if next == late {
+        return TestResult::Fail("a descriptor of a live request was reused");
+    }
+    if !complete(&buf, 0, u32::from(late), 7) || !complete(&buf, 1, u32::from(next), 9) {
+        return TestResult::Fail("could not play the device");
+    }
+    if q.poll_used() != Some((u32::from(next), 9)) || q.poll_used().is_some() {
+        return TestResult::Fail("the late completion was reported");
+    }
+    if q.has_abandoned() || !q.free_chain(u32::from(next)) || q.free_chain(u32::from(late)) {
+        return TestResult::Fail("the late chain was not taken back once");
+    }
+    if Arc::strong_count(&data) != 2 {
+        return TestResult::Fail("the buffer was freed under the queue's lock");
+    }
+    let queue = IrqSafeSpinLock::new(Some(q));
+    if !settle_abandoned(&queue) || Arc::strong_count(&data) != 1 {
+        return TestResult::Fail("the returned buffer was not freed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/queue",
+    smoke_virtqueue_keeps_an_abandoned_request_for_the_device
+);
+
+/// Several IOMMU requests are with the device at once, each in memory of its
+/// own: the answers go to their submitters in whatever order they come, and
+/// one that nobody waits for any more keeps its memory until the device
+/// returns it.
+fn smoke_virtio_iommu_requests_do_not_share_memory() -> TestResult {
+    let (Some((ring, queue)), Ok(pool)) = (make_queue(), alloc_coherent(4096, DomainId::HOST))
+    else {
+        return TestResult::Skip("alloc_coherent failed");
+    };
+    let (pool_dma, pool_cpu) = (pool.dma_addr().raw(), pool.cpu_mut_ptr::<u8>());
+    let mut requests = RequestQueue::new(queue, pool, 0);
+    // The device's side: the status goes where the second descriptor points.
+    let answer = |slot: u16, head: u16, status: u8| {
+        let tail = read_desc(&ring, read_desc(&ring, head).next).addr - pool_dma;
+        // SAFETY: the queue put the tail in the pool page, which `requests`
+        // owns.
+        unsafe { pool_cpu.add(tail as usize).write_volatile(status) };
+        complete(&ring, slot, u32::from(head), 4)
+    };
+    // The free list hands descriptors out in order, two to a request.
+    let (Some(first), Some(second)) = (requests.send(&[1; 20]), requests.send(&[2; 36])) else {
+        return TestResult::Fail("two requests did not fit");
+    };
+    if first == second || read_desc(&ring, 0).addr == read_desc(&ring, 2).addr {
+        return TestResult::Fail("two requests share memory");
+    }
+    if !answer(0, 2, STATUS_OK) || requests.take(first).is_some() {
+        return TestResult::Fail("an answer went to another request");
+    }
+    if requests.take(second) != Some(STATUS_OK) || requests.take(second).is_some() {
+        return TestResult::Fail("the answer was not given once");
+    }
+    // The first one's submitter gives up, and the device answers late.
+    requests.abandon(first);
+    let Some(third) = requests.send(&[3; 20]) else {
+        return TestResult::Fail("a third request did not fit");
+    };
+    if third == first {
+        return TestResult::Fail("memory of a live request was reused");
+    }
+    if !answer(1, 0, STATUS_IOERR) || requests.take(third).is_some() {
+        return TestResult::Fail("the late answer was taken for another's");
+    }
+    if requests.send(&[4; 20]) != Some(first) {
+        return TestResult::Fail("the returned slot was not given back");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/iommu_pci",
+    smoke_virtio_iommu_requests_do_not_share_memory
+);
+
+/// The answer to a PROBE is the properties of its own endpoint and the status
+/// behind them. One that nobody waits for any more is not taken for the next.
+fn smoke_virtio_iommu_probe_returns_its_properties() -> TestResult {
+    const PROBE_SIZE: usize = 512;
+    let (Some((ring, queue)), Ok(pool)) = (
+        make_queue(),
+        alloc_coherent(POOL_LEN + probe_area(PROBE_SIZE as u32), DomainId::HOST),
+    ) else {
+        return TestResult::Skip("alloc_coherent failed");
+    };
+    let (pool_dma, pool_cpu) = (pool.dma_addr().raw(), pool.cpu_mut_ptr::<u8>());
+    let mut requests = RequestQueue::new(queue, pool, PROBE_SIZE as u32);
+    let Some(slot) = requests.send_probe(0x0403_0201) else {
+        return TestResult::Fail("a probe did not fit");
+    };
+    // The device's side.
+    let request = read_desc(&ring, 0);
+    let answer = read_desc(&ring, request.next);
+    if request.len != 72
+        || request.flags != VIRTQ_DESC_F_NEXT
+        || answer.len as usize != PROBE_SIZE + 4
+        || answer.flags != VIRTQ_DESC_F_WRITE
+        || request.addr + u64::from(request.len) > answer.addr
+    {
+        return TestResult::Fail("the chain is not a PROBE");
+    }
+    let write = |at: usize, byte: u8| {
+        let offset = (answer.addr - pool_dma) as usize + at;
+        // SAFETY: the queue put the answer in the pool, which `requests` owns,
+        // and `at` is inside it.
+        unsafe { pool_cpu.add(offset).write_volatile(byte) };
+    };
+    write(0, 0x11);
+    write(PROBE_SIZE - 1, 0x22);
+    write(PROBE_SIZE, STATUS_OK);
+    // Another request goes on meanwhile, but no second probe.
+    if requests.send_probe(1).is_some() || requests.send(&[1; 20]).is_none() {
+        return TestResult::Fail("the slot of a probe is not its own");
+    }
+    let mut properties = [0xff_u8; PROBE_SIZE];
+    if requests.take_probe(slot, &mut properties).is_some() {
+        return TestResult::Fail("an answer that the device did not give");
+    }
+    if !complete(&ring, 0, 0, PROBE_SIZE as u32 + 4)
+        || requests.take_probe(slot, &mut properties) != Some(STATUS_OK)
+    {
+        return TestResult::Fail("the answer was not given");
+    }
+    if properties[0] != 0x11 || properties[1] != 0 || properties[PROBE_SIZE - 1] != 0x22 {
+        return TestResult::Fail("the properties are not the device's");
+    }
+    // The next endpoint has none, and its submitter gives up.
+    if requests.send_probe(2) != Some(slot) {
+        return TestResult::Fail("the slot was not given back");
+    }
+    // SAFETY: as in `write`.
+    let left = unsafe {
+        pool_cpu
+            .add((answer.addr - pool_dma) as usize)
+            .read_volatile()
+    };
+    if left != 0 {
+        return TestResult::Fail("the last endpoint's properties are still there");
+    }
+    requests.abandon(slot);
+    if requests.send_probe(3).is_some() {
+        return TestResult::Fail("memory of a live request was reused");
+    }
+    // The descriptors that came back last were taken first: 0 and 1 again.
+    if !complete(&ring, 1, 0, 4) || requests.send_probe(3) != Some(slot) {
+        return TestResult::Fail("the returned slot was not given back");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/iommu_pci",
+    smoke_virtio_iommu_probe_returns_its_properties
+);
+
+/// The IOMMU has buffers to report refused DMA in from the start, gets each of
+/// them back once it is read, and what it writes is told apart from an event
+/// that is no fault.
+fn smoke_virtio_iommu_reports_faults() -> TestResult {
+    let (Some((ring, queue)), Ok(pool)) = (make_queue(), alloc_coherent(4096, DomainId::HOST))
+    else {
+        return TestResult::Skip("alloc_coherent failed");
+    };
+    let (pool_dma, pool_cpu) = (pool.dma_addr().raw(), pool.cpu_mut_ptr::<u8>());
+    let mut events = EventQueue::new(queue, pool);
+    for id in 0..CAPACITY {
+        let posted = read_desc(&ring, id);
+        if posted.len as usize != Fault::WIRE_SIZE || posted.flags != VIRTQ_DESC_F_WRITE {
+            return TestResult::Fail("the device has no buffer for an event");
+        }
+    }
+    if events.take().is_some() {
+        return TestResult::Fail("a fault nobody reported");
+    }
+    // The device's side: write the event where descriptor `id` points.
+    let report = |slot: u16, id: u16, event: &[u8; Fault::WIRE_SIZE], len: u32| {
+        let at = (read_desc(&ring, id).addr - pool_dma) as usize;
+        // SAFETY: the queue put the buffer in the pool page, which `events`
+        // owns.
+        unsafe {
+            pool_cpu
+                .add(at)
+                .cast::<[u8; Fault::WIRE_SIZE]>()
+                .write_volatile(*event)
+        };
+        complete(&ring, slot, u32::from(id), len)
+    };
+    let mut event = [0u8; Fault::WIRE_SIZE];
+    event[0] = 2;
+    event[4..8].copy_from_slice(&0x102u32.to_le_bytes());
+    event[8..12].copy_from_slice(&0x18u32.to_le_bytes());
+    event[16..24].copy_from_slice(&0x1_2345_6000u64.to_le_bytes());
+    let mut other = event;
+    other[1] = 1;
+    // One that is no fault, one that is too long, and the fault.
+    if !report(0, 3, &other, 24) || !report(1, 1, &event, 25) || !report(2, 5, &event, 24) {
+        return TestResult::Fail("layout");
+    }
+    let Some(fault) = events.take() else {
+        return TestResult::Fail("the fault was lost");
+    };
+    if alloc::format!("{fault}") != "page fault from EP 24 at 0x123456000 [W]" {
+        return TestResult::Fail("the fault reads differently");
+    }
+    if events.take().is_some() {
+        return TestResult::Fail("one report gave two faults");
+    }
+    // Every buffer is with the device again, for more events than it has.
+    for round in 3..3 + 2 * CAPACITY {
+        if !report(round, 5, &event, 24) || events.take() != Some(fault) {
+            return TestResult::Fail("a buffer did not go back to the device");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/virtio/iommu_pci",
+    smoke_virtio_iommu_reports_faults
 );

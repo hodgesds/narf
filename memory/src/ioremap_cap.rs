@@ -17,11 +17,13 @@
 //! [`MmioWindow`] is the checked form: an unforgeable token (private
 //! fields, no public constructor) minted only by
 //! [`claim_device_window`] — which refuses any range intersecting
-//! known System RAM — or [`claim_ram_window`], the explicit,
-//! greppable opt-in for owned RAM/firmware windows, which may only
-//! be mapped write-back. `ioremap_window` in each arch `ioremap`
-//! module consumes the token; the raw entry point remains for TCB
-//! callers that already hold equivalent authority, and new
+//! known System RAM — [`claim_firmware_window`], which refuses the RAM
+//! the kernel uses but takes memory the firmware kept, or
+//! [`claim_ram_window`], the explicit, greppable opt-in for owned
+//! RAM windows, which may only be mapped write-back.
+//! `ioremap_window` in each arch `ioremap` module consumes the token;
+//! the raw entry point remains for TCB callers that already hold
+//! equivalent authority, and new
 //! device-derived mappings should go through the token.
 
 /// What backs a claimed window.
@@ -31,14 +33,19 @@ pub enum MmioWindowClass {
     Device,
     /// Owned RAM/firmware window: write-back mappings only.
     Ram,
+    /// Memory the firmware kept for itself or shares with a device: never
+    /// a page the kernel allocates from. Pages the boot map calls ACPI RAM
+    /// are mapped write-back whatever is asked for, like the direct map.
+    Firmware,
 }
 
 /// Why a window claim was refused.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum MmioClaimError {
     BadLen,
-    /// The range intersects known System RAM (device claim), or does
-    /// not intersect it at all (RAM claim — use a device claim).
+    /// The range intersects known System RAM (device claim), memory the
+    /// kernel itself uses (firmware claim), or does not intersect System
+    /// RAM at all (RAM claim — use a device claim).
     SystemRam,
 }
 
@@ -117,5 +124,28 @@ pub unsafe fn claim_ram_window(phys: u64, len: u64) -> Result<MmioWindow, MmioCl
         phys,
         len,
         class: MmioWindowClass::Ram,
+    })
+}
+
+/// Claim a window in memory the firmware kept back: a PCC subspace's
+/// shared memory, a table the management firmware fills. Such memory may
+/// be ACPI RAM, which [`claim_device_window`] refuses, but the address
+/// still comes from a table or a mailbox, so a range that touches memory
+/// the kernel allocates from, or the kernel's own image, is refused.
+///
+/// # Safety
+/// As [`claim_device_window`]: the check says what the range is, not who
+/// may touch it.
+pub unsafe fn claim_firmware_window(phys: u64, len: u64) -> Result<MmioWindow, MmioClaimError> {
+    if len == 0 || phys.checked_add(len).is_none() {
+        return Err(MmioClaimError::BadLen);
+    }
+    if crate::frame::kernel_ram_intersects(phys, len) {
+        return Err(MmioClaimError::SystemRam);
+    }
+    Ok(MmioWindow {
+        phys,
+        len,
+        class: MmioWindowClass::Firmware,
     })
 }

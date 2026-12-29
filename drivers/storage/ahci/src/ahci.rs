@@ -71,13 +71,14 @@
 //! | +0x34   | SACT  | SATA Active                     |
 //! | +0x38   | CI    | Command Issue                   |
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use crate::satl::{self, AtaEnd, AtaFailure, AtaPort, Taskfile};
 
 use narf_block::scsi_device::{ScsiData, ScsiInfo};
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
 use narf_capabilities::{Cap, Write};
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_scheduler::device_lock::{DeviceGate, DeviceGuard};
 
@@ -884,7 +885,7 @@ pub fn port_init_and_classify(
     port_clear_pending(regs, port_index);
 
     // ahci_start_fis_rx: CLB / FB (upper dwords only with S64A), then FRE.
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     if cap & CAP_S64A != 0 {
         regs.write32(off + 0x04, (clb >> 32) as u32);
         regs.write32(off + 0x0C, (fb >> 32) as u32);
@@ -1163,7 +1164,7 @@ impl Ahci {
 
         if vector == 0 {
             // No IRQ wired — issue + sync-poll.
-            compiler_fence(Ordering::SeqCst);
+            dma_wmb();
             // SAFETY: identity-mapped MMIO.
             unsafe {
                 self.mmio.write32(off + PORT_CI, bit);
@@ -1183,7 +1184,7 @@ impl Ahci {
         // the caller enforces).
         let mut deadline = narf_time::Deadline::after_ms(5_000);
         let mut waiter = narf_interrupts::wait_for_irq_until(vector, deadline);
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: identity-mapped MMIO.
         unsafe {
             self.mmio.write32(off + PORT_CI, bit);
@@ -1611,7 +1612,7 @@ pub unsafe fn identify_device_for(
     regs.write32(off + PORT_CMD, cmd | CMD_ST);
 
     // Issue command 0 by writing PORT_CI bit 0.
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     regs.write32(off + PORT_CI, 1);
 
     // Poll until CI bit clears. responsive_spin_until keeps cursor
@@ -1641,7 +1642,7 @@ pub unsafe fn identify_device_for(
     // Copy out the IDENTIFY DEVICE response. The CI-clear poll
     // above is what makes the device's writes visible; fence so
     // the bulk copy cannot be hoisted above it.
-    compiler_fence(Ordering::Acquire);
+    dma_rmb();
     let mut out = [0u8; 512];
     // SAFETY: `data_buf` is the base of the 512-byte DMA region the
     // HBA filled with the IDENTIFY response; `out` is a stack array
@@ -1761,7 +1762,7 @@ pub unsafe fn flush_cache_for(
     let cmd = regs.read32(off + PORT_CMD);
     regs.write32(off + PORT_CMD, cmd | CMD_ST);
 
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     regs.write32(off + PORT_CI, 1);
 
     // A flush drains the whole write cache; spinning media can
@@ -1939,7 +1940,7 @@ pub unsafe fn dsm_trim_for(
         let cmd = regs.read32(off + PORT_CMD);
         regs.write32(off + PORT_CMD, cmd | CMD_ST);
 
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         regs.write32(off + PORT_CI, 1);
 
         let mut errored = false;
@@ -2165,7 +2166,7 @@ pub unsafe fn ahci_write_lba_xfer(
         ahci.mmio.write32(off + PORT_CMD, cmd | CMD_ST);
     }
 
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     // SAFETY: same.
     unsafe {
         ahci.mmio.write32(off + 0x38, 1);
@@ -2395,7 +2396,7 @@ pub unsafe fn ahci_read_lba_xfer(
         ahci.mmio.write32(off + PORT_CMD, cmd | CMD_ST);
     }
 
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     // SAFETY: same.
     unsafe {
         ahci.mmio.write32(off + 0x38, 1);
@@ -2425,7 +2426,7 @@ pub unsafe fn ahci_read_lba_xfer(
 
     // The CI-clear poll above is what makes the device's writes
     // visible; fence so the bulk copy cannot be hoisted above it.
-    compiler_fence(Ordering::Acquire);
+    dma_rmb();
     // SAFETY: `data_buf` is the base of the DMA area the HBA filled
     // with the read payload (bytes ≤ stage.cap and
     // ≤ out.len(), both checked at entry); `out` is a kernel slice
@@ -2680,7 +2681,7 @@ pub async unsafe fn ahci_read_lba_async_xfer(
     // The IRQ-signalled completion above is what makes the device's
     // writes visible; fence so the bulk copy cannot be hoisted above
     // it.
-    compiler_fence(Ordering::Acquire);
+    dma_rmb();
     // SAFETY: `data_buf` is the base of the DMA area the HBA filled
     // with the read payload (bytes ≤ stage.cap,
     // checked at entry); `out` is a kernel slice that cannot overlap
@@ -3178,7 +3179,7 @@ unsafe fn ahci_lba_ncq(
 
     // Set PORT_SACT bit `tag` BEFORE PORT_CI to mark this command
     // queued (NCQ requirement, AHCI 1.3.1 §5.3.13).
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     let bit = 1u32 << tag;
     // SAFETY: same.
     unsafe {
@@ -3212,7 +3213,7 @@ unsafe fn ahci_lba_ncq(
     // device's writes visible; fence so the bulk copy cannot be
     // hoisted above it.
     if !write {
-        compiler_fence(Ordering::Acquire);
+        dma_rmb();
         // SAFETY: `data_buf` is the base of the DMA area the HBA
         // filled for this read (bytes ≤ stage.cap and
         // ≤ out.len(), both checked at entry); `out` is a
@@ -3371,7 +3372,7 @@ pub unsafe fn pmp_read_gscr(ahci: &Ahci, port_idx: u8, reg: u8) -> Result<u32, A
         ahci.mmio.write32(off + PORT_CMD, cmd | CMD_ST);
     }
 
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     // SAFETY: identity-mapped MMIO.
     unsafe {
         ahci.mmio.write32(off + 0x38, 1); // issue slot 0
@@ -3664,7 +3665,7 @@ pub unsafe fn atapi_send_cdb(
         ahci.mmio.write32(off + PORT_CMD, cmd | CMD_ST);
     }
 
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     // SAFETY: identity-mapped MMIO.
     unsafe {
         ahci.mmio.write32(off + PORT_CI, 1);
@@ -4765,7 +4766,7 @@ impl Ahci {
         regs.write32(off + PORT_CMD, regs.read32(off + PORT_CMD) | CMD_FRE);
         regs.write32(off + PORT_CMD, regs.read32(off + PORT_CMD) | CMD_ST);
         let old_error = regs.read32(off + PORT_TFD) & 1 != 0;
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         regs.write32(off + PORT_CI, 1);
         let timeout = if timeout_ms == 0 { 30_000 } else { timeout_ms };
         Ok(Flight {
@@ -4799,7 +4800,7 @@ impl Ahci {
             old_error,
             ..
         } = flight;
-        compiler_fence(Ordering::SeqCst);
+        dma_rmb();
         // The last error may have come with the end.
         let (_, errors) = command_progress(&regs, off, old_error);
         let registers = regs.read32(off + PORT_TFD);
@@ -5652,12 +5653,4 @@ pub fn with_controller<R>(f: impl FnOnce(&Ahci) -> R) -> Option<R> {
     let ahci = probed_ahci()?;
     let _gate = ahci.quiet_gate(None);
     Some(f(ahci))
-}
-
-#[allow(dead_code)]
-fn unused_silencer(mmio: &MmioRegion) {
-    // Force compiler to keep compiler_fence import alive in low-cfg
-    // builds.
-    let _ = mmio;
-    compiler_fence(Ordering::SeqCst);
 }

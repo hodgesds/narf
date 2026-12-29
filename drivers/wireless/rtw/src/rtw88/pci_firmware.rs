@@ -109,15 +109,7 @@ impl core::fmt::Debug for Native {
 #[derive(Debug)]
 pub(super) struct Coherent(DmaBuffer);
 fn barrier() {
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: PCI ownership crosses the outer-shareable device domain.
-    unsafe {
-        core::arch::asm!("dmb osh", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    narf_driver_macros::barrier::dma_mb();
 }
 // SAFETY: private exclusively allocated coherent CPU/device mappings; outer
 // backend pins published buffers on every ambiguous/cancel/Drop path.

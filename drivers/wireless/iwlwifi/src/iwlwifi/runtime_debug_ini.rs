@@ -351,7 +351,6 @@ impl Hardware {
                 super::super::regs::HBUS_TARG_PRPH_RADDR,
                 (address & 0x00ff_ffff) | (3 << 24),
             );
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
             self.mmio.read(super::super::regs::HBUS_TARG_PRPH_RDAT)
         }
     }

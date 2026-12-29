@@ -7,23 +7,13 @@
 //! paths. Addresses are DMA32; CPU access always uses the coherent mapping.
 //! The PCI owner must stop these engines before releasing their memory.
 
-use core::sync::atomic::{compiler_fence, Ordering};
-
 use super::ce::{self, Ath10kMmio, RingConfig};
 use super::hw::{ce_off, HwRev};
 
 /// Order coherent descriptor/data access against a PCI peripheral. A Rust
 /// atomic fence alone is inner-shareable on ARM and does not order PCI DMA.
 pub(super) fn barrier() {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: orders outer-shareable memory; no object or stack is accessed.
-    unsafe {
-        core::arch::asm!("dmb osh", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    core::sync::atomic::fence(Ordering::SeqCst);
-    compiler_fence(Ordering::SeqCst);
+    narf_driver_macros::barrier::dma_mb();
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

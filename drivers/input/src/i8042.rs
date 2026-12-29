@@ -36,6 +36,8 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+// Not claimed: the kernel reserves the ports of the keyboard controller for
+// this driver (`keyboard` in `narf_memory::ioport`), as Linux does.
 use narf_arch::x86_64::io_port::{inb, outb};
 use narf_input::{
     evdev::{

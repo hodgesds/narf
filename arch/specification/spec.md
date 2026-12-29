@@ -1420,6 +1420,7 @@ The internal layout (already in code as of `arch/src/`):
 arch/
   src/
     lib.rs              # public API + re-exports
+    barrier.rs          # DMA barriers against a bus-mastering device
     mmio.rs             # arch-portable MMIO accessors
     percpu.rs           # arch-portable per-CPU primitives
     x86_64/
@@ -1469,9 +1470,18 @@ must not be used in correctness-critical condition loops.
 - Are `unsafe fn` (caller asserts the address is mapped).
 - Use `core::ptr::read_volatile` / `write_volatile`.
 - On x86_64: emit a `compiler_fence(SeqCst)` before and after.
-- On aarch64: emit `dmb ishld` after a load, `dmb ishst`
+- On aarch64: emit `dmb oshld` after a load, `dmb oshst`
   before / `dsb st` after a store — the equivalent of x86's
-  TSO ordering for MMIO.
+  TSO ordering for MMIO, against a PCI device, which observes
+  memory from the outer-shareable domain.
+
+Descriptors and payload in coherent DMA memory are ordered with
+`arch::barrier::{dma_wmb, dma_rmb, dma_mb}` (Linux names and
+strength: `dmb osh{st,ld,}` on aarch64; a compiler barrier, and a
+real fence for `dma_mb`, on x86_64). `compiler_fence` is not a
+barrier for a device: it emits nothing on aarch64, where the CPU
+reorders the accesses it kept in order. Drivers that also build as
+a module take the same functions from `narf_driver_macros::barrier`.
 
 Drivers do not write inline `read_volatile` / `write_volatile`
 calls; the driver-isolation gate rejects such calls in driver
@@ -1482,6 +1492,7 @@ crates. (See `drivers/spec` §3 for the gate.)
 `narf-arch` re-exports through `narf-driver-sdk` at `@v0`:
 
 - `mmio::read8/16/32`, `mmio::write8/16/32`
+- `barrier::dma_wmb`, `barrier::dma_rmb`, `barrier::dma_mb`
 - `idle_halt_then_disable`
 - `halt_until_irq`
 - `interrupts_enabled`

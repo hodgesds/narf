@@ -15,15 +15,7 @@ use alloc::sync::Arc;
 #[derive(Debug)]
 pub(super) struct Coherent(DmaBuffer);
 fn device_barrier() {
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: device ownership crosses the outer-shareable domain on ARM.
-    unsafe {
-        core::arch::asm!("dmb osh", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    narf_driver_macros::barrier::dma_mb();
 }
 // SAFETY: each private coherent allocation has a distinct device extent and
 // CPU mapping. The generic outer owner retains published buffers on all error
