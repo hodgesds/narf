@@ -9218,6 +9218,9 @@ enum Placement {
     /// propagated copy — goes on top. It is appended, and covers whatever was
     /// mounted at or below its mountpoint before it (see [`covering_mount`]).
     OnTop,
+    /// `do_add_mount`: `mount(2)` of a filesystem goes on top, but not on the root
+    /// of a mount of the same superblock ([`is_same_on_top`]).
+    New,
     /// The kernel's own assembly of the initial tree slots a filesystem in
     /// BENEATH the mounts it already made below the mountpoint: the root at
     /// `/` after /dev, /proc and /sys, the installed root at /mnt after its
@@ -9231,7 +9234,7 @@ enum Placement {
 /// [`Placement::Beneath`] is after the mounts already at that path (it is
 /// still stacked on them) and before the first later one below it.
 fn attach_index(mounts: &[Mount], path: &str, placement: Placement) -> usize {
-    if placement == Placement::OnTop {
+    if placement != Placement::Beneath {
         return mounts.len();
     }
     let stacked = mounts
@@ -9242,6 +9245,21 @@ fn attach_index(mounts: &[Mount], path: &str, placement: Placement) -> usize {
         .iter()
         .position(|m| path_is_proper_descendant(&m.path, path))
         .map_or(mounts.len(), |offset| stacked + offset)
+}
+
+/// Whether the mount on top at `path` shows the superblock of `fs`, "the same
+/// filesystem on the same mount point". A mount that the kernel made before init
+/// (one without a [`Mount::devname`]) does not count: an init that mounts /sys itself
+/// finds nothing there on Linux.
+fn is_same_on_top(mounts: &[Mount], path: &str, fs: &dyn FsInstance) -> bool {
+    // Every mount of proc is a superblock of its own (`proc_get_tree`), and mqueue has
+    // one for each IPC namespace.
+    let inodes = fs.inode_identity();
+    let has_many = matches!(inodes, shared_inodes::PROC | shared_inodes::MQUEUE);
+    !has_many
+        && covering_mount(mounts, path).is_some_and(|top| {
+            top.path == path && top.devname.is_some() && top.fs.inode_identity() == inodes
+        })
 }
 
 #[inline]
@@ -10568,7 +10586,7 @@ impl MountNamespace {
         devname: Option<&str>,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
         self.store()
-            .attach_arc(authority, path, fs, flags, devname, Placement::OnTop)
+            .mount_arc_on_top(authority, path, fs, flags, devname)
     }
 
     /// Bind an arbitrary directory into this private namespace.
@@ -11660,7 +11678,8 @@ impl VfsRegistry {
 
     /// Attach `fs` at `path` on top of whatever is mounted there or below
     /// it, as `mount(2)` does (`do_add_mount` -> `graft_tree`): the mounts
-    /// made below `path` before it are covered until it goes.
+    /// made below `path` before it are covered until it goes. With a `devname`, that
+    /// is `mount(2)`'s source, `Busy` where the same superblock is on top already.
     pub fn mount_arc_on_top(
         &self,
         authority: &Cap<MountPoint, Grant>,
@@ -11669,7 +11688,12 @@ impl VfsRegistry {
         flags: u64,
         devname: Option<&str>,
     ) -> Result<Cap<MountPoint, Write>, FsError> {
-        self.attach_arc(authority, path, fs, flags, devname, Placement::OnTop)
+        let placement = if devname.is_some() {
+            Placement::New
+        } else {
+            Placement::OnTop
+        };
+        self.attach_arc(authority, path, fs, flags, devname, placement)
     }
 
     fn attach_arc(

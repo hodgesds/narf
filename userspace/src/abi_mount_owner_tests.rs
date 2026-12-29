@@ -1292,6 +1292,47 @@ fn smoke_abi_mount_owner_sysfs_is_one_superblock() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_mount_owner_sysfs_is_one_superblock);
 
+/// `do_add_mount`: `mount(2)` puts no filesystem on itself. What the kernel mounted
+/// before init is not in the way of an init that mounts it.
+fn smoke_abi_mount_owner_same_filesystem_is_busy() -> TestResult {
+    with_setup(|| {
+        root_mount_points(&["/abi-mount-owner", "/abi-mount-owner-sys"]);
+        unshare(CLONE_NEWNS | CLONE_NEWNET)?;
+        for fs_type in [c"sysfs", c"devtmpfs"] {
+            check(
+                mount(fs_type, c"") == Some(0) && mount(fs_type, c"") == Some(EBUSY),
+                "a filesystem was mounted on itself, or not at all",
+            )?;
+            check(
+                mount(c"tmpfs", c"") == Some(0) && mount(fs_type, c"") == Some(0),
+                "a filesystem was refused on top of another one",
+            )?;
+        }
+        check(
+            mount(c"proc", c"") == Some(0) && mount(c"proc", c"") == Some(0),
+            "proc has a superblock for each mount",
+        )?;
+        // `move_mount` does not ask (`do_move_mount`).
+        check(mount(c"sysfs", c"") == Some(0), "sysfs was not mounted")?;
+        let context = fsopen_sysfs();
+        check(create(context) == Some(0), "fsconfig(CMD_CREATE) failed")?;
+        attach(context)?;
+        let _ = call(Syscall::Close.raw(), a0(context as u64));
+
+        let net_ns = crate::namespaces::current_net_ns(FAKE_TASK).map_or(0, |net| net.id());
+        let sysfs = narf_filesystem::SysFs::for_mount(net_ns);
+        let auth = bootstrap_mount_authority();
+        crate::handlers::current_mount_arc(&auth, "/abi-mount-owner-sys", sysfs)
+            .map_err(|_| "the kernel could not mount sysfs")?;
+        let init_mounts = || mount_at(c"/abi-mount-owner-sys", c"sysfs", 0, c"");
+        check(
+            init_mounts() == Some(0) && init_mounts() == Some(EBUSY),
+            "a sysfs of the kernel's own is in the way, or the second one is not",
+        )
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_mount_owner_same_filesystem_is_busy);
+
 /// `kobj_ns_current_may_mount`: the context of a sysfs is for who administers the
 /// network namespace it is made in, for a new mount and for one that is there.
 fn smoke_abi_mount_owner_sysfs_context_is_the_network_admins() -> TestResult {
