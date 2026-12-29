@@ -1084,20 +1084,36 @@ impl SlotAllocator {
             .get_mut((slot % SLOTS_PER_CLUSTER as u64) as usize)
     }
 
+    /// Have memory for what [`Self::set_merged`] notes of `slot`, which is in use. `false` if
+    /// there is none.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    fn reserve_homes(&mut self, slot: u64) -> bool {
+        let index = (slot / SLOTS_PER_CLUSTER as u64) as usize;
+        let Some(cluster) = self.clusters.get_mut(index) else {
+            return false;
+        };
+        if cluster.homes.is_empty() {
+            let slots = cluster.refs.len();
+            if cluster.homes.try_reserve_exact(slots).is_err() {
+                return false;
+            }
+            cluster.homes.resize(slots, NOT_MERGED);
+        }
+        true
+    }
+
     /// A page that KSM merged went to `slot`: the entries that name it can be of areas that
-    /// have nothing to do with each other.
+    /// have nothing to do with each other. [`Self::reserve_homes`] was called for it.
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     fn set_merged(&mut self, slot: u64) {
-        let (index, at) = (
-            (slot / SLOTS_PER_CLUSTER as u64) as usize,
-            (slot % SLOTS_PER_CLUSTER as u64) as usize,
-        );
-        if let Some(cluster) = self.clusters.get_mut(index) {
-            if cluster.homes.is_empty() {
-                let slots = cluster.refs.len();
-                cluster.homes.resize(slots, NOT_MERGED);
-            }
-            cluster.homes[at] = NO_HOME;
+        let index = (slot / SLOTS_PER_CLUSTER as u64) as usize;
+        let homes = self
+            .clusters
+            .get_mut(index)
+            .map(|cluster| &mut cluster.homes);
+        let at = (slot % SLOTS_PER_CLUSTER as u64) as usize;
+        if let Some(home) = homes.and_then(|homes| homes.get_mut(at)) {
+            *home = NO_HOME;
         }
     }
 
@@ -2784,6 +2800,15 @@ pub(crate) unsafe fn swap_out_shared_owned(
         }
         None => put_back.all(),
     };
+    let merged = crate::ksm::is_merged(phys);
+    if merged {
+        let noted = (SWAP.lock().area_mut(swap_type))
+            .is_some_and(|area| area.slots.reserve_homes(entry.offset));
+        if !noted {
+            give_back(false);
+            return Err(SwapError::MapFailed);
+        }
+    }
     let mut commits: Vec<SwapOutCommit> = owners
         .iter()
         .map(|(victim, _)| SwapOutCommit {
@@ -2845,7 +2870,7 @@ pub(crate) unsafe fn swap_out_shared_owned(
         slots_are_written(swap_type, entry.offset, 1);
         remember_pages(swap_type, entry.offset, &[phys]);
     }
-    if crate::ksm::is_merged(phys) {
+    if merged {
         if let Some(area) = SWAP.lock().area_mut(swap_type) {
             area.slots.set_merged(entry.offset);
         }
@@ -3103,9 +3128,9 @@ pub(crate) fn swap_in_batch_owned(
         entries
     };
 
-    // One address space never names a slot twice: fork puts the second
-    // reference in another address space. A repeat is a malformed batch. The
-    // SAME offset in two DIFFERENT areas is distinct backing, so key on the
+    // No batch names a slot twice: fork puts the second reference in another
+    // address space, and where KSM did not, the caller makes two batches of it.
+    // The SAME offset in two DIFFERENT areas is distinct backing, so key on the
     // pair.
     for (index, (_, entry)) in expected.iter().enumerate() {
         if expected[..index]
