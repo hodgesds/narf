@@ -1316,7 +1316,7 @@ static PROVIDER_SLOTS: [&AtomicUsize; 45] = [
 /// counts).
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
-pub struct ProviderSnapshot([usize; 44]);
+pub struct ProviderSnapshot([usize; PROVIDER_SLOTS.len()]);
 
 /// Snapshot every provider slot (tests).
 #[doc(hidden)]
