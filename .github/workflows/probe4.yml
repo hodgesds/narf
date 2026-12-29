@@ -1,5 +1,5 @@
-name: demo-hz250
-# TEMPORARY: a kernel built with 250 ticks a second, in three browsers.
+name: demo-webkit
+# TEMPORARY: is WebKit's late key after a pause the HPET's?
 on:
   push:
     branches: [claude/project-thread-b1tekw]
@@ -7,51 +7,28 @@ on:
 permissions:
   contents: read
   actions: read
-env:
-  CARGO_TERM_COLOR: always
-  RUSTFLAGS: ""
 jobs:
-  kernel:
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: claude/tick-rate
-      - uses: ./.github/actions/setup-rust-cache
-        with:
-          components: rust-src llvm-tools-preview
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cpio
-          cargo narf build bzimage --arch=x86_64 --features hz-250 \
-            --append='console=ttyS0 init=/bin/busybox -- sh /init.sh'
-      - uses: actions/upload-artifact@v4
-        with:
-          name: hz250-kernel
-          path: target/x86_64-unknown-none/release/narf-frame
-          if-no-files-found: error
-          retention-days: 3
   smoke:
-    needs: kernel
+    name: WebKit, machine ${{ matrix.n }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        browser: [chromium, firefox, webkit]
+        n: [1, 2]
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          name: hz250-kernel
-          path: k
       - run: |
+          gh run download 52467344055 --name hz250-kernel --dir k
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends cpio qemu-user qemu-system-data busybox-static
           pip install -q playwright
-          python3 -m playwright install --with-deps ${{ matrix.browser }} >/dev/null 2>&1
-          python3 packaging/qemu-wasm/build.py --kernel k/narf-frame --busybox /bin/busybox --output site
-          # The kernel now quietens the HPET's line itself (#5637).
-          sed -i 's/"pc,hpet=off"/"pc"/' site/boot.js; grep -c '"-M", "pc",' site/boot.js
-          python3 -u packaging/qemu-wasm/smoke.py site --browser ${{ matrix.browser }} --timeout 600
+          python3 -m playwright install --with-deps webkit >/dev/null 2>&1
+          python3 packaging/qemu-wasm/build.py --kernel k/narf-frame --busybox /bin/busybox --output off
+          cp -r off on; sed -i 's/"pc,hpet=off"/"pc"/' on/boot.js; grep -c '"-M", "pc",' on/boot.js
+          sed -i 's/for pause in (3, 8):/for pause in (3, 8, 3, 8, 3, 8, 3, 8):/; s/if took > 1:/if False:/; s/^COMMANDS = 200/COMMANDS = 20/' packaging/qemu-wasm/smoke.py
+          for m in off on off on; do
+            timeout 400 python3 -u packaging/qemu-wasm/smoke.py $m --browser webkit --timeout 300 2>&1 | sed "s/^/### hpet $m: /" || true
+          done
