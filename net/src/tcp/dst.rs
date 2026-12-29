@@ -15,6 +15,7 @@ use crate::route::metrics::{Metric, Metrics};
 use crate::route::{Flow4, RouteBy, SocketFlow};
 
 use super::core::{lookup_tcb, Tcb};
+use super::options::TCP_MIN_MSS;
 use super::tunables;
 use super::window;
 
@@ -109,7 +110,8 @@ pub(super) fn begin(t: &mut Tcb) {
     let announced = match (metrics.get(Metric::AdvMss), metrics.get(Metric::Mtu)) {
         (0, 0) => u32::MAX,
         (0, mtu) => mtu.saturating_sub(headers(t)).max(least),
-        (mss, _) => mss,
+        // `tcp_dst_advmss`.
+        (mss, _) => mss.max(u32::from(TCP_MIN_MSS)),
     };
     t.opts.our_mss = u32::from(t.opts.our_mss).min(announced) as u16;
     if t.total_retrans == 0 {

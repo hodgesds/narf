@@ -7810,8 +7810,12 @@ fn smoke_tcp_setsockopt_maxseg_floor() -> TestResult {
     );
     setsockopt_int(id, TCP_MAXSEG, 100).expect("clamp");
     let v = getsockopt_int(id, TCP_MAXSEG).unwrap_or(0);
-    if v < 536 {
-        return TestResult::Fail("MAXSEG should clamp at MIN_MSS = 536");
+    if v != 100 {
+        return TestResult::Fail("a TCP_MAXSEG of 100 did not hold");
+    }
+    setsockopt_int(id, TCP_MAXSEG, 1).expect("clamp");
+    if getsockopt_int(id, TCP_MAXSEG) != Ok(88) {
+        return TestResult::Fail("TCP_MAXSEG goes below TCP_MIN_MSS");
     }
     TestResult::Pass
 }

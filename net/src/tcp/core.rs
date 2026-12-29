@@ -83,7 +83,8 @@ use super::dst;
 use super::metrics;
 use super::mtu_probe;
 use super::options::{
-    encode_data_options, encode_syn_options, OptionsState, ParsedOptions, SynOptionPolicy, MIN_MSS,
+    encode_data_options, encode_syn_options, OptionsState, ParsedOptions, SynOptionPolicy,
+    DEFAULT_PEER_MSS, TCP_MIN_MSS,
 };
 use super::port_users::{self, PortSharing};
 use super::rate;
@@ -4819,7 +4820,8 @@ pub fn setsockopt_int(id: u32, opt: i32, val: i32) -> Result<(), ()> {
         }
         TCP_QUICKACK => delack::set_quickack(&mut t, val),
         TCP_MAXSEG => {
-            let v = val.clamp(MIN_MSS as i32, 9000) as u32;
+            // `tcp_sock_set_maxseg`.
+            let v = val.clamp(i32::from(TCP_MIN_MSS), 32_767) as u32;
             t.opts.our_mss = v as u16;
             t.cong.set_mss(v);
         }
@@ -5365,7 +5367,7 @@ pub fn set_bound_device(id: u32, oif: u32) {
     let mut mac = None;
     let mut max_mss = u16::MAX;
     let mss_of = |mtu: u32, headers: u32| {
-        let mss = mtu.saturating_sub(headers).max(u32::from(MIN_MSS));
+        let mss = mtu.saturating_sub(headers).max(48);
         u16::try_from(mss).unwrap_or(u16::MAX)
     };
     if is_ipv6 {
@@ -5646,7 +5648,11 @@ fn build_unstamped_frame(
 /// takes segments of 536 bytes, over IPv6 of the 1220 that its least MTU leaves
 /// (`mss_clamp`).
 fn take_syn_options(t: &mut Tcb, parsed: &ParsedOptions) {
-    let least = if t.is_ipv6 { 1280 - 60 } else { MIN_MSS };
+    let least = if t.is_ipv6 {
+        1280 - 60
+    } else {
+        DEFAULT_PEER_MSS
+    };
     t.opts.peer_mss = least.min(t.opts.our_mss);
     let wscale = t.opts.our_wscale;
     t.opts.negotiate(parsed, wscale, &t.ctl);
@@ -5717,7 +5723,13 @@ fn emit_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool, our_ts: u32) -> bool
         )
     };
     if arc.lock().is_ipv6 {
-        mss = mss.min(iface.mtu.saturating_sub(60).max(MIN_MSS as u32) as u16);
+        // `ip6_default_advmss`, `ip6_rt_min_advmss`.
+        mss = mss.min(
+            iface
+                .mtu
+                .saturating_sub(60)
+                .clamp(1220, u32::from(u16::MAX)) as u16,
+        );
     } else {
         // `ipv4_default_advmss`, `ip_rt_min_advmss`.
         mss = mss.min(iface.mtu.saturating_sub(40).clamp(256, u32::from(u16::MAX)) as u16);
@@ -5986,7 +5998,7 @@ pub(super) fn known_mss(t: &Tcb) -> u32 {
         mss = mss.min(super::pmtu::mss_of(t, mtu));
     }
     if let Some(route) = dst::mss_of_route(t) {
-        mss = mss.min(route.max(u32::from(MIN_MSS)));
+        mss = mss.min(route);
     }
     mss.max(t.ctl.min_snd_mss.unsigned())
 }
@@ -6006,7 +6018,7 @@ fn rcv_space_adjust(t: &mut Tcb, copied: usize) {
     t.rcv_space.copied = t.rcv_space.copied.wrapping_add(copied as u32);
     let inq = t.recv_buf.in_order_len().min(u32::MAX as usize) as u32;
     let ooo_span = t.recv_buf.ooo_span();
-    let advmss = u32::from(t.opts.our_mss.max(MIN_MSS));
+    let advmss = u32::from(t.opts.our_mss.max(TCP_MIN_MSS));
     let limit = t.recv_buf.limit.min(u32::MAX as usize) as u32;
     let Some(grown) = t
         .rcv_space
@@ -7743,6 +7755,8 @@ struct ListenerParams {
     window_clamp: u32,
     rcvbuf: Option<u32>,
     port_sharing: PortSharing,
+    /// The most that the listener announces (`rx_opt.user_mss`).
+    mss: u16,
     timers: InheritedTimers,
     /// Those of the child.
     ip: IpFields,
@@ -7785,6 +7799,7 @@ impl ListenerParams {
             window_clamp: l.window_clamp,
             rcvbuf: window::own_rcvbuf(&l),
             port_sharing: l.port_sharing,
+            mss: l.opts.our_mss,
             timers: InheritedTimers::of(&l),
             tw_isn,
         }
@@ -7800,6 +7815,7 @@ impl ListenerParams {
         child.packets = Packets::of_syn(self.ip.wanted, child.is_ipv6, self.arrived, &headers);
         child.priority = self.priority;
         child.max_pacing_rate = self.max_pacing_rate;
+        child.opts.our_mss = child.opts.our_mss.min(self.mss);
         window::configure(child, self.window_clamp, self.rcvbuf);
         // `__inet_inherit_port`.
         child.port_sharing = self.port_sharing;

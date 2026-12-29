@@ -995,6 +995,47 @@ kernel_test_in!(
     smoke_half_open_child_takes_only_the_exact_ack
 );
 
+/// `tcp_make_synack`: a connection announces no more than the `TCP_MAXSEG` of its
+/// listener, which may be as small as 88 (`TCP_MIN_MSS`), and sends no larger
+/// segments than the peer announced, down to `tcp_min_snd_mss`.
+fn smoke_small_segment_sizes() -> TestResult {
+    const PORT: u16 = 40_131;
+    let local = [10, 0, 137, 1];
+    let peer = reset("tcp-rob-smallmss", local);
+    let Ok(listener) = listen(local, PORT, 4) else {
+        return TestResult::Fail("setup: listen failed");
+    };
+    let mut ok = tcp_core::setsockopt_int(listener, tcp_core::TCP_MAXSEG, 100).is_ok();
+    inject(Seg {
+        options: vec![2, 4, 0, 60],
+        ..syn(local, PORT, peer, 45_110, 100)
+    });
+    let frames = drain();
+    let tcp = tcp_frames(&frames);
+    ok &=
+        matches!(tcp.as_slice(), [answer] if answer[TCP_OFF + 20..TCP_OFF + 24] == [2, 4, 0, 100]);
+    if let [answer] = tcp.as_slice() {
+        inject(Seg {
+            flags: FLAG_ACK,
+            ack: frame_seq_ack(answer).0.wrapping_add(1),
+            ..syn(local, PORT, peer, 45_110, 101)
+        });
+    }
+    let child = tcp_core::accept(listener).ok().flatten();
+    let size = child.and_then(|id| __with_tcb(id, |t| tcp_core::path_mss(t)));
+    if let Some(id) = child {
+        tcp_core::remove_tcb(id);
+    }
+    tcp_core::remove_tcb(listener);
+    let _ = drain();
+    iface::unregister("tcp-rob-smallmss");
+    match ok && size == Some(60) {
+        true => TestResult::Pass,
+        false => TestResult::Fail("the sizes that the two ends asked for do not hold"),
+    }
+}
+kernel_test_in!("net/tcp/robust", smoke_small_segment_sizes);
+
 /// A peer that refuses our SYN-ACK resets it at exactly the sequence number
 /// we acknowledged: the half-open child goes and its queue slot is free.
 fn smoke_half_open_child_reset_by_its_peer() -> TestResult {

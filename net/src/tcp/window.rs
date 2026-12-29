@@ -30,7 +30,7 @@ use super::core::{seg_len, Tcb};
 use super::delack::{self, rcv_mss};
 use super::dst;
 use super::mib::{self, Mib};
-use super::options::MIN_MSS;
+use super::options::TCP_MIN_MSS;
 use super::sack::SackBlock;
 use super::state_machine::TcpState;
 
@@ -154,7 +154,7 @@ pub(super) fn clamp(t: &Tcb) -> u32 {
 }
 
 fn advmss(t: &Tcb) -> u32 {
-    u32::from(t.opts.our_mss.max(MIN_MSS))
+    u32::from(t.opts.our_mss.max(TCP_MIN_MSS))
 }
 
 /// `tcp_connect_init`, `tcp_openreq_init_rwin`: the connection is about to offer its first

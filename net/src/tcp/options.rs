@@ -61,9 +61,11 @@ pub const ASSUMED_MTU: u16 = 1500;
 /// Default MSS announced if nothing else is known.
 pub const DEFAULT_MSS: u16 = ASSUMED_MTU - 40;
 
-/// `TCP_MSS_DEFAULT`: what a SYN without the option stands for (RFC 9293 §3.7.1), and
-/// the least that this host announces.
-pub const MIN_MSS: u16 = 536;
+/// `TCP_MSS_DEFAULT`: what a SYN without the option stands for (RFC 9293 §3.7.1).
+pub const DEFAULT_PEER_MSS: u16 = 536;
+/// `TCP_MIN_MSS`: the least that a socket may announce (`TCP_MAXSEG`,
+/// `RTAX_ADVMSS`). How small a segment to the peer may be is `tcp_min_snd_mss`.
+pub const TCP_MIN_MSS: u16 = 88;
 
 /// Options parsed out of an incoming segment. `None` means the
 /// option was not present.
