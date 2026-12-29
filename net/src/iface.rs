@@ -132,16 +132,10 @@ pub struct DeviceConfig {
     pub mtu: u32,
     pub promiscuous: bool,
     pub all_multicast: bool,
+    /// Every multicast group that the stack listens to is among them, those of IPv4 and
+    /// IPv6 that sockets join as well.
     pub addresses: Vec<HwAddr>,
 }
-
-/// Whether [`DeviceConfig::addresses`] has every multicast group the stack
-/// listens to. LINUX-GAP: it has those of IPv6, but not 224.0.0.1 nor the IPv4
-/// groups that sockets join (`ip_mc_inc_group`). r8169, rtl8126, rtl8127, e1000 and
-/// i40e take all multicast as long as this is `false`. LINUX-GAP: igc, aqc1xx,
-/// e100, rtl8125, ax88179 and lan95xx filter by the list as it is, and do not
-/// hear the groups that are missing from it.
-pub const STACK_REGISTERS_MC_GROUPS: bool = false;
 
 pub trait DeviceControl: core::fmt::Debug + Send + Sync {
     fn configure(&self, config: &DeviceConfig) -> Result<(), i32>;

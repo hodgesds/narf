@@ -68,7 +68,6 @@ use alloc::sync::Arc;
 
 use crate::features::RegFile as _;
 use narf_ipc::{channel, Consumer, Producer};
-use narf_net::iface::STACK_REGISTERS_MC_GROUPS;
 use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
 // Driver-runtime abstraction — same import shape works for the
 // kernel runtime (`feature = "kernel"`, default) and a future
@@ -2356,15 +2355,12 @@ const fn device_gone_txcfg(txcfg: u32) -> bool {
 /// RxErr | TxOK | TxErr | LinkChg.
 const IRQ_MASK: u16 = 0x0001 | 0x0002 | 0x0004 | 0x0008 | 0x0020;
 
-/// The receive filter at open. LINUX-GAP: Linux builds the hash from
-/// the device's multicast list, which on an up interface always holds
+/// The receive filter of a device that no group has been joined on. The stack
+/// gives it the multicast list, which on an up interface always holds
 /// the stack's own groups (IPv6 all-nodes / solicited-node, IGMP
-/// all-hosts) and those of sockets. NARF's stack does not register all
-/// of them (`STACK_REGISTERS_MC_GROUPS`), so a hash built from the list
-/// would filter some; the driver therefore accepts all multicast
-/// (`IFF_ALLMULTI`'s program) until it does.
+/// all-hosts) and those of sockets.
 pub(crate) fn default_rx_mode(ver: u32) -> crate::rtl8168::mac::RxMode {
-    crate::rtl8168::mac::rx_mode(ver, false, true, &[])
+    crate::rtl8168::mac::rx_mode(ver, false, false, &[])
 }
 
 fn spawn_pumps(
@@ -2669,9 +2665,7 @@ impl narf_net::iface::DeviceControl for RtlMtuControl {
     }
 }
 
-/// The receive filter for a stack request: Linux's `rtl_set_rx_mode`
-/// computation, with all-multicast forced while the stack's own groups
-/// are not in the list (LINUX-GAP, see [`default_rx_mode`]). The RTL8126
+/// The receive filter for a stack request (`rtl_set_rx_mode`). The RTL8126
 /// and RTL8127 use it too.
 pub(crate) fn rx_mode_for(
     ver: u32,
@@ -2679,12 +2673,7 @@ pub(crate) fn rx_mode_for(
     allmulti: bool,
     multicast: &[[u8; 6]],
 ) -> crate::rtl8168::mac::RxMode {
-    crate::rtl8168::mac::rx_mode(
-        ver,
-        promisc,
-        allmulti || !STACK_REGISTERS_MC_GROUPS,
-        multicast,
-    )
+    crate::rtl8168::mac::rx_mode(ver, promisc, allmulti, multicast)
 }
 
 impl narf_net::Interface for Rtl8168Nic {
@@ -3614,7 +3603,7 @@ mod tests {
         }
         // Linux rtl_init_rxcfg (r8169_main.c:2594), VER_17:
         // RX_FIFO_THRESH (7 << 13) | RX_DMA_BURST (7 << 8) + accept bits.
-        if rcr != 0x0000_e700 | 0x0e {
+        if rcr != 0x0000_e700 | 0x0a {
             return TestResult::Fail("r8169 resume did not reprogram RxConfig");
         }
         TestResult::Pass
@@ -3631,12 +3620,10 @@ mod tests {
         if super::LNKCTL_ASPM_L1 != 0x0002 {
             return TestResult::Fail("ASPM L1 link-control bit mismatch");
         }
-        // LINUX-GAP pin: the open-time filter accepts all multicast
-        // (all-ones MAR, AcceptMulticast) because NARF's stack does not
-        // register its own groups; closing the gap must change this.
+        // Without a group there is no AcceptMulticast; the hash stays as Linux leaves it.
         let m = super::default_rx_mode(51);
-        if m.accept != 0x0e || m.mar0 != !0 || m.mar4 != !0 {
-            return TestResult::Fail("r8169 default RX filter is not accept-all-multicast");
+        if m.accept != 0x0a || m.mar0 != !0 || m.mar4 != !0 {
+            return TestResult::Fail("r8169 takes multicast before a group is joined");
         }
         TestResult::Pass
     }
@@ -3806,9 +3793,10 @@ mod tests {
         if unsafe { d.mmio.read32(0x44) } != 0x0000_cf0f {
             return TestResult::Fail("r8169 promiscuous filter mismatch");
         }
-        // Back to normal with a multicast list: LINUX-GAP keeps the
-        // all-ones hash (NARF's stack groups are not in the list).
-        d.set_rx_filter(false, false, &[[0x01, 0x00, 0x5e, 0, 0, 0xfb]]);
+        // Back to normal with a multicast list, whose hash is programmed.
+        let list = [[0x01, 0x00, 0x5e, 0, 0, 0xfb]];
+        let want = super::rx_mode_for(d.ver(), false, false, &list);
+        d.set_rx_filter(false, false, &list);
         // SAFETY: as above.
         let (rcr, mar0, mar4) = unsafe {
             (
@@ -3817,17 +3805,10 @@ mod tests {
                 d.mmio.read32(0x0c),
             )
         };
-        if rcr != 0x0000_cf0e || mar0 != !0 || mar4 != !0 {
-            return TestResult::Fail(
-                "r8169 multicast filter is not the allmulti LINUX-GAP program",
-            );
-        }
-        // The Linux hash itself is reachable once the gap closes
-        // (smoke_r8169_rx_mode_hash pins its values).
-        if super::STACK_REGISTERS_MC_GROUPS {
-            return TestResult::Fail(
-                "STACK_REGISTERS_MC_GROUPS flipped without updating this test",
-            );
+        // One bit (smoke_r8169_rx_mode_hash pins which).
+        let bits = mar0.count_ones() + mar4.count_ones();
+        if rcr != 0x0000_cf0e || (mar0, mar4) != (want.mar0, want.mar4) || bits != 1 {
+            return TestResult::Fail("r8169 does not filter for the groups of the stack");
         }
         TestResult::Pass
     }

@@ -1178,10 +1178,8 @@ Wired drivers may install `iface::set_device_control(name,
 Arc<dyn DeviceControl>)` after registration. `DeviceControl::configure`
 receives the proposed `DeviceConfig` (MTU, MAC, promiscuity, all-multicast and
 hardware-address lists) with the registry lock released. The multicast list has
-the IPv6 groups of the device, but not 224.0.0.1 nor the IPv4 groups of sockets
-(`STACK_REGISTERS_MC_GROUPS`), so r8169, rtl8126, rtl8127, e1000 and i40e take all
-multicast. LINUX-GAP: igc, aqc1xx, e100, rtl8125, ax88179 and lan95xx filter by
-the list as it is and do not hear the missing groups. Control transactions
+every IPv4 and IPv6 group that the device is in, so a driver takes no other
+multicast than what is on it. Control transactions
 are serialized per interface without masking IRQs across the driver callback;
 reentrant/concurrent changes return EBUSY, but a receive mode of a device that
 is configured under rtnl (`configures_under_rtnl`) goes into the registry and
@@ -4431,10 +4429,8 @@ of its own on another one, as `drivers/net/macvlan.c`
   `softnet::netif_rx` as `Entry::Handed`, which keeps the metadata, the tag and the
   packet type. Broadcasts, and frames for groups that more than `BC_CUTOFF` macvlan
   devices joined, wait for a work in a queue; one that finds it full counts in the
-  lower device's `rx_dropped`. LINUX-GAP: the lists of a device lack the groups that
-  its sockets joined (`STACK_REGISTERS_MC_GROUPS`), so it gets every IPv4 and IPv6
-  group, and the queue takes them when more than `BC_CUTOFF` devices run. The IP
-  stack drops what is for a group that it did not join.
+  lower device's `rx_dropped`. A device gets the groups on its lists alone, which are
+  those that it and its sockets joined.
 - A running device's address, groups, `IFF_PROMISC` and `IFF_ALLMULTI` are on the
   lower device, and leave it when the device stops. An address that the lower
   device or another running macvlan device has is `EADDRINUSE`, when it is set or
