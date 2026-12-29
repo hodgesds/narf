@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/tcp_input.c (tcp_check_urg), net/ipv4/tcp_output.c
-// (tcp_retrans_try_collapse) of v6.17.
+// (tcp_retrans_try_collapse) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! What single keys of `net.ipv4` change.

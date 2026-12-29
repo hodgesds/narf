@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 // Related Linux source: net/ipv4/tcp.c (tcp_set_rcvlowat, tcp_poll),
-// include/net/tcp.h (tcp_epollin_ready) of v6.17.
+// include/net/tcp.h (tcp_epollin_ready) of v7.4.
 
 //! `SO_RCVLOWAT` of a TCP socket and the receive buffer.
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/tcp_minisocks.c (tcp_time_wait),
-// net/ipv4/inet_timewait_sock.c (inet_twsk_alloc) of v6.17.
+// net/ipv4/inet_timewait_sock.c (inet_twsk_alloc) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! What is left of a connection after its end.

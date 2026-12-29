@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Related Linux source: net/ipv4/tcp_output.c (tcp_mtu_probe) of v6.17.
+// Related Linux source: net/ipv4/tcp_output.c (tcp_mtu_probe) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! The search for the largest segment that gets through, in a transfer.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/metrics.c, net/ipv4/fib_semantics.c
-// (fib_metrics_match), net/core/rtnetlink.c (rtnetlink_put_metrics) of v6.17.
+// (fib_metrics_match), net/core/rtnetlink.c (rtnetlink_put_metrics) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! RTA_METRICS in the requests for routes and in the answers.
