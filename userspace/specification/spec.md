@@ -6149,8 +6149,7 @@ LINUX-GAP: UDP / AF_UNIX / vsock sockets cannot be added.
 
 ### 3.11 Swap areas (`swapon(2)`, `swapoff(2)`)
 
-x86_64 only (167, 168; ia32 87, 115). aarch64 page tables have no swap entries
-yet, so its numbers answer `ENOSYS`, as without `CONFIG_SWAP`.
+Numbers 167 and 168 on x86_64 (ia32 87 and 115), 224 and 225 on aarch64.
 
 `swapon(path, flags)` checks in Linux's order: unknown flags (`EINVAL`),
 `CAP_SYS_ADMIN` in the initial user namespace (`EPERM`), a free area (`EPERM`),

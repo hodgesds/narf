@@ -30,7 +30,7 @@ LINUX_NAMES = {
 SHARED = {"acct", "remap_file_pages", "userfaultfd", "map_shadow_stack", "rseq_slice_yield"}
 KNOWN = {
     "x86_64": SHARED | {"ustat", "sysfs", "modify_ldt", "iopl", "ioperm", "uretprobe", "uprobe"},
-    "aarch64": SHARED | {"swapon", "swapoff"},
+    "aarch64": SHARED,
 }
 
 
