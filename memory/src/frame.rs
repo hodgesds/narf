@@ -2704,7 +2704,7 @@ fn reserve_permits(
     node: usize,
     pages: usize,
 ) -> Result<ReserveClaim, FrameAllocError> {
-    reserve_permits_zoned(ctx, node, default_zone(), pages)
+    reserve_permits_zoned(ctx, node, default_zone(), pages, true)
 }
 
 /// Zone-aware central reserve gate. The watermarks consulted are the
@@ -2712,11 +2712,18 @@ fn reserve_permits(
 /// maps it to: while the ceiling is in force a Normal request is served
 /// from Dma32, the only mapped RAM, so the Dma32 watermarks are the ones
 /// that apply.
+///
+/// `any_zone` is for a caller that then takes the pages from whichever zone is
+/// above its mark ([`alloc_order0_by_zone`]). One that takes them from `zone`
+/// alone passes `false`: what Dma32 has to spare says nothing about `zone`
+/// (Linux `get_page_from_freelist` asks for each zone's own mark). It is
+/// refused with `Exhausted` and may ask for another zone.
 fn reserve_permits_zoned(
     ctx: AllocContext,
     node: usize,
     zone: buddy::Zone,
     pages: usize,
+    any_zone: bool,
 ) -> Result<ReserveClaim, FrameAllocError> {
     let node = node.min(MAX_NUMA_NODES - 1);
     let zone = effective_zone(zone);
@@ -2740,7 +2747,17 @@ fn reserve_permits_zoned(
     } else {
         crate::reclaim::watermark_min_zone(zone)
     };
-    if let Some(claim) = claim_zone_headroom(zone, pages, floor) {
+    let claim = if any_zone {
+        claim_zone_headroom(zone, pages, floor)
+    } else {
+        try_reserve_claim_on(
+            &RESERVE_CLAIMS[zone.index()],
+            || zone_free(zone) as u64,
+            pages,
+            floor,
+        )
+    };
+    if let Some(claim) = claim {
         return Ok(claim);
     }
     // The claim failed: this allocation would breach its floor. Ask for
@@ -2755,6 +2772,10 @@ fn reserve_permits_zoned(
         } else {
             crate::reclaim::request_reclaim(reclaim_node(node), pages);
         }
+        return Err(FrameAllocError::Exhausted);
+    }
+    if !any_zone {
+        crate::reclaim::request_reclaim(reclaim_node(node), pages);
         return Err(FrameAllocError::Exhausted);
     }
     Err(pressure_ticket(node))
@@ -4429,18 +4450,19 @@ pub fn alloc_pages_on_ctx_zoned(
         return Err(FrameAllocError::Exhausted);
     }
     let flags = crate::context::alloc_flags();
-    // One atomic claim for the whole block against the caller's floor. A
+    // One atomic claim for the whole block against the caller's floor in
+    // `zone`, which is where the block comes from. A
     // non-kernel block that only fails the claim because slab frames are
     // parked gets the slab-reclaim retry `block_leaves_min` used to give
     // the plain check, then claims again.
-    let _claim = match reserve_permits_zoned(ctx, node, zone, 1usize << order) {
+    let _claim = match reserve_permits_zoned(ctx, node, zone, 1usize << order, false) {
         Ok(claim) => claim,
         Err(error) => {
             if !ctx.may_use_reserve()
                 && flags.may_reclaim()
                 && crate::slab::reclaim_empty_frames_to_buddy(SLAB_DIRECT_RECLAIM_PAGES) > 0
             {
-                reserve_permits_zoned(ctx, node, zone, 1usize << order)?
+                reserve_permits_zoned(ctx, node, zone, 1usize << order, false)?
             } else {
                 return Err(error);
             }
@@ -7984,12 +8006,18 @@ fn smoke_reserve_claim_headroom_is_atomic() -> narf_kernel_test::TestResult {
     if try_reserve_claim_on(&COUNTER, || 110, 4, 100).is_some() {
         return TestResult::Fail("claims overshot the floor together");
     }
-    if try_reserve_claim_on(&COUNTER, || 110, 2, 100).is_none() {
+    // Held to the end: a claim that is not kept is given back at once.
+    let last = try_reserve_claim_on(&COUNTER, || 110, 2, 100);
+    if last.is_none() {
         return TestResult::Fail("claim exactly to the floor refused");
     }
     drop(first);
     if COUNTER.load(Ordering::Acquire) != 2 {
         return TestResult::Fail("dropping a claim did not return its headroom");
+    }
+    drop(last);
+    if COUNTER.load(Ordering::Acquire) != 0 {
+        return TestResult::Fail("the last claim left headroom behind");
     }
     TestResult::Pass
 }
