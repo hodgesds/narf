@@ -34,6 +34,9 @@ pub(crate) mod cpu_mapping;
 #[path = "intel_gpu_gem_offsets.rs"]
 mod offsets;
 use offsets::MmapOffset;
+#[path = "intel_gpu_gem_mapping.rs"]
+mod mapping;
+pub(crate) use mapping::HeldRef;
 #[path = "intel_gpu_gem_pages.rs"]
 pub(crate) mod pages;
 use pages::{PageKind, SystemPages};
@@ -41,6 +44,8 @@ use pages::{PageKind, SystemPages};
 #[derive(Debug)]
 struct GemBacking {
     frames: narf_lib::tcb_map::TcbChunks<PhysFrame>,
+    /// Write-combining system pages, in place of `frames`.
+    wc: narf_lib::tcb_arena::TcbVec<narf_memory::pageattr::WcPages>,
     /// Local memory; reached by the CPU only through the LMEM BAR, after
     /// private initialization completes.
     vram: Option<crate::intel_gpu_vram::VramAllocation>,
@@ -71,7 +76,6 @@ struct SuspendBackup {
 pub struct GemPages<'a> {
     backing: narf_lib::sync::IrqSafeSpinLockGuard<'a, GemBacking>,
     pins: &'a [narf_memory::address_space::UserPagePin],
-    wc: &'a [narf_memory::pageattr::WcPages],
     wc_count: usize,
     index: usize,
     /// A purged object, or an import whose exporter moved since its pages were
@@ -107,7 +111,7 @@ impl Iterator for GemPages<'_> {
             return Some(phys);
         }
         let wc_count = self.wc_count;
-        if let Some(page) = pages::wc_page(self.wc, self.index - frame_count) {
+        if let Some(page) = pages::wc_page(&self.backing.wc, self.index - frame_count) {
             self.index += 1;
             return Some(page.start_address().raw());
         }
@@ -155,8 +159,8 @@ pub struct GemObject {
     /// progress, 4 published. Zero is ordinary storage. No public handle,
     /// mmap or user VM reaches states 1..3.
     ccs: AtomicU8,
-    /// Zeroed write-combining system pages, in place of `frames`.
-    wc: narf_lib::tcb_arena::TcbVec<narf_memory::pageattr::WcPages>,
+    /// Made of write-combining system pages (`GemBacking::wc`).
+    combined: bool,
     /// XE_BO_FLAG_SCANOUT: created for scanout, or made a framebuffer.
     scanout: AtomicBool,
     /// DRM_XE_GEM_CPU_CACHING_WC on a discrete part, whose system pages stay
@@ -171,6 +175,14 @@ pub struct GemObject {
     system_ccs: Mutex<bool>,
     /// Published VM bindings naming this object (Linux xe_bo_is_vm_bound).
     vm_binds: core::sync::atomic::AtomicU32,
+    /// The [`HeldRef`]s of this object.
+    held_refs: core::sync::atomic::AtomicU32,
+    /// The mappings that processes made of this object and that live, with or
+    /// without pages. Counted under `backing`.
+    cpu_maps: core::sync::atomic::AtomicU32,
+    /// A copy to another place is under way: a fault waits for it
+    /// ([`GemObject::begin_move`]).
+    moving: AtomicBool,
     /// Purgeable state (Linux `bo->madv_purgeable` / i915 `obj->mm.madv`):
     /// 0 WILLNEED, 1 DONTNEED, 2 PURGED. See [`GemObject::madvise_purgeable`].
     purgeable: AtomicU8,
@@ -272,6 +284,14 @@ impl Drop for PlacementPin {
     }
 }
 
+/// [`GemObject::begin_move`].
+struct Moving<'a>(&'a AtomicBool);
+impl Drop for Moving<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 impl GemObject {
     fn storage_of(vram: &crate::intel_gpu_vram::VramAllocation) -> u8 {
         if vram.cpu_address().is_none() {
@@ -286,6 +306,7 @@ impl GemObject {
         Self {
             backing: IrqSafeSpinLock::new(GemBacking {
                 frames: narf_lib::tcb_map::TcbChunks::new(),
+                wc: narf_lib::tcb_arena::TcbVec::new(),
                 vram: None,
                 ccs_backup: None,
                 foreign: narf_lib::tcb_arena::TcbVec::new(),
@@ -301,12 +322,15 @@ impl GemObject {
             pending_quota: IrqSafeSpinLock::new(None),
             pins: narf_lib::tcb_arena::TcbVec::new(),
             ccs: AtomicU8::new(0),
-            wc: narf_lib::tcb_arena::TcbVec::new(),
+            combined: false,
             scanout: AtomicBool::new(false),
             wc_caching: AtomicBool::new(false),
             no_compression: AtomicBool::new(false),
             system_ccs: Mutex::new(false),
             vm_binds: core::sync::atomic::AtomicU32::new(0),
+            held_refs: core::sync::atomic::AtomicU32::new(0),
+            cpu_maps: core::sync::atomic::AtomicU32::new(0),
+            moving: AtomicBool::new(false),
             purgeable: AtomicU8::new(0),
             unneeded: AtomicUsize::new(0),
             xe: AtomicBool::new(false),
@@ -330,8 +354,12 @@ impl GemObject {
         let mut object = Self::empty(offset);
         object.size = pages.size();
         let (frames, wc) = pages.into_parts();
-        object.backing.lock().frames = frames;
-        object.wc = wc;
+        object.combined = !wc.is_empty();
+        {
+            let mut backing = object.backing.lock();
+            backing.frames = frames;
+            backing.wc = wc;
+        }
         object
     }
 
@@ -395,7 +423,7 @@ impl GemObject {
     }
 
     pub(crate) fn is_wc(&self) -> bool {
-        !self.wc.is_empty()
+        self.combined
     }
 
     /// Created with DRM_XE_GEM_CPU_CACHING_WC on a discrete part.
@@ -512,10 +540,8 @@ impl GemObject {
     /// is not needed or purged. Called after each change of that or of the pages.
     fn recount(&self, backing: &GemBacking) {
         let needed = self.purgeable.load(Ordering::Acquire) == 0;
-        pages::count(
-            &self.unneeded,
-            if needed { 0 } else { backing.frames.len() },
-        );
+        let pages = backing.frames.len() + pages::wc_len(&backing.wc);
+        pages::count(&self.unneeded, if needed { 0 } else { pages });
     }
 
     /// Whether the pages are still to come.
@@ -540,21 +566,6 @@ impl GemObject {
             self.adopt(SystemPages::take(self.size, PageKind::Charged)?);
         }
         Ok(())
-    }
-
-    /// What an `mmap` of `this` has to wait for: the pages, if nothing has used it
-    /// yet.
-    // LINUX-GAP: there the first access through the mapping is the first use, not
-    // the `mmap` (`vm_fault_cpu`). A device mapping has all its frames here from
-    // the start.
-    pub(crate) fn prepare_mmap(
-        this: &narf_lib::tcb_arena::TcbArc<Self>,
-    ) -> Option<narf_filesystem::FsFuture<'static, ()>> {
-        if !this.needs_pages() {
-            return None;
-        }
-        let this = this.clone();
-        Some(alloc::boxed::Box::pin(async move { this.populate().await }))
     }
 
     /// Take `pages`, unless another use was first or the object was purged.
@@ -598,24 +609,23 @@ impl GemObject {
         Ok(())
     }
 
-    /// Whether only its handle and mappings of VMs keep the pages of a DONTNEED
-    /// object, asked with [`RESERVATIONS`] held. Eligible is deliberately narrow,
-    /// the scoped slice of Linux's shrinker, which also swaps: system write-back
-    /// frames only, not scanout, no CPU mmap alias, no PRIME attachment or pin,
-    /// no import, no USERPTR pins, no WC pages, no placement pin and no
-    /// reservation fences. The caller additionally asks [`Self::only_vms_hold`].
-    /// A mapping of a VM does not matter (`xe_bo_move_notify` unbinds it): the
-    /// tables of a job are its own, and it pins the object before it looks at the
-    /// pages, so a later one finds none. CPU access of a purged object is refused
-    /// by [`Self::range`]; a CPU mapping of it has no pages. Allocates nothing.
+    /// Whether nothing but its owners keeps the pages of a DONTNEED object, asked
+    /// with [`RESERVATIONS`] held. Eligible is deliberately narrow: not scanout, no
+    /// mapping of the kernel, no PRIME attachment or pin, no import, no USERPTR
+    /// pins, no placement pin and no reservation fences. The caller additionally
+    /// asks [`Self::only_held`]. A mapping of a VM does not matter
+    /// (`xe_bo_move_notify` unbinds it): the tables of a job are its own, and it
+    /// pins the object before it looks at the pages, so a later one finds none. Nor
+    /// does one of a process, which loses its pages before the object does
+    /// ([`cpu_mapping::unmap`]). CPU access of a purged object is refused by
+    /// [`Self::range`], a fault by [`cpu_mapping::fault`]. Allocates nothing.
     fn may_purge(&self) -> bool {
         if self.scanout()
             || self.dma_pins.load(Ordering::Acquire) != 0
             || self.is_imported()
             || self.is_userptr()
-            || self.is_wc()
             || self.private_staging
-            || cpu_mapping::has_active_aliases(self)
+            || cpu_mapping::is_held(self)
         {
             return false;
         }
@@ -628,42 +638,157 @@ impl GemObject {
         !self.dma_buf.resv.is_busy(dma_resv_usage_rw(true))
     }
 
-    /// Whether nothing holds `this` but one reference of the caller and the
-    /// mappings that VMs have published.
-    fn only_vms_hold(this: &narf_lib::tcb_arena::TcbArc<Self>) -> bool {
-        let bound = this.vm_bind_count();
-        narf_lib::tcb_arena::TcbArc::strong_count(this) == 1 + bound as usize
-            && this.vm_bind_count() == bound
+    /// Whether all references to `this` are [`HeldRef`]s and published mappings of
+    /// VMs, but for `own` ones of the caller, who holds the lock of its backing.
+    /// Whoever got the pages in that lock before it had a reference and has it still,
+    /// as long as it uses them. Whoever comes later finds a purged object.
+    fn only_held(
+        this: &narf_lib::tcb_arena::TcbArc<Self>,
+        _backing: &GemBacking,
+        own: usize,
+    ) -> bool {
+        let counted = || {
+            this.vm_binds.load(Ordering::Acquire) as usize
+                + this.held_refs.load(Ordering::Acquire) as usize
+        };
+        let held = counted();
+        narf_lib::tcb_arena::TcbArc::strong_count(this) == held + own && counted() == held
+    }
+
+    /// Mark a DONTNEED object of system pages purged, if nothing uses them, or find
+    /// that it was before and still has some. From here on nobody gets a page of it,
+    /// and WILLNEED reports that the contents are gone. [`Self::give_back`] frees
+    /// them. `own` as for [`Self::only_held`].
+    fn begin_purge(this: &narf_lib::tcb_arena::TcbArc<Self>, own: usize) -> bool {
+        match this.purgeable.load(Ordering::Acquire) {
+            1 => {}
+            2 => return this.unneeded.load(Ordering::Acquire) != 0,
+            _ => return false,
+        }
+        // As for a move: no job gets its fence or its pin on the object meanwhile.
+        let _reservation = RESERVATIONS.lock();
+        if !this.may_purge() {
+            return false;
+        }
+        let backing = this.backing.lock();
+        backing.vram.is_none()
+            && backing.foreign.is_empty()
+            && !(backing.frames.is_empty() && backing.wc.is_empty())
+            && Self::only_held(this, &backing, own)
+            && this
+                .purgeable
+                .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+    }
+
+    /// Free `target` of the pages of a purged object or, where they are combined,
+    /// up to a piece of them more. Says how many. None as long as a process still
+    /// maps one: reclaim comes back. Call it with no lock held.
+    fn give_back(&self, target: usize) -> usize {
+        /// Pages taken for one hold of the lock.
+        const STEP: usize = 64;
+        if cpu_mapping::has_active_aliases(self) {
+            // i915_gem_object_truncate, ttm_bo_unmap_virtual.
+            cpu_mapping::unmap(self);
+            if cpu_mapping::has_active_aliases(self) {
+                return 0;
+            }
+        }
+        let mut freed = 0;
+        while freed < target {
+            let mut taken = [None; STEP];
+            let mut piece = None;
+            {
+                let mut backing = self.backing.lock();
+                for slot in taken.iter_mut().take(target - freed) {
+                    let Some(frame) = backing.frames.pop() else {
+                        break;
+                    };
+                    *slot = Some(frame);
+                }
+                if taken[0].is_none() {
+                    piece = backing.wc.pop();
+                }
+                self.recount(&backing);
+            }
+            let before = freed;
+            for frame in taken.into_iter().flatten() {
+                narf_memory::frame::free_frame(frame);
+                freed += 1;
+            }
+            // Its pages become write-back again as it is dropped.
+            freed += piece.map_or(0, |piece| piece.len());
+            if freed == before {
+                break;
+            }
+        }
+        freed
     }
 
     /// Give up the local memory of a DONTNEED object that would have to move out
     /// of it, instead of a copy of what nobody needs (`xe_bo_move` with
-    /// `xe_ttm_bo_purge`). `None`: it is needed, or in use.
-    fn purge_vram(&self, allow_scanout: bool) -> Option<Released> {
+    /// `xe_ttm_bo_purge`). `None`: it is needed, or in use. Busy: it is purged, but
+    /// a process maps it until another try.
+    fn purge_vram(&self, allow_scanout: bool) -> Result<Option<Released>, FsError> {
+        {
+            let _reservation = RESERVATIONS.lock();
+            let _cpu = self.cpu.lock();
+            let backing = self.backing.lock();
+            let used = backing.vram.is_none()
+                || !self.idle(true)
+                || self.dma_pins.load(Ordering::Acquire) != 0
+                || (!allow_scanout && self.scanout())
+                || cpu_mapping::is_held(self);
+            let marked = !used
+                && self
+                    .purgeable
+                    .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok();
+            if !marked && !self.is_purged() {
+                return Ok(None);
+            }
+            if used {
+                return Err(FsError::Busy);
+            }
+        }
+        if cpu_mapping::has_active_aliases(self) {
+            // xe_bo_trigger_rebind, ttm_bo_unmap_virtual.
+            cpu_mapping::unmap(self);
+        }
         let _reservation = RESERVATIONS.lock();
         let _cpu = self.cpu.lock();
         let mut backing = self.backing.lock();
-        if backing.vram.is_none()
-            || !self.idle(true)
-            || self.dma_pins.load(Ordering::Acquire) != 0
-            || (!allow_scanout && self.scanout())
-            || cpu_mapping::has_active_aliases(self)
-            || self
-                .purgeable
-                .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-        {
-            return None;
+        if self.dma_pins.load(Ordering::Acquire) != 0 || cpu_mapping::has_active_aliases(self) {
+            return Err(FsError::Busy);
         }
         let vram = backing.vram.take();
         let ccs = backing.ccs_backup.take();
         self.storage.store(STORAGE_SYSTEM, Ordering::Release);
         self.vram_page_sz.store(PAGE, Ordering::Release);
-        Some(Released {
+        Ok(Some(Released {
             ccs,
             vram,
             frames: narf_lib::tcb_map::TcbChunks::new(),
-        })
+        }))
+    }
+
+    /// Whether faults wait for a copy of this object to another place.
+    fn is_moving(&self) -> bool {
+        self.moving.load(Ordering::Acquire)
+    }
+
+    /// Have faults wait until the returned guard is dropped (Linux holds the
+    /// reservation). The caller holds `migrating`, and looks at the aliases after
+    /// this: a fault that was first is counted there.
+    fn begin_move(&self) -> Moving<'_> {
+        self.moving.store(true, Ordering::Release);
+        Moving(&self.moving)
+    }
+
+    /// Whether a process maps this object, with or without a page of it. Such an
+    /// object stays where the CPU reaches it.
+    fn cpu_mapped(&self) -> bool {
+        self.cpu_maps.load(Ordering::Acquire) != 0
     }
 
     /// Make device writes visible to CPU reads: CLFLUSH evicts any stale
@@ -768,6 +893,10 @@ impl GemObject {
         }
         if self.externally_pinned() || self.restore_pending() || !self.idle(true) {
             return false;
+        }
+        if self.purgeable.load(Ordering::Acquire) != 0 {
+            // It is not copied, and loses the mappings of processes with its pages.
+            return !cpu_mapping::is_held(self);
         }
         !cpu_mapping::has_active_aliases(self)
     }
@@ -1015,6 +1144,7 @@ impl GemObject {
             }
             (vram.requires_ccs_clear(), vram.size())
         };
+        let _moving = this.begin_move();
         if !this.idle(true) || cpu_mapping::has_active_aliases(this) {
             return Err(FsError::Busy);
         }
@@ -1141,11 +1271,11 @@ impl GemObject {
         let backing = self.backing.lock();
         let stale = self.is_purged()
             || self.import.is_some() && !self.import_current(backing.foreign_generation);
+        let wc_count = pages::wc_len(&backing.wc);
         GemPages {
             backing,
             pins: &self.pins,
-            wc: &self.wc,
-            wc_count: pages::wc_len(&self.wc),
+            wc_count,
             index: 0,
             stale,
         }
@@ -1456,7 +1586,7 @@ impl GemObject {
         }
         let frame = |page: usize| {
             if self.is_wc() {
-                pages::wc_page(&self.wc, page)
+                pages::wc_page(&backing.wc, page)
             } else {
                 backing.frames.get(page).copied()
             }
@@ -1586,7 +1716,7 @@ impl GemObject {
         }
         let frame = |page: usize| {
             if self.is_wc() {
-                pages::wc_page(&self.wc, page)
+                pages::wc_page(&backing.wc, page)
             } else {
                 backing.frames.get(page).copied()
             }
@@ -1799,6 +1929,15 @@ impl GemObject {
         {
             return Err(FsError::Busy);
         }
+        if this.purgeable.load(Ordering::Acquire) != 0 {
+            // xe_bo_move_notify, as below.
+            this.dma_buf.invalidate_mappings();
+            if let Some(released) = this.purge_vram(allow_scanout)? {
+                drop(released);
+                return Ok(this.size);
+            }
+        }
+        let _moving = this.begin_move();
         match cpu_mapping::retire_object(this) {
             Err(FsError::Busy) if mapped_moves => {
                 if let Some(bytes) = GemObject::evict_mapped(this, allow_scanout)? {
@@ -1812,10 +1951,6 @@ impl GemObject {
         // the move (dma_buf_invalidate_mappings). Their submitted work is in
         // the shared reservation, which the swap finds idle or refuses.
         this.dma_buf.invalidate_mappings();
-        if let Some(released) = this.purge_vram(allow_scanout) {
-            drop(released);
-            return Ok(this.size);
-        }
         let requires_ccs = {
             let backing = this.backing.lock();
             let Some(vram) = &backing.vram else {
@@ -1859,6 +1994,8 @@ impl GemObject {
                 || this.is_purged()
                 || this.dma_pins.load(Ordering::Acquire) != 0
                 || cpu_mapping::has_active_aliases(this)
+                // Mapped since the target was chosen.
+                || (target.is_gpu_only() && this.cpu_mapped())
             {
                 return Err(FsError::Busy);
             }
@@ -1918,9 +2055,12 @@ impl GemObject {
         if this.externally_pinned() || !this.idle(true) {
             return Err(FsError::Busy);
         }
+        let _moving = this.begin_move();
         cpu_mapping::retire_object(this)?;
         // xe_bo_move_notify, as for eviction.
         this.dma_buf.invalidate_mappings();
+        // One that a process maps stays where the CPU reaches it.
+        let visible = visible || this.cpu_mapped();
         let ccs_backup = this.backing.lock().ccs_backup.clone();
         let allocation = crate::intel_gpu_vram::Vram::allocate_class(pool, this.size, visible)?;
         let target_storage = Self::storage_of(&allocation);
@@ -2110,10 +2250,10 @@ impl Drop for PendingCharge {
 #[derive(Debug)]
 struct Handles {
     next: u32,
-    /// Objects that VMs still mapped when their handle was closed. Reclaim finds
-    /// them here.
+    /// Objects that a VM, a process or another holder still had when their handle
+    /// was closed. Reclaim finds them here.
     closed: narf_lib::tcb_map::TcbChunks<narf_lib::tcb_arena::TcbWeak<GemObject>>,
-    objects: narf_lib::tcb_map::TcbMap<u32, narf_lib::tcb_arena::TcbArc<GemObject>>,
+    objects: narf_lib::tcb_map::TcbMap<u32, HeldRef>,
     reserved: narf_lib::tcb_map::TcbMap<u32, u64>,
 }
 
@@ -2239,6 +2379,7 @@ impl GemState {
         handle: u32,
         object: narf_lib::tcb_arena::TcbArc<GemObject>,
     ) -> Result<(), FsError> {
+        let object = HeldRef::new(object);
         self.handles.lock().objects.insert(handle, object);
         Ok(())
     }
@@ -2561,7 +2702,7 @@ impl GemState {
             .lock()
             .objects
             .get(&handle)
-            .cloned()
+            .map(HeldRef::share)
             .ok_or(FsError::NotFound)
     }
 
@@ -2635,7 +2776,7 @@ impl GemState {
             (None, Some(next)) if self.capacity(&handles, size) => {
                 let handle = handles.next;
                 handles.next = next;
-                handles.objects.insert(handle, object.clone());
+                handles.objects.insert(handle, HeldRef::new(object.clone()));
                 Ok(handle)
             }
             (None, _) => Err(FsError::OutOfMemory),
@@ -2666,7 +2807,7 @@ impl GemState {
         }
         let handle = handles.next;
         handles.next = handle.checked_add(1).ok_or(FsError::OutOfMemory)?;
-        handles.objects.insert(handle, object.clone());
+        handles.objects.insert(handle, HeldRef::new(object.clone()));
         Ok(handle)
     }
 
@@ -2675,7 +2816,7 @@ impl GemState {
         let object = handles.objects.remove(&handle).ok_or(FsError::NotFound)?;
         // Other owners (VMA, VM, jobs) retain this backing independently.
         drop(handles);
-        if object.vm_bound() {
+        if object.vm_bound() || object.held_refs.load(Ordering::Acquire) > 1 {
             // Without memory for it reclaim merely misses the object.
             let room = narf_lib::tcb_map::lock_with_chunk(
                 || self.handles.lock(),
@@ -2713,13 +2854,14 @@ impl GemState {
         Ok(object.offset.start())
     }
 
-    /// [`GemObject::prepare_mmap`] of the object at `offset`.
-    pub(crate) fn prepare_mmap(
+    /// [`GemObject::mmap_object`] of the object at `offset`.
+    pub(crate) fn mmap_object(
         &self,
         offset: u64,
-    ) -> Option<narf_filesystem::FsFuture<'static, ()>> {
-        let (object, _) = self.mapping_object(offset, PAGE as usize).ok()?;
-        GemObject::prepare_mmap(&object)
+        len: usize,
+    ) -> Result<narf_filesystem::MmapObject, FsError> {
+        let (object, within) = self.mapping_object(offset, len)?;
+        GemObject::mmap_object(&object, offset - within, within, len)
     }
 
     pub fn mapping_object(
@@ -2740,7 +2882,7 @@ impl GemState {
                         .checked_sub(object.offset.start())
                         .is_some_and(|within| within < object.size)
             })
-            .cloned()
+            .map(HeldRef::share)
             .ok_or(FsError::NotFound)?;
         let within = offset - object.offset.start();
         drop(handles);
@@ -2866,7 +3008,7 @@ impl VramPublication<'_> {
         object.set_preferred_vram();
         let tracked = object.clone();
         handles.reserved.remove(&self.handle);
-        handles.objects.insert(self.handle, object);
+        handles.objects.insert(self.handle, HeldRef::new(object));
         drop(handles);
         if let Some(pool) = tracked.vram_pool() {
             pool.track(&tracked);
