@@ -44,6 +44,8 @@ pub struct Delivery {
     segments: u32,
     interval_us: u32,
     is_full: bool,
+    /// `is_sack_reneg`: the peer took a SACK back, and that loss is not repaired.
+    reneged: bool,
     /// `chrono_type`, `chrono_start` and `chrono_stat`, in nanoseconds.
     waits_for: usize,
     since_ns: u64,
@@ -60,6 +62,7 @@ impl Default for Delivery {
             segments: 0,
             interval_us: 0,
             is_full: false,
+            reneged: false,
             waits_for: 0,
             since_ns: 0,
             waited_ns: [0; 3],
@@ -148,7 +151,11 @@ pub(super) fn mark(t: &mut Tcb, first: bool, now: u64) -> Mark {
 /// many were delivered then, and its mark.
 pub(super) fn acked(t: &mut Tcb, newest: Option<(u64, u32, Mark)>, before: u32, now: u64) {
     let (delivered, min_rtt_us) = (t.loss.delivered, t.rtt.min_rtt_ns / 1000);
+    let in_loss = t.loss.ca_state == CaState::Loss;
     let known = &mut t.delivery;
+    // As it was before this ACK.
+    let reneged = known.reneged;
+    known.reneged &= in_loss;
     if known.app_limited != 0 && delivered.wrapping_sub(known.app_limited) as i32 > 0 {
         known.app_limited = 0;
     }
@@ -159,6 +166,10 @@ pub(super) fn acked(t: &mut Tcb, newest: Option<(u64, u32, Mark)>, before: u32, 
         return;
     };
     known.first_tx = sent_at;
+    if reneged {
+        // "Rate samples taken during a SACK reneging event may overestimate bw".
+        return;
+    }
     // The longer one of the time to send and the time to hear of it.
     let since = |then: u64, now: u64| (now.wrapping_sub(then) as i64).max(0) as u64;
     let took = since(mark.first_tx, sent_at).max(since(mark.delivered_at, now));
@@ -175,6 +186,11 @@ pub(super) fn acked(t: &mut Tcb, newest: Option<(u64, u32, Mark)>, before: u32, 
         known.interval_us = interval_us;
         known.is_full = !mark.is_app_limited;
     }
+}
+
+/// `tcp_timeout_mark_lost`: the peer has taken a SACK back.
+pub(super) fn reneges(t: &mut Tcb) {
+    t.delivery.reneged = true;
 }
 
 /// `tcp_write_xmit` and `tcp_cwnd_validate`: the connection sends no more for now, after it
@@ -266,6 +282,32 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/tcp/delivery", an_ack_tells_the_delivery_rate);
+
+    /// `is_sack_reneg`: while a loss for which the peer took a SACK back is not repaired, ACKs
+    /// tell no rate, nor does the one that repairs it.
+    fn a_sack_that_is_taken_back_tells_no_rate() -> TestResult {
+        // Whether an ACK in `state` tells the rate of the 100 segments that it is for.
+        fn tells(t: &mut Tcb, state: CaState) -> bool {
+            let start = 1u64 << 40;
+            t.loss.ca_state = state;
+            (t.delivery.app_limited, t.delivery.segments) = (0, 0);
+            let before = t.loss.delivered;
+            let mark = mark(t, true, start);
+            t.loss.delivered = before.wrapping_add(100);
+            let now = start + ns_to_cycles(10 * MS);
+            acked(t, Some((start, before, mark)), before, now);
+            t.delivery.segments != 0
+        }
+        let rates = with_connection(|t| {
+            let first = tells(t, CaState::Open);
+            reneges(t);
+            let later = [CaState::Loss, CaState::Open, CaState::Open].map(|state| tells(t, state));
+            (first, later)
+        });
+        kt_assert_eq!(rates, Some((true, [false, false, true])));
+        TestResult::Pass
+    }
+    kernel_test_in!("net/tcp/delivery", a_sack_that_is_taken_back_tells_no_rate);
 
     /// `tcp_chrono_start`, `tcp_chrono_stop`: what limits a connection most counts, and all of
     /// it as busy.

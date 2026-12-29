@@ -1774,6 +1774,7 @@ fn timeout_mark_lost(t: &mut Tcb) {
     let reneging = t.retx_queue.front().is_some_and(|r| r.sacked);
     if reneging {
         stat(t, Mib::SackReneging);
+        super::delivery::reneges(t);
         t.scoreboard = SenderScoreboard::new();
     }
     t.loss.reno_sacked = 0;
