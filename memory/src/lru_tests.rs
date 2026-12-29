@@ -254,9 +254,9 @@ fn smoke_lru_pages_freed_together_leave_their_lists() -> TestResult {
         let mut go = Pages(Vec::new());
         for _ in 0..EACH {
             for (id, stay) in ids.into_iter().zip(&mut stay) {
-                go.0.extend(Pages::of_files(1, id)?.0.drain(..));
+                go.0.append(&mut Pages::of_files(1, id)?.0);
                 if stay.0.len() < 4 {
-                    stay.0.extend(Pages::of_files(1, id)?.0.drain(..));
+                    stay.0.append(&mut Pages::of_files(1, id)?.0);
                 }
             }
         }

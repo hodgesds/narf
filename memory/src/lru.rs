@@ -719,7 +719,7 @@ impl Held {
 
     /// `folio_lruvec_relock_irqsave`: the lists of a page with the word `word` at `phys`,
     /// with `held` let go of if it has others.
-    fn relock<'a>(held: &'a mut Option<Self>, word: u32, phys: PhysAddr) -> Option<&'a mut Self> {
+    fn relock(held: &mut Option<Self>, word: u32, phys: PhysAddr) -> Option<&mut Self> {
         let (id, _) = split_frame_word(word)?;
         let node = node_for_phys(phys.raw());
         if !held.as_ref().is_some_and(|held| held.is_for(id, node)) {

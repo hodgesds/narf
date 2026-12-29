@@ -4096,7 +4096,11 @@ kernel_test_in!("syscall_abi/pids_max", smoke_abi_proc_pids_max_refuses_fork);
 
 /// A process that nobody waits for gives its pid back while it exits. It has left its
 /// cgroup by then, so `pids.current` does not count it any more.
-#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "kernel-test",
+    feature = "cgroup",
+    target_arch = "x86_64"
+))]
 fn smoke_abi_proc_pids_current_after_an_orphan_exited() -> TestResult {
     use crate::user_task::{__test_restore_exit_observers, __test_take_exit_observers};
 
@@ -4147,7 +4151,11 @@ fn smoke_abi_proc_pids_current_after_an_orphan_exited() -> TestResult {
         TestResult::Skip("the pids controller is not built in")
     }
 }
-#[cfg(all(feature = "cgroup", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "kernel-test",
+    feature = "cgroup",
+    target_arch = "x86_64"
+))]
 kernel_test_in!(
     "syscall_abi/pids_max",
     smoke_abi_proc_pids_current_after_an_orphan_exited

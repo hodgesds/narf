@@ -377,8 +377,6 @@ pub enum LazyFree {
     Take,
     /// It is in use after all: it stays, and is not given up any more.
     Keep,
-    /// Leave it for another pass.
-    Leave,
 }
 
 /// Retire the still-clean [`PtFlags::LAZYFREE`] leaves in the run: each such
@@ -434,7 +432,6 @@ pub unsafe fn lazyfree_take_clean_4kb_range(
                 leaf.fetch_and(!given_up, Ordering::AcqRel);
                 return;
             }
-            LazyFree::Leave => return,
         }
         let old = PageTableEntry::from_raw(leaf.swap(0, Ordering::AcqRel));
         if old.is_written() {
