@@ -14544,6 +14544,8 @@ impl AddressSpace {
         for frame in &freed {
             tally.scanned(frame.start_address(), 1);
             tally.stolen(frame.start_address(), 1);
+            let event = crate::vmstat::VmEvent::Pglazyfreed;
+            crate::memcg::count_event_at(frame.start_address(), event, 1);
         }
         crate::vmstat::count_event(crate::vmstat::VmEvent::Pglazyfreed, freed.len() as u64);
         crate::frame::free_frame_batch(&freed);

@@ -2532,9 +2532,12 @@ a cgroup and those below it (`MemcgOps::count_active`). `pgactivate`, `pgdeactiv
 took it is active at once: `workingset_refault_*`, `workingset_activate_*` and
 `workingset_restore_*` (`memory/src/workingset.rs`). `workingset_nodes` and
 `workingset_nodereclaim` are 0: there are no tree nodes for such pages. `memory.stat`
-counts all these events for a cgroup and those below it, with `pswpin` and `pswpout`, in
+counts all these events for a cgroup and those below it, with `pswpin` and `pswpout`, and
+`pglazyfree` and `pglazyfreed` for pages given up with `MADV_FREE`, in
 the order of `memory_stats[]` and `memcg_vm_event_stat[]`, and `memory.numa_stat` those
-that `enum node_stat_item` has (`MemcgOps::count_event`).
+that `enum node_stat_item` has (`MemcgOps::count_event`). `pgfault` and `pgmajfault` count
+for the cgroup that the process is in, and those above it (`MemcgOps::count_task_event`,
+`count_memcg_event_mm`).
 `/proc/zoneinfo`, `nodeN/vmstat` and `nodeN/meminfo` have them of the node,
 `/proc/vmstat` and `/proc/meminfo` of all (`filesystem/src/node_stat.rs`).
 Reclaimable slab is what the caches in the kernel heap could give back.

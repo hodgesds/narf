@@ -89,6 +89,8 @@ pub struct MemcgOps {
     /// `event` happened to `pages` pages of `id` on `node` (`count_memcg_events`,
     /// `mod_memcg_lruvec_state`). Nothing for one that `memory.stat` does not have.
     pub count_event: fn(id: u32, node: usize, event: VmEvent, pages: u64),
+    /// `event` happened `n` times to process `pid` (`count_memcg_event_mm`).
+    pub count_task_event: fn(pid: u64, event: VmEvent, n: u64),
     /// `pages` pages of `id` that hold `kind`, on `node`, are active now, or with a
     /// negative number they are not any more (`mem_cgroup_update_lru_size`).
     pub count_active: fn(id: u32, node: usize, kind: PageKind, pages: i64),
@@ -265,6 +267,24 @@ pub(crate) fn count_event(id: u32, node: usize, event: VmEvent, pages: u64) {
 pub(crate) fn count_event_at(phys: PhysAddr, event: VmEvent, pages: u64) {
     count_event(of_frame(phys), node_for_phys(phys.raw()), event, pages);
 }
+
+/// `count_memcg_event_mm` in `mm_account_fault`: the current task had `count` page faults
+/// resolved, `major` if a page had to be read for each. They count for the cgroup that
+/// its pages are charged to. For any context.
+#[cfg(feature = "cgroup")]
+pub fn count_faults(major: bool, count: u64) {
+    let (Some(ops), Some(pid)) = (ops(), crate::cgroup_charge::current_charge_pid()) else {
+        return;
+    };
+    (ops.count_task_event)(pid, VmEvent::Pgfault, count);
+    if major {
+        (ops.count_task_event)(pid, VmEvent::Pgmajfault, count);
+    }
+}
+
+/// Without memory cgroups there is nowhere to count.
+#[cfg(not(feature = "cgroup"))]
+pub fn count_faults(_major: bool, _count: u64) {}
 
 /// What [`crate::active`] counted for the pages of cgroup `id`.
 pub(crate) fn count_active(id: u32, node: usize, kind: PageKind, pages: i64) {

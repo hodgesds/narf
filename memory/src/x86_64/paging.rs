@@ -2508,6 +2508,12 @@ unsafe fn unmap_4kb_range_impl(
     }
 }
 
+/// `count_memcg_events` in `lru_lazyfree`, for so many pages of a memory cgroup, 0 being
+/// none.
+fn count_lazyfree((id, pages): (u32, u64)) {
+    crate::memcg::count_event(id, 0, crate::vmstat::VmEvent::Pglazyfree, pages);
+}
+
 /// Mark every present 4 KiB leaf in the run as MADV_FREE'd: set the software
 /// [`PtFlags::LAZYFREE`] bit and clear DIRTY + ACCESSED while keeping the
 /// leaf present and writable. A later store re-dirties the page entirely in
@@ -2553,6 +2559,7 @@ pub unsafe fn lazyfree_mark_4kb_local_range(
     let _pt_guard = pt_lock_for(pml4_phys).lock();
     let mut marked = 0;
     let mut given_up = 0;
+    let mut of_cgroup = (0, 0);
     let per_page_invalidate = pages <= TLB_SINGLE_PAGE_FLUSH_CEILING;
     // SAFETY: root is identity-reachable per the caller's contract and the
     // per-root mutation lock remains held for the complete walk.
@@ -2598,7 +2605,16 @@ pub unsafe fn lazyfree_mark_4kb_local_range(
         );
         pt.entries[idx.pt] = PageTableEntry::new(leaf.addr(), flags);
         marked += 1;
-        given_up += u64::from(!leaf.flags().contains(PtFlags::LAZYFREE));
+        if !leaf.flags().contains(PtFlags::LAZYFREE) {
+            given_up += 1;
+            // Pages beside each other are mostly of one cgroup.
+            let id = crate::memcg::of_frame(leaf.addr());
+            if id != of_cgroup.0 {
+                count_lazyfree(of_cgroup);
+                of_cgroup = (id, 0);
+            }
+            of_cgroup.1 += 1;
+        }
         if per_page_invalidate {
             // SAFETY: the just-rewritten leaf owns this page-aligned VA.
             unsafe { invlpg(virt) };
@@ -2611,6 +2627,7 @@ pub unsafe fn lazyfree_mark_4kb_local_range(
     }
     // `folio_mark_lazyfree`: one that was given up before counts no more.
     crate::vmstat::count_event(crate::vmstat::VmEvent::Pglazyfree, given_up);
+    count_lazyfree(of_cgroup);
     Ok(marked)
 }
 

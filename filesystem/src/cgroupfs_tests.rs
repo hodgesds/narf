@@ -5395,6 +5395,104 @@ fn smoke_memcg_swap_out_and_in() -> TestResult {
 #[cfg(all(feature = "cgroup-memory", target_arch = "x86_64"))]
 kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_swap_out_and_in);
 
+/// `memory.stat` counts the page faults of a process in its cgroup and in those above, and
+/// what a program gives up with `MADV_FREE` in that which is charged for the page, once
+/// when it does and once when reclaim takes it.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_counts_faults_and_lazyfree() -> TestResult {
+    const PID: u64 = 4_200_000_194;
+    const KEYS: [&str; 4] = ["pgfault", "pgmajfault", "pglazyfree", "pglazyfreed"];
+
+    let counts = |cg: &Arc<dyn DirOps>| {
+        let stat = read_attr(cg, "memory.stat").unwrap_or_default();
+        KEYS.map(|key| stat_value(&stat, key).unwrap_or(u64::MAX / 2))
+    };
+    // Only x86_64 has pages that are given up.
+    #[cfg(target_arch = "x86_64")]
+    let give_up = || -> Result<[u64; 2], &'static str> {
+        use narf_memory::{AddressSpace, Region, RegionPerms, VirtAddr};
+        const BASE: u64 = 0x0000_0080_3700_0000;
+
+        // SAFETY: kernel tests run with paging and the frame allocator live.
+        let space = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no address space")?;
+        let mut frames = alloc::vec::Vec::new();
+        for _ in 0..3 {
+            let frame = narf_memory::frame::alloc_user_frame().map_err(|_| "no frame")?;
+            frames.push(frame.start_address());
+        }
+        let region = Region {
+            base: VirtAddr::new(BASE),
+            len: 3 * 4096,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: frames.into(),
+        };
+        space.map_region(region).map_err(|_| "fixture mapping")?;
+        // SAFETY: the inactive root is live and owns the region just mapped.
+        unsafe { space.materialize() }.map_err(|_| "materialize")?;
+        // Reclaim is no task's.
+        set_test_pid(0);
+        // The second time the first two have been given up already.
+        for pages in [2, 3] {
+            let given_up = space.madvise_free(VirtAddr::new(BASE), pages * 4096);
+            given_up.map_err(|_| "MADV_FREE failed")?;
+        }
+        let taken = space.discard_lazyfree_pages(16) as u64;
+        Ok([3, taken])
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let give_up = || -> Result<[u64; 2], &'static str> { Ok([0, 0]) };
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    with_root_controller("memory", "t_memcg_faults", |parent| {
+        if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
+            return TestResult::Fail("enabling memory below the test cgroup failed");
+        }
+        let Some(Ok(child)) = poll_once(parent.mkdir("c")) else {
+            return TestResult::Fail("mkdir failed");
+        };
+        let cleanup = || {
+            task_exited(PID);
+            let _ = poll_once(parent.rmdir("c"));
+            let _ = write_attr(parent, "cgroup.subtree_control", b"-memory");
+        };
+        if attach_pid(&child, PID).is_err() {
+            cleanup();
+            return TestResult::Fail("attach pid failed");
+        }
+        let before = [counts(&child), counts(parent)];
+        let given_up = with_test_pid_provider(|| {
+            set_test_pid(PID);
+            narf_memory::memcg::count_faults(false, 3);
+            narf_memory::memcg::count_faults(true, 2);
+            give_up()
+        });
+        let after = [counts(&child), counts(parent)];
+        cleanup();
+        let [given_up, taken] = match given_up {
+            Ok(pages) => pages,
+            Err(message) => return TestResult::Fail(message),
+        };
+        if given_up != taken {
+            return TestResult::Fail("reclaim left pages that were given up");
+        }
+        for (before, after) in before.iter().zip(&after) {
+            let more: [u64; 4] = core::array::from_fn(|key| after[key].wrapping_sub(before[key]));
+            if more[..2] != [5, 2] {
+                return TestResult::Fail("memory.stat does not count the faults of a process");
+            }
+            if more[2..] != [given_up, taken] {
+                return TestResult::Fail("memory.stat does not count pages that were given up");
+            }
+        }
+        TestResult::Pass
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_counts_faults_and_lazyfree
+);
+
 /// Anonymous memory for the reclaim tests: user frames that a pass of reclaim
 /// for a cgroup may take, first in first out.
 #[cfg(feature = "cgroup-memory")]

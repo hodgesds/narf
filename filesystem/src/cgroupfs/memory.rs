@@ -59,14 +59,16 @@
 //!   Which of the pages are active is what reclaim goes by
 //!   (`narf_memory::active`), counted per node and cgroup like the pages.
 //!   Keys NARF does not track per
-//!   cgroup (dirty/writeback, THP, slab and fault counters) read
+//!   cgroup (dirty/writeback, THP and slab counters) read
 //!   `0`, in Linux's order. The pages that reclaim looks at (`pgscan`) and
 //!   takes (`pgsteal`) count in the cgroup they are charged to and its
 //!   ancestors, by who reclaims: kswapd, a task that needs the memory or
 //!   lowers a limit (`direct`), or `memory.reclaim` (`proactive`). So do those
 //!   that become active or inactive (`pgactivate`, `pgdeactivate`, `pgrefill`),
-//!   that come back after reclaim took them (`workingset_*`), and that go to
-//!   swap and come from there (`pswpout`, `pswpin`).
+//!   that come back after reclaim took them (`workingset_*`), that go to
+//!   swap and come from there (`pswpout`, `pswpin`), and that a program gives
+//!   up with `MADV_FREE` and reclaim takes then (`pglazyfree`, `pglazyfreed`).
+//!   Page faults (`pgfault`, `pgmajfault`) count for the cgroup of the process.
 //! * **`memory.events` / `memory.events.local` — Linux split.** An event
 //!   counts in `.local` of the cgroup it happened in and in `memory.events`
 //!   of that cgroup and every ancestor (`memcg_memory_event`). `oom_kill`
@@ -203,12 +205,12 @@ const NODE_EVENTS: [EventRow; 21] = [
 const VM_EVENTS: [EventRow; 20] = [
     ("pswpin", Some(VmEvent::Pswpin)),
     ("pswpout", Some(VmEvent::Pswpout)),
-    ("pgfault", None),
-    ("pgmajfault", None),
+    ("pgfault", Some(VmEvent::Pgfault)),
+    ("pgmajfault", Some(VmEvent::Pgmajfault)),
     ("pgactivate", Some(VmEvent::Pgactivate)),
     ("pgdeactivate", Some(VmEvent::Pgdeactivate)),
-    ("pglazyfree", None),
-    ("pglazyfreed", None),
+    ("pglazyfree", Some(VmEvent::Pglazyfree)),
+    ("pglazyfreed", Some(VmEvent::Pglazyfreed)),
     ("swpin_zero", None),
     ("swpout_zero", None),
     ("zswpin", None),
@@ -778,6 +780,7 @@ static MEMCG_OPS: MemcgOps = MemcgOps {
     sock_pressure,
     note_sock_pressure,
     count_event,
+    count_task_event,
     count_active,
 };
 
@@ -963,6 +966,19 @@ fn count_event(id: u32, node: usize, event: VmEvent, pages: u64) {
             m.vm_events[row].fetch_add(pages, Ordering::Relaxed);
         }
         true
+    });
+}
+
+/// `count_memcg_event_mm`, for the cgroup of `pid` and those above it. Runs with any lock
+/// held but those of who is in which cgroup.
+fn count_task_event(pid: u64, event: VmEvent, n: u64) {
+    let Some(row) = VM_EVENTS.iter().position(|row| row.1 == Some(event)) else {
+        return;
+    };
+    super::with_existing_chain_states(pid, "memory", |state| {
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            m.vm_events[row].fetch_add(n, Ordering::Relaxed);
+        }
     });
 }
 

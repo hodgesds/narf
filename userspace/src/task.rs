@@ -609,6 +609,7 @@ pub(crate) fn count_current_faults(major: bool, count: u64) {
     with_task_local(crate::handlers::current_task_id(), |task| {
         task.cputime.count_faults(major, count);
     });
+    narf_memory::memcg::count_faults(major, count);
 }
 
 /// Read the current stackful task's process-group cache without cloning its

@@ -384,6 +384,11 @@ pub enum VmEvent {
     Pswpin,
     /// `PSWPOUT`: pages that were written to it.
     Pswpout,
+    /// `PGFAULT`: page faults that were resolved. This one and the next count for memory
+    /// cgroups only; `narf_lib::kstat` counts for all together.
+    Pgfault,
+    /// `PGMAJFAULT`: those for which a page had to be read.
+    Pgmajfault,
     /// `SWAP_RA_HIT`: pages of [`Self::SwapRa`] that turned out to be used when reclaim
     /// looked at them.
     SwapRaHit,
