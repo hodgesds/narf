@@ -264,6 +264,26 @@ mod charged {
         id
     }
 
+    /// What nearly every object needs, under one lock: `size` bytes that the CPU has ready
+    /// for the cgroup of process `pid`, counted as `item`. `None`: it does not have that.
+    fn from_stock(pid: u64, item: KernelItem, node: usize, size: u64) -> Option<u32> {
+        let moves = MOVES.load(Ordering::Acquire);
+        let mut stock = this_stock().lock();
+        if stock.pid != pid || stock.moves != moves {
+            return None;
+        }
+        let id = stock.id;
+        if id == 0 {
+            return Some(0);
+        }
+        let slot = stock.slot(id)?;
+        if u64::from(slot.bytes) <= size || !slot.count(node, item, size as i64) {
+            return None;
+        }
+        slot.bytes -= size as u32;
+        Some(id)
+    }
+
     /// `drain_all_stock`: give back what the CPUs keep of cgroup `root` and those below it.
     /// Whether that was anything. Allocation-free, and may be called with any lock held.
     pub(crate) fn drain(root: u32) -> bool {
@@ -403,6 +423,9 @@ mod charged {
         let (Some(ops), Some(pid)) = (memcg::installed(), current_charge_pid()) else {
             return Some(0);
         };
+        if let Some(id) = from_stock(pid, item, node, size) {
+            return Some(id);
+        }
         let mut waits = 0;
         let id = loop {
             // A task that waits can be moved meanwhile.
@@ -519,6 +542,16 @@ mod charged {
             let (Some(ops), Some(pid)) = (memcg::installed(), current_charge_pid()) else {
                 return Some(Self::NONE);
             };
+            let node = local_node();
+            let charge_of = |id| Self {
+                bytes,
+                id,
+                item,
+                node: node as u8,
+            };
+            if let Some(id) = from_stock(pid, item, node, bytes) {
+                return Some(charge_of(id));
+            }
             let own = cgroup_of(ops, pid);
             let charge =
                 || try_charge(ops, own, bytes).inspect_err(|full| (ops.sock_refused)(*full));
@@ -529,13 +562,14 @@ mod charged {
                 }
                 charge()
             });
-            match charged {
-                Ok(id) => Some(Self::counted(ops, id, item, bytes)),
-                Err(_) => {
-                    note_denial(pid);
-                    None
-                }
+            let Ok(id) = charged else {
+                note_denial(pid);
+                return None;
+            };
+            if id != 0 {
+                count(ops, id, node, item, bytes as i64);
             }
+            Some(charge_of(id))
         }
 
         /// `GFP_KERNEL_ACCOUNT`: [`Self::of`] that reclaims, waits, and has a process killed
@@ -567,28 +601,28 @@ mod charged {
             let (Some(ops), Some(pid)) = (memcg::installed(), current_charge_pid()) else {
                 return Self::NONE;
             };
-            let own = cgroup_of(ops, pid);
-            let id = try_charge(ops, own, bytes).unwrap_or_else(|_| charge_anyway(ops, own, bytes));
-            Self::counted(ops, id, item, bytes)
-        }
-
-        /// [`Self::anyway`] for an object of the slab.
-        #[must_use]
-        pub fn current_anyway(bytes: u64) -> Self {
-            Self::anyway(KernelItem::SlabUnreclaimable, bytes)
-        }
-
-        fn counted(ops: &MemcgOps, id: u32, item: KernelItem, bytes: u64) -> Self {
             let node = local_node();
-            if id != 0 {
-                count(ops, id, node, item, bytes as i64);
-            }
+            let id = from_stock(pid, item, node, bytes).unwrap_or_else(|| {
+                let own = cgroup_of(ops, pid);
+                let id =
+                    try_charge(ops, own, bytes).unwrap_or_else(|_| charge_anyway(ops, own, bytes));
+                if id != 0 {
+                    count(ops, id, node, item, bytes as i64);
+                }
+                id
+            });
             Self {
                 bytes,
                 id,
                 item,
                 node: node as u8,
             }
+        }
+
+        /// [`Self::anyway`] for an object of the slab.
+        #[must_use]
+        pub fn current_anyway(bytes: u64) -> Self {
+            Self::anyway(KernelItem::SlabUnreclaimable, bytes)
         }
 
         /// The bytes that a cgroup is charged for.

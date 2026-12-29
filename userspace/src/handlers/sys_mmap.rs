@@ -947,6 +947,11 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ENOMEM));
         return;
     }
+    // `vm_area_alloc`, with the two that a mapping around the range is cut into.
+    if !narf_memory::kmem::charge_first(3 * narf_memory::VMA_BYTES) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     // Linux holds `mmap_lock` from that split to the new VMA's insertion.
     // Here the backing is prepared outside the VMA transaction, so each
     // publication below asks again under it (`split_check`): a CLONE_VM

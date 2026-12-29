@@ -2461,7 +2461,8 @@ is charged to no cgroup when it is allocated, as in Linux without
 `__GFP_ACCOUNT`, so no kernel allocation can be
 refused by a cgroup limit. What a task has the kernel make for it is charged by who
 makes it (`narf_memory::kmem`): kernel stacks, page tables and the pages of a pipe in
-whole pages, and objects by bytes with a `narf_memory::KernelCharge` in them (perf events, queued AF_UNIX
+whole pages, and objects by bytes with a `narf_memory::KernelCharge` in them (tasks,
+address spaces and mappings, open files and descriptor tables, perf events, queued AF_UNIX
 messages, BPF maps and programs, a running netlink dump, the UMEM of an XDP
 socket, sockets, epoll watches, and what the network keeps). All that is `kernel` in
 `memory.stat`, which tells it apart as `kernel_stack`, `pagetables`, `percpu`,

@@ -1508,11 +1508,30 @@ struct RegionTable {
     lazyfree: Cell<bool>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct RegionEntry {
     region: Region,
     mapping_id: u64,
+    /// `vm_area_alloc`: who made or split the mapping is charged for it.
+    _memory: crate::KernelCharge,
 }
+
+impl RegionEntry {
+    /// The caller holds the locks of the address space, and had room made before
+    /// ([`VMA_BYTES`]).
+    #[inline]
+    fn new(region: Region, mapping_id: u64) -> Self {
+        Self {
+            region,
+            mapping_id,
+            _memory: crate::KernelCharge::current_anyway(VMA_BYTES),
+        }
+    }
+}
+
+/// What a memory cgroup is charged for each mapping. `mmap` and `mremap` have as much ready
+/// before they take a lock ([`crate::kmem::charge_first`]).
+pub const VMA_BYTES: u64 = core::mem::size_of::<RegionEntry>() as u64;
 
 /// Maintained Linux mm-counter equivalents (`mm->total_vm`, `locked_vm`,
 /// `data_vm`, and the RSS counter). Every region insert/remove and every
@@ -2096,13 +2115,7 @@ impl RegionTable {
             .expect("VMA publication generation exhausted");
         let replaced = self
             .by_base
-            .insert_reserved(
-                base,
-                RegionEntry {
-                    region,
-                    mapping_id: id,
-                },
-            )
+            .insert_reserved(base, RegionEntry::new(region, id))
             .map(|entry| entry.region);
         if let Some(replaced) = &replaced {
             self.acct.sub_region(replaced);
@@ -2119,13 +2132,8 @@ impl RegionTable {
             .next_mapping_id
             .checked_add(1)
             .expect("VMA publication generation exhausted");
-        self.by_base.push_sorted_reserved(
-            base,
-            RegionEntry {
-                region,
-                mapping_id: id,
-            },
-        );
+        self.by_base
+            .push_sorted_reserved(base, RegionEntry::new(region, id));
     }
 
     fn finish_sorted_build(&mut self) {
@@ -3375,6 +3383,8 @@ pub struct AddressSpace {
     /// `new_table` primitive once it lands; `PhysAddr::new(0)`
     /// acts as "not-yet-initialised" sentinel.
     pub root: PhysAddr,
+    /// `mm_struct` (`allocate_mm`): the memory cgroup of the task that made it.
+    _memory: crate::KernelCharge,
     /// Stable, never-reused identity for metadata owned outside `memory` and
     /// for binding opaque mapping receipts to this exact address space.
     /// Const-created empty spaces allocate it lazily on first observation.
@@ -3571,7 +3581,7 @@ impl Drop for MmUser {
 // themselves live on the heap. 1248: the peak RSS and size, and the shmem,
 // stack and code counters of `/proc/<pid>/status`.) A kernel that checks its
 // lock orders keeps a few words more in each lock.
-const _: () = assert!(narf_lib::lockdep::CHECKED || core::mem::size_of::<AddressSpace>() <= 1248);
+const _: () = assert!(narf_lib::lockdep::CHECKED || core::mem::size_of::<AddressSpace>() <= 1264);
 
 const MEMBARRIER_STATE_MASK: u32 = 0xFF;
 const LIVE_USER_TASKS_SHIFT: u32 = 8;
@@ -3752,6 +3762,7 @@ impl AddressSpace {
         let floor = crate::kaslr::user_mmap_slot(Self::MMAP_CURSOR_BASE);
         Self {
             root: PhysAddr::new(0),
+            _memory: crate::KernelCharge::NONE,
             address_space_id: core::sync::atomic::AtomicU64::new(0),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             context_tag: crate::asid_alloc::DomainTag::RESERVED,
@@ -5033,6 +5044,7 @@ impl AddressSpace {
         crate::as_origin::record(phys.raw(), core::panic::Location::caller());
         Ok(Self {
             root: phys,
+            _memory: crate::KernelCharge::current_anyway(core::mem::size_of::<Self>() as u64),
             address_space_id: core::sync::atomic::AtomicU64::new(0),
             context_tag: crate::asid_alloc::allocate_process_context(),
             regions: IrqSafeSpinLock::new(regions),
@@ -5090,6 +5102,7 @@ impl AddressSpace {
             .map_err(|_| AddressSpaceError::OutOfRange)?;
         Ok(Self {
             root: phys,
+            _memory: crate::KernelCharge::current_anyway(core::mem::size_of::<Self>() as u64),
             address_space_id: core::sync::atomic::AtomicU64::new(0),
             context_tag: crate::asid_alloc::allocate_process_context(),
             regions: IrqSafeSpinLock::new(regions),

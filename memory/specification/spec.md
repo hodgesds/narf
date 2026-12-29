@@ -3014,7 +3014,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   it counts in `memory.current` and goes back at a limit, when the CPU serves a
   fifth cgroup, and when the cgroup is removed. Each CPU remembers the cgroup of
   the process that it charged for last, until any process moves
-  (`tasks_moved`). The buffers of a socket are charged
+  (`tasks_moved`). An address space and each of its mappings are such objects
+  (`VMA_BYTES`). The buffers of a socket are charged
   to the cgroup of the task that made it, with a `SockMemcg`. The charged `MemcgId` is
   recorded per frame (a 4-byte word per boot-managed frame beside the flat COW
   table, a sharded map for hot-plugged RAM; Linux `folio->memcg_data`) and the

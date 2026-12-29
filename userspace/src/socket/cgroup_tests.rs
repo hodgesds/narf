@@ -194,6 +194,11 @@ kernel_test_in!(
 
 /// The `sock` line of the test cgroup's `memory.stat`.
 fn sock_stat() -> Result<usize, &'static str> {
+    stat("sock")
+}
+
+/// The line `key` of the test cgroup's `memory.stat`.
+fn stat(key: &str) -> Result<usize, &'static str> {
     const STAT: &[u8] = b"/sys/fs/cgroup/t_sockmem/memory.stat\0";
     let fd = call_open(STAT.as_ptr() as u64, u64::from(crate::fd::O_RDONLY))
         .filter(|fd| *fd >= 0)
@@ -209,9 +214,12 @@ fn sock_stat() -> Result<usize, &'static str> {
         .ok_or("reading memory.stat failed")? as usize;
     core::str::from_utf8(&buf[..len])
         .ok()
-        .and_then(|text| text.lines().find_map(|line| line.strip_prefix("sock ")))
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix(key)?.strip_prefix(' '))
+        })
         .and_then(|bytes| bytes.parse().ok())
-        .ok_or("memory.stat has no sock line")
+        .ok_or("memory.stat has no such line")
 }
 
 /// Make a socket as the task in the test cgroup.
@@ -798,6 +806,101 @@ fn smoke_new_task_is_charged_to_its_makers_cgroup() -> TestResult {
 kernel_test_in!(
     "userspace/socket",
     smoke_new_task_is_charged_to_its_makers_cgroup
+);
+
+/// `path` can be opened by the task in the test cgroup only with room below `memory.max`,
+/// and is charged for as long as it is open.
+fn open_files() -> Result<(), &'static str> {
+    const ENOMEM: i64 = -12;
+    let open = || {
+        as_member(|| call_open(MAX.as_ptr() as u64, u64::from(crate::fd::O_RDONLY)))
+            .ok_or("open gave no result")
+    };
+    let close = |fd: i64| call(Syscall::Close.raw(), a0(fd as u64)) == Some(0);
+    // What it finds on the way may stay in the caches.
+    let first = open()?;
+    check(first >= 0 && close(first), "a file did not open")?;
+    let before = current()?;
+    let slab = stat("slab_unreclaimable")?;
+    let fd = open()?;
+    check(fd >= 0, "a file did not open below memory.max")?;
+    let held = stat("slab_unreclaimable")?;
+    // No task of the cgroup closes it.
+    check(close(fd), "closing the file failed")?;
+    check(
+        held >= slab + crate::fd::OPEN_FILE_BYTES as usize,
+        "an open file is not charged to the cgroup of its opener",
+    )?;
+    check(
+        stat("slab_unreclaimable")? == slab && current()? == before,
+        "a closed file stayed charged",
+    )?;
+    write_file(MAX, b"0")?;
+    let refused = open()?;
+    write_file(MAX, b"max")?;
+    narf_memory::memcg::__run_requests_for_test();
+    check(refused == ENOMEM, "a file past memory.max is not ENOMEM")
+}
+
+fn smoke_memcg_open_file_is_charged_to_its_opener() -> TestResult {
+    in_test_group(open_files)
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_memcg_open_file_is_charged_to_its_opener
+);
+
+/// The memory map of a program, each mapping in it and its descriptor table are charged to
+/// the cgroup of the task that makes them, whoever takes them away.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn tables_of_a_process() -> Result<(), &'static str> {
+    use narf_memory::{AddressSpace, Region, RegionPerms, VirtAddr, VMA_BYTES};
+    const BASE: u64 = 0x5e10_0000;
+    let slab = || stat("slab_unreclaimable");
+    let before = slab()?;
+    // SAFETY: the kernel page tables and the direct map are up, and no CPU loads this
+    // address space.
+    let space = as_member(|| unsafe { AddressSpace::new_for_user() })
+        .map_err(|_| "no memory for an address space")?;
+    let empty = slab()?;
+    check(
+        empty >= before + size_of::<AddressSpace>(),
+        "a memory map is not charged",
+    )?;
+    let map = |at: u64| {
+        space.map_region(Region {
+            base: VirtAddr::new(at),
+            len: 4096,
+            perms: RegionPerms::READ,
+            phys: alloc::vec![narf_memory::PhysAddr::new(0)].into(),
+        })
+    };
+    // Not next to each other, so that they stay two.
+    let mapped = as_member(|| map(BASE).and_then(|()| map(BASE + 0x4000)));
+    check(mapped.is_ok(), "mapping failed")?;
+    check(
+        slab()? == empty + 2 * VMA_BYTES as usize,
+        "each mapping is not charged once",
+    )?;
+    check(
+        space.unmap_region(VirtAddr::new(BASE)).is_ok() && slab()? == empty + VMA_BYTES as usize,
+        "a mapping that is gone is still charged",
+    )?;
+    drop(space);
+    check(
+        slab()? == before,
+        "a memory map that is gone is still charged",
+    )
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_memcg_mappings_are_charged_to_their_maker() -> TestResult {
+    in_test_group(tables_of_a_process)
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!(
+    "userspace/socket",
+    smoke_memcg_mappings_are_charged_to_their_maker
 );
 
 /// Run `test` with [`FAKE_TASK`] in a memory cgroup of its own, and no task

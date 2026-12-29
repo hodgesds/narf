@@ -6253,17 +6253,23 @@ fn smoke_memcg_kernel_pages() -> TestResult {
         set_test_pid(PID);
         let stack = UserStack::new().ok_or("no stack")?;
         let size = memory_stat(leaf, "kernel_stack").unwrap_or(0);
-        if size == 0 || !shows("kernel", size) || memory_stat(parent, "kernel_stack") != Some(size)
+        // The object of the task goes with it.
+        let task = memory_stat(leaf, "slab_unreclaimable").unwrap_or(0);
+        let held = size + task.next_multiple_of(PAGE_SIZE);
+        if size == 0
+            || task == 0
+            || !shows("kernel", held)
+            || memory_stat(parent, "kernel_stack") != Some(size)
         {
             return Err("a kernel stack is not charged to who has it made");
         }
         // The CPU keeps the rest of what it charged.
-        if read_current(leaf) != size.max(u64::from(BATCH) * PAGE_SIZE) {
+        if read_current(leaf) != held.max(u64::from(BATCH) * PAGE_SIZE) {
             return Err("a CPU does not charge for more than one time");
         }
-        write_attr(leaf, "memory.max", size.to_string().as_bytes())
+        write_attr(leaf, "memory.max", held.to_string().as_bytes())
             .map_err(|()| "set memory.max failed")?;
-        if read_current(leaf) != size {
+        if read_current(leaf) != held {
             return Err("what a CPU keeps is not taken back at the limit");
         }
 
@@ -6279,7 +6285,7 @@ fn smoke_memcg_kernel_pages() -> TestResult {
         if !refused {
             return Err("a kernel stack past memory.max was not refused");
         }
-        if forced.is_none() || over != size + PAGE_SIZE || !vmalloc {
+        if forced.is_none() || over != held + PAGE_SIZE || !vmalloc {
             return Err("a charge that cannot wait was refused at memory.max");
         }
         drop(forced);

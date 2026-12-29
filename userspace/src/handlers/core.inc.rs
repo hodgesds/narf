@@ -2161,6 +2161,11 @@ fn open_impl(
             return;
         }
     };
+    // `alloc_empty_file`, before the lookup as well.
+    if !narf_memory::kmem::charge_first(fd::OPEN_FILE_BYTES) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     open_impl_reserved(
         ctx,
         path_owned_raw,

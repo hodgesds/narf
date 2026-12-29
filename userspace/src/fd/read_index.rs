@@ -40,6 +40,7 @@ impl SharedTable {
         let id = NEXT_TABLE_ID.fetch_add(1, Ordering::Relaxed);
         table.read_view = Some(Arc::clone(&view));
         table.owner_id = id;
+        table.charge_extent();
         Self {
             inner: IrqSafeSpinLock::new(table),
             view,
