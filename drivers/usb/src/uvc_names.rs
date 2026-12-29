@@ -18,6 +18,7 @@ use narf_drivers_video::uvc::quirks::{
     DISABLE_AUTOSUSPEND, IGNORE_SELECTOR_UNIT, NO_RESET_RESUME, PROBE_EXTRAFIELDS,
     RESTORE_CTRLS_ON_INIT,
 };
+use narf_drivers_video::uvc::topology::Camera;
 
 use crate::usbdev::UsbDev;
 use crate::uvc::{
@@ -143,16 +144,17 @@ fn units(mut descriptors: &[u8]) -> Vec<u8> {
     ids
 }
 
-/// What is known of the camera in slot `slot`, with the configuration `config`,
-/// whose VideoControl interface `vc_iface` has the descriptors `descriptors`. Its
-/// power management hears what its `quirks` say of it.
+/// What is known of `camera` of the device in slot `slot`, with the configuration
+/// `config`, for a node that streams from the chain with the descriptors `descriptors`.
+/// Its power management hears what its `quirks` say of it.
 pub(crate) fn describe(
     (controller, slot): (u8, u8),
     config: &[u8],
-    vc_iface: u8,
+    camera: &Camera,
     descriptors: &[u8],
     quirks: u32,
 ) -> CameraInfo {
+    let vc_iface = camera.control;
     crate::usb_power::note_driver_knows(
         controller,
         slot,
@@ -164,6 +166,7 @@ pub(crate) fn describe(
         name: String::from("USB Video Device"),
         inputs,
         units: units(descriptors),
+        entities: units(&camera.descriptors),
         selector,
         wants_frame_size: quirks & PROBE_EXTRAFIELDS != 0,
         forgets_controls: quirks & RESTORE_CTRLS_ON_INIT != 0,

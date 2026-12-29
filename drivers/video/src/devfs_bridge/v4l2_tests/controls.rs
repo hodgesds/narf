@@ -138,6 +138,16 @@ fn stop(_node: usize) -> crate::v4l2_ioctl::StreamHookFuture {
     Box::pin(async { Ok(()) })
 }
 
+/// VIDIOC_REQBUFS of one buffer, and VIDIOC_STREAMON.
+fn stream_on(dev: &Node, m: &Mock) -> bool {
+    for off in [0, 4, 8] {
+        m.put_u32(off, 1);
+    }
+    let buffers = ioctl(dev, m, ioc(DIR_WR, 8, 20)) == 0;
+    m.put_u32(0, 1);
+    buffers && ioctl(dev, m, ioc(DIR_W, 18, 4)) == 0
+}
+
 /// `UVC_QUIRK_RESTORE_CTRLS_ON_INIT` and `UVC_QUIRK_PROBE_EXTRAFIELDS`: a camera
 /// that forgets its controls gets the last values again when its stream starts, but
 /// is not moved again, and one that wants its frame size back gets it.
@@ -157,6 +167,8 @@ fn known_weaknesses_are_made_up_for() -> TestResult {
         let camera = CameraInfo {
             wants_frame_size: weak,
             forgets_controls: weak,
+            units: vec![2, 1],
+            entities: vec![1, 2],
             ..Default::default()
         };
         let formats = crate::v4l2_ioctl::default_formats();
@@ -188,14 +200,7 @@ fn known_weaknesses_are_made_up_for() -> TestResult {
                 return TestResult::Fail("S_EXT_CTRLS should succeed");
             }
         }
-        for off in [0, 4, 8] {
-            m.put_u32(off, 1);
-        }
-        if ioctl(&dev, &m, ioc(DIR_WR, 8, 20)) != 0 {
-            return TestResult::Fail("REQBUFS should succeed");
-        }
-        m.put_u32(0, 1);
-        if ioctl(&dev, &m, ioc(DIR_W, 18, 4)) != 0 {
+        if !stream_on(&dev, &m) {
             return TestResult::Fail("STREAMON should succeed");
         }
         let again = [(SET_CUR, 2, 2, vec![5, 0])];
@@ -210,6 +215,101 @@ fn known_weaknesses_are_made_up_for() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/video/v4l2", known_weaknesses_are_made_up_for);
+
+/// `uvc_ctrl_restore_values`: the start of a stream has the controls of all chains of the
+/// camera set again, in the order of the units' descriptors, those that a program only
+/// tried among them. What the camera refuses is what it was before, and ends it.
+fn all_chains_have_their_controls_again() -> TestResult {
+    use ControlId::{Brightness, Contrast, Focus, Zoom};
+    __reset_for_test();
+    let told = VsProbeCommit {
+        hint: 1,
+        format_index: 1,
+        frame_index: 1,
+        frame_interval: 333_333,
+        max_payload_transfer_size: 800,
+        ..Default::default()
+    };
+    let register = |units: Vec<u8>, camera_of| {
+        let camera = CameraInfo {
+            forgets_controls: true,
+            entities: vec![1, 4, 2, 3],
+            units,
+            camera_of,
+            ..Default::default()
+        };
+        let formats = crate::v4l2_ioctl::default_formats();
+        register_camera(camera, formats, Some(told))
+    };
+    // Terminal 1 leads to unit 2, and terminal 4 to unit 3.
+    let one = register(vec![2, 1], None);
+    let two = register(vec![3, 4], Some(one));
+    let other = register(vec![2, 1], None);
+    let (Some(first), Some(second)) = (get_device(one), get_device(two)) else {
+        return TestResult::Fail("register_camera should give a node");
+    };
+    let units = FakeUnits::of(&first);
+    set_extension_units(two, units.clone());
+    *UNITS.lock() = Some(units.clone());
+    set_controls(one, vec![integer(2, Brightness), integer(1, Zoom)]);
+    set_controls(two, vec![integer(3, Contrast), integer(4, Focus)]);
+    set_stream_ops(one, StreamOps { probe, start, stop });
+    let m = Mock::new(true);
+    let ask = |dev: &Node, nr: u32, id: ControlId, value: i32| {
+        ext_ctrls(dev, &m, nr, 0, &[(id.v4l2_id(), value)]).0
+    };
+    let (set, attempt) = (72, 73);
+    // The brightness was read, so that is what it stays at.
+    units.hold((2, 2), &[8, 0]);
+    if ask(&first, 71, Brightness, 0) != 0
+        || ask(&first, attempt, Brightness, 9) != 0
+        || ask(&first, set, Zoom, 3) != 0
+        || ask(&second, set, Contrast, 4) != 0
+        || ask(&second, set, Contrast, 5) != 0
+        || ask(&second, set, Focus, 6) != 0
+    {
+        return TestResult::Fail("the controls should be there");
+    }
+    let all = [
+        (SET_CUR, 1, 0x0B, vec![3, 0]),
+        (SET_CUR, 4, 0x06, vec![6, 0]),
+        (SET_CUR, 2, 0x02, vec![8, 0]),
+        (SET_CUR, 3, 0x03, vec![5, 0]),
+    ];
+    if !stream_on(&first, &m) || units.asked() != all {
+        return TestResult::Fail("each unit should have its controls again, once");
+    }
+    m.put_u32(0, 1);
+    ioctl(&first, &m, ioc(DIR_W, 19, 4));
+    // The camera refuses the last one now, and the third at the start after that.
+    units.refuse((SET_CUR, 3, 0x03), 34);
+    if !stream_on(&first, &m) || units.asked() != all {
+        return TestResult::Fail("a refusal should not keep the camera from streaming");
+    }
+    m.put_u32(0, 1);
+    ioctl(&first, &m, ioc(DIR_W, 19, 4));
+    units.refuse((SET_CUR, 2, 0x02), 34);
+    if !stream_on(&first, &m) || units.asked() != all[..3] {
+        return TestResult::Fail("nothing should follow a refusal");
+    }
+    m.put_u32(0, 1);
+    ioctl(&first, &m, ioc(DIR_W, 19, 4));
+    units.forgive();
+    let mut again = all;
+    // What was set before the value that the camera refused.
+    again[3].3 = vec![4, 0];
+    if !stream_on(&first, &m) || units.asked() != again {
+        return TestResult::Fail("a refused value should give way to the one before it");
+    }
+    m.put_u32(0, 1);
+    ioctl(&first, &m, ioc(DIR_W, 19, 4));
+    *UNITS.lock() = None;
+    for node in [one, two, other] {
+        unregister_video(node);
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/video/v4l2", all_chains_have_their_controls_again);
 
 /// `uvc_ctrl_status_event`: what the camera says of a control reaches the files that
 /// subscribed. The one that set it knows, once: the next value is news to it.

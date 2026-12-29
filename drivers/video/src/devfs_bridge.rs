@@ -136,6 +136,9 @@ pub struct VideoDevice {
     /// The first node of the same chain of units (`uvc_video_chain`), if this is not
     /// it: the controls, who subscribed to them and what was set are there for all.
     pub(crate) chain: Option<Arc<SharedDevice>>,
+    /// The first nodes of the chains of the camera, one list for all its nodes
+    /// (`uvc_device::chains`).
+    pub(crate) chains: Arc<IrqSafeSpinLock<Vec<Weak<SharedDevice>>>>,
     /// What wakes the readers of the other nodes of the chain, at the first one.
     pub(crate) siblings: Vec<Arc<Readiness>>,
     /// Whether `VIDIOC_STREAMON` is active.
@@ -218,6 +221,11 @@ pub struct CameraInfo {
     /// A node that streams from the same chain of units, with which this one shares
     /// the controls and the priorities of its files.
     pub chain_of: Option<usize>,
+    /// Another node of the same camera, whatever chain of units it streams from.
+    pub camera_of: Option<usize>,
+    /// The ids of all units and input terminals of the camera, in the order of their
+    /// descriptors (`uvc_device::entities`).
+    pub entities: Vec<u8>,
 }
 
 impl VideoDevice {
@@ -253,6 +261,7 @@ impl VideoDevice {
             setters: Vec::new(),
             known: Vec::new(),
             chain: None,
+            chains: Arc::new(IrqSafeSpinLock::new(Vec::new())),
             siblings: Vec::new(),
             streaming: false,
             stream_ops: None,
@@ -455,11 +464,17 @@ pub fn register_camera(
     };
     let chain = camera.chain_of.and_then(get_device);
     let chain = chain.map(|first| controls_of(&first));
+    let begins = chain.is_none();
+    let chains = camera.camera_of.and_then(get_device);
+    let chains = chains.map(|other| other.lock().chains.clone());
     let new = |idx| {
         let mut dev = VideoDevice::with_formats(idx, camera.name.clone(), formats);
         dev.camera = camera.clone();
         if let Some(control) = control {
             dev.set_control(control);
+        }
+        if let Some(chains) = chains {
+            dev.chains = chains;
         }
         if let Some(first) = chain {
             {
@@ -475,6 +490,10 @@ pub fn register_camera(
     let Some(idx) = add_node(new) else {
         return usize::MAX;
     };
+    if let Some(dev) = get_device(idx).filter(|_| begins) {
+        let chains = dev.lock().chains.clone();
+        chains.lock().push(Arc::downgrade(&dev));
+    }
     node_sysfs::publish(idx, 0, &camera.name, camera.parent.as_ref());
     add_meta_node(idx, &camera);
     idx
@@ -616,8 +635,8 @@ pub fn __use_for_test(index: usize, used: bool) {
 }
 
 /// Replace a registered video device's control list with the one
-/// built from the device's real PU/CT descriptors (ranges read from
-/// the hardware at bind). Called by the class driver that bound the
+/// built from the device's real PU/CT descriptors, for whose ranges the
+/// hardware is asked when they are needed. Called by the class driver that bound the
 /// hardware, right after registration. An empty list is a real
 /// outcome — a camera whose descriptors advertise no controls
 /// advertises none — and replaces the synthetic

@@ -11,6 +11,8 @@
 //! `uvc_ctrl_set` and `uvc_ctrl_commit_entity` in `drivers/media/usb/uvc/uvc_ctrl.c`
 //! (v7.4).
 
+use narf_filesystem::killable::killable;
+
 use super::extension_unit::{GET_CUR, GET_DEF, GET_MAX, GET_MIN, GET_RES, SET_CUR};
 use super::*;
 use crate::uvc::control::{ae_mode_menu_mask, ControlKind};
@@ -69,14 +71,17 @@ pub(crate) struct Known {
     place: (u8, u8),
     /// `UVC_CTRL_DATA_CURRENT`
     data: Vec<u8>,
+    /// What `data` was before a program last asked for another value
+    /// (`UVC_CTRL_DATA_BACKUP`).
+    backup: Vec<u8>,
     /// It is what `data` says, so the camera need not be asked.
     loaded: bool,
     /// The limits, as far as the camera told them.
     limits: Told,
     /// It told all of them (`uvc_control::cached`).
     cached: bool,
-    /// An application set it, and a camera that forgets its controls has it set again
-    /// (`uvc_control::modified`, `UVC_CTRL_FLAG_RESTORE`).
+    /// A program set it or tried a value, and a camera that forgets its controls has it
+    /// set again (`uvc_control::modified`, `UVC_CTRL_FLAG_RESTORE`).
     restored: bool,
 }
 
@@ -148,6 +153,7 @@ impl VideoDevice {
             self.known.push(Known {
                 place,
                 data: vec![0; size],
+                backup: vec![0; size],
                 loaded: false,
                 limits: LIMITS.map(|_| vec![0; size]),
                 cached: false,
@@ -184,18 +190,27 @@ impl VideoDevice {
         }
     }
 
-    /// The UVC controls that a camera has to be told again, each with its place and its
-    /// data, in the order of the units.
-    pub(super) fn values_to_restore(&self) -> Vec<((u8, u8), Vec<u8>)> {
-        let restored = self.known.iter().filter(|known| known.restored);
+    /// The UVC controls of `unit` that a camera has to be told again, each with its
+    /// selector and its data, in their order.
+    fn values_to_restore(&self, unit: u8) -> Vec<(u8, Vec<u8>)> {
+        let restored = self.known.iter();
+        let restored = restored.filter(|known| known.restored && known.place.0 == unit);
         let mut values: Vec<_> = restored
-            .map(|known| (known.place, known.data.clone()))
+            .map(|known| (known.place.1, known.data.clone()))
             .collect();
-        values.sort_by_key(|(place, _)| {
+        values.sort_by_key(|(selector, _)| {
             let mut controls = self.controls.iter();
-            controls.position(|c| c.place.is_some_and(|own| own.is(*place)))
+            controls.position(|c| c.place.is_some_and(|own| own.is((unit, *selector))))
         });
         values
+    }
+
+    /// The camera did not take what stands for the UVC control at `place`.
+    fn take_back(&mut self, place: (u8, u8)) {
+        let mut known = self.known.iter_mut();
+        if let Some(known) = known.find(|known| known.place == place) {
+            known.data.clone_from(&known.backup);
+        }
     }
 
     /// The controls in the UVC control at `place`, which has `data` now, each with its
@@ -207,6 +222,35 @@ impl VideoDevice {
             .filter_map(|c| Some((*c, self.field_of(c)?.value(data))))
             .collect()
     }
+}
+
+/// `uvc_ctrl_restore_values` for one unit: have the camera set again what programs set of
+/// the controls of `unit`, which is in the chain of `dev`. False if it refuses one, after
+/// which it is told nothing more.
+pub(super) async fn restore_unit(dev: &IrqSafeSpinLock<VideoDevice>, unit: u8) -> bool {
+    let turn = dev.lock().control_lock.clone();
+    let Some(_turn) = killable(turn.lock()).await else {
+        return false;
+    };
+    let (units, values) = {
+        let g = dev.lock();
+        (g.extension_units.clone(), g.values_to_restore(unit))
+    };
+    let Some(units) = units else {
+        return true;
+    };
+    let mut taken = true;
+    for (selector, data) in values {
+        if taken {
+            let sent = units.query(SET_CUR, unit, selector, data).await;
+            taken = sent.is_ok();
+        }
+        if !taken {
+            dev.lock().take_back((unit, selector));
+        }
+    }
+    dev.lock().request_is_over(|other| other == unit);
+    taken
 }
 
 impl Field {
@@ -341,6 +385,12 @@ impl Field {
         Ok(self.value(&self.load(dev).await?))
     }
 
+    /// `uvc_ctrl_set`: a program wants the control to have another value.
+    pub(super) fn note_modified(&self, dev: &IrqSafeSpinLock<VideoDevice>) {
+        let mut g = dev.lock();
+        g.known_at(self.place, self.size()).restored |= self.is_restored();
+    }
+
     /// Whether there is a camera to ask.
     pub(super) fn has_camera(&self) -> bool {
         self.units.is_some()
@@ -403,7 +453,6 @@ impl Dirty {
         let mut g = dev.lock();
         let known = g.known_at(field.place, field.size());
         known.data.clone_from(&self.data);
-        known.restored |= field.is_restored();
         Ok(())
     }
 }
@@ -435,6 +484,11 @@ impl Changes {
                     Some(field) => field.load(dev).await?,
                     None => Vec::new(),
                 };
+                if let Some(field) = field {
+                    let mut g = dev.lock();
+                    let known = g.known_at(field.place, field.size());
+                    known.backup.clone_from(&known.data);
+                }
                 self.0.push(Dirty {
                     field: field.cloned(),
                     data,

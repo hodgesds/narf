@@ -1259,7 +1259,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   An uncompressed frame has `bBitsPerPixel` for each pixel, and a frame-based
   format is compressed if it says `bVariableSize`. What is known of single cameras (`uvc::quirks`, `uvc_ids` of Linux
   v7.4) goes by the ids of the device descriptor. One that forgets its controls when
-  it starts to stream has them set again (`uvc_ctrl_restore_values`).
+  it starts to stream has those set again that programs set or tried, of all its chains
+  and in the order of the units' descriptors, until it refuses one
+  (`CameraInfo::entities`, `uvc_ctrl_restore_values`).
   One that describes a control which it does not have loses it
   (`quirks::prune_controls`), and what GET_INFO says wrongly is corrected
   (`quirks::known_info`). The built-in iSight cameras have packets of their own kind

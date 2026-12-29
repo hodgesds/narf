@@ -77,10 +77,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::Poll;
 
 use narf_filesystem::{
-    dma_buf::DmaBufVmap,
-    killable::{interruptible, killable},
-    FileOps, FileType, FsError, FsFuture, IoctlContext, MmapLifetime, Mode, Stat, POLL_ERR,
-    POLL_IN, POLL_PRI,
+    dma_buf::DmaBufVmap, killable::interruptible, FileOps, FileType, FsError, FsFuture,
+    IoctlContext, MmapLifetime, Mode, Stat, POLL_ERR, POLL_IN, POLL_PRI,
 };
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -3395,11 +3393,15 @@ async fn set_control(
     *value = clamped(dev, &control, *value).await?;
     let field = field.filter(|field| field.has_camera());
     let data = changes.data_of(dev, field.as_ref(), (at, id)).await?;
-    match field {
-        Some(_) if control.ctrl_type == V4L2_CTRL_TYPE_RECT => payloads.take(at, data)?,
-        Some(field) => field.put(*value, data),
-        None => {}
+    let Some(field) = field else {
+        return Ok(());
+    };
+    if control.ctrl_type == V4L2_CTRL_TYPE_RECT {
+        payloads.take(at, data)?;
+    } else {
+        field.put(*value, data);
     }
+    field.note_modified(dev);
     Ok(())
 }
 
@@ -3470,34 +3472,29 @@ fn remember(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, taken: &[u32], wanted: &[(u
 }
 
 /// `uvc_ctrl_restore_values`: a camera that forgets its controls when it starts to
-/// stream has those set again that an application set. If it refuses one, it streams
-/// nevertheless.
+/// stream has those set again that programs set or tried, of all its chains and in the
+/// order of its units. If it refuses one, the rest is left, and it streams nevertheless.
 async fn restore_controls(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) {
-    let dev = controls_of(dev);
-    let turn = {
+    let (units, chains) = {
         let g = dev.lock();
-        if !g.camera.forgets_controls || g.values_to_restore().is_empty() {
+        if !g.camera.forgets_controls {
             return;
         }
-        g.control_lock.clone()
+        (g.camera.entities.clone(), g.chains.clone())
     };
-    let Some(_turn) = killable(turn.lock()).await else {
-        return;
-    };
-    let (units, values) = {
-        let g = dev.lock();
-        (g.extension_units.clone(), g.values_to_restore())
-    };
-    let Some(units) = units else {
-        return;
-    };
-    for ((unit, selector), data) in values {
-        let sent = units.query(extension_unit::SET_CUR, unit, selector, data);
-        if sent.await.is_err() {
-            break;
+    let chains: Vec<Arc<IrqSafeSpinLock<VideoDevice>>> =
+        chains.lock().iter().filter_map(Weak::upgrade).collect();
+    for unit in units {
+        // A unit is in one chain at most.
+        let mut chains = chains.iter();
+        let chain = chains.find(|chain| chain.lock().camera.units.contains(&unit));
+        let Some(chain) = chain else {
+            continue;
+        };
+        if !unit_controls::restore_unit(chain, unit).await {
+            return;
         }
     }
-    dev.lock().request_is_over(|_| true);
 }
 
 /// `VIDIOC_G_CTRL` and `VIDIOC_S_CTRL`: a request for one control.

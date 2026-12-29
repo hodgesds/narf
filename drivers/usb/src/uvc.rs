@@ -1425,8 +1425,8 @@ impl<T: UvcTransport> BoundDevice<'_, T> {
         if described.is_empty() {
             return Err(UvcError::NoFormat);
         }
-        // The controls of each chain, with ranges read from the hardware (#809):
-        // the nodes never advertise the synthetic default table, and a chain
+        // The controls of each chain, as its descriptors have them (#809): the
+        // nodes never advertise the synthetic default table, and a chain
         // whose descriptors advertise no controls gets an empty list.
         let mut chains: Vec<ChainControls<'_>> = Vec::new();
         for (stream, _) in &described {
@@ -1474,8 +1474,7 @@ impl<T: UvcTransport> BoundDevice<'_, T> {
         let mut firsts = alloc::vec![None; chains.len()];
         let nodes = ready.into_iter().map(|stream| {
             let (_, controls) = &chains[stream.chain];
-            let first = &mut firsts[stream.chain];
-            self.publish(vc_iface, clock_frequency, stream, controls, first, msxu)
+            self.publish(camera, clock_frequency, stream, controls, &mut firsts, msxu)
         });
         let nodes = nodes.collect();
         for node in firsts.into_iter().flatten() {
@@ -1484,31 +1483,34 @@ impl<T: UvcTransport> BoundDevice<'_, T> {
         Ok(nodes)
     }
 
-    /// `uvc_register_video`: give `stream` its nodes and its registry entry. `first` is
-    /// the first node of its chain, which has the controls for the others.
+    /// `uvc_register_video`: give `stream` of `camera` its nodes and its registry entry.
+    /// `firsts` has the first node of each chain, which has the controls for the others.
     fn publish(
         &self,
-        vc_iface: u8,
+        camera: &narf_drivers_video::uvc::topology::Camera,
         clock_frequency: u32,
         stream: ReadyStream<'_>,
         controls: &[ControlState],
-        first: &mut Option<usize>,
+        firsts: &mut [Option<usize>],
         msxu: bool,
     ) -> usize {
         let ReadyStream {
             interface,
+            chain,
             descriptors,
             vs,
             control,
-            ..
         } = stream;
+        let vc_iface = camera.control;
         let mut camera = crate::uvc_names::describe(
             (self.transport.controller_id(), self.slot_id),
             self.cfg,
-            vc_iface,
+            camera,
             descriptors,
             self.known.quirks,
         );
+        camera.camera_of = firsts.iter().flatten().next().copied();
+        let first = &mut firsts[chain];
         camera.chain_of = *first;
         let formats = narf_drivers_video::v4l2_ioctl::uvc_to_v4l2_formats(&vs.formats);
         let video_node =

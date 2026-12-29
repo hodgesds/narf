@@ -254,24 +254,28 @@ pub(crate) fn register(
     };
     let control = camera.control;
     // Another stream of the same chain has the controls for both.
-    let first = {
-        let shares = |port: &&Port| {
-            let mut streams = camera.streams.iter();
-            (port.owner, port.token, port.camera) == (owner, token, control)
-                && streams.any(|s| s.interface == port.stream_iface && s.chain == stream.chain)
-        };
+    let (first, other) = {
         let ports = PORTS.lock();
-        ports.iter().find(shares).map(|port| port.node as usize)
+        let mut own = ports
+            .iter()
+            .filter(|port| (port.owner, port.token, port.camera) == (owner, token, control));
+        let other = own.clone().next().map(|port| port.node as usize);
+        let first = own.find(|port| {
+            let mut streams = camera.streams.iter();
+            streams.any(|s| s.interface == port.stream_iface && s.chain == stream.chain)
+        });
+        (first.map(|port| port.node as usize), other)
     };
     let query = query && first.is_none();
     let mut info = crate::uvc_names::describe(
         device.place,
         config,
-        control,
+        camera,
         &stream.chain,
         device.known.quirks,
     );
     info.chain_of = first;
+    info.camera_of = other;
     let node = devfs_bridge::register_camera(info, formats, None);
     // Its number is of this camera until the task below is done with it.
     let held = devfs_bridge::get_device(node).ok_or(ENFILE)?;
