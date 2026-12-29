@@ -52,4 +52,6 @@ jobs:
           pip install -q playwright
           python3 -m playwright install --with-deps ${{ matrix.browser }} >/dev/null 2>&1
           python3 packaging/qemu-wasm/build.py --kernel k/narf-frame --busybox /bin/busybox --output site
+          # The kernel now quietens the HPET's line itself (#5637).
+          sed -i 's/"pc,hpet=off"/"pc"/' site/boot.js; grep -c '"-M", "pc",' site/boot.js
           python3 -u packaging/qemu-wasm/smoke.py site --browser ${{ matrix.browser }} --timeout 600
