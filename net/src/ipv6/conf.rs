@@ -118,6 +118,7 @@ pub(crate) fn hop_limit(net_ns_id: u64, name: &str) -> u8 {
 fn limit_mtu(net_ns_id: u64, name: &str, mtu: i32) {
     sysctl::set_device_in(net_ns_id, name, Key::Mtu, mtu);
     MTU_LIMITED.store(true, Ordering::Relaxed);
+    iface::mtu_changed();
 }
 
 /// `ndisc_router_discovery`: the device has heard a router, whose M and O flags are the

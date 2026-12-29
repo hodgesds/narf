@@ -376,7 +376,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // pool, which seeds from them as the labelled HwRng class only
     // when no architectural source exists (issue #1074), and
     // /dev/hwrng serves them while this source is current.
-    let _ = narf_crypto::hwrng::register(HWRNG_NAME, 0, alloc::sync::Arc::new(VirtioHwRng));
+    let _ = narf_crypto::hwrng::register(HWRNG_NAME, 0, narf_lib::sync::shared_arc(VirtioHwRng));
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: alloc::string::String::from("vrng0"),
         kind: narf_drivers::BoundKind::Rng,

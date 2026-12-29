@@ -29,10 +29,10 @@
 //! (`proto_memory_pcpu_drain`), so a packet writes no line that CPUs share. The
 //! count is off by as much for each CPU.
 
-use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
-use narf_lib::sysctl::{core as net_core, ipv4 as ctl};
+use narf_lib::sysctl::{core as net_core, ipv4 as ctl, tcp};
 use narf_memory::{SockMemcg, PAGE_SIZE};
 
 use crate::per_net::PerNet;
@@ -66,9 +66,10 @@ pub struct ProtoMem {
     allocated: AtomicI64,
     /// `sysctl_mem`.
     limits: &'static [AtomicU64; 3],
-    /// `sysctl_rmem` and `sysctl_wmem`: what a socket gets under pressure.
-    rmem_min: &'static AtomicU32,
-    wmem_min: &'static AtomicU32,
+    /// `sk_get_rmem0` and `sk_get_wmem0`: what a socket of a namespace gets under
+    /// pressure.
+    rmem_min: fn(u64) -> u32,
+    wmem_min: fn(u64) -> u32,
     /// `memory_pressure`, for a protocol that has it.
     pressure: Option<Pressure>,
 }
@@ -94,8 +95,8 @@ pub static TCP_MEM: ProtoMem = ProtoMem {
     index: TCP,
     allocated: AtomicI64::new(0),
     limits: &ctl::TCP_MEM,
-    rmem_min: &ctl::TCP_RMEM_MIN,
-    wmem_min: &ctl::TCP_WMEM_MIN,
+    rmem_min: |net_ns_id| tcp::of(net_ns_id).rmem[0].unsigned(),
+    wmem_min: |net_ns_id| tcp::of(net_ns_id).wmem[0].unsigned(),
     pressure: Some(Pressure {
         since: AtomicU64::new(0),
         sockets: Apart(AtomicI64::new(0)),
@@ -107,8 +108,8 @@ pub static UDP_MEM: ProtoMem = ProtoMem {
     index: UDP,
     allocated: AtomicI64::new(0),
     limits: &ctl::UDP_MEM,
-    rmem_min: &ctl::UDP_RMEM_MIN,
-    wmem_min: &ctl::UDP_WMEM_MIN,
+    rmem_min: |_| ctl::UDP_RMEM_MIN.load(Ordering::Relaxed),
+    wmem_min: |_| ctl::UDP_WMEM_MIN.load(Ordering::Relaxed),
     pressure: None,
 };
 
@@ -375,7 +376,7 @@ impl SkMem {
             Want::Receive { queued } => (*queued, proto.rmem_min),
             Want::Send { queued, .. } => (*queued, proto.wmem_min),
         };
-        if queued < least.load(Ordering::Relaxed) as usize {
+        if queued < least(self.net_ns_id) as usize {
             return true;
         }
         if proto.pressure.is_none() {
@@ -571,13 +572,12 @@ mod tests {
         AtomicU64::new(2000),
         AtomicU64::new(3000),
     ];
-    static LEAST: AtomicU32 = AtomicU32::new(4096);
     static PROTO: ProtoMem = ProtoMem {
         index: TEST,
         allocated: AtomicI64::new(0),
         limits: &LIMITS,
-        rmem_min: &LEAST,
-        wmem_min: &LEAST,
+        rmem_min: |_| 4096,
+        wmem_min: |_| 4096,
         pressure: Some(Pressure {
             since: AtomicU64::new(0),
             sockets: Apart(AtomicI64::new(0)),

@@ -1520,3 +1520,30 @@ fn smoke_lpss_dw_speed_undeclared_keeps_defaults() -> TestResult {
     }
 }
 kernel_test_in!("drivers-i2c", smoke_lpss_dw_speed_undeclared_keeps_defaults);
+
+/// A graphics driver adds the bus of a connector in its own domain; an input
+/// driver and `/dev/i2c-N` find it in theirs.
+fn smoke_i2c_adapter_of_another_domain_is_shared() -> TestResult {
+    use narf_lib::id::DomainId;
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+
+    let _isolated = registry::__isolate_for_test();
+    {
+        let _graphics = BuiltinDomainScope::enter(DomainId::DRIVER_2);
+        registry::register_unique(narf_lib::sync::shared_arc(MockBus {
+            name: "DDC".to_string(),
+        }));
+    }
+    let _caller = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+    let Some(adapter) = registry::adapters().into_iter().next() else {
+        return TestResult::Fail("the adapter is not registered");
+    };
+    if !narf_memory::is_shared(&*adapter) || !narf_memory::is_shared(&**adapter.bus()) {
+        return TestResult::Fail("an adapter is the memory of the driver that added it");
+    }
+    if registry::find("DDC").is_none() || !registry::del_adapter(&adapter) {
+        return TestResult::Fail("another domain cannot find or remove the adapter");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers-i2c", smoke_i2c_adapter_of_another_domain_is_shared);

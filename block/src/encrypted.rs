@@ -24,7 +24,7 @@
 //! can't escape into a `&[u8]` an unprivileged task could capture. `Drop`
 //! zeroises on free so a re-used heap chunk doesn't carry residual key
 //! material. Keys reach the engine's transforms only inside a
-//! [`KeysScope`], and the transforms keep them in zeroizing storage.
+//! [`KeysScope`], and the transforms keep them in zeroizing storage there.
 //! Hardware PKS/MTE backs the domain assertion once Stage-5 fully wires
 //! those gates.
 
@@ -34,7 +34,7 @@ use alloc::vec::Vec;
 use narf_crypto::api::Dir;
 use narf_lib::assert::current_domain;
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 use zeroize::Zeroizing;
 
 use crate::dm_crypt::{CryptEngine, CryptFeatures, CryptOptions, CryptTableInfo, CtrError};
@@ -48,18 +48,111 @@ mod dm_crypt_tests;
 /// Synchronous KEYS entry: the shared built-in domain scope
 /// (`narf_scheduler::domain_scope`, #4011 S4), which this file used to
 /// hand-roll. Never retained over backing I/O or an await; FRAME stays
-/// accessible for the kernel stack, copied ioctl input, block buffers
-/// and existing key storage, and no user pointer is dereferenced and
-/// no backing driver is called inside the scope.
+/// accessible for the kernel stack, the shared heap and block buffers, and no
+/// user pointer is dereferenced and no backing driver is called inside the
+/// scope. The heap of the domain the caller came from is *not* accessible: a
+/// key it holds goes through [`KeyBytes`], data through a bounce buffer.
+///
+/// What is allocated in the scope is KEYS memory even where the block layer
+/// has a shared-allocation window open around the call.
 pub(crate) struct KeysScope {
     _scope: narf_scheduler::domain_scope::BuiltinDomainScope,
+    _own: narf_memory::OwnAllocScope,
 }
 
 impl KeysScope {
     /// Enter the KEYS domain for the life of the returned guard.
     pub(crate) fn enter() -> Self {
+        let own = narf_memory::OwnAllocScope::enter();
         Self {
             _scope: narf_scheduler::domain_scope::BuiltinDomainScope::enter(DomainId::KEYS),
+            _own: own,
+        }
+    }
+}
+
+/// Key material in KEYS memory, whoever holds it: it is read, wiped and freed
+/// in a [`KeysScope`] only.
+pub(crate) struct KeyBytes(Option<Zeroizing<Vec<u8>>>);
+
+impl KeyBytes {
+    /// Bytes carried into KEYS at a time.
+    const CARRY: usize = 128;
+
+    /// Take `len` bytes that `fill(offset, buffer)` provides a piece at a time.
+    /// `fill` runs with the caller's rights and the buffer is on the stack,
+    /// which both domains reach: neither side reads the other's heap.
+    fn carry(len: usize, mut fill: impl FnMut(usize, &mut [u8]) -> bool) -> Option<Self> {
+        let mut key = {
+            let _keys = KeysScope::enter();
+            Self(Some(Zeroizing::new(alloc::vec![0u8; len])))
+        };
+        let mut piece = Zeroizing::new([0u8; Self::CARRY]);
+        for at in (0..len).step_by(Self::CARRY) {
+            let piece = &mut piece[..(len - at).min(Self::CARRY)];
+            if !fill(at, piece) {
+                return None;
+            }
+            let _keys = KeysScope::enter();
+            if let Some(bytes) = key.0.as_mut() {
+                bytes[at..at + piece.len()].copy_from_slice(piece);
+            }
+        }
+        Some(key)
+    }
+
+    /// A copy of `raw`, which the caller can read.
+    pub(crate) fn copy_of(raw: &[u8]) -> Self {
+        Self::carry(raw.len(), |at, piece| {
+            piece.copy_from_slice(&raw[at..at + piece.len()]);
+            true
+        })
+        .unwrap_or(Self(None))
+    }
+
+    /// The `len` bytes that `hex` spells (`hex2bin`), or `None` for a
+    /// character that is no digit. Digits beyond them are ignored, and bytes
+    /// without digits are zero.
+    pub(crate) fn from_hex(len: usize, hex: &str) -> Option<Self> {
+        let digit = |c: u8| (c as char).to_digit(16);
+        Self::carry(len, |at, piece| {
+            for (i, out) in piece.iter_mut().enumerate() {
+                let start = 2 * (at + i);
+                *out = match hex.as_bytes().get(start..start + 2) {
+                    Some(pair) => match (digit(pair[0]), digit(pair[1])) {
+                        (Some(hi), Some(lo)) => ((hi << 4) | lo) as u8,
+                        _ => return false,
+                    },
+                    None => 0,
+                };
+            }
+            true
+        })
+    }
+
+    /// How long the key is, which any domain may ask.
+    pub(crate) fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, |bytes| bytes.len())
+    }
+
+    /// Run `f` on the key, in KEYS.
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        let _keys = KeysScope::enter();
+        f(self.0.as_ref().map_or(&[][..], |bytes| &bytes[..]))
+    }
+}
+
+impl core::fmt::Debug for KeyBytes {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("KeyBytes(<redacted>)")
+    }
+}
+
+impl Drop for KeyBytes {
+    fn drop(&mut self) {
+        if let Some(bytes) = self.0.take() {
+            let _keys = KeysScope::enter();
+            drop(bytes);
         }
     }
 }
@@ -524,13 +617,10 @@ impl EncryptedBlockDevice {
     ) -> Result<Self, Luks1Error> {
         let unlocked = luks1::unlock(inner.clone(), passphrase, policy)?;
         let mut engine = unlocked.engine;
-        {
-            let _keys = KeysScope::enter();
-            unlocked
-                .volume_key
-                .with_bytes(|key| engine.set_key(key))
-                .map_err(luks1::cipher_error)?;
-        }
+        unlocked
+            .volume_key
+            .with_bytes(|key| engine.set_key(key))
+            .map_err(luks1::cipher_error)?;
         let table = CryptTableInfo {
             cipher: unlocked.header.cipher_spec(),
             key_size: unlocked.volume_key.len(),
@@ -568,13 +658,10 @@ impl EncryptedBlockDevice {
         let block_size = u64::from(inner.lba_size());
         let data_offset_lbas = unlocked.data_offset_bytes / block_size;
         let mut engine = unlocked.engine;
-        {
-            let _keys = KeysScope::enter();
-            unlocked
-                .volume_key
-                .with_bytes(|key| engine.set_key(key))
-                .map_err(|_| Luks2Error::UnsupportedFeature)?;
-        }
+        unlocked
+            .volume_key
+            .with_bytes(|key| engine.set_key(key))
+            .map_err(|_| Luks2Error::UnsupportedFeature)?;
         let table = CryptTableInfo {
             cipher: unlocked.cipher,
             key_size: unlocked.volume_key.len(),
@@ -612,7 +699,6 @@ impl EncryptedBlockDevice {
             return Err(DmCryptError::InvalidKeyLength);
         }
         Self::from_dm_crypt_key(inner, params, key.len(), |engine| {
-            let _keys = KeysScope::enter();
             engine
                 .set_key(key)
                 .map_err(|_| DmCryptError::InvalidKeyLength)
@@ -694,19 +780,9 @@ impl EncryptedBlockDevice {
             return Err(DmCryptError::InvalidKeyLength);
         }
         Self::from_dm_crypt_key(inner, params, hex.len() / 2, |engine| {
-            let _keys = KeysScope::enter();
-            let mut key = Zeroizing::new(alloc::vec![0u8; hex.len() / 2]);
-            for (out, pair) in key.iter_mut().zip(hex.as_bytes().chunks_exact(2)) {
-                let hi = (pair[0] as char)
-                    .to_digit(16)
-                    .ok_or(DmCryptError::InvalidKeyEncoding)?;
-                let lo = (pair[1] as char)
-                    .to_digit(16)
-                    .ok_or(DmCryptError::InvalidKeyEncoding)?;
-                *out = ((hi << 4) | lo) as u8;
-            }
-            engine
-                .set_key(&key)
+            KeyBytes::from_hex(hex.len() / 2, hex)
+                .ok_or(DmCryptError::InvalidKeyEncoding)?
+                .with(|key| engine.set_key(key))
                 .map_err(|_| DmCryptError::InvalidKeyLength)
         })
     }
@@ -780,7 +856,7 @@ impl EncryptedBlockDevice {
             return Err(BlockIoError::BufferTooSmall);
         }
 
-        // One KEYS window per call: the engine is synchronous (no awaits),
+        // The engine enters KEYS once per call: it is synchronous (no awaits),
         // so the active domain can't flip under it, and its key never
         // crosses a Narf-Ring boundary. LUKS stores `iv_tweak` in dm-crypt's
         // 512-byte sector units; dm-crypt adds it to the mapped sector
@@ -794,7 +870,6 @@ impl EncryptedBlockDevice {
         if first_sector % sector_scale != 0 {
             return Err(BlockIoError::OutOfRange);
         }
-        let _keys = KeysScope::enter();
         let dir = if encrypt { Dir::Encrypt } else { Dir::Decrypt };
         self.engine
             .crypt(dir, first_sector, data)
@@ -1030,10 +1105,9 @@ impl BlockDeviceSync for EncryptedBlockDevice {
         if data.len() < required {
             return Err(BlockIoError::BufferTooSmall);
         }
-        // We need a scratch buffer because `write` takes `&[u8]` but we need to encrypt.
-        // For Stage 4, we'll use a stack-allocated or temporary buffer.
-        // To be safe, we'll allocate a Vec for now (requires `alloc`).
-        let mut encrypted = Zeroizing::new(data[..required].to_vec());
+        // The caller's data stays plaintext, so the ciphertext needs a buffer
+        // of its own. Shared, for the engine to work on it in KEYS.
+        let mut encrypted = Zeroizing::new(with_shared_alloc(|| data[..required].to_vec()));
         self.crypt_buffer(true, lba, &mut encrypted)
             .inspect_err(|error| {
                 use core::fmt::Write;

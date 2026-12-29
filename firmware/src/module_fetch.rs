@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_capabilities::{Cap, Read};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::{FirmwareBlob, FirmwareError};
 
@@ -47,7 +47,7 @@ struct Binding {
     blob: Cap<FirmwareBlob, Read>,
 }
 
-static BINDINGS: IrqSafeSpinLock<Vec<Binding>> = IrqSafeSpinLock::new(Vec::new());
+static BINDINGS: SharedRegistryLock<Vec<Binding>> = SharedRegistryLock::new(Vec::new());
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 fn errno(_: FirmwareError) -> i32 {

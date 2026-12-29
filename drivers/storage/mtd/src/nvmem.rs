@@ -70,7 +70,7 @@ use narf_filesystem::sysfs::{
 };
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::FsError;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
 
 use crate::class::{parent_device, publishing, relative_link, sys_child};
 use crate::{MtdError, MtdInfo, OtpInfo};
@@ -261,7 +261,7 @@ impl NvmemDevice {
 }
 
 /// Every registered provider, in registration order.
-static DEVICES: IrqSafeSpinLock<Vec<Arc<NvmemDevice>>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<Arc<NvmemDevice>>> = SharedRegistryLock::new(Vec::new());
 
 /// `dev_set_name()`'s three cases for the two `config.id`s MTD uses.
 #[derive(Clone, Copy)]
@@ -300,7 +300,7 @@ fn register(
             DevId::None => String::from(name),
             DevId::Auto => format!("{name}{id}"),
         };
-        let dev = Arc::new(NvmemDevice {
+        let dev = narf_lib::sync::shared_arc(NvmemDevice {
             id,
             name,
             size,

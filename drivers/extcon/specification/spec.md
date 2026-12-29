@@ -12,7 +12,8 @@ identity, not a GPU PHY index or NHI function number.
 
 ## 3. Public interface
 
-`class::register` publishes an `Arc<dyn ExtconDevice>`. Consumers use lookup,
+`class::register` publishes an `Arc<dyn ExtconDevice>` in shared memory
+(`narf_lib::sync::shared_arc`). Consumers use lookup,
 cable-state reads and `ExtconEventSink` subscriptions. Registration is
 Linux `extcon_dev_register`: the device becomes `extcon<N>` (lowest free
 number, `class::device_id`) under its parent's `extcon/` directory

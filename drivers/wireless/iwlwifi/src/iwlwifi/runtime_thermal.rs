@@ -30,6 +30,9 @@ pub(in crate::iwlwifi) struct Thermal {
     /// the device-started state its default trigger last saw.
     #[cfg(feature = "builtin")]
     led: Option<alloc::sync::Arc<super::super::led::Led>>,
+    /// The same as the LED class has it, which may have named it otherwise.
+    #[cfg(feature = "builtin")]
+    led_class: Option<alloc::sync::Arc<dyn narf_drivers_leds::LedDevice>>,
     #[cfg(feature = "builtin")]
     led_radio: Option<bool>,
     /// BT coexistence (runtime_coex.rs).
@@ -57,7 +60,7 @@ impl Drop for Thermal {
     /// has no zone removal; the zone keeps its last temperature.
     fn drop(&mut self) {
         // iwl_m{vm,ld}_leds_exit.
-        if let Some(led) = self.led.take() {
+        if let Some(led) = self.led_class.take() {
             narf_drivers_leds::class::unregister_led(led.name());
         }
         if let Some(cooling) = self.cooling.take() {
@@ -376,8 +379,9 @@ impl Hardware {
             let Some(index) = narf_wireless::registry::wiphy_index(wiphy) else {
                 return;
             };
-            let device = alloc::sync::Arc::new(led::Led::new(index));
-            narf_drivers_leds::class::register_led(device.clone());
+            let device =
+                narf_lib::sync::with_shared_alloc(|| alloc::sync::Arc::new(led::Led::new(index)));
+            owner.led_class = Some(narf_drivers_leds::class::register_led(device.clone()));
             owner.led = Some(device);
         }
         let Some(device) = owner.led.clone() else {
@@ -506,7 +510,7 @@ impl Thermal {
         let cap = narf_power::bootstrap_thermal_authority();
         if ctdp && self.cooling.is_none() {
             let cooling: alloc::sync::Arc<dyn narf_power::thermal::CoolingDevice> =
-                alloc::sync::Arc::new(Cooling(shared));
+                narf_lib::sync::shared_arc(Cooling(shared));
             if narf_power::thermal::register_cooling_device(&cap, cooling.clone()).is_ok() {
                 self.cooling = Some(cooling);
             }

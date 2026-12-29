@@ -5117,7 +5117,9 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     // PTP hardware clock (#4076): register before publishing the
     // datapath so ethtool ts_info never reports a clock index
     // that /dev/ptpN cannot open. Detach unregisters it.
-    let phc = narf_time::phc::register(Arc::new(IgbPhcDevice(Arc::downgrade(&dev))));
+    let phc = narf_time::phc::register(narf_lib::sync::shared_arc(IgbPhcDevice(Arc::downgrade(
+        &dev,
+    ))));
     dev.phc_index.store(phc as i32, Ordering::Release);
     narf_filesystem::devfs_ptp::register();
     // Device-PM registration (#793): system suspend fans out

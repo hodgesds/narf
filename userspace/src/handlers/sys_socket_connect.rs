@@ -135,7 +135,8 @@ fn wait_for_accept_queue(
     resumed: Option<u64>,
 ) {
     const SECOND: u64 = 1_000_000_000;
-    let syn_limit = narf_net::tcp::recovery::syn_timeout_ns(sock.tcp_syncnt());
+    let ctl = narf_lib::sysctl::tcp::of(sock.net_ns_id());
+    let syn_limit = narf_net::tcp::recovery::syn_timeout_ns(sock.tcp_syncnt(), &ctl);
     let timeo = crate::socket::timeo_ns(sock.sndtimeo());
     let (limit, expired) = match timeo {
         Some(timeo) if timeo < syn_limit => (timeo, EINPROGRESS),

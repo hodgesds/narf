@@ -86,7 +86,7 @@ pub fn probe(
     // SAFETY: caller-authority over the device.
     let mmio = unsafe { map_bar(&device, 0) }.map_err(|_| narf_bus::ProbeError::BadDevice)?;
 
-    let driver = Arc::new(NxpI3c {
+    let driver = narf_lib::sync::shared_arc(NxpI3c {
         mmio,
         ibi_wakers: IrqSafeSpinLock::new([const { None }; 128]),
     });

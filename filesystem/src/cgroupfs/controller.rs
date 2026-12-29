@@ -151,6 +151,7 @@ static CONTROLLERS: IrqSafeSpinLock<TcbVec<Arc<dyn Controller>>> =
 /// userspace mounts cgroupfs. Idempotent on name: a second registration
 /// of the same name is ignored.
 pub fn register_controller(c: Arc<dyn Controller>) {
+    narf_memory::debug_assert_shared(&*c);
     let mut g = CONTROLLERS.lock();
     if g.iter().any(|existing| existing.name() == c.name()) {
         return;

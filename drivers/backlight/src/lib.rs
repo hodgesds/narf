@@ -90,7 +90,7 @@ use alloc::borrow::ToOwned;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
 
 // ── BacklightKind ──────────────────────────────────────────────────
 
@@ -172,8 +172,8 @@ pub trait BacklightDevice: Send + Sync + core::fmt::Debug {
 
 // ── Global backlight registry + single-owner arbitration ─────────
 
-static BACKLIGHT_DEVS: IrqSafeSpinLock<Vec<Arc<dyn BacklightDevice>>> =
-    IrqSafeSpinLock::new(Vec::new());
+static BACKLIGHT_DEVS: SharedRegistryLock<Vec<Arc<dyn BacklightDevice>>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Outcome of a [`register_backlight`] call under single-owner
 /// arbitration.
@@ -227,6 +227,8 @@ fn elect_owner(cands: &[Arc<dyn BacklightDevice>]) -> Option<Arc<dyn BacklightDe
 /// Registrations are serialised by the registry lock, so concurrent
 /// registrations still elect exactly one owner.
 pub fn register_backlight(dev: Arc<dyn BacklightDevice>) -> Ownership {
+    // Sysfs, the brightness keys and power management keep the device.
+    narf_memory::debug_assert_shared(&*dev);
     let name: String = dev.name().to_owned();
     let (standing, replaced) = {
         let mut g = BACKLIGHT_DEVS.lock();
@@ -250,7 +252,7 @@ pub fn register_backlight(dev: Arc<dyn BacklightDevice>) -> Ownership {
     if replaced {
         sysfs_bridge::unpublish(&name);
     }
-    sysfs_bridge::sync_publication();
+    with_shared_alloc(sysfs_bridge::sync_publication);
     standing
 }
 
@@ -260,7 +262,7 @@ pub fn register_backlight(dev: Arc<dyn BacklightDevice>) -> Ownership {
 /// publication is reconciled to match.
 pub fn unregister_backlight(name: &str) {
     BACKLIGHT_DEVS.lock().retain(|d| d.name() != name);
-    sysfs_bridge::sync_publication();
+    with_shared_alloc(sysfs_bridge::sync_publication);
 }
 
 /// The panel's current owner, if any candidate is registered.
