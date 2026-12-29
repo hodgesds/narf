@@ -548,6 +548,8 @@ pub(crate) struct Range {
     card: u32,
     entry: u64,
     address: u64,
+    /// What has entries. The memory may be longer.
+    bytes: u64,
     /// `None` in its drop alone.
     memory: Option<DmaBuffer>,
 }
@@ -567,6 +569,7 @@ impl Range {
             card,
             entry,
             address,
+            bytes,
             memory: Some(memory),
         })
     }
@@ -575,7 +578,7 @@ impl Range {
         self.address
     }
     pub(crate) fn size(&self) -> u64 {
-        self.memory.as_ref().map_or(0, |memory| memory.len() as u64)
+        self.bytes
     }
     /// The CPU's mapping of [`Range::size`] bytes.
     pub(crate) fn cpu(&self) -> *mut u8 {
