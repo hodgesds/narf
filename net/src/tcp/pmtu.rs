@@ -18,6 +18,7 @@ use crate::pkt::IPV4_HDR_LEN;
 use crate::pkt_ipv6::IPV6_HDR_LEN;
 use crate::pkt_tcp::TCP_HDR_MIN;
 use crate::route::metrics::PacketMetrics;
+use crate::route::Gateway;
 
 /// What an ICMP error said of the way to the peer of `t`, while that lasts.
 fn told(t: &Tcb) -> Option<PathMtu> {
@@ -27,7 +28,8 @@ fn told(t: &Tcb) -> Option<PathMtu> {
 
 /// What the route of `t` says of the MTU and the TTL.
 pub(super) fn of_route(t: &Tcb) -> PacketMetrics {
-    t.dst.for_packets(!t.is_ipv6 && t.nexthop != t.remote_addr)
+    t.dst
+        .for_packets(!t.is_ipv6 && t.nexthop != Gateway::from(t.remote_addr))
 }
 
 /// `dst_mtu` of a connection: the MTU of its route, or else of its device, or of the way

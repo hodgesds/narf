@@ -68,13 +68,13 @@ const POLICY: dump::Policy = dump::Policy {
 };
 
 /// The attributes of a request.
-struct Attrs<'a> {
-    request: &'a [u8],
-    tb: Tb,
+pub(super) struct Attrs<'a> {
+    pub(super) request: &'a [u8],
+    pub(super) tb: Tb,
 }
 
 impl<'a> Attrs<'a> {
-    fn raw(&self, kind: u16) -> Option<&'a [u8]> {
+    pub(super) fn raw(&self, kind: u16) -> Option<&'a [u8]> {
         let (at, len) = self.tb.get(usize::from(kind)).copied().flatten()?;
         self.request.get(at..at + len)
     }
@@ -87,11 +87,11 @@ impl<'a> Attrs<'a> {
         self.bytes(kind).map(|[byte]: [u8; 1]| byte)
     }
 
-    fn u16(&self, kind: u16) -> Option<u16> {
+    pub(super) fn u16(&self, kind: u16) -> Option<u16> {
         self.bytes(kind).map(u16::from_ne_bytes)
     }
 
-    fn u32(&self, kind: u16) -> Option<u32> {
+    pub(super) fn u32(&self, kind: u16) -> Option<u32> {
         self.bytes(kind).map(u32::from_ne_bytes)
     }
 

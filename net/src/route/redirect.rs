@@ -16,12 +16,13 @@ use narf_lib::sysctl::route4;
 use narf_lib::tcb_arena::TcbString;
 use narf_scheduler::narf_time::monotonic_ns;
 
-use super::{route_output, Flow4, RouteResult};
+use super::{Flow4, Gateway};
 use crate::arp_cache::{self, ArpState};
 use crate::iface;
 use crate::ifaddr::{iface_addrs, IfaceAddr};
 use crate::ipv4::Ipv4Addr;
 use crate::ipv6::exception::ExceptionTable;
+use crate::nexthop::Gone;
 
 /// `net.ipv4.route.gc_timeout`.
 fn lasts_ns() -> u64 {
@@ -95,7 +96,7 @@ pub(super) fn instead_of(
 
 /// The routes of `net_ns_id` out of `iface` through `via`, or through any gateway, are gone,
 /// and what is known of their next hop with them.
-pub(super) fn forget(net_ns_id: Option<u64>, iface: Option<&str>, via: Option<Ipv4Addr>) {
+pub(super) fn forget(net_ns_id: Option<u64>, iface: Option<&str>, via: Option<Gateway>) {
     if HELD.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -103,8 +104,18 @@ pub(super) fn forget(net_ns_id: Option<u64>, iface: Option<&str>, via: Option<Ip
         table.retain(|(ns, _), known| {
             net_ns_id.is_some_and(|gone| gone != *ns)
                 || iface.is_some_and(|gone| gone != known.iface.as_str())
-                || via.is_some_and(|gone| gone.0 != known.via)
+                || via.is_some_and(|gone| gone.v4() != Some(known.via))
         });
+    });
+}
+
+/// [`forget`] for the next hops in `gone`, which some objects of `net_ns_id` had.
+pub(crate) fn forget_ways(net_ns_id: u64, gone: &Gone) {
+    if HELD.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    change(|table| {
+        table.retain(|(ns, _), known| *ns != net_ns_id || !gone.has(&known.iface, &known.via));
     });
 }
 
@@ -134,7 +145,7 @@ fn takes_redirects(dev: &str) -> bool {
 fn is_a_gateway(net_ns_id: u64, dev: &str, gateway: [u8; 4]) -> bool {
     let routes = super::route_list_in(net_ns_id);
     let mut out = routes.iter().filter(|route| route.iface == dev);
-    out.any(|route| route.gateway == Some(Ipv4Addr(gateway)))
+    out.any(|route| route.gateway == Some(gateway.into()))
 }
 
 /// Whether the gateway of `said` is one that a node on the link of its device may name.
@@ -166,8 +177,11 @@ pub(crate) fn heard(flow: &Flow4<'_>, said: &Redirect<'_>) -> Option<[u8; 4]> {
         return None;
     }
     let net_ns_id = flow.net_ns_id;
-    let RouteResult { iface, gateway, .. } = route_output(flow).ok()?;
-    if gateway != Some(Ipv4Addr(said.from)) {
+    let route = super::fib_lookup(flow).ok()?.route;
+    let (iface, via) = (route.iface, route.gateway?.v4()?);
+    // The gateway that packets go to may be one that was learned before.
+    let better = instead_of(net_ns_id, flow.dst, &iface, Ipv4Addr(via));
+    if better.map_or(via, |ip| ip.0) != said.from {
         return None;
     }
     if !is_acceptable(net_ns_id, said) {
@@ -184,10 +198,9 @@ pub(crate) fn heard(flow: &Flow4<'_>, said: &Redirect<'_>) -> Option<[u8; 4]> {
         let _ = crate::tcp_stack::neigh_start_on(net_ns_id, &iface, said.gateway);
         return None;
     }
-    let route = super::fib_lookup(flow).ok()?.route;
     let learned = Learned {
-        iface: TcbString::from(route.iface.as_str()),
-        via: route.gateway?.0,
+        iface: TcbString::from(iface.as_str()),
+        via,
         gateway: said.gateway,
         until_ns: monotonic_ns().saturating_add(lasts_ns()),
     };
@@ -226,7 +239,8 @@ mod tests {
 
     use narf_lib::sysctl::route4;
 
-    use super::{forget, heard, route_output, Flow4, Ipv4Addr, Redirect};
+    use super::{forget, heard, Flow4, Ipv4Addr, Redirect};
+    use crate::route::route_output;
     use crate::{arp_cache, iface};
 
     const NET: u64 = 0x7636_00d1;
@@ -246,7 +260,7 @@ mod tests {
     }
 
     fn gateway_of(dst: [u8; 4]) -> Option<[u8; 4]> {
-        route_output(&flow(dst)).ok()?.gateway.map(|gw| gw.0)
+        route_output(&flow(dst)).ok()?.gateway?.v4()
     }
 
     fn says(from: [u8; 4], gateway: [u8; 4]) -> bool {
@@ -299,7 +313,7 @@ mod tests {
         if !says(OLD, NEW) || gateway_of(DST) != Some(NEW) || gateway_of(BESIDE) != Some(OLD) {
             return Err("the redirect is not for its destination alone");
         }
-        forget(Some(NET), Some(DEV), Some(Ipv4Addr(OLD)));
+        forget(Some(NET), Some(DEV), Some(OLD.into()));
         if gateway_of(DST) != Some(OLD) {
             return Err("what was learned outlives the route");
         }
@@ -358,7 +372,7 @@ mod tests {
                 addr: dst,
                 prefix_len: 32,
             },
-            gateway: Some(Ipv4Addr(GW)),
+            gateway: Some(GW.into()),
             iface: DEV0.into(),
             src_hint: None,
             metric: 0,
@@ -383,7 +397,7 @@ mod tests {
         let hear = || {
             crate::icmp_sock::deliver_error_in(0, ifindex, GW, 5, 1, &message);
             let way = route_output(&Flow4::to(0, dst)).ok();
-            way.and_then(|way| way.gateway).map(|gw| gw.0)
+            way.and_then(|way| way.gateway?.v4())
         };
         let nobody = hear();
         let sock = udp_bind(SocketAddrV4::new([0; 4], PORT), UdpOptions::default());
