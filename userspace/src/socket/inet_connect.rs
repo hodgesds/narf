@@ -63,7 +63,7 @@ impl SocketFile {
 
     /// This socket's state when it is the end `local` of a connection within the
     /// host to `peer`, which writes to the ring `tx` and reads `rx`.
-    fn joined_to(
+    pub(super) fn joined_to(
         &self,
         tx: Arc<RingBuf>,
         rx: Arc<RingBuf>,
@@ -315,7 +315,7 @@ impl SocketFile {
     fn tcp_join(
         self: &Arc<Self>,
         listener: &Arc<Self>,
-        Arriving { ns, dev, from, to }: Arriving,
+        conn: Arriving,
         claimed: bool,
     ) -> SocketOpResult {
         // #1995 staging seam (kernel-test only): an armed hook runs here, after
@@ -335,7 +335,7 @@ impl SocketFile {
             }
         }
         self.forget_error();
-        // The accepted child is the mirror image of the four-tuple of this end.
+        let Arriving { from, to, .. } = conn;
         let give_back = || {
             if claimed {
                 self.tcp_unclaim_port(from.port());
@@ -345,19 +345,14 @@ impl SocketFile {
             give_back();
             return result;
         }
-        let maxseg = [self, listener].map(|socket| socket.options.lock().tcp_maxseg);
-        let ends = End::pair(ns, to.ip(), RING_CAP, maxseg);
-        // `rskq_defer_accept`.
-        let defers = listener.options.lock().tcp_defer_accept != 0;
-        let half_open = defers.then(|| HalfOpen::new(listener, ends[1].clone()));
-        let (a_to_b, b_to_a) = self.tcp_loopback_rings(ends.clone(), half_open.clone());
-        let child = listener.tcp_child_within_host(self, to, dev);
-        *child.state.lock() = child.joined_to(b_to_a.clone(), a_to_b.clone(), to, from);
-        child.tcp_inherit_port(listener, to.ip().into(), to.port());
-        if let Err(e) = listener.tcp_enqueue_child(child, &ends, half_open, self) {
-            give_back();
-            return SocketOpResult::Err(e);
-        }
+        let (a_to_b, b_to_a) = match self.tcp_offer(listener, conn, false) {
+            Ok(rings) => rings,
+            Err(SockError::AcceptQueueFull) => return self.tcp_syn_sent(conn),
+            Err(e) => {
+                give_back();
+                return SocketOpResult::Err(e);
+            }
+        };
         let mut state = self.state.lock();
         if Self::inet_stream_connectable(&state) {
             // The connection owns its local port until the socket is released
@@ -371,6 +366,29 @@ impl SocketFile {
             give_back();
             SocketOpResult::Err(SockError::AlreadyConnected)
         }
+    }
+
+    /// `tcp_conn_request`: `listener` gets the SYN of the connection `conn` of this
+    /// socket, which was sent before if this socket `waited`. The ring that this end
+    /// writes to and the one it reads, once the listener has the other end: the mirror
+    /// image of the four-tuple of this one. `AcceptQueueFull` when it dropped the SYN.
+    pub(super) fn tcp_offer(
+        self: &Arc<Self>,
+        listener: &Arc<Self>,
+        Arriving { ns, dev, from, to }: Arriving,
+        waited: bool,
+    ) -> Result<(Arc<RingBuf>, Arc<RingBuf>), SockError> {
+        let maxseg = [self, listener].map(|socket| socket.options.lock().tcp_maxseg);
+        let ends = End::pair(ns, to.ip(), RING_CAP, maxseg);
+        // `rskq_defer_accept`.
+        let defers = listener.options.lock().tcp_defer_accept != 0;
+        let half_open = defers.then(|| HalfOpen::new(listener, ends[1].clone()));
+        let (a_to_b, b_to_a) = self.tcp_loopback_rings(ends.clone(), half_open.clone());
+        let child = listener.tcp_child_within_host(self, to, dev);
+        *child.state.lock() = child.joined_to(b_to_a.clone(), a_to_b.clone(), to, from);
+        child.tcp_inherit_port(listener, to.ip().into(), to.port());
+        listener.tcp_enqueue_child(child, &ends, half_open, waited)?;
+        Ok((a_to_b, b_to_a))
     }
 
     /// The socket that this listener will accept for a connection within the
@@ -421,14 +439,15 @@ impl SocketFile {
     }
 
     /// Put `child` into the accept queue of this listener, if it still listens
-    /// and has room: the connection with `ends`, that of `client` first. With
-    /// `TCP_DEFER_ACCEPT` it is `half_open` at first.
+    /// and has room: the connection with `ends`, that of the client first, which has
+    /// `waited` if it sent a SYN before. With `TCP_DEFER_ACCEPT` it is `half_open` at
+    /// first.
     fn tcp_enqueue_child(
         &self,
         child: Arc<Self>,
         ends: &[End; 2],
         half_open: Option<Arc<HalfOpen>>,
-        client: &Self,
+        waited: bool,
     ) -> Result<(), SockError> {
         let mut state = self.state.lock();
         let (SocketState::InetListener {
@@ -458,12 +477,14 @@ impl SocketFile {
             // The SYN is dropped.
             let overflow = waiting.established > *backlog as usize;
             drop(state);
-            let syns = client.syns_to_drop();
-            narf_net::tcp::backlog::dropped(self.net_ns_id(), overflow, syns);
+            narf_net::tcp::backlog::dropped(self.net_ns_id(), overflow);
             return Err(SockError::AcceptQueueFull);
         };
         let [ours, theirs] = ends;
-        ours.opened();
+        match waited {
+            true => ours.answered(),
+            false => ours.opened(),
+        }
         let half_open = half_open.filter(|_| waits);
         match half_open {
             Some(_) => theirs.requested(),

@@ -2180,17 +2180,6 @@ pub(crate) fn count_prr_out(t: &mut Tcb, bytes: u32) {
 /// How long an unanswered active open with `syn_retries` (0: that of its namespace)
 /// takes until `tcp_write_timeout` ends it.
 pub fn syn_timeout_ns(syn_retries: u8, ctl: &Tunables) -> u64 {
-    syns(syn_retries, ctl, u64::MAX).1
-}
-
-/// How many SYNs such an open has sent within the first `elapsed_ns`.
-pub fn syns_within(elapsed_ns: u64, syn_retries: u8, ctl: &Tunables) -> u32 {
-    syns(syn_retries, ctl, elapsed_ns).0
-}
-
-/// The SYNs of an unanswered active open that go out within `elapsed_ns`, and when the
-/// timeout after the last of them is.
-fn syns(syn_retries: u8, ctl: &Tunables, elapsed_ns: u64) -> (u32, u64) {
     let retries = match syn_retries {
         0 => ctl.syn_retries.unsigned(),
         n => u32::from(n),
@@ -2204,14 +2193,14 @@ fn syns(syn_retries: u8, ctl: &Tunables, elapsed_ns: u64) -> (u32, u64) {
     // At most 254 rounds: both limits are at most `MAX_TCP_SYNCNT`.
     for timeouts in 1..=retries.saturating_add(linear).saturating_add(1) {
         total = total.saturating_add(rto);
-        if total > elapsed_ns || (timeouts > 1 && total >= limit) {
-            return (timeouts, total);
+        if timeouts > 1 && total >= limit {
+            break;
         }
         if timeouts > linear {
             rto = rto.saturating_mul(2).min(rto_max);
         }
     }
-    (retries.saturating_add(linear).saturating_add(1), total)
+    total
 }
 
 /// `tcp_connect`: the time to give up an active open runs from its first SYN.

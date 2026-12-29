@@ -599,6 +599,8 @@ pub struct Tcb {
     unheard: bool,
     /// Nobody listens there: a reset is what answers a SYN that they let through.
     refused: bool,
+    /// Told of each SYN that is sent again ([`ConnectOptions::on_syn`]).
+    on_syn: Option<fn(u32)>,
     /// `SO_TIMESTAMPING`: the requests of unacknowledged sends and the
     /// receive timestamps of unread data ([`super::tstamp`]).
     pub tstamp: Option<Box<super::tstamp::TcpTstamp>>,
@@ -861,7 +863,7 @@ fn emit_tcb_frame_on(
             tcb.is_ipv6,
             tcb.priority,
             tstamp,
-            tcb.unheard.then_some(tcb.refused),
+            tcb.unheard.then_some((tcb.id, tcb.refused, tcb.on_syn)),
         )
     };
     // `skb->priority = sk->sk_priority` (`__ip_queue_xmit`).
@@ -882,10 +884,13 @@ fn emit_tcb_frame_on(
         discard(frame);
         return Ok(());
     }
-    if let Some(refused) = unheard {
+    if let Some((id, refused, on_syn)) = unheard {
         let packet = &frame.bytes()[crate::pkt::ETH_HDR_LEN..];
         if crate::netfilter::loopback_passes(net_ns_id, packet) {
-            super::within_host::answer_lost(net_ns_id, refused, true);
+            match on_syn {
+                Some(arrived) => arrived(id),
+                None => super::within_host::answer_lost(net_ns_id, refused, true),
+            }
         }
         discard(frame);
         return Ok(());
@@ -1511,6 +1516,7 @@ impl Tcb {
             egress: None,
             unheard: false,
             refused: false,
+            on_syn: None,
             tstamp: None,
             tls_tx: None,
             urg_send_seq: None,
@@ -3454,6 +3460,11 @@ pub struct ConnectOptions {
     pub rcvbuf: Option<u32>,
     /// For [`connect_unheard_in`]: nobody listens at the remote port.
     pub refused: bool,
+    /// For [`connect_unheard_in`]: the listener has no room yet. This is called with the
+    /// connection for each SYN that is sent again, with none of it locked and perhaps in
+    /// an interrupt, and ends the wait by [`super::within_host::connect_finished`] or
+    /// [`super::within_host::connect_refused`].
+    pub on_syn: Option<fn(u32)>,
 }
 
 /// The ports of a namespace that sockets above this stack were bound to.
@@ -4023,18 +4034,8 @@ pub fn loopback_handshake_passes(
     }
     let (from, to) = loopback_ends(from, to);
     let iss = tsval_now();
-    let v6 = to.is_ipv6();
-    let (answer, seq, theirs) = match listener {
-        Some(fields) => {
-            let syn_tos = if v6 { ours.tclass } else { ours.tos };
-            let fields = fields.of_child(net_ns_id, v6, syn_tos);
-            (FLAG_SYN | FLAG_ACK, iss, fields)
-        }
-        None => (FLAG_RST | FLAG_ACK, 0, ours.of_reset()),
-    };
-    let ack = iss.wrapping_add(1);
     loopback_segment_passes(net_ns_id, from, to, iss, 0, FLAG_SYN, ours)
-        && loopback_segment_passes(net_ns_id, to, from, seq, ack, answer, theirs)
+        && loopback_answered(net_ns_id, from, to, iss, ours, listener)
 }
 
 /// Whether the netfilter hooks let a segment without data out of `lo` and back
@@ -4105,9 +4106,54 @@ fn loopback_segment_passes(
     passes
 }
 
+/// [`loopback_handshake_passes`] for the answer alone, to the SYN of the connection `id`
+/// that was sent again.
+pub fn loopback_answer_passes(
+    id: u32,
+    from: SocketAddr,
+    to: SocketAddr,
+    ours: IpFields,
+    listener: Option<IpFields>,
+) -> bool {
+    let Some((net_ns_id, iss)) = lookup_tcb(id).map(|arc| {
+        let t = arc.lock();
+        (t.net_ns_id, t.iss)
+    }) else {
+        return false;
+    };
+    if !loopback_is_hooked(net_ns_id, to.ip()) {
+        return true;
+    }
+    let (from, to) = loopback_ends(from, to);
+    loopback_answered(net_ns_id, from, to, iss, ours, listener)
+}
+
+/// Whether the netfilter hooks let through what answers the SYN with `iss`.
+fn loopback_answered(
+    net_ns_id: u64,
+    from: SocketAddr,
+    to: SocketAddr,
+    iss: u32,
+    ours: IpFields,
+    listener: Option<IpFields>,
+) -> bool {
+    let v6 = to.is_ipv6();
+    let (answer, seq, theirs) = match listener {
+        Some(fields) => {
+            let syn_tos = if v6 { ours.tclass } else { ours.tos };
+            let fields = fields.of_child(net_ns_id, v6, syn_tos);
+            (FLAG_SYN | FLAG_ACK, tsval_now(), fields)
+        }
+        None => (FLAG_RST | FLAG_ACK, 0, ours.of_reset()),
+    };
+    let ack = iss.wrapping_add(1);
+    loopback_segment_passes(net_ns_id, to, from, seq, ack, answer, theirs)
+}
+
 /// [`connect_start_in`] for a connection of this host to itself whose
 /// handshake the netfilter hooks have just dropped
-/// ([`loopback_handshake_passes`]). The SYN is sent again as any unanswered
+/// ([`loopback_handshake_passes`]), or whose listener has no room
+/// ([`ConnectOptions::on_syn`]). The SYN is sent again as any unanswered
 /// one is, to the hooks alone, and the connect ends with `ETIMEDOUT`.
 pub fn connect_unheard_in(
     net_ns_id: u64,
@@ -4148,6 +4194,7 @@ pub fn connect_unheard_in(
         tcb = tcb.with_net_ns(net_ns_id);
         tcb.unheard = true;
         tcb.refused = options.refused;
+        tcb.on_syn = options.on_syn;
         tcb.v4_mapped = options.inet6 && !tcb.is_ipv6;
         tcb.v6only = options.v6only;
         tcb.priority = options.priority;

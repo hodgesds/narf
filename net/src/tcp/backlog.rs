@@ -46,14 +46,14 @@ impl Add for Waiting {
     }
 }
 
-/// A listener of namespace `net_ns_id` has dropped `count` SYNs of a connection within the
+/// A listener of namespace `net_ns_id` has dropped the SYN of a connection within the
 /// host, or what completes one (`tcp_listendrop`), with `overflow` because its accept queue
 /// was full.
-pub fn dropped(net_ns_id: u64, overflow: bool, count: u32) {
+pub fn dropped(net_ns_id: u64, overflow: bool) {
     if overflow {
-        mib::add(net_ns_id, Mib::ListenOverflows, count);
+        mib::add(net_ns_id, Mib::ListenOverflows, 1);
     }
-    mib::add(net_ns_id, Mib::ListenDrops, count);
+    mib::add(net_ns_id, Mib::ListenDrops, 1);
 }
 
 /// Those of the connections within the host.

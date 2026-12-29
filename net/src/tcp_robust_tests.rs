@@ -5172,6 +5172,56 @@ fn smoke_unheard_connect_times_out() -> TestResult {
 }
 kernel_test_in!("net/tcp/robust", smoke_unheard_connect_times_out);
 
+/// A connect within the host whose listener has no room: whoever asked is told of each SYN
+/// that is sent again, and the wait ends when the connection was taken or refused.
+fn smoke_a_listener_hears_each_syn_again() -> TestResult {
+    use crate::tcp::within_host::{connect_finished, connect_refused};
+    use core::sync::atomic::{AtomicU32, Ordering};
+    static HEARD: AtomicU32 = AtomicU32::new(0);
+    fn hear(_: u32) {
+        HEARD.fetch_add(1, Ordering::Relaxed);
+    }
+    reset("tcp-on-syn", [10, 80, 2, 1]);
+    HEARD.store(0, Ordering::Relaxed);
+    let options = tcp_core::ConnectOptions {
+        on_syn: Some(hear),
+        ..Default::default()
+    };
+    for refused in [false, true] {
+        let from = SocketAddr::from(([127, 0, 0, 1], 40_212 + u16::from(refused)));
+        let to = SocketAddr::from(([127, 0, 0, 1], 82));
+        let Ok(id) = tcp_core::connect_unheard_in(0, from, to, options) else {
+            return TestResult::Fail("the connect was not started");
+        };
+        for heard in 1..=2 {
+            force_rto(id);
+            if HEARD.swap(0, Ordering::Relaxed) != 1 || lookup_tcb(id).is_none() {
+                return TestResult::Fail(match heard {
+                    1 => "the first SYN that was sent again was not heard once",
+                    _ => "the second SYN that was sent again was not heard once",
+                });
+            }
+        }
+        let error = if refused {
+            connect_refused(id);
+            narf_lib::errno::ECONNREFUSED as i32
+        } else if connect_finished(id) {
+            0
+        } else {
+            return TestResult::Fail("a connect that waits was not finished");
+        };
+        if lookup_tcb(id).is_some() || connect_finished(id) {
+            return TestResult::Fail("a connect that was answered still waits");
+        }
+        if tcp_core::take_sock_error(id) != error {
+            return TestResult::Fail("the connect ended with another error");
+        }
+        tcp_core::release(id);
+    }
+    TestResult::Pass
+}
+kernel_test_in!("net/tcp/robust", smoke_a_listener_hears_each_syn_again);
+
 /// The peer closed its window over data in flight. Its retransmissions are
 /// window probes then: they back off, but are not timeouts, and the
 /// connection lives while the peer answers (`tcp_retransmit_timer`,
@@ -6346,14 +6396,6 @@ fn smoke_tcp_syn_timeout_without_syncnt_is_the_sysctls() -> TestResult {
     });
     if limits != [131 * SECOND, 131 * SECOND, 3 * SECOND] {
         return TestResult::Fail("wrong time until an unanswered connect ends");
-    }
-    // After a second each at first (`tcp_syn_linear_timeouts`), then twice as long each time.
-    const HALF: u64 = SECOND / 2;
-    let sent = [0, SECOND, 9 * HALF, 13 * HALF, 7 * SECOND, u64::MAX].map(|elapsed| {
-        crate::tcp::recovery::syns_within(elapsed, 0, &narf_lib::sysctl::tcp::INITIAL)
-    });
-    if sent != [1, 2, 5, 6, 7, 11] {
-        return TestResult::Fail("wrong number of SYNs of an unanswered connect");
     }
     TestResult::Pass
 }

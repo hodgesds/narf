@@ -22,7 +22,7 @@ use narf_net::reuseport::{self, Candidate, Packet};
 pub(super) type ListenerMap<A> = BTreeMap<(u64, A, u16), Vec<Arc<SocketFile>>>;
 
 /// A connection within the host that looks for its listener.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Arriving {
     pub(super) ns: u64,
     /// The device that it arrives on.

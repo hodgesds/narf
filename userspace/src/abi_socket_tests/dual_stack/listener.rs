@@ -204,7 +204,7 @@ fn one_backlog_for_all() -> Result<(), &'static str> {
     const SYN: u8 = 2;
     const RST: u8 = 4;
     const ACK: u8 = 16;
-    const ETIMEDOUT: i64 = -110;
+    const EINPROGRESS: i64 = -115;
     for (port, at) in [(PORT, At::Inet([0; 4])), (PORT + 1, At::Inet6(ANY6))] {
         let listener = bound(at, SOCK_STREAM, port)?;
         // One more than the backlog may wait.
@@ -219,7 +219,7 @@ fn one_backlog_for_all() -> Result<(), &'static str> {
         };
         let iss = u32::from_be_bytes([answer[4], answer[5], answer[6], answer[7]]);
         segment((710, port), 101, iss.wrapping_add(1), ACK);
-        let clients = [
+        let mut clients = [
             socket_for(At::Inet(LOOP4), SOCK_STREAM)?,
             socket_for(At::Inet(LOOP4), SOCK_STREAM)?,
         ];
@@ -227,9 +227,12 @@ fn one_backlog_for_all() -> Result<(), &'static str> {
         if waiting(listener)? != 1 || connect(clients[0]) != Some(0) || waiting(listener)? != 2 {
             return Err("a listener does not count both kinds of connections");
         }
-        if connect(clients[1]) != Some(ETIMEDOUT) {
+        if connect(clients[1]) != Some(EINPROGRESS) {
             return Err("a connection within the host passed the backlog");
         }
+        // Its SYN would be sent again.
+        sockopt_close(&clients[1..]);
+        clients[1] = socket_for(At::Inet(LOOP4), SOCK_STREAM)?;
         segment((711, port), 100, 0, SYN);
         if !sent(6).is_empty() {
             return Err("a connection of another host passed the backlog");

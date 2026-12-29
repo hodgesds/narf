@@ -28,6 +28,7 @@ use core::sync::atomic::{
     Ordering::{Relaxed, SeqCst},
 };
 
+use narf_lib::errno::ECONNREFUSED;
 use narf_lib::sysctl::tcp::{of, Namespace};
 use narf_lib::sysctl::tcp_mib::TcpMib;
 use narf_lib::tcb_arena::TcbArc;
@@ -35,7 +36,11 @@ use narf_scheduler::narf_time::monotonic_ns;
 
 use crate::iface;
 
+#[cfg(doc)]
+use super::core::ConnectOptions;
+use super::core::{abort_tcb, lookup_tcb, remove_tcb};
 use super::snmp::segments;
+use super::state_machine::{DropCause, TcpState};
 
 /// [`Side::keepidle`] of a socket without TCP_KEEPIDLE: `tcp_keepalive_time`.
 const BY_SYSCTL: u32 = u32::MAX;
@@ -308,11 +313,19 @@ impl End {
         &self.connection.sides[1 - self.at]
     }
 
-    /// `tcp_connect`: the listener answers this end, by a SYN, a SYN-ACK and an ACK. The
-    /// other end is [`Self::requested`] or [`Self::established`] then.
+    /// `tcp_connect`: this end sends a SYN, which is [`Self::answered`].
     pub fn opened(&self) {
-        self.connection.ctl.mib.count(TcpMib::ActiveOpens);
-        self.connection.pass(3);
+        let mib = &self.connection.ctl.mib;
+        mib.count(TcpMib::ActiveOpens);
+        mib.count(TcpMib::OutSegs);
+        self.answered();
+    }
+
+    /// `tcp_rcv_synsent_state_process`: the SYN of this end comes in, and a SYN-ACK and an
+    /// ACK follow. The other end is [`Self::requested`] or [`Self::established`] then.
+    pub fn answered(&self) {
+        self.connection.ctl.mib.count(TcpMib::InSegs);
+        self.connection.pass(2);
         self.accepted();
         self.connection.open.store(true, Relaxed);
     }
@@ -502,6 +515,48 @@ pub fn refused(net_ns_id: u64) {
     mib.count(TcpMib::OutRsts);
     mib.add(TcpMib::OutSegs, 2);
     mib.add(TcpMib::InSegs, 2);
+}
+
+/// `tcp_conn_request`: a SYN within the host came in, and its listener dropped it.
+pub fn syn_dropped(net_ns_id: u64) {
+    of(net_ns_id).mib.count(TcpMib::InSegs);
+}
+
+/// `tcp_v4_send_reset`, `tcp_reset`: the SYN of the connection `id`, which waits for a
+/// listener of this host ([`ConnectOptions::on_syn`]), found none any more.
+pub fn connect_refused(id: u32) {
+    let Some(arc) = lookup_tcb(id) else {
+        return;
+    };
+    {
+        let t = arc.lock();
+        if t.state != TcpState::SynSent {
+            return;
+        }
+        // The SYN comes in, the reset goes out and comes in.
+        t.ctl.mib.add(TcpMib::InSegs, 2);
+        t.ctl.mib.count(TcpMib::OutSegs);
+        t.ctl.mib.count(TcpMib::OutRsts);
+    }
+    abort_tcb(&arc, ECONNREFUSED as i32, DropCause::PeerReset);
+}
+
+/// `tcp_finish_connect`: a listener of this host has taken the connection `id`, which
+/// waited for that, and both ends are with the socket layer from now on. Whether it was
+/// still waiting.
+pub fn connect_finished(id: u32) -> bool {
+    let Some(arc) = lookup_tcb(id) else {
+        return false;
+    };
+    {
+        let mut t = arc.lock();
+        if t.state != TcpState::SynSent {
+            return false;
+        }
+        t.state = TcpState::Closed;
+    }
+    remove_tcb(id);
+    true
 }
 
 /// A SYN within the host came in, and the netfilter hooks dropped its answer: a `reset`,

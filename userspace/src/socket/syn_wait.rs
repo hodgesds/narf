@@ -1,77 +1,331 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/tcp_timer.c (tcp_retransmit_timer, tcp_write_timeout),
-// net/ipv4/tcp_input.c (tcp_conn_request) of v7.4.
+// net/ipv4/tcp_input.c (tcp_conn_request, tcp_rcv_synsent_state_process,
+// tcp_finish_connect), net/ipv4/af_inet.c (__inet_stream_connect) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
-//! The SYNs of a connect(2) to a listener of this host whose accept queue is full.
+//! A connect(2) to a listener of this host whose accept queue is full.
 //!
-//! No segments go from one socket of the host to another. While such a call waits for room
-//! it looks for it more often than a SYN would be sent again, but the listener counts a
-//! drop for each of these SYNs and no more.
+//! The listener drops the SYN, so the socket is in `SYN_SENT` with a connection of the
+//! network stack, whose timer sends the SYN again until `ETIMEDOUT`: a blocking call waits,
+//! a non-blocking one is `EINPROGRESS`, and poll, `SO_ERROR`, `TCP_INFO` and the listings go
+//! by that connection. Each SYN looks for a listener again. The one that finds room joins
+//! two rings as at once ([`SocketFile::tcp_offer`]), and the connection of the stack is over.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use alloc::collections::BTreeMap;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::net::IpAddr;
+use core::sync::atomic::Ordering;
 
-use narf_net::tcp::recovery::syns_within;
-use narf_scheduler::narf_time::monotonic_ns;
+use narf_lib::sync::IrqSafeSpinLock;
+use narf_net::tcp::within_host;
+use narf_net::tcp_stack::{self, ConnectOptions};
+use narf_scheduler::workqueue::{schedule_work, WorkFn, WorkRef, WorkStruct};
 
-use super::SocketFile;
+use super::inet_listen::{listener4, listener6, Arriving};
+use super::{errno, RingBuf, SockError, SocketFile, SocketOpResult, SocketState};
 
-#[derive(Debug, Default)]
-pub(super) struct SynWait {
-    /// When the first one went out, 0 for none.
-    since_ns: AtomicU64,
-    /// How many the listener has dropped.
-    dropped: AtomicU32,
+/// The sockets that wait, by their connection in the stack. One that is gone stays here
+/// until the next one comes.
+static WAITING: IrqSafeSpinLock<BTreeMap<u32, Weak<SocketFile>>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
+/// Those whose SYN has gone out again.
+static ARRIVED: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+static WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(answer_syns));
+
+/// [`ConnectOptions::on_syn`]: from the timer of the connection, so the listener is looked
+/// for in a work.
+fn syn_arrived(id: u32) {
+    ARRIVED.lock().push(id);
+    // SAFETY: a static work, which is never freed. One that is pending finds this
+    // connection too.
+    let _ = unsafe { schedule_work(&WORK) };
+}
+
+fn answer_syns(_: WorkRef) {
+    let arrived = core::mem::take(&mut *ARRIVED.lock());
+    for id in arrived {
+        let socket = WAITING.lock().get(&id).and_then(Weak::upgrade);
+        if let Some(socket) = socket {
+            socket.tcp_answer_syn(id);
+        }
+    }
 }
 
 impl SocketFile {
-    /// A connect(2) begins, and does not go on after a wait.
-    pub(crate) fn syn_wait_begins(&self) {
-        self.syn_wait.since_ns.store(0, Ordering::Relaxed);
+    /// `tcp_connect`: the listener for `conn` has dropped the first SYN. The port of this
+    /// end stays with the socket.
+    pub(super) fn tcp_syn_sent(self: &Arc<Self>, conn: Arriving) -> SocketOpResult {
+        let options = ConnectOptions {
+            on_syn: Some(syn_arrived),
+            ..self.tcp_unheard_options()
+        };
+        let begun = match tcp_stack::connect_unheard_in(conn.ns, conn.from, conn.to, options) {
+            Ok(id) => {
+                *self.syn_wait.lock() = Some(conn);
+                {
+                    let mut waiting = WAITING.lock();
+                    waiting.retain(|_, socket| socket.strong_count() != 0);
+                    waiting.insert(id, Arc::downgrade(self));
+                }
+                within_host::syn_dropped(conn.ns);
+                self.inet_connect_begun(id, self.wired_to(id, conn.to))
+            }
+            Err(e) => SocketOpResult::Err(SockError::from_stack(e)),
+        };
+        if !matches!(begun, SocketOpResult::Err(SockError::InProgress)) {
+            self.tcp_unclaim_port(conn.from.port());
+        }
+        begun
     }
 
-    /// The listener drops what this socket sends it: how many SYNs these are since the last
-    /// time.
-    pub(super) fn syns_to_drop(&self) -> u32 {
-        let wait = &self.syn_wait;
-        let now = monotonic_ns().max(1);
-        let sent = match wait.since_ns.load(Ordering::Relaxed) {
-            0 => {
-                wait.since_ns.store(now, Ordering::Relaxed);
-                wait.dropped.store(0, Ordering::Relaxed);
-                1
-            }
-            since => {
-                let elapsed = now.saturating_sub(since);
-                syns_within(elapsed, self.tcp_syncnt(), &self.tcp_sysctls())
-            }
+    /// The SYN of the connection `id`, which this socket waits for, comes in again.
+    fn tcp_answer_syn(self: &Arc<Self>, id: u32) {
+        let conn = *self.syn_wait.lock();
+        let Some(conn) = conn.filter(|_| self.kernel_tcb_id() == Some(id)) else {
+            WAITING.lock().remove(&id);
+            return;
         };
-        sent.saturating_sub(wait.dropped.swap(sent, Ordering::Relaxed))
+        let Arriving { ns, from, to, .. } = conn;
+        let listener = match to.ip() {
+            IpAddr::V4(ip) => listener4(ip.into(), &conn),
+            IpAddr::V6(ip) => listener6(ip.octets(), &conn),
+        };
+        let Some((ours, theirs)) = self.tcp_handshake_fields(to, listener.as_deref()) else {
+            return within_host::syn_dropped(ns);
+        };
+        if !tcp_stack::loopback_answer_passes(id, from, to, ours, theirs) {
+            return;
+        }
+        let offered = match &listener {
+            Some(listener) => self.tcp_offer(listener, conn, true),
+            None => Err(SockError::ConnectionRefused),
+        };
+        match offered {
+            Ok((tx, rx)) => self.tcp_connect_finished(id, conn, tx, rx),
+            // The next SYN may find room.
+            Err(SockError::AcceptQueueFull) => within_host::syn_dropped(ns),
+            Err(_) => {
+                WAITING.lock().remove(&id);
+                within_host::connect_refused(id);
+            }
+        }
+    }
+
+    /// `tcp_finish_connect`: the listener has the other end of the rings `tx` and `rx`.
+    fn tcp_connect_finished(&self, id: u32, conn: Arriving, tx: Arc<RingBuf>, rx: Arc<RingBuf>) {
+        WAITING.lock().remove(&id);
+        let mut state = self.state.lock();
+        let waits = matches!(
+            &*state,
+            SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. }
+                if *tcb_id == id
+        );
+        if !waits || !within_host::connect_finished(id) {
+            drop(state);
+            // Closed or timed out meanwhile: what the other end sends then is reset.
+            RingBuf::reset_peer(&rx, &tx);
+            if let Some(end) = &tx.writer {
+                end.close(true);
+            }
+            tx.close();
+            rx.close();
+            Self::psock_loopback_fin(&rx, &tx, true);
+            return;
+        }
+        *state = self.joined_to(tx, rx, conn.from, conn.to);
+        drop(state);
+        self.keepalive_within_host();
+        // Who waits for the connection of the stack waits for the rings now, and hears
+        // that the socket is connected (`sk_state_change`).
+        if let Some(cell) = crate::handlers::tcb_cell_lookup(id) {
+            cell.move_persistent(|waiter, interest, waker, exclusive| {
+                self.arm_moved(waiter, interest, waker, exclusive);
+                waker.wake_by_ref();
+            });
+        }
+        narf_net::readiness::notify(u64::from(id));
+        crate::handlers::clear_tcb_owner(id);
+        tcp_stack::release(id);
+    }
+
+    /// `__inet_stream_connect` in SS_CONNECTING, once the connection is within the host.
+    /// `None` if it is not.
+    pub(super) fn connected_within_host(&self) -> Option<SocketOpResult> {
+        use super::tcp_diag::{state_of, CLOSE};
+        self.inet_connecting.store(false, Ordering::Release);
+        let (rx, tx) = self.loopback_rings()?;
+        if state_of(&rx, &tx) != CLOSE {
+            return Some(SocketOpResult::Ok(0));
+        }
+        let aborted = SockError::Stack(errno::ECONNABORTED as i32);
+        let error = tx.take_reset().unwrap_or(aborted);
+        let closed = self.tcp_closed_state();
+        // The rings are dropped with the state unlocked.
+        let before = core::mem::replace(&mut *self.state.lock(), closed);
+        drop(before);
+        Some(SocketOpResult::Err(error))
     }
 }
 
 #[cfg(feature = "kernel-test")]
 mod tests {
-    use narf_kernel_test::{kernel_test_in, kt_assert_eq, TestResult};
+    use core::sync::atomic::AtomicU32;
 
-    use super::super::{AF_INET, SOCK_STREAM};
+    use narf_filesystem::{FileOps, POLL_IN, POLL_OUT};
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_net::tcp::mib::{get, Mib};
+
+    use super::super::{
+        counting_waker, make_sockaddr_in, make_sockaddr_in6, SocketOp, AF_INET, AF_INET6,
+        SOCK_STREAM,
+    };
     use super::*;
 
-    /// A waiting connect(2) that looks for room again and again has each SYN of its time
-    /// dropped once: the first at once, the next ones after a second each.
-    fn each_syn_is_dropped_once() -> TestResult {
-        let socket = SocketFile::new(AF_INET, SOCK_STREAM);
-        socket.syn_wait_begins();
-        kt_assert_eq!([socket.syns_to_drop(), socket.syns_to_drop()], [1, 0]);
-        let started = monotonic_ns().saturating_sub(3_500_000_000).max(1);
-        socket.syn_wait.since_ns.store(started, Ordering::Relaxed);
-        kt_assert_eq!([socket.syns_to_drop(), socket.syns_to_drop()], [3, 0]);
-        // Another call.
-        socket.syn_wait_begins();
-        kt_assert_eq!([socket.syns_to_drop(), socket.syns_to_drop()], [1, 0]);
-        socket.unregister();
+    const PORT: u16 = 46_470;
+
+    struct Socket(Arc<SocketFile>);
+
+    impl Socket {
+        fn new(family: u16) -> Self {
+            Self(SocketFile::new(family, SOCK_STREAM))
+        }
+
+        fn does(&self, op: SocketOp<'_>) -> Result<u64, SockError> {
+            match self.0.dispatch_op(op) {
+                SocketOpResult::Ok(n) => Ok(n),
+                SocketOpResult::Err(e) => Err(e),
+                _ => Err(SockError::InvalidArg),
+            }
+        }
+
+        fn connect(&self, family: u16) -> Result<u64, SockError> {
+            let mut ip = [0; 16];
+            ip[15] = 1;
+            let addr = match family {
+                AF_INET => make_sockaddr_in(0x7f00_0001, PORT),
+                _ => make_sockaddr_in6(ip, PORT),
+            };
+            self.does(SocketOp::Connect { addr })
+        }
+
+        /// The SYN goes out again.
+        fn sends_again(&self) -> bool {
+            let id = self.0.kernel_tcb_id();
+            if let Some(id) = id {
+                self.0.tcp_answer_syn(id);
+            }
+            id.is_some()
+        }
+    }
+
+    impl Drop for Socket {
+        fn drop(&mut self) {
+            self.0.unregister();
+        }
+    }
+
+    /// A listener for the family that holds one connection.
+    fn full_listener(family: u16) -> Result<(Socket, Socket), &'static str> {
+        let listener = Socket::new(family);
+        let addr = match family {
+            AF_INET => make_sockaddr_in(0, PORT),
+            _ => make_sockaddr_in6([0; 16], PORT),
+        };
+        if listener.does(SocketOp::Bind { addr }) != Ok(0)
+            || listener.does(SocketOp::Listen { backlog: 0 }) != Ok(0)
+        {
+            return Err("setup: no listener");
+        }
+        let first = Socket::new(family);
+        match first.connect(family) {
+            Ok(0) => Ok((listener, first)),
+            _ => Err("setup: the first connection was not taken"),
+        }
+    }
+
+    fn accept(listener: &Socket) -> Result<Socket, &'static str> {
+        match listener.0.dispatch_op(SocketOp::Accept) {
+            SocketOpResult::Accepted { socket, .. } => Ok(Socket(socket)),
+            _ => Err("accept has no connection"),
+        }
+    }
+
+    fn a_full_queue(family: u16) -> Result<(), &'static str> {
+        let already = Err(SockError::Stack(errno::EALREADY as i32));
+        let (listener, _first) = full_listener(family)?;
+        let drops = || get(0, Mib::ListenDrops);
+        let before = drops();
+        let late = Socket::new(family);
+        if late.connect(family) != Err(SockError::InProgress) || late.connect(family) != already {
+            return Err("a connect to a full queue is not in progress");
+        }
+        let wakes = Arc::new(AtomicU32::new(0));
+        let waker = counting_waker(&wakes);
+        let armed = late
+            .0
+            .arm_readiness_persistent(7, POLL_IN | POLL_OUT, &waker);
+        if armed != Some(0) || late.0.poll_readiness() != 0 {
+            return Err("a socket in SYN_SENT polls something");
+        }
+        if !late.sends_again() || late.connect(family) != already || drops() != before + 2 {
+            return Err("a SYN to a full queue was not dropped");
+        }
+        let _one = accept(&listener)?;
+        if !late.sends_again() || late.0.kernel_tcb_id().is_some() || drops() != before + 2 {
+            return Err("the SYN after an accept found no room");
+        }
+        if wakes.swap(0, Ordering::Relaxed) == 0 || late.0.poll_readiness() & POLL_OUT == 0 {
+            return Err("a poll was not told of the connection");
+        }
+        if late.connect(family) != Ok(0) || late.connect(family) != Err(SockError::AlreadyConnected)
+        {
+            return Err("connect does not say once that it is connected");
+        }
+        let server = accept(&listener)?;
+        let sent = server.does(SocketOp::Send {
+            buf: b"hello",
+            flags: 0,
+            addr: None,
+        });
+        if sent != Ok(5) || wakes.load(Ordering::Relaxed) == 0 || late.0.inq_bytes() != 5 {
+            return Err("who polled in SYN_SENT does not hear of data");
+        }
+        late.0.disarm_readiness(7);
+        Ok(())
+    }
+
+    fn a_listener_that_goes(family: u16) -> Result<(), &'static str> {
+        let (listener, _first) = full_listener(family)?;
+        let late = Socket::new(family);
+        if late.connect(family) != Err(SockError::InProgress) {
+            return Err("a connect to a full queue is not in progress");
+        }
+        drop(listener);
+        if !late.sends_again() {
+            return Err("the connect ended with its listener");
+        }
+        match late.connect(family) {
+            Err(e) if e.errno() == errno::ECONNREFUSED as i32 => Ok(()),
+            _ => Err("a SYN that finds no listener is not refused"),
+        }
+    }
+
+    /// `tcp_conn_request`, `__inet_stream_connect`: a connect to a listener with a full
+    /// accept queue goes on in the background, by the SYNs that are sent again, until there
+    /// is room, or no listener.
+    fn smoke_connect_waits_for_room_in_syn_sent() -> TestResult {
+        for family in [AF_INET, AF_INET6] {
+            if let Err(e) = a_full_queue(family).and_then(|()| a_listener_that_goes(family)) {
+                return TestResult::Fail(e);
+            }
+        }
         TestResult::Pass
     }
-    kernel_test_in!("userspace/tcp_connect", each_syn_is_dropped_once);
+    kernel_test_in!(
+        "userspace/tcp_connect",
+        smoke_connect_waits_for_room_in_syn_sent
+    );
 }

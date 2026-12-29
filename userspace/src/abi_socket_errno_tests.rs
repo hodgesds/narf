@@ -83,7 +83,8 @@ const EPROTONOSUPPORT_ERR: i64 = -93;
 const ESOCKTNOSUPPORT_ERR: i64 = -94;
 const EADDRINUSE_ERR: i64 = -98;
 const EADDRNOTAVAIL_ERR: i64 = -99;
-const ETIMEDOUT_ERR: i64 = -110;
+const EINPROGRESS_ERR: i64 = -115;
+const EALREADY_ERR: i64 = -114;
 const EISCONN_ERR: i64 = -106;
 const ENOTCONN_ERR: i64 = -107;
 const EACCES_ERR: i64 = -13;
@@ -1237,13 +1238,19 @@ fn smoke_abi_socket_errno_backlog_limits_loopback_connects() -> TestResult {
             if connect(clients[0], addr) != Some(0) || connect(clients[1], addr) != Some(0) {
                 return Err("a connection within the backlog was refused");
             }
-            if connect(clients[2], addr) != Some(ETIMEDOUT_ERR) {
-                return Err("a full accept queue took a connection");
+            if connect(clients[2], addr) != Some(EINPROGRESS_ERR) {
+                return Err("a full accept queue did not keep a connection waiting");
             }
             match sys(Syscall::SocketAccept4, a3(service, 0, 0, SOCK_NONBLOCK)) {
                 Some(fd) if fd >= 0 => close(fd as u64),
                 _ => return Err("accept failed"),
             }
+            // It goes on with the next SYN; another one has room at once.
+            if connect(clients[2], addr) != Some(EALREADY_ERR) {
+                return Err("a connect that waits is not in progress any more");
+            }
+            close(clients[2]);
+            clients[2] = open(family, SOCK_STREAM | SOCK_NONBLOCK, 0)?;
             if connect(clients[2], addr) != Some(0) {
                 return Err("a connect after an accept found no room");
             }

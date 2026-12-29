@@ -39,6 +39,7 @@ use narf_filesystem::{FileOps, FsError, FsFuture, InodeHold, InodeKey, Mode, Sta
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::SockMemcg;
 use narf_net::sk_mem::{SkMem, UdpRmem, Want, TCP_MEM};
+use narf_net::tcp::ip_fields::IpFields;
 use narf_net::tcp::socket_buf::{ring_capacity_for, ring_trim};
 use narf_net::tcp::within_host::End;
 
@@ -1434,8 +1435,9 @@ pub struct SocketFile {
     /// connect, EALREADY for one that joined it (`__inet_stream_connect`
     /// keeps the err of its state switch). Kept across the re-executions.
     connect_timeo_errno: core::sync::atomic::AtomicI32,
-    /// The SYNs of a `connect(2)` that waits for room at a listener of this host.
-    syn_wait: syn_wait::SynWait,
+    /// The connection within the host whose listener has no room yet
+    /// (`socket/syn_wait.rs`).
+    syn_wait: IrqSafeSpinLock<Option<inet_listen::Arriving>>,
     /// Pending async error. connect/send/recv set on failure;
     /// getsockopt(SO_ERROR) consumes (returns + clears) it.
     pending_error: IrqSafeSpinLock<Option<SockError>>,
@@ -3190,7 +3192,7 @@ impl SocketFile {
             nonblock: AtomicBool::new(false),
             inet_connecting: AtomicBool::new(false),
             connect_timeo_errno: core::sync::atomic::AtomicI32::new(0),
-            syn_wait: Default::default(),
+            syn_wait: IrqSafeSpinLock::new(None),
             optmem_in_calls: core::sync::atomic::AtomicUsize::new(0),
             pending_error: IrqSafeSpinLock::new(None),
             inet_err_queue: IrqSafeSpinLock::new(VecDeque::new()),
@@ -6267,6 +6269,57 @@ impl FileOps for SocketFile {
 }
 
 impl SocketFile {
+    /// Arm the cells of a connected stream, which reads `rx` and writes `tx`, for
+    /// `interest`; see [`Self::arm_cells`].
+    fn arm_rings<F: FnMut(&narf_lib::readiness::Readiness, u32) -> u32>(
+        rx: &RingBuf,
+        tx: &RingBuf,
+        interest: u32,
+        arm_one: &mut F,
+        one_shot_id: Option<u64>,
+    ) -> u32 {
+        use narf_filesystem::{POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT, POLL_RDNORM, POLL_WRNORM};
+        // Each cell is shared with the opposite endpoint, for AF_UNIX
+        // and loopback INET alike. EOF/RDHUP is meaningful only on
+        // our rx, and a reset only on our tx; HUP is published on
+        // our rx once both our directions are closed. The old INET masks dropped
+        // EPOLLRDHUP entirely, so an epoll watching a loopback TCP
+        // socket for RDHUP (a WebSocket peer's close) never woke
+        // from the cell and only a rescan could find it.
+        let (rx_mask, tx_mask) = (
+            POLL_HUP
+                | (interest
+                    & (POLL_IN
+                        | POLL_RDNORM
+                        | narf_filesystem::POLL_PRI
+                        | crate::epoll::EPOLLRDHUP)),
+            POLL_ERR | (interest & (POLL_OUT | POLL_WRNORM)),
+        );
+        let mut ready = 0;
+        if rx_mask != 0 {
+            ready |= arm_one(rx.readiness(), rx_mask);
+        }
+        if tx_mask != 0 {
+            ready |= arm_one(tx.readiness(), tx_mask);
+        }
+        if ready != 0 {
+            if let Some(id) = one_shot_id {
+                rx.readiness().disarm(id);
+                tx.readiness().disarm(id);
+            }
+        }
+        ready
+    }
+
+    /// Arm a persistent waiter that was armed for the connection of the stack before
+    /// this one within the host ([`Self::tcp_connect_finished`]).
+    fn arm_moved(&self, id: u64, interest: u32, waker: &core::task::Waker, exclusive: bool) {
+        let _ = match exclusive {
+            true => self.arm_readiness_persistent_exclusive(id, interest, waker),
+            false => self.arm_readiness_persistent(id, interest, waker),
+        };
+    }
+
     /// Shared arm dispatch for a socket's durable readiness cell(s), used by both
     /// the one-shot [`arm_readiness`](Self::arm_readiness) (poll/blocking) and the
     /// persistent [`arm_readiness_persistent`](Self::arm_readiness_persistent)
@@ -6437,41 +6490,13 @@ impl SocketFile {
             // the cloned Arcs keep the rings alive, and a concurrent close
             // latches POLL_IN|POLL_HUP into the cell, so the arm still observes
             // readiness rather than parking on a dead ring.
-            Arm::Connected(rx, tx) => {
-                use narf_filesystem::{
-                    POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT, POLL_RDNORM, POLL_WRNORM,
-                };
-                // Each cell is shared with the opposite endpoint, for AF_UNIX
-                // and loopback INET alike. EOF/RDHUP is meaningful only on
-                // our rx, and a reset only on our tx; HUP is published on
-                // our rx once both our directions are closed. The old INET masks dropped
-                // EPOLLRDHUP entirely, so an epoll watching a loopback TCP
-                // socket for RDHUP (a WebSocket peer's close) never woke
-                // from the cell and only a rescan could find it.
-                let (rx_mask, tx_mask) = (
-                    POLL_HUP
-                        | (interest
-                            & (POLL_IN
-                                | POLL_RDNORM
-                                | narf_filesystem::POLL_PRI
-                                | crate::epoll::EPOLLRDHUP)),
-                    POLL_ERR | (interest & (POLL_OUT | POLL_WRNORM)),
-                );
-                let mut ready = 0;
-                if rx_mask != 0 {
-                    ready |= arm_one(rx.readiness(), rx_mask);
-                }
-                if tx_mask != 0 {
-                    ready |= arm_one(tx.readiness(), tx_mask);
-                }
-                if ready != 0 {
-                    if let Some(id) = one_shot_id {
-                        rx.readiness().disarm(id);
-                        tx.readiness().disarm(id);
-                    }
-                }
-                Some(ready)
-            }
+            Arm::Connected(rx, tx) => Some(Self::arm_rings(
+                &rx,
+                &tx,
+                interest,
+                &mut arm_one,
+                one_shot_id,
+            )),
             // Kernel-TCP: reconcile both directions to the live level before
             // returning. Publish the waiter first: an RX/ACK racing the sample
             // either appears in `armed`, updates the final level, or wakes the
@@ -6492,6 +6517,13 @@ impl SocketFile {
                     | crate::epoll::EPOLLRDHUP;
                 let interested = interest & directions;
                 let armed = arm_one(&cell, interested);
+                // A connection within the host that waited for room may have taken its
+                // place, and the waiters it had, just before.
+                if let Some((rx, tx)) = self.loopback_rings() {
+                    crate::handlers::clear_tcb_owner(tcb_id);
+                    let ready = Self::arm_rings(&rx, &tx, interest, &mut arm_one, one_shot_id);
+                    return Some(ready);
+                }
                 let poll = narf_net::tcp_stack::poll_state(tcb_id);
                 // `tcp_poll`: readable is IN|RDNORM, writable OUT|WRNORM.
                 let live = (if poll.readable {
@@ -13124,14 +13156,8 @@ impl SocketFile {
         if !self.inet_connecting.load(Ordering::Acquire) {
             return None;
         }
-        let id = match &*self.state.lock() {
-            SocketState::InetWired { tcb_id, .. } | SocketState::Inet6Wired { tcb_id, .. } => {
-                *tcb_id
-            }
-            _ => {
-                self.inet_connecting.store(false, Ordering::Release);
-                return None;
-            }
+        let Some(id) = self.kernel_tcb_id() else {
+            return self.connected_within_host();
         };
         use narf_net::tcp_stack::ConnectStatus;
         Some(match narf_net::tcp_stack::connect_status(id) {
@@ -13217,28 +13243,17 @@ impl SocketFile {
         listener: Option<&Self>,
     ) -> Option<SocketOpResult> {
         let ns = self.net_ns_id();
-        let ours = self.options.lock().ip_fields();
-        let theirs = listener.map(|listener| listener.options.lock().ip_fields());
-        // `tcp_v4_rcv`, `tcp_v6_rcv`: the SYN and its answer arrive with the TTL
-        // that they leave with.
-        let v6 = to.is_ipv6();
-        let taken = theirs.is_none_or(|theirs| {
-            theirs.takes_from(ns, v6, &ours) && ours.takes_from(ns, v6, &theirs)
-        });
-        if taken && narf_net::tcp_stack::loopback_handshake_passes(ns, from, to, ours, theirs) {
+        let passes = self
+            .tcp_handshake_fields(to, listener)
+            .is_some_and(|(ours, theirs)| {
+                narf_net::tcp_stack::loopback_handshake_passes(ns, from, to, ours, theirs)
+            });
+        if passes {
             return None;
         }
-        let options = {
-            let o = self.options.lock();
-            narf_net::tcp_stack::ConnectOptions {
-                syn_retries: o.tcp_syncnt as u8,
-                priority: o.ext.priority,
-                ip: o.ip_fields(),
-                v6only: o.ipv6_v6only,
-                inet6: self.domain == AF_INET6,
-                refused: listener.is_none(),
-                ..Default::default()
-            }
+        let options = narf_net::tcp_stack::ConnectOptions {
+            refused: listener.is_none(),
+            ..self.tcp_unheard_options()
         };
         Some(
             match narf_net::tcp_stack::connect_unheard_in(ns, from, to, options) {
@@ -13246,6 +13261,37 @@ impl SocketFile {
                 Err(e) => SocketOpResult::Err(SockError::from_stack(e)),
             },
         )
+    }
+
+    /// What the headers of this socket and of `listener` say in a handshake within the
+    /// host with `to`. `None` when one of them takes no packet with the TTL that the
+    /// SYN or its answer leaves with, and so arrives with (`tcp_v4_rcv`,
+    /// `tcp_v6_rcv`).
+    fn tcp_handshake_fields(
+        &self,
+        to: core::net::SocketAddr,
+        listener: Option<&Self>,
+    ) -> Option<(IpFields, Option<IpFields>)> {
+        let (ns, v6) = (self.net_ns_id(), to.is_ipv6());
+        let ours = self.options.lock().ip_fields();
+        let theirs = listener.map(|listener| listener.options.lock().ip_fields());
+        let taken = theirs.is_none_or(|theirs| {
+            theirs.takes_from(ns, v6, &ours) && ours.takes_from(ns, v6, &theirs)
+        });
+        taken.then_some((ours, theirs))
+    }
+
+    /// What a connect of this host to itself has that nobody has answered yet.
+    fn tcp_unheard_options(&self) -> narf_net::tcp_stack::ConnectOptions {
+        let o = self.options.lock();
+        narf_net::tcp_stack::ConnectOptions {
+            syn_retries: o.tcp_syncnt as u8,
+            priority: o.ext.priority,
+            ip: o.ip_fields(),
+            v6only: o.ipv6_v6only,
+            inet6: self.domain == AF_INET6,
+            ..Default::default()
+        }
     }
 
     /// `__inet_stream_connect`'s SS_UNCONNECTED + TCP_CLOSE case: a fresh or

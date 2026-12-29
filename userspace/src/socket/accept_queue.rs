@@ -196,7 +196,7 @@ impl HalfOpen {
             return self.establish();
         }
         // `tcp_v4_syn_recv_sock`.
-        backlog::dropped(self.net_ns_id, true, 1);
+        backlog::dropped(self.net_ns_id, true);
         let ctl = narf_lib::sysctl::tcp::of(self.net_ns_id);
         if ctl.abort_on_overflow.is_on() {
             self.end.forgotten();
