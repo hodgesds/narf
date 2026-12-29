@@ -26,6 +26,7 @@ use crate::transport::{HciTransport, TransportError};
 
 /// mgmt commands (mgmt.h `MGMT_OP_*`).
 const SET_POWERED: u16 = 0x0005;
+const SET_DISCOVERABLE: u16 = 0x0006;
 const SET_CONNECTABLE: u16 = 0x0007;
 const SET_LE: u16 = 0x000d;
 const START_DISCOVERY: u16 = 0x0023;
@@ -397,6 +398,37 @@ fn smoke_pump_le_states_are_followed() -> TestResult {
     })
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_le_states_are_followed);
+
+/// Next to a link that leaves no room for an advertisement, SET_CONNECTABLE
+/// fails, as it would change that, and SET_DISCOVERABLE does not (Linux
+/// `hci_update_connectable_sync`, `hci_update_discoverable_sync`).
+fn smoke_pump_settings_next_to_a_link() -> TestResult {
+    run_fixture(|| {
+        let radio = Obedient::with_states([0; 8], [0; 8])?;
+        radio.set(SET_CONNECTABLE, &[1])?;
+        radio.set(SET_ADVERTISING, &[1])?;
+        radio.links(0x40, 1, PEER);
+        let _ = radio.sent();
+        // On, without a timeout.
+        radio.set(SET_DISCOVERABLE, &[1, 0, 0])?;
+        if radio.set(SET_CONNECTABLE, &[0]).is_ok() {
+            return Err("SET_CONNECTABLE did not say that it could not change all");
+        }
+        let advertises = |sent: &[Command]| {
+            sent.iter()
+                .any(|c| c.opcode == op::HCI_LE_SET_ADVERTISING_ENABLE)
+        };
+        if advertises(&radio.sent()) {
+            return Err("an advertisement was put next to the link");
+        }
+        radio.unlinks(0x40);
+        if !advertises(&radio.sent()) {
+            return Err("the advertisement did not go on after the link");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_settings_next_to_a_link);
 
 /// With SET_ADVERTISING on, a socket that connects has its peer come by a
 /// directed advertisement. The one to everybody goes on when the socket

@@ -718,6 +718,12 @@ fn set_mode(
             && !DISCOVERING.lock().contains_key(&index)
         {
             result = apply_advertising_with(index, new);
+            // SET_CONNECTABLE fails where the controller does not advertise
+            // next to its links (Linux `hci_update_connectable_sync`); the
+            // others leave the advertisement for the end of the link.
+            if bit != SETTING_CONNECTABLE && result == Err(STATUS_INVALID_PARAMS) {
+                result = Ok(());
+            }
         }
         if let Err(status) = result {
             return cmd_status(index, opcode, status);
@@ -2995,6 +3001,10 @@ fn set_bredr(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     .map(|_| ());
     if result.is_ok() && advertising_active(index) && !DISCOVERING.lock().contains_key(&index) {
         result = apply_advertising_with(index, new);
+        if result == Err(STATUS_INVALID_PARAMS) {
+            // The controller does not advertise next to its links.
+            result = Ok(());
+        }
     }
     if let Err(status) = result {
         return cmd_status(index, OP_SET_BREDR, status);
