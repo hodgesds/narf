@@ -1756,17 +1756,18 @@ below `net.ipv4.conf` and `net.ipv6.conf` go with it, and start afresh when it
 moves to another namespace or returns to the initial one.
 
 The settings of IPv4 on a device are `narf_lib::sysctl::ipv4_conf`'s, by the numbers of
-IPV4_DEVCONF_*; those that the stack obeys have a file below `net.ipv4.conf`. Each network
+IPV4_DEVCONF_*; each has a file below `net.ipv4.conf`. Each network
 namespace has its `all`, its `default` and its `lo`, and starts with what
 `net.core.devconf_inherit_init_net` says (`devinet_init_net`); `forwarding` for all, which
 is `ip_forward`, is written to its devices. A write to
 `conf.default` reaches those too whose value nobody has set, until they have an
 address (`devinet_copy_dflt_conf`, `ipv4_devconf_setall`). IFLA_AF_SPEC of a link message
 has all 33 in the nest of AF_INET, before that of AF_INET6, and a link request sets them
-after everything in the attribute has been checked (`netlink_route::af_spec`).
+after everything in the attribute has been checked (`netlink_route::af_spec`), each within
+its bounds (`inet_devconf_policy`).
 RTM_GETNETCONF for AF_INET (`netlink_route::netconf4`) answers for a device, `all` or
 `default`, and `RTNLGRP_IPV4_NETCONF` hears of `forwarding`, `rp_filter`, `proxy_arp` and
-`ignore_routes_with_linkdown` when a file changes them, and of a device that comes, gets
+`ignore_routes_with_linkdown` when a file or a link request changes them, and of a device that comes, gets
 another name or goes; a dump for no family has IPv4 and then IPv6. A device whose MTU is
 below 68 has no IPv4: its addresses and settings go.
 
