@@ -4279,7 +4279,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   `try_to_unmap` over every mapping). The reverse map names the owners. Each
   address space registers a swap batch and marks its page `Evicting`; a page
   that one of them has locked, pinned or used since the last look, or that has
-  more references than owners, stays for all of them. With every
+  more references than owners, as one that a fork child has not touched, stays
+  for all of them. With every
   owner's page marked the owners are settled: fork, mremap, munmap and mprotect
   wait, migration refuses the page, and a COW break of it is made again later.
   Then `swap_out_shared_owned` puts the same swap entry, one slot with a
@@ -4298,6 +4299,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   writable, unless it may have been written to since it was read: then it leaves the
   cache first (`swap_cache::before_sharing`). One that moves takes its slot, its node
   and the area it belongs to along.
+- ksmd merges a page that a fork child has not touched, or that is behind
+  `PROT_NONE`, without mapping it. The first keeps having no owner in the reverse
+  map, so who asks whether anybody has a merged page goes by its references.
 - A COW break removes a leaf that still maps the shared frame, and retires its
   translations, before it drops this owner's reference (`ptep_clear_flush`);
   `remap_page` or a fault then installs the private copy.

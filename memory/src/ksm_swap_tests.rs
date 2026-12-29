@@ -85,6 +85,16 @@ fn swap_out(spaces: &[&Arc<AddressSpace>], phys: PhysAddr) -> bool {
     gone
 }
 
+/// A fork of `parent` that has touched its pages: reclaim leaves one alone that a mapping
+/// has without a leaf.
+fn fork(parent: &AddressSpace) -> Result<Arc<AddressSpace>, TestResult> {
+    // SAFETY: the parent is a live, inactive address space.
+    let child = unsafe { parent.clone_for_fork() }.map_err(|_| TestResult::Fail("fork"))?;
+    // SAFETY: nobody else has the child yet.
+    unsafe { child.materialize() }.map_err(|_| TestResult::Fail("materialize"))?;
+    Ok(Arc::new(child))
+}
+
 /// One slot serves both, the frame is free at once, and each reads back what it had. They
 /// have nothing to do with each other, so each has a page of its own then, and ksmd merges
 /// them again.
@@ -143,9 +153,7 @@ fn smoke_ksm_page_comes_back_to_its_family() -> TestResult {
         let parent = space_with(ONE, &[0x72])?;
         let other = space_with(OTHER, &[0x72])?;
         let phys = merge(&[(&*parent, ONE), (&*other, OTHER)])?;
-        // SAFETY: the parent is a live, inactive address space.
-        let child = unsafe { parent.clone_for_fork() }.map_err(|_| TestResult::Fail("fork"))?;
-        let child = Arc::new(child);
+        let child = fork(&parent)?;
         ksm::fork(&parent, &child);
         check(cow::count(phys) == 3, "the child does not share the page")?;
         check(
@@ -257,9 +265,7 @@ fn merged_in_the_cache(byte: u8) -> Result<Family, TestResult> {
     // ksmd comes to this one first, so the page of the parent is the one that stays.
     let other = space_with(OTHER, &[byte])?;
     let parent = space_with(ONE, &[byte])?;
-    // SAFETY: the parent is a live, inactive address space.
-    let child = unsafe { parent.clone_for_fork() }.map_err(|_| TestResult::Fail("fork"))?;
-    let child = Arc::new(child);
+    let child = fork(&parent)?;
     check(
         swap_out(&[&parent, &child], frame(&parent, ONE)),
         "a page that a fork shares stayed",

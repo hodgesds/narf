@@ -334,6 +334,62 @@ fn smoke_ksm_empty_pages_share_the_zero_page() -> TestResult {
 }
 kernel_test_in!("memory/ksm", smoke_ksm_empty_pages_share_the_zero_page);
 
+/// Pages that a fork child has not touched are merged too, but nothing maps them for it. They
+/// count all the same, and the first access finds the merged page.
+fn smoke_ksm_untouched_pages_of_a_fork_child() -> TestResult {
+    const MERGED: u64 = BASE + PAGE;
+    const OTHER: u64 = BASE + 16 * PAGE;
+    let before = ksm::USE_ZERO_PAGES.swap(true, Ordering::Relaxed);
+    let result = with_ksm(|| {
+        let zero = ksm::stats().ksm_zero_pages;
+        let parent = space_with(BASE, &[0, 0x64])?;
+        let other = space_with(OTHER, &[0x64])?;
+        // SAFETY: the parent is a live, inactive address space.
+        let child = unsafe { parent.clone_for_fork() }.map_err(|_| TestResult::Fail("fork"))?;
+        let child = Arc::new(child);
+        ksm::fork(&parent, &child);
+        let has = |va| child.page_backing(VirtAddr::new(va)).map(|(_, phys)| phys);
+        let merged = || {
+            let page = mapped(&other, OTHER);
+            page.is_some_and(ksm::is_merged)
+                && mapped(&parent, MERGED) == page
+                && has(MERGED) == page
+                && ksm::stats().ksm_zero_pages == zero + 2
+        };
+        check(scan_until(6, merged), "the pages of the child stayed apart")?;
+        check(
+            has(MERGED).map(crate::frame::cow::count) == Some(3),
+            "three mappings have not three references",
+        )?;
+        check(
+            ksm::mm_stat(child.identity()).zero_pages == 1,
+            "ksm_stat leaves out a page that has no leaf",
+        )?;
+        for va in [BASE, MERGED] {
+            let at = VirtAddr::new(va);
+            let page = has(va).ok_or(TestResult::Fail("no page"))?;
+            check(
+                mapped(&child, va).is_none() && !crate::rmap::contains_owner(page, child.root, at),
+                "ksmd mapped a page that nobody asked for",
+            )?;
+            // SAFETY: the test's live root; the ordinary fault path.
+            unsafe { child.demand_alloc_page(at) }.map_err(|_| TestResult::Fail("a fault"))?;
+            check(
+                mapped(&child, va) == Some(page)
+                    && crate::rmap::contains_owner(page, child.root, at),
+                "the first access did not map the merged page",
+            )?;
+        }
+        check(
+            ksm::stats().ksm_zero_pages == zero + 2,
+            "a page counts twice once it is mapped",
+        )
+    });
+    ksm::USE_ZERO_PAGES.store(before, Ordering::Relaxed);
+    result
+}
+kernel_test_in!("memory/ksm", smoke_ksm_untouched_pages_of_a_fork_child);
+
 /// An address space that comes while a scan is on its way has its turn in the next one.
 fn smoke_ksm_new_space_waits_for_the_next_scan() -> TestResult {
     let pages = ksm::pages_to_scan();

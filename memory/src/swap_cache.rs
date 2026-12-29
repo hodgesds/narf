@@ -400,10 +400,11 @@ impl CachedPage {
         if is_here {
             return area.slots.is_at_home(self.entry.offset, place);
         }
-        // It left the cache meanwhile, and its home is not known any more.
+        // It left the cache meanwhile, and its home is not known any more. It can be the
+        // caller's if nobody else has it. Not everybody who does is in the reverse map.
         let merged = area.slots.is_merged(self.entry.offset);
         drop(swap);
-        !merged || crate::rmap::owner_count(self.phys) == 0
+        !merged || cow::count(self.phys) <= 1
     }
 
     /// Hand the reference over to a mapping, or to whoever keeps the page.
