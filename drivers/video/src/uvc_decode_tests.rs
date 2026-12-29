@@ -331,7 +331,7 @@ fn smoke_uvc_hwtimestamps_is_a_choice() -> TestResult {
     if host != Some(1_110_000_000) {
         return TestResult::Fail("by default the host's clock stamps the first packet");
     }
-    if !camera.is_some_and(|time| time.abs_diff(1_105_000_000) < 20_000) {
+    if camera.is_none_or(|time| time.abs_diff(1_105_000_000) >= 20_000) {
         return TestResult::Fail("hwtimestamps must use the camera's clock");
     }
     TestResult::Pass
