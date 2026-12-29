@@ -90,6 +90,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     raw_sock::remove_namespace(net_ns_id);
     icmp_sock::remove_namespace(net_ns_id);
     icmp_limit::remove_namespace(net_ns_id);
+    icmp_mib::remove_namespace(net_ns_id);
     ip_fragment::remove_namespace(net_ns_id);
     sk_mem::remove_namespace(net_ns_id);
     ip_output::remove_namespace(net_ns_id);
@@ -146,6 +147,7 @@ pub mod http2;
 mod icmp_answers_tests;
 mod icmp_ext4;
 pub mod icmp_limit;
+pub mod icmp_mib;
 pub mod icmp_probe;
 mod icmp_reply;
 pub mod icmp_sock;

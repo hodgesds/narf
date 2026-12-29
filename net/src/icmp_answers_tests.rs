@@ -200,3 +200,59 @@ fn an_error_about_a_packet_to_all_is_told() -> TestResult {
     })
 }
 kernel_test_in!("net/icmp", an_error_about_a_packet_to_all_is_told);
+
+/// `icmp_rcv`, `icmp_out_count`: what comes in and what is sent is counted, by its type too,
+/// and what is wrong once more.
+fn messages_are_counted_by_their_type() -> TestResult {
+    use crate::icmp_mib::snapshot_in;
+    const NET: u64 = 0x7636_0104;
+    const DEV: &str = "icmpans-d";
+    on_a_host(NET, DEV, || {
+        let get = |dst, message: &[u8]| arrives(DEV, dst, IP_PROTO_ICMP, &[], message);
+        let echo = message(8, 0, [0, 7, 0, 1], b"narf");
+        get(OWN, &echo);
+        let now = snapshot_in(NET);
+        if (now.in_msgs, now.in_errors, now.out_msgs) != (1, 0, 1)
+            || now.types != [(8, 1), (0x100, 1)]
+        {
+            return Err("an echo request and its answer are not counted");
+        }
+        let mut wrong = echo.clone();
+        wrong[2] ^= 1;
+        get(OWN, &wrong);
+        let now = snapshot_in(NET);
+        if (now.in_msgs, now.in_errors, now.in_csum_errors) != (2, 1, 1) || now.types[0].1 != 1 {
+            return Err("a wrong checksum is not counted");
+        }
+        // Too short, to all, of an unknown type, about nothing, and about a socket that is
+        // not there. A Router Advertisement is no error.
+        let mut quoted = [0; 28];
+        quoted[0] = 0x45;
+        quoted[9] = 17;
+        quoted[12..16].copy_from_slice(&OWN);
+        quoted[16..20].copy_from_slice(&PEER);
+        quoted[21] = 9;
+        for (dst, wrong) in [
+            (OWN, &message(8, 0, [0; 4], &[])[..4]),
+            (TO_ALL, &echo[..]),
+            (OWN, &message(19, 0, [0; 4], &[])[..]),
+            (OWN, &message(3, 1, [0; 4], &quoted[..20])[..]),
+            (OWN, &message(3, 1, [0; 4], &quoted)[..]),
+            (OWN, &message(9, 0, [0; 4], &[])[..]),
+        ] {
+            get(dst, wrong);
+        }
+        let now = snapshot_in(NET);
+        if (now.in_msgs, now.in_errors, now.in_csum_errors, now.out_msgs) != (8, 6, 1, 1) {
+            return Err("messages that are wrong are not counted");
+        }
+        if now.types != [(3, 2), (8, 2), (9, 1), (19, 1), (0x100, 1)] {
+            return Err("messages are not counted by their type");
+        }
+        if !snapshot_in(NET + 0x1000).types.is_empty() {
+            return Err("another namespace counts them too");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/icmp", messages_are_counted_by_their_type);

@@ -7,6 +7,7 @@
 
 use narf_lib::sysctl::ipv4_net::{is_on, NetKey};
 
+use crate::icmp_mib::{count, Count};
 use crate::icmp_sock::{finish_output, raw, EchoRxMeta, EchoSendOpts};
 use crate::iface;
 use crate::ip_output::{self, IP_PMTUDISC_DONT};
@@ -67,6 +68,7 @@ impl Question<'_> {
             return;
         };
         let Some(asked) = asked.first_chunk::<4>() else {
+            count(self.net_ns_id, Count::InErrors);
             return;
         };
         let now = since_midnight_ms(crate::sock_tstamp::now_real_ns()).to_be_bytes();
@@ -126,12 +128,12 @@ impl Question<'_> {
         // The socket that ICMP sends by has IP_PMTUDISC_DONT (`icmp_sk_init`): no DF, an ID
         // from `__ip_select_ident`, and fragments when the echoed payload exceeds the MTU.
         let mtu = ip_output::fragsize(IP_PMTUDISC_DONT, dev.mtu);
-        if ip_output::append_check(IP_PMTUDISC_DONT, mtu, icmp_len).is_err() {
-            return;
-        }
-        let Ok(wire_len) = u16::try_from(ip_total) else {
+        let fits = ip_output::append_check(IP_PMTUDISC_DONT, mtu, icmp_len).is_ok();
+        let Some(wire_len) = u16::try_from(ip_total).ok().filter(|_| fits) else {
+            count(net_ns_id, Count::OutErrors);
             return;
         };
+        crate::icmp_mib::sent(net_ns_id, head[0]);
         let frame_len = ETH_HDR_LEN + ip_total;
         // A reply to a resolved neighbour that leaves whole is built straight in
         // a buffer of the zero-copy pool of the queue the driver picks.

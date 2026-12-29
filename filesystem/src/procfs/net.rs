@@ -241,33 +241,14 @@ pub struct SnmpMib {
     pub icmp_in_msgs: u64,
     pub icmp_in_errors: u64,
     pub icmp_in_csum_errors: u64,
-    pub icmp_in_dest_unreachs: u64,
-    pub icmp_in_time_excds: u64,
-    pub icmp_in_parm_probs: u64,
-    pub icmp_in_src_quenchs: u64,
-    pub icmp_in_redirects: u64,
-    pub icmp_in_echos: u64,
-    pub icmp_in_echo_reps: u64,
-    pub icmp_in_timestamps: u64,
-    pub icmp_in_timestamp_reps: u64,
-    pub icmp_in_addr_masks: u64,
-    pub icmp_in_addr_mask_reps: u64,
     pub icmp_out_msgs: u64,
     pub icmp_out_errors: u64,
     /// Messages that the host had sent enough of, and their destination.
     pub icmp_out_rate_limit_global: u64,
     pub icmp_out_rate_limit_host: u64,
-    pub icmp_out_dest_unreachs: u64,
-    pub icmp_out_time_excds: u64,
-    pub icmp_out_parm_probs: u64,
-    pub icmp_out_src_quenchs: u64,
-    pub icmp_out_redirects: u64,
-    pub icmp_out_echos: u64,
-    pub icmp_out_echo_reps: u64,
-    pub icmp_out_timestamps: u64,
-    pub icmp_out_timestamp_reps: u64,
-    pub icmp_out_addr_masks: u64,
-    pub icmp_out_addr_mask_reps: u64,
+    /// How many messages of a type came in, and from 256 on were sent, for those types that
+    /// there were any of (`icmpmsg_mib`).
+    pub icmp_types: Vec<(u16, u64)>,
 
     // TCP (15 standard MIB counters)
     pub tcp_rto_algorithm: u64,
@@ -1264,6 +1245,70 @@ fn render_igmp(namespace: u64) -> Vec<u8> {
     s.into_bytes()
 }
 
+/// `icmpmibmap`: the types of ICMP messages that have a name.
+const ICMP_TYPES: [(&str, u16); 11] = [
+    ("DestUnreachs", 3),
+    ("TimeExcds", 11),
+    ("ParmProbs", 12),
+    ("SrcQuenchs", 4),
+    ("Redirects", 5),
+    ("Echos", 8),
+    ("EchoReps", 0),
+    ("Timestamps", 13),
+    ("TimestampReps", 14),
+    ("AddrMasks", 17),
+    ("AddrMaskReps", 18),
+];
+/// Where the messages that were sent begin among [`SnmpMib::icmp_types`].
+const ICMP_SENT: u16 = 0x100;
+
+/// `icmp_put`: the lines `Icmp`.
+fn icmp_put(s: &mut String, m: &SnmpMib) {
+    use core::fmt::Write as _;
+    let of = |kind: u16| {
+        let found = m.icmp_types.iter().find(|(own, _)| *own == kind);
+        found.map_or(0, |(_, n)| *n)
+    };
+    s.push_str("Icmp: InMsgs InErrors InCsumErrors");
+    for (name, _) in ICMP_TYPES {
+        let _ = write!(s, " In{name}");
+    }
+    s.push_str(" OutMsgs OutErrors OutRateLimitGlobal OutRateLimitHost");
+    for (name, _) in ICMP_TYPES {
+        let _ = write!(s, " Out{name}");
+    }
+    let (msgs, errors, csum) = (m.icmp_in_msgs, m.icmp_in_errors, m.icmp_in_csum_errors);
+    let _ = write!(s, "\nIcmp: {msgs} {errors} {csum}");
+    for (_, kind) in ICMP_TYPES {
+        let _ = write!(s, " {}", of(kind));
+    }
+    let (msgs, errors) = (m.icmp_out_msgs, m.icmp_out_errors);
+    let (global, host) = (m.icmp_out_rate_limit_global, m.icmp_out_rate_limit_host);
+    let _ = write!(s, " {msgs} {errors} {global} {host}");
+    for (_, kind) in ICMP_TYPES {
+        let _ = write!(s, " {}", of(ICMP_SENT | kind));
+    }
+    s.push('\n');
+}
+
+/// `icmpmsg_put`: a line of names and one of values for each 16 types that there were
+/// messages of.
+fn icmpmsg_put(s: &mut String, types: &[(u16, u64)]) {
+    use core::fmt::Write as _;
+    for line in types.chunks(16) {
+        s.push_str("IcmpMsg:");
+        for (kind, _) in line {
+            let way = if kind & ICMP_SENT == 0 { "In" } else { "Out" };
+            let _ = write!(s, " {way}Type{}", kind & 0xff);
+        }
+        s.push_str("\nIcmpMsg:");
+        for (_, n) in line {
+            let _ = write!(s, " {n}");
+        }
+        s.push('\n');
+    }
+}
+
 fn render_snmp(namespace: u64) -> Vec<u8> {
     use core::fmt::Write as _;
     let m = snmp_snapshot(namespace);
@@ -1296,44 +1341,8 @@ fn render_snmp(namespace: u64) -> Vec<u8> {
         m.ip_frag_fails,
         m.ip_frag_creates,
     );
-    // ICMP MIB
-    let _ = writeln!(
-        s,
-        "Icmp: InMsgs InErrors InCsumErrors InDestUnreachs InTimeExcds InParmProbs InSrcQuenchs InRedirects InEchos InEchoReps InTimestamps InTimestampReps InAddrMasks InAddrMaskReps OutMsgs OutErrors OutRateLimitGlobal OutRateLimitHost OutDestUnreachs OutTimeExcds OutParmProbs OutSrcQuenchs OutRedirects OutEchos OutEchoReps OutTimestamps OutTimestampReps OutAddrMasks OutAddrMaskReps",
-    );
-    let _ = writeln!(
-        s,
-        "Icmp: {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
-        m.icmp_in_msgs,
-        m.icmp_in_errors,
-        m.icmp_in_csum_errors,
-        m.icmp_in_dest_unreachs,
-        m.icmp_in_time_excds,
-        m.icmp_in_parm_probs,
-        m.icmp_in_src_quenchs,
-        m.icmp_in_redirects,
-        m.icmp_in_echos,
-        m.icmp_in_echo_reps,
-        m.icmp_in_timestamps,
-        m.icmp_in_timestamp_reps,
-        m.icmp_in_addr_masks,
-        m.icmp_in_addr_mask_reps,
-        m.icmp_out_msgs,
-        m.icmp_out_errors,
-        m.icmp_out_rate_limit_global,
-        m.icmp_out_rate_limit_host,
-        m.icmp_out_dest_unreachs,
-        m.icmp_out_time_excds,
-        m.icmp_out_parm_probs,
-        m.icmp_out_src_quenchs,
-        m.icmp_out_redirects,
-        m.icmp_out_echos,
-        m.icmp_out_echo_reps,
-        m.icmp_out_timestamps,
-        m.icmp_out_timestamp_reps,
-        m.icmp_out_addr_masks,
-        m.icmp_out_addr_mask_reps,
-    );
+    icmp_put(&mut s, &m);
+    icmpmsg_put(&mut s, &m.icmp_types);
     // TCP MIB — 15 standard counters per RFC 1213.
     let _ = writeln!(
         s,
@@ -2192,6 +2201,44 @@ fn smoke_snmp_icmp_has_the_limits_of_its_messages() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/net",
     smoke_snmp_icmp_has_the_limits_of_its_messages
+);
+
+/// `icmp_put`, `icmpmsg_put`: a type with a name is counted under it, and each type that there
+/// were messages of by its number, 16 of them on a line.
+fn snmp_has_icmp_messages_by_their_type() -> TestResult {
+    let mut mib = SnmpMib {
+        icmp_in_msgs: 5,
+        icmp_out_msgs: 3,
+        icmp_types: alloc::vec![(0, 1), (8, 4), (ICMP_SENT, 3)],
+        ..SnmpMib::default()
+    };
+    let mut lines = String::new();
+    icmp_put(&mut lines, &mib);
+    let wanted = "\nIcmp: 5 0 0 0 0 0 0 0 4 1 0 0 0 0 3 0 0 0 0 0 0 0 0 0 3 0 0 0 0\n";
+    if !lines.ends_with(wanted) {
+        return TestResult::Fail("a type of ICMP messages is not under its name");
+    }
+    lines.clear();
+    icmpmsg_put(&mut lines, &mib.icmp_types);
+    if lines != "IcmpMsg: InType0 InType8 OutType0\nIcmpMsg: 1 4 3\n" {
+        return TestResult::Fail("ICMP messages are not counted by their type");
+    }
+    mib.icmp_types = (0..17).map(|kind| (kind, 1)).collect();
+    lines.clear();
+    icmpmsg_put(&mut lines, &mib.icmp_types);
+    if lines.lines().count() != 4 || !lines.ends_with("IcmpMsg: InType16\nIcmpMsg: 1\n") {
+        return TestResult::Fail("more than 16 types are on a line");
+    }
+    lines.clear();
+    icmpmsg_put(&mut lines, &[]);
+    if !lines.is_empty() {
+        return TestResult::Fail("there are lines without messages");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/net",
+    snmp_has_icmp_messages_by_their_type
 );
 
 /// The lines are those of Linux, to the space.

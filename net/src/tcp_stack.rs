@@ -1390,7 +1390,8 @@ pub fn signal_icmp_error(
     );
 }
 
-/// `dif` is the device the error arrived on, 0 if that is not known.
+/// `dif` is the device the error arrived on, 0 if that is not known. Returns whether there is
+/// such a connection.
 #[allow(clippy::too_many_arguments)]
 pub fn signal_icmp_error_in(
     net_ns_id: u64,
@@ -1402,7 +1403,7 @@ pub fn signal_icmp_error_in(
     icmp_type: u8,
     icmp_code: u8,
     seq: u32,
-) {
+) -> bool {
     crate::tcp::core::signal_icmp_error_in(
         net_ns_id,
         dif,
@@ -1413,7 +1414,7 @@ pub fn signal_icmp_error_in(
         icmp_type,
         icmp_code,
         seq,
-    );
+    )
 }
 
 // ── Timers ──────────────────────────────────────────────────────

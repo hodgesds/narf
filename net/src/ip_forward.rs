@@ -581,6 +581,7 @@ pub(crate) fn send_icmp_error(tell: &Tell<'_>, icmp_body: Vec<u8>) {
     frame[ETH_HDR_LEN + 1] = tos;
     crate::pkt::set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + MIN_HDR]);
     frame[ETH_HDR_LEN + MIN_HDR..].copy_from_slice(&icmp_body);
+    crate::icmp_mib::sent(net_ns_id, kind);
     // `icmp_push_reply`: the error passes LOCAL_OUT and POST_ROUTING as one of the
     // flow that it is about (`nf_ct_attach`), so it is translated with that.
     let verdict = crate::tcp_stack::nf_tx_filter_ct_in(

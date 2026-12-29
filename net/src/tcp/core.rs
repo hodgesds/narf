@@ -10264,7 +10264,8 @@ pub fn signal_icmp_error(
 }
 
 /// [`signal_icmp_error`] in a namespace, for an error that arrived on the
-/// device `dif` (`inet_iif` in `tcp_v4_err`), 0 if that is not known.
+/// device `dif` (`inet_iif` in `tcp_v4_err`), 0 if that is not known. Returns whether there
+/// is such a connection.
 #[allow(clippy::too_many_arguments)]
 pub fn signal_icmp_error_in(
     net_ns_id: u64,
@@ -10276,46 +10277,47 @@ pub fn signal_icmp_error_in(
     icmp_type: u8,
     icmp_code: u8,
     seq: u32,
-) {
+) -> bool {
     let key = conn_key(net_ns_id, remote_ip, remote_port, local_ip, local_port);
     let Some(arc) = conn_index_on(key, dif) else {
-        return;
+        return false;
     };
     let err = match icmp_type {
-        ICMP_REDIRECT | ICMP_SOURCE_QUENCH => return,
+        ICMP_REDIRECT | ICMP_SOURCE_QUENCH => return true,
         ICMP_PARAMETERPROB => errno::EPROTO,
         ICMP_DEST_UNREACH => {
             if icmp_code > NR_ICMP_UNREACH || icmp_code == ICMP_FRAG_NEEDED {
-                return;
+                return true;
             }
             ICMP_UNREACH_ERRNO[icmp_code as usize]
         }
         ICMP_TIME_EXCEEDED => errno::EHOSTUNREACH,
-        _ => return,
+        _ => return true,
     } as i32;
     apply_icmp_error(&arc, err, seq);
+    true
 }
 
 /// `tcp_v4_err` for ICMP_REDIRECT: a gateway tells of a better one for a segment with the
 /// sequence number `seq` that went from the first of `ends` to the second. The connection
 /// that has sent it, and is still about that number, goes by the new gateway
-/// (`ip_do_redirect`).
+/// (`ip_do_redirect`). Returns whether there is one.
 pub(crate) fn redirected(
     net_ns_id: u64,
     dif: u32,
     ends: (([u8; 4], u16), ([u8; 4], u16)),
     seq: u32,
     said: &crate::route::redirect::Redirect<'_>,
-) {
+) -> bool {
     let (local, peer) = ends;
     let key = conn_key(net_ns_id, peer.0, peer.1, local.0, local.1);
     let Some(arc) = conn_index_on(key, dif) else {
-        return;
+        return false;
     };
     let way = {
         let t = arc.lock();
         if t.state == TcpState::Closed || !(seq_geq(seq, t.snd_una) && seq_leq(seq, t.snd_nxt)) {
-            return;
+            return true;
         }
         way_of(&t)
     };
@@ -10326,7 +10328,7 @@ pub(crate) fn redirected(
         ..flow4(&way, local, peer)
     };
     let Some(gateway) = crate::route::redirect::heard(&flow, said) else {
-        return;
+        return true;
     };
     let mut t = arc.lock();
     if t.nexthop == said.from {
@@ -10335,6 +10337,7 @@ pub(crate) fn redirected(
         t.egress = None;
         t.tx_bind = None;
     }
+    true
 }
 
 /// Apply an ICMPv6 error about one of our IPv6 TCP segments to its

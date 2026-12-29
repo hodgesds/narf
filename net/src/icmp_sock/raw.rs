@@ -145,6 +145,18 @@ pub fn send(
         set_ipv4_checksum(ip);
         ip[IPV4_HDR_LEN..].copy_from_slice(data);
     }
+    if matches!(protocol, Protocol::Icmp) {
+        // `raw_send_hdrinc` counts a message with a whole header, `__ip_make_skb` any.
+        let header = if options.hdrincl {
+            usize::from(ip[0] & 15) * 4
+        } else {
+            IPV4_HDR_LEN
+        };
+        let message = &ip[header..];
+        if !options.hdrincl || message.len() >= ICMP_ECHO_HDR_LEN {
+            crate::icmp_mib::sent(ns, message.first().copied().unwrap_or(0));
+        }
+    }
     // `ipv4_conntrack_defrag`: the caller's own fragments are reassembled
     // before they are tracked, and leave as fragments again.
     let mut frag_max_size = 0;

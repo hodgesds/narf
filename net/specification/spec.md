@@ -5365,7 +5365,9 @@ References (public-only, all IETF documents):
   network namespace answers, its own `icmp_echo_ignore_all` and
   `icmp_echo_ignore_broadcasts` say; what else is sent to many hosts at once is
   an error. Without `icmp_ignore_bogus_error_responses`, an error about a packet to all
-  hosts of a subnet is logged and reaches no socket.
+  hosts of a subnet is logged and reaches no socket. `icmp_mib` counts the messages of a
+  namespace, by their type too, for the lines `Icmp` and `IcmpMsg` of
+  `/proc/net/snmp`.
   With `fwmark_reflect` of its family an error or echo reply is routed by the
   mark that the hooks left the packet with. RX answers Echo Requests
   (RFC 4443 §2.2 source rules) and solicited NS→NA replies (RFC 4861
