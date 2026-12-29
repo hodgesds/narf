@@ -37,6 +37,9 @@ pub(crate) struct Facts {
 /// `HCI_MAX_ADV_INSTANCES`).
 pub(super) const MAX_INSTANCES: u8 = 5;
 
+/// The most advertising sets that a controller can have (§7.8.58).
+const MAX_SETS: u8 = 0xF0;
+
 impl Default for Facts {
     fn default() -> Self {
         Self {
@@ -113,7 +116,7 @@ pub(super) fn learn(index: u16) -> Facts {
             &[],
         );
         if let Ok([_, sets, ..]) = sets.as_deref() {
-            facts.adv_sets = *sets;
+            facts.adv_sets = (*sets).min(MAX_SETS);
         }
     } else {
         let power = issue(index, op::HCI_LE_READ_ADVERTISING_CHANNEL_TX_POWER, &[]);
