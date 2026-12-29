@@ -7112,12 +7112,11 @@ fn smoke_irq_wait_resolves_when_already_fired() -> TestResult {
     }
 
     narf_scheduler::spawn_stackful(waiter());
-    // The waiter must resolve with an IRQ that fires once it waits. A round
-    // may run other tasks before it, or it may start on another CPU, so an
-    // IRQ fires in each round.
-    for _ in 0..64 {
-        narf_scheduler::poll_one_round();
-        narf_interrupts::dispatch::on_irq(VECTOR);
+    // Poll once to register the waker.
+    narf_scheduler::poll_one_round();
+    // Now fire one more IRQ — waiter must resolve.
+    narf_interrupts::dispatch::on_irq(VECTOR);
+    for _ in 0..16 {
         narf_scheduler::poll_one_round();
         if DONE.load(Ordering::Acquire) {
             break;
