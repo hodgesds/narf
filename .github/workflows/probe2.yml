@@ -31,7 +31,8 @@ jobs:
       - run: |
           gh run download 52437174660 --name hz-kernel --dir k &
           (sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends cpio qemu-user qemu-system-data busybox-static >/dev/null 2>&1) &
-          (pip install -q playwright; python3 -m playwright install --with-deps chromium >/dev/null 2>&1) &
           wait
+          pip install -q playwright
+          python3 -m playwright install --with-deps chromium >/dev/null 2>&1
           python3 packaging/qemu-wasm/build.py --kernel k/narf-frame --busybox /bin/busybox --output site
           python3 -u demo-probe/speed.py site ${{ matrix.scale }} 240 hz=${{ matrix.hz }}
