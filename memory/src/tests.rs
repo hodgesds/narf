@@ -1512,15 +1512,23 @@ fn smoke_paging_scatter_range_maps_present_and_skips_lazy() -> TestResult {
     }
     #[cfg(feature = "kernel-test")]
     let walks_before = __range_pt_walks_for_test();
+    let mut installed = 0;
     // SAFETY: permission-only rewrite of the same isolated-root backing.
     if unsafe {
-        rewrite_4kb_scatter_range(pml4, base, &backing, |_, _| {
-            PtFlags::USER | PtFlags::NO_EXEC
-        })
+        rewrite_4kb_scatter_range(
+            pml4,
+            base,
+            &backing,
+            |_, _| PtFlags::USER | PtFlags::NO_EXEC,
+            |_| installed += 1,
+        )
     }
     .is_err()
     {
         return TestResult::Fail("scatter range permission rewrite failed");
+    }
+    if installed != 0 {
+        return TestResult::Fail("scatter rewrite reported a leaf that was there");
     }
     #[cfg(feature = "kernel-test")]
     {
@@ -1702,15 +1710,21 @@ fn smoke_aarch64_paging_scatter_and_range_unmap() -> TestResult {
             return TestResult::Fail("aarch64 scatter translation mismatch");
         }
     }
+    let (mut cleared, mut installed) = (0u32, 0u32);
     let barriers_before_rewrite = __batch_barrier_counts_for_test();
     let walks_before_rewrite = __range_l3_walks_for_test();
     // SAFETY: this is a permission-only replacement of the same live backing
     // in the isolated root. The helper must perform one break-before-make
     // transaction for both present leaves while preserving the lazy hole.
     if unsafe {
-        crate::aarch64::paging::rewrite_4kb_scatter_range(root, base, &backing, |_, _| {
-            PtFlags::AP_RO_EL0 | PtFlags::UXN | PtFlags::PXN
-        })
+        crate::aarch64::paging::rewrite_4kb_scatter_range(
+            root,
+            base,
+            &backing,
+            |_, _| PtFlags::AP_RO_EL0 | PtFlags::UXN | PtFlags::PXN,
+            |page| cleared |= 1 << page,
+            |page| installed |= 1 << page,
+        )
     }
     .is_err()
     {
@@ -1719,6 +1733,13 @@ fn smoke_aarch64_paging_scatter_and_range_unmap() -> TestResult {
         // SAFETY: no CPU has ever installed this isolated root.
         unsafe { free_user_ttbr0_tree(root) };
         return TestResult::Fail("aarch64 scatter permission rewrite failed");
+    }
+    if (cleared, installed) != (0b101, 0b101) {
+        // SAFETY: cleanup of a root never installed in TTBR0.
+        let _ = unsafe { unmap_4kb_range(root, base, 3) };
+        // SAFETY: no CPU has ever installed this isolated root.
+        unsafe { free_user_ttbr0_tree(root) };
+        return TestResult::Fail("aarch64 rewrite did not report the leaves it replaced");
     }
     let barriers_after_rewrite = __batch_barrier_counts_for_test();
     if barriers_after_rewrite.0 != barriers_before_rewrite.0 + 1
