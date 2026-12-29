@@ -1303,8 +1303,10 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   `uvc_status.c`) says there when a control has another value. The kernel listens
   until the camera is gone (`uvc_status::listen`), for the built-in driver at its
   controller, and for a module on the USB device that it was offered, whose
-  endpoint is configured before the module carries its first request. While a node
-  is open
+  endpoint is configured before the module carries its first request. A camera that
+  leaves its button to the host has it as an input device with `KEY_CAMERA`
+  (`drivers/usb/src/uvc_button.rs`, `uvc_input_init`), which goes with the camera
+  and has events while a node is open. While a node is open
   `v4l2_ioctl::control_changed` sends the events of `uvc_ctrl_status_event`: for
   controls that depend on it, then for the control itself, which the file that set
   it does not get.

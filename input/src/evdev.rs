@@ -339,6 +339,7 @@ pub mod key {
     pub const KEY_STOPCD: u16 = 166;
     pub const KEY_BRIGHTNESSDOWN: u16 = 224;
     pub const KEY_BRIGHTNESSUP: u16 = 225;
+    pub const KEY_CAMERA: u16 = 212;
     pub const KEY_SEARCH: u16 = 217;
 }
 

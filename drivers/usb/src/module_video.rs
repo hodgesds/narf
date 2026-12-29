@@ -51,7 +51,8 @@
 //!   The payload headers go to the metadata node (`narf_usb_video_header`).
 //! * **Status.** The kernel also listens to the status endpoint of the camera
 //!   ([`crate::uvc_status`]), which the module has no use for: it configures the
-//!   endpoint before it has the module carry the first request.
+//!   endpoint before it has the module carry the first request. The button of the
+//!   camera is an input device of the kernel ([`crate::uvc_button`]).
 //! * **Teardown.** Retiring the module's USB context (detach, declined
 //!   probe, unload) withdraws the node.
 //!
@@ -80,6 +81,7 @@ use narf_drivers_video::v4l2_ioctl::{
 use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
 
 use crate::device::USBDevice;
+use crate::uvc_button::Button;
 use crate::uvc_probe::StreamingInterface;
 use crate::xhci::EndpointConfig;
 
@@ -301,6 +303,9 @@ pub(crate) fn register(
         Vec::new()
     };
     let status = device.usb.clone().zip(endpoint(camera).filter(|_| alone));
+    let button = status
+        .as_ref()
+        .and_then(|_| Button::of(device.place, config, control));
     push_port(Port {
         camera: control,
         opening: !all.is_empty(),
@@ -330,7 +335,7 @@ pub(crate) fn register(
                 control,
                 device,
             };
-            narf_scheduler::spawn(crate::uvc_status::listen(camera, endpoint));
+            narf_scheduler::spawn(crate::uvc_status::listen(camera, endpoint, button));
         }
         let pipe = RelayPipe::new(node);
         let msxu = crate::uvc_xu::has_msxu_metadata(&pipe, &own_units).await;

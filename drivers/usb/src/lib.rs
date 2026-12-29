@@ -100,6 +100,7 @@ pub mod usbdev;
 mod usbdev_tests;
 pub mod usbfs;
 pub mod uvc;
+mod uvc_button;
 pub mod uvc_ctrl;
 mod uvc_names;
 mod uvc_params;

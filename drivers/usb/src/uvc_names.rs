@@ -37,7 +37,7 @@ fn fit(mut text: String) -> String {
 
 /// `uvc_device::name`: the product, and what the function of the interface, or
 /// the interface itself, is called.
-fn name(device: &UsbDev, config: &[u8], vc_iface: u8) -> String {
+pub(crate) fn name(device: &UsbDev, config: &[u8], vc_iface: u8) -> String {
     let mut name = match &device.product {
         Some(product) => fit(product.clone()),
         None => format!(

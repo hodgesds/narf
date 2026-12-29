@@ -3,7 +3,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The status endpoint of a camera: an interrupt endpoint of its VideoControl
-//! interface, at which it says that one of its controls has another value.
+//! interface, at which it says that one of its controls has another value or that
+//! its button is pressed.
 //!
 //! Linux reference: `drivers/media/usb/uvc/uvc_status.c`, `uvc_parse_control` in
 //! `uvc_driver.c` and `uvc_ctrl_status_event` in `uvc_ctrl.c`.
@@ -18,6 +19,7 @@ use narf_drivers_video::uvc::{route_control, ControlId};
 use narf_drivers_video::v4l2_ioctl::control_changed;
 
 use crate::device::USBDevice;
+use crate::uvc_button::Button;
 use crate::xhci::{EndpointConfig, EndpointKind};
 
 /// `struct uvc_status`: type, originator, event, selector, attribute, and up to
@@ -27,6 +29,8 @@ const MAX_VALUE: usize = 11;
 
 /// `UVC_STATUS_TYPE_CONTROL`.
 const TYPE_CONTROL: u8 = 1;
+/// `UVC_STATUS_TYPE_STREAMING`.
+const TYPE_STREAMING: u8 = 2;
 /// `UVC_CTRL_VALUE_CHANGE`.
 const VALUE_CHANGE: u8 = 0;
 
@@ -102,6 +106,15 @@ fn changed_control(status: &[u8]) -> Option<(u8, u8, [u8; MAX_VALUE])> {
     Some((unit, selector, data))
 }
 
+/// `uvc_event_streaming`: whether the button is down, if `status` says that. The other
+/// events of a stream are errors, of which nobody hears.
+fn button_state(status: &[u8]) -> Option<bool> {
+    match *status {
+        [kind, _, 0, state, ..] if kind & 0x0f == TYPE_STREAMING => Some(state != 0),
+        _ => None,
+    }
+}
+
 /// Tell the files of `/dev/video<node>` what `status` says. `bound` has the
 /// camera's controls with their lengths, and `units` the ids of its Processing
 /// Unit and Camera Terminal.
@@ -140,8 +153,9 @@ pub(crate) trait Camera: Send + Sync {
 pub(crate) type BoundControls = (Vec<(ControlId, u8)>, (u8, u8));
 
 /// Listen to `camera` at `endpoint` until it is gone. While nobody has its nodes
-/// open, what it says is of no interest (`uvc_status_get`).
-pub(crate) async fn listen(camera: impl Camera, endpoint: EndpointConfig) {
+/// open, what it says is of no interest (`uvc_status_get`). Its `button`, if it has
+/// one, is an input device as long as the camera is there.
+pub(crate) async fn listen(camera: impl Camera, endpoint: EndpointConfig, button: Option<Button>) {
     let mut errors = 0;
     let mut opened = false;
     while errors < MAX_ERRORS {
@@ -163,6 +177,10 @@ pub(crate) async fn listen(camera: impl Camera, endpoint: EndpointConfig) {
             Ok(Some(len)) => {
                 errors = 0;
                 let len = len.min(STATUS_LEN);
+                let state = button_state(&status[..len]).filter(|_| used);
+                if let (Some(button), Some(down)) = (&button, state) {
+                    button.report(down);
+                }
                 for node in nodes.into_iter().filter(|_| used) {
                     if let Some((bound, units)) = camera.controls(node) {
                         handle(node, &status[..len], &bound, units).await;
@@ -177,6 +195,10 @@ pub(crate) async fn listen(camera: impl Camera, endpoint: EndpointConfig) {
                 narf_time::sleep_ms(100).await;
             }
         }
+    }
+    // A camera that says nothing any more keeps its button.
+    while button.is_some() && camera.nodes().is_some() {
+        narf_time::sleep_ms(100).await;
     }
     camera.close(endpoint.dci()).await;
 }
@@ -354,7 +376,7 @@ mod tests {
                 said: &said,
                 opened: &opened,
             };
-            narf_scheduler::block_on_spin(listen(camera, endpoint));
+            narf_scheduler::block_on_spin(listen(camera, endpoint, None));
             let counts = *opened.lock();
             let shown = get_device(node).map(|dev| dev.lock().controls[0].value);
             (counts, shown)
@@ -392,6 +414,17 @@ mod tests {
         let long = [1, 2, 0, 2, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
         if changed_control(&long).map(|(_, _, data)| data[10]) != Some(11) {
             return TestResult::Fail("a value has up to 11 bytes");
+        }
+        let states = [
+            &[2, 1, 0, 1][..],
+            &[0xf2, 1, 0, 0],
+            // An error, too short, and of a control.
+            &[2, 1, 1, 1],
+            &[2, 1, 0],
+            &[1, 1, 0, 1],
+        ];
+        if states.map(button_state) != [Some(true), Some(false), None, None, None] {
+            return TestResult::Fail("the state of the button should be told");
         }
         let others: [&[u8]; 7] = [
             &[],

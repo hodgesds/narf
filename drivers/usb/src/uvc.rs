@@ -1681,8 +1681,11 @@ pub async fn try_bind_video_already_addressed(
         if let Some(endpoint) = status {
             // Before anybody streams, which configures endpoints too.
             let _ = xhci_dev.configure_endpoints(slot_id, &[endpoint]).await;
+            let place = (xhci_dev.id(), slot_id);
+            let button = bound.first();
+            let button = button.and_then(|b| crate::uvc_button::Button::of(place, cfg, b.1));
             let camera = ListenedCamera(nodes);
-            narf_scheduler::spawn(crate::uvc_status::listen(camera, endpoint));
+            narf_scheduler::spawn(crate::uvc_status::listen(camera, endpoint, button));
         }
     }
     first.ok_or(UvcError::NoStreamingEndpoint)
