@@ -23,6 +23,8 @@
 //!   lists used by the V4L2 surface.
 //! - [`probe`] — USB class 0x0E detection; walks config descriptor to locate
 //!   VC and VS interfaces and their class-specific descriptor blobs.
+//! - [`topology`] — the cameras of a configuration, their chains of units and
+//!   terminals, and what each of them streams.
 //! - [`payload`] — UVC payload header decoder (BFH byte) and frame
 //!   reassembler (FID/EOF state machine).
 //! - [`decode`] — from the transfers of a stream to numbered frames, which both
@@ -71,6 +73,7 @@ pub mod payload;
 pub mod probe;
 pub mod quirks;
 pub mod streaming;
+pub mod topology;
 pub mod xfer;
 
 #[cfg(feature = "module")]

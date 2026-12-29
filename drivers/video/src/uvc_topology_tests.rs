@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! Tests of what a configuration has in cameras ([`crate::uvc::topology`]).
+
+#![cfg(target_arch = "x86_64")]
+
+use alloc::vec::Vec;
+
+use crate::uvc::topology::cameras;
+use narf_kernel_test::{kernel_test_in, TestResult};
+
+/// Interface `number` of the video class.
+fn interface(number: u8, subclass: u8) -> Vec<u8> {
+    alloc::vec![9, 4, number, 0, 0, 0x0e, subclass, 0, 0]
+}
+
+/// A VideoControl interface whose header names the interfaces `streaming`, with
+/// the units and terminals `entities`.
+fn control(number: u8, streaming: &[u8], entities: &[&[u8]]) -> Vec<u8> {
+    let mut out = interface(number, 1);
+    let count = streaming.len() as u8;
+    out.extend([12 + count, 0x24, 1, 0, 1, 0, 0, 0, 0, 0, 0, count]);
+    out.extend(streaming);
+    out.extend(entities.concat());
+    out
+}
+
+/// A VideoStreaming interface that has its data from terminal `link`.
+fn streaming(number: u8, link: u8) -> Vec<u8> {
+    let mut out = interface(number, 2);
+    out.extend([13, 0x24, 1, 0, 13, 0, 0x81, 0, link, 0, 0, 0, 0]);
+    out
+}
+
+fn camera(id: u8) -> [u8; 18] {
+    let mut out = [0; 18];
+    out[..6].copy_from_slice(&[18, 0x24, 2, id, 0x01, 0x02]);
+    out[14] = 3;
+    out
+}
+
+fn processing(id: u8, source: u8) -> [u8; 11] {
+    [11, 0x24, 5, id, source, 0, 0, 2, 1, 0, 0]
+}
+
+fn output(id: u8, source: u8) -> [u8; 9] {
+    [9, 0x24, 3, id, 0x01, 0x01, 0, source, 0]
+}
+
+/// An Extension Unit.
+fn extension(id: u8, source: u8) -> Vec<u8> {
+    let mut out = alloc::vec![26, 0x24, 6, id];
+    out.extend([0x11; 16]);
+    out.extend([1, 1, source, 1, 1, 0]);
+    out
+}
+
+/// For each camera its interface, and for each node that of its stream and the
+/// ids of its chain.
+type Found = Vec<(u8, Vec<(u8, Vec<u8>)>)>;
+
+fn found(parts: &[Vec<u8>]) -> Found {
+    let mut config = alloc::vec![9, 2, 0, 0, 1, 1, 0, 0x80, 50];
+    config.extend(parts.concat());
+    let ids = |mut chain: &[u8]| {
+        let mut ids = Vec::new();
+        while let [len, _, kind, id, ..] = *chain {
+            if kind != 1 {
+                ids.push(id);
+            }
+            chain = &chain[usize::from(len)..];
+        }
+        ids
+    };
+    let cameras = cameras(&config).into_iter().map(|camera| {
+        let streams = camera.streams.iter().map(|s| (s.interface, ids(&s.chain)));
+        (camera.control, streams.collect())
+    });
+    cameras.collect()
+}
+
+/// `uvc_scan_chain`: from the output to the input, with all that hangs on the way.
+fn smoke_uvc_chains_go_from_output_to_input() -> TestResult {
+    let entities: [&[u8]; 5] = [
+        &camera(1),
+        &processing(2, 1),
+        // One unit in the chain, one beside it.
+        &extension(4, 2),
+        &extension(6, 2),
+        &output(3, 4),
+    ];
+    let one = found(&[control(0, &[1], &entities), streaming(1, 3)]);
+    if one != [(0, alloc::vec![(1, alloc::vec![3, 4, 2, 6, 1])])] {
+        return TestResult::Fail("a chain has all between its ends");
+    }
+    // Two outputs of one unit: both nodes have its controls.
+    let entities: [&[u8]; 4] = [&camera(1), &processing(2, 1), &output(3, 2), &output(5, 2)];
+    let two = found(&[
+        control(0, &[1, 2], &entities),
+        streaming(1, 5),
+        streaming(2, 3),
+    ]);
+    let ids = || alloc::vec![3, 2, 5, 1];
+    if two != [(0, alloc::vec![(2, ids()), (1, ids())])] {
+        return TestResult::Fail("each output that streams should have a node");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/video/uvc",
+    smoke_uvc_chains_go_from_output_to_input
+);
+
+/// A camera with several chains, and a device with several cameras: each node has
+/// the units of its own.
+fn smoke_uvc_cameras_have_units_of_their_own() -> TestResult {
+    let entities: [&[u8]; 6] = [
+        &camera(1),
+        &processing(2, 1),
+        &output(3, 2),
+        &camera(4),
+        &processing(5, 4),
+        &output(6, 5),
+    ];
+    let first = control(0, &[1, 2], &entities);
+    // The ids of another function begin anew.
+    let entities: [&[u8]; 2] = [&camera(1), &output(3, 1)];
+    let second = control(3, &[4], &entities);
+    let all = found(&[
+        first,
+        streaming(1, 3),
+        streaming(2, 6),
+        second,
+        streaming(4, 3),
+    ]);
+    let want = [
+        (
+            0,
+            alloc::vec![(1, alloc::vec![3, 2, 1]), (2, alloc::vec![6, 5, 4])],
+        ),
+        (3, alloc::vec![(4, alloc::vec![3, 1])]),
+    ];
+    if all != want {
+        return TestResult::Fail("each camera should have its own nodes");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/video/uvc",
+    smoke_uvc_cameras_have_units_of_their_own
+);
+
+/// What descriptors say wrongly: a source that is not there is found by
+/// elimination (`uvc_scan_fallback`), a chain that ends in itself is none, and
+/// without any chain the first interface streams.
+fn smoke_uvc_chains_of_odd_cameras() -> TestResult {
+    let entities: [&[u8]; 3] = [&camera(1), &processing(2, 9), &output(3, 8)];
+    let odd = found(&[control(0, &[1], &entities), streaming(1, 3)]);
+    if odd != [(0, alloc::vec![(1, alloc::vec![3, 2, 1])])] {
+        return TestResult::Fail("a unit goes between the only ends");
+    }
+    // Two outputs keep it from that, and units that feed each other from more.
+    let entities: [&[u8]; 4] = [
+        &processing(1, 2),
+        &processing(2, 1),
+        &output(3, 2),
+        &output(5, 1),
+    ];
+    let round = found(&[
+        control(0, &[1, 2], &entities),
+        streaming(1, 3),
+        streaming(2, 5),
+    ]);
+    if round != [(0, alloc::vec![(1, alloc::vec![1, 2, 3, 5])])] {
+        return TestResult::Fail("without a chain the first interface streams");
+    }
+    // Neither an interface nor a descriptor that is cut off is a reason to stop.
+    let mut cut = control(0, &[7], &[&camera(1)]);
+    cut.extend([12, 0x24, 5]);
+    if found(&[cut]) != [(0, Vec::new())] {
+        return TestResult::Fail("a camera may have nothing to stream");
+    }
+    if !found(&[streaming(1, 3)]).is_empty() || !cameras(&[]).is_empty() {
+        return TestResult::Fail("a stream alone is no camera");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/video/uvc", smoke_uvc_chains_of_odd_cameras);
