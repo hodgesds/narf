@@ -279,6 +279,20 @@ const fn rows_of<T>(bytes: usize) -> usize {
     }
 }
 
+/// The last of `rows` goes to the front, and the others move up by one place. A
+/// rotation holds several rows on the stack, so a large row goes past the others one by
+/// one.
+fn last_to_front<T>(rows: &mut [T]) {
+    const LARGE: usize = 256;
+    if core::mem::size_of::<T>() <= LARGE {
+        return rows.rotate_right(1);
+    }
+    for at in (1..rows.len()).rev() {
+        let (ahead, behind) = rows.split_at_mut(at);
+        core::mem::swap(&mut ahead[at - 1], &mut behind[0]);
+    }
+}
+
 /// A `Vec` in blocks, all of them full but the last: for as many rows as programs
 /// make, that are named by their place.
 pub struct TcbChunks<T> {
@@ -450,19 +464,18 @@ impl<T> TcbChunks<T> {
     /// back (`Vec::insert`).
     pub fn insert(&mut self, at: usize, row: T) {
         assert!(at <= self.len, "TcbChunks::insert out of bounds");
-        self.try_reserve_one()
-            .expect("TcbChunks allocation failure");
-        let last = self.len / Self::CHUNK;
-        self.len += 1;
-        // The last row of each chunk goes to the front of the next one.
-        let (mut row, mut from) = (row, at % Self::CHUNK);
-        for chunk in at / Self::CHUNK..last {
-            let rows = &mut self.chunk_mut(chunk)[from..];
-            rows.rotate_right(1);
-            core::mem::swap(&mut rows[0], &mut row);
-            from = 0;
+        self.push(row);
+        // From the back to its place: to the front of a chunk, whose rows move up, and
+        // there it changes places with the last row of the chunk ahead.
+        let first = at / Self::CHUNK;
+        for chunk in (first..=(self.len - 1) / Self::CHUNK).rev() {
+            if chunk == first {
+                last_to_front(&mut self.chunk_mut(chunk)[at % Self::CHUNK..]);
+            } else {
+                last_to_front(self.chunk_mut(chunk));
+                self.swap(chunk * Self::CHUNK - 1, chunk * Self::CHUNK);
+            }
         }
-        self.chunk_mut(last).insert(from, row);
     }
 
     /// The row at `at`, and every one behind it one place further to the front
