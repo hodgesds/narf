@@ -511,7 +511,12 @@ identity and complete firmware/protocol enable before generic HCI commands.
   EXT_INFO_CHANGED for a new class, name or appearance in place of the
   events for each (`mgmt_ext_info.rs`).
   SET_APPEARANCE records
-  the appearance and carries it in the legacy scan response.
+  the appearance, which the next scan response carries; an instance on the air
+  that shows it, or a new name, makes way for the next one, and SET_ADVERTISING
+  shows a new name at once (`adv_expire_sync`, `set_name_sync`). All this and
+  SET_CONNECTABLE, SET_DISCOVERABLE and SET_BONDABLE reach the air during a
+  discovery as well, under the random address that the scan holds until its end
+  (`hci_update_random_address_sync`).
   SET_BREDR toggles the
   BR/EDR bit with the Linux couplings (unpowered disable also
   clears discoverable/SSP/link-security/fast-connectable,

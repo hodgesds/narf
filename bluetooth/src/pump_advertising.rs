@@ -154,19 +154,17 @@ impl PumpCore {
                 self.advertising.add(GLOBAL);
             }
             self.next_advertising_step();
-        } else if !self.uses_extended()
-            && advertise::calls_by_advertising(index)
-            && (self.advertising.is_busy() || identity::advertised(index).is_some())
-        {
-            let command = advertise::new_flags(index, settings);
-            match command.filter(|_| !self.advertising.is_busy()) {
-                Some((opcode, params)) => {
-                    let _ = self.send_command(opcode, &params);
-                }
-                None => {
-                    self.advertising.due = true;
-                    self.background_service();
-                }
+        } else if !self.uses_extended() && advertise::calls_by_advertising(index) {
+            let mut anew = crate::mgmt::has_limited_privacy(index);
+            if self.advertising.is_busy() {
+                // It is being given what was right until now.
+                anew = true;
+            } else if let Some((opcode, params)) = advertise::new_flags(index, settings) {
+                let _ = self.send_command(opcode, &params);
+            }
+            if anew {
+                self.advertising.due = true;
+                self.background_service();
             }
         }
     }

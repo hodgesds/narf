@@ -34,11 +34,13 @@ mod sets_tests;
 const SET_POWERED: u16 = 0x0005;
 const SET_DISCOVERABLE: u16 = 0x0006;
 const SET_CONNECTABLE: u16 = 0x0007;
+const SET_BONDABLE: u16 = 0x0009;
 const SET_LE: u16 = 0x000d;
 const SET_LOCAL_NAME: u16 = 0x000f;
 const START_DISCOVERY: u16 = 0x0023;
 const BLOCK_DEVICE: u16 = 0x0026;
 const SET_ADVERTISING: u16 = 0x0029;
+const SET_PRIVACY: u16 = 0x002f;
 const ADD_DEVICE: u16 = 0x0033;
 const REMOVE_DEVICE: u16 = 0x0034;
 const ADD_ADVERTISING: u16 = 0x003e;
@@ -1005,6 +1007,81 @@ fn smoke_pump_extended_scan_and_connect() -> TestResult {
     })
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_extended_scan_and_connect);
+
+/// Without advertising sets a change reaches the air at once during a discovery
+/// as well, under the random address that there is: the controller takes no
+/// other while it scans (Linux `hci_update_connectable_sync`,
+/// `hci_update_discoverable_sync`, `hci_update_random_address_sync`).
+fn smoke_pump_settings_change_during_a_discovery() -> TestResult {
+    // Advertising_Type and Own_Address_Type of the advertisement that has
+    // begun in `sent`, unless another address was given for it.
+    let begun = |sent: &[Command]| {
+        let moved = sent
+            .iter()
+            .any(|c| c.opcode == op::HCI_LE_SET_RANDOM_ADDRESS);
+        let on = steps(sent).last() == Some(&(op::HCI_LE_SET_ADVERTISING_ENABLE, Some(1)));
+        let set = sent
+            .iter()
+            .rfind(|c| on && !moved && c.opcode == op::HCI_LE_SET_ADVERTISING_PARAMETERS)?;
+        Some((*set.params.get(4)?, *set.params.get(5)?))
+    };
+    let result = run_fixture(|| {
+        let radio = Obedient::powered([0; 8])?;
+        radio.set(SET_ADVERTISING, &[1])?;
+        radio.set(START_DISCOVERY, &[0x06])?;
+        let _ = radio.sent();
+        // ADV_IND under the public address, and ADV_SCAN_IND under a random
+        // one.
+        for (on, wanted) in [(1, (0x00, 0x00)), (0, (0x02, 0x01))] {
+            radio.set(SET_CONNECTABLE, &[on])?;
+            if begun(&radio.sent()) != Some(wanted) {
+                return Err("SET_CONNECTABLE did not reach the air during the discovery");
+            }
+        }
+        let mut name = alloc::vec![0u8; 260];
+        name[0] = b'n';
+        radio.set(SET_LOCAL_NAME, &name)?;
+        let told = [
+            (op::HCI_WRITE_LOCAL_NAME, None),
+            (op::HCI_LE_SET_SCAN_RESPONSE_DATA, None),
+        ];
+        if steps(&radio.sent()) != told {
+            return Err("a new name did not reach the air during the discovery");
+        }
+        Ok(())
+    });
+    if !matches!(result, TestResult::Pass) {
+        return result;
+    }
+    run_fixture(|| {
+        let radio = Obedient::powered([0; 8])?;
+        radio.set(SET_POWERED, &[0])?;
+        test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+        // Limited privacy.
+        let mut privacy = alloc::vec![0x02];
+        privacy.extend_from_slice(&OWN_IRK);
+        radio.set(SET_PRIVACY, &privacy)?;
+        radio.set(SET_POWERED, &[1])?;
+        radio.set(SET_CONNECTABLE, &[1])?;
+        radio.set(SET_BONDABLE, &[1])?;
+        radio.set(SET_ADVERTISING, &[1])?;
+        radio.set(START_DISCOVERY, &[0x06])?;
+        let _ = radio.sent();
+        radio.set(SET_DISCOVERABLE, &[1, 0, 0])?;
+        if begun(&radio.sent()) != Some((0x00, 0x00)) {
+            return Err("SET_DISCOVERABLE did not show the identity during the discovery");
+        }
+        radio.set(SET_BONDABLE, &[0])?;
+        if begun(&radio.sent()) != Some((0x00, 0x01)) {
+            return Err("SET_BONDABLE did not hide the identity during the discovery");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "bluetooth/pump",
+    smoke_pump_settings_change_during_a_discovery
+);
 
 /// The LE scan of a discovery ends when its time is over: the interleaved
 /// one goes on with an inquiry of half the length, and the one for LE is

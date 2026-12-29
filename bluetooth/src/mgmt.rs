@@ -662,11 +662,7 @@ fn set_mode(index: u16, from: MgmtSocket, opcode: u16, params: &[u8], bit: u32) 
         // settings, still before the commit. It fails where the
         // controller does not advertise next to its links (Linux
         // `hci_update_connectable_sync`).
-        if result.is_ok()
-            && bit == SETTING_CONNECTABLE
-            && advertising_active(index)
-            && advertisement_may_begin(index)
-        {
+        if result.is_ok() && bit == SETTING_CONNECTABLE && advertising_active(index) {
             result = if !adv_sets::used(index) {
                 apply_advertising_with(index, new)
             } else {
@@ -1895,12 +1891,6 @@ fn adv_data_param(data: &[u8]) -> Vec<u8> {
     params
 }
 
-/// Whether an advertisement may begin anew now: during a discovery its random
-/// address cannot change (§7.8.4), but that of a set can.
-fn advertisement_may_begin(index: u16) -> bool {
-    adv_sets::used(index) || !DISCOVERING.lock().contains_key(&index)
-}
-
 /// Generate a fresh non-resolvable private address (Vol 6 Part B
 /// §1.3.2.1): the two most significant bits `0b00`, at least one
 /// 0 and one 1 among the rest. Randomness comes from HCI LE Rand.
@@ -2094,11 +2084,17 @@ fn show_anew(index: u16, flag: u32) {
         }
         return;
     }
-    let live = settings & SETTING_POWERED != 0
-        && identity::advertised(index).is_some()
-        && !DISCOVERING.lock().contains_key(&index);
-    if live && (advertising_mode(index) != 0 || instances::expire(index, flag)) {
-        let _ = apply_advertising_with(index, settings);
+    if settings & SETTING_POWERED == 0 || identity::advertised(index).is_none() {
+        return;
+    }
+    if advertising_mode(index) == 0 {
+        if instances::expire(index, flag) {
+            let _ = apply_advertising_with(index, settings);
+        }
+    } else if flag == instances::FLAG_LOCAL_NAME {
+        if let Some((opcode, params)) = advertise::new_name(index) {
+            let _ = issue(index, opcode, &params);
+        }
     }
 }
 
@@ -2305,11 +2301,10 @@ fn read_ext_index_list(index: u16) -> Vec<u8> {
 }
 
 /// SET_APPEARANCE (0x0043): `appearance (2, LE)`, no return
-/// parameters. The value is recorded and, while legacy
-/// advertising is live, re-rendered into the scan response at
-/// once; while unpowered, discovering or connected it is recorded
-/// only and lands on the next advertising apply (the same
-/// record-only conditions as SET_ADVERTISING).
+/// parameters. The value is recorded. An instance on the air that
+/// shows it makes way for the next one; SET_ADVERTISING has it in
+/// its scan response when that is made the next time (Linux
+/// `adv_expire_sync`).
 fn set_appearance(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, OP_SET_APPEARANCE, STATUS_INVALID_INDEX);
@@ -2503,15 +2498,11 @@ fn set_bredr(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
         &[u8::from(new & SETTING_FAST_CONNECTABLE != 0)],
     )
     .map(|_| ());
-    if result.is_ok() && advertising_active(index) && advertisement_may_begin(index) {
-        result = if adv_sets::used(index) {
-            adv_sets::show_flags(index, instances::current(index), new)
-        } else {
-            apply_advertising_with(index, new)
-        };
-        if result == Err(STATUS_INVALID_PARAMS) {
-            // The controller does not advertise next to its links.
-            result = Ok(());
+    if result.is_ok() && adv_sets::used(index) {
+        result = adv_sets::show_flags(index, instances::current(index), new);
+    } else if result.is_ok() {
+        if let Some((opcode, params)) = advertise::new_flags(index, new) {
+            result = issue(index, opcode, &params).map(|_| ());
         }
     }
     if let Err(status) = result {
@@ -7364,28 +7355,30 @@ mod tests {
             .sent_commands()
             .iter()
             .any(|c| c.opcode == op::HCI_LE_SET_SCAN_RESPONSE_DATA && c.params == scan_params);
-        // Live change re-renders the scan response at once, with the
-        // advertisement taken off the air for it.
-        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_ENABLE, 0, &[]));
-        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_PARAMETERS, 0, &[]));
-        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_DATA, 0, &[]));
-        lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_RESPONSE_DATA, 0, &[]));
-        lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_ENABLE, 0, &[]));
+        // A live change reaches what SET_ADVERTISING has on the air with the
+        // next new name, which the controller is told of at once (Linux
+        // `appearance_changed_sync`, `set_name_sync`).
+        let sent_before = lt.sent_commands().len();
         let r = handle(&mgmt_cmd(
             OP_SET_APPEARANCE,
             index,
             &0x0080u16.to_le_bytes(),
         ));
-        scan_params[3..5].copy_from_slice(&[0x80, 0x00]);
         let live = is_cmd_complete(&r, OP_SET_APPEARANCE, STATUS_SUCCESS)
-            && lt
-                .sent_commands()
-                .last()
-                .is_some_and(|c| c.opcode == op::HCI_LE_SET_ADVERTISING_ENABLE)
-            && lt
-                .sent_commands()
-                .iter()
-                .any(|c| c.opcode == op::HCI_LE_SET_SCAN_RESPONSE_DATA && c.params == scan_params);
+            && lt.sent_commands().len() == sent_before;
+        lt.enqueue_event(cc(op::HCI_WRITE_LOCAL_NAME, 0, &[]));
+        lt.enqueue_event(cc(op::HCI_LE_SET_SCAN_RESPONSE_DATA, 0, &[]));
+        let mut names = [0u8; MGMT_MAX_NAME_LENGTH + MGMT_MAX_SHORT_NAME_LENGTH];
+        names[..9].copy_from_slice(b"narf-next");
+        let r = handle(&mgmt_cmd(OP_SET_LOCAL_NAME, index, &names));
+        scan_params[3..5].copy_from_slice(&[0x80, 0x00]);
+        scan_params[7..16].copy_from_slice(b"narf-next");
+        let live = live
+            && is_cmd_complete(&r, OP_SET_LOCAL_NAME, STATUS_SUCCESS)
+            && lt.sent_commands().len() == sent_before + 2
+            && lt.sent_commands().last().is_some_and(|c| {
+                c.opcode == op::HCI_LE_SET_SCAN_RESPONSE_DATA && c.params == scan_params
+            });
         // READ_COMMANDS advertises the three new ops.
         let r = handle(&mgmt_cmd(OP_READ_COMMANDS, MGMT_INDEX_NONE, &[]));
         let listed = [
@@ -7416,7 +7409,7 @@ mod tests {
             return TestResult::Fail("appearance not in power-on scan response");
         }
         if !live {
-            return TestResult::Fail("live SET_APPEARANCE did not re-render scan response");
+            return TestResult::Fail("a new appearance and name did not reach the scan response");
         }
         if !listed {
             return TestResult::Fail("READ_COMMANDS does not list the adv ops");
@@ -7877,6 +7870,10 @@ mod tests {
             }
             if scan {
                 lt.enqueue_event(cc(op::HCI_WRITE_SCAN_ENABLE, 0, &[]));
+            }
+            if opcode == OP_SET_DISCOVERABLE {
+                // The Flags, before the address.
+                lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_DATA, 0, &[]));
             }
             if identity::advertised(index).is_some() {
                 lt.enqueue_event(cc(op::HCI_LE_SET_ADVERTISING_ENABLE, 0, &[]));

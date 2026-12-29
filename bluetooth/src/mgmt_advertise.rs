@@ -25,7 +25,9 @@ pub(crate) struct OnAir {
     pub(crate) peripheral: bool,
     /// It is the central of a link.
     pub(crate) central: bool,
-    /// It scans or calls a peer, and takes no other random address (§7.8.4).
+    /// It scans or calls a peer, and takes no other random address (§7.8.4):
+    /// what is advertised keeps the one there is until then (Linux
+    /// `hci_update_random_address_sync`).
     pub(crate) busy: bool,
 }
 
@@ -86,16 +88,26 @@ pub(crate) fn calls_by_advertising(index: u16) -> bool {
     is_powered(index) && advertising_mode(index) != 0
 }
 
-/// The command that has SET_ADVERTISING's advertisement on the air show the
-/// flags of `settings`, which the controller takes at any time (Linux
-/// `hci_set_adv_data_sync`). None when nothing is on the air, and with limited
-/// privacy, where the address depends on them as well.
+/// The command that has the advertisement on the air show the flags of
+/// `settings`, which the controller takes at any time (Linux
+/// `hci_set_adv_data_sync`). None when nothing is on the air.
 pub(crate) fn new_flags(index: u16, settings: u32) -> Option<(u16, Vec<u8>)> {
-    if identity::advertised(index).is_none() || privacy_mode(index) == PRIVACY_LIMITED {
-        return None;
-    }
-    let data = instances::advertising_data(index, settings, None);
+    let _ = identity::advertised(index)?;
+    let instance = if advertising_mode(index) == 0 {
+        instances::get(index, instances::current(index))
+    } else {
+        None
+    };
+    let data = instances::advertising_data(index, settings, instance.as_ref());
     Some((op::HCI_LE_SET_ADVERTISING_DATA, adv_data_param(&data)))
+}
+
+/// The command that has SET_ADVERTISING's advertisement on the air show a new
+/// name, at any time as well (Linux `__hci_set_scan_rsp_data_sync`).
+pub(super) fn new_name(index: u16) -> Option<(u16, Vec<u8>)> {
+    let _ = identity::advertised(index)?;
+    let data = instances::scan_response(index, None);
+    Some((op::HCI_LE_SET_SCAN_RESPONSE_DATA, adv_data_param(&data)))
 }
 
 /// What controller `index` advertises is taken off the air for something else.
@@ -193,13 +205,12 @@ pub(crate) fn plan(
     let mut own = [u8::from(own_random); 7];
     if own_random {
         let programmed = identity::programmed(index);
-        let address = if private || connectable {
-            match programmed.filter(|_| air.busy) {
-                Some(address) => address,
-                None => own_random_address(index, settings, private)?.ok_or(STATUS_FAILED)?,
+        let address = match programmed.filter(|_| air.busy) {
+            Some(address) => address,
+            None if private || connectable => {
+                own_random_address(index, settings, private)?.ok_or(STATUS_FAILED)?
             }
-        } else {
-            random()?
+            None => random()?,
         };
         if programmed != Some(address) {
             commands.push((op::HCI_LE_SET_RANDOM_ADDRESS, address.to_vec()));
