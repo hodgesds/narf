@@ -1661,6 +1661,7 @@ impl aarch64::paging::PtFlags {
     pub const ATTR_NORMAL_NC: PtFlags;     // AttrIndx 3
     pub const ATTR_DEVICE_NGNRNE: PtFlags; // AttrIndx 4
     pub const ATTR_MASK: PtFlags;          // bits 4:2
+    pub const NOT_GLOBAL: PtFlags;         // nG, bit 11: in every user leaf
 }
 
 pub enum FutureLockPolicy { None, Eager, OnFault }
@@ -4024,6 +4025,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   break-before-make across the whole run: the invalidate barrier sequence
   completes before replacement descriptors are stored, and one publication
   barrier makes the replacement run visible.
+- User leaves are not global (nG), so a translation is found only under the ASID it
+  was made for, and `TLBI ASIDE1IS` retires all of an address space's.
 - MTE: memory tag is 4 bits, stored in the top byte of the address plus
   tag storage. We assign one tag per domain.
 - MAIR_EL1 = `0x44F004FF` (`narf_arch::aarch64::mair`): Normal, Device-nGnRE,

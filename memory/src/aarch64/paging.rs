@@ -99,6 +99,11 @@ impl PtFlags {
     /// Access Flag: must be 1 to avoid Access Flag faults.
     pub const AF: Self = Self(1 << 10);
 
+    /// nG: the translation belongs to the ASID it was made under. Every user page has it
+    /// (Linux `PTE_NG` in `_PAGE_SHARED` and its like), so that another address space never
+    /// finds it, and `TLBI ASIDE1IS`, which leaves global entries alone, retires it.
+    pub const NOT_GLOBAL: Self = Self(1 << 11);
+
     /// GP — Guarded Page (ARM DDI0487 D8.4, FEAT_BTI). An indirect branch whose
     /// target lies in a guarded page must land on a `BTI`, `PACIASP` or
     /// `PACIBSP` instruction; otherwise the CPU takes a Branch Target Exception.
