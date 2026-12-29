@@ -63,8 +63,8 @@ impl Td {
                 let kind = (TRB_TYPE_NORMAL << TRB_TYPE_SHIFT) | TRB_IOC;
                 [at as u32, (at >> 32) as u32, bytes, kind]
             };
+            words[2] |= self.size_behind(sent, bytes).min(31) << 17;
             if bytes < left {
-                words[2] |= self.size_behind(sent, bytes).min(31) << 17;
                 words[3] = (words[3] & !TRB_IOC) | TRB_CH;
             }
             if self.input && bytes < self.len {
@@ -75,11 +75,13 @@ impl Td {
         })
     }
 
-    /// The TD Size of a TRB of `bytes` bytes behind `sent` others, if it is not the last
-    /// one (`xhci_td_remainder`).
+    /// The TD Size of a TRB of `bytes` bytes behind `sent` others (`xhci_td_remainder`).
     fn size_behind(&self, sent: u32, bytes: u32) -> u32 {
         if self.version < 0x100 {
             return (self.len - sent) >> 10;
+        }
+        if sent + bytes == self.len {
+            return 0;
         }
         let packet = u32::from(self.max_packet).max(1);
         self.len.div_ceil(packet) - (sent + bytes) / packet
@@ -223,6 +225,14 @@ mod tests {
         let one: alloc::vec::Vec<[u32; 4]> = small.trbs().collect();
         if one != [[0x2_0000, 0, 48 * 1024, isoch | end]] {
             return TestResult::Fail("a transfer within one window has one TRB");
+        }
+        let old = Td {
+            version: 0x96,
+            ..small
+        };
+        let one: alloc::vec::Vec<[u32; 4]> = old.trbs().collect();
+        if one != [[0x2_0000, 0, (48 * 1024) | (31 << 17), isoch | end]] {
+            return TestResult::Fail("a controller before 1.0 has the size of what is left");
         }
         TestResult::Pass
     }
