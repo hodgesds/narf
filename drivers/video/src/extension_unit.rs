@@ -17,18 +17,18 @@ const UVCIOC_CTRL_QUERY32: u32 = 0xC00C_7521;
 const EBADRQC: i64 = 56;
 
 // Requests of the USB video class.
-const SET_CUR: u8 = 0x01;
-const GET_CUR: u8 = 0x81;
-const GET_MIN: u8 = 0x82;
-const GET_MAX: u8 = 0x83;
-const GET_RES: u8 = 0x84;
+pub(super) const SET_CUR: u8 = 0x01;
+pub(super) const GET_CUR: u8 = 0x81;
+pub(super) const GET_MIN: u8 = 0x82;
+pub(super) const GET_MAX: u8 = 0x83;
+pub(super) const GET_RES: u8 = 0x84;
 const GET_LEN: u8 = 0x85;
 const GET_INFO: u8 = 0x86;
-const GET_DEF: u8 = 0x87;
+pub(super) const GET_DEF: u8 = 0x87;
 
 /// `UVC_CONTROL_CAP_GET` and `UVC_CONTROL_CAP_SET`
-const CAP_GET: u8 = 1 << 0;
-const CAP_SET: u8 = 1 << 1;
+pub(super) const CAP_GET: u8 = 1 << 0;
+pub(super) const CAP_SET: u8 = 1 << 1;
 
 /// The controls that could turn off what shows that the camera is on, by the unit's
 /// GUID and selector (`uvc_ctrl_is_privacy_control`).
@@ -60,6 +60,20 @@ pub struct ExtensionUnit {
     pub controls: Vec<u8>,
 }
 
+impl ExtensionUnit {
+    /// Whether its descriptor names control `selector`.
+    pub fn has(&self, selector: u8) -> bool {
+        let bit = usize::from(selector).wrapping_sub(1);
+        let byte = self.controls.get(bit / 8);
+        byte.is_some_and(|byte| byte & (1 << (bit % 8)) != 0)
+    }
+}
+
+/// Whether control `selector` of the unit with `guid` is not for applications.
+pub(super) fn is_refused(guid: &[u8; 16], selector: u8) -> bool {
+    PRIVACY_CONTROLS.contains(&(*guid, selector))
+}
+
 /// What a request to a unit gives back, or an errno.
 pub type UnitHookFuture = Pin<Box<dyn Future<Output = Result<Vec<u8>, i64>> + Send>>;
 
@@ -75,7 +89,7 @@ pub trait ExtensionUnits: Send + Sync + core::fmt::Debug {
 
 /// The length of a control and its GET_INFO, which the camera is asked for when
 /// the control is first used.
-async fn control_info(
+pub(super) async fn control_info(
     units: &dyn ExtensionUnits,
     unit: u8,
     selector: u8,
@@ -122,17 +136,14 @@ pub(super) async fn ctrl_query(
         return Ok(Some(errno(ENOENT)));
     };
     let found = units.units().into_iter().find(|entity| entity.id == unit);
-    let known = found.filter(|entity| {
-        let bit = usize::from(selector).wrapping_sub(1);
-        let byte = entity.controls.get(bit / 8);
-        byte.is_some_and(|byte| byte & (1 << (bit % 8)) != 0)
-    });
-    let Some(entity) = known else {
+    let Some(entity) = found.filter(|entity| entity.has(selector)) else {
         return Ok(Some(errno(ENOENT)));
     };
-    if PRIVACY_CONTROLS.contains(&(entity.guid, selector)) {
+    if is_refused(&entity.guid, selector) {
         return Ok(Some(errno(EACCES)));
     }
+    let turn = dev.lock().control_lock.clone();
+    let _turn = turn.lock().await;
     let Ok((length, info)) = control_info(&*units, unit, selector).await else {
         return Ok(Some(errno(ENOENT)));
     };

@@ -127,6 +127,8 @@ pub struct VideoDevice {
     pub(crate) control_lock: Arc<narf_lib::mutex::Mutex<()>>,
     /// The camera's extension units ([`set_extension_units`]).
     pub(crate) extension_units: Option<Arc<dyn crate::v4l2_ioctl::ExtensionUnits>>,
+    /// The controls of those that applications mapped (`UVCIOC_CTRL_MAP`).
+    pub(crate) mappings: Vec<Arc<crate::v4l2_ioctl::Mapping>>,
     /// Whether `VIDIOC_STREAMON` is active.
     pub streaming: bool,
     /// Hardware streaming hooks installed by the owning class driver
@@ -204,6 +206,7 @@ impl VideoDevice {
             control_ops: None,
             control_lock: Arc::new(narf_lib::mutex::Mutex::new(())),
             extension_units: None,
+            mappings: Vec::new(),
             streaming: false,
             stream_ops: None,
             buffers: Vec::new(),
@@ -467,7 +470,9 @@ pub fn set_controls(index: usize, controls: Vec<crate::v4l2_ioctl::ControlState>
     match get_device(index) {
         Some(dev) => {
             let mut g = dev.lock();
-            g.controls = controls;
+            // Those that applications mapped stay.
+            let old = core::mem::replace(&mut g.controls, controls);
+            g.controls.extend(old.into_iter().filter(|c| c.mapped));
             g.controls_pending = false;
             true
         }
@@ -1112,6 +1117,7 @@ pub mod v4l2_tests {
     mod compat32;
     mod controls;
     mod formats;
+    mod mappings;
     mod metadata;
     mod units;
 

@@ -1266,6 +1266,12 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   the unit's descriptor names (`ENOENT`), of the size that GET_LEN gives
   (`ENOBUFS`), and only what GET_INFO says that it supports (`EBADRQC`). The
   controls of `uvc_ctrl_is_privacy_control` are `EACCES`.
+- `UVCIOC_CTRL_MAP` gives a field of such a control a V4L2 id
+  (`drivers/video/src/control_map.rs`, `uvc_ioctl_xu_ctrl_map`): an integer, a
+  boolean, a button or a menu of up to 32 items, up to 1024 for one node. It is
+  then one of the node's controls, for all who have the node open. A control has
+  the name of `v4l2_ctrl_get_name` if it is a standard one
+  (`drivers/video/src/v4l2_names.rs`).
 - A camera's second node (`drivers/video/src/meta_node.rs`, `uvc_metadata.c`)
   is of `V4L2_BUF_TYPE_META_CAPTURE` with a queue of its own. The capture
   pump, or the module with `narf_usb_video_header`, calls

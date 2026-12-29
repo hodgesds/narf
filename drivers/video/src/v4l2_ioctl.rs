@@ -91,11 +91,16 @@ use crate::uvc::{ControlId, RawFormat};
 
 #[path = "compat_ioctl32.rs"]
 mod compat32;
+#[path = "control_map.rs"]
+mod control_map;
 #[path = "extension_unit.rs"]
 mod extension_unit;
 #[path = "meta_node.rs"]
 mod meta;
+#[path = "v4l2_names.rs"]
+mod names;
 
+pub use control_map::Mapping;
 pub use extension_unit::{ExtensionUnit, ExtensionUnits, UnitHookFuture};
 pub(crate) use meta::complete as complete_metadata;
 pub use meta::{deliver_header, MetaStream};
@@ -554,6 +559,8 @@ pub struct ControlState {
     /// The bits of GET_INFO that no flag stands for: [`INFO_AUTO_UPDATE`] and
     /// [`INFO_ASYNCHRONOUS`].
     pub info: u8,
+    /// An application gave it its id: it is a [`Mapping`] of the node.
+    pub mapped: bool,
 }
 
 /// `UVC_CONTROL_CAP_AUTOUPDATE`: the camera changes the control by itself.
@@ -586,6 +593,7 @@ impl ControlState {
             menu_mask: 0,
             menu: &[],
             info: 0,
+            mapped: false,
         }
     }
 
@@ -1000,6 +1008,16 @@ async fn import_dmabuf(file: Arc<dyn FileOps>, len: usize) -> Option<(Vec<PhysFr
 }
 
 impl VideoDevice {
+    /// What the application that mapped `control` said of it, and the units that
+    /// it is one of. `None` for the camera's own.
+    fn mapping_of(
+        &self,
+        control: &ControlState,
+    ) -> Option<(Arc<Mapping>, Arc<dyn ExtensionUnits>)> {
+        let mapping = self.mappings.iter().find(|m| m.is(control))?;
+        Some((mapping.clone(), self.extension_units.clone()?))
+    }
+
     /// The `enum v4l2_buf_type` of the node's queue.
     pub(crate) fn buf_type(&self) -> u32 {
         match self.meta {
@@ -1676,6 +1694,9 @@ pub fn dispatch<'a>(
         if let Some(answer) = extension_unit::ctrl_query(&dev, cmd, arg, ctx).await? {
             return Ok(answer);
         }
+        if let Some(answer) = control_map::ctrl_map(&dev, cmd, arg, ctx).await? {
+            return Ok(answer);
+        }
         // `v4l2_translate_cmd`
         let asked = cmd;
         let cmd = if ctx.in_compat_syscall() {
@@ -1950,7 +1971,7 @@ async fn handle(
         VIDIOC_G_EXT_CTRLS => ext_ctrls(dev, b, ctx, ExtCtrlOp::Get, events).await?,
         VIDIOC_S_EXT_CTRLS => ext_ctrls(dev, b, ctx, ExtCtrlOp::Set, events).await?,
         VIDIOC_TRY_EXT_CTRLS => ext_ctrls(dev, b, ctx, ExtCtrlOp::Try, events).await?,
-        VIDIOC_SUBSCRIBE_EVENT => subscribe_event(dev, b, events),
+        VIDIOC_SUBSCRIBE_EVENT => subscribe_event(dev, b, events).await,
         VIDIOC_UNSUBSCRIBE_EVENT => unsubscribe_event(b, events),
         VIDIOC_DQEVENT => dqevent(dev, b, ctx, events).await?,
         VIDIOC_G_PRIORITY => {
@@ -2989,15 +3010,16 @@ async fn accessible(
 /// camera behind the node the one it was set to. A failed transfer fails the
 /// request and leaves what is known of the control alone.
 async fn current_value(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, id: u32) -> Result<i32, i64> {
-    let (node, ops, value) = {
+    let (node, ops, value, mapped) = {
         let g = dev.lock();
         let control = g.controls.iter().find(|c| c.id == id).ok_or(EINVAL)?;
-        (g.index, g.control_ops, control.value)
+        (g.index, g.control_ops, control.value, g.mapping_of(control))
     };
-    let Some(ops) = ops else {
-        return Ok(value);
+    let value = match (mapped, ops) {
+        (Some((mapping, units)), _) => mapping.get(&*units).await?,
+        (None, Some(ops)) => (ops.get)(node, id).await?,
+        (None, None) => return Ok(value),
     };
-    let value = (ops.get)(node, id).await?;
     if let Some(control) = dev.lock().controls.iter_mut().find(|c| c.id == id) {
         control.value = value;
     }
@@ -3062,26 +3084,54 @@ async fn access_controls(
         }
         return Ok(());
     }
+    // The controls that applications mapped, by their place in the request, and
+    // the places of the others.
+    let (mut mapped, mut units, mut others) = (Vec::new(), None, Vec::new());
     let (node, ops) = {
         let g = dev.lock();
         for (at, (id, value)) in wanted.iter_mut().enumerate() {
             let control = g.controls.iter().find(|c| c.id == *id);
-            let valid = control.ok_or(EINVAL).and_then(|c| c.validate(*value));
+            let control = control.ok_or((EINVAL, index(at)))?;
+            let valid = match g.mapping_of(control) {
+                Some((mapping, all)) => {
+                    let valid = mapping.clamp(control, *value);
+                    units = Some(all);
+                    mapped.push((at, mapping));
+                    valid
+                }
+                None => {
+                    others.push(at);
+                    control.validate(*value)
+                }
+            };
             *value = valid.map_err(|e| (e, index(at)))?;
         }
         (g.index, g.control_ops)
     };
     let commit = op == ExtCtrlOp::Set;
-    let committed = match ops {
-        Some(ops) => {
-            let set = (ops.set)(node, wanted.to_vec(), commit).await;
-            set.map_err(|(e, at)| (e, index(at)))?
+    let writes = match &units {
+        Some(units) => {
+            let writes = control_map::prepare(&**units, &mapped, wanted).await;
+            writes.map_err(|(e, at)| (e, index(at)))?
         }
-        None => Committed {
-            taken: wanted.iter().map(|(id, _)| (*id, true)).collect(),
+        None => Vec::new(),
+    };
+    let own: Vec<(u32, i32)> = others.iter().map(|at| wanted[*at]).collect();
+    let mut committed = match ops {
+        Some(ops) if !own.is_empty() => {
+            let set = (ops.set)(node, own, commit).await;
+            set.map_err(|(e, at)| (e, index(others[at])))?
+        }
+        _ => Committed {
+            taken: own.iter().map(|(id, _)| (*id, true)).collect(),
             failed: None,
         },
     };
+    committed.failed = committed.failed.map(|(e, at)| (e, others[at]));
+    // The units come after the camera's own controls.
+    if let (Some(units), true, None) = (&units, commit, committed.failed) {
+        control_map::commit(&**units, writes, &mut committed).await;
+    }
     if commit {
         remember(dev, &committed.taken, wanted);
         send_ctrl_events(dev, &committed.taken, wanted, events).await;
@@ -3226,13 +3276,24 @@ fn ctrl_event(c: &ControlState, changes: u32) -> [u8; 64] {
     p
 }
 
+/// `uvc_map_get_name`: V4L2's name for a control that is one of its own.
+fn write_name(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, c: &ControlState, b: &mut [u8]) {
+    let g = dev.lock();
+    let name = match (names::control(c.id), g.mapping_of(c)) {
+        (Some(name), _) => name,
+        (None, Some((mapping, _))) => return wr_cstr(b, 8, 32, mapping.name()),
+        (None, None) => c.name,
+    };
+    wr_cstr(b, 8, 32, name); // name[32]
+}
+
 fn queryctrl(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     let Some(c) = find_ctrl(dev, rd_u32(b, 0)) else {
         return errno(EINVAL);
     };
     wr_u32(b, 0, c.id); // id (resolved, for NEXT_CTRL)
     wr_u32(b, 4, c.ctrl_type); // type
-    wr_cstr(b, 8, 32, c.name); // name[32]
+    write_name(dev, &c, b);
     wr_i32(b, 40, c.min); // minimum
     wr_i32(b, 44, c.max); // maximum
     wr_i32(b, 48, c.step); // step
@@ -3272,7 +3333,7 @@ fn query_ext_ctrl(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 
     }
     wr_u32(b, 0, c.id); // id
     wr_u32(b, 4, c.ctrl_type); // type
-    wr_cstr(b, 8, 32, c.name); // name[32]
+    write_name(dev, &c, b);
     wr_i64(b, 40, i64::from(c.min)); // minimum
     wr_i64(b, 48, i64::from(c.max)); // maximum
     wr_u64(b, 56, c.step.max(0) as u64); // step
@@ -3291,21 +3352,23 @@ fn query_ext_ctrl(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 
 fn querymenu(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     let id = rd_u32(b, 0);
     let index = rd_u32(b, 4);
-    let name = {
-        let g = dev.lock();
-        g.controls
-            .iter()
-            .find(|c| c.id == id)
-            .and_then(|c| c.menu_item(index))
-    };
-    let Some(name) = name else {
+    let g = dev.lock();
+    let Some(control) = g.controls.iter().find(|c| c.id == id) else {
         return errno(EINVAL);
     };
-    for byte in b[8..].iter_mut() {
-        *byte = 0;
+    let mapped = g.mapping_of(control);
+    let name = match &mapped {
+        Some((mapping, _)) => mapping.item_name(index),
+        None => control.menu_item(index).ok_or(EINVAL),
+    };
+    match name {
+        Ok(name) => {
+            b[8..].fill(0);
+            wr_cstr(b, 8, 32, name); // name[32]
+            0
+        }
+        Err(e) => errno(e),
     }
-    wr_cstr(b, 8, 32, name); // name[32]
-    0
 }
 
 /// `check_ext_ctrls`: whether `which` goes with `op` and with the controls that
@@ -3374,7 +3437,7 @@ async fn ext_ctrls(
 
 /// `uvc_ioctl_subscribe_event`: from now on the file hears of the changes of a
 /// control, and with `V4L2_EVENT_SUB_FL_SEND_INITIAL` also what it is now.
-fn subscribe_event(
+async fn subscribe_event(
     dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
     b: &mut [u8],
     events: &Arc<IrqSafeSpinLock<FdEvents>>,
@@ -3383,8 +3446,15 @@ fn subscribe_event(
     if rd_u32(b, 0) != V4L2_EVENT_CTRL {
         return errno(EINVAL);
     }
+    let turn = dev.lock().control_lock.clone();
+    let _turn = turn.lock().await;
+    let initial = flags & V4L2_EVENT_SUB_FL_SEND_INITIAL != 0;
+    let value = match initial {
+        true => current_value(dev, id).await.ok(),
+        false => None,
+    };
     let mut g = dev.lock();
-    let Some(control) = listed(&g.controls).find(|c| c.id == id) else {
+    let Some(mut control) = listed(&g.controls).find(|c| c.id == id) else {
         return errno(EINVAL);
     };
     let mut file = events.lock();
@@ -3397,9 +3467,12 @@ fn subscribe_event(
         pending: None,
     });
     // A heading is subscribed to, but nothing ever comes of it.
-    if flags & V4L2_EVENT_SUB_FL_SEND_INITIAL != 0 && control.ctrl_type != V4L2_CTRL_TYPE_CTRL_CLASS
-    {
-        let changes = V4L2_EVENT_CTRL_CH_FLAGS | V4L2_EVENT_CTRL_CH_VALUE;
+    if initial && control.ctrl_type != V4L2_CTRL_TYPE_CTRL_CLASS {
+        control.value = value.unwrap_or(0);
+        let changes = match value {
+            Some(_) => V4L2_EVENT_CTRL_CH_FLAGS | V4L2_EVENT_CTRL_CH_VALUE,
+            None => V4L2_EVENT_CTRL_CH_FLAGS,
+        };
         file.queue(id, ctrl_event(&control, changes), false);
     }
     drop(file);
