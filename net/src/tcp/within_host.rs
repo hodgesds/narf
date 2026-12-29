@@ -775,7 +775,9 @@ impl End {
         let connection = &*self.connection;
         let waits = self.side().unsent.load(Relaxed) != 0;
         if (waits || before % self.mss() as usize == 0) && connection.is_open() {
-            connection.push(self.at, 1, monotonic_ns());
+            let now = monotonic_ns();
+            self.side().traffic.busy.start(now);
+            connection.push(self.at, 1, now);
         }
     }
 
