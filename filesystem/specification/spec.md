@@ -2686,7 +2686,7 @@ names: `allocstall_*`, `pgscan_*`, `pgsteal_*`, `zone_reclaim_*`, `slabs_scanned
 pages of files (1) from the kernel's caches (2). Further: `nr_vmscan_immediate_reclaim`,
 dirty pages of files that reclaim met; `swap_ra_hit`, pages read ahead from swap that
 a fault then finds in the swap cache; `nr_swapcached`, all that are in it, which
-`nr_file_pages` counts too and `Cached` does not; `cow_ksm` and
+`nr_file_pages` counts too and `Cached` does not; `ksm_swpin_copy`, `cow_ksm` and
 `pgreuse`; `pglazyfree` and `pglazyfreed`; `compact_migrate_scanned`,
 `compact_free_scanned` and `compact_isolated`; `unevictable_pgs_*` for pages of locked
 mappings, and for those of shared memory, which has no swap and so is never evictable;
@@ -5564,8 +5564,10 @@ read ahead from swap, and how much (`narf_memory::swap_cache`).
 `general_profit`) and the tunables, validated as Linux does (`run` 0..=2,
 `max_page_sharing` >= 2 and `merge_across_nodes` refused with `EBUSY` while
 pages are shared, `advisor_mode` owning `pages_to_scan`). Writing 1 to `run`
-starts ksmd, a kernel task that scans `pages_to_scan` pages per
-`sleep_millisecs`; 2 unshares every KSM page. `/proc/<pid>/ksm_stat` and
+starts ksmd, a kernel task of nice value 5 that scans `pages_to_scan` pages per
+`sleep_millisecs`, a change of which it notices at once; 2 unshares every KSM
+page. A number that does not fit is `ERANGE` for `max_page_sharing` and
+`merge_across_nodes`, and `EINVAL` for the others. `/proc/<pid>/ksm_stat` and
 `ksm_merging_pages` (0400, tgid directories only) report the task's mm.
 
 On x86 with MCA, `/sys/devices/system/machinecheck/machinecheck<N>/` (one

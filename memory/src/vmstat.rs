@@ -252,7 +252,7 @@ pub(crate) const REFERENCED: u32 = 1 << 27;
 /// `PG_readahead`: it came back from swap beside another one, and nobody has been seen
 /// to use it.
 pub(crate) const READAHEAD: u32 = 1 << 26;
-/// `folio_test_ksm`: KSM merged it, and it is in the stable tree.
+/// `folio_test_ksm`: KSM merged it. It stays as it is until it is freed.
 pub(crate) const KSM: u32 = 1 << 25;
 /// `PG_workingset`: it was active once ([`crate::workingset`]).
 pub(crate) const WORKINGSET: u32 = 1 << 24;
@@ -463,6 +463,9 @@ pub enum VmEvent {
     Pgmajfault,
     /// `SWAP_RA_HIT`: pages of [`Self::SwapRa`] that a fault then found in memory.
     SwapRaHit,
+    /// `KSM_SWPIN_COPY`: pages that KSM had merged and that were copied when they came back
+    /// from swap.
+    KsmSwpinCopy,
     /// `COW_KSM`: writes to a page that KSM merged, for which it was copied.
     CowKsm,
     /// `PGREUSE`: writes to a page that was shared once and has one owner left, who

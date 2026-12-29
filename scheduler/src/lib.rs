@@ -11475,7 +11475,7 @@ fn may_stop_tick(governor_allows: bool) -> bool {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[derive(Debug, Default)]
 struct AddressSpaceHandoff {
-    incoming_root: Option<u64>,
+    incoming_root: Option<IncomingRoot>,
     active: Option<Arc<AddressSpace>>,
 }
 
@@ -11522,7 +11522,7 @@ impl AddressSpaceHandoff {
             // Preserve the complete architecture root, including PCID/ASID,
             // once for the exact restore at the end of this handoff scope.
             // SAFETY: scheduler execution is CPL0/EL1.
-            self.incoming_root = Some(unsafe { read_active_address_space_root() });
+            self.incoming_root = Some(unsafe { save_active_address_space_root() });
         }
 
         if next.activate().is_ok() {
@@ -11607,11 +11607,26 @@ impl AddressSpaceHandoff {
     }
 }
 
+/// The complete CR3 value.
+#[cfg(target_arch = "x86_64")]
+type IncomingRoot = u64;
+/// The complete TTBR0_EL1 value, with what tells whether its ASID still belongs to
+/// it by the time it is restored.
+#[cfg(target_arch = "aarch64")]
+type IncomingRoot = narf_memory::aarch64::context::SavedRoot;
+
 #[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn read_active_address_space_root() -> u64 {
     // SAFETY: forwarded CPL0 contract.
     unsafe { narf_arch::x86_64::cr::read_cr3() }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+unsafe fn save_active_address_space_root() -> IncomingRoot {
+    // SAFETY: forwarded CPL0 contract.
+    unsafe { read_active_address_space_root() }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -11657,11 +11672,17 @@ unsafe fn read_active_address_space_root() -> u64 {
 
 #[cfg(target_arch = "aarch64")]
 #[inline]
-unsafe fn restore_active_address_space_root(root: u64, _cpu: usize) {
-    // SAFETY: `root` is the complete `(root, ASID)` TTBR0 value captured on
-    // this CPU, and the retained Arc keeps the outgoing root live until after
-    // this restore. Lifetime-scoped ASIDs need no switch-time invalidation.
-    unsafe { narf_arch::aarch64::sysreg::write_ttbr0_el1(root) };
+unsafe fn save_active_address_space_root() -> IncomingRoot {
+    // SAFETY: forwarded EL1 contract.
+    unsafe { narf_memory::aarch64::context::save() }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn restore_active_address_space_root(root: IncomingRoot, _cpu: usize) {
+    // SAFETY: `root` was saved on this CPU, and the retained Arc keeps the
+    // outgoing root live until after this restore.
+    unsafe { narf_memory::aarch64::context::restore(root) };
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

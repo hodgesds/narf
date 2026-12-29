@@ -166,13 +166,19 @@ pub fn install_membarrier_ipi() {
     }
     #[cfg(target_arch = "aarch64")]
     {
-        aarch64::sgi::set_handler(
-            aarch64::sgi::SGI_MEMBARRIER,
-            narf_lib::smp::service_pending_barriers,
-        );
+        aarch64::sgi::set_handler(aarch64::sgi::SGI_MEMBARRIER, membarrier_sgi);
     }
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     narf_lib::smp::set_barrier_poke(membarrier_poke);
+}
+
+/// What other CPUs ask this one for. The interrupt is still pending when a call that this
+/// CPU did not answer in time has been withdrawn. CnP is turned on with such a call, and
+/// this CPU makes up for it here.
+#[cfg(target_arch = "aarch64")]
+fn membarrier_sgi() {
+    narf_lib::smp::service_pending_barriers();
+    narf_memory::aarch64::cnp::catch_up();
 }
 
 /// Raise [`VECTOR_MEMBARRIER`] on every CPU in `targets`.
