@@ -136,8 +136,12 @@ pub struct VideoDevice {
     /// or to the last close.
     pub(crate) owner: Option<Weak<IrqSafeSpinLock<crate::v4l2_ioctl::FdEvents>>>,
     /// How many opens there are of each `enum v4l2_priority`
-    /// (`v4l2_prio_state`).
-    pub(crate) opens: [usize; 4],
+    /// (`v4l2_prio_state`), of all nodes of the camera.
+    pub(crate) opens: Arc<IrqSafeSpinLock<[usize; 4]>>,
+    /// Set for the metadata node of a camera, which has no pictures.
+    pub(crate) meta: Option<crate::v4l2_ioctl::MetaStream>,
+    /// The metadata node of this camera. Its lock is taken after this one.
+    pub(crate) meta_node: Option<Arc<SharedDevice>>,
     /// The files that subscribed to events.
     pub(crate) listeners: Vec<Weak<IrqSafeSpinLock<crate::v4l2_ioctl::FdEvents>>>,
     /// Whoever sets the queue up, starts or stops it has it to themselves
@@ -197,7 +201,9 @@ impl VideoDevice {
             stream_ops: None,
             buffers: Vec::new(),
             owner: None,
-            opens: [0; 4],
+            opens: Arc::new(IrqSafeSpinLock::new([0; 4])),
+            meta: None,
+            meta_node: None,
             listeners: Vec::new(),
             queue_lock: Arc::new(narf_lib::mutex::Mutex::new(())),
             releasing: false,
@@ -222,7 +228,7 @@ impl VideoDevice {
 
     /// `v4l2_prio_max`: the highest priority of an open, 0 without one.
     pub(crate) fn highest_priority(&self) -> u32 {
-        let highest = self.opens.iter().rposition(|opens| *opens != 0);
+        let highest = self.opens.lock().iter().rposition(|opens| *opens != 0);
         highest.unwrap_or(0) as u32
     }
 
@@ -239,9 +245,17 @@ impl VideoDevice {
         let sequence = self.sequence;
         self.sequence = sequence.wrapping_add(1);
         let ts = narf_time::monotonic_ns();
-        if crate::v4l2_ioctl::fill_queued_buffer(self, &data, ts, sequence) {
-            // `vb2_buffer_done` wakes for every frame, not for the first alone.
-            self.readiness.set_event(READABLE, 0, READABLE);
+        let filled = crate::v4l2_ioctl::fill_queued_buffer(self, &data, ts, sequence);
+        let Some(failed) = filled else {
+            return;
+        };
+        // `vb2_buffer_done` wakes for every frame, not for the first alone.
+        self.readiness.set_event(READABLE, 0, READABLE);
+        if let Some(meta) = &self.meta_node {
+            let mut meta = meta.lock();
+            if crate::v4l2_ioctl::complete_metadata(&mut meta, ts, sequence, failed) {
+                meta.readiness.set_event(READABLE, 0, READABLE);
+            }
         }
     }
 
@@ -253,6 +267,9 @@ impl VideoDevice {
         self.clear_queue_error();
         for buf in &mut self.buffers {
             buf.cancel();
+        }
+        if let Some(meta) = &mut self.meta {
+            meta.forget();
         }
         self.refresh_readiness();
         self.readiness.notify(READABLE | POLL_ERR);
@@ -354,7 +371,29 @@ pub fn register_video_with_formats(
         return usize::MAX;
     };
     node_sysfs::publish(idx, 0, name);
+    add_meta_node(idx, name);
     idx
+}
+
+/// `uvc_meta_register`: give the camera of node `video` a metadata node. It has to do
+/// without if there is no number left.
+fn add_meta_node(video: usize, name: &str) {
+    let Some(dev) = get_device(video) else {
+        return;
+    };
+    let opens = dev.lock().opens.clone();
+    let new = |idx| {
+        let mut meta = VideoDevice::new(idx, name.into());
+        crate::v4l2_ioctl::MetaStream::attach(&mut meta);
+        meta.opens = opens;
+        meta
+    };
+    let Some(number) = add_node(new) else {
+        return;
+    };
+    let meta = get_device(number);
+    dev.lock().meta_node = meta;
+    node_sysfs::publish(number, 1, name);
 }
 
 /// Start a registered video device from what its camera streams by default,
@@ -481,7 +520,14 @@ pub fn unregister_video(index: usize) -> bool {
         return false;
     };
     node_sysfs::withdraw(index);
-    let buffers = node.lock().disconnect();
+    let (buffers, meta) = {
+        let mut dev = node.lock();
+        (dev.disconnect(), dev.meta_node.take())
+    };
+    if let Some(meta) = meta {
+        let number = meta.lock().index;
+        unregister_video(number);
+    }
     // An exporter may have more to do when its dma-buf goes.
     if buffers.iter().any(|buf| buf.is_imported()) {
         narf_scheduler::spawn(async move { drop(buffers) });
@@ -514,9 +560,10 @@ impl Drop for VideoOpen {
         let _instance_scope =
             narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
         if self.counted {
-            let mut dev = self.dev.lock();
+            let opens = self.dev.lock().opens.clone();
+            let mut opens = opens.lock();
             let priority = self.events.lock().priority as usize;
-            dev.opens[priority] = dev.opens[priority].saturating_sub(1);
+            opens[priority] = opens[priority].saturating_sub(1);
         }
         crate::v4l2_ioctl::release(&self.dev, &self.events);
     }
@@ -548,9 +595,9 @@ impl VideoFile {
     fn with(dev: Arc<IrqSafeSpinLock<VideoDevice>>, counted: bool) -> Self {
         let events = crate::v4l2_ioctl::FdEvents::new();
         let readiness = {
-            let mut dev = dev.lock();
+            let dev = dev.lock();
             if counted {
-                dev.opens[events.priority as usize] += 1;
+                dev.opens.lock()[events.priority as usize] += 1;
             }
             dev.readiness.clone()
         };
@@ -1027,6 +1074,7 @@ pub mod v4l2_tests {
 
     mod compat32;
     mod formats;
+    mod metadata;
 
     /// Base user-address the mock copies to/from (nonzero, like a real arg).
     const ARG: u64 = 512;

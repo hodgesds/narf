@@ -91,6 +91,11 @@ use crate::uvc::{ControlId, RawFormat};
 
 #[path = "compat_ioctl32.rs"]
 mod compat32;
+#[path = "meta_node.rs"]
+mod meta;
+
+pub(crate) use meta::complete as complete_metadata;
+pub use meta::{deliver_header, MetaStream};
 
 // ── Linux errno values (asm-generic/errno-base.h, errno.h) ─────────────────
 
@@ -199,6 +204,7 @@ const V4L2_FIELD_NONE: u32 = 1;
 const V4L2_COLORSPACE_SRGB: u32 = 8;
 
 const V4L2_CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
+const V4L2_CAP_META_CAPTURE: u32 = 0x0080_0000;
 const V4L2_CAP_STREAMING: u32 = 0x0400_0000;
 const V4L2_CAP_EXT_PIX_FORMAT: u32 = 0x0020_0000;
 const V4L2_CAP_DEVICE_CAPS: u32 = 0x8000_0000;
@@ -957,6 +963,16 @@ async fn import_dmabuf(file: Arc<dyn FileOps>, len: usize) -> Option<(Vec<PhysFr
     Some((frames, import))
 }
 
+impl VideoDevice {
+    /// The `enum v4l2_buf_type` of the node's queue.
+    pub(crate) fn buf_type(&self) -> u32 {
+        match self.meta {
+            Some(_) => meta::V4L2_BUF_TYPE_META_CAPTURE,
+            None => V4L2_BUF_TYPE_VIDEO_CAPTURE,
+        }
+    }
+}
+
 impl V4l2Buffer {
     /// The buffer at `index` of a queue, of `length` bytes. An MMAP buffer has the
     /// memory `pool`; the others get theirs with QBUF. `None` if there is no
@@ -1646,6 +1662,10 @@ pub fn dispatch<'a>(
             return Ok(refused);
         }
 
+        if dev.lock().meta.is_some() && !meta::knows(cmd) {
+            return Ok(errno(ENOTTY));
+        }
+
         if is_control_request(cmd) {
             wait_for_controls(&dev).await;
         }
@@ -1769,10 +1789,11 @@ fn s_priority(
     if !(V4L2_PRIORITY_BACKGROUND..=V4L2_PRIORITY_RECORD).contains(&new) {
         return errno(EINVAL);
     }
-    let mut g = dev.lock();
+    let opens = dev.lock().opens.clone();
+    let mut opens = opens.lock();
     let old = core::mem::replace(&mut events.lock().priority, new);
-    g.opens[old as usize] = g.opens[old as usize].saturating_sub(1);
-    g.opens[new as usize] += 1;
+    opens[old as usize] = opens[old as usize].saturating_sub(1);
+    opens[new as usize] += 1;
     0
 }
 
@@ -1823,7 +1844,8 @@ async fn handle(
     ctx: &dyn IoctlContext,
     events: &Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> Result<u64, FsError> {
-    // `check_fmt`: a camera has the single-planar capture queue alone.
+    // `check_fmt`: a node has one queue, the single-planar one for video.
+    let own_type = dev.lock().buf_type();
     let buf_type = match cmd {
         VIDIOC_ENUM_FMT | VIDIOC_QUERYBUF | VIDIOC_PREPARE_BUF | VIDIOC_QBUF | VIDIOC_DQBUF
         | VIDIOC_REQBUFS => 4,
@@ -1837,7 +1859,7 @@ async fn handle(
         // other one, and leave it in the answer.
         let either = matches!(cmd, VIDIOC_CROPCAP | VIDIOC_G_SELECTION);
         match rd_u32(b, buf_type) {
-            V4L2_BUF_TYPE_VIDEO_CAPTURE => {}
+            asked if asked == own_type => {}
             V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE if either => {}
             _ => return Ok(errno(EINVAL)),
         }
@@ -1858,6 +1880,11 @@ async fn handle(
     }
     Ok(match cmd {
         VIDIOC_QUERYCAP => query_cap(dev, b),
+        VIDIOC_ENUM_FMT | VIDIOC_G_FMT | VIDIOC_S_FMT | VIDIOC_TRY_FMT
+            if own_type == meta::V4L2_BUF_TYPE_META_CAPTURE =>
+        {
+            meta::format(dev, cmd, b)
+        }
         VIDIOC_ENUM_FMT => enum_fmt(dev, b),
         VIDIOC_G_FMT => g_fmt(dev, b),
         VIDIOC_S_FMT => s_fmt(dev, b, true).await,
@@ -1903,18 +1930,33 @@ async fn handle(
 }
 
 fn query_cap(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
-    let (name, idx) = {
+    let (name, idx, is_meta, has_meta) = {
         let g = dev.lock();
-        (g.name.clone(), g.index)
+        let is_meta = g.meta.is_some();
+        (
+            g.name.clone(),
+            g.index,
+            is_meta,
+            is_meta || g.meta_node.is_some(),
+        )
     };
     wr_cstr(b, 0, 16, "uvcvideo"); // driver[16]
     wr_cstr(b, 16, 32, &name); // card[32]
     let bus = alloc::format!("usb-narf-{}", idx);
     wr_cstr(b, 48, 32, &bus); // bus_info[32]
     wr_u32(b, 80, V4L2_VERSION); // version
-    let caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING | V4L2_CAP_EXT_PIX_FORMAT;
-    wr_u32(b, 84, caps | V4L2_CAP_DEVICE_CAPS); // capabilities
-    wr_u32(b, 88, caps); // device_caps
+    let common = V4L2_CAP_STREAMING | V4L2_CAP_EXT_PIX_FORMAT;
+    // The capabilities are those of all nodes of the camera.
+    let mut all = common | V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_DEVICE_CAPS;
+    if has_meta {
+        all |= V4L2_CAP_META_CAPTURE;
+    }
+    let own = match is_meta {
+        true => V4L2_CAP_META_CAPTURE,
+        false => V4L2_CAP_VIDEO_CAPTURE,
+    };
+    wr_u32(b, 84, all); // capabilities
+    wr_u32(b, 88, common | own); // device_caps
     0
 }
 
@@ -2224,7 +2266,9 @@ async fn create_bufs(
     events: &Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> u64 {
     let (count, memory) = (rd_u32(b, 4) as usize, rd_u32(b, 8));
-    let length = rd_u32(b, 44); // format.fmt.pix.sizeimage
+    let is_meta = dev.lock().meta.is_some();
+    // format.fmt.meta.buffersize or format.fmt.pix.sizeimage
+    let length = rd_u32(b, if is_meta { 28 } else { 44 });
     if !is_memory(memory) {
         return errno(EINVAL);
     }
@@ -2265,7 +2309,9 @@ async fn create_bufs(
     }
     wr_u32(b, 0, first as u32); // index
     wr_u32(b, 4, created as u32); // count
-    sanitize_pix_format(&mut b[24..24 + SZ_PIX_FORMAT]); // format.fmt.pix
+    if !is_meta {
+        sanitize_pix_format(&mut b[24..24 + SZ_PIX_FORMAT]); // format.fmt.pix
+    }
     b[224..].fill(0);
     wr_u32(b, 224, BUF_CAPS | V4L2_BUF_CAP_SUPPORTS_MAX_NUM_BUFFERS); // capabilities
     wr_u32(b, 232, MAX_BUFFERS as u32); // max_num_buffers
@@ -2273,7 +2319,7 @@ async fn create_bufs(
 }
 
 /// `__fill_v4l2_buffer`: the `v4l2_buffer` that describes `buf` at `index`.
-fn write_buffer_desc(b: &mut [u8], index: u32, buf: &V4l2Buffer) {
+fn write_buffer_desc(b: &mut [u8], buf_type: u32, index: u32, buf: &V4l2Buffer) {
     b.fill(0);
     let mut flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC | V4L2_BUF_FLAG_TSTAMP_SRC_SOE;
     if buf.mapped() {
@@ -2288,7 +2334,7 @@ fn write_buffer_desc(b: &mut [u8], index: u32, buf: &V4l2Buffer) {
     }
     let us = buf.timestamp_ns / 1_000;
     wr_u32(b, 0, index); // index
-    wr_u32(b, 4, V4L2_BUF_TYPE_VIDEO_CAPTURE); // type
+    wr_u32(b, 4, buf_type); // type
     wr_u32(b, 8, buf.bytesused); // bytesused
     wr_u32(b, 12, flags); // flags
     wr_u32(b, 16, V4L2_FIELD_NONE); // field
@@ -2306,7 +2352,7 @@ fn querybuf(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8]) -> u64 {
     let Some(buf) = g.buffers.get(index as usize) else {
         return errno(EINVAL);
     };
-    write_buffer_desc(b, index, buf);
+    write_buffer_desc(b, g.buf_type(), index, buf);
     0
 }
 
@@ -2513,18 +2559,16 @@ fn first_in(g: &VideoDevice, state: QState) -> Option<usize> {
 }
 
 /// Fill the first queued buffer with `data`, the frame with number `sequence`,
-/// which was captured at `ts_ns`, and mark it `Done`. Returns `false` if no
-/// buffer is queued. The driver calls this the moment a frame completes, so the
+/// which was captured at `ts_ns`, and mark it `Done`. Returns whether it is
+/// damaged, `None` if no buffer is queued. The driver calls this the moment a frame completes, so the
 /// timestamp reflects capture time, not dequeue time.
 pub(crate) fn fill_queued_buffer(
     dev: &mut VideoDevice,
     data: &[u8],
     ts_ns: u64,
     sequence: u32,
-) -> bool {
-    let Some(idx) = first_in(dev, QState::Queued) else {
-        return false;
-    };
+) -> Option<bool> {
+    let idx = first_in(dev, QState::Queued)?;
     let buf = &mut dev.buffers[idx];
     let used = buf.fill(data);
     // As in Linux a frame that is too long for its buffer is damaged.
@@ -2533,7 +2577,7 @@ pub(crate) fn fill_queued_buffer(
     buf.sequence = sequence;
     buf.timestamp_ns = ts_ns;
     buf.state = QState::Done;
-    true
+    Some(buf.failed)
 }
 
 #[doc(hidden)]
@@ -2627,8 +2671,9 @@ async fn dqbuf(
                 return Ok(errno(EIO));
             }
             if let Some(index) = first_in(&g, QState::Done) {
+                let buf_type = g.buf_type();
                 let buf = &mut g.buffers[index];
-                write_buffer_desc(b, index as u32, buf);
+                write_buffer_desc(b, buf_type, index as u32, buf);
                 wr_u32(b, 12, rd_u32(b, 12) & !V4L2_BUF_FLAG_DONE);
                 buf.state = QState::Dequeued;
                 buf.prepared = false;
@@ -2651,7 +2696,7 @@ async fn dqbuf(
 
 async fn streamon(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, b: &mut [u8], on: bool) -> u64 {
     // arg points to an `int` buf-type.
-    if rd_u32(b, 0) != V4L2_BUF_TYPE_VIDEO_CAPTURE {
+    if rd_u32(b, 0) != dev.lock().buf_type() {
         return errno(EINVAL);
     }
     if on {
