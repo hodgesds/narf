@@ -2800,6 +2800,7 @@ fn smoke_drm_map_dumb_resolves_to_phys() -> TestResult {
             mmap_offset,
             refcount: 1,
             dma_buf: Default::default(),
+            commit: Default::default(),
         });
         card.grant_dumb_handle(SMOKE_MASTER_ID, handle);
         crate::drm_registry::register_drm_card_with_state(
@@ -2864,6 +2865,7 @@ fn smoke_drm_prime_export_aliases_dumb_frames() -> TestResult {
             mmap_offset: (handle as u64) << 12,
             refcount: 1,
             dma_buf: Default::default(),
+            commit: Default::default(),
         });
         card.grant_dumb_handle(SMOKE_MASTER_ID, handle);
         crate::drm_registry::register_drm_card_with_state(
@@ -3205,6 +3207,43 @@ kernel_test_in!(
     smoke_drm_dumb_handles_belong_to_their_open
 );
 
+/// The page of a dumb buffer counts in `vm_committed_as` until it goes, as one of the
+/// shmem file that the buffer is with the drivers for virtual machines.
+fn smoke_drm_dumb_buffer_counts_as_committed() -> TestResult {
+    use narf_memory::commit::memory_committed;
+    let idx = register_test_card_unmastered();
+    let result = (|| {
+        let Some(file) = crate::drm_devfs_bridge::DriCardFile::new(idx) else {
+            return TestResult::Fail("card did not open");
+        };
+        let before = memory_committed();
+        let Ok(handle) = create_dumb_page(&file) else {
+            return TestResult::Fail("CREATE_DUMB");
+        };
+        if memory_committed() != before + 1 {
+            return TestResult::Fail("the page of a dumb buffer does not count");
+        }
+        // The framebuffer keeps the page, and the last one to go gives it back.
+        if addfb_dumb_page(&file, handle) != Ok(0)
+            || close_dumb(&file, handle, true) != Ok(0)
+            || memory_committed() != before + 1
+        {
+            return TestResult::Fail("a page that is still there does not count");
+        }
+        drop(file);
+        if memory_committed() != before {
+            return TestResult::Fail("the page of a buffer that went counts");
+        }
+        TestResult::Pass
+    })();
+    crate::drm_registry::unplug(idx);
+    result
+}
+kernel_test_in!(
+    "drivers/gpu/drm_ioctl",
+    smoke_drm_dumb_buffer_counts_as_committed
+);
+
 /// CREATE_DUMB, MAP_DUMB and DESTROY_DUMB are not DRM_RENDER_ALLOW: a render
 /// node answers EACCES for each, and makes and drops nothing. A size that 32
 /// bits do not hold is EINVAL on a primary node.
@@ -3400,6 +3439,7 @@ fn smoke_drm_dumb_backing_survives_gem_close_while_fb_held() -> TestResult {
         mmap_offset: (handle as u64) << 12,
         refcount: 1,
         dma_buf: Default::default(),
+        commit: Default::default(),
     });
     // ADDFB2 takes a reference (refcount 1 -> 2). XR24 = 0x34325258.
     let fb = card.addfb2(64, 64, 0x3432_5258, 256, handle).unwrap();
@@ -3452,6 +3492,7 @@ fn smoke_drm_setcrtc_with_fb_succeeds() -> TestResult {
             mmap_offset: (handle as u64) << 12,
             refcount: 1,
             dma_buf: Default::default(),
+            commit: Default::default(),
         });
         // Register a framebuffer backed by this handle.
         let fb_id = card
@@ -4058,6 +4099,7 @@ fn smoke_drm_prime_dumb_exports_share_dma_resv() -> TestResult {
             mmap_offset: (handle as u64) << 12,
             refcount: 1,
             dma_buf: Default::default(),
+            commit: Default::default(),
         });
         card.grant_dumb_handle(SMOKE_MASTER_ID, handle);
         crate::drm_registry::register_drm_card_with_state(
@@ -4408,6 +4450,7 @@ fn smoke_drm_native_planes_refuse_what_scanout_cannot_show() -> TestResult {
             mmap_offset: (handle as u64) << 12,
             refcount: 1,
             dma_buf: Default::default(),
+            commit: Default::default(),
         });
         handle
     };
@@ -4618,6 +4661,7 @@ fn smoke_drm_navi48_plane_formats_end_to_end() -> TestResult {
             mmap_offset: (handle as u64) << 12,
             refcount: 1,
             dma_buf: Default::default(),
+            commit: Default::default(),
         });
         handle
     };
@@ -5527,6 +5571,7 @@ fn smoke_drm_ioctl_native_overlay_planes() -> TestResult {
                 mmap_offset: (handle as u64) << 12,
                 refcount: 1,
                 dma_buf: Default::default(),
+                commit: Default::default(),
             });
             card.addfb2(w, h, format, w * 4, handle).unwrap()
         };
@@ -5557,6 +5602,7 @@ fn smoke_drm_ioctl_native_overlay_planes() -> TestResult {
                 mmap_offset: (handle as u64) << 12,
                 refcount: 1,
                 dma_buf: Default::default(),
+                commit: Default::default(),
             });
             let mut cmd = FbCmd {
                 width: 32,
@@ -6075,6 +6121,7 @@ fn smoke_drm_ioctl_native_cursor_plane() -> TestResult {
                 mmap_offset: (handle as u64) << 12,
                 refcount: 1,
                 dma_buf: Default::default(),
+                commit: Default::default(),
             });
             handle
         };

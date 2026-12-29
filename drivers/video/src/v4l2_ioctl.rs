@@ -922,6 +922,7 @@ impl PoolFrames {
     /// memory for them.
     fn grow(&mut self, pages: usize) -> bool {
         for _ in 0..pages {
+            narf_memory::reclaim::make_room_first(narf_memory::reclaim::RoomFor::Task);
             let Ok(frame) = alloc_frame_above_min() else {
                 return false;
             };

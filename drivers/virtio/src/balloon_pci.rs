@@ -126,6 +126,14 @@ pub struct VirtioBalloonPci {
     pub ready: bool,
 }
 
+/// The host took the pages `pfns` (`change` 1) or gave them back (-1).
+fn count_pages(pfns: &[u32], change: i64) {
+    for &pfn in pfns {
+        let phys = narf_memory::PhysAddr::new(u64::from(pfn) << 12);
+        narf_memory::vmstat::count_balloon(phys, change);
+    }
+}
+
 impl core::fmt::Debug for VirtioBalloonPci {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("VirtioBalloonPci")
@@ -324,6 +332,7 @@ impl VirtioBalloonPci {
         self.submit_pfns(/*queue=*/ 0, pfns)?;
         narf_lib::sync::vec_reserve_outside_lock(&self.inflated, pfns.len());
         self.inflated.lock().extend_from_slice(pfns);
+        count_pages(pfns, 1);
         self.note_actual(pfns.len() as i64);
         Ok(())
     }
@@ -354,6 +363,7 @@ impl VirtioBalloonPci {
         let n = pfns.len();
         for chunk in pfns.chunks(MAX_PFNS_PER_REQ) {
             self.submit_pfns(/*queue=*/ 1, chunk)?;
+            count_pages(chunk, -1);
         }
         self.note_actual(-(n as i64));
         Ok(n)
@@ -559,6 +569,7 @@ impl VirtioBalloonPci {
     pub fn deflate(&self, pfns: &[u32]) -> Result<(), VirtioPciError> {
         self.submit_pfns(/*queue=*/ 1, pfns)?;
         self.inflated.lock().retain(|p| !pfns.contains(p));
+        count_pages(pfns, -1);
         self.note_actual(-(pfns.len() as i64));
         Ok(())
     }

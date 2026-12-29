@@ -1266,6 +1266,10 @@ impl FileOps for IdmappedFile {
         self.inner.disarm_readiness(task_id)
     }
 
+    fn fasync_sets_owner(&self) -> bool {
+        self.inner.fasync_sets_owner()
+    }
+
     fn acknowledge_poll_readiness(&self, readiness: u32) -> u32 {
         self.inner.acknowledge_poll_readiness(readiness)
     }
@@ -1359,6 +1363,10 @@ impl FileOps for IdmappedFile {
 
     fn mmap_vm_flags(&self, offset: u64) -> MmapVmFlags {
         self.inner.mmap_vm_flags(offset)
+    }
+
+    fn chooses_mmap_address(&self) -> bool {
+        self.inner.chooses_mmap_address()
     }
 
     fn mmap_object(&self, offset: u64, len: usize) -> Option<Result<crate::MmapObject, FsError>> {
@@ -1740,6 +1748,14 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.net_ns()
     }
 
+    fn net_ns_by_id(&self, id: u64) -> Option<Arc<dyn crate::NetNs>> {
+        self.inner.net_ns_by_id(id)
+    }
+
+    fn install_net_ns(&self, id: u64) -> Result<i32, FsError> {
+        self.inner.install_net_ns(id)
+    }
+
     fn pin_user_pages(
         &self,
         address: u64,
@@ -1847,6 +1863,10 @@ impl FsInstance for IdmappedFs {
 
     fn inode_identity(&self) -> usize {
         self.inner.inode_identity()
+    }
+
+    fn superblock_identity(&self) -> (usize, u64) {
+        self.inner.superblock_identity()
     }
 
     fn always_read_only(&self) -> bool {

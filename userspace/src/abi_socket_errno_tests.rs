@@ -537,6 +537,15 @@ fn smoke_abi_socket_bluetooth_hci_ioctls() -> TestResult {
         if sys(Syscall::Ioctl, a2(fd, 0x4004_48c9, 0)) != Some(ENODEV) {
             return Err("HCIDEVUP on an absent controller must be ENODEV");
         }
+        // HCISETLINKMODE takes a struct hci_dev_req: dev 0, HCI_LM_MASTER.
+        let mut mode = [0u8, 0, 0, 0, 1, 0, 0, 0];
+        if sys(
+            Syscall::Ioctl,
+            a2(fd, 0x4004_48e2, mode.as_mut_ptr() as u64),
+        ) != Some(ENODEV)
+        {
+            return Err("HCISETLINKMODE on an absent controller must be ENODEV");
+        }
         close(fd);
         Ok(())
     })
@@ -608,7 +617,9 @@ fn smoke_abi_socket_bluetooth_hci_channel_caps() -> TestResult {
     const HCIDEVUP: u64 = 0x4004_48c9;
     const HCIDEVDOWN: u64 = 0x4004_48ca;
     const HCIGETDEVLIST: u64 = 0x8004_48d2;
-    with_setup(|| {
+    let saved = narf_filesystem::bluetooth::__test_snapshot_providers();
+    narf_filesystem::bluetooth::install_hci_user_channel_handler(fake_hci_user_channel);
+    let result = with_setup(|| {
         let cases: [(&[u32], [i64; 5]); 3] = [
             // RAW, USER, MONITOR, CONTROL, LOGGING
             (&[], [0, EPERM, EPERM, 0, EPERM]),
@@ -668,7 +679,10 @@ fn smoke_abi_socket_bluetooth_hci_channel_caps() -> TestResult {
             close(open(AF_BLUETOOTH, kind, proto)?);
         }
         Ok(())
-    })
+    });
+    narf_filesystem::bluetooth::__test_restore_providers(saved);
+    HELD.lock().clear();
+    result
 }
 kernel_test_in!(
     "syscall_abi/socket_errno",
@@ -716,6 +730,33 @@ kernel_test_in!(
     "syscall_abi/socket_errno",
     smoke_abi_socket_bluetooth_hci_raw_send_caps
 );
+
+/// The controllers that a socket has for itself with [`fake_hci_user_channel`],
+/// and which socket that is.
+static HELD: narf_lib::sync::IrqSafeSpinLock<
+    alloc::vec::Vec<(u16, narf_filesystem::bluetooth::MgmtSocket)>,
+> = narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+/// Controllers 0 and 1 are there, and off.
+fn fake_hci_user_channel(
+    dev: u16,
+    socket: narf_filesystem::bluetooth::MgmtSocket,
+    take: bool,
+) -> Result<(), i64> {
+    let mut held = HELD.lock();
+    if !take {
+        held.retain(|h| *h != (dev, socket));
+        return Ok(());
+    }
+    if dev > 1 {
+        return Err(narf_lib::errno::ENODEV);
+    }
+    if held.iter().any(|(d, _)| *d == dev) {
+        return Err(narf_lib::errno::EBUSY);
+    }
+    held.push((dev, socket));
+    Ok(())
+}
 
 /// What the fake controller 0 has queued for its sockets.
 static HCI_PACKETS: narf_lib::sync::IrqSafeSpinLock<
@@ -767,6 +808,7 @@ fn smoke_abi_socket_bluetooth_hci_raw_fan_out() -> TestResult {
 
     let saved = narf_filesystem::bluetooth::__test_snapshot_providers();
     narf_filesystem::bluetooth::install_hci_handlers(fake_hci_send, fake_hci_drain);
+    narf_filesystem::bluetooth::install_hci_user_channel_handler(fake_hci_user_channel);
     let result = with_setup(|| {
         hold_only(&[CAP_NET_ADMIN, CAP_NET_RAW]);
         let (unset, unset_bound) = hci_bound(0, HCI_CHANNEL_RAW)?;
@@ -841,12 +883,111 @@ fn smoke_abi_socket_bluetooth_hci_raw_fan_out() -> TestResult {
         Ok(())
     });
     HCI_PACKETS.lock().clear();
+    HELD.lock().clear();
     narf_filesystem::bluetooth::__test_restore_providers(saved);
     result
 }
 kernel_test_in!(
     "syscall_abi/socket_errno",
     smoke_abi_socket_bluetooth_hci_raw_fan_out
+);
+
+fn fake_hci_count() -> usize {
+    1
+}
+
+fn fake_hci_info(dev: u16) -> Option<alloc::vec::Vec<u8>> {
+    (dev == 0).then(|| alloc::vec![0; 92])
+}
+
+fn fake_hci_power(dev: u16, _on: bool) -> bool {
+    dev == 0
+}
+
+fn fake_hci_link_mode(dev: u16, _mode: u32) -> Result<(), narf_filesystem::FsError> {
+    if dev == 0 {
+        Ok(())
+    } else {
+        Err(narf_filesystem::FsError::NoDevice)
+    }
+}
+
+/// `hci_dev_cmd` / `hci_dev_close` / `hci_dev_open`: while a socket has a
+/// controller for itself with the user channel, HCISETLINKMODE and HCIDEVDOWN
+/// are EBUSY, and HCIDEVUP is EALREADY. One that is not there is ENODEV all the
+/// same, and a raw socket takes nothing over. A bind to the user channel fails
+/// with what the stack says, a socket that is bound is EALREADY, and closing it
+/// gives the controller back (`hci_sock_bind`, `hci_sock_release`).
+fn smoke_abi_socket_bluetooth_hci_user_channel_is_busy() -> TestResult {
+    use crate::handlers::{CAP_NET_ADMIN, CAP_NET_RAW};
+    const HCIDEVUP: u64 = 0x4004_48c9;
+    const HCIDEVDOWN: u64 = 0x4004_48ca;
+    const HCISETLINKMODE: u64 = 0x4004_48e2;
+    const EBUSY: i64 = -16;
+    const EALREADY: i64 = -114;
+    let saved = narf_filesystem::bluetooth::__test_snapshot_providers();
+    narf_filesystem::bluetooth::install_hci_ioctl_handlers(
+        fake_hci_count,
+        fake_hci_info,
+        fake_hci_power,
+    );
+    narf_filesystem::bluetooth::install_hci_link_mode_handler(fake_hci_link_mode);
+    narf_filesystem::bluetooth::install_hci_user_channel_handler(fake_hci_user_channel);
+    let result = with_setup(|| {
+        hold_only(&[CAP_NET_ADMIN, CAP_NET_RAW]);
+        let (raw, raw_bound) = hci_bound(0, HCI_CHANNEL_RAW)?;
+        let ask = |dev: u8| {
+            // struct hci_dev_req: the controller, HCI_LM_MASTER.
+            let mut mode = [dev, 0, 0, 0, 1, 0, 0, 0];
+            let mode = mode.as_mut_ptr() as u64;
+            [
+                sys(Syscall::Ioctl, a2(raw, HCISETLINKMODE, mode)),
+                sys(Syscall::Ioctl, a2(raw, HCIDEVDOWN, u64::from(dev))),
+            ]
+        };
+        if raw_bound != Some(0) || ask(0) != [Some(0); 2] {
+            return Err("a controller that nobody has taken over was refused");
+        }
+        let (user, user_bound) = hci_bound(0, HCI_CHANNEL_USER)?;
+        let (absent, absent_bound) = hci_bound(2, HCI_CHANNEL_USER)?;
+        if user_bound != Some(0) || absent_bound != Some(ENODEV) {
+            return Err("bind to the user channel must be for a controller that is there");
+        }
+        let (second, second_bound) = hci_bound(0, HCI_CHANNEL_USER)?;
+        if second_bound != Some(EBUSY) {
+            return Err("a second user channel must be EBUSY");
+        }
+        if bind(user, &sockaddr_hci(0, HCI_CHANNEL_RAW)) != Some(EALREADY) {
+            return Err("a socket that is bound must be EALREADY");
+        }
+        if ask(0) != [Some(EBUSY); 2] {
+            return Err("a controller with a user channel must be EBUSY");
+        }
+        if sys(Syscall::Ioctl, a2(raw, HCIDEVUP, 0)) != Some(EALREADY) {
+            return Err("a controller with a user channel must be on already");
+        }
+        if ask(1) != [Some(ENODEV); 2] {
+            return Err("an absent controller must be ENODEV before that");
+        }
+        close(user);
+        if ask(0) != [Some(0); 2] {
+            return Err("the controller stayed busy without its user channel");
+        }
+        if bind(second, &sockaddr_hci(0, HCI_CHANNEL_USER)) != Some(0) {
+            return Err("the closed socket did not give the controller back");
+        }
+        close(second);
+        close(absent);
+        close(raw);
+        Ok(())
+    });
+    HELD.lock().clear();
+    narf_filesystem::bluetooth::__test_restore_providers(saved);
+    result
+}
+kernel_test_in!(
+    "syscall_abi/socket_errno",
+    smoke_abi_socket_bluetooth_hci_user_channel_is_busy
 );
 
 /// The replies that wait unread on a mgmt socket are bounded; a socket that is
@@ -946,6 +1087,150 @@ fn smoke_abi_socket_bluetooth_mgmt_trust() -> TestResult {
 kernel_test_in!(
     "syscall_abi/socket_errno",
     smoke_abi_socket_bluetooth_mgmt_trust
+);
+
+/// NEW_SETTINGS, as [`setting_changed`] publishes it.
+const NEW_SETTINGS: [u8; 10] = [0x06, 0x00, 0xfe, 0xff, 0x04, 0x00, 1, 0, 0, 0];
+
+/// A mgmt handler whose every command changes a setting. It answers with a
+/// Command Complete that has the number of the socket in it. A command
+/// without parameters fails its write().
+fn setting_changed(
+    command: &[u8],
+    _trusted: bool,
+    from: narf_filesystem::bluetooth::MgmtSocket,
+) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, narf_filesystem::FsError> {
+    use narf_filesystem::bluetooth::{publish_mgmt_frame, MgmtAudience};
+    if command.len() == 6 {
+        return Err(narf_filesystem::FsError::AlreadyExists);
+    }
+    publish_mgmt_frame(&NEW_SETTINGS, MgmtAudience::AllBut(from));
+    let mut reply = alloc::vec![0x01, 0x00, 0xfe, 0xff, 0x0b, 0x00, 0x09, 0x00, 0x00];
+    reply.extend_from_slice(&from.0.to_le_bytes());
+    Ok(alloc::vec![reply])
+}
+
+/// A mgmt socket reads of what it has changed in the answer to its command
+/// and in no event, which the other sockets get. The late end of a command
+/// goes to its own socket alone, trusted or not (Linux `mgmt_event` with
+/// `skip_sk`, `mgmt_cmd_complete`).
+fn smoke_abi_socket_bluetooth_mgmt_asker() -> TestResult {
+    use narf_filesystem::bluetooth::{
+        install_mgmt_handler, publish_mgmt_frame, MgmtAudience, MgmtSocket,
+    };
+
+    let previous = install_mgmt_handler(setting_changed);
+    let result = with_setup(|| {
+        hold_only(&[crate::handlers::CAP_NET_ADMIN]);
+        let (asker, asker_bound) = hci_bound(HCI_DEV_NONE, HCI_CHANNEL_CONTROL)?;
+        let (other, other_bound) = hci_bound(HCI_DEV_NONE, HCI_CHANNEL_CONTROL)?;
+        if asker_bound != Some(0) || other_bound != Some(0) {
+            return Err("bind to the mgmt control channel must succeed");
+        }
+        let command = [0x09u8, 0x00, 0xfe, 0xff, 0x01, 0x00, 0x01];
+        let mut frame = [0u8; 24];
+        if send(asker, &command, 0) != Some(7)
+            || recv(asker, &mut frame, 0) != Some(17)
+            || frame[..2] != [0x01, 0x00]
+        {
+            return Err("the asker must get the answer to its command first");
+        }
+        let mut number = [0u8; 8];
+        number.copy_from_slice(&frame[9..17]);
+        let from = MgmtSocket(u64::from_le_bytes(number));
+        if recv(asker, &mut frame, 0) != Some(EAGAIN) {
+            return Err("the asker must not get the event for its own change");
+        }
+        if recv(other, &mut frame, 0) != Some(10) || frame[..10] != NEW_SETTINGS {
+            return Err("the other socket must get the event");
+        }
+        if send(asker, &command[..6], 0) != Some(EEXIST)
+            || recv(asker, &mut frame, 0) != Some(EAGAIN)
+        {
+            return Err("a command must fail its write() with what the stack says, unanswered");
+        }
+        let late = [0x01u8, 0x00, 0xfe, 0xff, 0x03, 0x00, 0x14, 0x00, 0x00];
+        publish_mgmt_frame(&late, MgmtAudience::Only(from));
+        if recv(other, &mut frame, 0) != Some(EAGAIN) {
+            return Err("the end of a command must go to its own socket alone");
+        }
+        if recv(asker, &mut frame, 0) != Some(9) || frame[..9] != late {
+            return Err("the asker must get the late end of its command");
+        }
+        close(asker);
+        close(other);
+        Ok(())
+    });
+    if let Some(previous) = previous {
+        install_mgmt_handler(previous);
+    }
+    result
+}
+kernel_test_in!(
+    "syscall_abi/socket_errno",
+    smoke_abi_socket_bluetooth_mgmt_asker
+);
+
+/// A mgmt handler that answers every command with SUCCESS.
+fn command_done(
+    command: &[u8],
+    _trusted: bool,
+    _from: narf_filesystem::bluetooth::MgmtSocket,
+) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, narf_filesystem::FsError> {
+    let reply = [
+        0x01, 0x00, 0x00, 0x00, 0x03, 0x00, command[0], command[1], 0x00,
+    ];
+    Ok(alloc::vec![reply.to_vec()])
+}
+
+/// A mgmt socket that has used READ_EXT_INFO gets EXT_INFO_CHANGED, and no
+/// CLASS_OF_DEV_CHANGED or LOCAL_NAME_CHANGED any more; for the others it is
+/// the other way round (Linux `read_ext_controller_info`).
+fn smoke_abi_socket_bluetooth_mgmt_ext_info() -> TestResult {
+    use narf_filesystem::bluetooth::{install_mgmt_handler, publish_mgmt_event};
+
+    let previous = install_mgmt_handler(command_done);
+    let result = with_setup(|| {
+        hold_only(&[crate::handlers::CAP_NET_ADMIN]);
+        let (reader, reader_bound) = hci_bound(HCI_DEV_NONE, HCI_CHANNEL_CONTROL)?;
+        let (other, other_bound) = hci_bound(HCI_DEV_NONE, HCI_CHANNEL_CONTROL)?;
+        if reader_bound != Some(0) || other_bound != Some(0) {
+            return Err("bind to the mgmt control channel must succeed");
+        }
+        let mut frame = [0u8; 24];
+        if send(reader, &[0x42u8, 0x00, 0x00, 0x00, 0x00, 0x00], 0) != Some(6)
+            || recv(reader, &mut frame, 0) != Some(9)
+        {
+            return Err("READ_EXT_INFO must be answered");
+        }
+        // Class, name, extended information, settings.
+        for event in [0x07u8, 0x08, 0x25, 0x06] {
+            publish_mgmt_event(&[event, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        }
+        for (socket, expected) in [(reader, [0x25u8, 0x06, 0]), (other, [0x07, 0x08, 0x06])] {
+            for event in expected {
+                let got = recv(socket, &mut frame, 0);
+                let right = match event {
+                    0 => got == Some(EAGAIN),
+                    _ => got == Some(6) && frame[0] == event,
+                };
+                if !right {
+                    return Err("the events must follow whether READ_EXT_INFO was used");
+                }
+            }
+        }
+        close(reader);
+        close(other);
+        Ok(())
+    });
+    if let Some(previous) = previous {
+        install_mgmt_handler(previous);
+    }
+    result
+}
+kernel_test_in!(
+    "syscall_abi/socket_errno",
+    smoke_abi_socket_bluetooth_mgmt_ext_info
 );
 
 /// `bt_sock_create`: outside the initial network namespace the family is

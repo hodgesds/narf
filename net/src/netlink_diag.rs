@@ -634,11 +634,6 @@ struct Listing {
 }
 
 impl Walk for Listing {
-    fn min_dump_alloc(&self) -> usize {
-        // A socket with its memory and congestion attributes.
-        4096
-    }
-
     fn pass(&mut self, skb: &mut Skb, _cb: &mut Callback, reader: &dyn Reader) -> Result<(), i32> {
         while let Some(place) = self.place {
             let Some(entries) = self.asked.sockets.behind(place) else {

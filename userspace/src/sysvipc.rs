@@ -24,6 +24,8 @@ use core::task::Waker;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_map::TcbQueue;
+use narf_memory::kmem::{charge_first, KernelItem};
+use narf_memory::KernelCharge;
 
 use crate::syscall::{SyscallReturn, TrapContext};
 
@@ -338,6 +340,14 @@ struct SemSet {
     /// SEM_UNDO adjustments are owned by the semaphore array in Linux.  Keep
     /// them under the same per-set lock so unrelated arrays never contend.
     undos: SemUndoTable,
+    /// `sem_alloc`: the memory cgroup of the task that made it.
+    _memory: KernelCharge,
+}
+
+/// What a memory cgroup is charged for a set of `nsems` semaphores.
+fn sem_set_bytes(nsems: usize) -> u64 {
+    let each = size_of::<i32>() + size_of::<u64>() + 2 * size_of::<usize>();
+    (size_of::<SemSet>() + nsems * each) as u64
 }
 
 type SemSetRef = Arc<IrqSafeSpinLock<SemSet>>;
@@ -347,6 +357,8 @@ struct SemUndo {
     /// Linux stores one dense `semadj[]` per undo owner and semaphore set.
     /// Keeping the same shape makes the per-operation member lookup O(1).
     adjustments: Vec<i32>,
+    /// `find_alloc_undo`: the memory cgroup of its owner.
+    _memory: KernelCharge,
 }
 
 type SemUndoTable = Vec<SemUndo>;
@@ -854,12 +866,12 @@ fn local_sem_lookup_cache_slot(object: IpcObjectKey) -> &'static SemLookupCacheS
     &SEM_LOOKUP_CACHE[cpu][sem_lookup_cache_way(object)]
 }
 
-/// Drop every CPU's cached reference to `object`.
+/// Drop every CPU's cached reference to `object`, so that a set that is gone does not
+/// keep its memory.
 ///
-/// Called from both places a set leaves `state.sets`: `IPC_RMID` and
-/// `ipc_namespace_drop`. The cache is per-CPU, so the removing CPU has to
-/// reach across to slots it does not otherwise touch — a set removed on one
-/// CPU while another has it cached is exactly the case that breaks.
+/// Called after both places where a set leaves `state.sets`, `IPC_RMID` and
+/// `ipc_namespace_drop`, once their locks are released: [`with_cached_sem_set`] takes
+/// the lock of a set with that of a slot held.
 ///
 /// Only the one way this object hashes to is examined, so the sweep is
 /// `MAX_CPUS` lock acquisitions rather than the whole table.
@@ -881,72 +893,61 @@ fn invalidate_sem_lookup_cache(object: IpcObjectKey) {
 
 fn lookup_sem_set(object: IpcObjectKey) -> Option<SemSetRef> {
     let slot = local_sem_lookup_cache_slot(object);
-    if let Some(set) = {
+    let cached = {
         let cached = slot.0.lock();
         cached
             .as_ref()
             .filter(|entry| entry.object == object)
             .map(|entry| Arc::clone(&entry.set))
-    } {
-        return Some(set);
-    }
-
-    let set = with_sem_state(|state| state.sets.get(&object).cloned())?;
-    let old = {
-        let set_guard = set.lock();
-        if set_guard.removed {
-            drop(set_guard);
+    };
+    if let Some(set) = cached {
+        if !set.lock().removed {
             return Some(set);
         }
-        let mut cached = slot.0.lock();
-        cached.replace(SemLookupCacheEntry {
-            object,
-            set: Arc::clone(&set),
-        })
-    };
-    // Arc destruction can cascade; keep it outside both IRQ-safe locks.
+    }
+    find_and_cache_sem_set(slot, object)
+}
+
+/// The set that has the id now, which `slot` has from here on.
+fn find_and_cache_sem_set(slot: &SemLookupCacheSlot, object: IpcObjectKey) -> Option<SemSetRef> {
+    let set = with_sem_state(|state| state.sets.get(&object).cloned())?;
+    let old = slot.0.lock().replace(SemLookupCacheEntry {
+        object,
+        set: Arc::clone(&set),
+    });
+    // Arc destruction can cascade; keep it outside the IRQ-safe cache lock.
     drop(old);
     Some(set)
 }
 
-/// Run a short set-local operation while the calling CPU's cache entry keeps
+/// Run a short operation on a set, locked, while the calling CPU's cache entry keeps
 /// the `Arc` alive. The common semop path therefore avoids incrementing and
 /// decrementing one shared Arc refcount on every syscall; Linux's RCU lookup
 /// likewise reaches the array without a per-operation object reference bump.
 ///
-/// Removal DOES invalidate every CPU's slot — see
-/// [`invalidate_sem_lookup_cache`], called from both paths that drop a set
-/// out of `state.sets`. This comment used to claim the opposite, on the
-/// argument that "the complete sequence-bearing id cannot alias a
-/// replacement object, and `SemSet::removed` is checked under the set lock
-/// before every operation". That does not hold: an id IS reused once its
-/// set is gone, and a stale slot then answers a lookup for the NEW set with
-/// the old, removed one — whose `removed` flag makes every subsequent
-/// operation fail. Restoring the invalidation took the sysvipc suite from
-/// 27 failures to none.
+/// An id is used again once its set is gone, and a slot may still have that set, so
+/// an entry counts only while its set is not `removed`, which is asked under the lock
+/// of the set.
 ///
-/// Only the owning CPU reads its slot, so holding it across `f` still
-/// cannot block another CPU; invalidation is a write from the removing CPU
-/// and is rare.
-fn with_cached_sem_set<R>(object: IpcObjectKey, f: impl FnOnce(&SemSetRef) -> R) -> Option<R> {
+/// The slot stays locked meanwhile, and the lock of a set is taken with it held: who
+/// has a set or the table of the sets locked takes no slot
+/// ([`invalidate_sem_lookup_cache`]).
+fn with_cached_sem_set<R>(
+    object: IpcObjectKey,
+    f: impl FnOnce(&SemSetRef, &mut SemSet) -> R,
+) -> Option<R> {
     let slot = local_sem_lookup_cache_slot(object);
-    let mut cached = slot.0.lock();
-    if cached.as_ref().is_some_and(|entry| entry.object == object) {
-        return Some(f(&cached.as_ref().expect("matching cache entry").set));
+    let cached = slot.0.lock();
+    if let Some(entry) = cached.as_ref().filter(|entry| entry.object == object) {
+        let mut set = entry.set.lock();
+        if !set.removed {
+            return Some(f(&entry.set, &mut set));
+        }
     }
-
     drop(cached);
-    let set = with_sem_state(|state| state.sets.get(&object).cloned())?;
-    cached = slot.0.lock();
-    let old = cached.replace(SemLookupCacheEntry {
-        object,
-        set: Arc::clone(&set),
-    });
-    let result = f(&cached.as_ref().expect("installed cache entry").set);
-    drop(cached);
-    // Arc destruction can cascade; keep it outside the IRQ-safe cache lock.
-    drop(old);
-    Some(result)
+    let set_ref = find_and_cache_sem_set(slot, object)?;
+    let mut set = set_ref.lock();
+    Some(f(&set_ref, &mut set))
 }
 
 fn with_sem_set<R>(
@@ -1124,7 +1125,15 @@ fn ensure_sem_undo_set(set: &mut SemSet, owner: u64) -> Result<usize, i64> {
         .try_reserve_exact(set.sems.len())
         .map_err(|_| ENOMEM)?;
     adjustments.resize(set.sems.len(), 0);
-    set.undos.insert(insert_at, SemUndo { owner, adjustments });
+    let bytes = size_of::<SemUndo>() + adjustments.len() * size_of::<i32>();
+    set.undos.insert(
+        insert_at,
+        SemUndo {
+            owner,
+            adjustments,
+            _memory: KernelCharge::current_anyway(bytes as u64),
+        },
+    );
     Ok(insert_at)
 }
 
@@ -3375,6 +3384,9 @@ pub fn sys_semget(ctx: &mut dyn TrapContext) {
         if nsems == 0 {
             break Err(EINVAL);
         }
+        if !charge_first(sem_set_bytes(nsems)) {
+            break Err(ENOMEM);
+        }
         let created = with_sem_state(|state| {
             // Another creator may have published this key while we inspected
             // the old object. Retry so its permissions and size are checked.
@@ -3420,6 +3432,7 @@ pub fn sys_semget(ctx: &mut dyn TrapContext) {
                 ncnt,
                 zcnt,
                 undos: Vec::new(),
+                _memory: KernelCharge::current_anyway(sem_set_bytes(nsems)),
             }))
             .map_err(|_| ENOMEM)?;
             let id = state.ids.entry(ipc_ns).or_default().allocate(semmni())?;
@@ -3648,47 +3661,44 @@ fn semop_common(ctx: &mut dyn TrapContext, timed: bool) {
         Complete(Result<(), SemOpFailure>),
         Queued,
     }
-    let start = with_cached_sem_set(object, |set_ref| {
-        {
-            let mut set = set_ref.lock();
-            if set.removed {
-                SemopStart::Complete(Err((EIDRM, true, None)))
-            } else {
-                // Linux find_alloc_undo() creates one dense per-set adjustment array
-                // before EFBIG and permission validation.  Do the same, including for
-                // a zero operation carrying SEM_UNDO, so ENOMEM has Linux precedence.
-                let undo_index = undo_owner
-                    .map(|owner| ensure_sem_undo_set(&mut set, owner))
-                    .transpose();
-                let result = match undo_index {
-                    Err(errno) => Err((errno, true, None)),
-                    Ok(undo_index) => perform_semop_locked(
-                        &mut set,
-                        object,
-                        buf,
-                        nsops,
-                        pid,
-                        undo_index,
-                        caller_uid,
-                        caller_gid,
-                        &caller_groups,
-                        &mut first_wake,
-                        &mut more_wakes,
-                    ),
-                };
-                match result {
-                    Err((EAGAIN, false, blocking)) => match SemOps::try_copy_from(buf) {
-                        Err(()) => SemopStart::Complete(Err((ENOMEM, true, None))),
-                        Ok(retained) => match queue_new_sem_wait_locked(
-                            &mut set, set_ref, object, task, retained, nsops, timeout, blocking,
-                            pid, undo_owner,
-                        ) {
-                            Ok(()) => SemopStart::Queued,
-                            Err(errno) => SemopStart::Complete(Err((errno, true, None))),
-                        },
+    let start = with_cached_sem_set(object, |set_ref, set| {
+        if set.removed {
+            SemopStart::Complete(Err((EIDRM, true, None)))
+        } else {
+            // Linux find_alloc_undo() creates one dense per-set adjustment array
+            // before EFBIG and permission validation.  Do the same, including for
+            // a zero operation carrying SEM_UNDO, so ENOMEM has Linux precedence.
+            let undo_index = undo_owner
+                .map(|owner| ensure_sem_undo_set(set, owner))
+                .transpose();
+            let result = match undo_index {
+                Err(errno) => Err((errno, true, None)),
+                Ok(undo_index) => perform_semop_locked(
+                    set,
+                    object,
+                    buf,
+                    nsops,
+                    pid,
+                    undo_index,
+                    caller_uid,
+                    caller_gid,
+                    &caller_groups,
+                    &mut first_wake,
+                    &mut more_wakes,
+                ),
+            };
+            match result {
+                Err((EAGAIN, false, blocking)) => match SemOps::try_copy_from(buf) {
+                    Err(()) => SemopStart::Complete(Err((ENOMEM, true, None))),
+                    Ok(retained) => match queue_new_sem_wait_locked(
+                        set, set_ref, object, task, retained, nsops, timeout, blocking, pid,
+                        undo_owner,
+                    ) {
+                        Ok(()) => SemopStart::Queued,
+                        Err(errno) => SemopStart::Complete(Err((errno, true, None))),
                     },
-                    result => SemopStart::Complete(result),
-                }
+                },
+                result => SemopStart::Complete(result),
             }
         }
     })
@@ -3816,7 +3826,6 @@ pub fn sys_semctl(ctx: &mut dyn TrapContext) {
                                 return Err(EIDRM);
                             }
                             state.sets.remove(&object);
-                            invalidate_sem_lookup_cache(object);
                             state
                                 .ids
                                 .get_mut(&ipc_ns)
@@ -3864,6 +3873,7 @@ pub fn sys_semctl(ctx: &mut dyn TrapContext) {
             };
             match removed {
                 Ok(()) => {
+                    invalidate_sem_lookup_cache(object);
                     drain_sem_wakes(object);
                     ctx.set_return(SyscallReturn::ok(0));
                 }
@@ -4217,6 +4227,8 @@ struct MsgQueue {
     wake_head: Option<MsgWaitId>,
     wake_tail: Option<MsgWaitId>,
     counters: Arc<MsgNamespaceCounters>,
+    /// `newque`: the memory cgroup of the task that made it.
+    _memory: KernelCharge,
 }
 
 type MsgQueueRef = Arc<IrqSafeSpinLock<MsgQueue>>;
@@ -4224,6 +4236,13 @@ type MsgQueueRef = Arc<IrqSafeSpinLock<MsgQueue>>;
 struct QueuedMessage {
     mtype: i64,
     payload: Vec<u8>,
+    /// `alloc_msg`: the memory cgroup of the task that sent it.
+    _memory: KernelCharge,
+}
+
+/// What a memory cgroup is charged for a message with `len` bytes.
+fn message_bytes(len: usize) -> u64 {
+    (size_of::<QueuedMessage>() + len) as u64
 }
 
 #[repr(align(64))]
@@ -4452,107 +4471,127 @@ pub fn sys_msgget(ctx: &mut dyn TrapContext) {
     let flg = a.arg1;
     let ipc_ns = current_ipc_namespace_id();
     let (_, uid, gid, groups) = current_identity();
-    let id = with_msg_state(|state| {
-        if key as u64 != IPC_PRIVATE {
-            if let Some(&id) = state.key_ids.get(&(ipc_ns, key)) {
-                let queue = state
-                    .queues
-                    .get(&(ipc_ns, id))
-                    .expect("indexed SysV message queue missing");
-                let q = queue.lock();
-                if flg & IPC_CREAT != 0 && flg & IPC_EXCL != 0 {
-                    return Err(EEXIST);
+    // `newque` allocates before `ipc_addid` takes a lock. Here a queue is only known to be
+    // missing under the lock, so it is let go of once for that.
+    let mut memory: Option<KernelCharge> = None;
+    let id = loop {
+        let made = with_msg_state(|state| {
+            if key as u64 != IPC_PRIVATE {
+                if let Some(&id) = state.key_ids.get(&(ipc_ns, key)) {
+                    let queue = state
+                        .queues
+                        .get(&(ipc_ns, id))
+                        .expect("indexed SysV message queue missing");
+                    let q = queue.lock();
+                    if flg & IPC_CREAT != 0 && flg & IPC_EXCL != 0 {
+                        return Err(EEXIST);
+                    }
+                    let requested_bits = (flg as u32) & IPC_PERM_MASK;
+                    let requested =
+                        ((requested_bits >> 6) | (requested_bits >> 3) | requested_bits) & 0o7;
+                    if requested != 0
+                        && !ipc_allowed(
+                            uid, gid, &groups, q.uid, q.gid, q.cuid, q.cgid, q.mode, requested,
+                        )
+                    {
+                        return Err(EACCES);
+                    }
+                    return Ok(Some(id));
                 }
-                let requested_bits = (flg as u32) & IPC_PERM_MASK;
-                let requested =
-                    ((requested_bits >> 6) | (requested_bits >> 3) | requested_bits) & 0o7;
-                if requested != 0
-                    && !ipc_allowed(
-                        uid, gid, &groups, q.uid, q.gid, q.cuid, q.cgid, q.mode, requested,
-                    )
-                {
-                    return Err(EACCES);
+                if flg & IPC_CREAT == 0 {
+                    return Err(ENOENT);
                 }
-                return Ok(id);
             }
-            if flg & IPC_CREAT == 0 {
-                return Err(ENOENT);
+            if state
+                .usage
+                .get(&ipc_ns)
+                .is_some_and(|usage| usage.queue_count >= msg_max_queues())
+            {
+                return Err(ENOSPC);
             }
-        }
-        if state
-            .usage
-            .get(&ipc_ns)
-            .is_some_and(|usage| usage.queue_count >= msg_max_queues())
-        {
-            return Err(ENOSPC);
-        }
-        // Allocate the comparatively large per-CPU counter block and queue
-        // object before reserving an ID or publishing any registry indexes.
-        // Linux likewise allocates the queue before ipc_addid(); allocation
-        // failure must return ENOMEM without leaving a half-created object.
-        let counters = match state.usage.get(&ipc_ns) {
-            Some(usage) => Arc::clone(&usage.counters),
-            None => MsgNamespaceCounters::try_new()
-                .and_then(|counters| Arc::try_new(counters).ok())
-                .ok_or(ENOMEM)?,
-        };
-        let queue = Arc::try_new(IrqSafeSpinLock::new(MsgQueue {
-            removed: false,
-            key,
-            msgs: TcbQueue::new(),
-            uid,
-            gid,
-            cuid: uid,
-            cgid: gid,
-            mode: (flg as u32) & IPC_PERM_MASK,
-            stime: 0,
-            rtime: 0,
-            ctime: now_seconds(),
-            current_bytes: 0,
-            max_bytes: current_limits().msgmnb,
-            last_send_pid: 0,
-            last_recv_pid: 0,
-            send_wait_head: None,
-            send_wait_tail: None,
-            recv_wait_head: None,
-            recv_wait_tail: None,
-            wake_head: None,
-            wake_tail: None,
-            counters: Arc::clone(&counters),
-        }))
-        .map_err(|_| ENOMEM)?;
-        let id = state
-            .ids
-            .entry(ipc_ns)
-            .or_default()
-            .allocate(msg_max_queues())?;
-        assert!(
-            state
-                .queues
-                .insert((ipc_ns, id), Arc::clone(&queue))
-                .is_none(),
-            "duplicate SysV message queue"
-        );
-        index_msg_queue((ipc_ns, id), &queue);
-        if key as u64 != IPC_PRIVATE {
+            let Some(memory) = memory.take() else {
+                return Ok(None);
+            };
+            // Allocate the comparatively large per-CPU counter block and queue
+            // object before reserving an ID or publishing any registry indexes.
+            // Linux likewise allocates the queue before ipc_addid(); allocation
+            // failure must return ENOMEM without leaving a half-created object.
+            let counters = match state.usage.get(&ipc_ns) {
+                Some(usage) => Arc::clone(&usage.counters),
+                None => MsgNamespaceCounters::try_new()
+                    .and_then(|counters| Arc::try_new(counters).ok())
+                    .ok_or(ENOMEM)?,
+            };
+            let queue = Arc::try_new(IrqSafeSpinLock::new(MsgQueue {
+                removed: false,
+                key,
+                msgs: TcbQueue::new(),
+                uid,
+                gid,
+                cuid: uid,
+                cgid: gid,
+                mode: (flg as u32) & IPC_PERM_MASK,
+                stime: 0,
+                rtime: 0,
+                ctime: now_seconds(),
+                current_bytes: 0,
+                max_bytes: current_limits().msgmnb,
+                last_send_pid: 0,
+                last_recv_pid: 0,
+                send_wait_head: None,
+                send_wait_tail: None,
+                recv_wait_head: None,
+                recv_wait_tail: None,
+                wake_head: None,
+                wake_tail: None,
+                counters: Arc::clone(&counters),
+                _memory: memory,
+            }))
+            .map_err(|_| ENOMEM)?;
+            let id = state
+                .ids
+                .entry(ipc_ns)
+                .or_default()
+                .allocate(msg_max_queues())?;
             assert!(
-                state.key_ids.insert((ipc_ns, key), id).is_none(),
-                "duplicate SysV message key index"
+                state
+                    .queues
+                    .insert((ipc_ns, id), Arc::clone(&queue))
+                    .is_none(),
+                "duplicate SysV message queue"
             );
-        }
-        match state.usage.entry(ipc_ns) {
-            alloc::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(MsgUsage {
-                    queue_count: 1,
-                    counters,
-                });
+            index_msg_queue((ipc_ns, id), &queue);
+            if key as u64 != IPC_PRIVATE {
+                assert!(
+                    state.key_ids.insert((ipc_ns, key), id).is_none(),
+                    "duplicate SysV message key index"
+                );
             }
-            alloc::collections::btree_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().queue_count += 1;
+            match state.usage.entry(ipc_ns) {
+                alloc::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(MsgUsage {
+                        queue_count: 1,
+                        counters,
+                    });
+                }
+                alloc::collections::btree_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().queue_count += 1;
+                }
             }
+            Ok(Some(id))
+        });
+        match made {
+            Ok(Some(id)) => break Ok(id),
+            Ok(None) => {
+                let bytes = size_of::<MsgQueue>() as u64;
+                memory = KernelCharge::waiting(KernelItem::SlabUnreclaimable, bytes);
+                if memory.is_none() {
+                    break Err(ENOMEM);
+                }
+            }
+            Err(errno) => break Err(errno),
         }
-        Ok(id)
-    });
+    };
     match id {
         Ok(id) => ctx.set_return(SyscallReturn::ok(id)),
         Err(e) => ctx.set_return(err(e)),
@@ -4607,7 +4646,7 @@ pub fn sys_msgsnd(ctx: &mut dyn TrapContext) {
             return;
         }
         let mut payload = Vec::new();
-        if payload.try_reserve_exact(msgsz).is_err() {
+        if !charge_first(message_bytes(msgsz)) || payload.try_reserve_exact(msgsz).is_err() {
             clear_wait(task, WaitKind::MsgSend, ipc_ns, msqid);
             ctx.set_return(err(ENOMEM));
             return;
@@ -4689,6 +4728,7 @@ pub fn sys_msgsnd(ctx: &mut dyn TrapContext) {
                 q.msgs.push_back(QueuedMessage {
                     mtype,
                     payload: pending_payload.take().expect("pending SysV message"),
+                    _memory: KernelCharge::current_anyway(message_bytes(msgsz)),
                 });
                 q.current_bytes += msgsz;
                 q.stime = now_seconds();
@@ -5286,7 +5326,6 @@ pub(crate) fn ipc_namespace_drop(ipc_ns: u64) {
                 .is_some_and(|current| Arc::ptr_eq(current, &set_ref))
             {
                 state.sets.remove(&object);
-                invalidate_sem_lookup_cache(object);
             }
         });
         with_sem_wait_state(object, |state| {
@@ -5297,6 +5336,7 @@ pub(crate) fn ipc_namespace_drop(ipc_ns: u64) {
         set.zcnt.fill(0);
         set.undos.clear();
         drop(set);
+        invalidate_sem_lookup_cache(object);
         drain_sem_wakes(object);
     }
     with_sem_state(|state| {

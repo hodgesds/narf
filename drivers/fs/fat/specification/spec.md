@@ -132,6 +132,9 @@ the first flush (QEMU validation of the panic path only).
   into the changed chain. Lock order: `removed_writer` before `fat`,
   `fat` before `io`, `rmw` before `io`; `fat` and `rmw` are never held
   together.
+- **Memory:** every operation of the VFS that takes one of these locks allocates in a `NO_FS`
+  scope (`GFP_NOFS`, as in `fat_cache_alloc`): reclaim enters no filesystem for it and
+  no process is killed. A mount does not, as nobody else has the volume yet.
 - **Removed files** (`fat_evict_inode`): a file or directory that is removed
   keeps its clusters until nothing has it open any more. Its nodes share its
   size, its first cluster and its times, and go on reading and writing it; no

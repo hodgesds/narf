@@ -99,6 +99,11 @@ impl PtFlags {
     /// Access Flag: must be 1 to avoid Access Flag faults.
     pub const AF: Self = Self(1 << 10);
 
+    /// nG: the translation belongs to the ASID it was made under. Every user page has it
+    /// (Linux `PTE_NG` in `_PAGE_SHARED` and its like), so that another address space never
+    /// finds it, and `TLBI ASIDE1IS`, which leaves global entries alone, retires it.
+    pub const NOT_GLOBAL: Self = Self(1 << 11);
+
     /// GP — Guarded Page (ARM DDI0487 D8.4, FEAT_BTI). An indirect branch whose
     /// target lies in a guarded page must land on a `BTI`, `PACIASP` or
     /// `PACIBSP` instruction; otherwise the CPU takes a Branch Target Exception.
@@ -299,86 +304,6 @@ pub unsafe fn read_ttbr1_el1() -> PhysAddr {
     PhysAddr::new(v & 0x0000_FFFF_FFFF_F000)
 }
 
-/// Install a fresh TTBR0_EL1. A `DSB ISH; ISB` pair ensures the
-/// translation change is observable to later instructions.
-///
-/// # Safety
-/// `root` must point at a valid root table for the low half
-/// (user space). Installing garbage kills the low-half mappings
-/// immediately, which takes down anything the kernel accesses
-/// through identity/user virt — today the NARF kernel runs in the
-/// high half (TTBR1) so swapping TTBR0 is safe from the kernel's
-/// perspective.
-pub unsafe fn write_ttbr0_el1(root: PhysAddr) {
-    // SAFETY: forwarded contract; ASID 0 selects the flushing fallback.
-    unsafe { write_ttbr0_el1_asid(root, 0) };
-}
-
-/// Install `root` in TTBR0_EL1 under a lifetime-scoped process ASID.
-///
-/// A nonzero ASID preserves cached translations belonging to other address
-/// spaces. ASID 0 is the exhaustion/bootstrap fallback and performs a local
-/// full EL1 invalidation whenever the root changes. Reinstalling the exact
-/// `(root, ASID)` pair is a no-op, which avoids duplicate work when both the
-/// scheduler and the user-task wrapper activate the same address space.
-///
-/// # Safety
-/// `root` must remain a valid low-half root for every CPU that can execute
-/// with `asid`. A nonzero `asid` must be owned exclusively by this root until
-/// a system-wide tag invalidation completes.
-pub(crate) unsafe fn write_ttbr0_el1_asid(root: PhysAddr, asid: u16) {
-    use core::arch::asm;
-    use core::sync::atomic::{compiler_fence, Ordering};
-
-    let next = (root.raw() & 0x0000_FFFF_FFFF_F000) | ((asid as u64) << 48);
-    let current: u64;
-    compiler_fence(Ordering::SeqCst);
-    // SAFETY: TTBR0_EL1 is readable at EL1 and has no memory side effects.
-    unsafe {
-        asm!(
-            "mrs {current}, ttbr0_el1",
-            current = out(reg) current,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    compiler_fence(Ordering::SeqCst);
-    if current == next {
-        return;
-    }
-
-    compiler_fence(Ordering::SeqCst);
-    if asid == 0 {
-        // SAFETY: ASID 0 may have described a different root on this CPU, so
-        // switching it requires invalidating every local EL1 translation.
-        unsafe {
-            asm!(
-                "dsb nsh",
-                "msr ttbr0_el1, {next}",
-                "isb",
-                "tlbi vmalle1",
-                "dsb nsh",
-                "isb",
-                next = in(reg) next,
-                options(nostack, preserves_flags),
-            );
-        }
-    } else {
-        // SAFETY: the caller guarantees that this ASID is exclusive to `root`.
-        // The pre-write DSB completes prior translation-table writes and the
-        // ISB makes the new translation context effective before later access.
-        unsafe {
-            asm!(
-                "dsb ish",
-                "msr ttbr0_el1, {next}",
-                "isb",
-                next = in(reg) next,
-                options(nostack, preserves_flags),
-            );
-        }
-    }
-    compiler_fence(Ordering::SeqCst);
-}
-
 /// Make a freshly-written translation-table descriptor visible to the table
 /// walker before the caller touches the VA it describes.
 ///
@@ -488,6 +413,34 @@ fn tlbi_va_operand(virt: VirtAddr) -> u64 {
     (virt.as_u64() >> 12) & ((1 << 44) - 1)
 }
 
+/// The leaf that maps `virt` to `phys` with `flags`. In the low half, which TTBR0
+/// and its ASID translate, it has nG whatever its maker asked for, as every
+/// protection of Linux has that a program's page or `efi_mm` is mapped with. Kernel
+/// leaves are the same under every ASID and stay global.
+fn leaf_for(virt: VirtAddr, phys: PhysAddr, flags: PtFlags) -> PageTableEntry {
+    let scope = if virt.as_u64() >> 48 == 0 {
+        PtFlags::NOT_GLOBAL
+    } else {
+        PtFlags::EMPTY
+    };
+    PageTableEntry::new(phys, flags | scope)
+}
+
+/// Before a leaf with `flags` maps `virt` to `phys`: if a program can run what is
+/// there, its contents are known to the instruction caches (Linux
+/// `__sync_cache_and_tags`). Kernel text is dealt with by whoever writes it. `len` is
+/// the size of the leaf. One that is not aligned to it is refused after this.
+///
+/// # Safety
+/// As for [`crate::icache::sync_icache_dcache`].
+pub(crate) unsafe fn sync_user_exec(virt: VirtAddr, phys: PhysAddr, len: u64, flags: PtFlags) {
+    let runs = virt.as_u64() >> 48 == 0 && flags.bits() & PtFlags::UXN.bits() == 0;
+    if runs && phys.raw() & (len - 1) == 0 {
+        // SAFETY: forwarded contract.
+        unsafe { crate::icache::sync_icache_dcache(phys, len) };
+    }
+}
+
 /// Largest run of 4 KiB pages invalidated one `TLBI` at a time. A longer one is
 /// retired by a single wider `TLBI`. Linux goes over at `MAX_DVM_OPS`, 512
 /// operations, without range TLBI (`__flush_tlb_range_limit_excess`), which is
@@ -555,6 +508,9 @@ pub enum MapError {
     AlreadyMapped,
     EncounteredBlock,
     NoFrame,
+    /// The memory cgroup of the task has no room for a page table: its `memory.max`. Only
+    /// [`map_4kb_demand`] says so. The ticket is that of the reclaim to wait for.
+    TableRefused(crate::reclaim::ReclaimTicket),
     /// No valid leaf covers the target virtual address. Raised by
     /// [`protect_4kb`], which rewrites an existing leaf rather than
     /// installing one.
@@ -584,6 +540,8 @@ pub unsafe fn new_user_ttbr0() -> Result<PhysAddr, PageTableAllocError> {
             core::mem::size_of::<PageTable>(),
         );
     }
+    // Never refused, and the caller makes up for it.
+    let _ = crate::kmem::charge_table(phys, false);
     Ok(phys)
 }
 
@@ -786,10 +744,41 @@ fn is_canonical(v: VirtAddr) -> bool {
     top == 0x0000 || top == 0xFFFF
 }
 
+/// Let `entry` lead to `table`, a frame that its owner has filled (Linux
+/// `pmd_install`, `__pmd_populate`). A thread of the same address space may walk
+/// through it on another CPU as soon as the descriptor is there: it finds what was
+/// written to the table before, not what the frame held earlier.
+fn link_table(entry: &mut PageTableEntry, table: PhysAddr) {
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    // Low bits 0b11 = valid + table.
+    let descriptor = PageTableEntry(table.raw() | 0b11);
+    // SAFETY: an exclusive reference is valid for a store. It is volatile because the
+    // table walkers of other CPUs read the entry (`WRITE_ONCE`).
+    unsafe { ptr::write_volatile(entry, descriptor) };
+}
+
 /// Install a next-level table descriptor at `entry`, allocating a
 /// fresh frame if the entry is currently empty. Returns the phys
-/// address of the next-level table.
-unsafe fn ensure_next_table(entry: &mut PageTableEntry) -> Result<PhysAddr, MapError> {
+/// address of the next-level table. The memory cgroup of the current task is
+/// charged for one that maps `virt` for a program.
+unsafe fn ensure_next_table(
+    entry: &mut PageTableEntry,
+    virt: VirtAddr,
+) -> Result<PhysAddr, MapError> {
+    // SAFETY: forwarded caller contract.
+    unsafe { next_table(entry, virt, false) }
+}
+
+/// [`ensure_next_table`]. With `refusable` a new table of a program that takes a memory
+/// cgroup past its `memory.max` is [`MapError::TableRefused`].
+///
+/// # Safety
+/// As [`ensure_next_table`].
+unsafe fn next_table(
+    entry: &mut PageTableEntry,
+    virt: VirtAddr,
+    refusable: bool,
+) -> Result<PhysAddr, MapError> {
     if entry.is_valid() {
         // Must be a TABLE (bit 1 = 1) — BLOCK entries stop the walk.
         if (entry.0 & 0b11) != 0b11 {
@@ -799,6 +788,12 @@ unsafe fn ensure_next_table(entry: &mut PageTableEntry) -> Result<PhysAddr, MapE
     }
     let frame = crate::frame::alloc_frame().map_err(|_| MapError::NoFrame)?;
     let next = frame.start_address();
+    if virt.as_u64() >> 48 == 0 {
+        if let Err(ticket) = crate::kmem::charge_table(next, refusable) {
+            crate::frame::free_frame(frame);
+            return Err(MapError::TableRefused(ticket));
+        }
+    }
     // Zero the new table.
     // SAFETY: identity-mapped frame.
     unsafe {
@@ -808,8 +803,7 @@ unsafe fn ensure_next_table(entry: &mut PageTableEntry) -> Result<PhysAddr, MapE
             core::mem::size_of::<PageTable>(),
         );
     }
-    // Table descriptor: low bits 0b11 = valid + table.
-    *entry = PageTableEntry(next.raw() | 0b11);
+    link_table(entry, next);
     Ok(next)
 }
 
@@ -824,6 +818,7 @@ pub unsafe fn map_2mb(
     phys: PhysAddr,
     flags: PtFlags,
 ) -> Result<(), MapError> {
+    unsafe { sync_user_exec(virt, phys, 2 * 1024 * 1024, flags) };
     let _guard = pt_lock_for(root).lock();
     unsafe { map_2mb_locked(root, virt, phys, flags) }
 }
@@ -831,7 +826,8 @@ pub unsafe fn map_2mb(
 /// [`map_2mb`] with this root's mutation lock already held.
 ///
 /// # Safety
-/// The caller must uphold [`map_2mb`]'s contract and hold [`pt_lock_for`].
+/// The caller must uphold [`map_2mb`]'s contract, hold [`pt_lock_for`], and have
+/// called [`sync_user_exec`] before it took the lock: that is long for a block.
 #[allow(clippy::undocumented_unsafe_blocks)]
 pub(crate) unsafe fn map_2mb_locked(
     root: PhysAddr,
@@ -851,15 +847,15 @@ pub(crate) unsafe fn map_2mb_locked(
     }
     let idx = WalkIndices::from_virt(virt);
     let l0 = unsafe { &mut *root.kernel_mut_ptr::<PageTable>() };
-    let l1_phys = unsafe { ensure_next_table(&mut l0.entries[idx.l0])? };
+    let l1_phys = unsafe { ensure_next_table(&mut l0.entries[idx.l0], virt)? };
     let l1 = unsafe { &mut *l1_phys.kernel_mut_ptr::<PageTable>() };
-    let l2_phys = unsafe { ensure_next_table(&mut l1.entries[idx.l1])? };
+    let l2_phys = unsafe { ensure_next_table(&mut l1.entries[idx.l1], virt)? };
     let l2 = unsafe { &mut *l2_phys.kernel_mut_ptr::<PageTable>() };
     if l2.entries[idx.l2].is_valid() {
         return Err(MapError::AlreadyMapped);
     }
     let base = PtFlags::VALID | PtFlags::AF | PtFlags::SH_INNER | PtFlags::ATTR_NORMAL;
-    l2.entries[idx.l2] = PageTableEntry::new(phys, base | flags);
+    l2.entries[idx.l2] = leaf_for(virt, phys, base | flags);
     // SAFETY: publish the descriptor before returning — see `publish_table_write`.
     unsafe { publish_table_write() };
     unsafe { tlb_invalidate_va_all_asids_inner_shareable(virt) };
@@ -877,6 +873,7 @@ pub unsafe fn map_1gb(
     phys: PhysAddr,
     flags: PtFlags,
 ) -> Result<(), MapError> {
+    unsafe { sync_user_exec(virt, phys, 1024 * 1024 * 1024, flags) };
     let _guard = pt_lock_for(root).lock();
     unsafe { map_1gb_locked(root, virt, phys, flags) }
 }
@@ -884,7 +881,8 @@ pub unsafe fn map_1gb(
 /// [`map_1gb`] with this root's mutation lock already held.
 ///
 /// # Safety
-/// The caller must uphold [`map_1gb`]'s contract and hold [`pt_lock_for`].
+/// The caller must uphold [`map_1gb`]'s contract, hold [`pt_lock_for`], and have
+/// called [`sync_user_exec`] before it took the lock: that is long for a block.
 #[allow(clippy::undocumented_unsafe_blocks)]
 pub(crate) unsafe fn map_1gb_locked(
     root: PhysAddr,
@@ -904,13 +902,13 @@ pub(crate) unsafe fn map_1gb_locked(
     }
     let idx = WalkIndices::from_virt(virt);
     let l0 = unsafe { &mut *root.kernel_mut_ptr::<PageTable>() };
-    let l1_phys = unsafe { ensure_next_table(&mut l0.entries[idx.l0])? };
+    let l1_phys = unsafe { ensure_next_table(&mut l0.entries[idx.l0], virt)? };
     let l1 = unsafe { &mut *l1_phys.kernel_mut_ptr::<PageTable>() };
     if l1.entries[idx.l1].is_valid() {
         return Err(MapError::AlreadyMapped);
     }
     let base = PtFlags::VALID | PtFlags::AF | PtFlags::SH_INNER | PtFlags::ATTR_NORMAL;
-    l1.entries[idx.l1] = PageTableEntry::new(phys, base | flags);
+    l1.entries[idx.l1] = leaf_for(virt, phys, base | flags);
     // SAFETY: publish the descriptor before returning — see `publish_table_write`.
     unsafe { publish_table_write() };
     unsafe { tlb_invalidate_va_all_asids_inner_shareable(virt) };
@@ -1022,7 +1020,23 @@ pub unsafe fn map_4kb(
 ) -> Result<(), MapError> {
     let _guard = pt_lock_for(root).lock();
     // SAFETY: the public contract is forwarded while the root lock is held.
-    unsafe { map_4kb_locked(root, virt, phys, flags, true) }
+    unsafe { map_4kb_locked(root, virt, phys, flags, true, false) }
+}
+
+/// [`map_4kb`] for a page fault, which is tried again: if a page table that it needs takes
+/// a memory cgroup past its `memory.max`, it is [`MapError::TableRefused`].
+///
+/// # Safety
+/// As [`map_4kb`].
+pub(crate) unsafe fn map_4kb_demand(
+    root: PhysAddr,
+    virt: VirtAddr,
+    phys: PhysAddr,
+    flags: PtFlags,
+) -> Result<(), MapError> {
+    let _guard = pt_lock_for(root).lock();
+    // SAFETY: the public contract is forwarded while the root lock is held.
+    unsafe { map_4kb_locked(root, virt, phys, flags, true, true) }
 }
 
 /// Install one leaf with this root's mutation lock already held.
@@ -1035,6 +1049,7 @@ unsafe fn map_4kb_locked(
     phys: PhysAddr,
     flags: PtFlags,
     publish: bool,
+    refusable: bool,
 ) -> Result<(), MapError> {
     if !is_canonical(virt) {
         return Err(MapError::NonCanonical);
@@ -1054,21 +1069,21 @@ unsafe fn map_4kb_locked(
     // table just dereferenced; `ensure_next_table` only allocates an
     // identity-mapped frame and writes a table descriptor through it.
     // SAFETY: Valid memory or trusted environment
-    let l1_phys = unsafe { ensure_next_table(&mut l0.entries[idx.l0])? };
+    let l1_phys = unsafe { next_table(&mut l0.entries[idx.l0], virt, refusable)? };
 
     // SAFETY: `l1_phys` is the L1 table phys addr `ensure_next_table`
     // just returned — an identity-mapped, page-aligned `PageTable`.
     // SAFETY: Valid memory or trusted environment
     let l1 = unsafe { &mut *(l1_phys.kernel_mut_ptr::<PageTable>()) };
     // SAFETY: as above; borrows a live entry of the L1 table.
-    let l2_phys = unsafe { ensure_next_table(&mut l1.entries[idx.l1])? };
+    let l2_phys = unsafe { next_table(&mut l1.entries[idx.l1], virt, refusable)? };
 
     // SAFETY: `l2_phys` is the identity-mapped L2 table phys addr
     // returned by `ensure_next_table`.
     // SAFETY: Valid memory or trusted environment
     let l2 = unsafe { &mut *(l2_phys.kernel_mut_ptr::<PageTable>()) };
     // SAFETY: as above; borrows a live entry of the L2 table.
-    let l3_phys = unsafe { ensure_next_table(&mut l2.entries[idx.l2])? };
+    let l3_phys = unsafe { next_table(&mut l2.entries[idx.l2], virt, refusable)? };
 
     // SAFETY: `l3_phys` is the identity-mapped L3 table phys addr
     // returned by `ensure_next_table`.
@@ -1085,7 +1100,9 @@ unsafe fn map_4kb_locked(
         | PtFlags::AF
         | PtFlags::SH_INNER
         | PtFlags::ATTR_NORMAL;
-    l3.entries[idx.l3] = PageTableEntry::new(phys, base | flags);
+    // SAFETY: the caller maps the frame, so it holds it.
+    unsafe { sync_user_exec(virt, phys, 4096, flags) };
+    l3.entries[idx.l3] = leaf_for(virt, phys, base | flags);
     if publish {
         // SAFETY: publish the descriptor before returning — see
         // `publish_table_write`.
@@ -1097,12 +1114,14 @@ unsafe fn map_4kb_locked(
 /// Install scatter leaves while caching the current L3 table.
 ///
 /// Returns whether any non-lazy backing entry was attempted plus the first
-/// error. The caller holds the root lock and performs the publication barrier.
+/// error, and tells `installed` the index of every leaf it wrote. The caller holds
+/// the root lock and performs the publication barrier.
 unsafe fn map_4kb_scatter_range_locked(
     root: PhysAddr,
     base: VirtAddr,
     backing: &[PhysAddr],
     flags_for: &mut impl FnMut(usize, PhysAddr) -> PtFlags,
+    installed: &mut impl FnMut(usize),
 ) -> (bool, Result<(), MapError>) {
     // SAFETY: root is identity-reachable and protected by its mutation lock.
     let l0 = unsafe { &mut *(root.kernel_mut_ptr::<PageTable>()) };
@@ -1126,21 +1145,21 @@ unsafe fn map_4kb_scatter_range_locked(
 
             // SAFETY: each live table is identity-reachable and every missing
             // level is allocated while the root mutation lock remains held.
-            let l1_phys = match unsafe { ensure_next_table(&mut l0.entries[idx.l0]) } {
+            let l1_phys = match unsafe { ensure_next_table(&mut l0.entries[idx.l0], virt) } {
                 Ok(phys) => phys,
                 Err(error) => return (attempted, Err(error)),
             };
             // SAFETY: ensure_next_table returned a verified table descriptor.
             let l1 = unsafe { &mut *(l1_phys.kernel_mut_ptr::<PageTable>()) };
             // SAFETY: as above — `l1` is root-locked and identity-reachable.
-            let l2_phys = match unsafe { ensure_next_table(&mut l1.entries[idx.l1]) } {
+            let l2_phys = match unsafe { ensure_next_table(&mut l1.entries[idx.l1], virt) } {
                 Ok(phys) => phys,
                 Err(error) => return (attempted, Err(error)),
             };
             // SAFETY: ensure_next_table returned a verified table descriptor.
             let l2 = unsafe { &mut *(l2_phys.kernel_mut_ptr::<PageTable>()) };
             // SAFETY: as above — `l2` is root-locked and identity-reachable.
-            let l3_phys = match unsafe { ensure_next_table(&mut l2.entries[idx.l2]) } {
+            let l3_phys = match unsafe { ensure_next_table(&mut l2.entries[idx.l2], virt) } {
                 Ok(phys) => phys,
                 Err(error) => return (attempted, Err(error)),
             };
@@ -1158,7 +1177,10 @@ unsafe fn map_4kb_scatter_range_locked(
             | PtFlags::AF
             | PtFlags::SH_INNER
             | PtFlags::ATTR_NORMAL;
-        l3.entries[idx.l3] = PageTableEntry::new(phys, base_flags | flags);
+        // SAFETY: the caller maps the frame, so it holds it.
+        unsafe { sync_user_exec(virt, phys, 4096, flags) };
+        l3.entries[idx.l3] = leaf_for(virt, phys, base_flags | flags);
+        installed(index);
     }
     (attempted, Ok(()))
 }
@@ -1207,8 +1229,9 @@ pub unsafe fn map_4kb_scatter_range(
 
     let _guard = pt_lock_for(root).lock();
     // SAFETY: complete input validation and the root lock are above.
-    let (attempted, result) =
-        unsafe { map_4kb_scatter_range_locked(root, base, backing, &mut flags_for) };
+    let (attempted, result) = unsafe {
+        map_4kb_scatter_range_locked(root, base, backing, &mut flags_for, &mut |_: usize| {})
+    };
     if attempted {
         // SAFETY: every descriptor write (including an intermediate table
         // created before a later error) precedes this batch publication.
@@ -1228,7 +1251,14 @@ pub unsafe fn map_4kb_scatter_range(
 /// This is the batched permission-rewrite primitive used by `mprotect` and the
 /// parent-side COW write-protect pass after `fork`. On failure, descriptors
 /// already installed during the make phase remain present, matching
-/// [`map_4kb_scatter_range`]'s partial-progress contract.
+/// [`map_4kb_scatter_range`]'s partial-progress contract, and the leaves that
+/// were cleared for the pages after them stay absent.
+///
+/// `cleared` gets the index of every page whose leaf the break half removed,
+/// `installed` that of every page the make half mapped, both under the root
+/// lock. A page in `installed` alone had no leaf before, one in `cleared` alone
+/// has none any more: the caller brings its reverse-map owner in line once this
+/// returned.
 ///
 /// # Safety
 /// Same live-root and identity-map contract as [`map_4kb_scatter_range`]. The
@@ -1239,6 +1269,8 @@ pub unsafe fn rewrite_4kb_scatter_range(
     base: VirtAddr,
     backing: &[PhysAddr],
     mut flags_for: impl FnMut(usize, PhysAddr) -> PtFlags,
+    mut cleared: impl FnMut(usize),
+    mut installed: impl FnMut(usize),
 ) -> Result<(), MapError> {
     if !is_canonical(base) || base.as_u64() & 0xFFF != 0 {
         return Err(if is_canonical(base) {
@@ -1268,7 +1300,9 @@ pub unsafe fn rewrite_4kb_scatter_range(
 
     let _guard = pt_lock_for(root).lock();
     // SAFETY: complete range validation and the held root lock are above.
-    let (removed, clear_result) = unsafe { clear_4kb_range_locked(root, base, pages) };
+    let (removed, clear_result) = unsafe {
+        clear_4kb_range_locked(root, base, pages, &mut |page: u64| cleared(page as usize))
+    };
     if removed != 0 {
         // SAFETY: all old valid leaves are now clear. This is the break half;
         // the helper's trailing DSB/ISB completes it before any make store.
@@ -1277,8 +1311,9 @@ pub unsafe fn rewrite_4kb_scatter_range(
     clear_result?;
 
     // SAFETY: validated backing stays live and the root lock is held.
-    let (attempted, result) =
-        unsafe { map_4kb_scatter_range_locked(root, base, backing, &mut flags_for) };
+    let (attempted, result) = unsafe {
+        map_4kb_scatter_range_locked(root, base, backing, &mut flags_for, &mut installed)
+    };
     if attempted {
         // SAFETY: publish every replacement descriptor (and any intermediate
         // table created before an error) as the make half of the transaction.
@@ -1589,7 +1624,9 @@ pub unsafe fn protect_4kb(root: PhysAddr, virt: VirtAddr, flags: PtFlags) -> Res
         | PtFlags::AF
         | PtFlags::SH_INNER
         | PtFlags::ATTR_NORMAL;
-    l3.entries[idx.l3] = PageTableEntry::new(leaf.addr(), base | flags);
+    // SAFETY: the frame is mapped here, so its owner holds it.
+    unsafe { sync_user_exec(virt, leaf.addr(), 4096, flags) };
+    l3.entries[idx.l3] = leaf_for(virt, leaf.addr(), base | flags);
 
     // SAFETY: publish the descriptor, then retire the stale translation on
     // every PE in the inner-shareable domain — peers may hold the old,
@@ -1744,6 +1781,7 @@ unsafe fn clear_4kb_range_locked(
     root: PhysAddr,
     base: VirtAddr,
     pages: u64,
+    cleared: &mut impl FnMut(u64),
 ) -> (u64, Result<(), MapError>) {
     // SAFETY: root is identity-reachable and protected by its mutation lock.
     let l0 = unsafe { &mut *(root.kernel_mut_ptr::<PageTable>()) };
@@ -1797,6 +1835,7 @@ unsafe fn clear_4kb_range_locked(
         if l3.entries[idx.l3].is_valid() {
             l3.entries[idx.l3] = PageTableEntry::EMPTY;
             removed += 1;
+            cleared(page);
         }
     }
     (removed, Ok(()))
@@ -1830,7 +1869,7 @@ pub unsafe fn unmap_4kb_range(root: PhysAddr, base: VirtAddr, pages: u64) -> Res
 
     let _guard = pt_lock_for(root).lock();
     // SAFETY: complete range validation and the held root lock are above.
-    let (removed, result) = unsafe { clear_4kb_range_locked(root, base, pages) };
+    let (removed, result) = unsafe { clear_4kb_range_locked(root, base, pages, &mut |_: u64| {}) };
     if removed != 0 {
         // SAFETY: every present leaf in the range is already clear.
         unsafe { tlb_invalidate_4kb_range_all_asids_inner_shareable(base, pages) };
@@ -1897,6 +1936,42 @@ pub unsafe fn translate(root: PhysAddr, virt: VirtAddr) -> Option<PhysAddr> {
         return None;
     }
     Some(e.addr())
+}
+
+/// Whether no page of `[lo, hi)`, both page aligned, is mapped. An entry without a
+/// table is passed over as a whole, so a large empty range is cheap.
+///
+/// # Safety
+/// As [`translate`].
+pub unsafe fn range_is_unmapped(root: PhysAddr, lo: u64, hi: u64) -> bool {
+    let mut at = lo;
+    while at < hi {
+        let idx = WalkIndices::from_virt(VirtAddr::new(at));
+        let mut table = root;
+        let absent = 'walk: {
+            for (index, bytes) in [
+                (idx.l0, 1u64 << 39),
+                (idx.l1, 1 << 30),
+                (idx.l2, 1 << 21),
+                (idx.l3, 1 << 12),
+            ] {
+                // SAFETY: the root by the caller's contract, and below it a table that
+                // a valid entry of the one above names.
+                let entry = unsafe { &*table.kernel_ptr::<PageTable>() }.entries[index];
+                if !entry.is_valid() {
+                    break 'walk bytes;
+                }
+                if (entry.0 & 0b11) != 0b11 {
+                    // A block.
+                    return false;
+                }
+                table = entry.addr();
+            }
+            return false;
+        };
+        at = (at & !(absent - 1)).saturating_add(absent);
+    }
+    true
 }
 
 /// Flags of whichever descriptor actually maps `virt` — 1 GiB or 2 MiB block,

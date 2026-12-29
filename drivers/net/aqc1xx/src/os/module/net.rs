@@ -120,13 +120,25 @@ pub mod narf_net {
         v
     }
 
-    /// `OffloadCapabilities`.
+    /// `OffloadCapabilities`, with the fields that say something of this device.
     #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
     pub struct OffloadCapabilities {
         pub tx_checksum: bool,
+        pub tx_udp_checksum: bool,
         pub rx_checksum: bool,
         pub max_tso_bytes: u32,
         pub vlan_insert: bool,
+    }
+
+    impl OffloadCapabilities {
+        /// A device that does nothing itself.
+        pub const NONE: Self = Self {
+            tx_checksum: false,
+            tx_udp_checksum: false,
+            rx_checksum: false,
+            max_tso_bytes: 0,
+            vlan_insert: false,
+        };
     }
 
     /// `Frame`, `raw_sock` and `txq`: the transmit datapath over the module
@@ -340,6 +352,26 @@ pub mod narf_net {
             None
         }
 
+        /// What `napi_complete_done` made of a poll, as far as the driver goes by it.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct Completion {
+            pub timeout_ns: u64,
+        }
+
+        /// `CompletionDeferral`: the instances of a module are not registered with the
+        /// kernel's netdev family, so none has settings.
+        #[derive(Debug, Default)]
+        pub struct CompletionDeferral;
+
+        impl CompletionDeferral {
+            pub const fn new() -> Self {
+                Self
+            }
+            pub fn complete(&self, _napi_id: u32, _worked: bool) -> Completion {
+                Completion { timeout_ns: 0 }
+            }
+        }
+
         /// How a softirq pass ended.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum SoftirqEnd {
@@ -425,6 +457,17 @@ pub mod narf_net {
 
         use super::super::super::ffi;
         use super::{OffloadCapabilities, RxMeta, TxMeta};
+
+        /// `narf_net::iface::DriverSetup`: the kernel tells of a module's device itself, when
+        /// the module's probe is over.
+        #[derive(Debug)]
+        pub struct DriverSetup;
+
+        impl DriverSetup {
+            pub fn begin() -> Self {
+                Self
+            }
+        }
 
         /// `SendCtxFn` / `SendFrameCtxFn`.
         pub type SendCtxFn = fn(u64, &[u8], TxMeta) -> Result<(), ()>;

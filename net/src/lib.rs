@@ -60,6 +60,7 @@ pub fn create_network_namespace(net_ns_id: u64) {
 /// `net.ipv4.tcp_child_ehash_entries`).
 pub fn create_network_namespace_from(net_ns_id: u64, creator: u64) {
     if net_ns_id != 0 {
+        narf_lib::sysctl::ipv4_conf::init_namespace(net_ns_id, creator);
         narf_lib::sysctl::ipv6::init_namespace(net_ns_id, creator);
         narf_lib::sysctl::tcp::init_namespace(net_ns_id, creator);
     }
@@ -102,10 +103,14 @@ fn release_protocols(net_ns_id: u64) {
     udp_sock::remove_namespace(net_ns_id);
     local_ports::remove_namespace(net_ns_id);
     arp_cache::remove_namespace_pending(net_ns_id);
+    arp_pneigh::remove_namespace(net_ns_id);
     raw_sock::remove_namespace(net_ns_id);
     icmp_sock::remove_namespace(net_ns_id);
     icmp_limit::remove_namespace(net_ns_id);
+    icmp_mib::remove_namespace(net_ns_id);
     ip_unknown::remove_namespace(net_ns_id);
+    ip_mib::remove_namespace(net_ns_id);
+    udp_rx::remove_namespace(net_ns_id);
     ip_fragment::remove_namespace(net_ns_id);
     sk_mem::remove_namespace(net_ns_id);
     ip_output::remove_namespace(net_ns_id);
@@ -114,17 +119,21 @@ fn release_protocols(net_ns_id: u64) {
     dhcp::remove_namespace(net_ns_id);
     alt_proto::remove_namespace(net_ns_id);
     route::remove_namespace(net_ns_id);
+    narf_lib::sysctl::ipv4_conf::remove_namespace(net_ns_id);
     ipv6::addrs::remove_namespace(net_ns_id);
     ipv6::route::remove_namespace(net_ns_id);
+    nexthop::remove_namespace(net_ns_id);
+    narf_lib::sysctl::multipath::remove_namespace(net_ns_id);
     ipv6::ndp::remove_namespace(net_ns_id);
     ipv6_stack::remove_namespace(net_ns_id);
     ipv6_stack::remove_namespace_reassemblies(net_ns_id);
     xfrm::remove_namespace(net_ns_id);
     netfilter::namespace::remove(net_ns_id);
     iface::release_namespace(net_ns_id);
+    igmp::remove_namespace(net_ns_id);
     ipv6::conf::remove_namespace(net_ns_id);
     narf_lib::sysctl::ipv6::remove_namespace(net_ns_id);
-    netlink_route::addrlabel_remove_namespace(net_ns_id);
+    netlink_route::addrlabel::remove_namespace(net_ns_id);
     tcp::metrics::flush(net_ns_id);
     narf_lib::sysctl::tcp::remove_namespace(net_ns_id);
     // Last, so that nothing above gives it an id again.
@@ -135,6 +144,13 @@ pub mod alt_proto;
 pub mod arp;
 pub mod arp_cache;
 #[cfg(any(test, feature = "kernel-test"))]
+mod arp_neigh_tests;
+mod arp_pneigh;
+mod arp_proxy;
+mod arp_rules;
+#[cfg(any(test, feature = "kernel-test"))]
+mod arp_rules_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod bench;
 pub mod bonding;
 #[cfg(any(test, feature = "kernel-test"))]
@@ -144,6 +160,9 @@ pub mod bypass;
 pub mod can;
 pub mod cbpf;
 mod creator;
+mod crossing;
+#[cfg(feature = "kernel-test")]
+mod crossing_tests;
 pub mod dhcp;
 pub mod dns;
 pub mod dummy;
@@ -155,31 +174,73 @@ pub mod fq;
 pub mod fq_codel;
 pub mod gro;
 pub mod gso;
+#[cfg(any(test, feature = "kernel-test"))]
+mod headerless_tests;
 pub mod http;
 pub mod http2;
 #[cfg(any(test, feature = "kernel-test"))]
 mod icmp_answers_tests;
 pub mod icmp_err;
+mod icmp_ext4;
 pub mod icmp_limit;
+pub mod icmp_mib;
+pub mod icmp_probe;
+mod icmp_reply;
 pub mod icmp_sock;
 pub mod iface;
 pub mod ifaddr;
+pub mod igmp;
+#[cfg(any(test, feature = "kernel-test"))]
+mod igmp_tests;
 pub mod ip_forward;
 pub mod ip_fragment;
+mod ip_input_rules;
 pub mod ip_local;
+pub mod ip_mib;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ip_mib_tests;
 pub mod ip_options;
 pub mod ip_output;
 pub mod ip_pmtu;
+mod ip_srr;
 pub mod ip_sysctl;
 pub mod ip_unknown;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ip_ways_tests;
 pub mod ipv4;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv4_conf_tests;
 pub mod ipv6;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_addr_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_anycast_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_conf_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_devconf_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_exthdrs_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_flowlabel_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_ioam6_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_limits_tests;
 #[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_mcast_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_neigh_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_net_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_pneigh_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod ipv6_route_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_rpl_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod ipv6_seg6_tests;
 pub mod ipv6_stack;
 pub mod ipvlan;
 #[cfg(any(test, feature = "kernel-test"))]
@@ -217,11 +278,13 @@ pub mod netlink_nft;
 #[cfg(any(test, feature = "kernel-test"))]
 mod netlink_nft_tests;
 pub mod netlink_route;
+mod nexthop;
 pub mod nft_expr;
 pub mod nic;
 pub mod nic_protocol;
 pub mod nic_wire;
 mod obj_memory;
+mod packet_memory;
 mod per_net;
 pub mod ping_table;
 pub mod pkt;
@@ -277,10 +340,17 @@ pub mod tls_client;
 pub mod tls_crypto;
 pub mod tls_x25519;
 pub mod tls_x509;
+#[cfg(feature = "kernel-test")]
+mod tun_dev_tests;
 pub mod tun_pi;
+#[cfg(feature = "kernel-test")]
+mod tun_vnet_tests;
 pub mod txq;
 pub mod udp_cork;
 pub mod udp_gso;
+pub mod udp_rx;
+#[cfg(any(test, feature = "kernel-test"))]
+mod udp_rx_tests;
 pub mod udp_sock;
 pub mod unix_park;
 pub mod urgent_state;
@@ -289,6 +359,7 @@ pub mod veth;
 #[cfg(any(test, feature = "kernel-test"))]
 mod veth_tests;
 pub mod vlan;
+pub(crate) mod vnet_hdr;
 pub mod vxlan;
 pub mod watchdog;
 pub mod wireguard;
@@ -936,6 +1007,7 @@ impl<I: Interface + 'static> RegisterControl<'_, I> {
         self,
     ) -> Result<Result<Cap<NetIface, Write>, ControlRegisterError>, narf_capabilities::CapError>
     {
+        let _stack = crate::crossing::into_stack();
         let name = String::from(self.iface.name());
         let namespace = self.iface.control_namespace();
         if namespace.is_none()
@@ -1034,6 +1106,7 @@ impl Registry {
         iface: I,
     ) -> Result<Cap<NetIface, Write>, RegisterError> {
         authority.check_live()?;
+        let _stack = crate::crossing::into_stack();
         let name = String::from(iface.name());
         let control_namespace = iface.control_namespace();
         let mut q = narf_lib::sync::lock_with_spare(|| self.inner.lock(), 1);
@@ -1459,9 +1532,10 @@ pub struct TxTiming {
 pub struct TxMeta {
     /// L4 checksum offload. `None` = no offload.
     pub csum_l4: Option<L4CsumKind>,
-    /// TCP Segmentation Offload: maximum segment size in bytes.
-    /// When `Some`, implies L3 + L4 checksum offload as well.
-    /// `None` = no TSO.
+    /// Segmentation offload: the payload of each segment but the last, in
+    /// bytes. It is TCP's, or with [`L4CsumKind::Udp`] that of UDP datagrams
+    /// (`SKB_GSO_UDP_L4`). When `Some`, implies L3 + L4 checksum offload as
+    /// well. `None` = no segmentation.
     pub tso_mss: Option<u16>,
     /// 802.1Q VLAN tag to insert (12-bit VID + 3-bit PCP + CFI).
     /// `None` = no VLAN insertion.
@@ -1478,6 +1552,25 @@ pub struct TxMeta {
     /// as is; any other encrypts in software or drops it (see
     /// [`crate::xfrm::device`]).
     pub xfrm: Option<crate::xfrm::device::XfrmTxOffload>,
+    /// The packet to segment is inside a UDP tunnel (`SKB_GSO_UDP_TUNNEL`).
+    /// Only with `tso_mss`, and for a device with
+    /// [`OffloadCapabilities::tunnel_gso`].
+    pub tunnel: Option<TxTunnel>,
+    /// The frame was received here and its checksum was right
+    /// (`CHECKSUM_UNNECESSARY`). A device has nothing to do for it.
+    pub csum_valid: bool,
+}
+
+/// Where the headers are in a frame of [`TxMeta::tunnel`], from its IP header.
+/// A VLAN tag that is put before that changes nothing.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct TxTunnel {
+    /// The tunnel's UDP header.
+    pub outer_l4: u16,
+    /// The IP header of the packet inside.
+    pub inner_l3: u16,
+    /// `SKB_GSO_UDP_TUNNEL_CSUM`: the tunnel's UDP header has a checksum.
+    pub csum: bool,
 }
 
 impl TxMeta {
@@ -1489,6 +1582,8 @@ impl TxMeta {
             vlan_tag: None,
             more: false,
             xfrm: None,
+            tunnel: None,
+            csum_valid: false,
         }
     }
 
@@ -1500,6 +1595,8 @@ impl TxMeta {
             vlan_tag: None,
             more: false,
             xfrm: None,
+            tunnel: None,
+            csum_valid: false,
         }
     }
 
@@ -1511,6 +1608,8 @@ impl TxMeta {
             vlan_tag: None,
             more: false,
             xfrm: None,
+            tunnel: None,
+            csum_valid: false,
         }
     }
 
@@ -1544,6 +1643,9 @@ pub struct RxMeta {
     /// Number of wire segments coalesced into this frame by GRO (software) or
     /// LRO (hardware). 0 or 1 means the frame was not coalesced.
     pub gro_segs: u16,
+    /// The payload of each of them but the last (`skb_shinfo(skb)->gso_size`),
+    /// 0 if it is not known.
+    pub gro_size: u16,
     /// Flow hash the device (RSS) or software computed over the 4-tuple, for
     /// queue steering. 0 = none provided.
     pub rx_hash: u32,
@@ -1625,10 +1727,77 @@ pub fn vlan_reinsert(bytes: &[u8], tci: u16) -> Vec<u8> {
 pub struct OffloadCapabilities {
     /// TCP/UDP checksum generation for unfragmented IPv4/IPv6 packets.
     pub tx_checksum: bool,
+    /// With `tx_checksum`: the stack leaves the checksum of its UDP datagrams
+    /// to the device too, and not only that of its TCP segments.
+    pub tx_udp_checksum: bool,
     /// RX checksum verification metadata may be supplied.
     pub rx_checksum: bool,
-    /// Largest complete Ethernet TSO packet, or zero when unsupported.
+    /// Largest complete Ethernet TSO packet, or zero when unsupported. For TCP
+    /// over IPv4.
     pub max_tso_bytes: u32,
+    /// The same for TCP over IPv6 (`NETIF_F_TSO6`).
+    pub max_tso6_bytes: u32,
+    /// The driver switches TSO for IPv4 and for IPv6 apart. For any other
+    /// ethtool has one switch for the two, which is `max_tso_bytes`.
+    pub tso6_apart: bool,
+    /// The same for UDP over either (`NETIF_F_GSO_UDP_L4`).
+    pub max_uso_bytes: u32,
+    /// The three also hold for a packet inside a UDP tunnel
+    /// (`NETIF_F_GSO_UDP_TUNNEL`), ...
+    pub tunnel_gso: bool,
+    /// ... and for a tunnel whose UDP header has a checksum
+    /// (`NETIF_F_GSO_UDP_TUNNEL_CSUM`).
+    pub tunnel_gso_csum: bool,
     /// Hardware insertion of `TxMeta::vlan_tag`.
     pub vlan_insert: bool,
+}
+
+impl OffloadCapabilities {
+    /// A device that does nothing itself.
+    pub const NONE: Self = Self {
+        tx_checksum: false,
+        tx_udp_checksum: false,
+        rx_checksum: false,
+        max_tso_bytes: 0,
+        max_tso6_bytes: 0,
+        tso6_apart: false,
+        max_uso_bytes: 0,
+        tunnel_gso: false,
+        tunnel_gso_csum: false,
+        vlan_insert: false,
+    };
+
+    /// `netdev_increment_features`: what a device can take that sends through
+    /// this one and `other`, of which each does what it can and has the rest
+    /// done for it. A tag is not left to either.
+    pub(crate) fn either(self, other: Self) -> Self {
+        Self {
+            tx_checksum: self.tx_checksum | other.tx_checksum,
+            tx_udp_checksum: self.tx_udp_checksum | other.tx_udp_checksum,
+            rx_checksum: false,
+            max_tso_bytes: self.max_tso_bytes.max(other.max_tso_bytes),
+            max_tso6_bytes: self.max_tso6_bytes.max(other.max_tso6_bytes),
+            tso6_apart: self.tso6_apart | other.tso6_apart,
+            max_uso_bytes: self.max_uso_bytes.max(other.max_uso_bytes),
+            tunnel_gso: self.tunnel_gso | other.tunnel_gso,
+            tunnel_gso_csum: self.tunnel_gso_csum | other.tunnel_gso_csum,
+            vlan_insert: false,
+        }
+    }
+
+    /// `skb_gso_ok`: whether the device cuts a frame of `len` bytes as `gso`
+    /// says.
+    pub(crate) fn cuts(&self, gso: &gso::Gso, len: usize) -> bool {
+        let longest = match gso.kind {
+            gso::GsoKind::Tcp4 => self.max_tso_bytes,
+            gso::GsoKind::Tcp6 => self.max_tso6_bytes,
+            gso::GsoKind::UdpL4 => self.max_uso_bytes,
+            gso::GsoKind::UdpFragments => 0,
+        };
+        let tunnel = match gso.tunnel {
+            None => true,
+            Some(tunnel) => self.tunnel_gso && (self.tunnel_gso_csum || !tunnel.csum),
+        };
+        tunnel && len <= longest as usize
+    }
 }

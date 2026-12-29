@@ -376,7 +376,10 @@ mod tests {
                 extra_batteries: alloc::vec![(test_info(47_000), test_state(23_500, true))],
                 ..Default::default()
             };
-            MONITOR.lock().latest = Some(snap.clone());
+            // The lock comes first, as in `poll_once`: the copy is shared memory
+            // because it is made with the lock held.
+            let mut monitor = MONITOR.lock();
+            monitor.latest = Some(snap.clone());
         }
         let _reader = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
         let shared = MONITOR

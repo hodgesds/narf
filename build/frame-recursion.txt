@@ -21,6 +21,7 @@
 <narf_aml::Value as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
 <narf_aml::Value as core::cmp::PartialEq>::eq # equality of a recursive value; depth is the value nesting depth
 <narf_lib::tcb_arena::TcbVec<T> as core::ops::drop::Drop>::drop # drops the packages in a stored AML package; depth is the value nesting depth
+<narf_lib::tcb_arena::TcbArc<T> as core::ops::drop::Drop>::drop # drops the elements of an AML package object; depth is their nesting, at most MAX_EVAL_NESTING
 <narf_ctap2::cbor::Value as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
 <narf_ctap2::cbor::Value as core::cmp::PartialEq>::eq # equality of a recursive value; depth is the value nesting depth
 <narf_drivers_qcom_soc::fixtures::Node as core::clone::Clone>::clone # clone of a recursive value; depth is the value nesting depth
@@ -94,6 +95,7 @@ narf_drivers_thunderbolt::xdomain::prop_block_len::total # Thunderbolt property-
 narf_drivers_wireless_ath10k::ath10k::wmi_runtime::ap_wire::Plan::new_role # AP wire plan role construction; depth is the role nesting in the plan
 narf_drivers_wireless_iwlwifi::iwlwifi::sc_security::Profile::negotiate # security profile negotiation fallback chain; depth is the profile candidate count
 narf_filesystem::sysfs::coldplug_walk # device-tree coldplug walk; depth is device nesting
+narf_lib::tcb_arena::TcbVec<T>::clear # what its drop calls, see there: the packages in a stored AML package; depth is the value nesting depth
 narf_memory::address_space::region_index::RegionIndex<V>::build_balanced_sorted_range # balanced region-index tree recursion; depth is tree height, O(log n) in region count
 narf_memory::address_space::region_index::RegionIndex<V>::remove_index # balanced region-index tree recursion; depth is tree height, O(log n) in region count
 narf_memory::address_space::region_index::RegionIndex<V>::visit_mut # balanced region-index tree recursion; depth is tree height, O(log n) in region count
@@ -106,6 +108,8 @@ narf_modules::kabi_platform::encode_aml_node # AML term/object nesting from firm
 narf_modules::kabi_platform::encode_aml_result::count_nodes # AML term/object nesting from firmware tables; depth is the table's term nesting
 narf_modules::kabi_platform::encoded_aml_len::nodes::{{closure}} # AML term/object nesting from firmware tables; depth is the table's term nesting
 narf_net::bonding::arp::device_path # both callers start at zero, each upper device adds one and level > MAX_NEST_DEV (8) stops descent, at most ten frames
+narf_net::iface::link_settings::of_nested # link settings of a stacked device are those of the devices below; the caller starts at zero, each level adds one and depth > MAX_NEST_DEV (8) stops descent, at most ten frames
+narf_net::tcp::within_host::Connection::transmit # one side's segment lets the other send; each level first takes all that its side has unsent (Side::unsent, swapped with 0), which only a write to that side puts back, so three levels at most without one (the held-back rest of a write is the third)
 narf_net::wireguard::allowedips::remove_peer_at # allowed-ips trie descent; depth bounded by address key length (32/128 bits)
 narf_power::runtime_pm_pci::bridge_node # PCI bridge chain walk; depth is bridge nesting in the topology
 narf_scheduler::enqueue_on # wake-list enqueue re-entry; depth is the nested wake chain on this CPU
@@ -117,3 +121,4 @@ narf_userspace::keyring::ring::Walk::descend # keyring search; depth is capped a
 narf_wifi_fixtures::ap_rsn::SaeAp::step # SAE fixture state-machine step re-entry; depth is the fixture exchange round count
 narf_wireless::association::JoinPlan::cancel # join-plan tree cancellation; depth is plan nesting
 serde_json::value::de::visit_array # serde_json value nesting under its default recursion limit
+serde_json::value::de::<impl serde_core::de::Deserializer for serde_json::map::Map<alloc::string::String,serde_json::value::Value>>::deserialize_any # serde_json value nesting under its default recursion limit

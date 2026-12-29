@@ -9,6 +9,7 @@
 
 use alloc::vec::Vec;
 use core::ops::Index;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::PhysAddr;
 
@@ -29,6 +30,44 @@ struct Block {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BackingAllocError;
 
+/// Where in which area an anonymous page belongs (`folio->mapping` and `folio->index`): the
+/// same page of a parent and of its child is in one place, any two others are in two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct AnonPlace {
+    pub(crate) area: u64,
+    pub(crate) page: u64,
+}
+
+/// The number of an area (`anon_vma->root`), which a mapping gets once it is asked for, and
+/// which its pieces and the copies that a fork makes of it have too. 0 is none yet.
+#[derive(Debug, Default)]
+struct AreaId(AtomicU64);
+
+static NEXT_AREA: AtomicU64 = AtomicU64::new(1);
+
+impl AreaId {
+    fn peek(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn get(&self) -> u64 {
+        let known = self.peek();
+        if known != 0 {
+            return known;
+        }
+        let new = NEXT_AREA.fetch_add(1, Ordering::Relaxed);
+        self.0
+            .compare_exchange(0, new, Ordering::AcqRel, Ordering::Acquire)
+            .map_or_else(|there| there, |_| new)
+    }
+}
+
+impl Clone for AreaId {
+    fn clone(&self) -> Self {
+        Self(AtomicU64::new(self.peek()))
+    }
+}
+
 /// Sparse page-offset map. Slots are grouped in 64-page blocks in a sorted
 /// directory. Lookup is logarithmic in allocated blocks. Sequential growth is
 /// amortized; a distant fault allocates one block, irrespective of its offset.
@@ -39,6 +78,13 @@ pub struct BackingAllocError;
 pub struct RegionBacking {
     blocks: Vec<Block>,
     len: usize,
+    /// How far into its 64-page bucket page 0 is. A stack that grew begins anywhere
+    /// in one ([`Self::prepend`]); the slots before it stay zero.
+    head: usize,
+    area: AreaId,
+    /// Which page of the area page 0 is. Counted from where the area began, so it may be
+    /// below 0, as two's complement.
+    area_page: u64,
     #[cfg(any(test, feature = "kernel-test"))]
     fail_next_reserve: bool,
 }
@@ -59,6 +105,9 @@ impl RegionBacking {
         Self {
             blocks: Vec::new(),
             len: 0,
+            head: 0,
+            area: AreaId(AtomicU64::new(0)),
+            area_page: 0,
             #[cfg(any(test, feature = "kernel-test"))]
             fail_next_reserve: false,
         }
@@ -93,9 +142,29 @@ impl RegionBacking {
         Ok(Self {
             blocks,
             len: phys.len(),
+            head: 0,
+            area: AreaId::default(),
+            area_page: 0,
             #[cfg(any(test, feature = "kernel-test"))]
             fail_next_reserve: false,
         })
+    }
+
+    /// Where the anonymous page `index` belongs.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(crate) fn anon_place(&self, index: usize) -> AnonPlace {
+        AnonPlace {
+            area: self.area.get(),
+            page: self.area_page.wrapping_add(index as u64),
+        }
+    }
+
+    /// A fork is about to copy this. If it ever had a page, the copy is of the same area
+    /// (`anon_vma_fork`). Else each of the two has pages of its own, once it has any.
+    pub(crate) fn share_area(&self) {
+        if !self.blocks.is_empty() {
+            self.area.get();
+        }
     }
 
     /// Logical prefix length. This is NOT the number of allocated slots.
@@ -119,19 +188,25 @@ impl RegionBacking {
                 .sum::<usize>()
     }
 
-    fn block_position(&self, index: usize) -> Result<usize, usize> {
-        self.blocks
-            .binary_search_by_key(&(index / BLOCK_PAGES * BLOCK_PAGES), |b| b.first)
+    /// The place of page `index`: the start of its bucket, and the slot there.
+    fn place(&self, index: usize) -> (usize, usize) {
+        let at = index + self.head;
+        (at / BLOCK_PAGES * BLOCK_PAGES, at % BLOCK_PAGES)
+    }
+
+    fn block_position(&self, bucket: usize) -> Result<usize, usize> {
+        self.blocks.binary_search_by_key(&bucket, |b| b.first)
     }
 
     pub fn get(&self, index: usize) -> Option<&PhysAddr> {
         if index >= self.len {
             return None;
         }
+        let (bucket, slot) = self.place(index);
         Some(
-            self.block_position(index)
+            self.block_position(bucket)
                 .ok()
-                .and_then(|block| self.blocks[block].slots.get(index % BLOCK_PAGES))
+                .and_then(|block| self.blocks[block].slots.get(slot))
                 .unwrap_or(&ZERO),
         )
     }
@@ -147,8 +222,9 @@ impl RegionBacking {
     /// fault handler. Failure leaves both contents and logical length intact.
     pub fn reserve_slot(&mut self, index: usize) -> Result<(), BackingAllocError> {
         let len = index.checked_add(1).ok_or(BackingAllocError)?;
-        let within = index % BLOCK_PAGES;
-        match self.block_position(index) {
+        len.checked_add(self.head).ok_or(BackingAllocError)?;
+        let (bucket, within) = self.place(index);
+        match self.block_position(bucket) {
             Ok(at) => {
                 let block = &mut self.blocks[at];
                 if block.slots.len() <= within {
@@ -177,7 +253,7 @@ impl RegionBacking {
                 self.blocks.insert(
                     at,
                     Block {
-                        first: index / BLOCK_PAGES * BLOCK_PAGES,
+                        first: bucket,
                         slots,
                     },
                 );
@@ -192,8 +268,9 @@ impl RegionBacking {
         if index >= self.len {
             return None;
         }
-        let at = self.block_position(index).ok()?;
-        self.blocks[at].slots.get_mut(index % BLOCK_PAGES)
+        let (bucket, slot) = self.place(index);
+        let at = self.block_position(bucket).ok()?;
+        self.blocks[at].slots.get_mut(slot)
     }
 
     /// Allocated slots with their original virtual page indices. Missing
@@ -218,7 +295,8 @@ impl RegionBacking {
         first: usize,
         end: usize,
     ) -> impl DoubleEndedIterator<Item = (usize, &[PhysAddr])> + '_ {
-        let end = end.min(self.len);
+        let head = self.head;
+        let (first, end) = (first.saturating_add(head), end.min(self.len) + head);
         let lo = self
             .blocks
             .partition_point(|b| b.first.saturating_add(b.slots.len()) <= first);
@@ -230,7 +308,7 @@ impl RegionBacking {
         self.blocks[lo..hi].iter().map(move |b| {
             let start = first.max(b.first);
             let last = end.min(b.first.saturating_add(b.slots.len()));
-            (start, &b.slots[start - b.first..last - b.first])
+            (start - head, &b.slots[start - b.first..last - b.first])
         })
     }
 
@@ -245,10 +323,11 @@ impl RegionBacking {
             return;
         }
         self.len = len;
-        let keep = self.blocks.partition_point(|b| b.first < len);
+        let end = len + self.head;
+        let keep = self.blocks.partition_point(|b| b.first < end);
         self.blocks.truncate(keep);
         if let Some(b) = self.blocks.last_mut() {
-            let used = len.saturating_sub(b.first).min(b.slots.len());
+            let used = end.saturating_sub(b.first).min(b.slots.len());
             b.slots.truncate(used);
         }
     }
@@ -256,11 +335,34 @@ impl RegionBacking {
     pub fn clear(&mut self) {
         self.blocks.clear();
         self.len = 0;
+        self.head = 0;
+    }
+
+    /// Put `pages` pages without a frame before the first one: what was page `i` is
+    /// page `pages + i`. No slot moves and nothing is allocated, so a stack that grows
+    /// page by page does not copy its backing each time.
+    pub fn prepend(&mut self, pages: usize) {
+        self.area_page = self.area_page.wrapping_sub(pages as u64);
+        if self.len == 0 {
+            // Without a slot all pages are lazy, and more of them are too.
+            self.clear();
+            return;
+        }
+        let head = (self.head + BLOCK_PAGES - pages % BLOCK_PAGES) % BLOCK_PAGES;
+        // Whole buckets.
+        let shift = pages + head - self.head;
+        for block in &mut self.blocks {
+            block.first += shift;
+        }
+        self.head = head;
+        self.len += pages;
     }
 
     pub fn try_window(&self, first: usize, pages: usize) -> Result<Self, BackingAllocError> {
         let end = first.saturating_add(pages).min(self.len);
         let mut copy = Self::new();
+        copy.area = self.area.clone();
+        copy.area_page = self.area_page.wrapping_add(first as u64);
         copy.len = end.saturating_sub(first);
         // An unaligned source block may straddle two destination blocks, and
         // neighboring source chunks may share the boundary block. Count the
@@ -308,6 +410,9 @@ impl RegionBacking {
         Ok(Self {
             blocks,
             len: self.len,
+            head: self.head,
+            area: self.area.clone(),
+            area_page: self.area_page,
             #[cfg(any(test, feature = "kernel-test"))]
             fail_next_reserve: false,
         })
@@ -394,7 +499,17 @@ impl RegionBacking {
             *self.get_mut(index).unwrap() = p;
         }
         self.len = end;
+        self.join_area(first, other);
         other.clear();
+    }
+
+    /// The pages of `other` come to page `at` of this one, which is of their area now if it
+    /// was of none (`__vma_merge`, `dup_anon_vma`).
+    fn join_area(&mut self, at: usize, other: &Self) {
+        if self.area.peek() == 0 && other.area.peek() != 0 {
+            self.area = other.area.clone();
+            self.area_page = other.area_page.wrapping_sub(at as u64);
+        }
     }
 
     /// Put `other`'s slots `pages` pages into this backing, at or past its
@@ -412,6 +527,7 @@ impl RegionBacking {
         if other.len != 0 {
             self.len = self.len.max(pages + other.len);
         }
+        self.join_area(pages, other);
         Ok(())
     }
 
@@ -421,13 +537,14 @@ impl RegionBacking {
         end: usize,
         mut f: impl FnMut(usize, &mut [PhysAddr]),
     ) {
-        let end = end.min(self.len);
+        let head = self.head;
+        let (first, end) = (first.saturating_add(head), end.min(self.len) + head);
         for block in &mut self.blocks {
             let start = first.max(block.first);
             let last = end.min(block.first.saturating_add(block.slots.len()));
             if start < last {
                 f(
-                    start,
+                    start - head,
                     &mut block.slots[start - block.first..last - block.first],
                 );
             }
@@ -437,6 +554,54 @@ impl RegionBacking {
 #[cfg(any(test, feature = "kernel-test"))]
 mod tests {
     use super::*;
+
+    /// A page is in the same place in a copy, and in a piece that was cut off, moved or
+    /// joined again. Two areas have no place in common.
+    fn places_follow_the_pages() -> Result<(), &'static str> {
+        let page = |n: u64| PhysAddr::new(n * 4096);
+        let untouched = RegionBacking::new();
+        untouched.share_area();
+        if untouched.area.peek() != 0 {
+            return Err("a mapping without a page has an area");
+        }
+        let parent: RegionBacking = (1..=8).map(page).collect();
+        parent.share_area();
+        let mut child = parent.try_clone().map_err(|_| "clone failed")?;
+        let third = parent.anon_place(2);
+        if child.anon_place(2) != third || child.anon_place(3) == third {
+            return Err("a fork has the page in another place");
+        }
+        let mut tail = child.try_window(2, 6).map_err(|_| "split failed")?;
+        if tail.anon_place(0) != third {
+            return Err("a piece has the page in another place");
+        }
+        child.prepend(5);
+        if child.anon_place(7) != third {
+            return Err("a mapping that grew down has the page in another place");
+        }
+        let mut joined: RegionBacking = (1..=2).map(page).collect();
+        joined.append(&mut tail);
+        if joined.anon_place(2) != third {
+            return Err("a joined piece has the page in another place");
+        }
+        let other: RegionBacking = (1..=8).map(page).collect();
+        if other.anon_place(2) == third {
+            return Err("two areas have one place");
+        }
+        Ok(())
+    }
+    #[cfg(feature = "kernel-test")]
+    fn smoke_region_backing_places_follow_the_pages() -> narf_kernel_test::TestResult {
+        match places_follow_the_pages() {
+            Ok(()) => narf_kernel_test::TestResult::Pass,
+            Err(why) => narf_kernel_test::TestResult::Fail(why),
+        }
+    }
+    #[cfg(feature = "kernel-test")]
+    narf_kernel_test::kernel_test_in!(
+        "memory/region_backing",
+        smoke_region_backing_places_follow_the_pages
+    );
 
     fn distant_and_split() -> Result<(), &'static str> {
         let mut backing = RegionBacking::new();
@@ -503,6 +668,66 @@ mod tests {
         Ok(())
     }
 
+    /// Pages before the first one move the others up and nothing else.
+    fn prepended_model() -> Result<(), &'static str> {
+        let mut seed = 97u64;
+        let mut backing = RegionBacking::new();
+        let mut model: Vec<PhysAddr> = Vec::new();
+        backing.prepend(5);
+        if !backing.is_empty() {
+            return Err("pages before none need a slot");
+        }
+        for round in 0..400usize {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let i = (seed as usize >> 16) % (model.len() + 3);
+            backing
+                .reserve_slot(i)
+                .map_err(|_| "prepended reserve failed")?;
+            model.resize(model.len().max(i + 1), ZERO);
+            let value = PhysAddr::new((round as u64 + 1) << 12);
+            *backing.get_mut(i).ok_or("reserved slot missing")? = value;
+            model[i] = value;
+            let pages = [1, 1, 1, 63, 64, 65, 2][round % 7];
+            let slots = backing.allocated_slots();
+            backing.prepend(pages);
+            drop(model.splice(0..0, core::iter::repeat_n(ZERO, pages)));
+            if backing.allocated_slots() != slots {
+                return Err("prepending allocated or lost slots");
+            }
+            if !backing.iter().eq(model.iter()) {
+                return Err("prepended pages moved the others wrongly");
+            }
+            let named = |(i, p): (usize, &PhysAddr)| (p.raw() != 0).then_some((i, *p));
+            let (first, end) = (model.len() / 5, model.len() - model.len() / 7);
+            if !(backing.indexed_range(first, end).filter_map(named))
+                .eq((first..end).zip(&model[first..end]).filter_map(named))
+            {
+                return Err("a range of a prepended backing is wrong");
+            }
+            let mut copy = backing.try_clone().map_err(|_| "clone failed")?;
+            copy.for_each_chunk_mut(first, end, |at, slots| {
+                for (i, slot) in slots.iter_mut().enumerate() {
+                    if *slot == model[at + i] {
+                        *slot = ZERO;
+                    }
+                }
+            });
+            if copy.indexed_range(first, end).any(|(_, p)| p.raw() != 0) {
+                return Err("a chunk of a prepended backing is misplaced");
+            }
+            copy.truncate(first);
+            if !copy.iter().eq(model[..first].iter()) {
+                return Err("truncating a prepended backing cut elsewhere");
+            }
+            if round % 50 == 49 {
+                let keep = model.len().min(40);
+                backing.truncate(keep);
+                model.truncate(keep);
+            }
+        }
+        Ok(())
+    }
+
     fn dense_model() -> Result<(), &'static str> {
         let mut seed = 41u64;
         let mut backing = RegionBacking::new();
@@ -547,6 +772,10 @@ mod tests {
     fn sparse_backing_dense_model() {
         dense_model().unwrap();
     }
+    #[test]
+    fn sparse_backing_prepended_model() {
+        prepended_model().unwrap();
+    }
 
     #[cfg(feature = "kernel-test")]
     fn smoke_sparse_backing_distant_split() -> narf_kernel_test::TestResult {
@@ -566,4 +795,13 @@ mod tests {
     narf_kernel_test::kernel_test_in!("memory", smoke_sparse_backing_distant_split);
     #[cfg(feature = "kernel-test")]
     narf_kernel_test::kernel_test_in!("memory", smoke_sparse_backing_dense_model);
+    #[cfg(feature = "kernel-test")]
+    fn smoke_sparse_backing_prepended_model() -> narf_kernel_test::TestResult {
+        match prepended_model() {
+            Ok(()) => narf_kernel_test::TestResult::Pass,
+            Err(e) => narf_kernel_test::TestResult::Fail(e),
+        }
+    }
+    #[cfg(feature = "kernel-test")]
+    narf_kernel_test::kernel_test_in!("memory", smoke_sparse_backing_prepended_model);
 }

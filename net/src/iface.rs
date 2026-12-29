@@ -29,10 +29,20 @@ pub use crate::txq::TxSkbInfo;
 
 #[path = "iface_admin.rs"]
 pub(crate) mod admin;
+#[path = "iface_attrs.rs"]
+pub mod attrs;
 #[path = "iface_boot_names.rs"]
 mod boot_names;
+#[path = "iface_type.rs"]
+mod dev_type;
+#[path = "iface_driver_setup.rs"]
+mod driver_setup;
+#[path = "iface_flags.rs"]
+pub mod flags;
 #[path = "iface_index.rs"]
 mod index;
+#[path = "iface_link_settings.rs"]
+mod link_settings;
 #[path = "iface_monitor.rs"]
 mod monitor;
 #[path = "iface_names.rs"]
@@ -42,7 +52,13 @@ mod rename;
 #[path = "iface_walk.rs"]
 pub(crate) mod walk;
 pub use admin::{set_open_stop_target, OpenStopEvent, OpenStopTarget};
+pub use dev_type::{
+    change_dev_type, dev_change_carrier, set_change_carrier, set_dev_type, set_mac_address,
+    ChangeCarrierFn, DevType, ARPHRD_NONE,
+};
+pub use driver_setup::DriverSetup;
 pub use index::{lookup_port, lookup_uid, port_of, redirect_port, stable_ifindex, uid_of, DevUid};
+pub use link_settings::{link_settings, LinkSettings};
 pub use monitor::{
     begin_monitor_rx, enable_monitor_tx, end_monitor_rx, monitor_rx_current, on_monitor_frame_from,
     set_link_layer, LinkLayer, MonitorRxToken, MonitorTxFn,
@@ -134,17 +150,10 @@ pub struct DeviceConfig {
     pub mtu: u32,
     pub promiscuous: bool,
     pub all_multicast: bool,
+    /// Every multicast group that the stack listens to is among them, those of IPv4 and
+    /// IPv6 that sockets join as well.
     pub addresses: Vec<HwAddr>,
 }
-
-/// Whether [`DeviceConfig::addresses`] has every multicast group the stack
-/// listens to. LINUX-GAP: it has the ones of IPv6 addresses (all nodes,
-/// solicited node), but not 224.0.0.1 nor the groups sockets join
-/// (`ip_mc_inc_group`, `ipv6_sock_mc_join`). r8169, rtl8126, rtl8127, e1000 and
-/// i40e take all multicast as long as this is `false`. LINUX-GAP: igc, aqc1xx,
-/// e100, rtl8125, ax88179 and lan95xx filter by the list as it is, and do not
-/// hear the groups that are missing from it.
-pub const STACK_REGISTERS_MC_GROUPS: bool = false;
 
 pub trait DeviceControl: core::fmt::Debug + Send + Sync {
     fn configure(&self, config: &DeviceConfig) -> Result<(), i32>;
@@ -319,10 +328,15 @@ pub struct NetIfaceEntry {
     /// PHY firmware for igc). `None` leaves the field blank.
     pub fw_version: Option<String>,
     pub bus_info: String,
+    /// What kind of link it is ([`set_dev_type`]).
+    pub(crate) dev_type: DevType,
+    /// `ndo_change_carrier` ([`set_change_carrier`]).
+    change_carrier: Option<(u64, ChangeCarrierFn)>,
     /// `dev->promiscuity`: references taken by `dev_set_promiscuity`.
     pub promiscuity: u32,
     /// `dev->allmulti`: references taken by `dev_set_allmulti`.
     pub allmulti: u32,
+    pub(crate) dev_flags: flags::DevFlags,
     /// `dev->mc` / `dev->uc`: hardware addresses added by `dev_mc_add` /
     /// `dev_uc_add`, each with its reference count.
     pub hw_addrs: TcbChunks<HwAddr>,
@@ -337,7 +351,8 @@ pub struct NetIfaceEntry {
     pub netdev_group: u32,
     pub dormant: bool,
     pub testing: bool,
-    pub ifalias: String,
+    /// `dev->ifalias`: any bytes but NUL.
+    pub ifalias: Vec<u8>,
     pub tx_queue_len: u32,
     pub gro_flush_timeout_ns: u64,
     pub napi_defer_hard_irqs: u32,
@@ -449,12 +464,18 @@ pub struct NetIfaceEntry {
 }
 
 /// What a device takes, its counters for each CPU included.
-const DEVICE_MEMORY: usize =
-    size_of::<NetIfaceEntry>() + size_of::<RxCounters>() + crate::ipv6::conf::DEVICE_MEMORY;
+const DEVICE_MEMORY: usize = size_of::<NetIfaceEntry>()
+    + size_of::<RxCounters>()
+    + narf_lib::sysctl::ipv4_conf::DEVICE_MEMORY
+    + crate::igmp::DEVICE_MEMORY
+    + crate::ipv6::conf::DEVICE_MEMORY;
 
-/// What the network keeps for a namespace from its start: its `lo`, and what IPv6 has.
+/// What the network keeps for a namespace from its start: its `lo`, and what IPv4 and IPv6
+/// have.
 pub(crate) const NAMESPACE_MEMORY: usize = size_of::<NamespaceLoopbackEntry>()
     + size_of::<RxCounters>()
+    + narf_lib::sysctl::ipv4_conf::NAMESPACE_MEMORY
+    + crate::igmp::DEVICE_MEMORY
     + crate::ipv6::conf::NAMESPACE_MEMORY;
 
 /// Have `register` make the device of a [`Claim::User`], which is charged to the
@@ -522,7 +543,7 @@ pub fn set_driver_info(
                 || entry.bus_info != bus_info;
             entry.driver = driver;
             entry.driver_version = driver_version;
-            entry.bus_info = bus_info;
+            entry.bus_info = String::from(bus_info.as_str());
             changed
         } else {
             false
@@ -542,7 +563,7 @@ pub fn set_driver_fw_version(name: &str, fw_version: String) {
         .as_mut()
         .and_then(|ifaces| ifaces.iter_mut().find(|entry| entry.name == name))
     {
-        entry.fw_version = Some(fw_version);
+        entry.fw_version = Some(String::from(fw_version.as_str()));
     }
 }
 
@@ -561,6 +582,7 @@ pub fn driver_fw_version(name: &str) -> Option<String> {
 /// TSO / VLAN offload; the stack then requests them via [`crate::TxMeta`]
 /// instead of doing the work in software.
 pub fn set_offloads(name: &str, offloads: crate::OffloadCapabilities) {
+    let _stack = crate::crossing::into_stack();
     let changed = IFACES
         .lock()
         .as_mut()
@@ -951,6 +973,7 @@ pub fn enable_zero_copy_tx_pools_with_affinity(
     headroom: usize,
     flow_affine: bool,
 ) {
+    let _stack = crate::crossing::into_stack();
     let Some(pools) = TxPoolSet::new(pools, flow_affine).map(TcbArc::new) else {
         return;
     };
@@ -1180,8 +1203,9 @@ pub fn register_static(pattern: &str, mac: [u8; 6], send: SendFn) -> &'static st
 /// they go with the device (`devinet_sysctl_unregister`).
 static DEV_CONF_HOOK: AtomicUsize = AtomicUsize::new(0);
 
-/// `fn(iface_name, present)` — publish an interface's conf keys, or remove them.
-pub type DevConfFn = fn(&str, bool);
+/// `fn(iface_name, v6, present)` — publish the conf keys that an interface has for IPv4, or
+/// for IPv6, or remove them.
+pub type DevConfFn = fn(&str, bool, bool);
 
 /// Install the procfs registration hook. Idempotent.
 pub fn install_dev_conf_hook(hook: DevConfFn) {
@@ -1229,6 +1253,17 @@ pub(crate) fn swap_net_sysfs_hook(hook: usize) -> usize {
 }
 
 pub(crate) fn net_sysfs_notify(event: NetSysfsEvent<'_>) {
+    let _stack = crate::crossing::into_stack();
+    match event {
+        // It gets the device once the driver is through with it.
+        NetSysfsEvent::Added(name) | NetSysfsEvent::Updated(name)
+            if driver_setup::is_pending(name) =>
+        {
+            return;
+        }
+        NetSysfsEvent::Removed(name) => driver_setup::forget(name),
+        _ => {}
+    }
     let v = NET_SYSFS_HOOK.load(Ordering::Acquire);
     if v == 0 {
         return;
@@ -1249,23 +1284,33 @@ fn reset_dev_conf(iface_name: &str) {
 /// Seed interface `iface_name`'s conf values and publish their keys, or forget
 /// both.
 fn dev_conf_event(iface_name: &str, present: bool) {
+    for v6 in [false, true] {
+        family_event(iface_name, v6, present);
+    }
+}
+
+/// [`dev_conf_event`] for IPv4 alone, or for IPv6: a device has a family no more while its
+/// MTU is too small for it.
+pub(crate) fn family_event(iface_name: &str, v6: bool, present: bool) {
+    let _stack = crate::crossing::into_stack();
     let v = DEV_CONF_HOOK.load(Ordering::Acquire);
     if v == 0 {
         // No procfs yet — still seed the value so the datapath has one.
-        if present {
-            narf_lib::sysctl::ipv4::init_device_conf(iface_name);
-            let net_ns_id = net_ns_of(iface_name).unwrap_or(0);
-            narf_lib::sysctl::ipv6::init_device_conf(net_ns_id, iface_name, 1500);
-        } else {
-            narf_lib::sysctl::ipv4::forget_device_conf(iface_name);
-            narf_lib::sysctl::ipv6::forget_device_conf(iface_name);
+        let net_ns_id = net_ns_of(iface_name).unwrap_or(0);
+        match (v6, present) {
+            (false, true) => narf_lib::sysctl::ipv4::init_device_conf(net_ns_id, iface_name),
+            (false, false) => narf_lib::sysctl::ipv4::forget_device_conf(iface_name),
+            (true, true) => {
+                narf_lib::sysctl::ipv6::init_device_conf(net_ns_id, iface_name, 1500);
+            }
+            (true, false) => narf_lib::sysctl::ipv6::forget_device_conf(iface_name),
         }
         return;
     }
     // SAFETY: v was stored by install_dev_conf_hooks as a DevConfFn
     // fn-pointer; non-zero confirms it.
     let f: DevConfFn = unsafe { core::mem::transmute(v) };
-    f(iface_name, present);
+    f(iface_name, v6, present);
 }
 
 static OWNERSHIP_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -1292,6 +1337,9 @@ pub(crate) struct Registry {
 
 /// The registry lock; a mutable borrow marks the registry changed.
 pub(crate) struct RegistryGuard<'a> {
+    /// What is allocated for an entry while the registry is locked is shared:
+    /// its strings, its lists, the copies handed out. Closes before the lock.
+    _shared: Option<narf_lib::shared_alloc::SharedAllocScope>,
     guard: narf_lib::sync::IrqSafeSpinLockGuard<'a, Option<TcbVec<NetIfaceEntry>>>,
     generation: &'a AtomicU64,
     /// Whether a mutable borrow counts as a change of the device view.
@@ -1310,8 +1358,10 @@ impl Registry {
 
     pub(crate) fn lock(&self) -> RegistryGuard<'_> {
         self.locks.fetch_add(1, Ordering::Relaxed);
+        let guard = self.entries.lock();
         RegistryGuard {
-            guard: self.entries.lock(),
+            _shared: Some(narf_lib::shared_alloc::SharedAllocScope::enter()),
+            guard,
             generation: &self.generation,
             tracked: true,
             changed: false,
@@ -1324,6 +1374,7 @@ impl Registry {
     fn lock_counters(&self) -> RegistryGuard<'_> {
         self.locks.fetch_add(1, Ordering::Relaxed);
         RegistryGuard {
+            _shared: None,
             // Counter updates allocate and grow nothing, and the
             // entry table lives in the TCB arena.
             guard: self.entries.lock(),
@@ -1629,6 +1680,7 @@ fn register_inner(
     requested_ifindex: u32,
     claim: Claim,
 ) -> Result<String, (String, i32)> {
+    let _stack = crate::crossing::into_stack();
     // Made before the locks: programs make any number of devices, and a bank of
     // counters is as long as there are CPUs.
     let new_counters = new_rx_counters();
@@ -1730,7 +1782,7 @@ fn register_inner(
     let testing = old.as_ref().is_some_and(|old| old.testing);
     let ifalias = old
         .as_ref()
-        .map_or_else(String::new, |old| old.ifalias.clone());
+        .map_or_else(Vec::new, |old| old.ifalias.clone());
     let tx_queue_len = old.as_ref().map_or(1000, |old| old.tx_queue_len);
     let gro_flush_timeout_ns = old.as_ref().map_or(0, |old| old.gro_flush_timeout_ns);
     let napi_defer_hard_irqs = old.as_ref().map_or(0, |old| old.napi_defer_hard_irqs);
@@ -1755,6 +1807,9 @@ fn register_inner(
     );
     let promiscuity = old.as_ref().map_or(0, |old| old.promiscuity);
     let allmulti = old.as_ref().map_or(0, |old| old.allmulti);
+    let dev_flags = old
+        .as_ref()
+        .map_or_else(|| flags::DevFlags::new(&name), |old| old.dev_flags);
     let hw_addrs = old
         .as_ref()
         .map_or_else(TcbChunks::new, |old| old.hw_addrs.clone());
@@ -1801,10 +1856,13 @@ fn register_inner(
         driver_version: driver_info.as_ref().and_then(|(_, version, _)| *version),
         fw_version: None,
         bus_info: driver_info
-            .map(|(_, _, bus_info)| bus_info)
+            .map(|(_, _, bus_info)| String::from(bus_info.as_str()))
             .unwrap_or_default(),
+        dev_type: old.as_ref().map_or(DevType::ETHERNET, |old| old.dev_type),
+        change_carrier: None,
         promiscuity,
         allmulti,
+        dev_flags,
         hw_addrs,
         name_assign_type,
         addr_assign_type,
@@ -1888,6 +1946,7 @@ fn register_inner(
     // hook reaches into the procfs registry, which must not be entered under
     // this lock.
     dev_conf_event(&name, true);
+    driver_setup::holds_back(&name, registered.is_some());
     net_sysfs_notify(NetSysfsEvent::Added(&name));
     if let Some(dev) = registered {
         use crate::netdev_notifier as nn;
@@ -1897,6 +1956,11 @@ fn register_inner(
             // `unregister_netdevice_queue`, then the error.
             unregister(&name);
             return Err((name, -err));
+        }
+        // "Prevent userspace races by waiting until the network device is fully
+        // setup before sending notifications."
+        if !flags::is_quiet(&name) {
+            crate::netlink_route::rtmsg_ifinfo(net_ns_id, &name, crate::netlink_route::RTM_NEWLINK);
         }
     }
     Ok(name)
@@ -1973,13 +2037,16 @@ fn forget_queues(dev: DevUid) {
 }
 
 /// `unregister_netdevice_many_notify`: an up device is closed first
-/// (`dev_close_many`: NETDEV_GOING_DOWN, NETDEV_DOWN), then
+/// (`dev_close_many`: NETDEV_GOING_DOWN, the link message of `link`, NETDEV_DOWN), then
 /// NETDEV_UNREGISTER.
 #[inline(never)]
-fn notify_unregister(dev: &NetIfaceSnapshot) {
+fn notify_unregister(dev: &NetIfaceSnapshot, link: Option<&crate::netlink_route::GoneLink>) {
     use crate::netdev_notifier as nn;
     if dev.link_up {
         nn::call_netdevice_notifiers(nn::NETDEV_GOING_DOWN, dev);
+        if let Some(link) = link {
+            link.tell_closed();
+        }
         nn::call_netdevice_notifiers(nn::NETDEV_DOWN, dev);
     }
     nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, dev);
@@ -1996,8 +2063,10 @@ fn notify_unregister(dev: &NetIfaceSnapshot) {
 /// whose stack is given back before the next one runs.
 #[inline(never)]
 pub fn unregister(name: &str) -> bool {
+    let _stack = crate::crossing::into_stack();
     // While the device is still there: `del_nbp` tells about the port.
     crate::bridge::port_unregister(name);
+    let link = crate::netlink_route::GoneLink::of(name);
     let Some(old) = unlist(name) else {
         return false;
     };
@@ -2010,7 +2079,10 @@ pub fn unregister(name: &str) -> bool {
     crate::arp_cache::remove_interface(name);
     crate::tcp_stack::neigh_del_timers_on(name);
     net_sysfs_notify(NetSysfsEvent::Removed(name));
-    notify_unregister(&old);
+    notify_unregister(&old, link.as_ref());
+    if let Some(link) = &link {
+        link.tell_gone();
+    }
     true
 }
 
@@ -2144,6 +2216,21 @@ pub fn proc_dev_counters_in(net_ns_id: u64) -> Vec<IfaceCounterSnapshot> {
 /// value, in registration order.
 pub fn snapshot_all() -> Vec<NetIfaceSnapshot> {
     snapshot_all_in(0)
+}
+
+/// Test-only: whether every domain can read what the registry keeps of `name`.
+#[cfg(feature = "kernel-test")]
+pub(crate) fn __entry_is_shared(name: &str) -> bool {
+    use narf_memory::is_shared;
+    let g = IFACES.lock();
+    g.as_ref()
+        .and_then(|v| v.iter().find(|e| e.name == name))
+        .is_some_and(|e| {
+            is_shared(e.name.as_str())
+                && is_shared(&*e.ifname)
+                && is_shared(e.bus_info.as_str())
+                && e.fw_version.as_deref().is_none_or(is_shared::<str>)
+        })
 }
 
 /// Every interface of every network namespace, those of the initial one first
@@ -2328,6 +2415,13 @@ pub fn note_tx_dropped(name: &str, n: u64) {
 pub fn note_rx_errors(name: &str, n: u64) {
     with_stats_mut(name, |stats| {
         stats.rx_errs = stats.rx_errs.saturating_add(n);
+    });
+}
+
+/// `DEV_STATS_ADD(dev, rx_frame_errors, n)`.
+pub fn note_rx_frame_errors(name: &str, n: u64) {
+    with_stats_mut(name, |stats| {
+        stats.rx_frame = stats.rx_frame.saturating_add(n);
     });
 }
 
@@ -2520,6 +2614,7 @@ pub fn set_send_info(name: &str, cookie: u64, send: SendInfoCtxFn) -> bool {
 /// deadlock. The classifier is the sole XDP caller and invokes this only after
 /// its own `XDP_PROGS` lock is released, so no BPF-side lock is held here.
 pub fn send_on(iface_name: &str, frame: &[u8]) -> Result<(), ()> {
+    let _stack = crate::crossing::into_stack();
     let (send, name) = {
         let g = IFACES.lock();
         let v = g.as_ref().ok_or(())?;
@@ -2537,6 +2632,7 @@ pub fn send_on(iface_name: &str, frame: &[u8]) -> Result<(), ()> {
 /// [`send_on`] for the device named `iface_name` in `net_ns_id`; `Err` when
 /// that namespace has no such device.
 pub fn send_on_in(net_ns_id: u64, iface_name: &str, frame: &[u8]) -> Result<(), ()> {
+    let _stack = crate::crossing::into_stack();
     if net_ns_id != 0 && iface_name == "lo" {
         let lo = namespace_loopback_snapshot(net_ns_id).ok_or(())?;
         return if lo.link_up {
@@ -2692,6 +2788,7 @@ pub(crate) fn dev_change_net_namespace_as(
     pat: Option<&str>,
     new_ifindex: Option<u32>,
 ) -> Result<(), i32> {
+    let _stack = crate::crossing::into_stack();
     use crate::netdev_notifier as nn;
     const EINVAL: i32 = 22;
     let dev = lookup(name).ok_or(19)?;
@@ -2710,19 +2807,13 @@ pub(crate) fn dev_change_net_namespace_as(
     let there = names::keep_in(net_ns_id, &dev, pat, new_ifindex)?;
     // "If device is running close it first."
     if dev.link_up {
-        let _ = admin::apply_name(name, admin::Change::Link(false));
+        let _ = try_set_link_state(name, false);
     }
     // "Notify protocols, that we are about to destroy this device."
     if let Some(closed) = lookup(name) {
         nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, &closed);
     }
-    let _ = configure_rx_mode(
-        |e| e.name == name,
-        |e| {
-            e.hw_addrs.clear();
-            Ok(())
-        },
-    );
+    flush_hw_addrs(name);
     if !move_net_ns(name, net_ns_id, &there) {
         return Err(19);
     }
@@ -2810,6 +2901,10 @@ fn move_net_ns(name: &str, net_ns_id: u64, there: &names::KeptPlace) -> bool {
     true
 }
 
+/// The devices of namespace `net_ns_id`, which ends, go to the initial one. Out of line:
+/// its locals are not on the stack while the rest of the namespace goes, which may send
+/// and receive.
+#[inline(never)]
 pub(crate) fn release_namespace(net_ns_id: u64) {
     // `default_device_exit_batch` unregisters the namespace's own `lo` last;
     // nothing in the namespace can reach it once its final reference is gone.
@@ -2887,7 +2982,8 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
         // namespace, where it makes itself no address before it is set up.
         reset_dev_conf(&entry.name);
         entry.link_up = false;
-        crate::ipv6::conf::device_came(&entry);
+        crate::igmp::is_there(0, &entry.name);
+        crate::ipv6::conf::device_added(&entry);
     }
 }
 
@@ -2959,6 +3055,10 @@ struct NamespaceLoopbackEntry {
 #[derive(Debug)]
 struct LoopbackAddr {
     addr: ([u8; 4], u8),
+    /// `IFA_F_SECONDARY`. The primary ones come first.
+    secondary: bool,
+    /// The others of its flags ([`crate::ifaddr::kept_flags`]).
+    flags: u32,
     /// As for the addresses of other devices ([`crate::ifaddr`]).
     _memory: ObjMemory,
 }
@@ -2975,6 +3075,8 @@ pub struct NamespaceLoopback {
     pub up: bool,
     /// The IPv4 addresses, `(address, prefix length)`, in list order.
     pub ipv4: Vec<([u8; 4], u8)>,
+    /// Of each of them whether it is a secondary one, and its other flags.
+    pub(crate) flags: Vec<(bool, u32)>,
     pub mtu: u32,
     pub stats: IfaceCounterSnapshot,
 }
@@ -3040,6 +3142,7 @@ pub fn namespace_loopback(net_ns_id: u64) -> Option<NamespaceLoopback> {
         ifname: lo.entry.ifname.clone(),
         up: lo.entry.link_up,
         ipv4: lo.ipv4.iter().map(|a| a.addr).collect(),
+        flags: lo.ipv4.iter().map(|a| (a.secondary, a.flags)).collect(),
         mtu: lo.entry.mtu,
         stats: stats_of(&lo.entry),
     })
@@ -3050,9 +3153,9 @@ pub fn namespace_loopback(net_ns_id: u64) -> Option<NamespaceLoopback> {
 pub enum LoopbackChange {
     /// `dev_change_flags`: set or clear IFF_UP.
     Link(bool),
-    /// `__inet_insert_ifa` of `(address, prefix length)`.
-    AddIpv4([u8; 4], u8),
-    /// `devinet_ioctl`: set the primary without promoting a secondary.
+    /// `__inet_insert_ifa` of `(address, prefix length)` with `ifa_flags`.
+    AddIpv4([u8; 4], u8, u32),
+    /// `devinet_ioctl`: put this one in the place of the first.
     SetPrimaryIpv4([u8; 4], u8),
     /// `inet_del_ifa` of `(address, prefix length)`.
     DelIpv4([u8; 4], u8),
@@ -3065,11 +3168,30 @@ pub enum LoopbackChange {
 /// `ENOBUFS` when the memory cgroup of the task has no room for an address;
 /// `Ok(false)` when nothing changed, e.g. an address already present.
 pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Result<bool, i32> {
+    let changed = change_loopback_entry(net_ns_id, change)?;
+    if let LoopbackChange::Link(up) = change {
+        if changed {
+            use crate::netlink_route::{rtmsg_ifinfo_change, IFF_RUNNING, IFF_UP};
+            rtmsg_ifinfo_change(net_ns_id, "lo", IFF_UP | IFF_RUNNING);
+        }
+        loopback_link_event(net_ns_id, up, changed);
+    }
+    Ok(changed)
+}
+
+/// [`change_namespace_loopback`], but for what follows when `lo` is up or down: the link
+/// message and [`loopback_link_event`].
+fn change_loopback_entry(net_ns_id: u64, change: LoopbackChange) -> Result<bool, i32> {
     let memory = match change {
         LoopbackChange::AddIpv4(..) | LoopbackChange::SetPrimaryIpv4(..) => {
             crate::ifaddr::addr_memory()?
         }
         _ => ObjMemory::default(),
+    };
+    let promote = {
+        use narf_lib::sysctl::ipv4_conf::{all, device_in, Key};
+        let key = Key::PromoteSecondaries;
+        all(net_ns_id, key) != 0 || device_in(net_ns_id, "lo", key) != 0
     };
     let changed = {
         let mut g = NAMESPACE_LOOPBACKS.lock();
@@ -3084,32 +3206,31 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Resu
                     // `inetdev_event(NETDEV_UP)`: a loopback device gets
                     // 127.0.0.1/8; `inet_insert_ifa` drops it when the same
                     // address is already configured.
-                    lo.insert_ipv4([127, 0, 0, 1], 8, memory);
+                    lo.insert_ipv4(([127, 0, 0, 1], 8), 0, memory);
                 }
                 changed
             }
-            LoopbackChange::AddIpv4(addr, prefix_len) => lo.insert_ipv4(addr, prefix_len, memory),
+            LoopbackChange::AddIpv4(addr, prefix_len, flags) => {
+                lo.insert_ipv4((addr, prefix_len), flags, memory)
+            }
             LoopbackChange::SetPrimaryIpv4(addr, prefix_len) => {
                 let new = (addr, prefix_len);
                 if lo.ipv4.first().is_some_and(|a| a.addr == new) {
                     return Ok(false);
                 }
+                let flags = lo.ipv4.first().map_or(0, |a| a.flags);
                 if !lo.ipv4.is_empty() {
-                    lo.ipv4.remove(0);
+                    lo.delete_ipv4(0, promote);
                 }
-                lo.ipv4.retain(|a| a.addr != new);
-                let first = LoopbackAddr {
-                    addr: new,
-                    _memory: memory,
-                };
-                lo.ipv4.insert(0, first);
-                lo.entry.ipv4 = addr;
+                // It may be there as one of the others.
+                let _ = lo.insert_ipv4(new, flags, memory);
+                lo.entry.ipv4 = lo.ipv4.first().map_or(addr, |a| a.addr.0);
                 true
             }
             LoopbackChange::DelIpv4(addr, prefix_len) => {
                 let at = lo.ipv4.iter().position(|a| a.addr == (addr, prefix_len));
                 if let Some(at) = at {
-                    lo.ipv4.remove(at);
+                    lo.delete_ipv4(at, promote);
                     lo.entry.ipv4 = lo.ipv4.first().map_or([0; 4], |a| a.addr.0);
                 }
                 at.is_some()
@@ -3122,44 +3243,100 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Resu
             }
         }
     };
-    if changed && !matches!(change, LoopbackChange::Mtu(_)) {
+    if changed && matches!(change, LoopbackChange::Mtu(_)) {
+        // `rtnetlink_event` of the NETDEV_CHANGEMTU.
+        crate::netlink_route::rtmsg_ifinfo_change(net_ns_id, "lo", 0);
+    } else if changed {
         walk::changed(net_ns_id, walk::Counted::Ipv4);
         walk::changed(net_ns_id, walk::Counted::Ipv6);
-    }
-    match change {
-        LoopbackChange::Link(false) => {
-            crate::ipv6::addrs::device_down(net_ns_id, "lo");
-            if changed {
-                crate::route::device_down(net_ns_id, "lo");
-            }
-        }
-        LoopbackChange::Link(true) if changed => {
-            crate::ipv6::addrs::device_up(net_ns_id, "lo");
-        }
-        _ => {}
     }
     Ok(changed)
 }
 
+/// NETDEV_UP or NETDEV_DOWN of a namespace's own `lo`, which was not so before if
+/// `changed`.
+fn loopback_link_event(net_ns_id: u64, up: bool, changed: bool) {
+    if !up {
+        crate::igmp::down(net_ns_id, "lo");
+        crate::ipv6::addrs::device_down(net_ns_id, "lo");
+        if changed {
+            crate::route::device_down(net_ns_id, "lo");
+            crate::nexthop::device_down(net_ns_id, "lo");
+        }
+    } else if changed {
+        crate::igmp::up(net_ns_id, "lo");
+        crate::ipv6::addrs::device_up(net_ns_id, "lo");
+    }
+    if changed && !crate::ipv6::conf::is_disabled(net_ns_id, "lo") {
+        crate::ipv6::addrs::loopback_came_or_went(net_ns_id, up);
+    }
+}
+
+/// Whether two addresses with the lengths of their prefixes are in one.
+fn same_prefix(a: ([u8; 4], u8), b: ([u8; 4], u8)) -> bool {
+    let mask = crate::ifaddr::prefix_to_mask(a.1);
+    a.1 == b.1 && (u32::from_be_bytes(a.0) ^ u32::from_be_bytes(b.0)) & mask == 0
+}
+
 impl NamespaceLoopbackEntry {
-    /// `__inet_insert_ifa`: append unless the same address and prefix is
-    /// already there; the first address is the primary.
-    fn insert_ipv4(&mut self, addr: [u8; 4], prefix_len: u8, memory: ObjMemory) -> bool {
-        if self.ipv4.iter().any(|a| a.addr == (addr, prefix_len)) {
+    /// Where a primary address goes: behind the last primary one.
+    fn behind_primary(&self) -> usize {
+        let last = self.ipv4.iter().rposition(|a| !a.secondary);
+        last.map_or(0, |at| at + 1)
+    }
+
+    /// A secondary address goes to the end.
+    fn place_ipv4(&mut self, addr: ([u8; 4], u8), flags: u32, memory: ObjMemory) {
+        let secondary = self.ipv4.iter().any(|a| same_prefix(a.addr, addr));
+        let at = if secondary {
+            self.ipv4.len()
+        } else {
+            self.behind_primary()
+        };
+        let own = LoopbackAddr {
+            addr,
+            secondary,
+            flags: crate::ifaddr::kept_flags(flags),
+            _memory: memory,
+        };
+        self.ipv4.insert(at, own);
+    }
+
+    /// `__inet_del_ifa`: the address at `at` goes. With a primary one go the secondary ones of
+    /// its prefix, or with `promote` the first of these takes its place.
+    fn delete_ipv4(&mut self, at: usize, promote: bool) {
+        let gone = self.ipv4.remove(at);
+        if gone.secondary {
+            return;
+        }
+        if !promote {
+            self.ipv4.retain(|a| !same_prefix(a.addr, gone.addr));
+            return;
+        }
+        let mut others = self.ipv4.iter();
+        let next = others.position(|a| same_prefix(a.addr, gone.addr));
+        if let Some(at) = next {
+            let mut next = self.ipv4.remove(at);
+            next.secondary = false;
+            let to = self.behind_primary();
+            self.ipv4.insert(to, next);
+        }
+    }
+
+    /// `__inet_insert_ifa`, unless the same address and prefix is already there.
+    fn insert_ipv4(&mut self, addr: ([u8; 4], u8), flags: u32, memory: ObjMemory) -> bool {
+        if self.ipv4.iter().any(|a| a.addr == addr) {
             return false;
         }
-        self.ipv4.push(LoopbackAddr {
-            addr: (addr, prefix_len),
-            _memory: memory,
-        });
+        self.place_ipv4(addr, flags, memory);
         if self.entry.ipv4 == [0; 4] {
-            self.entry.ipv4 = addr;
+            self.entry.ipv4 = addr.0;
         }
         true
     }
 }
 
-fn namespace_loopback_snapshot(net_ns_id: u64) -> Option<NetIfaceSnapshot> {
+pub(crate) fn namespace_loopback_snapshot(net_ns_id: u64) -> Option<NetIfaceSnapshot> {
     NAMESPACE_LOOPBACKS
         .lock()
         .get(&net_ns_id)
@@ -3199,8 +3376,11 @@ fn namespace_loopback_entry(net_ns_id: u64, uid: DevUid) -> NetIfaceEntry {
         driver_version: None,
         fw_version: None,
         bus_info: String::new(),
+        dev_type: DevType::ETHERNET,
+        change_carrier: None,
         promiscuity: 0,
         allmulti: 0,
+        dev_flags: flags::DevFlags::new("lo"),
         hw_addrs: TcbChunks::new(),
         name_assign_type: 2, // NET_NAME_PREDICTABLE
         addr_assign_type: 0,
@@ -3210,7 +3390,7 @@ fn namespace_loopback_entry(net_ns_id: u64, uid: DevUid) -> NetIfaceEntry {
         netdev_group: 0,
         dormant: false,
         testing: false,
-        ifalias: String::new(),
+        ifalias: Vec::new(),
         tx_queue_len: 1000,
         gro_flush_timeout_ns: 0,
         napi_defer_hard_irqs: 0,
@@ -3287,7 +3467,7 @@ pub fn for_dst_in(net_ns_id: u64, dst: [u8; 4]) -> Option<NetIfaceSnapshot> {
 /// IPv4 output parameters selected by a single route lookup.
 pub(crate) struct Ipv4Egress {
     pub dev: NetIfaceSnapshot,
-    pub nexthop: [u8; 4],
+    pub nexthop: crate::route::Gateway,
     pub src: [u8; 4],
     /// What the route says of the MTU and the TTL.
     pub metrics: PacketMetrics,
@@ -3302,7 +3482,7 @@ impl Ipv4Egress {
         };
         Self {
             dev,
-            nexthop: route.nexthop.0,
+            nexthop: route.nexthop,
             src,
             metrics: route.metrics,
         }
@@ -3348,7 +3528,7 @@ pub(crate) fn ethernet_route_for(
     Ok(Ipv4Egress {
         src: dev.ipv4,
         dev,
-        nexthop: dst,
+        nexthop: dst.into(),
         metrics: Default::default(),
     })
 }
@@ -3423,6 +3603,9 @@ pub struct NetIfaceSnapshot {
     pub promisc: bool,
     /// `dev->allmulti != 0` (`IFF_ALLMULTI` in `dev->flags`).
     pub allmulti: bool,
+    dev_flags: flags::DevFlags,
+    /// What kind of link it is ([`set_dev_type`]).
+    pub dev_type: DevType,
     pub name_assign_type: u8,
     pub addr_assign_type: u8,
     pub dev_id: u32,
@@ -3431,7 +3614,8 @@ pub struct NetIfaceSnapshot {
     pub netdev_group: u32,
     pub dormant: bool,
     pub testing: bool,
-    pub ifalias: String,
+    /// `dev->ifalias`: any bytes but NUL.
+    pub ifalias: Vec<u8>,
     pub tx_queue_len: u32,
     pub gro_flush_timeout_ns: u64,
     pub napi_defer_hard_irqs: u32,
@@ -3872,6 +4056,7 @@ impl NetIfaceSnapshot {
         origin: TxOrigin<'_>,
         bypass: bool,
     ) -> Result<(), ()> {
+        let _stack = crate::crossing::into_stack();
         if meta.xfrm.is_some() {
             // `validate_xmit_xfrm` before the frame is handed over.
             let protocol = crate::raw_sock::tx_protocol(frame.payload());
@@ -3958,8 +4143,8 @@ impl NetIfaceSnapshot {
     }
 
     /// `dev->type`: `ARPHRD_LOOPBACK` for `lo`, `ARPHRD_CAN` for a
-    /// CAN netdev, radiotap for a monitor interface, else
-    /// `ARPHRD_ETHER`.
+    /// CAN netdev, radiotap for a monitor interface, else that of
+    /// [`Self::dev_type`].
     #[must_use]
     pub fn hatype(&self) -> u16 {
         if self.ifindex == 1 || self.name == "lo" {
@@ -3969,7 +4154,7 @@ impl NetIfaceSnapshot {
         } else if self.link_layer == LinkLayer::Can {
             crate::raw_sock::ARPHRD_CAN
         } else {
-            crate::raw_sock::ARPHRD_ETHER
+            self.dev_type.arphrd
         }
     }
 
@@ -4052,6 +4237,7 @@ impl NetIfaceSnapshot {
         protocol: u16,
         origin: TxOrigin<'_>,
     ) -> Result<(), ()> {
+        let _stack = crate::crossing::into_stack();
         // `validate_xmit_xfrm`: an IPsec-offload frame goes to the device
         // its SA is bound to as it is (taps there see the clear payload,
         // as on Linux); anywhere else it is encrypted in software or
@@ -4109,6 +4295,7 @@ impl NetIfaceSnapshot {
 
     /// [`Self::xmit_direct`] with `skb->priority`.
     pub(crate) fn xmit_direct_info(&self, frame: &[u8], info: TxSkbInfo) -> Result<(), ()> {
+        let _stack = crate::crossing::into_stack();
         if self.link_layer == LinkLayer::Ieee80211Radiotap {
             return monitor::xmit(self, frame, 0, None, false);
         }
@@ -4509,6 +4696,9 @@ impl NetIfaceSnapshot {
 /// maps where it lies, or in memory the driver copies. Linux builds every
 /// skb in memory the driver maps (`dma_map_single`); a pool buffer is
 /// NARF's form of it.
+// The frame is held by value: boxing it would add an allocation to every
+// packet that is built in a pool buffer.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum TxBuf {
     Pool(crate::Frame),
     Mem(Vec<u8>),
@@ -4665,6 +4855,8 @@ fn snapshot(entry: &NetIfaceEntry) -> NetIfaceSnapshot {
         uid: entry.uid,
         promisc: entry.promiscuity != 0,
         allmulti: entry.allmulti != 0,
+        dev_flags: entry.dev_flags,
+        dev_type: entry.dev_type,
         name_assign_type: entry.name_assign_type,
         addr_assign_type: entry.addr_assign_type,
         dev_id: entry.dev_id,
@@ -4757,6 +4949,8 @@ fn entry_of(
 /// on TCP offers its data through [`crate::txq::TxBackpressure::try_xmit`]
 /// and waits when a queue is stopped instead of losing the segment.
 pub fn set_tx_backpressure(name: &str, driver: Arc<dyn crate::txq::TxBackpressure>) -> bool {
+    let _stack = crate::crossing::into_stack();
+    narf_memory::debug_assert_shared(&*driver);
     let dev = {
         let mut g = IFACES.lock();
         let Some(e) = g
@@ -4780,6 +4974,7 @@ pub fn set_tx_backpressure(name: &str, driver: Arc<dyn crate::txq::TxBackpressur
 /// Install a driver's MTU, MAC and receive-filter control after registration.
 /// Re-registration deliberately clears the old device's control hook.
 pub fn set_device_control(name: &str, ops: Arc<dyn DeviceControl>) -> bool {
+    narf_memory::debug_assert_shared(&*ops);
     let mut g = IFACES.lock();
     let Some(e) = g
         .as_mut()
@@ -4993,6 +5188,18 @@ pub fn dev_set_allmulti(net_ns_id: u64, ifindex: u32, inc: i32) -> Result<(), i3
     )
 }
 
+/// `dev_uc_flush` and `dev_mc_flush` of the device `name`: whoever put an address there
+/// loses it.
+pub(crate) fn flush_hw_addrs(name: &str) {
+    let _ = configure_rx_mode(
+        |e| e.name == name,
+        |e| {
+            e.hw_addrs.clear();
+            Ok(())
+        },
+    );
+}
+
 /// `dev_mc_add` / `dev_uc_add`: take a reference on a hardware address.
 pub fn dev_hw_addr_add(
     net_ns_id: u64,
@@ -5137,14 +5344,18 @@ pub fn set_link_state(name: &str, up: bool) -> bool {
 
 /// [`set_link_state`] with Linux's result: `-ENODEV` (19) for an unknown
 /// device, else a `NETDEV_PRE_UP` veto or the fallible `ndo_open`'s errno
-/// (the device stays down).
+/// (the device stays down). `netif_open` and `netif_close`: listeners hear of a
+/// device that was not so already, and after them the notifiers.
 pub fn try_set_link_state(name: &str, up: bool) -> Result<(), i32> {
+    let _stack = crate::crossing::into_stack();
     if up {
         admin::dev_pre_open(name)?;
     }
-    admin::apply_name(name, admin::Change::Link(up))
-        .then_some(())
-        .ok_or(19)
+    if admin::apply_name(name, admin::Change::Link(up)) {
+        Ok(())
+    } else {
+        Err(19)
+    }
 }
 
 /// Publish a driver's latest physical-link sample. Administrative IFF_UP is
@@ -5156,6 +5367,7 @@ pub fn set_link_metadata(
     speed_mbps: Option<u32>,
     duplex: Option<LinkDuplex>,
 ) -> bool {
+    let _stack = crate::crossing::into_stack();
     let _capture = monitor::PUBLISH.lock();
     let mut guard = IFACES.lock();
     let Some(entry) = guard
@@ -5182,6 +5394,7 @@ pub fn set_link_metadata_for(
     speed_mbps: Option<u32>,
     duplex: Option<LinkDuplex>,
 ) -> bool {
+    let _stack = crate::crossing::into_stack();
     let _capture = monitor::PUBLISH.lock();
     let mut guard = IFACES.lock();
     let Some(entry) = guard.as_mut().and_then(|entries| {
@@ -5233,6 +5446,7 @@ pub fn set_link_media(
 /// but a same-name/index/MAC rebind gets a fresh identity. This can only
 /// close carrier; it cannot publish UP, packets or administrative authority.
 pub fn withdraw_link_metadata_for(expected: &NetIfaceSnapshot) -> bool {
+    let _stack = crate::crossing::into_stack();
     let _capture = monitor::PUBLISH.lock();
     let mut guard = IFACES.lock();
     let Some(entry) = guard.as_mut().and_then(|entries| {
@@ -5411,11 +5625,20 @@ fn notify_state_change(change: Option<CarrierChange>) {
             crate::netdev_notifier::NETDEV_CHANGE,
             &dev,
         );
-        crate::netlink_route::rtmsg_ifinfo(
-            dev.net_ns_id,
-            &dev.name,
-            crate::netlink_route::RTM_NEWLINK,
+        crate::netlink_route::rtmsg_ifinfo_change(dev.net_ns_id, &dev.name, 0);
+    }
+}
+
+/// `netdev_state_change`: a change that has no event of its own is NETDEV_CHANGE and
+/// an `RTM_NEWLINK`, if the device `name` is up.
+#[inline(never)]
+pub(crate) fn netdev_state_change(name: &str) {
+    if let Some(dev) = lookup(name).filter(|dev| dev.link_up) {
+        crate::netdev_notifier::call_netdevice_notifiers(
+            crate::netdev_notifier::NETDEV_CHANGE,
+            &dev,
         );
+        crate::netlink_route::rtmsg_ifinfo_change(dev.net_ns_id, &dev.name, 0);
     }
 }
 
@@ -5453,25 +5676,37 @@ fn update_link_media(
 
 /// `netif_change_tx_queue_len`: a new `tx_queue_len`, NETDEV_CHANGE_TX_QUEUE_LEN,
 /// then `dev_qdisc_change_tx_queue_len` (`pfifo_fast` rings resized).
+/// `ERANGE` for one above `S16_MAX`, and what a notifier refuses is as it was.
 pub fn change_tx_queue_len(name: &str, len: u32) -> Result<(), i32> {
+    use crate::netdev_notifier as nn;
+    const ERANGE: i32 = 34;
+    let _stack = crate::crossing::into_stack();
+    if len > i16::MAX as u32 {
+        return Err(ERANGE);
+    }
     let old = lookup(name)
         .ok_or(crate::raw_sock::errno::ENODEV)?
         .tx_queue_len;
     if old == len {
         return Ok(());
     }
-    configure_device(
-        |e| e.name == name,
-        |e| {
-            e.tx_queue_len = len;
-            Ok(())
-        },
-    )?;
+    let set = |len: u32| {
+        configure_device(
+            |e| e.name == name,
+            |e| {
+                e.tx_queue_len = len;
+                Ok(())
+            },
+        )
+    };
+    set(len)?;
     if let Some(dev) = lookup(name) {
-        crate::netdev_notifier::call_netdevice_notifiers(
-            crate::netdev_notifier::NETDEV_CHANGE_TX_QUEUE_LEN,
-            &dev,
-        );
+        let ret = nn::call_netdevice_notifiers(nn::NETDEV_CHANGE_TX_QUEUE_LEN, &dev);
+        let errno = nn::notifier_to_errno(ret);
+        if errno != 0 {
+            let _ = set(old);
+            return Err(-errno);
+        }
         crate::txq::dev_qdisc_change_tx_queue_len(&dev);
     }
     Ok(())
@@ -5514,6 +5749,7 @@ pub(crate) fn netif_pre_changemtu(dev: &NetIfaceSnapshot) -> Result<(), i32> {
 /// `NETDEV_CHANGEMTU` with the old MTU, whose errno puts the old MTU back,
 /// notifies again (with the refused MTU as the old one) and is returned.
 pub(crate) fn netif_set_mtu_ext(name: &str, mtu: u32, checked: bool) -> Result<(), i32> {
+    let _stack = crate::crossing::into_stack();
     use crate::netdev_notifier as nn;
     let _rtnl = setter_rtnl(name);
     let dev = lookup(name).ok_or(19)?;
@@ -5590,6 +5826,7 @@ pub(crate) fn netif_pre_changeaddr(dev: &NetIfaceSnapshot, mac: [u8; 6]) -> Resu
 /// `DeviceControl`, else the registry) only for a different address;
 /// `NET_ADDR_SET` and `NETDEV_CHANGEADDR` either way.
 pub(crate) fn netif_set_mac_address(name: &str, mac: [u8; 6], checked: bool) -> Result<(), i32> {
+    let _stack = crate::crossing::into_stack();
     let _rtnl = setter_rtnl(name);
     let dev = lookup(name).ok_or(19)?;
     if !checked {
@@ -5690,18 +5927,23 @@ pub fn add_addr(iface_name: &str, addr: [u8; 4], prefix_len: u8) {
 /// IFA_F_NOPREFIXROUTE, which gets no kernel prefix route.
 pub fn add_addr_with(iface_name: &str, addr: [u8; 4], prefix_len: u8, prefix_route: bool) {
     let memory = ObjMemory::default();
-    add_peer_addr(iface_name, addr, addr, prefix_len, prefix_route, memory);
+    let flags = if prefix_route {
+        0
+    } else {
+        crate::ipv6::addrs::IFA_F_NOPREFIXROUTE
+    };
+    add_peer_addr(iface_name, addr, addr, prefix_len, flags, memory);
 }
 
 /// [`add_addr_with`] for an address whose link leads to `peer`
-/// (`ip addr add ADDR peer PEER`), with the `memory` of
+/// (`ip addr add ADDR peer PEER`) and that has the `flags` (`IFA_F_*`), with the `memory` of
 /// [`crate::ifaddr::addr_memory`] if a program asked for it.
 pub(crate) fn add_peer_addr(
     iface_name: &str,
     addr: [u8; 4],
     peer: [u8; 4],
     prefix_len: u8,
-    prefix_route: bool,
+    flags: u32,
     memory: ObjMemory,
 ) {
     crate::ifaddr::iface_add_peer(
@@ -5709,7 +5951,7 @@ pub(crate) fn add_peer_addr(
         crate::ipv4::Ipv4Addr(addr),
         crate::ipv4::Ipv4Addr(peer),
         prefix_len,
-        prefix_route,
+        flags,
         memory,
     );
     // The first address a device gets is its primary: the source address
@@ -5744,28 +5986,40 @@ pub(crate) fn set_primary_ipv4(
         },
         memory,
     );
+    let first = crate::ifaddr::iface_primary_addr(&dev.name).map_or(addr, |first| first.addr.0);
     if let Some(entry) = IFACES.lock().as_mut().and_then(|ifaces| {
         ifaces
             .iter_mut()
             .find(|e| e.name == dev.name && e.net_ns_id == dev.net_ns_id)
     }) {
-        entry.ipv4 = addr;
+        entry.ipv4 = first;
     }
 }
 
-/// Remove an IPv4 address from the named interface. Removing the address
+/// Remove an IPv4 address from the named interface, and the secondary ones of its prefix
+/// with it ([`crate::ifaddr::iface_del_addr`]). Removing the address
 /// the stack sends from moves it to the next remaining address, or leaves
 /// the device with none.
 pub fn del_addr(iface_name: &str, addr: [u8; 4], prefix_len: u8) {
+    let before = crate::ifaddr::iface_addrs(iface_name);
     crate::ifaddr::iface_del_addr(iface_name, crate::ipv4::Ipv4Addr(addr), prefix_len);
-    let next = crate::ifaddr::iface_primary_addr(iface_name).map_or([0; 4], |next| next.addr.0);
+    let left = crate::ifaddr::iface_addrs(iface_name);
+    let next = left.first().map_or([0; 4], |next| next.addr.0);
     let mut g = IFACES.lock();
     if let Some(entry) = g
         .as_mut()
         .and_then(|ifaces| ifaces.iter_mut().find(|entry| entry.name == iface_name))
     {
-        if entry.ipv4 == addr {
+        if entry.ipv4 == addr || !left.iter().any(|held| held.addr.0 == entry.ipv4) {
             entry.ipv4 = next;
+        }
+    }
+    drop(g);
+    // `fib_del_ifaddr`: no packet leaves from an address that nobody has any more.
+    let net_ns_id = lookup(iface_name).map_or(0, |dev| dev.net_ns_id);
+    for gone in before.iter().filter(|held| !left.contains(held)) {
+        if !is_local_addr_in(net_ns_id, gone.addr.0) {
+            crate::route::source_gone(net_ns_id, gone.addr);
         }
     }
 }
@@ -5865,7 +6119,7 @@ pub fn set_gateway(iface_name: &str, gateway: [u8; 4]) {
             addr: Ipv4Addr([0, 0, 0, 0]),
             prefix_len: 0,
         },
-        gateway: Some(Ipv4Addr(gateway)),
+        gateway: Some(gateway.into()),
         iface: alloc::string::String::from(iface_name),
         src_hint: None,
         metric: 100,
@@ -6116,6 +6370,7 @@ impl RxBatch<'_> {
 
     /// Deliver one frame whose native XDP action was PASS.
     pub fn receive(&mut self, frame: &mut [u8], timestamp: Option<u64>) {
+        let _stack = crate::crossing::into_stack();
         let handler = NATIVE_RX_RESOLVED_HANDLER.load(Ordering::Acquire);
         let Some(dev) = self.dev.as_ref().filter(|_| handler != 0) else {
             let name = match (&self.dev, &self.unknown) {
@@ -6144,6 +6399,7 @@ impl RxBatch<'_> {
     /// [`Self::receive`] with the driver's receive metadata and recorded
     /// RX queue (see [`on_native_rx_meta`]).
     pub fn receive_meta(&mut self, frame: &mut [u8], meta: &crate::RxMeta, queue: Option<u16>) {
+        let _stack = crate::crossing::into_stack();
         let handler = RX_META_HANDLER.load(Ordering::Acquire);
         if handler == 0 {
             return with_tag_reinserted(frame, meta, |bytes| {
@@ -6225,6 +6481,7 @@ fn rx_meta_by_name(
     queue: Option<u16>,
     native: bool,
 ) {
+    let _stack = crate::crossing::into_stack();
     if name.is_empty() {
         return;
     }
@@ -6270,6 +6527,7 @@ pub fn on_native_rx_frame(name: &str, frame: &mut [u8]) {
     on_native_rx_timestamped(name, frame, None)
 }
 pub fn on_native_rx_timestamped(name: &str, frame: &mut [u8], timestamp: Option<u64>) {
+    let _stack = crate::crossing::into_stack();
     let ptr = NATIVE_RX_HANDLER.load(Ordering::Acquire);
     if ptr == 0 {
         on_rx_frame_from(name, frame);
@@ -6281,6 +6539,7 @@ pub fn on_native_rx_timestamped(name: &str, frame: &mut [u8], timestamp: Option<
     handler(name, frame, timestamp);
 }
 pub fn on_rx_frame_from(iface_name: &str, frame: &mut [u8]) {
+    let _stack = crate::crossing::into_stack();
     if monitor::HAS_MONITOR.load(Ordering::Acquire)
         && lookup(iface_name).is_some_and(|entry| entry.link_layer != LinkLayer::Ethernet)
     {

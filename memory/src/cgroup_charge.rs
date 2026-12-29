@@ -97,7 +97,7 @@ fn invoke(pid: u64, delta_bytes: i64) -> bool {
 ///
 /// `pub` rather than `pub(crate)` because not every accountable
 /// allocation goes through the frame allocator. An object that another
-/// task may drop keeps a [`KernelCharge`] instead, which returns the bytes
+/// task may drop keeps a [`KernelCharge`](crate::KernelCharge) instead, which returns the bytes
 /// to the cgroup that was charged. Callers outside this crate own the
 /// pairing: every successful `try_charge` needs exactly one [`uncharge`] on
 /// the object's teardown path *and* on the failure path in between.
@@ -112,6 +112,12 @@ pub fn try_charge(bytes: u64) -> bool {
         LAST_DENIED_PID.store(pid as usize, Ordering::Relaxed);
     }
     charged
+}
+
+/// A charge for the memory of the kernel was refused to `pid` ([`denials`]).
+pub(crate) fn note_denial(pid: u64) {
+    DENIALS.fetch_add(1, Ordering::Relaxed);
+    LAST_DENIED_PID.store(pid as usize, Ordering::Relaxed);
 }
 
 static DENIALS: AtomicUsize = AtomicUsize::new(0);
@@ -146,10 +152,10 @@ pub fn uncharge(bytes: u64) {
 // that allocates them, and the allocator records WHICH memory cgroup on the
 // frame itself (`frame::set_frame_memcg`). The free path uncharges that
 // recorded cgroup, not whoever happens to be running when the last owner
-// drops the page. Kernel memory (the heap, page tables, driver and
-// filesystem buffers) is not charged at all, as in Linux without
-// `__GFP_ACCOUNT`; nothing in the kernel heap path can be refused by a cgroup.
-// The exception is what an owner charges with a [`KernelCharge`].
+// drops the page. Of the memory of the kernel, stacks and page tables are
+// charged as whole pages ([`crate::kmem`]), and what an owner charges with a
+// [`crate::KernelCharge`]. The rest is not, as in Linux without `__GFP_ACCOUNT`;
+// nothing in the kernel heap path can be refused by a cgroup.
 //
 // A memory cgroup is named by a `MemcgId` (Linux `mem_cgroup_id`, 1..=65535;
 // 0 = no cgroup). The cgroupfs memory controller owns the ids and keeps a
@@ -273,100 +279,7 @@ fn uncharge_chain(id: MemcgId, bytes: u64) -> bool {
     true
 }
 
-/// Kernel memory that a task had allocated for itself, charged to its memory
-/// cgroup (Linux `GFP_KERNEL_ACCOUNT`). The heap charges nothing by itself, so
-/// the owner of an object whose number or size a task chooses keeps one of
-/// these with it. Dropping it returns the bytes to the cgroup that was
-/// charged, whichever task drops the object, and from any context in which
-/// memory can be freed.
-#[derive(Debug, Default)]
-pub struct KernelCharge {
-    id: MemcgId,
-    bytes: u64,
-}
-
-impl KernelCharge {
-    /// Charge `bytes` to the current task's memory cgroup. `None` when a
-    /// `memory.max` on the way up refuses them although clean page cache of
-    /// that cgroup was dropped; the caller fails with ENOMEM. Without a task
-    /// or a memory cgroup there is nothing to charge, and that is no failure.
-    /// Does not sleep.
-    #[must_use]
-    pub fn current(bytes: u64) -> Option<Self> {
-        let charged = match charge_current_chain(bytes, false) {
-            Err((id, _)) => {
-                let pages = bytes.div_ceil(crate::frame::PAGE_SIZE) as usize;
-                if crate::memcg::reclaim_file_at_limit(id, pages) == 0 {
-                    return None;
-                }
-                charge_current_chain(bytes, false)
-            }
-            charged => charged,
-        };
-        let (id, _) = charged.ok()?;
-        Some(Self { id, bytes })
-    }
-
-    /// [`Self::current`] past any `memory.max` (`__GFP_NOFAIL`), for an object
-    /// that is there already and changes its owner.
-    #[must_use]
-    pub fn current_anyway(bytes: u64) -> Self {
-        let id = charge_current_chain(bytes, true).map_or(0, |(id, _)| id);
-        Self { id, bytes }
-    }
-}
-
-impl Drop for KernelCharge {
-    fn drop(&mut self) {
-        uncharge_chain(self.id, self.bytes);
-    }
-}
-
-/// What a charged user page holds, for `memory.stat` and `memory.numa_stat`
-/// (Linux `NR_ANON_MAPPED`, `NR_FILE_PAGES`, `NR_SHMEM`). Shmem pages are
-/// file pages too, as in Linux: they count under both `file` and `shmem`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum MemcgPageKind {
-    /// Anonymous memory a task faults in.
-    Anon = 0,
-    /// A page-cache page of a regular file.
-    File = 1,
-    /// A tmpfs or shared-anonymous page.
-    Shmem = 2,
-}
-
-impl MemcgPageKind {
-    fn from_bits(bits: u32) -> Self {
-        match bits {
-            1 => Self::File,
-            2 => Self::Shmem,
-            _ => Self::Anon,
-        }
-    }
-}
-
-/// A frame's memcg word keeps the page kind above the cgroup id (ids stop at
-/// 65535, Linux `MEM_CGROUP_ID_MAX`).
-const MEMCG_KIND_SHIFT: u32 = 30;
-const MEMCG_ID_MASK: u32 = (1 << MEMCG_KIND_SHIFT) - 1;
-
-/// The word a frame charged to `id` records. 0 for no cgroup.
-pub(crate) fn encode_frame_memcg(id: MemcgId, kind: MemcgPageKind) -> u32 {
-    if id == 0 {
-        0
-    } else {
-        (id & MEMCG_ID_MASK) | ((kind as u32) << MEMCG_KIND_SHIFT)
-    }
-}
-
-/// Split a frame's memcg word into its cgroup id and page kind.
-pub(crate) fn decode_frame_memcg(word: u32) -> (MemcgId, MemcgPageKind) {
-    (
-        word & MEMCG_ID_MASK,
-        MemcgPageKind::from_bits(word >> MEMCG_KIND_SHIFT),
-    )
-}
+pub use crate::vmstat::PageKind as MemcgPageKind;
 
 /// `fn(MemcgId, node, kind, delta_bytes)`: a charged user page of `kind` on
 /// `node` appeared (`delta > 0`) or went away for memory cgroup `id` and its

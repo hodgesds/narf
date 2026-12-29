@@ -49,22 +49,9 @@ const RESCAN_FRACTION: u64 = 64;
 /// What the last pass over the table found.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Settled {
-    /// Entries Linux has no VMA for: the stack guard gap, and the pieces of a
-    /// stack that grew, which are one VMA there.
-    uncounted: usize,
     /// [`RegionTable::changes`] after the pass; `None` before the first, and
     /// when the pass stopped on [`JOIN_BUDGET`] with more to join.
     at: Option<u64>,
-}
-
-/// Whether `next`, which begins at `end`, is the same Linux stack VMA as the
-/// region before it.
-fn continues_stack(before: Option<(u64, RegionPerms)>, next: &Region) -> bool {
-    before.is_some_and(|(end, perms)| {
-        end == next.base.as_u64()
-            && perms == next.perms
-            && perms.contains(RegionPerms::STACK_SEGMENT)
-    })
 }
 
 impl RegionTable {
@@ -74,7 +61,7 @@ impl RegionTable {
     #[inline]
     pub(super) fn room_for(&mut self, huge: usize, additional: usize) -> bool {
         let most = max_map_count();
-        if self.fits(huge, additional, 0, most) {
+        if self.fits(huge, additional, most) {
             return true;
         }
         // A pass that stops on its budget has joined at least one region, and
@@ -82,7 +69,7 @@ impl RegionTable {
         // this many passes make room if there is any to make.
         for _ in 0..=additional {
             self.settle();
-            if self.fits(huge, additional, self.settled.uncounted, most) {
+            if self.fits(huge, additional, most) {
                 return true;
             }
             if self.settled.at.is_some() {
@@ -94,12 +81,18 @@ impl RegionTable {
 
     /// [`Self::room_for`] without joining anything. Only a `true` is final.
     #[inline]
-    fn fits(&self, huge: usize, additional: usize, uncounted: usize, most: u64) -> bool {
-        let count = self.len().saturating_sub(uncounted) as u64;
-        count
+    fn fits(&self, huge: usize, additional: usize, most: u64) -> bool {
+        (self.len() as u64)
             .saturating_add(huge as u64)
             .saturating_add(additional as u64)
             <= most
+    }
+
+    /// [`Self::fits`] with `vm.max_map_count`, for a caller that cannot have
+    /// neighbours joined.
+    #[inline]
+    pub(super) fn has_room(&self, huge: usize, additional: usize) -> bool {
+        self.fits(huge, additional, max_map_count())
     }
 
     /// The entries that cutting the mappings which `changes` names at `lo` and
@@ -122,7 +115,7 @@ impl RegionTable {
         hi: u64,
         changes: impl Fn(RegionPerms) -> bool,
     ) -> Result<(), AddressSpaceError> {
-        if self.fits(huge, 2, 0, max_map_count()) {
+        if self.fits(huge, 2, max_map_count()) {
             return Ok(());
         }
         // Joining can turn an end that lay between two entries into a cut.
@@ -146,17 +139,22 @@ impl RegionTable {
     /// leaves more of them than there were.
     pub(super) fn admit_hole(
         &mut self,
-        huge: usize,
+        huge: &[HugeRegion],
         lo: u64,
         hi: u64,
     ) -> Result<(), AddressSpaceError> {
-        let inside = |table: &Self| {
-            table.containing(lo).is_some_and(|region| {
-                let base = region.base.as_u64();
-                base < lo && hi < base.saturating_add(region.len)
-            })
+        let within = |base: VirtAddr, len: u64| {
+            let base = base.as_u64();
+            base < lo && hi < base.saturating_add(len)
         };
-        if self.fits(huge, 1, 0, max_map_count()) || !inside(self) || self.room_for(huge, 1) {
+        let inside = |table: &Self| {
+            table
+                .containing(lo)
+                .is_some_and(|region| within(region.base, region.len))
+                || huge.iter().any(|region| within(region.base, region.len))
+        };
+        let count = huge.len();
+        if self.fits(count, 1, max_map_count()) || !inside(self) || self.room_for(count, 1) {
             Ok(())
         } else {
             Err(AddressSpaceError::MappingLimit)
@@ -164,8 +162,7 @@ impl RegionTable {
     }
 
     /// Join neighbours that Linux would have as one VMA, up to
-    /// [`JOIN_BUDGET`], and count the entries it would not have at all. That
-    /// count is always of the whole table.
+    /// [`JOIN_BUDGET`].
     #[cold]
     #[inline(never)]
     fn settle(&mut self) {
@@ -177,11 +174,11 @@ impl RegionTable {
         {
             return;
         }
-        let mut uncounted = 0usize;
         let mut spent = 0usize;
         let mut cursor = 0u64;
         let mut joining = true;
         let mut complete = true;
+        // Stops at the first join that finds no memory, or uses the budget up.
         loop {
             let mut found = [0u64; JOIN_BATCH];
             let mut joins = 0usize;
@@ -198,16 +195,9 @@ impl RegionTable {
                     break;
                 }
                 let region = &entry.region;
-                if region.perms.contains(RegionPerms::STACK_GUARD)
-                    || continues_stack(before, region)
-                {
-                    uncounted += 1;
-                }
-                if joining
-                    && before.is_some_and(|(end, perms)| {
-                        end == base && Self::anonymous_merge_compatible(perms, region.perms)
-                    })
-                {
+                if before.is_some_and(|(end, perms)| {
+                    end == base && Self::anonymous_merge_compatible(perms, region.perms)
+                }) {
                     found[joins] = base;
                     joins += 1;
                 }
@@ -227,12 +217,11 @@ impl RegionTable {
                 }
             }
             match resume {
-                Some(base) => cursor = base,
-                None => break,
+                Some(base) if joining => cursor = base,
+                _ => break,
             }
         }
         self.settled = Settled {
-            uncounted,
             at: complete.then(|| self.changes.get()),
         };
     }
@@ -258,9 +247,9 @@ impl RegionTable {
             return None;
         }
         destination.len = destination.len.saturating_add(source.len);
-        // As `coalesce_anonymous_around`: the COW mark stays if either had
-        // it, and the soft-dirty one goes unless both were clean.
-        destination.perms.0 |= source.perms.0 & RegionPerms::COW.0;
+        // As `coalesce_anonymous_around`: the COW mark and the one for pages that
+        // are gone stay if either had it, and the soft-dirty one goes unless both were clean.
+        destination.perms.0 |= source.perms.0 & (RegionPerms::COW.0 | RegionPerms::HAD_PAGES.0);
         destination.perms.0 &= source.perms.0 | !RegionPerms::SOFT_CLEAN.0;
         self.acct.add_region(&source);
         self.invalidate_mapping(into);
@@ -271,9 +260,7 @@ impl RegionTable {
     fn accounted_overlap_bytes(&self, lo: u64, hi: u64) -> u64 {
         let mut total = 0u64;
         self.for_each_overlapping(lo, hi, |region| {
-            if !region.perms.contains(RegionPerms::STACK_GUARD) {
-                total = total.saturating_add(overlap(region.base.as_u64(), region.len, lo, hi));
-            }
+            total = total.saturating_add(overlap(region.base.as_u64(), region.len, lo, hi));
         });
         total
     }
@@ -291,10 +278,7 @@ impl RegionTable {
             return 0;
         }
         // What has the access already, or never counts.
-        let others = RegionPerms::WRITE.0
-            | RegionPerms::STACK_GUARD.0
-            | RegionPerms::SHARED.0
-            | RegionPerms::STACK_SEGMENT.0;
+        let others = RegionPerms::WRITE.0 | RegionPerms::SHARED.0 | RegionPerms::STACK_SEGMENT.0;
         let mut total = 0u64;
         let mut add = |base: VirtAddr, len: u64, perms: RegionPerms| {
             if perms.0 & others == 0 {
@@ -323,7 +307,7 @@ impl AddressSpace {
         {
             let huge = self.huge_regions.lock();
             let regions = self.regions.lock();
-            if regions.fits(huge.len(), 0, 0, max_map_count()) {
+            if regions.fits(huge.len(), 0, max_map_count()) {
                 return false;
             }
         }
@@ -384,9 +368,10 @@ impl AddressSpace {
         })
     }
 
-    /// The byte limits of [`Self::admit_new_mapping`], and whether
+    /// The byte limits of [`Self::admit_new_mapping`], and then whether
     /// `vm.overcommit_memory` allows one that replaces others, asked before a
-    /// mapping is prepared: what it replaces is still there after a refusal.
+    /// mapping is prepared, so that a refused one is not. Both are asked again when it
+    /// takes the place of the others, while they are still there.
     pub fn new_mapping_fits(
         &self,
         base: VirtAddr,
@@ -402,21 +387,20 @@ impl AddressSpace {
         }
         let huge = self.huge_regions.lock();
         let regions = self.regions.lock();
-        if commits {
-            let (lo, hi) = (base.as_u64(), base.as_u64().saturating_add(len));
-            // `vms->nr_accounted`: what goes makes room for what comes.
-            let mut replaced = 0;
-            regions.for_each_overlapping(lo, hi, |region| {
-                if region.perms.contains(RegionPerms::ACCOUNT) {
-                    replaced += overlap(region.base.as_u64(), region.len, lo, hi);
-                }
-            });
-            let more = len.saturating_sub(replaced);
-            if regions.enough_memory(RegionPerms::ACCOUNT, more).is_err() {
-                return false;
-            }
+        if Self::check_new_mapping_bytes(&regions, &huge, (base, len), perms, replaces, limits)
+            .is_err()
+        {
+            return false;
         }
-        Self::check_new_mapping_bytes(&regions, &huge, (base, len), perms, replaces, limits).is_ok()
+        // What goes makes room for what comes.
+        let (lo, hi) = (base.as_u64(), base.as_u64().saturating_add(len));
+        !commits
+            || regions
+                .enough_memory(
+                    RegionPerms::ACCOUNT,
+                    len.saturating_sub(regions.account_overlap_bytes(lo, hi)),
+                )
+                .is_ok()
     }
 
     fn check_new_mapping_bytes(

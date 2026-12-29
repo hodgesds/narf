@@ -241,8 +241,8 @@ struct WakerShard {
     pending: alloc::collections::BTreeSet<u64>,
 }
 
-static IO_WAKERS: [narf_lib::sync::IrqSafeSpinLock<Option<WakerShard>>; WAKE_SHARDS] =
-    [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; WAKE_SHARDS];
+static IO_WAKERS: [narf_lib::sync::SharedRegistryLock<Option<WakerShard>>; WAKE_SHARDS] =
+    [const { narf_lib::sync::SharedRegistryLock::new(None) }; WAKE_SHARDS];
 
 pub fn io_waker_init() {
     for shard in IO_WAKERS.iter() {
@@ -287,9 +287,9 @@ pub(crate) fn io_waiters_registered() -> bool {
 // (`epoll_park_gen`) covers the check→park race, so targeting can't
 // strand a parked task.
 #[allow(clippy::type_complexity)]
-static TCB_OWNER: [narf_lib::sync::IrqSafeSpinLock<
+static TCB_OWNER: [narf_lib::sync::SharedRegistryLock<
     Option<alloc::collections::BTreeMap<u32, u64>>,
->; WAKE_SHARDS] = [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; WAKE_SHARDS];
+>; WAKE_SHARDS] = [const { narf_lib::sync::SharedRegistryLock::new(None) }; WAKE_SHARDS];
 
 /// Record that `task_id` owns the socket backed by kernel `tcb_id`.
 pub fn set_tcb_owner(tcb_id: u32, task_id: u64) {
@@ -304,9 +304,9 @@ pub fn set_tcb_owner(tcb_id: u32, task_id: u64) {
 /// accept, connect) and dropped with [`clear_tcb_owner`] on close, so a TCB
 /// that outlives its socket (FIN_WAIT, TIME_WAIT) reports 0/0 as on Linux.
 #[allow(clippy::type_complexity)]
-static TCB_SOCKET: [narf_lib::sync::IrqSafeSpinLock<
+static TCB_SOCKET: [narf_lib::sync::SharedRegistryLock<
     Option<alloc::collections::BTreeMap<u32, (u32, u64)>>,
->; WAKE_SHARDS] = [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; WAKE_SHARDS];
+>; WAKE_SHARDS] = [const { narf_lib::sync::SharedRegistryLock::new(None) }; WAKE_SHARDS];
 
 /// Record the socket identity `(uid, inode)` backed by kernel `tcb_id`.
 pub fn set_tcb_socket(tcb_id: u32, uid: u32, inode: u64) {
@@ -361,9 +361,9 @@ fn tcb_owner(tcb_id: u32) -> Option<u64> {
 /// Populated lazily by [`tcb_cell`] the first time a socket arms/polls; dropped
 /// by [`clear_tcb_owner`].
 #[allow(clippy::type_complexity)]
-static TCB_CELL: [narf_lib::sync::IrqSafeSpinLock<
+static TCB_CELL: [narf_lib::sync::SharedRegistryLock<
     Option<alloc::collections::BTreeMap<u32, alloc::sync::Arc<narf_lib::readiness::Readiness>>>,
->; WAKE_SHARDS] = [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; WAKE_SHARDS];
+>; WAKE_SHARDS] = [const { narf_lib::sync::SharedRegistryLock::new(None) }; WAKE_SHARDS];
 
 /// Get-or-create the durable readiness cell for `tcb_id`. Its initial
 /// `POLL_OUT` level follows the live TCP send-buffer capacity; a full buffer
@@ -427,6 +427,17 @@ pub fn register_io_waiter(task_id: u64, waker: core::task::Waker) -> bool {
         }
     }
     false
+}
+
+/// Test-only: whether every domain can read the wake that is latched for
+/// `task_id`; `None` without one.
+#[doc(hidden)]
+pub fn __io_wake_latch_is_shared(task_id: u64) -> Option<bool> {
+    let g = IO_WAKERS[io_waker_shard(task_id)].lock();
+    g.as_ref()?
+        .pending
+        .get(&task_id)
+        .map(narf_memory::is_shared::<u64>)
 }
 
 /// Remove `task_id`'s I/O waker without firing it (the task woke for
@@ -1028,6 +1039,11 @@ fn note_fallback_wait(caller: &core::panic::Location<'_>) {
     );
 }
 
+/// How often [`poll_blocking`] polls where no task can park. A test sets it for a
+/// future that takes longer.
+pub(crate) static FALLBACK_POLLS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(4_000_000);
+
 /// Drive a filesystem Future to completion inside a synchronous syscall.
 /// `Pending` parks a stackful user task until the future's registered waker
 /// fires. Outside that execution model, retain a bounded spin-pump solely for
@@ -1061,7 +1077,7 @@ pub(crate) fn poll_blocking<F: core::future::Future>(mut fut: F) -> Option<F::Ou
                 sleep_pumps::run();
                 core::hint::spin_loop();
                 fallback_polls += 1;
-                if fallback_polls == 4_000_000 {
+                if fallback_polls >= FALLBACK_POLLS.load(Ordering::Relaxed) {
                     return None;
                 }
             }
@@ -1658,7 +1674,8 @@ fn proc_net_namespace(
     #[cfg(feature = "container")]
     let namespace = crate::namespaces::current_net_ns(task).map_or(TableNamespace::Initial, |ns| {
         let root = ns.root_ids();
-        TableNamespace::Private(ns, root)
+        let of_host_users = ns.owner_user_ns().is_initial();
+        TableNamespace::Private(ns, root, of_host_users)
     });
     #[cfg(not(feature = "container"))]
     let namespace = TableNamespace::Initial;
@@ -1666,16 +1683,6 @@ fn proc_net_namespace(
         return None;
     }
     Some(namespace)
-}
-
-/// Whether the caller has CAP_NET_ADMIN over its network namespace.
-fn proc_net_admin() -> bool {
-    let task = current_task_id();
-    #[cfg(feature = "container")]
-    if let Some(ns) = crate::namespaces::current_net_ns(task) {
-        return task_ns_capable(task, &ns.owner_user_ns(), CAP_NET_ADMIN);
-    }
-    task_capable(task, CAP_NET_ADMIN)
 }
 
 pub fn init_per_task_state() {
@@ -1723,13 +1730,18 @@ pub fn init_per_task_state() {
         crate::proc_ipc_limit_write,
     );
     narf_filesystem::procfs::net::install_namespace_resolver(proc_net_namespace);
-    narf_filesystem::procfs::net::install_net_admin(proc_net_admin);
     // securityfs `lsm` lists the modules `lsm_list_modules(2)` reports;
     // same reasoning as the UTS hooks above.
     crate::lsm::register_securityfs();
     // `queues/rx-<n>/rps_*` and `net.core.rps_sock_flow_entries`; same
     // reasoning as the UTS hooks above.
     crate::rps_files::install();
+    narf_filesystem::net_owner::install_administers(|net_ns_id| {
+        net_ns_capable(net_ns_id, CAP_NET_ADMIN)
+    });
+    narf_filesystem::procfs::sys::install_callers_bits(callers_sysctl_bits);
+    // `/proc/net/ip6_flowlabel`; same reasoning.
+    crate::flow_label_files::install();
     // What BPF programs do with perf events; same reasoning.
     crate::perf_event::install_bpf_ops();
     // `net.ipv4.ip_local_port_range` and its like; same reasoning.
@@ -1750,6 +1762,13 @@ pub fn init_per_task_state() {
     // `/proc/net/icmp` (`ping_proc_init`), `/proc/net/icmp6` (`pingv6_init`).
     narf_filesystem::procfs::net::register_table("net/icmp", crate::socket::ping::render_icmp);
     narf_filesystem::procfs::net::register_table("net/icmp6", crate::socket::ping::render_icmp6);
+    // `/proc/net/stat/arp_cache`, `ndisc_cache` (`neigh_table_init`).
+    narf_filesystem::procfs::net::register_table("net/stat/arp_cache", |net_ns_id| {
+        narf_net::netlink_route::neigh_proc_stat(net_ns_id, 2).into_bytes()
+    });
+    narf_filesystem::procfs::net::register_table("net/stat/ndisc_cache", |net_ns_id| {
+        narf_net::netlink_route::neigh_proc_stat(net_ns_id, 10).into_bytes()
+    });
     // `/proc/net/tls_stat` (`tls_proc_init`).
     narf_filesystem::procfs::net::register_table("net/tls_stat", crate::socket::render_tls_stat);
     // `/proc/net/xfrm_stat` (`xfrm_proc_init`).
@@ -1757,8 +1776,13 @@ pub fn init_per_task_state() {
     // `net.ipv4.ping_group_range`, whose groups the caller's user namespace
     // numbers.
     crate::ping_group::install();
+    // `net.core.optmem_max` and `net.unix.max_dgram_qlen`, one for each network
+    // namespace; same reasoning.
+    crate::net_sysctl::install();
     // `net.netfilter.nf_conntrack_*`, which each network namespace has its own of.
     crate::conntrack_sysctl::install();
+    // `net.ipv4.nexthop_compat_mode`, likewise.
+    crate::nexthop_compat::install();
     crate::tcp_sysctl::install();
     // `/proc/narf/tasks`: scheduler tasks `/proc` does not list, and what
     // they still hold (see `narf_tasks_report`).
@@ -2166,6 +2190,11 @@ fn open_impl(
             return;
         }
     };
+    // `alloc_empty_file`, before the lookup as well.
+    if !narf_memory::kmem::charge_first(fd::OPEN_FILE_BYTES) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     open_impl_reserved(
         ctx,
         path_owned_raw,
@@ -3132,6 +3161,7 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::OutOfMemory => 12,
                         narf_filesystem::FsError::QuotaExceeded => 122,
                         narf_filesystem::FsError::FileTooLarge => 27, // EFBIG
+                        narf_filesystem::FsError::MessageTooLong => 90, // EMSGSIZE
                         narf_filesystem::FsError::ArgumentListTooLong => 7, // E2BIG
                         // ENOTCONN. No `open` path produces it today — it is
                         // the qgroup ioctls' answer for "quotas are off" — but
@@ -3753,10 +3783,13 @@ fn mode_permits_open(
     want_r: bool,
     may_write: bool,
 ) -> Result<(), i64> {
+    if let Some(may) = ops.permission(want_r, may_write) {
+        return if may { Ok(()) } else { Err(EACCES) };
+    }
     let stat = ops.stat();
     let (file_uid, file_gid) = ops.owners();
     let wanted = u16::from(want_r) * 0o4 + u16::from(may_write) * 0o2;
-    let owner = current_host_fsuid(task) == file_uid || ops.grants_owner_mode();
+    let owner = current_host_fsuid(task) == file_uid;
     // Linux tests inode ownership before `check_acl`: ACL_USER_OBJ is
     // already mirrored into the mode's owner triplet, and no named ACL
     // entry may override it. The overwhelmingly common open-by-owner can
@@ -7469,6 +7502,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::OutOfMemory => 12,
         narf_filesystem::FsError::QuotaExceeded => 122,
         narf_filesystem::FsError::FileTooLarge => 27, // EFBIG
+        narf_filesystem::FsError::MessageTooLong => 90, // EMSGSIZE
         narf_filesystem::FsError::ArgumentListTooLong => 7, // E2BIG
         // ENOTCONN — see `FsError::NotConnected`.
         narf_filesystem::FsError::NotConnected => 107,
@@ -9127,6 +9161,31 @@ pub(crate) fn task_capable_over(task: u64, target: u64, cap: u32) -> bool {
     }
 }
 
+/// `test_perm`: the three bits of a sysctl's `mode` that are the caller's.
+fn callers_sysctl_bits(mode: u16) -> u16 {
+    let task = current_task_id();
+    let ids = read_uidgid(task);
+    if ids.euid == 0 {
+        mode >> 6
+    } else if ids.egid == 0 || in_supplementary_groups(task, 0) {
+        mode >> 3
+    } else {
+        mode
+    }
+}
+
+/// `ns_capable(net->user_ns, cap)` of the caller: `cap` over the network namespace
+/// `net_ns_id`, whichever one the caller is in. Nobody has it over one that ended.
+pub fn net_ns_capable(net_ns_id: u64, cap: u32) -> bool {
+    #[cfg(feature = "container")]
+    if net_ns_id != 0 {
+        let owner = crate::namespaces::net_ns_owner(net_ns_id);
+        return owner.is_some_and(|owner| ns_capable(&owner, cap));
+    }
+    let _ = net_ns_id;
+    capable(cap)
+}
+
 /// CAP_SYS_ADMIN with respect to `task`'s MOUNT namespace — the check
 /// `mount(2)` requires (`fs/namespace.c::may_mount`):
 ///
@@ -9158,30 +9217,96 @@ pub(crate) fn mount_admin(task: u64) -> bool {
     }
 }
 
+/// The namespaces that a filesystem context has of who made it
+/// (`alloc_fs_context`), whatever its user joins afterwards.
+#[derive(Clone)]
+pub(crate) struct ContextNamespaces {
+    /// `fc->cred->user_ns`.
+    #[cfg(feature = "container")]
+    user: Arc<crate::namespaces::UserNamespace>,
+    /// `fc->net_ns`, `None` for the initial one.
+    #[cfg(feature = "container")]
+    net: Option<Arc<crate::namespaces::NetNamespace>>,
+    /// `proc_fs_context::pid_ns`, which the filesystem then shows to every reader.
+    #[cfg(feature = "container")]
+    pid: Arc<crate::pid_ns::PidNamespace>,
+    /// `mqueue_fs_context::ipc_ns`.
+    #[cfg(feature = "container")]
+    ipc: Arc<crate::namespaces::IpcNamespace>,
+    /// `cgroup_fs_context::ns`.
+    #[cfg(feature = "cgroup")]
+    cgroup: Arc<narf_filesystem::cgroupfs::CgroupNamespace>,
+}
+
+impl ContextNamespaces {
+    #[inline(never)]
+    pub(crate) fn of_caller() -> Self {
+        #[cfg(any(feature = "container", feature = "cgroup"))]
+        let task = current_task_id();
+        Self {
+            #[cfg(feature = "container")]
+            user: crate::namespaces::current_user_ns(task),
+            #[cfg(feature = "container")]
+            net: crate::namespaces::current_net_ns(task),
+            #[cfg(feature = "container")]
+            pid: crate::pid_ns::current_pid_ns(task),
+            #[cfg(feature = "container")]
+            ipc: crate::namespaces::current_ipc_namespace(task),
+            #[cfg(feature = "cgroup")]
+            cgroup: narf_filesystem::cgroupfs::cgroup_namespace_of(
+                task_to_pid_raw(task).unwrap_or(task),
+            ),
+        }
+    }
+
+    /// Those that a filesystem can show.
+    pub(crate) fn shown(&self) -> narf_filesystem::MadeIn {
+        #[cfg(feature = "container")]
+        let shown = {
+            let net_ns = self.net.as_ref().map_or(0, |net| net.id());
+            narf_filesystem::MadeIn::new(net_ns, Some(self.ipc.id()))
+                .in_pid_ns(crate::pid_ns::proc_view(Arc::clone(&self.pid)))
+        };
+        #[cfg(not(feature = "container"))]
+        let shown = narf_filesystem::MadeIn::default();
+        #[cfg(feature = "cgroup")]
+        let shown = shown.in_cgroup_ns(Arc::clone(&self.cgroup));
+        shown
+    }
+
+    /// `kobj_ns_current_may_mount`, which the context of a type that shows a
+    /// network namespace asks for when it is made, of the caller's.
+    pub(crate) fn may_have(&self, fs_type: &narf_filesystem::FileSystemType) -> bool {
+        fs_type.owner != narf_filesystem::MountOwner::Net || mount_capable(fs_type, self)
+    }
+}
+
 /// `fs/super.c::mount_capable` — may the current task make a new instance of
-/// `fs_type`? Asked beside [`mount_admin`], which is about where the instance
+/// `fs_type` with a context that was made in `made_in`? Asked beside
+/// [`mount_admin`], which is about where the instance
 /// goes. A type that is not made for user namespaces takes the host's
 /// CAP_SYS_ADMIN, whoever owns the mount namespace.
-pub(crate) fn mount_capable(fs_type: &narf_filesystem::FileSystemType) -> bool {
+pub(crate) fn mount_capable(
+    fs_type: &narf_filesystem::FileSystemType,
+    made_in: &ContextNamespaces,
+) -> bool {
     #[cfg(feature = "container")]
     {
         use narf_filesystem::MountOwner;
         let task = current_task_id();
         let owner = match fs_type.owner {
             MountOwner::Host => return capable(CAP_SYS_ADMIN),
-            MountOwner::User => crate::namespaces::current_user_ns(task),
-            MountOwner::Pid => crate::pid_ns::current_pid_ns(task).owner_user_ns(),
+            MountOwner::User => Arc::clone(&made_in.user),
+            MountOwner::Pid => made_in.pid.owner_user_ns(),
             // No network namespace of its own: the host's.
-            MountOwner::Net => match crate::namespaces::current_net_ns(task) {
+            MountOwner::Net => match &made_in.net {
                 Some(net_ns) => net_ns.owner_user_ns(),
                 None => return capable(CAP_SYS_ADMIN),
             },
-            MountOwner::Ipc => crate::namespaces::current_ipc_namespace(task).owner_user_ns(),
+            MountOwner::Ipc => made_in.ipc.owner_user_ns(),
             #[cfg(feature = "cgroup")]
             MountOwner::Cgroup => {
-                let pid = task_to_pid_raw(task).unwrap_or(task);
-                let cgroup_ns = narf_filesystem::cgroupfs::cgroup_namespace_of(pid);
-                return match cgroup_ns.owner().and_then(|owner| {
+                return match made_in.cgroup.owner().and_then(|owner| {
                     owner
                         .as_any()
                         .downcast_ref::<crate::namespaces::UserNamespace>()
@@ -9198,7 +9323,7 @@ pub(crate) fn mount_capable(fs_type: &narf_filesystem::FileSystemType) -> bool {
     #[cfg(not(feature = "container"))]
     {
         // Every namespace is the host's.
-        let _ = fs_type;
+        let _ = (fs_type, made_in);
         capable(CAP_SYS_ADMIN)
     }
 }
@@ -9209,16 +9334,16 @@ pub(crate) fn mount_capable(fs_type: &narf_filesystem::FileSystemType) -> bool {
 /// superblock (`fc->global`: sysfs, cgroup) is the host's, whoever mounts it.
 pub(crate) fn new_superblock_owner(
     fs_type: &narf_filesystem::FileSystemType,
+    made_in: &ContextNamespaces,
 ) -> Option<Arc<dyn narf_filesystem::NsOwner>> {
     #[cfg(feature = "container")]
     {
         use narf_filesystem::MountOwner;
-        let task = current_task_id();
         let owner = match fs_type.owner {
             MountOwner::Host | MountOwner::Net | MountOwner::Cgroup => return None,
-            MountOwner::User => crate::namespaces::current_user_ns(task),
-            MountOwner::Pid => crate::pid_ns::current_pid_ns(task).owner_user_ns(),
-            MountOwner::Ipc => crate::namespaces::current_ipc_namespace(task).owner_user_ns(),
+            MountOwner::User => Arc::clone(&made_in.user),
+            MountOwner::Pid => made_in.pid.owner_user_ns(),
+            MountOwner::Ipc => made_in.ipc.owner_user_ns(),
         };
         if owner.is_initial() {
             return None;
@@ -9228,7 +9353,7 @@ pub(crate) fn new_superblock_owner(
     #[cfg(not(feature = "container"))]
     {
         // Every namespace is the host's.
-        let _ = fs_type;
+        let _ = (fs_type, made_in);
         None
     }
 }
@@ -14758,6 +14883,10 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
             handler_sys_read::wait_for_message(ctx, &endpoint);
             return;
         }
+        Err(errno) if is_write && handler_sys_write::waits_for_room(&endpoint, errno) => {
+            handler_sys_write::wait_for_room(ctx, &endpoint);
+            return;
+        }
         Err(narf_lib::errno::ERESTARTSYS) => {
             handler_sys_read::restart_read(ctx);
             return;
@@ -14878,12 +15007,10 @@ fn transfer_iovecs_at(
 ) -> Result<(u64, usize), i64> {
     if let Some(device) = endpoint.ops.message_ops() {
         let moved = if is_write {
-            handler_sys_write::write_message(endpoint, device, count, |at, part| {
-                handler_sys_writev::fill_from_iovecs(iovecs, at, part)
-            })?
+            handler_sys_writev::write_message_vector(endpoint, device, iovecs)?
         } else {
-            handler_sys_read::read_message(device, count, |message| {
-                handler_sys_readv::scatter_to_iovecs(iovecs, 0, message)
+            handler_sys_read::read_message(device, count, |at, part| {
+                handler_sys_readv::scatter_to_iovecs(iovecs, at, part)
             })?
         };
         return Ok((pos, moved));
@@ -15399,8 +15526,9 @@ fn mprotect_errno(error: narf_memory::AddressSpaceError) -> i64 {
 ///     (`mprotect_errno`), or of a mapping whose driver refuses splits.
 ///
 /// `do_mprotect_pkey` walks the range's VMAs in address order and stops at
-/// the first error, leaving the VMAs before it changed. That only shows here
-/// for a mapping whose driver's `vm_ops->may_split` refuses every split
+/// the first error, leaving the VMAs before it changed, and so does this. One
+/// error is not for the address space to find, that of a mapping whose driver's
+/// `vm_ops->may_split` refuses every split
 /// (`perf_mmap_may_split`): `mprotect_fixup` leaves such a VMA alone when its
 /// flags would not change, and otherwise its split is EINVAL after that VMA's
 /// own `VM_MAYWRITE` and MDWE checks and the change of the VMAs before it.
@@ -15410,44 +15538,30 @@ fn mprotect_errno(error: narf_memory::AddressSpaceError) -> i64 {
 /// and the address space asks it under the locks that publish the change. It
 /// takes its VMA transaction inside each change here, so the whole call holds
 /// [`crate::mapped_file::with_unsplittable_lock`] instead: a CLONE_VM sibling
-/// cannot map or move a perf ring into the range's ends between the check and
-/// the change that would cut it.
-fn mprotect_core(
-    as_ref: &Arc<AddressSpace>,
-    base: VirtAddr,
-    len: u64,
-    prot: u32,
-    key: Option<u8>,
-) -> Result<(), i64> {
-    let _quiesced = as_ref.quiesce_swap();
-    crate::mapped_file::with_unsplittable_lock(as_ref.identity(), || {
-        mprotect_unsplit(as_ref, base, len, prot, key)
-    })
-}
-
-/// [`mprotect_core`] with the address space's unsplittable mappings held in
-/// place.
+/// cannot map or move a perf ring into the range's ends, or seal a part of it,
+/// between the check and the change.
+///
+/// The caller took that lock, after [`AddressSpace::quiesce_swap`].
 fn mprotect_unsplit(
     as_ref: &Arc<AddressSpace>,
     base: VirtAddr,
     len: u64,
-    prot: u32,
-    key: Option<u8>,
+    access: MprotectAccess,
 ) -> Result<(), i64> {
     let start = base.as_u64();
     let end = start + len;
     let cuts = crate::mapped_file::unsplittable_cuts(as_ref.identity(), start, end);
     if cuts[0].is_none() {
-        return mprotect_apply(as_ref, base, len, prot, key);
+        return mprotect_apply(as_ref, base, len, access);
     }
-    let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
+    let (asked, execute_only) = mprotect_perms(as_ref, access);
     let task = current_task_id();
     let mut next = start;
     for cut in cuts.into_iter().flatten() {
         let lo = cut.base.max(start);
         let hi = cut.base.saturating_add(cut.len).min(end);
         if next < lo {
-            mprotect_apply(as_ref, VirtAddr::new(next), lo - next, prot, key)?;
+            mprotect_apply(as_ref, VirtAddr::new(next), lo - next, access)?;
         }
         let Some(old) = as_ref
             .perms_intersecting(VirtAddr::new(lo), hi - lo)
@@ -15456,12 +15570,13 @@ fn mprotect_unsplit(
         else {
             return Err(ENOMEM);
         };
+        let perms = access.for_mapping(asked, old);
         if !old.may(perms) || mdwe_denies(task, old, perms.prot_only()) {
             return Err(EACCES);
         }
         // `if (newflags == oldflags)`: the protection bits and, as
         // `__arch_override_mprotect_pkey` picks it, the key.
-        let new_key = match key {
+        let new_key = match access.key {
             Some(key) => key,
             None => {
                 let execute_only = execute_only.filter(|&key| key != 0);
@@ -15480,9 +15595,27 @@ fn mprotect_unsplit(
         next = hi;
     }
     if next < end {
-        mprotect_apply(as_ref, VirtAddr::new(next), end - next, prot, key)?;
+        mprotect_apply(as_ref, VirtAddr::new(next), end - next, access)?;
     }
     Ok(())
+}
+
+/// What a call of `mprotect` or `pkey_mprotect` asks for.
+#[derive(Clone, Copy, Debug)]
+struct MprotectAccess {
+    prot: u32,
+    key: Option<u8>,
+    /// Each mapping gets `PROT_EXEC` too that may have it (`READ_IMPLIES_EXEC`).
+    implies_exec: bool,
+}
+
+impl MprotectAccess {
+    /// What a mapping with `old` gets, of `asked` ([`mprotect_perms`]).
+    fn for_mapping(self, asked: RegionPerms, old: RegionPerms) -> RegionPerms {
+        narf_memory::pkeys::Protection::from(asked)
+            .with_implied_exec(self.implies_exec)
+            .prot_for(old)
+    }
 }
 
 /// The `RegionPerms` of `mprotect`'s `prot` and the address space's
@@ -15490,8 +15623,7 @@ fn mprotect_unsplit(
 /// as `execute_only_pkey` does).
 fn mprotect_perms(
     as_ref: &Arc<AddressSpace>,
-    prot: u32,
-    key: Option<u8>,
+    MprotectAccess { prot, key, .. }: MprotectAccess,
 ) -> (RegionPerms, Option<u8>) {
     let mut perms = RegionPerms(0);
     if prot & 0b001 != 0 {
@@ -15511,100 +15643,118 @@ fn mprotect_perms(
     (perms, execute_only)
 }
 
-/// [`mprotect_core`] for a range no unsplittable mapping is cut by.
+/// Whether policy keeps `mprotect` from giving a mapping that has `old` the access
+/// `new`: `EACCES`.
+///
+/// `mm/mprotect.c`, inside the per-VMA loop:
+///
+///     if (map_deny_write_exec(vma->vm_flags, newflags)) {
+///             error = -EACCES;
+///             break;
+///     }
+///
+/// MDWE sits ABOVE the W^X policy and refuses both JIT shapes the JIT capability
+/// would otherwise permit: a W|X end state, and a mapping that is not currently
+/// executable BECOMING executable (the RW->RX flip). A sandbox that asked for MDWE and
+/// still got either was told it was protected when it was not.
+///
+/// W^X: `CapKind::Jit` gates both JIT shapes, the **RW → RX flip** (SpiderMonkey) and a
+/// **W|X end state** (V8 makes its whole code range RWX with one `pkey_mprotect` and
+/// CHECK-fails on anything but ENOMEM). A task that can write a page and then make it
+/// executable has the same power as one holding RWX, so the two take the same
+/// capability. Linux grants both unless MDWE is set.
+fn mprotect_denies(task: u64, old: RegionPerms, new: RegionPerms) -> bool {
+    use narf_memory::wx::{classify_mprotect, jit_cap_default_policy, WxTransition};
+
+    mdwe_denies(task, old, new)
+        || match classify_mprotect(old.prot_only(), new) {
+            WxTransition::Allow => false,
+            WxTransition::NeedsCapJit => jit_cap_default_policy(task).is_none(),
+            WxTransition::DenyWX | WxTransition::DenyXtoWX => true,
+        }
+}
+
+/// [`mprotect_unsplit`] for a range no unsplittable mapping is cut by.
 fn mprotect_apply(
     as_ref: &Arc<AddressSpace>,
     base: VirtAddr,
     len: u64,
-    prot: u32,
-    key: Option<u8>,
+    access: MprotectAccess,
 ) -> Result<(), i64> {
-    let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
-    let data =
-        read_rlimit(current_task_id(), RLIMIT_DATA).unwrap_or(default_rlimits()[RLIMIT_DATA]);
+    let (perms, execute_only) = mprotect_perms(as_ref, access);
+    let task = current_task_id();
+    let limit =
+        |resource: usize| read_rlimit(task, resource).unwrap_or(default_rlimits()[resource]);
+    let data = limit(RLIMIT_DATA);
     let protection = narf_memory::pkeys::Protection::from(perms)
-        .with_keys(key, execute_only)
-        .with_data_limit(data.cur, data.max);
-    // Wave-66: the linux-compat `mprotect_range` rejects W|X and splits a
-    // region cleanly when the request covers only a slice; the legacy
-    // `change_perms_range` is whole-region only.
-    {
-        // W^X. `CapKind::Jit` gates both JIT shapes: the **RW → RX flip**
-        // (SpiderMonkey) and a **W|X end state** (V8 makes its whole code
-        // range RWX with one `pkey_mprotect` and CHECK-fails on anything but
-        // ENOMEM). A task that can write a page and then make it executable
-        // has the same power as one holding RWX, so the two take the same
-        // capability. Linux grants both unless MDWE is set, which is checked
-        // first below.
-        //
-        // Classified before any mutation so a capability-gated request is
-        // never partially applied by the ungated path first.
-        //
-        // Classified over *every* intersecting region, not a single covering
-        // one. Requiring one region to span the whole request narrowed
-        // `mprotect(2)` to single-region ranges: a range crossing two adjacent
-        // mappings, or one an earlier `mprotect` had already split, returned
-        // `Err` where it used to succeed. The fold takes the strictest verdict
-        // any region produces, so a request that would flip even one RW region
-        // to RX needs the capability and one that would produce W|X anywhere is
-        // refused — while an all-`Allow` range behaves exactly as before.
-        //
-        // An empty set means nothing is mapped in the range; that is
-        // `mprotect_range`'s error to report, and routing it there keeps the
-        // pre-existing errno rather than inventing one here.
-        let intersecting = as_ref.perms_intersecting(base, len);
-        // `mm/mprotect.c`, inside the per-VMA loop and before any change is
-        // applied:
-        //
-        //     if (map_deny_write_exec(vma->vm_flags, newflags)) {
-        //             error = -EACCES;
-        //             break;
-        //     }
-        //
-        // MDWE sits ABOVE the W^X policy below and refuses both JIT shapes
-        // the JIT capability would otherwise permit: a W|X end state, and a
-        // mapping that is not currently executable BECOMING executable (the
-        // RW->RX flip). A sandbox that asked for MDWE and still got either
-        // was told it was protected when it was not.
-        //
-        // Checked over every intersecting region, like the classification
-        // below, so a range crossing one already-executable and one
-        // non-executable mapping is refused rather than half-applied.
-        let task = current_task_id();
-        if intersecting
-            .iter()
-            .any(|old| mdwe_denies(task, *old, perms.prot_only()))
-        {
-            return Err(EACCES);
-        }
-        let transition =
-            narf_memory::wx::classify_mprotect_range(intersecting.into_iter(), perms.prot_only());
-        match transition {
-            // W^X refusals, whatever the caller holds → EACCES.
-            narf_memory::wx::WxTransition::DenyWX | narf_memory::wx::WxTransition::DenyXtoWX => {
-                Err(EACCES)
+        .with_implied_exec(access.implies_exec)
+        .with_keys(access.key, execute_only)
+        .with_data_limit(data.cur, data.max)
+        .with_address_space_limit(limit(RLIMIT_AS).cur);
+    // What policy refuses is asked before the first change, so that a
+    // capability-gated request is never partly applied by the ungated path first.
+    // Then, as in Linux's walk, the mappings before the first refused one change, and
+    // an error among them (a hole) comes before the refusal.
+    let start = base.as_u64();
+    let denied = as_ref
+        .regions_metadata_intersecting(base, len)
+        .iter()
+        .find(|region| mprotect_denies(task, region.perms, protection.prot_for(region.perms)))
+        .map(|region| region.base.as_u64().max(start));
+    match denied {
+        None => mprotect_permitted(as_ref, base, len, protection),
+        Some(at) => {
+            if at > start {
+                mprotect_permitted(as_ref, base, at - start, protection)?;
             }
-            narf_memory::wx::WxTransition::NeedsCapJit => {
-                let Some(cap) = narf_memory::wx::jit_cap_default_policy(current_task_id()) else {
-                    // No JIT capability for the RW→RX flip → EACCES.
-                    return Err(EACCES);
-                };
-                narf_memory::wx::jit_mprotect(&cap, as_ref, base, len, protection).map_err(|e| {
-                    match e {
-                        // W^X / revoked capability: a policy denial, as MDWE's
-                        // `error = -EACCES` (mm/mprotect.c).
-                        narf_memory::wx::WxError::DenyWX
-                        | narf_memory::wx::WxError::DenyXtoWX
-                        | narf_memory::wx::WxError::CapRevoked => EACCES,
-                        narf_memory::wx::WxError::Unmapped => ENOMEM,
-                        narf_memory::wx::WxError::AddressSpace(e) => mprotect_errno(e),
-                    }
-                })
-            }
-            narf_memory::wx::WxTransition::Allow => as_ref
-                .mprotect_range(base, len, protection)
-                .map_err(mprotect_errno),
+            Err(EACCES)
         }
+    }
+}
+
+/// [`mprotect_apply`] for a range where [`mprotect_denies`] refuses nothing.
+fn mprotect_permitted(
+    as_ref: &Arc<AddressSpace>,
+    base: VirtAddr,
+    len: u64,
+    protection: narf_memory::pkeys::Protection,
+) -> Result<(), i64> {
+    // Classified over *every* intersecting region, not a single covering
+    // one. The fold takes the strictest verdict any region produces, so a request
+    // that would flip even one RW region to RX goes through the capability, while an
+    // all-`Allow` range needs none.
+    //
+    // `do_mprotect_pkey` looks for a mapping before it asks for any access.
+    let intersecting = as_ref.perms_intersecting(base, len);
+    if intersecting.is_empty() && !as_ref.huge_intersects(base, len) {
+        return Err(ENOMEM);
+    }
+    let transition = narf_memory::wx::classify_protection(intersecting.into_iter(), &protection);
+    match transition {
+        // W^X refusals, whatever the caller holds → EACCES.
+        narf_memory::wx::WxTransition::DenyWX | narf_memory::wx::WxTransition::DenyXtoWX => {
+            Err(EACCES)
+        }
+        narf_memory::wx::WxTransition::NeedsCapJit => {
+            let Some(cap) = narf_memory::wx::jit_cap_default_policy(current_task_id()) else {
+                // No JIT capability for the RW→RX flip → EACCES.
+                return Err(EACCES);
+            };
+            narf_memory::wx::jit_mprotect(&cap, as_ref, base, len, protection).map_err(|e| {
+                match e {
+                    // W^X / revoked capability: a policy denial, as MDWE's
+                    // `error = -EACCES` (mm/mprotect.c).
+                    narf_memory::wx::WxError::DenyWX
+                    | narf_memory::wx::WxError::DenyXtoWX
+                    | narf_memory::wx::WxError::CapRevoked => EACCES,
+                    narf_memory::wx::WxError::Unmapped => ENOMEM,
+                    narf_memory::wx::WxError::AddressSpace(e) => mprotect_errno(e),
+                }
+            })
+        }
+        narf_memory::wx::WxTransition::Allow => as_ref
+            .mprotect_range(base, len, protection)
+            .map_err(mprotect_errno),
     }
 }
 
@@ -16434,6 +16584,9 @@ pub(crate) fn vfork_parent_wait(ctx: &mut dyn TrapContext, child_pid: u64, paren
         // interruptible signal rule (see `UserTaskCtx::vfork_wait_child`).
         uc.vfork_wait_child
             .store(child_pid, core::sync::atomic::Ordering::Release);
+        // `wait_for_vfork_done`: it runs nothing until the child is done, so its
+        // cgroup need not wait for it to freeze.
+        crate::jobctl::enter_frozen(parent_task);
         loop {
             // Arm before inspecting the row: vfork_child_release removes the
             // row before waking us, so this closes the final check-to-sleep
@@ -16451,6 +16604,7 @@ pub(crate) fn vfork_parent_wait(ctx: &mut dyn TrapContext, child_pid: u64, paren
             }
             crate::user_task::own_stack_park();
         }
+        crate::jobctl::leave_frozen(parent_task, false);
         uc.vfork_wait_child
             .store(0, core::sync::atomic::Ordering::Release);
         uc.sleep_deadline_ns
@@ -16728,6 +16882,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         }
     };
 
+    // `dup_task_struct`: the memory cgroup of the caller pays for the kernel stack.
+    let Some(kernel_stack) = narf_scheduler::stackful::UserStack::new() else {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    };
+
     // `copy_creds`: the user namespace of the child, which is gone again if the
     // clone fails.
     #[cfg(feature = "container")]
@@ -16763,7 +16923,12 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         ctx.set_return(errno_ret(EAGAIN));
         return;
     }
-    // `copy_net_ns`: the caller's memory cgroup pays for the namespace.
+    // `create_new_namespaces`: the caller's memory cgroup pays for them.
+    #[cfg(feature = "container")]
+    if !crate::namespaces::room_for(flags) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     #[cfg(feature = "container")]
     let net_memory = if flags & crate::namespaces::CLONE_NEWNET != 0 {
         let Some(memory) = crate::namespaces::NetNamespace::memory() else {
@@ -16861,6 +17026,11 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         parent_as.mark_vm_shared();
         parent_as.clone()
     } else {
+        // `dup_mm`: the memory cgroup has no room for the copy → ENOMEM.
+        if !narf_memory::kmem::charge_first(parent_as.fork_bytes()) {
+            ctx.set_return(errno_ret(ENOMEM));
+            return;
+        }
         // SAFETY: paging is live and `parent_as` is the caller's current
         // AddressSpace; clone_for_fork duplicates its region table for the child.
         // SAFETY: Valid memory or trusted environment
@@ -16872,8 +17042,11 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
                 return;
             }
         };
-        // dup_mmap leaves VM_DONTCOPY VMAs out of the child.
-        if crate::mapped_file::finish_fork_address_space(&dup).is_err() {
+        // Its page tables may have taken the cgroup past its `memory.max`. dup_mmap
+        // leaves VM_DONTCOPY VMAs out of the child.
+        if !narf_memory::kmem::make_up_for_tables()
+            || crate::mapped_file::finish_fork_address_space(&dup).is_err()
+        {
             ctx.set_return(errno_ret(ENOMEM));
             return;
         }
@@ -17362,6 +17535,7 @@ fn do_clone3(ctx: &mut dyn TrapContext, ca: CloneArgs, legacy: bool, requested_t
         ),
         None => crate::user_task::prepare_user_process_initial(proc, child_spec),
     };
+    pending_child.set_kernel_stack(kernel_stack);
     let child_tid = pending_child.task_id();
     // Inherit policy before publishing the PID/TID. A remote setter must
     // not have an accepted update overwritten by late fork inheritance.
@@ -18764,6 +18938,11 @@ pub fn wait_init() {
     crate::user_task::register_process_exit_observer(release_exiting_process_mm);
     #[cfg(feature = "container")]
     crate::user_task::register_process_exit_observer(zap_pid_ns_processes);
+    // Before the parent hears of the exit and may reap the process, or nobody waits for it
+    // and it is released: its pid is its own until it has left its cgroup, and what counts
+    // it from there on is told when the pid goes back.
+    #[cfg(feature = "cgroup")]
+    crate::user_task::register_process_exit_observer(cgroup_exit_observer);
     crate::user_task::register_process_exit_observer(on_child_exit);
     crate::user_task::register_wait_child_check(wait_child_check_fn);
     crate::user_task::wait_child_waker_init();
@@ -18788,14 +18967,13 @@ pub fn wait_init() {
         clear_child_tid_init();
         install_clear_child_tid_observer();
     }
-    // cgroup-v2: drop a process's membership when it exits so the
-    // `populated` state of its cgroup chain can fall to 0 — the edge
-    // an init system's empty-cgroup notification keys on. Also wire the
-    // freeze/kill hooks so cgroup.freeze / cgroup.kill deliver real
-    // signals through the signal subsystem.
+    // cgroup-v2: wire the freeze/kill hooks so cgroup.freeze / cgroup.kill
+    // deliver real signals through the signal subsystem. A process leaves its
+    // cgroup among the exit observers above, so that the `populated` state of
+    // its cgroup chain can fall to 0 — the edge an init system's empty-cgroup
+    // notification keys on.
     #[cfg(feature = "cgroup")]
     {
-        crate::user_task::register_process_exit_observer(cgroup_exit_observer);
         narf_filesystem::cgroupfs::install_kill_hook(cgroup_kill_hook);
         narf_filesystem::cgroupfs::install_freeze_hook(cgroup_freeze_hook);
         narf_filesystem::cgroupfs::install_exiting_hook(cgroup_task_exiting);
@@ -20781,6 +20959,8 @@ pub(crate) fn exec_adopt_thread(task: u64, leader: u64) {
     // The thread goes on as the leader, traced as it was, with its stops.
     crate::ptrace::exec_transfer(task_to_linux_tid_raw(task).unwrap_or(task), pid);
     crate::jobctl::exec_transfer(task, leader);
+    #[cfg(feature = "cgroup")]
+    narf_filesystem::cgroupfs::leader_replaced(pid);
     crate::perf_event::exec_transfer(task, leader);
     TRACED_THREAD_EXIT.lock().remove(&leader);
     // The leader's own exit(2) status is not the process's any more.
@@ -21730,7 +21910,15 @@ pub fn task_to_pid_raw(task_raw: u64) -> Option<u64> {
 /// TaskId, so a `CLONE_THREAD` sibling releases its OWN fd-table ref
 /// and job-control state; the shared fd table (one `Arc` per thread)
 /// frees when the last sibling detaches.
-fn on_thread_exit(_pid: u64, tid: u64) {
+fn on_thread_exit(pid: u64, tid: u64) {
+    // Before the others can be the last: a main thread that goes first leaves a process
+    // that its cgroup can freeze without it.
+    #[cfg(feature = "cgroup")]
+    if thread_group_live_count(pid) > 1 && pid_to_task_raw(pid) == Some(tid) {
+        narf_filesystem::cgroupfs::leader_exited(pid);
+    }
+    #[cfg(not(feature = "cgroup"))]
+    let _ = pid;
     // A task that ran its own exit gave its descriptor table up there
     // (`group_exec::finish_exit`). One that the executor dropped did not, and
     // has no stack to wait on a filesystem with.
@@ -25091,6 +25279,11 @@ fn mapping_limits(task: u64, authority: MlockAuthority) -> narf_memory::MremapLi
     }
 }
 
+/// [`mapping_limits`] of the running task, for the memory of the program it executes.
+pub(crate) fn current_mapping_limits() -> narf_memory::MremapLimits {
+    mapping_limits(current_task_id(), current_mlock_authority())
+}
+
 /// Resolve Linux prlimit's pid argument to a live task. A non-container build
 /// must still reject unregistered numeric IDs rather than manufacturing a
 /// default rlimit row for a phantom process.
@@ -25917,6 +26110,8 @@ struct ShmSegment {
     removed: bool,
     /// The pages it holds of `vm_committed_as`. A copy of this record holds none.
     _commit: narf_memory::commit::Committed,
+    /// `newseg`: the memory cgroup of the task that made it pays for this record.
+    _memory: alloc::sync::Arc<narf_memory::KernelCharge>,
 }
 
 #[derive(Clone)]
@@ -27195,6 +27390,7 @@ mod shm_mremap_registry_tests {
                     locked: false,
                     removed: false,
                     _commit: narf_memory::commit::Committed::new(),
+                    _memory: Default::default(),
                 },
             );
     }

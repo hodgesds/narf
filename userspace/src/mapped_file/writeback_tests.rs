@@ -2111,6 +2111,23 @@ fn held_for(identity: SharedFileIdentity) -> (usize, bool, usize) {
     (cached, pages.files.contains_key(&identity), dirty)
 }
 
+/// Wait until the cache has let the files of `fixtures` go. The teardown of an address
+/// space wakes the flusher. Its pass runs beside the test's own on another CPU, and has
+/// each file it listed in hand until it gets there.
+fn flusher_lets_go(fixtures: &[Fixture]) {
+    let is_kept = |fixture: &Fixture| {
+        let (_, entry, dirty) = held_for(fixture.identity);
+        entry || dirty != 0 || fixture.store.dropped.load(Ordering::Acquire) == 0
+    };
+    let end = narf_time::monotonic_ns() + 5_000_000_000;
+    while fixtures.iter().any(is_kept) && narf_time::monotonic_ns() < end {
+        // The flusher may be a task of this CPU, or wait for its answer to a TLB flush.
+        let _ = narf_scheduler::poll_one_round();
+        narf_lib::sync::service_masked_spin();
+        core::hint::spin_loop();
+    }
+}
+
 /// Many files mapped, stored to, unmapped and their processes gone: once
 /// the flusher has run, the cache holds nothing for them but clean pages
 /// kept for reuse — no entry, no file kept open, no frame or record left
@@ -2140,6 +2157,7 @@ fn smoke_cache_returns_to_baseline_and_shrinks_on_reclaim() -> TestResult {
         return TestResult::Fail("the background pass did not complete");
     }
     super::super::release_deferred_slots();
+    flusher_lets_go(&fixtures);
     for fixture in &fixtures {
         let (_, entry, dirty) = held_for(fixture.identity);
         if entry || dirty != 0 {

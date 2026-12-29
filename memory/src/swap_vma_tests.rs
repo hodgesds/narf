@@ -126,8 +126,8 @@ mod x86_64 {
 
     // ── fork ─────────────────────────────────────────────────────────────
 
-    /// Parent and child each read a swapped page back into a frame of their
-    /// own, whichever comes first, and the slot lives until both have.
+    /// Parent and child each read a swapped page back, whichever comes first, and
+    /// the slot lives until both have. What one writes to it the other does not see.
     fn smoke_swap_fork_shares_slots() -> TestResult {
         const BASE: u64 = 0x0000_0080_3300_0000;
         run(|| {
@@ -151,7 +151,9 @@ mod x86_64 {
                 check(reads(&child, va(BASE, page), byte), "child contents")?;
             }
             check(resident() == 3, "the child freed the parent's slots")?;
-            // The two copies are separate frames.
+            // SAFETY: the fixture's live root.
+            unsafe { child.cow_split_on_write(va(BASE, 0)) }
+                .map_err(|_| TestResult::Fail("the child's store"))?;
             let (_, frame) = child
                 .page_backing(va(BASE, 0))
                 .ok_or(TestResult::Fail("child page has no backing"))?;
@@ -533,4 +535,39 @@ mod x86_64 {
         })
     }
     kernel_test_in!("memory/swap", smoke_swap_waits_for_vma_operation);
+
+    /// A page that comes back from swap soon counts, and is active.
+    fn smoke_swap_page_back_soon_is_active() -> TestResult {
+        use crate::vmstat::{events, VmEvent};
+
+        const BASE: u64 = 0x0000_0080_3b00_0000;
+        // There is a page of a file that could make way for it.
+        let Ok(other) = crate::alloc_cache_frame() else {
+            return TestResult::Skip("no memory");
+        };
+        let result = run(|| {
+            let space = space()?;
+            map(&space, BASE, &[0xB1])?;
+            let counted = [
+                VmEvent::WorkingsetRefaultAnon,
+                VmEvent::WorkingsetActivateAnon,
+            ];
+            let before = counted.map(events);
+            swap_out(&space, BASE, 0, 1)?;
+            check(counted.map(events) == before, "a page counts as it goes")?;
+            check(reads(&space, va(BASE, 0), 0xB1), "contents")?;
+            let after = counted.map(events);
+            check(
+                after == before.map(|count| count + 1),
+                "a page that comes back soon does not count",
+            )?;
+            let (_, frame) = space
+                .page_backing(va(BASE, 0))
+                .ok_or(TestResult::Fail("the page has no backing"))?;
+            check(crate::active::is_active(frame), "it is not active")
+        });
+        crate::frame::free_frame(other);
+        result
+    }
+    kernel_test_in!("memory/swap", smoke_swap_page_back_soon_is_active);
 }

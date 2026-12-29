@@ -549,6 +549,9 @@ mod both {
         {
             return TestResult::Fail("a revoked frame did not join the mapping without a leaf");
         }
+        if crate::rmap::contains_owner(frame, space.root, va) {
+            return TestResult::Fail("a page without a leaf has a reverse-map owner");
+        }
         if space.next_resident(0, u64::MAX) != Some(va.raw())
             || space.next_resident(va.raw(), end) != Some(va.raw())
             || space.next_resident(va.raw() + PAGE, end).is_some()
@@ -576,5 +579,74 @@ mod both {
     kernel_test_in!(
         "memory",
         smoke_device_revoked_frame_joins_demand_mapping_without_leaf
+    );
+
+    /// An address space that ends while the device is suspended takes every
+    /// reverse-map owner of the device's frames along, also that of a mapping
+    /// whose access was taken away and given back in the meantime.
+    fn smoke_device_revoked_frames_have_no_owner_after_exit() -> TestResult {
+        let (block, f) = match aperture() {
+            Ok(fixture) => fixture,
+            Err(result) => return result,
+        };
+        let result = run_exit_while_revoked_fixture([f[0], f[1]]);
+        drop(REVOCATION.lock().take());
+        crate::frame::free_pages(block, 2);
+        result
+    }
+
+    fn run_exit_while_revoked_fixture(f: [PhysAddr; 2]) -> TestResult {
+        // SAFETY: a fresh user root owned by this test.
+        let space = match unsafe { AddressSpace::new_for_user() } {
+            Ok(space) => Arc::new(space),
+            Err(_) => return TestResult::Skip("root allocation failed"),
+        };
+        let va = VirtAddr::new(0x0000_40be_0000_0000);
+        let rw = RegionPerms::READ | RegionPerms::WRITE | RegionPerms::SHARED;
+        if !map(&space, va, rw, &f) {
+            return TestResult::Fail("mapping");
+        }
+        // SAFETY: the test's live root.
+        if unsafe { space.materialize() }.is_err() || leaf(&space, va) != Some(f[0]) {
+            return TestResult::Fail("materialize");
+        }
+        if space.mprotect_range(va, 2 * PAGE, RegionPerms(0)).is_err() {
+            return TestResult::Fail("mprotect to PROT_NONE");
+        }
+        set_aliases(&[(f[0], 1), (f[1], 1)]);
+        // SAFETY: the test owns the frames; the root is live.
+        match unsafe {
+            revoke_device_frames(
+                core::slice::from_ref(&space),
+                f[0],
+                2 * PAGE,
+                census,
+                Refault::new(),
+            )
+        } {
+            Ok(revocation) => *REVOCATION.lock() = Some(revocation),
+            Err(_) => return TestResult::Fail("revocation refused"),
+        }
+        if space
+            .mprotect_range(va, 2 * PAGE, RegionPerms::READ | RegionPerms::WRITE)
+            .is_err()
+            || leaf(&space, va).is_some()
+        {
+            return TestResult::Fail("mprotect mapped a revoked frame");
+        }
+        let root = space.root;
+        drop(space);
+        let mut owned = false;
+        for phys in f {
+            crate::rmap::for_each_owner(phys, |owner| owned |= owner.root == root);
+        }
+        if owned {
+            return TestResult::Fail("a dead address space still owns a device frame");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "memory",
+        smoke_device_revoked_frames_have_no_owner_after_exit
     );
 }

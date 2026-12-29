@@ -53,6 +53,7 @@ use narf_memory::frame::MAX_NUMA_NODES;
 use narf_memory::hugepage::{HugeSize, HUGEPAGE_1G_BYTES, HUGEPAGE_2M_BYTES};
 
 use super::controller::{Controller, ControllerState};
+use super::CssRef;
 use crate::FsError;
 
 /// Files when only the 2 MiB hstate exists.
@@ -86,6 +87,12 @@ const FILES_ALL: &[&str] = &[
 
 /// Number of hstates NARF can have (`HugeSize::M2`, `HugeSize::G1`).
 const HSTATES: usize = 2;
+
+/// `events_file` and `events_local_file` of each hstate.
+const EVENT_FILES: [[&str; 2]; HSTATES] = [
+    ["hugetlb.2MB.events", "hugetlb.2MB.events.local"],
+    ["hugetlb.1GB.events", "hugetlb.1GB.events.local"],
+];
 
 /// Installs the `narf-memory` charge hooks once, from the first `new_state`.
 static HOOKS_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -145,6 +152,7 @@ impl Controller for HugetlbController {
             narf_memory::install_hugetlb_charge_hooks(charge_hook, uncharge_hook);
         }
         Arc::new(HugetlbState {
+            css: CssRef::new(),
             hs: [const { Hstate::new() }; HSTATES],
         })
     }
@@ -193,6 +201,7 @@ impl Hstate {
 
 #[derive(Debug)]
 pub struct HugetlbState {
+    css: CssRef,
     hs: [Hstate; HSTATES],
 }
 
@@ -299,6 +308,10 @@ impl ControllerState for HugetlbState {
         matches!(split_file(file), Some((_, "max" | "rsvd.max")))
     }
 
+    fn css(&self) -> Option<&CssRef> {
+        Some(&self.css)
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -339,6 +352,14 @@ fn charge_hook(pid: u64, page_bytes: u64, pages: &[(u64, usize)]) -> bool {
             if let Some(hs) = hstate_of(s, idx) {
                 hs.events.fetch_add(1, Ordering::Relaxed);
             }
+        }
+        drop(charges);
+        let [file, local_file] = EVENT_FILES[idx];
+        if let Some(css) = chain[0].css() {
+            css.notify(local_file);
+        }
+        for css in chain.iter().filter_map(|state| state.css()) {
+            css.notify(file);
         }
         return false;
     }

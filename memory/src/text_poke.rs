@@ -483,7 +483,7 @@ unsafe fn set_leaf_writable(
                 return Err(PokeError::Walk);
             }
             if pe.flags().contains(PtFlags::HUGE_PAGE) {
-                split_leaf(&mut pdpt.entries[idx.pdpt], true)?;
+                split_leaf(&mut pdpt.entries[idx.pdpt], va, true)?;
                 continue;
             }
             let pd = &mut *pe.addr().kernel_mut_ptr::<PageTable>();
@@ -496,7 +496,7 @@ unsafe fn set_leaf_writable(
                     apply_writable(&mut pd.entries[idx.pd], writable);
                     return Ok(TWO_MB);
                 }
-                split_leaf(&mut pd.entries[idx.pd], false)?;
+                split_leaf(&mut pd.entries[idx.pd], va, false)?;
                 continue;
             }
             let pt = &mut *de.addr().kernel_mut_ptr::<PageTable>();
@@ -525,6 +525,8 @@ fn apply_writable(slot: &mut crate::x86_64::paging::PageTableEntry, writable: bo
 /// Replace a huge leaf with a table whose 512 entries translate **identically**
 /// to it, then flush every CPU before anybody changes an attribute.
 ///
+/// `va` is an address in it, for `direct_map_level*_splits` of `/proc/vmstat`.
+///
 /// This is `__split_large_page`. The identical-translation property is what
 /// makes the swap legal without break-before-make (Intel's TLB application
 /// note only makes behaviour undefined when the large and small translations
@@ -537,6 +539,7 @@ fn apply_writable(slot: &mut crate::x86_64::paging::PageTableEntry, writable: bo
 #[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn split_leaf(
     slot: &mut crate::x86_64::paging::PageTableEntry,
+    va: u64,
     from_1g: bool,
 ) -> Result<(), PokeError> {
     use crate::x86_64::paging::{flush_user_tlb_all_cpus, PageTable, PageTableEntry, PtFlags};
@@ -586,6 +589,7 @@ pub(crate) unsafe fn split_leaf(
     // permissions stay where they belong, on the leaves. This is Linux's
     // `_KERNPG_TABLE`.
     *slot = PageTableEntry::new(table, PtFlags::PRESENT | PtFlags::WRITABLE);
+    count_split(va, from_1g);
 
     // "Do a global flush tlb after splitting the large page and before we do
     // the actual change page attribute in the PTE." — `__split_large_page`.
@@ -596,6 +600,24 @@ pub(crate) unsafe fn split_leaf(
         flush_user_tlb_all_cpus();
     }
     Ok(())
+}
+
+/// `split_page_count`, for a page of the direct map where that maps memory, as
+/// [`crate::x86_64::paging::direct_map_kib`] counts it.
+#[cfg(target_arch = "x86_64")]
+fn count_split(va: u64, from_1g: bool) {
+    use crate::vmstat::{count_event, VmEvent};
+
+    let base = crate::direct_map_base();
+    let end = crate::direct_map_phys_end().min(crate::frame::phys_alloc_ceiling());
+    if base != 0 && va >= base && va - base < end {
+        let event = if from_1g {
+            VmEvent::DirectMapLevel3Split
+        } else {
+            VmEvent::DirectMapLevel2Split
+        };
+        count_event(event, 1);
+    }
 }
 
 #[cfg(target_arch = "aarch64")]

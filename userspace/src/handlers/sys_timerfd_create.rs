@@ -55,9 +55,14 @@ pub(crate) fn sys_timerfd_create(ctx: &mut dyn TrapContext) {
     let install_flags = if cloexec { crate::fd::FD_CLOEXEC } else { 0 };
     let status_flags = if nonblock { crate::fd::O_NONBLOCK } else { 0 };
 
+    let task = current_task_id();
+    // `anon_inode_getfile`.
+    if !fd::room_to_open(task, 1) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     let tfd = crate::io_mux::TimerFd::with_clockid(clockid);
     timerfd_arc_register(&tfd);
-    let task = current_task_id();
     let new_fd = match fd::install(
         task,
         crate::fd::FdEntry {

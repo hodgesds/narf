@@ -84,6 +84,8 @@ struct Entry {
     at: AtomicPtr<Location<'static>>,
     /// Its class, and the bits below.
     word: AtomicU32,
+    /// How many more locks of a [`SET`] are held.
+    more: AtomicUsize,
 }
 
 /// It was free, so its holder did not wait for it.
@@ -92,6 +94,9 @@ const ATTEMPT: u32 = 1 << 16;
 const HANDLER: u32 = 1 << 17;
 /// Interrupts were on when it was taken, or have been since.
 const EXPOSED: u32 = 1 << 18;
+/// It stands for all the locks of its class that the CPU holds ([`acquire_in_set`]).
+/// Its address is that of the first, or 0 once that one was let go.
+const SET: u32 = 1 << 19;
 
 /// A copy of an [`Entry`].
 #[derive(Clone, Copy)]
@@ -99,6 +104,7 @@ struct Held {
     lock: usize,
     at: Place,
     word: u32,
+    more: usize,
 }
 
 impl Held {
@@ -138,6 +144,7 @@ impl<const N: usize> HeldStack<N> {
                     lock: AtomicUsize::new(0),
                     at: AtomicPtr::new(ptr::null_mut()),
                     word: AtomicU32::new(0),
+                    more: AtomicUsize::new(0),
                 }
             }; N],
         }
@@ -171,6 +178,7 @@ impl<'a> View<'a> {
             lock: entry.lock.load(Ordering::Relaxed),
             at: place,
             word: entry.word.load(Ordering::Relaxed),
+            more: entry.more.load(Ordering::Relaxed),
         }
     }
 
@@ -182,6 +190,7 @@ impl<'a> View<'a> {
             .map_or(ptr::null_mut(), |at| ptr::from_ref(at).cast_mut());
         entry.at.store(place, Ordering::Relaxed);
         entry.word.store(held.word, Ordering::Relaxed);
+        entry.more.store(held.more, Ordering::Relaxed);
     }
 
     /// The locks held, the last taken first.
@@ -196,6 +205,9 @@ impl<'a> View<'a> {
     /// How many of them were made at the same place as `map`.
     fn made_with(self, map: &LockMap) -> u8 {
         let same = |held: &Held| {
+            if held.lock == 0 {
+                return false;
+            }
             // SAFETY: the address of the `LockMap` of a lock that is held, and
             // whose guard borrows it.
             let other = unsafe { &*(held.lock as *const LockMap) };
@@ -216,17 +228,66 @@ impl<'a> View<'a> {
         true
     }
 
-    /// Locks may be let go in any order.
+    /// Where the locks of `class` that were taken as a set stand.
+    fn set_of(self, class: u16) -> Option<usize> {
+        let is_set = |held: Held| held.is(SET) && held.class() == class;
+        (0..self.len()).rev().find(|&at| is_set(self.get(at)))
+    }
+
+    /// One more lock of the set that was taken last, if that is of `class`.
+    fn join(self, class: u16) -> bool {
+        let last = self.len().checked_sub(1);
+        let Some(at) = last.filter(|&at| self.set_of(class) == Some(at)) else {
+            return false;
+        };
+        let held = self.get(at);
+        let more = held.more + 1;
+        self.set(at, Held { more, ..held });
+        true
+    }
+
+    /// `map` is let go. Locks may be let go in any order.
+    fn release(self, map: &LockMap) -> bool {
+        let lock = map.address();
+        let single = |&at: &usize| !self.get(at).is(SET);
+        if self.find(lock).filter(single).is_some() {
+            return self.remove(lock);
+        }
+        let Some(at) = self.set_of(map.class.load(Ordering::Relaxed)) else {
+            return false;
+        };
+        let held = self.get(at);
+        let Some(more) = held.more.checked_sub(1) else {
+            self.remove_at(at);
+            return true;
+        };
+        // Its place may be another lock's by the time the rest is let go.
+        let first = if held.lock == lock { 0 } else { held.lock };
+        self.set(
+            at,
+            Held {
+                lock: first,
+                more,
+                ..held
+            },
+        );
+        true
+    }
+
     fn remove(self, lock: usize) -> bool {
         let Some(at) = self.find(lock) else {
             return false;
         };
+        self.remove_at(at);
+        true
+    }
+
+    fn remove_at(self, at: usize) {
         let depth = self.len();
         for next in at + 1..depth {
             self.set(next - 1, self.get(next));
         }
         self.depth.store(depth - 1, Ordering::Relaxed);
-        true
     }
 }
 
@@ -473,10 +534,28 @@ impl Checker {
             lock: map.address(),
             at: Some(by.at),
             word,
+            more: 0,
         };
         if !held.push(entry) {
             self.with_graph(|graph| self.full(graph, Kind::ManyHeld));
         }
+    }
+
+    /// `map` is waited for and taken as one of a set of its class.
+    fn take_in_set(&self, held: View<'_>, map: &LockMap, by: Caller) -> Result<(), Again> {
+        let class = self.class(map, 0);
+        if held.find(map.address()).is_none() && held.join(class) {
+            return Ok(());
+        }
+        self.before(held, map, 0, by)?;
+        let depth = held.len();
+        self.taken(held, map, 0, true, by);
+        if held.len() > depth {
+            let first = held.get(depth);
+            let word = first.word | SET;
+            held.set(depth, Held { word, ..first });
+        }
+        Ok(())
     }
 
     /// Interrupts come on with these locks held (`mark_held_locks`).
@@ -642,6 +721,19 @@ pub fn acquire(map: &LockMap, nest: u8) {
     }
 }
 
+/// [`acquire`] for one of a set of locks made at one place, held at the same time
+/// and however many. The first is checked as any lock is, and stands for all that
+/// follow it with nothing taken in between (Linux `held_lock::references`). The
+/// caller says with this that nobody who takes several of them takes them in
+/// another order. It takes them at `at`.
+#[track_caller]
+pub fn acquire_in_set(map: &LockMap, at: &'static Location<'static>) {
+    let checked = checking(|cpu, by| CHECKER.take_in_set(cpu.held.view(), map, by), at);
+    if let Some(Err(first)) = checked {
+        taken_again(map, first);
+    }
+}
+
 /// The lock is the caller's, who stays on this CPU until [`release`]. `waited`
 /// is whether [`before`] was called for it.
 #[track_caller]
@@ -658,7 +750,7 @@ pub fn release(map: &LockMap, irqs_on: bool) {
     // Not `checking`: what was taken before a pause may be let go in it.
     let none_held = on_cpu(|cpu, _, _| {
         let held = cpu.held.view();
-        held.remove(map.address());
+        held.release(map);
         if irqs_on && cpu.paused.load(Ordering::Relaxed) == 0 {
             CHECKER.exposed(held);
         }
@@ -671,7 +763,11 @@ pub fn release(map: &LockMap, irqs_on: bool) {
 
 /// Whether this CPU holds the lock.
 pub fn holds(map: &LockMap) -> bool {
-    on_cpu(|cpu, _, _| cpu.held.view().find(map.address()).is_some())
+    on_cpu(|cpu, _, _| {
+        let held = cpu.held.view();
+        held.find(map.address()).is_some()
+            || held.set_of(map.class.load(Ordering::Relaxed)).is_some()
+    })
 }
 
 /// How many locks made where this one is the CPU holds: the nesting level for the
@@ -684,6 +780,11 @@ pub fn chained(map: &LockMap) -> u8 {
 /// the sleeping locks `stack`.
 pub fn chained_sleeping(stack: &SleepingStack, map: &LockMap) -> u8 {
     on_cpu(|_, _, _| stack.view().made_with(map))
+}
+
+/// Whether the caller's stack, which has the sleeping locks `stack`, holds any.
+pub fn any_sleeping(stack: &SleepingStack) -> bool {
+    stack.view().len() != 0
 }
 
 /// The caller, whose stack holds the sleeping locks `stack`, is about to wait for

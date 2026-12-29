@@ -185,13 +185,13 @@ fn kswapd_spawn_workers(node: usize, want: usize) {
         }
         let tid = if worker == 0 {
             narf_scheduler::spawn_stackful_with_spec(
-                kswapd_kthread(node),
+                as_kswapd(kswapd_kthread(node)),
                 spec,
                 narf_scheduler::StackfulOptions::default(),
             )
         } else {
             narf_scheduler::spawn_stackful_with_spec(
-                kswapd_helper_kthread(node, worker),
+                as_kswapd(kswapd_helper_kthread(node, worker)),
                 spec,
                 narf_scheduler::StackfulOptions::default(),
             )
@@ -229,41 +229,56 @@ fn kswapd_resize_hook() {
     feature = "idt-selftest"
 )))]
 fn kswapd_reclaim_chunk(node: usize, worker: usize, workers: usize, chunk: usize) -> usize {
-    // Memalloc scope for the synchronous chunk only (never across the
-    // park/yield awaits): kswapd's own allocations may draw the reserve
-    // and must not request reclaim/OOM, wake kswapd, or compact.
-    let _scope = narf_memory::context::MemallocScope::reclaim();
-    // Split the chunk between anonymous (swap) and file-cache reclaim
-    // per `vm.swappiness`; both arms carry this node's ReclaimCtx
-    // (slice B) and run over this worker's hash partition (slice D).
-    let ctx = narf_memory::reclaim::ReclaimCtx::for_node(node, chunk);
-    let (anon_share, file_share) =
-        narf_memory::reclaim::split_reclaim_target(chunk, narf_memory::reclaim::swappiness());
-    let anon_freed = narf_memory::reclaim::reclaim_anon_pages_worker(
-        &ctx.with_target(anon_share),
-        worker,
-        workers,
-    );
-    let file_freed =
-        narf_memory::reclaim::try_to_free_worker(&ctx.with_target(file_share), worker, workers);
-    // Spill undershoot to the other source, same partition: whichever
-    // source undershot its share, redirect the shortfall to the other
-    // (swappiness=0 still swaps once the file cache is exhausted).
-    let mut spill = 0;
-    let file_short = file_share - file_freed.min(file_share);
-    if file_short > 0 {
-        spill += narf_memory::reclaim::reclaim_anon_pages_worker(
-            &ctx.with_target(file_short),
+    // kswapd's own allocations may draw the reserve
+    // and must not request reclaim/OOM, wake kswapd, or compact. What it waits for is
+    // what every allocation may wait for (`balance_pgdat`).
+    narf_memory::slowpath::as_reclaim(true, || {
+        // Split the chunk between anonymous (swap) and file-cache reclaim
+        // per `vm.swappiness`; both arms carry this node's ReclaimCtx
+        // (slice B) and run over this worker's hash partition (slice D).
+        let ctx = narf_memory::reclaim::ReclaimCtx::for_node(node, chunk);
+        let (anon_share, file_share) =
+            narf_memory::reclaim::split_reclaim_target(chunk, narf_memory::reclaim::swappiness());
+        let anon_freed = narf_memory::reclaim::reclaim_anon_pages_worker(
+            &ctx.with_target(anon_share),
             worker,
             workers,
         );
-    }
-    let anon_short = anon_share - anon_freed.min(anon_share);
-    if anon_short > 0 {
-        spill +=
-            narf_memory::reclaim::try_to_free_worker(&ctx.with_target(anon_short), worker, workers);
-    }
-    anon_freed.saturating_add(file_freed).saturating_add(spill)
+        let file_freed =
+            narf_memory::reclaim::try_to_free_worker(&ctx.with_target(file_share), worker, workers);
+        // Spill undershoot to the other source, same partition: whichever
+        // source undershot its share, redirect the shortfall to the other
+        // (swappiness=0 still swaps once the file cache is exhausted).
+        let mut spill = 0;
+        let file_short = file_share - file_freed.min(file_share);
+        if file_short > 0 {
+            spill += narf_memory::reclaim::reclaim_anon_pages_worker(
+                &ctx.with_target(file_short),
+                worker,
+                workers,
+            );
+        }
+        let anon_short = anon_share - anon_freed.min(anon_share);
+        if anon_short > 0 {
+            spill += narf_memory::reclaim::try_to_free_worker(
+                &ctx.with_target(anon_short),
+                worker,
+                workers,
+            );
+        }
+        anon_freed.saturating_add(file_freed).saturating_add(spill)
+    })
+}
+
+/// Everything a thread allocates that frees memory comes out of the reserve, and waits for
+/// nobody (`PF_MEMALLOC` of `kswapd` and `oom_reaper`).
+#[cfg(not(any(
+    feature = "kernel-test",
+    feature = "boot-smoke",
+    feature = "idt-selftest"
+)))]
+fn as_kswapd<F: core::future::Future>(thread: F) -> narf_memory::context::Scoped<F> {
+    narf_memory::context::scoped(narf_memory::context::AllocFlags::MEMALLOC, thread)
 }
 
 /// Claim-and-reclaim loop shared by leader and helpers for one
@@ -511,7 +526,8 @@ async fn kswapd_wait_for_writes(constraint: narf_memory::reclaim::Constraint, wr
 
 /// A round of reclaim was in vain, and tasks that can use the nodes of
 /// `constraint` alone still wait for memory: give pages time to be written, and
-/// after enough such rounds have a process killed (`__alloc_pages_may_oom`).
+/// after enough such rounds have a process killed (`__alloc_pages_may_oom`). With nobody
+/// left to kill for them the kernel panics; `waiter` is one of them, if there is any.
 #[cfg(not(any(
     feature = "kernel-test",
     feature = "boot-smoke",
@@ -519,8 +535,11 @@ async fn kswapd_wait_for_writes(constraint: narf_memory::reclaim::Constraint, wr
 )))]
 async fn kswapd_out_of_memory(
     constraint: narf_memory::reclaim::Constraint,
+    waiter: Option<u64>,
     retries: &mut narf_memory::oom::ReclaimRetries,
 ) {
+    use narf_memory::slowpath::{Request, Trouble};
+
     let short = narf_memory::reclaim::user_memory_is_short;
     let (unwritten, written) = narf_userspace::oom::unwritten_file_pages();
     let worth_it = narf_memory::reclaim::could_reclaim_enough(constraint, unwritten);
@@ -533,11 +552,14 @@ async fn kswapd_out_of_memory(
     // The OOM helper serializes policy across all node workers, then re-checks the
     // same predicate that refused the allocation. It reaps the selected victim
     // before another node may select one.
-    if let Some(pid) = narf_memory::oom::request_oom_relief_and_reap_if(constraint, short) {
-        let _ = writeln!(
-            console::Writer,
-            "  oom: Killed process pid={pid} to relieve memory pressure"
-        );
+    let request = Request {
+        task: waiter.unwrap_or(0),
+        ..Request::default()
+    };
+    let relief = narf_memory::oom::out_of_memory(constraint, request, || short(constraint));
+    reclaim_wait::say_if_killed(relief);
+    if relief == narf_memory::oom::Relief::NoVictim && waiter.is_some() {
+        narf_userspace::alloc_report::report(Trouble::Deadlock, request);
     }
     // Give the victim time to exit before the waiters try again (Linux
     // `schedule_timeout_killable(1)`).
@@ -583,7 +605,11 @@ async fn kswapd_kthread(node: usize) {
     // nodes that were short last.
     let mut bound_retries = narf_memory::oom::ReclaimRetries::new();
     let mut bound_to = Constraint::None;
+    let mut freed_nothing = false;
+    reclaim_wait::kswapd_runs();
     loop {
+        let settled = freed_nothing || narf_memory::reclaim::reclaim_goal_node(node) == 0;
+        let asleep_since = narf_time::monotonic_ns();
         // Park until the allocator signals work for THIS node. Register-then-
         // recheck closes the wake/park race (a wake between the swap and the
         // store still runs).
@@ -599,6 +625,8 @@ async fn kswapd_kthread(node: usize) {
             }
         })
         .await;
+        let slept = narf_time::monotonic_ns().saturating_sub(asleep_since);
+        narf_memory::reclaim::count_kswapd_sleep(settled, slept);
 
         // Consume explicit allocation-failure work once per wake. A request is
         // serviced even if the node is above its low watermark; allocation
@@ -650,6 +678,9 @@ async fn kswapd_kthread(node: usize) {
         // deficit until high. Gross eviction is not the stop condition because
         // compressed swap payload and metadata consume part of every batch.
         let mut balance_to_high = narf_memory::reclaim::under_low_watermark_node(node);
+        if explicit_remaining > 0 || balance_to_high {
+            narf_memory::vmstat::count_event(narf_memory::vmstat::VmEvent::Pageoutrun, 1);
+        }
         while pass < MAX_PASSES
             && (explicit_remaining > 0
                 || (balance_to_high && narf_memory::reclaim::reclaim_goal_node(node) > 0))
@@ -725,6 +756,9 @@ async fn kswapd_kthread(node: usize) {
         } else {
             request_ticket.and_then(|ticket| reclaim_wait::shortage_of_waiters(ticket, short))
         };
+        let waiter = |constraint| {
+            request_ticket.and_then(|ticket| reclaim_wait::waiter_for(ticket, constraint))
+        };
         match shortage {
             Some(Constraint::None) => {
                 if total_freed == 0 {
@@ -735,7 +769,8 @@ async fn kswapd_kthread(node: usize) {
                     total_freed = narf_memory::reclaim::reclaim_last_try(Constraint::None, 64);
                 }
                 if total_freed == 0 && short(Constraint::None) {
-                    kswapd_out_of_memory(Constraint::None, &mut retries).await;
+                    let waiter = waiter(Constraint::None);
+                    kswapd_out_of_memory(Constraint::None, waiter, &mut retries).await;
                 } else {
                     retries.restart();
                 }
@@ -744,7 +779,7 @@ async fn kswapd_kthread(node: usize) {
                 bound_to = constraint;
                 let freed = narf_memory::reclaim::reclaim_last_try(constraint, 64);
                 if freed == 0 && short(constraint) {
-                    kswapd_out_of_memory(constraint, &mut bound_retries).await;
+                    kswapd_out_of_memory(constraint, waiter(constraint), &mut bound_retries).await;
                 } else {
                     bound_retries.restart();
                 }
@@ -760,13 +795,15 @@ async fn kswapd_kthread(node: usize) {
                 if !short(bound_to) {
                     bound_retries.restart();
                 }
-                if oom_requested && total_freed == 0 {
-                    // Refused without a shortage that shows: the waiters try again,
-                    // but not without a pause.
+                if (oom_requested || short(Constraint::None)) && total_freed == 0 {
+                    // Refused without a shortage that shows, or by one for whom nobody is
+                    // killed: the waiters try again, but not without a pause.
                     narf_time::sleep_ms(1).await;
                 }
             }
         }
+        freed_nothing = total_freed == 0;
+
         // Complete only the allocation-pressure requests this cycle consumed.
         // A proactive/background cycle has no ticket and cannot wake a fault
         // that raced it; that request remains queued for the next cycle.
@@ -2728,6 +2765,13 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             // queues exist — `spawn` here, before `scheduler::init`, would panic.
             narf_memory::reclaim::set_kswapd_wake_hook(kswapd_wake);
             narf_memory::reclaim::set_limit_wait_hook(reclaim_wait::wait_at_limit);
+            let _ = narf_memory::direct_reclaim::set_in_place_hook(reclaim_wait::reclaim_in_place);
+            narf_filesystem::show_mem::note_present();
+            let _ = narf_memory::slowpath::install_waiter(Some(&reclaim_wait::KERNEL_MEMORY));
+            narf_memory::slowpath::install_reclaim_class(
+                &narf_scheduler::lock_order::RECLAIM_CLASS,
+            );
+            let _ = narf_memory::reclaim::set_make_room_hook(reclaim_wait::make_room_on_own_node);
             // Frees that cross a node back above its high watermark
             // wake its allocation waiters through deferred work.
             narf_lib::deferred_wake::set_work(
@@ -4389,6 +4433,16 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 let started = unsafe {
                     aarch64::smp::start_aps(psci.present, info.dtb_phys.map(|p| p.raw()))
                 };
+                narf_arch::aarch64::cache::settle_system_ctr();
+                // SAFETY: the DTB was validated by boot/aarch64.
+                let kdump =
+                    unsafe { aarch64::smp::is_kdump_kernel(info.dtb_phys.map(|p| p.raw())) };
+                if narf_memory::aarch64::cnp::settle(kdump) {
+                    let _ = writeln!(
+                        console::Writer,
+                        "  mmu: detected: Common not Private translations"
+                    );
+                }
                 let _ = writeln!(
                     console::Writer,
                     "  smp: started {} AP(s); {} CPU(s) online",
@@ -6634,6 +6688,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     narf_filesystem::install_caller_capable_hook(narf_userspace::handlers::caller_capable);
     narf_filesystem::install_in_group_hook(narf_userspace::handlers::caller_in_group_or_capable);
     narf_filesystem::install_caller_file_hook(narf_userspace::handlers::caller_file);
+    narf_userspace::commit_log::install();
+    if let Some(pages) = narf_boot::args().parse_value::<u64>("stack_guard_gap") {
+        narf_memory::set_stack_guard_gap(pages);
+    }
 
     // Run the kernel-test harness instead of the async demo when the
     // `kernel-test` feature is on. `run_all_and_exit` never returns.
@@ -6641,6 +6699,10 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
     {
         narf_scheduler::release_boot_tasks();
         narf_lib::sysctl::tcp::configure_for_tests();
+        // IPv4 and IPv6 hear of devices from here on. `install_all_hooks`, which
+        // does this on other boots, is behind this block.
+        cross_crate_init::start_net_events();
+        cross_crate_init::install_net_settings();
         // The application processors started their ticks before the TSC was
         // calibrated, from a fixed LAPIC count that is 160 us on QEMU: each
         // took over 6000 timer interrupts a second for the whole suite.
@@ -7087,7 +7149,11 @@ fn run_async_demo() -> ! {
         let mut spec = narf_scheduler::TaskSpec::kernel_any();
         spec.affinity.preferred = Some(narf_scheduler::affinity::CpuId(cpu));
         let tid = narf_scheduler::spawn_stackful_with_spec(
-            rcu_reclaim_kthread(worker),
+            // What it frees may be what the others wait for.
+            narf_memory::context::scoped(
+                narf_memory::context::AllocFlags::NO_WAIT,
+                rcu_reclaim_kthread(worker),
+            ),
             spec,
             narf_scheduler::StackfulOptions::default(),
         );
@@ -7103,7 +7169,7 @@ fn run_async_demo() -> ! {
     // keep a victim's memory. The kswapd workers make the same `reap_all` pass
     // on their CPUs, and `reap_all` lets one pass run at a time.
     let oom_reaper_tid = narf_scheduler::spawn_stackful_with_spec(
-        oom_reaper_kthread(),
+        as_kswapd(oom_reaper_kthread()),
         narf_scheduler::TaskSpec::kernel_any(),
         narf_scheduler::StackfulOptions::default(),
     );

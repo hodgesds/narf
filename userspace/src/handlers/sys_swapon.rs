@@ -193,7 +193,8 @@ pub(crate) fn sys_swapon(ctx: &mut dyn TrapContext) {
     });
 }
 
-/// `try_to_unuse`: read every page of the area back into memory. The area
+/// `try_to_unuse`: read every page of the area back into memory, and then free
+/// the slots that only the swap cache still has. The area
 /// takes no new ones meanwhile. A page in transit, or of an address space
 /// that is being set up or torn down, is found by a later round.
 fn unuse(swap_type: u8) -> Result<(), i64> {
@@ -228,12 +229,15 @@ fn unuse(swap_type: u8) -> Result<(), i64> {
                         }
                         let _ = poll_blocking(narf_scheduler::narf_time::sleep_ms(1));
                     }
-                    Err(SwapError::BackendFull) => return Err(EIO),
+                    // Somebody reads it right now.
+                    Err(SwapError::Busy) => {}
+                    Err(SwapError::Io | SwapError::BackendFull) => return Err(EIO),
                     Err(_) => return Err(ENOMEM),
                 }
                 cond_resched();
             }
         }
+        narf_memory::swap_cache::release_area(swap_type);
         if narf_memory::swap_area_used(swap_type).is_none_or(|used| used == 0) {
             return Ok(());
         }
@@ -256,7 +260,10 @@ fn swapoff(name: u64) -> Result<(), i64> {
     // `security_vm_enough_memory_mm(current->mm, p->pages)`, given back at once: the
     // area does not count any more.
     let total_vm = crate::active_user_as().map(|aspace| aspace.total_vm());
-    if !narf_memory::commit::still_enough(total_vm) {
+    let area = (narf_memory::swap_area_descs().iter())
+        .find(|area| area.swap_type == swap_type)
+        .and_then(|area| area.capacity_pages);
+    if !narf_memory::commit::still_enough(area.unwrap_or(0), total_vm) {
         narf_memory::set_swap_area_writable(swap_type, true);
         return Err(ENOMEM);
     }

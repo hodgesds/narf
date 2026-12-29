@@ -152,6 +152,12 @@ pub struct Protection {
     execute_only: Option<u8>,
     /// `RLIMIT_DATA`, soft and hard, for what the call makes writable.
     data: (u64, u64),
+    /// `RLIMIT_AS`.
+    address_space: u64,
+    /// Each mapping that may be executed becomes executable (`READ_IMPLIES_EXEC`).
+    implies_exec: bool,
+    /// Nobody showed a capability for memory that is written and then executed.
+    without_jit: bool,
 }
 
 impl From<RegionPerms> for Protection {
@@ -161,6 +167,9 @@ impl From<RegionPerms> for Protection {
             key: None,
             execute_only: None,
             data: (u64::MAX, u64::MAX),
+            address_space: u64::MAX,
+            implies_exec: false,
+            without_jit: false,
         }
     }
 }
@@ -185,6 +194,21 @@ impl Protection {
         }
     }
 
+    /// `RLIMIT_AS` of the caller, `bytes`. The call adds nothing to it, but a mapping
+    /// that would not fit a second time is not held to `RLIMIT_DATA`
+    /// (`mprotect_fixup`: "&& may_expand_vm(mm, &old_vma_flags, nrpages)").
+    pub fn with_address_space_limit(self, bytes: u64) -> Self {
+        Self {
+            address_space: bytes,
+            ..self
+        }
+    }
+
+    /// Whether `bytes` of mappings in all stay within `RLIMIT_AS`.
+    pub(crate) fn address_space_holds(&self, bytes: u64) -> bool {
+        bytes >> 12 <= self.address_space >> 12
+    }
+
     pub(crate) fn bounds_data(&self) -> bool {
         self.data.0 != u64::MAX
     }
@@ -197,8 +221,46 @@ impl Protection {
         }
     }
 
+    /// With `implied`, give execution too to each mapping that may have it
+    /// (`do_mprotect_pkey`: "Does the application expect PROT_READ to imply PROT_EXEC").
+    pub fn with_implied_exec(self, implied: bool) -> Self {
+        Self {
+            implies_exec: implied,
+            ..self
+        }
+    }
+
+    /// The caller has no `Cap<Jit, Grant>`.
+    pub(crate) fn without_jit(self) -> Self {
+        Self {
+            without_jit: true,
+            ..self
+        }
+    }
+
+    /// The access that was asked for. A mapping may get execution on top of it
+    /// ([`Self::prot_for`]).
     pub fn prot(&self) -> RegionPerms {
         self.prot
+    }
+
+    /// The access that a mapping with `old` gets.
+    pub fn prot_for(&self, old: RegionPerms) -> RegionPerms {
+        if self.implies_exec && old.may(RegionPerms::EXEC) {
+            self.prot | RegionPerms::EXEC
+        } else {
+            self.prot
+        }
+    }
+
+    /// Whether the execution that is implied for a mapping with `old` needs a capability
+    /// that the caller did not show. Which mappings get it is known only where they
+    /// change, so it is asked there.
+    pub(crate) fn needs_jit(&self, old: RegionPerms) -> bool {
+        self.implies_exec
+            && self.without_jit
+            && crate::wx::classify_mprotect(old.prot_only(), self.prot_for(old))
+                != crate::wx::WxTransition::Allow
     }
 
     /// `__arch_override_mprotect_pkey`.
@@ -222,7 +284,7 @@ impl Protection {
     /// The flags of a mapping that had `old`.
     pub(crate) fn of(&self, old: RegionPerms) -> RegionPerms {
         let others = RegionPerms(old.0 & !RegionPerms::PROT_MASK.0);
-        let mut new = (others | self.prot).with_pkey(self.key_of(old));
+        let mut new = (others | self.prot_for(old)).with_pkey(self.key_of(old));
         // `mprotect_fixup`: one that becomes writable counts in `vm_committed_as`
         // from then on, unless it was writable and did not.
         if new.accountable() && !old.contains(RegionPerms::WRITE) {

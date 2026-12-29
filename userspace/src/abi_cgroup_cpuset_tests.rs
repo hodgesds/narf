@@ -8,7 +8,9 @@
 use alloc::string::ToString;
 use core::ffi::CStr;
 
-use narf_filesystem::cgroupfs::{attach_by_path, attach_to_root, task_exited, thread_exited};
+use narf_filesystem::cgroupfs::{
+    attach_by_path, attach_to_root, task_exited, task_released, thread_exited,
+};
 use narf_scheduler::{CpuId, CpuSet, TaskId};
 
 use crate::abi_test_support::*;
@@ -63,6 +65,7 @@ fn clone3(flags: u64, cgroup: u64) -> Result<(u64, u64), &'static str> {
 fn forget(id: u64, task: u64) {
     thread_exited(id);
     task_exited(id);
+    task_released(id);
     narf_scheduler::clear_task_mems_allowed(task);
     crate::fd::detach(task);
     crate::handlers::__test_fs_release(task);
@@ -129,6 +132,7 @@ fn smoke_abi_cgroup_cpuset_holds_what_clone_makes() -> TestResult {
         narf_scheduler::__reset_queues_for_test();
         crate::handlers::__test_thread_group_live_reset();
         task_exited(FAKE_TASK);
+        task_released(FAKE_TASK);
         narf_scheduler::clear_task_mems_allowed(FAKE_TASK);
         let _ = call_rmdir(DIR.as_ptr() as u64);
         let _ = write(CONTROL, "-cpuset");

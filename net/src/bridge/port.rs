@@ -71,11 +71,11 @@ pub const IFLA_BRPORT_NEIGH_FORWARD_GRAT: u16 = 45;
 pub(super) const BR_HAIRPIN_MODE: u32 = 1 << 0;
 pub(super) const BR_BPDU_GUARD: u32 = 1 << 1;
 pub(super) const BR_ROOT_BLOCK: u32 = 1 << 2;
-/// Without effect here: a leave always ends the membership at once.
 pub(super) const BR_MULTICAST_FAST_LEAVE: u32 = 1 << 3;
 pub(super) const BR_LEARNING: u32 = 1 << 5;
 pub(super) const BR_FLOOD: u32 = 1 << 6;
 pub(super) const BR_MCAST_FLOOD: u32 = 1 << 11;
+pub(super) const BR_MULTICAST_TO_UNICAST: u32 = 1 << 12;
 pub(super) const BR_BCAST_FLOOD: u32 = 1 << 14;
 pub(super) const BR_ISOLATED: u32 = 1 << 16;
 
@@ -88,29 +88,29 @@ const FLAGS: &[(u16, u32)] = &[
     (IFLA_BRPORT_LEARNING, BR_LEARNING),
     (IFLA_BRPORT_UNICAST_FLOOD, BR_FLOOD),
     (IFLA_BRPORT_MCAST_FLOOD, BR_MCAST_FLOOD),
+    (IFLA_BRPORT_MCAST_TO_UCAST, BR_MULTICAST_TO_UNICAST),
     (IFLA_BRPORT_BCAST_FLOOD, BR_BCAST_FLOOD),
     (IFLA_BRPORT_ISOLATED, BR_ISOLATED),
 ];
 
-/// `MDB_RTR_TYPE_TEMP_QUERY` and `BR_MCAST_DEFAULT_EHT_HOSTS_LIMIT`.
-const MULTICAST_ROUTER: u8 = 1;
-const EHT_HOSTS_LIMIT: u32 = 512;
+/// What `br_setport` changes of the port's `multicast_ctx`, in its order.
+const MULTICAST: [u16; 3] = [
+    IFLA_BRPORT_MULTICAST_ROUTER,
+    IFLA_BRPORT_MCAST_EHT_HOSTS_LIMIT,
+    IFLA_BRPORT_MCAST_MAX_GROUPS,
+];
 
 /// The options NARF's bridge does not have, each with Linux's default: that
 /// one can be set, another value is refused.
 const FIXED: &[(u16, u32)] = &[
     (IFLA_BRPORT_PROXYARP, 0),
     (IFLA_BRPORT_PROXYARP_WIFI, 0),
-    (IFLA_BRPORT_MULTICAST_ROUTER, MULTICAST_ROUTER as u32),
-    (IFLA_BRPORT_MCAST_TO_UCAST, 0),
     (IFLA_BRPORT_VLAN_TUNNEL, 0),
     (IFLA_BRPORT_GROUP_FWD_MASK, 0),
     (IFLA_BRPORT_NEIGH_SUPPRESS, 0),
     (IFLA_BRPORT_BACKUP_PORT, 0),
-    (IFLA_BRPORT_MCAST_EHT_HOSTS_LIMIT, EHT_HOSTS_LIMIT),
     (IFLA_BRPORT_LOCKED, 0),
     (IFLA_BRPORT_MAB, 0),
-    (IFLA_BRPORT_MCAST_MAX_GROUPS, 0),
     (IFLA_BRPORT_NEIGH_VLAN_SUPPRESS, 0),
     (IFLA_BRPORT_BACKUP_NHID, 0),
     (IFLA_BRPORT_NEIGH_FORWARD_GRAT, 0),
@@ -305,6 +305,8 @@ fn br_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
     let dev = info.dev;
     match event {
         nn::NETDEV_UP | nn::NETDEV_CHANGE | nn::NETDEV_DOWN => carrier_check(dev.uid),
+        // "Forbid underlying device to change its type."
+        nn::NETDEV_PRE_TYPE_CHANGE if port_names(dev.uid).is_some() => return nn::NOTIFY_BAD,
         nn::NETDEV_PRE_CHANGEADDR => {
             let bridge = port_names(dev.uid).and_then(|(bridge, ..)| iface::lookup(&bridge));
             let bridge = bridge.filter(|b| b.addr_assign_type != NET_ADDR_SET);
@@ -312,6 +314,11 @@ fn br_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
                 if let Err(e) = iface::netif_pre_changeaddr(&bridge, addr) {
                     return nn::notifier_from_errno(-e);
                 }
+            }
+        }
+        nn::NETDEV_FEAT_CHANGE => {
+            if let Some((bridge, ..)) = port_names(dev.uid) {
+                super::recompute_features(&bridge);
             }
         }
         nn::NETDEV_CHANGEADDR if is_bridge_master(&dev.name) => {
@@ -363,14 +370,23 @@ pub(super) fn slave_changelink(bridge: &str, port: &str, raw: &[u8]) -> Result<(
 /// `br_setport` for device `port`, a port of `bridge`, which it returns.
 pub(super) fn set(bridge: &str, port: &str, tb: &BTreeMap<u16, u32>) -> Result<DevUid, i32> {
     let dev = iface::lookup(port).ok_or(ENODEV)?;
-    let fdb = stp::with(
+    let (fdb, mdb) = stp::with(
         |b| b.name == bridge,
-        |stp| set_port(stp, &dev, tb).map(|()| stp.br.fdb.clone()),
+        |stp| set_port(stp, &dev, tb).map(|()| (stp.br.fdb.clone(), stp.br.mdb.clone())),
     )
     .ok_or(ENODEV)??;
     if tb.contains_key(&IFLA_BRPORT_FLUSH) {
         // `br_fdb_cleanup_by_dst`.
-        fdb.retain(|e| e.is_static || e.dst != dev.uid);
+        let gone = super::gone_from(bridge);
+        fdb.retain(|e| e.is_static || e.dst != dev.uid, gone);
+    }
+    let settings = MULTICAST
+        .iter()
+        .filter_map(|kind| Some((*kind, *tb.get(kind)?)));
+    for (kind, value) in settings {
+        let done = mdb.configure_port(dev.uid, kind, value);
+        mdb.settle();
+        done?;
     }
     Ok(dev.uid)
 }
@@ -380,6 +396,7 @@ pub(super) fn fill_slave_info(bridge: &str, port: &str) -> Option<Vec<u8>> {
     let dev = iface::lookup(port)?;
     let bridge = bridge_by_name(bridge)?;
     let port = bridge.ports.iter().find(|p| p.uid == dev.uid)?;
+    let multicast = bridge.mdb.port_settings(dev.uid)?;
     let now = stp::now_ms();
     let mut out = Vec::new();
     let put_u8 = |out: &mut Vec<u8>, kind: u16, val: u8| put_attr(out, kind, &[val]);
@@ -405,7 +422,6 @@ pub(super) fn fill_slave_info(bridge: &str, port: &str) -> Option<Vec<u8>> {
     for (kind, val) in [
         (IFLA_BRPORT_PROXYARP, 0),
         (IFLA_BRPORT_PROXYARP_WIFI, 0),
-        (IFLA_BRPORT_MCAST_TO_UCAST, 0),
         (
             IFLA_BRPORT_TOPOLOGY_CHANGE_ACK,
             u8::from(port.topology_change_ack),
@@ -419,7 +435,7 @@ pub(super) fn fill_slave_info(bridge: &str, port: &str) -> Option<Vec<u8>> {
         (IFLA_BRPORT_MAB, 0),
         (IFLA_BRPORT_NEIGH_VLAN_SUPPRESS, 0),
         (IFLA_BRPORT_NEIGH_FORWARD_GRAT, 0),
-        (IFLA_BRPORT_MULTICAST_ROUTER, MULTICAST_ROUTER),
+        (IFLA_BRPORT_MULTICAST_ROUTER, multicast.router),
     ] {
         put_u8(&mut out, kind, val);
     }
@@ -431,13 +447,10 @@ pub(super) fn fill_slave_info(bridge: &str, port: &str) -> Option<Vec<u8>> {
         put_attr(&mut out, kind, &stp::timer_value(timer, now).to_ne_bytes());
     }
     for (kind, val) in [
-        (IFLA_BRPORT_MCAST_EHT_HOSTS_LIMIT, EHT_HOSTS_LIMIT),
-        (IFLA_BRPORT_MCAST_EHT_HOSTS_CNT, 0),
-        (
-            IFLA_BRPORT_MCAST_N_GROUPS,
-            bridge.mdb.joined(port.uid) as u32,
-        ),
-        (IFLA_BRPORT_MCAST_MAX_GROUPS, 0),
+        (IFLA_BRPORT_MCAST_EHT_HOSTS_LIMIT, multicast.hosts_max),
+        (IFLA_BRPORT_MCAST_EHT_HOSTS_CNT, multicast.hosts),
+        (IFLA_BRPORT_MCAST_N_GROUPS, multicast.groups),
+        (IFLA_BRPORT_MCAST_MAX_GROUPS, multicast.groups_max),
     ] {
         put_u32(&mut out, kind, val);
     }
@@ -503,10 +516,11 @@ mod kernel_smoke {
     use narf_lib::sync::IrqSafeSpinLock;
 
     use super::super::{
-        add_port, adopt_address, br_handle_frame, bridge_dellink, fdb_dump, forward,
-        BRIDGE_LINK_OPS, BR_STATE_BLOCKING, BR_STATE_FORWARDING, BR_STATE_LEARNING,
-        BR_STATE_LISTENING, EBUSY, IFLA_BR_FORWARD_DELAY, IFLA_BR_GROUP_FWD_MASK,
-        IFLA_BR_HELLO_TIME, IFLA_BR_MAX_AGE, IFLA_BR_ROOT_ID, IFLA_BR_ROOT_PORT, IFLA_BR_STP_STATE,
+        add_port, adopt_address, br_handle_frame, bridge_changelink, bridge_dellink, fdb_dump,
+        forward, BRIDGE_LINK_OPS, BR_STATE_BLOCKING, BR_STATE_FORWARDING, BR_STATE_LEARNING,
+        BR_STATE_LISTENING, EBUSY, IFLA_BR_FORWARD_DELAY, IFLA_BR_GC_TIMER, IFLA_BR_GROUP_ADDR,
+        IFLA_BR_GROUP_FWD_MASK, IFLA_BR_HELLO_TIME, IFLA_BR_MAX_AGE, IFLA_BR_MULTI_BOOLOPT,
+        IFLA_BR_ROOT_ID, IFLA_BR_ROOT_PORT, IFLA_BR_STP_STATE,
     };
     use super::*;
     use crate::netlink_route as rt;
@@ -646,8 +660,13 @@ mod kernel_smoke {
     /// `port` receives a BPDU that names [`ROOT`] as root and sender, by its
     /// port `from`: one second old, with the default times.
     fn hear(port: &str, from: u8) -> Result<(), &'static str> {
+        hear_at(&stp::GROUP_ADDR, port, from)
+    }
+
+    /// [`hear`], with the address `group` as its destination.
+    fn hear_at(group: &[u8; 6], port: &str, from: u8) -> Result<(), &'static str> {
         let mut bpdu = [0u8; 60];
-        bpdu[..6].copy_from_slice(&stp::GROUP_ADDR);
+        bpdu[..6].copy_from_slice(group);
         bpdu[6..12].copy_from_slice(&ROOT[2..]);
         bpdu[13] = 38;
         bpdu[14..17].copy_from_slice(&[0x42, 0x42, 0x03]);
@@ -694,7 +713,7 @@ mod kernel_smoke {
         frame[12..14].copy_from_slice(&[0x88, 0xb5]);
         *TX0.lock() = 0;
         *TX1.lock() = 0;
-        let _ = forward(&bridge, &frame, ingress, crate::TxMeta::plain());
+        let _ = forward(&bridge, &frame, ingress, crate::TxMeta::plain(), None);
         let first = *TX0.lock();
         Ok((first, *TX1.lock()))
     }
@@ -755,6 +774,195 @@ mod kernel_smoke {
         let result = changelink.map_or(Err(-1), |change| change(BRIDGE, Some(&data)));
         result.err().unwrap_or(0)
     }
+
+    /// `group_addr_store`, `br_stp_rcv`: the address of BPDUs can be another link-local one,
+    /// in sysfs and by netlink.
+    fn a_bridge_has_another_group_address() -> TestResult {
+        use crate::bridge::{bridge_sysfs_show as show, bridge_sysfs_store as store};
+        const OTHER: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0x0d];
+        result((|| {
+            setup()?;
+            set_stp(1)?;
+            for refused in [
+                &b"01:80:c2:00:00:02"[..],
+                b"01:80:c2:00:00:10",
+                b"01:80:c2:00:00:0",
+                b"01-80-c2-00-00-0d",
+            ] {
+                if store(BRIDGE, "group_addr", refused) != Err(EINVAL) {
+                    return Err("an address that BPDUs cannot have is taken");
+                }
+            }
+            if store(BRIDGE, "group_addr", b"01:80:c2:00:00:0d\n") != Ok(())
+                || show(BRIDGE, "group_addr").as_deref() != Some("01:80:c2:00:00:0d\n")
+                || get_bridge(IFLA_BR_GROUP_ADDR)? != OTHER
+            {
+                return Err("group_addr is not set");
+            }
+            hear(P0, 5)?;
+            let own = get_bridge(IFLA_BR_ROOT_ID)?;
+            hear_at(&OTHER, P0, 5)?;
+            if own == ROOT || get_bridge(IFLA_BR_ROOT_ID)? != ROOT {
+                return Err("BPDUs do not go by group_addr");
+            }
+            let mut data = Vec::new();
+            put_attr(&mut data, IFLA_BR_GROUP_ADDR, &stp::GROUP_ADDR);
+            bridge_changelink(BRIDGE, Some(&data)).map_err(|_| "IFLA_BR_GROUP_ADDR")?;
+            if get_bridge(IFLA_BR_GROUP_ADDR)? != stp::GROUP_ADDR {
+                return Err("IFLA_BR_GROUP_ADDR does nothing");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", a_bridge_has_another_group_address);
+
+    /// `br_boolopt_multi_toggle`, `__br_handle_local_finish`: with `no_linklocal_learn` the
+    /// senders of link-local frames are not learned. Options that no bridge has are refused.
+    fn link_local_senders_are_not_learned() -> TestResult {
+        use crate::bridge::{bridge_sysfs_show as show, bridge_sysfs_store as store};
+        result((|| {
+            setup()?;
+            let is_learned = |station: u8| -> Result<bool, &'static str> {
+                let mut frame = [0u8; 60];
+                frame[..6].copy_from_slice(&[0x01, 0x80, 0xc2, 0, 0, 0x0e]);
+                frame[6..12].copy_from_slice(&[0x02, 0, 0, 0xfe, 4, station]);
+                receive(P0, &mut frame)?;
+                let table = fdb_dump(BRIDGE);
+                Ok(table.iter().any(|(mac, ..)| mac[..] == frame[6..12]))
+            };
+            let by_default = is_learned(1)?;
+            if store(BRIDGE, "no_linklocal_learn", b"1\n") != Ok(()) || is_learned(2)? {
+                return Err("no_linklocal_learn does nothing");
+            }
+            // The value of the first option, and which options there are.
+            let shown = show(BRIDGE, "no_linklocal_learn");
+            if shown.as_deref() != Some("1\n")
+                || get_bridge(IFLA_BR_MULTI_BOOLOPT)?[..4] != 1u32.to_ne_bytes()
+                || get_bridge(IFLA_BR_MULTI_BOOLOPT)?[4..] != 0x1fu32.to_ne_bytes()
+            {
+                return Err("no_linklocal_learn is not told of");
+            }
+            let set = |values: u32, mask: u32| {
+                let mut options = Vec::from(values.to_ne_bytes());
+                options.extend_from_slice(&mask.to_ne_bytes());
+                let mut data = Vec::new();
+                put_attr(&mut data, IFLA_BR_MULTI_BOOLOPT, &options);
+                bridge_changelink(BRIDGE, Some(&data))
+            };
+            if set(0, 1 << 5) != Err(EINVAL) || set(2, 2) != Err(EOPNOTSUPP) || set(0, 3) != Ok(())
+            {
+                return Err("wrong options are taken, or right ones are not");
+            }
+            if !by_default || !is_learned(3)? {
+                return Err("the sender of a link-local frame is not learned");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", link_local_senders_are_not_learned);
+
+    /// `br_fdb_fillbuf`, `gc_timer_show`: the forwarding table in whole entries of 16 bytes,
+    /// first the addresses of the ports, and the time until the next look at old ones.
+    fn a_bridge_shows_its_forwarding_table() -> TestResult {
+        use crate::bridge::{bridge_sysfs_forward as forward, bridge_sysfs_show as show};
+        result((|| {
+            setup()?;
+            if !learns(9)? {
+                return Err("the port does not learn");
+            }
+            let mut table = [0xffu8; 72];
+            if forward(BRIDGE, 0, &mut table) != Ok(48) {
+                return Err("the table has not the two ports and the station");
+            }
+            let entry = |n: usize| (&table[n * 16..][..8], &table[n * 16 + 12..][..4]);
+            for (n, start) in [
+                [0x02, 0, 0, 0xfe, 0, 1, 1, 1],
+                [0x02, 0, 0, 0xfe, 0, 2, 2, 1],
+                [0x02, 0, 0, 0xfe, 2, 9, 1, 0],
+            ]
+            .iter()
+            .enumerate()
+            {
+                if entry(n) != (&start[..], &[0; 4][..]) {
+                    return Err("an entry has not the layout of struct __fdb_entry");
+                }
+            }
+            let mut rest = [0; 40];
+            if forward(BRIDGE, 32, &mut rest) != Ok(16)
+                || rest[..8] != table[32..40]
+                || forward(BRIDGE, 48, &mut rest) != Ok(0)
+                || forward(BRIDGE, 8, &mut rest) != Err(EINVAL)
+            {
+                return Err("the table is not read on in whole entries");
+            }
+            // At most the ageing time, 300 seconds, in USER_HZ.
+            let timer = show(BRIDGE, "gc_timer");
+            let left = timer.and_then(|text| text.trim_end().parse::<u64>().ok());
+            if left.is_none_or(|left| left > 30_000) || get_bridge(IFLA_BR_GC_TIMER)?.len() != 8 {
+                return Err("gc_timer does not say when addresses leave");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", a_bridge_shows_its_forwarding_table);
+
+    /// `fdb_notify`: listeners hear of a station that the bridge learns, that moves to another
+    /// port, and that is gone, as it was not seen for long or by a flush.
+    fn changes_of_the_forwarding_table_are_told() -> TestResult {
+        use crate::ipv6_conf_tests::{attr, told};
+        /// `RTNLGRP_NEIGH`.
+        const GROUP: u32 = 1 << 2;
+        const SOURCE: [u8; 6] = [0x02, 0, 0, 0xfe, 2, 11];
+        result((|| {
+            setup()?;
+            let number = |name: &str| iface::ifindex_of(name).ok_or("a device is gone");
+            let (first, second) = (number(P0)?, number(P1)?);
+            let master = number(BRIDGE)?.to_ne_bytes();
+            // The type, the state and the port of each message about the station.
+            let hear = |happens: &dyn Fn()| -> Vec<(u8, u8, u32)> {
+                let messages = told(0, GROUP, happens);
+                let of_it = messages.iter().filter(|m| {
+                    attr(m, 12, 2) == Some(&SOURCE[..]) && attr(m, 12, 9) == Some(&master[..])
+                });
+                of_it
+                    .map(|m| {
+                        let port = u32::from_ne_bytes([m[20], m[21], m[22], m[23]]);
+                        (m[4], m[24], port)
+                    })
+                    .collect()
+            };
+            let comes = |port: &str| {
+                let mut frame = [0u8; 60];
+                frame[..6].copy_from_slice(&STATION);
+                frame[6..12].copy_from_slice(&SOURCE);
+                frame[12..14].copy_from_slice(&[0x88, 0xb5]);
+                let _ = receive(port, &mut frame);
+            };
+            // Seen again on the same port, it is no news.
+            if hear(&|| comes(P0)) != [(28, 2, first)] || !hear(&|| comes(P0)).is_empty() {
+                return Err("listeners do not hear once of a station that is learned");
+            }
+            if hear(&|| comes(P1)) != [(28, 2, second)] {
+                return Err("listeners do not hear of a station that has moved");
+            }
+            let later = narf_scheduler::narf_time::monotonic_ns() + 1_000_000_000_000;
+            let looks = || {
+                let _ = crate::bridge::gc_pass(later);
+            };
+            if hear(&looks) != [(29, 4, second)] {
+                return Err("listeners do not hear of a station that was not seen for long");
+            }
+            comes(P0);
+            let flushes = || {
+                let _ = crate::bridge::bridge_sysfs_store(BRIDGE, "flush", b"1\n");
+            };
+            if hear(&flushes) != [(29, 2, first)] {
+                return Err("listeners do not hear of a flush");
+            }
+            Ok(())
+        })())
+    }
+    kernel_test_in!("net/bridge", changes_of_the_forwarding_table_are_told);
 
     /// Whether the bridge learns a station the first port hears.
     fn learns(station: u8) -> Result<bool, &'static str> {

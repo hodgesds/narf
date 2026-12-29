@@ -37,6 +37,7 @@ use crate::tcb_map::{list_locked, ArenaString, TcbMap};
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard, OnceLock};
 use narf_lib::tcb_arena::{TcbBox, TcbVec};
+use narf_memory::kmem::{KernelCharge, KernelItem};
 
 use crate::posix_acl::{
     AclType, PosixAcl, XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT,
@@ -256,7 +257,7 @@ fn memparse(value: &str) -> Result<(u64, &str), FsError> {
 
 /// `memparse` for an option that must consume its whole value — Linux's
 /// `size = memparse(...); if (*rest) goto bad_value;`.
-fn memparse_exact(value: &str) -> Result<u64, FsError> {
+pub(crate) fn memparse_exact(value: &str) -> Result<u64, FsError> {
     let (parsed, rest) = memparse(value)?;
     rest.is_empty()
         .then_some(parsed)
@@ -848,8 +849,13 @@ impl MemSuper {
     }
 
     /// `shmem_reserve_inode` then `dquot_alloc_inode`: ENOSPC when the
-    /// mount's inode space is exhausted, EDQUOT when the owner's is.
+    /// mount's inode space is exhausted, EDQUOT when the owner's is. So is
+    /// ENOSPC without memory for the inode (`__shmem_get_inode`).
     fn reserve_inode(self: &Arc<Self>, uid: u32, gid: u32) -> Result<InodeLease, FsError> {
+        // `shmem_alloc_inode`.
+        let bytes = core::mem::size_of::<MemFile>() as u64;
+        let memory =
+            KernelCharge::waiting(KernelItem::SlabUnreclaimable, bytes).ok_or(FsError::NoSpace)?;
         self.reserve_ispace(BOGO_INODE_SIZE)?;
         if self.quota_active.load(Ordering::Acquire) {
             let mut quotas = self.quotas.lock();
@@ -864,6 +870,7 @@ impl MemSuper {
             uid: AtomicU32::new(uid),
             gid: AtomicU32::new(gid),
             xattr_space: AtomicU64::new(0),
+            _memory: memory,
         })
     }
 
@@ -1196,6 +1203,8 @@ struct InodeLease {
     /// runs from `shmem_evict_inode` for files, directories, symlinks and
     /// special nodes alike.
     xattr_space: AtomicU64,
+    /// `shmem_inode_cachep`: the memory cgroup of the task that made the inode.
+    _memory: KernelCharge,
 }
 
 impl InodeLease {
@@ -1806,6 +1815,8 @@ impl FilePage {
         unsafe {
             core::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr().add(within), src.len());
         }
+        // `shmem_write_end`, `flush_dcache_folio`: the bytes may be instructions.
+        narf_memory::icache::flush_dcache_page(self.frame.start_address());
     }
 
     /// Zero `[within, within + len)` of the page.
@@ -1815,6 +1826,7 @@ impl FilePage {
         unsafe {
             core::ptr::write_bytes(self.ptr().add(within), 0, len);
         }
+        narf_memory::icache::flush_dcache_page(self.frame.start_address());
     }
 }
 
@@ -2510,6 +2522,10 @@ impl fmt::Debug for MemFile {
 }
 
 impl FileOps for MemFile {
+    fn inode_is_charged(&self) -> bool {
+        true
+    }
+
     fn splice_read_page(
         &self,
         offset: u64,
@@ -2953,6 +2969,11 @@ impl FileOps for MemFile {
         true
     }
 
+    /// `ramfs_mmu_get_unmapped_area`.
+    fn chooses_mmap_address(&self) -> bool {
+        self._inode_lease.superblock.kind == MemFsKind::Ramfs
+    }
+
     fn is_shmem(&self) -> bool {
         true
     }
@@ -3063,6 +3084,10 @@ impl fmt::Debug for MemSymlink {
 }
 
 impl FileOps for MemSymlink {
+    fn inode_is_charged(&self) -> bool {
+        true
+    }
+
     fn inode_flags(&self) -> u32 {
         self.iflags
     }
@@ -3194,6 +3219,10 @@ impl fmt::Debug for MemSpecial {
 }
 
 impl FileOps for MemSpecial {
+    fn inode_is_charged(&self) -> bool {
+        true
+    }
+
     /// `chrdev_open`: no driver has the number of a whiteout, 0/0.
     fn open_instance_checked(&self, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
         if self.rdev == 0 {
@@ -3339,6 +3368,10 @@ struct MemFifo {
 }
 
 impl FileOps for MemFifo {
+    fn inode_is_charged(&self) -> bool {
+        true
+    }
+
     fn inode_flags(&self) -> u32 {
         self.iflags
     }
@@ -3814,7 +3847,7 @@ fn drop_names(mut names: TcbMap<ArenaString, DirSlot>) {
             continue;
         };
         // Whoever else has it open keeps it, and what is in it.
-        let Some(dir) = Arc::into_inner(dir) else {
+        let Some(mut dir) = Arc::into_inner(dir) else {
             continue;
         };
         let below = core::mem::replace(&mut names, dir.take_names());
@@ -3833,11 +3866,11 @@ impl fmt::Debug for MemDir {
 }
 
 impl MemDir {
-    /// Everything in the directory, for its drop. The offsets go once the lock,
-    /// which keeps interrupts off, is free: there are as many as names.
-    fn take_names(&self) -> TcbMap<ArenaString, DirSlot> {
-        let entries = core::mem::replace(&mut *self.entries.lock(), DirMap::new());
-        entries.by_name
+    /// Everything in the directory, for its drop. Nobody else has it any more, so
+    /// its lock stays free: a new directory that finds no room in its parent goes
+    /// with the parent's lock held.
+    fn take_names(&mut self) -> TcbMap<ArenaString, DirSlot> {
+        core::mem::replace(self.entries.get_mut(), DirMap::new()).by_name
     }
 
     /// Up to `max` names from the `cursor`-th on.
@@ -4266,6 +4299,10 @@ impl MemDir {
 }
 
 impl DirOps for MemDir {
+    fn inode_is_charged(&self) -> bool {
+        true
+    }
+
     fn ino(&self) -> u64 {
         self.ino
     }
@@ -5127,6 +5164,15 @@ impl FsInstance for MemFs {
             "tmpfs"
         } else {
             self.name
+        }
+    }
+
+    /// `configfs_get_tree`, `fuse_ctl_get_tree`: one for the type.
+    fn superblock_identity(&self) -> (usize, u64) {
+        match self.name {
+            "configfs" => crate::single_superblock::CONFIGFS,
+            "fusectl" => crate::single_superblock::FUSECTL,
+            _ => (self.inode_identity(), 0),
         }
     }
 

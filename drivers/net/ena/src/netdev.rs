@@ -307,6 +307,7 @@ impl Port {
             rx_checksum: o.rx_checksum(),
             max_tso_bytes: if o.tso() { MAX_FRAME as u32 } else { 0 },
             vlan_insert: false,
+            ..OffloadCapabilities::NONE
         }
     }
 
@@ -832,6 +833,7 @@ pub fn adopt(
 /// `register_netdev`: the interface, with the queues it starts with.
 pub fn publish_port(port: &Arc<Port>, bus_info: String) {
     let dev = &port.dev;
+    let _setup = narf_net::iface::DriverSetup::begin();
     let name = publish::publish_netdev_with_context(
         dev.mac,
         port.cookie,

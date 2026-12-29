@@ -29,7 +29,7 @@ fn route_with(metrics: &[(Metric, u32)]) -> Result<(), &'static str> {
             addr: Ipv4Addr(FAR),
             prefix_len: 32,
         },
-        gateway: Some(Ipv4Addr(PEER)),
+        gateway: Some(PEER.into()),
         iface: IFACE.into(),
         src_hint: None,
         metric: 0,

@@ -70,7 +70,7 @@ pub(super) fn with_devices(
 }
 
 /// How many of 2000 flows from different sources take each of [`DEVS`].
-fn shares(way: impl Fn(u32) -> Option<String>) -> [u32; 2] {
+pub(super) fn shares(way: impl Fn(u32) -> Option<String>) -> [u32; 2] {
     let mut taken = [0; 2];
     for i in 0..2000 {
         let at = way(i).and_then(|dev| DEVS.iter().position(|name| *name == dev));

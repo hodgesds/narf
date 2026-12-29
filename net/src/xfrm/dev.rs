@@ -313,6 +313,8 @@ fn xfrmi_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
     }
     crate::iface::set_sw_netstats(&name, true);
     crate::iface::set_mtu(&name, req.mtu.unwrap_or(DEFAULT_MTU));
+    // `xfrmi_dev_setup`.
+    crate::iface::flags::setup_headerless(&name, crate::netlink_route::IFF_NOARP);
     // A software tunnel has carrier whenever it is up.
     crate::iface::set_link_metadata(&name, true, None, None);
     Ok(name)
@@ -695,7 +697,8 @@ fn icmp4_error(dev: &crate::iface::NetIfaceSnapshot, pkt: &[u8], code: u8, info:
     let src = [pkt[12], pkt[13], pkt[14], pkt[15]];
     let body = crate::pkt_icmp_extra::build_error(3, code, info, pkt);
     if !crate::iface::is_local_addr_in(ns, src) {
-        crate::ip_forward::send_icmp_error_nonblocking(ns, crate::ipv4::Ipv4Addr(src), None, body);
+        let tell = crate::ip_forward::Tell::to_sender(ns, src);
+        crate::ip_forward::send_icmp_error(&tell, body);
         return;
     }
     let total = 20 + body.len();

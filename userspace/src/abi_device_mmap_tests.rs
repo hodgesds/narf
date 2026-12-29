@@ -31,6 +31,8 @@ const PAGE: u64 = 4096;
 static DEVICE_AS: IrqSafeSpinLock<Option<Arc<AddressSpace>>> = IrqSafeSpinLock::new(None);
 static FRAMES: IrqSafeSpinLock<Vec<u64>> = IrqSafeSpinLock::new(Vec::new());
 static PUBLISHED: AtomicUsize = AtomicUsize::new(0);
+/// Publications that were handed the token of `mmap_backing`.
+static PUBLISHED_WITH_TOKEN: AtomicUsize = AtomicUsize::new(0);
 /// Publications that observed every frame already reverse-mapped.
 static PUBLISHED_AFTER_LEAVES: AtomicUsize = AtomicUsize::new(0);
 static TOKENS_DROPPED: AtomicUsize = AtomicUsize::new(0);
@@ -86,7 +88,10 @@ impl FileOps for Device {
             .lock()
             .iter()
             .all(|&frame| narf_memory::rmap::owner_count(PhysAddr::new(frame)) == 1);
-        if any.is_some_and(|token| token.is::<Token>()) && leaves {
+        if any.is_some_and(|token| token.is::<Token>()) {
+            PUBLISHED_WITH_TOKEN.fetch_add(1, Ordering::AcqRel);
+        }
+        if leaves {
             PUBLISHED_AFTER_LEAVES.fetch_add(1, Ordering::AcqRel);
         }
     }
@@ -130,10 +135,26 @@ fn smoke_abi_device_mmap_publishes_then_relocates() -> TestResult {
     let new: Vec<u64> = owned[2..].iter().map(|p| p.raw()).collect();
     *FRAMES.lock() = old.clone();
     PUBLISHED.store(0, Ordering::Release);
+    PUBLISHED_WITH_TOKEN.store(0, Ordering::Release);
     PUBLISHED_AFTER_LEAVES.store(0, Ordering::Release);
     TOKENS_DROPPED.store(0, Ordering::Release);
     CENSUS_EXTRA.store(0, Ordering::Release);
     let result = with_setup(|| {
+        // `free_pages_prepare`: a page is not free while it is mapped. The
+        // address says which mapping kept its owner.
+        let mut mapped_at = None;
+        for &phys in &owned {
+            narf_memory::rmap::for_each_owner(phys, |owner| mapped_at = Some((phys, owner)));
+        }
+        if let Some((phys, owner)) = mapped_at {
+            let message = alloc::format!(
+                "the allocator gave out frame {:#x} that root {:#x} still maps at {:#x}",
+                phys.raw(),
+                owner.root.raw(),
+                owner.va.as_u64()
+            );
+            return Err(alloc::boxed::Box::leak(message.into_boxed_str()));
+        }
         // SAFETY: paging is enabled; the root is owned by this test.
         let space = Arc::new(
             unsafe { AddressSpace::new_for_user() }.map_err(|_| "address space allocation")?,
@@ -165,10 +186,14 @@ fn smoke_abi_device_mmap_publishes_then_relocates() -> TestResult {
                 Some(addr) if addr > 0 => addr as u64,
                 _ => return Err("MAP_SHARED device mmap failed"),
             };
-            if PUBLISHED.load(Ordering::Acquire) != 1
-                || PUBLISHED_AFTER_LEAVES.load(Ordering::Acquire) != 1
-            {
-                return Err("mmap_published was not called once, after the leaves");
+            if PUBLISHED.load(Ordering::Acquire) != 1 {
+                return Err("mmap_published was not called once");
+            }
+            if PUBLISHED_WITH_TOKEN.load(Ordering::Acquire) != 1 {
+                return Err("mmap_published did not get the mapping's lifetime token");
+            }
+            if PUBLISHED_AFTER_LEAVES.load(Ordering::Acquire) != 1 {
+                return Err("mmap_published was called before the leaves were there");
             }
             if call(Syscall::MProtect.raw(), a2(base + PAGE, PAGE, PROT_NONE)) != Some(0)
                 || translated(&space, base + PAGE).is_some()

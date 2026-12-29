@@ -33,6 +33,7 @@ use super::classifier::{count_xdp_tx_drop, ClassifyError, XdpProgram};
 use super::xdp_buff::XdpFrame;
 use super::xdp_frame::{XdpFrameBuf, XdpFrameSeg, XdpMemType};
 use crate::iface::DevUid;
+use crate::pkt::ETH_HDR_LEN;
 
 // ── uapi ────────────────────────────────────────────────────────────
 
@@ -358,6 +359,8 @@ pub fn xdp_zc_max_segs(iface: &str) -> u32 {
 /// program still recorded for the name is handed to the new driver
 /// (`ndo_bpf(XDP_SETUP_PROG)`) and its result returned.
 pub fn register_xdp_device(iface: &str, dev: Arc<dyn XdpDevice>) -> Result<(), i32> {
+    let _stack = crate::crossing::into_stack();
+    narf_memory::debug_assert_shared(&*dev);
     let _rtnl = xdp_rtnl_lock();
     let slots = with_dev(iface, |d| {
         d.dev = Some(dev.clone());
@@ -753,9 +756,18 @@ pub fn resolve_prog_fd(fd: i32) -> Result<Arc<dyn XdpProgram>, i32> {
 
 // ── redirect ────────────────────────────────────────────────────────
 
-/// `VLAN_HLEN` + `ETH_HLEN` (`hard_header_len`): `xdp_ok_fwd_dev`'s allowance
-/// over the MTU.
-const XDP_FWD_OVERHEAD: usize = 4 + 14;
+/// `VLAN_HLEN`: with `hard_header_len` `xdp_ok_fwd_dev`'s allowance over the MTU.
+const VLAN_HLEN: usize = 4;
+
+/// The length of the header that `frame` has in the stack and not on the device
+/// `iface`, which is of the type `ARPHRD_NONE`. 0 for any other device.
+pub(super) fn own_header(iface: &str, frame: &[u8]) -> usize {
+    if crate::iface::flags::is_headerless(iface) {
+        ETH_HDR_LEN.min(frame.len())
+    } else {
+        0
+    }
+}
 
 /// `xdp_ok_fwd_dev(fwd, pktlen)`: `-ENETDOWN` without `IFF_UP`, `-EMSGSIZE`
 /// past `mtu + hard_header_len + VLAN_HLEN`.
@@ -763,7 +775,12 @@ pub fn xdp_ok_fwd_dev(target: &crate::iface::NetIfaceSnapshot, pktlen: usize) ->
     if !target.link_up {
         return Err(-ENETDOWN);
     }
-    if pktlen > target.mtu as usize + XDP_FWD_OVERHEAD {
+    let hard_header_len = if target.is_headerless() {
+        0
+    } else {
+        ETH_HDR_LEN
+    };
+    if pktlen > target.mtu as usize + hard_header_len + VLAN_HLEN {
         return Err(-EMSGSIZE);
     }
     Ok(())
@@ -834,6 +851,7 @@ pub fn xdp_do_redirect_multi(
     len: usize,
     has_frags: bool,
 ) -> Vec<XdpRedirectTarget> {
+    let _stack = crate::crossing::into_stack();
     ports
         .iter()
         .filter(|&&p| Some(p) != exclude)
@@ -854,14 +872,25 @@ pub fn xdp_do_flush(target: &XdpRedirectTarget, frames: &[XdpFrame<'_>]) {
     }
 }
 
+/// Another device or CPU frees a frame that a driver hands over, in whichever
+/// domain that is, so what it holds has to be shared memory.
+pub(super) fn debug_assert_frame_shared(frame: &XdpFrameBuf) {
+    narf_memory::debug_assert_shared(frame.frag_segs());
+    if let Some(owner) = frame.owner() {
+        narf_memory::debug_assert_shared(owner);
+    }
+}
+
 /// `xdp_do_flush` → `bq_xmit_all` for frames handed over: the target's
 /// `ndo_xdp_xmit(.., XDP_XMIT_FLUSH)` takes them; those it did not take are
 /// returned (`xdp_return_frame_rx_napi`) and counted as XDP send drops.
 pub fn xdp_do_flush_frames(target: &XdpRedirectTarget, frames: Vec<XdpFrameBuf>) {
+    let _stack = crate::crossing::into_stack();
     let n = frames.len();
     if n == 0 {
         return;
     }
+    frames.iter().for_each(debug_assert_frame_shared);
     let sent = match target.dev.xdp_xmit_frames(frames, XDP_XMIT_FLUSH) {
         Ok(s) => (s as usize).min(n),
         Err(_) => 0,
@@ -881,6 +910,7 @@ const SKB_WITH_OVERHEAD_PAGE: usize = 4096 - super::xdp_buff::XDP_SKB_SHARED_INF
 /// PAGE_SIZE` and `MEM_TYPE_PAGE_ORDER0`. Frags are not copied
 /// (`dev_map_enqueue_clone` refuses a frame that has them).
 pub fn xdpf_clone(xdpf: &XdpFrameBuf) -> Option<XdpFrameBuf> {
+    let _stack = crate::crossing::into_stack();
     let src = xdpf.hard_start_and_data();
     let totalsize = src.len();
     if totalsize > SKB_WITH_OVERHEAD_PAGE {
@@ -918,6 +948,7 @@ pub fn xdpf_clone(xdpf: &XdpFrameBuf) -> Option<XdpFrameBuf> {
 /// buffer cannot become an `xdp_frame` in place. `None` when the frame does
 /// not fit the page or no page is free.
 pub fn xdp_frame_copy(frame: &XdpFrame<'_>, dev_rx: u32) -> Option<XdpFrameBuf> {
+    let _stack = crate::crossing::into_stack();
     const HEADROOM: usize = 256;
     let len = frame.len();
     if HEADROOM + len > SKB_WITH_OVERHEAD_PAGE {
@@ -962,6 +993,8 @@ pub fn xdp_enqueue_multi_frames(
     targets: Vec<XdpRedirectTarget>,
     frame: XdpFrameBuf,
 ) -> (Vec<(XdpRedirectTarget, XdpFrameBuf)>, Result<(), i32>) {
+    let _stack = crate::crossing::into_stack();
+    debug_assert_frame_shared(&frame);
     let mut out = Vec::with_capacity(targets.len());
     let mut it = targets.into_iter().peekable();
     while let Some(t) = it.next() {
@@ -996,16 +1029,36 @@ pub fn xdp_redirect(ifindex: u32, frame: &[u8]) -> Result<(), i32> {
     xdp_redirect_frame(ifindex, &XdpFrame::linear(frame))
 }
 
+/// Send `data` as it is on the device `name`. Before that of a device without a link-layer
+/// header the stack has one, with `skb->protocol`.
+fn send_data(net_ns_id: u64, name: &str, protocol: u16, data: &[u8]) -> Result<(), ()> {
+    if !crate::iface::flags::is_headerless(name) {
+        return crate::iface::send_on_in(net_ns_id, name, data);
+    }
+    let framed = [&[0; 12][..], &protocol.to_be_bytes()[..], data].concat();
+    crate::iface::send_on_in(net_ns_id, name, &framed)
+}
+
+/// `xsk_generic_xmit`: a frame of an AF_XDP socket goes to the device as the program has
+/// it, without a protocol.
+pub fn xsk_generic_xmit(net_ns_id: u64, name: &str, data: &[u8]) -> Result<(), ()> {
+    send_data(net_ns_id, name, 0, data)
+}
+
 /// `xdp_do_generic_redirect` for a `bpf_redirect(ifindex)` of the stack's
 /// (generic XDP) frame: `-EINVAL` for an unknown ifindex, `xdp_ok_fwd_dev`,
 /// then `generic_xdp_tx` — the target's ordinary transmit (a refused send is
-/// a drop, counted). Linux needs no XDP features here.
-pub fn xdp_do_generic_redirect(ifindex: u32, frame: &[u8]) -> Result<(), i32> {
+/// a drop, counted). Linux needs no XDP features here. `from` is the device that `frame`
+/// arrived on. The target gets what the program had, whichever of the two devices has a
+/// link-layer header.
+pub fn xdp_do_generic_redirect(ifindex: u32, from: &str, frame: &[u8]) -> Result<(), i32> {
     let Some(target) = crate::iface::lookup_port(ifindex) else {
         return Err(-EINVAL);
     };
-    xdp_ok_fwd_dev(&target, frame.len())?;
-    if crate::iface::send_on_in(target.net_ns_id, &target.name, frame).is_err() {
+    let data = &frame[own_header(from, frame)..];
+    xdp_ok_fwd_dev(&target, data.len())?;
+    let protocol = crate::raw_sock::tx_protocol(frame);
+    if send_data(target.net_ns_id, &target.name, protocol, data).is_err() {
         count_xdp_tx_drop();
     }
     Ok(())
@@ -1014,12 +1067,17 @@ pub fn xdp_do_generic_redirect(ifindex: u32, frame: &[u8]) -> Result<(), i32> {
 /// `dev_map_redirect_multi` (generic XDP `BPF_F_BROADCAST`): every port but
 /// the excluded ingress that passes `xdp_ok_fwd_dev` gets the frame through
 /// `generic_xdp_tx`.
-pub fn xdp_do_generic_redirect_multi(ports: &[u32], exclude: Option<u32>, frame: &[u8]) {
+pub fn xdp_do_generic_redirect_multi(
+    ports: &[u32],
+    exclude: Option<u32>,
+    from: &str,
+    frame: &[u8],
+) {
     for &p in ports {
         if Some(p) == exclude {
             continue;
         }
-        let _ = xdp_do_generic_redirect(p, frame);
+        let _ = xdp_do_generic_redirect(p, from, frame);
     }
 }
 

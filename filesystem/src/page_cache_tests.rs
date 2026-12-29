@@ -51,6 +51,7 @@ fn reset_globals() {
 #[cfg(feature = "kernel-test")]
 fn smoke_page_cache_reclaim_keeps_to_its_node() -> TestResult {
     use crate::writeback::{node_page_state_on, NodeStat};
+    use narf_memory::reclaim::ReclaimCtx;
 
     // No test machine has as many nodes.
     const FAR: usize = narf_memory::FRAME_MAX_NUMA_NODES - 1;
@@ -58,6 +59,7 @@ fn smoke_page_cache_reclaim_keeps_to_its_node() -> TestResult {
     let count = || node_page_state_on(Some(FAR), NodeStat::FilePages);
     let before = count();
     let cache = PageCache::with_capacity(0);
+    let shrink_far = |nr| cache.shrink_for(&ReclaimCtx::for_node(FAR, nr), nr);
     for i in 0..8 {
         let node = if i % 2 == 0 { 0 } else { FAR as u8 };
         cache.__insert_folio_for_test(key(i), clean_folio(i as u8).__on_node(node));
@@ -70,18 +72,18 @@ fn smoke_page_cache_reclaim_keeps_to_its_node() -> TestResult {
     if count() != before + 4 {
         return TestResult::Fail("the pages of a node were not counted there");
     }
-    if cache.shrink_on(Some(FAR), 3) != 3 || here(0) != 4 || here(1) != 1 {
+    if shrink_far(3) != 3 || here(0) != 4 || here(1) != 1 {
         return TestResult::Fail("reclaim for a node did not take three of its pages");
     }
-    if cache.shrink_on(Some(FAR), 8) != 1 || here(0) != 4 || count() != before {
+    if shrink_far(8) != 1 || here(0) != 4 || count() != before {
         return TestResult::Fail("reclaim for a node went on to another one");
     }
-    if cache.shrink_on(Some(FAR), 8) != 0 {
+    if shrink_far(8) != 0 {
         return TestResult::Fail("reclaim found pages on an empty node");
     }
     // A page that comes back elsewhere is found on its new node alone.
     cache.__insert_folio_for_test(key(0), clean_folio(9).__on_node(FAR as u8));
-    if cache.shrink_on(Some(FAR), 8) != 1 || cache.shrink(8) != 3 || !cache.is_empty() {
+    if shrink_far(8) != 1 || cache.shrink(8) != 3 || !cache.is_empty() {
         return TestResult::Fail("a page that changed its node was lost");
     }
     TestResult::Pass
@@ -90,6 +92,108 @@ fn smoke_page_cache_reclaim_keeps_to_its_node() -> TestResult {
 kernel_test_in!(
     "filesystem/page_cache",
     smoke_page_cache_reclaim_keeps_to_its_node
+);
+
+/// `/proc/vmstat` counts the pages of files that reclaim looked at and took, by who
+/// reclaims. What a cache drops for another reason is no reclaim.
+#[cfg(feature = "kernel-test")]
+fn smoke_page_cache_reclaim_is_counted() -> TestResult {
+    use narf_memory::reclaim::{ReclaimCtx, ReclaimFlags};
+    use narf_memory::vmstat::{events, VmEvent};
+
+    const COUNTED: [VmEvent; 6] = [
+        VmEvent::PgstealDirect,
+        VmEvent::PgstealKswapd,
+        VmEvent::PgstealFile,
+        VmEvent::PgscanDirect,
+        VmEvent::PgscanKswapd,
+        VmEvent::PgscanFile,
+    ];
+    reset_globals();
+    let cache = PageCache::with_capacity(0);
+    for i in 0..6 {
+        cache.__insert_folio_for_test(key(i), clean_folio(i as u8));
+    }
+    let pass = |flags: ReclaimFlags| {
+        let before = COUNTED.map(events);
+        let ctx = ReclaimCtx {
+            flags,
+            ..ReclaimCtx::global(2)
+        };
+        let freed = cache.shrink_for(&ctx, 2);
+        let after = COUNTED.map(events);
+        let counted: [u64; 6] = core::array::from_fn(|event| after[event] - before[event]);
+        (freed, counted)
+    };
+    let (freed, [direct, kswapd, file, looked_direct, looked_kswapd, looked]) =
+        pass(ReclaimFlags::DIRECT);
+    if freed != 2 || direct != 2 || file != 2 || kswapd != 0 {
+        return TestResult::Fail("the pages a task took itself are not counted as such");
+    }
+    if looked_direct < 2 || looked != looked_direct || looked_kswapd != 0 {
+        return TestResult::Fail("the pages a task looked at itself are not counted as such");
+    }
+    let (freed, [direct, kswapd, file, looked_direct, looked_kswapd, looked]) =
+        pass(ReclaimFlags::KSWAPD);
+    if freed != 2 || kswapd != 2 || file != 2 || direct != 0 {
+        return TestResult::Fail("the pages kswapd took are not counted as such");
+    }
+    if looked_kswapd < 2 || looked != looked_kswapd || looked_direct != 0 {
+        return TestResult::Fail("the pages kswapd looked at are not counted as such");
+    }
+    let dropped = pass(ReclaimFlags::GLOBAL.union(ReclaimFlags::DROP_CACHES));
+    if dropped != (2, [0; 6]) {
+        return TestResult::Fail("dropped caches count as reclaim");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!("filesystem/page_cache", smoke_page_cache_reclaim_is_counted);
+
+/// With the value 4 of `vm.zone_reclaim_mode` the task makes room for each page of a file
+/// before it allocates it, and for a block as a whole; without it, for none.
+#[cfg(feature = "kernel-test")]
+fn smoke_page_cache_makes_room_for_each_page() -> TestResult {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use narf_memory::reclaim::{
+        set_make_room_hook, set_zone_reclaim_mode, zone_reclaim_mode, RoomFor,
+    };
+
+    static PAGES: AtomicUsize = AtomicUsize::new(0);
+    fn note(what: RoomFor) {
+        if let RoomFor::Cache { order } = what {
+            PAGES.fetch_add(1 << order, Ordering::Relaxed);
+        }
+    }
+
+    let mode = zone_reclaim_mode();
+    let Some(before) = set_make_room_hook(note) else {
+        return TestResult::Fail("nothing makes room for a task");
+    };
+    let made = |mode| {
+        set_zone_reclaim_mode(mode);
+        PAGES.store(0, Ordering::Relaxed);
+        drop(clean_folio(1));
+        let one = PAGES.load(Ordering::Relaxed);
+        drop(clean_order_folio(2, 1));
+        (one, PAGES.load(Ordering::Relaxed))
+    };
+    let (without, with) = (made(1), made(1 | 4));
+    set_zone_reclaim_mode(mode);
+    set_make_room_hook(before);
+    if without != (0, 0) {
+        return TestResult::Fail("the value 1 has pages unmapped");
+    }
+    // Others read files meanwhile.
+    if with.0 == 0 || with.1 < with.0 + 4 {
+        return TestResult::Fail("no room was made first for a page of a file");
+    }
+    TestResult::Pass
+}
+#[cfg(feature = "kernel-test")]
+kernel_test_in!(
+    "filesystem/page_cache",
+    smoke_page_cache_makes_room_for_each_page
 );
 
 /// Inserting past the hard ceiling evicts a cold clean page, keeping
@@ -146,6 +250,36 @@ kernel_test_in!(
     smoke_page_cache_clock_second_chance
 );
 
+/// A page of a file that is used again after others is active, and counts as that until
+/// it is dropped. Hits in a row are one use.
+fn smoke_page_cache_page_used_twice_is_active() -> TestResult {
+    use narf_memory::vmstat::{node_pages, NodeItem};
+
+    reset_globals();
+    let active = || node_pages(None, NodeItem::ActiveFile);
+    let before = active();
+    let cache = PageCache::with_capacity(8);
+    for page in 0..3 {
+        cache.__insert_folio_for_test(key(page), clean_folio(page as u8));
+    }
+    let hit = |page: u64| cache.lookup_folio(key(page)).is_some();
+    if !(hit(0) && hit(0) && hit(0) && hit(1)) || active() != before {
+        return TestResult::Fail("a page that was read once is active");
+    }
+    if !(hit(0) && hit(2) && hit(1)) || active() != before + 2 {
+        return TestResult::Fail("a page that was used twice is not active");
+    }
+    drop(cache);
+    if active() != before {
+        return TestResult::Fail("a page that is gone counts as active");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/page_cache",
+    smoke_page_cache_page_used_twice_is_active
+);
+
 /// Dirty pages still owe a writeback and must never be evicted, even
 /// under sustained clean-page pressure.
 fn smoke_page_cache_never_evicts_dirty() -> TestResult {
@@ -169,6 +303,37 @@ fn smoke_page_cache_never_evicts_dirty() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/page_cache", smoke_page_cache_never_evicts_dirty);
+
+/// A dirty page that reclaim meets counts, on its node, and not where nobody reclaims.
+fn smoke_page_cache_counts_dirty_pages_met() -> TestResult {
+    use narf_memory::reclaim::{ReclaimCtx, ReclaimFlags};
+    use narf_memory::vmstat::{events, VmEvent};
+
+    reset_globals();
+    let cache = PageCache::with_capacity(0);
+    cache.__insert_folio_for_test(key(0), clean_folio(0));
+    if !cache.mark_dirty(key(0)) {
+        return TestResult::Fail("mark_dirty on a resident page must succeed");
+    }
+    let met = || events(VmEvent::VmscanImmediate);
+    let before = met();
+    cache.shrink(1);
+    if met() != before {
+        return TestResult::Fail("a pass that is no reclaim counts");
+    }
+    let ctx = ReclaimCtx {
+        flags: ReclaimFlags::KSWAPD,
+        ..ReclaimCtx::global(1)
+    };
+    if cache.shrink_for(&ctx, 1) != 0 || met() == before {
+        return TestResult::Fail("a dirty page that reclaim met does not count");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/page_cache",
+    smoke_page_cache_counts_dirty_pages_met
+);
 
 /// The walks over a range of a file with more folios than a list made under the
 /// cache's lock can hold: each finds all of them, and only them.
@@ -267,6 +432,64 @@ fn smoke_page_cache_mapped_folio_is_pinned_until_unmap() -> TestResult {
 kernel_test_in!(
     "filesystem/page_cache",
     smoke_page_cache_mapped_folio_is_pinned_until_unmap
+);
+
+/// What `write(2)` or a truncate puts into a cached page may be instructions: the
+/// next mapping that can run it makes them known to the instruction caches. The
+/// other pages of the folio are left alone.
+#[cfg(target_arch = "aarch64")]
+fn smoke_page_cache_store_forgets_icache_sync() -> TestResult {
+    use narf_memory::icache::{__is_synced_for_test, __sync_for_test};
+
+    reset_globals();
+    let cache = alloc::sync::Arc::new(PageCache::with_capacity(0));
+    let mapping = FileMapping::new(cache.clone(), 7, 43);
+    cache.__insert_folio_for_test(
+        PageKey {
+            fs_id: 7,
+            inode: 43,
+            page_off: 0,
+        },
+        clean_order_folio(1, 0x1f),
+    );
+    let (Some(first), Some(second)) = (mapping.lookup(0), mapping.lookup(1)) else {
+        return TestResult::Fail("the pages of the folio are missing");
+    };
+    let pages = [first.mmap_frame(), second.mmap_frame()];
+    let known = || pages.map(|phys| __is_synced_for_test(narf_memory::PhysAddr::new(phys)));
+    let sync = || {
+        for phys in pages {
+            __sync_for_test(narf_memory::PhysAddr::new(phys));
+        }
+        known()
+    };
+    let new = known();
+    let mapped = sync();
+    second.write(8, &[0xd5; 4]);
+    let written = known();
+    let again = sync();
+    first.zero(0, 16);
+    let zeroed = known();
+    drop((first, second));
+    if !pages
+        .iter()
+        .all(|&phys| crate::page_cache::release_mapped_folio(phys))
+    {
+        return TestResult::Fail("unmap did not release the mapped folio");
+    }
+    cache.shrink(1);
+    if new != [false; 2] || mapped != [true; 2] || again != [true; 2] {
+        return TestResult::Fail("a page is known before it can be run, or not then");
+    }
+    if written != [true, false] || zeroed != [false, true] {
+        return TestResult::Fail("a store did not take the mark from its page alone");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!(
+    "filesystem/page_cache",
+    smoke_page_cache_store_forgets_icache_sync
 );
 
 /// `drop_clean_range` is RWF_DONTCACHE's dropbehind: within the range it
@@ -729,6 +952,130 @@ mod fill_protocol {
     kernel_test_in!(
         "filesystem/page_cache",
         smoke_page_cache_get_or_fill_coalesces_concurrent_misses
+    );
+
+    /// A page that reclaim took and that is read again counts; one that was invalidated
+    /// or truncated since, or that `vm.drop_caches` took, does not.
+    fn smoke_page_cache_page_read_again_counts() -> TestResult {
+        use narf_memory::reclaim::{ReclaimCtx, ReclaimFlags};
+        use narf_memory::vmstat::{events, VmEvent};
+
+        reset_globals();
+        narf_memory::workingset::init();
+        let gate = AtomicBool::new(true);
+        let runs = AtomicUsize::new(0);
+        let read = |cache: &PageCache| {
+            let filled = poll(&mut gated_fill(cache, 4, &gate, &runs, 1, false));
+            matches!(filled, Poll::Ready(Ok(_)))
+        };
+        let take = |cache: &PageCache, flags| {
+            let ctx = ReclaimCtx {
+                flags,
+                ..ReclaimCtx::global(1)
+            };
+            // The first pass may find the page used.
+            cache.shrink_for(&ctx, 1) + cache.shrink_for(&ctx, 1) == 1
+        };
+        let again = || events(VmEvent::WorkingsetRefaultFile);
+        let cuts: [fn(&PageCache); 4] = [
+            |_| {},
+            |cache| {
+                cache.invalidate_range(0, 0, 4, 5);
+            },
+            |cache| {
+                cache.remove_range(0, 0, 0, u64::MAX);
+            },
+            |_| {},
+        ];
+        for (index, cut) in cuts.into_iter().enumerate() {
+            // A cache of its own for each, since a page that came back may be active, and
+            // reclaim passes over it then.
+            let cache = PageCache::with_capacity(0);
+            let flags = if index == 3 {
+                ReclaimFlags::DROP_CACHES
+            } else {
+                ReclaimFlags::KSWAPD
+            };
+            let before = again();
+            let taken = read(&cache) && take(&cache, flags);
+            cut(&cache);
+            if !taken || !read(&cache) {
+                return TestResult::Fail("a page is not read, taken and read again");
+            }
+            let counted = again() - before;
+            if index == 0 && counted != 1 {
+                return TestResult::Fail("a page that is read again does not count");
+            }
+            if index != 0 && counted != 0 {
+                return TestResult::Fail("a page that did not go for want of room counts");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "filesystem/page_cache",
+        smoke_page_cache_page_read_again_counts
+    );
+
+    /// A page that a write makes, whole or read first, does not count as one that came back,
+    /// though reclaim took it before: what it held is overwritten.
+    fn smoke_page_cache_page_made_for_a_write_is_no_refault() -> TestResult {
+        use narf_memory::reclaim::{ReclaimCtx, ReclaimFlags};
+        use narf_memory::vmstat::{events, VmEvent};
+
+        fn at_once<T>(future: impl Future<Output = T>) -> Option<T> {
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            match core::pin::pin!(future).poll(&mut cx) {
+                Poll::Ready(value) => Some(value),
+                Poll::Pending => None,
+            }
+        }
+
+        reset_globals();
+        narf_memory::workingset::init();
+        let ctx = ReclaimCtx {
+            flags: ReclaimFlags::KSWAPD,
+            ..ReclaimCtx::global(1)
+        };
+        let again = || events(VmEvent::WorkingsetRefaultFile);
+        let fill = |folio: CacheFolio| core::future::ready(Ok(folio));
+        for (way, counts) in [(0, 1), (1, 0), (2, 0)] {
+            // Of its own for each: reclaim passes over a page that came back.
+            let cache = Arc::new(PageCache::with_capacity(0));
+            let pages = FileMapping::new(cache.clone(), 7, 43);
+            let read = at_once(pages.get_or_fill(4, fill));
+            if !matches!(read, Some(Ok(_))) {
+                return TestResult::Fail("a page is not read");
+            }
+            drop(read);
+            // The first pass may find the page used.
+            if cache.shrink_for(&ctx, 1) + cache.shrink_for(&ctx, 1) != 1 {
+                return TestResult::Fail("a page that was read is not taken");
+            }
+            let before = again();
+            let made = match way {
+                0 => matches!(at_once(pages.get_or_fill(4, fill)), Some(Ok(_))),
+                1 => matches!(at_once(pages.get_or_fill_to_write(4, fill)), Some(Ok(_))),
+                _ => {
+                    if let Some(fills) = pages.start_fills(4, 5, 1) {
+                        fills.for_write().publish(&[7; 4096]);
+                    }
+                    pages.lookup(4).is_some()
+                }
+            };
+            if !made {
+                return TestResult::Fail("a page is not made again");
+            }
+            if again() - before != counts {
+                return TestResult::Fail("not just the page that is read again counts");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "filesystem/page_cache",
+        smoke_page_cache_page_made_for_a_write_is_no_refault
     );
 
     /// Invalidation is per key. A write that invalidates the page being

@@ -6,6 +6,8 @@
 use crate::abi_test_support::*;
 
 #[cfg(feature = "kernel-test")]
+mod addr_preferences;
+#[cfg(feature = "kernel-test")]
 mod dual_stack;
 #[cfg(feature = "kernel-test")]
 mod tcp6_device;
@@ -2924,7 +2926,7 @@ kernel_test_in!(
 fn smoke_abi_socket_sendmsg_control_is_bounded_by_optmem_max() -> TestResult {
     with_setup(|| {
         let (tx, rx) = socketpair_fds()?;
-        let optmem = narf_filesystem::procfs::sys_net::optmem_max();
+        let optmem = narf_filesystem::procfs::sys_net::optmem_max(0);
         // One record of a level AF_UNIX skips, as long as the buffer.
         let mut control = alloc::vec![0u8; optmem];
         control[8..12].copy_from_slice(&9999i32.to_ne_bytes());
@@ -7712,7 +7714,7 @@ kernel_test_in!(
 fn smoke_abi_netlink_pktinfo_without_passcred_fits_systemd_buffer() -> TestResult {
     with_setup(|| {
         const RTNLGRP_LINK: u32 = 1;
-        const IFF_UP: u32 = 1;
+        const IFF_DEBUG: u32 = 4;
         const MSG_CTRUNC: u32 = 0x8;
 
         let monitor = open_netlink(NETLINK_ROUTE)?;
@@ -7734,6 +7736,7 @@ fn smoke_abi_netlink_pktinfo_without_passcred_fits_systemd_buffer() -> TestResul
             }
         }
 
+        narf_net::iface::register_loopback_iface();
         let sender = open_netlink(NETLINK_ROUTE)?;
         let mut set_link = [0u8; 32];
         set_link[0..4].copy_from_slice(&32u32.to_ne_bytes());
@@ -7741,10 +7744,13 @@ fn smoke_abi_netlink_pktinfo_without_passcred_fits_systemd_buffer() -> TestResul
         set_link[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());
         set_link[8..12].copy_from_slice(&92u32.to_ne_bytes());
         set_link[20..24].copy_from_slice(&1i32.to_ne_bytes()); // lo
-        set_link[24..28].copy_from_slice(&IFF_UP.to_ne_bytes());
-        set_link[28..32].copy_from_slice(&IFF_UP.to_ne_bytes());
-        if netlink_send(sender, &set_link) != Some(set_link.len() as i64) {
-            return Err("RTM_SETLINK did not send");
+        set_link[28..32].copy_from_slice(&IFF_DEBUG.to_ne_bytes());
+        // `lo` is up: a request for that alone changes nothing to tell of.
+        for flags in [IFF_DEBUG, 0] {
+            set_link[24..28].copy_from_slice(&flags.to_ne_bytes());
+            if netlink_send(sender, &set_link) != Some(set_link.len() as i64) {
+                return Err("RTM_SETLINK did not send");
+            }
         }
 
         let mut name = [0u8; 12];
@@ -8645,7 +8651,7 @@ fn smoke_abi_netlink_route_point_lookup() -> TestResult {
                 addr: narf_net::ipv4::Ipv4Addr([198, 19, 7, 0]),
                 prefix_len: 24,
             },
-            gateway: Some(narf_net::ipv4::Ipv4Addr([192, 0, 2, 1])),
+            gateway: Some(narf_net::ipv4::Ipv4Addr([192, 0, 2, 1]).into()),
             iface: alloc::string::String::from(iface),
             src_hint: None,
             metric: 0,
@@ -9609,9 +9615,9 @@ kernel_test_in!(
 
 /// Traffic-control dumps have no strict validator: `tc_dump_qdisc` fails a
 /// short tcmsg (liberal `nlmsg_parse` → -EINVAL) and policy violations
-/// (-ERANGE), and dumps every device regardless of tcm_ifindex;
-/// `tc_dump_tfilter` treats a short tcmsg as empty; `tc_dump_action` needs
-/// a tcamsg.
+/// (-ERANGE), and dumps the device tcm_ifindex alone when there is one;
+/// `tc_dump_tfilter` and `tc_dump_tclass` treat a short tcmsg as empty;
+/// `tc_dump_action` needs a tcamsg.
 fn smoke_abi_netlink_route_tc_dump_validation() -> TestResult {
     with_setup(|| {
         let tcmsg = |ifindex: i32| {
@@ -9633,8 +9639,17 @@ fn smoke_abi_netlink_route_tc_dump_validation() -> TestResult {
         let req = rtnl_request(RTM_GETQDISC, NLM_F_REQUEST_DUMP, 382, &tcmsg(0x0FFF_FFFF));
         let replies = rtnl_exchange(fd, &req)?;
         let (entries, done) = split_dump(&replies)?;
-        if entries.is_empty() || nl_status_of(done) != 0 {
-            return Err("qdisc dump treated tcm_ifindex as a filter");
+        if !entries.is_empty() || nl_status_of(done) != 0 {
+            return Err("qdisc dump of a device that is not there was not empty");
+        }
+        let req = rtnl_request(RTM_GETQDISC, NLM_F_REQUEST_DUMP, 387, &tcmsg(1));
+        let replies = rtnl_exchange(fd, &req)?;
+        let (entries, done) = split_dump(&replies)?;
+        if entries.is_empty()
+            || nl_status_of(done) != 0
+            || entries.iter().any(|m| m[20..24] != 1i32.to_ne_bytes())
+        {
+            return Err("qdisc dump of lo did not hold the qdiscs of lo alone");
         }
         if dump_status(fd, &rtnl_dump_request(RTM_GETTFILTER, 383))? != 0 {
             return Err("short tcmsg filter dump was not an empty dump");
@@ -9649,6 +9664,9 @@ fn smoke_abi_netlink_route_tc_dump_validation() -> TestResult {
         let req = rtnl_request(RTM_GETTCLASS, NLM_F_REQUEST_DUMP, 386, &tcmsg(1));
         if dump_status(fd, &req)? != 0 {
             return Err("class dump was not an empty dump");
+        }
+        if dump_status(fd, &rtnl_dump_request(RTM_GETTCLASS, 388))? != 0 {
+            return Err("short tcmsg class dump was not an empty dump");
         }
         close_fd(fd);
         Ok(())
@@ -12754,7 +12772,7 @@ fn smoke_abi_socket_ipv6_memberships_are_bounded() -> TestResult {
             ipv6_mreq(group, ifindex)
         };
         let set = |name, m: &[u8]| sockopt_set(u, so::IPPROTO_IPV6, name, m);
-        let most = (narf_filesystem::procfs::sys_net::optmem_max() - 1) / 56;
+        let most = (narf_filesystem::procfs::sys_net::optmem_max(0) - 1) / 56;
         for n in 0..most {
             if set(so::IPV6_ADD_MEMBERSHIP, &nth(n, 1))? != 0 {
                 return Err("a membership within optmem_max was refused");
@@ -13722,7 +13740,12 @@ fn smoke_abi_socket_pktinfo_spec_dst_is_the_route_back() -> TestResult {
                 PORT,
                 b"mdns",
                 b,
-                narf_net::udp_sock::RxIpMeta { ttl: 255, tos: 0 },
+                narf_net::udp_sock::RxIpMeta {
+                    ttl: 255,
+                    tos: 0,
+                    options: Default::default(),
+                    sum: Default::default(),
+                },
             ) {
                 return Err("the group datagram arriving on B reached no socket");
             }
@@ -13831,6 +13854,86 @@ fn smoke_abi_socket_inet6_udp_link_local_source_scope_is_bound_dev() -> TestResu
 kernel_test_in!(
     "syscall_abi/inet6-llsrc",
     smoke_abi_socket_inet6_udp_link_local_source_scope_is_bound_dev
+);
+
+/// `rawv6_sendmsg`: a message goes by a route, also out of the device that the socket is
+/// bound to. Without one it is ENETUNREACH and nothing is sent. The place of the port names
+/// the protocol of the socket, or none.
+fn smoke_abi_socket_icmp6_raw_send_needs_a_route() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    const IFACE: &str = "abi-v6raw0";
+    const SO_BINDTODEVICE: u64 = 25;
+    const IPPROTO_ICMPV6: u64 = 58;
+    const PREFIX: [u8; 16] = [
+        0x20, 0x01, 0x0d, 0xb8, 0x78, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    static SENT: AtomicU32 = AtomicU32::new(0);
+    fn count(_: &[u8], _meta: narf_net::TxMeta) -> Result<(), ()> {
+        SENT.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    with_setup(|| {
+        let (mut own, mut dst) = (PREFIX, PREFIX);
+        (own[15], dst[15]) = (1, 2);
+        narf_net::iface::register(IFACE, [0x02, 0, 0, 0, 0x6e, 1], count);
+        narf_net::iface::set_link_state(IFACE, true);
+        let result = (|| {
+            let fd = match socket_errno(so::AF_INET6, SOCK_RAW, IPPROTO_ICMPV6)? {
+                fd if fd >= 0 => fd as u64,
+                _ => return Err("socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6) failed"),
+            };
+            let asked = (|| {
+                if sockopt_set(fd, SOL_SOCKET, SO_BINDTODEVICE, b"abi-v6raw0\0")? != 0 {
+                    return Err("SO_BINDTODEVICE failed");
+                }
+                let echo = [128u8, 0, 0, 0, 0, 1, 0, 1];
+                let before = SENT.load(Ordering::Relaxed);
+                if sockopt_sendto(fd, &echo, &sockaddr_in6(dst, 0, 0)) != Some(ENETUNREACH) {
+                    return Err("a raw send without a route was not ENETUNREACH");
+                }
+                if SENT.load(Ordering::Relaxed) != before {
+                    return Err("a raw send without a route sent something");
+                }
+                narf_net::ipv6::addrs::add(narf_net::ipv6::addrs::Ipv6IfAddr {
+                    iface: alloc::string::String::from(IFACE),
+                    addr: own,
+                    prefix_len: 64,
+                    state: narf_net::ipv6::addrs::AddrState::Preferred,
+                    scope: narf_net::ipv6::addrs::AddrScope::Global,
+                    preferred_deadline_ns: u64::MAX,
+                    valid_deadline_ns: u64::MAX,
+                    temporary: false,
+                });
+                narf_net::ipv6::route::add(narf_net::ipv6::route::Route {
+                    prefix: PREFIX,
+                    prefix_len: 64,
+                    gateway: None,
+                    iface: alloc::string::String::from(IFACE),
+                    metric: 256,
+                    valid_deadline_ns: 0,
+                    protocol: narf_net::ipv6::route::RTPROT_KERNEL,
+                    pref: narf_net::ipv6::route::PREF_MEDIUM,
+                });
+                if sockopt_sendto(fd, &echo, &sockaddr_in6(dst, 58, 0)) != Some(8) {
+                    return Err("a raw send with a route failed");
+                }
+                if sockopt_sendto(fd, &echo, &sockaddr_in6(dst, 17, 0)) != Some(EINVAL) {
+                    return Err("a raw send for another protocol was not EINVAL");
+                }
+                Ok(())
+            })();
+            sockopt_close(&[fd]);
+            asked
+        })();
+        narf_net::ipv6::route::remove(&PREFIX, 64, IFACE);
+        narf_net::ipv6::addrs::remove(IFACE, &own);
+        narf_net::iface::unregister(IFACE);
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/icmp6-raw-route",
+    smoke_abi_socket_icmp6_raw_send_needs_a_route
 );
 
 /// NetworkManager's ndisc (libndp `myrecvfrom6`) learns which device a
@@ -13989,7 +14092,7 @@ fn smoke_abi_socket_ip_unicast_if_picks_the_output_device() -> TestResult {
         narf_net::route::route_add(narf_net::route::Route {
             net_ns_id: 0,
             dst: net,
-            gateway: Some(narf_net::ipv4::Ipv4Addr(A_GW)),
+            gateway: Some(narf_net::ipv4::Ipv4Addr(A_GW).into()),
             iface: alloc::string::String::from(A),
             src_hint: None,
             metric: 0,
@@ -14923,7 +15026,12 @@ fn smoke_abi_inet6_dgram_recvmsg_tclass_cmsg() -> TestResult {
             PORT,
             payload,
             1,
-            narf_net::udp_sock::RxIpMeta { ttl: 37, tos: 0x2e },
+            narf_net::udp_sock::RxIpMeta {
+                ttl: 37,
+                tos: 0x2e,
+                options: Default::default(),
+                sum: Default::default(),
+            },
         ) {
             Ok(())
         } else {

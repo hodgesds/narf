@@ -18,6 +18,7 @@ use crate::pkt::IPV4_HDR_LEN;
 use crate::pkt_ipv6::IPV6_HDR_LEN;
 use crate::pkt_tcp::TCP_HDR_MIN;
 use crate::route::metrics::PacketMetrics;
+use crate::route::Gateway;
 
 /// What an ICMP error said of the way to the peer of `t`, while that lasts.
 fn told(t: &Tcb) -> Option<PathMtu> {
@@ -27,7 +28,8 @@ fn told(t: &Tcb) -> Option<PathMtu> {
 
 /// What the route of `t` says of the MTU and the TTL.
 pub(super) fn of_route(t: &Tcb) -> PacketMetrics {
-    t.dst.for_packets(!t.is_ipv6 && t.nexthop != t.remote_addr)
+    t.dst
+        .for_packets(!t.is_ipv6 && t.nexthop != Gateway::from(t.remote_addr))
 }
 
 /// `dst_mtu` of a connection: the MTU of its route, or else of its device, or of the way
@@ -101,7 +103,7 @@ pub(super) fn refresh(t: &mut Tcb) {
     look(t);
     let mss = path_mss(t);
     if mss < t.cong.mss {
-        t.cong.shrink_mss(mss);
+        t.cong.scale_mss(mss);
     }
 }
 
@@ -119,6 +121,7 @@ pub(crate) fn fragmentation_needed(
 ) {
     let key = conn_key(net_ns_id, peer.0, peer.1, local.0, local.1);
     let Some(arc) = conn_index_on(key, dif) else {
+        crate::icmp_mib::count(net_ns_id, crate::icmp_mib::Count::InErrors);
         return;
     };
     // "We are not interested in TCP_LISTEN and open_requests (SYN-ACKs send out by

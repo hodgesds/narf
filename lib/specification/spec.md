@@ -194,12 +194,16 @@ impl<T: ?Sized> SpinLock<T> {
 impl<T: ?Sized> IrqSafeSpinLock<T> {
     pub fn lock_nested(&self, nest: u8) -> IrqSafeSpinLockGuard<'_, T>;
     pub fn lock_chained(&self) -> IrqSafeSpinLockGuard<'_, T>;   // child, then parent
+    pub fn chain_level(&self) -> u8;    // for the other locks of a member of the chain
+    pub fn lock_in_set(&self) -> IrqSafeSpinLockGuard<'_, T>;    // one of many
     pub const fn new_like<U: ?Sized>(other: &IrqSafeSpinLock<U>, data: T) -> Self;
-}                                     // SharedRegistryLock::lock_nested as well
+}                                     // SharedRegistryLock::lock_nested and IrqSafeTicketSpinLock::lock_nested as well
+pub fn lock_all<T, const N: usize>(locks: [&IrqSafeSpinLock<T>; N]) -> AllLocked<'_, T, N>;
 pub fn lockdep::take_report() -> Option<Report>;
 pub fn lockdep::set_report_hook(hook: fn(&Report));
 pub fn lockdep::pause();              // on this CPU, until resume()
 pub fn lockdep::resume();
+pub fn lockdep::any_sleeping(stack: &SleepingStack) -> bool;  // holds one of these locks
 ```
 
 A checked kernel notes in which order spin locks, `DeviceLock`s and sleeping locks
@@ -210,6 +214,12 @@ first time it is seen, whether or not another CPU was there to deadlock with.
   nesting level they are taken with. `new` of every lock type, and of the types
   that are one lock with something around it, is `#[track_caller]`. A type that
   makes locks for its owner at run time makes them `new_like` the owner's.
+- `lock_all` takes every lock of a table in the table's order. The checker holds
+  them to be one lock of their class, and interrupts stay masked until the last of
+  them is let go. `lock_in_set` does the same for locks that are no table, such as
+  those of several address spaces: what orders their holders, or keeps other
+  holders of several out, is the caller's to say, and interrupts are masked for
+  longer than any of them is held.
 - A lock taken again by its holder panics before it hangs. Every other finding is
   reported once and the kernel goes on: two locks of one class with the same nesting
   level; an order that closes a circle through any number of classes; a class that
@@ -218,6 +228,9 @@ first time it is seen, whether or not another CPU was there to deadlock with.
   a lock held that keeps the CPU.
 - `try_lock` waits for nothing, so nothing is checked before it. What is taken with
   its lock held is ordered after it.
+- Reclaim of memory is a class among the sleeping locks (`scheduler/`'s
+  `lock_order::RECLAIM_CLASS`): an allocation that may enter a filesystem, made with a
+  sleeping lock held that reclaim takes, is reported while there is memory enough.
 - The kernel test harness fails the test in which a report was made and prints it.
   A debug kernel prints `WARNING: lock order: …`, and `cargo narf test boot-smoke`
   fails on that line.

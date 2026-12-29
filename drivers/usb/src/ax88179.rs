@@ -216,6 +216,7 @@ pub fn ax88179_offloads() -> narf_net::OffloadCapabilities {
         rx_checksum: false,
         max_tso_bytes: 0,
         vlan_insert: false,
+        ..narf_net::OffloadCapabilities::NONE
     }
 }
 
@@ -831,6 +832,7 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
         let g = AX_DEVICES.lock();
         g[idx].iface_name.clone()
     };
+    let setup = narf_net::iface::DriverSetup::begin();
     let assigned = narf_net::iface::register_with_context(&requested, mac, idx as u64, ax_send_ctx);
     // Offload advertisement (audit item 2) + the multicast
     // control hook. The control install is best-effort: a
@@ -845,6 +847,7 @@ async fn bind(device: Arc<USBDevice>) -> Result<usize, ()> {
             idx,
         }),
     );
+    drop(setup);
     {
         let mut g = AX_DEVICES.lock();
         g[idx].iface_name = assigned.clone();
@@ -1495,6 +1498,8 @@ pub mod tests {
             vlan_tag: None,
             more: false,
             xfrm: None,
+            tunnel: None,
+            csum_valid: false,
         };
         if !ax_tx_meta_accepted(plain) {
             return TestResult::Fail("plain TX rejected");

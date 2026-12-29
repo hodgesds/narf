@@ -15,7 +15,10 @@ use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_net::tcp::core::{__install_test_tcb, __with_tcb, __with_tcb_mut, remove_tcb, Tcb};
+use narf_net::tcp::core::{
+    __install_test_tcb, __with_tcb, __with_tcb_mut, established_in, lookup_tcb, remove_tcb,
+    snapshot_in, Tcb,
+};
 use narf_net::tcp_stack::{getsockopt_int, release, TcpState};
 use narf_net::xfrm::sock::{user_policy, SockBinding, XfrmSock, IP_XFRM_POLICY};
 
@@ -221,15 +224,18 @@ fn smoke_udp6_lookup_does_not_nest_options_and_state() -> TestResult {
         return TestResult::Fail("bind to loopback failed");
     }
     let ns = socket.net_ns_id();
-    let (found, order) = order_of(&socket.options, &socket.state, || {
-        inet6_dgram::sends(ns, LOOPBACK6, PORT, LOOPBACK6, 9, 0)
-    });
+    let lookup = || inet6_dgram::sends(ns, LOOPBACK6, PORT, LOOPBACK6, 9, 0);
+    let (found, after_options) = order_of(&socket.options, &socket.state, lookup);
+    let (found_again, after_state) = order_of(&socket.state, &socket.options, lookup);
     socket.unregister();
-    if !found {
+    if !found || !found_again {
         return TestResult::Fail("the lookup missed the bound socket");
     }
-    if order != Order::Apart {
+    if after_options == Order::Nested {
         return TestResult::Fail("the lookup took state with options held");
+    }
+    if after_state != Order::Apart {
+        return TestResult::Fail("the lookup did not take options after it let go of state");
     }
     TestResult::Pass
 }
@@ -710,4 +716,30 @@ fn smoke_closing_listener_asks_no_tcp_socket_for_a_policy() -> TestResult {
 kernel_test_in!(
     "userspace/socket",
     smoke_closing_listener_asks_no_tcp_socket_for_a_policy
+);
+
+/// `accept` looks up a connection with its listener locked. So whoever lists the
+/// connections locks none of them with the table held: `/proc/net/tcp` and the
+/// counters would wait for that listener, and `accept` for the table. The test
+/// harness fails a test in which the checker of lock orders finds that.
+fn smoke_listing_connections_locks_none_under_the_table() -> TestResult {
+    let connection = __install_test_tcb(LOCAL, 7_341, REMOTE, 9, TcpState::Established);
+    verdict((|| {
+        let tcb = lookup_tcb(connection).ok_or("the connection is not in the table")?;
+        let locked = tcb.lock();
+        let found = lookup_tcb(connection).is_some();
+        drop(locked);
+        drop(tcb);
+        let listed = snapshot_in(TCB_NS).iter().any(|row| row.id == connection);
+        let counted = established_in(TCB_NS) != 0;
+        remove_tcb(connection);
+        if !found || !listed || !counted {
+            return Err("the connection is missing from a listing");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_listing_connections_locks_none_under_the_table
 );
