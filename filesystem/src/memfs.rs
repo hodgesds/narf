@@ -2931,6 +2931,11 @@ impl FileOps for MemFile {
         true
     }
 
+    /// `ramfs_mmu_get_unmapped_area`.
+    fn chooses_mmap_address(&self) -> bool {
+        self._inode_lease.superblock.kind == MemFsKind::Ramfs
+    }
+
     fn is_shmem(&self) -> bool {
         true
     }

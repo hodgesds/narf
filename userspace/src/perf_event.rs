@@ -7160,6 +7160,7 @@ impl FileOps for PerfEventFile {
             no_split: true,
             io: true,
             pfn_map: true,
+            own_address: false,
         }
     }
 

@@ -1880,6 +1880,11 @@ impl narf_filesystem::FileOps for MapFile {
         PROT_READ | (prot & PROT_WRITE)
     }
 
+    /// `bpf_get_unmapped_area`.
+    fn chooses_mmap_address(&self) -> bool {
+        true
+    }
+
     /// `mmap(2)` a ring buffer's shared pages — the zero-copy consumer surface.
     ///
     /// The frame list [`crate::ringbuf::RingBuf::mmap_frames`] returns is the

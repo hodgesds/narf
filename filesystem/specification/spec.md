@@ -1335,6 +1335,7 @@ pub trait FileOps {
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>>;
     fn mmap_private_pfn(&self, offset: u64) -> Option<PrivatePfnMap>; // default None
     fn mmap_vm_flags(&self, offset: u64) -> MmapVmFlags; // default: none set
+    fn chooses_mmap_address(&self) -> bool; // f_op->get_unmapped_area of its own; default no
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>); // default no-op
     fn mmap_is_ram(&self) -> bool;
     fn supports_mmap_fault(&self) -> bool;
@@ -1873,7 +1874,7 @@ exec and exclude them from `mmap_max_prot`; the syscall layer returns ENODEV
 otherwise. The default `None` keeps the generic private-file path.
 `mmap_vm_flags` returns the `vm_flags` a driver `f_op->mmap` sets on a
 `MAP_SHARED` mapping of `mmap_backing`, as `MmapVmFlags { dont_copy,
-dont_dump, dont_expand, no_split, io, pfn_map }`: `VM_DONTCOPY` (a fork child
+dont_dump, dont_expand, no_split, io, pfn_map, own_address }`: `VM_DONTCOPY` (a fork child
 inherits neither the mapping nor its lifetime owner), `VM_DONTDUMP` (a core
 dump leaves its contents out whatever `coredump_filter` says),
 `VM_DONTEXPAND` (`mremap` growth is `EFAULT`, `MREMAP_DONTUNMAP` `EINVAL`), a
@@ -1886,8 +1887,9 @@ stops there, a shared futex on it is `EFAULT` and `MADV_POPULATE_*` is
 `EINVAL`; `VM_PFNMAP` also makes `MADV_DONTNEED`, `MADV_FREE`, `MADV_COLD`
 and `MADV_PAGEOUT` `EINVAL` and refuses `mremap` growth like
 `VM_DONTEXPAND`; `VM_IO` leaves the contents out of a core dump. Linux
-`perf_mmap` sets all six. The syscall layer asks once, at `mmap`, and the
-mapping keeps the answer across moves; `/proc/<pid>/smaps` shows them
+`perf_mmap` sets all six. `own_address` is `chooses_mmap_address` of the file:
+`mremap` moves such a mapping alone. The syscall layer asks once, at `mmap`, and the
+mapping keeps the answer across moves; `/proc/<pid>/smaps` shows the flags
 (`dc de dd pf io`). The default sets nothing. Overlay forwards it. A private
 PFN mapping is always `VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP` and
 takes `VM_DONTCOPY` from `PrivatePfnMap::dont_copy`. `procfs::ProcVma`

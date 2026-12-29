@@ -587,6 +587,11 @@ impl narf_filesystem::FileOps for ArenaFile {
         true
     }
 
+    /// `arena_get_unmapped_area`.
+    fn chooses_mmap_address(&self) -> bool {
+        true
+    }
+
     fn mmap_fault(&self, offset: u64) -> Result<u64, narf_filesystem::FsError> {
         // The syscall layer page-aligns this, but it is a trust boundary for
         // the page index below, so it is checked rather than assumed.

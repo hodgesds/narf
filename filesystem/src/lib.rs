@@ -1352,6 +1352,10 @@ pub struct MmapVmFlags {
     /// `can_madv_lru_vma`, `EINVAL`), and no growth by `mremap`
     /// (`mm/mremap.c::check_prep_vma`, as [`Self::dont_expand`]).
     pub pfn_map: bool,
+    /// Not a flag of `vm_flags`: [`FileOps::chooses_mmap_address`] of the file, for any
+    /// kind of mapping. `mremap` does not move it together with others (`EFAULT`,
+    /// `mm/mremap.c::vma_multi_allowed`).
+    pub own_address: bool,
 }
 
 impl MmapVmFlags {
@@ -3197,6 +3201,13 @@ pub trait FileOps: Send + Sync {
     /// The default sets nothing.
     fn mmap_vm_flags(&self, _offset: u64) -> MmapVmFlags {
         MmapVmFlags::default()
+    }
+
+    /// Whether Linux's `f_op->get_unmapped_area` for the file is one of its own: not that
+    /// of tmpfs or hugetlbfs, and not `thp_get_unmapped_area`. BPF maps, ramfs and the DRM
+    /// devices with `DRM_GEM_FOPS` have one.
+    fn chooses_mmap_address(&self) -> bool {
+        false
     }
 
     /// Called after shared device PTEs and their lifetime owner are published,

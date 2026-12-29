@@ -6364,6 +6364,7 @@ fn smoke_smaps_vm_flags_of_a_pfn_mapping() -> TestResult {
             no_split: true,
             io: true,
             pfn_map: true,
+            own_address: false,
         },
         advice: 0b0101, // VM_SEQ_READ | VM_HUGEPAGE
         ..ProcVma::default()

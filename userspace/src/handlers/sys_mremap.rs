@@ -1044,6 +1044,14 @@ fn next_to_move(
     }
     let sealed = handler_sys_mseal::first_sealed(as_ref.identity(), at, end);
     let stop = sealed.unwrap_or(end);
+    // `vma_multi_allowed`: such a mapping moves alone or not at all.
+    let alone = |from: u64, vma_end: u64| {
+        let flags = crate::mapped_file::vm_flags_at(as_ref.identity(), from);
+        if flags.own_address && (from != start || vma_end < end) {
+            return Err(EFAULT);
+        }
+        Ok(())
+    };
     if at < stop {
         let base = VirtAddr::new(at);
         if at == start && as_ref.huge_intersects(base, stop - at) {
@@ -1058,6 +1066,7 @@ fn next_to_move(
                 return Err(EFAULT);
             }
             let to = base.saturating_add(region.len).min(stop);
+            alone(from, to)?;
             return Ok(Some((from, to - from)));
         }
         if at == start {
@@ -1065,10 +1074,14 @@ fn next_to_move(
         }
     }
     // What is left before it is a gap.
-    match sealed {
-        Some(_) => Err(EPERM),
-        None => Ok(None),
-    }
+    let Some(sealed) = sealed else {
+        return Ok(None);
+    };
+    // That it is sealed is asked after this.
+    let region = as_ref.first_mapping_in(VirtAddr::new(sealed), end - sealed);
+    let sealed_end = region.map_or(end, |region| region.base.as_u64().saturating_add(region.len));
+    alone(sealed, sealed_end)?;
+    Err(EPERM)
 }
 
 /// `mremap(old_addr, old_len, new_len, flags, new_addr)` — resize or move a

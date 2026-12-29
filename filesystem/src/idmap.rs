@@ -1341,6 +1341,10 @@ impl FileOps for IdmappedFile {
         self.inner.mmap_vm_flags(offset)
     }
 
+    fn chooses_mmap_address(&self) -> bool {
+        self.inner.chooses_mmap_address()
+    }
+
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>) {
         self.inner.mmap_published(lifetime)
     }

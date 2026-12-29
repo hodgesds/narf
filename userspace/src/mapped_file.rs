@@ -1358,6 +1358,7 @@ fn publish_mapping_owner(
         vm_flags.io = true;
         vm_flags.pfn_map = true;
     }
+    vm_flags.own_address = ops.chooses_mmap_address();
     // Enrolled before the VMA is published: a truncate of this file that
     // runs from here on finds this address space and waits for the
     // publication instead of missing the mapping. Dropped again if the

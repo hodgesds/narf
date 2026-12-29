@@ -999,7 +999,10 @@ depend on the GPU crate.
 (`remap_move`) and keeps the gaps between them; the range may not begin with
 one. All move under one hold of the locks, up to 64; a range of more lets go of
 them after each 64, since they keep interrupts out. The first error, `EPERM` for
-a sealed page among them, ends it with the mappings before it moved. Private
+a sealed page among them, ends it with the mappings before it moved. A mapping of a
+file that chooses its own addresses (`FileOps::chooses_mmap_address`,
+`vma_multi_allowed`: BPF maps, ramfs, DRM devices with `DRM_GEM_FOPS`) moves alone, and
+is `EFAULT` in a range with others. Private
 relocation may select an interval contained in one VMA, preserves unselected
 head/tail fragments with their exact backing offsets, and transfers selected
 resident backing without copying it; DONTUNMAP retains its exact-private-VMA
