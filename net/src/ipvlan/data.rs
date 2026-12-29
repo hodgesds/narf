@@ -604,8 +604,7 @@ fn ipvlan_process_v6_outbound(
         return Err(());
     }
     if crate::xfrm::active()
-        && crate::xfrm::output::local_out4(ns, &dev.name, packet, dev.mtu)
-            == crate::xfrm::output::Out::Consumed
+        && crate::xfrm::output::local_out(ns, packet, dev.mtu) == crate::xfrm::output::Out::Consumed
     {
         return Ok(());
     }
