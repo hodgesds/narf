@@ -26232,11 +26232,8 @@ fn current_shm_ipc_ns_id() -> u64 {
 /// `"%10d %10d  %4o %10lu %5u %5u  %5lu %5u %5u %5u %5u %10llu %10llu %10llu %10lu %10lu"`
 /// — one row per segment in the reader's IPC namespace.
 ///
-/// LINUX-GAP: the `rss` and `swap` columns are the segment's resident and
-/// swapped page counts, which Linux takes from the shmem inode's
-/// `shmem_inode_info`. NARF's shmem backing does not account either, so both
-/// read as 0 — `ipcs -m` shows the size and attach count from this row and
-/// reports no residency, rather than a number nothing measured.
+/// `rss` and `swap` are what the segment has in memory and in swap, in bytes
+/// (`shm_add_rss_swap`).
 pub fn proc_sysvipc_shm() -> alloc::string::String {
     use core::fmt::Write as _;
     #[cfg(feature = "container")]
@@ -26730,7 +26727,11 @@ pub(crate) fn shm_fault(
 /// Test-only: the handle of the segment `shmid` in the caller's namespace.
 #[doc(hidden)]
 pub(crate) fn __test_shm_handle(shmid: u64) -> Option<u64> {
-    let object = (current_shm_ipc_ns_id(), shmid);
+    #[cfg(feature = "container")]
+    let ns = current_shm_ipc_ns().id();
+    #[cfg(not(feature = "container"))]
+    let ns = current_shm_ipc_ns_id();
+    let object = (ns, shmid);
     let segments = SHM_SEGMENTS.lock();
     segments.as_ref()?.get(&object).map(|segment| segment.handle)
 }
