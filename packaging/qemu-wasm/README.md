@@ -46,7 +46,8 @@ checks shell arithmetic and the kernel release over the terminal. It then
 waits for the input queue to drain and types a second command to verify
 the guest can still read keystrokes and change directories. It also fails
 if a key takes more than 100 ms to appear, if Ctrl+C does not drop a line, or
-if a program does not run through its link in `/run`.
+if a program does not run through its link in `/run`. Last it types 200 commands
+in a row, since a lost wakeup in the emulator shows only after a while.
 
 ```sh
 python3 packaging/qemu-wasm/smoke.py target/qemu-wasm
@@ -67,6 +68,10 @@ python3 packaging/qemu-wasm/smoke.py target/qemu-wasm
   The emulated serial line is faster by the same factor. Otherwise each key
   waits about 0.2 seconds in the UART, which reports input once the line has
   been idle for four characters.
+* The packager swaps two calls in Emscripten 3.1.50's `emscripten_proxy_finish()`
+  and `cancel_ctx()`, as [Emscripten's own fix](https://github.com/emscripten-core/emscripten/pull/26582)
+  does. Without it a thread of QEMU can miss the end of a system call that the
+  page makes for it and sleep forever, and the console then takes no more keys.
 * `init.sh` puts links to all of BusyBox's programs on a tmpfs at `/run`.
 * Serve the entire output at a dedicated path on localhost or HTTPS with
   `.wasm` served as `application/wasm`. All URLs are relative. Hosts can set

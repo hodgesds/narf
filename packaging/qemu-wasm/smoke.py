@@ -19,6 +19,9 @@ from playwright.sync_api import expect, sync_playwright
 # Milliseconds from a key to its echo. With the serial line on the guest's
 # slowed clock it is about 200.
 ECHO_LIMIT = 100
+# Commands to type in a row. An emulator that loses wakeups goes deaf after 20
+# to 100 of them in most runs.
+COMMANDS = 200
 
 
 def check_input(page, terminal):
@@ -37,6 +40,20 @@ def check_input(page, terminal):
     print(f"a key's echo takes {typical:.0f} ms", flush=True)
     if typical > ECHO_LIMIT:
         raise RuntimeError(f"typing lags, {typical:.0f} ms to an echo")
+
+
+def keep_typing(page):
+    """Type command after command, each once the last has answered."""
+    slowest = 0
+    for number in range(COMMANDS):
+        # Of changing length, so that keys and output meet differently.
+        page.keyboard.type(f"echo {'x' * (number % 17)} N-{number}-$((40+2))\n")
+        started = time.monotonic()
+        page.wait_for_function(
+            "answer => document.querySelector('.xterm-rows').innerText.includes(answer)",
+            arg=f"N-{number}-42", polling=20, timeout=60000)
+        slowest = max(slowest, time.monotonic() - started)
+    print(f"{COMMANDS} more commands answered, the slowest in {slowest:.1f} s", flush=True)
 
 
 def smoke(site, chromium, timeout):
@@ -92,6 +109,7 @@ def smoke(site, chromium, timeout):
                 started = time.monotonic()
                 expect(terminal).to_contain_text("RAN-Linux", timeout=timeout)
                 print(f"a program ran in {time.monotonic() - started:.1f} s", flush=True)
+                keep_typing(page)
                 print("PASS: NARF's shell took commands, Ctrl+C and a program")
                 browser.close()
         finally:
