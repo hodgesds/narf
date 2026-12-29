@@ -439,7 +439,7 @@ fn smoke_connect_reuses_time_wait() -> TestResult {
             "a bound port in TIME-WAIT was not reused",
         )?;
         let frames = drain();
-        let syn = tcp_frames(&frames).first().map(|f| {
+        let sent = tcp_frames(&frames).first().map(|f| {
             let end = TCP_OFF + usize::from(f[TCP_OFF + 12] >> 4) * 4;
             let options = ParsedOptions::parse(&f[TCP_OFF + 20..end]);
             let echo = options.timestamps.map(|(_, tsecr)| tsecr);
@@ -447,7 +447,7 @@ fn smoke_connect_reuses_time_wait() -> TestResult {
             (frame_flags(f), frame_seq_ack(f).0, echo, window % 1_448)
         });
         check(
-            syn == Some((FLAG_SYN, ISS + 65_537, Some(5_000), 0)),
+            sent == Some((FLAG_SYN, ISS + 65_537, Some(5_000), 0)),
             "the new connection does not begin where the old one ended",
         )?;
         let new = new.map_err(|_| "setup: no connection")?;

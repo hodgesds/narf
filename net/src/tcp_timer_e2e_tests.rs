@@ -83,9 +83,6 @@ use crate::tcp::tw;
 /// The two hours of `tcp_keepalive_time`.
 const KEEPALIVE_IDLE_NS: u64 = 7_200_000_000_000;
 
-/// The two hours of `tcp_keepalive_time`.
-const KEEPALIVE_IDLE_NS: u64 = 7_200_000_000_000;
-
 // ── Shared TX-capture cell ─────────────────────────────────────────────────
 //
 // Mirrors the TX_CAPTURE pattern from e2e_tests.rs. Each test calls
