@@ -581,7 +581,8 @@ mod tests {
             return Err("an address that a peer has left was kept");
         }
         // The same key under another identity does not take the address over.
-        if !add(INDEX, irk(BOB, KEY)) || irks(INDEX).len() != 2 {
+        add(INDEX, irk(BOB, KEY));
+        if irks(INDEX).len() != 2 || irks(INDEX).iter().any(|i| i.key != KEY) {
             return Err("a peer's new key did not replace its old one");
         }
         load(INDEX, &[irk(ALICE, KEY), irk(BOB, KEY)]);
