@@ -30,6 +30,7 @@
 //! drivers/gpu/drm/i915/display/intel_gmbus.c (`intel_gmbus_setup`,
 //! `intel_gmbus_teardown`).
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
