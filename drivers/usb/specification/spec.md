@@ -1228,7 +1228,8 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   node; the nodes of a camera share its status endpoint, and all of them go with
   the slot. A camera whose descriptors make no chain has its first VideoStreaming
   interface with all of its units. A camera that cannot be used does not keep the
-  others of the device from being bound.
+  others of the device from being bound. A module registers a node for each stream
+  with `narf_usb_video_register`; its streams take turns on the default pipe.
 - The V4L2 surface drives that composition. Bind
   (`try_bind_video_already_addressed`) retains the parsed `StreamFormat`
   table on the device and installs `video_stream_ops()` on the registered

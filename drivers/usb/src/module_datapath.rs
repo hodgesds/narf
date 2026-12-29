@@ -153,8 +153,9 @@ struct Context {
     /// Alternate settings a completed `set_interface` selected, with the
     /// endpoints it configured: `(interface, alt, endpoint addresses)`.
     alt_settings: Vec<(u8, u8, Vec<u8>)>,
-    /// The module-backed `/dev/video<N>` node, if one was registered.
-    video: Option<u32>,
+    /// The module-backed `/dev/video<N>` nodes, each with the number of its
+    /// VideoStreaming interface.
+    video: Vec<(u8, u32)>,
 }
 
 struct ModulePort {
@@ -234,7 +235,7 @@ pub(crate) fn open(owner: u64, token: u64, device: Arc<USBDevice>, config: &[u8]
         serial: None,
         serial_acm: false,
         alt_settings: Vec::new(),
-        video: None,
+        video: Vec::new(),
     });
     true
 }
@@ -284,7 +285,7 @@ fn teardown(ctx: Context) {
             devfs_bridge::unregister_tty_usb(index as usize);
         }
     }
-    if let Some(node) = ctx.video {
+    for (_, node) in ctx.video {
         crate::module_video::retire(ctx.owner, ctx.token, node);
     }
     for urb in ctx.urbs {
@@ -1209,10 +1210,11 @@ fn wait(owner: u64, token: u64, id: u64, timeout_ns: u64) -> i32 {
 // ── Module-backed video node ────────────────────────────────────────
 
 fn video_register(owner: u64, token: u64, vs_iface: u8, event: Completion) -> Result<u32, i32> {
+    let has_node = |ctx: &Context| ctx.video.iter().any(|(iface, _)| *iface == vs_iface);
     let (config, device) = {
         let mut contexts = CONTEXTS.lock();
         let ctx = find(&mut contexts, owner, token)?;
-        if ctx.video.is_some() {
+        if has_node(ctx) {
             return Err(EBUSY);
         }
         let device = &ctx.device;
@@ -1237,8 +1239,8 @@ fn video_register(owner: u64, token: u64, vs_iface: u8, event: Completion) -> Re
     let node = crate::module_video::register(owner, token, &config, device, vs_iface, event)?;
     let mut contexts = CONTEXTS.lock();
     match find(&mut contexts, owner, token) {
-        Ok(ctx) if ctx.video.is_none() => {
-            ctx.video = Some(node);
+        Ok(ctx) if !has_node(ctx) => {
+            ctx.video.push((vs_iface, node));
             Ok(node)
         }
         // Retired, or a racing register won, while the node was built.

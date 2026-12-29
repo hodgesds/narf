@@ -11,13 +11,17 @@
 //! module answers the node's STREAMON / STREAMOFF requests and feeds it
 //! reassembled frames.
 //!
-//! Per camera:
+//! A device may have several cameras, and a camera several streams
+//! (`crate::topology`). Each stream has a node and a state of its own; the default
+//! pipe of the device is for one of them at a time.
 //!
-//! 1. **probe** reads the configuration descriptor, finds the
-//!    VideoControl / VideoStreaming pair (`crate::probe_uvc`) and every
-//!    streaming alternate setting, sends SET_CONFIGURATION and selects
-//!    alternate setting 0.
-//! 2. **register** publishes `/dev/video<N>` and waits for requests.
+//! Per stream:
+//!
+//! 1. **probe** reads the configuration descriptor, finds the streams of the
+//!    cameras and every alternate setting of theirs, and sends
+//!    SET_CONFIGURATION. Then each interface is put in alternate setting 0.
+//! 2. **register** publishes `/dev/video<N>`, once that is done for all of them,
+//!    and waits for requests.
 //! 3. **STREAMON**: the kernel has committed the camera to a stream by then
 //!    (see 6) and says how large its payloads and frames get. SET_INTERFACE
 //!    selects the least-bandwidth alternate setting whose packets fit
@@ -59,9 +63,9 @@ use crate::clock::Host;
 use crate::decode::{self, Decoder, DecoderConfig, Frame};
 use crate::negotiate::{self, StreamingAlt};
 use crate::payload::ReassemblyConfig;
-use crate::probe::probe_uvc;
 use crate::quirks;
 use crate::streaming::parse_streaming_descriptors;
+use crate::topology;
 
 const NAME: &[u8] = b"uvcvideo-module";
 
@@ -342,10 +346,12 @@ impl Host for Arrival {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
-    /// SET_CONFIGURATION in flight.
-    SetConfig,
+    /// Waiting for the configuration and for the default pipe.
+    Start,
     /// The first SET_INTERFACE to alternate 0 in flight.
     Settle,
+    /// Waiting for the other streams to be as far.
+    Settled,
     /// `/dev/video<N>` published; waiting for STREAMON.
     Idle,
     /// SET_INTERFACE to the streaming alternate in flight.
@@ -360,9 +366,13 @@ enum Phase {
     Failed,
 }
 
+/// One stream of the device.
 #[derive(Debug)]
 struct State {
     phase: Phase,
+    /// Another stream has a request on the default pipe, which takes one at a
+    /// time.
+    pipe_taken: bool,
     vc_iface: u8,
     vs_iface: u8,
     alts: Vec<StreamingAlt>,
@@ -396,10 +406,52 @@ struct State {
     ctrl_in: usize,
 }
 
+impl State {
+    /// The stream of VideoStreaming interface `vs_iface` with the settings `alts`,
+    /// of the camera with VideoControl interface `vc_iface`.
+    fn new(vc_iface: u8, vs_iface: u8, alts: Vec<StreamingAlt>) -> Self {
+        State {
+            phase: Phase::Start,
+            pipe_taken: false,
+            vc_iface,
+            vs_iface,
+            alts,
+            node: None,
+            setup_urb: 0,
+            seq: 0,
+            answer: None,
+            max_payload: 0,
+            max_frame: 0,
+            fixed: false,
+            quirks: 0,
+            alt: None,
+            td_len: 0,
+            tds: VecDeque::new(),
+            decoder: Decoder::new(DecoderConfig::default()),
+            stream_errors: 0,
+            ctrl_urb: 0,
+            ctrl_seq: 0,
+            ctrl_in: 0,
+        }
+    }
+
+    fn on_pipe(&self) -> bool {
+        self.setup_urb != 0 || self.ctrl_urb != 0
+    }
+}
+
+/// The streams of a device.
+#[derive(Debug)]
+struct Streams {
+    /// SET_CONFIGURATION in flight, before anything else (0 when done).
+    config_urb: u64,
+    all: Vec<State>,
+}
+
 #[derive(Debug)]
 struct Device {
     token: u64,
-    state: SpinLock<State>,
+    state: SpinLock<Streams>,
 }
 
 static DEVICES: SpinLock<Vec<Arc<Device>>> = SpinLock::new(Vec::new());
@@ -413,24 +465,59 @@ impl Device {
     /// completion and every node request; a contended lock means another
     /// CPU is already here.
     fn service(&self) {
-        let Some(mut state) = self.state.try_lock() else {
+        let Some(mut streams) = self.state.try_lock() else {
             return;
         };
+        if streams.config_urb != 0 && !self.configured(&mut streams) {
+            return;
+        }
+        let all = &mut streams.all;
+        for at in 0..all.len() {
+            let mut others = all.iter().enumerate().filter(|(other, _)| *other != at);
+            let pipe_taken = others.any(|(_, other)| other.on_pipe());
+            let mut phases = all.iter().map(|stream| stream.phase);
+            let settled = !phases.any(|phase| matches!(phase, Phase::Start | Phase::Settle));
+            if let Some(stream) = all.get_mut(at) {
+                stream.pipe_taken = pipe_taken;
+                self.advance(stream, settled);
+            }
+        }
+    }
+
+    /// Whether the device has its configuration. Without one, no stream does.
+    fn configured(&self, streams: &mut Streams) -> bool {
+        let Some(result) = collect(self.token, streams.config_urb, &mut []) else {
+            return false;
+        };
+        streams.config_urb = 0;
+        if let Err(error) = result {
+            printkln!("uvcvideo.ko: SET_CONFIGURATION failed ({error})");
+            for stream in &mut streams.all {
+                stream.phase = Phase::Failed;
+            }
+        }
+        result.is_ok()
+    }
+
+    /// Advance one stream. `settled` says that all are past their first request.
+    fn advance(&self, state: &mut State, settled: bool) {
         match state.phase {
-            Phase::SetConfig => self.set_config_done(&mut state),
-            Phase::Settle => self.settled(&mut state),
-            Phase::Idle => self.idle(&mut state),
-            Phase::SetAlt => self.set_alt_done(&mut state),
-            Phase::Streaming => self.stream(&mut state),
-            Phase::Drain => self.drain(&mut state),
-            Phase::Park => self.park_done(&mut state),
+            Phase::Start => self.settle(state),
+            Phase::Settle => self.settled(state),
+            Phase::Settled if settled => self.publish(state),
+            Phase::Settled => {}
+            Phase::Idle => self.idle(state),
+            Phase::SetAlt => self.set_alt_done(state),
+            Phase::Streaming => self.stream(state),
+            Phase::Drain => self.drain(state),
+            Phase::Park => self.park_done(state),
             Phase::Failed => {}
         }
         if !matches!(
             state.phase,
-            Phase::SetConfig | Phase::Settle | Phase::Failed
+            Phase::Start | Phase::Settle | Phase::Settled | Phase::Failed
         ) {
-            self.control(&mut state);
+            self.control(state);
         }
     }
 
@@ -466,7 +553,10 @@ impl Device {
         }
         // New requests only between our own EP0 requests: the default
         // pipe takes one transfer at a time.
-        if state.setup_urb != 0 || !matches!(state.phase, Phase::Idle | Phase::Streaming) {
+        if state.setup_urb != 0
+            || state.pipe_taken
+            || !matches!(state.phase, Phase::Idle | Phase::Streaming)
+        {
             return;
         }
         let mut words = [0u32; 6];
@@ -535,33 +625,25 @@ impl Device {
         }
     }
 
-    fn set_config_done(&self, state: &mut State) {
-        match collect(self.token, state.setup_urb, &mut []) {
-            None => {}
-            Some(Ok(_)) => {
-                state.setup_urb = 0;
-                // Some cameras misbehave unless this is the first request to
-                // the interface (`uvc_video_init`). A camera that refuses it
-                // is there already.
-                match set_interface(self.token, state.vs_iface, 0) {
-                    Ok(urb) => {
-                        state.setup_urb = urb;
-                        state.phase = Phase::Settle;
-                    }
-                    Err(_) => self.publish(state),
-                }
+    /// Some cameras misbehave unless this is the first request to the interface
+    /// (`uvc_video_init`). A camera that refuses it is there already.
+    fn settle(&self, state: &mut State) {
+        if state.pipe_taken {
+            return;
+        }
+        match set_interface(self.token, state.vs_iface, 0) {
+            Ok(urb) => {
+                state.setup_urb = urb;
+                state.phase = Phase::Settle;
             }
-            Some(Err(error)) => {
-                printkln!("uvcvideo.ko: SET_CONFIGURATION failed ({error})");
-                state.phase = Phase::Failed;
-            }
+            Err(_) => state.phase = Phase::Settled,
         }
     }
 
     fn settled(&self, state: &mut State) {
         if collect(self.token, state.setup_urb, &mut []).is_some() {
             state.setup_urb = 0;
-            self.publish(state);
+            state.phase = Phase::Settled;
         }
     }
 
@@ -613,8 +695,9 @@ impl Device {
     }
 
     fn idle(&self, state: &mut State) {
-        // A relayed control request owns EP0 until it completes.
-        if state.ctrl_urb != 0 {
+        // A relayed control request owns EP0 until it completes, and so does one
+        // of another stream.
+        if state.ctrl_urb != 0 || state.pipe_taken {
             return;
         }
         let Some([seq, op, max_payload, max_frame]) = self.new_request(state) else {
@@ -666,6 +749,7 @@ impl Device {
                 // The datapath may have configured the new endpoints
                 // before the request failed: park on alternate 0.
                 printkln!("uvcvideo.ko: SET_INTERFACE failed ({error})");
+                state.setup_urb = 0;
                 self.teardown(state, EIO);
             }
             Some(Ok(_)) => {
@@ -817,9 +901,10 @@ impl Device {
                 }
             }
         }
-        // A relayed control request still holds EP0; SET_INTERFACE waits
-        // for it rather than fail against the busy default pipe.
-        if state.ctrl_urb != 0 {
+        // A relayed control request or another stream still holds EP0;
+        // SET_INTERFACE waits for it rather than fail against the busy default
+        // pipe.
+        if state.ctrl_urb != 0 || state.pipe_taken {
             return;
         }
         match set_interface(self.token, state.vs_iface, 0) {
@@ -863,6 +948,7 @@ impl Device {
             let _ = unsafe { narf_usb_cancel(self.token, urb) };
         }
         state.tds.clear();
+        state.setup_urb = 0;
         if state.ctrl_urb != 0 {
             // SAFETY: this module's own pending request on `token`.
             let _ = unsafe { narf_usb_cancel(self.token, state.ctrl_urb) };
@@ -895,10 +981,10 @@ extern "C" fn kick(token: u64) -> i32 {
         return ENODEV;
     };
     device.service();
-    let failed = device
-        .state
-        .try_lock()
-        .is_some_and(|s| s.phase == Phase::Failed);
+    let failed = device.state.try_lock().is_some_and(|streams| {
+        let mut all = streams.all.iter();
+        all.all(|stream| stream.phase == Phase::Failed)
+    });
     if failed {
         DEVICES.lock().retain(|d| d.token != token);
         return 1;
@@ -926,37 +1012,23 @@ fn probe(token: u64) -> Result<(), i32> {
     let &[_, 0x02, _, _, _, config_value, ..] = config.as_slice() else {
         return Err(ENODEV);
     };
-    let found = probe_uvc(&config).map_err(|_| ENODEV)?;
-    let formats = parse_streaming_descriptors(&found.vs_cs_blob).map_err(|_| ENODEV)?;
-    if formats.is_empty() {
+    let mut all = Vec::new();
+    for camera in topology::cameras(&config) {
+        for stream in &camera.streams {
+            let formats = parse_streaming_descriptors(&stream.descriptors);
+            if formats.is_ok_and(|formats| !formats.is_empty()) {
+                let alts = negotiate::streaming_alts(&config, stream.interface);
+                all.push(State::new(camera.control, stream.interface, alts));
+            }
+        }
+    }
+    if all.is_empty() {
         printkln!("uvcvideo.ko: camera advertises no streaming formats");
         return Err(ENODEV);
     }
-    let alts = negotiate::streaming_alts(&config, found.vs_interface);
     let device = Arc::new(Device {
         token,
-        state: SpinLock::new(State {
-            phase: Phase::SetConfig,
-            vc_iface: found.vc_interface,
-            vs_iface: found.vs_interface,
-            alts,
-            node: None,
-            setup_urb: 0,
-            seq: 0,
-            answer: None,
-            max_payload: 0,
-            max_frame: 0,
-            fixed: false,
-            quirks: 0,
-            alt: None,
-            td_len: 0,
-            tds: VecDeque::new(),
-            decoder: Decoder::new(DecoderConfig::default()),
-            stream_errors: 0,
-            ctrl_urb: 0,
-            ctrl_seq: 0,
-            ctrl_in: 0,
-        }),
+        state: SpinLock::new(Streams { config_urb: 0, all }),
     });
     {
         let mut devices = DEVICES.lock();
@@ -976,7 +1048,7 @@ fn probe(token: u64) -> Result<(), i32> {
     // locked state to the next pass of the poller.
     let submitted = {
         let mut state = device.state.lock();
-        submit_control(token, setup, &[], 0).map(|urb| state.setup_urb = urb)
+        submit_control(token, setup, &[], 0).map(|urb| state.config_urb = urb)
     };
     let started = submitted.and_then(|()| {
         // SAFETY: `kick` is this module's poller callback; the token is
@@ -1018,7 +1090,9 @@ pub(crate) fn register() -> i32 {
 pub(crate) fn exit() {
     let devices = DEVICES.lock().clone();
     for device in devices {
-        device.fail(&mut device.state.lock());
+        for stream in &mut device.state.lock().all {
+            device.fail(stream);
+        }
     }
     DEVICES.lock().clear();
 }

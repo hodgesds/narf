@@ -185,27 +185,27 @@ pub(crate) async fn listen(camera: impl Camera, endpoint: EndpointConfig) {
 pub(crate) struct ModuleCamera {
     pub(crate) owner: u64,
     pub(crate) token: u64,
+    /// Its VideoControl interface.
+    pub(crate) control: u8,
     pub(crate) device: Arc<USBDevice>,
 }
 
-impl ModuleCamera {
-    /// Have the controller know `endpoint`. The module may have the slot for a
-    /// moment, for a request of its own.
-    pub(crate) async fn configure(&self, endpoint: EndpointConfig) -> bool {
-        for _ in 0..OPEN_TRIES {
-            let there = self.device.endpoint_kind(endpoint.dci()).is_some();
-            if there || self.device.configure_endpoints(&[endpoint]).await.is_ok() {
-                return true;
-            }
-            narf_time::sleep_ms(1).await;
+/// Have the controller of `device` know `endpoint`. Its driver may have the slot for
+/// a moment, for a request of its own.
+pub(crate) async fn configure(device: &USBDevice, endpoint: EndpointConfig) -> bool {
+    for _ in 0..OPEN_TRIES {
+        let there = device.endpoint_kind(endpoint.dci()).is_some();
+        if there || device.configure_endpoints(&[endpoint]).await.is_ok() {
+            return true;
         }
-        false
+        narf_time::sleep_ms(1).await;
     }
+    false
 }
 
 impl Camera for ModuleCamera {
     fn nodes(&self) -> Option<Vec<usize>> {
-        crate::module_video::nodes_of(self.owner, self.token)
+        crate::module_video::nodes_of(self.owner, self.token, self.control)
     }
 
     fn controls(&self, node: usize) -> Option<BoundControls> {
@@ -213,7 +213,7 @@ impl Camera for ModuleCamera {
     }
 
     async fn open(&self, endpoint: EndpointConfig, len: u32) -> bool {
-        let there = self.configure(endpoint).await;
+        let there = configure(&self.device, endpoint).await;
         there && self.device.arm_interrupt_in(endpoint.dci(), len).is_ok()
     }
 

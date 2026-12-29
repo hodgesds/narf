@@ -3859,7 +3859,8 @@ kernel_abi! {
     /// descriptors. `event` (an `extern "C" fn(u64) -> i32`, required) runs
     /// with `cookie` whenever `VIDIOC_STREAMON` or `VIDIOC_STREAMOFF` posts
     /// a request: read it with `narf_usb_video_request`, answer it with
-    /// `narf_usb_video_done`. One node per device (`-EBUSY`).
+    /// `narf_usb_video_done`. One node per streaming interface (`-EBUSY`); a
+    /// device may have several, of one camera or of more.
     ///
     /// # Safety
     /// `out_node` names writable `u32` storage; `event` stays mapped until

@@ -514,6 +514,65 @@ kernel_test_in!(
     smoke_module_datapath_video_node
 );
 
+/// A device with several cameras: the module registers a node for each stream, and
+/// each belongs to the camera that its interface is one of.
+fn smoke_module_datapath_video_nodes_of_two_cameras() -> TestResult {
+    extern "C" fn event(_: u64) -> i32 {
+        0
+    }
+    crate::class_registry::install_module_host();
+    let Some(device) = first_device() else {
+        return TestResult::Skip("no addressed USB device in this VM");
+    };
+    let token = module_usb_token(0xED, 0xEC);
+    let first = uvc_module_config();
+    let of = |bytes: [u8; 4]| first.windows(4).position(|place| place == bytes);
+    let (Some(stream), Some(end)) = (of([9, 4, 1, 0]), of([9, 4, 1, 1])) else {
+        return TestResult::Fail("the camera should have a stream");
+    };
+    // The second one: interface 3 says that it streams from interface 4.
+    let mut cfg = first.clone();
+    cfg.extend([9, 4, 3, 0, 0, 0x0E, 0x01, 0x00, 0]);
+    cfg.extend([13, 0x24, 1, 0, 1, 13, 0, 0, 0, 0, 0, 1, 4]);
+    let second = cfg.len();
+    cfg.extend_from_slice(&first[stream..end]);
+    cfg[second + 2] = 4;
+    let total = (cfg.len() as u16).to_le_bytes();
+    cfg[2..4].copy_from_slice(&total);
+    if !super::__open_for_test(OWNER, token, Arc::new(device), &cfg) {
+        return TestResult::Fail("could not mint a test context");
+    }
+    let live = Completion {
+        callback: Some(event),
+        cookie: 7,
+    };
+    let nodes = [1, 4].map(|iface| module_usb::video_register(OWNER, token, iface, live));
+    let again = module_usb::video_register(OWNER, token, 4, live);
+    let of_camera = |camera: u8| crate::module_video::nodes_of(OWNER, token, camera);
+    let found = [0, 3].map(of_camera);
+    super::__retire_for_test(token);
+    let left = [0, 3].map(of_camera);
+    let [Ok(one), Ok(other)] = nodes else {
+        return TestResult::Fail("each stream should get a node");
+    };
+    if again != Err(EBUSY) {
+        return TestResult::Fail("a stream has one node");
+    }
+    let (one, other) = (one as usize, other as usize);
+    if one == other || found != [Some(alloc::vec![one]), Some(alloc::vec![other])] {
+        return TestResult::Fail("a node should belong to its own camera");
+    }
+    let there = |node: usize| narf_drivers_video::devfs_bridge::get_device(node).is_some();
+    if left != [None, None] || there(one) || there(other) {
+        return TestResult::Fail("all nodes should go with the device");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/module-datapath",
+    smoke_module_datapath_video_nodes_of_two_cameras
+);
+
 /// The module video node's control relay, with the test playing the module:
 /// the kernel builds the node's controls (menus and booleans included) from
 /// the camera's answers carried through `narf_usb_video_ctrl_request` /

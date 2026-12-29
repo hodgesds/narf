@@ -11,6 +11,9 @@
 //!
 //! ## Model
 //!
+//! * **Nodes.** A device has a node for each stream of each of its cameras, which
+//!   the module registers one by one. The kernel finds out which camera and which
+//!   chain of units a stream belongs to (`uvc::topology`).
 //! * **Register.** The node's format table is built here, by the kernel,
 //!   from the VideoStreaming descriptors of the configuration the device
 //!   was probed with, through the same codec and the same
@@ -68,6 +71,7 @@ use narf_drivers_video::uvc::commit::VsProbeCommit;
 use narf_drivers_video::uvc::decode::DecoderConfig;
 use narf_drivers_video::uvc::negotiate::Bandwidth;
 use narf_drivers_video::uvc::quirks;
+use narf_drivers_video::uvc::topology;
 use narf_drivers_video::uvc::ControlId;
 use narf_drivers_video::v4l2_ioctl::{
     ControlHookFuture, ControlOps, ExtensionUnit, ExtensionUnits, ProbeHookFuture, SetHookFuture,
@@ -77,6 +81,7 @@ use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
 
 use crate::device::USBDevice;
 use crate::uvc_probe::StreamingInterface;
+use crate::xhci::EndpointConfig;
 
 const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
@@ -140,6 +145,8 @@ struct Port {
     node: u32,
     owner: u64,
     token: u64,
+    /// The VideoControl interface of its camera.
+    camera: u8,
     event: Completion,
     /// Sequence number of the latest request; never 0 once one was made.
     seq: u32,
@@ -149,8 +156,8 @@ struct Port {
     stream: [u32; 2],
     /// The latest request still waits for the module's answer.
     pending: bool,
-    /// The kernel has the slot for the status endpoint, so that no request can
-    /// go to the camera yet.
+    /// The kernel has the slot for the status endpoints, so that no request can
+    /// go to the device yet, from this node or another.
     opening: bool,
     /// `(seq, status)` of the latest answer.
     answer: Option<(u32, i32)>,
@@ -190,9 +197,10 @@ pub(crate) struct DeviceFacts {
 }
 
 /// Publish `/dev/video<N>` for the streaming interface `vs_iface` of a
-/// module-driven device whose configuration descriptor is `config`.
-/// `-EINVAL` when `vs_iface` is not the device's UVC VideoStreaming
-/// interface or its descriptors advertise no format the V4L2 layer maps.
+/// module-driven device whose configuration descriptor is `config`, with the
+/// controls of its chain. `-EINVAL` when `vs_iface` is not one that a camera of
+/// the device streams from ([`topology::cameras`]) or its descriptors advertise no
+/// format the V4L2 layer maps.
 pub(crate) fn register(
     owner: u64,
     token: u64,
@@ -208,13 +216,19 @@ pub(crate) fn register(
         known: crate::uvc_params::with_forced_quirks(device.known),
         ..device
     };
-    let probe = narf_drivers_video::uvc::probe_uvc(config).map_err(|_| EINVAL)?;
-    if probe.vs_interface != vs_iface {
-        return Err(EINVAL);
-    }
+    let cameras = topology::cameras(config);
+    let find = |camera: &topology::Camera| {
+        let mut streams = camera.streams.iter();
+        streams.position(|stream| stream.interface == vs_iface)
+    };
+    let mut places = cameras.iter();
+    let (camera, stream) = places
+        .find_map(|camera| Some((camera, &camera.streams[find(camera)?])))
+        .ok_or(EINVAL)?;
     // The port keeps these.
     let stream_formats = with_shared_alloc(|| {
-        let mut formats = narf_drivers_video::uvc::parse_streaming_descriptors(&probe.vs_cs_blob)?;
+        let mut formats =
+            narf_drivers_video::uvc::parse_streaming_descriptors(&stream.descriptors)?;
         quirks::correct_formats(device.known, &mut formats);
         Ok::<_, narf_drivers_video::uvc::StreamingError>(formats)
     })
@@ -225,12 +239,12 @@ pub(crate) fn register(
     if formats.is_empty() {
         return Err(EINVAL);
     }
-    let (ct, pu) = crate::uvc::parse_vc_control_units(&probe.vc_cs_blob);
+    let (ct, pu) = crate::uvc::parse_vc_control_units(&stream.chain);
     let (ct_unit_id, ct_bitmap) = ct.unwrap_or((0, 0));
     let (pu_unit_id, pu_bitmap) = pu.unwrap_or((0, 0));
     let query = pu_bitmap != 0 || ct_bitmap != 0;
     let endpoints = crate::uvc::find_video_streaming_endpoints(config);
-    let header = crate::uvc::VcHeader::parse(&probe.vc_cs_blob);
+    let header = crate::uvc::VcHeader::parse(&camera.descriptors);
     let streaming = StreamingInterface {
         formats: stream_formats,
         uvc_version: match device.known.version {
@@ -243,14 +257,15 @@ pub(crate) fn register(
             quirks: device.known.quirks,
         },
     };
-    let camera = crate::uvc_names::describe(
+    let control = camera.control;
+    let info = crate::uvc_names::describe(
         device.place,
         config,
-        probe.vc_interface,
-        &probe.vc_cs_blob,
+        control,
+        &stream.chain,
         device.known.quirks,
     );
-    let node = devfs_bridge::register_camera(camera, formats, None);
+    let node = devfs_bridge::register_camera(info, formats, None);
     // No synthetic default table: the controls the camera really has are
     // queried through the relay once the module can answer, and control
     // ioctls wait (bounded) for them, because applications enumerate
@@ -264,25 +279,54 @@ pub(crate) fn register(
     devfs_bridge::set_control_ops(node, MODULE_CONTROL_OPS);
     let node = node as u32;
     let (quirks, high_speed, d4xx) = (device.known.quirks, device.high_speed, device.d4xx);
-    let endpoint = crate::uvc_status::endpoint(config, probe.vc_interface, quirks, high_speed);
-    let status = device.usb.zip(endpoint);
-    push_port(node, owner, token, event, streaming, status.is_some());
+    let endpoint = |camera: &topology::Camera| {
+        crate::uvc_status::endpoint(config, camera.control, quirks, high_speed)
+    };
+    // With the first node come the status endpoints of all cameras of the device,
+    // and with the first node of each camera who listens there.
+    let (first, alone) = {
+        let ports = PORTS.lock();
+        let mut own = ports
+            .iter()
+            .filter(|p| (p.owner, p.token) == (owner, token));
+        let first = own.clone().next().is_none();
+        (first, own.all(|p| p.camera != control))
+    };
+    let all: Vec<EndpointConfig> = if first && device.usb.is_some() {
+        cameras.iter().filter_map(endpoint).collect()
+    } else {
+        Vec::new()
+    };
+    let status = device.usb.clone().zip(endpoint(camera).filter(|_| alone));
+    push_port(Port {
+        camera: control,
+        opening: !all.is_empty(),
+        ..Port::new(node, owner, token, event, streaming)
+    });
     // Ioctls ask them.
-    let own_units = crate::uvc_xu::units(&probe.vc_cs_blob);
+    let own_units = crate::uvc_xu::units(&camera.descriptors);
     let units = with_shared_alloc(|| {
-        let units = crate::uvc_xu::units(&probe.vc_cs_blob);
+        let units = crate::uvc_xu::units(&stream.chain);
         Arc::new(CameraUnits { node, units })
     });
     devfs_bridge::set_extension_units(node as usize, units);
     narf_scheduler::spawn(async move {
+        if let Some(device) = &device.usb {
+            for endpoint in all {
+                crate::uvc_status::configure(device, endpoint).await;
+            }
+        }
+        opened(node);
         if let Some((device, endpoint)) = status {
+            while is_opening(&PORTS.lock(), owner, token) {
+                narf_time::sleep_ms(1).await;
+            }
             let camera = crate::uvc_status::ModuleCamera {
                 owner,
                 token,
+                control,
                 device,
             };
-            camera.configure(endpoint).await;
-            opened(node);
             narf_scheduler::spawn(crate::uvc_status::listen(camera, endpoint));
         }
         let pipe = RelayPipe::new(node);
@@ -303,13 +347,20 @@ fn opened(node: u32) {
     }
 }
 
-/// The nodes of the camera that module `owner` was offered as `token`; `None` once
-/// there are none.
-pub(crate) fn nodes_of(owner: u64, token: u64) -> Option<Vec<usize>> {
+/// Whether the kernel still configures the status endpoints of the device that
+/// module `owner` was offered as `token`.
+fn is_opening(ports: &[Port], owner: u64, token: u64) -> bool {
+    let mut own = ports.iter().filter(|p| p.opening);
+    own.any(|p| (p.owner, p.token) == (owner, token))
+}
+
+/// The nodes of the camera with VideoControl interface `camera` of the device that
+/// module `owner` was offered as `token`; `None` once there are none.
+pub(crate) fn nodes_of(owner: u64, token: u64, camera: u8) -> Option<Vec<usize>> {
     let ports = PORTS.lock();
     let own = ports
         .iter()
-        .filter(|p| (p.owner, p.token) == (owner, token));
+        .filter(|p| (p.owner, p.token, p.camera) == (owner, token, camera));
     let nodes: Vec<usize> = own.map(|p| p.node as usize).collect();
     (!nodes.is_empty()).then_some(nodes)
 }
@@ -322,32 +373,37 @@ pub(crate) fn bound_controls(node: usize) -> Option<crate::uvc_status::BoundCont
     Some((port.controls.clone(), (port.pu_unit_id, port.ct_unit_id)))
 }
 
-fn push_port(
-    node: u32,
-    owner: u64,
-    token: u64,
-    event: Completion,
-    streaming: StreamingInterface,
-    opening: bool,
-) {
-    let streaming = with_shared_alloc(|| Arc::new(streaming));
-    PORTS.lock().push(Port {
-        node,
-        owner,
-        token,
-        event,
-        seq: 0,
-        op: 0,
-        stream: [0; 2],
-        pending: false,
-        opening,
-        answer: None,
-        ctrl: CtrlChannel::default(),
-        streaming,
-        pu_unit_id: 0,
-        ct_unit_id: 0,
-        controls: Vec::new(),
-    });
+impl Port {
+    fn new(
+        node: u32,
+        owner: u64,
+        token: u64,
+        event: Completion,
+        streaming: StreamingInterface,
+    ) -> Self {
+        Port {
+            node,
+            owner,
+            token,
+            camera: 0,
+            event,
+            seq: 0,
+            op: 0,
+            stream: [0; 2],
+            pending: false,
+            opening: false,
+            answer: None,
+            ctrl: CtrlChannel::default(),
+            streaming: with_shared_alloc(|| Arc::new(streaming)),
+            pu_unit_id: 0,
+            ct_unit_id: 0,
+            controls: Vec::new(),
+        }
+    }
+}
+
+fn push_port(port: Port) {
+    PORTS.lock().push(port);
 }
 
 /// Query the camera's controls through the relay and install them on the
@@ -401,9 +457,17 @@ async fn start_from_defaults(node: u32) {
     };
     devfs_bridge::set_default_stream(node as usize, defaults).await;
     if silent {
-        // Such a camera is of no use, and gets no node (`uvc_register_video`).
-        PORTS.lock().retain(|p| p.node != node);
-        devfs_bridge::unregister_video(node as usize);
+        // Such a camera is of no use, and gets no node at all (`uvc_probe`).
+        let place = {
+            let ports = PORTS.lock();
+            let port = ports.iter().find(|p| p.node == node);
+            port.map(|p| (p.owner, p.token, p.camera))
+        };
+        let nodes = place.and_then(|(owner, token, camera)| nodes_of(owner, token, camera));
+        for node in nodes.unwrap_or_default() {
+            PORTS.lock().retain(|p| p.node as usize != node);
+            devfs_bridge::unregister_video(node);
+        }
     }
 }
 
@@ -417,10 +481,17 @@ fn streaming_of(node: usize) -> Result<Arc<StreamingInterface>, i64> {
 /// Withdraw a module's node (context retired). Any STREAMON/STREAMOFF still
 /// waiting on the module fails with `ENODEV`.
 pub(crate) fn retire(owner: u64, token: u64, node: u32) {
-    PORTS
-        .lock()
-        .retain(|p| !(p.owner == owner && p.token == token && p.node == node));
-    devfs_bridge::unregister_video(node as usize);
+    let own = |p: &Port| (p.owner, p.token, p.node) == (owner, token, node);
+    let there = {
+        let mut ports = PORTS.lock();
+        let there = ports.iter().any(own);
+        ports.retain(|p| !own(p));
+        there
+    };
+    // One that was withdrawn before may have given its number to another.
+    if there {
+        devfs_bridge::unregister_video(node as usize);
+    }
 }
 
 fn owned<T>(
@@ -584,17 +655,20 @@ async fn relay(
     let gone = RelayError::Relay(i64::from(-ENODEV));
     let deadline = narf_time::Deadline::after_ns(CTRL_TIMEOUT_NS);
     // One request at a time per node: wait for the channel to be free, and for
-    // the camera to be reached at all.
+    // the device to be reached at all.
     let (owner, event, seq) = loop {
         {
             let mut ports = PORTS.lock();
+            let place = ports.iter().find(|p| p.node == node);
+            let place = place.map(|p| (p.owner, p.token));
+            let opening = place.is_some_and(|(owner, token)| is_opening(&ports, owner, token));
             let Some(port) = ports.iter_mut().find(|p| p.node == node) else {
                 return Err(gone);
             };
             // A request whose waiter gave up and that the module never
             // answered stops holding the channel once it expires.
             let stale = port.ctrl.expires.is_some_and(|d| d.expired());
-            if !port.opening && (!port.ctrl.pending || stale) {
+            if !opening && (!port.ctrl.pending || stale) {
                 let seq = port.ctrl.seq.wrapping_add(1).max(1);
                 port.ctrl.seq = seq;
                 port.ctrl.words = [
@@ -888,21 +962,16 @@ pub fn __register_for_test() -> u32 {
     devfs_bridge::set_stream_ops(node, MODULE_STREAM_OPS);
     devfs_bridge::set_control_ops(node, MODULE_CONTROL_OPS);
     let node = node as u32;
-    push_port(
-        node,
-        0,
-        0,
-        Completion {
-            callback: None,
-            cookie: 0,
-        },
-        StreamingInterface {
-            formats: Vec::new(),
-            uvc_version: 0x0100,
-            bandwidth: Bandwidth::default(),
-        },
-        false,
-    );
+    let event = Completion {
+        callback: None,
+        cookie: 0,
+    };
+    let streaming = StreamingInterface {
+        formats: Vec::new(),
+        uvc_version: 0x0100,
+        bandwidth: Bandwidth::default(),
+    };
+    push_port(Port::new(node, 0, 0, event, streaming));
     node
 }
 
@@ -946,12 +1015,17 @@ mod tests {
     use core::task::{Context, Waker};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
-    /// No request goes to the module while the kernel has the camera's slot for the
-    /// status endpoint. Afterwards the listener finds the node and its controls.
+    /// No request goes to the module while the kernel has the device's slot for the
+    /// status endpoints, whichever node it comes from. Afterwards the listener
+    /// finds the nodes of its camera and their controls.
     fn smoke_module_video_status_endpoint_goes_first() -> TestResult {
+        let first = __register_for_test();
         let node = __register_for_test();
-        if let Some(port) = PORTS.lock().iter_mut().find(|p| p.node == node) {
+        if let Some(port) = PORTS.lock().iter_mut().find(|p| p.node == first) {
             port.opening = true;
+            port.camera = 3;
+        }
+        if let Some(port) = PORTS.lock().iter_mut().find(|p| p.node == node) {
             port.pu_unit_id = 2;
             port.controls = alloc::vec![(ControlId::Brightness, 2)];
         }
@@ -960,24 +1034,28 @@ mod tests {
         let mut cx = Context::from_waker(Waker::noop());
         let _ = ask.as_mut().poll(&mut cx);
         let early = ctrl_request(0, 0, node);
-        opened(node);
+        opened(first);
         let deadline = narf_time::Deadline::after_ms(500);
         while ctrl_request(0, 0, node).is_err() && !deadline.expired() {
             let _ = ask.as_mut().poll(&mut cx);
         }
         let late = ctrl_request(0, 0, node).map(|request| request[1]);
-        let nodes = nodes_of(0, 0);
+        let nodes = nodes_of(0, 0, 0);
         let bound = bound_controls(node as usize);
+        let others = nodes_of(0, 0, 3);
         retire(0, 0, node);
+        retire(0, 0, first);
         if early != Err(EAGAIN) || late != Ok(0x81) {
             return TestResult::Fail("a request should wait for the status endpoint");
         }
-        if !nodes.is_some_and(|nodes| nodes.contains(&(node as usize)))
+        let (node, first) = (node as usize, first as usize);
+        if !nodes.is_some_and(|nodes| nodes.contains(&node) && !nodes.contains(&first))
+            || others != Some(alloc::vec![first])
             || bound != Some((alloc::vec![(ControlId::Brightness, 2)], (2, 0)))
         {
             return TestResult::Fail("the listener should find the node");
         }
-        if bound_controls(node as usize).is_some() {
+        if bound_controls(node).is_some() {
             return TestResult::Fail("a node that is gone has no controls");
         }
         TestResult::Pass
