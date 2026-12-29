@@ -141,7 +141,8 @@ queue with ICMP errors and are read with `MSG_ERRQUEUE`: `SCM_TIMESTAMPING{,_NEW
 (+ `SCM_TIMESTAMPING_OPT_STATS`) then `PACKET_TX_TIMESTAMP`, `IP_RECVERR`
 (with `ip_cmsg_recv` under `OPT_CMSG`) or `IPV6_RECVERR`, raising POLLERR.
 Datagrams the socket layer loops back in-process are stamped as `lo` stamps
-them (`SCHED`, `SND`; TCP's `ACK` at once). Receives report
+them (`SCHED`, `SND`; TCP's `ACK` at once), with the statistics of the connection
+within the host (`End::opt_stats`). Receives report
 `SCM_TIMESTAMPING` (software and driver hardware stamps,
 `SCM_TIMESTAMPING_PKTINFO`) per `__sock_recv_timestamp` / `tcp_recv_timestamp`.
 

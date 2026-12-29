@@ -849,8 +849,13 @@ fn emit_tcb_frame_on(
 ) -> Result<(), TxRefusal> {
     let charge = sending == Sending::Charged;
     let iface_name = dev.name.as_str();
-    let (net_ns_id, is_ipv6, priority, tstamp, unheard) = {
+    let (net_ns_id, is_ipv6, priority, tstamp, unheard, now_ns) = {
         let mut tcb = arc.lock();
+        // `tcp_clock_cache`, for what is stamped with it.
+        let now_ns = match charge || tcb.tstamp.is_some() {
+            true => narf_scheduler::narf_time::monotonic_ns(),
+            false => 0,
+        };
         if queued.is_none() {
             let again = sending == Sending::Again;
             snmp::sending(&tcb, frame.bytes(), meta.tso_mss, again);
@@ -860,8 +865,10 @@ fn emit_tcb_frame_on(
         // The `SO_TIMESTAMPING` request of the key this segment holds.
         let tstamp = if tcb.tstamp.is_some() {
             let v6 = tcb.is_ipv6;
+            let edt = tcb.wstamp_ns.max(now_ns);
             segment_span(frame.bytes(), v6).and_then(|(seq, off, len)| {
-                super::tstamp::segment_tstamp(&mut tcb, seq, &frame.bytes()[off..off + len])
+                let payload = &frame.bytes()[off..off + len];
+                super::tstamp::segment_tstamp(&mut tcb, seq, payload, edt)
             })
         } else {
             None
@@ -872,6 +879,7 @@ fn emit_tcb_frame_on(
             tcb.priority,
             tstamp,
             tcb.unheard.then_some((tcb.id, tcb.refused, tcb.on_syn)),
+            now_ns,
         )
     };
     // `skb->priority = sk->sk_priority` (`__ip_queue_xmit`).
@@ -1001,12 +1009,7 @@ fn emit_tcb_frame_on(
         let rate = rate::pacing_rate(&tcb);
         tcb.pacing_rate = rate;
         wstamp_before = Some(tcb.wstamp_ns);
-        info.edt_ns = crate::txq::edt_stamp(
-            &mut tcb.wstamp_ns,
-            narf_scheduler::narf_time::monotonic_ns(),
-            frame.len() as u32,
-            rate,
-        );
+        info.edt_ns = crate::txq::edt_stamp(&mut tcb.wstamp_ns, now_ns, frame.len() as u32, rate);
     }
     let result = match (frame, queued) {
         (TxFrame::Dma(mut f), Some((driver, bind))) => {
@@ -8405,6 +8408,7 @@ fn process_in_state(
         super::traffic::received(&mut t, payload.len());
         t.rcv_tos = rx.tos;
         t.txhash.arrived = rx.flow_label;
+        super::tstamp::arrived(&mut t, rx.ttl);
         // `sk_incoming_cpu_update`.
         t.incoming_cpu = narf_lib::percpu::current_cpu() as i32;
         if is_opened_by_listener(&t) {
@@ -9504,7 +9508,7 @@ fn handle_ack(
         recovery::sacktag(&mut t, &fresh, now, &mut flags, &mut delivered);
     }
     // Cumulative ACK math.
-    let mut acked_tstamps = Vec::new();
+    let mut acked_tstamps = Default::default();
     if flags.advanced {
         t.snd_una = ack;
         t.bytes_acked = t

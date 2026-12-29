@@ -15,6 +15,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use super::rate::{Clock, Rate};
 use super::{End, DELACK_NS, MS, RTO_NS};
+use crate::sock_tstamp::{Reported, TcpOptStats};
 use crate::tcp::core::TcpInfoSnapshot;
 
 /// `TCP_INIT_CWND`.
@@ -155,6 +156,34 @@ impl End {
             is_app_limited: own.rate.is_app_limited(),
             busy_us: own.busy.us(now),
             rwnd_limited_us: own.no_room.us(now),
+        }
+    }
+
+    /// `tcp_get_timestamping_opt_stats` at `now` (nanoseconds), for a segment and an ACK of
+    /// which is `reported` that. SO_MAX_PACING_RATE is `most`.
+    pub fn opt_stats(&self, now: u64, most: u64, reported: Reported) -> TcpOptStats {
+        let info = self.info(now);
+        let unsent = info.tcb.notsent_bytes;
+        TcpOptStats {
+            busy_us: info.busy_us,
+            rwnd_limited_us: info.rwnd_limited_us,
+            data_segs_out: info.data_segs_out.into(),
+            pacing_rate: info.pacing_rate.min(most),
+            delivery_rate: info.delivery_rate,
+            delivery_rate_app_limited: info.is_app_limited.into(),
+            snd_cwnd: info.tcb.snd_cwnd,
+            reordering: info.tcb.reordering,
+            min_rtt_us: info.min_rtt_us,
+            snd_ssthresh: info.tcb.snd_ssthresh,
+            delivered: info.delivered,
+            sndq_size: unsent + self.other().unacked.load(Relaxed),
+            bytes_sent: info.bytes_sent,
+            srtt_us: info.tcb.rtt_us,
+            bytes_notsent: unsent,
+            edt_ns: reported.edt_ns,
+            ack_ttl: reported.ack_ttl,
+            // No segment is lost or late, and none has another way.
+            ..TcpOptStats::default()
         }
     }
 }

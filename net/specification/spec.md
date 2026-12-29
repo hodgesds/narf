@@ -3164,8 +3164,10 @@ The protocol-independent half of `SO_TIMESTAMPING` for every socket family
   Reports follow `__skb_tstamp_tx` / `__skb_complete_tx_timestamp`
   (`OPT_TSONLY`, `OPT_STATS`, `OPT_ID`, `net.core.tstamp_allow_data` via
   `set_tstamp_allow_data`) and reach the `ErrQueue` as `TstampSkb`.
-- `TcpTsMark` / `tcp_ack_tstamp(mark)` and `TcpOptStats::encode()`
-  (`tcp_get_timestamping_opt_stats`, 64-bit layout) serve TCP (§3.7).
+- `TcpTsMark` / `tcp_ack_tstamp(mark, ttl)` and `TcpOptStats::encode()`
+  (`tcp_get_timestamping_opt_stats`, 64-bit layout) serve TCP (§3.7). `Reported` has
+  what the statistics say of the packets: when the segment was to leave, by
+  `CLOCK_MONOTONIC`, and the TTL of the ACK in the report about that.
 - Receive: `sock_recv_timestamp(mode, tsflags, &RxSkbTstamp, data)` and
   `tcp_recv_timestamp(mode, tsflags, sw, hw)` return the control messages
   (`(level, type, data)`) Linux emits, in its order. The receive core holds

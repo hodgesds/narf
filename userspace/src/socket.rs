@@ -14908,7 +14908,7 @@ impl SocketFile {
         // gives it at once.
         if let Some(flow) = loopback {
             if n > 0 {
-                self.loopback_stream_tstamps(flow, &buf[..n]);
+                self.loopback_stream_tstamps(flow, &buf[..n], tx.writer.clone());
             }
         }
         // Wake any peer parked in poll/epoll/recv on the other end of this
