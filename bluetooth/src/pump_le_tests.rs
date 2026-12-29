@@ -14,7 +14,10 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::tests::run_fixture;
-use super::{cancel_connect, connect, pump_once, test_entropy, with_core};
+use super::{
+    cancel_connect, classic_connect, classic_phase, connect, pump_once, test_entropy, with_core,
+};
+use crate::classic::ClassicPhase;
 use crate::controller::{self, ControllerInfo};
 use crate::event::EventCode;
 use crate::gap::CentralPhase;
@@ -781,3 +784,42 @@ kernel_test_in!(
     "bluetooth/pump",
     smoke_pump_discovery_goes_from_scan_to_inquiry
 );
+
+/// A BR/EDR connect while a discovery inquires cancels the inquiry, and the
+/// page goes out when that is done: no Inquiry Complete follows (§7.1.2). The
+/// discovery is over. A page that a reset leaves without an end keeps no
+/// other one back.
+fn smoke_pump_page_ends_the_discovery() -> TestResult {
+    run_fixture(|| {
+        let radio = Obedient::powered([0; 8])?;
+        // BR/EDR alone.
+        radio.set(START_DISCOVERY, &[0x01])?;
+        let _ = radio.sent();
+        if classic_connect(0, PEER).is_err() {
+            return Err("the connect was refused");
+        }
+        radio.settle();
+        let sent: Vec<u16> = radio.sent().iter().map(|c| c.opcode).collect();
+        if sent != [op::HCI_INQUIRY_CANCEL, op::HCI_CREATE_CONNECTION] {
+            return Err("the page did not go out when the inquiry was cancelled");
+        }
+        if with_core(0, |core| core.discovery.is_on()) != Some(false) {
+            return Err("the discovery went on without its inquiry");
+        }
+        radio.set(SET_POWERED, &[0])?;
+        radio.set(SET_POWERED, &[1])?;
+        if classic_phase(0) != Some(ClassicPhase::Idle) {
+            return Err("a page from before the reset is still waited for");
+        }
+        // The end of a link is not that of an inquiry next to it.
+        let _ = with_core(0, |core| core.classic.note_connection_complete(0x00, 0x42));
+        radio.set(START_DISCOVERY, &[0x01])?;
+        let _ = with_core(0, |core| core.classic.note_disconnected());
+        radio.event(EventCode::InquiryComplete, &[0x00]);
+        if with_core(0, |core| core.discovery.is_on()) != Some(false) {
+            return Err("a link that ended took the end of the inquiry with it");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_page_ends_the_discovery);

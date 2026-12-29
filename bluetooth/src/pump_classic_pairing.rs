@@ -50,6 +50,9 @@ pub(crate) const MAX_CLASSIC_PAIRINGS: usize = 16;
 /// ACL link type in a Connection Request (§7.7.4).
 const LINK_TYPE_ACL: u8 = 0x01;
 
+/// HCI error 0x1F, Unspecified Error.
+const ERR_UNSPECIFIED: u8 = 0x1F;
+
 /// Role byte for Accept_Connection_Request: stay peripheral (Linux
 /// answers 0x01 unless the host asked to be central).
 const ROLE_REMAIN_PERIPHERAL: u8 = 0x01;
@@ -712,6 +715,28 @@ impl PumpCore {
         } else if self.classic.phase == ClassicPhase::Paging {
             let _ = self.send_command(op::HCI_CREATE_CONNECTION_CANCEL, &bd);
         }
+    }
+
+    /// The inquiry has ended before its time, for a page that goes out now
+    /// unless `pages` is false. No Inquiry Complete follows a cancel
+    /// (§7.1.2), and the discovery that it was for is over (Linux
+    /// `hci_cc_inquiry_cancel`).
+    pub(super) fn inquiry_stopped(&mut self, pages: bool) {
+        self.classic.note_idle();
+        self.discovery_inquiry_lost();
+        let Some(page) = self.pending_page.take() else {
+            return;
+        };
+        let bd = page.bd_addr;
+        if !pages || self.issue_page(page).is_err() {
+            self.page_dropped(bd);
+        }
+    }
+
+    /// The page of `bd` does not go out: whoever waits for it is told.
+    pub(super) fn page_dropped(&mut self, bd: [u8; 6]) {
+        self.fail_outbound_acl_pending(false);
+        self.classic_pairing_connection_complete(ERR_UNSPECIFIED, 0, bd, LINK_TYPE_ACL);
     }
 
     /// Whether the PIN that `bd` waits for must have 16 digits, because

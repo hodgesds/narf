@@ -121,9 +121,8 @@ pub(super) struct Discovery {
     names_until: Option<Deadline>,
     /// The scan was taken off the air for a call, which ends the discovery.
     interrupted: bool,
-    /// An inquiry was cancelled with the discovery: its Command Complete is
-    /// its end (§7.1.2).
-    cancelled: bool,
+    /// The inquiry on the air is for it.
+    inquires: bool,
     unanswered: Option<Unanswered>,
     hits: Vec<Hit>,
 }
@@ -175,7 +174,6 @@ impl PumpCore {
             kind,
             limited,
             filter,
-            cancelled: self.discovery.cancelled,
             ..Discovery::default()
         };
         if kind == DISCOV_TYPE_BREDR {
@@ -207,7 +205,6 @@ impl PumpCore {
             self.send_command_obj(&classic::build_inquiry_cancel())
                 .map_err(|_| CentralError::Transport)?;
             self.classic.note_inquiry_stopping();
-            self.discovery.cancelled = true;
         }
         if self.central.phase == CentralPhase::Scanning && !self.scans_passively() {
             self.send_scan_disable()
@@ -223,21 +220,14 @@ impl PumpCore {
         if let Some(bd_addr) = asked {
             let _ = self.send_command(op::HCI_REMOTE_NAME_REQUEST_CANCEL, &bd_addr);
         }
-        self.forget_discovery();
+        self.discovery = Discovery::default();
         Ok(())
     }
 
-    fn forget_discovery(&mut self) {
-        self.discovery = Discovery {
-            cancelled: self.discovery.cancelled,
-            ..Discovery::default()
-        };
-    }
-
     /// The discovery is over: tell userspace.
-    fn discovery_over(&mut self) {
+    pub(super) fn discovery_over(&mut self) {
         if self.discovery.is_on() {
-            self.forget_discovery();
+            self.discovery = Discovery::default();
             crate::mgmt::discovery_ended(self.index);
         }
     }
@@ -315,6 +305,7 @@ impl PumpCore {
             .is_ok();
         if sent {
             self.classic.note_inquiry_started();
+            self.discovery.inquires = true;
         }
         sent
     }
@@ -373,10 +364,10 @@ impl PumpCore {
     /// userspace needs, and then the discovery is over (Linux
     /// `hci_inquiry_complete_evt`).
     pub(super) fn discovery_inquiry_done(&mut self) {
-        self.discovery.cancelled = false;
         if self.discovery.state != State::Finding || self.discovery.scan_until.is_some() {
             return;
         }
+        self.discovery.inquires = false;
         self.discovery.names_until = Some(Deadline::after_ms(NAMES_MS));
         if self.ask_next_name() {
             self.discovery.state = State::Resolving;
@@ -385,10 +376,12 @@ impl PumpCore {
         }
     }
 
-    /// Whether the Inquiry Cancel that has completed was for a discovery
-    /// that was stopped. No Inquiry Complete follows it (§7.1.2).
-    pub(super) fn discovery_inquiry_cancelled(&mut self) -> bool {
-        core::mem::take(&mut self.discovery.cancelled)
+    /// The inquiry was cancelled. A discovery that has it is over: this side
+    /// calls a peer.
+    pub(super) fn discovery_inquiry_lost(&mut self) {
+        if self.discovery.inquires {
+            self.discovery_over();
+        }
     }
 
     /// Ask the nearest device whose name is needed for it (Linux

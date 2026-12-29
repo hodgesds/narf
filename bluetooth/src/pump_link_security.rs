@@ -39,6 +39,7 @@ use super::{
     MAX_SERVICE_CHANNELS,
 };
 use crate::bond_store::FULL_KEY_SIZE;
+use crate::classic::ClassicPhase;
 use crate::classic_security::{LinkKey, LK_AUTH_COMBINATION_P256};
 use crate::event::RemoteFeatures;
 use crate::gap::DISCONNECT_REASON_AUTH_FAILURE;
@@ -705,13 +706,26 @@ impl PumpCore {
         }
     }
 
-    /// The controller was reset (§7.3.2) and answers none of the commands
-    /// from before.
+    /// The controller was reset (§7.3.2): it answers none of the commands
+    /// from before, and a scan, a call, an inquiry or a page is over. Calls
+    /// into nothing else, as the lock of the pumps may be held.
     pub(super) fn on_controller_reset(&mut self) {
         self.key_size_reads.clear();
         self.security_commands.clear();
         self.name_requests.clear();
-        self.forget_lists();
+        self.disconnecting.clear();
+        self.restart_background();
+        self.pending_inquiry_mode = None;
+        self.classic.note_inquiry_mode(0);
+        self.pending_page = None;
+        if !matches!(
+            self.classic.phase,
+            ClassicPhase::Idle | ClassicPhase::Connected
+        ) {
+            self.classic.note_idle();
+            self.fail_outbound_acl_pending(false);
+            self.classic_pairings.retain(|p| p.handle.is_some());
+        }
     }
 
     /// Remember which link a command that secures one is for: its Command

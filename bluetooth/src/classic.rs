@@ -413,7 +413,7 @@ pub enum ClassicPhase {
     Idle,
     /// HCI_Inquiry issued, awaiting Inquiry Complete (§7.7.1).
     Inquiring,
-    /// HCI_Inquiry_Cancel issued, awaiting Inquiry Complete.
+    /// HCI_Inquiry_Cancel issued, awaiting its Command Complete.
     InquiryStopping,
     /// HCI_Create_Connection issued, awaiting Connection Complete (§7.7.3).
     Paging,
@@ -625,7 +625,10 @@ impl ClassicCentral {
     /// Apply a Disconnection Complete event — clears connection state.
     pub fn note_disconnected(&mut self) {
         self.connected_handle = None;
-        self.phase = ClassicPhase::Idle;
+        // An inquiry or a page goes on.
+        if self.phase == ClassicPhase::Connected {
+            self.phase = ClassicPhase::Idle;
+        }
     }
 
     /// Record a Write_Scan_Enable mode the controller accepted.

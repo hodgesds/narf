@@ -417,7 +417,10 @@ identity and complete firmware/protocol enable before generic HCI commands.
   Everything else is INVALID_PARAMS, and every refusal echoes the type.
   After an inquiry the devices are asked for their names that CONFIRM_NAME
   says userspace does not know, and then the discovery ends by itself with
-  DISCOVERING 0. An advertisement and its scan response are one
+  DISCOVERING 0. A connect or pairing over BR/EDR meanwhile cancels the
+  inquiry, which ends the discovery, and pages when the cancel has completed
+  (no Inquiry Complete follows one, §7.1.2). A reset ends a discovery, an
+  inquiry and a page. An advertisement and its scan response are one
   DEVICE_FOUND. A service discovery reports only devices that have the RSSI
   asked for and name one of the UUIDs. SET_SCAN_PARAMS stores the
   parameters of the passive scan (HCI §7.8.10 bounds).
