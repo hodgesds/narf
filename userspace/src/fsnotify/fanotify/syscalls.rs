@@ -104,6 +104,7 @@ fn make_group(flags: u32, file_flags: u32) -> Result<(FanotifyFile, u32), i64> {
     if has(init::ENABLE_AUDIT) && !handlers::capable(handlers::CAP_AUDIT_WRITE) {
         return Err(EPERM);
     }
+    let memory = Group::memory().ok_or(ENOMEM)?;
     let listener = Listener {
         held,
         flags,
@@ -111,7 +112,7 @@ fn make_group(flags: u32, file_flags: u32) -> Result<(FanotifyFile, u32), i64> {
         unprivileged,
         #[cfg(feature = "container")]
         user_ns: crate::namespaces::current_user_ns(current_task_id()),
-        queue: Queue::new(max),
+        queue: Queue::new(max, memory),
         unanswered: IrqSafeSpinLock::new(Vec::new()),
     };
     let group = Group::new(priority, Kind::Fanotify(listener));

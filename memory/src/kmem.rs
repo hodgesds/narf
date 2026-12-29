@@ -655,6 +655,43 @@ mod charged {
             Self::anyway(KernelItem::SlabUnreclaimable, bytes)
         }
 
+        /// Charge `bytes` more to the cgroup that is charged for `self`, whichever task asks
+        /// (`set_active_memcg`), without waiting for room. `None`: there is none.
+        #[must_use]
+        pub fn more(&self, bytes: u64) -> Option<Self> {
+            let Some(ops) = memcg::installed().filter(|_| self.id != 0) else {
+                return Some(Self::NONE);
+            };
+            let id = (try_charge(ops, self.id, bytes))
+                .inspect_err(|full| (ops.sock_refused)(*full))
+                .ok()?;
+            Some(self.counted(ops, id, bytes))
+        }
+
+        /// [`Self::more`], past any limit if there is no room (`__GFP_NOFAIL`).
+        pub fn more_anyway(&self, bytes: u64) -> Self {
+            let Some(ops) = memcg::installed().filter(|_| self.id != 0) else {
+                return Self::NONE;
+            };
+            let id = try_charge(ops, self.id, bytes)
+                .unwrap_or_else(|_| charge_anyway(ops, self.id, bytes));
+            self.counted(ops, id, bytes)
+        }
+
+        /// `id` was charged `bytes` for what is of the same kind as `self`.
+        fn counted(&self, ops: &MemcgOps, id: u32, bytes: u64) -> Self {
+            let node = local_node();
+            if id != 0 {
+                count(ops, id, node, self.item, bytes as i64);
+            }
+            Self {
+                bytes,
+                id,
+                item: self.item,
+                node: node as u8,
+            }
+        }
+
         /// Whether cgroup `id`, or one below it, is charged.
         pub fn is_charged_to(&self, id: u32) -> bool {
             self.id != 0 && memcg::installed().is_some_and(|ops| (ops.within)(self.id, id))
@@ -819,6 +856,15 @@ mod uncharged {
 
         #[must_use]
         pub fn current_anyway(_bytes: u64) -> Self {
+            Self::NONE
+        }
+
+        #[must_use]
+        pub fn more(&self, _bytes: u64) -> Option<Self> {
+            Some(Self::NONE)
+        }
+
+        pub fn more_anyway(&self, _bytes: u64) -> Self {
             Self::NONE
         }
 

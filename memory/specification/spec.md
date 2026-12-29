@@ -285,6 +285,9 @@ impl KernelCharge {
     pub fn waiting(item: KernelItem, bytes: u64) -> Option<Self>;
     pub fn waiting_on(item: KernelItem, node: usize, bytes: u64) -> Option<Self>;
     pub fn anyway(item: KernelItem, bytes: u64) -> Self;
+    /// For the cgroup that is charged for `self`, whichever task asks.
+    pub fn more(&self, bytes: u64) -> Option<Self>;
+    pub fn more_anyway(&self, bytes: u64) -> Self;
 }
 /// Have up to 64 pages ready on this CPU for what is charged `anyway` next, as
 /// `waiting` has room made. With no lock held. `false`: fail with ENOMEM.

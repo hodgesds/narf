@@ -1010,7 +1010,7 @@ fn in_test_group(test: fn() -> Result<(), &'static str>) -> TestResult {
 
 #[cfg(feature = "container")]
 fn namespaces() -> Result<(), &'static str> {
-    use crate::namespaces::{global_uts, room_for, UtsNamespace, CLONE_NEWNS, CLONE_NEWUTS};
+    use crate::namespaces::{room_for, UtsNamespace, CLONE_NEWNS, CLONE_NEWUTS};
     use crate::pid_ns::PidNamespace;
 
     fn gone<T>(object: T) -> bool {
@@ -1020,7 +1020,7 @@ fn namespaces() -> Result<(), &'static str> {
 
     object_is_charged(
         size_of::<UtsNamespace>(),
-        || Ok(UtsNamespace::clone_from(&global_uts())),
+        || Ok(UtsNamespace::clone_from(&UtsNamespace::new_default())),
         gone,
     )?;
     object_is_charged(
@@ -1051,4 +1051,70 @@ fn smoke_memcg_namespaces_are_charged_to_their_maker() -> TestResult {
 kernel_test_in!(
     "userspace/socket",
     smoke_memcg_namespaces_are_charged_to_their_maker
+);
+
+/// An event of [`events_of_a_group`].
+struct Noted(narf_memory::KernelCharge);
+
+impl Noted {
+    const BYTES: usize = 5000;
+}
+
+impl crate::fsnotify::group::Queued for Noted {
+    fn overflow() -> Self {
+        Self(narf_memory::KernelCharge::NONE)
+    }
+
+    fn is_overflow(&self) -> bool {
+        self.0.bytes() == 0
+    }
+
+    fn bytes(&self) -> usize {
+        Self::BYTES
+    }
+
+    fn hold(&mut self, memory: narf_memory::KernelCharge) {
+        self.0 = memory;
+    }
+
+    fn merge_into(&self, _queue: &mut alloc::collections::VecDeque<Self>) -> bool {
+        false
+    }
+}
+
+fn events_of_a_group() -> Result<(), &'static str> {
+    use crate::fsnotify::group::{Group, Put, Queue, Queued};
+
+    let memory = as_member(Group::memory).ok_or("no room for a group")?;
+    let queue = Queue::new(8, memory);
+    let before = stat("slab_unreclaimable")?;
+    // Whoever causes it is in no cgroup.
+    let first = queue.put(Noted::overflow());
+    let held = stat("slab_unreclaimable")?;
+    write_file(MAX, b"4096")?;
+    let second = queue.put(Noted::overflow());
+    let third = queue.put(Noted::overflow());
+    write_file(MAX, b"max")?;
+    let left = queue.close();
+    check(
+        first == Put::Queued && held == before + Noted::BYTES,
+        "an event is not charged to the cgroup of who watches",
+    )?;
+    check(
+        (second, third, left.len()) == (Put::Overflowed, Put::Lost, 2),
+        "an event past memory.max does not make the queue overflow",
+    )?;
+    drop(left);
+    check(
+        stat("slab_unreclaimable")? == before,
+        "an event that was read is still charged",
+    )
+}
+
+fn smoke_memcg_events_are_charged_to_who_watches() -> TestResult {
+    in_test_group(events_of_a_group)
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_memcg_events_are_charged_to_who_watches
 );
