@@ -1401,6 +1401,8 @@ pub struct SocketFile {
     memcg: IrqSafeSpinLock<SockMemcg>,
     /// `sk->sk_cgrp_data`, see [`sk_cgroup`].
     sk_cgroup: AtomicU64,
+    /// `tp->mss_cache` of the last connection that connect(AF_UNSPEC) ended, 0 for none.
+    mss_cache: AtomicU32,
     /// The socket itself, see [`Self::memory`].
     own_memory: IrqSafeSpinLock<narf_memory::KernelCharge>,
     /// The Landlock domain that the socket was made in
@@ -3236,6 +3238,7 @@ impl SocketFile {
                     .unwrap_or_default(),
             ),
             sk_cgroup: sk_cgroup::of_new_socket(),
+            mss_cache: AtomicU32::new(0),
             own_memory: IrqSafeSpinLock::new(Default::default()),
             landlock: crate::landlock::domain_of(crate::handlers::current_task_id()),
             self_weak: self_weak.clone(),
@@ -13255,6 +13258,7 @@ impl SocketFile {
             }
             ConnectStatus::Failed(e) => {
                 self.inet_connecting.store(false, Ordering::Release);
+                self.keep_mss(narf_net::tcp::dst::mss_cache(id));
                 {
                     let mut state = self.state.lock();
                     if matches!(
@@ -13487,6 +13491,7 @@ impl SocketFile {
                 drop(state);
                 // The peer gets the RST.
                 if let Some(end) = &tx.writer {
+                    self.keep_mss(Some(end.mss()));
                     end.close(true, None, 0);
                 }
                 Self::psock_loopback_fin(&rx, &tx, true);
@@ -13496,6 +13501,7 @@ impl SocketFile {
                 let id = *tcb_id;
                 *state = self.tcp_closed_state();
                 drop(state);
+                self.keep_mss(narf_net::tcp::dst::mss_cache(id));
                 if narf_net::tcp::core::disconnect_is_an_error(id) {
                     self.set_pending_error(SockError::Stack(errno::ECONNRESET as i32));
                 }

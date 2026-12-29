@@ -108,3 +108,47 @@ kernel_test_in!(
     "syscall_abi/tcp-within-host",
     smoke_abi_tcp_maxseg_within_the_host
 );
+
+/// `mss_cache` is as the connection left it once that is over, by the FINs of both ends or
+/// by connect(2) to AF_UNSPEC. What the socket has set itself goes first then.
+fn smoke_abi_tcp_maxseg_outlives_the_connection() -> TestResult {
+    const PORT: u16 = 46_466;
+    const TCP_MAXSEG: u64 = 2;
+    let shown = |fd: u64| sockopt_get_int(fd, IPPROTO_TCP, TCP_MAXSEG);
+    with_setup(|| {
+        for at in LOOPS {
+            let (client, conn) = ends(at, PORT)?;
+            let mss = shown(client)?;
+            if mss <= 536 || shown(conn)? != mss {
+                return Err("the ends of a connection do not show its MSS");
+            }
+            let own = |value: i32| sockopt_set_int(client, IPPROTO_TCP, TCP_MAXSEG, value);
+            if own(1000)? != 0 || shown(client)? != mss {
+                return Err("TCP_MAXSEG counts for a connection that is open");
+            }
+            if !shutdown(client, SHUT_WR) || !shutdown(conn, SHUT_WR) {
+                return Err("shutdown failed");
+            }
+            if (shown(client)?, shown(conn)?) != (1000, mss) {
+                return Err("a connection that is over shows another MSS");
+            }
+            if connect_to(client, &[0u8; 16]) != Some(0) {
+                return Err("connect to AF_UNSPEC failed");
+            }
+            if shown(client)? != 1000 || own(0)? != 0 || shown(client)? != mss {
+                return Err("a socket that let its connection go shows another MSS");
+            }
+            sockopt_close(&[client, conn]);
+        }
+        let fresh = socket_for(LOOPS[0], SOCK_STREAM)?;
+        if shown(fresh)? != 536 {
+            return Err("a socket that was never connected does not show TCP_MSS_DEFAULT");
+        }
+        sockopt_close(&[fresh]);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/tcp-within-host",
+    smoke_abi_tcp_maxseg_outlives_the_connection
+);

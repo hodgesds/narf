@@ -178,22 +178,39 @@ impl SocketFile {
     }
 
     /// `do_tcp_getsockopt` for TCP_MAXSEG, which this socket has set to `own` if that is
-    /// not 0: what the segments of a connection hold, or without one what was asked for.
+    /// not 0: what the segments of a connection hold, also of the last one that is over.
+    /// Without a connection, what was asked for goes first.
     pub(super) fn tcp_mss(&self, own: u32) -> u32 {
-        /// `TCP_MSS_DEFAULT`.
-        const DEFAULT: u32 = 536;
         if let Some(mss) = self.tcb_int_option(narf_net::tcp_stack::TCP_MAXSEG) {
             return mss as u32;
         }
         // Once a connection is over the socket is in TCP_CLOSE.
-        let of_end = self
-            .loopback_rings()
-            .filter(|(rx, tx)| tcp_diag::state_of(rx, tx) != tcp_diag::CLOSE)
-            .and_then(|(_, tx)| Some(tx.writer.as_ref()?.mss()));
-        match (of_end, own) {
-            (Some(mss), _) => mss,
-            (None, 0) => DEFAULT,
-            (None, own) => own,
+        let of_end = self.loopback_rings().and_then(|(rx, tx)| {
+            let is_over = tcp_diag::state_of(&rx, &tx) == tcp_diag::CLOSE;
+            Some((tx.writer.as_ref()?.mss(), is_over))
+        });
+        let (mss, is_over) = of_end.unwrap_or_else(|| (self.last_mss(), true));
+        if is_over && own != 0 {
+            own
+        } else {
+            mss
+        }
+    }
+
+    /// `mss_cache` of a socket that has given its connection up, or never had one.
+    pub(super) fn last_mss(&self) -> u32 {
+        /// `TCP_MSS_DEFAULT`.
+        const DEFAULT: u32 = 536;
+        match self.mss_cache.load(Ordering::Relaxed) {
+            0 => DEFAULT,
+            mss => mss,
+        }
+    }
+
+    /// `tcp_disconnect` leaves `mss_cache` as the connection had it.
+    pub(super) fn keep_mss(&self, mss: Option<u32>) {
+        if let Some(mss) = mss {
+            self.mss_cache.store(mss, Ordering::Relaxed);
         }
     }
 }

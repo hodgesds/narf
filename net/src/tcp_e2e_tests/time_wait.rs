@@ -75,3 +75,32 @@ fn smoke_tcp_e2e_unread_data_outlives_time_wait() -> TestResult {
     finish(unread_data_stays())
 }
 kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_unread_data_outlives_time_wait);
+
+fn segment_size_stays() -> Result<(), &'static str> {
+    use crate::tcp::core::{close_linger, getsockopt_int, setsockopt_int, TCP_MAXSEG};
+    reset();
+    let c = open()?;
+    settle();
+    let shown = || getsockopt_int(c.client, TCP_MAXSEG).map_err(|()| "TCP_MAXSEG failed");
+    let mss = shown()?;
+    if mss <= 536 {
+        return Err("the connection has no segment size of its own");
+    }
+    close_linger(c.server, true).map_err(|()| "server close failed")?;
+    settle();
+    if state_of(c.client) != Some(TcpState::Closed) || shown()? != mss {
+        return Err("the segment size is another once the connection is over");
+    }
+    setsockopt_int(c.client, TCP_MAXSEG, 1000).map_err(|_| "TCP_MAXSEG was refused")?;
+    if shown()? != 1000 {
+        return Err("what was asked for does not go first without a connection");
+    }
+    let _ = close(c.client);
+    Ok(())
+}
+
+/// `do_tcp_getsockopt`: `mss_cache` stays after a connection is over.
+fn smoke_tcp_e2e_maxseg_outlives_the_connection() -> TestResult {
+    finish(segment_size_stays())
+}
+kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_maxseg_outlives_the_connection);

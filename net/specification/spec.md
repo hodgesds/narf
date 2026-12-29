@@ -3984,7 +3984,8 @@ announces what its route takes (`tcp::dst::begin`): `RTAX_ADVMSS`, or the MTU of
 less the headers, 256 bytes at least and 1220 over IPv6 (`tcp_dst_advmss`). A socket or
 its listener with `TCP_MAXSEG` (88 to 32767, 0 for none) announces and sends no more than
 that (`tcp_mss_clamp`, `tcp_parse_options`). `TCP_MAXSEG` reads as the size of the
-connection's segments, and without a connection as what was set, or 536.
+connection's segments. Without a connection it reads as what was set, or else as the size
+that the last connection had (`tcp::dst::mss_cache`), or 536.
 
 An ACK makes the congestion window larger only if the connection filled it, or half of
 it in slow start (`tcp::rate::is_limited`, `tcp_is_cwnd_limited`). With

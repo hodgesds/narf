@@ -127,16 +127,22 @@ fn advmss(t: &Tcb, link: Option<u32>) -> u32 {
     mss.clamp(u32::from(TCP_MIN_MSS), u32::from(u16::MAX))
 }
 
-/// `do_tcp_getsockopt` for `TCP_MAXSEG`: what the segments of connection `t` hold, or what
-/// was asked for where there is none.
+/// `do_tcp_getsockopt` for `TCP_MAXSEG`: what the segments of connection `t` hold, also once
+/// it is over. Where there is none now, what was asked for goes first.
 pub(super) fn shown_mss(t: &Tcb) -> i32 {
     /// `TCP_MSS_DEFAULT`, which `mss_cache` begins with.
     const DEFAULT: u16 = 536;
     match (t.state, t.opts.user_mss) {
-        (TcpState::Closed | TcpState::Listen, 0) => i32::from(DEFAULT),
-        (TcpState::Closed | TcpState::Listen, own) => i32::from(own),
+        (TcpState::Closed | TcpState::Listen, own) if own != 0 => i32::from(own),
+        (TcpState::Listen, _) => i32::from(DEFAULT),
         _ => send_mss(t) as i32,
     }
+}
+
+/// `mss_cache` of connection `id`, which its socket keeps when it gives the connection up
+/// (`tcp_disconnect`).
+pub fn mss_cache(id: u32) -> Option<u32> {
+    lookup_tcb(id).map(|arc| send_mss(&arc.lock()))
 }
 
 /// `tcp_connect_init`, `tcp_openreq_init_rwin`: the connection is about to send its SYN
