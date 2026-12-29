@@ -610,15 +610,6 @@ pub(crate) fn send_icmp_error(tell: &Tell<'_>, icmp_body: Vec<u8>) {
 /// ICMP Redirect code 1 — redirect datagrams for the host.
 const ICMP_REDIR_HOST: u8 = 1;
 
-/// Linux's `ip_rt_redirect_number`: how many redirects one destination is
-/// told before we stop repeating ourselves.
-const REDIRECT_MAX: u32 = 9;
-
-/// Roughly Linux's `ip_rt_redirect_silence` — quiet for this long and the
-/// count resets, so a host that stops provoking redirects can be told again
-/// later.
-const REDIRECT_SILENCE_NS: u64 = 20_000_000_000;
-
 /// Per-destination redirect budget. Linux keeps this on the `inet_peer`
 /// entry; NARF has no peer table, so a small fixed ring stands in. Overflow
 /// evicts the oldest, which at worst costs a host a redirect it would have
@@ -657,19 +648,35 @@ pub fn __reset_redirect_log_for_test() {
     }; REDIRECT_PEERS];
 }
 
-/// Claim a redirect for `dst`, or refuse because it has had enough.
+/// Claim a redirect for `dst`, or refuse because it has had enough: one gets
+/// `redirect_number` of them, `redirect_load` apart and with each one twice as far, and
+/// again after `redirect_silence` without a cause (`net.ipv4.route`).
 fn redirect_budget(dst: [u8; 4]) -> bool {
+    use narf_lib::sysctl::route4::{get, Key};
+    let value = |key| u64::try_from(get(key)).unwrap_or(0);
+    let (load_ns, silence_ns) = (
+        value(Key::RedirectLoad) * 1_000_000,
+        value(Key::RedirectSilence) * 1_000_000,
+    );
+    let most = value(Key::RedirectNumber);
+    if most == 0 {
+        return false;
+    }
     let now = narf_time::monotonic_ns();
     let mut g = REDIRECT_LOG.lock();
 
     if let Some(p) = g.iter_mut().find(|p| p.addr == dst) {
-        if now.saturating_sub(p.last_ns) > REDIRECT_SILENCE_NS {
+        if now.saturating_sub(p.last_ns) > silence_ns {
             p.count = 0;
         }
-        if p.count >= REDIRECT_MAX {
+        if u64::from(p.count) >= most {
             // Linux still stamps the time here, so the silence window is
             // measured from the last provoking packet, not the last redirect.
             p.last_ns = now;
+            return false;
+        }
+        let apart_ns = load_ns.saturating_mul(1u64.checked_shl(p.count).unwrap_or(u64::MAX));
+        if p.count != 0 && now.saturating_sub(p.last_ns) <= apart_ns {
             return false;
         }
         p.count += 1;

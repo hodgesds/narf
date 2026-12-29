@@ -63,6 +63,27 @@ impl SocketFile {
     }
 }
 
+/// `raw_icmp_error`: whether a raw socket may have sent a packet of `protocol` from `own` to
+/// `peer`, about which something came in on the device `dif`.
+pub(super) fn has_sender(ns: u64, protocol: u8, own: [u8; 4], peer: [u8; 4], dif: u32) -> bool {
+    let (own, peer) = (u32::from_be_bytes(own), u32::from_be_bytes(peer));
+    proc_sockets::raw_sockets_in(ns, u32::from(protocol)).any(|socket| {
+        let bound = socket.options.lock().bindtodevice_index;
+        let state = socket.state.lock();
+        let SocketState::InetRaw {
+            local_addr,
+            peer: to,
+            ..
+        } = &*state
+        else {
+            return false;
+        };
+        (bound == 0 || bound == dif)
+            && (*local_addr == 0 || *local_addr == own)
+            && to.is_none_or(|(to, _)| to == peer)
+    })
+}
+
 /// raw_local_deliver → raw_v4_input. Match every receiver, including the
 /// sender on a local route. Remote transmits never enter this input path.
 pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, bytes: &[u8]) {
@@ -180,3 +201,26 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, byt
         narf_net::readiness::notify(0);
     }
 }
+
+/// `raw_err`: a redirect about a packet of a raw socket is one about a packet that this host
+/// has sent, whatever its protocol is.
+fn raw_sockets_are_senders() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    const UDP: u32 = 17;
+    let (own, peer) = ([10, 83, 0, 1], [198, 51, 100, 83]);
+    let asked = |ns, protocol| has_sender(ns, protocol, own, peer, 1);
+    let socket = SocketFile::with_protocol(AF_INET, SOCK_RAW, UDP);
+    let ns = socket.net_ns_id();
+    let is_one = asked(ns, 17) && !asked(ns, 6) && !asked(ns ^ 0x7636_00c9, 17);
+    socket.options.lock().bindtodevice_index = 2;
+    let elsewhere = asked(ns, 17);
+    drop(socket);
+    if !is_one {
+        return TestResult::Fail("a raw socket is not the sender of its protocol alone");
+    }
+    if elsewhere {
+        return TestResult::Fail("a socket of another device is the sender");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!("userspace/socket-raw", raw_sockets_are_senders);

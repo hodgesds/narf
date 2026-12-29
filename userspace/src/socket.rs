@@ -2916,6 +2916,7 @@ impl SocketFile {
                 id: narf_net::alt_proto::alt_create(alt_kind),
             }
         } else if domain == AF_INET && kind == SOCK_RAW {
+            narf_net::icmp_sock::raw::install_sender_hook(inet_raw::has_sender);
             if let Some(transport) = narf_net::icmp_sock::raw::Protocol::from_number(protocol) {
                 transport.install_rx_hook(inet_raw::deliver);
             }

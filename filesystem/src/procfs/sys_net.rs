@@ -108,6 +108,7 @@ mod neigh;
 mod net4;
 mod net6;
 mod number;
+mod route4;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -563,6 +564,7 @@ pub(super) fn shown_in(dir: &[&str], name: alloc::string::String) -> alloc::stri
 /// of `net.ipv6` ([`net6::is_here`], [`neigh::is_here`]).
 pub(super) fn is_here(path: &[&str]) -> bool {
     match path {
+        ["sys", "net", "ipv4", "route", rest @ ..] => return route4::is_here(rest),
         ["sys", "net", "ipv4" | "ipv6", "neigh", rest @ ..] => return neigh::is_here(rest),
         ["sys", "net", "ipv6", rest @ ..] if !net6::is_here(rest) => return false,
         _ => {}
@@ -1068,6 +1070,7 @@ pub fn register_all() {
         perms: 0o644,
     });
     net4::register();
+    route4::register();
     register_sysctl(SysctlEntry {
         path: "net/unix/max_dgram_qlen",
         read: || read_atomic(&UNIX_MAX_DGRAM_QLEN),

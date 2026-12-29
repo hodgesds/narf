@@ -12,6 +12,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv4_conf::{self as conf, Key};
+use narf_lib::sysctl::route4;
 use narf_lib::tcb_arena::TcbString;
 use narf_scheduler::narf_time::monotonic_ns;
 
@@ -22,8 +23,16 @@ use crate::ifaddr::{iface_addrs, IfaceAddr};
 use crate::ipv4::Ipv4Addr;
 use crate::ipv6::exception::ExceptionTable;
 
-/// `ip_rt_gc_timeout` (`RT_GC_TIMEOUT`).
-const LASTS_NS: u64 = 300 * 1_000_000_000;
+/// `net.ipv4.route.gc_timeout`.
+fn lasts_ns() -> u64 {
+    let ms = route4::get(route4::Key::GcTimeout);
+    u64::try_from(ms).unwrap_or(0) * 1_000_000
+}
+
+/// `ipv4_sysctl_rtcache_flush`, which `net.ipv4.route.flush` asks for.
+pub(crate) fn flush(net_ns_id: u64) {
+    forget(Some(net_ns_id), None, None);
+}
 
 /// `struct fib_nh_exception`, with the next hop that it belongs to.
 #[derive(Debug)]
@@ -177,7 +186,7 @@ pub(crate) fn heard(flow: &Flow4<'_>, said: &Redirect<'_>) -> Option<[u8; 4]> {
         iface: TcbString::from(route.iface.as_str()),
         via: route.gateway?.0,
         gateway: said.gateway,
-        until_ns: monotonic_ns().saturating_add(LASTS_NS),
+        until_ns: monotonic_ns().saturating_add(lasts_ns()),
     };
     let key = place(net_ns_id, flow.dst);
     change(|table| table.insert(key, learned));
@@ -209,6 +218,8 @@ mod tests {
 
     use narf_kernel_test::{kernel_test_in, TestResult};
     use narf_lib::sysctl::ipv4_conf::{set_device, Key};
+
+    use narf_lib::sysctl::route4;
 
     use super::{forget, heard, route_output, Flow4, Ipv4Addr, Redirect};
     use crate::{arp_cache, iface};
@@ -286,6 +297,18 @@ mod tests {
         forget(Some(NET), Some(DEV), Some(Ipv4Addr(OLD)));
         if gateway_of(DST) != Some(OLD) {
             return Err("what was learned outlives the route");
+        }
+        let learned = says(OLD, NEW) && gateway_of(DST) == Some(NEW);
+        route4::flush(NET);
+        if !learned || gateway_of(DST) != Some(OLD) {
+            return Err("net.ipv4.route.flush leaves what was learned");
+        }
+        route4::set(route4::Key::GcTimeout, 0);
+        let taken = says(OLD, NEW);
+        let ended = gateway_of(DST) == Some(OLD);
+        route4::__reset_for_test();
+        if !taken || !ended {
+            return Err("a learned gateway outlasts gc_timeout");
         }
         Ok(())
     }

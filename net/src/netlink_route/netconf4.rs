@@ -174,6 +174,7 @@ pub fn init() {
     conf::install_listener(setting_changed);
     let _ = nn::register_netdevice_notifier(&NOTIFIER);
     crate::arp_proxy::init();
+    narf_lib::sysctl::route4::install_flush(crate::route::redirect::flush);
 }
 
 /// `inet_netconf_get_devconf`: the settings that the request names.

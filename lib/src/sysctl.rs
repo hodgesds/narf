@@ -843,3 +843,4 @@ pub mod mld;
 pub mod neigh;
 pub mod neigh4;
 pub mod neigh6;
+pub mod route4;

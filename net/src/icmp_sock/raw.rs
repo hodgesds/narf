@@ -49,6 +49,23 @@ impl Protocol {
     }
 }
 
+/// `raw_v4_match` for an error: whether a raw socket of the namespace and protocol may have
+/// sent a packet from the first address to the second one out of the device with the number.
+pub type SenderHook = fn(u64, u8, [u8; 4], [u8; 4], u32) -> bool;
+static SENDERS: OnceLock<SenderHook> = OnceLock::new();
+
+/// The raw sockets are asked with `hook` from the first one on.
+pub fn install_sender_hook(hook: SenderHook) {
+    let _ = SENDERS.set(hook);
+}
+
+/// Whether a raw socket may have sent the packet whose header `quoted` begins with.
+pub(super) fn has_sender(net_ns_id: u64, dif: u32, quoted: &[u8]) -> bool {
+    let address = |at: usize| [quoted[at], quoted[at + 1], quoted[at + 2], quoted[at + 3]];
+    let hook = SENDERS.get();
+    hook.is_some_and(|hook| hook(net_ns_id, quoted[9], address(12), address(16), dif))
+}
+
 /// Per-send options from the privileged IPv4 raw socket.
 #[derive(Debug)]
 pub struct SendOptions {

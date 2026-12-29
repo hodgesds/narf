@@ -1218,7 +1218,8 @@ pub fn deliver_error_in(
 
 /// `tcp_v4_err`, `__udp4_lib_err` and `icmp_err` for ICMP_REDIRECT: a gateway tells of a
 /// better one for the packet that `quoted` begins with, whose header has `ihl` bytes. For
-/// TCP and UDP a socket has to have sent it.
+/// other protocols than ICMP a socket has to have sent it, which may be a raw one
+/// (`raw_err`).
 fn redirected(
     net_ns_id: u64,
     dif: u32,
@@ -1229,6 +1230,9 @@ fn redirected(
     let address = |at: usize| [quoted[at], quoted[at + 1], quoted[at + 2], quoted[at + 3]];
     let port = |at: usize| u16::from_be_bytes([quoted[ihl + at], quoted[ihl + at + 1]]);
     let (own, peer) = (address(12), address(16));
+    if quoted[9] != IP_PROTO_ICMP && raw::has_sender(net_ns_id, dif, quoted) {
+        crate::route::redirect::heard_of_datagram(net_ns_id, quoted, said);
+    }
     let has_sender = match quoted[9] {
         IP_PROTO_TCP => {
             let seq = u32::from_be_bytes(address(ihl + 4));
