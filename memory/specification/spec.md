@@ -420,11 +420,13 @@ pub unsafe fn x86_64::paging::map_4kb_scatter_range(
 ) -> Result<(), MapError>;
 /// Rewrite scatter backing under one root lock and one local invalidation
 /// phase; peer-active address spaces follow with the remote range/full flush.
+/// `installed` gets the index of every page that had no leaf and has one now.
 pub unsafe fn x86_64::paging::rewrite_4kb_scatter_range(
     root: PhysAddr,
     base: VirtAddr,
     backing: &[PhysAddr],
     flags_for: impl FnMut(usize, PhysAddr) -> PtFlags,
+    installed: impl FnMut(usize),
 ) -> Result<(), MapError>;
 /// aarch64 twin: one root lock plus one descriptor-publication barrier for
 /// the complete fresh scatter run.
@@ -436,11 +438,15 @@ pub unsafe fn aarch64::paging::map_4kb_scatter_range(
 ) -> Result<(), MapError>;
 /// Permission/backing rewrite twin: clear the complete span, finish one
 /// all-ASID break-before-make invalidation, then publish non-zero replacements.
+/// `cleared` gets the index of every leaf removed, `installed` that of every
+/// leaf written.
 pub unsafe fn aarch64::paging::rewrite_4kb_scatter_range(
     root: PhysAddr,
     base: VirtAddr,
     backing: &[PhysAddr],
     flags_for: impl FnMut(usize, PhysAddr) -> PtFlags,
+    cleared: impl FnMut(usize),
+    installed: impl FnMut(usize),
 ) -> Result<(), MapError>;
 pub fn map(va: VirtAddr, pf: PhysFrame, flags: MapFlags, domain: DomainId);
 pub fn map_folio(va: VirtAddr, folio: Folio, flags: MapFlags, domain: DomainId);
@@ -1198,8 +1204,9 @@ pub unsafe fn revoke_device_frames(spaces: &[Arc<AddressSpace>], start: PhysAddr
 /// ordinary repair installs the same frame and adds its rmap owner once);
 /// no waiter, a refused wait or a refault error is AddressSpaceError::Bus.
 /// mremap moves only resident leaves, so a revoked alias stays unmapped.
-/// A FILE_DEMAND fault whose hook names a revoked frame publishes the slot and its
-/// rmap owner without a leaf: the access made again waits as above.
+/// A FILE_DEMAND fault whose hook names a revoked frame publishes the slot
+/// without a leaf and without an rmap owner: the access made again waits as
+/// above, and the repair adds both.
 /// Lock order: shared transaction -> region tables -> revocation registry
 /// (a leaf lock).
 
@@ -1615,8 +1622,9 @@ impl AddressSpace {
     /// tail drops its own), munmap/MAP_FIXED/brk shrink drop them, and
     /// splits, merges, mprotect and MADV_DONTNEED/FREE keep them. Install
     /// releases private pages as MADV_DONTNEED does; a SHARED page keeps its
-    /// borrowed frame but loses its leaf, and no installer (fault repair,
-    /// `materialize`, mprotect, mremap) maps it until the marker is removed.
+    /// borrowed frame but loses its leaf and its rmap owner, and no installer
+    /// (fault repair, `materialize`, mprotect, mremap) maps it until the marker
+    /// is removed.
     /// Populate (mlock, MAP_POPULATE) skips guarded pages.
     /// Markers are kept as runs of pages, whatever their length; one run more
     /// than `vm.max_map_count` is `AllocationFailed` (ENOMEM), for both calls.
@@ -2112,6 +2120,7 @@ impl AddressSpace {
     /// Re-install `vaddr`'s PTE from the region's current state if it still
     /// maps `expected` in a SHARED|EXTERNAL_REFS region (Linux `folio_mkclean`
     /// per mapper); every CPU's TLB entry for it is invalidated before return.
+    /// A page without a PTE stays without one, and the answer is `false`.
     pub unsafe fn refresh_shared_page(&self, vaddr: VirtAddr, expected: PhysAddr)
         -> Result<bool, AddressSpaceError>;
 }
@@ -2206,12 +2215,16 @@ pub unsafe fn x86_64::paging::map_4kb_scatter_range(
 ) -> Result<(), MapError>;
 
 /// Rewrite resident x86_64 scatter backing under one root-lock hold and one
-/// local invalidation phase; zero entries remain lazy/unmapped.
+/// local invalidation phase; zero entries remain lazy/unmapped. `installed` gets
+/// the index of every page that had no leaf and has one now. With no memory for
+/// a page table its pages stay unmapped, every leaf that was present is
+/// rewritten all the same, and the error comes at the end.
 pub unsafe fn x86_64::paging::rewrite_4kb_scatter_range(
     root: PhysAddr,
     base: VirtAddr,
     backing: &[PhysAddr],
     flags_for: impl FnMut(usize, PhysAddr) -> PtFlags,
+    installed: impl FnMut(usize),
 ) -> Result<(), MapError>;
 
 /// aarch64 scatter installation takes the same root lock once and publishes
@@ -2225,12 +2238,16 @@ pub unsafe fn aarch64::paging::map_4kb_scatter_range(
 
 /// Rewrite a contiguous scatter-backed aarch64 run under one root lock. All
 /// old leaves are cleared and invalidated before any replacement is installed;
-/// zero backing entries remain lazy holes.
+/// zero backing entries remain lazy holes. `cleared` gets the index of every leaf
+/// removed, `installed` that of every leaf written: a page in the second alone had
+/// no leaf before, one in the first alone has none any more.
 pub unsafe fn aarch64::paging::rewrite_4kb_scatter_range(
     root: PhysAddr,
     base: VirtAddr,
     backing: &[PhysAddr],
     flags_for: impl FnMut(usize, PhysAddr) -> PtFlags,
+    cleared: impl FnMut(usize),
+    installed: impl FnMut(usize),
 ) -> Result<(), MapError>;
 
 /// Clear a contiguous aarch64 leaf run under one root lock, issuing one
@@ -3141,6 +3158,22 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   1..512 are copied entry-by-entry from the kernel high-MMIO table. Thus no
   stale allocator contents can become a translation even though bytes that are
   immediately overwritten are not cleared first.
+- A user 4 KiB leaf and its reverse-map owner go together. Every leaf has its
+  owner, recorded before the transaction that installed the leaf ends. An
+  owner without a leaf names a page that its region still holds: behind
+  `PROT_NONE`, sampled by a NUMA hint, copied by a write fault whose
+  `remap_page` is still to come, or cleared by an `mprotect` that then found
+  no memory for a page table (aarch64). So whatever takes a page out of a
+  region, moves it to another address or frame, or ends the address space
+  takes its owner along by the region's backing, whether there is a leaf or
+  not. A page that fork left without a leaf has no owner either: `mprotect`
+  (`rewrite_perms_pages`), `remap_page` and private relocation
+  (`MREMAP_DONTUNMAP` included) record one with the leaf that they install;
+  KSM, migration and `refresh_shared_page` leave such a page without both. No
+  path installs such a leaf in a `PROT_NONE` region. When `mprotect` finds no
+  memory for a page table, the leaves that were present have the new access
+  all the same (x86_64), or are gone (aarch64), and the pages without one
+  fault in.
 - Reverse maps use a 64-way sharded, open-addressed physical-frame index with
   a mixed page-number hash and a maximum 75% occupied-plus-tombstone load.
   Growth rehashes in amortized chunks; deletion beyond the reuse bound leaves
@@ -3192,10 +3225,11 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   leaf first. The unlocked reclaim walk reports only actually-present 4 KiB
   leaves; teardown resolves each reported VA through authoritative Region
   backing and retires both authoritative and stale-descriptor rmap ownership
-  before that backing can be reused. `PROT_NONE` and NUMA-hint pages are the
-  stable states that intentionally retain an rmap owner without a present leaf,
-  and teardown removes those owners explicitly. Lazy absent fork leaves were
-  never registered and incur no rmap lookup. Private regions acquire the
+  before that backing can be reused. Teardown then removes the owner of every
+  resident page of every region that is left, SHARED ones included, since an
+  owner may exist without a present leaf. (`exit_mmap` has unmapped them one by
+  one for a process that ended in the ordinary way, and `Drop` finds none.)
+  Private regions acquire the
   region-wide `COW` provenance bit before fork retains or publishes a second
   backing owner; after translation and rmap retirement, teardown may therefore
   return a non-`SHARED`, non-`COW` region's backing through the unique-owner
