@@ -290,6 +290,20 @@ fn an_object_that_leads_nowhere_is_refused() -> TestResult {
         if add(NET, CREATE, &blackhole(1)) != 0 {
             return Err("a blackhole was refused");
         }
+        // Only a unicast address is a router, one of the reserved ones too.
+        let through = |id: u32, router: [u8; 4]| {
+            let attrs = [(NHA_OIF, &oif[..]), (NHA_GATEWAY, &router[..])];
+            add(NET, CREATE, &body(AF_INET, true, id, &attrs))
+        };
+        let taken = [
+            through(3, [224, 0, 0, 1]),
+            through(3, [255; 4]),
+            through(3, [0, 0, 0, 1]),
+            through(3, [240, 0, 0, 1]),
+        ];
+        if taken != [-EINVAL, -EINVAL, -EINVAL, 0] {
+            return Err("an address that is not unicast is a router, or one that is was refused");
+        }
         // One that is not of the namespace's own administrator.
         let request = frame_message(
             RTM_NEWNEXTHOP,

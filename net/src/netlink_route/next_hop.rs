@@ -246,7 +246,9 @@ pub(super) fn check4(
         if !is_up(net_ns_id, dev) {
             return refuse("Nexthop device is not up", ENETDOWN);
         }
-        if gateway[0] >= 224 || crate::iface::is_local_addr_in(net_ns_id, gateway) {
+        // `inet_addr_type_dev_table`: not of type RTN_UNICAST.
+        let other = matches!(gateway[0], 0 | 224..=239) || gateway == [255; 4];
+        if other || crate::iface::is_local_addr_in(net_ns_id, gateway) {
             return refuse("Nexthop has invalid gateway", EINVAL);
         }
         return Ok(String::from(dev));
