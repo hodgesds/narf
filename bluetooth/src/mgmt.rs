@@ -52,6 +52,8 @@ use crate::opcode as op;
 
 #[path = "mgmt_accept.rs"]
 mod accept;
+#[path = "mgmt_adv_sets.rs"]
+pub(crate) mod adv_sets;
 #[path = "mgmt_advertise.rs"]
 pub(crate) mod advertise;
 pub(crate) use accept::{accepts, scan_change};
@@ -227,9 +229,6 @@ pub(crate) const DISCOV_TYPE_INTERLEAVED: u8 = 0x07;
 /// LE feature bit 6 (Vol 6 Part B §4.6), LL Privacy: the controller
 /// resolves private addresses itself (Linux `HCI_LE_LL_PRIVACY`).
 pub(crate) const LE_LL_PRIVACY: u8 = 0x40;
-/// LE feature bit 12, in the second octet: LE Extended Advertising (Linux
-/// `HCI_LE_EXT_ADV`).
-const LE_EXTENDED_ADVERTISING: u8 = 0x10;
 /// LE feature bit 7, Extended Scanning Filter Policies (Linux
 /// `HCI_LE_EXT_SCAN_POLICY`).
 pub(crate) const LE_EXTENDED_SCAN_POLICIES: u8 = 0x80;
@@ -671,7 +670,7 @@ fn set_mode(
             apply_single_setting(index, bit, on)
         };
         if result.is_ok() && clear_advertising {
-            result = issue(index, op::HCI_LE_SET_ADVERTISING_ENABLE, &[0]).map(|_| ());
+            result = advertise::end(index);
         }
         // Connectable / discoverable change the advertising flags
         // (and, for mode 0x01, the advertising type): refresh the
@@ -685,11 +684,18 @@ fn set_mode(
             && advertising_active(index)
             && !DISCOVERING.lock().contains_key(&index)
         {
-            result = apply_advertising_with(index, new);
+            result = if !adv_sets::used(index) {
+                apply_advertising_with(index, new)
+            } else if bit == SETTING_DISCOVERABLE && privacy_mode(index) != PRIVACY_LIMITED {
+                adv_sets::show_flags(index, new, true)
+            } else {
+                adv_sets::apply_all(index, new)
+            };
             // SET_CONNECTABLE fails where the controller does not advertise
             // next to its links (Linux `hci_update_connectable_sync`); the
             // others leave the advertisement for the end of the link.
-            if bit != SETTING_CONNECTABLE && result == Err(STATUS_INVALID_PARAMS) {
+            let no_room = [Err(STATUS_INVALID_PARAMS), Err(STATUS_REJECTED)];
+            if bit != SETTING_CONNECTABLE && no_room.contains(&result) {
                 result = Ok(());
             }
         }
@@ -748,6 +754,7 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
     let ctrl = controller(index).ok_or(STATUS_INVALID_INDEX)?;
     ctrl.reset().map_err(|e| hci_status(&e))?;
     crate::pump::note_controller_reset(index as usize);
+    adv_sets::reset(index);
     identity::set_advertised(index, None);
     identity::set_programmed(index, None);
     issue(
@@ -841,10 +848,12 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
             )?;
         }
     }
-    // With both, nothing is advertised until something changes (Linux
-    // `hci_powered_update_adv_sync`).
+    // With both, nothing is advertised until something changes, unless each
+    // instance has a set of its own (Linux `hci_powered_update_adv_sync`).
     let both = advertising_mode(index) != 0 && instances::any(index);
-    if settings & SETTING_LE != 0 && advertising_active(index) && !both {
+    if settings & SETTING_LE != 0 && adv_sets::used(index) {
+        adv_sets::power_on(index, settings);
+    } else if settings & SETTING_LE != 0 && advertising_active(index) && !both {
         apply_advertising_with(index, settings)?;
     }
     Ok(())
@@ -2037,7 +2046,8 @@ fn program_random_address(index: u16, settings: u32, private: bool) -> Result<Op
 /// The random address that a scan or a connect of controller `index` goes
 /// out under, if one is to be used, and whether the controller has to be
 /// told of it first; the caller then does so. An advertisement on the air
-/// keeps its address, and so does whatever goes out next to it. An error
+/// keeps its address, and so does whatever goes out next to it, unless the
+/// advertisement has a set and with that an address of its own. An error
 /// when an address is to be used and none can be made.
 pub(crate) fn link_address(index: u16) -> Result<Option<([u8; 6], bool)>, u8> {
     let settings = current_settings(index);
@@ -2046,7 +2056,8 @@ pub(crate) fn link_address(index: u16) -> Result<Option<([u8; 6], bool)>, u8> {
         return Ok(None);
     }
     let programmed = identity::programmed(index);
-    if let Some(addr) = programmed.filter(|_| identity::advertised(index).is_some()) {
+    let shared = !adv_sets::used(index) && identity::advertised(index).is_some();
+    if let Some(addr) = programmed.filter(|_| shared) {
         return Ok(Some((addr, false)));
     }
     let Some(addr) = own_random_address(index, settings, private)? else {
@@ -2148,6 +2159,12 @@ fn apply_advertising_with(index: u16, settings: u32) -> Result<(), u8> {
 /// `name_changed_sync`, `appearance_changed_sync`).
 fn show_anew(index: u16, flag: u32) {
     let settings = current_settings(index);
+    if adv_sets::used(index) {
+        if settings & SETTING_POWERED != 0 {
+            adv_sets::show_anew(index, flag);
+        }
+        return;
+    }
     let live = settings & SETTING_POWERED != 0
         && identity::advertised(index).is_some()
         && !DISCOVERING.lock().contains_key(&index);
@@ -2214,12 +2231,17 @@ fn set_advertising(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     // Live path: what counts is whether it is on the air in the end.
     ADVERTISING.lock().insert(index, val);
     instances::restart_turns(index);
-    let applied = apply_advertising_with(index, settings);
+    let sets = adv_sets::used(index);
+    let applied = if sets {
+        adv_sets::switch_global(index, settings)
+    } else {
+        apply_advertising_with(index, settings)
+    };
     let on = val != 0 && applied.is_ok();
     if !on {
         ADVERTISING.lock().remove(&index);
     }
-    if applied.is_err() {
+    if applied.is_err() && !sets {
         advertise::stop(index);
         if val != 0 && instances::any(index) {
             let _ = apply_advertising_with(index, settings);
@@ -2538,7 +2560,11 @@ fn set_bredr(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     )
     .map(|_| ());
     if result.is_ok() && advertising_active(index) && !DISCOVERING.lock().contains_key(&index) {
-        result = apply_advertising_with(index, new);
+        result = if adv_sets::used(index) {
+            adv_sets::show_flags(index, new, false)
+        } else {
+            apply_advertising_with(index, new)
+        };
         if result == Err(STATUS_INVALID_PARAMS) {
             // The controller does not advertise next to its links.
             result = Ok(());
@@ -4235,7 +4261,7 @@ fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Result<Vec<V
         OP_ADD_ADVERTISING => alloc::vec![instances::add(index, from, params)],
         OP_REMOVE_ADVERTISING => alloc::vec![instances::remove(index, from, params)],
         OP_GET_ADV_SIZE_INFO => alloc::vec![instances::size_info(index, params)],
-        OP_ADD_EXT_ADV_PARAMS => alloc::vec![instances::add_params(index, params)],
+        OP_ADD_EXT_ADV_PARAMS => alloc::vec![instances::add_params(index, from, params)],
         OP_ADD_EXT_ADV_DATA => alloc::vec![instances::add_data(index, from, params)],
         OP_SET_APPEARANCE => alloc::vec![set_appearance(index, from, params)],
         OP_GET_CLOCK_INFO => alloc::vec![get_clock_info(index, params)],

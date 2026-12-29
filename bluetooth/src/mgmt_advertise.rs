@@ -5,10 +5,12 @@
 //! The commands that put on the air what userspace advertises, with
 //! SET_ADVERTISING or the instance whose turn it is (Linux v7.4 `hci_start_adv_sync`,
 //! `hci_enable_advertising_sync`). mgmt waits for each of them, and the pump
-//! sends the next one when the controller has answered.
+//! sends the next one when the controller has answered. A controller with LE
+//! Extended Advertising gets those of `mgmt_adv_sets.rs` instead.
 
 use alloc::vec::Vec;
 
+use super::adv_sets::{self, Step};
 use super::{
     adv_data_param, advertising_active, advertising_mode, controller, current_settings, identity,
     instances, is_powered, issue, op, own_random_address, privacy_mode, set_setting_bit,
@@ -32,12 +34,18 @@ pub(crate) struct OnAir {
 /// before has succeeded, and [`Plan::done`] is told of that.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Plan {
-    pub(crate) commands: Vec<(u16, Vec<u8>)>,
+    pub(super) commands: Vec<(u16, Vec<u8>)>,
     /// The address it goes out under. `None` when it only ends.
     pub(crate) own: Option<[u8; 7]>,
 }
 
 impl Plan {
+    /// The commands, for whoever sends them one by one.
+    pub(crate) fn steps(self) -> impl Iterator<Item = Step> {
+        let commands = self.commands.into_iter();
+        commands.map(|(opcode, params)| Step::Command(adv_sets::GLOBAL, opcode, params))
+    }
+
     /// The controller has carried out `opcode` with `params`.
     pub(crate) fn done(index: u16, own: Option<[u8; 7]>, opcode: u16, params: &[u8]) {
         if opcode == op::HCI_LE_SET_RANDOM_ADDRESS {
@@ -89,6 +97,39 @@ pub(crate) fn pausing(index: u16) {
     }
 }
 
+/// The command that takes what is on the air off it for a moment, or puts it
+/// back, for this side to change its address or the resolving list (§7.8.4,
+/// §7.8.38). None where nothing is to be put back.
+pub(crate) fn switch(index: u16, on: bool) -> Option<(u16, Vec<u8>)> {
+    if adv_sets::used(index) {
+        return adv_sets::switch(index, on);
+    }
+    let params = alloc::vec![u8::from(on)];
+    Some((op::HCI_LE_SET_ADVERTISING_ENABLE, params))
+}
+
+/// LE is switched off: nothing is on the air any more, and no advertising set
+/// is left (Linux `set_le_sync`).
+pub(super) fn end(index: u16) -> Result<(), u8> {
+    if adv_sets::used(index) {
+        let _ = adv_sets::clear(index);
+        adv_sets::reset(index);
+        return Ok(());
+    }
+    issue(index, op::HCI_LE_SET_ADVERTISING_ENABLE, &[0]).map(|_| ())
+}
+
+/// Whether an advertisement with `flags` goes out under a resolvable private
+/// address: with limited privacy not when whoever finds this side is to pair
+/// with it (Linux `adv_use_rpa`).
+pub(super) fn uses_private_address(index: u16, settings: u32, flags: u32) -> bool {
+    match privacy_mode(index) {
+        0 => false,
+        PRIVACY_LIMITED => flags & instances::FLAG_DISCOV == 0 || settings & SETTING_BONDABLE == 0,
+        _ => true,
+    }
+}
+
 /// Take whatever is advertised off the air, and wait for that.
 pub(super) fn stop(index: u16) {
     if identity::advertised(index).is_some() {
@@ -99,8 +140,7 @@ pub(super) fn stop(index: u16) {
 
 /// The commands that have controller `index` advertise what userspace asked
 /// for with `settings`, or nothing. An instance without a turn gets one.
-/// `random` makes an address that nobody can
-/// resolve.
+/// `random` makes an address that nobody can resolve.
 pub(crate) fn plan(
     index: u16,
     settings: u32,
@@ -117,12 +157,12 @@ pub(crate) fn plan(
     let info = controller(index).ok_or(STATUS_INVALID_INDEX)?.info();
     let mut commands = Vec::with_capacity(6);
     let off = mode == 0 && instance.is_none();
-    let connectable = match &instance {
-        Some(inst) => {
-            inst.flags & instances::FLAG_CONNECTABLE != 0 || settings & SETTING_CONNECTABLE != 0
-        }
-        None => mode == 2 || settings & SETTING_CONNECTABLE != 0,
+    let flags = match &instance {
+        Some(inst) => inst.flags,
+        None => instances::global_flags(index, settings),
     };
+    let connectable =
+        flags & instances::FLAG_CONNECTABLE != 0 || settings & SETTING_CONNECTABLE != 0;
     if !off && !allowed(&info.le_states, air, connectable) {
         return Err(STATUS_INVALID_PARAMS);
     }
@@ -137,17 +177,7 @@ pub(crate) fn plan(
             own: None,
         });
     }
-    // Limited privacy shows the identity to whoever is to find and pair
-    // with this side (Linux `adv_use_rpa`).
-    let discoverable = match &instance {
-        Some(inst) => inst.flags & instances::FLAG_DISCOV != 0,
-        None => settings & SETTING_DISCOVERABLE != 0,
-    };
-    let private = match privacy_mode(index) {
-        0 => false,
-        PRIVACY_LIMITED => !(discoverable && settings & SETTING_BONDABLE != 0),
-        _ => true,
-    };
+    let private = uses_private_address(index, settings, flags);
     // One that nobody can connect to needs no address of this side's own
     // (Linux `hci_update_random_address_sync` with `require_privacy`).
     let own_random = private || static_in_use(index, settings) || !connectable;

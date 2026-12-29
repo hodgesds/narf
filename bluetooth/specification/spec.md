@@ -485,6 +485,7 @@ identity and complete firmware/protocol enable before generic HCI commands.
   neither key nor pairing is NOT_PAIRED and stays connected. The parameters of
   a linked peer go when the link ends, unless PAIR_DEVICE has paired with it
   again.
+  On a controller without advertising sets (see below)
   SET_ADVERTISING drives the legacy advertising HCI sequence
   (Set Advertising Parameters / Data / Scan Response Data /
   Advertise Enable; mode 0x02 connectable, 0x01 non-connectable
@@ -498,7 +499,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   none), and one with a timeout goes with an ADVERTISING_REMOVED
   when that is used up. The managed Flags, TX Power, Appearance and
   Local Name records are added for them, and READ_ADV_FEATURES /
-  GET_ADV_SIZE_INFO say what is supported (31-byte payloads) with
+  GET_ADV_SIZE_INFO say what is supported (31-byte payloads, or
+  251 with sets) with
   the kernel's `tlv_data_max_len` size math.
   READ_EXT_INFO has Linux's layout, and a socket that has used it gets
   EXT_INFO_CHANGED for a new class, name or appearance in place of the
@@ -857,13 +859,29 @@ identity and complete firmware/protocol enable before generic HCI commands.
   SET_ADVERTISING on, connect() on an LE socket has its peer connect to this
   side by a directed advertisement (`hci_le_directed_advertising_sync`), for
   at most 40 s; a second connect meanwhile gets EBUSY (`hci_connect_le`).
-  Known limits: an extended scan by `pump::ext_central_start_scan` holds the
-  passive one up, and what is advertised goes out with the commands from
-  before Bluetooth 5 on every controller.
-  Power-off ends the advertising instances that have a timeout, each with an
-  ADVERTISING_REMOVED, and every link (Disconnect with reason 0x15) with its
+  Known limit: an extended scan by `pump::ext_central_start_scan` holds the
+  passive one up.
+  Power-off ends the advertising instances that have a timeout, or all of
+  those that have a set, each with an ADVERTISING_REMOVED, and every link (Disconnect with reason 0x15) with its
   DEVICE_DISCONNECTED and completes the pairings that wait for one. A
   DISCONNECT or PAIR_DEVICE that has no end by then is NOT_POWERED.
+
+- **Advertising sets** (`mgmt_adv_sets.rs`, `pump_advertising.rs`; Linux v7.4
+  `hci_setup_ext_adv_instance_sync`, `hci_start_ext_adv_sync`,
+  `hci_le_ext_adv_term_evt`): a controller with LE Extended Advertising gets
+  the extended commands for all that is advertised, and none of those from
+  before. SET_ADVERTISING has the set 0 and each instance the one with its
+  number; with one set instance 1 has the set 0 while SET_ADVERTISING is off.
+  There may be as many instances as sets, all on the air at once, each with up
+  to 251 octets of data, a TX power and, by its flags, a secondary PHY. Each set
+  goes out under an address of its own, which is changed on its own when its
+  time is over. The controller ends an instance with a timeout (LE Advertising
+  Set Terminated), which then goes with an ADVERTISING_REMOVED, and says which
+  set a link came of: that one goes on when the link has ended, and the others
+  stay on the air. A call takes all of them off the air, and an instance that
+  the controller does not go on with afterwards is removed. A directed
+  advertisement has the set 0, made anew, next to the instances
+  (`hci_le_ext_directed_advertising_sync`).
 
 ## Scope
 

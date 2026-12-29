@@ -165,7 +165,7 @@ pub(crate) fn irk_matches(irk: &[u8; 16], rpa: &[u8; 6]) -> bool {
 
 /// A resolvable private address made with `irk` (Linux
 /// `smp_generate_rpa`), or `None` without entropy.
-fn generate_rpa(irk: &[u8; 16]) -> Option<[u8; 6]> {
+pub(crate) fn generate_rpa(irk: &[u8; 16]) -> Option<[u8; 6]> {
     let random = crate::pump::NarfSmpCrypto.rand128()?;
     // The random part is neither all zeros nor all ones (Vol 6 Part B
     // §1.3.2.2).
@@ -188,6 +188,11 @@ pub(crate) fn own_rpa(index: u16, irk: &[u8; 16]) -> Option<[u8; 6]> {
     let rpa = generate_rpa(irk)?;
     with(index, |c| c.own_rpa = Some((rpa, c.rpa_until())));
     Some(rpa)
+}
+
+/// When a resolvable private address that is used from now on has run out.
+pub(crate) fn rpa_until(index: u16) -> Deadline {
+    with(index, |c| c.rpa_until())
 }
 
 /// The address [`own_rpa`] gave last, and when it runs out.

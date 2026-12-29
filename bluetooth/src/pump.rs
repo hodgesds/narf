@@ -615,8 +615,10 @@ struct Connection {
     /// The address the peer made the link with, which its pairing is
     /// computed over (Linux `hci_conn::init_addr` / `resp_addr`).
     on_air: [u8; 7],
-    /// The address this side made it with.
+    /// The address this side made it with, and whether the controller has made
+    /// that and told of it.
     own_on_air: [u8; 7],
+    own_is_made: bool,
     /// The advertising instance that the peer has connected to, 0 for
     /// SET_ADVERTISING's (Linux `hci_conn::adv_instance`).
     adv_instance: u8,
@@ -673,6 +675,7 @@ impl Connection {
             peer_addr,
             on_air: peer_addr,
             own_on_air: [0; 7],
+            own_is_made: false,
             adv_instance: 0,
             auth_failure: false,
             report: LinkReport::default(),
@@ -2999,6 +3002,11 @@ impl PumpCore {
     pub(super) fn next_address_change(&self) -> Option<narf_time::Deadline> {
         let index = self.index as u16;
         crate::mgmt::local_irk(index)?;
+        if self.uses_extended() {
+            // Each set has an address of its own, whatever else goes on.
+            let free = self.advertising.takes_new_addresses();
+            return crate::mgmt::adv_sets::next_change(index).filter(|_| free);
+        }
         let changes = (self.central.at_rest() || self.scans_passively())
             && !self.advertising.is_busy()
             && !self.advertising.is_directed()
@@ -3012,6 +3020,10 @@ impl PumpCore {
     pub(super) fn change_address(&mut self) {
         let index = self.index as u16;
         if !self.next_address_change().is_some_and(|at| at.expired()) {
+            return;
+        }
+        if self.uses_extended() {
+            self.change_set_addresses();
             return;
         }
         if self.scans_passively() {
@@ -5409,9 +5421,12 @@ impl PumpCore {
             let peer = identity::resolve(self.index as u16, &named);
             let mut mgmt_peer = peer;
             mgmt_peer[0] += 1;
-            // A peer that has connected to an advertisement ends it.
+            // A peer that has connected to an advertisement ends it. Which
+            // set that was the controller says next.
             let advertised = if central_completed {
                 None
+            } else if self.uses_extended() {
+                identity::advertised(self.index as u16)
             } else {
                 identity::set_advertised(self.index as u16, None)
             };
@@ -5452,10 +5467,11 @@ impl PumpCore {
             } else {
                 advertised.unwrap_or_else(|| self.local_addr())
             };
-            conn.own_on_air = if cc.local_rpa == [0; 6] {
-                own
-            } else {
+            conn.own_is_made = cc.local_rpa != [0; 6];
+            conn.own_on_air = if conn.own_is_made {
                 le_address(1, &cc.local_rpa)
+            } else {
+                own
             };
             // Central-role connections gain a GATT client record
             // (#1313); peripheral-role connections keep
@@ -5659,6 +5675,7 @@ impl PumpCore {
                 // controller ended the set (duration / max-events
                 // reached, or a connection was created from it).
                 if let Some(term) = LeAdvertisingSetTerminated::parse(event) {
+                    self.on_set_terminated(&term);
                     if let Some(set) = self
                         .ext_adv_sets
                         .iter_mut()
@@ -5897,7 +5914,7 @@ impl PumpCore {
                 // own completion, never on host assumption.
                 if let Some(cc) = CommandComplete::parse(event) {
                     if let Some(status) = cc.status() {
-                        self.on_advertising_command_done(cc.opcode, status);
+                        self.on_advertising_command_done(cc.opcode, status, cc.return_params);
                         self.on_central_command_done(cc.opcode, status);
                         self.on_classic_command_done(cc.opcode, status);
                         self.on_periodic_command_done(cc.opcode, status, Some(cc.return_params));
@@ -5929,7 +5946,7 @@ impl PumpCore {
             code if code == EventCode::CommandStatus as u8 => {
                 if let Some(cs) = CommandStatus::parse(event) {
                     if cs.status != 0 {
-                        self.on_advertising_command_done(cs.opcode, cs.status);
+                        self.on_advertising_command_done(cs.opcode, cs.status, &[]);
                         if cs.opcode == op::HCI_SWITCH_ROLE && cs.status != 0 {
                             self.on_role_switch_refused();
                         }
@@ -5992,6 +6009,7 @@ impl PumpCore {
         // encrypted under it (Linux `hci_encrypt_change_evt`).
         if !ok && self.connection(handle).is_some_and(|c| c.le) {
             identity::expire_own_rpa(self.index as u16);
+            crate::mgmt::adv_sets::expire_addresses(self.index as u16);
         }
         if status == STATUS_KEY_MISSING {
             if let Some(conn) = self.connection_mut(handle) {

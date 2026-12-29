@@ -201,8 +201,8 @@ impl PumpCore {
         self.info.le_features[0] & crate::mgmt::LE_LL_PRIVACY != 0
     }
 
-    /// Whether the extended commands scan and connect (Linux `use_ext_scan`,
-    /// `use_ext_conn`): a controller with LE Extended Advertising has them
+    /// Whether the extended commands scan, connect and advertise (Linux
+    /// `use_ext_scan`, `use_ext_conn`, `ext_adv_capable`): a controller with LE Extended Advertising has them
     /// (Vol 4 Part E §3.1).
     pub(super) fn uses_extended(&self) -> bool {
         gap::supports_extended_advertising(&self.info.le_features)
@@ -433,10 +433,7 @@ impl PumpCore {
     fn setup_command(&self, step: &Step) -> Option<(u16, Vec<u8>)> {
         let index = self.index as u16;
         Some(match step {
-            Step::Advertise(on) => (
-                op::HCI_LE_SET_ADVERTISING_ENABLE,
-                alloc::vec![u8::from(*on)],
-            ),
+            Step::Advertise(on) => crate::mgmt::advertise::switch(index, *on)?,
             Step::Resolution(on) => (
                 op::HCI_LE_SET_ADDRESS_RESOLUTION_ENABLE,
                 alloc::vec![u8::from(*on)],
@@ -579,12 +576,12 @@ impl PumpCore {
         }
         let advertises = identity::advertised(self.index as u16).is_some();
         if advertises {
-            let _ = self.send_command(op::HCI_LE_SET_ADVERTISING_ENABLE, &[0x00]);
+            self.switch_advertising(false);
         }
         let off = self.send_command(op::HCI_LE_SET_ADDRESS_RESOLUTION_ENABLE, &[0x00]);
         self.background.resolution = off.is_err();
         if advertises {
-            let _ = self.send_command(op::HCI_LE_SET_ADVERTISING_ENABLE, &[0x01]);
+            self.switch_advertising(true);
         }
     }
 

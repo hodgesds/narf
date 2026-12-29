@@ -10,7 +10,7 @@ use alloc::collections::BTreeMap;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::{controller, issue, op, LE_EXTENDED_ADVERTISING};
+use super::{controller, issue, op};
 
 /// LMP feature bit 5 (Vol 2 Part C §3.3), Role Switch, and bit 38, LE
 /// (Linux `LMP_RSWITCH`, `LMP_LE`).
@@ -24,7 +24,14 @@ pub(crate) struct Facts {
     /// The power that it advertises with, in dBm (Linux `adv_tx_power`), or
     /// 127 where it does not say.
     pub(crate) adv_tx_power: i8,
+    /// How many advertising sets it has, and with that how many instances
+    /// there may be (Linux `le_num_of_adv_sets`).
+    pub(crate) adv_sets: u8,
 }
+
+/// The instances of a controller without advertising sets (Linux
+/// `HCI_MAX_ADV_INSTANCES`).
+pub(super) const MAX_INSTANCES: u8 = 5;
 
 impl Default for Facts {
     fn default() -> Self {
@@ -32,6 +39,7 @@ impl Default for Facts {
             lmp: [0; 8],
             // Linux `HCI_TX_POWER_INVALID`.
             adv_tx_power: 127,
+            adv_sets: MAX_INSTANCES,
         }
     }
 }
@@ -50,6 +58,13 @@ impl Facts {
     pub(crate) fn does_le(&self) -> bool {
         self.has(LMP_LE)
     }
+}
+
+/// Whether controller `index` advertises with the extended commands, and with
+/// these alone (Linux `ext_adv_capable`).
+pub(crate) fn extended_advertising(index: u16) -> bool {
+    controller(index)
+        .is_some_and(|c| crate::gap::supports_extended_advertising(&c.info().le_features))
 }
 
 static FACTS: IrqSafeSpinLock<BTreeMap<u16, Facts>> = IrqSafeSpinLock::new(BTreeMap::new());
@@ -71,11 +86,19 @@ pub(super) fn learn(index: u16) -> Facts {
             facts.lmp = *lmp;
         }
     }
-    // Status, TX power (§7.8.6). A controller with LE Extended Advertising
-    // takes this one and those of extended scanning not together (§3.1.1).
-    let extended =
-        controller(index).is_some_and(|c| c.info().le_features[1] & LE_EXTENDED_ADVERTISING != 0);
-    if !extended {
+    // Status, TX power (§7.8.6), or status, sets (§7.8.58). A controller with
+    // LE Extended Advertising takes the former and the extended commands not
+    // together (§3.1.1).
+    if extended_advertising(index) {
+        let sets = issue(
+            index,
+            op::HCI_LE_READ_NUMBER_OF_SUPPORTED_ADVERTISING_SETS,
+            &[],
+        );
+        if let Ok([_, sets, ..]) = sets.as_deref() {
+            facts.adv_sets = *sets;
+        }
+    } else {
         let power = issue(index, op::HCI_LE_READ_ADVERTISING_CHANNEL_TX_POWER, &[]);
         if let Ok([_, power, ..]) = power.as_deref() {
             facts.adv_tx_power = *power as i8;

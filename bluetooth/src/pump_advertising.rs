@@ -7,7 +7,9 @@
 //! advertisement (Linux v7.4 `hci_enable_advertising`,
 //! `hci_pause_advertising_sync`, `hci_le_directed_advertising_sync`).
 //!
-//! Each command goes out when the controller has answered the one before.
+//! Each command goes out when the controller has answered the one before. With
+//! a controller that has advertising sets it is about one of these, and the
+//! others stay on the air.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -15,8 +17,10 @@ use alloc::vec::Vec;
 use narf_time::Deadline;
 
 use super::{le_address, PumpCore, PUMPS};
+use crate::event::LeAdvertisingSetTerminated;
 use crate::gap::CentralPhase;
 use crate::identity;
+use crate::mgmt::adv_sets::{self, Step, DIRECTED, GLOBAL};
 use crate::mgmt::advertise::{self, OnAir, Plan};
 use crate::mgmt::instances;
 use crate::opcode as op;
@@ -29,16 +33,23 @@ const DIRECTED_INTERVAL: (u16, u16) = (0x0020, 0x0020);
 /// timeout of a socket).
 const DIRECTED_TIMEOUT_MS: u64 = 40_000;
 
+/// LE Advertising Set Terminated for a set that this side has taken off the
+/// air, of which a controller is not to tell (§7.7.65.18).
+const STATUS_CANCELLED_BY_HOST: u8 = 0x44;
+
 /// The advertisement of one controller.
 #[derive(Debug, Default)]
 pub(super) struct Advertising {
     /// It is to be put on the air as userspace has it.
     due: bool,
+    /// Those that are to go on, on a set of the controller each.
+    sets: Vec<u8>,
     /// It was taken off for a call, and goes on when that has ended.
     paused: bool,
-    /// Commands to be sent, and the one that is waited for.
-    queue: VecDeque<(u16, Vec<u8>)>,
-    awaiting: Option<(u16, Vec<u8>)>,
+    /// Commands to be sent, and the one that is waited for, with whose
+    /// advertisement it is about.
+    queue: VecDeque<Step>,
+    awaiting: Option<(u8, u16, Vec<u8>)>,
     /// The address that the commands are for.
     own: Option<[u8; 7]>,
     /// The peer that a directed advertisement asks to connect, and when that
@@ -46,14 +57,20 @@ pub(super) struct Advertising {
     directed: Option<([u8; 7], Deadline)>,
     /// That advertisement is to be put on the air.
     asking: bool,
-    /// Links to blocked peers that are being ended.
-    refused: Vec<u16>,
+    /// Links to blocked peers that are being ended, and the instance that
+    /// each came of.
+    refused: Vec<(u16, u8)>,
 }
 
 impl Advertising {
     /// Whether the controller is being told of an advertisement.
     pub(super) fn is_busy(&self) -> bool {
         self.awaiting.is_some() || !self.queue.is_empty()
+    }
+
+    /// Whether the address of a set can be changed now.
+    pub(super) fn takes_new_addresses(&self) -> bool {
+        !self.is_busy() && !self.paused && self.sets.is_empty()
     }
 
     /// Whether some peer is asked to connect.
@@ -81,8 +98,15 @@ impl Advertising {
 
     /// A link that nobody asked for ended an advertisement, and is ended.
     pub(super) fn refuse(&mut self, handle: u16) {
-        if !self.refused.contains(&handle) {
-            self.refused.push(handle);
+        if !self.refused.iter().any(|(h, _)| *h == handle) {
+            self.refused.push((handle, GLOBAL));
+        }
+    }
+
+    /// `id` is to go on.
+    fn add(&mut self, id: u8) {
+        if !self.sets.contains(&id) {
+            self.sets.push(id);
         }
     }
 }
@@ -121,14 +145,17 @@ impl PumpCore {
     /// connected to goes on (Linux `hci_disconn_complete_evt`). To be asked
     /// before the link is forgotten.
     pub(super) fn note_advertised_link_ended(&mut self, handle: u16) {
-        let refused = self.advertising.refused.iter().position(|h| *h == handle);
-        if let Some(pos) = refused {
-            self.advertising.refused.remove(pos);
+        let mut refused = self.advertising.refused.iter();
+        if let Some(pos) = refused.position(|(h, _)| *h == handle) {
+            let (_, id) = self.advertising.refused.remove(pos);
+            self.advertising.add(id);
             self.advertising.due = true;
         }
         let ended = self.connections.iter().find(|c| c.handle == handle && c.le);
         if let Some(conn) = ended.filter(|_| !self.central.is_link(handle)) {
-            instances::go_on_with(self.index as u16, conn.adv_instance);
+            let id = conn.adv_instance;
+            instances::go_on_with(self.index as u16, id);
+            self.advertising.add(id);
             self.advertising.due = true;
         }
     }
@@ -176,16 +203,39 @@ impl PumpCore {
             return false;
         }
         self.advertising.queue.clear();
-        self.advertising.awaiting = None;
-        let _ = self.send_command(op::HCI_LE_SET_ADVERTISING_ENABLE, &[0x00]);
+        let awaited = self.advertising.awaiting.take();
+        if self.uses_extended() {
+            adv_sets::pause(index);
+            if let Some((id, ..)) = awaited {
+                // Whatever has become of that command, it begins anew.
+                adv_sets::forget(index, id);
+                self.advertising.add(id);
+            }
+        }
+        if let Some((opcode, params)) = advertise::switch(index, false) {
+            let _ = self.send_command(opcode, &params);
+        }
         identity::set_advertised(index, None);
         true
+    }
+
+    /// Take what is on the air off it, or put it back, around a command that
+    /// the controller refuses while it advertises.
+    pub(super) fn switch_advertising(&mut self, on: bool) {
+        if let Some((opcode, params)) = advertise::switch(self.index as u16, on) {
+            let _ = self.send_command(opcode, &params);
+        }
     }
 
     /// The call has ended, well or not (Linux
     /// `hci_resume_advertising_sync`).
     pub(super) fn resume_advertising(&mut self) {
-        self.advertising.due |= core::mem::take(&mut self.advertising.paused);
+        if core::mem::take(&mut self.advertising.paused) {
+            self.advertising.due = true;
+            for id in adv_sets::paused(self.index as u16) {
+                self.advertising.add(id);
+            }
+        }
     }
 
     /// Whether an LE link is being made, in either role (Linux
@@ -208,6 +258,10 @@ impl PumpCore {
             self.advertise_to_peer();
             return;
         }
+        if self.uses_extended() {
+            self.next_advertising_step();
+            return;
+        }
         if !self.advertising.due || self.advertising.is_directed() {
             return;
         }
@@ -221,34 +275,127 @@ impl PumpCore {
         let settings = crate::mgmt::current_settings(index);
         // What the controller does not do next to its links is left out.
         if let Ok(plan) = advertise::plan(index, settings, self.on_air(), random) {
-            self.advertising.queue = plan.commands.into();
             self.advertising.own = plan.own;
+            self.advertising.queue = plan.steps().collect();
             self.next_advertising_step();
         }
     }
 
+    /// Send the next command, for the next set when one is done with.
     fn next_advertising_step(&mut self) {
-        let Some((opcode, params)) = self.advertising.queue.pop_front() else {
-            return;
-        };
-        if self.send_command(opcode, &params).is_ok() {
-            self.advertising.awaiting = Some((opcode, params));
-        } else {
-            self.advertising.queue.clear();
+        while self.advertising.awaiting.is_none() {
+            let Some(step) = self.advertising.queue.pop_front() else {
+                if self.queue_next_set() {
+                    continue;
+                }
+                return;
+            };
+            let Some((opcode, params)) = step.command(self.index as u16) else {
+                continue;
+            };
+            if self.send_command(opcode, &params).is_ok() {
+                self.advertising.awaiting = Some((step.id(), opcode, params));
+            } else {
+                self.advertising.queue.clear();
+            }
         }
     }
 
-    /// The controller has carried out, or refused, a command.
-    pub(super) fn on_advertising_command_done(&mut self, opcode: u16, status: u8) {
+    /// Queue what has the next one of [`Advertising::sets`] go on. False
+    /// without another one, and while this side calls a peer.
+    fn queue_next_set(&mut self) -> bool {
+        let index = self.index as u16;
+        if !self.uses_extended() || !advertise::wanted(index) {
+            self.advertising.sets.clear();
+            return false;
+        }
+        // SET_ADVERTISING has made way for the directed advertisement.
+        let directed = self.advertising.is_directed();
+        let mut sets = self.advertising.sets.iter();
+        let next = sets.position(|id| *id != GLOBAL || !directed);
+        let Some(pos) = next.filter(|_| !self.advertising.paused) else {
+            return false;
+        };
+        let id = self.advertising.sets.remove(pos);
+        let public = self.info.bd_addr;
+        let random = || identity::non_resolvable(&public).ok_or(crate::mgmt::STATUS_FAILED);
+        let settings = crate::mgmt::current_settings(index);
+        match adv_sets::go_on(index, id, settings, self.on_air(), &random) {
+            Ok(steps) => self.advertising.queue = steps.into(),
+            // It stays as it is, and has its address for longer.
+            Err(_) => adv_sets::keep_address(index, id),
+        }
+        true
+    }
+
+    /// The controller has carried out, or refused, a command, and answered
+    /// `ret`, whose first octet is the status.
+    pub(super) fn on_advertising_command_done(&mut self, opcode: u16, status: u8, ret: &[u8]) {
+        let index = self.index as u16;
         let advertising = &mut self.advertising;
-        let Some((_, params)) = advertising.awaiting.take_if(|(o, _)| *o == opcode) else {
+        let awaited = advertising.awaiting.take_if(|(_, o, _)| *o == opcode);
+        let Some((id, _, params)) = awaited else {
             return;
         };
         if status != 0 {
             advertising.queue.clear();
+            advertising
+                .queue
+                .extend(adv_sets::refused(index, id, opcode));
+        } else {
+            Plan::done(index, advertising.own, opcode, &params);
+            adv_sets::done(index, id, opcode, &params, ret);
+            if opcode == op::HCI_LE_REMOVE_ADVERTISING_SET && id != DIRECTED {
+                instances::over(index, id);
+            }
+        }
+        if status == 0 || self.uses_extended() {
+            self.next_advertising_step();
+        }
+    }
+
+    /// The controller has ended the advertisement of a set by itself, for a
+    /// link or because its time is over (Linux `hci_le_ext_adv_term_evt`).
+    pub(super) fn on_set_terminated(&mut self, ended: &LeAdvertisingSetTerminated) {
+        let index = self.index as u16;
+        if !self.uses_extended() || ended.status == STATUS_CANCELLED_BY_HOST {
             return;
         }
-        Plan::done(self.index as u16, advertising.own, opcode, &params);
+        let Some((owner, own)) = adv_sets::owner(index, ended.handle) else {
+            return;
+        };
+        adv_sets::ended(index, owner);
+        if ended.status != 0 {
+            if !matches!(owner, GLOBAL | DIRECTED) {
+                instances::over(index, owner);
+            }
+            return;
+        }
+        let id = if owner == DIRECTED { GLOBAL } else { owner };
+        let handle = ended.connection_handle;
+        let mut refused = self.advertising.refused.iter_mut();
+        if let Some((_, instance)) = refused.find(|(h, _)| *h == handle) {
+            *instance = id;
+        }
+        if let Some(conn) = self.connection_mut(handle).filter(|c| c.le) {
+            conn.adv_instance = id;
+            // Only now is it known which address the peer has connected to.
+            if let Some(own) = own.filter(|_| !conn.own_is_made) {
+                conn.own_on_air = own;
+            }
+        }
+        // The peer that was asked has come to another advertisement.
+        if adv_sets::asks(index) && !self.advertising.is_directed() {
+            self.end_directed();
+        }
+    }
+
+    /// Give each set on the air whose private address has run out another one
+    /// (Linux `rpa_expired_sync`).
+    pub(super) fn change_set_addresses(&mut self) {
+        for id in adv_sets::old_addresses(self.index as u16) {
+            self.advertising.add(id);
+        }
         self.next_advertising_step();
     }
 
@@ -269,16 +416,19 @@ impl PumpCore {
             return;
         };
         let index = self.index as u16;
-        let mut commands = VecDeque::new();
+        let sets = self.uses_extended();
+        let mut commands = Vec::new();
         if identity::advertised(index).is_some() {
             advertise::pausing(index);
-            commands.push_back((op::HCI_LE_SET_ADVERTISING_ENABLE, alloc::vec![0]));
+            if !sets {
+                commands.push((op::HCI_LE_SET_ADVERTISING_ENABLE, alloc::vec![0]));
+            }
         }
         let own = match crate::mgmt::link_address(index) {
             Ok(None) => le_address(0, &self.info.bd_addr),
             Ok(Some((address, new))) => {
                 if new {
-                    commands.push_back((op::HCI_LE_SET_RANDOM_ADDRESS, address.to_vec()));
+                    commands.push((op::HCI_LE_SET_RANDOM_ADDRESS, address.to_vec()));
                 }
                 le_address(1, &address)
             }
@@ -288,22 +438,31 @@ impl PumpCore {
                 return;
             }
         };
-        let own_type = self.own_address_type(&own) as u8;
+        let own_type = self.own_address_type(&own);
         instances::pause_turns(index);
         let on_air = identity::address_to_call(index, &peer);
-        commands.push_back((
-            op::HCI_LE_SET_ADVERTISING_PARAMETERS,
-            advertise::parameters(
-                DIRECTED_INTERVAL,
-                advertise::ADV_DIRECT_IND,
-                own_type,
-                &on_air,
-            ),
-        ));
-        commands.push_back((op::HCI_LE_SET_ADVERTISING_ENABLE, alloc::vec![1]));
-        self.advertising.queue = commands;
+        if !sets {
+            commands.push((
+                op::HCI_LE_SET_ADVERTISING_PARAMETERS,
+                advertise::parameters(
+                    DIRECTED_INTERVAL,
+                    advertise::ADV_DIRECT_IND,
+                    own_type as u8,
+                    &on_air,
+                ),
+            ));
+            commands.push((op::HCI_LE_SET_ADVERTISING_ENABLE, alloc::vec![1]));
+        }
+        let commands = commands.into_iter();
+        let mut queue: VecDeque<Step> = commands
+            .map(|(opcode, params)| Step::Command(DIRECTED, opcode, params))
+            .collect();
+        if sets {
+            queue.extend(adv_sets::directed(index, &own, own_type, &on_air));
+        }
+        self.resume_advertising();
+        self.advertising.queue = queue;
         self.advertising.own = Some(own);
-        self.advertising.paused = false;
         self.advertising.due = false;
         self.next_advertising_step();
     }
@@ -314,8 +473,8 @@ impl PumpCore {
             self.advertising.directed = None;
             self.advertising.asking = false;
         }
-        // Another peer is asked all the same.
-        if !self.advertising.is_directed() {
+        // Another peer is asked all the same, and so do other sets go on.
+        if !self.advertising.is_directed() && !self.uses_extended() {
             self.advertising.queue.clear();
         }
     }
@@ -323,9 +482,36 @@ impl PumpCore {
     /// The controller has ended a directed advertisement by itself. The peer
     /// has until the time is up to come some other way.
     pub(super) fn directed_ended(&mut self) {
-        if self.advertising.directed.is_some() {
-            identity::set_advertised(self.index as u16, None);
+        let index = self.index as u16;
+        if self.advertising.directed.is_none() {
+            return;
         }
+        if self.uses_extended() {
+            adv_sets::ended(index, DIRECTED);
+        } else {
+            identity::set_advertised(index, None);
+        }
+    }
+
+    /// Take the directed advertisement off the air, for what userspace
+    /// advertises to go on.
+    fn end_directed(&mut self) {
+        let index = self.index as u16;
+        if self.uses_extended() {
+            let advertising = &mut self.advertising;
+            advertising.queue.retain(|step| step.id() != DIRECTED);
+            // What the controller is doing for it ends first.
+            let awaited = advertising.awaiting.as_ref();
+            if adv_sets::asks(index) || awaited.is_some_and(|(id, ..)| *id == DIRECTED) {
+                let disable = adv_sets::disable(index, DIRECTED);
+                advertising.queue.push_back(disable);
+            }
+            advertising.add(GLOBAL);
+            self.next_advertising_step();
+        } else {
+            self.stop_advertising();
+        }
+        self.advertising.due = true;
     }
 
     /// Nobody waits for `peer` to connect any more: what userspace advertises
@@ -338,8 +524,7 @@ impl PumpCore {
         if self.advertising.asks(peer) && !waits {
             self.advertising.directed = None;
             self.advertising.asking = false;
-            self.stop_advertising();
-            self.advertising.due = true;
+            self.end_directed();
         }
     }
 
@@ -349,8 +534,7 @@ impl PumpCore {
         if let Some((peer, _)) = directed.take_if(|(_, until)| until.expired()) {
             self.fail_outbound_to(&peer);
             self.advertising.asking = false;
-            self.stop_advertising();
-            self.advertising.due = true;
+            self.end_directed();
         }
     }
 }

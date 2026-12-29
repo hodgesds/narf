@@ -27,6 +27,9 @@ use crate::mgmt::advertise::{allowed, OnAir};
 use crate::opcode as op;
 use crate::transport::{HciTransport, TransportError};
 
+#[path = "pump_sets_tests.rs"]
+mod sets_tests;
+
 /// mgmt commands (mgmt.h `MGMT_OP_*`).
 const SET_POWERED: u16 = 0x0005;
 const SET_DISCOVERABLE: u16 = 0x0006;
@@ -46,6 +49,9 @@ const READ_ADV_FEATURES: u16 = 0x003d;
 /// `MGMT_SETTING_DISCOVERABLE` and `MGMT_SETTING_ADVERTISING`.
 const SETTING_DISCOVERABLE: u32 = 1 << 3;
 const SETTING_ADVERTISING: u32 = 1 << 10;
+
+/// The advertising sets of a controller with LE Extended Advertising.
+const SETS: u8 = 4;
 
 /// LE features: LL Privacy, and LE Extended Advertising.
 const LL_PRIVACY: [u8; 8] = [0x40, 0, 0, 0, 0, 0, 0, 0];
@@ -100,9 +106,15 @@ impl HciTransport for Obedient {
                     op::HCI_READ_LOCAL_NAME => 4 + 248,
                     op::HCI_READ_CLASS_OF_DEVICE => 4 + 3,
                     op::HCI_LE_RAND => 4 + 8,
+                    op::HCI_LE_SET_EXTENDED_ADVERTISING_PARAMETERS
+                    | op::HCI_LE_READ_NUMBER_OF_SUPPORTED_ADVERTISING_SETS => 4 + 1,
                     _ => 4,
                 },
-                0x11,
+                if cmd.opcode == op::HCI_LE_READ_NUMBER_OF_SUPPORTED_ADVERTISING_SETS {
+                    SETS
+                } else {
+                    0x11
+                },
             );
             Event {
                 code: EventCode::CommandComplete as u8,

@@ -254,7 +254,8 @@ impl PumpCore {
     /// private one with privacy, else one that nobody can resolve (Linux
     /// `hci_update_random_address_sync` with `require_privacy`). Without
     /// either it is the public one. An advertisement that goes out under a
-    /// random address keeps that, for both.
+    /// random address keeps that, for both, unless it has a set and with that
+    /// an address of its own.
     pub(super) fn active_scan_address(&mut self) -> [u8; 7] {
         let index = self.index as u16;
         if identity::advertised(index).is_some() {
@@ -264,7 +265,7 @@ impl PumpCore {
         if crate::mgmt::is_private(index) {
             return self.link_address().unwrap_or(public);
         }
-        let advertised = identity::advertised(index);
+        let advertised = identity::advertised(index).filter(|_| !self.uses_extended());
         if let Some(address) = advertised.filter(|a| a[0] == 1) {
             return address;
         }
