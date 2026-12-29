@@ -6103,9 +6103,6 @@ mod tests {
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_discovery_start_stop);
 
-    /// #4064: START_LIMITED_DISCOVERY (0x0041) runs the same LE
-    /// scan, but DEVICE_FOUND only for limited-discoverable
-    /// reports; STOP_DISCOVERY ends it and clears the filter.
     /// Have the scan of a discovery that was just started go on the air.
     fn run_discovery_scan(lt: &LoopbackTransport, index: u16) {
         for opcode in [op::HCI_LE_SET_SCAN_PARAMETERS, op::HCI_LE_SET_SCAN_ENABLE] {
@@ -6277,6 +6274,9 @@ mod tests {
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_device_flags);
 
+    /// #4064: START_LIMITED_DISCOVERY (0x0041) runs the same LE
+    /// scan, but DEVICE_FOUND only for limited-discoverable
+    /// reports; STOP_DISCOVERY ends it and clears the filter.
     fn smoke_mgmt_limited_discovery_filters_found() -> TestResult {
         let (lt, index) = setup_controller(controller::ControllerInfo::default());
         let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
@@ -7243,9 +7243,6 @@ mod tests {
 
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_pair_unpair_and_get_connections);
 
-    /// Every refusal of PAIR_DEVICE and UNPAIR_DEVICE is a Command Complete
-    /// with the address it is about, and the link to the same public
-    /// address over the other transport is not taken for the peer's.
     /// PAIR_DEVICE for a peer without a link calls it and pairs once the
     /// link is up.
     fn smoke_mgmt_pair_device_calls_the_peer() -> TestResult {
@@ -7396,6 +7393,9 @@ mod tests {
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_power_off_ends_links);
 
+    /// Every refusal of PAIR_DEVICE and UNPAIR_DEVICE is a Command Complete
+    /// with the address it is about, and the link to the same public
+    /// address over the other transport is not taken for the peer's.
     fn smoke_mgmt_pair_refusals_echo_the_address() -> TestResult {
         let own = [0x0F, 0x0E, 0x0D, 0x0C, 0x0B, 0x0A];
         let (lt, index) = setup_controller(controller::ControllerInfo {
@@ -9494,6 +9494,53 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_bredr_pair_device_pages);
+
+    /// A PAIR_DEVICE that still pages is answered when the controller is
+    /// powered off or goes, and keeps back none after that. The next
+    /// controller with the index has none of the link keys.
+    fn smoke_mgmt_waiting_commands_are_answered() -> TestResult {
+        let (lt, index, previous, mut ok) = bredr_fixture(false, true);
+        let bd = [0x71, 0x72, 0x73, 0x74, 0x75, 0x76];
+        let pages = || {
+            let params = bd_then(&bd, &[ADDR_BREDR, 0x03]);
+            let r = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &params));
+            r.is_empty() && last_sent(&lt).map(|(o, _)| o) == Some(op::HCI_CREATE_CONNECTION)
+        };
+        let answered = |status: u8| {
+            let mut body = OP_PAIR_DEVICE.to_le_bytes().to_vec();
+            body.push(status);
+            body.extend_from_slice(&bd_then(&bd, &[ADDR_BREDR]));
+            captured(EV_CMD_COMPLETE, index, &body)
+        };
+        ok &= pages();
+        enqueue_power_off_cc(&lt);
+        let off = handle(&mgmt_cmd(OP_SET_POWERED, index, &[0]));
+        ok &= is_cmd_complete(&off, OP_SET_POWERED, STATUS_SUCCESS);
+        let at_power_off = answered(STATUS_NOT_POWERED);
+        ok &= power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
+        let again = pages();
+        let key = crate::classic_security::LinkKey {
+            bd_addr: bd,
+            key_type: crate::classic_security::LK_UNAUTH_COMBINATION_P256,
+            value: [0x4B; 16],
+            pin_len: 0,
+        };
+        let _ = store_link_key(index, key);
+        forget_settings(index);
+        let at_the_end = answered(STATUS_INVALID_INDEX) && link_key(index, &bd).is_none();
+        bredr_teardown(previous);
+        if !ok || !at_power_off {
+            return TestResult::Fail("power-off left a PAIR_DEVICE without an answer");
+        }
+        if !again {
+            return TestResult::Fail("a page from before the power-off kept back the next");
+        }
+        if !at_the_end {
+            return TestResult::Fail("a controller that went left a command or a key");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_waiting_commands_are_answered);
 
     /// mgmt CONNECT_FAILED (Linux `MGMT_STATUS_CONNECT_FAILED`).
     const STATUS_CONNECT_FAILED_TEST: u8 = 0x04;
