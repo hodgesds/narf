@@ -7,7 +7,7 @@
 //! as any other, or not at all, until `lo` is set up again.
 
 use alloc::collections::BTreeSet;
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::sync::SharedRegistryLock;
 
