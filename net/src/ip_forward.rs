@@ -60,9 +60,7 @@ use crate::ip_srr::SourceRoute;
 use crate::ipv4::Ipv4Addr;
 use crate::macvlan::port::xmit_lower;
 use crate::netfilter::conntrack::CtRef;
-use crate::pkt::{
-    ip_checksum, write_eth_header, ETHERTYPE_IPV4, ETHERTYPE_IPV6, ETH_HDR_LEN, IP_PROTO_ICMP,
-};
+use crate::pkt::{ip_checksum, write_eth_header, ETHERTYPE_IPV4, ETH_HDR_LEN, IP_PROTO_ICMP};
 use crate::pkt_icmp_extra::{
     build_error, build_fragmentation_needed, build_redirect, build_time_exceeded,
     DUR_NET_UNREACHABLE, ICMP_DEST_UNREACHABLE, TE_TTL_EXCEEDED_IN_TRANSIT,
