@@ -1653,7 +1653,8 @@ receives over IPv6, any other over IPv4. It has no address of the other family, 
 one over IPv6 has a flow label (`EINVAL`); an entry of its forwarding table with an
 address of the other family is `EAFNOSUPPORT`. The packet around a frame has the
 device's address as its source, or the one that the route gives; the device's TTL, or the
-hop limit of the device below, or 1 for a group; the device's flow label; and the
+hop limit of the device below, or 1 for a group; the device's flow label, or that of the
+frame's packet (IFLA_VXLAN_LABEL_POLICY); and the
 device's traffic class, or that of the frame's packet if the device has 1. The congestion
 bits are those of the frame's packet, over IPv4 too (`INET_ECN_encapsulate`). The UDP
 checksum is sent, unless the device has IFLA_VXLAN_UDP_ZERO_CSUM6_TX, and a datagram

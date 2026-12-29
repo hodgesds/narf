@@ -7,6 +7,7 @@
 
 use super::{active, outer_tos, VxlanDev, DEVS, HEADER_LEN};
 use crate::ipv6_stack::{send_udp, Udp6TxOpts};
+use crate::pkt::ETH_HDR_LEN;
 
 /// `IPV6_FLOWLABEL_MASK`.
 pub(super) const LABEL_MASK: u32 = 0x000f_ffff;
@@ -42,15 +43,22 @@ pub(super) fn xmit(
         0 if end[0] == 0xff => 1,
         ttl => ttl,
     };
+    let frame = &payload[HEADER_LEN..];
+    let label = match frame.get(ETH_HDR_LEN - 2..ETH_HDR_LEN + 4) {
+        _ if !dev.inherits_label => u32::from_be(dev.label),
+        // `ip_tunnel_get_flowlabel`.
+        Some(&[0x86, 0xdd, _, high, middle, low]) => u32::from_be_bytes([0, high, middle, low]),
+        _ => 0,
+    };
     let own = dev.local6.filter(|ip| *ip != [0; 16]);
     let options = Udp6TxOpts {
         no_check6_tx: dev.zero_csum6.tx,
         route_src: own.unwrap_or_default(),
         device_hop_limit: hop_limit == 0,
-        flow_label: u32::from_be(dev.label) & LABEL_MASK,
+        flow_label: label & LABEL_MASK,
         ..Udp6TxOpts::default()
     };
-    let traffic_class = outer_tos(dev.params.tos, &payload[HEADER_LEN..]);
+    let traffic_class = outer_tos(dev.params.tos, frame);
     send_udp(
         dev.net_ns_id,
         own,
@@ -232,6 +240,7 @@ mod kernel_smoke {
             (IFLA_VXLAN_GROUP6, &ip(2)),
             (IFLA_VXLAN_LOCAL6, &ip(7)),
             (IFLA_VXLAN_TTL, &[9]),
+            (IFLA_VXLAN_LABEL_POLICY, &1u32.to_ne_bytes()),
             (IFLA_VXLAN_UDP_ZERO_CSUM6_TX, &[1]),
             (IFLA_VXLAN_UDP_ZERO_CSUM6_RX, &[1]),
         ])
@@ -242,6 +251,24 @@ mod kernel_smoke {
         }
         if !super::takes_zero_checksum(NET, &sent[40..]) {
             return Err("a datagram without a checksum is refused");
+        }
+        // IFLA_VXLAN_LABEL_POLICY: the flow label of the packet in the frame.
+        let mut inner = frame(TO, 0);
+        inner[12..18].copy_from_slice(&[0x86, 0xdd, 0x60, 0x05, 0x43, 0x21]);
+        let sent = around(&inner).ok_or("an IPv6 packet does not go out")?;
+        if sent[..4] != [0x60, 0x05, 0x43, 0x21] {
+            return Err("the flow label is not that of the packet in the frame");
+        }
+        // The numbers that programs use.
+        let numbers = [
+            IFLA_VXLAN_UDP_ZERO_CSUM6_TX,
+            IFLA_VXLAN_EXTERNAL,
+            IFLA_VXLAN_LABEL,
+            IFLA_VXLAN_VNIFILTER,
+            IFLA_VXLAN_LABEL_POLICY,
+        ];
+        if numbers != [19, 25, 26, 30, 32] {
+            return Err("an attribute has another number than in if_link.h");
         }
         Ok(())
     }

@@ -330,7 +330,7 @@ mod kernel_smoke {
 // A device with an IPv6 address of its own or of the other end
 // (`LOCAL6`/`GROUP6`) sends and receives over IPv6 (`v6`,
 // `encap_rcv_v6`), any other over IPv4.
-// VNI filtering and GBP are stored and reported; the FDB
+// The FDB
 // (`crate::l2_fdb`) ages after `IFLA_VXLAN_AGEING` (300 s), holds at
 // most `IFLA_VXLAN_LIMIT` entries and is manageable via
 // `vxlan_fdb_add`/`del`/`dump` (bridge-family neighbour ops).
@@ -358,6 +358,7 @@ const ENODEV: i32 = 19;
 const EOPNOTSUPP: i32 = 95;
 const EADDRNOTAVAIL: i32 = 99;
 const EAFNOSUPPORT: i32 = 97;
+const ERANGE: i32 = 34;
 
 /// `IFLA_VXLAN_*` (include/uapi/linux/if_link.h).
 pub const IFLA_VXLAN_ID: u16 = 1;
@@ -382,10 +383,11 @@ pub const IFLA_VXLAN_UDP_ZERO_CSUM6_TX: u16 = 19;
 pub const IFLA_VXLAN_UDP_ZERO_CSUM6_RX: u16 = 20;
 pub const IFLA_VXLAN_REMCSUM_TX: u16 = 21;
 pub const IFLA_VXLAN_REMCSUM_RX: u16 = 22;
-pub const IFLA_VXLAN_EXTERNAL: u16 = 23;
-pub const IFLA_VXLAN_VNIFILTER: u16 = 24;
-pub const IFLA_VXLAN_LABEL: u16 = 25;
-pub const IFLA_VXLAN_GBP: u16 = 26;
+/// `IFLA_VXLAN_COLLECT_METADATA`.
+pub const IFLA_VXLAN_EXTERNAL: u16 = 25;
+pub const IFLA_VXLAN_LABEL: u16 = 26;
+pub const IFLA_VXLAN_VNIFILTER: u16 = 30;
+pub const IFLA_VXLAN_LABEL_POLICY: u16 = 32;
 /// `IFLA_VXLAN_REMOTE` is not a uapi attr; `iproute2` sends the
 /// unicast remote as `IFLA_VXLAN_GROUP` with a unicast address.
 const IFLA_VXLAN_REMOTE: u16 = IFLA_VXLAN_GROUP;
@@ -422,9 +424,10 @@ struct VxlanDev {
     remote6: Option<[u8; 16]>,
     vnifilter: bool,
     vni_list: TcbVec<u32>,
-    gbp: bool,
     /// `__be32`.
     label: u32,
+    /// `VXLAN_LABEL_INHERIT`: the flow label is that of the packet in the frame.
+    inherits_label: bool,
     zero_csum6: ZeroCsum6,
 }
 
@@ -473,8 +476,8 @@ struct VxlanData {
     local6: Option<[u8; 16]>,
     remote6: Option<[u8; 16]>,
     vnifilter: bool,
-    gbp: bool,
     label: u32,
+    inherits_label: bool,
     zero_csum6: ZeroCsum6,
 }
 
@@ -501,6 +504,13 @@ impl VxlanData {
         }
         if self.label != 0 && !is_v6 {
             return Err("Label attribute only applies to IPv6 VXLAN devices");
+        }
+        // It would need IFLA_VXLAN_COLLECT_METADATA, which no device here has.
+        if self.vnifilter {
+            return Err("vxlan vnifilter only valid in collect metadata mode");
+        }
+        if self.inherits_label && !is_v6 {
+            return Err("Label policy only applies to IPv6 VXLAN devices");
         }
         Ok(is_v6)
     }
@@ -564,7 +574,13 @@ fn parse_data(raw: &[u8]) -> Result<VxlanData, i32> {
             IFLA_VXLAN_LIMIT => data.params.addrmax = u32v(value)?,
             IFLA_VXLAN_EXTERNAL if u8v(value)? == 0 => {}
             IFLA_VXLAN_VNIFILTER => data.vnifilter = u8v(value)? != 0,
-            IFLA_VXLAN_GBP => data.gbp = u8v(value)? != 0,
+            IFLA_VXLAN_LABEL_POLICY => {
+                data.inherits_label = match u32v(value)? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(ERANGE),
+                }
+            }
             IFLA_VXLAN_LABEL => data.label = u32v(value)? & v6::LABEL_MASK.to_be(),
             IFLA_VXLAN_UDP_ZERO_CSUM6_TX => data.zero_csum6.tx = u8v(value)? != 0,
             IFLA_VXLAN_UDP_ZERO_CSUM6_RX => data.zero_csum6.rx = u8v(value)? != 0,
@@ -688,8 +704,8 @@ fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
             remote6: data.remote6,
             vnifilter: data.vnifilter,
             vni_list: [data.params.vni].into_iter().collect(),
-            gbp: data.gbp,
             label: data.label,
+            inherits_label: data.inherits_label,
             zero_csum6: data.zero_csum6,
         });
         NR_DEVS.store(g.len(), Ordering::Release);
@@ -804,8 +820,9 @@ fn vxlan_fill_info(name: &str) -> Option<Vec<u8>> {
     if let Some(local6) = dev.local6 {
         put_attr(&mut out, IFLA_VXLAN_LOCAL6, &local6);
     }
-    put_attr(&mut out, IFLA_VXLAN_GBP, &[u8::from(dev.gbp)]);
     put_attr(&mut out, IFLA_VXLAN_LABEL, &dev.label.to_ne_bytes());
+    let policy = u32::from(dev.inherits_label);
+    put_attr(&mut out, IFLA_VXLAN_LABEL_POLICY, &policy.to_ne_bytes());
     Some(out)
 }
 
