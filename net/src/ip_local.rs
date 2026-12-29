@@ -145,6 +145,28 @@ pub(crate) fn handle_martian(
     );
 }
 
+/// `__ip_do_redirect`: with `log_martians`, log that a Redirect about a packet from `src` to
+/// `dst` is not taken.
+pub(crate) fn redirect_ignored(
+    said: &crate::route::redirect::Redirect<'_>,
+    src: [u8; 4],
+    dst: [u8; 4],
+) {
+    use core::fmt::Write as _;
+    use core::net::Ipv4Addr;
+    use narf_console::PriorityWriter;
+    if !narf_lib::sysctl::ipv4::log_martians(said.dev) || !net_ratelimit() {
+        return;
+    }
+    let [from, gateway, src, dst] = [said.from, said.gateway, src, dst].map(Ipv4Addr::from);
+    let dev = iface::ifname_of(said.dev);
+    let _ = writeln!(
+        PriorityWriter::<6>,
+        "IPv4: Redirect from {from} on {dev} about {gateway} ignored\n  \
+         Advised path = {src} -> {dst}"
+    );
+}
+
 /// Whether `ip_route_input_slow` or `ip_mc_validate_source` calls a packet of
 /// `protocol` that came in on `iface_in` martian, and for which address. Such
 /// a packet is neither delivered nor forwarded:

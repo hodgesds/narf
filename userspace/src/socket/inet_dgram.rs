@@ -131,10 +131,8 @@ pub(super) fn snapshot_of(socket: &SocketFile) -> Option<super::UdpSocketSnapsho
 /// connected socket hears of it, and only of a hard error. Either way it is
 /// the socket's pending error, seen by SO_ERROR or its next operation. Mirrors
 /// Linux `__udp4_lib_err` → `ip_icmp_error` / `sock_queue_err_skb`.
-pub(super) fn deliver_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) {
-    if e.errno == 0 {
-        return;
-    }
+/// Returns whether a socket has sent the datagram. An errno of 0 only asks that.
+pub(super) fn deliver_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) -> bool {
     // The addresses of the datagram that it is about, seen from its answer.
     let sender = lookup4(&Arrival {
         ns: e.net_ns_id,
@@ -143,8 +141,11 @@ pub(super) fn deliver_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) {
         dev: 0,
     });
     let Some(sock) = sender else {
-        return;
+        return false;
     };
+    if e.errno == 0 {
+        return true;
+    }
     // `harderr`: a host or network that is unreachable now may not be later.
     let hard = narf_net::udp_sock::icmp_err_convert(e.icmp_type, e.icmp_code)
         .is_some_and(|(_, hard)| hard);
@@ -152,7 +153,7 @@ pub(super) fn deliver_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) {
     // goto out;`.
     let recverr = sock.options.lock().ext.ip_recverr;
     if !(recverr || hard && sock.udp_connected()) {
-        return;
+        return true;
     }
     if recverr {
         // `ip_icmp_error`: `addr_offset` points at the quoted header's daddr
@@ -173,6 +174,7 @@ pub(super) fn deliver_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) {
     sock.set_pending_error(crate::socket::SockError::Stack(e.errno as i32));
     sock.dgram_readiness.notify(narf_filesystem::POLL_ERR);
     narf_net::readiness::notify(0);
+    true
 }
 
 /// The addresses of a datagram that a socket sends over IPv4.

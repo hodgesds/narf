@@ -2575,6 +2575,15 @@ the device (the option is not followed), and with `drop_unicast_in_l2_multicast`
 that came for a single host in a frame for many. A better first hop is told
 (`ip_forward::maybe_send_redirect`) to a sender that no gateway leads to; without
 `shared_media` only if it is in a subnet of the device with that hop.
+A Redirect that comes in (`route::redirect`, `__ip_do_redirect`) changes the first hop of
+its destination alone, for five minutes or until the route goes: it has to come from the
+gateway that the packets go by, be about a datagram that a UDP socket has sent or a segment
+of a connection with a number that is still about (or about ICMP), name a host that is no
+address of this one, no broadcast and no group, and that has answered ARP (if not, it is
+asked, and the next Redirect counts). `accept_redirects` has to be set for all or for the
+device, on a device that forwards for both. Without `shared_media` both gateways have to be
+in one subnet of the device, and with `secure_redirects` the new one has to be the gateway
+of a route there. A namespace remembers 5120 destinations, the newest ones.
 `/proc/sys/net/ipv4/conf/{all,default,<dev>}` has a file for each of the 33 settings of
 Linux v7.4 with its default and bounds (`sysctl::ipv4_conf::Key`), those without an
 effect here too. An RTM_NEWLINK message has IFLA_STATS beside IFLA_STATS64; with

@@ -61,6 +61,7 @@ use crate::prefix_trie::{At, Place, PrefixTrie};
 
 mod hops;
 mod nexthop;
+pub(crate) mod redirect;
 
 pub use crate::fib_rules::FibRule;
 pub use hops::HopMatch;
@@ -731,7 +732,12 @@ pub(crate) fn take_matching_in(
     let node = table.find(key(dst.addr), dst.prefix_len)?;
     let mut held = table.items(node).iter();
     let at = held.position(|a| a.route.dst == dst && m.matches(a))?;
-    Some(table.remove(node, at))
+    let gone = table.remove(node, at);
+    drop(fib);
+    if gone.route.gateway.is_some() {
+        redirect::forget(Some(net_ns_id), Some(&gone.route.iface), gone.route.gateway);
+    }
+    Some(gone)
 }
 
 /// The device of the route that [`route_delete_matching_in`] would remove.
@@ -845,6 +851,7 @@ pub(crate) fn hops_in(net_ns_id: u64) -> usize {
 
 /// `fib_net_exit`: the routes and the rules go with their namespace.
 pub(crate) fn remove_namespace(net_ns_id: u64) {
+    redirect::forget(Some(net_ns_id), None, None);
     ROUTE_TABLE.remove(net_ns_id);
 }
 
@@ -897,6 +904,7 @@ pub(crate) fn empty_table_in(net_ns_id: u64) -> Option<u32> {
 /// namespace (Linux `fib_flush` after `fib_sync_down_dev`), also one that has
 /// other next hops.
 pub(crate) fn remove_interface(iface_name: &str) {
+    redirect::forget(None, Some(iface_name), None);
     ROUTE_TABLE.for_each(|fib| fib.retain(|a| !a.leaves_by(iface_name)));
 }
 
@@ -1147,11 +1155,15 @@ pub(crate) fn route_output(flow: &Flow4<'_>) -> Result<RouteResult, NoRoute> {
         (Ok(FibAlias { route, .. }), _) => {
             let nexthop = route.gateway.unwrap_or(flow.dst);
             let src = choose_src(&route, nexthop);
+            // `rt_bind_exception`.
+            let better = route
+                .gateway
+                .and_then(|via| redirect::instead_of(flow.net_ns_id, flow.dst, &route.iface, via));
             Ok(RouteResult {
                 iface: route.iface,
-                nexthop,
+                nexthop: better.unwrap_or(nexthop),
                 src,
-                gateway: route.gateway,
+                gateway: better.or(route.gateway),
             })
         }
         (Err(_), Some(oif)) => Ok(on_link(oif, flow.dst)),

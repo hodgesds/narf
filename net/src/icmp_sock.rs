@@ -48,7 +48,9 @@ use crate::pkt::{
     ETH_HDR_LEN, ICMP_ECHO_REPLY, ICMP_ECHO_REQUEST, IPV4_HDR_LEN, IP_PROTO_ICMP, IP_PROTO_TCP,
     IP_PROTO_UDP,
 };
-use crate::pkt_icmp_extra::{ICMP_DEST_UNREACHABLE, ICMP_PARAMETER_PROBLEM, ICMP_TIME_EXCEEDED};
+use crate::pkt_icmp_extra::{
+    ICMP_DEST_UNREACHABLE, ICMP_PARAMETER_PROBLEM, ICMP_REDIRECT, ICMP_TIME_EXCEEDED,
+};
 use crate::tcp_stack::nf_tx_filter_in;
 use crate::udp_sock::{deliver_icmp_error_in, SockError};
 
@@ -813,7 +815,8 @@ pub fn on_icmp_rx_csum(
         }
         // `icmp_rcv` hands Parameter Problem to `icmp_unreach` as well, so
         // the originating socket sees EPROTO (`udp_err` / `tcp_v4_err`).
-        ICMP_DEST_UNREACHABLE | ICMP_TIME_EXCEEDED | ICMP_PARAMETER_PROBLEM => {
+        // `icmp_redirect` hands a Redirect to the protocol of the packet too.
+        ICMP_DEST_UNREACHABLE | ICMP_TIME_EXCEEDED | ICMP_PARAMETER_PROBLEM | ICMP_REDIRECT => {
             // Route the error back to the originating socket.
             deliver_error_in(
                 net_ns_id,
@@ -1140,6 +1143,20 @@ pub fn deliver_error_in(
     let orig_l4 = &orig_ip_body[ihl..];
     let orig_src_port = u16::from_be_bytes([orig_l4[0], orig_l4[1]]);
 
+    if icmp_type == ICMP_REDIRECT {
+        let Some(dev) = crate::iface::by_index_in(net_ns_id, dif) else {
+            return;
+        };
+        let said = crate::route::redirect::Redirect {
+            dev: &dev.name,
+            code: icmp_code,
+            from: from_ip,
+            gateway: [icmp_body[4], icmp_body[5], icmp_body[6], icmp_body[7]],
+        };
+        redirected(net_ns_id, dif, orig_ip_body, ihl, &said);
+        return;
+    }
+
     let err = SockError {
         icmp_type,
         icmp_code,
@@ -1164,7 +1181,7 @@ pub fn deliver_error_in(
             // Only errors `udp_err` would report (skip source-quench/redirect,
             // which map to None).
             if let Some((errno, _hard)) = crate::udp_sock::icmp_err_convert(icmp_type, icmp_code) {
-                crate::udp_sock::notify_udp_icmp_error(&crate::udp_sock::UdpIcmpError {
+                let _ = crate::udp_sock::notify_udp_icmp_error(&crate::udp_sock::UdpIcmpError {
                     net_ns_id,
                     local_ip: orig_src_ip,
                     local_port: orig_src_port,
@@ -1196,6 +1213,50 @@ pub fn deliver_error_in(
             );
         }
         _ => {}
+    }
+}
+
+/// `tcp_v4_err`, `__udp4_lib_err` and `icmp_err` for ICMP_REDIRECT: a gateway tells of a
+/// better one for the packet that `quoted` begins with, whose header has `ihl` bytes. For
+/// TCP and UDP a socket has to have sent it.
+fn redirected(
+    net_ns_id: u64,
+    dif: u32,
+    quoted: &[u8],
+    ihl: usize,
+    said: &crate::route::redirect::Redirect<'_>,
+) {
+    let address = |at: usize| [quoted[at], quoted[at + 1], quoted[at + 2], quoted[at + 3]];
+    let port = |at: usize| u16::from_be_bytes([quoted[ihl + at], quoted[ihl + at + 1]]);
+    let (own, peer) = (address(12), address(16));
+    let has_sender = match quoted[9] {
+        IP_PROTO_TCP => {
+            let seq = u32::from_be_bytes(address(ihl + 4));
+            let ends = ((own, port(0)), (peer, port(2)));
+            crate::tcp::core::redirected(net_ns_id, dif, ends, seq, said);
+            return;
+        }
+        IP_PROTO_UDP => {
+            crate::udp_sock::has_sender(net_ns_id, own, port(0))
+                || crate::udp_sock::notify_udp_icmp_error(&crate::udp_sock::UdpIcmpError {
+                    net_ns_id,
+                    local_ip: own,
+                    local_port: port(0),
+                    peer_ip: peer,
+                    peer_port: port(2),
+                    icmp_type: ICMP_REDIRECT,
+                    icmp_code: said.code,
+                    errno: 0,
+                    info: 0,
+                    offender_ip: said.from,
+                    payload: Vec::new(),
+                })
+        }
+        IP_PROTO_ICMP => true,
+        _ => false,
+    };
+    if has_sender {
+        crate::route::redirect::heard_of_datagram(net_ns_id, quoted, said);
     }
 }
 

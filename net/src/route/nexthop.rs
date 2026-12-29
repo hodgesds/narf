@@ -110,6 +110,7 @@ fn for_defaults(fib: &mut Fib, mut f: impl FnMut(&mut FibAlias)) {
 /// addresses of this host. Those to the prefixes of its addresses come back when
 /// it is up ([`crate::ifaddr::device_up`]).
 pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
+    super::redirect::forget(Some(net_ns_id), Some(iface), None);
     ROUTE_TABLE.of(net_ns_id).lock().retain(|alias| {
         if alias.hops.is_empty() {
             !depends_on(alias, iface)

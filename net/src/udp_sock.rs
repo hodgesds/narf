@@ -260,7 +260,8 @@ pub struct UdpIcmpError {
     pub payload: Vec<u8>,
 }
 
-type UdpIcmpHook = fn(&UdpIcmpError);
+/// Returns whether a socket of a program has sent the datagram.
+type UdpIcmpHook = fn(&UdpIcmpError) -> bool;
 static UDP_ICMP_HOOK: IrqSafeSpinLock<Option<UdpIcmpHook>> = IrqSafeSpinLock::new(None);
 
 /// Install the userspace datagram-socket ICMP-error sink. Called once at init.
@@ -271,11 +272,18 @@ pub fn install_udp_icmp_hook(hook: UdpIcmpHook) {
 /// Deliver a UDP ICMP error to the userspace socket layer if a hook is
 /// installed. The fn pointer is copied out before the call so a re-entrant
 /// hook never runs under the registration lock.
-pub fn notify_udp_icmp_error(err: &UdpIcmpError) {
+/// Returns whether a socket there has sent the datagram.
+pub fn notify_udp_icmp_error(err: &UdpIcmpError) -> bool {
     let hook = *UDP_ICMP_HOOK.lock();
-    if let Some(hook) = hook {
-        hook(err);
-    }
+    hook.is_some_and(|hook| hook(err))
+}
+
+/// Whether a UDP socket of the kernel can have sent a datagram from `ip` and `port`.
+pub(crate) fn has_sender(net_ns_id: u64, ip: [u8; 4], port: u16) -> bool {
+    let sockets = PORTS[port_shard(port)].entries.lock();
+    sockets.iter().any(|(p, s)| {
+        *p == port && s.net_ns_id == net_ns_id && (s.local.ip == ip || s.local.ip == [0; 4])
+    })
 }
 
 // ── UDP socket ─────────────────────────────────────────────────────

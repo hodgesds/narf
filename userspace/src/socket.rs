@@ -4637,8 +4637,8 @@ impl SocketFile {
     /// when IP_RECVERR is set, queues the error for `MSG_ERRQUEUE`; it is also
     /// recorded as the socket's pending error so a connected socket observes it
     /// via SO_ERROR / its next operation.
-    pub(crate) fn deliver_udp_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) {
-        crate::socket::inet_dgram::deliver_icmp_error(e);
+    pub(crate) fn deliver_udp_icmp_error(e: &narf_net::udp_sock::UdpIcmpError) -> bool {
+        crate::socket::inet_dgram::deliver_icmp_error(e)
     }
 
     /// Encode the socket's locally-bound address (if any). Honors

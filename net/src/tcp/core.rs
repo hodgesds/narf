@@ -10296,6 +10296,47 @@ pub fn signal_icmp_error_in(
     apply_icmp_error(&arc, err, seq);
 }
 
+/// `tcp_v4_err` for ICMP_REDIRECT: a gateway tells of a better one for a segment with the
+/// sequence number `seq` that went from the first of `ends` to the second. The connection
+/// that has sent it, and is still about that number, goes by the new gateway
+/// (`ip_do_redirect`).
+pub(crate) fn redirected(
+    net_ns_id: u64,
+    dif: u32,
+    ends: (([u8; 4], u16), ([u8; 4], u16)),
+    seq: u32,
+    said: &crate::route::redirect::Redirect<'_>,
+) {
+    let (local, peer) = ends;
+    let key = conn_key(net_ns_id, peer.0, peer.1, local.0, local.1);
+    let Some(arc) = conn_index_on(key, dif) else {
+        return;
+    };
+    let way = {
+        let t = arc.lock();
+        if t.state == TcpState::Closed || !(seq_geq(seq, t.snd_una) && seq_leq(seq, t.snd_nxt)) {
+            return;
+        }
+        way_of(&t)
+    };
+    let bound = (way.oif != 0).then(|| iface::by_index_in(net_ns_id, way.oif));
+    let bound = bound.flatten();
+    let flow = crate::route::Flow4 {
+        oif: bound.as_ref().map(|dev| dev.name.as_str()),
+        ..flow4(&way, local, peer)
+    };
+    let Some(gateway) = crate::route::redirect::heard(&flow, said) else {
+        return;
+    };
+    let mut t = arc.lock();
+    if t.nexthop == said.from {
+        t.nexthop = gateway;
+        t.remote_mac = [0; 6];
+        t.egress = None;
+        t.tx_bind = None;
+    }
+}
+
 /// Apply an ICMPv6 error about one of our IPv6 TCP segments to its
 /// connection (`tcp_v6_err`, `net/ipv6/tcp_ipv6.c`). `dif` is the device the
 /// error arrived on.
