@@ -10376,7 +10376,9 @@ impl AddressSpace {
     /// Number of mapped regions.
     #[inline]
     pub fn region_count(&self) -> usize {
-        self.regions.lock().len() + self.huge_regions.lock().len()
+        // `huge_regions` first, as everywhere.
+        let huge = self.huge_regions.lock();
+        self.regions.lock().len() + huge.len()
     }
 
     /// Return whether `vaddr` belongs to a registered base-page or hardware
@@ -10879,7 +10881,16 @@ impl AddressSpace {
             return Ok(false);
         }
         let perms = region.perms;
-        if let Err(error) = install(phys, perms) {
+        // The device that has the frame may have been suspended since it named
+        // it. The page then belongs to the mapping without a leaf, and the access
+        // that is made again finds the revocation and waits for the device.
+        let revoked = perms.contains(RegionPerms::SHARED) && device_revoke::is_revoked(phys);
+        let installed = if revoked {
+            Ok(())
+        } else {
+            install(phys, perms)
+        };
+        if let Err(error) = installed {
             // The frame is still owned by the fault path. Keep metadata lazy
             // so a later fault can retry, and let the caller release the
             // unpublished frame after this lock is dropped.
@@ -12140,7 +12151,7 @@ impl AddressSpace {
             // `scalar` records chunk positions the per-page loop below
             // must still finish: the whole chunk when the batched
             // install reports nothing installed, or only the pages the
-            // scatter call did not reach. `to_release` records frames
+            // scatter call did not reach or was not given. `to_release` records frames
             // the caller releases after the hold, exactly as the old
             // loop did.
             let mut pending: Vec<(usize, PhysAddr, bool)> = Vec::new();
@@ -12189,6 +12200,12 @@ impl AddressSpace {
                                     Some(slot) => {
                                         if slot.raw() != 0 {
                                             pending.push((pos, phys, true));
+                                        } else if region.perms.contains(RegionPerms::SHARED)
+                                            && device_revoke::is_revoked(phys)
+                                        {
+                                            // It gets no leaf now: see
+                                            // `finish_demand_page`.
+                                            scalar.push(pos);
                                         } else {
                                             // SAFETY: the borrow ends
                                             // here; only the raw pointer
@@ -12241,6 +12258,7 @@ impl AddressSpace {
                             // `pending` is discarded — its tickets were
                             // never touched, so the loop re-validates
                             // those pages exactly as before.
+                            scalar.clear();
                             scalar.extend(0..chunk.len());
                         }
                     }
@@ -12858,6 +12876,45 @@ impl AddressSpace {
             region.base.as_u64() < hi && lo < region.base.as_u64().saturating_add(region.len)
         });
         huge || self.regions.lock().overlapping(lo, hi).next().is_some()
+    }
+
+    /// The first address in `[lo, hi)` that lies in a mapping, ordinary or
+    /// hugetlb (`find_vma`). `None` where there is no mapping.
+    pub fn next_mapped(&self, lo: u64, hi: u64) -> Option<u64> {
+        let huge = self
+            .huge_regions
+            .lock()
+            .iter()
+            .filter(|region| {
+                region.base.as_u64() < hi && lo < region.base.as_u64().saturating_add(region.len)
+            })
+            .map(|region| region.base.as_u64())
+            .min();
+        let regular = self
+            .regions
+            .lock()
+            .overlapping(lo, hi)
+            .next()
+            .map(|region| region.base.as_u64());
+        huge.into_iter().chain(regular).min().map(|at| at.max(lo))
+    }
+
+    /// The first page in `[lo, hi)` of an ordinary mapping that has a frame. What a
+    /// mapping has no block of backing for is stepped over at once.
+    pub fn next_resident(&self, lo: u64, hi: u64) -> Option<u64> {
+        let regions = self.regions.lock();
+        let found = regions.overlapping(lo, hi).find_map(|region| {
+            let base = region.base.as_u64();
+            let end = hi.min(base.saturating_add(region.len));
+            let first = (lo.max(base) - base) >> 12;
+            let last = (end - base).div_ceil(4096);
+            region
+                .phys
+                .indexed_range(first as usize, last as usize)
+                .find(|(_, phys)| phys.raw() != 0)
+                .map(|(index, _)| base + index as u64 * 4096)
+        });
+        found
     }
 
     /// End of the contiguous mapped prefix across ordinary and explicit

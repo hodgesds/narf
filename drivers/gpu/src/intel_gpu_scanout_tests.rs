@@ -1214,9 +1214,9 @@ fn scanout_foreign_import_framebuffer_maps_pinned_exporter_pages() -> TestResult
         return TestResult::Fail("a discrete display took a foreign import");
     }
     let mut card = Card::new("intel-gpu", "Intel test", (1, 0, 0));
-    imported.vm_bind();
+    imported.vm_bind(false);
     let fb = card.addfb2_intel(&cmd, imported.clone(), 7, true);
-    imported.vm_unbind();
+    imported.vm_unbind(false);
     if fb.is_err() || !imported.scanout() {
         return TestResult::Fail("ADDFB refused a bound foreign import");
     }

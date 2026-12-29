@@ -771,6 +771,7 @@ fn smoke_bmg_smallbar_cpu_export_alias_and_profile_refusals() -> TestResult {
         writable: true,
         pat: 2,
         dumpable: false,
+        dontneed: false,
     }];
     assert_eq!(
         crate::intel_gpu_exec::ResidentBatch::from_vm(
