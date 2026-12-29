@@ -23,6 +23,7 @@ narf-console      = { path = "../console" }
 narf-scheduler    = { path = "../scheduler" }
 narf-rcu          = { path = "../rcu" }
 narf-capabilities = { path = "../capabilities" }
+narf-clk          = { path = "../clk" }
 narf-bus          = { path = "../bus" }
 narf-acpi         = { path = "../acpi" }
 narf-aml          = { path = "../aml" }

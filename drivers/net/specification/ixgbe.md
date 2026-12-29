@@ -315,16 +315,19 @@ the valid-bit layout.
 ## 12b. Power management and detach
 
 `drivers/net/ixgbe/src/ixgbe/pm.rs` implements the PM plans on
-a fake bank (fixtures assert the register conversations):
-`suspend_plan` masks all interrupts (EIMC = all-ones), clears
-RXEN (RXCTRL 0x03000 bit 0), disables queue 0 (RXDCTL/TXDCTL
-ENABLE bit 25 cleared), clears wake status, and arms WoL when
-given a config; `resume_rebuild_plan` rebuilds the DMA rings
+a fake bank (fixtures assert the register conversations).
+A suspend, in both builds, begins as `ixgbe_down` does. `link::stop_queues`
+clears RXEN (RXCTRL 0x03000 bit 0), flushes and disables the receive queues,
+masks the interrupts (EIMC = all-ones), then the transmit queues and
+DMATXCTL.TE. It waits for the queues for as long as the PCIe completion timeout
+allows, 2 s at most. The MAC reset follows, so no ring address stays in the chip.
+A reset that fails is reported and stops no sleep.
+`pm::set_wake` then arms WoL when given a config: broadcast and multicast
+reception (`ixgbe_set_rx_mode`), no bus requests (CTRL.GIO_DIS), WUFC and WUC.
+`resume_rebuild_plan` rebuilds the DMA rings
 in place (see §13l) and re-enables RXEN and the misc vector
-(EIMS = 1), after the MAC reset of `resume`; `detach_plan` suspends with no WoL and clears
-CTRL_EXT DRV_LOAD (bit 28, set at bring-up).
-For a wake-up the plan also turns multicast reception on and stops bus
-requests (CTRL.GIO_DIS).
+(EIMS = 1), after the MAC reset of `resume`; `detach_plan` masks, stops the
+receiver and queue 0 and clears CTRL_EXT DRV_LOAD (bit 28, set at bring-up).
 
 `pm::suspend_link` follows, in both builds, as `__ixgbe_shutdown` does. The
 SFP+ optics are lit for a wake-up and dark without one. An 82599 that does not

@@ -26,10 +26,20 @@ pub const DT_COMPATIBLE: [&str; 1] = ["brcm,bcm2711-genet-v5"];
 pub(crate) const GENET_SYS_OFF: u64 = 0x0000;
 pub(crate) const SYS_REV_CTRL: u64 = GENET_SYS_OFF;
 pub(crate) const SYS_PORT_CTRL: u64 = GENET_SYS_OFF + 0x04;
+pub(crate) const PORT_MODE_INT_EPHY: u32 = 0;
 pub(crate) const PORT_MODE_EXT_GPHY: u32 = 3;
 pub(crate) const SYS_RBUF_FLUSH_CTRL: u64 = GENET_SYS_OFF + 0x08;
 
 pub(crate) const GENET_EXT_OFF: u64 = 0x0080;
+/// The power of the PHY inside the chip.
+pub(crate) const EXT_EXT_PWR_MGMT: u64 = GENET_EXT_OFF;
+pub(crate) const EXT_PWR_DOWN_BIAS: u32 = 1 << 0;
+pub(crate) const EXT_PWR_DOWN_DLL: u32 = 1 << 1;
+pub(crate) const EXT_IDDQ_GLBL_PWR: u32 = 1 << 7;
+pub(crate) const EXT_PHY_RESET: u32 = 1 << 8;
+pub(crate) const EXT_ENERGY_DET_MASK: u32 = 1 << 12;
+/// `EXT_PWR_DOWN_PHY_TX`, `_RX`, `_SD`, `_RD` and `_EN`.
+pub(crate) const EXT_PWR_DOWN_PHY_ALL: u32 = 0x1f << 16;
 pub(crate) const EXT_RGMII_OOB_CTRL: u64 = GENET_EXT_OFF + 0x0c;
 pub(crate) const RGMII_LINK: u32 = 1 << 4;
 pub(crate) const OOB_DISABLE: u32 = 1 << 5;

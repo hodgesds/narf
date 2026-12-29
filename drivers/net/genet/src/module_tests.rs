@@ -10,6 +10,7 @@
 use crate::defs::*;
 use crate::module_probe::{self, resolve_aneg};
 use crate::module_test_support as hw;
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::vec;
 
 #[test]
@@ -108,6 +109,9 @@ unsafe extern "C" fn narf_dt_property(
     // SAFETY: the driver passes a live name.
     let value: Option<&[u8]> = match unsafe { core::slice::from_raw_parts(name, name_len) } {
         b"phy-mode" => Some(b"rgmii-rxid\0"),
+        b"clock-names" => Some(b"enet\0enet-wol\0"),
+        // `<&provider 3>, <&provider 4>`
+        b"clocks" => Some(&[0, 0, 0, 7, 0, 0, 0, 3, 0, 0, 0, 7, 0, 0, 0, 4]),
         b"local-mac-address" => Some(&[0xdc, 0xa6, 0x32, 1, 2, 3]),
         _ => None,
     };
@@ -126,13 +130,39 @@ unsafe extern "C" fn narf_dt_phandle_property(
     cap: usize,
     len: *mut usize,
 ) -> i32 {
-    // The PHY is at MDIO address 1.
+    // The PHY is at MDIO address 1, and `#clock-cells` is 1.
     // SAFETY: the driver passes its buffer.
     unsafe { property(Some(&[0, 0, 0, 1]), out, cap, len) }
 }
 
+/// How often the main clock is on.
+static MAIN_CLOCK: AtomicU32 = AtomicU32::new(0);
+
+/// `spec` has `len` cells.
+unsafe fn is_main_clock(phandle: u32, spec: *const u32, len: usize) -> bool {
+    // SAFETY: the caller promises it.
+    phandle == 7 && unsafe { core::slice::from_raw_parts(spec, len) } == [3]
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn narf_clk_prepare_enable(phandle: u32, spec: *const u32, len: usize) -> i32 {
+    // SAFETY: the driver passes its cells.
+    assert!(unsafe { is_main_clock(phandle, spec, len) });
+    MAIN_CLOCK.fetch_add(1, Ordering::SeqCst);
+    0
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn narf_clk_disable_unprepare(phandle: u32, spec: *const u32, len: usize) -> i32 {
+    // SAFETY: the driver passes its cells.
+    assert!(unsafe { is_main_clock(phandle, spec, len) });
+    MAIN_CLOCK.fetch_sub(1, Ordering::SeqCst);
+    0
+}
+
 fn read(m: &mut hw::Model, bar: u64, off: u64) -> Option<u32> {
     assert_eq!(bar, BAR);
+    assert_eq!(MAIN_CLOCK.load(Ordering::SeqCst), 1, "no register answers");
     if off == SYS_REV_CTRL {
         return Some(6 << 24);
     }
@@ -219,6 +249,7 @@ fn a_sleep_stops_the_port_and_resume_builds_it_again() {
     assert_eq!(hw::transmit(TOKEN, &[1; 60]), 0);
 
     assert_eq!(hw::suspend(), 0);
+    assert_eq!(MAIN_CLOCK.load(Ordering::SeqCst), 0);
     {
         let mut m = hw::MODEL.lock().unwrap();
         assert_eq!(m.reg(BAR, UMAC_CMD) & (CMD_TX_EN | CMD_RX_EN), 0);
@@ -256,4 +287,8 @@ fn a_sleep_stops_the_port_and_resume_builds_it_again() {
     assert_eq!(m.reg(BAR, UMAC_CMD), CMD_TX_EN | CMD_RX_EN | (2 << 2));
     assert_eq!(m.rx, vec![vec![3; 60]]);
     assert_eq!(m.sent, vec![vec![1; 60], vec![4; 60]]);
+    drop(m);
+
+    module_probe::exit();
+    assert_eq!(MAIN_CLOCK.load(Ordering::SeqCst), 0);
 }

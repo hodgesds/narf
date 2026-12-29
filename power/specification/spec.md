@@ -1306,8 +1306,37 @@ sleep, which the firmware cannot (`lpss_iosf_enter_d3_state` and `_exit_d3_state
 went to sleep. The DMA controllers follow if the PMC (`pmc_atom_read`) says that no
 other device of the LPSS or the storage controllers runs. `exit_d3_state()`, before
 a device wakes, wakes them first. The I2C and SPI drivers do this, at run time and
-in a suspend-to-idle. `init()` maps the PMC and keeps the LPC clock and the GPIOs
-from ending S0ix (`pmc_hw_reg_setup`).
+in a suspend-to-idle.
+
+`acpi_lpss::PowerDomain` is `acpi_lpss_pm_domain` for one device: it keeps the private
+registers, runs the ACPI methods and calls `lpss_iosf`. It takes the ports from Skylake
+on too (`drivers/mfd/intel-lpss.c`). `PlatformPm` calls a driver (`PlatformDriver`)
+around it, at run time and in a sleep, always with the power on: the driver's suspend
+is in the suspend phase and the power goes in the late one.
+
+`serial_pm` gives the serial drivers their sleep, since they lie below this crate. A PCI
+port is shut down and programmed again (`pciserial_suspend_one`). `probe_lpss` finds the
+ports of an LPSS (`8250_dw.c`), maps them and registers them. Such a port has neither
+clock nor power while nobody has it open (`dw8250_runtime_suspend`):
+`registry::opened` and `closed` of the serial crate are its users.
+
+`sdhci_acpi` finds the SD hosts of Intel chips in the ACPI tables and says what is behind
+each: an eMMC, an SD slot or an SDIO card (`sdhci_acpi_uids`). `Host::power_on` gives the
+host and its card power for the probe, and `Host::attach` puts the host and its driver into
+the `PlatformPm` above. A host without a driver sleeps (`Host::leave_off`), as the DMA
+controllers of the LPSS wait for every one of them. The driver never runs before the bridge
+of a Bay Trail was set again (`sdhci_acpi_byt_setting`).
+
+`pmc_atom` is that PMC (`drivers/platform/x86/pmc_atom.c`). At boot it keeps the LPC
+clock and the GPIOs from ending S0ix and registers the clocks that the chip gives to
+the board (`clk-pmc-atom.c`): `pmc_plt_clk_0` to `_5`, of which 3 is also `mclk` and
+4 `ether_clk`. What the firmware left on and no driver took stops at the end of the
+boot, unless the command line has `clk_ignore_unused` or the machine is one of
+`critclk_systems`. In `/sys/kernel/debug/pmc_atom/`, `dev_state` has the devices that
+sleep, `pss_state` the power islands that are off and `sleep_state` the time in each
+S0ix state. Before the CPUs wait in a suspend-to-idle, the log gets each device and
+clock that keeps the chip from S0i3. `system::power_off` uses `pmc_power_off` if the
+machine is still on after ACPI S5, or if the firmware has no S5.
 
 `can_reach_deepest_state()` says whether the hardware can reach its deepest state
 in this sleep: every CPU has such an idle state within the latency limit, and the graphics driver has said

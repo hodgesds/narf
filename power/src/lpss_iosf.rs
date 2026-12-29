@@ -5,18 +5,14 @@
 //   Corporation: lpss_iosf_enter_d3_state, lpss_iosf_exit_d3_state,
 //   byt_i2c_setup.
 //   Original authors: Mika Westerberg, Rafael J. Wysocki
-// - drivers/platform/x86/pmc_atom.c (GPL-2.0-only), Copyright (c)
-//   2014-2015,2017,2022 Intel Corporation: pmc_atom_read, pmc_setup_dev,
-//   pmc_hw_reg_setup.
-// - include/linux/platform_data/x86/pmc_atom.h (GPL-2.0-only).
 // Linux kernel credits: see LICENSES.md.
 
 //! The two DMA controllers of the LPSS in a Bay Trail or Cherry Trail.
 //!
 //! The firmware cannot switch them. They keep the whole LPSS powered, so they
 //! sleep once every other device of it sleeps, and wake before the first one
-//! does. The power management controller (PMC) knows which devices sleep. The
-//! switch is behind the mailbox to the units of the chip.
+//! does. The PMC ([`crate::pmc_atom`]) knows which devices sleep. The switch is
+//! behind the mailbox to the units of the chip.
 //!
 //! A driver of an LPSS device calls [`enter_d3_state`] after its device went to
 //! sleep, and [`exit_d3_state`] before it wakes. On other chips they do nothing.
@@ -27,21 +23,7 @@ use narf_bus::iosf_mbi::{self, Mailbox, CFG_WRITE, CR_WRITE};
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
 use crate::acpi_device_pm::{acpi_target_system_state, ACPI_STATE_S0};
-
-const INTEL: u16 = 0x8086;
-/// `PCI_DEVICE_ID_VLV_PMC`, `PCI_DEVICE_ID_CHT_PMC`.
-const PMC_IDS: [u16; 2] = [0x0f1c, 0x229c];
-/// `PMC_BASE_ADDR_OFFSET`, `PMC_BASE_ADDR_MASK`, `PMC_MMIO_REG_LEN`.
-const PMC_BASE_ADDR: u16 = 0x44;
-const PMC_BASE_ADDR_MASK: u32 = 0xffff_fe00;
-const PMC_LEN: u64 = 0x100;
-/// `PMC_FUNC_DIS`: the devices that the firmware turned off.
-const PMC_FUNC_DIS: u64 = 0x34;
-/// `PMC_D3_STS_0`: the devices that sleep.
-const PMC_D3_STS_0: u64 = 0xa0;
-const PMC_S0IX_WAKE_EN: u64 = 0x3c;
-/// `PMC_WAKE_EN_SETTING`: neither the LPC clock nor a GPIO ends S0ix.
-const PMC_WAKE_EN_SETTING: u32 = !(1 << 4 | 1 << 5 | 1 << 18 | 1 << 19 | 1 << 20);
+use crate::pmc_atom;
 
 /// `pmc_atom_d3_mask`: the devices that have to sleep first.
 const D3_MASK: u32 = 0xfe00_0ffe;
@@ -71,15 +53,11 @@ trait Chip: Send + Sync {
 
 struct Machine {
     mailbox: Mailbox,
-    /// Where the registers of the PMC are mapped, for good.
-    pmc: Option<u64>,
 }
 
 impl Chip for Machine {
     fn pmc(&self, offset: u64) -> Option<u32> {
-        // SAFETY: an aligned register inside the live mapping of the PMC.
-        self.pmc
-            .map(|base| unsafe { narf_arch::mmio::read32(base + offset) })
+        pmc_atom::read(offset)
     }
     fn modify(&self, unit: u8, op: u8, offset: u32, value: u32, mask: u32) {
         let _ = self.mailbox.modify(unit, op, offset, value, mask);
@@ -101,33 +79,6 @@ fn needs_switch() -> bool {
     {
         false
     }
-}
-
-/// `pmc_setup_dev`: map the registers of the PMC and set it up.
-fn map_pmc() -> Option<u64> {
-    let device = narf_bus::devices()
-        .into_iter()
-        .find(|device| device.id.vendor == INTEL && PMC_IDS.contains(&device.id.device))?;
-    let authority = narf_bus::bootstrap_registry_authority();
-    let (_handle, cap) = narf_bus::claim_device_cap(&authority, device.addr).ok()?;
-    let base = narf_bus::pci::read_config32(&cap, &device, PMC_BASE_ADDR).ok()?;
-    let base = base & PMC_BASE_ADDR_MASK;
-    if matches!(base, 0 | PMC_BASE_ADDR_MASK) {
-        return None;
-    }
-    // SAFETY: the register window of the PMC, which nobody else maps.
-    let mapping = unsafe {
-        narf_memory::ioremap::ioremap(
-            u64::from(base),
-            PMC_LEN,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .ok()?;
-    let base = mapping.va();
-    // SAFETY: an aligned register inside the new mapping.
-    unsafe { narf_arch::mmio::write32(base + PMC_S0IX_WAKE_EN, PMC_WAKE_EN_SETTING) };
-    Some(base)
 }
 
 struct State {
@@ -155,9 +106,9 @@ impl DmaControllers {
 
     /// `lpss_iosf_enter_d3_state`. `None` if they have to stay on.
     fn enter_d3(&self) -> Option<()> {
-        let absent = self.chip.pmc(PMC_FUNC_DIS)?;
+        let absent = self.chip.pmc(pmc_atom::FUNC_DIS)?;
         let mut state = self.state.lock();
-        let sleeping = self.chip.pmc(PMC_D3_STS_0)?;
+        let sleeping = self.chip.pmc(pmc_atom::D3_STS_0)?;
         if !(sleeping | absent) & state.others != 0 {
             return None;
         }
@@ -197,8 +148,8 @@ fn dma_controllers() -> Option<&'static DmaControllers> {
     static DMA: OnceLock<Option<DmaControllers>> = OnceLock::new();
     DMA.get_or_init(|| {
         let mailbox = needs_switch().then(iosf_mbi::find)??;
-        let pmc = map_pmc();
-        Some(DmaControllers::new(Box::new(Machine { mailbox, pmc })))
+        pmc_atom::init();
+        Some(DmaControllers::new(Box::new(Machine { mailbox })))
     })
     .as_ref()
 }

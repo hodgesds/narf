@@ -15,8 +15,9 @@ early-console path that probes COM1 and programs it for 115200 baud
 before full interrupt setup so the earlycon can print during boot.
 Beyond the fixed legacy ports, the crate enumerates non-legacy UARTs
 several ways: ACPI PNP0501 device enumeration, PCI class-match probing
-for PCI-attached 8250/16550 ports (x86_64), and an Intel LPSS path for
-the low-power subsystem UARTs found on recent Intel SoCs. An ARM PL011
+for PCI-attached 8250/16550 ports (x86_64), and the UARTs in the low-power
+subsystem of Intel chips (`intel_lpss`), which `narf-power` finds, maps and
+powers, as they sleep while nobody has them open. An ARM PL011
 module provides the aarch64 UART, with interrupt-driven RX on the
 console port (RX + receive-timeout into the console byte ring;
 non-console ports stay masked and polled, TX is polled). A small registry tracks discovered

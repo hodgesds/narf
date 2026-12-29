@@ -408,14 +408,9 @@ pub fn bind_entry(entry: &UartInfo, baud: u32) -> Result<Arc<H4Transport>, BindE
     }
     let port: &'static dyn H4BytePort = match bind_port_for(entry)? {
         BindPort::Uart8250 => {
-            let mut uart = match entry.base {
-                UartBase::Io(port) => Uart8250::new(port, entry.irq),
-                UartBase::Mmio(addr) => {
-                    Uart8250::new_mmio(addr, entry.irq, entry.reg_shift, entry.clock_hz)
-                }
-            };
-            uart.clock_hz = entry.clock_hz;
-            let uart: &'static mut Uart8250 = alloc::boxed::Box::leak(alloc::boxed::Box::new(uart));
+            let uart: &'static mut Uart8250 =
+                alloc::boxed::Box::leak(alloc::boxed::Box::new(entry.uart_8250()));
+            registry::opened(uart);
             if !uart.init(baud) {
                 return Err(BindError::InitFailed);
             }

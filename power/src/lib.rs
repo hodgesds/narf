@@ -26,6 +26,7 @@ extern crate alloc;
 
 pub mod ac;
 pub mod acpi_device_pm;
+pub mod acpi_lpss;
 pub mod acpi_pm_domain;
 mod acpi_supply_glue;
 pub mod acpi_thermal;
@@ -78,6 +79,7 @@ mod pcie_pme;
 pub mod pm_debug;
 pub mod pm_sync;
 pub mod pm_trace;
+pub mod pmc_atom;
 pub mod power_supply_ext;
 pub mod psci;
 #[cfg(target_arch = "aarch64")]
@@ -89,6 +91,7 @@ pub mod runtime_pm;
 pub mod runtime_pm_pci;
 pub mod runtime_pm_sysfs;
 pub mod s2idle;
+pub mod sdhci_acpi;
 #[cfg(target_arch = "x86_64")]
 pub mod serial_pm;
 pub mod service;
@@ -284,6 +287,11 @@ pub fn register_initcalls() {
         serial_pm::start();
         InitResult::Ok
     });
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Subsys, "serial-lpss", || {
+        serial_pm::probe_lpss();
+        InitResult::Ok
+    });
     // `pci_pm_init` and `pci_acpi_setup` of the functions no driver did it
     // for. The platform's initcalls run before these and let the firmware's
     // power methods run.
@@ -374,6 +382,22 @@ pub fn register_initcalls() {
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Subsys, "lps0", || {
         lps0::setup();
+        InitResult::Ok
+    });
+    // `pmc_atom_init`, before a driver asks for one of its clocks.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Subsys, "pmc-atom", || {
+        pmc_atom::init();
+        InitResult::Ok
+    });
+    // `clk_disable_unused`, once the drivers have taken their clocks. A driver
+    // that comes later turns its clock on again.
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Late, "clk-disable-unused", || {
+        let mut words = narf_boot::cmdline().split_ascii_whitespace();
+        if !words.any(|word| word == "clk_ignore_unused") {
+            narf_clk::disable_unused_named();
+        }
         InitResult::Ok
     });
     // `software_resume`: once the block and TPM drivers are up, before

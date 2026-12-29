@@ -166,7 +166,8 @@ no IRQ handler; transfers are synchronous in the caller's context.
   (`sdhci_suspend_host`). Without `KEEP_POWER` it is `mmc_power_off`: clock
   and power off, function enables and the card receipt retired. Every
   command is refused (`Busy`) while suspended. `resume_host()` with power
-  kept is `sdhci_resume_host` (CMD/DATA-line reset, replay of timing, bus
+  kept is `sdhci_resume_host` (CMD/DATA-line reset, or a full one for a host
+  that lost its registers, `SDHCI_QUIRK2_HOST_OFF_CARD_ON`; replay of timing, bus
   width, 3.3-V power and clock, wake disarm, saved enables restored) then
   `mmc_sdio_resume` (4-bit restored); the CCCR I/O-enable byte must still
   equal the enabled functions (the card kept power), else the card turns
@@ -356,7 +357,10 @@ They validate software contracts, not electrical/controller compatibility.
 
 ## 8. Open questions
 
-Platform ACPI/devicetree enumeration, regulators/pin mux/clock/reset GPIOs,
+`native::probe_acpi` takes the SDIO hosts in the ACPI tables of Intel chips
+(`sdhci-acpi.c`, found by `narf_power::sdhci_acpi`) whose card has a function
+driver; the others are left off. A driven host runs until a system sleep.
+Regulators/pin mux/clock/reset GPIOs of ACPI hosts,
 vendor SDHCI quirks (including DMA quirks for the refused vendors),
 zero-copy scatter-gather from caller DMA buffers, ADMA3/v4 mode, multiple
 slots/card removal/reprobe, UHS-I, interrupt-driven command/data

@@ -2290,6 +2290,7 @@ name = "narf-drivers-net-genet"
 version = "7.0.0"
 dependencies = [
  "narf-bus",
+ "narf-clk",
  "narf-console",
  "narf-driver-macros",
  "narf-drivers",
@@ -2474,6 +2475,7 @@ dependencies = [
  "narf-arch",
  "narf-bus",
  "narf-capabilities",
+ "narf-clk",
  "narf-console",
  "narf-driver-macros",
  "narf-driver-runtime",
@@ -2806,6 +2808,7 @@ dependencies = [
  "narf-kernel-test",
  "narf-lib",
  "narf-memory",
+ "narf-power",
  "narf-regulator",
  "narf-scheduler",
  "narf-time",
@@ -4503,6 +4506,7 @@ dependencies = [
  "narf-boot",
  "narf-bus",
  "narf-capabilities",
+ "narf-clk",
  "narf-console",
  "narf-crypto",
  "narf-ctap2",

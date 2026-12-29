@@ -14,9 +14,10 @@
 //! knows the driver is gone), §8.2.3.24 (WUS clear on suspend).
 //!
 //! Order matters and is the whole point of this module:
-//! * Suspend: mask interrupts → stop RX (RXEN = 0) → disable the
-//!   TX/RX queues → clear stale wake status → arm WoL (if any) →
-//!   mark quiesced. The datapath checks the quiesced flag and
+//! * Suspend: mark quiesced → stop RX (RXEN = 0) and the RX queues →
+//!   mask interrupts → stop the TX queues ([`link::stop_queues`]) → reset
+//!   the MAC, as `ixgbe_down` does → arm WoL, if any ([`set_wake`]). The
+//!   datapath checks the quiesced flag and
 //!   refuses new TX / reports no RX while it is set, so the pumps
 //!   (which the driver cannot cancel — they hold `Arc` clones)
 //!   spin harmlessly instead of feeding a stopped device.
@@ -30,7 +31,7 @@
 //!   queue → re-arm the RX filter + master enable → unmask the
 //!   misc vector. It is fail-closed: on an error the device stays
 //!   quiesced and the caller may re-probe instead.
-//! * Detach: the suspend sequence with no WoL, plus clearing
+//! * Detach: mask, stop the receiver and queue 0, disarm WoL and clear
 //!   CTRL_EXT.DRV_LOAD, plus (in `detach_controller`, ixgbe.rs) the
 //!   framework steps — clear the CONTROLLER slot, clear the RX
 //!   mirror note for the published name, and unregister the iface
@@ -57,9 +58,12 @@ pub const XDCTL_ENABLE_PM: u32 = 1 << 25;
 pub const EIMS_MISC_VECTOR: u32 = 1;
 pub const REG_EIMS_PM: u64 = 0x00880;
 
-/// Quiesce the datapath for suspend or detach. `wol` arms wake-up
-/// (suspend only); detach passes `None`.
-pub fn suspend_plan(bank: &mut impl RegBank, wol: Option<WolConfig>) {
+/// FCTRL: `IXGBE_FCTRL_PMCF`, `IXGBE_FCTRL_DPF`.
+const FCTRL_PMCF: u32 = 1 << 12;
+const FCTRL_DPF: u32 = 1 << 13;
+
+/// Quiesce the datapath for detach.
+fn quiesce(bank: &mut impl RegBank) {
     // 1. Mask all extended interrupts.
     bank.write32(REG_EIMC_PM, 0xFFFF_FFFF);
     // 2. Stop the receiver at the master enable.
@@ -71,12 +75,16 @@ pub fn suspend_plan(bank: &mut impl RegBank, wol: Option<WolConfig>) {
     if let Some(rx) = rx_queue_regs(0) {
         bank.clear_bits(rx.rxdctl, XDCTL_ENABLE_PM);
     }
-    // 4. Wake-up: arm, or leave the filter set cleared.
+}
+
+/// The wake-up of `__ixgbe_shutdown`, once the reset took the receive filter:
+/// arm `wol`, or leave the filter set cleared.
+pub fn set_wake(bank: &mut impl RegBank, wol: Option<WolConfig>) {
     match wol {
         Some(cfg) => {
-            // `__ixgbe_shutdown`: multicast packets reach the filters, and
-            // the function asks for the bus no more.
-            bank.set_bits(REG_FCTRL, FCTRL_MPE);
+            // `ixgbe_set_rx_mode`. Multicast packets reach the wake-up filters,
+            // and the function asks for the bus no more.
+            bank.write32(REG_FCTRL, FCTRL_BAM | FCTRL_DPF | FCTRL_PMCF | FCTRL_MPE);
             bank.set_bits(REG_CTRL, link::CTRL_GIO_DIS);
             cfg.arm(bank);
         }
@@ -84,8 +92,8 @@ pub fn suspend_plan(bank: &mut impl RegBank, wol: Option<WolConfig>) {
     }
 }
 
-/// The link's part of `__ixgbe_shutdown`, once [`suspend_plan`] stopped the
-/// port: the optics, the MAC and the copper PHY keep the link only for a port
+/// The link's part of `__ixgbe_shutdown`, once the port is reset and
+/// [`set_wake`] ran: the optics, the MAC and the copper PHY keep the link only for a port
 /// that wakes the system. The resume needs no counterpart on the 82599 and the
 /// X540: its reset has the link service set the link up again.
 pub async fn suspend_link<B: RegBank, D: Delay>(
@@ -182,9 +190,10 @@ pub fn resume_rebuild_plan(
     Ok(())
 }
 
-/// Detach extras, after [`suspend_plan`] with no WoL: tell
-/// firmware the driver is gone.
+/// Stop the port, with no wake-up, and tell firmware the driver is
+/// gone.
 pub fn detach_plan(bank: &mut impl RegBank) {
-    suspend_plan(bank, None);
+    quiesce(bank);
+    set_wake(bank, None);
     bank.clear_bits(REG_CTRL_EXT_PM, CTRL_EXT_DRV_LOAD_PM);
 }

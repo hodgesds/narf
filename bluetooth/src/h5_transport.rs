@@ -82,7 +82,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_drivers_serial::pl011::Pl011;
-use narf_drivers_serial::registry::{UartFamily, UartInfo};
+use narf_drivers_serial::registry::{self, UartFamily, UartInfo};
 use narf_drivers_serial::uart_8250::{Uart8250, UartBase};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_time::Deadline;
@@ -205,12 +205,8 @@ pub struct Uart8250BytePort {
 impl Uart8250BytePort {
     /// Rebuild the handle from a registry entry.
     pub fn from_info(info: &UartInfo) -> Self {
-        let uart = match info.base {
-            UartBase::Io(port) => Uart8250::new(port, info.irq),
-            UartBase::Mmio(addr) => {
-                Uart8250::new_mmio(addr, info.irq, info.reg_shift, info.clock_hz)
-            }
-        };
+        let uart = info.uart_8250();
+        registry::opened(&uart);
         Self {
             uart,
             name: info.name,

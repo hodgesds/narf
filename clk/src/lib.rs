@@ -157,6 +157,12 @@ pub trait ClockProvider: Send + Sync {
     /// Undo [`ClockProvider::enable`], without a wait too.
     /// Infallible, as Linux's `clk_disable` is.
     fn disable(&self, _specifier: &[u32]) {}
+
+    /// Whether the hardware runs the clock, for whoever turned it on (Linux
+    /// `clk_ops::is_enabled`). By default the provider cannot tell.
+    fn is_running(&self, _specifier: &[u32]) -> bool {
+        false
+    }
 }
 
 struct Inner {
@@ -330,6 +336,58 @@ impl Clock {
     /// Whether any consumer currently holds this clock enabled.
     pub fn is_enabled(&self) -> bool {
         *self.inner.enables.lock() > 0
+    }
+
+    /// Stop the clock if the firmware left it on and no consumer holds it.
+    pub fn disable_unused(&self) {
+        let counts = self.inner.counts.lock();
+        let (provider, specifier) = (&self.inner.provider, &self.inner.specifier);
+        if counts.enable == 0 && provider.is_running(specifier) {
+            provider.disable(specifier);
+        }
+    }
+}
+
+// ── Clocks by name ────────────────────────────────────────────────
+//
+// `drivers/clk/clkdev.c`: on a machine without a devicetree the
+// driver of a clock gives it a connection name, and a consumer asks
+// for that name.
+
+static NAMED: IrqSafeSpinLock<Vec<(&'static str, Clock)>> = IrqSafeSpinLock::new(Vec::new());
+
+/// Linux `clkdev_hw_create(hw, con_id, NULL)`. A second clock of the
+/// same name replaces the first.
+pub fn register_named(name: &'static str, clock: Clock) {
+    let mut named = NAMED.lock();
+    match named.iter_mut().find(|(known, _)| *known == name) {
+        Some(entry) => entry.1 = clock,
+        None => named.push((name, clock)),
+    }
+}
+
+/// Linux `clk_get(dev, con_id)` without a devicetree node, for a clock
+/// that every device may ask for.
+pub fn lookup_named(name: &str) -> Result<Clock, ClockError> {
+    NAMED
+        .lock()
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map(|(_, clock)| clock.clone())
+        .ok_or(ClockError::NotFound)
+}
+
+/// Drop the clock called `name`. Consumers keep their handles.
+pub fn unregister_named(name: &str) {
+    NAMED.lock().retain(|(known, _)| *known != name);
+}
+
+/// Linux `clk_disable_unused`, for the clocks that have a name: stop
+/// those that the firmware left on and no driver holds.
+pub fn disable_unused_named() {
+    let clocks: Vec<Clock> = NAMED.lock().iter().map(|(_, c)| c.clone()).collect();
+    for clock in clocks {
+        clock.disable_unused();
     }
 }
 

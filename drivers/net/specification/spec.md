@@ -32,7 +32,7 @@ later RX refills and reset HMC allocations. i40e `LanHmc::alloc(&dma, ...)`
 and `QueuePair::alloc(dma, ...)` require that context. Owned TX frames are
 prepared for the destination requester before publishing addresses; pools
 reject foreign mappings. CPU-only RX fanout copies use staging pages.
-GENET `bring_up_for(dma, region, node)` uses the firmware-resolved platform
+GENET `bring_up_for(dma, region, node, clk)` uses the firmware-resolved platform
 context; its legacy `bring_up` cannot allocate under translated DMA.
 
 
@@ -1005,7 +1005,11 @@ the RTL8139 through `rtl8139_hw_start`, vmxnet3 by a reset and `ACTIVATE_DEV`,
 mlx4 by a reset of the function and its whole bring-up, mlx5 by its whole
 bring-up after a suspend that tore the HCA down. GENET is a platform device
 without a bus state of its own: `genet/src/engine.rs` stops the MAC and its DMA
-and powers the PHY down, and resume runs the bring-up program. It has no
+and powers the PHY down, and resume runs the bring-up program. After the
+interrupts are off, a PHY inside the chip (`phy-mode = "internal"`) loses its power
+down to `EXT_IDDQ_GLBL_PWR` (`internal_phy_power`, `GENET_POWER_PASSIVE`) and the
+main clock `enet` stops, if the node has one. They come back in that order's
+reverse before the first access to the MAC. It has no
 Wake-on-LAN, as in Linux on the BCM2711, whose node lacks the interrupt for it.
 Between the two callbacks the receive pumps, the link sampling and the
 transmit watchdogs touch no register.
@@ -1354,8 +1358,10 @@ The two sets partition the built-in match table; the
 none is in neither. The x86_64 release kernel selects the feature and
 `packaging/release-modules.toml` autoloads `ixgbe.ko`. The module sleeps with
 `ixgbe/pm.rs` and `ixgbe/wol.rs` of the built-in driver, the optics, link and
-PHY included, resets the MAC on
-resume and runs the program of its probe again with empty rings.
+PHY included. As `ixgbe_down` does, both builds stop the queues
+(`link::stop_queues`) and reset the MAC on the way into the sleep, before the
+wake-up filters are armed. On resume the module resets the MAC again and runs
+the program of its probe with empty rings.
 
 ### Wired module bring-up (atl1c)
 
