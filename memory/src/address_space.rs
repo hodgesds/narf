@@ -16484,8 +16484,10 @@ impl AddressSpace {
             );
         }
         // The caches for instructions do not see what was stored (`__sync_icache_dcache`).
+        // A page that is not run now can be later: a program that writes code tells the
+        // caches of it before mprotect(2) lets it run, and that was for the old frame.
         #[cfg(target_arch = "aarch64")]
-        if perms.contains(RegionPerms::EXEC) {
+        {
             // SAFETY: the kernel's mapping of a live frame, which is one page.
             unsafe {
                 narf_arch::aarch64::asm::flush_icache_range(
