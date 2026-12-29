@@ -359,7 +359,7 @@ impl SocketFile {
             // (`inet_put_port` from `tcp_close`); see `Drop`.
             *state = self.joined_to(a_to_b, b_to_a, from, to);
             drop(state);
-            self.keepalive_within_host();
+            self.options_within_host();
             SocketOpResult::Ok(0)
         } else {
             drop(state);
@@ -386,14 +386,15 @@ impl SocketFile {
         let (a_to_b, b_to_a) = self.tcp_loopback_rings(ends.clone(), half_open.clone());
         let child = listener.tcp_child_within_host(self, to, dev);
         *child.state.lock() = child.joined_to(b_to_a.clone(), a_to_b.clone(), to, from);
+        child.options_within_host();
         child.tcp_inherit_port(listener, to.ip().into(), to.port());
         listener.tcp_enqueue_child(child, &ends, half_open, waited)?;
         Ok((a_to_b, b_to_a))
     }
 
     /// The socket that this listener will accept for a connection within the
-    /// host from `client` to `to` that arrives on device `dev` (`sk_clone_lock`):
-    /// it starts with the listener's options, timestamping state and device.
+    /// host from `client` to `to` that arrives on device `dev` (`sk_clone`): it
+    /// starts with the listener's options, timestamping state and device.
     fn tcp_child_within_host(&self, client: &Self, to: SocketAddr, dev: u32) -> Arc<Self> {
         let child =
             Self::with_protocol_in(self.domain, SOCK_STREAM, 0, self.net_ns_id(), true, None);
@@ -403,7 +404,7 @@ impl SocketFile {
             let client = client.options.lock();
             (client.ip_fields(), client.ext.mark)
         };
-        let mut options = self.options.lock().clone();
+        let mut options = self.options.lock().of_accepted();
         // `inet_request_mark`.
         if options.ext.mark == 0 && self.tcp_sysctls().fwmark_accept.is_on() {
             options.ext.mark = mark;

@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/tcp.c (__tcp_close, tcp_disconnect, tcp_shutdown,
-// __tcp_cleanup_rbuf), net/ipv4/tcp_input.c (__tcp_ack_snd_check, tcp_fin, tcp_reset),
-// net/ipv4/tcp_output.c (tcp_event_data_sent, tcp_send_fin, tcp_send_active_reset,
-// tcp_send_probe0), net/ipv4/tcp_timer.c (tcp_keepalive_timer, tcp_probe_timer) of v7.4.
+// __tcp_cleanup_rbuf, __tcp_sock_set_cork, __tcp_sock_set_nodelay,
+// __tcp_sock_set_quickack), net/ipv4/tcp_input.c (tcp_event_data_recv,
+// tcp_measure_rcv_mss, __tcp_ack_snd_check, tcp_fin, tcp_reset), net/ipv4/tcp_output.c
+// (tcp_nagle_test, tcp_event_data_sent, tcp_send_delayed_ack, tcp_send_fin,
+// tcp_send_active_reset, tcp_send_probe0), net/ipv4/tcp_timer.c (tcp_delack_timer_handler,
+// tcp_keepalive_timer, tcp_probe_timer) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! What a connection between two sockets of this host counts for the `Tcp` line of
@@ -15,12 +18,16 @@
 //! the same namespace. The connection holds the counters, so that none of this takes a
 //! lock while data passes.
 //!
-//! When an acknowledgement goes on its own is a matter of time in Linux. Here it does
-//! when the reader has taken everything, or more than a segment, or when half a window
-//! waits for one; one that answers what it reads acknowledges with its answers.
+//! The first segments that a side gets are acknowledged at once (`tcp_in_quickack_mode`).
+//! After those, and at a side that answers, the ACK goes with the answer, when the reader
+//! has taken everything, when half a window waits for it, or after 40 ms. The end of a
+//! write that fills no segment waits for the ACK of the one before (Nagle's algorithm) or
+//! for more data (TCP_CORK, MSG_MORE), and goes in one segment with what is written until
+//! then. That is counted; the reader has the data at once.
 //!
 //! The probes of a connection that is idle (SO_KEEPALIVE), or whose reader leaves no room,
-//! and their answers are counted when it is used again or the file is read.
+//! and what else waits for a timer are counted when the connection is used again or the
+//! file is read.
 
 use core::net::IpAddr;
 use core::sync::atomic::{
@@ -52,18 +59,46 @@ const REQUESTED: u8 = 1;
 /// Of one whose listener has forgotten that, or is gone.
 const FORGOTTEN: u8 = 2;
 
+const MS: u64 = 1_000_000;
+
+/// `TCP_MSS_DEFAULT`.
+const MSS_DEFAULT: u32 = 536;
+
+/// `TCP_ATO_MIN`, `TCP_DELACK_MIN`: how long an ACK waits for data to go with. The round
+/// trip on `lo` allows no more.
+const DELACK_NS: u64 = 40 * MS;
+
+/// `TCP_RTO_MIN`, which is the timeout on `lo` too.
+const RTO_NS: u64 = 200 * MS;
+
 /// What one socket of the connection has to do yet, or has done.
 #[derive(Debug, Default)]
 struct Side {
     /// `rcv_nxt - rcv_wup`: the bytes that came in and are not acknowledged.
     unacked: AtomicU32,
-    /// Data came in since this side last sent some (`icsk_ack.lrcvtime`).
-    asked: AtomicBool,
+    /// `icsk_ack.quick`: how many ACKs go at once.
+    quick: AtomicU32,
+    /// `icsk_ack.rcv_mss` and `icsk_ack.last_seg_size`: the segments that come in.
+    rcv_mss: AtomicU32,
+    last_seg_size: AtomicU32,
+    /// `ICSK_ACK_PUSHED`, `ICSK_ACK_PUSHED2`: writes that came in since the last ACK, up
+    /// to two.
+    pushed: AtomicU32,
+    /// `icsk_ack.lrcvtime`: when data came in last, 0 before any did.
+    received_ns: AtomicU64,
     /// `inet_csk_in_pingpong_mode`: it answers, so that its data acknowledges.
     answers: AtomicBool,
-    /// It has read everything and an acknowledgement waits for its answer
-    /// (`ICSK_ACK_TIMER`).
-    delayed: AtomicBool,
+    /// `ICSK_ACK_TIMER`: when its ACK goes on its own, 0 where none waits.
+    ack_due_ns: AtomicU64,
+    /// `tcp_minshall_check`: a segment below the MSS is sent and not acknowledged.
+    small: AtomicBool,
+    /// What is written and not sent yet, less than a segment.
+    unsent: AtomicU32,
+    /// `ICSK_TIME_PROBE0`: when that is sent anyway, 0 while an ACK is to come.
+    unsent_due_ns: AtomicU64,
+    /// `TCP_NAGLE_OFF`, `TCP_NAGLE_CORK`.
+    nodelay: AtomicBool,
+    corked: AtomicBool,
     /// Its FIN is sent.
     finished: AtomicBool,
     /// A program has the socket; before that a listener has it.
@@ -81,13 +116,77 @@ struct Side {
     /// how many probes for room it has sent since.
     stalled_ns: AtomicU64,
     probes: AtomicU32,
+    /// `icsk_rto_max` in milliseconds: TCP_RTO_MAX_MS, 0 for `tcp_rto_max_ms`.
+    rto_max_ms: AtomicU32,
 }
 
 impl Side {
-    /// `tcp_event_ack_sent`: a segment of this side acknowledges all that came in.
+    /// `tcp_event_ack_sent`: a segment of this side acknowledges all that came in, if
+    /// there is anything.
     fn acknowledged(&self) -> bool {
-        self.delayed.store(false, Relaxed);
-        self.unacked.swap(0, Relaxed) != 0
+        self.ack_due_ns.store(0, Relaxed);
+        self.pushed.store(0, Relaxed);
+        if self.unacked.swap(0, Relaxed) == 0 {
+            return false;
+        }
+        let quick = self.quick.load(Relaxed);
+        self.quick.store(quick.saturating_sub(1), Relaxed);
+        true
+    }
+
+    /// `tcp_measure_rcv_mss`: a write of `len` bytes comes in, in segments of `mss`, with
+    /// `options` bytes of options each.
+    fn measure(&self, len: u32, mss: u32, options: u32) {
+        let segment = len.min(mss);
+        let last = self.last_seg_size.swap(0, Relaxed);
+        let pushed = self.pushed.load(Relaxed);
+        if segment >= self.rcv_mss.load(Relaxed) {
+            self.rcv_mss.store(segment, Relaxed);
+            self.pushed.store(pushed.max(1), Relaxed);
+            return;
+        }
+        if segment + options >= MSS_DEFAULT {
+            self.last_seg_size.store(segment, Relaxed);
+            if segment == last {
+                self.rcv_mss.store(segment, Relaxed);
+                return;
+            }
+        }
+        self.pushed.store((pushed + 1).min(2), Relaxed);
+    }
+
+    /// `tcp_event_data_recv`, `__tcp_ack_snd_check`: `len` bytes come in, of at most
+    /// `window` that wait to be read. Whether they are acknowledged at once.
+    fn receive(&self, len: u32, window: u32, now: u64) -> bool {
+        // `TCP_MAX_QUICKACKS`.
+        const MOST: u32 = 16;
+        let unacked = self.unacked.fetch_add(len, Relaxed).saturating_add(len);
+        let last = self.received_ns.swap(now, Relaxed);
+        if last == 0 || now.saturating_sub(last) > RTO_NS {
+            // `tcp_incr_quickack`.
+            let quick = match window / (2 * self.rcv_mss.load(Relaxed).max(1)) {
+                0 => 2,
+                quick => quick.min(MOST),
+            };
+            self.quick.fetch_max(quick, Relaxed);
+        }
+        let quick = self.quick.load(Relaxed) != 0 && !self.answers.load(Relaxed);
+        if quick || unacked > window / 2 {
+            return true;
+        }
+        // `tcp_send_delayed_ack`.
+        let due = self.ack_due_ns.load(Relaxed);
+        if due == 0 {
+            self.ack_due_ns.store(now + DELACK_NS, Relaxed);
+        }
+        due != 0 && due <= now + DELACK_NS / 4
+    }
+
+    /// `__tcp_cleanup_rbuf`: whether an ACK goes after a read, that took `all` or not.
+    fn acks_a_read(&self, all: bool) -> bool {
+        let pushed = self.pushed.load(Relaxed);
+        self.unacked.load(Relaxed) > self.rcv_mss.load(Relaxed)
+            || (all && (pushed == 2 || (pushed == 1 && !self.answers.load(Relaxed))))
     }
 }
 
@@ -105,7 +204,7 @@ struct Connection {
     /// `mss_cache`, and the [`iface::mtu_changes`] that it is of.
     mss: AtomicU32,
     mtu_changes: AtomicU32,
-    /// When data last passed while a side had SO_KEEPALIVE.
+    /// When data last passed.
     active_ns: AtomicU64,
     /// The handshake is done, and neither both FINs nor a reset have ended the
     /// connection.
@@ -146,7 +245,7 @@ fn bound_to_half(window: u32, mss: u32) -> u32 {
 }
 
 /// `tcp_probe0_when`: how many probes for room there are in `ns`, the first after
-/// `TCP_RTO_MIN`, each next one after twice the time, up to `most_ms` (`tcp_rto_max`).
+/// `TCP_RTO_MIN`, each next one after twice the time, up to `most_ms` ([`Connection::rto_max_ms`]).
 fn window_probes(ns: u64, most_ms: u64) -> u32 {
     let (mut n, mut wait, mut at) = (0, 200, 200);
     while at <= ns / 1_000_000 {
@@ -184,19 +283,141 @@ impl Connection {
         self.pass(segments(len, u16::try_from(self.mss()).ok()));
     }
 
+    /// `tcp_write_xmit`: side `at` sends `len` bytes, and with them its ACK. They come in
+    /// at the other side.
+    fn transmit(&self, at: usize, len: u32, now: u64) {
+        let (side, other) = (&self.sides[at], &self.sides[1 - at]);
+        let mss = self.mss();
+        self.pass_data(len as usize);
+        side.unsent_due_ns.store(0, Relaxed);
+        if len % mss != 0 {
+            // `tcp_minshall_update`.
+            side.small.store(true, Relaxed);
+        }
+        // `tcp_event_data_sent`.
+        let last = side.received_ns.load(Relaxed);
+        if last != 0 && now.saturating_sub(last) < DELACK_NS {
+            side.answers.store(true, Relaxed);
+        }
+        let acknowledges = side.acknowledged();
+        other.measure(len, mss, options_len(self.timestamps));
+        let at_once = other.receive(len, self.window, now);
+        if acknowledges {
+            self.came_ack(1 - at, now);
+        }
+        if at_once {
+            self.acknowledge(1 - at, now);
+        }
+    }
+
+    /// `tcp_send_ack` of side `at`, if it has something to acknowledge.
+    fn acknowledge(&self, at: usize, now: u64) {
+        if self.sides[at].acknowledged() {
+            self.pass(1);
+            self.came_ack(1 - at, now);
+        }
+    }
+
+    /// `tcp_ack`, `tcp_data_snd_check`: all that side `at` has sent is acknowledged.
+    fn came_ack(&self, at: usize, now: u64) {
+        let side = &self.sides[at];
+        side.small.store(false, Relaxed);
+        if side.unsent.load(Relaxed) == 0 {
+            return;
+        }
+        if side.corked.load(Relaxed) {
+            // `tcp_check_probe_timer`.
+            side.unsent_due_ns.store(now + RTO_NS, Relaxed);
+        } else {
+            self.push(at, 0, now);
+        }
+    }
+
+    /// Side `at` sends what waits, and `more` bytes with it.
+    fn push(&self, at: usize, more: u32, now: u64) {
+        let len = self.sides[at].unsent.swap(0, Relaxed) + more;
+        if len != 0 {
+            self.transmit(at, len, now);
+        }
+    }
+
+    /// `tcp_sendmsg_locked`: side `at` writes `len` bytes, with MSG_MORE if `more`.
+    fn write(&self, at: usize, len: u32, more: bool, now: u64) {
+        let side = &self.sides[at];
+        let waiting = side.unsent.swap(0, Relaxed).saturating_add(len);
+        let rest = waiting % self.mss();
+        // `tcp_nagle_check`.
+        let nagle = !side.nodelay.load(Relaxed) && side.small.load(Relaxed);
+        let holds = more || nagle || side.corked.load(Relaxed);
+        if rest == 0 || !holds {
+            self.transmit(at, waiting, now);
+            return;
+        }
+        // `tcp_mss_split_point`. What follows a segment waits for its ACK at least.
+        side.unsent.store(rest, Relaxed);
+        if waiting != rest {
+            self.transmit(at, waiting - rest, now);
+        }
+        let on_the_way = self.sides[1 - at].unacked.load(Relaxed) != 0;
+        let waits = side.unsent.load(Relaxed) != 0;
+        if waits && !on_the_way && side.unsent_due_ns.load(Relaxed) == 0 {
+            side.unsent_due_ns.store(now + RTO_NS, Relaxed);
+        }
+    }
+
+    /// The timer `due` that was over first, by `now`: when, and of which side.
+    fn first_due(&self, now: u64, due: fn(&Side) -> &AtomicU64) -> Option<(u64, usize)> {
+        [0, 1]
+            .into_iter()
+            .map(|at| (due(&self.sides[at]).load(Relaxed), at))
+            .filter(|(due, _)| *due != 0 && *due <= now)
+            .min()
+    }
+
+    /// `tcp_delack_timer_handler`, `tcp_write_wakeup`: what waited for a timer that is
+    /// over by `now`.
+    fn run_ack_timers(&self, now: u64) {
+        loop {
+            let ack = self.first_due(now, |side| &side.ack_due_ns);
+            let data = self.first_due(now, |side| &side.unsent_due_ns);
+            match (ack, data) {
+                (Some((due, at)), data) if data.is_none_or(|data| due <= data.0) => {
+                    let side = &self.sides[at];
+                    side.ack_due_ns.store(0, Relaxed);
+                    side.answers.store(false, Relaxed);
+                    self.acknowledge(at, due);
+                }
+                (_, Some((due, at))) => {
+                    self.sides[at].unsent_due_ns.store(0, Relaxed);
+                    self.push(at, 0, due);
+                }
+                _ => return,
+            }
+        }
+    }
+
+    /// `tcp_rto_max`.
+    fn rto_max_ms(&self, side: &Side) -> u64 {
+        match side.rto_max_ms.load(Relaxed) {
+            0 => u64::try_from(self.ctl.rto_max_ms.get())
+                .unwrap_or(0)
+                .max(1000),
+            most_ms => most_ms.into(),
+        }
+    }
+
     /// `tcp_keepalive_timer`, `tcp_probe_timer`: count the probes until `now`, each with
     /// the ACK that answers it.
-    #[cold]
     fn run_timers(&self, now: u64) {
         if !self.is_open() {
             return;
         }
+        self.run_ack_timers(now);
         for side in &self.sides {
             let stalled = side.stalled_ns.load(Relaxed);
             if stalled != 0 {
                 // "It is alive without keepalive".
-                let most_ms = u64::try_from(self.ctl.rto_max_ms.get()).unwrap_or(0);
-                let due = window_probes(now.saturating_sub(stalled), most_ms.max(1000));
+                let due = window_probes(now.saturating_sub(stalled), self.rto_max_ms(side));
                 let sent = side.probes.swap(due, Relaxed);
                 self.pass(2 * due.saturating_sub(sent));
                 continue;
@@ -218,20 +439,14 @@ impl Connection {
         }
     }
 
-    /// Data passes, so that the time without any begins anew.
-    fn active(&self) {
-        let keeps = |side: &Side| side.keepidle.load(Relaxed) != 0;
-        if self.sides.iter().any(keeps) {
-            let now = monotonic_ns();
-            self.run_timers(now);
-            self.active_ns.store(now, Relaxed);
-        }
-    }
-
-    /// `tcp_send_ack` of `side`, if it has something to acknowledge.
-    fn acknowledge(&self, side: &Side) {
-        if side.acknowledged() {
-            self.pass(1);
+    /// `__tcp_cleanup_rbuf`: side `at` has read, `all` or not. An ACK can bring what waited
+    /// for it, which is read too.
+    fn read(&self, at: usize, all: bool, now: u64) {
+        self.run_ack_timers(now);
+        for _ in 0..2 {
+            if self.sides[at].acks_a_read(all) {
+                self.acknowledge(at, now);
+            }
         }
     }
 
@@ -299,6 +514,10 @@ impl End {
                 ..Side::default()
             }),
         });
+        for side in &connection.sides {
+            // `tcp_initialize_rcv_mss`.
+            side.rcv_mss.store(mss_clamp.min(MSS_DEFAULT), Relaxed);
+        }
         [0, 1].map(|at| Self {
             connection: connection.clone(),
             at,
@@ -372,39 +591,27 @@ impl End {
         self.connection.is_open() && !self.side().finished.load(Relaxed)
     }
 
-    /// `tcp_event_data_sent`, `tcp_event_data_recv`: `len` bytes of one write went from
-    /// here to the other end.
-    pub fn sent(&self, len: usize) {
+    /// `tcp_sendmsg`: `len` bytes of one write went from here to the other end, with
+    /// MSG_MORE if `more`.
+    pub fn sent(&self, len: usize, more: bool) {
         let connection = &*self.connection;
         if len == 0 || !connection.is_open() {
             return;
         }
-        connection.active();
-        connection.pass_data(len);
-        let (side, other) = (self.side(), self.other());
-        side.acknowledged();
-        if side.asked.load(Relaxed) {
-            side.asked.store(false, Relaxed);
-            side.answers.store(true, Relaxed);
-        }
-        if other.delayed.load(Relaxed) {
-            // `tcp_delack_timer_handler`: no answer came to what it had before.
-            other.answers.store(false, Relaxed);
-            connection.acknowledge(other);
-        }
-        other.asked.store(true, Relaxed);
+        let now = monotonic_ns();
+        connection.run_timers(now);
+        connection.active_ns.store(now, Relaxed);
         let len = u32::try_from(len).unwrap_or(u32::MAX);
-        let waiting = other.unacked.fetch_add(len, Relaxed).saturating_add(len);
-        if waiting > connection.window / 2 {
-            connection.acknowledge(other);
-        }
+        connection.write(self.at, len, more, now);
     }
 
     /// `tcp_mark_urg`: the urgent byte after `before` bytes of the same write, in the
-    /// last segment of those if it has room.
+    /// last segment of those if it has room. Nothing waits behind it.
     pub fn sent_urgent(&self, before: usize) {
-        if before % self.connection.mss() as usize == 0 {
-            self.sent(1);
+        let connection = &*self.connection;
+        let waits = self.side().unsent.load(Relaxed) != 0;
+        if (waits || before % connection.mss() as usize == 0) && connection.is_open() {
+            connection.push(self.at, 1, monotonic_ns());
         }
     }
 
@@ -418,16 +625,39 @@ impl End {
             self.side().stalled_ns.store(0, Relaxed);
             self.side().probes.store(0, Relaxed);
         }
-        let reader = self.other();
-        let unacked = reader.unacked.load(Relaxed);
-        if unacked == 0 || !connection.is_open() {
-            return;
+        if self.other().unacked.load(Relaxed) != 0 && connection.is_open() {
+            connection.read(1 - self.at, all, monotonic_ns());
         }
-        let answers = reader.answers.load(Relaxed);
-        if unacked > connection.mss.load(Relaxed) || (all && !answers) {
-            connection.acknowledge(reader);
-        } else if all {
-            reader.delayed.store(true, Relaxed);
+    }
+
+    /// `__tcp_sock_set_nodelay`: TCP_NODELAY is `on`. That sends what waits.
+    pub fn set_nodelay(&self, on: bool) {
+        self.run_timers();
+        self.side().nodelay.store(on, Relaxed);
+        if on && self.connection.is_open() {
+            self.connection.push(self.at, 0, monotonic_ns());
+        }
+    }
+
+    /// `__tcp_sock_set_cork`: TCP_CORK is `on`. Without it what waits is sent, unless
+    /// Nagle's algorithm still holds it.
+    pub fn set_cork(&self, on: bool) {
+        self.run_timers();
+        let side = self.side();
+        side.corked.store(on, Relaxed);
+        let nagle = !side.nodelay.load(Relaxed) && side.small.load(Relaxed);
+        if !on && !nagle && self.connection.is_open() {
+            self.connection.push(self.at, 0, monotonic_ns());
+        }
+    }
+
+    /// `__tcp_sock_set_quickack`: TCP_QUICKACK is `on`. If this end has read `all` that
+    /// came in, that acknowledges it.
+    pub fn set_quickack(&self, on: bool, all: bool) {
+        self.run_timers();
+        self.side().answers.store(!on, Relaxed);
+        if on && self.connection.is_open() {
+            self.connection.read(self.at, all, monotonic_ns());
         }
     }
 
@@ -454,6 +684,12 @@ impl End {
         self.side().keepidle.store(idle, Relaxed);
     }
 
+    /// TCP_RTO_MAX_MS is set to `most_ms`, 0 where the sysctl counts.
+    pub fn set_rto_max(&self, most_ms: u32) {
+        self.connection.run_timers(monotonic_ns());
+        self.side().rto_max_ms.store(most_ms, Relaxed);
+    }
+
     /// Count the probes that the timers have sent by now.
     pub fn run_timers(&self) {
         self.connection.run_timers(monotonic_ns());
@@ -466,12 +702,16 @@ impl End {
             return;
         }
         self.side().stalled_ns.store(0, Relaxed);
+        // What waits goes in the same segment (`tcp_send_fin`).
+        self.side().unsent.store(0, Relaxed);
+        self.side().unsent_due_ns.store(0, Relaxed);
         // Where nothing knows of the connection, a reset is the answer.
         let unknown = self.other().request.load(Relaxed) == FORGOTTEN;
         connection.pass(if unknown { 1 } else { 2 });
         for side in &connection.sides {
             side.acknowledged();
         }
+        connection.came_ack(1 - self.at, monotonic_ns());
         // Of two FINs at the same time one sees the other.
         if self.other().finished.load(SeqCst) {
             connection.open.store(false, Relaxed);
@@ -489,6 +729,12 @@ impl End {
         } else {
             self.connection.reset(self.at);
         }
+    }
+
+    /// `__tcp_close`, `tcp_rcv_state_process`: the socket of this end, which is closed,
+    /// had a TCP_LINGER2 below 0. In FIN-WAIT-2 a reset ends the connection.
+    pub fn leave_fin_wait(&self) {
+        self.connection.reset(self.at);
     }
 
     /// `tcp_rcv_state_process`, `tcp_timewait_state_process`: this end sends `len` bytes
@@ -636,4 +882,95 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/tcp/within_host", an_idle_connection_is_probed);
+
+    /// `tcp_send_probe0`: TCP_RTO_MAX_MS of the side that waits for room is the longest
+    /// time between its probes, and that of the other side is not.
+    fn probes_for_room_follow_the_socket() -> TestResult {
+        const NET: u64 = 0x7769_7469;
+        let [end, other] = End::pair(NET, Ipv4Addr::LOCALHOST.into(), 65_536, [0; 2]);
+        let connection = &*end.connection;
+        let segments = || connection.ctl.mib.get(TcpMib::OutSegs);
+        end.opened();
+        end.set_rto_max(1000);
+        end.stalled();
+        let start = end.side().stalled_ns.load(Relaxed);
+        // After 0.2, 0.6, 1.4, 2.4, 3.4 and 4.4 s, each with its answer.
+        connection.run_timers(start + 5 * SECOND);
+        kt_assert_eq!(segments(), 3 + 12);
+        end.side().stalled_ns.store(0, Relaxed);
+        other.stalled();
+        let start = other.side().stalled_ns.load(Relaxed);
+        // After 0.2, 0.6, 1.4 and 3 s.
+        connection.run_timers(start + 5 * SECOND);
+        kt_assert_eq!(segments(), 15 + 8);
+        TestResult::Pass
+    }
+    kernel_test_in!("net/tcp/within_host", probes_for_room_follow_the_socket);
+
+    /// `tcp_in_quickack_mode`, `tcp_send_delayed_ack`, `tcp_nagle_check`: the first data is
+    /// acknowledged at once. A side that answers leaves the ACK to its answer for 40 ms, and
+    /// what the other one writes until then goes in one segment.
+    fn small_writes_wait_for_an_ack() -> TestResult {
+        const NET: u64 = 0x7769_746a;
+        let [end, _] = End::pair(NET, Ipv4Addr::LOCALHOST.into(), 65_536, [0; 2]);
+        let connection = &*end.connection;
+        let segments = || connection.ctl.mib.get(TcpMib::OutSegs);
+        end.opened();
+        let start = monotonic_ns();
+        connection.write(0, 100, false, start);
+        connection.read(1, true, start);
+        kt_assert_eq!(segments(), 5);
+        connection.write(1, 100, false, start + MS);
+        kt_assert_eq!(segments(), 7);
+        for (ms, len) in [(2, 100), (3, 100), (4, 50)] {
+            connection.write(0, len, false, start + ms * MS);
+            kt_assert_eq!(segments(), 8);
+        }
+        connection.run_timers(start + 41 * MS);
+        kt_assert_eq!(segments(), 8);
+        // The ACK, the 150 bytes that waited for it, and the ACK of those.
+        connection.run_timers(start + 42 * MS);
+        kt_assert_eq!(segments(), 11);
+        kt_assert_eq!(connection.ctl.mib.get(TcpMib::InSegs), 11);
+        TestResult::Pass
+    }
+    kernel_test_in!("net/tcp/within_host", small_writes_wait_for_an_ack);
+
+    /// `tcp_push`, `tcp_nagle_check`, `tcp_send_probe0`: MSG_MORE and TCP_CORK hold what
+    /// fills no segment for 200 ms at most, and TCP_NODELAY lets each write go.
+    fn a_corked_write_is_joined_with_the_next() -> TestResult {
+        const NET: u64 = 0x7769_746b;
+        let [end, other] = End::pair(NET, Ipv4Addr::LOCALHOST.into(), 65_536, [1012, 0]);
+        let connection = &*end.connection;
+        let segments = || connection.ctl.mib.get(TcpMib::OutSegs);
+        let mss = connection.mss();
+        end.opened();
+        let start = monotonic_ns();
+        connection.write(0, 100, true, start);
+        connection.write(0, 100, true, start + MS);
+        connection.run_timers(start + 199 * MS);
+        kt_assert_eq!(segments(), 3);
+        connection.run_timers(start + 200 * MS);
+        kt_assert_eq!(segments(), 5);
+        let start = start + 210 * MS;
+        end.side().corked.store(true, Relaxed);
+        connection.write(0, 3 * mss + 100, false, start);
+        kt_assert_eq!(segments(), 5 + 4);
+        connection.write(0, mss - 100, false, start);
+        kt_assert_eq!(segments(), 9 + 2);
+        end.side().corked.store(false, Relaxed);
+        end.side().nodelay.store(true, Relaxed);
+        other.side().answers.store(true, Relaxed);
+        connection.write(0, 10, false, start);
+        connection.write(0, 10, false, start);
+        kt_assert_eq!(segments(), 11 + 2);
+        // Two small segments are acknowledged when they are read.
+        connection.read(1, true, start);
+        kt_assert_eq!(segments(), 13 + 1);
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "net/tcp/within_host",
+        a_corked_write_is_joined_with_the_next
+    );
 }

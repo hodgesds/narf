@@ -300,7 +300,9 @@ struct Segments {
 #[cfg(feature = "container")]
 fn segments_within_host(family: u16) -> Result<(), &'static str> {
     use crate::socket::{
-        tcp_established_within_host as established, SockError, MSG_PEEK, SOL_SOCKET, SO_LINGER,
+        tcp_established_within_host as established, SockError, IPPROTO_TCP, MSG_MORE, MSG_PEEK,
+        SOL_SOCKET, SO_KEEPALIVE, SO_LINGER, TCP_CORK, TCP_KEEPIDLE, TCP_LINGER2, TCP_MAXSEG,
+        TCP_NODELAY,
     };
     use narf_lib::sysctl::tcp_mib::TcpMib;
     use narf_net::iface::{change_namespace_loopback, LoopbackChange};
@@ -380,36 +382,24 @@ fn segments_within_host(family: u16) -> Result<(), &'static str> {
     let client = connect()?;
     counted(3, 0, 0, "a handshake is not three segments")?;
     let server = accept(&listener)?;
+    // The first data of a connection is acknowledged at once.
     send(&client, 5)?;
-    counted(1, 0, 0, "a short write is not one segment")?;
+    counted(2, 0, 0, "a short write is not a segment and its ACK")?;
     receive(&server, 5, MSG_PEEK)?;
-    counted(0, 0, 0, "data that is still there was acknowledged")?;
     receive(&server, 5, 0)?;
-    counted(1, 0, 0, "data that was read was not acknowledged")?;
-    // From now on the server answers, and its answers acknowledge.
-    send(&server, 5)?;
-    receive(&client, 5, 0)?;
-    counted(2, 0, 0, "an answer and its acknowledgement are not two")?;
-    send(&client, 5)?;
-    receive(&server, 5, 0)?;
-    counted(1, 0, 0, "one that answers acknowledged by itself")?;
-    send(&server, 5)?;
-    counted(1, 0, 0, "an answer is not one segment")?;
-    receive(&client, 5, 0)?;
-    // The client answered too. What waits now goes with the segment that comes next.
-    counted(0, 0, 0, "the other end acknowledged by itself")?;
-    // Two segments of half a window each, and more than that waits.
+    counted(0, 0, 0, "data was acknowledged twice")?;
+    // Two segments of half a window each.
     send(&client, 65_536)?;
     counted(3, 0, 0, "a full window is not two segments and an ACK")?;
     receive(&server, 65_536, 0)?;
-    counted(0, 0, 0, "data was acknowledged twice")?;
+    counted(0, 0, 0, "a full window was acknowledged twice")?;
     // The MSS follows the MTU: 1448 or 1428 bytes.
     set_mtu(1500)?;
     send(&client, 4000)?;
-    counted(3, 0, 0, "segments do not follow the MTU of lo")?;
+    counted(4, 0, 0, "segments do not follow the MTU of lo")?;
     set_mtu(65_536)?;
     receive(&server, 4000, 0)?;
-    counted(1, 0, 0, "several segments were not acknowledged at once")?;
+    counted(0, 0, 0, "several segments were acknowledged twice")?;
     if established(net) != 2 {
         return Err("CurrEstab has not both ends");
     }
@@ -427,7 +417,7 @@ fn segments_within_host(family: u16) -> Result<(), &'static str> {
     let client = connect()?;
     let server = accept(&listener)?;
     send(&client, 5)?;
-    counted(4, 0, 0, "setup: the second connection")?;
+    counted(5, 0, 0, "setup: the second connection")?;
     drop(server);
     counted(1, 1, 2, "a close with unread data is not a reset")?;
     if established(net) != 0 {
@@ -469,6 +459,106 @@ fn segments_within_host(family: u16) -> Result<(), &'static str> {
     }
     counted(0, 0, 0, "a send after a reset sent something")?;
     drop(client);
+
+    // A TCP_MAXSEG of 1460 is one: segments of 1448 bytes and the timestamps.
+    let client = socket();
+    ok(client.0.dispatch_op(SocketOp::SetSockOpt {
+        level: IPPROTO_TCP,
+        name: TCP_MAXSEG,
+        value: &1460u32.to_ne_bytes(),
+    }))?;
+    ok(client.0.dispatch_op(SocketOp::Connect {
+        addr: destination.clone(),
+    }))?;
+    let server = accept(&listener)?;
+    counted(3, 0, 0, "setup: a connection with TCP_MAXSEG")?;
+    send(&client, 4344)?;
+    receive(&server, 4344, 0)?;
+    counted(4, 0, 0, "segments do not follow TCP_MAXSEG")?;
+    drop(server);
+    drop(client);
+    counted(4, 0, 0, "setup: the end of the connection with TCP_MAXSEG")?;
+
+    let set = |at: &Socket, level: u32, name: u32, value: i32| {
+        ok(at.0.dispatch_op(SocketOp::SetSockOpt {
+            level,
+            name,
+            value: &value.to_ne_bytes(),
+        }))
+    };
+    // What fills no segment waits while the socket has TCP_CORK, or after MSG_MORE until
+    // TCP_NODELAY is set, and goes with a FIN.
+    let client = connect()?;
+    let server = accept(&listener)?;
+    counted(3, 0, 0, "setup: a connection to cork")?;
+    set(&client, IPPROTO_TCP, TCP_CORK, 1)?;
+    send(&client, 5)?;
+    counted(0, 0, 0, "TCP_CORK did not hold a short write")?;
+    set(&client, IPPROTO_TCP, TCP_CORK, 0)?;
+    counted(2, 0, 0, "without TCP_CORK the short write was not sent")?;
+    ok(client.0.dispatch_op(SocketOp::Send {
+        buf: b"more",
+        flags: MSG_MORE,
+        addr: None,
+    }))?;
+    counted(0, 0, 0, "MSG_MORE did not hold a short write")?;
+    set(&client, IPPROTO_TCP, TCP_NODELAY, 1)?;
+    counted(2, 0, 0, "TCP_NODELAY did not send what waited")?;
+    set(&client, IPPROTO_TCP, TCP_CORK, 1)?;
+    send(&client, 5)?;
+    shut(&client)?;
+    counted(2, 0, 0, "a FIN did not go with what waited")?;
+    receive(&server, 14, 0)?;
+    drop(server);
+    drop(client);
+    counted(2, 0, 0, "setup: the end of the corked connection")?;
+
+    // The listener's options are those of what it accepts, and a TCP_LINGER2 below 0
+    // leaves the other end no time for its FIN.
+    let options = [
+        (SOL_SOCKET, SO_KEEPALIVE, 0, 1),
+        (IPPROTO_TCP, TCP_KEEPIDLE, 7200, 30_000),
+        (IPPROTO_TCP, TCP_LINGER2, 0, -1),
+    ];
+    for (level, name, _, value) in options {
+        set(&listener, level, name, value)?;
+    }
+    let client = connect()?;
+    let server = accept(&listener)?;
+    for (level, name, usual, value) in options {
+        set(&listener, level, name, usual)?;
+        let mut now = [0; 4];
+        match server.0.dispatch_op(SocketOp::GetSockOpt {
+            level,
+            name,
+            buf: &mut now,
+        }) {
+            SocketOpResult::OptValue { .. } if i32::from_ne_bytes(now) == value => {}
+            _ => return Err("an accepted socket has not the options of its listener"),
+        }
+    }
+    counted(
+        3,
+        0,
+        0,
+        "setup: a connection with the options of the listener",
+    )?;
+    drop(server);
+    counted(
+        3,
+        1,
+        1,
+        "a TCP_LINGER2 below 0 is not a FIN, its ACK and a reset",
+    )?;
+    drop(client);
+    counted(0, 0, 0, "the other end sent a FIN after the reset")?;
+    // The FIN of the other end came first, so that there is no FIN-WAIT-2.
+    let client = connect()?;
+    let server = accept(&listener)?;
+    set(&server, IPPROTO_TCP, TCP_LINGER2, -1)?;
+    drop(client);
+    drop(server);
+    counted(7, 0, 0, "a close in CLOSE-WAIT is a reset")?;
 
     // A listener that stops resets what it has not accepted.
     let client = connect()?;

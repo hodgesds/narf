@@ -1906,6 +1906,16 @@ impl SockOptions {
         }
     }
 
+    /// `sk_clone`, `inet_csk_clone_lock`: those that a socket has which this listener
+    /// accepts. The cookie and the multicast groups stay with the listener.
+    fn of_accepted(&self) -> Self {
+        let mut options = self.clone();
+        options.ext.cookie = 0;
+        options.ext.ip_mc_list = Vec::new();
+        options.ext.ipv6_mc_list = Vec::new();
+        options
+    }
+
     fn sk_filter(&self) -> Option<narf_net::raw_sock::SkFilter> {
         use narf_net::raw_sock::SkFilter;
         match self.bpf_filter.as_ref() {
@@ -2754,6 +2764,36 @@ impl SocketFile {
         };
         if let Some(end) = &tx.writer {
             end.set_keepalive(on, idle);
+        }
+    }
+
+    /// This end of a loopback connection, if the socket has one.
+    fn end_within_host(&self) -> Option<End> {
+        self.loopback_rings()?.1.writer.clone()
+    }
+
+    /// Tell this end of a new loopback connection the options that its socket has.
+    fn options_within_host(&self) {
+        self.keepalive_within_host();
+        self.rto_max_within_host();
+        let (nodelay, cork) = {
+            let opts = self.options.lock();
+            (opts.tcp_nodelay, opts.tcp_cork)
+        };
+        if let Some(end) = self.end_within_host() {
+            end.set_nodelay(nodelay);
+            end.set_cork(cork);
+        }
+    }
+
+    /// Tell this end of a loopback connection the TCP_RTO_MAX_MS of its socket.
+    fn rto_max_within_host(&self) {
+        let Some((_, tx)) = self.loopback_rings() else {
+            return;
+        };
+        let most_ms = self.options.lock().tcp_rto_max_ms;
+        if let Some(end) = &tx.writer {
+            end.set_rto_max(most_ms);
         }
     }
 
@@ -10743,6 +10783,10 @@ impl SocketFile {
             (IPPROTO_TCP, TCP_NODELAY) => match read_u32(value) {
                 Ok(v) => {
                     opts.tcp_nodelay = v != 0;
+                    drop(opts);
+                    if let Some(end) = self.end_within_host() {
+                        end.set_nodelay(v != 0);
+                    }
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -10800,6 +10844,8 @@ impl SocketFile {
                 }
                 Ok(v) => {
                     opts.tcp_rto_max_ms = v;
+                    drop(opts);
+                    self.rto_max_within_host();
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -10905,6 +10951,10 @@ impl SocketFile {
             (IPPROTO_TCP, TCP_CORK) => match read_u32(value) {
                 Ok(v) => {
                     opts.tcp_cork = v != 0;
+                    drop(opts);
+                    if let Some(end) = self.end_within_host() {
+                        end.set_cork(v != 0);
+                    }
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -10912,6 +10962,12 @@ impl SocketFile {
             (IPPROTO_TCP, TCP_QUICKACK) => match read_u32(value) {
                 Ok(v) => {
                     opts.tcp_quickack = v != 0;
+                    drop(opts);
+                    if let Some((rx, tx)) = self.loopback_rings() {
+                        if let Some(end) = &tx.writer {
+                            end.set_quickack(v != 0, !rx.has_data());
+                        }
+                    }
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -12922,7 +12978,7 @@ impl SocketFile {
                     if let Ok(Some(child_id)) = narf_net::tcp_stack::accept(lid) {
                         let child = SocketFile::new(AF_INET, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
-                        let options = self.options.lock().clone();
+                        let options = self.options.lock().of_accepted();
                         *child.options.lock() = options;
                         // `inet_csk_clone_lock` clears what is about the queue.
                         child.options.lock().tcp_defer_accept = 0;
@@ -14361,7 +14417,7 @@ impl SocketFile {
                     if let Ok(Some(child_id)) = narf_net::tcp_stack::accept(listen_id) {
                         let child = SocketFile::new(AF_INET6, SOCK_STREAM);
                         child.set_net_ns_id(self.net_ns_id());
-                        let options = self.options.lock().clone();
+                        let options = self.options.lock().of_accepted();
                         *child.options.lock() = options;
                         // `inet_csk_clone_lock` clears what is about the queue.
                         child.options.lock().tcp_defer_accept = 0;
@@ -14764,7 +14820,7 @@ impl SocketFile {
         // POLL_PRI. (The wired TCB path above does not model the URG
         // pointer yet — disclosed remainder on #4124.)
         if flags & MSG_OOB != 0 && self.domain != AF_UNIX && !buf.is_empty() {
-            let normal = tx.write(&buf[..buf.len() - 1])?;
+            let normal = tx.write(&buf[..buf.len() - 1], false)?;
             if normal < buf.len() - 1 {
                 if normal > 0 {
                     tx.wake_reader();
@@ -14787,12 +14843,12 @@ impl SocketFile {
         } else if let Some(r) = self.psock_peer_rx(&tx, buf, depth) {
             // The reading end runs a sockmap receive verdict.
             if let (Some(end), Ok(n)) = (&tx.writer, &r) {
-                end.sent(*n);
+                end.sent(*n, flags & MSG_MORE != 0);
                 end.was_read(true);
             }
             r
         } else {
-            tx.write(buf)
+            tx.write(buf, flags & MSG_MORE != 0)
         }?;
         // A loopback TCP stream's `tcp_tx_timestamp`, and the stamps `lo`
         // gives it at once.
@@ -15368,18 +15424,27 @@ impl Drop for SocketFile {
             // `tcp_close`: a FIN, or an RST when received data was unread or
             // SO_LINGER is 0 seconds. One that `accept` has not returned is
             // reset with its listener (`inet_csk_listen_stop`).
-            let aborts = {
+            let (no_linger, no_fin_wait) = {
                 let opts = self.options.lock();
-                opts.linger_on && opts.linger_sec == 0
+                (opts.linger_on && opts.linger_sec == 0, opts.tcp_linger2 < 0)
             };
-            reset = rx.has_data() || aborts || self.pending_accept.load(Ordering::Acquire);
+            reset = rx.has_data() || no_linger || self.pending_accept.load(Ordering::Acquire);
             if reset {
                 RingBuf::reset_peer(&rx, &tx);
             }
             if let Some(end) = &tx.writer {
                 end.close(reset);
+                if no_fin_wait {
+                    end.leave_fin_wait();
+                }
             }
             Self::psock_loopback_fin(&rx, &tx, reset);
+            if no_fin_wait && !reset {
+                // The other end is in CLOSE-WAIT, if it has not sent its FIN.
+                RingBuf::reset_peer(&rx, &tx);
+                Self::psock_loopback_fin(&rx, &tx, true);
+                reset = true;
+            }
         }
         let closed = match &*self.state.lock() {
             // `unix_release_sock`: a stream/seqpacket endpoint closing with
@@ -16012,19 +16077,19 @@ impl RingBuf {
             .map(|ancillary| ancillary.cred)
     }
 
-    /// A write of the end that sends on this ring.
-    fn write(&self, src: &[u8]) -> Result<usize, SockError> {
-        self.queue(src, self.writer.as_ref())
+    /// A write of the end that sends on this ring, with MSG_MORE if `more`.
+    fn write(&self, src: &[u8], more: bool) -> Result<usize, SockError> {
+        self.queue(src, self.writer.as_ref(), more)
     }
 
     /// [`Self::write`] of data that came to the reading end before, and that its
     /// sockmap verdict leaves to it.
     fn write_judged(&self, src: &[u8]) -> Result<usize, SockError> {
-        self.queue(src, None)
+        self.queue(src, None, false)
     }
 
     /// Queue what there is room for, as segments of the end `from`.
-    fn queue(&self, src: &[u8], from: Option<&End>) -> Result<usize, SockError> {
+    fn queue(&self, src: &[u8], from: Option<&End>, more: bool) -> Result<usize, SockError> {
         // Hold `publish` across the mutation so the sampled level and its
         // publication are one atomic step (see `publish_sampled`).
         let mut g = self.inner.lock();
@@ -16038,7 +16103,7 @@ impl RingBuf {
         let sample = self.sample(&mut g);
         drop(g);
         if let Some(end) = from {
-            end.sent(n);
+            end.sent(n, more);
             if n < src.len() {
                 end.stalled();
             }
@@ -20135,7 +20200,7 @@ fn smoke_unix_ring_storage_is_demand_grown() -> TestResult {
     if ring.inner.lock().buf.capacity() != 0 {
         return TestResult::Fail("an idle socket ring allocated stream storage");
     }
-    if ring.write(b"x") != Ok(1) {
+    if ring.write(b"x", false) != Ok(1) {
         return TestResult::Fail("demand-grown ring rejected its first byte");
     }
     let capacity = ring.inner.lock().buf.capacity();
@@ -20164,7 +20229,7 @@ fn smoke_unix_stream_rights_follow_byte_boundaries() -> TestResult {
         description: None,
     };
 
-    if ring.write(b"plain") != Ok(5)
+    if ring.write(b"plain", false) != Ok(5)
         || ring.write_stream_with_fds(b"fd", queued(passed_right), None) != Ok(2)
     {
         return TestResult::Fail("failed to seed stream control boundary");
@@ -20211,7 +20276,7 @@ fn smoke_unix_stream_multiple_rights_batches_preserve_order() -> TestResult {
     };
 
     if ring.write_stream_with_fds(b"a", queued(first_right), None) != Ok(1)
-        || ring.write(b"-") != Ok(1)
+        || ring.write(b"-", false) != Ok(1)
         || ring.write_stream_with_fds(b"b", queued(second_right), None) != Ok(1)
     {
         return TestResult::Fail("failed to seed multiple stream control batches");

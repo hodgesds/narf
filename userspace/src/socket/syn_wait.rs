@@ -137,7 +137,7 @@ impl SocketFile {
         }
         *state = self.joined_to(tx, rx, conn.from, conn.to);
         drop(state);
-        self.keepalive_within_host();
+        self.options_within_host();
         // Who waits for the connection of the stack waits for the rings now, and hears
         // that the socket is connected (`sk_state_change`).
         if let Some(cell) = crate::handlers::tcb_cell_lookup(id) {
