@@ -3006,11 +3006,14 @@ fn install_demand_range(
 
 /// Whether swap-out from one address space has to leave a resident private frame
 /// where it is: it is pinned (Linux `folio_maybe_dma_pinned`), or it has another
-/// owner and evicting it here would free nothing. A page that a fork shares goes
-/// for all its owners at once ([`SharedSwapOut`]); a KSM page stays.
+/// owner and evicting it here would free nothing. A page that a fork or KSM shares
+/// goes for all its owners at once ([`SharedSwapOut`]), and so does a KSM page that
+/// one mapping has left, since ksmd can find another one for it at any time.
 #[cfg(target_arch = "x86_64")]
 fn swap_must_keep(phys: PhysAddr) -> bool {
-    crate::frame::cow::is_pinned(phys) || crate::frame::cow::count_beside_cache(phys) > 1
+    crate::frame::cow::is_pinned(phys)
+        || crate::frame::cow::count_beside_cache(phys) > 1
+        || crate::ksm::is_merged(phys)
 }
 
 /// Translate a region's permissions into the leaf flags for one USER page.
@@ -11503,8 +11506,9 @@ impl AddressSpace {
     ///   `folio_maybe_dma_pinned`);
     /// - a page that a pin or a kernel write (`access_remote`) reached while
     ///   it was `Evicting`, even if the pin is already gone;
-    /// - a page whose frame another address space still maps after a fork, or
-    ///   KSM shares: evicting it here would free nothing;
+    /// - a page whose frame another address space still maps after a fork:
+    ///   evicting it here would free nothing;
+    /// - a page that KSM merged, which goes for all who have it at once;
     /// - a page whose leaf does not map its frame (yet);
     /// - the end of the run, if swap space is too fragmented to hold it all.
     ///
@@ -14974,6 +14978,7 @@ impl AddressSpace {
             let phys = if vma_advice::wiped_on_fork(region.perms) {
                 Ok(crate::region_backing::RegionBacking::new())
             } else {
+                region.phys.share_area();
                 region.phys.try_clone()
             };
             let mut phys = match phys {
@@ -16436,12 +16441,30 @@ impl AddressSpace {
         if in_swap_transition {
             return Err(AddressSpaceError::Pinned);
         }
+        // `folio_trylock`: ksmd must not map a page that is about to move.
+        let Some(_ksm) = crate::ksm_pages::try_lock(old_phys) else {
+            return Err(AddressSpaceError::Pinned);
+        };
+        let merged = crate::ksm::is_merged(old_phys);
+        if merged {
+            if crate::rmap::owner_count(old_phys) > 1 {
+                return Err(AddressSpaceError::SharedMapping);
+            }
+            if crate::frame::cow::count_beside_cache(old_phys) > 1 {
+                return Err(AddressSpaceError::Pinned);
+            }
+        }
 
         let new_frame = crate::frame::alloc_user_frame_on_strict(target_node)
             .map_err(|_| AddressSpaceError::OutOfRange)?;
         let new_phys = new_frame.start_address();
         let perms = region.perms;
         let moving = Self::start_move_in_cache(old_phys, new_phys);
+        if merged && moving.is_none() && crate::frame::cow::count(old_phys) > 1 {
+            // Somebody found it in the swap cache just now, and is about to map it.
+            crate::frame::free_frame(new_frame);
+            return Err(AddressSpaceError::Pinned);
+        }
         // Invalidate-everywhere → copy → install, via the shared relocation
         // core (see `relocate_leaf` for why the order is load-bearing).
         // SAFETY: live root; `page_va` maps `old_phys` in this private region;
@@ -16557,18 +16580,21 @@ impl AddressSpace {
                 crate::frame::PAGE_SIZE as usize,
             );
         }
+        // A page that KSM merged is one at its new place too, once that has the word of its
+        // frame.
+        let writable = user_page_writable(perms, new_phys) && !crate::ksm::is_merged(old_phys);
         // SAFETY: as above; the leaf slot is empty and the root is live.
         let map_result = unsafe {
             #[cfg(target_arch = "x86_64")]
             {
                 use crate::x86_64::paging::map_4kb;
-                let flags = user_leaf_flags(perms, user_page_writable(perms, new_phys), new_phys);
+                let flags = user_leaf_flags(perms, writable, new_phys);
                 map_4kb(self.root, page_va, new_phys, flags).map_err(|_| ())
             }
             #[cfg(target_arch = "aarch64")]
             {
                 use crate::aarch64::paging::map_4kb;
-                let flags = user_leaf_flags(perms, user_page_writable(perms, new_phys), new_phys);
+                let flags = user_leaf_flags(perms, writable, new_phys);
                 map_4kb(self.root, page_va, new_phys, flags).map_err(|_| ())
             }
         };
@@ -16710,6 +16736,11 @@ impl AddressSpace {
         if crate::frame::cow::is_pinned(old_phys) {
             return Err(AddressSpaceError::Pinned);
         }
+        // ksmd has a page that it merged by its frame too, and must not map one that is
+        // about to move.
+        let Some(_ksm) = crate::ksm_pages::try_lock(old_phys) else {
+            return Err(AddressSpaceError::NotImplemented);
+        };
         // A COW-shared frame has other owners; relocating it here would leave
         // their PTEs pointing at the freed source. Refuse — multi-owner
         // migration (rmap-walk every owner) is a follow-up.
@@ -18162,6 +18193,7 @@ impl AddressSpace {
             return Err(AddressSpaceError::NotImplemented);
         }
         let perms = region.perms;
+        let place = region.phys.anon_place(index);
         let base = region.base.as_u64();
         let region_end = base.saturating_add(region.len);
         // The page is always allocator RAM, so this leaf is write-back whatever
@@ -18175,13 +18207,22 @@ impl AddressSpace {
             1
         };
         let mut requests = Vec::with_capacity(most);
+        // The slots of a batch. KSM can have put two pages of one address space into one
+        // slot; the second then comes with the next batch.
+        let mut slots: Vec<u64> = Vec::new();
         let mut cursor = v;
         while cursor < region_end && requests.len() < most {
             let virt = VirtAddr::new(cursor);
-            if table.swap_pages.get(&cursor) != Some(&SwapPageState::Swapped)
-                || only_type.is_some_and(|ty| self.swapped_to(virt) != Some(ty))
-            {
+            if table.swap_pages.get(&cursor) != Some(&SwapPageState::Swapped) {
                 break;
+            }
+            if let Some(ty) = only_type {
+                match crate::swap::swap_entry_at(self.root, virt) {
+                    Some(entry) if entry.swap_type == ty && !slots.contains(&entry.offset) => {
+                        slots.push(entry.offset);
+                    }
+                    _ => break,
+                }
             }
             requests.push(crate::swap::SwapInRequest {
                 pml4_phys: self.root,
@@ -18212,6 +18253,11 @@ impl AddressSpace {
             free: write || only_type.is_some() || perms.contains(RegionPerms::LOCKED),
             unuse: only_type.is_some(),
             ahead,
+            owner: crate::swap::SwapInOwner {
+                space: self.identity(),
+                place,
+                for_swapoff: only_type.is_some(),
+            },
             _transition: transition,
         }))
     }
@@ -18369,6 +18415,7 @@ impl AddressSpace {
             map: batch.map,
             free: batch.free,
             ahead: &batch.ahead.entries,
+            owner: Some(batch.owner),
         };
         let loaded = crate::swap::swap_in_batch_owned(&batch.requests, how, |frames| {
             let mut table = self.regions.lock();
@@ -18488,6 +18535,7 @@ struct SwapInBatch<'a> {
     /// For swapoff.
     unuse: bool,
     ahead: SwapReadahead,
+    owner: crate::swap::SwapInOwner,
     /// Held until every record is settled again.
     _transition: vma_lock::SwapTransition<'a>,
 }

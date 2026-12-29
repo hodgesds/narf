@@ -448,6 +448,47 @@ mod x86_64 {
         smoke_swap_cache_sole_owner_writes_at_once
     );
 
+    /// A page that its process may have written to since it was read leaves the cache when KSM
+    /// merges it, for its slot can have something else.
+    fn smoke_swap_cache_lets_go_of_a_page_that_ksm_merges() -> TestResult {
+        use crate::ksm_tests::{merge, space_with, with_ksm};
+        const BASE: u64 = 0x0000_0080_350f_0000;
+        const OTHER: u64 = 0x0000_0080_3510_0000;
+        let body = || {
+            // ksmd comes to this one first, so the page that was in swap is the one that stays.
+            let other = space_with(OTHER, &[0x3d])?;
+            let space = swapped(BASE, &[0x3c])?;
+            crate::ksm::madvise(&space, BASE, PAGE_SIZE, true)
+                .map_err(|_| TestResult::Fail("MADV_MERGEABLE failed"))?;
+            let page = at(BASE, 0);
+            check(reads(&space, page, 0x3c), "contents")?;
+            check(is_writable(&space, page) && cached() == 1, "fixture")?;
+            let phys = frame(&space, page);
+            // SAFETY: a frame that the mapping alone has, through its kernel alias.
+            unsafe {
+                core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>(), 0x3d, PAGE_SIZE as usize)
+            };
+            let merged = merge(&[(&*space, BASE), (&*other, OTHER)])?;
+            check(merged == phys, "the page that was in swap is not the one")?;
+            check(
+                cached() == 0 && resident() == 0,
+                "the page stays in the cache with the slot of what it was",
+            )?;
+            check(
+                holds(&space, page, 0x3d) && holds(&other, at(OTHER, 0), 0x3d),
+                "contents after the merge",
+            )
+        };
+        run(|| match with_ksm(body) {
+            TestResult::Pass => Ok(()),
+            result => Err(result),
+        })
+    }
+    kernel_test_in!(
+        "memory/swap_cache",
+        smoke_swap_cache_lets_go_of_a_page_that_ksm_merges
+    );
+
     /// A page that nobody wrote to goes back to its slot, and is not written again.
     fn smoke_swap_cache_clean_page_is_not_written() -> TestResult {
         const BASE: u64 = 0x0000_0080_3502_0000;

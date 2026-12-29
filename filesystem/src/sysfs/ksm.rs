@@ -9,8 +9,11 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
+use core::future::{poll_fn, Future};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::task::{Poll, Waker};
 
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::ksm::{self, KsmError, KsmStats};
 
 use super::{
@@ -30,6 +33,21 @@ fn uint10(buf: &[u8]) -> Result<u32, FsError> {
 
 fn ulong10(buf: &[u8]) -> Result<u64, FsError> {
     kstrtou64(utf8(buf)?, 10).ok_or(FsError::InvalidData)
+}
+
+/// What the two files say that hand on the error of `kstrtoul` or `kstrtoint`: `ERANGE` for a
+/// number that does not fit. Only the second knows of one below 0.
+fn number_error(buf: &[u8], signed: bool) -> FsError {
+    let text = buf.strip_suffix(b"\n").unwrap_or(buf);
+    let digits = text
+        .strip_prefix(b"+")
+        .or_else(|| text.strip_prefix(b"-").filter(|_| signed))
+        .unwrap_or(text);
+    if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
+        FsError::OutOfRange
+    } else {
+        FsError::InvalidData
+    }
 }
 
 fn errno(e: KsmError) -> FsError {
@@ -76,6 +94,34 @@ fn store_bool(a: &'static AtomicBool) -> impl Fn(&[u8]) -> Result<(), FsError> {
 /// Set while a ksmd task is alive.
 static KSMD: AtomicBool = AtomicBool::new(false);
 
+/// ksmd between two batches (`ksm_iter_wait`).
+static ITER_WAIT: IrqSafeSpinLock<Option<Waker>> = IrqSafeSpinLock::new(None);
+
+/// Wait `sleep_millisecs`, or until that is changed.
+async fn wait_for_next_batch() {
+    let ms = ksm::SLEEP_MILLISECS.load(Ordering::Relaxed);
+    let mut sleep = core::pin::pin!(narf_time::sleep_ms(u64::from(ms.max(1))));
+    poll_fn(|cx| {
+        let before = ITER_WAIT.lock().replace(cx.waker().clone());
+        drop(before);
+        if ksm::SLEEP_MILLISECS.load(Ordering::Acquire) != ms {
+            return Poll::Ready(());
+        }
+        sleep.as_mut().poll(cx)
+    })
+    .await;
+}
+
+/// `sleep_millisecs_store`
+fn store_sleep(buf: &[u8]) -> Result<(), FsError> {
+    ksm::SLEEP_MILLISECS.store(uint10(buf)?, Ordering::Release);
+    let ksmd = ITER_WAIT.lock().take();
+    if let Some(ksmd) = ksmd {
+        ksmd.wake();
+    }
+    Ok(())
+}
+
 /// `ksm_scan_thread`: scan while `run` is 1, then exit. The next `run`
 /// write of 1 starts it again.
 fn ksmd_wake() {
@@ -89,8 +135,7 @@ fn ksmd_wake() {
                     if ksm::ksmd_should_run() {
                         ksm::ksmd_scan(&narf_time::wall::monotonic_ns);
                     }
-                    let ms = ksm::SLEEP_MILLISECS.load(Ordering::Relaxed).max(1);
-                    narf_time::sleep_ms(u64::from(ms)).await;
+                    wait_for_next_batch().await;
                 }
                 KSMD.store(false, Ordering::Release);
                 // A `run` write of 1 that saw this task still alive did not
@@ -100,7 +145,11 @@ fn ksmd_wake() {
                 }
             }
         },
-        narf_scheduler::TaskSpec::kernel_any(),
+        narf_scheduler::TaskSpec {
+            // `set_user_nice(current, 5)`
+            priority: narf_scheduler::Priority(5),
+            ..narf_scheduler::TaskSpec::kernel_any()
+        },
     );
 }
 
@@ -124,7 +173,7 @@ pub(super) fn populate(mm: &Arc<Kobject>) {
         &dir,
         "sleep_millisecs",
         show_u32(&ksm::SLEEP_MILLISECS),
-        store_u32(&ksm::SLEEP_MILLISECS),
+        store_sleep,
     );
     kobject_add_writable_attr(
         &dir,
@@ -174,14 +223,17 @@ pub(super) fn populate(mm: &Arc<Kobject>) {
         &dir,
         "merge_across_nodes",
         || format!("{}\n", ksm::merge_across_nodes()),
-        |b| ksm::set_merge_across_nodes(ulong10(b)?).map_err(errno),
+        |b| {
+            let knob = kstrtou64(utf8(b)?, 10).ok_or_else(|| number_error(b, false))?;
+            ksm::set_merge_across_nodes(knob).map_err(errno)
+        },
     );
     kobject_add_writable_attr(
         &dir,
         "max_page_sharing",
         || format!("{}\n", ksm::max_page_sharing()),
         |b| {
-            let knob = kstrtoint(utf8(b)?, 10).ok_or(FsError::InvalidData)?;
+            let knob = kstrtoint(utf8(b)?, 10).ok_or_else(|| number_error(b, true))?;
             ksm::set_max_page_sharing(knob).map_err(errno)
         },
     );
@@ -317,7 +369,10 @@ fn ksm_checks(dir: &Kobject) -> Result<(), &'static str> {
     if dir.attr_store("run", b"3") != Some(Err(FsError::InvalidData))
         || dir.attr_store("run", b"x") != Some(Err(FsError::InvalidData))
         || dir.attr_store("max_page_sharing", b"1") != Some(Err(FsError::InvalidData))
+        || dir.attr_store("max_page_sharing", b"4294967296\n") != Some(Err(FsError::OutOfRange))
         || dir.attr_store("merge_across_nodes", b"2") != Some(Err(FsError::InvalidData))
+        || dir.attr_store("merge_across_nodes", b"x") != Some(Err(FsError::InvalidData))
+        || dir.attr_store("merge_across_nodes", b"-1") != Some(Err(FsError::InvalidData))
         || dir.attr_store("advisor_target_scan_time", b"0") != Some(Err(FsError::InvalidData))
     {
         return Err("range checks differ from mm/ksm.c");
