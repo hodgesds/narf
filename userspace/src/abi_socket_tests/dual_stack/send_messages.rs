@@ -118,6 +118,9 @@ pub(super) fn one_left6() -> Result<Vec<u8>, &'static str> {
 }
 
 /// The version, traffic class and flow label, and the hop limit of `packet`.
+/// With 0, a packet that names no flow label has none.
+pub(super) const IPV6_AUTOFLOWLABEL: u64 = 70;
+
 fn first_word(packet: &[u8]) -> (u32, u8) {
     let word = [packet[0], packet[1], packet[2], packet[3]];
     (u32::from_be_bytes(word), packet[7])
@@ -129,6 +132,9 @@ fn first_word(packet: &[u8]) -> (u32, u8) {
 fn udp6_messages() -> Result<(), &'static str> {
     const PORT: u16 = 46_270;
     let fd = bound(At::Inet6(NIC6), SOCK_DGRAM, PORT)?;
+    if sockopt_set_int(fd, so::IPPROTO_IPV6, IPV6_AUTOFLOWLABEL, 0)? != 0 {
+        return Err("IPV6_AUTOFLOWLABEL was refused");
+    }
     let to = sockaddr(At::Inet6(PEER6), 53);
     let (hops, class) = (9i32.to_ne_bytes(), 0xb8i32.to_ne_bytes());
     let label = 0x0001_2345u32.to_be_bytes();
@@ -357,6 +363,9 @@ fn raw6_messages() -> Result<(), &'static str> {
         fd if fd >= 0 => fd as u64,
         _ => return Err("a raw ICMPv6 socket was refused"),
     };
+    if sockopt_set_int(fd, so::IPPROTO_IPV6, IPV6_AUTOFLOWLABEL, 0)? != 0 {
+        return Err("IPV6_AUTOFLOWLABEL was refused");
+    }
     let echo = [128, 0, 0, 0, 0, 1, 0, 1];
     let mut to = sockaddr(At::Inet6(PEER6), 0);
     to[4..8].copy_from_slice(&0x000a_bcdeu32.to_be_bytes());
