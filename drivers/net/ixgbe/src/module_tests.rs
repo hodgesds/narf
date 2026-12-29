@@ -35,6 +35,7 @@ const IXGBE_TDH0: u64 = 0x06010;
 const IXGBE_TDT0: u64 = 0x06018;
 const IXGBE_TXDCTL0: u64 = 0x06028;
 const IXGBE_MAXFRS: u64 = 0x04268;
+const IXGBE_DMATXCTL: u64 = 0x04A80;
 const IXGBE_FCTRL: u64 = 0x05080;
 const IXGBE_RXCTRL: u64 = 0x03000;
 const IXGBE_CTRL_EXT: u64 = 0x00018;
@@ -58,6 +59,7 @@ const IXGBE_WUFC: u64 = 0x05808;
 
 const IXGBE_CTRL_LNK_RST: u32 = 0x0000_0008;
 const IXGBE_CTRL_RST: u32 = 0x0400_0000;
+const IXGBE_DMATXCTL_TE: u32 = 0x1;
 const IXGBE_CTRL_GIO_DIS: u32 = 0x0000_0004;
 const IXGBE_CTRL_EXT_DRV_LOAD: u32 = 0x1000_0000;
 const IXGBE_TXDCTL_ENABLE: u32 = 0x0200_0000;
@@ -123,6 +125,8 @@ struct Port {
     tx_frames: Vec<Vec<u8>>,
     rx_frames: Vec<Vec<u8>>,
     txdctl_writes: Vec<u32>,
+    /// How often the MAC was reset.
+    resets: u32,
     /// `narf_register_device_pm`, `narf_netif_set_ethtool_callback`.
     sleep_callback: usize,
     ethtool_callback: usize,
@@ -179,7 +183,10 @@ impl Port {
     fn write(&mut self, off: u64, value: u32) {
         let stored = match off {
             IXGBE_CTRL if value & (IXGBE_CTRL_RST | IXGBE_CTRL_LNK_RST) != 0 => {
-                // The reset self-clears and takes GIO_DIS with it.
+                // The reset self-clears and takes GIO_DIS and the receive
+                // filter with it.
+                self.resets += 1;
+                self.regs.remove(&IXGBE_FCTRL);
                 value & !(IXGBE_CTRL_RST | IXGBE_CTRL_LNK_RST | IXGBE_CTRL_GIO_DIS)
             }
             IXGBE_EERD => {
@@ -908,6 +915,7 @@ fn a_sleep_arms_the_magic_packet_and_resume_programs_the_port_again() {
     assert_eq!(set_wol(token, 1), -95, "no link change");
     assert_eq!(send(token, &[1u8; 60]), 0);
 
+    let resets = with_port(token, |p| p.resets);
     // A pass that runs is waited for.
     state.rx_busy.store(true, Ordering::Release);
     assert_eq!(system_sleep(token, 1, 0), 1);
@@ -916,6 +924,10 @@ fn a_sleep_arms_the_magic_packet_and_resume_programs_the_port_again() {
     assert_eq!(send(token, &[2u8; 60]), -100);
     assert_eq!(set_wol(token, 0), -16);
     let rings = with_port(token, |p| {
+        // `ixgbe_down`.
+        assert!(p.resets > resets);
+        assert_eq!(p.reg(IXGBE_DMATXCTL) & IXGBE_DMATXCTL_TE, 0);
+        assert_eq!(p.reg(IXGBE_FCTRL) & IXGBE_FCTRL_UPE, 0);
         assert_eq!(p.reg(IXGBE_WUFC), IXGBE_WUFC_MAG);
         assert_eq!(p.reg(IXGBE_WUC), IXGBE_WUC_PME_EN);
         assert_eq!(p.reg(IXGBE_RXCTRL) & IXGBE_RXCTRL_RXEN, 0);

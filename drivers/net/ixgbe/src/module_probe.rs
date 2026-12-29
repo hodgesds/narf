@@ -43,9 +43,9 @@
 //! - MAXFRS, SRRCTL.BSIZEPKT and the 2-KiB receive buffers derive from one
 //!   MTU, the way `mtu::mtu_transition` derives them for the built-in path.
 //!
-//! A system sleep stops the port with the built-in suspend plan
-//! (`pm::suspend_plan`), which arms the filters that ethtool chose
-//! (`ixgbe_set_wol`), and `pm::suspend_link`, which turns off the optics and
+//! A system sleep stops the queues and resets the MAC as `ixgbe_down` does
+//! (`link::stop_queues`). Then `pm::set_wake` arms the filters that ethtool chose
+//! (`ixgbe_set_wol`), and `pm::suspend_link` turns off the optics and
 //! the PHY of a port that does not wake; resume resets the MAC and runs the program of the probe
 //! again with empty rings (`ixgbe_resume`).
 //!
@@ -1277,9 +1277,22 @@ fn suspend(state: &DeviceState, bank: &mut Bar0) -> i32 {
     let stopped = state.with_link(|ctx| {
         let filters = wol::WolConfig::from_wolopts(state.wolopts.load(Ordering::Acquire))
             .filter(|filters| filters.wufc_word() != 0);
-        mask_all(bank);
-        pm::suspend_plan(bank, filters);
         ctx.info.wol_enabled = filters.is_some();
+        // Without SR-IOV or RSS the port has one queue each way.
+        let queues = queues::QueueConfig::single();
+        let dev = bank.dev;
+        link::run_sync(link::stop_queues(
+            &mut *bank,
+            &mut link::BusyDelay,
+            &mut KabiPciCfg { dev },
+            &queues,
+        ));
+        // As in Linux, a reset that fails stops no sleep: the resume resets
+        // again.
+        if reset_mac(bank, ctx).is_err() {
+            log("ixgbe(.ko): no reset for the sleep\n");
+        }
+        pm::set_wake(bank, filters);
         link::run_sync(pm::suspend_link(
             &mut *bank,
             &mut link::BusyDelay,
@@ -1325,28 +1338,11 @@ fn resume(state: &DeviceState, bank: &mut Bar0) -> i32 {
 }
 
 fn restart(state: &DeviceState, bank: &mut Bar0, ctx: &mut LinkCtx) -> Result<(), i32> {
-    let dev = bank.dev;
     wol::WolConfig::disarm(bank);
     mask_all(bank);
-    let args = link::ResetArgs {
-        multispeed: ctx.state.sfp.is_some_and(|module| module.multispeed),
-        phy: ctx.state.phy,
-        reset_if_overtemp: false,
-    };
-    link::run_sync(link::reset_mac_with(
-        &mut *bank,
-        &mut link::BusyDelay,
-        &mut KabiPciCfg { dev },
-        &mut ctx.info,
-        args,
-    ))
-    .map_err(|_| -5)?;
-    mask_all(bank);
+    reset_mac(bank, ctx)?;
     bank.set_bits(hw::REG_CTRL_EXT, CTRL_EXT_DRV_LOAD | CTRL_EXT_NS_DIS);
-    // `ixgbe_set_rar_generic`.
-    bank.write32(REG_RAL0, ctx.rar0.0);
-    bank.write32(REG_RAH0, ctx.rar0.1);
-    empty_rings(state, dev)?;
+    empty_rings(state, bank.dev)?;
     configure_datapath(state, bank, ctx.info.kind)?;
     ctx.state.relink(&ctx.info);
     arm_interrupts(state, bank, ctx);
@@ -1354,6 +1350,29 @@ fn restart(state: &DeviceState, bank: &mut Bar0, ctx: &mut LinkCtx) -> Result<()
         return Err(-5);
     }
     Ok(())
+}
+
+/// Reset the MAC of a port that ran, mask it and give it its address back
+/// (`ixgbe_reset`).
+fn reset_mac(bank: &mut Bar0, ctx: &mut LinkCtx) -> Result<(), i32> {
+    let dev = bank.dev;
+    let args = link::ResetArgs {
+        multispeed: ctx.state.sfp.is_some_and(|module| module.multispeed),
+        phy: ctx.state.phy,
+        reset_if_overtemp: false,
+    };
+    let reset = link::run_sync(link::reset_mac_with(
+        &mut *bank,
+        &mut link::BusyDelay,
+        &mut KabiPciCfg { dev },
+        &mut ctx.info,
+        args,
+    ));
+    mask_all(bank);
+    // `ixgbe_set_rar_generic`.
+    bank.write32(REG_RAL0, ctx.rar0.0);
+    bank.write32(REG_RAH0, ctx.rar0.1);
+    reset.map_err(|_| -5)
 }
 
 /// Register the 82599/X540 matches through the kernel ABI. X550, X550EM

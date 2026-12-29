@@ -1387,7 +1387,7 @@ kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_wol_ipav);
 // ── PM fixtures (commit 5) ───────────────────────────────────────
 
 fn smoke_ixgbe_pm_plans() -> TestResult {
-    use super::pm::{detach_plan, resume_rebuild_plan, suspend_plan};
+    use super::pm::{detach_plan, resume_rebuild_plan, set_wake};
     use super::queues::{rx_queue_regs, tx_queue_regs, QueueConfig, RegBank};
     use super::wol::WolConfig;
     use super::{RXDCTL_ENABLE, TXDCTL_ENABLE};
@@ -1404,18 +1404,21 @@ fn smoke_ixgbe_pm_plans() -> TestResult {
     bank.set_bits(rx.rxdctl, RXDCTL_ENABLE);
     bank.set_bits(0x03000, 1);
     bank.set_bits(0x00018, 1 << 28);
-    suspend_plan(&mut bank, None);
+    detach_plan(&mut bank);
     if bank.read32(0x00888) != 0xFFFF_FFFF {
-        return TestResult::Fail("suspend did not mask interrupts");
+        return TestResult::Fail("detach did not mask interrupts");
     }
     if bank.read32(0x03000) & 1 != 0 {
-        return TestResult::Fail("suspend did not clear RXEN");
+        return TestResult::Fail("detach did not clear RXEN");
     }
     if bank.read32(tx.txdctl) & TXDCTL_ENABLE != 0 || bank.read32(rx.rxdctl) & RXDCTL_ENABLE != 0 {
-        return TestResult::Fail("suspend did not disable queues");
+        return TestResult::Fail("detach did not disable queues");
     }
     if bank.read32(0x05808) != 0 {
-        return TestResult::Fail("suspend without WoL left filters armed");
+        return TestResult::Fail("detach left filters armed");
+    }
+    if bank.read32(0x00018) & (1 << 28) != 0 {
+        return TestResult::Fail("detach did not clear DRV_LOAD");
     }
     if resume_rebuild_plan(
         &mut bank,
@@ -1435,17 +1438,17 @@ fn smoke_ixgbe_pm_plans() -> TestResult {
     {
         return TestResult::Fail("resume did not re-enable datapath");
     }
-    // Suspend with WoL, then detach extras.
-    suspend_plan(&mut bank, Some(WolConfig::magic_only()));
+    set_wake(&mut bank, Some(WolConfig::magic_only()));
     if bank.read32(0x05808) != 0x2 || bank.read32(0x05800) & (1 << 1) == 0 {
         return TestResult::Fail("suspend with WoL did not arm");
     }
-    if bank.read32(0) & 0x4 == 0 || bank.read32(super::REG_FCTRL) & super::FCTRL_MPE == 0 {
-        return TestResult::Fail("suspend with WoL: no GIO_DIS, or no multicast");
+    // BAM, DPF, PMCF and MPE.
+    if bank.read32(0) & 0x4 == 0 || bank.read32(super::REG_FCTRL) != 0x3500 {
+        return TestResult::Fail("suspend with WoL: no GIO_DIS, or a wrong filter");
     }
-    detach_plan(&mut bank);
-    if bank.read32(0x00018) & (1 << 28) != 0 {
-        return TestResult::Fail("detach did not clear DRV_LOAD");
+    set_wake(&mut bank, None);
+    if bank.read32(0x05808) != 0 || bank.read32(0x05800) & (1 << 1) != 0 {
+        return TestResult::Fail("suspend without WoL left filters armed");
     }
     TestResult::Pass
 }
@@ -7431,6 +7434,14 @@ fn smoke_ixgbe_sleep_arms_what_ethtool_set() -> TestResult {
     }
     // SAFETY: fixture-owned fake MMIO.
     let read = |reg| unsafe { device.mmio.read32(reg) };
+    // `ixgbe_down` reset the MAC, so the link has to be set up again, and the
+    // DMA engine does not run.
+    if !device.relink.load(core::sync::atomic::Ordering::Relaxed)
+        || read(super::link::REG_DMATXCTL) & super::link::DMATXCTL_TE != 0
+        || read(super::REG_FCTRL) != 0x3500
+    {
+        return TestResult::Fail("the sleep did not reset the MAC");
+    }
     // WUFC: MAG, EX and MC; WUC: PME_EN.
     if (read(REG_WUFC), read(REG_WUC) & 2) != (0xE, 2) {
         return TestResult::Fail("the sleep did not arm the filters of ethtool");

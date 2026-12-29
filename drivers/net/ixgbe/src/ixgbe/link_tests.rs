@@ -2607,6 +2607,98 @@ fn smoke_ixgbe_82599_link_in_a_sleep() -> TestResult {
 }
 kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_82599_link_in_a_sleep);
 
+/// `ixgbe_down`: the receiver, the interrupts, the transmitter, then the reset.
+/// The wake-up filters come after it, as it takes them away.
+fn smoke_ixgbe_sleep_resets_the_mac() -> TestResult {
+    use super::queues::QueueConfig;
+    use super::{pm, wol, REG_CTRL, REG_FCTRL, TXDCTL_ENABLE};
+    let queues = QueueConfig {
+        num_tx: 2,
+        num_rx: 2,
+        ring_len: 32,
+    };
+    let (Some(rx), Some(tx)) = (rx_queue_regs(1), tx_queue_regs(1)) else {
+        return TestResult::Fail("no second queue");
+    };
+    let (mut hw, mut info) = sfp_port(0);
+    for (reg, value) in [
+        (REG_LINKS, LINKS_UP),
+        (REG_RXCTRL, RXCTRL_RXEN),
+        (rx.rxdctl, RXDCTL_ENABLE | 7),
+        (tx.txdctl, TXDCTL_ENABLE | 7),
+        (link::REG_DMATXCTL, link::DMATXCTL_TE),
+    ] {
+        hw.set(reg, value);
+    }
+    hw.writes.clear();
+    hw.ctrl_writes.clear();
+    let wake = Some(wol::WolConfig::magic_only());
+    link::run_sync(link::stop_queues(
+        &mut hw,
+        &mut NoDelay,
+        &mut link::NoPciCfg,
+        &queues,
+    ));
+    if link::run_sync(link::reset_mac(&mut hw, &mut NoDelay, &mut info, false)).is_err() {
+        return TestResult::Fail("no reset");
+    }
+    pm::set_wake(&mut hw, wake);
+
+    let first = |reg: u64, want: &dyn Fn(u32) -> bool| hw.first_write(reg, want);
+    let steps = [
+        first(REG_RXCTRL, &|v| v & RXCTRL_RXEN == 0),
+        first(rx.rxdctl, &|v| v == link::RXDCTL_SWFLSH | 7),
+        first(REG_EIMC, &|v| v == u32::MAX),
+        first(tx.txdctl, &|v| v == link::TXDCTL_SWFLSH),
+        first(link::REG_DMATXCTL, &|v| v & link::DMATXCTL_TE == 0),
+        first(REG_CTRL, &|v| v & link::CTRL_RST != 0),
+        first(REG_FCTRL, &|v| v == 0x3500),
+        first(wol::REG_WUFC, &|v| v == 2),
+    ];
+    if steps.iter().any(Option::is_none) || !steps.is_sorted() {
+        return TestResult::Fail("not the order of ixgbe_down");
+    }
+
+    // A queue that never stops is waited for 100 us, if the bus lets a read take
+    // no longer.
+    struct Stuck;
+    impl RegBank for Stuck {
+        fn read32(&self, _: u64) -> u32 {
+            u32::MAX
+        }
+        fn write32(&mut self, _: u64, _: u32) {}
+    }
+    struct Timeout;
+    impl link::PciCfg for Timeout {
+        fn read16(&mut self, _: u16) -> Option<u16> {
+            Some(link::PCIDEVCTRL2_50_100US)
+        }
+    }
+    #[derive(Default)]
+    struct Waited(u32);
+    impl Delay for Waited {
+        fn udelay(&mut self, us: u32) {
+            self.0 += us;
+        }
+        fn msleep(&mut self, ms: u32) -> impl Future<Output = ()> + Send {
+            self.0 += ms * 1000;
+            core::future::ready(())
+        }
+    }
+    let mut waited = Waited::default();
+    link::run_sync(link::stop_queues(
+        &mut Stuck,
+        &mut waited,
+        &mut Timeout,
+        &queues,
+    ));
+    if waited.0 != 200 {
+        return TestResult::Fail("wrong wait for the queues");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_sleep_resets_the_mac);
+
 /// `ixgbe_set_copper_phy_power` on the X540 and the X550.
 fn smoke_ixgbe_copper_phy_in_a_sleep() -> TestResult {
     let low = |hw: &Hw| {

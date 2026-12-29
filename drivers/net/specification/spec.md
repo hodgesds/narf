@@ -1354,8 +1354,10 @@ The two sets partition the built-in match table; the
 none is in neither. The x86_64 release kernel selects the feature and
 `packaging/release-modules.toml` autoloads `ixgbe.ko`. The module sleeps with
 `ixgbe/pm.rs` and `ixgbe/wol.rs` of the built-in driver, the optics, link and
-PHY included, resets the MAC on
-resume and runs the program of its probe again with empty rings.
+PHY included. As `ixgbe_down` does, both builds stop the queues
+(`link::stop_queues`) and reset the MAC on the way into the sleep, before the
+wake-up filters are armed. On resume the module resets the MAC again and runs
+the program of its probe with empty rings.
 
 ### Wired module bring-up (atl1c)
 

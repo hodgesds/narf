@@ -1223,6 +1223,12 @@ impl link::PciCfg for BusPciCfg<'_> {
     }
 }
 
+/// The config space of the function, if the driver keeps the right to it.
+fn bus_pci_cfg(auth: &Option<(BusDevice, Cap<BusDeviceCap, Write>)>) -> Option<BusPciCfg<'_>> {
+    let (device, cap) = auth.as_ref()?;
+    Some(BusPciCfg { cap, device })
+}
+
 impl core::fmt::Debug for Ixgbe {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("Ixgbe")
@@ -3204,27 +3210,19 @@ impl Ixgbe {
         Ok(eee::lpi_status_read(&bank))
     }
 
-    /// Suspend: quiesce the datapath (mask interrupts, RXEN off,
-    /// queue 0 disabled, wake status cleared) and arm WoL if
+    /// Suspend (`__ixgbe_shutdown`): stop the queues and reset the MAC, so
+    /// that no ring address stays in it (`ixgbe_down`), then arm WoL if
     /// given. The platform PM layer owns the PCI D-state step.
     pub fn suspend(&self, wol_cfg: Option<wol::WolConfig>) -> Result<(), IxgbeError> {
-        if let Some(cfg) = wol_cfg {
-            if !wol::wol_allowed(
+        if wol_cfg.is_some()
+            && !wol::wol_allowed(
                 self.did,
                 self.subsystem_id,
                 self.lan_id,
                 *self.wol_board_cap.lock(),
-            ) {
-                return Err(IxgbeError::UnsupportedDevice);
-            }
-            self.vfs_down();
-            let mut bank = queues::MmioBank::new(&self.mmio);
-            pm::suspend_plan(&mut bank, Some(cfg));
-            *self.wol_armed.lock() = Some(cfg);
-        } else {
-            self.vfs_down();
-            let mut bank = queues::MmioBank::new(&self.mmio);
-            pm::suspend_plan(&mut bank, None);
+            )
+        {
+            return Err(IxgbeError::UnsupportedDevice);
         }
         *self.quiesced.lock() = true;
         // The link task may still be in a step; the registers do not
@@ -3233,12 +3231,32 @@ impl Ixgbe {
             || !self.link_busy.load(Ordering::SeqCst),
             narf_time::Deadline::after_ms(500),
         );
+        self.vfs_down();
+        let auth = *self.sriov_auth.lock();
+        let mut bank = queues::MmioBank::new(&self.mmio);
+        link::run_sync(link::stop_queues(
+            &mut bank,
+            &mut link::BusyDelay,
+            &mut bus_pci_cfg(&auth),
+            &self.queue_config,
+        ));
+        // As in Linux, a reset that fails stops no sleep: the resume resets
+        // again.
+        if let Err(e) = self.reset_mac() {
+            narf_console::klog!("ixgbe {}: no reset for the sleep: {:?}", self.ifname(), e);
+        }
+        bank.write32(REG_EIMC, 0xFFFF_FFFF);
+        self.set_station_address();
+        pm::set_wake(&mut bank, wol_cfg);
+        if wol_cfg.is_some() {
+            *self.wol_armed.lock() = wol_cfg;
+        }
         self.suspend_phy(wol_cfg.is_some());
         // The interrupt sources are masked: snapshot and mask the
         // link vector's MSI-X entry for the D-state change.
         let irq = self.link_irq.lock().take();
         if let Some(mut irq) = irq {
-            // SAFETY: suspend_plan masked every cause (EIMC); the
+            // SAFETY: every cause is masked (EIMC); the
             // table belongs to this function.
             irq.saved = unsafe { irq.table.save_power_state() }.ok();
             *self.link_irq.lock() = Some(irq);
@@ -3416,6 +3434,43 @@ impl Ixgbe {
         result
     }
 
+    /// Reset the MAC of a running port with what is known of its link. The
+    /// link task sets the link up again.
+    fn reset_mac(&self) -> Result<(), IxgbeError> {
+        let mut info = *self.mac_info.lock();
+        let args = {
+            let st = self.link_state.lock();
+            link::ResetArgs {
+                multispeed: st.sfp.is_some_and(|m| m.multispeed),
+                phy: st.phy,
+                reset_if_overtemp: false,
+            }
+        };
+        let auth = *self.sriov_auth.lock();
+        let result = link::run_sync(link::reset_mac_with(
+            &mut queues::MmioBank::new(&self.mmio),
+            &mut link::BusyDelay,
+            &mut bus_pci_cfg(&auth),
+            &mut info,
+            args,
+        ));
+        *self.mac_info.lock() = info;
+        self.relink.store(true, Ordering::Release);
+        result.map_err(link_reset_error)
+    }
+
+    /// Program the recorded MAC address (`ixgbe_mac_set_default_filter`).
+    fn set_station_address(&self) {
+        let mac = &self.mac;
+        let ral = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
+        let rah = u32::from(u16::from_le_bytes([mac[4], mac[5]])) | RAH_AV;
+        // SAFETY: identity-mapped MMIO.
+        unsafe {
+            self.mmio.write32(REG_RAL0, ral);
+            self.mmio.write32(REG_RAH0, rah);
+        }
+    }
+
     fn recover_inner(&self) -> Result<(), IxgbeError> {
         // Fail-closed preamble (same as `resume`): every
         // validation runs before any register or ring memory is
@@ -3466,41 +3521,7 @@ impl Ixgbe {
         // with the saved-AUTOC restore, or LRST|RST for other MACs.
         // The SFP+ init sequence, laser, and PHY setup are gone after
         // it; `relink` has the link task redo them.
-        {
-            let mut info = *self.mac_info.lock();
-            let args = {
-                let st = self.link_state.lock();
-                link::ResetArgs {
-                    multispeed: st.sfp.is_some_and(|m| m.multispeed),
-                    phy: st.phy,
-                    reset_if_overtemp: false,
-                }
-            };
-            let auth = *self.sriov_auth.lock();
-            let mut bank = queues::MmioBank::new(&self.mmio);
-            let r = match auth {
-                Some((device, cap)) => link::run_sync(link::reset_mac_with(
-                    &mut bank,
-                    &mut link::BusyDelay,
-                    &mut BusPciCfg {
-                        cap: &cap,
-                        device: &device,
-                    },
-                    &mut info,
-                    args,
-                )),
-                None => link::run_sync(link::reset_mac_with(
-                    &mut bank,
-                    &mut link::BusyDelay,
-                    &mut link::NoPciCfg,
-                    &mut info,
-                    args,
-                )),
-            };
-            *self.mac_info.lock() = info;
-            self.relink.store(true, Ordering::Release);
-            r.map_err(link_reset_error)?;
-        }
+        self.reset_mac()?;
         // 3. Re-mask after reset, tell firmware the OS driver is
         // still loaded, and restore the datapath bits (bring-up steps
         // 3 + 5).
@@ -3551,16 +3572,7 @@ impl Ixgbe {
         // The reset may have cleared RAR0; the write is idempotent
         // either way (same encoding as `read_mac_from_rar` decodes,
         // plus the address-valid bit).
-        let ral = (self.mac[0] as u32)
-            | ((self.mac[1] as u32) << 8)
-            | ((self.mac[2] as u32) << 16)
-            | ((self.mac[3] as u32) << 24);
-        let rah = (self.mac[4] as u32) | ((self.mac[5] as u32) << 8) | RAH_AV;
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            self.mmio.write32(REG_RAL0, ral);
-            self.mmio.write32(REG_RAH0, rah);
-        }
+        self.set_station_address();
         // 7. Reprogram rings + enables, one entry per queue, and
         // restore the bring-up receive filter + master enable
         // (resume step 3).
