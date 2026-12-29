@@ -29,6 +29,7 @@ use super::udp_demux::{copies4, lookup4, Arrival, BindView, DgramMap};
 use super::*;
 use narf_net::netlink_diag::UserUdpPlace;
 use narf_net::route::SocketFlow;
+use narf_net::udp_rx::UdpSum;
 
 /// `sk_shutdown` bits (`include/net/sock.h`: `RCV_SHUTDOWN`, `SEND_SHUTDOWN`).
 pub(crate) const RCV_SHUTDOWN: u8 = 1;
@@ -409,12 +410,21 @@ pub(super) fn udp_gso_send_check(
 
 /// Queue the datagram `payload` from `peer` on `sock`, or drop it when the
 /// receive buffer is full or there is no memory for it. An AF_INET6 socket has
-/// its addresses v4-mapped.
+/// its addresses v4-mapped. `sum` is what is known of its checksum.
 ///
 /// `__udp_enqueue_schedule_skb` (`net/ipv4/udp.c:1527`) drops the ARRIVING
 /// datagram once `sk_rmem_alloc > sk_rcvbuf` — checked before charging, so
 /// one datagram always fits — and keeps everything already queued.
-fn enqueue(sock: &SocketFile, peer: (u32, u16), rx: super::Inet4RxInfo, payload: Vec<u8>) {
+fn enqueue(
+    sock: &SocketFile,
+    peer: (u32, u16),
+    rx: super::Inet4RxInfo,
+    payload: Vec<u8>,
+    mut sum: UdpSum,
+) {
+    if !sock.takes_sum(&mut sum, &payload, false) {
+        return;
+    }
     let rcvbuf = sock.options.lock().rcvbuf as usize;
     let charge = payload.len() + DGRAM_TRUESIZE_OVERHEAD;
     let mut st = sock.state.lock();
@@ -432,13 +442,15 @@ fn enqueue(sock: &SocketFile, peer: (u32, u16), rx: super::Inet4RxInfo, payload:
                 fds: Default::default(),
                 _wmem: None,
                 inet4_rx: Some(rx),
+                sum,
             });
         }
         SocketState::Inet6Dgram { inbox, rmem, .. } => {
-            if !rmem.queue(charge, rcvbuf, false) {
+            let packet = inet6_dgram::packet_of_inet(peer, rx, payload, sum);
+            if !rmem.queue(packet.truesize(), rcvbuf, false) {
                 return;
             }
-            inbox.push_back(inet6_dgram::packet_of_inet(peer, rx, payload));
+            inbox.push_back(packet);
         }
         _ => return,
     }
@@ -465,7 +477,7 @@ fn enqueue_local(
     match gso {
         Some(gso) if !sock.options.lock().ext.udp_gro => {
             for chunk in narf_net::udp_gso::segment_payload(payload, usize::from(gso)) {
-                enqueue(sock, peer, rx, chunk.to_vec());
+                enqueue(sock, peer, rx, chunk.to_vec(), UdpSum::Right);
             }
         }
         _ => {
@@ -475,6 +487,7 @@ fn enqueue_local(
                 peer,
                 super::Inet4RxInfo { gso_size, ..rx },
                 payload.to_vec(),
+                UdpSum::Right,
             );
         }
     }
@@ -547,7 +560,7 @@ pub(super) fn deliver_wire(
         let targets = copies4(&packet);
         for t in &targets {
             t.udp_save_rxhash();
-            enqueue(t, peer, rx, payload.to_vec());
+            enqueue(t, peer, rx, payload.to_vec(), meta.sum);
         }
         return !targets.is_empty();
     }
@@ -555,7 +568,7 @@ pub(super) fn deliver_wire(
         return false;
     };
     sock.udp_save_rxhash();
-    enqueue(&sock, peer, rx, payload.to_vec());
+    enqueue(&sock, peer, rx, payload.to_vec(), meta.sum);
     // Consumed even when the receive buffer dropped it: a socket owns the
     // port, so the net layer must not treat the datagram as unclaimed.
     true
@@ -961,6 +974,15 @@ impl SocketFile {
     /// The rest of `udp_sendmsg`, once it has the addresses: for an AF_INET
     /// socket, and for an AF_INET6 one that sends to an IPv4 address.
     pub(super) fn udp_sendmsg4(self: &Arc<Self>, buf: &[u8], send: Inet4Send) -> SocketOpResult {
+        let sent = self.udp_send4(buf, send);
+        if matches!(sent, SocketOpResult::Ok(_)) {
+            narf_net::udp_rx::datagram_sent(self.net_ns_id());
+        }
+        sent
+    }
+
+    /// [`Self::udp_sendmsg4`], but for its counter.
+    fn udp_send4(self: &Arc<Self>, buf: &[u8], send: Inet4Send) -> SocketOpResult {
         let ns = self.net_ns_id();
         let Inet4Send {
             local: (bound_addr, local_port),
@@ -1268,6 +1290,7 @@ impl SocketFile {
             ttl: ip_ttl,
             tos: ip_tos.min(255) as u8,
             options: Default::default(),
+            sum: Default::default(),
         };
         match lookup4(&looped, Some((meta, buf))) {
             Some(d) => {
@@ -1297,6 +1320,7 @@ impl SocketFile {
                 // that destination (`net/ipv4/udp.c:802-808`; the code's
                 // errno is `icmp_err_convert[ICMP_PORT_UNREACH]`,
                 // `net/ipv4/icmp.c:134`). The send itself succeeds.
+                narf_net::udp_rx::datagram_unclaimed(ns);
                 if connected == Some(dest) {
                     self.set_pending_error(SockError::ConnectionRefused);
                     self.dgram_readiness.notify(narf_filesystem::POLL_ERR);
@@ -1595,9 +1619,18 @@ impl SocketFile {
             return SocketOpResult::Err(e);
         }
         let peek = flags & MSG_PEEK != 0;
-        {
+        loop {
             let mut st = self.state.lock();
             if let SocketState::InetDgram { inbox, rmem, .. } = &mut *st {
+                if let Some(wrong) = udp_rcv::take_wrong(inbox, rmem) {
+                    if inbox.is_empty() {
+                        self.dgram_readiness.set(0, narf_filesystem::POLL_IN);
+                    }
+                    drop(st);
+                    drop(wrong);
+                    self.dropped_at_the_read(false);
+                    continue;
+                }
                 if let Some(front) = inbox.front() {
                     let full_len = front.payload.len();
                     let n = core::cmp::min(buf.len(), full_len);
@@ -1613,6 +1646,7 @@ impl SocketFile {
                         if inbox.is_empty() {
                             self.dgram_readiness.set(0, narf_filesystem::POLL_IN);
                         }
+                        narf_net::udp_rx::datagram_read(self.net_ns_id());
                     }
                     // `copied < ulen` sets MSG_TRUNC and `flags & MSG_TRUNC`
                     // returns the datagram's real length
@@ -1628,6 +1662,7 @@ impl SocketFile {
                     return SocketOpResult::Received { n, peer };
                 }
             }
+            break;
         }
         // Empty queue. After SHUT_RD the wait returns 0 instead of blocking
         // (`__skb_wait_for_more_packets`, `net/core/datagram.c:104-105`);

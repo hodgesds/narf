@@ -96,6 +96,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     icmp_limit::remove_namespace(net_ns_id);
     icmp_mib::remove_namespace(net_ns_id);
     ip_unknown::remove_namespace(net_ns_id);
+    udp_rx::remove_namespace(net_ns_id);
     ip_fragment::remove_namespace(net_ns_id);
     sk_mem::remove_namespace(net_ns_id);
     ip_output::remove_namespace(net_ns_id);
@@ -317,6 +318,9 @@ pub mod tun_pi;
 pub mod txq;
 pub mod udp_cork;
 pub mod udp_gso;
+pub mod udp_rx;
+#[cfg(any(test, feature = "kernel-test"))]
+mod udp_rx_tests;
 pub mod udp_sock;
 pub mod unix_park;
 pub mod urgent_state;

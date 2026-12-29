@@ -3700,10 +3700,19 @@ a packet writes nothing that CPUs share.
 (`mib_in`: `RcvbufErrors`, `MemErrors`), under UDP or, with `ipv6`, UDPv6: that
 goes by the datagram, not by the family of the socket. ICMP and raw sockets have `SO_RCVBUF`
 alone, as `ping_prot` and `raw_prot`.
-`mib_in` has what UDP over IPv4 refuses as it arrives too: a wrong checksum counts in
-`InCsumErrors` and `InErrors`, a datagram shorter than it says in `InErrors`, each in its
-namespace. LINUX-GAP: both families check the checksum as a datagram arrives and not as it
-is read, so one with a wrong checksum never waits for its reader.
+
+`udp_rx` is `udp_rcv` of IPv4 and what both families share of it. The checksum of a datagram of
+up to 76 bytes (`CHECKSUM_BREAK`) is looked at as it arrives. A longer one goes on with what is
+known of its checksum, `RxIpMeta::sum`: `UdpSum::Right`, or `UdpSum::Unknown` with the sum of
+its headers. The socket layer queues it so and charges it to `SO_RCVBUF`; `UdpSum::is_right`
+looks at the rest when a program reads it. Before that it is looked at for a tunnel, a socket of
+the kernel, a socket with a filter, and for a datagram whose port nobody has. A wrong one counts
+in `InCsumErrors` and `InErrors` of its family (`checksum_is_wrong`), one shorter than it says
+in `InErrors`. `udp_rx::mib_in` has the counters of UDP over IPv4 for each namespace:
+`InDatagrams` when a program reads or a tunnel takes one, `OutDatagrams`, `NoPorts`, and
+`IgnoredMulti` for one to many that nobody wants. The sender of a right datagram for this host
+alone, to a port that nobody has, is told with an ICMP Port Unreachable
+(`ip_unknown::unreachable`).
 
 A TCP connection (`tcp::mem`) holds pages for the storage of its two buffers. A
 send without memory queues what fits, and up to `tcp_wmem[0]` in any case; a

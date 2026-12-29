@@ -444,6 +444,7 @@ pub(super) fn deliver(packet: &Received<'_>) -> bool {
             pkt_len: 0,
             inet4_rx: None,
             headers: headers.clone(),
+            sum: Default::default(),
         };
         *rx_bytes += received.truesize();
         inbox.push_back(received);

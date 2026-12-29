@@ -42,6 +42,7 @@ use crate::pkt::{
     ETH_HDR_LEN, IPV4_HDR_LEN, IP_PROTO_UDP,
 };
 use crate::pkt_udp::{UdpHeader, UDP_HDR_LEN};
+use crate::udp_rx::{Taken, UdpSum};
 
 /// Largest UDP payload an IPv4 datagram can carry: 65535 - 20 (IPv4 header)
 /// - 8 (UDP header). See the EMSGSIZE check in `udp_send_inner`.
@@ -1095,6 +1096,8 @@ pub struct RxIpMeta {
     pub tos: u8,
     /// The options of an IPv4 header (IP_RECVOPTS, IP_RETOPTS).
     pub options: crate::ip_options::RxOptions,
+    /// What is known of the checksum of the datagram.
+    pub sum: crate::udp_rx::UdpSum,
 }
 
 /// Deliver a received UDP datagram to matching socket(s).
@@ -1171,8 +1174,20 @@ pub fn deliver_in(
     meta: RxIpMeta,
     in_ifindex: u32,
 ) {
+    let _ = deliver_to(net_ns_id, src_ip, dst_ip, datagram, meta, in_ifindex);
+}
+
+/// [`deliver_in`] that tells who took the datagram.
+pub(crate) fn deliver_to(
+    net_ns_id: u64,
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    datagram: &[u8],
+    mut meta: RxIpMeta,
+    in_ifindex: u32,
+) -> Taken {
     if datagram.len() < UDP_HDR_LEN {
-        return;
+        return Taken::No;
     }
     let src_port = u16::from_be_bytes([datagram[0], datagram[1]]);
     let dst_port = u16::from_be_bytes([datagram[2], datagram[3]]);
@@ -1181,10 +1196,19 @@ pub fn deliver_in(
     // than what arrived, or smaller than the header, is a short packet and is
     // dropped; bytes past the length field (link-layer padding) are trimmed.
     if udp_len > datagram.len() || udp_len < UDP_HDR_LEN {
-        return;
+        return Taken::No;
     }
+    let payload = &datagram[UDP_HDR_LEN..udp_len];
     // `udp_queue_rcv_one_skb` → `encap_rcv`: a UDP tunnel socket (a
-    // `wireguard` device's) takes the datagram before the socket table.
+    // `wireguard` device's) takes the datagram before the socket table, after
+    // a look at its checksum.
+    let tunnel = || {
+        crate::wireguard::device::owns_udp_port(net_ns_id, dst_port)
+            || crate::vxlan::owns_udp_port(net_ns_id, dst_port)
+    };
+    if meta.sum != UdpSum::Right && tunnel() && !meta.sum.is_right(payload) {
+        return Taken::Wrong;
+    }
     if crate::wireguard::device::encap_rcv_v4(
         net_ns_id,
         src_ip,
@@ -1192,12 +1216,14 @@ pub fn deliver_in(
         &datagram[..udp_len],
         in_ifindex,
     ) {
-        return;
+        return Taken::ByTunnel;
     }
-    if crate::vxlan::encap_rcv_v4(net_ns_id, src_ip, dst_ip, &datagram[..udp_len], in_ifindex) {
-        return;
+    // `vxlan_rcv` drops what is for no network of its devices.
+    if crate::vxlan::encap_rcv_v4(net_ns_id, src_ip, dst_ip, &datagram[..udp_len], in_ifindex)
+        || crate::vxlan::owns_udp_port(net_ns_id, dst_port)
+    {
+        return Taken::ByTunnel;
     }
-    let payload = &datagram[UDP_HDR_LEN..udp_len];
 
     let src_addr = SocketAddrV4::new(src_ip, src_port);
 
@@ -1247,10 +1273,14 @@ pub fn deliver_in(
         // in the userspace crate with their own port table, so ask it
         // before the datagram is dropped — that table is the only place a
         // userspace `bind()` is recorded.
-        user_deliver(
+        let claimed = user_deliver(
             net_ns_id, &src_ip, src_port, &dst_ip, dst_port, payload, in_ifindex, meta,
         );
-        return;
+        return if claimed { Taken::Yes } else { Taken::No };
+    }
+    // What is read in the kernel is looked at as it arrives.
+    if !meta.sum.is_right(payload) {
+        return Taken::Wrong;
     }
 
     // SO_REUSEPORT: pick one by round-robin (Linux udp.c:1844).
@@ -1262,7 +1292,7 @@ pub fn deliver_in(
     let peer_opt = *sock.peer.lock();
     if let Some(peer) = peer_opt {
         if peer.ip != src_ip || peer.port != src_port {
-            return;
+            return Taken::Yes;
         }
         // `__udp_queue_rcv_skb`: `if (inet_sk(sk)->inet_daddr)
         // sock_rps_save_rxhash(sk, skb)`.
@@ -1281,10 +1311,10 @@ pub fn deliver_in(
     // queued: `__udp_enqueue_schedule_skb` (`net/ipv4/udp.c:1527`) checks
     // `if (rmem > rcvbuf) goto drop;` before charging the new skb.
     let mut q = sock.rx_queue.lock();
-    if q.len() >= opts.rcvbuf {
-        return;
+    if q.len() < opts.rcvbuf {
+        q.push_back(dg);
     }
-    q.push_back(dg);
+    Taken::Yes
 }
 
 /// Snapshot of one UDP socket's fields-of-interest, used to
@@ -1511,6 +1541,7 @@ fn smoke_udp_recv_loopback_inject() -> TestResult {
             ttl: 64,
             tos: 0,
             options: Default::default(),
+            sum: Default::default(),
         },
     );
 
@@ -1554,6 +1585,7 @@ fn smoke_udp_connected_mode_filters_peer() -> TestResult {
             ttl: 64,
             tos: 0,
             options: Default::default(),
+            sum: Default::default(),
         },
     );
 
@@ -1607,6 +1639,7 @@ fn smoke_udp_rcvbuf_full_drops_newest() -> TestResult {
                 ttl: 64,
                 tos: 0,
                 options: Default::default(),
+                sum: Default::default(),
             },
         );
     }
@@ -1645,6 +1678,7 @@ fn smoke_udp_large_datagram_under_mtu() -> TestResult {
             ttl: 64,
             tos: 0,
             options: Default::default(),
+            sum: Default::default(),
         },
     );
 
@@ -1693,6 +1727,7 @@ fn smoke_udp_reuseport_load_balance() -> TestResult {
                 ttl: 64,
                 tos: 0,
                 options: Default::default(),
+                sum: Default::default(),
             },
         );
     }
@@ -1745,6 +1780,7 @@ fn smoke_udp_deliver_accepts_large_datagram() -> TestResult {
             ttl: 64,
             tos: 0,
             options: Default::default(),
+            sum: Default::default(),
         },
     );
 
@@ -1819,6 +1855,7 @@ fn smoke_udp_deliver_validates_length_field() -> TestResult {
             ttl: 64,
             tos: 0,
             options: Default::default(),
+            sum: Default::default(),
         },
     );
     // Length field bigger than the segment: short packet, dropped.
@@ -1832,6 +1869,7 @@ fn smoke_udp_deliver_validates_length_field() -> TestResult {
             ttl: 64,
             tos: 0,
             options: Default::default(),
+            sum: Default::default(),
         },
     );
     // Length field smaller than the header: dropped.
@@ -1845,6 +1883,7 @@ fn smoke_udp_deliver_validates_length_field() -> TestResult {
             ttl: 64,
             tos: 0,
             options: Default::default(),
+            sum: Default::default(),
         },
     );
     if udp_recv(&sock, &mut buf) != Err(UdpError::WouldBlock) {
@@ -1862,6 +1901,7 @@ fn smoke_udp_deliver_validates_length_field() -> TestResult {
             ttl: 64,
             tos: 0,
             options: Default::default(),
+            sum: Default::default(),
         },
     );
     let r = udp_recv(&sock, &mut buf);
@@ -1888,6 +1928,7 @@ fn smoke_udp_recv_truncates_to_buffer() -> TestResult {
             ttl: 64,
             tos: 0,
             options: Default::default(),
+            sum: Default::default(),
         },
     );
     let mut small = [0u8; 4];
@@ -1920,6 +1961,7 @@ fn smoke_udp_disconnect_accepts_any_peer() -> TestResult {
             ttl: 64,
             tos: 0,
             options: Default::default(),
+            sum: Default::default(),
         },
     );
     deliver(
@@ -1930,6 +1972,7 @@ fn smoke_udp_disconnect_accepts_any_peer() -> TestResult {
             ttl: 64,
             tos: 0,
             options: Default::default(),
+            sum: Default::default(),
         },
     );
     let mut buf = [0u8; 4];
@@ -1944,6 +1987,7 @@ fn smoke_udp_disconnect_accepts_any_peer() -> TestResult {
             ttl: 64,
             tos: 0,
             options: Default::default(),
+            sum: Default::default(),
         },
     );
     let after = udp_recv(&sock, &mut buf);
@@ -2060,6 +2104,7 @@ fn smoke_udp_snapshot_rows() -> TestResult {
             ttl: 64,
             tos: 0,
             options: Default::default(),
+            sum: Default::default(),
         },
     );
     let connected = row(port);
@@ -2113,6 +2158,7 @@ fn smoke_udp_namespace_isolation() -> TestResult {
             ttl: 64,
             tos: 0,
             options: Default::default(),
+            sum: Default::default(),
         },
         0,
     );
@@ -2162,6 +2208,7 @@ fn smoke_udp_bindtodevice_rx_scoring() -> TestResult {
                 ttl: 64,
                 tos: 0,
                 options: Default::default(),
+                sum: Default::default(),
             },
             5,
         );
@@ -2177,6 +2224,7 @@ fn smoke_udp_bindtodevice_rx_scoring() -> TestResult {
             ttl: 64,
             tos: 0,
             options: Default::default(),
+            sum: Default::default(),
         },
         6,
     );

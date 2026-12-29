@@ -262,6 +262,13 @@ pub fn datagram_read(net_ns_id: u64) {
     count_udp(net_ns_id, Udp6::InDatagrams);
 }
 
+/// `csum_copy_err` of `udpv6_recvmsg`, and `csum_error`: the checksum of a datagram that has
+/// waited for its reader is wrong.
+pub(crate) fn checksum_is_wrong(net_ns_id: u64) {
+    count_udp(net_ns_id, Udp6::InCsumErrors);
+    count_udp(net_ns_id, Udp6::InErrors);
+}
+
 /// `udp_v6_send_skb`: a socket has sent a datagram to this host.
 pub fn datagram_looped(net_ns_id: u64) {
     count_udp(net_ns_id, Udp6::OutDatagrams);

@@ -310,6 +310,7 @@ fn receive(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8], alert: bool) ->
                 pkt_len: (narf_net::pkt::ETH_HDR_LEN + bytes.len()) as u32,
                 frag_max: narf_net::rx_headers::current().frag_max,
             }),
+            sum: Default::default(),
         });
         *rx_bytes += kept.len() + narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD;
         socket.dgram_readiness.set(narf_filesystem::POLL_IN, 0);

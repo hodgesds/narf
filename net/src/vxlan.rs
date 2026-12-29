@@ -827,6 +827,12 @@ fn vxlan_hard_start_xmit(
     .map_err(|_| ())
 }
 
+/// Whether a vxlan device of `net_ns_id` gets what comes to UDP `port`.
+pub(crate) fn owns_udp_port(net_ns_id: u64, port: u16) -> bool {
+    let is_its = |d: &VxlanDev| d.net_ns_id == net_ns_id && d.params.dst_port == port;
+    active() && DEVS.lock().iter().any(is_its)
+}
+
 /// `vxlan_rcv`: a UDP datagram for a vxlan port. Returns true when a
 /// vxlan device claimed it (matching namespace + dst port + VNI).
 pub fn encap_rcv_v4(

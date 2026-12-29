@@ -13728,6 +13728,7 @@ fn smoke_abi_socket_pktinfo_spec_dst_is_the_route_back() -> TestResult {
                     ttl: 255,
                     tos: 0,
                     options: Default::default(),
+                    sum: Default::default(),
                 },
             ) {
                 return Err("the group datagram arriving on B reached no socket");
@@ -15013,6 +15014,7 @@ fn smoke_abi_inet6_dgram_recvmsg_tclass_cmsg() -> TestResult {
                 ttl: 37,
                 tos: 0x2e,
                 options: Default::default(),
+                sum: Default::default(),
             },
         ) {
             Ok(())

@@ -471,6 +471,7 @@ fn smoke_e2e_udp_send_recv_loopback() -> TestResult {
             ttl: 64,
             tos: 0,
             options: Default::default(),
+            sum: Default::default(),
         },
     );
 
@@ -1126,6 +1127,7 @@ fn smoke_e2e_udp_reuseport_load_balance() -> TestResult {
                 ttl: 64,
                 tos: 0,
                 options: Default::default(),
+                sum: Default::default(),
             },
         );
     }
@@ -2126,8 +2128,6 @@ fn smoke_rx_gro_path_still_drops_bad_checksum() -> TestResult {
 kernel_test_in!("net/e2e", smoke_rx_gro_path_still_drops_bad_checksum);
 
 fn smoke_rx_udp_bad_checksum_dropped() -> TestResult {
-    use crate::tcp_stack::rx_csum::UDP_CSUM_ERRORS;
-    use ::core::sync::atomic::Ordering::Relaxed;
     const PORT: u16 = 17801;
     full_reset(CSUM_IFACE, CSUM_LOCAL_IP, CSUM_LOCAL_IP);
     // The frames come from the interface's own address.
@@ -2169,8 +2169,7 @@ fn smoke_rx_udp_bad_checksum_dropped() -> TestResult {
         Err(e) => return TestResult::Fail(e),
     }
     // A wrong nonzero checksum: dropped and counted.
-    let errs = UDP_CSUM_ERRORS.load(Relaxed);
-    let before = crate::sk_mem::mib_in(0);
+    let before = crate::udp_rx::mib_in(0);
     let mut bad = with_checksum();
     let last = bad.len() - 1;
     bad[last] ^= 0x5a;
@@ -2178,9 +2177,6 @@ fn smoke_rx_udp_bad_checksum_dropped() -> TestResult {
         Ok(false) => {}
         Ok(true) => return TestResult::Fail("a UDP datagram with a bad checksum was delivered"),
         Err(e) => return TestResult::Fail(e),
-    }
-    if UDP_CSUM_ERRORS.load(Relaxed) != errs + 1 {
-        return TestResult::Fail("a bad UDP checksum was not counted");
     }
     // One that says it is longer than it is: InErrors alone.
     let mut short = with_checksum();
@@ -2191,9 +2187,8 @@ fn smoke_rx_udp_bad_checksum_dropped() -> TestResult {
         Ok(true) => return TestResult::Fail("a UDP datagram that is cut short was delivered"),
         Err(e) => return TestResult::Fail(e),
     }
-    let after = crate::sk_mem::mib_in(0);
-    if after.udp4_csum_errors != before.udp4_csum_errors + 1
-        || after.udp4_refused != before.udp4_refused + 2
+    let after = crate::udp_rx::mib_in(0);
+    if after.in_csum_errors != before.in_csum_errors + 1 || after.in_errors != before.in_errors + 2
     {
         return TestResult::Fail("InCsumErrors and InErrors of UDP do not count what is refused");
     }

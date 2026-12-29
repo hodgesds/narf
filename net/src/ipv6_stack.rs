@@ -3325,7 +3325,7 @@ fn dispatch_l4(net_ns_id: u64, iface: &str, at: usize, err_ctx: Icmp6ErrorCtx<'_
     let meta = crate::udp_sock::RxIpMeta {
         ttl: ip.hop_limit,
         tos: ip.traffic_class,
-        options: Default::default(),
+        ..Default::default()
     };
     let (proto, l4) = (whole[err_ctx.nhoff], whole.get(at..).unwrap_or_default());
     let _received = crate::reuseport::received::packet(whole, at, proto);
@@ -3437,56 +3437,65 @@ fn handle_udp6(
     iface: &str,
     src_ip: [u8; 16],
     dst_ip: [u8; 16],
-    meta: crate::udp_sock::RxIpMeta,
+    mut meta: crate::udp_sock::RxIpMeta,
     datagram: &[u8],
     err_ctx: Icmp6ErrorCtx<'_>,
 ) -> bool {
+    use crate::udp_rx::{length_of, pseudo6, UdpSum};
     const UDP_HDR_LEN: usize = 8;
     let counters = mib::of(net_ns_id, iface);
-    if datagram.len() < UDP_HDR_LEN {
-        counters.udp(Udp6::InErrors);
-        return true;
-    }
-    let length = u16::from_be_bytes([datagram[4], datagram[5]]) as usize;
     // IPv6 UDP jumbograms use a zero length and require a Jumbo Payload
     // option. That extension is not accepted by this stack yet, so zero and
     // ordinary malformed lengths are silently discarded.
-    if length < UDP_HDR_LEN || length > datagram.len() {
+    let Some(length) = length_of(datagram) else {
         counters.udp(Udp6::InErrors);
         return true;
-    }
+    };
     let datagram = &datagram[..length];
+    let payload = &datagram[UDP_HDR_LEN..];
+    let wrong = || {
+        counters.udp(Udp6::InCsumErrors);
+        counters.udp(Udp6::InErrors);
+        true
+    };
     // Unlike IPv4, a zero UDP checksum is forbidden for IPv6 (RFC 8200 §8.1).
     // `udp6_csum_init`: `CHECKSUM_UNNECESSARY` skips the verification, not
     // the zero-checksum refusal (`udp6_csum_zero_error` runs first).
-    if datagram[6..8] == [0, 0]
-        || (!err_ctx.csum_unnecessary
-            && pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_UDP, datagram) != 0)
-    {
-        counters.udp(Udp6::InCsumErrors);
-        counters.udp(Udp6::InErrors);
-        return true;
-    }
+    let sum = if datagram[6..8] == [0, 0] {
+        None
+    } else if err_ctx.csum_unnecessary {
+        Some(UdpSum::Right)
+    } else {
+        UdpSum::init(pseudo6(src_ip, dst_ip, length), datagram)
+    };
+    let Some(mut sum) = sum else {
+        return wrong();
+    };
     let src_port = u16::from_be_bytes([datagram[0], datagram[1]]);
     let dst_port = u16::from_be_bytes([datagram[2], datagram[3]]);
     let ifindex = crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0);
-    // `encap_rcv` of a UDP tunnel socket (a `wireguard` device's).
+    // `encap_rcv` of a UDP tunnel socket (a `wireguard` device's), after a look at the
+    // checksum.
+    if sum != UdpSum::Right
+        && crate::wireguard::device::owns_udp_port(net_ns_id, dst_port)
+        && !sum.is_right(payload)
+    {
+        return wrong();
+    }
+    meta.sum = sum;
     if crate::wireguard::device::encap_rcv_v6(net_ns_id, src_ip, dst_ip, datagram, ifindex) {
         counters.udp(Udp6::InDatagrams);
         return true;
     }
     let delivered = crate::udp_sock::user_deliver(
-        net_ns_id,
-        &src_ip,
-        src_port,
-        &dst_ip,
-        dst_port,
-        &datagram[UDP_HDR_LEN..],
-        ifindex,
-        meta,
+        net_ns_id, &src_ip, src_port, &dst_ip, dst_port, payload, ifindex, meta,
     );
     // One that a socket has is counted when it is read.
     if !delivered {
+        // "No socket. Drop packet silently, if checksum is wrong".
+        if dst_ip[0] != 0xff && !sum.is_right(payload) {
+            return wrong();
+        }
         counters.udp(if dst_ip[0] == 0xff {
             // `__udp6_lib_mcast_deliver`.
             Udp6::IgnoredMulti

@@ -254,6 +254,13 @@ fn udp_encap_rcv(
     ty: u16,
 ) -> Option<bool> {
     let data = &pkt[uoff + 8..];
+    // UDP itself drops one that is shorter than it says.
+    crate::udp_rx::length_of(&pkt[uoff..])?;
+    // `udp_queue_rcv_one_skb`: "Verify checksum before giving to encap".
+    if !crate::udp_rx::encap_is_right(pkt, uoff) {
+        crate::udp_rx::checksum_is_wrong(n.net_ns_id, family == AF_INET6);
+        return Some(true);
+    }
     if data.len() == 1 && data[0] == 0xff {
         // NAT keepalive (RFC 3948 §2.3): eaten.
         return Some(true);

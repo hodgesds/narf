@@ -5271,6 +5271,12 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
   (broadcast without `SO_BROADCAST`), `EMSGSIZE` (payload > 65507), a pending
   socket error, `EPIPE` after `SHUT_WR` (no `SIGPIPE`). A broadcast is also
   delivered to every matching local listener.
+- The checksum of a datagram of more than 76 bytes from another host is looked at when it is
+  read (`socket/udp_rcv.rs`); until then it waits and is charged as any other. `recvmsg`, with
+  `MSG_PEEK` too, drops wrong ones and gives the next that is right (`udp_recvmsg`,
+  `udpv6_recvmsg`). So do `SIOCINQ` and, for a socket without `O_NONBLOCK`, `poll`
+  (`first_packet_length`), which count them for UDP of IPv4. For a socket with a filter it is
+  looked at on arrival.
 - Receive-side socket selection is `__udp4_lib_lookup`: exact-address sockets
   before wildcard ones, connected sockets only for their peer and outranking
   unconnected ones, device-bound sockets only for their device, ties to the

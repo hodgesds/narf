@@ -101,6 +101,9 @@ mod tcp_window;
 mod tstamp;
 mod udp_demux;
 mod udp_diag;
+mod udp_rcv;
+#[cfg(feature = "kernel-test")]
+mod udp_rcv_tests;
 pub(crate) mod ulp;
 pub(crate) mod xfrm;
 use accept_queue::{AcceptQueue, HalfOpen};
@@ -2345,6 +2348,8 @@ pub struct DgramPacket {
     /// What an AF_INET datagram's IPv4 receive control messages report.
     /// `None` for AF_UNIX.
     pub(crate) inet4_rx: Option<Inet4RxInfo>,
+    /// What is known of the checksum of one of UDP.
+    pub(crate) sum: narf_net::udp_rx::UdpSum,
 }
 
 /// The per-packet facts Linux's IPv4 receive control messages carry
@@ -2611,6 +2616,8 @@ struct DgramPacket6 {
     inet4_rx: Option<Inet4RxInfo>,
     /// What else control messages show of it.
     headers: narf_net::rx_headers::RxHeaders,
+    /// What is known of the checksum of one of UDP.
+    sum: narf_net::udp_rx::UdpSum,
 }
 
 impl DgramPacket6 {
@@ -6184,6 +6191,7 @@ impl FileOps for SocketFile {
         if self.domain == AF_BLUETOOTH {
             self.collect_hci_packets();
         }
+        self.check_before_poll();
         let bits = self.readiness_bits_for_state(&self.state.lock()) | error;
         self.ktls_poll_adjust(bits)
     }
@@ -7572,6 +7580,11 @@ impl SocketFile {
     pub(crate) fn inq_bytes(&self) -> usize {
         if self.is_ping() {
             return self.ping_socket().next_len().unwrap_or(0);
+        }
+        if self.is_inet_dgram() {
+            if let Some(len) = self.first_packet_length() {
+                return len;
+            }
         }
         if self.domain == AF_NETLINK {
             if let Some(packet) = self.netlink_user_inbox.lock().front() {
@@ -14128,6 +14141,7 @@ impl SocketFile {
                     fds,
                     _wmem: wmem,
                     inet4_rx: None,
+                    sum: Default::default(),
                 };
                 if let SocketState::UnixDgram { inbox, .. } = &mut *ds {
                     inbox.push_back(pkt);
@@ -17483,6 +17497,7 @@ fn smoke_siocinq_unix_dgram_reports_head_len() -> TestResult {
         fds: scm::QueuedRights::default(),
         _wmem: None,
         inet4_rx: None,
+        sum: Default::default(),
     });
     inbox.push_back(DgramPacket {
         peer_unix: None,
@@ -17493,6 +17508,7 @@ fn smoke_siocinq_unix_dgram_reports_head_len() -> TestResult {
         fds: scm::QueuedRights::default(),
         _wmem: None,
         inet4_rx: None,
+        sum: Default::default(),
     });
     *sock.state.lock() = SocketState::UnixDgram {
         addr: None,

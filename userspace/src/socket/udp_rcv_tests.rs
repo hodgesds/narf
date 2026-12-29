@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Related Linux source: net/ipv4/udp.c (udp_recvmsg, first_packet_length, udp_poll,
+// udp_queue_rcv_one_skb), net/ipv6/udp.c (udpv6_recvmsg).
+// Linux kernel credits: see LICENSES.md.
+
+//! What a program sees of UDP datagrams whose checksum nobody has looked at before they are
+//! read (`socket/udp_rcv.rs`), over IPv4, over IPv6, and over IPv4 to an AF_INET6 socket.
+
+use super::*;
+use narf_filesystem::POLL_IN;
+use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_net::udp_rx::UdpSum;
+use narf_net::udp_sock::RxIpMeta;
+
+type Outcome = Result<(), &'static str>;
+
+const RIGHT: &[u8] = b"the bytes of a datagram whose checksum is right";
+const WRONG: &[u8] = b"and of one whose checksum is not";
+const PEER_PORT: u16 = 4_000;
+const LOOPBACK6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+const PEER6: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x99];
+
+/// The family of a socket, and whether datagrams come to it over IPv6.
+type Kind = (u16, bool);
+const KINDS: [Kind; 3] = [(AF_INET, false), (AF_INET6, true), (AF_INET6, false)];
+
+/// `InCsumErrors` of UDP over IPv4 and over IPv6.
+fn errors() -> [u64; 2] {
+    let of_ipv6 = narf_net::ipv6::mib::render(0, None);
+    let of_ipv6 = of_ipv6
+        .lines()
+        .find_map(|line| line.strip_prefix("Udp6InCsumErrors"))
+        .and_then(|count| count.trim().parse().ok());
+    [
+        narf_net::udp_rx::mib_in(0).in_csum_errors,
+        of_ipv6.unwrap_or(0),
+    ]
+}
+
+/// A datagram with `payload` comes to `port`, and nobody has looked at its checksum.
+fn arrives((_, ipv6): Kind, port: u16, payload: &[u8], right: bool) -> Outcome {
+    let rest = !narf_net::pkt::ones_complement_sum(payload);
+    let meta = RxIpMeta {
+        ttl: 64,
+        sum: UdpSum::Unknown(if right { rest } else { rest ^ 0x0100 }),
+        ..Default::default()
+    };
+    let (src, dst): (&[u8], &[u8]) = match ipv6 {
+        true => (&PEER6, &LOOPBACK6),
+        false => (&[192, 0, 2, 9], &[127, 0, 0, 1]),
+    };
+    deliver_wire_datagram(0, src, PEER_PORT, dst, port, payload, 0, meta)
+        .then_some(())
+        .ok_or("a datagram came to no socket")
+}
+
+fn receive(socket: &Arc<SocketFile>, buf: &mut [u8], flags: u32) -> SocketOpResult {
+    socket.dispatch_op(SocketOp::Recv { buf, flags })
+}
+
+fn is_empty(socket: &Arc<SocketFile>) -> bool {
+    let mut buf = [0; 8];
+    matches!(
+        receive(socket, &mut buf, 0),
+        SocketOpResult::Err(SockError::WouldBlock)
+    )
+}
+
+/// What waits is charged to the receive buffer.
+fn charged(socket: &SocketFile) -> u32 {
+    let of_ipv4 = inet_dgram::snapshot_of(socket).map(|row| row.rx_queue);
+    let of_ipv6 = || inet6_dgram::snapshot_of(socket).map(|row| row.rx_queue);
+    of_ipv4.or_else(of_ipv6).unwrap_or(0)
+}
+
+/// Run `test` with a socket of each kind that is bound to a port from `port` on.
+fn with_each(port: u16, test: impl Fn(Kind, &Arc<SocketFile>, u16) -> Outcome) -> TestResult {
+    for (kind, port) in KINDS.into_iter().zip(port..) {
+        let socket = SocketFile::new(kind.0, SOCK_DGRAM);
+        let addr = match kind.0 {
+            AF_INET => make_sockaddr_in(0, port),
+            _ => make_sockaddr_in6([0; 16], port),
+        };
+        let outcome = match socket.dispatch_op(SocketOp::Bind { addr }) {
+            SocketOpResult::Ok(_) => test(kind, &socket, port),
+            _ => Err("no socket for the test"),
+        };
+        socket.unregister();
+        if let Err(why) = outcome {
+            return TestResult::Fail(why);
+        }
+    }
+    TestResult::Pass
+}
+
+/// `udp_recvmsg`, `udpv6_recvmsg`: wrong datagrams wait and are charged like others. A receive
+/// call drops them, whole or cut short, peeking or not, and gives the next one that is right.
+fn wrong_datagrams_go_when_they_are_read() -> TestResult {
+    with_each(31_981, |kind, socket, port| {
+        let mut wanted = errors();
+        for flags in [0, MSG_PEEK] {
+            for room in [RIGHT.len(), 5] {
+                arrives(kind, port, WRONG, false)?;
+                arrives(kind, port, RIGHT, true)?;
+                arrives(kind, port, WRONG, false)?;
+                if errors() != wanted || charged(socket) as usize <= RIGHT.len() + 2 * WRONG.len() {
+                    return Err("a wrong datagram does not wait, or is not charged");
+                }
+                let mut buf = [0; RIGHT.len()];
+                let (copied, len) = match receive(socket, &mut buf[..room], flags) {
+                    SocketOpResult::Received { n, .. } => (n, n),
+                    SocketOpResult::ReceivedTruncated {
+                        copied, full_len, ..
+                    } => (copied, full_len),
+                    _ => return Err("nothing was read behind a wrong datagram"),
+                };
+                if (copied, len) != (room, RIGHT.len()) || buf[..room] != RIGHT[..room] {
+                    return Err("what was read is not the datagram that is right");
+                }
+                let of = usize::from(kind.1);
+                wanted[of] += 1;
+                if errors() != wanted {
+                    return Err("a wrong datagram that a receive call drops is not counted");
+                }
+                let again = |buf: &mut [u8]| matches!(receive(socket, buf, 0), SocketOpResult::Received { n, .. } if n == RIGHT.len());
+                if flags == MSG_PEEK && !again(&mut buf) {
+                    return Err("a datagram that was peeked at is not there");
+                }
+                wanted[of] += 1;
+                if !is_empty(socket) || errors() != wanted || charged(socket) != 0 {
+                    return Err("the last wrong datagram stays, or its charge does");
+                }
+            }
+        }
+        if socket.dgram_readiness.mask() & POLL_IN != 0 {
+            return Err("an empty queue is still readable");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("userspace/udp_rcv", wrong_datagrams_go_when_they_are_read);
+
+/// `udp_poll`: a socket that waits is not told of a wrong datagram, which goes and counts for
+/// UDP of IPv4 whatever the socket is. One with O_NONBLOCK is told, and asks in vain.
+fn a_poll_looks_at_the_checksum_for_who_waits() -> TestResult {
+    with_each(31_985, |kind, socket, port| {
+        let readable = || socket.poll_readiness() & POLL_IN != 0;
+        let start = errors();
+        arrives(kind, port, WRONG, false)?;
+        if readable() || errors() != [start[0] + 1, start[1]] || charged(socket) != 0 {
+            return Err("a socket that waits is readable for a wrong datagram");
+        }
+        arrives(kind, port, WRONG, false)?;
+        arrives(kind, port, RIGHT, true)?;
+        if !readable() || errors() != [start[0] + 2, start[1]] {
+            return Err("a right datagram behind a wrong one is not seen");
+        }
+        if is_empty(socket) || readable() {
+            return Err("the right datagram was not read");
+        }
+        socket.set_nonblock(true);
+        arrives(kind, port, WRONG, false)?;
+        if !readable() || errors() != [start[0] + 2, start[1]] {
+            return Err("O_NONBLOCK does not leave the checksum to the receive call");
+        }
+        if !is_empty(socket) || readable() {
+            return Err("a receive call without a right datagram does not say so");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "userspace/udp_rcv",
+    a_poll_looks_at_the_checksum_for_who_waits
+);
+
+/// `udp_ioctl`: SIOCINQ is the length of the first datagram that is right, and drops those
+/// before it.
+fn the_next_length_is_of_a_right_datagram() -> TestResult {
+    with_each(31_989, |kind, socket, port| {
+        let start = errors();
+        arrives(kind, port, WRONG, false)?;
+        arrives(kind, port, WRONG, false)?;
+        arrives(kind, port, RIGHT, true)?;
+        if socket.inq_bytes() != RIGHT.len() || errors() != [start[0] + 2, start[1]] {
+            return Err("SIOCINQ is not about the first right datagram");
+        }
+        if is_empty(socket) {
+            return Err("SIOCINQ took the right datagram");
+        }
+        arrives(kind, port, WRONG, false)?;
+        if socket.inq_bytes() != 0 || charged(socket) != 0 {
+            return Err("SIOCINQ is not 0 with nothing to read");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("userspace/udp_rcv", the_next_length_is_of_a_right_datagram);
+
+/// `__udp_enqueue_schedule_skb`: SO_RCVBUF bounds wrong datagrams too, and there is room again
+/// when they go.
+fn wrong_datagrams_are_bounded_by_the_receive_buffer() -> TestResult {
+    with_each(31_993, |kind, socket, port| {
+        const ROOM: u32 = 4_608;
+        socket.options.lock().rcvbuf = ROOM;
+        let start = errors();
+        for _ in 0..64 {
+            arrives(kind, port, WRONG, false)?;
+        }
+        let full = charged(socket);
+        arrives(kind, port, RIGHT, true)?;
+        if full <= ROOM || full > 2 * ROOM || charged(socket) != full {
+            return Err("wrong datagrams take more than the receive buffer");
+        }
+        if !is_empty(socket) || charged(socket) != 0 {
+            return Err("the receive buffer is not given back");
+        }
+        let dropped = errors()[usize::from(kind.1)] - start[usize::from(kind.1)];
+        if dropped == 0 || dropped >= 64 {
+            return Err("not those that waited are counted");
+        }
+        arrives(kind, port, RIGHT, true)?;
+        if is_empty(socket) {
+            return Err("there is no room again");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "userspace/udp_rcv",
+    wrong_datagrams_are_bounded_by_the_receive_buffer
+);
+
+/// `udp_queue_rcv_one_skb`, `udpv6_queue_rcv_one_skb`: for a socket with a filter the checksum
+/// is looked at on arrival.
+fn a_filter_wants_the_checksum_on_arrival() -> TestResult {
+    with_each(31_997, |kind, socket, port| {
+        // `ret #-1`, which takes all.
+        let mut image = alloc::vec![6, 0, 0, 0];
+        image.extend_from_slice(&u32::MAX.to_ne_bytes());
+        let all = narf_net::cbpf::Program::from_bytes(&image).ok_or("no filter")?;
+        socket.options.lock().classic_filter = Some(Arc::new(all));
+        let mut wanted = errors();
+        wanted[usize::from(kind.1)] += 1;
+        arrives(kind, port, WRONG, false)?;
+        if errors() != wanted || charged(socket) != 0 {
+            return Err("a wrong datagram waits at a socket with a filter");
+        }
+        arrives(kind, port, RIGHT, true)?;
+        if is_empty(socket) || errors() != wanted {
+            return Err("a right datagram does not come to a socket with a filter");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("userspace/udp_rcv", a_filter_wants_the_checksum_on_arrival);

@@ -16,6 +16,7 @@ use narf_net::ipv6::route::{Flow6, NextHop};
 use narf_net::ipv6::tx_headers::TxHeaders;
 use narf_net::netlink_diag::UserUdpPlace;
 use narf_net::rx_headers::RxHeaders;
+use narf_net::udp_rx::UdpSum;
 
 const UNSPEC: [u8; 16] = [0; 16];
 const LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
@@ -114,6 +115,7 @@ pub(super) fn packet_of_inet(
     peer: (u32, u16),
     rx: super::Inet4RxInfo,
     payload: Vec<u8>,
+    sum: UdpSum,
 ) -> DgramPacket6 {
     DgramPacket6 {
         peer_addr: v4_mapped(peer.0),
@@ -131,6 +133,7 @@ pub(super) fn packet_of_inet(
         pkt_len: rx.pkt_len,
         inet4_rx: Some(rx),
         headers: RxHeaders::default(),
+        sum,
     }
 }
 
@@ -142,7 +145,10 @@ fn headers_of(sent: &TxHeaders, dst: &[u8; 16], options: &super::SockOptions) ->
 
 /// Queue `pkt` on `target` unless its receive buffer is full or there is no
 /// memory for it. As [`inet_dgram`]'s, that takes one datagram at least.
-fn enqueue6(target: &SocketFile, pkt: DgramPacket6) {
+fn enqueue6(target: &SocketFile, mut pkt: DgramPacket6) {
+    if !target.takes_sum(&mut pkt.sum, &pkt.payload, true) {
+        return;
+    }
     let rcvbuf = target.options.lock().rcvbuf as usize;
     let mut state = target.state.lock();
     if let SocketState::Inet6Dgram { inbox, rmem, .. } = &mut *state {
@@ -1189,6 +1195,7 @@ impl SocketFile {
             ttl: hop_limit as u8,
             tos: options.ext.ipv6_tclass as u8,
             options: Default::default(),
+            sum: Default::default(),
         };
         let target = lookup6(&arrival, Some((meta, buf)));
         if let Some(target) = target {
@@ -1210,6 +1217,7 @@ impl SocketFile {
                     pkt_len: 0,
                     inet4_rx: None,
                     headers: headers_of(&ipc.headers, &dest.0, &options),
+                    sum: UdpSum::Right,
                 },
                 gso,
             );
@@ -1345,6 +1353,7 @@ impl SocketFile {
                         pkt_len: 0,
                         inet4_rx: None,
                         headers: headers_of(&headers, &dest.0, &options),
+                        sum: UdpSum::Right,
                     },
                     gso,
                 );
@@ -1426,6 +1435,18 @@ impl SocketFile {
         }
         let peek = flags & MSG_PEEK != 0;
         let mut state = self.state.lock();
+        while let SocketState::Inet6Dgram { inbox, rmem, .. } = &mut *state {
+            let Some(wrong) = udp_rcv::take_wrong(inbox, rmem) else {
+                break;
+            };
+            if inbox.is_empty() {
+                self.dgram_readiness.set(0, narf_filesystem::POLL_IN);
+            }
+            drop(state);
+            // `is_udp4`.
+            self.dropped_at_the_read(wrong.inet4_rx.is_none());
+            state = self.state.lock();
+        }
         if let SocketState::Inet6Dgram { inbox, rmem, .. } = &mut *state {
             if let Some(packet) = inbox.front() {
                 let (full_len, charge) = (packet.payload.len(), packet.truesize());
@@ -1451,8 +1472,9 @@ impl SocketFile {
                 });
                 if !peek {
                     // One that came by IPv4 is none of IPv6's (`is_udp4`).
-                    if mapped_v4(&packet.peer_addr).is_none() {
-                        narf_net::ipv6::mib::datagram_read(self.net_ns_id());
+                    match packet.inet4_rx {
+                        None => narf_net::ipv6::mib::datagram_read(self.net_ns_id()),
+                        Some(_) => narf_net::udp_rx::datagram_read(self.net_ns_id()),
                     }
                     inbox.pop_front();
                     rmem.release(charge);
@@ -1634,6 +1656,7 @@ pub(super) fn deliver_wire(
                 pkt_len: (14 + 40 + 8 + payload.len()) as u32,
                 inet4_rx: None,
                 headers: narf_net::rx_headers::current(),
+                sum: meta.sum,
             },
         );
     }

@@ -966,13 +966,18 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
     let reasm = narf_net::ip_fragment::stats_in(net_ns_id);
     let frag = narf_net::ip_output::frag_stats_in(net_ns_id);
     let mem = narf_net::sk_mem::mib_in(net_ns_id);
+    let udp = narf_net::udp_rx::mib_in(net_ns_id);
     let (icmp_global, icmp_host) = narf_net::icmp_limit::refused_in(net_ns_id);
     let icmp = narf_net::icmp_mib::snapshot_in(net_ns_id);
     let mut tcp_ext = narf_net::tcp::mib::snapshot(net_ns_id);
     tcp_ext.extend(mem.tcp_ext());
     narf_filesystem::procfs::net::SnmpMib {
-        udp_in_errors: mem.udp4.rcvbuf + mem.udp4.mem + mem.udp4_refused,
-        udp_in_csum_errors: mem.udp4_csum_errors,
+        udp_in_datagrams: udp.in_datagrams,
+        udp_no_ports: udp.no_ports,
+        udp_in_errors: mem.udp4.rcvbuf + mem.udp4.mem + udp.in_errors,
+        udp_out_datagrams: udp.out_datagrams,
+        udp_in_csum_errors: udp.in_csum_errors,
+        udp_ignored_multi: udp.ignored_multi,
         udp_rcvbuf_errors: mem.udp4.rcvbuf,
         udp_mem_errors: mem.udp4.mem,
         icmp_in_msgs: icmp.in_msgs,

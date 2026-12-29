@@ -11,7 +11,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv4_net::{self, NetKey};
 
-use crate::pkt::{ip_checksum, ETH_HDR_LEN, IP_PROTO_ICMP};
+use crate::pkt::{ip_checksum, ETH_HDR_LEN, IP_PROTO_ICMP, IP_PROTO_UDP};
 use crate::{arp_cache, iface};
 
 type Outcome = Result<(), &'static str>;
@@ -353,3 +353,43 @@ fn an_unknown_protocol_is_told_of() -> TestResult {
     })
 }
 kernel_test_in!("net/icmp", an_unknown_protocol_is_told_of);
+
+/// `udp_rcv`: the sender of a datagram to a port that nobody has is told so, if the datagram is
+/// right and was for this host alone. The rest is counted only.
+fn a_port_that_nobody_has_is_told_of() -> TestResult {
+    const NET: u64 = 0x7636_0107;
+    const DEV: &str = "icmpans-g";
+    on_a_host(NET, DEV, || {
+        // `len` bytes come with a checksum that has the bits `wrong` the other way round.
+        let told = |dst, len: usize, wrong: u16| {
+            let mut datagram = alloc::vec![0x5a_u8; len];
+            datagram[4..6].copy_from_slice(&(len as u16).to_be_bytes());
+            datagram[6..8].fill(0);
+            let sum =
+                crate::pkt_tcp::ipv4_pseudo_checksum_proto(PEER, dst, IP_PROTO_UDP, &datagram);
+            datagram[6..8].copy_from_slice(&(sum ^ wrong).to_be_bytes());
+            arrives(DEV, dst, IP_PROTO_UDP, &[], &datagram);
+            answer()
+        };
+        let Some(error) = told(OWN, 16, 0) else {
+            return Err("nobody is told of a port that nobody has");
+        };
+        if error[..2] != [3, 3] || error[4..8] != [0; 4] || error.len() != 8 + 20 + 16 {
+            return Err("the error is not that the port is unreachable");
+        }
+        if told(OWN, 16, 4).is_some()
+            || told(OWN, 200, 4).is_some()
+            || told(TO_ALL, 16, 0).is_some()
+        {
+            return Err("an error is sent about a wrong datagram, or about one to all");
+        }
+        let counted = crate::udp_rx::mib_in(NET);
+        if (counted.no_ports, counted.ignored_multi) != (1, 1)
+            || (counted.in_csum_errors, counted.in_errors) != (2, 2)
+        {
+            return Err("datagrams that nobody gets are not counted for what they are");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/icmp", a_port_that_nobody_has_is_told_of);

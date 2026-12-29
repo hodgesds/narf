@@ -995,8 +995,8 @@ fn is_dhcp_client_datagram(body: &[u8]) -> bool {
     u16::from_be_bytes([body[ihl + 2], body[ihl + 3]]) == DHCP_CLIENT_PORT
 }
 
-/// Receive-side checksum failures, Linux's `Ip InHdrErrors`,
-/// `Tcp InCsumErrors` and `Udp InCsumErrors`.
+/// Receive-side checksum failures, Linux's `Ip InHdrErrors` and
+/// `Tcp InCsumErrors`. Those of UDP are in [`crate::udp_rx`].
 pub mod rx_csum {
     use core::sync::atomic::AtomicU64;
 
@@ -1004,8 +1004,6 @@ pub mod rx_csum {
     pub static IP_HDR_ERRORS: AtomicU64 = AtomicU64::new(0);
     /// TCP segments dropped for a bad checksum.
     pub static TCP_CSUM_ERRORS: AtomicU64 = AtomicU64::new(0);
-    /// UDP datagrams dropped for a bad (nonzero) checksum.
-    pub static UDP_CSUM_ERRORS: AtomicU64 = AtomicU64::new(0);
 }
 
 fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader, csum: RxCsum) {
@@ -1346,22 +1344,18 @@ fn local_deliver_finish(
                 },
             )
         }
-        IP_PROTO_UDP => handle_udp(
-            net_ns_id,
-            ip.src_ip,
-            ip.dst_ip,
-            payload,
-            crate::udp_sock::RxIpMeta {
-                ttl,
-                tos,
-                options: crate::ip_options::RxOptions::new(ip.src_ip, crate::ip_options::of(body)),
-            },
-            // The arrival interface, Linux's `dif`. `handle_ipv4` has
-            // carried the NAME all along; only the index was missing, which
-            // is why SO_BINDTODEVICE could not be checked on receive.
-            iface::ifindex_of(iface_in).unwrap_or(0),
-            csum_verified,
-        ),
+        IP_PROTO_UDP => {
+            let packet = crate::udp_rx::Packet {
+                net_ns_id,
+                iface: iface_in,
+                ip: &ip,
+                whole,
+                mark,
+                for_us: eth.dst[0] & 1 == 0,
+                csum_unnecessary: csum_verified,
+            };
+            crate::udp_rx::receive(&packet, payload, (ttl, tos));
+        }
         // `icmp_rcv` → `skb_checksum_simple_validate`: skipped under
         // `CHECKSUM_UNNECESSARY`.
         IP_PROTO_ICMP => crate::icmp_sock::on_icmp_rx_csum(
@@ -1391,61 +1385,6 @@ fn local_deliver_finish(
             crate::ip_unknown::tell_sender(net_ns_id, iface_in, (&ip, whole), mark, for_us);
         }
         _ => {}
-    }
-}
-
-fn handle_udp(
-    net_ns_id: u64,
-    src_ip: [u8; 4],
-    dst_ip: [u8; 4],
-    datagram: &[u8],
-    meta: crate::udp_sock::RxIpMeta,
-    in_ifindex: u32,
-    csum_unnecessary: bool,
-) {
-    let refused = |csum_errors: u64| {
-        crate::sk_mem::count(net_ns_id, |mib| {
-            mib.udp4_csum_errors += csum_errors;
-            mib.udp4_refused += 1;
-        });
-    };
-    if datagram.len() < 8 {
-        refused(0);
-        return;
-    }
-    let src_port = u16::from_be_bytes([datagram[0], datagram[1]]);
-    let dst_port = u16::from_be_bytes([datagram[2], datagram[3]]);
-    let length = u16::from_be_bytes([datagram[4], datagram[5]]) as usize;
-    // `short_packet`.
-    if length < 8 || length > datagram.len() {
-        refused(0);
-        return;
-    }
-    let payload = &datagram[8..length];
-    // `udp4_csum_init`: a zero checksum means the sender computed none
-    // (RFC 768); any other value must verify over the whole datagram,
-    // unless the driver set `CHECKSUM_UNNECESSARY`
-    // (`__skb_checksum_validate_needed`).
-    if !csum_unnecessary
-        && datagram[6..8] != [0, 0]
-        && crate::pkt_tcp::ipv4_pseudo_checksum_proto(
-            src_ip,
-            dst_ip,
-            IP_PROTO_UDP,
-            &datagram[..length],
-        ) != 0
-    {
-        refused(1);
-        rx_csum::UDP_CSUM_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        return;
-    }
-    // Deliver to registered UDP sockets (udp_sock layer).
-    // `in_ifindex` is Linux's `dif`: SO_BINDTODEVICE is enforced against
-    // the interface the datagram ARRIVED on.
-    crate::udp_sock::deliver_in(net_ns_id, src_ip, dst_ip, datagram, meta, in_ifindex);
-    // Legacy per-protocol consumers.
-    if dst_port == 68 {
-        crate::dhcp::on_udp_in_in(net_ns_id, src_ip, dst_ip, src_port, dst_port, payload);
     }
 }
 
