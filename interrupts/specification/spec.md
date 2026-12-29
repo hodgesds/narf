@@ -535,7 +535,13 @@ wakes futures in FRAME scope; a handler touching its device
 domain's keyed memory must declare that domain. Backends without
 a per-handler rights state (PCID, MTE) run handlers with
 trap-entry rights, and synchronous `on_irq` keeps the caller's
-rights. `installed_handler_domains(vector)` snapshots the chain's
+rights. On every backend the handler reports its declared domain
+and allocates that domain's memory: the trap body sets the
+interrupted code's domain and shared-allocation windows aside
+(`arch::NeutralRouting`), and dispatch enters the declared domain
+around each handler. What a handler hands to another domain is
+therefore shared memory only where it asks for it
+(`lib::sync::with_shared_alloc`). `installed_handler_domains(vector)` snapshots the chain's
 declarations for diagnostics. `oneshot::Line` claims its source exclusively in the same
 registry; `shared_intx::is_exclusive(source)` tells such a claim from a route
 outside the registry.
@@ -795,6 +801,10 @@ live generic-timer PPI — GTDT-described on ACPI boots via
   no free happen in the timer interrupt. The reschedule-IPI handler only
   re-programs the local clockevent, and only when a remote enqueue set the
   base's retrigger flag before sending it.
+- **An interrupt allocates nothing from the domain it interrupted.** The
+  whole interrupt body (timer expiry, IPIs, handlers, wakes) starts in FRAME
+  with no shared-allocation window open, and the interrupted routing is back
+  before the exit path can switch tasks. `interrupts/routing` tests both.
 - UIPI targets carry a domain id; kernel programs UITT so hardware
   delivers only inside that domain.
 - EOI is always issued, even on spurious; missed EOI panics with a

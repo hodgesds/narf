@@ -65,8 +65,9 @@ use core::future::Future;
 pub struct Confined {
     /// Domain this CPU was in before the guard, restored on drop. Scopes nest
     /// -- a BPF program can run from inside a module's `init()` -- so this
-    /// restores rather than resetting to FRAME.
-    prev_domain: u8,
+    /// restores rather than resetting to FRAME. With it go the
+    /// shared-allocation windows that were open around the program.
+    prev_domain: narf_arch::AllocRouting,
     /// The saved domain state to restore on exit, or `None` when no backend is
     /// live (then this guard is inert). On x86_64 the unified `Pks` enforcer's
     /// `SavedState` opaquely carries either a PKRS value (PKS) or a `CR3` value
@@ -187,8 +188,10 @@ pub fn enter() -> Confined {
 /// state and re-enters on whichever CPU performs the next poll.
 pub async fn run_sleepable<F: Future>(future: F) -> Option<F::Output> {
     let mut future = core::pin::pin!(future);
+    let windows = narf_scheduler::domain_scope::CarriedWindows::new();
     core::future::poll_fn(|cx| {
         let _confined = enter();
+        let _windows = windows.resume();
         match run_guarded(|| future.as_mut().poll(cx)) {
             Ok(core::task::Poll::Ready(out)) => core::task::Poll::Ready(Some(out)),
             Ok(core::task::Poll::Pending) => core::task::Poll::Pending,

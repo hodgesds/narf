@@ -22,6 +22,7 @@ pub mod irq_stack_model;
 pub mod mitigations;
 pub mod mmio;
 pub mod percpu;
+pub mod routing;
 pub mod simd_crypto_dispatch;
 pub mod simd_memcpy_dispatch;
 pub mod speculation;
@@ -30,6 +31,13 @@ pub mod speculation;
 pub use aarch64::uaccess::access_user_u64_guarded;
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::smap::access_user_u64_guarded;
+
+pub use routing::{
+    current_domain_byte, current_routing, enter_domain_scope, exit_domain_scope, module_context,
+    narf_arch_current_domain, replace_module_context, replace_routing,
+    replace_shared_alloc_windows, set_routing, swap_module_callback, swap_module_init,
+    AllocRouting, ModuleContext, NeutralRouting,
+};
 
 mod tests;
 
@@ -175,6 +183,14 @@ pub trait DomainPrimitive {
     /// Backend preconditions (e.g. CR4.PKS=1 for the PKS impl) must hold.
     unsafe fn save() -> Self::SavedState;
 
+    /// The kernel's own rights: no domain scope open. What `kernel_switch`
+    /// leaves on the CPU between two tasks, and what a task starts with. State
+    /// that belongs to the live address space or to user mode is as it is now.
+    ///
+    /// # Safety
+    /// Same as `save`.
+    unsafe fn neutral() -> Self::SavedState;
+
     /// Restore a previously-saved domain-rights state.
     ///
     /// # Safety
@@ -304,164 +320,6 @@ pub fn current_cpu_id() -> narf_lib::id::CpuId {
 #[unsafe(no_mangle)]
 pub extern "Rust" fn narf_arch_cpu_id() -> usize {
     current::cpu::current_cpu() as usize
-}
-
-/// The domain byte this CPU is currently reporting, for a caller that must
-/// carry it across a context switch.
-///
-/// The *hardware* enforcement state — `IA32_PKRS`, `SCTLR_EL1`/`GCR_EL1` — is
-/// already saved and restored by `kernel_switch`, which keeps it in the
-/// `KernelContext` (`domain_state` on x86, `domain_sctlr`/`domain_gcr` on
-/// aarch64). This byte is not in that context, so it is the one piece of
-/// domain state a switch would otherwise leak: a task preempted inside a scope
-/// would leave `current_domain()` reporting that domain to whatever ran next.
-///
-/// Quieter than a hardware leak and worse for it. Nothing faults; instead
-/// `domain_heap::alloc` picks the wrong window for the next task's allocation,
-/// and `block::encrypted`'s constructor assertion reads a domain that is not
-/// its own.
-#[must_use]
-pub fn current_domain_byte() -> u8 {
-    let cpu = current::cpu::current_cpu() as usize;
-    if cpu >= narf_lib::percpu::MAX_CPUS {
-        return 0;
-    }
-    CURRENT_DOMAIN[cpu].load(core::sync::atomic::Ordering::Acquire)
-}
-
-/// Set the reported domain byte. Pairs with [`current_domain_byte`] across a
-/// context switch; scope entry and exit go through [`enter_domain_scope`] and
-/// [`exit_domain_scope`] instead.
-pub fn set_current_domain_byte(domain: u8) {
-    let cpu = current::cpu::current_cpu() as usize;
-    if cpu < narf_lib::percpu::MAX_CPUS {
-        CURRENT_DOMAIN[cpu].store(domain, core::sync::atomic::Ordering::Release);
-    }
-}
-
-/// Per-CPU record of the domain whose scope this CPU is executing inside.
-///
-/// Written by the `enter`/`exit` pair in `modules::domain` and
-/// `bpf::domain`, which are the only places a domain scope is opened. Not
-/// derived from `IA32_PKRS` / `SCTLR_EL1.TCF`: those say what is *permitted*,
-/// and on a CPU where no backend is active they say nothing at all, whereas
-/// the question here is which domain's code is running.
-///
-/// Per-CPU rather than per-task because a scope never spans a context switch
-/// -- both `enter` sites wrap a single synchronous call into domain code, and
-/// hold preemption across it.
-static CURRENT_DOMAIN: [core::sync::atomic::AtomicU8; narf_lib::percpu::MAX_CPUS] =
-    [const { core::sync::atomic::AtomicU8::new(0) }; narf_lib::percpu::MAX_CPUS];
-
-/// Record that this CPU has entered `domain`'s scope, returning the domain it
-/// was in so a nested scope can restore it.
-///
-/// Nesting is real: a BPF program invoked from inside a module's `init()`
-/// opens a second scope, so `exit` must restore rather than reset to FRAME.
-#[inline]
-pub fn enter_domain_scope(domain: u8) -> u8 {
-    let cpu = current::cpu::current_cpu() as usize;
-    if cpu >= narf_lib::percpu::MAX_CPUS {
-        return 0;
-    }
-    CURRENT_DOMAIN[cpu].swap(domain, core::sync::atomic::Ordering::AcqRel)
-}
-
-/// Restore the domain a matching [`enter_domain_scope`] displaced.
-#[inline]
-pub fn exit_domain_scope(previous: u8) {
-    let cpu = current::cpu::current_cpu() as usize;
-    if cpu < narf_lib::percpu::MAX_CPUS {
-        CURRENT_DOMAIN[cpu].store(previous, core::sync::atomic::Ordering::Release);
-    }
-}
-
-/// Per-CPU shared-allocation window depth
-/// (`narf_lib::sync::with_shared_alloc`, registry guards, shared
-/// mutex guards). While depth is non-zero the global allocator
-/// routes to shared (FRAME-keyed) memory whatever domain is
-/// reported: the window is an ownership declaration for the object
-/// being built or grown, not a domain scope. Hardware rights and
-/// the reported domain byte are untouched, so capability checks
-/// still see the true caller and a scope opened inside the window
-/// still restricts rights — only allocation routing is shared.
-/// Depth is per-task state across a context switch (the scheduler
-/// saves/restores it beside the domain byte), so a shared-mutex
-/// guard held across `.await` does not leak FRAME routing to the
-/// next task on the CPU.
-static SHARED_ALLOC_DEPTH: [core::sync::atomic::AtomicU8; narf_lib::percpu::MAX_CPUS] =
-    [const { core::sync::atomic::AtomicU8::new(0) }; narf_lib::percpu::MAX_CPUS];
-
-/// Open one shared-allocation window on this CPU.
-pub fn shared_alloc_enter() {
-    let cpu = current::cpu::current_cpu() as usize;
-    if cpu < narf_lib::percpu::MAX_CPUS {
-        SHARED_ALLOC_DEPTH[cpu].fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-    }
-}
-
-/// Close one shared-allocation window opened by
-/// [`shared_alloc_enter`].
-pub fn shared_alloc_exit() {
-    let cpu = current::cpu::current_cpu() as usize;
-    if cpu < narf_lib::percpu::MAX_CPUS {
-        let _ = SHARED_ALLOC_DEPTH[cpu].fetch_update(
-            core::sync::atomic::Ordering::AcqRel,
-            core::sync::atomic::Ordering::Acquire,
-            |d| d.checked_sub(1),
-        );
-    }
-}
-
-/// Current shared-allocation window depth on this CPU, for the
-/// scheduler to carry across a context switch.
-#[must_use]
-pub fn shared_alloc_depth() -> u8 {
-    let cpu = current::cpu::current_cpu() as usize;
-    if cpu >= narf_lib::percpu::MAX_CPUS {
-        return 0;
-    }
-    SHARED_ALLOC_DEPTH[cpu].load(core::sync::atomic::Ordering::Acquire)
-}
-
-/// Restore a window depth saved by [`shared_alloc_depth`].
-pub fn set_shared_alloc_depth(depth: u8) {
-    let cpu = current::cpu::current_cpu() as usize;
-    if cpu < narf_lib::percpu::MAX_CPUS {
-        SHARED_ALLOC_DEPTH[cpu].store(depth, core::sync::atomic::Ordering::Release);
-    }
-}
-
-/// Hooks that `narf_lib::sync` calls to avoid a dep cycle, the
-/// same pattern as `narf_arch_current_domain`.
-#[unsafe(no_mangle)]
-pub extern "Rust" fn narf_arch_shared_alloc_enter() {
-    shared_alloc_enter();
-}
-
-#[unsafe(no_mangle)]
-pub extern "Rust" fn narf_arch_shared_alloc_exit() {
-    shared_alloc_exit();
-}
-
-/// Hook that `narf_lib::assert::current_domain` calls to avoid a dep cycle.
-///
-/// Returned 0 unconditionally until domain scopes started recording
-/// themselves, which made every `current_domain()` caller read `FRAME` no
-/// matter what was running -- including `block::encrypted`, whose whole
-/// point is asserting it runs as `KEYS`. Those assertions were passing
-/// because they compared FRAME against FRAME.
-///
-/// This is the *routing* domain: FRAME while a shared-allocation
-/// window is open, else the reported domain. An out-of-range value
-/// would panic in `DomainId::new`, so the stored byte is masked to
-/// 0..=15 rather than trusted.
-#[unsafe(no_mangle)]
-pub extern "Rust" fn narf_arch_current_domain() -> u8 {
-    if shared_alloc_depth() != 0 {
-        return 0;
-    }
-    current_domain_byte() & 0xF
 }
 
 /// Halt until the next interrupt. On x86_64 falls back to `spin_loop`

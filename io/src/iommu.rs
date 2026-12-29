@@ -2013,7 +2013,8 @@ pub fn default_domain(bdf: Bdf) -> Result<alloc::sync::Arc<IommuDomain>, IoError
         }
         // No domain yet: build it unlocked, claim the registry slot
         // with pre-reserved storage, then attach unlocked.
-        let domain = alloc::sync::Arc::new(IommuDomain::new(alloc_domain_id()?));
+        // Shared: every driver with a device in the group maps through it.
+        let domain = narf_lib::sync::shared_arc(IommuDomain::new(alloc_domain_id()?));
         tcb_reserve_outside_lock(&DEFAULT_DOMAINS, 1);
         let claimed = {
             let mut defaults = DEFAULT_DOMAINS.lock();

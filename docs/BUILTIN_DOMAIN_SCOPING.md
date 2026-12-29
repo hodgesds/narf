@@ -47,6 +47,17 @@ and dispatch enters the scope per handler; driver ioctls declare per instance
 task may span a sleep as `NestedDomainScope` may; devfreq profiles
 carry a domain.
 
+A scope also decides whose memory is allocated. It sets the open
+shared-allocation windows (`with_shared_alloc`, registry and
+`SharedMutex` guards) of the code around it aside, also when that
+code is in the same domain, and puts them back when it ends. A
+future that enters a scope per poll keeps the windows of the guards
+it holds between polls (`CarriedWindows`). Interrupt bodies, page
+faults on user memory that a copy in a scope touches, and the pumps,
+timers and tasks that a waiter in a scope runs, all start as FRAME
+with no window (`arch::NeutralRouting`,
+`domain_scope::KernelWorkScope`).
+
 Entering domain D leaves FRAME + D reachable and denies the other
 fourteen (PKS), or runs on D's PCID clone with foreign private
 slots and the BPF windows unmapped. FRAME staying open is what
