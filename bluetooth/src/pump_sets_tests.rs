@@ -66,7 +66,7 @@ impl Obedient {
 }
 
 /// ADD_ADVERTISING's parameters for the instance `id`, connectable and without
-/// data.
+/// data, of which its set is told nothing (Linux `hci_set_ext_adv_data_sync`).
 fn instance(id: u8, timeout: u8) -> [u8; 11] {
     [id, 1, 0, 0, 0, 0, 0, timeout, 0, 0, 0]
 }
@@ -97,7 +97,7 @@ fn smoke_pump_sets_are_on_the_air_at_once() -> TestResult {
         radio.set(ADD_ADVERTISING, &instance(2, 0))?;
         let (letters, params) = told(&radio)?;
         // The controller counts the three seconds.
-        if letters != "PDSEPDSE" || params[3] != switch(1, 1, 300) || params[7] != switch(1, 2, 0) {
+        if letters != "PEPE" || params[1] != switch(1, 1, 300) || params[3] != switch(1, 2, 0) {
             return Err("an instance did not get a set of its own next to the others");
         }
         // Advertising Timeout.
@@ -184,9 +184,11 @@ kernel_test_in!(
     smoke_pump_sets_go_on_after_links_and_calls
 );
 
-/// With privacy each set goes out under an address of its own, which is
-/// changed when its time has run out, and a link has the address of the set
-/// that it came of.
+/// With privacy each set goes out under an address of its own, and a link has
+/// the address of the set that it came of. When the time of this side's address
+/// is over and SET_ADVERTISING is on, what was put on the air last begins anew,
+/// under another address if its own is old, and the others stay as they are
+/// (Linux `rpa_expired`).
 fn smoke_pump_each_set_has_an_address() -> TestResult {
     run_fixture(|| {
         let radio = Obedient::powered(EXTENDED)?;
@@ -219,20 +221,42 @@ fn smoke_pump_each_set_has_an_address() -> TestResult {
         radio.unlinks(0x40);
         let _ = told(&radio)?;
 
-        identity::expire_own_rpa(0);
-        adv_sets::expire_addresses(0);
-        radio.settle();
-        radio.settle();
-        let second = given()?;
-        let renewed = |id: u8, old: &[u8; 6]| {
-            let mut of_id = second.iter().filter(|(handle, _)| *handle == id);
-            of_id.any(|(_, address)| address != old && is_ours(address))
+        let time_is_over = || {
+            identity::expire_own_rpa(0);
+            adv_sets::expire_addresses(0);
+            identity::__test_end_rpa_timer(0);
+            radio.settle();
+            radio.settle();
         };
-        if second.len() != 2 || !renewed(0, &global) || !renewed(1, &own) {
-            return Err("an address was not changed when its time was over");
+        time_is_over();
+        let second = given()?;
+        let [(1, renewed)] = second[..] else {
+            return Err("not the instance alone has got another address");
+        };
+        if renewed == own || !is_ours(&renewed) || adv_sets::next_change(0).is_some() {
+            return Err("the instance did not go out under a new address, once");
+        }
+        // SET_ADVERTISING is what was put on the air last.
+        radio.set(SET_ADVERTISING, &[0])?;
+        radio.set(SET_ADVERTISING, &[1])?;
+        let _ = told(&radio)?;
+        time_is_over();
+        let third = given()?;
+        let [(0, renewed)] = third[..] else {
+            return Err("not SET_ADVERTISING alone has got another address");
+        };
+        if renewed == global || !is_ours(&renewed) {
+            return Err("SET_ADVERTISING did not go out under a new address");
         }
         if adv_sets::next_change(0).is_none_or(|at| at.expired()) {
-            return Err("the new addresses are not used for a time");
+            return Err("the new address is not used for a time");
+        }
+        // Without SET_ADVERTISING nothing begins anew.
+        radio.set(SET_ADVERTISING, &[0])?;
+        let _ = told(&radio)?;
+        time_is_over();
+        if !told(&radio)?.0.is_empty() {
+            return Err("an instance began anew without SET_ADVERTISING");
         }
         Ok(())
     })
@@ -306,14 +330,14 @@ fn smoke_pump_instances_of_a_set() -> TestResult {
         }
         let (letters, sent) = told(&radio)?;
         // The octets of the TX power and the PHYs.
-        if letters != "PD" || sent[0][..3] != [3, 0x01, 0] || sent[0][19..23] != [0xFB, 1, 0, 2] {
+        if letters != "P" || sent[0][..3] != [3, 0x01, 0] || sent[0][19..23] != [0xFB, 1, 0, 2] {
             return Err("the parameters were not given to the set");
         }
         let mut data = alloc::vec![3, 200, 0, 199, 0xFF];
         data.resize(3 + 200, 0x5A);
         radio.set(ADD_EXT_ADV_DATA, &data)?;
         let (letters, sent) = told(&radio)?;
-        if letters != "DSE" || sent[0][..4] != [3, 3, 1, 200] || sent[2] != switch(1, 3, 0) {
+        if letters != "DE" || sent[0][..4] != [3, 3, 1, 200] || sent[1] != switch(1, 3, 0) {
             return Err("the data were not given to the set");
         }
         // Two secondary PHYs.
@@ -331,7 +355,7 @@ fn smoke_pump_instances_of_a_set() -> TestResult {
         let recorded = told(&radio)?.0.is_empty();
         radio.set(SET_POWERED, &[1])?;
         let (letters, sent) = told(&radio)?;
-        if !recorded || letters != "PDSE" || sent[3] != switch(1, 4, 0) {
+        if !recorded || letters != "PE" || sent[1] != switch(1, 4, 0) {
             return Err("the instance was not put on the air at the power-on");
         }
         Ok(())
@@ -352,7 +376,7 @@ fn smoke_pump_one_set_is_shared() -> TestResult {
         let _ = told(&radio)?;
         radio.set(ADD_ADVERTISING, &instance(1, 0))?;
         let (letters, params) = told(&radio)?;
-        if letters != "PDSE" || params[3] != switch(1, 0, 0) {
+        if letters != "PE" || params[1] != switch(1, 0, 0) {
             return Err("instance 1 did not get the only set");
         }
         if radio.set(ADD_ADVERTISING, &instance(2, 0)).is_ok() {
@@ -363,7 +387,7 @@ fn smoke_pump_one_set_is_shared() -> TestResult {
             return Err("SET_ADVERTISING did not get the set");
         }
         radio.set(SET_ADVERTISING, &[0])?;
-        if told(&radio)?.0 != "EPDSE" || adv_sets::in_use(0) != [1] {
+        if told(&radio)?.0 != "EPE" || adv_sets::in_use(0) != [1] {
             return Err("instance 1 did not get the set back");
         }
         Ok(())
@@ -392,3 +416,67 @@ fn smoke_pump_sets_change_during_a_discovery() -> TestResult {
     })
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_sets_change_during_a_discovery);
+
+/// SET_CONNECTABLE, a new name and a new appearance reach what was put on the
+/// air last, and the data of an instance are sent when userspace has given
+/// others (Linux `hci_update_connectable_sync`, `set_name_sync`,
+/// `adv_expire_sync`, `hci_set_ext_adv_data_sync`).
+fn smoke_pump_a_change_reaches_the_set_enabled_last() -> TestResult {
+    run_fixture(|| {
+        let radio = Obedient::powered(EXTENDED)?;
+        radio.set(SET_ADVERTISING, &[1])?;
+        // Connectable, with the appearance and the name in its scan response,
+        // and with data.
+        let named = |id: u8, last: u8| [id, 0x61, 0, 0, 0, 0, 0, 0, 0, 3, 0, 2, 0xFF, last];
+        radio.set(ADD_ADVERTISING, &named(1, 1))?;
+        radio.set(ADD_ADVERTISING, &named(2, 1))?;
+        if told(&radio)?.0 != "PDSEPDSEPDSE" {
+            return Err("the data of an instance were not sent");
+        }
+        radio.set(SET_CONNECTABLE, &[1])?;
+        let (letters, params) = told(&radio)?;
+        if letters != "EPE" || params[0] != switch(0, 2, 0) || params[2] != switch(1, 2, 0) {
+            return Err("SET_CONNECTABLE did not reach the last instance alone");
+        }
+        // The instance shows the name, and makes way for the next one, whose
+        // scan response is as userspace gave it.
+        let mut name = alloc::vec![0u8; 260];
+        name[0] = b'n';
+        radio.set(SET_LOCAL_NAME, &name)?;
+        let (letters, params) = told(&radio)?;
+        if letters != "EPE" || params[0] != switch(0, 1, 0) || params[2] != switch(1, 1, 0) {
+            return Err("a new name did not have the next instance begin anew");
+        }
+        radio.set(SET_APPEARANCE, &[0x41, 0x03])?;
+        let (letters, params) = told(&radio)?;
+        if letters != "EPE" || params[0] != switch(0, 2, 0) {
+            return Err("a new appearance did not have the next instance begin anew");
+        }
+        // The same data again are not sent, others are, and the scan response
+        // with the name each time.
+        radio.set(ADD_ADVERTISING, &named(2, 2))?;
+        let (letters, params) = told(&radio)?;
+        if letters != "EPDSE" || params[2][0] != 2 || params[3][0] != 2 {
+            return Err("the new data of an instance were not sent");
+        }
+
+        radio.set(SET_ADVERTISING, &[0])?;
+        radio.set(SET_ADVERTISING, &[1])?;
+        let _ = told(&radio)?;
+        name[0] = b'm';
+        radio.set(SET_LOCAL_NAME, &name)?;
+        let (letters, params) = told(&radio)?;
+        if letters != "S" || params[0][0] != 0 {
+            return Err("SET_ADVERTISING does not show the new name");
+        }
+        radio.set(SET_APPEARANCE, &[0x42, 0x03])?;
+        if !told(&radio)?.0.is_empty() {
+            return Err("a new appearance has reached SET_ADVERTISING");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "bluetooth/pump",
+    smoke_pump_a_change_reaches_the_set_enabled_last
+);

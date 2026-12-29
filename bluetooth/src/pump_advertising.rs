@@ -145,10 +145,13 @@ impl PumpCore {
             class::given(index, class);
         }
         // The instances have flags of their own.
-        if self.uses_extended() && adv_sets::has_global(index) {
-            match adv_sets::new_flags(index, settings) {
-                Some(step) => self.advertising.queue.push_back(step),
-                None => self.advertising.add(GLOBAL),
+        if self.uses_extended() && advertise::calls_by_advertising(index) {
+            let step = adv_sets::new_flags(index, GLOBAL, settings);
+            self.advertising.queue.extend(step);
+            if crate::mgmt::has_limited_privacy(index) {
+                // The address depends on them as well.
+                adv_sets::begin_anew(index, GLOBAL);
+                self.advertising.add(GLOBAL);
             }
             self.next_advertising_step();
         } else if !self.uses_extended()
@@ -369,8 +372,8 @@ impl PumpCore {
         let settings = crate::mgmt::current_settings(index);
         match adv_sets::go_on(index, id, settings, self.on_air(), &random) {
             Ok(steps) => self.advertising.queue = steps.into(),
-            // It stays as it is, and has its address for longer.
-            Err(_) => adv_sets::keep_address(index, id),
+            // It stays as it is.
+            Err(_) => {}
         }
         true
     }
@@ -437,12 +440,11 @@ impl PumpCore {
         }
     }
 
-    /// Give each set on the air whose private address has run out another one
-    /// (Linux `rpa_expired_sync`).
+    /// The time of this side's private address is over: what was put on the
+    /// air last begins anew (Linux `rpa_expired_sync`).
     pub(super) fn change_set_addresses(&mut self) {
-        for id in adv_sets::old_addresses(self.index as u16) {
-            self.advertising.add(id);
-        }
+        let id = adv_sets::address_over(self.index as u16);
+        self.advertising.add(id);
         self.next_advertising_step();
     }
 

@@ -35,12 +35,14 @@ const SET_POWERED: u16 = 0x0005;
 const SET_DISCOVERABLE: u16 = 0x0006;
 const SET_CONNECTABLE: u16 = 0x0007;
 const SET_LE: u16 = 0x000d;
+const SET_LOCAL_NAME: u16 = 0x000f;
 const START_DISCOVERY: u16 = 0x0023;
 const BLOCK_DEVICE: u16 = 0x0026;
 const SET_ADVERTISING: u16 = 0x0029;
 const ADD_DEVICE: u16 = 0x0033;
 const REMOVE_DEVICE: u16 = 0x0034;
 const ADD_ADVERTISING: u16 = 0x003e;
+const SET_APPEARANCE: u16 = 0x0043;
 const SET_DEVICE_FLAGS: u16 = 0x0050;
 const ADD_EXT_ADV_PARAMS: u16 = 0x0054;
 const ADD_EXT_ADV_DATA: u16 = 0x0055;
@@ -185,7 +187,8 @@ impl Obedient {
     fn set(&self, opcode: u16, params: &[u8]) -> Result<(), &'static str> {
         self.settle();
         let mut frame = opcode.to_le_bytes().to_vec();
-        frame.extend_from_slice(&[0, 0, params.len() as u8, 0]);
+        frame.extend_from_slice(&[0, 0]);
+        frame.extend_from_slice(&(params.len() as u16).to_le_bytes());
         frame.extend_from_slice(params);
         let replies = crate::mgmt::handle(&frame);
         self.settle();

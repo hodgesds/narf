@@ -107,6 +107,19 @@ pub(crate) fn __test_expire(index: u16) {
     with(index, |s| s.until = s.until.map(|_| Deadline::after_ms(0)));
 }
 
+/// SET_BONDABLE has changed the settings to `settings`: with limited privacy
+/// the address of what SET_ADVERTISING shows depends on it while this side is
+/// discoverable. The command does not fail for that (Linux `set_bondable`,
+/// `hci_update_discoverable`).
+pub(super) fn note_bondable(index: u16, settings: u32) {
+    if advertising_mode(index) != 0
+        && settings & SETTING_DISCOVERABLE != 0
+        && privacy_mode(index) == PRIVACY_LIMITED
+    {
+        let _ = apply(index, settings);
+    }
+}
+
 /// Have the controller do as `settings` say (Linux
 /// `hci_update_discoverable_sync`).
 fn apply(index: u16, settings: u32) -> Result<(), u8> {
@@ -124,10 +137,11 @@ fn apply(index: u16, settings: u32) -> Result<(), u8> {
     // With limited privacy the address depends on it as well.
     let limited = privacy_mode(index) == PRIVACY_LIMITED;
     let shown = if adv_sets::used(index) {
+        adv_sets::show_flags(index, adv_sets::GLOBAL, settings)?;
         if limited {
             adv_sets::apply(index, adv_sets::GLOBAL, settings)
         } else {
-            adv_sets::show_flags(index, settings, true)
+            Ok(())
         }
     } else if let Some((opcode, params)) = advertise::new_flags(index, settings) {
         issue(index, opcode, &params).map(|_| ())

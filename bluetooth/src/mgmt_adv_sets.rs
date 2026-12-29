@@ -21,9 +21,8 @@ use super::advertise::{allowed, uses_private_address, OnAir};
 use super::instances::{self, Instance};
 use super::{
     advertising_mode, controller, facts, generate_non_resolvable, identity, issue, local_irk, op,
-    own_random_address, privacy_mode, static_identity, LE_LL_PRIVACY, PRIVACY_LIMITED,
-    SETTING_CONNECTABLE, STATUS_FAILED, STATUS_INVALID_INDEX, STATUS_INVALID_PARAMS,
-    STATUS_REJECTED,
+    own_random_address, static_identity, LE_LL_PRIVACY, SETTING_BREDR, SETTING_CONNECTABLE,
+    STATUS_FAILED, STATUS_INVALID_INDEX, STATUS_INVALID_PARAMS, STATUS_REJECTED,
 };
 use crate::gap;
 
@@ -50,6 +49,8 @@ pub(super) struct Set {
     enabled: bool,
     /// It was, and goes on when that is possible again.
     paused: bool,
+    /// It is to be given to the controller anew when it goes on.
+    anew: bool,
     /// The address it goes out under, with its type.
     own: Option<[u8; 7]>,
     /// When that address has been used for long enough, if it is a resolvable
@@ -60,6 +61,11 @@ pub(super) struct Set {
 }
 
 impl Set {
+    /// The controller has it on the air.
+    fn on_air(&self) -> bool {
+        self.ready && self.enabled
+    }
+
     fn address_is_old(&self) -> bool {
         self.until.is_some_and(|until| until.expired())
     }
@@ -99,7 +105,8 @@ fn get(index: u16, id: u8) -> Option<Set> {
     instances::with_set(index, id, |set| *set)
 }
 
-fn is_on(index: u16, id: u8) -> bool {
+/// Whether the set of `id` counts as enabled.
+pub(super) fn is_on(index: u16, id: u8) -> bool {
     get(index, id).is_some_and(|set| set.enabled)
 }
 
@@ -109,11 +116,13 @@ fn handle_is_on(index: u16, handle: u8) -> bool {
     ids.any(|id| is_on(index, id))
 }
 
-/// SET_ADVERTISING if it is on, and the instances that userspace has made in
-/// full and that have a set.
+/// SET_ADVERTISING if it is on, or if its set is on the air all the same
+/// ([`apply_current`]), and the instances that userspace has made in full and
+/// that have a set.
 pub(crate) fn in_use(index: u16) -> Vec<u8> {
     let mut ids = Vec::new();
-    if advertising_mode(index) != 0 {
+    let global = get(index, GLOBAL).is_some_and(|set| set.enabled || set.paused);
+    if global || advertising_mode(index) != 0 {
         ids.push(GLOBAL);
     }
     ids.extend(instances::complete(index));
@@ -143,14 +152,20 @@ impl Step {
         }
     }
 
-    /// The command, unless its instance has gone.
+    /// The command, unless its instance has gone, or its set has these data:
+    /// they are sent when userspace has given others, and for the set 0 each
+    /// time (Linux `hci_set_ext_adv_data_sync`,
+    /// `hci_set_ext_scan_rsp_data_sync`).
     pub(crate) fn command(&self, index: u16) -> Option<(u16, Vec<u8>)> {
         let instance = instances::get(index, self.id());
         if instance.is_none() && !matches!(self.id(), GLOBAL | DIRECTED) {
             return None;
         }
+        let has = |changed: fn(&Instance) -> bool| instance.as_ref().is_some_and(|i| !changed(i));
         let (opcode, data) = match self {
             Self::Command(_, opcode, params) => return Some((*opcode, params.clone())),
+            Self::Data(..) if has(|i| i.data_changed) => return None,
+            Self::Answer(_) if has(|i| i.scan_rsp_changed) => return None,
             Self::Data(_, settings) => (
                 op::HCI_LE_SET_EXTENDED_ADVERTISING_DATA,
                 instances::advertising_data(index, *settings, instance.as_ref()),
@@ -217,7 +232,7 @@ pub(crate) fn switch(index: u16, on: bool) -> Option<(u16, Vec<u8>)> {
     }
     let mut ids = instances::ids(index);
     ids.extend([GLOBAL, DIRECTED]);
-    ids.retain(|id| is_on(index, *id));
+    ids.retain(|id| get(index, *id).is_some_and(|set| set.on_air()));
     let sets: Vec<(u8, u16, u8)> = ids
         .into_iter()
         .map(|id| (handle(index, id), duration(index, id), 0))
@@ -248,12 +263,13 @@ fn own_address(
     random: Random<'_>,
 ) -> Result<[u8; 7], u8> {
     if private {
-        let held = get(index, id).filter(|set| set.until.is_some() && !set.address_is_old());
+        // SET_ADVERTISING shares its address with scans and calls.
+        let held = get(index, id).filter(|_| id != GLOBAL);
+        let held = held.filter(|set| set.until.is_some() && !set.address_is_old());
         if let Some(own) = held.and_then(|set| set.own) {
             return Ok(own);
         }
         let irk = local_irk(index).ok_or(STATUS_FAILED)?;
-        // SET_ADVERTISING shares its address with scans and calls.
         let address = if id == GLOBAL {
             identity::own_rpa(index, &irk)
         } else {
@@ -424,9 +440,10 @@ fn start(
     Ok(steps)
 }
 
-/// The commands that have `id` on the air again after a link, a call or a
-/// directed advertisement, or under a new address when its time is over. None
-/// when that is nothing to be advertised.
+/// The commands that have `id` on the air again after a link or a call, as its
+/// set has it, or made anew after a directed advertisement and when its
+/// address is over ([`address_over`]). None when that is nothing to be
+/// advertised.
 pub(crate) fn go_on(
     index: u16,
     id: u8,
@@ -443,7 +460,7 @@ pub(crate) fn go_on(
         return Ok(Vec::new());
     }
     let set = get(index, id).unwrap_or_default();
-    if !set.ready || set.address_is_old() {
+    if !set.ready || set.anew {
         return start(index, id, settings, air, random);
     }
     if set.enabled {
@@ -506,6 +523,7 @@ pub(crate) fn done(index: u16, id: u8, opcode: u16, params: &[u8], ret: &[u8]) {
             }
             let _ = instances::with_set(index, id, |set| {
                 set.ready = true;
+                set.anew = false;
                 set.power = ret.get(1).map(|power| *power as i8);
                 if public {
                     set.own = Some(address);
@@ -523,6 +541,12 @@ pub(crate) fn done(index: u16, id: u8, opcode: u16, params: &[u8], ret: &[u8]) {
                 set.own = Some(own);
                 set.until = until;
             });
+        }
+        op::HCI_LE_SET_EXTENDED_ADVERTISING_DATA => {
+            return instances::data_given(index, id, false);
+        }
+        op::HCI_LE_SET_EXTENDED_SCAN_RESPONSE_DATA => {
+            return instances::data_given(index, id, true);
         }
         op::HCI_LE_SET_EXTENDED_ADVERTISING_ENABLE => {
             let on = params.first() == Some(&1);
@@ -551,7 +575,7 @@ fn refresh(index: u16) {
     let mut ids = instances::ids(index);
     ids.extend([GLOBAL, DIRECTED]);
     let mut sets = ids.into_iter().filter_map(|id| get(index, id));
-    let on_air = sets.find(|set| set.enabled);
+    let on_air = sets.find(Set::on_air);
     identity::set_advertised(index, on_air.map(|set| set.own.unwrap_or_default()));
 }
 
@@ -573,20 +597,16 @@ pub(crate) fn forget(index: u16, id: u8) {
     refresh(index);
 }
 
-/// Whether the controller has a set for SET_ADVERTISING.
-pub(crate) fn has_global(index: u16) -> bool {
-    advertising_mode(index) != 0 && get(index, GLOBAL).is_some_and(|set| set.ready)
+/// The step that has the set of `id` show the flags of `settings`, if the
+/// controller has been given that set (Linux `hci_update_adv_data_sync`).
+pub(crate) fn new_flags(index: u16, id: u8, settings: u32) -> Option<Step> {
+    let known = get(index, id).is_some_and(|set| set.ready || set.enabled);
+    known.then_some(Step::Data(id, settings))
 }
 
-/// The step that has [`has_global`]'s set show the flags of `settings`. None
-/// with limited privacy, where the address depends on them as well: the set
-/// is given to the controller anew when it goes on.
-pub(crate) fn new_flags(index: u16, settings: u32) -> Option<Step> {
-    if privacy_mode(index) != PRIVACY_LIMITED {
-        return Some(Step::Data(GLOBAL, settings));
-    }
-    let _ = instances::with_set(index, GLOBAL, |set| set.ready = false);
-    None
+/// The set of `id` is to be given to the controller anew when it goes on.
+pub(crate) fn begin_anew(index: u16, id: u8) {
+    let _ = instances::with_set(index, id, |set| set.anew = true);
 }
 
 /// The advertisement `id` has ended without a command.
@@ -645,20 +665,21 @@ pub(crate) fn asks(index: u16) -> bool {
 
 // ── Private addresses ───────────────────────────────────────────────
 
-/// When the first of the addresses on the air is to be changed.
+/// When [`address_over`] is to be asked: while SET_ADVERTISING is on, once the
+/// time of this side's address is over. An instance has a new address when it
+/// is given to the controller anew for another reason (Linux `rpa_expired`).
 pub(crate) fn next_change(index: u16) -> Option<Deadline> {
-    let on_air = in_use(index)
-        .into_iter()
-        .filter_map(|id| get(index, id))
-        .filter(|set| set.enabled);
-    on_air.filter_map(|set| set.until).min()
+    identity::rpa_timer(index).filter(|_| advertising_mode(index) != 0)
 }
 
-/// Those on the air whose address is to be changed now.
-pub(crate) fn old_addresses(index: u16) -> Vec<u8> {
-    let mut ids = in_use(index);
-    ids.retain(|id| get(index, *id).is_some_and(|set| set.enabled && set.address_is_old()));
-    ids
+/// That time is over: the advertisement that was put on the air last begins
+/// anew, and has another address if its own is old (Linux
+/// `rpa_expired_sync`).
+pub(crate) fn address_over(index: u16) -> u8 {
+    identity::clear_rpa_timer(index);
+    let id = instances::current(index);
+    begin_anew(index, id);
+    id
 }
 
 /// No address is used any longer (Linux
@@ -669,12 +690,6 @@ pub(crate) fn expire_addresses(index: u16) {
             set.until = set.until.map(|_| Deadline::after_ns(0));
         });
     }
-}
-
-/// `id` has its address for once more the time: there is no other.
-pub(crate) fn keep_address(index: u16, id: u8) {
-    let until = identity::rpa_until(index);
-    let _ = instances::with_set(index, id, |set| set.until = set.until.map(|_| until));
 }
 
 // ── mgmt ────────────────────────────────────────────────────────────
@@ -748,12 +763,15 @@ pub(super) fn complete(index: u16, id: u8, settings: u32) -> Result<(), u8> {
 /// those that are not on the air are put there when it is off.
 pub(super) fn switch_global(index: u16, settings: u32) -> Result<(), u8> {
     if advertising_mode(index) != 0 {
+        instances::set_current(index, GLOBAL);
         return apply(index, GLOBAL, settings);
     }
     if is_on(index, GLOBAL) {
         run(index, alloc::vec![disable(index, GLOBAL)])?;
     }
-    for id in in_use(index) {
+    let mut ids = in_use(index);
+    ids.sort_unstable();
+    for id in ids {
         if !is_on(index, id) {
             let _ = apply(index, id, settings);
         }
@@ -761,35 +779,32 @@ pub(super) fn switch_global(index: u16, settings: u32) -> Result<(), u8> {
     Ok(())
 }
 
-/// Everything in use is to go out with `settings` anew (Linux
-/// `hci_update_connectable_sync`).
-pub(super) fn apply_all(index: u16, settings: u32) -> Result<(), u8> {
-    for id in in_use(index) {
-        apply(index, id, settings)?;
+/// SET_CONNECTABLE has changed the settings to `settings`: the advertisement
+/// that was put on the air last goes out anew, and the others have their
+/// parameters until they do (Linux `hci_update_connectable_sync`). Without one,
+/// as after its removal, that is the set 0.
+pub(super) fn apply_current(index: u16, settings: u32) -> Result<(), u8> {
+    let id = instances::current(index);
+    if settings & SETTING_BREDR == 0 {
+        // The Flags have changed with it.
+        let _ = show_flags(index, id, settings);
     }
-    Ok(())
+    apply(index, id, settings)
 }
 
-/// The Flags have changed, of SET_ADVERTISING alone with `global` (Linux
+/// The Flags have changed: `id` shows those of `settings` (Linux
 /// `hci_update_adv_data_sync`).
-pub(super) fn show_flags(index: u16, settings: u32, global: bool) -> Result<(), u8> {
-    let mut ids = in_use(index);
-    ids.retain(|id| !global || *id == GLOBAL);
-    ids.retain(|id| get(index, *id).is_some_and(|set| set.ready));
-    run(
-        index,
-        ids.into_iter().map(|id| Step::Data(id, settings)).collect(),
-    )
+pub(super) fn show_flags(index: u16, id: u8, settings: u32) -> Result<(), u8> {
+    let step = new_flags(index, id, settings);
+    run(index, step.into_iter().collect())
 }
 
-/// The name or the appearance has changed: SET_ADVERTISING shows it, and so
-/// does each instance with `flag`.
-pub(super) fn show_anew(index: u16, flag: u32) {
-    for id in in_use(index) {
-        let shows = instances::get(index, id).is_none_or(|i| i.flags & flag != 0);
-        if shows && get(index, id).is_some_and(|set| set.ready) {
-            let _ = run(index, alloc::vec![Step::Answer(id)]);
-        }
+/// The name has changed: with SET_ADVERTISING on the answer to a scan of what
+/// was put on the air last shows it (Linux `set_name_sync`).
+pub(super) fn show_name(index: u16) {
+    let id = instances::current(index);
+    if advertising_mode(index) != 0 && get(index, id).is_some_and(|set| set.ready) {
+        let _ = run(index, alloc::vec![Step::Answer(id)]);
     }
 }
 
@@ -817,11 +832,17 @@ pub(super) fn remove(index: u16, id: u8, settings: u32) -> Result<(), u8> {
         }
         return Ok(());
     }
-    if overridden(index, id) || !get(index, id).is_some_and(|set| set.ready) {
-        return Ok(());
+    if !overridden(index, id) && get(index, id).is_some_and(|set| set.ready) {
+        take_off(index, id)?;
+        run(index, alloc::vec![remove_set(index, id)])?;
     }
-    take_off(index, id)?;
-    run(index, alloc::vec![remove_set(index, id)])
+    // Without an instance and SET_ADVERTISING nothing is advertised (Linux
+    // `remove_advertising_sync`).
+    let last = instances::ids(index).iter().all(|held| *held == id);
+    if last && advertising_mode(index) == 0 {
+        take_off(index, GLOBAL)?;
+    }
+    Ok(())
 }
 
 /// Take everything off the air, and remove every set from the controller

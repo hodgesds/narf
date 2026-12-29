@@ -85,6 +85,9 @@ struct Controller {
     resolving: bool,
     /// This side's resolvable private address, and when it has run out.
     own_rpa: Option<([u8; 6], Deadline)>,
+    /// When what SET_ADVERTISING advertises is to begin anew for another one,
+    /// once for each address (Linux `rpa_expired`).
+    rpa_timer: Option<Deadline>,
     rpa_timeout: u32,
     /// The shortest and the longest LE key a pairing agrees to.
     key_sizes: (u8, u8),
@@ -117,6 +120,7 @@ fn with<R>(index: u16, f: impl FnOnce(&mut Controller) -> R) -> R {
                 blocked: shared_vec(),
                 resolving: false,
                 own_rpa: None,
+                rpa_timer: None,
                 rpa_timeout: DEFAULT_RPA_TIMEOUT,
                 key_sizes: (MIN_ENC_KEY_SIZE, MAX_ENC_KEY_SIZE),
                 programmed: None,
@@ -186,8 +190,30 @@ pub(crate) fn own_rpa(index: u16, irk: &[u8; 16]) -> Option<[u8; 6]> {
         return Some(rpa);
     }
     let rpa = generate_rpa(irk)?;
-    with(index, |c| c.own_rpa = Some((rpa, c.rpa_until())));
+    with(index, |c| {
+        c.own_rpa = Some((rpa, c.rpa_until()));
+        c.rpa_timer = Some(c.rpa_until());
+    });
     Some(rpa)
+}
+
+/// When the time that began with the last new address of [`own_rpa`] is over,
+/// until that has been seen to. [`expire_own_rpa`] does not change it.
+pub(crate) fn rpa_timer(index: u16) -> Option<Deadline> {
+    with(index, |c| c.rpa_timer)
+}
+
+/// [`rpa_timer`] has been seen to.
+pub(crate) fn clear_rpa_timer(index: u16) {
+    with(index, |c| c.rpa_timer = None);
+}
+
+/// Test-only: that time is over.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn __test_end_rpa_timer(index: u16) {
+    with(index, |c| {
+        c.rpa_timer = c.rpa_timer.map(|_| Deadline::after_ns(0))
+    });
 }
 
 /// When a resolvable private address that is used from now on has run out.
@@ -202,7 +228,10 @@ pub(crate) fn last_own_rpa(index: u16) -> Option<([u8; 6], Deadline)> {
 
 /// Have the next [`own_rpa`] give a new address.
 pub(crate) fn drop_own_rpa(index: u16) {
-    with(index, |c| c.own_rpa = None);
+    with(index, |c| {
+        c.own_rpa = None;
+        c.rpa_timer = None;
+    });
 }
 
 /// The time of [`own_rpa`]'s address has run out (Linux `HCI_RPA_EXPIRED`).
@@ -218,6 +247,7 @@ pub(crate) fn expire_own_rpa(index: u16) {
 pub(crate) fn keep_own_rpa(index: u16) {
     with(index, |c| {
         c.own_rpa = c.own_rpa.map(|(rpa, _)| (rpa, c.rpa_until()));
+        c.rpa_timer = c.own_rpa.map(|_| c.rpa_until());
     });
 }
 

@@ -92,6 +92,10 @@ pub(super) struct Instance {
     remaining_s: u16,
     /// The TX power that userspace asks for, in dBm, or 127 for any.
     pub(super) tx_power: i8,
+    /// Its advertising data, or its scan response, are to be given to its set
+    /// (Linux `adv_data_changed`, `scan_rsp_changed`).
+    pub(super) data_changed: bool,
+    pub(super) scan_rsp_changed: bool,
     /// Userspace has not been answered that it is there.
     pending: bool,
     /// Its advertising set, if the controller has these.
@@ -103,6 +107,23 @@ impl Instance {
     /// `hci_adv_instance_is_scannable`).
     pub(super) fn is_scannable(&self) -> bool {
         self.flags & (FLAG_APPEARANCE | FLAG_LOCAL_NAME) != 0 || !self.scan_rsp.is_empty()
+    }
+
+    /// Userspace has given `data` and `scan_rsp`: what its set is to have of
+    /// them, the scan response also where `appearance` or the name is in it
+    /// (Linux `hci_set_adv_instance_data`). Nothing else changes the data of
+    /// a set.
+    fn take_data(&mut self, data: &[u8], scan_rsp: &[u8], appearance: u16) {
+        if !data.is_empty() && self.data != data {
+            self.data = data.to_vec();
+            self.data_changed = true;
+        }
+        if !scan_rsp.is_empty() && self.scan_rsp != scan_rsp {
+            self.scan_rsp = scan_rsp.to_vec();
+            self.scan_rsp_changed = true;
+        }
+        self.scan_rsp_changed |= self.flags & FLAG_LOCAL_NAME != 0
+            || (self.flags & FLAG_APPEARANCE != 0 && appearance != 0);
     }
 }
 
@@ -196,6 +217,19 @@ pub(super) fn with_set<R>(index: u16, id: u8, f: impl FnOnce(&mut Set) -> R) -> 
             Some(f(&mut held.set))
         }
     })
+}
+
+/// The set of `id` has the advertising data, or the scan response.
+pub(super) fn data_given(index: u16, id: u8, scan_response: bool) {
+    with(index, |s| {
+        if let Some(held) = s.list.iter_mut().find(|i| i.id == id) {
+            if scan_response {
+                held.scan_rsp_changed = false;
+            } else {
+                held.data_changed = false;
+            }
+        }
+    });
 }
 
 /// `id` was the last one to be put on the air.
@@ -337,6 +371,8 @@ pub(super) fn __test_add(index: u16, id: u8, timeout_s: u16) {
         timeout_s,
         remaining_s: timeout_s,
         tx_power: EXT_ADV_TX_POWER_NO_PREFERENCE,
+        data_changed: false,
+        scan_rsp_changed: false,
         pending: false,
         set: Set::default(),
     };
@@ -618,12 +654,17 @@ fn check_new(index: u16, id: u8) -> Result<u32, u8> {
 }
 
 /// Record `new`, in place of the instance with its number (Linux
-/// `hci_add_adv_instance`). True when there was none, FAILED without room.
-fn record(index: u16, mut new: Instance) -> Result<bool, u8> {
+/// `hci_add_adv_instance`), with `data` and `scan_rsp`. True when there was
+/// none, FAILED without room.
+fn record(index: u16, mut new: Instance, data: &[u8], scan_rsp: &[u8]) -> Result<bool, u8> {
     let most = usize::from(most(index));
+    let shown = appearance(index);
+    new.take_data(data, scan_rsp, shown);
     with(index, |s| {
         if let Some(held) = s.list.iter_mut().find(|i| i.id == new.id) {
             new.pending = held.pending;
+            new.data_changed |= held.data_changed;
+            new.scan_rsp_changed |= held.scan_rsp_changed;
             new.set = held.set;
             *held = new;
             return Ok(false);
@@ -719,8 +760,8 @@ pub(super) fn add(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     let instance = Instance {
         id,
         flags,
-        data: data.to_vec(),
-        scan_rsp: scan_rsp.to_vec(),
+        data: Vec::new(),
+        scan_rsp: Vec::new(),
         intervals: advertise::INTERVALS,
         duration_s: if duration == 0 {
             DEFAULT_DURATION
@@ -730,10 +771,12 @@ pub(super) fn add(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
         timeout_s: timeout,
         remaining_s: timeout,
         tx_power: EXT_ADV_TX_POWER_NO_PREFERENCE,
+        data_changed: false,
+        scan_rsp_changed: false,
         pending: true,
         set: Set::default(),
     };
-    match record(index, instance) {
+    match record(index, instance, data, scan_rsp) {
         Ok(true) => publish_but(from, &frame(EV_ADVERTISING_ADDED, index, &[id])),
         Ok(false) => {}
         Err(status) => return refuse(status),
@@ -790,10 +833,12 @@ pub(super) fn add_params(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8>
         } else {
             EXT_ADV_TX_POWER_NO_PREFERENCE
         },
+        data_changed: false,
+        scan_rsp_changed: false,
         pending: true,
         set: Set::default(),
     };
-    if let Err(status) = record(index, instance) {
+    if let Err(status) = record(index, instance, &[], &[]) {
         return refuse(status);
     }
     let prepared = if adv_sets::used(index) && !adv_sets::overridden(index, id) {
@@ -859,14 +904,10 @@ pub(super) fn add_data(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
         with(index, |s| s.remove(id));
         return refuse(status);
     }
+    let shown = appearance(index);
     with(index, |s| {
         if let Some(held) = s.list.iter_mut().find(|i| i.id == id) {
-            if !data.is_empty() {
-                held.data = data.to_vec();
-            }
-            if !scan_rsp.is_empty() {
-                held.scan_rsp = scan_rsp.to_vec();
-            }
+            held.take_data(data, scan_rsp, shown);
         }
     });
     if new {

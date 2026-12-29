@@ -659,26 +659,22 @@ fn set_mode(index: u16, from: MgmtSocket, opcode: u16, params: &[u8], bit: u32) 
         // Connectable changes the advertising type of mode 0x01, and
         // switching it off the flags: refresh the live advertisement
         // with the prospective bitmap so the air matches the
-        // settings, still before the commit.
+        // settings, still before the commit. It fails where the
+        // controller does not advertise next to its links (Linux
+        // `hci_update_connectable_sync`).
         if result.is_ok()
-            && (bit == SETTING_CONNECTABLE
-                // Limited privacy looks at it (Linux `set_bondable`).
-                || (bit == SETTING_BONDABLE && privacy_mode(index) == PRIVACY_LIMITED))
+            && bit == SETTING_CONNECTABLE
             && advertising_active(index)
             && advertisement_may_begin(index)
         {
             result = if !adv_sets::used(index) {
                 apply_advertising_with(index, new)
             } else {
-                adv_sets::apply_all(index, new)
+                adv_sets::apply_current(index, new)
             };
-            // SET_CONNECTABLE fails where the controller does not advertise
-            // next to its links (Linux `hci_update_connectable_sync`);
-            // SET_BONDABLE leaves the advertisement for the end of the link.
-            let no_room = [Err(STATUS_INVALID_PARAMS), Err(STATUS_REJECTED)];
-            if bit != SETTING_CONNECTABLE && no_room.contains(&result) {
-                result = Ok(());
-            }
+        }
+        if bit == SETTING_BONDABLE {
+            discoverable::note_bondable(index, new);
         }
         if let Err(status) = result {
             return cmd_status(index, opcode, status);
@@ -2086,8 +2082,15 @@ fn apply_advertising_with(index: u16, settings: u32) -> Result<(), u8> {
 fn show_anew(index: u16, flag: u32) {
     let settings = current_settings(index);
     if adv_sets::used(index) {
-        if settings & SETTING_POWERED != 0 {
-            adv_sets::show_anew(index, flag);
+        if settings & SETTING_POWERED == 0 {
+            return;
+        }
+        if flag == instances::FLAG_LOCAL_NAME {
+            adv_sets::show_name(index);
+        }
+        // An instance that shows it makes way for the next one.
+        if identity::advertised(index).is_some() && instances::expire(index, flag) {
+            let _ = adv_sets::apply(index, instances::current(index), settings);
         }
         return;
     }
@@ -2145,7 +2148,9 @@ fn set_advertising(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
             .unwrap_or(false);
     if record_only {
         ADVERTISING.lock().insert(index, val);
-        instances::restart_turns(index);
+        if val != 0 || !adv_sets::used(index) {
+            instances::restart_turns(index);
+        }
         let new = set_setting_bit(index, SETTING_ADVERTISING, val != 0);
         if new != settings {
             publish_but(from, &new_settings(index, new));
@@ -2159,16 +2164,26 @@ fn set_advertising(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     }
     // Live path: what counts is whether it is on the air in the end.
     ADVERTISING.lock().insert(index, val);
-    instances::restart_turns(index);
     let sets = adv_sets::used(index);
+    if val != 0 || !sets {
+        instances::restart_turns(index);
+    }
     let applied = if sets {
         adv_sets::switch_global(index, settings)
     } else {
         apply_advertising_with(index, settings)
     };
-    let on = val != 0 && applied.is_ok();
+    // With sets the one of it says so, which stays on the air when the
+    // controller refuses to end it.
+    let on = if sets {
+        adv_sets::is_on(index, adv_sets::GLOBAL)
+    } else {
+        val != 0 && applied.is_ok()
+    };
     if !on {
         ADVERTISING.lock().remove(&index);
+    } else if val == 0 {
+        ADVERTISING.lock().insert(index, 1);
     }
     if applied.is_err() && !sets {
         advertise::stop(index);
@@ -2490,7 +2505,7 @@ fn set_bredr(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     .map(|_| ());
     if result.is_ok() && advertising_active(index) && advertisement_may_begin(index) {
         result = if adv_sets::used(index) {
-            adv_sets::show_flags(index, new, false)
+            adv_sets::show_flags(index, instances::current(index), new)
         } else {
             apply_advertising_with(index, new)
         };
@@ -2953,6 +2968,12 @@ pub(crate) fn remote_name(index: usize, bd: &[u8; 6], rssi: i8, name: &[u8]) {
 /// `HCI_PRIVACY`).
 pub(crate) fn is_private(index: u16) -> bool {
     privacy_mode(index) != 0
+}
+
+/// Whether that leaves out what is discoverable and bondable (Linux
+/// `HCI_LIMITED_PRIVACY`).
+pub(crate) fn has_limited_privacy(index: u16) -> bool {
+    privacy_mode(index) == PRIVACY_LIMITED
 }
 
 /// Interval and window of the passive scan: what SET_SCAN_PARAMS set, or
@@ -7882,6 +7903,7 @@ mod tests {
         let quiet = lt.sent_commands().len() == before;
         let old = identity::last_own_rpa(index).map(|(rpa, _)| rpa.to_vec());
         identity::expire_own_rpa(index);
+        identity::__test_end_rpa_timer(index);
         let _ = crate::pump::pump_once(index as usize);
         let sent = lt.sent_commands();
         let changed = match &sent[before..] {
@@ -7896,12 +7918,19 @@ mod tests {
             _ => false,
         };
 
-        let still = own_type(OP_SET_CONNECTABLE, true, &[1]) == Some(1)
-            && own_type(OP_SET_BONDABLE, false, &[1]) == Some(1);
+        let still = own_type(OP_SET_CONNECTABLE, true, &[1]) == Some(1);
+        // Without SET_DISCOVERABLE nothing depends on it (Linux
+        // `hci_update_discoverable`).
+        let before = lt.sent_commands().len();
+        let r = handle(&mgmt_cmd(OP_SET_BONDABLE, index, &[1]));
+        let still = still
+            && is_cmd_complete(&r, OP_SET_BONDABLE, STATUS_SUCCESS)
+            && lt.sent_commands().len() == before;
         let shown = own_type(OP_SET_DISCOVERABLE, true, &[1, 0, 0]) == Some(0);
         // An advertisement under the identity has nothing to change.
         let before = lt.sent_commands().len();
         identity::expire_own_rpa(index);
+        identity::__test_end_rpa_timer(index);
         let _ = crate::pump::pump_once(index as usize);
         let rests = lt.sent_commands().len() == before;
         crate::pump::test_entropy::clear();

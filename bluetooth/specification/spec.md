@@ -817,9 +817,10 @@ identity and complete firmware/protocol enable before generic HCI commands.
   mode 0x02 an advertisement shows the identity address while this side is
   discoverable and bondable (Linux `adv_use_rpa`). The address is replaced
   after `rpa_timeout` seconds (900 unless debugfs says otherwise) or a link
-  that could not be encrypted: with the next scan or connect, in place for
-  an advertisement on the air, for which the passive scan is interrupted, and
-  never under another scan or a connect that is in flight. A discovery
+  that could not be encrypted: with the next scan or connect, in place when
+  that time ends for what SET_ADVERTISING has on the air, for which the passive
+  scan is interrupted (Linux `rpa_expired`), for an instance when it begins
+  anew, and never under another scan or a connect that is in flight. A discovery
   without privacy scans under a non-resolvable private address. Without a private address to be had, nothing
   goes out in its place.
   A pairing offers IdKey (own IRK and identity address) only with privacy,
@@ -890,8 +891,13 @@ identity and complete firmware/protocol enable before generic HCI commands.
   number; with one set instance 1 has the set 0 while SET_ADVERTISING is off.
   There may be as many instances as sets, all on the air at once, each with up
   to 251 octets of data, a TX power and, by its flags, a secondary PHY. Each set
-  goes out under an address of its own, which is changed on its own when its
-  time is over. The controller ends an instance with a timeout (LE Advertising
+  goes out under an address of its own. SET_CONNECTABLE, a new name or
+  appearance, SET_BREDR and the end of the private address's time reach what was
+  put on the air last (`hci_update_connectable_sync`, `adv_expire_sync`,
+  `rpa_expired_sync`), the last one with SET_ADVERTISING on; another set has its
+  parameters and its address until it is given to the controller again. The data
+  of an instance are sent when userspace has given others
+  (`hci_set_ext_adv_data_sync`), those of the set 0 each time. The controller ends an instance with a timeout (LE Advertising
   Set Terminated), which then goes with an ADVERTISING_REMOVED, and says which
   set a link came of: that one goes on when the link has ended, and the others
   stay on the air. A call takes all of them off the air, and an instance that

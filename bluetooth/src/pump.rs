@@ -3007,12 +3007,14 @@ impl PumpCore {
             let free = self.advertising.takes_new_addresses();
             return crate::mgmt::adv_sets::next_change(index).filter(|_| free);
         }
-        let changes = (self.central.at_rest() || self.scans_passively())
+        // An instance gets another one with its next turn (Linux
+        // `rpa_expired`).
+        let changes = crate::mgmt::advertise::calls_by_advertising(index)
+            && (self.central.at_rest() || self.scans_passively())
             && !self.advertising.is_busy()
             && !self.advertising.is_directed()
             && identity::advertises_privately(index) == Some(true);
-        let (_, until) = identity::last_own_rpa(index).filter(|_| changes)?;
-        Some(until)
+        identity::rpa_timer(index).filter(|_| changes)
     }
 
     /// Change the address when [`Self::next_address_change`] says so (Linux
