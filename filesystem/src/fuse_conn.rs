@@ -447,7 +447,7 @@ impl FuseInode {
         });
         let version = self.conn.attr_version();
         let reply = (self.conn)
-            .request(FuseOpcode::Getattr, self.nodeid, body)
+            .request_attributes(FuseOpcode::Getattr, self.nodeid, &body)
             .await?;
         self.take_attr(&reply, version, false)
     }
@@ -495,7 +495,7 @@ impl FuseInode {
         }
         let version = self.conn.attr_version();
         let reply = (self.conn)
-            .request(FuseOpcode::Setattr, self.nodeid, pod_as_bytes(&input))
+            .request_attributes(FuseOpcode::Setattr, self.nodeid, &pod_as_bytes(&input))
             .await;
         if reply == Err(FsError::Interrupted) {
             // Whether the server did it is not known.
@@ -3730,6 +3730,10 @@ impl FileOps for FuseFile {
 
     fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {
         Box::pin(async move {
+            // The others move what is behind the range.
+            if mode & !self.fallocate_modes() != 0 {
+                return Err(FsError::Unsupported);
+            }
             let handle = self.opened(true).await?;
             handle.fallocate(mode, offset, len).await
         })
