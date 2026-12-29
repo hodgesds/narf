@@ -73,6 +73,30 @@ fn smoke_tcp_e2e_route_metrics() -> TestResult {
 }
 kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_route_metrics);
 
+/// `tp->advmss`: the segments of the peer have the option of timestamps in place of 12 bytes
+/// of what the SYN announced, once both ends have the option.
+fn smoke_tcp_e2e_advmss_is_less_the_timestamps() -> TestResult {
+    let advmss_of_client = |timestamps| {
+        reset();
+        INITIAL.timestamps.set(timestamps);
+        route_with(&[(Metric::AdvMss, 800)])?;
+        let c = open()?;
+        let announced = __with_tcb(c.server, |t| t.opts.peer_mss);
+        let info = tcp_core::tcp_info(c.client).ok_or("the client is gone")?;
+        Ok::<_, &'static str>((announced, info.advmss))
+    };
+    finish((|| {
+        if advmss_of_client(1)? != (Some(800), 788) {
+            return Err("tcpi_advmss has the option of timestamps in it");
+        }
+        if advmss_of_client(0)? != (Some(800), 800) {
+            return Err("tcpi_advmss is less an option that there is not");
+        }
+        Ok(())
+    })())
+}
+kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_advmss_is_less_the_timestamps);
+
 /// What the next connection to the server begins with, after one that had a round trip of
 /// a second, and a window of 20 segments with the threshold at 12: its threshold and its
 /// window in segments (the most for none), and its timeout. `set` changes sysctls.

@@ -401,7 +401,7 @@ fn smoke_first_clamp_leaves_room_for_the_application() -> TestResult {
             return Err("the handshake did not complete");
         };
         let room = __with_tcb(child, |t| {
-            t.recv_buf.limit as u32 - t.window_clamp == u32::from(t.opts.our_mss)
+            t.recv_buf.limit as u32 - t.window_clamp == crate::tcp::window::advmss(t)
         });
         check(
             room == Some(true),

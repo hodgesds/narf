@@ -3056,7 +3056,7 @@ pub fn tcp_info(id: u32) -> Option<TcpInfoSnapshot> {
             t.cong.ssthresh / mss
         },
         snd_cwnd: t.cong.cwnd / mss,
-        advmss: t.opts.our_mss as u32,
+        advmss: window::advmss(&t),
         reordering: t.rack.reordering,
         rcv_space: t.recv_buf.limit.min(u32::MAX as usize) as u32,
         total_retrans: t.total_retrans,
@@ -6170,7 +6170,7 @@ fn rcv_space_adjust(t: &mut Tcb, copied: usize) {
     t.rcv_space.copied = t.rcv_space.copied.wrapping_add(copied as u32);
     let inq = t.recv_buf.in_order_len().min(u32::MAX as usize) as u32;
     let ooo_span = t.recv_buf.ooo_span();
-    let advmss = u32::from(t.opts.our_mss.max(TCP_MIN_MSS));
+    let advmss = window::advmss(t);
     let limit = t.recv_buf.limit.min(u32::MAX as usize) as u32;
     let Some(grown) = t
         .rcv_space

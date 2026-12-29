@@ -29,7 +29,6 @@ use super::comp_sack;
 use super::core::{self as tcp_core, Tcb};
 use super::dst;
 use super::mib::{self, Mib};
-use super::options::TCP_MIN_MSS;
 use super::state_machine::TcpState;
 use super::window;
 use crate::pkt_tcp::{TcpHeader, FLAG_FIN, FLAG_PSH, FLAG_SYN, FLAG_URG, TCP_HDR_MIN};
@@ -106,7 +105,7 @@ pub(super) fn rcv_mss(t: &Tcb) -> u32 {
     if t.rcv_mss_seen != 0 {
         return t.rcv_mss_seen;
     }
-    u32::from(t.opts.our_mss.max(TCP_MIN_MSS))
+    window::advmss(t)
         .min(t.recv_buf.window() / 2)
         .clamp(MSS_MIN, MSS_DEFAULT)
 }
@@ -136,7 +135,7 @@ fn measure_rcv_mss(t: &mut Tcb, hdr: &TcpHeader, len: u32) {
     const REMNANT: u8 = FLAG_FIN | FLAG_URG | FLAG_SYN | FLAG_PSH;
     let last = core::mem::take(&mut t.ack.last_seg_size);
     if len >= rcv_mss(t) {
-        t.rcv_mss_seen = len.min(u32::from(t.opts.our_mss.max(TCP_MIN_MSS)));
+        t.rcv_mss_seen = len.min(window::advmss(t));
         t.ack.pushed |= hdr.flags & FLAG_PSH != 0;
         return;
     }

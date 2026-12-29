@@ -153,8 +153,27 @@ pub(super) fn clamp(t: &Tcb) -> u32 {
     allowed_space(t).min(most).min(own)
 }
 
-fn advmss(t: &Tcb) -> u32 {
+/// What the SYN of this end has announced.
+fn announced_mss(t: &Tcb) -> u32 {
     u32::from(t.opts.our_mss.max(TCP_MIN_MSS))
+}
+
+/// `tp->advmss` of a connection whose handshake is over: a segment has the option of
+/// timestamps in place of some of the data that was announced
+/// (`tcp_rcv_synsent_state_process`, `tcp_rcv_state_process`).
+fn open_advmss(t: &Tcb) -> u32 {
+    match t.opts.timestamps_active {
+        true => announced_mss(t) - TIMESTAMPS_LEN,
+        false => announced_mss(t),
+    }
+}
+
+/// `tp->advmss`: how much data the segments of the peer hold at most.
+pub(crate) fn advmss(t: &Tcb) -> u32 {
+    match t.state {
+        TcpState::SynSent | TcpState::SynReceived => announced_mss(t),
+        _ => open_advmss(t),
+    }
 }
 
 /// `tcp_connect_init`, `tcp_openreq_init_rwin`: the connection is about to offer its first
@@ -197,8 +216,8 @@ fn initial(t: &Tcb) -> u32 {
         _ => false,
     };
     let mss = match stamped {
-        true => advmss(t).saturating_sub(TIMESTAMPS_LEN).max(1),
-        false => advmss(t),
+        true => announced_mss(t) - TIMESTAMPS_LEN,
+        false => announced_mss(t),
     };
     let space = match space > mss {
         true => space / mss * mss,
@@ -247,7 +266,7 @@ pub(crate) fn configure(t: &mut Tcb, window_clamp: u32, rcvbuf: Option<u32>) {
 /// reservation of one segment". A buffer that grows later is offered whole.
 pub(crate) fn opened(t: &mut Tcb) {
     let app_win = t.ctl.app_win.unsigned();
-    let (space, mss) = (allowed_space(t), advmss(t));
+    let (space, mss) = (allowed_space(t), open_advmss(t));
     let mut clamp = match t.window_clamp {
         0 => space,
         clamp => clamp.min(space),
