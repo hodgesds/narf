@@ -8981,7 +8981,7 @@ fn register_controller(
         }
         let id = controllers.len() as u8;
         dev.id = id;
-        let controller = Arc::from(dev);
+        let controller: Arc<Xhci> = Arc::from(dev);
         controllers.push(controller.clone());
         let hook = *ON_CONTROLLER_BOUND.lock();
         (controller, alloc::format!("xhci{id}"), hook)

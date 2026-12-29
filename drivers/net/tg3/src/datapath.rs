@@ -1334,7 +1334,7 @@ impl Tg3 {
         rx.std_prod = RX_PENDING;
         tx.prod = 0;
         tx.cons = 0;
-        tx.len = [0; TX_SLOTS];
+        tx.len.fill(0);
         tx.deadline.fill(None);
         self.rx_ret_pos.store(0, Ordering::Release);
         self.tx_cons_pos.store(0, Ordering::Release);

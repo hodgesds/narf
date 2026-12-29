@@ -998,12 +998,18 @@ mod tests {
             hub_port: Some((0x76, 1)),
             root_port: 1,
             slot: key.1,
+            name: UsbName::new(0xee, [1]),
             remote_wakeup: false,
+            super_speed: false,
+            hub: false,
             runtime_auto: None,
             delay_ms: 2000,
             persist: true,
             reset_resume,
+            disconnect: false,
             connect_ns: 0,
+            busy_ns: 0,
+            armed: false,
             suspended: false,
             since_ns: 0,
             active_ns: 0,
@@ -1012,12 +1018,13 @@ mod tests {
         let after = |entry: Entry, stays_on: bool, no_reset: bool| {
             DEVICES.lock().push(entry);
             note_driver_knows(key.0, key.1, stays_on, no_reset);
-            let after = super::entry(key).map(|e| (e.allows_suspend(&[]), e.runtime_auto));
+            let after = super::entry(key);
+            let after = after.map(|e| (e.allows_suspend(&[]), e.runtime_auto, e.reset_resume));
             DEVICES.lock().retain(|e| e.key != key);
             after
         };
-        if after(new(false), false, false) != Some((true, None))
-            || after(new(false), true, false) != Some((false, Some(false)))
+        if after(new(false), false, false) != Some((true, None, false))
+            || after(new(false), true, false) != Some((false, Some(false), false))
         {
             return TestResult::Fail("only a device that does not wake stays on");
         }
@@ -1025,13 +1032,15 @@ mod tests {
             runtime_auto: Some(true),
             ..new(false)
         };
-        if after(chosen, true, false) != Some((true, Some(true))) {
+        if after(chosen, true, false) != Some((true, Some(true), false)) {
             return TestResult::Fail("what was chosen by hand should stay");
         }
-        if after(new(true), false, false) != Some((false, None))
-            || after(new(true), false, true) != Some((true, None))
+        // Whether the reset keeps it awake is up to its drivers, of which it has none here
+        // (`autosuspend_check`).
+        if after(new(true), false, false) != Some((true, None, true))
+            || after(new(true), false, true) != Some((true, None, false))
         {
-            return TestResult::Fail("a device that needs no reset may sleep");
+            return TestResult::Fail("only a driver that says so spares its device the reset");
         }
         // Nothing happens to one that is not there.
         note_driver_knows(key.0, key.1, true, true);
