@@ -872,7 +872,8 @@ pub mod lock_order {                             // for narf_lib::lockdep
 - `lock_order` keeps the list of sleeping locks that a stack holds, for the check
   of the order in which they are taken (`lib/specification/spec.md` §3.1.1).
   `SleepingLock` and `rtnl_lock` use it. It is empty in a kernel that does not
-  check.
+  check. `lock_order::RECLAIM_CLASS` puts reclaim into that order as a class of its
+  own (Linux `fs_reclaim`), for `narf_memory::slowpath`.
 - The memalloc scopes on a CPU are those of the stack that runs. A task takes its own
   along when it gives up the CPU and when the timer takes it, and a round of tasks
   that is polled on top of a wait begins without those of the waiter. Pumps and timer

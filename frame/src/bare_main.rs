@@ -2756,6 +2756,9 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             narf_memory::reclaim::set_limit_wait_hook(reclaim_wait::wait_at_limit);
             let _ = narf_memory::direct_reclaim::set_in_place_hook(reclaim_wait::reclaim_in_place);
             let _ = narf_memory::slowpath::install_waiter(Some(&reclaim_wait::KERNEL_MEMORY));
+            narf_memory::slowpath::install_reclaim_class(
+                &narf_scheduler::lock_order::RECLAIM_CLASS,
+            );
             let _ = narf_memory::reclaim::set_make_room_hook(reclaim_wait::make_room_on_own_node);
             // Frees that cross a node back above its high watermark
             // wake its allocation waiters through deferred work.

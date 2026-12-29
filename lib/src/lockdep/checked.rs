@@ -686,6 +686,11 @@ pub fn chained_sleeping(stack: &SleepingStack, map: &LockMap) -> u8 {
     on_cpu(|_, _, _| stack.view().made_with(map))
 }
 
+/// Whether the caller's stack, which has the sleeping locks `stack`, holds any.
+pub fn any_sleeping(stack: &SleepingStack) -> bool {
+    stack.view().len() != 0
+}
+
 /// The caller, whose stack holds the sleeping locks `stack`, is about to wait for
 /// another one. As [`before`].
 ///

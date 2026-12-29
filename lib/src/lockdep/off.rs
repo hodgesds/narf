@@ -81,6 +81,11 @@ pub fn chained_sleeping(_: &SleepingStack, _: &LockMap) -> u8 {
 }
 
 #[inline(always)]
+pub fn any_sleeping(_: &SleepingStack) -> bool {
+    false
+}
+
+#[inline(always)]
 pub fn before_sleeping(_: &SleepingStack, _: &LockMap, _: u8) {}
 
 /// See the checked build's.
