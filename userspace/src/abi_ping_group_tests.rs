@@ -184,7 +184,9 @@ fn smoke_abi_ping_group_range_belongs_to_the_namespaces_root() -> TestResult {
             return Err("a second unshare(CLONE_NEWNET) failed");
         }
         let _ = write(earlier, b"0 0\n");
-        if sysctl_read()? != "1\t0\n" || ping_socket() != EACCES {
+        // `from_kgid_munged`: nobody is 1 to 0 of the host, which this user
+        // namespace has no groups for.
+        if sysctl_read()? != "65534\t65534\n" || ping_socket() != EACCES {
             return Err("a descriptor of another namespace changed this one");
         }
         if ping_group_range(0) != NO_PING_GROUPS {
