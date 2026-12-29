@@ -355,13 +355,15 @@ fn group(attrs: &Attrs<'_>, raw: &[u8], msg: &mut Option<&'static str>) -> Resul
         TYPE_RESILIENT => true,
         _ => return refuse(msg, "Invalid group type"),
     };
-    let (entries, rest) = raw.as_chunks::<8>();
-    if entries.is_empty() || !rest.is_empty() {
+    if raw.is_empty() || raw.len() % 8 != 0 {
         return refuse(msg, "Invalid length for nexthop group attribute");
     }
-    let mut members = Vec::with_capacity(entries.len());
-    for [a, b, c, d, low, high, unused @ ..] in entries {
-        if *unused != [0; 2] {
+    let mut members = Vec::with_capacity(raw.len() / 8);
+    for entry in raw.chunks_exact(8) {
+        let [a, b, c, d, low, high, unused @ ..] = entry else {
+            continue;
+        };
+        if unused != [0; 2] {
             return refuse(msg, "Reserved field in nexthop_grp must be 0");
         }
         // `nexthop_grp_weight`.
