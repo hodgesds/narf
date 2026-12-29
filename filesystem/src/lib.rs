@@ -12858,14 +12858,31 @@ struct InitramfsEntry {
     /// File contents, also borrowed from the archive.
     data: &'static [u8],
     /// File mode from the CPIO header (low bits = perms, high bits
-    /// = file type per POSIX). Stage 3 only inspects the
-    /// "is-it-a-regular-file" bit (0o100000).
+    /// = file type per POSIX). See [`Self::file_type`].
     mode: u32,
     /// mtime as `(seconds since epoch)` from the CPIO header. Stage
     /// 3 stuffs this directly into `Stat::mtime_cycles` — the units
     /// disagree but the spec already calls mtime_cycles a stub for
     /// Stage 3 and Stage 4 introduces a real wall-clock conversion.
     mtime: u64,
+}
+
+impl InitramfsEntry {
+    fn file_type(&self) -> FileType {
+        initramfs_file_type(self.mode)
+    }
+}
+
+/// What an archive entry of `mode` is. The data of a symlink is its target
+/// (`do_symlink` in Linux `init/initramfs.c`).
+// LINUX-GAP: `do_name` makes device nodes, FIFOs and sockets with
+// `init_mknod`. Here those entries are empty files.
+fn initramfs_file_type(mode: u32) -> FileType {
+    match mode & 0o170000 {
+        0o040000 => FileType::Dir,
+        0o120000 => FileType::Symlink,
+        _ => FileType::File,
+    }
 }
 
 impl fmt::Debug for InitramfsEntry {
@@ -13061,7 +13078,7 @@ fn canonicalize_cpio_name(raw: &str) -> &str {
 /// Walk every entry under `prefix` and report the immediate-child
 /// names (one path component below `prefix`), deduplicated. For
 /// each unique child, mark it as Dir if any deeper entry begins
-/// with `prefix/child/`, else File.
+/// with `prefix/child/`, else as the type of its own entry.
 ///
 /// Used by both [`InitramfsRoot::iter`] and the nested
 /// `InitramfsDir` wrapper. Without this, `ls /` was returning the
@@ -13074,8 +13091,7 @@ fn collect_immediate_children<'a>(
 ) -> Vec<(String, FileType)> {
     use alloc::collections::BTreeMap;
     use alloc::string::ToString;
-    // (child, has_subentries)
-    let mut seen: BTreeMap<&'a str, bool> = BTreeMap::new();
+    let mut seen: BTreeMap<&'a str, FileType> = BTreeMap::new();
     for e in entries.iter() {
         let canon = canonicalize_cpio_name(e.name);
         let rest = if prefix.is_empty() {
@@ -13095,27 +13111,18 @@ fn collect_immediate_children<'a>(
             Some(slash) => (&rest[..slash], &rest[slash + 1..]),
             None => (rest, ""),
         };
-        let has_children = !tail.is_empty() || (rest == first && (e.mode & 0o170000 == 0o040000));
-        match seen.get_mut(first) {
-            Some(flag) => {
-                *flag |= has_children;
-            }
-            None => {
-                seen.insert(first, has_children);
-            }
+        let kind = if tail.is_empty() {
+            e.file_type()
+        } else {
+            FileType::Dir
+        };
+        let known = seen.entry(first).or_insert(kind);
+        if kind == FileType::Dir {
+            *known = kind;
         }
     }
     seen.into_iter()
-        .map(|(name, is_dir)| {
-            (
-                name.to_string(),
-                if is_dir {
-                    FileType::Dir
-                } else {
-                    FileType::File
-                },
-            )
-        })
+        .map(|(name, kind)| (name.to_string(), kind))
         .collect()
 }
 
@@ -13453,11 +13460,7 @@ impl FileOps for InitramfsFile {
             size: self.data.len() as u64,
             blocks: (self.data.len() as u64).div_ceil(512),
             mode: Mode {
-                file_type: if self.mode & 0o170000 == 0o040000 {
-                    FileType::Dir
-                } else {
-                    FileType::File
-                },
+                file_type: initramfs_file_type(self.mode),
                 perms: (self.mode & 0o777) as u16,
             },
             mtime_cycles: self.mtime,
