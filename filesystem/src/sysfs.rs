@@ -338,8 +338,7 @@ pub type BinAttrRead = Arc<dyn Fn(usize, &mut [u8]) -> usize + Send + Sync>;
 
 // ── Net interface snapshot hook ───────────────────────────────────────
 
-/// Snapshot of one net interface's key fields.  Returned by the hook
-/// so sysfs doesn't need to take a hard dep on `narf-net`.
+/// `base.duplex` of `struct ethtool_link_ksettings`, where it is known.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum NetDuplex {
     Half,
@@ -425,8 +424,6 @@ pub struct NetIfaceInfo {
     pub carrier_changes: u32,
     pub carrier_up_count: u32,
     pub carrier_down_count: u32,
-    pub speed_mbps: Option<u32>,
-    pub duplex: Option<NetDuplex>,
     /// Any bytes but NUL.
     pub ifalias: Vec<u8>,
     pub tx_queue_len: u32,

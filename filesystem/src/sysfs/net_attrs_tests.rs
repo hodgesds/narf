@@ -103,3 +103,53 @@ fn smoke_sysfs_net_attributes_are_written() -> TestResult {
     verdict
 }
 kernel_test_in!("filesystem", smoke_sysfs_net_attributes_are_written);
+
+/// Linux: `speed_show` and `duplex_show` are EINVAL for a driver without
+/// `get_link_ksettings`, also while the device is up; one that does not know them is of
+/// the speed -1 and an unknown duplex.
+fn smoke_sysfs_net_speed_is_the_drivers() -> TestResult {
+    fn devices() -> Vec<NetIfaceInfo> {
+        let dev = |name: &str| NetIfaceInfo {
+            key: name.to_string(),
+            name: name.to_string(),
+            ifindex: 9,
+            link_up: true,
+            ..NetIfaceInfo::default()
+        };
+        alloc::vec![dev("none0"), dev("unknown0"), dev("known0")]
+    }
+    let before = swap_link_settings(Some(|key| match key {
+        "unknown0" => Some((None, None)),
+        "known0" => Some((Some(100), Some(NetDuplex::Half))),
+        _ => None,
+    }));
+    sysfs::install_net_snapshot_hook(devices);
+    sysfs::__reset_for_test();
+    sysfs::populate_net_class();
+    let shows = |name: &str, attr: &str| {
+        let net = sysfs::get_root()
+            .get_child("devices")
+            .and_then(|devices| devices.get_child("virtual"))
+            .and_then(|devices| devices.get_child("net"))
+            .and_then(|net| net.get_child(name));
+        net.map_or(Err(FsError::NotFound), |dev| dev.attr_show_result(attr))
+    };
+    let mut verdict = TestResult::Pass;
+    for (name, speed, duplex) in [
+        ("none0", None, None),
+        ("unknown0", Some("-1\n"), Some("unknown\n")),
+        ("known0", Some("100\n"), Some("half\n")),
+    ] {
+        for (attr, want) in [("speed", speed), ("duplex", duplex)] {
+            let want = want.map(ToString::to_string).ok_or(FsError::InvalidData);
+            if shows(name, attr) != want {
+                verdict = TestResult::Fail("speed or duplex is not what the driver says");
+            }
+        }
+    }
+    sysfs::install_net_snapshot_hook(Vec::new);
+    sysfs::__reset_for_test();
+    swap_link_settings(before);
+    verdict
+}
+kernel_test_in!("filesystem", smoke_sysfs_net_speed_is_the_drivers);

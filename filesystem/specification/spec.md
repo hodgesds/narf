@@ -5046,7 +5046,9 @@ what is written goes to the function that
 `sysfs::net_attrs::install_store(fn(&str, &str, &[u8]) -> Result<(), i32>)` has set,
 with the key of the device and the name of the file, and its errno is the writer's.
 `carrier`, `speed`, `duplex`, `dormant` and `testing` are `EINVAL` while the device is
-down, and `name_assign_type` while nobody knows who named it (`net-sysfs.c`).
+down, and `name_assign_type` while nobody knows who named it (`net-sysfs.c`). `speed` and
+`duplex` come from the function that `net_attrs::install_link_settings` has set and are
+`EINVAL` also for a device whose driver has no link settings.
 `uevent::UeventReader::set_scope(UeventScope)` says which events a reader gets, by
 the network namespace of its socket: `Initial` and `Namespace`, for one that the
 initial user namespace owns, those of its network devices and of everything that has

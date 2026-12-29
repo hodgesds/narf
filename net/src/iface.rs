@@ -35,6 +35,8 @@ mod boot_names;
 pub mod flags;
 #[path = "iface_index.rs"]
 mod index;
+#[path = "iface_link_settings.rs"]
+mod link_settings;
 #[path = "iface_monitor.rs"]
 mod monitor;
 #[path = "iface_names.rs"]
@@ -45,6 +47,7 @@ mod rename;
 pub(crate) mod walk;
 pub use admin::{set_open_stop_target, OpenStopEvent, OpenStopTarget};
 pub use index::{lookup_port, lookup_uid, port_of, redirect_port, stable_ifindex, uid_of, DevUid};
+pub use link_settings::{link_settings, LinkSettings};
 pub use monitor::{
     begin_monitor_rx, enable_monitor_tx, end_monitor_rx, monitor_rx_current, on_monitor_frame_from,
     set_link_layer, LinkLayer, MonitorRxToken, MonitorTxFn,

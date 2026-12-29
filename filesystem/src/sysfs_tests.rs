@@ -786,8 +786,6 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
                 carrier_changes: 3,
                 carrier_up_count: 2,
                 carrier_down_count: 1,
-                speed_mbps: Some(2500),
-                duplex: Some(NetDuplex::Full),
                 tx_queue_len: 1000,
                 stats: NetIfaceStats {
                     rx_packets: 1,
@@ -819,6 +817,9 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
             },
         ]
     }
+    let settings = crate::sysfs::net_attrs::swap_link_settings(Some(|key| {
+        (key == "eth0").then_some((Some(2500), Some(NetDuplex::Full)))
+    }));
     crate::sysfs::install_net_snapshot_hook(two_devices);
     crate::sysfs::populate_net_class();
     let root = crate::sysfs::get_root();
@@ -928,6 +929,7 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
     }) {
         verdict = TestResult::Fail("/sys/class/net/eth0/statistics is incomplete");
     }
+    crate::sysfs::net_attrs::swap_link_settings(settings);
     crate::sysfs::install_net_snapshot_hook(Vec::new);
     crate::sysfs::__reset_for_test();
     verdict

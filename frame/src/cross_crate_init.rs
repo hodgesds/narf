@@ -222,6 +222,14 @@ fn install_proc_ext_hooks() {
         let nic = narf_net::iface::snapshot_by_sysfs_key(key)?;
         Some(net_iface_info(nic, &narf_wireless::registry::list()))
     });
+    narf_filesystem::sysfs::net_attrs::install_link_settings(|key| {
+        let (speed, duplex) = narf_net::iface::link_settings(key)?;
+        let duplex = duplex.map(|duplex| match duplex {
+            narf_net::iface::LinkDuplex::Half => narf_filesystem::sysfs::NetDuplex::Half,
+            narf_net::iface::LinkDuplex::Full => narf_filesystem::sysfs::NetDuplex::Full,
+        });
+        Some((speed, duplex))
+    });
     narf_filesystem::sysfs::install_net_iflink_hook(|key| {
         let nic = narf_net::iface::snapshot_by_sysfs_key(key)?;
         Some(narf_net::netlink_route::link_ops::dev_get_iflink(&nic))
@@ -477,11 +485,6 @@ fn net_iface_info(
         carrier_changes: nic.carrier_changes,
         carrier_up_count: nic.carrier_up_count,
         carrier_down_count: nic.carrier_down_count,
-        speed_mbps: nic.speed_mbps,
-        duplex: nic.duplex.map(|duplex| match duplex {
-            narf_net::iface::LinkDuplex::Half => narf_filesystem::sysfs::NetDuplex::Half,
-            narf_net::iface::LinkDuplex::Full => narf_filesystem::sysfs::NetDuplex::Full,
-        }),
         ifalias: nic.ifalias,
         tx_queue_len: nic.tx_queue_len,
         gro_flush_timeout_ns: nic.gro_flush_timeout_ns,

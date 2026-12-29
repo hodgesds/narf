@@ -36,6 +36,30 @@ pub fn install_store(store: StoreFn) {
     *STORE.lock() = Some(store);
 }
 
+/// `netif_get_link_ksettings` of the device by its [`NetIfaceInfo::key`]: its speed in
+/// Mbit/s and its duplex, each `None` where it is unknown. `None` for a device whose
+/// driver has no such settings.
+pub type LinkSettingsFn = fn(&str) -> Option<(Option<u32>, Option<NetDuplex>)>;
+
+static LINK_SETTINGS: IrqSafeSpinLock<Option<LinkSettingsFn>> = IrqSafeSpinLock::new(None);
+
+/// Install the hook for `speed` and `duplex`. Without it no device has any.
+pub fn install_link_settings(settings: LinkSettingsFn) {
+    *LINK_SETTINGS.lock() = Some(settings);
+}
+
+/// Put `settings` in place of the hook that is there, which it returns.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn swap_link_settings(settings: Option<LinkSettingsFn>) -> Option<LinkSettingsFn> {
+    core::mem::replace(&mut *LINK_SETTINGS.lock(), settings)
+}
+
+/// `sysfs_get_link_ksettings`: nothing of a device that is down (`netif_running`).
+fn link_settings(dev: &NetIfaceInfo) -> Option<(Option<u32>, Option<NetDuplex>)> {
+    let settings = *LINK_SETTINGS.lock();
+    settings.filter(|_| dev.link_up)?(&dev.key)
+}
+
 /// Put `store` in place of the hook that is there, which it returns.
 #[cfg(any(test, feature = "kernel-test"))]
 fn swap_store(store: Option<StoreFn>) -> Option<StoreFn> {
@@ -166,19 +190,19 @@ pub(super) fn publish(kobj: &Arc<Kobject>, info: &NetIfaceInfo) {
         };
         line(state)
     });
-    // These say nothing of a device that is down (`netif_running`).
     show(kobj, key, "speed", |dev| {
-        let speed = dev.speed_mbps.map_or(-1, i64::from);
-        dev.link_up.then(|| line(speed))
+        let (speed, _) = link_settings(dev)?;
+        Some(line(speed.map_or(-1, i64::from)))
     });
     show(kobj, key, "duplex", |dev| {
-        let duplex = match dev.duplex {
+        let (_, duplex) = link_settings(dev)?;
+        Some(line(match duplex {
             Some(NetDuplex::Half) => "half",
             Some(NetDuplex::Full) => "full",
             None => "unknown",
-        };
-        dev.link_up.then(|| line(duplex))
+        }))
     });
+    // These say nothing of a device that is down (`netif_running`).
     show(kobj, key, "dormant", |dev| {
         dev.link_up.then(|| line(u8::from(dev.dormant)))
     });

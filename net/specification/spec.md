@@ -1557,7 +1557,7 @@ bond is of the type of its slaves (Bonding devices).
 
 `iface::attrs::store(key, attr, data, asks)` is a write to a file of
 `/sys/class/net/<dev>/` (`netdev_store`): `data` is a number as `kstrtoul` reads it, or
-the text of `ifalias` (`netif_set_alias`; at most 255 bytes, UTF-8). `asks` says
+the bytes of `ifalias` (`netif_set_alias`; at most 255, up to a NUL). `asks` says
 whether the writer has CAP_NET_ADMIN over the network namespace of the device, and,
 with `None`, over the host, which `tx_queue_len`, `gro_flush_timeout` and
 `napi_defer_hard_irqs` need as well. The rest runs under the RTNL. `flags` are taken as
@@ -1567,6 +1567,13 @@ says `EOPNOTSUPP`. `gro_flush_timeout`, `napi_defer_hard_irqs` and `threaded` ar
 the device and for each of its NAPI instances, and a new instance begins with them.
 RTM_SETLINK takes `IFLA_IFALIAS`, `IFLA_CARRIER` and `IFLA_PROTO_DOWN` through the same
 functions, and a link message has the alias.
+
+`iface::link_settings(name)` is the speed and duplex that a device's driver tells
+(`netif_get_link_ksettings`), which `/sys/class/net/<dev>/speed` and `duplex` show. A
+network card has what its driver told last, veth and tun 10 Gbit/s, a bond the sum of its
+slaves, a bridge the speed of its fastest port that is up, and VLAN, macvlan, ipvlan and
+VXLAN devices those of the device below. `lo`, dummy, WireGuard, xfrm, MACsec and wireless
+devices have none (`None`, and `EINVAL` in sysfs).
 
 Creation and replacement honor Linux `NLM_F_CREATE`, `NLM_F_EXCL`, and
 `NLM_F_REPLACE` semantics per object, with the errnos of the Linux handler:
