@@ -185,13 +185,13 @@ fn kswapd_spawn_workers(node: usize, want: usize) {
         }
         let tid = if worker == 0 {
             narf_scheduler::spawn_stackful_with_spec(
-                kswapd_kthread(node),
+                as_kswapd(kswapd_kthread(node)),
                 spec,
                 narf_scheduler::StackfulOptions::default(),
             )
         } else {
             narf_scheduler::spawn_stackful_with_spec(
-                kswapd_helper_kthread(node, worker),
+                as_kswapd(kswapd_helper_kthread(node, worker)),
                 spec,
                 narf_scheduler::StackfulOptions::default(),
             )
@@ -229,41 +229,56 @@ fn kswapd_resize_hook() {
     feature = "idt-selftest"
 )))]
 fn kswapd_reclaim_chunk(node: usize, worker: usize, workers: usize, chunk: usize) -> usize {
-    // Memalloc scope for the synchronous chunk only (never across the
-    // park/yield awaits): kswapd's own allocations may draw the reserve
-    // and must not request reclaim/OOM, wake kswapd, or compact.
-    let _scope = narf_memory::context::MemallocScope::reclaim();
-    // Split the chunk between anonymous (swap) and file-cache reclaim
-    // per `vm.swappiness`; both arms carry this node's ReclaimCtx
-    // (slice B) and run over this worker's hash partition (slice D).
-    let ctx = narf_memory::reclaim::ReclaimCtx::for_node(node, chunk);
-    let (anon_share, file_share) =
-        narf_memory::reclaim::split_reclaim_target(chunk, narf_memory::reclaim::swappiness());
-    let anon_freed = narf_memory::reclaim::reclaim_anon_pages_worker(
-        &ctx.with_target(anon_share),
-        worker,
-        workers,
-    );
-    let file_freed =
-        narf_memory::reclaim::try_to_free_worker(&ctx.with_target(file_share), worker, workers);
-    // Spill undershoot to the other source, same partition: whichever
-    // source undershot its share, redirect the shortfall to the other
-    // (swappiness=0 still swaps once the file cache is exhausted).
-    let mut spill = 0;
-    let file_short = file_share - file_freed.min(file_share);
-    if file_short > 0 {
-        spill += narf_memory::reclaim::reclaim_anon_pages_worker(
-            &ctx.with_target(file_short),
+    // kswapd's own allocations may draw the reserve
+    // and must not request reclaim/OOM, wake kswapd, or compact. What it waits for is
+    // what every allocation may wait for (`balance_pgdat`).
+    narf_memory::slowpath::as_reclaim(true, || {
+        // Split the chunk between anonymous (swap) and file-cache reclaim
+        // per `vm.swappiness`; both arms carry this node's ReclaimCtx
+        // (slice B) and run over this worker's hash partition (slice D).
+        let ctx = narf_memory::reclaim::ReclaimCtx::for_node(node, chunk);
+        let (anon_share, file_share) =
+            narf_memory::reclaim::split_reclaim_target(chunk, narf_memory::reclaim::swappiness());
+        let anon_freed = narf_memory::reclaim::reclaim_anon_pages_worker(
+            &ctx.with_target(anon_share),
             worker,
             workers,
         );
-    }
-    let anon_short = anon_share - anon_freed.min(anon_share);
-    if anon_short > 0 {
-        spill +=
-            narf_memory::reclaim::try_to_free_worker(&ctx.with_target(anon_short), worker, workers);
-    }
-    anon_freed.saturating_add(file_freed).saturating_add(spill)
+        let file_freed =
+            narf_memory::reclaim::try_to_free_worker(&ctx.with_target(file_share), worker, workers);
+        // Spill undershoot to the other source, same partition: whichever
+        // source undershot its share, redirect the shortfall to the other
+        // (swappiness=0 still swaps once the file cache is exhausted).
+        let mut spill = 0;
+        let file_short = file_share - file_freed.min(file_share);
+        if file_short > 0 {
+            spill += narf_memory::reclaim::reclaim_anon_pages_worker(
+                &ctx.with_target(file_short),
+                worker,
+                workers,
+            );
+        }
+        let anon_short = anon_share - anon_freed.min(anon_share);
+        if anon_short > 0 {
+            spill += narf_memory::reclaim::try_to_free_worker(
+                &ctx.with_target(anon_short),
+                worker,
+                workers,
+            );
+        }
+        anon_freed.saturating_add(file_freed).saturating_add(spill)
+    })
+}
+
+/// Everything a thread allocates that frees memory comes out of the reserve, and waits for
+/// nobody (`PF_MEMALLOC` of `kswapd` and `oom_reaper`).
+#[cfg(not(any(
+    feature = "kernel-test",
+    feature = "boot-smoke",
+    feature = "idt-selftest"
+)))]
+fn as_kswapd<F: core::future::Future>(thread: F) -> narf_memory::context::Scoped<F> {
+    narf_memory::context::scoped(narf_memory::context::AllocFlags::MEMALLOC, thread)
 }
 
 /// Claim-and-reclaim loop shared by leader and helpers for one
@@ -584,6 +599,7 @@ async fn kswapd_kthread(node: usize) {
     let mut bound_retries = narf_memory::oom::ReclaimRetries::new();
     let mut bound_to = Constraint::None;
     let mut freed_nothing = false;
+    reclaim_wait::kswapd_runs();
     loop {
         let settled = freed_nothing || narf_memory::reclaim::reclaim_goal_node(node) == 0;
         let asleep_since = narf_time::monotonic_ns();
@@ -2739,6 +2755,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
             narf_memory::reclaim::set_kswapd_wake_hook(kswapd_wake);
             narf_memory::reclaim::set_limit_wait_hook(reclaim_wait::wait_at_limit);
             let _ = narf_memory::direct_reclaim::set_in_place_hook(reclaim_wait::reclaim_in_place);
+            let _ = narf_memory::slowpath::install_waiter(Some(&reclaim_wait::KERNEL_MEMORY));
             let _ = narf_memory::reclaim::set_make_room_hook(reclaim_wait::make_room_on_own_node);
             // Frees that cross a node back above its high watermark
             // wake its allocation waiters through deferred work.
@@ -7095,7 +7112,11 @@ fn run_async_demo() -> ! {
         let mut spec = narf_scheduler::TaskSpec::kernel_any();
         spec.affinity.preferred = Some(narf_scheduler::affinity::CpuId(cpu));
         let tid = narf_scheduler::spawn_stackful_with_spec(
-            rcu_reclaim_kthread(worker),
+            // What it frees may be what the others wait for.
+            narf_memory::context::scoped(
+                narf_memory::context::AllocFlags::NO_WAIT,
+                rcu_reclaim_kthread(worker),
+            ),
             spec,
             narf_scheduler::StackfulOptions::default(),
         );
@@ -7111,7 +7132,7 @@ fn run_async_demo() -> ! {
     // keep a victim's memory. The kswapd workers make the same `reap_all` pass
     // on their CPUs, and `reap_all` lets one pass run at a time.
     let oom_reaper_tid = narf_scheduler::spawn_stackful_with_spec(
-        oom_reaper_kthread(),
+        as_kswapd(oom_reaper_kthread()),
         narf_scheduler::TaskSpec::kernel_any(),
         narf_scheduler::StackfulOptions::default(),
     );

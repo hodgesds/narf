@@ -562,10 +562,11 @@ pub(crate) fn try_direct_compact(node: usize, order: usize) -> Option<usize> {
     if order == 0 || !crate::context::irqs_enabled() {
         return None;
     }
-    // NoFs/NoIo/Atomic/memalloc allocations never compact: migration takes
-    // region/pt locks and allocates destinations, which deadlocks against
-    // a filesystem/writeback lock holder and recurses for reclaim itself.
-    if !crate::context::alloc_flags().may_reclaim() || !compaction_suitable(node, order) {
+    // Atomic, memalloc and `NO_IO` allocations never compact (`gfp_compaction_allowed`):
+    // migration takes region/pt locks and allocates destinations, which recurses for
+    // reclaim itself. It moves pages of programs alone, none of a file, so a scope of a
+    // filesystem does not matter.
+    if !crate::context::alloc_flags().may_start_io() || !compaction_suitable(node, order) {
         return None;
     }
     DIRECT_COMPACT_EVENTS.fetch_add(1, Ordering::Relaxed);

@@ -273,6 +273,10 @@ impl OomKiller for ProcessOomKiller {
         Some(victim)
     }
 
+    fn waits_for_victim(&self) -> bool {
+        victim_is_exiting(narf_time::monotonic_ns(), Constraint::None)
+    }
+
     fn select_victim_in(&self, pids: &[u64]) -> Option<OomVictim> {
         check_panic_on_oom(true);
         let victim = self.select_scoped(Some(pids), Constraint::None)?;

@@ -232,7 +232,16 @@ fn node_reclaim(node: usize, pages: usize, reach: Reach) -> usize {
         return 0;
     }
     let mut freed = None;
-    let mut pass = || freed = reclaim_alone(node, || make_room(node, pages, mode, reach));
+    let limits = if crate::context::alloc_flags().may_enter_fs() {
+        ReclaimFlags::empty()
+    } else {
+        ReclaimFlags::NO_FS
+    };
+    let mut pass = || {
+        freed = crate::slowpath::as_reclaim(limits == ReclaimFlags::empty(), || {
+            reclaim_alone(node, || make_room(node, pages, mode, reach, limits))
+        });
+    };
     match reach {
         Reach::Inside => run_in_place(InPlaceFor::Pages, &mut pass),
         // The one who called [`make_room_outside`] has seen to all that.
@@ -251,10 +260,13 @@ fn node_reclaim(node: usize, pages: usize, reach: Reach) -> usize {
 }
 
 /// The passes of [`node_reclaim`], until `pages` pages are free or one frees nothing.
-fn make_room(node: usize, pages: usize, mode: u32, reach: Reach) -> usize {
+/// `limits`: what the scope of the one who needs them forbids.
+fn make_room(node: usize, pages: usize, mode: u32, reach: Reach, limits: ReclaimFlags) -> usize {
     let unmap = mode & RECLAIM_UNMAP != 0;
     let target = pages.max(BATCH);
-    let cache = ReclaimFlags::DIRECT.union(ReclaimFlags::NO_SWAP);
+    let cache = ReclaimFlags::DIRECT
+        .union(ReclaimFlags::NO_SWAP)
+        .union(limits);
     let cache = if unmap {
         cache
     } else {

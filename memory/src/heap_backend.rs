@@ -370,6 +370,7 @@ pub fn alloc_shared(layout: Layout) -> *mut u8 {
     install_default_if_unset();
     use core::sync::atomic::Ordering;
     let node = crate::frame::current_cpu_node();
+    crate::slowpath::might_reclaim();
     let mut rounds = 0;
     let ptr = loop {
         let ptr = match HEAP_BACKEND_KIND.load(Ordering::Acquire) {

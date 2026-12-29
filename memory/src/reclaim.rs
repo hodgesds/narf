@@ -1202,10 +1202,11 @@ fn publish_reclaim_work(
     }
     // Inferred atomicity (a lock happens to be held) does not strip an
     // explicit authorization: publishing is atomic-safe and the waiter
-    // waits outside the lock. IRQ context and an explicit atomic scope do.
+    // waits outside the lock. IRQ context and an explicit atomic scope do, and one of a
+    // filesystem or of I/O, whose reclaim was not a full one (`out_of_memory`).
     let authorize_oom = authorize_oom
         && !narf_lib::context::in_irq()
-        && !crate::context::explicit_alloc_flags().contains(crate::context::AllocFlags::ATOMIC);
+        && crate::context::explicit_alloc_flags().may_enter_fs();
     let oom_requires_waiter = oom_requires_waiter && authorize_oom;
     let request = RECLAIM_REQUESTS.get(node)?;
     let oom = if authorize_oom { RECLAIM_OOM_BIT } else { 0 };
@@ -2060,6 +2061,10 @@ impl ReclaimFlags {
     /// Pages that a program has mapped stay, and nobody is asked to unmap them
     /// (`may_unmap` of a `scan_control`).
     pub const NO_UNMAP: ReclaimFlags = ReclaimFlags(1 << 7);
+    /// The one who needs the memory holds something of a filesystem: a cache that would
+    /// enter one to give memory back stays as it is (no `__GFP_FS` in a `scan_control`,
+    /// which `super_cache_scan` asks for).
+    pub const NO_FS: ReclaimFlags = ReclaimFlags(1 << 8);
 
     /// Empty flag set.
     #[inline]
@@ -2644,8 +2649,8 @@ pub const GLOBAL_ALLOC_SHRINKS_UNDER_SPINLOCK: bool = false;
 /// pressure. Returns the number freed.
 ///
 /// ALLOCATION-FREE: kswapd and legacy explicit charge paths can enter while
-/// memory is scarce. `GlobalAlloc::alloc` never calls this function, only the
-/// shrinkers of files. Both arms are allocation-free:
+/// memory is scarce. `GlobalAlloc::alloc` does not call this function: it reclaims
+/// in [`crate::slowpath`], if its caller may sleep. Both arms are allocation-free:
 ///   1. the per-page frame LRU (`reclaim_target_pages`) — reclaims the
 ///      oldest cold tracked frames first (proper aging), and
 ///   2. the shrinker path (`shrink_all`) for the remaining deficit —

@@ -180,19 +180,21 @@ impl AllocContext {
 // `memalloc_nofs_save()` / `PF_MEMALLOC`, they are ambient state a scope
 // installs around a synchronous section (a filesystem transaction, kswapd's
 // reclaim chunk, the OOM reap), and the allocator consults the ambient
-// flags at its reclaim/compaction/OOM decision points. Without this, an
+// flags at its reclaim/compaction/OOM decision points ([`crate::slowpath`]). Without this, an
 // allocation made by kswapd itself, or under a filesystem lock, could
 // re-enter reclaim, request OOM, or compact — deadlocking against the very
 // locks reclaim needs, or killing a process to satisfy the reclaimer.
 //
 // `memory` cannot see the current task, so the scope is kept by the CPU. It is the
 // task's all the same, as Linux's `current->flags` is: when a task with a stack of
-// its own gives up the CPU inside one, as it does for a device that is busy, the
-// scheduler takes the scope along ([`leave_scopes`], [`return_to_scopes`]), and the
-// timer does not switch the task out. The guard must not be held across an
+// its own gives up the CPU inside one, as it does for a device that is busy, or has
+// it taken away by the timer, the
+// scheduler takes the scope along ([`leave_scopes`], [`return_to_scopes`]). The guard
+// must not be held across an
 // `.await`, which can go on in another task. The guard is `!Send` so it
 // cannot be moved into a spawned future; callers wrap each synchronous
-// chunk (kswapd wraps one reclaim chunk, never its park/await loop). An IRQ
+// chunk, or have a whole future run in a scope ([`scoped`]), which enters it for
+// each poll. An IRQ
 // landing inside a scope observes the flags too: that only makes its
 // allocation more restricted (no reclaim entry, reserve access it already
 // has as atomic), never less.
@@ -213,6 +215,7 @@ impl core::fmt::Display for AllocFlags {
             (Self::NO_IO, "NOIO"),
             (Self::ATOMIC, "ATOMIC"),
             (Self::MEMALLOC, "MEMALLOC"),
+            (Self::NO_WAIT, "NOWAIT"),
         ] {
             if self.contains(flag) {
                 write!(f, "{separator}{name}")?;
@@ -236,13 +239,14 @@ impl AllocFlags {
     pub const NOFS: Self = Self::NO_FS;
     /// Linux `GFP_NOIO`. Alias of [`Self::NO_IO`].
     pub const NOIO: Self = Self::NO_IO;
-    /// Must not enter filesystem reclaim (`GFP_NOFS`): the caller holds a
-    /// filesystem lock reclaim would need.
+    /// Reclaim for it must not enter a filesystem (`GFP_NOFS`): the caller holds a
+    /// lock of one, or a transaction of one is open. Clean pages still go, and
+    /// anonymous ones to swap, which never lies on a filesystem that is mounted. The
+    /// OOM killer is not asked, since the process that it takes may have to wait for
+    /// that filesystem to end.
     pub const NO_FS: Self = Self(1 << 0);
-    /// Must not start or wait on I/O in reclaim (`GFP_NOIO`): the caller is
-    /// in the writeback path reclaim would recurse into. Implies the
-    /// allocator enters no reclaim at all here, as there is no I/O-free
-    /// shrinker split to offer it.
+    /// Reclaim for it must not start or wait for I/O (`GFP_NOIO`), nor enter a
+    /// filesystem: the caller is what I/O waits for. Clean pages still go.
     pub const NO_IO: Self = Self(1 << 1);
     /// Must not sleep or enter reclaim/compaction (`GFP_ATOMIC`): IRQ or
     /// spinlock-held context. May draw on the atomic reserve headroom.
@@ -251,6 +255,10 @@ impl AllocFlags {
     /// `PF_MEMALLOC`): may draw the reserve to zero, must never request
     /// reclaim or OOM, wake kswapd, or compact.
     pub const MEMALLOC: Self = Self(1 << 3);
+    /// Must not wait for memory (`GFP_NOWAIT`, but with a part of the reserve), though
+    /// it may be a task that asks: work that runs on top of whoever waits, whose stack
+    /// is not its own to sleep on.
+    pub const NO_WAIT: Self = Self(1 << 4);
 
     #[inline]
     pub const fn contains(self, other: Self) -> bool {
@@ -268,14 +276,26 @@ impl AllocFlags {
         self.contains(Self::ATOMIC)
     }
 
-    /// Whether the allocator may enter reclaim work (direct slab reclaim,
-    /// direct compaction, an OOM-authorized request) for this allocation.
+    /// Whether the allocator may reclaim for this allocation (Linux
+    /// `__GFP_DIRECT_RECLAIM` without `PF_MEMALLOC`). What that may do is up to
+    /// [`Self::may_start_io`] and [`Self::may_enter_fs`].
     #[inline]
     pub const fn may_reclaim(self) -> bool {
-        !self.contains(Self::NO_FS)
-            && !self.contains(Self::NO_IO)
-            && !self.contains(Self::ATOMIC)
-            && !self.contains(Self::MEMALLOC)
+        !self.contains(Self::ATOMIC) && !self.contains(Self::MEMALLOC)
+    }
+
+    /// Whether reclaim for this allocation may write to a device and wait for that
+    /// (`__GFP_IO`), and memory may be compacted for it (`gfp_compaction_allowed`).
+    #[inline]
+    pub const fn may_start_io(self) -> bool {
+        self.may_reclaim() && !self.contains(Self::NO_IO)
+    }
+
+    /// Whether reclaim for this allocation may enter a filesystem, and a process be
+    /// killed for it (`__GFP_FS`). `NO_IO` implies `NO_FS` (`current_gfp_context`).
+    #[inline]
+    pub const fn may_enter_fs(self) -> bool {
+        self.may_start_io() && !self.contains(Self::NO_FS)
     }
 }
 
@@ -408,6 +428,12 @@ impl MemallocScope {
         Self::enter(AllocFlags::NO_IO.union(AllocFlags::NO_FS))
     }
 
+    /// For work that runs on top of whoever waits: allocations inside do not wait
+    /// for memory ([`AllocFlags::NO_WAIT`]).
+    pub fn no_wait() -> Self {
+        Self::enter(AllocFlags::NO_WAIT)
+    }
+
     /// Non-blocking scope (Linux `GFP_ATOMIC`): allocations inside draw
     /// only on pre-grown reserves / per-CPU magazines under try-locks —
     /// no sleeping, reclaim, compaction, writeback, or lock waits.
@@ -428,6 +454,48 @@ impl Drop for MemallocScope {
             debug_assert_ne!(depth, 0, "MemallocScope held across an await");
             SCOPE_FLAGS[cpu].store(self.previous, Ordering::Release);
         });
+    }
+}
+
+/// Run `future` in a scope: `flags` hold for whatever it allocates, on whichever CPU
+/// and stack each of its polls runs, and for nothing between two of them.
+/// `memalloc_nofs_save` and its like for a section with `.await`s in it.
+pub fn scoped<F: core::future::Future>(flags: AllocFlags, future: F) -> Scoped<F> {
+    Scoped { flags, future }
+}
+
+/// [`scoped`] for a section that holds a lock of a filesystem or a transaction of one
+/// (`memalloc_nofs_save`).
+pub fn nofs<F: core::future::Future>(future: F) -> Scoped<F> {
+    scoped(AllocFlags::NO_FS, future)
+}
+
+/// [`scoped`] for a section that I/O waits for (`memalloc_noio_save`).
+pub fn noio<F: core::future::Future>(future: F) -> Scoped<F> {
+    scoped(AllocFlags::NO_IO.union(AllocFlags::NO_FS), future)
+}
+
+/// The future of [`scoped`].
+#[must_use = "futures do nothing unless they are polled"]
+#[derive(Debug)]
+pub struct Scoped<F> {
+    flags: AllocFlags,
+    future: F,
+}
+
+impl<F: core::future::Future> core::future::Future for Scoped<F> {
+    type Output = F::Output;
+
+    fn poll(
+        self: core::pin::Pin<&mut Self>,
+        cx: &mut core::task::Context<'_>,
+    ) -> core::task::Poll<F::Output> {
+        // SAFETY: `future` is pinned with the whole: nothing here moves it, `Scoped`
+        // has no `Drop`, and it is `Unpin` only if the future is.
+        let this = unsafe { self.get_unchecked_mut() };
+        let _scope = MemallocScope::enter(this.flags);
+        // SAFETY: as above.
+        unsafe { core::pin::Pin::new_unchecked(&mut this.future) }.poll(cx)
     }
 }
 

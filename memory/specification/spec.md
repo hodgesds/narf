@@ -893,6 +893,42 @@ pub fn direct_reclaim::direct_reclaim(ticket: ReclaimTicket, caller: Caller) -> 
 pub enum direct_reclaim::InPlaceFor { Pages, Heap }
 pub fn direct_reclaim::set_in_place_hook(hook: fn(InPlaceFor, &mut dyn FnMut()))
     -> Option<fn(InPlaceFor, &mut dyn FnMut())>;
+/// What an allocation of the kernel does when memory is short (`__alloc_pages_slowpath`).
+/// `GlobalAlloc` has no place for flags, so the context stands for them: the scopes
+/// (`context`), the spinlocks held, and what the hook says of the stack. A task that may
+/// sleep stops at the `min` mark, takes pages back itself, waits up to 1 ms, or 100 ms
+/// while pages of files are written, for others to get on, and after 16 rounds that freed
+/// nothing asks the OOM killer. A block of up to `1 << COSTLY_ORDER` pages does not fail
+/// as long as any of that helps; a larger one, or one for the heap that `vmalloc` can do,
+/// has one round. With nobody to kill it is a page below the `min` mark, or none. A task
+/// that is killed or exits has those pages after one round.
+/// Who may not sleep does not come here and has the pages below the mark at once: an
+/// interrupt, the holder of a spinlock or of the CPU, a poll on the executor's stack, work
+/// on top of a waiting task (`AllocFlags::NO_WAIT`), and reclaim itself, down to the last.
+/// In a scope with `NO_FS` or `NO_IO` nobody is killed; such a task, which others may wait
+/// for, has a page below the mark once the rounds are over.
+/// After 10 seconds in one allocation the log says so.
+pub const slowpath::COSTLY_ORDER: u8 = 3;
+pub struct slowpath::Waiter { /* fn pointers: may_wait, is_dying, reclaim, pause, writes,
+                                 kill, now, stalled */ }
+pub fn slowpath::install_waiter(waiter: Option<&'static Waiter>) -> Option<&'static Waiter>;
+/// The lock class of reclaim (`fs_reclaim_acquire`, `might_alloc`), in a kernel that checks
+/// the order of locks. A pass that may enter a filesystem holds it, and an allocation of
+/// the heap or of pages that could begin one takes it for a moment.
+pub struct slowpath::ReclaimClass { pub hold: fn(&mut dyn FnMut()), pub touch: fn() }
+pub fn slowpath::install_reclaim_class(class: &'static ReclaimClass);
+pub fn slowpath::might_reclaim();
+pub fn slowpath::as_reclaim<R>(enters_fs: bool, pass: impl FnOnce() -> R) -> R;
+/// A victim for such an allocation, chosen with no lock held (`__alloc_pages_may_oom`).
+pub enum oom::Relief { Killed(u64), Underway, NoVictim }
+pub fn oom::kill_for_kernel(order: u8) -> Relief;
+/// A scope around a future: its flags are on the CPU while it is polled, and only then.
+/// `nofs` (`memalloc_nofs_save`): reclaim takes clean pages and may swap, but enters no
+/// filesystem: `ReclaimFlags::NO_FS` tells a shrinker, and there is no OOM kill. `noio`
+/// (`memalloc_noio_save`): it writes nothing either.
+pub fn context::scoped<F: Future>(flags: AllocFlags, future: F) -> Scoped<F>;
+pub fn context::nofs<F: Future>(future: F) -> Scoped<F>;
+pub fn context::noio<F: Future>(future: F) -> Scoped<F>;
 /// One pass over a node because a program asked for it (`user_proactive_reclaim`), by
 /// its own swappiness if it gave one. `None`: another task reclaims there.
 pub fn direct_reclaim::reclaim_proactively(
@@ -3488,18 +3524,18 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   without a lock and frees nothing to the backend, since a stopped CPU may hold
   the backend's locks. The reserve is a stack: freeing its newest block makes
   room again. A request that does not fit goes to the backend.
-- `GlobalAlloc` invokes its selected backend exactly once. On failure it
-  publishes a bounded per-node reclaim request, wakes kswapd, and returns null;
-  it never invokes a shrinker, sleeps, or retries while its caller may hold an
-  arbitrary kernel lock.
+- `GlobalAlloc` invokes its selected backend exactly once. The pages behind it
+  are waited for where the caller may sleep (`slowpath`). For any other caller a
+  failure publishes a bounded per-node reclaim request, wakes kswapd, and returns
+  null; with a spinlock held it never invokes a shrinker, sleeps, or retries.
 - **GFP_ATOMIC equivalent (non-blocking allocation).** Flags are
   `context::Gfp` (= `AllocFlags`): `KERNEL` (sleepable, may reclaim),
   `NOFS`/`NOIO` (ambient `MemallocScope` restrictions), `ATOMIC`
   (never blocks), composable via `union`; `MemallocScope::atomic()`
   installs the atomic restriction for a synchronous section. A scope is its
-  task's: the timer does not switch the task out inside one, and when the task
-  gives up the CPU itself, the scheduler takes the scope off the CPU
-  (`context::leave_scopes`) and puts it back where the task goes on. Entry
+  task's: when the task gives up the CPU or the timer takes it, the scheduler
+  takes the scope off the CPU (`context::leave_scopes`) and puts it back where
+  the task goes on, and so for tasks that are polled on top of it. Entry
   points: `slab::alloc_gfp` / `alloc_shared_gfp` (fallible),
   `slab::try_alloc_atomic` / `try_alloc_shared_atomic`,
   `frame::alloc_pages_gfp` / `try_alloc_pages_atomic[_zoned]`.

@@ -115,6 +115,12 @@ pub trait OomKiller: Send + Sync {
     /// failure path and must not block.
     fn select_victim(&self) -> Option<OomVictim>;
 
+    /// Whether the memory of an earlier victim is about to come back, so that
+    /// [`Self::select_victim`] takes nobody although there may be somebody.
+    fn waits_for_victim(&self) -> bool {
+        false
+    }
+
     /// Select a victim among the tasks that can have memory on the nodes of
     /// `constraint`, which are full while others may have room (Linux
     /// `oom_cpuset_eligible`). The default knows no nodes.
@@ -309,7 +315,49 @@ pub fn request_oom_relief_and_reap_if(
     killed
 }
 
-/// When a shortage of memory goes to the OOM killer, for one kswapd (Linux
+/// What came of asking for a process to be killed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Relief {
+    /// This process was killed.
+    Killed(u64),
+    /// Nobody had to be, now: there is memory, another task sees to it, or an earlier
+    /// victim still exits.
+    Underway,
+    /// There is nobody to kill.
+    NoVictim,
+}
+
+/// A task of the kernel whose allocation of `1 << order` pages found nothing to reclaim
+/// has a process killed (`__alloc_pages_may_oom`). For more than one page that happens
+/// also with free memory left, which is then in too small pieces.
+///
+/// Call it with no spinlock held. It waits for nobody.
+pub fn kill_for_kernel(order: u8) -> Relief {
+    let _scope = crate::context::MemallocScope::reclaim();
+    let Some(selection) = try_begin_oom_selection() else {
+        return Relief::Underway;
+    };
+    if order == 0 && !crate::reclaim::user_memory_is_short(Constraint::None) {
+        return Relief::Underway;
+    }
+    let Some(killer) = *OOM_KILLER.lock() else {
+        return Relief::NoVictim;
+    };
+    let killed = killer.select_victim().and_then(enqueue_victim);
+    let freed = reap_all();
+    drop(selection);
+    if killed.is_some() || reap_pending() {
+        wake_reaper();
+    }
+    match killed {
+        Some(pid) => Relief::Killed(pid),
+        None if freed != 0 || reap_pending() || killer.waits_for_victim() => Relief::Underway,
+        None => Relief::NoVictim,
+    }
+}
+
+/// When a shortage of memory goes to the OOM killer, for one kswapd or a task whose
+/// allocation the kernel makes (Linux
 /// `should_reclaim_retry`): not while a round of reclaim frees something, and not
 /// at once when one frees nothing. Clean pages may be in use or locked for the
 /// moment, and dirty ones go once they are written.
@@ -441,6 +489,59 @@ mod selection_gate_tests {
         "memory/oom",
         smoke_oom_selection_gate_serializes_and_releases
     );
+}
+
+mod kernel_relief_tests {
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::{kill_for_kernel, reap_pending, OomKiller, OomVictim, Relief, OOM_KILLER};
+
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    static WAITS: AtomicBool = AtomicBool::new(false);
+
+    /// Finds nobody.
+    struct Nobody;
+    impl OomKiller for Nobody {
+        fn select_victim(&self) -> Option<OomVictim> {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        fn waits_for_victim(&self) -> bool {
+            WAITS.load(Ordering::Relaxed)
+        }
+    }
+
+    /// A page is asked for only while there are none. A block is also asked for when the
+    /// free memory is in pieces. That an earlier victim still exits is not the same as
+    /// that there is nobody.
+    fn smoke_oom_kill_for_the_kernel() -> TestResult {
+        static NOBODY: Nobody = Nobody;
+        if reap_pending() || crate::reclaim::user_alloc_would_breach_reserve() {
+            return TestResult::Skip("memory is short");
+        }
+        let killer = OOM_KILLER.lock().replace(&NOBODY);
+        ASKED.store(0, Ordering::Relaxed);
+        WAITS.store(false, Ordering::Relaxed);
+        let for_a_page = kill_for_kernel(0);
+        let asked_for_a_page = ASKED.load(Ordering::Relaxed);
+        let nobody = kill_for_kernel(1);
+        WAITS.store(true, Ordering::Relaxed);
+        let exits = kill_for_kernel(1);
+        *OOM_KILLER.lock() = killer;
+        if (for_a_page, asked_for_a_page) != (Relief::Underway, 0) {
+            return TestResult::Fail("somebody was to be killed for a page that is there");
+        }
+        if nobody != Relief::NoVictim || ASKED.load(Ordering::Relaxed) != 2 {
+            return TestResult::Fail("nobody to kill did not count as that");
+        }
+        if exits != Relief::Underway {
+            return TestResult::Fail("a victim that still exits counted as nobody");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/oom", smoke_oom_kill_for_the_kernel);
 }
 
 /// Queue a selected victim for the async reaper and return its pid. Shared by

@@ -14399,7 +14399,11 @@ pub mod sleep_pumps {
     /// ([`run_kernel_work`](crate::domain_scope::run_kernel_work)).
     pub fn run() {
         narf_lib::sync::service_masked_spin();
-        crate::domain_scope::run_kernel_work(run_here);
+        crate::domain_scope::run_kernel_work(|| {
+            // As in `bridge_pump`.
+            let _scope = narf_memory::context::MemallocScope::no_wait();
+            run_here();
+        });
     }
 
     /// [`run`] for a caller that is in a kernel-work scope already.
@@ -14587,6 +14591,8 @@ fn bridge_pump() {
         return;
     }
     domain_scope::run_kernel_work(|| {
+        // On the stack of whoever waits, which must not go to sleep in their middle.
+        let _scope = narf_memory::context::MemallocScope::no_wait();
         sleep_pumps::run_here();
         let _ = narf_time::hrtimer::hrtimer_run_softirq();
     });

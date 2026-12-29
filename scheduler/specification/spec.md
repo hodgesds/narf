@@ -875,7 +875,9 @@ pub mod lock_order {                             // for narf_lib::lockdep
   check.
 - The memalloc scopes on a CPU are those of the stack that runs. A task takes its own
   along when it gives up the CPU and when the timer takes it, and a round of tasks
-  that is polled on top of a wait begins without those of the waiter.
+  that is polled on top of a wait begins without those of the waiter. Pumps and timer
+  callbacks that run on top of a wait allocate in a `NO_WAIT` scope: they do not wait
+  for memory in the middle of another's wait.
 - `block_on_any` gives way to the CPU's other tasks between polls where the
   caller can, and otherwise runs the pumps and timers as `block_on_spin` does.
   Its future must poll its device or be completed by an interrupt or a timer.

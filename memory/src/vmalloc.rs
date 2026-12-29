@@ -604,7 +604,13 @@ fn valloc_with(size: usize, keep_reserve: bool) -> Option<NonNull<u8>> {
     let mut done = 0usize;
     while done < n {
         let va = VirtAddr::new(base + (done as u64) * 4096);
-        let frame = if keep_reserve && crate::frame::frames_above_high_watermark() == 0 {
+        // Each page is waited for by itself ([`crate::slowpath`]). A task that was killed
+        // goes no further than the first (`vm_area_alloc_pages`).
+        let gives_up = done != 0
+            && crate::reclaim::zone_is_short(crate::frame::default_zone())
+            && crate::slowpath::is_dying();
+        let short = keep_reserve && crate::frame::frames_above_high_watermark() == 0;
+        let frame = if short || gives_up {
             None
         } else {
             crate::frame::alloc_frame().ok()
