@@ -11637,7 +11637,7 @@ unsafe fn restore_active_address_space_root(root: u64, cpu: usize) {
     });
 }
 
-#[cfg(all(target_arch = "aarch64", any(test, feature = "kernel-test")))]
+#[cfg(target_arch = "aarch64")]
 #[inline]
 unsafe fn read_active_address_space_root() -> u64 {
     // SAFETY: forwarded EL1 contract.
