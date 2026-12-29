@@ -1775,6 +1775,8 @@ fn copy_in(phys: PhysAddr, within: usize, src: &[u8]) {
         let to = phys.kernel_mut_ptr::<u8>().add(within);
         core::ptr::copy_nonoverlapping(src.as_ptr(), to, src.len());
     }
+    // `shmem_write_end`, `flush_dcache_folio`: the bytes may be instructions.
+    narf_memory::icache::flush_dcache_page(phys);
 }
 
 /// Zero `[within, within + len)` of the page at `phys`.
@@ -1784,6 +1786,7 @@ fn zero_range(phys: PhysAddr, within: usize, len: usize) {
     unsafe {
         core::ptr::write_bytes(phys.kernel_mut_ptr::<u8>().add(within), 0, len);
     }
+    narf_memory::icache::flush_dcache_page(phys);
 }
 
 /// Pages that one hold of a file's data lock allocates or takes out: as many

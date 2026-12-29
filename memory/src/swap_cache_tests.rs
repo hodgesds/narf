@@ -455,8 +455,7 @@ mod spaces {
     );
 
     /// A page that its process may have written to since it was read leaves the cache when KSM
-    /// merges it, for its slot can have something else. (On aarch64 the first write takes it out.)
-    #[cfg(target_arch = "x86_64")]
+    /// merges it, for its slot can have something else.
     fn smoke_swap_cache_lets_go_of_a_page_that_ksm_merges() -> TestResult {
         use crate::ksm_tests::{merge, space_with, with_ksm};
         const BASE: u64 = 0x0000_0080_350f_0000;
@@ -469,7 +468,11 @@ mod spaces {
                 .map_err(|_| TestResult::Fail("MADV_MERGEABLE failed"))?;
             let page = at(BASE, 0);
             check(reads(&space, page, 0x3c), "contents")?;
-            check(is_writable(&space, page) && cached() == 1, "fixture")?;
+            check(cached() == 1, "fixture")?;
+            if !is_writable(&space, page) {
+                // On aarch64 a store has to fault first, and the cache lets go of the page then.
+                store_fault(&space, page)?;
+            }
             let phys = frame(&space, page);
             // SAFETY: a frame that the mapping alone has, through its kernel alias.
             unsafe {
@@ -491,7 +494,6 @@ mod spaces {
             result => Err(result),
         })
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!(
         "memory/swap_cache",
         smoke_swap_cache_lets_go_of_a_page_that_ksm_merges

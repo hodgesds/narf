@@ -3144,6 +3144,13 @@ impl FileFolio {
         let dst = self.ptr(offset, src.len());
         // SAFETY: as `read`; the caller serialises writers of the file.
         unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) }
+        self.written();
+    }
+
+    /// The page has new bytes, which a program may run (`flush_dcache_folio`).
+    fn written(&self) {
+        let phys = self.data.frame.start_address().raw() + self.offset as u64;
+        narf_memory::icache::flush_dcache_page(narf_memory::PhysAddr::new(phys));
     }
 
     /// Zero `len` bytes at `offset` (Linux `folio_zero_range`).
@@ -3151,6 +3158,7 @@ impl FileFolio {
         let dst = self.ptr(offset, len);
         // SAFETY: as `write`.
         unsafe { core::ptr::write_bytes(dst, 0, len) }
+        self.written();
     }
 }
 

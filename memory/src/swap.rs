@@ -2552,11 +2552,19 @@ pub(crate) unsafe fn swap_out_batch_owned(
     //       `try_to_unmap_flush_dirty` before `pageout`). AddressSpace-owned
     //       callers supply its lifetime PCID; the raw compatibility entry
     //       point has no root→tag ownership proof and therefore takes the
-    //       safe all-context fallback. ──
+    //       safe all-context fallback. An ASID is no such proof: a rollover
+    //       can give the address space another one at any time, so aarch64
+    //       invalidates by address. ──
+    #[cfg(target_arch = "x86_64")]
     crate::tlb_shootdown::shootdown(context_tag.map_or_else(
         crate::tlb_shootdown::ShootdownRequest::full,
         crate::tlb_shootdown::ShootdownRequest::for_tag,
     ));
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = context_tag;
+        crate::paging::forget_unmapped(commits.iter().map(|commit| commit.virt));
+    }
 
     // Test seam: a pin, store or fault that arrives after the unmap, while
     // the backend write is still pending.
@@ -2697,7 +2705,7 @@ impl PutBack {
 }
 
 /// Swap out the page in frame `phys`, which each of `owners` (an address space
-/// and its translation tag) maps, to one slot that all their swap entries name
+/// and its translation tag, used on x86_64) maps, to one slot that all their swap entries name
 /// (Linux `try_to_unmap` over every mapping of the folio, with a
 /// `swap_duplicate` for each).
 ///
@@ -2722,10 +2730,6 @@ pub(crate) unsafe fn swap_out_shared_owned(
     ready: impl FnOnce() -> bool,
     mut publish: impl FnMut(usize) -> bool,
 ) -> Result<usize, SwapError> {
-    use crate::tlb_shootdown::{shootdown, ShootdownRequest};
-    /// With more address spaces than this one flush of everything is cheaper.
-    const FLUSH_EACH: usize = 8;
-
     if owners.is_empty() {
         return Ok(0);
     }
@@ -2811,13 +2815,23 @@ pub(crate) unsafe fn swap_out_shared_owned(
         give_back(false);
         return Err(SwapError::MapFailed);
     }
-    if owners.len() <= FLUSH_EACH {
-        for (_, tag) in owners {
-            shootdown(ShootdownRequest::for_tag(*tag));
+    #[cfg(target_arch = "x86_64")]
+    {
+        use crate::tlb_shootdown::{shootdown, ShootdownRequest};
+        /// With more address spaces than this one flush of everything is cheaper.
+        const FLUSH_EACH: usize = 8;
+
+        if owners.len() <= FLUSH_EACH {
+            for (_, tag) in owners {
+                shootdown(ShootdownRequest::for_tag(*tag));
+            }
+        } else {
+            shootdown(ShootdownRequest::full());
         }
-    } else {
-        shootdown(ShootdownRequest::full());
     }
+    // By address, as in `swap_out_batch_owned`.
+    #[cfg(target_arch = "aarch64")]
+    crate::paging::forget_unmapped(owners.iter().map(|(victim, _)| victim.virt));
 
     #[cfg(feature = "kernel-test")]
     run_after_swap_commit();
@@ -3190,9 +3204,13 @@ pub(crate) fn swap_in_batch_owned(
             }
         })
         .collect();
+    // Before a program can run one of them, the instruction caches hold what is in it.
+    #[cfg(target_arch = "aarch64")]
     if how.map {
         for commit in &commits {
-            crate::paging::sync_code(commit.phys, commit.flags);
+            let (virt, phys, flags) = (commit.virt, commit.phys, commit.flags);
+            // SAFETY: a whole page, which was filled, and is held.
+            unsafe { crate::paging::sync_user_exec(virt, phys, ZPAGE_SIZE as u64, flags) };
         }
     }
     // SAFETY: all requests name the validated root and unique aligned leaves. The

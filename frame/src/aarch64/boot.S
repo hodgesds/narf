@@ -710,6 +710,11 @@ _start:
     dsb  sy
     isb
 
+    /* Whatever ran before may have left translations (Linux `__cpu_setup`). */
+    tlbi vmalle1
+    dsb  nsh
+    isb
+
     /* Enable MMU */
     mrs  x0, sctlr_el1
     orr  x0, x0, #0x1           /* M=1 */

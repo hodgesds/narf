@@ -56,6 +56,7 @@ pub mod heap;
 pub mod heap_backend;
 pub mod hugepage;
 pub mod hugetlb;
+pub mod icache;
 pub mod iomem;
 pub mod ioport;
 mod ioremap_cache;
@@ -127,12 +128,14 @@ pub mod zram;
 mod zspages;
 pub mod zswap;
 
+mod asid_tests;
 #[cfg(feature = "kernel-test")]
 mod commit_vma_tests;
 mod device_revoke_tests;
 mod dma_pin_tests;
 mod guard_tests;
 mod hugetlb_tests;
+mod icache_tests;
 mod ksm_tests;
 mod leaf_owner_tests;
 mod map_count_tests;

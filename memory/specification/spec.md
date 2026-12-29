@@ -1847,6 +1847,18 @@ pub mod pkeys {
 /// more cacheable type.
 pub enum MemoryType { WriteBack /* default */, WriteCombining, Uncached, WriteThrough }
 
+pub mod icache {
+    // What a program runs is what was written to its pages. Nothing on x86_64.
+    /// The kernel wrote to a page that may be mapped (Linux `flush_dcache_page`).
+    pub fn flush_dcache_page(phys: PhysAddr);
+    pub fn flush_dcache_range(phys: PhysAddr, len: u64);
+    /// It wrote to a page that a program has mapped, for a debugger
+    /// (`flush_ptrace_access`): nothing to do unless it can be run there.
+    pub unsafe fn flush_written(ptr: *const u8, len: usize, runs: bool);
+    /// The same by address in the address space of `root`, at execve.
+    pub unsafe fn flush_written_user(root: PhysAddr, start: u64, len: u64);
+}
+
 pub mod memtype {
     /// `SHARED | LOCK_EXEMPT` and neither `COW` nor `PINNABLE_RAM`: the only
     /// regions whose leaves may carry a non-write-back type.
@@ -1953,8 +1965,9 @@ pub struct StackGrowthLimits {
 }
 
 impl AddressSpace {
-    /// Allocate an architecture user root and reserve one lifetime process
-    /// PCID/ASID when the architecture pool and boot capability gate permit.
+    /// Allocate an architecture user root and, on x86_64, reserve one lifetime
+    /// process PCID when the pool and boot capability gate permit. On aarch64 it
+    /// gets an ASID when it is first activated.
     /// The MAX_CPUS demand-claim fast table is fallibly preallocated before
     /// the root; metadata exhaustion returns `OutOfRange` (Linux `ENOMEM`)
     /// without stranding a page-table frame.
@@ -1977,7 +1990,8 @@ impl AddressSpace {
     pub const COMPAT32_MMAP_BASE: u64;       // PAGE_ALIGN(TASK_SIZE_32 / 3)
     pub const COMPAT32_MMAP_WINDOW_TOP: u64; // below 8 MiB of stack, wherever it is
     pub const COMPAT32_MMAP_MIN_ADDR: u64;   // default vm.mmap_min_addr, 64 KiB
-    /// Lifetime process PCID/ASID, or zero for the flushing fallback.
+    /// Lifetime process PCID, or zero for the flushing fallback. On aarch64 the
+    /// ASID of now, which a later activation can change, or zero before the first.
     pub fn translation_tag(&self) -> u16;
     /// Stable, never-reused identity of this address-space incarnation.
     /// Const-created empty address spaces allocate it lazily on first use.
@@ -4417,13 +4431,16 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   switches directly for a different user MM, and restores the incoming TTBR0
   before a kernel task, maintenance, idle, or return. It keeps an
   `Arc<AddressSpace>` alive until after every hardware-root transition. Each
-  live process root receives a unique ASID from the hardware-supported
-  namespace after tags 1..=16, which remain reserved for domain roots. A switch
-  to a nonzero lifetime tag does not flush; final `AddressSpace` teardown
-  broadcasts `TLBI ASIDE1IS` before making that tag reusable. Pool exhaustion
-  falls back safely to ASID 0 with a local full invalidation on every
-  distinct-root switch.
-- Final-owner teardown retires a nonzero lifetime ASID before releasing data
+  process root that a CPU loads has an ASID of its own from the hardware-supported
+  namespace after tags 1..=16, which remain reserved for domain roots. When all are
+  given out, a new generation begins as in Linux: what CPUs run keeps its ASID, the
+  others are free, and each CPU invalidates its TLB once before it loads the next
+  process root (`aarch64::context`, `asid-pcid-isolation.md` §2.2). A switch does not
+  flush otherwise.
+- `TTBR1_EL1` and process roots in `TTBR0_EL1` are loaded with CnP if every CPU that is
+  started at boot has it (`aarch64::cnp`, `asid-pcid-isolation.md` §2.4). Roots under ASID 0
+  and domain roots never are.
+- Final-owner teardown broadcasts `TLBI ASIDE1IS` for its ASID before releasing data
   backing or translation tables. It then clears all valid L0 descriptors under
   the root mutation shard, drops the shard, reports present L3 Page descriptors
   for rmap retirement, and returns translation-table frames in bounded
@@ -4443,18 +4460,33 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   break-before-make across the whole run: the invalidate barrier sequence
   completes before replacement descriptors are stored, and one publication
   barrier makes the replacement run visible.
-- User leaves are not global (nG), so a translation is found only under the ASID it
-  was made for, and `TLBI ASIDE1IS` retires all of an address space's.
+- Every leaf of the low half is not global (nG): pages, 2 MiB and 1 GiB blocks, device
+  mappings and the vDSO, however it is made or changed (`paging::leaf_for`, and
+  `PageTableEntry::user_leaf` for a page that comes back from swap). So a
+  translation is found only under the ASID it was made for, and `TLBI ASIDE1IS` retires
+  all of an address space's. Kernel leaves are global.
+- Before a leaf is written through which a program can run a page of RAM, all instruction
+  caches are made to see what the page contains (`paging::sync_user_exec`, Linux
+  `__sync_icache_dcache`). The frame's state word remembers it (`PG_dcache_clean`), so
+  it is done once for the contents, not for each mapping. The mark goes when the frame
+  is freed, when a huge page returns to the pool, and when the kernel writes to the page
+  (`icache::flush_dcache_page`): `write(2)`, truncate and hole punching in the page cache
+  and in tmpfs, and what a new program starts with. What the kernel writes to a page that
+  can be run at that moment is seen by the instruction caches at once
+  (`icache::flush_written`): a debugger's store into code, relocations at execve, and a
+  startup stack that can be run. A program that stores instructions itself does its own
+  maintenance, which EL0 is allowed. A debugger's store into data is treated like the
+  program's own.
 - A swap entry is a leaf that is not valid, laid out as `__swp_entry` of Linux: the
   type in bits 10:6, the offset in bits 61:12, and bit 4 set, which Linux leaves
   free, so that no entry is zero. Bits 3:0 and 11 stay clear: 1:0 make it invalid,
   and the others are marks of Linux's (exclusive, userfaultfd, present-invalid).
   Swap-out exchanges the valid leaf for the entry atomically, then invalidates the
-  address space's ASID on every CPU and waits for it, and only then reads the
-  frame: this is the break of break-before-make. Swap-in stores a valid leaf over
-  an invalid one, which no TLB caches, and publishes it with one `DSB ISHST` /
-  `ISB`; if the page can be executed, its contents reach the instruction caches
-  first (`__sync_icache_dcache`).
+  page's address for every ASID on every CPU and waits for it, and only then reads the
+  frame (`paging::forget_unmapped`): this is the break of break-before-make. By address,
+  since a rollover can give the address space another ASID at any time. Swap-in stores a
+  valid leaf over an invalid one, which no TLB caches, and publishes it with one
+  `DSB ISHST` / `ISB`; if the page can be executed, `paging::sync_user_exec` comes first.
 - The access flag is what ages a page (`ptep_test_and_clear_young`). A leaf is
   mapped with it set; reclaim and `clear_refs` clear it, and reclaim then sends a
   `TLBI VAALE1IS` without waiting for it (`__ptep_clear_flush_young`).

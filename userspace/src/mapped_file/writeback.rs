@@ -871,6 +871,7 @@ fn examine(
             unsafe {
                 core::ptr::write_bytes(page.phys.kernel_mut_ptr::<u8>().add(len), 0, 4096 - len);
             }
+            narf_memory::icache::flush_dcache_page(page.phys);
         }
         // SAFETY: as above; one whole page.
         let live = unsafe { core::slice::from_raw_parts(page.phys.kernel_ptr::<u8>(), len) };
@@ -1772,6 +1773,7 @@ fn zero_cached(page: &mut SharedFilePage, at: usize, len: usize) {
     unsafe {
         core::ptr::write_bytes(page.phys.kernel_mut_ptr::<u8>().add(at), 0, len);
     }
+    narf_memory::icache::flush_dcache_page(page.phys);
     // A batch that holds this page has an image from before the change.
     page.redirtied = true;
 }
@@ -1863,6 +1865,7 @@ pub(crate) fn discard_stores_past_eof(ops: &dyn FileOps, old_size: u64, new_end:
     // past EOF as the file does.
     if page.dirty {
         live.fill(0);
+        narf_memory::icache::flush_dcache_page(page.phys);
     }
     if page.wb_pins != 0 {
         page.redirtied = true;
