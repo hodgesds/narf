@@ -96,6 +96,21 @@ impl ReclaimWaiter {
         }
     }
 
+    /// Whether the wait is over at `now` for a task that something woke. A pause goes on
+    /// until its time, or until those that end it took its waker: the wake can be from
+    /// before it. Whoever waits for a cycle alone looks for itself, at a signal too.
+    fn is_over(&self, now: u64) -> bool {
+        let waiter = &self.entry.value;
+        if waiter.until == NO_END || waiter.until <= now || ticket_completed(waiter.ticket) {
+            return true;
+        }
+        self.linked.get().is_none_or(|node| {
+            let _queue = RECLAIM_WAITERS[node].lock();
+            // SAFETY: the waker cell is read only under this lock.
+            unsafe { (*waiter.waker.get()).is_none() }
+        })
+    }
+
     /// Unlink the entry, if linked; its waker drops after the queue lock.
     fn unlink(&self) {
         let Some(node) = self.linked.take() else {
@@ -214,8 +229,10 @@ fn register_waiter(mut waiter: Pin<&mut ReclaimWaiter>) -> RegisterResult<'_> {
     // or completion follows this load and kswapd's subsequent scan sees
     // the linked entry. There is no scan-before-link + stale-load gap, and
     // an unrelated older cycle cannot satisfy this ticket.
+    // A pause is not cut short by pages that are free: they were not what its task needs.
+    let is_pause = registration.waiter.entry.value.until != NO_END;
     if ticket_completed(ticket)
-        || (!ticket.memcg && narf_memory::reclaim::node_above_high(ticket.node))
+        || (!is_pause && !ticket.memcg && narf_memory::reclaim::node_above_high(ticket.node))
     {
         // The cycle finished, or a free already lifted the node
         // above its high watermark and the crossing wake drained
@@ -413,7 +430,8 @@ fn park_until_reclaim(ticket: ReclaimTicket) -> bool {
     park(ticket, NO_END)
 }
 
-/// [`park_until_reclaim`], until `until` at the latest.
+/// [`park_until_reclaim`], until `until` at the latest. With such an end `false` also says
+/// that the cycle was over before the task slept.
 fn park(ticket: ReclaimTicket, until: u64) -> bool {
     if !may_sleep() {
         return false;
@@ -427,7 +445,7 @@ fn park(ticket: ReclaimTicket, until: u64) -> bool {
     let mut waiter = core::pin::pin!(ReclaimWaiter::until(ticket, waker, until));
     let registered = register_waiter(waiter.as_mut());
     match registered {
-        RegisterResult::RetryNow => true,
+        RegisterResult::RetryNow => until == NO_END,
         RegisterResult::Armed(registration) => {
             if until != NO_END {
                 start_pause_timer(ticket.node);
@@ -448,10 +466,17 @@ fn park(ticket: ReclaimTicket, until: u64) -> bool {
             // The allocation path already cancelled its demand ticket and
             // returned through every address-space/allocator lock. The active
             // mempolicy slot is also cleared by `try_demand_page` below.
-            // SAFETY: current_stackful_waker proved a live stackful task on
-            // this CPU; yielding from its kernel trap continuation is the same
-            // scheduler boundary used by blocking syscalls.
-            unsafe { narf_scheduler::stackful::yield_current_stackful() };
+            loop {
+                // SAFETY: current_stackful_waker proved a live stackful task on
+                // this CPU; yielding from its kernel trap continuation is the same
+                // scheduler boundary used by blocking syscalls.
+                unsafe { narf_scheduler::stackful::yield_current_stackful() };
+                // The task may have been woken before it slept, as by the pause before
+                // this one.
+                if registration.waiter.is_over(narf_time::monotonic_ns()) {
+                    break;
+                }
+            }
             drop(stall);
             drop(record);
             drop(registration);
@@ -537,8 +562,8 @@ fn reclaim_here(ticket: ReclaimTicket, may_swap: bool) -> bool {
 }
 
 /// The least of its stack that a task must have left to wait for memory in the middle of
-/// what it does, without reclaiming itself.
-const WAIT_STACK: usize = narf_scheduler::stackful::DEFAULT_KERNEL_STACK_BYTES / 8;
+/// what it does. It takes caches back meanwhile, and may have to choose a process to kill.
+const WAIT_STACK: usize = IN_PLACE_STACK;
 
 /// Whether there are kswapds. The test builds have none, and before they are there no
 /// allocation of the kernel waits.
@@ -591,14 +616,10 @@ fn may_wait_in_place() -> bool {
 }
 
 fn reclaim_for_the_kernel(reclaim: &mut dyn FnMut(Caller)) {
-    let left = stack_left();
-    if left < IN_PLACE_STACK {
-        // kswapd was asked.
-        return;
-    }
+    // There is enough of the stack for caches: [`may_wait_in_place`].
     let kernel_thread = narf_scheduler::stackful::current_user_context().is_null();
     let caller = Caller {
-        may_swap: left >= RECLAIM_STACK && !kernel_thread,
+        may_swap: stack_left() >= RECLAIM_STACK && !kernel_thread,
         kernel_thread,
     };
     let stall = narf_scheduler::psi::memstall_enter();
@@ -607,7 +628,7 @@ fn reclaim_for_the_kernel(reclaim: &mut dyn FnMut(Caller)) {
 }
 
 /// Sleep until the cycle of `ticket` is over, or there is memory again, or for `ms`
-/// milliseconds.
+/// milliseconds. Others get the CPU in any case.
 fn pause(ticket: ReclaimTicket, ms: u64) {
     let until = narf_time::monotonic_ns().saturating_add(ms.saturating_mul(1_000_000));
     if !park(ticket, until) {
@@ -1142,14 +1163,24 @@ mod tests {
         let mut wait = core::pin::pin!(ReclaimWaiter::new(ticket, counting_waker()));
         let pause = register_waiter(pause.as_mut());
         let wait = register_waiter(wait.as_mut());
+        // Whether each goes on although something else woke its task before the time.
+        let sleeps_on = |armed: &RegisterResult<'_>| match armed {
+            RegisterResult::RetryNow => false,
+            RegisterResult::Armed(registration) => !registration.waiter.is_over(999),
+        };
+        let early = [sleeps_on(&pause), sleeps_on(&wait)];
         let mut seen = [(0, false); 2];
         for (now, seen) in [999, 1_000].into_iter().zip(&mut seen) {
             wake_those(NODE, |waiter| waiter.until <= now);
             *seen = (WAKES.load(Ordering::Relaxed), has_pauses(NODE));
         }
+        let ended = !sleeps_on(&pause);
         drop((pause, wait));
         if seen != [(0, true), (1, false)] {
             return TestResult::Fail("not just the pause ended, or not at its time");
+        }
+        if early != [true, false] || !ended {
+            return TestResult::Fail("a wake from before ended the pause, or none did");
         }
         TestResult::Pass
     }

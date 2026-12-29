@@ -393,11 +393,12 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
 - A task whose allocation of kernel memory was refused waits where it is
   (`narf_memory::slowpath`, Linux `GFP_KERNEL`), once the kswapds run: outside of
   trap handlers, with interrupts on, but for a system call on aarch64, no lock held that
-  keeps the CPU, an eighth of a kernel stack left, and no wait of its own
+  keeps the CPU, a quarter of a kernel stack left, and no wait of its own
   recorded. With half of the stack left it reclaims itself, and a user's task swaps with
   as much as a fault needs for that; otherwise kswapd does. It parks in the
   same queues, with an end: a static timer per node wakes those whose time has come, so
-  that a wait allocates nothing. The wake that it uses up may have been for the poll it
+  that a wait allocates nothing. A wake from before the wait does not end it. The wake that
+  it uses up may have been for the poll it
   is in the middle of, so it wakes its own task once more afterwards. kswapd, its helpers
   and the OOM reaper run in a `MEMALLOC` scope: they never wait for memory. The thread that
   runs RCU callbacks does not either.
