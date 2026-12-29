@@ -36,12 +36,12 @@ fn ulong10(buf: &[u8]) -> Result<u64, FsError> {
 }
 
 /// What the two files say that hand on the error of `kstrtoul` or `kstrtoint`: `ERANGE` for a
-/// number that does not fit.
-fn number_error(buf: &[u8]) -> FsError {
+/// number that does not fit. Only the second knows of one below 0.
+fn number_error(buf: &[u8], signed: bool) -> FsError {
     let text = buf.strip_suffix(b"\n").unwrap_or(buf);
     let digits = text
-        .strip_prefix(b"-")
-        .or_else(|| text.strip_prefix(b"+"))
+        .strip_prefix(b"+")
+        .or_else(|| text.strip_prefix(b"-").filter(|_| signed))
         .unwrap_or(text);
     if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
         FsError::OutOfRange
@@ -224,7 +224,7 @@ pub(super) fn populate(mm: &Arc<Kobject>) {
         "merge_across_nodes",
         || format!("{}\n", ksm::merge_across_nodes()),
         |b| {
-            let knob = kstrtou64(utf8(b)?, 10).ok_or_else(|| number_error(b))?;
+            let knob = kstrtou64(utf8(b)?, 10).ok_or_else(|| number_error(b, false))?;
             ksm::set_merge_across_nodes(knob).map_err(errno)
         },
     );
@@ -233,7 +233,7 @@ pub(super) fn populate(mm: &Arc<Kobject>) {
         "max_page_sharing",
         || format!("{}\n", ksm::max_page_sharing()),
         |b| {
-            let knob = kstrtoint(utf8(b)?, 10).ok_or_else(|| number_error(b))?;
+            let knob = kstrtoint(utf8(b)?, 10).ok_or_else(|| number_error(b, true))?;
             ksm::set_max_page_sharing(knob).map_err(errno)
         },
     );
@@ -372,6 +372,7 @@ fn ksm_checks(dir: &Kobject) -> Result<(), &'static str> {
         || dir.attr_store("max_page_sharing", b"4294967296\n") != Some(Err(FsError::OutOfRange))
         || dir.attr_store("merge_across_nodes", b"2") != Some(Err(FsError::InvalidData))
         || dir.attr_store("merge_across_nodes", b"x") != Some(Err(FsError::InvalidData))
+        || dir.attr_store("merge_across_nodes", b"-1") != Some(Err(FsError::InvalidData))
         || dir.attr_store("advisor_target_scan_time", b"0") != Some(Err(FsError::InvalidData))
     {
         return Err("range checks differ from mm/ksm.c");
