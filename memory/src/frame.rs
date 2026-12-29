@@ -2802,10 +2802,12 @@ fn reserve_or_reclaim(
     zone: buddy::Zone,
     pages: usize,
 ) -> Result<ReserveClaim, FrameAllocError> {
+    use crate::direct_reclaim::InPlaceFor;
+
     let claim = reserve_permits_zoned(ctx, node, zone, pages);
     if claim.is_err()
         && ctx == AllocContext::KernelAboveMin
-        && crate::direct_reclaim::reclaim_in_place(node) != 0
+        && crate::direct_reclaim::reclaim_in_place(node, InPlaceFor::Pages) != 0
     {
         return reserve_permits_zoned(ctx, node, zone, pages);
     }

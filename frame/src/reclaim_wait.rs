@@ -24,7 +24,7 @@ use core::task::Waker;
 
 use narf_lib::intrusive::{IntrusiveList, Node};
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_memory::direct_reclaim::{direct_reclaim, Caller};
+use narf_memory::direct_reclaim::{direct_reclaim, Caller, InPlaceFor};
 use narf_memory::reclaim::{Constraint, ReclaimTicket, RoomFor};
 use narf_memory::{AddressSpace, AddressSpaceError, VirtAddr, FRAME_MAX_NUMA_NODES};
 
@@ -397,11 +397,14 @@ fn stack_left() -> usize {
 }
 
 /// Whether an allocation of the kernel may take clean cache back in place: its caller may
-/// sleep, and a task with a stack of its own has enough of it left.
-pub(crate) fn may_reclaim_in_place() -> bool {
-    may_sleep()
-        && (narf_scheduler::stackful::current_stack_range().is_none()
-            || stack_left() >= IN_PLACE_STACK)
+/// sleep, and a task with a stack of its own has enough of it left. How much there is of
+/// another stack is not known, which will not do for the heap: that is asked at any depth.
+pub(crate) fn may_reclaim_in_place(what: InPlaceFor) -> bool {
+    let has_stack = match narf_scheduler::stackful::current_stack_range() {
+        Some(_) => stack_left() >= IN_PLACE_STACK,
+        None => what == InPlaceFor::Pages,
+    };
+    may_sleep() && has_stack
 }
 
 /// Run `f` with interrupts on, for a caller that may sleep and so depends on no state

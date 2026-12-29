@@ -44,7 +44,9 @@
 //! # Allocation context
 //!
 //! Global allocation may happen while an arbitrary subsystem lock is held, so
-//! it never invokes reclaim callbacks or sleeps. Allocation failures publish a
+//! it never sleeps, and with a spinlock held it invokes no reclaim callback.
+//! Without one it has clean pages of files dropped before it fails
+//! ([`crate::direct_reclaim`]). Allocation failures publish a
 //! bounded, per-node request through `request_reclaim`; the scheduler-owned
 //! kswapd task consumes it and drives the reclaim APIs below. Existing explicit
 //! callers remain outside `GlobalAlloc` and must independently uphold their
@@ -2029,9 +2031,7 @@ impl ReclaimFlags {
     /// Background pass from a per-node kswapd.
     pub const KSWAPD: ReclaimFlags = ReclaimFlags(1 << 1);
     /// Reclaim by the task that needs the memory: [`crate::direct_reclaim`],
-    /// `node_reclaim`, and what lowers the limit of a memory cgroup. GlobalAlloc
-    /// only publishes a request and never reclaims inline (see
-    /// `GLOBAL_ALLOC_RUNS_SHRINKERS`).
+    /// `node_reclaim`, and what lowers the limit of a memory cgroup.
     pub const DIRECT: ReclaimFlags = ReclaimFlags(1 << 2);
     /// `drop_caches`: shed everything reclaimable, not a target.
     pub const DROP_CACHES: ReclaimFlags = ReclaimFlags(1 << 3);
@@ -2477,6 +2477,8 @@ fn shrink_snapshot(snap: &[Option<Shrinker>; MAX_SHRINKERS], ctx: &ReclaimCtx) -
     if target_pages == 0 {
         return 0;
     }
+    // What a shrinker allocates does not reclaim again.
+    let _scope = crate::context::MemallocScope::reclaim();
     crate::active::look_at_lists(ctx.node);
     // Count every shrinker WITHOUT its scan token: `count` is a
     // read-only size probe, and holding the token across it (and
@@ -2611,25 +2613,25 @@ pub fn __reset_lru_for_test() {
 }
 
 /// Whether `GlobalAlloc::alloc` may run shrinkers (or any other reclaim
-/// callback) inline. It does not: a failed global allocation only publishes
-/// a background request (`heap::alloc_once_or_request`).
+/// callback) while its caller holds a spinlock. It does not: such an allocation
+/// that fails only publishes a background request. Without one it asks the caches
+/// of files for clean pages first ([`crate::direct_reclaim`]).
 ///
 /// This is a cross-crate invariant, not a tuning knob. Caches that allocate
 /// while holding the very lock their shrinker takes — the filesystem page
-/// cache (`narf_filesystem::page_cache`) — `const`-assert it is `false`, so
-/// changing the allocator to reclaim inline must flip this flag, which in
-/// turn refuses to compile those caches until their lock discipline is
-/// revisited. The behaviour itself is pinned by
-/// `heap::allocation_failure_tests::smoke_global_alloc_failure_has_no_inline_reclaim_or_retry`,
+/// cache (`narf_filesystem::page_cache`) — `const`-assert it is `false`. Such a
+/// lock has to be a spinlock of `narf_lib`, since those are counted. The
+/// behaviour itself is pinned by
+/// `heap::allocation_failure_tests::smoke_heap_reclaims_nothing_under_a_spinlock`,
 /// which checks this flag against what the allocator actually did.
-pub const GLOBAL_ALLOC_RUNS_SHRINKERS: bool = false;
+pub const GLOBAL_ALLOC_SHRINKS_UNDER_SPINLOCK: bool = false;
 
 /// Free up to `target` reclaimable pages for a policy-aware caller under
 /// pressure. Returns the number freed.
 ///
 /// ALLOCATION-FREE: kswapd and legacy explicit charge paths can enter while
-/// memory is scarce. `GlobalAlloc::alloc` never calls this function because it
-/// may run while a shrinker-owned lock is held. Both arms are allocation-free:
+/// memory is scarce. `GlobalAlloc::alloc` never calls this function, only the
+/// shrinkers of files. Both arms are allocation-free:
 ///   1. the per-page frame LRU (`reclaim_target_pages`) — reclaims the
 ///      oldest cold tracked frames first (proper aging), and
 ///   2. the shrinker path (`shrink_all`) for the remaining deficit —

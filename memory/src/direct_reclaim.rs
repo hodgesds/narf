@@ -21,8 +21,11 @@
 //! Memory of the kernel whose amount a program decides
 //! ([`crate::frame::AllocContext::KernelAboveMin`]) is refused at the `min` mark too. Such
 //! an allocation takes clean pages of files back in place and asks once more
-//! ([`reclaim_in_place`]). The kernel heap never does: `GlobalAlloc` does not say what its
-//! caller holds, and a cache may grow a table under the very lock its shrinker takes.
+//! ([`reclaim_in_place`]). So does the kernel heap before it fails. `GlobalAlloc` does not
+//! say what its caller holds, and a cache may grow a table under the very lock that its
+//! shrinker takes; but those are spinlocks, which are counted, and with one held nothing
+//! is reclaimed. In place only the caches of files are asked, whose shrinkers wait for no
+//! lock of theirs, and nothing that sleeps is waited for.
 //!
 //! [`reclaim_proactively`] is for a program that wants memory freed though nobody is
 //! short of it.
@@ -109,38 +112,53 @@ pub fn direct_reclaim(ticket: ReclaimTicket, caller: Caller) -> usize {
     freed
 }
 
-type InPlaceHook = fn() -> bool;
+/// Whose allocation is to reclaim in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InPlaceFor {
+    /// One of pages that its user can do without. Few places make it.
+    Pages,
+    /// One of the kernel heap, which any code makes at any depth.
+    Heap,
+}
+
+type InPlaceHook = fn(InPlaceFor) -> bool;
 static IN_PLACE_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Install what says whether the caller may reclaim in the middle of what it does: it may
 /// sleep, since preemption is on and it is in no RCU section and in no interrupt, and it
-/// has stack enough left. Without it [`reclaim_in_place`] does nothing.
-pub fn set_in_place_hook(hook: InPlaceHook) {
-    IN_PLACE_HOOK.store(hook as usize, Ordering::Release);
+/// has stack enough left. Without it [`reclaim_in_place`] does nothing. Returns the one
+/// that was there, if any.
+pub fn set_in_place_hook(hook: InPlaceHook) -> Option<InPlaceHook> {
+    let before = IN_PLACE_HOOK.swap(hook as usize, Ordering::AcqRel);
+    // SAFETY: only this stores there, an `InPlaceHook`.
+    (before != 0).then(|| unsafe { core::mem::transmute::<usize, InPlaceHook>(before) })
 }
 
-fn may_reclaim_here() -> bool {
+fn may_reclaim_here(what: InPlaceFor) -> bool {
     let hook = IN_PLACE_HOOK.load(Ordering::Acquire);
     if hook == 0 {
         return false;
     }
     // SAFETY: only `set_in_place_hook` stores there, an `InPlaceHook`.
     let hook: InPlaceHook = unsafe { core::mem::transmute(hook) };
-    hook()
+    // The caches belong to whoever mounted a filesystem, and a driver's domain does not
+    // reach what another one allocated.
+    !crate::slab::domain::has_own_slab(narf_lib::assert::current_domain()) && hook(what)
 }
 
-/// An allocation of the kernel near `node` was refused that its user can do without. If
-/// its caller may sleep, holds no spinlock and has stack enough left, take a batch of
-/// clean pages of files back that nobody has mapped, on `node` or else anywhere. Returns
-/// how many.
+/// An allocation of the kernel near `node` was refused. If its caller may sleep, holds no
+/// spinlock, does not reclaim already and has stack enough left, take a batch of clean
+/// pages of files back that nobody has mapped, on `node` or else anywhere. Returns how
+/// many.
 ///
 /// It may be called with locks held that sleep: it only takes from caches that nobody has
 /// locked, and neither waits nor writes nor unmaps.
 #[cold]
 #[inline(never)]
-pub(crate) fn reclaim_in_place(node: usize) -> usize {
-    // With what the context itself forbids: an interrupt, or a spinlock held.
-    if !crate::context::alloc_flags().may_reclaim() || !may_reclaim_here() {
+pub(crate) fn reclaim_in_place(node: usize, what: InPlaceFor) -> usize {
+    // With what the context itself forbids: an interrupt, a spinlock held, or reclaim
+    // that goes on already.
+    if !crate::context::alloc_flags().may_reclaim() || !may_reclaim_here(what) {
         return 0;
     }
     count_event(VmEvent::AllocstallNormal, 1);
@@ -357,8 +375,8 @@ mod tests {
     );
 
     /// Memory of the kernel that can be refused is only refused once its caller has taken
-    /// clean pages of files back itself, and not where that may not reclaim. The heap and
-    /// what may use the reserve take none.
+    /// clean pages of files back itself, and not where that may not reclaim. What may use
+    /// the reserve takes none.
     fn smoke_refused_kernel_memory_reclaims_in_place() -> TestResult {
         use crate::frame::{alloc_frame, alloc_frame_above_min, alloc_pages_above_min, free_frame};
 

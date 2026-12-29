@@ -849,8 +849,13 @@ pub fn direct_reclaim::direct_reclaim(ticket: ReclaimTicket, caller: Caller) -> 
 /// Memory of the kernel whose amount a program decides (`AllocContext::KernelAboveMin`),
 /// once refused, takes 32 clean pages of files that nobody has mapped back in place and
 /// asks again, where the caller may sleep and has stack enough left, by this hook, and
-/// holds no spinlock. The heap and what may use the reserve never reclaim in place.
-pub fn direct_reclaim::set_in_place_hook(hook: fn() -> bool);
+/// holds no spinlock. So does an allocation of the kernel heap before it fails, up to four
+/// times, but only on a task's own stack. Not in a domain with a slab of its own, not from
+/// within a shrinker, and only from the caches of files, which wait for no lock of theirs.
+/// Pages that may use the reserve are not reclaimed for in place. Returns the hook before.
+pub enum direct_reclaim::InPlaceFor { Pages, Heap }
+pub fn direct_reclaim::set_in_place_hook(hook: fn(InPlaceFor) -> bool)
+    -> Option<fn(InPlaceFor) -> bool>;
 /// One pass over a node because a program asked for it (`user_proactive_reclaim`), by
 /// its own swappiness if it gave one. `None`: another task reclaims there.
 pub fn direct_reclaim::reclaim_proactively(

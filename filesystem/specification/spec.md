@@ -3806,9 +3806,9 @@ securityfs and mqueue. Advisory locks and `write_count` go by it.
   `mapped_pages()` counts all mapped ones.
 - Lock order / reclaim: the cache lock is an `IrqSafeSpinLock` never held
   across `.await` or while waking; allocation under it relies on
-  `narf_memory::reclaim::GLOBAL_ALLOC_RUNS_SHRINKERS == false`, which the
+  `narf_memory::reclaim::GLOBAL_ALLOC_SHRINKS_UNDER_SPINLOCK == false`, which the
   page cache `const`-asserts and memory's
-  `smoke_global_alloc_failure_has_no_inline_reclaim_or_retry` pins. The
+  `smoke_heap_reclaims_nothing_under_a_spinlock` pins. The
   shrinker entry points (`shrink`, `reclaimable`) only `try_lock` the cache,
   so reclaim can never deadlock against it. Eviction unlinks a folio under
   the cache lock but drops it outside — an evicted folio is solely

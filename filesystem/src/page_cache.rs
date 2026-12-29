@@ -42,11 +42,13 @@
 //!   `.await`** (the fill runs unlocked) and **never held while calling a
 //!   waker** (waiters are collected under the lock and woken after it drops).
 //! * Allocation while `Inner` is held (arena map / deque / waiter-vec
-//!   growth) is sound only because `GlobalAlloc` never enters reclaim:
-//!   `narf_memory::reclaim::GLOBAL_ALLOC_RUNS_SHRINKERS` is `false`, pinned by
-//!   memory's `smoke_global_alloc_failure_has_no_inline_reclaim_or_retry`,
+//!   growth) is sound only because `GlobalAlloc` runs no shrinker under a
+//!   spinlock: `narf_memory::reclaim::GLOBAL_ALLOC_SHRINKS_UNDER_SPINLOCK` is
+//!   `false`, pinned by memory's `smoke_heap_reclaims_nothing_under_a_spinlock`,
 //!   and asserted at compile time below. Should that ever change, the
-//!   shrinker would re-enter this lock on the same CPU.
+//!   shrinker would re-enter this lock on the same CPU. An allocation that is
+//!   made without it may run the shrinker, so none is made while the cache is
+//!   in a state that eviction must not see.
 //! * As a second, structural guard the shrinker entry points
 //!   ([`PageCache::shrink`], [`PageCache::reclaimable`]) only `try_lock` the
 //!   cache: a contended (or, hypothetically, re-entered) cache is skipped
@@ -128,13 +130,13 @@ use narf_memory::vmstat::ReclaimTally;
 use narf_memory::workingset;
 
 // Allocation under `Inner` (see the module docs) is only deadlock-free while
-// the global allocator never runs a shrinker inline. This is a cross-crate
+// the global allocator runs no shrinker under a spinlock. This is a cross-crate
 // invariant: the memory crate owns the behaviour and its test; this crate
 // owns the lock that would deadlock.
 const _: () = assert!(
-    !narf_memory::reclaim::GLOBAL_ALLOC_RUNS_SHRINKERS,
+    !narf_memory::reclaim::GLOBAL_ALLOC_SHRINKS_UNDER_SPINLOCK,
     "page_cache allocates under its IrqSafeSpinLock; a GlobalAlloc that runs \
-     shrinkers inline would re-enter PageCache::inner from the shrinker"
+     shrinkers there would re-enter PageCache::inner from the shrinker"
 );
 
 /// Page size in bytes. 4 KiB is the architectural minimum on both
