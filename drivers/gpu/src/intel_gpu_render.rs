@@ -1143,6 +1143,28 @@ impl RenderFile {
         self.dispatch(info, cmd, arg, user)
     }
 
+    /// `i915_gem_create_ioctl` and `i915_gem_create_ext_ioctl`. The pages come
+    /// with the first use.
+    fn create_ioctl(
+        &self,
+        info: &DeviceInfo,
+        cmd: u32,
+        arg: u64,
+        user: &dyn IoctlContext,
+    ) -> Result<(), FsError> {
+        let CreateRequest {
+            mut wire,
+            size,
+            pat,
+        } = CreateRequest::read(info, cmd, arg, user)?;
+        self.gem.create_unpopulated(size, pat, |handle, size| {
+            put64(&mut wire, 0, size);
+            put32(&mut wire, 8, handle);
+            user.write(arg, &wire)
+        })?;
+        Ok(())
+    }
+
     async fn exec_ioctl(
         &self,
         info: &DeviceInfo,
@@ -1200,6 +1222,7 @@ impl RenderFile {
                 .await
                 .map_err(|_| crate::intel_gpu_user::io_error())?;
         }
+        let mut reclaim = crate::intel_gpu_gem::pages::Reclaim::default();
         loop {
             let status = backend
                 .status()
@@ -1217,8 +1240,16 @@ impl RenderFile {
                 if !entry.asynchronous {
                     entry.object.wait_idle(entry.writable, None).await?;
                 }
+                entry.object.populate().await?;
             }
-            let batch = request.prepare_user(status.platform)?;
+            let batch = match request.prepare_user(status.platform) {
+                // Tables are allocated with GFP_KERNEL.
+                Err(FsError::OutOfMemory) => {
+                    reclaim.wait().await?;
+                    continue;
+                }
+                batch => batch?,
+            };
             queued.stage();
             let result = if output {
                 let address = arg.checked_add(56).ok_or(FsError::BadAddress)?;
@@ -1248,6 +1279,7 @@ impl RenderFile {
                     narf_time::SleepUntil::new(narf_time::Deadline::after_us(100).as_instant())
                         .await;
                 }
+                Err(OutputError::Io(FsError::OutOfMemory)) => reclaim.wait().await?,
                 Err(OutputError::Io(error)) => return Err(error),
                 Err(OutputError::Install(narf_filesystem::InstallFdError::NoDescriptor)) => {
                     return Ok((-24i64) as u64);
@@ -1274,7 +1306,16 @@ impl RenderFile {
         if !object.idle(write) && user.restart_after(1_000_000) {
             return Err(FsError::WouldBlock);
         }
-        object.wait_idle(write, None).await
+        object.wait_idle(write, None).await?;
+        // i915_gem_set_domain_ioctl pins the pages, whatever the domain. Mesa asks
+        // for them that way, to learn early that there is no memory.
+        if cmd == abi::GEM_SET_DOMAIN && u32_at(&request, 4) != 0 {
+            object.populate().await?;
+            if object.is_purged() {
+                return Err(FsError::BadAddress);
+            }
+        }
+        Ok(())
     }
 
     async fn wait_ioctl(&self, arg: u64, user: &dyn IoctlContext) -> Result<(), FsError> {
@@ -1340,6 +1381,7 @@ impl RenderFile {
         if write && object.is_read_only() {
             return Err(FsError::PermissionDenied);
         }
+        object.populate().await?;
         let mut done = 0;
         while done < size {
             let count = (size - done).min(16 * 1024);
@@ -1536,36 +1578,7 @@ impl RenderFile {
                 let value = getparam(info, u32_at(&request, 0))?;
                 user.write(u64_at(&request, 8), &value.to_le_bytes())
             }
-            abi::GEM_CREATE | abi::GEM_CREATE_EXT => {
-                let mut request = read(user, arg, if cmd == abi::GEM_CREATE { 16 } else { 24 })?;
-                let mut pat = None;
-                if cmd == abi::GEM_CREATE_EXT {
-                    // i915_gem_create_ext_ioctl: unknown flags, then the
-                    // chain, then I915_GEM_CREATE_EXT_FLAG_NEEDS_CPU_ACCESS,
-                    // which `n_placements == 1` refuses. SYSTEM is the only
-                    // region NARF reports, so every request has one.
-                    let flags = u32_at(&request, 12);
-                    if flags & !GEM_CREATE_EXT_NEEDS_CPU_ACCESS != 0 {
-                        return Err(FsError::InvalidData);
-                    }
-                    pat = create_extensions(info, user, u64_at(&request, 16))?;
-                    if flags & GEM_CREATE_EXT_NEEDS_CPU_ACCESS != 0 {
-                        return Err(FsError::InvalidData);
-                    }
-                }
-                self.gem.create_with_pat(
-                    u64_at(&request, 0),
-                    None,
-                    crate::intel_gpu_gem::Placement::System,
-                    pat,
-                    |handle, size| {
-                        put64(&mut request, 0, size);
-                        put32(&mut request, 8, handle);
-                        user.write(arg, &request)
-                    },
-                )?;
-                Ok(())
-            }
+            abi::GEM_CREATE | abi::GEM_CREATE_EXT => self.create_ioctl(info, cmd, arg, user),
             abi::GEM_USERPTR => {
                 let mut request = read(user, arg, 24)?;
                 let user_ptr = u64_at(&request, 0);
@@ -1802,43 +1815,56 @@ impl RenderFile {
                 if u64_at(&request, 0) != 0 || u32_at(&request, 8) != 0 {
                     return Err(FsError::InvalidData);
                 }
-                let mut namespaces = self.namespaces.lock();
                 if cmd == abi::GEM_VM_DESTROY {
-                    namespaces
-                        .vms
-                        .remove(&u32_at(&request, 12))
-                        .ok_or(FsError::NotFound)?;
-                } else {
+                    let vm = self.namespaces.lock().vms.remove(&u32_at(&request, 12));
+                    return vm.map(drop).ok_or(FsError::NotFound);
+                }
+                let id = {
+                    let mut namespaces = self.namespaces.lock();
                     if namespaces.vms.len() >= MAX_VMS {
                         return Err(FsError::OutOfMemory);
                     }
                     let id = namespaces.next_vm;
-                    let next = id.checked_add(1).ok_or(FsError::OutOfMemory)?;
-                    put32(&mut request, 12, id);
-                    user.write(arg, &request)?;
-                    namespaces
-                        .vms
-                        .insert(id, narf_lib::tcb_arena::TcbArc::new(Vm { _identity: id }));
-                    namespaces.next_vm = next;
+                    namespaces.next_vm = id.checked_add(1).ok_or(FsError::OutOfMemory)?;
+                    id
+                };
+                put32(&mut request, 12, id);
+                let vm = narf_lib::tcb_arena::TcbArc::new(Vm { _identity: id });
+                // The copy can fault and wait, so it holds no lock. The VM is
+                // found only once it worked; the number of one that is not
+                // made is the next again, unless another was taken meanwhile.
+                let copied = user.write(arg, &request);
+                let mut namespaces = self.namespaces.lock();
+                let made = copied.and_then(|()| {
+                    if namespaces.vms.len() >= MAX_VMS {
+                        return Err(FsError::OutOfMemory);
+                    }
+                    namespaces.vms.insert(id, vm);
+                    Ok(())
+                });
+                if made.is_err() && namespaces.next_vm == id + 1 {
+                    namespaces.next_vm = id;
                 }
-                Ok(())
+                made
             }
             abi::GET_RESET_STATS => {
                 let mut request = read(user, arg, 24)?;
                 if u32_at(&request, 4) != 0 || u32_at(&request, 20) != 0 {
                     return Err(FsError::InvalidData);
                 }
-                let mut namespaces = self.namespaces.lock();
-                namespaces.initialize();
-                let context = namespaces
-                    .contexts
-                    .get_mut(&u32_at(&request, 0))
-                    .ok_or(FsError::NotFound)?;
-                context.finalized = true;
-                let (active, pending) = context.users().iter().fold((0u32, 0u32), |sum, user| {
-                    let (active, pending) = user.reset_stats();
-                    (sum.0.saturating_add(active), sum.1.saturating_add(pending))
-                });
+                let (active, pending) = {
+                    let mut namespaces = self.namespaces.lock();
+                    namespaces.initialize();
+                    let context = namespaces
+                        .contexts
+                        .get_mut(&u32_at(&request, 0))
+                        .ok_or(FsError::NotFound)?;
+                    context.finalized = true;
+                    context.users().iter().fold((0u32, 0u32), |sum, user| {
+                        let (active, pending) = user.reset_stats();
+                        (sum.0.saturating_add(active), sum.1.saturating_add(pending))
+                    })
+                };
                 // Linux restricts the device-wide count to administrative
                 // callers. No such authority is granted by this render fd.
                 put32(&mut request, 8, 0);
@@ -2021,6 +2047,7 @@ impl IoctlContext for GuardedIoctl {
         atomic_user(address, Some(value)).map(|_| ())
     }
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         // SAFETY: called only in the ioctl trap context, like the shared bridge.
         let bytes =
             unsafe { crate::drm_ioctl_bridge::copy_in(address as usize, destination.len())? };
@@ -2028,6 +2055,7 @@ impl IoctlContext for GuardedIoctl {
         Ok(())
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         // SAFETY: same syscall/address-space contract as read().
         unsafe { crate::drm_ioctl_bridge::copy_out(address as usize, source) }
     }
@@ -2056,6 +2084,42 @@ fn read(user: &dyn IoctlContext, address: u64, size: usize) -> Result<Vec<u8>, F
     let mut bytes = vec![0; size];
     user.read(address, &mut bytes)?;
     Ok(bytes)
+}
+
+/// What a GEM_CREATE or GEM_CREATE_EXT asks for.
+struct CreateRequest {
+    wire: Vec<u8>,
+    /// In whole pages.
+    size: u64,
+    pat: Option<u8>,
+}
+
+impl CreateRequest {
+    fn read(
+        info: &DeviceInfo,
+        cmd: u32,
+        arg: u64,
+        user: &dyn IoctlContext,
+    ) -> Result<Self, FsError> {
+        let wire = read(user, arg, if cmd == abi::GEM_CREATE { 16 } else { 24 })?;
+        let mut pat = None;
+        if cmd == abi::GEM_CREATE_EXT {
+            // i915_gem_create_ext_ioctl: unknown flags, then the
+            // chain, then I915_GEM_CREATE_EXT_FLAG_NEEDS_CPU_ACCESS,
+            // which `n_placements == 1` refuses. SYSTEM is the only
+            // region NARF reports, so every request has one.
+            let flags = u32_at(&wire, 12);
+            if flags & !GEM_CREATE_EXT_NEEDS_CPU_ACCESS != 0 {
+                return Err(FsError::InvalidData);
+            }
+            pat = create_extensions(info, user, u64_at(&wire, 16))?;
+            if flags & GEM_CREATE_EXT_NEEDS_CPU_ACCESS != 0 {
+                return Err(FsError::InvalidData);
+            }
+        }
+        let size = GemState::page_aligned(u64_at(&wire, 0))?;
+        Ok(Self { wire, size, pat })
+    }
 }
 
 /// I915_GEM_CREATE_EXT_FLAG_NEEDS_CPU_ACCESS.
@@ -2619,6 +2683,7 @@ pub(crate) mod tests {
     }
     impl IoctlContext for User {
         fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             if *self.fail_read.lock() == Some(address) {
                 return Err(FsError::BadAddress);
             }
@@ -2633,6 +2698,7 @@ pub(crate) mod tests {
             Ok(())
         }
         fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             if *self.fail_write.lock() == Some(address) {
                 return Err(FsError::BadAddress);
             }
@@ -3106,6 +3172,109 @@ pub(crate) mod tests {
         smoke_intel_gem_namespace_mapping_and_close
     );
 
+    /// i915_gem_object_create_shmem takes no pages; the first use of an object
+    /// does. A size that the machine cannot back is refused then, not before, and
+    /// an object that was never used has nothing that DONTNEED could keep.
+    fn smoke_i915_object_gets_its_pages_with_the_first_use() -> TestResult {
+        check(|| {
+            let file = RenderFile::new();
+            let user = User::new();
+            let create = |size| {
+                let mut request = [0; 16];
+                put64(&mut request, 0, size);
+                user.store(64, &request);
+                invoke(&file, &user, abi::GEM_CREATE)?;
+                file.gem.object(u32_at(&user.load(64, 16), 8))
+            };
+            let new = || create(8192).map_err(|_| "create");
+            let pages = |object: &crate::intel_gpu_gem::GemObject| object.pages().count();
+
+            let object = new()?;
+            if pages(&object) != 0 {
+                return Err("a new object has pages");
+            }
+            object.write(4096, &[5; 4]).map_err(|_| "first write")?;
+            let mut data = [1; 8192];
+            object.read(0, &mut data).map_err(|_| "read")?;
+            if pages(&object) != 2 || data[..4096] != [0; 4096] || data[4096..4100] != [5; 4] {
+                return Err("the first write did not get cleared pages");
+            }
+
+            let object = new()?;
+            let offset = object.mmap_start();
+            let mapping = file.gem.mmap_object(offset, 8192).map_err(|_| "mmap")?;
+            if pages(&object) != 0 {
+                return Err("an mmap took the pages");
+            }
+            let fault = |at| narf_scheduler::block_on_spin(mapping.file.mmap_fault_async(at));
+            let last = fault(offset + 4096).map_err(|_| "the first access")?;
+            if pages(&object) != 2 || object.pages().nth(1) != Some(last) {
+                return Err("the first access did not get the pages");
+            }
+            if fault(offset + 8192).is_ok() {
+                return Err("an access past the object");
+            }
+            if !narf_filesystem::mmap_relocation::release_alias(last) {
+                return Err("the fault counted no alias");
+            }
+
+            // Any domain needs the pages, and no domain at all is no use.
+            for (domain, expected) in [(0, 0), (1, 2), (0x80, 2)] {
+                let object = new()?;
+                let handle = u32_at(&user.load(64, 16), 8);
+                let mut request = [0; 12];
+                put32(&mut request, 0, handle);
+                put32(&mut request, 4, domain);
+                user.store(64, &request);
+                narf_scheduler::block_on_spin(file.domain_ioctl(abi::GEM_SET_DOMAIN, 64, &user))
+                    .map_err(|_| "set domain")?;
+                if pages(&object) != expected {
+                    return Err("pages after SET_DOMAIN");
+                }
+            }
+
+            let object = new()?;
+            let handle = u32_at(&user.load(64, 16), 8);
+            let mut request = [0; 12];
+            put32(&mut request, 0, handle);
+            put32(&mut request, 4, 1);
+            user.store(64, &request);
+            invoke(&file, &user, abi::GEM_MADVISE).map_err(|_| "madvise")?;
+            if u32_at(&user.load(64, 12), 8) != 0
+                || object.read(0, &mut data) != Err(FsError::BadAddress)
+                || pages(&object) != 0
+            {
+                return Err("an unused object survived DONTNEED");
+            }
+            user.store(64, &request);
+            if narf_scheduler::block_on_spin(file.domain_ioctl(abi::GEM_SET_DOMAIN, 64, &user))
+                != Err(FsError::BadAddress)
+            {
+                return Err("SET_DOMAIN of a purged object");
+            }
+
+            let machine = narf_memory::frame::stats().total as u64 * 4096;
+            let object = create(machine + 4096).map_err(|_| "create past the memory")?;
+            if object.read(0, &mut data) != Err(FsError::OutOfMemory) {
+                return Err("used an object of more than the memory");
+            }
+            if create(1 << 63).err() != Some(FsError::ArgumentListTooLong) {
+                return Err("a size past MAX_LFS_FILESIZE");
+            }
+            // Larger than all mmap offsets together: made, but not mapped.
+            let _huge = create(1 << 62).map_err(|_| "create past the offsets")?;
+            let handle = u32_at(&user.load(64, 16), 8);
+            if file.gem.mmap_offset(handle) != Err(FsError::NoSpace) {
+                return Err("an offset for an object of 4 EiB");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "drivers/gpu/intel_gpu_render",
+        smoke_i915_object_gets_its_pages_with_the_first_use
+    );
+
     fn smoke_intel_create_copy_failure_and_limits() -> TestResult {
         check(|| {
             let file = RenderFile::new();
@@ -3124,7 +3293,7 @@ pub(crate) mod tests {
             }
             // i915_gem_setup: a size that rounds to zero (zero, or one whose
             // page round-up overflows) is EINVAL. There is no per-open byte
-            // limit; any other size fails only on allocation (ENOMEM).
+            // limit.
             for size in [0, u64::MAX] {
                 put64(&mut request, 0, size);
                 user.store(64, &request);
@@ -3442,6 +3611,7 @@ pub(crate) mod tests {
     }
     impl IoctlContext for DestroyVmOnRead<'_> {
         fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             if address == self.at && !self.done.swap(true, core::sync::atomic::Ordering::Relaxed) {
                 let nested = User::new();
                 let mut destroy = [0; 16];
@@ -3452,6 +3622,7 @@ pub(crate) mod tests {
             self.user.read(address, destination)
         }
         fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             self.user.write(address, source)
         }
         fn nonblocking(&self) -> bool {

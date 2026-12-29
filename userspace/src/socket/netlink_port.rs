@@ -8,7 +8,7 @@
 //! namespace, and the process id for the first socket that does not ask for
 //! one.
 
-use super::{SocketFile, NETLINK_SOCKETS};
+use super::{live_sockets, SocketFile, NETLINK_SOCKETS};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, Ordering};
@@ -38,9 +38,7 @@ fn next_rover() -> u32 {
 /// reference may turn out to be the last one, and what closes with that socket
 /// may tell the others.
 pub(super) fn netlink_sockets() -> Vec<Arc<SocketFile>> {
-    let mut sockets = NETLINK_SOCKETS.lock();
-    sockets.retain(|weak| weak.strong_count() != 0);
-    sockets.iter().filter_map(Weak::upgrade).collect()
+    live_sockets(&NETLINK_SOCKETS)
 }
 
 impl SocketFile {
@@ -86,8 +84,16 @@ impl SocketFile {
         }
         // Declared before the lock, so dropped after it ([`netlink_sockets`]).
         let mut held: Vec<Arc<Self>> = Vec::new();
-        let mut sockets = NETLINK_SOCKETS.lock();
-        sockets.retain(|weak| weak.strong_count() != 0);
+        let sockets = loop {
+            let mut sockets = NETLINK_SOCKETS.lock();
+            sockets.retain(|weak| weak.strong_count() != 0);
+            let most = sockets.len();
+            if most <= held.capacity() {
+                break sockets;
+            }
+            drop(sockets);
+            held.reserve(most);
+        };
         held.extend(sockets.iter().filter_map(Weak::upgrade));
         let in_use = held.iter().any(|socket| {
             !core::ptr::eq(Arc::as_ptr(socket), self)

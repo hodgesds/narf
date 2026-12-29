@@ -12,6 +12,8 @@
 #![no_std]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_debug_implementations)]
+#![feature(allocator_api)]
+#![feature(btreemap_alloc)]
 #![feature(generic_const_exprs)]
 #![feature(negative_impls)]
 #![feature(coerce_unsized)]
@@ -23,6 +25,7 @@ extern crate alloc;
 pub mod assert;
 pub mod bitmap;
 pub mod boundary;
+pub mod byte_queue;
 pub mod clockevent_scale;
 pub mod context;
 pub mod cpumask;
@@ -59,6 +62,7 @@ pub mod smp_call;
 pub mod sync;
 pub mod sysctl;
 pub mod tcb_arena;
+pub mod tcb_map;
 pub mod tracepoint;
 pub mod waker_list;
 pub mod zeroed;

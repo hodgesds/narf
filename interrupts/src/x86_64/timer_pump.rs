@@ -151,29 +151,60 @@ pub(crate) const fn needs_hpet_broadcast(oneshot_lapic: bool, arat: bool) -> boo
     !(oneshot_lapic && arat)
 }
 
+/// IOAPIC polarity and trigger flags for an HPET comparator on `gsi`,
+/// matching the trigger mode [`narf_time::hpet::gsi_is_level`] gives the
+/// comparator. A level line is active-low, as Linux `hpet_timer_set_irq`
+/// registers it (`ACPI_LEVEL_SENSITIVE`, `ACPI_ACTIVE_LOW`): taken as
+/// active-high, the line of a quiet comparator would read as asserted.
+pub(super) const fn route_flags(gsi: u8) -> u32 {
+    if narf_time::hpet::gsi_is_level(gsi) {
+        ioapic::POLARITY_LOW | ioapic::TRIGGER_LEVEL
+    } else {
+        ioapic::POLARITY_HIGH | ioapic::TRIGGER_EDGE
+    }
+}
+
+/// Open or mask comparator 0's IOAPIC pin. Other devices can drive the pin
+/// (the PIT drives pin 2), so it is open only while the broadcast is in use:
+/// nobody would quieten an interrupt that is not the comparator's.
+/// Caller holds [`BROADCAST_LOCK`].
+fn set_line_masked(masked: bool) {
+    if STATE.fsb.load(Ordering::Acquire) {
+        return;
+    }
+    // SAFETY: init routed this GSI to the pump's vector and owns its mask.
+    let _ = unsafe { ioapic::set_gsi_masked(u32::from(STATE.gsi.load(Ordering::Acquire)), masked) };
+}
+
+/// Use the HPET broadcast, or stop comparator 0 and mask its line. Returns
+/// the previous setting.
+fn set_broadcast(broadcast: bool) -> bool {
+    let _g = BROADCAST_LOCK.lock();
+    let was = USE_HPET_FALLBACK.swap(broadcast, Ordering::AcqRel);
+    if STATE.initialised.load(Ordering::Acquire) {
+        if !broadcast {
+            broadcast_shutdown();
+        }
+        set_line_masked(!broadcast);
+    }
+    was
+}
+
 /// Re-evaluate whether HPET must broadcast for the current primary
 /// clockevent (Linux re-runs `tick_device_uses_broadcast` from
 /// `tick_check_new_device` whenever a clock event device changes). Runs on
 /// the boot CPU after `clockevent::select_primary`; ARAT is a package-wide
 /// property, as in Linux's `boot_cpu_has` checks. Returns the new setting.
 /// Turning the broadcast off shuts comparator 0 down so a stale arm cannot
-/// fire (`clockevents_shutdown` of the broadcast device). Turning it on arms
-/// it for the earliest event that is already queued.
+/// fire (`clockevents_shutdown` of the broadcast device) and masks its line.
+/// Turning it on arms it for the earliest event that is already queued.
 pub fn update_broadcast() -> bool {
     let oneshot_lapic = narf_time::clockevent::primary()
         .is_some_and(|dev| dev.name() == "lapic" && dev.can_stop_idle_tick());
     // SAFETY: CPUID is always legal at CPL=0.
     let arat = unsafe { narf_arch::x86_64::Features::probe() }.arat;
     let broadcast = needs_hpet_broadcast(oneshot_lapic, arat);
-    let was = {
-        let _g = BROADCAST_LOCK.lock();
-        let was = USE_HPET_FALLBACK.swap(broadcast, Ordering::AcqRel);
-        if was && !broadcast && STATE.initialised.load(Ordering::Acquire) {
-            broadcast_shutdown();
-        }
-        was
-    };
-    if !was {
+    if !set_broadcast(broadcast) {
         // Events queued while the broadcast was off were programmed on a
         // LAPIC only. A CPU does not program them again, nor any later event
         // behind them, so the comparator takes over the earliest one here
@@ -200,8 +231,8 @@ fn pick_gsi(mask: u32, min_gsi: u8) -> Option<u8> {
     // Fallback: scan low GSIs skipping the well-known legacy
     // assignments. GSI 0 = legacy PIT, GSI 1 = i8042 kbd, GSI 8 =
     // RTC, GSI 13 = FPU. GSI 2 (historically PIC cascade / re-
-    // routed PIT) is allowed because we never enable the PIT for
-    // timekeeping — modern systems run HPET / LAPIC timer there.
+    // routed PIT) is allowed because the PIT is stopped at boot, and
+    // the pin is edge-triggered and masked while the broadcast is off.
     // On QEMU, HPET timer 0 route_cap is exactly 0x4 (GSI 2 only),
     // so without this allowance timer_pump init returns NoSafeGsi
     // and async sleep_cycles falls back to busy-poll.
@@ -291,10 +322,21 @@ fn arm_hpet(deadline_cycles: u64) {
     }
 }
 
-/// Synchronous IRQ handler installed against our IDT vector.
-fn pump_irq() {
-    if !STATE.initialised.load(Ordering::Acquire) {
-        return;
+/// Synchronous IRQ handler installed against our IDT vector. An interrupt
+/// while the broadcast is off, or on a level line with comparator 0's status
+/// clear, is another device's: `IrqStatus::None` lets the
+/// unhandled-interrupt detector see it (Linux `hpet_interrupt` for
+/// `HPET_SHARED_IRQ`). An event is not lost when another
+/// CPU reprograms the comparator, clearing the status, before the interrupt
+/// is taken: [`broadcast_program`] picks the earliest event of every CPU.
+fn pump_irq() -> crate::IrqStatus {
+    if !STATE.initialised.load(Ordering::Acquire) || !USE_HPET_FALLBACK.load(Ordering::Acquire) {
+        return crate::IrqStatus::None;
+    }
+    let level = !STATE.fsb.load(Ordering::Acquire)
+        && narf_time::hpet::gsi_is_level(STATE.gsi.load(Ordering::Acquire));
+    if level && !narf_time::hpet::status_pending(0) {
+        return crate::IrqStatus::None;
     }
     // Clear the HPET status latch + comparator enable. The wheel
     // walk may immediately re-arm; arm_oneshot writes a fresh
@@ -310,6 +352,7 @@ fn pump_irq() {
     // The callbacks may queue timers, whose arming takes the lock.
     let _ = narf_time::hrtimer::hrtimer_run_all_bases();
     broadcast_program(u64::MAX);
+    crate::IrqStatus::Handled
 }
 
 /// Bring the HPET back after a sleep that reset it (S3, or a restored
@@ -396,10 +439,7 @@ pub fn init() -> Result<(), TimerPumpInitError> {
     unsafe {
         let _ = narf_time::hpet::disarm(0);
     }
-    crate::install_handler_named(vector, "hpet-timer", 0, |_| {
-        pump_irq();
-        crate::IrqStatus::Handled
-    });
+    crate::install_handler_named(vector, "hpet-timer", 0, |_| pump_irq());
 
     if fsb {
         match super::remap::compose_msi(super::remap::IrSource::Hpet(0), 0, 1, dest_apic, vector) {
@@ -414,13 +454,14 @@ pub fn init() -> Result<(), TimerPumpInitError> {
             }
         }
     } else {
+        // Masked until `update_broadcast` below finds the broadcast in use.
         // SAFETY: vector freshly allocated, handler installed above.
         let routed = unsafe {
             ioapic::route_gsi_to_vector(
                 gsi as u32,
                 vector,
                 dest_apic,
-                ioapic::POLARITY_HIGH | ioapic::TRIGGER_LEVEL,
+                route_flags(gsi) | ioapic::MASKED,
             )
         };
         if !routed {
@@ -485,6 +526,53 @@ pub fn is_initialised() -> bool {
 /// TSC-deadline or TMICT one-shot: every CPU then expires its own timers.
 pub fn uses_hpet_fallback() -> bool {
     USE_HPET_FALLBACK.load(Ordering::Acquire)
+}
+
+/// The GSI comparator 0 drives, `None` when it delivers an MSI.
+#[doc(hidden)]
+pub fn __gsi_for_test() -> Option<u8> {
+    (!STATE.fsb.load(Ordering::Acquire)).then(|| STATE.gsi.load(Ordering::Acquire))
+}
+
+/// Move comparator 0 to `gsi`, one of its route capabilities, with the pin
+/// masked: a test's way to the pin that a PC without PCI interrupt pins for
+/// the HPET uses. The broadcast must be off. Returns whether it was routed.
+#[doc(hidden)]
+pub fn __route_for_test(gsi: u8) -> bool {
+    let _g = BROADCAST_LOCK.lock();
+    let usable = narf_time::hpet::timer_route_cap(0) & (1 << gsi) != 0;
+    if !usable
+        || USE_HPET_FALLBACK.load(Ordering::Acquire)
+        || STATE.fsb.load(Ordering::Acquire)
+        || !STATE.initialised.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    set_line_masked(true);
+    // SAFETY: init installed the vector's handler; the pin stays masked.
+    let routed = unsafe {
+        ioapic::route_gsi_to_vector(
+            u32::from(gsi),
+            STATE.vector.load(Ordering::Acquire),
+            STATE.dest_apic.load(Ordering::Acquire),
+            route_flags(gsi) | ioapic::MASKED,
+        )
+    };
+    if routed {
+        STATE.gsi.store(gsi, Ordering::Release);
+    }
+    routed
+}
+
+/// Switch the broadcast as [`update_broadcast`] would, whatever the primary
+/// clockevent needs. Returns the previous setting for the test to restore.
+#[doc(hidden)]
+pub fn __set_broadcast_for_test(broadcast: bool) -> bool {
+    let was = set_broadcast(broadcast);
+    if broadcast {
+        broadcast_program(u64::MAX);
+    }
+    was
 }
 
 #[doc(hidden)]
