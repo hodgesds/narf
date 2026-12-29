@@ -189,8 +189,14 @@ fn initial(t: &Tcb) -> u32 {
         clamp => clamp,
     };
     let space = allowed_space(t).min(own);
-    // The peer has timestamps in each segment if there are any in its SYN.
-    let mss = match t.state == TcpState::SynReceived && t.opts.timestamps_active {
+    // The peer has timestamps in each segment if there are any in its SYN, or in our own if
+    // the connection before this one had them (`ts_recent_stamp`).
+    let stamped = match t.state {
+        TcpState::SynReceived => t.opts.timestamps_active,
+        TcpState::SynSent => t.opts.ts_recent_at_cycles != 0 && t.ctl.timestamps.is_on(),
+        _ => false,
+    };
+    let mss = match stamped {
         true => advmss(t).saturating_sub(TIMESTAMPS_LEN).max(1),
         false => advmss(t),
     };

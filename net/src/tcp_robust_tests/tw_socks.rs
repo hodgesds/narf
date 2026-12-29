@@ -411,8 +411,8 @@ kernel_test_in!("net/tcp/robust", smoke_last_ack_keeps_what_is_unread);
 /// `tcp_twsk_unique`: a connect gets the ends of a connection in TIME-WAIT if the two can
 /// be told apart by timestamps. For a port that was bound that is enough; a port that the
 /// kernel picks goes by `net.ipv4.tcp_tw_reuse` and `tcp_tw_reuse_delay`. The new
-/// connection numbers from past the old one, echoes its timestamp, and takes no SYN with
-/// an older one.
+/// connection numbers from past the old one, echoes its timestamp, offers a window of whole
+/// segments with timestamps (`tcp_connect_init`), and takes no SYN with an older one.
 fn smoke_connect_reuses_time_wait() -> TestResult {
     const PORT: u16 = 41_341;
     const IN_USE: Result<u32, i32> = Err(errno::EADDRNOTAVAIL as i32);
@@ -443,10 +443,11 @@ fn smoke_connect_reuses_time_wait() -> TestResult {
             let end = TCP_OFF + usize::from(f[TCP_OFF + 12] >> 4) * 4;
             let options = ParsedOptions::parse(&f[TCP_OFF + 20..end]);
             let echo = options.timestamps.map(|(_, tsecr)| tsecr);
-            (frame_flags(f), frame_seq_ack(f).0, echo)
+            let window = u16::from_be_bytes([f[TCP_OFF + 14], f[TCP_OFF + 15]]);
+            (frame_flags(f), frame_seq_ack(f).0, echo, window % 1_448)
         });
         check(
-            syn == Some((FLAG_SYN, ISS + 65_537, Some(5_000))),
+            syn == Some((FLAG_SYN, ISS + 65_537, Some(5_000), 0)),
             "the new connection does not begin where the old one ended",
         )?;
         let new = new.map_err(|_| "setup: no connection")?;
