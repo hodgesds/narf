@@ -940,7 +940,10 @@ struct EpollFdWake {
 }
 
 fn efw_fire(w: &EpollFdWake) {
-    let backref = w.registration.instance.lock();
+    // An epoll that others watch passes the event on from here, with this lock and
+    // that of its own cell held. `ep_loop_check` lets no epoll watch itself, however
+    // many are in between (Linux `ep_poll_safewake`'s `spin_lock_irqsave_nested`).
+    let backref = w.registration.instance.lock_chained();
     if let Some(instance) = backref.0 {
         // SAFETY: the back-pointer is cleared under this lock before the
         // instance is destroyed (`EpollBackref`), the lock is held across the
@@ -1154,8 +1157,11 @@ impl EpollInstance {
             .has_nested_parent
             .load(core::sync::atomic::Ordering::Acquire)
         {
-            self.self_readiness
-                .set_event(narf_filesystem::POLL_IN, 0, narf_filesystem::POLL_IN);
+            self.self_readiness.set_event_chained(
+                narf_filesystem::POLL_IN,
+                0,
+                narf_filesystem::POLL_IN,
+            );
         }
     }
 

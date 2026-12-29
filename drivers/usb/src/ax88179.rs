@@ -220,6 +220,7 @@ pub fn ax88179_offloads() -> narf_net::OffloadCapabilities {
         rx_checksum: false,
         max_tso_bytes: 0,
         vlan_insert: false,
+        ..narf_net::OffloadCapabilities::NONE
     }
 }
 
@@ -1567,6 +1568,8 @@ pub mod tests {
             vlan_tag: None,
             more: false,
             xfrm: None,
+            tunnel: None,
+            csum_valid: false,
         };
         if !ax_tx_meta_accepted(plain) {
             return TestResult::Fail("plain TX rejected");

@@ -1205,6 +1205,7 @@ pub fn lan95xx_offloads() -> narf_net::OffloadCapabilities {
         rx_checksum: false,
         max_tso_bytes: 0,
         vlan_insert: false,
+        ..narf_net::OffloadCapabilities::NONE
     }
 }
 

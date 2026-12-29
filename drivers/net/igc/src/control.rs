@@ -19,10 +19,11 @@ impl Igc {
     pub fn change_settings(&self, settings: Settings) -> Result<(), i32> {
         settings.validate(4, matches!(self.device.id.device, IGC_I220_V | IGC_I221_V))?;
         let _control = self.control().map_err(|_| 16)?;
+        let unicast = self.config.lock().unicast.len();
         crate::traffic::validate_flows(
             &self.flows.lock(),
             usize::from(settings.channels),
-            self.config.lock().unicast.len(),
+            unicast,
         )?;
         crate::traffic::Schedule::validate(
             self.schedule.lock().config.clone(),

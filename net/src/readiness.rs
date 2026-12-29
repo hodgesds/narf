@@ -59,6 +59,7 @@ pub fn set_hook(f: fn(u64)) {
 /// No-op until a hook is set.
 #[inline]
 pub fn notify(key: u64) {
+    let _stack = crate::crossing::into_stack();
     GEN.fetch_add(1, Ordering::AcqRel);
     let p = HOOK.load(Ordering::Acquire);
     if p != 0 {

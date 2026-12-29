@@ -577,6 +577,8 @@ mod device_tests {
     }
 }
 
+/// Shared memory: a device is opened by a system call and its ioctls run in
+/// the net drivers' domain.
 static VHOST_OPEN: SharedRegistryLock<TcbMap<u64, VhostDevice>> =
     SharedRegistryLock::new(TcbMap::new());
 static NEXT_VHOST_HANDLE: AtomicU64 = AtomicU64::new(1);

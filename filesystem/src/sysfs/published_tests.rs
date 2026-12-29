@@ -279,6 +279,8 @@ impl SlowRead {
 
     /// Run `read` in one task, and `remove` in another once `read` is in the
     /// callback. The step that the reader is at when `remove` is done.
+    /// Interrupts are on meanwhile, as they are for kernel tasks: the harness
+    /// masks them, and with them masked nobody waits for another task.
     fn removed_by(
         &'static self,
         read: impl FnOnce() + Send + 'static,
@@ -296,7 +298,14 @@ impl SlowRead {
             remove();
             SEEN.store(self.step(), Ordering::Release);
         });
+        let were_on = narf_arch::interrupts_enabled();
+        // SAFETY: the test has no lock here and nothing half done.
+        unsafe { narf_arch::enable_interrupts() };
         narf_scheduler::run_until_empty();
+        if !were_on {
+            // SAFETY: back to what the harness had.
+            unsafe { narf_arch::disable_interrupts() };
+        }
         SEEN.load(Ordering::Acquire)
     }
 }
@@ -504,4 +513,48 @@ fn smoke_a_driver_lists_and_publishes_the_pci_bus() -> TestResult {
 kernel_test_in!(
     "filesystem/sysfs/published",
     smoke_a_driver_lists_and_publishes_the_pci_bus
+);
+
+/// Whoever still has a directory of a removed tree in hand finds its files
+/// closed, however far down it is.
+fn smoke_a_removed_tree_is_closed_down_to_its_leaves() -> TestResult {
+    let root = Kobject::new_root("closed-tree-smoke");
+    let mut dirs = Vec::new();
+    // Two branches of thirteen levels below the directory that goes.
+    let top = Kobject::new_child(root.clone(), "top");
+    for branch in ["left", "right"] {
+        let mut dir = Kobject::new_child(top.clone(), branch);
+        dirs.push(dir.clone());
+        for _ in 0..12 {
+            dir = Kobject::new_child(dir, "below");
+            dirs.push(dir.clone());
+        }
+    }
+    let beside = Kobject::new_child(root.clone(), "beside");
+    let open = |dir: &Arc<Kobject>| dir.active("file", || ()).is_some();
+    let before = dirs.iter().all(open);
+    root.remove_child("top");
+    let after = dirs.iter().any(open);
+    let spared = open(&beside);
+    root.remove_child("beside");
+    // A directory and its parent hold each other.
+    for dir in &dirs {
+        dir.remove_child("below");
+    }
+    top.remove_child("left");
+    top.remove_child("right");
+    if !before {
+        return TestResult::Fail("a file was closed before its tree was removed");
+    }
+    if after {
+        return TestResult::Fail("a file of a removed tree still runs its callback");
+    }
+    if !spared {
+        return TestResult::Fail("the removal closed a directory beside the tree");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/sysfs/published",
+    smoke_a_removed_tree_is_closed_down_to_its_leaves
 );

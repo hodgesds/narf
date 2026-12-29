@@ -717,6 +717,7 @@ pub fn netif_set_rx_flow_steer(dev: DevUid, steer: Option<alloc::sync::Arc<dyn R
     let mut g = FLOW_STEER.lock();
     match steer {
         Some(s) => {
+            narf_memory::debug_assert_shared(&*s);
             g.insert(dev, s);
         }
         None => {

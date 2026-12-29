@@ -2270,6 +2270,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
                 0
             },
             vlan_insert: false,
+            ..narf_net::OffloadCapabilities::NONE
         },
     );
     dev.ifname.set(name.clone());

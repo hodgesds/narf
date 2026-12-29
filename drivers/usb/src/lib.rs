@@ -609,7 +609,9 @@ async fn wake_suspended_nic_ports(controller: &xhci::Xhci) {
     // nested in DRIVER_0 across their awaits.
     let _scope =
         narf_scheduler::domain_scope::StackfulNestedScope::enter(narf_lib::id::DomainId::DRIVER_0);
-    // The bindings are made and taken apart in FRAME.
+    // What a resume rebuilds, a queue or a control buffer, belongs to an
+    // interface that syscalls and the receive tasks use: shared memory. The
+    // bindings are made and taken apart in FRAME.
     narf_lib::shared_alloc::SharedAllocFuture::new(async {
         r8152::wake_suspended_ports(controller).await;
         cdc_ncm::wake_suspended_ports(controller).await;

@@ -742,13 +742,23 @@ fn ipv4_tcp_route(
     Ok(iface::Ipv4Egress::from_route(dev, route))
 }
 
+/// `sk->sk_gso_max_size` of a connection over `dev` (`sk_setup_caps`): the
+/// longest TSO frame that the device cuts itself, 0 if it cuts none.
+pub(super) fn tso_max(dev: &iface::NetIfaceSnapshot, v6: bool) -> u32 {
+    if v6 {
+        dev.offloads.max_tso6_bytes
+    } else {
+        dev.offloads.max_tso_bytes
+    }
+}
+
 /// The TX offload metadata for a frame emitted on `dev`: TSO (which implies L4
-/// checksum) when `tso_mss` is set and the device supports it, else L4 checksum
-/// alone when advertised, else none. Must agree with the `offload_csum`
-/// argument the frame was built with.
+/// checksum) when `tso_mss` is set, which only a device that supports it gets,
+/// else L4 checksum alone when advertised, else none. Must agree with the
+/// `offload_csum` argument the frame was built with.
 fn offload_meta(dev: &iface::NetIfaceSnapshot, tso_mss: Option<u16>, more: bool) -> crate::TxMeta {
     let meta = match tso_mss {
-        Some(mss) if dev.offloads.max_tso_bytes > 0 => crate::TxMeta::with_tso(mss),
+        Some(mss) => crate::TxMeta::with_tso(mss),
         _ if dev.offloads.tx_checksum => crate::TxMeta::with_csum(crate::L4CsumKind::Tcp),
         _ => crate::TxMeta::plain(),
     };
@@ -795,6 +805,9 @@ const TX_WAIT_PROBE_NS: u64 = 10_000_000;
 /// An egress frame the stack built, either as a plain `Vec` (classic copy TX)
 /// or directly in a DMA buffer from the iface's TX pool (zero-copy TX, P-F).
 /// `emit_tcb_frame` dispatches each to the matching driver hand-off.
+// The frame is held by value: boxing it would add an allocation to every
+// zero-copy segment.
+#[allow(clippy::large_enum_variant)]
 enum TxFrame {
     Owned(Vec<u8>),
     Dma(crate::Frame),
@@ -2800,7 +2813,9 @@ fn reset_and_remove_child(arc: &Arc<IrqSafeSpinLock<Tcb>>, expected_parent: Opti
     release(id);
 }
 
-/// The connections of one part of [`TCB_TABLE`], in the order of their ids.
+/// The connections of one part of [`TCB_TABLE`], in the order of their ids. Whoever
+/// goes through the table looks at them with the part's lock free: `accept` has a
+/// listener's lock when it looks up a child, so a connection's lock comes first.
 fn connections_of(shard: &TcbShard) -> Vec<Arc<IrqSafeSpinLock<Tcb>>> {
     narf_lib::sync::snapshot_pre_reserved(
         || shard.lock(),
@@ -3335,17 +3350,12 @@ pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<TcbSnapshot> {
     // In pieces: a shard is locked, and there are as many as programs make.
     let mut out = TcbChunks::new();
     for shard in TCB_TABLE.iter() {
-        let g = shard.lock();
-        let m = match g.as_ref() {
-            Some(m) => m,
-            None => continue,
-        };
-        for (&id, arc) in m.iter() {
+        for arc in connections_of(shard) {
             let t = arc.lock();
             if t.net_ns_id != net_ns_id || t.is_inet6() || t.is_over() {
                 continue;
             }
-            out.push(TcbSnapshot::of(&t, id, t.local_addr, t.remote_addr));
+            out.push(TcbSnapshot::of(&t, t.id, t.local_addr, t.remote_addr));
         }
     }
     let mut out: alloc::vec::Vec<_> = out.into_iter().collect();
@@ -3362,9 +3372,8 @@ pub fn established_in(net_ns_id: u64) -> usize {
     };
     let mut count = 0;
     for shard in TCB_TABLE.iter() {
-        if let Some(table) = shard.lock().as_ref() {
-            count += table.values().filter(|tcb| open(tcb)).count();
-        }
+        let connections = connections_of(shard);
+        count += connections.iter().filter(|tcb| open(tcb)).count();
     }
     count
 }
@@ -6338,7 +6347,7 @@ fn send_data(
         Some(egress) => egress,
         None => return false,
     };
-    let (ack, window, opt_bytes) = {
+    let (ack, window, opt_bytes, v6) = {
         let mut t = arc.lock();
         let window = window::select(&mut t);
         let blocks = t.sack_book.take_blocks();
@@ -6347,12 +6356,12 @@ fn send_data(
         if !payload.is_empty() {
             delack::data_sent(&mut t);
         }
-        (t.rcv_nxt, window, opts)
+        (t.rcv_nxt, window, opts, t.is_ipv6)
     };
     // TSO super-frame: only when this is a multi-MSS payload AND the egress
     // can segment it. TSO implies L4 checksum offload, so the frame carries
     // the checksum seed in either offload case.
-    let tso = tso_mss.filter(|_| egress.dev.offloads.max_tso_bytes > 0);
+    let tso = tso_mss.filter(|_| tso_max(&egress.dev, v6) > 0);
     let csum_off = tso.is_some() || egress.dev.offloads.tx_checksum;
     let urgent_ptr = segment_urgent_ptr(&arc.lock(), seq, payload.len());
     let urg_flag = if urgent_ptr != 0 { FLAG_URG } else { 0 };
@@ -7118,16 +7127,9 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             // up to `max_tso_bytes` (less header headroom) per emit and let the
             // NIC cut it into MSS segments; otherwise emit MSS segments as
             // before. `tso_arg` carries the MSS down to `send_data`.
-            // `max_tso_bytes` currently describes the wired IPv4 path. Keep
-            // IPv6 segmented in software until drivers and the metadata
-            // contract carry an explicit IPv6 TSO capability.
-            let tso_max = if t.is_ipv6 {
-                0
-            } else {
-                t.egress
-                    .as_ref()
-                    .map_or(0u32, |e| e.dev.offloads.max_tso_bytes)
-            };
+            // `max_tso_bytes` is about IPv4 only: over IPv6 a device has to
+            // name `max_tso6_bytes`.
+            let tso_max = t.egress.as_ref().map_or(0, |e| tso_max(&e.dev, t.is_ipv6));
             if usable == 0 {
                 // Arm persist only when the RECEIVER's window is closed.
                 // Running out of cwnd (or filling a still-open window) is
@@ -7360,11 +7362,7 @@ fn pump_send_queued_once(
             let mss = send_mss(&t);
             let probe = core::mem::take(&mut t.loss.tlp_new_data);
             let usable = usable_window(&t, probe, mss);
-            let tso_max = if t.is_ipv6 {
-                0
-            } else {
-                egress.dev.offloads.max_tso_bytes
-            };
+            let tso_max = tso_max(&egress.dev, t.is_ipv6);
             if usable == 0 {
                 // Same rule as the batch sender: persist only for a closed
                 // receive window.
@@ -7684,7 +7682,7 @@ fn send_data_queued(
     if !payload.is_empty() {
         rxtx_note_tx();
     }
-    let (ack, window, opt_bytes, offer, owed, dsack) = {
+    let (ack, window, opt_bytes, offer, owed, dsack, v6) = {
         let mut t = arc.lock();
         may_change_queue(&mut t);
         let offer = window::last_offer(&t);
@@ -7696,9 +7694,9 @@ fn send_data_queued(
         if !payload.is_empty() {
             delack::data_sent(&mut t);
         }
-        (t.rcv_nxt, window, opts, offer, owed, dsack)
+        (t.rcv_nxt, window, opts, offer, owed, dsack, t.is_ipv6)
     };
-    let tso = tso_mss.filter(|_| egress.dev.offloads.max_tso_bytes > 0);
+    let tso = tso_mss.filter(|_| tso_max(&egress.dev, v6) > 0);
     let csum_off = tso.is_some() || egress.dev.offloads.tx_checksum;
     let urgent_ptr = segment_urgent_ptr(&arc.lock(), seq, payload.len());
     let urg_flag = if urgent_ptr != 0 { FLAG_URG } else { 0 };

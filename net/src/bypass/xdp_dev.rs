@@ -358,6 +358,8 @@ pub fn xdp_zc_max_segs(iface: &str) -> u32 {
 /// program still recorded for the name is handed to the new driver
 /// (`ndo_bpf(XDP_SETUP_PROG)`) and its result returned.
 pub fn register_xdp_device(iface: &str, dev: Arc<dyn XdpDevice>) -> Result<(), i32> {
+    let _stack = crate::crossing::into_stack();
+    narf_memory::debug_assert_shared(&*dev);
     let _rtnl = xdp_rtnl_lock();
     let slots = with_dev(iface, |d| {
         d.dev = Some(dev.clone());
@@ -834,6 +836,7 @@ pub fn xdp_do_redirect_multi(
     len: usize,
     has_frags: bool,
 ) -> Vec<XdpRedirectTarget> {
+    let _stack = crate::crossing::into_stack();
     ports
         .iter()
         .filter(|&&p| Some(p) != exclude)
@@ -854,14 +857,25 @@ pub fn xdp_do_flush(target: &XdpRedirectTarget, frames: &[XdpFrame<'_>]) {
     }
 }
 
+/// Another device or CPU frees a frame that a driver hands over, in whichever
+/// domain that is, so what it holds has to be shared memory.
+pub(super) fn debug_assert_frame_shared(frame: &XdpFrameBuf) {
+    narf_memory::debug_assert_shared(frame.frag_segs());
+    if let Some(owner) = frame.owner() {
+        narf_memory::debug_assert_shared(owner);
+    }
+}
+
 /// `xdp_do_flush` → `bq_xmit_all` for frames handed over: the target's
 /// `ndo_xdp_xmit(.., XDP_XMIT_FLUSH)` takes them; those it did not take are
 /// returned (`xdp_return_frame_rx_napi`) and counted as XDP send drops.
 pub fn xdp_do_flush_frames(target: &XdpRedirectTarget, frames: Vec<XdpFrameBuf>) {
+    let _stack = crate::crossing::into_stack();
     let n = frames.len();
     if n == 0 {
         return;
     }
+    frames.iter().for_each(debug_assert_frame_shared);
     let sent = match target.dev.xdp_xmit_frames(frames, XDP_XMIT_FLUSH) {
         Ok(s) => (s as usize).min(n),
         Err(_) => 0,
@@ -881,6 +895,7 @@ const SKB_WITH_OVERHEAD_PAGE: usize = 4096 - super::xdp_buff::XDP_SKB_SHARED_INF
 /// PAGE_SIZE` and `MEM_TYPE_PAGE_ORDER0`. Frags are not copied
 /// (`dev_map_enqueue_clone` refuses a frame that has them).
 pub fn xdpf_clone(xdpf: &XdpFrameBuf) -> Option<XdpFrameBuf> {
+    let _stack = crate::crossing::into_stack();
     let src = xdpf.hard_start_and_data();
     let totalsize = src.len();
     if totalsize > SKB_WITH_OVERHEAD_PAGE {
@@ -918,6 +933,7 @@ pub fn xdpf_clone(xdpf: &XdpFrameBuf) -> Option<XdpFrameBuf> {
 /// buffer cannot become an `xdp_frame` in place. `None` when the frame does
 /// not fit the page or no page is free.
 pub fn xdp_frame_copy(frame: &XdpFrame<'_>, dev_rx: u32) -> Option<XdpFrameBuf> {
+    let _stack = crate::crossing::into_stack();
     const HEADROOM: usize = 256;
     let len = frame.len();
     if HEADROOM + len > SKB_WITH_OVERHEAD_PAGE {
@@ -962,6 +978,8 @@ pub fn xdp_enqueue_multi_frames(
     targets: Vec<XdpRedirectTarget>,
     frame: XdpFrameBuf,
 ) -> (Vec<(XdpRedirectTarget, XdpFrameBuf)>, Result<(), i32>) {
+    let _stack = crate::crossing::into_stack();
+    debug_assert_frame_shared(&frame);
     let mut out = Vec::with_capacity(targets.len());
     let mut it = targets.into_iter().peekable();
     while let Some(t) = it.next() {

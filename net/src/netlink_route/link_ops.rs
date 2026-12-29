@@ -361,6 +361,7 @@ fn ensure_builtin() {
     let _ = rtnl_link_register(&crate::ipvlan::IPVLAN_LINK_OPS);
     let _ = rtnl_link_register(&crate::macsec::dev::MACSEC_LINK_OPS);
     let _ = rtnl_link_register(&crate::macvlan::MACVLAN_LINK_OPS);
+    let _ = rtnl_link_register(&crate::tun_pi::TUN_LINK_OPS);
     let _ = rtnl_link_register(&crate::veth::VETH_LINK_OPS);
     let _ = rtnl_link_register(&crate::vlan::VLAN_LINK_OPS);
     let _ = rtnl_link_register(&crate::wireguard::device::WG_LINK_OPS);

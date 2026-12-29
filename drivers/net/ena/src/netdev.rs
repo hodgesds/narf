@@ -307,6 +307,7 @@ impl Port {
             rx_checksum: o.rx_checksum(),
             max_tso_bytes: if o.tso() { MAX_FRAME as u32 } else { 0 },
             vlan_insert: false,
+            ..OffloadCapabilities::NONE
         }
     }
 

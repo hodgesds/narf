@@ -506,6 +506,8 @@ pub fn register_device(
     fd_capable: bool,
     device: Arc<dyn CanDevice>,
 ) -> Result<(String, u32), i32> {
+    narf_memory::debug_assert_shared(&*device);
+    let _stack = crate::crossing::into_stack();
     let name = crate::iface::register_with_driver(
         pattern,
         [0u8; 6],
@@ -664,6 +666,7 @@ pub fn restart_device(ifindex: u32) -> Result<(), i32> {
 /// in their error filter receive the error frame. Drivers
 /// call this from their interrupt/poll path.
 pub fn report_state(dev: DevUid, state: CanState) {
+    let _stack = crate::crossing::into_stack();
     let (name, up, ifindex) = {
         let mut devices = DEVICES.lock();
         let Some(entry) = devices.iter_mut().find(|e| e.dev == dev) else {
@@ -751,6 +754,15 @@ impl CanData {
         match self {
             Self::Piece(data) => data.len(),
             Self::Blocks(data) => data.len(),
+        }
+    }
+
+    /// The first of the bytes, up to the end of the memory
+    /// that they are in.
+    fn first_part(&self) -> &[u8] {
+        match self {
+            Self::Piece(data) => data,
+            Self::Blocks(data) => data.slices(0, data.len()).next().unwrap_or_default(),
         }
     }
 
@@ -1121,9 +1133,10 @@ static CAN_TIMER_WORK: narf_scheduler::workqueue::DelayedWork =
     );
 
 fn can_timer_fn(_: narf_scheduler::workqueue::WorkRef) {
+    let _stack = crate::crossing::into_stack();
     TIMER_ARMED.store(false, Ordering::Release);
     // What it queues on a socket belongs to the task that reads there.
-    with_shared_alloc(|| tick(now_ns()));
+    tick(now_ns());
 }
 
 fn arm_timer() {
@@ -3780,6 +3793,8 @@ fn enqueue_locked(inner: &mut SockInner, message: CanMessage) -> bool {
     }
     let charge = message.data.len() + crate::raw_sock::SKB_TRUESIZE_OVERHEAD;
     inner.rmem += charge;
+    narf_memory::debug_assert_shared(&*message.data);
+    narf_memory::debug_assert_shared(message.data.first_part());
     inner.queue.push_back(message);
     true
 }
@@ -4610,6 +4625,17 @@ impl CanSock {
         queue_tx_actions(actions);
     }
 
+    /// Test-only: whether every domain can read what is queued.
+    #[cfg(feature = "kernel-test")]
+    pub(crate) fn __queue_is_shared(&self) -> bool {
+        let inner = self.inner.lock();
+        !inner.queue.is_empty()
+            && inner.queue.iter().all(|message| {
+                narf_memory::is_shared(&*message.data)
+                    && narf_memory::is_shared(message.data.first_part())
+            })
+    }
+
     /// Protocol release: leave the fan-out set, cancel
     /// tasks and sessions. A validated J1939 NAME/address
     /// assignment outlives the socket, as in Linux.
@@ -4707,6 +4733,7 @@ impl CanSock {
 /// A frame arrived from the wire of `dev`: count it and fan
 /// out to the sockets.
 pub fn deliver_rx(dev: DevUid, frame: &CanFrame) {
+    let _stack = crate::crossing::into_stack();
     let ifindex = {
         let mut devices = DEVICES.lock();
         let Some(entry) = devices.iter_mut().find(|e| e.dev == dev) else {

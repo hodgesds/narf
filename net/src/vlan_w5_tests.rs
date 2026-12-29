@@ -632,6 +632,7 @@ fn smoke_vlan_features_and_sw_fallback() -> TestResult {
         rx_checksum: true,
         max_tso_bytes: 65_536,
         vlan_insert: false,
+        ..crate::OffloadCapabilities::NONE
     };
     iface::set_offloads(&real.name, full_csum);
     let r = (|| {

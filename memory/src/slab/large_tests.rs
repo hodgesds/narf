@@ -82,6 +82,8 @@ fn smoke_slab_above_largest_block_round_trips() -> TestResult {
         // SAFETY: allocated above with this layout, freed once.
         unsafe { dealloc(ptr, layout) };
         let after = large_detail().vmalloc_frames;
+        // The pages come back with the unmap, which waits for a drain.
+        crate::deferred_free::drain_all_for_test();
         let free_after = zone_free(Zone::Dma32) + zone_free(Zone::Normal);
 
         if !is_scattered || !aligned {

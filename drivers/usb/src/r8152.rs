@@ -6376,6 +6376,7 @@ pub fn r8152_offloads() -> narf_net::OffloadCapabilities {
         rx_checksum: true,
         max_tso_bytes: TX_LEN_MASK,
         vlan_insert: true,
+        ..narf_net::OffloadCapabilities::NONE
     }
 }
 
