@@ -3975,7 +3975,7 @@ fn smoke_usb_uvc_reassembly_config_from_negotiated() -> TestResult {
         last_stream: None,
         suspended_stream: None,
     };
-    let config = device.reassembly_config();
+    let config = device.decoder_config().bounds;
     if config != ReassemblyConfig::stream_based(16, 0) {
         return TestResult::Fail("negotiated stream-based format must yield a stream config");
     }
@@ -3987,13 +3987,13 @@ fn smoke_usb_uvc_reassembly_config_from_negotiated() -> TestResult {
         framing_info: 0,
         ..VsProbeCommit::default()
     });
-    if other.reassembly_config() != ReassemblyConfig::bounded(614_400) {
+    if other.decoder_config().bounds != ReassemblyConfig::bounded(614_400) {
         return TestResult::Fail("non-stream format must yield a bounded frame config");
     }
     // No negotiation on record: the legacy config, exactly as before.
     let mut none = device.clone();
     none.negotiated = None;
-    if none.reassembly_config() != ReassemblyConfig::default() {
+    if none.decoder_config().bounds != ReassemblyConfig::default() {
         return TestResult::Fail("no negotiation must yield the legacy config");
     }
     TestResult::Pass
@@ -11605,7 +11605,7 @@ fn smoke_usb_uvc_stream_based_pump_completes_on_length() -> TestResult {
             Some(d) => d,
             None => return TestResult::Fail("bound device missing"),
         };
-        let config = device.reassembly_config();
+        let config = device.decoder_config().bounds;
         if !config.stream_based || config.max_frame_size != 16 || config.framing_info != 0 {
             return TestResult::Fail("pump config must be stream-based, bound 16, framing 0");
         }
