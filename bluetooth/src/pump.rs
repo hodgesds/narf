@@ -223,8 +223,8 @@ use background::{legacy_kind, Background, Found, Heard};
 
 #[path = "pump_advertising.rs"]
 mod advertising;
-pub(crate) use advertising::on_air;
 use advertising::Advertising;
+pub(crate) use advertising::{is_paused as advertising_is_paused, on_air};
 
 #[path = "pump_discovery.rs"]
 mod discovery;

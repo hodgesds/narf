@@ -22,7 +22,7 @@ use crate::gap::CentralPhase;
 use crate::identity;
 use crate::mgmt::adv_sets::{self, Step, DIRECTED, GLOBAL};
 use crate::mgmt::advertise::{self, OnAir, Plan};
-use crate::mgmt::instances;
+use crate::mgmt::{class, discoverable, instances};
 use crate::opcode as op;
 
 /// Interval of a directed advertisement (Linux
@@ -120,7 +120,46 @@ pub(crate) fn on_air(index: usize) -> OnAir {
         .unwrap_or_default()
 }
 
+/// Whether what controller `index` advertises has made way for a call (Linux
+/// `hdev->advertising_paused`).
+pub(crate) fn is_paused(index: usize) -> bool {
+    let pumps = PUMPS.lock();
+    let slot = pumps.iter().find(|s| s.index == index);
+    slot.and_then(|s| s.core.as_ref())
+        .is_some_and(|core| core.advertising.paused)
+}
+
 impl PumpCore {
+    /// SET_DISCOVERABLE's time is over: the controller stops answering
+    /// inquiries, and has its class and the Flags without it (Linux
+    /// `discov_off`).
+    pub(super) fn run_discoverable_timeout(&mut self) {
+        let index = self.index as u16;
+        if !discoverable::expire(index) || !crate::mgmt::is_powered(index) {
+            return;
+        }
+        self.update_scan();
+        let settings = crate::mgmt::current_settings(index);
+        if let Some(class) = class::change(index, settings) {
+            let _ = self.send_command(op::HCI_WRITE_CLASS_OF_DEVICE, &class);
+            class::given(index, class);
+        }
+        // The instances have flags of their own.
+        if self.uses_extended() && adv_sets::has_global(index) {
+            match adv_sets::new_flags(index, settings) {
+                Some(step) => self.advertising.queue.push_back(step),
+                None => self.advertising.add(GLOBAL),
+            }
+            self.next_advertising_step();
+        } else if !self.uses_extended()
+            && advertise::calls_by_advertising(index)
+            && (self.advertising.is_busy() || identity::advertised(index).is_some())
+        {
+            self.advertising.due = true;
+            self.background_service();
+        }
+    }
+
     /// What the controller does with LE beside advertising.
     fn on_air(&self) -> OnAir {
         let mut links = self.connections.iter().filter(|c| c.le);

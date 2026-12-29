@@ -399,7 +399,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   HCI-backed setting), discoverable/connectable
   (HCI_Write_Scan_Enable, with the Linux couplings —
   discoverable-on while connectable-off is REJECTED,
-  connectable-off also switches discoverable off),
+  connectable-off also switches discoverable off; discoverable has a time
+  limit and a limited mode, see below),
   fast-connectable (Write_Page_Scan_Type), link-security
   (Write_Authentication_Enable), SSP (Write_Simple_Pairing_Mode),
   LE (Write_LE_Host_Support), secure-conn
@@ -546,8 +547,7 @@ identity and complete firmware/protocol enable before generic HCI commands.
   Known limits: mgmt issues its HCI synchronously, so while the
   pump task is draining the same transport a completion can be
   consumed by the pump instead (a single command path via the
-  pump/CmdQueue is the follow-up); the discoverable timeout is
-  accepted but never enforced (no mgmt timer); power-off does not drop live pump connections.
+  pump/CmdQueue is the follow-up); power-off does not drop live pump connections.
   GATT client (issue #1313): `pump::gatt_client_discover_services` /
   `discover_characteristics` / `discover_descriptors` / `read` /
   `write` / `subscribe` issue ATT requests over a central-role
@@ -851,6 +851,17 @@ identity and complete firmware/protocol enable before generic HCI commands.
   controller is not connectable, for which the controller looks for pages as
   long as such a device has no link (`mgmt_accept.rs`, Linux
   `hci_update_scan_sync`).
+- **Discoverable for a time** (`mgmt_discoverable.rs`; Linux v7.4
+  `set_discoverable`, `discov_off`): SET_DISCOVERABLE takes 0 without a
+  timeout, 1 with or without one and 2, the limited mode, with one; only a
+  powered controller takes a timeout, and none is taken while a call has the
+  advertisement off the air (BUSY). The pump keeps the time. When it is over
+  the controller answers no inquiry any more, its class and the Flags of
+  SET_ADVERTISING no longer say so, and every mgmt socket gets NEW_SETTINGS.
+  Another timeout for the same mode is no change and gives no event. In the
+  limited mode the controller answers to the limited access code, and to the
+  general one if it takes two (HCI_Write_Current_IAC_LAP), the class has bit
+  13, and the Flags are 0x01. SET_CONNECTABLE 0 and a power-off end the time.
 - **Advertising next to links** (`mgmt_advertise.rs`, `pump_advertising.rs`;
   Linux v7.4 `hci_enable_advertising`, `hci_pause_advertising_sync`,
   `is_advertising_allowed`): SET_ADVERTISING or the instance whose turn it is is put on

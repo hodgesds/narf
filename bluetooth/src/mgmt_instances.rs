@@ -395,7 +395,10 @@ pub(super) fn global_flags(index: u16, settings: u32) -> u32 {
     if advertising_mode(index) == 2 {
         flags |= FLAG_CONNECTABLE;
     }
-    if adv_flags(settings) & AD_GENERAL != 0 {
+    let shown = adv_flags(index, settings);
+    if shown & AD_LIMITED != 0 {
+        flags |= FLAG_LIMITED_DISCOV;
+    } else if shown & AD_GENERAL != 0 {
         flags |= FLAG_DISCOV;
     }
     flags
@@ -405,12 +408,12 @@ pub(super) fn global_flags(index: u16, settings: u32) -> u32 {
 /// `eir_create_adv_data`).
 pub(super) fn advertising_data(index: u16, settings: u32, instance: Option<&Instance>) -> Vec<u8> {
     let own: &[u8] = instance.map_or(&[][..], |i| i.data.as_slice());
-    let global = adv_flags(settings);
+    let global = adv_flags(index, settings);
     let wants = instance.map_or_else(|| global_flags(index, settings), |i| i.flags);
     let most = max_data(index);
     let mut out = Vec::with_capacity(ADV_MAX_DATA_LEN);
     if !has_record(own, AD_FLAGS) {
-        let mut flags = global & !AD_GENERAL;
+        let mut flags = global & !(AD_GENERAL | AD_LIMITED);
         if wants & FLAG_DISCOV != 0 {
             flags |= AD_GENERAL;
         }

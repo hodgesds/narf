@@ -344,7 +344,7 @@ fn le_records(index: u16) -> Result<Vec<u8>, u8> {
         append_record(&mut eir, EIR_LE_SC_CONFIRM, &data.hash);
         append_record(&mut eir, EIR_LE_SC_RANDOM, &data.randomizer);
     }
-    append_record(&mut eir, AD_FLAGS, &[adv_flags(settings)]);
+    append_record(&mut eir, AD_FLAGS, &[adv_flags(index, settings)]);
     Ok(eir)
 }
 

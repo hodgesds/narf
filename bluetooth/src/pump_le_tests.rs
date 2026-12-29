@@ -107,6 +107,7 @@ impl HciTransport for Obedient {
                     op::HCI_READ_CLASS_OF_DEVICE => 4 + 3,
                     op::HCI_LE_RAND => 4 + 8,
                     op::HCI_LE_SET_EXTENDED_ADVERTISING_PARAMETERS
+                    | op::HCI_READ_NUMBER_OF_SUPPORTED_IAC
                     | op::HCI_LE_READ_NUMBER_OF_SUPPORTED_ADVERTISING_SETS => 4 + 1,
                     _ => 4,
                 },
@@ -1083,3 +1084,116 @@ fn smoke_pump_page_ends_the_discovery() -> TestResult {
     })
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_page_ends_the_discovery);
+
+/// SET_DISCOVERABLE in the limited mode, and in general.
+const LIMITED: u8 = 2;
+const GENERAL: u8 = 1;
+
+/// What the mgmt sockets were told in the test below.
+static TOLD: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
+
+fn note_told(event: &[u8], _audience: narf_filesystem::bluetooth::MgmtAudience) {
+    TOLD.lock().push(event.to_vec());
+}
+
+/// In the limited mode the inquiry access codes, the class and the Flags say
+/// so, until the time is over: then the controller answers no inquiry any more
+/// and the mgmt sockets are told. Another time for the same mode is no change.
+/// In general there may be no end to it (Linux `set_discoverable`,
+/// `discov_off`).
+fn smoke_pump_discoverable_for_a_time() -> TestResult {
+    let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(note_told);
+    let mut result = TestResult::Pass;
+    for features in [[0; 8], EXTENDED] {
+        result = run_fixture(|| discoverable_for_a_time(features));
+        if !matches!(result, TestResult::Pass) {
+            break;
+        }
+    }
+    if let Some(previous) = previous {
+        narf_filesystem::bluetooth::install_mgmt_event_sink(previous);
+    }
+    TOLD.lock().clear();
+    result
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_discoverable_for_a_time);
+
+fn discoverable_for_a_time(features: [u8; 8]) -> Result<(), &'static str> {
+    let radio = Obedient::powered(features)?;
+    let discoverable = || crate::mgmt::current_settings(0) & SETTING_DISCOVERABLE != 0;
+    // The parameters of the last command `opcode` in `sent`.
+    let last = |sent: &[Command], opcode: u16| {
+        let found = sent.iter().rfind(|c| c.opcode == opcode);
+        found.map(|c| c.params.clone())
+    };
+    // The Flags in the last advertising data. Their structure comes first.
+    let flags = |sent: &[Command]| {
+        let (opcode, at) = if features == EXTENDED {
+            (op::HCI_LE_SET_EXTENDED_ADVERTISING_DATA, 4)
+        } else {
+            (op::HCI_LE_SET_ADVERTISING_DATA, 1)
+        };
+        let data = last(sent, opcode)?;
+        match data.get(at..at + 3)? {
+            [2, 1, flags] => Some(*flags),
+            _ => Some(0),
+        }
+    };
+    radio.set(SET_CONNECTABLE, &[1])?;
+    radio.set(SET_ADVERTISING, &[1])?;
+    if radio.set(SET_DISCOVERABLE, &[LIMITED, 0, 0]).is_ok()
+        || radio.set(SET_DISCOVERABLE, &[0, 60, 0]).is_ok()
+        || discoverable()
+    {
+        return Err("the limited mode needs a time, and off takes none");
+    }
+    let _ = radio.sent();
+    radio.set(SET_DISCOVERABLE, &[LIMITED, 60, 0])?;
+    let sent = radio.sent();
+    let codes = alloc::vec![2, 0x00, 0x8B, 0x9E, 0x33, 0x8B, 0x9E];
+    if last(&sent, op::HCI_WRITE_CURRENT_IAC_LAP) != Some(codes)
+        || last(&sent, op::HCI_WRITE_SCAN_ENABLE) != Some(alloc::vec![3])
+        || last(&sent, op::HCI_WRITE_CLASS_OF_DEVICE) != Some(alloc::vec![0, 0x20, 0])
+        || flags(&sent) != Some(0x01)
+    {
+        return Err("the controller was not told of the limited mode");
+    }
+    radio.set(SET_DISCOVERABLE, &[LIMITED, 30, 0])?;
+    if !radio.sent().is_empty() || !discoverable() {
+        return Err("another time was more than that");
+    }
+    TOLD.lock().clear();
+    crate::mgmt::discoverable::__test_expire(0);
+    radio.settle();
+    let sent = radio.sent();
+    if discoverable()
+        || last(&sent, op::HCI_WRITE_SCAN_ENABLE) != Some(alloc::vec![2])
+        || last(&sent, op::HCI_WRITE_CLASS_OF_DEVICE) != Some(alloc::vec![0; 3])
+        || flags(&sent) != Some(0)
+    {
+        return Err("the controller went on when the time was over");
+    }
+    let settings = crate::mgmt::current_settings(0);
+    if !TOLD
+        .lock()
+        .contains(&crate::mgmt::new_settings(0, settings))
+    {
+        return Err("userspace was not told that the time was over");
+    }
+    radio.set(SET_DISCOVERABLE, &[GENERAL, 0, 0])?;
+    let sent = radio.sent();
+    if last(&sent, op::HCI_WRITE_CURRENT_IAC_LAP) != Some(alloc::vec![1, 0x33, 0x8B, 0x9E])
+        || last(&sent, op::HCI_WRITE_CLASS_OF_DEVICE).is_some()
+        || flags(&sent) != Some(0x02)
+        || crate::mgmt::discoverable::next_timeout(0).is_some()
+    {
+        return Err("the general mode without a time was not that");
+    }
+    // One with a time does not outlast a power-off, and has none while off.
+    radio.set(SET_DISCOVERABLE, &[GENERAL, 60, 0])?;
+    radio.set(SET_POWERED, &[0])?;
+    if discoverable() || radio.set(SET_DISCOVERABLE, &[GENERAL, 60, 0]).is_ok() {
+        return Err("a time went on, or began, while the controller was off");
+    }
+    Ok(())
+}

@@ -25,6 +25,9 @@ pub(crate) struct Facts {
     /// The power that it advertises with, in dBm (Linux `adv_tx_power`), or
     /// 127 where it does not say.
     pub(crate) adv_tx_power: i8,
+    /// To how many inquiry access codes it answers at once (Linux
+    /// `hdev->num_iac`).
+    pub(crate) access_codes: u8,
     /// How many advertising sets it has, and with that how many instances
     /// there may be (Linux `le_num_of_adv_sets`).
     pub(crate) adv_sets: u8,
@@ -40,6 +43,7 @@ impl Default for Facts {
             lmp: [0; 8],
             // Linux `HCI_TX_POWER_INVALID`.
             adv_tx_power: 127,
+            access_codes: 1,
             adv_sets: MAX_INSTANCES,
         }
     }
@@ -90,6 +94,13 @@ pub(super) fn learn(index: u16) -> Facts {
     if let Ok(ret) = issue(index, op::HCI_READ_LOCAL_SUPPORTED_FEATURES, &[]) {
         if let Some(lmp) = ret.get(1..).and_then(|r| r.first_chunk()) {
             facts.lmp = *lmp;
+        }
+    }
+    // Status, access codes (§7.3.43).
+    if facts.does_bredr() {
+        let codes = issue(index, op::HCI_READ_NUMBER_OF_SUPPORTED_IAC, &[]);
+        if let Ok([_, codes, ..]) = codes.as_deref() {
+            facts.access_codes = *codes;
         }
     }
     // Status, TX power (§7.8.6), or status, sets (§7.8.58). A controller with

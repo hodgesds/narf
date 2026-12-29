@@ -58,7 +58,9 @@ pub(crate) mod adv_sets;
 pub(crate) mod advertise;
 pub(crate) use accept::{accepts, scan_change};
 #[path = "mgmt_class.rs"]
-mod class;
+pub(crate) mod class;
+#[path = "mgmt_discoverable.rs"]
+pub(crate) mod discoverable;
 #[path = "mgmt_ext_info.rs"]
 mod ext_info;
 #[path = "mgmt_facts.rs"]
@@ -420,13 +422,6 @@ static PENDING_DISCONNECT: IrqSafeSpinLock<Vec<PendingDisconnect>> =
 /// off and back on again").
 static NAME_SET: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTreeSet::new());
 
-/// Controllers whose discoverable was enabled with a timeout
-/// (mgmt(7): a timeout-based discoverable expires when the
-/// controller is powered off). The timeout itself is accepted but
-/// never enforced — there is no mgmt timer yet; see the remainder
-/// note on the issue.
-static DISCOV_TIMEOUT: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTreeSet::new());
-
 /// Controllers whose own half of every pairing is the debug key pair of the
 /// specification (SET_DEBUG_KEYS 0x02, Linux `HCI_USE_DEBUG_KEYS`).
 static USE_DEBUG_KEYS: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTreeSet::new());
@@ -517,7 +512,7 @@ pub fn __test_reset() {
     PENDING_DISCONNECT.lock().clear();
     NAME_SET.lock().clear();
     class::__test_reset();
-    DISCOV_TIMEOUT.lock().clear();
+    discoverable::__test_reset();
     USE_DEBUG_KEYS.lock().clear();
     secure_conn::__test_reset();
     facts::__test_reset();
@@ -606,32 +601,23 @@ fn set_setting_bit(index: u16, bit: u32, on: bool) -> u32 {
 /// A mode-setting command (`SET_CONNECTABLE` / `SET_SSP` / …):
 /// validate the index + the mode value, then push the new state to
 /// the controller and record it only once the controller accepts
-/// it. `max_val` is 1 for on/off modes, 2 for limited discoverable.
+/// it. SET_DISCOVERABLE is in `mgmt_discoverable.rs`.
 ///
 /// Couplings, from mgmt(7):
-/// - SET_DISCOVERABLE(on) while connectable is off → REJECTED.
 /// - SET_CONNECTABLE(0) also switches discoverable off (and
 ///   expires a discoverable timeout); switching connectable back
 ///   on does not restore discoverable.
 /// - When the controller is not powered, the setting is recorded
-///   and applied on the next power-on (no HCI now) — except a
-///   discoverable-with-timeout, which is NOT_POWERED while off.
+///   and applied on the next power-on (no HCI now).
 ///
 /// A failed HCI write leaves the bitmap unchanged and replies
 /// CMD_STATUS with the failure (FAILED, or TIMEOUT when the
 /// Command Complete never arrived).
-fn set_mode(
-    index: u16,
-    from: MgmtSocket,
-    opcode: u16,
-    params: &[u8],
-    bit: u32,
-    max_val: u8,
-) -> Vec<u8> {
+fn set_mode(index: u16, from: MgmtSocket, opcode: u16, params: &[u8], bit: u32) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, opcode, STATUS_INVALID_INDEX);
     }
-    if params.is_empty() || params[0] > max_val {
+    if params.is_empty() || params[0] > 1 {
         return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
     }
     let on = params[0] != 0;
@@ -641,9 +627,6 @@ fn set_mode(
         return cmd_status(index, opcode, STATUS_NOT_SUPPORTED);
     }
     let current = current_settings(index);
-    if bit == SETTING_DISCOVERABLE && on && current & SETTING_CONNECTABLE == 0 {
-        return cmd_status(index, opcode, STATUS_REJECTED);
-    }
     // Prospective bitmap, couplings included.
     let mut new = current;
     if on {
@@ -662,7 +645,7 @@ fn set_mode(
     let clear_advertising = bit == SETTING_LE && !on && advertising_active(index);
     if powered {
         // Issue the HCI first; record only on success.
-        let mut result = if bit == SETTING_DISCOVERABLE || bit == SETTING_CONNECTABLE {
+        let mut result = if bit == SETTING_CONNECTABLE {
             apply_scan_enable(index, new)
         } else if bit == SETTING_BONDABLE {
             // Host policy only — no HCI command exists for bondable.
@@ -673,13 +656,12 @@ fn set_mode(
         if result.is_ok() && clear_advertising {
             result = advertise::end(index);
         }
-        // Connectable / discoverable change the advertising flags
-        // (and, for mode 0x01, the advertising type): refresh the
-        // live advertisement with the prospective bitmap so the air
-        // matches the settings, still before the commit.
+        // Connectable changes the advertising type of mode 0x01, and
+        // switching it off the flags: refresh the live advertisement
+        // with the prospective bitmap so the air matches the
+        // settings, still before the commit.
         if result.is_ok()
-            && ((bit == SETTING_DISCOVERABLE && advertising_mode(index) != 0)
-                || bit == SETTING_CONNECTABLE
+            && (bit == SETTING_CONNECTABLE
                 // Limited privacy looks at it (Linux `set_bondable`).
                 || (bit == SETTING_BONDABLE && privacy_mode(index) == PRIVACY_LIMITED))
             && advertising_active(index)
@@ -687,14 +669,12 @@ fn set_mode(
         {
             result = if !adv_sets::used(index) {
                 apply_advertising_with(index, new)
-            } else if bit == SETTING_DISCOVERABLE && privacy_mode(index) != PRIVACY_LIMITED {
-                adv_sets::show_flags(index, new, true)
             } else {
                 adv_sets::apply_all(index, new)
             };
             // SET_CONNECTABLE fails where the controller does not advertise
-            // next to its links (Linux `hci_update_connectable_sync`); the
-            // others leave the advertisement for the end of the link.
+            // next to its links (Linux `hci_update_connectable_sync`);
+            // SET_BONDABLE leaves the advertisement for the end of the link.
             let no_room = [Err(STATUS_INVALID_PARAMS), Err(STATUS_REJECTED)];
             if bit != SETTING_CONNECTABLE && no_room.contains(&result) {
                 result = Ok(());
@@ -702,14 +682,6 @@ fn set_mode(
         }
         if let Err(status) = result {
             return cmd_status(index, opcode, status);
-        }
-    } else if bit == SETTING_DISCOVERABLE && on && params.len() >= 3 {
-        // Discoverable with a timeout while unpowered → NOT_POWERED
-        // (mgmt(7)). A timeout-less discoverable is recorded like
-        // any other setting.
-        let timeout = u16::from_le_bytes([params[1], params[2]]);
-        if timeout != 0 {
-            return cmd_status(index, opcode, STATUS_NOT_POWERED);
         }
     }
     // Commit the prospective bitmap (the coupling may have changed
@@ -727,16 +699,10 @@ fn set_mode(
         // Every instance goes, and userspace is told so.
         instances::remove_all(index);
     }
-    if bit == SETTING_DISCOVERABLE {
-        if on && params.len() >= 3 && u16::from_le_bytes([params[1], params[2]]) != 0 {
-            DISCOV_TIMEOUT.lock().insert(index);
-        } else {
-            DISCOV_TIMEOUT.lock().remove(&index);
-        }
-    } else if bit == SETTING_CONNECTABLE && !on {
+    if bit == SETTING_CONNECTABLE && !on {
         // The coupling switched discoverable off: its timeout (if
         // any) expires with it.
-        DISCOV_TIMEOUT.lock().remove(&index);
+        discoverable::forget(index);
     }
     if bit == SETTING_LE && on {
         // Peers that were waited for meanwhile are looked for again.
@@ -899,9 +865,10 @@ fn set_powered_inner(index: u16, from: MgmtSocket, on: bool) -> Result<u32, u8> 
         // touching the transport).
         apply_powered(index, false);
         // A timeout-based discoverable expires on power-off (mgmt(7)).
-        if DISCOV_TIMEOUT.lock().remove(&index) {
+        if discoverable::is_timed(index) {
             settings = set_setting_bit(index, SETTING_DISCOVERABLE, false);
         }
+        discoverable::forget(index);
         // The RPA epoch ends with the power epoch: the next
         // power-on generates a fresh RPA, and any programmed
         // random address is forgotten with the controller state.
@@ -1893,19 +1860,23 @@ fn is_static_random(addr: &[u8; 6]) -> bool {
     addr[5] & 0xc0 == 0xc0
 }
 
-/// Flags AD type bits (Core 5.3 Vol 3 Part C §11.1.3): bit 1 LE
-/// General Discoverable, bit 2 BR/EDR Not Supported. (Bit 0 LE
-/// Limited Discoverable is not tracked: SET_DISCOVERABLE records
-/// only the bit, and limited vs general is already a known
-/// remainder for discoverable.)
+/// Flags AD type bits (Core 5.3 Vol 3 Part C §11.1.3): bit 0 LE
+/// Limited Discoverable, bit 1 LE General Discoverable, bit 2
+/// BR/EDR Not Supported.
+const ADV_FLAG_LIMITED_DISCOVERABLE: u8 = 0x01;
 const ADV_FLAG_GENERAL_DISCOVERABLE: u8 = 0x02;
 const ADV_FLAG_BREDR_NOT_SUPPORTED: u8 = 0x04;
 
-/// Advertising flags for a settings bitmap.
-fn adv_flags(settings: u32) -> u8 {
+/// Advertising flags for a settings bitmap (Linux
+/// `mgmt_get_adv_discov_flags`).
+fn adv_flags(index: u16, settings: u32) -> u8 {
     let mut flags = 0u8;
     if settings & SETTING_DISCOVERABLE != 0 {
-        flags |= ADV_FLAG_GENERAL_DISCOVERABLE;
+        flags |= if discoverable::limited(index) {
+            ADV_FLAG_LIMITED_DISCOVERABLE
+        } else {
+            ADV_FLAG_GENERAL_DISCOVERABLE
+        };
     }
     if settings & SETTING_BREDR == 0 {
         flags |= ADV_FLAG_BREDR_NOT_SUPPORTED;
@@ -4095,14 +4066,7 @@ fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Result<Vec<V
             }
         }
         OP_SET_CONNECTABLE => {
-            alloc::vec![set_mode(
-                index,
-                from,
-                opcode,
-                params,
-                SETTING_CONNECTABLE,
-                1
-            )]
+            alloc::vec![set_mode(index, from, opcode, params, SETTING_CONNECTABLE)]
         }
         OP_SET_FAST_CONNECTABLE => {
             alloc::vec![set_mode(
@@ -4110,53 +4074,17 @@ fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Result<Vec<V
                 from,
                 opcode,
                 params,
-                SETTING_FAST_CONNECTABLE,
-                1
+                SETTING_FAST_CONNECTABLE
             )]
         }
-        OP_SET_BONDABLE => alloc::vec![set_mode(index, from, opcode, params, SETTING_BONDABLE, 1)],
+        OP_SET_BONDABLE => alloc::vec![set_mode(index, from, opcode, params, SETTING_BONDABLE)],
         OP_SET_LINK_SECURITY => {
-            alloc::vec![set_mode(
-                index,
-                from,
-                opcode,
-                params,
-                SETTING_LINK_SECURITY,
-                1
-            )]
+            alloc::vec![set_mode(index, from, opcode, params, SETTING_LINK_SECURITY)]
         }
-        OP_SET_SSP => alloc::vec![set_mode(index, from, opcode, params, SETTING_SSP, 1)],
-        OP_SET_LE => alloc::vec![set_mode(index, from, opcode, params, SETTING_LE, 1)],
+        OP_SET_SSP => alloc::vec![set_mode(index, from, opcode, params, SETTING_SSP)],
+        OP_SET_LE => alloc::vec![set_mode(index, from, opcode, params, SETTING_LE)],
         OP_SET_SECURE_CONN => alloc::vec![secure_conn::set_secure_conn(index, from, params)],
-        OP_SET_DISCOVERABLE => {
-            // `val (1) + timeout (2)`: val 0x00 with a timeout, and
-            // val 0x02 (limited) without one, are INVALID_PARAMS
-            // (mgmt(7)); the timeout itself is accepted but never
-            // enforced — see DISCOV_TIMEOUT.
-            if params.len() < 3 {
-                return Ok(alloc::vec![cmd_status(
-                    index,
-                    opcode,
-                    STATUS_INVALID_PARAMS
-                )]);
-            }
-            let timeout = u16::from_le_bytes([params[1], params[2]]);
-            if (params[0] == 0 && timeout != 0) || (params[0] == 2 && timeout == 0) {
-                return Ok(alloc::vec![cmd_status(
-                    index,
-                    opcode,
-                    STATUS_INVALID_PARAMS
-                )]);
-            }
-            alloc::vec![set_mode(
-                index,
-                from,
-                opcode,
-                params,
-                SETTING_DISCOVERABLE,
-                2
-            )]
-        }
+        OP_SET_DISCOVERABLE => alloc::vec![discoverable::set(index, from, params)],
         OP_SET_DEV_CLASS => alloc::vec![class::set(index, params)],
         OP_SET_LOCAL_NAME => alloc::vec![set_local_name(index, from, params)],
         OP_SET_ADVERTISING => alloc::vec![set_advertising(index, from, params)],
@@ -4201,8 +4129,7 @@ fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Result<Vec<V
                     from,
                     opcode,
                     params,
-                    SETTING_WIDEBAND_SPEECH,
-                    1
+                    SETTING_WIDEBAND_SPEECH
                 )]
             }
         }
@@ -4301,7 +4228,7 @@ pub fn forget_settings(index: u16) {
     IO_CAPABILITY.lock().remove(&index);
     NAME_SET.lock().remove(&index);
     class::forget(index);
-    DISCOV_TIMEOUT.lock().remove(&index);
+    discoverable::forget(index);
     EXTERNAL_CONFIG.lock().remove(&index);
     ADVERTISING.lock().remove(&index);
     instances::forget(index);
@@ -5161,7 +5088,9 @@ mod tests {
             .last()
             .map(|c| c.opcode == op::HCI_WRITE_SIMPLE_PAIRING_MODE && c.params == [0x01])
             .unwrap_or(false);
-        // SET_DISCOVERABLE(1, timeout 0) → WRITE_SCAN_ENABLE [0x03].
+        // SET_DISCOVERABLE(1, timeout 0) → WRITE_CURRENT_IAC_LAP, for
+        // the general access code, and WRITE_SCAN_ENABLE [0x03].
+        lt.enqueue_event(cc(op::HCI_WRITE_CURRENT_IAC_LAP, 0, &[]));
         lt.enqueue_event(cc(op::HCI_WRITE_SCAN_ENABLE, 0, &[]));
         let r = handle(&mgmt_cmd(OP_SET_DISCOVERABLE, index, &[1, 0, 0]));
         let disc_ok = is_cmd_complete(&r, OP_SET_DISCOVERABLE, STATUS_SUCCESS);
@@ -7913,6 +7842,9 @@ mod tests {
         // that the advertisement then has. One that is on the air stops
         // for it.
         let own_type = |opcode: u16, scan: bool, params: &[u8]| {
+            if opcode == OP_SET_DISCOVERABLE {
+                lt.enqueue_event(cc(op::HCI_WRITE_CURRENT_IAC_LAP, 0, &[]));
+            }
             if scan {
                 lt.enqueue_event(cc(op::HCI_WRITE_SCAN_ENABLE, 0, &[]));
             }

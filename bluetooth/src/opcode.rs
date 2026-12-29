@@ -208,6 +208,11 @@ pub const HCI_WRITE_SIMPLE_PAIRING_DEBUG_MODE: u16 = opcode(OGF_TESTING, 0x0004)
 pub const HCI_WRITE_INQUIRY_MODE: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x0045);
 pub const HCI_WRITE_PAGE_TIMEOUT: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x0018);
 pub const HCI_WRITE_SCAN_ENABLE: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x001A);
+/// HCI_Read_Number_Of_Supported_IAC (§7.3.43): Status + Num_Supported_IAC.
+pub const HCI_READ_NUMBER_OF_SUPPORTED_IAC: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x0038);
+/// HCI_Write_Current_IAC_LAP (§7.3.45): the number of inquiry access codes
+/// that are answered, and three octets for each.
+pub const HCI_WRITE_CURRENT_IAC_LAP: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x003A);
 pub const HCI_WRITE_CLASS_OF_DEVICE: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x0024);
 pub const HCI_WRITE_LOCAL_NAME: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x0013);
 /// HCI_Write_Page_Scan_Type (§7.3.44). 1-byte parameter: 0x00 =

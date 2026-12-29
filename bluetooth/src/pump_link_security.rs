@@ -924,6 +924,7 @@ impl PumpCore {
             .chain(self.discovery.next_timeout())
             .chain(self.advertising.next_timeout())
             .chain(self.next_turn_end())
+            .chain(crate::mgmt::discoverable::next_timeout(self.index as u16))
             .min()
     }
 
@@ -935,6 +936,7 @@ impl PumpCore {
         self.run_connect_timeout();
         self.run_directed_timeout();
         self.run_turns();
+        self.run_discoverable_timeout();
         self.run_discovery_timeouts();
         for conn_idx in 0..self.connections.len() {
             let conn = &mut self.connections[conn_idx];

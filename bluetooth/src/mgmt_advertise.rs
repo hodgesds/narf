@@ -12,11 +12,10 @@ use alloc::vec::Vec;
 
 use super::adv_sets::{self, Step};
 use super::{
-    adv_data_param, advertising_active, advertising_mode, controller, current_settings, identity,
-    instances, is_powered, issue, op, own_random_address, privacy_mode, set_setting_bit,
-    static_in_use, DISCOV_TIMEOUT, LE_LL_PRIVACY, PRIVACY_LIMITED, SETTING_BONDABLE,
-    SETTING_CONNECTABLE, SETTING_DISCOVERABLE, SETTING_LE, STATUS_FAILED, STATUS_INVALID_INDEX,
-    STATUS_INVALID_PARAMS,
+    adv_data_param, advertising_active, advertising_mode, controller, current_settings,
+    discoverable, identity, instances, is_powered, issue, op, own_random_address, privacy_mode,
+    static_in_use, LE_LL_PRIVACY, PRIVACY_LIMITED, SETTING_BONDABLE, SETTING_CONNECTABLE,
+    SETTING_DISCOVERABLE, SETTING_LE, STATUS_FAILED, STATUS_INVALID_INDEX, STATUS_INVALID_PARAMS,
 };
 
 /// What else the controller does with LE.
@@ -88,12 +87,10 @@ pub(crate) fn calls_by_advertising(index: u16) -> bool {
 }
 
 /// What controller `index` advertises is taken off the air for something else.
-/// With SET_ADVERTISING on this side is not discoverable from then on, of
-/// which only the next settings tell (Linux `hci_pause_advertising_sync`).
+/// With SET_ADVERTISING on this side is not discoverable from then on.
 pub(crate) fn pausing(index: u16) {
     if advertising_mode(index) != 0 {
-        let _ = set_setting_bit(index, SETTING_DISCOVERABLE, false);
-        DISCOV_TIMEOUT.lock().remove(&index);
+        discoverable::pause(index);
     }
 }
 
@@ -214,7 +211,8 @@ pub(crate) fn plan(
         Some(inst) if !inst.is_scannable() => ADV_NONCONN_IND,
         _ => ADV_SCAN_IND,
     };
-    let interval = if connectable || settings & SETTING_DISCOVERABLE != 0 {
+    let general = settings & SETTING_DISCOVERABLE != 0 && !discoverable::limited(index);
+    let interval = if connectable || general {
         let (least, greatest) = instance.as_ref().map_or(INTERVALS, |i| i.intervals);
         (least as u16, greatest as u16)
     } else {
@@ -246,7 +244,7 @@ const ADV_NONCONN_IND: u8 = 0x03;
 pub(super) const INTERVALS: (u32, u32) = (0x0800, 0x0800);
 
 /// The least and the greatest one of an advertisement that nobody can connect
-/// to while this side is not discoverable (Linux
+/// to while this side is not discoverable in general (Linux
 /// `DISCOV_LE_FAST_ADV_INT_MIN`, `DISCOV_LE_FAST_ADV_INT_MAX`).
 const INTERVAL_FAST: (u16, u16) = (0x00A0, 0x00F0);
 

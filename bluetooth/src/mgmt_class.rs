@@ -17,8 +17,8 @@ use narf_filesystem::bluetooth::{publish_mgmt_event, MgmtSocket};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
-    class_of_dev_changed, cmd_complete, cmd_status, controller, current_settings, ext_info, facts,
-    issue, op, OP_SET_DEV_CLASS, SETTING_BREDR, SETTING_POWERED, STATUS_FAILED,
+    class_of_dev_changed, cmd_complete, cmd_status, controller, current_settings, discoverable,
+    ext_info, facts, issue, op, OP_SET_DEV_CLASS, SETTING_BREDR, SETTING_POWERED, STATUS_FAILED,
     STATUS_INVALID_INDEX, STATUS_INVALID_PARAMS, STATUS_NOT_SUPPORTED, STATUS_SUCCESS,
 };
 
@@ -26,9 +26,15 @@ use super::{
 /// `hdev->minor_class`, `hdev->major_class`).
 static CLASSES: IrqSafeSpinLock<BTreeMap<u16, [u8; 2]>> = IrqSafeSpinLock::new(BTreeMap::new());
 
+/// Limited Discoverable Mode, bit 13 of the class.
+const LIMITED: u8 = 0x20;
+
 /// The class that controller `index` is to have.
 fn wanted(index: u16) -> [u8; 3] {
-    let [minor, major] = CLASSES.lock().get(&index).copied().unwrap_or_default();
+    let [minor, mut major] = CLASSES.lock().get(&index).copied().unwrap_or_default();
+    if discoverable::limited(index) {
+        major |= LIMITED;
+    }
     [minor, major, 0]
 }
 
@@ -47,17 +53,28 @@ pub(super) fn read(index: u16) -> Result<(), u8> {
     Ok(())
 }
 
+/// The class to give to the controller, if that has another.
+pub(crate) fn change(index: u16, settings: u32) -> Option<[u8; 3]> {
+    let class = wanted(index);
+    let differs = controller(index)?.info().dev_class != class;
+    (differs && settings & SETTING_BREDR != 0).then_some(class)
+}
+
+/// The controller has the class `class` from now on: tell the mgmt sockets.
+pub(crate) fn given(index: u16, class: [u8; 3]) {
+    if let Some(ctrl) = controller(index) {
+        ctrl.set_dev_class(class);
+        tell(index, class);
+    }
+}
+
 /// Give the controller its class if it has another, and tell the mgmt sockets
 /// (Linux `hci_update_class_sync`).
 pub(super) fn update(index: u16, settings: u32) -> Result<(), u8> {
-    let ctrl = controller(index).ok_or(STATUS_INVALID_INDEX)?;
-    let class = wanted(index);
-    if settings & SETTING_BREDR == 0 || ctrl.info().dev_class == class {
-        return Ok(());
+    if let Some(class) = change(index, settings) {
+        issue(index, op::HCI_WRITE_CLASS_OF_DEVICE, &class)?;
+        given(index, class);
     }
-    issue(index, op::HCI_WRITE_CLASS_OF_DEVICE, &class)?;
-    ctrl.set_dev_class(class);
-    tell(index, class);
     Ok(())
 }
 

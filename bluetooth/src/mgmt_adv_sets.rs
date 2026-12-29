@@ -21,8 +21,9 @@ use super::advertise::{allowed, uses_private_address, OnAir};
 use super::instances::{self, Instance};
 use super::{
     advertising_mode, controller, facts, generate_non_resolvable, identity, issue, local_irk, op,
-    own_random_address, static_identity, LE_LL_PRIVACY, SETTING_CONNECTABLE, STATUS_FAILED,
-    STATUS_INVALID_INDEX, STATUS_INVALID_PARAMS, STATUS_REJECTED,
+    own_random_address, privacy_mode, static_identity, LE_LL_PRIVACY, PRIVACY_LIMITED,
+    SETTING_CONNECTABLE, STATUS_FAILED, STATUS_INVALID_INDEX, STATUS_INVALID_PARAMS,
+    STATUS_REJECTED,
 };
 use crate::gap;
 
@@ -570,6 +571,22 @@ pub(super) fn reset(index: u16) {
 pub(crate) fn forget(index: u16, id: u8) {
     let _ = instances::with_set(index, id, |set| *set = Set::default());
     refresh(index);
+}
+
+/// Whether the controller has a set for SET_ADVERTISING.
+pub(crate) fn has_global(index: u16) -> bool {
+    advertising_mode(index) != 0 && get(index, GLOBAL).is_some_and(|set| set.ready)
+}
+
+/// The step that has [`has_global`]'s set show the flags of `settings`. None
+/// with limited privacy, where the address depends on them as well: the set
+/// is given to the controller anew when it goes on.
+pub(crate) fn new_flags(index: u16, settings: u32) -> Option<Step> {
+    if privacy_mode(index) != PRIVACY_LIMITED {
+        return Some(Step::Data(GLOBAL, settings));
+    }
+    let _ = instances::with_set(index, GLOBAL, |set| set.ready = false);
+    None
 }
 
 /// The advertisement `id` has ended without a command.
