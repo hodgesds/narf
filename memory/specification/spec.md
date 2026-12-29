@@ -1449,6 +1449,10 @@ pub mod pkeys {
         /// `RLIMIT_DATA` for what the call turns into private writable memory;
         /// a mapping past it ends the call with MappingLimit.
         pub fn with_data_limit(self, soft: u64, hard: u64) -> Self;
+        /// `READ_IMPLIES_EXEC`: each mapping that may be executed becomes so.
+        pub fn with_implied_exec(self, implied: bool) -> Self;
+        /// The access that a mapping with `old` gets.
+        pub fn prot_for(&self, old: RegionPerms) -> RegionPerms;
         /// `RLIMIT_AS`: past it `RLIMIT_DATA` is not asked (`mprotect_fixup`).
         pub fn with_address_space_limit(self, bytes: u64) -> Self;
     }

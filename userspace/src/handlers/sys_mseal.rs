@@ -160,9 +160,10 @@ pub(crate) fn sys_mseal(ctx: &mut dyn TrapContext) {
     // the VMAs before it sealed. Such a mapping is only ever sealed whole.
     // Asked and sealed under the VMA transaction, as Linux does both under
     // `mmap_write_lock`, so a CLONE_VM sibling cannot map a ring into the
-    // range's ends in between.
+    // range's ends in between. `mprotect` looks for a seal and makes its change
+    // under the lock around that, so it comes before the seal or finds it.
     let address_space_id = as_ref.identity();
-    let refused = as_ref.with_vma_transaction(|| {
+    let seal = || {
         let refused = crate::mapped_file::unsplittable_cuts(address_space_id, start, end)
             .into_iter()
             .flatten()
@@ -172,6 +173,9 @@ pub(crate) fn sys_mseal(ctx: &mut dyn TrapContext) {
             add_sealed(address_space_id, start, sealed_end)?;
         }
         Ok::<_, RangeMapFull>(refused)
+    };
+    let refused = crate::mapped_file::with_unsplittable_lock(address_space_id, || {
+        as_ref.with_vma_transaction(seal)
     });
     ctx.set_return(match refused {
         // A split at the range's ends that cannot be made.

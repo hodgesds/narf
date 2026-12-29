@@ -13489,7 +13489,7 @@ impl AddressSpace {
         if prot.contains(RegionPerms::WRITE | RegionPerms::EXEC) {
             return Err(AddressSpaceError::AlignmentMismatch);
         }
-        self.mprotect_range_wx_checked(base, len, new_perms)
+        self.mprotect_range_wx_checked(base, len, new_perms.without_jit())
     }
 
     /// Permissions of the region covering `[base, base + len)`, or `None` if
@@ -13689,7 +13689,7 @@ impl AddressSpace {
         let end = re.min(hi);
         // `if ((newflags & ~(newflags >> 4)) & VM_ACCESS_FLAGS)
         //          error = -EACCES;`
-        if !old.may(prot) {
+        if !old.may(prot) || new_perms.needs_jit(old) {
             return Err(AddressSpaceError::AccessDenied);
         }
         // "if (newflags == oldflags) return 0;": a mapping that has the access
@@ -13765,7 +13765,7 @@ impl AddressSpace {
         let (rb, size, old) = (region.base.as_u64(), region.size, region.perms);
         let re = rb.saturating_add(region.len);
         let end = re.min(hi);
-        if !old.may(new_perms.prot()) {
+        if !old.may(new_perms.prot()) || new_perms.needs_jit(old) {
             return Err(AddressSpaceError::AccessDenied);
         }
         let mut perms = new_perms.of(old);

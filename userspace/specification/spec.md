@@ -958,8 +958,10 @@ file, a file on a superblock Linux marks `SB_I_NOEXEC` (procfs, sysfs,
 cgroupfs, mqueue: `SuperActive::sb_noexec`), and a file opened through a
 `noexec` mount. It also clears the mapping's `VM_MAYEXEC`
 (`RegionPerms::NO_MAY_EXEC`): `mprotect` refuses `PROT_EXEC` on it with
-`EACCES`, and `READ_IMPLIES_EXEC` adds no `PROT_EXEC` to a range holding
-such a mapping.
+`EACCES`, and `READ_IMPLIES_EXEC` adds no `PROT_EXEC` to such a mapping.
+`mprotect` gives it to the others of its range in the one change that it makes
+of the address space (`Protection::with_implied_exec`), and to none that would
+be written and executed without a JIT capability (`EACCES`).
 
 A memfd is a tmpfs file (`memfs::new_shmem_file`) with a seal word in front of
 it. `ftruncate` and `mmap` take no memory; reads of a hole are zero; a fault

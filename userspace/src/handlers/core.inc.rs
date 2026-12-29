@@ -15390,44 +15390,30 @@ fn mprotect_errno(error: narf_memory::AddressSpaceError) -> i64 {
 /// and the address space asks it under the locks that publish the change. It
 /// takes its VMA transaction inside each change here, so the whole call holds
 /// [`crate::mapped_file::with_unsplittable_lock`] instead: a CLONE_VM sibling
-/// cannot map or move a perf ring into the range's ends between the check and
-/// the change that would cut it.
-fn mprotect_core(
-    as_ref: &Arc<AddressSpace>,
-    base: VirtAddr,
-    len: u64,
-    prot: u32,
-    key: Option<u8>,
-) -> Result<(), i64> {
-    let _quiesced = as_ref.quiesce_swap();
-    crate::mapped_file::with_unsplittable_lock(as_ref.identity(), || {
-        mprotect_unsplit(as_ref, base, len, prot, key)
-    })
-}
-
-/// [`mprotect_core`] with the address space's unsplittable mappings held in
-/// place.
+/// cannot map or move a perf ring into the range's ends, or seal a part of it,
+/// between the check and the change.
+///
+/// The caller took that lock, after [`AddressSpace::quiesce_swap`].
 fn mprotect_unsplit(
     as_ref: &Arc<AddressSpace>,
     base: VirtAddr,
     len: u64,
-    prot: u32,
-    key: Option<u8>,
+    access: MprotectAccess,
 ) -> Result<(), i64> {
     let start = base.as_u64();
     let end = start + len;
     let cuts = crate::mapped_file::unsplittable_cuts(as_ref.identity(), start, end);
     if cuts[0].is_none() {
-        return mprotect_apply(as_ref, base, len, prot, key);
+        return mprotect_apply(as_ref, base, len, access);
     }
-    let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
+    let (asked, execute_only) = mprotect_perms(as_ref, access);
     let task = current_task_id();
     let mut next = start;
     for cut in cuts.into_iter().flatten() {
         let lo = cut.base.max(start);
         let hi = cut.base.saturating_add(cut.len).min(end);
         if next < lo {
-            mprotect_apply(as_ref, VirtAddr::new(next), lo - next, prot, key)?;
+            mprotect_apply(as_ref, VirtAddr::new(next), lo - next, access)?;
         }
         let Some(old) = as_ref
             .perms_intersecting(VirtAddr::new(lo), hi - lo)
@@ -15436,12 +15422,13 @@ fn mprotect_unsplit(
         else {
             return Err(ENOMEM);
         };
+        let perms = access.for_mapping(asked, old);
         if !old.may(perms) || mdwe_denies(task, old, perms.prot_only()) {
             return Err(EACCES);
         }
         // `if (newflags == oldflags)`: the protection bits and, as
         // `__arch_override_mprotect_pkey` picks it, the key.
-        let new_key = match key {
+        let new_key = match access.key {
             Some(key) => key,
             None => {
                 let execute_only = execute_only.filter(|&key| key != 0);
@@ -15460,9 +15447,27 @@ fn mprotect_unsplit(
         next = hi;
     }
     if next < end {
-        mprotect_apply(as_ref, VirtAddr::new(next), end - next, prot, key)?;
+        mprotect_apply(as_ref, VirtAddr::new(next), end - next, access)?;
     }
     Ok(())
+}
+
+/// What a call of `mprotect` or `pkey_mprotect` asks for.
+#[derive(Clone, Copy, Debug)]
+struct MprotectAccess {
+    prot: u32,
+    key: Option<u8>,
+    /// Each mapping gets `PROT_EXEC` too that may have it (`READ_IMPLIES_EXEC`).
+    implies_exec: bool,
+}
+
+impl MprotectAccess {
+    /// What a mapping with `old` gets, of `asked` ([`mprotect_perms`]).
+    fn for_mapping(self, asked: RegionPerms, old: RegionPerms) -> RegionPerms {
+        narf_memory::pkeys::Protection::from(asked)
+            .with_implied_exec(self.implies_exec)
+            .prot_for(old)
+    }
 }
 
 /// The `RegionPerms` of `mprotect`'s `prot` and the address space's
@@ -15470,8 +15475,7 @@ fn mprotect_unsplit(
 /// as `execute_only_pkey` does).
 fn mprotect_perms(
     as_ref: &Arc<AddressSpace>,
-    prot: u32,
-    key: Option<u8>,
+    MprotectAccess { prot, key, .. }: MprotectAccess,
 ) -> (RegionPerms, Option<u8>) {
     let mut perms = RegionPerms(0);
     if prot & 0b001 != 0 {
@@ -15522,20 +15526,20 @@ fn mprotect_denies(task: u64, old: RegionPerms, new: RegionPerms) -> bool {
         }
 }
 
-/// [`mprotect_core`] for a range no unsplittable mapping is cut by.
+/// [`mprotect_unsplit`] for a range no unsplittable mapping is cut by.
 fn mprotect_apply(
     as_ref: &Arc<AddressSpace>,
     base: VirtAddr,
     len: u64,
-    prot: u32,
-    key: Option<u8>,
+    access: MprotectAccess,
 ) -> Result<(), i64> {
-    let (perms, execute_only) = mprotect_perms(as_ref, prot, key);
+    let (perms, execute_only) = mprotect_perms(as_ref, access);
     let task = current_task_id();
     let limit = |resource: usize| read_rlimit(task, resource).unwrap_or(default_rlimits()[resource]);
     let data = limit(RLIMIT_DATA);
     let protection = narf_memory::pkeys::Protection::from(perms)
-        .with_keys(key, execute_only)
+        .with_implied_exec(access.implies_exec)
+        .with_keys(access.key, execute_only)
         .with_data_limit(data.cur, data.max)
         .with_address_space_limit(limit(RLIMIT_AS).cur);
     // What policy refuses is asked before the first change, so that a
@@ -15546,7 +15550,7 @@ fn mprotect_apply(
     let denied = as_ref
         .regions_metadata_intersecting(base, len)
         .iter()
-        .find(|region| mprotect_denies(task, region.perms, perms.prot_only()))
+        .find(|region| mprotect_denies(task, region.perms, protection.prot_for(region.perms)))
         .map(|region| region.base.as_u64().max(start));
     match denied {
         None => mprotect_permitted(as_ref, base, len, protection),
@@ -15576,8 +15580,7 @@ fn mprotect_permitted(
     if intersecting.is_empty() && !as_ref.huge_intersects(base, len) {
         return Err(ENOMEM);
     }
-    let transition =
-        narf_memory::wx::classify_mprotect_range(intersecting.into_iter(), protection.prot());
+    let transition = narf_memory::wx::classify_protection(intersecting.into_iter(), &protection);
     match transition {
         // W^X refusals, whatever the caller holds → EACCES.
         narf_memory::wx::WxTransition::DenyWX | narf_memory::wx::WxTransition::DenyXtoWX => {

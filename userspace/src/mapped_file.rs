@@ -5420,7 +5420,7 @@ pub(crate) fn unsplittable_cuts(
 /// `mbind`, `mseal`), and every `no_split` row is published or moved under
 /// one too. `mprotect` cannot: the address space takes that transaction
 /// itself, after the check. So `mprotect` holds this lock from its check to
-/// its last change, and `mmap` of a mapping that refuses splits and an
+/// its last change, and `mmap` of a mapping that refuses splits, `mseal` and an
 /// `mremap` that may move one take it around their VMA transaction.
 ///
 /// Order: a SysV mapping transaction, then this lock, then the VMA

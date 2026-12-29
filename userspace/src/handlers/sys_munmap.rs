@@ -262,7 +262,12 @@ mod tests {
 
         // This is the operation that immediately follows the two trims in
         // glibc.  It must find the surviving PROT_NONE middle and split it.
-        if mprotect_core(&aspace, VirtAddr::new(middle_base), 0x21_000, 0b011, None).is_err() {
+        let access = MprotectAccess {
+            prot: 0b011,
+            key: None,
+            implies_exec: false,
+        };
+        if mprotect_unsplit(&aspace, VirtAddr::new(middle_base), 0x21_000, access).is_err() {
             return TestResult::Fail("mprotect could not enable the retained arena header");
         }
         let enabled = aspace.lookup(VirtAddr::new(middle_base));

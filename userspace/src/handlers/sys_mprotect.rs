@@ -61,7 +61,7 @@ pub(crate) fn do_mprotect_pkey(ctx: &mut dyn TrapContext, key: i32) {
         return;
     }
     // `if (!len) return 0;` — a zero-length mprotect succeeds without looking
-    // at the address at all, so it must not reach mprotect_core's "no
+    // at the address at all, so it must not reach mprotect_unsplit's "no
     // intersecting region" ENOMEM.
     if args.arg1 == 0 {
         ctx.set_return(SyscallReturn::ok(0));
@@ -151,7 +151,7 @@ fn growable_start(as_ref: &AddressSpace, down: bool, start: u64, end: u64) -> Re
 
 /// The loop of `do_mprotect_pkey` over the mappings of `[start, end)`, for what they
 /// have besides their flags in the address space. They change in address order, up to
-/// the first error.
+/// the first error, in one change of the address space from the first to the last.
 ///
 /// - "Does the application expect PROT_READ to imply PROT_EXEC" (`READ_IMPLIES_EXEC`):
 ///   each mapping gets it that may have it. One whose `VM_MAYEXEC` is clear (a file on
@@ -169,39 +169,30 @@ fn change_in_order(
 ) -> Result<(), i64> {
     const PROT_READ: u32 = 0x1;
     const PROT_EXEC: u32 = 0x4;
-    let implied = prot & (PROT_READ | PROT_EXEC) == PROT_READ
-        && current_personality() & READ_IMPLIES_EXEC != 0;
-    let sealed = handler_sys_mseal::first_sealed(as_ref.identity(), start, end);
-    let stop = sealed.unwrap_or(end);
-    fn may_exec(region: &narf_memory::RegionMetadata) -> bool {
-        region.perms.may(RegionPerms::EXEC)
-    }
-    // The access of the mapping at `at`, and where the next one with another begins.
-    let access = |at: u64, stop: u64| {
-        if !implied {
-            return (prot, stop);
+    let access = MprotectAccess {
+        prot,
+        key,
+        implies_exec: prot & (PROT_READ | PROT_EXEC) == PROT_READ
+            && current_personality() & READ_IMPLIES_EXEC != 0,
+    };
+    let _quiesced = as_ref.quiesce_swap();
+    // A mapping is sealed under this lock too, so none is between the look and the change.
+    crate::mapped_file::with_unsplittable_lock(as_ref.identity(), || {
+        let sealed = handler_sys_mseal::first_sealed(as_ref.identity(), start, end);
+        let stop = sealed.unwrap_or(end);
+        if start < stop {
+            mprotect_unsplit(as_ref, VirtAddr::new(start), stop - start, access)?;
         }
-        let regions = as_ref.regions_metadata_intersecting(VirtAddr::new(at), stop - at);
-        let first = regions.first().is_none_or(may_exec);
-        let next = regions.iter().find(|region| may_exec(region) != first);
-        let prot = if first { prot | PROT_EXEC } else { prot };
-        (prot, next.map_or(stop, |region| region.base.as_u64()))
-    };
-    let mut at = start;
-    while at < stop {
-        let (prot, to) = access(at, stop);
-        mprotect_core(as_ref, VirtAddr::new(at), to - at, prot, key)?;
-        at = to;
-    }
-    let Some(at) = sealed else {
-        return Ok(());
-    };
-    // Whether it may have the access at all is asked before that.
-    let (prot, _) = access(at, end);
-    let (perms, _) = mprotect_perms(as_ref, prot, key);
-    let old = as_ref.perms_intersecting(VirtAddr::new(at), 0x1000);
-    let refused = old.first().is_some_and(|&old| {
-        !old.may(perms) || mprotect_denies(current_task_id(), old, perms.prot_only())
-    });
-    Err(if refused { EACCES } else { EPERM })
+        let Some(at) = sealed else {
+            return Ok(());
+        };
+        // Whether it may have the access at all is asked before that.
+        let (asked, _) = mprotect_perms(as_ref, access);
+        let old = as_ref.perms_intersecting(VirtAddr::new(at), 0x1000);
+        let refused = old.first().is_some_and(|&old| {
+            let perms = access.for_mapping(asked, old);
+            !old.may(perms) || mprotect_denies(current_task_id(), old, perms.prot_only())
+        });
+        Err(if refused { EACCES } else { EPERM })
+    })
 }
