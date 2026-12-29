@@ -167,7 +167,8 @@ mod tests {
             let mut frame = [0; ETH_HDR_LEN + IPV6_HDR_LEN + 20];
             frame[ETH_HDR_LEN] = 0x60;
             ip_fields::stamp(t, FLAG_RST, true, &mut frame);
-            flowlabel::of_packet(&frame[ETH_HDR_LEN..])
+            let word = frame[ETH_HDR_LEN..].first_chunk::<4>();
+            word.map_or(0, |word| u32::from_be_bytes(*word) & flowlabel::MASK)
         };
         let own = label(&t);
         t.ip.label.reflects = true;

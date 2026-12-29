@@ -126,12 +126,6 @@ pub(crate) fn hash_of_packet(packet: &[u8]) -> u32 {
     ends.map_or(0, |ends| hash(ends, TCP, (port(0), port(2))))
 }
 
-/// The label of an IPv6 packet (`ip6_flowlabel`).
-pub(crate) fn of_packet(packet: &[u8]) -> u32 {
-    let word = packet.first_chunk::<4>();
-    word.map_or(0, |word| u32::from_be_bytes(*word) & MASK)
-}
-
 /// `FLOWLABEL_REFLECT_ESTABLISHED`, `_TCP_RESET`, `_ICMPV6_ECHO_REPLIES`: the bits of
 /// `net.ipv6.flowlabel_reflect`, for what an answer has the label of what it answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
