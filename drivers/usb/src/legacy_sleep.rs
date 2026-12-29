@@ -1224,7 +1224,7 @@ pub(super) fn register_pm(
     }
     // A function that cannot wake is no error.
     let _ = narf_bus::wakeup::device_set_wakeup_enable(cap, device, true);
-    let pm = Arc::new(ControllerPm {
+    let pm = narf_lib::sync::shared_arc(ControllerPm {
         controller: controller.clone(),
         device: *device,
     });

@@ -711,6 +711,7 @@ pub(crate) fn set_bus_entries(entries: Vec<(String, narf_bus::BusAddr, Arc<dyn D
             name,
             suspend: unreachable,
             resume: unreachable,
+            domain: ops.domain(),
             ops: Some(ops),
             hibernation: None,
             phases: Default::default(),

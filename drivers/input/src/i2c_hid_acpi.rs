@@ -21,7 +21,7 @@ use core::fmt;
 use narf_aml::Value;
 use narf_bus::wakeup::{device_may_wakeup, pm_wakeup_event, WakeupDevice};
 use narf_drivers_platform::amd_pmc_quirks::Dmi;
-use narf_lib::sync::{OnceLock, SharedRegistryLock};
+use narf_lib::sync::{shared_arc, OnceLock, SharedRegistryLock};
 use narf_power::acpi_device_pm::AcpiFirmware;
 use narf_power::acpi_pm_domain::{AcpiCompanion, Wake};
 use narf_power::device_pm::{DevicePmError, DevicePmOps};
@@ -70,7 +70,7 @@ impl I2cHidAcpi {
         firmware: Arc<dyn AcpiFirmware>,
         irq_route: bool,
     ) -> (Arc<Self>, Option<u16>) {
-        let device = Arc::new(Self {
+        let device = shared_arc(Self {
             name: format!("i2c-{client_name}"),
             companion,
             firmware,

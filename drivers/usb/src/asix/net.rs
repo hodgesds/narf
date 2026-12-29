@@ -209,7 +209,7 @@ pub struct Port {
 }
 
 /// Every bound adapter. Cookies are never used twice.
-static PORTS: IrqSafeSpinLock<Vec<Arc<Port>>> = IrqSafeSpinLock::new(Vec::new());
+static PORTS: SharedRegistryLock<Vec<Arc<Port>>> = SharedRegistryLock::new(Vec::new());
 static NEXT_COOKIE: AtomicU64 = AtomicU64::new(0);
 
 pub fn ports() -> Vec<Arc<Port>> {

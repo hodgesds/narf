@@ -8777,7 +8777,7 @@ fn register_pm(
     cap: &Cap<BusDeviceCap, Write>,
 ) {
     let pm = |pci| {
-        Arc::new(sleep::ControllerPm {
+        narf_lib::sync::shared_arc(sleep::ControllerPm {
             xhci: controller.clone(),
             device: *device,
             pci,

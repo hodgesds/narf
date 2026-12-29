@@ -578,8 +578,8 @@ fn resume_channels() -> Result<(), DevicePmError> {
 struct I8042Pm;
 
 impl DevicePmOps for I8042Pm {
-    fn domain(&self) -> DomainId {
-        DomainId::DRIVER_3
+    fn domain(&self) -> narf_lib::id::DomainId {
+        narf_lib::id::DomainId::DRIVER_3
     }
     fn suspend(&self) -> Result<(), DevicePmError> {
         pm_suspend()
