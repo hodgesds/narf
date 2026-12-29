@@ -1746,10 +1746,6 @@ impl IoctlContext for IdmappedContext<'_> {
         self.inner.address_space_identity()
     }
 
-    fn next_mapped(&self, start: u64, end: u64) -> Option<u64> {
-        self.inner.next_mapped(start, end)
-    }
-
     fn remote_mm(&self) -> Option<Arc<dyn RemoteMm>> {
         self.inner.remote_mm()
     }

@@ -788,15 +788,8 @@ fn smoke_i915_capture_protected_bundle_includes_real_native_parallel_sources() -
         EngineSet::of(&[Engine::Ccs3])
     ])
     .unwrap();
-    let batch = narf_scheduler::block_on_spin(ResidentBatch::from_user_vm(
-        GtPlatform::Battlemage,
-        &[],
-        None,
-        Some(2),
-        false,
-        None,
-    ))
-    .unwrap();
+    let batch =
+        ResidentBatch::from_vm_parallel(GtPlatform::Battlemage, &[], None, 2, false, None).unwrap();
     let (native_id, native_fence) = gt
         .submit_user_batch(600, native.clone(), UserBatch(batch))
         .unwrap();

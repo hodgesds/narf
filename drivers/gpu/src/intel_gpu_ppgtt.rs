@@ -84,25 +84,6 @@ pub const LEVEL_PT: u8 = 3;
 /// Non-leaf entries have PRESENT, RW, two PAT bits and a physical address.
 const TABLE_ENTRY_ALLOWED: u64 = PTE_PRESENT | PTE_RW | PTE_PHYS_MASK | PTE_PAT0 | PTE_PAT1;
 const PTE_NULL: u64 = 1 << 9; // MIT xe_gtt_defs.h: reads zero, writes discarded.
-/// XE_PDE_PS_2M and XE_PDPE_PS_1G: an entry above the leaf tables is a page
-/// itself. Only NULL pages are installed that way here.
-const PTE_HUGE: u64 = 1 << 7;
-/// XE_PPGTT_PDE_PDPE_PAT2: where a huge entry has the PAT bit whose place
-/// [`PTE_HUGE`] takes.
-const PTE_HUGE_PAT2: u64 = 1 << 12;
-/// How many levels above the leaf tables an entry can be a page: 1 GiB
-/// (`MAX_HUGEPTE_LEVEL`).
-const MAX_HUGE: u8 = 2;
-/// Bits of a well-formed huge NULL entry. It has no address.
-const HUGE_NULL_ALLOWED: u64 = PTE_PRESENT
-    | PTE_RW
-    | PTE_PAT0
-    | PTE_PAT1
-    | PTE_PAT3
-    | PTE_PAT4
-    | PTE_NULL
-    | PTE_HUGE
-    | PTE_HUGE_PAT2;
 pub(crate) const PTE_DM: u64 = 1 << 11; // XE_PPGTT_PTE_DM: device (local) memory.
 pub(crate) const PTE_PS64: u64 = 1 << 8; // Xe-HPG contiguous 64 KiB TLB hint.
 /// Bits a well-formed *leaf* entry may carry: every flag the
@@ -117,27 +98,8 @@ pub(crate) enum Rebind {
     System(u64),
     /// A local-memory (VRAM) device address (XE_PPGTT_PTE_DM).
     Device(u64),
-}
-
-/// The NULL entry of a leaf table, as the entry of a table above it that is one
-/// page of 2 MiB or 1 GiB.
-fn widen_null(leaf: u64) -> u64 {
-    let pat2 = if leaf & PTE_PAT2 != 0 {
-        PTE_HUGE_PAT2
-    } else {
-        0
-    };
-    (leaf & !PTE_PAT2) | PTE_HUGE | pat2
-}
-
-/// The reverse of [`widen_null`].
-fn narrow_null(huge: u64) -> u64 {
-    let pat2 = if huge & PTE_HUGE_PAT2 != 0 {
-        PTE_PAT2
-    } else {
-        0
-    };
-    (huge & !(PTE_HUGE | PTE_HUGE_PAT2)) | pat2
+    /// A hardware NULL page.
+    Null,
 }
 
 /// Failure modes of the PPGTT walker.
@@ -347,11 +309,6 @@ impl Default for FramePtMemory {
 
 impl PtMemory for FramePtMemory {
     fn alloc_table(&mut self) -> Result<u64, PpgttError> {
-        // A program chooses how many tables there are, and the small pieces of
-        // memory that keep track of them cannot be refused.
-        if self.frames.len() % 16 == 15 {
-            crate::intel_gpu_gem::pages::check_reserve().map_err(|_| PpgttError::OutOfMemory)?;
-        }
         let buffer = Arc::new(
             match &self.dma {
                 Some(dma) => dma.alloc_coherent(4096, narf_lib::id::DomainId::DRIVER_2),
@@ -399,22 +356,6 @@ pub struct Ppgtt {
     nulls: BTreeSet<u64>,
 }
 
-/// `va` names a page of the PPGTT's space.
-fn check_page_va(va: u64) -> Result<(), PpgttError> {
-    check_pages_va(va, 1)
-}
-
-/// `count` pages from `va` on lie in the PPGTT's space.
-fn check_pages_va(va: u64, count: u64) -> Result<(), PpgttError> {
-    if va % GTT_PAGE_SIZE != 0 {
-        return Err(PpgttError::Unaligned);
-    }
-    if va >= PPGTT_VA_SIZE || count > (PPGTT_VA_SIZE - va) / GTT_PAGE_SIZE {
-        return Err(PpgttError::VaOutOfRange);
-    }
-    Ok(())
-}
-
 impl Ppgtt {
     /// Replace CPU-backing addresses by requester addresses in a private
     /// graph, preserving device-local and NULL leaves and every PAT/permission
@@ -432,28 +373,23 @@ impl Ppgtt {
                 *address = *tables.get(address).ok_or(PpgttError::NotMapped)?;
             }
         }
-        // The new entries of each table, a list per table: nothing is written
-        // before all are valid, and a VM has as many entries as a program likes.
-        let mut images: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+        let mut visited = BTreeSet::new();
         let mut pending = alloc::vec![(self.root, 0u8)];
+        let mut writes = Vec::new();
         while let Some((table, level)) = pending.pop() {
-            if images.contains_key(&table) {
+            if !visited.insert(table) {
                 continue;
             }
-            let mut image = Vec::new();
-            image
-                .try_reserve_exact(ENTRIES_PER_TABLE)
-                .map_err(|_| PpgttError::OutOfMemory)?;
             for index in 0..ENTRIES_PER_TABLE {
                 let entry = memory.read_entry(table, index);
-                let leaf = level == self.leaf_level;
-                // A NULL page has no address, and local memory keeps its own.
-                if !pte_present(entry) || entry & PTE_NULL != 0 || (leaf && entry & PTE_DM != 0) {
-                    image.push(entry);
+                if !pte_present(entry) {
                     continue;
                 }
                 let old = pte_phys(entry);
-                let address = if leaf {
+                let address = if level == self.leaf_level {
+                    if entry & (PTE_NULL | PTE_DM) != 0 {
+                        continue;
+                    }
                     *leaves.get(&old).ok_or(PpgttError::NotMapped)?
                 } else {
                     let next = *tables.get(&old).ok_or(PpgttError::NotMapped)?;
@@ -463,16 +399,11 @@ impl Ppgtt {
                 if address & !PTE_PHYS_MASK != 0 {
                     return Err(PpgttError::PhysOutOfRange);
                 }
-                image.push((entry & !PTE_PHYS_MASK) | address);
+                writes.push((table, index, (entry & !PTE_PHYS_MASK) | address));
             }
-            images.insert(table, image);
         }
-        for (table, image) in images {
-            for (index, entry) in image.into_iter().enumerate() {
-                if memory.read_entry(table, index) != entry {
-                    memory.write_entry(table, index, entry);
-                }
-            }
+        for (table, index, entry) in writes {
+            memory.write_entry(table, index, entry);
         }
         self.root = root;
         self.scratch = scratch;
@@ -667,20 +598,6 @@ impl Ppgtt {
             TABLE_ENTRY_ALLOWED
         };
         let phys = pte_phys(entry);
-        if level < self.leaf_level && entry & PTE_NULL != 0 {
-            // Before the check below, which knows only entries that lead on.
-            return Err(
-                if level + MAX_HUGE >= self.leaf_level
-                    && self.format != PteFormat::Gen8
-                    && entry & PTE_HUGE != 0
-                    && entry & !HUGE_NULL_ALLOWED == 0
-                {
-                    WalkOutcome::Null
-                } else {
-                    WalkOutcome::Corrupt { level }
-                },
-            );
-        }
         if entry & !allowed != 0 {
             return Err(WalkOutcome::Corrupt { level });
         }
@@ -812,17 +729,17 @@ impl Ppgtt {
     ) -> Result<(), PpgttError> {
         let leaf = self.format.encode_ppgtt(0, pat_index, true)? | PTE_NULL;
         self.map_encoded(mem, va, leaf)?;
-        self.note_null(va);
+        self.nulls.insert(va);
         Ok(())
     }
 
     /// Bind `page` at `va` in tables a running GPU job may be walking (the
     /// `xe_pt` rebind of a faulted range): an absent or scratch leaf is mapped
-    /// as by [`Self::map_with_pat`] or [`Self::map_device_with_pat`]; a live leaf
-    /// is overwritten in place, and a huge NULL page around it is split first.
-    /// Nothing is unmapped, pruned or freed, so every table the hardware may hold
-    /// in its walk caches stays valid until the caller invalidates the TLB.
-    /// Returns whether the leaf changed.
+    /// as by [`Self::map_with_pat`], [`Self::map_device_with_pat`] or
+    /// [`Self::map_null`]; a live leaf is overwritten in place. Nothing is
+    /// unmapped, pruned or freed, so every table the hardware may hold in its
+    /// walk caches stays valid until the caller invalidates the TLB. Returns
+    /// whether the leaf changed.
     pub(crate) fn rebind<M: PtMemory>(
         &mut self,
         mem: &mut M,
@@ -831,119 +748,54 @@ impl Ppgtt {
         pat_index: u8,
         writable: bool,
     ) -> Result<bool, PpgttError> {
-        let leaf = match page {
-            Rebind::System(phys) => self.format.encode_ppgtt(phys, pat_index, writable)?,
-            Rebind::Device(address) => {
-                self.format.encode_ppgtt(address, pat_index, writable)? | PTE_DM
-            }
+        let (leaf, null) = match page {
+            Rebind::System(phys) => (self.format.encode_ppgtt(phys, pat_index, writable)?, false),
+            Rebind::Device(address) => (
+                self.format.encode_ppgtt(address, pat_index, writable)? | PTE_DM,
+                false,
+            ),
+            Rebind::Null => (
+                self.format.encode_ppgtt(0, pat_index, true)? | PTE_NULL,
+                true,
+            ),
         };
-        check_page_va(va)?;
-        let table = self.descend(mem, va, self.leaf_level, true)?;
-        let index = self.indices(va)[self.leaf_level as usize];
-        let old = mem.read_entry(table, index);
-        if old == leaf {
-            return Ok(false);
+        match self.map_encoded(mem, va, leaf) {
+            Ok(()) => {}
+            Err(PpgttError::AlreadyMapped) => {
+                // map_encoded descended real tables to reach the live leaf.
+                let idx = self.indices(va);
+                let mut table = self.root;
+                for (level, &index) in idx.iter().enumerate().take(self.leaf_level as usize) {
+                    match self.follow(mem.read_entry(table, index), level as u8) {
+                        Ok(next) => table = next,
+                        Err(WalkOutcome::Corrupt { level }) => {
+                            return Err(PpgttError::CorruptEntry { level })
+                        }
+                        Err(_) => return Err(PpgttError::NotMapped),
+                    }
+                }
+                let index = idx[self.leaf_level as usize];
+                if mem.read_entry(table, index) == leaf {
+                    return Ok(false);
+                }
+                mem.write_entry(table, index, leaf);
+            }
+            Err(error) => return Err(error),
         }
-        if !self.is_mapped(old, va) {
-            self.mapped += 1;
+        if null {
+            self.nulls.insert(va);
+        } else {
+            self.nulls.remove(&va);
         }
-        mem.write_entry(table, index, leaf);
-        self.nulls.remove(&va);
         Ok(true)
     }
 
-    /// [`Self::rebind`] of `count` pages at `va` to NULL pages, of any size that
-    /// fits. A table that is there already stays, and has its entries changed.
-    pub(crate) fn rebind_null_pages<M: PtMemory>(
-        &mut self,
-        mem: &mut M,
-        va: u64,
-        count: u64,
-        pat_index: u8,
-    ) -> Result<bool, PpgttError> {
-        let leaf = self.format.encode_ppgtt(0, pat_index, true)? | PTE_NULL;
-        check_pages_va(va, count)?;
-        let mut changed = false;
-        let mut done = 0;
-        while done < count {
-            let at = va + done * GTT_PAGE_SIZE;
-            let mut above = self.null_level(at, count - done);
-            loop {
-                let level = self.leaf_level - above;
-                let table = self.descend(mem, at, level, true)?;
-                let index = self.indices(at)[level as usize];
-                let old = mem.read_entry(table, index);
-                let new = if above == 0 { leaf } else { widen_null(leaf) };
-                if above != 0 && pte_present(old) && old & PTE_NULL == 0 {
-                    // A table that the hardware may be walking.
-                    above -= 1;
-                    continue;
-                }
-                let mapped = if above == 0 {
-                    self.is_mapped(old, at)
-                } else {
-                    pte_present(old)
-                };
-                if !mapped {
-                    self.mapped += 1 << (9 * u32::from(above));
-                }
-                if !mapped || old != new {
-                    mem.write_entry(table, index, new);
-                    changed = true;
-                }
-                if above == 0 {
-                    self.note_null(at);
-                }
-                break;
-            }
-            done += 1 << (9 * u32::from(above));
-        }
-        Ok(changed)
-    }
-
-    /// How far above the leaf tables one entry can be a NULL page at `va`, with
-    /// `pages` to map from there (`xe_pt_hugepte_possible`). A tree with scratch
-    /// pages has small ones alone, which [`Self::nulls`] tells from scratch.
-    fn null_level(&self, va: u64, pages: u64) -> u8 {
-        if self.format == PteFormat::Gen8 || self.scratch[0] != 0 {
-            return 0;
-        }
-        (1..=MAX_HUGE)
-            .rev()
-            .find(|above| {
-                let span = 1u64 << (9 * u32::from(*above));
-                pages >= span && (va / GTT_PAGE_SIZE) % span == 0
-            })
-            .unwrap_or(0)
-    }
-
-    /// Remember an explicit NULL page, whose entry can be the same as that of a
-    /// scratch page. Without scratch pages there is nothing to mix it up with.
-    fn note_null(&mut self, va: u64) {
-        if self.scratch[0] != 0 {
-            self.nulls.insert(va);
-        }
-    }
-
-    /// Whether `leaf`, the entry for `va`, maps something other than scratch.
-    fn is_mapped(&self, leaf: u64, va: u64) -> bool {
-        pte_present(leaf) && (leaf != self.empty(self.leaf_level) || self.nulls.contains(&va))
-    }
-
-    /// Descend to the table at level `to` on the way to `va`, creating tables on
-    /// first use. A huge NULL page in the way is split into smaller ones if the
-    /// caller says so, and is a mapping that is there already otherwise. The
-    /// caller validates `va` first.
-    fn descend<M: PtMemory>(
-        &mut self,
-        mem: &mut M,
-        va: u64,
-        to: u8,
-        split: bool,
-    ) -> Result<u64, PpgttError> {
+    /// Descend to the leaf table for `va`, creating intermediate tables
+    /// on first use. The caller validates `va` first.
+    fn descend<M: PtMemory>(&mut self, mem: &mut M, va: u64) -> Result<u64, PpgttError> {
         let idx = self.indices(va);
         let mut table = self.root;
-        for (level, &index) in idx.iter().enumerate().take(to as usize) {
+        for (level, &index) in idx.iter().enumerate().take(self.leaf_level as usize) {
             let entry = mem.read_entry(table, index);
             if pte_present(entry) && (self.scratch[level] == 0 || entry != self.empty(level as u8))
             {
@@ -952,52 +804,31 @@ impl Ppgtt {
                 // not ours to overwrite silently.
                 match self.follow(entry, level as u8) {
                     Ok(next) => table = next,
-                    Err(WalkOutcome::Null) if split => {
-                        let fill = if level + 1 == self.leaf_level as usize {
-                            narrow_null(entry)
-                        } else {
-                            entry
-                        };
-                        table = self.add_table(mem, table, index, fill)?;
-                    }
-                    Err(WalkOutcome::Null) => return Err(PpgttError::AlreadyMapped),
                     Err(WalkOutcome::Corrupt { level }) => {
                         return Err(PpgttError::CorruptEntry { level });
                     }
                     Err(_) => unreachable!("present entry cannot be NotMapped"),
                 }
             } else {
-                let fill = self.empty(level as u8 + 1);
-                table = self.add_table(mem, table, index, fill)?;
+                let new_table = mem.alloc_table()?;
+                let encoded = match encode_table_entry_with_pat(new_table, self.table_pat) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        mem.free_table(new_table);
+                        return Err(error.into());
+                    }
+                };
+                let empty = self.empty(level as u8 + 1);
+                if empty != 0 {
+                    for index in 0..512 {
+                        mem.write_entry(new_table, index, empty);
+                    }
+                }
+                mem.write_entry(table, index, encoded);
+                self.tables += 1;
+                table = new_table;
             }
         }
-        Ok(table)
-    }
-
-    /// A new table of 512 times `fill`, which entry `index` of `parent` then
-    /// leads to. It is complete before the hardware can find it.
-    fn add_table<M: PtMemory>(
-        &mut self,
-        mem: &mut M,
-        parent: u64,
-        index: usize,
-        fill: u64,
-    ) -> Result<u64, PpgttError> {
-        let table = mem.alloc_table()?;
-        let encoded = match encode_table_entry_with_pat(table, self.table_pat) {
-            Ok(value) => value,
-            Err(error) => {
-                mem.free_table(table);
-                return Err(error.into());
-            }
-        };
-        if fill != 0 {
-            for index in 0..ENTRIES_PER_TABLE {
-                mem.write_entry(table, index, fill);
-            }
-        }
-        mem.write_entry(parent, index, encoded);
-        self.tables += 1;
         Ok(table)
     }
 
@@ -1009,7 +840,10 @@ impl Ppgtt {
         leaf: u64,
     ) -> Result<(), PpgttError> {
         let index = self.indices(va)[self.leaf_level as usize];
-        if self.is_mapped(mem.read_entry(table, index), va) {
+        let existing = mem.read_entry(table, index);
+        if pte_present(existing)
+            && (existing != self.empty(self.leaf_level) || self.nulls.contains(&va))
+        {
             return Err(PpgttError::AlreadyMapped);
         }
         mem.write_entry(table, index, leaf);
@@ -1023,8 +857,13 @@ impl Ppgtt {
         va: u64,
         leaf: u64,
     ) -> Result<(), PpgttError> {
-        check_page_va(va)?;
-        let table = self.descend(mem, va, self.leaf_level, false)?;
+        if va >= PPGTT_VA_SIZE {
+            return Err(PpgttError::VaOutOfRange);
+        }
+        if va % GTT_PAGE_SIZE != 0 {
+            return Err(PpgttError::Unaligned);
+        }
+        let table = self.descend(mem, va)?;
         self.map_leaf(mem, table, va, leaf)
     }
 
@@ -1057,12 +896,12 @@ impl Ppgtt {
             // One leaf table covers 512 pages; re-descend only when
             // the run crosses into the next one.
             if page_va & !(512 * GTT_PAGE_SIZE - 1) != table_va {
-                table = self.descend(mem, page_va, self.leaf_level, false)?;
+                table = self.descend(mem, page_va)?;
                 table_va = page_va & !(512 * GTT_PAGE_SIZE - 1);
             }
             self.map_leaf(mem, table, page_va, leaf)?;
             if null {
-                self.note_null(page_va);
+                self.nulls.insert(page_va);
             }
             count += 1;
         }
@@ -1092,9 +931,7 @@ impl Ppgtt {
         )
     }
 
-    /// [`Self::map_null`] for `count` consecutive pages at `va`. One entry maps
-    /// 2 MiB or 1 GiB of them where that much is left and aligned, as Xe maps a
-    /// sparse range: a program can have terabytes of it.
+    /// [`Self::map_null`] for `count` consecutive pages at `va`.
     pub fn map_null_pages<M: PtMemory>(
         &mut self,
         mem: &mut M,
@@ -1103,30 +940,7 @@ impl Ppgtt {
         pat_index: u8,
     ) -> Result<u64, PpgttError> {
         let leaf = self.format.encode_ppgtt(0, pat_index, true)? | PTE_NULL;
-        check_pages_va(va, count)?;
-        let mut done = 0;
-        while done < count {
-            let at = va + done * GTT_PAGE_SIZE;
-            let above = self.null_level(at, count - done);
-            if above == 0 {
-                // To the end of the leaf table, where more may fit.
-                let left = 512 - (at / GTT_PAGE_SIZE) % 512;
-                let run = left.min(count - done);
-                done += self.map_leaves(mem, at, (0..run).map(|_| Ok(leaf)), true)?;
-                continue;
-            }
-            let level = self.leaf_level - above;
-            let table = self.descend(mem, at, level, false)?;
-            let index = self.indices(at)[level as usize];
-            if pte_present(mem.read_entry(table, index)) {
-                return Err(PpgttError::AlreadyMapped);
-            }
-            mem.write_entry(table, index, widen_null(leaf));
-            let pages = 1 << (9 * u32::from(above));
-            self.mapped += pages;
-            done += pages;
-        }
-        Ok(count)
+        self.map_leaves(mem, va, (0..count).map(|_| Ok(leaf)), true)
     }
 
     /// Remove the mapping at `va`, returning the physical page
@@ -1148,10 +962,6 @@ impl Ppgtt {
             let entry = mem.read_entry(table, idx[level]);
             match self.follow(entry, level as u8) {
                 Ok(next) => table = next,
-                // The rest of a huge NULL page stays, in smaller ones.
-                Err(WalkOutcome::Null) => {
-                    table = self.descend(mem, va, level as u8 + 1, true)?;
-                }
                 Err(WalkOutcome::Corrupt { level }) => {
                     return Err(PpgttError::CorruptEntry { level });
                 }
@@ -1160,7 +970,8 @@ impl Ppgtt {
         }
         tables[self.leaf_level as usize] = table;
         let leaf = mem.read_entry(table, idx[self.leaf_level as usize]);
-        if !self.is_mapped(leaf, va) {
+        if !pte_present(leaf) || (leaf == self.empty(self.leaf_level) && !self.nulls.contains(&va))
+        {
             return Err(PpgttError::NotMapped);
         }
         let phys = pte_phys(leaf);
@@ -1261,11 +1072,7 @@ impl Ppgtt {
             let mut children = Vec::new();
             for i in 0..ENTRIES_PER_TABLE {
                 let entry = mem.read_entry(table, i);
-                // A huge NULL page is no table.
-                if pte_present(entry)
-                    && entry & PTE_NULL == 0
-                    && pte_phys(entry) != 0
-                    && !scratch.contains(&pte_phys(entry))
+                if pte_present(entry) && pte_phys(entry) != 0 && !scratch.contains(&pte_phys(entry))
                 {
                     children.push(pte_phys(entry));
                 }
@@ -1758,90 +1565,6 @@ pub mod tests {
     kernel_test_in!(
         "drivers/gpu/intel_gpu_ppgtt",
         smoke_ppgtt_bulk_map_matches_per_page
-    );
-
-    /// `xe_pt_hugepte_possible` for a NULL mapping: one entry for each aligned
-    /// 2 MiB or 1 GiB, however long the range is. A page inside gets its own entry
-    /// when something else is bound there, and the rest stays NULL.
-    fn smoke_ppgtt_null_ranges_take_huge_entries() -> TestResult {
-        const GIB: u64 = 1 << 30;
-        const TWO_MIB: u64 = 2 << 20;
-        let mut memory = FakePtMemory::new();
-        let mut vm = Ppgtt::with_root_level(&mut memory, PteFormat::Xe2, 2, 4).unwrap();
-        // 4 KiB, 2 MiB, 512 times 1 GiB, 2 MiB and 4 KiB. PAT 7 has the bit that
-        // lies elsewhere in a huge entry.
-        let va = 64 * GIB - TWO_MIB - 4096;
-        let length = 512 * GIB + 2 * TWO_MIB + 2 * 4096;
-        assert_eq!(
-            vm.map_null_pages(&mut memory, va, length / 4096, 7),
-            Ok(length / 4096)
-        );
-        assert_eq!(vm.mapped_pages(), length / 4096);
-        // The root and the table under it, two of 1 GiB entries, and at each end
-        // one of 2 MiB entries and one of pages.
-        assert_eq!(vm.table_pages(), 8);
-        for at in [va, va + 4096, 64 * GIB, 576 * GIB - 1, va + length - 1] {
-            assert_eq!(vm.translate(&memory, at), Ok(WalkOutcome::Null));
-        }
-        for at in [va - 1, va + length] {
-            assert!(matches!(
-                vm.translate(&memory, at),
-                Ok(WalkOutcome::NotMapped { .. })
-            ));
-        }
-        let at = 65 * GIB + 3 * TWO_MIB + 5 * 4096;
-        assert_eq!(
-            vm.map_with_pat(&mut memory, at, 0x1234_5000, 2, true),
-            Err(PpgttError::AlreadyMapped)
-        );
-        // The GPU page-fault path binds a page in place.
-        assert_eq!(
-            vm.rebind(&mut memory, at, Rebind::System(0x1234_5000), 2, true),
-            Ok(true)
-        );
-        assert_eq!(
-            vm.translate(&memory, at + 8),
-            Ok(WalkOutcome::Mapped(0x1234_5008))
-        );
-        for at in [at - 1, at + 4096, 65 * GIB, 66 * GIB - 1] {
-            assert_eq!(vm.translate(&memory, at), Ok(WalkOutcome::Null));
-        }
-        assert_eq!(vm.mapped_pages(), length / 4096);
-        // Its split entries carry PAT 7 as a leaf table does.
-        let leaf = PteFormat::Xe2.encode_ppgtt(0, 7, true).unwrap() | PTE_NULL;
-        assert_eq!(narrow_null(widen_null(leaf)), leaf);
-        assert_eq!(widen_null(leaf) & PTE_HUGE_PAT2, PTE_HUGE_PAT2);
-        // Bound to NULL again, the tables stay: a job may be walking them.
-        let tables = vm.table_pages();
-        assert_eq!(
-            vm.rebind_null_pages(&mut memory, va, length / 4096, 7),
-            Ok(true)
-        );
-        assert_eq!(vm.translate(&memory, at), Ok(WalkOutcome::Null));
-        assert_eq!(
-            vm.rebind_null_pages(&mut memory, va, length / 4096, 7),
-            Ok(false)
-        );
-        assert_eq!(vm.table_pages(), tables);
-        assert_eq!(vm.unmap(&mut memory, 100 * GIB), Ok(0));
-        assert!(matches!(
-            vm.translate(&memory, 100 * GIB),
-            Ok(WalkOutcome::NotMapped { .. })
-        ));
-        assert_eq!(
-            vm.translate(&memory, 100 * GIB + 4096),
-            Ok(WalkOutcome::Null)
-        );
-        // A requester's view moves the tables and leaves NULL pages alone.
-        let moved: BTreeMap<u64, u64> = memory.pages.keys().map(|&page| (page, page)).collect();
-        assert_eq!(vm.relocate(&mut memory, &moved, &BTreeMap::new()), Ok(()));
-        vm.teardown(&mut memory);
-        assert_eq!(memory.live_tables(), 0);
-        TestResult::Pass
-    }
-    kernel_test_in!(
-        "drivers/gpu/intel_gpu_ppgtt",
-        smoke_ppgtt_null_ranges_take_huge_entries
     );
 
     fn smoke_ppgtt_boundary_crossings() -> TestResult {
