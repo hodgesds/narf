@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// SPDX-FileCopyrightText: NARF contributors
+// Linux kernel credits: see LICENSES.md.
+
+//! The commands that put on the air what userspace advertises, with
+//! SET_ADVERTISING or the first instance (Linux v7.4 `hci_start_adv_sync`,
+//! `hci_enable_advertising_sync`). mgmt waits for each of them, and the pump
+//! sends the next one when the controller has answered.
+
+use alloc::vec::Vec;
+
+use super::{
+    adv_data_param, adv_instance, advertising_active, advertising_mode, build_adv_data,
+    build_instance_data, controller, current_settings, identity, is_powered, op,
+    own_random_address, privacy_mode, static_in_use, ADV_FLAG_APPEARANCE, ADV_FLAG_CONNECTABLE,
+    ADV_FLAG_DISCOV, ADV_FLAG_LOCAL_NAME, LE_LL_PRIVACY, PRIVACY_LIMITED, SETTING_BONDABLE,
+    SETTING_CONNECTABLE, SETTING_DISCOVERABLE, SETTING_LE, STATUS_FAILED, STATUS_INVALID_INDEX,
+    STATUS_INVALID_PARAMS,
+};
+
+/// What else the controller does with LE.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct OnAir {
+    /// It is the peripheral of a link.
+    pub(crate) peripheral: bool,
+    /// It is the central of a link.
+    pub(crate) central: bool,
+    /// It scans or calls a peer, and takes no other random address (§7.8.4).
+    pub(crate) busy: bool,
+}
+
+/// The commands for an advertisement, in order. Each is sent when the one
+/// before has succeeded, and [`Plan::done`] is told of that.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Plan {
+    pub(crate) commands: Vec<(u16, Vec<u8>)>,
+    /// The address it goes out under. `None` when it only ends.
+    pub(crate) own: Option<[u8; 7]>,
+}
+
+impl Plan {
+    /// The controller has carried out `opcode` with `params`.
+    pub(crate) fn done(index: u16, own: Option<[u8; 7]>, opcode: u16, params: &[u8]) {
+        if opcode == op::HCI_LE_SET_RANDOM_ADDRESS {
+            identity::set_programmed(index, params.first_chunk().copied());
+        } else if opcode == op::HCI_LE_SET_ADVERTISING_ENABLE {
+            identity::set_advertised(index, own.filter(|_| params == [1]));
+        }
+    }
+}
+
+/// Whether a controller with the LE states `states` advertises next to the
+/// links it has (Linux `is_advertising_allowed`; the bits are those of
+/// §7.8.27).
+pub(crate) fn allowed(states: &[u8; 8], air: OnAir, connectable: bool) -> bool {
+    let has = |bit: usize| states[bit / 8] & (1 << (bit % 8)) != 0;
+    let peripheral = if connectable {
+        has(38) && has(21)
+    } else {
+        has(20)
+    };
+    let central = if connectable {
+        has(35) && has(19)
+    } else {
+        // Bit 18 is the one that Linux names, and 17 the one it looks at.
+        has(17)
+    };
+    (!air.peripheral || peripheral) && (!air.central || central)
+}
+
+/// Whether controller `index` is to advertise (Linux
+/// `hci_enable_advertising`).
+pub(crate) fn wanted(index: u16) -> bool {
+    is_powered(index) && current_settings(index) & SETTING_LE != 0 && advertising_active(index)
+}
+
+/// Whether SET_ADVERTISING is on: a socket that opens an LE channel then has
+/// its peer connect (Linux `l2cap_chan_connect` with `HCI_ADVERTISING`).
+pub(crate) fn calls_by_advertising(index: u16) -> bool {
+    is_powered(index) && advertising_mode(index) != 0
+}
+
+/// The commands that have controller `index` advertise what userspace asked
+/// for with `settings`, or nothing. `random` makes an address that nobody can
+/// resolve.
+pub(crate) fn plan(
+    index: u16,
+    settings: u32,
+    air: OnAir,
+    random: impl FnOnce() -> Result<[u8; 6], u8>,
+) -> Result<Plan, u8> {
+    let mode = advertising_mode(index);
+    let instance = adv_instance(index);
+    let info = controller(index).ok_or(STATUS_INVALID_INDEX)?.info();
+    let mut commands = Vec::with_capacity(6);
+    let off = mode == 0 && instance.is_none();
+    let connectable = match &instance {
+        Some(inst) => inst.flags & ADV_FLAG_CONNECTABLE != 0 || settings & SETTING_CONNECTABLE != 0,
+        None => mode == 2 || settings & SETTING_CONNECTABLE != 0,
+    };
+    if !off && !allowed(&info.le_states, air, connectable) {
+        return Err(STATUS_INVALID_PARAMS);
+    }
+    // While it advertises the controller takes neither another address
+    // (§7.8.4) nor other parameters (§7.8.5), so it stops first.
+    if off || identity::advertised(index).is_some() {
+        commands.push((op::HCI_LE_SET_ADVERTISING_ENABLE, alloc::vec![0]));
+    }
+    if off {
+        return Ok(Plan {
+            commands,
+            own: None,
+        });
+    }
+    // Limited privacy shows the identity to whoever is to find and pair
+    // with this side (Linux `adv_use_rpa`).
+    let discoverable = match &instance {
+        Some(inst) => inst.flags & ADV_FLAG_DISCOV != 0,
+        None => settings & SETTING_DISCOVERABLE != 0,
+    };
+    let private = match privacy_mode(index) {
+        0 => false,
+        PRIVACY_LIMITED => !(discoverable && settings & SETTING_BONDABLE != 0),
+        _ => true,
+    };
+    // One that nobody can connect to needs no address of this side's own
+    // (Linux `hci_update_random_address_sync` with `require_privacy`).
+    let own_random = private || static_in_use(index, settings) || !connectable;
+    let mut own = [u8::from(own_random); 7];
+    if own_random {
+        let programmed = identity::programmed(index);
+        let address = if private || connectable {
+            match programmed.filter(|_| air.busy) {
+                Some(address) => address,
+                None => own_random_address(index, settings, private)?.ok_or(STATUS_FAILED)?,
+            }
+        } else {
+            random()?
+        };
+        if programmed != Some(address) {
+            commands.push((op::HCI_LE_SET_RANDOM_ADDRESS, address.to_vec()));
+        }
+        own[1..].copy_from_slice(&address);
+    } else {
+        own[1..].copy_from_slice(&info.bd_addr);
+    }
+    let own_type = match (
+        own_random,
+        private && info.le_features[0] & LE_LL_PRIVACY != 0,
+    ) {
+        (false, _) => 0x00,
+        (true, false) => 0x01,
+        // The controller makes the address of its own identity's key, or
+        // sends the programmed one where it cannot.
+        (true, true) => 0x03,
+    };
+    let adv_type = match &instance {
+        _ if connectable => ADV_IND,
+        Some(inst)
+            if inst.scan_rsp.is_empty()
+                && inst.flags & (ADV_FLAG_APPEARANCE | ADV_FLAG_LOCAL_NAME) == 0 =>
+        {
+            ADV_NONCONN_IND
+        }
+        _ => ADV_SCAN_IND,
+    };
+    commands.push((
+        op::HCI_LE_SET_ADVERTISING_PARAMETERS,
+        parameters(INTERVAL, adv_type, own_type, &[0; 7]),
+    ));
+    let (adv_data, scan_rsp) = match &instance {
+        Some(inst) => build_instance_data(index, settings, inst),
+        None => build_adv_data(index, settings),
+    };
+    commands.push((op::HCI_LE_SET_ADVERTISING_DATA, adv_data_param(&adv_data)));
+    commands.push((op::HCI_LE_SET_SCAN_RESPONSE_DATA, adv_data_param(&scan_rsp)));
+    commands.push((op::HCI_LE_SET_ADVERTISING_ENABLE, alloc::vec![1]));
+    Ok(Plan {
+        commands,
+        own: Some(own),
+    })
+}
+
+/// Advertising_Type (§7.8.5).
+const ADV_IND: u8 = 0x00;
+pub(crate) const ADV_DIRECT_IND: u8 = 0x01;
+const ADV_SCAN_IND: u8 = 0x02;
+const ADV_NONCONN_IND: u8 = 0x03;
+
+/// The interval of an advertisement to everybody (Linux
+/// `le_adv_min_interval`, `le_adv_max_interval`).
+const INTERVAL: u16 = 0x0800;
+
+/// LE Set Advertising Parameters (§7.8.5), on all channels, for the peer
+/// `peer` with its address type if the type of advertisement names one.
+pub(crate) fn parameters(interval: u16, adv_type: u8, own_type: u8, peer: &[u8; 7]) -> Vec<u8> {
+    let mut params = Vec::with_capacity(15);
+    params.extend_from_slice(&interval.to_le_bytes());
+    params.extend_from_slice(&interval.to_le_bytes());
+    params.extend_from_slice(&[adv_type, own_type]);
+    params.extend_from_slice(peer);
+    // Channels 37 to 39; everybody may scan and connect.
+    params.extend_from_slice(&[0x07, 0x00]);
+    params
+}

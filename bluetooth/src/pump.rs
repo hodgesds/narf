@@ -218,6 +218,11 @@ use link_security::{Gate, HeldDlc, LinkCipher};
 mod background;
 use background::{legacy_kind, Background, Found, Heard};
 
+#[path = "pump_advertising.rs"]
+mod advertising;
+pub(crate) use advertising::on_air;
+use advertising::Advertising;
+
 #[path = "pump_discovery.rs"]
 mod discovery;
 pub(crate) use discovery::ServiceFilter;
@@ -793,6 +798,8 @@ pub struct PumpCore {
     background: Background,
     /// The discovery that userspace asked for.
     discovery: Discovery,
+    /// The advertisement of mgmt, or one that asks a peer to connect.
+    advertising: Advertising,
     /// Peers that PAIR_DEVICE waits for a link with, and the IO capability
     /// it named.
     pair_calls: Vec<([u8; 7], u8)>,
@@ -995,6 +1002,7 @@ impl PumpCore {
             called_by: ([0; 6], [0; 3]),
             background: Background::default(),
             discovery: Discovery::default(),
+            advertising: Advertising::default(),
             pair_calls: Vec::new(),
             connect_until: None,
             scan_filters: false,
@@ -1661,6 +1669,18 @@ impl PumpCore {
             if !crate::mgmt::low_energy(self.index as u16) {
                 return BtConnectStatus::Failed;
             }
+            if crate::mgmt::advertise::calls_by_advertising(self.index as u16) {
+                // The peer is asked to connect (Linux `l2cap_chan_connect`).
+                // An active scan leaves no room for that.
+                if self.central.phase == CentralPhase::Scanning && !self.scans_passively() {
+                    return BtConnectStatus::Failed;
+                }
+                if !self.ask_to_connect(peer) {
+                    return BtConnectStatus::Busy;
+                }
+                self.outbound.push(OutboundOpen::new(peer, kind, sec_level));
+                return BtConnectStatus::Pending;
+            }
             // The peer is called once it is heard (Linux
             // `hci_connect_le_scan`).
             self.outbound.push(OutboundOpen::new(peer, kind, sec_level));
@@ -1706,6 +1726,9 @@ impl PumpCore {
             return false;
         };
         let rec = self.outbound.remove(pos);
+        if le {
+            self.stop_asking(&peer);
+        }
         if rec.local_cid == 0 || rec.handle == 0 {
             return true;
         }
@@ -2933,6 +2956,7 @@ impl PumpCore {
         &mut self,
         mut cc: gap::CreateConnection,
     ) -> Result<(), TransportError> {
+        self.pause_advertising();
         let own = self.link_address()?;
         cc.own_address_type = self.own_address_type(&own);
         self.initiating_as = own;
@@ -2943,6 +2967,7 @@ impl PumpCore {
     /// Send LE Extended Create Connection, for the public address as its
     /// caller asks.
     fn send_extended_create(&mut self, params: &[u8]) -> Result<(), TransportError> {
+        self.pause_advertising();
         self.initiating_as = le_address(0, &self.info.bd_addr);
         // Peer_Address_Type and Peer_Address (§7.8.66).
         if let Some(peer) = params.get(2..9) {
@@ -2959,6 +2984,8 @@ impl PumpCore {
         let index = self.index as u16;
         crate::mgmt::local_irk(index)?;
         let changes = (self.central.at_rest() || self.scans_passively())
+            && !self.advertising.is_busy()
+            && !self.advertising.is_directed()
             && identity::advertises_privately(index) == Some(true);
         let (_, until) = identity::last_own_rpa(index).filter(|_| changes)?;
         Some(until)
@@ -3225,8 +3252,10 @@ impl PumpCore {
             }
             CentralPhase::Idle | CentralPhase::Connected => {
                 let cc = self.create_connection_to(peer_address_type, peer_address);
-                self.send_create_connection(cc)
-                    .map_err(|_| CentralError::Transport)?;
+                if self.send_create_connection(cc).is_err() {
+                    self.resume_advertising();
+                    return Err(CentralError::Transport);
+                }
                 self.connect_until = Self::connect_deadline();
                 self.central.note_connecting();
                 Ok(())
@@ -3260,8 +3289,10 @@ impl PumpCore {
                 Ok(())
             }
             CentralPhase::Idle | CentralPhase::Connected => {
-                self.send_extended_create(&encoded)
-                    .map_err(|_| CentralError::Transport)?;
+                if self.send_extended_create(&encoded).is_err() {
+                    self.resume_advertising();
+                    return Err(CentralError::Transport);
+                }
                 self.central.note_connecting();
                 Ok(())
             }
@@ -3287,6 +3318,7 @@ impl PumpCore {
         } else {
             self.central.settle();
             self.background.call = None;
+            self.resume_advertising();
             // The deferred create never went out: any outbound
             // open waiting on it can never complete.
             self.fail_outbound_acl_pending(true);
@@ -3328,6 +3360,7 @@ impl PumpCore {
                     // outbound open waiting on it — is dead.
                     self.central.settle();
                     self.connect_until = None;
+                    self.resume_advertising();
                     let call = self.background.call.take();
                     self.call_failed(call, status);
                 }
@@ -3375,6 +3408,10 @@ impl PumpCore {
 /// Connection Complete carries after LE Create Connection Cancel
 /// (§7.8.13).
 const STATUS_UNKNOWN_CONNECTION_ID: u8 = 0x02;
+
+/// HCI status 0x3C, Advertising Timeout: nobody has answered a directed
+/// advertisement (§7.7.65.1).
+const STATUS_ADVERTISING_TIMEOUT: u8 = 0x3C;
 
 /// HCI status 0x06, PIN or Key Missing: the peer has no key for the link.
 const STATUS_KEY_MISSING: u8 = 0x06;
@@ -5333,7 +5370,11 @@ impl PumpCore {
         if central_completed {
             self.central.note_connection_complete(status, handle);
             self.connect_until = None;
+            self.resume_advertising();
             call = self.background.call.take();
+        }
+        if status == STATUS_ADVERTISING_TIMEOUT {
+            self.directed_ended();
         }
         if status == 0 {
             // BLOCK_DEVICE enforcement: a blocked peer's link is
@@ -5365,6 +5406,8 @@ impl PumpCore {
                 if central_completed {
                     self.fail_outbound_to(&peer);
                     self.pair_call_failed(&peer, gap::DISCONNECT_REASON_REMOTE_USER);
+                } else {
+                    self.advertising.refuse(handle);
                 }
                 return;
             }
@@ -5372,6 +5415,7 @@ impl PumpCore {
                 // A peripheral-role link reusing a handle is never
                 // a central link.
                 self.central.links.retain(|h| *h != handle);
+                self.directed_peer_connected(&peer);
             }
             // New-main (detach lane) behaviour: drop any stale
             // handle claims before recording the connection.
@@ -5842,6 +5886,7 @@ impl PumpCore {
                 // own completion, never on host assumption.
                 if let Some(cc) = CommandComplete::parse(event) {
                     if let Some(status) = cc.status() {
+                        self.on_advertising_command_done(cc.opcode, status);
                         self.on_central_command_done(cc.opcode, status);
                         self.on_classic_command_done(cc.opcode, status);
                         self.on_periodic_command_done(cc.opcode, status, Some(cc.return_params));
@@ -5864,6 +5909,9 @@ impl PumpCore {
             }
             code if code == EventCode::CommandStatus as u8 => {
                 if let Some(cs) = CommandStatus::parse(event) {
+                    if cs.status != 0 {
+                        self.on_advertising_command_done(cs.opcode, cs.status);
+                    }
                     self.on_central_command_done(cs.opcode, cs.status);
                     self.on_classic_command_done(cs.opcode, cs.status);
                     self.on_periodic_command_done(cs.opcode, cs.status, None);

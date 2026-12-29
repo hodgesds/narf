@@ -875,6 +875,7 @@ impl PumpCore {
             .chain(self.next_address_change())
             .chain(self.connect_until)
             .chain(self.discovery.next_timeout())
+            .chain(self.advertising.next_timeout())
             .min()
     }
 
@@ -884,6 +885,7 @@ impl PumpCore {
     pub(super) fn run_link_timeouts(&mut self) {
         self.change_address();
         self.run_connect_timeout();
+        self.run_directed_timeout();
         self.run_discovery_timeouts();
         for conn_idx in 0..self.connections.len() {
             let conn = &mut self.connections[conn_idx];

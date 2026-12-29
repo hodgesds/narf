@@ -337,6 +337,7 @@ impl PumpCore {
     /// The link `handle` has ended with the HCI `reason`: whatever waits for
     /// it or runs over it ends too.
     pub(super) fn link_ended(&mut self, handle: u16, reason: u8) {
+        self.note_advertised_link_ended(handle);
         self.release_handle_claims(handle);
         // A pending outbound open on this link can never
         // complete, and a completed one lost its

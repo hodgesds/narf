@@ -21,6 +21,7 @@ use alloc::vec::Vec;
 
 use narf_time::Deadline;
 
+use super::advertising::Advertising;
 use super::{le_address, PendingConnect, PumpCore, STATUS_UNKNOWN_CONNECTION_ID};
 use crate::autoconnect::{
     self, ConnParams, ACTION_ALWAYS, ACTION_DIRECT, ACTION_REPORT, FLAG_ADDRESS_RESOLUTION,
@@ -231,7 +232,7 @@ impl PumpCore {
         let sockets = self
             .outbound
             .iter()
-            .filter(|o| o.awaits_le_link())
+            .filter(|o| o.awaits_le_link() && !self.advertising.asks(&o.peer))
             .map(|o| o.peer);
         let mut peers: Vec<[u8; 7]> = sockets.chain(self.pair_calls.iter().map(|p| p.0)).collect();
         peers.sort_unstable();
@@ -310,6 +311,7 @@ impl PumpCore {
                 power_epoch: epoch,
                 ..Background::default()
             };
+            self.advertising = Advertising::default();
             self.connect_until = None;
             self.pending_connect = None;
             if !self.central.at_rest() {
@@ -319,6 +321,10 @@ impl PumpCore {
         if self.background.awaiting.is_some()
             || self.ext_central.phase != ExtendedScannerPhase::Idle
         {
+            return;
+        }
+        self.run_advertising();
+        if self.advertising.is_busy() {
             return;
         }
         if self.central.at_rest() {
@@ -341,9 +347,10 @@ impl PumpCore {
             }
             return;
         }
-        if !crate::mgmt::low_energy(self.index as u16) {
+        if !crate::mgmt::low_energy(self.index as u16) || self.advertising.is_directed() {
             // The scan stays as it is and nobody is called. Whoever waits
-            // for a peer goes on with that once LE is back (Linux
+            // for a peer goes on with that once LE is back, or the peer that
+            // is asked to connect has done so (Linux
             // `hci_update_passive_scan_sync`, `hci_connect_le`).
             return;
         }
@@ -629,7 +636,9 @@ impl PumpCore {
     /// wanted (Linux `check_pending_le_conn`).
     fn call_if_wanted(&mut self, peer: [u8; 7], address: [u8; 7], heard: &Heard<'_>, data: &[u8]) {
         let connectable = (heard.kind == ADV_IND || heard.kind == ADV_DIRECT_IND)
-            && crate::mgmt::low_energy(self.index as u16);
+            && crate::mgmt::low_energy(self.index as u16)
+            && !self.advertising.is_directed()
+            && self.may_call();
         if !connectable || self.central.phase != CentralPhase::Scanning || self.is_linked(&peer) {
             return;
         }
@@ -668,6 +677,7 @@ impl PumpCore {
     /// Connect to a peer that was heard (Linux `hci_le_create_conn_sync`,
     /// `hci_le_ext_create_conn_sync`).
     pub(super) fn call_found(&mut self, found: &Found) -> Result<(), TransportError> {
+        self.pause_advertising();
         let own = self.link_address()?;
         let own_type = self.own_address_type(&own) as u8;
         let p = autoconnect::params(self.index, &found.peer).unwrap_or(DEFAULT_PARAMS);
@@ -754,6 +764,7 @@ impl PumpCore {
             crate::mgmt::pairing_complete(self.index, peer, crate::mgmt::STATUS_NOT_POWERED);
         }
         self.end_links();
+        self.advertising = Advertising::default();
     }
 
     /// End every link because this side is powered off (Linux

@@ -828,11 +828,24 @@ identity and complete firmware/protocol enable before generic HCI commands.
   SET_SCAN_PARAMS' or 0x0060/0x0030. Discovery interrupts it, and it goes on
   afterwards. A controller with LE Extended Advertising is driven with the
   extended scan and connect commands. A call that takes longer than 20 s is
-  given up. A blocked peer is not called.
+  given up. A blocked peer is not called, nor is anybody while LE is off or
+  while this side is the peripheral of a link, unless the controller's LE
+  states (LE Read Supported States, read at bring-up) combine the two.
   A BR/EDR device is added with action 0x01 alone: it may connect while the
   controller is not connectable, for which the controller looks for pages as
   long as such a device has no link (`mgmt_accept.rs`, Linux
   `hci_update_scan_sync`).
+- **Advertising next to links** (`mgmt_advertise.rs`, `pump_advertising.rs`;
+  Linux v7.4 `hci_enable_advertising`, `hci_pause_advertising_sync`,
+  `is_advertising_allowed`): SET_ADVERTISING or the first instance is put on
+  the air by one sequence of commands, which mgmt waits for and the pump sends
+  step by step. A link ends the advertisement that the peer connected to, and
+  it goes on when that link has ended; a call to a peer takes it off the air
+  until the call has ended. Next to a link it is on the air only where the
+  controller's LE states combine the two, INVALID_PARAMS otherwise. With
+  SET_ADVERTISING on, connect() on an LE socket has its peer connect to this
+  side by a directed advertisement (`hci_le_directed_advertising_sync`), for
+  at most 40 s.
   Known limits: an extended scan by `pump::ext_central_start_scan` holds the
   passive one up.
   Power-off ends the advertising instances that have a timeout, each with an

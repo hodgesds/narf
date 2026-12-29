@@ -52,6 +52,8 @@ use crate::opcode as op;
 
 #[path = "mgmt_accept.rs"]
 mod accept;
+#[path = "mgmt_advertise.rs"]
+pub(crate) mod advertise;
 pub(crate) use accept::{accepts, scan_change};
 #[path = "mgmt_oob.rs"]
 mod oob;
@@ -576,7 +578,7 @@ fn answer(from: MgmtSocket, reply: &[u8]) {
     publish_mgmt_frame(reply, MgmtAudience::Only(from));
 }
 
-fn current_settings(index: u16) -> u32 {
+pub(crate) fn current_settings(index: u16) -> u32 {
     *SETTINGS.lock().entry(index).or_insert(DEFAULT_SETTINGS)
 }
 
@@ -2180,131 +2182,20 @@ fn apply_le_event_mask(index: u16) -> Result<(), u8> {
     issue(index, op::HCI_LE_SET_EVENT_MASK, &mask.to_le_bytes()).map(|_| ())
 }
 
-/// (Re-)program legacy advertising for the recorded mode, using
-/// `settings` for the flags / connectable decisions (callers pass
-/// the prospective bitmap so a refresh lands before the commit).
-/// Mode 0 only disables. Otherwise: the random address when the
-/// own address type is random, then Set Advertising Parameters
-/// (§7.8.5), Set Advertising Data (§7.8.7), Set Scan Response
-/// Data (§7.8.8), Set Advertise Enable (§7.8.9). An advertisement on
-/// the air is taken off it first.
-///
-/// Advertising interval is an implementation choice, not a spec
-/// constant: 0x0800 (1.28 s) for both min and max, the slow,
-/// low-duty-cycle default a host stack wants for a mostly-idle
-/// peripheral; channel map 0x07 (all three channels), filter
-/// policy 0x00 (accept all). The advertising type follows
-/// mgmt(7): mode 0x02 is always connectable (ADV_IND); mode 0x01
-/// is connectable (ADV_IND) only when the connectable setting is
-/// on, else non-connectable (ADV_NONCONN_IND) with a
-/// non-resolvable random address when privacy is off and no
-/// static address is in use.
+/// Push what is recorded to the controller, with the bitmap `settings`: the
+/// commands of [`advertise::plan`], each waited for. The bitmap may be a
+/// prospective one that a mode command has not committed yet.
 fn apply_advertising_with(index: u16, settings: u32) -> Result<(), u8> {
-    let mode = advertising_mode(index);
-    let instance = adv_instance(index);
-    // While it advertises the controller takes neither another address
-    // (§7.8.4) nor other parameters (§7.8.5), so it stops first (Linux
-    // `hci_enable_advertising_sync`).
-    let off = mode == 0 && instance.is_none();
-    if off || identity::advertised(index).is_some() {
-        issue(index, op::HCI_LE_SET_ADVERTISING_ENABLE, &[0])?;
-        identity::set_advertised(index, None);
+    let air = crate::pump::on_air(index as usize);
+    let plan = advertise::plan(index, settings, air, || generate_non_resolvable(index))?;
+    for (opcode, params) in &plan.commands {
+        issue(index, *opcode, params)?;
+        advertise::Plan::done(index, plan.own, *opcode, params);
     }
-    if off {
-        return Ok(());
+    if plan.own.is_some() {
+        // The pump changes a private address when its time has run out.
+        crate::pump::kick(index as usize);
     }
-    let connectable = match &instance {
-        Some(inst) => inst.flags & ADV_FLAG_CONNECTABLE != 0,
-        None => mode == 2 || settings & SETTING_CONNECTABLE != 0,
-    };
-    // Instance types follow the kernel's legacy choice: ADV_IND
-    // connectable, ADV_SCAN_IND when a scan response is carried,
-    // ADV_NONCONN_IND otherwise. The global path keeps its
-    // long-standing 0x02.
-    let adv_type = if connectable {
-        0x00
-    } else if let Some(inst) = &instance {
-        if inst.scan_rsp.is_empty() && inst.flags & (ADV_FLAG_APPEARANCE | ADV_FLAG_LOCAL_NAME) == 0
-        {
-            0x03
-        } else {
-            0x02
-        }
-    } else {
-        0x02
-    };
-    // Limited privacy shows the identity to whoever is to find and pair
-    // with this side (Linux `adv_use_rpa`).
-    let discoverable = match &instance {
-        Some(inst) => inst.flags & ADV_FLAG_DISCOV != 0,
-        None => settings & SETTING_DISCOVERABLE != 0,
-    };
-    let private = match privacy_mode(index) {
-        0 => false,
-        PRIVACY_LIMITED => !(discoverable && settings & SETTING_BONDABLE != 0),
-        _ => true,
-    };
-    // One that nobody can connect to needs no address of this side's own
-    // (Linux `hci_update_random_address_sync` with `require_privacy`).
-    let own_random = private || static_in_use(index, settings) || !connectable;
-    let mut on_air = [u8::from(own_random); 7];
-    if own_random {
-        let own = if private || connectable {
-            program_random_address(index, settings, private)?
-        } else {
-            None
-        };
-        let addr = match own {
-            Some(addr) => addr,
-            None => {
-                // Non-connectable without privacy: a fresh non-resolvable
-                // random address per apply.
-                let addr = generate_non_resolvable(index)?;
-                issue(index, op::HCI_LE_SET_RANDOM_ADDRESS, &addr)?;
-                identity::set_programmed(index, Some(addr));
-                addr
-            }
-        };
-        on_air[1..].copy_from_slice(&addr);
-    } else {
-        let info = controller(index).ok_or(STATUS_INVALID_INDEX)?.info();
-        on_air[1..].copy_from_slice(&info.bd_addr);
-    }
-    let mut params = Vec::with_capacity(15);
-    params.extend_from_slice(&0x0800u16.to_le_bytes());
-    params.extend_from_slice(&0x0800u16.to_le_bytes());
-    params.push(adv_type);
-    let resolves = controller(index).is_some_and(|c| c.info().le_features[0] & LE_LL_PRIVACY != 0);
-    params.push(match (own_random, private && resolves) {
-        (false, _) => 0x00,
-        (true, false) => 0x01,
-        // The controller makes the address of its own identity's key, or
-        // sends the programmed one where it cannot.
-        (true, true) => 0x03,
-    });
-    params.push(0); // peer address type: undirected
-    params.extend_from_slice(&[0; 6]);
-    params.push(0x07); // all advertising channels
-    params.push(0); // accept all scan/connect requests
-    issue(index, op::HCI_LE_SET_ADVERTISING_PARAMETERS, &params)?;
-    let (adv_data, scan_rsp) = match &instance {
-        Some(inst) => build_instance_data(index, settings, inst),
-        None => build_adv_data(index, settings),
-    };
-    issue(
-        index,
-        op::HCI_LE_SET_ADVERTISING_DATA,
-        &adv_data_param(&adv_data),
-    )?;
-    issue(
-        index,
-        op::HCI_LE_SET_SCAN_RESPONSE_DATA,
-        &adv_data_param(&scan_rsp),
-    )?;
-    issue(index, op::HCI_LE_SET_ADVERTISING_ENABLE, &[1])?;
-    identity::set_advertised(index, Some(on_air));
-    // The pump changes a private address when its time has run out.
-    crate::pump::kick(index as usize);
     Ok(())
 }
 
@@ -5013,6 +4904,11 @@ mod tests {
         let lb = Arc::new(LoopbackTransport::new("mgmt-fixture"));
         let transport: Arc<dyn crate::transport::HciTransport> = lb.clone();
         crate::transport::register(transport.clone());
+        // It combines whatever Core 4.2 names (LE Read Supported States).
+        let info = controller::ControllerInfo {
+            le_states: [0xFF, 0xFF, 0xFF, 0x1F, 0xFF, 0x03, 0, 0],
+            ..info
+        };
         let index = controller::register_ready_transport(transport, info) as u16;
         (lb, index)
     }
