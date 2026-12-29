@@ -241,7 +241,7 @@ fn smoke_pump_le_off_holds_a_call() -> TestResult {
         if calls(&radio.sent()) != 0 {
             return Err("a peer was called with LE off");
         }
-        if connect(0, peer_socket(), 0x0081, true, false) != BtConnectStatus::Failed {
+        if connect(0, peer_socket(), 0x0081, true, false) != BtConnectStatus::Refused(0) {
             return Err("a connect was started with LE off");
         }
         if connect(0, peer_socket(), 0x0080, true, false) != BtConnectStatus::Pending {

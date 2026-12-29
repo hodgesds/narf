@@ -1667,13 +1667,15 @@ impl PumpCore {
         addr6.copy_from_slice(&peer[1..7]);
         if le {
             if !crate::mgmt::low_energy(self.index as u16) {
-                return BtConnectStatus::Failed;
+                // ECONNREFUSED (Linux `hci_connect_le_scan`).
+                return BtConnectStatus::Refused(0);
             }
             if crate::mgmt::advertise::calls_by_advertising(self.index as u16) {
                 // The peer is asked to connect (Linux `l2cap_chan_connect`).
-                // An active scan leaves no room for that.
+                // An active scan leaves no room for that, for which the
+                // socket gets ECONNREFUSED.
                 if self.central.phase == CentralPhase::Scanning && !self.scans_passively() {
-                    return BtConnectStatus::Failed;
+                    return BtConnectStatus::Refused(0);
                 }
                 if !self.ask_to_connect(peer) {
                     return BtConnectStatus::Busy;
