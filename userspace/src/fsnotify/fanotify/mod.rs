@@ -14,13 +14,14 @@ pub(crate) mod syscalls;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::future::poll_fn;
 use core::sync::atomic::Ordering;
 use core::task::{Poll, Waker};
 
 use narf_filesystem::{FileOps, HeldInode};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
+use narf_memory::KernelCharge;
 
 use super::group::{Group, Put, Queue, Queued};
 use super::object::Inode;
@@ -177,6 +178,7 @@ pub(crate) struct Record {
     /// For a permission event: who waits, and the range of a pre-content one.
     permission: Option<Arc<Permission>>,
     range: Option<(u64, u64)>,
+    _memory: KernelCharge,
 }
 
 impl Queued for Record {
@@ -188,7 +190,24 @@ impl Queued for Record {
             about: About::Overflow,
             permission: None,
             range: None,
+            _memory: KernelCharge::NONE,
         }
+    }
+
+    fn bytes(&self) -> usize {
+        let named = match &self.about {
+            About::File(file) => file.path.len(),
+            About::Ids { ids, .. } => {
+                let names = [&ids.name, &ids.new_name];
+                names.into_iter().flatten().map(|name| name.len()).sum()
+            }
+            _ => 0,
+        };
+        size_of::<Self>() + named
+    }
+
+    fn hold(&mut self, memory: KernelCharge) {
+        self._memory = memory;
     }
 
     fn is_overflow(&self) -> bool {
@@ -301,7 +320,7 @@ pub(crate) struct Listener {
     user_ns: Arc<crate::namespaces::UserNamespace>,
     pub(crate) queue: Queue<Record>,
     /// `access_list`: the permission events that were read and not answered.
-    unanswered: IrqSafeSpinLock<Vec<Arc<Permission>>>,
+    unanswered: IrqSafeSpinLock<TcbChunks<Arc<Permission>>>,
 }
 
 const FAN_ALLOW: u32 = 0x01;
@@ -398,6 +417,7 @@ impl Listener {
             about,
             permission: permission.clone(),
             range: event.range,
+            _memory: KernelCharge::NONE,
         };
         let put = self.queue.put(record);
         if matches!(put, Put::Queued | Put::Overflowed) {

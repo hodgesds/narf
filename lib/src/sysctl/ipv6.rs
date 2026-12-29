@@ -18,6 +18,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync::SharedRegistryLock;
+use crate::tcb_map::TcbChunks;
 
 /// A key. Its number is its place in `IFLA_INET6_CONF` (`DEVCONF_*`), or from
 /// [`DEVCONF_MAX`] on where Linux shows it in the files alone.
@@ -344,7 +345,8 @@ pub fn set_all(net_ns_id: u64, key: Key, v: i32) -> Vec<String> {
     let mut state = STATE.lock();
     let net = state.net_mut(net_ns_id);
     net.all.values[key as usize] = v;
-    let mut changed = Vec::new();
+    // Collected under the lock, and there may be any number of devices.
+    let mut changed = TcbChunks::new();
     // `addrconf_fixup_forwarding`, `addrconf_disable_ipv6`, `addrconf_fixup_linkdown`,
     // `addrconf_sysctl_addr_gen_mode`, `addrconf_sysctl_force_forwarding`.
     if !matches!(
@@ -355,7 +357,7 @@ pub fn set_all(net_ns_id: u64, key: Key, v: i32) -> Vec<String> {
             | Key::AddrGenMode
             | Key::ForceForwarding
     ) {
-        return changed;
+        return Vec::new();
     }
     net.default.values[key as usize] = v;
     for (name, dev) in &mut state.devices {
@@ -377,7 +379,8 @@ pub fn set_all(net_ns_id: u64, key: Key, v: i32) -> Vec<String> {
             changed.push(String::from(iface));
         }
     }
-    changed
+    drop(state);
+    changed.into_iter().collect()
 }
 
 /// `<dev>`'s value of `key`, `conf.default`'s for an unseeded device. `lo` is that of

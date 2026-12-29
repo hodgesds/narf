@@ -953,19 +953,21 @@ impl SockHash {
         best.map(<[u8]>::to_vec)
     }
 
-    /// Drain every entry. Storage scope must be open.
-    fn drain(&mut self) -> Vec<(Vec<u8>, Arc<Psock>)> {
-        let mut out = Vec::new();
-        for i in 0..self.live.len() {
+    /// Take the entries from place `from` on until `out` is full. `true` when
+    /// there are none left. Storage scope must be open.
+    fn drain(&mut self, from: &mut usize, out: &mut Vec<(Vec<u8>, Arc<Psock>)>) -> bool {
+        while *from < self.live.len() && out.len() < out.capacity() {
+            let i = *from;
             if self.live[i] {
                 if let Some(p) = self.vals[i].take() {
                     out.push((self.key_at(i).to_vec(), p));
                 }
                 self.live[i] = false;
+                self.count -= 1;
             }
+            *from += 1;
         }
-        self.count = 0;
-        out
+        *from == self.live.len()
     }
 }
 
@@ -1333,20 +1335,34 @@ impl PsockMap for SockMap {
 impl Drop for SockMap {
     /// `sock_map_free` / `sock_hash_free`: every socket leaves the map.
     fn drop(&mut self) {
+        /// So many sockets leave with the lock held once.
+        const TAKEN: usize = 32;
         let ident = self.ident();
-        let entries: Vec<(Vec<u8>, Arc<Psock>)> = {
-            let _storage = crate::storage::enter_storage();
-            match &mut *self.slots.lock() {
-                Slots::Array(v) => v
-                    .iter_mut()
-                    .enumerate()
-                    .filter_map(|(i, s)| s.take().map(|p| ((i as u32).to_le_bytes().to_vec(), p)))
-                    .collect(),
-                Slots::Hash(h) => h.drain(),
+        let mut from = 0;
+        loop {
+            let mut entries: Vec<(Vec<u8>, Arc<Psock>)> = Vec::with_capacity(TAKEN);
+            let last = {
+                let _storage = crate::storage::enter_storage();
+                let mut slots = self.slots.lock();
+                match &mut *slots {
+                    Slots::Array(v) => {
+                        while from < v.len() && entries.len() < TAKEN {
+                            if let Some(p) = v[from].take() {
+                                entries.push(((from as u32).to_le_bytes().to_vec(), p));
+                            }
+                            from += 1;
+                        }
+                        from == v.len()
+                    }
+                    Slots::Hash(h) => h.drain(&mut from, &mut entries),
+                }
+            };
+            for (key, psock) in entries {
+                unref(&psock, ident, &key);
             }
-        };
-        for (key, psock) in entries {
-            unref(&psock, ident, &key);
+            if last {
+                return;
+            }
         }
     }
 }

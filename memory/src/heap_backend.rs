@@ -34,6 +34,8 @@ use core::ptr::NonNull;
 use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
 use narf_lib::sync::IrqSafeSpinLock;
 
+use crate::sealed::Seal;
+
 /// A pluggable global-heap backend. Implementations cover the
 /// `GlobalAlloc` surface plus an atomic-context try-allocate hook
 /// (so IRQ-safe code paths can shop for memory without taking the
@@ -80,6 +82,13 @@ pub trait HeapBackend: Send + Sync + 'static {
     /// this backend with the same layout.
     unsafe fn try_dealloc_atomic(&self, _ptr: *mut u8, _layout: Layout) -> Result<(), ()> {
         Err(())
+    }
+
+    /// Which backend this is to [`current_backend`]. The two shipped ones
+    /// answer for themselves, every other is a custom one.
+    #[doc(hidden)]
+    fn dispatch_kind(&self, _: Seal) -> u8 {
+        K_CUSTOM
     }
 }
 
@@ -165,6 +174,9 @@ impl HeapBackend for BumpBackend {
         // Bump semantics: nothing to reclaim, in any context.
         Ok(())
     }
+    fn dispatch_kind(&self, _: Seal) -> u8 {
+        K_BUMP
+    }
 }
 
 /// The shipped slab backend. Backs allocations after
@@ -215,6 +227,9 @@ impl HeapBackend for SlabBackend {
             None => Ok(()),
         }
     }
+    fn dispatch_kind(&self, _: Seal) -> u8 {
+        K_SLAB
+    }
 }
 
 /// Static singletons for the shipped backends. Re-exported through
@@ -247,19 +262,13 @@ pub(crate) fn is_slab_backend() -> bool {
     HEAP_BACKEND_KIND.load(core::sync::atomic::Ordering::Acquire) == K_SLAB
 }
 
-/// Which dispatch kind `backend` installs as, by identity, not by
+/// Which dispatch kind `backend` installs as, by its type, not by
 /// `name()`: a custom backend that happens to call itself "slab"
 /// must not silently install the shipped slab backend in its
-/// place (or vice versa).
+/// place (or vice versa). Not by its address either: see
+/// [`crate::sealed`].
 fn backend_kind(backend: &'static dyn HeapBackend) -> u8 {
-    let data = backend as *const dyn HeapBackend as *const ();
-    if data == &BUMP_BACKEND as *const BumpBackend as *const () {
-        K_BUMP
-    } else if data == &SLAB_BACKEND as *const SlabBackend as *const () {
-        K_SLAB
-    } else {
-        K_CUSTOM
-    }
+    backend.dispatch_kind(Seal)
 }
 
 /// Route an install through the lock-free discriminant. The two shipped
@@ -617,6 +626,34 @@ pub fn shared_vec<T>() -> SharedVec<T> {
 pub fn shared_vec_deque<T>() -> SharedVecDeque<T> {
     alloc::collections::VecDeque::new_in(SharedAlloc)
 }
+
+/// The shipped backends have no size, so the linker may give them one address.
+/// Where it did, the promotion to the slab left the bootstrap heap in place.
+fn smoke_shipped_backends_are_told_apart_at_one_address() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    // SAFETY: a type of size zero may be referenced at any address that is
+    // aligned for it and not null, which a dangling pointer is.
+    let (bump, slab): (&'static BumpBackend, &'static SlabBackend) = unsafe {
+        (
+            NonNull::<BumpBackend>::dangling().as_ref(),
+            NonNull::<SlabBackend>::dangling().as_ref(),
+        )
+    };
+    if backend_kind(bump) != K_BUMP || backend_kind(slab) != K_SLAB {
+        return TestResult::Fail("two backends at one address are taken for each other");
+    }
+    if backend_kind(&BUMP_BACKEND) != K_BUMP || backend_kind(&SLAB_BACKEND) != K_SLAB {
+        return TestResult::Fail("a shipped backend is not taken for itself");
+    }
+    if !is_slab_backend() {
+        return TestResult::Fail("the slab does not serve the heap after the promotion");
+    }
+    TestResult::Pass
+}
+narf_kernel_test::kernel_test_in!(
+    "memory/heap",
+    smoke_shipped_backends_are_told_apart_at_one_address
+);
 
 /// A registry that drops a large shared buffer under its own spinlock defers
 /// the free. Done inline it goes through the buddy, and for a scattered block

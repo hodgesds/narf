@@ -103,9 +103,11 @@ fn device_word(object: &GemObject, offset: u64) -> u32 {
 struct NoWrite<'a>(&'a dyn IoctlContext);
 impl IoctlContext for NoWrite<'_> {
     fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.0.read(address, bytes)
     }
     fn write(&self, _: u64, _: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         Err(FsError::BadAddress)
     }
     fn nonblocking(&self) -> bool {
@@ -553,9 +555,11 @@ impl Fds {
 }
 impl IoctlContext for Fds {
     fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.wire.read(address, bytes)
     }
     fn write(&self, address: u64, bytes: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if address == 120 && self.fail_report.load(core::sync::atomic::Ordering::Acquire) {
             return Err(FsError::BadAddress);
         }

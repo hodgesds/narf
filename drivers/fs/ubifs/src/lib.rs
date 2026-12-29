@@ -67,6 +67,7 @@ use narf_filesystem::fs_registry::MountRequest;
 use narf_filesystem::fscrypt::{FsParams, Keyring, MasterKey};
 use narf_filesystem::{DirOps, FsError, FsFuture, FsInstance, FsStat};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::format::{
     UBIFS_BLOCK_SHIFT, UBIFS_BLOCK_SIZE, UBIFS_COMPR_LZO, UBIFS_COMPR_NONE, UBIFS_COMPR_ZLIB,
@@ -162,7 +163,7 @@ pub struct UbifsVolume {
     /// The fscrypt master keys added on this filesystem (`s_master_keys`).
     pub(crate) fscrypt: Keyring,
     /// Inodes unlocked with an fscrypt key, for key removal to lock.
-    unlocked: IrqSafeSpinLock<Vec<Weak<node::UbifsNode>>>,
+    unlocked: IrqSafeSpinLock<TcbChunks<Weak<node::UbifsNode>>>,
 }
 
 impl core::fmt::Debug for UbifsVolume {
@@ -190,7 +191,7 @@ impl UbifsVolume {
             opts: IrqSafeSpinLock::new(opts),
             self_weak: weak.clone(),
             fscrypt: Keyring::new(),
-            unlocked: IrqSafeSpinLock::new(Vec::new()),
+            unlocked: IrqSafeSpinLock::new(TcbChunks::new()),
         }))
     }
 
@@ -220,10 +221,11 @@ impl UbifsVolume {
     /// inodes `mk` unlocked, then lock each one nothing else holds. One
     /// still in use keeps its key (`FILES_BUSY`) until it goes.
     pub(crate) async fn fscrypt_lock_files(&self, mk: &Arc<MasterKey>) -> Result<(), FsError> {
-        let nodes: Vec<Arc<node::UbifsNode>> = {
-            let list = self.unlocked.lock();
-            list.iter().filter_map(Weak::upgrade).collect()
-        };
+        let nodes: Vec<Arc<node::UbifsNode>> = narf_lib::sync::snapshot_pre_reserved(
+            || self.unlocked.lock(),
+            |list| list.len(),
+            |list, nodes| nodes.extend(list.iter().filter_map(Weak::upgrade)),
+        );
         let nodes: Vec<_> = nodes.into_iter().filter(|n| n.fscrypt_uses(mk)).collect();
         let targets: Vec<usize> = nodes
             .iter()

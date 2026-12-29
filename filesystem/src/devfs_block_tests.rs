@@ -683,24 +683,32 @@ kernel_test_in!(
 // ── Test 12: symlinkat under /dev/disk/by-uuid ────────────────────────
 //
 // Regression for the CachyOS boot: udev computes each filesystem's UUID and
-// creates `/dev/disk/by-uuid/<uuid> -> ../../<dev>`, but `DevDiskByUuid` had
+// creates `/dev/disk/by-uuid/<uuid> -> ../../<dev>`, but the directory had
 // no `symlink` op so the `symlinkat` failed and `udevadm settle` never
-// completed. The directory now carries a writable overlay: the alias is
+// completed. Now the alias is
 // created, resolves on lookup, `readlink`s to its target, appears in readdir,
 // and can be unlinked.
 
-fn smoke_devfs_disk_by_uuid_symlink_roundtrip() -> TestResult {
-    use crate::devfs_block::DevDiskByUuid;
-    use crate::{DirOps, FileType, FsError};
+/// `/dev/disk/<name>` as programs see it.
+fn dev_disk_dir(name: &str) -> Option<alloc::sync::Arc<dyn crate::DirOps>> {
+    use crate::FsInstance;
+    let root = crate::devfs::DevFs::new().root();
+    root.lookup_dir("disk")?.lookup_dir(name)
+}
 
-    crate::devfs_block::__reset_disk_links_for_test();
-    let dir = DevDiskByUuid;
+fn smoke_devfs_disk_by_uuid_symlink_roundtrip() -> TestResult {
+    use crate::{FileType, FsError};
+
+    crate::devfs::__reset_mknod_for_test();
+    let Some(dir) = dev_disk_dir("by-uuid") else {
+        return TestResult::Fail("/dev/disk/by-uuid is missing");
+    };
 
     let uuid = "066fb7bb-1111-2222-3333-444455556666";
     let target = "../../vblk0p2";
 
     let finish = |verdict: TestResult| {
-        crate::devfs_block::__reset_disk_links_for_test();
+        crate::devfs::__reset_mknod_for_test();
         verdict
     };
 
@@ -768,7 +776,7 @@ kernel_test_in!(
 /// udev publishes every alias with symlink(temp) + rename(temp, canonical),
 /// even when a partition-derived alias already exists at the destination.
 fn smoke_disk_alias_atomic_udev_publication() -> TestResult {
-    use crate::{DirOps, FileType};
+    use crate::FileType;
     use narf_block::registry::{
         __restore_for_test, __snapshot_for_test, register_block_device_with_meta, PartitionMetadata,
     };
@@ -785,10 +793,10 @@ fn smoke_disk_alias_atomic_udev_publication() -> TestResult {
             fs_uuid: canonical.into(),
         }),
     );
-    crate::devfs_block::__reset_disk_links_for_test();
+    crate::devfs::__reset_mknod_for_test();
     let result = (|| {
         for kind in ["by-label", "by-uuid", "by-partuuid", "by-id", "by-path"] {
-            let Some(dir) = crate::devfs_block::DevDiskDir.lookup_dir(kind) else {
+            let Some(dir) = dev_disk_dir(kind) else {
                 return TestResult::Fail("disk alias directory missing");
             };
             // For the identity views this creates an existing overlay;
@@ -805,7 +813,7 @@ fn smoke_disk_alias_atomic_udev_publication() -> TestResult {
             {
                 return TestResult::Fail("disk alias staged rename failed");
             }
-            let Some(fresh) = crate::devfs_block::DevDiskDir.lookup_dir(kind) else {
+            let Some(fresh) = dev_disk_dir(kind) else {
                 return TestResult::Fail("disk alias directory disappeared");
             };
             let Some(alias) = fresh.lookup(canonical) else {
@@ -827,7 +835,7 @@ fn smoke_disk_alias_atomic_udev_publication() -> TestResult {
         }
         TestResult::Pass
     })();
-    crate::devfs_block::__reset_disk_links_for_test();
+    crate::devfs::__reset_mknod_for_test();
     __restore_for_test(snapshot);
     result
 }

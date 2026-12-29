@@ -396,7 +396,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::{iface, netlink_route};
 
@@ -586,7 +586,7 @@ pub fn tun_set_iff(
     iface::set_offloads(&name, crate::OffloadCapabilities::default());
     iface::set_link_metadata(&name, true, None, None);
     {
-        let mut g = DEVS.lock();
+        let mut g = lock_with_spare(|| DEVS.lock(), 1);
         g.push(TunDev {
             id,
             name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
@@ -713,11 +713,11 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     if !active() {
         return;
     }
-    let names: Vec<String> = DEVS
-        .lock()
-        .iter()
-        .map(|d| String::from(d.name.as_str()))
-        .collect();
+    let names: Vec<String> = narf_lib::sync::snapshot_pre_reserved(
+        || DEVS.lock(),
+        |devs| devs.len(),
+        |devs, names| names.extend(devs.iter().map(|d| String::from(d.name.as_str()))),
+    );
     for name in names {
         if iface::lookup_in(net_ns_id, &name).is_some() {
             let _ = tun_delete(&name);
@@ -789,24 +789,27 @@ fn tun_hard_start_xmit(
     if dev.numqueues == 0 || dev.queue.len() >= QUEUE_MAX {
         return Err(());
     }
-    let packet = match dev.kind {
-        TunKind::Tap => frame.to_vec(),
+    let (info, sent) = match dev.kind {
+        TunKind::Tap => (None, frame),
         TunKind::Tun => {
             if frame.len() < crate::pkt::ETH_HDR_LEN {
                 return Err(());
             }
             let proto = u16::from_be_bytes([frame[12], frame[13]]);
             let ip = &frame[crate::pkt::ETH_HDR_LEN..];
-            if dev.flags & IFF_NO_PI != 0 {
-                ip.to_vec()
-            } else {
-                let mut out = Vec::with_capacity(4 + ip.len());
-                out.extend_from_slice(&PacketInfo { flags: 0, proto }.encode());
-                out.extend_from_slice(ip);
-                out
-            }
+            let info = PacketInfo { flags: 0, proto }.encode();
+            ((dev.flags & IFF_NO_PI == 0).then_some(info), ip)
         }
     };
+    // Dropped where there is no memory for a copy.
+    let mut packet = Vec::new();
+    packet
+        .try_reserve_exact(info.map_or(0, |info| info.len()) + sent.len())
+        .map_err(|_| ())?;
+    if let Some(info) = info {
+        packet.extend_from_slice(&info);
+    }
+    packet.extend_from_slice(sent);
     dev.queue.push(packet);
     Ok(())
 }

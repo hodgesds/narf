@@ -14,8 +14,8 @@
 //! or has no CPU, is not further away than [`set_node_reclaim_distance`] says, and has
 //! more cache than `vm.min_unmapped_ratio` or `vm.min_slab_ratio` leaves there.
 //!
-//! With the value 1 that takes clean pages of files that nobody has mapped, and what the
-//! caches of the kernel can give. The value 4 has mapped ones unmapped too, and 4 with 2
+//! With the value 1 that takes clean pages of files that nobody has mapped, those that only
+//! the swap cache has, and what the caches of the kernel can give. The value 4 has mapped ones unmapped too, and 4 with 2
 //! has anonymous memory swapped out. Dirty pages of files are never written by the one
 //! who reclaims: the flusher is woken for them.
 //!
@@ -279,6 +279,10 @@ fn make_room(node: usize, pages: usize, mode: u32, reach: Reach) -> usize {
     for _ in 0..=NODE_RECLAIM_PRIORITY {
         let before = freed;
         freed += shrink_all_ctx(&pass(freed, cache));
+        // These are in swap already, and nobody has them mapped.
+        if swappiness() != 0 {
+            freed += crate::swap_cache::reclaim(&pass(freed, cache));
+        }
         if unmap && freed < target {
             let mut more = || {
                 freed += unmap_files(&pass(freed, cache));

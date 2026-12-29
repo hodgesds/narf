@@ -33,6 +33,7 @@ impl Cpu {
 }
 impl IoctlContext for Cpu {
     fn read(&self, address: u64, dst: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let start = usize::try_from(address).map_err(|_| FsError::BadAddress)?;
         let end = start
             .checked_add(dst.len())
@@ -42,6 +43,7 @@ impl IoctlContext for Cpu {
         Ok(())
     }
     fn write(&self, address: u64, src: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if self.bad_write.load(Ordering::Acquire)
             || self.writes.fetch_add(1, Ordering::AcqRel) >= self.fail_after.load(Ordering::Acquire)
         {

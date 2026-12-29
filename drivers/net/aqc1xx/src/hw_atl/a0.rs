@@ -141,6 +141,15 @@ pub struct HwAtlA0;
 /// `hw_atl_ops_a0`.
 pub static HW_ATL_OPS_A0: HwAtlA0 = HwAtlA0;
 
+impl dyn HwOps {
+    /// Whether this is `hw_atl_ops_a0`. Asked of the type: the tables have no
+    /// size, so two of them may lie at one address.
+    pub fn is_a0(&self) -> bool {
+        let ops: &dyn core::any::Any = self;
+        ops.is::<HwAtlA0>()
+    }
+}
+
 impl HwOps for HwAtlA0 {
     fn name(&self) -> &'static str {
         "hw_atl_ops_a0"

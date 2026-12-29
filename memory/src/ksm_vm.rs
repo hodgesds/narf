@@ -16,6 +16,8 @@
 
 use alloc::vec::Vec;
 
+use narf_lib::tcb_map::TcbChunks;
+
 use super::{user_leaf_flags, user_page_writable, AddressSpace, AddressSpaceError, RegionPerms};
 use crate::mmu_notifier::MmuNotifierEvent;
 use crate::{PhysAddr, VirtAddr};
@@ -71,7 +73,10 @@ impl AddressSpace {
         let _vma_guard = self.vma_transaction.lock();
         let huge = self.huge_regions.lock();
         let mut g = self.regions.lock();
-        let mut spans = Vec::new();
+        let mut spans = TcbChunks::new();
+        spans
+            .try_reserve(g.overlapping(lo, hi).count())
+            .map_err(|_| AddressSpaceError::AllocationFailed)?;
         let mut any = false;
         g.for_each_overlapping(lo, hi, |r| {
             if set && !ksm_compatible(r.perms) {
@@ -101,14 +106,19 @@ impl AddressSpace {
 
     /// The parts of `[lo, hi)` that `VM_MERGEABLE` regions cover, in order.
     pub(crate) fn ksm_mergeable_spans(&self, lo: u64, hi: u64) -> Vec<(u64, u64)> {
-        let mut spans = Vec::new();
-        self.regions.lock().for_each_overlapping(lo, hi, |r| {
-            if r.perms.contains(RegionPerms::MERGEABLE) {
-                let base = r.base.as_u64();
-                spans.push((base.max(lo), base.saturating_add(r.len).min(hi)));
-            }
-        });
-        spans
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.regions.lock(),
+            |regions| regions.overlapping(lo, hi).count(),
+            |regions, spans| {
+                let mergeable = regions
+                    .overlapping(lo, hi)
+                    .filter(|r| r.perms.contains(RegionPerms::MERGEABLE));
+                spans.extend(mergeable.map(|r| {
+                    let base = r.base.as_u64();
+                    (base.max(lo), base.saturating_add(r.len).min(hi))
+                }));
+            },
+        )
     }
 
     /// Whether a private page in `[lo, hi)` is one that `is_ksm` names.
@@ -233,8 +243,10 @@ impl AddressSpace {
             }
         }
         self.notify_invalidate(va, va + 4096, MmuNotifierEvent::Clear);
-        // The swap cache may have the page and keep it: that it does not change is what
-        // both of them need.
+        // The swap cache may have the page and keep it, if it is as it is in its slot: that it
+        // does not change is what both of them need. One that may have been written to since
+        // it was read leaves the cache.
+        crate::swap_cache::before_sharing(expected);
         crate::frame::cow::inc_ref(expected);
         // SAFETY: caller contract; the region lock is held.
         if unsafe { self.ksm_reinstall(va, perms, expected) } {
@@ -300,7 +312,7 @@ impl AddressSpace {
         hi: u64,
         is_ksm: impl Fn(PhysAddr) -> bool,
     ) -> Result<(), AddressSpaceError> {
-        let mut pages = Vec::new();
+        let mut pages = TcbChunks::new();
         {
             let g = self.regions.lock();
             for r in g.overlapping(lo, hi) {

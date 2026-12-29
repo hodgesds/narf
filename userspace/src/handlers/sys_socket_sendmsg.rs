@@ -63,6 +63,9 @@ pub(crate) fn sys_socket_sendmsg(ctx: &mut dyn TrapContext) {
         SendMsgResult::WouldBlock => {
             handler_sys_socket_send::socket_send_would_block(ctx, fd, flags, sock.as_ref(), resumed)
         }
+        SendMsgResult::Error(narf_lib::errno::ERESTARTSYS) => {
+            handler_sys_read::restart_read(ctx);
+        }
         SendMsgResult::Error(errno) => {
             // Broken-pipe sendmsg raises SIGPIPE to the sender unless
             // MSG_NOSIGNAL is set (Linux sk_stream_error net/core/stream.c:194,
@@ -401,6 +404,9 @@ pub(super) fn sendmsg_on_socket(
         },
         crate::socket::SocketOpResult::Err(crate::socket::SockError::WouldBlock) => {
             SendMsgResult::WouldBlock
+        }
+        crate::socket::SocketOpResult::Err(crate::socket::SockError::Restart) => {
+            SendMsgResult::Error(narf_lib::errno::ERESTARTSYS)
         }
         crate::socket::SocketOpResult::Err(error) => SendMsgResult::Error(error.errno() as i64),
         _ => SendMsgResult::Error(22),

@@ -583,13 +583,14 @@ fn read(caller: &Caller, id: i32, buffer: u64, len: usize) -> Result<i64, i64> {
             if buffer != 0 && len <= PAGE_SIZE && len % 4 != 0 {
                 return Err(EINVAL);
             }
-            let serials: Vec<u8> = key
-                .body
-                .lock()
-                .links
-                .values()
-                .flat_map(|key| key.serial.to_ne_bytes())
-                .collect();
+            let serials = narf_lib::sync::snapshot_pre_reserved(
+                || key.body.lock(),
+                |body| 4 * body.links.len(),
+                |body, serials: &mut Vec<u8>| {
+                    let links = body.links.values();
+                    serials.extend(links.flat_map(|key| key.serial.to_ne_bytes()));
+                },
+            );
             copy(&serials)
         }
         Kind::Authority => copy(&key.authority().ok_or(EKEYREVOKED)?.callout),

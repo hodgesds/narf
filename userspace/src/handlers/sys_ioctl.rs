@@ -319,6 +319,10 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
         current_address_space().map(|space| space.identity())
     }
 
+    fn next_mapped(&self, start: u64, end: u64) -> Option<u64> {
+        current_address_space()?.next_mapped(start, end)
+    }
+
     fn remote_mm(&self) -> Option<Arc<dyn narf_filesystem::RemoteMm>> {
         current_address_space()
             .map(|space| Arc::new(GrabbedMm(space)) as Arc<dyn narf_filesystem::RemoteMm>)

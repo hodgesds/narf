@@ -60,7 +60,7 @@ use alloc_crate::vec::Vec;
 
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 /// One recoverable fault site.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -143,6 +143,8 @@ pub enum ExError {
     BadRange,
     /// The range overlaps an already-registered image.
     Overlap,
+    /// There is no memory for one more image.
+    NoMemory,
 }
 
 /// Register every recoverable fault site of one JIT image.
@@ -194,7 +196,12 @@ pub fn register_image_with_abort(
     }
     entries.sort_unstable_by_key(|e| e.fault_pc);
 
-    let mut images = IMAGES.lock();
+    // Moved to the TCB arena with the lock free: a long program has many.
+    let entries: TcbVec<ExEntry> = entries.into_iter().collect();
+    let mut images = lock_with_spare(|| IMAGES.lock(), 1);
+    if images.try_reserve(1).is_err() {
+        return Err(ExError::NoMemory);
+    }
     // Images are non-overlapping and sorted, so the insertion point is the
     // first image whose base is past ours, and only its predecessor and
     // itself can overlap.
@@ -211,9 +218,9 @@ pub fn register_image_with_abort(
             base,
             end,
             token,
-            // Registry-held: move the caller's entries into the TCB
-            // arena so growth/birth domain never keys the table.
-            entries: entries.into_iter().collect(),
+            // Registry-held: in the TCB arena, so growth/birth domain
+            // never keys the table.
+            entries,
             abort,
         },
     );

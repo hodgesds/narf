@@ -16,6 +16,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use narf_lib::tcb_map::{TcbChunks, TcbMap};
 use narf_scheduler::narf_time::timer::msecs_to_jiffies;
 
 use super::main::{
@@ -345,7 +346,7 @@ pub(super) struct AdInfo {
 #[derive(Debug, Default)]
 pub(super) struct Actions {
     /// Frames to send, each on its slave.
-    frames: Vec<(DevUid, Vec<u8>)>,
+    frames: TcbChunks<(DevUid, Vec<u8>)>,
     /// `*update_slave_arr`.
     update_slave_arr: bool,
     /// `bond_3ad_set_carrier`.
@@ -762,11 +763,11 @@ struct Machines<'a> {
     params: &'a BondParams,
     ad: &'a mut AdBond,
     /// Whether each slave's device is up.
-    up: Vec<bool>,
+    up: TcbChunks<bool>,
     /// `port->aggregator` of each slave: [`Port::aggregator`] as a number.
-    member: Vec<Option<usize>>,
+    member: TcbChunks<Option<usize>>,
     /// What [`Self::count_ports`] found for each aggregator.
-    aggs: Vec<AggPorts>,
+    aggs: TcbChunks<AggPorts>,
     actions: &'a mut Actions,
 }
 
@@ -777,16 +778,13 @@ impl<'a> Machines<'a> {
         let BondState {
             slaves, params, ad, ..
         } = s;
-        let mut numbers: Vec<(DevUid, usize)> = slaves
+        // In pieces, like the lists below: the state lock is held.
+        let numbers: TcbMap<DevUid, usize> = slaves
             .iter()
             .enumerate()
             .map(|(at, sl)| (sl.uid, at))
             .collect();
-        numbers.sort_unstable();
-        let number = |owner: DevUid| {
-            let at = numbers.binary_search_by_key(&owner, |(uid, _)| *uid);
-            at.ok().map(|at| numbers[at].1)
-        };
+        let number = |owner: DevUid| numbers.get(&owner).copied();
         let member = slaves
             .iter()
             .map(|sl| sl.ad.port.aggregator.and_then(number))
@@ -794,7 +792,7 @@ impl<'a> Machines<'a> {
         Self {
             up: slaves.iter().map(|sl| up.has(sl.uid)).collect(),
             member,
-            aggs: alloc::vec![AggPorts::default(); slaves.len()],
+            aggs: slaves.iter().map(|_| AggPorts::default()).collect(),
             slaves,
             params,
             ad,
@@ -804,7 +802,9 @@ impl<'a> Machines<'a> {
 
     /// Count the ports of every aggregator, in one pass over the slaves.
     fn count_ports(&mut self) {
-        self.aggs.fill(AggPorts::default());
+        for agg in &mut self.aggs {
+            *agg = AggPorts::default();
+        }
         for (at, sl) in self.slaves.iter().enumerate() {
             let Some(agg) = self.member[at] else {
                 continue;
@@ -1267,7 +1267,8 @@ impl<'a> Machines<'a> {
         self.count_ports();
         let own = self.member[at];
         // Whether an aggregator has ports beside this one.
-        let others = |aggs: &[AggPorts], agg: usize| aggs[agg].ports > u32::from(own == Some(agg));
+        let others =
+            |aggs: &TcbChunks<AggPorts>, agg: usize| aggs[agg].ports > u32::from(own == Some(agg));
         if others(&self.aggs, at) {
             // One without ports, or with this one only.
             let target = (0..self.slaves.len()).find(|agg| !others(&self.aggs, *agg));
@@ -1389,7 +1390,7 @@ pub(super) fn adapter_speed_duplex_changed(slave: &mut Slave) {
 /// whether its link is up now. `up` are the slaves whose device is up.
 pub(super) fn handle_link_changes(
     s: &mut BondState,
-    changes: &[(usize, bool)],
+    changes: &TcbChunks<(usize, bool)>,
     up: &UpSet,
     actions: &mut Actions,
 ) {

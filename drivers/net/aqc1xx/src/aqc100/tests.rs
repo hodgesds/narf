@@ -877,6 +877,25 @@ fn smoke_aqc100_fake_bringup_a0() -> TestResult {
 }
 kernel_test_in!("drivers/net/aqc100", smoke_aqc100_fake_bringup_a0);
 
+/// The legacy interrupt of an A0 also re-enables the error interrupt, of no
+/// other chip. The tables have no size, so the linker may give all of them one
+/// address: which one it is does not follow from that.
+fn smoke_aqc100_a0_is_told_by_type() -> TestResult {
+    use crate::hw_atl::b0::HwAtlB0;
+    kt_assert_eq!(core::mem::size_of::<HwAtlB0>(), 0);
+    kt_assert_eq!(core::mem::align_of::<HwAtlB0>(), 1);
+    // SAFETY: a unit struct, without a size or an alignment to keep: any
+    // non-null address is a valid reference to one.
+    let b0: &'static HwAtlB0 = unsafe { &*core::ptr::from_ref(&HW_ATL_OPS_A0).cast::<HwAtlB0>() };
+    let (a0, b0, a2): (&dyn HwOps, &dyn HwOps, &dyn HwOps) =
+        (&HW_ATL_OPS_A0, b0, &crate::hw_atl2::hw::HW_ATL2_OPS);
+    kt_assert!(a0.is_a0());
+    kt_assert!(!b0.is_a0());
+    kt_assert!(!a2.is_a0());
+    TestResult::Pass
+}
+kernel_test_in!("drivers/net/aqc100", smoke_aqc100_a0_is_told_by_type);
+
 fn smoke_aqc100_fake_rbl_boot() -> TestResult {
     // ROM boot with a valid exit code boots through the RBL path.
     let fake = FakeRegs::with_boot(FakeBoot::Rbl(0x0001));

@@ -17,6 +17,7 @@ use crate::ksm_tests::{check, merge, scan, scan_until, space_with, with_ksm, Che
 use crate::reclaim::AnonScan;
 use crate::swap::{swap_entry_at, SwapPte};
 use crate::vmstat::{events, VmEvent};
+use crate::x86_64::paging::{flags_at, PtFlags};
 use crate::{MemSizeStats, PhysAddr, VirtAddr, ZramBackend};
 
 const PAGE: u64 = 0x1000;
@@ -250,44 +251,143 @@ fn smoke_ksmd_leaves_a_page_on_its_way_out() -> TestResult {
 }
 kernel_test_in!("memory/ksm", smoke_ksmd_leaves_a_page_on_its_way_out);
 
+/// What [`merged_in_the_cache`] makes.
+struct Family {
+    parent: Arc<AddressSpace>,
+    child: Arc<AddressSpace>,
+    other: Arc<AddressSpace>,
+    phys: PhysAddr,
+}
+
+/// A page full of `byte` that the parent has read back from swap, and that was merged with one
+/// of somebody else then. The child has the entry for its slot still.
+fn merged_in_the_cache(byte: u8) -> Result<Family, TestResult> {
+    // ksmd comes to this one first, so the page of the parent is the one that stays.
+    let other = space_with(OTHER, &[byte])?;
+    let parent = space_with(ONE, &[byte])?;
+    // SAFETY: the parent is a live, inactive address space.
+    let child = unsafe { parent.clone_for_fork() }.map_err(|_| TestResult::Fail("fork"))?;
+    let child = Arc::new(child);
+    check(
+        swap_out(&[&parent, &child], frame(&parent, ONE)),
+        "a page that a fork shares stayed",
+    )?;
+    check(reads(&parent, ONE, byte), "what the parent had")?;
+    let read_back = frame(&parent, ONE);
+    let phys = merge(&[(&*parent, ONE), (&*other, OTHER)])?;
+    check(
+        phys == read_back,
+        "the page that was read back is not the one",
+    )?;
+    check(
+        crate::swap_cache::is_cached(phys) && entry(&child, ONE).is_some(),
+        "a page that is merged left the swap cache",
+    )?;
+    Ok(Family {
+        parent,
+        child,
+        other,
+        phys,
+    })
+}
+
+/// The child finds the page at `phys` by its entry, and has it without a copy.
+fn child_finds(child: &AddressSpace, phys: PhysAddr, byte: u8) -> Check {
+    let copies = events(VmEvent::KsmSwpinCopy);
+    check(reads(child, ONE, byte), "what the child had")?;
+    check(
+        frame(child, ONE) == phys,
+        "the child did not find the merged page",
+    )?;
+    check(
+        events(VmEvent::KsmSwpinCopy) == copies,
+        "a page that is merged still was copied",
+    )
+}
+
 /// A page that is merged while the swap cache has it stays there. Who still has the entry
 /// for its slot finds the merged page and maps it.
 fn smoke_ksm_page_stays_in_the_swap_cache() -> TestResult {
     run(|| {
-        // ksmd comes to this one first, so the page of the parent is the one that stays.
-        let other = space_with(OTHER, &[0x75])?;
-        let parent = space_with(ONE, &[0x75])?;
-        // SAFETY: the parent is a live, inactive address space.
-        let child = unsafe { parent.clone_for_fork() }.map_err(|_| TestResult::Fail("fork"))?;
-        let child = Arc::new(child);
-        check(
-            swap_out(&[&parent, &child], frame(&parent, ONE)),
-            "a page that a fork shares stayed",
-        )?;
-        check(reads(&parent, ONE, 0x75), "what the parent had")?;
-        let read_back = frame(&parent, ONE);
-        let phys = merge(&[(&*parent, ONE), (&*other, OTHER)])?;
-        check(
-            phys == read_back,
-            "the page that was read back is not the one",
-        )?;
-        check(
-            crate::swap_cache::is_cached(phys) && entry(&child, ONE).is_some(),
-            "a page that is merged left the swap cache",
-        )?;
-        let copies = events(VmEvent::KsmSwpinCopy);
-        check(reads(&child, ONE, 0x75), "what the child had")?;
-        check(
-            frame(&child, ONE) == phys,
-            "the child did not find the merged page",
-        )?;
-        check(
-            events(VmEvent::KsmSwpinCopy) == copies,
-            "a page that is merged still was copied",
-        )
+        let family = merged_in_the_cache(0x75)?;
+        child_finds(&family.child, family.phys, 0x75)
     })
 }
 kernel_test_in!("memory/ksm", smoke_ksm_page_stays_in_the_swap_cache);
+
+/// A merged page that moves takes its slot along, and is the merged page at its new place.
+fn smoke_ksm_page_moves_with_its_slot() -> TestResult {
+    run(|| {
+        let Family {
+            parent,
+            child,
+            other,
+            phys,
+        } = merged_in_the_cache(0x78)?;
+        drop(other);
+        // SAFETY: the fixture's live root.
+        let to = unsafe { parent.relocate_page(VirtAddr::new(ONE)) }
+            .map_err(|_| TestResult::Fail("a merged page of one mapping does not move"))?;
+        check(to != phys, "it did not move")?;
+        check(
+            ksm::is_merged(to) && crate::swap_cache::is_cached(to),
+            "it is not a merged page of the swap cache at its new place",
+        )?;
+        check(
+            !ksm::is_merged(phys) && cow::count(phys) == 0,
+            "the old frame is still in use",
+        )?;
+        child_finds(&child, to, 0x78)
+    })
+}
+kernel_test_in!("memory/ksm", smoke_ksm_page_moves_with_its_slot);
+
+/// A merged page that nobody but the swap cache has moves too. The only one who has an entry
+/// for its slot cannot write to it all the same, since ksmd may map it elsewhere: a store is
+/// made to a copy.
+fn smoke_ksm_page_of_the_swap_cache_stays_read_only() -> TestResult {
+    run(|| {
+        let Family {
+            parent,
+            child,
+            other,
+            phys,
+        } = merged_in_the_cache(0x79)?;
+        drop(other);
+        drop(parent);
+        check(cow::count(phys) == 1, "somebody has the page still")?;
+        let to = crate::migrate::migrate_frame(phys)
+            .map_err(|_| TestResult::Fail("a page of the swap cache does not move"))?;
+        check(
+            ksm::is_merged(to) && crate::swap_cache::is_cached(to),
+            "it is not a merged page of the swap cache at its new place",
+        )?;
+        child_finds(&child, to, 0x79)?;
+        let at = VirtAddr::new(ONE);
+        let writable = || {
+            // SAFETY: the fixture's live root.
+            unsafe { flags_at(child.root, at) }
+                .is_some_and(|flags| flags.contains(PtFlags::WRITABLE))
+        };
+        check(!writable(), "a merged page can be written to")?;
+        // SAFETY: the fixture's live root; the two steps of a write fault.
+        unsafe {
+            child
+                .cow_split_on_write(at)
+                .and_then(|()| child.remap_page(at))
+        }
+        .map_err(|_| TestResult::Fail("a store is refused"))?;
+        check(
+            writable() && frame(&child, ONE) != to,
+            "a store is made to the merged page",
+        )?;
+        check(reads(&child, ONE, 0x79), "what the child had after a store")
+    })
+}
+kernel_test_in!(
+    "memory/ksm",
+    smoke_ksm_page_of_the_swap_cache_stays_read_only
+);
 
 /// swapoff reads back two pages of one address space that are in one slot.
 fn smoke_ksm_swapoff_of_one_slot_twice() -> TestResult {
