@@ -27,6 +27,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::direct_reclaim::{direct_reclaim, Caller, InPlaceFor};
 use narf_memory::reclaim::{Constraint, ReclaimTicket, RoomFor};
 use narf_memory::{AddressSpace, AddressSpaceError, VirtAddr, FRAME_MAX_NUMA_NODES};
+use narf_scheduler::domain_scope::KernelWorkScope;
 
 static RECLAIM_COMPLETED: [AtomicU32; FRAME_MAX_NUMA_NODES] =
     [const { AtomicU32::new(0) }; FRAME_MAX_NUMA_NODES];
@@ -396,22 +397,33 @@ fn stack_left() -> usize {
     }
 }
 
-/// Whether an allocation of the kernel may take clean cache back in place: its caller may
-/// sleep, and a task with a stack of its own has enough of it left. How much there is of
-/// another stack is not known, which will not do for the heap: that is asked at any depth.
-pub(crate) fn may_reclaim_in_place(what: InPlaceFor) -> bool {
+/// Run `reclaim`, with which an allocation of the kernel takes clean cache back in place, if
+/// its caller may sleep, and a task with a stack of its own has enough of it left. How much
+/// there is of another stack is not known, which will not do for the heap: that is asked at
+/// any depth.
+///
+/// The caches belong to whoever mounted a filesystem, and the caller can be in the domain of
+/// a driver, which does not reach what others allocated.
+pub(crate) fn reclaim_in_place(what: InPlaceFor, reclaim: &mut dyn FnMut()) {
     let has_stack = match narf_scheduler::stackful::current_stack_range() {
         Some(_) => stack_left() >= IN_PLACE_STACK,
         None => what == InPlaceFor::Pages,
     };
-    may_sleep() && has_stack
+    if may_sleep() && has_stack {
+        let _kernel = KernelWorkScope::enter();
+        reclaim();
+    }
 }
 
-/// Run `f` with interrupts on, for a caller that may sleep and so depends on no state
-/// of its CPU. A page fault begins with them off, and Linux turns them on for the rest
+/// Run `f`, which reclaims for a caller that may sleep and so depends on no state of its
+/// CPU, as the kernel and with interrupts on. The page fault can be one of a system call
+/// that copies, and so of a driver in its own domain, with whose rights the memory of
+/// others cannot be reached.
+///
+/// A page fault begins with interrupts off, and Linux turns them on for the rest
 /// of it too: other CPUs wait for this one to invalidate its translations. On aarch64
 /// the hardware does that, and `f` does not swap, so there they stay as they are.
-fn with_interrupts<R>(f: impl FnOnce() -> R) -> R {
+fn as_the_kernel<R>(f: impl FnOnce() -> R) -> R {
     let masked = cfg!(target_arch = "x86_64") && !narf_arch::interrupts_enabled();
     if masked {
         // SAFETY: as [`park_until_reclaim`], which lets interrupts in on this CPU while
@@ -419,7 +431,10 @@ fn with_interrupts<R>(f: impl FnOnce() -> R) -> R {
         // lock is held.
         unsafe { narf_arch::enable_interrupts() };
     }
-    let result = f();
+    let result = {
+        let _kernel = KernelWorkScope::enter();
+        f()
+    };
     if masked {
         // SAFETY: back to how the caller had them.
         unsafe { narf_arch::disable_interrupts() };
@@ -442,7 +457,7 @@ fn reclaim_here(ticket: ReclaimTicket, may_swap: bool) -> bool {
         kernel_thread,
     };
     let stall = narf_scheduler::psi::memstall_enter();
-    let freed = with_interrupts(|| direct_reclaim(ticket, caller));
+    let freed = as_the_kernel(|| direct_reclaim(ticket, caller));
     drop(stall);
     freed != 0
 }
@@ -460,7 +475,7 @@ pub(crate) fn make_room_on_own_node(what: RoomFor) {
     {
         return;
     }
-    with_interrupts(|| narf_memory::reclaim::make_room_outside(what));
+    as_the_kernel(|| narf_memory::reclaim::make_room_outside(what));
 }
 
 /// [`narf_memory::reclaim::make_room_first`] for the page at `vaddr`.
@@ -668,6 +683,35 @@ mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     static WAKES: AtomicUsize = AtomicUsize::new(0);
+
+    /// Reclaim for an allocation that a driver's domain makes is work of the kernel: it
+    /// allocates as that does, and the domain is back afterwards.
+    fn smoke_reclaim_in_place_runs_as_the_kernel() -> TestResult {
+        use narf_arch::{current_routing, AllocRouting};
+        use narf_lib::id::DomainId;
+
+        let mut seen = None;
+        let before = narf_arch::enter_domain_scope(DomainId::DRIVER_1.raw());
+        reclaim_in_place(InPlaceFor::Pages, &mut || seen = Some(current_routing()));
+        let after = current_routing();
+        narf_arch::exit_domain_scope(before);
+        match seen {
+            None => TestResult::Skip("the tests may not reclaim here"),
+            Some(AllocRouting::NEUTRAL)
+                if after == AllocRouting::new(DomainId::DRIVER_1.raw(), 0) =>
+            {
+                TestResult::Pass
+            }
+            Some(AllocRouting::NEUTRAL) => {
+                TestResult::Fail("the domain of the caller is another one after reclaim")
+            }
+            Some(_) => TestResult::Fail("reclaim allocates from the domain of its caller"),
+        }
+    }
+    kernel_test_in!(
+        "frame/reclaim_wait",
+        smoke_reclaim_in_place_runs_as_the_kernel
+    );
 
     /// A refused task reclaims itself first and tries again at once if that freed
     /// something. The next time it waits, however much it could free, and it waits at

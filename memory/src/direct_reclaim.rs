@@ -27,6 +27,11 @@
 //! is reclaimed. In place only the caches of files are asked, whose shrinkers wait for no
 //! lock of theirs, and nothing that sleeps is waited for.
 //!
+//! The caches are not the caller's, who can be code of any protection domain, or the
+//! kernel itself in a page fault that such code took. So reclaim runs with the rights of
+//! the kernel and allocates as the kernel, whoever needs the memory: the hooks that say
+//! whether a task may reclaim see to that.
+//!
 //! [`reclaim_proactively`] is for a program that wants memory freed though nobody is
 //! short of it.
 
@@ -121,29 +126,28 @@ pub enum InPlaceFor {
     Heap,
 }
 
-type InPlaceHook = fn(InPlaceFor) -> bool;
+type InPlaceHook = fn(InPlaceFor, &mut dyn FnMut());
 static IN_PLACE_HOOK: AtomicUsize = AtomicUsize::new(0);
 
-/// Install what says whether the caller may reclaim in the middle of what it does: it may
-/// sleep, since preemption is on and it is in no RCU section and in no interrupt, and it
-/// has stack enough left. Without it [`reclaim_in_place`] does nothing. Returns the one
-/// that was there, if any.
+/// Install what runs reclaim, with the rights of the kernel, if the caller may reclaim in
+/// the middle of what it does: it may sleep, since preemption is on and it is in no RCU
+/// section and in no interrupt, and it has stack enough left. Without it
+/// [`run_in_place`] does nothing. Returns the one that was there, if any.
 pub fn set_in_place_hook(hook: InPlaceHook) -> Option<InPlaceHook> {
     let before = IN_PLACE_HOOK.swap(hook as usize, Ordering::AcqRel);
     // SAFETY: only this stores there, an `InPlaceHook`.
     (before != 0).then(|| unsafe { core::mem::transmute::<usize, InPlaceHook>(before) })
 }
 
-fn may_reclaim_here(what: InPlaceFor) -> bool {
+/// Run `reclaim` for an allocation of the caller, if that may reclaim where it is
+/// ([`set_in_place_hook`]).
+pub(crate) fn run_in_place(what: InPlaceFor, reclaim: &mut dyn FnMut()) {
     let hook = IN_PLACE_HOOK.load(Ordering::Acquire);
-    if hook == 0 {
-        return false;
+    if hook != 0 {
+        // SAFETY: only `set_in_place_hook` stores there, an `InPlaceHook`.
+        let hook: InPlaceHook = unsafe { core::mem::transmute(hook) };
+        hook(what, reclaim);
     }
-    // SAFETY: only `set_in_place_hook` stores there, an `InPlaceHook`.
-    let hook: InPlaceHook = unsafe { core::mem::transmute(hook) };
-    // The caches belong to whoever mounted a filesystem, and a driver's domain does not
-    // reach what another one allocated.
-    !crate::slab::domain::has_own_slab(narf_lib::assert::current_domain()) && hook(what)
 }
 
 /// An allocation of the kernel near `node` was refused. If its caller may sleep, holds no
@@ -158,9 +162,23 @@ fn may_reclaim_here(what: InPlaceFor) -> bool {
 pub(crate) fn reclaim_in_place(node: usize, what: InPlaceFor) -> usize {
     // With what the context itself forbids: an interrupt, a spinlock held, or reclaim
     // that goes on already.
-    if !crate::context::alloc_flags().may_reclaim() || !may_reclaim_here(what) {
+    if !crate::context::alloc_flags().may_reclaim() {
         return 0;
     }
+    // A driver's part of the heap ends at a limit of its own, which more free pages do not
+    // move.
+    if what == InPlaceFor::Heap
+        && crate::slab::domain::has_own_slab(narf_lib::assert::current_domain())
+    {
+        return 0;
+    }
+    let mut freed = 0;
+    run_in_place(what, &mut || freed = take_clean_files(node));
+    freed
+}
+
+/// [`reclaim_in_place`], now.
+fn take_clean_files(node: usize) -> usize {
     count_event(VmEvent::AllocstallNormal, 1);
     let _scope = crate::context::MemallocScope::reclaim();
     let flags = ReclaimFlags::DIRECT

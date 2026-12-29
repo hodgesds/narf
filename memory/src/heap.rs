@@ -1210,8 +1210,10 @@ mod allocation_failure_tests {
     }
 
     /// The tests do not run in a task with a stack of its own.
-    fn heap_may(what: InPlaceFor) -> bool {
-        what == InPlaceFor::Heap
+    fn heap_may(what: InPlaceFor, reclaim: &mut dyn FnMut()) {
+        if what == InPlaceFor::Heap {
+            reclaim();
+        }
     }
 
     /// Whether `backend` served an allocation of two pages, how often it was asked, and

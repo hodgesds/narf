@@ -32,6 +32,7 @@ use super::{
     ReclaimCtx, ReclaimFlags,
 };
 use crate::buddy::Zone;
+use crate::direct_reclaim::{run_in_place, InPlaceFor};
 use crate::frame::{self, MAX_NUMA_NODES};
 use crate::vmstat::{count_event, node_pages, slab_reclaimable_pages, NodeItem, VmEvent};
 
@@ -230,7 +231,14 @@ fn node_reclaim(node: usize, pages: usize, reach: Reach) -> usize {
     {
         return 0;
     }
-    let Some(freed) = reclaim_alone(node, || make_room(node, pages, mode, reach)) else {
+    let mut freed = None;
+    let mut pass = || freed = reclaim_alone(node, || make_room(node, pages, mode, reach));
+    match reach {
+        Reach::Inside => run_in_place(InPlaceFor::Pages, &mut pass),
+        // The one who called [`make_room_outside`] has seen to all that.
+        Reach::Outside => pass(),
+    }
+    let Some(freed) = freed else {
         return 0;
     };
     let event = if freed >= pages {
@@ -383,8 +391,8 @@ fn have_room_made(what: RoomFor) {
     }
 }
 
-/// [`make_room_first`], now. Call it with no lock held, with interrupts on, and with
-/// stack enough for a swap device.
+/// [`make_room_first`], now. Call it with no lock held, with interrupts on, with the
+/// rights of the kernel, and with stack enough for a swap device.
 #[cold]
 #[inline(never)]
 pub fn make_room_outside(what: RoomFor) {

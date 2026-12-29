@@ -373,7 +373,9 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   It does not reclaim itself where it may not sleep, or with less than half of its
   kernel stack left. It writes to swap only for an access from user mode, or for a
   system call that waits with no lock held: a copy can be inside the driver of the
-  swap device. On x86_64 interrupts are on meanwhile.
+  swap device. On x86_64 interrupts are on meanwhile. It runs with the rights and
+  the allocation routing of the kernel (`KernelWorkScope`), since such a copy, or
+  whoever allocates, can be a driver in its own domain.
   Each waiting fault links an entry from its own kernel stack into its NUMA
   node's wait queue (Linux `reclaim_throttle` on `pgdat->reclaim_wait`), so the
   registry has no capacity; registration and notification allocate nothing,
