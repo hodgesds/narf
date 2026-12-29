@@ -2809,6 +2809,10 @@ fn move_net_ns(name: &str, net_ns_id: u64, there: &names::KeptPlace) -> bool {
     true
 }
 
+/// The devices of namespace `net_ns_id`, which ends, go to the initial one. Out of line:
+/// its locals are not on the stack while the rest of the namespace goes, which may send
+/// and receive.
+#[inline(never)]
 pub(crate) fn release_namespace(net_ns_id: u64) {
     // `default_device_exit_batch` unregisters the namespace's own `lo` last;
     // nothing in the namespace can reach it once its final reference is gone.
@@ -2879,14 +2883,13 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
         crate::arp_cache::remove_interface(key);
         crate::tcp_stack::neigh_del_timers_on(key);
     }
-    for (mut entry, _, retirement) in moved {
+    for (entry, _, retirement) in moved {
         retirement.notify();
         net_sysfs_notify(NetSysfsEvent::Updated(&entry.name));
         // `inetdev_destroy`, then `inetdev_init` and `ipv6_add_dev` in the initial
         // namespace, where it makes itself no address before it is set up.
         reset_dev_conf(&entry.name);
-        entry.link_up = false;
-        crate::ipv6::conf::device_came(&entry);
+        crate::ipv6::conf::device_added(&entry);
     }
 }
 

@@ -322,8 +322,19 @@ fn netdevice_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
     nn::NOTIFY_OK
 }
 
-/// `ipv6_add_dev`: the device is a new one of its namespace.
-pub(crate) fn device_came(dev: &NetIfaceSnapshot) {
+/// `addrconf_notify` for NETDEV_REGISTER.
+fn device_came(dev: &NetIfaceSnapshot) {
+    device_added(dev);
+    // One whose driver registers it up.
+    if dev.link_up {
+        came_up(dev);
+    }
+}
+
+/// `ipv6_add_dev`: the device is a new one of its namespace. It is down, or its start
+/// follows ([`came_up`]).
+#[inline(never)]
+pub(crate) fn device_added(dev: &NetIfaceSnapshot) {
     let (net_ns_id, name) = (dev.net_ns_id, dev.name.as_str());
     let mtu = i32::try_from(dev.mtu).unwrap_or(i32::MAX);
     sysctl::set_device_in(net_ns_id, name, Key::Mtu, mtu);
@@ -338,10 +349,6 @@ pub(crate) fn device_came(dev: &NetIfaceSnapshot) {
         super::mcast::routers_changed(net_ns_id, name, true);
     }
     netconf::notify(net_ns_id, netconf::Place::Device(name), Changed::Everything);
-    // One whose driver registers it up.
-    if dev.link_up {
-        came_up(dev);
-    }
 }
 
 /// `ndisc_netdev_event`: the device is up or has another hardware address, which its
