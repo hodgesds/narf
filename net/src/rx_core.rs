@@ -457,6 +457,7 @@ fn receive_core(
     queue: Option<u16>,
     entry: Entry,
 ) {
+    let _stack = crate::crossing::into_stack();
     if frame.len() < ETH_HDR_LEN {
         return;
     }

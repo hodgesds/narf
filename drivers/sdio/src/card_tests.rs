@@ -155,7 +155,11 @@ impl Registers for Model {
         }
         if a == PRESENT_STATE {
             if let Some(owner) = s.retire_on_ready.take() {
+                // Its gate comes before the model's lock: a command is given with
+                // the owners' gates held.
+                drop(s);
                 owner.retire();
+                s = self.0.lock();
             }
             if s.pending_card_on_ready {
                 s.pending_card_on_ready = false;

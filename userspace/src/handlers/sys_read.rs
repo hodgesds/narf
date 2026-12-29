@@ -284,17 +284,18 @@ pub(super) fn read_fanotify(
 }
 
 /// One message of a device that passes them whole ([`MessageOps`]), which `copy`
-/// puts into the caller's buffer. The result is its length or a positive errno.
+/// puts into the caller's buffer, each part at its offset. The result is its
+/// length or a positive errno.
 ///
 /// [`MessageOps`]: narf_filesystem::MessageOps
 pub(super) fn read_message(
     device: &dyn narf_filesystem::MessageOps,
     count: usize,
-    mut copy: impl FnMut(&[u8]) -> Result<(), u64>,
+    mut copy: impl FnMut(usize, &[u8]) -> Result<(), u64>,
 ) -> Result<usize, i64> {
     device
-        .read_message(count, &mut |message| {
-            copy(message).map_err(|_| narf_filesystem::FsError::BadAddress)
+        .read_message(count, &mut |at, part| {
+            copy(at, part).map_err(|_| narf_filesystem::FsError::BadAddress)
         })
         .map_err(copy_fs_errno)
 }
@@ -307,7 +308,7 @@ pub(super) fn read_message_or_park(
     endpoint: &super::CopyFdEndpoint,
     device: &dyn narf_filesystem::MessageOps,
     count: usize,
-    copy: impl FnMut(&[u8]) -> Result<(), u64>,
+    copy: impl FnMut(usize, &[u8]) -> Result<(), u64>,
 ) {
     match read_message(device, count, copy) {
         Ok(read) => {
@@ -465,9 +466,9 @@ fn vfs_read(ctx: &mut dyn TrapContext) {
     }
 
     if let Some(device) = endpoint.ops.message_ops() {
-        read_message_or_park(ctx, &endpoint, device, count, |message| {
+        read_message_or_park(ctx, &endpoint, device, count, |at, part| {
             // SAFETY: the complete destination range was validated above.
-            unsafe { copy_to_user(user_ptr, message) }
+            unsafe { copy_to_user(user_ptr + at as u64, part) }
         });
         return;
     }

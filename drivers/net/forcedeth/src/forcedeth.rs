@@ -2856,7 +2856,7 @@ mod tests {
             }
             FIXTURE_MMIO.store(csr.virt, Ordering::Release);
             if !FIXTURE_PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
-                narf_scheduler::sleep_pumps::register_nested_only(fixture_pump);
+                narf_scheduler::sleep_pumps::register_device_model(fixture_pump);
             }
             // Rings and pools below 4 GiB, as bring-up allocates
             // them (DESC_VER_2 carries 32-bit addresses).

@@ -1694,8 +1694,14 @@ fn kept_by_rewrite(old: PageTableEntry, phys: PhysAddr) -> PtFlags {
 /// on peer CPUs must follow with a `tlb_shootdown` request, which covers this
 /// CPU again, since the caller may have moved.
 ///
-/// On failure, earlier replacements remain installed and every changed page in
-/// the span is locally invalidated before return.
+/// `installed` gets the index of every page that had no leaf and has one now,
+/// under the root lock: the caller records the reverse-map owner once this
+/// returned. It is not called for a leaf that was replaced.
+///
+/// Without memory for a page table its pages stay unmapped and the error is
+/// returned at the end. Every leaf that was present is rewritten all the same,
+/// so none keeps an access that the caller takes away, and every changed page
+/// in the span is locally invalidated before return.
 ///
 /// # Safety
 /// Same live-root, identity-map, and backing-lifetime contract as
@@ -1705,6 +1711,7 @@ pub unsafe fn rewrite_4kb_scatter_range(
     base: VirtAddr,
     backing: &[PhysAddr],
     mut flags_for: impl FnMut(usize, PhysAddr) -> PtFlags,
+    mut installed: impl FnMut(usize),
 ) -> Result<(), MapError> {
     if !is_canonical(base) || base.raw() & 0xFFF != 0 {
         return Err(if is_canonical(base) {
@@ -1782,15 +1789,22 @@ pub unsafe fn rewrite_4kb_scatter_range(
                 }
             }
         }
+        if cached_pt.is_null() && result.is_err() {
+            // No memory for a table a moment ago: the page has no leaf to
+            // rewrite, and a fault maps it.
+            continue;
+        }
         let flags = flags_for(index, phys);
         if cached_pt.is_null() {
             // SAFETY: missing upper levels are created under the same guard.
-            if let Err(error) = unsafe { map_4kb_locked(pml4_phys, virt, phys, flags, false) } {
-                result = Err(error);
-                break;
+            match unsafe { map_4kb_locked(pml4_phys, virt, phys, flags, false) } {
+                Ok(()) => {
+                    installed(index);
+                    // The next page must rediscover the table just created.
+                    cached_key = usize::MAX;
+                }
+                Err(error) => result = Err(error),
             }
-            // The next page must rediscover the table just created.
-            cached_key = usize::MAX;
         } else {
             let mut table_flags = PtFlags::PRESENT | PtFlags::WRITABLE;
             if flags.contains(PtFlags::USER) {
@@ -1809,6 +1823,9 @@ pub unsafe fn rewrite_4kb_scatter_range(
             // remains stable under the root mutation guard.
             let pt = unsafe { &mut *cached_pt };
             let leaf = &mut pt.entries[idx.pt];
+            if !leaf.is_present() {
+                installed(index);
+            }
             let kept = kept_by_rewrite(*leaf, phys);
             let mut flags = flags | PtFlags::PRESENT | kept;
             if kept.contains(PtFlags::SOFT_CLEAN) {
@@ -2583,9 +2600,11 @@ pub unsafe fn lazyfree_cancel_4kb(pml4_phys: PhysAddr, virt: VirtAddr) -> bool {
 }
 
 /// Linux `clear_soft_dirty`: write-protect the present 4 KiB leaf mapping
-/// `virt` and mark it [`PtFlags::SOFT_CLEAN`]. The caller invalidates the
-/// translation on every CPU before it reports the page as tracked; a store
-/// through a stale writable one until then is as if it came before the clear.
+/// `virt` and mark it [`PtFlags::SOFT_CLEAN`]. Returns whether it was writable.
+/// The caller then invalidates the translation on every CPU before it releases
+/// the region lock: whoever finds a leaf read-only, as fork, takes it that no CPU
+/// writes through it. A store through a stale writable translation until then is
+/// as if it came before the clear.
 ///
 /// # Safety
 /// `pml4_phys` must be identity-reachable (same as `map_4kb`), and a write
@@ -2599,11 +2618,12 @@ pub unsafe fn mark_soft_clean_4kb(pml4_phys: PhysAddr, virt: VirtAddr) -> bool {
             // software looks at the leaf under this root lock in between, and
             // the hardware ignores the mark.
             let atomic = &*(leaf as *mut PageTableEntry as *const AtomicU64);
-            atomic.fetch_and(!PtFlags::WRITABLE.bits(), Ordering::AcqRel);
+            let before = atomic.fetch_and(!PtFlags::WRITABLE.bits(), Ordering::AcqRel);
             atomic.fetch_or(PtFlags::SOFT_CLEAN.bits(), Ordering::AcqRel);
+            before & PtFlags::WRITABLE.bits() != 0
         })
     }
-    .is_some()
+    .unwrap_or(false)
 }
 
 /// Retire the still-clean [`PtFlags::LAZYFREE`] leaves in the run: each such

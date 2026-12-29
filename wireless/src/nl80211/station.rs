@@ -71,7 +71,7 @@ pub(super) struct Wdev {
     pub ps: Option<bool>,
 }
 
-static WDEVS: IrqSafeSpinLock<Vec<Wdev>> = IrqSafeSpinLock::new(Vec::new());
+static WDEVS: SharedRegistryLock<Vec<Wdev>> = SharedRegistryLock::new(Vec::new());
 static NEXT_OWNER_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 fn next_owner_epoch() -> Result<u64, i32> {

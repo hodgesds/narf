@@ -56,6 +56,7 @@ use narf_net::bypass::xdp_buff::XDP_MAX_FRAGS;
 
 // The kernel services, through the OS facade (`crate::os`).
 use crate::os::narf_lib::cpumask::CpuMask;
+use crate::os::narf_lib::sync::with_shared_alloc;
 use crate::os::{narf_driver_runtime, narf_io, narf_net};
 use narf_lib::tcb_arena::TcbArc;
 
@@ -459,21 +460,17 @@ impl AqRxFrame {
             len: f.len,
         };
         let data = seg(&self.head);
-        let frags = self.frags.iter().map(seg).collect();
+        // Another device or CPU returns the frame, in whichever domain.
+        let (frags, mem) = with_shared_alloc(|| {
+            let frags: Vec<XdpFrameSeg> = self.frags.iter().map(seg).collect();
+            (frags, alloc::boxed::Box::new(self))
+        });
         // SAFETY: each segment (and the head's headroom, inside the same
         // `frame_sz` window) lies in a page this frame holds a reference
         // on, which moves into the `xdp_frame`; the ring never reposts a
         // referenced window (`aq_get_rxpages` flips past it), so nothing
         // else touches the bytes until the frame is returned.
-        unsafe {
-            XdpFrameBuf::from_parts(
-                data,
-                frags,
-                info,
-                XdpMemType::PageShared,
-                alloc::boxed::Box::new(self),
-            )
-        }
+        unsafe { XdpFrameBuf::from_parts(data, frags, info, XdpMemType::PageShared, mem) }
     }
 
     /// The frame as `ndo_xdp_xmit` reads an `xdp_frame`: the head and the
@@ -1451,7 +1448,7 @@ impl AqRing {
             for f in &frame.frags {
                 // SAFETY: as above.
                 let b = unsafe { f.page.bytes_mut(f.off, f.len) };
-                xb.frags.push(b, f.len);
+                with_shared_alloc(|| xb.frags.push(b, f.len));
             }
             let act = classifier::bpf_prog_run_xdp(&prog, ctx.iface, &mut xb);
             let nr = xb.nr_frags();

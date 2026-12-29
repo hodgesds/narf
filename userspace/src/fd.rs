@@ -231,12 +231,7 @@ fn next_fasync_waiter_id() -> u64 {
     (FASYNC_WAITER_SEQ.fetch_add(1, Ordering::Relaxed) & ((1u64 << 62) - 1)) | (1u64 << 62)
 }
 
-/// Whether a readiness waiter id is a SIGIO subscription's
-/// ([`next_fasync_waiter_id`]): a provider that keeps Linux's `fasync` list
-/// (`perf_fasync`) tells those from poll and epoll waiters by it.
-pub(crate) fn is_fasync_waiter_id(id: u64) -> bool {
-    id >> 62 == 1
-}
+pub(crate) use narf_filesystem::is_fasync_waiter_id;
 
 impl Drop for OpenFileDescription {
     /// `__fput`. `fcntl(2)`: an OFD lock "is released when the last file
@@ -2767,19 +2762,13 @@ fn release_closed(task: u64, file: ClosedFile) {
 /// A file still open in this task's table or any other task's (a fork or
 /// SCM_RIGHTS sharer) stays bound, and so does one that a kernel service keeps.
 fn release_registration(task: u64, ops: &TcbArc<dyn FileOps>) {
-    let Some(sock) = ops
-        .as_any()
-        .and_then(|ops| ops.downcast_ref::<crate::socket::SocketFile>())
-    else {
-        return;
-    };
     // Unnamed socketpair endpoints have no global registration, so they
     // avoid all alias scans. A duplicated listener remains bound when
     // either descriptor is closed; Arc strong counts also include epoll
     // and ancillary-data references and therefore cannot answer this.
-    if !sock.has_registration() {
+    let Some(sock) = registered(ops) else {
         return;
-    }
+    };
     let own = TABLES[table_shard(task)].tables.lock().get(&task).cloned();
     let has_duplicate = own.is_some_and(|binding| binding.table.lock().contains_ops(ops));
     // `contains_ops` only sees THIS process's descriptors. A fork gives
@@ -2789,6 +2778,30 @@ fn release_registration(task: u64, ops: &TcbArc<dyn FileOps>) {
     if !has_duplicate && !ops_held_by_other_task(task, ops) {
         sock.unregister();
     }
+}
+
+/// The socket behind `ops`, if it holds something globally.
+fn registered(ops: &TcbArc<dyn FileOps>) -> Option<&crate::socket::SocketFile> {
+    let sock = ops.as_any()?.downcast_ref::<crate::socket::SocketFile>()?;
+    sock.has_registration().then_some(sock)
+}
+
+/// [`release_registration`] for the files `left` in a table whose last reference was
+/// that of a lookup. A kernel task does it, as `fput` leaves a file to
+/// `delayed_fput` where it cannot be released at once: the end of a socket may send
+/// and receive, and end a network namespace, which is too much for the stack under a
+/// lookup.
+#[cold]
+#[inline(never)]
+fn release_later(task: u64, left: Vec<TcbArc<dyn FileOps>>) {
+    narf_scheduler::spawn_with_spec(
+        async move {
+            for ops in left {
+                release_registration(task, &ops);
+            }
+        },
+        narf_scheduler::TaskSpec::kernel_any(),
+    );
 }
 
 /// The last kernel service that kept the socket `ops` let go of it: do what the
@@ -2958,7 +2971,17 @@ fn unbind(task_id: u64) -> Option<Arc<TableBinding>> {
 pub fn __test_reset() {
     for shard in TABLES.iter() {
         let removed = core::mem::take(&mut *shard.tables.lock());
-        drop(removed);
+        for binding in removed.into_values() {
+            // The last use of a table releases what is in it, here and now.
+            let table = Arc::into_inner(binding).and_then(|own| Arc::into_inner(own.table));
+            let Some(mut table) = table else {
+                continue;
+            };
+            let task = table.cleanup_task();
+            for ops in table.take_left() {
+                release_registration(task, &ops);
+            }
+        }
     }
 }
 

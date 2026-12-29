@@ -137,8 +137,9 @@ pub struct AqNicInner {
     pub port: u8,
     pub link_status: AqHwLinkStatus,
     pub mc_list: AqMcList,
-    /// `active_vlans[BITS_TO_LONGS(VLAN_N_VID)]`.
-    pub active_vlans: [u64; 64],
+    /// `active_vlans[BITS_TO_LONGS(VLAN_N_VID)]`. In a box, so that a probe
+    /// does not carry it on its stack.
+    pub active_vlans: Box<[u64; 64]>,
     pub msix_entry_mask: u32,
     pub irqvecs: u32,
     pub msg_enable: u32,
@@ -443,7 +444,7 @@ impl AqNicInner {
             port: 0,
             link_status: AqHwLinkStatus::default(),
             mc_list: AqMcList::default(),
-            active_vlans: [0; 64],
+            active_vlans: Box::new([0; 64]),
             msix_entry_mask: 0,
             irqvecs,
             msg_enable: 0,

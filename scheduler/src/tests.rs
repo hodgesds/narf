@@ -425,6 +425,8 @@ fn smoke_scheduler_reader_on_woken_cpu_holds_grace_period() -> TestResult {
     fn wait_for(ns: u64, mut done: impl FnMut() -> bool) -> bool {
         let deadline = narf_time::now_cycles().saturating_add(narf_time::ns_to_cycles(ns));
         loop {
+            // This CPU may run masked, and a peer may wait for its answer.
+            narf_lib::sync::service_masked_spin();
             if done() {
                 return true;
             }
@@ -549,6 +551,7 @@ fn smoke_scheduler_guards_count_on_the_cpu_a_moved_task_runs_on() -> TestResult 
         while !done() {
             // The workers' grace periods wait for this CPU, too.
             narf_rcu::report_quiescent();
+            narf_lib::sync::service_masked_spin();
             if narf_time::monotonic_ns() >= deadline {
                 return false;
             }

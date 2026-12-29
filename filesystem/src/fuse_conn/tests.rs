@@ -1504,7 +1504,7 @@ fn smoke_fs_fuse_tells_a_server_what_it_asked_for() -> TestResult {
             .and_then(|fuse| fuse.get_child("connections"))
             .and_then(|all| all.get_child(&alloc::format!("{}", conn.connection_id())))
             .ok_or("no connection in sysfs")?;
-        let read = || conn.read_message(1 << 21, &mut |_| Ok(()));
+        let read = || conn.read_message(1 << 21, &mut |_, _| Ok(()));
         check(
             matches!(node.attr_store("abort", b"1\n"), Some(Ok(())))
                 && read() == Err(FsError::ConnectionAborted),

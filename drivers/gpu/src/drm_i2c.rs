@@ -138,7 +138,8 @@ impl I2cBus for GraphicsBus {
         });
         let reads: Vec<bool> =
             with_shared_alloc(|| ops.iter().map(|op| matches!(op, I2cOp::Read(_))).collect());
-        let bus: Arc<dyn I2cBus> = Arc::clone(&self.bus);
+        // Borrowed: a clone would write the driver's own memory from here.
+        let bus = &**self.bus;
         let (result, messages) = DomainTask::new(
             async move {
                 let mut ops: Vec<I2cOp<'_>> = messages
@@ -177,7 +178,8 @@ impl I2cBus for GraphicsBus {
                 })
                 .collect()
         });
-        let bus: Arc<dyn I2cBus> = Arc::clone(&self.bus);
+        // Borrowed: a clone would write the driver's own memory from here.
+        let bus = &**self.bus;
         let (result, messages) = DomainTask::new(
             async move {
                 let mut msgs: Vec<I2cMsg<'_>> = messages

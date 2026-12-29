@@ -6,10 +6,10 @@
 //! `DomainPrimitive` trait.
 //!
 //! PKS gates supervisor accesses through IA32_PKRS: each of the 16
-//! protection-key domains has a 2-bit rights field (bit 2n = WD, bit
-//! 2n+1 = AD). A PTE's PK field (bits 59–62) selects which domain a
-//! page belongs to; the PKRS rights for that domain determine whether
-//! the access is allowed.
+//! protection-key domains has a 2-bit rights field (bit 2n = AD, bit
+//! 2n+1 = WD, as in PKRU: Linux `PKRU_AD_BIT`, `PKRU_WD_BIT`). A PTE's
+//! PK field (bits 59–62) selects which domain a page belongs to; the
+//! PKRS rights for that domain determine whether the access is allowed.
 //!
 //! Stage 2 invariants this module upholds:
 //!   - CR4.PKS is set (the caller verified CPUID first and flipped the
@@ -76,13 +76,13 @@ impl DomainRights {
     };
 
     const fn encode(self) -> u64 {
-        (self.no_write as u64) | ((self.no_access as u64) << 1)
+        (self.no_access as u64) | ((self.no_write as u64) << 1)
     }
 
     const fn decode(bits: u64) -> Self {
         Self {
-            no_write: bits & 0b01 != 0,
-            no_access: bits & 0b10 != 0,
+            no_write: bits & 0b10 != 0,
+            no_access: bits & 0b01 != 0,
         }
     }
 }
@@ -230,10 +230,10 @@ pub const fn pkrs_for_irq(domain: u8) -> u64 {
 /// delivery under it.
 #[inline]
 pub const fn pkrs_for_frame_closed(domain: u8) -> u64 {
-    // Deny all, allow `domain`, then set only WD (bit 2*15) for the
-    // TCB key: reads allowed, writes fault.
+    // Deny all, allow `domain`, then leave only WD (bit 2*15 + 1) for
+    // the TCB key: reads allowed, writes fault.
     let mut pkrs = pkrs_for_keys(1u16 << (domain & 0xF));
-    pkrs &= !(0b10u64 << (2 * FRAME_TCB_KEY as u32));
+    pkrs &= !(0b01u64 << (2 * FRAME_TCB_KEY as u32));
     pkrs
 }
 
@@ -251,12 +251,12 @@ pub const fn pkrs_for_frame_closed(domain: u8) -> u64 {
 /// memory audited into an explicit scope first.
 #[inline]
 pub const fn pkrs_for_trap_entry(saved: u64) -> u64 {
-    // AD bits are the odd bits. A denied key contributes AD|WD to
+    // AD bits are the even bits. A denied key contributes AD|WD to
     // the result; an allowed key contributes nothing (read-write,
     // so a read-only TCB key in a closed scope becomes writable
     // for the handler, which is the point of the switch).
-    let ad = saved & 0xAAAA_AAAA;
-    let mut pkrs = ad | (ad >> 1);
+    let ad = saved & 0x5555_5555;
+    let mut pkrs = ad | (ad << 1);
     pkrs &= !(0b11u64 << (2 * FRAME_KEY as u32));
     pkrs &= !(0b11u64 << (2 * FRAME_TCB_KEY as u32));
     pkrs
@@ -530,6 +530,14 @@ mod tests {
         {
             return TestResult::Fail("closed scope is not domain RW + TCB RO");
         }
+        // The bits as the CPU has them: AD is the lower one of a key, WD
+        // the upper one. Read-only is WD alone.
+        if closed >> (2 * FRAME_TCB_KEY as u32) != 0b10
+            || DomainRights::READ_ONLY.encode() != 0b10
+            || DomainRights::DENY_ALL.encode() != 0b11
+        {
+            return TestResult::Fail("read-only is not write-disable alone");
+        }
         // Trap entry over all-allow FRAME context is unchanged.
         if pkrs_for_trap_entry(pkrs_for_neutral_frame()) != pkrs_for_neutral_frame() {
             return TestResult::Fail("trap entry over all-allow changed rights");
@@ -548,8 +556,8 @@ mod tests {
         // A read-only interrupted key becomes read-write for the
         // handler; a denied key stays denied.
         let mut ro = pkrs_for_trap();
-        ro |= 0b01 << (2 * 9); // key 9 read-only, rest as trap
-        ro &= !(0b10 << (2 * 9));
+        ro |= 0b10 << (2 * 9); // key 9 read-only, rest as trap
+        ro &= !(0b01 << (2 * 9));
         if rights(pkrs_for_trap_entry(ro), 9) != DomainRights::ALLOW_ALL
             || rights(pkrs_for_trap_entry(ro), 10) != DomainRights::DENY_ALL
         {

@@ -141,6 +141,7 @@ fn deadline_fn(_: WorkRef) {
 }
 
 fn gc_fn(_: WorkRef) {
+    let _stack = crate::crossing::into_stack();
     let now = monotonic_ns();
     let neighbours_left = super::ndp::gc_pass(now);
     let routes_left = super::route::age_tick(now);

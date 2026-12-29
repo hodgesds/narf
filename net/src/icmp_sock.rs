@@ -272,6 +272,7 @@ impl IcmpEchoSocket {
                 return;
             }
             rx.rmem += reply.truesize();
+            narf_memory::debug_assert_shared(reply.message.as_slice());
             rx.replies.push_back(reply);
             self.sync_readiness(&rx);
         }

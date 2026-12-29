@@ -2262,6 +2262,7 @@ mod tests {
             rx_checksum: true,
             max_tso_bytes: 65536,
             vlan_insert: true,
+            ..crate::OffloadCapabilities::NONE
         };
         crate::iface::set_offloads(&name.0, caps);
         let mut b = alloc::vec![0;40];

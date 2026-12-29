@@ -13,8 +13,11 @@
 //   forking   fork + waitpid
 //   spin      pure user-space compute (delivery on interrupt return)
 //
-// Every case runs in its own child with a timeout (SIGALRM reports the stuck
-// case), both right after the workers are created and after they settle.
+// Every case runs in its own child, both right after the workers are created
+// and after they settle. SIGALRM looks every 20 seconds and reports the case
+// when no seteuid() call has returned since its last look. An emulated CPU can
+// need longer than that for all the calls: QEMU flushes the TLB at every write
+// of the supervisor protection keys, so each crossing between domains is dear.
 // Success token "setxid-busy-ok".
 #define _GNU_SOURCE
 #include <fcntl.h>
@@ -29,6 +32,7 @@
 
 #define NWORKER 3
 #define CALLS 400
+#define STUCK_AFTER 20 // seconds without a finished call
 
 static void w(const char *m) { write(1, m, strlen(m)); }
 
@@ -38,6 +42,12 @@ static volatile int calls_done;
 
 static void on_alarm(int sig) {
     (void)sig;
+    static int seen;
+    if (calls_done != seen) {
+        seen = calls_done;
+        alarm(STUCK_AFTER);
+        return;
+    }
     char buf[96];
     int n = snprintf(buf, sizeof buf, "setxid-busy-fail: hung in case %s after %d seteuid calls\n",
                      phase, calls_done);
@@ -136,7 +146,7 @@ static int in_child(const char *name, void *(*fn)(void *), int settle_ms) {
     pid_t pid = fork();
     if (pid == 0) {
         signal(SIGALRM, on_alarm);
-        alarm(20);
+        alarm(STUCK_AFTER);
         _exit(run_case(name, fn, settle_ms));
     }
     int status = 0;

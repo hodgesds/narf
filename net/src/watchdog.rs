@@ -122,13 +122,14 @@ fn watchdog_timer_fn(r: TimerRef) {
 
 /// The reset task: `ndo_tx_timeout`'s recovery in task context.
 fn watchdog_work_fn(r: WorkRef) {
+    let _stack = crate::crossing::into_stack();
     // SAFETY: only watchdogs use this work; the queued work held this
     // strong reference.
     let inner = unsafe { Arc::from_raw(from_work(r)) };
     if let Some(dev) = inner.dev.upgrade() {
         // The rings and tables of the reset device are used by every task that
         // transmits: shared memory, as when `ethtool` resets it.
-        narf_lib::sync::with_shared_alloc(|| dev.tx_timeout());
+        dev.tx_timeout();
     }
 }
 

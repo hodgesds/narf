@@ -1036,6 +1036,7 @@ fn smoke_sysfs_net_boot_add_uses_canonical_device_paths() -> TestResult {
             },
         ];
         let mut second = devices[1].clone();
+        second.key = "eth1".to_string();
         second.name = "eth1".to_string();
         second.ifindex = 3;
         second.mac[5] = 0x57;

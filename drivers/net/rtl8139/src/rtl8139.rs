@@ -1209,7 +1209,7 @@ mod tests {
             };
             FIXTURE_MMIO.store(csr.virt, Ordering::Release);
             if !FIXTURE_PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
-                narf_scheduler::sleep_pumps::register_nested_only(fixture_pump);
+                narf_scheduler::sleep_pumps::register_device_model(fixture_pump);
             }
             // Reset state: every TSD reads 0x2000 (TxHostOwns), so
             // the first post finds its slot free at once.

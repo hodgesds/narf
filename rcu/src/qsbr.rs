@@ -946,7 +946,11 @@ impl OffloadQueue {
     /// Every node's grace period must have elapsed. Ownership transfers to
     /// this queue.
     pub(super) unsafe fn push(&self, chain: Chain) {
-        let mut ready = self.ready.lock();
+        self.append(&mut self.ready.lock(), chain);
+    }
+
+    /// [`Self::push`] for the holder of the lock of `ready`, which is this queue's.
+    fn append(&self, ready: &mut Ready, chain: Chain) {
         ready.chain.append(chain);
         self.len.store(ready.chain.len, Ordering::Release);
     }
@@ -975,9 +979,8 @@ impl OffloadQueue {
         let mut ready = self.ready.lock();
         if !ready.chain.is_empty() {
             self.len.store(0, Ordering::Release);
-            // SAFETY: they were on a queue of ready entries, and now on no
-            // other.
-            unsafe { to.push(ready.chain.take()) };
+            // They were on a queue of ready entries, and now are on no other.
+            to.append(&mut to.ready.lock_nested(1), ready.chain.take());
         }
     }
 

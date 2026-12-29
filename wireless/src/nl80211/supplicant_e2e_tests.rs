@@ -960,7 +960,7 @@ fn rfkill_register(name: &str) -> usize {
     names.len() - 1
 }
 fn rfkill_unregister(_: usize) {}
-fn rfkill_set_hard(_: usize, _: bool) {}
+fn rfkill_set_hard(_: usize, _: bool, _: u8) {}
 
 /// The SAE station's wiphy is one rfkill radio. Soft-blocked, the
 /// supplicant's CONNECT and TRIGGER_SCAN are -ERFKILL (its interfaces are

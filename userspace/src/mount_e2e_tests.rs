@@ -2970,10 +2970,10 @@ kernel_test_in!(
 // returned to the pool (the exact hazard `poll_io_to_completion` was
 // introduced for, and which the PT_INTERP read already uses).
 //
-// Fixture: a filesystem whose file read yields Pending ~6M times before
-// completing — more than poll_blocking's budget, far under
-// poll_io_to_completion's. The exec must reach ELF validation (junk
-// bytes → InvalidOp), NOT fail the read with EIO.
+// Fixture: a filesystem whose file read yields Pending more often than
+// poll_blocking's budget, which the test lowers so that it takes no
+// minutes, and far under poll_io_to_completion's. The exec must reach
+// ELF validation (junk bytes → InvalidOp), NOT fail the read with EIO.
 fn smoke_execve_image_read_survives_slow_backing_store() -> TestResult {
     use alloc::boxed::Box;
     use narf_filesystem::{
@@ -2999,9 +2999,10 @@ fn smoke_execve_image_read_survives_slow_backing_store() -> TestResult {
         }
     }
 
-    // More polls than poll_blocking's 4M budget; trivially inside
-    // poll_io_to_completion's 2G backstop.
-    const SLOW_READ_PENDS: u64 = 6_000_000;
+    // poll_blocking's budget here, and more polls than that; trivially
+    // inside poll_io_to_completion's 2G backstop.
+    const BUDGET: u64 = 10_000;
+    const SLOW_READ_PENDS: u64 = 15_000;
 
     struct SlowFile {
         data: Vec<u8>,
@@ -3097,7 +3098,9 @@ fn smoke_execve_image_read_survives_slow_backing_store() -> TestResult {
         },
         ret: None,
     };
+    let budget = crate::handlers::FALLBACK_POLLS.swap(BUDGET, Ordering::Relaxed);
     crate::handlers::sys_execve(&mut ectx);
+    crate::handlers::FALLBACK_POLLS.store(budget, Ordering::Relaxed);
     let _ = unmount_for_test(TARGET);
 
     match ectx.ret {

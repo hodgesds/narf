@@ -667,7 +667,9 @@ fn packet_getname(sock: &PacketSock, spkt: bool) -> SockAddr {
     body.extend_from_slice(&hatype.to_ne_bytes());
     body.push(0); // sll_pkttype
     body.push(halen);
-    body.extend_from_slice(&dev_addr[..usize::from(halen)]);
+    let mut dev_addr = Vec::from(dev_addr);
+    dev_addr.resize(usize::from(halen), 0);
+    body.extend_from_slice(&dev_addr);
     SockAddr {
         family: AF_PACKET,
         body,

@@ -193,6 +193,7 @@ const OFFLOADS: OffloadCapabilities = OffloadCapabilities {
     rx_checksum: true,
     max_tso_bytes: MAX_TSO as u32,
     vlan_insert: true,
+    ..OffloadCapabilities::NONE
 };
 
 pub use crate::protocol::IgcError;

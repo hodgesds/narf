@@ -365,9 +365,9 @@ mod radio {
     pub const GPS: u32 = 3;
 }
 
-/// rfkill-core indices for the four HP radios, once registered.
-static RFKILL_IDX: narf_lib::sync::IrqSafeSpinLock<Option<[usize; 4]>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+/// rfkill-core indices of the HP radios that are registered.
+static RFKILL_IDX: narf_lib::sync::IrqSafeSpinLock<[Option<usize>; 4]> =
+    narf_lib::sync::IrqSafeSpinLock::new([None; 4]);
 
 fn rfkill_set_block(radio_id: u32, blocked: bool) -> bool {
     // Reference: `hp_wmi_set_block` — the write word is
@@ -396,36 +396,42 @@ fn set_block_gps(blocked: bool) -> bool {
     rfkill_set_block(radio::GPS, blocked)
 }
 
-/// Register the four HP radios with the rfkill core (idempotent).
-fn ensure_rfkill_registered() -> [usize; 4] {
-    if let Some(idx) = *RFKILL_IDX.lock() {
-        return idx;
-    }
-    use crate::rfkill::{register_radio, RadioType};
-    let idx = [
-        register_radio("hp-wifi", RadioType::Wlan, Some(set_block_wifi)),
-        register_radio(
-            "hp-bluetooth",
-            RadioType::Bluetooth,
-            Some(set_block_bluetooth),
-        ),
-        register_radio("hp-wwan", RadioType::Wwan, Some(set_block_wwan)),
-        register_radio("hp-gps", RadioType::Gps, Some(set_block_gps)),
+/// Register radio `radio_id`, which the firmware has just reported, if it is
+/// not registered yet: the firmware keeps the soft block
+/// (`rfkill_init_sw_state`, `rfkill_set_hw_state` and `rfkill_register` in
+/// `hp_wmi_rfkill_setup` and `hp_wmi_rfkill2_setup`).
+fn ensure_radio_registered(radio_id: u32, power: RadioPower) {
+    use crate::rfkill::{register_persistent_radio, RadioType, SetBlockFn};
+    const RADIOS: [(&str, RadioType, SetBlockFn); 4] = [
+        ("hp-wifi", RadioType::Wlan, set_block_wifi),
+        ("hp-bluetooth", RadioType::Bluetooth, set_block_bluetooth),
+        ("hp-wwan", RadioType::Wwan, set_block_wwan),
+        ("hp-gps", RadioType::Gps, set_block_gps),
     ];
-    *RFKILL_IDX.lock() = Some(idx);
-    idx
+    let slot = radio_id as usize;
+    if RFKILL_IDX.lock()[slot].is_some() {
+        return;
+    }
+    let (name, rtype, set_block) = RADIOS[slot];
+    let idx = register_persistent_radio(name, rtype, Some(set_block), power.into());
+    RFKILL_IDX.lock()[slot] = Some(idx);
 }
 
-/// Push one radio's decoded power state into the rfkill core and
-/// the legacy summary cache.
-fn publish_radio_power(idx: [usize; 4], radio_id: u32, power: RadioPower) {
-    crate::rfkill::update_state(
-        idx[radio_id as usize],
-        crate::rfkill::RadioState {
+impl From<RadioPower> for crate::rfkill::RadioState {
+    fn from(power: RadioPower) -> Self {
+        Self {
             soft_blocked: power.sw_blocked,
             hard_blocked: power.hw_blocked,
-        },
-    );
+        }
+    }
+}
+
+/// Push one radio's decoded power state into the rfkill core.
+fn publish_radio_power(radio_id: u32, power: RadioPower) {
+    let idx = RFKILL_IDX.lock()[radio_id as usize];
+    if let Some(idx) = idx {
+        crate::rfkill::update_state(idx, power.into());
+    }
 }
 
 /// Refresh radio state from the rfkill1 wireless word and publish
@@ -435,9 +441,13 @@ pub fn refresh_wireless() -> bool {
         Ok(w) => w,
         Err(_) => return false,
     };
-    let idx = ensure_rfkill_registered();
-    for r in 0..4 {
-        publish_radio_power(idx, r, decode_radio_power(word, r));
+    // `hp_wmi_rfkill_setup`: the word's first bits say which radios there are.
+    for r in [radio::WIFI, radio::BLUETOOTH, radio::WWAN] {
+        let power = decode_radio_power(word, r);
+        if word & (1 << r) != 0 {
+            ensure_radio_registered(r, power);
+        }
+        publish_radio_power(r, power);
     }
     if let Some(s) = decode_wireless_state(&word.to_le_bytes()) {
         *WIRELESS_STATE.lock() = s;
@@ -514,11 +524,13 @@ pub fn refresh_rfkill2() -> Result<usize, HpWmiError> {
     let mut buf = [0u8; 128];
     perform_query(HpWmiCommand::Wireless2, HpWmiVerb::Read, &[0], &mut buf)?;
     let devices = decode_rfkill2_state(&buf).ok_or(HpWmiError::BadReply)?;
-    let idx = ensure_rfkill_registered();
     let mut published = 0;
     for dev in &devices {
-        if (dev.radio_type as usize) < idx.len() {
-            publish_radio_power(idx, dev.radio_type as u32, dev.power_state());
+        let radio_id = u32::from(dev.radio_type);
+        // `hp_wmi_rfkill2_setup` skips other types and empty entries.
+        if radio_id <= radio::GPS && dev.vendor_id != 0 {
+            ensure_radio_registered(radio_id, dev.power_state());
+            publish_radio_power(radio_id, dev.power_state());
             published += 1;
         }
     }
@@ -892,8 +904,8 @@ pub fn init() {
     if BIOS_FOUND.load(Ordering::Acquire) {
         // Radios + profile backend exist only where the BIOS GUID
         // (the query surface) does. Initial radio state comes from
-        // the firmware refresh, not from a guessed default.
-        ensure_rfkill_registered();
+        // the firmware refresh, not from a guessed default; a radio
+        // that the firmware does not report is not registered.
         if refresh_rfkill2().is_err() {
             refresh_wireless();
         }
@@ -912,7 +924,7 @@ pub fn __test_reset() {
     EVENT_COUNT.store(0, Ordering::Relaxed);
     BIOS_FOUND.store(false, Ordering::Relaxed);
     THERMAL_PROFILE.store(0, Ordering::Relaxed);
-    *RFKILL_IDX.lock() = None;
+    *RFKILL_IDX.lock() = [None; 4];
     *WIRELESS_STATE.lock() = WirelessState {
         wifi: true,
         bluetooth: true,

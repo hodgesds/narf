@@ -169,6 +169,17 @@ impl narf_filesystem::NetNs for CallerNetNs {
     }
 }
 
+/// The live network namespace that the network stack calls `id`, which is 0 for
+/// the initial one.
+#[cfg(feature = "container")]
+fn net_ns_of_stack(id: u64) -> Option<Arc<crate::namespaces::NetNamespace>> {
+    if id == 0 {
+        return Some(crate::namespaces::initial_net_ns().clone());
+    }
+    let live = crate::namespaces::ns_tree_lookup_object(id)?;
+    live.object.into_any_arc().downcast().ok()
+}
+
 pub(super) struct DeviceIoctlContext {
     nonblocking: bool,
     /// The call came through an entry point of the i386 ABI.
@@ -368,6 +379,24 @@ impl narf_filesystem::IoctlContext for DeviceIoctlContext {
             #[cfg(feature = "container")]
             ns: crate::namespaces::current_net_ns(current_task_id()),
         }))
+    }
+    #[cfg(feature = "container")]
+    fn net_ns_by_id(&self, id: u64) -> Option<Arc<dyn narf_filesystem::NetNs>> {
+        let ns = match id {
+            0 => None,
+            id => Some(net_ns_of_stack(id)?),
+        };
+        Some(Arc::new(CallerNetNs { ns }))
+    }
+    #[cfg(not(feature = "container"))]
+    fn net_ns_by_id(&self, id: u64) -> Option<Arc<dyn narf_filesystem::NetNs>> {
+        (id == 0).then(|| Arc::new(CallerNetNs {}) as Arc<dyn narf_filesystem::NetNs>)
+    }
+    #[cfg(feature = "container")]
+    fn install_net_ns(&self, id: u64) -> Result<i32, narf_filesystem::FsError> {
+        let ns = net_ns_of_stack(id).ok_or(narf_filesystem::FsError::NoDevice)?;
+        let held = crate::namespaces::HeldNs::Net(ns);
+        self.install_file(crate::namespaces::NsFd::new(held), true)
     }
     fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool {
         inode_owner_or_capable(current_task_id(), uid, gid)

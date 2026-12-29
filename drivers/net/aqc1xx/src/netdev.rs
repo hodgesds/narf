@@ -1571,6 +1571,7 @@ pub fn aq_ndev_offloads(features: u64) -> narf_net::OffloadCapabilities {
             0
         },
         vlan_insert: features & netif_f::HW_VLAN_CTAG_TX != 0,
+        ..narf_net::OffloadCapabilities::NONE
     }
 }
 

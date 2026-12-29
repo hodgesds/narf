@@ -8,7 +8,7 @@
 //! behave exactly as the SDM describes: `CPUID(7,0).ECX[31]` gates
 //! `CR4.PKS` (bit 24 — not `CR4.PKE`, bit 22, which is the user-mode
 //! PKU gate), `IA32_PKRS` (MSR `0x6E1`) carries two rights bits
-//! (WD, AD) for each of the 16 keys selected by PTE bits 59..=62,
+//! (AD, WD) for each of the 16 keys selected by PTE bits 59..=62,
 //! a denied supervisor access raises `#PF` with `PF_PK` (error-code
 //! bit 5) set on a present page, and the register is per-logical-
 //! processor, so every AP must mirror the BSP's enable before its
@@ -1056,7 +1056,7 @@ mod imp {
         // relies on for the TCB key (readable so the CPU can
         // deliver a trap, not writable). With only WD set for the
         // owner key, reads succeed and writes refuse with PF_PK.
-        let wd_only = pks::pkrs_for_irq(OWNER.raw()) | (0b01u64 << (2 * OWNER.raw() as u32));
+        let wd_only = pks::pkrs_for_irq(OWNER.raw()) | (0b10u64 << (2 * OWNER.raw() as u32));
         // SAFETY: PKS active; FRAME/TCB allowed by `pkrs_for_irq`.
         unsafe { pks::restore(pks::SavedPkrs(wd_only)) };
         let wd_read = probe_access(owner_word, false);

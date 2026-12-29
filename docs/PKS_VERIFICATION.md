@@ -18,8 +18,8 @@ Supervisor protection keys (PKS) are the x86_64 domain enforcer
 - `CR4.PKS` (bit 24) enables the feature. This is not `CR4.PKE`
   (bit 22), which gates user-mode PKU/`PKRU`; the kernel sets both
   independently, each on its own CPUID bit.
-- `IA32_PKRS` (MSR `0x6E1`) holds two rights bits per key — WD
-  (write-disable) and AD (access-disable) — for 16 keys. PTE bits
+- `IA32_PKRS` (MSR `0x6E1`) holds two rights bits per key — AD
+  (access-disable, the lower one) and WD (write-disable) — for 16 keys. PTE bits
   59..=62 select the key a supervisor page belongs to. Key 0 is
   FRAME (ordinary kernel memory), key 15 is reclaimed as
   `FRAME_TCB` (IDT, GDT/TSS blocks, guarded trap stacks), keys

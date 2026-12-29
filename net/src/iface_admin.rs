@@ -100,6 +100,7 @@ impl OpenStopEvent {
 /// The snapshot is an identity fence; trusted driver binding and current
 /// device authority remain independent preconditions.
 pub fn set_open_stop_target(expected: &NetIfaceSnapshot, target: Arc<dyn OpenStopTarget>) -> bool {
+    narf_memory::debug_assert_shared(&*target);
     let mut guard = IFACES.lock();
     let Some(entry) = guard.as_mut().and_then(|entries| {
         entries.iter_mut().find(|entry| {

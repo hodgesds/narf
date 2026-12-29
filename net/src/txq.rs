@@ -97,7 +97,7 @@ use narf_lib::tcb_arena::{TcbBox, TcbDeque, TcbString};
 use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbArc;
 use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
@@ -350,18 +350,20 @@ pub(crate) struct QdiscSkb {
 }
 
 /// `qdisc_pkt_len_segs_init`: the bytes and packets a qdisc counts for a
-/// frame. A TSO frame counts one packet per segment (`gso_segs`), and each
-/// segment after the first adds the headers it repeats on the wire.
+/// frame. A frame that the device cuts, of TCP or of UDP, counts one packet per
+/// segment (`gso_segs`), and each segment after the first adds the headers it
+/// repeats on the wire.
 pub(crate) fn qdisc_pkt_len_segs(frame: &[u8], meta: &crate::TxMeta) -> (u32, u32) {
     let len = frame.len() as u32;
-    let Some(mss) = meta.tso_mss.filter(|m| *m != 0) else {
+    let gso = match meta.tso_mss {
+        Some(_) => crate::gso::Offload::of_tx(frame, meta).ok(),
+        None => None,
+    };
+    let Some(gso) = gso.and_then(|offload| offload.gso) else {
         return (len, 1);
     };
-    let Some(hdr) = crate::gso::tcp_header_len(frame) else {
-        return (len, 1);
-    };
-    let segs = (frame.len() - hdr).div_ceil(usize::from(mss)).max(1) as u32;
-    (len + (segs - 1) * hdr as u32, segs)
+    let segs = (frame.len() - gso.hdr_len).div_ceil(usize::from(gso.size)) as u32;
+    (len + (segs - 1) * gso.hdr_len as u32, segs)
 }
 
 /// `psched_mtu`: `dev->mtu + dev->hard_header_len`; the snapshot carries no
@@ -519,7 +521,8 @@ impl TxQueue {
             .clamp(stop_thrs, usable);
         // A queue registered from a module/driver domain is locked
         // from syscall and DRIVER_0 TX alike; its lists/qdisc state
-        // live in TCB-arena containers.
+        // live in TCB-arena containers, and the queue itself is shared.
+        let _stack = crate::crossing::into_stack();
         TcbArc::new_cyclic(|me| Self {
             geometry,
             stop_thrs,
@@ -761,6 +764,7 @@ impl TxQueue {
     /// runs the qdisc (`net_tx_action` → `qdisc_run`), then resumes
     /// connections, which transmit. Returns the connections resumed.
     pub fn run_wakeups(&self) -> usize {
+        let _stack = crate::crossing::into_stack();
         if !self.wake_pending.swap(false, Ordering::SeqCst) {
             return 0;
         }
@@ -1813,8 +1817,8 @@ fn net_tx_action_work(r: WorkRef) {
         .position(|o| core::ptr::eq(&o.work, r.as_ptr()))
     {
         // Packet taps queue copies on sockets, and a software device hands the
-        // frame back to the stack: shared memory, as when a task transmits.
-        with_shared_alloc(|| net_tx_action(cpu));
+        // frame back to the stack: it opens the window for shared memory.
+        net_tx_action(cpu);
     }
 }
 
@@ -1823,6 +1827,7 @@ fn net_tx_action_work(r: WorkRef) {
 /// (`qdisc_run`); a deactivated one is only unlisted. A qdisc that cannot
 /// finish schedules itself again (`qdisc_run_end`).
 pub fn net_tx_action(cpu: usize) {
+    let _stack = crate::crossing::into_stack();
     let Some(out) = OUTPUT_QUEUES.get(cpu) else {
         return;
     };
@@ -1918,6 +1923,7 @@ pub fn linkwatch_do_dev(dev: &crate::iface::NetIfaceSnapshot) {
 /// A driver installed or replaced its transmit-queue contract: an up
 /// device's new queues take the state the link watch gave the device.
 pub fn linkwatch_attach(dev: &crate::iface::NetIfaceSnapshot) {
+    let _stack = crate::crossing::into_stack();
     linkwatch_do_dev(dev);
 }
 
@@ -2005,6 +2011,7 @@ pub fn root_qdisc_id(driver: &TcbArc<dyn TxBackpressure>) -> &'static str {
 /// `tx_queue_len`; frames past the new length are freed, the newest first
 /// (`ptr_ring_resize`).
 pub fn dev_qdisc_change_tx_queue_len(dev: &crate::iface::NetIfaceSnapshot) {
+    let _stack = crate::crossing::into_stack();
     for_each_tx_queue(dev, |q| {
         if q.qdisc_kind() != QdiscKind::PfifoFast {
             return;
@@ -2256,6 +2263,7 @@ fn tx_pool_grow_work(_: WorkRef) {
 
 /// Grow every pool waiting; the buffers added.
 pub fn tx_pool_grow_run() -> usize {
+    let _stack = crate::crossing::into_stack();
     let pools = core::mem::replace(&mut *POOL_GROW.lock(), [const { None }; MAX_POOL_GROW]);
     let mut added = 0;
     for pool in pools.into_iter().flatten() {

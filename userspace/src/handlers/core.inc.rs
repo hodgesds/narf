@@ -241,8 +241,8 @@ struct WakerShard {
     pending: alloc::collections::BTreeSet<u64>,
 }
 
-static IO_WAKERS: [narf_lib::sync::IrqSafeSpinLock<Option<WakerShard>>; WAKE_SHARDS] =
-    [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; WAKE_SHARDS];
+static IO_WAKERS: [narf_lib::sync::SharedRegistryLock<Option<WakerShard>>; WAKE_SHARDS] =
+    [const { narf_lib::sync::SharedRegistryLock::new(None) }; WAKE_SHARDS];
 
 pub fn io_waker_init() {
     for shard in IO_WAKERS.iter() {
@@ -287,9 +287,9 @@ pub(crate) fn io_waiters_registered() -> bool {
 // (`epoll_park_gen`) covers the check→park race, so targeting can't
 // strand a parked task.
 #[allow(clippy::type_complexity)]
-static TCB_OWNER: [narf_lib::sync::IrqSafeSpinLock<
+static TCB_OWNER: [narf_lib::sync::SharedRegistryLock<
     Option<alloc::collections::BTreeMap<u32, u64>>,
->; WAKE_SHARDS] = [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; WAKE_SHARDS];
+>; WAKE_SHARDS] = [const { narf_lib::sync::SharedRegistryLock::new(None) }; WAKE_SHARDS];
 
 /// Record that `task_id` owns the socket backed by kernel `tcb_id`.
 pub fn set_tcb_owner(tcb_id: u32, task_id: u64) {
@@ -304,9 +304,9 @@ pub fn set_tcb_owner(tcb_id: u32, task_id: u64) {
 /// accept, connect) and dropped with [`clear_tcb_owner`] on close, so a TCB
 /// that outlives its socket (FIN_WAIT, TIME_WAIT) reports 0/0 as on Linux.
 #[allow(clippy::type_complexity)]
-static TCB_SOCKET: [narf_lib::sync::IrqSafeSpinLock<
+static TCB_SOCKET: [narf_lib::sync::SharedRegistryLock<
     Option<alloc::collections::BTreeMap<u32, (u32, u64)>>,
->; WAKE_SHARDS] = [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; WAKE_SHARDS];
+>; WAKE_SHARDS] = [const { narf_lib::sync::SharedRegistryLock::new(None) }; WAKE_SHARDS];
 
 /// Record the socket identity `(uid, inode)` backed by kernel `tcb_id`.
 pub fn set_tcb_socket(tcb_id: u32, uid: u32, inode: u64) {
@@ -361,9 +361,9 @@ fn tcb_owner(tcb_id: u32) -> Option<u64> {
 /// Populated lazily by [`tcb_cell`] the first time a socket arms/polls; dropped
 /// by [`clear_tcb_owner`].
 #[allow(clippy::type_complexity)]
-static TCB_CELL: [narf_lib::sync::IrqSafeSpinLock<
+static TCB_CELL: [narf_lib::sync::SharedRegistryLock<
     Option<alloc::collections::BTreeMap<u32, alloc::sync::Arc<narf_lib::readiness::Readiness>>>,
->; WAKE_SHARDS] = [const { narf_lib::sync::IrqSafeSpinLock::new(None) }; WAKE_SHARDS];
+>; WAKE_SHARDS] = [const { narf_lib::sync::SharedRegistryLock::new(None) }; WAKE_SHARDS];
 
 /// Get-or-create the durable readiness cell for `tcb_id`. Its initial
 /// `POLL_OUT` level follows the live TCP send-buffer capacity; a full buffer
@@ -427,6 +427,17 @@ pub fn register_io_waiter(task_id: u64, waker: core::task::Waker) -> bool {
         }
     }
     false
+}
+
+/// Test-only: whether every domain can read the wake that is latched for
+/// `task_id`; `None` without one.
+#[doc(hidden)]
+pub fn __io_wake_latch_is_shared(task_id: u64) -> Option<bool> {
+    let g = IO_WAKERS[io_waker_shard(task_id)].lock();
+    g.as_ref()?
+        .pending
+        .get(&task_id)
+        .map(narf_memory::is_shared::<u64>)
 }
 
 /// Remove `task_id`'s I/O waker without firing it (the task woke for
@@ -1028,6 +1039,11 @@ fn note_fallback_wait(caller: &core::panic::Location<'_>) {
     );
 }
 
+/// How often [`poll_blocking`] polls where no task can park. A test sets it for a
+/// future that takes longer.
+pub(crate) static FALLBACK_POLLS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(4_000_000);
+
 /// Drive a filesystem Future to completion inside a synchronous syscall.
 /// `Pending` parks a stackful user task until the future's registered waker
 /// fires. Outside that execution model, retain a bounded spin-pump solely for
@@ -1061,7 +1077,7 @@ pub(crate) fn poll_blocking<F: core::future::Future>(mut fut: F) -> Option<F::Ou
                 sleep_pumps::run();
                 core::hint::spin_loop();
                 fallback_polls += 1;
-                if fallback_polls == 4_000_000 {
+                if fallback_polls >= FALLBACK_POLLS.load(Ordering::Relaxed) {
                     return None;
                 }
             }
@@ -3142,6 +3158,7 @@ fn open_impl_reserved(
                         narf_filesystem::FsError::OutOfMemory => 12,
                         narf_filesystem::FsError::QuotaExceeded => 122,
                         narf_filesystem::FsError::FileTooLarge => 27, // EFBIG
+                        narf_filesystem::FsError::MessageTooLong => 90, // EMSGSIZE
                         narf_filesystem::FsError::ArgumentListTooLong => 7, // E2BIG
                         // ENOTCONN. No `open` path produces it today — it is
                         // the qgroup ioctls' answer for "quotas are off" — but
@@ -7479,6 +7496,7 @@ pub(crate) fn copy_fs_errno(error: narf_filesystem::FsError) -> i64 {
         narf_filesystem::FsError::OutOfMemory => 12,
         narf_filesystem::FsError::QuotaExceeded => 122,
         narf_filesystem::FsError::FileTooLarge => 27, // EFBIG
+        narf_filesystem::FsError::MessageTooLong => 90, // EMSGSIZE
         narf_filesystem::FsError::ArgumentListTooLong => 7, // E2BIG
         // ENOTCONN — see `FsError::NotConnected`.
         narf_filesystem::FsError::NotConnected => 107,
@@ -14768,6 +14786,10 @@ fn preadv_pwritev(ctx: &mut dyn TrapContext, is_write: bool, v2: bool) {
             handler_sys_read::wait_for_message(ctx, &endpoint);
             return;
         }
+        Err(errno) if is_write && handler_sys_write::waits_for_room(&endpoint, errno) => {
+            handler_sys_write::wait_for_room(ctx, &endpoint);
+            return;
+        }
         Err(narf_lib::errno::ERESTARTSYS) => {
             handler_sys_read::restart_read(ctx);
             return;
@@ -14888,12 +14910,10 @@ fn transfer_iovecs_at(
 ) -> Result<(u64, usize), i64> {
     if let Some(device) = endpoint.ops.message_ops() {
         let moved = if is_write {
-            handler_sys_write::write_message(endpoint, device, count, |at, part| {
-                handler_sys_writev::fill_from_iovecs(iovecs, at, part)
-            })?
+            handler_sys_writev::write_message_vector(endpoint, device, iovecs)?
         } else {
-            handler_sys_read::read_message(device, count, |message| {
-                handler_sys_readv::scatter_to_iovecs(iovecs, 0, message)
+            handler_sys_read::read_message(device, count, |at, part| {
+                handler_sys_readv::scatter_to_iovecs(iovecs, at, part)
             })?
         };
         return Ok((pos, moved));

@@ -1267,6 +1267,10 @@ impl FileOps for IdmappedFile {
         self.inner.disarm_readiness(task_id)
     }
 
+    fn fasync_sets_owner(&self) -> bool {
+        self.inner.fasync_sets_owner()
+    }
+
     fn acknowledge_poll_readiness(&self, readiness: u32) -> u32 {
         self.inner.acknowledge_poll_readiness(readiness)
     }
@@ -1734,6 +1738,14 @@ impl IoctlContext for IdmappedContext<'_> {
 
     fn net_ns(&self) -> Option<Arc<dyn crate::NetNs>> {
         self.inner.net_ns()
+    }
+
+    fn net_ns_by_id(&self, id: u64) -> Option<Arc<dyn crate::NetNs>> {
+        self.inner.net_ns_by_id(id)
+    }
+
+    fn install_net_ns(&self, id: u64) -> Result<i32, FsError> {
+        self.inner.install_net_ns(id)
     }
 
     fn pin_user_pages(

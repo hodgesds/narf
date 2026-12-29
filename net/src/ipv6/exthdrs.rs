@@ -484,6 +484,7 @@ impl<'a> Chain<'a> {
             ct: None,
             mark: self.mark,
             source_routed: self.routed,
+            rx: Default::default(),
         };
         let fate = Self::within_sec_path(self.sec_path.clone(), || forward(transit));
         fate == Fate::Input && self.comes_in()

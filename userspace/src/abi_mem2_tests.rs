@@ -898,6 +898,67 @@ kernel_test_in!(
     smoke_abi_mem2_mseal_is_inherited_by_a_fork_child
 );
 
+/// `mremap` and `mprotect` in a fork child work on inherited pages that the
+/// child has not touched as they do on any other: `MREMAP_DONTUNMAP` moves such a
+/// page, and so does an ordinary moving `mremap` after an `mprotect`.
+fn smoke_abi_mem2_fork_child_moves_untouched_pages() -> TestResult {
+    const PAGE: u64 = 0x1000;
+    const MREMAP_MAYMOVE: u64 = 1;
+    const MREMAP_DONTUNMAP: u64 = 4;
+    const PROT_READ: u64 = 1;
+    with_setup(|| {
+        with_mseal_as(|base, len| {
+            let parent = MSEAL_AS
+                .lock()
+                .clone()
+                .ok_or("test address space vanished")?;
+            let frame = |space: &narf_memory::AddressSpace, va: u64| {
+                space
+                    .page_backing(narf_memory::VirtAddr::new(va))
+                    .map(|(_, phys)| phys)
+                    .filter(|phys| phys.raw() != 0)
+            };
+            for page in 0..len / PAGE {
+                // SAFETY: the page lies in a mapping of the test's live root.
+                unsafe { parent.demand_alloc_page(narf_memory::VirtAddr::new(base + page * PAGE)) }
+                    .map_err(|_| "could not fault the parent's pages in")?;
+            }
+            // SAFETY: paging is live and `parent` is a well-formed address space.
+            let child =
+                unsafe { parent.clone_for_fork() }.map_err(|_| "forking the address space")?;
+            let child = alloc::sync::Arc::new(child);
+            *MSEAL_AS.lock() = Some(alloc::sync::Arc::clone(&child));
+            let mremap = |old: u64, old_len: u64, new_len: u64, flags: u64| match call(
+                Syscall::Mremap.raw(),
+                a4(old, old_len, new_len, flags, 0),
+            ) {
+                Some(address) if address > 0 => Ok(address as u64),
+                _ => Err("mremap of an inherited page failed"),
+            };
+            let kept = mremap(base, PAGE, PAGE, MREMAP_MAYMOVE | MREMAP_DONTUNMAP)?;
+            if frame(&child, kept) != frame(&parent, base) || frame(&child, base).is_some() {
+                return Err("MREMAP_DONTUNMAP did not move the page");
+            }
+            if call(Syscall::MProtect.raw(), a2(base + PAGE, PAGE, PROT_READ)) != Some(0) {
+                return Err("mprotect of an inherited page failed");
+            }
+            // The next page is in the way of growth, so this moves.
+            let moved = mremap(base + PAGE, PAGE, 2 * PAGE, MREMAP_MAYMOVE)?;
+            if moved == base + PAGE || frame(&child, moved) != frame(&parent, base + PAGE) {
+                return Err("mremap after mprotect did not move the page");
+            }
+            if (0..len / PAGE).any(|page| frame(&parent, base + page * PAGE).is_none()) {
+                return Err("the child's mremap reached the parent");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mem2_fork_child_moves_untouched_pages
+);
+
 // ── madvise: the advice a mapping keeps ──────────────────────────────
 
 /// `madvise_vma_behavior`: the flag ends with the mapping, a hole is -ENOMEM

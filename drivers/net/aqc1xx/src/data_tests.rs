@@ -148,6 +148,8 @@ fn smoke_aqc_data_tx_lso_vlan_context() -> TestResult {
         vlan_tag: Some(0x2005),
         more: false,
         xfrm: None,
+        tunnel: None,
+        csum_valid: false,
     };
     let frags = aq_nic_map_skb(&cfg, &mut ring, &frame, &meta);
     if frags != 2 {
@@ -188,6 +190,8 @@ fn smoke_aqc_data_tx_lso_vlan_context() -> TestResult {
         vlan_tag: None,
         more: false,
         xfrm: None,
+        tunnel: None,
+        csum_valid: false,
     };
     let frags = aq_nic_map_skb(&cfg, &mut ring, &frame, &meta);
     let _ = b0ring::hw_atl_b0_hw_ring_tx_xmit(&mut hw, &mut ring, frags);

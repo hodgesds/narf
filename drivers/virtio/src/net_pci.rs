@@ -905,6 +905,7 @@ impl TxOffloadProfile {
             // through the VLAN-aware header layout. The zero-copy
             // path falls back to a copy for tagged frames.
             vlan_insert: true,
+            ..narf_net::OffloadCapabilities::NONE
         }
     }
 }
@@ -4134,9 +4135,11 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
         // exhausted, or single-queue) falls back to the polled cadence
         // below — correct, just without the per-queue IRQ fast-path.
         let irq = rx_irq_vectors.get(pair_idx).copied().flatten();
-        // Stackful: virtio-net RX pump.
+        // Stackful: virtio-net RX pump. What it grows, the receive ring's
+        // buffers and lists above all, system calls and interrupts grow and
+        // free as well: shared memory.
         narf_scheduler::spawn_stackful_pinned_in_domain(
-            async move {
+            narf_lib::shared_alloc::SharedAllocFuture::new(async move {
                 // Adaptive (NAPI-style) poll cadence. virtio-net MSI-X RX
                 // completions don't always wake us promptly under SLIRP/TCG
                 // (the device can leave the used-ring interrupt suppressed),
@@ -4467,7 +4470,7 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                         }
                     }
                 }
-            },
+            }),
             target_cpu,
             DomainId::DRIVER_0,
         );
@@ -4490,19 +4493,14 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
         // virtio-net queues label DRIVER_0 and config handling
         // only republishes net link state.
         narf_scheduler::spawn_stackful_in_domain(
-            async move {
+            narf_lib::shared_alloc::SharedAllocFuture::new(async move {
                 loop {
                     let _ = narf_interrupts::wait_for_irq(cfg_v).await;
-                    // The link state goes to the interface registry and to
-                    // netlink sockets: shared memory.
-                    let handled = narf_lib::sync::with_shared_alloc(|| {
-                        with_at(idx, |c| c.handle_config_change())
-                    });
-                    if handled.is_none() {
+                    if with_at(idx, |c| c.handle_config_change()).is_none() {
                         return;
                     }
                 }
-            },
+            }),
             DomainId::DRIVER_0,
         );
     }
@@ -4520,7 +4518,7 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
     // slow path: an empty TX pool is ordinary backpressure.
     // Stackful: TX forwarder, declared DRIVER_0 (#4011 S4).
     narf_scheduler::spawn_stackful_in_domain(
-        async move {
+        narf_lib::shared_alloc::SharedAllocFuture::new(async move {
             while let Ok(frame) = tx_cons.recv().await {
                 let payload = frame.payload();
                 let plen = payload.len();
@@ -4553,7 +4551,7 @@ fn register_net_interface(idx: usize, bus_info: alloc::string::String) {
                 });
                 // `frame` (and its DmaBuffer) drops at end of scope.
             }
-        },
+        }),
         DomainId::DRIVER_0,
     );
 

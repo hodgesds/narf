@@ -459,8 +459,10 @@ fn navi48_lost_upload_keeps_actual_placement_and_gpu_ptes() -> TestResult {
     crate::amdgpu_gem::dispatch(create, args.as_mut_ptr() as usize, &gem).unwrap();
     let handle = args[0] as u32;
     let object = gem.object(handle).unwrap();
+    // Only its address: a lease kept here would refuse the moves below, and
+    // `let` keeps what `&*object.placement()` borrows.
+    let before = narf_lib::tcb_arena::TcbArc::as_ptr(&object.placement()) as usize;
     assert!(object.system()); // no heap existed at CREATE
-    let before = &*object.placement() as *const _ as usize;
     crate::amdgpu_gem::register_vram_heap(
         CARD,
         VramHeap {
@@ -493,7 +495,16 @@ fn navi48_lost_upload_keeps_actual_placement_and_gpu_ptes() -> TestResult {
         let gate = crate::amdgpu_gem::lock_placement_live(CARD).await?;
         crate::amdgpu_vm::relocate(&gate, &object, true).await
     });
-    assert_eq!(moved, Err(FsError::NoDevice));
+    let placement = object.placement();
+    assert_eq!(
+        moved,
+        Err(FsError::NoDevice),
+        "{} uploads; with this one, {} hold the placement and {} watch it",
+        engine.calls.load(Ordering::Acquire),
+        narf_lib::tcb_arena::TcbArc::strong_count(&placement),
+        narf_lib::tcb_arena::TcbArc::weak_count(&placement),
+    );
+    drop(placement);
     assert_eq!(engine.calls.load(Ordering::Acquire), 1);
     assert!(object.system());
     assert_eq!(&*object.placement() as *const _ as usize, before);

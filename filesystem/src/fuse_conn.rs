@@ -69,8 +69,8 @@ use crate::writeback::{BackingDevInfo, InodeWritebackOps, WbInode};
 use crate::{
     DirEntry, DirOps, FileAttr, FileLock, FileOps, FileType, FsError, FsFuture, FsInstance,
     FsIoctlReply, FsMappingRange, FsStat, FsStatx, FsStatxTimestamp, InodeAttrs, InodeKey,
-    MessageFetch, MessageOps, Mode, ModeCheck, NewTimes, NsOwner, OpenedFile, ServedCreate, Stat,
-    StatSync, WallNs, PAGE_SIZE, POLL_ERR, POLL_IN, POLL_OUT,
+    MessageCopy, MessageFetch, MessageOps, Mode, ModeCheck, NewTimes, NsOwner, OpenedFile,
+    ServedCreate, Stat, StatSync, WallNs, PAGE_SIZE, POLL_ERR, POLL_IN, POLL_OUT,
 };
 
 /// `FS_IOC_GETFLAGS`, whose argument is an `unsigned int` for a server too, and
@@ -448,7 +448,7 @@ impl FuseInode {
         });
         let version = self.conn.attr_version();
         let reply = (self.conn)
-            .request(FuseOpcode::Getattr, self.nodeid, body)
+            .request_attributes(FuseOpcode::Getattr, self.nodeid, &body)
             .await?;
         self.take_attr(&reply, version, false)
     }
@@ -496,7 +496,7 @@ impl FuseInode {
         }
         let version = self.conn.attr_version();
         let reply = (self.conn)
-            .request(FuseOpcode::Setattr, self.nodeid, pod_as_bytes(&input))
+            .request_attributes(FuseOpcode::Setattr, self.nodeid, &pod_as_bytes(&input))
             .await;
         if reply == Err(FsError::Interrupted) {
             // Whether the server did it is not known.
@@ -1162,6 +1162,8 @@ pub struct FuseConnection {
     /// Bytes of the FUSE_NOTIFY_REPLY messages in `pending`. Changes under its
     /// lock.
     notify_replies: AtomicUsize,
+    /// How many those are. Changes with them.
+    notify_replies_queued: AtomicUsize,
     notify_epoch: AtomicU64,
 }
 
@@ -1243,6 +1245,7 @@ impl FuseConnection {
             dev: crate::inode_id::LazyAnonDev::new(),
             page_cache: OnceLock::new(),
             notify_replies: AtomicUsize::new(0),
+            notify_replies_queued: AtomicUsize::new(0),
             notify_epoch: AtomicU64::new(0),
         }
     }
@@ -1461,14 +1464,22 @@ impl FuseConnection {
         self.connection_id
     }
 
+    /// `fuse_chan::num_waiting`: the requests that are not over, from when they
+    /// are made until their caller has the answer. A request does not go from one
+    /// of the three to another, so each is counted once whatever the daemon does
+    /// meanwhile.
     pub fn waiting_requests(&self) -> usize {
-        self.pending.lock().len()
-            + self.delivered.lock().len()
-            + self.background_deferred.lock().len()
+        let awaited = self.replies.lock().len();
+        let notified = self.notify_replies_queued.load(Ordering::Relaxed);
+        awaited + notified + self.background_requests()
     }
 
+    /// The background requests, with the daemon and behind those.
     pub fn background_requests(&self) -> usize {
-        self.background_active.lock().len() + self.background_deferred.lock().len()
+        // Both locks, as `promote_background` moves them on, and in its order.
+        let active = self.background_active.lock();
+        let deferred = self.background_deferred.lock();
+        active.len() + deferred.len()
     }
 
     pub fn is_congested(&self) -> bool {
@@ -1709,6 +1720,7 @@ impl FuseConnection {
             let mut pending = self.pending.lock();
             pending.clear();
             self.notify_replies.store(0, Ordering::Relaxed);
+            self.notify_replies_queued.store(0, Ordering::Relaxed);
         }
         self.interrupts.lock().clear();
         self.delivered.lock().clear();
@@ -1967,6 +1979,7 @@ impl FuseConnection {
             if header.opcode == FuseOpcode::NotifyReply as u32 {
                 self.notify_replies
                     .fetch_sub(front.len(), Ordering::Relaxed);
+                self.notify_replies_queued.fetch_sub(1, Ordering::Relaxed);
             }
             let request = pending.pop_front();
             drop(pending);
@@ -2049,11 +2062,7 @@ impl FuseConnection {
     /// no room for a write of the negotiated size is `EINVAL`, and the queue
     /// stays as it is; `ENODEV` once the connection is gone. A request that
     /// `copy` could not pass on is `EIO` to its caller.
-    fn read_message(
-        &self,
-        max: usize,
-        copy: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
-    ) -> Result<usize, FsError> {
+    fn read_message(&self, max: usize, copy: &mut MessageCopy<'_>) -> Result<usize, FsError> {
         const EIO: i32 = 5;
         let fixed = core::mem::size_of::<FuseInHeader>() + core::mem::size_of::<FuseWriteIn>();
         if max < FUSE_MIN_READ_BUFFER.max(fixed + self.max_write() as usize) {
@@ -2067,7 +2076,7 @@ impl FuseConnection {
         }
         let message = self.take_pending_request(max)?.ok_or(FsError::WouldBlock)?;
         let header: FuseInHeader = pod_from_bytes(&message).ok_or(FsError::InvalidData)?;
-        if let Err(error) = copy(&message) {
+        if let Err(error) = copy(0, &message) {
             self.end_unread(&header, EIO);
             return Err(error);
         }
@@ -2128,6 +2137,7 @@ impl FuseConnection {
             }
             self.notify_replies
                 .store(queued + request.len(), Ordering::Relaxed);
+            self.notify_replies_queued.fetch_add(1, Ordering::Relaxed);
             pending.push_back(request);
         }
         self.request_wait.wake(POLL_IN);
@@ -2994,11 +3004,7 @@ impl Drop for DevFuse {
 impl MessageOps for DevFuse {
     /// Daemon read: hand back exactly one complete queued request.
     /// The syscall layer parks blocking reads while the queue is empty.
-    fn read_message(
-        &self,
-        max: usize,
-        copy: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
-    ) -> Result<usize, FsError> {
+    fn read_message(&self, max: usize, copy: &mut MessageCopy<'_>) -> Result<usize, FsError> {
         self.mounted()?.read_message(max, copy)
     }
 
@@ -3019,8 +3025,8 @@ impl FileOps for DevFuse {
 
     fn read<'a>(&'a self, _offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
         Box::pin(async move {
-            self.read_message(buf.len(), &mut |message| {
-                buf[..message.len()].copy_from_slice(message);
+            self.read_message(buf.len(), &mut |at, message| {
+                buf[at..at + message.len()].copy_from_slice(message);
                 Ok(())
             })
         })
@@ -3735,6 +3741,11 @@ impl FileOps for FuseFile {
 
     fn fallocate<'a>(&'a self, mode: u32, offset: u64, len: u64) -> FsFuture<'a, ()> {
         Box::pin(async move {
+            // The others move what is behind the range. The server does not
+            // hear of them, not even by a FUSE_OPEN.
+            if mode & !self.fallocate_modes() != 0 {
+                return Err(FsError::Unsupported);
+            }
             let handle = self.opened(true).await?;
             handle.fallocate(mode, offset, len).await
         })

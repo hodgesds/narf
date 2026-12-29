@@ -37,6 +37,7 @@ impl narf_net::nic_wire::Transport for Transport {
                         rx_checksum: false,
                         max_tso_bytes: if flags & 2 != 0 { 16384 } else { 0 },
                         vlan_insert: true,
+                        ..narf_net::OffloadCapabilities::NONE
                     },
                 );
             }
@@ -73,6 +74,7 @@ pub fn register(owner: u64, token: u64, ifindex: u32, callback: Callback) -> i32
             rx_checksum: false,
             max_tso_bytes: 16384,
             vlan_insert: true,
+            ..narf_net::OffloadCapabilities::NONE
         },
     );
     0

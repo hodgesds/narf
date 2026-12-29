@@ -11,6 +11,7 @@ use core::{
     future::Future,
     sync::atomic::{AtomicBool, Ordering},
 };
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbArc;
 use narf_net::netlink_generic::{DeferredAuthority, DeferredRequest};
 

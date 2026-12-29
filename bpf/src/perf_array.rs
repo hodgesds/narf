@@ -26,6 +26,7 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::FileOps;
+use narf_lib::sync::with_shared_alloc;
 
 use crate::map::{BpfMapOps, MapAttr, MapError, MAX_MAP_BYTES};
 
@@ -166,7 +167,8 @@ impl PerfEventArray {
                     .compare_exchange(entry, null, Ordering::SeqCst, Ordering::Relaxed)
                     .is_ok()
                 {
-                    gone.push(entry);
+                    // Read after the scope, so not the scope's own memory.
+                    with_shared_alloc(|| gone.push(entry));
                 }
             }
         }
@@ -208,7 +210,8 @@ impl Drop for PerfEventArray {
             for slot in self.slots.iter_mut() {
                 let entry = *slot.get_mut();
                 if !entry.is_null() {
-                    gone.push(entry);
+                    // Read after the scope, so not the scope's own memory.
+                    with_shared_alloc(|| gone.push(entry));
                 }
             }
         }

@@ -2265,6 +2265,7 @@ fn publish_controller(dev: &TcbArc<RtlNic>, index: usize, name: &str) {
             rx_checksum: true,
             max_tso_bytes: TX_BUF_LEN as u32,
             vlan_insert: true,
+            ..narf_net::OffloadCapabilities::NONE
         });
     narf_net::iface::set_offloads(name, initial);
 
@@ -2610,6 +2611,7 @@ fn offloads_for_program(program: crate::features::MtuProgram) -> narf_net::Offlo
         rx_checksum: true,
         max_tso_bytes: if program.tso { TX_BUF_LEN as u32 } else { 0 },
         vlan_insert: true,
+        ..narf_net::OffloadCapabilities::NONE
     }
 }
 
@@ -2724,6 +2726,7 @@ impl narf_net::Interface for Rtl8168Nic {
                 rx_checksum: true,
                 max_tso_bytes: 0,
                 vlan_insert: true,
+                ..narf_net::OffloadCapabilities::NONE
             })
     }
     fn rx_ring(&self) -> &IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>> {
@@ -3247,7 +3250,7 @@ mod tests {
             }
             FIXTURE_MMIO.store(csr.virt, Ordering::Release);
             if !FIXTURE_PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
-                narf_scheduler::sleep_pumps::register_nested_only(fixture_pump);
+                narf_scheduler::sleep_pumps::register_device_model(fixture_pump);
             }
             let tx_ring = alloc_coherent(RING_BYTES, DomainId::DRIVER_0).unwrap();
             let rx_ring = alloc_coherent(RING_BYTES, DomainId::DRIVER_0).unwrap();

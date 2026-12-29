@@ -4831,6 +4831,8 @@ fn smoke_userspace_hung_task_reports_blocked_kernel_task() -> TestResult {
     drop(holder);
     let deadline = narf_scheduler::narf_time::monotonic_ns() + SEC;
     while !TOOK.load(Ordering::Acquire) && narf_scheduler::narf_time::monotonic_ns() < deadline {
+        // The task may be on a CPU that waits for this one's answer.
+        narf_lib::sync::service_masked_spin();
         let _ = narf_scheduler::poll_one_round();
     }
     let seq = narf_console::klog::next_seq();
@@ -4856,7 +4858,10 @@ fn smoke_userspace_hung_task_reports_blocked_kernel_task() -> TestResult {
     if disabled != 0 {
         return TestResult::Fail("hung_task_timeout_secs=0 must disable the kernel check");
     }
-    if !TOOK.load(Ordering::Acquire) || has(&after, mine.as_bytes()) {
+    if !TOOK.load(Ordering::Acquire) {
+        return TestResult::Fail("the task did not get the mutex that was let go");
+    }
+    if has(&after, mine.as_bytes()) {
         return TestResult::Fail("a wait that ended was still reported");
     }
     TestResult::Pass

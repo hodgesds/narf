@@ -121,13 +121,25 @@ pub mod narf_net {
         v
     }
 
-    /// `OffloadCapabilities`.
+    /// `OffloadCapabilities`, with the fields that say something of this device.
     #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
     pub struct OffloadCapabilities {
         pub tx_checksum: bool,
+        pub tx_udp_checksum: bool,
         pub rx_checksum: bool,
         pub max_tso_bytes: u32,
         pub vlan_insert: bool,
+    }
+
+    impl OffloadCapabilities {
+        /// A device that does nothing itself.
+        pub const NONE: Self = Self {
+            tx_checksum: false,
+            tx_udp_checksum: false,
+            rx_checksum: false,
+            max_tso_bytes: 0,
+            vlan_insert: false,
+        };
     }
 
     /// `Frame`, `raw_sock` and `txq`: the transmit datapath over the module

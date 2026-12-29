@@ -751,14 +751,24 @@ pub fn device_count() -> usize {
 /// is `EINVAL`. The number is free again after the last close. The class driver
 /// must have stopped its capture pump already.
 pub fn unregister_video(index: usize) -> bool {
+    let Some(meta) = unregister_node(index) else {
+        return false;
+    };
+    // A metadata node has none of its own.
+    if let Some(meta) = meta {
+        unregister_node(meta);
+    }
+    true
+}
+
+/// The part of [`unregister_video`] for one node. Gives the number of its metadata node,
+/// if it has one, or `None` if no node with `index` is registered.
+fn unregister_node(index: usize) -> Option<Option<usize>> {
     let node = {
         let mut nodes = VIDEO_NODES.lock();
         let at = nodes.iter().position(|d| d.lock().index == index);
         at.map(|at| nodes.remove(at))
-    };
-    let Some(node) = node else {
-        return false;
-    };
+    }?;
     let (parent, stats_name, is_meta) = {
         let dev = node.lock();
         let camera = &dev.camera;
@@ -773,15 +783,11 @@ pub fn unregister_video(index: usize) -> bool {
     if !is_meta {
         crate::stream_stats::withdraw(&stats_name);
     }
-    if let Some(meta) = meta {
-        let number = meta.lock().index;
-        unregister_video(number);
-    }
     // An exporter may have more to do when its dma-buf goes.
     if buffers.iter().any(|buf| buf.is_imported()) {
         narf_scheduler::spawn(async move { drop(buffers) });
     }
-    true
+    Some(meta.map(|meta| meta.lock().index))
 }
 
 /// Test-only: reset the global registry and the numbers.

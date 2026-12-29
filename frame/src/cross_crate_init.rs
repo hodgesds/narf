@@ -288,15 +288,7 @@ fn install_net_stack() {
     );
     narf_net::tcp_stack::init();
 
-    // The kernel's own tests count the frames and routes of their devices.
-    #[cfg(feature = "kernel-test")]
-    {
-        narf_lib::sysctl::ipv6::configure_for_tests();
-        narf_net::ipv6::mcast::configure_for_tests();
-    }
-    narf_net::netlink_route::netconf4::init();
-    narf_net::igmp::init();
-    narf_net::ipv6::conf::init();
+    start_net_events();
 
     // The IPv4 ID generator (`__ip_select_ident`) and the `inet_id` seed
     // draw from the kernel CSPRNG, which lives in narf-filesystem.
@@ -461,6 +453,11 @@ fn net_iface_info(
             || wireless.iter().any(|iface| iface.name() == nic.name));
     narf_filesystem::sysfs::NetIfaceInfo {
         loopback: nic.name == "lo",
+        link: narf_filesystem::sysfs::NetLinkType {
+            arphrd: nic.dev_type.arphrd,
+            addr_len: nic.dev_type.addr_len,
+            flags: nic.dev_type.flags,
+        },
         key: narf_net::iface::sysfs_key(nic.net_ns_id, &nic.name).into_owned(),
         net_ns: nic.net_ns_id,
         name: alloc::string::String::from(&*nic.ifname),
@@ -638,28 +635,17 @@ fn install_procfs_net_hooks() {
         },
     ));
     narf_net::bridge::install_port_sysfs_hook(narf_filesystem::sysfs::sync_bridge_port);
-    // /dev/net/tun (#4092): chardev hooks into the tun device core.
-    narf_filesystem::devfs_misc::install_tun_hooks(narf_filesystem::devfs_misc::TunHooks {
-        set_iff: |name, flags, caller| {
-            narf_net::tun_pi::tun_set_iff(
-                name,
-                flags,
-                &narf_net::tun_pi::TunCaller {
-                    net_ns_id: caller.net_ns_id,
-                    net_admin: caller.net_admin,
-                    euid: caller.euid,
-                    in_egroup: caller.in_egroup,
-                },
-            )
+    narf_filesystem::sysfs::install_net_dev_attrs(narf_filesystem::sysfs::NetDevAttrHooks {
+        change_carrier: |key, carrier| {
+            if !caller_net_admin() {
+                return Err(narf_filesystem::FsError::OperationNotPermitted);
+            }
+            narf_net::iface::sysfs_change_carrier(key, carrier).map_err(bond_store_errno)
         },
-        detach: narf_net::tun_pi::tun_detach,
-        name: narf_net::tun_pi::tun_name,
-        read: narf_net::tun_pi::tun_read,
-        write: narf_net::tun_pi::tun_write,
-        set_persist: narf_net::tun_pi::tun_set_persist,
-        set_owner_group: narf_net::tun_pi::tun_set_owner_group,
-        readable: narf_net::tun_pi::tun_readable,
+        tun_attr: narf_net::tun_pi::tun_sysfs_show,
     });
+    // /dev/net/tun (#4092): chardev hooks into the tun device core.
+    narf_filesystem::devfs_misc::install_tun_hooks(narf_userspace::tun_dev::hooks());
     // /dev/vhost-* (#4107): chardev hooks into the vhost core.
     narf_filesystem::devfs_misc::install_vhost_hooks(narf_filesystem::devfs_misc::VhostHooks {
         open: narf_drivers_virtio::vhost_model::vhost_open,
@@ -672,16 +658,6 @@ fn install_procfs_net_hooks() {
 
     pn::install_conntrack_count(narf_net::netfilter::conntrack::count_in);
     pn::install_sock_mem(sock_mem_adapter);
-    pn::install_snmp6(narf_net::ipv6::mib::render);
-    pn::install_ipv4_groups(pn::Ipv4Groups {
-        igmp: narf_net::igmp::render_igmp,
-        mcfilter: narf_net::igmp::render_mcfilter,
-    });
-    pn::install_ipv6_groups(pn::Ipv6Groups {
-        igmp6: narf_net::ipv6::mcast::render_igmp6,
-        mcfilter6: narf_net::ipv6::mcast::render_mcfilter6,
-        anycast6: narf_net::ipv6::anycast::render,
-    });
     let frames = narf_memory::frame_stats();
     narf_lib::sysctl::ipv4::init_memory_limits(frames.free as u64, frames.total as u64);
     pn::install_hooks(
@@ -701,6 +677,37 @@ fn install_procfs_net_hooks() {
     );
     // Register the actual /proc/net/* files on the procfs registry.
     pn::register_all();
+    install_net_settings();
+}
+
+/// IPv4 and IPv6 hear of devices, and of writes to their settings, from here on. The
+/// kernel tests run without [`install_all_hooks`] and call this themselves.
+pub(crate) fn start_net_events() {
+    // The kernel's own tests count the frames and routes of their devices.
+    #[cfg(feature = "kernel-test")]
+    {
+        narf_lib::sysctl::ipv6::configure_for_tests();
+        narf_net::ipv6::mcast::configure_for_tests();
+    }
+    narf_net::netlink_route::netconf4::init();
+    narf_net::igmp::init();
+    narf_net::ipv6::conf::init();
+}
+
+/// `/proc/sys/net` with the settings of every device, the IPv6 counters and the multicast
+/// groups. The kernel tests run without [`install_all_hooks`] and need these.
+pub(crate) fn install_net_settings() {
+    use narf_filesystem::procfs::net as pn;
+    pn::install_snmp6(narf_net::ipv6::mib::render);
+    pn::install_ipv4_groups(pn::Ipv4Groups {
+        igmp: narf_net::igmp::render_igmp,
+        mcfilter: narf_net::igmp::render_mcfilter,
+    });
+    pn::install_ipv6_groups(pn::Ipv6Groups {
+        igmp6: narf_net::ipv6::mcast::render_igmp6,
+        mcfilter6: narf_net::ipv6::mcast::render_mcfilter6,
+        anycast6: narf_net::ipv6::anycast::render,
+    });
     // Register the system-wide /proc/sys/net/* sysctl keys.
     narf_filesystem::procfs::sys_net::register_all();
     narf_filesystem::procfs::sys_net::install_device_names(

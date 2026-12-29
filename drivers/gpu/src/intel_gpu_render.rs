@@ -4045,9 +4045,11 @@ pub(crate) mod tests {
                     return Err("unbound address resolved");
                 }
             }
-            // Both page tables retain the leaf objects independently of the fd.
-            if narf_lib::tcb_arena::TcbArc::strong_count(&data) != 3
-                || narf_lib::tcb_arena::TcbArc::strong_count(&batch) != 3
+            // Both page tables retain the leaf objects independently of the fd:
+            // each holds them once to map them and once to keep their pages in
+            // place.
+            if narf_lib::tcb_arena::TcbArc::strong_count(&data) != 5
+                || narf_lib::tcb_arena::TcbArc::strong_count(&batch) != 5
             {
                 return Err("residency failed to retain buffer ownership");
             }

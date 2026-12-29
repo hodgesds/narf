@@ -248,15 +248,6 @@ fn removed(d: &BusDevice) {
     }
 }
 
-fn clear_bin_ops(kobj: &TcbArc<Kobject>) {
-    super::bin_ops::clear_all(kobj);
-    for name in kobj.child_names() {
-        if let Some(child) = kobj.get_child(&name) {
-            clear_bin_ops(&child);
-        }
-    }
-}
-
 /// `/sys/bus/pci/drivers/<driver>/`, created with the driver's link.
 fn driver_dir(driver: &str) -> TcbArc<Kobject> {
     let root = get_root();

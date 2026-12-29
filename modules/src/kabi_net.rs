@@ -78,6 +78,7 @@ pub(crate) fn rx_meta(
         csum_l4: csum & RX_CSUM_L4 != 0,
         vlan_tag: (vlan & RX_VLAN_PRESENT != 0).then_some(vlan as u16),
         gro_segs: (csum >> 16) as u16,
+        gro_size: 0,
         rx_hash: hash,
         rx_hash_type,
         csum_level,
@@ -185,6 +186,7 @@ pub(crate) fn set_offloads(
             rx_checksum: flags & OFFLOAD_RX_CSUM != 0,
             max_tso_bytes,
             vlan_insert: flags & OFFLOAD_VLAN_INSERT != 0,
+            ..narf_net::OffloadCapabilities::NONE
         },
     );
     0
@@ -516,6 +518,7 @@ fn smoke_kabi_net_rx_meta_decodes_flat_fields() -> TestResult {
         csum_l4: true,
         vlan_tag: Some(0x2064),
         gro_segs: 3,
+        gro_size: 0,
         rx_hash: 0xdead_beef,
         rx_hash_type: narf_net::RxHashType::L4,
         csum_level: Some(1),
@@ -672,6 +675,8 @@ fn smoke_kabi_net_tx_meta_layout() -> TestResult {
         vlan_tag: Some(0xe00a),
         more: true,
         xfrm: None,
+        tunnel: None,
+        csum_valid: false,
     };
     let packed = narf_bus::driver_match::pack_module_tx_meta(&meta);
     let expected = 2 | (1 << 2) | (1448u64 << 16) | (1 << 32) | (0xe00au64 << 48);

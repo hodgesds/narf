@@ -854,19 +854,27 @@ fn smoke_x86_64_shoot_range_one_ipi() -> TestResult {
     if !apic::x2apic_active() {
         return TestResult::Skip("shootdown IPI requires x2APIC; xAPIC fallback active");
     }
-    let before = ipi::ack_count(1);
-    // SAFETY: x2APIC online; IPI handler installed at boot.
-    unsafe {
-        ipi::shoot_range(0xFFFF_FFFF_8000_0000, 8, 0);
+    //
+    // The counter is of all requests, and other CPUs flush too. One
+    // that comes in between is no page of this range, which would cost
+    // 8 every time. A hypervisor that has stopped CPU 1 flushes for
+    // it, with no IPI at all.
+    const TRIES: usize = 16;
+    let mut least = u64::MAX;
+    for _ in 0..TRIES {
+        let before = ipi::ack_count(1);
+        // SAFETY: x2APIC online; IPI handler installed at boot.
+        unsafe {
+            ipi::shoot_range(0xFFFF_FFFF_8000_0000, 8, 0);
+        }
+        match ipi::ack_count(1).wrapping_sub(before) {
+            1 => return TestResult::Pass,
+            acks => least = least.min(acks),
+        }
     }
-    let after = ipi::ack_count(1);
-    let diff = after.wrapping_sub(before);
-    if diff != 1 {
-        return TestResult::Fail(
-            alloc::format!("8-page range cost more than 1 IPI: diff={}", diff).leak(),
-        );
-    }
-    TestResult::Pass
+    TestResult::Fail(
+        alloc::format!("an 8-page range never cost 1 IPI, but {least} at least").leak(),
+    )
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test!(smoke_x86_64_shoot_range_one_ipi);
