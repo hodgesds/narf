@@ -2,13 +2,15 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/metrics.c (ip_metrics_convert),
 // net/core/rtnetlink.c (rtnetlink_put_metrics), net/ipv4/fib_semantics.c
-// (fib_metrics_match), include/net/dst.h (dst_metric_locked) of v6.17.
+// (fib_metrics_match), include/net/dst.h (dst_metric_locked), include/net/route.h
+// (ip4_dst_hoplimit), net/ipv6/ip6_output.c (ip6_dst_hoplimit) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! The metrics of a route (RTA_METRICS): what whoever made it knows of the path, for
 //! the connections that take it. A route of either address family has them.
 
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::errno::EINVAL;
 use narf_lib::sysctl::tcp::{congestion_control_by_name, CONGESTION_CONTROLS};
@@ -160,11 +162,71 @@ impl Metrics {
         self.get(Metric::Lock) & (1 << metric as u16) != 0
     }
 
+    /// Those that count for each packet.
+    pub(crate) fn for_packets(&self, by_gateway: bool) -> PacketMetrics {
+        // `ip_metrics_convert` bounds both.
+        PacketMetrics {
+            mtu: self.get(Metric::Mtu) as u16,
+            hop_limit: self.get(Metric::HopLimit) as u8,
+            mtu_locked: self.is_locked(Metric::Mtu),
+            by_gateway,
+        }
+    }
+
     /// The algorithm that connections of the route have (`tcp_ca_dst_init`).
     pub fn congestion_control(&self) -> Option<&'static str> {
         let at = (self.get(Metric::CcAlgo) as usize).checked_sub(1)?;
         CONGESTION_CONTROLS.get(at).copied()
     }
+}
+
+/// What a route says for the header and the length of each packet that takes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PacketMetrics {
+    /// `RTAX_MTU`, 0 for none.
+    mtu: u16,
+    /// `RTAX_HOPLIMIT`, 0 for none.
+    hop_limit: u8,
+    /// `dst_metric_locked(dst, RTAX_MTU)`.
+    pub mtu_locked: bool,
+    /// `rt_uses_gateway`.
+    pub by_gateway: bool,
+}
+
+impl PacketMetrics {
+    /// `dst_metric_raw(dst, RTAX_MTU)`.
+    pub fn mtu(&self) -> Option<u32> {
+        (self.mtu != 0).then_some(u32::from(self.mtu))
+    }
+
+    /// `ip4_dst_hoplimit`: the TTL of the packets that namespace `net_ns_id` sends by the
+    /// route.
+    pub fn ttl(&self, net_ns_id: u64) -> u8 {
+        self.hop_limit()
+            .unwrap_or_else(|| crate::ip_sysctl::default_ttl(net_ns_id))
+    }
+
+    /// `dst_metric_raw(dst, RTAX_HOPLIMIT)`.
+    pub fn hop_limit(&self) -> Option<u8> {
+        (self.hop_limit != 0).then_some(self.hop_limit)
+    }
+
+    /// `ip6_dst_hoplimit`: the hop limit of the packets that go by the route out of
+    /// `device`.
+    pub fn hop_limit6(&self, net_ns_id: u64, device: &str) -> u8 {
+        self.hop_limit()
+            .unwrap_or_else(|| crate::ipv6::conf::hop_limit(net_ns_id, device))
+    }
+}
+
+/// A route of IPv6 has had one of [`PacketMetrics`] since the boot. Until then no packet
+/// looks for them.
+static FOR_PACKETS: AtomicBool = AtomicBool::new(false);
+
+/// Whether some route has metrics that count for each packet.
+#[inline]
+pub(crate) fn count_for_packets() -> bool {
+    FOR_PACKETS.load(Ordering::Relaxed)
 }
 
 /// The metrics as a route holds them (`struct dst_metrics`): copies of the route share
@@ -182,10 +244,20 @@ impl Held {
     pub(crate) fn metric(&self, metric: Metric) -> u32 {
         self.0.as_deref().map_or(0, |held| held.get(metric))
     }
+
+    /// Those for each packet of a route through a gateway, or to a neighbour.
+    #[inline]
+    pub(crate) fn for_packets(&self, by_gateway: bool) -> PacketMetrics {
+        let of = |held: &TcbArc<Metrics>| held.for_packets(by_gateway);
+        self.0.as_ref().map_or_else(Default::default, of)
+    }
 }
 
 impl From<Metrics> for Held {
     fn from(metrics: Metrics) -> Self {
+        if metrics.for_packets(false) != PacketMetrics::default() {
+            FOR_PACKETS.store(true, Ordering::Relaxed);
+        }
         Self((metrics != Metrics::default()).then(|| TcbArc::new(metrics)))
     }
 }

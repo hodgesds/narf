@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/tcp_output.c (tcp_connect_init, tcp_ca_dst_init),
 // net/ipv4/tcp_input.c (tcp_init_cwnd, tcp_in_quickack_mode), net/ipv4/tcp_minisocks.c
-// (tcp_ca_openreq_child), include/net/tcp.h (tcp_rto_min) of v6.17.
+// (tcp_ca_openreq_child), include/net/tcp.h (tcp_rto_min) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! What a connection takes from the metrics of its route (`__sk_dst_get(sk)`).
@@ -151,15 +151,6 @@ pub(super) fn init_rwnd(t: &Tcb) -> u32 {
 /// `tcp_in_quickack_mode`: the route wants every segment acknowledged at once.
 pub(super) fn wants_quick_acks(t: &Tcb) -> bool {
     t.dst.metric(Metric::QuickAck) != 0
-}
-
-/// The largest segment, options included, that the MTU of the route leaves room for
-/// (`dst_mtu`).
-pub(super) fn mss_of_route(t: &Tcb) -> Option<u32> {
-    match t.dst.metric(Metric::Mtu) {
-        0 => None,
-        mtu => Some(mtu.saturating_sub(headers(t))),
-    }
 }
 
 /// The congestion control that its route gives connection `id`, which has that then

@@ -69,6 +69,7 @@ pub(crate) use change::{
 };
 #[cfg(any(test, feature = "kernel-test"))]
 pub(crate) use change::{insert_in, list_groups_in};
+pub use query::{hop_limit_in, packet_metrics_in};
 pub(crate) use query::{metrics_in, taken_in};
 
 /// Next-hop classification.

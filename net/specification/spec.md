@@ -1571,6 +1571,15 @@ segments, `RTAX_WINDOW` is the most that is ever offered unless `TCP_WINDOW_CLAM
 it, `RTAX_QUICKACK` has every segment acknowledged, a locked `RTAX_RTO_MIN` is the
 shortest timeout, and `RTAX_CC_ALGO` is the congestion control, which a socket may
 change unless it is locked (`EPERM`).
+Two count for every packet of the host that takes the route
+(`route::metrics::PacketMetrics`), datagrams, ICMP messages and segments alike.
+`RTAX_MTU` is the MTU of the way instead of that of the device
+(`ip_dst_mtu_maybe_forward`, `ip6_mtu`): an ICMP error that says less counts before it,
+and a locked one changes with no error for IPv4 and lets its packets be fragmented on
+their way, 576 bytes through a gateway if it has no number. What an IPv4 route says
+holds for forwarded packets too, over IPv6 only a locked MTU does. `RTAX_HOPLIMIT` is
+the TTL or hop limit where the socket names none (`ip4_dst_hoplimit`,
+`ip6_dst_hoplimit`).
 
 **What is known of a path.** `tcp::metrics` keeps, by namespace, source and
 destination, what the last connections between two addresses found out

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/tcp_metrics.c, net/ipv4/tcp_output.c
-// (tcp_connect_init), include/net/dst.h of v6.17.
+// (tcp_connect_init), include/net/dst.h of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! What a connection begins with because of its route.

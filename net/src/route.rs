@@ -491,6 +491,8 @@ pub struct RouteResult {
     /// The raw gateway (for callers that need to distinguish direct from
     /// routed delivery).
     pub gateway: Option<Ipv4Addr>,
+    /// What the route says of the MTU and the TTL.
+    pub metrics: metrics::PacketMetrics,
 }
 
 // ── Global table ───────────────────────────────────────────────────────
@@ -1154,7 +1156,7 @@ pub fn only_through_gateway_in(net_ns_id: u64, dst: Ipv4Addr, sent: &SocketFlow)
 /// RT_SCOPE_LINK)`).
 pub(crate) fn route_output(flow: &Flow4<'_>) -> Result<RouteResult, NoRoute> {
     match (fib_lookup(flow), flow.oif) {
-        (Ok(FibAlias { route, .. }), _) => {
+        (Ok(FibAlias { route, metrics, .. }), _) => {
             let nexthop = route.gateway.unwrap_or(flow.dst);
             let src = choose_src(&route, nexthop);
             Ok(RouteResult {
@@ -1162,6 +1164,7 @@ pub(crate) fn route_output(flow: &Flow4<'_>) -> Result<RouteResult, NoRoute> {
                 nexthop,
                 src,
                 gateway: route.gateway,
+                metrics: metrics.for_packets(route.gateway.is_some()),
             })
         }
         (Err(_), Some(oif)) => Ok(on_link(oif, flow.dst)),
@@ -1178,6 +1181,7 @@ fn on_link(oif: &str, dst: Ipv4Addr) -> RouteResult {
             .map(|ia| ia.addr)
             .unwrap_or(Ipv4Addr::UNSPECIFIED),
         gateway: None,
+        metrics: Default::default(),
     }
 }
 

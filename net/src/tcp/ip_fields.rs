@@ -18,6 +18,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::core::{conn_index6_on, conn_index_on, conn_key, Tcb};
 use super::mib::{self, Mib};
+use super::pmtu::of_route;
 use super::state_machine::TcpState;
 use crate::ip_output::IP_PMTUDISC_WANT;
 use crate::ip_sysctl::{self, Key};
@@ -25,6 +26,7 @@ use crate::ipv6::tx_headers::flowinfo;
 use crate::pkt::{set_ipv4_checksum, ETH_HDR_LEN, IPV4_HDR_LEN};
 use crate::pkt_ipv6::IPV6_HDR_LEN;
 use crate::pkt_tcp::FLAG_SYN;
+use crate::route::metrics::PacketMetrics;
 
 /// `INET_ECN_MASK`.
 pub(super) const ECN_MASK: u8 = 3;
@@ -33,7 +35,8 @@ pub(super) const ECN_MASK: u8 = 3;
 /// IPv4 connection, whatever the family of the socket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IpFields {
-    /// `inet->uc_ttl` (`IP_TTL`); `None` takes `net.ipv4.ip_default_ttl`.
+    /// `inet->uc_ttl` (`IP_TTL`); `None` takes that of the route, or else
+    /// `net.ipv4.ip_default_ttl`.
     pub ttl: Option<u8>,
     /// `inet->tos` (`IP_TOS`).
     pub tos: u8,
@@ -41,7 +44,8 @@ pub struct IpFields {
     pub min_ttl: u8,
     /// `inet->pmtudisc` (`IP_MTU_DISCOVER`).
     pub pmtudisc: i32,
-    /// `np->hop_limit` (`IPV6_UNICAST_HOPS`); `None` takes that of the device.
+    /// `np->hop_limit` (`IPV6_UNICAST_HOPS`); `None` takes that of the route, or else of
+    /// the device.
     pub hop_limit: Option<u8>,
     /// `np->tclass` (`IPV6_TCLASS`).
     pub tclass: u8,
@@ -238,11 +242,13 @@ pub(super) fn stamp(t: &Tcb, flags: u8, answers: bool, frame: &mut [u8]) {
     let own = if t.is_ipv6 { t.ip.tclass } else { t.ip.tos };
     let syn = flags & FLAG_SYN != 0;
     if answers || (is_request(t) && !syn) {
-        stamp_answer(t.net_ns_id, (t.rcv_tos & !ECN_MASK, 0), packet);
+        let fields = (t.rcv_tos & !ECN_MASK, 0);
+        stamp_answer(t.net_ns_id, fields, &of_route(t), packet);
         return;
     }
     if t.is_ipv6 {
-        write6(packet, (own, t.ip.flow_label), t.ip.hop_limit);
+        let hop_limit = t.ip.hop_limit.or_else(|| of_route(t).hop_limit());
+        write6(packet, (own, t.ip.flow_label), hop_limit);
         return;
     }
     // `ip_build_and_send_pkt`: a SYN-ACK of a request is never fragmented and
@@ -251,7 +257,8 @@ pub(super) fn stamp(t: &Tcb, flags: u8, answers: bool, frame: &mut [u8]) {
     let whole = synack || super::pmtu::dont_fragment(t);
     // `ip_select_ident_segs`.
     let id = if synack { 0 } else { take_ident(t, packet) };
-    write4(packet, own, t.ip.ttl_in(t.net_ns_id), whole, id);
+    let ttl = t.ip.ttl.unwrap_or_else(|| of_route(t).ttl(t.net_ns_id));
+    write4(packet, own, ttl, whole, id);
 }
 
 /// Whether `t` is the child of a listener. Where both ends connect to each other, the
@@ -274,12 +281,17 @@ fn take_ident(t: &Tcb, packet: &[u8]) -> u16 {
 }
 
 /// The header of an answer that no socket of namespace `net_ns_id` sends, `packet`
-/// being of either version: it has the type of service `tos`, and over IPv6 the label
-/// `flow_label` and the rest as the builders left it.
-pub(super) fn stamp_answer(net_ns_id: u64, (tos, flow_label): (u8, u32), packet: &mut [u8]) {
+/// being of either version: it has the type of service `tos`, the TTL of its route
+/// `route`, and over IPv6 the label `flow_label` and the rest as the builders left it.
+pub(super) fn stamp_answer(
+    net_ns_id: u64,
+    (tos, flow_label): (u8, u32),
+    route: &PacketMetrics,
+    packet: &mut [u8],
+) {
     match packet.first().map(|byte| byte >> 4) {
-        Some(4) => write4(packet, tos, ip_sysctl::default_ttl(net_ns_id), true, 0),
-        Some(6) => write6(packet, (tos, flow_label), None),
+        Some(4) => write4(packet, tos, route.ttl(net_ns_id), true, 0),
+        Some(6) => write6(packet, (tos, flow_label), route.hop_limit()),
         _ => {}
     }
 }

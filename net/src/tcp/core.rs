@@ -6092,9 +6092,6 @@ pub(super) fn known_mss(t: &Tcb) -> u32 {
     if let Some(mtu) = super::pmtu::mtu(t) {
         mss = mss.min(super::pmtu::mss_of(t, mtu));
     }
-    if let Some(route) = dst::mss_of_route(t) {
-        mss = mss.min(route);
-    }
     mss.max(t.ctl.min_snd_mss.unsigned())
 }
 
@@ -7641,6 +7638,7 @@ pub(super) fn send_reply6(way: &Way, src: [u8; 16], dst: [u8; 16], hdr: &TcpHead
         return;
     };
     let flags = reply.flags;
+    let route = crate::ipv6::route::packet_metrics_in(net_ns_id, &src, &iface.name, &flow);
     let mut frame = build_frame6(
         iface.mac,
         [0; 6],
@@ -7659,7 +7657,7 @@ pub(super) fn send_reply6(way: &Way, src: [u8; 16], dst: [u8; 16], hdr: &TcpHead
         0,
     );
     let fields = (way.tos, way.flow_label);
-    ip_fields::stamp_answer(net_ns_id, fields, &mut frame[ETH_HDR_LEN..]);
+    ip_fields::stamp_answer(net_ns_id, fields, &route, &mut frame[ETH_HDR_LEN..]);
     snmp::replied(net_ns_id, flags);
     if !crate::netfilter::ipv6_passes(
         net_ns_id,
@@ -7723,6 +7721,7 @@ pub(super) fn send_reply(way: &Way, src: [u8; 4], dst: [u8; 4], hdr: &TcpHeader,
     let Ok(iface::Ipv4Egress {
         dev: iface,
         nexthop,
+        metrics: route,
         ..
     }) = ipv4_tcp_route(way, (dst, hdr.dst_port), (src, hdr.src_port))
     else {
@@ -7746,7 +7745,8 @@ pub(super) fn send_reply(way: &Way, src: [u8; 4], dst: [u8; 4], hdr: &TcpHeader,
         false,
         0,
     );
-    ip_fields::stamp_answer(way.net_ns_id, (way.tos, 0), &mut frame[ETH_HDR_LEN..]);
+    let fields = (way.tos, 0);
+    ip_fields::stamp_answer(way.net_ns_id, fields, &route, &mut frame[ETH_HDR_LEN..]);
     snmp::replied(way.net_ns_id, flags);
     if crate::tcp_stack::nf_tx_filter_in(
         way.net_ns_id,

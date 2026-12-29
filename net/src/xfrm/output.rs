@@ -957,6 +957,7 @@ fn xmit(
                 dev,
                 nexthop: dst,
                 src: dst,
+                metrics: Default::default(),
             })
         } else {
             way.egress4(ns, dst)

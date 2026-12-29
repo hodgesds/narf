@@ -1007,7 +1007,7 @@ impl SocketFile {
         // `get_rttos(&ipc, inet)`.
         sent.by.tos = ipc.tos.unwrap_or(sent.by.tos);
         sent.by.mark = ipc.mark.unwrap_or(sent.by.mark);
-        let (dev, broadcast, ip_ttl, ip_tos, ip_pmtudisc, no_check, priority, dontroute) = {
+        let (dev, broadcast, own_ttl, ip_tos, ip_pmtudisc, no_check, priority, dontroute) = {
             let o = self.options.lock();
             (
                 if cmsg_oif != 0 {
@@ -1016,7 +1016,7 @@ impl SocketFile {
                     unicast_oif(&o)
                 },
                 o.broadcast,
-                u32::from(ipc.ttl.unwrap_or_else(|| o.ttl(self.net_ns_id()))),
+                ipc.ttl.or(o.ip_ttl),
                 ipc.tos.map_or(o.ip_tos, u32::from),
                 o.ext.ip_pmtudisc,
                 o.ext.no_check,
@@ -1024,6 +1024,8 @@ impl SocketFile {
                 o.ext.dontroute || ipc.is_strict(),
             )
         };
+        // That of what stays within this host. On the wire the route may say another.
+        let ip_ttl = own_ttl.unwrap_or_else(|| narf_net::ip_sysctl::default_ttl(ns));
         let priority = self.send_priority4(ipc.tos, priority);
         // Route lookup: no route → ENETUNREACH (`net/ipv4/udp.c:1238-1244`);
         // a broadcast route without SO_BROADCAST → EACCES
@@ -1135,7 +1137,7 @@ impl SocketFile {
                         .map_or(super::sockopt::LOOPBACK_IFINDEX, |route| route.ifindex)
                 },
                 spec_dst: from,
-                ttl: ip_ttl.min(255) as u8,
+                ttl: ip_ttl,
                 tos: ip_tos.min(255) as u8,
                 gso_size: 0,
                 tstamp_ns: super::rx_tstamp_now_ns(),
@@ -1164,7 +1166,7 @@ impl SocketFile {
             let udp_opts = narf_net::udp_sock::UdpOptions {
                 broadcast,
                 bind_to_device: dev,
-                ip_ttl: ip_ttl.min(255) as u8,
+                ip_ttl: own_ttl.unwrap_or(0),
                 ip_tos: ip_tos.min(255) as u8,
                 ip_pmtudisc,
                 // A bound local address survives the handoff to the wire
@@ -1242,7 +1244,7 @@ impl SocketFile {
             dest.0.to_be_bytes(),
             local_port,
             dest.1,
-            ip_ttl.min(255) as u8,
+            ip_ttl,
             ip_tos.min(255) as u8,
             buf,
         ) {
@@ -1257,7 +1259,7 @@ impl SocketFile {
             return SocketOpResult::Ok(buf.len() as u64);
         }
         let meta = narf_net::udp_sock::RxIpMeta {
-            ttl: ip_ttl.min(255) as u8,
+            ttl: ip_ttl,
             tos: ip_tos.min(255) as u8,
         };
         match lookup4(&looped, Some((meta, buf))) {
@@ -1270,7 +1272,7 @@ impl SocketFile {
                     dport: dest.1,
                     ifindex: local_route_ifindex(ns, dest.0),
                     spec_dst: dest.0,
-                    ttl: ip_ttl.min(255) as u8,
+                    ttl: ip_ttl,
                     tos: ip_tos.min(255) as u8,
                     gso_size: 0,
                     tstamp_ns: super::rx_tstamp_now_ns(),
@@ -1354,13 +1356,13 @@ impl SocketFile {
         connected: Option<(u32, u16)>,
         gso: bool,
     ) -> Result<u32, SockError> {
-        let Some(dev_mtu) =
+        let Some((dev_mtu, route)) =
             narf_net::ip_output::route_dev_mtu_in(ns, dest.0.to_be_bytes(), bound_dev, sent)
         else {
             return Err(SockError::NetUnreach);
         };
         let to = dest.0.to_be_bytes();
-        let (mtu, pmtudisc) = narf_net::ip_output::fragsize(ns, to, pmtudisc, dev_mtu);
+        let (mtu, pmtudisc) = narf_net::ip_output::fragsize(ns, to, pmtudisc, dev_mtu, &route);
         let optlen = ip_options.as_ref().map_or(0, |(options, _)| options.len());
         let length = narf_net::pkt_udp::UDP_HDR_LEN + len + optlen;
         let checked = if gso {

@@ -11906,7 +11906,8 @@ impl SocketFile {
                             options.ipv6_unicast_hops
                         };
                         u8::try_from(own).unwrap_or_else(|_| {
-                            narf_lib::sysctl::ipv6::hop_limit(net_ns_id, &iface_name)
+                            let to = &first_hop;
+                            narf_net::ipv6::route::hop_limit_in(net_ns_id, to, &iface_name, &flow)
                         })
                     };
                     let sockc = self.send_sockc();

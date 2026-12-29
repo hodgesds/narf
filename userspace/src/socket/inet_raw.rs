@@ -37,9 +37,9 @@ impl SocketFile {
             .find(|dev| *dev != 0);
         let socket = self.route_by(&o);
         let ttl = if multicast {
-            o.ip_multicast_ttl as u8
+            Some(o.ip_multicast_ttl as u8)
         } else {
-            o.ttl(self.net_ns_id())
+            o.ip_ttl
         };
         EchoSendOpts {
             src: (src != 0).then(|| src.to_be_bytes()),
@@ -50,7 +50,7 @@ impl SocketFile {
                 mark: ipc.mark.unwrap_or(socket.mark),
                 ..socket
             },
-            ttl: Some(ipc.ttl.unwrap_or(ttl)),
+            ttl: ipc.ttl.or(ttl),
             onlink: o.ext.dontroute || ipc.is_strict(),
             ip_options,
         }
@@ -82,7 +82,7 @@ impl SocketFile {
         let options = {
             let o = self.options.lock();
             raw::SendOptions {
-                ttl: route.ttl.unwrap_or_else(|| o.ttl(self.net_ns_id())),
+                ttl: route.ttl,
                 tos: route.route_by.tos,
                 route,
                 hdrincl,

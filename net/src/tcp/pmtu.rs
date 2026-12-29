@@ -17,6 +17,7 @@ use crate::ip_pmtu::{self, PathMtu};
 use crate::pkt::IPV4_HDR_LEN;
 use crate::pkt_ipv6::IPV6_HDR_LEN;
 use crate::pkt_tcp::TCP_HDR_MIN;
+use crate::route::metrics::PacketMetrics;
 
 /// What an ICMP error said of the way to the peer of `t`, while that lasts.
 fn told(t: &Tcb) -> Option<PathMtu> {
@@ -24,11 +25,25 @@ fn told(t: &Tcb) -> Option<PathMtu> {
         .filter(|told| narf_scheduler::narf_time::monotonic_ns() < told.expires_ns)
 }
 
-/// `dst_mtu` of a connection: the MTU of its device, or of the way if an ICMP error said
-/// that this is smaller.
+/// What the route of `t` says of the MTU and the TTL.
+pub(super) fn of_route(t: &Tcb) -> PacketMetrics {
+    t.dst.for_packets(!t.is_ipv6 && t.nexthop != t.remote_addr)
+}
+
+/// `dst_mtu` of a connection: the MTU of its route, or else of its device, or of the way
+/// if an ICMP error said that this is smaller.
 pub(super) fn mtu(t: &Tcb) -> Option<u32> {
     let link = t.egress.as_ref().map(|egress| egress.dev.mtu);
-    link.into_iter().chain(told(t).map(|told| told.mtu)).min()
+    mtu_by(t, link)
+}
+
+/// [`mtu`] where the device has the MTU `link`.
+pub(super) fn mtu_by(t: &Tcb, link: Option<u32>) -> Option<u32> {
+    let route = of_route(t);
+    let locked = route.mtu_locked && route.by_gateway;
+    let own = route.mtu();
+    let own = own.or_else(|| link.map(|link| ip_pmtu::mtu_or(None, link, locked)));
+    own.into_iter().chain(told(t).map(|told| told.mtu)).min()
 }
 
 /// `net.ipv4.tcp_min_snd_mss`.
@@ -51,7 +66,8 @@ pub(super) fn mss_of(t: &Tcb, mtu: u32) -> u32 {
 pub(super) fn dont_fragment(t: &Tcb) -> bool {
     let asked = ip_dont_fragment(t.ip.pmtudisc);
     let always = t.ip.pmtudisc == crate::ip_output::IP_PMTUDISC_DO;
-    asked && (always || !told(t).is_some_and(|told| told.locked))
+    let locked = || of_route(t).mtu_locked || told(t).is_some_and(|told| told.locked);
+    asked && (always || !locked())
 }
 
 /// What is known of the way to the peer, for a connection that begins and for one that

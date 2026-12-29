@@ -191,13 +191,16 @@ pub(crate) fn try_forward_from(
         0 => packet.len(),
         largest => largest,
     };
-    if largest > egress.mtu as usize && df {
+    // `ip_forward`: that of the route counts before that of its device.
+    let destination = [packet[16], packet[17], packet[18], packet[19]];
+    let mtu = crate::ip_pmtu::forward_mtu(net_ns_id, destination, egress.mtu, &route.metrics);
+    if largest > mtu as usize && df {
         if icmp_ok {
             send_icmp_error(
                 net_ns_id,
                 src,
                 ct.as_ref(),
-                build_fragmentation_needed(egress.mtu as u16, packet),
+                build_fragmentation_needed(mtu as u16, packet),
             );
         }
         return true;
@@ -301,7 +304,7 @@ pub(crate) fn try_forward_from(
         len,
         alloc::boxed::Box::new(move |mac| {
             if let Some(mac) = mac {
-                send_ipv4(net_ns_id, &egress, mac, &owned, info, frag_max_size);
+                send_ipv4(net_ns_id, &egress, mac, &owned, info, (mtu, frag_max_size));
             }
         }),
     );
@@ -382,11 +385,9 @@ fn send_ipv4(
     dst_mac: [u8; 6],
     packet: &[u8],
     info: iface::TxSkbInfo,
-    frag_max_size: usize,
+    // `ip_skb_dst_mtu`: a forwarded skb has no socket, and `ignore_df` is clear.
+    (mtu, frag_max_size): (u32, usize),
 ) {
-    // A forwarded skb has no socket: `ip_skb_dst_mtu` takes the route MTU
-    // (the device MTU here, clamped to IP_MAX_MTU), and `ignore_df` is clear.
-    let mtu = egress.mtu.min(crate::ip_output::IP_MAX_MTU);
     // A packet that leaves whole is written straight into a buffer of the
     // egress queue's zero-copy pool and sent owned; a fragmented one is
     // built in memory.
@@ -467,7 +468,7 @@ fn send_icmp_error_with(
         packet: icmp_body.get(8..),
         ..route::Flow4::sent(net_ns_id, dst.0, &sent)
     };
-    let (egress, nexthop, src) = match route::route_output(&flow) {
+    let (egress, nexthop, src, metrics) = match route::route_output(&flow) {
         Ok(r) => match iface::lookup_in(net_ns_id, &r.iface) {
             Some(e) => {
                 let src = if r.src.is_unspecified() {
@@ -475,7 +476,7 @@ fn send_icmp_error_with(
                 } else {
                     r.src.0
                 };
-                (e, r.nexthop, src)
+                (e, r.nexthop, src, r.metrics)
             }
             None => return,
         },
@@ -486,7 +487,7 @@ fn send_icmp_error_with(
         Err(None) => match iface::for_dst_in(net_ns_id, dst.0) {
             Some(e) => {
                 let src = e.ipv4;
-                (e, dst, src)
+                (e, dst, src, Default::default())
             }
             None => return,
         },
@@ -504,7 +505,7 @@ fn send_icmp_error_with(
         dst.0,
     );
     frame[ETH_HDR_LEN + 1] = tos;
-    frame[ETH_HDR_LEN + 8] = crate::ip_sysctl::default_ttl(net_ns_id);
+    frame[ETH_HDR_LEN + 8] = metrics.ttl(net_ns_id);
     crate::pkt::set_ipv4_checksum(&mut frame[ETH_HDR_LEN..ETH_HDR_LEN + MIN_HDR]);
     frame[ETH_HDR_LEN + MIN_HDR..].copy_from_slice(&icmp_body);
     // `icmp_push_reply`: the error passes LOCAL_OUT and POST_ROUTING as one of the
@@ -951,7 +952,11 @@ pub(crate) fn try_forward6_csum(
     if !egress.link_up {
         return false;
     }
-    match ip6_forward_decision(true, packet, crate::ipv6::conf::mtu(&egress)) {
+    // `ip6_dst_mtu_maybe_forward`: only the MTU that a route locks counts here.
+    let mtu = crate::ipv6::route::packet_metrics_in(net_ns_id, &dst, &egress_name, &flow);
+    let mtu = mtu.mtu().filter(|_| mtu.mtu_locked);
+    let mtu = mtu.unwrap_or_else(|| crate::ipv6::conf::mtu(&egress));
+    match ip6_forward_decision(true, packet, mtu) {
         Ip6ForwardDecision::Drop => false,
         Ip6ForwardDecision::TimeExceeded => {
             counters.ip(Ip6::InHdrErrors, 1);

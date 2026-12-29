@@ -53,7 +53,8 @@ impl Protocol {
 #[derive(Debug)]
 pub struct SendOptions {
     pub route: EchoSendOpts,
-    pub ttl: u8,
+    /// `IP_TTL`; `None` for that of the route.
+    pub ttl: Option<u8>,
     /// Written to the header; the route goes by `route.route_by.tos`.
     pub tos: u8,
     pub hdrincl: bool,
@@ -80,6 +81,7 @@ pub(super) fn route(
             dev,
             nexthop: dst,
             src: if dst[0] == 127 { [127, 0, 0, 1] } else { dst },
+            metrics: Default::default(),
         });
     }
     let flow = crate::route::Flow4 {
@@ -109,7 +111,8 @@ pub fn send(
     let (oif, onlink) = (options.route.oif, options.route.onlink);
     let route = route(ns, dst, oif, onlink, &sent).map_err(IcmpError2::Route)?;
     let src = options.route.src.unwrap_or(route.src);
-    let (mtu, pmtudisc) = crate::ip_output::fragsize(ns, dst, options.pmtudisc, route.dev.mtu);
+    let (dev_mtu, metrics) = (route.dev.mtu, route.metrics);
+    let (mtu, pmtudisc) = crate::ip_output::fragsize(ns, dst, options.pmtudisc, dev_mtu, &metrics);
     if options.hdrincl {
         if total > route.dev.mtu as usize {
             return Err(IcmpError2::LocalMsgSize {
@@ -154,7 +157,7 @@ pub fn send(
     } else {
         write_ipv4_header(ip, wire_len, protocol as u8, src, dst);
         ip[1] = options.tos;
-        ip[8] = options.ttl;
+        ip[8] = options.ttl.unwrap_or_else(|| metrics.ttl(ns));
         crate::ip_output::make_header(ns, ip, pmtudisc, mtu - optlen as u32, inet_id);
         set_ipv4_checksum(ip);
         ip[IPV4_HDR_LEN..].copy_from_slice(data);

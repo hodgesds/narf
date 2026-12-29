@@ -1182,16 +1182,14 @@ pub fn send_udp_tstamped(
     if payload.len() > u16::MAX as usize - 8 {
         return Err(Udp6SendError::MessageTooLong);
     }
+    let route = crate::ipv6::route::packet_metrics_in(net_ns_id, &destination, &iface_name, &flow);
     let hop_limit = if tx.device_hop_limit {
-        crate::ipv6::conf::hop_limit(net_ns_id, &iface_name)
+        route.hop_limit6(net_ns_id, &iface_name)
     } else {
         hop_limit
     };
-    let link_mtu = crate::ipv6::conf::mtu(&iface);
-    let path_mtu = learned_path_mtu(net_ns_id, &destination)
-        .unwrap_or(link_mtu)
-        .min(link_mtu)
-        .min(socket_mtu.unwrap_or(u32::MAX).max(1280));
+    let path_mtu =
+        path_mtu_by(&iface, &destination, &route).min(socket_mtu.unwrap_or(u32::MAX).max(1280));
     let may_fragment = !dontfrag && (mtu_discover < 2 || mtu_discover == 5);
     // `ip6_setup_cork`: from IPV6_PMTUDISC_PROBE on, the device alone counts.
     let path_mtu = if mtu_discover < 3 {
@@ -1848,7 +1846,7 @@ fn xmit_icmp6(
     let destination = packet.first_hop;
     let flowinfo = flowinfo(traffic_class, headers.flow_label);
     let (next_header, whole) = packet.body();
-    let mtu = mtu_by.of(iface, &destination);
+    let mtu = mtu_by.of(iface, &src_ip, &destination);
     if crate::xfrm::active()
         && crate::xfrm::output::local_out6(
             iface.net_ns_id,
@@ -1947,6 +1945,7 @@ impl Icmp6TxOpts {
 
     fn mtu(&self) -> MtuBy {
         MtuBy {
+            by: self.by,
             device: self.device_mtu,
             frag_size: self.frag_size,
         }
@@ -1956,14 +1955,34 @@ impl Icmp6TxOpts {
 /// By what the MTU for a message is found (`ip6_setup_cork`).
 #[derive(Clone, Copy, Debug, Default)]
 struct MtuBy {
+    /// By what the message is routed.
+    by: crate::route::RouteBy,
     /// [`Icmp6TxOpts::device_mtu`].
     device: bool,
     frag_size: u32,
 }
 
 impl MtuBy {
-    fn of(self, iface: &crate::iface::NetIfaceSnapshot, destination: &[u8; 16]) -> u32 {
-        let mtu = icmp6_path_mtu(iface, destination, self.device);
+    /// For a message from `source` to `destination` out of `iface`.
+    fn of(
+        self,
+        iface: &crate::iface::NetIfaceSnapshot,
+        source: &[u8; 16],
+        destination: &[u8; 16],
+    ) -> u32 {
+        let mtu = if self.device {
+            iface.mtu
+        } else {
+            let flow = crate::ipv6::route::Flow6 {
+                by: self.by,
+                src: *source,
+                proto: NEXT_HEADER_ICMPV6,
+                ..Default::default()
+            };
+            let (ns, dev) = (iface.net_ns_id, &iface.name);
+            let route = crate::ipv6::route::packet_metrics_in(ns, destination, dev, &flow);
+            path_mtu_by(iface, destination, &route)
+        };
         match self.frag_size {
             0 => mtu,
             own => mtu.min(own),
@@ -1971,20 +1990,20 @@ impl MtuBy {
     }
 }
 
-/// The MTU for a message out of `iface`: the device's or, unless `device_mtu`,
-/// that of the path to `destination` (`dst_mtu`).
-fn icmp6_path_mtu(
+/// `dst_mtu` of a route to `destination` out of `iface` that says `route`
+/// (`ip6_dst_mtu_maybe_forward`): what a Packet Too Big said, else that of the route, else
+/// that of the device.
+fn path_mtu_by(
     iface: &crate::iface::NetIfaceSnapshot,
     destination: &[u8; 16],
-    device_mtu: bool,
+    route: &crate::route::metrics::PacketMetrics,
 ) -> u32 {
-    if device_mtu {
-        return iface.mtu;
-    }
-    let mtu = crate::ipv6::conf::mtu(iface);
-    learned_path_mtu(iface.net_ns_id, destination)
-        .unwrap_or(mtu)
-        .min(mtu)
+    /// `IP6_MAX_MTU`.
+    const MOST: u32 = 0xFFFF + IPV6_HDR_LEN as u32;
+    let device = crate::ipv6::conf::mtu(iface);
+    // `rt6_exceptions_update_pmtu`: at most that of the device.
+    let learned = learned_path_mtu(iface.net_ns_id, destination).map(|mtu| mtu.min(device));
+    learned.or(route.mtu()).unwrap_or(device).min(MOST)
 }
 
 /// The last ICMPv6 messages this host sent of its own accord that are larger
@@ -2152,7 +2171,8 @@ pub fn send_icmp6_headers_in(
         crate::iface::lookup_in(net_ns_id, iface_name).ok_or(Icmp6SendError::NetworkUnreachable)?;
     let first_hop = headers.first_hop(&dst_ip);
     if tx.dontfrag
-        && IPV6_HDR_LEN + headers.len() + body.len() > tx.mtu().of(&iface, &first_hop) as usize
+        && IPV6_HDR_LEN + headers.len() + body.len()
+            > tx.mtu().of(&iface, &src_ip, &first_hop) as usize
     {
         return Err(Icmp6SendError::MessageTooLong);
     }
@@ -2239,7 +2259,7 @@ pub fn send_echo_request_in(
         source,
         dst,
         &body,
-        crate::ipv6::conf::hop_limit(net_ns_id, iface_name),
+        icmp6_hop_limit(net_ns_id, iface_name, &source, &dst),
     )?;
     Ok(payload.len())
 }
@@ -2696,8 +2716,18 @@ pub fn send_icmp6_error_in(
         src_ip,
         dst_ip,
         &body,
-        crate::ipv6::conf::hop_limit(net_ns_id, iface_name),
+        icmp6_hop_limit(net_ns_id, iface_name, &src_ip, &dst_ip),
     )
+}
+
+/// The hop limit of an ICMPv6 message that no socket sends (`ip6_sk_dst_hoplimit`).
+fn icmp6_hop_limit(net_ns_id: u64, device: &str, src: &[u8; 16], dst: &[u8; 16]) -> u8 {
+    let flow = crate::ipv6::route::Flow6 {
+        src: *src,
+        proto: NEXT_HEADER_ICMPV6,
+        ..Default::default()
+    };
+    crate::ipv6::route::hop_limit_in(net_ns_id, dst, device, &flow)
 }
 
 // ── Inbound dispatch ────────────────────────────────────────────────
@@ -3314,7 +3344,7 @@ fn handle_icmp6(
                 src,
                 src_ip,
                 &reply,
-                crate::ipv6::conf::hop_limit(net_ns_id, iface),
+                icmp6_hop_limit(net_ns_id, iface, &src, &src_ip),
             );
             true
         }
@@ -3794,12 +3824,12 @@ fn update_path_mtu(net_ns_id: u64, iface: &str, ifindex: u32, hop_limit: u8, bod
         | crate::ipv6::route::NextHop::Gateway { iface: out, .. } => out,
         crate::ipv6::route::NextHop::Unreachable => return,
     };
-    let Some(link_mtu) =
-        crate::iface::lookup_in(net_ns_id, &out).map(|entry| crate::ipv6::conf::mtu(&entry))
-    else {
+    let Some(out) = crate::iface::lookup_in(net_ns_id, &out) else {
         return;
     };
-    if mtu >= learned_path_mtu(net_ns_id, &sent.dst_ip).unwrap_or(link_mtu) {
+    // `__ip6_rt_update_pmtu`: a route that locks its MTU is no exception.
+    let route = crate::ipv6::route::packet_metrics_in(net_ns_id, &sent.dst_ip, &out.name, &flow);
+    if mtu >= path_mtu_by(&out, &sent.dst_ip, &route) {
         return;
     }
     PMTU.lock().insert(

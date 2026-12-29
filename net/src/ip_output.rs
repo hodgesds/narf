@@ -26,9 +26,8 @@
 //!    allocation; a larger one is split by `ip_do_fragment`'s slow path.
 //!
 //! `dst4_mtu()`, what `ip_sk_use_pmtu` sockets go by, is the egress interface's MTU
-//! or the smaller one that an ICMP error said of the way ([`crate::ip_pmtu`]);
-//! PROBE / INTERFACE / OMIT sockets go by the former. The MTU of a route (`RTAX_MTU`)
-//! counts for TCP (`tcp::dst`) and not here.
+//! that of the route (`RTAX_MTU`) if it has one, or the smaller one that an ICMP error
+//! said of the way ([`crate::ip_pmtu`]); PROBE / INTERFACE / OMIT sockets go by the first.
 
 use crate::tcb_map::TcbMap;
 use alloc::vec::Vec;
@@ -37,6 +36,7 @@ use core::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use narf_lib::sync::{IrqSafeSpinLock, Once, OnceLock};
 
 use crate::pkt::ip_checksum;
+use crate::route::metrics::PacketMetrics;
 
 // ── IP_MTU_DISCOVER values (`include/uapi/linux/in.h`) ──────────────────────
 
@@ -89,16 +89,22 @@ pub fn ip_dont_fragment(pmtudisc: i32) -> bool {
     pmtudisc == IP_PMTUDISC_DO || pmtudisc == IP_PMTUDISC_WANT
 }
 
-/// `cork->fragsize` (`ip_setup_cork`) for a datagram to `dst` out of a device with
-/// the MTU `dev_mtu`, and the mode that goes for its header. A socket of
+/// `cork->fragsize` (`ip_setup_cork`) for a datagram to `dst` by a route that says
+/// `route`, out of a device with the MTU `dev_mtu`, and the mode that goes for its header. A socket of
 /// `ip_sk_use_pmtu` goes by the MTU of the way (`dst4_mtu`), another one by that of
 /// the device. Where the former is locked, WANT is as DONT (`ip_dont_fragment`).
 #[inline]
-pub fn fragsize(net_ns_id: u64, dst: [u8; 4], pmtudisc: i32, dev_mtu: u32) -> (u32, i32) {
+pub fn fragsize(
+    net_ns_id: u64,
+    dst: [u8; 4],
+    pmtudisc: i32,
+    dev_mtu: u32,
+    route: &PacketMetrics,
+) -> (u32, i32) {
     if !ip_sk_use_pmtu(pmtudisc) {
         return (dev_mtu.min(IP_MAX_MTU), pmtudisc);
     }
-    let (mtu, locked) = crate::ip_pmtu::dst_mtu(net_ns_id, dst, dev_mtu);
+    let (mtu, locked) = crate::ip_pmtu::dst_mtu(net_ns_id, dst, dev_mtu, route);
     let mode = match pmtudisc {
         IP_PMTUDISC_WANT if locked => IP_PMTUDISC_DONT,
         mode => mode,
@@ -106,8 +112,8 @@ pub fn fragsize(net_ns_id: u64, dst: [u8; 4], pmtudisc: i32, dev_mtu: u32) -> (u
     (mtu, mode)
 }
 
-/// The device MTU of the route a datagram to `dst` leaves through, for
-/// callers that size a datagram before handing it to a sender here (the
+/// The device MTU of the route a datagram to `dst` leaves through, and what the
+/// route says, for callers that size a datagram before handing it to a sender here (the
 /// userspace socket layer delivers local destinations in-process).
 ///
 /// A local destination routes through `lo` (`ip_route_output_key_hash_rcu`
@@ -119,20 +125,26 @@ pub fn route_dev_mtu_in(
     dst: [u8; 4],
     bound_ifindex: u32,
     sent: &crate::route::SocketFlow,
-) -> Option<u32> {
+) -> Option<(u32, PacketMetrics)> {
     if dst[0] == 127 || crate::iface::is_local_addr_in(net_ns_id, dst) {
         // A namespace without a registered `lo` still has Linux's 64 KiB
         // loopback (`loopback_setup`).
-        return Some(crate::iface::lookup_in(net_ns_id, "lo").map_or(64 * 1024, |lo| lo.mtu));
+        let lo = crate::iface::lookup_in(net_ns_id, "lo").map_or(64 * 1024, |lo| lo.mtu);
+        return Some((lo, PacketMetrics::default()));
     }
+    let route = crate::iface::output_route_in(net_ns_id, dst, bound_ifindex, sent).ok();
     if bound_ifindex != 0 {
         return crate::iface::snapshot_all_in(net_ns_id)
             .into_iter()
             .find(|i| crate::iface::ifindex_of(&i.name) == Some(bound_ifindex))
-            .map(|i| i.mtu);
+            .map(|i| {
+                (
+                    i.mtu,
+                    route.map_or_else(Default::default, |route| route.metrics),
+                )
+            });
     }
-    let route = crate::iface::output_route_in(net_ns_id, dst, 0, sent);
-    route.ok().map(|route| route.mtu)
+    route.map(|route| (route.mtu, route.metrics))
 }
 
 /// Why [`append_check`] refused a datagram.

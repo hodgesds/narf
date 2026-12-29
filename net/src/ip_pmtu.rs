@@ -19,6 +19,7 @@ use crate::ip_output::{IPV4_MIN_MTU, IP_MAX_MTU};
 use crate::ip_sysctl::{self, Key};
 use crate::ipv6::exception::ExceptionTable;
 use crate::pkt::IP_PROTO_TCP;
+use crate::route::metrics::PacketMetrics;
 use crate::tcb_map::TcbMap;
 
 const NS_PER_S: u64 = 1_000_000_000;
@@ -96,12 +97,44 @@ pub fn known(net_ns_id: u64, destination: [u8; 4]) -> Option<PathMtu> {
     None
 }
 
-/// `dst_mtu` of a route to `destination` whose device has the MTU `device`, and whether
-/// it is locked.
-pub fn dst_mtu(net_ns_id: u64, destination: [u8; 4], device: u32) -> (u32, bool) {
+/// `dst_mtu` of a route to `destination` that says `route`, whose device has the MTU
+/// `device`, and whether it is locked (`ip_dst_mtu_maybe_forward`, `ip_mtu_locked`): what
+/// an ICMP error said counts before the route, and that before the device.
+pub fn dst_mtu(
+    net_ns_id: u64,
+    destination: [u8; 4],
+    device: u32,
+    route: &PacketMetrics,
+) -> (u32, bool) {
     let known = known(net_ns_id, destination);
-    let mtu = known.map_or(device, |known| known.mtu);
-    (mtu.min(IP_MAX_MTU), known.is_some_and(|known| known.locked))
+    let locked = route.mtu_locked || known.is_some_and(|known| known.locked);
+    let mtu = known.map(|known| known.mtu).or_else(|| route.mtu());
+    (mtu_or(mtu, device, locked && route.by_gateway), locked)
+}
+
+/// `mtu` of a route, or that of its device. A route through a gateway whose MTU is locked
+/// without saying which has 576 at most.
+pub(crate) fn mtu_or(mtu: Option<u32>, device: u32, locked: bool) -> u32 {
+    let mtu = mtu.unwrap_or(match locked {
+        true => device.min(576),
+        false => device,
+    });
+    mtu.min(IP_MAX_MTU)
+}
+
+/// `ip_dst_mtu_maybe_forward` for a packet that this host passes on by such a route:
+/// "should always honour route mtu", and what an ICMP error said only if the route locks
+/// its MTU (`net.ipv4.ip_forward_use_pmtu` is off).
+pub(crate) fn forward_mtu(
+    net_ns_id: u64,
+    destination: [u8; 4],
+    device: u32,
+    route: &PacketMetrics,
+) -> u32 {
+    if route.mtu_locked {
+        return dst_mtu(net_ns_id, destination, device, route).0;
+    }
+    mtu_or(route.mtu(), device, false)
 }
 
 /// The next `count` destinations in `net_ns_id` whose path MTU is known, behind the place
@@ -148,8 +181,8 @@ pub fn update(net_ns_id: u64, destination: [u8; 4], mtu: u32) {
         return;
     };
     let before = known(net_ns_id, destination);
-    let old = before.map_or(route.mtu, |known| known.mtu).min(IP_MAX_MTU);
-    if old < mtu || before.is_some_and(|known| known.locked) {
+    let (old, locked) = dst_mtu(net_ns_id, destination, route.mtu, &route.metrics);
+    if old < mtu || locked {
         return;
     }
     let limits = limits(net_ns_id);
@@ -249,7 +282,12 @@ pub fn mtus6(
         None if local => 64 * 1024,
         None => return None,
     };
-    let known = crate::ipv6_stack::path_mtu_to(net_ns_id, destination);
-    let way = known.map_or(device, |(mtu, _)| mtu.min(device));
+    let known =
+        crate::ipv6_stack::path_mtu_to(net_ns_id, destination).map(|(mtu, _)| mtu.min(device));
+    let route = || match local {
+        true => None,
+        false => crate::ipv6::route::packet_metrics_in(net_ns_id, destination, &name, flow).mtu(),
+    };
+    let way = known.or_else(route).unwrap_or(device);
     Some((device, way.min(MOST)))
 }

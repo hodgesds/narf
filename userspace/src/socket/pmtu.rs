@@ -97,8 +97,8 @@ impl SocketFile {
             ..Default::default()
         };
         let to = ip.to_be_bytes();
-        let device = ip_output::route_dev_mtu_in(ns, to, oif, &flow)?;
-        Some(ip_pmtu::dst_mtu(ns, to, device).0)
+        let (device, route) = ip_output::route_dev_mtu_in(ns, to, oif, &flow)?;
+        Some(ip_pmtu::dst_mtu(ns, to, device, &route).0)
     }
 
     fn mtu6(&self, ip: &[u8; 16]) -> Option<u32> {

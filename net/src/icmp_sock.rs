@@ -173,7 +173,7 @@ pub struct EchoSendOpts {
     /// `sk_mark`, `sk_uid` and `ipc.tos`, by which the rules route the message. The
     /// header has that type of service.
     pub route_by: crate::route::RouteBy,
-    /// `ipc.ttl` (`IP_TTL`), else that of `net.ipv4.ip_default_ttl`.
+    /// `ipc.ttl` (`IP_TTL`), else that of the route or `net.ipv4.ip_default_ttl`.
     pub ttl: Option<u8>,
     /// `RT_SCOPE_LINK` (`SO_DONTROUTE`): only a route without a gateway.
     pub onlink: bool,
@@ -543,6 +543,7 @@ pub fn icmp_echo_send_tstamped(
         dev: iface,
         nexthop,
         src,
+        metrics: route,
     } = {
         let sent = opts.flow(IP_PROTO_ICMP);
         let flow = crate::route::Flow4 {
@@ -554,7 +555,8 @@ pub fn icmp_echo_send_tstamped(
     let src_ip = opts.src.filter(|s| *s != [0; 4]).unwrap_or(src);
     // `ip_append_data` (`ip_setup_cork` + `__ip_append_data`), before the
     // neighbour is resolved.
-    let (mtu, pmtudisc) = crate::ip_output::fragsize(sock.net_ns_id, target, pmtudisc, iface.mtu);
+    let (mtu, pmtudisc) =
+        crate::ip_output::fragsize(sock.net_ns_id, target, pmtudisc, iface.mtu, &route);
     let optlen = opts.optlen();
     match crate::ip_output::append_check(pmtudisc, mtu, icmp_len + optlen) {
         Ok(()) => {}
@@ -605,7 +607,7 @@ pub fn icmp_echo_send_tstamped(
     );
     frame[ETH_HDR_LEN + 1] = opts.route_by.tos;
     let ttl = opts.ttl;
-    frame[ETH_HDR_LEN + 8] = ttl.unwrap_or_else(|| crate::ip_sysctl::default_ttl(sock.net_ns_id));
+    frame[ETH_HDR_LEN + 8] = ttl.unwrap_or_else(|| route.ttl(sock.net_ns_id));
     // `__ip_make_skb`: DF from IP_MTU_DISCOVER, then `ip_select_ident`.
     crate::ip_output::make_header(
         sock.net_ns_id,
@@ -923,6 +925,7 @@ fn handle_echo_request(
         dev: iface,
         nexthop,
         src,
+        metrics: route,
     } = {
         // `icmp_reply`: from the address that was asked, with the type of service
         // of the request and no mark (`fwmark_reflect` is off).
@@ -988,7 +991,7 @@ fn handle_echo_request(
         src_ip,
     );
     frame[ETH_HDR_LEN + 1] = tos;
-    frame[ETH_HDR_LEN + 8] = crate::ip_sysctl::default_ttl(net_ns_id);
+    frame[ETH_HDR_LEN + 8] = route.ttl(net_ns_id);
     // `icmp_reply` sends through the per-CPU ICMP control socket, which
     // `icmp_sk_init` sets to IP_PMTUDISC_DONT: no DF, an ID from
     // `__ip_select_ident`, and fragmented when the echoed payload exceeds
@@ -998,6 +1001,7 @@ fn handle_echo_request(
         src_ip,
         crate::ip_output::IP_PMTUDISC_DONT,
         iface.mtu,
+        &route,
     );
     if crate::ip_output::append_check(crate::ip_output::IP_PMTUDISC_DONT, mtu, icmp_len).is_err() {
         frame.discard(&iface);

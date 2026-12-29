@@ -136,7 +136,7 @@ impl Default for UdpOptions {
             ip_recvttl: false,
             bind_to_device: 0,
             reuseport: false,
-            ip_ttl: 0, // 0 = use system default (64)
+            ip_ttl: 0, // 0 = that of the route, or else the default
             ip_tos: 0,
             ip_pmtudisc: 1, // IP_PMTUDISC_WANT: DF set (NARF's prior default)
             ip_src_override: None,
@@ -723,6 +723,7 @@ fn udp_send_inner(
         dev: iface,
         nexthop,
         src,
+        metrics: route,
     } = iface::ethernet_route_for(
         crate::route::Flow4 {
             onlink: options.dontroute,
@@ -754,7 +755,8 @@ fn udp_send_inner(
     // a datagram above what IP_MTU_DISCOVER lets this socket send unfragmented
     // is EMSGSIZE. Linux's `ip_local_error` record is the socket layer's to
     // queue, with the MTU carried here.
-    let (mtu, ip_pmtudisc) = crate::ip_output::fragsize(net_ns_id, dst.ip, ip_pmtudisc, iface.mtu);
+    let (mtu, ip_pmtudisc) =
+        crate::ip_output::fragsize(net_ns_id, dst.ip, ip_pmtudisc, iface.mtu, &route);
     let udp_len = UDP_HDR_LEN + payload.len();
     // A GSO send is appended against `IP_MAX_MTU`, not the path MTU
     // (`__ip_append_data`: `mtu = cork->gso_size ? IP_MAX_MTU : fragsize`).
@@ -874,7 +876,7 @@ fn udp_send_inner(
         frame[ETH_HDR_LEN + 1] = ip_tos;
     }
     frame[ETH_HDR_LEN + 8] = match ip_ttl {
-        0 => crate::ip_sysctl::default_ttl(net_ns_id),
+        0 => route.ttl(net_ns_id),
         ttl => ttl,
     };
     // `__ip_make_skb`: the DF bit from IP_MTU_DISCOVER and the datagram's

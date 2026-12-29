@@ -22,6 +22,7 @@ use narf_io::pool::DmaPool;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::obj_memory::ObjMemory;
+use crate::route::metrics::PacketMetrics;
 
 pub use crate::txq::TxSkbInfo;
 
@@ -3238,6 +3239,8 @@ pub(crate) struct Ipv4Egress {
     pub dev: NetIfaceSnapshot,
     pub nexthop: [u8; 4],
     pub src: [u8; 4],
+    /// What the route says of the MTU and the TTL.
+    pub metrics: PacketMetrics,
 }
 
 impl Ipv4Egress {
@@ -3251,6 +3254,7 @@ impl Ipv4Egress {
             dev,
             nexthop: route.nexthop.0,
             src,
+            metrics: route.metrics,
         }
     }
 }
@@ -3295,6 +3299,7 @@ pub(crate) fn ethernet_route_for(
         src: dev.ipv4,
         dev,
         nexthop: dst,
+        metrics: Default::default(),
     })
 }
 
@@ -3304,7 +3309,10 @@ pub struct OutputRoute {
     /// The source that they take where the socket has none.
     pub src: [u8; 4],
     pub ifindex: u32,
+    /// That of the device.
     pub mtu: u32,
+    /// What the route says of the MTU and the TTL.
+    pub metrics: PacketMetrics,
 }
 
 /// `ip_route_output_flow` for the datagrams `sent` to `dst`, out of the device
@@ -3320,6 +3328,7 @@ pub fn output_route_in(
         src: egress.src,
         ifindex: egress.dev.ifindex,
         mtu: egress.dev.mtu,
+        metrics: egress.metrics,
     })
 }
 
