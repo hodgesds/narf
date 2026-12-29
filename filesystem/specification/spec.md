@@ -1080,6 +1080,8 @@ impl FsError {
 // without SA_RESTART. Maps to EINTR where a call cannot be run again.
 // FsError::NoKey: an fscrypt key is absent (an encrypted file opened or a
 // directory changed while locked, a key the keyring does not hold). ENOKEY.
+// FsError::ConnectionReset: the peer reset the connection of a socket that is
+// read or written. ECONNRESET.
 
 pub fn begin_path_mutation(
     parent: &dyn DirOps,
@@ -1437,6 +1439,7 @@ pub enum InstallFdError { NoDescriptor /* EMFILE */, Report(FsError) }
 
 // IoctlContext additions (defaults: None / Err / false):
 fn fsuid(&self) -> Option<u32>;  // current_fsuid(): fscrypt v2 key claims
+fn in_compat_syscall(&self) -> bool; // the arguments have the 32-bit layout
 fn want_write(&self) -> Result<(), FsError>; // mnt_want_write_file: ReadOnly
                                  // where the descriptor's mount is (default: Ok)
 fn euid(&self) -> Option<u32>;   // current_euid()
@@ -1606,6 +1609,9 @@ device work that was given up on: a GPU job that hung its ring, and one
 abandoned behind such a job or submitted on a context that caused a hang.
 `poll_readiness_at` defaults to `poll_readiness`; offset-sensitive device
 descriptions such as `/dev/kmsg` override it so EOF is not reported readable.
+`poll_readiness_for(offset, interest)` defaults to `poll_readiness_at`; a file
+whose answer depends on what the caller asks for (`poll_requested_events`), such
+as a video node, overrides it, and wrappers forward it.
 `llseek(offset, whence) -> Option<Result<u64, i64>>` defaults to `None`
 (generic byte-position `lseek`); a device whose position is not a byte offset
 returns `Some` and fully answers `lseek(2)` after the `SEEK_MAX` check — today
@@ -5444,8 +5450,12 @@ the solicited-node groups of the addresses and those of all routers. `mcfilter6`
 heading alone.
 
 `/proc/net/tcp` rows follow Linux `get_tcp4_sock` column order through the
-congestion-window and slow-start-threshold tail. Timer, probe, RTO, delayed-ACK,
-and congestion values come from the TCP snapshot hook. The uid and inode
+congestion-window and slow-start-threshold tail, and `/proc/net/tcp6` rows are the
+same with IPv6 addresses. The row of a half-open connection of a listener and of
+one without a socket in TIME-WAIT or FIN-WAIT-2 (`TcpRow`) ends after the reference count (`get_openreq4`,
+`get_timewait4_sock`), and `sockstat` counts neither as a socket in use. Timer,
+probe, RTO, delayed-ACK, and congestion values come from the TCP snapshot hook. The
+uid and inode
 columns of `/proc/net/{tcp,tcp6,udp,udp6}` are the owning socket's `sk_uid`
 (creator fsuid) and sockfs inode — the inode `/proc/<pid>/fd/<n>` names as
 `socket:[ino]`; a TCB that outlives its socket, and kernel-internal endpoints,
@@ -5455,7 +5465,10 @@ kernel's own UDP endpoints.
 endpoints in the selected namespace. Stack-backed listeners appear only once;
 unconnected or merely-bound streams are omitted. Ring receive queues report
 buffered bytes (pending connections for listeners), with no synthetic packet
-retransmission or timer values. Closing the socket removes its inode from the
+retransmission or timer values. An end whose own side alone is shut down is in
+FIN_WAIT2 and one with a peer that shut down in CLOSE_WAIT; past both it is gone.
+One that waits for accept(2) has the inode 0 and the uid of its listener, and then
+those of who accepts it. Closing the socket removes its inode from the
 table. IPv6 socket table headers use Linux's `remote_address` label, including
 `tcp6`, `udp6`, and `raw6`, so lsof accepts their inode-bearing rows.
 `/proc/net/sockstat` and `sockstat6` expose Linux's line and field names and

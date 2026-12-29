@@ -367,8 +367,9 @@ So the surface is small and grows deliberately. Today:
 | `narf_pci_intx_release` | `(u64) -> i32` | `free_irq` for the INTx line (also at teardown); requires `BusDevice` |
 | `narf_usb_config_descriptor` | `(u64, *mut u8, usize, *mut usize) -> i32` | copy the probed configuration descriptor; `-105` with the required length when short; requires `BusDevice` |
 | `narf_usb_configure` | `(u64, *const u8, usize, usize, u64, *mut u64) -> i32` | configure endpoints by address (attributes come from the descriptor); returns a request id |
-| `narf_usb_control` | `(u64, *const u8, *const u8, usize, usize, u64, *mut u64) -> i32` | 8-byte SETUP + OUT data (or `len = 0` for IN); `SET_ADDRESS` refused |
-| `narf_usb_submit` | `(u64, u8, *const u8, usize, usize, u64, *mut u64) -> i32` | one bulk/interrupt transfer on a configured endpoint; IN passes a null data pointer and its capacity |
+| `narf_usb_control` | `(u64, *const u8, *const u8, usize, usize, u64, *mut u64) -> i32` | 8-byte SETUP + OUT data (or `len = 0` for IN); `SET_ADDRESS` refused; a cleared halt starts an idle bulk endpoint anew at the host controller too |
+| `narf_usb_control_msg` | `(u64, *const u8, *const u8, usize, u32, usize, u64, *mut u64) -> i32` | `usb_control_msg`: `narf_usb_control` that ends with `-110` after so many milliseconds, 0 for no limit |
+| `narf_usb_submit` | `(u64, u8, *const u8, usize, usize, u64, *mut u64) -> i32` | one bulk/interrupt transfer on a configured endpoint; IN passes a null data pointer and its capacity (4096 bytes at most; for an isochronous endpoint what its descriptors say that it sends in one service interval, below 16 MiB) |
 | `narf_usb_poll` | `(u64, u64, *mut u8, usize, *mut usize) -> i32` | `-11` pending; `-105` keeps the result; otherwise copies IN data, stores the length, returns the URB status and consumes the id |
 | `narf_usb_cancel` | `(u64, u64) -> i32` | request cancellation of a bulk or interrupt-IN request; keep polling |
 | `narf_usb_serial_register` | `(u64, u32, usize, u64, *mut u32) -> i32` | publish `/dev/ttyUSB<N>` backed by the device; kick callback on writes |
@@ -376,12 +377,16 @@ So the surface is small and grows deliberately. Today:
 | `narf_usb_serial_rx` | `(u64, u32, *const u8, usize) -> i32` | deliver received bytes to readers; returns bytes accepted |
 | `narf_usb_set_interface` | `(u64, u8, u8, usize, u64, *mut u64) -> i32` | select an alternate setting: reconfigure its endpoints (isochronous IN included) and send `SET_INTERFACE`; `-16` while a transfer is pending on the old endpoints; returns a request id |
 | `narf_usb_video_register` | `(u64, u8, usize, u64, *mut u32) -> i32` | publish `/dev/video<N>` for a VideoStreaming interface; formats and controls come from its descriptors; the event callback runs on each STREAMON / STREAMOFF and each relayed control request |
-| `narf_usb_video_request` | `(u64, u32, *mut u32) -> i32` | the waiting request as four `u32`s `[seq, op (1 start, 2 stop), payload bytes, frame bytes]`, once the camera is committed to the stream; `-11` when none waits |
+| `narf_usb_video_request` | `(u64, u32, *mut u32) -> i32` | the waiting request as four `u32`s `[seq, op, payload bytes, frame bytes]`, once the camera is committed to the stream; op is 1 to start, with 0x100 if all frames have that many bytes, 0x200 at SuperSpeedPlus, 0x400 at high speed with a `bcdUSB` of 2.20 and the camera's `UVC_QUIRK_STREAM_NO_FID`, `_INVALID_DEVICE_SOF` and `_MJPEG_NO_EOF`, or 2 to stop; `-11` when none waits |
 | `narf_usb_video_done` | `(u64, u32, u32, i32) -> i32` | answer request `seq` with 0 or a negative errno (which fails the ioctl) |
-| `narf_usb_video_frame` | `(u64, u32, *const u8, usize) -> i32` | deliver one whole frame (at most 32 MiB) to the node's readers |
+| `narf_usb_video_frame` | `(u64, u32, *const u64, *const u8, usize) -> i32` | deliver one frame to the node's readers, with three `u64`s `[frames begun before it, capture time in ns, flags (1 damaged, 2 the stream has ended: no data)]` |
+| `narf_usb_video_header` | `(u64, u32, *const u64, *const u8, usize) -> i32` | deliver the header of one payload (3..=255 bytes) to the metadata node, before its frame, with two `u64`s `[time, USB frame number]` |
+| `narf_usb_video_log` | `(u64, u32, u32, *const u8, usize) -> i32` | tell the kernel log a line of up to 512 bytes about the node's camera at `KERN_DEBUG`, behind the camera's name if the third argument is not 0 |
+| `narf_usb_video_stats` | `(u64, u32, *const u32, usize) -> i32` | tell what the node's stream has come to since it started, 15 numbers for its file `stats` in debugfs: frames, packets, empty ones, those with an error, those with a broken header; frames with an early, an initial and a constant PTS; frames with enough SCRs and with differing ones; how many USB frames went by, the last, the least and the greatest of them; 1 once there was a packet |
+| `narf_usb_frame_number` | `(u64) -> i32` | the number of the USB frame that the controller is in (0..=2047); `-95` if it does not tell |
 | `narf_usb_video_ctrl_request` | `(u64, u32, *mut u32) -> i32` | the waiting control request as six `u32`s `[seq, bRequest, selector, unit, length, first 4 bytes of SET_CUR]`, for the camera's VideoControl interface, or its VideoStreaming interface if the unit is 0; `-11` when none waits |
-| `narf_usb_video_ctrl_data` | `(u64, u32, u32, *mut u8, usize) -> i32` | all the bytes that SET_CUR request `seq` sends (at most 48) |
-| `narf_usb_video_ctrl_done` | `(u64, u32, u32, i32, *const u8, usize) -> i32` | answer control request `seq` with 0 and the bytes a GET read (at most 48), or a negative errno |
+| `narf_usb_video_ctrl_data` | `(u64, u32, u32, *mut u8, usize) -> i32` | all the bytes that SET_CUR request `seq` sends (at most 4096) |
+| `narf_usb_video_ctrl_done` | `(u64, u32, u32, i32, *const u8, usize) -> i32` | answer control request `seq` with 0 and the bytes a GET read (at most 4096), or a negative errno |
 | `narf_blk_register` | `(u64, *const u8, usize, *const u64, usize, u64) -> i32` | publish a disk: name, geometry `[block size, capacity, max blocks, flags]`, request callback, cookie |
 | `narf_blk_copy_in` | `(u64, u64, u64, u64, usize, usize) -> i32` | inside a write request: copy request bytes into one of the module's DMA buffers |
 | `narf_blk_copy_out` | `(u64, u64, u64, u64, usize, usize) -> i32` | inside a read request: copy DMA buffer bytes into the request |
