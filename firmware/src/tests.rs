@@ -980,3 +980,39 @@ fn make_cpio_newc(files: &[(&str, &[u8])]) -> alloc::vec::Vec<u8> {
     pad4(&mut out);
     out
 }
+
+/// A driver's request loads a file in the driver's domain. The blob, its name
+/// and its backing are then those of every later caller.
+fn smoke_firmware_loaded_by_a_driver() -> TestResult {
+    use narf_lib::id::DomainId;
+    use narf_scheduler::domain_scope::BuiltinDomainScope;
+    const NAME: &str = "vendor/of-a-driver.bin";
+    let loaded = {
+        let _driver = BuiltinDomainScope::enter(DomainId::DRIVER_2);
+        let bytes = alloc::vec![0x42u8; 300];
+        crate::registry::install_raw_unsigned(
+            alloc::string::String::from(NAME),
+            &bytes,
+            BlobSource::Rootfs,
+        )
+    };
+    if loaded.is_err() {
+        return TestResult::Fail("the file was not taken");
+    }
+    let _task = BuiltinDomainScope::enter(DomainId::USERSPACE_K);
+    let (_write, read) = bootstrap_authority();
+    let Ok(blob) = open(NAME, &read) else {
+        return TestResult::Fail("another domain does not find the blob");
+    };
+    let good = match view_of(&blob) {
+        Ok(view) => narf_memory::is_shared(view.name) && view.bytes == [0x42u8; 300],
+        Err(_) => false,
+    };
+    let listed = snapshot().iter().any(|identity| identity.name == NAME);
+    if good && listed {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("the blob is the driver's own memory")
+    }
+}
+kernel_test_in!("firmware", smoke_firmware_loaded_by_a_driver);

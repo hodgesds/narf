@@ -15482,7 +15482,6 @@ fn smoke_hid_elan_mute_led_class_device() -> TestResult {
     }
     let (id, node) = ROUTER.register_device(caps);
     let fail = |msg: &'static str| {
-        narf_drivers_leds::unregister_led(ELAN_MUTE_LED_NAME);
         ROUTER.unregister_device(id);
         TestResult::Fail(msg)
     };
@@ -15520,7 +15519,21 @@ fn smoke_hid_elan_mute_led_class_device() -> TestResult {
     if dev.brightness() != 0 {
         return fail("brightness() must read back 0");
     }
-    narf_drivers_leds::unregister_led(ELAN_MUTE_LED_NAME);
+    // A second touchpad gets an LED of its own, and each takes its own away.
+    let second = crate::hid_elan::register_mute_led(node.clone());
+    let lookup = narf_drivers_leds::lookup_led_by_name;
+    if lookup("elan:red:mute_1").is_none() {
+        return fail("the second touchpad has no LED of its own");
+    }
+    drop(dev);
+    let left = (
+        lookup(ELAN_MUTE_LED_NAME).is_some(),
+        lookup("elan:red:mute_1").is_some(),
+    );
+    drop(second);
+    if left != (false, true) || lookup("elan:red:mute_1").is_some() {
+        return fail("a touchpad did not take its own LED away");
+    }
     ROUTER.unregister_device(id);
     TestResult::Pass
 }

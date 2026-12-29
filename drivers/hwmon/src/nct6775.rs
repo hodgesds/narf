@@ -582,8 +582,9 @@ pub fn register_isa_driver() {
                 description: chip.name(),
                 bus_loc: "isa",
             });
-            use alloc::sync::Arc;
-            registry::register_device(Arc::new(Nct6775::new(chip, chip_id, index_port, ec)));
+            registry::register_device(narf_lib::sync::shared_arc(Nct6775::new(
+                chip, chip_id, index_port, ec,
+            )));
             return;
         }
         let _ = writeln!(narf_console::Writer, "  nct6775: no chip found");

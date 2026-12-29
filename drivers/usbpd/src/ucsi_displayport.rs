@@ -324,6 +324,7 @@ pub(crate) fn ucsi_register_displayport(
     desc.vdo |= all_assignments << 8;
     desc.vdo |= all_assignments << 16;
     let alt = typec_port_register_altmode(typec, &desc)?;
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     let dp = Arc::new(UcsiDp {
         path: c.ppm.clone(),
         number: c.number,

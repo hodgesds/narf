@@ -18,7 +18,8 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::shared_clone;
+use narf_lib::sync::SharedRegistryLock;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum BoundKind {
@@ -110,11 +111,13 @@ pub struct BoundFirmware {
     pub version: Option<String>,
 }
 
-static BOUND: IrqSafeSpinLock<Vec<BoundDriver>> = IrqSafeSpinLock::new(Vec::new());
+static BOUND: SharedRegistryLock<Vec<BoundDriver>> = SharedRegistryLock::new(Vec::new());
 
 /// Record a successful bind. Idempotent on `name` — re-binding
-/// replaces the prior entry.
+/// replaces the prior entry. The inventory keeps shared copies: a driver
+/// names itself in its own domain's memory.
 pub fn record(b: BoundDriver) {
+    let b = shared_clone(&b);
     let mut g = BOUND.lock();
     if let Some(pos) = g.iter().position(|e| e.name == b.name) {
         g[pos] = b;
@@ -137,8 +140,8 @@ pub fn count() -> usize {
 /// name. Set via `set_firmware`; queried via `firmware_of`. Kept
 /// out of `BoundDriver` so the existing struct-literal bind sites
 /// don't need an extra field.
-static BOUND_FIRMWARE: IrqSafeSpinLock<Vec<(String, BoundFirmware)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static BOUND_FIRMWARE: SharedRegistryLock<Vec<(String, BoundFirmware)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Record the firmware blob a driver loaded. Replaces any prior
 /// firmware entry on the same driver (re-loads pick up new
@@ -147,6 +150,7 @@ static BOUND_FIRMWARE: IrqSafeSpinLock<Vec<(String, BoundFirmware)>> =
 /// regardless so a future `set_firmware`-then-`record` ordering
 /// is also supported.
 pub fn set_firmware(name: &str, fw: BoundFirmware) -> bool {
+    let fw = shared_clone(&fw);
     let mut g = BOUND_FIRMWARE.lock();
     if let Some(e) = g.iter_mut().find(|(n, _)| n == name) {
         e.1 = fw;

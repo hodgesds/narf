@@ -1824,6 +1824,12 @@ pins the CPU. A FRAME file's retained state is shared-heap and
 FRAME-reachable from every scope. The census in
 `docs/BUILTIN_DOMAIN_SCOPING.md` ends at zero undeclared. See
 `filesystem/src/ioctl_domain.rs`.
+What a file of the block family (`DRIVER_1`: disks, loop, zram, nbd,
+device-mapper, sg, NVMe, MTD) allocates in its instance scope is shared memory:
+an ioctl there leaves behind a disk, a partition, a mapping table or a request,
+which filesystems, swap, the block workers and sysfs use in domains of their
+own. The rights are the instance's all the same, and key material takes itself
+out (`narf_memory::OwnAllocScope`). Every other instance keeps its own memory.
 `caller_file(fd: i32) -> Result<Arc<dyn FileOps>, FsError>` is the lookup for a
 request that names a descriptor and arrives without an `IoctlContext`, such as
 a netlink message: the calling process's table, `BadFd` for a descriptor that is
@@ -4485,6 +4491,11 @@ exporter's `FileOps::inode_attrs` returns such an inode.
 `dma_buf_ops.vmap`: `DmaBufVmap::write(offset, data)` stores into the buffer,
 wherever its exporter keeps it, until the mapping is dropped. The default,
 `None`, is for an exporter whose buffer is the RAM that `mmap_backing` returns.
+The importer is another driver, in another domain. An exporter with an instance
+domain passes the future through `ioctl_domain::scope_vmap(domain, future)`: the
+mapping it gives out has a shared header, and each `write` and the drop enter
+the exporter's domain. Data in the importer's own memory is copied through a
+shared buffer of at most 16 KiB on the way.
 
 An exporter owns one `DmaBufObject` per underlying buffer, shared by every fd
 and handle naming that buffer, and forwards `FileOps::ioctl_user` to
@@ -5140,7 +5151,9 @@ link target plus live offset, status flags, mount ID, and inode identity, so
 carries the open file itself (`ProcFdSnapshot::file`), and `fdinfo/<fd>` ends
 with whatever that file's `FileOps::show_fdinfo` writes — Linux's
 `file_operations::show_fdinfo`, which DRM device files use for the
-`drm-*` usage keys. The default writes nothing.
+`drm-*` usage keys. The default writes nothing. A file with an instance domain
+uses `ioctl_domain::scope_fdinfo(domain, out, show)`: `show` writes its lines in
+that domain, and the reader's text grows in shared memory.
 `procfs::current_process_id()` and `procfs::process_comm(pid)` expose the
 caller's process id and a process's name to drivers through the same hooks
 procfs reads them with.

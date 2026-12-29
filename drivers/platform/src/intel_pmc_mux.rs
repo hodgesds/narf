@@ -741,7 +741,7 @@ fn register_port(
 ) -> Result<PmcUsbPortDevs, i64> {
     let usb2_port = read_u8(fwnode, "usb2-port-number")?;
     let usb3_port = read_u8(fwnode, "usb3-port-number")?;
-    let port = Arc::new(PmcUsbPort {
+    let port = narf_lib::sync::shared_arc(PmcUsbPort {
         num: index,
         ipc: ipc.clone(),
         iom: iom.clone(),

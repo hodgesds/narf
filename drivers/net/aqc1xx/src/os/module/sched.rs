@@ -222,6 +222,13 @@ pub mod narf_lib {
             SpinLock as IrqSafeSpinLock, SpinLockGuard as IrqSafeSpinLockGuard,
         };
 
+        /// `shared_arc`: what a module gives the kernel goes through the C
+        /// KABI, whose side of it the kernel allocates, so its own `Arc` stays
+        /// its own memory.
+        pub fn shared_arc<T>(value: T) -> alloc::sync::Arc<T> {
+            alloc::sync::Arc::new(value)
+        }
+
         const EMPTY: u8 = 0;
         const BUSY: u8 = 1;
         const READY: u8 = 2;

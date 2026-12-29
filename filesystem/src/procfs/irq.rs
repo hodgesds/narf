@@ -385,6 +385,8 @@ const FILES: [(&str, Kind); 7] = [
 /// `register_irq_proc(irq, desc)`: `/proc/irq/<irq>/` and its files, and
 /// the descriptor's `/sys/kernel/irq/<irq>/` with them.
 fn register_irq_proc(vector: u8) {
+    // The vector's driver may ask from its own domain.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     for (name, kind) in FILES {
         register_proc(
             &format!("irq/{vector}/{name}"),
