@@ -127,6 +127,9 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
         }
     }
 
+    // Before the first mapping whose pages these find.
+    narf_memory::install_file_fault_hook(crate::mapped_file::demand_frame);
+    narf_memory::install_file_batch_fault_hook(crate::mapped_file::demand_frames_batch);
     let vtable = match shmem_vtable() {
         Some(vtable) => vtable,
         None => {
@@ -182,6 +185,7 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
     let mut perms = RegionPerms::READ
         | RegionPerms::SHARED
         | RegionPerms::EXTERNAL_REFS
+        | RegionPerms::FILE_DEMAND
         | RegionPerms::SYSV_SHM;
     // `do_shmat` opens the segment `O_RDONLY` for SHM_RDONLY, and `do_mmap`
     // clears VM_MAYWRITE for a file that is not open for writing: the segment
@@ -229,18 +233,13 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
             });
         }
         narf_memory::with_address_space_shared_mapping_transaction(as_ref.identity(), || {
-            let mut frames_raw = alloc::vec::Vec::new();
-            if !(vtable.frames)(handle, &mut frames_raw) {
-                return Err(narf_memory::AddressSpaceError::Unmapped);
-            }
-            let map_len = (frames_raw.len() as u64) << 12;
+            let map_len = (vtable.len_of)(handle);
             if map_len != reserve_len {
                 return Err(narf_memory::AddressSpaceError::AlignmentMismatch);
             }
-            let phys = frames_raw
-                .into_iter()
-                .map(narf_memory::PhysAddr::new)
-                .collect();
+            // Each page comes with its first touch (`shm_fault`).
+            let mut phys = narf_memory::region_backing::RegionBacking::new();
+            phys.resize((map_len >> 12) as usize, narf_memory::PhysAddr::new(0));
             let region = Region {
                 base: VirtAddr::new(base),
                 len: map_len,
@@ -314,14 +313,6 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
         shm_record_fixed_punch(as_key, base, base + map_len, lpid);
     }
 
-    // SAFETY: the region was just registered in this live address space.
-    if unsafe { as_ref.materialize_range(VirtAddr::new(base), map_len) }.is_err() {
-        let _ = as_ref.unmap_region(VirtAddr::new(base));
-        shm_cancel_attach(object);
-        ctx.set_return(errno_ret(ENOMEM));
-        return;
-    }
-
     let mut fragments = alloc::vec::Vec::new();
     if fragments.try_reserve_exact(1).is_err() {
         let _ = as_ref.unmap_region(VirtAddr::new(base));
@@ -359,6 +350,19 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
     {
         seg.lpid = lpid;
         seg.atime = now;
+    }
+    drop(_mapping_guard);
+    drop(_quiesced);
+    let populate = as_ref
+        .perms_covering(VirtAddr::new(base), map_len)
+        .is_some_and(|perms| {
+            perms.contains(RegionPerms::LOCKED) && !perms.contains(RegionPerms::LOCK_ONFAULT)
+        });
+    if populate {
+        // `mm_populate` after `mlockall(MCL_FUTURE)`, best-effort.
+        crate::mapped_file::account_populated(true, || {
+            crate::mapped_file::populate_quietly(&as_ref, base, map_len)
+        });
     }
     ctx.set_return(SyscallReturn::ok(base));
 }

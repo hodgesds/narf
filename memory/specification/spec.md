@@ -1087,6 +1087,10 @@ impl shmem_object::ShmemObject {
     pub fn write_out(&self, pages: usize) -> usize;
     pub fn keep_in_memory(&self, keep: bool);
     pub fn usage(&self, first: u64, end: u64) -> (u64, u64);
+    /// For who moves a page to another frame with all its mappings: nobody new gets it in
+    /// between. With `new` the references of the mappings go there.
+    pub fn begin_move(&self, index: u64, phys: PhysAddr) -> bool;
+    pub fn end_move(&self, index: u64, old: PhysAddr, new: Option<PhysAddr>);
 }
 impl shmem_object::HeldPage {
     pub fn phys(&self) -> PhysAddr;

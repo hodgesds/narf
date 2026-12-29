@@ -532,3 +532,133 @@ fn smoke_shmem_pinned_pages_outlive_the_region() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("shmem", smoke_shmem_pinned_pages_outlive_the_region);
+
+/// The pages of a System V segment come at their first touch, each zeroed and with a
+/// reference for the mapping, and the registry finds the segment by them. `SHM_RSS` and
+/// `SHM_SWP` say where they are. They go to swap and come back, but not while `SHM_LOCK`
+/// keeps them, and the segment leaves nothing behind.
+#[cfg(target_arch = "x86_64")]
+fn smoke_shmem_segment_pages_come_at_first_touch_and_go_to_swap() -> TestResult {
+    use crate::{object_of, syscall_vtable};
+    use narf_memory::shmem::{release_mapping, ShmemError};
+    use narf_memory::PhysAddr;
+
+    const PAGE: u64 = 4096;
+    if narf_memory::swap_stats().resident != 0 {
+        return TestResult::Skip("another swap lifecycle is active");
+    }
+    narf_memory::install_swap_backend(narf_memory::ZramBackend::new());
+    let vtable = syscall_vtable();
+    let handle = (vtable.create_segment)(3 * PAGE);
+    let Some(object) = object_of(handle) else {
+        return TestResult::Fail("no segment");
+    };
+    let byte = |phys: u64| PhysAddr::new(phys).kernel_mut_ptr::<u8>();
+    let usage = || (vtable.usage)(handle, 0, 3);
+    let verdict = (|| {
+        if (vtable.len_of)(handle) != 3 * PAGE || usage() != (0, 0) {
+            return Err("a new segment has pages");
+        }
+        let phys = (vtable.fault)(handle, PAGE).map_err(|_| "the fault failed")?;
+        // SAFETY: `fault` gave a reference to the frame.
+        let fresh = unsafe { byte(phys).read_volatile() };
+        // SAFETY: as above.
+        unsafe { byte(phys).write_volatile(0x5A) };
+        let known = (vtable.owns_frame)(phys)
+            && (vtable.frame_refs)(phys) == 1
+            && (vtable.frame_position)(phys) == Some(handle + 1);
+        let locked = (vtable.lock)(handle, 7, 1000, 0, true).is_ok() && (vtable.frame_locked)(phys);
+        release_mapping(phys);
+        if fresh != 0 || usage() != (1, 0) {
+            return Err("one touch does not make one page of zeros");
+        }
+        if !known {
+            return Err("the segment is not found by its page");
+        }
+        if !locked || object.write_out(8) != 0 {
+            return Err("a page of a locked segment went to swap");
+        }
+        if !(vtable.unlock)(handle)
+            || object.write_out(8) != 1
+            || usage() != (0, 1)
+            || (vtable.owns_frame)(phys)
+        {
+            return Err("the page did not go to swap");
+        }
+        let phys = (vtable.fault)(handle, PAGE).map_err(|_| "the page did not come back")?;
+        // SAFETY: as above.
+        let back = unsafe { byte(phys).read_volatile() };
+        release_mapping(phys);
+        if back != 0x5A || usage() != (1, 0) {
+            return Err("the page came back with other contents");
+        }
+        if (vtable.fault)(handle, 3 * PAGE) != Err(ShmemError::PastEnd) {
+            return Err("there is a page past the end");
+        }
+        if object.write_out(8) != 1 {
+            return Err("the page did not go to swap again");
+        }
+        Ok(())
+    })();
+    drop(object);
+    let gone = (vtable.destroy)(handle);
+    match verdict {
+        Err(why) => TestResult::Fail(why),
+        Ok(()) if !gone || narf_memory::swap_stats().resident != 0 => {
+            TestResult::Fail("the segment left a slot behind")
+        }
+        Ok(()) => TestResult::Pass,
+    }
+}
+#[cfg(target_arch = "x86_64")]
+kernel_test_in!(
+    "shmem",
+    smoke_shmem_segment_pages_come_at_first_touch_and_go_to_swap
+);
+
+/// The page of a segment moves to another frame with its mappings' references. While it is to
+/// move, reclaim leaves it alone.
+fn smoke_shmem_segment_page_moves() -> TestResult {
+    use crate::{object_of, syscall_vtable};
+    use narf_memory::shmem::release_mapping;
+    use narf_memory::{PhysAddr, PhysFrame};
+
+    let vtable = syscall_vtable();
+    let handle = (vtable.create_segment)(4096);
+    let Some(object) = object_of(handle) else {
+        return TestResult::Fail("no segment");
+    };
+    let verdict = (|| {
+        let old = (vtable.fault)(handle, 0).map_err(|_| "the fault failed")?;
+        let new = narf_memory::alloc_frame().map_err(|_| "no frame")?;
+        let phys = new.start_address();
+        if !(vtable.begin_move)(old) || object.write_out(8) != 0 {
+            return Err("a page that is to move went to swap");
+        }
+        if !(vtable.replace_frame)(old, phys.raw()) {
+            return Err("the segment did not take the frame");
+        }
+        narf_memory::frame::transfer_frame_memcg(PhysAddr::new(old), phys);
+        narf_memory::free_frame(PhysFrame::new(PhysAddr::new(old)));
+        let moved = !(vtable.owns_frame)(old)
+            && (vtable.owns_frame)(phys.raw())
+            && (vtable.frame_refs)(phys.raw()) == 1;
+        let same = (vtable.fault)(handle, 0) == Ok(phys.raw());
+        if same {
+            release_mapping(phys.raw());
+        }
+        release_mapping(phys.raw());
+        if !moved || !same || (vtable.frame_refs)(phys.raw()) != 0 {
+            return Err("the page's references did not move with it");
+        }
+        Ok(())
+    })();
+    drop(object);
+    let gone = (vtable.destroy)(handle);
+    match verdict {
+        Err(why) => TestResult::Fail(why),
+        Ok(()) if !gone => TestResult::Fail("the segment cannot be destroyed"),
+        Ok(()) => TestResult::Pass,
+    }
+}
+kernel_test_in!("shmem", smoke_shmem_segment_page_moves);

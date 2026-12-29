@@ -35,6 +35,8 @@ const CHUNK: u64 = 512;
 pub struct ShmemObject {
     pages: TcbArc<ObjectPages>,
     policy: SharedPolicy,
+    /// The place of its first page in an interleave cycle.
+    position: u64,
 }
 
 struct ObjectPages {
@@ -127,7 +129,15 @@ impl ShmemObject {
                 commit,
             }),
             policy: SharedPolicy::new(),
+            position: 0,
         }
+    }
+
+    /// Have the first page at `position` of an interleave cycle, so that the first pages of
+    /// many small objects do not all go to one node (`shmem_get_pgoff_policy` adds `i_ino`).
+    pub fn at_position(mut self, position: u64) -> Self {
+        self.position = position;
+        self
     }
 
     /// Its size in pages.
@@ -178,7 +188,8 @@ impl ShmemObject {
     fn new_page(&self, index: u64) -> Result<ShmemPage, ShmemError> {
         let pages = &*self.pages;
         pages.commit.add_page().map_err(|_| ShmemError::NoRoom)?;
-        match ShmemPage::alloc(self.policy.at(index), index, pages.info.stays()) {
+        let position = self.position.wrapping_add(index);
+        match ShmemPage::alloc(self.policy.at(index), position, pages.info.stays()) {
             Ok(mut page) => {
                 page.set_clean();
                 pages.info.list(|| {
@@ -246,6 +257,31 @@ impl ShmemObject {
     /// lately or not. Returns how many are no longer in memory.
     pub fn write_out(&self, pages: usize) -> usize {
         shmem::write_out(&*self.pages, pages)
+    }
+
+    /// Whether the page at `index` lies in `phys`.
+    pub fn has(&self, index: u64, phys: PhysAddr) -> bool {
+        let mut there = false;
+        self.pages.with_page(index, &mut |page| {
+            there = page.in_memory() == Some(phys);
+        });
+        there
+    }
+
+    /// The page at `index`, which lies in `phys`, is to move to another frame. From now on
+    /// nobody new gets it, until [`Self::end_move`]. `false` if it is on its way to swap.
+    pub fn begin_move(&self, index: u64, phys: PhysAddr) -> bool {
+        let mut begun = false;
+        self.pages
+            .with_page(index, &mut |page| begun = page.begin_move(phys));
+        begun
+    }
+
+    /// The page is where it was, at `old`, or in the frame `new`, which has all of its
+    /// mappings then. The object's reference to the frame at `old` goes to the caller.
+    pub fn end_move(&self, index: u64, old: PhysAddr, new: Option<PhysAddr>) {
+        self.pages
+            .with_page(index, &mut |page| page.end_move(old, new));
     }
 
     /// Of the pages `[first, end)`, how many are in memory and how many are in swap.

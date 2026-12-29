@@ -253,6 +253,34 @@ impl ShmemPage {
         true
     }
 
+    /// Have the page at `phys` wait for [`Self::end_move`]: as when it is being written out,
+    /// nobody new gets it.
+    pub(crate) fn begin_move(&mut self, phys: PhysAddr) -> bool {
+        let may = self.may_leave() == Some(phys);
+        if may {
+            self.0 = (self.0 & !WANTED) | LEAVING;
+        }
+        may
+    }
+
+    /// The page is where it was, or with `Some` in another frame, which has all mappings by
+    /// now. That one gets their references. The file's to the frame at `old` is the
+    /// caller's then.
+    pub(crate) fn end_move(&mut self, old: PhysAddr, new: Option<PhysAddr>) {
+        if self.in_memory() != Some(old) || self.0 & LEAVING == 0 {
+            return;
+        }
+        self.0 &= !(LEAVING | WANTED);
+        let Some(new) = new else {
+            return;
+        };
+        for _ in 1..cow::count(old) {
+            cow::inc_ref(new);
+            free_frame(PhysFrame::new(old));
+        }
+        self.0 = new.raw() | (self.0 & FLAGS);
+    }
+
     fn is_clean(&self) -> bool {
         self.0 & (IN_MEMORY | CLEAN) == IN_MEMORY | CLEAN
     }

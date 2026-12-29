@@ -651,7 +651,7 @@ pub(crate) fn shmem_swap_usage(
     ops: &dyn FileOps,
     offset: u64,
 ) -> u64 {
-    use narf_memory::{PageView, RegionPerms};
+    use narf_memory::PageView;
 
     if !ops.is_shmem() || region.len == 0 {
         return 0;
@@ -687,16 +687,22 @@ pub(crate) fn shmem_swap_usage(
 /// bytes.
 pub(crate) fn swapped_shmem_len(space: &AddressSpace, region: &narf_memory::Region) -> u64 {
     let pages = region.len >> 12;
-    if pages == 0 || !region.perms.contains(RegionPerms::SHMEM) {
+    let base = region.base.as_u64();
+    let segment = region.perms.contains(RegionPerms::SYSV_SHM);
+    if pages == 0 || !segment && !region.perms.contains(RegionPerms::SHMEM) {
         return 0;
     }
-    let Some((ops, offset)) = shared_file_at(space.identity(), region.base.as_u64()) else {
-        return 0;
-    };
-    let first = offset >> 12;
+    let file = shared_file_at(space.identity(), base);
     let from = |page: u64| {
-        ops.cachestat_range(first + page, first + pages - 1)
-            .is_some_and(|found| found.nr_evicted != 0)
+        if segment {
+            let va = base + page * 4096;
+            return crate::handlers::shm_swapped(space.identity(), va, pages - page) != 0;
+        }
+        file.as_ref().is_some_and(|(ops, offset)| {
+            let first = offset >> 12;
+            ops.cachestat_range(first + page, first + pages - 1)
+                .is_some_and(|found| found.nr_evicted != 0)
+        })
     };
     // The last such page, by halves.
     let (mut below, mut above) = (0, pages);
@@ -714,14 +720,16 @@ pub(crate) fn swapped_shmem_len(space: &AddressSpace, region: &narf_memory::Regi
 /// Fault in the page of shared memory at `va` of `space` if it is in swap, for a core dump
 /// (`get_dump_page`). Whether it was.
 pub(crate) fn fault_swapped_shmem(space: &AddressSpace, va: u64) -> bool {
-    let Some((ops, offset)) = shared_file_at(space.identity(), va) else {
-        return false;
+    let in_swap = match shared_file_at(space.identity(), va) {
+        Some((ops, offset)) => {
+            let index = offset >> 12;
+            ops.is_shmem()
+                && ops
+                    .cachestat_range(index, index)
+                    .is_some_and(|found| found.nr_evicted != 0)
+        }
+        None => crate::handlers::shm_swapped(space.identity(), va, 1) != 0,
     };
-    let index = offset >> 12;
-    let in_swap = ops.is_shmem()
-        && ops
-            .cachestat_range(index, index)
-            .is_some_and(|found| found.nr_evicted != 0);
     // SAFETY: the dumping task's own space, whose tables are live.
     in_swap && unsafe { space.demand_alloc_page(VirtAddr::new(va)) }.is_ok()
 }
@@ -2696,8 +2704,11 @@ struct FaultExpansion {
 pub(crate) fn demand_frame(address_space_id: u64, vaddr: u64) -> Result<u64, FileFaultError> {
     // The faulting task's id rides along so the fill counts as a minor
     // (page-cache hit) or major (file read) fault for that task.
-    let (phys, expansion) =
-        demand_frame_inner(address_space_id, vaddr, crate::handlers::current_task_id())?;
+    let task = crate::handlers::current_task_id();
+    let (phys, expansion) = match demand_frame_inner(address_space_id, vaddr, task) {
+        Err(FileFaultError::NoOwner) => (segment_frame(address_space_id, vaddr, task)?, None),
+        other => other?,
+    };
     if let Some(expansion) = expansion {
         // A recorded batch (#737 step 2) outranks the fixed window:
         // the caller once named this whole range as its upcoming scan,
@@ -2717,6 +2728,20 @@ pub(crate) fn demand_frame(address_space_id: u64, vaddr: u64) -> Result<u64, Fil
         );
     }
     Ok(phys)
+}
+
+/// [`demand_frame_inner`] for a page of a System V segment, which is no file here.
+fn segment_frame(address_space_id: u64, vaddr: u64, task: u64) -> Result<u64, FileFaultError> {
+    let watch = FillWatch::start();
+    match crate::handlers::shm_fault(address_space_id, vaddr & !0xFFF) {
+        None => Err(FileFaultError::NoOwner),
+        Some(Ok(phys)) => {
+            note_file_fault(task, watch.was_read());
+            Ok(phys)
+        }
+        Some(Err(ShmemError::NoMemory(_))) => Err(FileFaultError::NoMemory(None)),
+        Some(Err(_)) => Err(FileFaultError::Bus),
+    }
 }
 
 /// The batch fill hook installed in `narf-memory` beside
@@ -2743,7 +2768,11 @@ pub(crate) fn demand_frames_batch(address_space_id: u64, first_vaddr: u64, out: 
         } else {
             // Batch prefetch, never a fault: fault_task 0, so the fill
             // counts nothing even when it reads from the file.
-            if let Ok((phys, _)) = demand_frame_inner(address_space_id, vaddr, 0) {
+            let found = match demand_frame_inner(address_space_id, vaddr, 0) {
+                Err(FileFaultError::NoOwner) => segment_frame(address_space_id, vaddr, 0),
+                other => other.map(|(phys, _)| phys),
+            };
+            if let Ok(phys) = found {
                 out[index] = phys;
             }
             index += 1;

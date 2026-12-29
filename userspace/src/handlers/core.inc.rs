@@ -14249,6 +14249,10 @@ fn hugetlb_policy_nodes() -> Option<u64> {
 fn mapping_page_index(va: u64) -> u64 {
     crate::mapped_file::interleave_position(mbind_scope(), va)
         .or_else(|| {
+            let (handle, offset) = shm_object_at(mbind_scope(), va)?;
+            Some(handle.wrapping_add(offset >> 12))
+        })
+        .or_else(|| {
             let phys = mapped_phys(current_address_space()?.as_ref(), va)?;
             (shmem_vtable()?.frame_position)(phys)
         })
@@ -15192,6 +15196,19 @@ pub struct ShmemSyscallVtable {
     /// Create an unnamed MAP_SHARED object. Returned frames each carry one
     /// creator reference which the caller releases after VMA publication.
     pub create_anonymous: fn(len: u64, out: &mut alloc::vec::Vec<u64>) -> bool,
+    /// The backing of a System V segment, which no process owns: its pages come at their
+    /// first touch. 0 on failure.
+    pub create_segment: fn(len: u64) -> u64,
+    /// The page at `offset` of a segment, with a reference for the mapping that faults
+    /// there. It may sleep.
+    pub fault: fn(handle: u64, offset: u64) -> Result<u64, narf_memory::shmem::ShmemError>,
+    /// How many of the pages `[first, end)` of a segment are in memory, and how many in swap.
+    pub usage: fn(handle: u64, first: u64, end: u64) -> (u64, u64),
+    /// The page at `phys` is to move: nobody new maps it until `replace_frame` or
+    /// `end_move`. `false` if it can't move now.
+    pub begin_move: fn(phys: u64) -> bool,
+    /// It stays where it is.
+    pub end_move: fn(phys: u64),
     /// Largest supported handle, used for SysV SHMMAX/SHMALL reporting.
     pub max_len: fn() -> u64,
     pub len_of: fn(handle: u64) -> u64,
@@ -25949,8 +25966,8 @@ struct ShmSegment {
     dtime: i64,
     ctime: i64,
     nattch: u64,
-    /// Linux SHM_LOCKED state. Backing is eagerly resident; the shmem vtable
-    /// additionally blocks explicit frame migration while this is set.
+    /// Linux SHM_LOCKED state. The shmem vtable keeps the pages out of swap and
+    /// blocks explicit frame migration while this is set.
     locked: bool,
     /// `IPC_RMID` removes the id/key immediately but retains the backing and
     /// metadata until the last live (or in-progress) attachment is gone.
@@ -26179,6 +26196,9 @@ pub fn proc_sysvipc_shm() -> alloc::string::String {
             .unwrap_or_default()
     };
     for (id, seg) in rows {
+        // `shm_add_rss_swap`.
+        let (resident, swapped) =
+            shmem_vtable().map_or((0, 0), |vtable| (vtable.usage)(seg.handle, 0, u64::MAX));
         let _ = writeln!(
             out,
             "{:10} {:10}  {:4o} {:10} {:5} {:5}  {:5} {:5} {:5} {:5} {:5} {:10} {:10} {:10} {:10} {:10}",
@@ -26196,8 +26216,8 @@ pub fn proc_sysvipc_shm() -> alloc::string::String {
             seg.atime,
             seg.dtime,
             seg.ctime,
-            0,
-            0
+            resident * 4096,
+            swapped * 4096
         );
     }
     out
@@ -26578,6 +26598,28 @@ fn shm_object_at(as_key: u64, uaddr: u64) -> Option<(u64, u64)> {
     let segments = SHM_SEGMENTS.lock();
     let segment = segments.as_ref()?.get(&object)?;
     Some((segment.handle, offset))
+}
+
+/// `shm_fault`: the page of the segment that the address space `as_key` has attached at `va`,
+/// with a reference for the mapping. `None` if it has none there.
+pub(crate) fn shm_fault(
+    as_key: u64,
+    va: u64,
+) -> Option<Result<u64, narf_memory::shmem::ShmemError>> {
+    let (handle, offset) = shm_object_at(as_key, va)?;
+    Some((shmem_vtable()?.fault)(handle, offset))
+}
+
+/// How many of the `pages` pages from `va` on, of the segment that the address space `as_key`
+/// has attached there, are in swap.
+pub(crate) fn shm_swapped(as_key: u64, va: u64, pages: u64) -> u64 {
+    let Some((handle, offset)) = shm_object_at(as_key, va) else {
+        return 0;
+    };
+    let first = offset >> 12;
+    shmem_vtable().map_or(0, |vtable| {
+        (vtable.usage)(handle, first, first.saturating_add(pages)).1
+    })
 }
 
 fn shm_attachment_intersects(attachment: &ShmAttachment, lo: u64, hi: u64) -> bool {

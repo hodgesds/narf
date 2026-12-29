@@ -62,6 +62,10 @@ pub(crate) fn move_registry_frame(
 ) -> Result<(), narf_memory::AddressSpaceError> {
     let old_phys = narf_memory::PhysAddr::new(old);
     let new_phys = new.start_address();
+    if !(vtable.begin_move)(old) {
+        narf_memory::free_frame(new);
+        return Err(narf_memory::AddressSpaceError::Pinned);
+    }
     // SAFETY: the caller's transaction covers the reference count and the
     // hand-over below, the registry owns `old`, `new` is this call's own fresh
     // frame, and the snapshot's references keep the roots live.
@@ -74,6 +78,7 @@ pub(crate) fn move_registry_frame(
         )
     };
     if let Err(error) = moved {
+        (vtable.end_move)(old);
         narf_memory::free_frame(new);
         return Err(error);
     }

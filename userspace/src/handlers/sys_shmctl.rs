@@ -203,7 +203,8 @@ pub(crate) fn sys_shmctl(ctx: &mut dyn TrapContext) {
             }
         }
         SHM_INFO => {
-            let (used_ids, total_pages, resident_pages, max_index) = {
+            let mut handles = alloc::vec::Vec::new();
+            let (used_ids, total_pages, max_index) = {
                 let segments = SHM_SEGMENTS.lock();
                 segments
                     .as_ref()
@@ -211,16 +212,12 @@ pub(crate) fn sys_shmctl(ctx: &mut dyn TrapContext) {
                     .flat_map(|map| map.iter())
                     .filter(|((namespace, _), _)| *namespace == ipc_ns)
                     .fold(
-                        (0u32, 0u64, 0u64, 0u64),
-                        |(ids, pages, rss, max_id), ((_, id), seg)| {
+                        (0u32, 0u64, 0u64),
+                        |(ids, pages, max_id), ((_, id), seg)| {
+                            handles.extend((!seg.removed).then_some(seg.handle));
                             (
                                 ids.saturating_add(u32::from(!seg.removed)),
                                 pages.saturating_add(seg.len.div_ceil(4096)),
-                                rss.saturating_add(if seg.removed {
-                                    0
-                                } else {
-                                    seg.len.div_ceil(4096)
-                                }),
                                 if seg.removed {
                                     max_id
                                 } else {
@@ -230,13 +227,18 @@ pub(crate) fn sys_shmctl(ctx: &mut dyn TrapContext) {
                         },
                     )
             };
+            // `shm_get_stat`.
+            let (resident_pages, swapped_pages) = (shmem_vtable().into_iter())
+                .flat_map(|vtable| handles.iter().map(|handle| (vtable.usage)(*handle, 0, u64::MAX)))
+                .fold((0, 0), |sum, more| (sum.0 + more.0, sum.1 + more.1));
             let mut out = [0u8; SHM_INFO_SIZE];
             shm_put_u32(&mut out, 0, used_ids);
             shm_put_u64(&mut out, 8, total_pages);
-            shm_put_u64(&mut out, 16, resident_pages); // live backing is resident
-                                                       // shm_swp, swap_attempts, and swap_successes remain zero.
-                                                       // Linux snapshots namespace usage before copyout; an
-                                                       // i386 caller gets `struct compat_shm_info`.
+            shm_put_u64(&mut out, 16, resident_pages);
+            shm_put_u64(&mut out, 24, swapped_pages);
+            // swap_attempts and swap_successes are zero in Linux too, which counts nothing
+            // there. It snapshots namespace usage before copyout; an
+            // i386 caller gets `struct compat_shm_info`.
             if crate::sysvipc::ipc_ds_to_user(ctx, a.arg2, &out, crate::sysvipc::IpcDs::ShmUsage)
                 .is_err()
             {

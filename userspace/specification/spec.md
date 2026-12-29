@@ -2154,13 +2154,18 @@ defers backing destruction until the final attachment closes. Native
 `shmctl(2)` imports the complete `shmid64_ds` before an `IPC_SET` lookup,
 resolves and permission-checks `IPC_STAT` before copyout, and reports owner,
 mode, size, creator/last-operation pids, attach count, and timestamps at their
-architecture ABI offsets. `IPC_INFO` reports the configured eager-backing
+architecture ABI offsets. `IPC_INFO` reports the configured
 SHMMAX/SHMMNI/SHMALL limits; `SHM_INFO` aggregates namespace-local live ids and
-resident pages; `SHM_STAT` returns the full indexed id, while `SHM_STAT_ANY`
+the pages that are in memory and in swap, which `/proc/sysvipc/shm` shows for each segment; `SHM_STAT` returns the full indexed id, while `SHM_STAT_ANY`
 alone bypasses the read-mode check. `SHM_LOCK` and `SHM_UNLOCK` enforce Linux's
 owner/creator rule and `RLIMIT_MEMLOCK` error classes, retain per-user charges
-until delayed backing destruction, expose `SHM_LOCKED`, and make registry
-frames ineligible for explicit NUMA migration. `ShmemSyscallVtable` exposes
+until delayed backing destruction, expose `SHM_LOCKED`, keep the pages of the segment out of
+swap in between, and make registry
+frames ineligible for explicit NUMA migration. A segment is a
+`narf_memory::shmem_object::ShmemObject`: `shmat` maps it without a page, and a fault gets
+each (`shm_fault`, `ShmemSyscallVtable::fault`) with a reference for the mapping. A page that
+is to move to another node is given to nobody new from `begin_move` on until
+`replace_frame` or `end_move`. `ShmemSyscallVtable` exposes
 the backing limit, per-frame lock query, and whole-handle charged lock/unlock
 operations needed to keep those semantics coupled to backing lifetime.
 `frame_refs` reports the mapping references that the registry holds for a frame,
@@ -3054,14 +3059,15 @@ policy on tmpfs, memfd or shared anonymous memory is kept on the file, by page
 with `get_mempolicy` and shows it in `numa_maps`, and it lasts as long as the
 file. An overlay hands the policy to the file it shows. `mbind` is `ENOMEM` for
 a file with 65536 ranges of different policies, the mappings before it bound.
-A file of a tmpfs mounted with `mpol=` starts with that policy. The pages of a
-System V segment are made in `shmget`, by the creator's policy and cpuset, where
-Linux makes each at its first touch: an `mbind` after `shmat` places nothing.
+A file of a tmpfs mounted with `mpol=` starts with that policy. Each page of a
+System V segment is made at its first touch, by the policy of the mapping that is touched,
+else of the task. LINUX-GAP: an `mbind` of a segment is of that mapping alone, not of the
+segment (`shm_set_policy`).
 An interleaved segment starts its cycle at its own number, as tmpfs files do.
-`shmget`, a private or cached file mapping read at `mmap`, `mlock`, `mlockall`
+A private or cached file mapping read at `mmap`, `mlock`, `mlockall`
 and the pages that `MCL_FUTURE` locks wait for a full node as a fault does.
-Below the limit of a memory cgroup they give up after 16 waits: `shmget` and
-`mmap` are `ENOMEM`, `mlock` is `EAGAIN`, and the others go on without the page.
+Below the limit of a memory cgroup they give up after 16 waits:
+`mmap` is `ENOMEM`, `mlock` is `EAGAIN`, and the others go on without the page.
 `get_mempolicy(MPOL_F_MEMS_ALLOWED)` reports the effective `cpuset.mems`.
 Until either a task policy/range binding or restrictive cpuset mask has ever
 been published, monotonic gates prove the default fault placement without

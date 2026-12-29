@@ -176,7 +176,7 @@ pub(crate) fn sys_shmget_compat(ctx: &mut dyn TrapContext) {
     // SysV segments belong to the IPC namespace, not to the creating
     // process. Owner id 0 exempts this backing from the generic per-process
     // shmem exit reaper; IPC_RMID/final detach owns destruction instead.
-    let handle = (v.create)(0, size);
+    let handle = (v.create_segment)(size);
     if handle == 0 {
         ctx.set_return(errno_ret(ENOMEM));
         return;

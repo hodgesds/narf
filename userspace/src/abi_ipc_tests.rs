@@ -4904,6 +4904,12 @@ kernel_test_in!(
     smoke_abi_ipc_shmat_rdonly_stays_read_only
 );
 
+/// Fault in the page of `space` at `va`.
+fn touch(space: &AddressSpace, va: u64) -> Result<(), &'static str> {
+    // SAFETY: the fixture's live address space.
+    unsafe { space.demand_alloc_page(VirtAddr::new(va)) }.map_err(|_| "the fault failed")
+}
+
 /// `migrate_folio_add`: `mbind(MPOL_MF_MOVE)` takes the page of a segment that
 /// has one mapping, and only `MPOL_MF_MOVE_ALL` one with more. The local policy
 /// has no nodes, so that each page counts as misplaced, and the target is the
@@ -4914,14 +4920,16 @@ fn smoke_abi_ipc_mbind_moves_segment_pages() -> TestResult {
     const MPOL_MF_MOVE: u64 = 2;
     const MPOL_MF_MOVE_ALL: u64 = 4;
     with_setup(|| {
-        with_ipc_shm_as(|_| {
+        with_ipc_shm_as(|space| {
             let id = call(Syscall::Shmget.raw(), a2(0, 4096, IPC_CREAT | 0o600))
                 .filter(|id| *id > 0)
                 .ok_or("setup: shmget failed")? as u64;
+            // Attached, and the page touched.
             let attach = || {
-                call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                let base = call(Syscall::Shmat.raw(), a2(id, 0, 0))
                     .filter(|base| *base > 0)
-                    .ok_or("setup: shmat failed")
+                    .ok_or("setup: shmat failed")?;
+                touch(space, base as u64).map(|()| base)
             };
             let first = attach()? as u64;
             let local = |flags| {
@@ -4979,6 +4987,7 @@ fn smoke_abi_ipc_shm_page_moves_only_with_every_mapping() -> TestResult {
                     .and_then(|region| region.phys.first().map(|phys| phys.raw()))
             };
             let verdict = (|| -> Result<(), &'static str> {
+                touch(parent, base)?;
                 let old = backing(parent).ok_or("the attachment has no page")?;
                 // SAFETY: the segment's own page, which nothing else uses.
                 unsafe {
@@ -5067,6 +5076,7 @@ fn smoke_abi_ipc_shm_futex_goes_by_segment_and_offset() -> TestResult {
                 if key(first + 8)? == word || key(first + 0x100c)? == word {
                     return Err("two words of a segment are one futex");
                 }
+                touch(space, first + 4096)?;
                 let old = space
                     .lookup(VirtAddr::new(first))
                     .and_then(|region| region.phys.get(1).map(|phys| phys.raw()))
@@ -5572,10 +5582,10 @@ fn smoke_abi_ipc_shmctl_info_stat_and_lock() -> TestResult {
         if shm_info.value < id
             || u32::from_ne_bytes(usage[..4].try_into().unwrap()) < 1
             || read_u64(&usage, 8) < 1
-            || read_u64(&usage, 16) < 1
-            || read_u64(&usage, 24) != 0
+            || read_u64(&usage, 16) + read_u64(&usage, 24) >= read_u64(&usage, 8)
         {
-            return Err("shmctl SHM_INFO did not report resident namespace usage");
+            // Nobody has touched the page of the segment.
+            return Err("shmctl SHM_INFO did not report namespace usage");
         }
 
         let mut stat = [0u8; 112];
