@@ -1048,6 +1048,14 @@ fn handle_ipv4(body: &[u8], net_ns_id: u64, iface_in: &str, eth: &pkt::EthHeader
             // `martian_destination`, then `fib_validate_source`, for local
             // delivery and forwarding alike.
             let (src, dst) = (ip.src_ip, ip.dst_ip);
+            // `ip_route_input_rcu`: a packet for a group is for this host where the device is
+            // in it, and somebody there wants to hear its source.
+            let is_igmp = ip.protocol == crate::igmp::PROTOCOL;
+            if crate::ip_local::is_multicast(dst)
+                && crate::igmp::is_member(to_ns, to_dev, &dst, &src, is_igmp) == Some(false)
+            {
+                return;
+            }
             if let Some(why) = martian(to_ns, to_dev, src, dst, ip.protocol) {
                 handle_martian(why, iface_in, eth, src, dst);
                 return;
@@ -1313,6 +1321,11 @@ fn local_deliver_finish(
             },
             csum_verified,
         ),
+        crate::igmp::PROTOCOL => {
+            // PACKET_MULTICAST or PACKET_BROADCAST.
+            let for_many = eth.dst[0] & 1 != 0;
+            crate::igmp::receive(net_ns_id, iface_in, for_many, payload, csum_verified);
+        }
         _ => {}
     }
 }

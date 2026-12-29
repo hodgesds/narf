@@ -87,6 +87,9 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, byt
             }
             (opts.rcvbuf as usize, opts.sk_filter())
         };
+        if !sockopt::ip_mc_sf_allow(&socket, dst, src, ifindex) {
+            continue;
+        }
         let mut state = socket.state.lock();
         let SocketState::InetRaw {
             local_addr,

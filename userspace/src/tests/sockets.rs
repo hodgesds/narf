@@ -1994,6 +1994,7 @@ fn smoke_proc_net_table_lifetime() -> TestResult {
             "if_inet6",
             "ipv6_route",
             "igmp",
+            "mcfilter",
             "igmp6",
             "mcfilter6",
             "anycast6",

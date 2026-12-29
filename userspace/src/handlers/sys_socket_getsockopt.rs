@@ -90,8 +90,12 @@ pub(crate) fn sys_socket_getsockopt(ctx: &mut dyn TrapContext) {
         ctx.set_return(SyscallReturn::ok(0));
         return;
     }
-    if sock.is_group_filter(level, name) {
-        ctx.set_return(group_filter(&sock, val_ptr, len_ptr, in_len));
+    if let Some(header) = sock.filter_header(level, name) {
+        ctx.set_return(if in_len < header {
+            errno_ret(EINVAL)
+        } else {
+            group_filter(&sock, level, header, (val_ptr, len_ptr))
+        });
         return;
     }
     // Optional Unix-peer metadata needs a typed "protocol option unavailable"
@@ -285,23 +289,21 @@ fn peer_pidfd(sock: &crate::socket::SocketFile, val_ptr: u64, len_ptr: u64, in_l
     0
 }
 
-/// `ipv6_get_msfilter`: `optval` names a group, and how many of its sources there is room
-/// for. The answer takes its place, however long `optlen` says that it is.
+/// `ipv6_get_msfilter`, `ip_get_mcast_msfilter`, `ip_mc_msfget`: the `header` bytes at
+/// `optval` name a group, and how many of its sources there is room for. The answer takes
+/// their place, however long `optlen` says that it is.
 fn group_filter(
     sock: &crate::socket::SocketFile,
-    val_ptr: u64,
-    len_ptr: u64,
-    len: usize,
+    level: u32,
+    header: usize,
+    (val_ptr, len_ptr): (u64, u64),
 ) -> SyscallReturn {
-    let mut asked = [0u8; crate::socket::FILTER_HEADER];
-    if len < asked.len() {
-        return errno_ret(EINVAL);
-    }
+    let mut asked = alloc::vec![0u8; header];
     // SAFETY: copy_from_user range-validates `val_ptr` and brackets SMAP.
     if unsafe { copy_from_user(&mut asked, val_ptr) }.is_err() {
         return errno_ret(EFAULT);
     }
-    match sock.group_filter(&asked) {
+    match sock.filter(level, &asked) {
         Ok(filter) => copy_sockopt_out(val_ptr, len_ptr, &filter),
         Err(e) => SyscallReturn::ok((-(e.errno() as i64)) as u64),
     }

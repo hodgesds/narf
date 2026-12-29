@@ -522,9 +522,10 @@ pub(super) fn deliver_wire(
     };
     if to_several {
         // `ip_route_input_mc` accepts a group only when the arrival device
-        // joined it (`ip_check_mc_rcv`); `__udp4_lib_mcast_deliver` then
+        // joined it (`ip_check_mc_rcu`); `__udp4_lib_mcast_deliver` then
         // hands a copy to every matching socket, and of a broadcast as well.
-        if multicast && in_ifindex != 0 && !super::sockopt::host_joined_v4(ns, in_ifindex, daddr) {
+        let hears = || super::sockopt::host_joined_v4(ns, in_ifindex, daddr, saddr);
+        if multicast && in_ifindex != 0 && !hears() {
             return false;
         }
         let targets = copies4(&packet);
@@ -1439,7 +1440,7 @@ impl SocketFile {
             hwtstamp_ns: None,
             pkt_len: 0,
         };
-        let joined = super::sockopt::host_joined_v4(ns, egress, dest.0);
+        let joined = super::sockopt::host_joined_v4(ns, egress, dest.0, from);
         // What goes out of `lo`, or has a TTL of 0, meets the hooks also when
         // nobody here gets it: `__ip_local_out` comes before `ip_mc_output`.
         if via_lo || mc_ttl == 0 || (mc_loop && joined) {

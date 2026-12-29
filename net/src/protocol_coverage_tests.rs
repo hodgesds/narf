@@ -531,6 +531,9 @@ fn smoke_cov_ipv4_source_must_be_another_host_s() -> TestResult {
     const PORT: u16 = 30_212;
     cov_reset_iface(IFACE, LO_LOCAL, LO_PEER);
     crate::iface::add_addr(IFACE, SECOND, 24);
+    for group in [[224, 0, 0, 251], [239, 1, 2, 3]] {
+        let _ = crate::igmp::join(0, IFACE, &group, crate::igmp::Mode::Exclude);
+    }
     let Ok(sock) = udp_bind(SocketAddrV4::new([0; 4], PORT), Default::default()) else {
         return TestResult::Fail("setup: UDP bind failed");
     };

@@ -4326,9 +4326,8 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   (`resend_igmp` times). The events of `rtnetlink_event`
   (`netlink_route::rtnetlink_event`) go out as `RTM_NEWLINK`, with
   `IFLA_EVENT` where they have a number, also for the VLAN devices on the
-  bond; `NETDEV_JOIN` and `NETDEV_RELEASE` do not. NARF's IPv4 stack sends
-  no IGMP reports, so nothing on the wire follows `NETDEV_RESEND_IGMP` and
-  `resend_igmp` has no other effect.
+  bond; `NETDEV_JOIN` and `NETDEV_RELEASE` do not. On `NETDEV_RESEND_IGMP`
+  the groups of the bond are reported again (`igmp`, `ipv6::mcast`).
 - After a failover the peers are told (`NETDEV_NOTIFY_PEERS`)
   `num_peer_notif` times, `peer_notif_delay` apart: a gratuitous ARP
   request per IPv4 address and an unsolicited neighbour advertisement per
@@ -5644,6 +5643,30 @@ References (public-only, all IETF documents):
 - RTM_GETMULTICAST and RTM_GETANYCAST dump both, and `RTNLGRP_IPV6_MCADDR` and
   `RTNLGRP_IPV6_ACADDR` hear of each that comes or goes
   (`netlink_route::addr_groups`).
+- `igmp` keeps the IPv4 groups of each device in the same way
+  (`ipv6::mcast::filter` for both): 224.0.0.1 while it is up, and those of sockets with
+  the sources that all of them together want to hear. A packet for a group that the
+  device is not in, or from a source that nobody in it wants, goes no further
+  (`ip_check_mc_rcu`); a message of IGMP itself is for all of the group. The groups
+  outlast the device's being down, and end with it or with a MTU below 68.
+- The Internet Group Management Protocol (RFC 1112, RFC 2236, RFC 3376) tells the link
+  of them. In version 3 what is joined, left or filtered in another way is reported to
+  224.0.0.22 as often as the robustness says, at random times within
+  `igmpv3_unsolicited_report_interval`; in versions 1 and 2 a joined group is reported to
+  itself `net.ipv4.igmp_qrv` times, within `igmpv2_unsolicited_report_interval`, and in
+  version 2 the host that reported it last tells 224.0.0.2 of its end. Reports come from
+  the address of the device, or 0.0.0.0 without one, with a TTL of 1, TOS 0xc0, the
+  don't-fragment bit and the Router Alert option, and are no longer than the MTU.
+  224.0.0.1 is never reported, and nothing of 224.0.0.0/24 while
+  `net.ipv4.igmp_link_local_mcast_reports` is 0. At most 32 queries wait for each device,
+  of which a pass looks at 8, and a device keeps 1024 groups that it has left to tell
+  routers of. The robustness and the intervals are those of the querier, or `igmp_qrv`
+  (2). After a query of version 1 or 2 the device speaks that version until the router
+  has been silent for long enough, unless `force_igmp_version` (that of `conf.all`
+  first) says which one. While an old version is spoken, the report of another host
+  makes that of this one needless.
+- RTM_GETMULTICAST for AF_INET dumps the groups with their users, and
+  `RTNLGRP_IPV4_MCADDR` hears of each that comes or goes (`netlink_route::mcaddr4`).
 - IPv6 address and route registries are keyed by immutable network-namespace
   ID internally. Source selection, local-address tests, route lookup,
   rtnetlink/proc snapshots, and final namespace teardown use the caller's

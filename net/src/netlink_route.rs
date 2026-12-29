@@ -4744,6 +4744,8 @@ mod getroute6;
 pub(crate) mod inet6_link;
 #[path = "netlink_route/link_ops.rs"]
 pub mod link_ops;
+#[path = "netlink_route/mcaddr4.rs"]
+pub mod mcaddr4;
 mod multipath;
 #[path = "netlink_route/nduseropt.rs"]
 pub(crate) mod nduseropt;

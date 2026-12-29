@@ -148,7 +148,7 @@ pub(super) fn copies4(packet: &Arrival<u32>) -> Vec<Arc<SocketFile>> {
         inet6_dgram::view4_of,
         &mut found,
     );
-    found.retain(|socket| sockopt::ip_mc_sf_allow(socket, packet.to.0, packet.dev));
+    found.retain(|socket| sockopt::ip_mc_sf_allow(socket, packet.to.0, packet.from.0, packet.dev));
     found
 }
 

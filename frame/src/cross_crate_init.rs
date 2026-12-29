@@ -295,6 +295,7 @@ fn install_net_stack() {
         narf_net::ipv6::mcast::configure_for_tests();
     }
     narf_net::netlink_route::netconf4::init();
+    narf_net::igmp::init();
     narf_net::ipv6::conf::init();
 
     // The IPv4 ID generator (`__ip_select_ident`) and the `inet_id` seed
@@ -657,6 +658,10 @@ fn install_procfs_net_hooks() {
     pn::install_conntrack_count(narf_net::netfilter::conntrack::count_in);
     pn::install_sock_mem(sock_mem_adapter);
     pn::install_snmp6(narf_net::ipv6::mib::render);
+    pn::install_ipv4_groups(pn::Ipv4Groups {
+        igmp: narf_net::igmp::render_igmp,
+        mcfilter: narf_net::igmp::render_mcfilter,
+    });
     pn::install_ipv6_groups(pn::Ipv6Groups {
         igmp6: narf_net::ipv6::mcast::render_igmp6,
         mcfilter6: narf_net::ipv6::mcast::render_mcfilter6,
@@ -675,7 +680,6 @@ fn install_procfs_net_hooks() {
         ipv6_route_adapter,
         conntrack_adapter,
         snmp_adapter,
-        narf_userspace::socket::igmp_snapshot_in,
         tcp6_adapter,
         udp6_adapter,
         narf_userspace::socket::raw6_snapshot_in,

@@ -54,9 +54,9 @@ pub(crate) fn sys_socket_setsockopt(ctx: &mut dyn TrapContext) {
     // most the option's own size from optval, so clamp rather than reject a
     // longer buffer.
     let mut val_len = val_len as u32 as usize;
-    if sock.is_group_filter(level, name) {
-        // `ipv6_set_mcast_msfilter` takes all that the option memory of a
-        // socket could hold, and does not look at more.
+    if sock.filter_header(level, name).is_some() {
+        // `ipv6_set_mcast_msfilter` and the like for IPv4 take all that the option
+        // memory of a socket could hold, and do not look at more.
         if val_len > narf_filesystem::procfs::sys_net::optmem_max() {
             ctx.set_return(errno_ret(ENOBUFS));
             return;

@@ -774,7 +774,7 @@ pub(crate) fn compat_sockopt(ctx: &mut dyn TrapContext, set: bool) -> Option<Sys
             let sock = crate::handlers::current_socket_result(fd as u32);
             match sock {
                 Ok(sock) if sock.is_group_filter(level as u32, optname as u32) => {
-                    super::groups::get_filter(&sock, a.arg3, a.arg4)
+                    super::groups::get_filter(&sock, level as u32, a.arg3, a.arg4)
                 }
                 _ => {
                     let args = args(fd, level, optname, a.arg3, a.arg4, 0);

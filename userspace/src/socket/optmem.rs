@@ -61,7 +61,12 @@ impl SockOptions {
             (None, None) => 0,
         };
         filter
-            + self.ext.ip_mc_list.len() * IP_MC_SOCKLIST
+            + self
+                .ext
+                .ip_mc_list
+                .iter()
+                .map(|membership| membership.optmem())
+                .sum::<usize>()
             + self
                 .ext
                 .ipv6_mc_list

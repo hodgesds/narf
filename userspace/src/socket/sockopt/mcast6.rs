@@ -20,24 +20,24 @@ use super::*;
 /// `IPV6_JOIN_ANYCAST`, `IPV6_LEAVE_ANYCAST`.
 const IPV6_JOIN_ANYCAST: u32 = 27;
 const IPV6_LEAVE_ANYCAST: u32 = 28;
-const MCAST_BLOCK_SOURCE: u32 = 43;
-const MCAST_UNBLOCK_SOURCE: u32 = 44;
-const MCAST_JOIN_SOURCE_GROUP: u32 = 46;
-const MCAST_LEAVE_SOURCE_GROUP: u32 = 47;
-pub(crate) const MCAST_MSFILTER: u32 = 48;
+pub(super) const MCAST_BLOCK_SOURCE: u32 = 43;
+pub(super) const MCAST_UNBLOCK_SOURCE: u32 = 44;
+pub(super) const MCAST_JOIN_SOURCE_GROUP: u32 = 46;
+pub(super) const MCAST_LEAVE_SOURCE_GROUP: u32 = 47;
+pub(super) const MCAST_MSFILTER: u32 = 48;
 
 /// `sizeof(struct ipv6_mreq)`.
 const IPV6_MREQ_LEN: usize = 20;
 /// `struct sockaddr_storage`: its size, and where a `sockaddr_in6` has its address.
-const STORAGE_LEN: usize = 128;
+pub(super) const STORAGE_LEN: usize = 128;
 const SIN6_ADDR: usize = 8;
 /// `struct group_req` and `struct group_source_req`: the group, and the source.
-const REQ_GROUP: usize = 8;
-const REQ_SOURCE: usize = REQ_GROUP + STORAGE_LEN;
-const GROUP_SOURCE_REQ_LEN: usize = REQ_SOURCE + STORAGE_LEN;
+pub(super) const REQ_GROUP: usize = 8;
+pub(super) const REQ_SOURCE: usize = REQ_GROUP + STORAGE_LEN;
+pub(super) const GROUP_SOURCE_REQ_LEN: usize = REQ_SOURCE + STORAGE_LEN;
 /// `struct group_filter`: the mode, the number of sources, and the sources.
-const FILTER_MODE: usize = REQ_GROUP + STORAGE_LEN;
-const FILTER_COUNT: usize = FILTER_MODE + 4;
+pub(super) const FILTER_MODE: usize = REQ_GROUP + STORAGE_LEN;
+pub(super) const FILTER_COUNT: usize = FILTER_MODE + 4;
 pub(crate) const FILTER_HEADER: usize = FILTER_COUNT + 4;
 
 /// One `struct ipv6_mc_socklist` entry.
@@ -120,18 +120,18 @@ fn device_for(ns: u64, group: &[u8; 16], ifindex: u32) -> Option<(u32, String)> 
     Some((found, name))
 }
 
-fn result(outcome: Result<(), i32>) -> SocketOpResult {
+pub(super) fn result(outcome: Result<(), i32>) -> SocketOpResult {
     match outcome {
         Ok(()) => OK,
         Err(errno) => errno_err(i64::from(errno)),
     }
 }
 
-const EINVAL: i32 = errno::EINVAL as i32;
-const ENODEV: i32 = errno::ENODEV as i32;
-const ENOBUFS: i32 = errno::ENOBUFS as i32;
-const EADDRINUSE: i32 = errno::EADDRINUSE as i32;
-const EADDRNOTAVAIL: i32 = errno::EADDRNOTAVAIL as i32;
+pub(super) const EINVAL: i32 = errno::EINVAL as i32;
+pub(super) const ENODEV: i32 = errno::ENODEV as i32;
+pub(super) const ENOBUFS: i32 = errno::ENOBUFS as i32;
+pub(super) const EADDRINUSE: i32 = errno::EADDRINUSE as i32;
+pub(super) const EADDRNOTAVAIL: i32 = errno::EADDRNOTAVAIL as i32;
 
 impl SocketFile {
     /// Those options of `ipv6_set` that are about groups and anycast addresses.
@@ -225,7 +225,7 @@ impl SocketFile {
     }
 
     /// `sock_kmalloc`: whether the socket may hold `len` bytes more.
-    fn has_optmem(&self, len: usize) -> bool {
+    pub(super) fn has_optmem(&self, len: usize) -> bool {
         self.optmem_has_room(&self.options.lock(), len)
     }
 
@@ -429,13 +429,18 @@ impl SocketFile {
 
     /// Whether the option is a `struct group_filter`, which has no size of its own.
     pub(crate) fn is_group_filter(&self, level: u32, name: u32) -> bool {
-        self.family() == AF_INET6 && level == IPPROTO_IPV6 && name == MCAST_MSFILTER
+        let applies = match level {
+            IPPROTO_IP => self.ip_level_applies(),
+            IPPROTO_IPV6 => self.family() == AF_INET6,
+            _ => false,
+        };
+        applies && name == MCAST_MSFILTER
     }
 
     /// `ipv6_get_msfilter`, `ip6_mc_msfget`: the filter of the group that `asked` names,
     /// the first part of a `struct group_filter`, with as many sources as it has room
     /// for.
-    pub(crate) fn group_filter(&self, asked: &[u8; FILTER_HEADER]) -> Result<Vec<u8>, SockError> {
+    pub(super) fn group_filter(&self, asked: &[u8; FILTER_HEADER]) -> Result<Vec<u8>, SockError> {
         let family = u16::from_ne_bytes([asked[REQ_GROUP], asked[REQ_GROUP + 1]]);
         if family != AF_INET6 {
             return Err(SockError::AddrNotAvail);

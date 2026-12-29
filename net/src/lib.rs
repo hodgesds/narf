@@ -105,6 +105,7 @@ pub fn release_network_namespace(net_ns_id: u64) {
     xfrm::remove_namespace(net_ns_id);
     netfilter::namespace::remove(net_ns_id);
     iface::release_namespace(net_ns_id);
+    igmp::remove_namespace(net_ns_id);
     ipv6::conf::remove_namespace(net_ns_id);
     narf_lib::sysctl::ipv6::remove_namespace(net_ns_id);
     netlink_route::addrlabel::remove_namespace(net_ns_id);
@@ -148,6 +149,9 @@ pub mod icmp_probe;
 pub mod icmp_sock;
 pub mod iface;
 pub mod ifaddr;
+pub mod igmp;
+#[cfg(any(test, feature = "kernel-test"))]
+mod igmp_tests;
 pub mod ip_forward;
 pub mod ip_fragment;
 mod ip_input_rules;

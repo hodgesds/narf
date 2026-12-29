@@ -123,15 +123,19 @@ pub fn clear_group_sink() {
 /// `inet6_ifmcaddr_notify`, `inet6_ifacaddr_notify`: a device has got `entry` first, or
 /// has given it up.
 pub(crate) fn notify(net_ns_id: u64, kind: Kind, change: Change, entry: &Entry) {
-    let sink = *GROUP_SINK.lock();
-    let Some(sink) = sink else {
-        return;
-    };
     let (group, msg_type) = match (kind, change) {
         (Kind::Multicast, Change::New) => (RTNLGRP_IPV6_MCADDR, RTM_NEWMULTICAST),
         (Kind::Multicast, Change::Gone) => (RTNLGRP_IPV6_MCADDR, RTM_DELMULTICAST),
         (Kind::Anycast, Change::New) => (RTNLGRP_IPV6_ACADDR, RTM_NEWANYCAST),
         (Kind::Anycast, Change::Gone) => (RTNLGRP_IPV6_ACADDR, RTM_DELANYCAST),
     };
-    sink(net_ns_id, group, &message(kind, msg_type, 0, 0, 0, entry));
+    tell(net_ns_id, group, || message(kind, msg_type, 0, 0, 0, entry));
+}
+
+/// Hand `message` to the sockets that are in `group`.
+pub(super) fn tell(net_ns_id: u64, group: u32, message: impl FnOnce() -> Vec<u8>) {
+    let sink = *GROUP_SINK.lock();
+    if let Some(sink) = sink {
+        sink(net_ns_id, group, &message());
+    }
 }

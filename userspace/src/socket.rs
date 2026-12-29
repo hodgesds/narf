@@ -94,7 +94,6 @@ pub use proc_sockets::{
     raw4_snapshot_in, raw6_snapshot_in, tcp4_loopback_snapshot_in, tcp6_loopback_snapshot_in,
 };
 pub(crate) use scm::{collect_if_needed, note_close, ScmRightsFile};
-pub use sockopt::igmp_snapshot_in;
 pub(crate) use sockopt::FILTER_HEADER;
 pub use sockopt::{timeo_ns, SockOptExt};
 use tcp_port::TcpAddr;

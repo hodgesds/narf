@@ -4,13 +4,14 @@
 
 //! Which sources a device hears in a group: what all that joined it there want, taken
 //! together (`struct ifmcaddr6`, `struct ip6_sf_list`, `ip6_mc_add_src`,
-//! `ip6_mc_del_src`, `is_in`, `add_grec`, net/ipv6/mcast.c of v6.17), and what routers
-//! have yet to be told of it.
+//! `ip6_mc_del_src`, `is_in`, `add_grec`, net/ipv6/mcast.c of v7.4, and those of the like
+//! names in net/ipv4/igmp.c, for the groups of [`crate::igmp`]), and what routers have yet to
+//! be told of it.
 
 use narf_lib::errno::{EINVAL, ENOBUFS, ESRCH};
 use narf_lib::tcb_arena::TcbVec;
 
-use crate::ipv6::mld::{Kind, Reports};
+use crate::ipv6::mld::{Address, Kind, Reports};
 
 /// `MCAST_EXCLUDE`, `MCAST_INCLUDE`: every source but those of a list, or those alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,10 +30,10 @@ const MOST_GONE: usize = 1024;
 
 /// `struct ip6_sf_list`.
 #[derive(Clone, Debug)]
-pub(super) struct Source {
-    pub(super) addr: [u8; 16],
+pub(crate) struct Source<A = [u8; 16]> {
+    pub(crate) addr: A,
     /// How many exclude it, and how many include it (`sf_count`).
-    pub(super) counts: [u32; 2],
+    pub(crate) counts: [u32; 2],
     /// A query asks for it (`sf_gsresp`).
     asked: bool,
     /// It was heard before the change that is under way (`sf_oldin`).
@@ -44,11 +45,11 @@ pub(super) struct Source {
 /// A record that is wanted: of which kind, of a group that nobody is in any more, of the
 /// sources that are gone, and whether every source is in it.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Record {
-    pub(super) kind: Kind,
-    pub(super) group_gone: bool,
-    pub(super) sources_gone: bool,
-    pub(super) whole: bool,
+pub(crate) struct Record {
+    pub(crate) kind: Kind,
+    pub(crate) group_gone: bool,
+    pub(crate) sources_gone: bool,
+    pub(crate) whole: bool,
 }
 
 impl From<Kind> for Record {
@@ -64,7 +65,7 @@ impl From<Kind> for Record {
 
 /// The filter of a group.
 #[derive(Debug)]
-pub(super) struct Filter {
+pub(crate) struct Filter<A = [u8; 16]> {
     /// What routers are told (`mca_sfmode`).
     mode: Mode,
     /// How many joined it in either mode (`mca_sfcount`).
@@ -72,15 +73,15 @@ pub(super) struct Filter {
     /// How many reports are still to tell of another mode (`mca_crcount`).
     changes: u8,
     /// A query asks for some of the sources (`MAF_GSQUERY`).
-    pub(super) asked: bool,
+    pub(crate) asked: bool,
     /// Those that somebody names, in the order in which they came.
-    pub(super) sources: TcbVec<Source>,
+    pub(crate) sources: TcbVec<Source<A>>,
     /// Those that routers have yet to be told the end of (`mca_tomb`).
-    gone: TcbVec<Source>,
+    gone: TcbVec<Source<A>>,
 }
 
-impl Filter {
-    pub(super) fn new(mode: Mode) -> Self {
+impl<A: Address> Filter<A> {
+    pub(crate) fn new(mode: Mode) -> Self {
         let mut counts = [0; 2];
         counts[mode as usize] = 1;
         Self {
@@ -94,7 +95,7 @@ impl Filter {
     }
 
     /// Whether the group is heard from `source` (`ipv6_chk_mcast_addr`).
-    pub(super) fn lets_through(&self, source: &[u8; 16]) -> bool {
+    pub(crate) fn lets_through(&self, source: &A) -> bool {
         match self.sources.iter().find(|s| s.addr == *source) {
             Some(s) => s.counts[INCLUDE] != 0 || s.counts[EXCLUDE] != self.counts[EXCLUDE],
             None => self.counts[EXCLUDE] != 0,
@@ -103,7 +104,7 @@ impl Filter {
 
     /// `sf_markstate`: whether routers are to know of `source` as one that the mode is
     /// about.
-    fn is_listed(&self, source: &Source) -> bool {
+    fn is_listed(&self, source: &Source<A>) -> bool {
         if self.counts[EXCLUDE] != 0 {
             source.counts[EXCLUDE] == self.counts[EXCLUDE] && source.counts[INCLUDE] == 0
         } else {
@@ -168,10 +169,10 @@ impl Filter {
 
     /// `ip6_mc_add_src`: somebody wants `sources` in `mode`, and with `joins` is new in
     /// the group. Returns whether routers are to be told.
-    pub(super) fn add(
+    pub(crate) fn add(
         &mut self,
         mode: Mode,
-        sources: &[[u8; 16]],
+        sources: &[A],
         joins: bool,
         robustness: u8,
     ) -> Result<bool, i32> {
@@ -216,10 +217,10 @@ impl Filter {
     /// goes from the group. `reported` says whether routers know the sources of the
     /// group. Returns whether they are to be told, and ESRCH where a source was not
     /// there; the others are gone.
-    pub(super) fn remove(
+    pub(crate) fn remove(
         &mut self,
         mode: Mode,
-        sources: &[[u8; 16]],
+        sources: &[A],
         leaves: bool,
         robustness: u8,
         reported: bool,
@@ -265,7 +266,7 @@ impl Filter {
 
     /// `mld_marksources`: a query asks for `sources`, which are sorted. Returns whether
     /// it is to be answered.
-    pub(super) fn ask(&mut self, sources: &[[u8; 16]]) -> bool {
+    pub(crate) fn ask(&mut self, sources: &[A]) -> bool {
         let mut found = 0;
         for at in 0..self.sources.len() {
             if found == sources.len() {
@@ -293,7 +294,7 @@ impl Filter {
     }
 
     /// `is_in`: whether `source` belongs into `record`.
-    fn belongs(&self, source: &Source, record: Record) -> bool {
+    fn belongs(&self, source: &Source<A>, record: Record) -> bool {
         let gone = record.group_gone || record.sources_gone;
         let by_all = self.counts[EXCLUDE] == source.counts[EXCLUDE];
         match record.kind {
@@ -327,8 +328,8 @@ impl Filter {
     /// `add_grec`: put `record` about `group` into `reports`, as far as there is
     /// anything to say in it. Where a list that is to be known whole does not fit into a
     /// report of its own, its end is missing.
-    pub(super) fn report(&mut self, reports: &mut Reports, group: &[u8; 16], record: Record) {
-        const SOURCE: usize = 16;
+    pub(crate) fn report(&mut self, reports: &mut Reports<A>, group: &A, record: Record) {
+        let record_len = Reports::<A>::RECORD;
         let kind = record.kind;
         let answers = matches!(kind, Kind::IsInclude | Kind::IsExclude);
         let in_one = matches!(kind, Kind::IsExclude | Kind::ToExclude);
@@ -346,7 +347,7 @@ impl Filter {
         });
         if in_one && reports.is_open() {
             let n = sources.iter().filter(|s| self.belongs(s, record)).count();
-            if reports.room() < Reports::RECORD + n * SOURCE {
+            if reports.room() < record_len + n * size_of::<A>() {
                 reports.close();
             }
         }
@@ -360,8 +361,8 @@ impl Filter {
                 if answers {
                     source.asked = false;
                 }
-                let head = if open.is_none() { Reports::RECORD } else { 0 };
-                if reports.room() < head + SOURCE {
+                let head = if open.is_none() { record_len } else { 0 };
+                if reports.room() < head + size_of::<A>() {
                     if in_one && open.is_some() {
                         break;
                     }
@@ -379,8 +380,10 @@ impl Filter {
         if lists && (record.group_gone || record.sources_gone) {
             sources.retain(|s| s.changes != 0);
         }
-        if !any && !lists && (self.changes != 0 || answers || record.whole) {
-            if reports.room() < Reports::RECORD {
+        // Nobody hears anything in the group.
+        let none = kind == Kind::IsInclude && !A::TELLS_OF_NONE;
+        if !any && !lists && !none && (self.changes != 0 || answers || record.whole) {
+            if reports.room() < record_len {
                 reports.close();
             }
             reports.begin(kind, group);
@@ -396,7 +399,7 @@ impl Filter {
     }
 
     /// `mld_send_report`: how things are.
-    pub(super) fn state(&self) -> Kind {
+    pub(crate) fn state(&self) -> Kind {
         if self.counts[EXCLUDE] != 0 {
             Kind::IsExclude
         } else {
@@ -405,7 +408,7 @@ impl Filter {
     }
 
     /// `mld_send_initial_cr`: the same for one that routers may not know at all.
-    pub(super) fn first_state(&self) -> Record {
+    pub(crate) fn first_state(&self) -> Record {
         let kind = if self.counts[EXCLUDE] != 0 {
             Kind::ToExclude
         } else {
@@ -418,7 +421,7 @@ impl Filter {
     }
 
     /// `mld_send_cr` for a group that the device is in: what has changed.
-    pub(super) fn report_changes(&mut self, reports: &mut Reports, group: &[u8; 16]) {
+    pub(crate) fn report_changes(&mut self, reports: &mut Reports<A>, group: &A) {
         let (here, gone) = if self.counts[EXCLUDE] != 0 {
             (Kind::BlockOld, Kind::AllowNew)
         } else {
@@ -445,7 +448,7 @@ impl Filter {
     }
 
     /// The same for one that it has left ([`Self::into_gone`]).
-    pub(super) fn report_end(&mut self, reports: &mut Reports, group: &[u8; 16]) {
+    pub(crate) fn report_end(&mut self, reports: &mut Reports<A>, group: &A) {
         let of = |kind: Kind, sources_gone| Record {
             group_gone: true,
             sources_gone,
@@ -466,18 +469,18 @@ impl Filter {
     }
 
     /// Whether routers are still to be told of the end of the group.
-    pub(super) fn is_untold(&self) -> bool {
+    pub(crate) fn is_untold(&self) -> bool {
         self.changes != 0 || !self.sources.is_empty() || !self.gone.is_empty()
     }
 
     /// A router of version 1 cannot be told of sources (`mld_clear_delrec`).
-    pub(super) fn forget_gone(&mut self) {
+    pub(crate) fn forget_gone(&mut self) {
         self.gone.clear();
     }
 
     /// `mld_add_delrec`: the device has left the group, which is told `robustness`
     /// times.
-    pub(super) fn into_gone(mut self, robustness: u8) -> Self {
+    pub(crate) fn into_gone(mut self, robustness: u8) -> Self {
         self.changes = robustness;
         self.counts = [0; 2];
         if self.mode == Mode::Include {
@@ -497,7 +500,7 @@ impl Filter {
 
     /// `mld_del_delrec`: the device is in the group again, before routers have been told
     /// enough times that it has left it.
-    pub(super) fn take_back(&mut self, before: Self, robustness: u8) {
+    pub(crate) fn take_back(&mut self, before: Self, robustness: u8) {
         if self.mode == Mode::Include {
             self.gone = before.gone;
             self.tell_sources(robustness);
@@ -508,7 +511,7 @@ impl Filter {
 
     /// `igmp6_group_added`, and `mld_del_delrec` after the device was down: routers are
     /// told of the group anew.
-    pub(super) fn tell_again(&mut self, robustness: u8, was_down: bool) {
+    pub(crate) fn tell_again(&mut self, robustness: u8, was_down: bool) {
         if self.mode == Mode::Exclude {
             self.changes = robustness;
         } else if was_down {

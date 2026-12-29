@@ -48,6 +48,21 @@ fn narrow(native: &[u8]) -> Vec<u8> {
     answer
 }
 
+/// `compat_ip_set_mcast_msfilter` looks for the sources that a `struct compat_group_filter`
+/// tells of before it asks whether there may be so many.
+fn lacks_sources(given: &[u8]) -> bool {
+    const HEADER: usize = FILTER_HEADER - PADDING;
+    const STORAGE: usize = 128;
+    let Some(count) = given.get(HEADER - 4..HEADER) else {
+        return true;
+    };
+    let count = count
+        .iter()
+        .rev()
+        .fold(0, |n, byte| (n << 8) | usize::from(*byte));
+    count < 0x01ff_ffff && HEADER + count * STORAGE > given.len()
+}
+
 pub(super) fn set(
     fd: u64,
     level: u64,
@@ -68,6 +83,9 @@ pub(super) fn set(
     };
     let mut given = alloc::vec![0u8; taken];
     conv::read_user(optval, &mut given)?;
+    if level == 0 && sock.is_group_filter(level, name) && lacks_sources(&given) {
+        return Err(EINVAL);
+    }
     let value = widen(&given);
     let set = SocketOp::SetSockOpt {
         level,
@@ -81,9 +99,10 @@ pub(super) fn set(
     }
 }
 
-/// `compat_ipv6_get_msfilter`.
+/// `compat_ipv6_get_msfilter`, `compat_ip_get_mcast_msfilter`.
 pub(super) fn get_filter(
     sock: &SocketFile,
+    level: u32,
     optval: u64,
     optlen: u64,
 ) -> Result<Option<SyscallReturn>, i64> {
@@ -97,7 +116,7 @@ pub(super) fn get_filter(
     conv::read_user(optval, &mut given)?;
     let mut asked = [0u8; FILTER_HEADER];
     asked.copy_from_slice(&widen(&given));
-    let filter = sock.group_filter(&asked);
+    let filter = sock.filter(level, &asked);
     let answer = narrow(&filter.map_err(|e| i64::from(e.errno()))?);
     conv::write_user(optval, &answer)?;
     let len = u32::try_from(answer.len()).unwrap_or(u32::MAX);
@@ -121,6 +140,13 @@ mod tests {
             && native[8..] == given[4..];
         if !moved || narrow(&native) != given {
             return TestResult::Fail("the addresses are not where the native handler reads them");
+        }
+        let mut filter = alloc::vec![0u8; 140 + 128];
+        filter[136] = 1;
+        let whole = !lacks_sources(&filter);
+        filter[136] = 2;
+        if !whole || !lacks_sources(&filter) || !lacks_sources(&filter[..139]) {
+            return TestResult::Fail("the sources of a filter are not looked for");
         }
         let short = widen(&[1, 2, 3]) == [1, 2, 3];
         if !short || !is_one(41, 48) || is_one(41, 41) || is_one(1, 42) {

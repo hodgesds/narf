@@ -34,6 +34,7 @@ use super::addr_groups::{self, RTM_GETANYCAST, RTM_GETMULTICAST};
 use super::addrlabel;
 use super::devices::{self, Device, Numbers};
 use super::link_ops::{LinkNet, LinkNets};
+use super::mcaddr4;
 use super::nsid::{self, net_by_id_capable};
 use super::{
     build_error, build_ifaddr6, build_newaddr, build_newaddr_v6, build_newlink, build_newneigh,
@@ -556,6 +557,8 @@ enum Table {
     Addr4,
     /// `inet6_dump_ifaddr`.
     Addr6,
+    /// `inet_dump_ifmcaddr`.
+    McAddr4,
     /// `inet6_dump_ifmcaddr`, `inet6_dump_ifacaddr`.
     AddrGroups(addr_groups::Kind),
     /// `inet_dump_fib`.
@@ -610,6 +613,7 @@ fn registered(msg_type: u16, family: u8) -> Option<&'static [Table]> {
         (RTM_GETADDR, 0) => &[Table::Addr4, Table::Addr6],
         (RTM_GETADDR, AF_INET) => &[Table::Addr4],
         (RTM_GETADDR, AF_INET6) => &[Table::Addr6],
+        (RTM_GETMULTICAST, AF_INET) => &[Table::McAddr4],
         (RTM_GETMULTICAST, AF_INET6) => &[Table::AddrGroups(addr_groups::Kind::Multicast)],
         (RTM_GETANYCAST, AF_INET6) => &[Table::AddrGroups(addr_groups::Kind::Anycast)],
         (RTM_GETROUTE, 0) => &[Table::Route4, Table::Route6, Table::Ipmr, Table::Ip6mr],
@@ -891,6 +895,7 @@ impl Table {
             Self::LinkIpmr => dump_ipmr_link(d),
             Self::Addr4 => dump_addr4(d),
             Self::Addr6 => dump_addr6(d),
+            Self::McAddr4 => dump_mcaddr4(d),
             Self::AddrGroups(kind) => dump_addr_groups(d, kind),
             Self::Route4 => dump_fib4(d),
             Self::Route6 => dump_fib6(d),
@@ -1477,19 +1482,44 @@ fn dump_addr6(d: &mut Dump<'_>) -> Result<(), i32> {
     }
 }
 
+/// The device alone that a dump of addresses asks for, 0 for all of them, and the flags of
+/// its messages (`inet_valid_dump_ifaddr_req`, `inet6_valid_dump_ifaddr_req`).
+fn asked_device(d: &mut Dump<'_>, v6: bool) -> Result<(u32, u16), i32> {
+    if !d.strict {
+        return Ok((0, 0));
+    }
+    let only = valid_dump_ifaddr_req(d, v6)?;
+    if only == 0 {
+        return Ok((0, 0));
+    }
+    if !d.dev_exists(only) {
+        return Err(ENODEV);
+    }
+    Ok((only, NLM_F_DUMP_FILTERED))
+}
+
+/// `inet_dump_addr` for the multicast groups of the devices.
+fn dump_mcaddr4(d: &mut Dump<'_>) -> Result<(), i32> {
+    let (only, flags) = asked_device(d, false)?;
+    let (net, seq) = (d.net(), d.seq);
+    d.cb.seq = base_seq(net, Counted::Ipv4);
+    d.for_each_device(|d, device| {
+        if only != 0 && only != device.ifindex() {
+            return Ok(());
+        }
+        let entries = mcaddr4::of_device(net, device.name());
+        for entry in entries.iter().skip(d.place.index) {
+            d.push_target(mcaddr4::dumped(seq, entry), flags, IFA_TARGET_NETNSID)?;
+            d.place.index += 1;
+        }
+        d.place.index = 0;
+        Ok(())
+    })
+}
+
 /// `inet6_dump_addr` for the multicast groups or the anycast addresses of the devices.
 fn dump_addr_groups(d: &mut Dump<'_>, kind: addr_groups::Kind) -> Result<(), i32> {
-    let mut only = 0;
-    let mut flags = 0;
-    if d.strict {
-        only = valid_dump_ifaddr_req(d, true)?;
-        if only != 0 {
-            flags = NLM_F_DUMP_FILTERED;
-            if !d.dev_exists(only) {
-                return Err(ENODEV);
-            }
-        }
-    }
+    let (only, flags) = asked_device(d, true)?;
     let (net, seq) = (d.net(), d.seq);
     d.cb.seq = base_seq(net, Counted::Ipv6);
     d.for_each_device(|d, device| {

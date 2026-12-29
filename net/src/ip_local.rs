@@ -301,10 +301,8 @@ pub fn is_broadcast_or_multicast_on(iface_name: &str, dst: [u8; 4]) -> bool {
 pub fn deliver_locally_in(net_ns_id: u64, dst: [u8; 4]) -> bool {
     // Broadcast and multicast are delivered locally in Linux too —
     // `ip_route_input_slow` returns RTN_BROADCAST/RTN_MULTICAST and
-    // `ip_local_deliver` still runs. NARF keeps no IPv4 multicast
-    // membership table, so it cannot apply `ip_check_mc_rcv`'s group
-    // filter and accepts every group, as a host in all-groups promiscuous
-    // mode would. Narrowing that needs IGMP membership state first.
+    // `ip_local_deliver` still runs. Whether the device is in the group
+    // (`ip_check_mc_rcu`) has been asked before.
     if is_limited_broadcast(dst) || is_multicast(dst) || is_loopback(dst) {
         return true;
     }

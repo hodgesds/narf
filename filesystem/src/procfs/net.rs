@@ -302,16 +302,6 @@ pub struct SnmpMib {
     pub udp_mem_errors: u64,
 }
 
-#[derive(Clone, Debug)]
-pub struct IgmpSnapshot {
-    pub ifindex: u32,
-    pub iface: String,
-    pub group: [u8; 4],
-    pub users: u32,
-    pub timer: u32,
-    pub reporter: u8,
-}
-
 // ── Hook slots ──────────────────────────────────────────────────
 
 type TcpSnapshotFn = fn(u64) -> Vec<TcbSnapshot>;
@@ -324,7 +314,6 @@ type Ipv6IfAddrFn = fn(u64) -> Vec<Ipv6IfAddrSnapshot>;
 type Ipv6RouteFn = fn(u64) -> Vec<Ipv6RouteSnapshot>;
 type ConntrackFn = fn(u64) -> Vec<ConntrackSnapshot>;
 type SnmpFn = fn(u64) -> SnmpMib;
-type IgmpFn = fn(u64) -> Vec<IgmpSnapshot>;
 type Tcp6SnapshotFn = fn(u64) -> Vec<Tcb6Snapshot>;
 type Udp6SnapshotFn = fn(u64) -> Vec<Udp6SocketSnapshot>;
 type Raw6SnapshotFn = fn(u64) -> Vec<Raw6SocketSnapshot>;
@@ -379,7 +368,6 @@ static CONNTRACK_HOOK: AtomicUsize = AtomicUsize::new(0);
 static CONNTRACK_COUNT: OnceLock<fn(u64) -> usize> = OnceLock::new();
 static SOCK_MEM: OnceLock<fn(u64) -> SockMem> = OnceLock::new();
 static SNMP_HOOK: AtomicUsize = AtomicUsize::new(0);
-static IGMP_HOOK: AtomicUsize = AtomicUsize::new(0);
 static TCP6_HOOK: AtomicUsize = AtomicUsize::new(0);
 static UDP6_HOOK: AtomicUsize = AtomicUsize::new(0);
 static RAW6_HOOK: AtomicUsize = AtomicUsize::new(0);
@@ -431,7 +419,6 @@ pub fn install_hooks(
     ipv6_route: Ipv6RouteFn,
     conntrack: ConntrackFn,
     snmp: SnmpFn,
-    igmp: IgmpFn,
     tcp6: Tcp6SnapshotFn,
     udp6: Udp6SnapshotFn,
     raw6: Raw6SnapshotFn,
@@ -446,7 +433,6 @@ pub fn install_hooks(
     IPV6_ROUTE_HOOK.store(ipv6_route as usize, Ordering::Release);
     CONNTRACK_HOOK.store(conntrack as usize, Ordering::Release);
     SNMP_HOOK.store(snmp as usize, Ordering::Release);
-    IGMP_HOOK.store(igmp as usize, Ordering::Release);
     TCP6_HOOK.store(tcp6 as usize, Ordering::Release);
     UDP6_HOOK.store(udp6 as usize, Ordering::Release);
     RAW6_HOOK.store(raw6 as usize, Ordering::Release);
@@ -549,16 +535,6 @@ fn snmp_snapshot(namespace: u64) -> SnmpMib {
     }
     // SAFETY: v was stored by install_hooks as a SnmpFn fn-pointer; non-zero confirms it.
     let f: SnmpFn = unsafe { core::mem::transmute(v) };
-    f(namespace)
-}
-
-fn igmp_snapshot(namespace: u64) -> Vec<IgmpSnapshot> {
-    let v = IGMP_HOOK.load(Ordering::Acquire);
-    if v == 0 {
-        return Vec::new();
-    }
-    // SAFETY: v was stored by install_hooks as an IgmpFn fn-pointer; non-zero confirms it.
-    let f: IgmpFn = unsafe { core::mem::transmute(v) };
     f(namespace)
 }
 
@@ -1031,6 +1007,36 @@ fn render_snmp6(namespace: u64) -> Vec<u8> {
     snmp6(namespace, None)
 }
 
+/// What the devices of a network namespace listen to in IPv4 beside addresses of their own,
+/// each as its file shows it.
+#[derive(Clone, Copy, Debug)]
+pub struct Ipv4Groups {
+    /// The multicast groups (`igmp_mc_seq_show`).
+    pub igmp: fn(u64) -> String,
+    /// The sources that are wanted there, and those that are not (`igmp_mcf_seq_show`).
+    pub mcfilter: fn(u64) -> String,
+}
+
+static IPV4_GROUPS: OnceLock<Ipv4Groups> = OnceLock::new();
+
+/// Install what `/proc/net/igmp` and `mcfilter` show.
+pub fn install_ipv4_groups(files: Ipv4Groups) {
+    let _ = IPV4_GROUPS.set(files);
+}
+
+fn ipv4_groups(namespace: u64, file: fn(&Ipv4Groups) -> fn(u64) -> String) -> Vec<u8> {
+    let files = IPV4_GROUPS.get();
+    files.map_or_else(Vec::new, |files| file(files)(namespace).into_bytes())
+}
+
+fn render_igmp(namespace: u64) -> Vec<u8> {
+    ipv4_groups(namespace, |files| files.igmp)
+}
+
+fn render_mcfilter(namespace: u64) -> Vec<u8> {
+    ipv4_groups(namespace, |files| files.mcfilter)
+}
+
 /// What the devices of a network namespace listen to in IPv6 beside addresses of their
 /// own, each as its file shows it.
 #[derive(Clone, Copy, Debug)]
@@ -1227,39 +1233,6 @@ fn render_ipv6_route(namespace: u64) -> Vec<u8> {
             r.flags,
             r.iface,
         );
-    }
-    s.into_bytes()
-}
-
-fn render_igmp(namespace: u64) -> Vec<u8> {
-    use core::fmt::Write as _;
-    // Linux /proc/net/igmp header: 1 line per interface, then
-    // 1 line per joined group indented by tab. Even with no
-    // groups the file always exists with at least the version
-    // marker so libnetfilter-mcast probes succeed.
-    let mut s = String::from("Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n");
-    let groups = igmp_snapshot(namespace);
-    for iface in groups.chunk_by(|a, b| a.ifindex == b.ifindex) {
-        let first = &iface[0];
-        let _ = writeln!(
-            s,
-            "{}\t{:<10}: {:5} {:>7}",
-            first.ifindex,
-            first.iface,
-            iface.len(),
-            "V3"
-        );
-        for group in iface {
-            let _ = writeln!(
-                s,
-                "\t\t\t\t{:08X} {:5} {}:{:08X}\t\t{}",
-                u32::from_ne_bytes(group.group),
-                group.users,
-                u8::from(group.timer != 0),
-                group.timer,
-                group.reporter
-            );
-        }
     }
     s.into_bytes()
 }
@@ -1694,6 +1667,7 @@ pub fn register_all() {
     register_table("net/if_inet6", render_if_inet6);
     register_table("net/ipv6_route", render_ipv6_route);
     register_table("net/igmp", render_igmp);
+    register_table("net/mcfilter", render_mcfilter);
     register_table("net/igmp6", render_igmp6);
     register_table("net/mcfilter6", render_mcfilter6);
     register_table("net/anycast6", render_anycast6);
@@ -2305,23 +2279,6 @@ fn smoke_ipv6_route_default_line() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs/net", smoke_ipv6_route_default_line);
 
-fn smoke_igmp_at_least_header_when_empty() -> TestResult {
-    // No hook installed → empty body but header still present.
-    let prev = IGMP_HOOK.swap(0, Ordering::AcqRel);
-    let body = render_igmp(0);
-    IGMP_HOOK.store(prev, Ordering::Release);
-    let text = core::str::from_utf8(&body).unwrap_or("");
-    if text.starts_with("Idx") && text.contains("Device") {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("igmp header missing")
-    }
-}
-kernel_test_in!(
-    "filesystem/procfs/net",
-    smoke_igmp_at_least_header_when_empty
-);
-
 fn smoke_proc_net_tcp_resolves_through_vfs() -> TestResult {
     use crate::procfs::ProcFs;
     use crate::{bootstrap_mount_authority, registry, resolve_async};
@@ -2374,6 +2331,7 @@ fn smoke_proc_net_dir_lists_all_registered_files() -> TestResult {
         "if_inet6",
         "ipv6_route",
         "igmp",
+        "mcfilter",
         "igmp6",
         "mcfilter6",
         "anycast6",
