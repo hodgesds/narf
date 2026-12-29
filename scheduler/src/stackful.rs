@@ -13823,6 +13823,31 @@ pub mod tests {
         "scheduler/stackful",
         smoke_memalloc_scope_goes_with_the_task
     );
+
+    /// Tasks that are polled on top of a wait allocate as they would elsewhere, and the
+    /// waiter goes on in its own scope.
+    fn smoke_nested_round_leaves_the_scopes_of_the_waiter() -> TestResult {
+        use narf_memory::context::{in_memalloc_scope, MemallocScope};
+
+        if in_memalloc_scope() {
+            return TestResult::Fail("the test starts inside a scope");
+        }
+        let scope = MemallocScope::reclaim();
+        let on_top = crate::nested_round(in_memalloc_scope);
+        let after = in_memalloc_scope();
+        drop(scope);
+        if on_top {
+            return TestResult::Fail("a task on top of a wait allocates like the waiter");
+        }
+        if !after || in_memalloc_scope() {
+            return TestResult::Fail("the waiter did not go on in its scope");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/stackful",
+        smoke_nested_round_leaves_the_scopes_of_the_waiter
+    );
     #[cfg(target_arch = "aarch64")]
     kernel_test_in!(
         "scheduler/stackful",
