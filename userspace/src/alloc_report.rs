@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 // Linux references (v7.4): mm/page_alloc.c (`warn_alloc`, `check_alloc_stall_warn`,
-// `warn_alloc_show_mem`), mm/oom_kill.c (`dump_header`, `out_of_memory`),
+// `warn_alloc_show_mem`), mm/oom_kill.c (`dump_header`, `dump_tasks`, `out_of_memory`),
 // kernel/cgroup/cpuset.c (`cpuset_print_current_mems_allowed`).
 
 //! What the kernel log is told of an allocation for which there is no memory: who asked
@@ -16,7 +16,9 @@ use core::fmt::{self, Write};
 
 use narf_filesystem::show_mem::{show_mem, show_stack};
 use narf_memory::hugetlb::memory_nodes;
+use narf_memory::reclaim::Constraint;
 use narf_memory::slowpath::{Request, Trouble};
+use narf_scheduler::TaskId;
 
 /// Gives the log whole lines, however small the pieces are that they are written in.
 struct Lines {
@@ -83,11 +85,34 @@ impl fmt::Display for NodeList {
     }
 }
 
+/// The name of a task.
+struct Comm {
+    bytes: [u8; 16],
+    len: usize,
+}
+
+impl Comm {
+    fn of(task: u64) -> Self {
+        let mut bytes = [0; 16];
+        let len = crate::handlers::proc_comm_of_task_into(task, &mut bytes);
+        Self { bytes, len }
+    }
+}
+
+/// `kernel` for a task of the kernel, which has none.
+impl fmt::Display for Comm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match core::str::from_utf8(&self.bytes[..self.len]) {
+            Ok(name) if !name.is_empty() => f.write_str(name),
+            _ => f.write_str("kernel"),
+        }
+    }
+}
+
 /// The task that asks.
 struct Asker {
     task: u64,
-    comm: [u8; 16],
-    comm_len: usize,
+    comm: Comm,
     /// The nodes that its cpuset allows.
     nodes: u64,
 }
@@ -95,21 +120,10 @@ struct Asker {
 impl Asker {
     fn current() -> Self {
         let task = crate::handlers::current_task_id();
-        let mut comm = [0; 16];
-        let comm_len = crate::handlers::proc_comm_of_task_into(task, &mut comm);
         Self {
             task,
-            comm,
-            comm_len,
+            comm: Comm::of(task),
             nodes: crate::handlers::cpuset_nodes(task) & memory_nodes(),
-        }
-    }
-
-    /// Its name, or `kernel` for a task of the kernel, which has none.
-    fn name(&self) -> &str {
-        match core::str::from_utf8(&self.comm[..self.comm_len]) {
-            Ok(name) if !name.is_empty() => name,
-            _ => "kernel",
         }
     }
 }
@@ -121,24 +135,71 @@ fn show_state(out: &mut dyn Write, asker: &Asker, nodes: u64, request: Request) 
         "CPU: {} PID: {} Comm: {}",
         narf_lib::percpu::current_cpu(),
         asker.task,
-        asker.name()
+        asker.comm
     )?;
     show_stack(out)?;
     show_mem(out, nodes, request.low)
 }
 
-/// `dump_header`: before the OOM killer ends a process, or the kernel.
-fn show_oom(out: &mut dyn Write, request: Request) -> fmt::Result {
+/// `dump_tasks`: the processes that can be chosen for a shortage with `constraint`, and what
+/// they have.
+fn show_tasks(out: &mut dyn Write, constraint: Constraint) -> fmt::Result {
+    writeln!(out, "Tasks state (memory values in pages):")?;
+    writeln!(
+        out,
+        "[  pid  ]   uid  tgid total_vm      rss rss_anon rss_file rss_shmem pgtables_bytes \
+         swapents oom_score_adj name"
+    )?;
+    let mut result = Ok(());
+    crate::task::for_each_identity(|task, pid| {
+        // Each process once, and neither `init` nor the kernel (`oom_unkillable_task`).
+        if pid <= 1
+            || crate::handlers::proc_pid_to_tid(pid) != task
+            || !crate::oom::may_use_nodes(task, constraint)
+        {
+            return true;
+        }
+        let Some(space) = narf_scheduler::address_space_of_live(TaskId(task)) else {
+            return true;
+        };
+        let stats = space.memory_stats();
+        let shared = stats.shared_resident_pages;
+        result = writeln!(
+            out,
+            "[{pid:>7}] {:>5} {pid:>5} {:>8} {:>8} {:>8} {:>8} {:>9} {:>8} {:>8}         {:>5} {}",
+            crate::cred::read(task, |cred| cred.ids.uid),
+            stats.mapped_bytes / narf_memory::PAGE_SIZE,
+            stats.resident_pages,
+            stats.resident_pages.saturating_sub(shared),
+            shared.saturating_sub(stats.shmem_resident_pages),
+            stats.shmem_resident_pages,
+            space.page_table_frames() as u64 * narf_memory::PAGE_SIZE,
+            stats.swapped_pages,
+            crate::proc_task::oom_score_adj(task),
+            Comm::of(task)
+        );
+        result.is_ok()
+    });
+    result
+}
+
+/// `dump_header`: before the OOM killer ends a process, or the kernel, for a shortage with
+/// `constraint`.
+fn show_oom(out: &mut dyn Write, request: Request, constraint: Constraint) -> fmt::Result {
     let asker = Asker::current();
     writeln!(
         out,
         "{} invoked oom-killer: gfp_mask={}, order={}, oom_score_adj={}",
-        asker.name(),
+        asker.comm,
         request.flags,
         request.order,
         crate::proc_task::oom_score_adj(asker.task)
     )?;
-    show_state(out, &asker, asker.nodes, request)
+    show_state(out, &asker, asker.nodes, request)?;
+    if narf_filesystem::procfs::sys_vm::oom_dump_tasks() {
+        show_tasks(out, constraint)?;
+    }
+    Ok(())
 }
 
 /// `warn_alloc` and `check_alloc_stall_warn`. No policy limits memory of the kernel, so
@@ -153,7 +214,7 @@ fn show_refusal(
     writeln!(
         out,
         "{}: {what} order:{}, mode:{}{separator} nodemask=(null),mems_allowed={}",
-        asker.name(),
+        asker.comm,
         request.order,
         request.flags,
         NodeList(asker.nodes)
@@ -177,7 +238,7 @@ fn write_report(out: &mut dyn Write, trouble: Trouble, request: Request) -> fmt:
             show_refusal(out, format_args!("page allocation failure:"), ",", request)
         }
         Trouble::Deadlock => {
-            show_oom(out, request)?;
+            show_oom(out, request, Constraint::None)?;
             writeln!(out, "Out of memory and no killable processes...")
         }
     }
@@ -194,8 +255,8 @@ pub fn report(trouble: Trouble, request: Request) {
 
 /// `dump_header` in the log, for the choice that the OOM killer is about to make.
 #[cold]
-pub(crate) fn report_oom() {
-    let _ = show_oom(&mut Lines::new(), narf_memory::oom::request());
+pub(crate) fn report_oom(constraint: Constraint) {
+    let _ = show_oom(&mut Lines::new(), narf_memory::oom::request(), constraint);
 }
 
 #[cfg(feature = "kernel-test")]
@@ -249,6 +310,13 @@ mod tests {
                 || !lines.any(|line| line == "Mem-Info:")
             {
                 return TestResult::Fail("a report has no stack or no state of memory");
+            }
+            // The processes are of use to who asks why one of them was killed.
+            let has_table = text.contains("\nTasks state (memory values in pages):\n");
+            let wants_table =
+                trouble == Trouble::Deadlock && narf_filesystem::procfs::sys_vm::oom_dump_tasks();
+            if has_table != wants_table {
+                return TestResult::Fail("the table of the processes is in the wrong report");
             }
             if !text.lines().last().is_some_and(|line| line.contains(last)) {
                 return TestResult::Fail("a report ends too early");

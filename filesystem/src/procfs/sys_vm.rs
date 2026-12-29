@@ -43,6 +43,7 @@
 //!   - `max_map_count`    — the most mappings an address space may have
 //!     (`narf_memory::set_max_map_count`).
 //!   - `panic_on_oom`     — asked by the OOM killer before it picks a process.
+//!   - `oom_dump_tasks`   — whether the OOM killer's report has a table of the processes.
 //!   - `nr_hugepages`, `nr_hugepages_mempolicy`, `nr_overcommit_hugepages`
 //!     — the default hstate's pool (`narf_memory::hugetlb`).
 //!
@@ -64,7 +65,7 @@
 extern crate alloc;
 
 use alloc::string::String;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
 use super::sys::register_sysctl;
 use super::sys::SysctlEntry;
@@ -78,6 +79,7 @@ use crate::FsError;
 
 static VFS_CACHE_PRESSURE: AtomicU64 = AtomicU64::new(100);
 static PANIC_ON_OOM: AtomicU64 = AtomicU64::new(0);
+static OOM_DUMP_TASKS: AtomicI32 = AtomicI32::new(1);
 
 // ── Parse helpers ────────────────────────────────────────────────
 
@@ -451,6 +453,18 @@ pub fn register_all() {
         }),
         perms: 0o644,
     });
+    // oom_dump_tasks: default 1, any int (`proc_dointvec`).
+    register_sysctl(SysctlEntry {
+        path: "vm/oom_dump_tasks",
+        read: || alloc::format!("{}\n", OOM_DUMP_TASKS.load(Ordering::Relaxed)),
+        write: Some(|s| {
+            let int = (i64::from(i32::MIN), i64::from(i32::MAX));
+            let v = super::sys_kernel::parse_dointvec_minmax(s, int.0, int.1)?;
+            OOM_DUMP_TASKS.store(v as i32, Ordering::Relaxed);
+            Ok(())
+        }),
+        perms: 0o644,
+    });
 }
 
 // ── Public accessors for wired keys ─────────────────────────────
@@ -459,6 +473,11 @@ pub fn register_all() {
 #[inline]
 pub fn panic_on_oom() -> u64 {
     PANIC_ON_OOM.load(Ordering::Relaxed)
+}
+
+/// `vm.oom_dump_tasks`: whether the report of the OOM killer has the processes.
+pub fn oom_dump_tasks() -> bool {
+    OOM_DUMP_TASKS.load(Ordering::Relaxed) != 0
 }
 
 // ── Tests ────────────────────────────────────────────────────────
@@ -595,6 +614,28 @@ fn smoke_vm_overcommit_memory_valid() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("filesystem/procfs/sys_vm", smoke_vm_overcommit_memory_valid);
+
+/// On at first, off with 0 alone.
+fn smoke_vm_oom_dump_tasks_is_a_switch() -> TestResult {
+    ensure_registered();
+    let saved = OOM_DUMP_TASKS.swap(1, Ordering::Relaxed);
+    let path = ["sys", "vm", "oom_dump_tasks"];
+    let set = |value: &str| {
+        let written = sysctl_write(&path, value.as_bytes());
+        let same = sysctl_read(&path).as_deref() == Some(value);
+        (matches!(written, Some(Ok(_))) && same).then(oom_dump_tasks)
+    };
+    let seen = [set("0\n"), set("-1\n"), set("1\n")];
+    OOM_DUMP_TASKS.store(saved, Ordering::Relaxed);
+    if seen != [Some(false), Some(true), Some(true)] {
+        return TestResult::Fail("vm/oom_dump_tasks does not switch the table");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_vm",
+    smoke_vm_oom_dump_tasks_is_a_switch
+);
 
 /// `proc_dointvec`: a number below 0 is one, and what is beyond an int is not.
 fn smoke_vm_overcommit_ratio_is_an_int() -> TestResult {

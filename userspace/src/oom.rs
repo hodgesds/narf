@@ -125,13 +125,13 @@ fn note_victim(victim: &OomVictim, now: u64) {
 /// `check_panic_on_oom`: `vm.panic_on_oom` asks for a panic instead of a kill; at
 /// a memory cgroup's limit and for some full nodes (`constrained`) only with the
 /// value 2.
-fn check_panic_on_oom(constrained: bool) {
+fn check_panic_on_oom(constrained: bool, constraint: Constraint) {
     let which = match narf_filesystem::procfs::sys_vm::panic_on_oom() {
         2 => "compulsory",
         1 if !constrained => "system-wide",
         _ => return,
     };
-    crate::alloc_report::report_oom();
+    crate::alloc_report::report_oom(constraint);
     panic!("Out of memory: {which} panic_on_oom is enabled");
 }
 
@@ -236,7 +236,7 @@ impl ProcessOomKiller {
         let (tid, pid, rss_pages, _badness, address_space) = best?;
         // `oom_kill_process`. A memory cgroup's limit says nothing of the machine's memory.
         if filter.is_none() && may_report(&REPORTED, narf_time::monotonic_ns()) {
-            crate::alloc_report::report_oom();
+            crate::alloc_report::report_oom(constraint);
         }
         report_kill(tid, pid, rss_pages);
         // Linux's __oom_kill_process also kills every task which shares the
@@ -299,7 +299,7 @@ impl OomKiller for ProcessOomKiller {
     }
 
     fn select_victim_on(&self, constraint: Constraint) -> Option<OomVictim> {
-        check_panic_on_oom(constraint != Constraint::None);
+        check_panic_on_oom(constraint != Constraint::None, constraint);
         let now = narf_time::monotonic_ns();
         if victim_is_exiting(now, constraint) {
             return None;
@@ -318,7 +318,7 @@ impl OomKiller for ProcessOomKiller {
     }
 
     fn select_victim_in(&self, pids: &[u64]) -> Option<OomVictim> {
-        check_panic_on_oom(true);
+        check_panic_on_oom(true, Constraint::None);
         let victim = self.select_scoped(Some(pids), Constraint::None)?;
         let now = narf_time::monotonic_ns();
         // The machine's OOM killer waits for this one as well, unless it waits for

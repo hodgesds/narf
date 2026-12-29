@@ -6615,7 +6615,9 @@ to kill, for a task that waits for memory of the machine, the kernel panics what
 says (`out_of_memory`), but not while a process that was killed still has memory.
 Before each of these, and with up to ten kills in five seconds, the log has who asked
 for what, the stack and the state of memory (`dump_header`), in the lines of Linux
-(`alloc_report`). It has the same of an allocation of the kernel that fails or takes long.
+(`alloc_report`), and with `vm.oom_dump_tasks`, on at first, a table of the processes that
+can be chosen (`dump_tasks`). It has all but that table of an allocation of the kernel
+that fails or takes long.
 
 A login (`loginuid`, `sessionid`) belongs to the task and is inherited. The
 first write is free, and to change it needs `CAP_AUDIT_CONTROL`; each login gets
