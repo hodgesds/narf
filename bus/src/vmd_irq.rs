@@ -106,7 +106,15 @@ pub fn register_bridge_domain(
         });
     }
     for (i, &v) in bridge_vectors.iter().enumerate() {
-        dispatch::install_handler_named(v, "vmd-demux", demux_cookie(segment, i as u16), demux);
+        // The demultiplexer touches only this module's state; each child's
+        // handler runs in its own declared domain.
+        dispatch::IrqAction {
+            name: "vmd-demux",
+            cookie: demux_cookie(segment, i as u16),
+            handler: demux,
+            domain: narf_lib::id::DomainId::FRAME,
+        }
+        .install(v);
     }
     Ok(())
 }

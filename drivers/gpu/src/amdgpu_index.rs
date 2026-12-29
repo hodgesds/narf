@@ -6,8 +6,6 @@
 //!
 //! Driver register IDs remain DWORD offsets, like Linux RREG32/WREG32.
 //! The conversion belongs at this hardware boundary, not in every caller.
-
-use core::sync::atomic::{compiler_fence, Ordering};
 use narf_driver_runtime::MmioRegion;
 use narf_lib::sync::SharedRegistryLock;
 
@@ -60,7 +58,6 @@ fn probe_with(io: &mut impl RegisterIo) -> Result<(), ProbeError> {
         return Err(ProbeError::Unresponsive);
     }
     io.write32(INDEX, PROBE_ADDRESS);
-    compiler_fence(Ordering::SeqCst);
     let echo = io.read32(INDEX);
     io.write32(INDEX, previous);
     if echo != PROBE_ADDRESS {
@@ -82,7 +79,6 @@ fn read_with(io: &mut impl RegisterIo, dword: u32) -> u32 {
         return u32::MAX;
     };
     io.write32(INDEX, address);
-    compiler_fence(Ordering::SeqCst);
     io.read32(DATA)
 }
 
@@ -91,7 +87,6 @@ fn write_with(io: &mut impl RegisterIo, dword: u32, value: u32) {
         return;
     };
     io.write32(INDEX, address);
-    compiler_fence(Ordering::SeqCst);
     io.write32(DATA, value);
 }
 

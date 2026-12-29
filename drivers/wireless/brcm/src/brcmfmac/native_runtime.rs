@@ -14,7 +14,7 @@ use super::{
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
 use core::{
     fmt::Write,
-    sync::atomic::{compiler_fence, AtomicU8, Ordering},
+    sync::atomic::{AtomicU8, Ordering},
 };
 use narf_lib::{mutex::Mutex, sync::IrqSafeSpinLock};
 static PROFILES: IrqSafeSpinLock<Vec<BoardProfile>> = IrqSafeSpinLock::new(Vec::new());
@@ -427,15 +427,7 @@ pub fn pop_event() -> Option<Vec<u8>> {
     EVENTS.lock().pop_front()
 }
 fn barrier() {
-    compiler_fence(Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: order peripheral ownership across the outer-shareable domain.
-    unsafe {
-        core::arch::asm!("dmb osh", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    core::sync::atomic::fence(Ordering::SeqCst);
-    compiler_fence(Ordering::SeqCst);
+    narf_driver_macros::barrier::dma_mb();
 }
 impl Memory for narf_io::DmaBuffer {
     fn address(&self) -> u64 {

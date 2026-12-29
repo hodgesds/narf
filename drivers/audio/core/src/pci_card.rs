@@ -10,7 +10,7 @@ use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use narf_bus::{BarKind, BusDevice, BusDeviceCap, MmioRegion, PcieAddr};
+use narf_bus::{BarKind, BusDevice, BusDeviceCap, MmioRegion, PcieAddr, PortRegion};
 use narf_capabilities::{Cap, Write};
 use narf_interrupts::SyncHandler;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -35,11 +35,7 @@ pub trait RegisterIo: Send + Sync + core::fmt::Debug {
 #[derive(Copy, Clone, Debug)]
 pub enum Window {
     Memory(MmioRegion),
-    #[cfg(target_arch = "x86_64")]
-    Ports {
-        base: u16,
-        len: u64,
-    },
+    Ports(PortRegion),
 }
 
 impl Window {
@@ -60,16 +56,7 @@ impl Window {
                 .ok()
                 .map(Self::Memory);
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            let base = u16::try_from(bar.phys.raw()).ok()?;
-            Some(Self::Ports {
-                base,
-                len: bar.size.min(0x1_0000 - u64::from(base)),
-            })
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        None
+        narf_bus::hold_io_bar(device, &bar).ok().map(Self::Ports)
     }
 
     pub fn is_memory(&self) -> bool {
@@ -79,8 +66,7 @@ impl Window {
     pub fn len(&self) -> u64 {
         match self {
             Self::Memory(region) => region.len,
-            #[cfg(target_arch = "x86_64")]
-            Self::Ports { len, .. } => *len,
+            Self::Ports(ports) => u64::from(ports.len()),
         }
     }
 
@@ -92,8 +78,7 @@ impl Window {
     pub fn address(&self) -> u64 {
         match self {
             Self::Memory(region) => region.phys.raw(),
-            #[cfg(target_arch = "x86_64")]
-            Self::Ports { base, .. } => u64::from(*base),
+            Self::Ports(ports) => u64::from(ports.base()),
         }
     }
 
@@ -103,7 +88,7 @@ impl Window {
 }
 
 macro_rules! access {
-    ($read:ident, $write:ident, $ty:ty, $in:ident, $out:ident) => {
+    ($read:ident, $write:ident, $ty:ty) => {
         fn $read(&self, at: u16) -> $ty {
             if !self.holds(at, <$ty>::BITS as u16 / 8) {
                 return <$ty>::MAX;
@@ -112,9 +97,8 @@ macro_rules! access {
                 // SAFETY: the offset is aligned and within the mapped BAR,
                 // whose function `map`'s caller owns.
                 Self::Memory(region) => unsafe { region.$read(u64::from(at)) },
-                #[cfg(target_arch = "x86_64")]
                 // SAFETY: the port is within the function's own range.
-                Self::Ports { base, .. } => unsafe { narf_arch::x86_64::io_port::$in(base + at) },
+                Self::Ports(ports) => unsafe { ports.$read(at) },
             }
         }
         fn $write(&self, at: u16, value: $ty) {
@@ -124,20 +108,17 @@ macro_rules! access {
             match self {
                 // SAFETY: as for the read.
                 Self::Memory(region) => unsafe { region.$write(u64::from(at), value) },
-                #[cfg(target_arch = "x86_64")]
                 // SAFETY: as for the read.
-                Self::Ports { base, .. } => unsafe {
-                    narf_arch::x86_64::io_port::$out(base + at, value)
-                },
+                Self::Ports(ports) => unsafe { ports.$write(at, value) },
             }
         }
     };
 }
 
 impl RegisterIo for Window {
-    access!(read8, write8, u8, inb, outb);
-    access!(read16, write16, u16, inw, outw);
-    access!(read32, write32, u32, inl, outl);
+    access!(read8, write8, u8);
+    access!(read16, write16, u16);
+    access!(read32, write32, u32);
 }
 
 /// A card with one PCI function, for [`Cards`].
@@ -199,7 +180,16 @@ impl<C> Line<C> {
         let chip = Arc::clone(chip);
         let cookie = Arc::as_ptr(&chip) as u64;
         Self {
-            intx: Intx::request(cap, device, name, cookie, handler),
+            intx: Intx::request(
+                cap,
+                device,
+                narf_interrupts::IrqAction {
+                    name,
+                    cookie,
+                    handler,
+                    domain: narf_lib::id::DomainId::DRIVER_3,
+                },
+            ),
             _chip: chip,
         }
     }

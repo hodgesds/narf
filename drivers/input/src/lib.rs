@@ -197,7 +197,7 @@ fn register_i8042_initcalls() {
         // `pub unsafe fn on_irq1` because the i8042 read it does
         // is unsafe at module level, but installation through the
         // dispatch table is safe (just stores a fn ptr).
-        let irq_ok = install_isa_irq(1, on_irq1_safe);
+        let irq_ok = install_isa_irq(1, "i8042-kbd", on_irq1_safe);
         narf_input::I8042_KBD_IRQ_ROUTED.store(irq_ok, core::sync::atomic::Ordering::Release);
         use core::fmt::Write as _;
         let _ = writeln!(
@@ -224,7 +224,7 @@ fn register_i8042_initcalls() {
         }
         // SAFETY: Same as keyboard, safe at module level through the
         // dispatch table.
-        let irq_ok = install_isa_irq(12, on_irq12_safe);
+        let irq_ok = install_isa_irq(12, "i8042-aux", on_irq12_safe);
         narf_input::I8042_MOUSE_IRQ_ROUTED.store(irq_ok, core::sync::atomic::Ordering::Release);
         i8042_mouse::start_recovery_task();
         let _ = writeln!(
@@ -242,10 +242,10 @@ fn register_i8042_initcalls() {
     });
 }
 
-/// Wrapper to convert the `unsafe fn on_irq1` to the safe `fn()`
-/// signature `narf_interrupts::install_handler` expects.
+/// Wrapper to convert the `unsafe fn on_irq1` to the safe handler that
+/// `narf_interrupts` expects.
 #[cfg(target_arch = "x86_64")]
-fn on_irq1_safe() {
+fn on_irq1_safe(_cookie: u64) -> narf_interrupts::IrqStatus {
     // SAFETY: dispatch context — ISR runs with IRQs masked,
     // single-CPU ownership of the i8042 ports for the duration
     // of one handler invocation.
@@ -253,14 +253,16 @@ fn on_irq1_safe() {
     unsafe {
         i8042::on_irq1();
     }
+    narf_interrupts::IrqStatus::Handled
 }
 
 #[cfg(target_arch = "x86_64")]
-fn on_irq12_safe() {
+fn on_irq12_safe(_cookie: u64) -> narf_interrupts::IrqStatus {
     // SAFETY: same.
     unsafe {
         i8042_mouse::on_irq12();
     }
+    narf_interrupts::IrqStatus::Handled
 }
 
 /// Wire an ISA IRQ → IOAPIC route + install the synchronous
@@ -271,7 +273,7 @@ fn on_irq12_safe() {
 /// covers the GSI, vector::alloc failed) — caller treats this
 /// as "device works but only via polling fallback".
 #[cfg(target_arch = "x86_64")]
-fn install_isa_irq(isa_irq: u8, handler: fn()) -> bool {
+fn install_isa_irq(isa_irq: u8, name: &'static str, handler: narf_interrupts::SyncHandler) -> bool {
     let mut overrides = [narf_acpi::IsaOverride::default(); narf_acpi::MAX_ISA_OVERRIDES];
     let n = narf_acpi::copy_isa_overrides(&mut overrides);
     let matched_override = overrides[..n]
@@ -327,7 +329,13 @@ fn install_isa_irq(isa_irq: u8, handler: fn()) -> bool {
         Ok(v) => v,
         Err(_) => return false,
     };
-    narf_interrupts::install_handler(v, handler);
+    narf_interrupts::IrqAction {
+        name,
+        cookie: 0,
+        handler,
+        domain: narf_lib::id::DomainId::DRIVER_3,
+    }
+    .install(v);
     // Stash the vector in `narf-input` so the FB panel can surface
     // its `narf_interrupts::fire_count(vector)`.
     match isa_irq {

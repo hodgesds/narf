@@ -53,6 +53,8 @@ pub mod heap;
 pub mod heap_backend;
 pub mod hugepage;
 pub mod hugetlb;
+pub mod iomem;
+pub mod ioport;
 mod ioremap_cache;
 pub mod ioremap_cap;
 #[cfg(feature = "kasan")]

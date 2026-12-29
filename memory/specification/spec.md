@@ -40,6 +40,30 @@ rollback and TLB shootdowns run with the cache lock released. Failure releases
 the pending claim only after installed leaves are removed; uncertain rollback
 retains the claim and virtual range. ARM rollback and teardown clear actual
 PTEs before releasing their claims, as on x86_64.
+
+A driver maps a range that firmware or a device named only through a claim of
+`ioremap_cap`, which says what the range is: `claim_device_window` refuses all
+known System RAM; `claim_firmware_window` takes memory the firmware kept back,
+ACPI RAM included, and refuses the kernel image, memory donated to the
+allocator and hotplugged memory; `claim_ram_window` is for RAM the caller owns
+and maps write-back only. `ioremap_window` maps a claim.
+
+`iomem` says whose a range is (Linux `iomem_resource`). `reserve(phys, len,
+holder) -> Result<Reservation, ReserveError>` gives a range to one holder, and
+`ReserveError::Busy` names the one that has part of it already. The range is free
+when the `Reservation` drops. `note_bar` and `forget_bars` are for the bus, and
+`note_fixed` for windows the kernel runs on, such as an interrupt controller:
+neither can be reserved by a driver. The rows are in the TCB arena, and the table
+grows with its lock released. `snapshot` is what `/proc/iomem` prints.
+
+`ioport` is the same for I/O ports (Linux `ioport_resource`), in a table of its
+own that `/proc/ioports` prints. `reserve_muxed(port, len, holder)` is async: it
+waits for other muxed reservations of the range, and for no others. The kernel
+holds the ports that every PC has (`note_standard`, the list of
+`standard_io_resources`), PCI configuration mechanism 1, and the blocks that the
+FADT describes, so no driver gets the interrupt controllers, the timer or the
+ACPI registers.
+
 The x86_64 ioremap window reserves 32 GiB so large resizable PCI BARs fit;
 the following 2 GiB remains the frame-backed valloc heap. Aligned 2 MiB
 non-RAM spans use large leaves, while unaligned spans and any span intersecting

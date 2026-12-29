@@ -56,13 +56,11 @@
 
 extern crate alloc;
 
+use super::regs::{self, csr_gp_cntrl, csr_int, csr_reset};
+use super::{FwSection, ParsedUcode, CPU1_CPU2_SEPARATOR, PAGING_SEPARATOR};
 #[cfg(feature = "module")]
 use crate::iwlwifi::module::kernel::*;
 use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, Ordering};
-
-use super::regs::{self, csr_gp_cntrl, csr_int, csr_reset};
-use super::{FwSection, ParsedUcode, CPU1_CPU2_SEPARATOR, PAGING_SEPARATOR};
 use narf_bus;
 
 // ── MMIO trait ─────────────────────────────────────────────────────
@@ -121,17 +119,14 @@ pub enum TransportError {
 /// Read a PRPH register via the HBUS target-address indirection.
 pub fn prph_read<M: IwlMmio>(mmio: &mut M, addr: u32) -> u32 {
     mmio.write(regs::HBUS_TARG_PRPH_RADDR, (addr & 0x000f_ffff) | (3 << 24));
-    // Linux inserts a small delay loop here ("PRPH read must be
-    // staged"); we mirror with a 1-tick compiler_fence pair so a
-    // future MMIO ordering audit can find the site.
-    compiler_fence(Ordering::SeqCst);
+    // The address must reach the device before the data register is read;
+    // both go through the ordered MMIO accessors.
     mmio.read(regs::HBUS_TARG_PRPH_RDAT)
 }
 
 /// Write a PRPH register via the HBUS target-address indirection.
 pub fn prph_write<M: IwlMmio>(mmio: &mut M, addr: u32, value: u32) {
     mmio.write(regs::HBUS_TARG_PRPH_WADDR, (addr & 0x000f_ffff) | (3 << 24));
-    compiler_fence(Ordering::SeqCst);
     mmio.write(regs::HBUS_TARG_PRPH_WDAT, value);
 }
 
@@ -140,7 +135,6 @@ pub fn prph_write<M: IwlMmio>(mmio: &mut M, addr: u32, value: u32) {
 /// silently drops the PNVM doorbell bit at bit 20.
 pub fn prph_write_ax210<M: IwlMmio>(mmio: &mut M, addr: u32, value: u32) {
     mmio.write(regs::HBUS_TARG_PRPH_WADDR, (addr & 0x00ff_ffff) | (3 << 24));
-    compiler_fence(Ordering::SeqCst);
     mmio.write(regs::HBUS_TARG_PRPH_WDAT, value);
 }
 
