@@ -2242,9 +2242,17 @@ the inode numbers of the directory and the file, and the file's name) once for a
 mounts and queues the event for watches on that inode and on its directory.
 The callback runs after the filesystem notifier lock is released. `pids.events` and
 `pids.events.local` tell their watchers in both ways of a fork that `pids.max` refused
-(`pids_event`); the first one from a cgroup is logged.
+(`pids_event`); the first one from a cgroup is logged. The watchers of a file are told
+at most 100 times per second: changes within 10 ms of the last time are told together
+when these are over (`cgroup_file_notify`, `cgroupfs/notify.rs`).
 `cgroup.stat` has, for each controller, in how many cgroups from this one down it is on
-(`nr_subsys_*`), as `cgroup_stat_show` does.
+(`nr_subsys_*`), as `cgroup_stat_show` does. `nr_dying_descendants` and
+`nr_dying_subsys_*` count the removed cgroups below, and the controllers turned off or
+removed with a cgroup from this one down, that others keep from being gone
+(`cgroupfs/dying.rs`): a process that is not reaped, a cgroup or the same controller
+below, a cgroup namespace, and for `memory` a socket. Pages do not, since Linux v7.4 hands
+them to the parent (`memcg_reparent_objcgs`), nor does an open file. A controller's state
+says so through `ControllerState::css`.
 A cgroup's directory and files keep `trusted.*`, `security.*` and `user.*`
 extended attributes in memory until the cgroup is removed, `user.*` ones within
 the limits of `simple_xattr`.
@@ -2271,7 +2279,10 @@ call fails with `EOPNOTSUPP`. It returns the child's `Fork` (below), or
 the kernel's own moves and ask no permission. `thread_exited(tid)`
 removes per-thread membership and controller charges. `task_exited(pid)` does so for a
 process, but the levels that had it in `pids.current` count it until
-`task_released(pid)`, when it was reaped and its pid goes back (`pids_release`).
+`task_released(pid)`, when it was reaped and its pid goes back (`pids_release`). It
+leaves its cgroup before its parent can reap it or its pid goes back, and until it is
+reaped `/proc/<pid>/cgroup` shows where it was, with ` (deleted)` once that cgroup is
+removed (`proc_cgroup_show`).
 `thread_becomes_leader(tid, pid)` puts a process where the thread is that runs
 its new program (`de_thread`). Automatic threaded-subtree type propagation is not
 yet provided.
@@ -2501,7 +2512,9 @@ memory (every tmpfs is `noswap`), are `nr_unevictable`; the rest of the anonymou
 memory and of the page cache is active or inactive: active is what was used again after
 its first use, by a hit in the page cache (hits in a row on one folio are one) or by the
 accessed bit of an anonymous page in two passes of reclaim one after the other, until
-reclaim meets it while inactive ones are few (`inactive_is_low`). `pgactivate`,
+reclaim meets it while inactive ones are few (`inactive_is_low`). `memory.stat` and
+`memory.numa_stat` have the active and inactive ones of a cgroup and those below it
+(`MemcgOps::count_active`). `pgactivate`,
 `pgdeactivate` and `pgrefill` count that (`memory/src/active.rs`).
 `/proc/zoneinfo`, `nodeN/vmstat` and `nodeN/meminfo` have them of the node,
 `/proc/vmstat` and `/proc/meminfo` of all (`filesystem/src/node_stat.rs`).

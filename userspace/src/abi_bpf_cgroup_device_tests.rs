@@ -189,6 +189,7 @@ fn smoke_abi_bpf_cgroup_device_enforced_on_open_and_mknod() -> TestResult {
     const S_IFCHR: u64 = 0o020000;
     with_memfs("/abidevcg", "abidevcg", &[], || {
         narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+        narf_filesystem::cgroupfs::task_released(FAKE_TASK);
         let prog = load(BPF_PROG_TYPE_CGROUP_DEVICE, &allow_null_read_only())
             .filter(|fd| *fd >= 0)
             .ok_or("device filter did not load")?;
@@ -235,6 +236,7 @@ fn smoke_abi_bpf_cgroup_device_enforced_on_open_and_mknod() -> TestResult {
             Ok(())
         })();
         narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+        narf_filesystem::cgroupfs::task_released(FAKE_TASK);
         let _ = detach(cg, prog);
         close(cg);
         close(prog);
@@ -444,6 +446,7 @@ fn smoke_abi_bpf_memory_is_charged_to_its_maker() -> TestResult {
     let mut built_in = true;
     let result = with_setup(|| {
         narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+        narf_filesystem::cgroupfs::task_released(FAKE_TASK);
         let cg = cgroup_dir(PATH)?;
         close(cg);
         if write_file(CONTROL, b"+memory").is_err() {
@@ -490,6 +493,7 @@ fn smoke_abi_bpf_memory_is_charged_to_its_maker() -> TestResult {
         })();
         narf_scheduler::install_memory_pid_provider();
         narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+        narf_filesystem::cgroupfs::task_released(FAKE_TASK);
         let _ = write_file(CONTROL, b"-memory");
         let _ = call_rmdir(PATH.as_ptr() as u64);
         outcome

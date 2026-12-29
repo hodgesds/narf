@@ -17,9 +17,9 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_memory::hugepage::{alloc_hugepage_2m, charge_hugetlb_cgroup, free_hugepage, HugeSize};
 use narf_memory::hugetlb::{hstate_stats, memory_nodes, set_max_huge_pages};
 
-use super::{attach_pid, poll_once, read_attr, root_dir, write_attr};
+use super::{attach_pid, poll_once, read_attr, root_dir, task_exited, write_attr};
 use crate::cgroupfs::hugetlb::HugetlbController;
-use crate::cgroupfs::{register_controller, task_exited};
+use crate::cgroupfs::register_controller;
 use crate::DirOps;
 
 const PAGE: u64 = 2 * 1024 * 1024;

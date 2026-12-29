@@ -449,7 +449,7 @@ kernel_test_in!(
 /// loads it, and stop counting when they are given back.
 #[cfg(feature = "cgroup")]
 fn smoke_exec_load_is_charged_to_the_memory_cgroup() -> TestResult {
-    use narf_filesystem::cgroupfs::{attach_by_path, task_exited};
+    use narf_filesystem::cgroupfs::{attach_by_path, task_exited, task_released};
     use narf_memory::frame::user_charged_bytes;
 
     const CONTROL: &core::ffi::CStr = c"/sys/fs/cgroup/cgroup.subtree_control";
@@ -503,6 +503,7 @@ fn smoke_exec_load_is_charged_to_the_memory_cgroup() -> TestResult {
             Ok(())
         })();
         task_exited(PID);
+        task_released(PID);
         let _ = call_rmdir(GROUP.as_ptr() as u64);
         let _ = set_control(b"-memory");
         outcome

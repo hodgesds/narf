@@ -18764,6 +18764,11 @@ pub fn wait_init() {
     crate::user_task::register_process_exit_observer(release_exiting_process_mm);
     #[cfg(feature = "container")]
     crate::user_task::register_process_exit_observer(zap_pid_ns_processes);
+    // Before the parent hears of the exit and may reap the process, or nobody waits for it
+    // and it is released: its pid is its own until it has left its cgroup, and what counts
+    // it from there on is told when the pid goes back.
+    #[cfg(feature = "cgroup")]
+    crate::user_task::register_process_exit_observer(cgroup_exit_observer);
     crate::user_task::register_process_exit_observer(on_child_exit);
     crate::user_task::register_wait_child_check(wait_child_check_fn);
     crate::user_task::wait_child_waker_init();
@@ -18788,14 +18793,13 @@ pub fn wait_init() {
         clear_child_tid_init();
         install_clear_child_tid_observer();
     }
-    // cgroup-v2: drop a process's membership when it exits so the
-    // `populated` state of its cgroup chain can fall to 0 — the edge
-    // an init system's empty-cgroup notification keys on. Also wire the
-    // freeze/kill hooks so cgroup.freeze / cgroup.kill deliver real
-    // signals through the signal subsystem.
+    // cgroup-v2: wire the freeze/kill hooks so cgroup.freeze / cgroup.kill
+    // deliver real signals through the signal subsystem. A process leaves its
+    // cgroup among the exit observers above, so that the `populated` state of
+    // its cgroup chain can fall to 0 — the edge an init system's empty-cgroup
+    // notification keys on.
     #[cfg(feature = "cgroup")]
     {
-        crate::user_task::register_process_exit_observer(cgroup_exit_observer);
         narf_filesystem::cgroupfs::install_kill_hook(cgroup_kill_hook);
         narf_filesystem::cgroupfs::install_freeze_hook(cgroup_freeze_hook);
         narf_filesystem::cgroupfs::install_exiting_hook(cgroup_task_exiting);

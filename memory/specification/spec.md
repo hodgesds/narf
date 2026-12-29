@@ -726,6 +726,7 @@ pub fn vmstat::node_events(node: usize, event: VmEvent) -> u64;
 pub fn vmstat::events(event: VmEvent) -> u64;
 /// Counts the pages of one pass, for `/proc/vmstat` and, through
 /// `MemcgOps::count_reclaim`, for `memory.stat` of the cgroups they are charged to.
+/// `MemcgOps::count_active` tells the same of pages that become active or inactive.
 /// Who reclaims goes by the flags of the pass (`KSWAPD`, `DIRECT`, `PROACTIVE`); a
 /// pass with none of them, or with `DROP_CACHES`, is not counted. A pass for a cgroup
 /// counts in `/proc/vmstat` only as `pgscan_anon`, `pgscan_file` and their like.

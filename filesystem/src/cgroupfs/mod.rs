@@ -38,6 +38,7 @@ pub mod cpu;
 pub mod cpuset;
 #[cfg(feature = "cgroup-dmem")]
 pub mod dmem;
+mod dying;
 mod freezer;
 #[cfg(feature = "cgroup-hugetlb")]
 pub mod hugetlb;
@@ -47,6 +48,7 @@ pub mod io;
 pub mod memory;
 #[cfg(feature = "cgroup-misc")]
 pub mod misc;
+mod notify;
 mod permission;
 #[cfg(feature = "cgroup-pids")]
 pub mod pids;
@@ -62,7 +64,7 @@ use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbVec;
@@ -70,12 +72,15 @@ use narf_lib::tcb_arena::TcbVec;
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use threadgroup::{rest, Attach, Change, Left};
 
+use dying::{css_of, Css, Refs, SUBSYS};
+
 use crate::{
     simple_xattr, DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, Mode, Stat, POLL_IN,
     POLL_PRI,
 };
 
 pub use controller::{register_controller, Controller, ControllerState, ForkCharge};
+pub use dying::CssRef;
 pub use freezer::{enter_frozen, leave_frozen};
 #[doc(hidden)]
 pub use permission::__test_swap_current_cred_hook;
@@ -241,6 +246,10 @@ pub struct Cgroup {
     /// Per-controller state active on *this* cgroup (its name is in the
     /// parent's `enabled` set). Keyed by controller name.
     ctrl_state: IrqSafeSpinLock<TcbMap<&'static str, Arc<dyn ControllerState>>>,
+    /// The reference that keeps the cgroup from being gone, until it is removed.
+    refs: IrqSafeSpinLock<Option<Arc<Refs>>>,
+    /// What `perf_event` has for the cgroup, which has no state here.
+    perf_event: CssRef,
     /// `cgroup.max.depth` / `cgroup.max.descendants` (`None` = "max").
     max_depth: IrqSafeSpinLock<Option<u64>>,
     max_descendants: IrqSafeSpinLock<Option<u64>>,
@@ -253,23 +262,20 @@ pub struct Cgroup {
     /// Its pressure group (the system's for the root).
     #[cfg(feature = "cgroup-psi")]
     psi: narf_lib::tcb_arena::TcbArc<narf_scheduler::psi::PsiGroup>,
-    /// `cgroup.events` change generation. Bumped on every transition of
-    /// a field reported by `cgroup.events` (`populated`, `frozen`). An
-    /// open `cgroup.events` file (`CgroupAttrFile`) captures this value
-    /// and reports `POLLPRI` from `poll_readiness` while the live gen is
-    /// ahead of what that fd last read — the edge `kernfs_notify` systemd
-    /// waits on to detect an emptied (or frozen) cgroup. The generation is
-    /// per-open state (`kernfs_open_file::event`); the wake is
-    /// [`Self::events_wait`].
-    events_gen: AtomicU64,
-    /// `kernfs_open_node::poll`: the wait queue `cgroup.events` pollers sleep
-    /// on. [`Self::bump_events`] wakes it after advancing `events_gen`.
+    /// This cgroup, for a change of a file that its watchers are told of later.
+    me: Weak<Cgroup>,
+    /// The files that tell whoever watches them of a change, by name: `cgroup.events`,
+    /// and those of controllers. An open one (`CgroupAttrFile`) captures the generation
+    /// and reports `POLLPRI` from `poll_readiness` while the live one is ahead of what
+    /// that fd last read — the edge `kernfs_notify` systemd waits on to detect an emptied
+    /// (or frozen) cgroup. The generation is per-open state
+    /// (`kernfs_open_file::event`); the wake is [`Self::events_wait`].
+    event_files: IrqSafeSpinLock<TcbMap<&'static str, notify::EventFile>>,
+    /// `kernfs_open_node::poll`: the wait queue that the pollers of
+    /// `event_files` sleep on.
     events_wait: narf_lib::readiness::WaitQueue,
     /// Last-published `populated` bit, to detect transitions.
     last_populated: AtomicBool,
-    /// The same generation for the event files of controllers, by name. Their
-    /// pollers sleep on `events_wait` too.
-    file_gens: IrqSafeSpinLock<TcbMap<&'static str, u64>>,
     /// POSIX owner of this cgroup's DIRECTORY (`st_uid`/`st_gid`).
     ///
     /// Linux keeps ownership on the kernfs node: `cgroup_mkdir` stamps the
@@ -356,7 +362,7 @@ impl Drop for Cgroup {
 
 impl Cgroup {
     fn new_root() -> Arc<Self> {
-        Arc::new(Cgroup {
+        Arc::new_cyclic(|me| Cgroup {
             ino: alloc_cgroup_ino(),
             name: ArenaString::new(),
             parent: None,
@@ -372,16 +378,18 @@ impl Cgroup {
             dead: AtomicBool::new(false),
             enabled: IrqSafeSpinLock::new(TcbSet::new()),
             ctrl_state: IrqSafeSpinLock::new(TcbMap::new()),
+            refs: IrqSafeSpinLock::new(Some(Refs::new(None))),
+            perf_event: CssRef::new(),
             max_depth: IrqSafeSpinLock::new(None),
             max_descendants: IrqSafeSpinLock::new(None),
             #[cfg(feature = "cgroup-psi")]
             psi_enabled: AtomicBool::new(true),
             #[cfg(feature = "cgroup-psi")]
             psi: psi::new_group(true),
-            events_gen: AtomicU64::new(0),
+            me: me.clone(),
+            event_files: IrqSafeSpinLock::new(TcbMap::new()),
             events_wait: narf_lib::readiness::WaitQueue::new(),
             last_populated: AtomicBool::new(false),
-            file_gens: IrqSafeSpinLock::new(TcbMap::new()),
             owner: IrqSafeSpinLock::new((0, 0)),
             file_owners: IrqSafeSpinLock::new(TcbMap::new()),
             creator: (0, 0),
@@ -399,15 +407,23 @@ impl Cgroup {
         // Build each child state, linking to the parent cgroup's state
         // for the same controller (for value inheritance) when present.
         let mut state = TcbMap::new();
+        let refs = Refs::new(parent.pin());
         let enabled: Vec<_> = parent.enabled.lock().iter().copied().collect();
         for cname in enabled {
             if let Some(ctrl) = controller::find(cname) {
                 let parent_cs = { parent.ctrl_state.lock().get(cname).cloned() };
-                state.insert(cname, ctrl.new_state(parent_cs));
+                let above = parent_cs.as_ref().and_then(css_of);
+                let own = ctrl.new_state(parent_cs);
+                if let Some(css) = own.css() {
+                    css.link(cname, Some(refs.clone()), above);
+                }
+                state.insert(cname, own);
             }
         }
+        let perf_event = CssRef::new();
+        perf_event.link("perf_event", Some(refs.clone()), parent.perf_event.get());
         let freezer = freezer::Freezer::new(parent.freezer.is_freezing());
-        Arc::new(Cgroup {
+        Arc::new_cyclic(|me| Cgroup {
             ino: alloc_cgroup_ino(),
             name: ArenaString::copy_from_str(&name),
             parent: Some(parent),
@@ -423,16 +439,18 @@ impl Cgroup {
             dead: AtomicBool::new(false),
             enabled: IrqSafeSpinLock::new(TcbSet::new()),
             ctrl_state: IrqSafeSpinLock::new(state),
+            refs: IrqSafeSpinLock::new(Some(refs)),
+            perf_event,
             max_depth: IrqSafeSpinLock::new(None),
             max_descendants: IrqSafeSpinLock::new(None),
             #[cfg(feature = "cgroup-psi")]
             psi_enabled: AtomicBool::new(true),
             #[cfg(feature = "cgroup-psi")]
             psi: psi::new_group(false),
-            events_gen: AtomicU64::new(0),
+            me: me.clone(),
+            event_files: IrqSafeSpinLock::new(TcbMap::new()),
             events_wait: narf_lib::readiness::WaitQueue::new(),
             last_populated: AtomicBool::new(false),
-            file_gens: IrqSafeSpinLock::new(TcbMap::new()),
             owner: IrqSafeSpinLock::new(creator),
             file_owners: IrqSafeSpinLock::new(TcbMap::new()),
             creator,
@@ -459,6 +477,26 @@ impl Cgroup {
     /// it (`!cgroup_is_dead`).
     pub fn is_online(&self) -> bool {
         !self.dead.load(Ordering::Acquire)
+    }
+
+    /// `cgroup_tryget`: a reference that keeps the cgroup from being gone. `None` once it
+    /// was removed.
+    fn pin(&self) -> Option<Arc<Refs>> {
+        self.refs.lock().clone()
+    }
+
+    /// The part of `cgroup_destroy_locked` that is left once nobody finds the cgroup any
+    /// more: its controllers go, and it gives up its own reference.
+    fn destroy(&self) {
+        let states = mutate_ctrl_state(self, core::mem::take);
+        for (name, state) in states {
+            go_offline(name, &state);
+        }
+        drop(self.perf_event.kill());
+        let refs = { self.refs.lock().take() };
+        if let Some(refs) = refs {
+            refs.removed();
+        }
     }
 
     /// The inode number of the interface file `name`.
@@ -775,16 +813,6 @@ impl Cgroup {
         }
     }
 
-    /// Bump this cgroup's `cgroup.events` change generation, signalling
-    /// any fd polling its `cgroup.events` file (`POLLPRI`) that a
-    /// reported field changed.
-    fn bump_events(&self) {
-        self.events_gen.fetch_add(1, Ordering::AcqRel);
-        // `kernfs_notify`: wake the pollers after the generation they
-        // compare against has moved.
-        self.events_wait.wake(POLL_IN | POLL_PRI | crate::POLL_ERR);
-    }
-
     /// Absolute path of this cgroup's directory under `/sys/fs/cgroup`.
     fn abs_path(&self) -> String {
         let mut parts: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
@@ -814,8 +842,8 @@ impl Cgroup {
         }
     }
 
-    /// `kernfs_notify`: the kernel changed what the file `name` of this cgroup
-    /// says.
+    /// `kernfs_notify` for inotify: the kernel changed what the file `name` of this
+    /// cgroup says. Told by inode, which is one in every mount of the hierarchy.
     fn file_changed(&self, name: &'static str) {
         crate::notify_modify(&crate::ModifiedFile {
             inodes: crate::shared_inodes::CGROUP2,
@@ -825,18 +853,9 @@ impl Cgroup {
         });
     }
 
-    /// `cgroup_file_notify` for the event file `name` of a controller.
-    fn notify_file(&self, name: &'static str) {
-        *self.file_gens.lock().get_or_insert_default(name) += 1;
-        self.events_wait.wake(POLL_IN | POLL_PRI | crate::POLL_ERR);
-        self.file_changed(name);
-    }
-
-    /// `cgroup_file_notify` for `cgroup.events`.
+    /// [`Self::notify_file`] for `cgroup.events`.
     fn events_changed(&self) {
-        self.bump_events();
-        // Told by inode, which is one in every mount of the hierarchy.
-        self.file_changed("cgroup.events");
+        self.notify_file("cgroup.events");
     }
 
     /// [`Self::notify_events`] for this cgroup alone.
@@ -844,7 +863,7 @@ impl Cgroup {
         let now = self.populated();
         let was = self.last_populated.swap(now, Ordering::AcqRel);
         if self.freezer.take_change() || now != was {
-            // POLLPRI (bump_events) is NOT enough: systemd never polls this
+            // POLLPRI alone is NOT enough: systemd never polls this
             // file. It registers
             //   inotify_add_watch(fd, "<cgroup>/cgroup.events", IN_MODIFY)
             // (systemd src/core/cgroup.c) and re-reads `populated` from
@@ -2057,10 +2076,19 @@ fn forget_process(pid: u64) {
     TASK_NS_ROOT.lock().remove(&pid);
 }
 
-/// The states that count a process which has exited, by its id, until it is reaped.
-static ZOMBIES: IrqSafeSpinLock<TcbMap<u64, Counting>> = IrqSafeSpinLock::new(TcbMap::new());
+/// What a process that has exited keeps until it is reaped (Linux keeps its `css_set`
+/// until `cgroup_task_free`), by its id. Nothing is kept for one of the root cgroup.
+static ZOMBIES: IrqSafeSpinLock<TcbMap<u64, Zombie>> = IrqSafeSpinLock::new(TcbMap::new());
 
-type Counting = TcbVec<Arc<dyn ControllerState>>;
+struct Zombie {
+    /// Where it was, which `/proc/<pid>/cgroup` shows on.
+    cgroup: Arc<Cgroup>,
+    /// The states that count it still ([`ControllerState::counts_zombies`]).
+    counting: TcbVec<Arc<dyn ControllerState>>,
+    /// The cgroup is not gone before that, nor is what the controllers had for the process,
+    /// whatever is removed or turned off (`css_set::dfl_cgrp`, `css_set::subsys`).
+    _refs: (Option<Arc<Refs>>, TcbVec<Arc<Css>>),
+}
 
 /// Linux `cgroup_task_release`, from `release_task`: the process that had the id `id` was
 /// reaped, or nobody waits for it, and nothing has the id any more. Does nothing for the
@@ -2073,21 +2101,28 @@ pub fn task_released(id: u64) {
 
 /// [`task_released`], once the task has left its cgroup.
 fn release(id: u64) {
-    // Most are in no cgroup that counts them.
-    let states = { ZOMBIES.lock().remove(&id) };
-    if let Some(states) = states {
-        for state in states.iter() {
+    // Dropped with the lock free.
+    let zombie = { ZOMBIES.lock().remove(&id) };
+    if let Some(zombie) = zombie {
+        for state in zombie.counting.iter() {
             state.on_release(id);
         }
     }
 }
 
-/// [`detach_chain`] for the process `pid`, which exited: what counts it on goes to
-/// [`ZOMBIES`].
+/// [`detach_chain`] for the process `pid`, which exited, but for what it keeps until it is
+/// reaped ([`ZOMBIES`]).
 fn exit_chain(cg: &Arc<Cgroup>, pid: u64) {
-    let mut counting = Counting::new();
+    let mut counting = TcbVec::new();
+    // Of each controller the nearest one, which keeps those above it.
+    let mut nearest: TcbVec<Arc<Css>> = cg.perf_event.get().into_iter().collect();
     for node in charge_chain(cg) {
         for (_, state) in snapshot_ctrl_states(&node) {
+            if let Some(css) = css_of(&state) {
+                if nearest.iter().all(|near| near.subsys() != css.subsys()) {
+                    nearest.push(css);
+                }
+            }
             // What the root counts shows nowhere (`pids_uncharge` leaves it out).
             if state.counts_zombies() && !node.is_root() {
                 counting.push(state);
@@ -2096,8 +2131,13 @@ fn exit_chain(cg: &Arc<Cgroup>, pid: u64) {
             }
         }
     }
-    if !counting.is_empty() {
-        let before = { ZOMBIES.lock().insert(pid, counting) };
+    if !cg.is_root() {
+        let zombie = Zombie {
+            cgroup: cg.clone(),
+            counting,
+            _refs: (cg.pin(), nearest),
+        };
+        let before = { ZOMBIES.lock().insert(pid, zombie) };
         drop(before);
     }
 }
@@ -2232,6 +2272,8 @@ impl Drop for CgroupNamespace {
 pub struct CgroupNamespace {
     id: u64,
     root: Arc<Cgroup>,
+    /// `cgroup_ns->root_cset`: the root is not gone while the namespace is there.
+    _refs: Option<Arc<Refs>>,
     /// `cgroup_ns->user_ns`: the user namespace of the task that created this
     /// one, per `copy_cgroup_ns`'s `new_ns->user_ns = get_user_ns(user_ns)`.
     /// `setns` into it is gated on CAP_SYS_ADMIN here as well as in the
@@ -2249,7 +2291,12 @@ impl CgroupNamespace {
         let owner_id = owner.as_ref().map_or(0, |o| o.ns_id());
         // After the `Arc`: the tree holds a weak handle, so there is nothing
         // to downgrade until the object exists.
-        let ns = Arc::new(Self { id, root, owner });
+        let ns = Arc::new(Self {
+            id,
+            _refs: root.pin(),
+            root,
+            owner,
+        });
         crate::ns_tree_add(
             id,
             crate::NS_TYPE_CGROUP,
@@ -2360,13 +2407,19 @@ fn cgroup_path_relative(cg: &Arc<Cgroup>, nsroot: &Arc<Cgroup>) -> String {
 /// namespace made a namespaced service (ProtectControlGroups= → CLONE_NEWCGROUP)
 /// read back as `0::/` to PID 1, so the match failed and every such
 /// `Type=notify` service timed out.
+///
+/// A process that has exited keeps the path of the cgroup it was in until it is reaped,
+/// with ` (deleted)` once that one was removed (`proc_cgroup_show`).
 pub fn proc_pid_cgroup(pid: u64, reader_pid: u64) -> Vec<u8> {
-    let cg = cgroup_of(pid);
+    // One lock at a time.
+    let zombie = || ZOMBIES.lock().get(&pid).map(|zombie| zombie.cgroup.clone());
+    let cg = task_cgroup(pid).or_else(zombie).unwrap_or_else(root);
     let path = match TASK_NS_ROOT.lock().get(&reader_pid).cloned() {
         Some(namespace) => cgroup_path_relative(&cg, &namespace.root),
         None => cgroup_path(&cg),
     };
-    format!("0::{path}\n").into_bytes()
+    let deleted = if cg.is_online() { "" } else { " (deleted)" };
+    format!("0::{path}{deleted}\n").into_bytes()
 }
 
 /// `/proc/cgroups` content. v2 has a single unified hierarchy; emit the
@@ -2689,23 +2742,7 @@ fn write_thread(dst: &Arc<Cgroup>, tid: u64, mover: &Mover, itself: bool) -> Res
     })
 }
 
-/// The controllers of the hierarchy in the order of `include/linux/cgroup_subsys.h`.
-/// `perf_event` is on in every cgroup and shows in no `cgroup.controllers`.
-const SUBSYS: [&str; 10] = [
-    "cpuset",
-    "cpu",
-    "io",
-    "memory",
-    "perf_event",
-    "hugetlb",
-    "pids",
-    "rdma",
-    "misc",
-    "dmem",
-];
-
-/// `cgroup_stat_show`. Nothing of a cgroup that was removed is left to count, nor of a
-/// controller that was turned off.
+/// `cgroup_stat_show`.
 fn render_stat(cg: &Arc<Cgroup>) -> String {
     use core::fmt::Write as _;
     // In how many cgroups from this one down each controller is on.
@@ -2734,9 +2771,15 @@ fn render_stat(cg: &Arc<Cgroup>) -> String {
     {
         let _ = writeln!(text, "nr_subsys_{name} {on}");
     }
-    text.push_str("nr_dying_descendants 0\n");
-    for name in SUBSYS.into_iter().filter(|name| is_there(name)) {
-        let _ = writeln!(text, "nr_dying_subsys_{name} 0");
+    // Of a cgroup that was removed nobody asks.
+    let refs = cg.pin();
+    let dying = refs.as_ref().map_or(0, |refs| refs.dying_descendants());
+    let _ = writeln!(text, "nr_dying_descendants {dying}");
+    for (subsys, name) in SUBSYS.into_iter().enumerate() {
+        if is_there(name) {
+            let dying = refs.as_ref().map_or(0, |refs| refs.dying_subsys(subsys));
+            let _ = writeln!(text, "nr_dying_subsys_{name} {dying}");
+        }
     }
     text
 }
@@ -2948,14 +2991,23 @@ fn enable_threaded(cg: &Arc<Cgroup>) -> Result<(), FsError> {
             .collect()
     });
     for (name, state) in removed {
-        #[cfg(feature = "cgroup-memory")]
-        if name == "memory" {
-            memory::offline_memcg(&state);
-        }
-        let _ = name;
-        drop(state);
+        go_offline(name, &state);
     }
     Ok(())
+}
+
+/// `kill_css`: `state` is what the controller `name` had for a cgroup that was removed, or
+/// that it was turned off for. The state counts as dying until nobody refers to it.
+fn go_offline(name: &str, state: &Arc<dyn ControllerState>) {
+    let css = dying::kill(state);
+    // Pages still charged to a memory cgroup keep uncharging it, and those above it,
+    // until they are freed.
+    #[cfg(feature = "cgroup-memory")]
+    if name == "memory" {
+        memory::offline_memcg(state, css);
+        return;
+    }
+    let _ = (name, css);
 }
 
 /// Linux `cgroup_vet_subtree_control_enable`: may `cg` start distributing
@@ -3096,6 +3148,9 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
                 continue;
             }
             let state = ctrl.new_state(parent_cs.clone());
+            if let Some(css) = state.css() {
+                css.link(name, child.pin(), parent_cs.as_ref().and_then(css_of));
+            }
             child.add_files(state.files(), maker);
             mutate_ctrl_state(child, |states| {
                 states.get_or_insert_with(name, || state.clone());
@@ -3108,12 +3163,7 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
             let Some(state) = mutate_ctrl_state(child, |states| states.remove(name)) else {
                 continue;
             };
-            // Pages still charged to the child's memory cgroup keep
-            // uncharging it (and its ancestors) until they are freed.
-            #[cfg(feature = "cgroup-memory")]
-            if name == "memory" {
-                memory::offline_memcg(&state);
-            }
+            go_offline(name, &state);
             // The levels above have the tasks alone from now on.
             for_each_task_below(child, |tid| state.on_disable(tid));
         }
@@ -3145,6 +3195,12 @@ pub fn install_freeze_hook(h: FreezeHook) {
 #[doc(hidden)]
 pub fn __test_swap_freeze_hook(h: Option<FreezeHook>) -> Option<FreezeHook> {
     core::mem::replace(&mut *FREEZE_HOOK.lock(), h)
+}
+
+/// Test seam: what the timer of [`Cgroup::notify_file`] does, for files that are due.
+#[doc(hidden)]
+pub fn __test_tell_the_late() {
+    notify::tell_the_late();
 }
 
 /// Install the kill hook (SIGKILL delivery).
@@ -3248,10 +3304,12 @@ impl FileKind {
 
     /// How often the file of `cg` changed, if it is one that tells of it.
     fn generation(&self, cg: &Cgroup) -> u64 {
-        match self {
-            FileKind::Ctrl(_, file) => cg.file_gens.lock().get(file).copied().unwrap_or(0),
-            _ => cg.events_gen.load(Ordering::Acquire),
-        }
+        let name = match self {
+            FileKind::Ctrl(_, file) => *file,
+            _ => "cgroup.events",
+        };
+        let files = cg.event_files.lock();
+        files.get(name).map_or(0, |file| file.generation)
     }
 }
 
@@ -3259,10 +3317,10 @@ struct CgroupAttrFile {
     cg: Arc<Cgroup>,
     kind: FileKind,
     ino: u64,
-    /// For `cgroup.events`: the change generation this fd has observed.
-    /// Captured at open from `cg.events_gen` and re-synced on every
-    /// read; `poll_readiness` reports `POLLPRI` while `cg.events_gen` is
-    /// ahead of it. Unused (and untouched) for every other file.
+    /// For `cgroup.events` and the event files of controllers: the change
+    /// generation this fd has observed. Captured at open ([`FileKind::generation`])
+    /// and re-synced on every read; `poll_readiness` reports `POLLPRI` while the live
+    /// one is ahead of it. Unused (and untouched) for every other file.
     seen_gen: AtomicU64,
     /// Who opened the file for writing (`file->f_cred` and `ctx->ns`). `None`
     /// for one that was only looked up.
@@ -3298,6 +3356,16 @@ impl CgroupAttrFile {
 }
 
 impl CgroupAttrFile {
+    /// `kernfs_get_active`: a file that is still open is none any more once its cgroup was
+    /// removed, or its controller turned off.
+    fn is_there(&self) -> bool {
+        self.cg.is_online()
+            && match &self.kind {
+                FileKind::Ctrl(ctrl, _) => self.cg.ctrl_state.lock().contains_key(ctrl),
+                _ => true,
+            }
+    }
+
     fn content(&self) -> String {
         match &self.kind {
             FileKind::Core(f) => render_core(&self.cg, *f),
@@ -3399,6 +3467,9 @@ impl FileOps for CgroupAttrFile {
             let gen = self.kind.generation(&self.cg);
             self.seen_gen.store(gen, Ordering::Release);
         }
+        if !self.is_there() {
+            return Box::pin(async { Err(FsError::NoDevice) });
+        }
         // Linux `cgroup_procs_start`: processes of a threaded subtree belong
         // to its thread root, so a threaded cgroup's `cgroup.procs` read is
         // EOPNOTSUPP.
@@ -3438,10 +3509,13 @@ impl FileOps for CgroupAttrFile {
                 }
                 _ => None,
             };
+            if !self.is_there() {
+                return Err(FsError::NoDevice);
+            }
             match &self.kind {
                 FileKind::Core(f) => store_core(&self.cg, *f, buf, &opener),
                 FileKind::Ctrl(ctrl, file) => {
-                    let state = snapshot_ctrl_state(&self.cg, ctrl).ok_or(FsError::NotFound)?;
+                    let state = snapshot_ctrl_state(&self.cg, ctrl).ok_or(FsError::NoDevice)?;
                     state.write(file, buf)?;
                     Ok(buf.len())
                 }
@@ -3829,12 +3903,7 @@ impl DirOps for CgroupDir {
             }
             self.cg.children.lock().remove(name);
             self.cg.count_descendant(&child, false);
-            // The removed cgroup's memory state goes offline; pages charged
-            // to it keep uncharging it until the last one is freed.
-            #[cfg(feature = "cgroup-memory")]
-            if let Some(state) = snapshot_ctrl_state(&child, "memory") {
-                memory::offline_memcg(&state);
-            }
+            child.destroy();
             Ok(())
         })
     }

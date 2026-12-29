@@ -34,13 +34,22 @@ fn active_item(word: u32) -> Option<NodeItem> {
 }
 
 /// `pages` pages at `phys` with the word `word` begin or cease to be there. Counts them if
-/// they are active.
+/// they are active, for the memory cgroup that they are charged to as well. When they
+/// cease to be, that comes before the charge ends.
 #[inline]
 pub(crate) fn count_word(phys: PhysAddr, word: u32, pages: i64) {
     if word & ACTIVE != 0 {
         if let Some(item) = active_item(word) {
             mod_node_of(phys, item, pages);
+            count_for_memcg(phys, word, pages);
         }
+    }
+}
+
+fn count_for_memcg(phys: PhysAddr, word: u32, pages: i64) {
+    if let Some((id, kind)) = split_frame_word(word) {
+        let node = crate::frame::node_for_phys(phys.raw());
+        crate::memcg::count_active(id, node, kind, pages);
     }
 }
 

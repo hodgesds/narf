@@ -56,8 +56,9 @@
 //!   a page that migrates between nodes. `kernel` is what else is charged
 //!   (what a `KernelCharge` holds, and the pid-keyed zswap-payload charges),
 //!   and `sock` what the buffers of sockets hold (`narf_memory::SockMemcg`).
-//!   With no per-cgroup
-//!   LRU aging every page reads as active. Keys NARF does not track per
+//!   Which of the pages are active is what reclaim goes by
+//!   (`narf_memory::active`), counted per node and cgroup like the pages.
+//!   Keys NARF does not track per
 //!   cgroup (dirty/writeback, THP, slab, workingset and fault counters) read
 //!   `0`, in Linux's order. The pages that reclaim looks at (`pgscan`) and
 //!   takes (`pgsteal`) count in the cgroup they are charged to and its
@@ -103,6 +104,7 @@ use narf_memory::vmstat::Reclaimer;
 use narf_memory::MemcgPageKind;
 
 use super::controller::{Controller, ControllerState};
+use super::{Css, CssRef};
 use crate::killable::SignalWatch;
 use crate::FsError;
 
@@ -525,10 +527,18 @@ fn register_memcg(state: &Arc<dyn ControllerState>, parent: Option<&Arc<dyn Cont
 /// Take `state`'s cgroup offline: it has been removed from the hierarchy.
 /// Its id is released now if nothing is charged to it, else by the uncharge
 /// that brings it to zero.
-pub(super) fn offline_memcg(state: &Arc<dyn ControllerState>) {
+///
+/// `css` says that the cgroup is dying and not gone. The sockets that are charged to it
+/// keep that so (`mem_cgroup_sk_alloc`). The pages do not: on Linux they are its parent's
+/// from now on (`memcg_reparent_objcgs`), which counts them already.
+pub(super) fn offline_memcg(state: &Arc<dyn ControllerState>, css: Option<Arc<Css>>) {
     let Some(memory) = state.as_any().downcast_ref::<MemoryState>() else {
         return;
     };
+    {
+        *memory.dying.lock() = css;
+    }
+    memory.gone_without_sockets();
     let id = memory.memcg_id();
     let Some(slots) = memcg_slots() else {
         return;
@@ -742,6 +752,7 @@ static MEMCG_OPS: MemcgOps = MemcgOps {
     sock_pressure,
     note_sock_pressure,
     count_reclaim,
+    count_active,
 };
 
 /// `mem_cgroup_is_descendant`.
@@ -919,6 +930,27 @@ fn count_reclaim(id: u32, by: Reclaimer, scanned: u64, stolen: u64) {
         let [looked_at, taken] = &m.reclaim[by as usize];
         looked_at.fetch_add(scanned, Ordering::Relaxed);
         taken.fetch_add(stolen, Ordering::Relaxed);
+        true
+    });
+}
+
+/// `mem_cgroup_update_lru_size` for the active lists. Runs with any lock held.
+fn count_active(id: u32, node: usize, kind: MemcgPageKind, pages: i64) {
+    let list = match kind {
+        MemcgPageKind::Anon => 0,
+        MemcgPageKind::File => 1,
+        // On neither list: no tmpfs has swap.
+        MemcgPageKind::Shmem => return,
+    };
+    let node = node.min(MAX_NUMA_NODES - 1);
+    let bytes = pages.unsigned_abs() * narf_memory::PAGE_SIZE;
+    walk_levels(id, |m| {
+        let counter = &m.active[node][list];
+        if pages >= 0 {
+            counter.fetch_add(bytes, Ordering::AcqRel);
+        } else {
+            counter.fetch_sub(bytes, Ordering::AcqRel);
+        }
         true
     });
 }
@@ -1219,6 +1251,7 @@ impl Controller for MemoryController {
             .and_then(|p| p.me.upgrade());
         let state: Arc<dyn ControllerState> =
             Arc::new_cyclic(|me: &Weak<MemoryState>| MemoryState {
+                css: CssRef::new(),
                 id: AtomicU32::new(0),
                 me: me.clone(),
                 parent: above,
@@ -1228,6 +1261,7 @@ impl Controller for MemoryController {
                 swap_peak: AtomicU64::new(0),
                 sock: AtomicU64::new(0),
                 pins: AtomicU64::new(0),
+                dying: IrqSafeSpinLock::new(None),
                 sock_pressure_until: AtomicU64::new(0),
                 zswap_current: AtomicU64::new(0),
                 min: IrqSafeSpinLock::new(0),
@@ -1240,6 +1274,7 @@ impl Controller for MemoryController {
                 events: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
                 events_local: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
                 pages: [const { [const { AtomicU64::new(0) }; PAGE_KINDS] }; MAX_NUMA_NODES],
+                active: [const { [const { AtomicU64::new(0) }; 2] }; MAX_NUMA_NODES],
                 reclaim: [const { [const { AtomicU64::new(0) }; 2] }; Reclaimer::COUNT],
                 oom_group: AtomicBool::new(false),
                 oom_victim: IrqSafeSpinLock::new(None),
@@ -1252,6 +1287,7 @@ impl Controller for MemoryController {
 
 #[derive(Debug)]
 pub struct MemoryState {
+    css: CssRef,
     /// This cgroup's `MemcgId` (0 = none: id table full, or released).
     id: AtomicU32,
     /// This state, for a child that is made to refer to it.
@@ -1270,6 +1306,8 @@ pub struct MemoryState {
     /// Sockets charged here or below, each of which keeps the id
     /// (`css_tryget`).
     pins: AtomicU64,
+    /// Once the cgroup was removed: that these sockets keep it from being gone.
+    dying: IrqSafeSpinLock<Option<Arc<Css>>>,
     /// `memcg->socket_pressure` (`CLOCK_MONOTONIC`, ns).
     sock_pressure_until: AtomicU64,
     /// `memory.zswap.current` — accounting-only (no zswap seam in the
@@ -1296,6 +1334,8 @@ pub struct MemoryState {
     /// Charged user-page bytes by node and [`MemcgPageKind`], this cgroup's
     /// and every descendant's: `memory.stat` and `memory.numa_stat`.
     pages: [[AtomicU64; PAGE_KINDS]; MAX_NUMA_NODES],
+    /// Bytes of `pages` that are active, by node: anonymous ones, and those of files.
+    active: [[AtomicU64; 2]; MAX_NUMA_NODES],
     /// Pages charged here and below that reclaim looked at and that it took, by
     /// [`Reclaimer`].
     reclaim: [[AtomicU64; 2]; Reclaimer::COUNT],
@@ -1565,6 +1605,16 @@ impl MemoryState {
 
     fn unpin(&self) {
         self.pins.fetch_sub(1, Ordering::AcqRel);
+        self.gone_without_sockets();
+    }
+
+    /// Nothing says any more that a removed cgroup is dying, unless sockets are charged
+    /// to it. Asked after either has changed, so that the later one finds it.
+    fn gone_without_sockets(&self) {
+        if self.pins.load(Ordering::Acquire) == 0 {
+            let css = { self.dying.lock().take() };
+            drop(css);
+        }
     }
 
     /// Charge `amount` bytes of swap to this level, or return how many still
@@ -1727,6 +1777,25 @@ impl MemoryState {
             .sum()
     }
 
+    /// How many of `bytes` anonymous ones (`list` 0) or ones of files (1) on `node` are
+    /// inactive and active. The two counters are read one after the other.
+    fn node_lists(&self, node: usize, list: usize, bytes: u64) -> [u64; 2] {
+        let active = self.active[node][list].load(Ordering::Acquire).min(bytes);
+        [bytes - active, active]
+    }
+
+    /// [`Self::node_lists`] of all nodes for the pages of `kind`.
+    fn lists(&self, list: usize, kind: MemcgPageKind) -> [u64; 2] {
+        (0..MAX_NUMA_NODES)
+            .map(|node| self.node_lists(node, list, self.node_pages(node, kind)))
+            .fold(
+                [0; 2],
+                |[inactive, active], [more_inactive, more_active]| {
+                    [inactive + more_inactive, active + more_active]
+                },
+            )
+    }
+
     /// Charge (`delta > 0`) or uncharge (`delta < 0`) this single level,
     /// enforcing `memory.max` on a positive delta. Returns `false` iff a
     /// positive delta is rejected for exceeding `max`. Exposed for tests
@@ -1800,13 +1869,14 @@ impl MemoryState {
         for key in STAT_ZERO_MID {
             line(key, 0);
         }
-        // No per-cgroup LRU aging: every charged page reads as active, so the
-        // working set (usage minus inactive_file) stays the usage. Every tmpfs is
-        // mounted with `noswap`, so shmem is unevictable, as it is on Linux then.
-        line("inactive_anon", 0);
-        line("active_anon", anon);
-        line("inactive_file", 0);
-        line("active_file", file_only);
+        // Every tmpfs is mounted with `noswap`, so shmem is unevictable, as it is on
+        // Linux then.
+        let [inactive, active] = self.lists(0, MemcgPageKind::Anon);
+        line("inactive_anon", inactive);
+        line("active_anon", active);
+        let [inactive, active] = self.lists(1, MemcgPageKind::File);
+        line("inactive_file", inactive);
+        line("active_file", active);
         line("unevictable", shmem);
         for key in STAT_ZERO_TAIL {
             line(key, 0);
@@ -1860,10 +1930,24 @@ impl MemoryState {
         for key in NUMA_ZERO_MID {
             line(key, &|_| 0);
         }
-        line("inactive_anon", &|_| 0);
-        line("active_anon", &anon);
-        line("inactive_file", &|_| 0);
-        line("active_file", &file_only);
+        for (which, keys) in [
+            ["inactive_anon", "active_anon"],
+            ["inactive_file", "active_file"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let bytes = |nid| {
+                if which == 0 {
+                    anon(nid)
+                } else {
+                    file_only(nid)
+                }
+            };
+            for (list, key) in keys.into_iter().enumerate() {
+                line(key, &|nid| self.node_lists(nid, which, bytes(nid))[list]);
+            }
+        }
         line("unevictable", &shmem);
         for key in NUMA_ZERO_TAIL {
             line(key, &|_| 0);
@@ -1989,6 +2073,10 @@ impl ControllerState for MemoryState {
                 | "memory.zswap.max"
                 | "memory.zswap.writeback"
         )
+    }
+
+    fn css(&self) -> Option<&CssRef> {
+        Some(&self.css)
     }
 
     fn as_any(&self) -> &dyn Any {

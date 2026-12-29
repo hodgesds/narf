@@ -26,7 +26,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use crate::frame::{MAX_NUMA_NODES, PAGE_SIZE};
 use crate::reclaim::{ReclaimCtx, ReclaimFlags, ReclaimTicket};
-use crate::vmstat::Reclaimer;
+use crate::vmstat::{PageKind, Reclaimer};
 use crate::PhysAddr;
 
 /// Usage and limits of one cgroup, in bytes; `u64::MAX` is no limit.
@@ -89,6 +89,9 @@ pub struct MemcgOps {
     /// A pass of reclaim by `by` looked at `scanned` pages of `id` and took
     /// `stolen` of them (`count_memcg_events`).
     pub count_reclaim: fn(id: u32, by: Reclaimer, scanned: u64, stolen: u64),
+    /// `pages` pages of `id` that hold `kind`, on `node`, are active now, or with a
+    /// negative number they are not any more (`mem_cgroup_update_lru_size`).
+    pub count_active: fn(id: u32, node: usize, kind: PageKind, pages: i64),
 }
 
 static OPS: AtomicPtr<MemcgOps> = AtomicPtr::new(core::ptr::null_mut());
@@ -255,6 +258,13 @@ fn reclaim_file(ctx: &ReclaimCtx, priority: u32) -> FileReclaimed {
 pub(crate) fn count_reclaim(id: u32, by: Reclaimer, scanned: u64, stolen: u64) {
     if let Some(ops) = ops().filter(|_| id != 0) {
         (ops.count_reclaim)(id, by, scanned, stolen);
+    }
+}
+
+/// What [`crate::active`] counted for the pages of cgroup `id`.
+pub(crate) fn count_active(id: u32, node: usize, kind: PageKind, pages: i64) {
+    if let Some(ops) = ops().filter(|_| id != 0) {
+        (ops.count_active)(id, node, kind, pages);
     }
 }
 

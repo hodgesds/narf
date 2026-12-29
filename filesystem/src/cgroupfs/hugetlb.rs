@@ -53,6 +53,7 @@ use narf_memory::frame::MAX_NUMA_NODES;
 use narf_memory::hugepage::{HugeSize, HUGEPAGE_1G_BYTES, HUGEPAGE_2M_BYTES};
 
 use super::controller::{Controller, ControllerState};
+use super::CssRef;
 use crate::FsError;
 
 /// Files when only the 2 MiB hstate exists.
@@ -145,6 +146,7 @@ impl Controller for HugetlbController {
             narf_memory::install_hugetlb_charge_hooks(charge_hook, uncharge_hook);
         }
         Arc::new(HugetlbState {
+            css: CssRef::new(),
             hs: [const { Hstate::new() }; HSTATES],
         })
     }
@@ -193,6 +195,7 @@ impl Hstate {
 
 #[derive(Debug)]
 pub struct HugetlbState {
+    css: CssRef,
     hs: [Hstate; HSTATES],
 }
 
@@ -297,6 +300,10 @@ impl ControllerState for HugetlbState {
 
     fn writable(&self, file: &str) -> bool {
         matches!(split_file(file), Some((_, "max" | "rsvd.max")))
+    }
+
+    fn css(&self) -> Option<&CssRef> {
+        Some(&self.css)
     }
 
     fn as_any(&self) -> &dyn Any {

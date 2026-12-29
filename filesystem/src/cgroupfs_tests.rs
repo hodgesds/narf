@@ -48,6 +48,25 @@ mod io_throttle;
 #[path = "cgroupfs_task_tests.rs"]
 mod tasks;
 
+/// Wait until the watchers of a file are told of a change at once again
+/// (`cgroup_file_notify`).
+fn wait_for_notify_interval() {
+    let end = narf_time::monotonic_ns() + 11_000_000;
+    while narf_time::monotonic_ns() < end {
+        core::hint::spin_loop();
+    }
+}
+
+/// The number that `cgroup.stat` of `dir` has for `key`.
+fn stat_count(dir: &Arc<dyn DirOps>, key: &str) -> u64 {
+    let text = read_attr(dir, "cgroup.stat").unwrap_or_default();
+    let number = text.lines().find_map(|line| {
+        let (name, number) = line.split_once(' ')?;
+        (name == key).then(|| number.parse().ok())?
+    });
+    number.unwrap_or(u64::MAX / 2)
+}
+
 /// The process `pid` exits and is reaped.
 fn task_exited(pid: u64) {
     crate::cgroupfs::task_exited(pid);
@@ -469,6 +488,7 @@ fn smoke_cgroup_events_pollpri_edge() -> TestResult {
     }
 
     // populated 1 → 0 is a fresh edge on the same fd.
+    wait_for_notify_interval();
     task_exited(pid);
     if ev.poll_readiness() & POLL_PRI == 0 {
         return fail("POLLPRI not re-armed after empty transition", pid, name);
@@ -596,7 +616,7 @@ kernel_test_in!("filesystem/cgroupfs", smoke_cgroup_proc_pid_format);
 // service's sd_notify(READY=1) datagram back to its unit. A path naming a
 // non-existent cgroup must be rejected so the caller falls back to inheritance.
 fn smoke_cgroup_attach_by_path_nested_roundtrip() -> TestResult {
-    use crate::cgroupfs::{attach_by_path, proc_pid_cgroup, task_exited};
+    use crate::cgroupfs::{attach_by_path, proc_pid_cgroup};
     let root = root_dir();
     let slice = match poll_once(root.mkdir("t_cia_slice")) {
         Some(Ok(d)) => d,
@@ -637,7 +657,7 @@ kernel_test_in!(
 // relativization on the TARGET's namespace made a namespaced service read back
 // as 0::/ to PID 1, so every ProtectControlGroups= Type=notify service timed out.
 fn smoke_cgroup_proc_pid_relative_to_reader_ns() -> TestResult {
-    use crate::cgroupfs::{attach_by_path, proc_pid_cgroup, task_exited, unshare_cgroup_ns};
+    use crate::cgroupfs::{attach_by_path, proc_pid_cgroup, unshare_cgroup_ns};
     let root = root_dir();
     let slice = match poll_once(root.mkdir("t_rns_slice")) {
         Some(Ok(d)) => d,
@@ -3985,6 +4005,7 @@ fn smoke_cgroup_events_emits_inotify_modify() -> TestResult {
 
     // Populated → empty. This is the edge systemd waits on for a
     // Type=forking service, so it is the one that must not be lost.
+    wait_for_notify_interval();
     task_exited(PID);
     let after_exit = SAW_CHILD.load(Ordering::Acquire);
     let root_after_exit = SAW_ROOT.load(Ordering::Acquire);
@@ -4064,6 +4085,7 @@ fn smoke_cgroup_namespace_mount_root_and_events() -> TestResult {
         }
         attach_pid(&inner, PID).map_err(|()| "attaching a pid to t_evt_inner failed")?;
         let populated = SEEN.load(Ordering::Acquire);
+        wait_for_notify_interval();
         task_exited(PID);
         let emptied = SEEN.load(Ordering::Acquire);
         if (populated, emptied) != (1, 2) {
@@ -4891,12 +4913,23 @@ fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
                 stat_value(&stat, "anon")?,
                 stat_value(&stat, "file")?,
                 stat_value(&stat, "shmem")?,
-                stat_value(&stat, "active_file")?,
+                stat_value(&stat, "inactive_file")?,
             ])
         };
+        const LISTS: [&str; 4] = [
+            "inactive_anon",
+            "active_anon",
+            "inactive_file",
+            "active_file",
+        ];
+        let lists = |cg: &Arc<dyn DirOps>| {
+            let stat = read_attr(cg, "memory.stat").unwrap_or_default();
+            LISTS.map(|key| stat_value(&stat, key).unwrap_or(u64::MAX / 2))
+        };
+        let lists_base = [lists(&child), lists(parent)];
         let (Some(child_base), Some(parent_base)) = (snapshot(&child), snapshot(parent)) else {
             cleanup();
-            return TestResult::Fail("memory.stat lacks anon/file/shmem/active_file");
+            return TestResult::Fail("memory.stat lacks anon/file/shmem/inactive_file");
         };
         const ANON: usize = 4;
         const FILE: usize = 3;
@@ -4933,6 +4966,13 @@ fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
                 ]
             };
             let held = (snapshot(&child), snapshot(parent));
+            // A page that is used again is active, for each cgroup above as well.
+            for frame in [anon[0], cache[0]] {
+                for _ in 0..2 {
+                    narf_memory::active::mark_accessed(frame.start_address(), 1);
+                }
+            }
+            let used = [lists(&child), lists(parent)];
             let numa = read_attr(&child, "memory.numa_stat").unwrap_or_default();
             let stat = read_attr(&child, "memory.stat").unwrap_or_default();
             for frame in anon.iter().chain(cache.iter()) {
@@ -4944,8 +4984,14 @@ fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
             if held.1 != Some(grew(parent_base)) {
                 return Err("parent memory.stat did not include the child's pages");
             }
+            let more = [ANON as u64 - 1, 1, FILE as u64 - 1, 1].map(|pages| pages * page);
+            for (base, used) in lists_base.iter().zip(&used) {
+                if (0..LISTS.len()).any(|list| used[list] != base[list] + more[list]) {
+                    return Err("memory.stat does not tell active pages from inactive ones");
+                }
+            }
             let nodes = narf_memory::hugetlb::memory_nodes().count_ones() as usize;
-            for key in ["anon", "file", "shmem"] {
+            for key in ["anon", "file", "shmem"].into_iter().chain(LISTS) {
                 match (numa_stat_value(&numa, key), stat_value(&stat, key)) {
                     (Some((total, listed)), Some(value)) if total == value && listed == nodes => {}
                     _ => return Err("memory.numa_stat does not sum to memory.stat per node"),
@@ -4960,11 +5006,12 @@ fn smoke_memcg_stat_splits_page_kinds() -> TestResult {
             Ok(())
         });
         let after = (snapshot(&child), snapshot(parent));
+        let lists_after = [lists(&child), lists(parent)];
         cleanup();
         if let Err(message) = result {
             return TestResult::Fail(message);
         }
-        if after != (Some(child_base), Some(parent_base)) {
+        if after != (Some(child_base), Some(parent_base)) || lists_after != lists_base {
             return TestResult::Fail("freeing the pages did not return memory.stat to its base");
         }
         TestResult::Pass
@@ -6548,9 +6595,13 @@ fn smoke_memcg_socket_memory() -> TestResult {
         if !memcg.charge(1, false) {
             return Err("a charge below memory.max was refused");
         }
+        let before = stat_count(&root_dir(), "nr_dying_subsys_memory");
         task_exited(MEMCG_SOCK_PID);
         if poll_once(root_dir().rmdir(NAME)) != Some(Ok(())) {
             return Err("a cgroup with a socket cannot be removed");
+        }
+        if stat_count(&root_dir(), "nr_dying_subsys_memory") != before + 1 {
+            return Err("a removed cgroup with a socket is not dying");
         }
         let clone = memcg.clone();
         drop(memcg);
@@ -6558,6 +6609,10 @@ fn smoke_memcg_socket_memory() -> TestResult {
             return Err("a removed cgroup does not keep its limit");
         }
         clone.uncharge(2);
+        drop(clone);
+        if stat_count(&root_dir(), "nr_dying_subsys_memory") != before {
+            return Err("a removed cgroup is dying without a socket");
+        }
         Ok(())
     };
     with_root_controller("memory", NAME, |cg| {

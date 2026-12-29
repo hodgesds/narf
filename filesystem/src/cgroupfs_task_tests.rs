@@ -11,10 +11,13 @@ use alloc::sync::Arc;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
-use super::{attach_pid, poll_once, read_attr, root_dir, write_attr};
+use super::{
+    attach_pid, poll_once, read_attr, root_dir, stat_count, task_exited, wait_for_notify_interval,
+    write_attr,
+};
 use crate::cgroupfs::{
     __test_swap_freeze_hook, enter_frozen, fork_thread_inherit, leader_exited, leave_frozen,
-    task_exited, thread_exited,
+    thread_exited,
 };
 use crate::{DirOps, POLL_PRI};
 
@@ -80,10 +83,11 @@ fn smoke_cgroup_is_frozen_once_all_tasks_sleep() -> TestResult {
             fork_thread_inherit(PID, PID, THREAD);
             let events = cg.lookup("cgroup.events").ok_or("no cgroup.events")?;
             let mut buf = [0; 64];
-            // Reading takes note of what there is.
+            // Reading takes note of what there is. The next change is told at once.
             let mut changed = || {
                 let changed = events.poll_readiness() & POLL_PRI != 0;
                 let _ = poll_once(events.read(0, &mut buf));
+                wait_for_notify_interval();
                 changed
             };
             let _ = changed();
@@ -291,7 +295,7 @@ fn smoke_cgroup_pids_counts_until_the_process_is_reaped() -> TestResult {
             for pid in [PID, LATER] {
                 attach_pid(&child, pid).map_err(|()| "attaching a pid failed")?;
             }
-            task_exited(PID);
+            crate::cgroupfs::task_exited(PID);
             if !counts(&child, "2") || !counts(cg, "2") {
                 return Err("a process that is not reaped does not count any more");
             }
@@ -474,4 +478,159 @@ fn smoke_cgroup_lists_a_process_without_its_main_thread() -> TestResult {
 kernel_test_in!(
     "filesystem/cgroupfs",
     smoke_cgroup_lists_a_process_without_its_main_thread
+);
+
+/// `proc_cgroup_show`: a process that has exited keeps the path of its cgroup until it is
+/// reaped, also when the cgroup is removed before that.
+fn smoke_cgroup_of_a_process_that_is_not_reaped() -> TestResult {
+    use crate::cgroupfs::{proc_pid_cgroup, task_released};
+
+    const PID: u64 = 4_100_000_161;
+    let shown = |want: &str| proc_pid_cgroup(PID, 0) == want.as_bytes();
+    with_cgroup(
+        "t_not_reaped",
+        |cg| {
+            let child = mkdir(cg, "child")?;
+            attach_pid(&child, PID).map_err(|()| "attaching the pid failed")?;
+            crate::cgroupfs::task_exited(PID);
+            if !shown("0::/t_not_reaped/child\n") {
+                return Err("a process lost the path of its cgroup when it exited");
+            }
+            if !matches!(poll_once(cg.rmdir("child")), Some(Ok(()))) {
+                return Err("a process that has exited kept its cgroup from being removed");
+            }
+            if !shown("0::/t_not_reaped/child (deleted)\n") {
+                return Err("the path does not say that the cgroup was removed");
+            }
+            task_released(PID);
+            if !shown("0::/\n") {
+                return Err("a process that was reaped has a cgroup");
+            }
+            Ok(())
+        },
+        || task_exited(PID),
+    )
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_of_a_process_that_is_not_reaped
+);
+
+/// `nr_dying_descendants` and `nr_dying_subsys_*`: a process that is not reaped keeps its
+/// cgroup from being gone, and what a controller had for it, at every level above. An open
+/// directory does not.
+#[cfg(feature = "cgroup-pids")]
+fn smoke_cgroup_stat_counts_what_is_dying() -> TestResult {
+    use crate::cgroupfs::task_released;
+
+    const PID: u64 = 4_100_000_171;
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::pids::PidsController));
+    super::with_root_controller("pids", "t_dying", |cg| {
+        let result = (|| {
+            write_attr(cg, "cgroup.subtree_control", b"+pids")
+                .map_err(|()| "enabling pids failed")?;
+            let child = mkdir(cg, "child")?;
+            let dying = |dir: &Arc<dyn DirOps>| {
+                [
+                    "nr_dying_descendants",
+                    "nr_dying_subsys_pids",
+                    "nr_dying_subsys_perf_event",
+                ]
+                .map(|key| stat_count(dir, key))
+            };
+            attach_pid(&child, PID).map_err(|()| "attaching the pid failed")?;
+            crate::cgroupfs::task_exited(PID);
+            if dying(cg) != [0; 3] || dying(&child) != [0; 3] {
+                return Err("something is dying that nobody removed");
+            }
+            // Turned off and on again: the process has the old one still.
+            write_attr(cg, "cgroup.subtree_control", b"-pids").map_err(|()| "-pids failed")?;
+            write_attr(cg, "cgroup.subtree_control", b"+pids").map_err(|()| "+pids failed")?;
+            if dying(cg) != [0, 1, 0] || dying(&child) != [0, 1, 0] {
+                return Err("a controller that was turned off is gone before its last process");
+            }
+            if !matches!(poll_once(cg.rmdir("child")), Some(Ok(()))) {
+                return Err("rmdir failed");
+            }
+            if dying(cg) != [1, 1, 1] || stat_count(cg, "nr_descendants") != 0 {
+                return Err("a removed cgroup is gone before its last process is reaped");
+            }
+            if !matches!(
+                poll_once(
+                    child
+                        .lookup("cgroup.stat")
+                        .ok_or("no file")?
+                        .read(0, &mut [0; 8])
+                ),
+                Some(Err(crate::FsError::NoDevice))
+            ) {
+                return Err("a file of a removed cgroup can be read");
+            }
+            task_released(PID);
+            if dying(cg) != [0; 3] {
+                return Err("a removed cgroup that only an open directory shows is dying");
+            }
+            Ok(())
+        })();
+        task_exited(PID);
+        let _ = write_attr(cg, "cgroup.subtree_control", b"-pids");
+        let _ = poll_once(cg.rmdir("child"));
+        done(result)
+    })
+}
+#[cfg(feature = "cgroup-pids")]
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_stat_counts_what_is_dying
+);
+
+/// `cgroup_file_notify`: whoever watches a file is told of a change at once, and of those
+/// within the next 10 ms together when these are over.
+fn smoke_cgroup_file_notifications_are_merged() -> TestResult {
+    use crate::cgroupfs::__test_tell_the_late;
+
+    const PID: u64 = 4_100_000_181;
+    with_cgroup(
+        "t_merged",
+        |cg| {
+            let events = cg.lookup("cgroup.events").ok_or("no cgroup.events")?;
+            let mut buf = [0; 64];
+            let mut changed = || {
+                let changed = events.poll_readiness() & POLL_PRI != 0;
+                let _ = poll_once(events.read(0, &mut buf));
+                changed
+            };
+            let begin = narf_time::monotonic_ns();
+            attach_pid(cg, PID).map_err(|()| "attaching the pid failed")?;
+            if !changed() {
+                return Err("the first change was not told at once");
+            }
+            task_exited(PID);
+            attach_pid(cg, PID).map_err(|()| "attaching the pid again failed")?;
+            task_exited(PID);
+            let early = changed();
+            if early && narf_time::monotonic_ns() < begin + 10_000_000 {
+                return Err("a change was told less than 10 ms after the one before");
+            }
+            wait_for_notify_interval();
+            __test_tell_the_late();
+            if !early && !changed() {
+                return Err("the last changes were never told");
+            }
+            if !says(cg, "cgroup.events", "populated 0") {
+                return Err("the file does not say how it is now");
+            }
+            wait_for_notify_interval();
+            __test_tell_the_late();
+            if !early && changed() {
+                return Err("changes that came together were told twice");
+            }
+            Ok(())
+        },
+        || task_exited(PID),
+    )
+}
+kernel_test_in!(
+    "filesystem/cgroupfs",
+    smoke_cgroup_file_notifications_are_merged
 );
