@@ -788,10 +788,18 @@ pub fn drain_pending_kswapd_wakes();
 /// hold a spinlock or may not reclaim, nor for the heap.
 pub fn zone_reclaim_mode() -> u32;
 pub fn set_node_reclaim_distance(distance: u32);
-/// The unmapping and swapping part of it, by the task itself, before a page fault from
-/// user mode allocates: the allocation holds locks. No lock held, interrupts on.
+/// The unmapping and swapping part of it, by the task itself, before it allocates: the
+/// allocation holds locks. A page fault from user mode has it done, `mlock` and whatever
+/// else brings a program's pages in, `MAP_POPULATE`, `execve`, and the system calls that
+/// read or write a file, once as they begin. Not a system call that finds a page of its
+/// buffer missing later on, which may hold a driver's lock. The hook looks whether the task
+/// may sleep and has the stack for it, and calls `make_room_outside`: no lock held,
+/// interrupts on.
 pub fn node_reclaim_unmaps() -> bool;
-pub fn make_room_for_fault(space: u64, va: u64);
+pub enum RoomFor { Page { space: u64, va: u64 }, Task }
+pub fn make_room_first(what: RoomFor);
+pub fn set_make_room_hook(hook: fn(RoomFor)) -> Option<fn(RoomFor)>;
+pub fn make_room_outside(what: RoomFor);
 /// What it asks of the caches: the mapped and the dirty pages of a node in those of the
 /// filesystems, and to unmap clean pages of files for a pass.
 pub fn set_node_files_hook(hook: fn(usize) -> NodeFiles);

@@ -105,6 +105,7 @@ fn prepare_anonymous_population(
     }
     for (index, slot) in phys.iter_mut().enumerate() {
         let position = (base >> 12).wrapping_add(index as u64);
+        narf_memory::reclaim::make_room_first(narf_memory::reclaim::RoomFor::Task);
         let Ok(frame) = narf_memory::alloc_new_mapping_frame(None, position) else {
             break;
         };
@@ -861,8 +862,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     }
     // `do_mmap`: "We honor MAP_NORESERVE if allowed to overcommit".
     let no_reserve = flags & MAP_NORESERVE != 0
-        && narf_memory::reclaim::overcommit_mode()
-            != narf_memory::reclaim::OvercommitMode::Never;
+        && narf_memory::reclaim::overcommit_mode() != narf_memory::reclaim::OvercommitMode::Never;
     if no_reserve {
         perms = perms | RegionPerms::NORESERVE;
     }

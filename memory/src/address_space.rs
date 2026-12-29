@@ -13060,6 +13060,10 @@ impl AddressSpace {
             let Some(page) = candidate else {
                 break;
             };
+            crate::reclaim::make_room_first(crate::reclaim::RoomFor::Page {
+                space: self.identity(),
+                va: page,
+            });
             let fill = || {
                 // Where a fault on the page would put it.
                 crate::mempolicy::with_mapping_policy(self.identity(), page, || {
@@ -13194,6 +13198,10 @@ impl AddressSpace {
             let Some(va) = candidate else {
                 break;
             };
+            crate::reclaim::make_room_first(crate::reclaim::RoomFor::Page {
+                space: self.identity(),
+                va,
+            });
             crate::reclaim::retry_at_limit(|| {
                 crate::mempolicy::with_mapping_policy(self.identity(), va, || {
                     // SAFETY: mlock operates on this live address-space root and

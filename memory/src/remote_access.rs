@@ -355,6 +355,10 @@ impl AddressSpace {
             match step {
                 PageStep::Done => return true,
                 PageStep::FaultIn => {
+                    crate::reclaim::make_room_first(crate::reclaim::RoomFor::Page {
+                        space: self.identity(),
+                        va: page,
+                    });
                     let filled = crate::reclaim::retry_at_limit(|| {
                         // `get_vma_policy`: the mapping's, else the policy of
                         // the task that makes the access.

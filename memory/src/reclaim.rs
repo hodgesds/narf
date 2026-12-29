@@ -1371,6 +1371,7 @@ pub fn alloc_waiting(
     mut attempt: impl FnMut() -> Result<crate::PhysFrame, crate::FrameAllocError>,
 ) -> Result<crate::PhysFrame, crate::FrameAllocError> {
     let mut waits = 0;
+    make_room_first(RoomFor::Task);
     loop {
         match attempt() {
             Err(error) if wait_to_retry(error, waits) => waits += 1,
@@ -1386,6 +1387,7 @@ pub fn alloc_waiting(
 /// Call it with no spinlock held.
 pub fn alloc_user_frame_waiting() -> Result<crate::PhysFrame, crate::FrameAllocError> {
     let mut waits = 0;
+    make_room_first(RoomFor::Task);
     loop {
         let result = crate::frame::alloc_user_frame();
         let Err(crate::FrameAllocError::ReservePressure(ticket)) = result else {
@@ -1655,9 +1657,10 @@ pub(crate) use node::{
     has_room, is_above_low, make_room_near, node_reclaim_enabled, reclaim_alone, Reach,
 };
 pub use node::{
-    make_room_for_fault, min_slab_ratio, min_unmapped_ratio, node_reclaim_unmaps,
-    set_min_slab_ratio, set_min_unmapped_ratio, set_node_files_hook, set_node_reclaim_distance,
-    set_unmap_files_hook, set_zone_reclaim_mode, zone_reclaim_mode, NodeFiles,
+    make_room_first, make_room_outside, min_slab_ratio, min_unmapped_ratio, node_reclaim_unmaps,
+    set_make_room_hook, set_min_slab_ratio, set_min_unmapped_ratio, set_node_files_hook,
+    set_node_reclaim_distance, set_unmap_files_hook, set_zone_reclaim_mode, zone_reclaim_mode,
+    NodeFiles, RoomFor,
 };
 
 /// Nodes whose kswapd wake is pending: bit `node` set means a wake was

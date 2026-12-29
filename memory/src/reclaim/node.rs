@@ -20,8 +20,10 @@
 //! who reclaims: the flusher is woken for them.
 //!
 //! An allocation may be made with locks held that unmapping or a swap device need. So it
-//! takes only what needs neither ([`Reach::Inside`]). A page fault from user mode, which
-//! holds no lock, does the rest before it allocates ([`make_room_for_fault`]).
+//! takes only what needs neither ([`Reach::Inside`]). Who holds no lock does the rest
+//! before it allocates ([`make_room_first`]): a page fault from user mode, `mlock` and
+//! whatever else brings pages of a program in for it, `MAP_POPULATE`, `execve`, and a
+//! system call that reads or writes a file, as it begins.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -66,7 +68,7 @@ pub(crate) fn node_reclaim_enabled() -> bool {
     zone_reclaim_mode() & (RECLAIM_ZONE | RECLAIM_WRITE | RECLAIM_UNMAP) != 0
 }
 
-/// Whether [`make_room_for_fault`] has anything to do.
+/// Whether [`make_room_first`] has anything to do.
 #[inline]
 pub fn node_reclaim_unmaps() -> bool {
     zone_reclaim_mode() & RECLAIM_UNMAP != 0
@@ -340,15 +342,62 @@ pub(crate) fn make_room_near(
     }
 }
 
-/// Before a page fault from user mode at `va` of address space `space` allocates: make
-/// room on the nodes that its policy names, as far as the allocation itself could not,
-/// since it holds locks.
-///
-/// Call it with no lock held, with interrupts on, and with stack enough for a swap device.
+/// What a task is about to allocate for, as far as that says from which nodes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoomFor {
+    /// The page at `va` of address space `space`.
+    Page { space: u64, va: u64 },
+    /// Pages that are not mapped, or not yet: the task's own policy decides.
+    Task,
+}
+
+type MakeRoomHook = fn(RoomFor);
+static MAKE_ROOM_HOOK: AtomicUsize = AtomicUsize::new(0);
+
+/// Install what has the current task make room ([`make_room_outside`]), if it may sleep
+/// and has stack enough. Returns the one that was there, if any.
+pub fn set_make_room_hook(hook: MakeRoomHook) -> Option<MakeRoomHook> {
+    let before = MAKE_ROOM_HOOK.swap(hook as usize, Ordering::AcqRel);
+    // SAFETY: only this stores there, a `MakeRoomHook`.
+    (before != 0).then(|| unsafe { core::mem::transmute::<usize, MakeRoomHook>(before) })
+}
+
+/// Before a task that holds no lock allocates memory of a program or pages of a file:
+/// make room on the nodes that the allocation may use, as far as that itself could not,
+/// since it holds locks. Nothing without the value 4 of `vm.zone_reclaim_mode`.
+#[inline]
+pub fn make_room_first(what: RoomFor) {
+    if node_reclaim_unmaps() {
+        have_room_made(what);
+    }
+}
+
 #[cold]
 #[inline(never)]
-pub fn make_room_for_fault(space: u64, va: u64) {
-    let of = crate::mempolicy::PolicyOf::Mapping { space, va };
+fn have_room_made(what: RoomFor) {
+    let hook = MAKE_ROOM_HOOK.load(Ordering::Acquire);
+    if hook != 0 {
+        // SAFETY: only `set_make_room_hook` stores there, a `MakeRoomHook`.
+        let hook: MakeRoomHook = unsafe { core::mem::transmute(hook) };
+        hook(what);
+    }
+}
+
+/// [`make_room_first`], now. Call it with no lock held, with interrupts on, and with
+/// stack enough for a swap device.
+#[cold]
+#[inline(never)]
+pub fn make_room_outside(what: RoomFor) {
+    use crate::mempolicy::PolicyOf;
+
+    let of = match what {
+        RoomFor::Page { space, va } => PolicyOf::Mapping { space, va },
+        // `PolicyOf::Task` would take a step of the task's interleaving.
+        RoomFor::Task => PolicyOf::File {
+            file: None,
+            position: 0,
+        },
+    };
     let (preferred, nodes) = crate::mempolicy::zonelist_of(of);
     make_room_near(preferred, nodes, None, 1, Reach::Outside);
 }
@@ -554,4 +603,84 @@ mod tests {
         result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
     }
     kernel_test_in!("memory/reclaim", smoke_node_reclaim_is_for_every_allocation);
+
+    /// With the value 4 whoever prepares pages for a program outside a page fault has
+    /// room made for them first, by the policy of each page: `mlock`, and a system call
+    /// that fills pages before they are mapped.
+    #[cfg(target_arch = "x86_64")]
+    fn smoke_node_reclaim_makes_room_outside_a_fault() -> TestResult {
+        use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
+
+        const BASE: u64 = 0x5e00_0000;
+        const PAGE: u64 = 0x1000;
+        static PAGES: AtomicUsize = AtomicUsize::new(0);
+        static TASKS: AtomicUsize = AtomicUsize::new(0);
+        static OTHERS: AtomicUsize = AtomicUsize::new(0);
+        static SPACE: AtomicU64 = AtomicU64::new(0);
+        fn note(what: RoomFor) {
+            let seen = match what {
+                RoomFor::Task => &TASKS,
+                RoomFor::Page { space, va }
+                    if space == SPACE.load(Ordering::Relaxed) && va & !PAGE == BASE =>
+                {
+                    &PAGES
+                }
+                RoomFor::Page { .. } => &OTHERS,
+            };
+            seen.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // SAFETY: the kernel page tables and the direct map are up, and no CPU loads
+        // this address space.
+        let Ok(space) = (unsafe { AddressSpace::new_for_user() }) else {
+            return TestResult::Skip("no memory for an address space");
+        };
+        SPACE.store(space.identity(), Ordering::Relaxed);
+        let region = Region {
+            base: VirtAddr::new(BASE),
+            len: 2 * PAGE,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![PhysAddr::new(0); 2].into(),
+        };
+        if space.map_region(region).is_err() {
+            return TestResult::Fail("could not map the test range");
+        }
+        let _settings = Settings::save();
+        let Some(before) = set_make_room_hook(note) else {
+            return TestResult::Fail("nothing makes room for a task");
+        };
+        let seen = || [&PAGES, &TASKS, &OTHERS].map(|count| count.swap(0, Ordering::Relaxed));
+        let _ = seen();
+        let fill = || match crate::reclaim::alloc_user_frame_waiting() {
+            Ok(frame) => {
+                frame::free_frame(frame);
+                true
+            }
+            Err(_) => false,
+        };
+        set_zone_reclaim_mode(RECLAIM_ZONE);
+        let filled = fill();
+        let without = seen();
+        set_zone_reclaim_mode(RECLAIM_ZONE | RECLAIM_UNMAP);
+        let filled = filled && fill();
+        let task = seen();
+        let locked = space.mlock_range(VirtAddr::new(BASE), 2 * PAGE);
+        let pages = seen();
+        set_make_room_hook(before);
+        if !filled || locked.is_err() {
+            return TestResult::Fail("the pages could not be had");
+        }
+        if without != [0; 3] {
+            return TestResult::Fail("the value 1 has pages unmapped");
+        }
+        if task[1] == 0 || task[0] != 0 || pages[0] == 0 || pages[1..] != [0, 0] {
+            return TestResult::Fail("no room was made first for each page of a program");
+        }
+        TestResult::Pass
+    }
+    #[cfg(target_arch = "x86_64")]
+    kernel_test_in!(
+        "memory/reclaim",
+        smoke_node_reclaim_makes_room_outside_a_fault
+    );
 }

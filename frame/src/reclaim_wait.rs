@@ -25,7 +25,7 @@ use core::task::Waker;
 use narf_lib::intrusive::{IntrusiveList, Node};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::direct_reclaim::{direct_reclaim, Caller};
-use narf_memory::reclaim::{Constraint, ReclaimTicket};
+use narf_memory::reclaim::{Constraint, ReclaimTicket, RoomFor};
 use narf_memory::{AddressSpace, AddressSpaceError, VirtAddr, FRAME_MAX_NUMA_NODES};
 
 static RECLAIM_COMPLETED: [AtomicU32; FRAME_MAX_NUMA_NODES] =
@@ -444,17 +444,27 @@ fn reclaim_here(ticket: ReclaimTicket, may_swap: bool) -> bool {
     freed != 0
 }
 
-/// With the value 4 of `vm.zone_reclaim_mode`, before a page fault from user mode at
-/// `vaddr` allocates: have the task unmap and swap out on its own node, if that is low on
-/// memory. The allocation cannot do it itself, since it holds locks.
+/// With the value 4 of `vm.zone_reclaim_mode`, before a task that holds no lock allocates
+/// for `what` ([`narf_memory::reclaim::make_room_first`]): have it unmap and swap out on
+/// its own node, if that is low on memory. The allocation cannot do it itself, since it
+/// holds locks. Not a thread of the kernel: the swap device may wait for what that does.
 #[cold]
 #[inline(never)]
-fn make_room_on_own_node(aspace: &AddressSpace, vaddr: VirtAddr) {
-    if !may_sleep() || stack_left() < RECLAIM_STACK {
+pub(crate) fn make_room_on_own_node(what: RoomFor) {
+    if !may_sleep()
+        || stack_left() < RECLAIM_STACK
+        || narf_scheduler::stackful::current_user_context().is_null()
+    {
         return;
     }
-    with_interrupts(|| {
-        narf_memory::reclaim::make_room_for_fault(aspace.identity(), vaddr.as_u64());
+    with_interrupts(|| narf_memory::reclaim::make_room_outside(what));
+}
+
+/// [`narf_memory::reclaim::make_room_first`] for the page at `vaddr`.
+fn make_room_for_page(aspace: &AddressSpace, vaddr: VirtAddr) {
+    narf_memory::reclaim::make_room_first(RoomFor::Page {
+        space: aspace.identity(),
+        va: vaddr.as_u64(),
     });
 }
 
@@ -534,8 +544,8 @@ pub(crate) fn demand_page(
 ) -> Result<(), AddressSpaceError> {
     let mut asked = 0u32;
     let mut reclaimed = false;
-    if user && narf_memory::reclaim::node_reclaim_unmaps() {
-        make_room_on_own_node(aspace, vaddr);
+    if user {
+        make_room_for_page(aspace, vaddr);
     }
     let result = retry_after_pressure(
         || try_demand_page(aspace, vaddr),
@@ -577,8 +587,8 @@ pub(crate) fn split_shared_page(
 ) -> Result<(), AddressSpaceError> {
     let mut asked = 0u32;
     let mut reclaimed = false;
-    if user && narf_memory::reclaim::node_reclaim_unmaps() {
-        make_room_on_own_node(aspace, vaddr);
+    if user {
+        make_room_for_page(aspace, vaddr);
     }
     let split = retry_after_pressure(
         || {
