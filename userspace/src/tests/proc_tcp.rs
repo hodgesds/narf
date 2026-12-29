@@ -280,7 +280,8 @@ struct Segments {
 #[cfg(feature = "container")]
 fn segments_within_host(family: u16) -> Result<(), &'static str> {
     use crate::socket::{
-        tcp_established_within_host as established, SockError, MSG_PEEK, SOL_SOCKET, SO_LINGER,
+        tcp_established_within_host as established, SockError, IPPROTO_TCP, MSG_PEEK, SOL_SOCKET,
+        SO_LINGER, TCP_MAXSEG,
     };
     use narf_lib::sysctl::tcp_mib::TcpMib;
     use narf_net::iface::{change_namespace_loopback, LoopbackChange};
@@ -447,6 +448,25 @@ fn segments_within_host(family: u16) -> Result<(), &'static str> {
     }
     counted(2, 1, 1, "data for a closed socket was not reset")?;
     drop(client);
+
+    // A TCP_MAXSEG of 1460 is one: segments of 1448 bytes and the timestamps.
+    let client = socket();
+    ok(client.0.dispatch_op(SocketOp::SetSockOpt {
+        level: IPPROTO_TCP,
+        name: TCP_MAXSEG,
+        value: &1460u32.to_ne_bytes(),
+    }))?;
+    ok(client.0.dispatch_op(SocketOp::Connect {
+        addr: destination.clone(),
+    }))?;
+    let server = accept(&listener)?;
+    counted(3, 0, 0, "setup: a connection with TCP_MAXSEG")?;
+    send(&client, 4344)?;
+    receive(&server, 4344, 0)?;
+    counted(4, 0, 0, "segments do not follow TCP_MAXSEG")?;
+    drop(server);
+    drop(client);
+    counted(4, 0, 0, "setup: the end of the connection with TCP_MAXSEG")?;
 
     // A listener that stops resets what it has not accepted.
     let client = connect()?;

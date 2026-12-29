@@ -1842,6 +1842,7 @@ pub struct SockOptions {
     pub tcp_window_clamp: u32,
     pub tcp_thin_linear_timeouts: bool,
     pub tcp_user_timeout: u32,
+    /// `rx_opt.user_mss`; 0 is none, see [`Self::maxseg`].
     pub tcp_maxseg: u32,
     pub tcp_cork: bool,
     pub tcp_quickack: bool,
@@ -1900,6 +1901,14 @@ impl SockOptions {
         self.tcp_congestion = String::from(sysctls.congestion_control_name());
     }
 
+    /// TCP_MAXSEG, or the MSS of a socket without it.
+    fn maxseg(&self) -> u32 {
+        match self.tcp_maxseg {
+            0 => 1460,
+            mss => mss,
+        }
+    }
+
     fn sk_filter(&self) -> Option<narf_net::raw_sock::SkFilter> {
         use narf_net::raw_sock::SkFilter;
         match self.bpf_filter.as_ref() {
@@ -1942,7 +1951,7 @@ impl Default for SockOptions {
             tcp_window_clamp: 0,
             tcp_thin_linear_timeouts: false,
             tcp_user_timeout: 0,
-            tcp_maxseg: 1460,
+            tcp_maxseg: 0,
             tcp_cork: false,
             tcp_quickack: false,
             tcp_congestion: String::from("cubic"),
@@ -2642,7 +2651,7 @@ fn tcb_int_options(opts: &SockOptions) -> [(i32, i32); 14] {
             opts.tcp_user_timeout as i32,
         ),
         (narf_net::tcp_stack::TCP_LINGER2, opts.tcp_linger2),
-        (narf_net::tcp_stack::TCP_MAXSEG, opts.tcp_maxseg as i32),
+        (narf_net::tcp_stack::TCP_MAXSEG, opts.maxseg() as i32),
         (narf_net::tcp_stack::TCP_CORK, opts.tcp_cork as i32),
         (narf_net::tcp_stack::TCP_QUICKACK, opts.tcp_quickack as i32),
         (narf_net::tcp_stack::TCP_SYNCNT, opts.tcp_syncnt as i32),
@@ -2733,6 +2742,17 @@ impl SocketFile {
         };
         if let Some(end) = &tx.writer {
             end.set_keepalive(on, idle);
+        }
+    }
+
+    /// Tell this end of a loopback connection the TCP_RTO_MAX_MS of its socket.
+    fn rto_max_within_host(&self) {
+        let Some((_, tx)) = self.loopback_rings() else {
+            return;
+        };
+        let most_ms = self.options.lock().tcp_rto_max_ms;
+        if let Some(end) = &tx.writer {
+            end.set_rto_max(most_ms);
         }
     }
 
@@ -10687,6 +10707,8 @@ impl SocketFile {
                 }
                 Ok(v) => {
                     opts.tcp_rto_max_ms = v;
+                    drop(opts);
+                    self.rto_max_within_host();
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -10805,7 +10827,7 @@ impl SocketFile {
                     if v != 0 && !(88..=32_767).contains(&v) {
                         return SocketOpResult::Err(SockError::InvalidArg);
                     }
-                    opts.tcp_maxseg = if v == 0 { 1460 } else { v as u32 };
+                    opts.tcp_maxseg = v as u32;
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -11283,7 +11305,7 @@ impl SocketFile {
             }
             (IPPROTO_TCP, TCP_THIN_DUPACK) => write_u32(buf, 0),
             (IPPROTO_TCP, TCP_USER_TIMEOUT) => write_u32(buf, opts.tcp_user_timeout),
-            (IPPROTO_TCP, TCP_MAXSEG) => write_u32(buf, opts.tcp_maxseg),
+            (IPPROTO_TCP, TCP_MAXSEG) => write_u32(buf, opts.maxseg()),
             (IPPROTO_TCP, TCP_CORK) => write_bool(buf, opts.tcp_cork),
             (IPPROTO_TCP, TCP_QUICKACK) => write_bool(buf, opts.tcp_quickack),
             (IPPROTO_TCP, TCP_FASTOPEN_NO_COOKIE) => write_bool(buf, opts.tcp_fastopen_no_cookie),

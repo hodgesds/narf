@@ -64,6 +64,8 @@ struct Side {
     /// how many probes for room it has sent since.
     stalled_ns: AtomicU64,
     probes: AtomicU32,
+    /// `icsk_rto_max` in milliseconds: TCP_RTO_MAX_MS, 0 for `tcp_rto_max_ms`.
+    rto_max_ms: AtomicU32,
 }
 
 impl Side {
@@ -123,7 +125,7 @@ fn options_len(timestamps: bool) -> u32 {
 }
 
 /// `tcp_probe0_when`: how many probes for room there are in `ns`, the first after
-/// `TCP_RTO_MIN`, each next one after twice the time, up to `most_ms` (`tcp_rto_max`).
+/// `TCP_RTO_MIN`, each next one after twice the time, up to `most_ms` ([`Connection::rto_max_ms`]).
 fn window_probes(ns: u64, most_ms: u64) -> u32 {
     let (mut n, mut wait, mut at) = (0, 200, 200);
     while at <= ns / 1_000_000 {
@@ -160,6 +162,16 @@ impl Connection {
         self.pass(segments(len, u16::try_from(self.mss()).ok()));
     }
 
+    /// `tcp_rto_max`.
+    fn rto_max_ms(&self, side: &Side) -> u64 {
+        match side.rto_max_ms.load(Relaxed) {
+            0 => u64::try_from(self.ctl.rto_max_ms.get())
+                .unwrap_or(0)
+                .max(1000),
+            most_ms => most_ms.into(),
+        }
+    }
+
     /// `tcp_keepalive_timer`, `tcp_probe_timer`: count the probes until `now`, each with
     /// the ACK that answers it.
     #[cold]
@@ -171,8 +183,7 @@ impl Connection {
             let stalled = side.stalled_ns.load(Relaxed);
             if stalled != 0 {
                 // "It is alive without keepalive".
-                let most_ms = u64::try_from(self.ctl.rto_max_ms.get()).unwrap_or(0);
-                let due = window_probes(now.saturating_sub(stalled), most_ms.max(1000));
+                let due = window_probes(now.saturating_sub(stalled), self.rto_max_ms(side));
                 let sent = side.probes.swap(due, Relaxed);
                 self.pass(2 * due.saturating_sub(sent));
                 continue;
@@ -381,6 +392,12 @@ impl End {
         self.side().keepidle.store(idle, Relaxed);
     }
 
+    /// TCP_RTO_MAX_MS is set to `most_ms`, 0 where the sysctl counts.
+    pub fn set_rto_max(&self, most_ms: u32) {
+        self.connection.run_timers(monotonic_ns());
+        self.side().rto_max_ms.store(most_ms, Relaxed);
+    }
+
     /// Count the probes that the timers have sent by now.
     pub fn run_timers(&self) {
         self.connection.run_timers(monotonic_ns());
@@ -518,4 +535,28 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/tcp/within_host", an_idle_connection_is_probed);
+
+    /// `tcp_send_probe0`: TCP_RTO_MAX_MS of the side that waits for room is the longest
+    /// time between its probes, and that of the other side is not.
+    fn probes_for_room_follow_the_socket() -> TestResult {
+        const NET: u64 = 0x7769_7469;
+        let [end, other] = End::pair(NET, Ipv4Addr::LOCALHOST.into(), 65_536, 0);
+        let connection = &*end.connection;
+        let segments = || connection.ctl.mib.get(TcpMib::OutSegs);
+        end.opened();
+        end.set_rto_max(1000);
+        end.stalled();
+        let start = end.side().stalled_ns.load(Relaxed);
+        // After 0.2, 0.6, 1.4, 2.4, 3.4 and 4.4 s, each with its answer.
+        connection.run_timers(start + 5 * SECOND);
+        kt_assert_eq!(segments(), 3 + 12);
+        end.side().stalled_ns.store(0, Relaxed);
+        other.stalled();
+        let start = other.side().stalled_ns.load(Relaxed);
+        // After 0.2, 0.6, 1.4 and 3 s.
+        connection.run_timers(start + 5 * SECOND);
+        kt_assert_eq!(segments(), 15 + 8);
+        TestResult::Pass
+    }
+    kernel_test_in!("net/tcp/within_host", probes_for_room_follow_the_socket);
 }

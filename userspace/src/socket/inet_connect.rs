@@ -323,9 +323,9 @@ impl SocketFile {
             give_back();
             return result;
         }
-        // `tcp_mss_clamp` at both ends. TCP_MAXSEG is 1460 where none was set.
+        // `tcp_mss_clamp` at both ends.
         let maxseg = [self, listener].map(|socket| socket.options.lock().tcp_maxseg);
-        let maxseg = maxseg.into_iter().filter(|mss| *mss != 1460).min();
+        let maxseg = maxseg.into_iter().filter(|mss| *mss != 0).min();
         let (a_to_b, b_to_a, end) = self.tcp_loopback_rings(to.ip(), maxseg.unwrap_or(0));
         let child = listener.tcp_child_within_host(to, dev);
         *child.state.lock() = child.joined_to(b_to_a.clone(), a_to_b.clone(), to, from);
@@ -341,6 +341,7 @@ impl SocketFile {
             *state = self.joined_to(a_to_b, b_to_a, from, to);
             drop(state);
             self.keepalive_within_host();
+            self.rto_max_within_host();
             SocketOpResult::Ok(0)
         } else {
             drop(state);
