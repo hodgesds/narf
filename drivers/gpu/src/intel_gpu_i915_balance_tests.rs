@@ -114,7 +114,7 @@ fn non_wb_cache_refusal(file: &RenderFile, card: u32, user: &Cpu, handle: u32) {
     assert!(reservations
         .iter()
         .zip(&after)
-        .all(|(a, b)| Arc::ptr_eq(a, b)));
+        .all(|(a, b)| narf_lib::tcb_arena::TcbArc::ptr_eq(a, b)));
     assert_eq!(object.busy(), 0);
 }
 

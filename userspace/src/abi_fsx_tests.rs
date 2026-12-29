@@ -4182,7 +4182,7 @@ fn fuse_root_calls(path: &[u8]) -> [Option<i64>; 2] {
 /// The connection whose server says that its root is a directory with mode 0755,
 /// while a system call waits for that.
 static FUSE_ROOT_SERVER: narf_lib::sync::IrqSafeSpinLock<
-    Option<alloc::sync::Arc<narf_filesystem::fuse_conn::FuseConnection>>,
+    Option<narf_lib::tcb_arena::TcbArc<narf_filesystem::fuse_conn::FuseConnection>>,
 > = narf_lib::sync::IrqSafeSpinLock::new(None);
 
 fn serve_fuse_root() {
@@ -4229,7 +4229,7 @@ fn serve_fuse_root() {
 
 /// Run `calls` with [`serve_fuse_root`] for `conn`.
 fn with_fuse_root_served<T>(
-    conn: &alloc::sync::Arc<narf_filesystem::fuse_conn::FuseConnection>,
+    conn: &narf_lib::tcb_arena::TcbArc<narf_filesystem::fuse_conn::FuseConnection>,
     calls: impl FnOnce() -> T,
 ) -> T {
     use core::sync::atomic::{AtomicBool, Ordering};
@@ -4238,7 +4238,7 @@ fn with_fuse_root_served<T>(
         narf_scheduler::sleep_pumps::register(serve_fuse_root);
     }
     conn.__test_end_init();
-    *FUSE_ROOT_SERVER.lock() = Some(alloc::sync::Arc::clone(conn));
+    *FUSE_ROOT_SERVER.lock() = Some(narf_lib::tcb_arena::TcbArc::clone(conn));
     let result = calls();
     let served = FUSE_ROOT_SERVER.lock().take();
     drop(served);
@@ -5017,7 +5017,7 @@ fn smoke_abi_fsx_fuse_device_passes_whole_messages() -> TestResult {
     with_setup(|| {
         let dev = DevFuse::open_new();
         let conn = DevFuse::connection_of(&dev).ok_or("/dev/fuse has no connection")?;
-        let fs = FuseFs::new("fuse-whole", alloc::sync::Arc::clone(&conn));
+        let fs = FuseFs::new("fuse-whole", narf_lib::tcb_arena::TcbArc::clone(&conn));
         let entry = crate::fd::FdEntry {
             ops: dev,
             offset: 0,
@@ -5047,7 +5047,7 @@ fn smoke_abi_fsx_fuse_entry_of_a_file_is_enotdir() -> TestResult {
     with_setup(|| {
         let dev = DevFuse::open_new();
         let conn = DevFuse::connection_of(&dev).ok_or("/dev/fuse has no connection")?;
-        let fs = FuseFs::new("fuse-entry", alloc::sync::Arc::clone(&conn));
+        let fs = FuseFs::new("fuse-entry", narf_lib::tcb_arena::TcbArc::clone(&conn));
         let entry = crate::fd::FdEntry {
             ops: dev,
             offset: 0,

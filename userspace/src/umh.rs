@@ -27,7 +27,6 @@
 //! waits for its program to end (`UMH_WAIT_PROC`, [`run_helper`]).
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbArc;
@@ -141,7 +140,7 @@ pub(crate) fn load_helper(
 /// `path` does not run while it is open for writing (`ETXTBSY`), and is not opened for
 /// writing while this is held. A helper that is not there is told by the load.
 #[inline(never)]
-fn keep_from_writers(path: &str) -> Result<Option<Arc<WriteCount>>, i32> {
+fn keep_from_writers(path: &str) -> Result<Option<TcbArc<WriteCount>>, i32> {
     let path = crate::handlers::resolve_vfs_symlink_path(path, true)
         .unwrap_or_else(|| alloc::string::String::from(path));
     let Some((file, _)) = resolve_exec_file(&path) else {

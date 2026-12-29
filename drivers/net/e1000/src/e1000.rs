@@ -66,9 +66,8 @@
 //! | 0x5400  | RAL  | Receive Address Low (MAC[0..4])   |
 //! | 0x5404  | RAH  | Receive Address High (MAC[4..6] + valid bit) |
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicI32, AtomicU64, Ordering};
-use narf_lib::tcb_arena::TcbArc;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use alloc::sync::Arc;
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};

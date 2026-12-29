@@ -54,9 +54,8 @@ use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use core::task::{Context, Poll, Waker};
-use narf_lib::tcb_arena::TcbArc;
 use core::task::{Context, Poll};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::readiness::Readiness;

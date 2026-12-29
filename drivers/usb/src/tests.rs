@@ -7026,7 +7026,7 @@ fn smoke_fp_wbdi_e2e_fake_controller() -> TestResult {
         plain_set[12..14].copy_from_slice(&3u16.to_le_bytes());
         plain_set[14..22].copy_from_slice(b"WINUSB\0\0");
         plain_set[22..30].copy_from_slice(b"OTHER\0\0\0");
-        let fake2 = alloc::sync::Arc::new(FakeFpTransport::new(5, alloc::vec![]));
+        let fake2 = narf_lib::tcb_arena::TcbArc::new(FakeFpTransport::new(5, alloc::vec![]));
         fake2.script_control_in((0x80, 6, 0x0F00, 0, 5), bos_header.to_vec());
         fake2.script_control_in((0x80, 6, 0x0F00, 0, 33), bos_blob);
         fake2.script_control_in((0xC0, 0x42, 0, 0x07, 30), plain_set);

@@ -135,7 +135,6 @@ pub(super) fn register(gpe: Option<u32>, global_lock: bool) {
 #[cfg(feature = "kernel-test")]
 mod tests {
     use super::*;
-    use alloc::sync::Arc;
     use narf_filesystem::{FileOps, FsInstance};
     use narf_kernel_test::{kernel_test_in, TestResult};
 

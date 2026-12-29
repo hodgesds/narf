@@ -27,7 +27,6 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbArc;
 use core::future::Future;
 use core::task::Poll;

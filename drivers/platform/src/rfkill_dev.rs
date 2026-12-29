@@ -25,7 +25,6 @@
 //! - `poll` is always writable and readable while the queue holds events.
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
-use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::Poll;

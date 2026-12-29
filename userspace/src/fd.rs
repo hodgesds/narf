@@ -152,7 +152,7 @@ pub(crate) struct OpenFileDescription {
     /// The file is open for writing (`FMODE_WRITER`), or it is the one that a
     /// program runs from: until the last use of the description is gone. Held for
     /// its drop, before the superblock, as it holds the inode.
-    _write_count: Option<Arc<WriteCount>>,
+    _write_count: Option<TcbArc<WriteCount>>,
     /// The active reference on the superblock of the mount the file was
     /// opened through — Linux's `file::f_path.mnt`, whose reference keeps a
     /// lazily detached mount, and so its superblock, alive until `__fput`
@@ -283,7 +283,7 @@ pub(crate) type Description = Arc<OpenFileDescription>;
 /// [`deny_write_access`] said of it.
 pub(crate) fn open_without_descriptor(
     ops: &TcbArc<dyn FileOps>,
-    run: Option<Arc<WriteCount>>,
+    run: Option<TcbArc<WriteCount>>,
     status_flags: u32,
 ) -> Description {
     let entry = FdEntry {
@@ -302,9 +302,9 @@ pub(crate) fn open_without_descriptor(
 pub(crate) fn get_write_access(
     ops: &TcbArc<dyn FileOps>,
     active: Option<&SuperActive>,
-) -> Result<Option<Arc<WriteCount>>, i64> {
+) -> Result<Option<TcbArc<WriteCount>>, i64> {
     let count = WriteCount::writer(ops, active).map_err(|_| crate::errno::ETXTBSY)?;
-    Ok(count.map(Arc::new))
+    Ok(count.map(TcbArc::new))
 }
 
 /// `deny_write_access`, as [`get_write_access`] for a file that is to run:
@@ -313,10 +313,10 @@ pub(crate) fn get_write_access(
 pub(crate) fn deny_write_access(
     ops: &TcbArc<dyn FileOps>,
     active: Option<&SuperActive>,
-) -> Result<Option<Arc<WriteCount>>, i64> {
+) -> Result<Option<TcbArc<WriteCount>>, i64> {
     crate::handlers::swapfile_check(&**ops)?;
     let count = WriteCount::runner(ops, active).map_err(|_| crate::errno::ETXTBSY)?;
-    Ok(count.map(Arc::new))
+    Ok(count.map(TcbArc::new))
 }
 
 const APPEND_LOCK_SHARDS: usize = 64;
@@ -1058,7 +1058,7 @@ impl FdTable {
         fd: u32,
         entry: FdEntry,
         landlock_denied: u32,
-        writer: Option<Arc<WriteCount>>,
+        writer: Option<TcbArc<WriteCount>>,
         unnotified: bool,
     ) -> bool {
         if !self.reserved.contains(&fd) || self.slots.get(fd as usize).is_some_and(Option::is_some)
@@ -1104,7 +1104,7 @@ impl FdTable {
     fn description_with(
         entry: &FdEntry,
         landlock_denied: u32,
-        write_count: Option<Arc<WriteCount>>,
+        write_count: Option<TcbArc<WriteCount>>,
     ) -> Description {
         Arc::new(OpenFileDescription {
             state: IrqSafeSpinLock::new(OpenFileState {
@@ -1639,7 +1639,7 @@ pub(crate) struct FdReservation {
     fd: u32,
     active: bool,
     landlock_denied: u32,
-    writer: Option<Arc<WriteCount>>,
+    writer: Option<TcbArc<WriteCount>>,
     unnotified: bool,
     kept: Option<Arc<KeptFile>>,
 }

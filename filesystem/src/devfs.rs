@@ -2104,12 +2104,9 @@ pub(crate) fn dynamic_lookup_file(
     nodes: &IrqSafeSpinLock<DynamicMap>,
     name: &str,
 ) -> Option<TcbArc<dyn FileOps>> {
-    match nodes.lock().get(name).cloned()? {
-        DynamicNode::Node(node) => Some(TcbArc::new(MknodFile { node }) as TcbArc<dyn FileOps>),
-) -> Option<Arc<dyn FileOps>> {
     let current_nodes = nodes.lock().get(name).cloned()?;
     match current_nodes {
-        DynamicNode::Node(node) => Some(Arc::new(MknodFile { node }) as Arc<dyn FileOps>),
+        DynamicNode::Node(node) => Some(TcbArc::new(MknodFile { node }) as TcbArc<dyn FileOps>),
         DynamicNode::Symlink { target, inode } => {
             Some(TcbArc::new(DevSymlink { target, inode }) as TcbArc<dyn FileOps>)
         }

@@ -61,7 +61,7 @@ use narf_filesystem::sysfs::{
 use narf_filesystem::uevent::UeventAction;
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
 use narf_lib::id::DomainId;
-use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::drm_dp_helper::{DpAux, DP_AUX_MAX_PAYLOAD_BYTES, E2BIG};
 use narf_lib::tcb_arena::TcbArc;
@@ -199,9 +199,8 @@ pub fn register_devnode(aux: &Arc<DpAux>, parent: Option<&str>) -> Option<u32> {
             return Some(p.dev.index);
         }
         let index = (0..DRM_AUX_MINORS).find(|i| !published.iter().any(|p| p.dev.index == *i))?;
-        let dev = TcbArc::new(AuxDev {
         // The device file: whoever opens it holds and drops it.
-        let dev = shared_arc(AuxDev {
+        let dev = TcbArc::new(AuxDev {
             index,
             aux: Some(aux.clone()),
             domain: DomainId::new(narf_arch::current_domain_byte() & 0xF),

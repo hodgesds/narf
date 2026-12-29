@@ -566,8 +566,6 @@ static ROOT_HUBS: SharedRegistryLock<Vec<RootEntry>> = SharedRegistryLock::new(V
 /// authorized, its hub interface and ports, under its kobject `k` at
 /// `path`.
 pub(crate) fn publish_root_hub(k: &TcbArc<Kobject>, path: &str, hub: &RootHub) {
-    let rec = Arc::new(crate::usbdev::root_hub_record(hub));
-pub(crate) fn publish_root_hub(k: &Arc<Kobject>, path: &str, hub: &RootHub) {
     let rec = with_shared_alloc(|| Arc::new(crate::usbdev::root_hub_record(hub)));
     {
         let mut g = ROOT_HUBS.lock();

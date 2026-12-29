@@ -10,6 +10,7 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
+use narf_lib::tcb_arena::TcbArc;
 use alloc::vec::Vec;
 use core::cmp::Reverse;
 use core::fmt::Write as _;
@@ -122,12 +123,12 @@ impl ProcFile for ResourceNode {
 
     /// `file_ns_capable(m->file, &init_user_ns, CAP_SYS_ADMIN)`: who opened
     /// the file decides, whoever reads it.
-    fn open(&self, ino: u64, _write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+    fn open(&self, ino: u64, _write: bool) -> Result<Option<TcbArc<dyn FileOps>>, FsError> {
         let file = Arc::new(OpenResources {
             space: self.0,
             show_addresses: crate::caller_capable(CAP_SYS_ADMIN),
         });
-        Ok(Some(Arc::new(ProcDynFile { file, ino })))
+        Ok(Some(TcbArc::new(ProcDynFile { file, ino })))
     }
 }
 

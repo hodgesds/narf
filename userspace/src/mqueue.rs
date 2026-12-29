@@ -18,7 +18,6 @@
 //! those namespace-keyed objects.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 use narf_filesystem::{mqueuefs, FileOps, MqueueAttr, MqueueOpenOptions};

@@ -536,7 +536,7 @@ struct ImageFile {
     ops: TcbArc<dyn narf_filesystem::FileOps>,
     len: u64,
     /// Nobody writes the file while it is read.
-    _deny_write: Option<Arc<narf_filesystem::write_count::WriteCount>>,
+    _deny_write: Option<TcbArc<narf_filesystem::write_count::WriteCount>>,
     _description: crate::fd::Description,
 }
 

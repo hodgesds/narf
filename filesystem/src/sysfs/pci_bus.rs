@@ -249,7 +249,7 @@ fn removed(d: &BusDevice) {
 }
 
 fn clear_bin_ops(kobj: &TcbArc<Kobject>) {
-    bin_ops::clear_all(kobj);
+    super::bin_ops::clear_all(kobj);
     for name in kobj.child_names() {
         if let Some(child) = kobj.get_child(&name) {
             clear_bin_ops(&child);

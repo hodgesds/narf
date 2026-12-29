@@ -97,9 +97,8 @@ use narf_lib::tcb_arena::TcbWeak;
 use narf_lib::tcb_arena::{TcbBox, TcbDeque, TcbString, TcbVec};
 
 use narf_lib::percpu::MAX_CPUS;
-use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbArc;
 use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
+use narf_lib::tcb_arena::TcbArc;
 use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 /// What the device reports for one transmit ring.

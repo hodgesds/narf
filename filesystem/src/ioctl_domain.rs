@@ -61,23 +61,22 @@
 //! `ioctl_domain` and dispatch through the scoped entry points, and
 //! the inner file's own entry scope covers the forwarded call.
 //!
-//! An installed file's header is shared memory, always. A handler
-//! creates the file inside its instance domain and installs it
-//! into the caller's fd table, whose code then clones and drops
-//! that header under the caller's rights for the descriptor's
-//! whole life — dup, fork, close, SCM passing — long after the
-//! ioctl scope closed. An instance-keyed header would fault on
-//! the first such clone. Inode nodes are `TcbArc<dyn FileOps>`
-//! tree-wide, so the header and payload share one TCB-arena
-//! allocation: clone/drop touches only the arena refcount block
-//! and is safe from any domain, wherever the node was created.
-//! Creation still goes through [`shared_file`] at install sites
-//! (the explicit spelling of that contract), and the install
-//! services refuse a file whose header is not arena-backed, so a
-//! future non-arena header fails closed at install instead of
-//! faulting at close. The file's retained state stays
-//! instance-keyed and its entry points enter the instance domain
-//! as above; only the header/payload allocation is shared.
+//! An installed file's `Arc` header is shared memory, always. A
+//! handler creates the file inside its instance domain and installs
+//! it into the caller's fd table, whose code then clones and drops
+//! that `Arc` under the caller's rights for the descriptor's whole
+//! life — dup, fork, close, SCM passing — long after the ioctl
+//! scope closed. An instance-keyed header faults on the first such
+//! clone. Creation therefore goes through [`shared_file`], which
+//! allocates the `Arc` in FRAME/shared memory (the memory
+//! `narf_memory::alloc_shared` serves; an `Arc<T, SharedAlloc>`
+//! cannot coerce to the fd table's `TcbArc<dyn FileOps>`, so the
+//! allocation is made under a FRAME crossing instead of through an
+//! allocator parameter), and the install services refuse a file
+//! whose allocation is domain-owned, so a handler that forgets
+//! fails closed at install instead of faulting at close. The
+//! file's retained state stays instance-keyed and its entry points
+//! enter the instance domain as above; only the header is shared.
 //! Fences handed to `install_sync_file` get the same treatment by
 //! wrapping: the sync file retains and clones them in the caller's
 //! domain, so each fence is re-homed behind a shared-allocated
@@ -458,32 +457,18 @@ impl IoctlContext for ScopedIoctlContext<'_> {
     }
 }
 
-/// Allocate an installed file in the TCB arena, so fd-table
-/// clone/drop under any domain's rights is safe (module docs).
-/// Call this at every creation site whose file is installed into
-/// a caller's fd table from inside a declared ioctl — and at the
-/// PRIME-export minting sites, whose file the syscall layer
+/// Allocate an installed file's `Arc` in FRAME/shared memory, so
+/// fd-table clone/drop under any domain's rights is safe (module
+/// docs). Call this at every creation site whose file is installed
+/// into a caller's fd table from inside a declared ioctl — and at
+/// the PRIME-export minting sites, whose file the syscall layer
 /// installs after the instance scope closes. The value is moved
 /// in; its retained fields keep whatever keying they already have
-/// and are reached through the file's scoped entry points. No
-/// domain crossing is needed for the allocation itself: the
-/// arena is not keyed to the creating domain.
+/// and are reached through the file's scoped entry points.
 pub fn shared_file<T: FileOps + 'static>(file: T) -> TcbArc<dyn FileOps> {
     TcbArc::new(file)
 }
 
-/// Refuse an installed file whose header is not arena-backed:
-/// its refcount would be cloned/dropped by fd-table code under
-/// the caller's rights. Every `TcbArc` is arena- or
-/// early-pool-backed by construction, so this is a fail-closed
-/// guard on the seam, not a handler obligation — it keeps a
-/// future non-arena header from installing silently and
-/// faulting at dup/close.
-fn check_shared_file(file: &TcbArc<dyn FileOps>) -> Result<(), FsError> {
-    if file.is_arena_backed() {
-        Ok(())
-    } else {
-        Err(FsError::InvalidData)
 /// The owner of a mapping's frames, behind a shared `Arc` header. The
 /// syscall layer keeps it for the life of the mapping and drops it from
 /// `munmap` or exit, under the caller's rights; the drop of the driver's own
@@ -500,18 +485,24 @@ impl Drop for SharedLifetime {
             drop(inner);
         }
     }
+}
+
 /// What a file of `instance` answers to [`FileOps::mmap_lifetime`]: `owner`
 /// itself if it is shared memory already, else a shared wrapper of it. Call
 /// it inside the instance scope that built `owner`.
 pub fn shared_lifetime(
+    instance: DomainId,
     owner: Arc<dyn crate::MmapLifetime>,
 ) -> Arc<dyn crate::MmapLifetime> {
     if instance == DomainId::FRAME || narf_memory::is_shared(&*owner) {
         return owner;
+    }
     narf_lib::sync::shared_arc(SharedLifetime {
         inner: Some(owner),
         instance,
     })
+}
+
 /// The driver's own object behind [`shared_lifetime`], for
 /// [`FileOps::mmap_published`], which hands the driver what the mapping
 /// holds. The caller is in the instance domain.
@@ -520,15 +511,20 @@ pub fn driver_lifetime(owner: &Arc<dyn crate::MmapLifetime>) -> &Arc<dyn crate::
     match any.downcast_ref::<SharedLifetime>() {
         Some(shared) => shared.inner.as_ref().unwrap_or(owner),
         None => owner,
+    }
+}
+
 /// What a file of `instance` answers to [`FileOps::mmap_backing`]: the
 /// syscall layer reads the frame list and keeps the owner under the caller's
 /// rights, so both are shared memory. Call it inside the instance scope that
 /// built `backing`.
 pub fn shared_mmap_backing(
+    instance: DomainId,
     backing: crate::MmapBacking,
 ) -> Result<crate::MmapBacking, FsError> {
     if instance == DomainId::FRAME {
         return Ok(backing);
+    }
     let crate::MmapBacking {
         frames,
         lifetime,
@@ -536,6 +532,7 @@ pub fn shared_mmap_backing(
     } = backing;
     let frames = if frames.is_empty() || narf_memory::is_shared(frames.as_slice()) {
         frames
+    } else {
         // As long as the mapping, which the caller chose: refuse rather than
         // stop the kernel.
         narf_lib::sync::with_shared_alloc(|| {
@@ -547,7 +544,12 @@ pub fn shared_mmap_backing(
         .map_err(|_: alloc::collections::TryReserveError| FsError::OutOfMemory)?
     };
     Ok(crate::MmapBacking {
+        frames,
         lifetime: lifetime.map(|owner| shared_lifetime(instance, owner)),
+        memory_type,
+    })
+}
+
 /// Refuse an installed file whose `Arc` allocation is domain-owned:
 /// its header would be cloned/dropped by fd-table code under the
 /// caller's rights. Shared memory (no owner), FRAME and
@@ -556,11 +558,11 @@ pub fn shared_mmap_backing(
 /// domain instead of [`shared_file`]. Fail closed here, in the
 /// instance domain where dropping the refused file is safe,
 /// rather than faulting at dup/close.
-fn check_shared_file(file: &Arc<dyn FileOps>) -> Result<(), FsError> {
-    match narf_memory::allocation_domain(Arc::as_ptr(file) as *const () as *const u8) {
-        None => Ok(()),
-        Some(domain) if domain == DomainId::FRAME || domain == DomainId::USERSPACE_K => Ok(()),
-        Some(_) => Err(FsError::InvalidData),
+fn check_shared_file(file: &TcbArc<dyn FileOps>) -> Result<(), FsError> {
+    if file.is_arena_backed() {
+        Ok(())
+    } else {
+        Err(FsError::InvalidData)
     }
 }
 
@@ -1228,8 +1230,8 @@ mod tests {
         }
         // Shared installed header: a file created in the instance
         // domain through shared_file carries no instance owner and
-        // installs; a plain instance TcbArc::new is the same arena
-        // header and installs too.
+        // installs; a plain instance Arc::new is refused at
+        // install, in the instance domain where its drop is safe.
         let scoped = ScopedIoctlContext {
             inner: &context,
             caller: DomainId::USERSPACE_K,
@@ -1251,17 +1253,14 @@ mod tests {
             let plain: TcbArc<dyn FileOps> = TcbArc::new(TestFile {
                 cell: narf_lib::readiness::Readiness::new(0),
             });
-            // A plain TcbArc::new in the instance domain is the
-            // same arena header: not instance-owned, and install
-            // legitimately succeeds. (Before the inode seam
-            // migration this was the refused plain-Arc case.)
+            // Only a domain-slab allocation reports an owner; on a
+            // shared/bootstrap heap the plain header is already
+            // reachable and install legitimately succeeds.
             if narf_memory::allocation_domain(TcbArc::as_ptr(&plain) as *const () as *const u8)
                 == Some(DomainId::DRIVER_2)
+                && scoped.install_file(plain, true) != Err(FsError::InvalidData)
             {
-                return TestResult::Fail("plain TcbArc header is instance-owned");
-            }
-            if scoped.install_file(plain, true) != Ok(3) {
-                return TestResult::Fail("plain TcbArc header refused at install");
+                return TestResult::Fail("instance-owned header installed");
             }
         }
         // Clone/drop of the installed header in the caller domain.

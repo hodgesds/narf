@@ -1047,7 +1047,7 @@ kernel_test_in!(
 /// has forgotten the node of that name, it gets another number, as libfuse gives
 /// it one.
 struct FuseServer {
-    conn: alloc::sync::Arc<narf_filesystem::fuse_conn::FuseConnection>,
+    conn: narf_lib::tcb_arena::TcbArc<narf_filesystem::fuse_conn::FuseConnection>,
     /// The type and permissions of `s`, 0 until it is made.
     mode: u32,
     nodeid: u64,
@@ -1159,7 +1159,6 @@ fn serve_fuse() {
 /// A socket has its node for as long as it is bound (`u->path`), also where the
 /// filesystem numbers a node anew once nobody has it.
 fn smoke_abi_path_search_socket_keeps_its_fuse_node() -> TestResult {
-    use alloc::sync::Arc;
     use core::sync::atomic::{AtomicBool, Ordering};
     use narf_filesystem::fuse::FUSE_ROOT_ID;
     use narf_filesystem::fuse_conn::{FuseConnection, FuseFs};
@@ -1168,9 +1167,9 @@ fn smoke_abi_path_search_socket_keeps_its_fuse_node() -> TestResult {
     static SERVES: AtomicBool = AtomicBool::new(false);
     const MOUNT: &str = "/pn";
     with_setup(|| {
-        let conn = Arc::new(FuseConnection::new());
+        let conn = narf_lib::tcb_arena::TcbArc::new(FuseConnection::new());
         *FUSE_SERVER.lock() = Some(FuseServer {
-            conn: Arc::clone(&conn),
+            conn: narf_lib::tcb_arena::TcbArc::clone(&conn),
             mode: 0,
             nodeid: FUSE_ROOT_ID,
             lookups: 0,

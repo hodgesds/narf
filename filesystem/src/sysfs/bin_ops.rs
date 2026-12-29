@@ -13,7 +13,6 @@
 //! layout every other projection shares.
 
 use alloc::sync::Arc;
-use alloc::sync::{Arc, Weak};
 use core::sync::atomic::Ordering;
 use narf_lib::tcb_arena::TcbVec;
 
@@ -67,15 +66,9 @@ type Entry = (TcbWeak<Kobject>, &'static str, BinOps);
 static OPS: IrqSafeSpinLock<TcbVec<Entry>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// Attach `ops` to attribute `name` of `kobj` (replacing earlier ones).
-pub fn set(kobj: &TcbArc<Kobject>, name: &'static str, ops: BinOps) {
-    let mut g = OPS.lock();
-    g.retain(|(k, n, _)| {
-        k.strong_count() > 0 && !(core::ptr::eq(k.as_ptr(), TcbArc::as_ptr(kobj)) && *n == name)
-    });
-    g.push((TcbArc::downgrade(kobj), name, ops));
 /// They run in the protection domain that is current here, as the
 /// attribute's other callbacks do.
-pub fn set(kobj: &Arc<Kobject>, name: &'static str, ops: BinOps) {
+pub fn set(kobj: &TcbArc<Kobject>, name: &'static str, ops: BinOps) {
     let ops = BinOps {
         read: ops
             .read
@@ -89,8 +82,9 @@ pub fn set(kobj: &Arc<Kobject>, name: &'static str, ops: BinOps) {
         }),
     };
     forget(|(k, n, _)| {
-        k.strong_count() == 0 || (core::ptr::eq(k.as_ptr(), Arc::as_ptr(kobj)) && *n == name)
-    OPS.lock().push((Arc::downgrade(kobj), name, ops));
+        k.strong_count() == 0 || (core::ptr::eq(k.as_ptr(), TcbArc::as_ptr(kobj)) && *n == name)
+    });
+    OPS.lock().push((TcbArc::downgrade(kobj), name, ops));
 }
 
 /// Drop the entries that are `gone`, each with the lock released: what a

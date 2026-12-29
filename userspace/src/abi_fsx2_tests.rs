@@ -2868,7 +2868,7 @@ fn smoke_abi_fsx2_mount_listings_print_linux_fs_types() -> TestResult {
         }
         let auth = bootstrap_mount_authority();
         let fuse = |subtype: &'static str| {
-            let conn = alloc::sync::Arc::new(narf_filesystem::fuse_conn::FuseConnection::new());
+            let conn = narf_lib::tcb_arena::TcbArc::new(narf_filesystem::fuse_conn::FuseConnection::new());
             narf_lib::tcb_arena::TcbArc::new(narf_filesystem::fuse_conn::FuseFs::new(subtype, conn))
                 as narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>
         };
@@ -3997,7 +3997,7 @@ fn smoke_abi_fsx2_statmount_reports_fs_type_and_subtype_apart() -> TestResult {
         }
         let auth = bootstrap_mount_authority();
         let fuse = |subtype: &'static str| {
-            let conn = alloc::sync::Arc::new(narf_filesystem::fuse_conn::FuseConnection::new());
+            let conn = narf_lib::tcb_arena::TcbArc::new(narf_filesystem::fuse_conn::FuseConnection::new());
             narf_lib::tcb_arena::TcbArc::new(narf_filesystem::fuse_conn::FuseFs::new(subtype, conn))
                 as narf_lib::tcb_arena::TcbArc<dyn narf_filesystem::FsInstance>
         };

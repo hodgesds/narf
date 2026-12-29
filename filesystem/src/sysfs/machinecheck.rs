@@ -11,7 +11,6 @@
 
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
 
 use narf_arch::x86_64::mce_core::{self as mce, BankError};
 

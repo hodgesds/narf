@@ -19,7 +19,6 @@
 //! by CPU, and the last unmap of a ring under `event->mmap_mutex`.
 
 use super::*;
-use alloc::sync::Arc;
 use narf_filesystem::{FileOps, MmapBacking, POLL_HUP, POLL_IN, POLL_RDNORM};
 use narf_lib::tcb_arena::TcbArc;
 use narf_linux_perf_uapi::{

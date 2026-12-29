@@ -29,7 +29,6 @@ use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::procfs::kallsyms::{kallsyms_show_value, CAP_SYSLOG};
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat};
-use narf_lib::tcb_arena::TcbArc;
 
 use crate::loader::Module;
 

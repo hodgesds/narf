@@ -1850,8 +1850,6 @@ fn smoke_sysfs_block_refresh_removes_stale_links() -> TestResult {
         crate::sysfs::refresh_block_devices();
         let replacement = canonical.get_child("smoke-refresh0").unwrap();
         if TcbArc::ptr_eq(&first, &replacement)
-            || first.attr_show("size").as_deref() != Some("0\n")
-        if Arc::ptr_eq(&first, &replacement)
             || first.attr_show_result("size") != Err(crate::FsError::NoDevice)
             || replacement.attr_show("size").as_deref() != Some("16\n")
             || replacement

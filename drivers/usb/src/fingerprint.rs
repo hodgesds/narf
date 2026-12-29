@@ -1229,7 +1229,7 @@ fn transport_for(dev: &FingerprintDevice) -> TcbArc<dyn FpTransport> {
     if let Some(t) = FP_TEST_TRANSPORT.lock().as_ref() {
         return t.clone();
     }
-    Arc::new(XhciFpTransport(dev.controller))
+    TcbArc::new(XhciFpTransport(dev.controller))
 }
 
 /// Devfs provider lookup: `/dev/fp<N>` resolves to the bound

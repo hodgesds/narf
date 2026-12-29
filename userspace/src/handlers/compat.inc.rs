@@ -6291,7 +6291,7 @@ pub(crate) fn read_linked_image(
 fn read_file_image(
     ops: TcbArc<dyn narf_filesystem::FileOps>,
     description: &crate::fd::OpenFileDescription,
-    run: Option<Arc<narf_filesystem::write_count::WriteCount>>,
+    run: Option<TcbArc<narf_filesystem::write_count::WriteCount>>,
     check: bool,
 ) -> Option<ExecOverride> {
     // Pin source and OFD together before a CLONE_FILES sibling may reuse fd.
@@ -11894,7 +11894,7 @@ fn executable_at(
 pub(crate) fn executable_running(
     ops: TcbArc<dyn narf_filesystem::FileOps>,
     path: &str,
-    run: Option<Arc<narf_filesystem::write_count::WriteCount>>,
+    run: Option<TcbArc<narf_filesystem::write_count::WriteCount>>,
 ) -> crate::proc_identity::ExecutableFile {
     let mount = match current_mount_namespace() {
         Some(ns) => ns.mount_reference_at(path),
@@ -11916,7 +11916,7 @@ fn opened_executable(
     path: &str,
     mount: Option<(u64, bool)>,
     active: Option<TcbArc<narf_filesystem::SuperActive>>,
-    run: Option<Arc<narf_filesystem::write_count::WriteCount>>,
+    run: Option<TcbArc<narf_filesystem::write_count::WriteCount>>,
 ) -> crate::proc_identity::ExecutableFile {
     use crate::fd::names;
     let (mount_id, mount_root) = mount.map_or((None, false), |(id, root)| (Some(id), root));

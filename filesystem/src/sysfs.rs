@@ -116,13 +116,13 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
-use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::cpumask::CpuMask;
@@ -825,7 +825,7 @@ impl Kobject {
         drop(children);
         child.close_files();
         if !child.drain() && !may_wait() {
-            UNSETTLED.lock().push(Arc::downgrade(&child));
+            UNSETTLED.lock().push(TcbArc::downgrade(&child));
         }
         drop(child);
         true
@@ -881,7 +881,7 @@ impl Kobject {
     /// of what the binary files hold, and take the files' pages from the programs
     /// that mapped them. False if a callback still runs, other than the caller's
     /// own.
-    fn drain(self: &Arc<Self>) -> bool {
+    fn drain(self: &TcbArc<Self>) -> bool {
         let mut over = true;
         let mut next = 0;
         loop {
@@ -904,7 +904,7 @@ impl Kobject {
     }
 
     /// Call `f` for each child, with no lock held.
-    fn for_children(&self, mut f: impl FnMut(&Arc<Kobject>)) {
+    fn for_children(&self, mut f: impl FnMut(&TcbArc<Kobject>)) {
         let mut next = 0;
         loop {
             let child = self.children.lock().get(next).cloned();
@@ -1108,7 +1108,7 @@ impl Kobject {
 
 /// Directories that were removed where nobody could wait for their callbacks.
 /// Whoever runs one keeps the directory alive.
-static UNSETTLED: IrqSafeSpinLock<TcbVec<Weak<Kobject>>> = IrqSafeSpinLock::new(TcbVec::new());
+static UNSETTLED: IrqSafeSpinLock<TcbVec<TcbWeak<Kobject>>> = IrqSafeSpinLock::new(TcbVec::new());
 
 /// For a caller that removes directories with a lock held, which does not wait
 /// for their callbacks ([`Kobject::remove_child`]). Make one before the lock is

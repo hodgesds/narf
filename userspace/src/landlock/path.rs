@@ -16,7 +16,6 @@
 //! it is made again, and in the end the request is refused.
 
 use alloc::string::String;
-use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_filesystem::{

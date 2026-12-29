@@ -195,7 +195,6 @@ impl NativeEnvironment {
             io.read8(wow::REG_MCUTST_WOWLAN)
                 .map_err(prepare::Error::Access)?,
         );
-        if let Some(device) = self.device.lock().as_ref().and_then(TcbWeak::upgrade) {
         let device = self.device.lock().upgrade();
         if let Some(device) = device {
             *device.lifecycle.wakeup.lock() = Some(reason);

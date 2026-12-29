@@ -6,7 +6,6 @@
 //! /usr/src/linux/sound/core/{pcm_native,pcm_lib,control}.c; numeric values
 //! come from /usr/src/linux/include/uapi/asm-generic/{errno-base,errno}.h.
 use crate::abi_test_support::*;
-use alloc::sync::Arc;
 use narf_filesystem::{FileOps, FsInstance};
 use narf_lib::tcb_arena::TcbArc;
 

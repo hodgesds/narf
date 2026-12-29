@@ -1016,7 +1016,7 @@ fn tcp_e2e_driver_domain() -> Result<(), &'static str> {
     }
     let server = accept_one(listener)?;
     let child = lookup_tcb(server).ok_or("the accepted connection is gone")?;
-    if is_drivers(alloc::sync::Arc::as_ptr(&child).cast()) {
+    if is_drivers(narf_lib::tcb_arena::TcbArc::as_ptr(&child).cast()) {
         return Err("the accepted connection is the driver's memory");
     }
     drop(child);
