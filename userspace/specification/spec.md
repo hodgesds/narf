@@ -5276,7 +5276,8 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
   `MSG_PEEK` too, drops wrong ones and gives the next that is right (`udp_recvmsg`,
   `udpv6_recvmsg`). So do `SIOCINQ` and, for a socket without `O_NONBLOCK`, `poll`
   (`first_packet_length`), which count them for UDP of IPv4. For a socket with a filter it is
-  looked at on arrival.
+  looked at on arrival. One without a checksum over IPv6 is for a socket with
+  `UDP_NO_CHECK6_RX` (`UdpSum::Missing`).
 - Receive-side socket selection is `__udp4_lib_lookup`: exact-address sockets
   before wildcard ones, connected sockets only for their peer and outranking
   unconnected ones, device-bound sockets only for their device, ties to the

@@ -255,3 +255,33 @@ fn a_filter_wants_the_checksum_on_arrival() -> TestResult {
     })
 }
 kernel_test_in!("userspace/udp_rcv", a_filter_wants_the_checksum_on_arrival);
+
+/// `udpv6_rcv`: a datagram over IPv6 without a checksum is for a socket with
+/// `UDP_NO_CHECK6_RX`, and counts as a wrong one at another.
+fn a_datagram_without_a_checksum_has_to_be_asked_for() -> TestResult {
+    with_each(32_001, |kind, socket, port| {
+        if !kind.1 {
+            return Ok(());
+        }
+        let meta = RxIpMeta {
+            ttl: 64,
+            sum: UdpSum::Missing,
+            ..Default::default()
+        };
+        let arrives =
+            || deliver_wire_datagram(0, &PEER6, PEER_PORT, &LOOPBACK6, port, RIGHT, 0, meta);
+        let start = errors();
+        if !arrives() || errors() != [start[0], start[1] + 1] || charged(socket) != 0 {
+            return Err("a datagram without a checksum is not refused");
+        }
+        socket.options.lock().ext.udp_no_check6_rx = true;
+        if !arrives() || is_empty(socket) || errors() != [start[0], start[1] + 1] {
+            return Err("UDP_NO_CHECK6_RX does not let it in");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "userspace/udp_rcv",
+    a_datagram_without_a_checksum_has_to_be_asked_for
+);

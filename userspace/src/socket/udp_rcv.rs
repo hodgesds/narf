@@ -53,17 +53,23 @@ pub(super) fn take_wrong<P: Queued>(inbox: &mut VecDeque<P>, rmem: &mut UdpRmem)
 
 impl SocketFile {
     /// Whether a datagram may be queued whose checksum is `sum`: a socket filter sees only
-    /// right ones (`udp_queue_rcv_one_skb`, `udpv6_queue_rcv_one_skb`). `ipv6` is whether it
-    /// came over IPv6.
+    /// right ones (`udp_queue_rcv_one_skb`, `udpv6_queue_rcv_one_skb`), and one without any is
+    /// for `UDP_NO_CHECK6_RX` (`udpv6_rcv`). `ipv6` is whether it came over IPv6.
     pub(super) fn takes_sum(&self, sum: &mut UdpSum, payload: &[u8], ipv6: bool) -> bool {
         if *sum == UdpSum::Right {
             return true;
         }
-        let filtered = {
+        let (filtered, no_check6) = {
             let options = self.options.lock();
-            options.bpf_filter.is_some() || options.classic_filter.is_some()
+            let filtered = options.bpf_filter.is_some() || options.classic_filter.is_some();
+            (filtered, options.ext.udp_no_check6_rx)
         };
-        if !filtered || sum.is_right(payload) {
+        if *sum == UdpSum::Missing && no_check6 {
+            // `udp_get_no_check6_rx`.
+            *sum = UdpSum::Right;
+            return true;
+        }
+        if !filtered && *sum != UdpSum::Missing || sum.is_right(payload) {
             return true;
         }
         checksum_is_wrong(self.net_ns_id(), ipv6);

@@ -34,6 +34,9 @@ pub enum UdpSum {
     Right,
     /// Nobody has looked at it. The sum of the pseudo-header and of the UDP header.
     Unknown(u16),
+    /// There is none, though the datagram came over IPv6. Only a socket with
+    /// `UDP_NO_CHECK6_RX` takes it (RFC 6935).
+    Missing,
 }
 
 impl UdpSum {
@@ -48,13 +51,17 @@ impl UdpSum {
     /// `udp_lib_checksum_complete`, the other way round: whether the checksum of the datagram
     /// with this `payload` is right. That it is so is remembered.
     pub fn is_right(&mut self, payload: &[u8]) -> bool {
-        if let Self::Unknown(rest) = *self {
-            if ones_complement_add(rest, ones_complement_sum(payload)) != 0xffff {
-                return false;
+        let right = match *self {
+            Self::Right => true,
+            Self::Unknown(rest) => {
+                ones_complement_add(rest, ones_complement_sum(payload)) == 0xffff
             }
+            Self::Missing => false,
+        };
+        if right {
             *self = Self::Right;
         }
-        true
+        right
     }
 }
 

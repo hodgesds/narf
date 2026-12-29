@@ -3458,11 +3458,10 @@ fn handle_udp6(
         counters.udp(Udp6::InErrors);
         true
     };
-    // Unlike IPv4, a zero UDP checksum is forbidden for IPv6 (RFC 8200 §8.1).
-    // `udp6_csum_init`: `CHECKSUM_UNNECESSARY` skips the verification, not
-    // the zero-checksum refusal (`udp6_csum_zero_error` runs first).
+    // `udp6_csum_init`. Unlike over IPv4 a datagram without a checksum is for a socket that
+    // asks for such ones alone (RFC 8200 §8.1), whatever the device says of it.
     let sum = if datagram[6..8] == [0, 0] {
-        None
+        Some(UdpSum::Missing)
     } else if err_ctx.csum_unnecessary {
         Some(UdpSum::Right)
     } else {

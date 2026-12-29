@@ -1626,7 +1626,12 @@ pub(super) fn deliver_wire(
         if in_ifindex != 0 && !hears() {
             return false;
         }
-        copies6(&arrival)
+        let mut targets = copies6(&arrival);
+        if meta.sum == UdpSum::Missing {
+            // `__udp6_lib_mcast_deliver`: the others do not count it either.
+            targets.retain(|target| target.options.lock().ext.udp_no_check6_rx);
+        }
+        targets
     } else {
         Vec::from_iter(lookup6(&arrival, Some((meta, payload))))
     };
