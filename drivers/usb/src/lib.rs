@@ -115,6 +115,8 @@ pub mod xpad;
 mod e2e_tests;
 #[cfg(test)]
 mod host_test_shims;
+#[cfg(any(feature = "kernel-test", target_arch = "x86_64"))]
+mod ioctl_fixture;
 mod tests;
 
 /// Stage::Subsys initcalls for this driver crate.

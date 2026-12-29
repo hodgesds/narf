@@ -624,7 +624,7 @@ kernel_test_in!(
 /// refused transfer fails the ioctl, and the stream starts once the camera
 /// is committed to it.
 fn smoke_module_video_control_relay_and_start() -> TestResult {
-    use crate::tests::{fixture_eno, fixture_ioc, FixtureCtx, FixtureEvents, FIXTURE_ARG};
+    use crate::ioctl_fixture::{fixture_eno, fixture_ioc, FixtureCtx, FixtureEvents, FIXTURE_ARG};
     use core::future::Future;
     use core::task::{Context, Poll, Waker};
     use narf_lib::sync::IrqSafeSpinLock;

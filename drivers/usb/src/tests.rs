@@ -11058,65 +11058,7 @@ fn uvc_fixture_frame_packets() -> Vec<Vec<u8>> {
 
 // ── Fixture ioctl plumbing (mirrors the video crate's v4l2 mock) ────
 
-pub(crate) const FIXTURE_ARG: u64 = 512;
-
-pub(crate) fn fixture_eno(e: i64) -> u64 {
-    (-e) as u64
-}
-
-pub(crate) fn fixture_ioc(dir: u32, nr: u32, size: u32) -> u32 {
-    (dir << 30) | (size << 16) | ((b'V' as u32) << 8) | nr
-}
-
-pub(crate) struct FixtureCtx {
-    mem: IrqSafeSpinLock<Vec<u8>>,
-}
-
-impl FixtureCtx {
-    pub(crate) fn new() -> Self {
-        Self {
-            mem: IrqSafeSpinLock::new(alloc::vec![0u8; 8192]),
-        }
-    }
-    pub(crate) fn put_u32(&self, off: usize, v: u32) {
-        self.mem.lock()[FIXTURE_ARG as usize + off..FIXTURE_ARG as usize + off + 4]
-            .copy_from_slice(&v.to_ne_bytes());
-    }
-    pub(crate) fn put_i32(&self, off: usize, v: i32) {
-        self.put_u32(off, v as u32);
-    }
-    fn get_u32(&self, off: usize) -> u32 {
-        let m = self.mem.lock();
-        let a = FIXTURE_ARG as usize + off;
-        u32::from_ne_bytes([m[a], m[a + 1], m[a + 2], m[a + 3]])
-    }
-    pub(crate) fn get_i32(&self, off: usize) -> i32 {
-        self.get_u32(off) as i32
-    }
-}
-
-impl narf_filesystem::IoctlContext for FixtureCtx {
-    fn read(&self, a: u64, b: &mut [u8]) -> Result<(), narf_filesystem::FsError> {
-        let m = self.mem.lock();
-        let a = a as usize;
-        b.copy_from_slice(
-            m.get(a..a + b.len())
-                .ok_or(narf_filesystem::FsError::BadAddress)?,
-        );
-        Ok(())
-    }
-    fn write(&self, a: u64, b: &[u8]) -> Result<(), narf_filesystem::FsError> {
-        let mut m = self.mem.lock();
-        let a = a as usize;
-        m.get_mut(a..a + b.len())
-            .ok_or(narf_filesystem::FsError::BadAddress)?
-            .copy_from_slice(b);
-        Ok(())
-    }
-    fn nonblocking(&self) -> bool {
-        true
-    }
-}
+use crate::ioctl_fixture::{fixture_eno, fixture_ioc, FixtureCtx, FixtureEvents, FIXTURE_ARG};
 
 /// Poll a future once with a no-op waker.
 fn fixture_poll<F: Future>(fut: Pin<&mut F>) -> Poll<F::Output> {
@@ -11149,7 +11091,6 @@ fn fixture_drive<F: Future>(fut: F) -> Option<F::Output> {
 }
 
 type FixtureDevice = Arc<IrqSafeSpinLock<narf_drivers_video::devfs_bridge::VideoDevice>>;
-pub(crate) type FixtureEvents = Arc<IrqSafeSpinLock<narf_drivers_video::v4l2_ioctl::FdEvents>>;
 
 fn fixture_ioctl(
     dev: &FixtureDevice,
