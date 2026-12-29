@@ -62,8 +62,11 @@ pub const ASSUMED_MTU: u16 = 1500;
 /// Default MSS announced if nothing else is known.
 pub const DEFAULT_MSS: u16 = ASSUMED_MTU - 40;
 
-/// Floor on the MSS we'll accept (RFC 9293 §3.7.1).
-pub const MIN_MSS: u16 = 536;
+/// `TCP_MSS_DEFAULT`: what a SYN without the option stands for (RFC 9293 §3.7.1).
+pub const DEFAULT_PEER_MSS: u16 = 536;
+/// `TCP_MIN_MSS`: the least that a socket may announce (`TCP_MAXSEG`,
+/// `RTAX_ADVMSS`). How small a segment to the peer may be is `tcp_min_snd_mss`.
+pub const TCP_MIN_MSS: u16 = 88;
 
 /// Options parsed out of an incoming segment. `None` means the
 /// option was not present.
@@ -88,8 +91,11 @@ impl ParsedOptions {
         let mut sack_idx = 0;
         for opt in iter_options(raw) {
             match opt {
+                // 0 is as if there was none. How small a segment may be is
+                // `tcp_min_snd_mss`.
+                TcpOption::Mss(0) => {}
                 TcpOption::Mss(m) => {
-                    out.mss = Some(m.max(MIN_MSS));
+                    out.mss = Some(m);
                 }
                 TcpOption::WindowScale(s) => {
                     out.wscale = Some(s.min(14));
@@ -138,8 +144,11 @@ pub struct OptionsState {
     /// path). 0 ⇒ use DEFAULT_MSS.
     pub peer_mss: u16,
     /// MSS *we* announced on the SYN (peer applies it on the send
-    /// path that flows toward us).
+    /// path that flows toward us): `tp->advmss`.
     pub our_mss: u16,
+    /// `rx_opt.user_mss` (`TCP_MAXSEG`): the most that either end sends the
+    /// other, 0 for what the way takes.
+    pub user_mss: u16,
     /// Window-scale shift we advertised — applied to every
     /// receive-window value we send.
     pub our_wscale: u8,
@@ -196,6 +205,7 @@ impl OptionsState {
         Self {
             peer_mss: DEFAULT_MSS,
             our_mss: DEFAULT_MSS,
+            user_mss: 0,
             our_wscale: DEFAULT_WSCALE,
             peer_wscale: 0,
             wscale_active: false,
@@ -232,9 +242,12 @@ impl OptionsState {
         // the peer cannot switch back on something this host disabled.
         let (ws_ok, ts_ok, sack_ok) = ctl.options();
         if let Some(m) = peer.mss {
-            // RFC 9293 §3.7.1: use the *lower* of the two MSS so a
-            // small-MSS link in the path doesn't fragment.
-            self.peer_mss = m.min(self.our_mss).max(MIN_MSS);
+            // `tcp_parse_options`: what our socket asked for bounds it, what our device
+            // takes does not (that is in the MTU of the way).
+            self.peer_mss = match self.user_mss {
+                0 => m,
+                own => m.min(own),
+            };
         }
         if let (Some(ws), true) = (peer.wscale, ws_ok) {
             self.peer_wscale = ws;
@@ -539,7 +552,7 @@ mod tests {
 
     fn negotiate_picks_lower_mss() -> narf_kernel_test::TestResult {
         let mut state = OptionsState::new();
-        state.our_mss = 1460;
+        state.user_mss = 1460;
         let peer = ParsedOptions {
             mss: Some(536),
             ..Default::default()

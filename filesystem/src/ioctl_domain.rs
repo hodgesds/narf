@@ -320,6 +320,9 @@ impl IoctlContext for ScopedIoctlContext<'_> {
     fn nonblocking(&self) -> bool {
         self.service(|inner| inner.nonblocking())
     }
+    fn in_compat_syscall(&self) -> bool {
+        self.service(|inner| inner.in_compat_syscall())
+    }
     fn writable(&self) -> bool {
         self.service(|inner| inner.writable())
     }

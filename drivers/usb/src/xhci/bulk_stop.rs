@@ -39,7 +39,8 @@ impl Plan {
     ) -> Result<Self, Error> {
         if ring == 0
             || ring & 15 != 0
-            || !(2..=256).contains(&entries)
+            // A segment has no more than 64 KiB (xHCI 1.2 §4.9).
+            || !(2..=4096).contains(&entries)
             || enqueue >= entries
             || cycle > 1
             || ring.checked_add(entries as u64 * 16).is_none()
