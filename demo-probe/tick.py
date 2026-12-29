@@ -54,8 +54,8 @@ for shift in shifts.split(","):
     if syms:
         send("while :; do :; done &\n"); time.sleep(1)
         leaf, inside, kernel_n, n = collections.Counter(), collections.Counter(), 0, 0
-        end = time.monotonic() + 60
-        while time.monotonic() < end and n < 1500:
+        end = time.monotonic() + 240
+        while time.monotonic() < end and n < 4000:
             mon("stop"); r = mon("info registers"); n += 1
             rip = int(re.search(r"RIP=([0-9a-f]+)", r)[1], 16); rbp = int(re.search(r"RBP=([0-9a-f]+)", r)[1], 16)
             if int(re.search(r"CPL=(\d)", r)[1]) == 0:
@@ -72,5 +72,5 @@ for shift in shifts.split(","):
         print(label, f"busy loop: {n} samples, {100 * kernel_n / n:.0f} % in the kernel")
         for title, c in (("self", leaf), ("with callees", inside)):
             print("  --", title)
-            for f, k in c.most_common(45): print(f"  {100 * k / n:5.1f} %  {f[-130:]}")
+            for f, k in c.most_common(60): print(f"  {100 * k / n:5.1f} %  {f[-130:]}")
     q.kill(); q.wait()

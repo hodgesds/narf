@@ -3,7 +3,7 @@ name: demo-tick
 on:
   push:
     branches: [claude/project-thread-b1tekw]
-    paths: ["demo-probe/**"]
+    paths: ["demo-probe/speed.py"]
 permissions:
   contents: read
   actions: read
