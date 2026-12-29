@@ -1195,6 +1195,7 @@ impl PacketSock {
             priority,
             rx_queue: None,
             edt_ns: 0,
+            ..Default::default()
         };
         // A timed frame also carries the priority for drivers that map it
         // to a queue themselves.

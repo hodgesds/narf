@@ -30,6 +30,7 @@ use alloc::vec::Vec;
 
 use crate::iface::flags::LinkFlags;
 use crate::netlink_dump::NoSocket;
+use crate::route::metrics::{Metric, Metrics};
 
 // ── netlink message header (struct nlmsghdr) ────────────────────────────
 
@@ -173,6 +174,7 @@ pub const RTA_OIF: u16 = 4;
 pub const RTA_GATEWAY: u16 = 5;
 pub const RTA_PRIORITY: u16 = 6;
 pub const RTA_PREFSRC: u16 = 7;
+pub(crate) const RTA_METRICS: u16 = 8;
 pub const RTA_TABLE: u16 = 15;
 
 pub const NDA_DST: u16 = 1;
@@ -318,7 +320,7 @@ pub fn parse_hdr(buf: &[u8]) -> Option<NlMsgHdr> {
 /// Append one `rtattr` (type + payload) to `body`, aligned to `RTA_ALIGNTO`.
 /// `struct rtattr` is `rta_len(u16) rta_type(u16)` then payload; `rta_len`
 /// counts the 4-byte header + payload (NOT the alignment padding).
-fn push_rtattr(body: &mut Vec<u8>, rta_type: u16, payload: &[u8]) {
+pub(crate) fn push_rtattr(body: &mut Vec<u8>, rta_type: u16, payload: &[u8]) {
     let rta_len = (4 + payload.len()) as u16;
     body.extend_from_slice(&rta_len.to_le_bytes());
     body.extend_from_slice(&rta_type.to_le_bytes());
@@ -769,6 +771,7 @@ fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u
     if route.metric != 0 {
         push_rtattr(&mut body, RTA_PRIORITY, &route.metric.to_le_bytes());
     }
+    alias.metrics.get().push(&mut body);
     if let Some(src) = route.src_hint {
         push_rtattr(&mut body, RTA_PREFSRC, &src.0);
     }
@@ -783,7 +786,8 @@ struct Node6<'a> {
     /// `rtm_type`.
     kind: u8,
     rtm_flags: u32,
-    /// The MTU of the route itself, if it has one.
+    /// RTA_METRICS, the MTU in it `mtu` if that is given.
+    metrics: Metrics,
     mtu: Option<u32>,
     /// One route, or those that share its packets.
     hops: &'a [Hop6<'a>],
@@ -806,13 +810,12 @@ fn build_route_v6(node: &Node6<'_>, seq: u32, pid: u32) -> Vec<u8> {
         table,
         kind,
         rtm_flags,
+        mut metrics,
         mtu,
         hops,
         packets,
     } = node;
     let (route, ifindex) = (hops[0].route, hops[0].ifindex);
-    const RTA_METRICS: u16 = 8;
-    const RTAX_MTU: u16 = 2;
     let mut body = Vec::new();
     body.push(AF_INET6);
     let (dst_len, src_len) = packets.map_or((route.prefix_len, 0), |_| (128, 128));
@@ -837,10 +840,9 @@ fn build_route_v6(node: &Node6<'_>, seq: u32, pid: u32) -> Vec<u8> {
         push_rtattr(&mut body, RTA_DST, &route.prefix);
     }
     if let Some(mtu) = mtu {
-        let mut metrics = Vec::new();
-        push_rtattr(&mut metrics, RTAX_MTU, &mtu.to_ne_bytes());
-        push_rtattr(&mut body, RTA_METRICS, &metrics);
+        metrics.set(Metric::Mtu, mtu);
     }
+    metrics.push(&mut body);
     if hops.len() == 1 {
         push_rtattr(&mut body, RTA_OIF, &ifindex.to_ne_bytes());
         if let Some(gateway) = route.gateway {
@@ -1586,6 +1588,7 @@ struct ClonedRoute {
     src: Option<[u8; 4]>,
     prefsrc: [u8; 4],
     gateway: Option<[u8; 4]>,
+    metrics: Metrics,
     oif: u32,
     /// The device that the packets came in from, for an input route.
     iif: Option<u32>,
@@ -1595,6 +1598,8 @@ struct ClonedRoute {
     mark: u32,
     /// As the reader numbers it.
     uid: Option<u32>,
+    /// What an ICMP error said of the way.
+    known: Option<crate::ip_pmtu::PathMtu>,
 }
 
 /// What an RTM_GETROUTE asks for.
@@ -1699,6 +1704,7 @@ fn getroute(
         src,
         prefsrc: src.unwrap_or([0; 4]),
         gateway: None,
+        metrics: Metrics::default(),
         oif: 1,
         iif: from.map(|_| ask.iif),
         table: crate::route::TABLE_LOCAL,
@@ -1706,6 +1712,7 @@ fn getroute(
         tos,
         mark: by.mark,
         uid,
+        known: None,
     };
     // `ip_route_output_key_hash_rcu`: no destination is the loopback address
     // (`fl4->daddr = fl4->saddr = htonl(INADDR_LOOPBACK)`), a local route.
@@ -1741,10 +1748,11 @@ fn getroute(
         flow.uid = 0;
     }
     let result = crate::route::route_output(&flow).map_err(crate::route::no_route_errno)?;
+    // None for a destination that is only taken to be on the link.
+    let alias = crate::route::lookup_raw(&flow);
     let table = match ask.flags & RTM_F_LOOKUP_TABLE {
         0 => crate::route::TABLE_MAIN,
-        // None for a destination that is only taken to be on the link.
-        _ => crate::route::lookup_raw(&flow).map_or(0, |alias| alias.route.table),
+        _ => alias.as_ref().map_or(0, |alias| alias.route.table),
     };
     let oif = links
         .iter()
@@ -1754,9 +1762,11 @@ fn getroute(
     Ok(ClonedRoute {
         prefsrc: src.unwrap_or(result.src.0),
         gateway: result.gateway.map(|g| g.0),
+        metrics: alias.map(|alias| alias.metrics.get()).unwrap_or_default(),
         oif,
         table,
         rtn_type: RTN_UNICAST,
+        known: crate::ip_pmtu::known(net_ns_id, dst.0),
         ..shown
     })
 }
@@ -1764,10 +1774,9 @@ fn getroute(
 /// `rt_fill_info` for an output route: rtm_dst_len 32, RTPROT_UNSPEC,
 /// RT_SCOPE_UNIVERSE, RTM_F_CLONED; RTA_TABLE, RTA_DST, [RTA_SRC], RTA_OIF,
 /// RTA_PREFSRC (unless the query fixed the source, or for an input route),
-/// [RTA_GATEWAY], [RTA_MARK], [RTA_UID], [RTA_IIF] and RTA_CACHEINFO, in that
-/// order.
+/// [RTA_GATEWAY], [RTA_METRICS], [RTA_MARK], [RTA_UID], [RTA_IIF] and
+/// RTA_CACHEINFO, in that order.
 fn build_cloned_route(route: &ClonedRoute, seq: u32, pid: u32) -> Vec<u8> {
-    const RTA_CACHEINFO: u16 = 12;
     const RTM_F_CLONED: u32 = 0x200;
     let mut body = Vec::new();
     body.push(AF_INET);
@@ -1791,6 +1800,7 @@ fn build_cloned_route(route: &ClonedRoute, seq: u32, pid: u32) -> Vec<u8> {
     if let Some(gateway) = route.gateway {
         push_rtattr(&mut body, RTA_GATEWAY, &gateway);
     }
+    cached4::with_known(route.metrics, route.known.as_ref()).push(&mut body);
     const RTA_MARK: u16 = 16;
     const RTA_UID: u16 = 25;
     if route.mark != 0 {
@@ -1802,8 +1812,7 @@ fn build_cloned_route(route: &ClonedRoute, seq: u32, pid: u32) -> Vec<u8> {
     if let Some(iif) = route.iif {
         push_rtattr(&mut body, RTA_IIF, &iif.to_ne_bytes());
     }
-    // `rtnl_put_cacheinfo`: struct rta_cacheinfo, nothing expiring.
-    push_rtattr(&mut body, RTA_CACHEINFO, &[0u8; 32]);
+    cached4::push_cacheinfo(&mut body, route.known.as_ref());
     frame_message(RTM_NEWROUTE, 0, seq, pid, &body)
 }
 
@@ -1938,6 +1947,12 @@ fn complete_addr_notification(message: &mut Vec<u8>) {
     }
     let len = message.len() as u32;
     message[0..4].copy_from_slice(&len.to_ne_bytes());
+}
+
+/// `ip_fib_metrics_init`: the metrics that an RTM_NEWROUTE gives its route.
+fn asked_metrics(request: &[u8], msg: &mut Option<&'static str>) -> Result<Metrics, i32> {
+    let raw = find_attr(request, 12, RTA_METRICS);
+    raw.map_or(Ok(Metrics::default()), |raw| Metrics::parse(raw, msg))
 }
 
 pub(crate) fn find_attr(request: &[u8], fixed_len: usize, kind: u16) -> Option<&[u8]> {
@@ -3900,6 +3915,7 @@ fn apply_mutation(
                     metric,
                     protocol,
                     pref,
+                    metrics: asked_metrics(request, msg)?,
                 };
                 let refuses = next_hop::check_type6(&mut route, msg)?;
                 if let Some(raw) = multipath::attr(request) {
@@ -3912,9 +3928,14 @@ fn apply_mutation(
                     }
                     let entry = route.out_of(alloc::string::String::from("lo"));
                     let net_ns_id = authority.net_ns_id;
-                    let (table, kind) = (route.table, route.kind);
-                    crate::ipv6::route::insert_in(
-                        net_ns_id, table, kind, 1, entry, hdr.flags, true,
+                    let share = crate::ipv6::route::Share {
+                        kind: route.kind,
+                        weight: 1,
+                        metrics: route.metrics,
+                    };
+                    let table = route.table;
+                    crate::ipv6::route::insert_share_in(
+                        net_ns_id, table, share, entry, hdr.flags, true,
                     )?;
                     done("lo");
                     return Ok(());
@@ -3985,6 +4006,7 @@ fn apply_mutation(
                     let hops = multipath::named4(net_ns_id, request, msg)?;
                     let which = crate::route::RouteMatch {
                         hops: &hops,
+                        metrics: find_attr(request, 12, RTA_METRICS),
                         ..key.of_device(oif)
                     };
                     let prefix = key.prefix();
@@ -4040,6 +4062,7 @@ fn apply_mutation(
                 protocol,
                 tos,
                 onlink,
+                metrics: asked_metrics(request, msg)?,
             };
             let several = multipath::attr(request);
             let has_hops = oif.is_some() || several.is_some();
@@ -4660,6 +4683,7 @@ pub(crate) fn rtmsg_routes6(net_ns_id: u64, msg_type: u16, groups: &[crate::ipv6
             table: group.table,
             kind: group.kind,
             rtm_flags: 0,
+            metrics: group.metrics,
             mtu: None,
             hops: &hops,
             packets: None,
@@ -4871,6 +4895,7 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
 
 #[path = "netlink_route/bridge.rs"]
 pub(crate) mod bridge;
+mod cached4;
 #[path = "netlink_route/devices.rs"]
 mod devices;
 #[path = "netlink_route/dump.rs"]
@@ -4901,7 +4926,11 @@ pub(crate) mod link_event_tests;
 mod tests;
 
 #[cfg(any(test, feature = "kernel-test"))]
+mod cached4_tests;
+#[cfg(any(test, feature = "kernel-test"))]
 mod dump_tests;
+#[cfg(any(test, feature = "kernel-test"))]
+mod metrics_tests;
 #[cfg(any(test, feature = "kernel-test"))]
 mod multipath_tests;
 #[cfg(any(test, feature = "kernel-test"))]

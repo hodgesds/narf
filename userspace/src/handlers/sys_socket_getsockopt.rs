@@ -36,7 +36,7 @@ pub(crate) fn sys_socket_getsockopt(ctx: &mut dyn TrapContext) {
     // `do_ipv6_getsockopt` never rejects a negative optlen: its int options
     // copy `min_t(unsigned int, sizeof(int), len)`, i.e. 4 bytes.
     if in_len_signed < 0
-        && sock.family() == crate::socket::AF_INET6
+        && sock.domain == crate::socket::AF_INET6
         && level == crate::socket::IPPROTO_IPV6
     {
         in_len_signed = 4;
@@ -102,6 +102,20 @@ pub(crate) fn sys_socket_getsockopt(ctx: &mut dyn TrapContext) {
             peer_pidfd(&sock, val_ptr, len_ptr, in_len) as u64,
         ));
         return;
+    }
+    // `getorigdst` copies the whole address and does not touch the length.
+    if name == crate::socket::SO_ORIGINAL_DST {
+        if let Some(found) = sock.original_dst(level, in_len) {
+            ctx.set_return(match found {
+                // SAFETY: copy_to_user range-validates the user address and brackets SMAP.
+                Ok(addr) => match unsafe { copy_to_user(val_ptr, &addr) } {
+                    Ok(_) => SyscallReturn::ok(0),
+                    Err(_) => errno_ret(EFAULT),
+                },
+                Err(e) => SyscallReturn::ok((-i64::from(e.errno())) as u64),
+            });
+            return;
+        }
     }
     // Every option handler copies at most `min(len, sizeof(value))` bytes, so
     // the kernel staging buffer never needs to exceed the largest value NARF

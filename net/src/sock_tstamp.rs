@@ -583,11 +583,20 @@ pub fn sock_tx_flags(tsflags: u32) -> u8 {
 
 // ── a send's request ────────────────────────────────────────────────
 
-/// `tcp_get_timestamping_opt_stats(sk, ..)`: the blob a TCP socket's
+/// What the statistics of a report say of its packets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reported {
+    /// `orig_skb->skb_mstamp_ns`: when the segment was to leave, by `CLOCK_MONOTONIC`.
+    pub edt_ns: u64,
+    /// `tcp_skb_ttl_or_hop_limit(ack_skb)`: what the ACK had left, in the report about it.
+    pub ack_ttl: Option<u8>,
+}
+
+/// `tcp_get_timestamping_opt_stats(sk, orig_skb, ack_skb)`: the blob a TCP socket's
 /// `SOF_TIMESTAMPING_OPT_STATS` report carries, read when the report is
 /// made.
 #[derive(Clone)]
-pub struct StatsFn(pub Arc<dyn Fn() -> Vec<u8> + Send + Sync>);
+pub struct StatsFn(pub Arc<dyn Fn(Reported) -> Vec<u8> + Send + Sync>);
 
 impl core::fmt::Debug for StatsFn {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -606,6 +615,8 @@ pub struct TxReq {
     ack: bool,
     tskey: u32,
     stats: Option<StatsFn>,
+    /// `skb->skb_mstamp_ns` of the last transmission.
+    edt_ns: u64,
 }
 
 impl TxReq {
@@ -634,6 +645,7 @@ impl TxReq {
             ack: false,
             tskey,
             stats: None,
+            edt_ns: 0,
         })
     }
 
@@ -662,6 +674,7 @@ impl TxReq {
             ack: false,
             tskey,
             stats: None,
+            edt_ns: 0,
         })
     }
 
@@ -695,6 +708,7 @@ impl TxReq {
             ack,
             tskey,
             stats: None,
+            edt_ns: 0,
         })
     }
 
@@ -703,6 +717,11 @@ impl TxReq {
     pub fn with_stats(mut self, stats: StatsFn) -> Self {
         self.stats = Some(stats);
         self
+    }
+
+    /// `skb_set_delivery_time`: the segment is to leave at `edt_ns`.
+    pub fn leaves_at(&mut self, edt_ns: u64) {
+        self.edt_ns = edt_ns;
     }
 
     /// Two requests on one skb (`tcp_tx_timestamp` on a tail skb that
@@ -808,6 +827,10 @@ impl TxReq {
             tx_flags: self.tx_flags,
             tskey: self.tskey,
             stats: self.stats.clone(),
+            reported: Reported {
+                edt_ns: self.edt_ns,
+                ack_ttl: None,
+            },
             data,
             ifindex: dev.ifindex,
             hatype: dev.hatype,
@@ -937,6 +960,7 @@ pub struct TxSkbClone {
     tx_flags: u8,
     tskey: u32,
     stats: Option<StatsFn>,
+    reported: Reported,
     data: Vec<u8>,
     dev_name: String,
     ifindex: u32,
@@ -981,7 +1005,7 @@ impl TxSkbClone {
             let data = match &self.stats {
                 Some(stats) if tsflags & SOF_TIMESTAMPING_OPT_STATS != 0 && self.sk.is_tcp() => {
                     opt_stats = true;
-                    (stats.0)()
+                    (stats.0)(self.reported)
                 }
                 _ => Vec::new(),
             };
@@ -1210,8 +1234,8 @@ pub struct TcpTsMark {
 /// `__skb_tstamp_tx(skb, ack_skb, NULL, sk, SCM_TSTAMP_ACK)` for a mark
 /// whose key the cumulative ACK just covered. Call it without the
 /// connection's lock: the report reaches the socket, and the statistics
-/// source takes the lock itself.
-pub fn tcp_ack_tstamp(mark: &TcpTsMark) {
+/// source takes the lock itself. `ttl` is the TTL or hop limit of the ACK.
+pub fn tcp_ack_tstamp(mark: &TcpTsMark, ttl: u8) {
     if !mark.req.ack {
         return;
     }
@@ -1220,6 +1244,10 @@ pub fn tcp_ack_tstamp(mark: &TcpTsMark) {
         tx_flags: mark.req.tx_flags,
         tskey: mark.req.tskey,
         stats: mark.req.stats.clone(),
+        reported: Reported {
+            edt_ns: mark.req.edt_ns,
+            ack_ttl: Some(ttl),
+        },
         data: mark.payload.clone(),
         dev_name: String::new(),
         ifindex: 0,

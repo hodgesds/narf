@@ -305,9 +305,8 @@ impl SkMem {
         }
     }
 
-    /// The socket is closed, and only its connection goes on (TIME-WAIT, whose
-    /// sockets `sockets_allocated` does not have).
-    pub(crate) fn uncount(&mut self) {
+    /// The socket is not one of `sockets_allocated` any more.
+    fn uncount(&mut self) {
         if let (true, Some(p)) = (self.counted, self.proto.pressure.as_ref()) {
             p.sockets.0.fetch_sub(1, Ordering::Relaxed);
         }

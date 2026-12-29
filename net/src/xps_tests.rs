@@ -42,6 +42,81 @@ fn frame(sport: u16) -> [u8; 38] {
     crate::rss::flow_probe_ipv4([10, 0, 0, 1], [10, 0, 0, 2], 6, sport, 80)
 }
 
+/// `netdev_pick_tx`: a frame goes to the queue that its connection is on, if the device has it
+/// still, else to one of those for its priority by the hash of the connection, or among those
+/// that XPS names, and only without one to that of its addresses.
+fn smoke_tx_queue_by_the_hash_of_the_connection() -> TestResult {
+    use crate::txq::{TxBackpressure, TxCharge, TxQueue, TxQueueGeometry, TxRefusal, TxSkbInfo};
+    /// Eight queues, the upper four for priority 5.
+    #[derive(Debug)]
+    struct Nic;
+    impl TxBackpressure for Nic {
+        fn tx_queue_count(&self) -> u16 {
+            8
+        }
+        fn tx_queue(&self, _: u16) -> Option<alloc::sync::Arc<TxQueue>> {
+            Some(TxQueue::new(TxQueueGeometry {
+                ring_len: 256,
+                max_frame_descs: 20,
+            }))
+        }
+        fn tx_select_queue(&self, _: &[u8]) -> u16 {
+            7
+        }
+        fn tx_queue_valid_for_priority(&self, q: u16, priority: u32) -> bool {
+            (q >= 4) == (priority == 5)
+        }
+        fn tx_link_speed_mbps(&self) -> u32 {
+            0
+        }
+        fn try_xmit(&self, _: u16, _: crate::Frame, _: crate::TxMeta) -> Result<(), TxRefusal> {
+            Ok(())
+        }
+        fn try_xmit_copy(
+            &self,
+            _: u16,
+            _: &[u8],
+            _: crate::TxMeta,
+            _: Option<TxCharge>,
+        ) -> Result<(), TxRefusal> {
+            Ok(())
+        }
+    }
+    let pick = |priority, hash, queue| {
+        let info = TxSkbInfo {
+            priority,
+            hash,
+            queue,
+            ..Default::default()
+        };
+        xps::netdev_pick_tx(DEV, &Nic, &frame(1), info)
+    };
+    isolated(|| {
+        if pick(0, 0, None) != 7 {
+            return TestResult::Fail("a frame without a hash is not left to the driver");
+        }
+        // The high bits choose.
+        let picked = [0x1000_0000, 0x4000_0000, 0x8000_0000, u32::MAX].map(|h| pick(0, h, None));
+        if picked != [0, 1, 2, 3] || pick(5, 0x4000_0000, None) != 5 {
+            return TestResult::Fail("the hash does not choose among the queues of the priority");
+        }
+        if pick(0, u32::MAX, Some(6)) != 6 || pick(0, u32::MAX, Some(8)) != 3 {
+            return TestResult::Fail("the queue of the connection does not count");
+        }
+        let text = alloc::format!("{:x}\n", 1u64 << this_cpu());
+        if xps::store_xps_cpus(DEV, 1, &text).is_err()
+            || xps::store_xps_cpus(DEV, 2, &text).is_err()
+        {
+            return TestResult::Fail("storing the maps failed");
+        }
+        if (pick(0, 1, None), pick(0, u32::MAX, None)) != (1, 2) {
+            return TestResult::Fail("the hash does not choose among the queues of XPS");
+        }
+        TestResult::Pass
+    })
+}
+kernel_test_in!("net/xps", smoke_tx_queue_by_the_hash_of_the_connection);
+
 /// `store_xps_map` / `show_xps_map` (CPUs) and `get_xps_queue`'s CPU
 /// map: this CPU steered to queue 2 of 4, an empty mask removes it.
 fn smoke_xps_cpus_store_show_and_pick() -> TestResult {

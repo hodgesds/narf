@@ -50,6 +50,12 @@ impl Value {
         self.get() as u32
     }
 
+    /// As an `unsigned long`.
+    #[inline]
+    pub fn unsigned_long(&self) -> u64 {
+        self.get() as u64
+    }
+
     #[inline]
     pub fn is_on(&self) -> bool {
         self.get() != 0
@@ -177,6 +183,9 @@ tunables! {
     /// keeps the last quarter of this many half-open connections for peers that it
     /// knows (`tcp_conn_request`). Set by [`Tunables::size_by`].
     max_syn_backlog = 128;
+    /// `tcp_max_tw_buckets`: how many connections a namespace keeps after their end, in
+    /// TIME-WAIT or without a socket in FIN-WAIT-2. Set by [`Tunables::size_by`].
+    max_tw_buckets = EHASH_MIN as i64 / 2;
     /// `tcp_syncookies`: 0 drops a SYN that finds the SYN queue full, 1 answers it
     /// with a cookie, 2 answers every SYN with one.
     syncookies = 1;
@@ -257,12 +266,99 @@ tunables! {
     /// `tcp_mtu_probing`: not 0, a connection whose segments never get through tries
     /// smaller ones.
     mtu_probing = 0;
+    /// `tcp_base_mss`: the size of those. `tcp_mtu_probe_floor` and `tcp_min_snd_mss` are
+    /// the least that it may become, and the second one is the least of all segments.
+    base_mss = 1024;
+    mtu_probe_floor = 48;
+    min_snd_mss = 48;
+    /// `tcp_probe_threshold` and `tcp_probe_interval`: how well the largest size that gets
+    /// through is to be known, and after how many seconds it is looked for again.
+    probe_threshold = 8;
+    probe_interval = 600;
+    /// `tcp_slow_start_after_idle`: not 0, the congestion window of a connection that
+    /// did not send for a while, or does not fill it, gets smaller (RFC 2861).
+    slow_start_after_idle = 1;
+    /// `tcp_pacing_ss_ratio` and `tcp_pacing_ca_ratio`: how fast a connection sends in
+    /// slow start and after it, in percent of a window for each round trip.
+    pacing_ss_ratio = 200;
+    pacing_ca_ratio = 120;
+    /// `tcp_min_rtt_wlen`: for how many seconds the shortest round trip counts.
+    min_rtt_wlen = 300;
+    /// `tcp_min_tso_segs`, `tcp_tso_rtt_log`: the fewest segments that a device cuts out
+    /// of one piece, and the round trip, as a power of two in microseconds, for which
+    /// that is as large as the device takes.
+    min_tso_segs = 2;
+    tso_rtt_log = 9;
+    /// `tcp_tso_win_divisor`: which part of the window makes a piece that does not wait
+    /// for more room.
+    tso_win_divisor = 3;
+    /// `tcp_autocorking`: not 0, short writes go together while earlier segments wait in
+    /// the device.
+    autocorking = 1;
+    /// `tcp_retrans_collapse`: not 0, a segment that is sent again takes the small ones
+    /// after it along.
+    retrans_collapse = 1;
+    /// `tcp_stdurg`: not 0, the urgent pointer names the last urgent byte (RFC 1122) and
+    /// not the one after it.
+    stdurg = 0;
+    /// `tcp_migrate_req`: not 0, another listener of a `SO_REUSEPORT` group takes over the
+    /// connections of one that stops.
+    migrate_req = 0;
+    /// `tcp_shrink_window`: not 0, a window with a scale may become smaller than what was
+    /// offered before, down to the memory that is there.
+    shrink_window = 0;
+    /// `tcp_workaround_signed_windows`: not 0, a peer that offers no window scale is
+    /// offered 32767 bytes at most: it may take the field for a signed number.
+    workaround_signed_windows = 0;
+    /// `tcp_app_win`: a connection starts with a window that leaves `1 / 2^app_win` of the
+    /// buffer to what waits for the application, and a segment at least; 0 has it be the
+    /// whole buffer.
+    app_win = 31;
+    /// `tcp_rfc1337`: not 0, a reset does not end TIME-WAIT (RFC 1337).
+    rfc1337 = 0;
+    /// `tcp_tw_reuse`: whether a new connection from here may take over the ends of one in
+    /// TIME-WAIT: 0 not, 1 it may, 2 on the loopback device alone. `tcp_tw_reuse_delay`:
+    /// how long that one has waited then, in milliseconds.
+    tw_reuse = 2;
+    tw_reuse_delay = 1000;
+    /// `tcp_pingpong_thresh`: how often in a row data of ours follows the peer's at once
+    /// until a connection is taken for an interactive one, whose ACKs wait for the next
+    /// answer.
+    pingpong_thresh = 1;
+    /// `tcp_comp_sack_delay_ns`: the longest that an ACK for data past a gap waits for more
+    /// of it, in nanoseconds. `tcp_comp_sack_slack_ns`: how much later its timer may fire,
+    /// to go with another. Each is an `unsigned long`, kept as its bits
+    /// ([`Value::unsigned_long`]).
+    comp_sack_delay_ns = 1_000_000;
+    comp_sack_slack_ns = 10_000;
+    /// `tcp_comp_sack_nr`: how many segments past a gap one ACK stands for at most; 0 has
+    /// each acknowledged.
+    comp_sack_nr = 44;
+    /// `tcp_comp_sack_rtt_percent`: for what part of the round trip such an ACK waits.
+    comp_sack_rtt_percent = 33;
+    /// `tcp_fwmark_accept`: not 0, a connection to a listener without a mark has that of
+    /// its SYN.
+    fwmark_accept = 0;
+    /// `tcp_early_demux`: not 0, the connection of a segment is looked up before its
+    /// route. It is looked up once here, and the outcome is the same.
+    early_demux = 1;
+    /// `tcp_fack`, `tcp_adv_win_scale` and `tcp_low_latency`: nothing goes by them any
+    /// more. The last one is that of the initial namespace everywhere.
+    fack = 0;
+    adv_win_scale = 1;
+    low_latency = 0;
     /// `tcp_moderate_rcvbuf`: not 0, the receive buffer grows with what the
     /// application reads in a round trip.
     moderate_rcvbuf = 1;
+    /// `tcp_rcvbuf_low_rtt`: it grows more slowly where the round trip is shorter than so
+    /// many microseconds.
+    rcvbuf_low_rtt = 1000;
     /// `tcp_no_metrics_save`: not 0, what a connection found out about the path to its
     /// peer is not kept for the next one.
     no_metrics_save = 0;
+    /// `tcp_no_ssthresh_metrics_save`: not 0, that goes for its slow start threshold in
+    /// any case.
+    no_ssthresh_metrics_save = 1;
     /// `tcp_notsent_lowat`: a socket is writable while less than this is unsent,
     /// unless `TCP_NOTSENT_LOWAT` says another number.
     notsent_lowat = u32::MAX as i64;
@@ -322,9 +418,16 @@ impl Tunables {
     /// The shift for the windows of a new connection (`tcp_select_initial_window`):
     /// enough for the largest that its buffer may give.
     pub fn window_scale(&self) -> u8 {
+        self.window_scale_within(u32::MAX)
+    }
+
+    /// [`Self::window_scale`] of a connection that never offers more than `most` bytes
+    /// (`window_clamp`).
+    pub fn window_scale_within(&self, most: u32) -> u8 {
         let rmem_max = i64::from(super::core::RMEM_MAX.load(Ordering::Relaxed));
         let first = self.rmem[1].get() / 2;
-        let space = first.max(self.rmem[2].get()).max(rmem_max).max(1);
+        let space = first.max(self.rmem[2].get()).max(rmem_max);
+        let space = space.min(i64::from(most)).max(1);
         // `TCP_MAX_WSCALE`.
         space.ilog2().saturating_sub(15).min(14) as u8
     }
@@ -333,6 +436,7 @@ impl Tunables {
     /// is no hash table here and grows as it needs to; the limits are Linux's.
     fn size_by(&self, entries: u32) {
         self.ehash_entries.set(i64::from(entries));
+        self.max_tw_buckets.set(i64::from(entries / 2));
         self.max_syn_backlog
             .set(i64::from((entries / 128).max(128)));
     }
@@ -481,7 +585,11 @@ mod tests {
         maker.syncookies.set(2);
         init_namespace(NET, MAKER);
         let net = of(NET);
-        let sizes = (net.ehash_entries.get(), net.max_syn_backlog.get());
+        let sizes = (
+            net.ehash_entries.get(),
+            net.max_syn_backlog.get(),
+            net.max_tw_buckets.get(),
+        );
         let cookies = (net.syncookies.get(), INITIAL.syncookies.get());
         net.syncookies.set(0);
         let again = of(NET).syncookies.get();
@@ -493,7 +601,7 @@ mod tests {
             shared < 0,
             "a namespace that shares the table does not say so"
         );
-        kt_assert_eq!(sizes, (65_536, 512));
+        kt_assert_eq!(sizes, (65_536, 512, 32_768));
         kt_assert!(
             cookies.0 == 1 && cookies.1 != 2,
             "a value came from the maker"
@@ -525,6 +633,7 @@ mod tests {
             new.size_by(table);
             kt_assert_eq!(table, entries);
             kt_assert_eq!(new.max_syn_backlog.get(), syn_backlog);
+            kt_assert_eq!(new.max_tw_buckets.get(), i64::from(entries) / 2);
         }
         let small = Tunables::defaults();
         small.size_buffers_by(32 * MIB);
@@ -546,6 +655,8 @@ mod tests {
         kt_assert_eq!(new.window_scale(), 7);
         new.rmem[1].set(i64::from(i32::MAX));
         kt_assert_eq!(new.window_scale(), 14);
+        kt_assert_eq!(new.window_scale_within(262_144), 3);
+        kt_assert_eq!(new.window_scale_within(1), 0);
         TestResult::Pass
     }
     kernel_test_in!("lib/sysctl/tcp", the_window_scale_covers_the_largest_buffer);

@@ -26,6 +26,7 @@
 
 use super::*;
 use narf_filesystem::procfs::sys_net::{RMEM_MAX, SOCK_MIN_RCVBUF, SOCK_MIN_SNDBUF, WMEM_MAX};
+use narf_net::ipv6::tx_headers::TxHeaders;
 
 const SOL_RAW: u32 = 255;
 const ICMP_FILTER: u32 = 1;
@@ -60,6 +61,9 @@ pub const SO_BUSY_POLL: u32 = 46;
 pub const SO_MAX_PACING_RATE: u32 = 47;
 pub const SO_BPF_EXTENSIONS: u32 = 48;
 pub const SO_INCOMING_CPU: u32 = 49;
+pub const SO_ATTACH_REUSEPORT_CBPF: u32 = 51;
+pub const SO_ATTACH_REUSEPORT_EBPF: u32 = 52;
+pub const SO_DETACH_REUSEPORT_BPF: u32 = 68;
 pub const SO_CNX_ADVICE: u32 = 53;
 pub const SO_MEMINFO: u32 = 55;
 pub const SO_INCOMING_NAPI_ID: u32 = 56;
@@ -123,7 +127,6 @@ const IP_PMTUDISC_OMIT: i32 = 5;
 const IPPROTO_IGMP: u32 = 2;
 
 // ── SOL_IPV6 (include/uapi/linux/in6.h) ─────────────────────────────────
-pub const IPV6_ADDRFORM: u32 = 1;
 pub const IPV6_2292PKTINFO: u32 = 2;
 pub const IPV6_2292HOPOPTS: u32 = 3;
 pub const IPV6_2292DSTOPTS: u32 = 4;
@@ -144,8 +147,12 @@ pub const IPV6_FLOWINFO_SEND: u32 = 33;
 pub const IPV6_IPSEC_POLICY: u32 = 34;
 pub const IPV6_XFRM_POLICY: u32 = 35;
 pub const IPV6_RECVHOPOPTS: u32 = 53;
+pub const IPV6_HOPOPTS: u32 = 54;
+pub const IPV6_RTHDRDSTOPTS: u32 = 55;
 pub const IPV6_RECVRTHDR: u32 = 56;
+pub const IPV6_RTHDR: u32 = 57;
 pub const IPV6_RECVDSTOPTS: u32 = 58;
+pub const IPV6_DSTOPTS: u32 = 59;
 pub const IPV6_RECVPATHMTU: u32 = 60;
 pub const IPV6_PATHMTU: u32 = 61;
 pub const IPV6_RECVTCLASS: u32 = 66;
@@ -282,7 +289,8 @@ pub struct SockOptExt {
     pub ip_mc_index: u32,
     pub ip_mc_addr: u32,
     pub ip_uc_index: u32,
-    pub ip_options: Vec<u8>,
+    /// `inet->inet_opt`.
+    pub ip_options: Option<Arc<narf_net::ip_options::IpOptions>>,
     pub ip_mc_list: Vec<IpMcMembership>,
     // SOL_IPV6
     pub ipv6_mc_loop: bool,
@@ -302,17 +310,30 @@ pub struct SockOptExt {
     pub ipv6_recvtclass: bool,
     pub ipv6_flowinfo: bool,
     pub ipv6_recvpathmtu: bool,
+    /// `np->rxpmtu`.
+    pub ipv6_rxpmtu: Option<super::pmtu::Ip6MtuInfo>,
     pub ipv6_recvorigdstaddr: bool,
     pub ipv6_recvfragsize: bool,
     pub ipv6_flowinfo_send: bool,
     /// `None` until IPV6_AUTOFLOWLABEL is set (`AUTOFLOWLABEL_SET`).
     pub ipv6_autoflowlabel: Option<bool>,
+    /// `np->repflow`: the connections that the socket accepts have the flow label of their
+    /// SYN. `net.ipv6.flowlabel_reflect` says what a new socket starts with.
+    pub ipv6_repflow: bool,
     pub ipv6_minhopcount: i32,
     pub ipv6_router_alert: bool,
+    /// `HDRINCL` and `raw6_sk(sk)->offset` (below 0 without a checksum) of a raw socket,
+    /// if they were set ([`super::raw6_options`]).
+    pub ipv6_hdrincl: Option<bool>,
+    pub ipv6_checksum: Option<i32>,
     pub ipv6_router_alert_isolate: bool,
     pub ipv6_recverr_rfc4884: bool,
     pub ipv6_srcprefs: u32,
     pub ipv6_sticky_pktinfo: ([u8; 16], u32),
+    /// `np->opt`: the extension headers of every packet (`IPV6_HOPOPTS` and so on).
+    pub ipv6_headers: Option<Arc<TxHeaders>>,
+    /// `np->flow_label`: that of the address which the socket is connected to.
+    pub ipv6_flow_label: u32,
     pub ipv6_mc_list: Vec<Ip6McMembership>,
     // SOL_UDP
     /// `up->gso_size` (`UDP_SEGMENT`): the default GSO size of every send.
@@ -390,7 +411,7 @@ impl Default for SockOptExt {
             ip_mc_index: 0,
             ip_mc_addr: 0,
             ip_uc_index: 0,
-            ip_options: Vec::new(),
+            ip_options: None,
             ip_mc_list: Vec::new(),
             ipv6_mc_loop: true,
             ipv6_mc_all: true,
@@ -409,16 +430,22 @@ impl Default for SockOptExt {
             ipv6_recvtclass: false,
             ipv6_flowinfo: false,
             ipv6_recvpathmtu: false,
+            ipv6_rxpmtu: None,
             ipv6_recvorigdstaddr: false,
             ipv6_recvfragsize: false,
             ipv6_flowinfo_send: false,
             ipv6_autoflowlabel: None,
+            ipv6_repflow: false,
             ipv6_minhopcount: 0,
             ipv6_router_alert: false,
+            ipv6_hdrincl: None,
+            ipv6_checksum: None,
             ipv6_router_alert_isolate: false,
             ipv6_recverr_rfc4884: false,
             ipv6_srcprefs: 0,
             ipv6_sticky_pktinfo: ([0; 16], 0),
+            ipv6_headers: None,
+            ipv6_flow_label: 0,
             ipv6_mc_list: Vec::new(),
             udp_gso_size: 0,
             udp_gro: false,
@@ -865,15 +892,7 @@ impl SocketFile {
         for m in core::mem::take(&mut guard.ext.ip_mc_list) {
             mc_dec_v4(ns, m.ifindex, m.group);
         }
-        drop(guard);
-        self.leave_groups_v6();
-    }
-
-    /// `__ipv6_sock_mc_close`.
-    pub(super) fn leave_groups_v6(&self) {
-        let ns = self.net_ns_id();
-        let left = core::mem::take(&mut self.options.lock().ext.ipv6_mc_list);
-        for m in left {
+        for m in core::mem::take(&mut guard.ext.ipv6_mc_list) {
             mc_dec_v6(ns, m.ifindex, m.group);
         }
     }
@@ -892,9 +911,19 @@ impl SocketFile {
             SOL_RAW if self.domain == AF_INET && self.kind == SOCK_RAW => {
                 Some(self.icmp_filter_set(name, value))
             }
+            SOL_RAW if self.domain == AF_INET6 && self.kind == SOCK_RAW => {
+                Some(self.raw6_set(level, name, value))
+            }
+            IPPROTO_IPV6
+                if self.domain == AF_INET6
+                    && self.kind == SOCK_RAW
+                    && raw6_options::is_one(name) =>
+            {
+                Some(self.raw6_set(level, name, value))
+            }
             IPPROTO_IP if self.ip_level_applies() => self.ip_set(name, value),
-            IPPROTO_IP if self.family() == AF_INET6 => Some(ENOPROTOOPT_R),
-            IPPROTO_IPV6 if self.family() == AF_INET6 => self.ipv6_set(name, value),
+            IPPROTO_IP if self.domain == AF_INET6 => Some(ENOPROTOOPT_R),
+            IPPROTO_IPV6 if self.domain == AF_INET6 => self.ipv6_set(name, value),
             IPPROTO_ICMPV6 if self.domain == AF_INET6 && self.kind == SOCK_RAW => {
                 self.icmp6_set(name, value)
             }
@@ -920,8 +949,15 @@ impl SocketFile {
             SOL_RAW if self.domain == AF_INET && self.kind == SOCK_RAW => {
                 Some(self.icmp_filter_get(name, buf))
             }
+            SOL_RAW | IPPROTO_IPV6
+                if self.domain == AF_INET6
+                    && self.kind == SOCK_RAW
+                    && (level == SOL_RAW || raw6_options::is_one(name)) =>
+            {
+                Some(self.raw6_get(name, buf))
+            }
             IPPROTO_IP if self.ip_level_applies() => self.ip_get(name, buf),
-            IPPROTO_IPV6 if self.family() == AF_INET6 => self.ipv6_get(name, buf),
+            IPPROTO_IPV6 if self.domain == AF_INET6 => self.ipv6_get(name, buf),
             IPPROTO_ICMPV6 if self.domain == AF_INET6 && self.kind == SOCK_RAW => {
                 self.icmp6_get(name, buf)
             }
@@ -1019,18 +1055,6 @@ impl SocketFile {
         self.local_addr()
             .filter(|a| a.body.len() >= 2)
             .map_or(0, |a| u32::from(u16::from_be_bytes([a.body[0], a.body[1]])))
-    }
-
-    fn is_established(&self) -> bool {
-        matches!(
-            &*self.state.lock(),
-            SocketState::InetConnected { .. }
-                | SocketState::Inet6Connected { .. }
-                | SocketState::InetWired { .. }
-                | SocketState::Inet6Wired { .. }
-                | SocketState::InetDgram { peer: Some(_), .. }
-                | SocketState::Inet6Dgram { peer: Some(_), .. }
-        )
     }
 }
 

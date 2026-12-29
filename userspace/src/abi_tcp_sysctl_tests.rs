@@ -59,6 +59,7 @@ fn smoke_abi_tcp_sysctl_ranges() -> TestResult {
         ("core/bypass_prot_mem", (0, 1)),
         ("core/txq_reselection_ms", (0, INT.1)),
         ("ipv4/tcp_max_syn_backlog", INT),
+        ("ipv4/tcp_max_tw_buckets", INT),
         ("ipv4/tcp_challenge_ack_limit", INT),
         ("ipv4/tcp_limit_output_bytes", INT),
         // Up to `tcp_max_reordering`.
@@ -85,6 +86,28 @@ fn smoke_abi_tcp_sysctl_ranges() -> TestResult {
         ("ipv4/tcp_mtu_probing", U8),
         ("ipv4/tcp_moderate_rcvbuf", U8),
         ("ipv4/tcp_no_metrics_save", U8),
+        ("ipv4/tcp_no_ssthresh_metrics_save", (0, 1)),
+        ("ipv4/tcp_retrans_collapse", U8),
+        ("ipv4/tcp_stdurg", U8),
+        ("ipv4/tcp_early_demux", U8),
+        ("ipv4/tcp_fack", U8),
+        ("ipv4/tcp_migrate_req", (0, 1)),
+        ("ipv4/tcp_adv_win_scale", (-31, 31)),
+        ("ipv4/tcp_low_latency", INT),
+        ("ipv4/tcp_base_mss", INT),
+        ("ipv4/tcp_probe_threshold", INT),
+        ("ipv4/tcp_probe_interval", (0, 4_294_967)),
+        ("ipv4/tcp_min_snd_mss", (48, 65_535)),
+        ("ipv4/tcp_mtu_probe_floor", (48, 65_535)),
+        ("ipv4/tcp_slow_start_after_idle", U8),
+        ("ipv4/tcp_min_tso_segs", (1, U8.1)),
+        ("ipv4/tcp_tso_rtt_log", U8),
+        ("ipv4/tcp_tso_win_divisor", U8),
+        ("ipv4/tcp_autocorking", (0, 1)),
+        ("ipv4/tcp_pacing_ss_ratio", (0, 1000)),
+        ("ipv4/tcp_pacing_ca_ratio", (0, 1000)),
+        ("ipv4/tcp_min_rtt_wlen", (0, 86_400)),
+        ("ipv4/tcp_rcvbuf_low_rtt", (0, INT.1)),
         ("ipv4/tcp_early_retrans", (0, 4)),
         ("ipv4/tcp_syn_retries", (1, 127)),
         ("ipv4/tcp_syn_linear_timeouts", (0, 127)),
@@ -93,6 +116,16 @@ fn smoke_abi_tcp_sysctl_ranges() -> TestResult {
         ("ipv4/tcp_rto_max_ms", (1000, 120_000)),
         ("ipv4/tcp_notsent_lowat", (0, u32::MAX as i64)),
         ("ipv4/tcp_child_ehash_entries", (0, 16 << 20)),
+        ("ipv4/tcp_fwmark_accept", U8),
+        ("ipv4/tcp_shrink_window", (0, 1)),
+        ("ipv4/tcp_workaround_signed_windows", U8),
+        ("ipv4/tcp_app_win", (0, 31)),
+        ("ipv4/tcp_rfc1337", U8),
+        ("ipv4/tcp_tw_reuse", (0, 2)),
+        ("ipv4/tcp_tw_reuse_delay", (1, 60_000)),
+        ("ipv4/tcp_pingpong_thresh", (1, U8.1)),
+        ("ipv4/tcp_comp_sack_nr", U8),
+        ("ipv4/tcp_comp_sack_rtt_percent", (1, 1000)),
     ];
     with_setup(|| {
         for (name, (least, most)) in keys {
@@ -142,6 +175,27 @@ fn smoke_abi_tcp_sysctl_numbers() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/tcp_sysctl", smoke_abi_tcp_sysctl_numbers);
+
+/// `proc_doulongvec_minmax`: an `unsigned long` up to the largest one, none below 0.
+fn smoke_abi_tcp_sysctl_long_numbers() -> TestResult {
+    with_setup(|| {
+        for name in ["ipv4/tcp_comp_sack_delay_ns", "ipv4/tcp_comp_sack_slack_ns"] {
+            let before = value(name)?;
+            let right = ["0", "18446744073709551615", "7"]
+                .iter()
+                .all(|text| takes(name, text, text))
+                && ["-1", "18446744073709551616", "x"]
+                    .iter()
+                    .all(|text| set(name, text) == EINVAL)
+                && value(name)? == "7";
+            if set(name, &before) < 0 || !right {
+                return Err(name);
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/tcp_sysctl", smoke_abi_tcp_sysctl_long_numbers);
 
 /// `tcp_rmem` and `tcp_wmem`: three numbers from 4096 and from 1, of which a write may
 /// give the first ones alone.
@@ -203,6 +257,11 @@ fn smoke_abi_tcp_congestion_control_sysctls() -> TestResult {
         _ => Err("no socket"),
     };
     let checks = || -> Result<bool, &'static str> {
+        if value("ipv4/tcp_available_ulp")? != "espintcp tls"
+            || set("ipv4/tcp_available_ulp", "tls") != EACCES
+        {
+            return Err("tcp_available_ulp does not name the protocols");
+        }
         if value("ipv4/tcp_available_congestion_control")? != "reno cubic bbr"
             || set("ipv4/tcp_available_congestion_control", "reno") != EACCES
             || set("ipv4/tcp_congestion_control", "vegas\n") != ENOENT
@@ -277,9 +336,18 @@ fn smoke_abi_tcp_sysctls_of_a_network_namespace() -> TestResult {
             return Err("unshare(CLONE_NEWNET) failed");
         }
         if value("core/somaxconn")? != "4096"
+            || value("core/txrehash")? != "1"
             || value("ipv4/tcp_syncookies")? != "1"
             || value("ipv4/tcp_challenge_ack_limit")? != "2147483647"
             || value("ipv4/tcp_invalid_ratelimit")? != "500"
+            || value("ipv4/tcp_app_win")? != "31"
+            || value("ipv4/tcp_tw_reuse")? != "2"
+            || value("ipv4/tcp_tw_reuse_delay")? != "1000"
+            || value("ipv4/tcp_pingpong_thresh")? != "1"
+            || value("ipv4/tcp_comp_sack_nr")? != "44"
+            || value("ipv4/tcp_comp_sack_rtt_percent")? != "33"
+            || value("ipv4/tcp_comp_sack_delay_ns")? != "1000000"
+            || value("ipv4/tcp_comp_sack_slack_ns")? != "10000"
             || !value("ipv4/tcp_ehash_entries")?.starts_with('-')
         {
             return Err("a new namespace does not start with Linux's values");

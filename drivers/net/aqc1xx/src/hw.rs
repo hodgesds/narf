@@ -40,6 +40,7 @@
 #![allow(dead_code)]
 
 use alloc::sync::Arc;
+use core::any::Any;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_driver_runtime::MmioRegion;
@@ -854,8 +855,8 @@ pub enum HwOp {
 
 /// `struct aq_hw_ops`. Every op defaults to the NULL-pointer refusal
 /// ([`NicError::NotSupported`]); [`HwOps::supports`] mirrors the
-/// backend's Linux table.
-pub trait HwOps: Sync {
+/// backend's Linux table. `Any` tells which table it is by its type.
+pub trait HwOps: Any + Sync {
     /// Linux table name (`hw_atl_ops_b0`, `hw_atl2_ops`, …).
     fn name(&self) -> &'static str;
 
