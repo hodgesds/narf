@@ -887,10 +887,10 @@ mod kernel_smoke {
             {
                 return Err("the table is not read on in whole entries");
             }
-            // At most ten seconds, in USER_HZ.
+            // At most the ageing time, 300 seconds, in USER_HZ.
             let timer = show(BRIDGE, "gc_timer");
             let left = timer.and_then(|text| text.trim_end().parse::<u64>().ok());
-            if left.is_none_or(|left| left > 1_000) || get_bridge(IFLA_BR_GC_TIMER)?.len() != 8 {
+            if left.is_none_or(|left| left > 30_000) || get_bridge(IFLA_BR_GC_TIMER)?.len() != 8 {
                 return Err("gc_timer does not say when addresses leave");
             }
             Ok(())

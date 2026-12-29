@@ -151,6 +151,8 @@ pub(super) struct Actions {
     /// `br_port_state_selection` was run, which ends with
     /// `br_multicast_enable_port` for each port that is not blocked.
     selected: bool,
+    /// `mod_delayed_work` of `br->gc_work`: it is due then.
+    gc_due: Option<u64>,
 }
 
 impl Actions {
@@ -235,6 +237,9 @@ pub(super) fn with<R>(
     };
     if let Some(deadline) = next {
         arm(deadline);
+    }
+    if let Some(due) = out.gc_due {
+        crate::ipv6::timer::arm_at(due.saturating_mul(1_000_000));
     }
     out.run(&name, &fdb, &mdb);
     Some(result)
@@ -747,6 +752,14 @@ impl Stp<'_> {
         let time = u64::from(val) * 10;
         self.br.own_ageing_time = time;
         self.br.ageing_time = time;
+        self.gc_after(0);
+    }
+
+    /// The bridge looks for old addresses in `ms` milliseconds (`br->gc_work`).
+    fn gc_after(&mut self, ms: u64) {
+        let due = l2_fdb::now_ms() + ms;
+        self.br.gc_due = Some(due);
+        self.out.gc_due = Some(due);
     }
 
     /// `br_set_forward_delay`, in USER_HZ: any value without STP.
@@ -792,6 +805,8 @@ impl Stp<'_> {
         if self.br.stp {
             self.br.hello_timer = self.after(self.br.times.hello_time);
         }
+        // HZ / 10.
+        self.gc_after(100);
         self.config_bpdu_generation();
         for at in 0..self.br.ports.len() {
             if usable(self.br.ports[at].uid) {
@@ -814,6 +829,7 @@ impl Stp<'_> {
         br.hello_timer = None;
         br.topology_change_timer = None;
         br.tcn_timer = None;
+        br.gc_due = None;
         br.up = false;
     }
 

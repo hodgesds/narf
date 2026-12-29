@@ -132,7 +132,7 @@ pub fn bridge_sysfs_show(name: &str, attr: &str) -> Option<String> {
         "hello_timer" => timer(bridge.hello_timer),
         "tcn_timer" => timer(bridge.tcn_timer),
         "topology_change_timer" => timer(bridge.topology_change_timer),
-        "gc_timer" => timer(bridge.gc_timer()),
+        "gc_timer" => timer(bridge.gc_due),
         "no_linklocal_learn" => (bridge.options & NO_LL_LEARN).into(),
         "group_addr" => {
             let [a, b, c, d, e, f] = bridge.group_addr;

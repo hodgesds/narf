@@ -4929,8 +4929,9 @@ its source, those behind a port are asked before a source or a group ends, and a
 `fast_leave` keeps which host wants what (`mcast_eht_hosts_limit`). The times, counts,
 `mcast_router` of the bridge and of a port, `mcast_hash_max`, `mcast_max_groups`,
 `mcast_to_unicast` and `mcast_stats_enabled` (`ip link xstats type bridge`) are in effect
-too. Timers are over within 64 ms after their time. All bridges together hold 65536 groups
-beyond the first 4096 of each.
+too. Timers are over within 64 ms after their time. `mcast_hash_max` is the limit of each
+bridge alone. The groups are charged by the page to the memory cgroup of who made the bridge,
+so `memory.max` is that of all that somebody makes; a group past it is refused (`ENOMEM`).
 
 `RTM_NEWMDB` and `RTM_DELMDB` (`netlink_route::mdb`, `br_mdb_add`, `br_mdb_del`, with
 `NLM_F_BULK` `br_mdb_del_bulk`) change groups with their source, filter mode, source list
@@ -4941,7 +4942,9 @@ value for, and `/sys/class/net/<bridge>/brforward` its forwarding table as `stru
 __fdb_entry`, the addresses of the ports first (`bridge_sysfs_forward`). `group_addr` is where
 BPDUs go and come from: 01:80:c2:00:00:0X but for 1 to 3. With `no_linklocal_learn`, the first
 bit of `IFLA_BR_MULTI_BOOLOPT`, the senders of link-local frames are not learned. `gc_timer` is
-the time until the work that ages the addresses of all bridges runs, every 10 seconds.
+the time until the bridge looks for addresses that were not seen for its ageing time
+(`br_fdb_cleanup`, `bridge::gc_pass`): 100 ms after it is up, at once when that time is set,
+and then when the next address is due, 10 ms or more later.
 LINUX-GAP: `mcast_vlan_snooping` cannot be turned on, as a port has one VLAN, and
 `vlan_protocol` and `vlan_stats_*` have no file.
 

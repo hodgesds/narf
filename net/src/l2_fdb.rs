@@ -16,7 +16,8 @@ extern crate alloc;
 
 use crate::tcb_map::TcbMap;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::cell::Cell;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_scheduler::narf_time;
@@ -231,12 +232,24 @@ impl<D: Copy> Fdb<D> {
         }
     }
 
-    /// Learned addresses not seen for `ageing_ms` leave; 0 keeps them.
-    pub(crate) fn age(&self, now_ms: u64, ageing_ms: u64) {
+    /// Learned addresses not seen for `ageing_ms` leave; 0 keeps them. Returns how long the
+    /// next one has, or `ageing_ms`.
+    pub(crate) fn age(&self, now_ms: u64, ageing_ms: u64) -> u64 {
         if ageing_ms == 0 || self.learned() == 0 {
-            return;
+            return ageing_ms;
         }
-        self.retain(|e| e.is_static || e.age_ms(now_ms) < ageing_ms);
+        let next = Cell::new(ageing_ms);
+        self.retain(|e| {
+            if e.is_static {
+                return true;
+            }
+            let left = ageing_ms.saturating_sub(e.age_ms(now_ms));
+            if left != 0 {
+                next.set(next.get().min(left));
+            }
+            left != 0
+        });
+        next.get()
     }
 }
 
@@ -261,10 +274,11 @@ impl<D> Drop for Table<D> {
     }
 }
 
-// ── Ageing (`br->gc_work`, `vxlan->age_timer`) ──────────────────────────
+// ── Ageing (`vxlan->age_timer`) ─────────────────────────────────────────
 
-/// `FDB_AGE_INTERVAL` (drivers/net/vxlan/vxlan_core.c), used for both kinds
-/// of device: an address leaves at most this much after its ageing time.
+/// `FDB_AGE_INTERVAL` (drivers/net/vxlan/vxlan_core.c): an address of a VXLAN
+/// device leaves at most this much after its ageing time. A bridge has a time
+/// of its own ([`crate::bridge::gc_pass`]).
 const AGE_INTERVAL_NS: u64 = 10_000_000_000;
 
 /// Deferrable delayed work (its timer never wakes an idle CPU), re-queued
@@ -281,22 +295,12 @@ static AGE_WORK: workqueue::DelayedWork = workqueue::DelayedWork::new_in_domain(
 
 fn age_fn(_: workqueue::WorkRef) {
     let now = now_ms();
-    crate::bridge::age_tables(now);
     crate::vxlan::vxlan_tick(now);
     start_ageing();
 }
 
-/// When the next pass is, in monotonic milliseconds.
-static NEXT_AGEING_MS: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn next_ageing_ms() -> u64 {
-    NEXT_AGEING_MS.load(Ordering::Relaxed)
-}
-
 /// Start the periodic ageing (boot, once).
 pub(crate) fn start_ageing() {
-    let next = now_ms() + AGE_INTERVAL_NS / 1_000_000;
-    NEXT_AGEING_MS.store(next, Ordering::Relaxed);
     let delay = narf_time::timer::ns_to_jiffies(AGE_INTERVAL_NS);
     // SAFETY: the delayed work is a static.
     unsafe {

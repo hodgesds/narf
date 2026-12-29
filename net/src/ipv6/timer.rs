@@ -128,6 +128,7 @@ fn deadline_fn(_: WorkRef) {
         next_probe,
         super::pneigh::timer_pass(now),
         crate::arp_proxy::timer_pass(now),
+        crate::bridge::gc_pass(now),
         crate::igmp::timer_pass(now),
         super::conf::timer_pass(now),
         super::mcast::timer_pass(now),

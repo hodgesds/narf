@@ -225,6 +225,10 @@ struct Bridge {
     fdb: TcbArc<Fdb<DevUid>>,
     /// `br->fdb_max_learned`; 0 is no limit.
     fdb_max_learned: u32,
+    /// `br->gc_work`: when the addresses that were not seen for [`Self::hold_time`] leave, in
+    /// the milliseconds of [`l2_fdb::now_ms`]. A bridge that is down waits for none, unless
+    /// its ageing time was set since.
+    gc_due: Option<u64>,
     /// `br->multicast_ctx` and `br->mdb_hash_tbl`, shared likewise.
     mdb: TcbArc<Mdb>,
 }
@@ -263,6 +267,7 @@ impl Bridge {
             ports: TcbVec::new(),
             fdb: TcbArc::new(Fdb::new()),
             fdb_max_learned: 0,
+            gc_due: None,
             mdb: TcbArc::new(Mdb::new(id)),
         }
     }
@@ -274,12 +279,6 @@ impl Bridge {
         } else {
             self.ageing_time
         }
-    }
-
-    /// `br->gc_work`: when the addresses that were not seen for that long leave. One work does
-    /// it for all bridges ([`l2_fdb`]); one that is down waits for none.
-    fn gc_timer(&self) -> Option<u64> {
-        self.up.then(l2_fdb::next_ageing_ms)
     }
 }
 
@@ -548,9 +547,10 @@ fn bridge_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32>
         };
     });
     {
-        let mut g = BRIDGES.lock();
         // `br_dev_newlink`: only IFLA_ADDRESS goes into the identifier.
-        g.push(Bridge::new(id, &name, req.address.unwrap_or_default()));
+        let bridge = Bridge::new(id, &name, req.address.unwrap_or_default());
+        let mut g = BRIDGES.lock();
+        g.push(bridge);
         NR_BRIDGES.store(g.len(), Ordering::Release);
     }
     sysfs::sync(&name);
@@ -624,7 +624,7 @@ fn bridge_fill_info(name: &str) -> Option<Vec<u8>> {
         (IFLA_BR_HELLO_TIMER, bridge.hello_timer),
         (IFLA_BR_TCN_TIMER, bridge.tcn_timer),
         (IFLA_BR_TOPOLOGY_CHANGE_TIMER, bridge.topology_change_timer),
-        (IFLA_BR_GC_TIMER, bridge.gc_timer()),
+        (IFLA_BR_GC_TIMER, bridge.gc_due),
     ] {
         put_attr(&mut out, kind, &stp::timer_value(timer, now).to_ne_bytes());
     }
@@ -1387,20 +1387,37 @@ pub(crate) fn mdb_port(bridge_name: &str, uid: DevUid) -> Option<(bool, Option<u
     Some((is_disabled, Some(port.pvid).filter(|_| filters)))
 }
 
-/// `br_fdb_cleanup` of every bridge ([`crate::l2_fdb`]'s periodic work).
-pub(crate) fn age_tables(now_ms: u64) {
+/// `br_fdb_cleanup` of each bridge whose time has come: the addresses that were not seen for
+/// its [`Bridge::hold_time`] leave, and it waits for the next one, 10 ms or more. One work does
+/// it for all bridges ([`crate::ipv6::timer`]). Returns when the next bridge is due (monotonic
+/// ns).
+pub(crate) fn gc_pass(now_ns: u64) -> Option<u64> {
+    const LEAST_MS: u64 = 10;
     if !active() {
-        return;
+        return None;
     }
-    let tables: Vec<_> = BRIDGES
+    let now = now_ns / 1_000_000;
+    let is_due = |bridge: &&Bridge| bridge.gc_due.is_some_and(|due| due <= now);
+    let due: Vec<_> = BRIDGES
         .lock()
         .iter()
-        .map(|b| (b.fdb.clone(), b.hold_time()))
+        .filter(is_due)
+        .map(|b| (b.id, b.fdb.clone(), b.hold_time()))
         .collect();
-    for (fdb, ageing_ms) in tables {
-        // `has_expired` with an ageing time of 0 is always true.
-        fdb.age(now_ms, ageing_ms.max(1));
+    for (id, fdb, hold_ms) in due {
+        if hold_ms == 0 {
+            fdb.retain(|e| e.is_static);
+        }
+        let wait = fdb.age(now, hold_ms).max(LEAST_MS);
+        let mut bridges = BRIDGES.lock();
+        let bridge = bridges.iter_mut().find(|b| b.id == id);
+        // One that went down meanwhile waits no more.
+        if let Some(due) = bridge.and_then(|b| b.gc_due.as_mut()) {
+            *due = now + wait;
+        }
     }
+    let next = BRIDGES.lock().iter().filter_map(|b| b.gc_due).min();
+    next.map(|due| due.saturating_mul(1_000_000))
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
@@ -1530,7 +1547,8 @@ mod kernel_smoke {
 
     /// `IFLA_BR_FDB_MAX_LEARNED` limits what a bridge learns,
     /// `IFLA_BR_FDB_N_LEARNED` reports it and cannot be set, and learned
-    /// addresses leave after `IFLA_BR_AGEING_TIME`.
+    /// addresses leave after `IFLA_BR_AGEING_TIME`, at the time that the bridge
+    /// itself waits for (`br_fdb_cleanup`).
     fn smoke_bridge_fdb_limit_and_ageing() -> TestResult {
         result((|| -> Result<(), &'static str> {
             let mut data = Vec::new();
@@ -1555,12 +1573,27 @@ mod kernel_smoke {
             if bridge_changelink(NAME, Some(&set)) != Err(EINVAL) {
                 return Err("the count must not be settable");
             }
+            let due = || bridge_by_name(NAME).and_then(|b| b.gc_due);
+            if due().is_some() {
+                return Err("a bridge that never was up looks for old addresses");
+            }
             let now = l2_fdb::now_ms();
-            age_tables(now + 290_000);
+            // 300 seconds, as before. It looks at the addresses at once.
+            stp::with(|b| b.name == NAME, |stp| stp.set_ageing_time(30_000));
+            let _ = gc_pass((now + 1_000) * 1_000_000);
+            let ends = due().ok_or("a bridge with addresses does not wait for their end")?;
+            if !(now + 290_000..now + 302_000).contains(&ends) {
+                return Err("a bridge does not wait until its first address is old");
+            }
+            let _ = gc_pass((ends - 1_000) * 1_000_000);
             if fdb_dump(NAME).len() != 3 {
                 return Err("an address left before 300 seconds");
             }
-            age_tables(now + 301_000);
+            // The two were learned a moment after each other, maybe.
+            for _ in 0..3 {
+                let at = due().unwrap_or(ends);
+                let _ = gc_pass(at.min(ends + 1_000) * 1_000_000);
+            }
             if fdb_dump(NAME) != [(mac(9), port(78), true)] {
                 return Err("want only the static entry after 300 seconds");
             }
