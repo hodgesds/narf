@@ -3329,8 +3329,8 @@ impl MutationAuthority<'_> {
 /// namespace other than the initial one has. Linux has no number, only the memory
 /// cgroup of the task that adds one, to which each is charged here too
 /// ([`crate::obj_memory`]). The number is for how long the lists of addresses, rules
-/// and objects can get: a namespace has them in arrays, whose entries are moved and
-/// looked through with interrupts off, and memory is no measure of that time.
+/// and objects can get: they are looked through with interrupts off, and memory is no
+/// measure of that time.
 const MAX_CONFIGURED: usize = 65_536;
 
 /// Whether namespace `net_ns_id` may have one address, route or rule more

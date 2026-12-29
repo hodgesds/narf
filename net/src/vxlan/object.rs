@@ -156,11 +156,14 @@ pub(crate) fn forget(net_ns_id: u64, id: u32) {
     if !super::active() {
         return;
     }
-    let tables: Vec<TcbArc<VxlanFdb>> = {
-        let devs = DEVS.lock();
-        let own = devs.iter().filter(|dev| dev.net_ns_id == net_ns_id);
-        own.map(|dev| dev.fdb.clone()).collect()
-    };
+    let tables: Vec<TcbArc<VxlanFdb>> = narf_lib::sync::snapshot_pre_reserved(
+        || DEVS.lock(),
+        |devs| devs.len(),
+        |devs, tables| {
+            let own = devs.iter().filter(|dev| dev.net_ns_id == net_ns_id);
+            tables.extend(own.map(|dev| dev.fdb.clone()));
+        },
+    );
     for fdb in tables {
         fdb.retain(|entry| !matches!(entry.dst, Remote::Object { id: of, .. } if of == id));
     }

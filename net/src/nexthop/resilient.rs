@@ -19,6 +19,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::errno::ENOMEM;
 use narf_lib::tcb_arena::{TcbArc, TcbVec};
+use narf_lib::tcb_map::{TcbChunks, TcbMap};
 use narf_scheduler::narf_time::{monotonic_ns, timer::ns_to_jiffies};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
@@ -226,28 +227,27 @@ impl Group {
     /// `nh_res_table_upkeep`: move the buckets that may move from the members with too
     /// many to those with too few, and the ones without a member. Returns those that
     /// moved, and when to look again if some are left.
-    fn keep_up(&self, table: &Table, now: u64) -> (Vec<u16>, Option<u64>) {
+    fn keep_up(&self, table: &Table, now: u64) -> (TcbChunks<u16>, Option<u64>) {
         let members = &self.members;
         let wanted = self.wanted(table.len);
-        let mut places: Vec<(u32, usize)> = members.iter().map(|m| m.id).zip(0..).collect();
-        places.sort_unstable();
+        let places: TcbMap<u32, usize> = members.iter().map(|m| m.id).zip(0..).collect();
         let is_at = |id: u32, place: usize| members.get(place).is_some_and(|m| m.id == id);
         let mut counts = alloc::vec![0u32; members.len()];
         for bucket in table.buckets() {
             let (id, mut place) = bucket.member();
             if !is_at(id, place) {
-                let Ok(at) = places.binary_search_by_key(&id, |(id, _)| *id) else {
+                let Some(at) = places.get(&id) else {
                     // It has none.
                     continue;
                 };
-                place = places[at].1;
+                place = *at;
                 bucket.lead_to(id, place);
             }
             counts[place] += 1;
         }
         // `uw_nh_entries`: the last one is filled first.
         let is_under = |at: &usize| counts[*at] < wanted[*at];
-        let mut under: Vec<usize> = (0..members.len()).filter(is_under).collect();
+        let mut under: TcbChunks<usize> = (0..members.len()).filter(is_under).collect();
         let since = match table.since_ns.load(Ordering::Relaxed) {
             0 => now.max(1),
             since => since,
@@ -261,7 +261,7 @@ impl Group {
             0 => idle_ns,
             unbalanced_ns => unbalanced_ns,
         });
-        let mut moved = Vec::new();
+        let mut moved = TcbChunks::new();
         for (bucket, at) in table.buckets().zip(0u16..) {
             let Some(&to) = under.last() else {
                 break;
@@ -311,8 +311,8 @@ impl Objects {
 
     /// The groups whose tables `is_due` picks by when they are to be looked at, and the
     /// first time of the others.
-    fn unbalanced(&self, is_due: impl Fn(u64) -> bool) -> (Vec<TcbArc<Nexthop>>, u64) {
-        let (mut due, mut next) = (Vec::new(), u64::MAX);
+    fn unbalanced(&self, is_due: impl Fn(u64) -> bool) -> (TcbChunks<TcbArc<Nexthop>>, u64) {
+        let (mut due, mut next) = (TcbChunks::new(), u64::MAX);
         for id in self.unbalanced.keys() {
             let Some((nh, _, table)) = self.resilient(*id) else {
                 continue;
@@ -328,7 +328,7 @@ impl Objects {
     }
 
     /// [`Group::keep_up`] for the group `id`. Returns it with the buckets that moved.
-    fn keep_up(&mut self, id: u32, now: u64) -> Option<(Shown, Vec<u16>, Option<u64>)> {
+    fn keep_up(&mut self, id: u32, now: u64) -> Option<(Shown, TcbChunks<u16>, Option<u64>)> {
         let (_, group, table) = self.resilient(id)?;
         let (moved, next) = group.keep_up(&table, now);
         if next.is_none() {
@@ -340,7 +340,7 @@ impl Objects {
 
 /// Look at the tables of the groups `due`, and have the work look at them again. The
 /// listeners hear of the buckets that moved if they are to be `told`.
-fn look_at(due: &[TcbArc<Nexthop>], now: u64, told: bool) {
+fn look_at(due: &TcbChunks<TcbArc<Nexthop>>, now: u64, told: bool) {
     for nh in due {
         let objects = OBJECTS.of(nh.net_ns_id);
         let mut objects = objects.lock();
@@ -358,6 +358,7 @@ fn look_at(due: &[TcbArc<Nexthop>], now: u64, told: bool) {
             arm_at(next);
         }
         if told {
+            let moved: Vec<u16> = moved.into_iter().collect();
             crate::netlink_route::tell_buckets(nh.net_ns_id, &shown, &moved);
         }
     }
@@ -372,10 +373,10 @@ pub(super) fn settle(net_ns_id: u64) {
 
 /// `nh_res_table_upkeep_dw`, for all tables whose time has come at `now`.
 pub(crate) fn upkeep(now: u64) {
-    let (mut due, mut next) = (Vec::new(), u64::MAX);
+    let (mut due, mut next) = (TcbChunks::new(), u64::MAX);
     OBJECTS.for_each(|objects| {
-        let (mut own, at) = objects.unbalanced(|at| at <= now);
-        due.append(&mut own);
+        let (own, at) = objects.unbalanced(|at| at <= now);
+        due.extend(own);
         next = next.min(at);
     });
     if next != u64::MAX {

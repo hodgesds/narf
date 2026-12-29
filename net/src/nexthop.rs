@@ -24,6 +24,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_lib::errno::{EEXIST, EINVAL, ENOENT, ENOMEM};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{TcbArc, TcbString, TcbVec};
+use narf_lib::tcb_map::{TcbChunks, TcbSet};
 
 use crate::ipv4::Ipv4Addr;
 use crate::ipv6::ndp::{self, FailedNeigh, NeighState};
@@ -177,7 +178,7 @@ impl Member {
 #[derive(Debug)]
 pub(crate) struct Group {
     /// At least one.
-    pub(crate) members: TcbVec<Member>,
+    pub(crate) members: TcbChunks<Member>,
     /// The places of the members by their devices and routers, since a packet may have
     /// many routes through large groups asked for one of these.
     by_way: TcbVec<u32>,
@@ -191,7 +192,7 @@ pub(crate) struct Group {
 impl Group {
     /// `nh_hthr_group_rebalance`: each member has as many of the hashes as its
     /// weight says.
-    fn new(mut members: TcbVec<Member>, fdb: bool, hw_stats: bool) -> Self {
+    fn new(mut members: TcbChunks<Member>, fdb: bool, hw_stats: bool) -> Self {
         let total: u64 = members.iter().map(|m| u64::from(m.weight)).sum();
         let mut sum = 0;
         for member in members.iter_mut() {
@@ -214,7 +215,7 @@ impl Group {
     }
 
     /// The same group with other members.
-    fn with(&self, members: TcbVec<Member>) -> Self {
+    fn with(&self, members: TcbChunks<Member>) -> Self {
         Self {
             table: self.table.clone(),
             ..Self::new(members, self.fdb, self.hw_stats)
@@ -266,11 +267,12 @@ pub(crate) enum Shape {
 impl Shape {
     /// The next hops in their order: the one, or those of the group.
     pub(crate) fn infos(&self) -> impl Iterator<Item = &TcbArc<Info>> {
-        let (one, members): (_, &[Member]) = match self {
-            Self::Single(info) => (Some(info), &[]),
-            Self::Group(group) => (None, &group.members),
+        let (one, members) = match self {
+            Self::Single(info) => (Some(info), None),
+            Self::Group(group) => (None, Some(&group.members)),
         };
-        one.into_iter().chain(members.iter().map(|m| &m.info))
+        let members = members.into_iter().flatten();
+        one.into_iter().chain(members.map(|member| &member.info))
     }
 
     /// The buckets of a group that has some.
@@ -464,7 +466,7 @@ struct Held {
     protocol: u8,
     /// `grp_list`: the numbers of the groups that it is in, the one last that had its
     /// members last.
-    groups: TcbVec<u32>,
+    groups: TcbChunks<u32>,
     /// Its place among the objects of its device (`devhash`), where the one with the
     /// highest number is the first.
     made: u64,
@@ -674,8 +676,7 @@ impl Objects {
             } => (members, fdb, hw_stats),
         };
         let several = members.len() > 1;
-        let mut held = TcbVec::new();
-        held.reserve(members.len());
+        let mut held = TcbChunks::new();
         let mut family = None;
         for (id, weight) in members {
             let Some(member) = self.by_id.get(&id) else {
@@ -754,7 +755,7 @@ impl Objects {
         let nh = held.nh.clone();
         let old = nh.shape();
         let groups = held.groups.iter().filter_map(|id| self.by_id.get(id));
-        let groups: Vec<TcbArc<Nexthop>> = groups.map(|group| group.nh.clone()).collect();
+        let groups: TcbChunks<TcbArc<Nexthop>> = groups.map(|group| group.nh.clone()).collect();
         // A group with one member takes two entries.
         if shape.is_blackhole() && groups.iter().any(|group| group.shape().size() > 2) {
             return Err(invalid(
@@ -828,15 +829,20 @@ impl Objects {
 
     /// `remove_nexthop` for each object that `goes`. A group has the others left, and
     /// goes with the last of them (`remove_nexthop_from_groups`). It looks at each
-    /// object once or twice, however many go.
-    fn remove(&mut self, goes: impl Fn(u32, &Nexthop) -> bool) -> Vec<Changed> {
-        let mut changed = Vec::new();
-        // With their order.
-        let mut groups: Vec<(u32, usize)> = Vec::new();
+    /// object once or twice, however many go. What it lists is in short pieces, since the
+    /// caller has the objects locked.
+    fn remove(&mut self, goes: impl Fn(u32, &Nexthop) -> bool) -> TcbChunks<Changed> {
+        let mut changed = TcbChunks::new();
+        // The groups that lose members, each with its place in their order.
+        let mut places: TcbMap<u32, usize> = TcbMap::new();
+        let mut next = 0;
         self.by_id.retain(|id, held| {
             let goes = goes(*id, &held.nh);
             if goes {
-                groups.extend(held.groups.iter().rev().copied().zip(groups.len()..));
+                for group in held.groups.iter().rev() {
+                    places.get_or_insert(*group, next);
+                    next += 1;
+                }
                 changed.push(Changed::of(held, true));
             }
             !goes
@@ -847,18 +853,14 @@ impl Objects {
         }
         // They are in the order of the numbers.
         let is_gone = |id: u32| {
-            changed
-                .binary_search_by_key(&id, |gone| gone.shown.id)
-                .is_ok()
+            let at = changed.partition_point(|gone| gone.shown.id < id);
+            changed.get(at).is_some_and(|gone| gone.shown.id == id)
         };
-        groups.sort_unstable();
-        groups.dedup_by_key(|(id, _)| *id);
-        let by_number = groups.clone();
-        groups.sort_unstable_by_key(|(_, at)| *at);
-        let mut left_groups = Vec::new();
-        let mut left_members: Vec<u32> = Vec::new();
-        let mut empty: Vec<u32> = Vec::new();
-        for (id, _) in groups {
+        let groups: TcbMap<usize, u32> = places.iter().map(|(id, at)| (*at, *id)).collect();
+        let mut left_groups = TcbChunks::new();
+        let mut left_members: TcbSet<u32> = TcbSet::new();
+        let mut empty: TcbSet<u32> = TcbSet::new();
+        for id in groups.into_values() {
             let Some(held) = self.by_id.get(&id) else {
                 continue;
             };
@@ -866,14 +868,14 @@ impl Objects {
                 continue;
             };
             let members = group.members.iter().filter(|m| !is_gone(m.id));
-            let left: TcbVec<Member> = members.cloned().collect();
+            let left: TcbChunks<Member> = members.cloned().collect();
             left_members.extend(left.iter().map(|m| m.id));
             self.size -= group.members.len() - left.len();
             let gone = left.is_empty();
             if gone {
                 // It is shown with the last one that it had.
                 self.size -= 1;
-                empty.push(id);
+                empty.insert(id);
             } else {
                 if let Some(table) = &group.table {
                     table.note_change();
@@ -885,22 +887,22 @@ impl Objects {
         }
         // `remove_nh_grp_entry`: the group is the last one of each member that it still
         // has.
-        left_members.sort_unstable();
-        left_members.dedup();
-        let place = |group: &u32| {
-            let at = by_number.binary_search_by_key(group, |(id, _)| *id);
-            at.map_or(0, |at| by_number[at].1 + 1)
-        };
         for id in left_members {
-            if let Some(held) = self.by_id.get_mut(&id) {
-                held.groups.sort_by_key(place);
-            }
+            let Some(held) = self.by_id.get_mut(&id) else {
+                continue;
+            };
+            let mut last: TcbMap<usize, u32> = TcbMap::new();
+            held.groups.retain(|group| {
+                let place = places.get(group);
+                last.extend(place.map(|at| (*at, *group)));
+                place.is_none()
+            });
+            held.groups.extend(last.into_values());
         }
-        if !empty.is_empty() {
-            empty.sort_unstable();
-            self.by_id.retain(|id, _| empty.binary_search(id).is_err());
+        for id in &empty {
+            self.by_id.remove(id);
         }
-        changed.append(&mut left_groups);
+        changed.extend(left_groups);
         if !changed.is_empty() {
             self.note_change();
         }
@@ -1011,7 +1013,7 @@ pub(crate) fn insert(
             dead: AtomicBool::new(false),
         }),
         protocol: config.protocol,
-        groups: TcbVec::new(),
+        groups: TcbChunks::new(),
         made: objects.last_made,
         _memory: memory,
     };
@@ -1043,7 +1045,9 @@ pub(crate) fn users_of(net_ns_id: u64, id: u32) -> Users {
     let groups = groups.filter_map(|id| objects.by_id.get(id));
     let users = core::iter::once(held).chain(groups).map(|held| &held.nh);
     let users = users.filter(|nh| nh.is_routed()).cloned();
-    let mut by_id: Vec<_> = users.zip(0..).collect();
+    let users: TcbChunks<(TcbArc<Nexthop>, usize)> = users.zip(0..).collect();
+    drop(objects);
+    let mut by_id: Vec<_> = users.into_iter().collect();
     by_id.sort_unstable_by_key(|(nh, _)| nh.id);
     Users { by_id }
 }
@@ -1051,10 +1055,11 @@ pub(crate) fn users_of(net_ns_id: u64, id: u32) -> Users {
 /// `fib_check_nh_list`, `fib6_check_nh_list`: whether the routes through `users` can
 /// lead to `what`, which is to take the place of an object that they lead through.
 pub(crate) fn users_accept(net_ns_id: u64, users: &Users, what: &What) -> Result<(), Refusal> {
+    let what = what.clone();
     let shape = {
         let objects = OBJECTS.of(net_ns_id);
         let objects = objects.lock();
-        objects.shape_of(what.clone())?
+        objects.shape_of(what)?
     };
     let of_users = |nh: &TcbArc<Nexthop>| users.place_of(nh).is_some();
     for scope in crate::route::scopes_through(net_ns_id, of_users) {
@@ -1104,7 +1109,7 @@ pub(crate) fn forget_routes(net_ns_id: u64, changed: &[Changed]) -> Vec<Group6> 
 pub(crate) fn remove(net_ns_id: u64, id: u32) -> Vec<Changed> {
     let changed = OBJECTS.of(net_ns_id).lock().remove(|at, _| at == id);
     resilient::settle(net_ns_id);
-    changed
+    changed.into_iter().collect()
 }
 
 /// `nexthop_find_by_id`, for a message.
@@ -1154,7 +1159,8 @@ pub(crate) fn held_in(net_ns_id: u64) -> usize {
 /// The listeners are told of their IPv6 routes alone.
 fn flush_device(net_ns_id: u64, iface: &str, all: bool) {
     let goes = |_, nh: &Nexthop| nh.is_out_of(iface) && (all || !nh.shape().is_blackhole());
-    let mut changed = OBJECTS.of(net_ns_id).lock().remove(goes);
+    let changed = OBJECTS.of(net_ns_id).lock().remove(goes);
+    let mut changed: Vec<Changed> = changed.into_iter().collect();
     resilient::settle(net_ns_id);
     let mut routes = forget_routes(net_ns_id, &changed);
     if !routes.is_empty() {
