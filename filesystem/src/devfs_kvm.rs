@@ -1182,6 +1182,9 @@ impl narf_memory::mmu_notifier::MmuIntervalNotifierOps for MemslotInvalidation {
 struct MemslotPinHold {
     _pins: Vec<narf_memory::address_space::UserPagePin>,
     _notifier: narf_memory::mmu_notifier::MmuIntervalNotifier,
+    /// The lists of the slot's pages are charged to the memory
+    /// cgroup of the task that sets it.
+    _memory: KernelCharge,
 }
 
 impl core::fmt::Debug for MemslotPinHold {
@@ -1274,10 +1277,14 @@ fn pin_memslot(
         if pins.len() as u64 != pages {
             return Err(FsError::BadAddress);
         }
+        let size = core::mem::size_of_val(&*pins) + pins.len() * core::mem::size_of::<u64>();
+        let memory = KernelCharge::waiting(KernelItem::SlabUnreclaimable, size as u64)
+            .ok_or(FsError::OutOfMemory)?;
         let hpas: Vec<u64> = pins.iter().map(|pin| pin.phys().raw()).collect();
         let hold = Box::new(MemslotPinHold {
             _pins: pins,
             _notifier: notifier,
+            _memory: memory,
         });
         let token = PinToken::from_pinned(hpas, hold, invalidated).map_err(map_errno)?;
         return Ok(PrePinned {

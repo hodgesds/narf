@@ -2472,7 +2472,8 @@ socket, sockets, epoll watches, and what the network keeps). All that is `kernel
 `vmalloc`, `slab_reclaimable` and `slab_unreclaimable`; `memory.numa_stat` has all of
 these but `percpu` by node. What `/dev/kvm` makes for a task is charged to its cgroup
 too: the pages that a vCPU runs with, of which the page tables of the guest are
-`sec_pagetables`, the pages it shares with the VMM, and the VM and vCPU themselves. Room
+`sec_pagetables`, the pages it shares with the VMM, the VM and vCPU themselves, and the lists of the pages of
+a memory slot. Room
 for the pages of a vCPU is made before the lock of the VM is taken; without it
 `KVM_CREATE_VCPU` is `ENOMEM`. The tables of an IOMMU map memory for drivers and are charged
 to nobody, as with the DMA API of Linux; `SecPageTables` of `/proc/meminfo` has both.
