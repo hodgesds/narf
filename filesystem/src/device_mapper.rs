@@ -17,6 +17,7 @@
 //! the boot-unlocked root becomes an ordinary active mapping (`dm-N`, the
 //! name and DM UUID cryptsetup would give it), so the installed system's
 //! cryptsetup sees the volume as already active and udev names it.
+use crate::devfs::{runtime_renames, RuntimeName};
 use crate::tcb_map::TcbMap;
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture};
 use alloc::{
@@ -497,6 +498,14 @@ impl DirOps for MapperDir {
         };
         Box::pin(async move { result })
     }
+    fn devtmpfs_name(&self, name: &str) -> Option<RuntimeName<'_>> {
+        Some(if name == "control" {
+            RuntimeName::beside_fixed(&MAPPER_LINKS, true)
+        } else {
+            RuntimeName::alias(&MAPPER_LINKS, Self::generated(name))
+        })
+    }
+    runtime_renames!();
     fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = DirEntry> + 'a> {
         Box::new(
             self.enumerate(0, usize::MAX)

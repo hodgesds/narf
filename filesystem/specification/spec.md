@@ -4369,9 +4369,20 @@ directory inode into `fuse_rename_in.newdir` / the `FUSE_LINK` request
 node and uses `FUSE_RENAME2` when Linux `RENAME_*` flags are present.
 `DirOps::rename_whiteout` is `rename_to` with `RENAME_WHITEOUT`: the old name
 becomes the character device 0/0 with mode 0, owned by the user and group that
-the caller passes, in the same step as the move. memfs, ext2/ext4 and btrfs
-make it; FUSE asks its server for it (`FUSE_RENAME2`). An overlay refuses the
+the caller passes, in the same step as the move. memfs, devtmpfs, ext3/ext4 and
+btrfs make it; FUSE asks its server for it (`FUSE_RENAME2`). An overlay refuses the
 flag, as Linux does, and so does every filesystem that keeps the default.
+`RENAME_EXCHANGE` is a flag of `rename_to`, which `DirOps::supports_exchange`
+announces: memfs, devtmpfs, ext3/ext4, btrfs, exfat, minix, FUSE, and an overlay
+whose upper has it.
+
+devtmpfs renames as `shmem_rename2` does, within a directory and between two, what
+programs made in it. `DirOps::devtmpfs_name` gives a rename the map of the other
+directory. One spinlock comes before the locks of two maps, so their order does
+not matter, and a directory knows its parent, so none goes below itself.
+LINUX-GAP: a node that the kernel provides keeps its name (`EPERM`), where root
+can rename any node on Linux, and `/dev/mapper`, `/dev/disk/by-*` and
+`/dev/input/by-*` take no directory.
 Operations spanning distinct connections or mounts report `EXDEV`.
 
 `FileOps` and `DirOps` expose set/get/list/remove extended-attribute

@@ -4860,6 +4860,13 @@ pub trait DirOps: Send + Sync {
         false
     }
 
+    /// Where devtmpfs has `name`, for a rename from or to this directory.
+    /// `None` in every other filesystem, and in a directory of devtmpfs that
+    /// has nodes of the kernel only.
+    fn devtmpfs_name(&self, _name: &str) -> Option<devfs::RuntimeName<'_>> {
+        None
+    }
+
     /// Whether [`DirOps::rename_to`] here takes `RENAME_EXCHANGE`. An overlay
     /// asks its upper before it copies anything up for an exchange.
     fn supports_exchange(&self) -> bool {
