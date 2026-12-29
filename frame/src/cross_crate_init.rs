@@ -288,15 +288,7 @@ fn install_net_stack() {
     );
     narf_net::tcp_stack::init();
 
-    // The kernel's own tests count the frames and routes of their devices.
-    #[cfg(feature = "kernel-test")]
-    {
-        narf_lib::sysctl::ipv6::configure_for_tests();
-        narf_net::ipv6::mcast::configure_for_tests();
-    }
-    narf_net::netlink_route::netconf4::init();
-    narf_net::igmp::init();
-    narf_net::ipv6::conf::init();
+    start_net_events();
 
     // The IPv4 ID generator (`__ip_select_ident`) and the `inet_id` seed
     // draw from the kernel CSPRNG, which lives in narf-filesystem.
@@ -666,16 +658,6 @@ fn install_procfs_net_hooks() {
 
     pn::install_conntrack_count(narf_net::netfilter::conntrack::count_in);
     pn::install_sock_mem(sock_mem_adapter);
-    pn::install_snmp6(narf_net::ipv6::mib::render);
-    pn::install_ipv4_groups(pn::Ipv4Groups {
-        igmp: narf_net::igmp::render_igmp,
-        mcfilter: narf_net::igmp::render_mcfilter,
-    });
-    pn::install_ipv6_groups(pn::Ipv6Groups {
-        igmp6: narf_net::ipv6::mcast::render_igmp6,
-        mcfilter6: narf_net::ipv6::mcast::render_mcfilter6,
-        anycast6: narf_net::ipv6::anycast::render,
-    });
     let frames = narf_memory::frame_stats();
     narf_lib::sysctl::ipv4::init_memory_limits(frames.free as u64, frames.total as u64);
     pn::install_hooks(
@@ -695,6 +677,37 @@ fn install_procfs_net_hooks() {
     );
     // Register the actual /proc/net/* files on the procfs registry.
     pn::register_all();
+    install_net_settings();
+}
+
+/// IPv4 and IPv6 hear of devices, and of writes to their settings, from here on. The
+/// kernel tests run without [`install_all_hooks`] and call this themselves.
+pub(crate) fn start_net_events() {
+    // The kernel's own tests count the frames and routes of their devices.
+    #[cfg(feature = "kernel-test")]
+    {
+        narf_lib::sysctl::ipv6::configure_for_tests();
+        narf_net::ipv6::mcast::configure_for_tests();
+    }
+    narf_net::netlink_route::netconf4::init();
+    narf_net::igmp::init();
+    narf_net::ipv6::conf::init();
+}
+
+/// `/proc/sys/net` with the settings of every device, the IPv6 counters and the multicast
+/// groups. The kernel tests run without [`install_all_hooks`] and need these.
+pub(crate) fn install_net_settings() {
+    use narf_filesystem::procfs::net as pn;
+    pn::install_snmp6(narf_net::ipv6::mib::render);
+    pn::install_ipv4_groups(pn::Ipv4Groups {
+        igmp: narf_net::igmp::render_igmp,
+        mcfilter: narf_net::igmp::render_mcfilter,
+    });
+    pn::install_ipv6_groups(pn::Ipv6Groups {
+        igmp6: narf_net::ipv6::mcast::render_igmp6,
+        mcfilter6: narf_net::ipv6::mcast::render_mcfilter6,
+        anycast6: narf_net::ipv6::anycast::render,
+    });
     // Register the system-wide /proc/sys/net/* sysctl keys.
     narf_filesystem::procfs::sys_net::register_all();
     narf_filesystem::procfs::sys_net::install_device_names(

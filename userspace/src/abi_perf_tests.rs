@@ -1866,6 +1866,7 @@ fn smoke_perf_software_cgroup_switch_counts() -> TestResult {
         let dir = b"/sys/fs/cgroup/t_perf_cg\0";
         // Keep the hierarchy clean even if an assertion below fails.
         narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+        narf_filesystem::cgroupfs::task_released(FAKE_TASK);
         let _ = call_rmdir(dir.as_ptr() as u64);
         let outcome = (|| {
             if call_mkdir(dir.as_ptr() as u64, 0o755) != Some(0) {
@@ -1900,6 +1901,7 @@ fn smoke_perf_software_cgroup_switch_counts() -> TestResult {
             Ok(())
         })();
         narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+        narf_filesystem::cgroupfs::task_released(FAKE_TASK);
         let _ = call_rmdir(dir.as_ptr() as u64);
         let _ = call(Syscall::Close.raw(), a0(fd as u64));
         outcome

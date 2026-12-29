@@ -320,7 +320,8 @@ host harness). An 8,192-entry ceiling also bounds the least-recently-used
 eviction scan. The cache registers the `btrfs-extent-data` shrinker
 (`narf_memory::reclaim::register_shrinker`) on its first fill; under memory
 pressure kswapd's `try_to_free` evicts least recently used entries up to its
-page share, as Linux page reclaim drops clean page-cache folios
+page share, those that lie on the node it works for, as Linux page reclaim drops
+clean page-cache folios
 (`smoke_btrfs_extent_data_cache_bytes_and_shrink`,
 `smoke_btrfs_cache_budgets_follow_ram`).
 
@@ -689,8 +690,9 @@ whatever the machine. It is kept in two generations: fills and hits go to
 the young one, and when the young one would outgrow half the budget the old
 one is dropped and the young one takes its place. Every filesystem's node cache is registered
 with one `btrfs-nodes` shrinker at mount; under pressure it drops the old
-generation first and then young nodes, up to its page share, as Linux page
-reclaim releases the btree inode's extent buffers (`btree_release_folio`;
+generation first and then young nodes, up to its page share and of the NUMA node
+that is reclaimed for, as Linux page reclaim releases the btree inode's extent
+buffers (`btree_release_folio`;
 `smoke_btrfs_node_cache_bytes_and_shrink`, `smoke_btrfs_node_cache_reclaimable`). A node in
 use survives any number of other fills
 (`smoke_btrfs_node_cache_keeps_what_is_used`). It used to be emptied
@@ -1298,6 +1300,11 @@ write-out dropped half-way stays queued and is finished by whoever next
 needs it (§8). A multi-step operation (truncate's tail zeroing then its size
 change) dropped between steps commits the steps it staged; that is not yet
 rolled back (§8 says why the hand-over does not change it).
+
+A commit, a write to the log tree, whoever has the volume to itself (`exclusive`) and the
+write-out of a commit allocate in a `NO_FS` scope: reclaim may have to wait for a commit.
+Linux passes `GFP_NOFS` there, or has a scope as well (`btrfs_iget_logging`,
+`create_pending_snapshot`).
 
 ## 5. Architecture notes
 

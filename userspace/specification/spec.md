@@ -241,11 +241,18 @@ included; a program with a larger template gets the block of one without
 
 The pages of copied segments, the stack and the TLS block are user memory
 (memory §3 `alloc_user_frame_waiting`). `NewFrames` owns them until the region
-does, so a load that fails at any point gives all of them back, and the caller of
-`execve` runs on as it was. The errno is `ENOMEM` when memory was short
-(`ProcessLoadError::is_out_of_memory`), `EPERM` below `mmap_min_addr`, that of
-the interpreter's lookup, and otherwise `ENOEXEC`. A usermode helper (`umh`) that
-fails to load gives `ENOMEM` for the same errors.
+does, so a load that fails at any point gives all of them back. `execve` has the
+point of no return of Linux (`begin_new_exec`): the argument strings are asked
+about, and the headers of the image and of its interpreter are read, before
+anything is mapped. An error up to there is the call's, and its caller runs on as
+it was: `ENOMEM` when memory was short (`ProcessLoadError::is_out_of_memory`),
+`E2BIG` for strings that `vm.overcommit_memory` refuses, that of the interpreter's
+lookup, `ELIBBAD` for an interpreter that is no program of the same kind, and
+otherwise `ENOEXEC`. After it the process dies of SIGSEGV instead
+(`bprm_execve`): a segment that cannot be mapped, or a program past `RLIMIT_AS`,
+`RLIMIT_DATA` or `vm.overcommit_memory`. That is asked about as if the old program
+was gone (`exec_old`), unless a vfork parent or another process runs in its memory.
+A usermode helper (`umh`) that fails to load gives `ENOMEM` for these errors.
 
 Blocking poll/ppoll and select/pselect distinguish providers with a durable
 readiness arm or broadcast notification from silent legacy providers (such
@@ -874,7 +881,8 @@ mount root; descriptor queries use the retained open-description identity.
 These are the modern systemd API-filesystem mount probes.
 
 Linux `munmap(addr, len)` rejects an unaligned address or zero length and
-rounds a non-page-multiple length upward. It removes only the overlapping
+rounds a non-page-multiple length upward. An end inside a huge page of a hugetlb
+mapping is `EINVAL` (`hugetlb_vm_op_split`), for `MAP_FIXED` as well. It removes only the overlapping
 range, splitting VMAs as needed so a surviving prefix or suffix retains its
 backing, permissions, and file-mapping lifetime reference. This does not alter
 the v1 native `OpCode::Munmap` contract: that base-only ring operation still
@@ -953,8 +961,10 @@ file, a file on a superblock Linux marks `SB_I_NOEXEC` (procfs, sysfs,
 cgroupfs, mqueue: `SuperActive::sb_noexec`), and a file opened through a
 `noexec` mount. It also clears the mapping's `VM_MAYEXEC`
 (`RegionPerms::NO_MAY_EXEC`): `mprotect` refuses `PROT_EXEC` on it with
-`EACCES`, and `READ_IMPLIES_EXEC` adds no `PROT_EXEC` to a range holding
-such a mapping.
+`EACCES`, and `READ_IMPLIES_EXEC` adds no `PROT_EXEC` to such a mapping.
+`mprotect` gives it to the others of its range in the one change that it makes
+of the address space (`Protection::with_implied_exec`), and to none that would
+be written and executed without a JIT capability (`EACCES`).
 
 A memfd is a tmpfs file (`memfs::new_shmem_file`) with a seal word in front of
 it. `ftruncate` and `mmap` take no memory; reads of a hole are zero; a fault
@@ -997,7 +1007,21 @@ one's VMA transaction. The owner rows stay, so the next access asks the object
 again; its refusal is SIGBUS.
 
 `mremap(2)` supports no-op resize, real tail shrink, in-place lazy grow,
-`MREMAP_MAYMOVE`, disjoint `MREMAP_FIXED`, and `MREMAP_DONTUNMAP`. Private
+`MREMAP_MAYMOVE`, disjoint `MREMAP_FIXED`, and `MREMAP_DONTUNMAP`. With
+`MREMAP_FIXED` and one length for both it moves every mapping of the range
+(`remap_move`) and keeps the gaps between them; the range may not begin with
+one. All move under one hold of the locks, up to 64; a range of more lets go of
+them after each 64, since they keep interrupts out. The first error, `EPERM` for
+a sealed page among them, ends it with the mappings before it moved. A mapping of a
+file that chooses its own addresses (`FileOps::chooses_mmap_address`,
+`vma_multi_allowed`: BPF maps, ramfs, DRM devices with `DRM_GEM_FOPS`) moves alone, and
+is `EFAULT` in a range with others. What is sealed at the destination is not replaced
+(`EPERM`).
+A hugetlb mapping moves with `MREMAP_FIXED` and shrinks, in place or as it moves, by whole
+huge pages: lengths are rounded up to them, an address inside one is `EINVAL`, the new
+address also where nothing moves, and so are growing and `MREMAP_DONTUNMAP`
+(`align_hugetlb`, `VM_DONTEXPAND`). Its pages go along, those it gives up go back to the pool.
+Private
 relocation may select an interval contained in one VMA, preserves unselected
 head/tail fragments with their exact backing offsets, and transfers selected
 resident backing without copying it; DONTUNMAP retains its exact-private-VMA
@@ -1040,7 +1064,7 @@ Requests below the arena base, a metadata-allocation or overlap failure, and a
 failed tail teardown return the previous break as required by the Linux syscall
 ABI. `RLIMIT_DATA` includes the main executable's file-backed data span and is
 checked against the byte-precise request before page alignment; `RLIMIT_AS`
-charges page-rounded VMA growth but not NARF's synthetic stack-guard entry.
+charges page-rounded VMA growth.
 A shrink unmaps the tail as Linux's `do_vmi_align_munmap` does: a mapping
 that refuses splits (a perf ring) and that the tail cuts fails the call with
 the break unchanged, checked under `mapped_file::with_unsplittable_lock`
@@ -1074,8 +1098,8 @@ therefore clears an older future policy, FUTURE-only leaves current VMA lock
 bits unchanged, and `munlockall` clears both in one address-space transaction.
 Fork children start with neither current nor future memory locks. Eager
 population performed for CURRENT or inherited FUTURE locking is best-effort
-after the lock flags are published, matching Linux; stack guards and hardware
-huge mappings are lock-exempt.
+after the lock flags are published, matching Linux; hardware huge mappings are
+lock-exempt.
 
 The family enforces the caller's process-shared `RLIMIT_MEMLOCK` against
 virtual locked bytes, including lazy ONFAULT pages. Invalid flags precede the
@@ -1116,9 +1140,13 @@ atomically snapshots the old value with any successful update. Raising a hard
 limit, by `setrlimit` or `prlimit64`, takes `CAP_SYS_RESOURCE` in the initial
 user namespace (`capable`) and is `EPERM` without. Automatic
 stack expansion uses the faulting task's process-shared `RLIMIT_STACK`,
-`RLIMIT_AS`, and `RLIMIT_MEMLOCK`; limit failure leaves its guard and PTEs
+`RLIMIT_AS`, and `RLIMIT_MEMLOCK`; limit failure leaves the stack and PTEs
 unchanged and reaches userspace through the Linux stack-fault `ENOMEM`/SIGSEGV
-path.
+path. The stack of a new program is that of `setup_arg_pages`: it ends up to 16 GiB
+(x86_64) or 1 GiB (aarch64) below `DEFAULT_USER_STACK_TOP`, holds the arguments and
+128 KiB more, or up to `RLIMIT_STACK`, and has pages only where the loader wrote. It
+counts in `vm_committed_as` with the size it has. A private anonymous mapping with
+`MAP_GROWSDOWN` is a stack, too. `mremap` treats one as other anonymous memory.
 
 Linux job-control state is process-shared. `setsid(2)` rejects an existing
 process-group leader with `EPERM` without mutation; otherwise SID, PGID, and
@@ -1178,7 +1206,9 @@ before changing any permission. `madvise(MADV_DONTNEED|MADV_FREE)` applies the
 same length rounding and full-coverage rule to base-page mappings before
 discarding resident private backing. Both treat a page-aligned zero-length
 request as a successful no-op; failed hole validation leaves every mapped
-fragment unchanged. `mprotect` is `EACCES`, and changes nothing, for a range with
+fragment unchanged. A private mapping that is locked and
+becomes writable gets pages of its own at once (`mprotect_fixup`), not with
+`MLOCK_ONFAULT`. `mprotect` is `EACCES`, and changes nothing, for a range with
 a mapping that may not have the access (`RegionPerms::may`, Linux's
 `VM_MAYWRITE` and `VM_MAYEXEC`): the vvar page is only ever readable, a SysV
 segment attached with `SHM_RDONLY` cannot be made writable, and `mmap` gives a
@@ -4227,7 +4257,7 @@ identities. Request-only controls such as `MAP_FIXED` are not leaked as VMA
 flags. The ELF loader retains the exact committed PT_LOAD address, rounded
 length, file offset, protection, and PIE/interpreter bias until the shared
 exec commit emits initial program and interpreter records. The committed
-main-stack VMA is emitted as `[stack]`; guard and kernel-private TLS mappings
+main-stack VMA is emitted as `[stack]`; kernel-private TLS mappings
 are not exposed.
 Unsupported sample layouts and platforms without a routed PMU overflow IRQ
 fail explicitly.
@@ -5940,6 +5970,28 @@ snapshot. Counters saturate at `u64::MAX`. Failed and zero-byte calls still coun
 as attempts; a parked call reissued by the kernel adds only transferred bytes.
 Exec retains the task's counters, and the last task reference releases them.
 
+### 3.6.1 Memory that a task has the kernel make
+
+What Linux allocates with `SLAB_ACCOUNT` or `GFP_KERNEL_ACCOUNT` is charged here to
+the memory cgroup of the task that has it made (`narf_memory::KernelCharge`), until
+the last user is gone: tasks, credentials, mappings, open files and descriptor
+tables, namespaces, contexts of `fsopen`, pipes and their buffer arrays, queued
+signals, POSIX timers, semaphore sets and undo lists, message queues and messages,
+shared memory segments, and the marks of inotify and fanotify. An event that waits
+in a group of inotify or fanotify is charged to the cgroup of the group. When it
+has no room the queue overflows, except with `FAN_UNLIMITED_QUEUE`, whose events
+are charged past the limit.
+
+Room is made before a lock is taken: `kmem::charge_first` keeps it ready on the
+CPU, and the object is charged as it is made. Without room the call is `ENOMEM`,
+before anything has changed, or has the errno that Linux has there: `ENFILE` for a
+pipe, `EAGAIN` for a POSIX timer, `ENOSPC` for a memfd. The common calls that make
+a file ask with `fd::room_to_open`; without a free descriptor they are `EMFILE`
+first. A task that changes its CPU in between is charged past the limit instead, and
+so are the files of other calls, credentials, undo lists, and mappings that a call
+cuts in two. Keys, eventfd, timerfd, signalfd and epoll instances are
+charged to nobody by Linux; an epoll watch is charged.
+
 ### 3.7 IA-32 compat ABI (x86_64)
 
 NARF runs i386 Linux programs the way Linux does with `CONFIG_IA32_EMULATION`
@@ -5977,9 +6029,8 @@ an address space of its own class (`load_elf_into_at_file` answers
 - The interpreter must be ELF32 and takes the next span of the mmap cursor
   (`load_elf_interp` through `get_unmapped_area`). The kernel applies no
   relocation to an ELF32 interpreter (`Elf32_Rel` addends are in place).
-- The stack is the 8 MiB reservation ending at `COMPAT32_USER_STACK_TOP` =
-  `TASK_SIZE_32` (`COMPAT32_USER_STACK_BASE` below it), jittered like the
-  64-bit one. The startup block is `create_elf_tables` with `Elf32_Addr`
+- The stack ends at `COMPAT32_USER_STACK_TOP` = `TASK_SIZE_32`, or up to 8 MiB
+  below it, and is as large as the 64-bit one of the same program. The startup block is `create_elf_tables` with `Elf32_Addr`
   words: 4-byte argc/argv/envp, 8-byte `Elf32_auxv_t`, AT_PHENT 32, AT_PLATFORM
   "i686", AT_EXECFN, `esp` 16-byte aligned. No vDSO is mapped and neither
   AT_SYSINFO nor AT_SYSINFO_EHDR is emitted (Linux with `vdso32=0`); no TLS is
@@ -6810,9 +6861,17 @@ that its threads share, and a fork copies it:
 
 `oom_score` is the number by which the OOM killer picks (`oom::oom_badness`):
 resident, swapped and page-table pages, plus `oom_score_adj` thousandths of all
-memory, shown in Linux's range of 0 to 2000. `vm.panic_on_oom` asks for a panic
+memory, shown in Linux's range of 0 to 2000. With `vm.oom_kill_allocating_task` it
+takes the process that asked for the memory instead, if that may be killed. `vm.panic_on_oom` asks for a panic
 instead: with 1 when the machine is out of memory, with 2 at a memory cgroup's
-limit too, and when only the nodes of a policy or a cpuset are full.
+limit too, and when only the nodes of a policy or a cpuset are full. With nobody left
+to kill, for a task that waits for memory of the machine, the kernel panics whatever it
+says (`out_of_memory`), but not while a process that was killed still has memory.
+Before each of these, and with up to ten kills in five seconds, the log has who asked
+for what, the stack and the state of memory (`dump_header`), in the lines of Linux
+(`alloc_report`), and with `vm.oom_dump_tasks`, on at first, a table of the processes that
+can be chosen (`dump_tasks`). It has all but that table of an allocation of the kernel
+that fails or takes long.
 
 A login (`loginuid`, `sessionid`) belongs to the task and is inherited. The
 first write is free, and to change it needs `CAP_AUDIT_CONTROL`; each login gets

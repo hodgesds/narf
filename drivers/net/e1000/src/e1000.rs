@@ -7177,7 +7177,7 @@ mod tests {
             }
             FIXTURE_MMIO.store(csr.virt, Ordering::Release);
             if !FIXTURE_PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
-                narf_scheduler::sleep_pumps::register_nested_only(fixture_pump);
+                narf_scheduler::sleep_pumps::register_device_model(fixture_pump);
             }
             let tx_ring = alloc_coherent(4096, crate::BUILTIN_DOMAIN).unwrap();
             let mut tx_pool = alloc::vec::Vec::with_capacity(TX_RING_LEN);

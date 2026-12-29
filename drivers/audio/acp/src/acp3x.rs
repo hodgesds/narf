@@ -700,7 +700,7 @@ mod tests {
             };
             *MODEL.lock() = &mut *fixture.model as *mut Model as usize;
             if !REGISTERED.swap(true, Ordering::AcqRel) {
-                narf_scheduler::sleep_pumps::register_nested_only(pump);
+                narf_scheduler::sleep_pumps::register_device_model(pump);
             }
             // SAFETY: Fixture owns the fake MMIO window; pre-seed the power state before init runs.
             unsafe {

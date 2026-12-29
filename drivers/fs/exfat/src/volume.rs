@@ -1894,7 +1894,7 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for ExfatVolume<B> {
     }
 
     fn write_inode<'a>(&'a self, _wbc: &'a WritebackControl) -> FsFuture<'a, ()> {
-        alloc::boxed::Box::pin(async move {
+        alloc::boxed::Box::pin(narf_memory::context::nofs(async move {
             let mut result = Ok(());
             // Those that come while this runs are for the next time, and others
             // get their turn between two.
@@ -1909,7 +1909,7 @@ impl<B: BlockDevice + 'static> InodeWritebackOps for ExfatVolume<B> {
             let _guard = self.write_lock.lock().await;
             self.free_removed_locked().await;
             result
-        })
+        }))
     }
 }
 
@@ -1961,7 +1961,7 @@ impl<B: BlockDevice + 'static> FsInstance for ExfatVolume<B> {
         options: &'a str,
     ) -> FsFuture<'a, ()> {
         use narf_filesystem::sb_flags::RDONLY;
-        alloc::boxed::Box::pin(async move {
+        alloc::boxed::Box::pin(narf_memory::context::nofs(async move {
             if sb_mask & sb_flags & RDONLY != 0 && !self.is_read_only() {
                 self.wait_removed().await;
                 let _guard = self.write_lock.lock().await;
@@ -1976,14 +1976,14 @@ impl<B: BlockDevice + 'static> FsInstance for ExfatVolume<B> {
                 return Ok(());
             }
             self.reconfigure(options)
-        })
+        }))
     }
 
     /// `exfat_statfs`: cluster-sized blocks, the heap's clusters, the free
     /// ones by the Allocation Bitmap, no inode table, and
     /// `EXFAT_MAX_FILE_LEN * NLS_MAX_CHARSET_SIZE`-byte names.
     fn statfs<'a>(&'a self) -> narf_filesystem::FsFuture<'a, narf_filesystem::FsStat> {
-        alloc::boxed::Box::pin(async move {
+        alloc::boxed::Box::pin(narf_memory::context::nofs(async move {
             const EXFAT_MAX_FILE_LEN: u32 = 255;
             const NLS_MAX_CHARSET_SIZE: u32 = 6;
             self.wait_removed().await;
@@ -2002,7 +2002,7 @@ impl<B: BlockDevice + 'static> FsInstance for ExfatVolume<B> {
                 name_len: EXFAT_MAX_FILE_LEN * NLS_MAX_CHARSET_SIZE,
                 fragment_size: self.bytes_per_cluster,
             })
-        })
+        }))
     }
 }
 

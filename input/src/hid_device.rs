@@ -534,15 +534,21 @@ mod tests {
 
     static REPORTED_IN: AtomicU8 = AtomicU8::new(0);
     static DROPPED_IN: AtomicU8 = AtomicU8::new(0);
+    /// The domain that a driver is called in. The call has a window for shared
+    /// memory open, and `current_domain` names the domain of the memory then.
+    fn called_in() -> u8 {
+        let _own = narf_memory::OwnAllocScope::enter();
+        current_domain().raw()
+    }
     struct Spy;
     impl HidDriver for Spy {
         fn report(&self, _data: &[u8]) {
-            REPORTED_IN.store(current_domain().raw(), Ordering::Release);
+            REPORTED_IN.store(called_in(), Ordering::Release);
         }
     }
     impl Drop for Spy {
         fn drop(&mut self) {
-            DROPPED_IN.store(current_domain().raw(), Ordering::Release);
+            DROPPED_IN.store(called_in(), Ordering::Release);
         }
     }
 

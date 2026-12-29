@@ -352,6 +352,7 @@ unsafe fn rebind_shared_frames(
             if result.is_ok() && alias.tracked {
                 crate::rmap::remove_without_shrink(old[alias.frame], space.root, alias.va);
                 crate::rmap::add_reserved(phys, space.root, alias.va);
+                space.mark_if_locked(alias.perms, phys, alias.va.raw());
             }
             let Some(flags) = alias.leaf else {
                 continue;

@@ -1443,8 +1443,8 @@ fn e2e_real_rust_module_loads_raw_and_compressed() -> TestResult {
     if module.name() != "test_module" {
         return TestResult::Fail("rustc-built module manifest name mismatch");
     }
-    if module.domain != narf_lib::id::DomainId::SCRATCH {
-        return TestResult::Fail("target_domain was not enforced as SCRATCH");
+    if module.domain != narf_lib::id::DomainId::DRIVER_4 {
+        return TestResult::Fail("target_domain was not enforced as DRIVER_4");
     }
     if *module.state.lock() != crate::lifecycle::ModuleState::Live {
         return TestResult::Fail("rustc-built module did not reach Live");
@@ -1481,7 +1481,7 @@ fn e2e_real_rust_module_loads_raw_and_compressed() -> TestResult {
         Ok(module) => module,
         Err(_) => return TestResult::Fail("compressed rustc-built module failed to load"),
     };
-    if module.domain != narf_lib::id::DomainId::SCRATCH
+    if module.domain != narf_lib::id::DomainId::DRIVER_4
         || *module.state.lock() != crate::lifecycle::ModuleState::Live
         || module.image_size != envelope.len()
     {
@@ -2644,7 +2644,9 @@ fn e2e_amdgpu_module_registration() -> TestResult {
     use narf_bus::driver_match::{
         __module_device_context_count_for_test, __module_thunk_for_test, count, registered,
     };
-    use narf_bus::{BusAddr, BusDevice, BusDeviceCap, BusKind, DeviceId, PcieAddr, ProbeError};
+    use narf_bus::{
+        BusAddr, BusDevice, BusDeviceCap, BusKind, DeviceId, MatchKind, PcieAddr, ProbeError,
+    };
     use narf_capabilities::{Cap, Write};
 
     let Some(initramfs) = narf_initramfs::staged() else {
@@ -2707,7 +2709,12 @@ fn e2e_amdgpu_module_registration() -> TestResult {
     ];
     let identity_ok =
         module.name() == "amdgpu" && module.domain == narf_lib::id::DomainId::DRIVER_2;
-    let expected_rows = amdgpu_pci_ids::pci_matches().count();
+    // The table, and the VGA and 3D controller class rows behind it.
+    let class_rows = registered()
+        .iter()
+        .filter(|m| m.name == "amdgpu-module" && matches!(m.kind, MatchKind::ClassFull { .. }))
+        .count();
+    let expected_rows = amdgpu_pci_ids::pci_matches().count() + 2;
     let installed_rows = count().saturating_sub(before);
     let ids_ok = representatives
         .iter()
@@ -2717,35 +2724,41 @@ fn e2e_amdgpu_module_registration() -> TestResult {
         && [0x7446, 0x164c, 0xffff]
             .iter()
             .all(|&id| __module_thunk_for_test(0x1002, id).is_none());
-    // Exercise the real module callback via the bus trampoline. A
-    // declined HawkPoint probe must let arbitration continue with a
-    // fresh cap and leave no device context behind.
+    // Exercise the real module callback via the bus trampoline. A board
+    // that only a class row matches is declined, so arbitration goes on. A
+    // listed board (HawkPoint) whose config space does not answer fails
+    // its probe. Neither leaves a cap or a device context behind.
     let addr = PcieAddr::new(0x7f35, 0, 2, 0);
-    let device = BusDevice {
+    let display = |device: u16| BusDevice {
         addr: BusAddr::Pcie(addr),
         id: DeviceId {
             vendor: 0x1002,
-            device: 0x1900,
+            device,
             class: 0x030000,
             subsystem_vendor: 0,
             subsystem_id: 0,
         },
         kind: BusKind::Pcie {
             addr,
-            // The registration probe declines from its device token alone.
+            // No ECAM window maps this: every config read is all-ones.
             cfg_phys: narf_memory::PhysAddr::new(0),
         },
     };
-    let declined = registered()
-        .iter()
-        .find(|m| m.name == "amdgpu-module" && m.kind.matches(&device))
-        .is_some_and(|m| {
-            let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
-                .expect("creator-gated mint (#1538)");
-            matches!((m.probe)(device, cap), Err(ProbeError::NotForThisDriver))
-                && cap.check_live().is_err()
-                && __module_device_context_count_for_test(module.id.0) == 0
-        });
+    let probe = |did: u16| -> Option<Result<(), ProbeError>> {
+        let device = display(did);
+        let matches = registered();
+        let row = matches
+            .iter()
+            .find(|m| m.name == "amdgpu-module" && m.kind.matches(&device))?;
+        let cap = Cap::<BusDeviceCap, Write>::bootstrap_with(&crate::creator::creator())
+            .expect("creator-gated mint (#1538)");
+        let result = (row.probe)(device, cap);
+        let released =
+            cap.check_live().is_err() && __module_device_context_count_for_test(module.id.0) == 0;
+        released.then_some(result)
+    };
+    let declined = matches!(probe(0xffff), Some(Err(ProbeError::NotForThisDriver)));
+    let failed = matches!(probe(0x1900), Some(Err(ProbeError::Other(_))));
     drop(module);
     if sys_delete_module("amdgpu").is_err() {
         return TestResult::Fail("could not unload the AMD GPU module");
@@ -2753,7 +2766,7 @@ fn e2e_amdgpu_module_registration() -> TestResult {
     if !identity_ok {
         return TestResult::Fail("AMD module name or graphics domain mismatch");
     }
-    if installed_rows != expected_rows {
+    if installed_rows != expected_rows || class_rows != 2 {
         narf_console::write_str(&format!(
             "amdgpu: module installed {installed_rows} PCI matches, table has {expected_rows}\n"
         ));
@@ -2764,6 +2777,9 @@ fn e2e_amdgpu_module_registration() -> TestResult {
     }
     if !declined {
         return TestResult::Fail("AMD module probe did not decline and release its context");
+    }
+    if !failed {
+        return TestResult::Fail("AMD module probe took a board that does not answer");
     }
     if count() != before
         || representatives
@@ -4198,7 +4214,7 @@ fn e2e_aqc1xx_module_registration() -> TestResult {
         b"narf_netif_set_tx_pools\0",
         b"narf_txq_create\0",
         b"narf_txq_op\0",
-        b"narf_txpool_create\0",
+        b"narf_txpool_create_for\0",
         b"narf_txf_recycle\0",
         b"narf_tx_tstamp_op\0",
         b"narf_netif_publish_rings\0",

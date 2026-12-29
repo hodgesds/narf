@@ -6902,7 +6902,7 @@ impl TxTimeoutFixture {
         }
         FIXTURE_MMIO.store(csr.virt, Ordering::Release);
         if !FIXTURE_PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
-            narf_scheduler::sleep_pumps::register_nested_only(fixture_pump);
+            narf_scheduler::sleep_pumps::register_device_model(fixture_pump);
         }
         let queue_config = super::queues::QueueConfig::single();
         let ring_len = queue_config.ring_len;
@@ -7709,7 +7709,7 @@ impl AtrFixture {
         }
         FIXTURE_MMIO.store(csr.virt, Ordering::Release);
         if !FIXTURE_PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
-            narf_scheduler::sleep_pumps::register_nested_only(fixture_pump);
+            narf_scheduler::sleep_pumps::register_device_model(fixture_pump);
         }
         let queue_config = super::queues::QueueConfig {
             num_tx: 2,

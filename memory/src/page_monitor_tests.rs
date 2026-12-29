@@ -272,6 +272,53 @@ fn smoke_memory_size_stats_split_shared_pages() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_memory_size_stats_split_shared_pages);
 
+/// Each page that is there and locked is told once, in as many steps as the room
+/// needs, and those outside the lock are not.
+fn smoke_memory_locked_pages_are_told() -> TestResult {
+    const BASE: u64 = 0x0000_0080_0190_0000;
+    with_space(|space| {
+        let told = |room: usize| {
+            let mut pages = alloc::vec::Vec::with_capacity(room);
+            let mut all = alloc::vec::Vec::new();
+            let mut at = Some(0);
+            while let Some(from) = at {
+                at = space.locked_pages(from, &mut pages);
+                all.append(&mut pages);
+                if all.len() > 16 {
+                    break;
+                }
+            }
+            all
+        };
+        space.map_region(lazy(BASE, 8, RW)).map_err(|_| "map")?;
+        fault_in(space, BASE, 6)?;
+        if !told(1).is_empty() {
+            return Err("a page is locked that nobody locked");
+        }
+        // Pages 2 to 7, of which 2 to 5 are there.
+        space
+            .mlock_range_onfault(va(BASE, 2), 6 * PAGE)
+            .map_err(|_| "mlock")?;
+        let views = views::<8>(space, BASE);
+        for room in [1, 3, 64] {
+            let pages = told(room);
+            let frames = pages.iter().map(|page| page.frame.raw() / PAGE);
+            if !frames.eq(views[2..6].iter().map(|view| view.frame)) {
+                return Err("not each locked page that is there is told, once");
+            }
+            if pages.iter().any(|page| page.shared) {
+                return Err("a page of one program is shared");
+            }
+        }
+        space.munlock_all().map_err(|_| "munlock")?;
+        if !told(1).is_empty() {
+            return Err("a page stays locked");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("memory", smoke_memory_locked_pages_are_told);
+
 /// `pte_to_pagemap_entry`: an empty page is 0, and the frame's number is for
 /// CAP_SYS_ADMIN.
 fn smoke_memory_pagemap_entries() -> TestResult {

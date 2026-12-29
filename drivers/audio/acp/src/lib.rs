@@ -62,6 +62,7 @@ narf_driver! {
         author: "narf",
         description: "AMD Audio Co-Processor (PDM + SoundWire)",
         target_domain: "input",
+        required_caps: "BusDevice:Write",
     },
     register: do_register,
 }

@@ -1456,7 +1456,10 @@ caches, the canonical local/main/default IPv4 policy rules, and each
 interface's direct-ring `noqueue` discipline respectively,
 echo the request sequence, identify the kernel sender with port ID zero, carry
 `NLM_F_MULTI`, and terminate with `NLMSG_DONE`. Unsupported request types return
-`NLMSG_ERROR(-EOPNOTSUPP)`. An IPv6 address's scope and flags have one
+`NLMSG_ERROR(-EOPNOTSUPP)`. A dump of qdiscs is of the device `tcm_ifindex` and
+the handle `tcm_handle` where they are not 0. A dump of classes (`RTM_GETTCLASS`)
+is always of the device `tcm_ifindex`, and with a `tcm_parent` of the qdisc with
+its major number. An IPv6 address's scope and flags have one
 source, `ipv6::addrs`: `ipv6_addr_scope(addr)` is Linux's IPV6_ADDR_* scope
 bits (0x10 `::1`, 0x20 fe80::/10, 0x40 fec0::/10, 0 otherwise, ULAs
 included), `rt_scope()` maps them to the `RT_SCOPE_*` value RTM_NEWADDR
@@ -1536,8 +1539,7 @@ a request without `RTA_OIF` is for the device that the gateway is reached throug
 or a delete for the first route that it names. The connected route of an address
 with a peer (`IFA_ADDRESS`) leads to the peer (`fib_add_ifaddr`), which can be a
 gateway then. The preferred source of an IPv4 route has to be an address of the
-namespace (`EINVAL`), and several next hops, a next hop object, an encapsulation
-or `RTA_VIA` are `EOPNOTSUPP`. A new IPv4 route needs
+namespace (`EINVAL`), and an encapsulation is `EOPNOTSUPP`. A new IPv4 route needs
 `NLM_F_CREATE` (`ENOENT`) while a new address or IPv6 route does not (only an IPv6
 `NLM_F_REPLACE` of a missing route is `ENOENT`); a missing neighbor needs
 `NLM_F_CREATE` (`ENOENT`) and an existing one is `EEXIST` only under
@@ -1643,8 +1645,130 @@ compared with the first. To IPv6 the request adds one sibling for each next hop,
 each of which needs a gateway (`ip6_route_multipath_add`); if one is refused,
 those before it go again. All this needs CAP_NET_ADMIN over the namespace: a
 handle delegated for one interface neither adds, replaces nor deletes such a
-route. LINUX-GAP: next hop objects (RTM_NEWNEXTHOP, RTA_NH_ID) are `EOPNOTSUPP`,
-as are tunnels (RTA_ENCAP) and gateways of the other family (RTA_VIA).
+route. LINUX-GAP: tunnels (RTA_ENCAP) are `EOPNOTSUPP`.
+
+**IPv4 routes through a router with an IPv6 address.** RTA_VIA names the router with its
+family (`fib_gw_from_via`), for the route, for one of its next hops, and in messages if
+it has an IPv6 address; RTA_GATEWAY beside it is `EINVAL`, and so is RTA_VIA for an IPv6
+route. The device and the router are checked as for an IPv6 route
+(`fib_check_nh_v6_gw`). An object with an IPv6 gateway serves IPv4 routes too. Packets
+get the hardware address of the IPv6 neighbour (`ip_neigh_gw6`), and their source address
+is one of another device if the link has none (`inet_select_addr`). `/proc/net/route`
+shows no gateway for such a route. Routes, what a lookup returns, connections and all
+who send IPv4 packets have the next hop with its family (`route::Gateway`), and the
+neighbour is looked for among those of that family (`arp_cache::lookup`,
+`tcp_stack::neigh_output_on`: `ip_neigh_for_gw`). No IPv4 address has another meaning:
+255.0.0.1 to 255.255.255.254 are gateways and destinations like others.
+
+**Who hears of a change** (`nlmsg_notify`). The messages about the routes, rules, IPv4
+addresses, namespace ids and next hop objects that a request changed have the port of
+its sender and its sequence number. With NLM_F_ECHO the sender gets them as answers,
+before the ACK, and does not hear them as a listener too; so it is for a device that the
+request made or deleted. Messages about neighbours, IPv6 addresses and a device that
+only changed name nobody and are not echoed, as in Linux. As many answers are kept as the
+sender's receive buffer holds, and one more, for which it hears `ENOBUFS`. RTNLGRP_TC
+hears of qdiscs (`qdisc_notify`), in one datagram: RTM_DELQDISC of the one that went and
+RTM_NEWQDISC of the one that came in its place, with NLM_F_REPLACE, or of the one whose
+parameters changed. The default qdiscs that a device gets by itself are told of to nobody.
+Classes are those of `mq`, which no request changes, and there are no filters.
+
+**Next hop objects** (`nexthop`, `ip nexthop`). RTM_NEWNEXTHOP makes one with a
+number of the namespace, or the next free one if it asks for none: a device with or
+without a gateway, a blackhole, the other end of a tunnel (NHA_FDB), or a group of
+others with a weight of 1 to 65535 each (NHA_GROUP). A group is not in a group, a
+blackhole only alone, and the ends of tunnels only with each other. The device has
+to be up and to have carrier, and the gateway is checked as that of a route.
+NLM_F_REPLACE has an object say something else, in its groups too; a group never
+takes the place of an object that is none, nor the other way round. RTM_DELNEXTHOP
+takes the object out of its groups, and a group goes with its last member. So do the
+objects of a device that is set down, loses its carrier or is unregistered
+(`nh_netdev_event`), without a message, and all with their namespace. RTM_GETNEXTHOP
+answers for one number, or dumps them in the order of these, by family, device,
+master (NHA_MASTER) or groups alone (NHA_GROUPS), with the packets of each member if
+asked (NHA_OP_FLAGS); where these are more than an attribute holds, the request is
+`EMSGSIZE`, and so ends a dump. RTNLGRP_NEXTHOP hears of what is made, changed and deleted: of an
+object that goes, then of the groups that lose it, first of the one that got its members
+or lost one last (`remove_nexthop_from_groups`), and of the IPv6 routes of each right
+behind it. All but the reading needs CAP_NET_ADMIN over the namespace. An object counts
+towards the 65536 addresses, routes and rules that a namespace other than the initial
+one has at most, and so does each member of a group. Linux has only the memory for a
+bound; here the number bounds the time that a change of a table takes with interrupts
+off, beside the charge to the memory cgroup.
+LINUX-GAP: tunnels (NHA_ENCAP) are `EOPNOTSUPP`.
+
+**Groups that keep a flow where it is** (`nexthop::resilient`, NHA_GROUP_TYPE 1). The
+hash of a flow names one of the 1 to 65535 buckets of the group (NHA_RES_GROUP, only
+given when the group is made), and the bucket leads to a member. Each member is to have
+as many buckets as its weight says. When members or weights change, those without a
+member move at once, and so do idle ones of a member with too many: the ones no packet
+took for the idle timer (120 s) or since they moved last. A bucket in use moves only once
+the group was unbalanced for longer than the unbalanced timer, if that is not 0. Later
+moves are made by one delayed work, at the first time that a bucket may move but not
+within half a second, and RTNLGRP_NEXTHOP hears of each (RTM_NEWNEXTHOPBUCKET).
+RTM_GETNEXTHOPBUCKET shows one bucket, or dumps them by group, member, device or master.
+A packet reads its bucket without a lock. The buckets change with the lock of the
+namespace's objects held, one group at a time.
+
+**Tunnels over IPv6** (`vxlan::v6`, `vxlan_xmit_one`). A vxlan device with an IPv6
+address of its own (IFLA_VXLAN_LOCAL6) or of the other end (IFLA_VXLAN_GROUP6) sends and
+receives over IPv6, any other over IPv4. It has no address of the other family, and only
+one over IPv6 has a flow label (`EINVAL`); an entry of its forwarding table with an
+address of the other family is `EAFNOSUPPORT`. A device that sends to a group, or from a
+link-local address, needs the device to send out of (`EINVAL`), on which IPv6 is not
+disabled (`EPERM`), and two devices of a namespace do not get the frames of one VNI on one
+port over one family (`EEXIST`). The MTU is no more than that of the device below less 50
+bytes, or 70 over IPv6 (`vxlan_config_apply`). The packet around a frame has the
+device's address as its source, or the one that the route gives; the device's TTL, or the
+hop limit of the route or else of the device below, or 1 for a group; the device's flow
+label, or that of the frame's packet (IFLA_VXLAN_LABEL_POLICY); and the
+device's traffic class, or that of the frame's packet if the device has 1. The congestion
+bits are those of the frame's packet, over IPv4 too (`INET_ECN_encapsulate`). The UDP
+checksum is sent, unless the device has IFLA_VXLAN_UDP_ZERO_CSUM6_TX, and a datagram
+without one is taken only for the port of a device with IFLA_VXLAN_UDP_ZERO_CSUM6_RX.
+A packet that does not fit the path is dropped, not cut into fragments.
+
+**Addresses behind a tunnel** (`vxlan::object`). An entry of a vxlan device's forwarding
+table leads to a group of the other ends of tunnels in place of a remote (NDA_NH_ID,
+`bridge fdb add ... nhid`), of the family of the device's own remote (`EAFNOSUPPORT`).
+Each flow goes to the end that its hash falls to, and to the UDP port of that if it has
+one (NHA_DST_PORT). The entry is not learned over, and a device that learns drops frames
+from its address (`vxlan_snoop`), but notes that this was seen. An entry with neither
+NUD_PERMANENT nor NUD_NOARP ages like a learned one, and goes when the device is set down.
+A request without NLM_F_REPLACE for one that is there changes its state, and one with it
+the group; another remote never takes its place. Listeners hear of all this, but not of
+the entries that go with their group (`vxlan_nexthop_event`, `vxlan_fdb_nh_flush`).
+
+**Routes through an object.** RTA_NH_ID gives a route of either family the next hops
+of an object, in place of a device, a gateway or RTA_MULTIPATH; with one of these, or
+where there is no such object, the request is `EINVAL`, as it is for an object that
+cannot serve the route (`fib_check_nexthop`, `fib6_check_nexthop`): the end of a
+tunnel, an IPv4 one for IPv6, a group or a gateway for a route of scope host. An
+object is not replaced by one that its routes, or those of its groups, cannot take. A
+packet takes the member of a group that its hash falls to by the weights
+(`nexthop_select_path_hthr`), or another one while the neighbour of that one does not
+answer, and one for a device a member out of that device. An object that is a
+blackhole refuses the packets with `EINVAL`. An IPv6 route none of whose routers
+answers is passed by while there is another one; the neighbours tell it when one
+fails or answers, as they tell a route with a gateway of its own, and
+`router_probe_interval` is that of the device of each. When an object says something else
+or goes, whoever keeps a way of its routes looks it up again (`nh_rt_cache_flush`), and the
+path MTUs behind those and what the next hop redirected are forgotten
+(`fib_nh_common_release`). A route goes with
+its object, whatever its type, and is deleted by the number of the object or without
+a next hop; it needs CAP_NET_ADMIN over the namespace. What is done for all routes
+looks at the members of an object once, however many of the routes lead through it,
+and a lookup finds a member by its device without looking at each. A lookup asks the
+route and its object alone: `FibAlias::nh` and `Group::nh` hold that, and what a
+lookup returns has the one next hop instead. Messages have RTA_NH_ID, and with
+`net.ipv4.nexthop_compat_mode` (1, and each namespace has its own) also what the object
+says. The metrics are those of the route, whatever the object. A group with more next
+hops than fit one attribute ends a dump with `EMSGSIZE` (`nexthop_mpath_fill_node`), and
+is without them in what the listeners are told. In that mode RTM_NEWROUTE with
+NLM_F_REPLACE tells each route through an object that was replaced, and RTM_DELROUTE
+each IPv6 one through an object that is gone. The routes of the object come first, then
+those of its groups, from the one on that got its members last; of each the IPv4 ones, and
+then the IPv6 ones, of which the one that was added last is the first (`f6i_list`). The
+objects of a device go from the one on that was made last (`nexthop_flush_dev`).
 
 **Routes that refuse packets.** A route of type blackhole, unreachable or
 prohibit in either family answers a lookup with `EINVAL`, `EHOSTUNREACH` or
@@ -1788,7 +1912,7 @@ the new device is made in.
 its addresses and routes, the old namespace gets `RTM_DELLINK` and the new one
 `RTM_NEWLINK`. `lo`, bridges, bonds and the devices of a wiphy
 (`install_wireless_dev_hook`) do not move (`EINVAL`). The move, `RTM_DELLINK` and
-the address requests hold `rtnl_lock`. A process that has exited has no
+the address requests hold `rtnl_lock`, and so does RTM_NEWROUTE. A process that has exited has no
 namespaces but its PID and user ones: `IFLA_NET_NS_PID` is `ESRCH`, its
 `/proc/<pid>/ns` files cannot be opened, and its pidfd's namespace ioctls are
 `ESRCH`.
@@ -1958,7 +2082,7 @@ output device (only its routes count, else on-link there; an unknown index
 is `ENODEV`) and `RTA_SRC` as the source, and answers the cloned route as
 `rt_fill_info` does: rtm_dst_len 32, `RTM_F_CLONED`, `RTPROT_UNSPEC`,
 `RTA_TABLE`, `RTA_DST`, `RTA_OIF`, `RTA_PREFSRC` (unless `RTA_SRC` fixed
-the source), `RTA_GATEWAY`, `RTA_METRICS` with the path MTU if an ICMP error said
+the source), `RTA_GATEWAY` or `RTA_VIA`, `RTA_METRICS` with the path MTU if an ICMP error said
 one, `RTA_MARK`, `RTA_UID` and `RTA_CACHEINFO`; a local destination is an
 `RTN_LOCAL` route through lo in the local table. With `RTM_F_FIB_MATCH` it
 answers the matched FIB entry instead. No route is `ENETUNREACH`. For packets
@@ -1970,8 +2094,8 @@ gateway of a redirect and the path MTU with `RTM_F_CLONED` where there is one. A
 address of this host is an `RTN_LOCAL` route through lo and a group an
 `RTN_MULTICAST` one, both in the local table. Without a source, or to a group or a
 link-local address, only a route out of `RTA_OIF` will do (`ENETUNREACH`), else one
-out of it is preferred. With `RTM_F_FIB_MATCH` a route with more than 1024 next hops
-is `EMSGSIZE`. A family other than these returns `EOPNOTSUPP`.
+out of it is preferred. With `RTM_F_FIB_MATCH` a route of either family whose message is
+longer than `NLMSG_GOODSIZE` is `EMSGSIZE`. A family other than these returns `EOPNOTSUPP`.
 IPv6 routes carry `ipv6::route::Route::{protocol, pref}`: an RA's default
 route is `RTPROT_RA` at metric 1024 with the RA's router preference
 (`rt6_add_dflt_router`), a PIO prefix route `RTPROT_KERNEL` at 256, and an
@@ -1986,7 +2110,7 @@ only, and nothing else, when it sets `RTM_F_CLONED`.
 Address dumps honor `ifa_family`, and `ifa_index` only under strict checking;
 route dumps honor `rtm_family`, and under strict checking `rtm_table` /
 `RTA_TABLE`, `RTA_OIF`, `rtm_protocol`, and `rtm_type`; neighbor dumps filter
-by `NDA_IFINDEX` / `NDA_MASTER`; qdisc dumps cover every device. A valid
+by `NDA_IFINDEX` / `NDA_MASTER`; qdisc and class dumps by `tcm_ifindex`. A valid
 filter with no matching objects returns an empty dump terminated by
 `NLMSG_DONE`.
 
@@ -2001,10 +2125,12 @@ bridge-family neighbor dumps report bridge and vxlan forwarding
 tables; multicast-database dumps report a bridge's snooped and
 permanent groups by group and source; address-label dumps report the
 namespace's label table, seeded with Linux's defaults. The matching
-add/delete requests work. Filters, actions, and nexthop objects do
+add/delete requests work. Filters and actions do
 not exist yet, so their dumps are empty, terminated by `NLMSG_DONE`.
-A dump's first datagram is sized by the table's largest message
-(`min_dump_alloc`), a namespace's devices are kept together so its
+A dump's datagrams have room for `NLMSG_GOODSIZE`, or for as much as the
+reader's last buffer had, and more only for a message that is longer, so
+that a reader with a buffer of a page misses nothing.
+A namespace's devices are kept together so its
 listing looks at no other namespace's, a WireGuard listing ends when
 the peer it stopped at was removed, and PF_KEY dumps walk the SAD/SPD
 a batch at a time instead of copying the table.
@@ -3780,10 +3906,11 @@ object goes, whoever removes it, and a refusal is Linux's errno.
 | --- | --- | --- |
 | IPv4 and IPv6 address, with its prefix route | yes | `ENOBUFS` |
 | IPv4 route, IPv6 route, rule | yes | `ENOBUFS`, `ENOMEM`, `ENOMEM` |
+| next hop object, with the members of a group | yes (Linux does not) | `ENOMEM` |
 | device made by a program, with its counters | yes | `ENOMEM` |
 | network namespace with its `lo` (`NETWORK_NAMESPACE_MEMORY`, by the caller of `create_network_namespace`) | yes | `ENOMEM` |
 | nftables table, chain, rule, set, element | yes | `ENOMEM` |
-| list of next hops of an IPv4 route (`fib_info`), neighbour, nexthop, conntrack entry, xfrm state and policy, qdisc, class and filter, bridge `fdb`/`mdb`, vxlan `fdb`, WireGuard peer | no, as in Linux | their own limits |
+| list of next hops of an IPv4 route (`fib_info`), neighbour, conntrack entry, xfrm state and policy, qdisc, class and filter, bridge `fdb`/`mdb`, vxlan `fdb`, WireGuard peer | no, as in Linux | their own limits |
 | what the kernel makes itself: address or route from an advertisement, device of a driver | no | |
 
 ### 3.7a TCP sysctls (`narf_lib::sysctl::tcp`)
@@ -6134,7 +6261,8 @@ References (public-only, all IETF documents):
   schema. The group `ioam6_events` hears of each trace.
 - `ipv6::flowlabel::make` gives a packet without a flow label one of its flow, as
   `net.ipv6.auto_flowlabels` and `IPV6_AUTOFLOWLABEL` say (`ip6_make_flowlabel`), but
-  none to neighbour discovery and to what a tunnel sends. For a TCP segment
+  none to neighbour discovery and to what a tunnel sends (a vxlan device may name one).
+  For a TCP segment
   (`tcp::flow_label`) the transmit hash of its connection counts in place of the
   addresses and ports. `net.ipv6.flowlabel_reflect` gives connections (1), resets (2)
   and echo replies (4) that of the packet they answer. With `IPV6_FLOWINFO_SEND` a

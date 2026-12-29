@@ -2574,14 +2574,21 @@ fn smoke_domain_fault_contained_by_trampoline() -> TestResult {
         (0, private_base, 15, Some(DomainFaultKind::PrivateSlot)),
         // Own private slot: a bug in the owner, not a fence refusal.
         (0, private_base, 9, None),
-        // Confined BPF slot from a driver domain: contained; from BPF: no.
+        // Confined BPF slot from a driver domain: contained. From BPF it
+        // is an unpopulated page of its own window, which the BPF entry
+        // trampoline contains.
         (
             0,
             0xFFFF_0000_0000_0000 | (273 << 39),
             15,
             Some(DomainFaultKind::ConfinedSlot),
         ),
-        (0, 0xFFFF_0000_0000_0000 | (273 << 39), 14, None),
+        (
+            0,
+            0xFFFF_0000_0000_0000 | (273 << 39),
+            14,
+            Some(DomainFaultKind::ConfinedSlot),
+        ),
         // FRAME faults are kernel bugs, never containment.
         (0, private_base, 0, None),
         // Ordinary not-present kernel address: panic surface.
@@ -2685,8 +2692,8 @@ kernel_test_in!("modules/domain", smoke_pks_verify);
 /// #4011 S2 aarch64 parity: a synchronous MTE tag-check fault inside
 /// armed module code is contained by the entry trampoline instead of
 /// panicking, and the classifier refuses everything that is not the
-/// enforcement refusal — FRAME/builtin, BPF, and non-enforcement
-/// faults keep the panic surface.
+/// enforcement refusal — FRAME/builtin and non-enforcement faults
+/// keep the panic surface. A BPF scope is contained like a module's.
 ///
 /// The fault is real: an untagged pointer into SCRATCH domain-heap
 /// memory, loaded from inside a SCRATCH scope, raises DFSC
@@ -2715,8 +2722,9 @@ fn smoke_aarch64_domain_fault_contained_by_trampoline() -> TestResult {
         (esr(0b10_0101, 0b01_0001), 9, tag),
         // FRAME / unscoped builtin: kernel bug, never containment.
         (esr(0b10_0101, 0b01_0001), 0, None),
-        // BPF domain: extable surface, no quarantine owner.
-        (esr(0b10_0101, 0b01_0001), 14, None),
+        // BPF domain: the extable is asked first, then the BPF entry
+        // trampoline contains what is left (interpreter, kfunc shim).
+        (esr(0b10_0101, 0b01_0001), 14, tag),
         // Lower-EL (EL0) data abort: signal surface.
         (esr(0b10_0100, 0b01_0001), 15, None),
         // Instruction abort from current EL: not a data fence.
@@ -2789,26 +2797,33 @@ fn smoke_aarch64_domain_fault_contained_by_trampoline() -> TestResult {
         return TestResult::Fail("guarded tagged load did not return");
     }
 
+    // A module's scope, then the BPF scope that
+    // `narf_bpf::domain::run_guarded` arms.
     let before = contained_count();
-    let scope = crate::domain::enter(DomainId::SCRATCH);
-    let outcome = run_guarded(owner, DomainId::SCRATCH.raw(), lo, hi, || load_plain(plain));
-    crate::domain::exit(scope);
+    let outcomes = [DomainId::SCRATCH, DomainId::BPF].map(|domain| {
+        let scope = crate::domain::enter(domain);
+        let outcome = run_guarded(owner, domain.raw(), lo, hi, || load_plain(plain));
+        crate::domain::exit(scope);
+        (domain, outcome)
+    });
     // SAFETY: MRS SCTLR_EL1.
     let tcf_after = unsafe { mte::tcf_mode() };
     // SAFETY: from `domain_heap::alloc` with this layout, and no
     // longer read.
     unsafe { domain_heap::free(p, layout) };
-    match outcome {
-        Err(fault)
-            if fault.kind == DomainFaultKind::TagCheck
-                && mte::with_tag(fault.addr, mte::UNTAGGED_KERNEL_TAG) == plain
-                && fault.pc >= lo
-                && fault.pc < hi
-                && fault.domain == DomainId::SCRATCH.raw() => {}
-        Err(_) => return TestResult::Fail("contained aarch64 fault misclassified"),
-        Ok(_) => return TestResult::Fail("untagged in-scope load did not fault"),
+    for (domain, outcome) in outcomes {
+        match outcome {
+            Err(fault)
+                if fault.kind == DomainFaultKind::TagCheck
+                    && mte::with_tag(fault.addr, mte::UNTAGGED_KERNEL_TAG) == plain
+                    && fault.pc >= lo
+                    && fault.pc < hi
+                    && fault.domain == domain.raw() => {}
+            Err(_) => return TestResult::Fail("contained aarch64 fault misclassified"),
+            Ok(_) => return TestResult::Fail("untagged in-scope load did not fault"),
+        }
     }
-    if contained_count() != before + 1 {
+    if contained_count() != before + 2 {
         return TestResult::Fail("contained aarch64 fault was not counted");
     }
     if tcf_after != mte::TCF_IGNORE {

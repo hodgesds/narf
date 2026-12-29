@@ -4603,9 +4603,6 @@ pub fn __install_module_netif_for_test(
     token: u64,
     mac: [u8; 6],
 ) -> Option<(alloc::string::String, u32)> {
-    extern "C" fn discard_tx(_token: u64, _frame: *const u8, _len: usize) -> i32 {
-        0
-    }
     let device = BusDevice {
         addr: crate::BusAddr::Mmio(narf_memory::PhysAddr::new(0)),
         kind: BusKind::VirtioMmio {
@@ -4621,6 +4618,46 @@ pub fn __install_module_netif_for_test(
             subsystem_id: 0,
         },
     };
+    install_netif_fixture(owner, token, mac, device)
+}
+
+#[doc(hidden)]
+/// Test-only: as [`__install_module_netif_for_test`], for a PCI function of
+/// segment 0. A Devicetree boot has DMA facts for PCI functions alone
+/// (`crate::dma::configure`), so a smoke whose netdev transmits owned frames
+/// needs this one. Nothing answers at the address: config reads are all-ones.
+pub fn __install_module_pci_netif_for_test(
+    owner: u64,
+    token: u64,
+    mac: [u8; 6],
+) -> Option<(alloc::string::String, u32)> {
+    let addr = crate::PcieAddr::new(0, 0xfe, 0x1f, 0);
+    let device = BusDevice {
+        addr: BusAddr::Pcie(addr),
+        kind: BusKind::Pcie {
+            addr,
+            cfg_phys: narf_memory::PhysAddr::new(0),
+        },
+        id: crate::DeviceId {
+            vendor: 0xffff,
+            device: 0xffff,
+            class: 0x020000,
+            subsystem_vendor: 0,
+            subsystem_id: 0,
+        },
+    };
+    install_netif_fixture(owner, token, mac, device)
+}
+
+fn install_netif_fixture(
+    owner: u64,
+    token: u64,
+    mac: [u8; 6],
+    device: BusDevice,
+) -> Option<(alloc::string::String, u32)> {
+    extern "C" fn discard_tx(_token: u64, _frame: *const u8, _len: usize) -> i32 {
+        0
+    }
     install_device_ctx(
         owner,
         token,
@@ -4678,12 +4715,14 @@ fn smoke_module_dma_quarantine_survives_context_teardown() -> narf_kernel_test::
     use narf_memory::PhysAddr;
     let owner = 0x1_2250;
     let token = 0x1_2251;
+    // A PCI function that is not there, in the domain of the host bridge: that is
+    // where a function's DMA configuration comes from on aarch64.
+    let addr = crate::PcieAddr::new(0, 0x7d, 0, 0);
     let device = BusDevice {
-        addr: BusAddr::Mmio(PhysAddr::new(0)),
-        kind: BusKind::VirtioMmio {
-            base: PhysAddr::new(0),
-            len: 0x200,
-            device_id: 1,
+        addr: BusAddr::Pcie(addr),
+        kind: BusKind::Pcie {
+            addr,
+            cfg_phys: PhysAddr::new(0),
         },
         id: DeviceId {
             vendor: 0xffff,

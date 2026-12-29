@@ -5196,38 +5196,37 @@ kernel_test_in!(
     smoke_memory_dontunmap_drains_deferred_unmap_of_destination
 );
 
-/// Stack growth publishes the gap under the guard page. A mapping that used
-/// to sit there may have an unmap still parked, which the growth must retire
-/// before the stack covers that VA (Linux `expand_downwards`, mm/vma.c).
+/// Stack growth publishes what is below the stack. A mapping that used to sit there
+/// may have an unmap still parked, which the growth must retire before the stack covers
+/// that VA (Linux `expand_downwards`, mm/vma.c).
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn smoke_memory_stack_growth_drains_deferred_unmap_below_guard() -> TestResult {
+fn smoke_memory_stack_growth_drains_deferred_unmap_below_it() -> TestResult {
     use crate::{PhysAddr, Region, RegionPerms, VirtAddr};
 
-    const GUARD: u64 = 0x0000_0080_1800_1000;
-    let below = GUARD - 0x1000;
+    const STACK: u64 = 0x0000_0080_1800_1000;
+    let below = STACK - 0x1000;
     let a = match space_with_parked_unmap(below) {
         Ok(a) => a,
         Err(result) => return result,
     };
     if a.map_region(Region {
-        base: VirtAddr::new(GUARD),
+        base: VirtAddr::new(STACK),
         len: 0x1000,
-        perms: RegionPerms::STACK_GUARD | RegionPerms::LOCK_EXEMPT,
+        perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::STACK_SEGMENT,
         phys: alloc::vec![PhysAddr::new(0)].into(),
     })
     .is_err()
     {
-        return TestResult::Fail("stack guard was rejected");
+        return TestResult::Fail("stack was rejected");
     }
-    // Mapping the guard is itself a publication next to the parked page; it
+    // Mapping the stack is itself a publication next to the parked page; it
     // must not have drained it, or the growth below proves nothing.
     if !a.__test_deferred_flush_overlaps(VirtAddr::new(below), 0x1000) {
         return TestResult::Skip("the munmap did not stay deferred");
     }
-    // SAFETY: live user root; the fault lands in this smoke's guard page.
-    let grown = unsafe { a.try_grow_stack(VirtAddr::new(GUARD + 8)) };
+    // SAFETY: live user root; the fault lands right below this smoke's stack.
+    let grown = unsafe { a.try_grow_stack(VirtAddr::new(below + 8)) };
     let still_parked = a.__test_deferred_flush_overlaps(VirtAddr::new(below), 0x1000);
-    // Same disposal as the stack-growth smokes above.
     core::mem::forget(a);
     if grown.is_err() {
         return TestResult::Fail("stack growth over the unmapped page failed");
@@ -5240,7 +5239,7 @@ fn smoke_memory_stack_growth_drains_deferred_unmap_below_guard() -> TestResult {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 kernel_test_in!(
     "memory/deferred_flush",
-    smoke_memory_stack_growth_drains_deferred_unmap_below_guard
+    smoke_memory_stack_growth_drains_deferred_unmap_below_it
 );
 
 /// A fresh user address space with one private anonymous mapping of `pages`
@@ -8766,7 +8765,8 @@ fn smoke_memory_address_space_batched_swap_lifecycle() -> TestResult {
         N,
     );
     // SAFETY: test owns this live address space and its private resident run.
-    let report = unsafe { aspace.swap_out_reclaim_plan(&plan) };
+    let report =
+        unsafe { aspace.swap_out_reclaim_plan(&plan, &crate::reclaim::ReclaimCtx::global(0)) };
     if report.error.is_some() || report.swapped_pages != N || report.submissions != 1 {
         return TestResult::Fail("AddressSpace batch page-out failed");
     }
@@ -9194,7 +9194,8 @@ fn smoke_memory_anon_reclaim_scan_drives_swap() -> TestResult {
         }
         let plan = plan_reclaim_ranges(&candidates, N, N);
         // SAFETY: test owns this live address space and its private resident run.
-        let report = unsafe { aspace.swap_out_reclaim_plan(&plan) };
+        let report =
+            unsafe { aspace.swap_out_reclaim_plan(&plan, &crate::reclaim::ReclaimCtx::global(0)) };
         if report.error.is_some() || report.swapped_pages != N {
             return TestResult::Fail("scan candidates did not swap out cleanly");
         }
@@ -9855,7 +9856,8 @@ fn smoke_memory_rmap_swap_roundtrip() -> TestResult {
             N,
         );
         // SAFETY: test owns this live address space and its private resident run.
-        let report = unsafe { aspace.swap_out_reclaim_plan(&plan) };
+        let report =
+            unsafe { aspace.swap_out_reclaim_plan(&plan, &crate::reclaim::ReclaimCtx::global(0)) };
         if report.error.is_some() || report.swapped_pages != N {
             return TestResult::Fail("swap-out did not evict every page");
         }
@@ -10170,237 +10172,6 @@ fn smoke_memory_demand_alloc_zero_fills_frame() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_memory_demand_alloc_zero_fills_frame);
 
-// ── stack auto-extension — AddressSpace::try_grow_stack ──────────
-//
-// The SysV stack init path installs a STACK_GUARD region one page
-// below the user stack. A user-mode write that lands in that
-// region faults with P=0 and the kernel #PF dispatch routes it
-// into try_grow_stack: a fresh frame is allocated + zeroed, the
-// guard region is promoted to R+W (PTE installed), and a new
-// one-page guard region is appended directly below. The behaviour
-// is POSIX.1-2017 §2.2.2 implementation-defined territory; the
-// shape mirrors the standard stack auto-extension contract.
-
-/// Happy path: faulting inside a STACK_GUARD region promotes it
-/// to R+W (installing a PTE) AND appends a fresh guard region
-/// one page below.
-#[cfg(target_arch = "x86_64")]
-fn smoke_memory_try_grow_stack_promotes_and_installs_new_guard() -> TestResult {
-    use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
-
-    // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    let a = match unsafe { AddressSpace::new_for_user() } {
-        Ok(a) => a,
-        Err(_) => return TestResult::Skip("new_for_user failed"),
-    };
-    let guard = 0x0000_0080_0100_0000u64;
-    a.map_region(Region {
-        base: VirtAddr::new(guard),
-        len: 0x1000,
-        perms: RegionPerms::STACK_GUARD,
-        phys: alloc::vec![PhysAddr::new(0)].into(),
-    })
-    .expect("map_region guard");
-    // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    if unsafe { a.materialize() }.is_err() {
-        return TestResult::Fail("materialize failed");
-    }
-    // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    if unsafe { translate_arch(a.root, VirtAddr::new(guard)) }.is_some() {
-        core::mem::forget(a);
-        return TestResult::Fail("STACK_GUARD region had a PTE before grow");
-    }
-    // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    if unsafe { a.try_grow_stack(VirtAddr::new(guard + 0x10)) }.is_err() {
-        core::mem::forget(a);
-        return TestResult::Fail("try_grow_stack failed on a STACK_GUARD region");
-    }
-    // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    let promoted_pte = unsafe { translate_arch(a.root, VirtAddr::new(guard)) };
-    // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    let new_guard_pte = unsafe { translate_arch(a.root, VirtAddr::new(guard - 0x1000)) };
-    let snap = a.regions_snapshot();
-    let region_count = snap.len();
-    let new_guard_present = snap
-        .iter()
-        .any(|r| r.base.as_u64() == guard - 0x1000 && r.perms.contains(RegionPerms::STACK_GUARD));
-    let promoted = snap
-        .iter()
-        .find(|r| r.base.as_u64() == guard)
-        .map(|r| r.perms.contains(RegionPerms::WRITE))
-        .unwrap_or(false);
-    core::mem::forget(a);
-    if promoted_pte.is_none() {
-        return TestResult::Fail("promoted guard didn't get a PTE");
-    }
-    if new_guard_pte.is_some() {
-        return TestResult::Fail("new guard region got a PTE (must stay not-present)");
-    }
-    if region_count != 2 {
-        return TestResult::Fail("expected promoted + new guard regions");
-    }
-    if !new_guard_present {
-        return TestResult::Fail("new STACK_GUARD region missing one page below");
-    }
-    if !promoted {
-        return TestResult::Fail("promoted region missing WRITE perm");
-    }
-    TestResult::Pass
-}
-#[cfg(target_arch = "x86_64")]
-kernel_test_in!(
-    "memory",
-    smoke_memory_try_grow_stack_promotes_and_installs_new_guard
-);
-
-/// A fault may skip below the synthetic guard by as much as one stack frame.
-/// Linux expands VMA metadata across that gap but demand-backs only pages the
-/// program actually touches. NARF must likewise leave the skipped pages lazy.
-fn smoke_memory_stack_growth_skipped_gap_is_demand_paged() -> TestResult {
-    use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
-
-    // SAFETY: kernel-test paging/allocator setup satisfies new_for_user.
-    let address_space = match unsafe { AddressSpace::new_for_user() } {
-        Ok(address_space) => address_space,
-        Err(_) => return TestResult::Skip("new_for_user failed"),
-    };
-    let guard = 0x0000_0080_0180_0000u64;
-    let fault = guard - 15 * 0x1000;
-    address_space
-        .map_region(Region {
-            base: VirtAddr::new(guard),
-            len: 0x1000,
-            perms: RegionPerms::STACK_GUARD | RegionPerms::LOCK_EXEMPT,
-            phys: alloc::vec![PhysAddr::new(0)].into(),
-        })
-        .expect("map stack guard");
-
-    // SAFETY: this is the active-style live user root used by the fault path.
-    if unsafe { address_space.try_grow_stack(VirtAddr::new(fault + 8)) }.is_err() {
-        core::mem::forget(address_space);
-        return TestResult::Fail("skipped-gap stack growth failed");
-    }
-    let grown = address_space.lookup(VirtAddr::new(fault));
-    let metadata_is_lazy = grown.as_ref().is_some_and(|region| {
-        region.len == 16 * 0x1000
-            && region.perms.contains(RegionPerms::STACK_SEGMENT)
-            && region.phys.len() == 1
-            && region.phys[0].raw() != 0
-    });
-    // SAFETY: the root remains live until forgotten below.
-    let fault_present =
-        unsafe { translate_arch(address_space.root, VirtAddr::new(fault)) }.is_some();
-    // SAFETY: same; these skipped pages must have no leaf.
-    let skipped_absent = unsafe {
-        translate_arch(address_space.root, VirtAddr::new(fault + 0x1000)).is_none()
-            && translate_arch(address_space.root, VirtAddr::new(guard)).is_none()
-    };
-    let new_guard = address_space
-        .lookup(VirtAddr::new(fault - 0x1000))
-        .is_some_and(|region| region.perms.contains(RegionPerms::STACK_GUARD));
-    let committed = address_space.committed_pages();
-    core::mem::forget(address_space);
-
-    if committed != 16 {
-        return TestResult::Fail("the pages of a grown stack do not count as committed");
-    }
-    if metadata_is_lazy && fault_present && skipped_absent && new_guard {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("stack gap was eagerly backed or metadata/guard was wrong")
-    }
-}
-kernel_test_in!(
-    "memory",
-    smoke_memory_stack_growth_skipped_gap_is_demand_paged
-);
-
-/// VM_LOCKED stack growth follows Linux: eager locks populate the complete
-/// expansion, while VM_LOCKONFAULT retains the same lazy shape as an unlocked
-/// stack and pins each page when it is eventually faulted.
-fn smoke_memory_stack_growth_preserves_eager_and_onfault_lock_modes() -> TestResult {
-    use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
-
-    for (offset, lock_bits, expect_all_present) in [
-        (0u64, RegionPerms::LOCKED, true),
-        (
-            0x20_0000u64,
-            RegionPerms::LOCKED | RegionPerms::LOCK_ONFAULT,
-            false,
-        ),
-    ] {
-        // SAFETY: kernel-test paging/allocator setup satisfies new_for_user.
-        let address_space = match unsafe { AddressSpace::new_for_user() } {
-            Ok(address_space) => address_space,
-            Err(_) => return TestResult::Skip("new_for_user failed"),
-        };
-        let guard = 0x0000_0080_01c0_0000u64 + offset;
-        let fault = guard - 3 * 0x1000;
-        address_space
-            .map_region(Region {
-                base: VirtAddr::new(guard),
-                len: 0x1000,
-                perms: RegionPerms::STACK_GUARD | RegionPerms::LOCK_EXEMPT,
-                phys: alloc::vec![PhysAddr::new(0)].into(),
-            })
-            .expect("map stack guard");
-        address_space
-            .map_region(Region {
-                base: VirtAddr::new(guard + 0x1000),
-                len: 0x1000,
-                perms: RegionPerms::READ
-                    | RegionPerms::WRITE
-                    | RegionPerms::STACK_SEGMENT
-                    | lock_bits,
-                phys: alloc::vec![PhysAddr::new(0)].into(),
-            })
-            .expect("map locked stack");
-
-        // SAFETY: this is the live user-root operation used by the trap path.
-        if unsafe { address_space.try_grow_stack(VirtAddr::new(fault)) }.is_err() {
-            core::mem::forget(address_space);
-            return TestResult::Fail("locked skipped-gap growth failed");
-        }
-        let grown = address_space.lookup(VirtAddr::new(fault));
-        let above = address_space.lookup(VirtAddr::new(guard + 0x1000));
-        let bits_preserved = grown.as_ref().is_some_and(|region| {
-            // One mapping on Linux, which `vm.max_map_count` counts as such.
-            above.is_some_and(|above| above.perms == region.perms)
-                && region.perms.contains(RegionPerms::LOCKED)
-                && region.perms.contains(RegionPerms::LOCK_ONFAULT)
-                    == lock_bits.contains(RegionPerms::LOCK_ONFAULT)
-        });
-        let all_present = (0..4).all(|page| {
-            // SAFETY: root remains live for this read-only translation walk.
-            unsafe {
-                translate_arch(address_space.root, VirtAddr::new(fault + page * 0x1000)).is_some()
-            }
-        });
-        let only_fault_present = {
-            // SAFETY: same live-root translation contract.
-            unsafe {
-                translate_arch(address_space.root, VirtAddr::new(fault)).is_some()
-                    && (1..4).all(|page| {
-                        translate_arch(address_space.root, VirtAddr::new(fault + page * 0x1000))
-                            .is_none()
-                    })
-            }
-        };
-        core::mem::forget(address_space);
-        if !bits_preserved
-            || (expect_all_present && !all_present)
-            || (!expect_all_present && !only_fault_present)
-        {
-            return TestResult::Fail("stack lock mode changed lazy/eager population semantics");
-        }
-    }
-    TestResult::Pass
-}
-kernel_test_in!(
-    "memory",
-    smoke_memory_stack_growth_preserves_eager_and_onfault_lock_modes
-);
-
 /// Splitting an only-partly-materialized stack VMA must use logical VMA page
 /// counts, not the shorter physical-backing prefix. Otherwise mlock/mprotect
 /// can silently discard the untouched lazy suffix after automatic growth.
@@ -10485,588 +10256,6 @@ kernel_test_in!(
     "memory",
     smoke_memory_lazy_stack_survives_lock_and_protection_splits
 );
-
-/// try_grow_stack on a non-STACK_GUARD region returns Unmapped
-/// so the trap handler falls through to the SEGV path (a write
-/// to a real PROT_NONE region or a backed RO region is not a
-/// stack-grow event).
-#[cfg(target_arch = "x86_64")]
-fn smoke_memory_try_grow_stack_non_guard_is_unmapped() -> TestResult {
-    use crate::{AddressSpace, AddressSpaceError, PhysAddr, Region, RegionPerms, VirtAddr};
-
-    // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    let a = match unsafe { AddressSpace::new_for_user() } {
-        Ok(a) => a,
-        Err(_) => return TestResult::Skip("new_for_user failed"),
-    };
-    let vbase = 0x0000_0080_0200_0000u64;
-    a.map_region(Region {
-        base: VirtAddr::new(vbase),
-        len: 0x1000,
-        perms: RegionPerms(0), // PROT_NONE, not STACK_GUARD
-        phys: alloc::vec![PhysAddr::new(0)].into(),
-    })
-    .expect("map_region");
-    // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    let r = unsafe { a.try_grow_stack(VirtAddr::new(vbase)) };
-    core::mem::forget(a);
-    match r {
-        Err(AddressSpaceError::Unmapped) => TestResult::Pass,
-        _ => TestResult::Fail("non-guard region didn't surface Unmapped"),
-    }
-}
-#[cfg(target_arch = "x86_64")]
-kernel_test_in!("memory", smoke_memory_try_grow_stack_non_guard_is_unmapped);
-
-/// try_grow_stack outside any region returns Unmapped.
-#[cfg(target_arch = "x86_64")]
-fn smoke_memory_try_grow_stack_outside_region_is_unmapped() -> TestResult {
-    use crate::{AddressSpace, AddressSpaceError, VirtAddr};
-
-    // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    let a = match unsafe { AddressSpace::new_for_user() } {
-        Ok(a) => a,
-        Err(_) => return TestResult::Skip("new_for_user failed"),
-    };
-    // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    let r = unsafe { a.try_grow_stack(VirtAddr::new(0x0000_0080_0300_0000)) };
-    core::mem::forget(a);
-    match r {
-        Err(AddressSpaceError::Unmapped) => TestResult::Pass,
-        _ => TestResult::Fail("out-of-region grow didn't surface Unmapped"),
-    }
-}
-#[cfg(target_arch = "x86_64")]
-kernel_test_in!(
-    "memory",
-    smoke_memory_try_grow_stack_outside_region_is_unmapped
-);
-
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn smoke_memory_stack_limit_provider_is_lazy_and_revalidated() -> TestResult {
-    use crate::{
-        AddressSpace, AddressSpaceError, PhysAddr, Region, RegionPerms, StackGrowthLimits, VirtAddr,
-    };
-    use core::cell::Cell;
-
-    // SAFETY: the test boot supplies the live kernel aliases and allocator.
-    let address_space = match unsafe { AddressSpace::new_for_user() } {
-        Ok(space) => space,
-        Err(_) => return TestResult::Skip("new_for_user failed"),
-    };
-    let result = (|| {
-        let guard = 0x0000_0080_0380_0000;
-        let queried = Cell::new(0);
-        // SAFETY: no growth can occur in this empty address space.
-        let absent = unsafe {
-            address_space.try_grow_stack_with_limits(VirtAddr::new(guard), || {
-                queried.set(queried.get() + 1);
-                StackGrowthLimits::UNLIMITED
-            })
-        };
-        if absent != Err(AddressSpaceError::Unmapped) || queried.get() != 0 {
-            return TestResult::Fail("non-stack fault resolved task limits");
-        }
-        if address_space
-            .map_region(Region {
-                base: VirtAddr::new(guard),
-                len: 0x1000,
-                perms: RegionPerms::STACK_GUARD,
-                phys: alloc::vec![PhysAddr::new(0)].into(),
-            })
-            .is_err()
-        {
-            return TestResult::Fail("could not map stack guard");
-        }
-        // SAFETY: the returned zero stack limit rejects before PTE access.
-        let limited = unsafe {
-            address_space.try_grow_stack_with_limits(VirtAddr::new(guard), || {
-                queried.set(queried.get() + 1);
-                StackGrowthLimits {
-                    stack_bytes: 0,
-                    ..StackGrowthLimits::UNLIMITED
-                }
-            })
-        };
-        if limited != Err(AddressSpaceError::StackLimit) || queried.get() != 1 {
-            return TestResult::Fail("candidate bypassed limits or queried more than once");
-        }
-        // Mutating VMA metadata inside the provider proves that it runs outside
-        // the VMA locks and that the candidate cannot authorize stale topology.
-        // SAFETY: the injected neighbour makes final growth impossible.
-        let raced = unsafe {
-            address_space.try_grow_stack_with_limits(VirtAddr::new(guard), || {
-                address_space
-                    .map_region(Region {
-                        base: VirtAddr::new(guard - 0x1000),
-                        len: 0x1000,
-                        perms: RegionPerms::READ,
-                        phys: alloc::vec![PhysAddr::new(0)].into(),
-                    })
-                    .expect("provider must run outside VMA locks");
-                StackGrowthLimits::UNLIMITED
-            })
-        };
-        if raced != Err(AddressSpaceError::Overlap) {
-            return TestResult::Fail("stale candidate ignored a topology change");
-        }
-        TestResult::Pass
-    })();
-    core::mem::forget(address_space);
-    result
-}
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-kernel_test_in!(
-    "memory",
-    smoke_memory_stack_limit_provider_is_lazy_and_revalidated
-);
-
-/// New guard one page below the current guard must NOT collide
-/// with an existing region. The grow surfaces Overlap so the trap
-/// handler reports a real stack-overflow SEGV.
-#[cfg(target_arch = "x86_64")]
-fn smoke_memory_try_grow_stack_collision_rejected() -> TestResult {
-    use crate::{AddressSpace, AddressSpaceError, PhysAddr, Region, RegionPerms, VirtAddr};
-
-    // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    let a = match unsafe { AddressSpace::new_for_user() } {
-        Ok(a) => a,
-        Err(_) => return TestResult::Skip("new_for_user failed"),
-    };
-    let guard = 0x0000_0080_0400_0000u64;
-    // Sitting region immediately below the guard — the new guard
-    // (guard - 0x1000) lands in it.
-    a.map_region(Region {
-        base: VirtAddr::new(guard - 0x1000),
-        len: 0x1000,
-        perms: RegionPerms::READ | RegionPerms::WRITE,
-        phys: alloc::vec![PhysAddr::new(0)].into(),
-    })
-    .expect("map_region neighbour");
-    a.map_region(Region {
-        base: VirtAddr::new(guard),
-        len: 0x1000,
-        perms: RegionPerms::STACK_GUARD,
-        phys: alloc::vec![PhysAddr::new(0)].into(),
-    })
-    .expect("map_region guard");
-    // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    let r = unsafe { a.try_grow_stack(VirtAddr::new(guard)) };
-    core::mem::forget(a);
-    match r {
-        Err(AddressSpaceError::Overlap) => TestResult::Pass,
-        _ => TestResult::Fail("colliding new-guard install was accepted"),
-    }
-}
-#[cfg(target_arch = "x86_64")]
-kernel_test_in!("memory", smoke_memory_try_grow_stack_collision_rejected);
-
-/// Sequential grows: starting from a single guard, three indexed lookups
-/// create three backed R+W fragments with a guard at the new bottom.  Keeping
-/// fragments avoids annexing an unmarked adjacent VMA; RegionSet makes guard
-/// discovery O(log VMA) despite the fragments.
-#[cfg(target_arch = "x86_64")]
-fn smoke_memory_try_grow_stack_sequential() -> TestResult {
-    use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
-
-    // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    let a = match unsafe { AddressSpace::new_for_user() } {
-        Ok(a) => a,
-        Err(_) => return TestResult::Skip("new_for_user failed"),
-    };
-    let guard0 = 0x0000_0080_0500_0000u64;
-    a.map_region(Region {
-        base: VirtAddr::new(guard0),
-        len: 0x1000,
-        perms: RegionPerms::STACK_GUARD,
-        phys: alloc::vec![PhysAddr::new(0)].into(),
-    })
-    .expect("map_region guard");
-    // Walk three guards down.
-    let mut cur = guard0;
-    for _ in 0..3 {
-        // SAFETY: the operation upholds its documented invariant (see surrounding context).
-        if unsafe { a.try_grow_stack(VirtAddr::new(cur)) }.is_err() {
-            core::mem::forget(a);
-            return TestResult::Fail("sequential grow failed mid-loop");
-        }
-        cur -= 0x1000;
-    }
-    let snap = a.regions_snapshot();
-    let rw_regions: alloc::vec::Vec<_> = snap
-        .iter()
-        .filter(|r| {
-            !r.perms.contains(RegionPerms::STACK_GUARD)
-                && r.perms.contains(RegionPerms::READ)
-                && r.perms.contains(RegionPerms::WRITE)
-        })
-        .collect();
-    let guard_count = snap
-        .iter()
-        .filter(|r| r.perms.contains(RegionPerms::STACK_GUARD))
-        .count();
-    let lowest_guard = snap
-        .iter()
-        .filter(|r| r.perms.contains(RegionPerms::STACK_GUARD))
-        .map(|r| r.base.as_u64())
-        .min();
-    core::mem::forget(a);
-    if rw_regions.len() != 3 {
-        return TestResult::Fail("sequential grows did not produce three fragments");
-    }
-    for expected in [guard0 - 2 * 0x1000, guard0 - 0x1000, guard0] {
-        let Some(fragment) = rw_regions.iter().find(|r| r.base.as_u64() == expected) else {
-            return TestResult::Fail("sequential stack fragment has the wrong base");
-        };
-        if fragment.len != 0x1000 || fragment.phys.len() != 1 || fragment.phys[0].raw() == 0 {
-            return TestResult::Fail("sequential stack fragment is not singly backed");
-        }
-    }
-    if guard_count != 1 {
-        return TestResult::Fail("expected exactly one trailing guard");
-    }
-    if lowest_guard != Some(guard0 - 3 * 0x1000) {
-        return TestResult::Fail("trailing guard not three pages below the start");
-    }
-    TestResult::Pass
-}
-#[cfg(target_arch = "x86_64")]
-kernel_test_in!("memory", smoke_memory_try_grow_stack_sequential);
-
-/// Realistic layout: a backed executable stack VMA sits directly above the
-/// guard. Many one-page growths preserve EXEC on separate anonymous fragments
-/// without changing the original VMA, and a guard tracks the new bottom.
-#[cfg(target_arch = "x86_64")]
-fn smoke_memory_try_grow_stack_preserves_exec_without_annexing() -> TestResult {
-    use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
-
-    // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    let a = match unsafe { AddressSpace::new_for_user() } {
-        Ok(a) => a,
-        Err(_) => return TestResult::Skip("new_for_user failed"),
-    };
-    // One backed, EXECUTABLE stack page, with a guard directly below.
-    let stack_base = 0x0000_0080_0600_0000u64;
-    let stack_frame = match crate::frame::alloc_user_frame() {
-        Ok(f) => f.start_address(),
-        Err(_) => {
-            core::mem::forget(a);
-            return TestResult::Skip("no frame for stack page");
-        }
-    };
-    a.map_region(Region {
-        base: VirtAddr::new(stack_base),
-        len: 0x1000,
-        perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::EXEC,
-        phys: alloc::vec![stack_frame].into(),
-    })
-    .expect("map_region stack");
-    let guard0 = stack_base - 0x1000;
-    a.map_region(Region {
-        base: VirtAddr::new(guard0),
-        len: 0x1000,
-        perms: RegionPerms::STACK_GUARD,
-        phys: alloc::vec![PhysAddr::new(0)].into(),
-    })
-    .expect("map_region guard");
-    // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    if unsafe { a.materialize() }.is_err() {
-        core::mem::forget(a);
-        return TestResult::Fail("materialize failed");
-    }
-
-    // Grow the stack down 16 pages, one fault at a time.
-    const GROWS: u64 = 16;
-    let mut cur = guard0;
-    for _ in 0..GROWS {
-        // SAFETY: the operation upholds its documented invariant (see surrounding context).
-        if unsafe { a.try_grow_stack(VirtAddr::new(cur + 0x40)) }.is_err() {
-            core::mem::forget(a);
-            return TestResult::Fail("in-place stack grow failed mid-loop");
-        }
-        cur -= 0x1000;
-    }
-
-    let snap = a.regions_snapshot();
-    // Every grown page must be present in the tables and writable.
-    let mut all_present_writable = true;
-    let mut p = guard0;
-    for _ in 0..GROWS {
-        // SAFETY: the operation upholds its documented invariant (see surrounding context).
-        if unsafe { translate_arch(a.root, VirtAddr::new(p)) }.is_none() {
-            all_present_writable = false;
-        }
-        p -= 0x1000;
-    }
-    let stack_regions: alloc::vec::Vec<_> = snap
-        .iter()
-        .filter(|r| {
-            !r.perms.contains(RegionPerms::STACK_GUARD) && r.perms.contains(RegionPerms::WRITE)
-        })
-        .collect();
-    let guard_count = snap
-        .iter()
-        .filter(|r| r.perms.contains(RegionPerms::STACK_GUARD))
-        .count();
-    // The original VMA must remain intact rather than being annexed by the
-    // grow path.  Each promoted guard is its own one-page anonymous fragment;
-    // the ordered RegionSet still finds the next guard in O(log VMA), and the
-    // executable-stack permission propagates across every fragment.
-    let stack_ok = stack_regions.len() as u64 == GROWS + 1
-        && stack_regions.iter().all(|s| {
-            s.len == 0x1000
-                && s.perms.contains(RegionPerms::EXEC)
-                && s.phys.len() == 1
-                && s.phys[0].raw() != 0
-        })
-        && stack_regions.iter().any(|s| s.base.as_u64() == stack_base);
-    // Read back one grown page: try_grow_stack zeroes each frame.
-    let lowest = stack_base - GROWS * 0x1000;
-    // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    let zeroed = unsafe { translate_arch(a.root, VirtAddr::new(lowest)) }
-        .map(|pa| {
-            // SAFETY: identity-mapped low physical memory.
-            let byte = unsafe { core::ptr::read_volatile(pa.kernel_ptr::<u8>()) };
-            byte == 0
-        })
-        .unwrap_or(false);
-    core::mem::forget(a);
-
-    if !all_present_writable {
-        return TestResult::Fail("a grown stack page was not present");
-    }
-    if !stack_ok {
-        return TestResult::Fail("stack growth annexed a VMA or lost EXEC permissions");
-    }
-    if guard_count != 1 {
-        return TestResult::Fail("expected exactly one trailing guard");
-    }
-    if !zeroed {
-        return TestResult::Fail("grown stack page was not zeroed");
-    }
-    TestResult::Pass
-}
-#[cfg(target_arch = "x86_64")]
-kernel_test_in!(
-    "memory",
-    smoke_memory_try_grow_stack_preserves_exec_without_annexing
-);
-
-/// Linux stack expansion is admitted against RLIMIT_STACK and RLIMIT_AS
-/// before allocating or publishing a leaf. A rejection must leave the guard
-/// VMA and page tables unchanged.
-fn smoke_memory_stack_growth_limits_preserve_guard() -> TestResult {
-    use crate::{
-        AddressSpace, AddressSpaceError, PhysAddr, Region, RegionPerms, StackGrowthLimits, VirtAddr,
-    };
-
-    for (offset, limits) in [
-        (
-            0u64,
-            StackGrowthLimits {
-                stack_bytes: 0,
-                memlock_bytes: u64::MAX,
-                address_space_bytes: u64::MAX,
-                bypass_memlock: true,
-            },
-        ),
-        (
-            0x20_0000u64,
-            StackGrowthLimits {
-                stack_bytes: u64::MAX,
-                memlock_bytes: u64::MAX,
-                // The existing guard already consumes this page; promotion
-                // plus the replacement guard grows total VM by one page.
-                address_space_bytes: 0x1000,
-                bypass_memlock: true,
-            },
-        ),
-    ] {
-        // SAFETY: the frame allocator and kernel page-table aliases are live
-        // in the kernel-test environment.
-        let address_space = match unsafe { AddressSpace::new_for_user() } {
-            Ok(address_space) => address_space,
-            Err(_) => return TestResult::Skip("new_for_user failed"),
-        };
-        let guard = 0x0000_0080_0700_0000u64 + offset;
-        address_space
-            .map_region(Region {
-                base: VirtAddr::new(guard),
-                len: 0x1000,
-                perms: RegionPerms::STACK_GUARD | RegionPerms::LOCK_EXEMPT,
-                phys: alloc::vec![PhysAddr::new(0)].into(),
-            })
-            .expect("map stack guard");
-
-        // SAFETY: the AS root is live and the guard contains no backing.
-        let result =
-            unsafe { address_space.try_grow_stack_limited(VirtAddr::new(guard + 8), limits) };
-        let unchanged = address_space.regions_snapshot().iter().any(|region| {
-            region.base.as_u64() == guard
-                && region.len == 0x1000
-                && region.perms.contains(RegionPerms::STACK_GUARD)
-        });
-        // SAFETY: the address-space root remains live until the test forgets
-        // it below.
-        let pte_absent =
-            unsafe { translate_arch(address_space.root, VirtAddr::new(guard)).is_none() };
-        core::mem::forget(address_space);
-        if result != Err(AddressSpaceError::StackLimit) || !unchanged || !pte_absent {
-            return TestResult::Fail("stack-limit rejection changed VMA or PTE state");
-        }
-    }
-    TestResult::Pass
-}
-kernel_test_in!("memory", smoke_memory_stack_growth_limits_preserve_guard);
-
-/// A locked stack inherits VM_LOCKED into each grown page. Admission failure
-/// is RLIMIT_MEMLOCK-specific and likewise occurs before allocation.
-fn smoke_memory_locked_stack_growth_honours_memlock_limit() -> TestResult {
-    use crate::{
-        AddressSpace, AddressSpaceError, PhysAddr, Region, RegionPerms, StackGrowthLimits, VirtAddr,
-    };
-
-    // SAFETY: kernel-test paging/allocator setup satisfies new_for_user.
-    let address_space = match unsafe { AddressSpace::new_for_user() } {
-        Ok(address_space) => address_space,
-        Err(_) => return TestResult::Skip("new_for_user failed"),
-    };
-    let guard = 0x0000_0080_0740_0000u64;
-    address_space
-        .map_region(Region {
-            base: VirtAddr::new(guard),
-            len: 0x1000,
-            perms: RegionPerms::STACK_GUARD | RegionPerms::LOCK_EXEMPT,
-            phys: alloc::vec![PhysAddr::new(0)].into(),
-        })
-        .expect("map stack guard");
-    address_space
-        .map_region(Region {
-            base: VirtAddr::new(guard + 0x1000),
-            len: 0x1000,
-            perms: RegionPerms::READ
-                | RegionPerms::WRITE
-                | RegionPerms::STACK_SEGMENT
-                | RegionPerms::LOCKED,
-            phys: alloc::vec![PhysAddr::new(0)].into(),
-        })
-        .expect("map locked stack");
-
-    let limits = StackGrowthLimits {
-        stack_bytes: u64::MAX,
-        // Existing stack consumes all available locked-byte budget.
-        memlock_bytes: 0x1000,
-        address_space_bytes: u64::MAX,
-        bypass_memlock: false,
-    };
-    // SAFETY: root and allocator satisfy try_grow_stack_limited's contract.
-    let result = unsafe { address_space.try_grow_stack_limited(VirtAddr::new(guard), limits) };
-    let still_guard = address_space.regions_snapshot().iter().any(|region| {
-        region.base.as_u64() == guard && region.perms.contains(RegionPerms::STACK_GUARD)
-    });
-    core::mem::forget(address_space);
-    if result == Err(AddressSpaceError::LockLimit) && still_guard {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("locked stack growth ignored memlock admission")
-    }
-}
-kernel_test_in!(
-    "memory",
-    smoke_memory_locked_stack_growth_honours_memlock_limit
-);
-
-/// An unexpected pre-existing leaf is an internal collision, not permission
-/// to associate a newly allocated frame with someone else's PTE. The failed
-/// transaction must preserve both the rogue leaf and the guard metadata.
-#[cfg(target_arch = "x86_64")]
-fn smoke_memory_stack_growth_rejects_existing_leaf_without_unmapping_it() -> TestResult {
-    use crate::x86_64::paging::{map_4kb, unmap_4kb, PtFlags};
-    use crate::{AddressSpace, AddressSpaceError, PhysAddr, Region, RegionPerms, VirtAddr};
-
-    // SAFETY: kernel-test paging/allocator setup satisfies new_for_user.
-    let address_space = match unsafe { AddressSpace::new_for_user() } {
-        Ok(address_space) => address_space,
-        Err(_) => return TestResult::Skip("new_for_user failed"),
-    };
-    let guard = 0x0000_0080_0780_0000u64;
-    let fault = guard - 3 * 0x1000;
-    let rogue_page = guard - 0x1000;
-    address_space
-        .map_region(Region {
-            base: VirtAddr::new(guard),
-            len: 0x1000,
-            perms: RegionPerms::STACK_GUARD | RegionPerms::LOCK_EXEMPT,
-            phys: alloc::vec![PhysAddr::new(0)].into(),
-        })
-        .expect("map stack guard");
-    let rogue_frame = match crate::frame::alloc_user_frame() {
-        Ok(frame) => frame,
-        Err(_) => {
-            core::mem::forget(address_space);
-            return TestResult::Skip("no rogue frame");
-        }
-    };
-    let rogue_phys = rogue_frame.start_address();
-    // SAFETY: the test owns the aligned frame and empty user leaf.
-    if unsafe {
-        map_4kb(
-            address_space.root,
-            VirtAddr::new(rogue_page),
-            rogue_phys,
-            PtFlags::USER | PtFlags::WRITABLE | PtFlags::NO_EXEC,
-        )
-    }
-    .is_err()
-    {
-        crate::frame::free_frame(rogue_frame);
-        core::mem::forget(address_space);
-        return TestResult::Fail("could not install rogue stack leaf");
-    }
-
-    // SAFETY: the AS is live; the intentional PTE/VMA mismatch exercises the
-    // transaction's collision rollback.
-    let result = unsafe { address_space.try_grow_stack(VirtAddr::new(fault)) };
-    // SAFETY: root remains live and the leaf should still name rogue_phys.
-    let preserved = unsafe {
-        translate_arch(address_space.root, VirtAddr::new(rogue_page)) == Some(rogue_phys)
-    };
-    let still_guard = address_space.regions_snapshot().iter().any(|region| {
-        region.base.as_u64() == guard && region.perms.contains(RegionPerms::STACK_GUARD)
-    });
-    // SAFETY: remove the leaf explicitly before returning its backing frame.
-    let _ = unsafe { unmap_4kb(address_space.root, VirtAddr::new(rogue_page)) };
-    crate::frame::free_frame(rogue_frame);
-    core::mem::forget(address_space);
-
-    if result == Err(AddressSpaceError::NotImplemented) && preserved && still_guard {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("stack collision replaced/unmapped an existing leaf")
-    }
-}
-#[cfg(target_arch = "x86_64")]
-kernel_test_in!(
-    "memory",
-    smoke_memory_stack_growth_rejects_existing_leaf_without_unmapping_it
-);
-
-/// STACK_GUARD bit lives outside the POSIX prot mask so an
-/// `mprotect`-style query on the region's perms doesn't observe
-/// it. Pins the bit position so a future flag addition doesn't
-/// silently shadow it.
-fn smoke_memory_stack_guard_bit_outside_prot_mask() -> TestResult {
-    use crate::RegionPerms;
-    let g = RegionPerms::STACK_GUARD;
-    if g.prot_only().0 != 0 {
-        return TestResult::Fail("STACK_GUARD bit leaked into prot mask");
-    }
-    if RegionPerms::STACK_GUARD.0 == RegionPerms::LOCKED.0 {
-        return TestResult::Fail("STACK_GUARD collides with LOCKED bit");
-    }
-    TestResult::Pass
-}
-kernel_test_in!("memory", smoke_memory_stack_guard_bit_outside_prot_mask);
 
 // ── unmap returns frames to the buddy allocator ──────────────────
 //
@@ -13412,11 +12601,11 @@ fn smoke_memory_mprotect_keeps_lazy_page_unmapped() -> TestResult {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 kernel_test_in!("memory", smoke_memory_mprotect_keeps_lazy_page_unmapped);
 
-/// Linux rounds a non-zero length upward but refuses to partially protect a
-/// range containing a hole. Validate the whole interval before splitting any
-/// VMA; zero length remains a no-op even for a W|X-shaped request.
+/// Linux rounds a non-zero length upward and changes the mappings in order: one at
+/// a hole ends the call, with those before it changed and none after it.
+/// Zero length remains a no-op even for a W|X-shaped request.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn smoke_memory_mprotect_hole_is_atomic_and_len_rounds() -> TestResult {
+fn smoke_memory_mprotect_stops_at_a_hole_and_len_rounds() -> TestResult {
     use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
 
     // SAFETY: fresh user AS used only by this test.
@@ -13442,16 +12631,17 @@ fn smoke_memory_mprotect_hole_is_atomic_and_len_rounds() -> TestResult {
         != Err(crate::AddressSpaceError::Unmapped)
     {
         core::mem::forget(a);
-        return TestResult::Fail("mprotect across a hole did not fail atomically");
+        return TestResult::Fail("mprotect across a hole did not fail");
     }
-    if a.regions_snapshot()
-        .iter()
-        .filter(|region| region.base.as_u64() == base || region.base.as_u64() == base + 0x2000)
-        .any(|region| !region.perms.contains(RegionPerms::WRITE))
-    {
+    let writable = |at: u64| {
+        a.lookup(VirtAddr::new(at))
+            .is_some_and(|region| region.perms.contains(RegionPerms::WRITE))
+    };
+    if writable(base) || !writable(base + 0x2000) {
         core::mem::forget(a);
-        return TestResult::Fail("failed mprotect changed one side of the hole");
+        return TestResult::Fail("mprotect did not change just what lies before the hole");
     }
+    let base = base + 0x2000;
     if a.mprotect_range(VirtAddr::new(base), 1, RegionPerms::READ)
         .is_err()
     {
@@ -13477,7 +12667,7 @@ fn smoke_memory_mprotect_hole_is_atomic_and_len_rounds() -> TestResult {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 kernel_test_in!(
     "memory",
-    smoke_memory_mprotect_hole_is_atomic_and_len_rounds
+    smoke_memory_mprotect_stops_at_a_hole_and_len_rounds
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -16368,7 +15558,7 @@ kernel_test_in!("memory", smoke_memory_mlock_survives_mprotect);
     any(target_arch = "x86_64", target_arch = "aarch64"),
     feature = "kernel-test"
 ))]
-fn smoke_memory_mprotect_mixed_huge_index_oom_is_preflight() -> TestResult {
+fn smoke_memory_mprotect_mixed_huge_index_oom_keeps_each_mapping_whole() -> TestResult {
     use crate::frame::UsableRegion;
     use crate::hugepage::{
         alloc_hugepage_2m_on, reserve_from_regions, HugeSize, HUGEPAGE_2M_BYTES,
@@ -16441,18 +15631,21 @@ fn smoke_memory_mprotect_mixed_huge_index_oom_is_preflight() -> TestResult {
     address_space.__test_fail_next_region_index_reserve();
     let failed =
         address_space.mprotect_range(huge_base, HUGEPAGE_2M_BYTES + 0x2000, RegionPerms::READ);
-    let failure_atomic = failed == Err(AddressSpaceError::AllocationFailed)
-        && address_space.memory_stats().writable_nonexec_bytes == writable_before
+    // The huge mapping comes first and has changed; the one that found no memory for
+    // its split is as it was.
+    let in_order = failed == Err(AddressSpaceError::AllocationFailed)
+        && address_space.memory_stats().writable_nonexec_bytes
+            == writable_before - HUGEPAGE_2M_BYTES
         && address_space.lookup(regular_base).is_some_and(|region| {
             region.len == 0x3000 && region.perms.contains(RegionPerms::WRITE)
         })
         && address_space
             .__test_huge_region_perms(huge_base)
-            .is_some_and(|perms| perms.contains(RegionPerms::WRITE));
-    if !failure_atomic {
+            .is_some_and(|perms| !perms.contains(RegionPerms::WRITE));
+    if !in_order {
         let _ = address_space.unmap_huge_region(huge_base);
         let _ = alloc_hugepage_2m_on(node);
-        return TestResult::Fail("mixed mprotect ENOMEM partially changed permissions");
+        return TestResult::Fail("mixed mprotect ENOMEM left a mapping half changed");
     }
 
     let retry =
@@ -16484,7 +15677,7 @@ fn smoke_memory_mprotect_mixed_huge_index_oom_is_preflight() -> TestResult {
 ))]
 kernel_test_in!(
     "memory",
-    smoke_memory_mprotect_mixed_huge_index_oom_is_preflight
+    smoke_memory_mprotect_mixed_huge_index_oom_keeps_each_mapping_whole
 );
 
 /// `MAP_SHARED | MAP_HUGETLB` is one object mapped twice, so fork must ALIAS
@@ -17436,57 +16629,6 @@ kernel_test_in!(
     "memory",
     smoke_memory_mlockall_limit_failure_preserves_state
 );
-
-/// NARF's explicit stack-guard region models Linux's unmapped guard gap. It
-/// must not consume RLIMIT_MEMLOCK admission for MCL_CURRENT.
-fn smoke_memory_mlockall_limit_excludes_stack_guard() -> TestResult {
-    use crate::{AddressSpace, FutureLockPolicy, PhysAddr, Region, RegionPerms, VirtAddr};
-
-    let a = AddressSpace::empty();
-    let plain = VirtAddr::new(0x0000_4080_2580_0000);
-    let guard = VirtAddr::new(0x0000_4080_2580_1000);
-    if a.map_region(Region {
-        base: plain,
-        len: 0x1000,
-        perms: RegionPerms::READ | RegionPerms::WRITE,
-        phys: alloc::vec![PhysAddr::new(0)].into(),
-    })
-    .is_err()
-        || a.map_region(Region {
-            base: guard,
-            len: 0x1000,
-            perms: RegionPerms::STACK_GUARD | RegionPerms::LOCK_EXEMPT,
-            phys: alloc::vec![PhysAddr::new(0)].into(),
-        })
-        .is_err()
-    {
-        return TestResult::Fail("guard accounting setup failed");
-    }
-    if a.update_mlockall_limited(
-        Some(FutureLockPolicy::OnFault),
-        FutureLockPolicy::None,
-        0x1000,
-        false,
-    )
-    .is_err()
-    {
-        return TestResult::Fail("synthetic guard consumed RLIMIT_MEMLOCK");
-    }
-    let plain_locked = a.lookup(plain).is_some_and(|region| {
-        region.perms.contains(RegionPerms::LOCKED)
-            && region.perms.contains(RegionPerms::LOCK_ONFAULT)
-    });
-    let guard_unlocked = a.lookup(guard).is_some_and(|region| {
-        !region.perms.contains(RegionPerms::LOCKED)
-            && !region.perms.contains(RegionPerms::LOCK_ONFAULT)
-    });
-    if plain_locked && guard_unlocked {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("MCL_CURRENT changed the synthetic guard")
-    }
-}
-kernel_test_in!("memory", smoke_memory_mlockall_limit_excludes_stack_guard);
 
 /// A PROT_NONE special VMA is neither eligible for inherited future locking
 /// nor for MCL_CURRENT.  Its lazy slot must remain untouched by both eager

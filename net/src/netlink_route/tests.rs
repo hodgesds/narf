@@ -329,7 +329,7 @@ fn getroute_answers_the_cloned_route_and_honours_oif() -> narf_kernel_test::Test
         crate::route::route_add(crate::route::Route {
             net_ns_id: 0,
             dst: net,
-            gateway: Some(crate::ipv4::Ipv4Addr(*gateway)),
+            gateway: Some(crate::ipv4::Ipv4Addr(*gateway).into()),
             iface: alloc::string::String::from(*name),
             src_hint: None,
             metric: *metric,
@@ -419,7 +419,7 @@ fn getroute_point_query_uses_longest_prefix_match() -> narf_kernel_test::TestRes
                 addr: crate::ipv4::Ipv4Addr(network),
                 prefix_len: prefix,
             },
-            gateway: Some(crate::ipv4::Ipv4Addr(gateway)),
+            gateway: Some(crate::ipv4::Ipv4Addr(gateway).into()),
             iface: alloc::string::String::from(name),
             src_hint: None,
             metric: 0,
@@ -516,7 +516,7 @@ fn getroute_dump_filters_by_the_routes_protocol() -> narf_kernel_test::TestResul
     crate::route::route_add(crate::route::Route {
         net_ns_id: 0,
         dst: net,
-        gateway: Some(crate::ipv4::Ipv4Addr([192, 0, 2, 16])),
+        gateway: Some(crate::ipv4::Ipv4Addr([192, 0, 2, 16]).into()),
         iface: alloc::string::String::from(name),
         src_hint: None,
         metric: 100,
@@ -632,14 +632,16 @@ narf_kernel_test::kernel_test_in!(
 /// `inet6_fill_ifaddr`: a SLAAC address with finite lifetimes is not
 /// IFA_F_PERMANENT and reports its remaining lifetimes.
 fn ipv6_address_message_with_lifetimes_is_not_permanent() -> narf_kernel_test::TestResult {
+    const SECOND_NS: u64 = 1_000_000_000;
+    let now = narf_scheduler::narf_time::monotonic_ns();
     let addr = crate::ipv6::addrs::Ipv6IfAddr {
         iface: "eth0".into(),
         addr: [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2],
         prefix_len: 64,
         state: crate::ipv6::addrs::AddrState::Tentative,
         scope: crate::ipv6::addrs::AddrScope::Global,
-        preferred_deadline_ns: u64::MAX - 1,
-        valid_deadline_ns: u64::MAX - 1,
+        preferred_deadline_ns: now + 1800 * SECOND_NS,
+        valid_deadline_ns: now + 3600 * SECOND_NS,
         temporary: true,
     };
     let msg = build_newaddr_v6(&addr, 2, 1, 0);
@@ -648,7 +650,10 @@ fn ipv6_address_message_with_lifetimes_is_not_permanent() -> narf_kernel_test::T
     narf_kernel_test::kt_assert_eq!(flags, IFA_F_TENTATIVE | IFA_F_TEMPORARY);
     narf_kernel_test::kt_assert_eq!(u32::from(msg[NLMSG_HDRLEN + 2]), flags);
     let ci = find_rtattr(&msg, 8, IFA_CACHEINFO).expect("IFA_CACHEINFO present");
-    narf_kernel_test::kt_assert_ne!(&ci[4..8], &u32::MAX.to_ne_bytes());
+    let seconds = |at: usize| u32::from_ne_bytes(ci[at..at + 4].try_into().unwrap());
+    // `ifa_prefered`, `ifa_valid`.
+    narf_kernel_test::kt_assert!((1700..=1800).contains(&seconds(0)));
+    narf_kernel_test::kt_assert!((3500..=3600).contains(&seconds(4)));
     narf_kernel_test::TestResult::Pass
 }
 narf_kernel_test::kernel_test_in!(
@@ -911,6 +916,7 @@ fn ipv6_route_message_reports_gateway_and_oif() -> narf_kernel_test::TestResult 
             weight: 1,
             flags: 0,
         }],
+        nh: None,
         packets: None,
     };
     let msg = build_route_v6(&node, 47, 0);
@@ -1132,23 +1138,44 @@ fn getqdisc_reports_noqueue_for_loopback() -> narf_kernel_test::TestResult {
 }
 narf_kernel_test::kernel_test_in!("net/netlink_route", getqdisc_reports_noqueue_for_loopback);
 
-fn getqdisc_dump_ignores_ifindex() -> narf_kernel_test::TestResult {
-    // `tc_dump_qdisc` walks every device; tcm_ifindex is not a dump filter.
-    let mut body = [0u8; 20];
-    body[4..8].copy_from_slice(&99i32.to_ne_bytes());
-    let request = frame_message(RTM_GETQDISC, NLM_F_REQUEST | NLM_F_DUMP, 62, 20, &body);
-    let msgs = build_dump(&request);
-    narf_kernel_test::kt_assert!(msgs.len() >= 2);
-    narf_kernel_test::kt_assert_eq!(hdr_of(&msgs[0]).1, RTM_NEWQDISC);
-    narf_kernel_test::kt_assert_eq!(hdr_of(msgs.last().unwrap()).1, NLMSG_DONE);
+fn getqdisc_dump_is_of_the_device_and_handle_asked_for() -> narf_kernel_test::TestResult {
+    // `tc_dump_qdisc` stops at a device other than tcm_ifindex, and
+    // `tc_qdisc_dump_ignore` leaves out a qdisc with another handle.
+    let dump = |ifindex: i32, handle: u32| {
+        let mut body = [0u8; 20];
+        body[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+        body[8..12].copy_from_slice(&handle.to_ne_bytes());
+        build_dump(&frame_message(
+            RTM_GETQDISC,
+            NLM_F_REQUEST | NLM_F_DUMP,
+            62,
+            20,
+            &body,
+        ))
+    };
+    let of_loopback = dump(1, 0);
+    narf_kernel_test::kt_assert_eq!(of_loopback.len(), 2);
+    narf_kernel_test::kt_assert_eq!(hdr_of(&of_loopback[0]).1, RTM_NEWQDISC);
+    narf_kernel_test::kt_assert_eq!(
+        of_loopback[0][NLMSG_HDRLEN + 4..NLMSG_HDRLEN + 8],
+        1i32.to_ne_bytes()
+    );
+    for (ifindex, handle) in [(0x0FFF_FFFF, 0), (1, 0x7777_0000)] {
+        let none = dump(ifindex, handle);
+        narf_kernel_test::kt_assert_eq!(none.len(), 1);
+        narf_kernel_test::kt_assert_eq!(hdr_of(&none[0]).1, NLMSG_DONE);
+    }
     narf_kernel_test::TestResult::Pass
 }
-narf_kernel_test::kernel_test_in!("net/netlink_route", getqdisc_dump_ignores_ifindex);
+narf_kernel_test::kernel_test_in!(
+    "net/netlink_route",
+    getqdisc_dump_is_of_the_device_and_handle_asked_for
+);
 
 fn absent_optional_collections_return_empty_completed_dumps() -> narf_kernel_test::TestResult {
     // Each request carries its full family header. RTM_GETADDRLABEL is only
     // registered for PF_INET6 and RTM_GETMDB only for PF_BRIDGE.
-    // Filters, actions and nexthop objects do not exist yet.
+    // Filters and actions do not exist yet, and nobody made a nexthop object.
     for (msg_type, family, hdrlen) in [
         (RTM_GETTFILTER, 0, 20),
         (RTM_GETACTION, 0, 4),
@@ -1403,6 +1430,8 @@ fn delegated_admin_can_set_mtu_but_unprivileged_socket_gets_eperm() -> narf_kern
             strict_check: false,
             net_admin: false,
             nets: None,
+            portid: 0,
+            room: None,
         },
     )
     .unwrap();
@@ -2983,11 +3012,12 @@ fn the_gateway_of_a_new_route_is_looked_up() -> narf_kernel_test::TestResult {
         if held() != (vec![true], vec![true]) {
             return Err("the routes are not out of the gateway's device");
         }
-        // RTA_MULTIPATH with one `struct rtnexthop`.
+        // RTA_MULTIPATH with one `struct rtnexthop`, out of `lo`, which is down in a
+        // new namespace and not the device of the route that is there.
         let mut several = body(AF_INET, 0, None, None);
         push_rtattr(&mut several, 9, &[8, 0, 0, 0, 1, 0, 0, 0]);
-        if [add(&several), del(&several)] != [-EOPNOTSUPP; 2] || held() != (vec![true], vec![true])
-        {
+        let refused = [add(&several), del(&several)];
+        if refused != [-ENETDOWN, -ESRCH] || held() != (vec![true], vec![true]) {
             return Err("a request with several next hops was taken for one with none");
         }
         let gone = [

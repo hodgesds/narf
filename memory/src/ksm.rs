@@ -37,7 +37,8 @@ use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_map::TcbSet;
 
 use crate::address_space::{ksm_compatible, AddressSpace, KsmCursor, RegionPerms};
-use crate::frame::{free_frame, PhysFrame};
+use crate::frame::{cow, free_frame, PhysFrame};
+use crate::vmstat::KSM;
 use crate::PhysAddr;
 
 pub const KSM_RUN_STOP: u32 = 0;
@@ -336,7 +337,9 @@ impl State {
                     self.by_hash.remove(&node.hash);
                 }
             }
-            release(PhysAddr::new(k));
+            let page = PhysAddr::new(k);
+            cow::change_frame_word(page, |word| (word & KSM != 0).then_some(word & !KSM));
+            release(page);
         }
     }
 
@@ -573,6 +576,7 @@ impl State {
                         sharers: Vec::new(),
                     },
                 );
+                cow::change_frame_word(phys, |word| (word != 0).then_some(word | KSM));
                 self.by_hash.entry(hash).or_default().push(phys.raw());
                 if let Some(mut item2) = self.take_item(sid2, va2) {
                     self.untree(sid2, va2, &mut item2);

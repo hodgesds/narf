@@ -99,6 +99,7 @@ fn enable(fd: i64) -> Result<(), &'static str> {
 fn with_cgroups(body: impl FnOnce(i64) -> Result<(), &'static str>) -> TestResult {
     with_setup(|| {
         narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+        narf_filesystem::cgroupfs::task_released(FAKE_TASK);
         let _ = call_rmdir(CHILD.as_ptr() as u64);
         let _ = call_rmdir(PARENT.as_ptr() as u64);
         if call_mkdir(PARENT.as_ptr() as u64, 0o755) != Some(0)
@@ -109,6 +110,7 @@ fn with_cgroups(body: impl FnOnce(i64) -> Result<(), &'static str>) -> TestResul
         let cg = open_path(PARENT)?;
         let outcome = body(cg);
         narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+        narf_filesystem::cgroupfs::task_released(FAKE_TASK);
         close(cg);
         let _ = call_rmdir(CHILD.as_ptr() as u64);
         let _ = call_rmdir(PARENT.as_ptr() as u64);
@@ -245,6 +247,7 @@ fn smoke_perf_cgroup_event_counts_members() -> TestResult {
             }
             // Out again.
             narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+            narf_filesystem::cgroupfs::task_released(FAKE_TASK);
             drive();
             if read_count(fd)? != 2 {
                 return Err("a task that left the cgroup was still counted");
@@ -547,6 +550,8 @@ fn write_file(path: &[u8], text: &[u8]) -> Result<(), &'static str> {
 }
 
 fn read_number(path: &[u8]) -> Result<u64, &'static str> {
+    // The CPUs keep some of what a cgroup is charged for the next charge.
+    narf_memory::kmem::__drain_for_test();
     let fd = call_open(path.as_ptr() as u64, crate::fd::O_RDONLY as u64)
         .filter(|fd| *fd >= 0)
         .ok_or("opening a cgroup file failed")?;
@@ -614,6 +619,7 @@ fn smoke_perf_event_memory_is_charged_to_its_opener() -> TestResult {
         })();
         narf_scheduler::install_memory_pid_provider();
         narf_filesystem::cgroupfs::task_exited(FAKE_TASK);
+        narf_filesystem::cgroupfs::task_released(FAKE_TASK);
         let _ = write_file(CONTROL, b"-memory");
         outcome
     });

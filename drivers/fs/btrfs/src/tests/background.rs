@@ -51,17 +51,6 @@ fn outcome<T, E>(r: Result<Result<T, E>, narf_time::Elapsed>) -> u8 {
     }
 }
 
-fn wait_for(ns: u64, mut done: impl FnMut() -> bool) -> bool {
-    let until = narf_time::now_cycles().saturating_add(narf_time::ns_to_cycles(ns));
-    while narf_time::now_cycles() < until {
-        if done() {
-            return true;
-        }
-        core::hint::spin_loop();
-    }
-    done()
-}
-
 /// A background task of the filesystem, last run on the boot CPU, has joined
 /// the running transaction and sleeps. The boot CPU then stops scheduling —
 /// this test thread holds it for three seconds without polling anything,
@@ -152,6 +141,8 @@ fn background_join_off_a_stuck_boot_cpu() -> Result<(), &'static str> {
         COMMIT.load(Ordering::Acquire) != 0 && JOIN.load(Ordering::Acquire) != 0
     });
     while narf_time::now_cycles() < hog_until && !settled {
+        // Stuck for the scheduler, but it answers the other CPUs.
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
     // Free the boot CPU: a task still held there finishes now.

@@ -14,9 +14,10 @@
 //! The count is kept in batches for each CPU, like Linux's `percpu_counter`: a
 //! mapping made or removed touches a shared cache line only now and then.
 
-use core::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
+use narf_lib::sync::OnceLock;
 
 use crate::reclaim::{overcommit_mode, OvercommitMode};
 
@@ -31,7 +32,7 @@ static COMMITTED: AtomicI64 = AtomicI64::new(0);
 static CPU_COMMITTED: [CpuCell; MAX_CPUS] = [const { CpuCell(AtomicI64::new(0)) }; MAX_CPUS];
 
 /// `sysctl_overcommit_ratio`, in hundredths.
-static RATIO: AtomicU64 = AtomicU64::new(50);
+static RATIO: AtomicI32 = AtomicI32::new(50);
 /// `sysctl_overcommit_kbytes`; 0 uses the ratio.
 static KBYTES: AtomicU64 = AtomicU64::new(0);
 
@@ -41,12 +42,13 @@ static ADMIN_RESERVE: AtomicU64 = AtomicU64::new(UNSET);
 static USER_RESERVE: AtomicU64 = AtomicU64::new(UNSET);
 
 /// `vm.overcommit_ratio`.
-pub fn overcommit_ratio() -> u64 {
+pub fn overcommit_ratio() -> i32 {
     RATIO.load(Ordering::Relaxed)
 }
 
-/// `overcommit_ratio_handler`: the ratio counts from now on.
-pub fn set_overcommit_ratio(percent: u64) {
+/// `overcommit_ratio_handler`: the ratio counts from now on. It can be any int
+/// (`proc_dointvec`).
+pub fn set_overcommit_ratio(percent: i32) {
     RATIO.store(percent, Ordering::Relaxed);
     KBYTES.store(0, Ordering::Relaxed);
 }
@@ -62,13 +64,20 @@ pub fn set_overcommit_kbytes(kbytes: u64) {
     RATIO.store(0, Ordering::Relaxed);
 }
 
+/// The most that the kernel takes for each reserve by itself, in kilobytes.
+const ADMIN_RESERVE_MAX: u64 = 8 * 1024;
+const USER_RESERVE_MAX: u64 = 128 * 1024;
+
+fn free_kbytes() -> u64 {
+    (crate::frame::stats().free as u64) << KB_SHIFT
+}
+
 /// A reserve in kilobytes: what was set, or else a 32nd of the free memory, `most`
 /// at most (`init_admin_reserve`, `init_user_reserve`).
 fn reserve(set: &AtomicU64, most: u64) -> u64 {
     match set.load(Ordering::Relaxed) {
         UNSET => {
-            let free = (crate::frame::stats().free as u64) << KB_SHIFT;
-            let kbytes = (free / 32).min(most);
+            let kbytes = (free_kbytes() / 32).min(most);
             // As it was at the first look, like Linux's at boot.
             match set.compare_exchange(UNSET, kbytes, Ordering::Relaxed, Ordering::Relaxed) {
                 Ok(_) => kbytes,
@@ -81,7 +90,7 @@ fn reserve(set: &AtomicU64, most: u64) -> u64 {
 
 /// `vm.admin_reserve_kbytes`: what mode 2 keeps for tasks with `CAP_SYS_ADMIN`.
 pub fn admin_reserve_kbytes() -> u64 {
-    reserve(&ADMIN_RESERVE, 8 * 1024)
+    reserve(&ADMIN_RESERVE, ADMIN_RESERVE_MAX)
 }
 
 pub fn set_admin_reserve_kbytes(kbytes: u64) {
@@ -91,7 +100,7 @@ pub fn set_admin_reserve_kbytes(kbytes: u64) {
 /// `vm.user_reserve_kbytes`: what mode 2 keeps from a single large process, so that
 /// its user can still run another program.
 pub fn user_reserve_kbytes() -> u64 {
-    reserve(&USER_RESERVE, 128 * 1024)
+    reserve(&USER_RESERVE, USER_RESERVE_MAX)
 }
 
 pub fn set_user_reserve_kbytes(kbytes: u64) {
@@ -101,6 +110,49 @@ pub fn set_user_reserve_kbytes(kbytes: u64) {
 /// Settle both reserves while the memory is still free. Called once at boot.
 pub fn init() {
     let _ = (admin_reserve_kbytes(), user_reserve_kbytes());
+}
+
+/// What a reserve of `kbytes` is once memory came, with `free` kilobytes free: one
+/// below its default maximum `most` is taken anew, and what an operator set to more,
+/// or to 0, stays.
+fn reserve_with_more(kbytes: u64, most: u64, free: u64) -> u64 {
+    if kbytes > 0 && kbytes < most {
+        (free / 32).min(most)
+    } else {
+        kbytes
+    }
+}
+
+/// The same once memory went: a reserve of more than is `free` is taken anew.
+fn reserve_with_less(kbytes: u64, most: u64, free: u64) -> u64 {
+    if kbytes > free {
+        (free / 32).min(most)
+    } else {
+        kbytes
+    }
+}
+
+/// `reserve_mem_notifier` (`mm/mmap.c`): memory was added to the machine or, unless
+/// `came`, taken from it.
+pub(crate) fn memory_changed(came: bool) {
+    let free = free_kbytes();
+    for (name, set, most) in [
+        ("vm.user_reserve_kbytes", &USER_RESERVE, USER_RESERVE_MAX),
+        ("vm.admin_reserve_kbytes", &ADMIN_RESERVE, ADMIN_RESERVE_MAX),
+    ] {
+        let was = reserve(set, most);
+        let kbytes = if came {
+            reserve_with_more(was, most, free)
+        } else {
+            reserve_with_less(was, most, free)
+        };
+        if kbytes != was {
+            set.store(kbytes, Ordering::Relaxed);
+            if !came {
+                log(Message::ReserveReset { name, kbytes });
+            }
+        }
+    }
 }
 
 /// `vm_committed_as_batch`: how many pages a CPU may keep to itself. Smaller where
@@ -155,31 +207,65 @@ pub fn commit_limit() -> u64 {
         0 => {
             let huge = crate::hugetlb::hugetlb_total_bytes() / crate::PAGE_SIZE;
             let ram = (crate::frame::managed_pages()).saturating_sub(huge);
-            (u128::from(ram) * u128::from(overcommit_ratio()) / 100) as u64
+            // An int among unsigned longs: one below 0 is no limit in effect.
+            ram.wrapping_mul(i64::from(overcommit_ratio()) as u64) / 100
         }
         kbytes => kbytes >> KB_SHIFT,
     };
     allowed.saturating_add(crate::swap::total_swap_pages())
 }
 
-/// `fn() -> bool`: whether the current task has `CAP_SYS_ADMIN` in the first user
-/// namespace (`cap_vm_enough_memory`).
-static ADMIN_HOOK: AtomicUsize = AtomicUsize::new(0);
+/// A line for the kernel log.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Message {
+    /// The current task was refused memory.
+    Refused { bytes: u64 },
+    /// A reserve was more than the free memory, and was taken anew.
+    ReserveReset { name: &'static str, kbytes: u64 },
+    /// The current task wrote `what` to `vm.drop_caches`.
+    DroppedCaches { what: u64 },
+}
 
-/// Install the hook that asks for `CAP_SYS_ADMIN`. It is called with an address
-/// space's lock held: it takes spinlocks at most, none that a page fault holds.
-pub fn install_admin_hook(hook: fn() -> bool) {
-    ADMIN_HOOK.store(hook as usize, Ordering::Release);
+/// What this crate, which knows no tasks, has to ask about the current one. All are
+/// called with an address space's lock held, or with one of a file: they take
+/// spinlocks at most, none that a page fault holds.
+#[derive(Copy, Clone, Debug)]
+pub struct CurrentTask {
+    /// Whether it has `CAP_SYS_ADMIN` in the first user namespace
+    /// (`cap_vm_enough_memory`).
+    pub is_admin: fn() -> bool,
+    /// The size of its address space in pages (`current->mm->total_vm`); `None` for a
+    /// kernel task.
+    pub total_vm: fn() -> Option<u64>,
+    /// Write a line to the kernel log, now or as soon as that is possible.
+    pub log: fn(Message),
+}
+
+static CURRENT_TASK: OnceLock<CurrentTask> = OnceLock::new();
+
+/// Install what answers for the current task. The first one stays.
+pub fn install_current_task(current: CurrentTask) {
+    let _ = CURRENT_TASK.set(current);
 }
 
 fn is_admin() -> bool {
-    let hook = ADMIN_HOOK.load(Ordering::Acquire);
-    if hook == 0 {
-        return false;
+    CURRENT_TASK
+        .get()
+        .is_some_and(|current| (current.is_admin)())
+}
+
+/// The size of the current task's address space, where the mode looks at it.
+fn current_total_vm() -> Option<u64> {
+    if overcommit_mode() != OvercommitMode::Never {
+        return None;
     }
-    // SAFETY: only `install_admin_hook` stores, a `fn() -> bool`.
-    let hook = unsafe { core::mem::transmute::<usize, fn() -> bool>(hook) };
-    hook()
+    CURRENT_TASK.get().and_then(|current| (current.total_vm)())
+}
+
+pub(crate) fn log(message: Message) {
+    if let Some(current) = CURRENT_TASK.get() {
+        (current.log)(message);
+    }
 }
 
 /// More pages than `vm.overcommit_memory` allows: `ENOMEM`.
@@ -209,10 +295,17 @@ fn is_enough(pages: u64, total_vm: Option<u64>) -> bool {
     }
 }
 
-/// Whether what programs were promised is still allowed after the limit went down,
-/// as at `swapoff`, for a task whose address space has `total_vm` pages.
-pub fn still_enough(total_vm: Option<u64>) -> bool {
-    is_enough(0, total_vm)
+/// Whether what programs were promised is still allowed now that `gone` pages of swap
+/// do not count any more, for a task whose address space has `total_vm` pages. A
+/// refusal is logged.
+pub fn still_enough(gone: u64, total_vm: Option<u64>) -> bool {
+    let enough = is_enough(0, total_vm);
+    if !enough {
+        log(Message::Refused {
+            bytes: gone * crate::PAGE_SIZE,
+        });
+    }
+    enough
 }
 
 /// A holder's part of `vm_committed_as`. It goes when the holder does.
@@ -233,8 +326,19 @@ impl Committed {
 
     /// `security_vm_enough_memory_mm`: hold `pages` more, unless that is more than
     /// `vm.overcommit_memory` allows. `total_vm`: the size of the address space they
-    /// are for, in pages.
+    /// are for, in pages. The kernel log gets a line for a refusal.
     pub fn charge(&mut self, pages: u64, total_vm: Option<u64>) -> Result<(), NotEnough> {
+        let charged = self.try_charge(pages, total_vm);
+        if charged.is_err() {
+            log(Message::Refused {
+                bytes: pages.saturating_mul(crate::PAGE_SIZE),
+            });
+        }
+        charged
+    }
+
+    /// [`Self::charge`] for a caller that has another way if it is refused.
+    pub fn try_charge(&mut self, pages: u64, total_vm: Option<u64>) -> Result<(), NotEnough> {
         if pages == 0 {
             return Ok(());
         }
@@ -247,6 +351,26 @@ impl Committed {
             acct(-(pages as i64));
             Err(NotEnough)
         }
+    }
+
+    /// Hold `pages` of shared memory without a reservation (`VM_NORESERVE`), which an
+    /// object gets at once for the current task: they are allowed if the last one is
+    /// (`shmem_acct_blocks`, which asks for each).
+    pub fn of_shared_pages(pages: u64) -> Result<Self, NotEnough> {
+        let mut held = Self::new();
+        if pages == 0 {
+            return Ok(held);
+        }
+        acct(pages as i64);
+        held.pages = pages;
+        if is_enough(1, current_total_vm()) {
+            return Ok(held);
+        }
+        drop(held);
+        log(Message::Refused {
+            bytes: crate::PAGE_SIZE,
+        });
+        Err(NotEnough)
     }
 
     /// Hold what `other` does, too.
@@ -270,9 +394,14 @@ impl Committed {
 pub struct CommittedPage(());
 
 impl CommittedPage {
+    /// For the current task, whatever address space the file is mapped in.
     pub fn new() -> Result<Self, NotEnough> {
+        Self::new_for(current_total_vm())
+    }
+
+    fn new_for(total_vm: Option<u64>) -> Result<Self, NotEnough> {
         let mut page = Committed::new();
-        page.charge(1, None)?;
+        page.charge(1, total_vm)?;
         page.pages = 0;
         Ok(Self(()))
     }
@@ -357,7 +486,7 @@ pub(crate) mod tests {
     /// Puts the settings of `vm.overcommit_*` back.
     pub(crate) struct Settings {
         mode: OvercommitMode,
-        ratio: u64,
+        ratio: i32,
         kbytes: u64,
     }
 
@@ -430,6 +559,15 @@ pub(crate) mod tests {
         {
             return TestResult::Fail("mode 2 kept nothing from a large process");
         }
+        // Nor does one get the last of it page by page, as shared memory.
+        let last = room / 4 - 1;
+        if user_reserve_kbytes() >= room << KB_SHIFT && held.charge(last, None).is_ok() {
+            let small = CommittedPage::new_for(Some(32));
+            let large = CommittedPage::new_for(Some(room * 32));
+            if small.is_err() || large.is_ok() {
+                return TestResult::Fail("a page of shared memory asks without its task");
+            }
+        }
         if held.clone().pages() != 0 {
             return TestResult::Fail("a copy holds pages that nobody counted");
         }
@@ -473,6 +611,9 @@ pub(crate) mod tests {
         if space.committed_pages() != room || memory_committed() != before + room {
             return TestResult::Fail("not just the private writable mapping counts");
         }
+        if space.total_vm() != room + 16 || space.total_vm_hint() != room + 16 {
+            return TestResult::Fail("the size of the address space is not that of its mappings");
+        }
         {
             let _settings = Settings::never(memory_committed() + room / 4);
             // SAFETY: the space is live and nothing runs in it.
@@ -492,7 +633,10 @@ pub(crate) mod tests {
             return TestResult::Fail("the child's mappings do not count");
         }
         drop(child);
-        if space.unmap_region(base).is_err() || space.committed_pages() != 0 {
+        if space.unmap_region(base).is_err()
+            || space.committed_pages() != 0
+            || space.total_vm_hint() != 16
+        {
             return TestResult::Fail("an unmapped region counts");
         }
         // `munmap` of one whole mapping goes another way.
@@ -551,6 +695,59 @@ pub(crate) mod tests {
     }
     kernel_test_in!("memory/commit", smoke_commit_of_shared_memory_goes_with_it);
 
+    /// Pages that an object without a reservation gets at once are allowed as if it got
+    /// them one by one.
+    fn smoke_commit_of_shared_pages_goes_by_the_last_one() -> TestResult {
+        let _settings = Settings::save();
+        let before = memory_committed();
+        // Together they could never fit, which mode 0 does not ask of single pages.
+        crate::reclaim::set_overcommit_mode(OvercommitMode::Heuristic as u8);
+        let more_than_fits = crate::frame::managed_pages() + crate::swap::total_swap_pages() + 1;
+        let held = Committed::of_shared_pages(more_than_fits);
+        if held.is_err() || memory_committed() != before + more_than_fits {
+            return TestResult::Fail("mode 0 refused pages that come one by one");
+        }
+        drop(held);
+        let room = room_for_test();
+        let _never = Settings::never(before + room);
+        let some = Committed::of_shared_pages(room / 2);
+        if some.as_ref().map(Committed::pages) != Ok(room / 2)
+            || memory_committed() != before + room / 2
+        {
+            return TestResult::Fail("mode 2 refused pages that are allowed");
+        }
+        if Committed::of_shared_pages(room * 2).is_ok() || memory_committed() != before + room / 2 {
+            return TestResult::Fail("mode 2 allowed more pages than its limit");
+        }
+        drop(some);
+        if memory_committed() != before {
+            return TestResult::Fail("pages count that nobody holds");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "memory/commit",
+        smoke_commit_of_shared_pages_goes_by_the_last_one
+    );
+
+    /// `reserve_mem_notifier`: a reserve that the kernel took follows the memory, one
+    /// that an operator set stays as long as there is so much.
+    fn smoke_commit_reserves_follow_the_memory() -> TestResult {
+        const MOST: u64 = 8 * 1024;
+        let more = |kbytes, free| reserve_with_more(kbytes, MOST, free);
+        if [more(100, 6400), more(100, 1 << 30)] != [200, MOST]
+            || [more(0, 6400), more(2 * MOST, 6400)] != [0, 2 * MOST]
+        {
+            return TestResult::Fail("memory that came did not raise the kernel's reserve alone");
+        }
+        let less = |kbytes, free| reserve_with_less(kbytes, MOST, free);
+        if [less(6400, 6400), less(2 * MOST, 6400)] != [6400, 200] {
+            return TestResult::Fail("a reserve is more than the memory that is left");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/commit", smoke_commit_reserves_follow_the_memory);
+
     /// Setting the ratio or the size turns the other one off.
     fn smoke_commit_limit_follows_the_last_setting() -> TestResult {
         let _settings = Settings::save();
@@ -564,6 +761,14 @@ pub(crate) mod tests {
         let half = crate::frame::managed_pages().saturating_sub(huge) / 2;
         if commit_limit() != half + swap || overcommit_kbytes() != 0 {
             return TestResult::Fail("the limit is not half of the memory and swap");
+        }
+        // More than there can be, and no less than that for a task without rights.
+        set_overcommit_ratio(-1);
+        if overcommit_ratio() != -1
+            || commit_limit() < (i64::MAX / 100) as u64
+            || commit_limit() > i64::MAX as u64
+        {
+            return TestResult::Fail("a ratio below 0 does not lift the limit");
         }
         TestResult::Pass
     }

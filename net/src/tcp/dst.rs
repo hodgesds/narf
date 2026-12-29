@@ -54,7 +54,8 @@ pub(super) fn between(
                 oif,
                 ..Flow4::sent(net_ns_id, destination.octets(), &sent)
             };
-            let route = crate::route::lookup_raw(&flow);
+            // Whatever the next hop: a packet that takes one would count.
+            let route = crate::route::find(&flow);
             route.map(|alias| alias.metrics.get()).unwrap_or_default()
         }
         (IpAddr::V6(source), IpAddr::V6(destination)) => {

@@ -408,7 +408,7 @@ impl Fixture {
         };
         *MODEL.lock() = &mut *firmware as *mut Firmware as usize;
         if !PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
-            narf_scheduler::sleep_pumps::register_nested_only(pump);
+            narf_scheduler::sleep_pumps::register_device_model(pump);
         }
         Self {
             hardware: Some(hardware),

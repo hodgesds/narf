@@ -447,7 +447,7 @@ impl FuseInode {
         });
         let version = self.conn.attr_version();
         let reply = (self.conn)
-            .request(FuseOpcode::Getattr, self.nodeid, body)
+            .request_attributes(FuseOpcode::Getattr, self.nodeid, &body)
             .await?;
         self.take_attr(&reply, version, false)
     }
@@ -495,7 +495,7 @@ impl FuseInode {
         }
         let version = self.conn.attr_version();
         let reply = (self.conn)
-            .request(FuseOpcode::Setattr, self.nodeid, pod_as_bytes(&input))
+            .request_attributes(FuseOpcode::Setattr, self.nodeid, &pod_as_bytes(&input))
             .await;
         if reply == Err(FsError::Interrupted) {
             // Whether the server did it is not known.

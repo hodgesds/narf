@@ -3904,6 +3904,7 @@ fn smoke_igc_queue_fast_paths_are_per_queue() -> TestResult {
         }
         let mut spins = 0u64;
         while done.load(Ordering::Acquire) < 4 && spins < 4_000_000_000 {
+            narf_lib::sync::service_masked_spin();
             core::hint::spin_loop();
             spins += 1;
         }

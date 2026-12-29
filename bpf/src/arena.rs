@@ -587,6 +587,11 @@ impl narf_filesystem::FileOps for ArenaFile {
         true
     }
 
+    /// `arena_get_unmapped_area`.
+    fn chooses_mmap_address(&self) -> bool {
+        true
+    }
+
     fn mmap_fault(&self, offset: u64) -> Result<u64, narf_filesystem::FsError> {
         // The syscall layer page-aligns this, but it is a trust boundary for
         // the page index below, so it is checked rather than assumed.
@@ -890,16 +895,24 @@ mod smokes {
         }
         // Read each back through its *own* arena, which is what shows the two
         // stores did not both land in the first one.
-        // SAFETY: both pages are populated and mapped RW for the arenas' lives.
-        unsafe {
-            if (first.kva() as *const u64).read_volatile() != 0x0A {
-                return TestResult::Fail("the first arena did not receive its store");
+        let (in_first, in_second) = {
+            // Only a program's rights reach the arenas.
+            let _scope = narf_memory::bpf_scope::enter();
+            // SAFETY: both pages are populated and mapped RW for the arenas' lives.
+            unsafe {
+                (
+                    (first.kva() as *const u64).read_volatile(),
+                    (second.kva() as *const u64).read_volatile(),
+                )
             }
-            if (second.kva() as *const u64).read_volatile() != 0x0B {
-                return TestResult::Fail(
-                    "a displacement past the first arena did not reach the second",
-                );
-            }
+        };
+        if in_first != 0x0A {
+            return TestResult::Fail("the first arena did not receive its store");
+        }
+        if in_second != 0x0B {
+            return TestResult::Fail(
+                "a displacement past the first arena did not reach the second",
+            );
         }
         TestResult::Pass
     }
@@ -1418,8 +1431,13 @@ mod smokes {
         if prog.run_atomic([0; 4], 4) != Some(Outcome::Returned(1)) {
             return TestResult::Fail("the cast program did not complete");
         }
-        // SAFETY: populated and mapped RW for the arena's life.
-        if unsafe { (arena.kva() as *const u64).read_volatile() } != 0x5A {
+        let stored = {
+            // Only a program's rights reach the arena.
+            let _scope = narf_memory::bpf_scope::enter();
+            // SAFETY: populated and mapped RW for the arena's life.
+            unsafe { (arena.kva() as *const u64).read_volatile() }
+        };
+        if stored != 0x5A {
             return TestResult::Fail("a round-tripped handle did not reach the arena");
         }
         TestResult::Pass

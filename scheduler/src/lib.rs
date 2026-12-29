@@ -3479,6 +3479,17 @@ pub(crate) fn current_priority(cpu: usize) -> CurrentPriority {
     .unwrap_or(CurrentPriority::Unknown)
 }
 
+/// Whether the task that runs on this CPU has a real-time or a deadline policy, or for now
+/// the priority of one (Linux `rt_or_dl_task(current)`). Takes no lock.
+pub fn current_is_realtime() -> bool {
+    let current =
+        narf_lib::sync::without_interrupts(|| current_priority(narf_lib::percpu::current_cpu()));
+    matches!(
+        current,
+        CurrentPriority::Known(SchedClass::Realtime | SchedClass::Deadline, _)
+    )
+}
+
 /// The reading side of the [`CurrentSched`] seqlock: `read` of `cpu`'s
 /// snapshot, from any CPU, if it is one whole snapshot and names `running`,
 /// the task that `CURRENT_TASK` says runs there.
@@ -6212,6 +6223,8 @@ pub fn __wait_off_this_cpu_for_test(
             let _ = poll_one_round();
             let _ = narf_time::hrtimer::hrtimer_run_softirq();
         }
+        // This CPU may run masked, and a peer may wait for its answer.
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     };
     KTHREADS_ON_BOOT_CPU.store(on_boot_cpu, Ordering::Release);
@@ -9043,6 +9056,21 @@ pub fn spawn_user<F>(id: TaskId, f: F, spec: TaskSpec, addr_space: Arc<AddressSp
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    spawn_user_on(id, f, spec, addr_space, None)
+}
+
+/// [`spawn_user`] on a kernel stack that is there already, as `fork` makes it before
+/// anything else.
+pub fn spawn_user_on<F>(
+    id: TaskId,
+    f: F,
+    spec: TaskSpec,
+    addr_space: Arc<AddressSpace>,
+    stack: Option<stackful::UserStack>,
+) -> TaskId
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let mut spec = spec;
     assert!(
         spec.budget.is_valid(),
@@ -9077,20 +9105,14 @@ where
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let task: BoxedTask = ArenaFuture::new(stackful::StackfulAdapter::with_user_scheduling(
         f,
-        crate::StackfulOptions {
-            no_preempt: true,
-            user_preempt: true,
-            // The task's kernel-side work (syscall traps, ABI ring
-            // dispatch) runs in USERSPACE_K — the same value the
-            // authority is initialized with below, so
-            // `current_domain()` and dispatch agree.
-            domain: DomainId::USERSPACE_K,
-            ..Default::default()
-        },
+        stack,
         user_scheduling.control.clone(),
     ));
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let task: BoxedTask = ArenaFuture::new(f);
+    let task: BoxedTask = {
+        drop(stack);
+        ArenaFuture::new(f)
+    };
     // Registration merges any pending cpuset mask (fork inheritance
     // attaches before publication); the slot carries the effective
     // affinity so its first dispatch is already inside the cpuset.
@@ -10877,14 +10899,23 @@ static NESTED_ROUND_DEPTH: [AtomicUsize; narf_lib::percpu::MAX_CPUS] =
 pub fn poll_one_round_nested() -> usize {
     let mut polled = 0;
     domain_scope::run_kernel_work(|| {
-        let cpu = narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1);
-        // Executor context (no current task): this frame cannot migrate, so the
-        // decrement lands on the same CPU's counter.
-        NESTED_ROUND_DEPTH[cpu].fetch_add(1, Ordering::AcqRel);
-        polled = poll_one_round();
-        NESTED_ROUND_DEPTH[cpu].fetch_sub(1, Ordering::AcqRel);
+        // Executor context (no current task): this frame cannot migrate.
+        polled = nested_round(poll_one_round);
     });
     polled
+}
+
+/// Run `round` on top of the caller, a frame that stays on its CPU. The tasks that it
+/// polls have memalloc scopes of their own, so those of the caller are off the CPU
+/// meanwhile.
+fn nested_round<R>(round: impl FnOnce() -> R) -> R {
+    let cpu = narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1);
+    let scopes = narf_memory::context::leave_scopes();
+    NESTED_ROUND_DEPTH[cpu].fetch_add(1, Ordering::AcqRel);
+    let result = round();
+    NESTED_ROUND_DEPTH[cpu].fetch_sub(1, Ordering::AcqRel);
+    narf_memory::context::return_to_scopes(scopes);
+    result
 }
 
 #[inline]
@@ -10945,15 +10976,10 @@ pub(crate) fn poll_lock_holders() -> bool {
     {
         return false;
     }
-    let cpu = narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1);
     // Due wakes first: the holder may sleep.
     let _ = narf_lib::deferred_wake::drain_and_wake();
-    // A plain task stays on its CPU during its own poll, so the decrement lands
-    // on the same counter.
-    NESTED_ROUND_DEPTH[cpu].fetch_add(1, Ordering::AcqRel);
-    let polled = poll_round(Round::LockHolders).1;
-    NESTED_ROUND_DEPTH[cpu].fetch_sub(1, Ordering::AcqRel);
-    polled != 0
+    // A plain task stays on its CPU during its own poll.
+    nested_round(|| poll_round(Round::LockHolders).1) != 0
 }
 
 pub fn poll_one_round() -> usize {
@@ -14372,6 +14398,8 @@ pub mod sleep_pumps {
     /// into the wake→dispatch hop (the redis PING p99 tail). Excluded from
     /// `run_io`, included in `run`.
     static NESTED_SLOTS: [AtomicUsize; MAX_PUMPS] = [Z; MAX_PUMPS];
+    /// The device models of kernel tests ([`register_device_model`]).
+    static MODEL_SLOTS: [AtomicUsize; MAX_PUMPS] = [Z; MAX_PUMPS];
 
     fn register_in(slots: &[AtomicUsize], p: Pump) {
         let p_addr = p as usize;
@@ -14396,6 +14424,24 @@ pub mod sleep_pumps {
     /// executor loop already does (e.g. the executor-step pump).
     pub fn register_nested_only(p: Pump) {
         register_in(&NESTED_SLOTS, p);
+    }
+
+    /// Register a kernel test's model of a device: what the hardware does by
+    /// itself while a driver waits for it. It runs in every nested wait, also
+    /// where the other pumps do not because the waiter holds a spin lock, as a
+    /// driver may that waits for a register. So it takes no lock of a driver.
+    #[doc(hidden)]
+    pub fn register_device_model(p: Pump) {
+        register_in(&MODEL_SLOTS, p);
+    }
+
+    /// Let the device models go on, with the kernel's rights. Only a kernel test
+    /// has any.
+    pub(crate) fn step_device_models() {
+        if MODEL_SLOTS[0].load(Ordering::Acquire) != 0 {
+            let _scope = crate::domain_scope::KernelWorkScope::enter();
+            run_slots(&MODEL_SLOTS);
+        }
     }
 
     fn run_slots(slots: &[AtomicUsize]) {
@@ -14423,7 +14469,12 @@ pub mod sleep_pumps {
     /// ([`run_kernel_work`](crate::domain_scope::run_kernel_work)).
     pub fn run() {
         narf_lib::sync::service_masked_spin();
-        crate::domain_scope::run_kernel_work(run_here);
+        step_device_models();
+        crate::domain_scope::run_kernel_work(|| {
+            // As in `bridge_pump`.
+            let _scope = narf_memory::context::MemallocScope::no_wait();
+            run_here();
+        });
     }
 
     /// [`run`] for a caller that is in a kernel-work scope already.
@@ -14610,7 +14661,10 @@ fn bridge_pump() {
         // The pumps and timers may want what a stopped CPU holds.
         return;
     }
+    sleep_pumps::step_device_models();
     domain_scope::run_kernel_work(|| {
+        // On the stack of whoever waits, which must not go to sleep in their middle.
+        let _scope = narf_memory::context::MemallocScope::no_wait();
         sleep_pumps::run_here();
         let _ = narf_time::hrtimer::hrtimer_run_softirq();
     });

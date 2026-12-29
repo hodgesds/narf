@@ -44,18 +44,20 @@ use super::{
     rta_align, rule, Hop6, LinkInfo, NeighInfo, Node6, AF_INET, AF_INET6, EAFNOSUPPORT, EINVAL,
     ENODEV, ENOENT, EOPNOTSUPP, NLMSG_HDRLEN, NLM_F_MULTI, NTF_ROUTER, NUD_DELAY, NUD_INCOMPLETE,
     NUD_PROBE, NUD_REACHABLE, NUD_STALE, RTM_GETACTION, RTM_GETADDR, RTM_GETADDRLABEL, RTM_GETLINK,
-    RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETNSID, RTM_GETQDISC, RTM_GETROUTE, RTM_GETRULE,
-    RTM_GETTCLASS, RTM_GETTFILTER, RTN_UNICAST,
+    RTM_GETMDB, RTM_GETNEIGH, RTM_GETNEXTHOP, RTM_GETNEXTHOPBUCKET, RTM_GETNSID, RTM_GETQDISC,
+    RTM_GETROUTE, RTM_GETRULE, RTM_GETTCLASS, RTM_GETTFILTER, RTM_NEWNEXTHOP, RTN_UNICAST,
 };
 
 use super::neightbl::{self, RTM_GETNEIGHTBL};
 use super::netconf::{self, RTM_GETNETCONF};
 use super::netconf4;
 use super::stats::{self, RTM_GETSTATS};
+use super::via_nexthop;
 use crate::fib_rules;
 use crate::iface::walk::{base_seq, Counted};
 use crate::ipv6::conf;
 use crate::netlink_dump::{self, Callback, Reader, Skb, Walk};
+use crate::nexthop::Gateway;
 use crate::prefix_trie as trie;
 use narf_lib::sysctl::ipv4_conf::Target;
 
@@ -108,6 +110,10 @@ pub enum Pol {
     MinU32(u32),
     /// `NLA_POLICY_MIN(NLA_S32, min)`.
     MinS32(i32),
+    /// `NLA_POLICY_MAX(NLA_U32, max)`.
+    MaxU32(u32),
+    /// `NLA_POLICY_MIN(NLA_BE16, min)`.
+    MinBe16(u16),
     /// `NLA_POLICY_MASK(NLA_U32, mask)`.
     MaskU32(u32),
     Flag,
@@ -129,8 +135,9 @@ impl Pol {
     fn exact_len(self) -> usize {
         match self {
             Pol::U8 => 1,
-            Pol::U16 => 2,
-            Pol::U32 | Pol::S32 | Pol::MinU32(_) | Pol::MinS32(_) | Pol::MaskU32(_) => 4,
+            Pol::U16 | Pol::MinBe16(_) => 2,
+            Pol::U32 | Pol::S32 | Pol::MinU32(_) | Pol::MinS32(_) => 4,
+            Pol::MaxU32(_) | Pol::MaskU32(_) => 4,
             _ => 0,
         }
     }
@@ -288,7 +295,7 @@ fn validate_nla(
                 return fail(ERANGE);
             }
         }
-        Pol::MaskU32(_) => {
+        Pol::MaxU32(_) | Pol::MaskU32(_) | Pol::MinBe16(_) => {
             if attrlen < exact {
                 return fail(ERANGE);
             }
@@ -302,6 +309,14 @@ fn validate_nla(
             Err(ERANGE)
         }
         Pol::MinS32(min) if (read_u32(data, 0) as i32) < min => {
+            extack.set_attr("integer out of range", attr_off);
+            Err(ERANGE)
+        }
+        Pol::MaxU32(max) if read_u32(data, 0) > max => {
+            extack.set_attr("integer out of range", attr_off);
+            Err(ERANGE)
+        }
+        Pol::MinBe16(min) if u16::from_be(read_u16(data, 0)) < min => {
             extack.set_attr("integer out of range", attr_off);
             Err(ERANGE)
         }
@@ -375,6 +390,17 @@ pub fn nlmsg_parse(
         validate,
         extack,
     )
+}
+
+/// `nla_parse_nested` of the attribute `attr`, whose flag the policy of the outer ones
+/// has checked.
+pub(super) fn nla_parse_nested(
+    req: &[u8],
+    (head, len): (usize, usize),
+    policy: &Policy,
+    extack: &mut ExtAck,
+) -> Result<Tb, i32> {
+    nla_parse(req, head, len as isize, policy, NL_VALIDATE_STRICT, extack)
 }
 
 /// `nlmsg_payload(nlh, len) != NULL`.
@@ -591,6 +617,8 @@ enum Table {
     Mdb,
     /// `rtm_dump_nexthop`.
     Nexthop,
+    /// `rtm_dump_nexthop_bucket`.
+    NexthopBucket,
     /// `rtnl_net_dumpid`.
     Nsid,
     /// `rtnl_stats_dump`.
@@ -635,6 +663,7 @@ fn registered(msg_type: u16, family: u8) -> Option<&'static [Table]> {
         (RTM_GETADDRLABEL, AF_INET6) => &[Table::AddrLabel],
         (RTM_GETMDB, AF_BRIDGE) => &[Table::Mdb],
         (RTM_GETNEXTHOP, 0 | AF_INET | AF_INET6) => &[Table::Nexthop],
+        (RTM_GETNEXTHOPBUCKET, 0) => &[Table::NexthopBucket],
         (RTM_GETNSID, 0) => &[Table::Nsid],
         (RTM_GETSTATS, 0) => &[Table::Stats],
         (RTM_GETNETCONF, 0) => &[Table::Netconf4, Table::Netconf6],
@@ -669,6 +698,7 @@ pub fn is_dump_type(msg_type: u16) -> bool {
             | RTM_GETADDRLABEL
             | RTM_GETMDB
             | RTM_GETNEXTHOP
+            | RTM_GETNEXTHOPBUCKET
             | RTM_GETNSID
             | RTM_GETSTATS
             | RTM_GETNETCONF
@@ -858,16 +888,6 @@ impl Walk for Listing {
         Ok(())
     }
 
-    fn min_dump_alloc(&self) -> usize {
-        // The largest message of any of its tables, as each table's
-        // registration in Linux says (`min_dump_alloc`).
-        self.tables
-            .iter()
-            .map(|table| table.min_alloc())
-            .max()
-            .unwrap_or(0)
-    }
-
     fn done_apart(&self) -> bool {
         !matches!(
             self.tables,
@@ -879,24 +899,13 @@ impl Walk for Listing {
                 | Table::Netconf4
                 | Table::Netconf6
                 | Table::NeighTables
-                | Table::Nexthop]
+                | Table::Nexthop
+                | Table::NexthopBucket]
         )
     }
 }
 
 impl Table {
-    /// `min_dump_alloc` of the table's registration: room for its
-    /// largest message.
-    fn min_alloc(self) -> usize {
-        match self {
-            // A link with all its attributes and statistics, or many
-            // multicast groups of a bridge.
-            Self::Link | Self::LinkBridge | Self::Stats | Self::Mdb => 16384,
-            Self::Qdisc | Self::Tclass | Self::Route4 | Self::Route6 => 8192,
-            _ => 4096,
-        }
-    }
-
     fn dump(self, d: &mut Dump<'_>) -> Result<(), i32> {
         match self {
             Self::Link => dump_ifinfo(d),
@@ -921,6 +930,7 @@ impl Table {
             Self::AddrLabel => dump_addrlabel(d),
             Self::Mdb => dump_mdb(d),
             Self::Nexthop => dump_nexthop(d),
+            Self::NexthopBucket => dump_nexthop_bucket(d),
             Self::Nsid => dump_nsid(d),
             Self::Stats => dump_stats(d),
             Self::Netconf4 => dump_netconf(d, false),
@@ -1849,15 +1859,17 @@ fn push_alias(
         None => return Ok(()),
     };
     // `fib_info_nh_uses_dev`: any of its next hops will do.
+    let passes = |oif: u32| filter.matches(route.protocol, alias.kind, oif);
     let mut oifs = alias
         .hops
         .iter()
         .map(|hop| numbers.of(&hop.iface).unwrap_or(0));
-    if !filter.matches(route.protocol, alias.kind, ifindex)
-        && !oifs.any(|oif| filter.matches(route.protocol, alias.kind, oif))
-    {
+    let object = alias.nh.as_ref().map(|nh| nh.shape());
+    let mut infos = object.iter().flat_map(|object| object.infos());
+    if !passes(ifindex) && !oifs.any(passes) && !infos.any(|info| passes(info.ifindex)) {
         return Ok(());
     }
+    via_nexthop::check_size(alias.nh.as_deref(), false)?;
     d.push(build_newroute(alias, ifindex, d.seq, 0), flags)
 }
 
@@ -1893,7 +1905,7 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
         let (groups, more) = crate::ipv6::route::groups_from(d.net_ns_id, d.place.routes, only);
         for (behind, group) in groups {
             // The parts of one with many next hops, but for those that went out.
-            let parts = group_messages(d.seq, &filter, &group, &mut numbers);
+            let parts = group_messages(d.seq, &filter, &group, &mut numbers)?;
             d.push_rest(parts.into_iter(), flags)?;
             d.place.index = 0;
             d.place.routes = behind;
@@ -1933,6 +1945,7 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
                         weight: 1,
                         flags: 0,
                     }],
+                    nh: None,
                     packets: None,
                 };
                 messages.push(build_route_v6(&exception, d.seq, 0));
@@ -1946,15 +1959,25 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
 }
 
 /// `rt6_dump_route` for `group`, if `filter` lets it pass: one of several next
-/// hops that does shows the whole route.
+/// hops that does shows the whole route. `EMSGSIZE` where those of an object do not fit.
 fn group_messages(
     seq: u32,
     filter: &FibDumpFilter,
     group: &crate::ipv6::route::Group,
     numbers: &mut Numbers,
-) -> Vec<Vec<u8>> {
+) -> Result<Vec<Vec<u8>>, i32> {
     /// The next hops of one message, less than 32 KiB.
     const HOPS: usize = 1024;
+    if let Some(nh) = &group.nh {
+        let protocol = group.routes[0].route.protocol;
+        let shape = nh.shape();
+        let mut infos = shape.infos();
+        if !infos.any(|info| filter.matches(protocol, group.kind, info.ifindex)) {
+            return Ok(Vec::new());
+        }
+        via_nexthop::check_size(Some(nh), true)?;
+        return Ok(vec![via_nexthop::message6(group, seq, 0)]);
+    }
     let hops: Vec<Hop6<'_>> = group
         .routes
         .iter()
@@ -1969,7 +1992,7 @@ fn group_messages(
         .collect();
     let passes = |hop: &Hop6<'_>| filter.matches(hop.route.protocol, group.kind, hop.ifindex);
     if !hops.iter().any(passes) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // An attribute holds 64 KiB, and programs read 32 KiB at once: a route with
     // more next hops is shown in parts.
@@ -1981,11 +2004,12 @@ fn group_messages(
             metrics: group.metrics,
             mtu: None,
             hops,
+            nh: None,
             packets: None,
         };
         build_route_v6(&node, seq, 0)
     };
-    hops.chunks(HOPS).map(part).collect()
+    Ok(hops.chunks(HOPS).map(part).collect())
 }
 
 /// `ipmr_rtm_dumproute` / `ip6mr_rtm_dumproute`: the default multicast
@@ -2295,9 +2319,15 @@ fn dump_rule(d: &mut Dump<'_>) -> Result<(), i32> {
 const TCMSG_LEN: usize = 20;
 const TCAMSG_LEN: usize = 4;
 
+/// Where `tcm_ifindex`, `tcm_handle` and `tcm_parent` are in a message.
+const TCM_IFINDEX: usize = NLMSG_HDRLEN + 4;
+const TCM_HANDLE: usize = NLMSG_HDRLEN + 8;
+const TCM_PARENT: usize = NLMSG_HDRLEN + 12;
+
 /// `tc_dump_qdisc` (net/sched/sch_api.c): no strict validator; the liberal
-/// parse's failure is the dump's error, and every device is dumped (the
-/// tcmsg ifindex is not a filter).
+/// parse's failure is the dump's error. A `tcm_ifindex` asks for the qdiscs of
+/// that device alone, and a `tcm_handle` for those with that handle
+/// (`tc_qdisc_dump_ignore`).
 fn dump_qdisc(d: &mut Dump<'_>) -> Result<(), i32> {
     nlmsg_parse(
         d.req,
@@ -2306,28 +2336,40 @@ fn dump_qdisc(d: &mut Dump<'_>) -> Result<(), i32> {
         NL_VALIDATE_LIBERAL,
         &mut d.cb.extack,
     )?;
+    let ifindex = read_u32(d.req, TCM_IFINDEX);
+    let handle = read_u32(d.req, TCM_HANDLE);
     d.for_each_device(|d, device| {
-        let messages = build_qdisc_messages(d.net_ns_id, &d.link(device), d.seq, 0);
-        d.push_rest(messages.into_iter(), 0)?;
+        if ifindex != 0 && device.ifindex() != ifindex {
+            return Ok(());
+        }
+        let messages = build_qdisc_messages(d.net_ns_id, &d.link(device), d.seq, 0)
+            .into_iter()
+            .filter(|message| handle == 0 || read_u32(message, TCM_HANDLE) == handle);
+        d.push_rest(messages, 0)?;
         d.place.index = 0;
         Ok(())
     })
 }
 
-/// `tc_dump_tclass` (net/sched/cls_api.c): the classes of every device
-/// (the tcmsg ifindex is not a filter, as for qdiscs); only an `mq`
-/// root is classful here.
+/// `tc_dump_tclass` (net/sched/sch_api.c): the classes of the device
+/// `tcm_ifindex`, and with a `tcm_parent` those of the qdisc that its major
+/// number names. The dump is empty for a short tcmsg and when there is no such
+/// device; attributes are not looked at. Only an `mq` root is classful here.
 fn dump_tclass(d: &mut Dump<'_>) -> Result<(), i32> {
-    nlmsg_parse(
-        d.req,
-        TCMSG_LEN,
-        &RTM_TCA_POLICY,
-        NL_VALIDATE_LIBERAL,
-        &mut d.cb.extack,
-    )?;
+    if d.req.len() < NLMSG_HDRLEN + TCMSG_LEN {
+        return Ok(());
+    }
+    let ifindex = read_u32(d.req, TCM_IFINDEX);
+    let parent = read_u32(d.req, TCM_PARENT);
     d.for_each_device(|d, device| {
-        let messages = build_tclass_messages(d.net_ns_id, &d.link(device), d.seq, 0);
-        d.push_rest(messages.into_iter(), 0)?;
+        if device.ifindex() != ifindex {
+            return Ok(());
+        }
+        // The major number of a class is that of its qdisc.
+        let messages = build_tclass_messages(d.net_ns_id, &d.link(device), d.seq, 0)
+            .into_iter()
+            .filter(|message| parent == 0 || read_u32(message, TCM_HANDLE) >> 16 == parent >> 16);
+        d.push_rest(messages, 0)?;
         d.place.index = 0;
         Ok(())
     })
@@ -2335,10 +2377,30 @@ fn dump_tclass(d: &mut Dump<'_>) -> Result<(), i32> {
 
 const NDA_DST: u16 = 1;
 const NDA_LLADDR: u16 = 2;
+const NDA_NH_ID: u16 = 13;
 const NTF_SELF: u8 = 0x02;
 const NTF_MASTER: u8 = 0x04;
 const NUD_PERMANENT: u16 = 0x80;
 const RTM_NEWNEIGH: u16 = 28;
+
+/// Where the frames to an address behind a tunnel go.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FdbDst {
+    Ip(Gateway),
+    /// NDA_NH_ID, and the state that the entry was given.
+    Object {
+        id: u32,
+        state: u16,
+    },
+}
+
+fn fdb_state(is_static: bool) -> u16 {
+    if is_static {
+        NUD_PERMANENT
+    } else {
+        NUD_REACHABLE
+    }
+}
 
 /// One `RTM_NEWNEIGH` of the bridge family (`br_fdb_fill_info`).
 fn fdb_message(
@@ -2346,19 +2408,14 @@ fn fdb_message(
     ifindex: u32,
     master: Option<u32>,
     mac: [u8; 6],
-    dst: Option<[u8; 4]>,
-    is_static: bool,
+    dst: Option<FdbDst>,
+    state: u16,
 ) -> Vec<u8> {
     let mut body = Vec::new();
     body.push(AF_BRIDGE);
     body.push(0);
     body.extend_from_slice(&0u16.to_ne_bytes());
     body.extend_from_slice(&(ifindex as i32).to_ne_bytes());
-    let state = if is_static {
-        NUD_PERMANENT
-    } else {
-        NUD_REACHABLE
-    };
     body.extend_from_slice(&state.to_ne_bytes());
     body.push(if master.is_some() {
         NTF_MASTER
@@ -2366,10 +2423,15 @@ fn fdb_message(
         NTF_SELF
     });
     body.push(0);
-    if let Some(dst) = dst {
-        push_rtattr(&mut body, NDA_DST, &dst);
+    match dst {
+        Some(FdbDst::Ip(Gateway::V4(ip))) => push_rtattr(&mut body, NDA_DST, &ip.0),
+        Some(FdbDst::Ip(Gateway::V6(ip))) => push_rtattr(&mut body, NDA_DST, &ip),
+        _ => {}
     }
     push_rtattr(&mut body, NDA_LLADDR, &mac);
+    if let Some(FdbDst::Object { id, .. }) = dst {
+        push_rtattr(&mut body, NDA_NH_ID, &id.to_ne_bytes());
+    }
     if let Some(master) = master {
         push_rtattr(&mut body, NDA_MASTER as u16, &master.to_ne_bytes());
     }
@@ -2414,18 +2476,23 @@ pub(crate) fn fdb_notify(
     let Some(master) = super::ifindex_for_name_in(port.net_ns_id, master) else {
         return;
     };
-    let message = fdb_message(0, port.ifindex, Some(master), mac, None, change.is_static());
+    let state = fdb_state(change.is_static());
+    let message = fdb_message(0, port.ifindex, Some(master), mac, None, state);
     fdb_tell(port.net_ns_id, message, change);
 }
 
-/// `vxlan_fdb_notify`: listeners hear what became of `mac` behind the host `remote` in the
+/// `vxlan_fdb_notify`: listeners hear what became of `mac`, whose frames go to `dst`, in the
 /// table of the VXLAN device `name`. Call without the lock on the table.
 #[inline(never)]
-pub(crate) fn vxlan_fdb_notify(name: &str, mac: [u8; 6], remote: [u8; 4], change: FdbChange) {
+pub(crate) fn vxlan_fdb_notify(name: &str, mac: [u8; 6], dst: FdbDst, change: FdbChange) {
     let Some(dev) = crate::iface::lookup(name) else {
         return;
     };
-    let message = fdb_message(0, dev.ifindex, None, mac, Some(remote), change.is_static());
+    let state = match dst {
+        FdbDst::Ip(_) => fdb_state(change.is_static()),
+        FdbDst::Object { state, .. } => state,
+    };
+    let message = fdb_message(0, dev.ifindex, None, mac, Some(dst), state);
     fdb_tell(dev.net_ns_id, message, change);
 }
 
@@ -2472,7 +2539,7 @@ fn dump_fdb(d: &mut Dump<'_>) -> Result<(), i32> {
                 Some(link.ifindex),
                 mac,
                 None,
-                is_static,
+                fdb_state(is_static),
             ));
         }
         for (mac, dst, is_static) in crate::vxlan::vxlan_fdb_dump(&link.name) {
@@ -2481,9 +2548,13 @@ fn dump_fdb(d: &mut Dump<'_>) -> Result<(), i32> {
                 link.ifindex,
                 None,
                 mac,
-                Some(dst),
-                is_static,
+                Some(FdbDst::Ip(dst)),
+                fdb_state(is_static),
             ));
+        }
+        for (mac, id, state) in crate::vxlan::object::entries(&link.name) {
+            let dst = Some(FdbDst::Object { id, state });
+            messages.push(fdb_message(d.seq, link.ifindex, None, mac, dst, state));
         }
         d.push_rest(messages.into_iter(), 0)?;
         d.place.index = 0;
@@ -2520,13 +2591,10 @@ fn dump_action(d: &mut Dump<'_>) -> Result<(), i32> {
     Ok(())
 }
 
-// ── RTM_GETADDRLABEL / RTM_GETMDB / RTM_GETNEXTHOP ──────────────────────
+// ── RTM_GETADDRLABEL / RTM_GETMDB / RTM_GETNEXTHOP{,BUCKET} ─────────────
 
 const IFADDRLBLMSG_LEN: usize = 12;
 pub(super) const BR_PORT_MSG_LEN: usize = 8;
-const NHMSG_LEN: usize = 8;
-const NHA_OIF: usize = 5;
-const NHA_MASTER: usize = 10;
 
 /// `ip6addrlbl_dump` / `ip6addrlbl_valid_dump_req` (net/ipv6/addrlabel.c).
 fn dump_addrlabel(d: &mut Dump<'_>) -> Result<(), i32> {
@@ -2606,39 +2674,78 @@ fn dump_mdb(d: &mut Dump<'_>) -> Result<(), i32> {
 
 /// `rtm_dump_nexthop` / `nh_valid_dump_req` (net/ipv4/nexthop.c). The
 /// nexthop dump validates with `nlmsg_parse` (NL_VALIDATE_STRICT) whether or
-/// not the socket asked for strict checking. NARF has no nexthop objects.
+/// not the socket asked for strict checking.
 fn dump_nexthop(d: &mut Dump<'_>) -> Result<(), i32> {
+    use super::nexthop::{self, NHA_GROUPS, NHA_MASTER, NHA_OIF, NHA_OP_FLAGS};
     let tb = nlmsg_parse(
         d.req,
-        NHMSG_LEN,
+        nexthop::HDR_LEN,
         &RTM_NH_POLICY_DUMP,
         NL_VALIDATE_STRICT,
         &mut d.cb.extack,
     )?;
-    // `__nh_valid_dump_req`.
-    if let Some(attr) = tb[NHA_OIF] {
-        if attr_u32(d.req, attr) > i32::MAX as u32 {
-            d.cb.extack.set("Invalid device index");
-            return Err(EINVAL);
+    let word = |kind: u16| tb[usize::from(kind)].map_or(0, |attr| attr_u32(d.req, attr));
+    let filter = nexthop::Filter {
+        groups: tb[usize::from(NHA_GROUPS)].is_some(),
+        family: byte(d.req, NLMSG_HDRLEN),
+        dev: word(NHA_OIF),
+        master: word(NHA_MASTER),
+    };
+    let op_flags = word(NHA_OP_FLAGS);
+    let mut msg = None;
+    let checked = filter.check(d.req, &mut msg);
+    if let Some(text) = msg {
+        d.cb.extack.set(text);
+    }
+    checked?;
+    // `rtm_dump_walk_nexthops`: the place is the number to go on with.
+    loop {
+        let (objects, generation) = crate::nexthop::list_from(d.net_ns_id, d.place.index);
+        d.cb.seq = generation;
+        if objects.is_empty() {
+            return Ok(());
         }
-    }
-    if let Some(attr) = tb[NHA_MASTER] {
-        if attr_u32(d.req, attr) > i32::MAX as u32 {
-            d.cb.extack.set("Invalid master device index");
-            return Err(EINVAL);
+        for shown in objects {
+            if filter.passes(&shown) {
+                let message = nexthop::build(&shown, RTM_NEWNEXTHOP, NLM_F_MULTI, d.seq, op_flags);
+                d.push_checked(message?, 0)?;
+            }
+            d.place.index = shown.id as usize + 1;
         }
+        d.reader.cond_resched();
     }
-    // nh_scope, nh_protocol, resvd, nh_flags.
-    if byte(d.req, NLMSG_HDRLEN + 1) != 0
-        || byte(d.req, NLMSG_HDRLEN + 2) != 0
-        || byte(d.req, NLMSG_HDRLEN + 3) != 0
-        || read_u32(d.req, NLMSG_HDRLEN + 4) != 0
-    {
-        d.cb.extack
-            .set("Invalid values in header for nexthop dump request");
-        return Err(EINVAL);
+}
+
+/// `rtm_dump_nexthop_bucket` (net/ipv4/nexthop.c), which is as strict. The place is
+/// the number of the group, and in the lower 16 bits that of the bucket.
+fn dump_nexthop_bucket(d: &mut Dump<'_>) -> Result<(), i32> {
+    let mut msg = None;
+    let result = dump_buckets(d, &mut msg);
+    if let (Err(_), Some(text)) = (&result, msg) {
+        d.cb.extack.set(text);
     }
-    Ok(())
+    result
+}
+
+fn dump_buckets(d: &mut Dump<'_>, msg: &mut Option<&'static str>) -> Result<(), i32> {
+    let which = super::nexthop::BucketFilter::of(d.req, msg)?;
+    loop {
+        let id = d.place.index >> 16;
+        d.cb.seq = crate::nexthop::generation(d.net_ns_id);
+        let Some(group) = which.group_from(d.net_ns_id, id, msg)? else {
+            return Ok(());
+        };
+        let own = group.0.id as usize;
+        let begun = if own == id { d.place.index as u16 } else { 0 };
+        for at in begun..group.2.count() {
+            d.place.index = (own << 16) | usize::from(at);
+            if let Some(message) = which.message(&group, at, d.seq) {
+                d.push_checked(message, 0)?;
+            }
+        }
+        d.place.index = (own + 1) << 16;
+        d.reader.cond_resched();
+    }
 }
 
 /// The attributes of a request after a header of `header` bytes:
@@ -2660,8 +2767,13 @@ fn request_attrs(request: &[u8], header: usize) -> Vec<(u16, &[u8])> {
 
 /// `rtnl_fdb_add` / `rtnl_fdb_del` (`bridge fdb add/del`): a bridge
 /// entry by its port and master, or a vxlan entry by its device and
-/// destination.
-pub fn fdb_apply(net_ns_id: u64, request: &[u8], add: bool) -> Result<(), i32> {
+/// destination, which is a remote or a group of next hop objects.
+pub fn fdb_apply(
+    net_ns_id: u64,
+    request: &[u8],
+    add: bool,
+    msg: &mut Option<&'static str>,
+) -> Result<(), i32> {
     if !has_payload(request, NDMSG_LEN) {
         return Err(EINVAL);
     }
@@ -2670,20 +2782,54 @@ pub fn fdb_apply(net_ns_id: u64, request: &[u8], add: bool) -> Result<(), i32> {
     let mut mac = None;
     let mut master = None;
     let mut dst = None;
+    let mut nh_id = None;
+    let mut has_dst = false;
     for (kind, payload) in request_attrs(request, NDMSG_LEN) {
+        // NDA_DST, NDA_PORT, NDA_VNI, NDA_IFINDEX.
+        has_dst |= matches!(kind, NDA_DST | 6..=8);
         match kind {
+            NDA_NH_ID if payload.len() == 4 => {
+                nh_id = payload.first_chunk::<4>().map(|b| u32::from_ne_bytes(*b))
+            }
+            NDA_NH_ID => return Err(EINVAL),
             NDA_LLADDR if payload.len() == 6 => mac = <[u8; 6]>::try_from(payload).ok(),
             9 if payload.len() == 4 => {
                 // NDA_MASTER
                 master = payload.first_chunk::<4>().map(|b| u32::from_ne_bytes(*b))
             }
-            NDA_DST if payload.len() == 4 => dst = <[u8; 4]>::try_from(payload).ok(),
+            // `vxlan_nla_get_addr`.
+            NDA_DST => {
+                let v6 = payload.first_chunk::<16>().map(|ip| Gateway::V6(*ip));
+                dst = v6.or(payload.first_chunk::<4>().map(|ip| Gateway::from(*ip)));
+            }
             _ => {}
         }
     }
     let mac = mac.ok_or(EINVAL)?;
     let dev = crate::iface::by_index_in(net_ns_id, ifindex).ok_or(ENODEV)?;
+    let nlflags = read_u16(request, 6);
+    if nh_id.is_some() && has_dst {
+        // `vxlan_fdb_parse`.
+        *msg = Some("DST, VNI, ifindex and port are mutually exclusive with NH_ID");
+        return Err(EINVAL);
+    }
+    let is_vxlan = crate::vxlan::is_vxlan(&dev.name);
+    if let Some(id) = nh_id.filter(|id| is_vxlan && add && *id != 0) {
+        if state & (NUD_PERMANENT | NUD_REACHABLE) == 0 {
+            return Err(EINVAL);
+        }
+        return crate::vxlan::object::add(&dev.name, mac, id, state, nlflags, msg);
+    }
+    // Deleted without what it leads to.
+    if is_vxlan && !add && dst.is_none() && master.is_none() {
+        return crate::vxlan::vxlan_fdb_del(&dev.name, mac);
+    }
     if let Some(dst) = dst {
+        if add {
+            if let Some(done) = crate::vxlan::object::instead_of(&dev.name, &mac, nlflags) {
+                return done;
+            }
+        }
         return if add {
             crate::vxlan::vxlan_fdb_add(&dev.name, mac, dst)
         } else {
