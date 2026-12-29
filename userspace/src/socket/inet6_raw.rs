@@ -7,11 +7,12 @@
 use alloc::string::String;
 
 use narf_net::ipv6::addrs;
+use narf_net::ipv6::icmp6_sock::{self, Alert};
 use narf_net::ipv6::route::{self, Flow6, NextHop};
 
 use super::inet6_dgram::Inet6Peer;
 use super::sockopt::{ifindex_name, is_multicast_v6, LOOPBACK_IFINDEX};
-use super::{SockError, SockOptions};
+use super::{SockError, SockOptions, SocketFile, SocketState};
 
 /// How a message leaves: the device, the neighbour that it goes to, and its source.
 pub(super) struct Way {
@@ -95,4 +96,58 @@ pub(super) fn way_to(
         nexthop,
         source,
     })
+}
+
+impl SocketFile {
+    fn alert(&self, sel: i32) -> Alert {
+        let options = self.options.lock();
+        Alert {
+            sel,
+            device: options.bindtodevice_index,
+            isolated: options.ext.ipv6_router_alert_isolate,
+        }
+    }
+
+    /// `ip6_ra_control`: from now on the socket, one of IPPROTO_RAW, gets the packets that a
+    /// router passes on whose Router Alert has the value `sel`, or with one below 0 none.
+    pub(super) fn router_alert(&self, sel: i32) -> Result<(), SockError> {
+        use narf_lib::errno::{EADDRINUSE, EINVAL, ENOBUFS};
+        let (net_ns_id, alert) = (self.net_ns_id(), self.alert(sel));
+        let mut state = self.state.lock();
+        let SocketState::Inet6Raw { icmp6_sock_id, .. } = &mut *state else {
+            return Err(SockError::from_stack(EINVAL as i32));
+        };
+        match *icmp6_sock_id {
+            Some(_) if sel >= 0 => Err(SockError::from_stack(EADDRINUSE as i32)),
+            None if sel >= 0 => {
+                *icmp6_sock_id = Some(icmp6_sock::open_alert(net_ns_id, alert));
+                Ok(())
+            }
+            Some(id) => {
+                *icmp6_sock_id = None;
+                icmp6_sock::close(id);
+                Ok(())
+            }
+            None => Err(SockError::from_stack(ENOBUFS as i32)),
+        }
+    }
+
+    /// The socket is bound to another device, or isolated or not: what
+    /// [`Self::router_alert`] has asked for goes by that.
+    pub(crate) fn router_alert_follows(&self) {
+        if self.protocol != super::IPPROTO_RAW {
+            return;
+        }
+        let now = self.alert(0);
+        if let SocketState::Inet6Raw {
+            icmp6_sock_id: Some(id),
+            ..
+        } = &*self.state.lock()
+        {
+            icmp6_sock::set_alert(*id, |old| Alert {
+                sel: old.map_or(-1, |old| old.sel),
+                ..now
+            });
+        }
+    }
 }

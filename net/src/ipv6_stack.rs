@@ -3065,7 +3065,7 @@ fn is_link_local(addr: &[u8; 16]) -> bool {
 
 /// `ipv6_hop_ra`: what the Router Alert option of `packet` says, which starts with its
 /// IPv6 header (RFC 2711).
-fn router_alert(packet: &[u8]) -> Option<u16> {
+pub(crate) fn router_alert(packet: &[u8]) -> Option<u16> {
     const PAD1: u8 = 0;
     const ROUTER_ALERT: u8 = 5;
     if packet.get(6) != Some(&NEXT_HEADER_HBH) {

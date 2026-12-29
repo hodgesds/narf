@@ -2665,6 +2665,7 @@ impl SocketFile {
         }
         self.update_bind();
         if self.kind != SOCK_STREAM {
+            self.router_alert_follows();
             return;
         }
         let connection = match &*self.state.lock() {

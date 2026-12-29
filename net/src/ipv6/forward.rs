@@ -119,6 +119,13 @@ pub(crate) fn forward(transit: Transit<'_>) -> bool {
         counters.ip(Ip6::InDiscards, 1);
         return false;
     }
+    // Packets with a Router Alert go to the programs that ask for them as they are.
+    if let Some(value) = ipv6_stack::router_alert(packet) {
+        let ifindex = crate::iface::lookup_in(net_ns_id, iface_in).map_or(0, |dev| dev.ifindex);
+        if super::icmp6_sock::on_alert(net_ns_id, ifindex, value, packet) {
+            return true;
+        }
+    }
     if packet[7] <= 1 {
         counters.ip(Ip6::InHdrErrors, 1);
         ipf::IP6_TIME_EXCEEDED_COUNT.fetch_add(1, Ordering::Relaxed);

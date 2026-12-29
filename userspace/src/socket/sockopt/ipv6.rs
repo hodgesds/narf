@@ -122,7 +122,9 @@ impl SocketFile {
                     return Some(EINVAL_R);
                 }
                 o.ext.ipv6_router_alert_isolate = on;
-                OK
+                drop(o);
+                self.router_alert_follows();
+                return Some(OK);
             }
             super::IPV6_MTU_DISCOVER => {
                 if short || !(0..=IPV6_PMTUDISC_OMIT).contains(&val) {
@@ -284,10 +286,12 @@ impl SocketFile {
                 if self.kind != SOCK_RAW || self.protocol != IPPROTO_RAW {
                     return Some(ENOPROTOOPT_R);
                 }
-                // LINUX-GAP: ip6_ra_control — recorded; router-alert packets
-                // are not queued to the socket.
-                o.ext.ipv6_router_alert = on;
-                OK
+                drop(o);
+                if let Err(e) = self.router_alert(val) {
+                    return Some(SocketOpResult::Err(e));
+                }
+                self.options.lock().ext.ipv6_router_alert = on;
+                return Some(OK);
             }
             IPV6_IPSEC_POLICY | IPV6_XFRM_POLICY => {
                 if !capable(crate::handlers::CAP_NET_ADMIN) {

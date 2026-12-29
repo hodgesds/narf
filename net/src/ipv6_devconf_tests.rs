@@ -126,3 +126,44 @@ fn discovery_has_its_traffic_class() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_devconf", discovery_has_its_traffic_class);
+
+/// `ip6_ra_control`, `ip6_call_ra_chain`: a packet with a Router Alert that a router is to
+/// pass on goes to the sockets that ask for its value, and to nobody else.
+fn router_alerts_go_to_who_asks_for_them() -> TestResult {
+    use crate::ipv6::icmp6_sock::{self, Alert};
+    const IN: &str = "v6dev-ra0";
+    const OUT: &str = "v6dev-ra1";
+    with_net(0x7636_00f1, &[IN, OUT], |net| {
+        sysctl::set_all(net, Key::Forwarding, 1);
+        // Behind a Hop-by-Hop header with a Router Alert of the value 1 (RSVP).
+        let plain = echo(global(0, 2), global(1, 2));
+        let mut packet = plain[..40].to_vec();
+        packet[6] = 0;
+        let len = (plain.len() - 40 + 8) as u16;
+        packet[4..6].copy_from_slice(&len.to_be_bytes());
+        packet.extend_from_slice(&[58, 0, 5, 2, 0, 1, 1, 0]);
+        packet.extend_from_slice(&plain[40..]);
+        let ifindex = crate::iface::ifindex_of(IN).unwrap_or(0);
+        let gets = |alert: Alert| {
+            let _ = sent();
+            let id = icmp6_sock::open_alert(net, alert);
+            ip_forward::try_forward6(net, IN, &packet);
+            let got = icmp6_sock::next_msg(id);
+            icmp6_sock::close(id);
+            got.is_some_and(|got| got.body == packet && got.ifindex == ifindex)
+        };
+        let alert = |sel, device| Alert {
+            sel,
+            device,
+            isolated: true,
+        };
+        if !gets(alert(1, 0)) || !gets(alert(1, ifindex)) {
+            return Err("a packet with a Router Alert is not handed over");
+        }
+        if gets(alert(0, 0)) || gets(alert(1, ifindex + 1)) {
+            return Err("a socket gets a packet that it has not asked for");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_devconf", router_alerts_go_to_who_asks_for_them);

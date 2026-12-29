@@ -67,7 +67,21 @@ struct Sock {
     queue: VecDeque<Icmp6Msg>,
     /// Echo session id used to match Echo Replies to Echo Requests.
     echo_id: u16,
+    /// A raw socket of IPPROTO_RAW gets no ICMPv6 message but the packets with a Router
+    /// Alert that this names.
+    alert: Option<Alert>,
     readiness: Arc<Readiness>,
+}
+
+/// `struct ip6_ra_chain`, and what of its socket counts (IPV6_ROUTER_ALERT).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Alert {
+    /// The value of the option.
+    pub sel: i32,
+    /// `sk_bound_dev_if`, 0 for none.
+    pub device: u32,
+    /// IPV6_ROUTER_ALERT_ISOLATE: only packets of its own namespace.
+    pub isolated: bool,
 }
 
 static SOCKS: IrqSafeSpinLock<TcbMap<u32, Arc<IrqSafeSpinLock<Sock>>>> =
@@ -87,10 +101,70 @@ pub fn open_in(net_ns_id: u64, echo_id: u16) -> u32 {
         filter: [0u32; 8],
         queue: VecDeque::new(),
         echo_id,
+        alert: None,
         readiness: Arc::new(Readiness::new(crate::raw_sock::POLL_OUT)),
     };
     SOCKS.lock().insert(id, Arc::new(IrqSafeSpinLock::new(s)));
     id
+}
+
+/// `ip6_ra_control`: a queue for the packets that a router passes on and that `alert` names.
+pub fn open_alert(net_ns_id: u64, alert: Alert) -> u32 {
+    let id = open_in(net_ns_id, 0);
+    set_alert(id, |_| alert);
+    id
+}
+
+/// Change what the queue `id` of [`open_alert`] gets.
+pub fn set_alert(id: u32, change: impl FnOnce(Option<Alert>) -> Alert) {
+    let sock = SOCKS.lock().get(&id).cloned();
+    if let Some(sock) = sock {
+        let mut sock = sock.lock();
+        sock.alert = Some(change(sock.alert));
+    }
+}
+
+/// `ip6_call_ra_chain`: `packet`, which came to the device `ifindex` to be passed on and has
+/// a Router Alert with `value`, goes to the sockets that asked for it. Returns whether there
+/// was one: then it is not passed on.
+pub(crate) fn on_alert(net_ns_id: u64, ifindex: u32, value: u16, packet: &[u8]) -> bool {
+    let socks: Vec<Arc<IrqSafeSpinLock<Sock>>> = SOCKS.lock().values().cloned().collect();
+    let address = |at: usize| {
+        let mut address = [0; 16];
+        address.copy_from_slice(&packet[at..at + 16]);
+        address
+    };
+    let mut taken = false;
+    for sock in &socks {
+        let mut sock = sock.lock();
+        let own = sock.net_ns_id == net_ns_id;
+        let wants = sock.alert.is_some_and(|alert| {
+            alert.sel == i32::from(value)
+                && (alert.device == 0 || alert.device == ifindex)
+                && (own || !alert.isolated)
+        });
+        if !wants {
+            continue;
+        }
+        taken = true;
+        if sock.queue.len() >= 64 {
+            continue;
+        }
+        let word = [packet[0], packet[1], packet[2], packet[3]];
+        sock.queue.push_back(Icmp6Msg {
+            src_ip: address(8),
+            dst_ip: address(24),
+            typ: 0,
+            code: 0,
+            body: packet.to_vec(),
+            ifindex,
+            hop_limit: packet[7],
+            flowinfo: u32::from_be_bytes(word) & 0x0fff_ffff,
+        });
+        sock.readiness.set(crate::raw_sock::POLL_IN, 0);
+        sock.readiness.notify(crate::raw_sock::POLL_IN);
+    }
+    taken
 }
 
 /// Move a socket to namespace `net_ns_id`.
@@ -199,7 +273,7 @@ pub fn on_rx_with(
     for arc in &socks {
         let mut g = arc.lock();
         // `net_eq(net, sock_net(sk))`.
-        if g.net_ns_id != net_ns_id {
+        if g.net_ns_id != net_ns_id || g.alert.is_some() {
             continue;
         }
         let w = (typ / 32) as usize;
