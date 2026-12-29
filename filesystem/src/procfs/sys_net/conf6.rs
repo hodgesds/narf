@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 use narf_lib::sysctl::ipv6::{self, Key, Target};
 
-use super::super::net::{caller_is_net_admin, callers_net_ns_id, resolve_namespace};
+use super::super::net::callers_net_ns_id;
 use super::super::{register_proc, ProcFile};
 use super::number;
 use crate::FsError;
@@ -50,9 +50,8 @@ impl Dir {
 struct Conf6 {
     dir: Dir,
     key: Option<Key>,
-    /// The namespace that a lookup bound the file to, which it does not keep alive,
-    /// and the host's ids of the root the file belongs to.
-    namespace: Option<(u64, (u32, u32))>,
+    /// The namespace that a lookup bound the file to, which it does not keep alive.
+    namespace: Option<u64>,
 }
 
 /// Publish the files of the device `iface`, or those of `all` and `default`.
@@ -86,10 +85,7 @@ fn refusal(errno: i32) -> FsError {
 
 impl Conf6 {
     fn net_ns_id(&self) -> u64 {
-        match self.namespace {
-            Some((id, _)) => id,
-            None => callers_net_ns_id().unwrap_or(0),
-        }
+        self.namespace.or_else(callers_net_ns_id).unwrap_or(0)
     }
 
     /// `grab_header`: the device of an open file may be gone, or be in another namespace
@@ -152,9 +148,9 @@ impl ProcFile for Conf6 {
         if target.is_some() {
             return None;
         }
-        let namespace = resolve_namespace(None)?;
+        let namespace = Some(callers_net_ns_id()?);
         Some(Arc::new(Self {
-            namespace: Some((namespace.id(), namespace.root())),
+            namespace,
             ..self.clone()
         }))
     }
@@ -177,17 +173,6 @@ impl ProcFile for Conf6 {
             Some(_) => 0o444,
             None => 0o600,
         }
-    }
-
-    /// `net_ctl_set_ownership`.
-    fn owners(&self) -> (u32, u32) {
-        self.namespace.map_or((0, 0), |(_, root)| root)
-    }
-
-    /// `net_ctl_permissions`: CAP_NET_ADMIN over the namespace is as good as being the
-    /// owner.
-    fn grants_owner_mode(&self) -> bool {
-        caller_is_net_admin(self.net_ns_id())
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
@@ -225,7 +210,7 @@ fn conf6_files_belong_to_their_namespace() -> narf_kernel_test::TestResult {
     let file = |namespace: u64, dir: Dir, key: Option<Key>| Conf6 {
         dir,
         key,
-        namespace: Some((namespace, (0, 0))),
+        namespace: Some(namespace),
     };
     let dev = || Dir::Device(String::from(DEV));
     let run = || {

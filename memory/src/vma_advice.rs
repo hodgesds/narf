@@ -50,7 +50,9 @@ impl VmaAdvice {
     fn refused_by(self, perms: RegionPerms) -> bool {
         match self {
             Self::WipeOnFork => {
-                perms.contains(RegionPerms::SHARED) || perms.contains(RegionPerms::FILE_DEMAND)
+                perms.contains(RegionPerms::SHARED)
+                    || perms.contains(RegionPerms::FILE_DEMAND)
+                    || perms.contains(RegionPerms::ZERO_FILE)
             }
             Self::DoDump => {
                 perms.contains(RegionPerms::LOCK_EXEMPT) && !perms.contains(RegionPerms::SYSV_SHM)

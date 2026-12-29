@@ -58,7 +58,7 @@
 //!   (`narf_memory::active`), counted per node and cgroup like the pages.
 //!   So are the pages of files that a program has mapped, that are dirty, and
 //!   that are being written (`file_mapped`, `file_dirty`, `file_writeback`).
-//!   The locked ones are `unevictable`, beside shared memory; the reader counts
+//!   The locked ones are `unevictable`, beside shared memory without swap; the reader counts
 //!   them (`crate::node_stat`).
 //!   Keys of what NARF does not have (those of zswap) read `0`, in Linux's order. The pages that reclaim looks at (`pgscan`) and
 //!   takes (`pgsteal`) count in the cgroup they are charged to and its
@@ -148,7 +148,7 @@ const STAT_ZERO_MID: &[&str] = &["zswap", "zswapped", "zswap_incomp"];
 const FILE_USES: [&str; 4] = ["file_mapped", "file_dirty", "file_writeback", "swapcached"];
 /// [`FileUse`] has one more, which has no row of its own: pages of the swap cache that
 /// nobody has mapped are not `anon` (`NR_ANON_MAPPED`).
-const FILE_USES_COUNTED: usize = FileUse::SwapCacheOnly as usize + 1;
+const FILE_USES_COUNTED: usize = FileUse::ShmemStays as usize + 1;
 
 /// Memory of the kernel ([`MemoryState::kernel`]), in the order of [`KernelItem`].
 const KERNEL_ROWS: [&str; KernelItem::COUNT] = [
@@ -1017,10 +1017,9 @@ fn count_task_event(pid: u64, event: VmEvent, n: u64) {
 /// `mem_cgroup_update_lru_size` for the active lists. Runs with any lock held.
 fn count_active(id: u32, node: usize, kind: MemcgPageKind, pages: i64) {
     let list = match kind {
-        MemcgPageKind::Anon => 0,
+        // As shared memory goes to swap too.
+        MemcgPageKind::Anon | MemcgPageKind::Shmem => 0,
         MemcgPageKind::File => 1,
-        // On neither list: no tmpfs has swap.
-        MemcgPageKind::Shmem => return,
     };
     let node = node.min(MAX_NUMA_NODES - 1);
     let bytes = pages.unsigned_abs() * narf_memory::PAGE_SIZE;
@@ -2003,12 +2002,24 @@ impl MemoryState {
             .sum()
     }
 
-    /// [`split_lists`] for the anonymous pages (`list` 0) or those of files (1) on `node`,
+    /// [`split_lists`] for what goes to swap (`list` 0) or the pages of files (1) on `node`,
     /// `locked` bytes of which are locked. The counters are read one after the other.
     fn node_lists(&self, node: usize, list: usize, locked: u64) -> [u64; 3] {
-        let kind = [MemcgPageKind::Anon, MemcgPageKind::File][list];
+        let all = if list == 0 {
+            let shmem = self.node_pages(node, MemcgPageKind::Shmem);
+            self.node_pages(node, MemcgPageKind::Anon)
+                + shmem.saturating_sub(self.shmem_stays(node))
+        } else {
+            self.node_pages(node, MemcgPageKind::File)
+        };
         let active = self.active[node][list].load(Ordering::Acquire);
-        split_lists(self.node_pages(node, kind), active, locked)
+        split_lists(all, active, locked)
+    }
+
+    /// The bytes of shared memory on `node` that never go to swap
+    /// (`mapping_set_unevictable`).
+    fn shmem_stays(&self, node: usize) -> u64 {
+        self.file_use(node, FileUse::ShmemStays as usize)
     }
 
     /// [`Self::node_lists`] of all nodes.
@@ -2124,9 +2135,8 @@ impl MemoryState {
         let [inactive, active, locked_file] = self.lists(1, &locked);
         line("inactive_file", inactive);
         line("active_file", active);
-        // Every tmpfs is mounted with `noswap`, so shmem is unevictable, as it is on
-        // Linux then.
-        line("unevictable", shmem + locked_anon + locked_file);
+        let stays: u64 = (0..MAX_NUMA_NODES).map(|nid| self.shmem_stays(nid)).sum();
+        line("unevictable", stays + locked_anon + locked_file);
         // `hugetlb` is a key only with the mount option `memory_hugetlb_accounting`
         // (`memcg_accounts_hugetlb`), which there is not.
         let reclaimable = of_kernel(KernelItem::SlabReclaimable);
@@ -2236,7 +2246,7 @@ impl MemoryState {
             }
         }
         line("unevictable", &|nid| {
-            shmem(nid) + lists(nid, 0)[2] + lists(nid, 1)[2]
+            self.shmem_stays(nid) + lists(nid, 0)[2] + lists(nid, 1)[2]
         });
         for item in [KernelItem::SlabReclaimable, KernelItem::SlabUnreclaimable] {
             line(KERNEL_ROWS[item as usize], &|nid| of_kernel(nid, item));

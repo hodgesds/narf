@@ -74,7 +74,7 @@ pub(super) fn set(
     let len = usize::try_from(optlen as u32 as i32).map_err(|_| EINVAL)?;
     let (level, name) = (level as u32, name as u32);
     let taken = if sock.is_group_filter(level, name) {
-        if len + PADDING > narf_filesystem::procfs::sys_net::optmem_max() {
+        if len + PADDING > narf_filesystem::procfs::sys_net::optmem_max(sock.net_ns_id()) {
             return Err(ENOBUFS);
         }
         len

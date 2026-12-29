@@ -26,6 +26,7 @@
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use narf_lib::id::DomainId;
 use narf_lib::sync::{shared_arc, with_shared_alloc};
@@ -122,6 +123,26 @@ where
 {
     let show = Published::new(show);
     shared_arc(move || show.text(|show| show()))
+}
+
+/// `show` of an attribute that may hold any bytes, as a file keeps it.
+pub(crate) type ShowBytes = Arc<dyn Fn() -> Result<Vec<u8>, FsError> + Send + Sync>;
+
+/// A [`ShowBytes`] that runs `show` in the domain of its publisher.
+pub(crate) fn show_bytes<F>(show: F) -> ShowBytes
+where
+    F: Fn() -> Result<Vec<u8>, FsError> + Send + Sync + 'static,
+{
+    let show = Published::new(show);
+    shared_arc(move || {
+        show.run(|callback| {
+            let bytes = callback()?;
+            Ok(match show.publisher {
+                Some(_) => with_shared_alloc(|| bytes.as_slice().to_vec()),
+                None => bytes,
+            })
+        })
+    })
 }
 
 /// `store` of an attribute, as a file keeps it.

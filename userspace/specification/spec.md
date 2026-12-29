@@ -199,6 +199,10 @@ sockets. Of two concurrent calls on one operation socket the second sleeps
 until the first is done (`lock_sock`). Keys and queued data are wiped on
 release. `/proc/sys/crypto/af_alg_restrict` (default 1) and
 `/proc/sys/net/core/optmem_max` (default 131072) are the sysctls.
+`net.core.optmem_max` and `net.unix.max_dgram_qlen` are of the network namespace: a
+socket goes by that of its own, a new namespace begins with 131072 and 10 whatever the
+others have (`preinit_net_sysctl`, `unix_net_init`), and the root of the user namespace
+that owns it sets them (`procfs::net_values::NetValue`).
 
 `AF_KEY` (15, `SOCK_RAW`, protocol `PF_KEY_V2` = 2) is PF_KEY v2
 (`socket/pfkey.rs` over `narf_net::key`). `pfkey_create`'s order holds:
@@ -671,6 +675,21 @@ over the owner that the type names (`FileSystemType::owner`, `mount_capable`):
 a type that is not made for user namespaces is EPERM for anyone but the host's
 administrator, before its constructor runs. A context that `fsconfig` refuses
 this way stays as it was.
+A context has the user, network, PID, IPC and cgroup namespace of its maker
+(`alloc_fs_context`, `proc_init_fs_context`, `mqueue_init_fs_context`,
+`cgroup_init_fs_context`; `ContextNamespaces`), whatever `setns(2)` or `unshare(2)`
+follows, and keeps them until it is closed. An mqueue filesystem shows that IPC
+namespace, and a cgroup filesystem begins at the root of that cgroup namespace. `fsopen` and `fspick` of a sysfs are EPERM without
+CAP_SYS_ADMIN over the caller's network namespace. Every mount of sysfs for one network
+namespace has the same superblock; a new one leaves its flags alone, and
+`FSCONFIG_CMD_CREATE_EXCL` is EBUSY while it is mounted.
+`mount(2)` of a filesystem is EBUSY where the same superblock is the topmost mount at the
+same place (`do_add_mount`): sysfs, devtmpfs, cgroup2, debugfs, tracefs, securityfs,
+configfs, fusectl, pstore, efivarfs or the mqueue of one IPC namespace over itself
+(`FsInstance::superblock_identity`).
+proc has a superblock for each mount. The mounts that the kernel makes before init (/proc,
+/sys, /dev, /sys/fs/cgroup) do not count, so an init that mounts them itself succeeds once,
+as on Linux, where nothing is there yet.
 Bind, move, remount and propagation operate on existing mount objects.
 Filesystem-context and detached-mount state lives until the final shared
 file reference closes, including dup/fork aliases and process exit. Final
@@ -1038,7 +1057,9 @@ relocation transfers kept backing and resident leaves, leaves a grown tail
 lazy, and releases a truncated tail only after source invalidation. DONTUNMAP
 and legacy duplication instead
 keep the backing owned by both VMAs; resident leaves move for DONTUNMAP and
-clone for duplication. File-demand slices and SysV attachment/nattch state are
+clone for duplication. Pages of shared memory (tmpfs, memfd, SysV, shared
+anonymous) go to the destination of a DONTUNMAP, and the source gets them from
+the file again. File-demand slices and SysV attachment/nattch state are
 fallibly prepared and published atomically with every memory outcome,
 including fixed target retirement and a later source-tail shrink on failure.
 Huge, swapped, and cross-Region shared moves still fail explicitly.
@@ -1204,11 +1225,29 @@ signal, `ESRCH` without such a process.
 
 `mprotect(2)` requires a page-aligned address, rounds a nonzero length
 upward, and validates complete coverage across base and hardware-huge VMAs
-before changing any permission. `madvise(MADV_DONTNEED|MADV_FREE)` applies the
-same length rounding and full-coverage rule to base-page mappings before
-discarding resident private backing. Both treat a page-aligned zero-length
-request as a successful no-op; failed hole validation leaves every mapped
-fragment unchanged. A private mapping that is locked and
+before changing any permission. `madvise` rounds the length in the same way, and
+a page-aligned zero-length request is a successful no-op. `MADV_DONTNEED`,
+`MADV_DONTNEED_LOCKED` and `MADV_FREE` go through the mappings of the range in
+order (`madvise_walk_vmas`) and end with an error at the first one that the advice
+is not for, those before it done: `EINVAL` for a locked one
+(`MADV_DONTNEED_LOCKED` takes it too), a `VM_PFNMAP` one, for `MADV_FREE` one that
+is not anonymous memory, and for a range that begins inside a huge page; `EPERM`
+for a sealed anonymous one that the thread may not write to, by its protection or
+its protection key, which holds for `MADV_GUARD_INSTALL`, `MADV_DONTFORK` and
+`MADV_WIPEONFORK` as well. A mapping of `/dev/zero` is anonymous memory, or shared
+anonymous memory, in every respect (`mmap_zero_prepare`), but a private one has a
+file for `MADV_WIPEONFORK` and `/proc/<pid>/maps`. A hole is passed over, and
+`ENOMEM` once the rest is done. A shared mapping of a file lets go
+of its pages like a private one, and the next access finds them in the file with
+all that was stored; what was stored there is written back whether or not the page is
+mapped. The huge pages of a private `MAP_HUGETLB` mapping that lie in the range as a
+whole read as zero afterwards. One that a device has pinned keeps its contents there,
+and the mapping gets another, or keeps it too, with `ENOMEM`, if the pool has none.
+`MADV_COLD` and `MADV_PAGEOUT` do nothing, and return
+what that walk returns, `EINVAL` for hugetlb mappings included. `process_madvise(2)`
+is the same call for each of its ranges (`do_madvise`), whatever the advice: it
+returns the bytes of the ranges before the first one that fails, or its error if that
+is the first (`vector_madvise`). A private mapping that is locked and
 becomes writable gets pages of its own at once (`mprotect_fixup`), not with
 `MLOCK_ONFAULT`. `mprotect` is `EACCES`, and changes nothing, for a range with
 a mapping that may not have the access (`RegionPerms::may`, Linux's
@@ -1359,7 +1398,8 @@ membership/options/statistics and `PACKET_AUXDATA` follow Linux
 `recvmsg` control output. `PACKET_RX_RING`/`PACKET_TX_RING`, fanout and
 non-zero virtio-net headers fail explicitly because packet mmap/GSO is not
 implemented. Interface promiscuity/all-multicast memberships are
-reference-counted and visible through both `SIOCGIFFLAGS` and net sysfs.
+reference-counted and visible through net sysfs; `SIOCGIFFLAGS` and rtnetlink
+report `IFF_PROMISC` and `IFF_ALLMULTI` as programs set them on the device.
 Pathname AF_UNIX `bind` uses the bytes up to the first NUL within the supplied
 `sun_path` for both inode creation and endpoint lookup. It creates its
 socket marker with the caller's filesystem
@@ -2177,7 +2217,10 @@ so a first concurrent attach cannot race an unaccounted unmap. `munmap(2)`,
 `MREMAP_FIXED` destination replacement update `shm_nattch`; a
 later `shmdt(2)` removes every surviving VMA fragment belonging to the selected
 logical attachment. Fork duplicates each inherited attachment and its count,
-whereas `CLONE_VM` processes share one mm-level attachment; exec and final
+in the VMA transaction that copies the mappings (`fork_address_space_shm`), since
+the child finds the segment's pages through its attachments; `shmat` prepares the
+attachment before the mapping and publishes both in one such transaction.
+`CLONE_VM` processes share one mm-level attachment; exec and final
 process exit close the old address space's attachments. Segment backing belongs
 to the IPC object rather than its creator process. A segment has a
 creator until that task exits (`shm_creator`): writing 1 to
@@ -2188,13 +2231,20 @@ defers backing destruction until the final attachment closes. Native
 `shmctl(2)` imports the complete `shmid64_ds` before an `IPC_SET` lookup,
 resolves and permission-checks `IPC_STAT` before copyout, and reports owner,
 mode, size, creator/last-operation pids, attach count, and timestamps at their
-architecture ABI offsets. `IPC_INFO` reports the configured eager-backing
-SHMMAX/SHMMNI/SHMALL limits; `SHM_INFO` aggregates namespace-local live ids and
-resident pages; `SHM_STAT` returns the full indexed id, while `SHM_STAT_ANY`
+architecture ABI offsets. `IPC_INFO` reports the configured
+SHMMAX/SHMMNI/SHMALL limits, by default Linux's. A segment can be as long as `shmmax` and
+`MAX_LFS_FILESIZE` allow, and takes memory for the pages that were touched; with
+`SHM_NORESERVE` only these count in `vm_committed_as`. `SHM_INFO` aggregates namespace-local live ids and
+the pages that are in memory and in swap, which `/proc/sysvipc/shm` shows for each segment; `SHM_STAT` returns the full indexed id, while `SHM_STAT_ANY`
 alone bypasses the read-mode check. `SHM_LOCK` and `SHM_UNLOCK` enforce Linux's
 owner/creator rule and `RLIMIT_MEMLOCK` error classes, retain per-user charges
-until delayed backing destruction, expose `SHM_LOCKED`, and make registry
-frames ineligible for explicit NUMA migration. `ShmemSyscallVtable` exposes
+until delayed backing destruction, expose `SHM_LOCKED`, keep the pages of the segment out of
+swap in between, and make registry
+frames ineligible for explicit NUMA migration. A segment is a
+`narf_memory::shmem_object::ShmemObject`: `shmat` maps it without a page, and a fault gets
+each (`shm_fault`, `ShmemSyscallVtable::fault`) with a reference for the mapping. A page that
+is to move to another node is given to nobody new from `begin_move` on until
+`replace_frame` or `end_move`. `ShmemSyscallVtable` exposes
 the backing limit, per-frame lock query, and whole-handle charged lock/unlock
 operations needed to keep those semantics coupled to backing lifetime.
 `frame_refs` reports the mapping references that the registry holds for a frame,
@@ -2648,7 +2698,7 @@ NARF implements the bounded diagnostic itself, without copying Linux code.
 Every new inode, symlinks included, belongs to the creator as Linux's
 `inode_init_owner` assigns it: the filesystem UID, and the filesystem GID or
 the parent directory's group when that directory is setgid. A filesystem that
-keeps no per-inode owners (devtmpfs links, sysfs) leaves its own. A symlink has
+keeps no per-inode owners (devtmpfs links) leaves its own. A symlink has
 its owner from the moment it has a name (`DirOps::symlink_with_owner`); if it
 cannot have it there is no link, and the error is reported.
 Legacy `fchmodat` always uses zero flags; `fchmodat2` supports
@@ -3092,14 +3142,14 @@ policy on tmpfs, memfd or shared anonymous memory is kept on the file, by page
 with `get_mempolicy` and shows it in `numa_maps`, and it lasts as long as the
 file. An overlay hands the policy to the file it shows. `mbind` is `ENOMEM` for
 a file with 65536 ranges of different policies, the mappings before it bound.
-A file of a tmpfs mounted with `mpol=` starts with that policy. The pages of a
-System V segment are made in `shmget`, by the creator's policy and cpuset, where
-Linux makes each at its first touch: an `mbind` after `shmat` places nothing.
+A file of a tmpfs mounted with `mpol=` starts with that policy. Each page of a
+System V segment is made at its first touch, by the policy that an `mbind` in any process
+gave the segment there (`shm_set_policy`), else by that of the task which touches it.
 An interleaved segment starts its cycle at its own number, as tmpfs files do.
-`shmget`, a private or cached file mapping read at `mmap`, `mlock`, `mlockall`
+A private or cached file mapping read at `mmap`, `mlock`, `mlockall`
 and the pages that `MCL_FUTURE` locks wait for a full node as a fault does.
-Below the limit of a memory cgroup they give up after 16 waits: `shmget` and
-`mmap` are `ENOMEM`, `mlock` is `EAGAIN`, and the others go on without the page.
+Below the limit of a memory cgroup they give up after 16 waits:
+`mmap` is `ENOMEM`, `mlock` is `EAGAIN`, and the others go on without the page.
 `get_mempolicy(MPOL_F_MEMS_ALLOWED)` reports the effective `cpuset.mems`.
 Until either a task policy/range binding or restrictive cpuset mask has ever
 been published, monotonic gates prove the default fault placement without
@@ -3197,8 +3247,8 @@ before it changed; the check and the change run under the VMA transaction.
 every live address-space alias on every CPU, copying the page and rebinding
 the aliases under one transaction, and committing the shared-object backing
 last. It moves nothing and reports `-EBUSY` when the registry counts a mapping
-that no live address space holds, such as that of a fork's child without a
-task yet. Device/DMA shared mappings remain
+that no live address space holds, such as that of a fault which is about to map
+the page. Device/DMA shared mappings remain
 non-migratable without an owner-specific quiesce protocol.
 Removing a shared-memory handle rejects new attachments immediately but keeps
 each already-mapped backing page registered and movable until its final
@@ -4673,8 +4723,8 @@ Remote access stops at their first page: ptrace's PEEK/POKE and
 LOCK_EXEMPT` region whose frames are not RAM, which these are); `vmsplice`
 cannot pin their pages (`EFAULT`); a shared futex is `EFAULT` while a private
 one needs no page; `MADV_POPULATE_READ`/`WRITE` is `EINVAL` there. A
-`VM_PFNMAP` row also makes `MADV_DONTNEED`, `MADV_FREE`, `MADV_COLD` and
-`MADV_PAGEOUT` `EINVAL` (`madvise_dontneed_free_valid_vma`,
+`VM_PFNMAP` row also makes `MADV_DONTNEED`, `MADV_DONTNEED_LOCKED`, `MADV_FREE`,
+`MADV_COLD` and `MADV_PAGEOUT` `EINVAL` (`madvise_dontneed_free_valid_vma`,
 `can_madv_lru_vma`) after the VMAs before it were acted on. `mlock` succeeds
 and leaves them unlocked and uncharged (`VM_SPECIAL`: `LOCK_EXEMPT`).
 `move_pages` reports `-ENOENT` for their pages and refuses to move them with
@@ -5067,9 +5117,9 @@ and the reserved ports govern every port the kernel picks for a TCP, UDP, SCTP,
 DCCP or MPTCP socket of either family (`narf_net::local_ports`), and
 `IP_LOCAL_PORT_RANGE` narrows it for one socket.
 
-`/proc/sys/net/ipv4/tcp_*`, `/proc/sys/net/core/somaxconn` and
-`/proc/sys/net/core/txrehash`, which is what `SO_TXREHASH` of a new TCP socket is
-(`tcp_sysctl.rs`), are such sysctls too, over `narf_lib::sysctl::tcp`, but `tcp_mem` and `tcp_max_orphans`,
+`/proc/sys/net/ipv4/tcp_*` and `somaxconn`, `txrehash`, `txq_reselection_ms`,
+`tstamp_allow_data` and `bypass_prot_mem` of `/proc/sys/net/core` (`tcp_sysctl.rs`) are
+such sysctls too, over `narf_lib::sysctl::tcp`, but `tcp_mem` and `tcp_max_orphans`,
 which the machine has once. Each takes what Linux's `proc_handler` for it takes, by
 `proc_get_long`; anything else is `EINVAL`. `tcp_congestion_control` is `ENOENT` for
 an algorithm that there is not. `tcp_available_congestion_control`,
@@ -5077,7 +5127,8 @@ an algorithm that there is not. `tcp_available_congestion_control`,
 `tcp_allowed_congestion_control` are 0444, for root too
 (`net_sysctl::Writers`, `EACCES`). An algorithm that the latter does not name takes
 `CAP_NET_ADMIN` over the socket's network namespace (`TCP_CONGESTION`, `EPERM`). A
-TCP socket starts with the buffers and the congestion control of its namespace, and
+TCP socket starts with the buffers, the congestion control and the `SO_TXREHASH`
+(also for -1) of its namespace, and
 `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`, `TCP_SYNCNT`, `TCP_LINGER2`,
 `TCP_RTO_MAX_MS` and `TCP_RTO_MIN_US` read as its sysctls until they are set.
 
@@ -5602,6 +5653,13 @@ netfilter and user messages are covered, and the kernel's uevents: one about som
 no network namespace comes once for each namespace that the initial user namespace
 owns.
 
+A message to the kernel on a NETLINK_KOBJECT_UEVENT socket is a uevent for the group-1
+members of its network namespace (`uevent_net_rcv`). The sender needs CAP_SYS_ADMIN
+over that namespace, and so does the socket's opener unless the message has an address
+(`EPERM`); one that is too long is `EINVAL`. It comes from port id 0 with the ids of
+its sender. A uevent of the kernel about a device of a namespace has the ids of root in
+the user namespace that the namespace belongs to, and any other those of the host's.
+
 Internet sockets implement the legacy network-device ioctl ABI for
 `SIOCGIFNAME`, `SIOCGIFFLAGS`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFMTU`,
 `SIOCGIFHWADDR`, `SIOCGIFINDEX`, and `SIOCGIFTXQLEN`. The latter reports the
@@ -5620,7 +5678,8 @@ require `ns_capable(net->user_ns, CAP_NET_ADMIN)` for the caller, checked
 before the device lookup (a refused caller gets `EPERM` even for an unknown
 name); a live, namespace-and-interface-matched delegated `AdminHandle` also
 authorizes its one device. Invalid MTU, hardware type, or address values
-return `EINVAL`.
+return `EINVAL`. `SIOCSIFFLAGS` sets all the flags of `iface::flags` to those of
+`ifr_flags`, and the listeners of `RTNLGRP_LINK` hear of those that changed.
 
 The IPv4 setters take an `AF_INET` sockaddr with the address or contiguous
 netmask in network byte order. `SIOCSIFADDR` assigns the Linux classful
@@ -5718,7 +5777,8 @@ Userspace core dumps honor `RLIMIT_CORE` and, like Linux `vma_dump_size` for
 non-write-back memory type, such as DRM VRAM BAR mappings): their `PT_LOAD`
 keeps `p_memsz` with `p_filesz = 0`. The headers come from a snapshot of the
 mappings, the contents from a look at each page when its turn comes
-(`AddressSpace::read_dump_page`), which reads a swapped-out page back: a page
+(`AddressSpace::read_dump_page`), which reads a swapped-out page back. Shared memory
+gives every page that it has, mapped here or not, as reclaim unmaps them: a page
 that a task sharing the address space has unmapped since, that swap could not
 give back, or whose frame is not System RAM, is written as zeros.
 LINUX-GAP: the dump does not wait for those tasks to stop first
@@ -6458,7 +6518,9 @@ for every area, as in current Linux (older releases count down from -2), and
 areas of equal priority are used in turn. `SWAP_FLAG_DISCARD` discards the area
 once and freed clusters later; `_ONCE` and `_PAGES` select one of the two.
 
-`swapoff(path)` stops new pages, then reads every page back into the address
+`swapoff(path)` stops new pages, then reads every page back, those of shared memory into
+their files first (`shmem_unuse`), where one that cannot be read is lost, and the others
+into the address
 spaces that own it, and takes those that have a slot only for the swap cache out of
 that. A signal that would be acted on (`EINTR`) or a lack of memory (`ENOMEM`) puts
 the area back into use. A page that the device cannot read does not: whoever has it gets

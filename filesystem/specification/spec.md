@@ -272,6 +272,13 @@ options, creator uid/gid and whether this is the initial mount namespace.
   devpts, bpf, binfmt_misc, overlay, fuse), `Pid` (proc), `Net` (sysfs), `Ipc`
   (mqueue) or `Cgroup` (cgroup, cgroup2). An alias has its type's. The mount
   system calls ask it; `init` does not, so a kernel caller may build any type.
+- `FileSystemType::of_net(name, fn(net_ns) -> Arc<dyn FsInstance>)` is a type that
+  shows a network namespace, and `FileSystemType::of_namespace(name, owner,
+  fn(&MountRequest, &MadeIn))` one that shows an IPC namespace (mqueue), a PID
+  namespace (proc: `procfs::view::ProcFsOf`, which shows it to every reader through a
+  `PidView`, and that of the kernel's own mounts is the initial one) or a cgroup
+  namespace (cgroup, cgroup2): `init_in(&MountRequest, &MadeIn)` makes the instance of
+  the one that the context was made in, `init` that of the calling task's.
 - `registered_fstypes()` snapshots this same catalog for `/proc/filesystems`,
   including unmounted types and the correct `nodev` classification.
 - Registration and lookup never probe devices or construct instances. Callback
@@ -655,6 +662,9 @@ callback. `populate_all()` snapshots callbacks and invokes them without its
 lock. Providers support explicit refresh after probes and use the existing
 kobject/class registration API. Every sysfs mount shares that live graph;
 mounting a new view never repopulates it or emits device ADD events.
+`SysFs::for_mount(net_ns)` is the one superblock of the sysfs of a network namespace,
+with its own `st_dev` and inodes; it shows that namespace's network devices and does
+not keep the namespace.
 
 A kobject, its notification state and the box of every callback are shared
 memory, whichever protection domain publishes them, and so is a uevent on its
@@ -690,10 +700,17 @@ no-op, and readers holding the kobject keep it alive.
 For network interfaces registered or updated after boot population,
 `sysfs::sync_net_iface(key, emit)` publishes or reparents `/sys/class/net/<name>`,
 its canonical `/sys/devices/.../net/<name>` kobject, and any wireless
-`/sys/class/ieee80211/phy0` entry (emitting `ADD`/`CHANGE` when `emit` is set),
+`/sys/class/ieee80211/phy0` entry (emitting `ADD` for a new one when `emit` is set; a change of a device's state has no
+uevent, as in Linux, but an `RTM_NEWLINK`),
 and `sysfs::unpublish_net_iface(key)` tears them down with `REMOVE`. `key` is
 `NetIfaceInfo::key`, which a device keeps when it is renamed: then its directory
 moves, with a `move` event that has the old path in `DEVPATH_OLD`.
+What is made below a network device's directory belongs to root of the user
+namespace that the device's network namespace belongs to, as the maps of that one are
+at the time (`net_owner::root_of`), and to the new namespace's root when the device
+goes to another; `brif` and `bonding_slave` stay the host's root's. The network
+layer tells of namespaces with `net_owner::{register, unregister}` and of the
+caller's authority with `net_owner::install_administers(fn(net_ns) -> bool)`.
 
 `sysfs::populate_power_supply()` creates the class without inventing an AC
 adapter or BAT0. Driver-owned supplies, their live attributes and writable
@@ -712,7 +729,11 @@ attribute with a mode other than the default 0444 (0644 with a store)
 `sysfs::kobject_add_sized_bin_attr(kobj, name, mode, size, read)` a binary one
 with its `bin_attribute` mode and size, which `stat` reports
 (`sysfs::bin_blob_read(bytes)` reads a fixed blob). sysfs nodes are owned by
-root, so the open path's mode check keeps a 0400 attribute root-only. A write
+the host's root unless they are a network device's, so the open path's mode check
+keeps a 0400 attribute root-only. A symlink first belongs to whom the directory does
+that it leads to. `chown` and `chmod` hold for as long as the entry is there. Nobody
+opens an attribute for what no bit of its mode allows, or for writing if it has no
+store (`EACCES`). A write
 to an attribute whose declared mode has no write bit is `PermissionDenied`
 even when it has a store, which is then the boot command line's alone.
 
@@ -2580,11 +2601,11 @@ optional `swappiness=` (0 to 200, or `max` for anonymous memory alone), and is
 count in `memory.stat` of the cgroup they were charged to and of its ancestors, by
 who reclaimed: `pgscan_*` and `pgsteal_*` with `kswapd`, `direct` for a task that
 needed memory or lowered a limit, and `proactive` for `memory.reclaim`. Shared memory
-is `unevictable` there, as it has no swap, and so are locked pages.
+that never goes to swap is `unevictable` there, and so are locked pages.
 
-Reclaim swaps out private anonymous pages and drops clean, unmapped page cache,
-by the cgroup recorded on each page. Pages shared after a fork, tmpfs pages, and
-mapped or dirty file pages stay; dirty ones are written back meanwhile. LINUX-GAP:
+Reclaim swaps out anonymous pages and those of shared memory, and drops clean, unmapped
+page cache, by the cgroup recorded on each page. Mapped or dirty file pages stay; dirty
+ones are written back meanwhile. LINUX-GAP:
 there is no LRU list per cgroup, no throttling beyond that one cycle, and none for
 file I/O by system calls. A refused BPF charge has global reclaim run instead.
 
@@ -2645,8 +2666,9 @@ memory among them), dirty, written and mapped ones, anonymous memory, shared
 memory, reclaimable and unreclaimable slab, kernel stacks (`nr_kernel_stack` in
 KiB), page tables, those of guests and of the IOMMU, and hugetlb pages.
 `nr_mlock` is counted when a file asks for it, at most once a second: each page that
-some mapping has locked, once. Those of them that are no shared memory, and all shared
-memory (every tmpfs is `noswap`), are `nr_unevictable`; the rest of the anonymous
+some mapping has locked, once. They are `nr_unevictable`, and so is shared memory that never
+goes to swap (`noswap`, ramfs, `SHM_LOCK`, `memfd_secret`, buffers of drivers); the rest of
+the anonymous and shared
 memory and of the page cache is active or inactive: active is what was used again after
 its first use, by a hit in the page cache (hits in a row on one folio are one) or by the
 accessed bit of an anonymous page in two passes of reclaim one after the other, until
@@ -2689,7 +2711,7 @@ a fault then finds in the swap cache; `nr_swapcached`, all that are in it, which
 `nr_file_pages` counts too and `Cached` does not; `ksm_swpin_copy`, `cow_ksm` and
 `pgreuse`; `pglazyfree` and `pglazyfreed`; `compact_migrate_scanned`,
 `compact_free_scanned` and `compact_isolated`; `unevictable_pgs_*` for pages of locked
-mappings, and for those of shared memory, which has no swap and so is never evictable;
+mappings, and for those of shared memory that never goes to swap;
 `kswapd_low_wmark_hit_quickly` and `kswapd_high_wmark_hit_quickly`, sleeps of kswapd that
 were none; `direct_map_level2_splits` and `direct_map_level3_splits`, pages of the direct
 map on x86_64 that got tables in their place (none is put together again); and by node
@@ -3387,8 +3409,16 @@ managed RAM pages; a zero limit means unlimited. Files are sparse page-indexed
 objects: truncate growth creates holes, allocated pages drive `stat.blocks`
 and `statfs`, and the mount enforces block/inode limits with
 `FsError::NoSpace`. `reconfigure` permits supported live limit changes but
-rejects a limit below current use. Since NARF has no swap-backed shmem path,
-all mounts have `noswap` behaviour even when the option is omitted.
+rejects a limit below current use. The pages of a file go to swap when memory is short,
+unless the mount has `noswap`. That needs `CAP_SYS_ADMIN` in the initial user namespace
+(`EINVAL`), and a remount can repeat it but not add it. A read, a write, a fault, a splice,
+a truncate or a hole that takes a part of a page, and a `fallocate` bring a page back,
+the truncate before the new end shows;
+while a page is in swap it has its block, is data for `SEEK_DATA`, and counts as evicted for
+`cachestat`. A page that `fallocate` made and nobody wrote to is a hole for `SEEK_HOLE`; a
+`fallocate` under way keeps its pages in memory, and gives up with `ENOMEM` if reclaim asks
+for more of them than it has made. `smaps` shows what of the mapped file is in swap as
+`Swap`, not in `SwapPss`.
 
 `RamFs` shares the in-memory inode and sparse-data semantics but is always
 unlimited, unswappable, and non-resizable. It accepts `mode=` and, matching
@@ -5242,6 +5272,22 @@ mounted it (`SysFs::new`, `install_mounter_net_ns`; `SysFs::of_net_ns` for a giv
 one). The functions of `Kobject` see it as the initial namespace does. A device that
 moves is removed from the old namespace and added to the new one, with the queues'
 settings as they were.
+Each directory `queues/rx-<n>` and `queues/tx-<n>` has a uevent when it comes, before
+that of a new device, and when it goes, the last one first and before that of the
+device, with `SUBSYSTEM=queues` and no other variables (`net_queues`;
+`net_rx_queue_update_kobjects`, `netdev_queue_update_kobjects`). A device that is renamed
+or moved has none for its queues. Before the first reader such an event takes a number
+and is not kept (`uevent::emit_if_read`), so the queues of a device cannot push the
+events that wait for udevd out of the ring.
+`carrier`, `mtu`, `netdev_group`, `ifalias`, `tx_queue_len`, `gro_flush_timeout`,
+`napi_defer_hard_irqs`, `proto_down`, `threaded` and `flags` of a device are 0644:
+what is written goes to the function that
+`sysfs::net_attrs::install_store(fn(&str, &str, &[u8]) -> Result<(), i32>)` has set,
+with the key of the device and the name of the file, and its errno is the writer's.
+`carrier`, `speed`, `duplex`, `dormant` and `testing` are `EINVAL` while the device is
+down, and `name_assign_type` while nobody knows who named it (`net-sysfs.c`). `speed` and
+`duplex` come from the function that `net_attrs::install_link_settings` has set and are
+`EINVAL` also for a device whose driver has no link settings.
 `uevent::UeventReader::set_scope(UeventScope)` says which events a reader gets, by
 the network namespace of its socket: `Initial` and `Namespace`, for one that the
 initial user namespace owns, those of its network devices and of everything that has
@@ -5255,21 +5301,29 @@ told of a loss. `install_net_device_hook(fn(&str) -> Option<NetIfaceInfo>)` tell
 device by its key, and `install_net_iflink_hook(fn(&str) -> Option<u32>)` of the
 number that `iflink` shows. `bonding_masters` is an attribute that every namespace has for
 itself: its functions get the namespace of the sysfs that the file is in.
+What a program writes to a `uevent` file is an action, and after it a UUID, and after
+that `KEY=value` pairs of letters and digits, as `kobject_synth_uevent` has it: the
+event gets `SYNTH_UUID` (0 without one) and `SYNTH_ARG_KEY`, and anything else is
+`EINVAL` and sends nothing. The log then has `synth uevent: <devpath>: ` and what was
+wrong, and for the file of a device also `<driver, bus or class> <name>: uevent: failed
+to send synthetic uevent: -22`, each at most ten times in five seconds. `uevent::send(net_ns, message, others, creds) -> bool` gives
+the listeners of a namespace the uevent of a program, with the next `SEQNUM` behind it;
+`UeventEnv::sent` has its bytes and the ids of the sender. It is refused if it takes
+more than 2048 bytes with the `others` of its datagram.
 Each device carries Linux's net-sysfs attributes —
 `ifindex` (the rtnetlink ifindex udev keys its database on), `iflink` (the lower
 device's number in its own network namespace, else the device's own; read live),
-`type` (`ARPHRD_LOOPBACK`, or that of `NetIfaceInfo::link` with `addr_len`; read
-live), `dev_id`, `address`, `broadcast`, `operstate` (`unknown` for `lo`), `mtu`, `flags` (`dev->flags`,
+`type` (`NetIfaceInfo::arphrd`), `addr_len`, `dev_id`, `address` and `broadcast` (as
+long as `addr_len` says), `operstate` (`unknown` for `lo`), `mtu`, `flags` (`dev->flags`,
 never the volatile `IFF_RUNNING`; `IFF_PROMISC`/`IFF_ALLMULTI` while the
-snapshot's `NetIfaceInfo::promisc`/`allmulti` report a non-zero
+snapshot's `NetIfaceInfo::flags` report a non-zero
 `dev->promiscuity`/`dev->allmulti`), a writable `uevent` with `INTERFACE` and
 `IFINDEX` — and the `subsystem` link; `mtu`, `operstate` and `flags` read live
 state. The remaining standard `net_class_attrs` identity/state files and the
 complete `statistics/` group read the central interface registry's live
 metadata and counters; no compatibility-only speed, duplex, carrier, or
 zero-filled statistics snapshot is synthesized.
-`sysfs::install_net_dev_attrs(NetDevAttrHooks { change_carrier, tun_attr })` lets
-`carrier` be written (`carrier_store`, CAP_NET_ADMIN) and gives a tun or tap device
+`sysfs::install_net_dev_attrs(NetDevAttrHooks { tun_attr })` gives a tun or tap device
 `tun_flags`, `owner` and `group`. Once the network stack's
 `sysfs::install_net_rx_queue_hooks(NetRxQueueHooks { count, show, store,
 added })` is installed (which re-publishes every device), each device also
@@ -5470,9 +5524,7 @@ Renderers receive the selected network table ID, including zero for the
 initial namespace. Reads at offset zero refresh the table. Short reads
 at subsequent offsets continue the same snapshot.
 A `net.*` sysctl with a value for each network namespace is bound the same way
-when a lookup finds it. `ProcFile::owners` names its owner, and
-`FileOps::grants_owner_mode` gives open(2) and access(2) by a task that
-administers the namespace the owner's mode bits (`net_ctl_permissions`).
+when a lookup finds it.
 `ProcFile::write_at` tells a file at which offset it is written.
 The raw IPv4 and IPv6 tables enumerate raw IP sockets with their creator UID,
 inode and IP protocol in the local port column. The multicast tables show
@@ -5817,10 +5869,14 @@ coverage are recorded in
 ### 3.12a Network sysctls
 
 `procfs::sys_net` serves `/proc/sys/net`. Those that the socket layer registers for itself
-(`net/core/rps_default_mask`, `net/core/somaxconn`, `net/ipv4/ping_group_range`,
+(`rps_default_mask`, `somaxconn`, `optmem_max`, `txrehash`, `txq_reselection_ms`,
+`tstamp_allow_data` and `bypass_prot_mem` of `net/core`, `net/unix/max_dgram_qlen`,
+`net/ipv4/ping_group_range`,
 `net/ipv4/tcp_*` but `tcp_mem` and `tcp_max_orphans`,
-`net/vsock/child_ns_mode`) are its reader's network
-namespace's. `net/ipv4/conf`, `net/ipv4/neigh`, `net/ipv4/ip_forward` and `net/ipv6` are those of the
+`ip_default_ttl`, `ip_no_pmtu_disc` and `route/{min_pmtu,mtu_expires,min_adv_mss}` of `net/ipv4`,
+`net/ipv6/bindv6only`, `net/vsock/child_ns_mode`) are its reader's network
+namespace's. `net/ipv4/conf`, `net/ipv4/neigh`, `net/ipv4/ip_forward`, `net/ipv4/{igmp,icmp}_*`,
+`net/ipv4/fwmark_reflect`, `net/ipv4/route/flush` and `net/ipv6` are those of the
 namespace whose task opens a file, and its root may write them: `conf`
 (`narf_lib::sysctl::{ipv4_conf, ipv6}`) with `all`, `default` and `lo`, which a new
 namespace starts with as `net/core/devconf_inherit_init_net` says, `ipv4/neigh` and
@@ -5839,6 +5895,18 @@ namespace only (`ProcFile::net_ns_id`).
 The numbers of `net/ipv4/conf` and `net/ipv6` are read as `proc_get_long` reads them, in
 base 16 or 8 too, up to white space; a time in seconds has to fit an int in jiffies (HZ
 1000).
+
+All that is below `/proc/sys/net` belongs to root of the user namespace that owns the
+reader's network namespace, and `CAP_NET_ADMIN` over that one gives the owner's mode
+bits (`net_owner::caller_administers`). For every other caller, and for all other
+sysctls, the owner's bits of the mode are those of the host's root and the group's
+those of its group, by the effective ids (`test_perm`,
+`procfs::sys::install_callers_bits`); no `CAP_DAC_OVERRIDE` counts.
+`FileOps::permission` answers open(2) and access(2) so in place of the mode
+(`EACCES`), and each read and write asks again of whoever calls (`EPERM`, `ENOENT`
+once the namespace has ended). A key stays with the network namespace
+that it was opened in, whether it is that one's or holds for the machine, and a device's
+is `ENOENT` once the device is in another. `chmod` and `chown` of a sysctl are `EPERM`.
 
 ### 3.13 Pid sysctls
 

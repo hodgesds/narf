@@ -742,6 +742,10 @@ pub fn xdp_broadcasts() -> u64 {
 /// spend up to `DEFAULT_FUEL` interpreted instructions with IRQs off — a
 /// latency characteristic of attaching a program at all, recorded in
 /// `bpf/specification/spec.md` §8.
+///
+/// On a device without a link-layer header the program has the packet alone
+/// (`bpf_prog_run_generic_xdp`: `mac_len` is 0), and the length that this returns
+/// has the header that the stack put before it.
 pub fn run_xdp(iface: &str, frame: &mut [u8]) -> (XdpAction, usize) {
     // Fast path for the overwhelmingly common case: nothing attached. Without
     // this, every RX frame paid an IRQ-save, a `lock cmpxchg`, and a linear
@@ -753,11 +757,13 @@ pub fn run_xdp(iface: &str, frame: &mut [u8]) -> (XdpAction, usize) {
     // in `narf-bpf` rely on it) but with no classifier lock held: the slot
     // hands out an `Arc`, so a program reaching back into this module cannot
     // deadlock on it.
-    let (action, len) = narf_lib::sync::without_interrupts(|| prog.run(iface, frame));
+    let header = super::xdp_dev::own_header(iface, frame);
+    let packet = &mut frame[header..];
+    let (action, len) = narf_lib::sync::without_interrupts(|| prog.run(iface, packet));
     count_action(action);
     // A resizing program can only deliver up to the caller frame's length; the
     // run path already bounds the copy-back, so this is belt to that brace.
-    (action, len.min(frame.len()))
+    (action, header + len.min(packet.len()))
 }
 
 /// `bpf_prog_run_xdp(prog, xdp)` for a native driver's `xdp_buff`
@@ -868,7 +874,9 @@ pub fn classify_on(
         // skb is copied into the socket's UMEM; a refusal is a drop.
         (XdpAction::RedirectXsk { id }, len) => {
             let q = queue.map_or(0, u32::from);
-            return match super::xsk::xsk_generic_rcv(id, net_ns_id, iface_name, q, &frame[..len]) {
+            let header = super::xdp_dev::own_header(iface_name, &frame[..len]);
+            let data = &frame[header..len];
+            return match super::xsk::xsk_generic_rcv(id, net_ns_id, iface_name, q, data) {
                 Ok(()) => (Verdict::Consumed, len),
                 Err(_) => {
                     count_xdp_tx_drop();

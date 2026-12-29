@@ -76,7 +76,7 @@ pub(crate) fn sys_get_mempolicy(ctx: &mut dyn TrapContext) {
     // `do_get_mempolicy`: an address without a policy of its own answers
     // MPOL_DEFAULT; the task's policy is not looked at.
     let policy = if flags & MPOL_F_ADDR != 0 {
-        vma_policy(addr).unwrap_or(StoredPolicy::DEFAULT)
+        told_vma_policy(mbind_scope(), addr).unwrap_or(StoredPolicy::DEFAULT)
     } else {
         task_policy(task)
     };

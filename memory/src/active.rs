@@ -19,17 +19,17 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::frame::{cow, MAX_NUMA_NODES};
 use crate::vmstat::{
     count_event, count_node_event, mod_node_of, node_pages, split_frame_word, NodeItem, PageKind,
-    VmEvent, ACTIVE, READAHEAD, REFERENCED, WORKINGSET,
+    VmEvent, ACTIVE, READAHEAD, REFERENCED, SHMEM_STAYS, WORKINGSET,
 };
 use crate::PhysAddr;
 
-/// The counter of the active pages of a kind. Shared memory is on neither list: no tmpfs
-/// has swap.
+/// The counter of the active pages of a kind. Shared memory is among anonymous memory, for
+/// it goes to swap like that, and on neither list if it does not.
 fn active_item(word: u32) -> Option<NodeItem> {
     match split_frame_word(word)?.1 {
         PageKind::Anon => Some(NodeItem::ActiveAnon),
         PageKind::File => Some(NodeItem::ActiveFile),
-        PageKind::Shmem => None,
+        PageKind::Shmem => (word & SHMEM_STAYS == 0).then_some(NodeItem::ActiveAnon),
     }
 }
 
@@ -108,7 +108,13 @@ pub(crate) fn look_at_lists(node: Option<usize>) {
         ] {
             let active = pages(active);
             let few: &AtomicU64 = &FEW_INACTIVE[few];
-            if inactive_is_low(pages(all).saturating_sub(active), active) {
+            let shmem = match all {
+                NodeItem::AnonPages => {
+                    pages(NodeItem::Shmem).saturating_sub(pages(NodeItem::ShmemStays))
+                }
+                _ => 0,
+            };
+            if inactive_is_low((pages(all) + shmem).saturating_sub(active), active) {
                 few.fetch_or(1 << on, Ordering::Relaxed);
             } else {
                 few.fetch_and(!(1 << on), Ordering::Relaxed);

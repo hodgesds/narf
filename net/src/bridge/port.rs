@@ -305,6 +305,8 @@ fn br_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
     let dev = info.dev;
     match event {
         nn::NETDEV_UP | nn::NETDEV_CHANGE | nn::NETDEV_DOWN => carrier_check(dev.uid),
+        // "Forbid underlying device to change its type."
+        nn::NETDEV_PRE_TYPE_CHANGE if port_names(dev.uid).is_some() => return nn::NOTIFY_BAD,
         nn::NETDEV_PRE_CHANGEADDR => {
             let bridge = port_names(dev.uid).and_then(|(bridge, ..)| iface::lookup(&bridge));
             let bridge = bridge.filter(|b| b.addr_assign_type != NET_ADDR_SET);

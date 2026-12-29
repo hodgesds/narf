@@ -21,8 +21,9 @@
 //! ## Permissions
 //!
 //! `perms` is a 9-bit Unix mode stored in the `SysctlEntry`. Read-only keys
-//! use 0o444; writable keys use 0o644. It reaches `stat(2)`, and therefore
-//! the DAC check `open(2)` runs, through `ProcFile::perms`.
+//! use 0o444; writable keys use 0o644. It reaches `stat(2)`, and the check that
+//! `open(2)`, `access(2)` and each read and write make of a sysctl
+//! (`sysctl_perm`), through `ProcFile::perms`.
 //!
 //! It did not always. The framework used to derive the stat mode from
 //! `writable()` alone and return `Mode::FILE_RW` — 0o666 — while this field
@@ -37,6 +38,8 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+
+use narf_lib::sync::OnceLock;
 
 use super::{register_proc, ProcFile};
 use crate::FsError;
@@ -91,15 +94,63 @@ pub fn register_sysctl(entry: SysctlEntry) {
             read_fn: entry.read,
             write_fn: entry.write,
             perms: entry.perms,
-            net: path.starts_with("sys/net/"),
+            net: NetKey::of(&path),
+            namespace: None,
         }),
     );
 }
 
+// ── Who may ──────────────────────────────────────────────────────
+
+/// Gives of a mode the three bits that are the calling task's.
+static CALLERS_BITS: OnceLock<fn(u16) -> u16> = OnceLock::new();
+
+/// Install what gives of a sysctl's mode the three bits that are the calling
+/// task's (`test_perm`): the owner's for the host's root and the group's for a
+/// member of the host's root group, by the effective ids.
+pub fn install_callers_bits(bits: fn(u16) -> u16) {
+    let _ = CALLERS_BITS.set(bits);
+}
+
+/// Before anything is installed there is no task, and the kernel is as the host's
+/// root.
+pub(super) fn callers_bits(mode: u16) -> u16 {
+    CALLERS_BITS.get().map_or(mode >> 6, |bits| bits(mode))
+}
+
 // ── ProcFile adapter ─────────────────────────────────────────────
+
+/// What the network namespaces but the initial one have of a key that is one value for
+/// the machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NetKey {
+    /// It is no key below `net/`.
+    No,
+    /// They see it, and a write there is EPERM ([`super::sys_net::may_write_shared`]).
+    Shared,
+    /// `sysctl_core_net_init` takes the write bits off its mode there.
+    ReadOnly,
+    /// `net_core_table`: they have no such key.
+    InitialAlone,
+}
+
+impl NetKey {
+    /// Of the key at `path` below `/proc`.
+    fn of(path: &str) -> Self {
+        match path.strip_prefix("sys/net/") {
+            None => Self::No,
+            Some("core/rmem_max" | "core/wmem_max" | "core/rmem_default" | "core/wmem_default") => {
+                Self::ReadOnly
+            }
+            Some(key) if key.starts_with("core/") => Self::InitialAlone,
+            Some(_) => Self::Shared,
+        }
+    }
+}
 
 /// `ProcFile` adapter for a sysctl entry. Dispatches `read`/`write`
 /// through the closures supplied to `register_sysctl`.
+#[derive(Clone, Copy)]
 struct SysctlProcFile {
     read_fn: fn() -> String,
     write_fn: SysctlWriteFn,
@@ -108,8 +159,10 @@ struct SysctlProcFile {
     /// 0666 and any task could write it.
     perms: u16,
     /// A `net/` key: one value for the machine, which only the initial network
-    /// namespace changes ([`super::sys_net::may_write`]).
-    net: bool,
+    /// namespace changes.
+    net: NetKey,
+    /// The network namespace that a lookup bound a `net/` key to.
+    namespace: Option<u64>,
 }
 
 impl core::fmt::Debug for SysctlProcFile {
@@ -121,6 +174,18 @@ impl core::fmt::Debug for SysctlProcFile {
 }
 
 impl ProcFile for SysctlProcFile {
+    fn net_ns_id(&self) -> Option<u64> {
+        (self.net == NetKey::InitialAlone).then_some(0)
+    }
+
+    fn net_view(&self, target: Option<u64>) -> Option<Arc<dyn ProcFile>> {
+        if self.net == NetKey::No || target.is_some() {
+            return None;
+        }
+        let namespace = super::net::callers_net_ns_id();
+        Some(Arc::new(Self { namespace, ..*self }))
+    }
+
     fn read(&self) -> Vec<u8> {
         (self.read_fn)().into_bytes()
     }
@@ -130,7 +195,12 @@ impl ProcFile for SysctlProcFile {
     }
 
     fn perms(&self) -> u16 {
-        self.perms
+        let here = || self.namespace.or_else(super::net::callers_net_ns_id);
+        if self.net == NetKey::ReadOnly && here().is_some_and(|net_ns| net_ns != 0) {
+            self.perms & !0o222
+        } else {
+            self.perms
+        }
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
@@ -138,8 +208,8 @@ impl ProcFile for SysctlProcFile {
             Some(f) => f,
             None => return Err(FsError::ReadOnly),
         };
-        if self.net {
-            super::sys_net::may_write()?;
+        if self.net != NetKey::No {
+            super::sys_net::may_write_shared(self.namespace)?;
         }
         // Convert the byte slice to UTF-8, stripping a trailing newline
         // if present (Linux userspace writes "value\n").

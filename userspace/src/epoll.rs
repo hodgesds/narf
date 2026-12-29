@@ -943,13 +943,16 @@ fn efw_fire(w: &EpollFdWake) {
     // An epoll that others watch passes the event on from here, with this lock and
     // that of its own cell held. `ep_loop_check` lets no epoll watch itself, however
     // many are in between (Linux `ep_poll_safewake`'s `spin_lock_irqsave_nested`).
-    let backref = w.registration.instance.lock_chained();
+    // The ready list of that epoll goes by the same level: with the one of an epoll
+    // held, its cell is taken, whose events come here.
+    let level = w.registration.instance.chain_level();
+    let backref = w.registration.instance.lock_nested(level);
     if let Some(instance) = backref.0 {
         // SAFETY: the back-pointer is cleared under this lock before the
         // instance is destroyed (`EpollBackref`), the lock is held across the
         // call, and the instance lives in the `Arc` its file owns, so it has
         // not moved since the registration was created.
-        unsafe { instance.as_ref() }.push_ready(&w.registration);
+        unsafe { instance.as_ref() }.push_ready_at(&w.registration, level);
     }
 }
 
@@ -1111,9 +1114,14 @@ enum CtlModOutcome {
 
 impl EpollInstance {
     fn lock_ready(&self) -> ReadyGuard<'_> {
+        self.lock_ready_at(0)
+    }
+
+    /// [`Self::lock_ready`] for an epoll that `level` others pass an event on to.
+    fn lock_ready_at(&self, level: u8) -> ReadyGuard<'_> {
         ReadyGuard {
             summary: &self.ready_summary,
-            ready: self.ready.lock(),
+            ready: self.ready.lock_nested(level),
         }
     }
 
@@ -1125,16 +1133,22 @@ impl EpollInstance {
         self.lock_ready().is_empty()
     }
 
-    /// List `fd` as ready (its per-fd waker fired) and wake the parked poller.
-    /// No-op if `fd` left the interest set.
+    /// [`Self::push_ready_at`] of an event that no other epoll passed on.
     fn push_ready(&self, registration: &Arc<EpollRegistration>) {
+        self.push_ready_at(registration, 0);
+    }
+
+    /// List `fd` as ready (its per-fd waker fired) and wake the parked poller.
+    /// No-op if `fd` left the interest set. `level`: how many epolls have passed the
+    /// event on, with their cells locked.
+    fn push_ready_at(&self, registration: &Arc<EpollRegistration>, level: u8) {
         // `ep_poll_callback`: "If the event mask does not contain any poll(2)
         // event, we consider the descriptor to be disabled" — a disarmed
         // EPOLLONESHOT item is neither queued nor allowed to take a wake.
         if !registration.enabled.load(Ordering::Acquire) {
             return;
         }
-        if !self.list_ready(registration) {
+        if !self.lock_ready_at(level).list(registration) {
             return;
         }
         // Pair with the barrier after waiter publication: either this side

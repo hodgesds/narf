@@ -3056,6 +3056,8 @@ pub fn transfer_frame_memcg(old: PhysAddr, new: PhysAddr) {
     };
     crate::active::count_word(old, word, -1);
     crate::active::count_word(new, word, 1);
+    count_staying(old, word, -1);
+    count_staying(new, word, 1);
     // Migration moves one base page, and its counts with it.
     let (from, to) = (phys_to_node(old.raw()), phys_to_node(new.raw()));
     crate::vmstat::count_kind(from, old, kind, -1);
@@ -3219,7 +3221,20 @@ pub fn charge_graphics_frame_to_current(
 /// [`crate::reclaim::wait_to_retry`] waits for. `position` is the page's place
 /// in an interleave cycle, the inode number plus the page index, and `file`
 /// the policy the file has for it (Linux `shmem_get_pgoff_policy`).
+///
+/// The page never goes to swap (`mapping_set_unevictable`). [`crate::shmem`] makes those
+/// that do.
 pub fn alloc_shmem_frame(
+    file: Option<crate::RangePolicy>,
+    position: u64,
+) -> Result<PhysFrame, FrameAllocError> {
+    let frame = alloc_charged_shmem_frame(file, position)?;
+    count_event(VmEvent::UnevictablePgculled, 1);
+    Ok(frame)
+}
+
+/// The part of [`alloc_shmem_frame`] before anything is said of swap.
+pub(crate) fn alloc_charged_shmem_frame(
     file: Option<crate::RangePolicy>,
     position: u64,
 ) -> Result<PhysFrame, FrameAllocError> {
@@ -3228,8 +3243,6 @@ pub fn alloc_shmem_frame(
         free_frame(frame);
         return Err(error);
     }
-    // It has no swap (`mapping_set_unevictable`).
-    count_event(VmEvent::UnevictablePgculled, 1);
     Ok(frame)
 }
 
@@ -3267,13 +3280,6 @@ pub fn alloc_pages_above_min(order: u8) -> Result<PhysFrame, FrameAllocError> {
         return alloc_frame_above_min();
     }
     alloc_pages_on_ctx(current_cpu_node(), order, AllocContext::KernelAboveMin)
-}
-
-/// Whether a device or a pipe holds `frame` beside the mappings of it, with a
-/// [`crate::address_space::UserPagePin`]. What the holder sees must not change
-/// under it when the page leaves its file.
-pub fn frame_is_held(frame: PhysFrame) -> bool {
-    cow::is_pinned(frame.start_address())
 }
 
 fn charge_frame_to_current_as(
@@ -3322,10 +3328,77 @@ pub fn count_as_shmem(frame: PhysFrame, order: u8) {
     count_event(VmEvent::UnevictablePgculled, 1 << order);
 }
 
+/// `pages` pages at `phys` with the word `word` begin or cease to be there. Counts them if
+/// they are of shared memory that stays out of swap.
+fn count_staying(phys: PhysAddr, word: u32, pages: i64) {
+    use crate::vmstat::{split_frame_word, NodeItem, SHMEM_STAYS};
+    let Some((id, PageKind::Shmem)) = split_frame_word(word) else {
+        return;
+    };
+    if word & SHMEM_STAYS != 0 {
+        let node = phys_to_node(phys.raw());
+        crate::vmstat::mod_node_of(phys, NodeItem::ShmemStays, pages);
+        crate::memcg::count_file_use_of(id, node, crate::memcg::FileUse::ShmemStays, pages);
+    }
+}
+
+/// Whether the page of shared memory at `phys` stays out of swap, from now on. One that
+/// does is not active either. A page that no file has keeps what it was.
+pub(crate) fn set_shmem_stays(phys: PhysAddr, stays: bool) {
+    use crate::vmstat::{ACTIVE, SHMEM_STAYS};
+    fn stay(word: u32) -> Option<u32> {
+        (word & SHMEM_STAYS == 0).then_some((word | SHMEM_STAYS) & !ACTIVE)
+    }
+    fn go(word: u32) -> Option<u32> {
+        (word & SHMEM_STAYS != 0).then_some(word & !SHMEM_STAYS)
+    }
+    if kind_is_shmem(phys) {
+        if let Some((before, after)) = cow::change_frame_word(phys, if stays { stay } else { go }) {
+            crate::active::count_word(phys, before, -1);
+            count_staying(phys, before, -1);
+            count_staying(phys, after, 1);
+        }
+    }
+}
+
+fn kind_is_shmem(phys: PhysAddr) -> bool {
+    crate::vmstat::kind_of(phys) == Some(PageKind::Shmem)
+}
+
+/// The page at `phys`, which was read back from swap, is one of shared memory from now on,
+/// and may go to swap again (`shmem_update_stats`). Nobody else has it.
+pub(crate) fn turn_into_shmem(phys: PhysAddr) {
+    use crate::vmstat::{frame_word, split_frame_word};
+    fn turn(word: u32) -> Option<u32> {
+        let (_, kind) = split_frame_word(word)?;
+        let to = frame_word(0, PageKind::Shmem);
+        (kind == PageKind::Anon).then_some((word & !frame_word(0, PageKind::Anon)) | to)
+    }
+    let Some((before, _)) = cow::change_frame_word(phys, turn) else {
+        return;
+    };
+    let node = phys_to_node(phys.raw());
+    for (kind, pages) in [(PageKind::Anon, -1), (PageKind::Shmem, 1)] {
+        crate::vmstat::count_kind(node, phys, kind, pages);
+        #[cfg(feature = "cgroup")]
+        if let Some((id, _)) = split_frame_word(before) {
+            crate::cgroup_charge::page_stat(id, node, kind, pages * PAGE_SIZE as i64);
+        }
+    }
+    #[cfg(not(feature = "cgroup"))]
+    let _ = before;
+}
+
 /// Record on `head` that its `bytes` block holds `kind` and is charged to memory
 /// cgroup `id` (0 for none), and count it on the block's node.
 fn record_user_block(head: PhysAddr, id: u32, kind: PageKind, bytes: u64) {
-    cow::set_frame_memcg(head, crate::vmstat::frame_word(id, kind));
+    let mut word = crate::vmstat::frame_word(id, kind);
+    if kind == PageKind::Shmem {
+        // Until its file says otherwise.
+        word |= crate::vmstat::SHMEM_STAYS;
+        count_staying(head, word, (bytes / PAGE_SIZE) as i64);
+    }
+    cow::set_frame_memcg(head, word);
     let node = phys_to_node(head.raw());
     crate::vmstat::count_kind(node, head, kind, (bytes / PAGE_SIZE) as i64);
     #[cfg(feature = "cgroup")]
@@ -3344,6 +3417,7 @@ fn uncharge_freed_block(head: PhysAddr, bytes: u64) {
         return;
     };
     crate::active::count_word(head, word, -((bytes / PAGE_SIZE) as i64));
+    count_staying(head, word, -((bytes / PAGE_SIZE) as i64));
     let node = phys_to_node(head.raw());
     crate::vmstat::count_kind(node, head, kind, -((bytes / PAGE_SIZE) as i64));
     #[cfg(feature = "cgroup")]

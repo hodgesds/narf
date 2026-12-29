@@ -869,6 +869,13 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             file: description.as_ref().map(Arc::downgrade),
         })
     });
+    // `mmap_zero_prepare` (`drivers/char/mem.c`): a private mapping of `/dev/zero` is
+    // anonymous memory (`vma_set_anonymous`), which has the file only by name.
+    let zero_device = file.as_ref().is_some_and(|(ops, _)| {
+        ops.rdev() == narf_filesystem::devfs::linux_makedev(1, 5)
+            && ops.stat().mode.file_type == narf_filesystem::FileType::Special
+    });
+    let private_zero = zero_device && map_type == MAP_PRIVATE;
     // Filesystem identity callbacks run before every VMA/owner transaction.
     let futex_identity = file
         .as_ref()
@@ -908,6 +915,13 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             perms = perms | RegionPerms::NO_MAY_EXEC;
         }
     }
+    // A shared one is shared anonymous memory (`shmem_zero_setup_desc`), and the file has
+    // done its part.
+    let shared_zero = zero_device && shared;
+    let anonymous = anonymous || shared_zero;
+    let file = file.filter(|_| !shared_zero);
+    let provenance = provenance.filter(|_| !shared_zero);
+    let futex_identity = futex_identity.filter(|_| !shared_zero);
     // Only a destructive fixed mapping can close a displaced SysV VMA.
     // Ordinary mmap therefore has no reason to translate task->pid, derive
     // the mm key, materialize an owner row, or allocate/lock a SysV mapping
@@ -1538,7 +1552,12 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                             | RegionPerms::SHARED
                             | RegionPerms::EXTERNAL_REFS
                             | RegionPerms::FILE_DEMAND
-                            | RegionPerms::LOCK_EXEMPT
+                            | if faulted.is_shmem() {
+                                // `mlock` keeps its pages out of swap.
+                                RegionPerms(0)
+                            } else {
+                                RegionPerms::LOCK_EXEMPT
+                            }
                             | if faulted.mmap_is_ram() {
                                 RegionPerms::PINNABLE_RAM
                             } else {
@@ -1620,6 +1639,23 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     // still reach them.
                     // Registration was committed atomically with VMA publication
                     // by `publish_current_mapping` above.
+                    let locked = || {
+                        as_ref
+                            .perms_covering(VirtAddr::new(base), len)
+                            .is_some_and(|perms| {
+                                perms.contains(RegionPerms::LOCKED)
+                                    && !perms.contains(RegionPerms::LOCK_ONFAULT)
+                                    && perms.prot_only().0 != 0
+                            })
+                    };
+                    if ops.is_shmem()
+                        && (flags & MAP_POPULATE != 0 && flags & MAP_NONBLOCK == 0 || locked())
+                    {
+                        // `mm_populate`, best-effort: what cannot be had now faults later.
+                        crate::mapped_file::account_populated(true, || {
+                            crate::mapped_file::populate_quietly(&as_ref, base, len)
+                        });
+                    }
                     accessed();
                     crate::perf_event::on_mmap(
                         current_task_id(),
@@ -1847,7 +1883,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         // see `mapped_file::writable_mapping`.
         crate::mapped_file::writable_mapping(ops);
     }
-    let backing = match narf_memory::region_backing::RegionBacking::try_from_slice(&phys_list) {
+    let mut backing = match narf_memory::region_backing::RegionBacking::try_from_slice(&phys_list) {
         Ok(backing) => backing,
         Err(_) => {
             if shared_file_ops.is_none() {
@@ -1858,27 +1894,29 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             return;
         }
     };
+    if private_zero {
+        // Nobody is asked for a page that is not there: each has a slot from the start.
+        backing.resize(pages, narf_memory::PhysAddr::new(0));
+    }
     let fallback = shared_file_ops.is_some() && !direct_shared_file;
     let region = Region {
         base: VirtAddr::new(base),
         len,
         // Generic MAP_SHARED file mappings borrow a frame from the userspace
         // file-page cache. SHARED lets multiple VMAs alias one page;
-        // EXTERNAL_REFS delegates per-frame lifetime to that cache. Anonymous
-        // shared backing is instead pinned by the VMA's file Arc.
+        // EXTERNAL_REFS delegates per-frame lifetime to that cache, or for anonymous
+        // shared memory to its object.
         perms: if let Some(ops) = shared_file_ops.as_ref() {
             perms
                 | RegionPerms::SHARED
+                | RegionPerms::EXTERNAL_REFS
                 | shmem_flag(&**ops)
-                | if direct_shared_file {
-                    RegionPerms(0)
-                } else {
-                    RegionPerms::EXTERNAL_REFS
-                }
                 // Also when every page is there already: one that a truncate
                 // or reclaim takes out, or that `mremap` adds, comes from the
                 // file, or is SIGBUS past its end.
                 | RegionPerms::FILE_DEMAND
+        } else if private_zero {
+            perms | RegionPerms::ZERO_FILE
         } else if private_file_ops.is_some() {
             // An eagerly read private mapping too: a page a truncate zaps
             // faults back through the file (SIGBUS past EOF), not as zero.
@@ -4086,7 +4124,13 @@ mod tests {
         if unsafe { aspace.demand_alloc_page(VirtAddr::new(base)) }.is_err() {
             return TestResult::Fail("overlay page-0 fault failed");
         }
-        let lower_p0 = match lower_file.mmap_fault(0) {
+        // The frame that a fault maps, for a mapping that is gone again at once.
+        let fault_once = |file: &dyn narf_filesystem::FileOps, offset: u64| {
+            file.mmap_fault(offset).inspect(|phys| {
+                narf_memory::shmem::release_mapping(*phys);
+            })
+        };
+        let lower_p0 = match fault_once(&*lower_file, 0) {
             Ok(phys) => phys,
             Err(_) => return TestResult::Fail("lower page-0 fault failed"),
         };
@@ -4143,11 +4187,11 @@ mod tests {
         if unsafe { aspace.demand_alloc_page(VirtAddr::new(base + 4096)) }.is_err() {
             return TestResult::Fail("overlay page-1 fault failed");
         }
-        let lower_p1 = match lower_file.mmap_fault(4096) {
+        let lower_p1 = match fault_once(&*lower_file, 4096) {
             Ok(phys) => phys,
             Err(_) => return TestResult::Fail("lower page-1 fault failed"),
         };
-        let upper_p1_phys = match upper_file.mmap_fault(4096) {
+        let upper_p1_phys = match fault_once(&*upper_file, 4096) {
             Ok(phys) => phys,
             Err(_) => return TestResult::Fail("upper page-1 fault failed"),
         };

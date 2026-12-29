@@ -26,13 +26,14 @@
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use crate::pid_idr::PidIdr;
 
 use crate::errno::*;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 /// Serializes allocation/release across a nested PID-namespace chain so a
 /// partially prepared clone is never visible in only some ancestors.
@@ -477,6 +478,59 @@ impl narf_filesystem::NsObject for PidNamespace {
 /// been reset. The insert is idempotent.
 pub(crate) fn register_initial() {
     register(initial_pid_ns(), 0);
+    let initial = proc_view(initial_pid_ns().clone());
+    narf_filesystem::procfs::view::install_initial_pid_view(initial);
+}
+
+/// The tasks that see processes as the namespace of a proc filesystem does, while they
+/// use a file of it. The last one of a task counts.
+static VIEWS: IrqSafeSpinLock<TcbVec<(u64, Arc<PidNamespace>)>> =
+    IrqSafeSpinLock::new(TcbVec::new());
+/// How many there are, so that nobody else takes the lock.
+static NR_VIEWS: AtomicUsize = AtomicUsize::new(0);
+
+fn view_of(task: u64) -> Option<Arc<PidNamespace>> {
+    if NR_VIEWS.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let views = VIEWS.lock();
+    let own = views.iter().rev().find(|(viewer, _)| *viewer == task);
+    own.map(|(_, ns)| ns.clone())
+}
+
+/// `proc_fs_info::pid_ns`: a proc filesystem that shows the processes of the namespace.
+#[derive(Debug)]
+struct ProcView(Arc<PidNamespace>);
+
+impl narf_filesystem::procfs::view::PidView for ProcView {
+    fn enter(&self) -> bool {
+        let task = crate::handlers::current_task_id();
+        if view_of(task).unwrap_or_else(|| current_pid_ns(task)).id() == self.0.id() {
+            return false;
+        }
+        let mut views = VIEWS.lock();
+        views.push((task, self.0.clone()));
+        NR_VIEWS.store(views.len(), Ordering::Release);
+        true
+    }
+
+    fn leave(&self) {
+        let task = crate::handlers::current_task_id();
+        let left = {
+            let mut views = VIEWS.lock();
+            let at = views.iter().rposition(|(viewer, _)| *viewer == task);
+            let left = at.map(|at| views.remove(at));
+            NR_VIEWS.store(views.len(), Ordering::Release);
+            left
+        };
+        // A namespace may end with its last user, with no lock held.
+        drop(left);
+    }
+}
+
+/// What a proc filesystem that is mounted for the namespace `ns` shows.
+pub(crate) fn proc_view(ns: Arc<PidNamespace>) -> Arc<dyn narf_filesystem::procfs::view::PidView> {
+    Arc::new(ProcView(ns))
 }
 
 fn register(ns: &Arc<PidNamespace>, owner_user_ns: crate::namespaces::NsId) {
@@ -494,7 +548,13 @@ fn register(ns: &Arc<PidNamespace>, owner_user_ns: crate::namespaces::NsId) {
 /// borrow rather than a reference count: `ns_of` hands back an owned `Arc`
 /// only when the task really has unshared, and the initial namespace is a
 /// `&'static` that costs nothing to reach.
+///
+/// While `task` uses a proc filesystem it is the namespace of that one
+/// (`proc_pid_ns`).
 fn with_pid_ns<R>(task: u64, f: impl FnOnce(&PidNamespace) -> R) -> R {
+    if let Some(shown) = view_of(task) {
+        return f(&shown);
+    }
     match ns_of(task) {
         Some(ns) => f(&ns),
         None => f(initial_pid_ns()),
@@ -844,6 +904,10 @@ pub fn ns_visible_inner(task: u64, outer: u64) -> Option<u64> {
 /// Linux does for credential and peer-PID queries; only the root namespace
 /// falls back to the outer PID.
 pub fn self_inner_pid(task: u64, outer_pid: u64) -> u64 {
+    if let Some(shown) = view_of(task) {
+        // `task_pid_nr_ns`: the namespace of a proc filesystem need not have `task`.
+        return shown.outer_to_inner(outer_pid).unwrap_or(0);
+    }
     with_pid_ns(task, |ns| {
         {
             if let Some(inner) = ns.outer_to_inner(outer_pid) {

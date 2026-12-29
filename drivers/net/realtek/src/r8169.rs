@@ -2209,6 +2209,7 @@ fn publish_controller(dev: &Arc<RtlNic>, index: usize, name: &str) {
     // Publish to the kernel-side stack (issue #784): the name + carrier
     // metadata via the shared helper, keyed by the `CONTROLLERS` index so
     // each port's send path resolves to its own NIC (i40e pattern).
+    let _setup = narf_net::iface::DriverSetup::begin();
     let name = crate::publish::publish_named_netdev(
         name,
         dev.mac(),

@@ -108,11 +108,7 @@ pub(crate) fn sys_shmget_compat(ctx: &mut dyn TrapContext) {
         // compile-time constants with no files behind them.
         let limits = crate::sysvipc::current_limits();
         let shmmni = limits.shmmni;
-        // A tuned `shmmax` cannot exceed what the backing can hold: the
-        // allocation would fail later with ENOMEM instead of the EINVAL Linux
-        // reports for an oversized request.
-        let shmmax = crate::sysvipc::effective_shmmax(&limits).min((v.max_len)());
-        if size > shmmax {
+        if size > limits.shmmax {
             return Err(errno_ret(EINVAL));
         }
         let requested_pages = size.div_ceil(4096);
@@ -125,8 +121,7 @@ pub(crate) fn sys_shmget_compat(ctx: &mut dyn TrapContext) {
                     pages.saturating_add(seg.len.div_ceil(4096)),
                 )
             });
-        let shmall = crate::sysvipc::effective_shmall(&limits);
-        if used_pages.saturating_add(requested_pages) > shmall || live_ids >= shmmni {
+        if used_pages.saturating_add(requested_pages) > limits.shmall || live_ids >= shmmni {
             return Err(errno_ret(ENOSPC));
         }
         // `newseg`'s hugetlb branch, in Linux's order: after the size -EINVAL and
@@ -139,7 +134,8 @@ pub(crate) fn sys_shmget_compat(ctx: &mut dyn TrapContext) {
         // and only discovers it as a performance mystery. Note this is reached
         // only on the create path — Linux never inspects SHM_HUGETLB when
         // `ipc_findkey` resolves an existing key.
-        if flg & SHM_HUGETLB != 0 {
+        // `shmem_kernel_file_setup`: nor is a file longer than `MAX_LFS_FILESIZE`.
+        if flg & SHM_HUGETLB != 0 || size > (v.max_len)() {
             return Err(errno_ret(EINVAL));
         }
         Ok(v)
@@ -163,18 +159,15 @@ pub(crate) fn sys_shmget_compat(ctx: &mut dyn TrapContext) {
         return;
     };
     let memory = alloc::sync::Arc::new(memory);
-    // `newseg`: the pages count in `vm_committed_as` from now on. With SHM_NORESERVE
-    // they do when the segment gets them, which is now too, so it is not asked for
-    // all of them at once: "Do not allow no accounting for OVERCOMMIT_NEVER".
-    let pages = size.div_ceil(4096);
+    // `newseg`: the pages count in `vm_committed_as` from now on, or with SHM_NORESERVE
+    // each from when the segment gets it: "Do not allow no accounting for
+    // OVERCOMMIT_NEVER".
+    let by_page = flg & SHM_NORESERVE != 0
+        && narf_memory::reclaim::overcommit_mode() != narf_memory::reclaim::OvercommitMode::Never;
     let mut commit = narf_memory::commit::Committed::new();
-    if flg & SHM_NORESERVE != 0
-        && narf_memory::reclaim::overcommit_mode() != narf_memory::reclaim::OvercommitMode::Never
-    {
-        commit.settle(pages);
-    } else {
+    if !by_page {
         let total_vm = crate::active_user_as().map(|space| space.total_vm());
-        if commit.charge(pages, total_vm).is_err() {
+        if commit.charge(size.div_ceil(4096), total_vm).is_err() {
             ctx.set_return(errno_ret(ENOMEM));
             return;
         }
@@ -182,7 +175,7 @@ pub(crate) fn sys_shmget_compat(ctx: &mut dyn TrapContext) {
     // SysV segments belong to the IPC namespace, not to the creating
     // process. Owner id 0 exempts this backing from the generic per-process
     // shmem exit reaper; IPC_RMID/final detach owns destruction instead.
-    let handle = (v.create)(0, size);
+    let handle = (v.create_segment)(size, by_page);
     if handle == 0 {
         ctx.set_return(errno_ret(ENOMEM));
         return;

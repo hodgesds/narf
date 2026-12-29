@@ -16,7 +16,7 @@ use core::sync::atomic::Ordering;
 
 use narf_lib::sysctl::ipv6_net::{self as sysctl, Where};
 
-use super::super::net::{caller_is_net_admin, callers_net_ns_id, resolve_namespace};
+use super::super::net::{callers_net_ns_id, resolve_namespace};
 use super::super::{register_proc, ProcFile};
 use super::number;
 use crate::FsError;
@@ -44,9 +44,8 @@ pub(super) trait NetValue: Clone + Debug + Send + Sync + 'static {
 #[derive(Clone, Debug)]
 pub(super) struct NetFile<V> {
     value: V,
-    /// The namespace that a lookup bound the file to, which it does not keep alive,
-    /// and the host's ids of the root the file belongs to.
-    namespace: Option<(u64, (u32, u32))>,
+    /// The namespace that a lookup bound the file to, which it does not keep alive.
+    namespace: Option<u64>,
 }
 
 impl<V: NetValue> NetFile<V> {
@@ -63,15 +62,12 @@ impl<V: NetValue> NetFile<V> {
     pub(super) fn of(value: V, net_ns_id: u64) -> Self {
         Self {
             value,
-            namespace: Some((net_ns_id, (0, 0))),
+            namespace: Some(net_ns_id),
         }
     }
 
     fn net_ns_id(&self) -> u64 {
-        match self.namespace {
-            Some((id, _)) => id,
-            None => callers_net_ns_id().unwrap_or(0),
-        }
+        self.namespace.or_else(callers_net_ns_id).unwrap_or(0)
     }
 }
 
@@ -80,10 +76,10 @@ impl<V: NetValue> ProcFile for NetFile<V> {
         if target.is_some() {
             return None;
         }
-        let namespace = resolve_namespace(None)?;
+        let namespace = Some(callers_net_ns_id()?);
         Some(Arc::new(Self {
-            value: self.value.clone(),
-            namespace: Some((namespace.id(), namespace.root())),
+            namespace,
+            ..self.clone()
         }))
     }
 
@@ -103,17 +99,6 @@ impl<V: NetValue> ProcFile for NetFile<V> {
 
     fn perms(&self) -> u16 {
         self.value.mode()
-    }
-
-    /// `net_ctl_set_ownership`.
-    fn owners(&self) -> (u32, u32) {
-        self.namespace.map_or((0, 0), |(_, root)| root)
-    }
-
-    /// `net_ctl_permissions`: CAP_NET_ADMIN over the namespace is as good as being the
-    /// owner.
-    fn grants_owner_mode(&self) -> bool {
-        caller_is_net_admin(self.net_ns_id())
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, FsError> {

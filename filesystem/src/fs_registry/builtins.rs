@@ -5,7 +5,7 @@
 //! Core filesystem constructors. Namespace-dependent backends register from
 //! userspace; storage backends register from their driver crates.
 
-use super::{FileSystemType, MountOwner, MountRequest};
+use super::{FileSystemType, MadeIn, MountOwner, MountRequest};
 use crate::{FsError, FsInstance};
 use alloc::sync::Arc;
 use narf_lib::tcb_arena::TcbVec;
@@ -35,7 +35,14 @@ fn efivarfs(r: &MountRequest<'_>) -> Built {
         r.options, r.uid, r.gid,
     )?))
 }
-fn cgroup(_r: &MountRequest<'_>) -> Built {
+
+/// `proc_get_tree`: it shows the PID namespace that the context was made in.
+fn proc(_r: &MountRequest<'_>, made_in: &MadeIn) -> Built {
+    let view = made_in.pid_ns();
+    Ok(Arc::new(crate::procfs::view::ProcFsOf::new(view)))
+}
+
+fn cgroup(_r: &MountRequest<'_>, _made_in: &MadeIn) -> Built {
     #[cfg(feature = "cgroup")]
     {
         // cgroup2's options are the hierarchy's flags (`cgroup_get_tree` →
@@ -44,7 +51,10 @@ fn cgroup(_r: &MountRequest<'_>) -> Built {
             let flags = crate::cgroupfs::root_flags::parse(_r.options)?;
             crate::cgroupfs::root_flags::apply(flags);
         }
-        Ok(Arc::new(crate::CgroupFs::for_mounter()))
+        Ok(Arc::new(_made_in.cgroup_ns().map_or_else(
+            crate::CgroupFs::for_mounter,
+            crate::CgroupFs::in_namespace,
+        )))
     }
     #[cfg(not(feature = "cgroup"))]
     {
@@ -65,17 +75,13 @@ pub(super) fn types() -> TcbVec<FileSystemType> {
             .owned_by(MountOwner::User)
             .alias(),
         FileSystemType::new("ramfs", ramfs).owned_by(MountOwner::User),
-        FileSystemType::new("proc", |_| Ok(Arc::new(crate::procfs::ProcFs)))
-            .owned_by(MountOwner::Pid),
-        FileSystemType::new("procfs", |_| Ok(Arc::new(crate::procfs::ProcFs)))
-            .owned_by(MountOwner::Pid)
-            .alias(),
-        FileSystemType::new("sysfs", |_| Ok(Arc::new(crate::SysFs::new())))
-            .owned_by(MountOwner::Net),
+        FileSystemType::of_namespace("proc", MountOwner::Pid, proc),
+        FileSystemType::of_namespace("procfs", MountOwner::Pid, proc).alias(),
+        FileSystemType::of_net("sysfs", crate::SysFs::for_mount),
         FileSystemType::new("devtmpfs", |_| Ok(Arc::new(crate::DevFs::new()))),
         FileSystemType::new("devfs", |_| Ok(Arc::new(crate::DevFs::new()))).alias(),
-        FileSystemType::new("cgroup2", cgroup).owned_by(MountOwner::Cgroup),
-        FileSystemType::new("cgroup", cgroup).owned_by(MountOwner::Cgroup),
+        FileSystemType::of_namespace("cgroup2", MountOwner::Cgroup, cgroup),
+        FileSystemType::of_namespace("cgroup", MountOwner::Cgroup, cgroup),
         FileSystemType::new("bpf", |_| Ok(Arc::new(crate::bpffs::BpfFs::new())))
             .owned_by(MountOwner::User),
         FileSystemType::new("bpffs", |_| Ok(Arc::new(crate::bpffs::BpfFs::new())))

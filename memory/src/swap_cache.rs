@@ -831,6 +831,35 @@ pub(crate) fn reuse(phys: PhysAddr) -> bool {
     leaving.map(Leaving::finish).is_some()
 }
 
+/// `shmem_add_to_page_cache` and `swap_cache_del_folio`: a file of shared memory, the only
+/// one to name the slot, takes the page. The caller holds the lock of the file, which still
+/// has the entry, and drops the entry afterwards. The page comes back if it has left that
+/// slot meanwhile: what it holds need not be what the slot does.
+pub(crate) fn adopt(page: CachedPage) -> Result<PhysAddr, CachedPage> {
+    let phys = page.phys;
+    let taken = {
+        let mut swap = SWAP.lock();
+        match state_of(&mut swap, phys) {
+            Some((there, _)) if there == page.entry => take_out(&mut swap, there).is_some(),
+            _ => false,
+        }
+    };
+    if !taken {
+        return Err(page);
+    }
+    core::mem::forget(page);
+    // That of the cache. The one of the caller stays.
+    cow::dec_ref(phys);
+    Ok(phys)
+}
+
+/// `swap_cache_get_shadow` and `workingset_test_recent`: whether the page of `entry` went
+/// so lately that it would still be there with a little more memory.
+pub(crate) fn went_lately(entry: SwapPte) -> bool {
+    let (_, shadow) = SWAP.lock().left_behind(entry);
+    shadow != 0 && crate::workingset::is_recent(shadow, false)
+}
+
 /// Take the page at `phys` out of the cache, because its frame is about to be replaced by
 /// one that the cache cannot have. Who has an entry for the slot reads it again.
 pub(crate) fn give_up(phys: PhysAddr) {

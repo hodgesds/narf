@@ -161,6 +161,7 @@ mod tests {
                 queue: 1,
                 hash: t.txhash.hash,
                 account,
+                chosen_ns: 0,
             });
             t.retx_queue.push_back(OutSeg {
                 seq: t.snd_una,

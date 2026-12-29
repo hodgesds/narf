@@ -55,6 +55,69 @@ fn build_manager_worker(
     Ok(())
 }
 
+/// Linux: `proc_pid_readdir` and `proc_self_get_link` go by `proc_pid_ns(sb)`, the PID
+/// namespace that a proc filesystem was mounted in, and not by who reads it. A process
+/// that the namespace does not have finds no `self` there (ENOENT).
+fn smoke_abi_pidns_proc_shows_the_namespace_of_the_mount() -> TestResult {
+    use alloc::string::{String, ToString};
+    use alloc::sync::Arc;
+    use narf_filesystem::procfs::view::ProcFsOf;
+    use narf_filesystem::{DirOps, FsError, FsInstance};
+
+    const INNER_TASK: u64 = 0xD941;
+    const INNER_PID: u64 = 0xD841;
+    /// What readlink(2) gives of `self`.
+    fn own(root: &Arc<dyn DirOps>) -> Result<String, FsError> {
+        let link = root.lookup("self").ok_or(FsError::Unsupported)?;
+        let mut text = [0u8; 24];
+        let len = narf_filesystem::wait_sync(link.read(0, &mut text))?;
+        Ok(String::from_utf8_lossy(&text[..len]).into_owned())
+    }
+    fn lists(root: &Arc<dyn DirOps>, pid: u64) -> bool {
+        let name = pid.to_string();
+        root.iter().any(|entry| entry.name == name.as_str())
+    }
+    with_setup(|| {
+        crate::pid_ns::__test_reset();
+        let result = (|| {
+            register(INNER_TASK, INNER_PID);
+            let inner = crate::pid_ns::unshare_pid_ns(INNER_TASK, INNER_PID);
+            let initial = crate::pid_ns::initial_pid_ns().clone();
+            let [initial, inner] =
+                [initial, inner].map(|ns| ProcFsOf::new(Some(crate::pid_ns::proc_view(ns))).root());
+            let pid = crate::handlers::proc_current_pid();
+            if own(&initial) != Ok(pid.to_string()) || !lists(&initial, INNER_PID) {
+                return Err("proc of the initial namespace does not show it");
+            }
+            if !lists(&inner, 1) || lists(&inner, INNER_PID) {
+                return Err("proc of another namespace does not list that one's processes");
+            }
+            if own(&inner) != Err(FsError::NotFound) || inner.lookup_dir("self").is_some() {
+                return Err("a process that the namespace does not have found itself there");
+            }
+            // The reader leaves the namespace, and the filesystem stays what it is.
+            crate::pid_ns::unshare_pid_ns(FAKE_TASK, pid);
+            if crate::handlers::proc_current_pid() != 1 {
+                return Err("the reader is not in a namespace of its own");
+            }
+            if own(&initial) != Ok(pid.to_string()) || !lists(&initial, INNER_PID) {
+                return Err("proc shows the namespace of the reader, not its own");
+            }
+            if crate::handlers::proc_current_pid() != 1 {
+                return Err("the reader still sees processes as the filesystem does");
+            }
+            Ok(())
+        })();
+        crate::pid_ns::__test_reset();
+        release_all(&[INNER_TASK]);
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/pidns",
+    smoke_abi_pidns_proc_shows_the_namespace_of_the_mount
+);
+
 // ── #11 prlimit64(pid) — Linux kernel/sys.c:1751 `find_task_by_vpid` ──
 //
 // The handler did `let task = if pid == 0 { current } else { pid };`, using the
