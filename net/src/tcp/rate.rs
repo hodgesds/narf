@@ -452,7 +452,11 @@ mod tests {
                 max_frame_descs: 20,
             });
             let account = TxAccount::new(0xfff0_0079, queue);
-            t.tx_bind = Some(TxBinding { queue: 0, account });
+            t.tx_bind = Some(TxBinding {
+                queue: 0,
+                hash: t.txhash.hash,
+                account,
+            });
             let in_device = t.tx_bind.as_ref().map(|bind| bind.account.charge(1054));
             let before = mib::get(0, Mib::AutoCorking);
             t.send_buf.push(&[0; 100]);

@@ -1463,6 +1463,7 @@ fn emit_udp6(
         priority,
         rx_queue: None,
         edt_ns,
+        ..Default::default()
     };
     if crate::xfrm::active()
         && crate::xfrm::output::local_out6(
@@ -1890,6 +1891,7 @@ fn xmit_icmp6(
         priority,
         rx_queue: None,
         edt_ns: 0,
+        ..Default::default()
     };
     let mut send = |next_header, body: &[u8]| {
         let spec = Ipv6FrameSpec {

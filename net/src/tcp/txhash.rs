@@ -135,6 +135,7 @@ fn rethink(t: &mut Tcb) -> bool {
     if t.is_inet6() {
         t.loss.route_stale = true;
     }
+    super::core::may_change_queue(t);
     true
 }
 
@@ -203,6 +204,60 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("net/tcp/txhash", a_timeout_changes_the_transmit_hash);
+
+    /// `netdev_pick_tx`: a connection keeps its transmit queue until its hash is another one
+    /// and nothing of it is in the device (`skb->ooo_okay`).
+    fn a_connection_leaves_its_queue_once_it_is_empty() -> TestResult {
+        use super::super::core::{may_change_queue, TxBinding};
+        use super::super::retransmit::OutSeg;
+        use crate::txq::{TxAccount, TxQueue, TxQueueGeometry};
+        let (here, there) = ([10, 0, 138, 1], [10, 0, 138, 2]);
+        let id = __install_test_tcb(here, 40_433, there, 80, TcpState::Established);
+        let seen = __with_tcb_mut(id, |t| {
+            let queue = TxQueue::new(TxQueueGeometry {
+                ring_len: 256,
+                max_frame_descs: 20,
+            });
+            let account = TxAccount::new(id, queue);
+            let in_device = account.charge(1000);
+            t.tx_bind = Some(TxBinding {
+                queue: 1,
+                hash: t.txhash.hash,
+                account,
+            });
+            t.retx_queue.push_back(OutSeg {
+                seq: t.snd_una,
+                len: 1000,
+                seglen: 1000,
+                sent_at_cycles: narf_scheduler::narf_time::now_cycles(),
+                spread_cycles: 0,
+                retransmitted: false,
+                lost: false,
+                resent: false,
+                sacked: false,
+                flags: 0,
+                delivered: 0,
+                mark: Default::default(),
+            });
+            let mut stays = [false; 3];
+            may_change_queue(t);
+            stays[0] = t.tx_bind.is_some();
+            // Another hash asks for another queue.
+            rethink(t);
+            stays[1] = t.tx_bind.is_some();
+            drop(in_device);
+            may_change_queue(t);
+            stays[2] = t.tx_bind.is_some();
+            stays
+        });
+        remove_tcb(id);
+        kt_assert_eq!(seen, Some([true, true, false]));
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "net/tcp/txhash",
+        a_connection_leaves_its_queue_once_it_is_empty
+    );
 
     /// `tcp_rcv_spurious_retrans`: data that came before changes the hash if its flow label
     /// is not that of the last data, but not while a timeout of our own is repaired, and not

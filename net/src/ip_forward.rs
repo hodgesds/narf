@@ -221,6 +221,7 @@ pub(crate) fn try_forward_from(
         priority: crate::txq::rt_tos2priority(packet[1]),
         rx_queue,
         edt_ns: 0,
+        ..Default::default()
     };
 
     // A packet leaving by the interface it arrived on means the sender chose

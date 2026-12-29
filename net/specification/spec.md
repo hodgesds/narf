@@ -924,8 +924,9 @@ pub fn tx_ring(iface: &Cap<NetIface, Tx>, queue: u16) -> Ring<Frame>;
   (`NetIfaceSnapshot::tx_acquire_on_queue`); an empty bound pool falls back to
   the copy path, never to another queue's pool, so each pool covers exactly
   the frames its own ring holds in flight. Before the binding exists (the
-  handshake and the first data segment) the pool is the queue the driver posts
-  the flow on: on an egress with a transmit-queue contract,
+  handshake and the first data segment) the pool is the queue the frame is
+  posted on: on an egress with a transmit-queue contract that of the
+  connection's transmit hash (`xps::netdev_pick_tx`), or without a hash
   `TxBackpressure::tx_select_queue` of the flow, placed through
   `rss::flow_probe_ipv4` / `rss::flow_probe_ipv6` (the shortest frame whose
   `flow_tuple` is the flow), so the binding then made from the first frame
@@ -3177,7 +3178,8 @@ The protocol-independent half of `SO_TIMESTAMPING` for every socket family
 - `TcpTsMark` / `tcp_ack_tstamp(mark, ttl)` and `TcpOptStats::encode()`
   (`tcp_get_timestamping_opt_stats`, 64-bit layout) serve TCP (§3.7). `Reported` has
   what the statistics say of the packets: when the segment was to leave, by
-  `CLOCK_MONOTONIC`, and the TTL of the ACK in the report about that.
+  `CLOCK_MONOTONIC`, and the TTL of the ACK in the report about that, which
+  within the host is the one that the other socket has (`End::ttl_of_other`).
 - Receive: `sock_recv_timestamp(mode, tsflags, &RxSkbTstamp, data)` and
   `tcp_recv_timestamp(mode, tsflags, sw, hw)` return the control messages
   (`(level, type, data)`) Linux emits, in its order. The receive core holds
@@ -3847,9 +3849,14 @@ With `net.ipv6.fib_multipath_hash_policy` 0 the hash also picks one of several e
 routes (`Flow6::mp_hash`). A timeout that does not end the connection changes the hash
 and looks the route up again, unless `SO_TXREHASH` is 0; `tcpi_rehash` and
 `TcpTimeoutRehash` count that. A peer that sends old data again with another flow label
-has not got the ACKs, so they go another way too (`TcpDuplicateDataRehash`). The transmit
-queue goes by addresses and ports, not by the hash, to be the one that the answers come
-in on.
+has not got the ACKs, so they go another way too (`TcpDuplicateDataRehash`).
+The hash also picks the transmit queue of a connection among those that the device has for
+its priority (`xps::netdev_pick_tx`, `skb_tx_hash`), or among those that XPS names. The
+connection keeps the queue (`Tcb::tx_bind`, `sk_tx_queue_mapping`) until its hash is another
+one, or XPS may name another queue for this CPU, and nothing of it is in the device or
+unacknowledged (`tcp::core::may_change_queue`, `skb->ooo_okay`): so no segment overtakes one
+on another queue. Answers without a socket go by the hash too. A driver without a
+transmit-queue contract chooses by addresses and ports.
 
 What no socket sends has DF, no number and the default TTL or hop limit: a reset
 that answers a segment, with the segment's type of service or traffic class; an ACK
