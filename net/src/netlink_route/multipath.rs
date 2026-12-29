@@ -8,6 +8,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::AtomicBool;
 
 use super::{
     iface_name_for_index_in, next_hop, push_rtattr, rta_align, MutationAuthority, EINVAL, ENODEV,
@@ -168,8 +169,8 @@ pub(super) fn add4(
             gateway: gateway.map(Ipv4Addr),
             weight: asked.weight,
             onlink: asked.onlink,
-            linkdown: dev.no_carrier(),
-            dead: false,
+            linkdown: AtomicBool::new(dev.no_carrier()),
+            dead: AtomicBool::new(false),
             iface,
         });
     }
@@ -346,7 +347,7 @@ pub(super) fn push4(body: &mut Vec<u8>, hops: &[Hop]) {
         let mut flags = 0;
         for (set, flag) in [
             (hop.unusable(), RTNH_F_DEAD),
-            (hop.linkdown, RTNH_F_LINKDOWN),
+            (hop.is_linkdown(), RTNH_F_LINKDOWN),
             (hop.onlink, RTNH_F_ONLINK),
         ] {
             if set {

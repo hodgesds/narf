@@ -195,7 +195,10 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8]) -> b
             let Some((frame, dev)) = filter_packet.get_or_insert_with(|| {
                 let snapshot = narf_net::iface::lookup_in(ns, device)?;
                 let dev = narf_net::raw_sock::NetDev::from_snapshot(&snapshot);
-                let mut frame = alloc::vec![0; narf_net::pkt::ETH_HDR_LEN + bytes.len()];
+                let length = narf_net::pkt::ETH_HDR_LEN + bytes.len();
+                let mut frame = Vec::new();
+                frame.try_reserve_exact(length).ok()?;
+                frame.resize(length, 0);
                 narf_net::pkt::write_eth_header(&mut frame, eth.dst, eth.src, eth.ethertype);
                 frame[narf_net::pkt::ETH_HDR_LEN..].copy_from_slice(bytes);
                 Some((frame, dev))
@@ -234,12 +237,18 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8]) -> b
         } else {
             bytes
         };
+        // `raw_rcv`: dropped where there is no memory for a copy.
+        let mut payload = Vec::new();
+        if payload.try_reserve_exact(kept.len()).is_err() {
+            continue;
+        }
+        payload.extend_from_slice(kept);
         inbox.push_back(DgramPacket {
             peer_unix: None,
             sender_cred: None,
             peer_addr: src,
             peer_port: 0,
-            payload: kept.to_vec(),
+            payload,
             fds: Default::default(),
             _wmem: None,
             inet4_rx: Some(Inet4RxInfo {

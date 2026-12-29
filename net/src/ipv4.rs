@@ -40,7 +40,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::iface;
 use crate::pkt::{
@@ -183,7 +183,7 @@ pub fn bind_address(
         gateway,
         dns: dns_vec,
     };
-    let mut g = BINDINGS.lock();
+    let mut g = lock_with_spare(|| BINDINGS.lock(), 1);
     g.retain(|b| b.iface_name != iface_name);
     g.push(binding);
 }

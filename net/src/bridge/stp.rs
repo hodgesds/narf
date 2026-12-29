@@ -278,7 +278,11 @@ fn arm(deadline: u64) {
 
 /// Run the timers of every bridge that are due.
 pub(super) fn expire() {
-    let ids: Vec<u64> = BRIDGES.lock().iter().map(|b| b.id).collect();
+    let ids: Vec<u64> = narf_lib::sync::snapshot_pre_reserved(
+        || BRIDGES.lock(),
+        |bridges| bridges.len(),
+        |bridges, ids| ids.extend(bridges.iter().map(|b| b.id)),
+    );
     for id in ids {
         with(|b| b.id == id, |stp| stp.run_timers());
     }

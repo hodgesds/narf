@@ -17,9 +17,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::{TcbArc, TcbBox, TcbString, TcbVec};
+use narf_lib::tcb_map::TcbChunks;
 
 use narf_io::pool::DmaPool;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock, Roomy};
 
 use crate::obj_memory::ObjMemory;
 use crate::route::metrics::PacketMetrics;
@@ -324,7 +325,7 @@ pub struct NetIfaceEntry {
     pub allmulti: u32,
     /// `dev->mc` / `dev->uc`: hardware addresses added by `dev_mc_add` /
     /// `dev_uc_add`, each with its reference count.
-    pub hw_addrs: TcbVec<HwAddr>,
+    pub hw_addrs: TcbChunks<HwAddr>,
     /// Linux net-device metadata owned by the control plane rather than by
     /// sysfs.  Values are initialized with `register_netdevice` semantics and
     /// snapshots render this state verbatim.
@@ -408,7 +409,7 @@ pub struct NetIfaceEntry {
     pub(crate) rss_indir_user_size: u32,
     /// Registered VLAN ids (Linux `vlan_info` vid list): `(proto, vid,
     /// refcount)`, see [`vlan_vid_add`].
-    pub(crate) vlan_vids: TcbVec<(u16, u16, u32)>,
+    pub(crate) vlan_vids: TcbChunks<(u16, u16, u32)>,
     /// The offloaded root `mqprio` qdisc and its handle (Linux
     /// `mqprio_sched`), see [`mqprio`].
     pub(crate) mqprio: Option<TcbBox<(crate::nic::Mqprio, u32)>>,
@@ -823,12 +824,11 @@ pub fn vlan_vid_del(name: &str, proto: u16, vid: u16) -> Result<(), i32> {
 /// `vlan_info->vid_list` is the reverse: `__vlan_vid_add` puts each new
 /// VID at its head with `list_add`).
 pub fn vlan_vids(name: &str) -> Vec<(u16, u16)> {
-    IFACES
-        .lock()
-        .as_ref()
-        .and_then(|v| v.iter().find(|e| e.name == name))
-        .map(|e| e.vlan_vids.iter().map(|(p, v, _)| (*p, *v)).collect())
-        .unwrap_or_default()
+    listed_of(
+        |e| e.name == name,
+        |e| &e.vlan_vids,
+        |(proto, vid, _)| (*proto, *vid),
+    )
 }
 
 /// Linux `vlan_get_rx_{c,s}tag_filter_info` / `vlan_drop_rx_*_filter_info`
@@ -1629,12 +1629,23 @@ fn register_inner(
     requested_ifindex: u32,
     claim: Claim,
 ) -> Result<String, (String, i32)> {
-    let _capture = monitor::PUBLISH.lock();
-    // Control capture takes the same PUBLISH -> Registry -> IFACES order.
-    // A new same-name data representation permanently retires its old
-    // control-only proof before that representation becomes observable.
-    let mut typed = crate::registry().inner.lock();
-    let mut g = IFACES.lock();
+    // Made before the locks: programs make any number of devices, and a bank of
+    // counters is as long as there are CPUs.
+    let new_counters = new_rx_counters();
+    let (_capture, mut typed, mut g) = loop {
+        if lock_with_spare(|| IFACES.lock(), 1).spare() == 0 {
+            return Err((String::from(name), narf_lib::errno::ENOBUFS as i32));
+        }
+        let capture = monitor::PUBLISH.lock();
+        // Control capture takes the same PUBLISH -> Registry -> IFACES order.
+        // A new same-name data representation permanently retires its old
+        // control-only proof before that representation becomes observable.
+        let typed = crate::registry().inner.lock();
+        let entries = IFACES.lock();
+        if entries.spare() != 0 {
+            break (capture, typed, entries);
+        }
+    };
     let v = g.get_or_insert_with(TcbVec::new);
     let names::Settled {
         key: name,
@@ -1746,7 +1757,7 @@ fn register_inner(
     let allmulti = old.as_ref().map_or(0, |old| old.allmulti);
     let hw_addrs = old
         .as_ref()
-        .map_or_else(TcbVec::new, |old| old.hw_addrs.clone());
+        .map_or_else(TcbChunks::new, |old| old.hw_addrs.clone());
     v.retain(|i| i.name != name);
     // Each namespace's devices are together, in the order they registered,
     // the initial namespace's first: a listing of one namespace, and its
@@ -1822,7 +1833,7 @@ fn register_inner(
         stats,
         rx_counters: old
             .as_ref()
-            .map_or_else(new_rx_counters, |old| old.rx_counters.clone()),
+            .map_or(new_counters, |old| old.rx_counters.clone()),
         offloads: old
             .as_ref()
             .map_or_else(Default::default, |old| old.offloads),
@@ -1836,7 +1847,7 @@ fn register_inner(
         rss_indir_user_size: old.as_ref().map_or(0, |old| old.rss_indir_user_size),
         vlan_vids: old
             .as_ref()
-            .map_or_else(TcbVec::new, |old| old.vlan_vids.clone()),
+            .map_or_else(TcbChunks::new, |old| old.vlan_vids.clone()),
         mqprio: None,
         software_gro: old.as_ref().is_some_and(|old| old.software_gro),
         // A re-probe preserves any zero-copy TX opt-in (hook + pool + headroom)
@@ -2082,10 +2093,15 @@ pub fn snapshot_counters() -> Vec<IfaceCounterSnapshot> {
 }
 
 pub fn snapshot_counters_in(net_ns_id: u64) -> Vec<IfaceCounterSnapshot> {
-    counters_for_namespace(IFACES.lock().as_deref().unwrap_or_default(), net_ns_id)
+    let counters = counters_for_namespace(IFACES.lock().as_deref().unwrap_or_default(), net_ns_id);
+    counters.into_iter().collect()
 }
 
-fn counters_for_namespace(entries: &[NetIfaceEntry], net_ns_id: u64) -> Vec<IfaceCounterSnapshot> {
+/// In pieces: the devices are locked, and there are as many as programs make.
+fn counters_for_namespace(
+    entries: &[NetIfaceEntry],
+    net_ns_id: u64,
+) -> TcbChunks<IfaceCounterSnapshot> {
     entries
         .iter()
         .filter(|e| e.net_ns_id == net_ns_id)
@@ -2120,7 +2136,8 @@ pub fn proc_dev_counters_in(net_ns_id: u64) -> Vec<IfaceCounterSnapshot> {
             counters.push(IfaceCounterSnapshot::empty(&driver.name));
         }
     }
-    counters
+    drop(g);
+    counters.into_iter().collect()
 }
 
 /// Snapshot every registered interface of the initial network namespace, by
@@ -2132,11 +2149,20 @@ pub fn snapshot_all() -> Vec<NetIfaceSnapshot> {
 /// Every interface of every network namespace, those of the initial one first
 /// (`for_each_net` + `for_each_netdev`, for the netdev notifier replay).
 pub fn snapshot_every_namespace() -> Vec<NetIfaceSnapshot> {
-    IFACES
-        .lock()
-        .as_ref()
-        .map(|v| v.iter().map(snapshot).collect())
-        .unwrap_or_default()
+    snapshot_where(|_| true)
+}
+
+/// The devices for which `wanted` holds, in the order they registered. Room for
+/// them is allocated before the lock over the devices is taken.
+fn snapshot_where(wanted: impl Fn(&NetIfaceEntry) -> bool) -> Vec<NetIfaceSnapshot> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || IFACES.lock(),
+        |devs| devs.iter().flatten().filter(|dev| wanted(dev)).count(),
+        |devs, listed| {
+            let devs = devs.iter().flatten();
+            listed.extend(devs.filter(|dev| wanted(dev)).map(snapshot));
+        },
+    )
 }
 
 /// The network namespace of device `name`; not of a namespace's own `lo`.
@@ -2158,13 +2184,15 @@ pub(crate) fn group_of(name: &str) -> Option<u32> {
 
 /// The names of the devices of namespace `net_ns_id`, without its own `lo`.
 pub(crate) fn names_in(net_ns_id: u64) -> Vec<String> {
-    let g = IFACES.lock();
-    let entries = g.as_deref().unwrap_or(&[]);
-    entries
-        .iter()
-        .filter(|entry| entry.net_ns_id == net_ns_id)
-        .map(|entry| entry.name.clone())
-        .collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || IFACES.lock(),
+        |devs| devs.as_ref().map_or(0, |devs| devs.len()),
+        |devs, names| {
+            let devs = devs.iter().flatten();
+            let here = devs.filter(|entry| entry.net_ns_id == net_ns_id);
+            names.extend(here.map(|entry| entry.name.clone()));
+        },
+    )
 }
 
 /// How many IPv4 addresses namespace `net_ns_id`'s own `lo` has.
@@ -2176,15 +2204,7 @@ pub(crate) fn loopback_addrs_in(net_ns_id: u64) -> usize {
 }
 
 pub fn snapshot_all_in(net_ns_id: u64) -> Vec<NetIfaceSnapshot> {
-    let g = IFACES.lock();
-    let v = match g.as_ref() {
-        Some(v) => v,
-        None => return Vec::new(),
-    };
-    v.iter()
-        .filter(|e| e.net_ns_id == net_ns_id)
-        .map(snapshot)
-        .collect()
+    snapshot_where(|dev| dev.net_ns_id == net_ns_id)
 }
 
 /// Find the first registered interface (Stage-1: there's at most
@@ -2799,17 +2819,28 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
         crate::rps::remove_device(lo.entry.uid);
         net_sysfs_notify(NetSysfsEvent::Removed(&sysfs_key(net_ns_id, "lo")));
     }
-    let _capture = monitor::PUBLISH.lock();
     let mut retired = Vec::new();
-    let moved: Vec<(NetIfaceSnapshot, u32, crate::native_emission::Retirement)> = {
-        let mut interfaces = IFACES.lock();
+    // Room for all its devices, made with the locks free.
+    let mut moved: Vec<(NetIfaceSnapshot, u32, crate::native_emission::Retirement)> = Vec::new();
+    let (_capture, mut interfaces) = loop {
+        let capture = monitor::PUBLISH.lock();
+        let interfaces = IFACES.lock();
+        let devs = interfaces.iter().flatten();
+        let held = devs.filter(|dev| dev.net_ns_id == net_ns_id).count();
+        if held <= moved.capacity() {
+            break (capture, interfaces);
+        }
+        drop(interfaces);
+        drop(capture);
+        moved.reserve(held);
+    };
+    {
         index::forget_namespace(net_ns_id);
         walk::forget_namespace(net_ns_id);
         walk::changed(0, walk::Counted::Devices);
         let Some(entries) = interfaces.as_mut() else {
             return;
         };
-        let mut moved = Vec::new();
         for at in 0..entries.len() {
             if entries[at].net_ns_id != net_ns_id {
                 continue;
@@ -2834,8 +2865,8 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
         }
         by_namespace(entries);
         retired.extend(retired_go_home(entries, net_ns_id));
-        moved
-    };
+    }
+    drop(interfaces);
     for (entry, old_ifindex, _) in &moved {
         crate::arp_cache::remove_interface(&entry.name);
         crate::tcp_stack::neigh_del_timers_on(&entry.name);
@@ -2990,8 +3021,12 @@ pub fn snapshot_by_sysfs_key(key: &str) -> Option<NetIfaceSnapshot> {
 /// others among them.
 pub fn snapshot_for_sysfs() -> Vec<NetIfaceSnapshot> {
     let mut devices = snapshot_every_namespace();
-    let loopbacks = NAMESPACE_LOOPBACKS.lock();
-    devices.extend(loopbacks.values().map(|lo| snapshot(&lo.entry)));
+    let mut loopbacks = narf_lib::sync::snapshot_pre_reserved(
+        || NAMESPACE_LOOPBACKS.lock(),
+        |loopbacks| loopbacks.len(),
+        |loopbacks, listed| listed.extend(loopbacks.values().map(|lo| snapshot(&lo.entry))),
+    );
+    devices.append(&mut loopbacks);
     devices
 }
 
@@ -3166,7 +3201,7 @@ fn namespace_loopback_entry(net_ns_id: u64, uid: DevUid) -> NetIfaceEntry {
         bus_info: String::new(),
         promiscuity: 0,
         allmulti: 0,
-        hw_addrs: TcbVec::new(),
+        hw_addrs: TcbChunks::new(),
         name_assign_type: 2, // NET_NAME_PREDICTABLE
         addr_assign_type: 0,
         dev_id: 0,
@@ -3200,7 +3235,7 @@ fn namespace_loopback_entry(net_ns_id: u64, uid: DevUid) -> NetIfaceEntry {
         driver_hw_features: 0,
         driver_features: 0,
         rss_indir_user_size: 0,
-        vlan_vids: TcbVec::new(),
+        vlan_vids: TcbChunks::new(),
         mqprio: None,
         software_gro: false,
         send_frame: None,
@@ -4693,6 +4728,31 @@ fn with_dev<R>(net_ns_id: u64, ifindex: u32, f: impl FnOnce(&mut NetIfaceEntry) 
     Some(f(entry))
 }
 
+/// `row` of each row of the list that `list` picks of the device `select`. The
+/// buffer is allocated with the registry unlocked.
+fn listed_of<T, U>(
+    select: impl Fn(&NetIfaceEntry) -> bool,
+    list: impl Fn(&NetIfaceEntry) -> &TcbChunks<T>,
+    row: impl Fn(&T) -> U,
+) -> Vec<U> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || IFACES.lock(),
+        |entries| entry_of(entries, &select).map_or(0, |entry| list(entry).len()),
+        |entries, listed| {
+            if let Some(entry) = entry_of(entries, &select) {
+                listed.extend(list(entry).iter().map(&row));
+            }
+        },
+    )
+}
+
+fn entry_of(
+    entries: &Option<TcbVec<NetIfaceEntry>>,
+    select: impl Fn(&NetIfaceEntry) -> bool,
+) -> Option<&NetIfaceEntry> {
+    entries.as_ref()?.iter().find(|entry| select(entry))
+}
+
 /// Install a driver's transmit-queue contract after registration. From then
 /// on TCP offers its data through [`crate::txq::TxBackpressure::try_xmit`]
 /// and waits when a queue is stopped instead of losing the segment.
@@ -4860,7 +4920,7 @@ fn configure(
             promiscuous: proposed.promiscuity != 0
                 || (!c.ops.unicast_filter() && proposed.hw_addrs.iter().any(|a| a.unicast)),
             all_multicast: proposed.allmulti != 0,
-            addresses: proposed.hw_addrs.clone().into(),
+            addresses: proposed.hw_addrs.iter().cloned().collect(),
         })?;
         proposed.mac = c.ops.committed_mac(proposed.mac);
     }
@@ -5055,7 +5115,11 @@ fn dev_rx_mode_count(net_ns_id: u64, ifindex: u32, allmulti: bool, inc: i32) -> 
 /// The hardware addresses on a device's lists (tests and diagnostics).
 #[must_use]
 pub fn dev_hw_addrs(net_ns_id: u64, ifindex: u32) -> Vec<HwAddr> {
-    with_dev(net_ns_id, ifindex, |e| e.hw_addrs.iter().cloned().collect()).unwrap_or_default()
+    listed_of(
+        |e| e.net_ns_id == net_ns_id && e.ifindex == ifindex,
+        |e| &e.hw_addrs,
+        HwAddr::clone,
+    )
 }
 
 /// `dev->promiscuity` / `dev->allmulti` reference counts.
@@ -5849,7 +5913,7 @@ pub fn netdev_rx_handler_register(name: &str, handler: NetdevRxHandler) -> Resul
     if crate::ipvlan::is_ipvlan(name) {
         return Err(22);
     }
-    let mut handlers = RX_HANDLERS.lock();
+    let mut handlers = lock_with_spare(|| RX_HANDLERS.lock(), 1);
     if let Some((_, h)) = handlers.iter().find(|(n, _)| n == name) {
         return if *h as usize == handler as usize {
             Ok(())

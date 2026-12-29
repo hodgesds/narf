@@ -73,11 +73,14 @@ pub(super) fn sockets_in(
         protocol.unwrap_or(u32::MAX),
         u64::MAX,
     );
-    let sockets: Vec<_> = SOCKETS
-        .lock()
-        .range(first..=last)
-        .map(|(_, socket)| socket.clone())
-        .collect();
+    let sockets = narf_lib::sync::snapshot_pre_reserved(
+        || SOCKETS.lock(),
+        |sockets| sockets.range(first..=last).count(),
+        |sockets, listed| {
+            let of_them = sockets.range(first..=last);
+            listed.extend(of_them.map(|(_, socket)| socket.clone()));
+        },
+    );
     sockets
         .into_iter()
         .filter_map(|socket| socket.upgrade())

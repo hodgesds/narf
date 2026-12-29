@@ -52,7 +52,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_capabilities::{Cap, CapType, Grant};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use super::umem::Umem;
 use super::xdp::{UmemSlot, XdpSocket};
@@ -149,7 +149,7 @@ pub fn reserve_native(
     queue: u32,
     socket: Arc<XdpSocket>,
 ) -> Result<(), ClassifyError> {
-    let mut native = NATIVE_QUEUES.lock();
+    let mut native = lock_with_spare(|| NATIVE_QUEUES.lock(), 1);
     if native.iter().any(|(n, q, _)| n == iface && *q == queue)
         || DAEMON_CLAIMS.lock().iter().any(|c| c.iface_name == iface)
         || CLAIMS
@@ -265,7 +265,7 @@ pub fn register_flow(key: FlowKey, socket: Arc<XdpSocket>) -> Result<u32, Classi
         return Err(ClassifyError::AlreadyAttached);
     }
     let seq = CLAIM_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut g = CLAIMS.lock();
+    let mut g = lock_with_spare(|| CLAIMS.lock(), 1);
     if g.iter()
         .any(|c| c.key == key && Arc::ptr_eq(&c.socket, &socket))
     {
@@ -298,7 +298,7 @@ pub fn attach_daemon(iface_name: String, socket: Arc<XdpSocket>) -> Result<(), C
     if native.iter().any(|(n, _, _)| n == &iface_name) {
         return Err(ClassifyError::AlreadyAttached);
     }
-    let mut g = DAEMON_CLAIMS.lock();
+    let mut g = lock_with_spare(|| DAEMON_CLAIMS.lock(), 1);
     if g.iter().any(|c| c.iface_name == iface_name) {
         return Err(ClassifyError::AlreadyAttached);
     }
@@ -367,7 +367,7 @@ pub enum Verdict {
 /// own `rx_irq_enable`-style call; here we just track state so
 /// `is_poll_mode` is queryable and the tests pass.
 pub fn set_poll_mode(iface_name: &str, on: bool) {
-    let mut g = POLL_MODE.lock();
+    let mut g = lock_with_spare(|| POLL_MODE.lock(), 1);
     if let Some((_, b)) = g.iter().find(|(n, _)| n == iface_name) {
         b.store(on, Ordering::Release);
         return;

@@ -23,11 +23,11 @@
 //! keys a single transmitted segment holds share it as two `tcp_tx_timestamp`
 //! calls on one tail skb do (the flags add up, the newer key stays).
 
-use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbQueue;
 
 use super::core::Tcb;
 use crate::sock_tstamp::{
@@ -51,10 +51,10 @@ fn seq_leq(a: u32, b: u32) -> bool {
 #[derive(Debug, Default)]
 pub struct TcpTstamp {
     /// Requests by key, oldest first.
-    marks: VecDeque<TcpTsMark>,
+    marks: TcbQueue<TcpTsMark>,
     /// `(seq, end_seq, skb->tstamp, hwtstamp)` of received segments, in
     /// arrival order.
-    rx: VecDeque<(u32, u32, i64, Option<u64>)>,
+    rx: TcbQueue<(u32, u32, i64, Option<u64>)>,
     /// The socket asked for receive timestamps (`SO_TIMESTAMP*`, or
     /// `SO_TIMESTAMPING` reporting or receive flags): Linux's
     /// `net_enable_timestamp` stamps arrivals only once some socket wants
@@ -179,11 +179,16 @@ pub(crate) fn segment_tstamp(t: &mut Tcb, seq: u32, payload: &[u8], edt_ns: u64)
     st.marks
         .retain(|m| !(seq_leq(seq, m.req.tskey()) && seq_lt(m.req.tskey(), end)));
     let at = first.min(st.marks.len());
+    // Linux clones the skb. Without memory for the bytes the report has none.
+    let mut copy = Vec::new();
+    if copy.try_reserve_exact(payload.len()).is_ok() {
+        copy.extend_from_slice(payload);
+    }
     st.marks.insert(
         at,
         TcpTsMark {
             req: req.clone(),
-            payload: payload.to_vec(),
+            payload: copy,
         },
     );
     (req.wants_tx()).then_some(req)
@@ -192,7 +197,7 @@ pub(crate) fn segment_tstamp(t: &mut Tcb, seq: u32, payload: &[u8], edt_ns: u64)
 /// The requests that an ACK ended, and its TTL or hop limit.
 #[derive(Debug, Default)]
 pub(crate) struct Acked {
-    pub(crate) marks: Vec<TcpTsMark>,
+    pub(crate) marks: TcbQueue<TcpTsMark>,
     ttl: u8,
 }
 
@@ -214,7 +219,7 @@ pub(crate) fn ack_tstamps(t: &mut Tcb, prior_snd_una: u32, snd_una: u32) -> Acke
         let m = st.marks.pop_front().expect("front");
         // `!before(tskey, prior_snd_una) && before(tskey, snd_una)`.
         if !seq_lt(key, prior_snd_una) && m.req.wants_ack() {
-            acked.marks.push(m);
+            acked.marks.push_back(m);
         }
     }
     acked

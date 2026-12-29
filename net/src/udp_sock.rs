@@ -27,13 +27,13 @@
 extern crate alloc;
 
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbQueue;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::iface;
 use crate::local_ports::LocalPorts;
@@ -292,9 +292,9 @@ pub struct UdpSocket {
     pub local: SocketAddrV4,
     /// `Some` = connected mode; RX filters to this peer.
     pub peer: IrqSafeSpinLock<Option<SocketAddrV4>>,
-    pub rx_queue: IrqSafeSpinLock<VecDeque<UdpDatagram>>,
+    pub rx_queue: IrqSafeSpinLock<TcbQueue<UdpDatagram>>,
     /// ICMP error queue (SO_ERROR).
-    pub err_queue: IrqSafeSpinLock<VecDeque<SockError>>,
+    pub err_queue: IrqSafeSpinLock<TcbQueue<SockError>>,
     pub options: IrqSafeSpinLock<UdpOptions>,
     /// `inet->inet_id`: the IP ID counter a connected socket's datagrams
     /// take (`ip_select_ident_segs`), seeded randomly by `udp_connect`.
@@ -310,8 +310,8 @@ impl UdpSocket {
             net_ns_id,
             local,
             peer: IrqSafeSpinLock::new(None),
-            rx_queue: IrqSafeSpinLock::new(VecDeque::new()),
-            err_queue: IrqSafeSpinLock::new(VecDeque::new()),
+            rx_queue: IrqSafeSpinLock::new(TcbQueue::new()),
+            err_queue: IrqSafeSpinLock::new(TcbQueue::new()),
             options: IrqSafeSpinLock::new(options),
             inet_id: AtomicU16::new(0),
             sk_rxhash: AtomicU32::new(0),
@@ -568,10 +568,8 @@ pub fn udp_bind_in(
     };
     let bound = SocketAddrV4::new(local.ip, port);
     let sock = Arc::new(UdpSocket::new(net_ns_id, bound, options));
-    PORTS[port_shard(port)]
-        .entries
-        .lock()
-        .push((port, sock.clone()));
+    let shard = &PORTS[port_shard(port)];
+    lock_with_spare(|| shard.entries.lock(), 1).push((port, sock.clone()));
     Ok(sock)
 }
 
@@ -1205,24 +1203,14 @@ pub fn deliver_in(
     // to this interface OUTRANKS an unbound one — so a wildcard listener
     // does not steal traffic from a socket that asked for this NIC
     // specifically.
-    let mut candidates: Vec<Arc<UdpSocket>> = {
-        PORTS[port_shard(dst_port)]
-            .entries
-            .lock()
-            .iter()
-            .filter(|(p, socket)| {
-                if *p != dst_port || socket.net_ns_id != net_ns_id {
-                    return false;
-                }
-                let bound = socket.options.lock().bind_to_device;
-                // `inet_bound_dev_eq`: an unbound socket matches anything;
-                // a bound one only its own interface. An unknown arrival
-                // interface (0) cannot contradict a binding, so it matches.
-                bound == 0 || in_ifindex == 0 || bound == in_ifindex
-            })
-            .map(|(_, s)| s.clone())
-            .collect()
-    };
+    let mut candidates = on_port(net_ns_id, dst_port);
+    candidates.retain(|socket| {
+        let bound = socket.options.lock().bind_to_device;
+        // `inet_bound_dev_eq`: an unbound socket matches anything;
+        // a bound one only its own interface. An unknown arrival
+        // interface (0) cannot contradict a binding, so it matches.
+        bound == 0 || in_ifindex == 0 || bound == in_ifindex
+    });
     if candidates.len() > 1 {
         // Device-bound sockets first — the `score += 4` above.
         candidates.sort_by_key(|s| u8::from(s.options.lock().bind_to_device == 0));
@@ -1275,6 +1263,20 @@ pub fn deliver_in(
         return;
     }
     q.push_back(dg);
+}
+
+/// The sockets of namespace `net_ns_id` that have `port`, in the order they were
+/// bound. Any number can share one with SO_REUSEPORT.
+fn on_port(net_ns_id: u64, port: u16) -> Vec<Arc<UdpSocket>> {
+    let has_it = |(p, s): &&(u16, Arc<UdpSocket>)| *p == port && s.net_ns_id == net_ns_id;
+    narf_lib::sync::snapshot_pre_reserved(
+        || PORTS[port_shard(port)].entries.lock(),
+        |entries| entries.iter().filter(has_it).count(),
+        |entries, found| {
+            let on_port = entries.iter().filter(has_it);
+            found.extend(on_port.map(|(_, s)| s.clone()));
+        },
+    )
 }
 
 /// Snapshot of one UDP socket's fields-of-interest, used to
@@ -1333,7 +1335,7 @@ pub fn sockets_from(
         let entries = PORTS.get(from.shard)?.entries.lock();
         let first = match from.last {
             0 => 0,
-            last => crate::netlink_dump::behind(&entries, from.index, |(_, socket)| {
+            last => crate::netlink_dump::behind(entries.iter(), from.index, |(_, socket)| {
                 Arc::as_ptr(socket).addr() == last
             }),
         };
@@ -1394,23 +1396,13 @@ pub fn deliver_icmp_error_in(
     orig_src_port: u16,
     err: SockError,
 ) -> bool {
-    let candidates: Vec<Arc<UdpSocket>> = {
-        PORTS[port_shard(orig_src_port)]
-            .entries
-            .lock()
-            .iter()
-            // `__udp4_lib_lookup` matches a wildcard (INADDR_ANY) bind as
-            // well as an exact one; requiring an exact local address meant a
-            // socket bound to 0.0.0.0 never saw its ICMP errors (so never
-            // learned ECONNREFUSED).
-            .filter(|(p, s)| {
-                *p == orig_src_port
-                    && s.net_ns_id == net_ns_id
-                    && (s.local.ip == orig_src_ip || s.local.ip == [0, 0, 0, 0])
-            })
-            .map(|(_, s)| s.clone())
-            .collect()
-    };
+    // `__udp4_lib_lookup` matches a wildcard (INADDR_ANY) bind as
+    // well as an exact one; requiring an exact local address meant a
+    // socket bound to 0.0.0.0 never saw its ICMP errors (so never
+    // learned ECONNREFUSED).
+    let candidates = on_port(net_ns_id, orig_src_port)
+        .into_iter()
+        .filter(|s| s.local.ip == orig_src_ip || s.local.ip == [0, 0, 0, 0]);
     let mut accepts_pmtu = false;
     for sock in candidates {
         sock.err_queue.lock().push_back(err.clone());

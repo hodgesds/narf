@@ -434,7 +434,7 @@ impl SocketFile {
             local_addr: addr,
             local_port: port,
             local_scope_id: scope_id,
-            inbox: VecDeque::new(),
+            inbox: TcbQueue::new(),
             peer: None,
             addr_locked: addr != UNSPEC,
             port_locked,
@@ -1267,7 +1267,7 @@ impl SocketFile {
                     dev: egress,
                 })
             } else {
-                Vec::new()
+                TcbChunks::new()
             };
             for t in targets {
                 enqueue6_local(
@@ -1541,7 +1541,7 @@ pub(super) fn deliver_wire(
         }
         copies6(&arrival)
     } else {
-        Vec::from_iter(lookup6(&arrival, Some((meta, payload))))
+        TcbChunks::from_iter(lookup6(&arrival, Some((meta, payload))))
     };
     for target in &targets {
         target.udp_save_rxhash();

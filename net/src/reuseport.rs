@@ -16,7 +16,7 @@ use core::net::IpAddr;
 use core::sync::atomic::{AtomicI64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::cbpf;
 use crate::ip_output::{siphash24, OnceKey};
@@ -38,7 +38,7 @@ struct Member {
 
 #[derive(Debug, Default)]
 struct State {
-    members: TcbVec<Member>,
+    members: TcbChunks<Member>,
     program: Option<received::Installed>,
     has_conns: bool,
 }
@@ -132,14 +132,15 @@ impl Group {
 }
 
 /// `reuseport_select_sock_by_hash`.
-fn by_hash(members: &[Member], hash: u32, cpu: i32) -> Option<u64> {
+fn by_hash(members: &TcbChunks<Member>, hash: u32, cpu: i32) -> Option<u64> {
     let count = members.len();
     // `reciprocal_scale`.
     let start = ((u64::from(hash) * count as u64) >> 32) as usize;
     let any_cpu = members.iter().all(|member| member.incoming_cpu < 0);
-    let mut open = members[start..]
+    let mut open = members
         .iter()
-        .chain(&members[..start])
+        .skip(start)
+        .chain(members.iter().take(start))
         .filter(|member| !member.connected);
     let first = open.clone().next()?;
     if any_cpu {
@@ -309,10 +310,11 @@ pub struct Candidate<T> {
 /// if there is none of those on any (`__inet_lookup_listener`,
 /// `__udp4_lib_lookup`).
 pub fn lookup<T: Clone>(
-    mut sockets: Vec<Candidate<T>>,
+    sockets: impl IntoIterator<Item = Candidate<T>>,
     hash: u32,
     packet: Option<&Packet<'_>>,
 ) -> Option<T> {
+    let mut sockets: Vec<_> = sockets.into_iter().collect();
     sockets.sort_by_key(|socket| core::cmp::Reverse((socket.exact, socket.place)));
     let exact = sockets.iter().take_while(|socket| socket.exact).count();
     let (exact, any) = sockets.split_at(exact);
@@ -413,16 +415,17 @@ mod tests {
         group.add(3, -1);
         group.remove(1);
         kt_assert_eq!([pick(0), pick(HALF)], [Some(3), Some(2)]);
-        let members = |cpus: [i32; 3]| {
-            [0, 1, 2].map(|key| Member {
+        let members = |cpus: [i32; 3]| -> TcbChunks<Member> {
+            let member = |key| Member {
                 key: key as u64,
                 incoming_cpu: cpus[key],
                 connected: false,
-            })
+            };
+            (0..3).map(member).collect()
         };
         kt_assert_eq!(by_hash(&members([-1, 5, 7]), 0, 7), Some(2));
         kt_assert_eq!(by_hash(&members([-1, 5, 7]), 0, 6), Some(0));
-        kt_assert_eq!(by_hash(&[], 0, 0), None);
+        kt_assert_eq!(by_hash(&TcbChunks::new(), 0, 0), None);
         TestResult::Pass
     }
     kernel_test_in!("net/reuseport", a_group_shares_flows_by_hash);

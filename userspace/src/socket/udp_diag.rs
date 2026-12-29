@@ -16,18 +16,14 @@ pub(super) type Bound = Vec<(UserUdpPlace, Arc<SocketFile>)>;
 
 /// The next few sockets of namespace `net_ns_id` behind `from` in the table `map`,
 /// in the order of their ports; none when there are no more.
-pub(super) fn next_of(
-    map: &BTreeMap<(u64, u16), Vec<Arc<SocketFile>>>,
-    net_ns_id: u64,
-    from: UserUdpPlace,
-) -> Bound {
+pub(super) fn next_of(map: &udp_demux::DgramMap, net_ns_id: u64, from: UserUdpPlace) -> Bound {
     /// So many are taken with the lock over the table held.
     const TAKEN: usize = 32;
     let mut taken = Vec::new();
     for (&(_, port), sockets) in map.range((net_ns_id, from.port)..=(net_ns_id, u16::MAX)) {
         let mut first = 0;
         if port == from.port && from.inode != 0 {
-            first = narf_net::netlink_dump::behind(sockets, from.index, |socket| {
+            first = narf_net::netlink_dump::behind(sockets.iter(), from.index, |socket| {
                 socket.inode.ino == from.inode
             });
         }

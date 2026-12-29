@@ -304,7 +304,11 @@ fn deliver_as(
     body: &[u8],
     sum_is_right: bool,
 ) {
-    let socks: Vec<Arc<IrqSafeSpinLock<Sock>>> = SOCKS.lock().values().cloned().collect();
+    let socks: Vec<Arc<IrqSafeSpinLock<Sock>>> = narf_lib::sync::snapshot_pre_reserved(
+        || SOCKS.lock(),
+        |socks| socks.len(),
+        |socks, all| all.extend(socks.values().cloned()),
+    );
     let msg = Icmp6Msg {
         src_ip: rx.src,
         dst_ip: rx.dst,
