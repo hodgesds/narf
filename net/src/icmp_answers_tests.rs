@@ -435,3 +435,27 @@ fn a_port_that_nobody_has_is_told_of() -> TestResult {
     })
 }
 kernel_test_in!("net/icmp", a_port_that_nobody_has_is_told_of);
+
+/// `icmpv4_xrlim_allow`: a sender hears of six such packets at once and of no more until
+/// `icmp_ratelimit` has passed, and of all where that is 0.
+fn a_sender_hears_of_six_packets_at_once() -> TestResult {
+    use narf_lib::sysctl::ipv4_net::{self as sysctl, NetKey};
+    const NET: u64 = 0x7636_01f8;
+    const DEV: &str = "icmpans-x";
+    on_a_host(NET, DEV, || {
+        let told = |ms| {
+            sysctl::set(NET, NetKey::IcmpRatelimit, ms);
+            let told = (0..9).filter(|_| {
+                arrives(DEV, OWN, 253, &[], b"unknown.");
+                answer().is_some()
+            });
+            told.count()
+        };
+        // No time passes for a token of an hour.
+        if (told(3_600_000), told(0)) != (6, 9) {
+            return Err("a sender does not hear of six packets and no more");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/icmp", a_sender_hears_of_six_packets_at_once);
