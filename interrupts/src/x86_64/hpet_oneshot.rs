@@ -264,10 +264,9 @@ pub unsafe fn arm_oneshot(deadline_ticks: u64, handler: fn()) -> Result<(), Hpet
         }
     };
 
-    // Route the line through the IOAPIC. HPET drives the line
-    // active-high (HPET spec §2.3.5; ACPI doesn't define an MADT
-    // override for HPET so this is the hardware default), level or
-    // edge by GSI.
+    // Route the line through the IOAPIC: edge-triggered on a legacy
+    // pin, level-triggered and active-low from 16 up. ACPI defines no
+    // MADT override for the HPET.
     // SAFETY: vector freshly allocated; handler installed above;
     // dest_apic from a checksummed MADT entry.
     // SAFETY: Valid memory or trusted environment

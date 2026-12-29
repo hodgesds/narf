@@ -153,10 +153,12 @@ pub(crate) const fn needs_hpet_broadcast(oneshot_lapic: bool, arat: bool) -> boo
 
 /// IOAPIC polarity and trigger flags for an HPET comparator on `gsi`,
 /// matching the trigger mode [`narf_time::hpet::gsi_is_level`] gives the
-/// comparator.
+/// comparator. A level line is active-low, as Linux `hpet_timer_set_irq`
+/// registers it (`ACPI_LEVEL_SENSITIVE`, `ACPI_ACTIVE_LOW`): taken as
+/// active-high, the line of a quiet comparator would read as asserted.
 pub(super) const fn route_flags(gsi: u8) -> u32 {
     if narf_time::hpet::gsi_is_level(gsi) {
-        ioapic::POLARITY_HIGH | ioapic::TRIGGER_LEVEL
+        ioapic::POLARITY_LOW | ioapic::TRIGGER_LEVEL
     } else {
         ioapic::POLARITY_HIGH | ioapic::TRIGGER_EDGE
     }
@@ -320,14 +322,15 @@ fn arm_hpet(deadline_cycles: u64) {
     }
 }
 
-/// Synchronous IRQ handler installed against our IDT vector. On a level
-/// line an interrupt with comparator 0's status clear is another device's:
-/// `IrqStatus::None` lets the unhandled-interrupt detector see it (Linux
-/// `hpet_interrupt` for `HPET_SHARED_IRQ`). An event is not lost when another
+/// Synchronous IRQ handler installed against our IDT vector. An interrupt
+/// while the broadcast is off, or on a level line with comparator 0's status
+/// clear, is another device's: `IrqStatus::None` lets the
+/// unhandled-interrupt detector see it (Linux `hpet_interrupt` for
+/// `HPET_SHARED_IRQ`). An event is not lost when another
 /// CPU reprograms the comparator, clearing the status, before the interrupt
 /// is taken: [`broadcast_program`] picks the earliest event of every CPU.
 fn pump_irq() -> crate::IrqStatus {
-    if !STATE.initialised.load(Ordering::Acquire) {
+    if !STATE.initialised.load(Ordering::Acquire) || !USE_HPET_FALLBACK.load(Ordering::Acquire) {
         return crate::IrqStatus::None;
     }
     let level = !STATE.fsb.load(Ordering::Acquire)
