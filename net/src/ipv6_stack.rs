@@ -776,7 +776,9 @@ pub struct Udp6TxOpts {
     /// The hop limit is that of the device instead of the one that was given
     /// (`ip6_sk_dst_hoplimit` without `IPV6_UNICAST_HOPS`).
     pub device_hop_limit: bool,
-    /// Whether the datagram is given a flow label.
+    /// The flow label that the send names, or 0.
+    pub flow_label: u32,
+    /// Whether the datagram is given a flow label, if that is 0.
     pub auto_label: flowlabel::Auto,
 }
 
@@ -1246,7 +1248,7 @@ pub fn send_udp_tstamped(
     let hop_limit = if hop_limit == 0 { 64 } else { hop_limit };
     let flowinfo = flowlabel::complete(
         net_ns_id,
-        u32::from(traffic_class) << 20,
+        (u32::from(traffic_class) << 20) | (tx.flow_label & flowlabel::MASK),
         tx.auto_label,
         (&source, &destination),
         NEXT_HEADER_UDP,
@@ -3129,8 +3131,23 @@ fn dispatch_l4(net_ns_id: u64, iface: &str, at: usize, err_ctx: Icmp6ErrorCtx<'_
         ttl: ip.hop_limit,
         tos: ip.traffic_class,
         flow_label: ip.flow_label,
+        options: Default::default(),
     };
     let (proto, l4) = (whole[err_ctx.nhoff], whole.get(at..).unwrap_or_default());
+    // Before the transport looks at it.
+    let raw = proto != NEXT_HEADER_ICMPV6
+        && crate::ipv6::raw6::may_have_sockets(proto)
+        && crate::ipv6::raw6::deliver(&crate::ipv6::raw6::Arrived {
+            net_ns_id,
+            ifindex: crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0),
+            protocol: proto,
+            src: src_ip,
+            dst: dst_ip,
+            hop_limit: ip.hop_limit,
+            traffic_class: ip.traffic_class,
+            flow_label: ip.flow_label,
+            payload: l4,
+        });
     // IPsec: ESP / AH / ESP-in-UDP, and the inbound policy check.
     if crate::xfrm::active() {
         let packet = err_ctx.invoking;
@@ -3159,7 +3176,7 @@ fn dispatch_l4(net_ns_id: u64, iface: &str, at: usize, err_ctx: Icmp6ErrorCtx<'_
         mib::of(net_ns_id, iface).ip(Ip6::InDiscards, 1);
         return false;
     }
-    let what = if known {
+    let what = if known || raw {
         Ip6::InDelivers
     } else {
         Ip6::InUnknownProtos
@@ -3186,6 +3203,7 @@ fn dispatch_l4(net_ns_id: u64, iface: &str, at: usize, err_ctx: Icmp6ErrorCtx<'_
         exthdrs::NEXTHDR_NONE => true,
         // `xfrm6_rcv` without any state.
         IPPROTO_ESP | IPPROTO_AH | IPPROTO_COMP => false,
+        _ if raw => true,
         _ => {
             // `ICMPV6_UNK_NEXTHDR`.
             let kind = Icmp6ErrorKind::ParameterProblem(1, err_ctx.nhoff as u32);

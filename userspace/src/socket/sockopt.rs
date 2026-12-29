@@ -309,6 +309,8 @@ pub struct SockOptExt {
     pub ipv6_repflow: bool,
     /// `np->ipv6_fl_list` (`IPV6_FLOWLABEL_MGR`).
     pub ipv6_flow_labels: narf_net::ipv6::flowlabel::Held,
+    /// `np->flow_label`: what `connect` named with `IPV6_FLOWINFO_SEND`, 0 for none.
+    pub ipv6_flow_label: u32,
     pub ipv6_minhopcount: i32,
     pub ipv6_router_alert: bool,
     pub ipv6_router_alert_isolate: bool,
@@ -419,6 +421,7 @@ impl Default for SockOptExt {
             ipv6_autoflowlabel: None,
             ipv6_repflow: false,
             ipv6_flow_labels: narf_net::ipv6::flowlabel::Held::default(),
+            ipv6_flow_label: 0,
             ipv6_minhopcount: 0,
             ipv6_router_alert: false,
             ipv6_router_alert_isolate: false,

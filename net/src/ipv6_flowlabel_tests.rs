@@ -336,3 +336,29 @@ fn requests_have_their_layout() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/ipv6_flowlabel", requests_have_their_layout);
+
+/// `fl6_sock_lookup`, `ip6_make_flowlabel`: the label that a send names is that of the packet,
+/// whatever `auto_flowlabels` says.
+fn a_send_may_name_its_label() -> TestResult {
+    const NAME: &str = "v6label-own";
+    with_net(0x7636_0107, &[NAME], |net| {
+        for mode in [0, 1, 3] {
+            sysctl::set(net, NetKey::AutoFlowlabels, mode);
+            let options = Udp6TxOpts {
+                flow_label: 0x12345,
+                ..Default::default()
+            };
+            let (from, to) = (Some(global(0, 1)), global(0, 2));
+            let class = 0x20;
+            let _ = ipv6_stack::send_udp(
+                net, from, 1000, to, 9, b"narf", 0, 64, class, None, 0, false, options,
+            );
+            let labels: Vec<u32> = sent().iter().map(|p| flowinfo(p)).collect();
+            if labels != [0x0201_2345] {
+                return Err("a datagram has not the label that its send names");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_flowlabel", a_send_may_name_its_label);

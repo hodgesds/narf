@@ -5,6 +5,9 @@
 //! Linux IPv4 raw ICMP and UDP send and local input (net/ipv4/raw.c).
 use super::*;
 
+use narf_net::ip_options::RxOptions;
+use narf_net::pkt::EthHeader;
+
 impl SocketFile {
     pub(super) fn send_raw_ipv4(
         &self,
@@ -86,14 +89,38 @@ pub(super) fn has_sender(ns: u64, protocol: u8, own: [u8; 4], peer: [u8; 4], dif
 
 /// raw_local_deliver → raw_v4_input. Match every receiver, including the
 /// sender on a local route. Remote transmits never enter this input path.
-pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, bytes: &[u8]) {
+/// Returns whether the packet is for a socket, which may have no room for it.
+pub(super) fn deliver(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8]) -> bool {
+    receive(ns, device, eth, bytes, false)
+}
+
+/// `ip_call_ra_chain`: whether a raw socket of `protocol` asks for the packets with a Router
+/// Alert that `device` passes on, and if there is a `packet`, the sockets get it.
+pub(super) fn on_alert(ns: u64, device: &str, protocol: u8, packet: Option<&[u8]>) -> bool {
+    let Some(packet) = packet else {
+        let ifindex = narf_net::iface::ifindex_of(device).unwrap_or(0);
+        return proc_sockets::raw_sockets_in(ns, u32::from(protocol)).any(|socket| {
+            let opts = socket.options.lock();
+            opts.ext.ip_router_alert
+                && (opts.bindtodevice_index == 0 || opts.bindtodevice_index == ifindex)
+        });
+    };
+    let eth = EthHeader {
+        dst: [0; 6],
+        src: [0; 6],
+        ethertype: narf_net::pkt::ETHERTYPE_IPV4,
+    };
+    receive(ns, device, &eth, packet, true)
+}
+
+/// The packet `bytes` goes to the raw sockets that it is for, or with `alert` to those that
+/// ask for the packets of others with a Router Alert.
+fn receive(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8], alert: bool) -> bool {
     let Some((ip, payload)) = narf_net::pkt::parse_ipv4(bytes) else {
-        return;
+        return false;
     };
     let is_icmp = ip.protocol == narf_net::pkt::IP_PROTO_ICMP;
-    if is_icmp && payload.len() < 8 {
-        return;
-    }
+    let mut wanted = false;
     let ifindex = narf_net::iface::ifindex_of(device).unwrap_or(0);
     let src = u32::from_be_bytes(ip.src_ip);
     let dst = u32::from_be_bytes(ip.dst_ip);
@@ -104,6 +131,9 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, byt
         let (limit, filter) = {
             let opts = socket.options.lock();
             if opts.bindtodevice_index != 0 && opts.bindtodevice_index != ifindex {
+                continue;
+            }
+            if alert && !opts.ext.ip_router_alert {
                 continue;
             }
             (opts.rcvbuf as usize, opts.sk_filter())
@@ -120,11 +150,16 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, byt
         else {
             continue;
         };
-        if (*local_addr != 0 && *local_addr != dst)
-            || peer.is_some_and(|(peer, _)| peer != src)
-            || *rx_bytes >= limit
-            || (is_icmp && payload[0] < 32 && *icmp_filter & (1u32 << payload[0]) != 0)
-        {
+        let for_socket =
+            (*local_addr == 0 || *local_addr == dst) && peer.is_none_or(|(peer, _)| peer == src);
+        if !alert && !for_socket {
+            continue;
+        }
+        wanted = true;
+        // `icmp_filter`: a message without a whole header is for nobody.
+        let filtered =
+            || payload.len() < 8 || payload[0] < 32 && *icmp_filter & (1u32 << payload[0]) != 0;
+        if *rx_bytes >= limit || (is_icmp && !alert && filtered()) {
             continue;
         }
         let kept = if let Some(filter) = filter {
@@ -185,6 +220,7 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, byt
                 spec_dst: dst,
                 ttl: bytes[8],
                 tos: bytes[1],
+                options: RxOptions::new(ip.src_ip, narf_net::ip_options::of(bytes)),
                 gso_size: 0,
                 tstamp_ns: rx_tstamp_now_ns(),
                 hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),
@@ -200,6 +236,7 @@ pub(super) fn deliver(ns: u64, device: &str, eth: &narf_net::pkt::EthHeader, byt
     if delivered {
         narf_net::readiness::notify(0);
     }
+    wanted
 }
 
 /// `raw_err`: a redirect about a packet of a raw socket is one about a packet that this host

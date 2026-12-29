@@ -608,6 +608,11 @@ impl SocketFile {
             }
             return self.inet6_dgram_connect4((u32::from_be_bytes(v4), peer.1));
         }
+        // `ip6_datagram_dst_update`.
+        let flow_label = match self.label_named_by(addr) {
+            Ok(label) => label,
+            Err(e) => return SocketOpResult::Err(e),
+        };
         let ns = self.net_ns_id();
         let (src_addr, src_scope, new_bound_dev) = {
             let needs_scope = narf_net::ipv6::addrs::scope_of(&peer.0)
@@ -651,6 +656,7 @@ impl SocketFile {
             self.options.lock().bindtodevice_index = dev;
             self.update_bind();
         }
+        self.options.lock().ext.ipv6_flow_label = flow_label;
         if let SocketState::Inet6Dgram {
             local_addr,
             local_scope_id,
@@ -938,6 +944,14 @@ impl SocketFile {
             let dest = (u32::from_be_bytes(v4), dest.1);
             return self.udp6_sendmsg4(buf, flags, dest, cmsg);
         }
+        // `fl6->flowlabel`: of the address, or without one that of the connection.
+        let named = addr.filter(|a| a.family != AF_UNSPEC);
+        let connected_label = self.options.lock().ext.ipv6_flow_label;
+        let flow_label = match named.map(|a| self.label_named_by(a)) {
+            Some(Ok(label)) => label,
+            Some(Err(e)) => return SocketOpResult::Err(e),
+            None => connected_label,
+        };
         if buf.len() > 65_527 {
             return SocketOpResult::Err(SockError::MsgSize);
         }
@@ -1000,6 +1014,7 @@ impl SocketFile {
                 src_override,
                 route_src,
                 edt_ns,
+                flow_label,
             );
         }
         let options = self.options.lock().clone();
@@ -1050,6 +1065,7 @@ impl SocketFile {
                     uid: self.sk_uid,
                     prefs: options.ext.ipv6_srcprefs,
                     device_hop_limit: hop_limit < 0,
+                    flow_label,
                     auto_label: options.ext.ipv6_autoflowlabel.into(),
                 },
                 tstamp.clone(),
@@ -1213,6 +1229,7 @@ impl SocketFile {
         src_override: Option<[u8; 16]>,
         route_src: [u8; 16],
         edt_ns: u64,
+        flow_label: u32,
     ) -> SocketOpResult {
         let ns = self.net_ns_id();
         let options = self.options.lock().clone();
@@ -1334,6 +1351,7 @@ impl SocketFile {
                 uid: self.sk_uid,
                 prefs: options.ext.ipv6_srcprefs,
                 device_hop_limit: false,
+                flow_label,
                 auto_label: options.ext.ipv6_autoflowlabel.into(),
             },
             tstamp,

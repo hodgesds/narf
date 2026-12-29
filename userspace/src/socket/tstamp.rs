@@ -522,6 +522,7 @@ fn inet4_rx_of(skb: &TstampSkb) -> Option<([u8; 4], super::Inet4RxInfo)> {
         spec_dst: 0,
         ttl: iph[8],
         tos: iph[1],
+        options: Default::default(),
         gso_size: 0,
         tstamp_ns: 0,
         hwtstamp_ns: None,

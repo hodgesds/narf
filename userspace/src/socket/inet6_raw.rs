@@ -151,3 +151,65 @@ impl SocketFile {
         }
     }
 }
+
+/// `ipv6_raw_deliver`, `rawv6_rcv`: the payload of a packet goes to every raw socket of its
+/// protocol that it is for. Returns whether there is one, which may have no room for it.
+pub(super) fn deliver(packet: &narf_net::ipv6::raw6::Arrived<'_>) -> bool {
+    let protocol = u32::from(packet.protocol);
+    let link_local = packet.src[0] == 0xfe && packet.src[1] & 0xc0 == 0x80;
+    let mut wanted = false;
+    for socket in super::proc_sockets::raw6_sockets_in(packet.net_ns_id, protocol) {
+        let (limit, bound) = {
+            let options = socket.options.lock();
+            (options.rcvbuf as usize, options.bindtodevice_index)
+        };
+        if bound != 0 && bound != packet.ifindex {
+            continue;
+        }
+        let mut state = socket.state.lock();
+        let SocketState::Inet6Raw {
+            local_addr,
+            peer,
+            inbox,
+            rx_bytes,
+            ..
+        } = &mut *state
+        else {
+            continue;
+        };
+        if (*local_addr != [0; 16] && *local_addr != packet.dst)
+            || peer.is_some_and(|(peer, _)| peer != packet.src)
+        {
+            continue;
+        }
+        wanted = true;
+        if *rx_bytes >= limit {
+            continue;
+        }
+        *rx_bytes += packet.payload.len() + narf_net::raw_sock::SKB_TRUESIZE_OVERHEAD;
+        inbox.push_back(super::DgramPacket6 {
+            peer_addr: packet.src,
+            peer_port: 0,
+            dport: 0,
+            scope_id: if link_local { packet.ifindex } else { 0 },
+            ifindex: packet.ifindex,
+            destination: packet.dst,
+            hop_limit: i32::from(packet.hop_limit),
+            traffic_class: packet.traffic_class,
+            flow_label: packet.flow_label,
+            payload: packet.payload.to_vec(),
+            gso_size: 0,
+            tstamp_ns: super::rx_tstamp_now_ns(),
+            hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),
+            pkt_len: 0,
+            inet4_rx: None,
+        });
+        socket.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
+        drop(state);
+        socket.dgram_readiness.notify(narf_filesystem::POLL_IN);
+    }
+    if wanted {
+        narf_net::readiness::notify(0);
+    }
+    wanted
+}

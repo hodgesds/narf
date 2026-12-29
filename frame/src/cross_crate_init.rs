@@ -926,14 +926,22 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
     let frag = narf_net::ip_output::frag_stats_in(net_ns_id);
     let mem = narf_net::sk_mem::mib_in(net_ns_id);
     let (icmp_global, icmp_host) = narf_net::icmp_limit::refused_in(net_ns_id);
+    let icmp = narf_net::icmp_mib::snapshot_in(net_ns_id);
     let mut tcp_ext = narf_net::tcp::mib::snapshot(net_ns_id);
     tcp_ext.extend(mem.tcp_ext());
     narf_filesystem::procfs::net::SnmpMib {
         udp_in_errors: mem.udp4.rcvbuf + mem.udp4.mem,
         udp_rcvbuf_errors: mem.udp4.rcvbuf,
         udp_mem_errors: mem.udp4.mem,
+        icmp_in_msgs: icmp.in_msgs,
+        icmp_in_errors: icmp.in_errors,
+        icmp_in_csum_errors: icmp.in_csum_errors,
+        icmp_out_msgs: icmp.out_msgs,
+        icmp_out_errors: icmp.out_errors,
+        icmp_types: icmp.types,
         icmp_out_rate_limit_global: icmp_global,
         icmp_out_rate_limit_host: icmp_host,
+        ip_in_unknown_protos: narf_net::ip_unknown::count_in(net_ns_id),
         ip_reasm_timeout: reasm.timeout,
         ip_reasm_reqds: reasm.reqds,
         ip_reasm_oks: reasm.oks,

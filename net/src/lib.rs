@@ -91,6 +91,8 @@ pub fn release_network_namespace(net_ns_id: u64) {
     raw_sock::remove_namespace(net_ns_id);
     icmp_sock::remove_namespace(net_ns_id);
     icmp_limit::remove_namespace(net_ns_id);
+    icmp_mib::remove_namespace(net_ns_id);
+    ip_unknown::remove_namespace(net_ns_id);
     ip_fragment::remove_namespace(net_ns_id);
     sk_mem::remove_namespace(net_ns_id);
     ip_output::remove_namespace(net_ns_id);
@@ -146,9 +148,13 @@ pub mod gro;
 pub mod gso;
 pub mod http;
 pub mod http2;
+#[cfg(any(test, feature = "kernel-test"))]
+mod icmp_answers_tests;
 mod icmp_ext4;
 pub mod icmp_limit;
+pub mod icmp_mib;
 pub mod icmp_probe;
+mod icmp_reply;
 pub mod icmp_sock;
 pub mod iface;
 pub mod ifaddr;
@@ -156,8 +162,10 @@ pub mod ip_forward;
 pub mod ip_fragment;
 mod ip_input_rules;
 pub mod ip_local;
+pub mod ip_options;
 pub mod ip_output;
 mod ip_srr;
+pub mod ip_unknown;
 #[cfg(any(test, feature = "kernel-test"))]
 mod ip_ways_tests;
 pub mod ipv4;

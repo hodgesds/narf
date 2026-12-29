@@ -18,9 +18,19 @@ impl SocketFile {
             if self.kind != SOCK_RAW || self.protocol == IPPROTO_RAW {
                 return Some(EINVAL_R);
             }
-            // LINUX-GAP: ip_ra_control — recorded; router-alert packets are
-            // not queued to the socket.
-            self.options.lock().ext.ip_router_alert = on;
+            let mut o = self.options.lock();
+            if o.ext.ip_router_alert == on {
+                let errno = if on {
+                    errno::EADDRINUSE
+                } else {
+                    errno::ENOBUFS
+                };
+                return Some(SocketOpResult::Err(SockError::from_stack(errno as i32)));
+            }
+            o.ext.ip_router_alert = on;
+            if on {
+                narf_net::icmp_sock::raw::install_alert_hook(crate::socket::inet_raw::on_alert);
+            }
             return Some(OK);
         }
         if (MRT_BASE..=MRT_MAX).contains(&name) {

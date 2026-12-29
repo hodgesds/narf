@@ -470,6 +470,7 @@ fn smoke_e2e_udp_send_recv_loopback() -> TestResult {
             ttl: 64,
             tos: 0,
             flow_label: 0,
+            options: Default::default(),
         },
     );
 
@@ -1136,6 +1137,7 @@ fn smoke_e2e_udp_reuseport_load_balance() -> TestResult {
                 ttl: 64,
                 tos: 0,
                 flow_label: 0,
+                options: Default::default(),
             },
         );
     }
@@ -1839,7 +1841,7 @@ kernel_test_in!("net/e2e", smoke_wave47_arp_request_routes_via_for_dst);
 // pings kept answering. The procfs-side smoke only proved write-then-read,
 // which is true of any unenforced knob. These cases assert at the datapath
 // instead — a reply frame is or is not emitted — so they fail if the checks
-// in `handle_echo_request` are removed.
+// in `icmp_reply` are removed.
 //
 // Linux refs: `icmp_echo()` and `icmp_rcv()` in net/ipv4/icmp.c.
 
@@ -1916,14 +1918,15 @@ kernel_test_in!("net/icmp", smoke_icmp_echo_answered_by_default);
 
 // net.ipv4.icmp_echo_ignore_all = 1 → no reply.
 fn smoke_icmp_echo_ignore_all_suppresses_reply() -> TestResult {
+    use narf_lib::sysctl::ipv4_net::{self, NetKey};
     full_reset(ICMP_IFACE, ICMP_LOCAL_IP, ICMP_GW);
     narf_lib::sysctl::ipv4::__reset_for_test();
 
-    narf_lib::sysctl::ipv4::ICMP_ECHO_IGNORE_ALL.store(1, Ordering::Relaxed);
+    ipv4_net::set(0, NetKey::IcmpEchoIgnoreAll, 1);
     let answered_when_ignoring = echo_request_answered(ICMP_LOCAL_IP, 2);
 
     // And the knob is not a one-way latch: clearing it restores replies.
-    narf_lib::sysctl::ipv4::ICMP_ECHO_IGNORE_ALL.store(0, Ordering::Relaxed);
+    ipv4_net::set(0, NetKey::IcmpEchoIgnoreAll, 0);
     let answered_after_clear = echo_request_answered(ICMP_LOCAL_IP, 3);
 
     narf_lib::sysctl::ipv4::__reset_for_test();
@@ -1942,6 +1945,7 @@ kernel_test_in!("net/icmp", smoke_icmp_echo_ignore_all_suppresses_reply);
 // broadcast must go unanswered on a freshly-booted stack — this is the
 // Smurf-amplification guard. Setting it to 0 opts back in.
 fn smoke_icmp_echo_ignore_broadcasts_suppresses_directed_broadcast() -> TestResult {
+    use narf_lib::sysctl::ipv4_net::{self, NetKey};
     full_reset(ICMP_IFACE, ICMP_LOCAL_IP, ICMP_GW);
     narf_lib::sysctl::ipv4::__reset_for_test();
 
@@ -1952,7 +1956,7 @@ fn smoke_icmp_echo_ignore_broadcasts_suppresses_directed_broadcast() -> TestResu
     // Unicast is unaffected by this knob.
     let unicast_default = echo_request_answered(ICMP_LOCAL_IP, 7);
 
-    narf_lib::sysctl::ipv4::ICMP_ECHO_IGNORE_BROADCASTS.store(0, Ordering::Relaxed);
+    ipv4_net::set(0, NetKey::IcmpEchoIgnoreBroadcasts, 0);
     let bcast_opted_in = echo_request_answered(ICMP_BCAST, 8);
 
     narf_lib::sysctl::ipv4::__reset_for_test();
@@ -2284,7 +2288,7 @@ fn smoke_ipv4_dhcp_reply_survives_routing_decision() -> TestResult {
 kernel_test_in!("net/e2e", smoke_ipv4_dhcp_reply_survives_routing_decision);
 
 // ICMP echo for an address we do not own must go unanswered. Before the
-// routing decision existed, `handle_echo_request` replied to any echo request
+// routing decision existed, the stack replied to any echo request
 // that reached it, sourcing the reply from the interface's own address.
 fn smoke_icmp_echo_foreign_destination_not_answered() -> TestResult {
     full_reset(ICMP_IFACE, ICMP_LOCAL_IP, ICMP_GW);

@@ -1127,6 +1127,7 @@ mod tests {
                 ttl: 64,
                 tos: 0,
                 flow_label: 0,
+                options: Default::default(),
             },
         );
         Ok(())

@@ -27,6 +27,8 @@ pub struct SocketLabel {
     pub reflects: bool,
     /// `SO_TXREHASH` is off: the label stays when a segment times out.
     pub keeps: bool,
+    /// `np->flow_label` that `connect` named (`IPV6_FLOWINFO_SEND`), 0 for none.
+    pub own: u32,
 }
 
 /// The labels of a connection.
@@ -46,7 +48,7 @@ impl ConnLabel {
     pub(super) fn new(socket: SocketLabel) -> Self {
         Self {
             socket,
-            own: 0,
+            own: socket.own & flowlabel::MASK,
             peer: 0,
             hash: get_random_u32(),
         }

@@ -2570,8 +2570,21 @@ payload over `UDP_MAX_PAYLOAD` (65507) regardless of `SO_SNDBUF`, require
 `SO_BROADCAST` for exactly those broadcast destinations, drop an arriving
 datagram when the receive queue is full, and drop received datagrams whose
 length field is shorter than the header or longer than the segment.
-After the source of an IPv4 packet is checked, `ip_srr` reads its options: a wrong length
-or a wrong source route is answered with a Parameter Problem, and a source route is taken
+A packet for this host of a protocol that has neither a receiver here nor a raw socket is
+answered with Protocol Unreachable (`ip_unknown`, `ip_protocol_deliver_rcu`), or over IPv6
+with a Parameter Problem, and counted (`InUnknownProtos`).
+
+The options of an IPv4 packet that comes in are looked at before anything else is done with
+it (`ip_options`, `__ip_options_compile`): each has to be as long as it says and to have room
+where its pointer leads. The host writes its address into a record of the route, and the time
+into timestamps, and counts itself where a timestamp has no room; a router writes the address
+by which the packet leaves. What is wrong is told to the sender with the place of the byte.
+ICMP answers and errors carry the options of the packet that they are about, as
+`__ip_options_echo` makes them: the source route turned around, the record and the timestamps
+with this host, and the label of CIPSO. A packet to be passed on with a Router Alert goes to
+the raw sockets of its protocol that ask for it instead (`raw::on_alert`), whole.
+
+A wrong source route is answered with a Parameter Problem too, and one is taken (`ip_srr`)
 only if `accept_source_route` is set in `net.ipv4.conf.all` and for the device. It is
 followed as by `ip_options_rcv_srr`: from one address of this host to the next, and on to
 the first that is of another, where forwarding is on, with the address of this host in its
@@ -5360,7 +5373,14 @@ References (public-only, all IETF documents):
   `net.ipv4.icmp_ratemask` and `icmp_ratelimit`, and with
   `icmp_errors_extension_mask` an error names the device that the packet
   came in on (RFC 5837). Extended echo requests (RFC 8335) of both families are
-  answered while `net.ipv4.icmp_echo_enable_probe` is on (`icmp_probe`).
+  answered while `net.ipv4.icmp_echo_enable_probe` is on (`icmp_probe`), and
+  requests for the time by ICMPv4 as echo requests are (`icmp_reply`). Which of these a
+  network namespace answers, its own `icmp_echo_ignore_all` and
+  `icmp_echo_ignore_broadcasts` say; what else is sent to many hosts at once is
+  an error. Without `icmp_ignore_bogus_error_responses`, an error about a packet to all
+  hosts of a subnet is logged and reaches no socket. `icmp_mib` counts the messages of a
+  namespace, by their type too, for the lines `Icmp` and `IcmpMsg` of
+  `/proc/net/snmp`.
   With `fwmark_reflect` of its family an error or echo reply is routed by the
   mark that the hooks left the packet with. RX answers Echo Requests
   (RFC 4443 §2.2 source rules) and solicited NS→NA replies (RFC 4861
@@ -5467,7 +5487,10 @@ References (public-only, all IETF documents):
   none to neighbour discovery and to what a tunnel sends. That of a TCP connection
   (`tcp::flow_label`) is random and changes when a segment times out, unless
   `SO_TXREHASH` is off. `net.ipv6.flowlabel_reflect` gives connections (1), resets (2)
-  and echo replies (4) that of the packet they answer. `IPV6_FLOWLABEL_MGR` has a socket
+  and echo replies (4) that of the packet they answer. With `IPV6_FLOWINFO_SEND` a
+  socket names it in the address of a send or a connection (`fl6_sock_lookup`): one of its
+  own, or any (else EINVAL) while nobody in the namespace has one that is not for all.
+  `IPV6_FLOWLABEL_MGR` has a socket
   hold labels alone or with a process, a user or all (`flowlabel::Held`), for as long as
   it is open and for their linger time after that; `/proc/net/ip6_flowlabel` lists them.
   Without CAP_NET_ADMIN over the host a socket holds 32, one that it has asked for twice

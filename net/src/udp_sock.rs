@@ -1071,6 +1071,8 @@ pub struct RxIpMeta {
     pub tos: u8,
     /// IPv6 flow label (`IPV6_FLOWINFO`), 0 for IPv4.
     pub flow_label: u32,
+    /// The options of an IPv4 header (IP_RECVOPTS, IP_RETOPTS).
+    pub options: crate::ip_options::RxOptions,
 }
 
 /// Deliver a received UDP datagram to matching socket(s).
@@ -1484,6 +1486,7 @@ fn smoke_udp_recv_loopback_inject() -> TestResult {
             ttl: 64,
             tos: 0,
             flow_label: 0,
+            options: Default::default(),
         },
     );
 
@@ -1527,6 +1530,7 @@ fn smoke_udp_connected_mode_filters_peer() -> TestResult {
             ttl: 64,
             tos: 0,
             flow_label: 0,
+            options: Default::default(),
         },
     );
 
@@ -1580,6 +1584,7 @@ fn smoke_udp_rcvbuf_full_drops_newest() -> TestResult {
                 ttl: 64,
                 tos: 0,
                 flow_label: 0,
+                options: Default::default(),
             },
         );
     }
@@ -1618,6 +1623,7 @@ fn smoke_udp_large_datagram_under_mtu() -> TestResult {
             ttl: 64,
             tos: 0,
             flow_label: 0,
+            options: Default::default(),
         },
     );
 
@@ -1666,6 +1672,7 @@ fn smoke_udp_reuseport_load_balance() -> TestResult {
                 ttl: 64,
                 tos: 0,
                 flow_label: 0,
+                options: Default::default(),
             },
         );
     }
@@ -1718,6 +1725,7 @@ fn smoke_udp_deliver_accepts_large_datagram() -> TestResult {
             ttl: 64,
             tos: 0,
             flow_label: 0,
+            options: Default::default(),
         },
     );
 
@@ -1792,6 +1800,7 @@ fn smoke_udp_deliver_validates_length_field() -> TestResult {
             ttl: 64,
             tos: 0,
             flow_label: 0,
+            options: Default::default(),
         },
     );
     // Length field bigger than the segment: short packet, dropped.
@@ -1805,6 +1814,7 @@ fn smoke_udp_deliver_validates_length_field() -> TestResult {
             ttl: 64,
             tos: 0,
             flow_label: 0,
+            options: Default::default(),
         },
     );
     // Length field smaller than the header: dropped.
@@ -1818,6 +1828,7 @@ fn smoke_udp_deliver_validates_length_field() -> TestResult {
             ttl: 64,
             tos: 0,
             flow_label: 0,
+            options: Default::default(),
         },
     );
     if udp_recv(&sock, &mut buf) != Err(UdpError::WouldBlock) {
@@ -1835,6 +1846,7 @@ fn smoke_udp_deliver_validates_length_field() -> TestResult {
             ttl: 64,
             tos: 0,
             flow_label: 0,
+            options: Default::default(),
         },
     );
     let r = udp_recv(&sock, &mut buf);
@@ -1861,6 +1873,7 @@ fn smoke_udp_recv_truncates_to_buffer() -> TestResult {
             ttl: 64,
             tos: 0,
             flow_label: 0,
+            options: Default::default(),
         },
     );
     let mut small = [0u8; 4];
@@ -1893,6 +1906,7 @@ fn smoke_udp_disconnect_accepts_any_peer() -> TestResult {
             ttl: 64,
             tos: 0,
             flow_label: 0,
+            options: Default::default(),
         },
     );
     deliver(
@@ -1903,6 +1917,7 @@ fn smoke_udp_disconnect_accepts_any_peer() -> TestResult {
             ttl: 64,
             tos: 0,
             flow_label: 0,
+            options: Default::default(),
         },
     );
     let mut buf = [0u8; 4];
@@ -1917,6 +1932,7 @@ fn smoke_udp_disconnect_accepts_any_peer() -> TestResult {
             ttl: 64,
             tos: 0,
             flow_label: 0,
+            options: Default::default(),
         },
     );
     let after = udp_recv(&sock, &mut buf);
@@ -2033,6 +2049,7 @@ fn smoke_udp_snapshot_rows() -> TestResult {
             ttl: 64,
             tos: 0,
             flow_label: 0,
+            options: Default::default(),
         },
     );
     let connected = row(port);
@@ -2086,6 +2103,7 @@ fn smoke_udp_namespace_isolation() -> TestResult {
             ttl: 64,
             tos: 0,
             flow_label: 0,
+            options: Default::default(),
         },
         0,
     );
@@ -2135,6 +2153,7 @@ fn smoke_udp_bindtodevice_rx_scoring() -> TestResult {
                 ttl: 64,
                 tos: 0,
                 flow_label: 0,
+                options: Default::default(),
             },
             5,
         );
@@ -2150,6 +2169,7 @@ fn smoke_udp_bindtodevice_rx_scoring() -> TestResult {
             ttl: 64,
             tos: 0,
             flow_label: 0,
+            options: Default::default(),
         },
         6,
     );

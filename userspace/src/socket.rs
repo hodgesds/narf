@@ -2318,6 +2318,7 @@ pub(crate) struct Inet4RxInfo {
     pub spec_dst: u32,
     pub ttl: u8,
     pub tos: u8,
+    pub options: narf_net::ip_options::RxOptions,
     /// Segment size of a coalesced UDP GSO datagram delivered whole to a
     /// `UDP_GRO` socket (`skb_shinfo(skb)->gso_size` under
     /// `SKB_GSO_UDP_L4`); 0 for an ordinary datagram. `udp_cmsg_recv`
@@ -2348,7 +2349,11 @@ pub(crate) struct Inet4CmsgOptions {
     pub pktinfo: bool,
     pub recvttl: bool,
     pub recvtos: bool,
+    pub recvopts: bool,
+    pub retopts: bool,
     pub origdstaddr: bool,
+    /// The namespace of the socket, which an answer would be from.
+    pub net_ns_id: u64,
 }
 
 /// Which IPv6 receive control messages a socket asked for (`np->rxopt`).
@@ -2917,8 +2922,8 @@ impl SocketFile {
             }
         } else if domain == AF_INET && kind == SOCK_RAW {
             narf_net::icmp_sock::raw::install_sender_hook(inet_raw::has_sender);
-            if let Some(transport) = narf_net::icmp_sock::raw::Protocol::from_number(protocol) {
-                transport.install_rx_hook(inet_raw::deliver);
+            if let Ok(protocol) = u8::try_from(protocol) {
+                narf_net::icmp_sock::raw::install_rx_hook(protocol, inet_raw::deliver);
             }
             SocketState::InetRaw {
                 rx_bytes: 0,
@@ -2929,6 +2934,9 @@ impl SocketFile {
                 inbox: VecDeque::new(),
             }
         } else if domain == AF_INET6 && kind == SOCK_RAW {
+            if let Ok(protocol) = u8::try_from(protocol) {
+                narf_net::ipv6::raw6::install_rx_hook(protocol, inet6_raw::deliver);
+            }
             let icmp6_sock_id = if protocol == IPPROTO_ICMPV6 {
                 Some(narf_net::ipv6::icmp6_sock::open_in(net_ns_id, 0))
             } else {
@@ -4239,11 +4247,15 @@ impl SocketFile {
     }
 
     pub(crate) fn inet4_cmsg_options(&self) -> Inet4CmsgOptions {
+        let net_ns_id = self.net_ns_id();
         let o = self.options.lock();
         Inet4CmsgOptions {
             pktinfo: o.ip_pktinfo,
             recvttl: o.ip_recvttl,
             recvtos: o.ext.ip_recvtos,
+            recvopts: o.ext.ip_recvopts,
+            retopts: o.ext.ip_retopts,
+            net_ns_id,
             origdstaddr: o.ext.ip_origdstaddr,
         }
     }
@@ -6305,7 +6317,8 @@ impl SocketFile {
             SocketState::UnixDgram { .. }
             | SocketState::InetDgram { .. }
             | SocketState::Inet6Dgram { .. }
-            | SocketState::InetRaw { .. } => Arm::Dgram,
+            | SocketState::InetRaw { .. }
+            | SocketState::Inet6Raw { .. } => Arm::Dgram,
             // `unix_dgram_sendmsg` needs neither a name nor a peer.
             SocketState::Fresh if self.is_unix_dgram() => Arm::Dgram,
             SocketState::UnixListener { .. }
@@ -7553,7 +7566,7 @@ impl SocketFile {
                     ));
                 }
                 return match self.peer_addr() {
-                    Some(a) => SocketOpResult::Addr(a),
+                    Some(a) => SocketOpResult::Addr(self.with_label(a)),
                     None => SocketOpResult::Err(SockError::NotConnected),
                 };
             }
@@ -11558,6 +11571,7 @@ impl SocketFile {
                             spec_dst: dst,
                             ttl: rx.ttl,
                             tos: rx.tos,
+                            options: rx.options,
                             gso_size: 0,
                             // `sock_recv_cmsgs`: the reply's arrival stamps.
                             tstamp_ns: if rx.tstamp_ns != 0 {
@@ -11836,6 +11850,9 @@ impl SocketFile {
                     Ok(parsed) => parsed,
                     Err(e) => return SocketOpResult::Err(e),
                 };
+                if let Err(e) = self.connect_with_label_of(&addr) {
+                    return SocketOpResult::Err(e);
+                }
                 let mut state = self.state.lock();
                 if let SocketState::Inet6Raw { peer, .. } = &mut *state {
                     *peer = Some((ip, port));
@@ -11851,6 +11868,11 @@ impl SocketFile {
                 if flags & MSG_OOB != 0 {
                     return SocketOpResult::Err(SockError::NotSupported);
                 }
+                // `rawv6_sendmsg`: of the address, or without one that of the connection.
+                let flow_label = match addr.as_ref().map(|a| self.label_named_by(a)) {
+                    Some(named) => named,
+                    None => Ok(self.options.lock().ext.ipv6_flow_label),
+                };
                 let explicit = match addr {
                     Some(a) if a.body.len() < SOCKADDR_IN6_BODY_LEN => {
                         return SocketOpResult::Err(SockError::InvalidArg)
@@ -11896,6 +11918,10 @@ impl SocketFile {
                     }
                 };
                 let dest = inet6_raw::or_loopback(dest);
+                let flow_label = match flow_label {
+                    Ok(label) => label,
+                    Err(e) => return SocketOpResult::Err(e),
+                };
                 const LOOPBACK_V6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
                 if dest.0 == LOOPBACK_V6 {
                     match narf_net::ipv6_stack::raw_passes_loopback(
@@ -11964,7 +11990,7 @@ impl SocketFile {
                             device_mtu: options.ipv6_mtu_discover >= 3,
                             by: flow.by,
                             nexthop: Some(way.nexthop),
-                            flowinfo: u32::from(flow.by.tos) << 20,
+                            flowinfo: (u32::from(flow.by.tos) << 20) | flow_label,
                             auto_label: options.ext.ipv6_autoflowlabel.into(),
                         },
                     ) {
@@ -12004,6 +12030,22 @@ impl SocketFile {
                         buf[..n].copy_from_slice(&pkt.payload[..n]);
                         let peer =
                             make_sockaddr_in6_scoped(pkt.peer_addr, pkt.peer_port, pkt.scope_id);
+                        if inbox.is_empty() {
+                            self.dgram_readiness.set(0, narf_filesystem::POLL_IN);
+                        }
+                        self.stash_inet6_recv_ancillary(Inet6RecvAncillary {
+                            destination: pkt.destination,
+                            dport: pkt.dport,
+                            ifindex: pkt.ifindex,
+                            hop_limit: pkt.hop_limit,
+                            traffic_class: pkt.traffic_class,
+                            flow_label: pkt.flow_label,
+                            gso_size: 0,
+                            tstamp_ns: pkt.tstamp_ns,
+                            hwtstamp_ns: pkt.hwtstamp_ns,
+                            pkt_len: pkt.pkt_len,
+                            inet4: None,
+                        });
                         return SocketOpResult::Received {
                             n,
                             peer: Some(peer),
@@ -14404,6 +14446,9 @@ impl SocketFile {
                     Ok(v) => v,
                     Err(e) => return SocketOpResult::Err(e),
                 };
+                if let Err(e) = self.connect_with_label_of(&addr) {
+                    return SocketOpResult::Err(e);
+                }
                 self.tcp_connect6(ip, port, scope_id)
             }
             SocketOp::Send {

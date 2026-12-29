@@ -28,10 +28,16 @@ pub enum NetKey {
     IcmpMsgsBurst,
     /// What the host answers without a socket has the mark of the packet that it is about.
     FwmarkReflect,
+    /// No echo request is answered.
+    IcmpEchoIgnoreAll,
+    /// None is answered that is for many hosts.
+    IcmpEchoIgnoreBroadcasts,
+    /// The log does not tell of ICMP errors about packets for many hosts.
+    IcmpIgnoreBogusErrorResponses,
 }
 
 /// How many there are.
-const COUNT: usize = NetKey::FwmarkReflect as usize + 1;
+const COUNT: usize = NetKey::IcmpIgnoreBogusErrorResponses as usize + 1;
 type Values = [i32; COUNT];
 
 /// A file below `/proc/sys/net/ipv4/`, with what a namespace starts with and the least and
@@ -85,6 +91,20 @@ pub const FILES: [File; COUNT] = [
     file("icmp_msgs_burst", NetKey::IcmpMsgsBurst, 10_000, COUNTED),
     // `proc_dou8vec_minmax` without bounds of its own.
     file("fwmark_reflect", NetKey::FwmarkReflect, 0, (0, 255)),
+    file("icmp_echo_ignore_all", NetKey::IcmpEchoIgnoreAll, 0, ON_OFF),
+    // On, so that nobody makes a whole network answer to another's address.
+    file(
+        "icmp_echo_ignore_broadcasts",
+        NetKey::IcmpEchoIgnoreBroadcasts,
+        1,
+        ON_OFF,
+    ),
+    file(
+        "icmp_ignore_bogus_error_responses",
+        NetKey::IcmpIgnoreBogusErrorResponses,
+        1,
+        ON_OFF,
+    ),
 ];
 
 const DEFAULTS: Values = {

@@ -54,6 +54,7 @@ pub mod mld;
 pub mod ndp;
 pub(crate) mod pneigh;
 mod ra;
+pub mod raw6;
 pub mod route;
 mod rpl;
 pub(crate) mod seg6;

@@ -393,17 +393,6 @@ pub mod ipv4 {
         (all as i32).max(own as i32) as u32
     }
 
-    /// `net.ipv4.icmp_echo_ignore_all`. Non-zero means: do not answer ICMP
-    /// echo requests at all. Linux default 0 (`icmp_sk_init`,
-    /// `net/ipv4/icmp.c`).
-    pub static ICMP_ECHO_IGNORE_ALL: AtomicU32 = AtomicU32::new(0);
-
-    /// `net.ipv4.icmp_echo_ignore_broadcasts`. Non-zero means: do not answer
-    /// echo requests addressed to a broadcast or multicast destination.
-    /// Linux default 1 — this is the Smurf-amplification guard, so the
-    /// secure value is the default and a fresh boot must already enforce it.
-    pub static ICMP_ECHO_IGNORE_BROADCASTS: AtomicU32 = AtomicU32::new(1);
-
     /// `net.ipv4.ip_default_ttl`. The TTL stamped on packets this host
     /// originates. Linux default 64 (`IPDEFTTL`), read through
     /// `ip4_dst_hoplimit()` when the route carries no hoplimit of its own.
@@ -768,18 +757,6 @@ pub mod ipv4 {
         ipv4_conf::forget_device(iface);
     }
 
-    /// True iff echo requests must be ignored outright.
-    #[inline]
-    pub fn icmp_echo_ignore_all() -> bool {
-        ICMP_ECHO_IGNORE_ALL.load(Ordering::Relaxed) != 0
-    }
-
-    /// True iff echo requests to broadcast/multicast must be ignored.
-    #[inline]
-    pub fn icmp_echo_ignore_broadcasts() -> bool {
-        ICMP_ECHO_IGNORE_BROADCASTS.load(Ordering::Relaxed) != 0
-    }
-
     /// Restore both knobs to their Linux defaults. Test-only.
     pub fn __reset_for_test() {
         IP_FORWARD.store(0, Ordering::Relaxed);
@@ -830,8 +807,6 @@ pub mod ipv4 {
         super::ipv4_net::__reset_for_test();
         IGNORE_LINKDOWN_ALL.store(0, Ordering::Relaxed);
         IGNORE_LINKDOWN_DEFAULT.store(0, Ordering::Relaxed);
-        ICMP_ECHO_IGNORE_ALL.store(0, Ordering::Relaxed);
-        ICMP_ECHO_IGNORE_BROADCASTS.store(1, Ordering::Relaxed);
     }
 }
 
