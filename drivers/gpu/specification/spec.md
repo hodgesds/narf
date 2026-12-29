@@ -4254,12 +4254,11 @@ channel across the entire ABI array. Native13/legacy gamma use source policy.
 Unqualified joint primary/color changes fail during admission, including
 TEST_ONLY. A new Generation variant cannot inherit this pipeline implicitly.
 
-Native12 CREATEPROPBLOB accepts at most 2,097,160 bytes on a qualified Card;
-other ioctl copies keep the 1 MiB cap. Intel display Cards cap all stored blob
-payloads, including destroyed retained references, at 16 MiB and concurrent
-input/output copy staging at a separate 16 MiB. Reservations precede allocation,
-release on faults/errors, and no Card spinlock spans the user copy. The real
-32-commit FIFO retains blob identity and compact canonical images through
+CREATEPROPBLOB takes a blob of any length up to `INT_MAX` with the header on
+every Card, charged to the caller's memory cgroup, and is ENOMEM where there is
+no memory (`drm_property_create_blob`); other ioctl copies keep the 1 MiB cap.
+The charge and the allocation precede the copy, and no Card spinlock spans a
+copy in either direction. The real 32-commit FIFO retains blob identity and compact canonical images through
 final completion. Success, events and Card state follow final hardware proof.
 
 Display12 PAL_PREC_DATA fine/coarse readout is explicitly unreliable in the
