@@ -525,6 +525,11 @@ fn bump(net_ns_id: u64, f: impl FnOnce(&mut FragStats)) {
     f(FRAG_STATS.lock().entry(net_ns_id).or_default());
 }
 
+/// `ip_forward`: a packet that may not be split is too long for its way.
+pub(crate) fn count_frag_failure(net_ns_id: u64) {
+    bump(net_ns_id, |s| s.fails += 1);
+}
+
 /// The namespace's fragmentation counters.
 pub fn frag_stats_in(net_ns_id: u64) -> FragStats {
     FRAG_STATS
@@ -742,5 +747,7 @@ fn ip_do_fragment(
         s.oks += 1;
         s.creates += created;
     });
+    let to = [pkt[16], pkt[17], pkt[18], pkt[19]];
+    crate::ip_mib::sent_in_pieces(net_ns_id, to, created as usize, hlen);
     Ok(())
 }

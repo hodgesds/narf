@@ -15,7 +15,7 @@ use super::dump::{
 };
 use super::{
     frame_message, iface_name_for_index_in, ifindex_for_name_in, multicast, push_rtattr, AF_INET6,
-    EINVAL, NLM_F_MULTI,
+    EINVAL, NLMSG_HDRLEN, NLM_F_MULTI,
 };
 
 pub const RTM_NEWNETCONF: u16 = 80;
@@ -27,7 +27,6 @@ const NETCONFA_FORWARDING: u16 = 2;
 const NETCONFA_MC_FORWARDING: u16 = 4;
 const NETCONFA_PROXY_NEIGH: u16 = 5;
 const NETCONFA_IGNORE_ROUTES_WITH_LINKDOWN: u16 = 6;
-const NETCONFA_FORCE_FORWARDING: u16 = 9;
 
 pub(super) const NETCONFA_IFINDEX_ALL: i32 = -1;
 pub(super) const NETCONFA_IFINDEX_DEFAULT: i32 = -2;
@@ -60,7 +59,9 @@ pub enum Changed {
     Everything,
     Forwarding,
     IgnoreLinkdown,
+    /// Which no message has the value of: that of a change says only where it is.
     ForceForwarding,
+    ProxyNeigh,
 }
 
 /// `inet6_netconf_fill_devconf`.
@@ -87,16 +88,14 @@ fn fill(
         put(NETCONFA_FORWARDING, value(Key::Forwarding));
     }
     if all {
-        // There is no multicast routing and no proxy for neighbours.
-        put(NETCONFA_MC_FORWARDING, 0);
-        put(NETCONFA_PROXY_NEIGH, 0);
+        put(NETCONFA_MC_FORWARDING, value(Key::McForwarding));
+    }
+    if all || what == Changed::ProxyNeigh {
+        put(NETCONFA_PROXY_NEIGH, value(Key::ProxyNdp));
     }
     if all || what == Changed::IgnoreLinkdown {
         let v = value(Key::IgnoreRoutesWithLinkdown);
         put(NETCONFA_IGNORE_ROUTES_WITH_LINKDOWN, v);
-    }
-    if all || what == Changed::ForceForwarding {
-        put(NETCONFA_FORCE_FORWARDING, value(Key::ForceForwarding));
     }
     frame_message(RTM_NEWNETCONF, flags, seq, 0, &body)
 }
@@ -127,16 +126,29 @@ pub(crate) fn notify_gone(net_ns_id: u64, ifindex: u32) {
 }
 
 /// `inet6_netconf_get_devconf`: the settings that the request names.
-pub(super) fn get(net_ns_id: u64, req: &[u8], strict: bool, seq: u32) -> Result<Vec<u8>, i32> {
+pub(super) fn get(
+    net_ns_id: u64,
+    req: &[u8],
+    strict: bool,
+    seq: u32,
+    msg: &mut Option<&'static str>,
+) -> Result<Vec<u8>, i32> {
+    // `inet6_netconf_valid_get_req`.
+    if req.len() <= NLMSG_HDRLEN {
+        *msg = Some("ipv6: Invalid header for netconf get request");
+        return Err(EINVAL);
+    }
     let validate = if strict {
         NL_VALIDATE_DEPRECATED_STRICT
     } else {
         NL_VALIDATE_LIBERAL
     };
     let mut extack = super::dump::ExtAck::default();
-    let tb: Tb = nlmsg_parse(req, 1, &DEVCONF_IPV6_POLICY, validate, &mut extack)?;
+    let tb: Tb = nlmsg_parse(req, 1, &DEVCONF_IPV6_POLICY, validate, &mut extack)
+        .inspect_err(|_| *msg = extack.msg)?;
     let mut others = tb.iter().enumerate();
     if strict && others.any(|(i, attr)| attr.is_some() && i != NETCONFA_IFINDEX as usize) {
+        *msg = Some("ipv6: Unsupported attribute in netconf get request");
         return Err(EINVAL);
     }
     let attr = tb[NETCONFA_IFINDEX as usize].ok_or(EINVAL)?;
@@ -146,7 +158,9 @@ pub(super) fn get(net_ns_id: u64, req: &[u8], strict: bool, seq: u32) -> Result<
         NETCONFA_IFINDEX_ALL => Ok(of(Place::All)),
         NETCONFA_IFINDEX_DEFAULT => Ok(of(Place::Default)),
         _ => {
-            let name = iface_name_for_index_in(net_ns_id, ifindex as u32).ok_or(EINVAL)?;
+            let name = iface_name_for_index_in(net_ns_id, ifindex as u32)
+                .filter(|name| crate::ipv6::conf::is_there(net_ns_id, name))
+                .ok_or(EINVAL)?;
             Ok(of(Place::Device(&name)))
         }
     }

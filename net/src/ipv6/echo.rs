@@ -12,8 +12,9 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-use super::flowlabel::{self, Auto};
+use super::flowlabel::{self, Reflect};
 use super::icmp6_sock::{self, Icmp6Rx};
+use super::icmp_limit;
 use super::tx_headers::TxHeaders;
 use crate::icmp_sock::{EchoReply, ReplyIp};
 use crate::ipv6_stack::{icmp6_checksum, passes_loopback, Icmp6SendError};
@@ -32,7 +33,7 @@ pub fn supported(icmp_type: u8, icmp_code: u8) -> bool {
 }
 
 /// `ping_rcv`: queue the message on the ping socket with its identifier, if it is a reply.
-pub(super) fn received(net_ns_id: u64, rx: &Icmp6Rx, message: &[u8]) {
+pub(crate) fn received(net_ns_id: u64, rx: &Icmp6Rx, message: &[u8]) {
     let [ICMPV6_ECHO_REPLY | EXT_ECHO_REPLY, _, _, _, high, low, _, _, ..] = message else {
         return;
     };
@@ -114,33 +115,22 @@ fn deliver(
 
 /// `icmpv6_echo_reply` to an address of this host.
 fn answer(net_ns_id: u64, device: &str, asked: &Icmp6Rx, mut message: Vec<u8>) {
-    // A group is no source.
-    let source = if asked.dst[0] == 0xff {
-        super::addrs::source_for(net_ns_id, device, &asked.src)
-    } else {
-        Some(asked.dst)
-    };
-    let Some(src) = source else {
+    let Some(src) = icmp_limit::echo_source(net_ns_id, device, &asked.src, &asked.dst) else {
         return;
     };
-    let headers = flowlabel::labelled(
-        net_ns_id,
-        &flowlabel::echo_reply(net_ns_id, asked.flowinfo),
-        Auto::Host,
-        (&src, &asked.src),
-        NEXT_HEADER_ICMPV6,
-        (0, 0),
-    );
     let rx = Icmp6Rx {
         ifindex: arrival_ifindex(net_ns_id, &asked.src),
         hop_limit: super::conf::hop_limit(net_ns_id, "lo"),
-        // With the traffic class of the request.
-        flowinfo: (asked.flowinfo & 0x0ff0_0000) | headers.flow_label,
+        // With the traffic class of the request, and its label if `flowlabel_reflect` says so.
+        flowinfo: match flowlabel::reflects(net_ns_id, Reflect::EchoReplies) {
+            true => asked.flowinfo,
+            false => asked.flowinfo & !flowlabel::MASK,
+        },
         ..Icmp6Rx::between(src, asked.src)
     };
     (message[0], message[1]) = (ICMPV6_ECHO_REPLY, 0);
     let message = stamped(&rx, &message, Some(CHECKSUM_AT));
-    let _ = deliver(net_ns_id, "lo", &rx, &headers, message);
+    let _ = deliver(net_ns_id, "lo", &rx, &TxHeaders::default(), message);
 }
 
 /// How an ICMPv6 message leaves that stays within the host.
@@ -159,21 +149,6 @@ pub struct Within<'a> {
 }
 
 impl Within<'_> {
-    /// Its headers with the flow label that it leaves with in namespace `net_ns_id`, where the
-    /// socket says `auto`.
-    #[must_use]
-    pub fn labelled(&self, net_ns_id: u64, auto: Auto) -> TxHeaders {
-        let ends = (&self.src, &self.dst);
-        flowlabel::labelled(
-            net_ns_id,
-            self.headers,
-            auto,
-            ends,
-            NEXT_HEADER_ICMPV6,
-            (0, 0),
-        )
-    }
-
     fn rx(&self, ifindex: u32) -> Icmp6Rx {
         Icmp6Rx {
             ifindex,

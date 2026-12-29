@@ -111,6 +111,7 @@ struct TwSock {
     by: RouteBy,
     /// `tw_tos`, `tw_tclass`: the type of service, or over IPv6 the traffic class.
     tos: u8,
+    /// `tw_flowlabel`, 0 for none.
     flow_label: u32,
     /// `tw_txhash`.
     txhash: u32,
@@ -325,7 +326,7 @@ fn start(t: &Tcb, state: TcpState, wait_ns: u64) {
         ends: timer::jiffies() + timer::ns_to_jiffies(wait_ns),
         by: t.route_by,
         tos: if t.is_ipv6 { t.ip.tclass } else { t.ip.tos },
-        flow_label: super::txhash::own_label(t),
+        flow_label: t.label6.own(),
         txhash: t.txhash.hash,
         inet6: t.is_inet6(),
         v6only: t.v6only,
@@ -564,6 +565,7 @@ pub(super) fn receive(
         way,
         reply,
     } = judged;
+    let way = way.of_answer(flow.peer.0.is_ipv6(), &rx);
     let payload_len = segment.len().saturating_sub(usize::from(hdr.header_len));
     match verdict {
         Verdict::Drop => {}
