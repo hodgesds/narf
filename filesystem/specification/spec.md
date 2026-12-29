@@ -686,7 +686,8 @@ no-op, and readers holding the kobject keep it alive.
 For network interfaces registered or updated after boot population,
 `sysfs::sync_net_iface(key, emit)` publishes or reparents `/sys/class/net/<name>`,
 its canonical `/sys/devices/.../net/<name>` kobject, and any wireless
-`/sys/class/ieee80211/phy0` entry (emitting `ADD`/`CHANGE` when `emit` is set),
+`/sys/class/ieee80211/phy0` entry (emitting `ADD` for a new one when `emit` is set; a change of a device's state has no
+uevent, as in Linux, but an `RTM_NEWLINK`),
 and `sysfs::unpublish_net_iface(key)` tears them down with `REMOVE`. `key` is
 `NetIfaceInfo::key`, which a device keeps when it is renamed: then its directory
 moves, with a `move` event that has the old path in `DEVPATH_OLD`.

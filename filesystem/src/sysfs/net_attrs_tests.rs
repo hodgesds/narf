@@ -11,6 +11,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::*;
 use crate::sysfs;
+use crate::uevent::UeventAction;
 
 /// What read(2) gives of the file `ifalias` in the directory `dev`.
 fn alias_as_read(dev: &Arc<Kobject>) -> Option<Vec<u8>> {
@@ -103,6 +104,50 @@ fn smoke_sysfs_net_attributes_are_written() -> TestResult {
     verdict
 }
 kernel_test_in!("filesystem", smoke_sysfs_net_attributes_are_written);
+
+/// Linux: net/core sends no `change` for a network device, whatever changes about it:
+/// udevd hears of it when it comes, moves and goes. Who watches its state listens to
+/// `RTNLGRP_LINK`.
+fn smoke_sysfs_net_state_has_no_uevent() -> TestResult {
+    fn device(carrier: bool) -> Vec<NetIfaceInfo> {
+        alloc::vec![NetIfaceInfo {
+            key: "state0".to_string(),
+            name: "state0".to_string(),
+            ifindex: 9,
+            link_up: carrier,
+            carrier,
+            mtu: if carrier { 9000 } else { 1500 },
+            ..NetIfaceInfo::default()
+        }]
+    }
+    sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    sysfs::install_net_snapshot_hook(Vec::new);
+    sysfs::populate_net_class();
+    let mut reader = crate::uevent::UeventReader::new();
+    let mut events = |devices: fn() -> Vec<NetIfaceInfo>| {
+        sysfs::install_net_snapshot_hook(devices);
+        sysfs::sync_net_iface("state0", true);
+        let events = reader.drain(16);
+        let own = events
+            .iter()
+            .filter(|event| event.devpath.ends_with("/net/state0"));
+        own.map(|event| event.action).collect::<Vec<_>>()
+    };
+    let new = events(|| device(false));
+    let changed = events(|| device(true));
+    let gone = events(Vec::new);
+    sysfs::__reset_for_test();
+    crate::uevent::__reset_for_test();
+    if new != [UeventAction::Add] || gone != [UeventAction::Remove] {
+        return TestResult::Fail("a device that comes and goes has not one event for each");
+    }
+    if !changed.is_empty() {
+        return TestResult::Fail("a change of a network device's state has a uevent");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem", smoke_sysfs_net_state_has_no_uevent);
 
 /// Linux: `speed_show` and `duplex_show` are EINVAL for a driver without
 /// `get_link_ksettings`, also while the device is up; one that does not know them is of

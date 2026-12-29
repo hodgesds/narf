@@ -3513,8 +3513,8 @@ pub fn sync_net_links(key: &str) {
 
 /// Synchronize sysfs `/sys/class/net/<name>` and its canonical `/sys/devices/...`
 /// kobject for an interface registered or updated after boot (for example
-/// async-firmware wireless radios), optionally emitting `ADD`/`CHANGE` (or
-/// `REMOVE` if absent) uevents. One that got another name moves there
+/// async-firmware wireless radios), optionally emitting the `ADD` uevent of a new one
+/// (or `REMOVE` if absent). One that got another name moves there
 /// (`device_rename`), and one that went to another network namespace is removed
 /// from the old one and new in the other. `key` is [`NetIfaceInfo::key`].
 pub fn sync_net_iface(key: &str, emit: bool) {
@@ -3869,15 +3869,10 @@ fn publish_net_iface_entry(
         });
     }
 
-    if emit {
-        kobject_emit_uevent(
-            &kobj,
-            if kobj_existed {
-                UeventAction::Change
-            } else {
-                UeventAction::Add
-            },
-        );
+    // `netdev_register_kobject`. A network device has no event for a change of its
+    // state: that is an RTM_NEWLINK.
+    if emit && !kobj_existed {
+        kobject_emit_uevent(&kobj, UeventAction::Add);
     }
 }
 

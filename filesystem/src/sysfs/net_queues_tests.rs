@@ -12,7 +12,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use super::*;
 use crate::sysfs::{self, NetIfaceInfo, NetRxQueueHooks, NetTxQueueHooks};
-use crate::uevent::UeventAction::{Add, Change, Remove};
+use crate::uevent::UeventAction::{Add, Remove};
 use crate::uevent::{UeventReader, UeventScope};
 
 static RX: AtomicU16 = AtomicU16::new(0);
@@ -94,8 +94,8 @@ fn smoke_sysfs_net_queue_uevents() -> TestResult {
     };
     let steps: [(u16, &[(UeventAction, &str)]); 3] = [
         (2, &[(Add, "rx-0"), (Add, "rx-1"), (Add, "tx-0"), (Add, "")]),
-        (3, &[(Add, "rx-2"), (Change, "")]),
-        (1, &[(Remove, "rx-2"), (Remove, "rx-1"), (Change, "")]),
+        (3, &[(Add, "rx-2")]),
+        (1, &[(Remove, "rx-2"), (Remove, "rx-1")]),
     ];
     let mut verdict = TestResult::Pass;
     for (count, events) in steps {
