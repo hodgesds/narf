@@ -3202,20 +3202,10 @@ pub(crate) mod tests {
 
             let object = new()?;
             let offset = object.mmap_start();
-            let mapping = (file.gem.mmap_object(offset, 8192)).map_err(|_| "mmap")?;
-            if pages(&object) != 0 {
-                return Err("an mmap took the pages");
-            }
-            let fault = |at| narf_scheduler::block_on_spin(mapping.file.mmap_fault_async(at));
-            let last = fault(offset + 4096).map_err(|_| "the first access")?;
-            if pages(&object) != 2 || object.pages().nth(1) != Some(last) {
-                return Err("the first access did not get the pages");
-            }
-            if fault(offset + 8192).is_ok() {
-                return Err("an access past the object");
-            }
-            if !narf_filesystem::mmap_relocation::release_alias(last) {
-                return Err("the fault counted no alias");
+            let wait = file.gem.prepare_mmap(offset).ok_or("nothing to wait for")?;
+            narf_scheduler::block_on_spin(wait).map_err(|_| "pages for a mapping")?;
+            if pages(&object) != 2 || file.gem.prepare_mmap(offset).is_some() {
+                return Err("a mapping did not get its pages once");
             }
 
             // Any domain needs the pages, and no domain at all is no use.

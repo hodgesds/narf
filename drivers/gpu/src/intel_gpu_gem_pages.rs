@@ -13,10 +13,6 @@
 //! memory cgroup as shmem. Xe takes them through TTM (`ttm_pool_alloc`), which
 //! charges nothing.
 //!
-//! Reclaim marks an object purged under the lock of a handle table, and then takes
-//! its pages with that lock released: first from the processes that map it, which
-//! needs their VMA locks, then from the object.
-//!
 //! Lock order: OPENS alone; a handle table -> the locks of its objects. Reclaim
 //! ([`shrink`]) runs with none of them held.
 
@@ -266,8 +262,7 @@ pub(super) fn register(table: &TcbArc<HandleTable>) -> Result<(), FsError> {
         narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
             name: "intel-gem",
             count: |_| UNNEEDED.load(Ordering::Acquire),
-            // A piece of write-combining pages goes whole.
-            scan: |_, pages| shrink(pages).min(pages),
+            scan: |_, pages| shrink(pages),
         });
     }
     Ok(())
@@ -288,18 +283,16 @@ pub(super) fn count(before: &AtomicUsize, now: usize) {
     UNNEEDED.fetch_sub(before.swap(now, Ordering::AcqRel), Ordering::AcqRel);
 }
 
-/// Free `target` pages of objects that a program marked DONTNEED and nothing uses
-/// (`i915_gem_shrink` over `mm.purge_list`), or a piece of write-combining ones
-/// more, and say how many. A long object can take several calls; it has lost its
-/// contents with the first. Call it with no lock held.
+/// Free up to `target` pages of objects that a program marked DONTNEED and
+/// nothing uses (`i915_gem_shrink` over `mm.purge_list`), and say how many. A
+/// long object can take several calls; it has lost its contents with the first.
+/// Allocates nothing. Call it with no lock held.
 // LINUX-GAP: i915_gem_shrink also unbinds idle objects that are still needed,
 // whose pages then go to swap. A swap slot here belongs to page-table entries of
 // an address space (`narf_memory::swap`): nothing else can own one, and a `swapoff`
 // would not find it, so tmpfs has no swap either. This is Linux without swap
 // (`can_release_pages`).
 pub(super) fn shrink(target: usize) -> usize {
-    // What it takes to unmap a page and to retype one comes from the reserve.
-    let _reserve = narf_memory::context::MemallocScope::reclaim();
     let mut freed = 0;
     let mut at = 0;
     while freed < target && UNNEEDED.load(Ordering::Acquire) != 0 {
@@ -318,58 +311,122 @@ pub(super) fn shrink(target: usize) -> usize {
 
 /// [`shrink`] over the objects of one open.
 pub(super) fn shrink_open(table: &HandleTable, target: usize) -> usize {
+    /// Pages freed, and objects looked at, for one hold of the lock.
+    const STEP: usize = 64;
     let mut freed = 0;
     let mut from = Some(0);
     while let Some(first) = from.filter(|_| freed < target) {
-        // The reservation of an object is memory of the driver's domain, and
-        // reclaim comes from any.
-        let _instance =
-            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        let (victim, next) = {
+        let mut pages = [None; STEP];
+        let room = STEP.min(target - freed);
+        let (taken, next) = {
+            // The reservation of an object is memory of the driver's domain, and
+            // reclaim comes from any.
+            let _instance =
+                narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
             let handles = table.lock();
-            let step = next_victim(&handles, first);
+            let step = take_step(&handles, first, STEP, &mut pages[..room]);
             drop(handles);
             step
         };
         from = next;
-        if let Some(object) = victim {
-            freed += object.give_back(target - freed);
+        for frame in pages.into_iter().flatten() {
+            free_frame(frame);
         }
+        freed += taken;
     }
     let mut at = 0;
     while freed < target {
-        let _instance =
-            narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
-        let handles = table.lock();
-        let Some(object) = handles.closed.get(at).map(TcbWeak::upgrade) else {
-            break;
+        let mut pages = [None; STEP];
+        let room = STEP.min(target - freed);
+        let taken = {
+            let _instance =
+                narf_filesystem::ioctl_domain::enter_instance(narf_lib::id::DomainId::DRIVER_2);
+            let handles = table.lock();
+            let Some(object) = handles.closed.get(at).map(TcbWeak::upgrade) else {
+                break;
+            };
+            let taken = object.as_ref().map_or(0, |object| {
+                object.take_unneeded(GemObject::only_vms_hold(object), &mut pages[..room])
+            });
+            // The VM may have let go of the object, which then goes with this
+            // reference: not under the lock.
+            drop(handles);
+            drop(object);
+            taken
         };
-        // Its last holder may let go of the object meanwhile, which then goes with
-        // this reference: not under the lock.
-        drop(handles);
-        at += 1;
-        if let Some(object) = object {
-            if GemObject::begin_purge(&object, 1) {
-                freed += object.give_back(target - freed);
-            }
+        for frame in pages.into_iter().flatten() {
+            free_frame(frame);
         }
+        if taken == 0 {
+            at += 1;
+        }
+        freed += taken;
     }
     freed
 }
 
-/// Look at some objects from handle `first` on for one that is purged now or was
-/// before and has pages to give. Returns it, and the handle to go on from.
-fn next_victim(handles: &Handles, first: u32) -> (Option<TcbArc<GemObject>>, Option<u32>) {
-    /// Objects looked at for one hold of the lock.
-    const STEP: usize = 64;
+/// Look at up to `objects` objects from handle `first` on, and take pages of the
+/// first that has some to give. Returns how many, and the handle to go on from.
+fn take_step(
+    handles: &Handles,
+    first: u32,
+    objects: usize,
+    pages: &mut [Option<PhysFrame>],
+) -> (usize, Option<u32>) {
     let mut next = None;
-    for (&handle, object) in handles.objects.range(first..).take(STEP) {
-        next = handle.checked_add(1);
-        if GemObject::begin_purge(object, 0) {
-            return (Some(object.share()), next);
+    for (&handle, object) in handles.objects.range(first..).take(objects) {
+        // Whoever else holds the object, a mapping of the CPU or a call under way,
+        // may know its pages. Nobody gets another reference without this lock but
+        // from the mapping of a VM, and a job pins the object before it looks.
+        let taken = object.take_unneeded(GemObject::only_vms_hold(object), pages);
+        if taken != 0 {
+            return (taken, Some(handle));
         }
+        next = handle.checked_add(1);
     }
-    (None, next)
+    (0, next)
+}
+
+impl GemObject {
+    /// Take pages of a DONTNEED object that is `unused`, which purges it, or of
+    /// one already purged. Returns how many.
+    fn take_unneeded(&self, unused: bool, pages: &mut [Option<PhysFrame>]) -> usize {
+        let purge = match self.purgeable.load(Ordering::Acquire) {
+            1 if unused => true,
+            2 => false,
+            _ => return 0,
+        };
+        // As for a move: no job gets its fence or its pin on the object meanwhile.
+        let _reservation = purge.then(|| super::RESERVATIONS.lock());
+        if purge && !self.may_purge() {
+            return 0;
+        }
+        let mut backing = self.backing.lock();
+        if purge {
+            // PURGED before the pages go: a WILLNEED at the same time must not
+            // report contents that are no more.
+            if backing.vram.is_some()
+                || !backing.foreign.is_empty()
+                || backing.frames.is_empty()
+                || self
+                    .purgeable
+                    .compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+            {
+                return 0;
+            }
+        }
+        let mut taken = 0;
+        while taken < pages.len() {
+            let Some(frame) = backing.frames.pop() else {
+                break;
+            };
+            pages[taken] = Some(frame);
+            taken += 1;
+        }
+        self.recount(&backing);
+        taken
+    }
 }
 
 #[cfg(feature = "kernel-test")]
