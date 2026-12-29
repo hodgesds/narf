@@ -247,6 +247,8 @@ pub mod tls_client;
 pub mod tls_crypto;
 pub mod tls_x25519;
 pub mod tls_x509;
+#[cfg(feature = "kernel-test")]
+mod tun_dev_tests;
 pub mod tun_pi;
 #[cfg(feature = "kernel-test")]
 mod tun_vnet_tests;
