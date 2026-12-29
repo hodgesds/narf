@@ -154,7 +154,15 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     }
 
     /// `s_last_orphan`, through the journal when it runs.
-    async fn set_last_orphan(&self, ino: u32) -> Result<(), FsError> {
+    fn set_last_orphan(
+        &self,
+        ino: u32,
+    ) -> impl core::future::Future<Output = Result<(), FsError>> + '_ {
+        narf_memory::context::nofs(self.set_last_orphan_in_scope(ino))
+    }
+
+    /// [`Self::set_last_orphan`], with reclaim kept out of filesystems.
+    async fn set_last_orphan_in_scope(&self, ino: u32) -> Result<(), FsError> {
         let _allocation = self.allocation_lock.lock().await;
         let mut bytes = [0u8; 1024];
         self.read_byte_range(1024, &mut bytes).await?;

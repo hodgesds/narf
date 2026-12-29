@@ -48,6 +48,7 @@ pub mod container;
 mod creator;
 pub mod linux_compat;
 
+pub mod alloc_report;
 pub mod anon_reclaim;
 pub(crate) mod bpf_iter;
 #[cfg(feature = "cgroup")]
@@ -101,6 +102,7 @@ pub mod namespaces;
 mod net_sysctl;
 pub mod network_daemon;
 mod new_frames;
+mod nexthop_compat;
 pub mod ns_ucount;
 mod numa_faults;
 pub mod oom;
@@ -280,6 +282,7 @@ mod abi_orphan_tests;
 mod abi_overlay_tests;
 mod abi_packet_tests;
 mod abi_pacman_tests;
+mod abi_page_age_bench;
 mod abi_path_search_tests;
 mod abi_path_tests;
 mod abi_pathx_tests;

@@ -1301,6 +1301,11 @@ needs it (§8). A multi-step operation (truncate's tail zeroing then its size
 change) dropped between steps commits the steps it staged; that is not yet
 rolled back (§8 says why the hand-over does not change it).
 
+A commit, a write to the log tree, whoever has the volume to itself (`exclusive`) and the
+write-out of a commit allocate in a `NO_FS` scope: reclaim may have to wait for a commit.
+Linux passes `GFP_NOFS` there, or has a scope as well (`btrfs_iget_logging`,
+`create_pending_snapshot`).
+
 ## 5. Architecture notes
 
 The registration interface is shared by x86_64 and aarch64. Volume construction
