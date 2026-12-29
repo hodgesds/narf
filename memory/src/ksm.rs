@@ -995,6 +995,10 @@ fn unmerge(aspace: &AddressSpace, lo: u64, hi: u64) -> Result<(), KsmError> {
 /// them, which is to give the range pages of its own ([`unshare_range`],
 /// `prep_move_vma`).
 pub fn has_merged_pages(aspace: &AddressSpace, base: u64, len: u64) -> bool {
+    // No look at every page of the range where KSM never merged any.
+    if !ksm_pages::is_used() && ZERO_PAGE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     let end = base.saturating_add(len);
     aspace.ksm_has_page(base, end, |page| is_merged(page) || is_zero_page(page))
 }

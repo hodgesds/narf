@@ -67,10 +67,15 @@ static PAGES: IrqSafeSpinLock<Pages> = IrqSafeSpinLock::new(Pages {
 /// where it never did.
 static USED: AtomicBool = AtomicBool::new(false);
 
+/// Whether KSM has merged a page since boot.
+pub(crate) fn is_used() -> bool {
+    USED.load(Ordering::Relaxed)
+}
+
 /// `folio_test_ksm`: whether KSM merged the page at `phys`. Such a page is never written to.
 #[inline]
 pub fn is_merged(phys: PhysAddr) -> bool {
-    USED.load(Ordering::Relaxed) && cow::frame_memcg_word(phys) & KSM != 0
+    is_used() && cow::frame_memcg_word(phys) & KSM != 0
 }
 
 impl Pages {
