@@ -617,6 +617,7 @@ pub(crate) static KERNEL_MEMORY: narf_memory::slowpath::Waiter = narf_memory::sl
     is_realtime: narf_scheduler::current_is_realtime,
     reclaim: reclaim_for_the_kernel,
     pause,
+    resched: let_others_run,
     writes: narf_userspace::oom::unwritten_file_pages,
     kill: kill_for_the_kernel,
     now: narf_time::monotonic_ns,
@@ -654,11 +655,22 @@ fn reclaim_for_the_kernel(reclaim: &mut dyn FnMut(Caller)) {
 /// milliseconds. Others get the CPU in any case.
 fn pause(ticket: ReclaimTicket, ms: u64) {
     let until = narf_time::monotonic_ns().saturating_add(ms.saturating_mul(1_000_000));
-    if !park(ticket, until) {
-        narf_scheduler::stackful::cooperative_yield();
+    if park(ticket, until) {
+        pass_on_a_wake();
+    } else {
+        let_others_run();
     }
-    // The caller may be in the middle of a poll that has left its waker somewhere: the
-    // wake that this pause has used up may have been for that.
+}
+
+/// `cond_resched`: on aarch64 nobody takes the CPU from a task in a system call.
+fn let_others_run() {
+    narf_scheduler::stackful::cooperative_yield();
+    pass_on_a_wake();
+}
+
+/// The caller may be in the middle of a poll that has left its waker somewhere: the wake
+/// that a pause has used up may have been for that.
+fn pass_on_a_wake() {
     if let Some(waker) = narf_scheduler::stackful::current_stackful_waker() {
         waker.wake();
     }

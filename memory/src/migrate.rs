@@ -56,7 +56,7 @@ pub fn resolve_address_space(root: PhysAddr) -> Option<Arc<AddressSpace>> {
         }
     }
     // `&'static dyn` is Copy, so drop the registry lock before calling the
-    // (task-enumerating, possibly allocating) resolver.
+    // task-enumerating resolver.
     let resolver = (*RESOLVER.lock())?;
     resolver.resolve(root)
 }
@@ -662,6 +662,9 @@ pub(crate) fn try_direct_compact(node: usize, order: usize) -> Option<usize> {
         return None;
     }
     DIRECT_COMPACT_EVENTS.fetch_add(1, Ordering::Relaxed);
+    // What is allocated for it neither compacts nor reclaims again
+    // (`memalloc_noreclaim_save` in `__alloc_pages_direct_compact`).
+    let _scope = crate::context::MemallocScope::reclaim();
     let migrated = compact_scan_node(node, order, DIRECT_COMPACT_MAX_BLOCKS);
     DIRECT_COMPACT_PAGES.fetch_add(migrated as u64, Ordering::Relaxed);
     Some(migrated)
@@ -882,7 +885,7 @@ mod tests {
     use crate::address_space::AddressSpace;
     use crate::PhysAddr;
     use alloc::sync::Arc;
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     static ASKED_ROOT: AtomicU64 = AtomicU64::new(0);
@@ -934,6 +937,22 @@ mod tests {
         }
     }
     static SINGLE_AS_RESOLVER: SingleAsResolver = SingleAsResolver;
+
+    /// The same, and asks for a block of its own meanwhile, once.
+    struct NestingResolver;
+    static ASKS: AtomicBool = AtomicBool::new(false);
+    static NESTED: AtomicBool = AtomicBool::new(false);
+    impl AddressSpaceResolver for NestingResolver {
+        fn resolve(&self, root: PhysAddr) -> Option<Arc<AddressSpace>> {
+            if ASKS.swap(false, Ordering::Relaxed) {
+                let node = crate::frame::node_for_phys(root.raw());
+                let nested = super::try_direct_compact(node, 1).is_some();
+                NESTED.store(nested, Ordering::Relaxed);
+            }
+            SINGLE_AS_RESOLVER.resolve(root)
+        }
+    }
+    static NESTING_RESOLVER: NestingResolver = NestingResolver;
 
     fn smoke_migrate_frame_relocates() -> TestResult {
         use super::{migrate_frame, MigrateError};
@@ -1785,7 +1804,9 @@ mod tests {
             return TestResult::Fail("materialize failed");
         }
         *TEST_AS.lock() = Some(aspace.clone());
-        register_address_space_resolver(&SINGLE_AS_RESOLVER);
+        ASKS.store(true, Ordering::Relaxed);
+        NESTED.store(false, Ordering::Relaxed);
+        register_address_space_resolver(&NESTING_RESOLVER);
 
         let result = (|| {
             if crate::rmap::owner_count(f0) != 1 {
@@ -1836,6 +1857,9 @@ mod tests {
             };
             if migrated != 1 {
                 return TestResult::Fail("direct_compact should migrate the one movable page");
+            }
+            if ASKS.load(Ordering::Relaxed) || NESTED.load(Ordering::Relaxed) {
+                return TestResult::Fail("an allocation for a compaction began another one");
             }
             if direct_compact_events() != ev0 + 1 || direct_compact_pages() != pg0 + 1 {
                 return TestResult::Fail(

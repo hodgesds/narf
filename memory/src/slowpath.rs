@@ -122,6 +122,8 @@ pub struct Waiter {
     pub reclaim: fn(&mut dyn FnMut(Caller)),
     /// Sleep until the cycle of the ticket is over, for so many milliseconds at most.
     pub pause: fn(ReclaimTicket, u64),
+    /// Let others have the CPU between two rounds (`cond_resched`).
+    pub resched: fn(),
     /// The pages of files that are not written yet, and those written since boot.
     pub writes: fn() -> (usize, u64),
     /// Have a process killed for an allocation, unless there is memory by now.
@@ -302,6 +304,8 @@ fn alloc_or_give_up(
             // together for a block, which may help the next time (`should_compact_retry`).
             if (order == 0 && !low) || without_a_block <= MAX_COMPACT_RETRIES {
                 retries.restart();
+                // Others may take all that is freed here, for long.
+                resched(waiter);
                 continue;
             }
         } else {
@@ -328,6 +332,10 @@ fn alloc_or_give_up(
                 Relief::Killed(_) | Relief::Underway => {}
                 Relief::Overdue | Relief::Disabled => return attempt(AllocContext::Kernel),
                 Relief::NoVictim => {
+                    // The last look before the end.
+                    if let Ok(frame) = attempt(AllocContext::KernelWaits) {
+                        return Ok(frame);
+                    }
                     report(waiter, Trouble::Deadlock, request);
                     return attempt(AllocContext::Kernel);
                 }
@@ -346,6 +354,11 @@ fn alloc_or_give_up(
 fn sleep(waiter: &Waiter, ticket: ReclaimTicket, ms: u64) {
     let _scope = MemallocScope::reclaim();
     (waiter.pause)(ticket, ms);
+}
+
+fn resched(waiter: &Waiter) {
+    let _scope = MemallocScope::reclaim();
+    (waiter.resched)();
 }
 
 fn kill(waiter: &Waiter, request: Request) -> Relief {
@@ -438,6 +451,7 @@ mod tests {
         pause: |_, _| {
             PAUSES.fetch_add(1, Ordering::Relaxed);
         },
+        resched: || {},
         writes: || (0, 0),
         kill: |_| {
             KILLS.fetch_add(1, Ordering::Relaxed);
@@ -680,6 +694,40 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("memory/slowpath", smoke_slowpath_scopes_kill_nobody);
+
+    /// What a refused page asks kswapd for: to have somebody killed if nothing can be freed,
+    /// but not in a scope that forbids it.
+    fn smoke_slowpath_scopes_ask_for_no_kill() -> TestResult {
+        use crate::frame::{alloc_frame_on_inner_ctx, free_frame, reclaim_node, zone_total};
+        use crate::reclaim::take_reclaim_request;
+
+        const ZONES: [Zone; 2] = [Zone::Dma32, Zone::Normal];
+        let node = reclaim_node(crate::frame::current_cpu_node());
+        let asks = |ctx| {
+            let _ = take_reclaim_request(node);
+            // More than there is.
+            let marks = ZONES.map(|zone| swap_min(zone, zone_total(zone) as u64 * 4));
+            let refused = alloc_frame_on_inner_ctx(node, ctx).map(free_frame).is_err();
+            for (zone, mark) in ZONES.into_iter().zip(marks) {
+                swap_min(zone, mark);
+            }
+            let request = take_reclaim_request(node);
+            (refused && request.ticket.is_some()).then_some(request.oom_authorized)
+        };
+        let outside = asks(AllocContext::KernelWaits);
+        let inside = [MemallocScope::nofs, MemallocScope::noio].map(|scope| {
+            let _scope = scope();
+            asks(AllocContext::KernelWaits)
+        });
+        if outside != Some(true) {
+            return TestResult::Fail("a refused page asked for no kill");
+        }
+        if inside != [Some(false); 2] {
+            return TestResult::Fail("a refused page asked for a kill in a scope");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/slowpath", smoke_slowpath_scopes_ask_for_no_kill);
 
     /// A task that is killed gets the reserve after one round, so that it can end.
     fn smoke_slowpath_lets_the_dying_end() -> TestResult {

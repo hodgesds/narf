@@ -14,7 +14,7 @@
 
 use core::fmt::{self, Write};
 
-use narf_filesystem::show_mem::{show_mem, show_stack};
+use narf_filesystem::show_mem::{show_mem, show_slab_if_large, show_stack};
 use narf_memory::hugetlb::memory_nodes;
 use narf_memory::reclaim::Constraint;
 use narf_memory::slowpath::{Request, Trouble};
@@ -205,6 +205,7 @@ fn show_oom(out: &mut dyn Write, request: Request, constraint: Constraint) -> fm
         crate::proc_task::oom_score_adj(asker.task)
     )?;
     show_state(out, &asker, asker.nodes, request)?;
+    show_slab_if_large(out)?;
     if narf_filesystem::procfs::sys_vm::oom_dump_tasks() {
         show_tasks(out, constraint)?;
     }

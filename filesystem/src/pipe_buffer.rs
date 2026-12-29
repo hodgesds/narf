@@ -213,6 +213,9 @@ impl PipeBufs {
             _memory: narf_memory::KernelCharge::current_anyway(Self::array_bytes(slots)),
         }
     }
+    /// What the array of [`Self::new`] takes.
+    pub const NEW_ARRAY_BYTES: u64 = Self::array_bytes(PIPE_DEFAULT_BYTES / PIPE_BUF);
+
     /// What an array of `slots` buffers takes.
     pub const fn array_bytes(slots: usize) -> u64 {
         (slots * core::mem::size_of::<PipeFrame>()) as u64

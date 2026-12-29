@@ -1394,7 +1394,12 @@ pub fn sys_timer_create(ctx: &mut dyn TrapContext) {
         return;
     }
 
-    // `alloc_posix_timer` takes the room for its signal, for SIGEV_NONE too.
+    // `alloc_posix_timer`: without memory for the timer it is -EAGAIN.
+    if !narf_memory::kmem::charge_first(size_of::<PosixTimer>() as u64) {
+        ctx.set_return(err(EAGAIN));
+        return;
+    }
+    // It takes the room for its signal too, for SIGEV_NONE as well.
     let Some(signal_charge) = crate::handlers::charge_signal(current_task_id()) else {
         ctx.set_return(err(EAGAIN));
         return;

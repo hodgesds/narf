@@ -24,7 +24,7 @@ use core::task::Waker;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_map::TcbQueue;
-use narf_memory::kmem::charge_first;
+use narf_memory::kmem::{charge_first, KernelItem};
 use narf_memory::KernelCharge;
 
 use crate::syscall::{SyscallReturn, TrapContext};
@@ -4472,108 +4472,127 @@ pub fn sys_msgget(ctx: &mut dyn TrapContext) {
     let flg = a.arg1;
     let ipc_ns = current_ipc_namespace_id();
     let (_, uid, gid, groups) = current_identity();
-    let id = with_msg_state(|state| {
-        if key as u64 != IPC_PRIVATE {
-            if let Some(&id) = state.key_ids.get(&(ipc_ns, key)) {
-                let queue = state
-                    .queues
-                    .get(&(ipc_ns, id))
-                    .expect("indexed SysV message queue missing");
-                let q = queue.lock();
-                if flg & IPC_CREAT != 0 && flg & IPC_EXCL != 0 {
-                    return Err(EEXIST);
+    // `newque` allocates before `ipc_addid` takes a lock. Here a queue is only known to be
+    // missing under the lock, so it is let go of once for that.
+    let mut memory: Option<KernelCharge> = None;
+    let id = loop {
+        let made = with_msg_state(|state| {
+            if key as u64 != IPC_PRIVATE {
+                if let Some(&id) = state.key_ids.get(&(ipc_ns, key)) {
+                    let queue = state
+                        .queues
+                        .get(&(ipc_ns, id))
+                        .expect("indexed SysV message queue missing");
+                    let q = queue.lock();
+                    if flg & IPC_CREAT != 0 && flg & IPC_EXCL != 0 {
+                        return Err(EEXIST);
+                    }
+                    let requested_bits = (flg as u32) & IPC_PERM_MASK;
+                    let requested =
+                        ((requested_bits >> 6) | (requested_bits >> 3) | requested_bits) & 0o7;
+                    if requested != 0
+                        && !ipc_allowed(
+                            uid, gid, &groups, q.uid, q.gid, q.cuid, q.cgid, q.mode, requested,
+                        )
+                    {
+                        return Err(EACCES);
+                    }
+                    return Ok(Some(id));
                 }
-                let requested_bits = (flg as u32) & IPC_PERM_MASK;
-                let requested =
-                    ((requested_bits >> 6) | (requested_bits >> 3) | requested_bits) & 0o7;
-                if requested != 0
-                    && !ipc_allowed(
-                        uid, gid, &groups, q.uid, q.gid, q.cuid, q.cgid, q.mode, requested,
-                    )
-                {
-                    return Err(EACCES);
+                if flg & IPC_CREAT == 0 {
+                    return Err(ENOENT);
                 }
-                return Ok(id);
             }
-            if flg & IPC_CREAT == 0 {
-                return Err(ENOENT);
+            if state
+                .usage
+                .get(&ipc_ns)
+                .is_some_and(|usage| usage.queue_count >= msg_max_queues())
+            {
+                return Err(ENOSPC);
             }
-        }
-        if state
-            .usage
-            .get(&ipc_ns)
-            .is_some_and(|usage| usage.queue_count >= msg_max_queues())
-        {
-            return Err(ENOSPC);
-        }
-        // Allocate the comparatively large per-CPU counter block and queue
-        // object before reserving an ID or publishing any registry indexes.
-        // Linux likewise allocates the queue before ipc_addid(); allocation
-        // failure must return ENOMEM without leaving a half-created object.
-        let counters = match state.usage.get(&ipc_ns) {
-            Some(usage) => Arc::clone(&usage.counters),
-            None => MsgNamespaceCounters::try_new()
-                .and_then(|counters| Arc::try_new(counters).ok())
-                .ok_or(ENOMEM)?,
-        };
-        let queue = Arc::try_new(IrqSafeSpinLock::new(MsgQueue {
-            removed: false,
-            key,
-            msgs: TcbQueue::new(),
-            uid,
-            gid,
-            cuid: uid,
-            cgid: gid,
-            mode: (flg as u32) & IPC_PERM_MASK,
-            stime: 0,
-            rtime: 0,
-            ctime: now_seconds(),
-            current_bytes: 0,
-            max_bytes: current_limits().msgmnb,
-            last_send_pid: 0,
-            last_recv_pid: 0,
-            send_wait_head: None,
-            send_wait_tail: None,
-            recv_wait_head: None,
-            recv_wait_tail: None,
-            wake_head: None,
-            wake_tail: None,
-            counters: Arc::clone(&counters),
-            _memory: KernelCharge::current_anyway(size_of::<MsgQueue>() as u64),
-        }))
-        .map_err(|_| ENOMEM)?;
-        let id = state
-            .ids
-            .entry(ipc_ns)
-            .or_default()
-            .allocate(msg_max_queues())?;
-        assert!(
-            state
-                .queues
-                .insert((ipc_ns, id), Arc::clone(&queue))
-                .is_none(),
-            "duplicate SysV message queue"
-        );
-        index_msg_queue((ipc_ns, id), &queue);
-        if key as u64 != IPC_PRIVATE {
+            let Some(memory) = memory.take() else {
+                return Ok(None);
+            };
+            // Allocate the comparatively large per-CPU counter block and queue
+            // object before reserving an ID or publishing any registry indexes.
+            // Linux likewise allocates the queue before ipc_addid(); allocation
+            // failure must return ENOMEM without leaving a half-created object.
+            let counters = match state.usage.get(&ipc_ns) {
+                Some(usage) => Arc::clone(&usage.counters),
+                None => MsgNamespaceCounters::try_new()
+                    .and_then(|counters| Arc::try_new(counters).ok())
+                    .ok_or(ENOMEM)?,
+            };
+            let queue = Arc::try_new(IrqSafeSpinLock::new(MsgQueue {
+                removed: false,
+                key,
+                msgs: TcbQueue::new(),
+                uid,
+                gid,
+                cuid: uid,
+                cgid: gid,
+                mode: (flg as u32) & IPC_PERM_MASK,
+                stime: 0,
+                rtime: 0,
+                ctime: now_seconds(),
+                current_bytes: 0,
+                max_bytes: current_limits().msgmnb,
+                last_send_pid: 0,
+                last_recv_pid: 0,
+                send_wait_head: None,
+                send_wait_tail: None,
+                recv_wait_head: None,
+                recv_wait_tail: None,
+                wake_head: None,
+                wake_tail: None,
+                counters: Arc::clone(&counters),
+                _memory: memory,
+            }))
+            .map_err(|_| ENOMEM)?;
+            let id = state
+                .ids
+                .entry(ipc_ns)
+                .or_default()
+                .allocate(msg_max_queues())?;
             assert!(
-                state.key_ids.insert((ipc_ns, key), id).is_none(),
-                "duplicate SysV message key index"
+                state
+                    .queues
+                    .insert((ipc_ns, id), Arc::clone(&queue))
+                    .is_none(),
+                "duplicate SysV message queue"
             );
-        }
-        match state.usage.entry(ipc_ns) {
-            alloc::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(MsgUsage {
-                    queue_count: 1,
-                    counters,
-                });
+            index_msg_queue((ipc_ns, id), &queue);
+            if key as u64 != IPC_PRIVATE {
+                assert!(
+                    state.key_ids.insert((ipc_ns, key), id).is_none(),
+                    "duplicate SysV message key index"
+                );
             }
-            alloc::collections::btree_map::Entry::Occupied(mut entry) => {
-                entry.get_mut().queue_count += 1;
+            match state.usage.entry(ipc_ns) {
+                alloc::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(MsgUsage {
+                        queue_count: 1,
+                        counters,
+                    });
+                }
+                alloc::collections::btree_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().queue_count += 1;
+                }
             }
+            Ok(Some(id))
+        });
+        match made {
+            Ok(Some(id)) => break Ok(id),
+            Ok(None) => {
+                let bytes = size_of::<MsgQueue>() as u64;
+                memory = KernelCharge::waiting(KernelItem::SlabUnreclaimable, bytes);
+                if memory.is_none() {
+                    break Err(ENOMEM);
+                }
+            }
+            Err(errno) => break Err(errno),
         }
-        Ok(id)
-    });
+    };
     match id {
         Ok(id) => ctx.set_return(SyscallReturn::ok(id)),
         Err(e) => ctx.set_return(err(e)),

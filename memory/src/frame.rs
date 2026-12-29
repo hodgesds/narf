@@ -2891,7 +2891,7 @@ fn reserve_permits_zoned(
         crate::reclaim::request_reclaim(reclaim_node(node), pages);
         return Err(FrameAllocError::Exhausted);
     }
-    Err(pressure_ticket(node))
+    Err(pressure_ticket(node, ctx))
 }
 
 /// [`reserve_permits_zoned`]. Memory of the kernel that it refuses, whose user can do
@@ -2952,9 +2952,12 @@ fn reserve_permits_strict(ctx: AllocContext, node: usize) -> Result<ReserveClaim
 
 /// The error of an allocation for a program that found no memory. The ticket in
 /// it is for a cycle of reclaim, which ends in the OOM killer if it frees
-/// nothing and the caller waits for it.
+/// nothing and the caller waits for it. Not so for a task that waits in a scope of a
+/// filesystem or of I/O, for which nobody is killed (`__GFP_FS` in `out_of_memory`). A
+/// [`AllocContext::KernelAboveMin`] page is refused there, and waited for outside.
 #[cold]
-fn pressure_ticket(node: usize) -> FrameAllocError {
+fn pressure_ticket(node: usize, ctx: AllocContext) -> FrameAllocError {
+    let may_kill = ctx != AllocContext::KernelWaits || crate::context::alloc_flags().may_enter_fs();
     let node = reclaim_node(node);
     // A page of any node will do, and the kswapd of a node reclaims there alone
     // (Linux `wake_all_kswapds`, and `shrink_zones` along the zonelist).
@@ -2963,7 +2966,7 @@ fn pressure_ticket(node: usize) -> FrameAllocError {
         crate::reclaim::request_reclaim(others.trailing_zeros() as usize, 1);
         others &= others - 1;
     }
-    crate::reclaim::request_reclaim_ticket(node, 1, true)
+    crate::reclaim::request_reclaim_ticket(node, 1, may_kill)
         .map_or(FrameAllocError::Exhausted, FrameAllocError::ReservePressure)
 }
 
@@ -4553,7 +4556,10 @@ fn make_room_first(node: usize, zone: buddy::Zone, pages: usize, ctx: AllocConte
 /// Reserve-aware core of `alloc_frame` / `alloc_frame_on`. `User` allocations
 /// are refused (and the reclaimer woken) once they would breach the `min`
 /// watermark reserve; `Kernel` allocations may consume it.
-fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame, FrameAllocError> {
+pub(crate) fn alloc_frame_on_inner_ctx(
+    node: usize,
+    ctx: AllocContext,
+) -> Result<PhysFrame, FrameAllocError> {
     crate::leaf_lock::assert_none_held("frame allocation");
     let flags = crate::context::alloc_flags();
     make_room_first(node, default_zone(), 1, ctx);
@@ -4601,7 +4607,7 @@ fn alloc_frame_on_inner_ctx(node: usize, ctx: AllocContext) -> Result<PhysFrame,
         } else if matches!(r, Err(FrameAllocError::Exhausted)) {
             // The reserve check passed, but other CPUs took the pages since. A
             // fault waits for reclaim and tries again.
-            r = Err(pressure_ticket(node));
+            r = Err(pressure_ticket(node, ctx));
         }
     }
     r

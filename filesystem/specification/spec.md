@@ -2524,7 +2524,7 @@ for the pages of a vCPU is made before the lock of the VM is taken; without it
 to nobody, as with the DMA API of Linux; `SecPageTables` of `/proc/meminfo` has both.
 `slab_reclaimable` has the cached names and what a filesystem makes of an inode for
 them (`FileOps::inode_is_charged` is true where the filesystem pays for the inode itself,
-as tmpfs does, whose inodes are unreclaimable). Reclaim in a cgroup lets go of the names
+as tmpfs does, whose inodes are unreclaimable, and `ENOSPC` without room). Reclaim in a cgroup lets go of the names
 charged there that nobody uses. A `fork` whose kernel stack or page tables
 find no room below `memory.max` is `ENOMEM`; a page fault past it gets no page table,
 waits for room and is tried again. Every memory cgroup has a
@@ -2632,7 +2632,9 @@ events, and with all its pages in `pgalloc_*` and `pgfree`. `pgscan_*`, `pgsteal
 `nr_vmscan_write` are counted by node.
 `show_mem::show_mem(out, nodes, lowmem)` writes the same numbers in the lines of Linux's
 `__show_mem`, for the kernel log when memory has run out, and `show_mem::show_stack(out)`
-the call chain of the caller by name. Neither allocates. `show_mem::note_present()` is
+the call chain of the caller by name. `show_mem::show_slab_if_large(out)` adds what the
+kernel heap holds, by the size of its objects, if more of it is unreclaimable than programs
+and files have (`dump_unreclaimable_slab`). None allocates. `show_mem::note_present()` is
 called at boot, while the size of the zones can still be found out.
 The counters of `enum node_stat_item` are kept for each node: file pages (shared
 memory among them), dirty, written and mapped ones, anonymous memory, shared
