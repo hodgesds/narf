@@ -82,6 +82,7 @@ struct ReclaimWaiter {
 }
 
 impl ReclaimWaiter {
+    #[cfg(feature = "kernel-test")]
     fn new(ticket: ReclaimTicket, waker: Waker) -> Self {
         Self::until(ticket, waker, NO_END)
     }
