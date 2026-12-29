@@ -173,9 +173,6 @@ pub fn mapping_info(name: &str) -> Option<MappingInfo> {
         t.devices().iter().map(|d| (d.name, d.id)).collect()
     });
     let suspended = map.live.is_suspended();
-    let backings = table.map_or_else(Vec::new, |t| {
-        t.devices().iter().map(|d| (d.name, d.id)).collect()
-    });
     let md = map.metadata.lock();
     Some(MappingInfo {
         name: md.name.clone(),
