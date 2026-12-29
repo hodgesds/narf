@@ -116,9 +116,12 @@ mod tests {
         Some((children, [a, b]))
     }
 
+    /// The accept queue, the half-open ones, which children are left, and the children.
+    type Stopped = (Vec<u32>, usize, [bool; 3], [u32; 3]);
+
     /// What the second listener has and which of the children are left, after the first
     /// one stopped.
-    fn after_the_first_stops(on: i64) -> Option<(Vec<u32>, usize, [bool; 3], [u32; 3])> {
+    fn after_the_first_stops(on: i64) -> Option<Stopped> {
         __reset_for_test();
         INITIAL.migrate_req.set(on);
         let (children, [a, b]) = group()?;
