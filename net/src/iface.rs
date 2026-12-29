@@ -4502,6 +4502,9 @@ impl NetIfaceSnapshot {
 /// maps where it lies, or in memory the driver copies. Linux builds every
 /// skb in memory the driver maps (`dma_map_single`); a pool buffer is
 /// NARF's form of it.
+// The frame is held by value: boxing it would add an allocation to every
+// packet that is built in a pool buffer.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum TxBuf {
     Pool(crate::Frame),
     Mem(Vec<u8>),

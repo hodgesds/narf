@@ -687,6 +687,9 @@ const TX_WAIT_PROBE_NS: u64 = 10_000_000;
 /// An egress frame the stack built, either as a plain `Vec` (classic copy TX)
 /// or directly in a DMA buffer from the iface's TX pool (zero-copy TX, P-F).
 /// `emit_tcb_frame` dispatches each to the matching driver hand-off.
+// The frame is held by value: boxing it would add an allocation to every
+// zero-copy segment.
+#[allow(clippy::large_enum_variant)]
 enum TxFrame {
     Owned(Vec<u8>),
     Dma(crate::Frame),

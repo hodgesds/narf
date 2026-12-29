@@ -1046,7 +1046,7 @@ fn smoke_tun_merged_frames_for_a_bridge() -> TestResult {
             _ => return Err("a frame that came alone is not VIRTIO_NET_HDR_F_DATA_VALID"),
         }
         if tun_set_offload(reader, TUN_F_CSUM | TUN_F_TSO4) != Ok(())
-            || !iface::lookup(BRIDGE).is_some_and(|dev| dev.offloads.max_tso_bytes != 0)
+            || iface::lookup(BRIDGE).is_none_or(|dev| dev.offloads.max_tso_bytes == 0)
         {
             return Err("the bridge does not take what its port can do");
         }
