@@ -505,8 +505,8 @@ fn get_or_add(entry: SwapPte, ahead: usize) -> Result<(CachedPage, bool), SwapEr
             crate::frame::free_frame(frame);
             // The kernel itself has no page left. The needed page waits for reclaim, as when
             // there is none for it.
-            let ticket = (ahead == 0).then(|| crate::reclaim::request_cycle_ticket(node));
-            let ticket = ticket.flatten();
+            let ask = || crate::reclaim::request_reclaim_ticket(node, 1, true);
+            let ticket = (ahead == 0).then(ask).flatten();
             return Err(ticket.map_or(SwapError::MapFailed, SwapError::ReclaimPressure));
         }
         let added = insert(&mut SWAP.lock(), entry, phys);

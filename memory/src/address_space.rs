@@ -11877,9 +11877,9 @@ impl AddressSpace {
                         // SAFETY: forwarded caller contract.
                         let served = unsafe { self.serve_swap_fault(v, batch, write, fault_task) };
                         match served {
-                            // The swap cache has another page for it by now, or is busy
-                            // with this one: look anew, as above.
-                            Err(AddressSpaceError::InSwap) if wait.pause() || !wait.gave_up() => {}
+                            // The swap cache has another page for it by now: look anew.
+                            // Who is no task has waited for as long as it may.
+                            Err(AddressSpaceError::InSwap) if wait.pause() => {}
                             served => return served,
                         }
                     }
