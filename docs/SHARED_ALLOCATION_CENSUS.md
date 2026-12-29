@@ -233,6 +233,19 @@ retirement lists. What it enters is shared, whichever domain the task runs in:
 | RCU retirement lists | the header, with the object behind it | made in `with_shared_alloc` |
 | block layer stage | the entry of a request, with its wakers | made in `with_shared_alloc` |
 
+A driver's receive path runs the network stack, and a protocol timer or the
+transmit work may end in a socket as well. What the stack keeps for a socket is
+shared, whichever domain the driver is in:
+
+| Entry into the stack | From |
+|---|---|
+| `tcp_stack::rx_handler*`, `gro_flush`, `phy_rx_reinject` | a driver's receive task or interrupt, a loadable module |
+| `net_tx_action`, the CAN timer, the transmit watchdog's reset | works of DRIVER_0 |
+| a configuration change of virtio-net | its task in DRIVER_0 |
+
+Each opens the window around all it does. The rights stay the driver's, since the
+frame is in its buffer.
+
 A timer callback runs in the round of whatever task is on the CPU, so what it
 allocates is shared as well: both expiry paths open the window around it.
 

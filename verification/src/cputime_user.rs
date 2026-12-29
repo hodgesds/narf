@@ -185,14 +185,22 @@ pub(crate) struct FastTimer {
 
 impl FastTimer {
     pub(crate) fn start() -> Self {
+        Self::slowed(1)
+    }
+
+    /// A timer with `times` the period of [`Self::start`]'s.
+    pub(crate) fn slowed(times: u32) -> Self {
         let irqs_were_enabled = narf_arch::interrupts_enabled();
         // SAFETY: the interrupt controller and timer are initialized before
         // kernel tests run, and no IRQ-unsafe lock is held here.
         unsafe {
             #[cfg(target_arch = "x86_64")]
-            narf_interrupts::x86_64::apic::start_timer(narf_interrupts::VECTOR_TIMER, 10_000);
+            narf_interrupts::x86_64::apic::start_timer(
+                narf_interrupts::VECTOR_TIMER,
+                10_000 * times,
+            );
             #[cfg(target_arch = "aarch64")]
-            narf_interrupts::aarch64::timer::start_timer(20_000);
+            narf_interrupts::aarch64::timer::start_timer(20_000 * u64::from(times));
             narf_arch::enable_interrupts();
         }
         Self { irqs_were_enabled }
