@@ -22,7 +22,7 @@ use crate::opcode as op;
 
 /// Interval of a directed advertisement (Linux
 /// `hci_le_directed_advertising_sync`).
-const DIRECTED_INTERVAL: u16 = 0x0020;
+const DIRECTED_INTERVAL: (u16, u16) = (0x0020, 0x0020);
 
 /// How long the peer has to answer one (Linux `L2CAP_CONN_TIMEOUT`, the send
 /// timeout of a socket).

@@ -7694,7 +7694,7 @@ mod tests {
             (
                 op::HCI_LE_SET_ADVERTISING_PARAMETERS,
                 &[
-                    0x00, 0x08, 0x00, 0x08, 0x02, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0x07, 0x00,
+                    0xA0, 0x00, 0xF0, 0x00, 0x02, 0x01, 0x00, 0, 0, 0, 0, 0, 0, 0x07, 0x00,
                 ],
             ),
             (op::HCI_LE_SET_ADVERTISING_DATA, &adv_params),

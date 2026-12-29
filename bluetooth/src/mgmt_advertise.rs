@@ -164,9 +164,14 @@ pub(crate) fn plan(
         }
         _ => ADV_SCAN_IND,
     };
+    let interval = if connectable || settings & SETTING_DISCOVERABLE != 0 {
+        INTERVAL
+    } else {
+        INTERVAL_FAST
+    };
     commands.push((
         op::HCI_LE_SET_ADVERTISING_PARAMETERS,
-        parameters(INTERVAL, adv_type, own_type, &[0; 7]),
+        parameters(interval, adv_type, own_type, &[0; 7]),
     ));
     let (adv_data, scan_rsp) = match &instance {
         Some(inst) => build_instance_data(index, settings, inst),
@@ -189,14 +194,24 @@ const ADV_NONCONN_IND: u8 = 0x03;
 
 /// The interval of an advertisement to everybody (Linux
 /// `le_adv_min_interval`, `le_adv_max_interval`).
-const INTERVAL: u16 = 0x0800;
+const INTERVAL: (u16, u16) = (0x0800, 0x0800);
+
+/// The least and the greatest one of an advertisement that nobody can connect
+/// to while this side is not discoverable (Linux
+/// `DISCOV_LE_FAST_ADV_INT_MIN`, `DISCOV_LE_FAST_ADV_INT_MAX`).
+const INTERVAL_FAST: (u16, u16) = (0x00A0, 0x00F0);
 
 /// LE Set Advertising Parameters (§7.8.5), on all channels, for the peer
 /// `peer` with its address type if the type of advertisement names one.
-pub(crate) fn parameters(interval: u16, adv_type: u8, own_type: u8, peer: &[u8; 7]) -> Vec<u8> {
+pub(crate) fn parameters(
+    interval: (u16, u16),
+    adv_type: u8,
+    own_type: u8,
+    peer: &[u8; 7],
+) -> Vec<u8> {
     let mut params = Vec::with_capacity(15);
-    params.extend_from_slice(&interval.to_le_bytes());
-    params.extend_from_slice(&interval.to_le_bytes());
+    params.extend_from_slice(&interval.0.to_le_bytes());
+    params.extend_from_slice(&interval.1.to_le_bytes());
     params.extend_from_slice(&[adv_type, own_type]);
     params.extend_from_slice(peer);
     // Channels 37 to 39; everybody may scan and connect.
