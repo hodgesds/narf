@@ -94,6 +94,10 @@ pub use legacy::{c1, s1, ConfirmInputs, EncKey};
 mod cross_transport;
 pub use cross_transport::{h6, h7, link_key_from_ltk, ltk_from_link_key};
 
+#[path = "smp_bredr.rs"]
+mod bredr;
+pub use bredr::CrossPairing;
+
 #[cfg(any(test, feature = "kernel-test"))]
 #[path = "smp_legacy_tests.rs"]
 mod legacy_tests;
@@ -144,6 +148,7 @@ pub const SMP_FAILED_REPEATED_ATTEMPTS: u8 = 0x09;
 pub const SMP_FAILED_INVALID_PARAMETERS: u8 = 0x0A;
 pub const SMP_FAILED_DHKEY_CHECK_FAILED: u8 = 0x0B;
 pub const SMP_FAILED_NUMERIC_COMPARISON_FAILED: u8 = 0x0C;
+pub const SMP_FAILED_CROSS_TRANSPORT: u8 = 0x0E;
 pub const SMP_FAILED_KEY_REJECTED: u8 = 0x0F;
 
 // ── IO Capability values (§3.5.1, table 3.3) ─────────────────────
@@ -793,6 +798,9 @@ pub enum PairingError {
     /// This controller does no LE. The pump maps this to Pairing Failed
     /// 0x05 (Pairing Not Supported).
     NotSupported,
+    /// Keys for the other transport are asked for on a BR/EDR link that is
+    /// not encrypted with AES-CCM. The pump maps this to Pairing Failed 0x0E.
+    CrossTransport,
     /// The entropy source gave no randomness for a key or a nonce,
     /// so nothing derived from it leaves this side. The pump maps
     /// this to Pairing Failed 0x08.

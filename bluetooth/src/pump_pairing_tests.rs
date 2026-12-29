@@ -13,22 +13,24 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::tests::{
-    gatt_client_bring_up_connected, run_fixture, set_bondable, smp888_acl, smp888_bring_up_connect,
-    smp888_encryption_change_event, smp888_ltk_request_event, smp888_replenish, smp888_step_acls,
-    smp888_step_event, ScriptedTransport, SMP888_HANDLE, SMP888_LOCAL_ADDR, SMP888_PEER_ADDR,
+    classic_link, gatt_client_bring_up_connected, run_fixture, set_bondable, smp888_acl,
+    smp888_bring_up_connect, smp888_encryption_change_event, smp888_ltk_request_event,
+    smp888_replenish, smp888_step_acls, smp888_step_event, ScriptedTransport, SEC_HANDLE, SEC_PEER,
+    SMP888_HANDLE, SMP888_LOCAL_ADDR, SMP888_PEER_ADDR,
 };
 use super::{
     link_state, pump_once, smp_user_confirm, test_entropy, with_core, NarfSmpCrypto, SmpSession,
 };
 use crate::bond_store::{Bond, KeyRole};
-use crate::classic_security::LK_UNAUTH_COMBINATION_P256;
+use crate::classic_security::{LinkKey, LK_UNAUTH_COMBINATION_P256};
 use crate::gap::DISCONNECT_REASON_AUTH_FAILURE;
+use crate::l2cap::CID_BREDR_SMP;
 use crate::opcode as op;
 use crate::smp::{
-    link_key_from_ltk, Initiator, KeyOffer, Pdu, SecureConnections, SMP_ENCRYPTION_INFORMATION,
-    SMP_FAILED_AUTH_REQUIREMENTS, SMP_FAILED_KEY_REJECTED, SMP_IDENTITY_INFORMATION,
-    SMP_PAIRING_FAILED, SMP_PAIRING_KEYPRESS_NOTIFICATION, SMP_PAIRING_REQUEST,
-    SMP_PAIRING_RESPONSE, SMP_SECURITY_REQUEST,
+    link_key_from_ltk, ltk_from_link_key, Initiator, KeyOffer, Pdu, SecureConnections,
+    SMP_ENCRYPTION_INFORMATION, SMP_FAILED_AUTH_REQUIREMENTS, SMP_FAILED_KEY_REJECTED,
+    SMP_IDENTITY_INFORMATION, SMP_PAIRING_FAILED, SMP_PAIRING_KEYPRESS_NOTIFICATION,
+    SMP_PAIRING_REQUEST, SMP_PAIRING_RESPONSE, SMP_SECURITY_REQUEST,
 };
 
 /// Hand `pdus` to the pump as the peer's, and return its answers.
@@ -380,3 +382,73 @@ fn smoke_pump_peripheral_starts_a_pairing() -> TestResult {
     })
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_peripheral_starts_a_pairing);
+
+/// The Security Manager channel of a BR/EDR link: a Security Request has no
+/// place there, a link without AES-CCM gives no keys for LE, and one with it
+/// gives the long term key that goes with its link key.
+fn smoke_pump_bredr_link_gives_a_long_term_key() -> TestResult {
+    run_fixture(|| {
+        test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+        let fake = Arc::new(ScriptedTransport::new());
+        classic_link(&fake)?;
+        set_bondable(true);
+        let mut address = [0u8; 6];
+        address.copy_from_slice(&SEC_PEER);
+        let key = LinkKey {
+            bd_addr: address,
+            key_type: LK_UNAUTH_COMBINATION_P256,
+            value: [0x3C; 16],
+            pin_len: 0,
+        };
+        let _ = crate::mgmt::store_link_key(0, key);
+        // CT2, a full key, EncKey both ways.
+        let request = Pdu {
+            code: SMP_PAIRING_REQUEST,
+            payload: alloc::vec![0x00, 0x00, 0x20, 0x10, 0x01, 0x01],
+        };
+        let step = |pdu: &Pdu| {
+            let conn_idx = with_core(0, |core| {
+                let conn_idx = core
+                    .connections
+                    .iter()
+                    .position(|c| c.handle == SEC_HANDLE)?;
+                core.route_bredr_smp(conn_idx, pdu);
+                Some(conn_idx)
+            });
+            let before = fake.sent_acl_frames().len();
+            let _ = pump_once(0);
+            let sent = fake.sent_acl_frames().into_iter().skip(before);
+            let frames = sent.filter(|(_, f)| f.cid == CID_BREDR_SMP);
+            let answers: Vec<Vec<u8>> = frames.map(|(_, f)| f.payload).collect();
+            conn_idx.flatten().map(|_| answers).unwrap_or_default()
+        };
+        let ask = Pdu {
+            code: SMP_SECURITY_REQUEST,
+            payload: alloc::vec![0x09],
+        };
+        if step(&ask) != [[SMP_PAIRING_FAILED, 0x07]]
+            || step(&request) != [[SMP_PAIRING_FAILED, 0x0E]]
+        {
+            return Err("a request that has no place here was not refused");
+        }
+        fake.enqueue_event(smp888_encryption_change_event(SEC_HANDLE, 0, 2));
+        let _ = pump_once(0);
+        let answer = step(&request);
+        if answer.first().and_then(|pdu| pdu.first()) != Some(&SMP_PAIRING_RESPONSE) {
+            return Err("the Pairing Request was not answered over the encrypted link");
+        }
+        let mut peer = [0u8; 7];
+        peer[1..].copy_from_slice(&address);
+        let held = with_core(0, |core| {
+            core.bonds.lookup(&peer, KeyRole::Both).map(|b| b.ltk)
+        });
+        if held.flatten() != Some(ltk_from_link_key(&NarfSmpCrypto, &[0x3C; 16], true)) {
+            return Err("the long term key is not the one of the link key");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "bluetooth/pump",
+    smoke_pump_bredr_link_gives_a_long_term_key
+);

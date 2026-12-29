@@ -226,6 +226,10 @@ pub use classic_pairing::{
 mod paired_keys;
 use paired_keys::Paired;
 
+#[path = "pump_bredr_smp.rs"]
+mod bredr_smp;
+use bredr_smp::{CrossTransport, FIXED_CHANNEL_SMP};
+
 #[path = "pump_buffers.rs"]
 mod buffers;
 pub use buffers::{channel_ready, read_channel, read_rfcomm, read_sco, set_buffers};
@@ -592,6 +596,8 @@ struct Connection {
     auth_failure: bool,
     dispatcher: l2cap::Dispatcher,
     smp: Option<SmpSession>,
+    /// Pairing over a BR/EDR link, for keys of LE.
+    cross: CrossTransport,
     /// GATT client record, present only on central-role
     /// connections (issue #1313). Peripheral-role connections
     /// keep server-only dispatch.
@@ -639,6 +645,7 @@ impl Connection {
             auth_failure: false,
             dispatcher: l2cap::Dispatcher::new(),
             smp: None,
+            cross: CrossTransport::default(),
             client: None,
             hogp: None,
             channel_selection_algorithm: None,
@@ -2966,7 +2973,7 @@ impl PumpCore {
         let Some(conn) = self.connection_mut(handle) else {
             return;
         };
-        if frame.cid == CID_SMP {
+        if matches!(frame.cid, CID_SMP | l2cap::CID_BREDR_SMP) {
             conn.cipher.note_smp_sent();
         }
         if conn.tx_overrun || conn.tx_answers >= 2 * TX_QUEUE_LIMIT {
@@ -4934,6 +4941,7 @@ fn smp_fail_reason(err: &PairingError) -> u8 {
         PairingError::AuthRequirements => smp::SMP_FAILED_AUTH_REQUIREMENTS,
         PairingError::KeySize => smp::SMP_FAILED_ENCRYPTION_KEY_SIZE,
         PairingError::KeyRejected => smp::SMP_FAILED_KEY_REJECTED,
+        PairingError::CrossTransport => smp::SMP_FAILED_CROSS_TRANSPORT,
         PairingError::NotSupported => smp::SMP_FAILED_PAIRING_NOT_SUPPORTED,
         PairingError::BlockedKey | PairingError::InvalidParameters => {
             smp::SMP_FAILED_INVALID_PARAMETERS
@@ -5979,8 +5987,9 @@ impl PumpCore {
                         self.release_handle_claims(cc.handle);
                         self.forget_link_packets(cc.handle);
                         self.connections.retain(|c| c.handle != cc.handle);
-                        self.connections
-                            .push(Connection::new(cc.handle, false, peer));
+                        let mut conn = Connection::new(cc.handle, false, peer);
+                        conn.cross.central = classic_completed;
+                        self.connections.push(conn);
                         let known = self.classic_eir(&cc.bd_addr);
                         crate::mgmt::device_connected(
                             self.index,
@@ -6321,6 +6330,9 @@ impl PumpCore {
             self.queue_frame(handle, le, &BFrame::new(CID_SMP, out.encode()));
         }
         self.on_link_encryption(handle, status, enabled);
+        if let Some(conn_idx) = self.connections.iter().position(|c| c.handle == handle) {
+            self.start_cross_pairing(conn_idx);
+        }
     }
 }
 
@@ -6343,6 +6355,12 @@ impl PumpCore {
     fn route_frame(&mut self, conn_idx: usize, frame: &BFrame) {
         let handle = self.connections[conn_idx].handle;
         let le = self.connections[conn_idx].le;
+        if frame.cid == l2cap::CID_BREDR_SMP && !le {
+            if let Some(pdu) = smp::Pdu::decode(&frame.payload) {
+                self.route_bredr_smp(conn_idx, &pdu);
+            }
+            return;
+        }
         match l2cap::Dispatcher::classify_cid(frame.cid) {
             CidClass::Att => {
                 let Some(pdu) = att::Pdu::decode(&frame.payload) else {
@@ -7093,8 +7111,11 @@ impl PumpCore {
                         data.extend_from_slice(&0x0000u16.to_le_bytes()); // success
                                                                           // Fixed channels served on a BR/EDR link:
                                                                           // 0x0001 signalling and 0x0004 ATT. LE
-                                                                          // signalling and SMP are for LE links.
-                        let mask: u64 = (1 << 1) | (1 << 4);
+                                                                          // signalling and SMP on 0x0006 are for LE.
+                        let mut mask: u64 = (1 << 1) | (1 << 4);
+                        if self.offers_bredr_smp() {
+                            mask |= FIXED_CHANNEL_SMP;
+                        }
                         data.extend_from_slice(&mask.to_le_bytes());
                     }
                     _ => {
@@ -7107,6 +7128,9 @@ impl PumpCore {
                     data,
                 }
                 .encode(out);
+            }
+            Some(SignallingCode::InformationResponse) => {
+                self.on_information(conn_idx, &cmd.data);
             }
             Some(SignallingCode::ConnectionRequest) => {
                 self.answer_bredr_connect(conn_idx, cmd, out);
@@ -21419,12 +21443,12 @@ mod tests {
 
     // ── Queue limits, pairing policy and service security ─────────
 
-    const SEC_HANDLE: u16 = 0x0041;
-    const SEC_PEER: [u8; 6] = [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
+    pub(super) const SEC_HANDLE: u16 = 0x0041;
+    pub(super) const SEC_PEER: [u8; 6] = [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
 
     /// Bring controller 0 up with one BR/EDR link, both ends doing Secure
     /// Simple Pairing.
-    fn classic_link(fake: &Arc<ScriptedTransport>) -> Result<(), &'static str> {
+    pub(super) fn classic_link(fake: &Arc<ScriptedTransport>) -> Result<(), &'static str> {
         classic_link_unread(fake)?;
         read_features(fake, true);
         Ok(())

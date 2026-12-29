@@ -14,7 +14,9 @@ use crate::classic_security::{
     LinkKey, LK_AUTH_COMBINATION_P256, LK_DEBUG_COMBINATION, LK_UNAUTH_COMBINATION_P256,
 };
 use crate::identity::{self, Irk};
-use crate::smp::{EncKey, Initiator, PairingMethod, Responder};
+use crate::smp::{
+    cut_to_size, ltk_from_link_key, CrossPairing, EncKey, Initiator, PairingMethod, Responder,
+};
 
 /// What a completed session leaves: the keys to store, and the
 /// CSRK this side handed out, which only userspace keeps.
@@ -90,6 +92,46 @@ impl Paired {
     }
 }
 
+impl Paired {
+    /// What the pairing `s` over a BR/EDR link with the key `link_key` leaves
+    /// for LE with the same peer (Linux `sc_generate_ltk`).
+    pub(super) fn over_bredr(
+        s: &CrossPairing,
+        peer_addr: [u8; 7],
+        link_key: Option<&LinkKey>,
+        bonding: bool,
+    ) -> Self {
+        let derived = link_key.filter(|_| s.derives_ltk);
+        let ltk = derived.map(|key| {
+            let full = ltk_from_link_key(&NarfSmpCrypto, &key.value, s.ct2);
+            cut_to_size(full, s.key_size)
+        });
+        let made_by = |kind| link_key.is_some_and(|key| key.key_type == kind);
+        let debug = made_by(LK_DEBUG_COMBINATION);
+        Self {
+            // The address is a public one of LE as well.
+            bond: Bond {
+                peer_addr,
+                role: KeyRole::Both,
+                ltk: ltk.unwrap_or_default(),
+                ediv: 0,
+                rand: [0; 8],
+                key_size: s.key_size,
+                authenticated: made_by(LK_AUTH_COMBINATION_P256),
+                debug,
+                bonding: bonding && !debug,
+                peer_irk: s.peer_irk,
+                peer_identity_addr: s.peer_identity_addr,
+                peer_csrk: s.peer_csrk,
+            },
+            // Without a key derived there is none to hold.
+            legacy: ltk.is_none().then_some([None, None]),
+            own_csrk: s.own_csrk(),
+            link_key: None,
+        }
+    }
+}
+
 /// The bonds to keep: `bond` itself, or one for each long term key that a
 /// legacy pairing has handed out.
 fn bonds(bond: Bond, legacy: Option<[Option<(KeyRole, EncKey)>; 2]>) -> Vec<Bond> {
@@ -143,7 +185,9 @@ impl PumpCore {
                 identity::add(self.index as u16, Irk { identity, key, rpa });
                 crate::mgmt::new_irk(self.index, &bond);
                 bond.peer_addr = identity;
-                self.identify_peer(conn_idx, identity);
+                if self.connections[conn_idx].le {
+                    self.identify_peer(conn_idx, identity);
+                }
             }
             None => {
                 bond.peer_irk = None;

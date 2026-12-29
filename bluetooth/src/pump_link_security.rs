@@ -64,6 +64,9 @@ const LMP_EXTENDED_FEATURES: u8 = 0x80;
 /// LMP features page 1, byte 0: the peer's host does Secure Simple
 /// Pairing (Linux `LMP_HOST_SSP`).
 const LMP_HOST_SSP: u8 = 0x01;
+/// LMP features page 1, byte 0: the peer's host does LE (Linux
+/// `LMP_HOST_LE`).
+const LMP_HOST_LE: u8 = 0x02;
 /// Shortest encryption key a channel runs over (Linux
 /// `HCI_MIN_ENC_KEY_SIZE`).
 const MIN_ENC_KEY_SIZE: u8 = 7;
@@ -108,6 +111,16 @@ impl LinkCipher {
     /// [`SMP_TIMEOUT_MS`] from here.
     pub(super) fn note_smp_sent(&mut self) {
         self.smp_deadline = Some(Deadline::after_ms(SMP_TIMEOUT_MS));
+    }
+
+    /// Whether a BR/EDR link is encrypted with AES-CCM.
+    pub(super) fn aes_ccm(&self) -> bool {
+        self.enabled == ENCRYPTED_AES_CCM
+    }
+
+    /// How long the key is, once that is known.
+    pub(super) fn key_octets(&self) -> Option<u8> {
+        self.key_size
     }
 
     /// Whether the key's length is known to be too short for any channel.
@@ -192,7 +205,9 @@ impl Connection {
     /// Whether a pairing is under way, or asked for, that
     /// [`LinkCipher::smp_deadline`] is about.
     fn awaits_smp(&self) -> bool {
-        self.cipher.asked_central.is_some() || self.smp.as_ref().is_some_and(|s| !s.is_done())
+        self.cipher.asked_central.is_some()
+            || self.cross.session.is_some()
+            || self.smp.as_ref().is_some_and(|s| !s.is_done())
     }
 
     fn security(&self, level: u8) -> LinkSecurity {
@@ -567,6 +582,8 @@ impl PumpCore {
         };
         if let Some(conn) = self.connection_mut(handle) {
             conn.cipher.peer_ssp = Some(ssp);
+            conn.cross.le_host =
+                (page.status, page.page) == (0, 1) && page.features[0] & LMP_HOST_LE != 0;
         }
         self.link_security_settled(handle);
     }

@@ -299,6 +299,9 @@ impl PumpCore {
             }
             return;
         }
+        if let Some(conn) = handle.and_then(|handle| self.connection_mut(handle)) {
+            conn.cross.new_link_key = true;
+        }
         let old = crate::mgmt::link_key(index, &n.bd_addr).map(|k| k.key_type);
         let (new, pin_len) = {
             let p = self.pairing(&n.bd_addr);
@@ -320,6 +323,14 @@ impl PumpCore {
         }
         crate::mgmt::store_link_key(index, key);
         self.pairing_entry(&n.bd_addr).flush_key = !new.persistent;
+    }
+
+    /// Whether the link key of `peer` goes with its link (Linux
+    /// `HCI_CONN_FLUSH_KEY`).
+    pub(super) fn link_key_is_temporary(&self, peer: &[u8; 7]) -> bool {
+        self.classic_pairings
+            .iter()
+            .any(|p| p.bd_addr == peer[1..] && p.flush_key)
     }
 
     /// PIN Code Request (§7.7.22, legacy pairing): refused when the

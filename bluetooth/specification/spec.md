@@ -955,6 +955,10 @@ identity and complete firmware/protocol enable before generic HCI commands.
   key as well (`smp_cross_transport.rs`, §2.4.2.4: `h6`, or `h7` when both
   sides set CT2), which is reported with NEW_LINK_KEY and held like one of a
   BR/EDR pairing;
+  the other way round, a BR/EDR link with a new key and AES-CCM has its
+  central exchange features and identities on the channel 0x0007
+  (`smp_bredr.rs`, `pump_bredr_smp.rs`, Linux `bredr_pairing`), where both
+  derive the LE long term key from the link key;
   `KeyOffer` says what a side offers and asks for). After authentication every
   session, bonding or not, parks at AuthComplete until the link is
   encrypted — distribution PDUs are only legal on an encrypted
