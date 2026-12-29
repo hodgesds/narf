@@ -1256,8 +1256,8 @@ swap is read back, and a shortage of memory is waited out as in a page fault.
 `POPULATE_WRITE` resolves COW sharing in place so a successful return means
 the pages are writable; `POPULATE_READ` leaves COW sharing intact.
 `MADV_COLD` makes the pages of the range inactive that no other mapping has, and
-`MADV_PAGEOUT` has them go to swap or back to their file at once, a shared page of a
-file only through a mapping that may write to it. Both are `EINVAL` from the first
+`MADV_PAGEOUT` has them go to swap or back to their file at once, the pages of a file
+only if the caller owns it or could open it for writing (`can_do_file_pageout`). Both are `EINVAL` from the first
 mapping on that is locked in memory or a device's, and `ENOMEM` for a hole after the
 rest is done (`AddressSpace::madvise_cold`); `process_madvise` takes them too.
 `madvise(2)` accepts unimplemented performance-only hints

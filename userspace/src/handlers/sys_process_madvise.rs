@@ -63,7 +63,8 @@ pub(crate) fn sys_process_madvise(ctx: &mut dyn TrapContext) {
         } else if advice == MADV_FREE {
             let _ = as_ref.madvise_free(VirtAddr::new(base), len);
         } else if advice == MADV_COLD || advice == MADV_PAGEOUT {
-            let cooled = as_ref.madvise_cold(VirtAddr::new(base), len, advice == MADV_PAGEOUT);
+            let page_out = advice == MADV_PAGEOUT;
+            let cooled = madvise_cold(&as_ref, VirtAddr::new(base), len, page_out);
             if let Err(error) = cooled {
                 // `vector_madvise`: what was advised before counts, if anything was.
                 if total != 0 {

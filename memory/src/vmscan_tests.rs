@@ -390,7 +390,7 @@ fn smoke_vmscan_madvise_cold_and_pageout() -> TestResult {
                 "a used page is not active",
             )?;
             check(
-                space.madvise_cold(page(BASE, 0), LEN, false).is_ok(),
+                space.madvise_cold(page(BASE, 0), LEN, None).is_ok(),
                 "MADV_COLD is refused",
             )?;
             check(
@@ -398,7 +398,7 @@ fn smoke_vmscan_madvise_cold_and_pageout() -> TestResult {
                     && on_list(id, node, Lru::InactiveAnon) == [frame(1), frame(0)],
                 "a cold page is still active",
             )?;
-            let hole = space.madvise_cold(page(BASE, 1), LEN, true);
+            let hole = space.madvise_cold(page(BASE, 1), LEN, Some(&|_| false));
             check(
                 hole == Err(crate::AddressSpaceError::Unmapped),
                 "a hole is not told of",
@@ -409,7 +409,7 @@ fn smoke_vmscan_madvise_cold_and_pageout() -> TestResult {
             )?;
             let locked = space.mlock_range_onfault(page(BASE, 0), PAGE_SIZE);
             check(locked.is_ok(), "mlock")?;
-            let refused = space.madvise_cold(page(BASE, 0), PAGE_SIZE, true);
+            let refused = space.madvise_cold(page(BASE, 0), PAGE_SIZE, Some(&|_| true));
             check(
                 refused == Err(crate::AddressSpaceError::OutOfRange)
                     && is_here(&space, page(BASE, 0)),

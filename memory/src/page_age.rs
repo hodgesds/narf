@@ -10,7 +10,7 @@
 
 use alloc::vec::Vec;
 
-use super::{AddressSpace, AddressSpaceError, RegionPerms};
+use super::{AddressSpace, AddressSpaceError, Region, RegionPerms};
 use crate::frame::{cow, PhysFrame};
 use crate::leaf::{test_and_clear_accessed_for_reclaim, LazyFree};
 use crate::lru::{self, Isolated, Move};
@@ -28,6 +28,20 @@ pub(crate) struct PageUse {
     pub exec: bool,
     /// The mapping is locked in memory (`VM_LOCKED`).
     pub locked: bool,
+}
+
+/// A mapping that `MADV_PAGEOUT` comes to.
+struct Advised {
+    base: u64,
+    end: u64,
+    /// No other mapping of the address space has had this number.
+    id: u64,
+    of_file: bool,
+}
+
+/// `!vma_is_anonymous`: a mapping of a file or of shared memory.
+fn has_file(perms: RegionPerms) -> bool {
+    perms.contains(RegionPerms::SHARED) || perms.contains(RegionPerms::FILE_DEMAND)
 }
 
 /// Pages looked at under one hold of the region lock.
@@ -190,15 +204,17 @@ impl AddressSpace {
 
     /// `MADV_COLD`, or with `page_out` `MADV_PAGEOUT`, for `[base, base + len)`: pages that
     /// nobody else has become inactive, or go to swap or back to their file at once. The pages
-    /// of a file go only through a mapping that may write to it. `Unmapped` if there is a hole,
-    /// after the rest is done; `OutOfRange` at a mapping that is locked in memory.
+    /// that a mapping has of its file go only if `page_out` says so of an address in it, which
+    /// is asked with no lock held (`can_do_file_pageout`); the private ones go in any case.
+    /// `Unmapped` if there is a hole, after the rest is done; `OutOfRange` at a mapping that is
+    /// locked in memory.
     ///
     /// Call it with no lock held; it may sleep.
     pub fn madvise_cold(
         &self,
         base: VirtAddr,
         len: u64,
-        page_out: bool,
+        page_out: Option<&dyn Fn(VirtAddr) -> bool>,
     ) -> Result<(), AddressSpaceError> {
         if base.as_u64() & 0xFFF != 0 {
             return Err(AddressSpaceError::AlignmentMismatch);
@@ -208,14 +224,30 @@ impl AddressSpace {
             .filter(|end| *end <= Self::USER_HALF_END)
             .ok_or(AddressSpaceError::OutOfRange)?;
         let mut taken: Vec<Isolated> = Vec::new();
-        if page_out && taken.try_reserve_exact(PAGE_OUT).is_err() {
+        if page_out.is_some() && taken.try_reserve_exact(PAGE_OUT).is_err() {
             return Err(AddressSpaceError::OutOfRange);
         }
         let mut at = base.as_u64();
         let mut result = Ok(());
+        // The mapping that was asked about last, by its number, and the answer.
+        let mut asked = None;
         while at < end && result.is_ok() {
             let from = at;
-            let (next, seen) = self.cool_part(from, end, page_out.then_some(&mut taken));
+            let mut stop = end;
+            let mut files_of = None;
+            if let Some(may_go) = page_out {
+                if let Some(mapping) = self.mapping_from(from) {
+                    stop = end.min(mapping.end);
+                    let may_go = match asked {
+                        Some((id, may_go)) if id == mapping.id => may_go,
+                        _ => mapping.of_file && may_go(VirtAddr::new(mapping.base.max(from))),
+                    };
+                    asked = Some((mapping.id, may_go));
+                    files_of = may_go.then_some(mapping.id);
+                }
+            }
+            let taken_here = page_out.is_some().then_some((&mut taken, files_of));
+            let (next, seen) = self.cool_part(from, stop, taken_here);
             result = seen;
             at = next;
             if next != from {
@@ -235,15 +267,35 @@ impl AddressSpace {
         }
     }
 
+    /// The first mapping that ends after `from`.
+    fn mapping_from(&self, from: u64) -> Option<Advised> {
+        let table = self.regions.lock();
+        let first = table
+            .by_base
+            .predecessor_or_equal(from)
+            .map_or(from, |(base, _)| base);
+        let end_of = |region: &Region| region.base.as_u64().saturating_add(region.len);
+        (table.by_base.range(first, u64::MAX))
+            .map(|(_, entry)| entry)
+            .find(|entry| end_of(&entry.region) > from)
+            .map(|entry| Advised {
+                base: entry.region.base.as_u64(),
+                end: end_of(&entry.region),
+                id: entry.mapping_id,
+                of_file: has_file(entry.region.perms),
+            })
+    }
+
     /// `madvise_cold_or_pageout_pte_range` for a part of `[from, end)`: up to [`LOOK`] pages,
-    /// or as many as there is room for in `taken`, which gets those that are to go. Returns
-    /// where to go on.
+    /// or as many as there is room for in `taken`, which gets those that are to go. With that
+    /// comes the number of the mapping whose file's pages may go. Returns where to go on.
     fn cool_part(
         &self,
         from: u64,
         end: u64,
-        mut taken: Option<&mut Vec<Isolated>>,
+        taken: Option<(&mut Vec<Isolated>, Option<u64>)>,
     ) -> (u64, Result<(), AddressSpaceError>) {
+        let (mut taken, files_of) = taken.unzip();
         let table = self.regions.lock();
         let first = table
             .by_base
@@ -260,13 +312,10 @@ impl AddressSpace {
             if region.perms.contains(RegionPerms::LOCKED) {
                 return (base.max(from), Err(AddressSpaceError::OutOfRange));
             }
-            // `can_do_file_pageout`
-            if taken.is_some()
-                && region.perms.contains(RegionPerms::SHARED)
-                && !region.perms.contains(RegionPerms::WRITE)
-            {
-                continue;
-            }
+            // `pageout_anon_only_filter`. It is another mapping by now if the number differs.
+            let anon_only = files_of.is_some_and(|files_of| {
+                has_file(region.perms) && files_of != Some(entry.mapping_id)
+            });
             let pages = region.phys.len();
             let skip = ((from.saturating_sub(base) >> 12) as usize).min(pages);
             for (index, &phys) in region.phys.indexed_range(skip, pages) {
@@ -283,6 +332,9 @@ impl AddressSpace {
                     || crate::ksm::is_zero_page(phys);
                 // `folio_maybe_mapped_shared`
                 if away || crate::rmap::owner_count(phys) != 1 || self.root.as_u64() == 0 {
+                    continue;
+                }
+                if anon_only && crate::vmstat::kind_of(phys) != Some(PageKind::Anon) {
                     continue;
                 }
                 // SAFETY: the region lock keeps this live root's tables.

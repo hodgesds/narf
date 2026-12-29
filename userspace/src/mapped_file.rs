@@ -1420,6 +1420,17 @@ pub(crate) fn shared_file_at(address_space_id: u64, va: u64) -> Option<(Arc<dyn 
     ))
 }
 
+/// The file that the mapping at `va` has, shared or not. `None` if there is none, or it is
+/// what shared anonymous memory has, which nobody opens.
+pub(crate) fn file_at(address_space_id: u64, va: u64) -> Option<Arc<dyn FileOps>> {
+    let bucket = existing_mapping_owners(address_space_id)?;
+    let owners = bucket.lock();
+    let ops = &find_owner(&owners, va).filter(|m| m.pfn.is_none())?.ops;
+    let nameless =
+        (ops.as_any()).is_some_and(|ops| ops.downcast_ref::<AnonymousSharedFile>().is_some());
+    (!nameless).then(|| Arc::clone(ops))
+}
+
 /// `mmput` by the last user of an address space: its mappings keep no file open any
 /// more. What else belongs to it stays until the last reference to it is gone,
 /// which may be long after the parent of a process has seen its exit.

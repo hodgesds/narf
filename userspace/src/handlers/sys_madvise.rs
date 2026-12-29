@@ -5,6 +5,39 @@
 #[allow(unused_imports)]
 use super::*;
 
+/// `MADV_COLD`, or with `page_out` `MADV_PAGEOUT`, on `[base, base + len)` of `space`, which is
+/// that of the caller.
+pub(crate) fn madvise_cold(
+    space: &narf_memory::AddressSpace,
+    base: VirtAddr,
+    len: u64,
+    page_out: bool,
+) -> Result<(), narf_memory::AddressSpaceError> {
+    let may_go = |va: VirtAddr| can_do_file_pageout(space, va);
+    space.madvise_cold(
+        base,
+        len,
+        page_out.then_some(&may_go as &dyn Fn(VirtAddr) -> bool),
+    )
+}
+
+/// `can_do_file_pageout` for the mapping at `va` of `space`: the caller owns its file, or could
+/// open it for writing. Shared memory without a file is open to all who have it mapped. It may
+/// have to ask the server of a filesystem, so no lock is held.
+fn can_do_file_pageout(space: &narf_memory::AddressSpace, va: VirtAddr) -> bool {
+    let Some(file) = crate::mapped_file::file_at(space.identity(), va.as_u64()) else {
+        return true;
+    };
+    let task = current_task_id();
+    let (uid, gid) = file.owners();
+    let write = narf_filesystem::AccessRequest {
+        read: false,
+        write: true,
+        exec: false,
+    };
+    inode_owner_or_capable(task, uid, gid) || open_file_permission(task, &*file, write).is_ok()
+}
+
 /// `madvise(addr, len, advice)` — Linux syscall 28. The kernel honours
 /// MADV_DONTNEED (4) as "release backing frames; next access reads zero"
 /// and MADV_FREE (8) as Linux's lazy variant: pages are marked discardable
@@ -188,7 +221,7 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
             let _ = match advice {
                 MADV_DONTNEED => as_ref.madvise_dontneed(base, len),
                 MADV_FREE => as_ref.madvise_free(base, len),
-                _ => as_ref.madvise_cold(base, len, advice == MADV_PAGEOUT),
+                _ => madvise_cold(&as_ref, base, len, advice == MADV_PAGEOUT),
             };
         }
         ctx.set_return(errno_ret(EINVAL));
@@ -294,7 +327,7 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
         // them with -EINVAL (`can_madv_lru_vma`), the ones before it done; a hole is
         // -ENOMEM after the rest.
         MADV_COLD | MADV_PAGEOUT => {
-            match as_ref.madvise_cold(base, len, advice == MADV_PAGEOUT) {
+            match madvise_cold(&as_ref, base, len, advice == MADV_PAGEOUT) {
                 Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
                 Err(narf_memory::AddressSpaceError::Unmapped) => {
                     ctx.set_return(errno_ret(ENOMEM));

@@ -935,10 +935,16 @@ pub fn vmscan::register_file_owner(cache: FileCache, owner: &'static FileOwner);
 pub fn vmscan::end_writeback(phys: PhysAddr);
 /// `zone_reclaimable_pages` for the scope of a pass.
 pub fn vmscan::reclaimable_pages(ctx: &ReclaimCtx) -> usize;
-/// `MADV_COLD` and `MADV_PAGEOUT` for pages that nobody else has mapped.
+/// `MADV_COLD`, and with `page_out` `MADV_PAGEOUT`, for pages that nobody else has mapped. The
+/// pages that a mapping has of its file go only if `page_out` allows it for an address there;
+/// it is called with no lock held.
 impl AddressSpace {
-    pub fn madvise_cold(&self, base: VirtAddr, len: u64, page_out: bool)
-        -> Result<(), AddressSpaceError>;
+    pub fn madvise_cold(
+        &self,
+        base: VirtAddr,
+        len: u64,
+        page_out: Option<&dyn Fn(VirtAddr) -> bool>,
+    ) -> Result<(), AddressSpaceError>;
 }
 
 /// What each page block of 2 MiB is used for (`/proc/pagetypeinfo`): it goes to another

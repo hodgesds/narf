@@ -271,7 +271,7 @@ fn smoke_lru_pages_freed_together_leave_their_lists() -> TestResult {
         )?;
         let left = [0, 1].map(|at| {
             let there = on_list(ids[at], node, Lru::InactiveFile);
-            let stays = (stay[at].0.iter()).map(PhysFrame::start_address);
+            let stays = (stay[at].0.iter()).map(|page| page.start_address());
             there.into_iter().eq(stays) && lruvec(ids[at], node).size(Lru::InactiveFile) == 4
         });
         check(
