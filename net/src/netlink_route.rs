@@ -464,8 +464,7 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool) -> Vec<u8
     push_rtattr(&mut body, IFLA_GROUP, &link.netdev_group.to_ne_bytes());
     push_rtattr(&mut body, IFLA_CARRIER, &[u8::from(link.carrier)]);
     // `nla_put_ifalias`.
-    if let Some(alias) = crate::iface::attrs::alias_of(link.nets.0, &link.name) {
-        let mut alias = alias.into_bytes();
+    if let Some(mut alias) = crate::iface::attrs::alias_of(link.nets.0, &link.name) {
         alias.push(0);
         push_rtattr(&mut body, IFLA_IFALIAS, &alias);
     }

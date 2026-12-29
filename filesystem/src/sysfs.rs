@@ -427,7 +427,8 @@ pub struct NetIfaceInfo {
     pub carrier_down_count: u32,
     pub speed_mbps: Option<u32>,
     pub duplex: Option<NetDuplex>,
-    pub ifalias: String,
+    /// Any bytes but NUL.
+    pub ifalias: Vec<u8>,
     pub tx_queue_len: u32,
     pub gro_flush_timeout_ns: u64,
     pub napi_defer_hard_irqs: u32,
@@ -599,6 +600,9 @@ pub struct Kobject {
     /// Attributes whose show callback changes something
     /// ([`kobject_add_read_effect_attr`]).
     read_effects: IrqSafeSpinLock<TcbMap<&'static str, FallibleAttrShow>>,
+    /// Attributes that show bytes which need not be text
+    /// ([`kobject_add_bytes_attr`]).
+    byte_attrs: IrqSafeSpinLock<TcbMap<&'static str, published::ShowBytes>>,
     /// `bin_attribute::size` of a binary attribute that has one (its
     /// `st_size`; 0 when absent).
     bin_sizes: IrqSafeSpinLock<TcbMap<&'static str, u64>>,
@@ -674,6 +678,7 @@ impl Kobject {
             bin_attrs: IrqSafeSpinLock::new(TcbMap::new()),
             modes: IrqSafeSpinLock::new(TcbMap::new()),
             read_effects: IrqSafeSpinLock::new(TcbMap::new()),
+            byte_attrs: IrqSafeSpinLock::new(TcbMap::new()),
             bin_sizes: IrqSafeSpinLock::new(TcbMap::new()),
             symlinks: IrqSafeSpinLock::new(TcbMap::new()),
             net_ns: None,
@@ -713,6 +718,7 @@ impl Kobject {
             bin_attrs: IrqSafeSpinLock::new(TcbMap::new()),
             modes: IrqSafeSpinLock::new(TcbMap::new()),
             read_effects: IrqSafeSpinLock::new(TcbMap::new()),
+            byte_attrs: IrqSafeSpinLock::new(TcbMap::new()),
             bin_sizes: IrqSafeSpinLock::new(TcbMap::new()),
             symlinks: IrqSafeSpinLock::new(TcbMap::new()),
             net_ns,
@@ -1306,6 +1312,21 @@ where
     let _before = kobj.attrs.lock().insert(name, published::show(show));
 }
 
+/// [`kobject_add_fallible_attr`] for what need not be UTF-8: a read of the file gives
+/// the bytes as they are, and [`Kobject::attr_show`] has U+FFFD for those that are no
+/// text.
+pub(crate) fn kobject_add_bytes_attr<F>(kobj: &Kobject, name: &'static str, show: F)
+where
+    F: Fn() -> Result<Vec<u8>, FsError> + Send + Sync + 'static,
+{
+    let show = published::show_bytes(show);
+    let bytes = show.clone();
+    kobject_add_fallible_attr(kobj, name, move || {
+        bytes().map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    });
+    let _before = kobj.byte_attrs.lock().insert(name, show);
+}
+
 /// Notify poll/epoll observers of a text attribute after publishing its value.
 /// Linux's `kernfs_notify` advances a shared event and wakes the attribute's
 /// wait queue; each open consumes that event only when it reads the attribute.
@@ -1331,6 +1352,7 @@ pub fn kobject_remove_attr(kobj: &Kobject, name: &str) {
     let _show = kobj.attrs.lock().remove(name);
     let _store = kobj.store_attrs.lock().remove(name);
     let _effect = kobj.read_effects.lock().remove(name);
+    let _bytes = kobj.byte_attrs.lock().remove(name);
     kobj.modes.lock().remove(name);
     kobj.attr_events.lock().remove(name);
     kobj.drain_file(name);
@@ -7684,8 +7706,19 @@ impl SysAttrFile {
         self.kobj.attr_mode(self.attr_name).unwrap_or(default)
     }
 
-    /// The attribute's text, for a read at `offset`.
-    fn show(&self, offset: u64) -> Result<String, FsError> {
+    /// What the attribute shows, for a read at `offset`.
+    fn show(&self, offset: u64) -> Result<Vec<u8>, FsError> {
+        let (kobj, name) = (&self.kobj, self.attr_name);
+        let bytes = kobj.byte_attrs.lock().get(name).cloned();
+        if let Some(show) = bytes {
+            return kobj
+                .active(name, || show())
+                .unwrap_or(Err(FsError::NoDevice));
+        }
+        self.show_text(offset).map(String::into_bytes)
+    }
+
+    fn show_text(&self, offset: u64) -> Result<String, FsError> {
         let (kobj, name) = (&self.kobj, self.attr_name);
         if let Some(attr) = kobj.net_attr(name) {
             return kobj
@@ -7812,8 +7845,7 @@ impl FileOps for SysAttrFile {
         }
         let content = self.show(offset);
         Box::pin(async move {
-            let content = content?;
-            let bytes = content.as_bytes();
+            let bytes = content?;
             let start = offset as usize;
             if start >= bytes.len() {
                 return Ok(0);

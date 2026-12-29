@@ -12,6 +12,15 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use super::*;
 use crate::sysfs;
 
+/// What read(2) gives of the file `ifalias` in the directory `dev`.
+fn alias_as_read(dev: &Arc<Kobject>) -> Option<Vec<u8>> {
+    let file = sysfs::__net_dir_for_test(dev, 0).lookup("ifalias")?;
+    let file = file.open_instance().unwrap_or(file);
+    let mut text = [0u8; 32];
+    let len = crate::wait_sync(file.read(0, &mut text)).ok()?;
+    Some(text[..len].to_vec())
+}
+
 /// Linux: `net_class_attrs` (net/core/net-sysfs.c). These files have the mode 0644 and
 /// give what is written to the network stack, and its errno back; those that say
 /// something of a link that is up are EINVAL while the device is down.
@@ -35,7 +44,7 @@ fn smoke_sysfs_net_attributes_are_written() -> TestResult {
             name: "test0".to_string(),
             ifindex: 9,
             arphrd: ARPHRD_NONE,
-            ifalias: "of a test".to_string(),
+            ifalias: b"of a test\xff".to_vec(),
             ..NetIfaceInfo::default()
         }]
     }
@@ -78,10 +87,12 @@ fn smoke_sysfs_net_attributes_are_written() -> TestResult {
         .any(|name| !matches!(dev.attr_show_result(name), Err(FsError::InvalidData)))
         {
             TestResult::Fail("a device that is down says something of its link")
-        } else if !says("ifalias", "of a test\n") || !says("address", "\n") {
+        } else if !says("ifalias", "of a test\u{fffd}\n") || !says("address", "\n") {
             TestResult::Fail("the alias or the address reads otherwise")
         } else if !says("type", "65534\n") || !says("addr_len", "0\n") {
             TestResult::Fail("a device without a link-layer header has an address")
+        } else if alias_as_read(&dev).as_deref() != Some(&b"of a test\xff\n"[..]) {
+            TestResult::Fail("an alias does not read as the bytes that it is")
         } else {
             TestResult::Pass
         }

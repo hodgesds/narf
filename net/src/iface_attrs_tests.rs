@@ -86,10 +86,10 @@ fn smoke_attrs_change_the_device() -> TestResult {
         if one("tx_queue_len", b"32768") != (Err(ERANGE), 0) {
             return Err("tx_queue_len above S16_MAX not ERANGE");
         }
-        if one("ifalias", b"to the lab\n") != (Ok(()), 1) || dev()?.ifalias != "to the lab" {
+        if one("ifalias", b"to the lab\n") != (Ok(()), 1) || dev()?.ifalias != b"to the lab" {
             return Err("ifalias: no new alias, or not one message");
         }
-        if one("ifalias", &[b'a'; 256]) != (Err(EINVAL), 0) || dev()?.ifalias != "to the lab" {
+        if one("ifalias", &[b'a'; 256]) != (Err(EINVAL), 0) || dev()?.ifalias != b"to the lab" {
             return Err("ifalias: IFALIASZ bytes were taken");
         }
         // `dev_set_group` tells nobody.
@@ -129,6 +129,31 @@ fn smoke_attrs_change_the_device() -> TestResult {
     result(outcome)
 }
 kernel_test_in!("net/iface_attrs", smoke_attrs_change_the_device);
+
+/// `netif_set_alias` looks at the length of an alias and at nothing in it: Latin-1 is
+/// kept as it is and told of in `IFLA_IFALIAS`, up to a NUL.
+fn smoke_attrs_alias_is_any_bytes() -> TestResult {
+    iface::register(DEV, MAC, discard);
+    iface::set_link_state(DEV, true);
+    let outcome = (|| {
+        for (written, alias) in [
+            (&b"caf\xe9 \xff\xfe\n"[..], &b"caf\xe9 \xff\xfe"[..]),
+            (b"one\0two", b"one"),
+        ] {
+            let (done, told) = heard(DEV, || write("ifalias", written));
+            if done != Ok(()) || told.len() != 1 || dev()?.ifalias != alias {
+                return Err("an alias was refused, or is another one than was written");
+            }
+            if iface::attrs::alias_of(0, DEV).as_deref() != Some(alias) {
+                return Err("IFLA_IFALIAS has another alias than was written");
+            }
+        }
+        Ok(())
+    })();
+    iface::unregister(DEV);
+    result(outcome)
+}
+kernel_test_in!("net/iface_attrs", smoke_attrs_alias_is_any_bytes);
 
 /// `netdev_store`, `tx_queue_len_store` and `carrier_store`: CAP_NET_ADMIN over the
 /// namespace of the device, and over the host for what is the host's.

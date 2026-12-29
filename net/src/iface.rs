@@ -340,7 +340,8 @@ pub struct NetIfaceEntry {
     pub netdev_group: u32,
     pub dormant: bool,
     pub testing: bool,
-    pub ifalias: String,
+    /// `dev->ifalias`: any bytes but NUL.
+    pub ifalias: Vec<u8>,
     pub tx_queue_len: u32,
     pub gro_flush_timeout_ns: u64,
     pub napi_defer_hard_irqs: u32,
@@ -1723,7 +1724,7 @@ fn register_inner(
     let testing = old.as_ref().is_some_and(|old| old.testing);
     let ifalias = old
         .as_ref()
-        .map_or_else(String::new, |old| old.ifalias.clone());
+        .map_or_else(Vec::new, |old| old.ifalias.clone());
     let tx_queue_len = old.as_ref().map_or(1000, |old| old.tx_queue_len);
     let gro_flush_timeout_ns = old.as_ref().map_or(0, |old| old.gro_flush_timeout_ns);
     let napi_defer_hard_irqs = old.as_ref().map_or(0, |old| old.napi_defer_hard_irqs);
@@ -3199,7 +3200,7 @@ fn namespace_loopback_entry(net_ns_id: u64, uid: DevUid) -> NetIfaceEntry {
         netdev_group: 0,
         dormant: false,
         testing: false,
-        ifalias: String::new(),
+        ifalias: Vec::new(),
         tx_queue_len: 1000,
         gro_flush_timeout_ns: 0,
         napi_defer_hard_irqs: 0,
@@ -3413,7 +3414,8 @@ pub struct NetIfaceSnapshot {
     pub netdev_group: u32,
     pub dormant: bool,
     pub testing: bool,
-    pub ifalias: String,
+    /// `dev->ifalias`: any bytes but NUL.
+    pub ifalias: Vec<u8>,
     pub tx_queue_len: u32,
     pub gro_flush_timeout_ns: u64,
     pub napi_defer_hard_irqs: u32,

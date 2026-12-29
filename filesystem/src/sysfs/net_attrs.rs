@@ -9,12 +9,14 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
-    bonding_attr_hooks, kobject_add_attr, kobject_add_fallible_attr, kobject_add_writable_attr,
-    net_rx_queue_errno, net_snapshot, Kobject, NetDuplex, NetIfaceInfo, NET_IFLINK_HOOK,
+    bonding_attr_hooks, kobject_add_attr, kobject_add_bytes_attr, kobject_add_fallible_attr,
+    kobject_add_writable_attr, net_rx_queue_errno, net_snapshot, Kobject, NetDuplex, NetIfaceInfo,
+    NET_IFLINK_HOOK,
 };
 use crate::FsError;
 
@@ -88,13 +90,19 @@ fn read_write(
     name: &'static str,
     text: impl Fn(&NetIfaceInfo) -> Option<String> + Send + Sync + 'static,
 ) {
-    let of = String::from(key);
     // The store first, and then the text that can fail in place of the one here.
+    add_store(kobj, key, name);
+    show(kobj, key, name, text);
+}
+
+/// The file `name`, which gives what is written to the network stack and shows
+/// nothing yet.
+fn add_store(kobj: &Kobject, key: &str, name: &'static str) {
+    let of = String::from(key);
     kobject_add_writable_attr(kobj, name, String::new, move |data: &[u8]| {
         let store = *STORE.lock();
         store.ok_or(FsError::InvalidData)?(&of, name, data).map_err(errno)
     });
-    show(kobj, key, name, text);
 }
 
 fn line(value: impl core::fmt::Display) -> String {
@@ -195,11 +203,15 @@ pub(super) fn publish(kobj: &Arc<Kobject>, info: &NetIfaceInfo) {
         // `(int)`.
         Some(line(dev.netdev_group as i32))
     });
-    read_write(kobj, key, "ifalias", |dev| {
-        Some(match dev.ifalias.as_str() {
-            "" => String::new(),
-            alias => line(alias),
-        })
+    // `ifalias_show`: the bytes as they were written.
+    add_store(kobj, key, "ifalias");
+    let live = info.key.clone();
+    kobject_add_bytes_attr(kobj, "ifalias", move || -> Result<Vec<u8>, FsError> {
+        let mut alias = net_snapshot(&live).ok_or(FsError::InvalidData)?.ifalias;
+        if !alias.is_empty() {
+            alias.push(b'\n');
+        }
+        Ok(alias)
     });
     read_write(kobj, key, "tx_queue_len", |dev| {
         Some(line(dev.tx_queue_len))

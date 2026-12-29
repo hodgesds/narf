@@ -217,17 +217,16 @@ fn set_tx_queue_len(dev: &Place, len: u64) -> Result<(), i32> {
     Ok(())
 }
 
-/// `netif_set_alias`: fewer than `IFALIASZ` bytes, of which those before a NUL count.
-/// EINVAL also for what is no UTF-8.
+/// `netif_set_alias`: fewer than `IFALIASZ` bytes, whatever they are, of which those
+/// before a NUL count.
 fn set_alias(dev: &Place, alias: &[u8]) -> Result<(), i32> {
     if alias.len() >= IFALIASZ {
         return Err(EINVAL);
     }
     let alias = alias.split(|byte| *byte == 0).next().unwrap_or_default();
-    let alias = core::str::from_utf8(alias).map_err(|_| EINVAL)?;
     dev.with(|entry| {
         entry.ifalias.clear();
-        entry.ifalias.push_str(alias);
+        entry.ifalias.extend_from_slice(alias);
     })
 }
 
@@ -241,7 +240,7 @@ pub(crate) fn set_link_alias(name: &str, alias: &[u8]) -> Result<(), i32> {
 }
 
 /// `dev_get_alias` of the device `name` in namespace `net_ns_id`.
-pub(crate) fn alias_of(net_ns_id: u64, name: &str) -> Option<String> {
+pub(crate) fn alias_of(net_ns_id: u64, name: &str) -> Option<Vec<u8>> {
     let dev = Place {
         name: String::from(name),
         net_ns_id,
