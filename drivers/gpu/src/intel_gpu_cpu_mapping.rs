@@ -20,7 +20,8 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 #[derive(Debug)]
 struct CpuBacking {
-    object: narf_lib::tcb_arena::TcbArc<GemObject>,
+    /// Keeps the object, whose address is the key in [`BACKINGS`], alive.
+    _object: narf_lib::tcb_arena::TcbArc<GemObject>,
     /// The CPU frames of the object's current placement; [`relocate`]
     /// replaces them.
     frames: IrqSafeSpinLock<narf_lib::tcb_arena::TcbVec<u64>>,
@@ -311,7 +312,7 @@ pub(super) fn backing(
     let backing = loop {
         // As long as the object: built before any lock is taken.
         let fresh = narf_lib::tcb_arena::TcbArc::new(CpuBacking {
-            object: object.clone(),
+            _object: object.clone(),
             frames: IrqSafeSpinLock::new(key_list(&whole)?),
             owners: AtomicUsize::new(0),
             pending: AtomicUsize::new(0),

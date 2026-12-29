@@ -2232,7 +2232,7 @@ impl GemState {
         let mut object = match (local, placement) {
             (Some(allocation), _) => {
                 let storage = GemObject::storage_of(&allocation);
-                let page_size = allocation.page_size();
+                let page_size = allocation.pool().page_size();
                 track_pool = Some(allocation.pool().clone());
                 let mut object = GemObject::allocate(0, offset)?;
                 {
