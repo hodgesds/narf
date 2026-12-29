@@ -192,7 +192,13 @@ impl SocketFile {
         put(7, &[1]);
         put(104, &max_pacing_rate.to_ne_bytes());
         put(112, &max_pacing_rate.to_ne_bytes());
+        let now = narf_scheduler::narf_time::monotonic_ns();
+        let never = narf_net::tcp::traffic::since_never_ms(now);
         for (at, value) in [
+            // `tcpi_last_data_sent`, `tcpi_last_data_recv` and `tcpi_last_ack_recv`.
+            (44, never),
+            (52, never),
+            (56, never),
             // `tcpi_rto` of `TCP_TIMEOUT_INIT`, and `tcpi_rttvar` of a quarter of it.
             (8, 1_000_000),
             (72, 250_000),

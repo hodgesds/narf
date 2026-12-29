@@ -5143,7 +5143,9 @@ never accepted without effect.
 `getsockopt(TCP_INFO)` returns the current Linux UAPI `struct tcp_info` size,
 honors short-buffer truncation, and fills transport metrics from the live TCB,
 with the segments and bytes that it sent and received, and its losses and timeouts
-(`narf_net::tcp::traffic`).
+(`narf_net::tcp::traffic`). The time since data was sent or came in last counts from
+when the connection opened if there was none, and without a connection from the start of
+the clock (`tcp_jiffies32` less 0).
 `narf_net::tcp::delivery` has the delivery rate, by a mark on each segment that is sent
 (`tcp_rate_gen`), and the times for which the connection was busy, or limited by the
 peer's window or by the send buffer (`tcp_chrono_start`). A socket without a connection
