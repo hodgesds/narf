@@ -9,7 +9,10 @@ glue = copy / "out.js"; text = glue.read_text(); assert text.count("(now - at) /
 glue.write_text(text.replace("(now - at) / 512", f"(now - at) / {scale}"))
 boot = copy / "boot.js"; text = boot.read_text(); assert text.count("115200 * 512") == 1 and text.count("console=ttyS0 ") == 1
 boot.write_text(text.replace("115200 * 512", f"115200 * {scale}").replace("console=ttyS0 ", f"console=ttyS0 {extra} "))
-label = f"### clock 1/{scale} {extra or 'as shipped'}:"
+import os
+if os.environ.get("MACHINE"):
+    text = boot.read_text(); assert text.count('"-M", "pc"') == 1; boot.write_text(text.replace('"-M", "pc"', f'"-M", "{os.environ["MACHINE"]}"'))
+label = f"### {os.environ.get('MACHINE') or 'pc'} clock 1/{scale} {extra or 'as shipped'}:"
 end = time.monotonic() + limit
 def say(*a): print(label, *a, flush=True)
 with serve(copy) as url, sync_playwright() as pw:
@@ -42,6 +45,9 @@ with serve(copy) as url, sync_playwright() as pw:
         run("20000 shell loops", "read a b </proc/uptime; i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; read c b </proc/uptime; echo L=$a=$c", r"L=[0-9.]+=[0-9.]+", 120)
         run("sleep 1", "sleep 1; echo S-$((1+1))", r"S-2")
         run("timer interrupts, all and in 3 s of idling", "grep LOC /proc/interrupts; sleep 3; grep LOC /proc/interrupts; echo I-$((1+1))", r"LOC[^$]*I-2")
+        run("interrupts", "grep -v ' 0  ' /proc/interrupts; echo J-$((1+1))", r"CPU0[^$]*J-2")
+        for pause in (3, 8): page.keyboard.press("Control+u"); page.wait_for_timeout(1000 * pause); before = text(); t = time.monotonic(); page.keyboard.press("k"); [page.wait_for_timeout(5) for _ in range(4000) if text() == before]; say(f"a key after {pause} s: {1000 * (time.monotonic() - t):.0f} ms")
+        page.keyboard.press("Control+u")
         run("a program", "uname -s; echo U-$((1+1))", r"U-2")
         if run("top", "top -d 1", r"Mem:[^$]*PID"):
             first = text(); t = time.monotonic()

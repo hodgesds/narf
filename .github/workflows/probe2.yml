@@ -1,98 +1,37 @@
 name: demo-tick
-# TEMPORARY: what a timer tick costs, and the demo at normal speed.
+# TEMPORARY: the demo at normal speed without the HPET.
 on:
   push:
     branches: [claude/project-thread-b1tekw]
-    paths: ["demo-probe/speed.py"]
+    paths: ["demo-probe/speed.py", ".github/workflows/probe2.yml"]
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: true
 permissions:
   contents: read
   actions: read
-env:
-  GH_TOKEN: ${{ github.token }}
-  A: "console=ttyS0 init=/bin/busybox -- sh /init.sh"
 jobs:
-  tick:
+  rates:
+    name: hpet=off, clock 1/${{ matrix.scale }}, ${{ matrix.hz }} Hz
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {cpu: "max,-x2apic", tcg: tcg}
-          - {cpu: max, tcg: "tcg,one-insn-per-tb=on"}
+          - {scale: 1, hz: 1000}
+          - {scale: 1, hz: 250}
+          - {scale: 1, hz: 100}
+          - {scale: 512, hz: 1000}
     env:
-      CPU: ${{ matrix.cpu }}
-      TCG: ${{ matrix.tcg }}
+      GH_TOKEN: ${{ github.token }}
+      MACHINE: pc,hpet=off
     steps:
       - uses: actions/checkout@v5
       - run: |
-          gh run download 52431162363 --name demo-kernel --dir k &
-          (sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends cpio qemu-system-x86 qemu-user busybox-static >/dev/null 2>&1) &
+          gh run download 52437174660 --name hz-kernel --dir k &
+          (sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends cpio qemu-user qemu-system-data busybox-static >/dev/null 2>&1) &
+          (pip install -q playwright; python3 -m playwright install --with-deps chromium >/dev/null 2>&1) &
           wait
           python3 packaging/qemu-wasm/build.py --kernel k/narf-frame --busybox /bin/busybox --output site
-          objcopy --strip-all k/narf-frame k/s
-          (timeout 600 python3 -u demo-probe/tick.py k/s site/initramfs.cpio "$A" 1,5,6 || true) &
-          (timeout 600 env MON=/tmp/mon2 python3 -u demo-probe/tick.py k/s site/initramfs.cpio "nokaslr $A" 4 k/narf-frame || true) &
-          wait
-  now:
-    name: this kernel in the browser
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        scale: [1, 8, 512]
-    steps:
-      - uses: actions/checkout@v5
-      - run: |
-          gh run download 52431162363 --name demo-kernel --dir k
-          (sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends cpio qemu-user qemu-system-data busybox-static >/dev/null 2>&1)
-          python3 packaging/qemu-wasm/build.py --kernel k/narf-frame --busybox /bin/busybox --output site
-          pip install -q playwright; python3 -m playwright install --with-deps chromium >/dev/null 2>&1
-          python3 -u demo-probe/speed.py site ${{ matrix.scale }} 420
-  kernel:
-    name: kernel with a settable rate
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v5
-      - run: |
-          python3 - <<'P'
-          from pathlib import Path
-          f = Path("frame/src/bare_main.rs"); s = f.read_text()
-          a = "            1000, // 1000 Hz tick"; b = "let retuned = narf_interrupts::x86_64::apic::retune_local_ticks(1000);"
-          assert s.count(a) == 1 and s.count(b) == 2
-          h = 'narf_boot::args().value("hz").and_then(|v| v.parse().ok()).unwrap_or(1000)'
-          f.write_text(s.replace(a, "            " + h + ", // 1000 Hz tick").replace(b, b.replace("1000", h)))
-          P
-          git diff
-      - uses: ./.github/actions/setup-rust-cache
-        with:
-          components: rust-src llvm-tools-preview
-      - run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cpio
-          cargo narf build bzimage --arch=x86_64 --append="$A"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: hz-kernel
-          path: target/x86_64-unknown-none/release/narf-frame
-          if-no-files-found: error
-          retention-days: 3
-  rates:
-    name: ${{ matrix.hz }} Hz in the browser
-    needs: kernel
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        hz: [1000, 250, 100, 50]
-    steps:
-      - uses: actions/checkout@v5
-      - run: |
-          gh run download ${{ github.run_id }} --name hz-kernel --dir k
-          (sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends cpio qemu-user qemu-system-data busybox-static >/dev/null 2>&1)
-          python3 packaging/qemu-wasm/build.py --kernel k/narf-frame --busybox /bin/busybox --output site
-          pip install -q playwright; python3 -m playwright install --with-deps chromium >/dev/null 2>&1
-          python3 -u demo-probe/speed.py site 1 420 hz=${{ matrix.hz }}
+          python3 -u demo-probe/speed.py site ${{ matrix.scale }} 240 hz=${{ matrix.hz }}
