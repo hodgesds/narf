@@ -836,6 +836,7 @@ pub fn device_lock::give_way() -> bool;
 pub fn device_lock::wait_for_holder();
 pub struct device_lock::HolderMark;
 pub struct sleep_pumps::NestedBlock;             // from block_nested()
+pub fn stackful::waits_on_its_stack() -> bool;   // a StackWait is recorded
 
 pub mod lock_order {                             // for narf_lib::lockdep
     pub fn before(map: &LockMap, nest: u8);
@@ -872,6 +873,9 @@ pub mod lock_order {                             // for narf_lib::lockdep
   of the order in which they are taken (`lib/specification/spec.md` §3.1.1).
   `SleepingLock` and `rtnl_lock` use it. It is empty in a kernel that does not
   check.
+- The memalloc scopes on a CPU are those of the stack that runs. A task takes its own
+  along when it gives up the CPU and when the timer takes it, and a round of tasks
+  that is polled on top of a wait begins without those of the waiter.
 - `block_on_any` gives way to the CPU's other tasks between polls where the
   caller can, and otherwise runs the pumps and timers as `block_on_spin` does.
   Its future must poll its device or be completed by an interrupt or a timer.

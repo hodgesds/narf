@@ -10856,14 +10856,23 @@ static NESTED_ROUND_DEPTH: [AtomicUsize; narf_lib::percpu::MAX_CPUS] =
 pub fn poll_one_round_nested() -> usize {
     let mut polled = 0;
     domain_scope::run_kernel_work(|| {
-        let cpu = narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1);
-        // Executor context (no current task): this frame cannot migrate, so the
-        // decrement lands on the same CPU's counter.
-        NESTED_ROUND_DEPTH[cpu].fetch_add(1, Ordering::AcqRel);
-        polled = poll_one_round();
-        NESTED_ROUND_DEPTH[cpu].fetch_sub(1, Ordering::AcqRel);
+        // Executor context (no current task): this frame cannot migrate.
+        polled = nested_round(poll_one_round);
     });
     polled
+}
+
+/// Run `round` on top of the caller, a frame that stays on its CPU. The tasks that it
+/// polls have memalloc scopes of their own, so those of the caller are off the CPU
+/// meanwhile.
+fn nested_round<R>(round: impl FnOnce() -> R) -> R {
+    let cpu = narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1);
+    let scopes = narf_memory::context::leave_scopes();
+    NESTED_ROUND_DEPTH[cpu].fetch_add(1, Ordering::AcqRel);
+    let result = round();
+    NESTED_ROUND_DEPTH[cpu].fetch_sub(1, Ordering::AcqRel);
+    narf_memory::context::return_to_scopes(scopes);
+    result
 }
 
 #[inline]
@@ -10924,15 +10933,10 @@ pub(crate) fn poll_lock_holders() -> bool {
     {
         return false;
     }
-    let cpu = narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1);
     // Due wakes first: the holder may sleep.
     let _ = narf_lib::deferred_wake::drain_and_wake();
-    // A plain task stays on its CPU during its own poll, so the decrement lands
-    // on the same counter.
-    NESTED_ROUND_DEPTH[cpu].fetch_add(1, Ordering::AcqRel);
-    let polled = poll_round(Round::LockHolders).1;
-    NESTED_ROUND_DEPTH[cpu].fetch_sub(1, Ordering::AcqRel);
-    polled != 0
+    // A plain task stays on its CPU during its own poll.
+    nested_round(|| poll_round(Round::LockHolders).1) != 0
 }
 
 pub fn poll_one_round() -> usize {
