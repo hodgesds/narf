@@ -376,12 +376,17 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `pump::disconnect` (issue #1527: HCI_Disconnect by handle, reason
   0x13, resolved by the Disconnection Complete event).
 - `mgmt` — the Linux Bluetooth Management API
-  (`HCI_CHANNEL_CONTROL`, issue #815). `mgmt::handle_from(command, trusted)`
+  (`HCI_CHANNEL_CONTROL`, issue #815). `mgmt::handle_from(command, trusted, from)`
   serves the sockets (`mgmt::handle` is the trusted form): a socket that was
   not bound with `CAP_NET_ADMIN` gets the read-only commands Linux marks
   `HCI_MGMT_UNTRUSTED` and PERMISSION_DENIED for the others, READ_COMMANDS
   lists what that socket may use, and the socket layer queues to it only the
-  events of `narf_filesystem::bluetooth::mgmt_event_untrusted`. Set-mode ops issue real
+  events of `narf_filesystem::bluetooth::mgmt_event_untrusted`. The socket
+  `from` reads of what it has changed in the answer to its command; the event
+  goes to the others (`MgmtAudience::AllBut`, Linux `skip_sk`). The late end of
+  a command, as of PAIR_DEVICE or DISCONNECT, goes to its socket alone.
+  BLOCK_DEVICE and UNBLOCK_DEVICE are told of with DEVICE_BLOCKED (0x0014) and
+  DEVICE_UNBLOCKED (0x0015). Set-mode ops issue real
   HCI through the controller transport and record the setting
   only once the controller accepts it: power on/off (HCI_Reset +
   event mask + identity refresh + re-apply of every recorded
@@ -809,9 +814,7 @@ identity and complete firmware/protocol enable before generic HCI commands.
   afterwards. A controller with LE Extended Advertising is driven with the
   extended scan and connect commands. A call that takes longer than 20 s is
   given up. A blocked peer is not called.
-  Known limits: BR/EDR action 0x01 is `NOT_SUPPORTED`; DEVICE_ADDED /
-  DEVICE_REMOVED reach every mgmt socket, the caller included (Linux skips
-  the caller); an extended scan by `pump::ext_central_start_scan` holds the
+  Known limits: BR/EDR action 0x01 is `NOT_SUPPORTED`; an extended scan by `pump::ext_central_start_scan` holds the
   passive one up.
   Power-off ends every link (Disconnect with reason 0x15) with its
   DEVICE_DISCONNECTED and completes the pairings that wait for one.

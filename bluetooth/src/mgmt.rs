@@ -35,10 +35,12 @@
 
 extern crate alloc;
 
+use alloc::collections::btree_map::Entry;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
+use narf_filesystem::bluetooth::{publish_mgmt_frame, MgmtAudience, MgmtSocket};
 use narf_lib::sync::IrqSafeSpinLock;
 use zeroize::Zeroize;
 
@@ -149,6 +151,8 @@ const EV_USER_PASSKEY_REQUEST: u16 = 0x0010;
 const EV_AUTH_FAILED: u16 = 0x0011;
 const EV_DEVICE_FOUND: u16 = 0x0012;
 const EV_DISCOVERING: u16 = 0x0013;
+const EV_DEVICE_BLOCKED: u16 = 0x0014;
+const EV_DEVICE_UNBLOCKED: u16 = 0x0015;
 const EV_DEVICE_UNPAIRED: u16 = 0x0016;
 const EV_PASSKEY_NOTIFY: u16 = 0x0017;
 const EV_NEW_IRK: u16 = 0x0018;
@@ -281,19 +285,20 @@ static SCAN_PARAMS: IrqSafeSpinLock<BTreeMap<u16, (u16, u16)>> =
     IrqSafeSpinLock::new(BTreeMap::new());
 
 /// Pairings started by mgmt PAIR_DEVICE and still awaiting their
-/// async completion: (index, peer `[address_type, bd_addr]`). The
+/// async completion: (index, peer `[address_type, bd_addr]`), with the
+/// socket that has asked. The
 /// pump clears an entry (and publishes the Command Complete) when
 /// the initiator session ends; responder pairings and direct
 /// `pump::smp_initiate_pairing` calls never create one.
-static PENDING_PAIR: IrqSafeSpinLock<BTreeSet<(u16, [u8; 7])>> =
-    IrqSafeSpinLock::new(BTreeSet::new());
+static PENDING_PAIR: IrqSafeSpinLock<BTreeMap<(u16, [u8; 7]), MgmtSocket>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
 
 /// BR/EDR pairings started by mgmt PAIR_DEVICE and still owed their
 /// Command Complete: (index, bd_addr). Kept apart from
 /// [`PENDING_PAIR`], whose `[address_type, bd_addr]` key cannot tell
 /// a BR/EDR peer from an LE public one with the same address.
-static PENDING_PAIR_BREDR: IrqSafeSpinLock<BTreeSet<(u16, [u8; 6])>> =
-    IrqSafeSpinLock::new(BTreeSet::new());
+static PENDING_PAIR_BREDR: IrqSafeSpinLock<BTreeMap<(u16, [u8; 6]), MgmtSocket>> =
+    IrqSafeSpinLock::new(BTreeMap::new());
 
 /// BR/EDR link keys per controller (Linux `hdev->link_keys`): filled
 /// by Link Key Notifications as pairings complete and by
@@ -377,17 +382,23 @@ pub(crate) fn remote_oob(index: u16, peer: &[u8; 7]) -> Option<crate::smp::OobDa
         .and_then(|m| m.get(peer).copied())
 }
 
+/// A DISCONNECT that has not been answered: what it named and who sent it.
+struct PendingDisconnect {
+    addr_info: [u8; 7],
+    from: MgmtSocket,
+}
+
 /// Disconnects started by mgmt DISCONNECT and still awaiting
 /// their async completion: (index, handle) → the mgmt addr_info
 /// (`bd_addr` + type) to echo in the Command Complete (issue
-/// #1527). The pump clears an entry (and publishes the Command
+/// #1527), and the socket that gets it. The pump clears an entry (and publishes the Command
 /// Complete) when the Disconnection Complete lands, or when the
 /// HCI Disconnect is refused by Command Status; direct
 /// `pump::disconnect` calls (e.g. UNPAIR_DEVICE disconnect=1)
 /// never create one. At most one disconnect is pending per
 /// controller — a second DISCONNECT while one is pending is BUSY
 /// (Linux `pending_find(MGMT_OP_DISCONNECT, hdev)`).
-static PENDING_DISCONNECT: IrqSafeSpinLock<BTreeMap<(u16, u16), [u8; 7]>> =
+static PENDING_DISCONNECT: IrqSafeSpinLock<BTreeMap<(u16, u16), PendingDisconnect>> =
     IrqSafeSpinLock::new(BTreeMap::new());
 
 /// Controllers whose local name / Class of Device userspace set via
@@ -560,6 +571,18 @@ pub fn __test_reset() {
     EXTERNAL_CONFIG.lock().clear();
 }
 
+/// Tell every mgmt socket of a change but `from`, which has asked for it and
+/// reads of it in the reply (Linux `mgmt_event` with `skip_sk`).
+fn publish_but(from: MgmtSocket, event: &[u8]) {
+    publish_mgmt_frame(event, MgmtAudience::AllBut(from));
+}
+
+/// End a command of `from` that was not answered at once (Linux
+/// `mgmt_cmd_complete` with the socket of the pending command).
+fn answer(from: MgmtSocket, reply: &[u8]) {
+    publish_mgmt_frame(reply, MgmtAudience::Only(from));
+}
+
 fn current_settings(index: u16) -> u32 {
     *SETTINGS.lock().entry(index).or_insert(DEFAULT_SETTINGS)
 }
@@ -638,7 +661,14 @@ fn set_setting_bit(index: u16, bit: u32, on: bool) -> u32 {
 /// A failed HCI write leaves the bitmap unchanged and replies
 /// CMD_STATUS with the failure (FAILED, or TIMEOUT when the
 /// Command Complete never arrived).
-fn set_mode(index: u16, opcode: u16, params: &[u8], bit: u32, max_val: u8) -> Vec<u8> {
+fn set_mode(
+    index: u16,
+    from: MgmtSocket,
+    opcode: u16,
+    params: &[u8],
+    bit: u32,
+    max_val: u8,
+) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, opcode, STATUS_INVALID_INDEX);
     }
@@ -746,7 +776,7 @@ fn set_mode(index: u16, opcode: u16, params: &[u8], bit: u32, max_val: u8) -> Ve
         // any) expires with it.
         DISCOV_TIMEOUT.lock().remove(&index);
     }
-    narf_filesystem::bluetooth::publish_mgmt_event(&new_settings(index, new));
+    publish_but(from, &new_settings(index, new));
     cmd_complete(index, opcode, STATUS_SUCCESS, &new.to_le_bytes())
 }
 
@@ -876,7 +906,7 @@ fn stop_discovery_quiet(index: u16) {
 /// `Err(status)` leaves the bitmap untouched (a failed power-on
 /// keeps POWERED off; a failed power-off never happens — power-off
 /// is host-side state, and its HCI is best-effort).
-fn set_powered_inner(index: u16, on: bool) -> Result<u32, u8> {
+fn set_powered_inner(index: u16, from: MgmtSocket, on: bool) -> Result<u32, u8> {
     if (index as usize) >= controller::controller_count() {
         return Err(STATUS_INVALID_INDEX);
     }
@@ -897,7 +927,7 @@ fn set_powered_inner(index: u16, on: bool) -> Result<u32, u8> {
         let settings = set_setting_bit(index, SETTING_POWERED, true);
         // #820: power-on clears the mgmt park (power-off parks it below).
         apply_powered(index, true);
-        narf_filesystem::bluetooth::publish_mgmt_event(&new_settings(index, settings));
+        publish_but(from, &new_settings(index, settings));
         Ok(settings)
     } else {
         stop_discovery_quiet(index);
@@ -922,7 +952,7 @@ fn set_powered_inner(index: u16, on: bool) -> Result<u32, u8> {
         identity::drop_own_rpa(index);
         identity::set_advertised(index, None);
         identity::set_programmed(index, None);
-        narf_filesystem::bluetooth::publish_mgmt_event(&new_settings(index, settings));
+        publish_but(from, &new_settings(index, settings));
         Ok(settings)
     }
 }
@@ -967,7 +997,7 @@ fn set_dev_class(index: u16, params: &[u8]) -> Vec<u8> {
 /// INVALID_PARAMS. Powered: write to the controller, store,
 /// announce, echo both. Unpowered: store only, echo both, no
 /// HCI/event — the name is announced on power-on.
-fn set_local_name(index: u16, params: &[u8]) -> Vec<u8> {
+fn set_local_name(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, OP_SET_LOCAL_NAME, STATUS_INVALID_INDEX);
     }
@@ -994,7 +1024,7 @@ fn set_local_name(index: u16, params: &[u8]) -> Vec<u8> {
         NAME_SET.lock().insert(index);
         let mut name249 = [0u8; 249];
         name249.copy_from_slice(name);
-        narf_filesystem::bluetooth::publish_mgmt_event(&local_name_changed(index, &name249));
+        publish_but(from, &local_name_changed(index, &name249));
     } else {
         ctrl.set_local_name(name248, short10);
         NAME_SET.lock().insert(index);
@@ -1246,7 +1276,7 @@ fn connection_handle(index: u16, peer: &[u8; 7], le: bool) -> Option<u16> {
 /// Complete lands (or FAILED when the controller refuses the
 /// HCI command). A second DISCONNECT while one is pending on
 /// the controller is BUSY.
-fn disconnect_device(index: u16, params: &[u8]) -> Vec<Vec<u8>> {
+fn disconnect_device(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<Vec<u8>> {
     if (index as usize) >= controller::controller_count() {
         return alloc::vec![cmd_status(index, OP_DISCONNECT, STATUS_INVALID_INDEX)];
     }
@@ -1284,7 +1314,9 @@ fn disconnect_device(index: u16, params: &[u8]) -> Vec<Vec<u8>> {
     };
     match crate::pump::disconnect(index as usize, handle) {
         Some(Ok(())) => {
-            PENDING_DISCONNECT.lock().insert((index, handle), addr_info);
+            PENDING_DISCONNECT
+                .lock()
+                .insert((index, handle), PendingDisconnect { addr_info, from });
             Vec::new()
         }
         Some(Err(crate::pump::DisconnectError::UnknownHandle)) => {
@@ -1310,21 +1342,21 @@ fn disconnect_device(index: u16, params: &[u8]) -> Vec<Vec<u8>> {
 /// ALREADY_PAIRED. A refusal is a Command Complete that echoes the address.
 /// A pairing that starts is not answered here: its one answer is the
 /// Command Complete of [`pairing_complete`], when it ends.
-fn pair_device(index: u16, params: &[u8]) -> Vec<Vec<u8>> {
+fn pair_device(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<Vec<u8>> {
     if (index as usize) >= controller::controller_count() {
         return alloc::vec![cmd_status(index, OP_PAIR_DEVICE, STATUS_INVALID_INDEX)];
     }
     if params.len() < 8 {
         return alloc::vec![cmd_status(index, OP_PAIR_DEVICE, STATUS_INVALID_PARAMS)];
     }
-    match pair_device_start(index, params) {
+    match pair_device_start(index, from, params) {
         Ok(()) => Vec::new(),
         Err(status) => alloc::vec![cmd_complete(index, OP_PAIR_DEVICE, status, &params[..7])],
     }
 }
 
 /// Start the pairing [`pair_device`] is about, or say why not.
-fn pair_device_start(index: u16, params: &[u8]) -> Result<(), u8> {
+fn pair_device_start(index: u16, from: MgmtSocket, params: &[u8]) -> Result<(), u8> {
     let addr_type = params[6];
     let io_cap = params[7];
     if addr_type > ADDR_LE_RANDOM || crate::smp::IoCapability::from_u8(io_cap).is_none() {
@@ -1348,7 +1380,7 @@ fn pair_device_start(index: u16, params: &[u8]) -> Result<(), u8> {
         return Err(STATUS_REJECTED);
     }
     if addr_type == ADDR_BREDR {
-        return pair_device_bredr(index, params, io_cap);
+        return pair_device_bredr(index, from, params, io_cap);
     }
     if crate::pump::has_bond(index as usize, &peer).ok_or(STATUS_FAILED)? {
         return Err(STATUS_ALREADY_PAIRED);
@@ -1360,8 +1392,11 @@ fn pair_device_start(index: u16, params: &[u8]) -> Result<(), u8> {
     // address is another.
     let Some(handle) = connection_handle(index, &peer, true) else {
         // It is called first.
-        if !PENDING_PAIR.lock().insert((index, peer)) {
-            return Err(STATUS_BUSY);
+        match PENDING_PAIR.lock().entry((index, peer)) {
+            Entry::Vacant(slot) => {
+                slot.insert(from);
+            }
+            Entry::Occupied(_) => return Err(STATUS_BUSY),
         }
         if crate::pump::call_and_pair(index as usize, peer, io_cap) {
             return Ok(());
@@ -1371,7 +1406,7 @@ fn pair_device_start(index: u16, params: &[u8]) -> Result<(), u8> {
     };
     match crate::pump::smp_initiate_pairing_with_io(index as usize, handle, io_cap) {
         Some(Ok(())) => {
-            PENDING_PAIR.lock().insert((index, peer));
+            PENDING_PAIR.lock().insert((index, peer), from);
             Ok(())
         }
         Some(Err(crate::pump::SmpInitiateError::AlreadyPairing)) => Err(STATUS_BUSY),
@@ -1395,7 +1430,7 @@ fn pair_device_start(index: u16, params: &[u8]) -> Result<(), u8> {
 /// (BUSY). Otherwise the pump authenticates the link, paging the peer first
 /// when no link is up, and switches encryption on; the Command Complete
 /// follows through [`bredr_pairing_complete`].
-fn pair_device_bredr(index: u16, params: &[u8], io_cap: u8) -> Result<(), u8> {
+fn pair_device_bredr(index: u16, from: MgmtSocket, params: &[u8], io_cap: u8) -> Result<(), u8> {
     let mut bd = [0u8; 6];
     bd.copy_from_slice(&params[..6]);
     if link_key(index, &bd).is_some() {
@@ -1408,8 +1443,11 @@ fn pair_device_bredr(index: u16, params: &[u8], io_cap: u8) -> Result<(), u8> {
     }
     // Insert before the pump runs so a completion it reports
     // synchronously still finds the pending entry.
-    if !PENDING_PAIR_BREDR.lock().insert((index, bd)) {
-        return Err(STATUS_BUSY);
+    match PENDING_PAIR_BREDR.lock().entry((index, bd)) {
+        Entry::Vacant(slot) => {
+            slot.insert(from);
+        }
+        Entry::Occupied(_) => return Err(STATUS_BUSY),
     }
     let status = match crate::pump::classic_pair(index as usize, bd, io_cap) {
         Some(Ok(())) => return Ok(()),
@@ -1450,7 +1488,7 @@ fn cancel_pair_device(index: u16, params: &[u8]) -> Vec<u8> {
     if addr_type == ADDR_BREDR {
         let mut bd = [0u8; 6];
         bd.copy_from_slice(&params[..6]);
-        if !PENDING_PAIR_BREDR.lock().contains(&(index, bd)) {
+        if !PENDING_PAIR_BREDR.lock().contains_key(&(index, bd)) {
             return cmd_status(index, OP_CANCEL_PAIR_DEVICE, STATUS_INVALID_PARAMS);
         }
         let _ = crate::pump::classic_cancel_pair(index as usize, bd);
@@ -1473,7 +1511,7 @@ fn cancel_pair_device(index: u16, params: &[u8]) -> Vec<u8> {
     // `pump::smp_initiate_pairing` call never creates one, so
     // cancelling those is INVALID_PARAMS — and the session is
     // left alone, not aborted behind userspace's back.
-    if !PENDING_PAIR.lock().contains(&(index, peer)) {
+    if !PENDING_PAIR.lock().contains_key(&(index, peer)) {
         return cmd_status(index, OP_CANCEL_PAIR_DEVICE, STATUS_INVALID_PARAMS);
     }
     if crate::pump::cancel_pair_call(index as usize, &peer) {
@@ -1516,7 +1554,7 @@ fn cancel_pair_device(index: u16, params: &[u8]) -> Vec<u8> {
 /// is taken down as well (issue #1527); the reply does not wait for that,
 /// and a disconnect that cannot be issued is FAILED, the keys being gone
 /// all the same.
-fn unpair_device(index: u16, params: &[u8]) -> Vec<u8> {
+fn unpair_device(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, OP_UNPAIR_DEVICE, STATUS_INVALID_INDEX);
     }
@@ -1563,7 +1601,7 @@ fn unpair_device(index: u16, params: &[u8]) -> Vec<u8> {
     if let Some(handle) = handle.filter(|_| disconnect == 1) {
         let _ = crate::pump::disconnect(index as usize, handle);
     }
-    narf_filesystem::bluetooth::publish_mgmt_event(&device_unpaired(index, &addr_info));
+    publish_but(from, &device_unpaired(index, &addr_info));
     cmd_complete(index, OP_UNPAIR_DEVICE, STATUS_SUCCESS, &addr_info)
 }
 
@@ -2477,7 +2515,7 @@ fn apply_advertising_with(index: u16, settings: u32) -> Result<(), u8> {
 /// conditions); it is applied on the next SET_ADVERTISING or on
 /// power-on. Otherwise the HCI sequence runs first and the mode
 /// is recorded only on success.
-fn set_advertising(index: u16, params: &[u8]) -> Vec<u8> {
+fn set_advertising(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, OP_SET_ADVERTISING, STATUS_INVALID_INDEX);
     }
@@ -2510,7 +2548,7 @@ fn set_advertising(index: u16, params: &[u8]) -> Vec<u8> {
     if record_only {
         ADVERTISING.lock().insert(index, val);
         let new = set_setting_bit(index, SETTING_ADVERTISING, val != 0);
-        narf_filesystem::bluetooth::publish_mgmt_event(&new_settings(index, new));
+        publish_but(from, &new_settings(index, new));
         return cmd_complete(
             index,
             OP_SET_ADVERTISING,
@@ -2523,7 +2561,7 @@ fn set_advertising(index: u16, params: &[u8]) -> Vec<u8> {
     match apply_advertising_with(index, settings) {
         Ok(()) => {
             let new = set_setting_bit(index, SETTING_ADVERTISING, val != 0);
-            narf_filesystem::bluetooth::publish_mgmt_event(&new_settings(index, new));
+            publish_but(from, &new_settings(index, new));
             cmd_complete(
                 index,
                 OP_SET_ADVERTISING,
@@ -2723,14 +2761,14 @@ fn adv_record_only(index: u16, settings: u32) -> bool {
 
 /// Reconcile SETTING_ADVERTISING with global mode + instance and
 /// publish NEW_SETTINGS when it moves. Returns the bitmap.
-fn refresh_advertising_bit(index: u16) -> u32 {
+fn refresh_advertising_bit(index: u16, from: MgmtSocket) -> u32 {
     let want = advertising_active(index);
     let current = current_settings(index);
     if (current & SETTING_ADVERTISING != 0) == want {
         return current;
     }
     let new = set_setting_bit(index, SETTING_ADVERTISING, want);
-    narf_filesystem::bluetooth::publish_mgmt_event(&new_settings(index, new));
+    publish_but(from, &new_settings(index, new));
     new
 }
 
@@ -2746,7 +2784,7 @@ fn refresh_advertising_bit(index: u16) -> u32 {
 /// in place with no ADVERTISING_ADDED event (the kernel events
 /// only when the count grows). Live applies run the HCI first and
 /// roll the record back on failure.
-fn add_advertising(index: u16, params: &[u8]) -> Vec<u8> {
+fn add_advertising(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, OP_ADD_ADVERTISING, STATUS_INVALID_INDEX);
     }
@@ -2807,9 +2845,9 @@ fn add_advertising(index: u16, params: &[u8]) -> Vec<u8> {
             return cmd_status(index, OP_ADD_ADVERTISING, status);
         }
     }
-    refresh_advertising_bit(index);
+    refresh_advertising_bit(index, from);
     if is_new {
-        narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_ADVERTISING_ADDED, index, &[id]));
+        publish_but(from, &frame(EV_ADVERTISING_ADDED, index, &[id]));
     }
     cmd_complete(index, OP_ADD_ADVERTISING, STATUS_SUCCESS, &[id])
 }
@@ -2820,7 +2858,7 @@ fn add_advertising(index: u16, params: &[u8]) -> Vec<u8> {
 /// LE off (cleanup). Live removal re-applies whatever remains —
 /// the global mode, or advertising disable — rolling the record
 /// back on HCI failure.
-fn remove_advertising(index: u16, params: &[u8]) -> Vec<u8> {
+fn remove_advertising(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, OP_REMOVE_ADVERTISING, STATUS_INVALID_INDEX);
     }
@@ -2861,13 +2899,9 @@ fn remove_advertising(index: u16, params: &[u8]) -> Vec<u8> {
             return cmd_status(index, OP_REMOVE_ADVERTISING, status);
         }
     }
-    refresh_advertising_bit(index);
+    refresh_advertising_bit(index, from);
     for removed_id in removed {
-        narf_filesystem::bluetooth::publish_mgmt_event(&frame(
-            EV_ADVERTISING_REMOVED,
-            index,
-            &[removed_id],
-        ));
+        publish_but(from, &frame(EV_ADVERTISING_REMOVED, index, &[removed_id]));
     }
     cmd_complete(index, OP_REMOVE_ADVERTISING, STATUS_SUCCESS, &[id])
 }
@@ -2908,7 +2942,7 @@ pub fn tick_advertising(index: u16, seconds: u32) -> Vec<u8> {
     if !adv_record_only(index, settings) {
         let _ = apply_advertising_with(index, settings);
     }
-    refresh_advertising_bit(index);
+    refresh_advertising_bit(index, MgmtSocket::NONE);
     for id in &expired {
         narf_filesystem::bluetooth::publish_mgmt_event(&frame(
             EV_ADVERTISING_REMOVED,
@@ -3176,7 +3210,7 @@ fn set_phy_configuration(index: u16, params: &[u8]) -> Vec<u8> {
 /// (kernel). Enabling while powered writes the page-scan type
 /// for the (cleared) fast-connectable state and refreshes live
 /// advertising flags; the bit is recorded only on success.
-fn set_bredr(index: u16, params: &[u8]) -> Vec<u8> {
+fn set_bredr(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, OP_SET_BREDR, STATUS_INVALID_INDEX);
     }
@@ -3212,7 +3246,7 @@ fn set_bredr(index: u16, params: &[u8]) -> Vec<u8> {
             let mut table = SETTINGS.lock();
             *table.entry(index).or_insert(DEFAULT_SETTINGS) = new;
         }
-        narf_filesystem::bluetooth::publish_mgmt_event(&new_settings(index, new));
+        publish_but(from, &new_settings(index, new));
         return cmd_complete(index, OP_SET_BREDR, STATUS_SUCCESS, &new.to_le_bytes());
     }
     if !on {
@@ -3244,7 +3278,7 @@ fn set_bredr(index: u16, params: &[u8]) -> Vec<u8> {
         let mut table = SETTINGS.lock();
         *table.entry(index).or_insert(DEFAULT_SETTINGS) = new;
     }
-    narf_filesystem::bluetooth::publish_mgmt_event(&new_settings(index, new));
+    publish_but(from, &new_settings(index, new));
     cmd_complete(index, OP_SET_BREDR, STATUS_SUCCESS, &new.to_le_bytes())
 }
 
@@ -3257,7 +3291,7 @@ fn set_bredr(index: u16, params: &[u8]) -> Vec<u8> {
 /// the configured address. No HCI at set time: the address is
 /// programmed at power-on. The Static Address settings bit
 /// tracks whether an address is configured.
-fn set_static_address(index: u16, params: &[u8]) -> Vec<u8> {
+fn set_static_address(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, OP_SET_STATIC_ADDRESS, STATUS_INVALID_INDEX);
     }
@@ -3286,7 +3320,7 @@ fn set_static_address(index: u16, params: &[u8]) -> Vec<u8> {
     // address: the next power-on (or advertising apply) programs
     // the new one.
     identity::set_programmed(index, None);
-    narf_filesystem::bluetooth::publish_mgmt_event(&new_settings(index, settings));
+    publish_but(from, &new_settings(index, settings));
     cmd_complete(
         index,
         OP_SET_STATIC_ADDRESS,
@@ -3305,7 +3339,7 @@ fn set_static_address(index: u16, params: &[u8]) -> Vec<u8> {
 /// address-resolution enable); mode 0x00 clears the stored IRK.
 /// Pairings ask for the peers' identity from here on, and with
 /// privacy hand out this side's.
-fn set_privacy(index: u16, params: &[u8]) -> Vec<u8> {
+fn set_privacy(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, OP_SET_PRIVACY, STATUS_INVALID_INDEX);
     }
@@ -3337,7 +3371,7 @@ fn set_privacy(index: u16, params: &[u8]) -> Vec<u8> {
     identity::drop_own_rpa(index);
     identity::start_resolving(index);
     identity::set_programmed(index, None);
-    narf_filesystem::bluetooth::publish_mgmt_event(&new_settings(index, settings));
+    publish_but(from, &new_settings(index, settings));
     cmd_complete(
         index,
         OP_SET_PRIVACY,
@@ -3348,11 +3382,11 @@ fn set_privacy(index: u16, params: &[u8]) -> Vec<u8> {
 
 /// Record whether controller `index` keeps debug keys, and tell userspace
 /// when that is new. Returns the settings.
-fn keep_debug_keys(index: u16, keep: bool) -> u32 {
+fn keep_debug_keys(index: u16, from: MgmtSocket, keep: bool) -> u32 {
     let changed = keeps_debug_keys(index) != keep;
     let settings = set_setting_bit(index, SETTING_DEBUG_KEYS, keep);
     if changed {
-        narf_filesystem::bluetooth::publish_mgmt_event(&new_settings(index, settings));
+        publish_but(from, &new_settings(index, settings));
     }
     settings
 }
@@ -3362,14 +3396,14 @@ fn keep_debug_keys(index: u16, keep: bool) -> u32 {
 /// pairing is over; 0x01 keeps them; 0x02 keeps them and has this side use
 /// that key pair itself, over LE in SMP and over BR/EDR in the controller
 /// (Write Simple Pairing Debug Mode). Allowed while powered off.
-fn set_debug_keys(index: u16, params: &[u8]) -> Vec<u8> {
+fn set_debug_keys(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, OP_SET_DEBUG_KEYS, STATUS_INVALID_INDEX);
     }
     let &[mode @ 0..=2] = params else {
         return cmd_status(index, OP_SET_DEBUG_KEYS, STATUS_INVALID_PARAMS);
     };
-    let settings = keep_debug_keys(index, mode != 0);
+    let settings = keep_debug_keys(index, from, mode != 0);
     let use_them = mode == 2;
     let changed = {
         let mut using = USE_DEBUG_KEYS.lock();
@@ -3417,7 +3451,7 @@ fn load_link_keys(index: u16, params: &[u8]) -> Vec<u8> {
     if debug_keys > 1 || count > MAX_LINK_KEYS || params.len() != 3 + count * ENTRY {
         return cmd_status(index, OP_LOAD_LINK_KEYS, STATUS_INVALID_PARAMS);
     }
-    let _ = keep_debug_keys(index, debug_keys == 1);
+    let _ = keep_debug_keys(index, MgmtSocket::NONE, debug_keys == 1);
     let mut store = LinkKeyStore::new();
     for e in params[3..].chunks_exact(ENTRY) {
         if e[6] != ADDR_BREDR || e[7] > crate::classic_security::LK_AUTH_COMBINATION_P256 {
@@ -3740,7 +3774,7 @@ fn get_device_flags(index: u16, params: &[u8]) -> Vec<u8> {
 
 /// SET_DEVICE_FLAGS (0x0050, Linux `set_device_flags`): `addr (6) + type (1)
 /// + flags (4, LE)`, of which none may be set that is not supported.
-fn set_device_flags(index: u16, params: &[u8]) -> Vec<u8> {
+fn set_device_flags(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     let opcode = OP_SET_DEVICE_FLAGS;
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, opcode, STATUS_INVALID_INDEX);
@@ -3756,17 +3790,17 @@ fn set_device_flags(index: u16, params: &[u8]) -> Vec<u8> {
     }
     crate::autoconnect::set_flags(index as usize, &le_peer_key(addr[6], &addr[..6]), flags);
     crate::pump::kick(index as usize);
-    device_flags_changed(index, &addr, flags);
+    device_flags_changed(index, from, &addr, flags);
     cmd_complete(index, opcode, STATUS_SUCCESS, &addr)
 }
 
 /// DEVICE_FLAGS_CHANGED event (0x002a, Linux `device_flags_changed`).
-fn device_flags_changed(index: u16, addr: &[u8; 7], flags: u32) {
+fn device_flags_changed(index: u16, from: MgmtSocket, addr: &[u8; 7], flags: u32) {
     let mut data = addr.to_vec();
     data.extend_from_slice(&supported_device_flags(index).to_le_bytes());
     data.extend_from_slice(&flags.to_le_bytes());
     let event = frame(EV_DEVICE_FLAGS_CHANGED, index, &data);
-    narf_filesystem::bluetooth::publish_mgmt_event(&event);
+    publish_but(from, &event);
 }
 
 /// Complete a mgmt-initiated disconnect: called by the pump
@@ -3778,15 +3812,11 @@ fn device_flags_changed(index: u16, addr: &[u8; 7], flags: u32) {
 /// do not. `status` is SUCCESS when the link came down, FAILED
 /// when the controller refused the disconnect.
 pub fn disconnect_complete(index: usize, handle: u16, status: u8) {
-    let Some(addr_info) = PENDING_DISCONNECT.lock().remove(&(index as u16, handle)) else {
-        return;
-    };
-    narf_filesystem::bluetooth::publish_mgmt_event(&cmd_complete(
-        index as u16,
-        OP_DISCONNECT,
-        status,
-        &addr_info,
-    ));
+    let ended = PENDING_DISCONNECT.lock().remove(&(index as u16, handle));
+    if let Some(PendingDisconnect { addr_info, from }) = ended {
+        let reply = cmd_complete(index as u16, OP_DISCONNECT, status, &addr_info);
+        answer(from, &reply);
+    }
 }
 
 /// Complete a mgmt-initiated pairing: called by the pump when an
@@ -3798,23 +3828,11 @@ pub fn disconnect_complete(index: usize, handle: u16, status: u8) {
 /// CANCELLED when userspace cancelled it via CANCEL_PAIR_DEVICE
 /// (issue #1528).
 pub fn pairing_complete(index: usize, peer: [u8; 7], status: u8) {
-    if !PENDING_PAIR.lock().remove(&(index as u16, peer)) {
-        return;
+    let ended = PENDING_PAIR.lock().remove(&(index as u16, peer));
+    if let Some(from) = ended {
+        let reply = cmd_complete(index as u16, OP_PAIR_DEVICE, status, &le_addr_info(&peer));
+        answer(from, &reply);
     }
-    // Pending pairings are LE-only (BR/EDR is rejected at
-    // PAIR_DEVICE), so peer[0] is the LE address type.
-    let mut data = Vec::with_capacity(7);
-    data.extend_from_slice(&peer[1..7]);
-    data.push(match peer[0] {
-        0 => ADDR_LE_PUBLIC,
-        _ => ADDR_LE_RANDOM,
-    });
-    narf_filesystem::bluetooth::publish_mgmt_event(&cmd_complete(
-        index as u16,
-        OP_PAIR_DEVICE,
-        status,
-        &data,
-    ));
 }
 
 /// The LE peer known as `before` has said that it is `identity`: a
@@ -3822,8 +3840,8 @@ pub fn pairing_complete(index: usize, peer: [u8; 7], status: u8) {
 /// `mgmt_pairing_complete`).
 pub(crate) fn pairing_peer_identified(index: usize, before: [u8; 7], identity: [u8; 7]) {
     let mut pending = PENDING_PAIR.lock();
-    if pending.remove(&(index as u16, before)) {
-        pending.insert((index as u16, identity));
+    if let Some(from) = pending.remove(&(index as u16, before)) {
+        pending.insert((index as u16, identity), from);
     }
 }
 
@@ -3840,24 +3858,23 @@ fn bredr_addr(bd: &[u8; 6]) -> Vec<u8> {
 /// is still pending gets a Command Complete; anything else is
 /// ignored, so the pump may report every ending it sees.
 pub fn bredr_pairing_complete(index: usize, bd: [u8; 6], status: u8) {
-    if !PENDING_PAIR_BREDR.lock().remove(&(index as u16, bd)) {
-        return;
+    let ended = PENDING_PAIR_BREDR.lock().remove(&(index as u16, bd));
+    if let Some(from) = ended {
+        let reply = cmd_complete(index as u16, OP_PAIR_DEVICE, status, &bredr_addr(&bd));
+        answer(from, &reply);
     }
-    narf_filesystem::bluetooth::publish_mgmt_event(&cmd_complete(
-        index as u16,
-        OP_PAIR_DEVICE,
-        status,
-        &bredr_addr(&bd),
-    ));
 }
 
 /// AUTH_FAILED event (0x0011): `addr (6) + type (1) + status (1)`,
 /// the mgmt status for the HCI error a BR/EDR authentication ended
-/// with (Linux `mgmt_auth_failed`).
+/// with (Linux `mgmt_auth_failed`). A socket whose PAIR_DEVICE ends with it
+/// is told by the end of that.
 pub fn bredr_auth_failed(index: usize, bd: [u8; 6], hci_status: u8) {
     let mut data = bredr_addr(&bd);
     data.push(crate::classic_security::mgmt_status_for(hci_status));
-    narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_AUTH_FAILED, index as u16, &data));
+    let pairing = PENDING_PAIR_BREDR.lock().get(&(index as u16, bd)).copied();
+    let event = frame(EV_AUTH_FAILED, index as u16, &data);
+    publish_but(pairing.unwrap_or_default(), &event);
 }
 
 /// PIN_CODE_REQUEST event (0x000e): `addr (6) + type (1) + secure
@@ -4110,11 +4127,13 @@ pub(crate) fn security_level_changed(
 }
 
 /// AUTH_FAILED event (0x0011) for an LE peer: a pairing with it has failed
-/// (Linux `smp_failure`).
+/// (Linux `smp_failure`). See [`bredr_auth_failed`].
 pub(crate) fn auth_failed(index: usize, peer: &[u8; 7]) {
     let mut data = le_addr_info(peer).to_vec();
     data.push(STATUS_AUTH_FAILED);
-    narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_AUTH_FAILED, index as u16, &data));
+    let pairing = PENDING_PAIR.lock().get(&(index as u16, *peer)).copied();
+    let event = frame(EV_AUTH_FAILED, index as u16, &data);
+    publish_but(pairing.unwrap_or_default(), &event);
 }
 
 /// USER_CONFIRM_REQUEST event (0x000f): `addr (6) + type (1) +
@@ -4241,19 +4260,23 @@ fn get_conn_info(index: u16, params: &[u8]) -> Vec<u8> {
 
 /// BLOCK_DEVICE (0x0026) / UNBLOCK_DEVICE (0x0027): params are
 /// one `mgmt_addr_info` (bdaddr 6 + address type 1); the reply
-/// echoes it (`mgmt_rp_block_device`). An all-zero address or an
-/// address type above LE random is INVALID_PARAMS (kernel
-/// `mgmt_block_device` validates the type the same way).
-/// Blocking an already-blocked peer and unblocking a peer that
-/// is not blocked both succeed, matching the kernel's
-/// idempotent list update.
-fn block_device(index: u16, opcode: u16, params: &[u8], block: bool) -> Vec<u8> {
+/// echoes it (Linux `block_device`, `unblock_device`). An address type above
+/// LE random is INVALID_PARAMS; blocking a peer that is blocked already, or
+/// the all-zero address, is FAILED, and unblocking one that is not
+/// INVALID_PARAMS. The all-zero address unblocks every peer. The other mgmt
+/// sockets are told.
+fn block_device(index: u16, from: MgmtSocket, opcode: u16, params: &[u8], block: bool) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, opcode, STATUS_INVALID_INDEX);
     }
-    if params.len() < 7 || params[6] > ADDR_LE_RANDOM || params[..6] == [0; 6] {
+    if params.len() < 7 {
         return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
     }
+    let reply = |status| cmd_complete(index, opcode, status, &params[..7]);
+    if params[6] > ADDR_LE_RANDOM {
+        return reply(STATUS_INVALID_PARAMS);
+    }
+    let any = params[..6] == [0; 6];
     // Peer key shape is [address_type, bd_addr]; the wire order
     // is bdaddr then type.
     let mut peer = [0u8; 7];
@@ -4261,12 +4284,22 @@ fn block_device(index: u16, opcode: u16, params: &[u8], block: bool) -> Vec<u8> 
     peer[1..].copy_from_slice(&params[..6]);
     {
         let mut blocked = BLOCKED.lock();
-        if block {
-            blocked.entry(index).or_default().insert(peer);
-        } else if let Some(set) = blocked.get_mut(&index) {
-            set.remove(&peer);
+        let set = blocked.entry(index).or_default();
+        if block && (any || !set.insert(peer)) {
+            return reply(STATUS_FAILED);
+        }
+        if !block && any {
+            set.clear();
+        } else if !block && !set.remove(&peer) {
+            return reply(STATUS_INVALID_PARAMS);
         }
     }
+    let told = if block {
+        EV_DEVICE_BLOCKED
+    } else {
+        EV_DEVICE_UNBLOCKED
+    };
+    publish_but(from, &frame(told, index, &params[..7]));
     if block {
         // Linux mgmt_block_device drops any live link to the peer
         // it just blocked; a blocked peer must not stay connected
@@ -4334,7 +4367,7 @@ fn le_addr_info(key: &[u8; 7]) -> [u8; 7] {
 /// than 0x01, and an LE private address are INVALID_PARAMS. BR/EDR
 /// action 0x01 (accept incoming while not connectable) is NOT_SUPPORTED.
 /// Not powered is fine: the peer is looked for once powered.
-fn add_device(index: u16, params: &[u8]) -> Vec<u8> {
+fn add_device(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, OP_ADD_DEVICE, STATUS_INVALID_INDEX);
     }
@@ -4365,11 +4398,11 @@ fn add_device(index: u16, params: &[u8]) -> Vec<u8> {
     let mut ev = [0u8; 8];
     ev[..7].copy_from_slice(addr);
     ev[7] = action;
-    narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_DEVICE_ADDED, index, &ev));
+    publish_but(from, &frame(EV_DEVICE_ADDED, index, &ev));
     let mut info = [0u8; 7];
     info.copy_from_slice(addr);
     let flags = crate::autoconnect::flags(index as usize, &peer);
-    device_flags_changed(index, &info, flags);
+    device_flags_changed(index, MgmtSocket::NONE, &info, flags);
     reply(STATUS_SUCCESS)
 }
 
@@ -4380,7 +4413,7 @@ fn add_device(index: u16, params: &[u8]) -> Vec<u8> {
 /// removes every added device, one DEVICE_REMOVED each; the zero
 /// address with any other type is INVALID_PARAMS. An established
 /// connection is left up: REMOVE_DEVICE only stops reconnecting.
-fn remove_device(index: u16, params: &[u8]) -> Vec<u8> {
+fn remove_device(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, OP_REMOVE_DEVICE, STATUS_INVALID_INDEX);
     }
@@ -4396,11 +4429,7 @@ fn remove_device(index: u16, params: &[u8]) -> Vec<u8> {
         }
         for key in crate::autoconnect::remove_all(index as usize) {
             crate::autoconnect::forget_peer(index as usize, &key);
-            narf_filesystem::bluetooth::publish_mgmt_event(&frame(
-                EV_DEVICE_REMOVED,
-                index,
-                &le_addr_info(&key),
-            ));
+            publish_but(from, &frame(EV_DEVICE_REMOVED, index, &le_addr_info(&key)));
         }
         return reply(STATUS_SUCCESS);
     }
@@ -4413,7 +4442,7 @@ fn remove_device(index: u16, params: &[u8]) -> Vec<u8> {
     }
     crate::autoconnect::forget_peer(index as usize, &le_peer_key(addr_type, &params[..6]));
     crate::pump::kick(index as usize);
-    narf_filesystem::bluetooth::publish_mgmt_event(&frame(EV_DEVICE_REMOVED, index, addr));
+    publish_but(from, &frame(EV_DEVICE_REMOVED, index, addr));
     reply(STATUS_SUCCESS)
 }
 
@@ -4624,6 +4653,8 @@ const EVENTS: &[u16] = &[
     EV_AUTH_FAILED,
     EV_DEVICE_FOUND,
     EV_DISCOVERING,
+    EV_DEVICE_BLOCKED,
+    EV_DEVICE_UNBLOCKED,
     EV_DEVICE_UNPAIRED,
     EV_PASSKEY_NOTIFY,
     EV_NEW_IRK,
@@ -4638,7 +4669,7 @@ const EVENTS: &[u16] = &[
 
 /// [`handle_from`] for a trusted socket.
 pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
-    handle_from(command, true)
+    handle_from(command, true, MgmtSocket::NONE)
 }
 
 /// Handle one mgmt command frame (as received on an `HCI_CHANNEL_CONTROL`
@@ -4650,8 +4681,12 @@ pub fn handle(command: &[u8]) -> Vec<Vec<u8>> {
 /// `CAP_NET_ADMIN`. As in `hci_mgmt_cmd`, any other socket gets
 /// PERMISSION_DENIED for a command outside [`UNTRUSTED_COMMANDS`], before its
 /// index or parameters are looked at.
-pub fn handle_from(command: &[u8], trusted: bool) -> Vec<Vec<u8>> {
-    let reply = handle_inner(command, trusted);
+///
+/// `from` is that socket. It is not told with an event what it changes
+/// itself (the `skip_sk` of Linux `mgmt_event`), and it alone gets the end of
+/// a command that is not answered at once.
+pub fn handle_from(command: &[u8], trusted: bool, from: MgmtSocket) -> Vec<Vec<u8>> {
+    let reply = handle_inner(command, trusted, from);
     // Every command can move the coex inputs (power, advertising,
     // discovery, connections); republish from live state so wifi
     // never arbitrates against a stale snapshot (#4065).
@@ -4664,7 +4699,7 @@ pub fn handle_from(command: &[u8], trusted: bool) -> Vec<Vec<u8>> {
     reply
 }
 
-fn handle_inner(command: &[u8], trusted: bool) -> Vec<Vec<u8>> {
+fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Vec<Vec<u8>> {
     if command.len() < MGMT_HDR_SIZE {
         return Vec::new();
     }
@@ -4752,7 +4787,7 @@ fn handle_inner(command: &[u8], trusted: bool) -> Vec<Vec<u8>> {
             if params.is_empty() || params[0] > 1 {
                 return alloc::vec![cmd_status(index, opcode, STATUS_INVALID_PARAMS)];
             }
-            match set_powered_inner(index, params[0] != 0) {
+            match set_powered_inner(index, from, params[0] != 0) {
                 Ok(settings) => {
                     alloc::vec![cmd_complete(
                         index,
@@ -4765,18 +4800,39 @@ fn handle_inner(command: &[u8], trusted: bool) -> Vec<Vec<u8>> {
             }
         }
         OP_SET_CONNECTABLE => {
-            alloc::vec![set_mode(index, opcode, params, SETTING_CONNECTABLE, 1)]
+            alloc::vec![set_mode(
+                index,
+                from,
+                opcode,
+                params,
+                SETTING_CONNECTABLE,
+                1
+            )]
         }
         OP_SET_FAST_CONNECTABLE => {
-            alloc::vec![set_mode(index, opcode, params, SETTING_FAST_CONNECTABLE, 1)]
+            alloc::vec![set_mode(
+                index,
+                from,
+                opcode,
+                params,
+                SETTING_FAST_CONNECTABLE,
+                1
+            )]
         }
-        OP_SET_BONDABLE => alloc::vec![set_mode(index, opcode, params, SETTING_BONDABLE, 1)],
+        OP_SET_BONDABLE => alloc::vec![set_mode(index, from, opcode, params, SETTING_BONDABLE, 1)],
         OP_SET_LINK_SECURITY => {
-            alloc::vec![set_mode(index, opcode, params, SETTING_LINK_SECURITY, 1)]
+            alloc::vec![set_mode(
+                index,
+                from,
+                opcode,
+                params,
+                SETTING_LINK_SECURITY,
+                1
+            )]
         }
-        OP_SET_SSP => alloc::vec![set_mode(index, opcode, params, SETTING_SSP, 1)],
-        OP_SET_LE => alloc::vec![set_mode(index, opcode, params, SETTING_LE, 1)],
-        OP_SET_SECURE_CONN => alloc::vec![secure_conn::set_secure_conn(index, params)],
+        OP_SET_SSP => alloc::vec![set_mode(index, from, opcode, params, SETTING_SSP, 1)],
+        OP_SET_LE => alloc::vec![set_mode(index, from, opcode, params, SETTING_LE, 1)],
+        OP_SET_SECURE_CONN => alloc::vec![secure_conn::set_secure_conn(index, from, params)],
         OP_SET_DISCOVERABLE => {
             // `val (1) + timeout (2)`: val 0x00 with a timeout, and
             // val 0x02 (limited) without one, are INVALID_PARAMS
@@ -4789,15 +4845,22 @@ fn handle_inner(command: &[u8], trusted: bool) -> Vec<Vec<u8>> {
             if (params[0] == 0 && timeout != 0) || (params[0] == 2 && timeout == 0) {
                 return alloc::vec![cmd_status(index, opcode, STATUS_INVALID_PARAMS)];
             }
-            alloc::vec![set_mode(index, opcode, params, SETTING_DISCOVERABLE, 2)]
+            alloc::vec![set_mode(
+                index,
+                from,
+                opcode,
+                params,
+                SETTING_DISCOVERABLE,
+                2
+            )]
         }
         OP_SET_DEV_CLASS => alloc::vec![set_dev_class(index, params)],
-        OP_SET_LOCAL_NAME => alloc::vec![set_local_name(index, params)],
-        OP_SET_ADVERTISING => alloc::vec![set_advertising(index, params)],
-        OP_SET_BREDR => alloc::vec![set_bredr(index, params)],
-        OP_SET_STATIC_ADDRESS => alloc::vec![set_static_address(index, params)],
-        OP_SET_DEBUG_KEYS => alloc::vec![set_debug_keys(index, params)],
-        OP_SET_PRIVACY => alloc::vec![set_privacy(index, params)],
+        OP_SET_LOCAL_NAME => alloc::vec![set_local_name(index, from, params)],
+        OP_SET_ADVERTISING => alloc::vec![set_advertising(index, from, params)],
+        OP_SET_BREDR => alloc::vec![set_bredr(index, from, params)],
+        OP_SET_STATIC_ADDRESS => alloc::vec![set_static_address(index, from, params)],
+        OP_SET_DEBUG_KEYS => alloc::vec![set_debug_keys(index, from, params)],
+        OP_SET_PRIVACY => alloc::vec![set_privacy(index, from, params)],
         OP_LOAD_LINK_KEYS => alloc::vec![load_link_keys(index, params)],
         OP_LOAD_LONG_TERM_KEYS => alloc::vec![load_long_term_keys(index, params)],
         OP_LOAD_IRKS => alloc::vec![load_irks(index, params)],
@@ -4816,8 +4879,8 @@ fn handle_inner(command: &[u8], trusted: bool) -> Vec<Vec<u8>> {
         OP_STOP_DISCOVERY => alloc::vec![stop_discovery(index, params)],
         OP_CONFIRM_NAME => alloc::vec![confirm_name(index, params)],
         OP_GET_DEVICE_FLAGS => alloc::vec![get_device_flags(index, params)],
-        OP_SET_DEVICE_FLAGS => alloc::vec![set_device_flags(index, params)],
-        OP_BLOCK_DEVICE => alloc::vec![block_device(index, opcode, params, true)],
+        OP_SET_DEVICE_FLAGS => alloc::vec![set_device_flags(index, from, params)],
+        OP_BLOCK_DEVICE => alloc::vec![block_device(index, from, opcode, params, true)],
         OP_SET_DEVICE_ID => alloc::vec![set_device_id(index, params)],
         OP_GET_CONN_INFO => alloc::vec![get_conn_info(index, params)],
         OP_SET_WIDEBAND_SPEECH => {
@@ -4830,12 +4893,19 @@ fn handle_inner(command: &[u8], trusted: bool) -> Vec<Vec<u8>> {
             {
                 alloc::vec![cmd_status(index, opcode, STATUS_NOT_SUPPORTED)]
             } else {
-                alloc::vec![set_mode(index, opcode, params, SETTING_WIDEBAND_SPEECH, 1)]
+                alloc::vec![set_mode(
+                    index,
+                    from,
+                    opcode,
+                    params,
+                    SETTING_WIDEBAND_SPEECH,
+                    1
+                )]
             }
         }
         OP_READ_ADV_FEATURES => alloc::vec![read_adv_features(index)],
-        OP_ADD_ADVERTISING => alloc::vec![add_advertising(index, params)],
-        OP_REMOVE_ADVERTISING => alloc::vec![remove_advertising(index, params)],
+        OP_ADD_ADVERTISING => alloc::vec![add_advertising(index, from, params)],
+        OP_REMOVE_ADVERTISING => alloc::vec![remove_advertising(index, from, params)],
         OP_GET_ADV_SIZE_INFO => alloc::vec![get_adv_size_info(index, params)],
         OP_SET_APPEARANCE => alloc::vec![set_appearance(index, params)],
         OP_GET_CLOCK_INFO => alloc::vec![get_clock_info(index, params)],
@@ -4852,18 +4922,18 @@ fn handle_inner(command: &[u8], trusted: bool) -> Vec<Vec<u8>> {
         }
         OP_GET_PHY_CONFIGURATION => alloc::vec![get_phy_configuration(index)],
         OP_SET_PHY_CONFIGURATION => alloc::vec![set_phy_configuration(index, params)],
-        OP_ADD_DEVICE => alloc::vec![add_device(index, params)],
-        OP_REMOVE_DEVICE => alloc::vec![remove_device(index, params)],
+        OP_ADD_DEVICE => alloc::vec![add_device(index, from, params)],
+        OP_REMOVE_DEVICE => alloc::vec![remove_device(index, from, params)],
         OP_LOAD_CONN_PARAM => alloc::vec![load_conn_param(index, params)],
-        OP_UNBLOCK_DEVICE => alloc::vec![block_device(index, opcode, params, false)],
-        OP_DISCONNECT => disconnect_device(index, params),
+        OP_UNBLOCK_DEVICE => alloc::vec![block_device(index, from, opcode, params, false)],
+        OP_DISCONNECT => disconnect_device(index, from, params),
         OP_GET_CONNECTIONS => alloc::vec![get_connections(index)],
         OP_PIN_CODE_REPLY => alloc::vec![pin_code_reply(index, opcode, params)],
         OP_PIN_CODE_NEG_REPLY => alloc::vec![pin_code_reply(index, opcode, params)],
         OP_SET_IO_CAPABILITY => alloc::vec![set_io_capability(index, params)],
-        OP_PAIR_DEVICE => pair_device(index, params),
+        OP_PAIR_DEVICE => pair_device(index, from, params),
         OP_CANCEL_PAIR_DEVICE => alloc::vec![cancel_pair_device(index, params)],
-        OP_UNPAIR_DEVICE => alloc::vec![unpair_device(index, params)],
+        OP_UNPAIR_DEVICE => alloc::vec![unpair_device(index, from, params)],
         OP_USER_CONFIRM_REPLY => alloc::vec![user_confirm_reply(index, opcode, params)],
         OP_USER_CONFIRM_NEG_REPLY => alloc::vec![user_confirm_reply(index, opcode, params)],
         OP_USER_PASSKEY_REPLY => alloc::vec![user_passkey_reply(index, opcode, params)],
@@ -4905,7 +4975,7 @@ fn apply_powered(index: u16, on: bool) {
 /// (HCIDEVUP) reports that as an ioctl error instead of claiming
 /// the controller is up.
 pub fn set_powered(index: u16, on: bool) -> bool {
-    set_powered_inner(index, on).is_ok()
+    set_powered_inner(index, MgmtSocket::NONE, on).is_ok()
 }
 
 /// Forget controller `index`'s settings on detach, so a later
@@ -5210,22 +5280,31 @@ mod tests {
         if !is_blocked(index, &peer) {
             return TestResult::Fail("BLOCK_DEVICE did not record the peer");
         }
-        // Idempotent re-block, then unblock clears it.
+        // It is blocked once, then unblock clears it, once as well.
         let r = handle(&mgmt_cmd(OP_BLOCK_DEVICE, index, &addr));
-        if !is_cmd_complete(&r, OP_BLOCK_DEVICE, STATUS_SUCCESS) {
-            return TestResult::Fail("re-BLOCK_DEVICE must succeed");
+        if !is_cmd_complete(&r, OP_BLOCK_DEVICE, STATUS_FAILED) {
+            return TestResult::Fail("BLOCK_DEVICE of a blocked peer must be FAILED");
         }
         let r = handle(&mgmt_cmd(OP_UNBLOCK_DEVICE, index, &addr));
         if !is_cmd_complete(&r, OP_UNBLOCK_DEVICE, STATUS_SUCCESS) || is_blocked(index, &peer) {
             return TestResult::Fail("UNBLOCK_DEVICE did not clear the peer");
+        }
+        let r = handle(&mgmt_cmd(OP_UNBLOCK_DEVICE, index, &addr));
+        if !is_cmd_complete(&r, OP_UNBLOCK_DEVICE, STATUS_INVALID_PARAMS) {
+            return TestResult::Fail("UNBLOCK_DEVICE of any other peer must be INVALID_PARAMS");
+        }
+        let _ = handle(&mgmt_cmd(OP_BLOCK_DEVICE, index, &addr));
+        let r = handle(&mgmt_cmd(OP_UNBLOCK_DEVICE, index, &[0; 7]));
+        if !is_cmd_complete(&r, OP_UNBLOCK_DEVICE, STATUS_SUCCESS) || is_blocked(index, &peer) {
+            return TestResult::Fail("UNBLOCK_DEVICE of the zero address must clear all peers");
         }
         // Bad type / zero address / short params / bad index.
         let bad_type = handle(&mgmt_cmd(OP_BLOCK_DEVICE, index, &[1, 2, 3, 4, 5, 6, 0x03]));
         let zero = handle(&mgmt_cmd(OP_BLOCK_DEVICE, index, &[0, 0, 0, 0, 0, 0, 0]));
         let short = handle(&mgmt_cmd(OP_BLOCK_DEVICE, index, &[1, 2, 3]));
         let bad_index = handle(&mgmt_cmd(OP_BLOCK_DEVICE, 0x00ff, &addr));
-        if !is_cmd_status(&bad_type, OP_BLOCK_DEVICE, STATUS_INVALID_PARAMS)
-            || !is_cmd_status(&zero, OP_BLOCK_DEVICE, STATUS_INVALID_PARAMS)
+        if !is_cmd_complete(&bad_type, OP_BLOCK_DEVICE, STATUS_INVALID_PARAMS)
+            || !is_cmd_complete(&zero, OP_BLOCK_DEVICE, STATUS_FAILED)
             || !is_cmd_status(&short, OP_BLOCK_DEVICE, STATUS_INVALID_PARAMS)
             || !is_cmd_status(&bad_index, OP_BLOCK_DEVICE, STATUS_INVALID_INDEX)
         {
@@ -5563,7 +5642,7 @@ mod tests {
 
     static CAPTURED: narf_lib::sync::IrqSafeSpinLock<Vec<Vec<u8>>> =
         narf_lib::sync::IrqSafeSpinLock::new(Vec::new());
-    fn capture_sink(event: &[u8]) {
+    fn capture_sink(event: &[u8], _audience: MgmtAudience) {
         CAPTURED.lock().push(event.to_vec());
     }
 
@@ -9601,7 +9680,7 @@ mod tests {
         // Index of no controller: nothing here reaches one.
         const NO_CONTROLLER: u16 = 0xfffe;
         let status_of = |opcode: u16, index: u16| {
-            let replies = handle_from(&mgmt_cmd(opcode, index, &[]), false);
+            let replies = handle_from(&mgmt_cmd(opcode, index, &[]), false, MgmtSocket::NONE);
             match replies.as_slice() {
                 [reply] if reply.len() >= 9 && reply[6..8] == opcode.to_le_bytes() => {
                     Some(reply[8])
@@ -9625,7 +9704,11 @@ mod tests {
             }
         }
         // A trusted socket gets as far as the parameters.
-        let trusted = handle_from(&mgmt_cmd(OP_SET_POWERED, NO_CONTROLLER, &[]), true);
+        let trusted = handle_from(
+            &mgmt_cmd(OP_SET_POWERED, NO_CONTROLLER, &[]),
+            true,
+            MgmtSocket::NONE,
+        );
         if trusted
             != [cmd_status(
                 NO_CONTROLLER,
@@ -9635,7 +9718,11 @@ mod tests {
         {
             return TestResult::Fail("a trusted socket must reach the command");
         }
-        let list = handle_from(&mgmt_cmd(OP_READ_COMMANDS, MGMT_INDEX_NONE, &[]), false);
+        let list = handle_from(
+            &mgmt_cmd(OP_READ_COMMANDS, MGMT_INDEX_NONE, &[]),
+            false,
+            MgmtSocket::NONE,
+        );
         let body = &list[0][9..];
         let word = |i: usize| u16::from_le_bytes([body[2 * i], body[2 * i + 1]]);
         let (commands, events) = (usize::from(word(0)), usize::from(word(1)));

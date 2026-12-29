@@ -2213,7 +2213,7 @@ mod tests {
         const EV_INDEX_REMOVED: u16 = 0x0005;
 
         static CAPTURED: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
-        fn capture_sink(event: &[u8]) {
+        fn capture_sink(event: &[u8], _audience: narf_filesystem::bluetooth::MgmtAudience) {
             CAPTURED.lock().push(event.to_vec());
         }
 

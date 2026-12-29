@@ -946,6 +946,79 @@ kernel_test_in!(
     smoke_abi_socket_bluetooth_mgmt_trust
 );
 
+/// NEW_SETTINGS, as [`setting_changed`] publishes it.
+const NEW_SETTINGS: [u8; 10] = [0x06, 0x00, 0xfe, 0xff, 0x04, 0x00, 1, 0, 0, 0];
+
+/// A mgmt handler whose every command changes a setting. It answers with a
+/// Command Complete that has the number of the socket in it.
+fn setting_changed(
+    _command: &[u8],
+    _trusted: bool,
+    from: narf_filesystem::bluetooth::MgmtSocket,
+) -> alloc::vec::Vec<alloc::vec::Vec<u8>> {
+    use narf_filesystem::bluetooth::{publish_mgmt_frame, MgmtAudience};
+    publish_mgmt_frame(&NEW_SETTINGS, MgmtAudience::AllBut(from));
+    let mut reply = alloc::vec![0x01, 0x00, 0xfe, 0xff, 0x0b, 0x00, 0x09, 0x00, 0x00];
+    reply.extend_from_slice(&from.0.to_le_bytes());
+    alloc::vec![reply]
+}
+
+/// A mgmt socket reads of what it has changed in the answer to its command
+/// and in no event, which the other sockets get. The late end of a command
+/// goes to its own socket alone, trusted or not (Linux `mgmt_event` with
+/// `skip_sk`, `mgmt_cmd_complete`).
+fn smoke_abi_socket_bluetooth_mgmt_asker() -> TestResult {
+    use narf_filesystem::bluetooth::{
+        install_mgmt_handler, publish_mgmt_frame, MgmtAudience, MgmtSocket,
+    };
+
+    let previous = install_mgmt_handler(setting_changed);
+    let result = with_setup(|| {
+        hold_only(&[crate::handlers::CAP_NET_ADMIN]);
+        let (asker, asker_bound) = hci_bound(HCI_DEV_NONE, HCI_CHANNEL_CONTROL)?;
+        let (other, other_bound) = hci_bound(HCI_DEV_NONE, HCI_CHANNEL_CONTROL)?;
+        if asker_bound != Some(0) || other_bound != Some(0) {
+            return Err("bind to the mgmt control channel must succeed");
+        }
+        let command = [0x09u8, 0x00, 0xfe, 0xff, 0x01, 0x00, 0x01];
+        let mut frame = [0u8; 24];
+        if send(asker, &command, 0) != Some(7)
+            || recv(asker, &mut frame, 0) != Some(17)
+            || frame[..2] != [0x01, 0x00]
+        {
+            return Err("the asker must get the answer to its command first");
+        }
+        let mut number = [0u8; 8];
+        number.copy_from_slice(&frame[9..17]);
+        let from = MgmtSocket(u64::from_le_bytes(number));
+        if recv(asker, &mut frame, 0) != Some(EAGAIN) {
+            return Err("the asker must not get the event for its own change");
+        }
+        if recv(other, &mut frame, 0) != Some(10) || frame[..10] != NEW_SETTINGS {
+            return Err("the other socket must get the event");
+        }
+        let late = [0x01u8, 0x00, 0xfe, 0xff, 0x03, 0x00, 0x14, 0x00, 0x00];
+        publish_mgmt_frame(&late, MgmtAudience::Only(from));
+        if recv(other, &mut frame, 0) != Some(EAGAIN) {
+            return Err("the end of a command must go to its own socket alone");
+        }
+        if recv(asker, &mut frame, 0) != Some(9) || frame[..9] != late {
+            return Err("the asker must get the late end of its command");
+        }
+        close(asker);
+        close(other);
+        Ok(())
+    });
+    if let Some(previous) = previous {
+        install_mgmt_handler(previous);
+    }
+    result
+}
+kernel_test_in!(
+    "syscall_abi/socket_errno",
+    smoke_abi_socket_bluetooth_mgmt_asker
+);
+
 /// `bt_sock_create`: outside the initial network namespace the family is
 /// EAFNOSUPPORT, before the protocol is looked at.
 #[cfg(feature = "container")]

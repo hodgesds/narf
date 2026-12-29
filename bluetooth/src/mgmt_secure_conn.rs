@@ -10,6 +10,7 @@
 use alloc::collections::BTreeSet;
 use alloc::vec::Vec;
 
+use narf_filesystem::bluetooth::MgmtSocket;
 use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{
@@ -39,7 +40,7 @@ pub(crate) fn low_energy(index: u16) -> bool {
 
 /// SET_SECURE_CONN: 0x00 off, 0x01 on, 0x02 on and nothing else. The setting
 /// bit says whether they are on; the controller is told of that alone.
-pub(super) fn set_secure_conn(index: u16, params: &[u8]) -> Vec<u8> {
+pub(super) fn set_secure_conn(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     if usize::from(index) >= controller::controller_count() {
         return cmd_status(index, OP_SET_SECURE_CONN, STATUS_INVALID_INDEX);
     }
@@ -47,7 +48,14 @@ pub(super) fn set_secure_conn(index: u16, params: &[u8]) -> Vec<u8> {
         return cmd_status(index, OP_SET_SECURE_CONN, STATUS_INVALID_PARAMS);
     };
     let on = u8::from(mode != 0);
-    let reply = set_mode(index, OP_SET_SECURE_CONN, &[on], SETTING_SECURE_CONN, 1);
+    let reply = set_mode(
+        index,
+        from,
+        OP_SET_SECURE_CONN,
+        &[on],
+        SETTING_SECURE_CONN,
+        1,
+    );
     // Anything else is a Command Status with the reason.
     if reply.starts_with(&EV_CMD_COMPLETE.to_le_bytes()) {
         let mut only = SECURE_CONN_ONLY.lock();

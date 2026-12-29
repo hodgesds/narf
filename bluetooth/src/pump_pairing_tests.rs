@@ -265,7 +265,7 @@ kernel_test_in!("bluetooth/pump", smoke_pump_le_pairing_gives_a_link_key);
 /// Event and `store_hint` of the NEW_*_KEY events since the last clear.
 static KEYS_REPORTED: IrqSafeSpinLock<Vec<(u16, u8)>> = IrqSafeSpinLock::new(Vec::new());
 
-fn note_new_keys(event: &[u8]) {
+fn note_new_keys(event: &[u8], _audience: narf_filesystem::bluetooth::MgmtAudience) {
     let code = u16::from_le_bytes([event[0], event[1]]);
     // NEW_LINK_KEY, NEW_LONG_TERM_KEY, NEW_IRK, NEW_CSRK.
     if [0x0009, 0x000a, 0x0018, 0x0019].contains(&code) && event.len() > 6 {

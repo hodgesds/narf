@@ -35,6 +35,7 @@ use alloc::vec::Vec;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
+use narf_filesystem::bluetooth::{MgmtAudience, MgmtSocket};
 use narf_filesystem::{FileOps, FsError, FsFuture, InodeHold, InodeKey, Mode, Stat};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::SockMemcg;
@@ -7664,10 +7665,10 @@ impl SocketFile {
     }
 
     /// Fan an asynchronous mgmt event (INDEX_ADDED / NEW_SETTINGS) out to every
-    /// open mgmt socket (HCI_CHANNEL_CONTROL); one that is not trusted gets
-    /// only the events meant for it. Installed into the filesystem
+    /// open mgmt socket (HCI_CHANNEL_CONTROL) of `audience`; one that is not
+    /// trusted gets only the events meant for it. Installed into the filesystem
     /// broker so the native stack can publish without depending on this crate.
-    fn broadcast_bluetooth_mgmt(event: &[u8]) {
+    fn broadcast_bluetooth_mgmt(event: &[u8], audience: MgmtAudience) {
         let targets: Vec<Arc<Self>> = {
             let mut sockets = BLUETOOTH_SOCKETS.lock();
             sockets.retain(|weak| weak.strong_count() != 0);
@@ -7681,6 +7682,12 @@ impl SocketFile {
         );
         let mut delivered = false;
         for socket in targets {
+            let number = socket.mgmt_number();
+            // The end of a command goes to whoever has sent it.
+            let (addressed, any_trust) = match audience {
+                MgmtAudience::AllBut(asker) => (number != asker, untrusted_too),
+                MgmtAudience::Only(asker) => (number == asker, true),
+            };
             let mut state = socket.state.lock();
             if let SocketState::Bluetooth {
                 channel,
@@ -7690,7 +7697,8 @@ impl SocketFile {
             } = &mut *state
             {
                 if *channel == HCI_CHANNEL_CONTROL
-                    && (*trusted || untrusted_too)
+                    && addressed
+                    && (*trusted || any_trust)
                     && replies.len() < HCI_RX_LIMIT
                 {
                     replies.push_back(event.to_vec());
@@ -7701,6 +7709,11 @@ impl SocketFile {
         if delivered {
             narf_net::readiness::notify(0);
         }
+    }
+
+    /// What the Bluetooth stack knows this socket by.
+    fn mgmt_number(&self) -> MgmtSocket {
+        MgmtSocket(self.inode.ino)
     }
 
     /// Move what the controller of this raw or user socket has queued to the
@@ -7870,7 +7883,9 @@ impl SocketFile {
                     // The native BT stack (narf-bluetooth) installs the mgmt
                     // handler via the filesystem broker at boot; without it the
                     // channel accepts commands but produces no reply.
-                    if let Some(replies) = narf_filesystem::bluetooth::mgmt_handle(buf, trusted) {
+                    if let Some(replies) =
+                        narf_filesystem::bluetooth::mgmt_handle(buf, trusted, self.mgmt_number())
+                    {
                         let mut state = self.state.lock();
                         if let SocketState::Bluetooth { replies: queue, .. } = &mut *state {
                             let room = HCI_RX_LIMIT.saturating_sub(queue.len());

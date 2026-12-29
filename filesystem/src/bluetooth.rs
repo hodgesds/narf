@@ -15,31 +15,56 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 extern crate alloc;
 use alloc::vec::Vec;
 
-/// Handler shape: one mgmt command frame and whether the socket it came from is
-/// trusted (`HCI_SOCK_TRUSTED`) in, zero or more reply frames out.
-pub type MgmtHandler = fn(&[u8], bool) -> Vec<Vec<u8>>;
+/// A mgmt socket, by the number that the socket layer has for it.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MgmtSocket(pub u64);
+
+impl MgmtSocket {
+    /// No socket: the change came from this side or from another interface.
+    pub const NONE: Self = Self(0);
+}
+
+/// The mgmt sockets that a published frame is for.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MgmtAudience {
+    /// All but this one, which has asked for the change and is answered with
+    /// the end of its command (`skip_sk` of Linux `mgmt_event`).
+    AllBut(MgmtSocket),
+    /// This one alone: the end of a command of its.
+    Only(MgmtSocket),
+}
+
+/// Handler shape: one mgmt command frame, whether the socket it came from is
+/// trusted (`HCI_SOCK_TRUSTED`) and which that is in, zero or more reply
+/// frames out.
+pub type MgmtHandler = fn(&[u8], bool, MgmtSocket) -> Vec<Vec<u8>>;
 
 // Stored as `MgmtHandler as usize`; 0 means "not installed".
 static MGMT_HANDLER: AtomicUsize = AtomicUsize::new(0);
 
 /// Install the mgmt command handler (`narf_bluetooth::mgmt::handle_from`). Called
-/// once during Bluetooth bring-up.
-pub fn install_mgmt_handler(f: MgmtHandler) {
-    MGMT_HANDLER.store(f as usize, Ordering::Release);
+/// once during Bluetooth bring-up. Returns the one that was there, so that a
+/// test can put it back.
+pub fn install_mgmt_handler(f: MgmtHandler) -> Option<MgmtHandler> {
+    let previous = MGMT_HANDLER.swap(f as usize, Ordering::AcqRel);
+    // SAFETY: only ever stored as `MgmtHandler as usize`.
+    (previous != 0).then(|| unsafe { core::mem::transmute::<usize, MgmtHandler>(previous) })
 }
 
 /// Dispatch a mgmt command frame to the installed handler, returning its
 /// reply frames. `trusted` says whether the socket was bound with
 /// `CAP_NET_ADMIN`; the handler answers any other one with the read-only
-/// commands alone. `None` if no Bluetooth stack has registered a handler.
-pub fn mgmt_handle(command: &[u8], trusted: bool) -> Option<Vec<Vec<u8>>> {
+/// commands alone. `from` is that socket: it gets no event for what it changes
+/// itself, and the late end of its command. `None` if no Bluetooth stack has
+/// registered a handler.
+pub fn mgmt_handle(command: &[u8], trusted: bool, from: MgmtSocket) -> Option<Vec<Vec<u8>>> {
     let h = MGMT_HANDLER.load(Ordering::Acquire);
     if h == 0 {
         return None;
     }
     // SAFETY: only ever stored as `MgmtHandler as usize` by install_mgmt_handler.
     let f: MgmtHandler = unsafe { core::mem::transmute::<usize, MgmtHandler>(h) };
-    Some(f(command, trusted))
+    Some(f(command, trusted, from))
 }
 
 /// Raw/user HCI channel hooks: send a type-prefixed HCI packet to a
@@ -156,7 +181,7 @@ pub fn hci_dev_power(dev: u16, on: bool) -> bool {
 /// Asynchronous mgmt event sink. The native stack calls `publish_mgmt_event`
 /// (e.g. on controller registration or a settings change); the socket layer
 /// installs a sink that fans the event out to subscribed mgmt sockets.
-pub type MgmtEventSink = fn(&[u8]);
+pub type MgmtEventSink = fn(&[u8], MgmtAudience);
 static MGMT_EVENT_SINK: AtomicUsize = AtomicUsize::new(0);
 
 /// Install the mgmt-event fan-out (the socket layer's broadcaster), returning
@@ -193,13 +218,18 @@ pub fn mgmt_event_untrusted(opcode: u16) -> bool {
 /// Deliver an already-framed mgmt event to every subscribed mgmt socket.
 /// A no-op until the socket layer has installed its sink.
 pub fn publish_mgmt_event(event: &[u8]) {
+    publish_mgmt_frame(event, MgmtAudience::AllBut(MgmtSocket::NONE));
+}
+
+/// [`publish_mgmt_event`] for the sockets of `audience`.
+pub fn publish_mgmt_frame(event: &[u8], audience: MgmtAudience) {
     let h = MGMT_EVENT_SINK.load(Ordering::Acquire);
     if h == 0 {
         return;
     }
     // SAFETY: only ever stored as `MgmtEventSink as usize`.
     let f: MgmtEventSink = unsafe { core::mem::transmute::<usize, MgmtEventSink>(h) };
-    f(event);
+    f(event, audience);
 }
 
 // ── L2CAP / RFCOMM channel-socket bridge (issue #814) ───────────────

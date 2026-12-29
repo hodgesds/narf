@@ -9618,7 +9618,7 @@ mod tests {
         const MGMT_INDEX_NONE: u16 = 0xffff;
 
         static CAPTURED: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
-        fn capture_sink(event: &[u8]) {
+        fn capture_sink(event: &[u8], _audience: narf_filesystem::bluetooth::MgmtAudience) {
             CAPTURED.lock().push(event.to_vec());
         }
         fn is_mgmt_event(frame: &[u8], opcode: u16, index: u16) -> bool {
@@ -17583,7 +17583,7 @@ mod tests {
 
     /// mgmt event capture for the pairing fixture.
     static MGMT_CAPTURED: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
-    fn mgmt_capture_sink(event: &[u8]) {
+    fn mgmt_capture_sink(event: &[u8], _audience: narf_filesystem::bluetooth::MgmtAudience) {
         MGMT_CAPTURED.lock().push(event.to_vec());
     }
 

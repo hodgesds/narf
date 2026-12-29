@@ -5522,7 +5522,8 @@ open to any user, but without `CAP_NET_RAW` the socket sends only the commands
 and receives only the events of Linux's `hci_sec_filter`; a raw socket that set
 no `HCI_FILTER` receives nothing. `HCI_CHANNEL_CONTROL` is open too: a socket
 bound without `CAP_NET_ADMIN` stays untrusted and gets the read-only mgmt
-commands and the adapter events. Every raw and user socket has its own queue of
+commands and the adapter events. A mgmt socket gets no event for what it has
+changed itself, and the late end of a command goes to its own socket alone. Every raw and user socket has its own queue of
 at most 256 unread packets.
 
 AF_BLUETOOTH L2CAP/RFCOMM sockets (issue #814) support the server side:
