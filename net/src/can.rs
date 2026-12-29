@@ -757,6 +757,15 @@ impl CanData {
         }
     }
 
+    /// The first of the bytes, up to the end of the memory
+    /// that they are in.
+    fn first_part(&self) -> &[u8] {
+        match self {
+            Self::Piece(data) => data,
+            Self::Blocks(data) => data.slices(0, data.len()).next().unwrap_or_default(),
+        }
+    }
+
     /// Copies as much as `dst` has room for, and returns how
     /// much that was.
     fn copy_to(&self, dst: &mut [u8]) -> usize {
@@ -3784,7 +3793,8 @@ fn enqueue_locked(inner: &mut SockInner, message: CanMessage) -> bool {
     }
     let charge = message.data.len() + crate::raw_sock::SKB_TRUESIZE_OVERHEAD;
     inner.rmem += charge;
-    narf_memory::debug_assert_shared(message.data.as_slice());
+    narf_memory::debug_assert_shared(&*message.data);
+    narf_memory::debug_assert_shared(message.data.first_part());
     inner.queue.push_back(message);
     true
 }
@@ -4620,10 +4630,10 @@ impl CanSock {
     pub(crate) fn __queue_is_shared(&self) -> bool {
         let inner = self.inner.lock();
         !inner.queue.is_empty()
-            && inner
-                .queue
-                .iter()
-                .all(|message| narf_memory::is_shared(message.data.as_slice()))
+            && inner.queue.iter().all(|message| {
+                narf_memory::is_shared(&*message.data)
+                    && narf_memory::is_shared(message.data.first_part())
+            })
     }
 
     /// Protocol release: leave the fan-out set, cancel

@@ -8,8 +8,6 @@
 //! The state lock covers the choice only; the slave's device is looked up
 //! and used after it is dropped.
 
-use alloc::vec::Vec;
-
 use narf_lib::tcb_map::TcbChunks;
 
 use super::main::slave_dev_is_up;
