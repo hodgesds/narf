@@ -4327,7 +4327,6 @@ pub fn forget_settings(index: u16) {
     NAME_SET.lock().remove(&index);
     CLASS_SET.lock().remove(&index);
     DISCOV_TIMEOUT.lock().remove(&index);
-    ADV_INSTANCE.lock().remove(&index);
     EXTERNAL_CONFIG.lock().remove(&index);
     ADVERTISING.lock().remove(&index);
     instances::forget(index);
