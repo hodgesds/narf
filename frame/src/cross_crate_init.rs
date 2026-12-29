@@ -604,7 +604,8 @@ fn install_procfs_net_hooks() {
     narf_net::bonding::install_slave_sysfs_hook(narf_filesystem::sysfs::sync_bonding_slave);
     let _ = narf_filesystem::sysfs::install_net_links_hook(Some(narf_net::netdev_adj::sysfs_links));
     narf_net::netdev_adj::install_sysfs_links_hook(narf_filesystem::sysfs::sync_net_links);
-    // /sys/class/net/<port>/brport (br_sysfs_if.c).
+    // /sys/class/net/<port>/brport (br_sysfs_if.c) and
+    // /sys/class/net/<bridge>/bridge (br_sysfs_br.c).
     let _ = narf_filesystem::sysfs::install_bridge_port_attrs(Some(
         narf_filesystem::sysfs::BridgePortHooks {
             is_bridge: narf_net::bridge::is_bridge_master,
@@ -616,6 +617,17 @@ fn install_procfs_net_hooks() {
                     return Err(narf_filesystem::FsError::OperationNotPermitted);
                 }
                 narf_net::bridge::brport_sysfs_store(port, attr, buf).map_err(|errno| match errno {
+                    34 => narf_filesystem::FsError::OutOfRange,
+                    errno => bond_store_errno(errno),
+                })
+            },
+            bridge_attrs: narf_net::bridge::BRIDGE_SYSFS_ATTRS,
+            bridge_show: narf_net::bridge::bridge_sysfs_show,
+            bridge_store: |name, attr, buf| {
+                if !caller_net_admin() {
+                    return Err(narf_filesystem::FsError::OperationNotPermitted);
+                }
+                narf_net::bridge::bridge_sysfs_store(name, attr, buf).map_err(|errno| match errno {
                     34 => narf_filesystem::FsError::OutOfRange,
                     errno => bond_store_errno(errno),
                 })
@@ -959,7 +971,8 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
     let mut tcp_ext = narf_net::tcp::mib::snapshot(net_ns_id);
     tcp_ext.extend(mem.tcp_ext());
     narf_filesystem::procfs::net::SnmpMib {
-        udp_in_errors: mem.udp4.rcvbuf + mem.udp4.mem,
+        udp_in_errors: mem.udp4.rcvbuf + mem.udp4.mem + mem.udp4_refused,
+        udp_in_csum_errors: mem.udp4_csum_errors,
         udp_rcvbuf_errors: mem.udp4.rcvbuf,
         udp_mem_errors: mem.udp4.mem,
         icmp_in_msgs: icmp.in_msgs,

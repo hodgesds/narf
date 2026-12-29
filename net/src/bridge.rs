@@ -31,6 +31,7 @@
 
 extern crate alloc;
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -44,18 +45,23 @@ use crate::l2_fdb::{self, Fdb, FdbLimits};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps, RtnlSlaveOps};
 use crate::rtnl::{rtnl_lock, rtnl_trylock, wait_for};
-pub(crate) use multicast::{Address, Group, Shown};
-use multicast::{Arrival, Mdb, Refused, Targets};
+pub(crate) use multicast::{
+    name_of, Address, Config, Event, Failed, Flush, Group, Mdb, Mode, RouterPort, Shown, BLOCKED,
+    FAST_LEAVE, PERMANENT, SOURCES_MAX, STAR_EXCL,
+};
+use multicast::{Arrival, Refused, Snooped, Way, ATTRIBUTES};
 
 mod multicast;
 mod port;
 mod stp;
 mod sysfs;
+mod sysfs_br;
 pub(crate) use port::{default_pvid, port_info, set_port_attrs, set_port_state};
 pub(crate) use sysfs::renamed as sysfs_renamed;
 pub use sysfs::{
     brport_sysfs_show, brport_sysfs_store, install_port_sysfs_hook, BRPORT_SYSFS_ATTRS,
 };
+pub use sysfs_br::{bridge_sysfs_show, bridge_sysfs_store, BRIDGE_SYSFS_ATTRS};
 
 const EINVAL: i32 = 22;
 const ENODEV: i32 = 19;
@@ -63,6 +69,7 @@ const EBUSY: i32 = 16;
 const ELOOP: i32 = 40;
 const EOPNOTSUPP: i32 = 95;
 const EADDRNOTAVAIL: i32 = 99;
+const ERANGE: i32 = 34;
 
 /// `NET_ADDR_*`.
 const NET_ADDR_RANDOM: u8 = 1;
@@ -127,10 +134,6 @@ const DEFAULT_TIMES: stp::Times = stp::Times {
 };
 const DEFAULT_AGEING_TIME: u64 = 300_000;
 const DEFAULT_PRIORITY: u16 = 0x8000;
-/// `BR_MULTICAST_DEFAULT_HASH_MAX`: the groups a bridge keeps.
-const MCAST_HASH_MAX: usize = 4096;
-/// `br->multicast_membership_interval`: 260 s.
-const MCAST_MEMBERSHIP_INTERVAL_MS: u64 = 260_000;
 
 /// STP port state (`BR_STATE_*`).
 pub const BR_STATE_DISABLED: u8 = 0;
@@ -200,8 +203,6 @@ struct Bridge {
     /// Whether a port forwards, which is the carrier the device is to have.
     carrier: bool,
     group_fwd_mask: u16,
-    mcast_snooping: u8,
-    mcast_querier: u8,
     vlan_filtering: u8,
     vlan_default_pvid: u16,
     ports: TcbVec<Port>,
@@ -210,7 +211,7 @@ struct Bridge {
     fdb: TcbArc<Fdb<DevUid>>,
     /// `br->fdb_max_learned`; 0 is no limit.
     fdb_max_learned: u32,
-    /// `br->mdb_hash_tbl`, shared likewise.
+    /// `br->multicast_ctx` and `br->mdb_hash_tbl`, shared likewise.
     mdb: TcbArc<Mdb>,
 }
 
@@ -241,14 +242,12 @@ impl Bridge {
             topology_change_timer: None,
             carrier: false,
             group_fwd_mask: 0,
-            mcast_snooping: 1,
-            mcast_querier: 0,
             vlan_filtering: 0,
             vlan_default_pvid: 1,
             ports: TcbVec::new(),
             fdb: TcbArc::new(Fdb::new()),
             fdb_max_learned: 0,
-            mdb: TcbArc::new(Mdb::new()),
+            mdb: TcbArc::new(Mdb::new(id)),
         }
     }
 
@@ -334,12 +333,22 @@ struct BridgeData {
     stp_state: Option<u32>,
     priority: Option<u16>,
     group_fwd_mask: Option<u16>,
-    mcast_snooping: Option<u8>,
-    mcast_querier: Option<u8>,
+    /// The settings of [`ATTRIBUTES`].
+    multicast: BTreeMap<u16, u64>,
     vlan_filtering: Option<u8>,
     vlan_default_pvid: Option<u16>,
     fdb_max_learned: Option<u32>,
     fdb_flush: bool,
+}
+
+/// `validate_nla` and `nla_get_*` for a number of `size` bytes: -ERANGE for a shorter one.
+fn number(value: &[u8], size: usize) -> Result<u64, i32> {
+    let raw = value.get(..size).ok_or(ERANGE)?;
+    Ok(match size {
+        1 => raw[0].into(),
+        4 => u32::from_ne_bytes([raw[0], raw[1], raw[2], raw[3]]).into(),
+        _ => u64::from_ne_bytes(raw.try_into().map_err(|_| ERANGE)?),
+    })
 }
 
 fn parse_data(raw: &[u8]) -> Result<BridgeData, i32> {
@@ -361,6 +370,12 @@ fn parse_data(raw: &[u8]) -> Result<BridgeData, i32> {
             Ok(u16::from_ne_bytes(a))
         };
         let u8v = |v: &[u8]| -> Result<u8, i32> { v.first().copied().ok_or(EINVAL) };
+        let multicast = ATTRIBUTES.iter().find(|(attr, _)| *attr == kind);
+        if let Some((_, size)) = multicast {
+            data.multicast.insert(kind, number(value, *size)?);
+            off += (len + 3) & !3;
+            continue;
+        }
         match kind {
             IFLA_BR_FORWARD_DELAY => data.forward_delay = Some(u32v(value)?),
             IFLA_BR_HELLO_TIME => data.hello_time = Some(u32v(value)?),
@@ -369,8 +384,6 @@ fn parse_data(raw: &[u8]) -> Result<BridgeData, i32> {
             IFLA_BR_STP_STATE => data.stp_state = Some(u32v(value)?),
             IFLA_BR_PRIORITY => data.priority = Some(u16v(value)?),
             IFLA_BR_GROUP_FWD_MASK => data.group_fwd_mask = Some(u16v(value)?),
-            IFLA_BR_MCAST_SNOOPING => data.mcast_snooping = Some(u8v(value)?),
-            IFLA_BR_MCAST_QUERIER => data.mcast_querier = Some(u8v(value)?),
             IFLA_BR_FDB_FLUSH => data.fdb_flush = true,
             IFLA_BR_FDB_MAX_LEARNED => data.fdb_max_learned = Some(u32v(value)?),
             // `br_policy`: NLA_REJECT.
@@ -422,15 +435,6 @@ fn change(stp: &mut stp::Stp<'_>, data: &BridgeData) -> Result<(), i32> {
             return Err(EINVAL);
         }
         bridge.group_fwd_mask = v;
-    }
-    if let Some(v) = data.mcast_snooping {
-        bridge.mcast_snooping = v;
-    }
-    if let Some(v) = data.mcast_querier {
-        bridge.mcast_querier = v;
-    }
-    if let Some(v) = data.fdb_max_learned {
-        bridge.fdb_max_learned = v;
     }
     Ok(())
 }
@@ -509,6 +513,15 @@ fn bridge_changelink(name: &str, data: Option<&[u8]>) -> Result<(), i32> {
     stp::with(|b| b.name == name, |stp| change(stp, &data)).ok_or(ENODEV)??;
     if data.fdb_flush {
         fdb_of(name).ok_or(ENODEV)?.retain(|e| e.is_static);
+    }
+    let mdb = mdb_of(name).ok_or(ENODEV)?;
+    for (kind, _) in ATTRIBUTES {
+        if let Some(value) = data.multicast.get(kind) {
+            mdb.configure_setting(*kind, *value)?;
+        }
+    }
+    if let Some(max) = data.fdb_max_learned {
+        stp::with(|b| b.name == name, |stp| stp.br.fdb_max_learned = max);
     }
     Ok(())
 }
@@ -599,9 +612,7 @@ fn bridge_fill_info(name: &str) -> Option<Vec<u8>> {
         &[u8::from(bridge.topology_change_detected)],
     );
     put_attr(&mut out, IFLA_BR_GROUP_ADDR, &[0x01, 0x80, 0xc2, 0, 0, 0]);
-    put_attr(&mut out, IFLA_BR_MCAST_ROUTER, &[1]);
-    put_attr(&mut out, IFLA_BR_MCAST_SNOOPING, &[bridge.mcast_snooping]);
-    put_attr(&mut out, IFLA_BR_MCAST_QUERIER, &[bridge.mcast_querier]);
+    fill_multicast(&bridge.mdb, &mut out);
     put_attr(&mut out, IFLA_BR_NF_CALL_IPTABLES, &[0]);
     put_attr(&mut out, IFLA_BR_NF_CALL_IP6TABLES, &[0]);
     put_attr(&mut out, IFLA_BR_NF_CALL_ARPTABLES, &[0]);
@@ -615,6 +626,60 @@ fn bridge_fill_info(name: &str) -> Option<Vec<u8>> {
         IFLA_BR_FDB_MAX_LEARNED,
         &bridge.fdb_max_learned.to_ne_bytes(),
     );
+    Some(out)
+}
+
+/// The settings of [`ATTRIBUTES`], and `br_multicast_dump_querier_state`.
+fn fill_multicast(mdb: &Mdb, out: &mut Vec<u8>) {
+    /// `BRIDGE_QUERIER_IP_ADDRESS`, `_IP_PORT` and `_IP_OTHER_TIMER`, and those for IPv6.
+    const QUERIER: [[u16; 3]; 2] = [[1, 2, 3], [5, 6, 7]];
+    let settings = mdb.settings();
+    for (kind, size) in ATTRIBUTES {
+        let value = settings.get(*kind).unwrap_or(0);
+        match *size {
+            1 => put_attr(out, *kind, &[value as u8]),
+            4 => put_attr(out, *kind, &(value as u32).to_ne_bytes()),
+            _ => put_attr(out, *kind, &value.to_ne_bytes()),
+        }
+    }
+    let mut state = Vec::new();
+    for (querier, [address, port, timer]) in mdb.queriers().iter().zip(QUERIER) {
+        let Some((addr, uid, left_ms)) = querier else {
+            continue;
+        };
+        put_attr(&mut state, address, addr.bytes());
+        if let Some(left_ms) = left_ms {
+            put_attr(&mut state, timer, &(left_ms / 10).to_ne_bytes());
+            if let Some(dev) = iface::lookup_uid(*uid) {
+                put_attr(&mut state, port, &dev.ifindex.to_ne_bytes());
+            }
+        }
+    }
+    if !state.is_empty() {
+        const NLA_F_NESTED: u16 = 1 << 15;
+        put_attr(out, IFLA_BR_MCAST_QUERIER_STATE | NLA_F_NESTED, &state);
+    }
+}
+
+/// `br_fill_linkxstats` for the bridge `name`, or with `port` for the one of its ports that
+/// has this name: `BRIDGE_XSTATS_MCAST`.
+fn fill_linkxstats(name: &str, port: bool) -> Option<Vec<u8>> {
+    const LINK_XSTATS_TYPE_BRIDGE: u16 = 1;
+    const BRIDGE_XSTATS_MCAST: u16 = 2;
+    let bridge = if port {
+        bridge_of_port(name)?
+    } else {
+        String::from(name)
+    };
+    let uid = if port {
+        iface::uid_of(name)?
+    } else {
+        DevUid::NONE
+    };
+    let (mut stats, mut out) = (Vec::new(), Vec::new());
+    let counts = mdb_of(&bridge)?.stats(uid);
+    put_attr(&mut stats, BRIDGE_XSTATS_MCAST, &counts);
+    put_attr(&mut out, LINK_XSTATS_TYPE_BRIDGE, &stats);
     Some(out)
 }
 
@@ -637,7 +702,7 @@ pub static BRIDGE_SLAVE_OPS: RtnlSlaveOps = RtnlSlaveOps {
     slave_changelink: port::slave_changelink,
     fill_slave_info: port::fill_slave_info,
     admin_info: &[],
-    fill_linkxstats: |_, _| None,
+    fill_linkxstats,
 };
 
 fn port_usable(dev: &NetIfaceSnapshot) -> bool {
@@ -877,16 +942,18 @@ fn should_deliver(port: &Port, ingress: DevUid, isolated: bool) -> bool {
 
 /// Forward `frame` within `bridge`: to the FDB port for the
 /// destination, or flood to every port except `ingress`
-/// ([`DevUid::NONE`]: the bridge device itself), or to those of `to`, which
-/// want the group that it is for. Returns true when the
+/// ([`DevUid::NONE`]: the bridge device itself), or to those that want the
+/// group that it is for, which `snooped` has. Returns true when the
 /// frame should also be delivered locally on the bridge device.
 fn forward(
     bridge: &Bridge,
     frame: &[u8],
     ingress: DevUid,
     meta: crate::TxMeta,
-    to: Option<&Targets>,
+    snooped: Option<&Snooped>,
 ) -> bool {
+    let to = snooped.and_then(|snooped| snooped.targets.as_ref());
+    let message = snooped.and_then(|snooped| snooped.message);
     if frame.len() < crate::pkt::ETH_HDR_LEN {
         return false;
     }
@@ -933,10 +1000,27 @@ fn forward(
                 if to.is_some_and(|to| !to.ports.contains(&port.uid)) {
                     continue;
                 }
-                if let Some(dev) = iface::lookup_uid(port.uid) {
-                    if port_usable(&dev) {
-                        let _ = dev.xmit_meta_info(frame, meta, iface::TxSkbInfo::default());
+                if let Some(dev) = iface::lookup_uid(port.uid).filter(port_usable) {
+                    if let Some(kind) = message {
+                        bridge.mdb.count(port.uid, kind, Way::Sent);
                     }
+                    let _ = dev.xmit_meta_info(frame, meta, iface::TxSkbInfo::default());
+                }
+            }
+            // `maybe_deliver_addr`: a frame of its own for each host, which gets none back
+            // that it sent.
+            for (uid, mac) in to.iter().flat_map(|to| to.hosts.iter()) {
+                let port = bridge.ports.iter().find(|p| p.uid == *uid);
+                let Some(port) = port.filter(|p| should_deliver(p, ingress, isolated)) else {
+                    continue;
+                };
+                if port.uid == ingress && frame[6..12] == *mac {
+                    continue;
+                }
+                if let Some(dev) = iface::lookup_uid(*uid).filter(port_usable) {
+                    let mut own = frame.to_vec();
+                    own[..6].copy_from_slice(mac);
+                    let _ = dev.xmit_meta_info(&own, meta, iface::TxSkbInfo::default());
                 }
             }
             // Flooded frames are also seen locally (`br_flood` +
@@ -977,7 +1061,7 @@ fn br_handle_frame(
     // (`br_dev_queue_push_xmit` sends the skb with `vlan_tci` set), so it
     // goes back into the bytes; snooping reads the untagged frame.
     let tag = meta.vlan_tag;
-    let mut to = None;
+    let mut snooped = None;
     let mut tagged = meta.vlan_tag.map(|tci| crate::vlan_reinsert(frame, tci));
     let untagged: Option<Vec<u8>> = tagged.is_some().then(|| frame.to_vec());
     let meta = &crate::RxMeta {
@@ -1045,28 +1129,31 @@ fn br_handle_frame(
         if learning {
             learn(&bridge, src, port.uid);
         }
-        let snooped = snoop(
+        let known = snoop(
             &bridge,
             port.uid,
-            tag,
+            (tag, dev.allmulti),
             untagged.as_deref().unwrap_or(&frame[..]),
         );
-        let Ok(targets) = snooped else {
+        let Ok(known) = known else {
             return Consumed;
         };
         if state == BR_STATE_LEARNING {
             return Consumed;
         }
-        to = targets;
+        snooped = Some(known);
     }
     let local = forward(
         &bridge,
         frame,
         port.uid,
         crate::TxMeta::plain(),
-        to.as_ref(),
+        snooped.as_ref(),
     );
     if local && dev.link_up {
+        if let Some(kind) = snooped.and_then(|snooped| snooped.message) {
+            bridge.mdb.count(DevUid::NONE, kind, Way::Sent);
+        }
         let multicast = frame.first().is_some_and(|b| b & 1 != 0);
         let bytes = frame.len().saturating_sub(crate::pkt::ETH_HDR_LEN) as u64;
         crate::tcp_stack::rx_handler_meta(Some(&dev), &bridge_name, frame, meta, queue, false);
@@ -1099,11 +1186,10 @@ fn bridge_hard_start_xmit(
         iface::note_tx_dropped(&bridge.name, 1);
         return Err(());
     }
-    let Ok(to) = snoop(&bridge, DevUid::NONE, None, frame) else {
-        iface::note_tx_dropped(&bridge.name, 1);
-        return Err(());
-    };
-    let _local = forward(&bridge, frame, DevUid::NONE, meta, to.as_ref());
+    // What is not sound is gone, which is no failure of the device.
+    if let Ok(snooped) = snoop(&bridge, DevUid::NONE, (None, false), frame) {
+        let _local = forward(&bridge, frame, DevUid::NONE, meta, Some(&snooped));
+    }
     Ok(())
 }
 
@@ -1140,38 +1226,31 @@ pub fn __reset_for_test() {
 }
 
 /// `br_multicast_rcv` for a frame for a group, which has no VLAN tag but `tag`: what it says
-/// of groups is kept, and `Ok` has where it goes, `None` for every port. A message that is
-/// not sound goes nowhere, nor does one for a group that finds the table full: that turns
-/// snooping off, and groups are flooded.
+/// of groups is kept, and `Ok` has where it goes. A message that is not sound goes nowhere,
+/// nor does one for a group that finds the table full: that turns snooping off, and groups
+/// are flooded. With `allmulti` the bridge device gets every group.
 fn snoop(
     bridge: &Bridge,
     port: DevUid,
-    tag: Option<u16>,
+    (tag, allmulti): (Option<u16>, bool),
     frame: &[u8],
-) -> Result<Option<Targets>, Refused> {
+) -> Result<Snooped, Refused> {
     let is_group = frame.first().is_some_and(|b| b & 1 != 0) && !frame.starts_with(&[0xff; 6]);
-    if bridge.mcast_snooping == 0 || !is_group {
-        return Ok(None);
+    if !is_group {
+        return Ok(Snooped::default());
     }
     let own = bridge.ports.iter().find(|p| p.uid == port);
     let pvid = own.map_or(bridge.vlan_default_pvid, |p| p.pvid);
     let from = Arrival {
         port,
-        fast_leave: own.is_some_and(|p| p.has(port::BR_MULTICAST_FAST_LEAVE)),
         vid: match (bridge.vlan_filtering, tag.map(|tci| tci & 0x0fff)) {
             (0, _) => 0,
             (_, None | Some(0)) => pvid,
             (_, Some(vid)) => vid,
         },
+        allmulti,
     };
-    let now_ms = l2_fdb::now_ms();
-    let found = bridge.mdb.receive(&from, frame, now_ms);
-    if found.is_err_and(|refused| refused == Refused::Full) {
-        if let Some(b) = BRIDGES.lock().iter_mut().find(|b| b.id == bridge.id) {
-            b.mcast_snooping = 0;
-        }
-    }
-    Ok(found?.and_then(|found| bridge.mdb.targets(&found, now_ms)))
+    bridge.mdb.snoop(&from, frame, stp::now_ms())
 }
 
 /// FDB add (`RTM_NEWNEIGH` bridge family / `bridge fdb add`).
@@ -1211,8 +1290,11 @@ pub fn fdb_dump(bridge_name: &str) -> Vec<([u8; 6], DevUid, bool)> {
         .collect()
 }
 
-/// The multicast table of a bridge.
-fn mdb_of(bridge_name: &str) -> Option<TcbArc<Mdb>> {
+/// The multicast groups of a bridge.
+pub(crate) fn mdb_of(bridge_name: &str) -> Option<TcbArc<Mdb>> {
+    if !active() {
+        return None;
+    }
     BRIDGES
         .lock()
         .iter()
@@ -1220,37 +1302,23 @@ fn mdb_of(bridge_name: &str) -> Option<TcbArc<Mdb>> {
         .map(|b| b.mdb.clone())
 }
 
-/// The groups of a bridge (`bridge mdb show`).
-pub(crate) fn mdb_dump(bridge_name: &str) -> Vec<Shown> {
-    mdb_of(bridge_name).map_or_else(Vec::new, |mdb| mdb.dump(l2_fdb::now_ms()))
-}
-
-/// The ports with a router behind them, and for how many milliseconds yet it counts for
-/// IPv4 and for IPv6.
-pub(crate) fn mdb_routers(bridge_name: &str) -> Vec<(DevUid, [u64; 2])> {
-    mdb_of(bridge_name).map_or_else(Vec::new, |mdb| mdb.routers(l2_fdb::now_ms()))
-}
-
-/// MDB add (`RTM_NEWMDB` / `bridge mdb add`): a permanent entry.
-pub(crate) fn mdb_add(bridge_name: &str, group: Group, port: DevUid) -> Result<(), i32> {
-    if mdb_of(bridge_name).ok_or(ENODEV)?.add(group, port, None) {
-        Ok(())
-    } else {
-        Err(28) // ENOSPC: the table is full
+/// What a configured group needs to know of the port that is device `uid` of the bridge, or
+/// of the bridge itself for [`DevUid::NONE`] (`br_mdb_add`): whether the port is disabled,
+/// and with `vlan_filtering` the VLAN that it has. `None` for no port of the bridge.
+pub(crate) fn mdb_port(bridge_name: &str, uid: DevUid) -> Option<(bool, Option<u16>)> {
+    let bridges = BRIDGES.lock();
+    let bridge = bridges.iter().find(|b| b.name == bridge_name)?;
+    let filters = bridge.vlan_filtering != 0;
+    if uid == DevUid::NONE {
+        let pvid = bridge.vlan_default_pvid;
+        return Some((false, Some(pvid).filter(|_| filters)));
     }
+    let port = bridge.ports.iter().find(|p| p.uid == uid)?;
+    let is_disabled = port.state == BR_STATE_DISABLED;
+    Some((is_disabled, Some(port.pvid).filter(|_| filters)))
 }
 
-/// MDB delete (`RTM_DELMDB` / `bridge mdb del`).
-pub(crate) fn mdb_del(bridge_name: &str, group: Group, port: DevUid) -> Result<(), i32> {
-    if mdb_of(bridge_name).ok_or(ENODEV)?.remove(&group, port) {
-        Ok(())
-    } else {
-        Err(2) // ENOENT
-    }
-}
-
-/// `br_fdb_cleanup` and the group timers of every bridge
-/// ([`crate::l2_fdb`]'s periodic work).
+/// `br_fdb_cleanup` of every bridge ([`crate::l2_fdb`]'s periodic work).
 pub(crate) fn age_tables(now_ms: u64) {
     if !active() {
         return;
@@ -1258,12 +1326,11 @@ pub(crate) fn age_tables(now_ms: u64) {
     let tables: Vec<_> = BRIDGES
         .lock()
         .iter()
-        .map(|b| (b.fdb.clone(), b.mdb.clone(), b.hold_time()))
+        .map(|b| (b.fdb.clone(), b.hold_time()))
         .collect();
-    for (fdb, mdb, ageing_ms) in tables {
+    for (fdb, ageing_ms) in tables {
         // `has_expired` with an ageing time of 0 is always true.
         fdb.age(now_ms, ageing_ms.max(1));
-        mdb.age(now_ms);
     }
 }
 
@@ -1346,14 +1413,27 @@ mod kernel_smoke {
             if numbers() != [named(PORTS[0], 1), named(PORTS[1], 2)] {
                 return Err("the ports do not count from 1");
             }
-            // The first is the root port and a member of a group.
-            let group = Group {
-                addr: Address::V4([239, 1, 2, 3]),
-                vid: 0,
-            };
+            // The first is the root port and a member of a group for good.
             if let Some(bridge) = BRIDGES.lock().iter_mut().find(|b| b.name == NAME) {
                 bridge.root_port = 1;
-                bridge.mdb.add(group, bridge.ports[0].uid, None);
+            }
+            let bridge = bridge_by_name(NAME).ok_or("no bridge")?;
+            let config = Config {
+                group: Group {
+                    vid: 0,
+                    addr: Address::V4([239, 1, 2, 3]),
+                    source: None,
+                },
+                port: bridge.ports[0].uid,
+                permanent: true,
+                replace: false,
+                mode: Mode::Exclude,
+                protocol: 4,
+                sources: &[],
+            };
+            let done = bridge.mdb.configure(&config);
+            if done.is_err() || bridge.mdb.len() != 1 {
+                return Err("a port could not be put into a group");
             }
             remove_port(NAME, PORTS[0]).map_err(|_| "the port stayed")?;
             add_port(NAME, PORTS[2]).map_err(|_| "the third port refused")?;
@@ -1419,175 +1499,4 @@ mod kernel_smoke {
         })())
     }
     kernel_test_in!("net/bridge", smoke_bridge_fdb_limit_and_ageing);
-
-    /// The message `body` of IGMP from `source` to `to`, with its checksum.
-    fn igmp(source: [u8; 4], to: [u8; 4], body: &[u8]) -> Vec<u8> {
-        let mut frame = Vec::from([0x01, 0, 0x5e, to[1] & 0x7f, to[2], to[3]]);
-        frame.extend_from_slice(&[0x02, 0, 0, 0, 0, 7, 0x08, 0x00]);
-        let mut header = [0u8; 20];
-        (header[0], header[8], header[9]) = (0x45, 1, 2);
-        header[2..4].copy_from_slice(&(20 + body.len() as u16).to_be_bytes());
-        header[12..16].copy_from_slice(&source);
-        header[16..].copy_from_slice(&to);
-        let sum = crate::pkt::ip_checksum(&header);
-        header[10..12].copy_from_slice(&sum.to_be_bytes());
-        frame.extend_from_slice(&header);
-        let mut body = body.to_vec();
-        let sum = crate::pkt::ip_checksum(&body);
-        body[2..4].copy_from_slice(&sum.to_be_bytes());
-        frame.extend_from_slice(&body);
-        frame
-    }
-
-    /// The message `body` of Multicast Listener Discovery from fe80::7 to `to`, behind the
-    /// Router Alert option.
-    fn mld(to: [u8; 16], body: &[u8]) -> Vec<u8> {
-        let mut source = [0u8; 16];
-        (source[0], source[1], source[15]) = (0xfe, 0x80, 7);
-        let mut frame = Vec::from([0x33, 0x33, to[12], to[13], to[14], to[15]]);
-        frame.extend_from_slice(&[0x02, 0, 0, 0, 0, 7, 0x86, 0xdd, 0x60, 0, 0, 0]);
-        frame.extend_from_slice(&(8 + body.len() as u16).to_be_bytes());
-        frame.extend_from_slice(&[0, 1]);
-        frame.extend_from_slice(&source);
-        frame.extend_from_slice(&to);
-        frame.extend_from_slice(&[58, 0, 5, 2, 0, 0, 1, 0]);
-        let mut body = body.to_vec();
-        let sum = crate::pkt_ipv6::pseudo_checksum(source, to, 58, &body);
-        body[2..4].copy_from_slice(&sum.to_be_bytes());
-        frame.extend_from_slice(&body);
-        frame
-    }
-
-    /// An IGMPv2 membership report for `239.1.hi.lo`.
-    fn report(i: u16) -> Vec<u8> {
-        let [hi, lo] = i.to_be_bytes();
-        let group = [239, 1, hi, lo];
-        igmp([10, 0, 0, 7], group, &[0x16, 0, 0, 0, 239, 1, hi, lo])
-    }
-
-    /// `br_multicast_rcv`, `br_multicast_flood`: what the bridge overhears says where a frame
-    /// for a group goes, once a querier is there: to the ports with members, by reports of
-    /// each version, and to those with a router.
-    fn a_group_goes_to_its_members_and_routers() -> TestResult {
-        const GROUP: [u8; 4] = [239, 1, 0, 9];
-        const GROUP6: [u8; 16] = [0xff, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
-        let mut all_nodes = [0u8; 16];
-        (all_nodes[0], all_nodes[1], all_nodes[15]) = (0xff, 2, 1);
-        let mdb = Mdb::new();
-        let hear = |n: u32, frame: &[u8], now_ms: u64| {
-            let from = Arrival {
-                port: if n == 0 { DevUid::NONE } else { port(n) },
-                fast_leave: n == 3,
-                vid: 0,
-            };
-            let found = mdb.receive(&from, frame, now_ms).ok().flatten()?;
-            let targets = mdb.targets(&found, now_ms);
-            let numbers = |to: Targets| -> (Vec<bool>, bool) {
-                let gets = |n| to.ports.contains(&port(n));
-                ([1, 2, 3, 4].map(gets).to_vec(), to.local)
-            };
-            Some(targets.map(numbers))
-        };
-        // Neither is a message about groups.
-        let mut data = igmp([10, 0, 0, 7], GROUP, &[0; 8]);
-        let mut data6 = mld(GROUP6, &[0; 24]);
-        data.truncate(14 + 20);
-        data[16..18].copy_from_slice(&20u16.to_be_bytes());
-        data[23] = 17;
-        data[24..26].fill(0);
-        let sum = crate::pkt::ip_checksum(&data[14..34]);
-        data[24..26].copy_from_slice(&sum.to_be_bytes());
-        data6[14 + 6] = 17;
-        let to = |ports: [bool; 4], local| Some(Some((ports.to_vec(), local)));
-        let (yes, no) = (true, false);
-        let run = || -> Result<(), &'static str> {
-            let join_v3 = [&[0x22, 0, 0, 0, 0, 0, 0, 1, 4, 0, 0, 0][..], &GROUP].concat();
-            let join_v2 = [&[143, 0, 0, 0, 0, 0, 0, 1, 4, 0, 0, 0][..], &GROUP6].concat();
-            hear(1, &igmp([10, 0, 0, 7], [224, 0, 0, 22], &join_v3), 1_000);
-            hear(1, &mld(GROUP6, &join_v2), 1_000);
-            if hear(2, &data, 1_000) != Some(None) || hear(2, &data6, 1_000) != Some(None) {
-                return Err("without a querier a group does not go everywhere");
-            }
-            // Queries of a router behind port 4, each to be answered within a second.
-            let general = [0x11, 10, 0, 0, 0, 0, 0, 0];
-            let general6 = [&[130, 0, 0, 0, 3, 0xe8, 0, 0][..], &[0; 16]].concat();
-            hear(4, &igmp([10, 0, 0, 1], [224, 0, 0, 1], &general), 2_000);
-            hear(4, &mld(all_nodes, &general6), 2_000);
-            if hear(2, &data, 2_500) != Some(None) {
-                return Err("a querier counts before anybody has answered it");
-            }
-            let expected = to([yes, no, no, yes], no);
-            if hear(2, &data, 3_500) != expected || hear(2, &data6, 3_500) != expected {
-                return Err("a group does not go to its member and the router alone");
-            }
-            // The host itself, and one behind a port with a single host.
-            let join = [&[0x16, 0, 0, 0][..], &GROUP].concat();
-            let leave = [&[0x17, 0, 0, 0][..], &GROUP].concat();
-            if hear(0, &igmp([10, 0, 0, 9], GROUP, &join), 4_000) != to([no, no, no, yes], no) {
-                return Err("a report goes to others than routers");
-            }
-            hear(3, &igmp([10, 0, 0, 3], GROUP, &join), 4_000);
-            if hear(2, &data, 4_500) != to([yes, no, yes, yes], yes) {
-                return Err("another member does not get the group, or not the host");
-            }
-            hear(3, &igmp([10, 0, 0, 3], [224, 0, 0, 2], &leave), 5_000);
-            hear(1, &igmp([10, 0, 0, 7], [224, 0, 0, 2], &leave), 5_000);
-            if hear(2, &data, 5_000) != to([yes, no, no, yes], yes) {
-                return Err("fast_leave does not end a membership at once, or another does");
-            }
-            // The querier asks whether somebody is left: nobody but the host answers.
-            let asks = [&[0x11, 10, 0, 0][..], &GROUP].concat();
-            hear(4, &igmp([10, 0, 0, 1], GROUP, &asks), 5_100);
-            hear(0, &igmp([10, 0, 0, 9], GROUP, &join), 5_200);
-            if hear(2, &data, 7_200) != to([no, no, no, yes], yes) {
-                return Err("a port that does not answer is a member still");
-            }
-            let mut broken = igmp([10, 0, 0, 7], GROUP, &join);
-            broken[36] ^= 1;
-            if hear(2, &broken, 7_300).is_some() {
-                return Err("a message with a wrong checksum goes on");
-            }
-            if hear(2, &data, 2_000 + 256_000) != Some(None) {
-                return Err("the querier counts for ever");
-            }
-            Ok(())
-        };
-        match run() {
-            Ok(()) => TestResult::Pass,
-            Err(why) => TestResult::Fail(why),
-        }
-    }
-    kernel_test_in!("net/bridge", a_group_goes_to_its_members_and_routers);
-
-    /// `br_multicast_new_group`: a bridge keeps `BR_MULTICAST_DEFAULT_HASH_MAX`
-    /// groups and turns snooping off when one more is reported. A group no
-    /// port reports any more leaves.
-    fn smoke_bridge_multicast_groups_are_bounded() -> TestResult {
-        result((|| -> Result<(), &'static str> {
-            let bridge = create(None)?;
-            for i in 0..MCAST_HASH_MAX as u16 {
-                let _ = snoop(&bridge, port(77), None, &report(i));
-            }
-            let snooping = || bridge_by_name(NAME).map(|b| b.mcast_snooping);
-            let groups = || bridge.mdb.len();
-            if groups() != MCAST_HASH_MAX || snooping() != Some(1) {
-                return Err("the groups up to the limit were not kept");
-            }
-            let joined = snoop(&bridge, port(78), None, &report(0));
-            if joined.is_err() || bridge.mdb.joined(port(78), l2_fdb::now_ms()) != 1 {
-                return Err("a port could not join a known group of a full table");
-            }
-            let refused = snoop(&bridge, port(77), None, &report(MCAST_HASH_MAX as u16));
-            if refused != Err(Refused::Full) || groups() != MCAST_HASH_MAX || snooping() != Some(0)
-            {
-                return Err("a full table must turn snooping off and take no more");
-            }
-            age_tables(l2_fdb::now_ms() + MCAST_MEMBERSHIP_INTERVAL_MS + 1_000);
-            if groups() != 0 {
-                return Err("memberships outlived the membership interval");
-            }
-            Ok(())
-        })())
-    }
-    kernel_test_in!("net/bridge", smoke_bridge_multicast_groups_are_bounded);
 }

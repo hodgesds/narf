@@ -1400,17 +1400,25 @@ fn handle_udp(
     in_ifindex: u32,
     csum_unnecessary: bool,
 ) {
+    let refused = |csum_errors: u64| {
+        crate::sk_mem::count(net_ns_id, |mib| {
+            mib.udp4_csum_errors += csum_errors;
+            mib.udp4_refused += 1;
+        });
+    };
     if datagram.len() < 8 {
+        refused(0);
         return;
     }
     let src_port = u16::from_be_bytes([datagram[0], datagram[1]]);
     let dst_port = u16::from_be_bytes([datagram[2], datagram[3]]);
     let length = u16::from_be_bytes([datagram[4], datagram[5]]) as usize;
-    let end = length.min(datagram.len());
-    if end < 8 {
+    // `short_packet`.
+    if length < 8 || length > datagram.len() {
+        refused(0);
         return;
     }
-    let payload = &datagram[8..end];
+    let payload = &datagram[8..length];
     // `udp4_csum_init`: a zero checksum means the sender computed none
     // (RFC 768); any other value must verify over the whole datagram,
     // unless the driver set `CHECKSUM_UNNECESSARY`
@@ -1421,9 +1429,10 @@ fn handle_udp(
             src_ip,
             dst_ip,
             IP_PROTO_UDP,
-            &datagram[..end],
+            &datagram[..length],
         ) != 0
     {
+        refused(1);
         rx_csum::UDP_CSUM_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         return;
     }

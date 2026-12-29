@@ -147,14 +147,17 @@ pub(super) struct Actions {
     /// `br_fdb_cleanup_by_dst` and `br_multicast_disable_port`: ports that
     /// were disabled.
     flush: Vec<DevUid>,
+    /// `br_port_state_selection` was run, which ends with
+    /// `br_multicast_enable_port` for each port that is not blocked.
+    selected: bool,
 }
 
 impl Actions {
     fn run(self, bridge: &str, fdb: &Fdb<DevUid>, mdb: &Mdb) {
         for port in self.flush {
             fdb.retain(|e| e.is_static || e.dst != port);
-            mdb.leave_all(port);
         }
+        mdb.settle();
         sync_carrier(bridge);
         for (port, bpdu) in self.bpdus {
             send_bpdu(port, &bpdu);
@@ -218,6 +221,7 @@ pub(super) fn with<R>(
             now: now_ms(),
             out: &mut out,
         });
+        br.mdb.sync(br.up, &br.ports, &out.flush, out.selected);
         let next = br.next_deadline();
         (
             result,
@@ -261,6 +265,11 @@ static TIMER: TimerList = TimerList::new(timer_fn, 0);
 static WORK: WorkStruct = WorkStruct::new(WorkFn::Sync(work_fn));
 
 fn timer_fn(_: TimerRef) {
+    kick();
+}
+
+/// Have [`expire`] run soon, where nothing is locked.
+pub(super) fn kick() {
     // SAFETY: the work is a static.
     unsafe { workqueue::queue_work(workqueue::system_highpri_wq(), &WORK) };
 }
@@ -270,17 +279,26 @@ fn work_fn(_: WorkRef) {
 }
 
 /// Let the timer expire at `deadline`, if it does not before.
-fn arm(deadline: u64) {
+pub(super) fn arm(deadline: u64) {
     let delay = timer::msecs_to_jiffies(deadline.saturating_sub(now_ms()));
     // SAFETY: the timer is a static.
     unsafe { timer::timer_reduce(&TIMER, timer::jiffies() + delay) };
 }
 
-/// Run the timers of every bridge that are due.
+/// Run the timers of every bridge that are due, and send the queries for
+/// members that wait.
 pub(super) fn expire() {
     let ids: Vec<u64> = BRIDGES.lock().iter().map(|b| b.id).collect();
     for id in ids {
         with(|b| b.id == id, |stp| stp.run_timers());
+    }
+    let groups: Vec<_> = BRIDGES
+        .lock()
+        .iter()
+        .map(|b| (b.name.clone(), b.mdb.clone()))
+        .collect();
+    for (name, mdb) in groups {
+        mdb.work(&name);
     }
 }
 
@@ -293,7 +311,8 @@ pub(super) fn __run_for_test(ms: u64) {
         let next = BRIDGES
             .lock()
             .iter()
-            .filter_map(Bridge::next_deadline)
+            .flat_map(|b| [b.next_deadline(), b.mdb.next()])
+            .flatten()
             .min();
         let now = now_ms();
         let to = next.unwrap_or(end).min(end).max(now);
@@ -628,6 +647,7 @@ impl Stp<'_> {
 
     /// `br_port_state_selection`.
     fn port_state_selection(&mut self) {
+        self.out.selected = true;
         for at in 0..self.br.ports.len() {
             let p = &self.br.ports[at];
             if p.state == BR_STATE_DISABLED {

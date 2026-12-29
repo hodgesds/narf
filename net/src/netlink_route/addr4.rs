@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use super::{
     build_newaddr, clear_multipart, find_attr, iface_name_for_index_in, multicast, rta_align,
-    AddrInfo, IFA_FLAGS, IFA_F_SECONDARY, IFA_LOCAL, NLMSG_HDRLEN, RTM_DELADDR, RTM_NEWADDR,
+    AddrInfo, IFA_FLAGS, IFA_LOCAL, NLMSG_HDRLEN, RTM_DELADDR, RTM_NEWADDR,
 };
 
 /// `RTNLGRP_IPV4_IFADDR` as a legacy group mask.
@@ -21,30 +21,27 @@ const IFADDRMSG_LEN: usize = 8;
 /// The addresses of the device `iface` of namespace `net_ns_id`, whose number and name for
 /// users are `ifindex` and `ifname`.
 pub(super) fn held(net_ns_id: u64, iface: &str, ifindex: u32, ifname: &str) -> Vec<AddrInfo> {
-    let info = |addr, peer, prefix_len, secondary| AddrInfo {
+    let info = |(addr, prefix_len), peer, (secondary, given)| AddrInfo {
         ifindex,
         prefix_len,
         addr,
         peer,
         secondary,
+        given,
         label: String::from(ifname),
     };
     let own_lo = Some(net_ns_id).filter(|ns| *ns != 0 && iface == "lo");
     if let Some(lo) = own_lo.and_then(crate::iface::namespace_loopback) {
-        let addrs = lo.ipv4.iter().zip(&lo.secondary);
+        let addrs = lo.ipv4.iter().zip(&lo.flags);
         return addrs
-            .map(|(&(addr, prefix_len), &secondary)| info(addr, addr, prefix_len, secondary))
+            .map(|(&addr, &flags)| info(addr, addr.0, flags))
             .collect();
     }
     let addrs = crate::ifaddr::held(iface).into_iter();
     addrs
         .map(|a| {
-            info(
-                a.address.addr.0,
-                a.peer.0,
-                a.address.prefix_len,
-                a.secondary,
-            )
+            let addr = (a.address.addr.0, a.address.prefix_len);
+            info(addr, a.peer.0, (a.secondary, a.flags))
         })
         .collect()
 }
@@ -89,10 +86,10 @@ pub(super) fn told(
     messages
 }
 
-/// [`super::IFA_F_SECONDARY`] in the message `told` about an address of `net_ns_id` that is
-/// one. IFA_FLAGS is there already.
-pub(super) fn note_secondary(net_ns_id: u64, told: &mut [u8]) {
-    let secondary = || {
+/// The flags that the address of `net_ns_id` has in the message `told` about it, which
+/// came with those of a request. IFA_FLAGS is there already.
+pub(super) fn note_flags(net_ns_id: u64, told: &mut [u8]) {
+    let flags = || {
         let raw = told.get(NLMSG_HDRLEN + 4..NLMSG_HDRLEN + 8)?;
         let ifindex = u32::from_ne_bytes(raw.try_into().ok()?);
         let prefix_len = told[NLMSG_HDRLEN + 1];
@@ -102,20 +99,17 @@ pub(super) fn note_secondary(net_ns_id: u64, told: &mut [u8]) {
         let own = held
             .iter()
             .find(|a| a.addr[..] == *local && a.prefix_len == prefix_len)?;
-        Some(own.secondary)
+        Some(own.flags())
     };
-    if secondary() != Some(true) {
+    let Some(flags) = flags() else {
         return;
-    }
-    told[NLMSG_HDRLEN + 2] |= IFA_F_SECONDARY as u8;
+    };
+    told[NLMSG_HDRLEN + 2] = flags as u8;
     let mut at = NLMSG_HDRLEN + IFADDRMSG_LEN;
     while let Some(head) = told.get(at..at + 4) {
         let len = usize::from(u16::from_ne_bytes([head[0], head[1]]));
         let kind = u16::from_ne_bytes([head[2], head[3]]);
         if kind == IFA_FLAGS && len == 8 && at + len <= told.len() {
-            let mut flags = [0; 4];
-            flags.copy_from_slice(&told[at + 4..at + 8]);
-            let flags = u32::from_ne_bytes(flags) | IFA_F_SECONDARY;
             told[at + 4..at + 8].copy_from_slice(&flags.to_ne_bytes());
         }
         if len < 4 {

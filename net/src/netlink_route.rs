@@ -638,16 +638,15 @@ struct AddrInfo {
     peer: [u8; 4],
     /// `IFA_F_SECONDARY`.
     secondary: bool,
+    /// The other flags that it was given ([`crate::ifaddr::kept_flags`]).
+    given: u32,
     label: alloc::string::String,
 }
 
 impl AddrInfo {
     fn flags(&self) -> u32 {
-        if self.secondary {
-            IFA_F_PERMANENT | IFA_F_SECONDARY
-        } else {
-            IFA_F_PERMANENT
-        }
+        let secondary = if self.secondary { IFA_F_SECONDARY } else { 0 };
+        self.given | IFA_F_PERMANENT | secondary
     }
 }
 
@@ -1321,6 +1320,7 @@ fn loopback_addrs(net_ns_id: u64) -> Vec<AddrInfo> {
                 addr,
                 peer: addr,
                 secondary: false,
+                given: 0,
                 label: alloc::string::String::from(&*ifname),
             };
             addrs.insert(0, first);
@@ -1380,6 +1380,7 @@ fn addrs_of(nic: &crate::iface::NetIfaceSnapshot) -> Vec<AddrInfo> {
             addr: nic.ipv4,
             peer: nic.ipv4,
             secondary: false,
+            given: 0,
             label: alloc::string::String::from(&*nic.ifname),
         });
     }
@@ -1682,6 +1683,8 @@ fn get_one(
         (netconf::RTM_GETNETCONF, AF_INET) => netconf4::get(net_ns_id, req, strict, hdr.seq, msg),
         (netconf::RTM_GETNETCONF, AF_INET6) => netconf::get(net_ns_id, req, strict, hdr.seq, msg),
         (netconf::RTM_GETNETCONF, _) => Err(EOPNOTSUPP),
+        (RTM_GETMDB, dump::AF_BRIDGE) => mdb::get(net_ns_id, req, hdr.seq, msg),
+        (RTM_GETMDB, _) => Err(EOPNOTSUPP),
         _ => return None,
     })
 }
@@ -3573,7 +3576,8 @@ fn apply_mutation(
                             *msg = Some("ipv4: Address already assigned");
                             return Err(errno);
                         }
-                        let new = crate::iface::LoopbackChange::AddIpv4(addr, prefix_len);
+                        let new =
+                            crate::iface::LoopbackChange::AddIpv4(addr, prefix_len, ifa_flags);
                         let add =
                             || crate::iface::change_namespace_loopback(net_ns_id, new).map(|_| ());
                         if exists {
@@ -4144,7 +4148,8 @@ fn apply_mutation(
             if !authority.net_admin {
                 return Err(EPERM);
             }
-            dump::mdb_apply(authority.net_ns_id, request, hdr.msg_type == RTM_NEWMDB)
+            let add = hdr.msg_type == RTM_NEWMDB;
+            mdb::change(authority.net_ns_id, request, add, hdr.flags, msg)
         }
         RTM_NEWQDISC | RTM_DELQDISC => apply_qdisc_mutation(request, hdr.msg_type, authority),
         RTM_DELLINK => rtnl_dellink(request, authority, msg, events),
@@ -4775,7 +4780,7 @@ fn request_notification(net_ns_id: u64, request: &[u8], hdr: &NlMsgHdr) -> Optio
     message.resize(nlmsg_align(declared_len), 0);
     if matches!(msg_type, RTM_NEWADDR | RTM_DELADDR) {
         complete_addr_notification(&mut message);
-        addr4::note_secondary(net_ns_id, &mut message);
+        addr4::note_flags(net_ns_id, &mut message);
     }
     Some((group, message))
 }
@@ -4805,6 +4810,7 @@ mod link_limits;
 pub mod link_ops;
 #[path = "netlink_route/mcaddr4.rs"]
 pub mod mcaddr4;
+pub(crate) mod mdb;
 mod multipath;
 #[path = "netlink_route/nduseropt.rs"]
 pub(crate) mod nduseropt;

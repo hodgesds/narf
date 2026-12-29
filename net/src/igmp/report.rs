@@ -68,7 +68,7 @@ fn address_of(dev: &NetIfaceSnapshot) -> Option<Addr> {
 
 /// `inet_select_addr`, `igmpv3_get_srcaddr`: where a message from the device comes from: its
 /// address, for versions 1 and 2 else that of another device, or none.
-fn source_of(net_ns_id: u64, dev: &NetIfaceSnapshot, old: bool) -> Addr {
+pub(super) fn source_of(net_ns_id: u64, dev: &NetIfaceSnapshot, old: bool) -> Addr {
     let others = || {
         let all = old.then(|| iface::snapshot_all_in(net_ns_id));
         all.and_then(|all| all.iter().find_map(address_of))

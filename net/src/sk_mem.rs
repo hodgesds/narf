@@ -494,6 +494,10 @@ pub struct UdpDrops {
 pub struct MemMib {
     pub udp4: UdpDrops,
     pub udp6: UdpDrops,
+    /// What UDP over IPv4 refused as it arrived (`csum_error` and `short_packet` of
+    /// `__udp4_lib_rcv`): `UDP_MIB_CSUMERRORS`, and with those `UDP_MIB_INERRORS`.
+    pub udp4_csum_errors: u64,
+    pub udp4_refused: u64,
     /// `LINUX_MIB_TCPMEMORYPRESSURES` and `..._CHRONO`.
     pub tcp_memory_pressures: u64,
     pub tcp_memory_pressures_chrono: u64,
@@ -536,6 +540,8 @@ impl MemMib {
 static MIB: PerNet<MemMib> = PerNet::new(MemMib {
     udp4: UdpDrops { rcvbuf: 0, mem: 0 },
     udp6: UdpDrops { rcvbuf: 0, mem: 0 },
+    udp4_csum_errors: 0,
+    udp4_refused: 0,
     tcp_memory_pressures: 0,
     tcp_memory_pressures_chrono: 0,
     tcp_prune_called: 0,
