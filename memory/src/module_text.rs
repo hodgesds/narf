@@ -1285,6 +1285,8 @@ kernel_test_in!(
 /// one with teeth: a frame returned to the buddy still marked read-only is a
 /// fault in whatever allocates it next, arbitrarily far from here.
 fn smoke_module_text_free_restores_va_and_alias() -> TestResult {
+    // Images that earlier tests freed keep their addresses until a drain.
+    crate::deferred_free::drain_all_for_test();
     let before = pages_used();
     let mut img = match alloc(2, DomainId::SCRATCH) {
         Ok(i) => i,
@@ -1301,7 +1303,7 @@ fn smoke_module_text_free_restores_va_and_alias() -> TestResult {
     // SAFETY: never executed.
     unsafe { free(img) };
     // The unmap is deferred; drain is the synchronous point.
-    crate::deferred_free::drain();
+    crate::deferred_free::drain_all_for_test();
 
     if pages_used() != before {
         return TestResult::Fail("free did not release the VA run");

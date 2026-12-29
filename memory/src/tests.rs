@@ -11776,6 +11776,9 @@ kernel_test_in!(
 fn smoke_vmalloc_valloc_maps_scattered_and_reclaims() -> TestResult {
     const SIZE: usize = 64 * 1024;
 
+    // What earlier frees left in the queue comes back at the next drain, and
+    // is not this allocation's.
+    crate::deferred_free::drain_all_for_test();
     let free_before = crate::frame::stats().free;
     let p = match crate::vmalloc::valloc(SIZE) {
         Some(p) => p,
@@ -11802,7 +11805,7 @@ fn smoke_vmalloc_valloc_maps_scattered_and_reclaims() -> TestResult {
     // SAFETY: pointer + size came from the matching `valloc`.
     unsafe { crate::vmalloc::vfree(p, SIZE) };
     // The unmap is deferred; drain is the synchronous point.
-    crate::deferred_free::drain();
+    crate::deferred_free::drain_all_for_test();
     // Full reclamation: data frames AND the emptied page table are returned, so
     // the free count is EXACTLY restored (no bounded page-table retention).
     if crate::frame::stats().free != free_before {
