@@ -287,6 +287,23 @@ fn smoke_shmem_page_that_cannot_be_read_is_lost() -> TestResult {
 }
 kernel_test_in!("memory/shmem", smoke_shmem_page_that_cannot_be_read_is_lost);
 
+/// A page whose slot is gone is lost, and whoever asks for it does not wait for ever.
+fn smoke_shmem_page_without_a_slot_is_lost() -> TestResult {
+    run(|| {
+        let object = object(&[0x64])?;
+        check(object.write_out(1) == 1, "the page was not written out")?;
+        let mut entry = None;
+        (object.file()).with_page(0, &mut |page| entry = page.swapped());
+        let entry = entry.ok_or(TestResult::Fail("the page is not in swap"))?;
+        crate::swap::swap_discard(entry);
+        check(
+            object.hold(0).err() == Some(ShmemError::Io) && object.file().info().swapped() == 0,
+            "a page without a slot is no EIO",
+        )
+    })
+}
+kernel_test_in!("memory/shmem", smoke_shmem_page_without_a_slot_is_lost);
+
 /// Reclaim finds the pages of any object, and swapoff brings all of them back.
 fn smoke_shmem_reclaim_and_swapoff() -> TestResult {
     run(|| {

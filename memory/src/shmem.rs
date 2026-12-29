@@ -550,8 +550,15 @@ pub fn bring_back(
         .map_or_else(Vec::new, |window| window.next_chunk(SWAP_BATCH_PAGES_MAX));
     let read = match swap_cache::read_in(&[entry], &beside, Beside::Ahead) {
         Ok(read) => read,
-        // Somebody else has it by now, or the file let go of it.
-        Err(SwapError::SlotNotFound) => return Ok(false),
+        // Somebody else has it by now, or the file let go of it. If the file still has the
+        // entry there is nothing to read.
+        Err(SwapError::SlotNotFound) => {
+            return if forget(file, index, entry) {
+                Err(ShmemError::Io)
+            } else {
+                Ok(false)
+            };
+        }
         Err(SwapError::Busy) => return wait(tries),
         Err(SwapError::Io) => {
             lose(file, index, entry);
@@ -623,6 +630,14 @@ fn take(file: &dyn ShmemFile, index: u64, entry: SwapPte, page: CachedPage) {
 /// `shmem_set_folio_swapin_error`: the slot of `entry` cannot be read. The page is lost, for
 /// everybody who asks for it from now on.
 fn lose(file: &dyn ShmemFile, index: u64, entry: SwapPte) {
+    if forget(file, index, entry) {
+        swap_discard(entry);
+    }
+}
+
+/// Have `file` name the page at `index` as lost, if it still has `entry` there. The entry is
+/// the caller's then.
+fn forget(file: &dyn ShmemFile, index: u64, entry: SwapPte) -> bool {
     let mut lost = false;
     file.with_page(index, &mut |at| {
         if at.swapped() == Some(entry) {
@@ -631,9 +646,7 @@ fn lose(file: &dyn ShmemFile, index: u64, entry: SwapPte) {
             lost = true;
         }
     });
-    if lost {
-        swap_discard(entry);
-    }
+    lost
 }
 
 /// `shmem_swapin_range`: read the pages `[first, end)` that are in swap into the swap cache,
