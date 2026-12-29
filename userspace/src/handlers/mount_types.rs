@@ -40,10 +40,11 @@ pub(crate) fn register_mount_types() {
         let mut fuse = FileSystemType::new("fuse", build_fuse).owned_by(MountOwner::User);
         fuse.subtypes = true;
         narf_filesystem::register_fs_type(fuse);
-        narf_filesystem::register_fs_type(
-            FileSystemType::new("mqueue", |_| Ok(crate::mqueue::mount_current_namespace()))
-                .owned_by(MountOwner::Ipc),
-        );
+        narf_filesystem::register_fs_type(FileSystemType::of_namespace(
+            "mqueue",
+            MountOwner::Ipc,
+            |_, made_in| Ok(crate::mqueue::mount_namespace(made_in)),
+        ));
     });
 }
 

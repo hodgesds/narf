@@ -100,12 +100,59 @@ pub type FsBuilder = fn(source: &str, data: &str) -> Result<Arc<dyn FsInstance>,
 pub type FsInit = fn(&MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError>;
 /// The filesystem of a network namespace.
 pub type FsOfNet = fn(u64) -> Arc<dyn FsInstance>;
+/// The filesystem of another namespace of its context.
+pub type FsOfNamespace = fn(&MountRequest<'_>, &MadeIn) -> Result<Arc<dyn FsInstance>, FsError>;
+
+/// The namespaces of who made a context that a type can show (`fc->net_ns`,
+/// `mqueue_init_fs_context`, `cgroup_init_fs_context`). The default is that of the
+/// calling task, and for the network the initial one.
+#[derive(Clone, Debug, Default)]
+pub struct MadeIn {
+    net_ns: u64,
+    ipc_ns: Option<u64>,
+    #[cfg(feature = "cgroup")]
+    cgroup_ns: Option<Arc<crate::cgroupfs::CgroupNamespace>>,
+}
+
+impl MadeIn {
+    /// A network and an IPC namespace by their numbers.
+    #[must_use]
+    pub fn new(net_ns: u64, ipc_ns: Option<u64>) -> Self {
+        Self {
+            net_ns,
+            ipc_ns,
+            #[cfg(feature = "cgroup")]
+            cgroup_ns: None,
+        }
+    }
+
+    /// This one with a cgroup namespace.
+    #[cfg(feature = "cgroup")]
+    #[must_use]
+    pub fn in_cgroup_ns(mut self, ns: Arc<crate::cgroupfs::CgroupNamespace>) -> Self {
+        self.cgroup_ns = Some(ns);
+        self
+    }
+
+    /// The IPC namespace, `None` for the calling task's.
+    #[must_use]
+    pub fn ipc_ns(&self) -> Option<u64> {
+        self.ipc_ns
+    }
+
+    /// The cgroup namespace, `None` for the calling task's.
+    #[cfg(feature = "cgroup")]
+    pub(crate) fn cgroup_ns(&self) -> Option<&crate::cgroupfs::CgroupNamespace> {
+        self.cgroup_ns.as_deref()
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Constructor {
     Simple(FsBuilder),
     Context(FsInit),
     Net(FsOfNet),
+    Namespace(FsOfNamespace),
 }
 
 /// Whose CAP_SYS_ADMIN it takes to make a new instance of a type, beside the
@@ -168,6 +215,23 @@ impl FileSystemType {
         }
     }
 
+    /// A type that shows another namespace that its context was made in, of the kind
+    /// that `owner` names.
+    pub const fn of_namespace(
+        name: &'static str,
+        owner: MountOwner,
+        instance: FsOfNamespace,
+    ) -> Self {
+        Self {
+            name,
+            requires_device: false,
+            subtypes: false,
+            listed: true,
+            owner,
+            constructor: Constructor::Namespace(instance),
+        }
+    }
+
     /// This descriptor for a type that Linux gives `FS_USERNS_MOUNT`. `owner`
     /// is the namespace its `init_fs_context` puts in `fc->user_ns`.
     pub const fn owned_by(mut self, owner: MountOwner) -> Self {
@@ -182,17 +246,17 @@ impl FileSystemType {
         self
     }
 
-    /// [`Self::init_in`] for the calling task's network namespace.
+    /// [`Self::init_in`] for the calling task's namespaces.
     pub fn init(&self, request: &MountRequest<'_>) -> Result<Arc<dyn FsInstance>, FsError> {
-        self.init_in(request, crate::sysfs::mounter_net_ns())
+        self.init_in(request, &MadeIn::new(crate::sysfs::mounter_net_ns(), None))
     }
 
-    /// Make an instance, for a type that shows a network namespace that of
-    /// `net_ns` (`vfs_get_tree`).
+    /// Make an instance, for a type that shows a namespace that of `made_in`
+    /// (`vfs_get_tree`).
     pub fn init_in(
         &self,
         request: &MountRequest<'_>,
-        net_ns: u64,
+        made_in: &MadeIn,
     ) -> Result<Arc<dyn FsInstance>, FsError> {
         let normalized;
         let mut request_view;
@@ -223,7 +287,8 @@ impl FileSystemType {
         let fs = match self.constructor {
             Constructor::Simple(builder) => builder(request.source, request.options),
             Constructor::Context(init) => init(request),
-            Constructor::Net(instance) => Ok(instance(net_ns)),
+            Constructor::Net(instance) => Ok(instance(made_in.net_ns)),
+            Constructor::Namespace(instance) => instance(request, made_in),
         }?;
         if request.read_only && self.requires_device {
             // The superblock itself is read-only (mountinfo's per-sb `ro`).

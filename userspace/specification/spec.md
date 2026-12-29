@@ -662,13 +662,14 @@ over the owner that the type names (`FileSystemType::owner`, `mount_capable`):
 a type that is not made for user namespaces is EPERM for anyone but the host's
 administrator, before its constructor runs. A context that `fsconfig` refuses
 this way stays as it was.
-A context has the user and the network namespace of its maker (`alloc_fs_context`,
-`ContextNamespaces`), whatever `setns(2)` or `unshare(2)` follows, and keeps the
-network namespace until it is closed. `fsopen` and `fspick` of a sysfs are EPERM without
+A context has the user, network, PID, IPC and cgroup namespace of its maker
+(`alloc_fs_context`, `proc_init_fs_context`, `mqueue_init_fs_context`,
+`cgroup_init_fs_context`; `ContextNamespaces`), whatever `setns(2)` or `unshare(2)`
+follows, and keeps them until it is closed. An mqueue filesystem shows that IPC
+namespace, and a cgroup filesystem begins at the root of that cgroup namespace. `fsopen` and `fspick` of a sysfs are EPERM without
 CAP_SYS_ADMIN over the caller's network namespace. Every mount of sysfs for one network
 namespace has the same superblock; a new one leaves its flags alone, and
-`FSCONFIG_CMD_CREATE_EXCL` is EBUSY while it is mounted. LINUX-GAP: the PID, IPC and
-cgroup namespace are the caller's at `FSCONFIG_CMD_CREATE`.
+`FSCONFIG_CMD_CREATE_EXCL` is EBUSY while it is mounted.
 Bind, move, remount and propagation operate on existing mount objects.
 Filesystem-context and detached-mount state lives until the final shared
 file reference closes, including dup/fork aliases and process exit. Final

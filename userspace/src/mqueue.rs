@@ -94,11 +94,11 @@ fn namespace_id(task: u64) -> u64 {
     }
 }
 
-/// Build a mount of the IPC namespace visible to the calling task.
-pub fn mount_current_namespace() -> Arc<dyn narf_filesystem::FsInstance> {
-    Arc::new(narf_filesystem::MqueueFs::new(namespace_id(
-        current_task_id(),
-    )))
+/// Build a mount of the IPC namespace that the context was made in.
+pub fn mount_namespace(made_in: &narf_filesystem::MadeIn) -> Arc<dyn narf_filesystem::FsInstance> {
+    let namespace = made_in.ipc_ns();
+    let namespace = namespace.unwrap_or_else(|| namespace_id(current_task_id()));
+    Arc::new(narf_filesystem::MqueueFs::new(namespace))
 }
 
 fn mq_errno(error: narf_filesystem::MqueueError) -> i64 {

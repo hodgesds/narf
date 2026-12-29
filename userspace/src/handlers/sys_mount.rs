@@ -763,7 +763,7 @@ pub(crate) fn sys_mount(ctx: &mut dyn TrapContext) {
     } else {
         source.as_str()
     };
-    ctx.set_return(match fs_type.init_in(&request, made_in.net_ns_id()) {
+    ctx.set_return(match fs_type.init_in(&request, &made_in.shown()) {
         // `do_new_mount_fc`: `mount_too_revealing`.
         Ok(fs) => match unrevealing_mount_flags(&*fs, mnt_flags) {
             None => errno_ret(EPERM),

@@ -1068,8 +1068,98 @@ kernel_test_in!("syscall_abi", smoke_abi_mount_owner_new_sysfs_in_a_chroot);
 
 /// `fsopen("sysfs", 0)`.
 fn fsopen_sysfs() -> i64 {
-    call(Syscall::Fsopen.raw(), a1(c"sysfs".as_ptr() as u64, 0)).unwrap_or(i64::MIN)
+    fsopen(c"sysfs")
 }
+
+fn fsopen(fs_type: &CStr) -> i64 {
+    call(Syscall::Fsopen.raw(), a1(fs_type.as_ptr() as u64, 0)).unwrap_or(i64::MIN)
+}
+
+/// `proc_init_fs_context`, `mqueue_init_fs_context`, `cgroup_init_fs_context`: a context
+/// belongs to the PID, IPC or cgroup namespace that its maker was in, and it is the
+/// owner of that one who may use it.
+#[cfg(feature = "cgroup")]
+fn smoke_abi_mount_owner_contexts_keep_their_namespace() -> TestResult {
+    const CLONE_NEWCGROUP: u64 = 0x0200_0000;
+    type Leave<'a> = &'a dyn Fn() -> Result<(), &'static str>;
+    let cgroup_ns = || narf_filesystem::cgroupfs::cgroup_namespace_of(FAKE_TASK);
+    let before = cgroup_ns();
+    let result = as_namespace_owner(|| {
+        let leave: [(&CStr, Leave<'_>); 3] = [
+            (c"mqueue", &|| unshare(CLONE_NEWIPC)),
+            (c"cgroup2", &|| unshare(CLONE_NEWCGROUP)),
+            (c"proc", &|| {
+                crate::pid_ns::unshare_pid_ns(FAKE_TASK, FAKE_TASK);
+                Ok(())
+            }),
+        ];
+        for (fs_type, leave) in leave {
+            let of_the_host = fsopen(fs_type);
+            leave()?;
+            let own = fsopen(fs_type);
+            check(of_the_host >= 0 && own >= 0, "fsopen failed")?;
+            check(
+                create(of_the_host) == Some(EPERM),
+                "a context that was made in a namespace of the host's became the caller's",
+            )?;
+            check(
+                create(own) == Some(0),
+                "a context of the caller's own namespace was refused",
+            )?;
+        }
+        Ok(())
+    });
+    narf_filesystem::cgroupfs::install_cgroup_namespace(FAKE_TASK, before);
+    result
+}
+#[cfg(feature = "cgroup")]
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mount_owner_contexts_keep_their_namespace
+);
+
+/// `mqueue_get_tree`: the queues are those of the IPC namespace that the context was
+/// made in.
+fn smoke_abi_mount_owner_mqueue_shows_the_ipc_of_fsopen() -> TestResult {
+    const O_CREAT_RDWR: u64 = 0o102;
+    with_setup(|| {
+        root_mount_points(&["/abi-mount-owner"]);
+        unshare(CLONE_NEWNS | CLONE_NEWIPC)?;
+        let context = fsopen(c"mqueue");
+        check(context >= 0, "fsopen of mqueue failed")?;
+        unshare(CLONE_NEWIPC)?;
+        let queue = call(
+            Syscall::MqOpen.raw(),
+            a3(c"abi-owner-q".as_ptr() as u64, O_CREAT_RDWR, 0o600, 0),
+        );
+        let queue = queue.filter(|fd| *fd >= 0).ok_or("mq_open failed")?;
+        let there = || {
+            let path = c"/abi-mount-owner/abi-owner-q".as_ptr() as u64;
+            call(Syscall::Faccessat.raw(), a2(AT_FDCWD, path, 0))
+        };
+        let shown = (|| {
+            check(create(context) == Some(0), "fsconfig(CMD_CREATE) failed")?;
+            attach(context)?;
+            check(
+                there() == Some(ENOENT),
+                "an mqueue filesystem shows another IPC namespace than that of fsopen",
+            )?;
+            check(
+                mount(c"mqueue", c"") == Some(0) && there() == Some(0),
+                "mount(2) of mqueue does not show the caller's IPC namespace",
+            )
+        })();
+        let _ = call(Syscall::MqUnlink.raw(), a0(c"abi-owner-q".as_ptr() as u64));
+        for fd in [queue, context] {
+            let _ = call(Syscall::Close.raw(), a0(fd as u64));
+        }
+        shown
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mount_owner_mqueue_shows_the_ipc_of_fsopen
+);
 
 /// Mount what `context` made at `TARGET`.
 fn attach(context: i64) -> Result<(), &'static str> {

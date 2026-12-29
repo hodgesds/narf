@@ -674,12 +674,10 @@ fn build_fs_from_source(
         initial_namespace: crate::handlers::current_mount_namespace().is_none(),
         read_only,
     };
-    fs_type
-        .init_in(&request, made_in.net_ns_id())
-        .inspect(|fs| {
-            let owner = crate::handlers::new_superblock_owner(fs_type, made_in);
-            narf_filesystem::super_owner::record(fs, owner);
-        })
+    fs_type.init_in(&request, &made_in.shown()).inspect(|fs| {
+        let owner = crate::handlers::new_superblock_owner(fs_type, made_in);
+        narf_filesystem::super_owner::record(fs, owner);
+    })
 }
 
 /// Errors from filesystem construction/attachment are independent of the ABI.
