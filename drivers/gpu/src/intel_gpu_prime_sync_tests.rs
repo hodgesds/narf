@@ -42,6 +42,7 @@ impl Cpu {
 }
 impl IoctlContext for Cpu {
     fn read(&self, at: u64, out: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         assert!(
             RESERVATIONS.try_lock().is_some(),
             "user callback under admission lock"
@@ -58,6 +59,7 @@ impl IoctlContext for Cpu {
         Ok(())
     }
     fn write(&self, at: u64, input: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         assert!(RESERVATIONS.try_lock().is_some());
         self.bytes
             .lock()

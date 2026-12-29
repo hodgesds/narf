@@ -497,7 +497,10 @@ fn task_registry_shard(tid: u64) -> &'static TaskShard {
 fn task_registry_snapshot() -> Vec<Arc<Task>> {
     let mut tasks = Vec::new();
     for shard in &TASKS {
-        tasks.extend(shard.tasks.lock().values().cloned());
+        // Room is made with the shard's lock free: a program makes as many
+        // tasks as `pid_max` lets it.
+        let held = narf_lib::sync::lock_with_room(|| shard.tasks.lock(), &mut tasks, |t| t.len());
+        tasks.extend(held.values().cloned());
     }
     tasks
 }
@@ -518,7 +521,8 @@ fn task_registry_snapshot() -> Vec<Arc<Task>> {
 pub fn task_ids() -> alloc::vec::Vec<u64> {
     let mut ids = Vec::new();
     for shard in &TASKS {
-        ids.extend(shard.tasks.lock().keys().copied());
+        let held = narf_lib::sync::lock_with_room(|| shard.tasks.lock(), &mut ids, |t| t.len());
+        ids.extend(held.keys().copied());
     }
     ids.sort_unstable();
     ids
@@ -1029,14 +1033,13 @@ pub fn thread_group_tids(pid: u64) -> alloc::vec::Vec<u64> {
         // during this atomic pid read; copying every Task Arc first made
         // every per-process thread walk retain and drop the whole registry.
         // No per-task work or nested lock runs while the shard is held.
-        tids.extend(
-            shard
-                .tasks
-                .lock()
-                .values()
-                .filter(|task| task.pid.load(Ordering::Relaxed) == pid)
-                .map(|task| task.tid),
+        let is_of = |task: &&Arc<Task>| task.pid.load(Ordering::Relaxed) == pid;
+        let held = narf_lib::sync::lock_with_room(
+            || shard.tasks.lock(),
+            &mut tids,
+            |tasks| tasks.values().filter(is_of).count(),
         );
+        tids.extend(held.values().filter(is_of).map(|task| task.tid));
     }
     tids.sort_unstable();
     tids

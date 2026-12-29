@@ -35,6 +35,7 @@ use narf_io::{alloc_staging, register_with_cap, resolve_cap, unregister, DmaBuff
 use narf_lib::mutex::Mutex;
 
 use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
+use narf_lib::tcb_map::TcbChunks;
 use narf_time::now_wall;
 
 use super::group_desc::GroupDesc;
@@ -353,7 +354,7 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// data in the running transaction (jbd2's `t_inode_list`). Their dirty
     /// pages are written before that transaction commits
     /// ([`Self::write_ordered_data`]).
-    ordered: IrqSafeSpinLock<Vec<Weak<super::node::Ext2Node<B>>>>,
+    ordered: IrqSafeSpinLock<TcbChunks<Weak<super::node::Ext2Node<B>>>>,
     /// The inode cache (Linux `fs/inode.c` icache): at most one live
     /// `Ext2Node` per on-disk inode, so every lookup, open, hard link and
     /// `FsInstance::root` of one inode shares one in-memory inode — and,
@@ -369,7 +370,7 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// inode its node dropped with: a write after unlink defers its inode
     /// to writeback, so the disk copy can be behind the block map the
     /// release must free. Drained by [`Self::lock_inode_updates`].
-    orphans: IrqSafeSpinLock<Vec<(u32, Option<Inode>)>>,
+    orphans: IrqSafeSpinLock<TcbChunks<(u32, Option<Inode>)>>,
     /// The on-disk orphan record: the orphan file and the `s_last_orphan`
     /// list (`orphan.rs`).
     pub(crate) orphans_state: IrqSafeSpinLock<orphan::Orphans>,
@@ -436,6 +437,8 @@ pub struct Ext2Volume<B: BlockDevice + 'static> {
     /// `data_err=abort` in force: a failed ordered-data write at journal
     /// commit aborts the journal instead of committing (`jbd.rs`).
     data_err_abort: core::sync::atomic::AtomicBool,
+    /// `PolicyOptions::ext2_type` of the mount that made the volume.
+    ext2_type: bool,
     /// The gate rules this mount was made under.
     profile: sb_state::GateProfile,
     /// Why the gate refused a read-write mount, if it did.
@@ -1101,10 +1104,10 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             page_cache: page_cache.clone(),
             bdev_mapping: BlockMapping::new(page_cache, 0),
             bdi,
-            ordered: IrqSafeSpinLock::new(Vec::new()),
+            ordered: IrqSafeSpinLock::new(TcbChunks::new()),
             icache: IrqSafeSpinLock::new(BTreeMap::new()),
             inode_writes: core::array::from_fn(|_| core::sync::atomic::AtomicU64::new(0)),
-            orphans: IrqSafeSpinLock::new(Vec::new()),
+            orphans: IrqSafeSpinLock::new(TcbChunks::new()),
             orphans_state: IrqSafeSpinLock::new(orphan::Orphans::default()),
             large_file: core::sync::atomic::AtomicBool::new(
                 superblock.feature_ro_compat & super::superblock::ro_compat::LARGE_FILE != 0,
@@ -1124,6 +1127,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             access_times: IrqSafeSpinLock::new(()),
             errors_policy: core::sync::atomic::AtomicU8::new(errors_policy.code()),
             data_err_abort: core::sync::atomic::AtomicBool::new(data_err_abort),
+            ext2_type: policy.ext2_type,
             profile,
             refusal,
             mount_state,
@@ -2159,12 +2163,11 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// [`Self::prewrite_ordered`] for a caller that has claimed it.
     async fn prewrite_ordered_nodes(&self) {
-        let nodes: Vec<_> = self
-            .ordered
-            .lock()
-            .iter()
-            .filter_map(Weak::upgrade)
-            .collect();
+        let nodes = narf_lib::sync::snapshot_pre_reserved(
+            || self.ordered.lock(),
+            |ordered| ordered.len(),
+            |ordered, nodes| nodes.extend(ordered.iter().filter_map(Weak::upgrade)),
+        );
         for node in nodes {
             node.prewrite_ordered().await;
         }
@@ -2178,13 +2181,17 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// Whether a live node holds an inode whose last link is gone (Linux's
     /// `s_remove_count`).
     pub(crate) fn has_open_unlinked(&self) -> bool {
-        let nodes: Vec<_> = self
-            .icache
-            .lock()
-            .values()
-            .filter_map(|w| w.upgrade())
-            .collect();
-        nodes.iter().any(|node| node.is_orphaned())
+        self.live_nodes().iter().any(|node| node.is_orphaned())
+    }
+
+    /// The nodes in the inode cache that are in use. Room for them is allocated
+    /// with its lock free, and they are let go of without it.
+    pub(crate) fn live_nodes(&self) -> Vec<Arc<super::node::Ext2Node<B>>> {
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.icache.lock(),
+            |nodes| nodes.len(),
+            |nodes, live| live.extend(nodes.values().filter_map(Weak::upgrade)),
+        )
     }
 
     /// Queue an orphaned inode whose last node just dropped, with the

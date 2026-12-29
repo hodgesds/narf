@@ -203,9 +203,11 @@ fn close_id(file: &RenderFile, card: u32, user: &Cpu, cmd: u32, id: u32) {
 struct NoWrite<'a>(&'a Cpu);
 impl IoctlContext for NoWrite<'_> {
     fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.0.read(address, bytes)
     }
     fn write(&self, _: u64, _: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         Err(FsError::BadAddress)
     }
     fn nonblocking(&self) -> bool {
@@ -1048,9 +1050,11 @@ impl<'a> ReentrantCreate<'a> {
 }
 impl IoctlContext for ReentrantCreate<'_> {
     fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.user.read(address, bytes)
     }
     fn write(&self, address: u64, bytes: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         use core::sync::atomic::Ordering::Relaxed;
         if address != 64 || self.entered.swap(true, Relaxed) {
             return self.user.write(address, bytes);

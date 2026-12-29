@@ -227,6 +227,7 @@ mod tests {
         // Unregistered device: write refused, files stay empty
         // of its row (no inert stored limit).
         let state = RdmaState {
+            css: CssRef::new(),
             max: IrqSafeSpinLock::new(TcbMap::new()),
         };
         if state

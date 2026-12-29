@@ -157,7 +157,11 @@ pub fn on_rx_on(
     code: u8,
     body: &[u8],
 ) {
-    let socks: Vec<Arc<IrqSafeSpinLock<Sock>>> = SOCKS.lock().values().cloned().collect();
+    let socks: Vec<Arc<IrqSafeSpinLock<Sock>>> = narf_lib::sync::snapshot_pre_reserved(
+        || SOCKS.lock(),
+        |socks| socks.len(),
+        |socks, all| all.extend(socks.values().cloned()),
+    );
     let msg = Icmp6Msg {
         src_ip,
         dst_ip,

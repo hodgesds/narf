@@ -1163,7 +1163,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                         file_offset: offset,
                                         ops: Arc::clone(ops),
                                         lifetime: mmap_lifetime.clone(),
-                                        writeback_phys: None,
+                                        fallback: false,
                                         futex_identity,
                                         private_copy: false,
                                         replace: destructive_fixed,
@@ -1266,8 +1266,26 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     crate::mapped_file::revoke_device_frames,
                 );
                 crate::mapped_file::install_device_refault_wait();
+                // An object that gives out its pages with the faults: the mapping
+                // below asks it for each, and it can take them back.
+                let object = match ops.mmap_object(offset, len as usize) {
+                    Some(Ok(object)) => {
+                        narf_filesystem::mmap_relocation::install_unmap(
+                            crate::mapped_file::unmap_object,
+                        );
+                        Some(object)
+                    }
+                    Some(Err(error)) => {
+                        ctx.set_return(errno_ret(copy_fs_errno(error)));
+                        return;
+                    }
+                    None => None,
+                };
                 let mut asked_again = false;
                 let backing = loop {
+                    if object.is_some() {
+                        break None;
+                    }
                     // Device memory still being cleared or moved is not the
                     // caller's to see yet: wait, as Linux's first fault does.
                     // LINUX-GAP: that fault waits without a limit and a fatal
@@ -1365,7 +1383,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                             file_offset: offset,
                                             ops: Arc::clone(ops),
                                             lifetime: mmap_lifetime.clone(),
-                                            writeback_phys: None,
+                                            fallback: false,
                                             futex_identity,
                                             private_copy: false,
                                             replace: destructive_fixed,
@@ -1449,7 +1467,16 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                 // file mapping can begin beyond today's EOF and fault with SIGBUS
                 // until the file grows; probing that offset here would wrongly
                 // route the whole VMA through the generic-copy fallback.
-                if ops.supports_mmap_fault() {
+                if object.is_some() || ops.supports_mmap_fault() {
+                    let narf_filesystem::MmapObject {
+                        file: faulted,
+                        memory_type,
+                        vm_flags,
+                    } = object.unwrap_or_else(|| narf_filesystem::MmapObject {
+                        file: Arc::clone(ops),
+                        memory_type: narf_memory::MemoryType::WriteBack,
+                        vm_flags: narf_filesystem::MmapVmFlags::default(),
+                    });
                     // Installed here rather than at boot: a FILE_DEMAND region
                     // cannot exist before this line has run, so there is no window
                     // in which a fault could find the hook missing, and no
@@ -1484,17 +1511,18 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         // clears PTEs and frees nothing. FILE_DEMAND: an
                         // unbacked slot means "ask the file", not "allocate an
                         // anonymous zero page".
-                        perms: perms
+                        perms: (perms
                             | RegionPerms::SHARED
                             | RegionPerms::EXTERNAL_REFS
                             | RegionPerms::FILE_DEMAND
                             | RegionPerms::LOCK_EXEMPT
-                            | if ops.mmap_is_ram() {
+                            | if faulted.mmap_is_ram() {
                                 RegionPerms::PINNABLE_RAM
                             } else {
                                 RegionPerms(0)
                             }
-                            | shmem_flag(&**ops),
+                            | shmem_flag(&*faulted))
+                        .with_memory_type(memory_type),
                         phys: {
                             let mut backing = narf_memory::region_backing::RegionBacking::new();
                             backing.resize(pages, narf_memory::PhysAddr::new(0));
@@ -1517,15 +1545,15 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                             base,
                                             len,
                                             file_offset: offset,
-                                            ops: Arc::clone(ops),
+                                            ops: Arc::clone(&faulted),
                                             lifetime: writable.clone(),
-                                            writeback_phys: None,
+                                            fallback: false,
                                             futex_identity,
                                             private_copy: false,
                                             replace: destructive_fixed,
                                             zero_from: None,
                                             provenance: provenance.clone(),
-                                            vm_flags: narf_filesystem::MmapVmFlags::default(),
+                                            vm_flags,
                                         },
                                         || {
                                             // SAFETY: VMA -> shared transactions are held
@@ -1807,10 +1835,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             return;
         }
     };
-    let writeback_phys = shared_file_ops
-        .as_ref()
-        .filter(|_| !direct_shared_file)
-        .map(|_| phys_list.clone());
+    let fallback = shared_file_ops.is_some() && !direct_shared_file;
     let region = Region {
         base: VirtAddr::new(base),
         len,
@@ -1860,7 +1885,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                         file_offset: offset,
                         ops: Arc::clone(ops),
                         lifetime: None,
-                        writeback_phys,
+                        fallback,
                         futex_identity,
                         private_copy: false,
                         replace: destructive_fixed,
@@ -1929,7 +1954,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     file_offset: offset,
                     ops: Arc::clone(ops),
                     lifetime: None,
-                    writeback_phys: None,
+                    fallback: false,
                     futex_identity: None,
                     private_copy: true,
                     replace: destructive_fixed,

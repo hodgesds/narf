@@ -14,7 +14,7 @@
 //! retains Linux's immediate `EAGAIN`/`ENOMSG` behavior.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 #[cfg(feature = "kernel-test")]
@@ -23,6 +23,7 @@ use core::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use core::task::Waker;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbQueue;
 use narf_memory::kmem::charge_first;
 use narf_memory::KernelCharge;
 
@@ -4215,7 +4216,7 @@ pub fn sys_semctl(ctx: &mut dyn TrapContext) {
 struct MsgQueue {
     removed: bool,
     key: u32,
-    msgs: VecDeque<QueuedMessage>,
+    msgs: TcbQueue<QueuedMessage>,
     uid: u32,
     gid: u32,
     cuid: u32,
@@ -4531,7 +4532,7 @@ pub fn sys_msgget(ctx: &mut dyn TrapContext) {
         let queue = Arc::try_new(IrqSafeSpinLock::new(MsgQueue {
             removed: false,
             key,
-            msgs: VecDeque::new(),
+            msgs: TcbQueue::new(),
             uid,
             gid,
             cuid: uid,
@@ -4716,7 +4717,7 @@ pub fn sys_msgsnd(ctx: &mut dyn TrapContext) {
                     );
                 }
                 Ok(false)
-            } else if q.msgs.try_reserve(1).is_err() {
+            } else if q.msgs.try_reserve_one().is_err() {
                 Err(ENOMEM)
             } else {
                 q.msgs.push_back(QueuedMessage {

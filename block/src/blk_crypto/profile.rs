@@ -33,6 +33,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::task::{Poll, Waker};
 use narf_lib::tcb_arena::{TcbDeque, TcbVec};
+use narf_lib::tcb_map::TcbChunks;
 
 use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
 
@@ -114,7 +115,7 @@ struct Slots {
     /// Idle slots, least recently used first.
     idle: TcbDeque<u32>,
     /// Requests waiting for a slot to go idle.
-    waiters: TcbVec<Waker>,
+    waiters: TcbChunks<Waker>,
 }
 
 /// `struct blk_crypto_profile`.
@@ -178,7 +179,7 @@ impl CryptoProfile {
                     }
                     idle
                 },
-                waiters: TcbVec::new(),
+                waiters: TcbChunks::new(),
             }),
         })
     }

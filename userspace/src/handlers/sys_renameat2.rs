@@ -7,8 +7,9 @@ use super::*;
 
 /// `renameat2(olddirfd, old, newdirfd, new, flags)` — rename with
 /// RENAME_NOREPLACE (fail if the destination exists) or RENAME_EXCHANGE
-/// (atomically swap two names; needs a backend `DirOps::rename_to` that
-/// implements it, EINVAL otherwise). RENAME_WHITEOUT isn't supported (EINVAL).
+/// (atomically swap two names) or RENAME_WHITEOUT (leave the character device
+/// 0/0 under the old name), alone or with RENAME_NOREPLACE. A filesystem that
+/// cannot do what a flag asks answers EINVAL.
 ///
 /// Both dirfds are honoured. They were previously treated as AT_FDCWD, which
 /// silently resolved a relative path against the CWD — the same defect
@@ -39,12 +40,6 @@ pub(crate) fn sys_renameat2(ctx: &mut dyn TrapContext) {
     if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT) != 0
         || ((flags & (RENAME_NOREPLACE | RENAME_WHITEOUT) != 0) && (flags & RENAME_EXCHANGE != 0))
     {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    if flags & RENAME_WHITEOUT != 0 {
-        // No NARF filesystem can create a whiteout; Linux answers a flag the
-        // backend does not implement with EINVAL.
         ctx.set_return(errno_ret(EINVAL));
         return;
     }

@@ -1115,8 +1115,9 @@ pub(crate) fn deferred_registrations() -> u64 {
 
 /// Keep `held` until DRM card `card`'s engine completes all of `tickets`.
 pub fn defer_until(card: u32, tickets: Vec<u64>, held: Held) {
-    let mut deferred = DEFERRED.lock();
-    deferred.push((card, tickets.into_iter().collect(), held));
+    let tickets = tickets.into_iter().collect();
+    let mut deferred = crate::tcb_map::lock_with_room(&DEFERRED, 1).expect("deferred frees");
+    deferred.push((card, tickets, held));
     DEFERRED_REGISTRATIONS.fetch_add(1, core::sync::atomic::Ordering::Release);
 }
 
@@ -1242,18 +1243,28 @@ pub fn retire(card: u32, done: &dyn Fn(u64) -> bool) {
     // A completion query may itself reap a native ring and re-enter retire.
     // Sample it outside DEFERRED, then revalidate the immutable tickets under
     // the lock. Newly queued holds are released only for sampled completions.
-    let mut tickets: Vec<u64> = DEFERRED
-        .lock()
-        .iter()
-        .filter(|entry| entry.0 == card)
-        .flat_map(|entry| entry.1.iter().copied())
-        .collect();
+    let of_card = |entry: &&(u32, narf_lib::tcb_arena::TcbVec<u64>, Held)| entry.0 == card;
+    let mut tickets = narf_lib::sync::snapshot_pre_reserved(
+        || DEFERRED.lock(),
+        |all| all.iter().filter(of_card).map(|entry| entry.1.len()).sum(),
+        |all, tickets: &mut Vec<u64>| {
+            tickets.extend(
+                all.iter()
+                    .filter(of_card)
+                    .flat_map(|entry| entry.1.iter().copied()),
+            );
+        },
+    );
     tickets.sort_unstable();
     tickets.dedup();
     let completed: Vec<_> = tickets.into_iter().filter(|&ticket| done(ticket)).collect();
-    let freed: Vec<Held> = {
+    // Room for all that wait now. One registered later whose jobs were done
+    // when sampled may find none left: it takes another round.
+    let mut again = true;
+    while again {
+        let mut freed: Vec<Held> = Vec::with_capacity(self::deferred(card).max(1));
         let mut deferred = DEFERRED.lock();
-        let mut freed = Vec::new();
+        again = false;
         let mut i = 0;
         while i < deferred.len() {
             if deferred[i].0 == card
@@ -1262,15 +1273,19 @@ pub fn retire(card: u32, done: &dyn Fn(u64) -> bool) {
                     .iter()
                     .all(|t| completed.binary_search(t).is_ok())
             {
+                if freed.len() == freed.capacity() {
+                    again = true;
+                    break;
+                }
                 freed.push(deferred.swap_remove(i).2);
             } else {
                 i += 1;
             }
         }
-        freed
-    };
-    // Dropped outside the lock: freeing memory can be slow.
-    drop(freed);
+        // Dropped outside the lock: freeing memory can be slow.
+        drop(deferred);
+        drop(freed);
+    }
 }
 
 /// How many deferred frees card `card` has outstanding.
@@ -1556,17 +1571,13 @@ async fn dispatch_on(
         narf_lib::tcb_arena::TcbArc<crate::drm::syncobj::SyncObjCore>,
         u64,
     )> = {
+        let mut out = Vec::with_capacity(submission.out_syncobjs.len());
         let table = open.syncobjs.lock();
-        submission
-            .out_syncobjs
-            .iter()
-            .map(|p| {
-                table
-                    .get(p.handle)
-                    .map(|o| (o.core().clone(), p.point))
-                    .map_err(|_| FsError::InvalidData)
-            })
-            .collect::<Result<_, _>>()?
+        for p in &submission.out_syncobjs {
+            let core = table.get(p.handle).map_err(|_| FsError::InvalidData)?;
+            out.push((core.core().clone(), p.point));
+        }
+        out
     };
     // amdgpu_cs_p2_syncobj_in / _timeline_wait: drm_syncobj_find_fence,
     // waiting up to 5 s for an unsubmitted point under WAIT_FOR_SUBMIT.
@@ -1914,9 +1925,7 @@ fn fence_to_handle(
     const EOPNOTSUPP: i64 = 95;
     match what {
         uapi::AMDGPU_FENCE_TO_HANDLE_GET_SYNCOBJ => {
-            let handle = open
-                .syncobjs
-                .lock()
+            let handle = crate::drm::syncobj_ioctl::lock_with_room(open.syncobjs)?
                 .create_with_fence(fence)
                 .map_err(|_| FsError::OutOfMemory)?;
             report(handle)?;

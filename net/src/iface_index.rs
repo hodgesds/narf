@@ -14,10 +14,10 @@
 
 use crate::tcb_map::TcbMap;
 use alloc::string::String;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbSet;
 
 use super::{
     snapshot, NetIfaceEntry, NetIfaceSnapshot, Reserved, IFACES, LOOPBACK_IFINDEX,
@@ -170,27 +170,28 @@ static NEXT_IFINDEX: IrqSafeSpinLock<TcbMap<u64, u32>> = IrqSafeSpinLock::new(Tc
 static REGISTRY_IFINDEX: IrqSafeSpinLock<TcbMap<String, u32>> = IrqSafeSpinLock::new(TcbMap::new());
 
 /// `net->dev_by_index` of namespace `net_ns_id`: the numbers that are in use there,
-/// those that are kept for a device on its way among them.
-fn numbers_in(entries: &[NetIfaceEntry], reserved: &[Reserved], net_ns_id: u64) -> Vec<u32> {
+/// those that are kept for a device on its way among them. A tree, as Linux has an
+/// xarray: the locks of the device table are held, and a namespace has as many
+/// devices as programs make.
+fn numbers_in(entries: &[NetIfaceEntry], reserved: &[Reserved], net_ns_id: u64) -> TcbSet<u32> {
     let of_entry = |entry: &NetIfaceEntry| (entry.net_ns_id == net_ns_id).then_some(entry.ifindex);
-    let mut numbers = alloc::vec![LOOPBACK_IFINDEX];
+    let mut numbers = TcbSet::from_iter([LOOPBACK_IFINDEX]);
     numbers.extend(entries.iter().filter_map(of_entry));
     numbers.extend(RETIRED.lock().iter().filter_map(of_entry));
     let kept = |held: &&Reserved| held.net_ns_id == net_ns_id;
     numbers.extend(reserved.iter().filter(kept).filter_map(|held| held.ifindex));
     if net_ns_id == 0 {
-        numbers.extend(REGISTRY_IFINDEX.lock().values());
+        numbers.extend(REGISTRY_IFINDEX.lock().values().copied());
     }
     numbers
 }
 
 /// `xa_alloc_cyclic` with `xa_limit_31b`: the lowest number from `next` on that is
 /// not in `used`, else the lowest one after that of `lo`.
-fn next_free(mut used: Vec<u32>, next: u32) -> u32 {
-    used.sort_unstable();
+fn next_free(used: &TcbSet<u32>, next: u32) -> u32 {
     let free_from = |from: u32| {
         let mut free = from;
-        for number in &used[used.partition_point(|number| *number < from)..] {
+        for number in used.range(from..) {
             if *number > free {
                 break;
             }
@@ -228,7 +229,7 @@ pub(super) fn dev_index_reserve(
     }
     let mut namespaces = NEXT_IFINDEX.lock();
     let next = namespaces.entry(net_ns_id).or_insert(LOOPBACK_IFINDEX + 1);
-    let ifindex = next_free(used, *next);
+    let ifindex = next_free(&used, *next);
     *next = ifindex + 1;
     Ok(ifindex)
 }
@@ -499,7 +500,7 @@ mod tests {
             (&[1], last, last),
         ];
         for (used, next, want) in cases {
-            if next_free(used.to_vec(), next) != want {
+            if next_free(&used.iter().copied().collect(), next) != want {
                 return TestResult::Fail("a wrong number for the next device");
             }
         }

@@ -14,13 +14,13 @@ pub(crate) mod syscalls;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::future::poll_fn;
 use core::sync::atomic::Ordering;
 use core::task::{Poll, Waker};
 
 use narf_filesystem::{FileOps, HeldInode};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 use narf_memory::KernelCharge;
 
 use super::group::{Group, Put, Queue, Queued};
@@ -320,7 +320,7 @@ pub(crate) struct Listener {
     user_ns: Arc<crate::namespaces::UserNamespace>,
     pub(crate) queue: Queue<Record>,
     /// `access_list`: the permission events that were read and not answered.
-    unanswered: IrqSafeSpinLock<Vec<Arc<Permission>>>,
+    unanswered: IrqSafeSpinLock<TcbChunks<Arc<Permission>>>,
 }
 
 const FAN_ALLOW: u32 = 0x01;

@@ -359,7 +359,11 @@ impl PidNamespace {
         }
         // Pairs with the one in `PreparedPidClone::is_closed`.
         fence(Ordering::SeqCst);
-        self.outer_to_inner.lock().keys().copied().collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.outer_to_inner.lock(),
+            |pids| pids.len(),
+            |pids, out| out.extend(pids.keys().copied()),
+        )
     }
 
     /// Sleep until no pid is left but those in `own`. At once if there is no stack
