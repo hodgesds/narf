@@ -699,7 +699,7 @@ pub(crate) fn insert_permanent(iface_name: &str, ip: [u8; 4], mac: [u8; 6]) {
     };
     map.insert(ip, entry);
     drop(g);
-    crate::route::gateway_changed(iface_name, ip);
+    crate::route::gateway_changed(iface_name, ip.into());
 }
 
 /// `neigh_flush_dev`: the device forgets its neighbours and the packets that wait for
