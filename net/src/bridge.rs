@@ -1430,8 +1430,11 @@ pub(crate) fn gc_pass(now_ns: u64) -> Option<u64> {
         }
         let wait = fdb.age(now, hold_ms, aged).max(LEAST_MS);
         let mut bridges = BRIDGES.lock();
-        let bridge = bridges.iter_mut().find(|b| b.id == id);
-        // One that went down meanwhile waits no more.
+        // One that went down meanwhile waits no more, and one that has another ageing time by
+        // now looks again at once.
+        let bridge = bridges
+            .iter_mut()
+            .find(|b| b.id == id && b.hold_time() == hold_ms);
         if let Some(due) = bridge.and_then(|b| b.gc_due.as_mut()) {
             *due = now + wait;
         }
