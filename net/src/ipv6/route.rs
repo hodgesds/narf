@@ -624,6 +624,9 @@ pub(crate) fn neighbours_failed(mut failed: Vec<super::ndp::FailedNeigh>) {
         return;
     }
     failed.sort_unstable();
+    for (net_ns_id, iface, router) in &failed {
+        crate::route::via6::neighbour_changed(*net_ns_id, iface, router);
+    }
     let has_failed = |net_ns_id: u64, iface: &str, ip: &[u8; 16]| {
         failed
             .binary_search_by(|(ns, name, addr)| {
@@ -649,6 +652,7 @@ pub(crate) fn neighbours_failed(mut failed: Vec<super::ndp::FailedNeigh>) {
 /// The neighbour `gateway` has an address: routes through it are as good as
 /// others again.
 pub(crate) fn neighbour_answered(net_ns_id: u64, iface: &str, gateway: &[u8; 16]) {
+    crate::route::via6::neighbour_changed(net_ns_id, iface, gateway);
     if !SILENT.load(Ordering::Acquire) {
         return;
     }

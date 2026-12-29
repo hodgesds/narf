@@ -755,13 +755,13 @@ fn build_newroute(alias: &crate::route::FibAlias, ifindex: u32, seq: u32, pid: u
     if let Some(nh) = &alias.nh {
         via_nexthop::push(&mut body, nh);
     } else if !alias.hops.is_empty() {
-        multipath::push4(&mut body, &alias.hops);
+        multipath::push4(&mut body, route.net_ns_id, &alias.hops);
     } else {
         if ifindex != 0 {
             push_rtattr(&mut body, RTA_OIF, &ifindex.to_le_bytes());
         }
         if let Some(gateway) = route.gateway {
-            push_rtattr(&mut body, RTA_GATEWAY, &gateway.0);
+            next_hop::push_gateway4(&mut body, route.net_ns_id, gateway.0);
         }
     }
     if route.metric != 0 {
@@ -855,6 +855,7 @@ fn build_route_v6(node: &Node6<'_>, seq: u32, pid: u32) -> Vec<u8> {
             weight: hop.weight,
             ifindex: hop.ifindex,
             gateway: hop.route.gateway.as_ref().map(|gateway| &gateway[..]),
+            via: None,
         });
         multipath::push(&mut body, shown);
     }
@@ -1591,6 +1592,7 @@ fn build_get_in(
 /// The route `ip_route_output_key_hash_rcu` produces for an RTM_GETROUTE
 /// query, as `rt_fill_info` reports it.
 struct ClonedRoute {
+    net_ns_id: u64,
     dst: [u8; 4],
     /// RTA_SRC when the query named one; then no RTA_PREFSRC is reported.
     src: Option<[u8; 4]>,
@@ -1705,6 +1707,7 @@ fn getroute(
         .filter(|_| by.uid != NO_USER)
         .map(|nets| nets.uid_to_user(by.uid));
     let shown = ClonedRoute {
+        net_ns_id,
         dst: dst.0,
         src,
         prefsrc: src.unwrap_or([0; 4]),
@@ -1774,7 +1777,7 @@ fn getroute(
 /// `rt_fill_info` for an output route: rtm_dst_len 32, RTPROT_UNSPEC,
 /// RT_SCOPE_UNIVERSE, RTM_F_CLONED; RTA_TABLE, RTA_DST, [RTA_SRC], RTA_OIF,
 /// RTA_PREFSRC (unless the query fixed the source, or for an input route),
-/// [RTA_GATEWAY], [RTA_MARK], [RTA_UID], [RTA_IIF] and RTA_CACHEINFO, in that
+/// [RTA_GATEWAY or RTA_VIA], [RTA_MARK], [RTA_UID], [RTA_IIF] and RTA_CACHEINFO, in that
 /// order.
 fn build_cloned_route(route: &ClonedRoute, seq: u32, pid: u32) -> Vec<u8> {
     const RTA_CACHEINFO: u16 = 12;
@@ -1799,7 +1802,7 @@ fn build_cloned_route(route: &ClonedRoute, seq: u32, pid: u32) -> Vec<u8> {
         push_rtattr(&mut body, RTA_PREFSRC, &route.prefsrc);
     }
     if let Some(gateway) = route.gateway {
-        push_rtattr(&mut body, RTA_GATEWAY, &gateway);
+        next_hop::push_gateway4(&mut body, route.net_ns_id, gateway);
     }
     const RTA_MARK: u16 = 16;
     const RTA_UID: u16 = 25;
@@ -3828,6 +3831,9 @@ fn apply_mutation(
             }
             if family == AF_INET {
                 check_rtmsg4(request, prefix_len, msg)?;
+            } else if find_attr(request, 12, next_hop::RTA_VIA).is_some() {
+                *msg = Some("IPv6 does not support RTA_VIA attribute");
+                return Err(EINVAL);
             }
             let table = if let Some(raw) = find_attr(request, 12, RTA_TABLE) {
                 if raw.len() != 4 {
@@ -4007,14 +4013,13 @@ fn apply_mutation(
             // `rtm_to_fib_config` + `fib_check_nh`: a zero RTA_GATEWAY is no
             // gateway (NetworkManager sends 0.0.0.0 on its prefix routes),
             // so the route is on-link and dumps without `via`.
-            let gateway: Option<[u8; 4]> = match find_attr(request, 12, RTA_GATEWAY) {
-                Some(raw) if raw.len() == 4 => {
-                    let gw: [u8; 4] = raw.try_into().map_err(|_| EINVAL)?;
-                    (gw != [0; 4]).then_some(gw)
-                }
-                Some(_) => return Err(EINVAL),
-                None => None,
-            };
+            let gateway = next_hop::gateway4(
+                authority.net_ns_id,
+                find_attr(request, 12, RTA_GATEWAY),
+                find_attr(request, 12, next_hop::RTA_VIA),
+                hdr.msg_type != RTM_DELROUTE,
+                msg,
+            )?;
             let given_metric = match find_attr(request, 12, RTA_PRIORITY) {
                 Some(raw) if raw.len() == 4 => {
                     Some(u32::from_ne_bytes(raw.try_into().map_err(|_| EINVAL)?))

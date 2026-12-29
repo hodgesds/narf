@@ -12,7 +12,8 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::{
-    key, lookup_raw, table_lookup, Fib, FibAlias, Flow4, Route, Scope, ROUTE_TABLE, TABLE_MAIN,
+    key, lookup_raw, table_lookup, via6, Fib, FibAlias, Flow4, Route, Scope, ROUTE_TABLE,
+    TABLE_MAIN,
 };
 use crate::arp_cache;
 use crate::iface::NetIfaceSnapshot;
@@ -26,8 +27,17 @@ static SEVERAL_DEFAULTS: AtomicBool = AtomicBool::new(false);
 /// Whether the gateway of `alias` has left all questions for its address
 /// unanswered (NUD_FAILED). Lock order: the routes, then the neighbours.
 fn is_silent(alias: &FibAlias) -> bool {
+    let net_ns_id = alias.route.net_ns_id;
     alias.with_first(|iface, gateway| {
-        gateway.is_some_and(|gateway| arp_cache::resolution_failed(iface, gateway.0))
+        let Some(gateway) = gateway else {
+            return false;
+        };
+        match via6::router_of(net_ns_id, gateway.0) {
+            Some(router) => {
+                via6::state(net_ns_id, iface, &router) == Some(crate::ipv6::ndp::NeighState::Failed)
+            }
+            None => arp_cache::resolution_failed(iface, gateway.0),
+        }
     })
 }
 

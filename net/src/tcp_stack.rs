@@ -139,6 +139,16 @@ pub fn neigh_output_on(
     len: usize,
     cont: arp_cache::NeighCont,
 ) {
+    if let Some(router) = crate::route::via6::router_of(net_ns_id, nexthop) {
+        // `ip_neigh_gw6`.
+        match crate::ipv6::addrs::pick_source_in(net_ns_id, iface_name, &router) {
+            Some(source) => {
+                crate::ipv6_stack::neigh_output6(net_ns_id, iface_name, source, router, len, cont)
+            }
+            None => cont(None),
+        }
+        return;
+    }
     if let Some(mac) = arp_cache::lookup(iface_name, nexthop) {
         cont(Some(mac));
         return;
@@ -171,6 +181,11 @@ pub fn neigh_start_in(net_ns_id: u64, nexthop: [u8; 4]) -> Option<[u8; 6]> {
 pub fn neigh_start_on(net_ns_id: u64, iface_name: &str, nexthop: [u8; 4]) -> Option<[u8; 6]> {
     if let Some(mac) = arp_cache::lookup(iface_name, nexthop) {
         return Some(mac);
+    }
+    if let Some(router) = crate::route::via6::router_of(net_ns_id, nexthop) {
+        let source = crate::ipv6::addrs::pick_source_in(net_ns_id, iface_name, &router)?;
+        crate::ipv6_stack::start_neighbor_resolution(net_ns_id, iface_name, source, router);
+        return arp_cache::lookup(iface_name, nexthop);
     }
     if arp_cache::begin_resolution(iface_name, nexthop) {
         neigh_add_timer(net_ns_id, iface_name, nexthop);

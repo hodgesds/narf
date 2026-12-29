@@ -423,6 +423,7 @@ fn single(
         iface: TcbString::new(),
         ifindex: 0,
         gateway: None,
+        stands_for: None,
         onlink: flags & RTNH_F_ONLINK != 0,
         blackhole,
         fdb,
@@ -553,6 +554,10 @@ fn with_device(
             next_hop::check4(net_ns_id, TABLE_MAIN, universe, gateway, oif, onlink, msg)?
         }
     };
+    if let Some(router) = info.gateway6() {
+        let ip = crate::route::via6::gateway_for(net_ns_id, router)?;
+        info.stands_for = Some(ip);
+    }
     info.iface = iface.into();
     info.ifindex = dev.ifindex;
     Ok(config)

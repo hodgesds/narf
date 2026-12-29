@@ -7,11 +7,17 @@
 //! and the device it is reached through (`fib_check_nh`, `fib6_nh_init`).
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use narf_lib::errno;
 
-use super::{EINVAL, ENETUNREACH, ENODEV, RTN_LOCAL, RTN_UNICAST};
-use crate::route::{default_kind, refusal, Scope};
+use super::{
+    push_rtattr, AF_INET, AF_INET6, EINVAL, ENETUNREACH, ENODEV, ESRCH, RTA_GATEWAY, RTN_LOCAL,
+    RTN_UNICAST,
+};
+use crate::ipv4::Ipv4Addr;
+use crate::nexthop::Gateway;
+use crate::route::{default_kind, refusal, via6, Scope};
 
 const ENETDOWN: i32 = errno::ENETDOWN as i32;
 
@@ -25,14 +31,92 @@ pub(super) fn wants_onlink(request: &[u8]) -> bool {
     flags.is_some_and(|raw| u32::from_ne_bytes(raw) & RTNH_F_ONLINK != 0)
 }
 
+/// The gateway of a next hop with the family of that.
+pub(super) const RTA_VIA: u16 = 18;
+
 /// Whether a route request has a next hop that there is no support for: a tunnel
-/// (RTA_ENCAP_TYPE) or a gateway of the other family (RTA_VIA).
+/// (RTA_ENCAP_TYPE).
 pub(super) fn unsupported(request: &[u8]) -> bool {
-    const RTA_VIA: u16 = 18;
     const RTA_ENCAP_TYPE: u16 = 21;
-    [RTA_VIA, RTA_ENCAP_TYPE]
-        .iter()
-        .any(|kind| super::find_attr(request, 12, *kind).is_some())
+    super::find_attr(request, 12, RTA_ENCAP_TYPE).is_some()
+}
+
+/// `fib_gw_from_via`: the router in the value of RTA_VIA (`struct rtvia`).
+fn router_of_via(raw: &[u8], msg: &mut Option<&'static str>) -> Result<Gateway, i32> {
+    let mut refuse = |text: &'static str| {
+        *msg = Some(text);
+        Err(EINVAL)
+    };
+    let Some((family, ip)) = raw.split_first_chunk::<2>() else {
+        return refuse("Invalid attribute length for RTA_VIA");
+    };
+    let family = u16::from_ne_bytes(*family);
+    if family == u16::from(AF_INET) {
+        match <[u8; 4]>::try_from(ip) {
+            Ok(ip) => Ok(Gateway::V4(Ipv4Addr(ip))),
+            Err(_) => refuse("Invalid IPv4 address in RTA_VIA"),
+        }
+    } else if family == u16::from(AF_INET6) {
+        match <[u8; 16]>::try_from(ip) {
+            Ok(ip) => Ok(Gateway::V6(ip)),
+            Err(_) => refuse("Invalid IPv6 address in RTA_VIA"),
+        }
+    } else {
+        refuse("Unsupported address family in RTA_VIA")
+    }
+}
+
+/// What an IPv4 route through the next hop with these values of RTA_GATEWAY and RTA_VIA
+/// has as its gateway ([`via6`]). `ESRCH` for a router with an IPv6 address that no
+/// route has, unless the request `adds` one.
+pub(super) fn gateway4(
+    net_ns_id: u64,
+    gateway: Option<&[u8]>,
+    via: Option<&[u8]>,
+    adds: bool,
+    msg: &mut Option<&'static str>,
+) -> Result<Option<[u8; 4]>, i32> {
+    if gateway.is_some() && via.is_some() {
+        *msg = Some("Nexthop configuration can not contain both GATEWAY and VIA");
+        return Err(EINVAL);
+    }
+    let ip: [u8; 4] = match (gateway, via) {
+        (None, None) => return Ok(None),
+        (Some(raw), _) => raw.try_into().map_err(|_| EINVAL)?,
+        (None, Some(raw)) => match router_of_via(raw, msg)? {
+            Gateway::V4(ip) => ip.0,
+            Gateway::V6(router) if adds => {
+                return via6::gateway_for(net_ns_id, router).map(|ip| Some(ip.0));
+            }
+            Gateway::V6(router) => {
+                let known = via6::gateway_of(net_ns_id, &router);
+                return known.map(|ip| Some(ip.0)).ok_or(ESRCH);
+            }
+        },
+    };
+    if via6::router_of(net_ns_id, ip).is_some() {
+        // No host has this address.
+        *msg = Some("Nexthop has invalid gateway");
+        return Err(ENETUNREACH);
+    }
+    Ok(Some(ip).filter(|ip| *ip != [0; 4]))
+}
+
+/// `fib_nexthop_info`: add the gateway of an IPv4 next hop to the message `body`, one
+/// with an IPv6 address as RTA_VIA.
+pub(super) fn push_gateway4(body: &mut Vec<u8>, net_ns_id: u64, gateway: [u8; 4]) {
+    match via6::router_of(net_ns_id, gateway) {
+        Some(router) => push_via(body, &router),
+        None => push_rtattr(body, RTA_GATEWAY, &gateway),
+    }
+}
+
+/// RTA_VIA with the IPv6 address `router`.
+pub(super) fn push_via(body: &mut Vec<u8>, router: &[u8; 16]) {
+    let mut via = [0; 18];
+    via[..2].copy_from_slice(&u16::from(AF_INET6).to_ne_bytes());
+    via[2..].copy_from_slice(router);
+    push_rtattr(body, RTA_VIA, &via);
 }
 
 /// `fib_valid_prefsrc`: the source that a new IPv4 route prefers is an address of
@@ -143,6 +227,10 @@ pub(super) fn check4(
     };
     if scope == Scope::Host {
         return refuse("Route with host scope can not have a gateway", EINVAL);
+    }
+    if let Some(router) = via6::router_of(net_ns_id, gateway) {
+        // `fib_check_nh_v6_gw`.
+        return check6(net_ns_id, table, Some(router), oif, onlink, msg);
     }
     // `fib_check_nh_v4_gw`.
     if onlink {

@@ -20,7 +20,7 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use narf_lib::errno::{EEXIST, EINVAL, ENOENT, ENOMEM, EOPNOTSUPP};
+use narf_lib::errno::{EEXIST, EINVAL, ENOENT, ENOMEM};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{TcbArc, TcbString, TcbVec};
 
@@ -54,6 +54,9 @@ pub(crate) struct Info {
     /// when the device leaves the namespace.
     pub(crate) ifindex: u32,
     pub(crate) gateway: Option<Gateway>,
+    /// What an IPv4 route has as its gateway if that has an IPv6 address
+    /// ([`crate::route::via6`]).
+    pub(crate) stands_for: Option<Ipv4Addr>,
     /// RTNH_F_ONLINK.
     pub(crate) onlink: bool,
     /// `reject_nh`: packets that come here are dropped.
@@ -79,9 +82,10 @@ impl Info {
 
     fn answers4(&self) -> bool {
         use crate::arp_cache::{entry_state, ArpState};
-        let state = self
-            .gateway4()
-            .and_then(|router| entry_state(&self.iface, router.0));
+        let Some(Gateway::V4(router)) = self.gateway else {
+            return true;
+        };
+        let state = entry_state(&self.iface, router.0);
         !matches!(state, Some(ArpState::Incomplete | ArpState::Failed))
     }
 
@@ -115,7 +119,7 @@ impl Info {
     pub(crate) fn gateway4(&self) -> Option<Ipv4Addr> {
         match self.gateway {
             Some(Gateway::V4(ip)) => Some(ip),
-            _ => None,
+            _ => self.stands_for,
         }
     }
 
@@ -384,11 +388,6 @@ impl Shape {
         // `nexthop_check_scope`.
         if first.onlink && scope != Scope::Universe {
             return Err(invalid("Scope mismatch with nexthop"));
-        }
-        // LINUX-GAP: IPv4 packets go to no router with an IPv6 address (RTA_VIA).
-        if self.infos().any(|info| info.gateway6().is_some()) {
-            let text = "IPv4 routes through an IPv6 gateway are not supported";
-            return Err((EOPNOTSUPP as i32, text));
         }
         Ok(())
     }
@@ -1036,6 +1035,17 @@ pub(crate) fn list_from(net_ns_id: u64, from: usize) -> (Vec<Shown>, u32) {
     };
     let shown = held.map(|(_, held)| held.shown()).collect();
     (shown, objects.generation)
+}
+
+/// [`Info::stands_for`] of all objects of namespace `net_ns_id`.
+pub(crate) fn routers_in(net_ns_id: u64) -> Vec<Ipv4Addr> {
+    let objects = OBJECTS.of(net_ns_id);
+    let objects = objects.lock();
+    let of = |held: &Held| match &*held.nh.shape.lock() {
+        Shape::Single(info) => info.stands_for,
+        Shape::Group(_) => None,
+    };
+    objects.by_id.values().filter_map(of).collect()
 }
 
 /// The first group with buckets that has a number from `from` on.

@@ -51,7 +51,13 @@ pub(super) fn named(
         let value = find_attr(request, 12, kind);
         value.is_some_and(|value| v6 || value.iter().any(|byte| *byte != 0))
     };
-    let others = [RTA_OIF, RTA_GATEWAY, multipath::RTA_MULTIPATH, RTA_ENCAP];
+    let others = [
+        RTA_OIF,
+        RTA_GATEWAY,
+        next_hop::RTA_VIA,
+        multipath::RTA_MULTIPATH,
+        RTA_ENCAP,
+    ];
     if (v6 || id != 0) && others.into_iter().any(has) {
         *msg = Some("Nexthop specification and nexthop id are mutually exclusive");
         return Err(EINVAL);
@@ -159,18 +165,23 @@ pub(super) fn push(body: &mut Vec<u8>, nh: &Nexthop) {
     if !nexthop_compat_mode(nh.net_ns_id) {
         return;
     }
+    let v6 = body[0] == AF_INET6;
     // To IPv4 a group of one is no route with several next hops.
-    let several = body[0] == AF_INET6 || shape.infos().nth(1).is_some();
+    let several = v6 || shape.infos().nth(1).is_some();
     match &shape {
         Shape::Group(group) if several => {
             if group.members.len() > HOPS {
                 return;
             }
-            let hops = group.members.iter().map(|member| multipath::Shown {
-                flags: flags_of(&member.info),
-                weight: member.weight,
-                ifindex: member.info.ifindex,
-                gateway: member.info.router(),
+            let hops = group.members.iter().map(|member| {
+                let (gateway, via) = router_of(&member.info, v6);
+                multipath::Shown {
+                    flags: flags_of(&member.info),
+                    weight: member.weight,
+                    ifindex: member.info.ifindex,
+                    gateway,
+                    via,
+                }
             });
             multipath::push(body, hops);
         }
@@ -181,10 +192,23 @@ pub(super) fn push(body: &mut Vec<u8>, nh: &Nexthop) {
             let flags = u32::from(flags_of(info));
             body[8..12].copy_from_slice(&flags.to_ne_bytes());
             push_rtattr(body, RTA_OIF, &info.ifindex.to_ne_bytes());
-            if let Some(router) = info.router() {
-                push_rtattr(body, RTA_GATEWAY, router);
+            let (gateway, via) = router_of(info, v6);
+            if let Some(gateway) = gateway {
+                push_rtattr(body, RTA_GATEWAY, gateway);
+            }
+            if let Some(router) = via {
+                next_hop::push_via(body, &router);
             }
         }
+    }
+}
+
+/// The values of RTA_GATEWAY and RTA_VIA for a next hop of a route, which is an IPv6 one
+/// if `v6` is set (`fib_nexthop_info`).
+fn router_of(info: &Info, v6: bool) -> (Option<&[u8]>, Option<[u8; 16]>) {
+    match info.gateway6().filter(|_| !v6) {
+        Some(router) => (None, Some(router)),
+        None => (info.router(), None),
     }
 }
 

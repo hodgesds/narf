@@ -13,7 +13,7 @@ use core::ops::{Deref, DerefMut};
 
 use narf_lib::sysctl::ipv4::ignores_routes_with_linkdown;
 
-use super::{iface_src_for, key, FibAlias, Flow4, ROUTE_TABLE};
+use super::{iface_src_for, key, via6, FibAlias, Flow4, ROUTE_TABLE};
 use crate::arp_cache::{self, ArpState};
 use crate::ipv4::Ipv4Addr;
 
@@ -80,7 +80,13 @@ impl Hop {
     }
 
     /// `fib_good_nh`: the neighbour is not one that has no answer so far.
-    fn answers(&self) -> bool {
+    fn answers(&self, net_ns_id: u64) -> bool {
+        use crate::ipv6::ndp::NeighState;
+        let ip = self.gateway.map(|gateway| gateway.0);
+        if let Some(router) = ip.and_then(|ip| via6::router_of(net_ns_id, ip)) {
+            let state = via6::state(net_ns_id, &self.iface, &router);
+            return !matches!(state, Some(NeighState::Incomplete | NeighState::Failed));
+        }
         let state = self
             .gateway
             .and_then(|gateway| arp_cache::entry_state(&self.iface, gateway.0));
@@ -174,7 +180,7 @@ impl FibAlias {
         let mut best: Option<(usize, u8)> = None;
         for (at, hop) in usable() {
             upto += u64::from(hop.weight);
-            if ask && !hop.answers() {
+            if ask && !hop.answers(flow.net_ns_id) {
                 continue;
             }
             let mut score = 0;

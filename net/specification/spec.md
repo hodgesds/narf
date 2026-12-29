@@ -1518,8 +1518,7 @@ a request without `RTA_OIF` is for the device that the gateway is reached throug
 or a delete for the first route that it names. The connected route of an address
 with a peer (`IFA_ADDRESS`) leads to the peer (`fib_add_ifaddr`), which can be a
 gateway then. The preferred source of an IPv4 route has to be an address of the
-namespace (`EINVAL`), and an encapsulation or `RTA_VIA` is `EOPNOTSUPP`. A new IPv4
-route needs
+namespace (`EINVAL`), and an encapsulation is `EOPNOTSUPP`. A new IPv4 route needs
 `NLM_F_CREATE` (`ENOENT`) while a new address or IPv6 route does not (only an IPv6
 `NLM_F_REPLACE` of a missing route is `ENOENT`); a missing neighbor needs
 `NLM_F_CREATE` (`ENOENT`) and an existing one is `EEXIST` only under
@@ -1583,8 +1582,21 @@ compared with the first. To IPv6 the request adds one sibling for each next hop,
 each of which needs a gateway (`ip6_route_multipath_add`); if one is refused,
 those before it go again. All this needs CAP_NET_ADMIN over the namespace: a
 handle delegated for one interface neither adds, replaces nor deletes such a
-route. LINUX-GAP: tunnels (RTA_ENCAP) and gateways of the other family (RTA_VIA)
-are `EOPNOTSUPP`.
+route. LINUX-GAP: tunnels (RTA_ENCAP) are `EOPNOTSUPP`.
+
+**IPv4 routes through a router with an IPv6 address.** RTA_VIA names the router with its
+family (`fib_gw_from_via`), for the route, for one of its next hops, and in messages if
+it has an IPv6 address; RTA_GATEWAY beside it is `EINVAL`, and so is RTA_VIA for an IPv6
+route. The device and the router are checked as for an IPv6 route
+(`fib_check_nh_v6_gw`). An object with an IPv6 gateway serves IPv4 routes too. Packets
+get the hardware address of the IPv6 neighbour (`ip_neigh_gw6`), and their source address
+is one of another device if the link has none (`inet_select_addr`). `/proc/net/route`
+shows no gateway for such a route. Whoever sends a packet has its next hop as an IPv4
+address, so `route::via6` gives each such router of a namespace a number in the place of
+one, 255.0.0.1 and up, which no host has; the messages, the neighbours and the check for
+silent routers turn it into the router. A request that gives a number in use as an IPv4
+gateway is `ENETUNREACH`. When there are many, numbers that no route and no object has are
+taken back.
 
 **Who hears of a change** (`nlmsg_notify`). The messages about the routes, rules, IPv4
 addresses, namespace ids and next hop objects that a request changed have the port of
@@ -1652,8 +1664,7 @@ lookup returns has the one next hop instead. Messages have RTA_NH_ID, and with
 `net.ipv4.nexthop_compat_mode` (1, and each namespace has its own) also what the object
 says; then RTM_NEWROUTE with
 NLM_F_REPLACE tells each route through an object that was replaced, and RTM_DELROUTE
-each IPv6 one through an object that is gone. LINUX-GAP: an IPv4 route through an
-object with an IPv6 gateway is `EOPNOTSUPP`.
+each IPv6 one through an object that is gone.
 
 **Routes that refuse packets.** A route of type blackhole, unreachable or
 prohibit in either family answers a lookup with `EINVAL`, `EHOSTUNREACH` or

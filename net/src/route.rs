@@ -63,6 +63,7 @@ use crate::prefix_trie::{At, Place, PrefixTrie};
 mod hops;
 mod nexthop;
 mod object;
+pub(crate) mod via6;
 
 pub use crate::fib_rules::FibRule;
 pub use hops::HopMatch;
@@ -859,6 +860,7 @@ pub(crate) fn hops_in(net_ns_id: u64) -> usize {
 /// `fib_net_exit`: the routes and the rules go with their namespace.
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     ROUTE_TABLE.remove(net_ns_id);
+    via6::remove_namespace(net_ns_id);
 }
 
 /// Change the rules of namespace `net_ns_id`.
@@ -964,7 +966,10 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<RouteSnapshot> {
         if r.dst.prefix_len >= 32 {
             flags |= 0x0004;
         }
-        let gateway = gateway.map(|g| g.0).unwrap_or([0u8; 4]);
+        // `fib_route_seq_show`: an IPv6 one is not shown.
+        let gateway = gateway.map(|g| g.0);
+        let gateway = gateway.filter(|ip| via6::router_of(net_ns_id, *ip).is_none());
+        let gateway = gateway.unwrap_or([0u8; 4]);
         let mask = u32::to_be_bytes(prefix_to_mask(r.dst.prefix_len));
         out.push(RouteSnapshot {
             iface: if iface.is_empty() {
@@ -1351,7 +1356,18 @@ fn choose_src(route: &Route, nexthop: Ipv4Addr) -> Ipv4Addr {
         return h;
     }
 
-    iface_src_for(&route.iface, nexthop)
+    let src = iface_src_for(&route.iface, nexthop);
+    if src != Ipv4Addr::UNSPECIFIED || via6::router_of(route.net_ns_id, nexthop.0).is_none() {
+        return src;
+    }
+    // `inet_select_addr`: the link to a router with an IPv6 address may have no IPv4
+    // address, and then it is one of another device.
+    crate::iface::names_in(route.net_ns_id)
+        .iter()
+        .flat_map(|name| iface_addrs(name))
+        .map(|ia| ia.addr)
+        .find(|addr| addr.0[0] != 127)
+        .unwrap_or(src)
 }
 
 /// Select a sender address on this link for a next hop (Linux `inet_select_addr`).

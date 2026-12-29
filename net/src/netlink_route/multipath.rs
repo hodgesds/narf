@@ -32,9 +32,22 @@ struct Asked<'a> {
     /// 0 is none.
     ifindex: u32,
     gateway: Option<&'a [u8]>,
+    /// RTA_VIA, which IPv6 does not look at.
+    via: Option<&'a [u8]>,
 }
 
 impl Asked<'_> {
+    /// `fib_get_nhs`: the gateway of an IPv4 next hop, for a route that is to be made
+    /// if `adds` is set.
+    fn gateway4(
+        &self,
+        net_ns_id: u64,
+        adds: bool,
+        msg: &mut Option<&'static str>,
+    ) -> Result<Option<[u8; 4]>, i32> {
+        next_hop::gateway4(net_ns_id, self.gateway, self.via, adds, msg)
+    }
+
     fn device(&self, net_ns_id: u64) -> Result<Option<String>, i32> {
         match self.ifindex {
             0 => Ok(None),
@@ -44,13 +57,13 @@ impl Asked<'_> {
         }
     }
 
-    /// The gateway, `None` for none and for the unspecified address.
-    fn gateway<const N: usize>(&self) -> Result<Option<[u8; N]>, i32> {
+    /// The gateway of an IPv6 next hop, `None` for none and for the unspecified address.
+    fn gateway6(&self) -> Result<Option<[u8; 16]>, i32> {
         let Some(raw) = self.gateway else {
             return Ok(None);
         };
-        let gateway: [u8; N] = raw.try_into().map_err(|_| EINVAL)?;
-        Ok(Some(gateway).filter(|gateway| *gateway != [0; N]))
+        let gateway: [u8; 16] = raw.try_into().map_err(|_| EINVAL)?;
+        Ok(Some(gateway).filter(|gateway| *gateway != [0; 16]))
     }
 }
 
@@ -78,11 +91,13 @@ fn parse<'a>(mut raw: &'a [u8], msg: &mut Option<&'static str>) -> Result<Vec<As
         if hop[2] & (RTNH_F_DEAD | RTNH_F_LINKDOWN) != 0 {
             return refuse("Invalid flags for nexthop - can not contain DEAD or LINKDOWN");
         }
+        let (gateway, via) = gateway_of(&hop[RTNH_LEN..])?;
         hops.push(Asked {
             onlink: hop[2] & RTNH_F_ONLINK != 0,
             weight: u16::from(hop[3]) + 1,
             ifindex: u32::from_ne_bytes([hop[4], hop[5], hop[6], hop[7]]),
-            gateway: gateway_of(&hop[RTNH_LEN..])?,
+            gateway,
+            via,
         });
         raw = raw.get(rta_align(len)..).unwrap_or(&[]);
     }
@@ -92,13 +107,15 @@ fn parse<'a>(mut raw: &'a [u8], msg: &mut Option<&'static str>) -> Result<Vec<As
     Ok(hops)
 }
 
-/// RTA_GATEWAY among the attributes of a next hop. A tunnel (RTA_ENCAP) and a
-/// gateway of the other family (RTA_VIA) are `EOPNOTSUPP`.
-fn gateway_of(mut attrs: &[u8]) -> Result<Option<&[u8]>, i32> {
-    const RTA_VIA: u16 = 18;
+/// The values of RTA_GATEWAY and RTA_VIA.
+type Gateways<'a> = (Option<&'a [u8]>, Option<&'a [u8]>);
+
+/// RTA_GATEWAY and RTA_VIA among the attributes of a next hop. A tunnel (RTA_ENCAP) is
+/// `EOPNOTSUPP`.
+fn gateway_of(mut attrs: &[u8]) -> Result<Gateways<'_>, i32> {
     const RTA_ENCAP_TYPE: u16 = 21;
     const RTA_ENCAP: u16 = 22;
-    let mut gateway = None;
+    let (mut gateway, mut via) = (None, None);
     while let [a, b, c, d, ..] = *attrs {
         let len = usize::from(u16::from_ne_bytes([a, b]));
         let Some(value) = attrs.get(4..len) else {
@@ -106,12 +123,13 @@ fn gateway_of(mut attrs: &[u8]) -> Result<Option<&[u8]>, i32> {
         };
         match u16::from_ne_bytes([c, d]) & 0x3fff {
             RTA_GATEWAY => gateway = Some(value),
-            RTA_VIA | RTA_ENCAP_TYPE | RTA_ENCAP => return Err(EOPNOTSUPP),
+            next_hop::RTA_VIA => via = Some(value),
+            RTA_ENCAP_TYPE | RTA_ENCAP => return Err(EOPNOTSUPP),
             _ => {}
         }
         attrs = attrs.get(rta_align(len)..).unwrap_or(&[]);
     }
-    Ok(gateway)
+    Ok((gateway, via))
 }
 
 /// `fib_create_info` with RTA_MULTIPATH `raw`: add `route` with these next hops.
@@ -142,7 +160,7 @@ pub(super) fn add4(
         return Err(narf_lib::errno::ENOBUFS as i32);
     }
     for asked in &asked {
-        let gateway = asked.gateway()?;
+        let gateway = asked.gateway4(net_ns_id, true, msg)?;
         let named = asked.device(net_ns_id)?;
         if hops.is_empty() {
             if oif.is_some_and(|oif| named.as_deref() != Some(oif)) {
@@ -196,7 +214,8 @@ pub(super) fn named4(
     };
     let hops = parse(raw, msg)?;
     let named = |hop: &Asked<'_>| -> Result<HopMatch, i32> {
-        Ok((hop.device(net_ns_id)?, hop.gateway()?.map(Ipv4Addr)))
+        let gateway = hop.gateway4(net_ns_id, false, msg)?;
+        Ok((hop.device(net_ns_id)?, gateway.map(Ipv4Addr)))
     };
     hops.iter().map(named).collect()
 }
@@ -220,7 +239,7 @@ pub(super) fn add6(
     let net_ns_id = authority.net_ns_id;
     let mut entries = Vec::new();
     for asked in &parse(raw, msg)? {
-        let gateway = asked.gateway()?.or(route.gateway);
+        let gateway = asked.gateway6()?.or(route.gateway);
         if gateway.is_none() || refusal(route.kind).is_some() {
             *msg = Some("Device only routes can not be added for IPv6 using the multipath API.");
             return Err(EINVAL);
@@ -295,7 +314,7 @@ pub(super) fn delete6(
         let named = asked.device(net_ns_id)?;
         let which = crate::ipv6::route::RouteKey {
             iface: named.as_deref().or(key.iface),
-            gateway: asked.gateway()?.or(key.gateway),
+            gateway: asked.gateway6()?.or(key.gateway),
             ..*key
         };
         if !crate::ipv6::route::delete_in(net_ns_id, &which, true) {
@@ -310,7 +329,10 @@ pub(super) struct Shown<'a> {
     pub(super) flags: u8,
     pub(super) weight: u16,
     pub(super) ifindex: u32,
+    /// Of the family of the route.
     pub(super) gateway: Option<&'a [u8]>,
+    /// The IPv6 address of the router of an IPv4 route.
+    pub(super) via: Option<[u8; 16]>,
 }
 
 /// Add RTA_MULTIPATH with `hops` to the message `body`.
@@ -322,6 +344,9 @@ pub(super) fn push<'a>(body: &mut Vec<u8>, hops: impl Iterator<Item = Shown<'a>>
         if let Some(gateway) = hop.gateway {
             push_rtattr(&mut path, RTA_GATEWAY, gateway);
         }
+        if let Some(router) = &hop.via {
+            next_hop::push_via(&mut path, router);
+        }
         let len = path.len() as u16;
         path[..2].copy_from_slice(&len.to_ne_bytes());
         paths.append(&mut path);
@@ -330,7 +355,7 @@ pub(super) fn push<'a>(body: &mut Vec<u8>, hops: impl Iterator<Item = Shown<'a>>
 }
 
 /// The next hops of an IPv4 route that has several (`fib_add_multipath`).
-pub(super) fn push4(body: &mut Vec<u8>, hops: &[Hop]) {
+pub(super) fn push4(body: &mut Vec<u8>, net_ns_id: u64, hops: &[Hop]) {
     let shown = hops.iter().map(|hop| {
         let mut flags = 0;
         for (set, flag) in [
@@ -342,11 +367,14 @@ pub(super) fn push4(body: &mut Vec<u8>, hops: &[Hop]) {
                 flags |= flag;
             }
         }
+        let gateway = hop.gateway.as_ref();
+        let via = gateway.and_then(|ip| crate::route::via6::router_of(net_ns_id, ip.0));
         Shown {
             flags,
             weight: hop.weight,
             ifindex: crate::iface::ifindex_of(&hop.iface).unwrap_or(0),
-            gateway: hop.gateway.as_ref().map(|gateway| &gateway.0[..]),
+            gateway: gateway.filter(|_| via.is_none()).map(|ip| &ip.0[..]),
+            via,
         }
     });
     push(body, shown);

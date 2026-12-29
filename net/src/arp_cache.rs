@@ -239,6 +239,9 @@ pub fn lookup(iface_name: &str, ip: [u8; 4]) -> Option<[u8; 6]> {
     {
         return Some(ha);
     }
+    if let Some((net_ns_id, router)) = crate::route::via6::router_on(iface_name, ip) {
+        return crate::ipv6::ndp::neigh_lookup_in(net_ns_id, iface_name, &router);
+    }
     let now = now_ns();
     let mut g = CACHES.lock();
     let entry = get_or_create_cache(&mut g, iface_name).get_mut(&ip)?;

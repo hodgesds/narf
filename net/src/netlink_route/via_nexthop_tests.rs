@@ -141,10 +141,7 @@ fn an_ipv4_route_follows_its_object() -> TestResult {
         }
         // Where the object leads no route of it can go, or it goes elsewhere.
         let fdb = body(AF_INET, false, 1, &[(NHA_FDB, &[]), (NHA_GATEWAY, &ROUTER)]);
-        if add(NET, REPLACE, &fdb) != -EINVAL
-            || add(NET, REPLACE, &via6(1, oifs[0])) != -EOPNOTSUPP
-            || way(1).as_deref() != Some(DEVS[0])
-        {
+        if add(NET, REPLACE, &fdb) != -EINVAL || way(1).as_deref() != Some(DEVS[0]) {
             return Err("an object was replaced by one that its route cannot take");
         }
         let heard = told(|| {
@@ -231,8 +228,8 @@ fn a_route_takes_no_object_that_does_not_fit() -> TestResult {
             (with_device, -EINVAL),
             (route4(4), -EINVAL),
             (host(1), -EINVAL),
+            (host(3), -EINVAL),
             (host(10), -EINVAL),
-            (route4(3), -EOPNOTSUPP),
             (route6(77), -EINVAL),
             (route6(1), -EINVAL),
             (route6(10), -EINVAL),
@@ -552,3 +549,116 @@ fn a_sender_is_told_of_its_change() -> TestResult {
     })
 }
 kernel_test_in!("net/nexthop", a_sender_is_told_of_its_change);
+
+/// The value of RTA_VIA for the router `ip`.
+fn via(ip: &[u8]) -> Vec<u8> {
+    let family = if ip.len() == 4 { AF_INET } else { AF_INET6 };
+    let mut raw = u16::from(family).to_ne_bytes().to_vec();
+    raw.extend_from_slice(ip);
+    raw
+}
+
+/// `struct rtnexthop` out of `oif` with the attribute `kind`.
+fn hop(oif: u32, kind: u16, value: &[u8]) -> Vec<u8> {
+    let mut raw = alloc::vec![0; 8];
+    raw[4..].copy_from_slice(&oif.to_ne_bytes());
+    push_rtattr(&mut raw, kind, value);
+    let len = raw.len() as u16;
+    raw[..2].copy_from_slice(&len.to_ne_bytes());
+    raw
+}
+
+/// An IPv4 route goes through a router with an IPv6 address, which RTA_VIA or its object
+/// names (`fib_gw_from_via`, `fib_check_nh_v6_gw`). Its packets have the hardware
+/// address of that neighbour (`ip_neigh_gw6`).
+fn an_ipv4_route_has_an_ipv6_router() -> TestResult {
+    use super::next_hop::RTA_VIA;
+    const NET: u64 = 0x6e73_729f;
+    const MAC: [u8; 6] = [2, 0, 0, 0, 0, 0x66];
+    let route =
+        |attrs: &[(u16, &[u8])]| route_body(AF_INET, 24, TABLE_MAIN, RTN_UNICAST, &NEAR, attrs);
+    // The device and the next hop as those who send packets have it.
+    let way = |i: u32| {
+        let route = lookup_raw(&flow4(NET, i))?.route;
+        Some((route.iface, route.gateway?.0))
+    };
+    let has = |message: Option<&Vec<u8>>, kind: u16, value: &[u8]| {
+        let held = message.and_then(|message| find_rtattr(message, 12, kind));
+        held.as_deref() == Some(value)
+    };
+    with_devices(NET, |oifs| {
+        let oif = oifs[0].to_ne_bytes();
+        let router = via(&ROUTER6);
+        let single = route(&[(RTA_VIA, &router), (RTA_OIF, &oif)]);
+        let both = route(&[(RTA_VIA, &router), (RTA_GATEWAY, &ROUTER), (RTA_OIF, &oif)]);
+        let short = route(&[(RTA_VIA, &router[..10]), (RTA_OIF, &oif)]);
+        let nowhere = route(&[(RTA_VIA, &router)]);
+        let v6 = [(RTA_VIA, &router[..]), (RTA_OIF, &oif)];
+        let v6 = route_body(AF_INET6, 64, TABLE_MAIN, RTN_UNICAST, &NEAR6, &v6);
+        if [&both, &short, &nowhere, &v6].map(|body| new(NET, body)) != [-EINVAL; 4] {
+            return Err("a malformed router was taken");
+        }
+        if request_in(NET, RTM_DELROUTE, 0, &single) != -ESRCH {
+            return Err("a route that is not there was deleted");
+        }
+        let heard = told(|| {
+            new(NET, &single);
+        });
+        if !has(heard.last(), RTA_VIA, &router) || !has(heard.last(), RTA_OIF, &oif) {
+            return Err("an IPv6 router of an IPv4 route is not shown");
+        }
+        if heard
+            .iter()
+            .any(|m| find_rtattr(m, 12, RTA_GATEWAY).is_some())
+        {
+            return Err("an IPv6 router is shown as an IPv4 address");
+        }
+        let (dev, next_hop) = way(1).ok_or("a route through an IPv6 router leads nowhere")?;
+        let mac = || crate::arp_cache::lookup(&dev, next_hop);
+        if dev != DEVS[0] || mac().is_some() {
+            return Err("a neighbour that nobody told of has an address");
+        }
+        let neigh = Neigh {
+            iface: dev.clone(),
+            ip: ROUTER6,
+            mac: Some(MAC),
+            state: NeighState::Reachable,
+            is_router: true,
+            deadline_ns: 0,
+        };
+        ndp::neigh_upsert_in(NET, neigh);
+        if mac() != Some(MAC) {
+            return Err("packets do not go to the IPv6 router");
+        }
+        if request_in(NET, RTM_DELROUTE, 0, &single) != 0 || way(1).is_some() {
+            return Err("a route was not deleted by its IPv6 router");
+        }
+
+        // Next hops of both families.
+        let mut hops = hop(oifs[0], RTA_VIA, &router);
+        hops.extend_from_slice(&hop(oifs[1], RTA_VIA, &via(&ROUTER)));
+        let several = route(&[(RTA_MULTIPATH, &hops)]);
+        let heard = told(|| {
+            new(NET, &several);
+        });
+        let mut shown = hop(oifs[0], RTA_VIA, &router);
+        shown.extend_from_slice(&hop(oifs[1], RTA_GATEWAY, &ROUTER));
+        if !has(heard.last(), RTA_MULTIPATH, &shown) {
+            return Err("next hops of both families are not shown as such");
+        }
+        if request_in(NET, RTM_DELROUTE, 0, &several) != 0 || way(1).is_some() {
+            return Err("a route was not deleted by its next hops");
+        }
+
+        // An object with such a router.
+        if add(NET, CREATE, &via6(1, oifs[0])) != 0 || new(NET, &route4(1)) != 0 {
+            return Err("an IPv4 route took no object with an IPv6 gateway");
+        }
+        let (dev, next_hop) = way(1).ok_or("a route through its object leads nowhere")?;
+        if dev != DEVS[0] || crate::arp_cache::lookup(&dev, next_hop) != Some(MAC) {
+            return Err("a route through an object does not go to its IPv6 router");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/nexthop", an_ipv4_route_has_an_ipv6_router);
