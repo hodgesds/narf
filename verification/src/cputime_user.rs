@@ -275,10 +275,13 @@ pub(crate) fn run_process_with(
     narf_userspace::install_task_id_lookup(|| narf_scheduler::current_task_id().raw());
     narf_userspace::install_user_task_hooks();
     let pid = process.pid.raw();
-    let pending = narf_userspace::user_task::prepare_user_process_initial(
-        process,
-        narf_scheduler::TaskSpec::unthrottled(),
-    );
+    let mut spec = narf_scheduler::TaskSpec::unthrottled();
+    if fast_timer {
+        // Only this CPU gets the timer, and an idle one would take the program.
+        let here = narf_scheduler::CpuId(narf_lib::percpu::current_cpu() as u32);
+        spec.affinity = narf_scheduler::Affinity::pinned(here);
+    }
+    let pending = narf_userspace::user_task::prepare_user_process_initial(process, spec);
     let id = pending.task_id();
     narf_userspace::handlers::register_pid_task_mapping(pid, id.raw());
     if let Some(parent) = parent {
