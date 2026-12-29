@@ -424,6 +424,7 @@ fn single(
         ifindex: 0,
         gateway: None,
         stands_for: None,
+        own_gateway: false,
         onlink: flags & RTNH_F_ONLINK != 0,
         blackhole,
         fdb,
@@ -557,6 +558,10 @@ fn with_device(
     if let Some(router) = info.gateway6() {
         let ip = crate::route::via6::gateway_for(net_ns_id, router)?;
         info.stands_for = Some(ip);
+    }
+    if let Some(Gateway::V4(ip)) = info.gateway {
+        let own = crate::ifaddr::iface_addrs(&iface);
+        info.own_gateway = own.iter().any(|own| own.addr == ip);
     }
     info.iface = iface.into();
     info.ifindex = dev.ifindex;
@@ -799,6 +804,8 @@ pub(super) fn build(shown: &Shown, msg_type: u16, flags: u16, seq: u32, op_flags
                 _ if info.blackhole => 0,
                 // `nexthop_create`: nobody looks for the way to the end of a tunnel.
                 None if info.family == AF_INET && !info.fdb => RT_SCOPE_HOST,
+                // `fib_check_nh_v4_gw`: the scope of the route to it.
+                Some(_) if info.own_gateway => RT_SCOPE_HOST,
                 _ => RT_SCOPE_LINK,
             };
             let onlink = if info.onlink { RTNH_F_ONLINK } else { 0 };

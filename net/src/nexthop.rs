@@ -57,6 +57,8 @@ pub(crate) struct Info {
     /// What an IPv4 route has as its gateway if that has an IPv6 address
     /// ([`crate::route::via6`]).
     pub(crate) stands_for: Option<Ipv4Addr>,
+    /// Its IPv4 gateway was an address of the device itself when the object was made.
+    pub(crate) own_gateway: bool,
     /// RTNH_F_ONLINK.
     pub(crate) onlink: bool,
     /// `reject_nh`: packets that come here are dropped.

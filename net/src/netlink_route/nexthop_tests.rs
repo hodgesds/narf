@@ -205,6 +205,7 @@ fn an_object_needs_room_once() -> TestResult {
             ifindex: 0,
             gateway: None,
             stands_for: None,
+            own_gateway: false,
             onlink: false,
             blackhole: false,
             fdb: true,
@@ -573,4 +574,35 @@ fn an_address_behind_a_tunnel_goes_with_its_group() -> TestResult {
 kernel_test_in!(
     "net/nexthop",
     an_address_behind_a_tunnel_goes_with_its_group
+);
+
+/// An object through an address of this host is shown with the scope of the route to that,
+/// one through another host with that of the link (`fib_check_nh_v4_gw`).
+fn an_object_through_an_own_address_has_its_scope() -> TestResult {
+    const NET: u64 = 0x6e73_72a0;
+    const OWN: [u8; 4] = [10, 9, 8, 7];
+    with_devices(NET, |oifs| {
+        let oif = oifs[0].to_ne_bytes();
+        let mut address = alloc::vec![AF_INET, 24, 0, 0];
+        address.extend_from_slice(&oif);
+        push_rtattr(&mut address, IFA_LOCAL, &OWN);
+        if request_in(NET, RTM_NEWADDR, CREATE, &address) != 0 {
+            return Err("an address was refused");
+        }
+        let scope = |id: u32, gateway: &[u8; 4]| {
+            let attrs = [(NHA_OIF, &oif[..]), (NHA_GATEWAY, &gateway[..])];
+            let made = add(NET, CREATE, &body(AF_INET, false, id, &attrs));
+            let shown = get(NET, id).map(|message| message[NLMSG_HDRLEN + 1]);
+            (made, shown)
+        };
+        // RT_SCOPE_HOST, RT_SCOPE_LINK.
+        if scope(1, &OWN) != (0, Some(254)) || scope(2, &[10, 9, 8, 1]) != (0, Some(253)) {
+            return Err("an object does not have the scope of the way to its gateway");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "net/nexthop",
+    an_object_through_an_own_address_has_its_scope
 );
