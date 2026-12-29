@@ -1837,7 +1837,7 @@ fn migrate_process_threads(pid: u64, dst: &Arc<Cgroup>, pause: fn()) {
     while let Some(tid) = next_thread(pid, last) {
         last = tid;
         seen += 1;
-        if seen.is_multiple_of(STEP) {
+        if seen % STEP == 0 {
             pause();
         }
         let from = { THREAD_CGROUP.lock().get(&tid).cloned() };
