@@ -1090,10 +1090,12 @@ pub trait shmem::ShmemFile: Send + Sync {
 /// Have a page that was `away` in memory again. May sleep; no lock is held.
 pub fn shmem::bring_back(file: &dyn ShmemFile, index: u64, away: Away, tries: &mut u32)
     -> Result<bool, ShmemError>;
-/// `SHM_LOCK`; `shmem_writeout`; `shmem_partial_swap_usage`; `shmem_unuse`, a page a call.
+/// `SHM_LOCK`; `shmem_writeout`; what a file has, with its lock free between two parts;
+/// `shmem_unuse`, a page a call.
 pub fn shmem::set_stays(file: &dyn ShmemFile, stays: bool);
 pub fn shmem::write_out(file: &dyn ShmemFile, wanted: usize) -> usize;
-pub fn shmem::swap_usage(file: &dyn ShmemFile, first: u64, end: u64) -> u64;
+pub fn shmem::look_through(file: &dyn ShmemFile, first: u64, end: u64,
+    look: &mut dyn FnMut(u64, &ShmemPage));
 pub fn shmem::unuse(swap_type: u8, at: &mut UnuseAt) -> Result<bool, SwapError>;
 /// The hooks of `install_shared_frame_hooks` ask these first.
 pub fn shmem::retain_mapping(phys: u64) -> bool;
@@ -3972,7 +3974,8 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   store through any mapping is therefore in the frame before that is written. A mapping
   that has the page locked, a pin, and a use since the last look keep the page. Reading
   one back takes it out of the swap cache under the file's lock, if the file still has the
-  entry, and frees the slot. A page that cannot be read is lost, an error for each access,
+  entry, and frees the slot. A page that cannot be read, or whose slot is gone, is lost, an
+  error for each access,
   and no obstacle to swapoff. No lock is held while a page is written, read or waited for.
   Pages of a file with `ShmemInfo::stays`, and all shared memory that is none of
   `ShmemPage`, are unevictable (`NodeItem::ShmemStays`); the others count on the anonymous

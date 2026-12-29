@@ -3375,7 +3375,8 @@ and `statfs`, and the mount enforces block/inode limits with
 rejects a limit below current use. The pages of a file go to swap when memory is short,
 unless the mount has `noswap`. That needs `CAP_SYS_ADMIN` in the initial user namespace
 (`EINVAL`), and a remount can repeat it but not add it. A read, a write, a fault, a splice,
-a truncate or a hole that takes a part of a page, and a `fallocate` bring a page back;
+a truncate or a hole that takes a part of a page, and a `fallocate` bring a page back,
+the truncate before the new end shows;
 while a page is in swap it has its block, is data for `SEEK_DATA`, and counts as evicted for
 `cachestat`. A page that `fallocate` made and nobody wrote to is a hole for `SEEK_HOLE`; a
 `fallocate` under way keeps its pages in memory, and gives up with `ENOMEM` if reclaim asks
