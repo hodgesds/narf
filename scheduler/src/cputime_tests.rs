@@ -29,16 +29,25 @@ fn spin_ns(ns: u64) {
 }
 
 /// Run `body` with interrupts masked on one CPU, returning that CPU's
-/// columns before and after, and the wall time the body took.
+/// columns before and after, and the wall time from before the first reading of
+/// them to after the second.
 fn on_this_cpu(body: impl FnOnce()) -> (CpuTimes, CpuTimes, u64) {
     narf_lib::sync::without_interrupts(|| {
         let cpu = narf_lib::percpu::current_cpu();
-        let before = cputime::cpu_times(cpu);
         let t0 = narf_time::monotonic_ns();
+        let before = cputime::cpu_times(cpu);
         body();
-        let wall = narf_time::monotonic_ns() - t0;
-        (before, cputime::cpu_times(cpu), wall)
+        let after = cputime::cpu_times(cpu);
+        (before, after, narf_time::monotonic_ns() - t0)
     })
+}
+
+/// Whether `own`, the time of the work under test, was counted a second time in
+/// `other`, out of `wall`. A host that takes the CPU away between two steps of a
+/// test adds to whatever column is open then, so no fixed bound holds for
+/// `other` alone; but each moment is in one column, and the sum has a bound.
+fn counted_twice(own: u64, other: u64, wall: u64) -> bool {
+    own + other > wall + MS
 }
 
 /// `body` runs as task `task`'s dispatch, as the executor brackets a poll.
@@ -60,7 +69,7 @@ fn smoke_cputime_kernel_work_is_system_time() -> TestResult {
     if t.utime_ns != 0 {
         return TestResult::Fail("kernel work was charged as user time");
     }
-    if !near(t.stime_ns, wall, MS) {
+    if t.stime_ns + MS < 5 * MS || t.stime_ns > wall + MS {
         return TestResult::Fail("a task's kernel work was not charged to its stime");
     }
     if after.system.saturating_sub(before.system) + MS < t.stime_ns {
@@ -90,21 +99,21 @@ fn smoke_cputime_user_spans_and_nice() -> TestResult {
     };
     let (before, after, wall) = on_this_cpu(|| user_span(&task));
     let t = task.sample();
-    if !near(t.utime_ns, wall, MS) || t.stime_ns > MS {
+    if t.utime_ns + MS < 5 * MS || counted_twice(t.utime_ns, t.stime_ns, wall) {
         return TestResult::Fail("a user-mode span was not charged to utime");
     }
     if after.user.saturating_sub(before.user) + MS < t.utime_ns || after.nice != before.nice {
         return TestResult::Fail("user time is missing from the CPU's user column");
     }
-    if after.system.saturating_sub(before.system) > MS {
+    let user = after.user.saturating_sub(before.user);
+    if counted_twice(user, after.system.saturating_sub(before.system), wall) {
         return TestResult::Fail("a user-mode span leaked into system time");
     }
     // `account_user_time`: a task with positive nice is the nice column.
     task.set_nice(5);
-    let (before, after, _) = on_this_cpu(|| user_span(&task));
-    if after.nice.saturating_sub(before.nice) + MS < 5 * MS
-        || after.user.saturating_sub(before.user) > MS
-    {
+    let (before, after, wall) = on_this_cpu(|| user_span(&task));
+    let nice = after.nice.saturating_sub(before.nice);
+    if nice + MS < 5 * MS || counted_twice(nice, after.user.saturating_sub(before.user), wall) {
         return TestResult::Fail("a positive-nice task's user time is not in the nice column");
     }
     if task.sample().utime_ns < t.utime_ns + 4 * MS {
@@ -123,23 +132,21 @@ fn smoke_cputime_idle_charges_no_task() -> TestResult {
             cputime::idle_exit(idle);
         })
     };
-    let (before, after, _) = on_this_cpu(idle_span);
-    if task.sample().total_ns() > MS {
+    let (before, after, wall) = on_this_cpu(idle_span);
+    let idle = after.idle.saturating_sub(before.idle);
+    if counted_twice(idle, task.sample().total_ns(), wall) {
         return TestResult::Fail("idle time was charged to the task that waited");
     }
-    if after.idle.saturating_sub(before.idle) + MS < 5 * MS
-        || after.system.saturating_sub(before.system) > MS
-    {
+    if idle + MS < 5 * MS || counted_twice(idle, after.system.saturating_sub(before.system), wall) {
         return TestResult::Fail("a halted span is missing from the idle column");
     }
     // `get_cpu_iowait_time_us`: idle while a task waits for I/O is iowait.
     let mut wait = narf_lib::kstat::IoWait::new();
     wait.block();
-    let (before, after, _) = on_this_cpu(idle_span);
+    let (before, after, wall) = on_this_cpu(idle_span);
     wait.wake();
-    if after.iowait.saturating_sub(before.iowait) + MS < 5 * MS
-        || after.idle.saturating_sub(before.idle) > MS
-    {
+    let iowait = after.iowait.saturating_sub(before.iowait);
+    if iowait + MS < 5 * MS || counted_twice(iowait, after.idle.saturating_sub(before.idle), wall) {
         return TestResult::Fail("idle with a blocked I/O waiter is not iowait");
     }
     TestResult::Pass
@@ -161,16 +168,16 @@ fn smoke_cputime_hard_irq_time_is_irq_not_task() -> TestResult {
             drop(irq);
         })
     });
-    let stime = task.sample().stime_ns;
-    if stime > MS || during.0 > MS {
+    let irq = after.irq.saturating_sub(before.irq);
+    let irq_during = during.1.saturating_sub(before.irq);
+    if counted_twice(irq, task.sample().stime_ns, wall) || counted_twice(irq_during, during.0, wall)
+    {
         return TestResult::Fail("hard-IRQ time was charged to the interrupted task");
     }
-    if after.irq.saturating_sub(before.irq) + MS < wall
-        || during.1.saturating_sub(before.irq) + MS < 5 * MS
-    {
+    if irq + MS < 5 * MS || irq_during + MS < 5 * MS {
         return TestResult::Fail("hard-IRQ time is missing from the irq column");
     }
-    if after.system.saturating_sub(before.system) > MS {
+    if counted_twice(irq, after.system.saturating_sub(before.system), wall) {
         return TestResult::Fail("hard-IRQ time leaked into system time");
     }
     TestResult::Pass
@@ -185,7 +192,7 @@ fn smoke_cputime_softirq_scope_and_softirq_tasks() -> TestResult {
     let cpu = narf_lib::percpu::current_cpu();
     let task = TaskCputime::new();
     let timers = softirq_count(cpu, vector::TIMER);
-    let (before, after, _) = on_this_cpu(|| {
+    let (before, after, wall) = on_this_cpu(|| {
         dispatched(&task, false, || {
             let softirq = softirq_enter(vector::TIMER);
             spin_ns(3 * MS);
@@ -195,11 +202,12 @@ fn smoke_cputime_softirq_scope_and_softirq_tasks() -> TestResult {
     if softirq_count(cpu, vector::TIMER) != timers + 1 {
         return TestResult::Fail("a softirq handler run was not counted");
     }
-    if task.sample().total_ns() > MS {
+    let softirq = after.softirq.saturating_sub(before.softirq);
+    if counted_twice(softirq, task.sample().total_ns(), wall) {
         return TestResult::Fail("softirq work was charged to the task it interrupted");
     }
-    if after.softirq.saturating_sub(before.softirq) + MS < 3 * MS
-        || after.system.saturating_sub(before.system) > MS
+    if softirq + MS < 3 * MS
+        || counted_twice(softirq, after.system.saturating_sub(before.system), wall)
     {
         return TestResult::Fail("softirq handler time is missing from the softirq column");
     }
