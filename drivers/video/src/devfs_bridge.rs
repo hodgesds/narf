@@ -532,6 +532,15 @@ pub fn is_open(index: usize) -> bool {
     opens.is_some_and(|opens| opens.lock().iter().any(|opens| *opens != 0))
 }
 
+#[doc(hidden)]
+/// Test-only: as if a file of `/dev/video<index>` was opened, or closed.
+pub fn __set_open_for_test(index: usize, open: bool) {
+    if let Some(dev) = get_device(index) {
+        let opens = dev.lock().opens.clone();
+        opens.lock()[0] = usize::from(open);
+    }
+}
+
 /// Replace a registered video device's control list with the one
 /// built from the device's real PU/CT descriptors (ranges read from
 /// the hardware at bind). Called by the class driver that bound the

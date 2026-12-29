@@ -1568,7 +1568,8 @@ pub async fn try_bind_video_already_addressed(
     if let Some(endpoint) = status {
         // Before anybody streams, which configures endpoints too.
         let _ = xhci_dev.configure_endpoints(slot_id, &[endpoint]).await;
-        narf_scheduler::spawn(crate::uvc_status::listen(idx, slot_id, endpoint));
+        let camera = ListenedCamera(alloc::vec![idx]);
+        narf_scheduler::spawn(crate::uvc_status::listen(camera, endpoint));
     }
     Ok(idx)
 }
@@ -2762,25 +2763,61 @@ fn uvc_errno(error: UvcError) -> i64 {
 
 /// The controls of the camera at registry index `idx`, each with its length, and
 /// the ids of its Processing Unit and its Camera Terminal.
-pub(crate) fn bound_controls(
-    idx: usize,
-) -> Option<(Vec<(narf_drivers_video::uvc::ControlId, u8)>, (u8, u8))> {
+fn bound_controls(idx: usize) -> Option<crate::uvc_status::BoundControls> {
     let devices = UVC_DEVICES.lock();
     let device = devices.get(idx).filter(|device| !device.detached)?;
     let controls = device.controls.iter().map(|c| (c.id, c.len)).collect();
     Some((controls, (device.pu_unit_id, device.ct_unit_id)))
 }
 
-/// The node and the live controller of the camera at registry index `idx`.
-pub(crate) fn node_and_controller(
-    idx: usize,
-) -> Option<(usize, alloc::sync::Arc<crate::xhci::Xhci>)> {
-    let node = {
+/// A camera of the built-in driver, for those who listen to it: its registry
+/// indices, one for each node.
+struct ListenedCamera(Vec<usize>);
+
+impl ListenedCamera {
+    /// Its live controller, and its slot there.
+    fn place(&self) -> Option<(alloc::sync::Arc<crate::xhci::Xhci>, u8)> {
+        let idx = *self.0.first()?;
+        let slot = {
+            let devices = UVC_DEVICES.lock();
+            let device = devices.get(idx).filter(|device| !device.detached)?;
+            device.slot_id
+        };
+        Some((controller_of(idx)?, slot))
+    }
+}
+
+impl crate::uvc_status::Camera for ListenedCamera {
+    fn nodes(&self) -> Option<Vec<usize>> {
+        self.place()?;
         let devices = UVC_DEVICES.lock();
-        let device = devices.get(idx).filter(|device| !device.detached)?;
-        device.video_node
-    };
-    Some((node, controller_of(idx)?))
+        let nodes = self.0.iter().filter_map(|idx| devices.get(*idx));
+        Some(nodes.map(|device| device.video_node).collect())
+    }
+
+    fn controls(&self, node: usize) -> Option<crate::uvc_status::BoundControls> {
+        bound_controls(uvc_index_for_video_node(node)?)
+    }
+
+    async fn open(&self, endpoint: crate::xhci::EndpointConfig, len: u32) -> bool {
+        let Some((controller, slot)) = self.place() else {
+            return false;
+        };
+        // It is there already since the camera was bound.
+        let _ = controller.configure_endpoints(slot, &[endpoint]).await;
+        let armed = controller.arm_interrupt_in(slot, endpoint.dci(), len);
+        armed.is_ok()
+    }
+
+    fn hear(&self, dci: u8, status: &mut [u8]) -> Result<Option<usize>, ()> {
+        let (controller, slot) = self.place().ok_or(())?;
+        let heard = controller.poll_interrupt_in(slot, dci, status);
+        heard.map_err(|_| ())
+    }
+
+    async fn close(&self, _dci: u8) {
+        // It goes with the slot.
+    }
 }
 
 /// The live controller of the UVC device at registry index `idx`.

@@ -43,8 +43,8 @@
 //! Everything runs from completion callbacks and a 1 ms poller in the
 //! module's own domain; nothing blocks.
 //!
-//! Neither this driver nor the built-in one serves still images and the
-//! VideoControl status endpoint.
+//! The kernel listens to the VideoControl status endpoint itself. Neither this
+//! driver nor the built-in one serves still images.
 
 use alloc::collections::VecDeque;
 use alloc::sync::Arc;
