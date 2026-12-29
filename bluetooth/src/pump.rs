@@ -22082,6 +22082,38 @@ mod tests {
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_link_ends_with_its_encryption);
 
+    /// Secure Connections Only mode keeps a BR/EDR link with AES-CCM and an
+    /// authenticated key from P-256, and no other.
+    fn smoke_pump_secure_connections_only_over_bredr() -> TestResult {
+        use crate::classic_security::{LK_AUTH_COMBINATION_P256, LK_UNAUTH_COMBINATION_P256};
+        for (key_type, enabled, keeps) in [
+            (LK_AUTH_COMBINATION_P256, 2, true),
+            (LK_AUTH_COMBINATION_P256, 1, false),
+            (LK_UNAUTH_COMBINATION_P256, 2, false),
+        ] {
+            let result = run_fixture(|| {
+                let fake = Arc::new(ScriptedTransport::new());
+                classic_link(&fake)?;
+                crate::mgmt::__test_set_secure_conn(0, smp::SecureConnections::Only);
+                hold_link_key(key_type);
+                fake.enqueue_event(smp888_encryption_change_event(SEC_HANDLE, 0, enabled));
+                let _ = pump_once(0);
+                if dropped_for_security(&fake, SEC_HANDLE) == keeps {
+                    return Err("the mode did not decide about the link as it should");
+                }
+                Ok(())
+            });
+            if !matches!(result, TestResult::Pass) {
+                return result;
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "bluetooth/pump",
+        smoke_pump_secure_connections_only_over_bredr
+    );
+
     /// Whether the last command drops link `handle` for Authentication
     /// Failure.
     fn dropped_for_security(fake: &ScriptedTransport, handle: u16) -> bool {

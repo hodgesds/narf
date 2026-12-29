@@ -1003,7 +1003,10 @@ identity and complete firmware/protocol enable before generic HCI commands.
   whose pairing left such a key changes to it when this side opens a channel
   that asks for more than LOW. A responder that agreed on Secure Connections and gets a legacy
   Confirm goes on with that, for Just Works alone. In Secure Connections Only
-  mode all of this is Authentication Requirements (0x03).
+  mode all of this is Authentication Requirements (0x03). A BR/EDR link
+  without AES-CCM or an authenticated key from P-256 then ends with
+  Authentication Failure, and has no channel but SDP's (Linux
+  `hci_conn_check_link_mode`).
   Both roles refuse a peer key that is not on P-256 (0x08) or repeats
   their own X coordinate (DHKey Check Failed, 0x0B; not with the debug
   key pair of §2.3.5.6.1, `use_debug_key`) before they answer it, and note
