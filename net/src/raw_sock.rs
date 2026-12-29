@@ -1299,7 +1299,7 @@ impl PacketSock {
         let framed;
         let data = if dev.is_headerless() {
             framed = dev.frame_of_packet(data, proto, false).0;
-            &framed
+            framed.as_slice()
         } else {
             data
         };

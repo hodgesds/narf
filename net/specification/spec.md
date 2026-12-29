@@ -1540,7 +1540,7 @@ flag forgets all neighbours of the device (`neigh_changeaddr`).
 Tun, WireGuard and xfrm devices have the flags of their Linux drivers and the type
 `ARPHRD_NONE` (`flags::setup_headerless`, `NetIfaceSnapshot::is_headerless`): no
 link-layer header and no address, which `NetIfaceSnapshot::address()`, link messages,
-`SIOCGIFHWADDR` and sysfs show. In the stack a frame of such a device still begins with
+`SIOCGIFHWADDR` and sysfs show; to set one is `EOPNOTSUPP`. In the stack a frame of such a device still begins with
 an Ethernet header, which the device takes off and puts on. Packet sockets see the
 packet without it: SOCK_RAW and SOCK_DGRAM get the same bytes, `sll_halen` is 0, a
 received packet is `PACKET_HOST`, a classic filter has both headers at the start of the

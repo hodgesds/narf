@@ -185,6 +185,10 @@ fn with_device(id: u64) -> Result<(), &'static str> {
         return Err("an empty packet was sent");
     }
     // `packet_getname`: `dev->addr_len` bytes of an address.
+    let admin = crate::stack::kernel_admin(DEV).ok_or("nobody administers the device")?;
+    if admin.set_mac([2, 0, 0, 0, 0, 9]).is_ok() {
+        return Err("the device was given an address");
+    }
     let (_, _, hatype, halen, address, _) = raw.getname();
     if (hatype, halen, address) != (ARPHRD_NONE, 0, [0; 6]) {
         return Err("getsockname shows an address");

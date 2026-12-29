@@ -414,6 +414,11 @@ impl AdminHandle {
 
     pub fn set_mac(&self, mac: [u8; 6]) -> Result<(), AdminError> {
         self.check_live()?;
+        // Tun, WireGuard and xfrm devices have no `ndo_set_mac_address`.
+        if crate::iface::lookup(&self.iface_name).is_some_and(|dev| dev.is_headerless()) {
+            const EOPNOTSUPP: i32 = 95;
+            return Err(AdminError::DeviceError(EOPNOTSUPP));
+        }
         if mac[0] & 1 != 0 || mac == [0; 6] {
             return Err(AdminError::InvalidMac);
         }
