@@ -849,12 +849,13 @@ impl MemSuper {
     }
 
     /// `shmem_reserve_inode` then `dquot_alloc_inode`: ENOSPC when the
-    /// mount's inode space is exhausted, EDQUOT when the owner's is.
+    /// mount's inode space is exhausted, EDQUOT when the owner's is. So is
+    /// ENOSPC without memory for the inode (`__shmem_get_inode`).
     fn reserve_inode(self: &Arc<Self>, uid: u32, gid: u32) -> Result<InodeLease, FsError> {
         // `shmem_alloc_inode`.
         let bytes = core::mem::size_of::<MemFile>() as u64;
-        let memory = KernelCharge::waiting(KernelItem::SlabUnreclaimable, bytes)
-            .ok_or(FsError::OutOfMemory)?;
+        let memory =
+            KernelCharge::waiting(KernelItem::SlabUnreclaimable, bytes).ok_or(FsError::NoSpace)?;
         self.reserve_ispace(BOGO_INODE_SIZE)?;
         if self.quota_active.load(Ordering::Acquire) {
             let mut quotas = self.quotas.lock();

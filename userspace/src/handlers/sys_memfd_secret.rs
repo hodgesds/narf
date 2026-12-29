@@ -14,6 +14,10 @@ pub(crate) fn sys_memfd_secret(ctx: &mut dyn TrapContext) {
     let task = current_task_id();
     // `mm/secretmem.c::SYSCALL_DEFINE1(memfd_secret)` allocates the
     // descriptor with `get_unused_fd_flags`: a full table is -EMFILE.
+    if !fd::room_to_open(task, 1) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     {
         let mfd = crate::linux_compat::MemFdFile::new_secret();
         memfd_arc_register(&mfd);
