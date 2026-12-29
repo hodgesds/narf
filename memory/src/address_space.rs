@@ -855,6 +855,12 @@ impl RegionPerms {
     /// other internal flags.
     pub const HAD_PAGES: RegionPerms = RegionPerms(1 << 34);
 
+    /// A private mapping of `/dev/zero`: anonymous memory in every respect
+    /// (`vma_set_anonymous`), which has a file all the same (`vma->vm_file`) for the few
+    /// that ask for one. Bit 35 is preserved by VMA splits, mprotect, mremap, and fork like
+    /// the other internal flags.
+    pub const ZERO_FILE: RegionPerms = RegionPerms(1 << 35);
+
     pub const PROT_MASK: RegionPerms = RegionPerms(0b111);
 
     /// `accountable_mapping`: whether a new mapping with these flags counts in
@@ -3166,6 +3172,43 @@ pub fn __user_huge_leaf_flags_for_test(
     phys: PhysAddr,
 ) -> crate::aarch64::paging::PtFlags {
     user_huge_leaf_flags(perms, writable, phys)
+}
+
+/// Zero all of `page`. If interrupts are off, the CPUs that wait for this one are answered
+/// in between.
+///
+/// # Safety
+/// The page must not go back to the pool before this returns.
+unsafe fn zero_huge_page(page: crate::hugepage::HugeFrame) {
+    const PART: u64 = crate::hugepage::HUGEPAGE_2M_BYTES;
+    for at in (0..page.size_bytes()).step_by(PART as usize) {
+        let part = PhysAddr::new(page.phys() + at).kernel_mut_ptr::<u8>();
+        // SAFETY: the kernel's direct map has the page, and by the caller's contract it
+        // stays what it is.
+        unsafe { core::ptr::write_bytes(part, 0, PART as usize) };
+        narf_lib::sync::service_masked_work();
+    }
+}
+
+/// An empty page from the pool, of `node` if that has one, charged to the calling task's
+/// hugetlb cgroup. Called without a lock.
+fn empty_huge_page(
+    size: crate::hugepage::HugeSize,
+    node: usize,
+) -> Option<crate::hugepage::HugeFrame> {
+    let page = crate::hugepage::alloc_hugepage_on(size, node)
+        .or_else(|_| match size {
+            crate::hugepage::HugeSize::M2 => crate::hugepage::alloc_hugepage_2m(),
+            crate::hugepage::HugeSize::G1 => crate::hugepage::alloc_hugepage_1g(),
+        })
+        .ok()?;
+    if !crate::hugepage::charge_hugetlb_cgroup(&[page]) {
+        crate::hugepage::free_hugepage(page);
+        return None;
+    }
+    // SAFETY: the page is this call's alone.
+    unsafe { zero_huge_page(page) };
+    Some(page)
 }
 
 fn release_failed_huge_region(
@@ -12036,7 +12079,39 @@ impl AddressSpace {
         fault_task: u64,
     ) -> Result<(), AddressSpaceError> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.demand_page_in(vaddr, false, write, fault_task) }
+        let served = unsafe { self.demand_page_in(vaddr, false, write, fault_task) };
+        self.or_huge_page(served, vaddr, write)
+    }
+
+    /// The answer to a fault at `vaddr`, `served` but for a huge page that the program may
+    /// read, or with `write` write to. A hugetlb mapping has all of its pages, so the access
+    /// met one whose leaf was being changed or replaced. That is over once the lock is free,
+    /// and the access is made again.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn or_huge_page(
+        &self,
+        served: Result<(), AddressSpaceError>,
+        vaddr: VirtAddr,
+        write: bool,
+    ) -> Result<(), AddressSpaceError> {
+        if served != Err(AddressSpaceError::Unmapped) {
+            return served;
+        }
+        let needed = if write {
+            RegionPerms::WRITE
+        } else {
+            RegionPerms::READ
+        };
+        let huge = self.huge_regions.lock();
+        let there = huge.iter().any(|region| {
+            region.perms.contains(needed)
+                && vaddr.as_u64().wrapping_sub(region.base.as_u64()) < region.len
+        });
+        if there {
+            Ok(())
+        } else {
+            served
+        }
     }
 
     /// Count a fault that was resolved. `task` is 0 if the kernel fills the
@@ -12740,7 +12815,8 @@ impl AddressSpace {
         fault_task: u64,
     ) -> Result<(), AddressSpaceError> {
         // SAFETY: forwarded caller contract.
-        unsafe { self.demand_page_in(vaddr, false, write, fault_task) }
+        let served = unsafe { self.demand_page_in(vaddr, false, write, fault_task) };
+        self.or_huge_page(served, vaddr, write)
     }
 
     /// aarch64 twin of the x86_64 `demand_page_in`; see its documentation.
@@ -14217,6 +14293,8 @@ impl AddressSpace {
     /// - `Err(OutOfRange)` at the first one that is locked, or that `base` lies in inside a
     ///   huge page. The ones before it have given their pages back.
     /// - `Err(Unmapped)` if there is a hole. What is mapped has given its pages back.
+    /// - `Err(AllocationFailed)` if a huge page that others hold could not be replaced
+    ///   ([`Self::clear_huge_pages`]). The rest is done.
     /// - `Err(AlignmentMismatch)` for misaligned `base`; length rounds up.
     ///
     /// MADV_FREE takes the lazy path instead, see [`Self::madvise_free`].
@@ -14315,51 +14393,86 @@ impl AddressSpace {
         }
         drop(vma_guard);
         drop(quiesced);
-        self.clear_huge_pages(lo, stop);
-        walked
+        self.clear_huge_pages(lo, stop).and(walked)
     }
 
     /// `__unmap_hugepage_range` for the huge pages that lie in `[at, hi)` as a whole: those
-    /// of private mappings read as zero from now on. Such a mapping has all of its pages
-    /// from the start and shares none (`fork` copies them), so each is cleared where it is.
-    /// Those of a shared mapping belong to its file, which still has them. Called without a
-    /// lock, since this takes time; a page that is unmapped meanwhile is held until it is
-    /// cleared.
+    /// of private mappings read as zero from now on. Those of a shared mapping belong to its
+    /// file, which still has them.
+    ///
+    /// A private mapping has all of its pages from the start, so it has the empty ones at
+    /// once. A page that it alone has is cleared where it is. One that a device has pinned,
+    /// or that a fork has yet to copy, stays as it is for them, and the mapping gets another.
+    /// Pins and forks take their references under the lock that is held here from the look at
+    /// the references until the page is done. It is let go of after each page, and the VMA
+    /// transaction is not held, since this takes time.
     ///
     /// LINUX-GAP: the mapping keeps the pages, which Linux gives back to the pool, reserved
-    /// for it. A device that has one pinned sees it empty too.
-    fn clear_huge_pages(&self, mut at: u64, hi: u64) {
+    /// for it. If the pool has none for one that others have, that one stays where it is, and
+    /// this is `AllocationFailed`; on Linux the next access is SIGBUS.
+    fn clear_huge_pages(&self, mut at: u64, hi: u64) -> Result<(), AddressSpaceError> {
+        let mut result = Ok(());
+        // For the next page that others have too.
+        let mut spare: Option<crate::hugepage::HugeFrame> = None;
         loop {
-            let huge = self.huge_regions.lock();
+            let mut huge = self.huge_regions.lock();
             let next = huge
                 .iter()
-                .filter(|region| !region.perms.contains(RegionPerms::SHARED))
-                .filter_map(|region| {
+                .enumerate()
+                .filter(|(_, region)| !region.perms.contains(RegionPerms::SHARED))
+                .filter_map(|(place, region)| {
                     let (base, size) = (region.base.as_u64(), region.size.bytes());
                     let index = at.saturating_sub(base).div_ceil(size);
-                    let frame = *region.frames.get(index as usize)?;
+                    region.frames.get(index as usize)?;
                     let page = base + index * size;
-                    (page + size <= hi).then_some((page, frame))
+                    (page + size <= hi).then_some((page, place, index as usize))
                 })
-                .min_by_key(|(page, _)| *page);
-            let Some((page, frame)) = next else {
-                return;
+                .min();
+            let Some((page, place, index)) = next else {
+                break;
             };
-            crate::hugepage::retain_hugepage(frame);
-            drop(huge);
-            // SAFETY: the reference taken under the lock keeps the frame, which the
-            // kernel's direct map covers. A program that stores to it at the same time
-            // loses that store or keeps it, as it would with a page that is unmapped.
-            unsafe {
-                core::ptr::write_bytes(
-                    PhysAddr::new(frame.phys()).kernel_mut_ptr::<u8>(),
-                    0,
-                    frame.size_bytes() as usize,
-                );
+            let region = &mut huge[place];
+            let (old, size, perms) = (region.frames[index], region.size, region.perms);
+            let end = page + size.bytes();
+            if crate::hugepage::hugepage_refs(old) == 1 {
+                // SAFETY: the mapping has the page, and the lock keeps it there. A program
+                // that stores to it at the same time loses the store or keeps it, as it would
+                // with a page that is unmapped.
+                unsafe { zero_huge_page(old) };
+                at = end;
+                continue;
             }
-            crate::hugepage::free_hugepage(frame);
-            at = page + frame.size_bytes();
+            let Some(new) = spare.take_if(|spare| spare.size() == size) else {
+                drop(huge);
+                let unfit = core::mem::replace(&mut spare, empty_huge_page(size, old.node()));
+                unfit.into_iter().for_each(crate::hugepage::free_hugepage);
+                if spare.is_none() {
+                    result = Err(AddressSpaceError::AllocationFailed);
+                    at = end;
+                }
+                continue;
+            };
+            let va = VirtAddr::new(page);
+            self.notify_invalidate(page, end, crate::mmu_notifier::MmuNotifierEvent::Clear);
+            let _ = self.unmap_huge_leaf(va, size);
+            let gone = match self.map_huge_leaf(va, new.phys(), size, perms) {
+                Ok(()) => {
+                    region.frames[index] = new;
+                    old
+                }
+                Err(error) => {
+                    // The page tables that the old leaf was in are still there.
+                    let _ = self.map_huge_leaf(va, old.phys(), size, perms);
+                    result = Err(error);
+                    new
+                }
+            };
+            drop(huge);
+            crate::hugepage::free_hugepage(gone);
+            at = end;
         }
+        spare.into_iter().for_each(crate::hugepage::free_hugepage);
+        result
     }
 
     /// [`Self::madvise_dontneed`] for the private pages of `[lo, hi)`, locked ones

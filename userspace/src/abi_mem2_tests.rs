@@ -1115,6 +1115,117 @@ kernel_test_in!(
     smoke_abi_mem2_process_madvise_counts_whole_ranges
 );
 
+/// `mmap_zero_prepare`: a private mapping of `/dev/zero` is anonymous memory. `MADV_FREE`
+/// gives its pages up, and one that is sealed and may not be written to keeps them. It has a
+/// file all the same, so `MADV_WIPEONFORK` is not for it.
+fn smoke_abi_mem2_private_zero_device_is_anonymous() -> TestResult {
+    const PAGE: u64 = 0x1000;
+    const MADV_DONTNEED: u64 = 4;
+    const MADV_FREE: u64 = 8;
+    const MADV_WIPEONFORK: u64 = 18;
+    with_four_pages(|space, base| {
+        let fd = call_open(c"/dev/zero".as_ptr() as u64, 0)
+            .filter(|fd| *fd >= 0)
+            .ok_or("/dev/zero did not open")? as u64;
+        // The first two pages, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED.
+        let mapped = call(Syscall::Mmap.raw(), a5(base, 2 * PAGE, 3, 0x12, fd, 0));
+        if call(Syscall::Close.raw(), a0(fd)) != Some(0) || mapped != Some(base as i64) {
+            return Err("mapping /dev/zero failed");
+        }
+        if pages_there(space, base) != [false, false, true, true] {
+            return Err("the new mapping has pages before it is touched");
+        }
+        touch_pages(space, base, &[0, 1])?;
+        let advise = |page: u64, advice| {
+            let range = a2(base + page * PAGE, PAGE, advice);
+            call(Syscall::Madvise.raw(), range)
+        };
+        if advise(0, MADV_FREE) != Some(0) {
+            return Err("MADV_FREE is not for a private mapping of /dev/zero");
+        }
+        // On aarch64 the page goes at once.
+        #[cfg(target_arch = "x86_64")]
+        {
+            space.discard_lazyfree_pages(8);
+        }
+        if pages_there(space, base) != [false, true, true, true] {
+            return Err("MADV_FREE did not give up the page, or gave up another");
+        }
+        if advise(1, MADV_WIPEONFORK) != Some(EINVAL) {
+            return Err("MADV_WIPEONFORK took a mapping that has a file");
+        }
+        if call(Syscall::MProtect.raw(), a2(base + PAGE, PAGE, 1)) != Some(0)
+            || call(Syscall::Mseal.raw(), a2(base + PAGE, PAGE, 0)) != Some(0)
+        {
+            return Err("sealing the second page failed");
+        }
+        if advise(1, MADV_DONTNEED) != Some(EPERM)
+            || pages_there(space, base) != [false, true, true, true]
+        {
+            return Err("a sealed mapping that may not be written to lost its page");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mem2_private_zero_device_is_anonymous
+);
+
+/// `mmap_zero_prepare`: a shared mapping of `/dev/zero` is shared anonymous memory
+/// (`shmem_zero_setup_desc`). It begins empty, keeps what is stored there when
+/// `MADV_DONTNEED` takes the page, and `MADV_FREE` is not for it.
+fn smoke_abi_mem2_shared_zero_device_is_shared_memory() -> TestResult {
+    const PAGE: u64 = 0x1000;
+    const MADV_DONTNEED: u64 = 4;
+    const MADV_FREE: u64 = 8;
+    with_four_pages(|space, base| {
+        let fd = call_open(c"/dev/zero".as_ptr() as u64, u64::from(crate::fd::O_RDWR))
+            .filter(|fd| *fd >= 0)
+            .ok_or("/dev/zero did not open")? as u64;
+        // The first two pages, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED.
+        let mapped = call(Syscall::Mmap.raw(), a5(base, 2 * PAGE, 3, 0x11, fd, 0));
+        if call(Syscall::Close.raw(), a0(fd)) != Some(0) || mapped != Some(base as i64) {
+            return Err("mapping /dev/zero failed");
+        }
+        touch_pages(space, base, &[0, 1])?;
+        let byte = || {
+            let (perms, phys) = space
+                .page_backing(narf_memory::VirtAddr::new(base))
+                .filter(|(_, phys)| phys.raw() != 0)
+                .ok_or("the page is not there")?;
+            if !perms.contains(narf_memory::RegionPerms::SHMEM) {
+                return Err("the mapping is not one of shared memory");
+            }
+            Ok(phys.kernel_mut_ptr::<u8>())
+        };
+        // SAFETY: the mapping has the page, and nothing else reads or writes it now.
+        if unsafe { byte()?.replace(0x5A) } != 0 {
+            return Err("the first page is not empty");
+        }
+        let advise = |advice| call(Syscall::Madvise.raw(), a2(base, PAGE, advice));
+        if advise(MADV_FREE) != Some(EINVAL) || advise(MADV_DONTNEED) != Some(0) {
+            return Err("MADV_FREE is for shared memory, or MADV_DONTNEED is not");
+        }
+        if pages_there(space, base) != [false, true, true, true] {
+            return Err("MADV_DONTNEED did not take the page, or took another");
+        }
+        touch_pages(space, base, &[0])?;
+        // SAFETY: as above.
+        if unsafe { byte()?.read() } != 0x5A {
+            return Err("what was stored in the mapping is gone");
+        }
+        if call(Syscall::Munmap.raw(), a1(base, 2 * PAGE)) != Some(0) {
+            return Err("munmap failed");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mem2_shared_zero_device_is_shared_memory
+);
+
 // ── madvise MADV_GUARD_INSTALL / MADV_GUARD_REMOVE ───────────────────
 
 /// `madvise_guard_install` / `madvise_guard_remove` through the syscall:

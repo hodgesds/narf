@@ -136,7 +136,8 @@ pub(crate) fn do_madvise(start: u64, len_in: u64, advice: i32) -> SyscallReturn 
     //     if (!vma_is_sealed(vma))        return true;   /* not sealed */
     //     if (!is_discard(behavior))      return true;   /* not destructive */
     //     if (!vma_is_anonymous(vma))     return true;   /* file-backed is fine */
-    //     if (vma->vm_flags & VM_WRITE)   return true;   /* could write anyway */
+    //     if (vma->vm_flags & VM_WRITE && arch_vma_access_permitted(vma, true, ..))
+    //                                     return true;   /* could write anyway */
     //     return false;
     //
     // Only a DISCARD of a sealed anonymous mapping the caller cannot write

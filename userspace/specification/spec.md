@@ -1211,13 +1211,18 @@ order (`madvise_walk_vmas`) and end with an error at the first one that the advi
 is not for, those before it done: `EINVAL` for a locked one
 (`MADV_DONTNEED_LOCKED` takes it too), a `VM_PFNMAP` one, for `MADV_FREE` one that
 is not anonymous memory, and for a range that begins inside a huge page; `EPERM`
-for a sealed anonymous one that the program may not write to, which holds for
-`MADV_GUARD_INSTALL`, `MADV_DONTFORK` and `MADV_WIPEONFORK` as well. A hole is
-passed over, and `ENOMEM` once the rest is done. A shared mapping of a file lets go
+for a sealed anonymous one that the thread may not write to, by its protection or
+its protection key, which holds for `MADV_GUARD_INSTALL`, `MADV_DONTFORK` and
+`MADV_WIPEONFORK` as well. A mapping of `/dev/zero` is anonymous memory, or shared
+anonymous memory, in every respect (`mmap_zero_prepare`), but a private one has a
+file for `MADV_WIPEONFORK` and `/proc/<pid>/maps`. A hole is passed over, and
+`ENOMEM` once the rest is done. A shared mapping of a file lets go
 of its pages like a private one, and the next access finds them in the file with
 all that was stored; what was stored there is written back whether or not the page is
 mapped. The huge pages of a private `MAP_HUGETLB` mapping that lie in the range as a
-whole read as zero afterwards. `MADV_COLD` and `MADV_PAGEOUT` do nothing, and return
+whole read as zero afterwards. One that a device has pinned keeps its contents there,
+and the mapping gets another, or keeps it too, with `ENOMEM`, if the pool has none.
+`MADV_COLD` and `MADV_PAGEOUT` do nothing, and return
 what that walk returns, `EINVAL` for hugetlb mappings included. `process_madvise(2)`
 is the same call for each of its ranges (`do_madvise`), whatever the advice: it
 returns the bytes of the ranges before the first one that fails, or its error if that

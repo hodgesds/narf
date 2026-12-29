@@ -540,7 +540,7 @@ kernel_test_in!("memory/hugetlb", smoke_hugetlb_mapping_is_cut_and_moves);
 /// `madvise_dontneed_free_valid_vma` for huge pages: `MADV_DONTNEED` that begins inside
 /// one is EINVAL, and of one at the end that is not all in the range nothing is lost. What
 /// a private mapping has in the range reads as zero, a shared one's file still has its
-/// pages. `MADV_FREE` is not for huge pages.
+/// pages. `MADV_FREE` and `MADV_COLD` are not for huge pages.
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "aarch64"),
     feature = "kernel-test"
@@ -616,3 +616,107 @@ fn smoke_hugetlb_dontneed_clears_whole_pages() -> TestResult {
     feature = "kernel-test"
 ))]
 kernel_test_in!("memory/hugetlb", smoke_hugetlb_dontneed_clears_whole_pages);
+
+/// `MADV_DONTNEED` over a huge page that somebody else holds: a pin goes on showing what was
+/// there, and the mapping has another page, which is empty. If the pool has none, the mapping
+/// keeps the page as it is, and the pages after it are done.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "kernel-test"
+))]
+fn smoke_hugetlb_dontneed_leaves_a_held_page_alone() -> TestResult {
+    use crate::{AddressSpace, AddressSpaceError, HugeRegion, PhysAddr, RegionPerms, VirtAddr};
+
+    const PAGE: u64 = HUGEPAGE_2M_BYTES;
+    const HERE: u64 = 0x0000_5000_f000_0000;
+    const STAMP: u64 = 0x6e61_7266_6865_6c64;
+
+    // The last word of the huge page at `phys`.
+    let word = |phys: u64| PhysAddr::new(phys + PAGE - 8).kernel_mut_ptr::<u64>();
+    with_free_pages(3, || {
+        // SAFETY: paging is live and this test alone uses the fresh root.
+        let space = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no root")?;
+        let mut frames = alloc::vec::Vec::new();
+        for _ in 0..3 {
+            let frame = alloc_hugepage_2m().map_err(|_| "the grown pool had no page")?;
+            // SAFETY: a page that this test owns.
+            unsafe { word(frame.phys()).write(STAMP) };
+            frames.push(frame);
+        }
+        // One stays in the pool, and is not empty.
+        frames.drain(2..).for_each(free_hugepage);
+        // SAFETY: fresh root, aligned address and owned pages, which the call takes over
+        // whether or not it succeeds.
+        unsafe {
+            space.map_huge_region(HugeRegion {
+                base: VirtAddr::new(HERE),
+                index: 0,
+                len: 2 * PAGE,
+                perms: RegionPerms::READ | RegionPerms::WRITE,
+                size: M2,
+                frames,
+            })
+        }
+        .map_err(|_| "mapping the huge pages failed")?;
+        let at = |page: u64| VirtAddr::new(HERE + page * PAGE);
+        // The page that the mapping has, which is the one that the hardware sees.
+        let shown = |page: u64| {
+            let (_, phys) = space.page_backing(at(page))?;
+            // SAFETY: the root is live and belongs to this test.
+            let walked = unsafe { crate::paging::translate(space.root, at(page)) };
+            (walked == Some(phys)).then_some(phys.raw())
+        };
+        // SAFETY: a mapping or a pin keeps each page that is asked for, and nothing writes
+        // to it now.
+        let kept = |phys: u64| unsafe { word(phys).read() } == STAMP;
+
+        let second = shown(1).ok_or("the second page is not mapped")?;
+        let pin = space.pin_user_page(at(0)).ok_or("no pin")?;
+        let held = pin.phys().raw();
+        if space.madvise_dontneed(at(0), 2 * PAGE) != Ok(()) {
+            return Err("MADV_DONTNEED over a pinned page failed");
+        }
+        let fresh = shown(0).ok_or("nothing is mapped in the place of the pinned page")?;
+        if fresh == held || !kept(held) || kept(fresh) {
+            return Err("the pin lost its page, or the mapping kept what was there");
+        }
+        if shown(1) != Some(second) || kept(second) {
+            return Err("a page that nobody else holds was not cleared where it is");
+        }
+
+        // The pool has no page now.
+        // SAFETY: as for `kept`.
+        unsafe {
+            word(fresh).write(STAMP);
+            word(second).write(STAMP);
+        }
+        let again = space.pin_user_page(at(0)).ok_or("no second pin")?;
+        if space.madvise_dontneed(at(0), 2 * PAGE) != Err(AddressSpaceError::AllocationFailed) {
+            return Err("MADV_DONTNEED did not say that there is no page");
+        }
+        if shown(0) != Some(fresh) || !kept(fresh) || shown(1) != Some(second) || kept(second) {
+            return Err("the pinned page changed, or the one after it was not cleared");
+        }
+        drop(again);
+        if space.madvise_dontneed(at(0), PAGE) != Ok(()) || shown(0) != Some(fresh) || kept(fresh) {
+            return Err("the page was not cleared once the pin was gone");
+        }
+
+        // An access that met such a page while its leaf was replaced is made again.
+        // SAFETY: the root is live, and nothing else uses the address space.
+        let served = |at| unsafe { space.demand_alloc_page_for_fault(at, true, 0) };
+        if served(at(1)) != Ok(()) || served(at(2)) != Err(AddressSpaceError::Unmapped) {
+            return Err("a fault on a huge page is not told from one beside it");
+        }
+        drop(pin);
+        Ok(())
+    })
+}
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    feature = "kernel-test"
+))]
+kernel_test_in!(
+    "memory/hugetlb",
+    smoke_hugetlb_dontneed_leaves_a_held_page_alone
+);

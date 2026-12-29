@@ -1672,6 +1672,9 @@ impl RegionPerms {
     /// gave pages back, or was cut from one with pages. It keeps ACCOUNT when
     /// mprotect makes it read-only.
     pub const HAD_PAGES: RegionPerms;
+    /// A private mapping of `/dev/zero`: anonymous memory (`vma_set_anonymous`) that
+    /// has a file for `MADV_WIPEONFORK` and `clear_refs` (`vma->vm_file`).
+    pub const ZERO_FILE: RegionPerms;
     pub const fn may(self, prot: RegionPerms) -> bool;
     /// `vma_is_anonymous`: neither SHARED nor FILE_DEMAND nor LOCK_EXEMPT.
     pub const fn is_anonymous(self) -> bool;
@@ -2040,8 +2043,11 @@ impl AddressSpace {
     /// of them, and finds them in the file again: that knows since the first store
     /// that a page is dirty. Other SHARED mappings and private LOCK_EXEMPT ones (the
     /// vDSO) keep theirs. The huge pages of a private hugetlb mapping that lie in the
-    /// range as a whole are cleared in place. `MADV_FREE` gives resident pages up
-    /// lazily (aarch64: releases them) and drops swapped ones.
+    /// range as a whole read as zero: one that only the mapping has is cleared in place,
+    /// one that a pin or a fork in progress holds stays as it is for them, and the
+    /// mapping gets an empty page of the pool. Without one there it keeps its page, and
+    /// the answer is `AllocationFailed` (ENOMEM) once the rest is done. `MADV_FREE`
+    /// gives resident pages up lazily (aarch64: releases them) and drops swapped ones.
     pub fn madvise_dontneed(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError>;
     pub fn madvise_dontneed_locked(&self, base: VirtAddr, len: u64)
         -> Result<(), AddressSpaceError>;
