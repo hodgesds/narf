@@ -9712,6 +9712,66 @@ fn smoke_memory_rmap_fork_and_cow_split() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_memory_rmap_fork_and_cow_split);
 
+/// An address space can end between the copy of a write fault and the leaf that
+/// maps it. The copy's reverse-map owner goes with it, or the frame's next user
+/// would seem to be mapped there.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_memory_rmap_unmapped_cow_copy_is_retired_on_drop() -> TestResult {
+    use crate::{AddressSpace, Region, RegionPerms, VirtAddr};
+
+    // SAFETY: paging and the frame allocator are live in the kernel suite.
+    let parent = match unsafe { AddressSpace::new_for_user() } {
+        Ok(space) => space,
+        Err(_) => return TestResult::Skip("new_for_user failed"),
+    };
+    let Ok(frame) = crate::frame::alloc_frame() else {
+        return TestResult::Skip("frame allocator drained");
+    };
+    let frame = frame.start_address();
+    let va = VirtAddr::new(0x0000_0080_0068_0000);
+    if parent
+        .map_region(Region {
+            base: va,
+            len: 4096,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![frame].into(),
+        })
+        .is_err()
+    {
+        return TestResult::Fail("map_region failed");
+    }
+    // SAFETY: the space owns a live root and the validated region.
+    if unsafe { parent.materialize() }.is_err() {
+        return TestResult::Fail("materialize failed");
+    }
+    // SAFETY: exclusively owned inactive parent.
+    let child = match unsafe { parent.clone_for_fork() } {
+        Ok(child) => child,
+        Err(_) => return TestResult::Fail("clone_for_fork failed"),
+    };
+    // The copy alone: no `remap_page`, which maps it, follows.
+    // SAFETY: `va` names a COW page of a live inactive root.
+    if unsafe { parent.cow_split_on_write(va) }.is_err() {
+        return TestResult::Fail("cow_split_on_write failed");
+    }
+    let copy = parent.lookup(va).expect("parent region").phys[0];
+    let root = parent.root;
+    if copy == frame || !crate::rmap::contains_owner(copy, root, va) {
+        return TestResult::Fail("the copy has no reverse-map owner");
+    }
+    drop(child);
+    drop(parent);
+    if crate::rmap::contains_owner(copy, root, va) || crate::rmap::contains_owner(frame, root, va) {
+        return TestResult::Fail("a dead address space still owns a page");
+    }
+    TestResult::Pass
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!(
+    "memory",
+    smoke_memory_rmap_unmapped_cow_copy_is_retired_on_drop
+);
+
 /// rmap across a swap round-trip: swap-out must drop the evicted frame's rmap,
 /// and the fault-in must record the fresh frame.
 #[cfg(target_arch = "x86_64")]

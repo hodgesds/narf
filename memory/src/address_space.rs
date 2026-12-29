@@ -18382,14 +18382,19 @@ impl Drop for AddressSpace {
                 }
             }
 
-            // Two stable states intentionally retain rmap ownership without a
-            // present descriptor: mprotect(PROT_NONE), so mprotect-back can
-            // reinstall the same backing, and NUMA hint sampling, so its next
-            // access identifies the executing node. Retire those exact owners
-            // after the present-leaf walk. All other absent fork leaves were
-            // never entered into rmap and need no per-page miss lookup.
+            // Some rmap owners have no present descriptor, and the walk above
+            // did not see them: a private page whose copy-on-write copy was
+            // made but not mapped yet (`cow_split_mode`; Linux `wp_page_copy`
+            // does both under one page-table lock), mprotect(PROT_NONE), so
+            // mprotect-back can reinstall the same backing, and NUMA hint
+            // sampling, so its next access identifies the executing node. An
+            // owner left behind would be taken for a mapping of whoever gets
+            // the frame next. Nothing tells the first case from a fork leaf
+            // that was never installed, so every resident private page is
+            // looked up. Shared pages are never copied: their absent leaves
+            // were not entered into rmap and need no per-page miss lookup.
             for region in regions.iter() {
-                if region.perms.prot_only().0 == 0 {
+                if region.perms.prot_only().0 == 0 || !region.perms.contains(RegionPerms::SHARED) {
                     self.remove_region_rmaps(region);
                 }
             }
