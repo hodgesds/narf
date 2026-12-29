@@ -6535,8 +6535,8 @@ not wake and holds no unsaved local memory; discrete functions never ask
 **Live VRAM mappings: blocked on the memory layer.** Discrete owners still
 refuse the park while any VRAM is allocated. Linux zaps the user PTEs of
 CPU-faulted VRAM objects (`drm_vma_node_unmap`) and refaults them through
-`xe_bo_cpu_fault` under a runtime-PM reference. NARF's Intel mmap installs
-eager device-frame backings. The only revocation primitive,
+`xe_bo_cpu_fault` under a runtime-PM reference. NARF's Intel mmap installed
+eager device-frame backings then. The only revocation primitive,
 `narf_filesystem::mmap_relocation::relocate`, freezes and swaps frames
 synchronously. `unmap_mapping_range` only zaps suffixes of fault-backed file
 mappings. Two APIs are needed in `userspace/src/mapped_file.rs` and
@@ -8073,21 +8073,25 @@ code is `intel_gpu_xe_svm.rs` (`intel_gpu_xe_vm::svm`).
   part to default attributes (`xe_svm_range_set_default_attr`). A preferred
   device fd is ENOENT (`xe_drm_pagemap_from_fd` without
   `CONFIG_DRM_XE_PAGEMAP`), an atomic fault under `DRM_XE_ATOMIC_CPU` on a
-  dGPU EACCES. `DRM_XE_VMA_ATTR_PURGEABLE_STATE` records WILLNEED/DONTNEED
-  on the buffer objects backing the range, on the same purgeable state and
-  shrinker as i915 GEM_MADVISE, and reports retained through
+  dGPU EACCES. `DRM_XE_VMA_ATTR_PURGEABLE_STATE` sets WILLNEED/DONTNEED on
+  each mapping of a buffer that the range meets (`VmMapping::dontneed`). It
+  splits none (`__drm_gpuvm_sm_map` with `madvise`), so a part of a mapping
+  advises all of it; what stays of one after an unbind keeps the state. The
+  buffer counts the published mappings that need it, over all VMs, and one for
+  each dma-buf of it (`bo->purgeable.willneed_count`). With the last of them gone
+  while a mapping is left it is DONTNEED, with a new one WILLNEED; its last
+  mapping leaves the state as it is. Imported buffers and USERPTR have no state.
+  Retained is reported through
   `retained_ptr` (0 only for an already-purged object; a non-null
-  `retained_ptr` must start zeroed). With no per-VMA purgeable state,
-  DONTNEED is recorded only when the range covers every mapping of the
-  object and no other VM maps it, and never for imported, PRIME-attached
-  or USERPTR objects. The kernel's reclaim and other opens' allocations take
-  the system write-back pages of such an object while nothing but its handle
-  and VM mappings holds it and no job uses it (`xe_bo_shrink`); one that has
-  to leave VRAM is purged there instead of copied (`xe_ttm_bo_purge`). In a
-  job built afterwards the purged object is scratch pages, or not mapped in a
-  VM without them (`xe_pt_stage_bind`), and a GPU fault on it is EACCES
-  there. Write-combining pages and CPU-mapped objects are not purged, and
-  `HAS_PURGING_SUPPORT` stays unadvertised. NARF refuses compressed PAT
+  `retained_ptr` must start zeroed). The kernel's reclaim and other opens'
+  allocations take the system pages of a DONTNEED buffer, write-combining ones
+  too, while no job uses it (`xe_bo_shrink`); one that has
+  to leave VRAM is purged there instead of copied (`xe_ttm_bo_purge`). Both take
+  the pages from the processes that map the buffer first, whose next access is
+  SIGBUS. In a job built afterwards the purged object is scratch pages, or not
+  mapped in a VM without them (`xe_pt_stage_bind`), and a GPU fault on it is EACCES
+  there. `DRM_XE_QUERY_CONFIG_FLAG_HAS_PURGING_SUPPORT` is set on every device.
+  NARF refuses compressed PAT
   indices and sets no `XE_USM_PPGTT_PTE_AE`, so atomic advice changes
   nothing else.
 - **Invalidation.** Callbacks do not block. An invalidated range is left out
@@ -8114,16 +8118,22 @@ Fixtures: `drivers/gpu/intel_gpu_xe`:
 `smoke_xe_madvise_args_split_zap_and_autoreset`,
 `smoke_xe_madvise_without_svm_and_battlemage_system_pages`,
 `smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged`,
+`smoke_xe_buffer_is_dontneed_when_all_its_mappings_are`,
 `smoke_xe_purges_a_buffer_that_a_vm_maps`,
 `smoke_vram_evict_purges_dontneed_without_a_copy`;
+`drivers/gpu/intel_gpu_gem`:
+`smoke_mapped_i915_object_is_purged_and_faults`,
+`smoke_purge_waits_for_a_fault_in_hand`,
+`smoke_write_combining_object_is_purged_while_mapped`,
+`smoke_owners_do_not_keep_a_dontneed_object`,
+`smoke_xe_object_refuses_faults_while_dontneed`,
+`smoke_fault_waits_for_a_move` and `smoke_mapped_vram_object_is_purged`;
 `drivers/gpu/intel_gpu_user`:
 `smoke_xe_svm_gpu_fault_populates_zaps_and_refaults` and
 `smoke_xe_svm_guc_fault_rebinds_running_job_and_acks` (Lunar Lake GT model).
 Not done: the ADS UM queues (so firmware delivers no fault), faults from the
 standalone media GT, zapping running jobs' PTEs on a CPU invalidation (they
-keep their pins, as for USERPTR), VRAM migration, per-VMA purgeable
-state (partial-range DONTNEED), purge of write-combining pages and of
-CPU-mapped objects, and a silicon run.
+keep their pins, as for USERPTR), VRAM migration, and a silicon run.
 
 ### Pinned USERPTR pages survive reclaim — native fixtures added
 
