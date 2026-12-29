@@ -24,6 +24,9 @@ use crate::smp::SecureConnections;
 /// Controllers in Secure Connections Only mode (Linux `HCI_SC_ONLY`).
 static SECURE_CONN_ONLY: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTreeSet::new());
 
+/// See [`leaves_out_mitm`].
+static NO_MITM: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTreeSet::new());
+
 /// What is known of [`capable`].
 static CAPABLE: IrqSafeSpinLock<BTreeMap<u16, bool>> = IrqSafeSpinLock::new(BTreeMap::new());
 
@@ -132,10 +135,27 @@ pub(super) fn set_secure_conn(index: u16, from: MgmtSocket, params: &[u8]) -> Ve
     )
 }
 
+/// Whether pairings that controller `index` asks for leave out the wish for
+/// protection against a middleman (Linux `HCI_FORCE_NO_MITM`, debugfs
+/// `force_no_mitm`).
+pub(crate) fn leaves_out_mitm(index: u16) -> bool {
+    NO_MITM.lock().contains(&index)
+}
+
+/// Set [`leaves_out_mitm`].
+pub(crate) fn leave_out_mitm(index: u16, on: bool) {
+    if on {
+        NO_MITM.lock().insert(index);
+    } else {
+        NO_MITM.lock().remove(&index);
+    }
+}
+
 /// Forget the controller.
 pub(super) fn forget(index: u16) {
     SECURE_CONN_ONLY.lock().remove(&index);
     CAPABLE.lock().remove(&index);
+    NO_MITM.lock().remove(&index);
 }
 
 /// Test-only: say whether controller `index` does Secure Connections on
@@ -149,6 +169,7 @@ pub(crate) fn __test_set_capable(index: u16, capable: bool) {
 pub(super) fn __test_reset() {
     SECURE_CONN_ONLY.lock().clear();
     CAPABLE.lock().clear();
+    NO_MITM.lock().clear();
 }
 
 /// Test-only: have controller `index` pair with `mode`, as if userspace had

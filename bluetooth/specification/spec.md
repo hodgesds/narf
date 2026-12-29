@@ -311,7 +311,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `dev_class`, `identity`, `random_address`, `static_address` and
   `identity_resolving_keys` in `hci_debugfs.c`'s formats, from
   `ControllerInfo` and `mgmt::debug_state(index)`, and the tunable
-  `rpa_timeout` (0644, 30 to 86400 seconds), `min_key_size` and
+  `rpa_timeout` (0644, 30 to 86400 seconds), `force_no_mitm` (0644: pairings
+  that this side asks for leave out the MITM bit), `min_key_size` and
   `max_key_size` (0644, the bounds of the LE key size that the next pairing
   agrees to, 7 to 16 octets). `features`, key stores
   without the fields Linux prints, and every other tunable are not

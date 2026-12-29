@@ -4789,6 +4789,9 @@ impl PumpCore {
             .connection_mut(handle)
             .map_or(level, |conn| conn.cipher.ask_level(level));
         initiator.require_level(level);
+        if crate::mgmt::leaves_out_mitm(self.index as u16) {
+            initiator.leave_out_mitm();
+        }
         if crate::mgmt::uses_debug_keys(self.index as u16) {
             initiator.use_debug_key();
         }
@@ -23313,6 +23316,35 @@ mod tests {
         })
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_late_failure_drops_the_bond);
+
+    /// With `force_no_mitm` a Pairing Request does not ask for protection
+    /// against a middleman, though the IO capability allows it.
+    fn smoke_pump_force_no_mitm() -> TestResult {
+        run_fixture(|| {
+            test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+            let fake = Arc::new(ScriptedTransport::new());
+            let handle = gatt_client_bring_up_connected(fake.clone())?;
+            for (off, want) in [(false, smp::AUTH_MITM), (true, 0)] {
+                crate::mgmt::leave_out_mitm(0, off);
+                smp888_replenish(&fake, handle);
+                let io = smp::IoCapability::DisplayYesNo as u8;
+                if smp_initiate_pairing_with_io(0, handle, io) != Some(Ok(())) {
+                    return Err("the pairing did not start");
+                }
+                let _ = pump_once(0);
+                let asked = sent_smp(&fake, handle)
+                    .iter()
+                    .rfind(|pdu| pdu.first() == Some(&smp::SMP_PAIRING_REQUEST))
+                    .and_then(|pdu| pdu.get(3).copied());
+                if asked.map(|auth| auth & smp::AUTH_MITM) != Some(want) {
+                    return Err("the request did not follow the setting");
+                }
+                let _ = smp_cancel_pairing(0, handle);
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_force_no_mitm);
 
     /// A Security Request on a link that has what it asks for already gives
     /// the link a fresh key from the bond, and no new pairing.

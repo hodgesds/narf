@@ -31,6 +31,8 @@
 //!   each with the private address its peer was last seen under.
 //! - `rpa_timeout` (0644, `%llu`): for how many seconds a private address of
 //!   this side is used, 30 to 86400 (EINVAL otherwise), from the next one on.
+//! - `force_no_mitm` (0644, `Y` or `N`): pairings that this side asks for
+//!   leave out the wish for protection against a middleman.
 //! - `min_key_size`, `max_key_size` (0644, `%llu`): the shortest and the
 //!   longest LE key, in octets, that the next pairing agrees to: 7 to 16, the
 //!   first not above the second (EINVAL otherwise).
@@ -191,6 +193,17 @@ fn store_rpa_timeout(index: u16, text: &[u8]) -> Result<(), FsError> {
         .ok_or(FsError::InvalidData)
 }
 
+/// `force_no_mitm_write`: a boolean as `kstrtobool` reads it.
+fn store_no_mitm(index: u16, text: &[u8]) -> Result<(), FsError> {
+    let on = match text {
+        [b'1' | b'y' | b'Y' | b't' | b'T', ..] | [b'o' | b'O', b'n' | b'N', ..] => true,
+        [b'0' | b'n' | b'N' | b'f' | b'F', ..] | [b'o' | b'O', b'f' | b'F', ..] => false,
+        _ => return Err(FsError::InvalidData),
+    };
+    crate::mgmt::leave_out_mitm(index, on);
+    Ok(())
+}
+
 /// `min_key_size_set`, `max_key_size_set`.
 fn store_key_size(index: u16, longest: bool, text: &[u8]) -> Result<(), FsError> {
     core::str::from_utf8(text)
@@ -315,6 +328,18 @@ fn refresh() {
             .store(move |text| {
                 live(index)?;
                 store_rpa_timeout(index as u16, text)
+            })
+        });
+        dir.ensure_file("force_no_mitm", || {
+            DebugFile::show(0o644, move |out| {
+                live(index)?;
+                let on = crate::mgmt::leaves_out_mitm(index as u16);
+                out.push_str(if on { "Y\n" } else { "N\n" });
+                Ok(())
+            })
+            .store(move |text| {
+                live(index)?;
+                store_no_mitm(index as u16, text)
             })
         });
         for (name, longest) in [("min_key_size", false), ("max_key_size", true)] {
@@ -537,6 +562,12 @@ mod tests {
                     && store_rpa_timeout(index as u16, b"60\n").is_ok()
                     && read("rpa_timeout")? == "60\n"
                     && mode("rpa_timeout")? == 0o644
+                    && read("force_no_mitm")? == "N\n"
+                    && store_no_mitm(index as u16, b"x\n").is_err()
+                    && store_no_mitm(index as u16, b"Y\n").is_ok()
+                    && read("force_no_mitm")? == "Y\n"
+                    && store_no_mitm(index as u16, b"0\n").is_ok()
+                    && read("force_no_mitm")? == "N\n"
                     && read("min_key_size")? == "7\n"
                     && read("max_key_size")? == "16\n"
                     && store_key_size(index as u16, false, b"6\n").is_err()

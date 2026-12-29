@@ -1022,7 +1022,7 @@ impl PumpCore {
                 auth_req |= smp::AUTH_CT2;
             }
         }
-        if mitm {
+        if mitm && !crate::mgmt::leaves_out_mitm(self.index as u16) {
             auth_req |= smp::AUTH_MITM;
         }
         let request = smp::Pdu {

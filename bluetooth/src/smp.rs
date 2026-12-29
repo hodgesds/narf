@@ -1465,6 +1465,12 @@ impl<C: SmpCrypto> Initiator<C> {
         }
     }
 
+    /// Do not ask for protection against a middleman. What the key has to
+    /// give stays as it is. Set after [`Self::require_level`].
+    pub fn leave_out_mitm(&mut self) {
+        self.features.auth_req &= !AUTH_MITM;
+    }
+
     /// Pair as the peer asks with the `auth_req` of its Security Request
     /// (Linux `smp_cmd_security_req`), Secure Connections included. A key
     /// protected against a middleman is asked for if the peer wants one, and

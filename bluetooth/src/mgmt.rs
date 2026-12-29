@@ -59,7 +59,7 @@ pub(crate) use oob::{bredr_answer, bredr_present, local_oob, remote_oob, RemoteO
 mod secure_conn;
 #[cfg(any(test, feature = "kernel-test"))]
 pub(crate) use secure_conn::{__test_set_capable, __test_set_secure_conn};
-pub(crate) use secure_conn::{low_energy, secure_connections};
+pub(crate) use secure_conn::{leave_out_mitm, leaves_out_mitm, low_energy, secure_connections};
 
 /// `struct mgmt_hdr` size: opcode(le16) + index(le16) + len(le16).
 pub const MGMT_HDR_SIZE: usize = 6;
