@@ -971,7 +971,7 @@ fn demand_resume(idx: usize) -> Result<bool, EcmError> {
         return Ok(true);
     };
     let c = controller_of(idx).ok_or(EcmError::NoController)?;
-    if narf_scheduler::block_on(resume_ecm_port(&c, hub_slot, port)) {
+    if narf_scheduler::block_on_any(resume_ecm_port(&c, hub_slot, port)) {
         // Waking for demand opens a fresh idle window, so a
         // burst does not flap the port straight back into
         // suspend.
@@ -995,13 +995,11 @@ pub fn send_frame(idx: usize, eth_frame: &[u8]) -> Result<usize, EcmError> {
         (dev.slot_id, dev.bulk_out_dci, dev.max_segment_size)
     };
     let frame = ecm_tx_frame(eth_frame, max_segment_size)?;
-    // The net stack's `SendFn` is sync — bridge to the now-async
-    // bulk_out via block_on. Safe here because the trampoline is
-    // called from netstack TX paths that are not themselves inside
-    // an executor poll.
+    // The net stack's `SendFn` is sync — bridge to the async
+    // bulk_out. The caller may be a task's poll.
     let c = controller_of(idx).ok_or(EcmError::NoController)?;
     let outcome =
-        narf_scheduler::block_on(async move { c.bulk_out(slot_id, bulk_out_dci, frame).await });
+        narf_scheduler::block_on_any(async move { c.bulk_out(slot_id, bulk_out_dci, frame).await });
     match outcome {
         Ok(n) => Ok(n),
         Err(_) => Err(EcmError::Truncated),
@@ -1024,15 +1022,14 @@ pub fn recv_frame(idx: usize, scratch: &mut [u8]) -> Result<Option<&[u8]>, EcmEr
             .ok_or(EcmError::NotBound)?;
         (dev.slot_id, dev.bulk_in_dci)
     };
-    // Sync entry-point on the net RX path; bridge to async bulk_in
-    // via block_on. Called from non-executor contexts. Plain
-    // `async` (not `async move`) so `scratch` is reborrowed into
+    // Sync entry-point on the net RX path; bridge to async bulk_in.
+    // Plain `async` (not `async move`) so `scratch` is reborrowed into
     // the future and stays usable for the return slice below —
     // the NCM `recv_frame` shape; `async move` would move the
     // `&mut` in and E0382 on the borrow after.
     let c = controller_of(idx).ok_or(EcmError::NoController)?;
     let outcome =
-        narf_scheduler::block_on(async { c.bulk_in(slot_id, bulk_in_dci, scratch).await });
+        narf_scheduler::block_on_any(async { c.bulk_in(slot_id, bulk_in_dci, scratch).await });
     match outcome {
         Ok(n) => Ok(ecm_rx_transfer(scratch, n)),
         Err(_) => Err(EcmError::Truncated),

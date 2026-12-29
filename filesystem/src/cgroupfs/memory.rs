@@ -1473,7 +1473,8 @@ impl MemoryState {
     /// event decision.
     fn finish_reserved_charge(&self, now: u64) -> u64 {
         self.peak.fetch_max(now, Ordering::AcqRel);
-        if let Some(high) = *self.high.lock() {
+        let high = *self.high.lock();
+        if let Some(high) = high {
             if now > high {
                 // high is a throttle, not a wall: record only.
                 self.memory_event(MemoryEvent::High);

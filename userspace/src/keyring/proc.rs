@@ -120,10 +120,13 @@ fn describe(out: &mut Vec<u8>, key: &Key, state: State) {
     let is_positive = state == State::Positive;
     let detail = match key.index.kind {
         _ if !is_positive => String::new(),
-        Kind::Keyring => match key.body.lock().links.len() {
-            0 => String::from(": empty"),
-            links => format!(": {links}"),
-        },
+        Kind::Keyring => {
+            let links = key.body.lock().links.len();
+            match links {
+                0 => String::from(": empty"),
+                links => format!(": {links}"),
+            }
+        }
         Kind::User | Kind::Logon => format!(": {}", key.body.lock().data_len),
         Kind::Authority => match key.authority() {
             Some(auth) => {

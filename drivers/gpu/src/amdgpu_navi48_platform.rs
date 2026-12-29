@@ -1757,13 +1757,15 @@ impl Submitter {
                 }
                 _ => {}
             }
-            match *self.media_fence.lock() {
+            let media_fence = *self.media_fence.lock();
+            match media_fence {
                 Some(media) if !frozen[MEDIA_RING as usize] => {
                     completed[MEDIA_RING as usize] = media.completed().ok()?;
                 }
                 _ => {}
             }
-            match *self.jpeg_fence.lock() {
+            let jpeg_fence = *self.jpeg_fence.lock();
+            match jpeg_fence {
                 Some(jpeg) if !frozen[JPEG_RING as usize] => {
                     completed[JPEG_RING as usize] = jpeg.completed().ok()?;
                 }
@@ -1845,14 +1847,20 @@ impl Submitter {
                 Some(sdma) => sdma.completed().ok(),
                 None => Some(0),
             },
-            3 => match *self.media_fence.lock() {
-                Some(media) => media.completed().ok(),
-                None => Some(0),
-            },
-            4 => match *self.jpeg_fence.lock() {
-                Some(jpeg) => jpeg.completed().ok(),
-                None => Some(0),
-            },
+            3 => {
+                let media = *self.media_fence.lock();
+                match media {
+                    Some(media) => media.completed().ok(),
+                    None => Some(0),
+                }
+            }
+            4 => {
+                let jpeg = *self.jpeg_fence.lock();
+                match jpeg {
+                    Some(jpeg) => jpeg.completed().ok(),
+                    None => Some(0),
+                }
+            }
             _ => return None,
         };
         let Some(raw) = sampled else {

@@ -32,7 +32,6 @@ mod tests;
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_aml::Value;
 use narf_filesystem::sysfs::firmware_attributes::{self as class, Show, Store};
@@ -262,48 +261,8 @@ pub(crate) fn boot_param_bool(cmdline: &str, key: &str) -> bool {
 /// The driver mutex (`tlmi_mutex`, `wmi_priv.mutex`) that keeps a
 /// multi-call firmware conversation (opcode password, set, save) whole.
 ///
-/// The holder makes WMI calls, which evaluate AML that may wait on an
-/// interrupt, so it is an owner flag spun on without masking
-/// interrupts (the storage `ReqGate` shape), and the holder blocks
-/// nested executor steps for the hold (`sleep_pumps::block_nested`).
-#[derive(Debug, Default)]
-pub(crate) struct OpGate(AtomicBool);
-
-pub(crate) struct OpGuard<'a> {
-    gate: &'a AtomicBool,
-    _nested: narf_scheduler::sleep_pumps::NestedBlock,
-}
-
-impl OpGate {
-    pub(crate) const fn new() -> Self {
-        Self(AtomicBool::new(false))
-    }
-
-    pub(crate) fn lock(&self) -> OpGuard<'_> {
-        let mut spins: u32 = 0;
-        while self
-            .0
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-            spins = spins.wrapping_add(1);
-            if spins & 0xFF == 0 {
-                narf_lib::sync::service_masked_spin();
-            }
-        }
-        OpGuard {
-            gate: &self.0,
-            _nested: narf_scheduler::sleep_pumps::block_nested(),
-        }
-    }
-}
-
-impl Drop for OpGuard<'_> {
-    fn drop(&mut self) {
-        self.gate.store(false, Ordering::Release);
-    }
-}
+/// The holder makes WMI calls, which evaluate AML that may sleep.
+pub(crate) type OpGate = narf_scheduler::device_lock::SleepingLock<()>;
 
 /// The privilege every firmware-changing store needs: CAP_SYS_ADMIN,
 /// else `-EPERM` (`think-lmi.c` checks `capable(CAP_SYS_ADMIN)` on its

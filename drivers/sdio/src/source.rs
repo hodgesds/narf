@@ -127,7 +127,8 @@ impl Source {
         let controller = self.controller.as_ref().ok_or(Error::Retired)?;
         let card = self.card.as_ref().ok_or(Error::Retired)?;
         let _controller_scope = controller.gate.lock();
-        let _card_scope = card.gate.lock();
+        // The controller before its card, and both before the bus device.
+        let _card_scope = card.gate.lock_nested(1);
         if !controller.current() || !card.current() {
             return Err(Error::Retired);
         }
@@ -139,7 +140,7 @@ impl Source {
                 intx,
                 dma,
             } => {
-                let _native_scope = live.gate.lock();
+                let _native_scope = live.gate.lock_nested(2);
                 struct Operation<F>(F);
                 impl<T, F: FnOnce() -> T> CapOp<BusDeviceCap, Write> for Operation<F> {
                     type Output = T;
@@ -194,7 +195,7 @@ impl Source {
             }
             #[cfg(any(test, feature = "kernel-test"))]
             Native::Fixture(live) => {
-                let _native_scope = live.gate.lock();
+                let _native_scope = live.gate.lock_nested(2);
                 if !live.current() {
                     return Err(Error::Retired);
                 }

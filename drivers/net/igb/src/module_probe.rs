@@ -922,7 +922,8 @@ pub fn register() -> i32 {
 /// the DMA mappings only for a controller whose PCIe master drained and
 /// whose bus mastering is off; anything else stays quarantined.
 pub fn exit() {
-    for igb in CONTROLLERS.lock().drain(..) {
+    let controllers = core::mem::take(&mut *CONTROLLERS.lock());
+    for igb in controllers {
         igb.fail();
         if !quiesce(&igb.mmio) {
             continue;
