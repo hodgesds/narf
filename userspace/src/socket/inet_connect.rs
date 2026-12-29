@@ -441,7 +441,9 @@ impl SocketFile {
         let Some(waits) = AcceptQueue::admits(waiting, *backlog, defers, &self.tcp_sysctls())
         else {
             // The SYN is dropped.
+            let overflow = waiting.established > *backlog as usize;
             drop(state);
+            narf_net::tcp::backlog::dropped_syn(self.net_ns_id(), overflow);
             return Err(SockError::AcceptQueueFull);
         };
         if !pending.push_back(child, half_open.filter(|_| waits)) {

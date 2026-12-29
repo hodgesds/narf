@@ -59,6 +59,7 @@ mod inet_raw;
 mod ktls;
 #[cfg(feature = "kernel-test")]
 mod lock_order_tests;
+mod loopback_end;
 mod netlink_groups;
 mod netlink_nsid;
 mod netlink_port;
@@ -7618,7 +7619,7 @@ impl SocketFile {
                         self.netlink_peer_groups.load(Ordering::Acquire),
                     ));
                 }
-                return match self.peer_addr() {
+                return match self.peer_addr().filter(|_| !self.loopback_is_over()) {
                     Some(a) => SocketOpResult::Addr(a),
                     None => SocketOpResult::Err(SockError::NotConnected),
                 };
@@ -14583,6 +14584,13 @@ impl SocketFile {
             _ => return Err(SockError::NotConnected),
         };
         if tx.is_closed() {
+            if let Some(sent) = Self::send_after_fin(&state, buf.len().min(sndbuf)) {
+                drop(state);
+                if sent != 0 {
+                    self.loopback_was_reset();
+                }
+                return Ok(sent);
+            }
             // `sk_stream_error`: a pending `sk_err` instead, if there is one.
             let error = (self.domain != AF_UNIX)
                 .then(|| tx.take_reset().or_else(|| self.take_pending_error()))

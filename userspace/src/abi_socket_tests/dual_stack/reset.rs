@@ -246,3 +246,78 @@ fn smoke_abi_tcp_reset_before_accept() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/tcp-reset", smoke_abi_tcp_reset_before_accept);
+
+/// `tcp_sendmsg_locked`, `tcp_reset` in TCP_CLOSE_WAIT: the first send to an end that has
+/// closed the connection succeeds, and the reset that it brings is an EPIPE. Then there is
+/// no peer any more (`inet_getname`), and neither is there after a reset by the other end
+/// or once both have sent a FIN.
+fn smoke_abi_tcp_send_to_a_closed_end() -> TestResult {
+    const PORT: u16 = 46_410;
+    with_setup(|| {
+        for at in LOOPS {
+            let family = match at {
+                At::Inet(_) => AF_INET,
+                _ => AF_INET6,
+            };
+            let has_peer = |fd| name(fd, true).is_ok_and(|(found, ..)| found == family);
+            let (client, conn) = ends(at, PORT)?;
+            sockopt_close(&[conn]);
+            if send(client, b"") != Some(0) || events(client)? & POLLERR != 0 || !has_peer(client) {
+                return Err("an end that the other one has closed is not in TCP_CLOSE_WAIT");
+            }
+            if send(client, b"late") != Some(4) || events(client)? & POLLERR == 0 {
+                return Err("the first send to a closed end did not bring a reset");
+            }
+            if has_peer(client) || recv(client) != Some(0) || pending(client)? != 32 {
+                return Err("the reset of a send is not an EPIPE");
+            }
+            if send(client, b"later") != Some(EPIPE) {
+                return Err("a send after the reset is not EPIPE");
+            }
+            sockopt_close(&[client]);
+
+            let (client, conn) = ends(at, PORT + 1)?;
+            Reset::Linger.by(conn, client)?;
+            let after_reset = has_peer(client);
+            sockopt_close(&[client]);
+            let (client, conn) = ends(at, PORT + 2)?;
+            let ended = shutdown(client, SHUT_WR) && has_peer(client) && shutdown(conn, SHUT_WR);
+            if after_reset || !ended || has_peer(client) || has_peer(conn) {
+                return Err("a connection that is over has a peer");
+            }
+            sockopt_close(&[client, conn]);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/tcp-reset", smoke_abi_tcp_send_to_a_closed_end);
+
+/// `tcp_conn_request`: a connection within the host that finds the accept queue full
+/// counts as an overflow and as a drop of its listener.
+fn smoke_abi_tcp_full_queue_within_the_host_is_counted() -> TestResult {
+    use narf_net::tcp::mib::{get, Mib};
+    const PORT: u16 = 46_420;
+    with_setup(|| {
+        for at in LOOPS {
+            let listener = bound(at, SOCK_STREAM, PORT)?;
+            if call(Syscall::SocketListen.raw(), a1(listener, 0)) != Some(0) {
+                return Err("listen failed");
+            }
+            let counts = || [Mib::ListenOverflows, Mib::ListenDrops].map(|counter| get(0, counter));
+            let (first, second) = (socket_for(at, SOCK_STREAM)?, socket_for(at, SOCK_STREAM)?);
+            let before = counts();
+            if connect_at(first, at, PORT) != Some(0) || counts() != before {
+                return Err("the one connection that has room was not taken");
+            }
+            if connect_at(second, at, PORT) == Some(0) || counts() != before.map(|n| n + 1) {
+                return Err("a full accept queue is not counted");
+            }
+            sockopt_close(&[first, second, listener]);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/tcp-reset",
+    smoke_abi_tcp_full_queue_within_the_host_is_counted
+);

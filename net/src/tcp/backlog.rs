@@ -19,6 +19,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 
 use super::core::{lookup_tcb, Tcb};
+use super::mib::{self, Mib};
 
 /// The connections of a listener that `accept` has not returned.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,6 +42,15 @@ impl Add for Waiting {
             young: self.young + other.young,
         }
     }
+}
+
+/// A listener of namespace `net_ns_id` has dropped the SYN of a connection within the
+/// host (`tcp_listendrop`), with `overflow` because its accept queue was full.
+pub fn dropped_syn(net_ns_id: u64, overflow: bool) {
+    if overflow {
+        mib::add(net_ns_id, Mib::ListenOverflows, 1);
+    }
+    mib::add(net_ns_id, Mib::ListenDrops, 1);
 }
 
 /// Those of the connections within the host.
