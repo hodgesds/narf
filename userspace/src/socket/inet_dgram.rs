@@ -574,9 +574,10 @@ impl SocketFile {
 
     /// `__udp_queue_rcv_skb` / `__udpv6_queue_rcv_skb`: a connected socket
     /// saves the hash of the datagram it is about to queue
-    /// (`sock_rps_save_rxhash`).
+    /// (`sock_rps_save_rxhash`), and the CPU (`sk_incoming_cpu_update`).
     pub(super) fn udp_save_rxhash(&self) {
         if self.udp_connected() {
+            self.options.lock().ext.incoming_cpu = narf_lib::percpu::current_cpu() as i32;
             narf_net::udp_sock::sock_rps_save_rxhash(
                 &self.sk_rxhash,
                 narf_net::rps::current_rx_hash(),

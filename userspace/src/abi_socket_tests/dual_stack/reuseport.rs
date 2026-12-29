@@ -235,3 +235,74 @@ fn smoke_abi_incoming_cpu_goes_first() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/dual-stack", smoke_abi_incoming_cpu_goes_first);
+
+/// `sk_incoming_cpu_update`: SO_INCOMING_CPU of a socket that has a peer is the CPU of
+/// the last packet that came, whatever was set before it. That of one without a peer
+/// stays as it is.
+fn smoke_abi_incoming_cpu_is_that_of_the_last_packet() -> TestResult {
+    const PORT: u16 = 46_450;
+    /// No machine of the tests has this CPU.
+    const SET: i32 = 30_000;
+    let get = |fd: u64| sockopt_get_int(fd, SOL_SOCKET, so::SO_INCOMING_CPU);
+    let set = |fd: u64| match sockopt_set_int(fd, SOL_SOCKET, so::SO_INCOMING_CPU, SET)? {
+        0 if get(fd)? == SET => Ok(()),
+        _ => Err("SO_INCOMING_CPU cannot be set"),
+    };
+    let sends = |fd: u64| match send_to(fd, b"x", &[], &[]) {
+        Some(1) => Ok(()),
+        _ => Err("send failed"),
+    };
+    with_setup(|| {
+        for at in PLACES {
+            let listener = listening(at, PORT)?;
+            let client = socket_for(at, SOCK_STREAM)?;
+            if get(client)? != -1 || connect_at(client, at, PORT) != Some(0) {
+                return Err("a new socket has a CPU, or connect failed");
+            }
+            let (conn, _) = accept(listener)?;
+            if ![client, conn]
+                .into_iter()
+                .all(|fd| get(fd).is_ok_and(|cpu| (0..SET).contains(&cpu)))
+            {
+                return Err("the ends of a connection do not know their CPU");
+            }
+            set(conn)?;
+            sends(client)?;
+            if !(0..SET).contains(&get(conn)?) {
+                return Err("data on a connection did not say its CPU");
+            }
+            sockopt_close(&[client, conn, listener]);
+
+            let server = bound(at, SOCK_DGRAM, PORT)?;
+            let client = socket_for(at, SOCK_DGRAM)?;
+            if connect_at(client, at, PORT) != Some(0) {
+                return Err("connect failed");
+            }
+            set(server)?;
+            sends(client)?;
+            if get(server)? != SET {
+                return Err("a datagram changed the CPU of a socket without a peer");
+            }
+            sockopt_close(&[client, server]);
+
+            let (one, other) = (
+                bound(at, SOCK_DGRAM, PORT)?,
+                bound(at, SOCK_DGRAM, PORT + 1)?,
+            );
+            if connect_at(one, at, PORT + 1) != Some(0) || connect_at(other, at, PORT) != Some(0) {
+                return Err("connect failed");
+            }
+            set(other)?;
+            sends(one)?;
+            if !(0..SET).contains(&get(other)?) {
+                return Err("a datagram did not say its CPU to a socket with a peer");
+            }
+            sockopt_close(&[one, other]);
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/dual-stack",
+    smoke_abi_incoming_cpu_is_that_of_the_last_packet
+);

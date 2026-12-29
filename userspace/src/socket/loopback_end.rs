@@ -43,6 +43,33 @@ impl SocketFile {
         Some(len)
     }
 
+    /// `sk_incoming_cpu_update`: an end of the connection within the host that `state` is
+    /// sends. Its data and the ACK for it are handled on this CPU, so that it is the one
+    /// where the last packet of both ends came in.
+    pub(super) fn packet_within(state: &SocketState) {
+        if let SocketState::InetConnected { tx, rx, .. }
+        | SocketState::Inet6Connected { tx, rx, .. } = state
+        {
+            let cpu = narf_lib::percpu::current_cpu() as i32;
+            for ring in [tx, rx] {
+                ring.incoming_cpu.store(cpu, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// What SO_INCOMING_CPU reads (`sk->sk_incoming_cpu`): of a TCP connection the CPU of
+    /// the last packet, if the option was not set since, and else what it was set to. Not
+    /// to be called with the options locked.
+    pub(super) fn incoming_cpu(&self) -> i32 {
+        if let Some((rx, _)) = self.loopback_rings() {
+            return rx.incoming_cpu.load(Ordering::Relaxed);
+        }
+        self.kernel_tcb_id()
+            .and_then(narf_net::tcp::core::incoming_cpu)
+            .filter(|&cpu| cpu != -1)
+            .unwrap_or_else(|| self.options.lock().ext.incoming_cpu)
+    }
+
     /// `tcp_connect`: what the connection before this one ended with counts no more.
     pub(super) fn forget_error(&self) {
         let _ = self.take_pending_error();

@@ -447,7 +447,11 @@ impl SocketFile {
                     )
                 }
             }
-            SO_INCOMING_CPU => put_int(buf, o.ext.incoming_cpu),
+            SO_INCOMING_CPU => {
+                // It takes other locks.
+                drop(o);
+                put_int(buf, self.incoming_cpu())
+            }
             SO_INCOMING_NAPI_ID => put_int(buf, 0),
             SO_MEMINFO => {
                 // LINUX-GAP: sk_get_meminfo — the counters that are not set

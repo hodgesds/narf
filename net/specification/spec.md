@@ -2697,7 +2697,8 @@ Within a group the program decides (`Group::set_program`), which gets the packet
 from behind the header of TCP or UDP on, and answers with the number of the
 socket. Without one, or for a number that no socket has, a keyed hash of both ends
 does, among the sockets of this CPU first if any has `SO_INCOMING_CPU`
-(`reuseport_select_sock`). The listener owns the connection from its SYN until it
+(`reuseport_select_sock`). The `SO_INCOMING_CPU` of a connection is the CPU of its
+last segment (`tcp::core::incoming_cpu`, `sk_incoming_cpu_update`). The listener owns the connection from its SYN until it
 is accepted. Connections are told apart by
 addresses, ports and bound device, so the same four on two devices are two
 connections. `set_bound_device(id, oif)` changes the binding of a listener or a

@@ -5336,7 +5336,8 @@ host, 127.0.0.1 for a socket bound to a v4-mapped address, which reaches no IPv6
 one (`EAFNOSUPPORT`). `socket/udp_demux.rs` decides for both families who gets a
 datagram: the socket on its address before one on any, and of those a connected
 one, one bound to the interface, an AF_INET one and one with `SO_INCOMING_CPU` for
-this CPU first (`compute_score`), and the newest of equal ones. A `SO_REUSEPORT`
+this CPU first (`compute_score`), and the newest of equal ones. A packet for a socket
+with a peer, UDP or TCP, sets that option to its CPU. A `SO_REUSEPORT`
 group, the sockets of one uid, shares the flows, or goes by its program. A
 connect that gives a socket its address takes it out of its group
 (`udp_lib_rehash`). A datagram to

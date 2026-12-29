@@ -14650,6 +14650,7 @@ impl SocketFile {
             }),
             _ => None,
         };
+        Self::packet_within(&state);
         // As in `unix_sendmsg`: the ring is written, and its reader woken,
         // without this socket's state lock.
         drop(state);
@@ -15310,6 +15311,9 @@ impl Drop for SocketFile {
 pub struct RingBuf {
     inner: IrqSafeSpinLock<RingInner>,
     shutdown: AtomicU8,
+    /// `sk_incoming_cpu` of the TCP socket that reads this ring
+    /// ([`SocketFile::packet_within`]).
+    incoming_cpu: AtomicI32,
     /// The reading endpoint closed with data still queued, or reset a TCP
     /// connection ([`RingBuf::reset_peer`]): its writer's `sk_err` until
     /// consumed (see [`SocketFile::take_peer_reset`]), otherwise 0. Consumed by
@@ -15591,6 +15595,7 @@ impl RingBuf {
                 urgent_byte: None,
             }),
             shutdown: AtomicU8::new(0),
+            incoming_cpu: AtomicI32::new(narf_lib::percpu::current_cpu() as i32),
             reset: AtomicI32::new(0),
             capture_credentials: AtomicBool::new(false),
             owner_task: AtomicU64::new(0),

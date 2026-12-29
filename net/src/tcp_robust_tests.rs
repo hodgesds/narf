@@ -48,6 +48,7 @@ use crate::tcp::window::receive_window;
 mod comp_sack;
 mod delack;
 mod dual_stack;
+mod incoming_cpu;
 mod ip_fields;
 mod keepalive;
 mod mss;

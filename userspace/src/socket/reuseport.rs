@@ -177,6 +177,11 @@ impl SocketFile {
         if let Some(group) = self.group() {
             group.set_incoming_cpu(self.group_key(), cpu);
         }
+        if let Some((rx, _)) = self.loopback_rings() {
+            rx.incoming_cpu.store(cpu, Ordering::Relaxed);
+        } else if let Some(id) = self.kernel_tcb_id() {
+            narf_net::tcp::core::set_incoming_cpu(id, cpu);
+        }
         self.update_choice();
     }
 

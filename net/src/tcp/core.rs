@@ -299,6 +299,9 @@ pub struct Tcb {
     pub(super) ip_id: AtomicU16,
     /// The type of service or traffic class of the segment that came last.
     pub(super) rcv_tos: u8,
+    /// `sk->sk_incoming_cpu`: the CPU of the last segment that came, or what
+    /// SO_INCOMING_CPU has set since. -1 before either.
+    incoming_cpu: i32,
     /// Who may be bound to the local port beside this connection.
     pub port_sharing: PortSharing,
     /// The local port came from a bind(), this connection's or its
@@ -1398,6 +1401,7 @@ impl Tcb {
             packets: Packets::default(),
             ip_id: AtomicU16::new(crate::ip_output::get_random_u16()),
             rcv_tos: 0,
+            incoming_cpu: -1,
             port_sharing: PortSharing::default(),
             port_bound: false,
             max_pacing_rate: u64::MAX,
@@ -5296,6 +5300,19 @@ pub fn set_priority(id: u32, priority: u32) -> Result<(), ()> {
     Ok(())
 }
 
+/// `SO_INCOMING_CPU` of the connection `id`: the CPU that its last segment came in on,
+/// if [`set_incoming_cpu`] was not called since; -1 when there is neither.
+pub fn incoming_cpu(id: u32) -> Option<i32> {
+    Some(lookup_tcb(id)?.lock().incoming_cpu)
+}
+
+/// `setsockopt(SO_INCOMING_CPU)` on the connection `id`. It counts until a segment comes.
+pub fn set_incoming_cpu(id: u32, cpu: i32) {
+    if let Some(arc) = lookup_tcb(id) {
+        arc.lock().incoming_cpu = cpu;
+    }
+}
+
 /// `IP_TTL`, `IP_TOS`, `IP_MINTTL`, `IP_MTU_DISCOVER` and what IPv6 has for them,
 /// on a connection or a listener: for every segment from now on.
 pub fn set_ip_fields(id: u32, fields: IpFields) {
@@ -8256,6 +8273,7 @@ fn process_in_state(
 
     // ── RST handling (RFC 9293 §3.10.7.3) ──
     if hdr.flags & FLAG_RST != 0 {
+        arc.lock().incoming_cpu = narf_lib::percpu::current_cpu() as i32;
         handle_rst(arc, hdr, payload.len(), parsed.timestamps);
         return;
     }
@@ -8266,6 +8284,8 @@ fn process_in_state(
     let verdict = {
         let mut t = arc.lock();
         t.rcv_tos = rx.tos;
+        // `sk_incoming_cpu_update`.
+        t.incoming_cpu = narf_lib::percpu::current_cpu() as i32;
         if is_opened_by_listener(&t) {
             let v6 = t.is_ipv6;
             t.packets.open(v6, rx);
