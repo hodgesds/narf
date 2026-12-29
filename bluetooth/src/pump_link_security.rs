@@ -578,6 +578,7 @@ impl PumpCore {
                 self.channels_secured(conn_idx);
             }
             self.report_due_level(handle);
+            self.start_cross_pairing(conn_idx);
         }
         self.link_security_settled(handle);
     }
@@ -788,8 +789,11 @@ impl PumpCore {
             Some(SmpSession::Initiator(i)) if i.state == smp::PairingState::AuthComplete
         );
         if waited {
-            conn.smp = None;
+            let late = conn.smp.take().is_some_and(|s| s.leaves_keys());
             crate::mgmt::pairing_complete(self.index, peer, crate::mgmt::STATUS_AUTH_FAILED);
+            if late {
+                self.drop_late_keys(&peer);
+            }
         }
         self.link_security_settled(handle);
         // An error means that it is already on its way down.
@@ -930,7 +934,7 @@ impl PumpCore {
     /// falls short, authentication and encryption are asked for once
     /// (`asked`), and the open is held until that has ended.
     fn gate(&mut self, conn_idx: usize, level: u8, asked: &mut bool, inbound: bool) -> Gate {
-        match self.link_security(conn_idx, level) {
+        match self.link_security(conn_idx, level, inbound) {
             LinkSecurity::Met => Gate::Open,
             LinkSecurity::Settling => Gate::Hold,
             LinkSecurity::KeyTooShort => Gate::Refuse,
@@ -956,12 +960,14 @@ impl PumpCore {
     /// encryption depends on its peer (Linux `hci_conn_security`): one
     /// older than Bluetooth 2.1 gives LOW without a key, any other does
     /// not. An LE link that still runs on a short term key changes to the
-    /// long term key first, if the legacy pairing has left one
-    /// (`smp_sufficient_security` with `SMP_USE_LTK`).
-    fn link_security(&self, conn_idx: usize, level: u8) -> LinkSecurity {
+    /// long term key before this side opens anything, if the legacy pairing
+    /// has left one (`smp_sufficient_security` with `SMP_USE_LTK`); the peer
+    /// need not do that (`SMP_ALLOW_STK`).
+    fn link_security(&self, conn_idx: usize, level: u8, inbound: bool) -> LinkSecurity {
         let conn = &self.connections[conn_idx];
         let short_term = conn.le && conn.encrypted && conn.cipher.on_stk && conn.smp.is_none();
-        if short_term && level > BT_SECURITY_LOW && self.bond_of(conn_idx).is_some() {
+        let changes_key = short_term && !inbound && self.bond_of(conn_idx).is_some();
+        if changes_key && level > BT_SECURITY_LOW {
             return LinkSecurity::Short;
         }
         if !conn.le && !conn.encrypted && level > BT_SECURITY_SDP {

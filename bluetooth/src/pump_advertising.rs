@@ -254,7 +254,10 @@ impl PumpCore {
         if self.advertising.asks(peer) {
             self.advertising.directed = None;
         }
-        self.advertising.queue.clear();
+        // Another peer is asked all the same.
+        if !self.advertising.is_directed() {
+            self.advertising.queue.clear();
+        }
     }
 
     /// The controller has ended a directed advertisement by itself. The peer

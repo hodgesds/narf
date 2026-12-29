@@ -982,7 +982,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   the pairing goes on, but Identity Information, Identity Address Information
   or Signing Information out of turn is Key Rejected (0x0F), and a Pairing
   Failed always ends the pairing, and the link with Authentication Failure.
-  A pairing that fails, or whose link ends, after it has given a long term key
+  A pairing that fails, whose key does not encrypt the link, or whose link
+  ends, after it has given a long term key
   leaves the peer without any: the bond from before is gone as well (Linux
   `smp_chan_destroy`).
   Crypto
@@ -999,8 +1000,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   Passkey Entry Failed (0x01), and a key protected against a middleman is
   HIGH, not FIPS. The link is encrypted with the short term key; each side
   then hands out the LTK, EDIV and Rand it takes as the Peripheral. A link
-  whose pairing left such a key changes to it when a channel asks for more
-  than LOW. A responder that agreed on Secure Connections and gets a legacy
+  whose pairing left such a key changes to it when this side opens a channel
+  that asks for more than LOW. A responder that agreed on Secure Connections and gets a legacy
   Confirm goes on with that, for Just Works alone. In Secure Connections Only
   mode all of this is Authentication Requirements (0x03).
   Both roles refuse a peer key that is not on P-256 (0x08) or repeats

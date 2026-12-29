@@ -5988,6 +5988,7 @@ impl PumpCore {
         // mgmt-initiated pairing, if this event ended one: `Some(true)`
         // when an initiator session just completed (Done), `Some(false)`
         // when one just failed.
+        let mut lost = None;
         let (outs, bond, initiator_done) = match self.connection_mut(handle) {
             None => (Vec::new(), None, None),
             Some(conn) => {
@@ -6035,7 +6036,8 @@ impl PumpCore {
                     // authenticated, so this is a silent clear, not a
                     // Pairing Failed — there is nothing left to fail.
                     let was_initiator = matches!(conn.smp, Some(SmpSession::Initiator(_)));
-                    conn.smp = None;
+                    let late = conn.smp.take().is_some_and(|s| s.leaves_keys());
+                    lost = late.then_some(conn.peer_addr);
                     (
                         Vec::new(),
                         None,
@@ -6047,6 +6049,9 @@ impl PumpCore {
         let conn_idx = self.connections.iter().position(|c| c.handle == handle);
         if let (Some(bond), Some(conn_idx)) = (bond, conn_idx) {
             self.store_paired_bond(conn_idx, bond);
+        }
+        if let Some(peer) = lost {
+            self.drop_late_keys(&peer);
         }
         // Terminal initiator outcome: complete a mgmt-initiated pairing
         // (issue #815). mgmt ignores it when no PAIR_DEVICE started this
@@ -6060,7 +6065,11 @@ impl PumpCore {
                 } else {
                     crate::mgmt::STATUS_AUTH_FAILED
                 };
-                crate::mgmt::pairing_complete(self.index, peer, status);
+                if crate::mgmt::pairing_complete(self.index, peer, status) {
+                    if let Some(conn) = self.connection_mut(handle) {
+                        conn.forget_parameters(false);
+                    }
+                }
             }
         }
         let le = self
@@ -23334,7 +23343,7 @@ mod tests {
 
     /// A pairing that fails before it has given a key leaves the bond from
     /// before, one that fails afterwards does not (Linux
-    /// `smp_chan_destroy`).
+    /// `smp_chan_destroy`), nor does one whose key does not encrypt the link.
     fn smoke_pump_late_failure_drops_the_bond() -> TestResult {
         run_fixture(|| {
             test_entropy::install_stream(0x0123_4567_89AB_CDEF);
@@ -23342,7 +23351,7 @@ mod tests {
             let handle = gatt_client_bring_up_connected(fake.clone())?;
             set_bondable(true);
             let peer = [0x00, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5];
-            for late in [false, true] {
+            for (late, refused) in [(false, false), (true, false), (true, true)] {
                 let _ = store_bond(0, id_bond(peer, [0x5C; 16]));
                 smp888_replenish(&fake, handle);
                 if smp_initiate_pairing(0, handle) != Some(Ok(())) {
@@ -23358,7 +23367,12 @@ mod tests {
                 });
                 let reason = [smp::SMP_FAILED_UNSPECIFIED];
                 let failed = smp888_acl(handle, smp::SMP_PAIRING_FAILED, &reason);
-                let _ = smp888_step_acls(&fake, &[failed], handle);
+                if refused {
+                    fake.enqueue_event(smp888_encryption_change_event(handle, 0x05, 0));
+                    let _ = pump_once(0);
+                } else {
+                    let _ = smp888_step_acls(&fake, &[failed], handle);
+                }
                 if bond_count(0) != Some(usize::from(!late)) {
                     return Err("the failure did not decide about the bond as it should");
                 }
