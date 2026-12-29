@@ -9128,7 +9128,10 @@ fn smoke_scheduler_logical_domain_survives_suspension() -> TestResult {
                 },
             );
         } else {
-            crate::spawn_with_spec_in_domain(
+            // Reports the domain from its first poll on and enters no scope of
+            // its own: `spawn_with_spec_in_domain` opens one for each poll,
+            // which never spans an await.
+            crate::spawn_with_spec_reported_domain(
                 future,
                 crate::TaskSpec::default(),
                 DomainId::USERSPACE_K,
