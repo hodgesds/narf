@@ -92,6 +92,8 @@ pub mod pci_dev;
 mod pci_hooks;
 mod pci_resource_lines;
 mod perf_pmus;
+#[cfg(feature = "kernel-test")]
+mod published_tests;
 mod rcutree;
 #[cfg(target_arch = "x86_64")]
 mod speculation_control;
@@ -114,19 +116,21 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
-use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
+use narf_lib::sync::{lock_with_spare, shared_arc, IrqSafeSpinLock};
 use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_map::TcbChunks;
 
 use narf_lib::cpumask::CpuMask;
 use narf_lib::readiness::Readiness;
 use narf_lib::smp;
+use narf_scheduler::callback_gate::{may_wait, CallbackGate};
 
+use crate::published;
 use crate::uevent::UeventAction;
 use crate::writeback::NodeStat;
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, FsInstance, Mode, Stat};
@@ -606,6 +610,13 @@ pub struct Kobject {
     net_symlinks: IrqSafeSpinLock<TcbMap<(u64, ArenaString), NetSymlink>>,
     /// The attributes that every network namespace has for itself.
     net_attrs: IrqSafeSpinLock<TcbMap<&'static str, NetAttr>>,
+    /// `kernfs_node::active` of the files that were used: who is in a callback of
+    /// the file, for its removal to wait for.
+    gates: IrqSafeSpinLock<TcbMap<ArenaString, Arc<CallbackGate>>>,
+    /// `KERNFS_REMOVING`: the directory is out of the tree. Set for good.
+    removed: AtomicBool,
+    /// Programs mapped files of this directory (`kernfs_open_node::nr_mmapped`).
+    mapped: AtomicBool,
 }
 
 /// A symlink to a network device's directory.
@@ -639,7 +650,7 @@ impl Kobject {
     /// Create a root kobject (no parent).
     pub fn new_root(name: impl Into<String>) -> Arc<Self> {
         let name: String = name.into();
-        Arc::new(Self {
+        shared_arc(Self {
             name: ArenaString::copy_from_str(&name),
             // `kernfs_create_root`: the root is the first node of its
             // hierarchy, id 1.
@@ -658,6 +669,9 @@ impl Kobject {
             net_ns: None,
             net_symlinks: IrqSafeSpinLock::new(TcbMap::new()),
             net_attrs: IrqSafeSpinLock::new(TcbMap::new()),
+            gates: IrqSafeSpinLock::new(TcbMap::new()),
+            removed: AtomicBool::new(false),
+            mapped: AtomicBool::new(false),
         })
     }
 
@@ -675,7 +689,7 @@ impl Kobject {
         net_ns: Option<u64>,
     ) -> Arc<Self> {
         let name: String = name.into();
-        let child = Arc::new(Self {
+        let child = shared_arc(Self {
             name: ArenaString::copy_from_str(&name),
             ino: kernfs_next_ino(),
             node_inos: IrqSafeSpinLock::new(TcbMap::new()),
@@ -692,8 +706,15 @@ impl Kobject {
             net_ns,
             net_symlinks: IrqSafeSpinLock::new(TcbMap::new()),
             net_attrs: IrqSafeSpinLock::new(TcbMap::new()),
+            gates: IrqSafeSpinLock::new(TcbMap::new()),
+            removed: AtomicBool::new(false),
+            mapped: AtomicBool::new(false),
         });
         lock_with_spare(|| parent.children.lock(), 1).push(child.clone());
+        // Either this sees that the parent is gone, or its removal sees the child.
+        if parent.removed.load(Ordering::Acquire) {
+            child.close_files();
+        }
         child
     }
 
@@ -792,7 +813,8 @@ impl Kobject {
     }
 
     /// Remove a direct child by name. Dynamic kernel subsystems use this
-    /// when their backing object is finally reclaimed.
+    /// when their backing object is finally reclaimed. Waits for the callbacks
+    /// below it, as [`kobject_remove_attr`] does.
     pub fn remove_child(&self, name: &str) -> bool {
         self.remove_child_in(name, 0)
     }
@@ -805,8 +827,99 @@ impl Kobject {
         let Some(index) = index else {
             return false;
         };
-        children.swap_remove(index);
+        let child = children.swap_remove(index);
+        // Its callbacks hold a driver's own objects, whose drop may come back
+        // here: not with the lock held.
+        drop(children);
+        child.close_files();
+        if !child.drain() && !may_wait() {
+            UNSETTLED.lock().push(Arc::downgrade(&child));
+        }
+        drop(child);
         true
+    }
+
+    /// Run `call`, a callback of the file `name`, unless the file is gone. Its
+    /// removal waits until the run is over (`kernfs_get_active`).
+    fn active<R>(&self, name: &str, call: impl FnOnce() -> R) -> Option<R> {
+        let gate = {
+            let mut gates = self.gates.lock();
+            // `close_files` sets it before it closes the gates that are there.
+            if self.removed.load(Ordering::Acquire) {
+                return None;
+            }
+            let name = ArenaString::copy_from_str(name);
+            gates
+                .get_or_insert_with(name, || shared_arc(CallbackGate::new()))
+                .clone()
+        };
+        gate.run(call)
+    }
+
+    /// `kernfs_remove` of the file `name`, whose callbacks are out of the tables:
+    /// none begins any more, and none still runs when this returns but the
+    /// caller's own, if the caller may wait for them
+    /// ([`CallbackGate::close_and_wait`]).
+    fn drain_file(&self, name: &str) {
+        let gate = {
+            let mut gates = self.gates.lock();
+            // `drain` goes through those of a removed directory.
+            if self.removed.load(Ordering::Acquire) {
+                gates.get(name).cloned()
+            } else {
+                gates.remove(name)
+            }
+        };
+        if let Some(gate) = gate {
+            gate.close_and_wait();
+        }
+    }
+
+    /// The first half of `__kernfs_remove` of this directory: let no callback of
+    /// a file here or below begin any more.
+    fn close_files(&self) {
+        self.removed.store(true, Ordering::Release);
+        for gate in self.gates.lock().values() {
+            gate.close();
+        }
+        self.for_children(|child| child.close_files());
+    }
+
+    /// The second half (`kernfs_drain`): wait for the callbacks that run, let go
+    /// of what the binary files hold, and take the files' pages from the programs
+    /// that mapped them. False if a callback still runs, other than the caller's
+    /// own.
+    fn drain(self: &Arc<Self>) -> bool {
+        let mut over = true;
+        let mut next = 0;
+        loop {
+            // None comes or goes: the directory is removed.
+            let gate = self.gates.lock().values().nth(next).cloned();
+            let Some(gate) = gate else { break };
+            over &= gate.close_and_wait();
+            next += 1;
+        }
+        bin_ops::clear_all(self);
+        if self.mapped.load(Ordering::Acquire) {
+            for attr_name in self.bin_attr_names() {
+                let kobj = self.clone();
+                // An address space that is gone meanwhile has no mapping either.
+                let _ = crate::unmap_mapping_range(&SysBinAttrFile { kobj, attr_name }, 0);
+            }
+        }
+        self.for_children(|child| over &= child.drain());
+        over
+    }
+
+    /// Call `f` for each child, with no lock held.
+    fn for_children(&self, mut f: impl FnMut(&Arc<Kobject>)) {
+        let mut next = 0;
+        loop {
+            let child = self.children.lock().get(next).cloned();
+            let Some(child) = child else { break };
+            f(&child);
+            next += 1;
+        }
     }
 
     /// Add (or replace) a symlink child `name` pointing at `target`.
@@ -943,21 +1056,39 @@ impl Kobject {
 
     /// Render a text attribute, preserving a device read error for the caller.
     pub fn attr_show_result(&self, name: &str) -> Result<String, FsError> {
-        let show = self
-            .attrs
-            .lock()
-            .get(name)
-            .cloned()
-            .ok_or(FsError::NotFound)?;
-        show()
+        if !self.attrs.lock().contains_key(name) {
+            return Err(FsError::NotFound);
+        }
+        let text = self.active(name, || {
+            let show = self.attrs.lock().get(name).cloned();
+            let show = show.ok_or(FsError::NoDevice)?;
+            show()
+        });
+        text.unwrap_or(Err(FsError::NoDevice))
+    }
+
+    /// What the device's `uevent` file says, for an event (`dev_uevent`). Also when
+    /// the directory is gone already, as below a USB device that was unplugged:
+    /// then it is the device's owner who sends its last event.
+    fn uevent_text(&self) -> Option<String> {
+        let show = self.attrs.lock().get("uevent").cloned()?;
+        let text = self.active("uevent", || show());
+        text.unwrap_or_else(|| show()).ok()
     }
 
     /// Call the store function for `name` with raw user bytes.
     /// Returns `None` if `name` has no store callback (attr is read-only).
     /// Linux ref: `sysfs_kf_write` (fs/sysfs/file.c:160).
     pub fn attr_store(&self, name: &str, data: &[u8]) -> Option<Result<(), crate::FsError>> {
-        let store = self.store_attrs.lock().get(name)?.clone();
-        Some(store(data))
+        if !self.attr_is_writable(name) {
+            return None;
+        }
+        let stored = self.active(name, || {
+            let store = self.store_attrs.lock().get(name).cloned();
+            let store = store.ok_or(FsError::NoDevice)?;
+            store(data)
+        });
+        Some(stored.unwrap_or(Err(FsError::NoDevice)))
     }
 
     /// True if `name` has a registered store callback (i.e. is writable).
@@ -973,18 +1104,55 @@ impl Kobject {
         self.attrs.lock().keys().copied().find(|&k| k == name)
     }
 
-    /// Call the bin-attr read function for `name`.
+    /// Call the bin-attr read function for `name`. `None` if there is no such
+    /// file, or no more.
     pub fn bin_attr_read(&self, name: &str, offset: usize, buf: &mut [u8]) -> Option<usize> {
+        self.find_bin_attr_key(name)?;
         // Clone the Arc and DROP the map lock before calling out: a reader
         // that touches sysfs again would otherwise re-enter this
         // non-reentrant lock.
-        let read = self.bin_attrs.lock().get(name)?.clone();
-        Some(read(offset, buf))
+        self.active(name, || {
+            let read = self.bin_attrs.lock().get(name).cloned();
+            read.map(|read| read(offset, buf))
+        })
+        .flatten()
     }
 
     /// True if `name` is a registered text or binary attribute.
     pub fn has_attr(&self, name: &str) -> bool {
         self.attrs.lock().contains_key(name) || self.bin_attrs.lock().contains_key(name)
+    }
+}
+
+/// Directories that were removed where nobody could wait for their callbacks.
+/// Whoever runs one keeps the directory alive.
+static UNSETTLED: IrqSafeSpinLock<TcbVec<Weak<Kobject>>> = IrqSafeSpinLock::new(TcbVec::new());
+
+/// For a caller that removes directories with a lock held, which does not wait
+/// for their callbacks ([`Kobject::remove_child`]). Make one before the lock is
+/// taken. It is then dropped after the lock's guard, and waits.
+#[must_use = "it waits when it is dropped"]
+#[derive(Debug)]
+pub struct SettleRemovals(());
+
+impl SettleRemovals {
+    pub fn after_unlock() -> Self {
+        Self(())
+    }
+}
+
+impl Drop for SettleRemovals {
+    fn drop(&mut self) {
+        // With another lock held the next one waits.
+        while may_wait() {
+            let removed = UNSETTLED.lock().first().cloned();
+            let Some(removed) = removed else { break };
+            // Not taken off before: another caller may wait for the same one.
+            if let Some(dir) = removed.upgrade() {
+                dir.drain();
+            }
+            UNSETTLED.lock().retain(|dir| !dir.ptr_eq(&removed));
+        }
     }
 }
 
@@ -1105,7 +1273,8 @@ pub fn register_block_dev_link(major: u32, minor: u32, class: &str, name: &str) 
 ///            (fs/sysfs/file.c:413).
 ///
 /// Accepts either a function pointer (`fn() -> String`) or a capturing
-/// closure.  Both are wrapped in an `Arc` for storage.
+/// closure.  Both are kept in shared memory; the callback runs, and is
+/// dropped, in the protection domain that publishes it (`published.rs`).
 pub fn kobject_add_attr<F>(kobj: &Kobject, name: &'static str, show: F)
 where
     F: Fn() -> String + Send + Sync + 'static,
@@ -1118,7 +1287,8 @@ pub fn kobject_add_fallible_attr<F>(kobj: &Kobject, name: &'static str, show: F)
 where
     F: Fn() -> Result<String, FsError> + Send + Sync + 'static,
 {
-    kobj.attrs.lock().insert(name, Arc::new(show));
+    // The one before is dropped after the lock (as in [`kobject_remove_attr`]).
+    let _before = kobj.attrs.lock().insert(name, published::show(show));
 }
 
 /// Notify poll/epoll observers of a text attribute after publishing its value.
@@ -1134,18 +1304,29 @@ pub fn kobject_notify(kobj: &Kobject, name: &str) {
 
 /// Remove a text attribute (and its store, mode and notification state).
 /// Linux ref: `sysfs_remove_file` / `sysfs_unmerge_group`.
+///
+/// When this returns nobody is in its callbacks any more, nor enters them, so
+/// what they work on may go. There are two exceptions. A callback that removes
+/// its own file is not waited for (Linux needs `sysfs_remove_file_self` for
+/// that). And a caller that may not sleep or has a lock, which a callback may
+/// want, does not wait at all: what a callback captured then lives until the last
+/// run of it is over. The same holds for [`Kobject::remove_child`].
 pub fn kobject_remove_attr(kobj: &Kobject, name: &str) {
-    kobj.attrs.lock().remove(name);
-    kobj.store_attrs.lock().remove(name);
+    // What the callbacks captured is dropped at the end, with no lock held.
+    let _show = kobj.attrs.lock().remove(name);
+    let _store = kobj.store_attrs.lock().remove(name);
+    let _effect = kobj.read_effects.lock().remove(name);
     kobj.modes.lock().remove(name);
-    kobj.read_effects.lock().remove(name);
     kobj.attr_events.lock().remove(name);
+    kobj.drain_file(name);
 }
 
 /// Add a binary attribute to a kobject.
 /// Linux ref: `sysfs_create_bin_file` (fs/sysfs/bin.c:209).
 pub fn kobject_add_bin_attr(kobj: &Kobject, name: &'static str, read: BinAttrRead) {
-    kobj.bin_attrs.lock().insert(name, read);
+    // The caller's `Arc` may be its own domain's memory like what it captures.
+    let read = published::read(move |offset: usize, buf: &mut [u8]| read(offset, buf));
+    let _before = kobj.bin_attrs.lock().insert(name, read);
 }
 
 /// [`kobject_add_attr`] for an attribute declared with `mode` rather than
@@ -1172,7 +1353,7 @@ pub(crate) fn kobject_add_read_effect_attr<F>(
 ) where
     F: Fn() -> Result<String, FsError> + Send + Sync + 'static,
 {
-    kobj.read_effects.lock().insert(name, Arc::new(show));
+    let _before = kobj.read_effects.lock().insert(name, published::show(show));
     kobject_add_attr_mode(kobj, name, mode, String::new);
 }
 
@@ -1221,7 +1402,10 @@ where
     G: Fn(&[u8]) -> Result<(), crate::FsError> + Send + Sync + 'static,
 {
     kobject_add_attr(kobj, name, show);
-    kobj.store_attrs.lock().insert(name, Arc::new(store));
+    let _before = kobj
+        .store_attrs
+        .lock()
+        .insert(name, published::store(store));
 }
 
 /// [`kobject_add_writable_attr`] for an attribute that every network namespace has
@@ -1251,7 +1435,10 @@ pub fn kobject_add_fallible_writable_attr<F, G>(
     G: Fn(&[u8]) -> Result<(), crate::FsError> + Send + Sync + 'static,
 {
     kobject_add_fallible_attr(kobj, name, show);
-    kobj.store_attrs.lock().insert(name, Arc::new(store));
+    let _before = kobj
+        .store_attrs
+        .lock()
+        .insert(name, published::store(store));
 }
 
 /// Install a writable `uevent` attr on `kobj`: `show()` returns `body`, and
@@ -1429,7 +1616,7 @@ fn kobject_emit_uevent_extra(
     // `zap_modalias_env`: KOBJ_UNBIND carries no MODALIAS.
     let zap = |k: &str| action == UeventAction::Unbind && k == "MODALIAS";
     extras.retain(|(k, _)| !zap(k));
-    if let Some(text) = kobj.attr_show("uevent") {
+    if let Some(text) = kobj.uevent_text() {
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
                 if !matches!(k, "ACTION" | "DEVPATH" | "SUBSYSTEM" | "SEQNUM") && !zap(k) {
@@ -1665,6 +1852,7 @@ pub fn refresh_block_devices() {
             disk.knobs.ensure(&*disk.dev);
         }
     }
+    let _settle = SettleRemovals::after_unlock();
     let mut published = BLOCK_PUBLICATION.lock();
     let registered = narf_block::block_devices_in_pieces();
     // A partition lives in its disk's directory.
@@ -3078,6 +3266,7 @@ fn remove_phy0_if_unused(root: &Arc<Kobject>, devices: &Arc<Kobject>) {
 /// The net-interface data comes from the hook installed via
 /// `install_net_snapshot_hook` — avoids a hard dep on `narf-net`.
 pub fn populate_net_class() {
+    let _settle = SettleRemovals::after_unlock();
     let mut published = NET_PUBLICATION.lock();
     let root = get_root();
     let class_net = {
@@ -3208,6 +3397,7 @@ pub fn sync_bonding_slave(key: &str) {
 /// Call `publish` with `/sys/devices` and each directory that device `key` is
 /// published in.
 fn sync_net_kobjects(key: &str, publish: impl Fn(&Arc<Kobject>, &Arc<Kobject>)) {
+    let _settle = SettleRemovals::after_unlock();
     let published = NET_PUBLICATION.lock();
     let Some((net_ns, name)) = published.get(key) else {
         return;
@@ -3387,6 +3577,7 @@ pub fn sync_net_links(key: &str) {
 /// (`device_rename`), and one that went to another network namespace is removed
 /// from the old one and new in the other. `key` is [`NetIfaceInfo::key`].
 pub fn sync_net_iface(key: &str, emit: bool) {
+    let _settle = SettleRemovals::after_unlock();
     let mut published = NET_PUBLICATION.lock();
     let Some(info) = net_snapshot(key) else {
         unpublish_net_iface_locked(&mut published, key, emit);
@@ -3451,6 +3642,7 @@ pub fn sync_net_iface(key: &str, emit: bool) {
 /// `/sys/devices/.../net/<name>` kobject, emitting a `REMOVE` uevent. `key` is
 /// [`NetIfaceInfo::key`].
 pub fn unpublish_net_iface(key: &str) {
+    let _settle = SettleRemovals::after_unlock();
     let mut published = NET_PUBLICATION.lock();
     unpublish_net_iface_locked(&mut published, key, true);
 }
@@ -4185,6 +4377,7 @@ fn publish_mice() {
 }
 
 fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
+    let _settle = SettleRemovals::after_unlock();
     let _publication = INPUT_PUBLICATION.lock();
     let Some(device) = narf_input::evdev::ROUTER.node(id) else {
         return;
@@ -4451,6 +4644,7 @@ fn publish_input_device(id: narf_input::evdev::DeviceId, emit: bool) {
 }
 
 fn unpublish_input_device(id: narf_input::evdev::DeviceId) {
+    let _settle = SettleRemovals::after_unlock();
     let _publication = INPUT_PUBLICATION.lock();
     let root = get_root();
     let Some(parent) = root
@@ -7560,13 +7754,19 @@ impl FileOps for SysBinAttrFile {
         let n = self
             .kobj
             .bin_attr_read(self.attr_name, offset as usize, buf)
-            .unwrap_or(0);
-        Box::pin(async move { Ok(n) })
+            .ok_or(FsError::NoDevice);
+        Box::pin(async move { n })
     }
 
     fn write<'a>(&'a self, offset: u64, buf: &'a [u8]) -> FsFuture<'a, usize> {
         let r = bin_ops::write(&self.kobj, self.attr_name, offset, buf);
-        Box::pin(async move { r.unwrap_or(Err(FsError::ReadOnly)) })
+        // A removed directory has let go of the writes.
+        let without = if self.kobj.removed.load(Ordering::Acquire) {
+            FsError::NoDevice
+        } else {
+            FsError::ReadOnly
+        };
+        Box::pin(async move { r.unwrap_or(Err(without)) })
     }
 
     fn validate_mmap(
@@ -7584,6 +7784,12 @@ impl FileOps for SysBinAttrFile {
     fn mmap_backing(&self, offset: u64, len: usize) -> Result<crate::MmapBacking, FsError> {
         bin_ops::mmap_backing(&self.kobj, self.attr_name, offset, len)
             .unwrap_or(Err(FsError::Unsupported))
+    }
+
+    /// The file's own, whichever lookup the mapping came from: the removal of the
+    /// file finds its mappings by this.
+    fn mmap_backing_identity(&self) -> usize {
+        self.ino() as usize
     }
 
     fn stat(&self) -> Stat {
@@ -7626,7 +7832,7 @@ impl SysAttrFile {
             .attr_events
             .lock()
             .get_or_insert_with(attr_name, || {
-                Arc::new(AttrEvents {
+                shared_arc(AttrEvents {
                     generation: AtomicU64::new(1),
                     waiters: Readiness::new(0),
                 })
@@ -7644,15 +7850,24 @@ impl SysAttrFile {
 
     /// The attribute's text, for a read at `offset`.
     fn show(&self, offset: u64) -> Result<String, FsError> {
-        if let Some(attr) = self.kobj.net_attr(self.attr_name) {
-            return Ok((attr.show)(self.net_ns));
+        let (kobj, name) = (&self.kobj, self.attr_name);
+        if let Some(attr) = kobj.net_attr(name) {
+            return kobj
+                .active(name, || (attr.show)(self.net_ns))
+                .ok_or(FsError::NoDevice);
         }
-        let effect = self.kobj.read_effects.lock().get(self.attr_name).cloned();
+        let effect = kobj.read_effects.lock().get(name).cloned();
         let Some(effect) = effect else {
-            return self.kobj.attr_show_result(self.attr_name);
+            // An open file outlives its attribute (`-ENODEV`).
+            return kobj.attr_show_result(name).map_err(|error| match error {
+                FsError::NotFound if !kobj.has_attr(name) => FsError::NoDevice,
+                error => error,
+            });
         };
         if offset == 0 {
-            let text = effect()?;
+            let text = kobj
+                .active(name, || effect())
+                .unwrap_or(Err(FsError::NoDevice))?;
             *self.effect.lock() = ArenaString::copy_from_str(&text);
             return Ok(text);
         }
@@ -7770,7 +7985,11 @@ impl FileOps for SysAttrFile {
             return Box::pin(async { Err(FsError::PermissionDenied) });
         }
         let stored = match self.kobj.net_attr(self.attr_name) {
-            Some(attr) => Some((attr.store)(self.net_ns, buf)),
+            Some(attr) => Some(
+                self.kobj
+                    .active(self.attr_name, || (attr.store)(self.net_ns, buf))
+                    .unwrap_or(Err(FsError::NoDevice)),
+            ),
             None => self.kobj.attr_store(self.attr_name, buf),
         };
         match stored {
@@ -7786,7 +8005,9 @@ impl FileOps for SysAttrFile {
     fn stat(&self) -> Stat {
         let is_writable = self.kobj.attr_is_writable(self.attr_name);
         let text = match self.kobj.net_attr(self.attr_name) {
-            Some(attr) => Some((attr.show)(self.net_ns)),
+            Some(attr) => self
+                .kobj
+                .active(self.attr_name, || (attr.show)(self.net_ns)),
             None => self.kobj.attr_show(self.attr_name),
         };
         let size = text.map_or(0, |text| text.len() as u64);

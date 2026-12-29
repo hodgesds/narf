@@ -24,8 +24,8 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::string::ToString;
 use alloc::sync::Arc;
+use narf_bus::MmioRegion;
 use narf_kernel_test::{kernel_test_in, TestResult};
-use narf_memory::PhysAddr;
 
 use crate::amd_fch::{
     __new_for_test as amd_new, recognised_hids as amd_hids, AMD_FCH_SPI_PCI_DEVICE, AMD_PCI_VENDOR,
@@ -48,17 +48,14 @@ use crate::{registry, SpiBus, SpiError, SpiMode};
 //
 // The LPSS private block is the binding constraint. A region that
 // stops short of it makes `IntelLpssSpi::init` skip the clock-gate
-// write (it is guarded on `mmio_len`), and any test that then reads
+// write (it is guarded on the window length), and any test that then reads
 // 0x838 back is reading past the end of the allocation.
 const SYNTHETIC_MMIO_BYTES: usize = 4096;
 
-fn make_mmio() -> (PhysAddr, u64) {
+fn make_mmio() -> MmioRegion {
     let buf: Box<[u8; SYNTHETIC_MMIO_BYTES]> = Box::new([0u8; SYNTHETIC_MMIO_BYTES]);
     let raw = Box::leak(buf);
-    (
-        PhysAddr::new(raw.as_ptr() as u64),
-        SYNTHETIC_MMIO_BYTES as u64,
-    )
+    MmioRegion::over_memory(raw.as_ptr() as u64, SYNTHETIC_MMIO_BYTES as u64)
 }
 
 // ── Fake echo-back SpiBus ─────────────────────────────────────────
@@ -218,8 +215,8 @@ kernel_test_in!("drivers/spi", smoke_intel_lpss_pci_id_match);
 // a 256-byte tx/rx into 4 × 64-byte chunks.
 
 fn smoke_spi_chunked_transfer_256b() -> TestResult {
-    let (phys, len) = make_mmio();
-    let drv = amd_new("chunk-test".to_string(), phys, len);
+    let regs = make_mmio();
+    let drv = amd_new("chunk-test".to_string(), regs);
 
     // Build a 256-byte TX payload.
     let mut tx = alloc::vec![0u8; 256];
@@ -287,8 +284,8 @@ kernel_test_in!("drivers/spi", smoke_intel_lpss_acpi_hids);
 // ─────────────────────────────────────────────────────────────────
 
 fn smoke_intel_lpss_data_path_smokes() -> TestResult {
-    let (phys, len) = make_mmio();
-    let drv = lpss_new("lpss-real".to_string(), phys, len);
+    let regs = make_mmio();
+    let drv = lpss_new("lpss-real".to_string(), regs);
 
     // init() should write the ungate and control registers.
     if drv.init().is_err() {
@@ -296,7 +293,7 @@ fn smoke_intel_lpss_data_path_smokes() -> TestResult {
     }
 
     // Inspect synthetic MMIO.
-    let base = phys.kernel_ptr::<u32>();
+    let base = regs.virt as *const u32;
     // Clock gate @ 0x838 should be 0x3.
     // SAFETY: Valid MMIO bounds or trusted driver environment
     let gate = unsafe { core::ptr::read_volatile(base.add(0x838 / 4)) };
@@ -344,8 +341,8 @@ kernel_test_in!("drivers/spi", smoke_intel_lpss_data_path_smokes);
 // ─────────────────────────────────────────────────────────────────
 
 fn smoke_amd_fch_set_cs_range() -> TestResult {
-    let (phys, len) = make_mmio();
-    let drv = amd_new("amd-cs-test".to_string(), phys, len);
+    let regs = make_mmio();
+    let drv = amd_new("amd-cs-test".to_string(), regs);
     // CS 0, 1, 2, 3 (mask = 0x3, so ≤3 is valid).
     for cs in 0u8..=3 {
         if drv.set_cs(cs).is_err() {
@@ -517,4 +514,50 @@ fn smoke_intel_spi_flash_protected_range_decode() -> TestResult {
 kernel_test_in!(
     "drivers/spi/intel_spi_flash",
     smoke_intel_spi_flash_protected_range_decode
+);
+
+// ─────────────────────────────────────────────────────────────────
+// Every controller reaches its registers through the claimed window
+// ─────────────────────────────────────────────────────────────────
+
+/// The window's physical base is an address nothing is mapped at, as on a
+/// real machine: a driver that used it as a pointer would fault here.
+fn smoke_spi_registers_go_through_the_claimed_window() -> TestResult {
+    let window = || {
+        let ram = make_mmio();
+        MmioRegion {
+            phys: narf_memory::PhysAddr::new(0xFE01_0000),
+            ..ram
+        }
+    };
+    let word = |regs: &MmioRegion, off: u64| {
+        // SAFETY: `off` is inside the leaked page behind the window.
+        unsafe { core::ptr::read_volatile((regs.virt + off) as *const u32) }
+    };
+    let lpss = window();
+    if lpss_new("lpss-window".to_string(), lpss).init().is_err() || word(&lpss, 0) & 0x80 == 0 {
+        return TestResult::Fail("LPSS did not enable the port in its window");
+    }
+    let amd = window();
+    let _ = amd_new("amd-window".to_string(), amd).set_cs(1);
+    if (word(&amd, 0x1C) >> 8) & 0x3 != 1 {
+        return TestResult::Fail("AMD FCH did not select the chip in its window");
+    }
+    let pl022 = window();
+    let _ = crate::pl022::Pl022Spi::new("pl022-window".to_string(), pl022);
+    // SSPCR1.SSE.
+    if word(&pl022, 0x04) & 0x2 == 0 {
+        return TestResult::Fail("PL022 did not enable the port in its window");
+    }
+    let cadence = window();
+    let _ = crate::cadence::CadenceSpi::new("cadence-window".to_string(), cadence);
+    // SPI_ER.ENABLE.
+    if word(&cadence, 0x14) & 0x1 == 0 {
+        return TestResult::Fail("Cadence did not enable the port in its window");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/spi",
+    smoke_spi_registers_go_through_the_claimed_window
 );

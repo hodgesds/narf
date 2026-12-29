@@ -17,7 +17,6 @@ kernel-test = []
 narf-drivers-storage-core = { path = "../core" }
 narf-drivers      = { path = "../.." }
 narf-acpi         = { path = "../../../acpi" }
-narf-arch         = { path = "../../../arch" }
 narf-block        = { path = "../../../block" }
 narf-bus          = { path = "../../../bus" }
 narf-capabilities = { path = "../../../capabilities" }

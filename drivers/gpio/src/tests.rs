@@ -17,6 +17,7 @@ use alloc::boxed::Box;
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
+use narf_bus::MmioRegion;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_memory::PhysAddr;
 
@@ -44,8 +45,7 @@ fn intel_cfg(
     IntelPchGpioConfig {
         acpi_path,
         community_index,
-        mmio_base,
-        mmio_len,
+        regs: MmioRegion::over_memory(mmio_base.raw(), mmio_len),
         revid,
         padbar,
         pin_count,
@@ -72,8 +72,16 @@ kernel_test_in!("drivers-gpio", smoke_gpio_recognises_amdi0030);
 fn smoke_gpio_registry_dedupes_by_name() -> TestResult {
     registry::__reset_for_test();
     let (p, l) = make_synthetic_mmio();
-    let a: Arc<dyn GpioController> = Arc::new(AmdFchGpio::new("dup".to_string(), p, l, None));
-    let b: Arc<dyn GpioController> = Arc::new(AmdFchGpio::new("dup".to_string(), p, l, None));
+    let a: Arc<dyn GpioController> = Arc::new(AmdFchGpio::new(
+        "dup".to_string(),
+        MmioRegion::over_memory(p.raw(), l),
+        None,
+    ));
+    let b: Arc<dyn GpioController> = Arc::new(AmdFchGpio::new(
+        "dup".to_string(),
+        MmioRegion::over_memory(p.raw(), l),
+        None,
+    ));
     let r1 = registry::register_unique(a);
     let r2 = registry::register_unique(b);
     if !Arc::ptr_eq(&r1, &r2) {
@@ -93,8 +101,7 @@ fn smoke_gpio_pin_count_derived_from_mmio_len() -> TestResult {
     let raw = Box::leak(buf);
     let drv = AmdFchGpio::new(
         "small".to_string(),
-        PhysAddr::new(raw.as_ptr() as u64),
-        256,
+        MmioRegion::over_memory(raw.as_ptr() as u64, 256),
         None,
     );
     if drv.pin_count() != 64 {
@@ -109,7 +116,11 @@ kernel_test_in!("drivers-gpio", smoke_gpio_pin_count_derived_from_mmio_len);
 
 fn smoke_gpio_set_pin_requires_output_enable() -> TestResult {
     let (p, l) = make_synthetic_mmio();
-    let drv = AmdFchGpio::new("noout".to_string(), p, l, None);
+    let drv = AmdFchGpio::new(
+        "noout".to_string(),
+        MmioRegion::over_memory(p.raw(), l),
+        None,
+    );
     // Pin register starts as 0 → bit 23 (Output Enable) clear → set
     // must refuse with WrongDirection.
     match drv.set_pin(7, true) {
@@ -140,7 +151,11 @@ kernel_test_in!("drivers-gpio", smoke_gpio_set_pin_requires_output_enable);
 
 fn smoke_gpio_read_pin_reports_status_bit() -> TestResult {
     let (p, l) = make_synthetic_mmio();
-    let drv = AmdFchGpio::new("read".to_string(), p, l, None);
+    let drv = AmdFchGpio::new(
+        "read".to_string(),
+        MmioRegion::over_memory(p.raw(), l),
+        None,
+    );
     let base = p.kernel_mut_ptr::<u32>();
     // Set PinSts (bit 16) on pin 3.
     // SAFETY: Valid MMIO bounds or trusted driver environment
@@ -165,7 +180,11 @@ kernel_test_in!("drivers-gpio", smoke_gpio_read_pin_reports_status_bit);
 fn smoke_gpio_register_irq_programs_pin_register() -> TestResult {
     __reset_dispatch_for_test();
     let (p, l) = make_synthetic_mmio();
-    let drv = AmdFchGpio::new("regirq".to_string(), p, l, None);
+    let drv = AmdFchGpio::new(
+        "regirq".to_string(),
+        MmioRegion::over_memory(p.raw(), l),
+        None,
+    );
     fn dummy(_pin: u16) {}
     let r = drv.register_irq(
         17,
@@ -206,7 +225,11 @@ kernel_test_in!(
 fn smoke_gpio_register_irq_rejects_conflicting_handler() -> TestResult {
     __reset_dispatch_for_test();
     let (p, l) = make_synthetic_mmio();
-    let drv = AmdFchGpio::new("conflict".to_string(), p, l, None);
+    let drv = AmdFchGpio::new(
+        "conflict".to_string(),
+        MmioRegion::over_memory(p.raw(), l),
+        None,
+    );
     // Distinct bodies so release identical-code-folding can't merge these into
     // one function pointer (which would make the "different handler" test a
     // no-op — h2 == h1 — and the conflict never gets rejected).
@@ -239,7 +262,11 @@ kernel_test_in!(
 fn smoke_gpio_unregister_irq_clears_bits() -> TestResult {
     __reset_dispatch_for_test();
     let (p, l) = make_synthetic_mmio();
-    let drv = AmdFchGpio::new("unreg".to_string(), p, l, None);
+    let drv = AmdFchGpio::new(
+        "unreg".to_string(),
+        MmioRegion::over_memory(p.raw(), l),
+        None,
+    );
     fn dummy(_pin: u16) {}
     drv.register_irq(
         9,
@@ -290,7 +317,11 @@ fn smoke_gpio_isr_dispatch_fires_handler_and_clears_status() -> TestResult {
     FIRE_PIN.store(u32::MAX, Ordering::SeqCst);
 
     let (p, l) = make_synthetic_mmio();
-    let drv: Arc<dyn GpioController> = Arc::new(AmdFchGpio::new("isr".to_string(), p, l, None));
+    let drv: Arc<dyn GpioController> = Arc::new(AmdFchGpio::new(
+        "isr".to_string(),
+        MmioRegion::over_memory(p.raw(), l),
+        None,
+    ));
     let _ = registry::register_unique(drv.clone());
 
     drv.register_irq(
@@ -425,7 +456,7 @@ fn smoke_intel_pch_probe_decodes_revid_padbar_pads_with_debounce() -> TestResult
         return TestResult::Fail("debounce feature should be on for rev 0x94");
     }
     // SAFETY: synthetic backing owned for the lifetime of the test.
-    let probed = unsafe { intel_probe_community(phys, len) };
+    let probed = unsafe { intel_probe_community(&MmioRegion::over_memory(phys.raw(), len)) };
     match probed {
         Some((revid, pb, deb, pads)) => {
             if revid != 0x94 {
@@ -458,7 +489,7 @@ fn smoke_intel_pch_probe_decodes_pads_without_debounce() -> TestResult {
         return TestResult::Fail("debounce should be off for rev 0x12");
     }
     // SAFETY: synthetic backing.
-    let probed = unsafe { intel_probe_community(phys, len) };
+    let probed = unsafe { intel_probe_community(&MmioRegion::over_memory(phys.raw(), len)) };
     match probed {
         Some((_, _, deb, pads)) => {
             if deb {
@@ -487,7 +518,7 @@ fn smoke_intel_pch_probe_rejects_absent_device() -> TestResult {
     let raw: &'static mut [u32] = Box::leak(buf);
     let phys = PhysAddr::new(raw.as_ptr() as u64);
     // SAFETY: synthetic backing.
-    match unsafe { intel_probe_community(phys, 1024) } {
+    match unsafe { intel_probe_community(&MmioRegion::over_memory(phys.raw(), 1024)) } {
         None => TestResult::Pass,
         Some(_) => TestResult::Fail("probe accepted REVID=~0u"),
     }
@@ -503,7 +534,7 @@ fn smoke_intel_pch_probe_rejects_bogus_padbar() -> TestResult {
     raw[3] = 0x04; // PADBAR = 0x04 (overlaps CAPLIST → bogus)
     let phys = PhysAddr::new(raw.as_ptr() as u64);
     // SAFETY: synthetic backing.
-    match unsafe { intel_probe_community(phys, 1024) } {
+    match unsafe { intel_probe_community(&MmioRegion::over_memory(phys.raw(), 1024)) } {
         None => TestResult::Pass,
         Some(_) => TestResult::Fail("probe accepted PADBAR pointing into common regs"),
     }

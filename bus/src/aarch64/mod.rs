@@ -24,7 +24,6 @@
 //! FDT format reference: Devicetree Specification v0.4 §5.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, Ordering};
 
 use narf_memory::PhysAddr;
 
@@ -290,13 +289,11 @@ unsafe fn walk_fdt(base: *const u8, hdr: FdtHeader, out: &mut Vec<BusDevice>) {
 /// can read it directly pre-MMU and post-MMU (the MMU init installed
 /// a 1-GiB identity map for low physical memory).
 unsafe fn read_header(base: *const u8) -> Option<FdtHeader> {
-    compiler_fence(Ordering::SeqCst);
     let raw: [u8; core::mem::size_of::<FdtHeader>()] =
         // SAFETY: caller promises `base` points at readable memory for
         // the header's extent.
         // SAFETY: Valid memory or trusted environment
         unsafe { core::ptr::read(base as *const [u8; core::mem::size_of::<FdtHeader>()]) };
-    compiler_fence(Ordering::SeqCst);
 
     // All header fields are big-endian u32.
     let fetch = |off: usize| -> u32 { be32(&raw[off..off + 4]) };
@@ -441,25 +438,20 @@ unsafe fn probe_virtio_mmio(base_addr: u64, len: u64) -> Option<BusDevice> {
     // A transport slot is 0x200 bytes; `ioremap` rounds sub-page requests up
     // and caches by range, so the 32 slots sharing a page share one mapping.
     // SAFETY: a virtio-mmio window the machine describes; ours while mapped.
-    let mapping = unsafe {
-        narf_memory::ioremap::ioremap(base_addr, len, narf_memory::ioremap::MmioAttrs::Device)
+    // Not claimed: this only reads who is there, before the transport driver
+    // claims the slot and again whenever the machine is enumerated anew.
+    let regs = unsafe { crate::map_mmio_shared(base_addr, len) }.ok()?;
+    if !regs.contains(VIRTIO_MMIO_DEVICE_ID, 4) {
+        return None;
     }
-    .ok()?;
-    let regs = mapping.va();
-    let base_ptr = regs as *const u32;
-    compiler_fence(Ordering::SeqCst);
-    // SAFETY: caller-asserted MMIO window.
-    let magic = unsafe { core::ptr::read_volatile(base_ptr) };
-    compiler_fence(Ordering::SeqCst);
+    // SAFETY: the magic register of the window just claimed.
+    let magic = unsafe { regs.read32(0) };
     if magic != VIRTIO_MMIO_MAGIC {
         return None;
     }
 
-    compiler_fence(Ordering::SeqCst);
-    let device_id =
-        // SAFETY: same region, +0x08 is still inside the 0x200-byte window.
-        unsafe { core::ptr::read_volatile((regs + VIRTIO_MMIO_DEVICE_ID) as *const u32) };
-    compiler_fence(Ordering::SeqCst);
+    // SAFETY: same window, which bounds the offset.
+    let device_id = unsafe { regs.read32(VIRTIO_MMIO_DEVICE_ID) };
     if device_id == 0 {
         return None;
     } // empty slot

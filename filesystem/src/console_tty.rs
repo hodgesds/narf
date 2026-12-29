@@ -1316,9 +1316,9 @@ pub fn serial_numbers_for(entries: &[narf_drivers_serial::registry::UartInfo]) -
 /// legacy/PCI I/O producers use; MMIO handles use the entry's clock.
 ///
 /// Limitations inherited from the probe, documented here rather than
-/// papered over: (1) the legacy `detect()` never reports absence on
-/// x86_64, so a phantom COM port registers and gets a tty whose
-/// reads return a perpetual `0xFF` stream (an absent UART reads LSR
+/// papered over: (1) the legacy probe registers a COM port that is not
+/// there too, so that the numbers of the others stay, and it gets a tty
+/// whose reads return a perpetual `0xFF` stream (an absent UART reads LSR
 /// as `0xFF`, so DR looks set). No `0xFF` filter is added: `0xFF` is
 /// a valid data byte, and filtering would invent tty semantics.
 /// (2) On aarch64 the 8250 accessors are stubs (writes dropped, reads
@@ -1342,7 +1342,6 @@ static SERIAL_PORTS: IrqSafeSpinLock<Option<&'static [&'static TtyPort]>> =
 
 fn build_serial_ports() -> &'static [&'static TtyPort] {
     use narf_drivers_serial::registry::{self, UartFamily};
-    use narf_drivers_serial::uart_8250::UartBase;
     let entries = registry::uarts();
     let numbers = serial_numbers_for(&entries);
     let mut ports: Vec<&'static TtyPort> = Vec::new();
@@ -1363,12 +1362,11 @@ fn build_serial_ports() -> &'static [&'static TtyPort] {
         if narf_drivers_serial::serdev::owns(entry.base) {
             continue;
         }
-        let handle: &'static Uart8250 = Box::leak(Box::new(match entry.base {
-            UartBase::Io(port) => Uart8250::new(port, entry.irq),
-            UartBase::Mmio(addr) => {
-                Uart8250::new_mmio(addr, entry.irq, entry.reg_shift, entry.clock_hz)
-            }
-        }));
+        // An MMIO port nobody mapped has no registers to be a tty over.
+        let Some(uart) = Uart8250::from_entry(entry) else {
+            continue;
+        };
+        let handle: &'static Uart8250 = Box::leak(Box::new(uart));
         ports.push(Box::leak(Box::new(TtyPort::new(PortKind::SerialPort(
             handle, index,
         )))));
@@ -2502,7 +2500,7 @@ fn smoke_serial_numbers_skip_console_and_cap() -> narf_kernel_test::TestResult {
         name: "test",
         baud: 115_200,
         kind: UartFamily::Uart8250,
-        virt: None,
+        regs: None,
     };
     let entries = alloc::vec![
         entry(UartBase::Io(COM1_BASE), 0, UART_CLOCK_HZ),

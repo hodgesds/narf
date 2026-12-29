@@ -511,24 +511,37 @@ path): `SharedLine::get_gsi(gsi, Trigger { level, active_low })` (x86_64) /
 (same trigger and polarity, else `Error::Mismatch`; an exclusive
 `oneshot::Line` owner or a live route outside the registry is `Error::Busy`,
 both -EBUSY) or allocates the vector and routes the line masked.
-`request_irq(name, cookie, handler)` adds a hard-IRQ action to the vector's
+`request_irq(IrqAction { name, cookie, handler, domain })` (Linux `struct
+irqaction`, and the handler's protection domain, below) adds it to the vector's
 chain (the first one unmasks the line, `irq_startup`); each action checks its
 own device, quiesces it and returns `Handled`, or returns `None`, which the
 dispatcher's `note_interrupt` judges. `free_irq(name, cookie)` removes it and
 synchronizes (the last one masks the line); the last `SharedLine` dropped
 frees the vector.
 
-**Handler protection domains** (`dispatch`, #4011 S5):
+**Handler protection domains** (`dispatch`, #4011 S5): every request call
+takes an `IrqAction`, whose `domain` has no default (`SharedLine::request_irq`
+/ `request_irq_no_autoen`, `of_irq::request_of_gic_spi`,
+`bcm2835_intc::request_child`, `bcm2835_aux_intc::request_child`), and
+`IrqAction::install(vector)` / `remove(vector)` put one on a vector the caller
+owns; `oneshot::Line`'s constructors take the domain of `notify`.
 `install_handler_named_domain(vector, name, cookie, handler, domain)`
 declares the protection domain a hard-IRQ handler runs in; the
-undeclared `install_handler_named` is FRAME. On PKS, real trap
+undeclared `install_handler_named` and `install_handler` are FRAME, for the
+kernel core's own handlers. On PKS, real trap
 dispatch runs each handler scoped to FRAME + FRAME_TCB + its
 declared domain (`arch::DomainPrimitive::enter_irq_scope`) and
 wakes futures in FRAME scope; a handler touching its device
 domain's keyed memory must declare that domain. Backends without
 a per-handler rights state (PCID, MTE) run handlers with
 trap-entry rights, and synchronous `on_irq` keeps the caller's
-rights. `installed_handler_domains(vector)` snapshots the chain's
+rights. On every backend the handler reports its declared domain
+and allocates that domain's memory: the trap body sets the
+interrupted code's domain and shared-allocation windows aside
+(`arch::NeutralRouting`), and dispatch enters the declared domain
+around each handler. What a handler hands to another domain is
+therefore shared memory only where it asks for it
+(`lib::sync::with_shared_alloc`). `installed_handler_domains(vector)` snapshots the chain's
 declarations for diagnostics. `oneshot::Line` claims its source exclusively in the same
 registry; `shared_intx::is_exclusive(source)` tells such a claim from a route
 outside the registry.
@@ -667,19 +680,19 @@ level-triggered. perf installs one handler per interrupt number, once.
 **Oneshot level INTx** (`oneshot::Line`, x86_64). For a device whose
 interrupt source only its owning task can clear (Linux
 `request_threaded_irq(.., NULL, thread_fn, IRQF_ONESHOT)` through
-`handle_fasteoi_irq`). `unsafe Line::bind_exclusive(gsi, name, notify)`
+`handle_fasteoi_irq`). `unsafe Line::bind_exclusive(gsi, name, domain, notify)`
 refuses a live (unmasked) route with `Error::Shared`, allocates a vector,
 installs the hard half, and routes the GSI level/active-low to the current
 CPU **masked**. The hard half never touches the device: it masks the GSI
 (`acpi::ioapic::set_gsi_masked`), counts the delivery and calls `notify`
-(wake only). The trap's EOI then retires Remote IRR with the line masked.
+(wake only) in `domain`, where the closure was allocated. The trap's EOI then retires Remote IRR with the line masked.
 The owner services the device, clears the source and calls `unmask()`; a
 still-asserted line is delivered again. Mask transitions are serialized
 under an IRQ-safe lock, so an unmask cannot race a fresh delivery. `Drop`
 masks the route, removes and synchronizes the handler and frees the vector.
 Only exclusive GSIs are supported (masking a line shared with synchronous
 handlers would stall them). On aarch64, `unsafe Line::bind_spi(intid, name,
-notify)` is the GIC backend: SPI INTIDs below 256 only (dispatch slots are
+domain, notify)` is the GIC backend: SPI INTIDs below 256 only (dispatch slots are
 `INTID & 0xff`), a reserved slot refuses with `Error::Shared`, the SPI is
 configured level-triggered and masked before the handler is installed, and
 the hard half masks it with ICENABLER (lock-free). EOI also deactivates
@@ -788,6 +801,10 @@ live generic-timer PPI — GTDT-described on ACPI boots via
   no free happen in the timer interrupt. The reschedule-IPI handler only
   re-programs the local clockevent, and only when a remote enqueue set the
   base's retrigger flag before sending it.
+- **An interrupt allocates nothing from the domain it interrupted.** The
+  whole interrupt body (timer expiry, IPIs, handlers, wakes) starts in FRAME
+  with no shared-allocation window open, and the interrupted routing is back
+  before the exit path can switch tasks. `interrupts/routing` tests both.
 - UIPI targets carry a domain id; kernel programs UITT so hardware
   delivers only inside that domain.
 - EOI is always issued, even on spurious; missed EOI panics with a

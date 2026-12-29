@@ -264,15 +264,7 @@ impl RxPhy {
     }
 }
 fn barrier() {
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: coherent PCI ownership crosses the outer-shareable domain.
-    unsafe {
-        core::arch::asm!("dmb osh", options(nostack, preserves_flags));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    narf_driver_macros::barrier::dma_mb();
 }
 fn copy_to(memory: &DmaBuffer, offset: usize, bytes: &[u8]) -> Result<(), Error> {
     if offset

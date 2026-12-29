@@ -341,7 +341,7 @@ fn fake_pmc_bar0() -> (narf_driver_runtime::MmioRegion, *mut u8) {
     let phys = PhysAddr::new(raw.as_ptr() as u64);
     let bar0 = narf_driver_runtime::MmioRegion {
         phys,
-        virt: phys.raw(),
+        virt: raw.as_ptr() as u64,
         len: raw.len() as u64,
         kind: narf_driver_runtime::BarKind::Mmio32 {
             prefetchable: false,

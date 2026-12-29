@@ -36,7 +36,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_lib::tcb_arena::{TcbArc, TcbDeque, TcbVec};
 use narf_lib::tcb_map::TcbChunks;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
 
 // ── Poller wake hook ──────────────────────────────────────────────────
 //
@@ -648,7 +648,7 @@ impl UeventReader {
             UeventScope::Initial => None,
             UeventScope::Namespace(net_ns) | UeventScope::OwnDevices(net_ns) => {
                 let lane = ring.lanes.get_or_insert_default(net_ns);
-                let listens = lane.listener.upgrade().unwrap_or_else(|| Arc::new(()));
+                let listens = lane.listener.upgrade().unwrap_or_else(|| shared_arc(()));
                 lane.listener = Arc::downgrade(&listens);
                 Some(listens)
             }
@@ -684,7 +684,7 @@ impl UeventReader {
                 queue.overrun = true;
             }
             let queue = IrqSafeSpinLock::new(queue);
-            let hearing = Arc::new(Hearing { ear, queue });
+            let hearing = shared_arc(Hearing { ear, queue });
             ring.hearers.push(Arc::downgrade(&hearing));
             self.hearing = Some(hearing);
             self.hears = true;
@@ -856,4 +856,50 @@ pub fn __reset_for_test() {
     // events that are really there — the whole suite drains nothing.
     ring.floor = 1;
     BOOT_UDEVD_REPLAY_START.store(0, Ordering::Release);
+}
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_lib::id::DomainId;
+
+    /// A driver emits the event and another domain's socket frees it, so the
+    /// event is nobody's own memory.
+    fn smoke_uevent_of_a_driver_is_shared() -> TestResult {
+        #[derive(Debug)]
+        struct Ear;
+        impl UeventEar for Ear {
+            fn heard_from(&self, net_ns: Option<u64>) -> Vec<Option<i32>> {
+                net_ns.is_none().then_some(None).into_iter().collect()
+            }
+        }
+        let mut reader = UeventReader::new();
+        reader.listen_all(Some(shared_arc(Ear)));
+        {
+            let _driver =
+                narf_scheduler::domain_scope::BuiltinDomainScope::enter(DomainId::DRIVER_2);
+            emit(
+                UeventAction::Change,
+                String::from("/devices/virtual/shared-smoke"),
+                String::from("shared-smoke"),
+            );
+        }
+        let Some(hearing) = &reader.hearing else {
+            return TestResult::Fail("the reader hears nothing");
+        };
+        let queue = hearing.queue.lock();
+        let heard = |event: &UeventEnv| event.subsystem.as_str() == "shared-smoke";
+        let shared = queue
+            .entries
+            .iter()
+            .find(|(event, _)| heard(event))
+            .map(|(event, _)| narf_memory::is_shared(&**event));
+        match shared {
+            Some(true) => TestResult::Pass,
+            Some(false) => TestResult::Fail("an event is its emitter's own memory"),
+            None => TestResult::Fail("the event was not heard"),
+        }
+    }
+    kernel_test_in!("filesystem/uevent", smoke_uevent_of_a_driver_is_shared);
 }

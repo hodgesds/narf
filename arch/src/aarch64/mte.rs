@@ -117,6 +117,17 @@ impl crate::DomainPrimitive for Mte {
     }
 
     #[inline]
+    unsafe fn neutral() -> Self::SavedState {
+        // SAFETY: the caller's contract is that of `save`.
+        let live = unsafe { Self::save() };
+        SavedMteState {
+            // Tag checks off for the kernel, as `kernel_switch` leaves them.
+            sctlr: live.sctlr & !TCF_MASK,
+            gcr: live.gcr,
+        }
+    }
+
+    #[inline]
     unsafe fn restore(s: Self::SavedState) {
         // SAFETY: see `save`; MSR is the reverse.
         unsafe {
