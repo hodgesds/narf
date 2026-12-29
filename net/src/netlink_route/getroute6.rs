@@ -106,6 +106,7 @@ pub(super) fn answer(
     if whole && taken.whole.nh.is_some() {
         let mut message = via_nexthop::message6(&taken.whole, seq, pid);
         clear_multipart(&mut message);
+        via_nexthop::check_answer(taken.whole.nh.as_deref(), &message)?;
         return Ok(message);
     }
     let hops: Vec<_> = if whole {
@@ -164,5 +165,6 @@ pub(super) fn answer(
     };
     let mut message = build_route_v6(&node, seq, pid);
     clear_multipart(&mut message);
+    via_nexthop::check_answer(None, &message)?;
     Ok(message)
 }

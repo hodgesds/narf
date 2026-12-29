@@ -682,3 +682,57 @@ fn a_group_counts_the_packets_of_its_members() -> TestResult {
     })
 }
 kernel_test_in!("net/nexthop", a_group_counts_the_packets_of_its_members);
+
+/// `nla_put_nh_group_stats`: a request for the statistics of a group that has more
+/// members than an attribute has room for is `EMSGSIZE`, and so ends a dump. Without the
+/// statistics the group is shown.
+fn statistics_that_do_not_fit_are_refused() -> TestResult {
+    const NET: u64 = 0x6e73_72a5;
+    const MEMBERS: u32 = 2400;
+    const NHA_GROUPS: u16 = 9;
+    const NHA_OP_FLAGS: u16 = 14;
+    const NOTHING: &[u8] = &[];
+    // NHA_OP_FLAG_DUMP_STATS and NHA_OP_FLAG_DUMP_HW_STATS.
+    let both = 3u32.to_ne_bytes();
+    let stats = (NHA_OP_FLAGS, &both[..]);
+    let ask = |attrs: &[(u16, &[u8])], id: u32, flags: u16| {
+        let mut body = body(0, false, id, attrs);
+        body[2] = 0;
+        answers(NET, RTM_GETNEXTHOP, flags, &body)
+    };
+    // The errno behind the header of an NLMSG_ERROR or an NLMSG_DONE.
+    let errno_of = |message: Option<&Vec<u8>>| {
+        let raw = message.and_then(|m| m.get(NLMSG_HDRLEN..NLMSG_HDRLEN + 4));
+        raw.and_then(|raw| raw.try_into().ok())
+            .map(i32::from_ne_bytes)
+    };
+    let too_long = Some(-(narf_lib::errno::EMSGSIZE as i32));
+    with_devices(NET, |_| {
+        let ends: Vec<(u32, u16)> = (1..=MEMBERS).map(|id| (id, 1)).collect();
+        for (id, _) in &ends {
+            let ip = (0x0a00_0000 | id).to_be_bytes();
+            let attrs = [(NHA_FDB, NOTHING), (NHA_GATEWAY, &ip[..])];
+            if add(NET, CREATE, &body(AF_INET, false, *id, &attrs)) != 0 {
+                return Err("the end of a tunnel was refused");
+            }
+        }
+        let all = entries(&ends);
+        let attrs = [(NHA_GROUP, &all[..]), (NHA_FDB, NOTHING)];
+        if add(NET, CREATE, &body(0, false, 9000, &attrs)) != 0 {
+            return Err("a large group was refused");
+        }
+        let shown = ask(&[], 9000, 0);
+        let shown = shown.first().and_then(|m| find_rtattr(m, HDR, NHA_GROUP));
+        if shown.as_ref() != Some(&all) {
+            return Err("a large group is not shown");
+        }
+        if errno_of(ask(&[stats], 9000, 0).first()) != too_long {
+            return Err("statistics that do not fit are not refused");
+        }
+        if errno_of(ask(&[(NHA_GROUPS, NOTHING), stats], 0, NLM_F_DUMP).last()) != too_long {
+            return Err("a dump leaves out statistics that do not fit");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/nexthop", statistics_that_do_not_fit_are_refused);

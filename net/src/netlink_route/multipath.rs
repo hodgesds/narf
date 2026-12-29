@@ -18,7 +18,7 @@ use crate::route::{refusal, Gateway, Hop, HopMatch, Scope};
 pub(super) const RTA_MULTIPATH: u16 = 9;
 /// `sizeof(struct rtnexthop)`: the length, the flags, the weight less one, and
 /// the device.
-const RTNH_LEN: usize = 8;
+pub(super) const RTNH_LEN: usize = 8;
 
 const RTNH_F_DEAD: u8 = 1;
 const RTNH_F_ONLINK: u8 = 4;

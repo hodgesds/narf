@@ -9,6 +9,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use narf_lib::errno;
 use narf_lib::sysctl::multipath::nexthop_compat_mode;
 use narf_lib::tcb_arena::TcbArc;
 
@@ -16,10 +17,10 @@ use super::nexthop::{explained, RTNH_F_ONLINK};
 use super::{
     build_newroute, build_route_v6, find_attr, multipath, next_hop, push_rtattr, Answers, Hop6,
     MutationAuthority, Node6, Sender, AF_INET6, EINVAL, EPERM, ESRCH, NLMSG_HDRLEN, NLM_F_REPLACE,
-    RTA_GATEWAY, RTA_OIF, RTM_DELROUTE, RTM_NEWROUTE, RTN_BLACKHOLE,
+    RTATTR_MAX, RTA_GATEWAY, RTA_OIF, RTM_DELROUTE, RTM_NEWROUTE, RTN_BLACKHOLE,
 };
 use crate::ipv6::route::{Group, RouteKey};
-use crate::nexthop::{Info, Nexthop, Shape};
+use crate::nexthop::{self, Info, Nexthop, Shape};
 use crate::prefix_trie::Place;
 use crate::route::{refusal, FibAlias};
 
@@ -152,11 +153,9 @@ pub(super) fn delete6(
 
 /// Add the object of a route to the message `body`, which begins with its
 /// `struct rtmsg`, and with `nexthop_compat_mode` what the object says
-/// (`fib_dump_info`, `rt6_fill_node_nexthop`).
+/// (`fib_dump_info`, `rt6_fill_node_nexthop`). Next hops that one attribute does not
+/// hold are left out; who is asked for the route looks for that with [`check_size`].
 pub(super) fn push(body: &mut Vec<u8>, nh: &Nexthop) {
-    /// The next hops of one message, less than 32 KiB. Those of a larger group are
-    /// left out.
-    const HOPS: usize = 1024;
     push_rtattr(body, RTA_NH_ID, &nh.id.to_ne_bytes());
     let shape = nh.shape();
     if shape.is_blackhole() {
@@ -170,7 +169,7 @@ pub(super) fn push(body: &mut Vec<u8>, nh: &Nexthop) {
     let several = v6 || shape.infos().nth(1).is_some();
     match &shape {
         Shape::Group(group) if several => {
-            if group.members.len() > HOPS {
+            if size_of_hops(group, v6) > RTATTR_MAX {
                 return;
             }
             let hops = group.members.iter().map(|member| {
@@ -201,6 +200,41 @@ pub(super) fn push(body: &mut Vec<u8>, nh: &Nexthop) {
             }
         }
     }
+}
+
+/// How long RTA_MULTIPATH is with the members of `group` (`fib_add_nexthop`).
+fn size_of_hops(group: &nexthop::Group, v6: bool) -> usize {
+    let size = |member: &nexthop::Member| {
+        let router = match router_of(&member.info, v6) {
+            // `struct rtvia`, and two bytes to fill it up.
+            (_, Some(router)) => 4 + 2 + router.len() + 2,
+            (Some(router), None) => 4 + router.len(),
+            (None, None) => 0,
+        };
+        multipath::RTNH_LEN + router
+    };
+    group.members.iter().map(size).sum()
+}
+
+/// `nexthop_mpath_fill_node`: `EMSGSIZE` for a route through `nh` whose next hops do not
+/// fit a message.
+pub(super) fn check_size(nh: Option<&Nexthop>, v6: bool) -> Result<(), i32> {
+    let Some(nh) = nh.filter(|nh| nexthop_compat_mode(nh.net_ns_id)) else {
+        return Ok(());
+    };
+    match nh.shape() {
+        Shape::Group(group) if size_of_hops(&group, v6) > RTATTR_MAX => Err(errno::EMSGSIZE as i32),
+        _ => Ok(()),
+    }
+}
+
+/// `inet_rtm_getroute`, `inet6_rtm_getroute`: the answer about one route, which leads
+/// through `nh` if it leads through an object, has the room of `NLMSG_GOODSIZE`.
+pub(super) fn check_answer(nh: Option<&Nexthop>, message: &[u8]) -> Result<(), i32> {
+    if message.len() > crate::netlink_dump::GOODSIZE {
+        return Err(errno::EMSGSIZE as i32);
+    }
+    check_size(nh, message.get(NLMSG_HDRLEN) == Some(&AF_INET6))
 }
 
 /// The values of RTA_GATEWAY and RTA_VIA for a next hop of a route, which is an IPv6 one

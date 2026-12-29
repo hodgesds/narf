@@ -1619,7 +1619,8 @@ objects of a device that is set down, loses its carrier or is unregistered
 (`nh_netdev_event`), without a message, and all with their namespace. RTM_GETNEXTHOP
 answers for one number, or dumps them in the order of these, by family, device,
 master (NHA_MASTER) or groups alone (NHA_GROUPS), with the packets of each member if
-asked (NHA_OP_FLAGS). RTNLGRP_NEXTHOP hears of what is made, changed and deleted: of an
+asked (NHA_OP_FLAGS); where these are more than an attribute holds, the request is
+`EMSGSIZE`, and so ends a dump. RTNLGRP_NEXTHOP hears of what is made, changed and deleted: of an
 object that goes, then of the groups that lose it, first of the one that got its members
 or lost one last (`remove_nexthop_from_groups`), and of the IPv6 routes of each right
 behind it. All but the reading needs CAP_NET_ADMIN over the namespace. An object counts
@@ -1667,7 +1668,9 @@ and a lookup finds a member by its device without looking at each. A lookup asks
 route and its object alone: `FibAlias::nh` and `Group::nh` hold that, and what a
 lookup returns has the one next hop instead. Messages have RTA_NH_ID, and with
 `net.ipv4.nexthop_compat_mode` (1, and each namespace has its own) also what the object
-says; then RTM_NEWROUTE with
+says. A group with more next hops than fit one attribute ends a dump with `EMSGSIZE`
+(`nexthop_mpath_fill_node`), and is without them in what the listeners are told. In that
+mode RTM_NEWROUTE with
 NLM_F_REPLACE tells each route through an object that was replaced, and RTM_DELROUTE
 each IPv6 one through an object that is gone.
 
@@ -1965,8 +1968,8 @@ gateway of a redirect and the path MTU with `RTM_F_CLONED` where there is one. A
 address of this host is an `RTN_LOCAL` route through lo and a group an
 `RTN_MULTICAST` one, both in the local table. Without a source, or to a group or a
 link-local address, only a route out of `RTA_OIF` will do (`ENETUNREACH`), else one
-out of it is preferred. With `RTM_F_FIB_MATCH` a route with more than 1024 next hops
-is `EMSGSIZE`. A family other than these returns `EOPNOTSUPP`.
+out of it is preferred. With `RTM_F_FIB_MATCH` a route of either family whose message is
+longer than `NLMSG_GOODSIZE` is `EMSGSIZE`. A family other than these returns `EOPNOTSUPP`.
 IPv6 routes carry `ipv6::route::Route::{protocol, pref}`: an RA's default
 route is `RTPROT_RA` at metric 1024 with the RA's router preference
 (`rt6_add_dflt_router`), a PIO prefix route `RTPROT_KERNEL` at 256, and an

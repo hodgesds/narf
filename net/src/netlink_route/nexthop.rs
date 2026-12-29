@@ -224,8 +224,10 @@ pub(super) fn change(
     let mut told = Answers::default();
     // `nexthop_notify`.
     let tell = |shown: &Shown, msg_type: u16, told: &mut Answers| {
-        let message = build(shown, msg_type, hdr.flags, hdr.seq, 0);
-        sender.notify(net_ns_id, NEXTHOP_GROUP, message, told);
+        // Without statistics it is no longer than the request.
+        if let Ok(message) = build(shown, msg_type, hdr.flags, hdr.seq, 0) {
+            sender.notify(net_ns_id, NEXTHOP_GROUP, message, told);
+        }
     };
     if hdr.msg_type == RTM_NEWNEXTHOP {
         let attrs = parse(request, &NEW_POLICY, msg)?;
@@ -635,7 +637,7 @@ pub(super) fn get(
     let id = named(&attrs, msg)?;
     let shown = nexthop::find(net_ns_id, id).ok_or(ENOENT)?;
     let op_flags = attrs.u32(NHA_OP_FLAGS).unwrap_or(0);
-    Ok(build(&shown, RTM_NEWNEXTHOP, 0, hdr.seq, op_flags))
+    build(&shown, RTM_NEWNEXTHOP, 0, hdr.seq, op_flags)
 }
 
 /// `nexthop_find_group_resilient`: the group `id`, and its buckets.
@@ -802,8 +804,15 @@ impl BucketFilter {
     }
 }
 
-/// `nh_fill_node`. `op_flags` are the NHA_OP_FLAGS of who asks.
-pub(super) fn build(shown: &Shown, msg_type: u16, flags: u16, seq: u32, op_flags: u32) -> Vec<u8> {
+/// `nh_fill_node`. `op_flags` are the NHA_OP_FLAGS of who asks. `EMSGSIZE` for a group
+/// whose statistics do not fit.
+pub(super) fn build(
+    shown: &Shown,
+    msg_type: u16,
+    flags: u16,
+    seq: u32,
+    op_flags: u32,
+) -> Result<Vec<u8>, i32> {
     let (family, scope, nh_flags) = match &shown.shape {
         Shape::Group(_) => (0, 0, 0),
         Shape::Single(info) => {
@@ -823,7 +832,7 @@ pub(super) fn build(shown: &Shown, msg_type: u16, flags: u16, seq: u32, op_flags
     body.extend_from_slice(&nh_flags.to_ne_bytes());
     push_rtattr(&mut body, NHA_ID, &shown.id.to_ne_bytes());
     match &shown.shape {
-        Shape::Group(group) => push_group(&mut body, group, op_flags),
+        Shape::Group(group) => push_group(&mut body, group, op_flags)?,
         Shape::Single(info) => {
             if info.blackhole {
                 push_rtattr(&mut body, NHA_BLACKHOLE, &[]);
@@ -842,11 +851,11 @@ pub(super) fn build(shown: &Shown, msg_type: u16, flags: u16, seq: u32, op_flags
             }
         }
     }
-    frame_message(msg_type, flags, seq, 0, &body)
+    Ok(frame_message(msg_type, flags, seq, 0, &body))
 }
 
 /// `nla_put_nh_group`.
-fn push_group(body: &mut Vec<u8>, group: &Group, op_flags: u32) {
+fn push_group(body: &mut Vec<u8>, group: &Group, op_flags: u32) -> Result<(), i32> {
     if group.fdb {
         push_rtattr(body, NHA_FDB, &[]);
     }
@@ -866,9 +875,10 @@ fn push_group(body: &mut Vec<u8>, group: &Group, op_flags: u32) {
         push_table(body, table);
     }
     if op_flags & DUMP_STATS != 0 {
-        push_stats(body, group, op_flags & DUMP_HW_STATS != 0);
+        push_stats(body, group, op_flags & DUMP_HW_STATS != 0)?;
     }
     push_rtattr(body, NHA_OP_FLAGS, &WIDE_WEIGHTS.to_ne_bytes());
+    Ok(())
 }
 
 /// `nla_put_nh_group_res`.
@@ -917,8 +927,8 @@ pub(crate) fn tell_buckets(net_ns_id: u64, shown: &Shown, moved: &[u16]) {
 }
 
 /// `nla_put_nh_group_stats`: how many packets each member was chosen for. No device
-/// counts them itself.
-fn push_stats(body: &mut Vec<u8>, group: &Group, hardware: bool) {
+/// counts them itself. `EMSGSIZE` where they are more than one attribute holds.
+fn push_stats(body: &mut Vec<u8>, group: &Group, hardware: bool) -> Result<(), i32> {
     const NHA_GROUP_STATS_ENTRY: u16 = 1;
     const ENTRY_ID: u16 = 1;
     const ENTRY_PACKETS: u16 = 2;
@@ -946,8 +956,9 @@ fn push_stats(body: &mut Vec<u8>, group: &Group, hardware: bool) {
         }
         push_rtattr(&mut stats, NHA_GROUP_STATS_ENTRY | NLA_F_NESTED, &entry);
     }
-    // An attribute holds 64 KiB: those of a larger group are left out.
-    if stats.len() <= usize::from(u16::MAX) - 4 {
-        push_rtattr(body, NHA_GROUP_STATS | NLA_F_NESTED, &stats);
+    if stats.len() > super::RTATTR_MAX {
+        return Err(errno::EMSGSIZE as i32);
     }
+    push_rtattr(body, NHA_GROUP_STATS | NLA_F_NESTED, &stats);
+    Ok(())
 }

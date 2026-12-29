@@ -1678,6 +1678,7 @@ fn push_alias(
     if !passes(ifindex) && !oifs.any(passes) && !infos.any(|info| passes(info.ifindex)) {
         return Ok(());
     }
+    via_nexthop::check_size(alias.nh.as_deref(), false)?;
     d.push(build_newroute(alias, ifindex, d.seq, 0), flags)
 }
 
@@ -1713,7 +1714,7 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
         let (groups, more) = crate::ipv6::route::groups_from(d.net_ns_id, d.place.routes, only);
         for (behind, group) in groups {
             // The parts of one with many next hops, but for those that went out.
-            let parts = group_messages(d.seq, &filter, &group, &mut numbers);
+            let parts = group_messages(d.seq, &filter, &group, &mut numbers)?;
             d.push_rest(parts.into_iter(), flags)?;
             d.place.index = 0;
             d.place.routes = behind;
@@ -1766,22 +1767,24 @@ fn dump_fib6(d: &mut Dump<'_>) -> Result<(), i32> {
 }
 
 /// `rt6_dump_route` for `group`, if `filter` lets it pass: one of several next
-/// hops that does shows the whole route.
+/// hops that does shows the whole route. `EMSGSIZE` where those of an object do not fit.
 fn group_messages(
     seq: u32,
     filter: &FibDumpFilter,
     group: &crate::ipv6::route::Group,
     numbers: &mut Numbers,
-) -> Vec<Vec<u8>> {
+) -> Result<Vec<Vec<u8>>, i32> {
     /// The next hops of one message, less than 32 KiB.
     const HOPS: usize = 1024;
     if let Some(nh) = &group.nh {
         let protocol = group.routes[0].route.protocol;
         let shape = nh.shape();
         let mut infos = shape.infos();
-        let passes = infos.any(|info| filter.matches(protocol, group.kind, info.ifindex));
-        let message = passes.then(|| via_nexthop::message6(group, seq, 0));
-        return message.into_iter().collect();
+        if !infos.any(|info| filter.matches(protocol, group.kind, info.ifindex)) {
+            return Ok(Vec::new());
+        }
+        via_nexthop::check_size(Some(nh), true)?;
+        return Ok(vec![via_nexthop::message6(group, seq, 0)]);
     }
     let hops: Vec<Hop6<'_>> = group
         .routes
@@ -1797,7 +1800,7 @@ fn group_messages(
         .collect();
     let passes = |hop: &Hop6<'_>| filter.matches(hop.route.protocol, group.kind, hop.ifindex);
     if !hops.iter().any(passes) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     // An attribute holds 64 KiB, and programs read 32 KiB at once: a route with
     // more next hops is shown in parts.
@@ -1813,7 +1816,7 @@ fn group_messages(
         };
         build_route_v6(&node, seq, 0)
     };
-    hops.chunks(HOPS).map(part).collect()
+    Ok(hops.chunks(HOPS).map(part).collect())
 }
 
 /// `ipmr_rtm_dumproute` / `ip6mr_rtm_dumproute`: the default multicast
@@ -2530,7 +2533,7 @@ fn dump_nexthop(d: &mut Dump<'_>) -> Result<(), i32> {
         for shown in objects {
             if filter.passes(&shown) {
                 let message = nexthop::build(&shown, RTM_NEWNEXTHOP, NLM_F_MULTI, d.seq, op_flags);
-                d.push_checked(message, 0)?;
+                d.push_checked(message?, 0)?;
             }
             d.place.index = shown.id as usize + 1;
         }

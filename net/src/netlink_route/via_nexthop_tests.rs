@@ -809,3 +809,52 @@ fn a_removal_is_told_in_its_order() -> TestResult {
     })
 }
 kernel_test_in!("net/nexthop", a_removal_is_told_in_its_order);
+
+/// `nexthop_mpath_fill_node`: with `nexthop_compat_mode` a route has the next hops of its
+/// group in a message to the listeners and in a dump, however many these are. The answer
+/// about one route has less room, and says `EMSGSIZE`.
+fn a_route_through_a_large_group_has_all_next_hops() -> TestResult {
+    const NET: u64 = 0x6e73_72a6;
+    const MEMBERS: u32 = 1100;
+    let paths = |m: &Vec<u8>| find_rtattr(m, 12, RTA_MULTIPATH).map(|paths| paths.len());
+    // `struct rtnexthop` with RTA_GATEWAY.
+    let whole = Some(16 * MEMBERS as usize);
+    with_devices(NET, |oifs| {
+        let oif = oifs[0].to_ne_bytes();
+        let members: Vec<(u32, u16)> = (1..=MEMBERS).map(|id| (id, 1)).collect();
+        for (id, _) in &members {
+            let ip = (0x0a00_0000 | id).to_be_bytes();
+            let attrs = [(NHA_OIF, &oif[..]), (NHA_GATEWAY, &ip[..])];
+            if add(NET, CREATE, &body(AF_INET, true, *id, &attrs)) != 0 {
+                return Err("an object was refused");
+            }
+        }
+        if add(NET, CREATE, &group(9000, &members)) != 0 {
+            return Err("a large group was refused");
+        }
+        let heard = told(|| {
+            new(NET, &route4(9000));
+        });
+        if heard.last().and_then(paths) != whole {
+            return Err("the listeners do not see all next hops");
+        }
+        let mut all = alloc::vec![0; 12];
+        all[0] = AF_INET;
+        let listed = answers(NET, RTM_GETROUTE, NLM_F_DUMP, &all);
+        if !listed.iter().any(|m| paths(m) == whole) {
+            return Err("a dump does not have all next hops");
+        }
+        // RTM_F_FIB_MATCH.
+        let mut one = alloc::vec![AF_INET, 32, 0, 0, 0, 0, 0, 0];
+        one.extend_from_slice(&0x2000u32.to_ne_bytes());
+        push_rtattr(&mut one, RTA_DST, &[198, 51, 100, 7]);
+        if request_in(NET, RTM_GETROUTE, 0, &one) != -(narf_lib::errno::EMSGSIZE as i32) {
+            return Err("the answer about a route has not all next hops, and does not say so");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "net/nexthop",
+    a_route_through_a_large_group_has_all_next_hops
+);

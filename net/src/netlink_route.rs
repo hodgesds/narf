@@ -317,6 +317,9 @@ pub fn parse_hdr(buf: &[u8]) -> Option<NlMsgHdr> {
 
 // ── message builders ────────────────────────────────────────────────────
 
+/// How long the payload of one attribute is at most: its length counts the header too.
+const RTATTR_MAX: usize = u16::MAX as usize - 4;
+
 /// Append one `rtattr` (type + payload) to `body`, aligned to `RTA_ALIGNTO`.
 /// `struct rtattr` is `rta_len(u16) rta_type(u16)` then payload; `rta_len`
 /// counts the 4-byte header + payload (NOT the alignment padding).
@@ -1541,7 +1544,11 @@ fn build_get_in(
                         if let Some(ifindex) = through_object.or(link.map(|link| link.ifindex)) {
                             let mut message = build_newroute(&alias, ifindex, seq, pid);
                             clear_multipart(&mut message);
-                            out.push(message);
+                            let fits = via_nexthop::check_answer(alias.nh.as_deref(), &message);
+                            out.push(match fits {
+                                Ok(()) => message,
+                                Err(errno) => build_error(errno, seq, pid, req),
+                            });
                         } else {
                             out.push(build_error(ENODEV, seq, pid, req));
                         }
