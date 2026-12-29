@@ -718,6 +718,12 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   direction and originating TRB. Only that TRB's exact terminal event can
   retire the submission; IN short packets are valid, malformed residue and
   error completions poison the endpoint. Copy-out precedes reuse.
+- An isochronous TD whose last TRB ends with a transaction error, babble, data
+  buffer error or isoch buffer overrun has only lost its packet: the caller is
+  told of the error and the TD's buffer is free again. After any other failure
+  the TD is stopped and retired before its buffer is used again. One isochronous
+  receive or send covers a whole service interval, `burst::MAX_INTERVAL` bytes
+  at most.
 - The controller retains bulk DMA ownership before any scratch-buffer mutation
   or TRB publication. Dropping a token or compatibility `bulk_in/out` future,
   and timeout/error returns, do not cancel or release that ownership. A second

@@ -6840,7 +6840,7 @@ impl Xhci {
     /// late completion can never alias the next transfer. The
     /// stop retires the whole pipeline, not just this TD.
     pub async fn isoch_out(&self, slot_id: u8, dci: u8, data: &[u8]) -> Result<usize, XhciError> {
-        if data.is_empty() || data.len() > 4096 {
+        if data.is_empty() || data.len() > burst::MAX_INTERVAL {
             return Err(XhciError::CmdFailed(0xF9));
         }
         let generation = self
@@ -6849,11 +6849,11 @@ impl Xhci {
         let token = self.begin_isoch_out(slot_id, dci, generation, data)?;
         match self.wait_isoch_out(&token).await {
             Ok(n) => Ok(n),
-            Err(XhciError::CmdTimeout) => {
+            Err(error) => {
+                // Unless its last event ended it already, which leaves nothing to stop.
                 self.retire_timed_out_isoch(&token).await;
-                Err(XhciError::CmdTimeout)
+                Err(error)
             }
-            Err(error) => Err(error),
         }
     }
 
@@ -6868,7 +6868,7 @@ impl Xhci {
     /// Set TR Dequeue retirement of the posted TRB on timeout
     /// (#885, #2060).
     pub async fn isoch_in(&self, slot_id: u8, dci: u8, out: &mut [u8]) -> Result<usize, XhciError> {
-        if out.is_empty() || out.len() > 4096 {
+        if out.is_empty() || out.len() > burst::MAX_INTERVAL {
             return Err(XhciError::CmdFailed(0xF9));
         }
         let generation = self
@@ -6877,15 +6877,15 @@ impl Xhci {
         let token = self.begin_isoch_in(slot_id, dci, generation, out.len())?;
         match self.wait_isoch_in(&token, out).await {
             Ok(n) => Ok(n),
-            Err(XhciError::CmdTimeout) => {
+            Err(error) => {
+                // Unless its last event ended it already, which leaves nothing to stop.
                 self.retire_timed_out_isoch(&token).await;
-                Err(XhciError::CmdTimeout)
+                Err(error)
             }
-            Err(error) => Err(error),
         }
     }
 
-    /// Retire a timed-out isoch TD: Stop Endpoint + Set TR Dequeue
+    /// Retire an isoch TD that timed out or failed: Stop Endpoint + Set TR Dequeue
     /// Pointer, queued-event purge, claim release — the same
     /// coordinator as [`Xhci::stop_bulk`]. Without it the posted
     /// Isoch TRB stays live, still pointing at its per-transfer

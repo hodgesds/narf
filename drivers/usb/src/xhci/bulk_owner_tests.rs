@@ -208,6 +208,44 @@ kernel_test_in!(
     smoke_xhci_isoch_ambiguous_errors_keep_endpoint_poisoned
 );
 
+/// A lost isochronous packet is lost, and its place is there for the next one. Said of an
+/// earlier TRB of a transfer, the controller may still be at the others.
+fn smoke_xhci_isoch_lost_packets_leave_their_place() -> TestResult {
+    for code in [3, 4, 8, 31] {
+        let mut state = State::new();
+        let token = state.begin(id(), Direction::In, 512, || 0x1000).unwrap();
+        let lost = state.complete_isoch(42, &token, &event(&token, code, 512), |_| ());
+        if lost != Err(Error::Completion(code)) || state.active() {
+            return TestResult::Fail("a lost packet keeps its place");
+        }
+        if state.begin(id(), Direction::In, 512, || 0x1010).is_err() {
+            return TestResult::Fail("the next packet has no place");
+        }
+    }
+    let posted = Posted {
+        last: 0x5010,
+        first: 0x5000,
+        before: 1,
+        head: 4096,
+        ring: (0x5000, 0x53f0),
+    };
+    let mut pool = IsochPool::new();
+    let Ok(token) = pool.begin_on(0, id(), Direction::In, 8192, || posted) else {
+        return TestResult::Fail("a transfer of two TRBs did not begin");
+    };
+    let mut first = event(&token, 4, 4096);
+    first[0] = 0x5000;
+    let lost = pool.complete_isoch(42, &token, &first, |_| ());
+    if lost != Err(Error::Completion(4)) || !pool.active() {
+        return TestResult::Fail("a transfer ends with its last TRB");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/xhci",
+    smoke_xhci_isoch_lost_packets_leave_their_place
+);
+
 fn smoke_xhci_bulk_ambiguous_errors_keep_endpoint_poisoned() -> TestResult {
     for (direction, code, residue, error) in [
         (Direction::In, 6, 0, Error::Completion(6)),

@@ -99,6 +99,14 @@ impl Posted {
     }
 }
 
+/// Whether a packet of an isochronous TD was lost, and the endpoint goes on with the next
+/// one: babble, a transaction error, too much for the bandwidth or for the buffer
+/// (`process_isoc_td`). Such an endpoint does not halt (xHCI 1.2 §4.10.2.1), and said of its
+/// last TRB, the TD is over. An event of an earlier one may have another behind it (§4.9.1).
+fn is_lost(code: u8) -> bool {
+    matches!(code, 3 | 4 | 8 | 31)
+}
+
 /// The TRB that a Transfer Event names.
 fn origin(event: &[u32; 4]) -> u64 {
     (u64::from(event[0]) | u64::from(event[1]) << 32) & !15
@@ -594,7 +602,11 @@ impl State {
         };
         let code = (event[2] >> 24) as u8;
         if code != 1 && code != 13 {
-            self.pending.as_mut().unwrap().poisoned = true;
+            if is_lost(code) && origin(event) == token.trb {
+                self.pending = None;
+            } else {
+                self.pending.as_mut().unwrap().poisoned = true;
+            }
             return Err(Error::Completion(code));
         }
         // What is left is said of the TRB that the event names (`sum_trb_lengths`).

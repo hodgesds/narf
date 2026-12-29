@@ -360,6 +360,30 @@ mod tests {
         smoke_xhci_an_interval_is_as_long_as_it_says
     );
 
+    /// A driver may ask for as much as an endpoint sends in an interval, and is told that
+    /// the slot has no device, not that this is too much.
+    fn smoke_xhci_a_receive_is_as_long_as_an_interval() -> TestResult {
+        let Some(controller) = crate::xhci::first_controller() else {
+            return TestResult::Skip("no xHCI controller");
+        };
+        let ask = |len: usize| {
+            let mut out = alloc::vec![0u8; len];
+            narf_scheduler::block_on(controller.isoch_in(255, 3, &mut out)).err()
+        };
+        let none = Some(crate::xhci::XhciError::CmdFailed(0xFD));
+        if ask(48 * 1024) != none || ask(1024) != none {
+            return TestResult::Fail("an interval of a SuperSpeed camera is too long");
+        }
+        if ask(0) != Some(crate::xhci::XhciError::CmdFailed(0xF9)) {
+            return TestResult::Fail("nothing is no transfer");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/xhci",
+        smoke_xhci_a_receive_is_as_long_as_an_interval
+    );
+
     /// A transfer of `len` bytes that goes on behind the Link TRB of its ring.
     fn the_trbs_of_a_long_transfer(len: u32) -> TestResult {
         let trbs = ring_trbs(len as usize);

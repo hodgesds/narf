@@ -900,6 +900,7 @@ fn pump_once(owner: u64, token: u64) -> Option<(Vec<Completion>, bool)> {
     let mut contexts = CONTEXTS.lock();
     let ctx = find(&mut contexts, owner, token).ok()?;
     let mut fired = Vec::new();
+    let mut failed = Vec::new();
     let mut still_pending = false;
     let device = Arc::clone(&ctx.device);
     let scratch = &mut ctx.scratch;
@@ -913,11 +914,13 @@ fn pump_once(owner: u64, token: u64) -> Option<(Vec<Completion>, bool)> {
         };
         match result {
             Some((status, actual, data)) => {
-                urb.state = State::Done {
+                let done = State::Done {
                     status,
                     actual,
                     data,
                 };
+                let ended = core::mem::replace(&mut urb.state, done);
+                failed.extend(failed_isoch(ended, status));
                 fired.push(urb.done);
             }
             None => still_pending = true,
@@ -926,7 +929,32 @@ fn pump_once(owner: u64, token: u64) -> Option<(Vec<Completion>, bool)> {
     if !still_pending {
         ctx.pump_running = false;
     }
+    drop(contexts);
+    for receipt in failed {
+        retire_isoch(&device, receipt);
+    }
     Some((fired, still_pending))
+}
+
+/// The receipt of an isochronous TD that ended with the error `status`.
+fn failed_isoch(ended: State, status: i32) -> Option<BulkToken> {
+    match ended {
+        State::Pending(Pending::Bulk {
+            receipt,
+            isoch: true,
+            ..
+        }) if status < 0 => Some(receipt),
+        _ => None,
+    }
+}
+
+/// Have the place of an isochronous TD that failed back for the next one. If the controller
+/// is done with it there is nothing to stop.
+fn retire_isoch(device: &Arc<USBDevice>, receipt: BulkToken) {
+    let device = Arc::clone(device);
+    narf_scheduler::spawn(async move {
+        let _ = stop_td(&device, &receipt, true).await;
+    });
 }
 
 /// Per-context completion pump. Runs while bulk/interrupt requests are
@@ -1247,11 +1275,16 @@ fn wait_step(owner: u64, token: u64, id: u64) -> Option<i32> {
         return Some(0);
     };
     let (status, actual, data) = poll_pending(&device, pending, &mut ctx.scratch)?;
-    urb.state = State::Done {
+    let done = State::Done {
         status,
         actual,
         data,
     };
+    let ended = core::mem::replace(&mut urb.state, done);
+    drop(contexts);
+    if let Some(receipt) = failed_isoch(ended, status) {
+        retire_isoch(&device, receipt);
+    }
     Some(0)
 }
 
