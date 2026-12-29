@@ -1569,9 +1569,15 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     // still reach them.
                     // Registration was committed atomically with VMA publication
                     // by `publish_current_mapping` above.
+                    let locked = || {
+                        as_ref.perms_covering(base, len).is_some_and(|perms| {
+                            perms.contains(RegionPerms::LOCKED)
+                                && !perms.contains(RegionPerms::LOCK_ONFAULT)
+                                && perms.prot_only().0 != 0
+                        })
+                    };
                     if ops.is_shmem()
-                        && (explicit_lock
-                            || flags & MAP_POPULATE != 0 && flags & MAP_NONBLOCK == 0)
+                        && (flags & MAP_POPULATE != 0 && flags & MAP_NONBLOCK == 0 || locked())
                     {
                         // `mm_populate`, best-effort: what cannot be had now faults later.
                         crate::mapped_file::account_populated(true, || {
@@ -1825,17 +1831,13 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         len,
         // Generic MAP_SHARED file mappings borrow a frame from the userspace
         // file-page cache. SHARED lets multiple VMAs alias one page;
-        // EXTERNAL_REFS delegates per-frame lifetime to that cache. Anonymous
-        // shared backing is instead pinned by the VMA's file Arc.
+        // EXTERNAL_REFS delegates per-frame lifetime to that cache, or for anonymous
+        // shared memory to its object.
         perms: if let Some(ops) = shared_file_ops.as_ref() {
             perms
                 | RegionPerms::SHARED
+                | RegionPerms::EXTERNAL_REFS
                 | shmem_flag(&**ops)
-                | if direct_shared_file {
-                    RegionPerms(0)
-                } else {
-                    RegionPerms::EXTERNAL_REFS
-                }
                 // Also when every page is there already: one that a truncate
                 // or reclaim takes out, or that `mremap` adds, comes from the
                 // file, or is SIGBUS past its end.

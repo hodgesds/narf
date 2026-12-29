@@ -26,6 +26,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_filesystem::{FileOps, FsError, FsFuture, MmapLifetime, Mode, Stat};
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_memory::shmem::ShmemError;
+use narf_memory::shmem_object::ShmemObject;
 use narf_memory::{
     AddressSpace, AddressSpaceError, FileFaultError, MappingReceipt, PhysAddr, RegionPerms,
     VirtAddr, VmaAdvice, ZapOutcome,
@@ -37,103 +39,26 @@ use crate::fd::{Description, OpenFileDescription};
 mod futex_index;
 pub(crate) use futex_index::{Identity as SharedFutexIdentity, Key as SharedFutexKey};
 
-const ANON_SHARED_INLINE_PAGES: usize = 4;
-
 /// The unnamed shmem inode behind one `MAP_SHARED | MAP_ANONYMOUS` mapping.
 ///
 /// This deliberately is not a full MemFs inode. Linux uses an unlinked shmem
 /// file here, but the hot stress-ng shape creates tens of thousands of
 /// three-page objects: giving every one its own superblock, quota tables,
-/// xattrs, timestamps and B-tree node makes kernel metadata rival the resident
-/// pages. Four atomic slots cover that common shape without another allocation;
-/// larger objects spill into the same fallible sparse backing used by VMAs.
+/// xattrs and timestamps makes kernel metadata rival the resident
+/// pages. A [`ShmemObject`] has a list as long as its pages need.
 struct AnonymousSharedFile {
     len: u64,
-    inline: [AtomicU64; ANON_SHARED_INLINE_PAGES],
-    overflow: IrqSafeSpinLock<narf_memory::region_backing::RegionBacking>,
-    policy: narf_memory::SharedPolicy,
-    commit: narf_memory::commit::SharedCommit,
+    object: ShmemObject,
 }
 
-impl AnonymousSharedFile {
-    fn new(len: u64, commit: narf_memory::commit::SharedCommit) -> Self {
-        Self {
-            len,
-            inline: [const { AtomicU64::new(0) }; ANON_SHARED_INLINE_PAGES],
-            overflow: IrqSafeSpinLock::new(narf_memory::region_backing::RegionBacking::new()),
-            policy: narf_memory::SharedPolicy::new(),
-            commit,
-        }
-    }
-
-    fn allocate_zeroed(&self, index: usize) -> Result<narf_memory::PhysFrame, FsError> {
-        let index = index as u64;
-        // Shared anonymous memory is shmem: charged to the memory cgroup of
-        // the task that faults it in, uncharged by its final free.
-        // The memory policy places it (`shmem_get_pgoff_policy`).
-        // `shmem_inode_acct_blocks` comes before.
-        self.commit.add_page().map_err(|_| FsError::NoSpace)?;
-        let frame =
-            narf_memory::frame::alloc_shmem_frame(self.policy.at(index), index).map_err(|_| {
-                self.commit.remove_page();
-                FsError::OutOfMemory
-            })?;
-        // SAFETY: this fresh allocator frame is exclusively owned here and is
-        // reachable through the kernel direct map.
-        unsafe {
-            core::ptr::write_bytes(frame.start_address().kernel_mut_ptr::<u8>(), 0, 4096);
-        }
-        Ok(frame)
-    }
-
-    fn inline_fault(&self, index: usize) -> Result<u64, FsError> {
-        let slot = &self.inline[index];
-        let existing = slot.load(Ordering::Acquire);
-        if existing != 0 {
-            return Ok(existing);
-        }
-        let frame = self.allocate_zeroed(index)?;
-        let candidate = frame.start_address().raw();
-        match slot.compare_exchange(0, candidate, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => Ok(candidate),
-            Err(winner) => {
-                narf_memory::free_frame(frame);
-                self.commit.remove_page();
-                Ok(winner)
-            }
-        }
-    }
-
-    fn overflow_fault(&self, index: usize) -> Result<u64, FsError> {
-        let mut backing = self.overflow.lock();
-        if let Some(existing) = backing.get(index).filter(|phys| phys.raw() != 0) {
-            return Ok(existing.raw());
-        }
-        backing
-            .reserve_slot(index)
-            .map_err(|_| FsError::OutOfMemory)?;
-        let frame = self.allocate_zeroed(index)?;
-        let phys = frame.start_address();
-        *backing
-            .get_mut(index)
-            .expect("reserved anonymous-shmem slot disappeared") = phys;
-        Ok(phys.raw())
-    }
-}
-
-impl Drop for AnonymousSharedFile {
-    fn drop(&mut self) {
-        for slot in &self.inline {
-            let phys = slot.load(Ordering::Relaxed);
-            if phys != 0 {
-                narf_memory::free_frame(narf_memory::PhysFrame::new(PhysAddr::new(phys)));
-            }
-        }
-        for (_, phys) in self.overflow.lock().indexed() {
-            if phys.raw() != 0 {
-                narf_memory::free_frame(narf_memory::PhysFrame::new(*phys));
-            }
-        }
+/// What a fault, or a system call, says of an object's page that cannot be had.
+pub(crate) fn shmem_fs_error(error: ShmemError) -> FsError {
+    match error {
+        ShmemError::NoMemory(_) => FsError::OutOfMemory,
+        ShmemError::NoRoom => FsError::NoSpace,
+        ShmemError::PastEnd => FsError::BadAddress,
+        ShmemError::Io => FsError::Io(narf_block::BlockError::IOError),
+        ShmemError::Busy => FsError::Busy,
     }
 }
 
@@ -160,8 +85,36 @@ impl FileOps for AnonymousSharedFile {
     }
 
     fn with_shared_policy(&self, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool {
-        f(&self.policy);
+        f(self.object.policy());
         true
+    }
+
+    fn is_shmem(&self) -> bool {
+        true
+    }
+
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
+    fn read_ahead<'a>(&'a self, offset: u64, len: u64, _needed: u64) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let end = offset.saturating_add(len).div_ceil(4096);
+            narf_memory::shmem::read_ahead(self.object.file(), offset >> 12, end);
+            Ok(())
+        })
+    }
+
+    /// For the pages in swap that `smaps` shows.
+    fn cachestat_range(&self, first: u64, last: u64) -> Option<narf_filesystem::CacheStat> {
+        let (nr_cache, nr_evicted) = self.object.usage(first, last.saturating_add(1));
+        Some(narf_filesystem::CacheStat {
+            nr_cache,
+            nr_dirty: nr_cache,
+            nr_writeback: 0,
+            nr_evicted,
+            nr_recently_evicted: 0,
+        })
     }
 
     fn supports_mmap_fault(&self) -> bool {
@@ -169,16 +122,22 @@ impl FileOps for AnonymousSharedFile {
     }
 
     fn mmap_fault(&self, offset: u64) -> Result<u64, FsError> {
-        if offset & 0xfff != 0 || offset >= self.len {
+        if offset & 0xfff != 0 {
             return Err(FsError::BadAddress);
         }
-        let index = usize::try_from(offset >> 12).map_err(|_| FsError::BadAddress)?;
-        if index < ANON_SHARED_INLINE_PAGES {
-            self.inline_fault(index)
-        } else {
-            self.overflow_fault(index)
-        }
+        (self.object.map(offset >> 12))
+            .map(PhysAddr::raw)
+            .map_err(shmem_fs_error)
     }
+}
+
+/// Have up to `pages` pages of `ops`, which [`new_anonymous_shared_file`] made, written to
+/// swap.
+#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+pub(crate) fn __test_write_out_anonymous(ops: &dyn FileOps, pages: usize) -> usize {
+    ops.as_any()
+        .and_then(|file| file.downcast_ref::<AnonymousSharedFile>())
+        .map_or(0, |file| file.object.write_out(pages))
 }
 
 /// `shmem_zero_setup` for a mapping of `len` bytes, in `space`. It counts in
@@ -197,7 +156,8 @@ pub(crate) fn new_anonymous_shared_file(
         // `shmem_acct_size`.
         SharedCommit::of_size(len, Some(space.total_vm())).map_err(|_| FsError::OutOfMemory)?
     };
-    Arc::try_new(AnonymousSharedFile::new(len, commit))
+    let object = ShmemObject::new(len.div_ceil(4096), commit);
+    Arc::try_new(AnonymousSharedFile { len, object })
         .map(|file| file as Arc<dyn FileOps>)
         .map_err(|_| FsError::OutOfMemory)
 }
@@ -723,6 +683,49 @@ pub(crate) fn shmem_swap_usage(
     sum
 }
 
+/// How far into `region` of `space` the shared memory that it maps has pages in swap, in
+/// bytes.
+pub(crate) fn swapped_shmem_len(space: &AddressSpace, region: &narf_memory::Region) -> u64 {
+    let pages = region.len >> 12;
+    if pages == 0 || !region.perms.contains(RegionPerms::SHMEM) {
+        return 0;
+    }
+    let Some((ops, offset)) = shared_file_at(space.identity(), region.base.as_u64()) else {
+        return 0;
+    };
+    let first = offset >> 12;
+    let from = |page: u64| {
+        ops.cachestat_range(first + page, first + pages - 1)
+            .is_some_and(|found| found.nr_evicted != 0)
+    };
+    // The last such page, by halves.
+    let (mut below, mut above) = (0, pages);
+    while below < above {
+        let middle = below + (above - below) / 2;
+        if from(middle) {
+            below = middle + 1;
+        } else {
+            above = middle;
+        }
+    }
+    below * 4096
+}
+
+/// Fault in the page of shared memory at `va` of `space` if it is in swap, for a core dump
+/// (`get_dump_page`). Whether it was.
+pub(crate) fn fault_swapped_shmem(space: &AddressSpace, va: u64) -> bool {
+    let Some((ops, offset)) = shared_file_at(space.identity(), va) else {
+        return false;
+    };
+    let index = offset >> 12;
+    let in_swap = ops.is_shmem()
+        && ops
+            .cachestat_range(index, index)
+            .is_some_and(|found| found.nr_evicted != 0);
+    // SAFETY: the dumping task's own space, whose tables are live.
+    in_swap && unsafe { space.demand_alloc_page(VirtAddr::new(va)) }.is_ok()
+}
+
 /// Copy both kinds of procfs metadata under the same owner-table lock. An
 /// allocation failure on the fatal-diagnostic path leaves the backing unknown.
 pub(crate) fn proc_mappings_snapshot(address_space_id: u64) -> Vec<ProcMapping> {
@@ -1228,8 +1231,7 @@ pub(crate) fn set_shared_policy(
     Ok(())
 }
 
-/// Retain the actual owner for mmap identity tests, outside the futex hot path.
-#[cfg(target_arch = "x86_64")]
+/// The file that a shared mapping has at `va`, and the offset in it.
 pub(crate) fn shared_file_at(address_space_id: u64, va: u64) -> Option<(Arc<dyn FileOps>, u64)> {
     let bucket = existing_mapping_owners(address_space_id)?;
     let owners = bucket.lock();
@@ -3416,32 +3418,39 @@ pub(crate) fn populate_file_cache(ops: &Arc<dyn FileOps>, offset: u64, len: u64)
 /// the primitive, to the file's current `i_size`. Private mappings are
 /// skipped (their faults copy through `load_file_demand_page` directly
 /// and never consult this cache) and so are direct-provider owners
-/// (no writeback state); anonymous ranges have no owner and are a no-op.
+/// (no writeback state); anonymous ranges have no owner and are a no-op. What a file of
+/// shared memory has in swap is read into the swap cache (`shmem_swapin_range`).
 pub(crate) fn populate_mapped_range(address_space_id: u64, base: u64, len: u64) {
     let Some(bucket) = existing_mapping_owners(address_space_id) else {
         return;
     };
-    let owners: Vec<(u64, u64, u64, Arc<dyn FileOps>)> = {
+    let owners: Vec<(u64, u64, u64, bool, Arc<dyn FileOps>)> = {
         let owners = bucket.lock();
         owners
             .iter()
-            .filter(|mapping| mapping.writeback.is_some() && !mapping.private_copy)
             .map(|mapping| {
                 (
                     mapping.base,
                     mapping.len,
                     mapping.file_offset,
+                    mapping.writeback.is_some() && !mapping.private_copy,
                     Arc::clone(&mapping.ops),
                 )
             })
             .collect()
     };
     let end = base.saturating_add(len);
-    for (owner_base, owner_len, file_offset, ops) in owners {
+    for (owner_base, owner_len, file_offset, cached, ops) in owners {
         let start = base.max(owner_base);
         let stop = end.min(owner_base.saturating_add(owner_len));
-        if start < stop {
-            populate_file_cache(&ops, file_offset + (start - owner_base), stop - start);
+        if start >= stop {
+            continue;
+        }
+        let offset = file_offset + (start - owner_base);
+        if cached {
+            populate_file_cache(&ops, offset, stop - start);
+        } else if ops.is_shmem() {
+            let _ = crate::handlers::poll_blocking(ops.read_ahead(offset, stop - start, 0));
         }
     }
 }

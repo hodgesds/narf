@@ -1086,3 +1086,49 @@ fn smoke_abi_swap_leaves_noswap_files_alone() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi/swap", smoke_abi_swap_leaves_noswap_files_alone);
+
+/// A page of shared anonymous memory leaves all processes that have it mapped before it goes to
+/// swap, and the next fault, or `MADV_WILLNEED` before it, finds what was stored there.
+fn smoke_abi_swap_takes_shared_anonymous_memory() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3580_0000;
+    with_area("shmswap5", |_| {
+        let free = swap_totals()?.1;
+        // SAFETY: kernel tests run with paging and the frame allocator live.
+        let owner = unsafe { AddressSpace::new_for_user() }.map_err(|_| "no address space")?;
+        let file = crate::mapped_file::new_anonymous_shared_file(PAGE as u64, false, &owner)
+            .map_err(|_| "no shared memory")?;
+        let write_out = || crate::mapped_file::__test_write_out_anonymous(&*file, 1);
+        with_mappings(BASE, &*file, |both| {
+            let region = both[1].lookup(VirtAddr::new(BASE)).ok_or("no mapping")?;
+            let phys = *region.phys.first().ok_or("no page")?;
+            // SAFETY: the mappings and the object have the frame.
+            unsafe { phys.kernel_mut_ptr::<u8>().write_volatile(0x5C) };
+            check(
+                write_out() == 1 && usage(&*file) == (0, 1),
+                "the page did not go",
+            )?;
+            check(
+                both.iter().all(|space| resident(space, BASE).is_none()),
+                "a process still has the page mapped",
+            )
+        })?;
+        run(file.read_ahead(0, PAGE as u64, 0)).map_err(|_| "read-ahead failed")?;
+        check(
+            usage(&*file) == (0, 1),
+            "read-ahead gave the object its page",
+        )?;
+        let phys = file.mmap_fault(0).map_err(|_| "the fault failed")?;
+        // SAFETY: `mmap_fault` gave a reference to the frame.
+        let byte = unsafe { PhysAddr::new(phys).kernel_ptr::<u8>().read_volatile() };
+        narf_memory::shmem::release_mapping(phys);
+        check(byte == 0x5C, "what was stored is gone")?;
+        check(
+            usage(&*file) == (1, 0) && swap_totals()?.1 == free,
+            "the page is in memory and in swap",
+        )
+    })
+}
+kernel_test_in!(
+    "syscall_abi/swap",
+    smoke_abi_swap_takes_shared_anonymous_memory
+);

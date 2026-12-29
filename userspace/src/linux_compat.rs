@@ -664,6 +664,10 @@ impl FileOps for MemFdFile {
         self.file.seek(offset, whence)
     }
 
+    fn read_ahead<'a>(&'a self, offset: u64, len: u64, needed: u64) -> FsFuture<'a, ()> {
+        self.file.read_ahead(offset, len, needed)
+    }
+
     fn cachestat_range(&self, first: u64, last: u64) -> Option<narf_filesystem::CacheStat> {
         self.file.cachestat_range(first, last)
     }

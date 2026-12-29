@@ -3153,6 +3153,15 @@ impl FileOps for MemFile {
         Some(found)
     }
 
+    /// `shmem_swapin_range`, for `MADV_WILLNEED`.
+    fn read_ahead<'a>(&'a self, offset: u64, len: u64, _needed: u64) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let end = offset.saturating_add(len).div_ceil(PAGE_SIZE);
+            shmem::read_ahead(&*self.data, offset / PAGE_SIZE, end);
+            Ok(())
+        })
+    }
+
     fn mmap_is_ram(&self) -> bool {
         true
     }
