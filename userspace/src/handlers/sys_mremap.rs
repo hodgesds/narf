@@ -1108,9 +1108,13 @@ pub(crate) fn sys_mremap(ctx: &mut dyn TrapContext) {
         }
     };
     // `copy_vma` and `move_page_tables`: a mapping at each end of the hole that a move
-    // leaves, the new one, and the page tables for it.
-    let tables = (new_len >> 21) + 3;
-    if !narf_memory::kmem::charge_first(3 * narf_memory::VMA_BYTES + tables * 4096) {
+    // leaves, the new one, and the page tables for what moves. A mapping that only gets
+    // shorter stays where it is and needs none of that.
+    let may_move = new_len > old_len || args.arg3 & (MREMAP_FIXED | MREMAP_DONTUNMAP) != 0;
+    let tables = (old_len.min(new_len) >> 21) + 3;
+    if may_move
+        && !narf_memory::kmem::charge_first(3 * narf_memory::VMA_BYTES + tables * 4096)
+    {
         ctx.set_return(errno_ret(ENOMEM));
         return;
     }

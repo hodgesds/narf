@@ -532,6 +532,20 @@ struct PipeShared {
     _memory: narf_memory::KernelCharge,
 }
 
+/// Whether the memory cgroup of the task has room for a new pipe and its two files, asked
+/// before anything of it is made. The error is that of `create_pipe_files`: without a pipe it
+/// is `ENFILE`, and without a file `ENOMEM`.
+pub(crate) fn room_for_pipe(task: u64) -> Result<(), i64> {
+    const BYTES: u64 = size_of::<PipeShared>() as u64 + PipeBufs::NEW_ARRAY_BYTES;
+    if !narf_memory::kmem::charge_first(BYTES) {
+        return Err(ENFILE);
+    }
+    if !crate::fd::room_to_open(task, 2) {
+        return Err(ENOMEM);
+    }
+    Ok(())
+}
+
 /// A blocked reader or writer queues its own wait entry on the pipe's cell.
 /// The first waiter starts the lazily maintained cell, as every other
 /// readiness accessor does.
