@@ -1127,6 +1127,18 @@ pub(crate) fn fib_lookup(flow: &Flow4<'_>) -> Result<FibAlias, NoRoute> {
     find(flow)?.for_flow(flow).ok_or(None)
 }
 
+/// [`lookup_raw`] for who asks about the way and sends no packet.
+pub(crate) fn way_shown(flow: &Flow4<'_>) -> Option<FibAlias> {
+    find(flow).ok()?.shown_to(flow)
+}
+
+/// `fib_result_prefsrc`: the address that this host has for whom `flow` goes to.
+pub(crate) fn source_to(flow: &Flow4<'_>) -> Option<Ipv4Addr> {
+    let route = way_shown(flow)?.route;
+    let nexthop = route.gateway.unwrap_or(Gateway::V4(flow.dst));
+    Some(choose_src(&route, nexthop))
+}
+
 /// `fib_lookup`: the route with all its next hops.
 pub(crate) fn find(flow: &Flow4<'_>) -> Result<FibAlias, NoRoute> {
     let fib = ROUTE_TABLE.of(flow.net_ns_id);

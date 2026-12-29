@@ -159,8 +159,18 @@ impl FibAlias {
     /// address the sender has already. `None` where an object that it leads through
     /// has changed since the route was found, and has no way for `flow` any more.
     pub(super) fn for_flow(self, flow: &Flow4<'_>) -> Option<Self> {
+        self.through_hop(flow, true)
+    }
+
+    /// [`Self::for_flow`] for who asks about the way and sends no packet: a group does not
+    /// count one, and its bucket is as idle as before.
+    pub(super) fn shown_to(self, flow: &Flow4<'_>) -> Option<Self> {
+        self.through_hop(flow, false)
+    }
+
+    fn through_hop(self, flow: &Flow4<'_>, sends: bool) -> Option<Self> {
         if self.nh.is_some() {
-            return self.through_object(flow);
+            return self.through_object(flow, sends);
         }
         if self.hops.is_empty() {
             return Some(self);

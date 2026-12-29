@@ -25,7 +25,9 @@ use crate::ipv6::ndp::{self, Neigh, NeighState};
 use crate::ipv6::route::{
     find_in, neighbours_failed, redirect_in, redirects_held_in, Flow6, NextHop,
 };
-use crate::route::{alias_list_in, fib_lookup, lookup_raw, Flow4, TABLE_MAIN};
+use crate::route::{
+    alias_list_in, fib_lookup, lookup_raw, source_to, way_shown, Flow4, TABLE_MAIN,
+};
 
 const RTA_MULTIPATH: u16 = 9;
 const RTA_NH_ID: u16 = 30;
@@ -247,6 +249,40 @@ fn kept_ways_follow_an_object() -> TestResult {
     })
 }
 kernel_test_in!("net/nexthop", kept_ways_follow_an_object);
+
+/// `fib_compute_spec_dst`, `fnhe_dump_bucket`: who asks where a route leads to, and sends no
+/// packet there, is not counted by the group on it. A packet is.
+fn a_group_counts_packets_and_not_questions() -> TestResult {
+    const NET: u64 = 0x6e73_72a3;
+    const FAR: Ipv4Addr = Ipv4Addr([198, 51, 100, 7]);
+    let counted = || {
+        let group = crate::nexthop::find(NET, 10)?;
+        let crate::nexthop::Shape::Group(group) = &group.shape else {
+            return None;
+        };
+        Some(group.members.iter().map(|m| m.packets()).sum::<u64>())
+    };
+    with_devices(NET, |oifs| {
+        let made = [
+            add(NET, CREATE, &via4(1, oifs[0])),
+            add(NET, CREATE, &via4(2, oifs[1])),
+            add(NET, CREATE, &group(10, &[(1, 1), (2, 1)])),
+            new(NET, &route4(10)),
+        ];
+        if made != [0; 4] {
+            return Err("a route through a group was refused");
+        }
+        let flow = Flow4::to(NET, FAR);
+        if way_shown(&flow).is_none() || source_to(&flow).is_none() || counted() != Some(0) {
+            return Err("a question about the way counts as a packet");
+        }
+        if lookup_raw(&flow).is_none() || counted() != Some(1) {
+            return Err("a packet through a group is not counted once");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/nexthop", a_group_counts_packets_and_not_questions);
 
 /// `fib_check_nexthop`, `fib6_check_nexthop`: which objects a route can lead through.
 fn a_route_takes_no_object_that_does_not_fit() -> TestResult {

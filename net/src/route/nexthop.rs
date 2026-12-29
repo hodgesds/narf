@@ -14,7 +14,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use narf_lib::tcb_map::TcbChunks;
 
 use super::{
-    key, lookup_raw, table_lookup, Fib, FibAlias, Flow4, Gateway, Route, Scope, ROUTE_TABLE,
+    key, table_lookup, way_shown, Fib, FibAlias, Flow4, Gateway, Route, Scope, ROUTE_TABLE,
     TABLE_MAIN,
 };
 use crate::arp_cache;
@@ -229,8 +229,8 @@ pub(crate) fn gateway_route(
     };
     let found = if table == TABLE_MAIN { None } else { own() };
     found
-        .and_then(|alias| alias.for_flow(&flow))
-        .or_else(|| lookup_raw(&flow))
+        .and_then(|alias| alias.shown_to(&flow))
+        .or_else(|| way_shown(&flow))
         .map(|alias| alias.route)
         .filter(|route| scope == Scope::Universe || route.scope == Scope::Host)
 }

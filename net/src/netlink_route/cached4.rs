@@ -59,7 +59,7 @@ impl Cached {
     pub(super) fn of(net_ns_id: u64, dst: [u8; 4], known: PathMtu) -> Option<Self> {
         let sent = crate::route::SocketFlow::default();
         let flow = crate::route::Flow4::sent(net_ns_id, dst, &sent);
-        let alias = crate::route::lookup_raw(&flow)?;
+        let alias = crate::route::way_shown(&flow)?;
         let (metrics, route) = (alias.metrics.get(), alias.route);
         Some(Self {
             dst,

@@ -55,8 +55,8 @@ impl FibAlias {
     }
 
     /// `nexthop_path_fib_result`: this route through the next hop of its object that
-    /// `flow` takes.
-    pub(super) fn through_object(mut self, flow: &Flow4<'_>) -> Option<Self> {
+    /// `flow` takes. A packet that `sends` this way counts.
+    pub(super) fn through_object(mut self, flow: &Flow4<'_>, sends: bool) -> Option<Self> {
         let shape = self.nh.take()?.shape();
         let through =
             |name: Option<&str>| shape.choose(name, name.is_some(), || flow.multipath_hash());
@@ -72,7 +72,7 @@ impl FibAlias {
             }
             (oif, _) => through(oif)?,
         };
-        let info = choice.take();
+        let info = if sends { choice.take() } else { choice.info };
         self.route.iface = String::from(&*info.iface);
         self.route.gateway = info.gateway;
         self.onlink = info.onlink;
