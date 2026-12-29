@@ -813,11 +813,21 @@ fn memcg_usage(id: u32) -> Option<MemcgUsage> {
     let m = state.as_any().downcast_ref::<MemoryState>()?;
     let high = *m.high.lock();
     let max = *m.max.lock();
+    let row = KernelItem::SlabReclaimable as usize;
+    let mut slab: i64 = (m.kernel.iter())
+        .map(|rows| rows[row].load(Ordering::Relaxed) as i64)
+        .sum();
+    narf_memory::kmem::stocked(id, |_, item, bytes| {
+        if item == KernelItem::SlabReclaimable {
+            slab += bytes;
+        }
+    });
     Some(MemcgUsage {
         current: m.current_bytes(),
         high: high.unwrap_or(u64::MAX),
         max: max.unwrap_or(u64::MAX),
         file: m.total_pages(MemcgPageKind::File),
+        slab: slab.max(0) as u64,
     })
 }
 

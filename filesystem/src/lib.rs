@@ -2167,6 +2167,12 @@ pub struct WriteOptions {
 pub const SYNC_IO_MAX: usize = 64;
 
 pub trait FileOps: Send + Sync {
+    /// Whether the filesystem has charged a memory cgroup for the inode by itself. If not,
+    /// who looks the file up pays for this object while a name of it is cached.
+    fn inode_is_charged(&self) -> bool {
+        false
+    }
+
     /// This file without the ID mapping of the mount it was reached through
     /// ([`idmap`]); `None` where there is none.
     fn unmapped(&self) -> Option<Arc<dyn FileOps>> {
@@ -4043,6 +4049,11 @@ pub enum ModeCheck {
 /// in-memory map; Stage 4 backing-store directories will need an
 /// async variant — `lookup_async` will land alongside virtiofs.
 pub trait DirOps: Send + Sync {
+    /// [`FileOps::inode_is_charged`] for a directory.
+    fn inode_is_charged(&self) -> bool {
+        false
+    }
+
     /// Whether the filesystem lets the calling task use it at all, whatever
     /// the mode and the capabilities say (`fuse_allow_current_process`; only
     /// FUSE has such a rule). The VFS asks ahead of every other permission

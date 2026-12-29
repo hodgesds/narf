@@ -2462,13 +2462,16 @@ is charged to no cgroup when it is allocated, as in Linux without
 refused by a cgroup limit. What a task has the kernel make for it is charged by who
 makes it (`narf_memory::kmem`): kernel stacks, page tables and the pages of a pipe in
 whole pages, and objects by bytes with a `narf_memory::KernelCharge` in them (tasks,
-address spaces and mappings, open files and descriptor tables, perf events, queued AF_UNIX
+address spaces and mappings, open files and descriptor tables, inodes and dentries, perf events, queued AF_UNIX
 messages, BPF maps and programs, a running netlink dump, the UMEM of an XDP
 socket, sockets, epoll watches, and what the network keeps). All that is `kernel` in
 `memory.stat`, which tells it apart as `kernel_stack`, `pagetables`, `percpu`,
-`vmalloc` and `slab_unreclaimable`; `memory.numa_stat` has all of these but
-`percpu` by node. `sec_pagetables` and `slab_reclaimable` are 0: no guest's page
-tables are charged, and no inode or dentry. A `fork` whose kernel stack or page tables
+`vmalloc`, `slab_reclaimable` and `slab_unreclaimable`; `memory.numa_stat` has all of
+these but `percpu` by node. `sec_pagetables` is 0: no guest's page tables are charged.
+`slab_reclaimable` has the cached names and what a filesystem makes of an inode for
+them (`FileOps::inode_is_charged` is true where the filesystem pays for the inode itself,
+as tmpfs does, whose inodes are unreclaimable). Reclaim in a cgroup lets go of the names
+charged there that nobody uses. A `fork` whose kernel stack or page tables
 find no room below `memory.max` is `ENOMEM`; a page fault past it gets no page table,
 waits for room and is tried again. Every memory cgroup has a
 `MemcgId` (Linux `mem_cgroup_id`, 1..=65535); the allocator records it on each

@@ -6565,6 +6565,85 @@ kernel_test_in!(
     smoke_memcg_refuses_a_fault_its_page_table
 );
 
+/// The inode of a new file and the name in the cache are charged to the cgroup of the task
+/// that has them made. Reclaim in that cgroup takes the names that nobody uses.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_names_and_inodes_are_charged() -> TestResult {
+    use crate::pathwalk::{cache_file, lookup_token, Dentry};
+
+    const PID: u64 = 4_200_000_145;
+    const NAMES: [&str; 4] = ["one", "two", "three", "four"];
+
+    fn run(cg: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+        let rows = || {
+            ["slab_reclaimable", "slab_unreclaimable"]
+                .map(|key| memory_stat(cg, key).unwrap_or(u64::MAX))
+        };
+        let fs = crate::MemFs::new("memcg-names");
+        let dir = crate::FsInstance::root(&fs);
+        let root = Dentry::root(dir.clone());
+        if rows() != [0, 0] {
+            return Err("what no task of the cgroup made is charged");
+        }
+        set_test_pid(PID);
+        let files: Vec<Arc<dyn crate::FileOps>> = NAMES
+            .iter()
+            .filter_map(|name| poll_once(dir.create(name))?.ok())
+            .collect();
+        let inodes = rows();
+        let names: Vec<Arc<Dentry>> = NAMES
+            .iter()
+            .zip(&files)
+            .filter_map(|(name, file)| {
+                let token = lookup_token(&root, name)?;
+                cache_file(&root, name, token, file.clone(), crate::FileType::File)
+            })
+            .collect();
+        let cached = rows();
+        set_test_pid(0);
+        if files.len() != NAMES.len() || names.len() != NAMES.len() {
+            return Err("could not make the files");
+        }
+        if inodes[0] != 0 || inodes[1] == 0 {
+            return Err("the inode of a new file is not charged");
+        }
+        let each = core::mem::size_of::<Dentry>() as u64;
+        // The inodes are not paid for twice.
+        if cached != [4 * each, inodes[1]] {
+            return Err("a name in the cache is not charged once");
+        }
+
+        let mut names = names.into_iter();
+        let used = names.next().ok_or("no name")?;
+        let unused: Vec<_> = names.map(|name| Arc::downgrade(&name)).collect();
+        write_attr(cg, "memory.reclaim", b"4K").map_err(|()| "memory.reclaim failed")?;
+        // One that is gone may wait for lookups that can still see it.
+        let mut left = unused.iter().filter_map(alloc::sync::Weak::upgrade);
+        if left.any(|name| !name.is_dropped()) {
+            return Err("reclaim in the cgroup leaves a name that nobody uses");
+        }
+        if used.is_dropped() {
+            return Err("reclaim in the cgroup took a name in use");
+        }
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    with_root_controller("memory", "t_memcg_names", |cg| {
+        if attach_pid(cg, PID).is_err() {
+            return TestResult::Fail("attach pid failed");
+        }
+        let outcome = with_test_pid_provider(|| run(cg));
+        task_exited(PID);
+        outcome.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_names_and_inodes_are_charged
+);
+
 /// Page-cache and shmem pages are user memory: charged to the task that
 /// brings them in, uncharged by their final free whoever frees them.
 #[cfg(feature = "cgroup-memory")]

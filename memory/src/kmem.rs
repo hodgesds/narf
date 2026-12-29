@@ -625,6 +625,11 @@ mod charged {
             Self::anyway(KernelItem::SlabUnreclaimable, bytes)
         }
 
+        /// Whether cgroup `id`, or one below it, is charged.
+        pub fn is_charged_to(&self, id: u32) -> bool {
+            self.id != 0 && memcg::installed().is_some_and(|ops| (ops.within)(self.id, id))
+        }
+
         /// The bytes that a cgroup is charged for.
         pub fn bytes(&self) -> u64 {
             if self.id == 0 {
@@ -785,6 +790,10 @@ mod uncharged {
         #[must_use]
         pub fn current_anyway(_bytes: u64) -> Self {
             Self::NONE
+        }
+
+        pub fn is_charged_to(&self, _id: u32) -> bool {
+            false
         }
 
         pub fn bytes(&self) -> u64 {

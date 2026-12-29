@@ -36,6 +36,7 @@ use crate::tcb_map::{ArenaString, TcbMap};
 use narf_lib::mutex::Mutex;
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use narf_lib::tcb_arena::{TcbBox, TcbVec};
+use narf_memory::kmem::{KernelCharge, KernelItem};
 
 use crate::posix_acl::{
     AclType, PosixAcl, XATTR_NAME_POSIX_ACL_ACCESS, XATTR_NAME_POSIX_ACL_DEFAULT,
@@ -846,6 +847,10 @@ impl MemSuper {
     /// `shmem_reserve_inode` then `dquot_alloc_inode`: ENOSPC when the
     /// mount's inode space is exhausted, EDQUOT when the owner's is.
     fn reserve_inode(self: &Arc<Self>, uid: u32, gid: u32) -> Result<InodeLease, FsError> {
+        // `shmem_alloc_inode`.
+        let bytes = core::mem::size_of::<MemFile>() as u64;
+        let memory = KernelCharge::waiting(KernelItem::SlabUnreclaimable, bytes)
+            .ok_or(FsError::OutOfMemory)?;
         self.reserve_ispace(BOGO_INODE_SIZE)?;
         if self.quota_active.load(Ordering::Acquire) {
             let mut quotas = self.quotas.lock();
@@ -860,6 +865,7 @@ impl MemSuper {
             uid: AtomicU32::new(uid),
             gid: AtomicU32::new(gid),
             xattr_space: AtomicU64::new(0),
+            _memory: memory,
         })
     }
 
@@ -1192,6 +1198,8 @@ struct InodeLease {
     /// runs from `shmem_evict_inode` for files, directories, symlinks and
     /// special nodes alike.
     xattr_space: AtomicU64,
+    /// `shmem_inode_cachep`: the memory cgroup of the task that made the inode.
+    _memory: KernelCharge,
 }
 
 impl InodeLease {
@@ -2488,6 +2496,10 @@ impl fmt::Debug for MemFile {
 }
 
 impl FileOps for MemFile {
+    fn inode_is_charged(&self) -> bool {
+        true
+    }
+
     fn splice_read_page(
         &self,
         offset: u64,
@@ -3046,6 +3058,10 @@ impl fmt::Debug for MemSymlink {
 }
 
 impl FileOps for MemSymlink {
+    fn inode_is_charged(&self) -> bool {
+        true
+    }
+
     fn inode_flags(&self) -> u32 {
         self.iflags
     }
@@ -3177,6 +3193,10 @@ impl fmt::Debug for MemSpecial {
 }
 
 impl FileOps for MemSpecial {
+    fn inode_is_charged(&self) -> bool {
+        true
+    }
+
     fn inode_flags(&self) -> u32 {
         self.iflags
     }
@@ -3314,6 +3334,10 @@ struct MemFifo {
 }
 
 impl FileOps for MemFifo {
+    fn inode_is_charged(&self) -> bool {
+        true
+    }
+
     fn inode_flags(&self) -> u32 {
         self.iflags
     }
@@ -4092,6 +4116,10 @@ impl MemDir {
 }
 
 impl DirOps for MemDir {
+    fn inode_is_charged(&self) -> bool {
+        true
+    }
+
     fn ino(&self) -> u64 {
         self.ino
     }
