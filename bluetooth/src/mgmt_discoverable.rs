@@ -11,7 +11,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use narf_filesystem::bluetooth::{publish_mgmt_event, MgmtSocket};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_time::Deadline;
 
 use super::{
@@ -36,7 +36,7 @@ struct State {
     until: Option<Deadline>,
 }
 
-static STATES: IrqSafeSpinLock<BTreeMap<u16, State>> = IrqSafeSpinLock::new(BTreeMap::new());
+static STATES: SharedRegistryLock<BTreeMap<u16, State>> = SharedRegistryLock::new(BTreeMap::new());
 
 fn with<R>(index: u16, f: impl FnOnce(&mut State) -> R) -> R {
     f(STATES.lock().entry(index).or_default())

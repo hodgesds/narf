@@ -11,7 +11,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
 use narf_filesystem::bluetooth::MgmtSocket;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::{
     cmd_complete, cmd_status, controller, current_settings, hci_status, issue, new_settings, op,
@@ -22,16 +22,17 @@ use super::{
 use crate::smp::SecureConnections;
 
 /// Controllers in Secure Connections Only mode (Linux `HCI_SC_ONLY`).
-static SECURE_CONN_ONLY: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTreeSet::new());
+static SECURE_CONN_ONLY: SharedRegistryLock<BTreeSet<u16>> =
+    SharedRegistryLock::new(BTreeSet::new());
 
 /// See [`leaves_out_mitm`].
-static NO_MITM: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTreeSet::new());
+static NO_MITM: SharedRegistryLock<BTreeSet<u16>> = SharedRegistryLock::new(BTreeSet::new());
 
 /// See [`forces_bredr_smp`].
-static BREDR_SMP: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTreeSet::new());
+static BREDR_SMP: SharedRegistryLock<BTreeSet<u16>> = SharedRegistryLock::new(BTreeSet::new());
 
 /// What is known of [`capable`].
-static CAPABLE: IrqSafeSpinLock<BTreeMap<u16, bool>> = IrqSafeSpinLock::new(BTreeMap::new());
+static CAPABLE: SharedRegistryLock<BTreeMap<u16, bool>> = SharedRegistryLock::new(BTreeMap::new());
 
 /// What SET_SECURE_CONN has set for controller `index`.
 pub(crate) fn secure_connections(index: u16) -> SecureConnections {

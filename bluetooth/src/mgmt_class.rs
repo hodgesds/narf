@@ -14,7 +14,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use narf_filesystem::bluetooth::{publish_mgmt_event, MgmtSocket};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::{
     class_of_dev_changed, cmd_complete, cmd_status, controller, current_settings, discoverable,
@@ -24,7 +24,8 @@ use super::{
 
 /// What SET_DEV_CLASS gave: the minor and the major device class (Linux
 /// `hdev->minor_class`, `hdev->major_class`).
-static CLASSES: IrqSafeSpinLock<BTreeMap<u16, [u8; 2]>> = IrqSafeSpinLock::new(BTreeMap::new());
+static CLASSES: SharedRegistryLock<BTreeMap<u16, [u8; 2]>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Limited Discoverable Mode, bit 13 of the class.
 const LIMITED: u8 = 0x20;

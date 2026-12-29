@@ -8,7 +8,7 @@
 
 use alloc::collections::BTreeMap;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::{controller, issue, op};
 
@@ -80,7 +80,7 @@ pub(crate) fn extended_advertising(index: u16) -> bool {
         .is_some_and(|c| crate::gap::supports_extended_advertising(&c.info().le_features))
 }
 
-static FACTS: IrqSafeSpinLock<BTreeMap<u16, Facts>> = IrqSafeSpinLock::new(BTreeMap::new());
+static FACTS: SharedRegistryLock<BTreeMap<u16, Facts>> = SharedRegistryLock::new(BTreeMap::new());
 
 /// What is known of controller `index`. Asks it nothing.
 pub(crate) fn known(index: u16) -> Option<Facts> {

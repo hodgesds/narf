@@ -10,7 +10,7 @@
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::{
     current_settings, issue, op, ADDR_BREDR, SETTING_BREDR, SETTING_CONNECTABLE,
@@ -30,7 +30,8 @@ struct Accepted {
     scan: u8,
 }
 
-static ACCEPTED: IrqSafeSpinLock<BTreeMap<u16, Accepted>> = IrqSafeSpinLock::new(BTreeMap::new());
+static ACCEPTED: SharedRegistryLock<BTreeMap<u16, Accepted>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// Whether `bd` may connect to controller `index` at any time.
 pub(crate) fn accepts(index: u16, bd: &[u8; 6]) -> bool {

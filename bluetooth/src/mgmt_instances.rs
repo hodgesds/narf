@@ -13,7 +13,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use narf_filesystem::bluetooth::{publish_mgmt_event, MgmtSocket};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_time::Deadline;
 
 use super::adv_sets::{self, Set};
@@ -178,7 +178,8 @@ impl Instances {
     }
 }
 
-static INSTANCES: IrqSafeSpinLock<BTreeMap<u16, Instances>> = IrqSafeSpinLock::new(BTreeMap::new());
+static INSTANCES: SharedRegistryLock<BTreeMap<u16, Instances>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 fn with<R>(index: u16, f: impl FnOnce(&mut Instances) -> R) -> R {
     f(INSTANCES.lock().entry(index).or_default())
@@ -978,4 +979,47 @@ pub(super) fn expire(index: u16, flag: u32) -> bool {
         }
         shows
     })
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests {
+    use super::*;
+    use narf_kernel_test::{kernel_test_in, TestResult};
+    use narf_memory::is_shared;
+    use narf_scheduler::domain_scope::NestedDomainScope;
+
+    /// The pump works on the instances in its own domain, and a system call
+    /// that lists them, or takes one over, in another: the list and the data
+    /// are memory that both may use, whoever has made them.
+    fn smoke_mgmt_instances_are_shared_whoever_makes_them() -> TestResult {
+        const INDEX: u16 = 0xFFF0;
+        forget(INDEX);
+        {
+            let _pump = NestedDomainScope::enter(narf_lib::id::DomainId::DRIVER_3);
+            __test_add(INDEX, 1, 0);
+            with(INDEX, |s| {
+                for instance in &mut s.list {
+                    instance.take_data(&[2, AD_FLAGS, AD_GENERAL], &[2, AD_TX_POWER_LEVEL, 0], 0);
+                }
+            });
+        }
+        let list = with(INDEX, |s| is_shared(s.list.as_slice()));
+        let data = with(INDEX, |s| {
+            let given = |i: &Instance| !i.data.is_empty() && !i.scan_rsp.is_empty();
+            let shared = |i: &Instance| is_shared(i.data.as_slice()) && is_shared(&i.scan_rsp[..]);
+            s.list.len() == 1 && s.list.iter().all(|i| given(i) && shared(i))
+        });
+        forget(INDEX);
+        if !list {
+            return TestResult::Fail("the list belongs to the pump's domain");
+        }
+        if !data {
+            return TestResult::Fail("the data of an instance belong to the pump's domain");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "bluetooth/mgmt",
+        smoke_mgmt_instances_are_shared_whoever_makes_them
+    );
 }

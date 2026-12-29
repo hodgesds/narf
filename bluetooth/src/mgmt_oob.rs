@@ -11,7 +11,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 
 use narf_filesystem::bluetooth::{publish_mgmt_frame, MgmtAudience, MgmtSocket};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::secure_conn::{bredr_secure, low_energy, secure_connections};
 use super::{
@@ -61,11 +61,13 @@ impl RemoteOob {
 /// The data of one controller's peers, by mgmt address type and address.
 type Remotes = BTreeMap<[u8; 7], RemoteOob>;
 
-static REMOTE: IrqSafeSpinLock<BTreeMap<u16, Remotes>> = IrqSafeSpinLock::new(BTreeMap::new());
+static REMOTE: SharedRegistryLock<BTreeMap<u16, Remotes>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// What this side has handed out for LE last, with its key pair (Linux
 /// `struct smp_dev`).
-static LOCAL: IrqSafeSpinLock<BTreeMap<u16, LocalOob>> = IrqSafeSpinLock::new(BTreeMap::new());
+static LOCAL: SharedRegistryLock<BTreeMap<u16, LocalOob>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 fn remote(index: u16, key: &[u8; 7]) -> Option<RemoteOob> {
     REMOTE.lock().get(&index)?.get(key).copied()

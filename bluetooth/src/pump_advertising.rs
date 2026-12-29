@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 
 use narf_time::Deadline;
 
-use super::{le_address, PumpCore, PUMPS};
+use super::{core_scope, le_address, PumpCore, PUMPS};
 use crate::event::LeAdvertisingSetTerminated;
 use crate::gap::CentralPhase;
 use crate::identity;
@@ -119,6 +119,7 @@ impl Advertising {
 
 /// See [`PumpCore::on_air`]. Nothing for a controller without a pump.
 pub(crate) fn on_air(index: usize) -> OnAir {
+    let _scope = core_scope();
     let pumps = PUMPS.lock();
     let slot = pumps.iter().find(|s| s.index == index);
     slot.and_then(|s| s.core.as_ref())
@@ -129,6 +130,7 @@ pub(crate) fn on_air(index: usize) -> OnAir {
 /// Whether what controller `index` advertises has made way for a call (Linux
 /// `hdev->advertising_paused`).
 pub(crate) fn is_paused(index: usize) -> bool {
+    let _scope = core_scope();
     let pumps = PUMPS.lock();
     let slot = pumps.iter().find(|s| s.index == index);
     slot.and_then(|s| s.core.as_ref())

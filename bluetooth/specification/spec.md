@@ -196,7 +196,9 @@ or a management command, opens a `CoreScope`: the rights of DRIVER_3,
 and a shared-allocation window. All of them grow and read the same
 lists, so the core's memory is shared, and a payload that a socket
 takes is handed over as it is. The registries of the crate
-(controllers, transports, sessions, settings, radios, sysfs nodes) are
+(controllers, transports, sessions, settings, radios, sysfs nodes, and
+what `mgmt` keeps for the pump: advertising instances, the accept list,
+out of band data, the class, discoverable's time, the link mode) are
 `SharedRegistryLock`s, and `transport::register` and
 `controller::register_ready_transport` assert that a transport is
 shared memory. BNEP net delivery and unregister nest DRIVER_0; the

@@ -9,7 +9,7 @@
 
 use alloc::collections::BTreeMap;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::PumpCore;
 use crate::l2cap_server::ServiceSpace;
@@ -21,7 +21,8 @@ const LINK_MODE_CENTRAL: u32 = 0x0001;
 const LINK_MODE_ACCEPT: u32 = 0x8000;
 
 /// What HCISETLINKMODE has set, by controller.
-static LINK_MODES: IrqSafeSpinLock<BTreeMap<usize, u32>> = IrqSafeSpinLock::new(BTreeMap::new());
+static LINK_MODES: SharedRegistryLock<BTreeMap<usize, u32>> =
+    SharedRegistryLock::new(BTreeMap::new());
 
 /// The link mode of controller `index` (Linux `hdev->link_mode`).
 pub(crate) fn link_mode(index: usize) -> u32 {
