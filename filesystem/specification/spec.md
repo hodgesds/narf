@@ -2652,8 +2652,9 @@ its first use, by a hit in the page cache (hits in a row on one folio are one) o
 accessed bit of an anonymous page in two passes of reclaim one after the other, until
 reclaim meets it while inactive ones are few (`inactive_is_low`), or in a pass for a
 memory cgroup. `memory.stat` and `memory.numa_stat` have the active and inactive ones of
-a cgroup and those below it (`MemcgOps::count_active`), and `file_mapped`, `file_dirty`
-and `file_writeback` (`MemcgOps::count_file_use`). Its locked pages are `unevictable`
+a cgroup and those below it (`MemcgOps::count_active`), and `file_mapped`, `file_dirty`,
+`file_writeback` and `swapcached` (`MemcgOps::count_file_use`). `anon` is without the pages
+that only the swap cache has. Its locked pages are `unevictable`
 there and on neither other list; they are counted when the file is read, if any page was
 locked in the last second. `hugetlb` is in `memory.numa_stat`
 alone, since there is no `memory_hugetlb_accounting`. `pgactivate`, `pgdeactivate` and
@@ -2684,7 +2685,8 @@ names: `allocstall_*`, `pgscan_*`, `pgsteal_*`, `zone_reclaim_*`, `slabs_scanned
 `compact_stall`, `compact_fail`, `compact_success` and `balloon_*`. `vm.drop_caches` tells the
 pages of files (1) from the kernel's caches (2). Further: `nr_vmscan_immediate_reclaim`,
 dirty pages of files that reclaim met; `swap_ra_hit`, pages read ahead from swap that
-reclaim then finds used (they are mapped at once, so no fault tells); `cow_ksm` and
+a fault then finds in the swap cache; `nr_swapcached`, all that are in it, which
+`nr_file_pages` counts too and `Cached` does not; `ksm_swpin_copy`, `cow_ksm` and
 `pgreuse`; `pglazyfree` and `pglazyfreed`; `compact_migrate_scanned`,
 `compact_free_scanned` and `compact_isolated`; `unevictable_pgs_*` for pages of locked
 mappings, and for those of shared memory, which has no swap and so is never evictable;
@@ -5552,6 +5554,9 @@ demotes (1 GiB) adds `demote_size` (`"2048kB\n"`) and write-only `demote`.
 the 2 MiB hstate, and `/proc/meminfo` carries `HugePages_*`, `Hugepagesize`
 and `Hugetlb` in `hugetlb_report_meminfo`'s layout.
 
+`/sys/kernel/mm/swap/vma_ra_enabled` (`sysfs::mm_swap`) and `vm.page-cluster` say what is
+read ahead from swap, and how much (`narf_memory::swap_cache`).
+
 `/sys/kernel/mm/ksm/` (`sysfs::ksm`, `mm/ksm.c` `ksm_attrs`) projects
 `narf_memory::ksm`: the counters (`pages_shared`, `pages_sharing`,
 `pages_unshared`, `pages_volatile`, `pages_scanned`, `pages_skipped`,
@@ -5559,8 +5564,10 @@ and `Hugetlb` in `hugetlb_report_meminfo`'s layout.
 `general_profit`) and the tunables, validated as Linux does (`run` 0..=2,
 `max_page_sharing` >= 2 and `merge_across_nodes` refused with `EBUSY` while
 pages are shared, `advisor_mode` owning `pages_to_scan`). Writing 1 to `run`
-starts ksmd, a kernel task that scans `pages_to_scan` pages per
-`sleep_millisecs`; 2 unshares every KSM page. `/proc/<pid>/ksm_stat` and
+starts ksmd, a kernel task of nice value 5 that scans `pages_to_scan` pages per
+`sleep_millisecs`, a change of which it notices at once; 2 unshares every KSM
+page. A number that does not fit is `ERANGE` for `max_page_sharing` and
+`merge_across_nodes`, and `EINVAL` for the others. `/proc/<pid>/ksm_stat` and
 `ksm_merging_pages` (0400, tgid directories only) report the task's mm.
 
 On x86 with MCA, `/sys/devices/system/machinecheck/machinecheck<N>/` (one

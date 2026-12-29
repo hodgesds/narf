@@ -1007,7 +1007,9 @@ one's VMA transaction. The owner rows stay, so the next access asks the object
 again; its refusal is SIGBUS.
 
 `mremap(2)` supports no-op resize, real tail shrink, in-place lazy grow,
-`MREMAP_MAYMOVE`, disjoint `MREMAP_FIXED`, and `MREMAP_DONTUNMAP`. With
+`MREMAP_MAYMOVE`, disjoint `MREMAP_FIXED`, and `MREMAP_DONTUNMAP`. Pages that KSM
+merged are copied before private memory moves (`prep_move_vma`), with the locks let go
+of; without memory for that it is `ENOMEM`. With
 `MREMAP_FIXED` and one length for both it moves every mapping of the range
 (`remap_move`) and keeps the gaps between them; the range may not begin with
 one. All move under one hold of the locks, up to 64; a range of more lets go of
@@ -1219,7 +1221,8 @@ no exec from a `noexec` path, what `FileOps::mmap_max_prot` or
 its splits, moves and fork copies, and are asked under the locks the change is
 published under. `mincore(2)` samples
 the complete range under one coherent
-address-space metadata snapshot, reports lazy pages as nonresident and
+address-space metadata snapshot, reports lazy pages as nonresident, swapped-out
+ones as resident if the swap cache has them, and
 hardware-huge pages as resident base-page equivalents, and returns `ENOMEM`
 for any hole without quadratically cloning a VMA's complete backing list once
 per queried page.
@@ -3067,7 +3070,8 @@ reports physical placement, and can replace resident private backing on
 another node. What is wrong with one page is its status (`-EFAULT` without a
 mapping, `-ENOENT` without a page, `-EACCES` when others map it too and
 `MPOL_MF_MOVE_ALL`, which needs `CAP_SYS_NICE`, is not given, `-EBUSY`) and no
-failure of the call. A node without memory ends it with `ENODEV`, one outside
+failure of the call. A page that KSM merged counts as one that others map; with
+`MPOL_MF_MOVE_ALL` it moves for all who have it. A node without memory ends it with `ENODEV`, one outside
 `cpuset.mems` with `EACCES`, and a page that found no memory there with the
 number of pages left (`do_pages_move`). `migrate_pages(2)` moves the caller's resident private pages
 between node masks. `set_mempolicy(2)` and `mbind(2)` placement
@@ -6458,10 +6462,11 @@ areas of equal priority are used in turn. `SWAP_FLAG_DISCARD` discards the area
 once and freed clusters later; `_ONCE` and `_PAGES` select one of the two.
 
 `swapoff(path)` stops new pages, then reads every page back into the address
-spaces that own it. A signal that would be acted on (`EINTR`), a lack of memory
-(`ENOMEM`) or a page the device cannot read (`EIO`) puts the area back into use;
-Linux instead leaves the owner of an unreadable page a poisoned entry. The pages of a process that exits meanwhile are
-dropped with it.
+spaces that own it, and takes those that have a slot only for the swap cache out of
+that. A signal that would be acted on (`EINTR`) or a lack of memory (`ENOMEM`) puts
+the area back into use. A page that the device cannot read does not: whoever has it gets
+`SIGBUS` for it from then on. The pages of a process that exits meanwhile are
+dropped with it. There can be 31 areas at a time.
 
 ### 3.12 Keys and keyrings (`add_key`, `request_key`, `keyctl`)
 

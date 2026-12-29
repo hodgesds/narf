@@ -66,6 +66,7 @@ pub mod kasan;
 pub mod kaslr;
 pub mod kmem;
 pub mod ksm;
+mod ksm_pages;
 pub mod kstack;
 #[cfg(target_arch = "x86_64")]
 pub mod kvm_pv;
@@ -104,6 +105,7 @@ pub mod sock_memcg;
 pub mod spd5;
 pub mod swap;
 pub mod swap_block;
+pub mod swap_cache;
 pub mod tcb_arena;
 pub mod text_poke;
 pub mod tlb_shootdown;

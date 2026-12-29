@@ -151,8 +151,7 @@ fn event_items() -> Vec<(&'static str, u64)> {
         ("swap_ra_hit", events(VmEvent::SwapRaHit)),
         ("swpin_zero", 0),
         ("swpout_zero", 0),
-        // No page that KSM merged goes to swap.
-        ("ksm_swpin_copy", 0),
+        ("ksm_swpin_copy", events(VmEvent::KsmSwpinCopy)),
         ("cow_ksm", events(VmEvent::CowKsm)),
     ]);
     #[cfg(target_arch = "x86_64")]

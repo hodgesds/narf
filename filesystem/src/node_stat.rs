@@ -300,7 +300,12 @@ pub(crate) struct NodeUse {
     /// Pages of files that lie on a device or a server.
     cache: u64,
     pub(crate) shmem: u64,
+    /// `NR_ANON_MAPPED`.
     pub(crate) anon: u64,
+    /// Pages that are as anonymous, but that only the swap cache has.
+    pub(crate) swap_cache_only: u64,
+    /// `NR_SWAPCACHE`.
+    pub(crate) swap_cached: u64,
     pub(crate) slab_reclaimable: u64,
     pub(crate) slab: u64,
     pub(crate) kernel_stack: u64,
@@ -329,11 +334,15 @@ impl NodeUse {
 
     fn with_locked(node: Option<usize>, locked: Locked) -> Self {
         let slab = node_pages(node, NodeItem::Slab);
+        let all_anon = node_pages(node, NodeItem::AnonPages);
+        let swap_cache_only = node_pages(node, NodeItem::SwapCacheOnly).min(all_anon);
         Self {
             node,
             cache: node_pages(node, NodeItem::File),
             shmem: node_pages(node, NodeItem::Shmem),
-            anon: node_pages(node, NodeItem::AnonPages),
+            anon: all_anon - swap_cache_only,
+            swap_cache_only,
+            swap_cached: node_pages(node, NodeItem::SwapCached),
             slab_reclaimable: slab_reclaimable_pages(node).min(slab),
             slab,
             kernel_stack: node_pages(node, NodeItem::KernelStack),
@@ -352,9 +361,14 @@ impl NodeUse {
         }
     }
 
-    /// `NR_FILE_PAGES`.
-    pub(crate) fn file(&self) -> u64 {
+    /// The pages of files.
+    pub(crate) fn cached(&self) -> u64 {
         self.cache + self.shmem
+    }
+
+    /// `NR_FILE_PAGES`, which counts those of the swap cache too.
+    pub(crate) fn file(&self) -> u64 {
+        self.cached() + self.swap_cached
     }
 
     /// `NR_HUGETLB`.
@@ -444,7 +458,7 @@ impl NodeUse {
                 "nr_iommu_pages",
                 node_pages(self.node, NodeItem::IommuPages),
             ),
-            ("nr_swapcached", 0),
+            ("nr_swapcached", self.swap_cached),
             ("pgpromote_success", 0),
             ("pgpromote_candidate", 0),
             ("pgpromote_candidate_nrl", 0),
@@ -488,7 +502,7 @@ pub(crate) fn node_meminfo(node: usize) -> String {
         ("MemTotal:", total),
         ("MemFree:", free),
         ("MemUsed:", total - free),
-        ("SwapCached:", 0),
+        ("SwapCached:", used.swap_cached),
         ("Active:", lists.active_anon + lists.active_file),
         ("Inactive:", lists.inactive_anon + lists.inactive_file),
         ("Active(anon):", lists.active_anon),
@@ -725,7 +739,8 @@ mod tests {
         let used = NodeUse::with_locked(None, expected);
         if used.lists.mlocked != PAGES
             || used.lists.unevictable != used.shmem + PAGES
-            || used.lists.inactive_anon + used.lists.active_anon + PAGES != used.anon
+            || used.lists.inactive_anon + used.lists.active_anon + PAGES
+                != used.anon + used.swap_cache_only
             || used.lists.inactive_file + used.lists.active_file != used.cache
             || free.lists.unevictable != free.shmem
         {

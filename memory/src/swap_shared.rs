@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Swap-out of the pages that several address spaces share after a fork.
+//! Swap-out of the pages that several mappings share, after a fork or because KSM merged
+//! them.
 //!
 //! Such a page is free only once none of them maps it, so it goes for all of
 //! them in one step or for none: the reverse map names the owners, each one's
@@ -14,11 +15,17 @@
 //!
 //! While every owner's page is marked, none of them can get another owner: fork,
 //! mremap and munmap wait for the marks (`vma_lock`), migration refuses the page,
-//! and a write that would copy it is made again later.
+//! and a write that would copy it is made again later. A merged page is locked for that
+//! time as well ([`crate::ksm_pages::try_lock`]), so that ksmd finds it no other mapping.
+//! It goes this way also when it has one mapping left.
 
 #[cfg(feature = "kernel-test")]
 #[path = "swap_shared_tests.rs"]
 mod tests;
+
+#[cfg(feature = "kernel-test")]
+#[path = "ksm_swap_tests.rs"]
+mod ksm_tests;
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
@@ -163,7 +170,8 @@ impl AddressSpace {
                 }
                 looked += 1;
                 if phys.raw() != 0
-                    && cow::count(phys) > 1
+                    && (cow::count_beside_cache(phys) > 1 || crate::ksm::is_merged(phys))
+                    && !crate::ksm::is_zero_page(phys)
                     && !table.swap_pages.contains_key(&va)
                     && scan.covers(phys)
                 {
@@ -263,18 +271,22 @@ impl SharedSwapOut {
         if cow::is_pinned(phys) || !scan.covers(phys) || !scope.takes(phys) {
             return false;
         }
-        self.asked += crate::rmap::owner_count(phys);
-        // One that KSM merged would stay, for its tree has a reference too.
-        if crate::ksm::is_merged(phys) {
+        // Any number of mappings can have the zero page, and it stays.
+        if crate::ksm::is_zero_page(phys) {
             return false;
         }
+        self.asked += crate::rmap::owner_count(phys);
+        // `folio_trylock`
+        let Some(_ksm) = crate::ksm_pages::try_lock(phys) else {
+            return false;
+        };
         let done = &self.done;
         if crate::rmap::any_owner(phys, |owner| done.contains(&owner.root.as_u64())) {
             return false;
         }
         let mut owners: Vec<Owner> = Vec::new();
         crate::rmap::for_each_owner(phys, |owner| owners.push(owner));
-        if owners.len() < 2 {
+        if owners.len() < 2 && !(owners.len() == 1 && crate::ksm::is_merged(phys)) {
             return false;
         }
         for owner in &owners {
@@ -330,7 +342,7 @@ fn swap_out_of_all(
     // With all of them marked the count is settled. More references than that
     // are somebody's who is not in the reverse map, as a pipe's to a page.
     let result = if marked == pages.len()
-        && cow::count(phys) as usize == pages.len()
+        && cow::count_beside_cache(phys).max(1) as usize == pages.len()
         && !cow::is_pinned(phys)
         && unused(pages, phys, scan, tally)
     {
