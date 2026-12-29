@@ -29,6 +29,7 @@
 extern crate alloc;
 
 use crate::tcb_map::TcbMap;
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -814,10 +815,11 @@ struct PendingUdp6 {
     edt_ns: u64,
 }
 
-/// A packet on a neighbour's queue.
+/// A packet on a neighbour's queue. Boxed, so that what sends it does not have it on the
+/// stack: that may receive the packet too.
 enum Pending6 {
-    Udp(PendingUdp6),
-    Icmp(PendingIcmp6),
+    Udp(Box<PendingUdp6>),
+    Icmp(Box<PendingIcmp6>),
     /// What its sender does once the neighbour answers, or does not
     /// ([`neigh_output6`]).
     Cont(NeighCont),
@@ -878,7 +880,7 @@ pub(crate) fn drop_pending6(net_ns_id: u64, iface_name: String, neighbor: [u8; 1
 /// silent, to this host's raw ICMPv6 sockets (`rawv6_local_deliver`): `ping`
 /// reads it there. There is none about an ICMPv6 error (`is_ineligible`).
 #[inline(never)]
-fn report_unreachable_icmp6(net_ns_id: u64, ifindex: u32, packet: PendingIcmp6) {
+fn report_unreachable_icmp6(net_ns_id: u64, ifindex: u32, packet: &PendingIcmp6) {
     const INFORMATIONAL: u8 = 0x80;
     let is_error = |body: &[u8]| body.first().is_none_or(|typ| typ & INFORMATIONAL == 0);
     if packet.protocol != NEXT_HEADER_ICMPV6 || is_error(&packet.body) {
@@ -940,7 +942,7 @@ pub(crate) fn neighbor_failed(net_ns_id: u64, iface_name: &str, neighbor: [u8; 1
                 (packet.source, packet.destination),
                 &packet.udp[..packet.udp.len().min(MAX_QUOTED)],
             ),
-            Pending6::Icmp(packet) => report_unreachable_icmp6(net_ns_id, ifindex, packet),
+            Pending6::Icmp(packet) => report_unreachable_icmp6(net_ns_id, ifindex, &packet),
             Pending6::Cont(cont) => cont(None),
         }
     }
@@ -1024,7 +1026,13 @@ pub fn __pending_udp6_test_insert(net_ns_id: u64, iface: &str, neighbor: [u8; 16
         tstamp: None,
         edt_ns: 0,
     };
-    queue_pending6(net_ns_id, iface, neighbor, 8, Pending6::Udp(packet));
+    queue_pending6(
+        net_ns_id,
+        iface,
+        neighbor,
+        8,
+        Pending6::Udp(Box::new(packet)),
+    );
 }
 
 #[doc(hidden)]
@@ -1305,7 +1313,7 @@ pub fn send_udp_tstamped(
                 &iface_name,
                 neighbor_ip,
                 len,
-                Pending6::Udp(packet),
+                Pending6::Udp(Box::new(packet)),
             );
         }
         start_neighbor_resolution(net_ns_id, &iface_name, source, neighbor_ip);
@@ -1466,7 +1474,7 @@ fn emit_udp6(
     headers: &TxHeaders,
     priority: u32,
     edt_ns: u64,
-    mut tstamp: Option<&crate::sock_tstamp::TxReq>,
+    tstamp: Option<&crate::sock_tstamp::TxReq>,
 ) -> Result<(), Udp6SendError> {
     let packet = headers.packet(&destination, NEXT_HEADER_UDP, udp);
     let destination = packet.first_hop;
@@ -1513,7 +1521,6 @@ fn emit_udp6(
         .map_err(|_| Udp6SendError::DeviceFailure);
     }
     // What is cut, and the room for it behind the headers of every fragment.
-    let udp = &*packet.payload;
     let mtu = mtu.saturating_sub(packet.unfragmentable_len() as u32);
     if !may_fragment || mtu as usize <= IPV6_HDR_LEN + 8 {
         return Err(Udp6SendError::MessageTooLong);
@@ -1521,9 +1528,30 @@ fn emit_udp6(
     if is_discarded(iface) {
         return Ok(());
     }
+    let macs = (iface.mac, destination_mac);
+    let fields = (hop_limit, flowinfo);
+    emit_udp6_fragments(iface, macs, source, fields, &packet, mtu, info, tstamp)
+}
+
+/// `ip6_fragment` and the way out for a datagram of [`emit_udp6`] that is longer than
+/// `mtu`, which counts what is behind the headers that every fragment has. Out of line,
+/// as what it holds is not needed below a datagram that is not cut.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn emit_udp6_fragments(
+    iface: &crate::iface::NetIfaceSnapshot,
+    (src_mac, dst_mac): ([u8; 6], [u8; 6]),
+    source: [u8; 16],
+    (hop_limit, flowinfo): (u8, u32),
+    packet: &crate::ipv6::tx_headers::Packet<'_>,
+    mtu: u32,
+    info: crate::iface::TxSkbInfo,
+    mut tstamp: Option<&crate::sock_tstamp::TxReq>,
+) -> Result<(), Udp6SendError> {
+    let destination = packet.first_hop;
     let id = NEXT_FRAGMENT_ID.fetch_add(1, Ordering::Relaxed);
-    let fragments =
-        fragment6(NEXT_HEADER_UDP, udp, mtu, id).ok_or(Udp6SendError::MessageTooLong)?;
+    let fragments = fragment6(NEXT_HEADER_UDP, &packet.payload, mtu, id)
+        .ok_or(Udp6SendError::MessageTooLong)?;
     let counters = mib::of(iface.net_ns_id, &iface.name);
     counters.fragmented(fragments.len());
     for fragment in fragments {
@@ -1533,8 +1561,8 @@ fn emit_udp6(
         build_frame(
             &mut frame,
             Ipv6FrameSpec {
-                src_mac: iface.mac,
-                dst_mac: destination_mac,
+                src_mac,
+                dst_mac,
                 src_ip: source,
                 dst_ip: destination,
                 next_header,
@@ -2226,7 +2254,8 @@ pub fn send_icmp6_headers_in(
             priority,
             tstamp,
         };
-        queue_pending6(net_ns_id, iface_name, neighbor, len, Pending6::Icmp(packet));
+        let packet = Pending6::Icmp(Box::new(packet));
+        queue_pending6(net_ns_id, iface_name, neighbor, len, packet);
         start_neighbor_resolution(net_ns_id, iface_name, src_ip, neighbor);
         return Err(Icmp6SendError::NeighborPending);
     };
