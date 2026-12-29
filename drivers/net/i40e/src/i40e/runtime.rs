@@ -124,10 +124,7 @@ impl I40eNic {
             }),
             tx_rejected: AtomicU64::new(0),
             rx_dropped: AtomicU64::new(0),
-            rx_mode: IrqSafeSpinLock::new(RxMode {
-                all_multicast: ALWAYS_ALL_MULTICAST,
-                ..RxMode::default()
-            }),
+            rx_mode: IrqSafeSpinLock::new(RxMode::default()),
             rx_mode_changed: AtomicBool::new(true),
             rx_mode_syncing: AtomicBool::new(false),
             wol: IrqSafeSpinLock::new(wol::WolState::default()),

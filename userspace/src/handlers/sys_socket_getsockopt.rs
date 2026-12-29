@@ -91,6 +91,14 @@ pub(crate) fn sys_socket_getsockopt(ctx: &mut dyn TrapContext) {
         ctx.set_return(SyscallReturn::ok(0));
         return;
     }
+    if let Some(header) = sock.filter_header(level, name) {
+        ctx.set_return(if in_len < header {
+            errno_ret(EINVAL)
+        } else {
+            group_filter(&sock, level, header, (val_ptr, len_ptr))
+        });
+        return;
+    }
     // Optional Unix-peer metadata needs a typed "protocol option unavailable"
     // result. The generic unknown-option sentinel is -1 (EPERM to libc) and is
     // treated as fatal.
@@ -141,6 +149,18 @@ pub(crate) fn sys_socket_getsockopt(ctx: &mut dyn TrapContext) {
         && stage_len >= 4
         // SAFETY: copy_from_user validates optval and brackets SMAP.
         && unsafe { copy_from_user(&mut buf[..4], val_ptr) }.is_err()
+    {
+        ctx.set_return(errno_ret(EFAULT));
+        return;
+    }
+    // `IPV6_FLOWLABEL_MGR` reads the request that it answers.
+    const FLOW_LABEL_REQUEST: usize = narf_net::ipv6::flowlabel::Request::LEN;
+    if sock.domain == crate::socket::AF_INET6
+        && level == crate::socket::IPPROTO_IPV6
+        && name == crate::socket::IPV6_FLOWLABEL_MGR
+        && stage_len >= FLOW_LABEL_REQUEST
+        // SAFETY: copy_from_user validates optval and brackets SMAP.
+        && unsafe { copy_from_user(&mut buf[..FLOW_LABEL_REQUEST], val_ptr) }.is_err()
     {
         ctx.set_return(errno_ret(EFAULT));
         return;
@@ -282,4 +302,24 @@ fn peer_pidfd(sock: &crate::socket::SocketFile, val_ptr: u64, len_ptr: u64, in_l
         return -EFAULT;
     }
     0
+}
+
+/// `ipv6_get_msfilter`, `ip_get_mcast_msfilter`, `ip_mc_msfget`: the `header` bytes at
+/// `optval` name a group, and how many of its sources there is room for. The answer takes
+/// their place, however long `optlen` says that it is.
+fn group_filter(
+    sock: &crate::socket::SocketFile,
+    level: u32,
+    header: usize,
+    (val_ptr, len_ptr): (u64, u64),
+) -> SyscallReturn {
+    let mut asked = alloc::vec![0u8; header];
+    // SAFETY: copy_from_user range-validates `val_ptr` and brackets SMAP.
+    if unsafe { copy_from_user(&mut asked, val_ptr) }.is_err() {
+        return errno_ret(EFAULT);
+    }
+    match sock.filter(level, &asked) {
+        Ok(filter) => copy_sockopt_out(val_ptr, len_ptr, &filter),
+        Err(e) => SyscallReturn::ok((-(e.errno() as i64)) as u64),
+    }
 }

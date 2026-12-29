@@ -757,7 +757,8 @@ fn recvmmsg_staged(
 /// `getsockopt(fd, level, optname, optval, optlen)` (365). `sock_setsockopt`
 /// / `sock_getsockopt` read and write the old `SO_RCVTIMEO`/`SO_SNDTIMEO`
 /// as an `old_timeval32` for a compat caller (`sock_set_timeout`,
-/// `sock_get_timeout`); every other option has one layout.
+/// `sock_get_timeout`); of the other options only those of [`super::groups`]
+/// have another layout.
 pub(crate) fn compat_sockopt(ctx: &mut dyn TrapContext, set: bool) -> Option<Syscall> {
     let a = *ctx.args();
     let variant = if set {
@@ -766,6 +767,23 @@ pub(crate) fn compat_sockopt(ctx: &mut dyn TrapContext, set: bool) -> Option<Sys
         Syscall::SocketGetSockOpt
     };
     let (fd, level, optname) = (conv::sext(a.arg0), conv::sext(a.arg1), conv::sext(a.arg2));
+    if super::groups::is_one(level, optname) {
+        let result = if set {
+            super::groups::set(fd, level, optname, a.arg3, a.arg4)
+        } else {
+            let sock = crate::handlers::current_socket_result(fd as u32);
+            match sock {
+                Ok(sock) if sock.is_group_filter(level as u32, optname as u32) => {
+                    super::groups::get_filter(&sock, level as u32, a.arg3, a.arg4)
+                }
+                _ => {
+                    let args = args(fd, level, optname, a.arg3, a.arg4, 0);
+                    return forward_args(ctx, variant, args, Ia32Abi::default());
+                }
+            }
+        };
+        return finish(ctx, variant, result);
+    }
     let timeo = level as i64 == i64::from(SOL_SOCKET)
         && matches!(optname, SO_RCVTIMEO_OLD | SO_SNDTIMEO_OLD);
     if !timeo {

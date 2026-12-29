@@ -136,7 +136,6 @@ pub(super) fn after_segment(arc: &TcbArc<IrqSafeSpinLock<Tcb>>, end: u32, rx: Ar
     if gone || end != t.rcv_nxt || !wanted.any() {
         return;
     }
-    super::txhash::reflect(&mut t, rx.flow_label);
     if wanted.info {
         t.packets.ifindex = rx.dif;
     }

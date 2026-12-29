@@ -117,10 +117,10 @@ pub(super) fn one_left6() -> Result<Vec<u8>, &'static str> {
     }
 }
 
+/// The version, traffic class and flow label, and the hop limit of `packet`.
 /// With 0, a packet that names no flow label has none.
 pub(super) const IPV6_AUTOFLOWLABEL: u64 = 70;
 
-/// The version, traffic class and flow label, and the hop limit of `packet`.
 fn first_word(packet: &[u8]) -> (u32, u8) {
     let word = [packet[0], packet[1], packet[2], packet[3]];
     (u32::from_be_bytes(word), packet[7])

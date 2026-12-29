@@ -996,7 +996,6 @@ kernel_test_in!("drivers/net/rtl8126", smoke_rtl8126_ipv6_tso_csum_prep);
 /// MAR0, the other bits of RxConfig stay, and a reset loses nothing.
 fn smoke_rtl8126_rx_mode_fixture() -> TestResult {
     use super::{RCR_MXDMA_UNLIMITED, REG_MAR0, REG_RCR, RX_PAUSE_SLOT_ON, VER};
-    use narf_net::iface::STACK_REGISTERS_MC_GROUPS;
     const GROUP: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0];
     const REST: u32 = RCR_MXDMA_UNLIMITED | RX_PAUSE_SLOT_ON;
     let fixture = TxTimeoutFixture::new();
@@ -1013,8 +1012,7 @@ fn smoke_rtl8126_rx_mode_fixture() -> TestResult {
         (false, false, 0x0e),
     ] {
         device.set_rx_filter(promisc, allmulti, &[GROUP]);
-        let all = allmulti || !STACK_REGISTERS_MC_GROUPS;
-        let want = crate::rtl8168::mac::rx_mode(VER, promisc, all, &[GROUP]);
+        let want = crate::rtl8168::mac::rx_mode(VER, promisc, allmulti, &[GROUP]);
         let hash = (want.mar0, want.mar4);
         if want.accept != accept
             || read(REG_RCR) != REST | accept

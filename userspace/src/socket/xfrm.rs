@@ -84,7 +84,16 @@ impl SocketFile {
             optname,
             data,
         )
-        .map_err(|e| e as u32)
+        .map_err(|e| e as u32)?;
+        if let SocketState::Inet6Raw {
+            icmp6_sock_id: Some(id),
+            ..
+        } = &*self.state.lock()
+        {
+            // A raw ICMPv6 socket is with the network stack.
+            narf_net::ipv6::icmp6_sock::set_owner(*id, self.xfrm_weak());
+        }
+        Ok(())
     }
 
     /// `setsockopt(UDP_ENCAP)`.

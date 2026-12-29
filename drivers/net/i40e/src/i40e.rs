@@ -2733,10 +2733,6 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 
 // ── MTU and receive mode control hook ───────────────────────────────
 
-/// LINUX-GAP: the stack does not put every multicast group it listens to on the
-/// device's list, so all of them are received.
-const ALWAYS_ALL_MULTICAST: bool = !narf_net::iface::STACK_REGISTERS_MC_GROUPS;
-
 /// `DeviceControl` adapter for the stack's MTU switch (issue #802) and
 /// receive mode. LINUX-GAP: a new MAC address passes through untouched
 /// (`i40e_set_mac`). Installed by `probe` after the netdev is
@@ -2758,7 +2754,7 @@ impl narf_net::iface::DeviceControl for I40eMtuControl {
         }
         self.nic.set_rx_mode(RxMode {
             promiscuous: config.promiscuous,
-            all_multicast: config.all_multicast || ALWAYS_ALL_MULTICAST,
+            all_multicast: config.all_multicast,
             addresses: config.addresses.iter().map(|a| a.addr).collect(),
         });
         Ok(())

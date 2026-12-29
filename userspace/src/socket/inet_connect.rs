@@ -290,6 +290,7 @@ impl SocketFile {
             oif: o.bindtodevice_index,
             priority: o.ext.priority,
             route_by: self.route_by(&o),
+            srcprefs6: o.ext.ipv6_srcprefs,
             ip: o.ip_fields(),
             port_sharing,
             inet6: self.domain == AF_INET6,
