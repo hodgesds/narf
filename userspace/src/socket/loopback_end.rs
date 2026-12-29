@@ -238,6 +238,13 @@ impl SocketFile {
             (152, traffic.data_segs_in),
             (156, traffic.data_segs_out),
             (192, traffic.delivered),
+            (28, traffic.marked[0]),
+            (32, traffic.marked[1]),
+            (36, traffic.marked[2]),
+            (216, traffic.dsack_dups),
+            (220, traffic.reord_seen),
+            (224, traffic.rcv_ooopack),
+            (244, traffic.total_rto_time_ms),
         ] {
             put(at, &value.to_ne_bytes());
         }
@@ -257,6 +264,8 @@ impl SocketFile {
         }
         // `tcpi_delivery_rate_app_limited`.
         put(7, &[u8::from(traffic.is_app_limited)]);
+        put(240, &traffic.total_rto.to_ne_bytes());
+        put(242, &traffic.total_rto_recoveries.to_ne_bytes());
     }
 
     /// `do_tcp_getsockopt` for TCP_MAXSEG, which this socket has set to `own` if that is

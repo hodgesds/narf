@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/tcp_output.c (__tcp_transmit_skb, __tcp_retransmit_skb),
 // include/net/tcp.h (tcp_segs_in), net/ipv4/tcp_input.c (tcp_rcv_nxt_update),
-// net/ipv4/tcp.c (tcp_get_info) of v7.4.
+// net/ipv4/tcp_timer.c (tcp_update_rto_stats), net/ipv4/tcp.c (tcp_get_info) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! The segments and bytes that a connection with another host has sent and received, and what
@@ -29,6 +29,14 @@ pub struct Traffic {
     counted: Option<u32>,
     /// When the first segment came in, 0 before.
     opened_ns: u64,
+    /// How many segments the one that is handled now was joined from.
+    joined: u32,
+    rcv_ooopack: u32,
+    total_rto: u32,
+    total_rto_recoveries: u32,
+    total_rto_time_ms: u64,
+    /// `rto_stamp`, in nanoseconds: 0 but while a timeout is not repaired.
+    rto_since_ns: u64,
 }
 
 /// `struct tcp_info`, as far as it is here.
@@ -55,6 +63,14 @@ pub struct Info {
     pub is_app_limited: bool,
     /// How long it was busy, and of that how long the window and the send buffer limited it.
     pub waited_us: [u64; 3],
+    /// Segments on the way that the peer has past a gap, that are lost, that were resent.
+    pub marked: [u32; 3],
+    pub dsack_dups: u32,
+    pub reord_seen: u32,
+    pub rcv_ooopack: u32,
+    pub total_rto: u16,
+    pub total_rto_recoveries: u16,
+    pub total_rto_time_ms: u32,
 }
 
 /// `__tcp_transmit_skb`: `t` sends a frame with `len` bytes of data, which the device cuts
@@ -92,6 +108,7 @@ pub(super) fn received(t: &mut Tcb, len: usize) {
         // The SYN that a listener took.
         t.traffic.segs_in = u32::from(t.in_syn_queue);
     }
+    t.traffic.joined = count;
     t.traffic.segs_in = t.traffic.segs_in.wrapping_add(count);
     if len != 0 {
         t.traffic.data_segs_in = t.traffic.data_segs_in.wrapping_add(count);
@@ -100,6 +117,40 @@ pub(super) fn received(t: &mut Tcb, len: usize) {
         t.traffic.bytes_received = bytes;
         t.traffic.counted = Some(t.rcv_nxt);
     }
+}
+
+/// `tcp_data_queue_ofo`: the segment that is handled now lies past a gap.
+pub(super) fn out_of_order(t: &mut Tcb) {
+    let count = t.traffic.joined.max(1);
+    t.traffic.rcv_ooopack = t.traffic.rcv_ooopack.wrapping_add(count);
+}
+
+/// `tcp_update_rto_stats`: a timeout, before `rto_count` counts it. What waits for the peer's
+/// ACK of a SYN-ACK waits since the SYN (`tcp_create_openreq_child`).
+pub(super) fn timed_out(t: &mut Tcb) {
+    if t.rto_count == 0 {
+        t.traffic.total_rto_recoveries += 1;
+        t.traffic.rto_since_ns = match (t.state, t.traffic.opened_ns) {
+            (TcpState::SynReceived, opened) if opened != 0 => opened,
+            _ => monotonic_ns(),
+        };
+    }
+    t.traffic.total_rto += 1;
+}
+
+/// `tcp_update_rto_time`: what a timeout found lost is repaired.
+pub(super) fn recovered(t: &mut Tcb) {
+    t.traffic.total_rto_time_ms = rto_time_ms(&t.traffic, monotonic_ns());
+    t.traffic.rto_since_ns = 0;
+}
+
+/// How long timeouts took until `now`, with one that is not repaired.
+fn rto_time_ms(traffic: &Traffic, now: u64) -> u64 {
+    let current = match traffic.rto_since_ns {
+        0 => 0,
+        since => now.saturating_sub(since) / 1_000_000,
+    };
+    traffic.total_rto_time_ms + current
 }
 
 /// Whether the SYN of the peer has come.
@@ -120,6 +171,11 @@ fn bytes_received(t: &Tcb) -> u64 {
 pub fn info(id: u32) -> Option<Info> {
     let arc = lookup_tcb(id)?;
     let t = arc.lock();
+    Some(of(&t))
+}
+
+/// The same of `t`, which the caller has locked.
+pub(super) fn of(t: &Tcb) -> Info {
     let traffic = &t.traffic;
     let ms = |ns: u64| u32::try_from(ns / 1_000_000).unwrap_or(u32::MAX);
     let now = monotonic_ns();
@@ -134,7 +190,7 @@ pub fn info(id: u32) -> Option<Info> {
         0 => u64::MAX,
         ns => ns / 1000,
     };
-    Some(Info {
+    Info {
         last_data_sent_ms: ms(now.saturating_sub(t.usage.sent_ns()).min(age)),
         last_data_recv_ms: since(t.last_data_cycles),
         last_ack_recv_ms: since(t.last_progress_cycles),
@@ -142,7 +198,7 @@ pub fn info(id: u32) -> Option<Info> {
         pacing_rate: t.pacing_rate,
         max_pacing_rate: t.max_pacing_rate,
         bytes_acked: t.bytes_acked,
-        bytes_received: bytes_received(&t),
+        bytes_received: bytes_received(t),
         segs_out: traffic.segs_out,
         segs_in: traffic.segs_in,
         min_rtt_us: u32::try_from(min_rtt_us).unwrap_or(u32::MAX),
@@ -151,8 +207,78 @@ pub fn info(id: u32) -> Option<Info> {
         delivered: t.loss.delivered,
         bytes_sent: traffic.bytes_sent,
         bytes_retrans: traffic.bytes_retrans,
-        delivery_rate: t.delivery.rate(send_mss(&t)),
+        delivery_rate: t.delivery.rate(send_mss(t)),
         is_app_limited: t.delivery.is_app_limited(),
         waited_us: t.delivery.times_us(now),
-    })
+        marked: super::recovery::marked_segments(t),
+        dsack_dups: t.loss.dsack_dups,
+        reord_seen: t.rack.reord_seen,
+        rcv_ooopack: traffic.rcv_ooopack,
+        total_rto: traffic.total_rto as u16,
+        total_rto_recoveries: traffic.total_rto_recoveries as u16,
+        total_rto_time_ms: rto_time_ms(traffic, now) as u32,
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests {
+    use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
+
+    use super::super::core::{__install_test_tcb, __with_tcb_mut, remove_tcb};
+    use super::super::retransmit::OutSeg;
+    use super::*;
+
+    /// `tcp_update_rto_stats`, `sacked_out`, `lost_out`, `retrans_out`: what went wrong with
+    /// the segments of a connection.
+    fn a_connection_counts_what_went_wrong() -> TestResult {
+        let (here, there) = ([10, 0, 135, 1], [10, 0, 135, 2]);
+        let id = __install_test_tcb(here, 40_421, there, 80, TcpState::Established);
+        let seen = __with_tcb_mut(id, |t| {
+            // Three segments: one has arrived past a gap, two are lost, one was resent.
+            for (nr, (sacked, lost, resent)) in [
+                (false, true, true),
+                (false, true, false),
+                (true, false, false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                t.retx_queue.push_back(OutSeg {
+                    seq: t.snd_una.wrapping_add(100 * nr as u32),
+                    len: 100,
+                    seglen: 100,
+                    sent_at_cycles: now_cycles(),
+                    spread_cycles: 0,
+                    retransmitted: resent,
+                    lost,
+                    resent,
+                    sacked,
+                    flags: 0,
+                    delivered: 0,
+                    mark: Default::default(),
+                });
+            }
+            // A timeout that comes twice, and another one after it was repaired.
+            for rto_count in [0, 1, 0] {
+                t.rto_count = rto_count;
+                timed_out(t);
+                if rto_count == 1 {
+                    recovered(t);
+                }
+            }
+            t.traffic.joined = 3;
+            out_of_order(t);
+            (of(t), t.traffic.rto_since_ns)
+        });
+        remove_tcb(id);
+        let Some((info, since)) = seen else {
+            return TestResult::Fail("setup: no connection");
+        };
+        kt_assert_eq!(info.marked, [1, 2, 1]);
+        kt_assert_eq!((info.total_rto, info.total_rto_recoveries), (3, 2));
+        kt_assert_eq!(info.rcv_ooopack, 3);
+        kt_assert!(since != 0, "the last timeout is not repaired");
+        TestResult::Pass
+    }
+    kernel_test_in!("net/tcp/traffic", a_connection_counts_what_went_wrong);
 }

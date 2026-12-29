@@ -5140,7 +5140,8 @@ zero for `TCP_IS_MPTCP`. Unknown protocol options return `ENOPROTOOPT` and are
 never accepted without effect.
 `getsockopt(TCP_INFO)` returns the current Linux UAPI `struct tcp_info` size,
 honors short-buffer truncation, and fills transport metrics from the live TCB,
-with the segments and bytes that it sent and received (`narf_net::tcp::traffic`).
+with the segments and bytes that it sent and received, and its losses and timeouts
+(`narf_net::tcp::traffic`).
 `narf_net::tcp::delivery` has the delivery rate, by a mark on each segment that is sent
 (`tcp_rate_gen`), and the times for which the connection was busy, or limited by the
 peer's window or by the send buffer (`tcp_chrono_start`). A socket without a connection

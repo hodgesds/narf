@@ -9536,6 +9536,9 @@ fn handle_ack(
         rexmit = recovery::fastretrans_alert(&mut t, &mut flags, prior_una);
     }
     super::delivery::acked(&mut t, delivered.newest_mark(), prior_delivered, now);
+    if t.loss.ca_state != CaState::Loss {
+        super::traffic::recovered(&mut t);
+    }
     // "If needed, reset TLP/RTO timer when RACK doesn't set."
     if flags.set_timer && ack_in_range {
         recovery::set_xmit_timer(&mut t);
@@ -9787,6 +9790,7 @@ fn enqueue_recv(
     let new_rcv = queued.rcv_nxt;
     super::mem::settle(&mut t);
     if queued.sack.is_some() {
+        super::traffic::out_of_order(&mut t);
         mib::count(&t, Mib::OfoQueue, 1);
     }
     if queued.ofo_merged != 0 {

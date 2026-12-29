@@ -61,10 +61,8 @@ pub struct TcpTstamp {
 }
 
 /// `tcp_get_timestamping_opt_stats(sk, orig_skb, ack_skb)` from the
-/// connection's state. Linux's chrono, delivery and DSACK counters
-/// have no NARF counterpart and read 0; `TCP_NLA_PACING_RATE` is the
-/// connection's real `sk_pacing_rate`. `TCP_NLA_TTL` is omitted (the ACK's TTL
-/// does not reach the ACK path).
+/// connection's state. `TCP_NLA_TTL` is omitted (the ACK's TTL does not reach
+/// the ACK path).
 #[must_use]
 pub fn opt_stats(t: &Tcb) -> TcpOptStats {
     let write_seq = t
@@ -72,11 +70,24 @@ pub fn opt_stats(t: &Tcb) -> TcpOptStats {
         .unacked_head_seq
         .wrapping_add(t.send_buf.len() as u32);
     let mss = t.cong.mss.max(1);
+    let seen = super::traffic::of(t);
     TcpOptStats {
+        busy_us: seen.waited_us[0],
+        rwnd_limited_us: seen.waited_us[1],
+        sndbuf_limited_us: seen.waited_us[2],
+        data_segs_out: seen.data_segs_out.into(),
+        delivery_rate: seen.delivery_rate,
+        delivery_rate_app_limited: seen.is_app_limited.into(),
+        min_rtt_us: seen.min_rtt_us,
+        delivered: seen.delivered,
+        bytes_sent: seen.bytes_sent,
+        bytes_retrans: seen.bytes_retrans,
+        dsack_dups: seen.dsack_dups,
+        reord_seen: seen.reord_seen,
         total_retrans: u64::from(t.total_retrans),
         pacing_rate: t.pacing_rate,
         snd_cwnd: t.cong.cwnd / mss,
-        reordering: 3,
+        reordering: t.rack.reordering,
         recur_retrans: t.rto_count.min(u32::from(u8::MAX)) as u8,
         snd_ssthresh: if t.cong.ssthresh == u32::MAX {
             // `TCP_INFINITE_SSTHRESH`.

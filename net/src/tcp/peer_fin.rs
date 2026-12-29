@@ -45,6 +45,7 @@ fn hold(t: &mut Tcb, seq: u32, payload_len: usize) {
     t.sack_book.add_range(seq, end);
     if payload_len == 0 {
         mem::settle(t);
+        super::traffic::out_of_order(t);
         mib::count(t, Mib::OfoQueue, 1);
         t.sack_book.set_dsack(None);
         if !new {
