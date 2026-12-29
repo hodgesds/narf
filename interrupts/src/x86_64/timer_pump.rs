@@ -534,6 +534,36 @@ pub fn __gsi_for_test() -> Option<u8> {
     (!STATE.fsb.load(Ordering::Acquire)).then(|| STATE.gsi.load(Ordering::Acquire))
 }
 
+/// Move comparator 0 to `gsi`, one of its route capabilities, with the pin
+/// masked: a test's way to the pin that a PC without PCI interrupt pins for
+/// the HPET uses. The broadcast must be off. Returns whether it was routed.
+#[doc(hidden)]
+pub fn __route_for_test(gsi: u8) -> bool {
+    let _g = BROADCAST_LOCK.lock();
+    let usable = narf_time::hpet::timer_route_cap(0) & (1 << gsi) != 0;
+    if !usable
+        || USE_HPET_FALLBACK.load(Ordering::Acquire)
+        || STATE.fsb.load(Ordering::Acquire)
+        || !STATE.initialised.load(Ordering::Acquire)
+    {
+        return false;
+    }
+    set_line_masked(true);
+    // SAFETY: init installed the vector's handler; the pin stays masked.
+    let routed = unsafe {
+        ioapic::route_gsi_to_vector(
+            u32::from(gsi),
+            STATE.vector.load(Ordering::Acquire),
+            STATE.dest_apic.load(Ordering::Acquire),
+            route_flags(gsi) | ioapic::MASKED,
+        )
+    };
+    if routed {
+        STATE.gsi.store(gsi, Ordering::Release);
+    }
+    routed
+}
+
 /// Switch the broadcast as [`update_broadcast`] would, whatever the primary
 /// clockevent needs. Returns the previous setting for the test to restore.
 #[doc(hidden)]

@@ -875,10 +875,13 @@ fn smoke_hpet_line_is_quiet_under_a_running_pit() -> TestResult {
         }
         Some(_) => {}
     }
-    let Some(gsi) = timer_pump::__gsi_for_test() else {
+    let Some(home) = timer_pump::__gsi_for_test() else {
         return TestResult::Skip("HPET comparator 0 delivers MSIs");
     };
     let vector = timer_pump::__vector_for_test();
+    // The PIT's pin. A q35 machine also offers pins from 16 up, which the
+    // pump prefers; a `pc` machine has only this one.
+    let gsi: u8 = 2;
     let masked = || {
         // SAFETY: the MADT IOAPICs are live.
         unsafe { ioapic::gsi_route(u32::from(gsi)) }
@@ -886,6 +889,10 @@ fn smoke_hpet_line_is_quiet_under_a_running_pit() -> TestResult {
     };
 
     let was = timer_pump::__set_broadcast_for_test(false);
+    if !timer_pump::__route_for_test(gsi) {
+        timer_pump::__set_broadcast_for_test(was);
+        return TestResult::Skip("the HPET cannot drive the PIT's pin");
+    }
     // The square wave firmware leaves on channel 0.
     // SAFETY: CPL=0; stopped again below.
     unsafe { pit::program(pit::Channel::Ch0, pit::Mode::SquareWave, 0) };
@@ -916,7 +923,12 @@ fn smoke_hpet_line_is_quiet_under_a_running_pit() -> TestResult {
     })();
     // SAFETY: as above.
     unsafe { pit::stop_ch0() };
+    timer_pump::__set_broadcast_for_test(false);
+    let restored = timer_pump::__route_for_test(home);
     timer_pump::__set_broadcast_for_test(was);
+    if !restored {
+        return TestResult::Fail("the HPET did not get its own pin back");
+    }
     result
 }
 #[cfg(target_arch = "x86_64")]
