@@ -52,6 +52,11 @@ pub(super) fn take_wrong<P: Queued>(inbox: &mut VecDeque<P>, rmem: &mut UdpRmem)
 }
 
 impl SocketFile {
+    /// `sk->sk_filter`.
+    pub(super) fn udp_filter(&self) -> Option<narf_net::raw_sock::SkFilter> {
+        self.options.lock().sk_filter()
+    }
+
     /// Whether a datagram may be queued whose checksum is `sum`: a socket filter sees only
     /// right ones (`udp_queue_rcv_one_skb`, `udpv6_queue_rcv_one_skb`), and one without any is
     /// for `UDP_NO_CHECK6_RX` (`udpv6_rcv`). `ipv6` is whether it came over IPv6.
@@ -59,11 +64,8 @@ impl SocketFile {
         if *sum == UdpSum::Right {
             return true;
         }
-        let (filtered, no_check6) = {
-            let options = self.options.lock();
-            let filtered = options.bpf_filter.is_some() || options.classic_filter.is_some();
-            (filtered, options.ext.udp_no_check6_rx)
-        };
+        let filtered = self.udp_filter().is_some();
+        let no_check6 = self.options.lock().ext.udp_no_check6_rx;
         if *sum == UdpSum::Missing && no_check6 {
             // `udp_get_no_check6_rx`.
             *sum = UdpSum::Right;

@@ -3326,10 +3326,10 @@ replaces the other and `SO_DETACH_FILTER` removes either.
 `PacketSock::set_sk_filter`; `run_filter` hands an eBPF program a
 `raw_sock::SkFilterSkb` (`data` from the socket's data offset, protocol,
 packet type, ifindex) and its return is the snap length, 0 dropping.
-Raw and ping sockets of both address families run theirs too.
-LINUX-GAP: other sockets keep an attached filter but do not run it
-on receive (`sk_filter` in `tcp_v4_rcv` / `udp_queue_rcv_skb`), as for
-classic filters.
+Raw, ping and UDP sockets of both address families run theirs too, that of UDP
+(`udp_rx::Filtered`) from the UDP header on.
+LINUX-GAP: TCP sockets keep an attached filter but do not run it
+on receive (`tcp_filter` in `tcp_v4_rcv`), as for classic filters.
 
 Monitor capture takes a separate `raw_sock::monitor_receive` path from the
 current `MonitorRxToken` publisher. It uses `ETH_P_802_2`, `PACKET_OTHERHOST`,

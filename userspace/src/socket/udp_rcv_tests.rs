@@ -25,17 +25,19 @@ const PEER6: [u8; 16] = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
 type Kind = (u16, bool);
 const KINDS: [Kind; 3] = [(AF_INET, false), (AF_INET6, true), (AF_INET6, false)];
 
+/// The counter `name` of UDP over IPv6.
+fn of_ipv6(name: &str) -> u64 {
+    let shown = narf_net::ipv6::mib::render(0, None);
+    let count = shown.lines().find_map(|line| line.strip_prefix(name));
+    count
+        .and_then(|count| count.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 /// `InCsumErrors` of UDP over IPv4 and over IPv6.
 fn errors() -> [u64; 2] {
-    let of_ipv6 = narf_net::ipv6::mib::render(0, None);
-    let of_ipv6 = of_ipv6
-        .lines()
-        .find_map(|line| line.strip_prefix("Udp6InCsumErrors"))
-        .and_then(|count| count.trim().parse().ok());
-    [
-        narf_net::udp_rx::mib_in(0).in_csum_errors,
-        of_ipv6.unwrap_or(0),
-    ]
+    let of_ipv4 = narf_net::udp_rx::mib_in(0).in_csum_errors;
+    [of_ipv4, of_ipv6("Udp6InCsumErrors")]
 }
 
 /// A datagram with `payload` comes to `port`, and nobody has looked at its checksum.
@@ -285,3 +287,42 @@ kernel_test_in!(
     "userspace/udp_rcv",
     a_datagram_without_a_checksum_has_to_be_asked_for
 );
+
+/// `sk_filter_trim_cap`: a filter sees a datagram from its UDP header on. It says whether the
+/// socket gets it, and how much of it. One that it refuses is in `InErrors` alone.
+fn a_filter_says_what_comes_in() -> TestResult {
+    with_each(32_005, |kind, socket, port| {
+        // Of what begins with a `t` the header and five bytes, of the rest nothing:
+        // `ldb [8]`, `jeq #'t', 0, 1`, `ret #13`, `ret #0`.
+        let program: [(u16, [u8; 2], u32); 4] = [
+            (0x30, [0, 0], 8),
+            (0x15, [0, 1], u32::from(b't')),
+            (0x06, [0, 0], 13),
+            (0x06, [0, 0], 0),
+        ];
+        let mut image = Vec::new();
+        for (code, jumps, k) in program {
+            image.extend_from_slice(&code.to_ne_bytes());
+            image.extend_from_slice(&jumps);
+            image.extend_from_slice(&k.to_ne_bytes());
+        }
+        let filter = narf_net::cbpf::Program::from_bytes(&image).ok_or("no filter")?;
+        socket.options.lock().classic_filter = Some(Arc::new(filter));
+        let refused = || match kind.1 {
+            true => of_ipv6("Udp6InErrors"),
+            false => narf_net::udp_rx::mib_in(0).in_errors,
+        };
+        let (before, wrong) = (refused(), errors());
+        arrives(kind, port, WRONG, true)?;
+        if refused() != before + 1 || errors() != wrong || charged(socket) != 0 {
+            return Err("a filter does not keep a datagram out");
+        }
+        arrives(kind, port, RIGHT, true)?;
+        let mut buf = [0; RIGHT.len()];
+        match receive(socket, &mut buf, 0) {
+            SocketOpResult::Received { n: 5, .. } if buf[..5] == RIGHT[..5] => Ok(()),
+            _ => Err("a filter does not say how much of a datagram comes in"),
+        }
+    })
+}
+kernel_test_in!("userspace/udp_rcv", a_filter_says_what_comes_in);

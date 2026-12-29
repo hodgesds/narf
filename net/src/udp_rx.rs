@@ -14,13 +14,18 @@
 //! something in the kernel takes is looked at before, and so is what nobody takes, as an
 //! error is sent only about a datagram that is right.
 
+use alloc::vec::Vec;
+
+use crate::icmp_sock::kept_of;
 use crate::ip_options::RxOptions;
 use crate::per_net::PerNet;
 use crate::pkt::{
-    ones_complement_add, ones_complement_sum, Ipv4Header, IPV4_HDR_LEN, IP_PROTO_UDP,
+    ones_complement_add, ones_complement_sum, set_ipv4_checksum, write_ipv4_header, Ipv4Header,
+    ETHERTYPE_IPV4, IPV4_HDR_LEN, IP_PROTO_UDP,
 };
 use crate::pkt_icmp_extra::DUR_PORT_UNREACHABLE;
 use crate::pkt_udp::UDP_HDR_LEN;
+use crate::raw_sock::SkFilter;
 use crate::udp_sock::RxIpMeta;
 
 /// `CHECKSUM_BREAK`: up to this length the checksum is looked at on arrival.
@@ -110,6 +115,81 @@ pub(crate) fn encap_is_right(packet: &[u8], at: usize) -> bool {
     ones_complement_add(pseudo, ones_complement_sum(datagram)) == 0xffff
 }
 
+// ── Socket filters ──────────────────────────────────────────────
+
+/// A datagram that a socket is about to get, for its filter (`sk_filter_trim_cap` with room
+/// for the UDP header).
+#[derive(Clone, Copy, Debug)]
+pub struct Filtered<'a, A> {
+    pub net_ns_id: u64,
+    /// The addresses and ports.
+    pub from: (A, u16),
+    pub to: (A, u16),
+    /// The TTL or hop limit, and the type of service or traffic class.
+    pub fields: (u8, u8),
+    pub ifindex: u32,
+    pub payload: &'a [u8],
+}
+
+impl<A> Filtered<'_, A> {
+    /// The datagram with its header. `pseudo` is the sum of its pseudo-header.
+    fn whole(&self, pseudo: impl Fn(usize) -> u16) -> Vec<u8> {
+        let len = UDP_HDR_LEN + self.payload.len();
+        let mut whole = Vec::with_capacity(len);
+        for field in [self.from.1, self.to.1, len as u16, 0] {
+            whole.extend_from_slice(&field.to_be_bytes());
+        }
+        whole.extend_from_slice(self.payload);
+        let sum = !ones_complement_add(pseudo(len), ones_complement_sum(&whole));
+        let sum = if sum == 0 { 0xffff } else { sum };
+        whole[6..8].copy_from_slice(&sum.to_be_bytes());
+        whole
+    }
+}
+
+/// How much of the payload stays if a filter keeps `kept` bytes of the datagram, `None` for
+/// one that is dropped.
+fn trimmed(kept: usize) -> Option<usize> {
+    (kept != 0).then(|| kept.saturating_sub(UDP_HDR_LEN))
+}
+
+impl Filtered<'_, [u8; 4]> {
+    /// How much of the payload `filter` lets the socket have. It sees the datagram from its
+    /// UDP header on, and the IP header at `SKF_NET_OFF`.
+    #[must_use]
+    pub fn kept(&self, filter: &SkFilter) -> Option<usize> {
+        let (src, dst) = (self.from.0, self.to.0);
+        let datagram = self.whole(|len| pseudo4(src, dst, len));
+        let mut packet = alloc::vec![0; IPV4_HDR_LEN];
+        let len = (IPV4_HDR_LEN + datagram.len()) as u16;
+        write_ipv4_header(&mut packet, len, IP_PROTO_UDP, src, dst);
+        (packet[8], packet[1]) = self.fields;
+        set_ipv4_checksum(&mut packet);
+        packet.extend_from_slice(&datagram);
+        let parts = (&packet[..], &datagram[..]);
+        let kept = kept_of(filter, self.net_ns_id, parts, ETHERTYPE_IPV4, self.ifindex);
+        trimmed(kept)
+    }
+}
+
+impl Filtered<'_, [u8; 16]> {
+    /// The same over IPv6.
+    #[must_use]
+    pub fn kept(&self, filter: &SkFilter) -> Option<usize> {
+        let (src, dst) = (self.from.0, self.to.0);
+        let datagram = self.whole(|len| pseudo6(src, dst, len));
+        let arrived = crate::ipv6::icmp6_sock::Icmp6Rx {
+            src,
+            dst,
+            ifindex: self.ifindex,
+            hop_limit: self.fields.0,
+            flowinfo: u32::from(self.fields.1) << 20,
+            ..Default::default()
+        };
+        trimmed(arrived.kept_by(filter, self.net_ns_id, IP_PROTO_UDP, &datagram))
+    }
+}
+
 // ── Counters ────────────────────────────────────────────────────
 
 /// `net->mib.udp_statistics`, but for what the receive queues refuse ([`crate::sk_mem`]).
@@ -158,6 +238,17 @@ pub fn datagram_sent(net_ns_id: u64) {
 /// `udp_rcv`: nobody has the port of a datagram that a socket sent to this host.
 pub fn datagram_unclaimed(net_ns_id: u64) {
     count(net_ns_id, |mib| mib.no_ports += 1);
+}
+
+/// `drop` of `udp_queue_rcv_one_skb` and `udpv6_queue_rcv_one_skb`: the filter of a socket has
+/// refused a datagram.
+#[cold]
+pub fn filter_refused(net_ns_id: u64, ipv6: bool) {
+    if ipv6 {
+        crate::ipv6::mib::datagram_refused(net_ns_id);
+    } else {
+        count(net_ns_id, |mib| mib.in_errors += 1);
+    }
 }
 
 /// `csum_error`: a datagram was dropped as its checksum is wrong. `ipv6` says whose counters

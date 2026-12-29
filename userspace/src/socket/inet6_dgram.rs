@@ -16,7 +16,7 @@ use narf_net::ipv6::route::{Flow6, NextHop};
 use narf_net::ipv6::tx_headers::TxHeaders;
 use narf_net::netlink_diag::UserUdpPlace;
 use narf_net::rx_headers::RxHeaders;
-use narf_net::udp_rx::UdpSum;
+use narf_net::udp_rx::{Filtered, UdpSum};
 
 const UNSPEC: [u8; 16] = [0; 16];
 const LOOPBACK: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
@@ -148,6 +148,21 @@ fn headers_of(sent: &TxHeaders, dst: &[u8; 16], options: &super::SockOptions) ->
 fn enqueue6(target: &SocketFile, mut pkt: DgramPacket6) {
     if !target.takes_sum(&mut pkt.sum, &pkt.payload, true) {
         return;
+    }
+    if let Some(filter) = target.udp_filter() {
+        let arrived = Filtered {
+            net_ns_id: target.net_ns_id(),
+            from: (pkt.peer_addr, pkt.peer_port),
+            to: (pkt.destination, pkt.dport),
+            fields: (pkt.hop_limit as u8, pkt.traffic_class),
+            ifindex: pkt.ifindex,
+            payload: &pkt.payload,
+        };
+        let Some(kept) = arrived.kept(&filter) else {
+            narf_net::udp_rx::filter_refused(target.net_ns_id(), true);
+            return;
+        };
+        pkt.payload.truncate(kept);
     }
     let rcvbuf = target.options.lock().rcvbuf as usize;
     let mut state = target.state.lock();

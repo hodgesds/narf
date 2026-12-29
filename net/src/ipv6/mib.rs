@@ -262,6 +262,11 @@ pub fn datagram_read(net_ns_id: u64) {
     count_udp(net_ns_id, Udp6::InDatagrams);
 }
 
+/// `udpv6_queue_rcv_one_skb`: a socket has refused a datagram.
+pub(crate) fn datagram_refused(net_ns_id: u64) {
+    count_udp(net_ns_id, Udp6::InErrors);
+}
+
 /// `csum_copy_err` of `udpv6_recvmsg`, and `csum_error`: the checksum of a datagram that has
 /// waited for its reader is wrong.
 pub(crate) fn checksum_is_wrong(net_ns_id: u64) {

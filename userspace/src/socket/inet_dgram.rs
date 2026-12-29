@@ -29,7 +29,7 @@ use super::udp_demux::{copies4, lookup4, Arrival, BindView, DgramMap};
 use super::*;
 use narf_net::netlink_diag::UserUdpPlace;
 use narf_net::route::SocketFlow;
-use narf_net::udp_rx::UdpSum;
+use narf_net::udp_rx::{Filtered, UdpSum};
 
 /// `sk_shutdown` bits (`include/net/sock.h`: `RCV_SHUTDOWN`, `SEND_SHUTDOWN`).
 pub(crate) const RCV_SHUTDOWN: u8 = 1;
@@ -419,11 +419,26 @@ fn enqueue(
     sock: &SocketFile,
     peer: (u32, u16),
     rx: super::Inet4RxInfo,
-    payload: Vec<u8>,
+    mut payload: Vec<u8>,
     mut sum: UdpSum,
 ) {
     if !sock.takes_sum(&mut sum, &payload, false) {
         return;
+    }
+    if let Some(filter) = sock.udp_filter() {
+        let arrived = Filtered {
+            net_ns_id: sock.net_ns_id(),
+            from: (peer.0.to_be_bytes(), peer.1),
+            to: (rx.dst.to_be_bytes(), rx.dport),
+            fields: (rx.ttl, rx.tos),
+            ifindex: rx.ifindex,
+            payload: &payload,
+        };
+        let Some(kept) = arrived.kept(&filter) else {
+            narf_net::udp_rx::filter_refused(sock.net_ns_id(), false);
+            return;
+        };
+        payload.truncate(kept);
     }
     let rcvbuf = sock.options.lock().rcvbuf as usize;
     let charge = payload.len() + DGRAM_TRUESIZE_OVERHEAD;
