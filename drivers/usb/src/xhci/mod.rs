@@ -1545,7 +1545,7 @@ impl Xhci {
     pub unsafe fn bring_up(
         device: &BusDevice,
         cap: &Cap<BusDeviceCap, Write>,
-    ) -> Result<Self, XhciError> {
+    ) -> Result<Box<Self>, XhciError> {
         // SAFETY: caller-authority.
         let mmio = unsafe { map_bar(device, 0) }.map_err(|_| XhciError::BarMapFailed)?;
         // SAFETY: caller owns BAR0 exclusively.
@@ -1563,7 +1563,7 @@ impl Xhci {
         device: &BusDevice,
         cap: &Cap<BusDeviceCap, Write>,
         mmio: MmioRegion,
-    ) -> Result<Self, XhciError> {
+    ) -> Result<Box<Self>, XhciError> {
         let dma =
             narf_bus::dma::configure_masked(device, u64::MAX).map_err(|_| XhciError::NoMemory)?;
         if mmio.len < 0x20 {
@@ -2261,7 +2261,9 @@ impl Xhci {
             }
         };
 
-        Ok(Self {
+        // Boxed here: it is handed on twice before it is registered, and a copy
+        // on the stack each time is more than a frame may have.
+        Ok(Box::new(Self {
             dma,
             mmio,
             caps,
@@ -2338,7 +2340,7 @@ impl Xhci {
             function,
             stuck_ports: stuck_ports::StuckPorts::new(),
             sleep: sleep::Sleep::new(),
-        })
+        }))
     }
 
     /// Arm interrupter 0 (`IMAN.IE`, `USBCMD.INTE`) and clear PCI
@@ -8673,7 +8675,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
 /// bound driver and PM handlers. Shared by the PCI probe and
 /// the platform (DT) probe DWC3 host mode fronts (#1061).
 fn register_controller(
-    mut dev: Xhci,
+    mut dev: Box<Xhci>,
     device: &BusDevice,
     cap: &Cap<BusDeviceCap, Write>,
 ) -> Result<(), narf_bus::ProbeError> {
@@ -8684,7 +8686,7 @@ fn register_controller(
         }
         let id = controllers.len() as u8;
         dev.id = id;
-        let controller = Arc::new(dev);
+        let controller = Arc::from(dev);
         controllers.push(controller.clone());
         let hook = *ON_CONTROLLER_BOUND.lock();
         (controller, alloc::format!("xhci{id}"), hook)

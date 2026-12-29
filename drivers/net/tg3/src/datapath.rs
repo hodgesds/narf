@@ -33,7 +33,9 @@
 //! The system sleep and Wake-on-LAN are in `power.rs`.
 
 use crate::host::{udelay, Deadline, DmaBuffer, Host, HwLock, Lock};
+use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU8, Ordering};
 
 #[path = "power.rs"]
@@ -561,8 +563,9 @@ struct RxRing {
     ret: u32,
     /// Linux `tpr->rx_std_prod_idx`, free-running.
     std_prod: u32,
-    /// RX buffer held by each standard-ring slot (Linux `rx_std_buffers`).
-    buf_of: [u16; RING_SIZE as usize],
+    /// RX buffer held by each standard-ring slot (Linux `rx_std_buffers`), one
+    /// for each of [`RING_SIZE`].
+    buf_of: Box<[u16]>,
 }
 
 struct TxRing {
@@ -570,9 +573,9 @@ struct TxRing {
     prod: u32,
     cons: u32,
     /// Bytes the stack handed over for each in-flight bounce slot.
-    len: [u16; TX_SLOTS],
+    len: Box<[u16]>,
     /// Watchdog deadline of each in-flight slot.
-    deadline: [Option<Deadline>; TX_SLOTS],
+    deadline: Box<[Option<Deadline>]>,
 }
 
 enum Rx {
@@ -1332,7 +1335,7 @@ impl Tg3 {
         tx.prod = 0;
         tx.cons = 0;
         tx.len = [0; TX_SLOTS];
-        tx.deadline = [None; TX_SLOTS];
+        tx.deadline.fill(None);
         self.rx_ret_pos.store(0, Ordering::Release);
         self.tx_cons_pos.store(0, Ordering::Release);
         fence(Ordering::SeqCst);
@@ -2456,13 +2459,13 @@ pub fn bring_up(host: Host, device: u16) -> Result<Arc<Tg3>, i32> {
         rx: Lock::new(RxRing {
             ret: 0,
             std_prod: 0,
-            buf_of: [NO_BUF; RING_SIZE as usize],
+            buf_of: vec![NO_BUF; RING_SIZE as usize].into_boxed_slice(),
         }),
         tx: Lock::new(TxRing {
             prod: 0,
             cons: 0,
-            len: [0; TX_SLOTS],
-            deadline: [None; TX_SLOTS],
+            len: vec![0; TX_SLOTS].into_boxed_slice(),
+            deadline: vec![None; TX_SLOTS].into_boxed_slice(),
         }),
         hw: HwLock::new(Hw {
             mac_mode: 0,
