@@ -266,6 +266,88 @@ mod kernel_smoke {
     }
     kernel_test_in!("net/vxlan", smoke_vxlan_fdb_limit_and_ageing);
 
+    /// `vxlan_fdb_notify`: listeners hear of an address that a device learns, that is behind
+    /// another host, that somebody enters, and that is gone.
+    fn changes_of_the_addresses_are_told() -> TestResult {
+        use crate::ipv6_conf_tests::{attr, told};
+        const DEV: &str = "vxfdbt1";
+        /// `RTNLGRP_NEIGH`.
+        const GROUP: u32 = 1 << 2;
+        const NEW: u8 = 28;
+        const GONE: u8 = 29;
+        const HOSTS: [[u8; 4]; 2] = [[192, 0, 2, 21], [192, 0, 2, 22]];
+        let run = || -> Result<(), &'static str> {
+            let mut data = Vec::new();
+            put_attr(&mut data, IFLA_VXLAN_ID, &VNI.to_ne_bytes());
+            put_attr(&mut data, IFLA_VXLAN_PORT, &PORT.to_be_bytes());
+            let req = LinkReq {
+                ifname: Some(DEV),
+                ..LinkReq::default()
+            };
+            vxlan_newlink(&req, Some(&data)).map_err(|_| "could not create the device")?;
+            iface::set_link_state(DEV, true);
+            let own = iface::ifindex_of(DEV).ok_or("the device is gone")?;
+            // The type, the state, the flags and the host of each message about `mac(9)`.
+            let hear = |happens: &dyn Fn()| -> Vec<(u8, u8, u8, Vec<u8>)> {
+                let messages = told(NET_NS, GROUP, happens);
+                let of_it = messages.iter().filter(|m| {
+                    attr(m, 12, 2) == Some(&mac(9)[..]) && m[20..24] == own.to_ne_bytes()
+                });
+                of_it
+                    .map(|m| {
+                        let host = attr(m, 12, 1).unwrap_or_default();
+                        (m[4], m[24], m[26], host.to_vec())
+                    })
+                    .collect()
+            };
+            let comes = |host: [u8; 4]| {
+                let _ = encap_rcv_v4(NET_NS, host, [192, 0, 2, 9], &datagram(9), 0);
+            };
+            let of =
+                |kind: u8, state: u8, host: [u8; 4]| alloc::vec![(kind, state, 2, host.to_vec())];
+            if hear(&|| comes(HOSTS[0])) != of(NEW, 2, HOSTS[0]) {
+                return Err("listeners do not hear of an address that is learned");
+            }
+            if !hear(&|| comes(HOSTS[0])).is_empty() {
+                return Err("an address that is seen again is told of");
+            }
+            if hear(&|| comes(HOSTS[1])) != of(NEW, 2, HOSTS[1]) {
+                return Err("listeners do not hear of an address that has moved");
+            }
+            let later = l2_fdb::now_ms() + 1_000_000;
+            if hear(&|| vxlan_tick(later)) != of(GONE, 4, HOSTS[1]) {
+                return Err("listeners do not hear of an address that was not seen for long");
+            }
+            let enters = || {
+                let _ = vxlan_fdb_add(DEV, mac(9), HOSTS[0]);
+            };
+            if hear(&enters) != of(NEW, 0x80, HOSTS[0]) || !hear(&enters).is_empty() {
+                return Err("listeners do not hear once of an address that somebody enters");
+            }
+            let deletes = || {
+                let _ = vxlan_fdb_del(DEV, mac(9));
+            };
+            if hear(&deletes) != of(GONE, 0x80, HOSTS[0]) {
+                return Err("listeners do not hear of an address that somebody deletes");
+            }
+            comes(HOSTS[0]);
+            let ends = || {
+                let _ = vxlan_dellink(DEV);
+            };
+            if hear(&ends) != of(GONE, 2, HOSTS[0]) {
+                return Err("listeners do not hear of the addresses of a device that ends");
+            }
+            Ok(())
+        };
+        let result = run();
+        let _ = vxlan_dellink(DEV);
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(why) => TestResult::Fail(why),
+        }
+    }
+    kernel_test_in!("net/vxlan", changes_of_the_addresses_are_told);
+
     /// `vxlan_handle_lowerdev_unregister`: a device over `IFLA_VXLAN_LINK` goes when
     /// that one leaves the network namespace, and it is found by its number there.
     fn smoke_vxlan_goes_with_its_lower_device() -> TestResult {
@@ -322,7 +404,8 @@ mod kernel_smoke {
 // 10.0.0.2 dstport 4789` (or `group 239.0.0.1`). Transmit
 // encapsulates the Ethernet frame in VXLAN/UDP toward the FDB
 // destination for the frame's MAC, falling back to the configured
-// remote/group; receive (`encap_rcv_v4`, called from the UDP demux
+// remote/group, which `IFLA_VXLAN_LINK` is in while the device is up
+// (`group`); receive (`encap_rcv_v4`, called from the UDP demux
 // before the socket table, as `udp_queue_rcv_one_skb` →
 // `vxlan_rcv`) decapsulates, learns the source MAC → outer IP, and
 // delivers the inner frame on the vxlan device.
@@ -336,6 +419,8 @@ mod kernel_smoke {
 
 extern crate alloc;
 
+mod group;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -347,9 +432,10 @@ use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::iface::{self, DevUid};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
+use crate::macvlan::port::completed;
 use crate::netdev_notifier::{self, NetdevNotifierInfo};
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
-use crate::netlink_route::{rtmsg_ifinfo, RTM_DELLINK};
+use crate::netlink_route::{rtmsg_ifinfo, vxlan_fdb_notify, FdbChange, RTM_DELLINK};
 
 const EINVAL: i32 = 22;
 const ENOSPC: i32 = 28;
@@ -402,6 +488,8 @@ struct VxlanDev {
     /// `dst->remote_ifindex`: the device of `net_ns_id` that it sends on.
     link: DevUid,
     udp_csum: bool,
+    /// `netif_running`.
+    running: bool,
     /// Shared with the per-frame copies of this structure.
     fdb: TcbArc<VxlanFdb>,
     local6: Option<[u8; 16]>,
@@ -569,6 +657,10 @@ fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
     let data = parse_data(data.ok_or(EINVAL)?)?;
     // `vxlan_config_validate`: `__dev_get_by_index(src_net, remote_ifindex)`.
     let link = match data.link {
+        0 if group::is_multicast(data.remote, data.remote6) => {
+            link_ops::set_extack("Local interface required for multicast remote destination");
+            return Err(EINVAL);
+        }
         0 => DevUid::NONE,
         number => match iface::by_index_in(req.net_ns_id, number) {
             Some(lower) => lower.uid,
@@ -590,6 +682,7 @@ fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
         req.ifindex,
     )?;
     iface::set_send_info(&name, id, vxlan_hard_start_xmit);
+    iface::set_ndo_open_stop(&name, group::open_stop);
     // Default MTU is underlay MTU minus 50; without an underlay
     // lookup at create time use 1450 (1500 - 50) unless requested.
     let mtu = req.mtu.unwrap_or(1450);
@@ -598,7 +691,7 @@ fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
         return Err(e);
     }
     iface::set_driver_info(&name, "vxlan", None, String::new());
-    iface::set_offloads(&name, crate::OffloadCapabilities::default());
+    iface::set_offloads(&name, OFFLOADS);
     iface::set_link_metadata(&name, true, None, None);
     {
         let mut g = lock_with_spare(|| DEVS.lock(), 1);
@@ -611,6 +704,7 @@ fn vxlan_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> 
             remote: data.remote,
             link,
             udp_csum: data.udp_csum,
+            running: false,
             fdb: TcbArc::new(Fdb::new()),
             local6: data.local6,
             remote6: data.remote6,
@@ -661,6 +755,11 @@ fn ensure_notifier() {
 }
 
 fn vxlan_dellink(name: &str) -> Result<(), i32> {
+    let _ = group::open_stop(name, false);
+    if let Some((fdb, _)) = fdb_of(name) {
+        // `vxlan_flush`.
+        fdb.retain(|_| false, gone_from(name));
+    }
     {
         let mut g = DEVS.lock();
         let at = g.iter().position(|d| d.name == name).ok_or(ENODEV)?;
@@ -760,6 +859,54 @@ pub static VXLAN_LINK_OPS: RtnlLinkOps = RtnlLinkOps {
     },
 };
 
+/// `NETIF_F_HW_CSUM` and `NETIF_F_GSO_SOFTWARE` of `vxlan_setup`: what is left
+/// of a frame is done by the device under the tunnel, or before that by
+/// [`vxlan_hard_start_xmit`]. The longest frame is the one that still fits an
+/// IPv4 packet with the headers before it.
+const OFFLOADS: crate::OffloadCapabilities = {
+    let longest = (crate::ip_output::IP_MAX_MTU as usize - OUTER_LEN) as u32;
+    crate::OffloadCapabilities {
+        tx_checksum: true,
+        tx_udp_checksum: true,
+        max_tso_bytes: longest,
+        max_tso6_bytes: longest,
+        tso6_apart: true,
+        max_uso_bytes: longest,
+        ..crate::OffloadCapabilities::NONE
+    }
+};
+/// The headers before the inner frame, from the outer IPv4 header on.
+const OUTER_LEN: usize = crate::pkt::IPV4_HDR_LEN + crate::pkt_udp::UDP_HDR_LEN + HEADER_LEN;
+
+/// `skb_gso_ok` for the encapsulated `frame`: what `egress`, which cuts the
+/// packets inside, has to know. `None` if it cannot, or if what it would send
+/// is longer than its MTU.
+fn left_to(
+    egress: &iface::NetIfaceSnapshot,
+    frame: &[u8],
+    meta: &crate::TxMeta,
+    csum: bool,
+) -> Option<crate::udp_sock::InnerSegments> {
+    use crate::gso::{headers_of, Offload, Tunnel};
+    let gso = Offload::of_tx(frame, meta).ok()?.gso;
+    let mut gso = gso.filter(|gso| gso.tunnel.is_none())?;
+    let l3 = headers_of(frame)?.l3;
+    let longest = OUTER_LEN + gso.hdr_len + usize::from(gso.size);
+    let outer = crate::pkt::ETH_HDR_LEN;
+    gso.tunnel = Some(Tunnel {
+        outer_v6: false,
+        outer_l4: outer + crate::pkt::IPV4_HDR_LEN,
+        inner_l3: outer + OUTER_LEN + l3,
+        csum,
+    });
+    let cuts = egress.offloads.cuts(&gso, outer + OUTER_LEN + frame.len());
+    (cuts && longest <= egress.mtu as usize).then_some(crate::udp_sock::InnerSegments {
+        l3: (HEADER_LEN + l3) as u16,
+        csum: meta.csum_l4.unwrap_or(crate::L4CsumKind::Tcp),
+        size: gso.size,
+    })
+}
+
 fn vxlan_xmit_ctx(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> Result<(), ()> {
     vxlan_hard_start_xmit(cookie, frame, meta, iface::TxSkbInfo::default())
 }
@@ -769,7 +916,7 @@ fn vxlan_xmit_ctx(cookie: u64, frame: &[u8], meta: crate::TxMeta) -> Result<(), 
 fn vxlan_hard_start_xmit(
     cookie: u64,
     frame: &[u8],
-    _meta: crate::TxMeta,
+    meta: crate::TxMeta,
     _info: iface::TxSkbInfo,
 ) -> Result<(), ()> {
     if !active() || frame.len() < crate::pkt::ETH_HDR_LEN {
@@ -789,9 +936,6 @@ fn vxlan_hard_start_xmit(
     };
     let dst_ip = dev.fdb.lookup(&dst_mac).or(dev.remote).ok_or(())?;
     let header = encode_header(dev.params.vni).ok_or(())?;
-    let mut payload = Vec::with_capacity(HEADER_LEN + frame.len());
-    payload.extend_from_slice(&header);
-    payload.extend_from_slice(frame);
     // Source port: hash of inner MACs into the configured range
     // (default `ip_local_port_range`, `udp_flow_src_port`).
     let (lo, hi) = if dev.params.src_port_min < dev.params.src_port_max {
@@ -810,16 +954,40 @@ fn vxlan_hard_start_xmit(
         no_check_tx: !dev.udp_csum,
         ..crate::udp_sock::UdpOptions::default()
     };
-    crate::udp_sock::udp_send_from(
-        dev.net_ns_id,
-        src_port,
-        crate::udp_sock::SocketAddrV4::new(dst_ip, dev.params.dst_port),
-        &payload,
-        &options,
-        None,
-    )
-    .map(|_| ())
-    .map_err(|_| ())
+    let remote = crate::udp_sock::SocketAddrV4::new(dst_ip, dev.params.dst_port);
+    let send = |frame: &[u8], options: &crate::udp_sock::UdpOptions| {
+        let mut payload = Vec::with_capacity(HEADER_LEN + frame.len());
+        payload.extend_from_slice(&header);
+        payload.extend_from_slice(frame);
+        crate::udp_sock::udp_send_from(dev.net_ns_id, src_port, remote, &payload, options, None)
+            .map(|_| ())
+            .map_err(|_| ())
+    };
+    if meta.csum_l4.is_none() && meta.tso_mss.is_none() {
+        return send(frame, &options);
+    }
+    let inner = meta.tso_mss.and_then(|_| {
+        let egress = crate::udp_sock::tunnel_egress(dev.net_ns_id, src_port, remote, &options)?;
+        left_to(&egress, frame, &meta, dev.udp_csum)
+    });
+    if inner.is_some() {
+        let options = crate::udp_sock::UdpOptions { inner, ..options };
+        return send(frame, &options);
+    }
+    // `validate_xmit_skb` before the headers around it: every frame is
+    // complete.
+    let mut result = Err(());
+    for (index, frame) in completed(frame, &meta).iter().enumerate() {
+        let sent = send(frame, &options);
+        result = if index == 0 { sent } else { result.and(sent) };
+    }
+    result
+}
+
+/// Whether a vxlan device of `net_ns_id` gets what comes to UDP `port`.
+pub(crate) fn owns_udp_port(net_ns_id: u64, port: u16) -> bool {
+    let is_its = |d: &VxlanDev| d.net_ns_id == net_ns_id && d.params.dst_port == port;
+    active() && DEVS.lock().iter().any(is_its)
 }
 
 /// `vxlan_rcv`: a UDP datagram for a vxlan port. Returns true when a
@@ -857,8 +1025,8 @@ pub fn encap_rcv_v4(
     if params.learning {
         // `vxlan_snoop`.
         let src_mac: [u8; 6] = inner[6..12].try_into().unwrap();
-        if src_mac[0] & 1 == 0 {
-            fdb.learn(src_mac, src_ip, l2_fdb::now_ms(), limits(&params));
+        if src_mac[0] & 1 == 0 && fdb.learn(src_mac, src_ip, l2_fdb::now_ms(), limits(&params)) {
+            vxlan_fdb_notify(&name, src_mac, src_ip, FdbChange::Learned);
         }
     }
     if let Some(ndev) = iface::lookup(&name).filter(|d| d.link_up) {
@@ -912,20 +1080,31 @@ fn fdb_of(name: &str) -> Option<(TcbArc<VxlanFdb>, FdbLimits)> {
 /// table holds `IFLA_VXLAN_LIMIT` entries.
 pub fn vxlan_fdb_add(name: &str, mac: [u8; 6], dst: [u8; 4]) -> Result<(), i32> {
     let (fdb, limits) = fdb_of(name).ok_or(ENODEV)?;
-    if fdb.set(mac, dst, true, limits) {
-        Ok(())
-    } else {
-        Err(ENOSPC)
+    let old = fdb.entry(&mac).map(|old| (old.dst, old.is_static));
+    if !fdb.set(mac, dst, true, limits) {
+        return Err(ENOSPC);
     }
+    // `vxlan_fdb_update_existing`: what is as it was is no news.
+    if old != Some((dst, true)) {
+        vxlan_fdb_notify(name, mac, dst, FdbChange::Set { is_static: true });
+    }
+    Ok(())
 }
 
 /// FDB delete.
 pub fn vxlan_fdb_del(name: &str, mac: [u8; 6]) -> Result<(), i32> {
     let (fdb, _) = fdb_of(name).ok_or(ENODEV)?;
-    if fdb.remove(&mac) {
-        Ok(())
-    } else {
-        Err(2)
+    let entry = fdb.remove(&mac).ok_or(2)?;
+    gone_from(name)(mac, &entry);
+    Ok(())
+}
+
+/// `vxlan_fdb_destroy`: tells listeners of the entries that are gone from the table of the
+/// device `name`.
+fn gone_from(name: &str) -> impl FnMut([u8; 6], &l2_fdb::FdbEntry<[u8; 4]>) + '_ {
+    move |mac, entry| {
+        let is_static = entry.is_static;
+        vxlan_fdb_notify(name, mac, entry.dst, FdbChange::Gone { is_static });
     }
 }
 
@@ -958,13 +1137,16 @@ pub fn vxlan_tick(now_ms: u64) {
         || DEVS.lock(),
         |devs| devs.len(),
         |devs, tables| {
-            let of_each = devs
-                .iter()
-                .map(|d| (d.fdb.clone(), u64::from(d.params.ageing) * 1000));
+            let of_each = devs.iter().map(|d| {
+                let name = String::from(d.name.as_str());
+                (name, d.fdb.clone(), u64::from(d.params.ageing) * 1000)
+            });
             tables.extend(of_each);
         },
     );
-    for (fdb, ageing_ms) in tables {
-        fdb.age(now_ms, ageing_ms);
+    for (name, fdb, ageing_ms) in tables {
+        fdb.age(now_ms, ageing_ms, |mac, entry| {
+            vxlan_fdb_notify(&name, mac, entry.dst, FdbChange::Aged);
+        });
     }
 }

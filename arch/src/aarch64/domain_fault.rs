@@ -37,8 +37,8 @@
 //! (the same bounds as x86_64):
 //!
 //! * Only the enforcement fault is recovered (see [`classify`]): a
-//!   synchronous tag-check fault from EL1 in a non-FRAME, non-BPF
-//!   domain. Everything else still panics, deliberately:
+//!   synchronous tag-check fault from EL1 in a non-FRAME domain.
+//!   Everything else still panics, deliberately:
 //!   - a builtin, scoped or not — no entry is armed for builtin
 //!     code and its PC is not in a module image, so the entry match
 //!     refuses it; an unscoped builtin also runs as FRAME, which
@@ -99,9 +99,6 @@ const STATE_FREE: u8 = 0;
 const STATE_ARMED: u8 = 1;
 const STATE_CLAIMED: u8 = 2;
 
-/// `DomainId::BPF` raw value, for the module docs above.
-const BPF_DOMAIN: u8 = 14;
-
 // ESR_EL1 fields (Arm ARM DDI0487 D5.4): EC in bits [31:26], the
 // data-abort ISS DFSC in bits [5:0].
 const EC_SHIFT: u32 = 26;
@@ -160,7 +157,6 @@ pub fn classify(esr: u64, domain: u8) -> Option<DomainFaultKind> {
         // consulted first for JIT faults, and the BPF entry
         // trampoline (armed by `narf_bpf::domain::run_guarded`)
         // is the quarantine owner for interp/kfunc tag faults.
-        let _ = BPF_DOMAIN;
         return None;
     }
     if (esr >> EC_SHIFT) & EC_MASK != EC_DATA_ABORT_CURRENT_EL {
@@ -296,10 +292,10 @@ unsafe extern "C" {
 }
 
 /// Arm one entry. `None` when the table is full, the image range is
-/// empty, or the domain can never be contained; the caller then
-/// runs unguarded.
+/// empty, or the domain is FRAME; the caller then runs unguarded.
+/// BPF arms like any other domain (`narf_bpf::domain::run_guarded`).
 fn arm(owner: u64, domain: u8, pc_lo: u64, pc_hi: u64) -> Option<&'static Entry> {
-    if pc_lo >= pc_hi || domain == 0 || domain == BPF_DOMAIN {
+    if pc_lo >= pc_hi || domain == 0 {
         return None;
     }
     for entry in &ENTRIES {
@@ -343,7 +339,7 @@ fn disarm(entry: &Entry) {
 /// quarantine the module and restore the domain scope itself (the
 /// trampoline restores registers, not `SCTLR_EL1.TCF`).
 ///
-/// When no entry can be armed (table full, empty range, FRAME/BPF)
+/// When no entry can be armed (table full, empty range, FRAME)
 /// or MTE cannot enforce on this CPU (`mte::supported()` is false,
 /// so no tag-check fault can ever fire) `f` runs unguarded and `Ok`
 /// is returned if it returns at all — the non-enforcement panic

@@ -173,6 +173,26 @@ const FIXTURE_RAID6: &[&[u8]] = &[
     include_bytes!("../testdata/fixture-raid6-4.img.sparse"),
 ];
 
+/// Nanoseconds that a test gives the tasks of other CPUs to start.
+const WAIT_SHORT: u64 = 60_000_000_000;
+/// The same to finish: less than the silence after which the host ends the run.
+const WAIT_LONG: u64 = 300_000_000_000;
+
+/// Wait until `done` holds, for `ns` nanoseconds at most. The runner has
+/// interrupts off, so this answers the requests of other CPUs, such as the
+/// flush of a TLB, that the tasks waited for may depend on.
+fn wait_for(ns: u64, mut done: impl FnMut() -> bool) -> bool {
+    let until = narf_time::now_cycles().saturating_add(narf_time::ns_to_cycles(ns));
+    while narf_time::now_cycles() < until {
+        if done() {
+            return true;
+        }
+        narf_lib::sync::service_masked_spin();
+        core::hint::spin_loop();
+    }
+    done()
+}
+
 /// Reconstruct the full zero-filled image from the sparse encoding.
 fn decode_sparse(sparse: &[u8]) -> Vec<u8> {
     assert!(
@@ -4611,10 +4631,11 @@ fn smoke_btrfs_tree_log_replay() -> TestResult {
     let Some(collision_index) = collision_index else {
         return TestResult::Fail("logged collision index missing");
     };
+    // In key order: the directory's inode number is below the file's.
     if !matches!(
         poll_once(crate::write::write_log(
             &vol,
-            &[(key, body), collision_index]
+            &[collision_index, (key, body)]
         )),
         Some(Ok(()))
     ) {
@@ -14781,12 +14802,7 @@ fn smoke_btrfs_racing_writers_smp() -> TestResult {
             3,
         );
     }
-    let mut spins = 0u64;
-    while DONE.load(Ordering::Acquire) < 4 && spins < 20_000_000_000 {
-        core::hint::spin_loop();
-        spins += 1;
-    }
-    if DONE.load(Ordering::Acquire) < 4 {
+    if !wait_for(WAIT_LONG, || DONE.load(Ordering::Acquire) >= 4) {
         return TestResult::Fail("racing writers did not finish");
     }
     if FAILED.load(Ordering::Acquire) != 0 {

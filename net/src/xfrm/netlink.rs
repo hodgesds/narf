@@ -871,11 +871,6 @@ impl Sas {
 }
 
 impl Walk for Sas {
-    fn min_dump_alloc(&self) -> usize {
-        // An SA with its algorithms and lifetimes.
-        8192
-    }
-
     fn pass(&mut self, skb: &mut Skb, _cb: &mut Callback, reader: &dyn Reader) -> Result<(), i32> {
         loop {
             let states = self.n.states_before(self.last);
@@ -1184,6 +1179,7 @@ fn set_default(r: &Req) -> Result<(), i32> {
     let (i, f, o) = (r.body[0], r.body[1], r.body[2]);
     let p = {
         let mut spd = r.n.spd.lock();
+        let before = spd.blocked_by_default();
         if valid(i) {
             spd.default_in = i;
         }
@@ -1193,6 +1189,8 @@ fn set_default(r: &Req) -> Result<(), i32> {
         if valid(o) {
             spd.default_out = o;
         }
+        super::active_add(spd.blocked_by_default());
+        super::active_sub(before);
         [spd.default_in, spd.default_fwd, spd.default_out]
     };
     let m = Msg::new(XFRM_MSG_GETDEFAULT, 0, 0, 0, &p).finish();
@@ -1413,11 +1411,6 @@ impl Policies {
 }
 
 impl Walk for Policies {
-    fn min_dump_alloc(&self) -> usize {
-        // A policy with its templates.
-        8192
-    }
-
     fn pass(&mut self, skb: &mut Skb, _cb: &mut Callback, reader: &dyn Reader) -> Result<(), i32> {
         loop {
             let policies = self.next();

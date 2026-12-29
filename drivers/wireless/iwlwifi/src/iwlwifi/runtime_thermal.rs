@@ -345,9 +345,15 @@ impl Hardware {
         if let (Some(killed), true) = (switch, mvm) {
             super::super::mei::hw_rfkill_changed(self.device.addr, killed);
         }
-        if switch.is_some() || csme.is_some() {
-            let blocked = self.radio_killed() || (mvm && super::super::mei::rfkill_blocked());
-            narf_wireless::rfkill::set_hw_blocked(wiphy, blocked);
+        if let Some(killed) = switch {
+            narf_wireless::rfkill::set_hw_blocked(wiphy, killed);
+        }
+        if csme.is_some() {
+            narf_wireless::rfkill::set_hw_blocked_for(
+                wiphy,
+                super::super::mei::rfkill_blocked(),
+                narf_wireless::rfkill::HARD_BLOCK_NOT_OWNER,
+            );
         }
         self.led_step(wiphy);
     }

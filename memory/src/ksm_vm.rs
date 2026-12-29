@@ -158,7 +158,9 @@ impl AddressSpace {
 
     /// Reinstall `va`'s leaf for `phys` from the region's permissions and
     /// invalidate every CPU's translation of it (`remap_page`'s body, for
-    /// a caller that holds the region lock).
+    /// a caller that holds the region lock). A page without a leaf, as after
+    /// fork or `mprotect(PROT_NONE)`, needs none: a fault maps `phys` from the
+    /// region.
     ///
     /// # Safety
     /// `self.root` is this space's live root and the region lock is held.
@@ -169,7 +171,9 @@ impl AddressSpace {
         {
             use crate::x86_64::paging::{map_4kb, unmap_4kb_local, MapError};
             // SAFETY: caller contract; `page` lies in a region of this space.
-            let _ = unsafe { unmap_4kb_local(self.root, page) };
+            if unsafe { unmap_4kb_local(self.root, page) }.is_err() {
+                return true;
+            }
             // SAFETY: as above; `phys` is the frame the region names.
             let mapped = unsafe { map_4kb(self.root, page, phys, flags) };
             let ok = matches!(mapped, Ok(()) | Err(MapError::AlreadyMapped));
@@ -180,7 +184,9 @@ impl AddressSpace {
         {
             use crate::aarch64::paging::{map_4kb, unmap_4kb, MapError};
             // SAFETY: caller contract; `unmap_4kb` broadcasts the TLBI.
-            let _ = unsafe { unmap_4kb(self.root, page) };
+            if unsafe { unmap_4kb(self.root, page) }.is_err() {
+                return true;
+            }
             // SAFETY: as above; `phys` is the frame the region names.
             let mapped = unsafe { map_4kb(self.root, page, phys, flags) };
             matches!(mapped, Ok(()) | Err(MapError::AlreadyMapped))
@@ -269,9 +275,7 @@ impl AddressSpace {
             return false;
         };
         r.store_backing(idx, kpage);
-        crate::rmap::remove(old, self.root, VirtAddr::new(va));
-        crate::rmap::add(kpage, self.root, VirtAddr::new(va));
-        self.mark_if_locked(perms, kpage, va);
+        self.hand_on_owner(perms, VirtAddr::new(va), old, kpage);
         // SAFETY: caller contract; the region lock is held. A failed
         // install leaves the page unmapped (and invalidated): its next
         // access faults `kpage` in from the backing.

@@ -64,8 +64,10 @@ impl AddressSpace {
             region.store_backing(index, PhysAddr::new(0));
             crate::rmap::remove(phys, self.root, va);
             table.acct.sub_resident(perms, 1);
+            // Before the region lock goes: whoever holds it next takes a page without a
+            // leaf for one that no CPU can reach.
+            self.flush_region_broadcast(va, 1);
         }
-        self.flush_region_broadcast(va, 1);
         release_shared_phys(phys);
         true
     }

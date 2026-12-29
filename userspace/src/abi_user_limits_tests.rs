@@ -401,6 +401,9 @@ fn smoke_abi_limits_inotify_watches_end() -> TestResult {
         if removed != Some(0) || watches() != 0 {
             return Err("inotify_rm_watch failed");
         }
+        if nameless_events(fd) != [(wd, IN_IGNORED)] {
+            return Err("want IN_IGNORED for a watch that was removed");
+        }
 
         if call_mkdir(dir.as_ptr() as u64, 0o755) != Some(0) {
             return Err("mkdir failed");

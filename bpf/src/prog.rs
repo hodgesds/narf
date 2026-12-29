@@ -553,6 +553,30 @@ pub struct StructOpsContract {
     pub fallback: &'static str,
 }
 
+/// A shared copy of `bytes`, which the BPF domain can read; `None` when there
+/// is no memory for it. The caller is outside the BPF domain.
+fn shared_copy(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut copy = Vec::new();
+    narf_lib::sync::with_shared_alloc(|| copy.try_reserve_exact(bytes.len())).ok()?;
+    copy.extend_from_slice(bytes);
+    Some(copy)
+}
+
+/// Run `run` on `bytes` where a program can reach them. A receive buffer is a
+/// device page or shared memory, which every domain reaches, and `run` gets it
+/// as it is. The private memory of a driver's domain is closed to the BPF
+/// domain: then `run` gets a shared copy, and what it wrote goes back. `None`
+/// when `run` declines, or without memory for the copy.
+fn with_reachable<R>(bytes: &mut [u8], run: impl FnOnce(&mut [u8]) -> Option<R>) -> Option<R> {
+    if narf_memory::is_shared(&*bytes) {
+        return run(bytes);
+    }
+    let mut copy = shared_copy(bytes)?;
+    let result = run(&mut copy)?;
+    bytes.copy_from_slice(&copy);
+    Some(result)
+}
+
 impl BpfProg {
     /// Verify and load.
     ///
@@ -1785,11 +1809,12 @@ impl BpfProg {
         if self.uses_xdp_adjust {
             return self.run_xdp_staged(frame, meta);
         }
-        let range = frame.as_ptr_range();
         let len = frame.len();
-        let (s, e) = (range.start as u64, range.end as u64);
-        let outcome =
-            self.run_atomic_inner_with_region([s, e, s, s], XDP_CTX_WORDS, Some(frame), None)?;
+        let outcome = with_reachable(frame, |frame| {
+            let range = frame.as_ptr_range();
+            let (s, e) = (range.start as u64, range.end as u64);
+            self.run_atomic_inner_with_region([s, e, s, s], XDP_CTX_WORDS, Some(frame), None)
+        })?;
         Some((outcome, len))
     }
 
@@ -1805,7 +1830,9 @@ impl BpfProg {
         {
             return None;
         }
-        let mut packet = skb.data.to_vec();
+        // Shared, whichever driver's receive path this is: the program reads
+        // it from the BPF domain.
+        let mut packet = shared_copy(skb.data)?;
         let range = packet.as_ptr_range();
         // `__sk_buff.protocol`: `skb->protocol` is `__be16`.
         let protocol = u16::from_ne_bytes(skb.protocol.to_be_bytes());
@@ -1861,10 +1888,12 @@ impl BpfProg {
         // directly, whose `xdp_buff` has no headroom or tailroom: an adjust
         // gets Linux's `-EINVAL`.
         if frame.len() > XDP_STAGE_PACKET_MAX {
-            let range = frame.as_ptr_range();
             let len = frame.len();
-            let (s, e) = (range.start as u64, range.end as u64);
-            let (outcome, _) = self.run_xdp_staged_interp([s, e, s, s], frame, meta)?;
+            let (outcome, _) = with_reachable(frame, |frame| {
+                let range = frame.as_ptr_range();
+                let (s, e) = (range.start as u64, range.end as u64);
+                self.run_xdp_staged_interp([s, e, s, s], frame, meta)
+            })?;
             return Some((outcome, len));
         }
         // Claim this CPU's staging buffer. An XDP program runs with IRQs masked
@@ -1928,6 +1957,76 @@ impl BpfProg {
         if self.linux_prog_type != Some(BPF_PROG_TYPE_XDP) || self.context != Context::Atomic {
             return None;
         }
+        let reachable = narf_memory::is_shared(&*xdp.hard)
+            && narf_memory::is_shared(xdp.frags.frags.as_slice())
+            && xdp
+                .frags
+                .frags
+                .iter()
+                .all(|frag| narf_memory::is_shared(&*frag.buf));
+        if reachable {
+            self.run_xdp_buff_here(xdp)
+        } else {
+            self.run_xdp_buff_copied(xdp)
+        }
+    }
+
+    /// [`Self::run_xdp_buff`] on a buffer in the private memory of the
+    /// driver's domain, which the BPF domain cannot reach: the program runs on
+    /// shared copies, and what it wrote goes back.
+    #[cold]
+    #[inline(never)]
+    fn run_xdp_buff_copied(
+        &self,
+        xdp: &mut narf_net::bypass::xdp_buff::XdpBuff<'_>,
+    ) -> Option<Outcome> {
+        use narf_net::bypass::xdp_buff::{XdpBuff, XdpFrag, XdpFrags};
+
+        let mut hard = shared_copy(xdp.hard)?;
+        let mut parts = Vec::new();
+        for frag in &xdp.frags.frags {
+            parts.push(shared_copy(frag.buf)?);
+        }
+        let mut frags = narf_lib::sync::with_shared_alloc(|| Vec::with_capacity(parts.len()));
+        for (buf, frag) in parts.iter_mut().zip(&xdp.frags.frags) {
+            frags.push(XdpFrag {
+                buf,
+                size: frag.size,
+            });
+        }
+        let mut copy = XdpBuff {
+            hard: &mut hard,
+            data: xdp.data,
+            data_end: xdp.data_end,
+            data_meta: xdp.data_meta,
+            frags: XdpFrags {
+                frags,
+                has_frags: xdp.frags.has_frags,
+                frag_size: xdp.frags.frag_size,
+            },
+            queue_index: xdp.queue_index,
+            rx_meta: xdp.rx_meta,
+        };
+        let outcome = self.run_xdp_buff_here(&mut copy)?;
+        xdp.data = copy.data;
+        xdp.data_end = copy.data_end;
+        xdp.data_meta = copy.data_meta;
+        xdp.frags.has_frags = copy.frags.has_frags;
+        // A program only takes frags off the end.
+        xdp.frags.frags.truncate(copy.frags.frags.len());
+        for (frag, copied) in xdp.frags.frags.iter_mut().zip(&copy.frags.frags) {
+            frag.size = copied.size;
+            frag.buf.copy_from_slice(copied.buf);
+        }
+        xdp.hard.copy_from_slice(copy.hard);
+        Some(outcome)
+    }
+
+    /// [`Self::run_xdp_buff`] on memory that the BPF domain reaches.
+    fn run_xdp_buff_here(
+        &self,
+        xdp: &mut narf_net::bypass::xdp_buff::XdpBuff<'_>,
+    ) -> Option<Outcome> {
         let narf_net::bypass::xdp_buff::XdpBuff {
             hard,
             data,
@@ -1972,6 +2071,9 @@ impl BpfProg {
         frags: &mut narf_net::bypass::xdp_buff::XdpFrags<'_>,
         meta: &narf_net::bypass::xdp_buff::XdpRxMeta,
     ) -> Option<(Outcome, [u64; MAX_CTX_WORDS])> {
+        // Read here: the driver may keep its descriptors where only its own
+        // domain reaches.
+        let meta = *meta;
         let _confined = crate::domain::enter();
         let frame = self.acquire_atomic_frame()?;
         let registry = crate::kfunc::registry()?;
@@ -1992,7 +2094,7 @@ impl BpfProg {
         .with_map_indices(&self.map_indices)
         .with_packet_region(region)
         .with_xdp_buff(frags)
-        .with_xdp_meta(Some(*meta));
+        .with_xdp_meta(Some(meta));
         let stats_start = crate::stats::run_start();
         let outcome = crate::domain::run_guarded(|| crate::interp::drive(vm.run()))
             .unwrap_or(Outcome::Trapped(crate::interp::Trap::DomainFault { at: 0 }));
@@ -2013,6 +2115,9 @@ impl BpfProg {
         region: &mut [u8],
         meta: Option<&narf_net::bypass::xdp_buff::XdpRxMeta>,
     ) -> Option<(Outcome, [u64; MAX_CTX_WORDS])> {
+        // Read here: the driver may keep its descriptors where only its own
+        // domain reaches.
+        let meta = meta.copied();
         let _confined = crate::domain::enter();
         let frame = self.acquire_atomic_frame()?;
         let registry = crate::kfunc::registry()?;
@@ -2032,7 +2137,7 @@ impl BpfProg {
         .with_arenas(self.arenas())
         .with_map_indices(&self.map_indices)
         .with_packet_region(region)
-        .with_xdp_meta(meta.copied());
+        .with_xdp_meta(meta);
         let stats_start = crate::stats::run_start();
         let outcome = crate::domain::run_guarded(|| crate::interp::drive(vm.run()))
             .unwrap_or(Outcome::Trapped(crate::interp::Trap::DomainFault { at: 0 }));

@@ -194,7 +194,8 @@ The format is one `key=value` per line. Recognised keys:
     The system owner may override it at load with `domain=<name>`; a runtime
     module can never select `FRAME`. Known names: `net`,
     `block`, `graphics`, `input`, `crypto`, `misc`, `scratch`,
-    `driver0`..`driver4`. If absent, defaults to `scratch`.
+    `driver0`..`driver4`. With frame confinement on (the default), a module
+    that names `scratch` or no domain is refused.
   * `required_caps=` — comma-separated list of `Kind:Right`
     capability specs. The kernel refuses to load if the module
     references a cap-gated export it didn't declare. Example:

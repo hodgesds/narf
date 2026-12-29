@@ -7,9 +7,11 @@
 
 use core::net::{IpAddr, SocketAddr};
 
+use narf_net::ipv6::addrs;
 use narf_net::ipv6::echo::Within;
-use narf_net::ipv6::icmp6_sock::{self, Icmp6Rx, Raw6Place};
+use narf_net::ipv6::icmp6_sock::{self, Alert, Icmp6Rx, Raw6Place};
 use narf_net::ipv6::raw::Received;
+use narf_net::ipv6::route::{self, Flow6, NextHop};
 use narf_net::ipv6::tx_headers::TxHeaders;
 use narf_net::ipv6_stack::Icmp6SendError;
 use narf_net::sock_tstamp::TxReq;
@@ -19,10 +21,72 @@ use super::*;
 
 const ANY6: [u8; 16] = [0; 16];
 
+/// How a message leaves: the device, the neighbour that it goes to, and its source.
+pub(super) struct Way {
+    pub(super) iface: String,
+    pub(super) nexthop: [u8; 16],
+    pub(super) source: [u8; 16],
+}
+
+/// `::` stands for this host.
+pub(super) fn or_loopback(dest: inet6_dgram::Inet6Peer) -> inet6_dgram::Inet6Peer {
+    let (to, port, scope) = dest;
+    match to {
+        ANY6 => (IN6ADDR_LOOPBACK, port, scope),
+        _ => dest,
+    }
+}
+
+/// `ip6_dst_lookup_flow`: the way of what `flow` says to `to`, out of the device `out` if
+/// there is one. Without a route it is ENETUNREACH, and EADDRNOTAVAIL if there is no address
+/// to send from.
+pub(super) fn way_to(
+    ns: u64,
+    to: &[u8; 16],
+    out: Option<u32>,
+    flow: &Flow6<'_>,
+) -> Result<Way, SockError> {
+    let found = match out {
+        None => route::find_in(ns, to, None, flow),
+        // No route for groups goes out of it (`addrconf_add_mroute`).
+        Some(sockopt::LOOPBACK_IFINDEX) if sockopt::is_multicast_v6(to) => Err(None),
+        Some(index) => match sockopt::ifindex_name(ns, index) {
+            Some(name) => route::find_on_in(ns, to, &name, flow),
+            None => Err(None),
+        },
+    };
+    let (iface, nexthop) = match found {
+        Ok(NextHop::Direct(iface)) => (iface, *to),
+        Ok(NextHop::Gateway { iface, gateway }) => (iface, gateway),
+        Ok(NextHop::Unreachable) | Err(None) => return Err(inet6_dgram::no_route(ns)),
+        Err(Some(errno)) => return Err(SockError::from_stack(errno)),
+    };
+    let source = if flow.src != ANY6 {
+        flow.src
+    } else {
+        addrs::source_preferring(ns, &iface, to, flow.prefs).ok_or(SockError::AddrNotAvail)?
+    };
+    Ok(Way {
+        iface,
+        nexthop,
+        source,
+    })
+}
+
 impl SocketFile {
-    /// The addresses, the device or the filter of this socket are other ones: what the
-    /// network stack gives it (`raw_v6_match`, `sk_filter`) follows.
+    /// Its receive buffer, for messages that wait in the network stack.
+    fn raw6_room(&self) -> icmp6_sock::Room {
+        let options = self.options.lock();
+        icmp6_sock::Room {
+            rcvbuf: options.rcvbuf as usize,
+            tells_drops: options.ext.rxq_ovfl,
+        }
+    }
+
+    /// The addresses, the device, the filter or the receive buffer of this socket are other
+    /// ones: what the network stack gives it (`raw_v6_match`, `sk_filter`) follows.
     pub(super) fn raw6_moved(&self) {
+        let room = self.raw6_room();
         let (ifindex, filter) = {
             let options = self.options.lock();
             (options.bindtodevice_index, options.sk_filter())
@@ -43,6 +107,7 @@ impl SocketFile {
         };
         icmp6_sock::set_place(id, place);
         icmp6_sock::set_sk_filter(id, filter);
+        icmp6_sock::set_room(id, room);
     }
 
     /// `rawv6_bind`.
@@ -142,11 +207,6 @@ impl SocketFile {
             headers: &ipc.headers,
             checksum: self.raw6_checksum(options),
         };
-        let headers = way.labelled(ns, options.ext.ipv6_autoflowlabel.into());
-        let way = Within {
-            headers: &headers,
-            ..way
-        };
         let tstamp = TxReq::ip_append(&self.tstamp, &self.send_sockc());
         if let Err(error) = way.send(ns, buf) {
             return Some(Err(match error {
@@ -206,9 +266,26 @@ impl SocketFile {
             let peer =
                 make_sockaddr_in6_scoped(packet.peer_addr, packet.peer_port, packet.scope_id);
             let result = received(&packet.payload, buf, peer);
+            self.stash_inet6_recv_ancillary(Inet6RecvAncillary {
+                destination: packet.destination,
+                dropcount: packet.dropcount,
+                dport: packet.dport,
+                ifindex: packet.ifindex,
+                hop_limit: packet.hop_limit,
+                traffic_class: packet.traffic_class,
+                gso_size: 0,
+                tstamp_ns: packet.tstamp_ns,
+                hwtstamp_ns: packet.hwtstamp_ns,
+                pkt_len: packet.pkt_len,
+                inet4: None,
+                headers: packet.headers.clone(),
+            });
             if !peek {
                 *rx_bytes -= packet.truesize();
                 inbox.pop_front();
+                if inbox.is_empty() {
+                    self.dgram_readiness.set(0, narf_filesystem::POLL_IN);
+                }
             }
             return result;
         }
@@ -233,6 +310,7 @@ impl SocketFile {
         let port = msg.body.get(2..4);
         self.stash_inet6_recv_ancillary(Inet6RecvAncillary {
             destination: msg.dst_ip,
+            dropcount: msg.dropcount,
             dport: port.map_or(0, |b| u16::from_be_bytes([b[0], b[1]])),
             ifindex: msg.ifindex,
             hop_limit: i32::from(msg.hop_limit),
@@ -250,6 +328,61 @@ impl SocketFile {
             make_sockaddr_in6_scoped(msg.src_ip, 0, scope),
         )
     }
+
+    fn alert(&self, sel: i32) -> Alert {
+        let options = self.options.lock();
+        Alert {
+            sel,
+            device: options.bindtodevice_index,
+            isolated: options.ext.ipv6_router_alert_isolate,
+        }
+    }
+
+    /// `ip6_ra_control`: from now on the socket, one of IPPROTO_RAW, gets the packets that a
+    /// router passes on whose Router Alert has the value `sel`, or with one below 0 none.
+    pub(super) fn router_alert(&self, sel: i32) -> Result<(), SockError> {
+        use narf_lib::errno::{EADDRINUSE, EINVAL, ENOBUFS};
+        let (net_ns_id, alert) = (self.net_ns_id(), self.alert(sel));
+        let room = self.raw6_room();
+        let mut state = self.state.lock();
+        let SocketState::Inet6Raw { icmp6_sock_id, .. } = &mut *state else {
+            return Err(SockError::from_stack(EINVAL as i32));
+        };
+        match *icmp6_sock_id {
+            Some(_) if sel >= 0 => Err(SockError::from_stack(EADDRINUSE as i32)),
+            None if sel >= 0 => {
+                let id = icmp6_sock::open_alert(net_ns_id, alert);
+                icmp6_sock::set_room(id, room);
+                *icmp6_sock_id = Some(id);
+                Ok(())
+            }
+            Some(id) => {
+                *icmp6_sock_id = None;
+                icmp6_sock::close(id);
+                Ok(())
+            }
+            None => Err(SockError::from_stack(ENOBUFS as i32)),
+        }
+    }
+
+    /// The socket is bound to another device, or isolated or not: what
+    /// [`Self::router_alert`] has asked for goes by that.
+    pub(crate) fn router_alert_follows(&self) {
+        if self.protocol != IPPROTO_RAW {
+            return;
+        }
+        let now = self.alert(0);
+        if let SocketState::Inet6Raw {
+            icmp6_sock_id: Some(id),
+            ..
+        } = &*self.state.lock()
+        {
+            icmp6_sock::set_alert(*id, |old| Alert {
+                sel: old.map_or(-1, |old| old.sel),
+                ..now
+            });
+        }
+    }
 }
 
 /// `ipv6_raw_deliver`: every raw socket of the protocol that `packet` matches gets it, but not
@@ -266,12 +399,13 @@ pub(super) fn deliver(packet: &Received<'_>) -> bool {
     };
     let mut matched = false;
     for socket in proc_sockets::raw6_sockets_in(ns, u32::from(packet.protocol)) {
-        let (limit, dev, filter, checksum) = {
+        let (limit, dev, filter, checksum, tells_drops) = {
             let options = socket.options.lock();
             let checksum = socket.raw6_checksum(&options).is_some();
             let limit = options.rcvbuf as usize;
             let filter = options.sk_filter();
-            (limit, options.bindtodevice_index, filter, checksum)
+            let dev = options.bindtodevice_index;
+            (limit, dev, filter, checksum, options.ext.rxq_ovfl)
         };
         let mut state = socket.state.lock();
         let SocketState::Inet6Raw {
@@ -293,11 +427,18 @@ pub(super) fn deliver(packet: &Received<'_>) -> bool {
         }
         matched = true;
         if *rx_bytes >= limit {
+            socket.count_drop();
+            continue;
+        }
+        // `rawv6_rcv`.
+        if !narf_net::xfrm::raw::lets_in6(Some(&socket.xfrm_weak()), packet) {
+            socket.count_drop();
             continue;
         }
         // `rawv6_rcv_skb`: a socket that has a checksum gets no packet with a wrong one.
         let ends = (packet.source, packet.destination);
         if checksum && raw6_options::checksum_of(ends, packet.protocol, packet.body) != 0 {
+            socket.count_drop();
             continue;
         }
         let kept = match filter {
@@ -327,11 +468,13 @@ pub(super) fn deliver(packet: &Received<'_>) -> bool {
             pkt_len: 0,
             inet4_rx: None,
             headers: headers.clone(),
+            sum: Default::default(),
+            dropcount: if tells_drops { socket.drops() } else { 0 },
         };
         *rx_bytes += received.truesize();
         inbox.push_back(received);
-        drop(state);
         socket.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
+        drop(state);
         socket.dgram_readiness.notify(narf_filesystem::POLL_IN);
     }
     if matched {

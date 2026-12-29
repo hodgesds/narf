@@ -355,7 +355,13 @@ fn swap_clock_page(
                 narf_memory::with_address_space_shared_mapping_transaction(space.identity(), || {
                     // SAFETY: both transactions are held.
                     unsafe {
-                        space.replace_region_locked_limited_receipt(region, false, u64::MAX, true)
+                        space.replace_region_locked_limited_receipt(
+                            region,
+                            false,
+                            u64::MAX,
+                            true,
+                            true,
+                        )
                     }
                 })
             })?;
