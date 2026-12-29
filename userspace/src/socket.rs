@@ -747,6 +747,12 @@ fn has_read_oob(reply: &[u8]) -> bool {
     matches!(reply, [0x01, 0x00, _, _, _, _, 0x3b, 0x00, 0x00, ..])
 }
 
+/// Whether the mgmt frame `reply` is the Command Complete of a READ_EXT_INFO
+/// (0x0042) that has succeeded.
+fn has_read_ext_info(reply: &[u8]) -> bool {
+    matches!(reply, [0x01, 0x00, _, _, _, _, 0x42, 0x00, 0x00, ..])
+}
+
 impl SocketFile {
     /// Whether an AF_UNIX datagram of `sender` has to wait while `queued` of
     /// them are here (`unix_recvq_full`, #4095 item 1). Those of a socket that
@@ -2198,6 +2204,10 @@ enum SocketState {
         /// The socket has read this side's out of band data, and is told of
         /// new (`HCI_MGMT_OOB_DATA_EVENTS`).
         reads_oob: bool,
+        /// The socket has used READ_EXT_INFO, and gets the event of that in
+        /// place of those for the class and the name
+        /// (`HCI_MGMT_EXT_INFO_EVENTS`).
+        reads_ext_info: bool,
     },
     /// Connection-oriented AF_BLUETOOTH protocols (L2CAP/RFCOMM/SCO; the
     /// protocol is `self.protocol`). `bound` holds the raw sockaddr body set
@@ -3041,6 +3051,7 @@ impl SocketFile {
                 replies: VecDeque::new(),
                 filter: [0; HCI_FILTER_LEN],
                 reads_oob: false,
+                reads_ext_info: false,
             }
         } else if domain == AF_BLUETOOTH {
             // L2CAP / RFCOMM / SCO — connection-oriented protocol family.
@@ -7684,12 +7695,12 @@ impl SocketFile {
             sockets.retain(|weak| weak.strong_count() != 0);
             sockets.iter().filter_map(Weak::upgrade).collect()
         };
-        let untrusted_too = matches!(
-            event,
-            [lo, hi, ..] if narf_filesystem::bluetooth::mgmt_event_untrusted(
-                u16::from_le_bytes([*lo, *hi])
-            )
-        );
+        let opcode = match event {
+            [lo, hi, ..] => u16::from_le_bytes([*lo, *hi]),
+            _ => return,
+        };
+        let untrusted_too = narf_filesystem::bluetooth::mgmt_event_untrusted(opcode);
+        let ext_info = narf_filesystem::bluetooth::mgmt_event_for_ext_info(opcode);
         let mut delivered = false;
         for socket in targets {
             let number = socket.mgmt_number();
@@ -7707,12 +7718,14 @@ impl SocketFile {
                 trusted,
                 replies,
                 reads_oob,
+                reads_ext_info,
                 ..
             } = &mut *state
             {
                 if *channel == HCI_CHANNEL_CONTROL
                     && addressed
                     && (*reads_oob || !readers_only)
+                    && ext_info.is_none_or(|readers| readers == *reads_ext_info)
                     && (*trusted || any_trust)
                     && replies.len() < HCI_RX_LIMIT
                 {
@@ -7914,10 +7927,12 @@ impl SocketFile {
                         if let SocketState::Bluetooth {
                             replies: queue,
                             reads_oob,
+                            reads_ext_info,
                             ..
                         } = &mut *state
                         {
                             *reads_oob |= replies.iter().any(|r| has_read_oob(r));
+                            *reads_ext_info |= replies.iter().any(|r| has_read_ext_info(r));
                             let room = HCI_RX_LIMIT.saturating_sub(queue.len());
                             queue.extend(replies.into_iter().take(room));
                         }

@@ -1028,6 +1028,68 @@ kernel_test_in!(
     smoke_abi_socket_bluetooth_mgmt_asker
 );
 
+/// A mgmt handler that answers every command with SUCCESS.
+fn command_done(
+    command: &[u8],
+    _trusted: bool,
+    _from: narf_filesystem::bluetooth::MgmtSocket,
+) -> Result<alloc::vec::Vec<alloc::vec::Vec<u8>>, narf_filesystem::FsError> {
+    let reply = [
+        0x01, 0x00, 0x00, 0x00, 0x03, 0x00, command[0], command[1], 0x00,
+    ];
+    Ok(alloc::vec![reply.to_vec()])
+}
+
+/// A mgmt socket that has used READ_EXT_INFO gets EXT_INFO_CHANGED, and no
+/// CLASS_OF_DEV_CHANGED or LOCAL_NAME_CHANGED any more; for the others it is
+/// the other way round (Linux `read_ext_controller_info`).
+fn smoke_abi_socket_bluetooth_mgmt_ext_info() -> TestResult {
+    use narf_filesystem::bluetooth::{install_mgmt_handler, publish_mgmt_event};
+
+    let previous = install_mgmt_handler(command_done);
+    let result = with_setup(|| {
+        hold_only(&[crate::handlers::CAP_NET_ADMIN]);
+        let (reader, reader_bound) = hci_bound(HCI_DEV_NONE, HCI_CHANNEL_CONTROL)?;
+        let (other, other_bound) = hci_bound(HCI_DEV_NONE, HCI_CHANNEL_CONTROL)?;
+        if reader_bound != Some(0) || other_bound != Some(0) {
+            return Err("bind to the mgmt control channel must succeed");
+        }
+        let mut frame = [0u8; 24];
+        if send(reader, &[0x42u8, 0x00, 0x00, 0x00, 0x00, 0x00], 0) != Some(6)
+            || recv(reader, &mut frame, 0) != Some(9)
+        {
+            return Err("READ_EXT_INFO must be answered");
+        }
+        // Class, name, extended information, settings.
+        for event in [0x07u8, 0x08, 0x25, 0x06] {
+            publish_mgmt_event(&[event, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        }
+        for (socket, expected) in [(reader, [0x25u8, 0x06, 0]), (other, [0x07, 0x08, 0x06])] {
+            for event in expected {
+                let got = recv(socket, &mut frame, 0);
+                let right = match event {
+                    0 => got == Some(EAGAIN),
+                    _ => got == Some(6) && frame[0] == event,
+                };
+                if !right {
+                    return Err("the events must follow whether READ_EXT_INFO was used");
+                }
+            }
+        }
+        close(reader);
+        close(other);
+        Ok(())
+    });
+    if let Some(previous) = previous {
+        install_mgmt_handler(previous);
+    }
+    result
+}
+kernel_test_in!(
+    "syscall_abi/socket_errno",
+    smoke_abi_socket_bluetooth_mgmt_ext_info
+);
+
 /// `bt_sock_create`: outside the initial network namespace the family is
 /// EAFNOSUPPORT, before the protocol is looked at.
 #[cfg(feature = "container")]

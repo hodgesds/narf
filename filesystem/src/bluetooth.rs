@@ -225,6 +225,19 @@ pub fn mgmt_event_untrusted(opcode: u16) -> bool {
     )
 }
 
+/// Which sockets the mgmt event `opcode` is for by what they know: those that
+/// have used READ_EXT_INFO get EXT_INFO_CHANGED (`Some(true)`), and only the
+/// others CLASS_OF_DEV_CHANGED and LOCAL_NAME_CHANGED (`Some(false)`). `None`
+/// for all other events (Linux `HCI_MGMT_EXT_INFO_EVENTS`,
+/// `HCI_MGMT_DEV_CLASS_EVENTS`, `HCI_MGMT_LOCAL_NAME_EVENTS`).
+pub fn mgmt_event_for_ext_info(opcode: u16) -> Option<bool> {
+    match opcode {
+        0x0025 => Some(true),
+        0x0007 | 0x0008 => Some(false),
+        _ => None,
+    }
+}
+
 /// Deliver an already-framed mgmt event to every subscribed mgmt socket.
 /// A no-op until the socket layer has installed its sink.
 pub fn publish_mgmt_event(event: &[u8]) {

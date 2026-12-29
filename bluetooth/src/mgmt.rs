@@ -55,6 +55,8 @@ mod accept;
 #[path = "mgmt_advertise.rs"]
 pub(crate) mod advertise;
 pub(crate) use accept::{accepts, scan_change};
+#[path = "mgmt_ext_info.rs"]
+mod ext_info;
 #[path = "mgmt_oob.rs"]
 mod oob;
 pub(crate) use oob::{bredr_answer, bredr_present, local_oob, remote_oob, RemoteOob};
@@ -170,6 +172,7 @@ const EV_DEVICE_ADDED: u16 = 0x001a;
 const EV_DEVICE_REMOVED: u16 = 0x001b;
 const EV_ADVERTISING_ADDED: u16 = 0x0023;
 const EV_ADVERTISING_REMOVED: u16 = 0x0024;
+const EV_EXT_INFO_CHANGED: u16 = 0x0025;
 const EV_LOCAL_OOB_DATA_UPDATED: u16 = 0x0026;
 const EV_DEVICE_FLAGS_CHANGED: u16 = 0x002a;
 const EV_SECURITY_LEVEL_CHANGED: u16 = 0x0034;
@@ -816,16 +819,18 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
         name.copy_from_slice(&ret[1..249]);
         let old = ctrl.info();
         let short = old.short_name;
+        ctrl.set_local_name(name, short);
         if old.local_name != name {
             let told = local_name_changed(index, &name, &short);
             narf_filesystem::bluetooth::publish_mgmt_event(&told);
+            ext_info::changed(index, MgmtSocket::NONE);
         }
-        ctrl.set_local_name(name, short);
     }
     if CLASS_SET.lock().contains(&index) {
         let class = ctrl.info().dev_class;
         issue(index, op::HCI_WRITE_CLASS_OF_DEVICE, &class)?;
         narf_filesystem::bluetooth::publish_mgmt_event(&class_of_dev_changed(index, class));
+        ext_info::changed(index, MgmtSocket::NONE);
     } else {
         let ret = issue(index, op::HCI_READ_CLASS_OF_DEVICE, &[])?;
         if ret.len() < 4 {
@@ -833,10 +838,12 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
         }
         let mut class = [0u8; 3];
         class.copy_from_slice(&ret[1..4]);
-        if ctrl.info().dev_class != class {
-            narf_filesystem::bluetooth::publish_mgmt_event(&class_of_dev_changed(index, class));
-        }
+        let old = ctrl.info().dev_class;
         ctrl.set_dev_class(class);
+        if old != class {
+            narf_filesystem::bluetooth::publish_mgmt_event(&class_of_dev_changed(index, class));
+            ext_info::changed(index, MgmtSocket::NONE);
+        }
     }
     // Recorded settings, in one place so power-on and set-mode
     // cannot drift apart: scan state, then the single settings.
@@ -981,6 +988,7 @@ fn set_dev_class(index: u16, params: &[u8]) -> Vec<u8> {
         ctrl.set_dev_class(class);
         CLASS_SET.lock().insert(index);
         narf_filesystem::bluetooth::publish_mgmt_event(&class_of_dev_changed(index, class));
+        ext_info::changed(index, MgmtSocket::NONE);
     } else {
         ctrl.set_dev_class(class);
         CLASS_SET.lock().insert(index);
@@ -1029,6 +1037,7 @@ fn set_local_name(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     ctrl.set_local_name(name248, short10);
     NAME_SET.lock().insert(index);
     publish_but(from, &local_name_changed(index, &name248, &short10));
+    ext_info::changed(index, from);
     cmd_complete(index, OP_SET_LOCAL_NAME, STATUS_SUCCESS, echo)
 }
 
@@ -1806,27 +1815,6 @@ fn read_info_rp(index: u16, info: &controller::ControllerInfo, current: u32) -> 
     d.push(0); // NUL-terminate the 248-byte name into 249 bytes.
     d.extend_from_slice(&info.short_name);
     d.push(0); // NUL-terminate the 10-byte short name into 11 bytes.
-    d
-}
-
-/// `mgmt_rp_read_ext_info` (0x0042): `mgmt_addr_info` (bdaddr(6) +
-/// addr type(1)) then the READ_INFO tail (version, manufacturer,
-/// supported/current settings, dev_class, name, short_name). The
-/// identity address from Read_BD_ADDR is the public address, so the
-/// type is BDADDR_BREDR while BR/EDR is enabled and BDADDR_LE_PUBLIC
-/// on an LE-only controller (Linux `read_ext_info` reports
-/// `hdev->addr_type` the same way).
-fn read_ext_info_rp(index: u16, info: &controller::ControllerInfo, current: u32) -> Vec<u8> {
-    let mut d = Vec::with_capacity(
-        6 + 1 + 1 + 2 + 4 + 4 + 3 + MGMT_MAX_NAME_LENGTH + MGMT_MAX_SHORT_NAME_LENGTH,
-    );
-    d.extend_from_slice(&info.bd_addr);
-    d.push(if current & SETTING_BREDR != 0 {
-        ADDR_BREDR
-    } else {
-        ADDR_LE_PUBLIC
-    });
-    d.extend_from_slice(&read_info_rp(index, info, current)[6..]);
     d
 }
 
@@ -2784,7 +2772,7 @@ fn read_ext_index_list(index: u16) -> Vec<u8> {
 /// only and lands on the next advertising apply (the same
 /// record-only conditions as SET_ADVERTISING). A failed live
 /// re-render restores the previous value and reports the status.
-fn set_appearance(index: u16, params: &[u8]) -> Vec<u8> {
+fn set_appearance(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
         return cmd_status(index, OP_SET_APPEARANCE, STATUS_INVALID_INDEX);
     }
@@ -2807,6 +2795,7 @@ fn set_appearance(index: u16, params: &[u8]) -> Vec<u8> {
             return cmd_status(index, OP_SET_APPEARANCE, status);
         }
     }
+    ext_info::changed(index, from);
     cmd_complete(index, OP_SET_APPEARANCE, STATUS_SUCCESS, &[])
 }
 
@@ -4541,7 +4530,7 @@ fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Result<Vec<V
         },
         OP_READ_EXT_INFO => match controller::get_live(index as usize) {
             Some(c) => {
-                let data = read_ext_info_rp(index, &c.info(), current_settings(index));
+                let data = ext_info::answer(index, &c.info());
                 alloc::vec![cmd_complete(index, opcode, STATUS_SUCCESS, &data)]
             }
             None => alloc::vec![cmd_status(index, opcode, STATUS_INVALID_INDEX)],
@@ -4682,7 +4671,7 @@ fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Result<Vec<V
         OP_ADD_ADVERTISING => alloc::vec![add_advertising(index, from, params)],
         OP_REMOVE_ADVERTISING => alloc::vec![remove_advertising(index, from, params)],
         OP_GET_ADV_SIZE_INFO => alloc::vec![get_adv_size_info(index, params)],
-        OP_SET_APPEARANCE => alloc::vec![set_appearance(index, params)],
+        OP_SET_APPEARANCE => alloc::vec![set_appearance(index, from, params)],
         OP_GET_CLOCK_INFO => alloc::vec![get_clock_info(index, params)],
         OP_READ_UNCONF_INDEX_LIST => alloc::vec![read_unconf_index_list(index)],
         OP_READ_CONFIG_INFO => alloc::vec![read_config_info(index)],
@@ -5553,19 +5542,21 @@ mod tests {
             && f[26..29] == [0x04, 0x0C, 0x02][..]
             && f[29..38] == b"narf-mgmt"[..]
             && f[278..282] == b"narf"[..];
-        // READ_EXT_INFO (0x0042, #4064): addr_info (bdaddr + type)
-        // then the READ_INFO tail shifted by one byte.
+        // READ_EXT_INFO (0x0042): the same up to the settings, then the
+        // length of the records and these: class, appearance, both names.
         let rx = handle(&mgmt_cmd(OP_READ_EXT_INFO, index, &[]));
         let x = &rx[0];
         let ext_ok = is_cmd_complete(&rx, OP_READ_EXT_INFO, STATUS_SUCCESS)
             && x[9..15] == [0x11, 0x22, 0x33, 0x44, 0x55, 0x66][..]
-            && x[15] == ADDR_BREDR
-            && x[27..30] == [0x04, 0x0C, 0x02][..]
-            && x[30..39] == b"narf-mgmt"[..]
-            && x[279..283] == b"narf"[..];
+            && x[15..26] == f[15..26]
+            && x[26..28] == [26, 0]
+            && x[28..33] == [4, 0x0D, 0x04, 0x0C, 0x02]
+            && x[33..37] == [3, 0x19, 0, 0]
+            && x[37..48] == *b"\x0A\x09narf-mgmt"
+            && x[48..] == *b"\x05\x08narf";
         if !ext_ok {
             cleanup_mgmt();
-            return TestResult::Fail("READ_EXT_INFO did not report addr_info + identity");
+            return TestResult::Fail("READ_EXT_INFO did not report the identity as records");
         }
         let bad = handle(&mgmt_cmd(OP_READ_EXT_INFO, 0x00ff, &[]));
         if !is_cmd_status(&bad, OP_READ_EXT_INFO, STATUS_INVALID_INDEX) {
@@ -5892,6 +5883,51 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_local_name_is_told_once);
+
+    /// A new name or appearance is told of with all that READ_EXT_INFO says,
+    /// and one that is what it was is not.
+    fn smoke_mgmt_ext_info_changed() -> TestResult {
+        let (_lt, index) = setup_controller(controller::ControllerInfo::default());
+        let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
+        CAPTURED.lock().clear();
+        let mut names = [0u8; 260];
+        names[..4].copy_from_slice(b"narf");
+        names[249..251].copy_from_slice(b"nf");
+        let mut ok = true;
+        for _ in 0..2 {
+            let name = handle(&mgmt_cmd(OP_SET_LOCAL_NAME, index, &names));
+            ok &= is_cmd_complete(&name, OP_SET_LOCAL_NAME, STATUS_SUCCESS);
+        }
+        for _ in 0..2 {
+            let shown = handle(&mgmt_cmd(OP_SET_APPEARANCE, index, &[0x41, 0x03]));
+            ok &= is_cmd_complete(&shown, OP_SET_APPEARANCE, STATUS_SUCCESS);
+        }
+        let told: Vec<Vec<u8>> = CAPTURED
+            .lock()
+            .iter()
+            .filter(|e| e[..2] == EV_EXT_INFO_CHANGED.to_le_bytes())
+            .map(|e| e[6..].to_vec())
+            .collect();
+        if let Some(prev) = previous {
+            narf_filesystem::bluetooth::install_mgmt_event_sink(prev);
+        }
+        cleanup_mgmt();
+        // The length, the class, the appearance, the name, the short name.
+        let records = |appearance: [u8; 2]| {
+            let mut body = alloc::vec![19, 0, 4, 0x0D, 0, 0, 0, 3, 0x19];
+            body.extend_from_slice(&appearance);
+            body.extend_from_slice(b"\x05\x09narf\x03\x08nf");
+            body
+        };
+        if !ok {
+            return TestResult::Fail("SET_LOCAL_NAME or SET_APPEARANCE failed");
+        }
+        if told != [records([0, 0]), records([0x41, 0x03])] {
+            return TestResult::Fail("EXT_INFO_CHANGED did not tell of each change once");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_ext_info_changed);
 
     /// #815: START_DISCOVERY drives the GAP central scan
     /// (parameters → enable → reports → disable), with
