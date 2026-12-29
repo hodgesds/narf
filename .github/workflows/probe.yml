@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        v: ["first 512", "first 32", "browser 8", "browser 16", "browser 64"]
+        v: ["smoke", "last", "ls", "early"]
     env:
       GH_TOKEN: ${{ github.token }}
       V: ${{ matrix.v }}
@@ -26,14 +26,15 @@ jobs:
           wait
           sudo apt-get update -qq; sudo apt-get install -y -qq --no-install-recommends busybox-static cpio >/dev/null
           set -- $V
-          b=/bin/busybox; [ "$1" = first ] && b=p/demo-busybox/busybox
+          b=p/demo-busybox/busybox
           sed -i 's|^    shutil.copyfile(HERE / "init.sh", root / "init.sh")|&; shutil.copyfile(HERE.parents[1] / "demo-probe/d.sh", root / "d.sh")|' packaging/qemu-wasm/build.py
           chmod +x $b || true
           python3 packaging/qemu-wasm/build.py --kernel k/narf-frame --busybox $b --qemu p/demo-qemu --output site
           pip install -q playwright; python3 -m playwright install --with-deps chromium >/dev/null
-          if [ "$1" = first ]; then
-            timeout 1000 python3 demo-probe/first.py 6 $2 2>&1 | grep -v "GET /"
-            exit
-          fi
-          sed -i "s|(now - at) / 512|(now - at) / $2|" site/out.js; grep -c "(now - at) / $2" site/out.js
-          timeout 900 python3 packaging/qemu-wasm/probe/browser.py 2>&1 | grep -v "GET /"
+          case $V in
+          smoke) for i in 1 2 3; do timeout 300 python3 packaging/qemu-wasm/smoke.py --timeout 100 site 2>&1 | grep -v "GET /\|console:"; done ;;
+          last) timeout 1000 python3 demo-probe/first.py 5 512 'echo NARF-$((6*7)); uname -r' 7.0.0-narf 2>&1 | grep -v "GET /" ;;
+          ls) timeout 1000 python3 demo-probe/first.py 5 512 'ls /bin' uptime 2>&1 | grep -v "GET /" ;;
+          early) sed -i 's/wait_for_timeout(2000)/wait_for_timeout(10)/' demo-probe/first.py
+            timeout 1000 python3 demo-probe/first.py 5 512 'uname -r' 7.0.0-narf 2>&1 | grep -v "GET /" ;;
+          esac

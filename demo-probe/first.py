@@ -4,6 +4,7 @@ sys.path.insert(0, "packaging/qemu-wasm")
 from pathlib import Path
 from smoke import serve, expect, sync_playwright
 boots, divisor = int(sys.argv[1]), int(sys.argv[2])
+line, want = sys.argv[3:5] if len(sys.argv) > 3 else ("echo NARF-$((6*7)); uname -r; echo E-$((1+1))", "E-2")
 out = Path("site/out.js"); source = out.read_text()
 new = "at + Number(Atomics.load(Module.narfClock, 1)) + (now - at) / Number(Atomics.load(Module.narfClock, 2))"
 if "at + (now - at) / 512" in source:
@@ -21,13 +22,17 @@ with serve(Path("site")) as url, sync_playwright() as pw:
         rows = page.locator(".xterm-rows"); page.locator(".xterm-helper-textarea").focus()
         page.wait_for_timeout(2000)
         def seen(text, limit):
-            try: expect(rows).to_contain_text(text, timeout=limit * 1000); return True
-            except AssertionError: return False
+            end = time.monotonic() + limit
+            while time.monotonic() < end:
+                if text in rows.inner_text().rsplit(line, 1)[-1]: return True
+                page.wait_for_timeout(300)
+            return False
         def tail(what, n=2500): print(f"### {what}\n" + rows.inner_text()[-n:].strip() + "\n### end", flush=True)
         t = time.monotonic()
-        page.keyboard.type("echo NARF-$((6*7)); uname -r; echo E-$((1+1))", delay=55); page.keyboard.press("Enter")
-        if seen("E-2", 75):
-            print(f"### boot {boot}: ok {time.monotonic() - t:.1f} s", flush=True); page.close(); continue
+        before = rows.inner_text(); page.keyboard.type(line, delay=55); page.keyboard.press("Enter")
+        page.wait_for_timeout(200)
+        if seen(want, 75):
+            print(f"### boot {boot}: ok {time.monotonic() - t:.1f} s", flush=True); tail("screen", 200); page.close(); continue
         tail(f"boot {boot}: STUCK")
         page.keyboard.press("Control+z"); page.wait_for_timeout(15000); tail("after ^Z", 300)
         page.keyboard.type(". /d.sh", delay=100); page.keyboard.press("Enter")
@@ -35,7 +40,7 @@ with serve(Path("site")) as url, sync_playwright() as pw:
         print("### speed up, guest behind by", page.evaluate(SPEED, 4), "ms", flush=True)
         for i in range(8):
             page.wait_for_timeout(5000); tail(f"clock at 1/4 for {5 * (i + 1)} s", 300)
-            if "E-2" in rows.inner_text(): break
+            if want in rows.inner_text().rsplit(line, 1)[-1]: break
         if not got:
             page.keyboard.press("Control+c"); page.wait_for_timeout(3000); page.keyboard.type(". /d.sh", delay=100); page.keyboard.press("Enter")
             seen("DUMP-DONE", 60); tail("dump at 1/4", 6000)
