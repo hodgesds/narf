@@ -710,22 +710,6 @@ impl DirOps for IdmappedDir {
         self.inner.rename_to(old_name, new_dir, new_name, flags)
     }
 
-    fn rename_whiteout<'a>(
-        &'a self,
-        old_name: &'a str,
-        new_dir: &'a dyn DirOps,
-        new_name: &'a str,
-        noreplace: bool,
-        (uid, gid): (u32, u32),
-    ) -> FsFuture<'a, ()> {
-        Box::pin(async move {
-            let owner = self.map.owners_from(uid, gid)?;
-            self.inner
-                .rename_whiteout(old_name, new_dir, new_name, noreplace, owner)
-                .await
-        })
-    }
-
     fn link<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
         self.inner.link(old_name, new_name)
     }

@@ -9686,55 +9686,6 @@ pub fn set_rmdir_leaves_orphan(on: bool) {
     RMDIR_LEAVES_ORPHAN.store(on, core::sync::atomic::Ordering::Release);
 }
 
-/// What a rename does besides moving the name.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct RenameOpts {
-    /// `RENAME_NOREPLACE`: an existing new name is `AlreadyExists`.
-    pub noreplace: bool,
-    /// `RENAME_WHITEOUT`: the user and group of the whiteout that takes the
-    /// old name.
-    pub whiteout: Option<(u32, u32)>,
-}
-
-/// `new_whiteout_inode` and `btrfs_create_new_inode` for the directory `dir`,
-/// whose inode item, stamped for this rename, is `dir_item`: add the items of a
-/// new character device 0/0 called `name` to `edits`, all but its record in the
-/// `DIR_ITEM` of the name, which is returned.
-async fn add_whiteout<B: BlockDevice + 'static>(
-    vol: &BtrfsVolume<B>,
-    fs_root: u64,
-    (dir, dir_item): (u64, &[u8]),
-    name: &[u8],
-    gen: u64,
-    (uid, gid): (u32, u32),
-    edits: &mut Vec<Edit>,
-) -> Result<Vec<u8>, FsError> {
-    const S_IFCHR: u32 = 0o020000;
-    let ino = next_inode_number(vol, fs_root).await?;
-    let index = next_dir_index(vol, fs_root, dir).await?;
-    let (sec, nsec) = match wall_now() {
-        Some(now) => now,
-        None => (le64(dir_item, 136)? as i64, format::le32(dir_item, 144)?),
-    };
-    let mut inode = inode_item(gen, S_IFCHR, 0, 0, 1, uid, gid, 0, sec, nsec);
-    let flags = inherited_flags(le64(dir_item, INODE_ITEM_FLAGS)?, S_IFCHR);
-    inode[INODE_ITEM_FLAGS..INODE_ITEM_FLAGS + 8].copy_from_slice(&flags.to_le_bytes());
-    let entry = dir_item_body(ino, gen, format::FT_CHRDEV, name);
-    edits.push(Edit::Upsert(
-        BtrfsKey::new(ino, format::INODE_ITEM_KEY, 0),
-        inode,
-    ));
-    edits.push(Edit::Upsert(
-        BtrfsKey::new(ino, format::INODE_REF_KEY, dir),
-        inode_ref(index, name),
-    ));
-    edits.push(Edit::Upsert(
-        BtrfsKey::new(dir, format::DIR_INDEX_KEY, index),
-        entry.clone(),
-    ));
-    Ok(entry)
-}
-
 /// Report which step of [`rename_same_dir`] failed, then return the error
 /// unchanged. `FsError` carries no step context, so without this a racing
 /// rename that fails with `InvalidData` cannot say which `?` fired
@@ -9761,14 +9712,12 @@ fn rename_fail_step(step: &'static str, old_name: &str, new_name: &str, err: FsE
 /// same kind (dir↔dir / file↔file, else `InvalidData`); a directory target must
 /// be empty (`Busy`). Hardlinked file targets lose just the overwritten name,
 /// and xattrs are preserved or reclaimed with their inode. Colliding peer names
-/// and packed hardlink refs are preserved. `opts` holds the flags of
-/// renameat2(2).
+/// and packed hardlink refs are preserved.
 pub async fn rename_same_dir<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     parent_ino: u64,
     old_name: &str,
     new_name: &str,
-    opts: RenameOpts,
 ) -> Result<(), FsError> {
     let old_bytes = old_name.as_bytes();
     let new_bytes = new_name.as_bytes();
@@ -9840,11 +9789,6 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
         None => None,
     };
     if let Some(t) = target_entry {
-        // Asked again here, with both directories locked; also of a name of
-        // the same inode, as `do_renameat2` does.
-        if opts.noreplace {
-            return Err(FsError::AlreadyExists);
-        }
         // POSIX: renaming one hardlink over another name for the same inode is
         // successful and leaves both names untouched.
         if t.location.objectid == child_ino && t.location.item_type == format::INODE_ITEM_KEY {
@@ -9892,15 +9836,11 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
     let psize = le64(&pinode, 16)
         .map_err(|e| rename_fail_step("read_parent_size", old_name, new_name, e))?
         as i64;
-    let mut size_delta = if overwrite {
+    let size_delta = if overwrite {
         -2 * old_bytes.len() as i64
     } else {
         2 * (new_bytes.len() as i64 - old_bytes.len() as i64)
     };
-    if opts.whiteout.is_some() {
-        // The old name stays, for the whiteout.
-        size_delta += 2 * old_bytes.len() as i64;
-    }
     stamp_inode_update(&mut pinode, gen, true)
         .map_err(|e| rename_fail_step("stamp_parent_inode", old_name, new_name, e))?;
     pinode[16..24].copy_from_slice(&(psize + size_delta).max(0).to_le_bytes());
@@ -9921,25 +9861,16 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
     // Re-key the source into the new name at record granularity. Source and
     // destination can even be different names in the same collision bucket.
     let di = dir_item_body(child_ino, gen, ftype, new_bytes);
-    let mut edits = Vec::new();
-    let whiteout = match opts.whiteout {
-        Some(owner) => {
-            let dir = (parent_ino, pinode.as_slice());
-            let made = add_whiteout(vol, fs_root, dir, old_bytes, gen, owner, &mut edits).await;
-            Some(made.map_err(|e| rename_fail_step("add_whiteout", old_name, new_name, e))?)
-        }
-        None => None,
-    };
-    edits.extend([
+    let mut edits = alloc::vec![
         Edit::Upsert(BtrfsKey::new(parent_ino, format::INODE_ITEM_KEY, 0), pinode),
         Edit::Upsert(BtrfsKey::new(child_ino, format::INODE_ITEM_KEY, 0), cinode),
         Edit::Delete(BtrfsKey::new(parent_ino, format::DIR_INDEX_KEY, old_index)),
         Edit::Upsert(
             BtrfsKey::new(parent_ino, format::DIR_INDEX_KEY, new_index),
-            di.clone(),
+            di.clone()
         ),
         Edit::Upsert(ref_key, ref_remaining),
-    ]);
+    ];
     if old_di_key == new_di_key {
         let mut bucket = remove_dir_item(&old_di_body, old_name).map_err(|e| {
             rename_fail_step("remove_source_dir_item_same_bucket", old_name, new_name, e)
@@ -9951,18 +9882,10 @@ pub async fn rename_same_dir<B: BlockDevice + 'static>(
         }
         bucket = append_dir_item(Some(&bucket), new_name, &di)
             .map_err(|e| rename_fail_step("append_dir_item_same_bucket", old_name, new_name, e))?;
-        if let Some(whiteout) = &whiteout {
-            bucket = append_dir_item(Some(&bucket), old_name, whiteout)
-                .map_err(|e| rename_fail_step("append_whiteout", old_name, new_name, e))?;
-        }
         edits.push(Edit::Upsert(old_di_key, bucket));
     } else {
-        let mut old_bucket = remove_dir_item(&old_di_body, old_name)
+        let old_bucket = remove_dir_item(&old_di_body, old_name)
             .map_err(|e| rename_fail_step("remove_source_dir_item", old_name, new_name, e))?;
-        if let Some(whiteout) = &whiteout {
-            old_bucket = append_dir_item(Some(&old_bucket), old_name, whiteout)
-                .map_err(|e| rename_fail_step("append_whiteout", old_name, new_name, e))?;
-        }
         edits.push(if old_bucket.is_empty() {
             Edit::Delete(old_di_key)
         } else {
@@ -10076,15 +9999,13 @@ pub(crate) async fn is_live_ancestor<B: BlockDevice + 'static>(
 /// move into its own subtree (`InvalidData`); an overwrite target must match kind
 /// (`InvalidData`) and a directory target must be empty (`Busy`). Hardlinked
 /// files and xattrs follow the same preservation/reclamation rules as same-dir
-/// rename. Colliding peer names and packed hardlink refs are preserved. `opts`
-/// holds the flags of renameat2(2).
+/// rename. Colliding peer names and packed hardlink refs are preserved.
 pub async fn rename_cross_dir<B: BlockDevice + 'static>(
     vol: &BtrfsVolume<B>,
     old_parent: u64,
     new_parent: u64,
     old_name: &str,
     new_name: &str,
-    opts: RenameOpts,
 ) -> Result<(), FsError> {
     let old_bytes = old_name.as_bytes();
     let new_bytes = new_name.as_bytes();
@@ -10145,11 +10066,6 @@ pub async fn rename_cross_dir<B: BlockDevice + 'static>(
         None => None,
     };
     if let Some(t) = target_entry {
-        // Asked again here, with both directories locked; also of a name of
-        // the same inode, as `do_renameat2` does.
-        if opts.noreplace {
-            return Err(FsError::AlreadyExists);
-        }
         if t.location.objectid == child_ino && t.location.item_type == format::INODE_ITEM_KEY {
             return Ok(());
         }
@@ -10190,12 +10106,7 @@ pub async fn rename_cross_dir<B: BlockDevice + 'static>(
     )
     .await?
     .ok_or(FsError::NotFound)?;
-    let lost = if opts.whiteout.is_some() {
-        0 // the old name stays, for the whiteout
-    } else {
-        -2 * old_bytes.len() as i64
-    };
-    bumped_dir_inode(&mut old_pinode, lost)?;
+    bumped_dir_inode(&mut old_pinode, -2 * old_bytes.len() as i64)?;
     let mut new_pinode = btree::find_item(
         vol,
         fs_root,
@@ -10225,22 +10136,14 @@ pub async fn rename_cross_dir<B: BlockDevice + 'static>(
     // Re-key the source under the new parent at record granularity, retaining
     // collision peers in both parent buckets.
     let di = dir_item_body(child_ino, gen, ftype, new_bytes);
-    let mut edits = Vec::new();
-    let whiteout = match opts.whiteout {
-        Some(owner) => {
-            let dir = (old_parent, old_pinode.as_slice());
-            Some(add_whiteout(vol, fs_root, dir, old_bytes, gen, owner, &mut edits).await?)
-        }
-        None => None,
-    };
-    edits.extend([
+    let mut edits = alloc::vec![
         Edit::Upsert(
             BtrfsKey::new(old_parent, format::INODE_ITEM_KEY, 0),
-            old_pinode,
+            old_pinode
         ),
         Edit::Upsert(
             BtrfsKey::new(new_parent, format::INODE_ITEM_KEY, 0),
-            new_pinode,
+            new_pinode
         ),
         Edit::Upsert(BtrfsKey::new(child_ino, format::INODE_ITEM_KEY, 0), cinode),
         Edit::Delete(BtrfsKey::new(old_parent, format::DIR_INDEX_KEY, old_index)),
@@ -10251,14 +10154,11 @@ pub async fn rename_cross_dir<B: BlockDevice + 'static>(
         },
         Edit::Upsert(
             BtrfsKey::new(new_parent, format::DIR_INDEX_KEY, new_index),
-            di.clone(),
+            di.clone()
         ),
         Edit::Upsert(new_ref_key, new_ref_body),
-    ]);
-    let mut old_bucket = remove_dir_item(&old_di_body, old_name)?;
-    if let Some(whiteout) = &whiteout {
-        old_bucket = append_dir_item(Some(&old_bucket), old_name, whiteout)?;
-    }
+    ];
+    let old_bucket = remove_dir_item(&old_di_body, old_name)?;
     edits.push(if old_bucket.is_empty() {
         Edit::Delete(old_di_key)
     } else {

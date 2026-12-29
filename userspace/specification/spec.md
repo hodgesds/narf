@@ -2531,10 +2531,7 @@ the filesystem, which decides under its own lock. An `O_CREAT` open without
 `renameat2(RENAME_NOREPLACE)` hands the flag to the filesystem's `rename_to`,
 whose refusal (`AlreadyExists`, or `Busy` from memfs, overlayfs and FUSE) is
 `EEXIST`; a filesystem without flags keeps the walk's check and a plain
-rename. `RENAME_WHITEOUT` goes to `rename_whiteout`, with the owner that a file
-made in the old directory has, and is `EINVAL` where the filesystem has none.
-Making a whiteout, by a rename or by `mknod(2)` of the character device 0/0,
-takes no CAP_MKNOD, and in a Landlock domain `LANDLOCK_ACCESS_FS_MAKE_REG`. `newfstatat(2)`
+rename. `newfstatat(2)`
 distinguishes `EFAULT`, `ENOENT`, `EBADF`,
 `ENOTDIR`, and invalid flag `EINVAL`.
 `execve(2)`/`execveat(2)` reject directory images (including the installed-root

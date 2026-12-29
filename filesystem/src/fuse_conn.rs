@@ -4885,20 +4885,6 @@ impl DirOps for FuseDir {
         })
     }
 
-    /// The server makes the whiteout, for the user in the request's header.
-    fn rename_whiteout<'a>(
-        &'a self,
-        old_name: &'a str,
-        new_dir: &'a dyn DirOps,
-        new_name: &'a str,
-        noreplace: bool,
-        _owner: (u32, u32),
-    ) -> FsFuture<'a, ()> {
-        const RENAME_WHITEOUT: u32 = 4;
-        let flags = RENAME_WHITEOUT | u32::from(noreplace);
-        self.rename_to(old_name, new_dir, new_name, flags)
-    }
-
     fn link<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {
         Box::pin(async move {
             let old = self.find(old_name).await?;

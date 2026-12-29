@@ -31,9 +31,7 @@ use narf_filesystem::{FsError, NewDirAttrs};
 
 use super::dir::{check_dir_entry, ftype, rec_len_from_disk, splice};
 use super::htree::{self, DxRoot};
-use super::inode::{
-    Inode, InodeTime, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK,
-};
+use super::inode::{Inode, S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFLNK, S_IFMT, S_IFREG, S_IFSOCK};
 use super::metadata_csum;
 use super::node::Ext2Node;
 use super::superblock::compat;
@@ -57,15 +55,6 @@ fn ftype_for_mode(mode: u16) -> u8 {
 /// it, as the fake one of a `dx_node` does.
 fn first_record_fills(block: &[u8]) -> bool {
     rec_len_from_disk([block[4], block[5]]) as usize == block.len()
-}
-
-/// What a rename does besides moving the name.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct RenameOpts {
-    /// `RENAME_NOREPLACE`.
-    pub(crate) noreplace: bool,
-    /// `RENAME_WHITEOUT`: the user and group of the whiteout.
-    pub(crate) whiteout: Option<(u32, u32)>,
 }
 
 /// `EXT4_LINK_MAX`.
@@ -1729,81 +1718,25 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         new_name: &[u8],
         noreplace: bool,
     ) -> Result<(), FsError> {
-        let opts = RenameOpts {
-            noreplace,
-            whiteout: None,
-        };
-        self.dir_rename_with(
-            (old_parent_inode_no, old_name),
-            (new_parent_inode_no, new_name),
-            opts,
-        )
+        self.retry_alloc(|| {
+            self.try_dir_rename(
+                old_parent_inode_no,
+                old_name,
+                new_parent_inode_no,
+                new_name,
+                noreplace,
+            )
+        })
         .await
-    }
-
-    /// [`Self::dir_rename`] with every flag of [`RenameOpts`]. Each name comes
-    /// with the inode number of its directory.
-    pub(crate) async fn dir_rename_with(
-        &self,
-        old: (u32, &[u8]),
-        new: (u32, &[u8]),
-        opts: RenameOpts,
-    ) -> Result<(), FsError> {
-        self.retry_alloc(|| self.try_dir_rename(old, new, opts))
-            .await
-    }
-
-    /// `ext4_whiteout_for_rename`: a whiteout `owner`'s, in the directory
-    /// `parent`, which no name leads to yet.
-    async fn new_whiteout(
-        &self,
-        parent: &Inode,
-        owner: (u32, u32),
-        now: InodeTime,
-    ) -> Result<u32, FsError> {
-        let ino = self.alloc_inode().await?;
-        let mut inode = Inode::new_whiteout();
-        (inode.uid, inode.gid) = owner;
-        inode.set_atime(now);
-        inode.touch_ctime_mtime(now);
-        self.stamp_new_inode(&mut inode, parent, now);
-        if let Err(error) = self.write_new_inode(ino, &inode).await {
-            let _ = self.abort_inode_allocation(ino).await;
-            return Err(error);
-        }
-        Ok(ino)
-    }
-
-    /// Leave `whiteout` under `name`, whose inode `moved` has another name by
-    /// now. If that fails the name goes back to `moved` (`ext4_resetent`) and
-    /// the whiteout goes. A name that cannot be written back may be of either
-    /// on disk, so both inodes stay.
-    async fn leave_whiteout(
-        &self,
-        dir_no: u32,
-        dir: &Inode,
-        name: &[u8],
-        whiteout: u32,
-        moved: (u32, u16),
-    ) -> Result<(), FsError> {
-        let left = self.dir_setent(dir_no, dir, name, whiteout, S_IFCHR).await;
-        if left.is_err() {
-            let (ino, mode) = moved;
-            if self.dir_setent(dir_no, dir, name, ino, mode).await.is_ok() {
-                self.discard_new_inode(whiteout, None).await;
-            }
-        }
-        left
     }
 
     async fn try_dir_rename(
         &self,
-        (old_parent_inode_no, old_name): (u32, &[u8]),
-        (new_parent_inode_no, new_name): (u32, &[u8]),
-        RenameOpts {
-            noreplace,
-            whiteout,
-        }: RenameOpts,
+        old_parent_inode_no: u32,
+        old_name: &[u8],
+        new_parent_inode_no: u32,
+        new_name: &[u8],
+        noreplace: bool,
     ) -> Result<(), FsError> {
         let _update = self.lock_inode_updates().await?;
         let now = self.current_time();
@@ -1887,12 +1820,6 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
             Err(error) => return Err(error),
         };
 
-        // "Do this before adding a new entry": what can run out runs out here.
-        let whiteout = match whiteout {
-            Some(owner) => Some(self.new_whiteout(&old_parent, owner, now).await?),
-            None => None,
-        };
-
         // Count the new name before it exists (#3586): between the
         // insert below and the old name's deletion the inode has two
         // names, and an I/O error (or a non-journaled crash) in that
@@ -1901,12 +1828,7 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         // next unlink. Rolled back if the insert itself fails.
         target.links_count = target.links_count.saturating_add(1);
         target.touch_ctime(now);
-        if let Err(error) = self.write_inode(target_ino, &target).await {
-            if let Some(whiteout) = whiteout {
-                self.discard_new_inode(whiteout, None).await;
-            }
-            return Err(error);
-        }
+        self.write_inode(target_ino, &target).await?;
         // The new name: the victim's dirent repointed in place
         // (`ext4_setent`), so the name exists throughout and a crash leaves
         // it naming the old inode or the new one; or a new dirent.
@@ -1933,23 +1855,14 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
         if let Err(error) = inserted {
             target.links_count = target.links_count.saturating_sub(1);
             let _ = self.write_inode(target_ino, &target).await;
-            if let Some(whiteout) = whiteout {
-                self.discard_new_inode(whiteout, None).await;
-            }
             return Err(error);
         }
-        // Then the old name goes, or gets the whiteout. Re-read: the insert
-        // may have changed the directory (old == new), and the write funnel
-        // kept the cached inode identical to what it wrote.
+        // Then the old name goes. Re-read: the insert may have changed the
+        // directory (old == new), and the write funnel kept the cached
+        // inode identical to what it wrote.
         let mut old_parent = self.authoritative_inode(old_parent_inode_no).await?;
-        if let Some(whiteout) = whiteout {
-            let moved = (target_ino, target.mode);
-            self.leave_whiteout(old_parent_inode_no, &old_parent, old_name, whiteout, moved)
-                .await?;
-        } else {
-            self.dir_delete(old_parent_inode_no, &mut old_parent, old_name)
-                .await?;
-        }
+        self.dir_delete(old_parent_inode_no, &mut old_parent, old_name)
+            .await?;
         // The old name is gone: drop the count taken for the new one.
         // A failure here leaves the count one high, the safe side.
         target.links_count = target.links_count.saturating_sub(1);
