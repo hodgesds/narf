@@ -2500,14 +2500,13 @@ fn smoke_asid_rollover_bumps_generation() -> TestResult {
 }
 kernel_test_in!("memory/asid_alloc", smoke_asid_rollover_bumps_generation);
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 fn smoke_process_contexts_are_unique_and_retired_before_reuse() -> TestResult {
     use crate::asid_alloc::{
         allocate_process_context, process_context_live_for_test, release_process_context,
         N_DOMAINS, TAG_RESERVED,
     };
 
-    #[cfg(target_arch = "x86_64")]
     if !narf_arch::x86_64::pcid::process_pcid_ready() {
         return if allocate_process_context().tag == TAG_RESERVED {
             TestResult::Pass
@@ -2539,7 +2538,7 @@ fn smoke_process_contexts_are_unique_and_retired_before_reuse() -> TestResult {
     release_process_context(second);
     TestResult::Pass
 }
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 kernel_test_in!(
     "memory/asid_alloc",
     smoke_process_contexts_are_unique_and_retired_before_reuse

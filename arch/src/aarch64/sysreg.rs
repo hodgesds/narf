@@ -643,26 +643,3 @@ pub fn read_ttbr0_asid() -> u16 {
     }
     ((v >> 48) & 0xFFFF) as u16
 }
-
-/// Write `TTBR0_EL1` with `(root_phys, asid)`. The root phys is
-/// kept in BADDR (bits[47:1]); the ASID lives in bits[63:48].
-///
-/// # Safety
-/// EL1; `root_phys` is a valid translation-table base; `asid` ≤
-/// the architectural max.
-#[inline]
-pub unsafe fn write_ttbr0_el1_with_asid(root_phys: u64, asid: u16) {
-    compiler_fence(Ordering::SeqCst);
-    let v = (root_phys & 0x0000_FFFF_FFFF_FFFE) | ((asid as u64) << 48);
-    // SAFETY: caller-asserted EL1 + valid root.
-    unsafe {
-        asm!(
-            "msr ttbr0_el1, {v}",
-            "dsb ish",
-            "isb",
-            v = in(reg) v,
-            options(nostack, preserves_flags),
-        );
-    }
-    compiler_fence(Ordering::SeqCst);
-}

@@ -197,7 +197,7 @@ fn smoke_freezer_holds_a_running_user_task() -> TestResult {
     let original_root = unsafe { narf_arch::x86_64::cr::read_cr3() };
     // SAFETY: as above, at EL1.
     #[cfg(target_arch = "aarch64")]
-    let original_root = unsafe { narf_arch::aarch64::sysreg::read_ttbr0_el1() };
+    let original_root = unsafe { narf_memory::aarch64::context::save() };
     narf_userspace::syscall::__test_clear_global();
     narf_userspace::user_task::__test_clear_hooks();
     narf_userspace::user_task::__test_clear_execve_hook();
@@ -247,7 +247,7 @@ fn smoke_freezer_holds_a_running_user_task() -> TestResult {
     // SAFETY: as above.
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        narf_memory::aarch64::paging::load_ttbr0_el1(original_root);
+        narf_memory::aarch64::context::restore(original_root);
     }
     // A failure must not leave the system frozen for the tests after it.
     freezer::thaw_processes();

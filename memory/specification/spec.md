@@ -1438,8 +1438,9 @@ pub struct StackGrowthLimits {
 }
 
 impl AddressSpace {
-    /// Allocate an architecture user root and reserve one lifetime process
-    /// PCID/ASID when the architecture pool and boot capability gate permit.
+    /// Allocate an architecture user root and, on x86_64, reserve one lifetime
+    /// process PCID when the pool and boot capability gate permit. On aarch64 it
+    /// gets an ASID when it is first activated.
     /// The MAX_CPUS demand-claim fast table is fallibly preallocated before
     /// the root; metadata exhaustion returns `OutOfRange` (Linux `ENOMEM`)
     /// without stranding a page-table frame.
@@ -1462,7 +1463,8 @@ impl AddressSpace {
     pub const COMPAT32_MMAP_BASE: u64;       // PAGE_ALIGN(TASK_SIZE_32 / 3)
     pub const COMPAT32_MMAP_WINDOW_TOP: u64; // below the 8 MiB stack reservation
     pub const COMPAT32_MMAP_MIN_ADDR: u64;   // default vm.mmap_min_addr, 64 KiB
-    /// Lifetime process PCID/ASID, or zero for the flushing fallback.
+    /// Lifetime process PCID, or zero for the flushing fallback. On aarch64 the
+    /// ASID of now, which a later activation can change, or zero before the first.
     pub fn translation_tag(&self) -> u16;
     /// Stable, never-reused identity of this address-space incarnation.
     /// Const-created empty address spaces allocate it lazily on first use.
@@ -3704,13 +3706,13 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   switches directly for a different user MM, and restores the incoming TTBR0
   before a kernel task, maintenance, idle, or return. It keeps an
   `Arc<AddressSpace>` alive until after every hardware-root transition. Each
-  live process root receives a unique ASID from the hardware-supported
-  namespace after tags 1..=16, which remain reserved for domain roots. A switch
-  to a nonzero lifetime tag does not flush; final `AddressSpace` teardown
-  broadcasts `TLBI ASIDE1IS` before making that tag reusable. Pool exhaustion
-  falls back safely to ASID 0 with a local full invalidation on every
-  distinct-root switch.
-- Final-owner teardown retires a nonzero lifetime ASID before releasing data
+  process root that a CPU loads has an ASID of its own from the hardware-supported
+  namespace after tags 1..=16, which remain reserved for domain roots. When all are
+  given out, a new generation begins as in Linux: what CPUs run keeps its ASID, the
+  others are free, and each CPU invalidates its TLB once before it loads the next
+  process root (`aarch64::context`, `asid-pcid-isolation.md` §2.2). A switch does not
+  flush otherwise.
+- Final-owner teardown broadcasts `TLBI ASIDE1IS` for its ASID before releasing data
   backing or translation tables. It then clears all valid L0 descriptors under
   the root mutation shard, drops the shard, reports present L3 Page descriptors
   for rmap retirement, and returns translation-table frames in bounded

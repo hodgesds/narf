@@ -62,7 +62,6 @@ pub unsafe fn drop_boot_identity_map() {
             options(nostack, preserves_flags)
         );
     }
-    super::paging::set_kernel_low_root(root);
 }
 
 /// # Safety

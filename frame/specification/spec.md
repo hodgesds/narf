@@ -183,7 +183,7 @@ conservative disabled table. On aarch64 `boot.S` (BSP) and `smp_entry.S` (each A
 0..=2 are unchanged and 3/4 add Normal-NC and Device-nGnRnE. Both also set
 `TCR_EL1.AS`, so that all bits of a 16-bit ASID count, and invalidate the CPU's TLB before
 the MMU is turned on (Linux `__cpu_setup`). An AP whose ASIDs have fewer bits than the
-BSP's does not come online.
+BSP's, or for which no ASID is left, does not come online.
 Before allocator donation, BSP initialization separately registers usable,
 kernel-image and ACPI reclaimable/NVS RAM for cache-alias checks. Generic
 Reserved ranges remain ambiguous and are not treated as RAM. Early and late

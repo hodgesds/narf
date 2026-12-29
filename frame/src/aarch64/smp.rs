@@ -407,12 +407,9 @@ pub extern "C" fn _ap_start_rust(logical_id: u64) -> ! {
         narf_arch::halt_forever();
     }
 
-    // Linux `verify_cpu_asid_bits`: this CPU would take two address spaces for one.
-    if !narf_memory::asid_alloc::current_cpu_has_asid_bits() {
-        let _ = writeln!(
-            Writer,
-            "  smp: AP {logical_id}: smaller ASID size than boot CPU"
-        );
+    // Linux `verify_cpu_asid_bits`: this CPU could take two address spaces for one.
+    if let Err(why) = narf_memory::aarch64::context::verify_cpu(logical_id as usize) {
+        let _ = writeln!(Writer, "  smp: AP {logical_id}: {why}");
         narf_arch::halt_forever();
     }
 

@@ -77,5 +77,5 @@ pub unsafe fn init_traps() {
     }
     // SAFETY: EL1 on the boot CPU, before any user task.
     unsafe { narf_arch::aarch64::el0_access::init_current_cpu() };
-    narf_memory::asid_alloc::record_boot_asid_bits();
+    narf_memory::aarch64::context::init();
 }

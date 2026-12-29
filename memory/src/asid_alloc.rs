@@ -6,10 +6,11 @@
 //!
 //! Spec: `memory/specification/asid-pcid-isolation.md` §2.
 //!
-//! Generation-tagged mapping from `DomainId` to a hardware tag, plus
-//! lifetime-scoped process context tags. Domain and process partitions are
-//! disjoint; a process tag is not reusable until a system-wide tag
-//! invalidation completes.
+//! Generation-tagged mapping from `DomainId` to a hardware tag, plus, on
+//! x86_64, lifetime-scoped process context tags: one is not reusable until a
+//! system-wide tag invalidation completes. Domain and process partitions are
+//! disjoint. The ASIDs of processes on aarch64 roll over instead, see
+//! `crate::aarch64::context`.
 
 #![allow(dead_code)]
 
@@ -44,34 +45,6 @@ impl DomainTag {
 #[cfg(target_arch = "x86_64")]
 const MAX_TAG: u16 = 0xFFF; // 12-bit PCID
 
-/// `asid_bits` (`arch/arm64/mm/context.c`): how many bits an ASID has on the boot
-/// CPU, and so on every CPU. 0 before [`record_boot_asid_bits`].
-#[cfg(target_arch = "aarch64")]
-static ASID_BITS: AtomicU8 = AtomicU8::new(0);
-
-/// Settle how wide ASIDs are. The boot CPU calls it before any other CPU starts and
-/// before the first address space.
-#[cfg(target_arch = "aarch64")]
-pub fn record_boot_asid_bits() {
-    ASID_BITS.store(narf_arch::aarch64::sysreg::asid_bits(), Ordering::Release);
-}
-
-/// `verify_cpu_asid_bits`: whether this CPU tells apart all the ASIDs that are given
-/// out. One that has fewer bits than the boot CPU must not come online.
-#[cfg(target_arch = "aarch64")]
-pub fn current_cpu_has_asid_bits() -> bool {
-    narf_arch::aarch64::sysreg::asid_bits() >= ASID_BITS.load(Ordering::Acquire)
-}
-
-#[cfg(target_arch = "aarch64")]
-fn max_tag_runtime() -> u16 {
-    let bits = match ASID_BITS.load(Ordering::Acquire) {
-        0 => narf_arch::aarch64::sysreg::asid_bits(),
-        bits => bits,
-    };
-    u16::MAX >> (16 - u32::from(bits))
-}
-
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const MAX_TAG: u16 = 0xFF;
 
@@ -101,16 +74,14 @@ static NEXT_TAG: AtomicU16 = AtomicU16::new(1);
 pub(crate) const PROCESS_CONTEXT_FIRST: u16 = N_DOMAINS as u16 + 1;
 #[cfg(target_arch = "x86_64")]
 const PROCESS_CONTEXT_BITMAP_WORDS: usize = 64; // complete 12-bit PCID namespace
-#[cfg(target_arch = "aarch64")]
-const PROCESS_CONTEXT_BITMAP_WORDS: usize = 1024; // complete 16-bit ASID namespace
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 struct ProcessContextState {
     used: [u64; PROCESS_CONTEXT_BITMAP_WORDS],
     cursor: u16,
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 impl ProcessContextState {
     const fn new() -> Self {
         Self {
@@ -120,14 +91,14 @@ impl ProcessContextState {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 static PROCESS_CONTEXTS: IrqSafeSpinLock<ProcessContextState> =
     IrqSafeSpinLock::new(ProcessContextState::new());
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 static PROCESS_CONTEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Initialise the allocator once, before any tagged address space is created.
-/// Later calls are no-ops so they cannot reset live process-ASID ownership.
+/// Later calls are no-ops so they cannot reset live process-tag ownership.
 pub fn allocator_init() {
     match INIT_STATE.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
         Ok(_) => {
@@ -160,11 +131,10 @@ fn reset_domain_state() {
 
 fn reset_all_state() {
     reset_domain_state();
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
     {
         // Reset in place: assigning a fresh ProcessContextState
-        // builds its 8 KiB aarch64 bitmap (1024 words) as a stack
-        // temporary first, which alone busts the frame budget.
+        // builds its bitmap as a stack temporary first.
         let mut contexts = PROCESS_CONTEXTS.lock();
         contexts.used.fill(0);
         contexts.cursor = PROCESS_CONTEXT_FIRST;
@@ -181,11 +151,6 @@ pub fn current_generation() -> u64 {
 #[cfg(target_arch = "x86_64")]
 fn arch_max_tag() -> u16 {
     MAX_TAG
-}
-
-#[cfg(target_arch = "aarch64")]
-fn arch_max_tag() -> u16 {
-    max_tag_runtime()
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -283,16 +248,15 @@ pub fn rollover_now() {
     }
 }
 
-/// Allocate one lifetime-scoped PCID/ASID for a process address space.
+/// Allocate one lifetime-scoped PCID for a process address space.
 ///
 /// Tags 1..=16 are permanently reserved for domain roots. A process tag is
 /// removed from the bitmap only after [`release_process_context`] has invalidated
 /// it across every CPU that may retain the context. Exhaustion returns tag 0,
 /// whose caller must use the architecture's flushing switch path.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn allocate_process_context() -> DomainTag {
     allocator_init();
-    #[cfg(target_arch = "x86_64")]
     if !narf_arch::x86_64::pcid::process_pcid_ready() {
         return DomainTag::RESERVED;
     }
@@ -321,32 +285,25 @@ pub(crate) fn allocate_process_context() -> DomainTag {
     DomainTag::RESERVED
 }
 
-/// Retire a process PCID/ASID and make it available for safe reuse.
+/// Retire a process PCID and make it available for safe reuse.
 ///
 /// The caller must prove that no CPU can still execute the owning address
 /// space. `AddressSpace::drop` provides that proof through last-`Arc`
 /// ownership. Invalidation happens before the bitmap bit is cleared, so an
 /// allocator cannot reissue the tag while stale translations remain.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn release_process_context(context: DomainTag) {
     if context.tag < PROCESS_CONTEXT_FIRST || context.tag > arch_max_tag() {
         return;
     }
-    #[cfg(target_arch = "x86_64")]
     crate::tlb_shootdown::shootdown(crate::tlb_shootdown::ShootdownRequest::for_tag(context.tag));
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: the tag was allocated from the architectural ASID range and
-        // the last AddressSpace owner guarantees it can no longer be repopulated.
-        unsafe { narf_arch::aarch64::sysreg::tlbi_asid_inner_shareable(context.tag) };
-    }
     let mut state = PROCESS_CONTEXTS.lock();
     let word = context.tag as usize / 64;
     let bit = 1u64 << (context.tag as usize % 64);
     state.used[word] &= !bit;
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 pub(crate) fn process_context_live_for_test(tag: u16) -> bool {
     if tag < PROCESS_CONTEXT_FIRST || tag > arch_max_tag() {
         return false;
@@ -386,7 +343,7 @@ pub fn invalidate_tag(domain: DomainId) {
 #[doc(hidden)]
 pub fn __reset_for_test() {
     // Domain-allocation tests may run while another test-owned AddressSpace is
-    // still retained by a scheduler/global registry. Never reset process-ASID
+    // still retained by a scheduler/global registry. Never reset process-tag
     // ownership here: doing so could reissue a live tag without retirement.
     reset_domain_state();
     INIT_STATE.store(2, Ordering::Release);

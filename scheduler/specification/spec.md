@@ -2581,9 +2581,11 @@ contract.
   address space has a user; a kernel task, an address space with no user left,
   or return to the caller restores the incoming root before proceeding. A CPU
   never has a user root loaded that `tlb_shootdown` does not record for it, and
-  never runs a kernel task on a user root. Lifetime-scoped x86 PCIDs and aarch64 ASIDs
-  make nonzero-tag user switches non-flushing; a tag is not reused until the
-  memory subsystem completes a system-wide invalidation. A poll-time address-space
+  never runs a kernel task on a user root. Lifetime-scoped x86 PCIDs and the ASIDs of an
+  aarch64 generation make nonzero-tag user switches non-flushing; a PCID is not reused
+  until the memory subsystem completes a system-wide invalidation, and an ASID not before
+  a rollover, after which each CPU invalidates its TLB. An incoming process root is
+  restored with an ASID that is its own at that time. A poll-time address-space
   replacement is reconciled before either root owner is dropped and forces a
   restore rather than carrying stale same-MM identity into the next dispatch.
 - **A task resumes on the address space it last ran on, whatever path switches
