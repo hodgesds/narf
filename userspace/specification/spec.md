@@ -1029,7 +1029,9 @@ relocation transfers kept backing and resident leaves, leaves a grown tail
 lazy, and releases a truncated tail only after source invalidation. DONTUNMAP
 and legacy duplication instead
 keep the backing owned by both VMAs; resident leaves move for DONTUNMAP and
-clone for duplication. File-demand slices and SysV attachment/nattch state are
+clone for duplication. Pages of shared memory (tmpfs, memfd, SysV, shared
+anonymous) go to the destination of a DONTUNMAP, and the source gets them from
+the file again. File-demand slices and SysV attachment/nattch state are
 fallibly prepared and published atomically with every memory outcome,
 including fixed target retirement and a later source-tail shrink on failure.
 Huge, swapped, and cross-Region shared moves still fail explicitly.
@@ -2168,7 +2170,10 @@ so a first concurrent attach cannot race an unaccounted unmap. `munmap(2)`,
 `MREMAP_FIXED` destination replacement update `shm_nattch`; a
 later `shmdt(2)` removes every surviving VMA fragment belonging to the selected
 logical attachment. Fork duplicates each inherited attachment and its count,
-whereas `CLONE_VM` processes share one mm-level attachment; exec and final
+in the VMA transaction that copies the mappings (`fork_address_space_shm`), since
+the child finds the segment's pages through its attachments; `shmat` publishes the
+mapping and the attachment in one such transaction.
+`CLONE_VM` processes share one mm-level attachment; exec and final
 process exit close the old address space's attachments. Segment backing belongs
 to the IPC object rather than its creator process. A segment has a
 creator until that task exits (`shm_creator`): writing 1 to
@@ -3194,8 +3199,8 @@ before it changed; the check and the change run under the VMA transaction.
 every live address-space alias on every CPU, copying the page and rebinding
 the aliases under one transaction, and committing the shared-object backing
 last. It moves nothing and reports `-EBUSY` when the registry counts a mapping
-that no live address space holds, such as that of a fork's child without a
-task yet. Device/DMA shared mappings remain
+that no live address space holds, such as that of a fault which is about to map
+the page. Device/DMA shared mappings remain
 non-migratable without an owner-specific quiesce protocol.
 Removing a shared-memory handle rejects new attachments immediately but keeps
 each already-mapped backing page registered and movable until its final

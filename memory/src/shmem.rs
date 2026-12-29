@@ -329,8 +329,8 @@ pub(crate) fn is_counted(phys: PhysAddr) -> bool {
         && cow::frame_memcg_word(phys) & SHMEM_COUNTED != 0
 }
 
-/// Another mapping has the page at `phys` too, as after a `fork`. `false` if it is none of
-/// this module's.
+/// Another mapping has the page at `phys` too, as when `mremap` duplicates one. `false` if it
+/// is none of this module's.
 pub fn retain_mapping(phys: u64) -> bool {
     let phys = PhysAddr::new(phys);
     let counted = is_counted(phys);

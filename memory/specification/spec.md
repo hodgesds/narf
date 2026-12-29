@@ -1849,7 +1849,9 @@ impl AddressSpace {
     /// Duplicate region ownership for fork-style COW. Present parent leaves
     /// whose frames become newly shared are write-protected before return.
     /// Ordinary child leaves may remain absent and fault in from retained
-    /// Region backing; huge mappings are copied and installed eagerly.
+    /// Region backing; huge mappings are copied and installed eagerly. A mapping
+    /// of shared memory (SHMEM or SYSV_SHM, with FILE_DEMAND) has no backing in
+    /// the child: each page comes from the file with its first fault there.
     pub unsafe fn clone_for_fork(&self) -> Result<Self, AddressSpaceError>;
     /// What a memory cgroup is charged at least for that copy; `fork` has as much
     /// ready before (`kmem::charge_first`).
@@ -1966,7 +1968,8 @@ impl AddressSpace {
     /// releases private pages as MADV_DONTNEED does; a SHARED page keeps its
     /// borrowed frame but loses its leaf and its rmap owner, and no installer
     /// (fault repair, `materialize`, mprotect, mremap) maps it until the marker
-    /// is removed. No page is mapped under a marker once install returned: with
+    /// is removed. Of shared memory the region lets go of the frame too, and the
+    /// next fault finds the page in its file. No page is mapped under a marker once install returned: with
     /// the markers it cancels the demand claims of their pages, and it holds the
     /// VMA transaction, with swap batches kept out, until the last page is gone.
     /// Its caller holds no spinlock.
@@ -4052,8 +4055,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   reclaim marks it under the file's lock; from then on nobody gets it to map it or to write
   to it. It unmaps the page from every address space that the reverse map names, with the
   translations retired on every CPU, and goes on only if the file and reclaim alone have a
-  reference and there is no pin. So a mapping that has the page without an owner keeps it
-  in memory: that of a fork child which has not touched it, or one with a guard marker there. Then it writes the frame, and puts the entry of the slot in
+  reference and there is no pin. So no mapping may have a page of shared memory without an
+  owner (`shmem_on_demand`): a fork child gets none until it touches it, a mapping lets go of
+  what is behind a guard marker, and `MREMAP_DONTUNMAP` leaves none at the source. Then it writes the frame, and puts the entry of the slot in
   the page's place, unless somebody asked for the page meanwhile, who then has it back. A
   store through any mapping is therefore in the frame before that is written. A mapping
   that has the page locked, a pin, and a use since the last look keep the page. Reading

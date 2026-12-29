@@ -49,8 +49,8 @@ pub(crate) fn migrate_registry_shared_page(
 
 /// Give the registry's page `old` the fresh frame `new`, in every one of
 /// `spaces`, and free `old`. `Pinned` (`-EBUSY`) when someone else has the page
-/// too: a mapping in an address space outside `spaces`, which a fork's child
-/// is until its task exists, or a pin. `new` is freed on failure.
+/// too: a mapping in an address space outside `spaces`, a fault that is about
+/// to map it, or a pin. `new` is freed on failure.
 ///
 /// The caller holds [`narf_memory::with_shared_mapping_transaction`], under
 /// which every mapping reference changes.

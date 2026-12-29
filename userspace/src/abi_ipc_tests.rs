@@ -5044,8 +5044,9 @@ kernel_test_in!("syscall_abi/shmat", smoke_abi_ipc_segment_keeps_its_policy);
 
 /// `folio_migrate_mapping` refuses a page with more references than the
 /// mappings it is about to move: `move_pages` leaves a segment's page alone
-/// while a fork's child that has no task yet maps it. With every mapping at
-/// hand the page moves, for all of them, with its contents and its references.
+/// while a mapping that it does not know has it. With every mapping at hand the
+/// page moves, for all of them, with its contents and its references. A fork's
+/// child that has not touched the page is not among them.
 fn smoke_abi_ipc_shm_page_moves_only_with_every_mapping() -> TestResult {
     use narf_memory::AddressSpaceError;
 
@@ -5086,8 +5087,12 @@ fn smoke_abi_ipc_shm_page_moves_only_with_every_mapping() -> TestResult {
                 // SAFETY: the parent has a live root; the test owns the child.
                 let child = unsafe { parent.clone_for_fork() }.map_err(|_| "fork failed")?;
                 let child = Arc::new(child);
+                if (vtable.frame_refs)(old) != 1 || backing(&child) != Some(0) {
+                    return Err("a fork gave the child a page that it did not touch");
+                }
+                touch(&child, base)?;
                 if (vtable.frame_refs)(old) != 2 {
-                    return Err("a fork did not take a reference to the segment's page");
+                    return Err("the child's fault did not take a reference to the page");
                 }
                 if move_page(&[Arc::clone(parent)]) != Err(AddressSpaceError::Pinned) {
                     return Err("a page moved away from under a mapping");
@@ -5127,6 +5132,59 @@ fn smoke_abi_ipc_shm_page_moves_only_with_every_mapping() -> TestResult {
 kernel_test_in!(
     "syscall_abi/shmat",
     smoke_abi_ipc_shm_page_moves_only_with_every_mapping
+);
+
+/// `dup_mmap` -> `shm_open`: a fork's child has the attachments of its parent from when it has
+/// the mappings. So the segment stays for it, contents and all, when a thread of the parent
+/// detaches and removes it before the child has touched a page, and goes with the child.
+fn smoke_abi_ipc_shm_child_keeps_a_detached_segment() -> TestResult {
+    const STAMP: u8 = 0x6B;
+    with_setup(|| {
+        with_ipc_shm_as(|parent| {
+            let vtable = crate::handlers::shmem_vtable().ok_or("setup: no shmem registry")?;
+            let id = call(Syscall::Shmget.raw(), a2(0, 2 * 4096, IPC_CREAT | 0o600))
+                .filter(|id| *id > 0)
+                .ok_or("setup: shmget failed")? as u64;
+            let base = call(Syscall::Shmat.raw(), a2(id, 0, 0))
+                .filter(|base| *base > 0)
+                .map(|base| base as u64);
+            let backing = |space: &AddressSpace| {
+                let base = base.map(VirtAddr::new)?;
+                let (_, phys) = space.page_backing(base)?;
+                (phys.raw() != 0).then_some(phys)
+            };
+            let forked = (|| {
+                touch(parent, base.ok_or("setup: shmat failed")?)?;
+                let phys = backing(parent).ok_or("the attachment has no page")?;
+                // SAFETY: the segment's own page, which nothing else uses.
+                unsafe { phys.kernel_mut_ptr::<u8>().write_volatile(STAMP) };
+                // SAFETY: the parent has a live root; the test owns the child.
+                let child = unsafe { parent.clone_for_fork() }.map_err(|_| "fork failed")?;
+                Ok::<_, &'static str>((child, phys))
+            })();
+            let detached = call(Syscall::Shmdt.raw(), a0(base.unwrap_or(0)));
+            let removed = call(Syscall::Shmctl.raw(), a2(id, IPC_RMID, 0));
+            let (child, phys) = forked?;
+            if detached != Some(0) || removed != Some(0) {
+                return Err("the parent could not let go of the segment");
+            }
+            touch(&child, base.unwrap_or(0))?;
+            // SAFETY: the child's mapping has the page.
+            let seen = unsafe { phys.kernel_ptr::<u8>().read_volatile() };
+            if backing(&child) != Some(phys) || seen != STAMP {
+                return Err("the child has another page than the parent had");
+            }
+            drop(child);
+            if (vtable.owns_frame)(phys.raw()) {
+                return Err("the segment outlived its last attachment");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi/shmat",
+    smoke_abi_ipc_shm_child_keeps_a_detached_segment
 );
 
 /// A segment has no page until one is touched (`shm_fault`). Then every attachment gets that
