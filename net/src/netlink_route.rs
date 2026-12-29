@@ -2418,11 +2418,14 @@ fn apply_mqprio(
     );
     Ok(())
 }
+
+/// `tc_modify_qdisc`, and `tc_get_qdisc` with RTM_DELQDISC. Returns the messages of
+/// `qdisc_notify`, one datagram, for the listeners and for a sender with NLM_F_ECHO.
 fn apply_qdisc_mutation(
     request: &[u8],
     msg_type: u16,
     authority: &MutationAuthority<'_>,
-) -> Result<(), i32> {
+) -> Result<Vec<u8>, i32> {
     if request.len() < NLMSG_HDRLEN + 20 {
         return Err(EINVAL);
     }
@@ -2438,20 +2441,18 @@ fn apply_qdisc_mutation(
     let kind = find_attr(request, 20, TCA_KIND).map(|raw| raw.strip_suffix(&[0]).unwrap_or(raw));
     // The root mqprio qdisc: its own kind, or a kind-less delete of the
     // root while it is installed.
-    if kind == Some(b"mqprio")
+    let is_mqprio = kind == Some(b"mqprio")
         || (msg_type == RTM_DELQDISC
             && kind.is_none()
             && parent == TC_H_ROOT
-            && crate::iface::mqprio(target).is_some())
-    {
-        return apply_mqprio(msg_type, request, handle, parent, target);
-    }
+            && crate::iface::mqprio(target).is_some());
     // The software qdiscs of a device with a transmit-queue contract
     // (`mq`, `pfifo_fast`, `pfifo`, `pfifo_head_drop`, `bfifo`,
     // `noqueue`, `fq_codel`, `fq`); a kind-less
     // delete names
     // one when no offload schedule is installed.
-    if let Some(dev) = crate::iface::lookup_in(authority.net_ns_id, target) {
+    let dev = crate::iface::lookup_in(authority.net_ns_id, target);
+    if let Some(dev) = dev.filter(|_| !is_mqprio) {
         let software = match kind {
             Some(k) => tc::software_kind(k),
             None => {
@@ -2470,9 +2471,44 @@ fn apply_qdisc_mutation(
         if software {
             let nl_flags = u16::from_ne_bytes([request[6], request[7]]);
             let options = find_attr(request, 20, TCA_OPTIONS);
-            return tc::modify(&dev, msg_type, nl_flags, handle, parent, kind, options);
+            let sender = authority.sender;
+            return tc::modify(
+                &dev, msg_type, nl_flags, handle, parent, kind, options, sender,
+            );
         }
     }
+    // A dump shows the qdisc of a queue below a root 100:.
+    let queue = queue_from_tcmsg(parent, handle).ok();
+    let queue = queue.filter(|_| parent != TC_H_ROOT);
+    let place = queue.map_or(parent, |queue| 0x0100_0000 | (u32::from(queue) + 1));
+    let shown = || {
+        let places = [parent, place];
+        tc::shown_at(
+            authority.net_ns_id,
+            ifindex as u32,
+            places,
+            &authority.sender,
+        )
+    };
+    let before = shown();
+    if is_mqprio {
+        apply_mqprio(msg_type, request, handle, parent, target)?;
+    } else {
+        apply_schedule(msg_type, request, handle, parent, target)?;
+    }
+    let new = kind.filter(|_| msg_type == RTM_NEWQDISC);
+    Ok(tc::told_of(&before, &shown(), new))
+}
+
+/// The qdiscs taprio, cbs and etf, which a device has in hardware.
+fn apply_schedule(
+    msg_type: u16,
+    request: &[u8],
+    handle: u32,
+    parent: u32,
+    target: &str,
+) -> Result<(), i32> {
+    let kind = find_attr(request, 20, TCA_KIND).map(|raw| raw.strip_suffix(&[0]).unwrap_or(raw));
     let mut sched = crate::nic::with_control(target, |nic| nic.traffic_schedule())?;
 
     if msg_type == RTM_DELQDISC {
@@ -4252,7 +4288,15 @@ fn apply_mutation(
             }
             dump::mdb_apply(authority.net_ns_id, request, hdr.msg_type == 84)
         }
-        RTM_NEWQDISC | RTM_DELQDISC => apply_qdisc_mutation(request, hdr.msg_type, authority),
+        RTM_NEWQDISC | RTM_DELQDISC => {
+            /// `RTNLGRP_TC` as a legacy group mask.
+            const TC_GROUP: u32 = 1 << (4 - 1);
+            let told = apply_qdisc_mutation(request, hdr.msg_type, authority)?;
+            if !told.is_empty() {
+                events.push((TC_GROUP, told));
+            }
+            Ok(())
+        }
         RTM_DELLINK => rtnl_dellink(request, authority, msg, events),
         // `rtnetlink_rcv_msg` asks this before it looks for a handler, and there
         // is none.

@@ -1604,7 +1604,11 @@ its sender and its sequence number. With NLM_F_ECHO the sender gets them as answ
 before the ACK, and does not hear them as a listener too; so it is for a device that the
 request made or deleted. Messages about neighbours, IPv6 addresses and a device that
 only changed name nobody and are not echoed, as in Linux. As many answers are kept as the
-sender's receive buffer holds, and one more, for which it hears `ENOBUFS`.
+sender's receive buffer holds, and one more, for which it hears `ENOBUFS`. RTNLGRP_TC
+hears of qdiscs (`qdisc_notify`), in one datagram: RTM_DELQDISC of the one that went and
+RTM_NEWQDISC of the one that came in its place, with NLM_F_REPLACE, or of the one whose
+parameters changed. The default qdiscs that a device gets by itself are told of to nobody.
+Classes are those of `mq`, which no request changes, and there are no filters.
 
 **Next hop objects** (`nexthop`, `ip nexthop`). RTM_NEWNEXTHOP makes one with a
 number of the namespace, or the next free one if it asks for none: a device with or
