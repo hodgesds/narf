@@ -615,7 +615,9 @@ fn smoke_abi_socket_bluetooth_hci_channel_caps() -> TestResult {
     const HCIDEVUP: u64 = 0x4004_48c9;
     const HCIDEVDOWN: u64 = 0x4004_48ca;
     const HCIGETDEVLIST: u64 = 0x8004_48d2;
-    with_setup(|| {
+    let saved = narf_filesystem::bluetooth::__test_snapshot_providers();
+    narf_filesystem::bluetooth::install_hci_user_channel_handler(fake_hci_user_channel);
+    let result = with_setup(|| {
         let cases: [(&[u32], [i64; 5]); 3] = [
             // RAW, USER, MONITOR, CONTROL, LOGGING
             (&[], [0, EPERM, EPERM, 0, EPERM]),
@@ -675,7 +677,10 @@ fn smoke_abi_socket_bluetooth_hci_channel_caps() -> TestResult {
             close(open(AF_BLUETOOTH, kind, proto)?);
         }
         Ok(())
-    })
+    });
+    narf_filesystem::bluetooth::__test_restore_providers(saved);
+    HELD.lock().clear();
+    result
 }
 kernel_test_in!(
     "syscall_abi/socket_errno",
@@ -723,6 +728,33 @@ kernel_test_in!(
     "syscall_abi/socket_errno",
     smoke_abi_socket_bluetooth_hci_raw_send_caps
 );
+
+/// The controllers that a socket has for itself with [`fake_hci_user_channel`],
+/// and which socket that is.
+static HELD: narf_lib::sync::IrqSafeSpinLock<
+    alloc::vec::Vec<(u16, narf_filesystem::bluetooth::MgmtSocket)>,
+> = narf_lib::sync::IrqSafeSpinLock::new(alloc::vec::Vec::new());
+
+/// Controllers 0 and 1 are there, and off.
+fn fake_hci_user_channel(
+    dev: u16,
+    socket: narf_filesystem::bluetooth::MgmtSocket,
+    take: bool,
+) -> Result<(), i64> {
+    let mut held = HELD.lock();
+    if !take {
+        held.retain(|h| *h != (dev, socket));
+        return Ok(());
+    }
+    if dev > 1 {
+        return Err(narf_lib::errno::ENODEV);
+    }
+    if held.iter().any(|(d, _)| *d == dev) {
+        return Err(narf_lib::errno::EBUSY);
+    }
+    held.push((dev, socket));
+    Ok(())
+}
 
 /// What the fake controller 0 has queued for its sockets.
 static HCI_PACKETS: narf_lib::sync::IrqSafeSpinLock<
@@ -774,6 +806,7 @@ fn smoke_abi_socket_bluetooth_hci_raw_fan_out() -> TestResult {
 
     let saved = narf_filesystem::bluetooth::__test_snapshot_providers();
     narf_filesystem::bluetooth::install_hci_handlers(fake_hci_send, fake_hci_drain);
+    narf_filesystem::bluetooth::install_hci_user_channel_handler(fake_hci_user_channel);
     let result = with_setup(|| {
         hold_only(&[CAP_NET_ADMIN, CAP_NET_RAW]);
         let (unset, unset_bound) = hci_bound(0, HCI_CHANNEL_RAW)?;
@@ -848,6 +881,7 @@ fn smoke_abi_socket_bluetooth_hci_raw_fan_out() -> TestResult {
         Ok(())
     });
     HCI_PACKETS.lock().clear();
+    HELD.lock().clear();
     narf_filesystem::bluetooth::__test_restore_providers(saved);
     result
 }
@@ -876,14 +910,19 @@ fn fake_hci_link_mode(dev: u16, _mode: u32) -> Result<(), narf_filesystem::FsErr
     }
 }
 
-/// `hci_dev_cmd` / `hci_dev_close`: while a socket has a controller for itself
-/// with the user channel, HCISETLINKMODE and HCIDEVDOWN are EBUSY. One that is
-/// not there is ENODEV all the same, and a raw socket takes nothing over.
+/// `hci_dev_cmd` / `hci_dev_close` / `hci_dev_open`: while a socket has a
+/// controller for itself with the user channel, HCISETLINKMODE and HCIDEVDOWN
+/// are EBUSY, and HCIDEVUP is EALREADY. One that is not there is ENODEV all the
+/// same, and a raw socket takes nothing over. A bind to the user channel fails
+/// with what the stack says, a socket that is bound is EALREADY, and closing it
+/// gives the controller back (`hci_sock_bind`, `hci_sock_release`).
 fn smoke_abi_socket_bluetooth_hci_user_channel_is_busy() -> TestResult {
     use crate::handlers::{CAP_NET_ADMIN, CAP_NET_RAW};
+    const HCIDEVUP: u64 = 0x4004_48c9;
     const HCIDEVDOWN: u64 = 0x4004_48ca;
     const HCISETLINKMODE: u64 = 0x4004_48e2;
     const EBUSY: i64 = -16;
+    const EALREADY: i64 = -114;
     let saved = narf_filesystem::bluetooth::__test_snapshot_providers();
     narf_filesystem::bluetooth::install_hci_ioctl_handlers(
         fake_hci_count,
@@ -891,6 +930,7 @@ fn smoke_abi_socket_bluetooth_hci_user_channel_is_busy() -> TestResult {
         fake_hci_power,
     );
     narf_filesystem::bluetooth::install_hci_link_mode_handler(fake_hci_link_mode);
+    narf_filesystem::bluetooth::install_hci_user_channel_handler(fake_hci_user_channel);
     let result = with_setup(|| {
         hold_only(&[CAP_NET_ADMIN, CAP_NET_RAW]);
         let (raw, raw_bound) = hci_bound(0, HCI_CHANNEL_RAW)?;
@@ -907,12 +947,22 @@ fn smoke_abi_socket_bluetooth_hci_user_channel_is_busy() -> TestResult {
             return Err("a controller that nobody has taken over was refused");
         }
         let (user, user_bound) = hci_bound(0, HCI_CHANNEL_USER)?;
-        let (absent, absent_bound) = hci_bound(1, HCI_CHANNEL_USER)?;
-        if user_bound != Some(0) || absent_bound != Some(0) {
-            return Err("bind to the user channel failed");
+        let (absent, absent_bound) = hci_bound(2, HCI_CHANNEL_USER)?;
+        if user_bound != Some(0) || absent_bound != Some(ENODEV) {
+            return Err("bind to the user channel must be for a controller that is there");
+        }
+        let (second, second_bound) = hci_bound(0, HCI_CHANNEL_USER)?;
+        if second_bound != Some(EBUSY) {
+            return Err("a second user channel must be EBUSY");
+        }
+        if bind(user, &sockaddr_hci(0, HCI_CHANNEL_RAW)) != Some(EALREADY) {
+            return Err("a socket that is bound must be EALREADY");
         }
         if ask(0) != [Some(EBUSY); 2] {
             return Err("a controller with a user channel must be EBUSY");
+        }
+        if sys(Syscall::Ioctl, a2(raw, HCIDEVUP, 0)) != Some(EALREADY) {
+            return Err("a controller with a user channel must be on already");
         }
         if ask(1) != [Some(ENODEV); 2] {
             return Err("an absent controller must be ENODEV before that");
@@ -921,10 +971,15 @@ fn smoke_abi_socket_bluetooth_hci_user_channel_is_busy() -> TestResult {
         if ask(0) != [Some(0); 2] {
             return Err("the controller stayed busy without its user channel");
         }
+        if bind(second, &sockaddr_hci(0, HCI_CHANNEL_USER)) != Some(0) {
+            return Err("the closed socket did not give the controller back");
+        }
+        close(second);
         close(absent);
         close(raw);
         Ok(())
     });
+    HELD.lock().clear();
     narf_filesystem::bluetooth::__test_restore_providers(saved);
     result
 }

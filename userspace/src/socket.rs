@@ -2205,6 +2205,8 @@ enum SocketState {
     Bluetooth {
         dev: u16,
         channel: u16,
+        /// `bind` has succeeded (Linux `BT_BOUND`).
+        bound: bool,
         /// `HCI_SOCK_TRUSTED`: `bind` ran with `CAP_NET_ADMIN`. A mgmt socket
         /// without it may only read adapter information.
         trusted: bool,
@@ -3063,6 +3065,7 @@ impl SocketFile {
             SocketState::Bluetooth {
                 dev: HCI_DEV_NONE,
                 channel: HCI_CHANNEL_RAW,
+                bound: false,
                 trusted: false,
                 replies: VecDeque::new(),
                 filter: [0; HCI_FILTER_LEN],
@@ -5578,8 +5581,13 @@ impl FileOps for SocketFile {
                     if !crate::handlers::capable(crate::handlers::CAP_NET_ADMIN) {
                         return Err(FsError::OperationNotPermitted);
                     }
-                    if cmd == HCIDEVDOWN && Self::hci_user_channel_holds(arg as u16) {
-                        return Err(FsError::Busy);
+                    // The controller is on for the socket that has it.
+                    if Self::hci_user_channel_holds(arg as u16) {
+                        return Err(if cmd == HCIDEVDOWN {
+                            FsError::Busy
+                        } else {
+                            FsError::AlreadyStarted
+                        });
                     }
                     if narf_filesystem::bluetooth::hci_dev_power(arg as u16, cmd == HCIDEVUP) {
                         return Ok(0);
@@ -7652,15 +7660,28 @@ impl SocketFile {
     }
 
     /// `bind(sockaddr_hci)` — select the HCI device + channel. Mirrors the
-    /// checks in `hci_sock_bind`: a malformed address or an unknown channel is
-    /// -EINVAL, then a channel the caller has no capability for is -EPERM. The
-    /// controllers belong to the host, so the checks are `capable()`.
+    /// checks in `hci_sock_bind`: a malformed address is -EINVAL and a socket
+    /// that is bound to something that is there -EALREADY, an unknown channel
+    /// is -EINVAL, then a channel the caller has no capability for is -EPERM.
+    /// The controllers belong to the host, so the checks are `capable()`. The
+    /// user channel takes the controller for this socket, or says why not.
     fn bind_bluetooth(&self, addr: &SockAddr) -> SocketOpResult {
         if addr.family != AF_BLUETOOTH || addr.body.len() < 4 {
             return SocketOpResult::Err(SockError::InvalidArg);
         }
         let dev = u16::from_le_bytes([addr.body[0], addr.body[1]]);
         let channel = u16::from_le_bytes([addr.body[2], addr.body[3]]);
+        let before = match &*self.state.lock() {
+            SocketState::Bluetooth { dev, bound, .. } => bound.then_some(*dev),
+            _ => None,
+        };
+        // A socket may leave a controller that has gone.
+        let is_there = |dev: u16| {
+            dev == HCI_DEV_NONE || narf_filesystem::bluetooth::hci_dev_info(dev).is_some()
+        };
+        if before.is_some_and(is_there) {
+            return SocketOpResult::Err(SockError::Stack(errno::EALREADY as i32));
+        }
         let trusted = crate::handlers::capable(crate::handlers::CAP_NET_ADMIN);
         let permitted = match channel {
             // Any user may bind it; the security filter bounds what it does.
@@ -7688,6 +7709,12 @@ impl SocketFile {
         if !permitted {
             return SocketOpResult::Err(SockError::PermDenied);
         }
+        if channel == HCI_CHANNEL_USER {
+            let number = self.mgmt_number();
+            if let Err(errno) = narf_filesystem::bluetooth::hci_user_channel(dev, number, true) {
+                return SocketOpResult::Err(SockError::Stack(errno as i32));
+            }
+        }
         // Binding the monitor channel replays a NEW_INDEX packet per
         // controller (btmon's initial adapter list).
         let replay = if channel == HCI_CHANNEL_MONITOR {
@@ -7701,6 +7728,7 @@ impl SocketFile {
                 SocketState::Bluetooth {
                     dev: d,
                     channel: c,
+                    bound,
                     trusted: t,
                     replies,
                     ..
@@ -7711,6 +7739,7 @@ impl SocketFile {
                     }
                     *d = dev;
                     *c = channel;
+                    *bound = true;
                     *t = trusted;
                     replies.extend(replay);
                     SocketOpResult::Ok(0)
@@ -7722,6 +7751,22 @@ impl SocketFile {
             narf_net::readiness::notify(0);
         }
         result
+    }
+
+    /// This socket is closed: a controller that it has for itself is there for
+    /// everybody again (Linux `hci_sock_release`).
+    fn release_user_channel(&self) {
+        let held = match &*self.state.lock() {
+            SocketState::Bluetooth {
+                dev,
+                channel: HCI_CHANNEL_USER,
+                ..
+            } => Some(*dev),
+            _ => None,
+        };
+        if let Some(dev) = held {
+            let _ = narf_filesystem::bluetooth::hci_user_channel(dev, self.mgmt_number(), false);
+        }
     }
 
     /// Whether controller `dev` is there and a socket has taken it over with
@@ -15357,6 +15402,9 @@ impl Drop for SocketFile {
                 || self.protocol == BTPROTO_SCO)
         {
             self.bt_teardown();
+        }
+        if self.domain == AF_BLUETOOTH && self.protocol == BTPROTO_HCI {
+            self.release_user_channel();
         }
         // `tcp_close` → `inet_put_port`: a loopback connection holds its
         // local port for as long as any descriptor refers to the socket.

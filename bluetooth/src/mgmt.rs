@@ -521,6 +521,7 @@ pub fn __test_reset() {
     APPEARANCE.lock().clear();
     SELECTED_PHY.lock().clear();
     instances::__test_reset();
+    crate::user_channel::__test_reset();
     STATIC_ADDR.lock().clear();
     PRIVACY.lock().clear();
     identity::__test_reset();
@@ -2289,7 +2290,7 @@ fn read_ext_index_list(index: u16) -> Vec<u8> {
     if index != MGMT_INDEX_NONE {
         return cmd_status(index, OP_READ_EXT_INDEX_LIST, STATUS_INVALID_INDEX);
     }
-    let live = controller::live_indices();
+    let live = listed();
     let mut data = Vec::with_capacity(2 + 4 * live.len());
     data.extend_from_slice(&(live.len() as u16).to_le_bytes());
     for i in live {
@@ -4002,6 +4003,9 @@ fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Result<Vec<V
         };
         return Ok(alloc::vec![cmd_status(index, opcode, status)]);
     }
+    if crate::user_channel::holds(index) && COMMANDS.contains(&opcode) {
+        return Ok(alloc::vec![cmd_status(index, opcode, STATUS_INVALID_INDEX)]);
+    }
 
     let replies = match opcode {
         OP_READ_VERSION => {
@@ -4044,7 +4048,7 @@ fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Result<Vec<V
             }
             // Live ordinals only: a detached controller disappears
             // from the list instead of shifting later ordinals.
-            let live = controller::live_indices();
+            let live = listed();
             let mut data = Vec::with_capacity(2 + 2 * live.len());
             data.extend_from_slice(&(live.len() as u16).to_le_bytes());
             for i in live {
@@ -4241,6 +4245,7 @@ pub fn set_powered(index: u16, on: bool) -> bool {
 /// state. Called by [`controller::unregister_controller`].
 pub fn forget_settings(index: u16) {
     end_pending(index, STATUS_INVALID_INDEX);
+    crate::user_channel::forget(index);
     crate::coex::clear_bt_activity(index as usize);
     SETTINGS.lock().remove(&index);
     DISCOVERING.lock().remove(&index);
@@ -4267,6 +4272,21 @@ pub fn forget_settings(index: u16) {
     facts::forget(index);
     crate::pump::forget_link_mode(Some(index as usize));
     oob::forget(index);
+}
+
+/// A socket takes controller `index` for itself: it has gone for the mgmt
+/// sockets (Linux `mgmt_index_removed`).
+pub(crate) fn taken_over(index: u16) {
+    end_pending(index, STATUS_INVALID_INDEX);
+    narf_filesystem::bluetooth::publish_mgmt_event(&index_removed(index));
+}
+
+/// The controllers that mgmt lists: those that are there and that no socket
+/// has for itself.
+fn listed() -> Vec<usize> {
+    let mut live = controller::live_indices();
+    live.retain(|i| !crate::user_channel::holds(*i as u16));
+    live
 }
 
 /// `MGMT_EV_INDEX_ADDED` for a newly-registered controller (no parameters).

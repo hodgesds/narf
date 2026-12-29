@@ -177,6 +177,30 @@ pub fn hci_set_link_mode(dev: u16, mode: u32) -> Result<(), FsError> {
     f(dev, mode)
 }
 
+/// HCI_CHANNEL_USER: `socket` takes controller `dev` for itself with `true`,
+/// and gives it back with `false`. An error is the positive errno that its
+/// bind() fails with.
+pub type HciUserChannelHandler = fn(dev: u16, socket: MgmtSocket, take: bool) -> Result<(), i64>;
+static HCI_USER_CHANNEL: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the HCI_CHANNEL_USER provider (narf_bluetooth::user_channel).
+pub fn install_hci_user_channel_handler(switch: HciUserChannelHandler) {
+    HCI_USER_CHANNEL.store(switch as usize, Ordering::Release);
+}
+
+/// Have `socket` take controller `dev` for itself, or give it back. No device
+/// without a stack.
+pub fn hci_user_channel(dev: u16, socket: MgmtSocket, take: bool) -> Result<(), i64> {
+    let h = HCI_USER_CHANNEL.load(Ordering::Acquire);
+    if h == 0 {
+        return Err(narf_lib::errno::ENODEV);
+    }
+    // SAFETY: only ever stored as `HciUserChannelHandler as usize`.
+    let f: HciUserChannelHandler =
+        unsafe { core::mem::transmute::<usize, HciUserChannelHandler>(h) };
+    f(dev, socket, take)
+}
+
 /// HCI_CHANNEL_MONITOR bind-time replay provider (per-controller NEW_INDEX).
 pub type HciMonitorReplayHandler = fn() -> Vec<Vec<u8>>;
 static HCI_MONITOR_REPLAY: AtomicUsize = AtomicUsize::new(0);
@@ -1270,6 +1294,7 @@ static PROVIDER_SLOTS: [&AtomicUsize; 45] = [
     &HCI_DEV_INFO,
     &HCI_DEV_POWER,
     &HCI_LINK_MODE,
+    &HCI_USER_CHANNEL,
     &HCI_MONITOR_REPLAY,
     &MGMT_EVENT_SINK,
     &BT_REGISTER_PSM,

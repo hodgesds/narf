@@ -915,6 +915,13 @@ identity and complete firmware/protocol enable before generic HCI commands.
   (`hci_le_ext_directed_advertising_sync`). Where the controller refuses one of
   these commands the connect() fails at once.
 
+- **User channel** (`user_channel.rs`; Linux v7.4 `hci_sock_bind`): a socket on
+  `HCI_CHANNEL_USER` has a controller that was off for itself. The pump hands
+  its events, ACL, SCO and ISO data to the socket and does nothing else with it,
+  rfkill does not block it, and mgmt tells INDEX_REMOVED, does not list it and
+  answers INVALID_INDEX for it. When the socket is closed it is off, and mgmt
+  tells INDEX_ADDED.
+
 ## Scope
 
 ### Landed today

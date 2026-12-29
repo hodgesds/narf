@@ -1203,6 +1203,90 @@ fn smoke_pump_discoverable_for_a_time() -> TestResult {
 }
 kernel_test_in!("bluetooth/pump", smoke_pump_discoverable_for_a_time);
 
+/// A socket takes a controller that is off for itself: it is on for that
+/// socket, which gets its packets in place of this side's stack, and has gone
+/// for mgmt until the socket is closed (Linux `hci_sock_bind`,
+/// `hci_sock_release`).
+fn smoke_pump_user_channel_takes_the_controller() -> TestResult {
+    let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(note_told);
+    let result = run_fixture(user_channel_takes_the_controller);
+    if let Some(previous) = previous {
+        narf_filesystem::bluetooth::install_mgmt_event_sink(previous);
+    }
+    TOLD.lock().clear();
+    result
+}
+kernel_test_in!(
+    "bluetooth/pump",
+    smoke_pump_user_channel_takes_the_controller
+);
+
+fn user_channel_takes_the_controller() -> Result<(), &'static str> {
+    use crate::user_channel::switch;
+    use narf_filesystem::bluetooth::MgmtSocket;
+    use narf_lib::errno::{EBUSY, ENODEV};
+    const SOCKET: MgmtSocket = MgmtSocket(7);
+    const OTHER: MgmtSocket = MgmtSocket(8);
+    // MGMT_EV_INDEX_ADDED and MGMT_EV_INDEX_REMOVED.
+    const ADDED: u8 = 0x04;
+    const REMOVED: u8 = 0x05;
+    let radio = Obedient::powered([0; 8])?;
+    // READ_INDEX_LIST: how many controllers there are.
+    let listed = || {
+        let replies = crate::mgmt::handle(&[0x03, 0, 0xFF, 0xFF, 0, 0]);
+        replies.first().and_then(|r| r.get(9).copied())
+    };
+    let events = || -> Vec<u8> {
+        let told = core::mem::take(&mut *TOLD.lock());
+        told.iter().filter_map(|e| e.first().copied()).collect()
+    };
+    let up = || crate::hci_sock::dev_info(0).and_then(|i| i.get(16).copied()) == Some(1);
+    if switch(1, SOCKET, true) != Err(ENODEV) || switch(0, SOCKET, true) != Err(EBUSY) {
+        return Err("a controller that is not there, or on, was taken");
+    }
+    if listed() != Some(1) {
+        return Err("a refused socket has kept the controller");
+    }
+    radio.set(SET_POWERED, &[0])?;
+    let _ = events();
+    if switch(0, SOCKET, true).is_err() || events() != [REMOVED] || listed() != Some(0) || !up() {
+        return Err("the controller was not taken");
+    }
+    // READ_INFO: Command Status, Invalid Index.
+    let info = crate::mgmt::handle(&[0x04, 0, 0, 0, 0, 0]);
+    let status = info.first().map(|r| (r[0], r.get(8).copied()));
+    if status != Some((0x02, Some(0x11))) || switch(0, OTHER, true) != Err(EBUSY) {
+        return Err("mgmt or another socket was let to the controller");
+    }
+
+    // A link is for the socket alone.
+    while crate::hci_sock::drain_event(0).is_some() {}
+    let _ = radio.sent();
+    radio.links(0x40, 1, PEER);
+    let known = with_core(0, |core| core.connection(0x40).is_some());
+    if known != Some(false) || !radio.sent().is_empty() {
+        return Err("this side's stack went on with the controller");
+    }
+    let packet = crate::hci_sock::drain_event(0).unwrap_or_default();
+    // An event, LE Meta, LE Connection Complete.
+    if packet.first() != Some(&0x04) || packet.get(1) != Some(&0x3E) || packet.get(3) != Some(&1) {
+        return Err("the socket did not get the packet of the controller");
+    }
+
+    let _ = switch(0, OTHER, false);
+    if !events().is_empty() || listed() != Some(0) {
+        return Err("another socket has given the controller back");
+    }
+    let _ = switch(0, SOCKET, false);
+    if events() != [ADDED] || listed() != Some(1) || up() || !crate::pm::is_parked(0) {
+        return Err("the controller was not given back, and off");
+    }
+    if switch(0, OTHER, true).is_err() {
+        return Err("another socket could not take the controller after that");
+    }
+    Ok(())
+}
+
 fn discoverable_for_a_time(features: [u8; 8]) -> Result<(), &'static str> {
     let radio = Obedient::powered(features)?;
     let discoverable = || crate::mgmt::current_settings(0) & SETTING_DISCOVERABLE != 0;

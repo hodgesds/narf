@@ -7303,7 +7303,7 @@ async fn pump_task(index: usize) {
 /// controller's wait until it is unparked, and one whose core is lent out
 /// is asked again when that comes back, which wakes the task.
 fn next_link_timeout(index: usize) -> Option<narf_time::Deadline> {
-    if crate::pm::is_parked(index) {
+    if crate::pm::is_parked(index) || crate::user_channel::holds(index as u16) {
         return None;
     }
     let pumps = PUMPS.lock();
@@ -8982,6 +8982,10 @@ pub fn pump_once(index: usize) -> PumpStep {
     // the port through the transport's TX-demand resume instead
     // of stalling until a remote-wakeup edge (#820).
     let parked = crate::pm::is_parked(index);
+    // Every packet is for the socket that has the controller for itself, and
+    // none for this side's stack (Linux `hci_rx_work`).
+    let taken = crate::user_channel::holds(index as u16);
+    let idle = parked || taken;
     if take_controller_reset(index) {
         core.on_controller_reset();
     }
@@ -8995,7 +8999,9 @@ pub fn pump_once(index: usize) -> PumpStep {
                 step.events += 1;
                 core.stats.events_seen += 1;
                 socket_frames.push(encode_socket_event(&event));
-                core.dispatch_event(&event);
+                if !taken {
+                    core.dispatch_event(&event);
+                }
             }
             Ok(None) => break,
             Err(_) => {
@@ -9014,7 +9020,9 @@ pub fn pump_once(index: usize) -> PumpStep {
             Ok(Some(bytes)) => {
                 step.acl_received += 1;
                 core.stats.acl_received += 1;
-                if let Some(acl) = AclData::decode(&bytes) {
+                if taken {
+                    socket_frames.push(crate::hci_sock::socket_acl(&bytes));
+                } else if let Some(acl) = AclData::decode(&bytes) {
                     core.route_acl(&acl);
                 }
             }
@@ -9037,7 +9045,10 @@ pub fn pump_once(index: usize) -> PumpStep {
         }
         match core.transport.recv_sco() {
             Ok(Some(bytes)) => {
-                if let Some(frame) = ScoData::decode(&bytes) {
+                if taken {
+                    socket_frames.push(crate::hci_sock::socket_sco(&bytes));
+                    step.sco_received += 1;
+                } else if let Some(frame) = ScoData::decode(&bytes) {
                     if core.route_sco(frame) {
                         step.sco_received += 1;
                         core.stats.sco_received += 1;
@@ -9075,20 +9086,20 @@ pub fn pump_once(index: usize) -> PumpStep {
             }
         }
     }
-    if !parked {
+    if !idle {
         core.run_link_timeouts();
     }
     // Scan for the LE peers that are wanted now, with this step's
     // connections.
-    if !parked {
+    if !idle {
         core.background_service();
     }
     // BNEP (PAN) sessions: move frames between their channels and
     // net devices.
-    if !parked {
+    if !idle {
         crate::bnep::service(index, &mut core);
     }
-    if !parked {
+    if !idle {
         core.drop_overrun_links();
         step.acl_sent += core.release_held_sends();
     }
