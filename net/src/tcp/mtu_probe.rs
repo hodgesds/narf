@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/tcp_output.c (tcp_mtu_probe, tcp_mtup_init,
 // tcp_mtu_check_reprobe), net/ipv4/tcp_input.c (tcp_mtup_probe_success,
-// tcp_mtup_probe_failed), net/ipv4/tcp_timer.c (tcp_mtu_probing) of v6.17.
+// tcp_mtup_probe_failed), net/ipv4/tcp_timer.c (tcp_mtu_probing) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! What size of segment the path takes, found out by sending larger ones (RFC 4821).

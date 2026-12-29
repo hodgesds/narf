@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 // Related Linux source: net/ipv4/tcp_input.c (tcp_fin, tcp_data_queue_ofo,
-// tcp_ofo_queue) of v6.17.
+// tcp_ofo_queue) of v7.4.
 
 //! The peer's FIN, the end of what there is to read.
 //!

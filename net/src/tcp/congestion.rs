@@ -108,6 +108,9 @@ use narf_capabilities::{Cap, CapError, CapKind, CapType, Grant};
 /// CUBIC math operates in bytes and rescales naturally.
 pub const DEFAULT_MSS: u32 = 1460;
 
+/// `TCP_MAX_SND_CWND`: the largest congestion window, in segments.
+pub const MAX_SND_CWND: u32 = 1 << 20;
+
 // ── Cap marker ──────────────────────────────────────────────────────
 
 /// Authority to install a per-socket congestion-control algorithm.
@@ -265,7 +268,7 @@ impl CcState {
         let mss = mss.max(1);
         Self {
             cwnd: mss.saturating_mul(10),
-            cwnd_clamp: u32::MAX,
+            cwnd_clamp: MAX_SND_CWND,
             ssthresh: u32::MAX,
             bytes_acked_in_window: 0,
             mss,
