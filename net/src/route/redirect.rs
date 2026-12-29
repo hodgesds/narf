@@ -189,8 +189,13 @@ pub(crate) fn heard(flow: &Flow4<'_>, said: &Redirect<'_>) -> Option<[u8; 4]> {
 pub(crate) fn heard_of_datagram(net_ns_id: u64, quoted: &[u8], said: &Redirect<'_>) {
     let address =
         |at: usize| Ipv4Addr([quoted[at], quoted[at + 1], quoted[at + 2], quoted[at + 3]]);
+    let src = address(12);
+    // `__ip_route_output_key`: this host sends from its own addresses alone.
+    if !iface::is_local_addr_in(net_ns_id, src.0) {
+        return;
+    }
     let flow = Flow4 {
-        src: address(12),
+        src,
         tos: quoted[1],
         proto: quoted[9],
         ..Flow4::to(net_ns_id, address(16))
