@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! The settings of ICMP in `net.ipv4`, and `fwmark_reflect`, which each network namespace has its own of
-//! (`struct netns_ipv4`, `icmp_sk_init`, `ipv4_net_table` of Linux v7.4). The limit of the
+//! The settings of IGMP and of ICMP in `net.ipv4`, and `fwmark_reflect`, which each network
+//! namespace has its own of (`struct netns_ipv4`, `inet_init_net`, `icmp_sk_init`,
+//! `ipv4_net_table` of Linux v7.4). The limit of the
 //! host for ICMP messages, `icmp_msgs_per_sec` and `icmp_msgs_burst`, and
 //! `icmp_echo_enable_probe` are those of ICMPv6 too.
 
@@ -16,6 +17,14 @@ use crate::sync::SharedRegistryLock;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum NetKey {
+    /// Routers are told of groups of 224.0.0.0/24 too.
+    IgmpLinkLocalMcastReports,
+    /// How many groups a socket can be in.
+    IgmpMaxMemberships,
+    /// How many sources a socket can have in the filter of a group.
+    IgmpMaxMsf,
+    /// How often a change of the groups is reported where no querier says that.
+    IgmpQrv,
     IcmpEchoEnableProbe,
     IcmpErrorsUseInboundIfaddr,
     /// Bits of `ICMP_ERR_EXT_*`.
@@ -59,6 +68,16 @@ const COUNTED: (i32, i32) = (0, i32::MAX);
 
 /// Every file, in the order of [`NetKey`].
 pub const FILES: [File; COUNT] = [
+    // `proc_dou8vec_minmax` without bounds of its own.
+    file(
+        "igmp_link_local_mcast_reports",
+        NetKey::IgmpLinkLocalMcastReports,
+        1,
+        (0, 255),
+    ),
+    file("igmp_max_memberships", NetKey::IgmpMaxMemberships, 20, INT),
+    file("igmp_max_msf", NetKey::IgmpMaxMsf, 10, INT),
+    file("igmp_qrv", NetKey::IgmpQrv, 2, (1, i32::MAX)),
     file(
         "icmp_echo_enable_probe",
         NetKey::IcmpEchoEnableProbe,
@@ -133,6 +152,11 @@ pub fn get(net_ns_id: u64, key: NetKey) -> i32 {
 /// Whether `key` is not 0.
 pub fn is_on(net_ns_id: u64, key: NetKey) -> bool {
     get(net_ns_id, key) != 0
+}
+
+/// `igmp_max_msf` as it is compared: less than 0 is no limit.
+pub fn igmp_max_msf(net_ns_id: u64) -> usize {
+    usize::try_from(get(net_ns_id, NetKey::IgmpMaxMsf)).unwrap_or(usize::MAX)
 }
 
 /// Set `key` in namespace `net_ns_id` to `v`, whatever its bounds are. Returns whether the

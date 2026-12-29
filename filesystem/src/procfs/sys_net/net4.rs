@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! `/proc/sys/net/ipv4/icmp_*` and `fwmark_reflect`, which each network namespace has its own of (`ipv4_net_table`,
-//! net/ipv4/sysctl_net_ipv4.c of v7.4): the values are `narf_lib::sysctl::ipv4_net`'s.
+//! `/proc/sys/net/ipv4/igmp_*`, `icmp_*` and `fwmark_reflect`, which each network namespace
+//! has its own of (`ipv4_net_table`, net/ipv4/sysctl_net_ipv4.c of v7.4): the values are `narf_lib::sysctl::ipv4_net`'s.
 
 use alloc::format;
 use alloc::string::String;
@@ -50,6 +50,10 @@ fn net4_files_belong_to_their_namespace() -> narf_kernel_test::TestResult {
     };
     let run = || {
         for (path, starts_at) in [
+            ("igmp_link_local_mcast_reports", "1\n"),
+            ("igmp_max_memberships", "20\n"),
+            ("igmp_max_msf", "10\n"),
+            ("igmp_qrv", "2\n"),
             ("icmp_echo_enable_probe", "0\n"),
             ("icmp_errors_use_inbound_ifaddr", "0\n"),
             ("icmp_errors_extension_mask", "0\n"),
@@ -70,7 +74,9 @@ fn net4_files_belong_to_their_namespace() -> narf_kernel_test::TestResult {
         {
             return Err("a namespace has not its own value");
         }
-        let out_of_bounds: [(&str, &[u8]); 5] = [
+        let out_of_bounds: [(&str, &[u8]); 7] = [
+            ("igmp_link_local_mcast_reports", b"256\n"),
+            ("igmp_qrv", b"0\n"),
             ("icmp_msgs_per_sec", b"-1\n"),
             ("icmp_msgs_burst", b"-1\n"),
             ("icmp_errors_extension_mask", b"2\n"),
