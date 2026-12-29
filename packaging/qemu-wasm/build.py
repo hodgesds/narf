@@ -84,21 +84,6 @@ def runtime(args, output):
                 data = archive.extractfile("package/" + member).read()
                 (output / name).write_bytes(data)
 
-    # The 1 kHz LAPIC timer can starve translated user code. All QEMU
-    # threads need the same monotonic time, including across a rate change.
-    # Apply these local adaptations only to the pinned Emscripten glue.
-    glue = output / "out.js"
-    worker = output / "qemu-system-x86_64.worker.js"
-    patch(glue, '"wasmMemory": wasmMemory,', '"narfClock": Module.narfClock, "wasmMemory": wasmMemory,')
-    patch(worker, "Module['wasmMemory'] = e.data.wasmMemory;",
-          "Module.narfClock = e.data.narfClock; Module['wasmMemory'] = e.data.wasmMemory;")
-    patch(glue, "_emscripten_get_now = () => performance.timeOrigin + performance.now();",
-          """_emscripten_get_now = () => {
-    const now = performance.timeOrigin + performance.now();
-    const at = Number(Atomics.load(Module.narfClock, 0));
-    return !at || now <= at ? now : at + (now - at) / 512;
-};""")
-
 
 def strip_wasm(path):
     """Drop the custom sections, which hold two thirds of QEMU as debug data."""
@@ -146,13 +131,6 @@ def signal_before_unlock(path):
     if len(before) != len(after) or data.count(before) != 2:
         raise ValueError(f"check Emscripten's proxying code in {path}")
     path.write_bytes(data.replace(before, after))
-
-
-def patch(path, before, after):
-    source = path.read_text()
-    if source.count(before) != 1:
-        raise ValueError(f"check QEMU Wasm bindings in {path}")
-    path.write_text(source.replace(before, after))
 
 
 def check_busybox(busybox, copy):

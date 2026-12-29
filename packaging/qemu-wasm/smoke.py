@@ -18,9 +18,11 @@ import time
 
 from playwright.sync_api import expect, sync_playwright
 
-# Milliseconds from a key to its echo. With the serial line on the guest's
-# slowed clock it is about 200.
+# Milliseconds from a key to its echo, usually about 30.
 ECHO_LIMIT = 100
+# Commands to type in a row. An emulator that loses wakeups goes deaf after 20
+# to 100 of them in most runs.
+COMMANDS = 200
 
 
 @contextmanager
@@ -96,7 +98,7 @@ def smoke(url, engine, executable, timeout):
 
 
 def check_input(page, terminal):
-    """Time from a key to its echo, which the guest's serial line sets."""
+    """Time from a key to its echo."""
     times = []
     for key in "abcdefghij":
         before = terminal.inner_text()
@@ -150,6 +152,54 @@ def use_shell(page, terminal, timeout):
     started = time.monotonic()
     expect(terminal).to_contain_text("RAN-Linux", timeout=timeout)
     print(f"a program ran in {time.monotonic() - started:.1f} s", flush=True)
+    use_clock(page)
+    keep_typing(page)
+
+
+def use_clock(page):
+    """The guest's second is a second, a pause costs nothing, and top runs and ends."""
+    def answer(pattern, limit):
+        started = time.monotonic()
+        page.wait_for_function(
+            "pattern => RegExp(pattern).test(document.querySelector('.xterm-rows').innerText)",
+            arg=pattern, polling=20, timeout=1000 * limit)
+        return time.monotonic() - started
+
+    page.keyboard.type("clear\nsleep 1; echo SLEPT-$((40+2))\n")
+    took = answer("SLEPT-42", 30)
+    print(f"sleep 1 took {took:.1f} s", flush=True)
+    if not 0.9 < took < 5:
+        raise RuntimeError("the guest's clock is wrong")
+    for pause in (3, 8):
+        page.keyboard.type("clear\n")
+        page.wait_for_timeout(1000 * pause)
+        page.keyboard.type(f"PAUSED{pause}")
+        took = answer(f"PAUSED{pause}", 30)
+        page.keyboard.press("Control+u")
+        print(f"keys after {pause} idle seconds took {1000 * took:.0f} ms", flush=True)
+        if took > 1:
+            raise RuntimeError("keys come late after a pause")
+    for key in ("q", "Control+c"):
+        page.keyboard.type("clear\ntop -d 1\n")
+        answer(r"Mem:[^]*PID", 30)
+        page.keyboard.press(key)
+        page.keyboard.type(f"echo LEFT-{len(key)}-$((40+2))\n")
+        answer(f"LEFT-{len(key)}-42", 30)
+    print("top left on q and on Ctrl+C", flush=True)
+
+
+def keep_typing(page):
+    """Type command after command, each once the last has answered."""
+    slowest = 0
+    for number in range(COMMANDS):
+        # Of changing length, so that keys and output meet differently.
+        page.keyboard.type(f"echo {'x' * (number % 17)} N-{number}-$((40+2))\n")
+        started = time.monotonic()
+        page.wait_for_function(
+            "answer => document.querySelector('.xterm-rows').innerText.includes(answer)",
+            arg=f"N-{number}-42", polling=20, timeout=60000)
+        slowest = max(slowest, time.monotonic() - started)
+    print(f"{COMMANDS} more commands answered, the slowest in {slowest:.1f} s", flush=True)
 
 
 if __name__ == "__main__":

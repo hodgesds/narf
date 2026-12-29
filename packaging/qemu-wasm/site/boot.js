@@ -77,16 +77,15 @@ async function boot() {
     ]);
     const mod = {preRun: []};
     mod.pty = slave;
-    mod.narfClock = new BigInt64Array(new SharedArrayBuffer(8));
     mod.mainScriptUrlOrBlob = asset("out.js");
     mod.locateFile = asset;
     mod.arguments = [
-        "-display", "none", "-monitor", "none", "-no-reboot", "-M", "pc",
-        // The UART hands over a key after its line has been idle for four
-        // characters. The guest's clock is 512 times slower, so the line is
-        // 512 times faster. Ctrl+C goes to the guest and does not end QEMU.
-        "-chardev", "stdio,id=tty,signal=off",
-        "-device", "isa-serial,chardev=tty,baudbase=" + 115200 * 512,
+        "-display", "none", "-monitor", "none", "-no-reboot",
+        // The old PIT timer shares an interrupt line with the HPET. NARF
+        // leaves that line open and would drown in the PIT's interrupts.
+        "-M", "pc,hpet=off",
+        // Ctrl+C goes to the guest and does not end QEMU.
+        "-chardev", "stdio,id=tty,signal=off", "-device", "isa-serial,chardev=tty",
         "-m", "1024M", "-cpu", "max", "-accel", "tcg,tb-size=128",
         "-L", "/", "-nic", "none",
         "-kernel", "/kernel", "-initrd", "/initramfs.cpio",
@@ -106,10 +105,6 @@ async function boot() {
     const decoder = new TextDecoder();
     const listener = master.onWrite(([bytes]) => {
         const text = tail + decoder.decode(bytes, {stream: true});
-        if (!Atomics.load(mod.narfClock, 0) && text.includes("clockevent: selected")) {
-            const at = Math.ceil(performance.timeOrigin + performance.now());
-            Atomics.store(mod.narfClock, 0, BigInt(at));
-        }
         if (text.includes("narf / #")) {
             status.textContent = "BusyBox shell ready";
             listener.dispose();

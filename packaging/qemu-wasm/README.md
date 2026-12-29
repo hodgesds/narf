@@ -45,8 +45,11 @@ test. It starts a temporary server on loopback, boots a fresh tab and
 checks shell arithmetic and the kernel release over the terminal. It then
 waits for the input queue to drain and types a second command to verify
 the guest can still read keystrokes and change directories. It also fails
-if a key takes more than 100 ms to appear, if Ctrl+C does not drop a line, or
-if a program does not run through its link in `/run`.
+if a key takes more than 100 ms to appear, if Ctrl+C does not drop a line,
+if a program does not run through its link in `/run`, if `sleep 1` does not
+take about a second, if keys come late after a pause, or if `top` does not end
+on `q` and Ctrl+C. Last it types 200 commands in a row, since a lost wakeup in
+the emulator shows only after a while.
 
 ```sh
 python3 packaging/qemu-wasm/smoke.py target/qemu-wasm
@@ -60,13 +63,17 @@ python3 packaging/qemu-wasm/smoke.py target/qemu-wasm
   [ktock's demo images](https://github.com/ktock/qemu-wasm-demo-images/tree/b7c549b5e6f4c376f76483a03e983214421434ad/alpine-x86_64),
   xterm.js 5.3.0 and xterm-pty 0.11.1. No Alpine Linux guest, proxy or
   remote runtime is needed.
-* The guest clock slows after LAPIC setup so the 1 kHz timer leaves time
-  for emulated userspace. The packager adapts the pinned Emscripten glue
-  and shares the time of the rate change across QEMU workers. Guest
-  timestamps, timeouts and sleeps are unsuitable for performance tests.
-  The emulated serial line is faster by the same factor. Otherwise each key
-  waits about 0.2 seconds in the UART, which reports input once the line has
-  been idle for four characters.
+* The emulated PC has no HPET (`-M pc,hpet=off`). NARF leaves the HPET's
+  interrupt line open while it does not use the HPET, and the old PIT timer
+  drives the same line: the guest would do little but take its interrupts,
+  and never reach the prompt.
+* The guest's clock runs at normal speed, but the emulated CPU is slow and
+  the kernel's 1 kHz timer takes a large part of it. Do not measure
+  performance here.
+* The packager swaps two calls in Emscripten 3.1.50's `emscripten_proxy_finish()`
+  and `cancel_ctx()`, as [Emscripten's own fix](https://github.com/emscripten-core/emscripten/pull/26582)
+  does. Without it a thread of QEMU can miss the end of a system call that the
+  page makes for it and sleep forever, and the console then takes no more keys.
 * `init.sh` puts links to all of BusyBox's programs on a tmpfs at `/run`.
 * Serve the entire output at a dedicated path on localhost or HTTPS with
   `.wasm` served as `application/wasm`. All URLs are relative. Hosts can set
