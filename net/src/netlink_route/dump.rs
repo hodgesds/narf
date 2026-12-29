@@ -869,18 +869,18 @@ impl Walk for Listing {
     }
 
     fn done_apart(&self) -> bool {
-        match self.tables {
+        !matches!(
+            self.tables,
             [Table::Addr6
-            | Table::Route6
-            | Table::Neigh
-            | Table::Rule
-            | Table::Stats
-            | Table::Netconf4
-            | Table::Netconf6
-            | Table::NeighTables
-            | Table::Nexthop] => false,
-            _ => true,
-        }
+                | Table::Route6
+                | Table::Neigh
+                | Table::Rule
+                | Table::Stats
+                | Table::Netconf4
+                | Table::Netconf6
+                | Table::NeighTables
+                | Table::Nexthop]
+        )
     }
 }
 
@@ -2112,18 +2112,23 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
         }
         d.reader.cond_resched();
     }
-    while proxy && (family == 0 || family == AF_INET6) {
-        let entries = crate::ipv6::pneigh::list_from(d.net_ns_id, d.place.index);
-        if entries.is_empty() {
-            break;
-        }
-        for entry in entries {
+    let wants6 = proxy && (family == 0 || family == AF_INET6);
+    let ns = d.net_ns_id;
+    let of_v6 = |at| crate::ipv6::pneigh::list_from(ns, at);
+    let mut entries = if wants6 {
+        of_v6(d.place.index)
+    } else {
+        Vec::new()
+    };
+    while !entries.is_empty() {
+        for entry in core::mem::take(&mut entries) {
             if let Some(ifindex) = numbers.of(&entry.iface).filter(|ifindex| keep(*ifindex)) {
                 d.push(super::proxy_neigh::build(&entry, ifindex, d.seq), flags)?;
             }
             d.place.index += 1;
         }
         d.reader.cond_resched();
+        entries = of_v6(d.place.index);
     }
     if proxy {
         return Ok(());

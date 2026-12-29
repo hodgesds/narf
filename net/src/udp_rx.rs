@@ -93,6 +93,11 @@ pub(crate) fn length_of(datagram: &[u8]) -> Option<usize> {
         .then_some(length)
 }
 
+/// The address of `N` bytes at `at` of the IP header of `packet`.
+fn address<const N: usize>(packet: &[u8], at: usize) -> [u8; N] {
+    core::array::from_fn(|i| packet[at + i])
+}
+
 /// "Verify checksum before giving to encap": whether the datagram at `at` of the IP packet
 /// `packet` has a right checksum or, over IPv4, none.
 pub(crate) fn encap_is_right(packet: &[u8], at: usize) -> bool {
@@ -104,11 +109,11 @@ pub(crate) fn encap_is_right(packet: &[u8], at: usize) -> bool {
     let pseudo = match packet[0] >> 4 {
         4 if datagram[6..8] == [0, 0] => return true,
         4 => {
-            let ends = packet[12..IPV4_HDR_LEN].as_chunks::<4>().0;
+            let ends = [address(packet, 12), address(packet, 16)];
             pseudo4(ends[0], ends[1], length)
         }
         _ => {
-            let ends = packet[8..40].as_chunks::<16>().0;
+            let ends = [address(packet, 8), address(packet, 24)];
             pseudo6(ends[0], ends[1], length)
         }
     };
