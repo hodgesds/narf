@@ -85,6 +85,7 @@ fn wait_until(ns: u64, mut done: impl FnMut() -> bool) -> bool {
         if narf_time::monotonic_ns() >= deadline {
             return false;
         }
+        narf_lib::sync::service_masked_spin();
         core::hint::spin_loop();
     }
 }
