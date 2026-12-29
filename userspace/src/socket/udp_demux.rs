@@ -12,6 +12,7 @@
 
 use super::inet6_dgram::{self, INET6_DGRAM_BOUND};
 use super::inet_dgram::{self, INET_DGRAM_BOUND};
+use super::reuseport::Candidates;
 use super::*;
 use core::net::IpAddr;
 use narf_net::reuseport::{self, Packet};
