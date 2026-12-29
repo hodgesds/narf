@@ -12,9 +12,10 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::{controller, issue, op};
 
-/// LMP feature bit 5 (Vol 2 Part C §3.3), Role Switch, and bit 38, LE
-/// (Linux `LMP_RSWITCH`, `LMP_LE`).
+/// LMP feature bit 5 (Vol 2 Part C §3.3), Role Switch, bit 37, BR/EDR Not
+/// Supported, and bit 38, LE (Linux `LMP_RSWITCH`, `LMP_NO_BREDR`, `LMP_LE`).
 const LMP_ROLE_SWITCH: (usize, u8) = (0, 0x20);
+const LMP_NO_BREDR: (usize, u8) = (4, 0x20);
 const LMP_LE: (usize, u8) = (4, 0x40);
 
 /// The LMP features of a controller, page 0, and how it advertises.
@@ -52,6 +53,11 @@ impl Facts {
     /// It can switch roles on a BR/EDR link (Linux `lmp_rswitch_capable`).
     pub(crate) fn switches_roles(&self) -> bool {
         self.has(LMP_ROLE_SWITCH)
+    }
+
+    /// It does BR/EDR (Linux `lmp_bredr_capable`).
+    pub(crate) fn does_bredr(&self) -> bool {
+        !self.has(LMP_NO_BREDR)
     }
 
     /// It does LE (Linux `lmp_le_capable`).

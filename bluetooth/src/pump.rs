@@ -17702,8 +17702,8 @@ mod tests {
 
     /// Enqueue the Command Completes a mgmt power-on consumes on
     /// the scripted transport. The identity re-reads return the
-    /// bring-up values ("narf-pump" / 0x040C02), so the refresh is
-    /// a no-op and no change event fires.
+    /// bring-up values ("narf-pump" / 0x040C02), and the class is
+    /// then set to 0, as userspace gave none.
     fn enqueue_mgmt_power_on_ccs(fake: &ScriptedTransport) {
         crate::mgmt::facts::__test_set(0, crate::mgmt::facts::Facts::default());
         fake.enqueue_event(cc(op::HCI_RESET, &[0]));
@@ -17712,6 +17712,7 @@ mod tests {
         name_ret[1..10].copy_from_slice(b"narf-pump");
         fake.enqueue_event(cc(op::HCI_READ_LOCAL_NAME, &name_ret));
         fake.enqueue_event(cc(op::HCI_READ_CLASS_OF_DEVICE, &[0, 0x04, 0x0C, 0x02]));
+        fake.enqueue_event(cc(op::HCI_WRITE_CLASS_OF_DEVICE, &[0]));
         fake.enqueue_event(cc(op::HCI_WRITE_SCAN_ENABLE, &[0]));
         fake.enqueue_event(cc(op::HCI_WRITE_AUTHENTICATION_ENABLE, &[0]));
         fake.enqueue_event(cc(op::HCI_WRITE_SIMPLE_PAIRING_MODE, &[0]));

@@ -57,6 +57,8 @@ pub(crate) mod adv_sets;
 #[path = "mgmt_advertise.rs"]
 pub(crate) mod advertise;
 pub(crate) use accept::{accepts, scan_change};
+#[path = "mgmt_class.rs"]
+mod class;
 #[path = "mgmt_ext_info.rs"]
 mod ext_info;
 #[path = "mgmt_facts.rs"]
@@ -411,13 +413,12 @@ struct PendingDisconnect {
 static PENDING_DISCONNECT: IrqSafeSpinLock<Vec<PendingDisconnect>> =
     IrqSafeSpinLock::new(Vec::new());
 
-/// Controllers whose local name / Class of Device userspace set via
-/// mgmt (SET_LOCAL_NAME / SET_DEV_CLASS). Power-on re-writes those
-/// stored values after HCI_Reset instead of re-reading the
-/// controller's defaults (mgmt(7): the values "will be remembered
-/// when switching the controller off and back on again").
+/// Controllers whose local name userspace set via mgmt
+/// (SET_LOCAL_NAME). Power-on re-writes the stored value after
+/// HCI_Reset instead of re-reading the controller's default
+/// (mgmt(7): it "will be remembered when switching the controller
+/// off and back on again").
 static NAME_SET: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTreeSet::new());
-static CLASS_SET: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTreeSet::new());
 
 /// Controllers whose discoverable was enabled with a timeout
 /// (mgmt(7): a timeout-based discoverable expires when the
@@ -515,7 +516,7 @@ pub fn __test_reset() {
     oob::__test_reset();
     PENDING_DISCONNECT.lock().clear();
     NAME_SET.lock().clear();
-    CLASS_SET.lock().clear();
+    class::__test_reset();
     DISCOV_TIMEOUT.lock().clear();
     USE_DEBUG_KEYS.lock().clear();
     secure_conn::__test_reset();
@@ -766,9 +767,9 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
     let Some(ctrl) = controller(index) else {
         return Err(STATUS_INVALID_INDEX);
     };
-    // Identity: re-write what userspace set, which has been told of the
-    // name when it was set, else re-read what the reset left and refresh
-    // the stored copy (announcing only a change).
+    // The name: re-write what userspace set, which has been told of it
+    // then, else re-read what the reset left and refresh the stored copy
+    // (announcing only a change).
     if NAME_SET.lock().contains(&index) {
         let info = ctrl.info();
         issue(index, op::HCI_WRITE_LOCAL_NAME, &info.local_name)?;
@@ -788,28 +789,11 @@ fn power_on_apply(index: u16) -> Result<(), u8> {
             ext_info::changed(index, MgmtSocket::NONE);
         }
     }
-    if CLASS_SET.lock().contains(&index) {
-        let class = ctrl.info().dev_class;
-        issue(index, op::HCI_WRITE_CLASS_OF_DEVICE, &class)?;
-        narf_filesystem::bluetooth::publish_mgmt_event(&class_of_dev_changed(index, class));
-        ext_info::changed(index, MgmtSocket::NONE);
-    } else {
-        let ret = issue(index, op::HCI_READ_CLASS_OF_DEVICE, &[])?;
-        if ret.len() < 4 {
-            return Err(STATUS_FAILED);
-        }
-        let mut class = [0u8; 3];
-        class.copy_from_slice(&ret[1..4]);
-        let old = ctrl.info().dev_class;
-        ctrl.set_dev_class(class);
-        if old != class {
-            narf_filesystem::bluetooth::publish_mgmt_event(&class_of_dev_changed(index, class));
-            ext_info::changed(index, MgmtSocket::NONE);
-        }
-    }
+    let settings = current_settings(index);
+    class::read(index)?;
+    class::update(index, settings)?;
     // Recorded settings, in one place so power-on and set-mode
     // cannot drift apart: scan state, then the single settings.
-    let settings = current_settings(index);
     apply_scan_enable(index, settings)?;
     apply_single_setting(
         index,
@@ -926,6 +910,7 @@ fn set_powered_inner(index: u16, from: MgmtSocket, on: bool) -> Result<u32, u8> 
         identity::set_advertised(index, None);
         identity::set_programmed(index, None);
         end_pending(index, STATUS_NOT_POWERED);
+        class::power_off(index);
         publish_but(from, &new_settings(index, settings));
         Ok(settings)
     }
@@ -960,42 +945,6 @@ fn end_pending(index: u16, status: u8) {
     for (from, reply) in ended {
         answer(from, &reply);
     }
-}
-
-/// SET_DEV_CLASS (0x000e): `major, minor` (2 bytes). The stored
-/// service byte is kept — the mgmt command carries no service
-/// classes. Powered: write to the controller, store, announce,
-/// reply the 3-byte class. Unpowered: store only; the reply is
-/// 0x000000 and the value is announced on power-on (mgmt(7)).
-fn set_dev_class(index: u16, params: &[u8]) -> Vec<u8> {
-    if (index as usize) >= controller::controller_count() {
-        return cmd_status(index, OP_SET_DEV_CLASS, STATUS_INVALID_INDEX);
-    }
-    if params.len() < 2 {
-        return cmd_status(index, OP_SET_DEV_CLASS, STATUS_INVALID_PARAMS);
-    }
-    let Some(ctrl) = controller(index) else {
-        return cmd_status(index, OP_SET_DEV_CLASS, STATUS_INVALID_INDEX);
-    };
-    let mut class = ctrl.info().dev_class;
-    class[1] = params[0];
-    class[2] = params[1];
-    if current_settings(index) & SETTING_POWERED != 0 {
-        if let Err(status) = issue(index, op::HCI_WRITE_CLASS_OF_DEVICE, &class) {
-            return cmd_status(index, OP_SET_DEV_CLASS, status);
-        }
-        ctrl.set_dev_class(class);
-        CLASS_SET.lock().insert(index);
-        narf_filesystem::bluetooth::publish_mgmt_event(&class_of_dev_changed(index, class));
-        ext_info::changed(index, MgmtSocket::NONE);
-    } else {
-        ctrl.set_dev_class(class);
-        CLASS_SET.lock().insert(index);
-        // No event, no HCI: the reply is the zeroed class and the
-        // value is announced when the controller powers on.
-        return cmd_complete(index, OP_SET_DEV_CLASS, STATUS_SUCCESS, &[0, 0, 0]);
-    }
-    cmd_complete(index, OP_SET_DEV_CLASS, STATUS_SUCCESS, &class)
 }
 
 /// SET_LOCAL_NAME (0x000f): 249-byte name + 11-byte short name.
@@ -4208,7 +4157,7 @@ fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Result<Vec<V
                 2
             )]
         }
-        OP_SET_DEV_CLASS => alloc::vec![set_dev_class(index, params)],
+        OP_SET_DEV_CLASS => alloc::vec![class::set(index, params)],
         OP_SET_LOCAL_NAME => alloc::vec![set_local_name(index, from, params)],
         OP_SET_ADVERTISING => alloc::vec![set_advertising(index, from, params)],
         OP_SET_BREDR => alloc::vec![set_bredr(index, from, params)],
@@ -4351,7 +4300,7 @@ pub fn forget_settings(index: u16) {
     LINK_KEYS.lock().remove(&index);
     IO_CAPABILITY.lock().remove(&index);
     NAME_SET.lock().remove(&index);
-    CLASS_SET.lock().remove(&index);
+    class::forget(index);
     DISCOV_TIMEOUT.lock().remove(&index);
     EXTERNAL_CONFIG.lock().remove(&index);
     ADVERTISING.lock().remove(&index);
@@ -4420,10 +4369,11 @@ mod tests {
 
     /// Enqueue the Command Completes a power-on consumes, in order
     /// (Reset, Set Event Mask, identity, then the six setting
-    /// writes). The identity is re-read (`rewrite_* = false`,
-    /// `name`/`class` are what the reads return) or re-written
-    /// (`rewrite_* = true`, the write's CC is enqueued instead)
-    /// depending on whether userspace set it.
+    /// writes). The name is re-read (`rewrite_name = false`, `name` is
+    /// what the read returns) or re-written (the write's CC is
+    /// enqueued instead) depending on whether userspace set it. The
+    /// class is read, `class`, and written where another one is
+    /// wanted: 0, or what userspace set (`rewrite_class = true`).
     fn enqueue_power_on_ccs(
         lt: &LoopbackTransport,
         name: &[u8; 248],
@@ -4438,10 +4388,9 @@ mod tests {
         } else {
             lt.enqueue_event(cc(op::HCI_READ_LOCAL_NAME, 0, name));
         }
-        if rewrite_class {
+        lt.enqueue_event(cc(op::HCI_READ_CLASS_OF_DEVICE, 0, class));
+        if rewrite_class || *class != [0; 3] {
             lt.enqueue_event(cc(op::HCI_WRITE_CLASS_OF_DEVICE, 0, &[]));
-        } else {
-            lt.enqueue_event(cc(op::HCI_READ_CLASS_OF_DEVICE, 0, class));
         }
         lt.enqueue_event(cc(op::HCI_WRITE_SCAN_ENABLE, 0, &[]));
         lt.enqueue_event(cc(op::HCI_WRITE_AUTHENTICATION_ENABLE, 0, &[]));
@@ -5342,8 +5291,8 @@ mod tests {
 
     /// #815: SET_DEV_CLASS / SET_LOCAL_NAME write the controller
     /// while powered (announcing the change), store with no HCI
-    /// while unpowered (zeroed class reply), and are re-written —
-    /// not re-read — on the next power-on.
+    /// while unpowered (zeroed class reply), and are re-written on
+    /// the next power-on. A power-off tells of the class 0.
     fn smoke_mgmt_set_dev_class_and_local_name() -> TestResult {
         let mut name = [0u8; 248];
         name[..9].copy_from_slice(b"narf-mgmt");
@@ -5354,22 +5303,32 @@ mod tests {
         };
         let (lt, index) = setup_controller(info);
         let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
-        let powered = power_on(&lt, index, &name, &[0x04, 0x0C, 0x02], false, false);
+        // The controller's own class gives way to none.
+        let powered = power_on(&lt, index, &name, &[0x04, 0x0C, 0x02], false, false)
+            && captured(EV_CLASS_OF_DEV_CHANGED, index, &[0, 0, 0]);
         CAPTURED.lock().clear();
+        // The minor class has a format type, or the major one more than that.
+        let bad_class = [[0x04, 0x15], [0x24, 0x14]].iter().all(|class| {
+            let r = handle(&mgmt_cmd(OP_SET_DEV_CLASS, index, class));
+            is_cmd_status(&r, OP_SET_DEV_CLASS, STATUS_INVALID_PARAMS)
+        });
         // Powered, both writes go to the controller: queue their CCs.
         lt.enqueue_event(cc(op::HCI_WRITE_CLASS_OF_DEVICE, 0, &[]));
-        let r = handle(&mgmt_cmd(OP_SET_DEV_CLASS, index, &[0x0C, 0x02]));
-        let class_ok = is_cmd_complete(&r, OP_SET_DEV_CLASS, STATUS_SUCCESS)
-            && r[0][9..12] == [0x04, 0x0C, 0x02][..];
+        let r = handle(&mgmt_cmd(OP_SET_DEV_CLASS, index, &[0x04, 0x14]));
+        let class_ok = bad_class
+            && is_cmd_complete(&r, OP_SET_DEV_CLASS, STATUS_SUCCESS)
+            && r[0][9..12] == [0x14, 0x04, 0x00][..];
         let wrote_class = lt
             .sent_commands()
             .iter()
-            .any(|c| c.opcode == op::HCI_WRITE_CLASS_OF_DEVICE && c.params == [0x04, 0x0C, 0x02]);
-        let announced_class = CAPTURED.lock().iter().any(|e| {
-            e.len() >= 9
-                && u16::from_le_bytes([e[0], e[1]]) == EV_CLASS_OF_DEV_CHANGED
-                && e[6..9] == [0x04, 0x0C, 0x02][..]
-        });
+            .any(|c| c.opcode == op::HCI_WRITE_CLASS_OF_DEVICE && c.params == [0x14, 0x04, 0x00]);
+        let announced_class = captured(EV_CLASS_OF_DEV_CHANGED, index, &[0x14, 0x04, 0x00]);
+        // What it is already is neither written nor told.
+        CAPTURED.lock().clear();
+        let r = handle(&mgmt_cmd(OP_SET_DEV_CLASS, index, &[0x04, 0x14]));
+        let class_ok = class_ok
+            && is_cmd_complete(&r, OP_SET_DEV_CLASS, STATUS_SUCCESS)
+            && CAPTURED.lock().is_empty();
         let mut params = [0u8; 260];
         params[..12].copy_from_slice(b"narf-renamed");
         params[249..253].copy_from_slice(b"narf");
@@ -5393,10 +5352,24 @@ mod tests {
         let bad = handle(&mgmt_cmd(OP_SET_LOCAL_NAME, index, &bad_params));
         let bad_rejected = is_cmd_status(&bad, OP_SET_LOCAL_NAME, STATUS_INVALID_PARAMS);
         enqueue_power_off_cc(&lt);
+        CAPTURED.lock().clear();
         let _ = handle(&mgmt_cmd(OP_SET_POWERED, index, &[0]));
+        // The class 0, then the settings.
+        let told: Vec<u16> = CAPTURED
+            .lock()
+            .iter()
+            .map(|e| u16::from_le_bytes([e[0], e[1]]))
+            .collect();
+        let class_gone =
+            told == [
+                EV_CLASS_OF_DEV_CHANGED,
+                EV_EXT_INFO_CHANGED,
+                EV_NEW_SETTINGS,
+            ] && captured(EV_CLASS_OF_DEV_CHANGED, index, &[0, 0, 0])
+                && handle(&mgmt_cmd(OP_READ_INFO, index, &[]))[0][26..29] == [0, 0, 0][..];
         let sent_before = lt.sent_commands().len();
         CAPTURED.lock().clear();
-        let r = handle(&mgmt_cmd(OP_SET_DEV_CLASS, index, &[0x08, 0x01]));
+        let r = handle(&mgmt_cmd(OP_SET_DEV_CLASS, index, &[0x05, 0x40]));
         let unpowered_class = is_cmd_complete(&r, OP_SET_DEV_CLASS, STATUS_SUCCESS)
             && r[0][9..12] == [0, 0, 0][..]
             && lt.sent_commands().len() == sent_before
@@ -5409,11 +5382,11 @@ mod tests {
             .iter()
             .any(|c| c.opcode == op::HCI_WRITE_LOCAL_NAME && c.params[..12] == b"narf-renamed"[..])
             && lt.sent_commands()[sent_before..].iter().any(|c| {
-                c.opcode == op::HCI_WRITE_CLASS_OF_DEVICE && c.params == [0x04, 0x08, 0x01]
+                c.opcode == op::HCI_WRITE_CLASS_OF_DEVICE && c.params == [0x40, 0x05, 0x00]
             });
         let info = handle(&mgmt_cmd(OP_READ_INFO, index, &[]));
         let read_back =
-            info[0][26..29] == [0x04, 0x08, 0x01][..] && info[0][29..41] == b"narf-renamed"[..];
+            info[0][26..29] == [0x40, 0x05, 0x00][..] && info[0][29..41] == b"narf-renamed"[..];
         if let Some(prev) = previous {
             narf_filesystem::bluetooth::install_mgmt_event_sink(prev);
         }
@@ -5429,6 +5402,9 @@ mod tests {
         }
         if !bad_rejected {
             return TestResult::Fail("unterminated SET_LOCAL_NAME was not INVALID_PARAMS");
+        }
+        if !class_gone {
+            return TestResult::Fail("a power-off did not tell of the class 0");
         }
         if !unpowered_class || !unpowered_name {
             return TestResult::Fail(

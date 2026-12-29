@@ -502,6 +502,10 @@ identity and complete firmware/protocol enable before generic HCI commands.
   GET_ADV_SIZE_INFO say what is supported (31-byte payloads, or
   251 with sets) with
   the kernel's `tlv_data_max_len` size math.
+  The Class of Device is the one that SET_DEV_CLASS gave, or 0 without that,
+  and is written at the power-on where the controller has another. While the
+  controller is off it is 0, of which a power-off tells
+  (`mgmt_class.rs`, Linux `hci_update_class_sync`, `__mgmt_power_off`).
   READ_EXT_INFO has Linux's layout, and a socket that has used it gets
   EXT_INFO_CHANGED for a new class, name or appearance in place of the
   events for each (`mgmt_ext_info.rs`).
