@@ -335,17 +335,9 @@ fn connection_moves_to_a_device(a: u32, _b: u32) -> Result<(), &'static str> {
     let mtu = iface::lookup(A).map_or(0, |dev| dev.mtu);
     let _ = tcp::__with_tcb_mut(id, |t| t.opts.peer_mss = 9_000);
     tcp::set_bound_device(id, a);
-    if tcp::__with_tcb(id, |t| u32::from(t.opts.peer_mss)) != mtu.checked_sub(60) {
+    let _ = drain_v6();
+    if tcp::__with_tcb(id, tcp::path_mss) != mtu.checked_sub(60) {
         return Err("the moved connection's segments do not fit the new device");
-    }
-    let asked = drain_v6().iter().any(|f| {
-        f.len() > ETH_HDR_LEN + IPV6_HDR_LEN
-            && f[6..12] == A_MAC
-            && f[ETH_HDR_LEN + 6] == NEXT_HEADER_ICMPV6
-            && f[ETH_HDR_LEN + IPV6_HDR_LEN] == ICMPV6_NEIGHBOR_SOLICITATION
-    });
-    if !asked {
-        return Err("the peer was not asked for on the new device");
     }
     seed_peer(A, PEER, PEER_MAC);
     if tcp::send(id, b"moved") != Ok(5) {

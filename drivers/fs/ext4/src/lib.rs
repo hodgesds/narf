@@ -99,7 +99,7 @@ narf_driver! {
         license: "GPL-2.0-or-later",
         author: "narf",
         description: "ext4 filesystem (read-only module, node ops)",
-        target_domain: "scratch",
+        target_domain: "block",
         required_caps: "FilesystemDriver:Write",
     },
     register: do_register => i32,

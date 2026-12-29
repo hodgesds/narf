@@ -30,6 +30,8 @@
 //!   tables and the PT registry are tagged the same way — an
 //!   untagged one faults in the entry prefix of the first trap
 //!   taken with FRAME closed, recursively;
+//! * the guard value of the stack canaries is tagged too, since
+//!   functions with a canary run and return with FRAME closed;
 //! * only when every one of those ranges tagged successfully
 //!   are the domain trap-stack swap hooks installed and the
 //!   trap-table half of the FRAME-close gate recorded
@@ -173,6 +175,10 @@ pub fn tag_bsp_trap_tables() {
     for (what, va, len) in narf_memory::tcb_static_ranges() {
         all_tagged &= tag_range(what, va, len);
     }
+    // Compiler-emitted canary checks read the guard in whatever rights the
+    // function returns with, those of a closed scope included.
+    let guard = core::ptr::addr_of!(crate::bare::canary::__stack_chk_guard) as u64;
+    all_tagged &= tag_range("stack guard", guard, 8);
     if !all_tagged {
         // Fail closed: no swap hooks, no live verification, so
         // gated entry downgrades instead of closing FRAME over

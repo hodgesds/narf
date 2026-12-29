@@ -293,6 +293,8 @@ fn smoke_iwl_mld_link_grade_tables_chan_load_and_puncturing() -> TestResult {
     }
     if bss_load_channel_util(&[0, 0, 11, 5, 1, 0, 77, 0, 0]) != Some(77)
         || bss_load_channel_util(&[11, 4, 1, 0, 77, 0]).is_some()
+        || bss_load_channel_util(&[11, 2, 1, 0]).is_some()
+        || bss_load_channel_util(&[11, 0]).is_some()
     {
         return TestResult::Fail("BSS Load element parse wrong");
     }

@@ -32,6 +32,7 @@ pub const OFFLOADS: OffloadCapabilities = OffloadCapabilities {
     rx_checksum: true,
     max_tso_bytes: 0,
     vlan_insert: false,
+    ..OffloadCapabilities::NONE
 };
 
 const IPPROTO_TCP: u8 = 6;

@@ -3465,7 +3465,7 @@ impl<I: Port<Buffer = M>, M: Memory> Prepared<I, M> {
                     && bytes[1] & 3 == 2
                     && bytes[4..10] == own
                     && bytes[22] & 15 == 0)
-                    .then_some(usize::from(bytes[24] & 15))
+                    .then(|| usize::from(bytes[24] & 15))
                     .filter(|tid| self.station.rx_ba.get(*tid).is_some_and(Option::is_some));
                 let sequence = u16::from_le_bytes([bytes[22], bytes[23]]) >> 4;
                 let aggregated = frame.aggregated();

@@ -14,7 +14,7 @@
 
 use super::*;
 use alloc::{string::String, sync::Arc, vec::Vec};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 use narf_net::netlink_generic::{publish_event, RequestContext};
 use zeroize::Zeroizing;
 
@@ -255,7 +255,7 @@ impl Cache {
         u32::try_from(now.saturating_sub(at) / 1_000_000).unwrap_or(u32::MAX)
     }
 }
-static CACHE: IrqSafeSpinLock<Vec<Cache>> = IrqSafeSpinLock::new(Vec::new());
+static CACHE: SharedRegistryLock<Vec<Cache>> = SharedRegistryLock::new(Vec::new());
 
 /// Called only by the typed, exact-source radio event facade after native
 /// BSS admission. A background scan never replaces another identity's cache

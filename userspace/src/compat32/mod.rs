@@ -25,6 +25,7 @@
 
 pub(crate) mod conv;
 pub(crate) mod ctx;
+pub(crate) mod groups;
 pub(crate) mod ipc;
 pub(crate) mod legacy;
 pub(crate) mod misc;

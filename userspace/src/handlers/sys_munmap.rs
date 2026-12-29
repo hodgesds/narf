@@ -67,11 +67,15 @@ fn munmap_current_locked(as_ref: &AddressSpace, base: VirtAddr, len: u64) -> Res
     if crate::mapped_file::split_refused(as_ref.identity(), base.as_u64(), base.as_u64() + len) {
         return Err(EINVAL);
     }
-    crate::mapped_file::publish_current_punch(as_ref.identity(), base.as_u64(), len, || {
-        // SAFETY: every caller holds `as_ref.with_vma_transaction()`.
-        unsafe { as_ref.punch_fixed_locked_for_syscall(base, len) }
-    })
-    .map_err(|_| ENOMEM)?;
+    // SAFETY: every caller holds `as_ref.with_vma_transaction()`.
+    let punched = unsafe {
+        as_ref.with_shared_transaction_over(base, len, |shared| {
+            crate::mapped_file::publish_current_punch(as_ref.identity(), base.as_u64(), len, || {
+                as_ref.punch_fixed_locked_for_syscall_with_shared(base, len, shared)
+            })
+        })
+    };
+    punched.map_err(|_| ENOMEM)?;
     // The closed VMAs' policies go with them.
     drop_mbind_range(as_ref.identity(), base.as_u64(), len);
     Ok(())

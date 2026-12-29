@@ -119,6 +119,12 @@ impl VmaLock {
         self.lock.lock()
     }
 
+    /// Test-only: whether a VMA operation is on now.
+    #[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+    pub(super) fn is_held(&self) -> bool {
+        self.lock.try_lock().is_none()
+    }
+
     fn excludes_swap(&self) -> bool {
         self.quiescers.load(Ordering::SeqCst) != 0
     }

@@ -16,9 +16,9 @@ fn register(name: &str) -> usize {
 fn unregister(handle: usize) {
     UNREGISTERED.lock().push(handle);
 }
-static HARD: IrqSafeSpinLock<Vec<(usize, bool)>> = IrqSafeSpinLock::new(Vec::new());
-fn set_hard(handle: usize, blocked: bool) {
-    HARD.lock().push((handle, blocked));
+static HARD: IrqSafeSpinLock<Vec<(usize, bool, u8)>> = IrqSafeSpinLock::new(Vec::new());
+fn set_hard(handle: usize, blocked: bool, reasons: u8) {
+    HARD.lock().push((handle, blocked, reasons));
 }
 
 /// cfg80211's wiphy rfkill: a wiphy seen before the core is connected is
@@ -89,7 +89,7 @@ fn smoke_wiphy_rfkill_hardware_block() -> TestResult {
         set_hard,
     });
     wiphy_added(PHY);
-    if REGISTERED.lock().len() != 1 || *HARD.lock() != [(100, true)] {
+    if REGISTERED.lock().len() != 1 || *HARD.lock() != [(100, true, HARD_BLOCK_SIGNAL)] {
         return TestResult::Fail("early hardware block not reported at registration");
     }
     set_hw_blocked(PHY, true);
@@ -100,8 +100,21 @@ fn smoke_wiphy_rfkill_hardware_block() -> TestResult {
         return TestResult::Fail("soft unblock cleared a hardware block");
     }
     set_hw_blocked(PHY, false);
-    if blocked(PHY) || hw_blocked(PHY) || *HARD.lock() != [(100, true), (100, false)] {
+    let reports = [
+        (100, true, HARD_BLOCK_SIGNAL),
+        (100, false, HARD_BLOCK_SIGNAL),
+    ];
+    if blocked(PHY) || hw_blocked(PHY) || *HARD.lock() != reports {
         return TestResult::Fail("hardware unblock not applied or not reported");
+    }
+    // Two reasons: the radio is blocked until both are gone.
+    set_hw_blocked(PHY, true);
+    set_hw_blocked_for(PHY, true, HARD_BLOCK_NOT_OWNER);
+    set_hw_blocked(PHY, false);
+    let still = hw_blocked(PHY);
+    set_hw_blocked_for(PHY, false, HARD_BLOCK_NOT_OWNER);
+    if !still || hw_blocked(PHY) || HARD.lock().len() != 6 {
+        return TestResult::Fail("a hardware block with two reasons");
     }
     wiphy_added(PHY);
     if REGISTERED.lock().len() != 1 {
@@ -111,3 +124,26 @@ fn smoke_wiphy_rfkill_hardware_block() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("wireless/rfkill", smoke_wiphy_rfkill_hardware_block);
+
+/// A driver reports its switch from its own domain; netlink, sysfs and the
+/// other drivers read the list, so it may not be that domain's memory.
+fn smoke_wiphy_rfkill_state_is_shared() -> TestResult {
+    __test_reset();
+    const FIRST: u64 = 0x51_0100;
+    {
+        let _scope = narf_scheduler::domain_scope::NestedDomainScope::enter(
+            narf_lib::id::DomainId::DRIVER_0,
+        );
+        for wiphy in FIRST..FIRST + 40 {
+            set_hw_blocked(wiphy, true);
+        }
+    }
+    let shared = narf_memory::is_shared(PHYS.lock().as_slice());
+    let kept = hw_blocked(FIRST) && hw_blocked(FIRST + 39);
+    __test_reset();
+    if !shared || !kept {
+        return TestResult::Fail("the wiphys' switch states belong to one driver's domain");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("wireless/rfkill", smoke_wiphy_rfkill_state_is_shared);

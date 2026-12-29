@@ -531,6 +531,8 @@ fn smoke_spawn_during_the_release_is_not_lost() -> TestResult {
     );
     let end = narf_time::Deadline::after_ns(LONG);
     while FINISHED.load(Ordering::Acquire) < BURST + 1 && !end.expired() {
+        // This CPU may run masked, and a peer may wait for its answer.
+        narf_lib::sync::service_masked_spin();
         let _ = crate::poll_one_round();
         let _ = narf_time::hrtimer::hrtimer_run_softirq();
     }
