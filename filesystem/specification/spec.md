@@ -5256,6 +5256,8 @@ derive protocol in-use, TIME-WAIT, and allocation counts from the same
 namespace-scoped socket snapshots as the protocol tables. The `mem` fields are the
 pages of a protocol in all namespaces, and `orphan` its closed connections
 (`narf_net::sk_mem`, `narf_net::tcp::mem`).
+The `Tcp` line of `/proc/net/snmp` has the counters of the namespace
+(`narf_lib::sysctl::tcp_mib`, `narf_net::tcp::snmp`).
 `/proc/net/netstat` emits positionally paired `TcpExt`, `IpExt`, and
 `MPTcpExt` header/value rows; `TcpExt` has every Linux column, 0 where NARF
 does not count. It consumes the namespace-scoped SNMP snapshot and leaves unavailable
@@ -5553,7 +5555,8 @@ coverage are recorded in
 
 `procfs::sys_net` serves `/proc/sys/net`. The keys below `conf/<device>/` are a
 device's, and those that the socket layer registers for itself
-(`net/core/rps_default_mask`, `net/ipv4/ping_group_range`,
+(`net/core/rps_default_mask`, `net/core/somaxconn`, `net/ipv4/ping_group_range`,
+`net/ipv4/tcp_*` but `tcp_mem` and `tcp_max_orphans`,
 `net/vsock/child_ns_mode`) are its reader's network
 namespace's; the others hold for the machine, where Linux has them once for each
 network namespace. `net/ipv6/conf` is that of the namespace whose task opens a file:
