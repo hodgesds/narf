@@ -3452,7 +3452,7 @@ fn publish_bridge_attrs(
     dir: &Arc<Kobject>,
     key: &str,
     attrs: &'static [(&'static str, u16)],
-    show: fn(&BridgePortHooks) -> fn(&str, &str) -> Option<String>,
+    show: fn(&BridgePortHooks) -> BridgeShowFn,
     store: fn(&BridgePortHooks) -> BridgeStoreFn,
 ) {
     for &(attr, mode) in attrs {
@@ -3474,6 +3474,9 @@ fn publish_bridge_attrs(
         });
     }
 }
+
+/// What [`BridgePortHooks`] has to show a file.
+type BridgeShowFn = fn(&str, &str) -> Option<String>;
 
 /// What [`BridgePortHooks`] has to store a file.
 type BridgeStoreFn = fn(&str, &str, &[u8]) -> Result<(), crate::FsError>;
