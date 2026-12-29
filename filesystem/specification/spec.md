@@ -1177,7 +1177,8 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   both sides of the swap so a reader sampling across it retries. The move
   returns `None` when nothing was cached for the old name (a cold dcache);
   a negative dentry for the old name is left alone, since the name is still
-  absent. Cross-directory renames and `RENAME_EXCHANGE` keep the unhash +
+  absent, or the name of a whiteout that no lookup has met. Cross-directory
+  renames and `RENAME_EXCHANGE` keep the unhash +
   republish path: the moved dentry's parent pointer cannot be re-pointed
   at the `DirOps` layer, where the new parent dentry is not in hand. The
   in-memory filesystems (memfs, tmpfs, ramfs — one shared `MemDir`
@@ -4366,6 +4367,11 @@ suppresses subsequent `FUSE_SYNCFS` requests, matching Linux.
 between two directories of one filesystem. FUSE translates the target
 directory inode into `fuse_rename_in.newdir` / the `FUSE_LINK` request
 node and uses `FUSE_RENAME2` when Linux `RENAME_*` flags are present.
+`DirOps::rename_whiteout` is `rename_to` with `RENAME_WHITEOUT`: the old name
+becomes the character device 0/0 with mode 0, owned by the user and group that
+the caller passes, in the same step as the move. memfs, ext2/ext4 and btrfs
+make it; FUSE asks its server for it (`FUSE_RENAME2`). An overlay refuses the
+flag, as Linux does, and so does every filesystem that keeps the default.
 Operations spanning distinct connections or mounts report `EXDEV`.
 
 `FileOps` and `DirOps` expose set/get/list/remove extended-attribute

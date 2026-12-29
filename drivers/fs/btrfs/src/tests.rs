@@ -6126,6 +6126,87 @@ fn smoke_btrfs_rename_cross_dir() -> TestResult {
 
 kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_rename_cross_dir);
 
+/// `RENAME_WHITEOUT` (`btrfs_rename`): in one directory and between two, onto a
+/// new name and an old one, the old name becomes the character device 0/0 of the
+/// caller, and the disk says so too. `RENAME_NOREPLACE` refuses a name that is
+/// there and leaves everything as it was.
+fn smoke_btrfs_rename_whiteout() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FileType, FsInstance};
+
+    let vol = match mount_sparse(FIXTURE_FST_SPARSE) {
+        Ok(v) => v,
+        Err(_) => return TestResult::Fail("fst fixture failed to mount"),
+    };
+    let device: Arc<RamBlockDevice> = vol.device.clone();
+    let root = vol.root();
+    let Some(Ok(sub)) = poll_once(root.mkdir("sub")) else {
+        return TestResult::Fail("mkdir failed");
+    };
+    for name in ["one", "two", "three"] {
+        if !matches!(poll_once(root.create(name)), Some(Ok(_))) {
+            return TestResult::Fail("create failed");
+        }
+    }
+    let owner = (1000, 1001);
+    if poll_once(root.rename_whiteout("one", &*root, "two", true, owner))
+        != Some(Err(FsError::AlreadyExists))
+        || poll_once(root.rename_to("one", &*root, "two", 1)) != Some(Err(FsError::AlreadyExists))
+    {
+        return TestResult::Fail("RENAME_NOREPLACE replaced a name");
+    }
+    let whiteouts = |root: &dyn narf_filesystem::DirOps, names: &[&str]| {
+        names.iter().all(|name| {
+            matches!(poll_once(root.lookup_async(name)), Some(Ok(node))
+                if node.stat().mode.file_type == FileType::Special
+                    && node.stat().mode.perms == 0
+                    && node.rdev() == 0
+                    && node.owners() == owner)
+        })
+    };
+    if whiteouts(&*root, &["one"]) {
+        return TestResult::Fail("a refused rename left a whiteout");
+    }
+    // Over a name, to a new name, and to another directory.
+    if poll_once(root.rename_whiteout("one", &*root, "two", false, owner)) != Some(Ok(()))
+        || poll_once(root.rename_whiteout("two", &*root, "four", true, owner)) != Some(Ok(()))
+        || poll_once(root.rename_whiteout("three", &*sub, "five", true, owner)) != Some(Ok(()))
+    {
+        return TestResult::Fail("a rename with a whiteout failed");
+    }
+    let _ = poll_once(vol.sync_to_disk());
+    let again = match poll_once(BtrfsVolume::mount(device, DomainId::DRIVER_0)) {
+        Some(Ok(v)) => v,
+        _ => return TestResult::Fail("remount failed"),
+    };
+    for root in [root, again.root()] {
+        if !whiteouts(&*root, &["one", "two", "three"]) {
+            return TestResult::Fail("an old name is no whiteout");
+        }
+        let Some(Ok(sub)) = poll_once(root.lookup_dir_async("sub")) else {
+            return TestResult::Fail("lookup of the other directory failed");
+        };
+        for (dir, name) in [(&root, "four"), (&sub, "five")] {
+            match poll_once(dir.lookup_async(name)) {
+                Some(Ok(file)) if file.stat().mode.file_type == FileType::File => {}
+                _ => return TestResult::Fail("the file has not its new name"),
+            }
+        }
+        let count = |name: &str| match poll_once(root.enumerate_async(0, 64)) {
+            Some(Ok(list)) => list.iter().filter(|(have, _)| have == name).count(),
+            _ => 0,
+        };
+        if ["one", "two", "three", "four"]
+            .iter()
+            .any(|name| count(name) != 1)
+        {
+            return TestResult::Fail("the directory does not list each name once");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/btrfs", smoke_btrfs_rename_whiteout);
+
 /// Cross-directory `rename` refuses to move a directory into its own subtree
 /// (which would orphan a cycle).
 fn smoke_btrfs_rename_cross_dir_loop_rejected() -> TestResult {
