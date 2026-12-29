@@ -41,6 +41,7 @@
 //! one enumeration scheme; ports have no `power/` group (no port runtime PM),
 //! and no hub is re-powered after an over-current event.
 
+use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -130,10 +131,10 @@ fn shutdown() {
             if limit.expired() || xhci.needs_recovery() {
                 break;
             }
-            narf_scheduler::block_on_spin(async {
+            narf_scheduler::block_on_spin(Box::pin(async {
                 crate::usb2_lpm::disable(&xhci, &dev).await;
                 crate::usb3_lpm::stop(&xhci, &dev).await;
-            });
+            }));
         }
     }
 }

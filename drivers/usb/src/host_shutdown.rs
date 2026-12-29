@@ -12,13 +12,15 @@
 //! firmware or another kernel, finds no DMA and no interrupt of theirs. Each step
 //! ends after a limited time, whatever the hardware does.
 
+use alloc::boxed::Box;
+
 use narf_power::system::register_shutdown_hook;
 
 /// `sd_shutdown`.
 fn shut_down_disks() {
     for xhci in crate::xhci::controllers() {
         if !xhci.needs_recovery() {
-            narf_scheduler::block_on_spin(crate::msc::flush_for_shutdown(&xhci));
+            narf_scheduler::block_on_spin(Box::pin(crate::msc::flush_for_shutdown(&xhci)));
         }
     }
 }
