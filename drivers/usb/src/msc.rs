@@ -3292,8 +3292,9 @@ fn patient_bridge<F: core::future::Future>(fut: F, mut between: impl FnMut() -> 
 /// wire. Slots past the table are left unserialised.
 const MSC_IO_SLOTS: usize = 256 * xhci::MAX_CONTROLLERS;
 static MSC_IO_BUSY: [AtomicBool; MSC_IO_SLOTS] = [const { AtomicBool::new(false) }; MSC_IO_SLOTS];
-/// While the holder sends a user's command, which may take as long as the user
-/// said: the CPU its task is on, and 1. Such a holder lets other tasks run.
+/// While the holder lets other tasks run: the CPU its task is on, and 1. It
+/// sends a user's command, which may take as long as the user said, or is a task
+/// that waits for the disk ([`Interface::run`]).
 static MSC_IO_LONG: [AtomicU32; MSC_IO_SLOTS] = [const { AtomicU32::new(0) }; MSC_IO_SLOTS];
 /// How many wait for the interface, not counting the senders of users'
 /// commands.
@@ -3303,8 +3304,12 @@ static MSC_IO_WAITING: [AtomicU32; MSC_IO_SLOTS] = [const { AtomicU32::new(0) };
 /// that has to recover a device that does not answer.
 const MSC_IO_CLAIM_MS: u64 = 2_000;
 
+/// The interface, if it is one of the table, until this is dropped.
+struct Interface(Option<usize>);
+
+/// [`Interface`] for a synchronous caller. The fields drop in this order.
 struct MscIoClaim {
-    idx: Option<usize>,
+    interface: Interface,
     /// Not with a user's command, whose sender lets other tasks run. Everyone
     /// else keeps the CPU: a waiter that cannot leave it would wait in vain for
     /// a holder that has to run there.
@@ -3316,7 +3321,7 @@ fn cpu_mark() -> u32 {
     narf_lib::percpu::current_cpu() as u32 + 1
 }
 
-/// Whether a user's command has the interface.
+/// Whether the interface has a holder that lets other tasks run.
 fn has_long_command(controller: u8, slot_id: u8) -> bool {
     MSC_IO_LONG
         .get(usize::from(controller) * 256 + usize::from(slot_id))
@@ -3340,6 +3345,67 @@ impl Drop for Waiting {
     }
 }
 
+impl Interface {
+    /// Take the interface if nobody has it.
+    fn try_take(idx: usize) -> Option<Self> {
+        let Some(busy) = MSC_IO_BUSY.get(idx) else {
+            return Some(Self(None));
+        };
+        busy.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(Some(idx)))
+    }
+
+    /// For a task that lets others run while it waits for the interface, and
+    /// while it has it. The wait is as long as that of [`MscIoClaim::acquire`].
+    async fn acquire(controller: u8, slot_id: u8) -> Option<Self> {
+        let _waiting = Waiting::new(controller, slot_id);
+        let patience = || narf_time::Deadline::after_ms(MSC_IO_CLAIM_MS);
+        let mut deadline = patience();
+        loop {
+            if let Some(interface) =
+                Self::try_take(usize::from(controller) * 256 + usize::from(slot_id))
+            {
+                interface.hold_long();
+                return Some(interface);
+            }
+            if has_long_command(controller, slot_id) {
+                deadline = patience();
+            } else if deadline.expired() {
+                return None;
+            }
+            narf_scheduler::yield_now().await;
+        }
+    }
+
+    /// Run `exchange` on the interface. Every poll says anew which CPU the task
+    /// is on, since it may move.
+    async fn run<F: core::future::Future>(&self, exchange: F) -> F::Output {
+        let mut exchange = core::pin::pin!(exchange);
+        core::future::poll_fn(|cx| {
+            self.hold_long();
+            exchange.as_mut().poll(cx)
+        })
+        .await
+    }
+
+    /// Have the others wait until the interface is free.
+    fn hold_long(&self) {
+        if let Some(idx) = self.0 {
+            MSC_IO_LONG[idx].store(cpu_mark(), Ordering::Release);
+        }
+    }
+}
+
+impl Drop for Interface {
+    fn drop(&mut self) {
+        if let Some(idx) = self.0 {
+            MSC_IO_LONG[idx].store(0, Ordering::Release);
+            MSC_IO_BUSY[idx].store(false, Ordering::Release);
+        }
+    }
+}
+
 impl MscIoClaim {
     /// Wait for the interface, `patience_ms` at most from when nobody has it
     /// for a user's command. The senders of those (`yields`) leave it to the
@@ -3348,7 +3414,7 @@ impl MscIoClaim {
         let idx = usize::from(controller) * 256 + usize::from(slot_id);
         let Some(busy) = MSC_IO_BUSY.get(idx) else {
             return Some(Self {
-                idx: None,
+                interface: Interface(None),
                 _cpu: None,
             });
         };
@@ -3362,13 +3428,9 @@ impl MscIoClaim {
             let leave =
                 yields && MSC_IO_WAITING[idx].load(Ordering::Acquire) != 0 && !theirs.expired();
             let cpu = (!yields).then(KeepCpu::new);
-            if !leave
-                && busy
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-            {
+            if let Some(interface) = (!leave).then(|| Interface::try_take(idx)).flatten() {
                 return Some(Self {
-                    idx: Some(idx),
+                    interface,
                     _cpu: cpu,
                 });
             }
@@ -3392,18 +3454,7 @@ impl MscIoClaim {
 
     /// Have the others wait until the claim is dropped.
     fn hold_long(&self) {
-        if let Some(idx) = self.idx {
-            MSC_IO_LONG[idx].store(cpu_mark(), Ordering::Release);
-        }
-    }
-}
-
-impl Drop for MscIoClaim {
-    fn drop(&mut self) {
-        if let Some(idx) = self.idx {
-            MSC_IO_LONG[idx].store(0, Ordering::Release);
-            MSC_IO_BUSY[idx].store(false, Ordering::Release);
-        }
+        self.interface.hold_long();
     }
 }
 
@@ -3495,14 +3546,25 @@ async fn flush_disk(xhci: &Xhci, idx: usize) -> bool {
     let Some(disk) = UsbMscBlockDevice::from_index(idx) else {
         return true;
     };
-    // One that is gone has nothing to write.
     let Ok((_, dev)) = disk.transport_snapshot() else {
         return true;
     };
-    let Some(_claim) = io_claim(xhci, &dev) else {
+    let Some(_request) = begin_request(xhci) else {
         return false;
     };
-    dev.flush_for_sleep(xhci, &disk.ways).await
+    // Not for UAS, as in `io_claim`.
+    let interface = match dev.uas {
+        Some(_) => Some(Interface(None)),
+        None => Interface::acquire(dev.controller, dev.slot_id).await,
+    };
+    // One that is gone has nothing to write.
+    if !still_bound(&dev) {
+        return true;
+    }
+    let Some(interface) = interface else {
+        return false;
+    };
+    interface.run(dev.flush_for_sleep(xhci, &disk.ways)).await
 }
 
 /// `sd_shutdown` for every disk of `xhci`. One that fails does not keep the others
@@ -3626,19 +3688,17 @@ fn change_medium(mut unit: MscDevice) {
     let device = xhci.device_generation(slot_id);
     crate::class_registry::spawn_probe((unit.controller, slot_id), async move {
         let _work = xhci.begin_work().await;
-        if device.is_none() || xhci.device_generation(slot_id) != device {
-            return;
-        }
         unit.cmd16 = false;
         {
             // The other units use the interface already.
-            let Some(_interface) =
-                MscIoClaim::acquire(unit.controller, slot_id, MSC_IO_CLAIM_MS, false)
-            else {
+            let Some(interface) = Interface::acquire(unit.controller, slot_id).await else {
                 return;
             };
+            if device.is_none() || xhci.device_generation(slot_id) != device {
+                return;
+            }
             // A unit without a medium has no block device, as in the bind.
-            if unit.read_geometry(&*xhci).await.is_err() {
+            if interface.run(unit.read_geometry(&*xhci)).await.is_err() {
                 return;
             }
         }
@@ -4049,6 +4109,49 @@ mod block_tests {
         result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
     }
     kernel_test_in!("drivers/usb/msc", smoke_msc_commands_wait_for_the_resume);
+
+    /// A task that has the interface lets others run, so new block requests are
+    /// told to wait for as long as it has it, and it waits its own turn without
+    /// keeping the CPU. The slot has no device.
+    fn smoke_msc_task_holds_the_interface_across_a_wait() -> TestResult {
+        use core::task::{Context, Poll, Waker};
+        fn sendable<F: core::future::Future + Send>(fut: F) -> F {
+            fut
+        }
+        const HOST: u8 = (xhci::MAX_CONTROLLERS - 1) as u8;
+        let Some(first) = MscIoClaim::acquire(HOST, 0, MSC_IO_CLAIM_MS, false) else {
+            return TestResult::Skip("the interface is taken");
+        };
+        let mut cx = Context::from_waker(Waker::noop());
+        let exchanging = AtomicBool::new(false);
+        let mut task = alloc::boxed::Box::pin(sendable(async {
+            let interface = Interface::acquire(HOST, 0).await?;
+            let exchange = async {
+                exchanging.store(true, Ordering::Release);
+                narf_scheduler::yield_now().await;
+            };
+            interface.run(exchange).await;
+            Some(())
+        }));
+        if task.as_mut().poll(&mut cx).is_ready() || exchanging.load(Ordering::Acquire) {
+            return TestResult::Fail("two had the interface");
+        }
+        drop(first);
+        if task.as_mut().poll(&mut cx).is_ready() || !exchanging.load(Ordering::Acquire) {
+            return TestResult::Fail("the task did not take the free interface");
+        }
+        if !has_long_command(HOST, 0) {
+            return TestResult::Fail("nobody is told that the holder lets others run");
+        }
+        if task.as_mut().poll(&mut cx) != Poll::Ready(Some(())) || has_long_command(HOST, 0) {
+            return TestResult::Fail("the task did not give the interface back");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "drivers/usb/msc",
+        smoke_msc_task_holds_the_interface_across_a_wait
+    );
 }
 
 /// The built-in binder and `usb-storage.ko` must put identical bytes on the
