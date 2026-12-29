@@ -10487,7 +10487,7 @@ pub fn linger_close_decision(
 #[cfg(any(test, feature = "kernel-test"))]
 mod syn_queue_tests {
     use super::*;
-    use narf_kernel_test::{kernel_test_in, kt_assert_eq, TestResult};
+    use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 
     /// `reqsk_timer_handler`: a half-open child gets the SYN-ACK retries of
     /// `net.ipv4.tcp_synack_retries` or of its listener's `TCP_SYNCNT`, and
