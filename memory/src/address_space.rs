@@ -3039,9 +3039,10 @@ fn user_leaf_flags(
     } else {
         PtFlags::AP_RO_EL0
     };
-    // No user page is executable at EL1, whatever EL0 may do with it: Linux's
-    // user protections all carry `PTE_PXN` (`asm/pgtable-prot.h`).
-    flags = flags | PtFlags::PXN;
+    // No user page is executable at EL1, whatever EL0 may do with it, and none is
+    // global, so that it is known by the ASID of its address space alone: Linux's
+    // user protections all carry `PTE_PXN` and `PTE_NG` (`asm/pgtable-prot.h`).
+    flags = flags | PtFlags::PXN | PtFlags::NOT_GLOBAL;
     if !perms.contains(RegionPerms::EXEC) {
         flags = flags | PtFlags::UXN;
     } else if perms.contains(RegionPerms::GUARDED) {

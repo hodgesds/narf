@@ -107,6 +107,7 @@ pub mod zpool;
 pub mod zram;
 pub mod zswap;
 
+mod asid_tests;
 mod device_revoke_tests;
 mod dma_pin_tests;
 mod guard_tests;

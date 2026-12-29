@@ -99,6 +99,11 @@ impl PtFlags {
     /// Access Flag: must be 1 to avoid Access Flag faults.
     pub const AF: Self = Self(1 << 10);
 
+    /// nG: the translation belongs to the ASID it was made under. Every user page has it
+    /// (Linux `PTE_NG` in `_PAGE_SHARED` and its like), so that another address space never
+    /// finds it, and `TLBI ASIDE1IS`, which leaves global entries alone, retires it.
+    pub const NOT_GLOBAL: Self = Self(1 << 11);
+
     /// GP — Guarded Page (ARM DDI0487 D8.4, FEAT_BTI). An indirect branch whose
     /// target lies in a guarded page must land on a `BTI`, `PACIASP` or
     /// `PACIBSP` instruction; otherwise the CPU takes a Branch Target Exception.
@@ -488,6 +493,19 @@ fn tlbi_va_operand(virt: VirtAddr) -> u64 {
     (virt.as_u64() >> 12) & ((1 << 44) - 1)
 }
 
+/// The leaf that maps `virt` to `phys` with `flags`. In the low half, which TTBR0
+/// and its ASID translate, it has nG whatever its maker asked for, as every
+/// protection of Linux has that a program's page or `efi_mm` is mapped with. Kernel
+/// leaves are the same under every ASID and stay global.
+fn leaf_for(virt: VirtAddr, phys: PhysAddr, flags: PtFlags) -> PageTableEntry {
+    let scope = if virt.as_u64() >> 48 == 0 {
+        PtFlags::NOT_GLOBAL
+    } else {
+        PtFlags::EMPTY
+    };
+    PageTableEntry::new(phys, flags | scope)
+}
+
 /// Largest run of 4 KiB pages invalidated one `TLBI` at a time. A longer one is
 /// retired by a single wider `TLBI`. Linux goes over at `MAX_DVM_OPS`, 512
 /// operations, without range TLBI (`__flush_tlb_range_limit_excess`), which is
@@ -859,7 +877,7 @@ pub(crate) unsafe fn map_2mb_locked(
         return Err(MapError::AlreadyMapped);
     }
     let base = PtFlags::VALID | PtFlags::AF | PtFlags::SH_INNER | PtFlags::ATTR_NORMAL;
-    l2.entries[idx.l2] = PageTableEntry::new(phys, base | flags);
+    l2.entries[idx.l2] = leaf_for(virt, phys, base | flags);
     // SAFETY: publish the descriptor before returning — see `publish_table_write`.
     unsafe { publish_table_write() };
     unsafe { tlb_invalidate_va_all_asids_inner_shareable(virt) };
@@ -910,7 +928,7 @@ pub(crate) unsafe fn map_1gb_locked(
         return Err(MapError::AlreadyMapped);
     }
     let base = PtFlags::VALID | PtFlags::AF | PtFlags::SH_INNER | PtFlags::ATTR_NORMAL;
-    l1.entries[idx.l1] = PageTableEntry::new(phys, base | flags);
+    l1.entries[idx.l1] = leaf_for(virt, phys, base | flags);
     // SAFETY: publish the descriptor before returning — see `publish_table_write`.
     unsafe { publish_table_write() };
     unsafe { tlb_invalidate_va_all_asids_inner_shareable(virt) };
@@ -1085,7 +1103,7 @@ unsafe fn map_4kb_locked(
         | PtFlags::AF
         | PtFlags::SH_INNER
         | PtFlags::ATTR_NORMAL;
-    l3.entries[idx.l3] = PageTableEntry::new(phys, base | flags);
+    l3.entries[idx.l3] = leaf_for(virt, phys, base | flags);
     if publish {
         // SAFETY: publish the descriptor before returning — see
         // `publish_table_write`.
@@ -1158,7 +1176,7 @@ unsafe fn map_4kb_scatter_range_locked(
             | PtFlags::AF
             | PtFlags::SH_INNER
             | PtFlags::ATTR_NORMAL;
-        l3.entries[idx.l3] = PageTableEntry::new(phys, base_flags | flags);
+        l3.entries[idx.l3] = leaf_for(virt, phys, base_flags | flags);
     }
     (attempted, Ok(()))
 }
@@ -1589,7 +1607,7 @@ pub unsafe fn protect_4kb(root: PhysAddr, virt: VirtAddr, flags: PtFlags) -> Res
         | PtFlags::AF
         | PtFlags::SH_INNER
         | PtFlags::ATTR_NORMAL;
-    l3.entries[idx.l3] = PageTableEntry::new(leaf.addr(), base | flags);
+    l3.entries[idx.l3] = leaf_for(virt, leaf.addr(), base | flags);
 
     // SAFETY: publish the descriptor, then retire the stale translation on
     // every PE in the inner-shareable domain — peers may hold the old,
