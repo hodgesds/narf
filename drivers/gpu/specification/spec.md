@@ -33,7 +33,11 @@ infrastructure (Phase B).
 
 ## 2. Assumptions
 
-- `memory/` has a dedicated domain for the GPU driver.
+- `memory/` has a dedicated domain for the GPU driver, `DomainId::DRIVER_2`.
+  Files, service tasks and power callbacks run in it (`domain.rs`: `spawn`,
+  `spawn_stackful`, `enter`, `Owned`). What the rest of the kernel keeps, such
+  as a mapping's owner, a connector, an I2C bus or a hwmon device, is shared
+  memory, and a call through it enters the domain.
 - **P2P DMA is an *optional* optimisation, not a requirement.** When
   `io::p2p_available(src, dst)` returns false (typical in QEMU and
   on consumer-class boards without ACS support across the relevant

@@ -141,9 +141,9 @@ fn smoke_led_registry_add_remove() -> TestResult {
 }
 kernel_test_in!("drivers/leds", smoke_led_registry_add_remove);
 
-// ── Test 2: registry deduplication ───────────────────────────────
+// ── Test 2: names in the class are unique ───────────────────────────────
 
-fn smoke_led_registry_dedup() -> TestResult {
+fn smoke_led_registry_unique_names() -> TestResult {
     __reset_for_test();
     let gpio = Arc::new(MockGpio::new(4));
     let led_a = Arc::new(LedGpio::new(
@@ -155,14 +155,13 @@ fn smoke_led_registry_dedup() -> TestResult {
     ));
     let led_b = Arc::new(LedGpio::new("test::dup", gpio, 1, false, DefaultState::Off));
     register_led(led_a);
-    register_led(led_b);
-    let count = led_devices().len();
-    if count != 1 {
-        return TestResult::Fail("dedup failed: expected 1 device");
+    let second = register_led(led_b);
+    if led_devices().len() != 2 || second.name() != "test::dup_1" {
+        return TestResult::Fail("a second LED of a name should get the next free name");
     }
     TestResult::Pass
 }
-kernel_test_in!("drivers/leds", smoke_led_registry_dedup);
+kernel_test_in!("drivers/leds", smoke_led_registry_unique_names);
 
 // ── Test 3: GPIO LED active-high set_brightness(1) → pin high ────
 

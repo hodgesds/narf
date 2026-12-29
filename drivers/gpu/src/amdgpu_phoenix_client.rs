@@ -344,7 +344,7 @@ fn ensure_card() -> Option<u32> {
         .flatten();
     let name = alloc::format!("card{}", crate::drm_registry::count());
     Some(crate::drm_registry::register_drm_card_with_state(
-        Arc::new(crate::drm_devfs_bridge::AmdgpuCard::new(
+        narf_lib::sync::shared_arc(crate::drm_devfs_bridge::AmdgpuCard::new(
             name,
             device.id.vendor,
             device.id.device,

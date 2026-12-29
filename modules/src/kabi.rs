@@ -4967,8 +4967,10 @@ kernel_abi! {
     /// `Stage::Device` is published immediately. Returns `0`,
     /// `-EINVAL` for a null/empty/non-UTF-8 name, `max_brightness ==
     /// 0`, a null required callback, or a bad default-trigger name,
-    /// `-EBUSY` when another module owns this LED name or when
-    /// called from inside a LED/trigger module callback.
+    /// `-EBUSY` when called from inside a LED/trigger module callback.
+    /// An LED whose name is taken gets the next free one of
+    /// `<name>_1`, `<name>_2` and so on; `narf_led_unregister` takes
+    /// the name given here.
     ///
     /// # Safety
     /// `name` must name `name_len` readable bytes; `default_trigger`
@@ -5071,9 +5073,9 @@ kernel_abi! {
     /// for a null/empty/non-UTF-8 name, a null `colors` or
     /// `set_channels`, no channels or more than eight, an unknown
     /// color or a `multicolor` / `rgb` channel, `max_brightness ==
-    /// 0`, or a bad default-trigger name, `-EBUSY` when another
-    /// module owns this LED name or when called from inside a
-    /// LED/trigger module callback.
+    /// 0`, or a bad default-trigger name, `-EBUSY` when called from
+    /// inside a LED/trigger module callback. A taken name is handled
+    /// as for `narf_led_register`.
     ///
     /// # Safety
     /// `name` must name `name_len` readable bytes; `colors` must name

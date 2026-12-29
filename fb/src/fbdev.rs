@@ -342,7 +342,7 @@ impl FileOps for DevFb0 {
         for i in 0..pages {
             frames.push(info.phys + offset + (i as u64) * 4096);
         }
-        Ok(frames)
+        narf_filesystem::ioctl_domain::shared_vec(narf_lib::id::DomainId::DRIVER_2, frames)
     }
 
     fn mmap_backing(

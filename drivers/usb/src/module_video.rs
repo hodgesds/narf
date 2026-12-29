@@ -237,7 +237,8 @@ pub(crate) fn register(
         Ok::<_, narf_drivers_video::uvc::StreamingError>(formats)
     })
     .map_err(|_| EINVAL)?;
-    let formats = narf_drivers_video::v4l2_ioctl::uvc_to_v4l2_formats(&stream_formats);
+    let formats =
+        with_shared_alloc(|| narf_drivers_video::v4l2_ioctl::uvc_to_v4l2_formats(&stream_formats));
     // No silent fallback to the default table: a node advertising formats
     // the camera cannot stream would only fail later, at STREAMON.
     if formats.is_empty() {

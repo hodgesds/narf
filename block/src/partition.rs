@@ -26,14 +26,14 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::shared_alloc::shared_static_str;
+use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
 
 use crate::registry::{
     self, BlockDeviceSync, NewPartition, PartitionChange, PartitionMetadata, RegisteredBlockDevice,
@@ -442,7 +442,7 @@ impl PartitionBlockDevice {
         Self {
             parent,
             start_lba,
-            sector_count: Arc::new(AtomicU64::new(sector_count)),
+            sector_count: shared_arc(AtomicU64::new(sector_count)),
             unread: AtomicBool::new(false),
         }
     }
@@ -765,7 +765,7 @@ fn interned(name: String) -> &'static str {
     if let Some(known) = names.iter().copied().find(|known| *known == name) {
         return known;
     }
-    let name: &'static str = Box::leak(name.into_boxed_str());
+    let name = shared_static_str(&name);
     names.push(name);
     name
 }
@@ -783,7 +783,7 @@ fn window(parent: &Arc<dyn BlockDeviceSync>, disk_name: &str, found: Found) -> N
     NewPartition {
         name: interned(format!("{disk_name}p{partno}")),
         partno,
-        window: Arc::new(window),
+        window: shared_arc(window),
         metadata,
     }
 }

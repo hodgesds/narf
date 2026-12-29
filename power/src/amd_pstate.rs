@@ -1011,7 +1011,7 @@ impl crate::system_pm::AsyncSystemPm for SystemPm {
 
 /// Register the system-sleep hook (the driver's `suspend` / `resume`).
 pub fn register_system_pm() {
-    crate::system_pm::register_async_system_pm("amd-pstate", alloc::sync::Arc::new(SystemPm));
+    crate::system_pm::register_async_system_pm("amd-pstate", narf_lib::sync::shared_arc(SystemPm));
 }
 
 /// `amd_pstate_update_limits`: read `cpu`'s CAP1 highest perf again and

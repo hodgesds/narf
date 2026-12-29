@@ -26,7 +26,7 @@
 use core::sync::atomic::{AtomicI64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::sysctl::ipv4::{TCP_MAX_ORPHANS, TCP_WMEM_MIN};
+use narf_lib::sysctl::ipv4::TCP_MAX_ORPHANS;
 use narf_memory::PAGE_SIZE;
 use narf_scheduler::narf_time;
 
@@ -90,7 +90,7 @@ pub(super) fn queue_to_send(t: &mut Tcb, data: &[u8]) -> usize {
             // `tcp_wmem_schedule`: a connection with less than `tcp_wmem[0]`
             // queued gets that much, or it might never go on.
             let len = t.send_buf.len();
-            let least = TCP_WMEM_MIN.load(Ordering::Relaxed) as usize;
+            let least = t.ctl.wmem[0].unsigned() as usize;
             n = n.min((t.send_buf.capacity() - len).max(least.saturating_sub(len)));
             t.send_buf.reserve(len + n);
             break;

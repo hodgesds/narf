@@ -80,7 +80,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 use narf_bus::{BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use super::nhi::Nhi;
 
@@ -210,7 +210,7 @@ pub struct DomainStatus {
     pub fw_sts: Option<u32>,
 }
 
-static STATUSES: IrqSafeSpinLock<Vec<DomainStatus>> = IrqSafeSpinLock::new(Vec::new());
+static STATUSES: SharedRegistryLock<Vec<DomainStatus>> = SharedRegistryLock::new(Vec::new());
 /// Controllers detection classified [`CmMode::FirmwareManaged`]
 /// since boot (or the last test reset).
 static FIRMWARE_MANAGED_COUNT: AtomicU32 = AtomicU32::new(0);

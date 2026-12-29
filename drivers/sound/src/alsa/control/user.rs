@@ -5,6 +5,7 @@
 //! Userspace-owned controls. OPERATIONS serializes changes; the separate data
 //! mutex is never held over backend I/O. Copies use the calling process context.
 use super::*;
+use narf_lib::mutex::SharedMutex;
 struct Element {
     card: u32,
     info: Vec<u8>,
@@ -39,11 +40,11 @@ impl Element {
         320 + self.values.len() + self.names.len() + self.tlv.len()
     }
 }
-static ELEMENTS: Mutex<Vec<Element>> = Mutex::new(Vec::new());
+static ELEMENTS: SharedMutex<Vec<Element>> = SharedMutex::new(Vec::new());
 // Monotonic IDs avoid aliasing queued events when a control is removed/replaced.
 static NEXT_NUMID: AtomicU64 = AtomicU64::new(65536);
 const QUOTA: usize = 8 * 1024 * 1024;
-static REMOVED_CARDS: IrqSafeSpinLock<Vec<u32>> = IrqSafeSpinLock::new(Vec::new());
+static REMOVED_CARDS: SharedRegistryLock<Vec<u32>> = SharedRegistryLock::new(Vec::new());
 struct Cleanup;
 impl Drop for Cleanup {
     fn drop(&mut self) {

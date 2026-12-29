@@ -154,7 +154,7 @@ pub(crate) fn phc_register(
     if !narf_bus::driver_match::module_device_live(owner, dev) {
         return Err(ENODEV);
     }
-    let clock = Arc::new(ModuleClock {
+    let clock = narf_lib::sync::shared_arc(ModuleClock {
         ch: OpChannel::new(owner, dev, callback, cookie),
         info,
         pins: pins.into_iter().collect(),

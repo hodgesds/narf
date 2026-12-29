@@ -11,7 +11,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use async_trait::async_trait;
 use narf_capabilities::{CapKind, CapType};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 /// PWM Polarity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,13 +83,17 @@ pub fn register_initcalls() {}
 // no later than Stage::Device for their consumers to bind at boot.
 
 /// Controllers registered by Devicetree phandle.
-static CONTROLLERS: IrqSafeSpinLock<Vec<(u32, Arc<dyn PwmDevice>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static CONTROLLERS: SharedRegistryLock<Vec<(u32, Arc<dyn PwmDevice>)>> =
+    SharedRegistryLock::new(Vec::new());
 
 /// Register `dev` as the controller at DT phandle `phandle`.
 /// Re-registering under the same phandle replaces the previous
 /// controller (a later driver claiming the node wins).
+///
+/// Consumers of every domain call through it: `dev` is shared memory
+/// (`narf_lib::sync::shared_arc`).
 pub fn register_controller(phandle: u32, dev: Arc<dyn PwmDevice>) {
+    narf_memory::debug_assert_shared(&*dev);
     let mut g = CONTROLLERS.lock();
     if let Some(slot) = g.iter_mut().find(|(ph, _)| *ph == phandle) {
         slot.1 = dev;

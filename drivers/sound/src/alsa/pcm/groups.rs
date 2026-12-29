@@ -5,7 +5,9 @@
 //! Software-linked stream actions. Group membership is weak; an open file or
 //! in-flight action owns its streams. All members are validated before triggers.
 use super::*;
-static GROUPS: Mutex<Vec<Vec<Weak<Pcm>>>> = Mutex::new(Vec::new());
+use narf_lib::mutex::SharedMutex;
+/// Changed by whoever drops a stream last, in any protection domain.
+static GROUPS: SharedMutex<Vec<Vec<Weak<Pcm>>>> = SharedMutex::new(Vec::new());
 fn contains(group: &[Weak<Pcm>], pcm: &Pcm) -> bool {
     group.iter().any(|w| core::ptr::eq(w.as_ptr(), pcm))
 }

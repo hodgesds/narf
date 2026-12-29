@@ -62,6 +62,8 @@ fn cut_name(name: &str) -> &str {
 
 /// Publish `video<number>`, which is node `index` of its camera.
 pub(super) fn publish(number: usize, index: usize, name: &str, parent: Option<&Arc<Kobject>>) {
+    // Who reads the files is of another domain than the camera's driver.
+    let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
     let node = format!("video{number}");
     let kobj = match parent {
         Some(parent) => class_device_with_parent(parent, CLASS, &node),
