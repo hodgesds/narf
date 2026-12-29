@@ -16,8 +16,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+# How the firmware says that it does not start an image.
+REFUSED = re.compile(r"Security Violation|Access Denied", re.IGNORECASE)
 
 
 def run(*args, **kwargs):
@@ -88,7 +91,18 @@ def main():
             with log.open("wb") as output:
                 process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
                 try:
-                    status = process.wait(timeout=int(os.environ.get("XTASK_BOOT_SMOKE_TIMEOUT_SECS", "180")) if positive else 25)
+                    if positive:
+                        limit = int(os.environ.get("XTASK_BOOT_SMOKE_TIMEOUT_SECS", "180"))
+                    else:
+                        # The firmware reads and hashes the whole image before it refuses
+                        # it, which takes a busy machine longer than the 25 s that it then
+                        # has to start something else.
+                        limit = 25
+                        began = time.monotonic()
+                        while (process.poll() is None and time.monotonic() - began < 150
+                               and not REFUSED.search(log.read_text(errors="replace"))):
+                            time.sleep(0.5)
+                    status = process.wait(timeout=limit)
                 except subprocess.TimeoutExpired:
                     process.terminate()
                     try:
@@ -104,7 +118,7 @@ def main():
             else:
                 # A timeout alone proves nothing: require the firmware's
                 # explicit authentication refusal and absence of loader entry.
-                passed = (bool(re.search(r"Security Violation|Access Denied", text, re.IGNORECASE)) and
+                passed = (bool(REFUSED.search(text)) and
                           "NARF native EFI:" not in text and "boot-smoke: clean exit" not in text)
             report["cases"].append({"name": name, "passed": passed, "status": status, "log": str(log)})
             (report_dir / "report.json").write_text(json.dumps(report, indent=2) + "\n")
