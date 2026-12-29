@@ -106,7 +106,7 @@ const CONFIG_BUF: usize = 4096;
 /// Largest single transfer the datapath accepts (`MAX_TRANSFER`).
 const MAX_TRANSFER: usize = 4096;
 /// The same for one of an isochronous endpoint (`MAX_INTERVAL`).
-const MAX_INTERVAL: usize = 192 * 1024;
+const MAX_INTERVAL: usize = 0xff_ffff;
 /// Streaming transfers kept posted: the xHCI isochronous pipeline depth.
 const TD_DEPTH: usize = 4;
 /// Consecutive failed transfers after which a bulk stream has ended. Packets
@@ -115,6 +115,7 @@ const MAX_STREAM_ERRORS: u32 = 8;
 
 const EAGAIN: i32 = -11;
 const EIO: i32 = -5;
+const ENOMEM: i32 = -12;
 const EBUSY: i32 = -16;
 const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
@@ -415,6 +416,8 @@ struct State {
     link: Link,
     alt: Option<StreamingAlt>,
     td_len: usize,
+    /// Where a transfer of that many bytes is collected, while the camera streams.
+    packet: Vec<u8>,
     /// Streaming transfers, oldest first: payloads are fed in submission
     /// order.
     tds: VecDeque<u64>,
@@ -448,6 +451,7 @@ impl State {
             link: Link::default(),
             alt: None,
             td_len: 0,
+            packet: Vec::new(),
             tds: VecDeque::new(),
             decoder: Decoder::new(DecoderConfig::default()),
             stream_errors: 0,
@@ -783,7 +787,7 @@ impl Device {
                 // before the request failed: park on alternate 0.
                 printkln!("uvcvideo.ko: SET_INTERFACE failed ({error})");
                 state.setup_urb = 0;
-                self.teardown(state, EIO);
+                self.teardown(state, if error == ENOMEM { ENOMEM } else { EIO });
             }
             Some(Ok(_)) => {
                 state.setup_urb = 0;
@@ -805,6 +809,12 @@ impl Device {
         } else {
             negotiate::bulk_transfer_len(state.max_payload, alt.payload, MAX_TRANSFER)
         };
+        state.packet = Vec::new();
+        if state.packet.try_reserve_exact(state.td_len).is_err() {
+            self.teardown(state, ENOMEM);
+            return;
+        }
+        state.packet.resize(state.td_len, 0);
         read_params();
         state.decoder = Decoder::new(DecoderConfig {
             bounds: ReassemblyConfig::bounded(state.max_frame),
@@ -815,7 +825,7 @@ impl Device {
         state.stream_errors = 0;
         if let Err(error) = self.refill(state) {
             printkln!("uvcvideo.ko: streaming transfer refused ({error})");
-            self.teardown(state, EIO);
+            self.teardown(state, if error == ENOMEM { ENOMEM } else { EIO });
             return;
         }
         state.phase = Phase::Streaming;
@@ -837,7 +847,7 @@ impl Device {
     /// Collect finished transfers in order, deliver whole frames, re-post,
     /// and take up STREAMOFF.
     fn stream(&self, state: &mut State) {
-        let mut packet = vec![0u8; state.td_len];
+        let mut packet = core::mem::take(&mut state.packet);
         let isoch = state.alt.is_some_and(|alt| alt.isoch);
         let node = state.node;
         let host = Arrival(self.token, node);
@@ -869,6 +879,7 @@ impl Device {
                 }
             }
         }
+        state.packet = packet;
         if !isoch && state.stream_errors >= MAX_STREAM_ERRORS {
             printkln!("uvcvideo.ko: streaming endpoint keeps failing; stopping");
             self.hand_over(node, [0, 0, STREAM_ENDED], &[]);
@@ -982,6 +993,7 @@ impl Device {
     fn parked(&self, state: &mut State) {
         state.setup_urb = 0;
         state.alt = None;
+        state.packet = Vec::new();
         state.decoder = Decoder::new(DecoderConfig::default());
         state.phase = Phase::Idle;
         let status = state.answer.take().unwrap_or(0);

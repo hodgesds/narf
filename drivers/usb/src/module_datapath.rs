@@ -77,6 +77,7 @@ const EPROTO: i32 = -71;
 const EOVERFLOW: i32 = -75;
 const ETIMEDOUT: i32 = -110;
 const EIO: i32 = -5;
+const ENOMEM: i32 = -12;
 
 /// Standard `SET_ADDRESS`: the xHCI controller owns device addressing, so a
 /// module may not issue it on EP0.
@@ -93,6 +94,8 @@ fn errno(error: UsbError) -> i32 {
         UsbError::NotConfigured => EINVAL,
         // `XhciError::NotReady`: the endpoint already owns a TD.
         UsbError::HardwareError(0xFE) => EBUSY,
+        // `XhciError::NoMemory`
+        UsbError::HardwareError(0xFB) => ENOMEM,
         UsbError::HardwareError(_) => EIO,
     }
 }
@@ -146,6 +149,8 @@ struct Context {
     /// xHCI poll re-arms after every report, so later requests only wait.
     armed: Vec<(u8, usize)>,
     urbs: Vec<Urb>,
+    /// What IN requests are received in ([`room`]).
+    scratch: Vec<u8>,
     pump_running: bool,
     serial: Option<u32>,
     /// The serial node is a ttyACM (family 4), not a ttyUSB.
@@ -231,6 +236,7 @@ pub(crate) fn open(owner: u64, token: u64, device: Arc<USBDevice>, config: &[u8]
         configured: Vec::new(),
         armed: Vec::new(),
         urbs: Vec::new(),
+        scratch: Vec::new(),
         pump_running: false,
         serial: None,
         serial_acm: false,
@@ -538,6 +544,8 @@ async fn set_interface_task(
             ctx.configured.retain(|c| !old.contains(&c.ep_addr));
             ctx.armed.retain(|&(dci, _)| !dcis.contains(&dci));
             ctx.alt_settings.retain(|(i, _, _)| *i != iface);
+            // The next requests may be for less.
+            ctx.scratch = Vec::new();
         }
     }
     if !new.is_empty() {
@@ -712,6 +720,9 @@ fn transfer(
         if ep.kind != EndpointKind::IsochIn && len > module_usb::MAX_TRANSFER {
             return Err(EINVAL);
         }
+        if is_in && room(&mut ctx.scratch, len).is_none() {
+            return Err(ENOMEM);
+        }
         let dci = crate::bulk::dci_for(endpoint);
         // Allocate the id before posting anything, so no failure can leave a
         // TD posted without a request that owns it.
@@ -808,10 +819,36 @@ async fn finish(owner: u64, token: u64, id: u64, status: i32, actual: usize, dat
     fire_in_turn(owner, token, done).await;
 }
 
+/// `len` bytes to receive in, of a buffer that the requests of a device share: what is
+/// pending is looked at many times before something is there. `None` without memory for
+/// them.
+fn room(scratch: &mut Vec<u8>, len: usize) -> Option<&mut [u8]> {
+    if let Some(more) = len.checked_sub(scratch.len()) {
+        scratch.try_reserve_exact(more).ok()?;
+        scratch.resize(len, 0);
+    }
+    scratch.get_mut(..len)
+}
+
+/// The end of an IN request with `n` bytes at the start of `bytes`.
+fn received(bytes: &[u8], n: usize) -> (i32, usize, Vec<u8>) {
+    let bytes = bytes.get(..n).unwrap_or(bytes);
+    let mut data = Vec::new();
+    if data.try_reserve_exact(bytes.len()).is_err() {
+        return (ENOMEM, 0, data);
+    }
+    data.extend_from_slice(bytes);
+    (0, n, data)
+}
+
 /// Poll one pending bulk/interrupt request once. `Some((status, actual,
 /// data))` once it is terminal. Futures and stopping receipts are driven
 /// elsewhere and report `None` here.
-fn poll_pending(device: &USBDevice, pending: &Pending) -> Option<(i32, usize, Vec<u8>)> {
+fn poll_pending(
+    device: &USBDevice,
+    pending: &Pending,
+    scratch: &mut Vec<u8>,
+) -> Option<(i32, usize, Vec<u8>)> {
     match pending {
         Pending::Bulk {
             receipt,
@@ -820,17 +857,14 @@ fn poll_pending(device: &USBDevice, pending: &Pending) -> Option<(i32, usize, Ve
             isoch,
         } => {
             if *is_in {
-                let mut buf = vec![0u8; *len];
+                let buf = room(scratch, *len)?;
                 let polled = if *isoch {
-                    device.poll_isoch_in(receipt, &mut buf)
+                    device.poll_isoch_in(receipt, buf)
                 } else {
-                    device.poll_bulk_in(receipt, &mut buf)
+                    device.poll_bulk_in(receipt, buf)
                 };
                 match polled {
-                    Ok(Some(n)) => {
-                        buf.truncate(n);
-                        Some((0, n, buf))
-                    }
+                    Ok(Some(n)) => Some(received(buf, n)),
                     Ok(None) => None,
                     Err(e) => Some((errno(e), 0, Vec::new())),
                 }
@@ -843,12 +877,9 @@ fn poll_pending(device: &USBDevice, pending: &Pending) -> Option<(i32, usize, Ve
             }
         }
         Pending::InterruptIn { dci, len } => {
-            let mut buf = vec![0u8; *len];
-            match device.poll_interrupt_in(*dci, &mut buf) {
-                Ok(Some(n)) => {
-                    buf.truncate(n.min(*len));
-                    Some((0, n, buf))
-                }
+            let buf = room(scratch, *len)?;
+            match device.poll_interrupt_in(*dci, buf) {
+                Ok(Some(n)) => Some(received(buf, n)),
                 Ok(None) => None,
                 Err(e) => Some((errno(e), 0, Vec::new())),
             }
@@ -870,13 +901,14 @@ fn pump_once(owner: u64, token: u64) -> Option<(Vec<Completion>, bool)> {
     let mut fired = Vec::new();
     let mut still_pending = false;
     let device = Arc::clone(&ctx.device);
+    let scratch = &mut ctx.scratch;
     for urb in ctx.urbs.iter_mut() {
         let State::Pending(pending) = &urb.state else {
             continue;
         };
         let result = match pending {
             Pending::Future | Pending::Stopping => continue,
-            pending => poll_pending(&device, pending),
+            pending => poll_pending(&device, pending, scratch),
         };
         match result {
             Some((status, actual, data)) => {
@@ -1213,7 +1245,7 @@ fn wait_step(owner: u64, token: u64, id: u64) -> Option<i32> {
     let State::Pending(pending) = &urb.state else {
         return Some(0);
     };
-    let (status, actual, data) = poll_pending(&device, pending)?;
+    let (status, actual, data) = poll_pending(&device, pending, &mut ctx.scratch)?;
     urb.state = State::Done {
         status,
         actual,

@@ -346,7 +346,9 @@ const CTRL_TR_TRBS: usize = 64;
 /// `CTRL_TR_TRBS` TRBs in a 4 KiB allocation; that geometry
 /// keeps a VL805's TRB overfetch inside the allocation, so
 /// Linux's `XHCI_TRB_OVERFETCH` dummy page is not needed
-/// (see `probe::transfer_ring_overfetch_safe`).
+/// (see `probe::transfer_ring_overfetch_safe`). That of an
+/// isochronous endpoint with long intervals has more, with as
+/// much room behind them ([`burst::ring_bytes`]).
 const _: () = assert!(crate::xhci::probe::transfer_ring_overfetch_safe(
     CTRL_TR_TRBS,
     4096
@@ -877,7 +879,11 @@ pub struct EndpointState {
     /// the producer's `enq` would saturate at CTRL_TR_TRBS-1 and
     /// every subsequent enqueue would return CmdRingFull —
     /// silently killing the keyboard pump after ~64 reports.
+    /// That of an isochronous endpoint has as many as its
+    /// transfers need ([`burst::ring_trbs`]).
     tr: DmaBuffer,
+    /// How many TRBs `tr` has, the Link TRB included.
+    ring_trbs: usize,
     /// Persistent DMA scratch for bulk_in/bulk_out reuse. One 4
     /// KiB page per endpoint, allocated at configure time and
     /// kept alive for the endpoint's lifetime. Pre-fix, every
@@ -6342,20 +6348,31 @@ impl Xhci {
                 None
             };
 
-            let tr = dma_alloc_coherent(&self.dma, 4096, DomainId::HOST)
+            // All transfers that an isochronous endpoint has in flight fit in its ring.
+            let ring_trbs = if ep.kind.is_isochronous() {
+                burst::ring_trbs(params.max_esit_payload as usize)
+            } else {
+                CTRL_TR_TRBS
+            };
+            let ring_bytes = burst::ring_bytes(ring_trbs);
+            let tr = dma_alloc_coherent(&self.dma, ring_bytes, DomainId::HOST)
                 .map_err(|_| XhciError::NoMemory)?;
             let tr_phys = tr.dma_addr().raw();
+            let window = u64::from(burst::WINDOW);
+            if tr_phys % window + ring_bytes as u64 > window {
+                return Err(XhciError::NoMemory);
+            }
             // SAFETY: same.
             unsafe {
-                core::ptr::write_bytes(tr.cpu_mut_ptr::<u8>(), 0, 4096);
+                core::ptr::write_bytes(tr.cpu_mut_ptr::<u8>(), 0, ring_bytes);
             }
-            // Plant a Link TRB at slot CTRL_TR_TRBS-1 pointing back
+            // Plant a Link TRB at the last slot pointing back
             // to slot 0 with TC=1. Cycle bit starts at 0 (the
             // producer's pcs starts at 1; first time we cross the
             // Link, hardware sees Cycle=0 matching its initial CCS
             // expectation, follows the link, and toggles. We toggle
             // pcs in lockstep on the producer side).
-            let link_trb_off = ((CTRL_TR_TRBS - 1) * 16) as u64;
+            let link_trb_off = ((ring_trbs - 1) * 16) as u64;
             let link_addr = tr_phys + link_trb_off;
             let link_d3 = (TRB_TYPE_LINK << TRB_TYPE_SHIFT) | TRB_TC; // TC=1, cycle=0
                                                                       // SAFETY: identity-mapped DMA, offset checked.
@@ -6474,6 +6491,7 @@ impl Xhci {
                 kind: ep.kind,
                 config: endpoints[ep_index],
                 tr,
+                ring_trbs,
                 dma_buf,
                 pcs: 1,
                 enq: 0,
@@ -6946,6 +6964,7 @@ impl Xhci {
                 isoch,
                 isoch_bufs,
                 tr,
+                ring_trbs,
                 pcs,
                 enq,
                 ..
@@ -6998,7 +7017,7 @@ impl Xhci {
                             bursts,
                             input: direction == BulkDirection::In,
                         };
-                        enqueue_isoch_on(tr, pcs, enq, &td)
+                        enqueue_isoch_on(tr, *ring_trbs, pcs, enq, &td)
                     },
                 )
                 .map_err(bulk_error)?
@@ -8625,39 +8644,46 @@ fn enqueue_normal_on(tr: &DmaBuffer, pcs: &mut u32, enq: &mut usize, phys: u64, 
 /// what the isoch owner state pointer-matches on (#885).
 ///
 /// A TD of several TRBs is the controller's all at once: the cycle bit of its first TRB
-/// is written last (`giveback_first_trb`). A Link TRB within it has the chain bit.
+/// is written last (`giveback_first_trb`). A Link TRB within it has the chain bit. The ring
+/// has `trbs` TRBs.
 fn enqueue_isoch_on(
     tr: &DmaBuffer,
+    trbs: usize,
     pcs: &mut u32,
     enq: &mut usize,
     td: &burst::Td,
 ) -> bulk_owner::Posted {
     let hand_over = |offset: u64, word: u32| {
-        // SAFETY: identity-mapped DMA; every offset is of a TRB of the ring's page.
+        // SAFETY: identity-mapped DMA; every offset is of a TRB of the ring.
         unsafe {
             core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(offset + 12), word);
         }
         tr.sync(offset as usize, 16);
         device_dma_barrier();
     };
-    let mut posted = bulk_owner::Posted::default();
+    let ring = tr.dma_addr().raw();
+    let link_off = ((trbs - 1) * 16) as u64;
+    let mut posted = bulk_owner::Posted {
+        ring: (ring, ring + link_off),
+        ..Default::default()
+    };
     let mut first = None;
     for (index, words) in td.trbs().enumerate() {
-        // Slot CTRL_TR_TRBS-1 is the Link TRB planted at ring
+        // The last slot is the Link TRB planted at ring
         // construction; same wrap rule as the Normal path.
-        if *enq == CTRL_TR_TRBS - 1 {
+        if *enq == trbs - 1 {
             let chain = if index == 0 { 0 } else { TRB_CH };
             let cycle = *pcs & TRB_CYCLE_BIT;
             hand_over(
-                ((CTRL_TR_TRBS - 1) * 16) as u64,
+                link_off,
                 (TRB_TYPE_LINK << TRB_TYPE_SHIFT) | TRB_TC | chain | cycle,
             );
             *enq = 0;
             *pcs ^= 1;
         }
         let trb_off = (*enq * 16) as u64;
-        let trb_addr = tr.dma_addr().raw() + trb_off;
-        // SAFETY: identity-mapped DMA; offset in-page.
+        let trb_addr = ring + trb_off;
+        // SAFETY: identity-mapped DMA; the offset is of a TRB of the ring.
         unsafe {
             core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off), words[0]);
             core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off + 4), words[1]);
@@ -8668,13 +8694,14 @@ fn enqueue_isoch_on(
         let last_word = words[3] | (*pcs & TRB_CYCLE_BIT);
         if index == 0 {
             first = Some((trb_off, last_word));
+            (posted.first, posted.head) = (trb_addr, words[2] & burst::LENGTH);
         } else {
             hand_over(trb_off, last_word);
         }
         if words[3] & TRB_CH == 0 {
             posted.last = trb_addr;
-        } else if let Some(place) = posted.before.get_mut(index) {
-            *place = (trb_addr, words[2] & burst::LENGTH);
+        } else {
+            posted.before += 1;
         }
         *enq += 1;
     }

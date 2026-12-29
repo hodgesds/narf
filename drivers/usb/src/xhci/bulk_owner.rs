@@ -16,6 +16,8 @@
 //! the status/data pipes completes independently of every other
 //! tag sharing the endpoint.
 
+use super::burst::WINDOW;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
     In,
@@ -32,41 +34,68 @@ pub enum Error {
     Completion(u8),
 }
 
-/// The most TRBs that a TD has before its last one: a service interval of
-/// [`super::burst::MAX_INTERVAL`] bytes in pieces that end at 64 KiB boundaries.
-pub(super) const MOST_BEFORE: usize = 3;
-
-/// Where a TD is on its ring. Its last TRB, the one with IOC, stands for it.
+/// Where a TD is on its ring. Its last TRB, the one with IOC, stands for it. The others
+/// come before it one after the other, and each but the first has [`WINDOW`] bytes: the
+/// pieces of a TD end at 64 KiB boundaries ([`super::burst::Td::trbs`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Posted {
     pub last: u64,
-    /// The TRBs before it, in order, with the bytes of each; the rest is zero.
-    pub before: [(u64, u32); MOST_BEFORE],
+    pub first: u64,
+    /// How many TRBs come before the last.
+    pub before: u32,
+    /// The bytes of the first, if it is not the last too.
+    pub head: u32,
+    /// The first TRB of the ring and its Link TRB, which is none of the TD's.
+    pub ring: (u64, u64),
 }
 impl Posted {
     /// A TD of the one TRB at `trb`.
     pub const fn one(trb: u64) -> Self {
         Self {
             last: trb,
-            before: [(0, 0); MOST_BEFORE],
+            first: trb,
+            before: 0,
+            head: 0,
+            ring: (0, 0),
         }
     }
 
-    fn earlier(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
-        self.before.iter().copied().filter(|&(trb, _)| trb != 0)
+    /// How many TRBs of the TD come before the one at `trb`. `None` if that is not one of
+    /// them.
+    fn index(&self, trb: u64) -> Option<u32> {
+        if self.before == 0 {
+            return (trb == self.last).then_some(0);
+        }
+        let (start, link) = self.ring;
+        if !(start..link).contains(&trb) {
+            return None;
+        }
+        // Behind the Link TRB the ring goes on at its start.
+        let ahead = match trb.checked_sub(self.first) {
+            Some(ahead) => ahead,
+            None => link.checked_sub(self.first)? + (trb - start),
+        };
+        let index = u32::try_from(ahead / 16).ok()?;
+        (index <= self.before).then_some(index)
     }
 
     /// The bytes of a TD of `length` bytes before the TRB at `trb`, and in that TRB.
     /// `None` if the TRB is not one of the TD.
-    fn place(&self, trb: u64, length: usize) -> Option<(usize, usize)> {
-        let mut ahead = 0;
-        for (one, bytes) in self.earlier() {
-            if one == trb {
-                return Some((ahead, bytes as usize));
-            }
-            ahead += bytes as usize;
-        }
-        (self.last == trb).then(|| (ahead, length.saturating_sub(ahead)))
+    pub(super) fn place(&self, trb: u64, length: usize) -> Option<(usize, usize)> {
+        let index = self.index(trb)?;
+        let (head, window) = (self.head as usize, WINDOW as usize);
+        let ahead = match index {
+            0 => 0,
+            _ => head + (index as usize - 1) * window,
+        };
+        let own = if index == self.before {
+            length.saturating_sub(ahead)
+        } else if index == 0 {
+            head
+        } else {
+            window
+        };
+        Some((ahead, own))
     }
 }
 
@@ -229,7 +258,8 @@ impl State {
             }
             return true;
         }
-        let earlier = pending.posted.earlier().any(|(trb, _)| names(trb));
+        let trb = origin(&event);
+        let earlier = names(trb) && pending.posted.index(trb).is_some();
         if earlier && ended.is_none() {
             pending.completion.record(event);
         }

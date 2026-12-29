@@ -138,6 +138,8 @@ pub enum UvcError {
     CommitFailed,
     /// The xHCI data path failed while capturing an isochronous packet.
     CaptureFailed,
+    /// There is no memory for what a service interval of the stream carries.
+    NoMemory,
 }
 
 fn check_cs(buf: &[u8], expect: u8) -> Result<(), UvcError> {
@@ -2057,7 +2059,10 @@ pub async fn activate_video_stream_with<T: UvcTransport>(
     transport
         .configure_endpoints(slot_id, &[endpoint_config])
         .await
-        .map_err(|_| UvcError::ConfigureEndpointFailed)?;
+        .map_err(|error| match error {
+            crate::xhci::XhciError::NoMemory => UvcError::NoMemory,
+            _ => UvcError::ConfigureEndpointFailed,
+        })?;
     let (interface, setting) = (endpoint.interface_number, endpoint.alternate_setting);
     // An interface with one setting is in it already (`uvc_video_start_transfer`).
     if setting != 0 {
@@ -2489,6 +2494,15 @@ impl Delivery {
     }
 }
 
+/// A buffer for a transfer of `len` bytes, which may be a lot.
+fn receive_buffer(len: usize) -> Result<Vec<u8>, UvcError> {
+    let mut buffer = Vec::new();
+    let room = buffer.try_reserve_exact(len);
+    room.map_err(|_| UvcError::NoMemory)?;
+    buffer.resize(len, 0);
+    Ok(buffer)
+}
+
 /// Let some service intervals pass while every packet is lost.
 async fn rest_after_errors() {
     narf_time::sleep_cycles(narf_time::ns_to_cycles(1_000_000)).await;
@@ -2574,7 +2588,7 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
         )
         .await;
     }
-    let mut packet = alloc::vec![0u8; packet_size];
+    let mut packet = receive_buffer(packet_size)?;
     let mut decoder = Decoder::new(config);
     let host = PumpHost {
         transport,
@@ -2712,8 +2726,10 @@ async fn pump_video_frames_pipelined<T: UvcTransport>(
 
     // One owned packet buffer per ring slot, handed to the
     // owned-buffer receive on launch and returned with the result.
-    let mut bufs: [Option<Vec<u8>>; ISOC_DEPTH] =
-        core::array::from_fn(|_| Some(alloc::vec![0u8; packet_size]));
+    let mut bufs: [Option<Vec<u8>>; ISOC_DEPTH] = [None, None, None, None];
+    for slot in bufs.iter_mut().take(depth) {
+        *slot = Some(receive_buffer(packet_size)?);
+    }
     /// One isochronous completion: the buffer back with its transfer result.
     type IsochResult = (Vec<u8>, Result<usize, crate::xhci::XhciError>);
     type IsochFut<'a> =
@@ -2951,6 +2967,7 @@ fn detach_matching_uvc(matches: impl Fn(&UvcDevice) -> bool) {
 
 /// Linux errno values (asm-generic) returned through the stream hooks.
 const ERRNO_EIO: i64 = 5;
+const ERRNO_ENOMEM: i64 = 12;
 const ERRNO_EBUSY: i64 = 16;
 const ERRNO_ENODEV: i64 = 19;
 const ERRNO_EPIPE: i64 = 32;
@@ -2960,6 +2977,7 @@ fn uvc_errno(error: UvcError) -> i64 {
     match error {
         UvcError::NotVideo => ERRNO_ENODEV,
         UvcError::AlreadyStreaming => ERRNO_EBUSY,
+        UvcError::NoMemory => ERRNO_ENOMEM,
         _ => ERRNO_EIO,
     }
 }

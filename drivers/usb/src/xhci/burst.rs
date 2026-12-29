@@ -4,7 +4,11 @@
 
 //! The bursts of an isochronous transfer (xHCI 1.2 §4.11.2.3).
 
-use super::{PortSpeed, Xhci, TRB_CH, TRB_IOC, TRB_ISP, TRB_TYPE_NORMAL, TRB_TYPE_SHIFT};
+use super::probe::VL805_TRB_OVERFETCH_TRBS;
+use super::{
+    PortSpeed, Xhci, CTRL_TR_TRBS, ISOCH_PIPELINE_DEPTH, TRB_CH, TRB_IOC, TRB_ISP, TRB_TYPE_NORMAL,
+    TRB_TYPE_SHIFT,
+};
 
 /// The most that an isochronous endpoint sends in one service interval.
 pub(crate) const MAX_INTERVAL: usize = narf_bus::module_usb::MAX_INTERVAL;
@@ -24,8 +28,25 @@ pub(super) fn trb_bits(speed: PortSpeed, max_burst: u8, packets: u32) -> u32 {
     ((bursts & 0x3) << 7) | ((in_last & 0xf) << 16)
 }
 
-/// The length in dword 2 of a TRB.
-pub(super) const LENGTH: u32 = 0x1_ffff;
+/// No TRB's buffer crosses a boundary of so many bytes (xHCI 1.2 §6.4.1), and no segment
+/// of a ring does.
+pub(super) const WINDOW: u32 = 0x1_0000;
+
+/// How many TRBs the ring of an endpoint with transfers of up to `most` bytes has: room
+/// for all that are in flight at once and for the Link TRB, and never fewer than other
+/// rings.
+pub(super) fn ring_trbs(most: usize) -> usize {
+    // One TRB more if the buffer does not begin at a boundary.
+    let each = most.div_ceil(WINDOW as usize) + 1;
+    (each * ISOCH_PIPELINE_DEPTH + 1).max(CTRL_TR_TRBS)
+}
+
+/// How much memory a ring of `trbs` TRBs takes. What a controller reads behind its last
+/// TRB is part of that (`transfer_ring_overfetch_safe`).
+pub(super) fn ring_bytes(trbs: usize) -> usize {
+    let bytes = (trbs + VL805_TRB_OVERFETCH_TRBS) * 16;
+    bytes.next_power_of_two().max(4096)
+}
 
 /// An isochronous TD: `len` bytes at `phys` in packets of `max_packet` bytes.
 #[derive(Clone, Copy, Debug)]
@@ -46,7 +67,6 @@ impl Td {
     /// none crosses a 64 KiB boundary, the first one is an Isoch TRB and the others are
     /// Normal ones, all but the last are chained, and a short packet is told at each.
     pub fn trbs(&self) -> impl Iterator<Item = [u32; 4]> + '_ {
-        const WINDOW: u32 = 0x1_0000;
         let mut sent = 0;
         core::iter::from_fn(move || {
             let left = self.len - sent;
@@ -283,4 +303,97 @@ mod tests {
         "drivers/usb/xhci",
         smoke_xhci_isochronous_transfer_of_several_trbs
     );
+
+    /// What a SuperSpeedPlus endpoint says that it sends in an interval counts, for as many
+    /// bytes as an Endpoint Context has room for. Its ring takes the transfers of a whole
+    /// pipeline, and every TRB of theirs is told from the others.
+    fn smoke_xhci_an_interval_is_as_long_as_it_says() -> TestResult {
+        const LONG: u32 = 1024 * 1024;
+        const LARGE: u32 = 1 << 4;
+        let config = |bytes: u32| {
+            let mut config = alloc::vec![9, 4, 1, 1, 1, 0x0E, 0x02, 0x00, 0];
+            config.extend_from_slice(&[7, 5, 0x81, 0x05, 0x00, 0x04, 1]);
+            config.extend_from_slice(&[6, 0x30, 15, 0x80, 1, 0]);
+            config.extend_from_slice(&[8, 0x31, 0, 0]);
+            config.extend_from_slice(&bytes.to_le_bytes());
+            config
+        };
+        let told = |bytes: u32| {
+            let endpoint = EndpointConfig {
+                ep_addr: 0x81,
+                max_packet: 1024,
+                kind: EndpointKind::IsochIn,
+                interval: 1,
+                companion: companion_after(&config(bytes), 9),
+            };
+            let params = context_params(PortSpeed::SuperPlus, endpoint, LARGE, false);
+            params.map(|params| params.max_esit_payload)
+        };
+        let most = MAX_INTERVAL as u32;
+        if [LONG, most, most + 1].map(told) != [Some(LONG), Some(most), None] {
+            return TestResult::Fail("an Endpoint Context has 24 bits for an interval");
+        }
+        let link = Link {
+            plus: true,
+            double: false,
+        };
+        if payloads(&config(LONG), link) != [LONG] {
+            return TestResult::Fail("a setting carries what its companion says");
+        }
+        let fits = |bytes: usize| {
+            let trbs = ring_trbs(bytes);
+            let overfetch =
+                crate::xhci::probe::transfer_ring_overfetch_safe(trbs, ring_bytes(trbs));
+            overfetch && ring_bytes(trbs) <= WINDOW as usize
+        };
+        if ring_trbs(48 * 1024) != CTRL_TR_TRBS || !fits(48 * 1024) || !fits(MAX_INTERVAL) {
+            return TestResult::Fail("a ring is one segment, with room for what is read ahead");
+        }
+        the_trbs_of_a_long_transfer(LONG)
+    }
+    kernel_test_in!(
+        "drivers/usb/xhci",
+        smoke_xhci_an_interval_is_as_long_as_it_says
+    );
+
+    /// A transfer of `len` bytes that goes on behind the Link TRB of its ring.
+    fn the_trbs_of_a_long_transfer(len: u32) -> TestResult {
+        let trbs = ring_trbs(len as usize);
+        let host = narf_lib::id::DomainId::HOST;
+        let Ok(ring) = narf_io::alloc_coherent(ring_bytes(trbs), host) else {
+            return TestResult::Skip("no memory for a ring");
+        };
+        let td = Td {
+            phys: 0x1_2345_F000,
+            len,
+            max_packet: 1024,
+            version: 0x110,
+            bursts: 0,
+            input: true,
+        };
+        let (mut cycle, mut enqueue) = (1, trbs - 6);
+        let posted = crate::xhci::enqueue_isoch_on(&ring, trbs, &mut cycle, &mut enqueue, &td);
+        // 4 KiB up to a boundary, 15 times 64 KiB and the rest: five of them before the
+        // Link TRB.
+        if (posted.before, cycle, enqueue) != (16, 0, 12) {
+            return TestResult::Fail("the TRBs of a long transfer are not where they belong");
+        }
+        let base = ring.dma_addr().raw();
+        let at = |index: usize| base + (index * 16) as u64;
+        let place = |index: usize| posted.place(at(index), len as usize);
+        let places = [
+            (trbs - 6, Some((0, 4096))),
+            (trbs - 5, Some((4096, 65536))),
+            (0, Some((4096 + 4 * 65536, 65536))),
+            (11, Some((4096 + 15 * 65536, 61440))),
+            // The Link TRB, and those before and behind the transfer.
+            (trbs - 1, None),
+            (trbs - 7, None),
+            (12, None),
+        ];
+        if places.iter().any(|&(index, told)| place(index) != told) {
+            return TestResult::Fail("a TRB does not say which bytes of the transfer it has");
+        }
+        TestResult::Pass
+    }
 }

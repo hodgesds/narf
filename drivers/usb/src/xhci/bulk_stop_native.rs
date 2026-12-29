@@ -70,20 +70,21 @@ impl Bus for Xhci {
         };
         // The plan's ring/cursor are the stopped TD's own ring: a
         // stream ring for a streamed TD, the endpoint ring else.
-        let (ring, enq, pcs) = if identity.stream != 0 {
+        let (ring, trbs, enq, pcs) = if identity.stream != 0 {
             let streams = ep.streams.as_ref().ok_or(XhciError::CmdFailed(0xfa))?;
             let idx = identity.stream as usize;
             (
                 streams.rings[idx].dma_addr().raw(),
+                CTRL_TR_TRBS,
                 streams.enq[idx],
                 streams.pcs[idx],
             )
         } else {
-            (ep.tr.dma_addr().raw(), ep.enq, ep.pcs)
+            (ep.tr.dma_addr().raw(), ep.ring_trbs, ep.enq, ep.pcs)
         };
         device.endpoint_configuration = true;
         device.changing = super::changing::Changing::these([identity.dci]);
-        Plan::new(identity, ring, CTRL_TR_TRBS, enq, pcs).map_err(Into::into)
+        Plan::new(identity, ring, trbs, enq, pcs).map_err(Into::into)
     }
     async fn command(&self, words: [u32; 4]) -> Result<(), XhciError> {
         let deadline = narf_time::Deadline::after_ms(250);

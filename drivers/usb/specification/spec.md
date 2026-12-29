@@ -1235,7 +1235,10 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   endpoint with its owning interface and alternate setting. What an isochronous one
   carries is what its SuperSpeed, SuperSpeedPlus or eUSB2 companion descriptor says, or
   its packets of a microframe (`negotiate::interval_payload`,
-  `usb_endpoint_max_periodic_payload`), up to 192 KiB in a transfer. That of
+  `usb_endpoint_max_periodic_payload`), for as many bytes as the 24 bits of Max ESIT
+  Payload can say. The ring of such an endpoint is one segment with room for all
+  transfers in flight (`burst::ring_trbs`), and a stream for whose transfers there is no
+  memory does not start (`ENOMEM`). That of
   SuperSpeedPlus counts at that speed alone, and that of eUSB2 for a high-speed device
   with a `bcdUSB` of 2.20 (`negotiate::Link`), of which a loadable driver hears with the
   start of a stream. The TRBs of a

@@ -166,8 +166,10 @@ pub fn __reset_host_for_test() {
 pub const MAX_TRANSFER: usize = 4096;
 /// Largest isochronous IN transfer: what an endpoint sends in one service interval. A
 /// SuperSpeed one has up to 48 KiB, three bursts of 16 packets of 1024 bytes; one of
-/// SuperSpeedPlus says itself how much it has.
-pub const MAX_INTERVAL: usize = 192 * 1024;
+/// SuperSpeedPlus says itself how much it has, for which an Endpoint Context has 24 bits
+/// (Max ESIT Payload, xHCI 1.2 §6.2.3.8). A request is held to what its endpoint was
+/// configured with, so a module gets no more memory than the descriptors call for.
+pub const MAX_INTERVAL: usize = 0xff_ffff;
 /// Largest configuration descriptor copied to a module.
 pub const MAX_CONFIG_DESCRIPTOR: usize = 4096;
 /// Most endpoints one `configure` request may name (DCI 2..=31).

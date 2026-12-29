@@ -746,7 +746,10 @@ kernel_test_in!(
 fn smoke_xhci_a_transfer_of_several_trbs_ends_once() -> TestResult {
     const POSTED: Posted = Posted {
         last: 0x5020,
-        before: [(0x5000, 4096), (0x5010, 65536), (0, 0)],
+        first: 0x5000,
+        before: 2,
+        head: 4096,
+        ring: (0x5000, 0x53f0),
     };
     const LENGTH: usize = 96 * 1024;
     // The event of the TRB at `trb` with `left` bytes to come, slot and endpoint of `id()`.
