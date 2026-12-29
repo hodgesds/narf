@@ -32,6 +32,10 @@ pub(super) fn trb_bits(speed: PortSpeed, max_burst: u8, packets: u32) -> u32 {
 /// of a ring does.
 pub(super) const WINDOW: u32 = 0x1_0000;
 
+/// The TRB Transfer Length in the third word of a TRB (xHCI 1.2 §6.4.1.1), without its TD
+/// Size.
+pub(super) const LENGTH: u32 = 0x1_ffff;
+
 /// How many TRBs the ring of an endpoint with transfers of up to `most` bytes has: room
 /// for all that are in flight at once and for the Link TRB, and never fewer than other
 /// rings.
