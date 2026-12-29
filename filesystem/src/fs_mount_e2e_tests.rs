@@ -1653,6 +1653,71 @@ fn smoke_vfs_flat_multi_file_read() -> TestResult {
 }
 kernel_test_in!("filesystem/e2e/mount", smoke_vfs_flat_multi_file_read);
 
+// ── Smoke 7b: symlinks of an archive ─────────────────────────────────
+//
+// `bin/uname` -> `busybox` and `sbin` -> `bin`, as BusyBox images have them.
+// They used to be regular files that held their target's name: execve of
+// `/bin/uname` was ENOEXEC, and a shell then ran the text "busybox" as a
+// script, which printed BusyBox's list of programs.
+//
+// References:
+//   Linux v7.4 `init/initramfs.c::do_symlink`.
+
+fn smoke_vfs_initramfs_symlinks() -> TestResult {
+    let entry = |name, mode, data| CpioEntry { name, mode, data };
+    let Some(fs) = make_initramfs(
+        "fme7b",
+        &[
+            entry("bin", 0o040755, b"".as_slice()),
+            entry("bin/busybox", 0o100755, b"the program"),
+            entry("bin/uname", 0o120777, b"busybox"),
+            entry("sbin", 0o120777, b"bin"),
+        ],
+    ) else {
+        return TestResult::Fail("CPIO build failed");
+    };
+
+    let Some(Ok(link)) = poll_once(crate::resolve_async_nofollow(fs.root(), "bin/uname")) else {
+        return TestResult::Fail("the link was not found");
+    };
+    if link.stat().mode.file_type != FileType::Symlink {
+        return TestResult::Fail("a symlink of the archive is not a symlink");
+    }
+    let mut buf = [0u8; 32];
+    if poll_once(link.read(0, &mut buf)) != Some(Ok(7)) || &buf[..7] != b"busybox" {
+        return TestResult::Fail("the link does not hold its target");
+    }
+
+    for path in ["bin/uname", "sbin/busybox", "sbin/uname"] {
+        let Some(Ok(file)) = poll_once(crate::resolve_async(fs.root(), path)) else {
+            return TestResult::Fail("a path through a symlink was not found");
+        };
+        if file.stat().mode.file_type != FileType::File
+            || poll_once(file.read(0, &mut buf)) != Some(Ok(11))
+            || &buf[..11] != b"the program"
+        {
+            return TestResult::Fail("a path through a symlink led to the wrong file");
+        }
+    }
+
+    // `d_type` of getdents64, in the root and below it.
+    let kind_of = |list: Vec<(alloc::string::String, FileType)>, name: &str| {
+        list.into_iter().find(|(n, _)| n == name).map(|(_, k)| k)
+    };
+    let Some(bin) = fs.root().lookup_dir("bin") else {
+        return TestResult::Fail("no bin directory");
+    };
+    if kind_of(fs.root().enumerate(0, 16), "sbin") != Some(FileType::Symlink)
+        || kind_of(fs.root().enumerate(0, 16), "bin") != Some(FileType::Dir)
+        || kind_of(bin.enumerate(0, 16), "uname") != Some(FileType::Symlink)
+        || kind_of(bin.enumerate(0, 16), "busybox") != Some(FileType::File)
+    {
+        return TestResult::Fail("a directory lists an entry with the wrong type");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/e2e/mount", smoke_vfs_initramfs_symlinks);
+
 // ── Smoke 8: multiple simultaneous mounts ────────────────────────────
 //
 // Mount two independent FSes on "/fme8a" and "/fme8b".
