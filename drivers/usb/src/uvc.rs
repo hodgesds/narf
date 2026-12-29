@@ -706,7 +706,8 @@ pub struct UvcControl {
     pub len: u8,
 }
 
-/// One bound UVC device — control interface plus its streaming alternates.
+/// One node of a bound UVC device: a streaming interface with its alternates, and
+/// the control interface that it belongs to. A device has as many as it has streams.
 #[derive(Clone, Debug)]
 pub struct UvcDevice {
     /// Retired entries keep their index so other cameras' in-flight work stays
@@ -715,10 +716,10 @@ pub struct UvcDevice {
     pub slot_id: u8,
     /// `bInterfaceNumber` of the VideoControl interface.
     pub vc_iface: u8,
-    /// Primary `bInterfaceNumber` of the VideoStreaming interface.
+    /// `bInterfaceNumber` of the VideoStreaming interface.
     pub vs_iface: u8,
     /// Every bulk/isochronous IN endpoint found on a VideoStreaming
-    /// alternate setting. Bind retains these until PROBE/COMMIT tells
+    /// alternate setting of the device. Bind retains these until PROBE/COMMIT tells
     /// the driver how much payload bandwidth to request.
     pub streaming_endpoints: Vec<UvcStreamingEndpoint>,
     /// Parsed VideoStreaming format table retained from bind, by which the
@@ -1141,9 +1142,8 @@ pub type VcControlUnits = (Option<VcControlUnit>, Option<VcControlUnit>);
 /// First Camera Terminal / Processing Unit found in a VC
 /// class-specific blob: `(unit_id, bmControls bitmap)` each, or
 /// `None` when the blob carries no such entity. Only the first of
-/// each kind is retained — multi-PU/multi-CT topologies are not
-/// modelled (see the #809 remainder note in
-/// [`try_bind_video_with_transport`]).
+/// each kind is retained. The blob is that of one chain
+/// (`uvc::topology`), which has one Processing Unit at most.
 pub fn parse_vc_control_units(vc_cs_blob: &[u8]) -> VcControlUnits {
     let mut ct: Option<(u8, u32)> = None;
     let mut pu: Option<(u8, u32)> = None;
@@ -1383,19 +1383,36 @@ async fn known_camera<T: UvcTransport>(
     )
 }
 
-/// Transport-generic core of [`try_bind_video_already_addressed`]:
-/// SET_CONFIGURATION, then record the slot/interface pair, the parsed
-/// streaming format table, and register the `/dev/video<N>` node.
-/// `hub_port` is the attach cascade's hub context (parent hub slot +
-/// downstream port, `None` on a root port); it is recorded for the
-/// hub idle-suspend accounting in #807.
+/// [`bind_cameras_with_transport`], for who wants the first node alone.
 pub async fn try_bind_video_with_transport<T: UvcTransport>(
     transport: &T,
     slot_id: u8,
     cfg: &[u8],
     hub_port: Option<(u8, u8)>,
 ) -> Result<usize, UvcError> {
-    let vc_iface = find_video_control_interface(cfg).ok_or(UvcError::NotVideo)?;
+    let bound = bind_cameras_with_transport(transport, slot_id, cfg, hub_port).await?;
+    let first = bound.iter().flatten().next().copied();
+    first.ok_or(UvcError::NoStreamingEndpoint)
+}
+
+/// Transport-generic core of [`try_bind_video_already_addressed`]:
+/// SET_CONFIGURATION, then bind each camera of the configuration, which is a
+/// VideoControl interface with what it streams (`uvc_probe` of Linux, which runs
+/// for each of them). Answers the registry indices of the nodes that each camera
+/// got; one that cannot be used does not keep the others from working.
+/// `hub_port` is the attach cascade's hub context (parent hub slot +
+/// downstream port, `None` on a root port); it is recorded for the
+/// hub idle-suspend accounting in #807.
+pub async fn bind_cameras_with_transport<T: UvcTransport>(
+    transport: &T,
+    slot_id: u8,
+    cfg: &[u8],
+    hub_port: Option<(u8, u8)>,
+) -> Result<Vec<Vec<usize>>, UvcError> {
+    let cameras = narf_drivers_video::uvc::topology::cameras(cfg);
+    if cameras.is_empty() {
+        return Err(UvcError::NotVideo);
+    }
     let cfg_value = if cfg.len() >= 9 { cfg[5] } else { 1 };
     let nothing = [0u8; 0];
     if transport
@@ -1412,130 +1429,218 @@ pub async fn try_bind_video_with_transport<T: UvcTransport>(
     {
         return Err(UvcError::SetConfigFailed);
     }
-    let streaming_endpoints = find_video_streaming_endpoints(cfg);
-    let vs_iface = find_video_streaming_interface(cfg).ok_or(UvcError::NoStreamingEndpoint)?;
-    // Advertise the camera's real formats/resolutions by parsing its
-    // VideoStreaming class-specific descriptors.
-    let probe = narf_drivers_video::uvc::probe_uvc(cfg).ok();
     let (known, d4xx) = known_camera(transport, slot_id).await;
-    let known = crate::uvc_params::with_forced_quirks(known);
-    let mut stream_formats = probe
-        .as_ref()
-        .map(|p| {
-            narf_drivers_video::uvc::parse_streaming_descriptors(&p.vs_cs_blob).unwrap_or_default()
-        })
-        .unwrap_or_default();
-    // The VC HEADER is the first class-specific VC descriptor; its bcdUVC
-    // selects the PROBE/COMMIT wire length. Unparseable → 1.0 behaviour.
-    let (uvc_version, clock_frequency) = probe
-        .as_ref()
-        .and_then(|p| VcHeader::parse(&p.vc_cs_blob).ok())
-        .map(|h| (h.bcd_uvc, h.clock_frequency))
-        .unwrap_or((0x0100, 0));
-    let uvc_version = match known.version {
-        0 => uvc_version,
-        version => version,
-    };
-    narf_drivers_video::uvc::quirks::correct_formats(known, &mut stream_formats);
-    let formats = narf_drivers_video::v4l2_ioctl::uvc_to_v4l2_formats(&stream_formats);
-    // `uvc_parse_streaming`, `uvc_video_init`: a camera without a format that
-    // V4L2 has a name for is none, and gets no node.
-    if formats.is_empty() {
-        return Err(UvcError::NoFormat);
-    }
-    // Build the V4L2 control list from the device's real PU/CT
-    // descriptors, with ranges read from the hardware (#809). The
-    // query runs against the live transport before the node is
-    // registered, so the node never advertises the synthetic
-    // default table: a camera whose descriptors advertise no
-    // controls gets an empty list. Only the first Camera Terminal
-    // and first Processing Unit are retained — multi-PU/multi-CT
-    // topologies are a known remainder, not modelled here.
-    let (bound_controls, pu_unit_id, ct_unit_id) = match &probe {
-        Some(p) => {
-            query_uvc_controls(transport, slot_id, vc_iface, uvc_version, &p.vc_cs_blob).await
-        }
-        None => (Vec::new(), 0, 0),
-    };
-    let vs = StreamingInterface {
-        bandwidth: Bandwidth {
-            most: max_isochronous_payload(&streaming_endpoints, vs_iface),
-            high_speed: transport.high_speed(slot_id),
-            quirks: known.quirks,
-        },
-        formats: stream_formats,
-        uvc_version,
-    };
-    let units = probe.as_ref().map(|p| crate::uvc_xu::units(&p.vc_cs_blob));
-    let units = units.unwrap_or_default();
-    let control_pipe = UvcPipe {
+    let device = BoundDevice {
         transport,
         slot_id,
-        interface: vc_iface,
-    };
-    let msxu = crate::uvc_xu::has_msxu_metadata(&control_pipe, &units).await;
-    // Some cameras misbehave unless this is the first request to the
-    // interface (`uvc_video_init`).
-    let _ = select_alternate_setting(transport, slot_id, vs_iface, 0).await;
-    let pipe = UvcPipe {
-        transport,
-        slot_id,
-        interface: vs_iface,
-    };
-    // A camera that does not say what it streams is of no use.
-    let Some(control) = vs.defaults(&pipe).await else {
-        return Err(UvcError::ProbeFailed);
-    };
-    let camera = crate::uvc_names::describe(
-        (transport.controller_id(), slot_id),
         cfg,
-        vc_iface,
-        probe.as_ref().map_or(&[][..], |p| &p.vc_cs_blob[..]),
-        known.quirks,
-    );
-    let video_node =
-        narf_drivers_video::devfs_bridge::register_camera(camera, formats, Some(control));
-    narf_drivers_video::devfs_bridge::set_controls(
-        video_node,
-        bound_controls.iter().map(|b| b.state).collect(),
-    );
-    let units = alloc::sync::Arc::new(CameraUnits { video_node, units });
-    narf_drivers_video::devfs_bridge::set_extension_units(video_node, units);
-    crate::uvc_xu::add_metadata_formats(video_node, d4xx, msxu);
-    let mut g = UVC_DEVICES.lock();
-    let idx = g.len();
-    g.push(UvcDevice {
-        detached: false,
-        slot_id,
-        vc_iface,
-        vs_iface,
-        streaming_endpoints,
-        formats: vs.formats,
-        active_stream: None,
-        negotiated: None,
-        video_node,
-        stream_generation: 0,
-        capture_pump_generation: 0,
-        capture_stop_requested: false,
-        uvc_version,
-        clock_frequency,
-        quirks: known.quirks,
-        high_speed: vs.bandwidth.high_speed,
-        controller: transport.controller_id(),
-        pu_unit_id,
-        ct_unit_id,
-        controls: bound_controls
-            .iter()
-            .map(|b| UvcControl {
-                id: b.id,
-                len: b.len,
-            })
-            .collect(),
         hub_port,
-        last_stream: None,
-        suspended_stream: None,
-    });
-    Ok(idx)
+        known: crate::uvc_params::with_forced_quirks(known),
+        d4xx,
+        endpoints: find_video_streaming_endpoints(cfg),
+    };
+    let mut bound = Vec::new();
+    let mut failed = None;
+    for camera in &cameras {
+        match Box::pin(device.bind(camera)).await {
+            Ok(nodes) => bound.push(nodes),
+            Err(error) => failed = failed.or(Some(error)),
+        }
+    }
+    match failed {
+        Some(error) if bound.is_empty() => Err(error),
+        _ => Ok(bound),
+    }
+}
+
+/// A device whose cameras are being bound.
+struct BoundDevice<'a, T> {
+    transport: &'a T,
+    slot_id: u8,
+    cfg: &'a [u8],
+    hub_port: Option<(u8, u8)>,
+    known: narf_drivers_video::uvc::quirks::Known,
+    /// It is a RealSense D4xx.
+    d4xx: bool,
+    endpoints: Vec<UvcStreamingEndpoint>,
+}
+
+/// A chain of a camera, with the controls that its nodes have and the ids of the
+/// units that they are of.
+type ChainControls<'a> = (&'a [u8], (Vec<BoundUvcControl>, u8, u8));
+
+/// A stream that the camera has told its defaults of.
+struct ReadyStream<'a> {
+    interface: u8,
+    /// The place of its chain among those of the camera.
+    chain: usize,
+    descriptors: &'a [u8],
+    vs: StreamingInterface,
+    control: VsProbeCommit,
+}
+
+impl<T: UvcTransport> BoundDevice<'_, T> {
+    fn pipe(&self, interface: u8) -> UvcPipe<'_, T> {
+        UvcPipe {
+            transport: self.transport,
+            slot_id: self.slot_id,
+            interface,
+        }
+    }
+
+    /// `uvc_probe`: a node for each stream of `camera` that has a format which V4L2
+    /// has a name for. A stream that the camera does not answer for leaves the
+    /// camera without any.
+    async fn bind(
+        &self,
+        camera: &narf_drivers_video::uvc::topology::Camera,
+    ) -> Result<Vec<usize>, UvcError> {
+        let vc_iface = camera.control;
+        // The VC HEADER is the first class-specific VC descriptor; its bcdUVC
+        // selects the PROBE/COMMIT wire length. Unparseable → 1.0 behaviour.
+        let header = VcHeader::parse(&camera.descriptors).ok();
+        let (uvc_version, clock_frequency) =
+            header.map_or((0x0100, 0), |h| (h.bcd_uvc, h.clock_frequency));
+        let uvc_version = match self.known.version {
+            0 => uvc_version,
+            version => version,
+        };
+        if camera.streams.is_empty() {
+            return Err(UvcError::NoStreamingEndpoint);
+        }
+        // `uvc_parse_streaming`, `uvc_video_init`: a stream without a format that
+        // V4L2 has a name for is none, and gets no node.
+        let described = camera.streams.iter().filter_map(|stream| {
+            let formats = narf_drivers_video::uvc::parse_streaming_descriptors(&stream.descriptors);
+            let mut formats = formats.unwrap_or_default();
+            narf_drivers_video::uvc::quirks::correct_formats(self.known, &mut formats);
+            let named = narf_drivers_video::v4l2_ioctl::uvc_to_v4l2_formats(&formats);
+            (!named.is_empty()).then_some((stream, formats))
+        });
+        let described: Vec<_> = described.collect();
+        if described.is_empty() {
+            return Err(UvcError::NoFormat);
+        }
+        // The controls of each chain, with ranges read from the hardware (#809):
+        // the nodes never advertise the synthetic default table, and a chain
+        // whose descriptors advertise no controls gets an empty list.
+        let mut chains: Vec<ChainControls<'_>> = Vec::new();
+        for (stream, _) in &described {
+            let known = chains
+                .iter()
+                .any(|(chain, _)| chain[..] == stream.chain[..]);
+            if !known {
+                let (transport, slot) = (self.transport, self.slot_id);
+                let controls =
+                    query_uvc_controls(transport, slot, vc_iface, uvc_version, &stream.chain);
+                let controls = controls.await;
+                chains.push((&stream.chain, controls));
+            }
+        }
+        let units = crate::uvc_xu::units(&camera.descriptors);
+        let msxu = crate::uvc_xu::has_msxu_metadata(&self.pipe(vc_iface), &units).await;
+        let high_speed = self.transport.high_speed(self.slot_id);
+        let mut ready = Vec::new();
+        for (stream, formats) in described {
+            let vs = StreamingInterface {
+                bandwidth: Bandwidth {
+                    most: max_isochronous_payload(&self.endpoints, stream.interface),
+                    high_speed,
+                    quirks: self.known.quirks,
+                },
+                formats,
+                uvc_version,
+            };
+            // Some cameras misbehave unless this is the first request to the
+            // interface (`uvc_video_init`).
+            let (transport, slot) = (self.transport, self.slot_id);
+            let _ = select_alternate_setting(transport, slot, stream.interface, 0).await;
+            // A camera that does not say what it streams is of no use.
+            let control = vs.defaults(&self.pipe(stream.interface)).await;
+            let mut places = chains.iter();
+            let chain = places.position(|(chain, _)| chain[..] == stream.chain[..]);
+            ready.push(ReadyStream {
+                interface: stream.interface,
+                chain: chain.unwrap_or(0),
+                descriptors: &stream.chain,
+                vs,
+                control: control.ok_or(UvcError::ProbeFailed)?,
+            });
+        }
+        let nodes = ready.into_iter().map(|stream| {
+            let (_, controls) = &chains[stream.chain];
+            self.publish(vc_iface, clock_frequency, stream, controls, msxu)
+        });
+        Ok(nodes.collect())
+    }
+
+    /// `uvc_register_video`: give `stream` its nodes and its registry entry.
+    fn publish(
+        &self,
+        vc_iface: u8,
+        clock_frequency: u32,
+        stream: ReadyStream<'_>,
+        (bound_controls, pu_unit_id, ct_unit_id): &(Vec<BoundUvcControl>, u8, u8),
+        msxu: bool,
+    ) -> usize {
+        let ReadyStream {
+            interface,
+            descriptors,
+            vs,
+            control,
+            ..
+        } = stream;
+        let camera = crate::uvc_names::describe(
+            (self.transport.controller_id(), self.slot_id),
+            self.cfg,
+            vc_iface,
+            descriptors,
+            self.known.quirks,
+        );
+        let formats = narf_drivers_video::v4l2_ioctl::uvc_to_v4l2_formats(&vs.formats);
+        let video_node =
+            narf_drivers_video::devfs_bridge::register_camera(camera, formats, Some(control));
+        narf_drivers_video::devfs_bridge::set_controls(
+            video_node,
+            bound_controls.iter().map(|b| b.state).collect(),
+        );
+        let units = crate::uvc_xu::units(descriptors);
+        let units = alloc::sync::Arc::new(CameraUnits { video_node, units });
+        narf_drivers_video::devfs_bridge::set_extension_units(video_node, units);
+        crate::uvc_xu::add_metadata_formats(video_node, self.d4xx, msxu);
+        let controls = bound_controls.iter().map(|b| UvcControl {
+            id: b.id,
+            len: b.len,
+        });
+        let mut g = UVC_DEVICES.lock();
+        let idx = g.len();
+        g.push(UvcDevice {
+            detached: false,
+            slot_id: self.slot_id,
+            vc_iface,
+            vs_iface: interface,
+            streaming_endpoints: self.endpoints.clone(),
+            formats: vs.formats,
+            active_stream: None,
+            negotiated: None,
+            video_node,
+            stream_generation: 0,
+            capture_pump_generation: 0,
+            capture_stop_requested: false,
+            uvc_version: vs.uvc_version,
+            clock_frequency,
+            quirks: self.known.quirks,
+            high_speed: vs.bandwidth.high_speed,
+            controller: self.transport.controller_id(),
+            pu_unit_id: *pu_unit_id,
+            ct_unit_id: *ct_unit_id,
+            controls: controls.collect(),
+            hub_port: self.hub_port,
+            last_stream: None,
+            suspended_stream: None,
+        });
+        idx
+    }
 }
 
 /// Bind to an already-addressed UVC device. SET_CONFIGURATION,
@@ -1548,30 +1653,33 @@ pub async fn try_bind_video_already_addressed(
     cfg: &[u8],
     hub_port: Option<(u8, u8)>,
 ) -> Result<usize, UvcError> {
-    let idx = try_bind_video_with_transport(xhci_dev, slot_id, cfg, hub_port).await?;
-    let video_node = {
-        let devices = UVC_DEVICES.lock();
-        devices
-            .get(idx)
-            .filter(|device| !device.detached)
-            .map(|device| device.video_node)
-    };
-    if let Some(video_node) = video_node {
-        narf_drivers_video::devfs_bridge::set_stream_ops(video_node, video_stream_ops());
-        narf_drivers_video::devfs_bridge::set_control_ops(video_node, video_control_ops());
+    let cameras = bind_cameras_with_transport(xhci_dev, slot_id, cfg, hub_port).await?;
+    let first = cameras.iter().flatten().next().copied();
+    for nodes in cameras {
+        let bound = {
+            let devices = UVC_DEVICES.lock();
+            let bound = nodes.iter().filter_map(|idx| devices.get(*idx));
+            let bound = bound.filter(|device| !device.detached);
+            let bound = bound.map(|d| (d.video_node, d.vc_iface, d.quirks, d.high_speed));
+            bound.collect::<Vec<_>>()
+        };
+        for (video_node, ..) in &bound {
+            narf_drivers_video::devfs_bridge::set_stream_ops(*video_node, video_stream_ops());
+            narf_drivers_video::devfs_bridge::set_control_ops(*video_node, video_control_ops());
+        }
+        let status = bound
+            .first()
+            .and_then(|&(_, vc_iface, quirks, high_speed)| {
+                crate::uvc_status::endpoint(cfg, vc_iface, quirks, high_speed)
+            });
+        if let Some(endpoint) = status {
+            // Before anybody streams, which configures endpoints too.
+            let _ = xhci_dev.configure_endpoints(slot_id, &[endpoint]).await;
+            let camera = ListenedCamera(nodes);
+            narf_scheduler::spawn(crate::uvc_status::listen(camera, endpoint));
+        }
     }
-    let status = {
-        let devices = UVC_DEVICES.lock();
-        let device = devices.get(idx).filter(|device| !device.detached);
-        device.and_then(|d| crate::uvc_status::endpoint(cfg, d.vc_iface, d.quirks, d.high_speed))
-    };
-    if let Some(endpoint) = status {
-        // Before anybody streams, which configures endpoints too.
-        let _ = xhci_dev.configure_endpoints(slot_id, &[endpoint]).await;
-        let camera = ListenedCamera(alloc::vec![idx]);
-        narf_scheduler::spawn(crate::uvc_status::listen(camera, endpoint));
-    }
-    Ok(idx)
+    first.ok_or(UvcError::NoStreamingEndpoint)
 }
 
 /// Canonical public entry-point for UVC device bind (alias for
@@ -3139,15 +3247,15 @@ pub(crate) async fn suspend_uvc_port(
 ) -> crate::class_registry::SuspendOutcome {
     use crate::class_registry::SuspendOutcome;
     let devices = UVC_DEVICES.lock();
-    let Some(device) = devices.iter().find(|d| {
+    let own = devices.iter().filter(|d| {
         !d.detached && d.controller == controller && d.hub_port == Some((hub_slot, port))
-    }) else {
-        return SuspendOutcome::NotMine;
-    };
-    if device.active_stream.is_some() {
-        SuspendOutcome::ParkFailed
-    } else {
-        SuspendOutcome::Parked
+    });
+    let streams: Vec<bool> = own.map(|d| d.active_stream.is_some()).collect();
+    match streams[..] {
+        [] => SuspendOutcome::NotMine,
+        // One of the camera's nodes is enough.
+        _ if streams.contains(&true) => SuspendOutcome::ParkFailed,
+        _ => SuspendOutcome::Parked,
     }
 }
 

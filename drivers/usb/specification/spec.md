@@ -1220,6 +1220,15 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   1.0, 34 for 1.1, 48 for 1.5), configures
   the accepted endpoint, issues `SET_INTERFACE`, and starts an IRQ-driven
   packet/frame pump into the camera's registered `/dev/video<N>` queue.
+- A device may have several cameras, a VideoControl interface each, and a camera
+  several streams. `uvc::topology::cameras` makes the chains of units and terminals
+  (`uvc_scan_device` of Linux v7.4), and each output that streams has a
+  `/dev/video<N>` node with the controls, inputs and Extension Units of its chain
+  (`uvc_register_terms`). `bind_cameras_with_transport` has one `UvcDevice` for each
+  node; the nodes of a camera share its status endpoint, and all of them go with
+  the slot. A camera whose descriptors make no chain has its first VideoStreaming
+  interface with all of its units. A camera that cannot be used does not keep the
+  others of the device from being bound.
 - The V4L2 surface drives that composition. Bind
   (`try_bind_video_already_addressed`) retains the parsed `StreamFormat`
   table on the device and installs `video_stream_ops()` on the registered
