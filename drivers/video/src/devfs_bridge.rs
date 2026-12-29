@@ -131,9 +131,8 @@ pub struct VideoDevice {
     /// The files that set a control which the camera is still at
     /// ([`crate::v4l2_ioctl::INFO_ASYNCHRONOUS`], `uvc_control::handle`).
     pub(crate) setters: Vec<(u32, Weak<IrqSafeSpinLock<crate::v4l2_ioctl::FdEvents>>)>,
-    /// The values that applications gave to controls of a camera that forgets them
-    /// ([`CameraInfo::forgets_controls`]), one for each control.
-    pub(crate) set_values: Vec<(u32, i32)>,
+    /// What is known of the camera's controls.
+    pub(crate) known: Vec<crate::v4l2_ioctl::Known>,
     /// The first node of the same chain of units (`uvc_video_chain`), if this is not
     /// it: the controls, who subscribed to them and what was set are there for all.
     pub(crate) chain: Option<Arc<SharedDevice>>,
@@ -252,7 +251,7 @@ impl VideoDevice {
             extension_units: None,
             mappings: Vec::new(),
             setters: Vec::new(),
-            set_values: Vec::new(),
+            known: Vec::new(),
             chain: None,
             siblings: Vec::new(),
             streaming: false,

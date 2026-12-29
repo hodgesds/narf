@@ -108,6 +108,7 @@ pub use control_map::{map_standard, Mapping};
 pub use extension_unit::{is_refused, parameter, ExtensionUnit, ExtensionUnits, UnitHookFuture};
 pub(crate) use meta::complete as complete_metadata;
 pub use meta::{deliver_header, MetaStream, V4L2_META_FMT_D4XX, V4L2_META_FMT_UVC_MSXU_1_5};
+pub(crate) use unit_controls::Known;
 pub use unit_controls::Place;
 use unit_controls::{Changes, Dirty};
 
@@ -3082,7 +3083,7 @@ async fn current_value(
 ) -> Result<i32, i64> {
     let field = dev.lock().field_of(control);
     let value = match field.filter(|field| field.has_camera()) {
-        Some(field) => field.get().await?,
+        Some(field) => field.get(dev).await?,
         None => return Ok(control.value),
     };
     note_value(&mut dev.lock(), control, value);
@@ -3153,23 +3154,49 @@ async fn access_controls(
             break;
         }
     }
-    if op == ExtCtrlOp::Get {
-        for (at, (id, value)) in wanted.iter_mut().enumerate() {
-            let read = read_control(dev, which, *id).await;
-            *value = read.map_err(|e| (e, at as u32))?;
-        }
-        return Ok(());
+    if op == ExtCtrlOp::Set {
+        let changes = match set_controls(dev, wanted).await {
+            Ok(changes) => changes,
+            Err((e, at)) => {
+                dev.lock().request_is_over(|_| true);
+                return Err((e, index(at)));
+            }
+        };
+        let committed = commit_controls(dev, changes, wanted, events).await;
+        return committed.map_err(|(e, at)| (e, at as u32));
     }
+    let done = match op {
+        ExtCtrlOp::Get => read_controls(dev, which, wanted).await,
+        _ => set_controls(dev, wanted).await.map(|_| ()),
+    };
+    dev.lock().request_is_over(|_| true);
+    done.map_err(|(e, at)| (e, at as u32))
+}
+
+/// Read the controls `wanted`. The error comes with the place of the one that it is for.
+async fn read_controls(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    which: u32,
+    wanted: &mut [(u32, i32)],
+) -> Result<(), (i64, usize)> {
+    for (at, (id, value)) in wanted.iter_mut().enumerate() {
+        let read = read_control(dev, which, *id).await;
+        *value = read.map_err(|e| (e, at))?;
+    }
+    Ok(())
+}
+
+/// [`set_control`] for all of `wanted`.
+async fn set_controls(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    wanted: &mut [(u32, i32)],
+) -> Result<Changes, (i64, usize)> {
     let mut changes = Changes::default();
     for (at, (id, value)) in wanted.iter_mut().enumerate() {
         let set = set_control(dev, &mut changes, (at, *id), value).await;
-        set.map_err(|e| (e, index(at)))?;
+        set.map_err(|e| (e, at))?;
     }
-    if op == ExtCtrlOp::Set {
-        let committed = commit_controls(dev, changes, wanted, events).await;
-        committed.map_err(|(e, at)| (e, at as u32))?;
-    }
-    Ok(())
+    Ok(changes)
 }
 
 /// `uvc_ctrl_set`: the request has control `id`, at `at` in it, be `value`, which
@@ -3189,7 +3216,7 @@ async fn set_control(
         };
         g.field_of(&control)
     };
-    changes.set(field, (at, id), *value).await
+    changes.set(dev, field, (at, id), *value).await
 }
 
 /// `__uvc_ctrl_commit`: send what `changes` has, in the order of the units, until the
@@ -3203,72 +3230,87 @@ async fn commit_controls(
     events: &Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> Result<(), (i64, usize)> {
     let units: Vec<Vec<Dirty>> = changes.by_unit(&dev.lock());
+    let mut committed = Ok(());
+    // The units that files have heard of. What they were asked for that stays known.
+    let mut told = Vec::new();
     for unit in units {
-        let mut taken = Vec::new();
-        for dirty in &unit {
-            dirty.send().await.map_err(|e| (e, dirty.first))?;
-            remember(dev, &dirty.ids, wanted);
-            note_setter(dev, &dirty.ids, events);
-            taken.extend_from_slice(&dirty.ids);
+        let id = unit[0].unit();
+        match commit_unit(dev, &unit, wanted, events).await {
+            Ok(taken) => {
+                dev.lock().request_is_over(|other| Some(other) == id);
+                send_ctrl_events(dev, &taken, wanted, events).await;
+                told.push(id);
+            }
+            Err(failed) => {
+                committed = Err(failed);
+                break;
+            }
         }
-        send_ctrl_events(dev, &taken, wanted, events).await;
     }
-    Ok(())
+    dev.lock()
+        .request_is_over(|other| !told.contains(&Some(other)));
+    committed
+}
+
+/// `uvc_ctrl_commit_entity`: send the changes of one unit, and say which controls it
+/// took.
+async fn commit_unit(
+    dev: &Arc<IrqSafeSpinLock<VideoDevice>>,
+    unit: &[Dirty],
+    wanted: &[(u32, i32)],
+    events: &Arc<IrqSafeSpinLock<FdEvents>>,
+) -> Result<Vec<u32>, (i64, usize)> {
+    let mut taken = Vec::new();
+    for dirty in unit {
+        dirty.send(dev).await.map_err(|e| (e, dirty.first))?;
+        remember(dev, &dirty.ids, wanted);
+        note_setter(dev, &dirty.ids, events);
+        taken.extend_from_slice(&dirty.ids);
+    }
+    Ok(taken)
 }
 
 /// The camera took the controls `taken`, with the values of `wanted`.
 fn remember(dev: &Arc<IrqSafeSpinLock<VideoDevice>>, taken: &[u32], wanted: &[(u32, i32)]) {
     let mut g = dev.lock();
-    let g = &mut *g;
     for id in taken {
         // The last value for a control is the one that was sent.
         let sent = wanted.iter().rev().find(|(other, _)| other == id);
         if let (Some(control), Some((_, value))) = (g.control_with(*id), sent) {
-            note_value(g, &control, *value);
-            if !g.camera.forgets_controls || !is_restored(&control) {
-                continue;
-            }
-            match g.set_values.iter_mut().find(|(other, _)| other == id) {
-                Some((_, kept)) => *kept = *value,
-                None => g.set_values.push((*id, *value)),
-            }
+            note_value(&mut g, &control, *value);
         }
     }
-}
-
-/// `UVC_CTRL_FLAG_RESTORE`: the controls of a camera that say what it is like,
-/// not what it is to do. Those of extension units are not restored.
-fn is_restored(control: &ControlState) -> bool {
-    standard_of(control).is_some_and(ControlId::is_restored)
 }
 
 /// `uvc_ctrl_restore_values`: a camera that forgets its controls when it starts to
-/// stream has them set again. If it refuses, it streams nevertheless.
+/// stream has those set again that an application set. If it refuses one, it streams
+/// nevertheless.
 async fn restore_controls(dev: &Arc<IrqSafeSpinLock<VideoDevice>>) {
     let dev = controls_of(dev);
-    if dev.lock().set_values.is_empty() {
-        return;
-    }
-    let turn = dev.lock().control_lock.clone();
+    let turn = {
+        let g = dev.lock();
+        if !g.camera.forgets_controls || g.values_to_restore().is_empty() {
+            return;
+        }
+        g.control_lock.clone()
+    };
     let Some(_turn) = killable(turn.lock()).await else {
         return;
     };
-    let values = dev.lock().set_values.clone();
-    let mut changes = Changes::default();
-    for (at, (id, mut value)) in values.into_iter().enumerate() {
-        if set_control(&dev, &mut changes, (at, id), &mut value)
-            .await
-            .is_err()
-        {
-            return;
+    let (units, values) = {
+        let g = dev.lock();
+        (g.extension_units.clone(), g.values_to_restore())
+    };
+    let Some(units) = units else {
+        return;
+    };
+    for ((unit, selector), data) in values {
+        let sent = units.query(extension_unit::SET_CUR, unit, selector, data);
+        if sent.await.is_err() {
+            break;
         }
     }
-    let units = changes.by_unit(&dev.lock());
-    for dirty in units.into_iter().flatten() {
-        if dirty.send().await.is_err() {
-            return;
-        }
-    }
+    dev.lock().request_is_over(|_| true);
 }
 
 /// `VIDIOC_G_CTRL` and `VIDIOC_S_CTRL`: a request for one control.
@@ -3355,6 +3397,7 @@ pub async fn control_changed(node: usize, place: (u8, u8), data: &[u8]) {
         let set = g.setters.iter().find(|(id, _)| is_changed(*id));
         let from = set.and_then(|(_, file)| file.upgrade());
         g.setters.retain(|(id, _)| !is_changed(*id));
+        g.unload(place);
         for (control, value) in &changed {
             note_value(&mut g, control, *value);
         }

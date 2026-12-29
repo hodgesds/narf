@@ -357,11 +357,6 @@ async fn query_one<P: UvcControlPipe>(
                 }
             }
             let [def, mut min, max] = limits;
-            let cur = if id.has_value() {
-                camera.value(id, GET_CUR).await.unwrap_or(def)
-            } else {
-                0
-            };
             if id.is_speed() {
                 min = -max;
             }
@@ -378,7 +373,6 @@ async fn query_one<P: UvcControlPipe>(
             state.max = max;
             state.step = step;
             state.default = def;
-            state.value = cur.clamp(min, max);
         }
         ControlKind::Boolean => {
             state.max = 1;
@@ -397,9 +391,7 @@ async fn query_one<P: UvcControlPipe>(
                     }
                 }
             };
-            let cur = camera.value(id, GET_CUR).await?;
             state.default = i32::from(def != 0);
-            state.value = i32::from(cur != 0);
         }
         ControlKind::Menu => {
             let mask = if id == ControlId::AeMode {
@@ -424,13 +416,11 @@ async fn query_one<P: UvcControlPipe>(
             let offered =
                 |v: Option<i32>| v.filter(|&v| (min..=max).contains(&v) && mask & (1u64 << v) != 0);
             let def_raw = camera.value(id, GET_DEF).await?;
-            let cur_raw = camera.value(id, GET_CUR).await?;
             // An unoffered default falls back to the first offered item.
             let def = offered(id.uvc_to_v4l2(def_raw)).unwrap_or(mask.trailing_zeros() as i32);
             state.min = min;
             state.max = max;
             state.default = def;
-            state.value = offered(id.uvc_to_v4l2(cur_raw)).unwrap_or(def);
             state.menu_mask = mask;
             state.menu = id.menu_names();
         }
@@ -634,20 +624,23 @@ mod tests {
         let units = [processing(2, 1 << 9), terminal];
         let controls = query_controls(&camera, 0x0100, &units);
         let controls = narf_scheduler::block_on(controls);
-        let found: Vec<(Option<Place>, i32, i32, i32, i32)> = controls
+        let found: Vec<(Option<Place>, i32, i32, i32)> = controls
             .iter()
-            .map(|c| (c.place, c.min, c.max, c.step, c.value))
+            .map(|c| (c.place, c.min, c.max, c.step))
             .collect();
         let at = |unit: u8, id: ControlId| Some(Place::standard(unit, id));
         let expected = [
-            (at(2, ControlId::Gain), 1, 200, 9, 9),
-            (at(1, ControlId::PanAbsolute), -100, 100, 1, 5),
-            (at(1, ControlId::TiltAbsolute), -50, 50, 2, -3),
+            (at(2, ControlId::Gain), 1, 200, 9),
+            (at(1, ControlId::PanAbsolute), -100, 100, 1),
+            (at(1, ControlId::TiltAbsolute), -50, 50, 2),
         ];
         if found != expected {
-            return TestResult::Fail("both fields must have their own range and value");
+            return TestResult::Fail("both fields must have their own range");
         }
-        for request in [GET_CUR, GET_MIN, GET_MAX, GET_RES, GET_DEF, GET_INFO] {
+        if camera.count(GET_CUR, PAN_TILT) != 0 {
+            return TestResult::Fail("nobody wants to know the value yet");
+        }
+        for request in [GET_MIN, GET_MAX, GET_RES, GET_DEF, GET_INFO] {
             if camera.count(request, PAN_TILT) != 1 {
                 return TestResult::Fail("a control must be asked once for all of its fields");
             }
@@ -699,9 +692,7 @@ mod tests {
             let [control] = controls.as_slice() else {
                 return TestResult::Fail("the power line filter must be there");
             };
-            if (control.menu_mask, control.min, control.max) != (mask, min, max)
-                || control.value != 2
-            {
+            if (control.menu_mask, control.min, control.max) != (mask, min, max) {
                 return TestResult::Fail("the menu must have the items that the camera takes");
             }
             if *camera.filter.lock() != 2 {

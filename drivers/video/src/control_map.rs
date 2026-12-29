@@ -64,6 +64,8 @@ pub struct Mapping {
     has_resolution: bool,
     /// GET_RES, by which a menu of `DATA_BITMASK` says what it has.
     resolution: i32,
+    /// A camera that forgets its controls has it set again.
+    restored: bool,
     /// Why the camera does not tell the limits.
     broken: Option<i64>,
 }
@@ -153,6 +155,10 @@ impl Mapping {
     /// The bytes of the UVC control.
     pub(super) fn size(&self) -> usize {
         self.len
+    }
+
+    pub(super) fn is_restored(&self) -> bool {
+        self.restored
     }
 
     /// Whether the UVC control has nothing but this field.
@@ -413,6 +419,7 @@ async fn add(
         menu,
         has_resolution: true,
         resolution: 0,
+        restored: false,
         broken: None,
     };
     let state = mapping.state(&*units).await;

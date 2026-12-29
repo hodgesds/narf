@@ -736,17 +736,17 @@ fn smoke_module_video_control_relay_and_start() -> TestResult {
         {
             return TestResult::Fail("the control query never finished");
         }
-        let listed: Vec<(u32, u32, i32, i32, i32, u64)> = dev
+        let listed: Vec<(u32, u32, i32, i32, u64)> = dev
             .lock()
             .controls
             .iter()
-            .map(|c| (c.id, c.ctrl_type, c.min, c.max, c.value, c.menu_mask))
+            .map(|c| (c.id, c.ctrl_type, c.min, c.max, c.menu_mask))
             .collect();
-        let expect: Vec<(u32, u32, i32, i32, i32, u64)> = alloc::vec![
-            (BRIGHTNESS, 1, -10, 10, 3, 0),
-            (POWER_LINE, 3, 0, 2, 2, 0b111),
+        let expect: Vec<(u32, u32, i32, i32, u64)> = alloc::vec![
+            (BRIGHTNESS, 1, -10, 10, 0),
+            (POWER_LINE, 3, 0, 2, 0b111),
             // Auto (bit D1) is item 0, manual (D0) item 1.
-            (AE_MODE, 3, 0, 3, 0, 0b11),
+            (AE_MODE, 3, 0, 3, 0b11),
         ];
         if listed != expect {
             return TestResult::Fail("relayed answers must build the node's typed controls");

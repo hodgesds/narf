@@ -11789,39 +11789,39 @@ fn smoke_uvc_v4l2_controls_from_descriptors_e2e() -> TestResult {
     // the scanning mode is no V4L2 control. The invented default table's 4
     // controls are gone as a set: hue is here only because the PU bitmap sets
     // it, with the device's own range.
-    let listed: Vec<(u32, i32, i32, i32, i32)> = dev
+    let listed: Vec<(u32, i32, i32, i32)> = dev
         .lock()
         .controls
         .iter()
         .filter(|c| c.flags & V4L2_CTRL_FLAG_DISABLED == 0)
-        .map(|c| (c.id, c.min, c.max, c.default, c.value))
+        .map(|c| (c.id, c.min, c.max, c.default))
         .collect();
-    let expect: Vec<(u32, i32, i32, i32, i32)> = alloc::vec![
-        (0x0098_0900, -64, 64, 0, 0),       // brightness
-        (0x0098_0901, 0, 64, 32, 32),       // contrast
-        (0x0098_0903, -180, 180, 0, 0),     // hue
-        (0x0098_0902, 0, 128, 64, 64),      // saturation
-        (0x0098_0913, 0, 100, 0, 0),        // gain
-        (0x009a_0902, 1, 10_000, 156, 156), // exposure absolute
-        (0x009a_090a, 0, 255, 0, 0),        // focus absolute
-        (0x009a_090d, 0, 400, 100, 100),    // zoom absolute
-        (0x009a_090c, 0, 1, 1, 1),          // focus auto
+    let expect: Vec<(u32, i32, i32, i32)> = alloc::vec![
+        (0x0098_0900, -64, 64, 0),     // brightness
+        (0x0098_0901, 0, 64, 32),      // contrast
+        (0x0098_0903, -180, 180, 0),   // hue
+        (0x0098_0902, 0, 128, 64),     // saturation
+        (0x0098_0913, 0, 100, 0),      // gain
+        (0x009a_0902, 1, 10_000, 156), // exposure absolute
+        (0x009a_090a, 0, 255, 0),      // focus absolute
+        (0x009a_090d, 0, 400, 100),    // zoom absolute
+        (0x009a_090c, 0, 1, 1),        // focus auto
     ];
     if listed != expect {
         return TestResult::Fail("node must advertise exactly the descriptor controls + ranges");
     }
-    // The bind-time query must have asked the device for every
-    // advertised control's value: 6 queries per integer control (GET_MIN +
-    // GET_MAX + GET_RES + GET_DEF + GET_CUR + GET_INFO), 3 for the boolean
-    // focus-auto (GET_DEF + GET_CUR + GET_INFO: UVC defines no range for it)
-    // and GET_DEF + GET_INFO each for the white balance components and for pan
-    // and tilt, which the camera doesn't answer, though each has two values.
+    // The bind-time query must have asked the device for what every advertised control
+    // is: 5 queries per integer control (GET_MIN + GET_MAX + GET_RES + GET_DEF +
+    // GET_INFO), 2 for the boolean focus-auto (GET_DEF + GET_INFO: UVC defines no range
+    // for it) and GET_DEF + GET_INFO each for the white balance components and for pan
+    // and tilt, which the camera doesn't answer, though each has two values. The value
+    // itself is asked for when a program wants it.
     let log = transport.log();
     let get_ctls = log
         .iter()
         .filter(|x| matches!(x, FixtureXfer::GetControl { unit, .. } if *unit != 0))
         .count();
-    if get_ctls != 8 * 6 + 3 + 2 * 2 {
+    if get_ctls != 8 * 5 + 2 + 2 * 2 {
         return TestResult::Fail("bind must ask each control once for each part of its state");
     }
     // Drive the real dispatch.
@@ -11970,31 +11970,21 @@ fn smoke_uvc_menu_controls_and_frame_rate_e2e() -> TestResult {
     const WB_AUTO: u32 = 0x0098_090c;
     const AE_MODE: u32 = 0x009a_0901;
     const AE_PRIORITY: u32 = 0x009a_0903;
-    // (id, type, min, max, default, value, menu mask)
-    let listed: Vec<(u32, u32, i32, i32, i32, i32, u64)> = dev
+    // (id, type, min, max, default, menu mask)
+    let listed: Vec<(u32, u32, i32, i32, i32, u64)> = dev
         .lock()
         .controls
         .iter()
-        .map(|c| {
-            (
-                c.id,
-                c.ctrl_type,
-                c.min,
-                c.max,
-                c.default,
-                c.value,
-                c.menu_mask,
-            )
-        })
+        .map(|c| (c.id, c.ctrl_type, c.min, c.max, c.default, c.menu_mask))
         .collect();
-    let expect: Vec<(u32, u32, i32, i32, i32, i32, u64)> = alloc::vec![
-        (BRIGHTNESS, 1, -64, 64, 0, 0, 0),
-        (POWER_LINE, 3, 0, 3, 1, 2, 0b1111),
-        (WB_AUTO, 2, 0, 1, 1, 1, 0),
+    let expect: Vec<(u32, u32, i32, i32, i32, u64)> = alloc::vec![
+        (BRIGHTNESS, 1, -64, 64, 0, 0),
+        (POWER_LINE, 3, 0, 3, 1, 0b1111),
+        (WB_AUTO, 2, 0, 1, 1, 0),
         // The whole menu; manual (item 1) and aperture priority (item 3)
         // offered, aperture priority the default.
-        (AE_MODE, 3, 0, 3, 3, 1, 0b1010),
-        (AE_PRIORITY, 2, 0, 1, 0, 0, 0),
+        (AE_MODE, 3, 0, 3, 3, 0b1010),
+        (AE_PRIORITY, 2, 0, 1, 0, 0),
     ];
     if listed != expect {
         return TestResult::Fail("node must advertise the menus and booleans with their types");

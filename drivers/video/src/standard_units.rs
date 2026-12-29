@@ -165,6 +165,7 @@ pub async fn map_standard(node: usize, ids: (u16, u16)) {
                 },
                 has_resolution: field.has_resolution,
                 resolution: 0,
+                restored: field.id == COLORFX,
                 broken: None,
             };
             let state = mapping.state(&*units).await;

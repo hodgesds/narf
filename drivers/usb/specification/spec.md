@@ -1308,7 +1308,9 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   chain, and which control decides about another is a matter of one unit
   (`uvc_find_control`). A request sends each UVC control once, in the order of the units in the chain
   and of the controls in each (`__uvc_ctrl_commit`), and stops at the first that the
-  camera refuses. Files hear of the controls of a unit that took all that was for it.
+  camera refuses. The value of a UVC control is asked for once, and again after the
+  camera said at its status endpoint that it changed; one that GET_INFO calls
+  auto-update is asked for in each request (`__uvc_ctrl_load_cur`). Files hear of the controls of a unit that took all that was for it.
 - A camera's nodes have its name, the product and the function
   (`uvc_device::name`), the port that it is at in `bus_info`
   (`usb_make_path`), and the directory of its VideoControl interface as their

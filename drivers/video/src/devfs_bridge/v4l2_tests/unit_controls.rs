@@ -164,9 +164,8 @@ fn a_request_goes_by_the_order_of_the_units() -> TestResult {
     }
     // One field of a control leaves the other.
     units.forgive();
-    units.hold((1, 0x0D), &[5, 0, 0, 0, 0xfd, 0xff, 0xff, 0xff]);
     if ext_ctrls(&dev, &m, 72, 0, &[(TiltAbsolute.v4l2_id(), -4)]).0 != 0
-        || units.held((1, 0x0D)) != Some(vec![5, 0, 0, 0, 0xfc, 0xff, 0xff, 0xff])
+        || units.held((1, 0x0D)) != Some(vec![4, 0, 0, 0, 0xfc, 0xff, 0xff, 0xff])
     {
         return TestResult::Fail("a new tilt must leave the pan");
     }
@@ -240,3 +239,68 @@ fn the_first_unit_has_the_id() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/video/v4l2", the_first_unit_has_the_id);
+
+/// `__uvc_ctrl_load_cur`: what a control is needs asking for once, unless the camera
+/// changes it by itself, says that it changed, or never told it.
+fn the_camera_is_asked_once() -> TestResult {
+    use ControlId::{Brightness, Contrast, Focus, PanAbsolute, TiltAbsolute};
+    let dev = small();
+    let index = dev.lock().index;
+    let units = FakeUnits::of(&dev);
+    let mut focus = integer(1, Focus);
+    focus.info = crate::v4l2_ioctl::INFO_AUTO_UPDATE;
+    let controls = vec![
+        integer(2, Brightness),
+        integer(2, Contrast),
+        focus,
+        integer(1, PanAbsolute),
+        integer(1, TiltAbsolute),
+    ];
+    set_controls(index, controls);
+    units.hold((2, 2), &[9, 0]);
+    units.hold((1, 6), &[8, 0]);
+    let m = Mock::new(true);
+    // The errno and the value, and which requests the camera had for that.
+    let ask = |nr: u32, id: ControlId, value: i32| {
+        let (ret, values, _) = ext_ctrls(&dev, &m, nr, 0, &[(id.v4l2_id(), value)]);
+        let asked = units.asked().into_iter().map(|asked| asked.0);
+        (ret, values[0], asked.collect::<Vec<u8>>())
+    };
+    let (get, set) = (71, 72);
+    if ask(get, Brightness, 0) != (0, 9, vec![GET_CUR])
+        || ask(get, Brightness, 0) != (0, 9, vec![])
+        || ask(set, Brightness, 5) != (0, 5, vec![SET_CUR])
+        || ask(get, Brightness, 0) != (0, 5, vec![])
+    {
+        return TestResult::Fail("a value that is known should not be asked for");
+    }
+    units.refuse((SET_CUR, 2, 2), 34);
+    if ask(set, Brightness, 7).0 != eno(34) || ask(get, Brightness, 0) != (0, 5, vec![]) {
+        return TestResult::Fail("a value that the camera refused is not its value");
+    }
+    if ask(get, Focus, 0) != (0, 8, vec![GET_CUR]) || ask(get, Focus, 0) != (0, 8, vec![GET_CUR]) {
+        return TestResult::Fail("a control that changes by itself should be asked for");
+    }
+    units.hold((2, 2), &[6, 0]);
+    let told = crate::v4l2_ioctl::control_changed(index, (2, 2), &[6, 0]);
+    narf_scheduler::block_on(told);
+    if ask(get, Brightness, 0) != (0, 6, vec![GET_CUR]) {
+        return TestResult::Fail("the camera should be asked after it said something");
+    }
+    // Pan and tilt are one control of the camera.
+    if ask(set, TiltAbsolute, 3) != (0, 3, vec![GET_CUR, SET_CUR])
+        || ask(set, PanAbsolute, 2) != (0, 2, vec![SET_CUR])
+        || ask(get, TiltAbsolute, 0) != (0, 3, vec![])
+    {
+        return TestResult::Fail("a set should ask for the other field once");
+    }
+    // One that is set whole was not read by that.
+    if ask(set, Contrast, 1) != (0, 1, vec![SET_CUR])
+        || ask(get, Contrast, 0) != (0, 1, vec![GET_CUR])
+    {
+        return TestResult::Fail("a value that the camera never told should be asked for");
+    }
+    unregister_video(index);
+    TestResult::Pass
+}
+kernel_test_in!("drivers/video/v4l2", the_camera_is_asked_once);
