@@ -845,6 +845,14 @@ pub fn wake_flushers();
 /// compaction, cache-drain-all, and OOM authorization in the allocator.
 pub fn set_kswapd_wake_hook(hook: fn(node: usize));
 pub fn wake_kswapd(node: usize);
+/// `hook` starts the kswapd of a node, which gets its first memory while the system runs.
+pub fn set_kswapd_run_hook(hook: fn(node: usize));
+/// The highest zone that memory of `node` was asked for in since the last call, `before` if
+/// nobody asked; and the highest zone up to `zone` that is below its high mark.
+pub fn take_wanted_zone(node: usize, before: Zone) -> Zone;
+pub fn highest_short_zone(node: usize, zone: Zone) -> Zone;
+/// The pages that a pass over `zone` and those below it is still to free.
+pub fn reclaim_goal_up_to(node: usize, zone: Zone) -> usize;
 pub fn drain_pending_kswapd_wakes();
 /// `vm.zone_reclaim_mode` (`get_page_from_freelist`, `node_reclaim`). An allocation of
 /// frames or blocks goes through the nodes that it may use, by its policy and cpuset,
@@ -3987,8 +3995,11 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   another cycle. Once a node enters the low band, kswapd keeps
   balancing against the live deficit to high rather than treating gross page
   eviction as net watermark progress; one pass without a page freed is
-  retried before declaring no progress. It takes pages of its own node alone,
-  from the lists of that node, which its workers share. An allocation that may use any node
+  retried before declaring no progress. A node has one kswapd (`kswapd_run`), which takes
+  pages of its own node alone, from the lists of that node. A pass is for a zone: it
+  leaves pages of higher zones on their lists, where they go to the new end, counted as
+  `pgskip_normal`. For an allocation that has to lie below 4 GiB only those go that do.
+  kswapd takes the highest zone that was asked for since its last cycle. An allocation that may use any node
   wakes the kswapd of each. A `brk` extension
   reserves virtual address space only; physical user frames are allocated
   lazily by the demand-fault path and inherit the same watermark policy.

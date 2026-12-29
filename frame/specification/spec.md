@@ -406,7 +406,7 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   same queues, with an end: a static timer per node wakes those whose time has come, so
   that a wait allocates nothing. A wake from before the wait does not end it. The wake that
   it uses up may have been for the poll it
-  is in the middle of, so it wakes its own task once more afterwards. kswapd, its helpers
+  is in the middle of, so it wakes its own task once more afterwards. kswapd
   and the OOM reaper run in a `MEMALLOC` scope: they never wait for memory. The thread that
   runs RCU callbacks does not either.
 - For a kernel/current-EL fault inside guarded uaccess the trap takes the copy's

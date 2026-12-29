@@ -2682,12 +2682,13 @@ happens there. A write of a size, and `swappiness=`
 as in `memory.reclaim`, to `nodeN/reclaim` reclaims that much there
 (`filesystem/src/proactive_reclaim.rs`); every failure is `EAGAIN`.
 `/proc/vmstat` has the events of reclaim (`narf_memory::vmstat::VmEvent`) by Linux's
-names: `allocstall_*`, `pgscan_*`, `pgsteal_*`, `zone_reclaim_*`, `slabs_scanned`,
+names: `allocstall_*`, `pgskip_*`, `pgscan_*`, `pgsteal_*`, `zone_reclaim_*`, `slabs_scanned`,
 `pageoutrun`, `drop_pagecache`, `drop_slab` and `oom_kill`, and what pages went through:
 `pgpgin`, `pgpgout`, `pswpin`, `pswpout`, `nrswpin`, `nrswpout`, `swap_ra`, `pgmigrate_*`,
 `compact_stall`, `compact_fail`, `compact_success` and `balloon_*`. `vm.drop_caches` tells the
 pages of files (1) from the kernel's caches (2). Further: `nr_vmscan_immediate_reclaim`,
-dirty pages of files that reclaim met; `swap_ra_hit`, pages read ahead from swap that
+dirty pages of files that reclaim met; `nr_throttled_written`, those written while it waited
+for that; `swap_ra_hit`, pages read ahead from swap that
 a fault then finds in the swap cache; `nr_swapcached`, all that are in it, which
 `nr_file_pages` counts too and `Cached` does not; `ksm_swpin_copy`, `cow_ksm` and
 `pgreuse`; `pglazyfree` and `pglazyfreed`; `compact_migrate_scanned`,
