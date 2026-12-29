@@ -23,7 +23,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::frame::{cow, free_frame, PhysFrame, PAGE_SIZE};
 use crate::vmstat::KSM;
@@ -50,15 +50,17 @@ struct NodePage {
 /// The nodes by number, and by frame through a hash table of chains.
 #[derive(Debug)]
 struct Pages {
-    nodes: TcbVec<NodePage>,
+    nodes: TcbChunks<NodePage>,
     unused: NodeId,
-    rows: TcbVec<NodeId>,
+    /// As many as nodes. Each new node brings one, and only the nodes of one other row are
+    /// looked at again for that (linear hashing).
+    rows: TcbChunks<NodeId>,
 }
 
 static PAGES: IrqSafeSpinLock<Pages> = IrqSafeSpinLock::new(Pages {
-    nodes: TcbVec::new(),
+    nodes: TcbChunks::new(),
     unused: END,
-    rows: TcbVec::new(),
+    rows: TcbChunks::new(),
 });
 
 /// KSM has merged a page since boot. Lets who asks pass by without a look at the frame
@@ -74,7 +76,13 @@ pub fn is_merged(phys: PhysAddr) -> bool {
 impl Pages {
     fn row(&self, frame: u64) -> usize {
         let hash = (frame / PAGE_SIZE).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        (hash >> 32) as usize & (self.rows.len() - 1)
+        let rows = self.rows.len().next_power_of_two();
+        let row = (hash >> 32) as usize & (rows - 1);
+        if row < self.rows.len() {
+            row
+        } else {
+            row - rows / 2
+        }
     }
 
     fn find(&self, frame: u64) -> Option<NodeId> {
@@ -119,21 +127,45 @@ impl Pages {
         self.nodes[id as usize].frame = 0;
     }
 
-    /// As many rows as nodes, at least.
-    fn grow(&mut self) {
-        const LEAST: usize = 64;
-        if self.nodes.len() < self.rows.len() {
+    /// Have memory for one node more. `false` if there is none.
+    fn make_room(&mut self) -> bool {
+        self.unused != END
+            || self.nodes.try_reserve_one().is_ok() && self.rows.try_reserve_one().is_ok()
+    }
+
+    /// One row more, for which [`Self::make_room`] has made room. Some of the nodes of the
+    /// row that had its share belong there from now on.
+    fn add_row(&mut self) {
+        let new = self.rows.len();
+        self.rows.push(END);
+        if new == 0 {
             return;
         }
-        let rows = (self.rows.len() * 2).max(LEAST);
-        self.rows.clear();
-        self.rows.resize(rows, END);
-        for id in 0..self.nodes.len() {
-            let frame = self.nodes[id].frame;
-            if frame != 0 {
-                self.link(id as NodeId, frame);
-            }
+        let old = new - (new + 1).next_power_of_two() / 2;
+        let mut at = core::mem::replace(&mut self.rows[old], END);
+        while at != END {
+            let NodePage { frame, next, .. } = self.nodes[at as usize];
+            self.link(at, frame);
+            at = next;
         }
+    }
+
+    /// The number of a new node, which has no frame yet.
+    fn new_id(&mut self) -> NodeId {
+        if self.unused != END {
+            let id = self.unused;
+            self.unused = self.nodes[id as usize].next;
+            return id;
+        }
+        let id = self.nodes.len() as NodeId;
+        self.nodes.push(NodePage {
+            frame: 0,
+            next: END,
+            locked: false,
+            removed: false,
+        });
+        self.add_row();
+        id
     }
 
     /// The number of a node without a frame is there to be used again.
@@ -152,6 +184,12 @@ impl Pages {
     }
 }
 
+/// Have memory for one node more, which the next [`add`] takes: `false` if there is none, and
+/// then nothing is to be merged. Only ksmd adds nodes.
+pub(crate) fn make_room() -> bool {
+    PAGES.lock().make_room()
+}
+
 /// Mark the page at `phys` as one that KSM merged, and return its new node. The caller has a
 /// reference to the page, and has made it read-only for all who have it mapped. `Err`: this
 /// node had an earlier page in the frame, and has to be removed first.
@@ -160,21 +198,7 @@ pub(crate) fn add(phys: PhysAddr) -> Result<NodeId, NodeId> {
     if let Some(stale) = pages.find(phys.raw()) {
         return Err(stale);
     }
-    let id = if pages.unused == END {
-        let id = pages.nodes.len() as NodeId;
-        pages.nodes.push(NodePage {
-            frame: 0,
-            next: END,
-            locked: false,
-            removed: false,
-        });
-        pages.grow();
-        id
-    } else {
-        let id = pages.unused;
-        pages.unused = pages.nodes[id as usize].next;
-        id
-    };
+    let id = pages.new_id();
     pages.link(id, phys.raw());
     USED.store(true, Ordering::Relaxed);
     cow::change_frame_word(phys, |word| (word != 0).then_some(word | KSM));
@@ -293,4 +317,52 @@ pub(crate) fn migrate(old: PhysAddr, new: PhysAddr) -> u32 {
         pages.link(id, new.raw());
     }
     cow::transfer_frame_memcg(old, new)
+}
+
+#[cfg(feature = "kernel-test")]
+mod tests {
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::*;
+
+    /// Each node is found by its frame while the table gets one row after the other, and no
+    /// longer once it was taken out. Its number is used again.
+    fn smoke_ksm_pages_find_each_node() -> TestResult {
+        const NODES: NodeId = 100;
+        let mut pages = Pages {
+            nodes: TcbChunks::new(),
+            unused: END,
+            rows: TcbChunks::new(),
+        };
+        // Some lie close together, and the last ones far up.
+        let frame = |id: NodeId| (u64::from(id).pow(3) + 1) * PAGE_SIZE;
+        for id in 0..NODES {
+            if !pages.make_room() {
+                return TestResult::Skip("no memory for the table");
+            }
+            if pages.find(frame(id)).is_some() || pages.new_id() != id {
+                return TestResult::Fail("a node is there before it came");
+            }
+            pages.link(id, frame(id));
+            if (0..=id).any(|id| pages.find(frame(id)) != Some(id)) {
+                return TestResult::Fail("a node is not under its frame");
+            }
+        }
+        if pages.rows.len() != NODES as usize {
+            return TestResult::Fail("there are not as many rows as nodes");
+        }
+        for id in (0..NODES).step_by(3) {
+            pages.unlink(id);
+            pages.give_back(id);
+        }
+        let left = |id: NodeId| (id % 3 != 0).then_some(id);
+        if (0..NODES).any(|id| pages.find(frame(id)) != left(id)) {
+            return TestResult::Fail("not just the nodes that were taken out are gone");
+        }
+        if pages.new_id() % 3 != 0 || pages.nodes.len() != NODES as usize {
+            return TestResult::Fail("the number of a node that is gone is not used again");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/ksm", smoke_ksm_pages_find_each_node);
 }

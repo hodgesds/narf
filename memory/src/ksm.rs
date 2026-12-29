@@ -831,7 +831,7 @@ impl State {
                 keep.push(aspace2);
                 continue;
             }
-            if merge_two_pages(aspace, va, phys, &aspace2, va2, q) {
+            if ksm_pages::make_room() && merge_two_pages(aspace, va, phys, &aspace2, va2, q) {
                 let id = self.new_node(phys, key);
                 if let Some(mut item2) = self.take_item(sid2, va2) {
                     self.untree(sid2, va2, &mut item2);
@@ -1145,7 +1145,7 @@ pub fn set_run(flags: u32) -> Result<bool, KsmError> {
 fn unmerge_all() -> Result<(), KsmError> {
     // One after the other, by their numbers: that of a child is higher than its parent's,
     // so one that is forked meanwhile gets its turn too.
-    let mut last = None;
+    let mut last: Option<u64> = None;
     loop {
         let next = with_state(|st| {
             let from = last.map_or(Unbounded, Excluded);
