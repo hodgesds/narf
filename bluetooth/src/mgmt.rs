@@ -5270,6 +5270,12 @@ mod tests {
         let class_ok = class_ok
             && is_cmd_complete(&r, OP_SET_DEV_CLASS, STATUS_SUCCESS)
             && CAPTURED.lock().is_empty();
+        // One that the controller refuses leaves it the class from before.
+        lt.enqueue_event(cc(op::HCI_WRITE_CLASS_OF_DEVICE, 0x0C, &[]));
+        let r = handle(&mgmt_cmd(OP_SET_DEV_CLASS, index, &[0x01, 0x0C]));
+        let class_ok = class_ok
+            && is_cmd_complete(&r, OP_SET_DEV_CLASS, STATUS_FAILED)
+            && r[0][9..12] == [0x14, 0x04, 0x00][..];
         let mut params = [0u8; 260];
         params[..12].copy_from_slice(b"narf-renamed");
         params[249..253].copy_from_slice(b"narf");

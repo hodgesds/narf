@@ -92,7 +92,8 @@ pub(super) fn power_off(index: u16) {
 
 /// SET_DEV_CLASS (0x000e, Linux `set_dev_class`): `major (1) + minor (1)`. The
 /// answer is the class that the controller has: while it is off that is 0, and
-/// it gets the new one at the power-on.
+/// it gets the new one at the power-on. One that refuses the class keeps the
+/// one from before, which is the answer with the status then.
 pub(super) fn set(index: u16, params: &[u8]) -> Vec<u8> {
     let refuse = |status| cmd_status(index, OP_SET_DEV_CLASS, status);
     let Some(ctrl) = controller(index) else {
@@ -110,13 +111,13 @@ pub(super) fn set(index: u16, params: &[u8]) -> Vec<u8> {
     }
     CLASSES.lock().insert(index, [minor, major]);
     let settings = current_settings(index);
-    if settings & SETTING_POWERED != 0 {
-        if let Err(status) = update(index, settings) {
-            return refuse(status);
-        }
-    }
+    let status = if settings & SETTING_POWERED == 0 {
+        STATUS_SUCCESS
+    } else {
+        update(index, settings).err().unwrap_or(STATUS_SUCCESS)
+    };
     let class = ctrl.info().dev_class;
-    cmd_complete(index, OP_SET_DEV_CLASS, STATUS_SUCCESS, &class)
+    cmd_complete(index, OP_SET_DEV_CLASS, status, &class)
 }
 
 /// Forget the controller.
