@@ -74,6 +74,8 @@ mod pmtu;
 #[cfg(feature = "kernel-test")]
 mod queue_limit_tests;
 mod raw6_options;
+#[cfg(feature = "kernel-test")]
+mod raw_drops_tests;
 mod raw_err;
 #[cfg(feature = "kernel-test")]
 mod rcvlowat_tests;
@@ -1590,8 +1592,8 @@ pub struct SocketFile {
     /// also `notify`s POLL_IN so a same-level refill (drain→refill before epoll
     /// observes empty) is still an epoll ready-list edge.
     dgram_readiness: narf_lib::readiness::Readiness,
-    /// `sk->sk_drops` of a UDP socket.
-    udp_drops: AtomicU32,
+    /// `sk->sk_drops` of a UDP or a raw socket.
+    sk_drops: AtomicU32,
     /// Room to send, of a datagram AF_UNIX or an AF_NETLINK socket: what it
     /// sent and nobody received yet, and the cell that a send without room
     /// waits on. `POLL_OUT` is that cell's, not `dgram_readiness`'s.
@@ -2384,7 +2386,7 @@ pub(crate) struct Inet4RxInfo {
     pub pkt_len: u32,
     /// `IPCB(skb)->frag_max_size`: the length of the longest fragment, 0 for none.
     pub frag_max: u32,
-    /// `SOCK_SKB_CB(skb)->dropcount`: how many datagrams its UDP socket had dropped before,
+    /// `SOCK_SKB_CB(skb)->dropcount`: how many datagrams its socket had dropped before,
     /// if `SO_RXQ_OVFL` was set.
     pub dropcount: u32,
 }
@@ -3116,7 +3118,13 @@ impl SocketFile {
             }
         } else if domain == AF_INET6 && kind == SOCK_RAW {
             let icmp6_sock_id = if protocol == IPPROTO_ICMPV6 {
-                Some(narf_net::ipv6::icmp6_sock::open_in(net_ns_id, 0))
+                let id = narf_net::ipv6::icmp6_sock::open_in(net_ns_id, 0);
+                let room = narf_net::ipv6::icmp6_sock::Room {
+                    rcvbuf: narf_filesystem::procfs::sys_net::rmem_default(),
+                    tells_drops: false,
+                };
+                narf_net::ipv6::icmp6_sock::set_room(id, room);
+                Some(id)
             } else {
                 if let Ok(protocol) = u8::try_from(protocol) {
                     narf_net::ipv6::raw::opened(protocol, inet6_raw::deliver);
@@ -3337,7 +3345,7 @@ impl SocketFile {
             // (readable only once a reply/monitor message is enqueued) but always
             // sendable.
             dgram_readiness: narf_lib::readiness::Readiness::new(narf_filesystem::POLL_OUT),
-            udp_drops: AtomicU32::new(0),
+            sk_drops: AtomicU32::new(0),
             send_room: ((domain == AF_UNIX && kind == SOCK_DGRAM) || domain == AF_NETLINK)
                 .then(|| Arc::new(send_room::SendRoom::new(sndbuf))),
             listener_readiness: Arc::new(narf_lib::readiness::Readiness::new(0)),

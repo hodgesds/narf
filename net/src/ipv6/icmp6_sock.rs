@@ -50,6 +50,25 @@ pub struct Icmp6Msg {
     pub hwtstamp_ns: Option<u64>,
     /// What else control messages show of the packet.
     pub headers: RxHeaders,
+    /// `SOCK_SKB_CB(skb)->dropcount`: how many messages its socket had dropped before, if
+    /// `SO_RXQ_OVFL` was set.
+    pub dropcount: u32,
+}
+
+impl Icmp6Msg {
+    /// What the receive buffer is charged for it (`skb->truesize`).
+    fn truesize(&self) -> usize {
+        self.body.len() + self.headers.size() + crate::raw_sock::SKB_TRUESIZE_OVERHEAD
+    }
+}
+
+/// The receive buffer of a raw socket.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    /// `sk->sk_rcvbuf`.
+    pub rcvbuf: usize,
+    /// `SO_RXQ_OVFL`.
+    pub tells_drops: bool,
 }
 
 /// The IPv6 header and the arrival of an ICMPv6 message.
@@ -135,6 +154,11 @@ struct Sock {
     /// Default `[0u32; 8]` passes all types.
     filter: [u32; 8],
     queue: VecDeque<Icmp6Msg>,
+    /// `sk->sk_rmem_alloc`: what `queue` takes of `room`.
+    rx_bytes: usize,
+    room: Room,
+    /// `sk->sk_drops`.
+    drops: u32,
     /// Echo session id used to match Echo Replies to Echo Requests.
     echo_id: u16,
     /// A raw socket of IPPROTO_RAW gets no ICMPv6 message but the packets with a Router
@@ -146,6 +170,26 @@ struct Sock {
     /// `raw6_sk(sk)->checksum`: a message with a wrong checksum is not for it.
     checks: bool,
     readiness: Arc<Readiness>,
+}
+
+impl Sock {
+    /// `__sock_queue_rcv_skb`: a full receive buffer takes no more.
+    fn take(&mut self, mut msg: Icmp6Msg) {
+        if self.rx_bytes >= self.room.rcvbuf {
+            self.count_drop();
+            return;
+        }
+        msg.dropcount = if self.room.tells_drops { self.drops } else { 0 };
+        self.rx_bytes += msg.truesize();
+        self.queue.push_back(msg);
+        self.readiness.set(crate::raw_sock::POLL_IN, 0);
+        self.readiness.notify(crate::raw_sock::POLL_IN);
+    }
+
+    /// `sk_drops_inc`.
+    fn count_drop(&mut self) {
+        self.drops = self.drops.wrapping_add(1);
+    }
 }
 
 /// `struct ip6_ra_chain`, and what of its socket counts (IPV6_ROUTER_ALERT).
@@ -175,6 +219,12 @@ pub fn open_in(net_ns_id: u64, echo_id: u16) -> u32 {
         net_ns_id,
         filter: [0u32; 8],
         queue: VecDeque::new(),
+        rx_bytes: 0,
+        room: Room {
+            rcvbuf: crate::icmp_sock::RMEM_DEFAULT,
+            tells_drops: false,
+        },
+        drops: 0,
         echo_id,
         alert: None,
         place: Raw6Place::default(),
@@ -225,11 +275,8 @@ pub(crate) fn on_alert(net_ns_id: u64, ifindex: u32, value: u16, packet: &[u8]) 
             continue;
         }
         taken = true;
-        if sock.queue.len() >= 64 {
-            continue;
-        }
         let word = [packet[0], packet[1], packet[2], packet[3]];
-        sock.queue.push_back(Icmp6Msg {
+        sock.take(Icmp6Msg {
             src_ip: address(8),
             dst_ip: address(24),
             typ: 0,
@@ -241,9 +288,8 @@ pub(crate) fn on_alert(net_ns_id: u64, ifindex: u32, value: u16, packet: &[u8]) 
             tstamp_ns: crate::sock_tstamp::now_real_ns(),
             hwtstamp_ns: crate::sock_tstamp::current_rx_hwtstamp(),
             headers: crate::rx_headers::current(),
+            dropcount: 0,
         });
-        sock.readiness.set(crate::raw_sock::POLL_IN, 0);
-        sock.readiness.notify(crate::raw_sock::POLL_IN);
     }
     taken
 }
@@ -270,6 +316,24 @@ pub fn set_sk_filter(id: u32, filter: Option<crate::raw_sock::SkFilter>) {
     if let Some(sock) = sock {
         let _before = core::mem::replace(&mut sock.lock().sk_filter, filter);
     }
+}
+
+/// Change the receive buffer.
+pub fn set_room(id: u32, room: Room) {
+    let sock = SOCKS.lock().get(&id).cloned();
+    if let Some(sock) = sock {
+        sock.lock().room = room;
+    }
+}
+
+/// `sk_rmem_alloc_get`, `sk_drops_read`: how much of its receive buffer the socket uses, and how
+/// many messages it has dropped that were for it.
+pub fn queued_and_drops(id: u32) -> (usize, u32) {
+    let sock = SOCKS.lock().get(&id).cloned();
+    sock.map_or((0, 0), |sock| {
+        let sock = sock.lock();
+        (sock.rx_bytes, sock.drops)
+    })
 }
 
 /// `IPV6_CHECKSUM` at the level IPPROTO_RAW: whether the socket has a checksum, and gets no
@@ -394,15 +458,12 @@ fn deliver_as(
         tstamp_ns: rx.tstamp_ns,
         hwtstamp_ns: rx.hwtstamp_ns,
         headers: crate::rx_headers::current(),
+        dropcount: 0,
     };
     for arc in &socks {
         let mut g = arc.lock();
         // `net_eq(net, sock_net(sk))`.
-        if g.net_ns_id != net_ns_id
-            || g.alert.is_some()
-            || !g.place.hears(rx)
-            || (g.checks && !sum_is_right)
-        {
+        if g.net_ns_id != net_ns_id || g.alert.is_some() || !g.place.hears(rx) {
             continue;
         }
         let w = (typ / 32) as usize;
@@ -419,6 +480,11 @@ fn deliver_as(
                 continue;
             }
         }
+        // `rawv6_rcv_skb`.
+        if g.checks && !sum_is_right {
+            g.count_drop();
+            continue;
+        }
         let mut msg = msg.clone();
         if let Some(filter) = g.sk_filter.clone() {
             // The program runs without the lock.
@@ -429,13 +495,7 @@ fn deliver_as(
             }
             g = arc.lock();
         }
-        // Cap the queue to 64 messages; oldest drops.
-        if g.queue.len() >= 64 {
-            g.queue.pop_front();
-        }
-        g.queue.push_back(msg);
-        g.readiness.set(crate::raw_sock::POLL_IN, 0);
-        g.readiness.notify(crate::raw_sock::POLL_IN);
+        g.take(msg);
     }
 }
 
@@ -451,6 +511,7 @@ pub fn next_msg(id: u32) -> Option<Icmp6Msg> {
     let arc = SOCKS.lock().get(&id).cloned()?;
     let mut g = arc.lock();
     let m = g.queue.pop_front()?;
+    g.rx_bytes -= m.truesize();
     if g.queue.is_empty() {
         g.readiness.set(0, crate::raw_sock::POLL_IN);
     }

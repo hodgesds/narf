@@ -55,14 +55,26 @@ pub(super) fn take_wrong<P: Queued>(inbox: &mut VecDeque<P>, rmem: &mut UdpRmem)
 }
 
 impl SocketFile {
-    /// `udp_drops_inc`: this UDP socket has dropped a datagram that was for it.
+    /// `udp_drops_inc`, `sk_drops_inc`: this UDP or raw socket has dropped a datagram that was
+    /// for it.
     pub(super) fn count_drop(&self) {
-        self.udp_drops.fetch_add(1, Ordering::Relaxed);
+        self.sk_drops.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// `sk_drops_read`: how many datagrams this UDP socket has dropped.
+    /// `sk_drops_read`: how many datagrams this UDP or raw socket has dropped, but those of a
+    /// raw ICMPv6 socket, which the network stack counts ([`Self::all_drops`]).
     pub(super) fn drops(&self) -> u32 {
-        self.udp_drops.load(Ordering::Relaxed)
+        self.sk_drops.load(Ordering::Relaxed)
+    }
+
+    /// [`Self::drops`] of any socket.
+    pub(super) fn all_drops(&self) -> u32 {
+        let id = match &*self.state.lock() {
+            SocketState::Inet6Raw { icmp6_sock_id, .. } => *icmp6_sock_id,
+            _ => None,
+        };
+        let more = id.map_or(0, |id| narf_net::ipv6::icmp6_sock::queued_and_drops(id).1);
+        self.drops().wrapping_add(more)
     }
 
     /// `sock_skb_set_dropcount`: what a datagram that is queued now says of those before it,

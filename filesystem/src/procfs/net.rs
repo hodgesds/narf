@@ -116,6 +116,9 @@ pub struct UdpSocketSnapshot {
 
 #[derive(Clone, Debug)]
 pub struct RawSocketSnapshot {
+    pub rx_queue: u32,
+    /// `sk->sk_drops`.
+    pub drops: u32,
     pub local_addr: [u8; 4],
     pub remote_addr: [u8; 4],
     pub state_code: u8,
@@ -336,6 +339,9 @@ pub struct Udp6SocketSnapshot {
 
 #[derive(Clone, Debug)]
 pub struct Raw6SocketSnapshot {
+    pub rx_queue: u32,
+    /// `sk->sk_drops`.
+    pub drops: u32,
     pub local_addr: [u8; 16],
     pub remote_addr: [u8; 16],
     pub state_code: u8,
@@ -621,6 +627,10 @@ pub(crate) fn fmt_ipv6_raw(addr: [u8; 16]) -> String {
 const SOCK_HDR_LINE: &str =
     "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
 
+/// `raw_seq_show`.
+const RAW_HDR_LINE: &str =
+    "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n";
+
 /// `udp4_seq_show`, and `IPV6_SEQ_DGRAM_HEADER`.
 const UDP_HDR_LINE: &str =
     "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n";
@@ -731,14 +741,14 @@ fn render_udp(namespace: u64) -> Vec<u8> {
 
 fn render_raw(namespace: u64) -> Vec<u8> {
     use core::fmt::Write as _;
-    let mut s = String::from(SOCK_HDR_LINE);
+    let mut s = String::from(RAW_HDR_LINE);
     for (i, r) in raw_snapshot(namespace).into_iter().enumerate() {
         let local = fmt_ipv4_port(r.local_addr, u16::from(r.protocol));
         let remote = fmt_ipv4_port(r.remote_addr, 0);
         let _ = writeln!(
             s,
-            "{:>4}: {} {} {:02X} 00000000:00000000 00:00000000 00000000 {:>5}        0 {} 2 0 ",
-            i, local, remote, r.state_code, r.uid, r.inode,
+            "{:>4}: {} {} {:02X} 00000000:{:08X} 00:00000000 00000000 {:>5}        0 {} 2 0 {}",
+            i, local, remote, r.state_code, r.rx_queue, r.uid, r.inode, r.drops,
         );
     }
     s.into_bytes()
@@ -776,14 +786,14 @@ fn render_udp6(namespace: u64) -> Vec<u8> {
 
 fn render_raw6(namespace: u64) -> Vec<u8> {
     use core::fmt::Write as _;
-    let mut s = String::from(SOCK6_HDR_LINE);
+    let mut s = String::from(UDP6_HDR_LINE);
     for (i, r) in raw6_snapshot(namespace).into_iter().enumerate() {
         let local = fmt_ipv6_port(r.local_addr, u16::from(r.protocol));
         let remote = fmt_ipv6_port(r.remote_addr, 0);
         let _ = writeln!(
             s,
-            "{:>4}: {} {} {:02X} 00000000:00000000 00:00000000 00000000 {:>5}        0 {} 2 0 ",
-            i, local, remote, r.state_code, r.uid, r.inode,
+            "{:>4}: {} {} {:02X} 00000000:{:08X} 00:00000000 00000000 {:>5}        0 {} 2 0 {}",
+            i, local, remote, r.state_code, r.rx_queue, r.uid, r.inode, r.drops,
         );
     }
     s.into_bytes()

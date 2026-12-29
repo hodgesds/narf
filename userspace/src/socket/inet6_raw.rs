@@ -74,9 +74,19 @@ pub(super) fn way_to(
 }
 
 impl SocketFile {
-    /// The addresses, the device or the filter of this socket are other ones: what the
-    /// network stack gives it (`raw_v6_match`, `sk_filter`) follows.
+    /// Its receive buffer, for messages that wait in the network stack.
+    fn raw6_room(&self) -> icmp6_sock::Room {
+        let options = self.options.lock();
+        icmp6_sock::Room {
+            rcvbuf: options.rcvbuf as usize,
+            tells_drops: options.ext.rxq_ovfl,
+        }
+    }
+
+    /// The addresses, the device, the filter or the receive buffer of this socket are other
+    /// ones: what the network stack gives it (`raw_v6_match`, `sk_filter`) follows.
     pub(super) fn raw6_moved(&self) {
+        let room = self.raw6_room();
         let (ifindex, filter) = {
             let options = self.options.lock();
             (options.bindtodevice_index, options.sk_filter())
@@ -97,6 +107,7 @@ impl SocketFile {
         };
         icmp6_sock::set_place(id, place);
         icmp6_sock::set_sk_filter(id, filter);
+        icmp6_sock::set_room(id, room);
     }
 
     /// `rawv6_bind`.
@@ -257,7 +268,7 @@ impl SocketFile {
             let result = received(&packet.payload, buf, peer);
             self.stash_inet6_recv_ancillary(Inet6RecvAncillary {
                 destination: packet.destination,
-                dropcount: 0,
+                dropcount: packet.dropcount,
                 dport: packet.dport,
                 ifindex: packet.ifindex,
                 hop_limit: packet.hop_limit,
@@ -299,7 +310,7 @@ impl SocketFile {
         let port = msg.body.get(2..4);
         self.stash_inet6_recv_ancillary(Inet6RecvAncillary {
             destination: msg.dst_ip,
-            dropcount: 0,
+            dropcount: msg.dropcount,
             dport: port.map_or(0, |b| u16::from_be_bytes([b[0], b[1]])),
             ifindex: msg.ifindex,
             hop_limit: i32::from(msg.hop_limit),
@@ -332,6 +343,7 @@ impl SocketFile {
     pub(super) fn router_alert(&self, sel: i32) -> Result<(), SockError> {
         use narf_lib::errno::{EADDRINUSE, EINVAL, ENOBUFS};
         let (net_ns_id, alert) = (self.net_ns_id(), self.alert(sel));
+        let room = self.raw6_room();
         let mut state = self.state.lock();
         let SocketState::Inet6Raw { icmp6_sock_id, .. } = &mut *state else {
             return Err(SockError::from_stack(EINVAL as i32));
@@ -339,7 +351,9 @@ impl SocketFile {
         match *icmp6_sock_id {
             Some(_) if sel >= 0 => Err(SockError::from_stack(EADDRINUSE as i32)),
             None if sel >= 0 => {
-                *icmp6_sock_id = Some(icmp6_sock::open_alert(net_ns_id, alert));
+                let id = icmp6_sock::open_alert(net_ns_id, alert);
+                icmp6_sock::set_room(id, room);
+                *icmp6_sock_id = Some(id);
                 Ok(())
             }
             Some(id) => {
@@ -385,12 +399,13 @@ pub(super) fn deliver(packet: &Received<'_>) -> bool {
     };
     let mut matched = false;
     for socket in proc_sockets::raw6_sockets_in(ns, u32::from(packet.protocol)) {
-        let (limit, dev, filter, checksum) = {
+        let (limit, dev, filter, checksum, tells_drops) = {
             let options = socket.options.lock();
             let checksum = socket.raw6_checksum(&options).is_some();
             let limit = options.rcvbuf as usize;
             let filter = options.sk_filter();
-            (limit, options.bindtodevice_index, filter, checksum)
+            let dev = options.bindtodevice_index;
+            (limit, dev, filter, checksum, options.ext.rxq_ovfl)
         };
         let mut state = socket.state.lock();
         let SocketState::Inet6Raw {
@@ -412,11 +427,13 @@ pub(super) fn deliver(packet: &Received<'_>) -> bool {
         }
         matched = true;
         if *rx_bytes >= limit {
+            socket.count_drop();
             continue;
         }
         // `rawv6_rcv_skb`: a socket that has a checksum gets no packet with a wrong one.
         let ends = (packet.source, packet.destination);
         if checksum && raw6_options::checksum_of(ends, packet.protocol, packet.body) != 0 {
+            socket.count_drop();
             continue;
         }
         let kept = match filter {
@@ -447,7 +464,7 @@ pub(super) fn deliver(packet: &Received<'_>) -> bool {
             inet4_rx: None,
             headers: headers.clone(),
             sum: Default::default(),
-            dropcount: 0,
+            dropcount: if tells_drops { socket.drops() } else { 0 },
         };
         *rx_bytes += received.truesize();
         inbox.push_back(received);

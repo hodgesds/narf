@@ -5776,7 +5776,9 @@ References (public-only, all IETF documents):
   traffic class of the request.
   Such a socket sees every ICMPv6 message for its host whose checksum is right,
   those of neighbour discovery and those that the host does not take included
-  (`raw6_local_deliver`).
+  (`raw6_local_deliver`). `set_room` gives it the receive buffer of its socket: once that is
+  full, what comes is dropped and counted, as is a message with a wrong checksum
+  (`queued_and_drops`).
 - `ipv6::echo` gives Echo Replies to ping sockets (`ping_rcv`), and `Within` takes an
   ICMPv6 message to an address of this host, or the copy of one to a group, through the
   netfilter hooks to the raw and ping sockets, and answers an Echo Request.

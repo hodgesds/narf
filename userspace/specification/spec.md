@@ -5283,8 +5283,10 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
   looked at on arrival. One without a checksum over IPv6 is for a socket with
   `UDP_NO_CHECK6_RX` (`UdpSum::Missing`).
 - A UDP socket counts the datagrams that it drops: for a full `SO_RCVBUF`, its filter or a
-  wrong checksum (`udp_drops_inc`). `/proc/net/udp` and `udp6`, `SO_MEMINFO` and sock_diag
-  show how many, and with `SO_RXQ_OVFL` a datagram has a control message with the number of
+  wrong checksum (`udp_drops_inc`). A raw one counts those for a full `SO_RCVBUF` and over
+  IPv6 for a wrong checksum (`sk_drops_inc`), a raw ICMPv6 one in
+  `narf_net::ipv6::icmp6_sock` (`SocketFile::all_drops`). `/proc/net/udp`, `udp6`, `raw` and
+  `raw6`, `SO_MEMINFO` and, for UDP, sock_diag show how many, and with `SO_RXQ_OVFL` a datagram has a control message with the number of
   those dropped before it, if there were any.
 - Receive-side socket selection is `__udp4_lib_lookup`: exact-address sockets
   before wildcard ones, connected sockets only for their peer and outranking

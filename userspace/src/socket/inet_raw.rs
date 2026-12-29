@@ -208,7 +208,7 @@ fn receive(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8], alert: bool) ->
     // Allocate the contiguous link+IP view only when a socket has a filter.
     let mut filter_packet = None;
     for socket in proc_sockets::raw_sockets_in(ns, u32::from(ip.protocol)) {
-        let (limit, filter) = {
+        let (limit, filter, tells_drops) = {
             let opts = socket.options.lock();
             if opts.bindtodevice_index != 0 && opts.bindtodevice_index != ifindex {
                 continue;
@@ -216,7 +216,8 @@ fn receive(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8], alert: bool) ->
             if alert && !opts.ext.ip_router_alert {
                 continue;
             }
-            (opts.rcvbuf as usize, opts.sk_filter())
+            let limit = opts.rcvbuf as usize;
+            (limit, opts.sk_filter(), opts.ext.rxq_ovfl)
         };
         if !sockopt::ip_mc_sf_allow(&socket, dst, src, ifindex) {
             continue;
@@ -242,7 +243,11 @@ fn receive(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8], alert: bool) ->
         // `icmp_filter`: a message without a whole header is for nobody.
         let filtered =
             || payload.len() < 8 || payload[0] < 32 && *icmp_filter & (1u32 << payload[0]) != 0;
-        if *rx_bytes >= limit || (is_icmp && !alert && filtered()) {
+        if is_icmp && !alert && filtered() {
+            continue;
+        }
+        if *rx_bytes >= limit {
+            socket.count_drop();
             continue;
         }
         let kept = if let Some(filter) = filter {
@@ -309,7 +314,7 @@ fn receive(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8], alert: bool) ->
                 hwtstamp_ns: narf_net::sock_tstamp::current_rx_hwtstamp(),
                 pkt_len: (narf_net::pkt::ETH_HDR_LEN + bytes.len()) as u32,
                 frag_max: narf_net::rx_headers::current().frag_max,
-                dropcount: 0,
+                dropcount: if tells_drops { socket.drops() } else { 0 },
             }),
             sum: Default::default(),
         });

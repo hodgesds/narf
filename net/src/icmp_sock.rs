@@ -144,7 +144,7 @@ const NR_ICMP_UNREACH: u8 = 15;
 /// The Echo header in front of the payload.
 const ICMP_ECHO_HDR_LEN: usize = 8;
 /// `sysctl_rmem_default`: `sk_rcvbuf` of a new socket.
-const RMEM_DEFAULT: usize = 212_992;
+pub(crate) const RMEM_DEFAULT: usize = 212_992;
 
 /// What `ping_recvmsg` → `ip_cmsg_recv` reports about an Echo Reply: its IP
 /// header's TTL and TOS (IP_TTL / IP_TOS), the device it arrived on and the
