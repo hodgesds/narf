@@ -314,7 +314,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `rpa_timeout` (0644, 30 to 86400 seconds), `force_no_mitm` (0644: pairings
   that this side asks for leave out the MITM bit; EALREADY for the value it has), `min_key_size` and
   `max_key_size` (0644, the bounds of the LE key size that the next pairing
-  agrees to, 7 to 16 octets). `features`, key stores
+  agrees to, 7 to 16 octets) and, for a controller known to lack Secure
+  Connections on BR/EDR, `force_bredr_smp` (0644: the SMP channel of a BR/EDR
+  link is there without them). `features`, key stores
   without the fields Linux prints, and every other tunable are not
   created: the bring-up reads no feature pages and the pump's other
   parameters are fixed.
@@ -494,6 +496,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   Local Name records are added for them, and READ_ADV_FEATURES /
   GET_ADV_SIZE_INFO say what is supported (31-byte payloads) with
   the kernel's `tlv_data_max_len` size math.
+  READ_EXT_INFO has Linux's layout, and a socket that has used it gets
+  EXT_INFO_CHANGED for a new class, name or appearance in place of the
+  events for each (`mgmt_ext_info.rs`).
   SET_APPEARANCE records
   the appearance and carries it in the legacy scan response.
   SET_BREDR toggles the
@@ -842,11 +847,12 @@ identity and complete firmware/protocol enable before generic HCI commands.
   the air by one sequence of commands, which mgmt waits for and the pump sends
   step by step. A link ends the advertisement that the peer connected to, and
   it goes on when that link has ended; a call to a peer takes it off the air
-  until the call has ended. Next to a link it is on the air only where the
+  until the call has ended, which with SET_ADVERTISING on also switches
+  SET_DISCOVERABLE off, without an event. Next to a link it is on the air only where the
   controller's LE states combine the two, INVALID_PARAMS otherwise. With
   SET_ADVERTISING on, connect() on an LE socket has its peer connect to this
   side by a directed advertisement (`hci_le_directed_advertising_sync`), for
-  at most 40 s.
+  at most 40 s; a second connect meanwhile gets EBUSY (`hci_connect_le`).
   Known limits: an extended scan by `pump::ext_central_start_scan` holds the
   passive one up, and what is advertised goes out with the commands from
   before Bluetooth 5 on every controller.
@@ -1019,7 +1025,11 @@ identity and complete firmware/protocol enable before generic HCI commands.
   (`smp_bredr.rs`, `pump_bredr_smp.rs`, Linux `bredr_pairing`), where both
   derive the LE long term key from the link key;
   the central is the side that made the link until the two switch roles
-  (Role Change, Linux `hci_role_change_evt`);
+  (Role Change, Linux `hci_role_change_evt`). This side asks for the
+  central's role of a link that comes in when a listener or HCISETLINKMODE
+  wants it and the controller switches roles (`pump_role.rs`,
+  `hci_conn_request_evt`), and RFCOMM asks for it on a link that is up
+  (`hci_conn_switch_role`);
   `KeyOffer` says what a side offers and asks for). After authentication every
   session, bonding or not, parks at AuthComplete until the link is
   encrypted — distribution PDUs are only legal on an encrypted

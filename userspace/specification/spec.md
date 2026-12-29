@@ -5566,7 +5566,10 @@ last or what the link got since, and the link's key length. Asking it for
 more with `BT_SECURITY` has the link secured again, and what the socket sends
 waits until that is done (no POLL_OUT, EAGAIN; Linux `BT_SK_SUSPEND`);
 `L2CAP_LM` only sets the level. While the socket is connecting `BT_SECURITY`
-is EINVAL, though the level is kept.
+is EINVAL, though the level is kept. A listener with `L2CAP_LM_MASTER` or
+`RFCOMM_LM_MASTER` has this side ask to be the central of the BR/EDR links that
+come in, as `HCISETLINKMODE` (CAP_NET_ADMIN) does for a controller whatever
+listens; HCIGETDEVINFO shows that mode.
 `BT_SECURITY` is EINVAL on an L2CAP `SOCK_DGRAM` socket.
 
 ### 3.5 Task and process CPU time
