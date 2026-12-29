@@ -209,7 +209,7 @@ pub(super) fn validate_socket_create(
         AF_ALG, AF_BLUETOOTH, AF_BYPASS, AF_CAN, AF_INET, AF_INET6, AF_KEY, AF_NETLINK, AF_PACKET,
         AF_UNIX, AF_VSOCK, AF_XDP, BTPROTO_BNEP, BTPROTO_HCI, BTPROTO_ISO, BTPROTO_L2CAP,
         BTPROTO_RFCOMM, BTPROTO_SCO, BT_MAX_PROTO, CAN_BCM, CAN_ISOTP, CAN_J1939, CAN_NPROTO,
-        CAN_RAW, IPPROTO_DCCP, IPPROTO_ICMP, IPPROTO_MPTCP, IPPROTO_SCTP, IPPROTO_TCP, IPPROTO_UDP,
+        CAN_RAW, IPPROTO_DCCP, IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_MPTCP, IPPROTO_SCTP, IPPROTO_TCP, IPPROTO_UDP,
         PF_KEY_V2, SOCK_DGRAM, SOCK_PACKET, SOCK_RAW, SOCK_SEQPACKET, SOCK_STREAM,
     };
     const NPROTO: i32 = 46; // AF_MAX, include/linux/socket.h
@@ -261,7 +261,9 @@ pub(super) fn validate_socket_create(
                 },
                 SOCK_DGRAM if domain == AF_INET6 => match protocol {
                     0 | IPPROTO_UDP => Ok((domain, kind, IPPROTO_UDP)),
-                    IPPROTO_DCCP => Ok((domain, kind, protocol)),
+                    // `ping_init_sock`, privileged or not.
+                    IPPROTO_ICMPV6 if !crate::ping_group::may_open_ping_socket() => Err(EACCES),
+                    IPPROTO_ICMPV6 | IPPROTO_DCCP => Ok((domain, kind, protocol)),
                     _ => Err(EPROTONOSUPPORT),
                 },
                 SOCK_DGRAM => match protocol {

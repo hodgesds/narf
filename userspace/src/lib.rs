@@ -80,6 +80,7 @@ pub mod init;
 pub mod interp;
 mod io_accounting;
 pub mod io_mux;
+mod ip_sysctl_files;
 pub mod jobctl;
 pub mod keyring;
 mod killable_wait;
@@ -213,6 +214,7 @@ mod abi_conntrack_sysctl_tests;
 mod abi_cpu_timer_tests;
 mod abi_create_race_tests;
 mod abi_creds_tests;
+mod abi_defer_accept_tests;
 mod abi_device_mmap_tests;
 mod abi_drm_prime_tests;
 mod abi_espintcp_tests;
@@ -243,6 +245,7 @@ mod abi_idmap_tests;
 mod abi_init_signal_tests;
 mod abi_inode_identity_tests;
 mod abi_ioerrno_tests;
+mod abi_ip_options_tests;
 mod abi_ipc_tests;
 mod abi_itimer_tests;
 mod abi_kallsyms_tests;
@@ -307,7 +310,9 @@ mod abi_signal_tests;
 mod abi_socket_errno_tests;
 
 #[cfg(feature = "kernel-test")]
-pub use tests::proc_tcp::__test_proc_tcp_loopback_identity;
+pub use tests::proc_tcp::{
+    __test_proc_tcp_loopback_identity, __test_proc_tcp_time_wait_within_the_host,
+};
 mod abi_socket_tests;
 mod abi_sound_tests;
 mod abi_swap_tests;
