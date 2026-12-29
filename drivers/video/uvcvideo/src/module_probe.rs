@@ -61,7 +61,7 @@ use narf_module_rt::sync::SpinLock;
 
 use crate::clock::Host;
 use crate::decode::{self, Decoder, DecoderConfig, Frame};
-use crate::negotiate::{self, StreamingAlt};
+use crate::negotiate::{self, Link, StreamingAlt};
 use crate::payload::ReassemblyConfig;
 use crate::quirks;
 use crate::streaming::parse_streaming_descriptors;
@@ -86,7 +86,7 @@ const RT_CLASS_INTERFACE_IN: u8 = 0xA1;
 const VIDEO_OP_START: u32 = 1;
 const VIDEO_OP_STOP: u32 = 2;
 /// With a start: every frame of the stream has as many bytes as the request
-/// says. [`quirks::DECODING`] goes with it too.
+/// says. [`quirks::DECODING`] and [`Link::BITS`] go with it too.
 const VIDEO_START_FIXED: u32 = 1 << 8;
 
 /// `narf_usb_video_frame` flags.
@@ -393,7 +393,6 @@ struct State {
     pipe_taken: bool,
     vc_iface: u8,
     vs_iface: u8,
-    alts: Vec<StreamingAlt>,
     /// The interface has no other setting to change to.
     one_setting: bool,
     node: Option<u32>,
@@ -412,6 +411,8 @@ struct State {
     fixed: bool,
     /// What the camera is known for, as far as its frames go.
     quirks: u32,
+    /// What its settings carry depends on that.
+    link: Link,
     alt: Option<StreamingAlt>,
     td_len: usize,
     /// Streaming transfers, oldest first: payloads are fed in submission
@@ -427,15 +428,14 @@ struct State {
 }
 
 impl State {
-    /// The stream of VideoStreaming interface `vs_iface` with the settings `alts`,
-    /// of the camera with VideoControl interface `vc_iface`.
-    fn new(vc_iface: u8, vs_iface: u8, alts: Vec<StreamingAlt>) -> Self {
+    /// The stream of VideoStreaming interface `vs_iface` of the camera with
+    /// VideoControl interface `vc_iface`.
+    fn new(vc_iface: u8, vs_iface: u8) -> Self {
         State {
             phase: Phase::Start,
             pipe_taken: false,
             vc_iface,
             vs_iface,
-            alts,
             one_setting: false,
             node: None,
             setup_urb: 0,
@@ -445,6 +445,7 @@ impl State {
             max_frame: 0,
             fixed: false,
             quirks: 0,
+            link: Link::default(),
             alt: None,
             td_len: 0,
             tds: VecDeque::new(),
@@ -472,6 +473,8 @@ struct Streams {
 #[derive(Debug)]
 struct Device {
     token: u64,
+    /// Its configuration descriptor.
+    config: Vec<u8>,
     state: SpinLock<Streams>,
 }
 
@@ -726,13 +729,14 @@ impl Device {
             return;
         };
         state.seq = seq;
-        let details = op & (VIDEO_START_FIXED | quirks::DECODING);
+        let details = op & (VIDEO_START_FIXED | quirks::DECODING | Link::BITS);
         match op & !details {
             VIDEO_OP_START => {
                 state.max_payload = max_payload;
                 state.max_frame = max_frame;
                 state.fixed = details & VIDEO_START_FIXED != 0;
                 state.quirks = details & quirks::DECODING;
+                state.link = Link::from_bits(details);
                 self.start(state);
             }
             // Already stopped.
@@ -745,7 +749,8 @@ impl Device {
     /// committed to.
     fn start(&self, state: &mut State) {
         let required = state.max_payload;
-        let Some(alt) = negotiate::select_alt(&state.alts, required) else {
+        let alts = negotiate::streaming_alts(&self.config, state.vs_iface, state.link);
+        let Some(alt) = negotiate::select_alt(&alts, required) else {
             printkln!("uvcvideo.ko: no alternate setting carries {required}-byte payloads");
             self.answer(state, state.seq, EIO);
             return;
@@ -1060,8 +1065,7 @@ fn probe(token: u64) -> Result<(), i32> {
         for stream in &camera.streams {
             let formats = parse_streaming_descriptors(&stream.descriptors);
             if formats.is_ok_and(|formats| !formats.is_empty()) {
-                let alts = negotiate::streaming_alts(&config, stream.interface);
-                let mut state = State::new(camera.control, stream.interface, alts);
+                let mut state = State::new(camera.control, stream.interface);
                 state.one_setting = negotiate::one_setting(&config, stream.interface);
                 all.push(state);
             }
@@ -1073,6 +1077,7 @@ fn probe(token: u64) -> Result<(), i32> {
     }
     let device = Arc::new(Device {
         token,
+        config,
         state: SpinLock::new(Streams { config_urb: 0, all }),
     });
     {

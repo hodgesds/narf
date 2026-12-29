@@ -92,7 +92,7 @@ impl Td {
 mod tests {
     use super::*;
     use crate::xhci::{companion_after, context_params, EndpointConfig, EndpointKind};
-    use narf_drivers_video::uvc::negotiate::{interval_payload, streaming_alts};
+    use narf_drivers_video::uvc::negotiate::{interval_payload, streaming_alts, Link};
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     /// A SuperSpeed camera's endpoint is used with all packets of its bursts.
@@ -114,10 +114,7 @@ mod tests {
         config.extend_from_slice(&[9, 4, 1, 2, 1, 0x0E, 0x02, 0x00, 0]);
         config.extend_from_slice(&[7, 5, 0x81, 0x05, 0x00, 0x04, 1]);
         config.extend_from_slice(&[6, 0x30, 1, 0, 0xFF, 0xFF]);
-        let payloads: alloc::vec::Vec<u32> = streaming_alts(&config, 1)
-            .iter()
-            .map(|alt| alt.payload)
-            .collect();
+        let payloads = payloads(&config, Link::default());
         if payloads != [45 * 1024, 2048] {
             return TestResult::Fail("wBytesPerInterval does not say what a setting carries");
         }
@@ -127,18 +124,22 @@ mod tests {
             return TestResult::Fail("the companion descriptor is not held to its bursts");
         }
         let high_speed = [7, 5, 0x81, 0x05, 0x00, 0x14, 1, 7, 5, 0x82, 0x02, 0, 2, 0];
-        if interval_payload(&high_speed) != 3 * 1024 {
+        if interval_payload(&high_speed, Link::default()) != 3 * 1024 {
             return TestResult::Fail("a high-speed endpoint has three transactions");
         }
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/xhci", smoke_xhci_isochronous_bursts);
 
-    /// The interval of a SuperSpeedPlus or eUSB2 endpoint is what its own companion
-    /// says, in the choice of a setting and in the Endpoint Context.
-    fn smoke_xhci_long_intervals() -> TestResult {
-        const LARGE: u32 = 1 << 4;
-        const DOUBLE: u32 = 1 << 11;
+    /// What the settings of interface 1 carry on `link`.
+    fn payloads(config: &[u8], link: Link) -> alloc::vec::Vec<u32> {
+        let alts = streaming_alts(config, 1, link);
+        alts.iter().map(|alt| alt.payload).collect()
+    }
+
+    /// The settings of a SuperSpeedPlus camera, 96 KiB in an interval, and of an eUSB2
+    /// one, with double bandwidth.
+    fn long_intervals() -> alloc::vec::Vec<u8> {
         let mut config = alloc::vec![9, 4, 1, 1, 1, 0x0E, 0x02, 0x00, 0];
         config.extend_from_slice(&[7, 5, 0x81, 0x05, 0x00, 0x04, 1]);
         config.extend_from_slice(&[6, 0x30, 15, 0x80, 1, 0]);
@@ -149,14 +150,23 @@ mod tests {
         // A descriptor of the class comes first; then six packets of 1024 bytes.
         config.extend_from_slice(&[5, 0x25, 1, 0, 0]);
         config.extend_from_slice(&[8, 0x12, 0x00, 0x04, 0x00, 0x18, 0x00, 0x00]);
-        let payloads: alloc::vec::Vec<u32> = streaming_alts(&config, 1)
-            .iter()
-            .map(|alt| alt.payload)
-            .collect();
-        if payloads != [96 * 1024, 6 * 1024] {
+        config
+    }
+
+    /// The interval of a SuperSpeedPlus or eUSB2 endpoint is what its own companion
+    /// says, in the choice of a setting and in the Endpoint Context.
+    fn smoke_xhci_long_intervals() -> TestResult {
+        const LARGE: u32 = 1 << 4;
+        const DOUBLE: u32 = 1 << 11;
+        let config = long_intervals();
+        let link = Link {
+            plus: true,
+            double: true,
+        };
+        if payloads(&config, link) != [96 * 1024, 6 * 1024] {
             return TestResult::Fail("a companion does not say what its setting carries");
         }
-        let found = crate::uvc::find_video_streaming_endpoints(&config);
+        let found = crate::uvc::find_video_streaming_endpoints(&config, link);
         let packets: alloc::vec::Vec<u16> = found.iter().map(|e| e.max_packet_size).collect();
         if packets != [1024, 1024] {
             return TestResult::Fail("both settings of the camera should be found");
@@ -194,6 +204,39 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("drivers/usb/xhci", smoke_xhci_long_intervals);
+
+    /// The companion of a SuperSpeedPlus endpoint counts at that speed alone, and that of
+    /// an eUSB2 one for a high-speed device of USB 2.20 (`usb_endpoint_max_periodic_payload`).
+    fn smoke_uvc_a_setting_goes_by_the_link() -> TestResult {
+        use crate::uvc::{find_video_streaming_endpoints, link_of};
+        let config = long_intervals();
+        let plus = link_of(PortSpeed::SuperPlus, 0x0320);
+        let super_speed = link_of(PortSpeed::Super, 0x0320);
+        let double = link_of(PortSpeed::High, 0x0220);
+        let high_speed = link_of(PortSpeed::High, 0x0210);
+        // `wBytesPerInterval` is 1 where another descriptor says it.
+        let expected = [
+            (plus, [96 * 1024, 0]),
+            (super_speed, [1, 0]),
+            (double, [1, 6 * 1024]),
+            (high_speed, [1, 0]),
+        ];
+        if expected
+            .iter()
+            .any(|(link, carried)| payloads(&config, *link) != *carried)
+        {
+            return TestResult::Fail("a setting carries what the link does not");
+        }
+        let settings = [double, high_speed].map(|link| {
+            let found = find_video_streaming_endpoints(&config, link);
+            found.iter().any(|found| found.alternate_setting == 2)
+        });
+        if settings != [true, false] {
+            return TestResult::Fail("double bandwidth is for a device of USB 2.20");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("drivers/usb/uvc", smoke_uvc_a_setting_goes_by_the_link);
 
     /// No TRB of a transfer crosses a 64 KiB boundary.
     fn smoke_xhci_isochronous_transfer_of_several_trbs() -> TestResult {

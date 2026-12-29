@@ -3944,8 +3944,10 @@ kernel_abi! {
     /// Read the request waiting on video node `node` into `out` as four
     /// `u32`s: sequence number, op (1 start, 2 stop), and for a start the most
     /// bytes that a payload transfer and a frame have. With a start go 0x100, if
-    /// every frame has that many bytes, and the `UVC_QUIRK_*` bits of the camera
-    /// that its frames depend on. By then the camera is
+    /// every frame has that many bytes, the `UVC_QUIRK_*` bits of the camera
+    /// that its frames depend on, 0x200 for a camera at SuperSpeedPlus, and 0x400
+    /// for one at high speed with a `bcdUSB` of 2.20, on which it depends what a
+    /// setting carries. By then the camera is
     /// committed to the stream (see `narf_usb_video_ctrl_request`); the module
     /// selects the alternate setting that carries it. `-EAGAIN` when no
     /// request is waiting.

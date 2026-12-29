@@ -1283,13 +1283,14 @@ fn video_register(owner: u64, token: u64, vs_iface: u8, event: Completion) -> Re
         // `bcdDevice`
         let place = (device.controller_id(), device.slot_id());
         let record = crate::usbdev::find(place.0, place.1);
-        let revision = record.map_or(0, |record| record.bcd_device());
+        let (revision, bcd_usb) = record.map_or((0, 0), |r| (r.bcd_device(), r.bcd_usb()));
         let facts = crate::module_video::DeviceFacts {
             known: narf_drivers_video::uvc::quirks::lookup(vendor, product, revision),
             d4xx: narf_drivers_video::uvc::quirks::has_d4xx_metadata(vendor, product),
             place,
             ids: (vendor, product),
             high_speed: !slow,
+            link: crate::uvc::link_of(device.speed(), bcd_usb),
             usb: Some(Arc::clone(device)),
         };
         (ctx.config.clone(), facts)

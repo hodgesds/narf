@@ -656,7 +656,7 @@ use alloc::boxed::Box;
 use core::future::Future;
 
 use narf_drivers_video::uvc::decode::{Decoder, DecoderConfig, Frame};
-use narf_drivers_video::uvc::negotiate::Bandwidth;
+use narf_drivers_video::uvc::negotiate::{Bandwidth, Link};
 use narf_drivers_video::v4l2_ioctl::{ControlState, ExtensionUnit, ExtensionUnits, UnitHookFuture};
 use narf_lib::sync::SharedRegistryLock;
 
@@ -838,6 +838,11 @@ pub trait UvcTransport: Sync {
     fn high_speed(&self, _slot_id: u8) -> bool {
         true
     }
+    /// What the settings of the device in slot `slot_id` carry beside what its
+    /// descriptors say. `bcd_usb` is of its device descriptor.
+    fn link(&self, _slot_id: u8, _bcd_usb: u16) -> Link {
+        Link::default()
+    }
     /// Host-to-device control transfer with an OUT data stage.
     fn control_out<'a>(
         &'a self,
@@ -976,6 +981,15 @@ pub trait UvcTransport: Sync {
     ) -> impl Future<Output = Result<usize, crate::xhci::XhciError>> + Send + 'a;
 }
 
+/// [`Link`] of a device at `speed` with `bcd_usb` in its device descriptor.
+pub(crate) fn link_of(speed: crate::xhci::PortSpeed, bcd_usb: u16) -> Link {
+    use crate::xhci::PortSpeed;
+    Link {
+        plus: speed == PortSpeed::SuperPlus,
+        double: speed == PortSpeed::High && bcd_usb == 0x0220,
+    }
+}
+
 /// What a control request says of itself, but for the length of its data stage.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ControlRequest {
@@ -1018,6 +1032,11 @@ impl UvcTransport for crate::xhci::Xhci {
         use crate::xhci::PortSpeed;
         let device = self.device_info(slot_id);
         !device.is_some_and(|(_, speed, _)| matches!(speed, PortSpeed::Low | PortSpeed::Full))
+    }
+
+    fn link(&self, slot_id: u8, bcd_usb: u16) -> Link {
+        let device = self.device_info(slot_id);
+        device.map_or_else(Link::default, |(_, speed, _)| link_of(speed, bcd_usb))
     }
 
     async fn control_out(
@@ -1403,11 +1422,16 @@ pub async fn query_uvc_controls<T: UvcTransport>(
 }
 
 /// What is known of the camera, by its device descriptor, whether it is a
-/// RealSense D4xx, and its ids. Nothing if it does not tell that.
+/// RealSense D4xx, its ids and its `bcdUSB`. Nothing if it does not tell that.
 async fn known_camera<T: UvcTransport>(
     transport: &T,
     slot_id: u8,
-) -> (narf_drivers_video::uvc::quirks::Known, bool, (u16, u16)) {
+) -> (
+    narf_drivers_video::uvc::quirks::Known,
+    bool,
+    (u16, u16),
+    u16,
+) {
     const GET_DESCRIPTOR: u8 = 6;
     let mut device = [0u8; 18];
     let answer = transport.control_in(slot_id, 0x80, GET_DESCRIPTOR, 0x0100, 0, &mut device);
@@ -1420,6 +1444,7 @@ async fn known_camera<T: UvcTransport>(
         lookup(word(8), word(10), word(12)),
         has_d4xx_metadata(word(8), word(10)),
         (word(8), word(10)),
+        word(2),
     )
 }
 
@@ -1469,7 +1494,7 @@ pub async fn bind_cameras_with_transport<T: UvcTransport>(
     {
         return Err(UvcError::SetConfigFailed);
     }
-    let (known, d4xx, ids) = known_camera(transport, slot_id).await;
+    let (known, d4xx, ids, bcd_usb) = known_camera(transport, slot_id).await;
     narf_drivers_video::uvc::quirks::prune_controls(ids, &mut cameras);
     let device = BoundDevice {
         transport,
@@ -1479,7 +1504,7 @@ pub async fn bind_cameras_with_transport<T: UvcTransport>(
         known: crate::uvc_params::with_forced_quirks(known),
         d4xx,
         ids,
-        endpoints: find_video_streaming_endpoints(cfg),
+        endpoints: find_video_streaming_endpoints(cfg, transport.link(slot_id, bcd_usb)),
     };
     let mut bound = Vec::new();
     let mut failed = None;
@@ -1751,8 +1776,8 @@ pub async fn try_bind_uvc_already_addressed(
 }
 
 /// Retain every bulk/isochronous IN endpoint together with the
-/// VideoStreaming interface alternate that owns it.
-pub fn find_video_streaming_endpoints(cfg: &[u8]) -> Vec<UvcStreamingEndpoint> {
+/// VideoStreaming interface alternate that owns it, and with what it carries on `link`.
+pub fn find_video_streaming_endpoints(cfg: &[u8], link: Link) -> Vec<UvcStreamingEndpoint> {
     let mut endpoints = Vec::new();
     let mut i = 0;
     let mut vs_iface = None;
@@ -1788,7 +1813,8 @@ pub fn find_video_streaming_endpoints(cfg: &[u8]) -> Vec<UvcStreamingEndpoint> {
                 let raw_max_packet = u16::from_le_bytes([cfg[i + 4], cfg[i + 5]]);
                 let companion = crate::xhci::companion_after(cfg, i);
                 // An eUSB2 endpoint with double bandwidth has its packets there.
-                let packet = companion.and_then(|companion| companion.double_packet);
+                let double = companion.filter(|_| link.double);
+                let packet = double.and_then(|companion| companion.double_packet);
                 let max_packet_size = packet.unwrap_or(raw_max_packet) & 0x07ff;
                 let transactions_per_interval = if transport == UvcStreamingTransport::Isochronous {
                     (((raw_max_packet >> 11) & 0x03) + 1) as u8
@@ -1807,7 +1833,7 @@ pub fn find_video_streaming_endpoints(cfg: &[u8]) -> Vec<UvcStreamingEndpoint> {
                         max_packet_size,
                         transactions_per_interval,
                         max_payload_size: if transport == UvcStreamingTransport::Isochronous {
-                            narf_drivers_video::uvc::negotiate::interval_payload(&cfg[i..])
+                            narf_drivers_video::uvc::negotiate::interval_payload(&cfg[i..], link)
                         } else {
                             u32::from(max_packet_size)
                         },
@@ -1826,7 +1852,7 @@ pub fn find_video_streaming_endpoints(cfg: &[u8]) -> Vec<UvcStreamingEndpoint> {
 /// Compatibility helper for descriptor-only callers; activation must
 /// use [`activate_video_stream`] so the owning alternate is selected.
 pub fn find_video_streaming_iso_in_ep(cfg: &[u8]) -> u8 {
-    find_video_streaming_endpoints(cfg)
+    find_video_streaming_endpoints(cfg, Link::default())
         .into_iter()
         .find(|endpoint| endpoint.transport == UvcStreamingTransport::Isochronous)
         .map_or(0, |endpoint| endpoint.dci)

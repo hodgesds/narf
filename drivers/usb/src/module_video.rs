@@ -70,7 +70,7 @@ use narf_bus::module_usb::{self, Completion, VideoFrameInfo};
 use narf_drivers_video::devfs_bridge::{self, VideoDevice};
 use narf_drivers_video::uvc::commit::VsProbeCommit;
 use narf_drivers_video::uvc::decode::DecoderConfig;
-use narf_drivers_video::uvc::negotiate::Bandwidth;
+use narf_drivers_video::uvc::negotiate::{Bandwidth, Link};
 use narf_drivers_video::uvc::quirks;
 use narf_drivers_video::uvc::topology;
 use narf_drivers_video::v4l2_ioctl::{
@@ -100,7 +100,7 @@ pub const VIDEO_OP_START: u32 = 1;
 /// `narf_usb_video_request` op: stop streaming.
 pub const VIDEO_OP_STOP: u32 = 2;
 /// With [`VIDEO_OP_START`]: all frames have as many bytes as the request says.
-/// The bits of [`quirks::DECODING`] go with it too.
+/// The bits of [`quirks::DECODING`] and [`Link::BITS`] go with it too.
 pub const VIDEO_START_FIXED: u32 = 1 << 8;
 
 /// How long STREAMON/STREAMOFF wait for the module's answer. `SET_INTERFACE`
@@ -170,6 +170,8 @@ struct Port {
     /// The kernel has the slot for the status endpoints, so that no request can
     /// go to the device yet, from this node or another.
     opening: bool,
+    /// What the camera's settings carry beside what its descriptors say.
+    link: Link,
     /// `(seq, status)` of the latest answer.
     answer: Option<(u32, i32)>,
     /// The control relay.
@@ -197,6 +199,7 @@ pub(crate) struct DeviceFacts {
     /// `idVendor` and `idProduct`.
     pub(crate) ids: (u16, u16),
     pub(crate) high_speed: bool,
+    pub(crate) link: Link,
 }
 
 /// Publish `/dev/video<N>` for the streaming interface `vs_iface` of a
@@ -246,7 +249,7 @@ pub(crate) fn register(
     }
     let control_units = crate::uvc::control_units(&stream.chain);
     let query = control_units.iter().any(|unit| unit.controls != 0);
-    let endpoints = crate::uvc::find_video_streaming_endpoints(config);
+    let endpoints = crate::uvc::find_video_streaming_endpoints(config, device.link);
     let header = crate::uvc::VcHeader::parse(&camera.descriptors);
     let streaming = StreamingInterface {
         formats: stream_formats,
@@ -325,6 +328,7 @@ pub(crate) fn register(
         camera: control,
         stream_iface: vs_iface,
         opening: !all.is_empty(),
+        link: device.link,
         ..Port::new(node, owner, token, event, streaming)
     });
     // Ioctls ask them.
@@ -411,6 +415,7 @@ impl Port {
             stream: [0; 2],
             pending: false,
             opening: false,
+            link: Link::default(),
             answer: None,
             ctrl: CtrlChannel::default(),
             streaming: with_shared_alloc(|| Arc::new(streaming)),
@@ -859,8 +864,17 @@ fn start(node: usize, control: VsProbeCommit) -> StreamHookFuture {
                 (VIDEO_OP_START, bounds.max_frame_size)
             }
         };
-        ask(node, op | config.quirks, [config.max_payload, frame]).await
+        // The module chooses the setting that carries it.
+        let link = link_of(node).ok_or(i64::from(-ENODEV))?.bits();
+        ask(node, op | config.quirks | link, [config.max_payload, frame]).await
     })
+}
+
+/// What the settings of the camera of `node` carry beside what its descriptors say.
+fn link_of(node: usize) -> Option<Link> {
+    let ports = PORTS.lock();
+    let port = ports.iter().find(|p| p.node as usize == node)?;
+    Some(port.link)
 }
 
 fn stop(node: usize) -> StreamHookFuture {

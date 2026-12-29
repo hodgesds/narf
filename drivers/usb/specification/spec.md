@@ -1231,11 +1231,14 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   that `uvc_ids` lists read as class Video, before any driver, a module included, is
   offered it, and gives Logitech's units the descriptors of Extension Units
   (`uvc_parse_vendor_control`).
-- `find_video_streaming_endpoints(config)` returns each UVC bulk/isochronous IN
+- `find_video_streaming_endpoints(config, link)` returns each UVC bulk/isochronous IN
   endpoint with its owning interface and alternate setting. What an isochronous one
   carries is what its SuperSpeed, SuperSpeedPlus or eUSB2 companion descriptor says, or
   its packets of a microframe (`negotiate::interval_payload`,
-  `usb_endpoint_max_periodic_payload`), up to 192 KiB in a transfer. The TRBs of a
+  `usb_endpoint_max_periodic_payload`), up to 192 KiB in a transfer. That of
+  SuperSpeedPlus counts at that speed alone, and that of eUSB2 for a high-speed device
+  with a `bcdUSB` of 2.20 (`negotiate::Link`), of which a loadable driver hears with the
+  start of a stream. The TRBs of a
   transfer are those of `xhci_queue_isoc_tx` (`burst::Td`): none crosses a 64 KiB
   boundary, the first has the burst counts, a short packet is told at each, and the
   controller gets all of them at once. The transfer ends with the first event of any of

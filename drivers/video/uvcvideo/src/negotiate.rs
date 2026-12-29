@@ -153,26 +153,59 @@ pub struct StreamingAlt {
     pub payload: u32,
 }
 
+/// What the payload of a setting depends on beside its descriptors
+/// (`usb_endpoint_max_periodic_payload`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Link {
+    /// The device is at SuperSpeedPlus.
+    pub plus: bool,
+    /// It is at high speed and its `bcdUSB` is 2.20, which an eUSB2 device with double
+    /// bandwidth has (`usb_endpoint_is_hs_isoc_double`).
+    pub double: bool,
+}
+
+impl Link {
+    const PLUS: u32 = 1 << 9;
+    const DOUBLE: u32 = 1 << 10;
+    /// The bits of [`Link::bits`], none of which is one of [`quirks::DECODING`].
+    pub const BITS: u32 = Self::PLUS | Self::DOUBLE;
+
+    /// How the kernel tells a loadable driver of it, with the start of a stream.
+    pub fn bits(self) -> u32 {
+        let plus = if self.plus { Self::PLUS } else { 0 };
+        let double = if self.double { Self::DOUBLE } else { 0 };
+        plus | double
+    }
+
+    /// What [`Link::bits`] says.
+    pub fn from_bits(bits: u32) -> Self {
+        Link {
+            plus: bits & Self::PLUS != 0,
+            double: bits & Self::DOUBLE != 0,
+        }
+    }
+}
+
 /// What the isochronous endpoint whose descriptor is at the start of `rest` carries in
-/// a service interval (`usb_endpoint_max_periodic_payload`): what the companion
+/// a service interval of `link` (`usb_endpoint_max_periodic_payload`): what the companion
 /// descriptor behind it says at SuperSpeed, where a burst has several packets, what the
 /// one behind that says at SuperSpeedPlus, what the companion of an eUSB2 endpoint with
 /// double bandwidth says, and else `wMaxPacketSize` times the transactions of a
 /// microframe.
-pub fn interval_payload(rest: &[u8]) -> u32 {
+pub fn interval_payload(rest: &[u8], link: Link) -> u32 {
     let [len, _, address, _, low, high, ..] = *rest else {
         return 0;
     };
     let raw = u16::from_le_bytes([low, high]);
     let packet = u32::from(raw & 0x07ff);
     let behind = rest.get(usize::from(len)..).unwrap_or(&[]);
-    if raw == 0 && address & 0x80 != 0 {
+    if raw == 0 && address & 0x80 != 0 && link.double {
         return double_bandwidth(behind);
     }
     let [6..=255, 0x30, burst, attributes, low, high, ..] = *behind else {
         return packet * (1 + u32::from((raw >> 11) & 0x3));
     };
-    if attributes & 0x80 != 0 {
+    if link.plus && attributes & 0x80 != 0 {
         let next = behind.get(usize::from(behind[0])..).unwrap_or(&[]);
         if let [8..=255, 0x31, _, _, b0, b1, b2, b3, ..] = *next {
             return u32::from_le_bytes([b0, b1, b2, b3]);
@@ -200,8 +233,8 @@ fn double_bandwidth(mut behind: &[u8]) -> u32 {
 }
 
 /// Every alternate setting of interface `vs_iface` that carries an IN
-/// isochronous or bulk endpoint, in descriptor order.
-pub fn streaming_alts(config: &[u8], vs_iface: u8) -> Vec<StreamingAlt> {
+/// isochronous or bulk endpoint, in descriptor order, with what it carries on `link`.
+pub fn streaming_alts(config: &[u8], vs_iface: u8, link: Link) -> Vec<StreamingAlt> {
     let mut out = Vec::new();
     let mut current: Option<u8> = None;
     let mut offset = 0usize;
@@ -224,7 +257,7 @@ pub fn streaming_alts(config: &[u8], vs_iface: u8) -> Vec<StreamingAlt> {
                             endpoint: address,
                             isoch: kind == 1,
                             payload: if kind == 1 {
-                                interval_payload(&config[offset..])
+                                interval_payload(&config[offset..], link)
                             } else {
                                 u32::from(raw & 0x07ff)
                             },
@@ -291,8 +324,17 @@ mod tests {
     }
 
     #[test]
+    fn the_link_goes_to_a_module_and_back() {
+        assert_eq!(Link::BITS & quirks::DECODING, 0);
+        for (plus, double) in [(false, false), (true, false), (false, true)] {
+            let link = Link { plus, double };
+            assert_eq!(Link::from_bits(quirks::DECODING | link.bits()), link);
+        }
+    }
+
+    #[test]
     fn alternates_carry_the_high_bandwidth_multiplier() {
-        let alts = streaming_alts(&camera(), 1);
+        let alts = streaming_alts(&camera(), 1, Link::default());
         let payloads: Vec<(u8, u32)> = alts.iter().map(|a| (a.alt, a.payload)).collect();
         assert_eq!(payloads, [(1, 512), (2, 3072), (3, 1024)]);
         assert!(alts.iter().all(|a| a.isoch && a.endpoint == 0x81));
@@ -300,7 +342,7 @@ mod tests {
 
     #[test]
     fn least_bandwidth_alternate_that_fits() {
-        let alts = streaming_alts(&camera(), 1);
+        let alts = streaming_alts(&camera(), 1, Link::default());
         assert_eq!(select_alt(&alts, 400).map(|a| a.alt), Some(1));
         assert_eq!(select_alt(&alts, 900).map(|a| a.alt), Some(3));
         assert_eq!(select_alt(&alts, 2000).map(|a| a.alt), Some(2));

@@ -4569,7 +4569,7 @@ fn smoke_usb_uvc_retains_streaming_alternates_and_selects_bandwidth() -> TestRes
     let total = cfg.len() as u16;
     cfg[2..4].copy_from_slice(&total.to_le_bytes());
 
-    let endpoints = find_video_streaming_endpoints(&cfg);
+    let endpoints = find_video_streaming_endpoints(&cfg, Default::default());
     if endpoints.len() != 3 {
         return TestResult::Fail("UVC streaming alternate count wrong");
     }
@@ -12177,7 +12177,7 @@ fn smoke_uvc_bulk_fallback_selection_rules() -> TestResult {
     // And the bulk-only blob retains exactly one bulk endpoint and
     // no isochronous one, so activation on it has no iso candidate.
     let blob = uvc_fixture_config_blob_bulk_only();
-    let found = crate::uvc::find_video_streaming_endpoints(&blob);
+    let found = crate::uvc::find_video_streaming_endpoints(&blob, Default::default());
     if found.len() != 1 || found[0].transport != UvcStreamingTransport::Bulk {
         return TestResult::Fail("bulk-only blob should retain one bulk endpoint");
     }
