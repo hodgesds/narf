@@ -185,9 +185,10 @@ impl HeapBackend for SlabBackend {
         match crate::slab::alloc(layout)
             .or_else(|refusal| crate::slab::domain::alloc_past_quota(layout, refusal))
         {
-            // Misaligned slab output leaks and reads as failure.
-            Ok(p) if crate::heap::ptr_aligned(p.as_ptr(), layout) => p.as_ptr(),
-            _ => core::ptr::null_mut(),
+            // The global allocator looks at the alignment, and reports a
+            // block that lacks it.
+            Ok(p) => p.as_ptr(),
+            Err(_) => core::ptr::null_mut(),
         }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
@@ -385,18 +386,15 @@ pub fn alloc_shared(layout: Layout) -> *mut u8 {
         _ => crate::heap::bump_alloc(layout),
     };
     // Misaligned output from any phase leaks and reads as failure.
-    let ptr = if crate::heap::ptr_aligned(ptr, layout) {
-        ptr
-    } else {
-        core::ptr::null_mut()
-    };
-    if ptr.is_null() {
+    let aligned = crate::heap::ptr_aligned(ptr, layout);
+    if ptr.is_null() || !aligned {
         // Same failure accounting as the global allocator: publish
         // bounded background reclaim and say where memory was,
         // rather than leaving the caller a bare null to panic on.
         let pages = layout.size().saturating_add(4095) / 4096;
         crate::reclaim::request_reclaim(crate::frame::current_cpu_node(), pages.clamp(1, 8));
-        crate::frame::report_allocation_failure(layout.size(), layout.align());
+        crate::frame::report_allocation_failure(layout, ptr);
+        return core::ptr::null_mut();
     }
     ptr
 }
