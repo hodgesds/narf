@@ -789,6 +789,7 @@ pub(crate) fn forget_learned_in(
         let gone = known.map(|(node, at)| g.items(node)[at].route.clone());
         remove_from(g, prefix, prefix_len, is_it);
         if gone.is_some() {
+            crate::ipv6_stack::path_mtus_forget(net_ns_id, prefix, prefix_len);
             tables.changed();
         }
         gone
@@ -811,6 +812,7 @@ pub fn remove_in(net_ns_id: u64, prefix: &[u8; 16], prefix_len: u8, iface: &str)
         r.route.iface == iface
     });
     if removed {
+        crate::ipv6_stack::path_mtus_forget(net_ns_id, prefix, prefix_len);
         cache_flush(net_ns_id);
         forget_orphaned_redirects();
     }
@@ -1658,6 +1660,8 @@ fn without_device(id: u32, table: &mut Fib6, iface: &str, gone: &mut TcbChunks<G
     table.retain(|r| {
         let stays = !r.dead || (r.shares() && alive.contains(&of(r)));
         if !stays {
+            let (ns, route) = (r.net_ns_id, &r.route);
+            crate::ipv6_stack::path_mtus_forget(ns, &route.prefix, route.prefix_len);
             gone.push(Group::of_one(id, r.kind, r.route.clone()));
         }
         stays

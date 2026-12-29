@@ -108,7 +108,11 @@ fn netdevice_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
             crate::ipv6::route::cache_flush(dev.net_ns_id);
         }
         // `fib_netdev_event`. IPv6 looks itself.
-        nn::NETDEV_CHANGEMTU => crate::route::cache_flush(dev.net_ns_id),
+        nn::NETDEV_CHANGEMTU => {
+            let old = info.old_mtu.unwrap_or(dev.mtu);
+            crate::ip_pmtu::device_mtu_changed(&dev.name, dev.mtu, old);
+            crate::route::cache_flush(dev.net_ns_id);
+        }
         nn::NETDEV_CHANGENAME => {
             crate::route::cache_flush(dev.net_ns_id);
             crate::ipv6::route::cache_flush(dev.net_ns_id);

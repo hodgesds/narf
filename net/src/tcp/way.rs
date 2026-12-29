@@ -63,6 +63,8 @@ pub(super) fn is_obsolete(t: &mut Tcb) -> bool {
 
 /// `tcp_current_mss`, `tcp_sync_mss`: `t` has another way than the one whose MTU was `before`.
 pub(super) fn follow_mtu(t: &mut Tcb, before: Option<u32>) {
+    // What errors said was said of the old one, unless the table still has it.
+    t.path_mtu = None;
     pmtu::look(t);
     let now = pmtu::mtu(t);
     if now == before {

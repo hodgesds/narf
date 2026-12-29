@@ -541,6 +541,13 @@ impl Fib {
         CHANGES.fetch_add(1, Ordering::Release);
     }
 
+    /// [`Self::changed`] for a route to `dst` that came or went, and what errors said of the
+    /// ways there with it.
+    fn changed_at(&mut self, net_ns_id: u64, dst: Ipv4Net) {
+        crate::ip_pmtu::forget(net_ns_id, dst);
+        self.changed();
+    }
+
     /// `fib_get_table`.
     fn table(&self, id: u32) -> Option<&PrefixTrie<FibAlias>> {
         self.tables.get(&id)
@@ -627,6 +634,7 @@ fn insert_alias(fib: &mut Fib, alias: FibAlias) {
     // a temporary metric and then the final one before deleting the
     // temporary: replacing across metrics made that delete remove the only
     // default route.
+    let net_ns_id = alias.route.net_ns_id;
     let table = fib.new_table(alias.route.table);
     let (dst, rank) = (alias.route.dst, alias.rank());
     let same =
@@ -645,7 +653,7 @@ fn insert_alias(fib: &mut Fib, alias: FibAlias) {
     if dst.prefix_len == 0 {
         nexthop::default_added(table, place);
     }
-    fib.changed();
+    fib.changed_at(net_ns_id, dst);
 }
 
 /// `fib_table_insert`: add `alias` as an `RTM_NEWROUTE` with `nlflags` asks.
@@ -666,7 +674,8 @@ pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Re
         _memory: ObjMemory::take(FibAlias::MEMORY, ENOBUFS as i32)?,
         ..alias
     };
-    let fib = ROUTE_TABLE.of_mut(alias.route.net_ns_id);
+    let net_ns_id = alias.route.net_ns_id;
+    let fib = ROUTE_TABLE.of_mut(net_ns_id);
     let mut fib = fib.lock();
     let table = fib.new_table(alias.route.table);
     let (dst, rank) = (alias.route.dst, alias.rank());
@@ -698,7 +707,7 @@ pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Re
                     if dst.prefix_len == 0 {
                         nexthop::default_added(table, first);
                     }
-                    fib.changed();
+                    fib.changed_at(net_ns_id, dst);
                     Ok(())
                 }
             };
@@ -717,7 +726,7 @@ pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Re
     if dst.prefix_len == 0 {
         nexthop::default_added(table, place);
     }
-    fib.changed();
+    fib.changed_at(net_ns_id, dst);
     Ok(())
 }
 
@@ -763,7 +772,7 @@ pub(crate) fn take_matching_in(
     let mut held = table.items(node).iter();
     let at = held.position(|a| a.route.dst == dst && m.matches(a))?;
     let gone = table.remove(node, at);
-    fib.changed();
+    fib.changed_at(net_ns_id, dst);
     drop(fib);
     if gone.route.gateway.is_some() {
         redirect::forget(Some(net_ns_id), Some(&gone.route.iface), gone.route.gateway);
@@ -940,6 +949,7 @@ pub(crate) fn empty_table_in(net_ns_id: u64) -> Option<u32> {
 /// other next hops.
 pub(crate) fn remove_interface(iface_name: &str) {
     redirect::forget(None, Some(iface_name), None);
+    crate::ip_pmtu::forget_device(iface_name);
     ROUTE_TABLE.for_each(|fib| {
         let held = fib.len();
         fib.retain(|a| !a.leaves_by(iface_name));
@@ -968,6 +978,7 @@ pub(crate) fn source_gone(net_ns_id: u64, src: Ipv4Addr) {
     }
     for alias in &gone {
         let route = &alias.route;
+        crate::ip_pmtu::forget(net_ns_id, route.dst);
         if route.gateway.is_some() {
             redirect::forget(Some(net_ns_id), Some(&route.iface), route.gateway);
         }
@@ -1353,6 +1364,7 @@ pub(crate) fn update_connected_route(
             r.src_hint = new;
         } else {
             trie.remove(node, at);
+            crate::ip_pmtu::forget(ns, dst);
         }
     }
 }

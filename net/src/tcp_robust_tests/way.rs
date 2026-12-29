@@ -201,3 +201,59 @@ kernel_test_in!(
     "net/tcp/robust",
     smoke_the_next_segment_takes_the_new_route6
 );
+
+/// `fib_nh_common_release`, `fib_sync_mtu`, `rt6_flush_exceptions`: what an error said of the
+/// MTU of a way goes with its route, and follows the MTU of its device.
+fn path_mtus_of_routes(peer: [u8; 4]) -> Result<(), &'static str> {
+    use crate::ip_pmtu::{known, update};
+    use crate::ipv6_stack::{__note_path_mtu_for_test, path_mtu_to};
+    let mtu = || known(0, peer).map(|way| way.mtu);
+    let dst = to_the_peer(peer).route.dst;
+    let hears = |says: u32| {
+        update(0, peer, says);
+        mtu() == Some(says)
+    };
+    if !hears(900) {
+        return Err("setup: what an error says is not kept");
+    }
+    let mut alias = to_the_peer(peer);
+    alias.metrics = Metrics::default().into();
+    route::table_insert(alias, NLM_F_CREATE, true).map_err(|_| "setup: the route was refused")?;
+    if mtu().is_some() {
+        return Err("a new route has the path MTU of the old one");
+    }
+    if !hears(900) {
+        return Err("setup: what an error says is not kept again");
+    }
+    iface::set_mtu(IFACE, 1400);
+    let stays = mtu();
+    iface::set_mtu(IFACE, 800);
+    let shrinks = mtu();
+    iface::set_mtu(IFACE, 1500);
+    if (stays, shrinks, mtu()) != (Some(900), Some(800), Some(1500)) {
+        return Err("a path MTU does not follow that of the device");
+    }
+    route::route_delete(dst, IFACE, TABLE_MAIN);
+    if mtu().is_some() {
+        return Err("a path MTU outlives its route");
+    }
+    let far = addr6(2);
+    route6::add(route6_to(far, 128, None));
+    __note_path_mtu_for_test(0, far, 1300);
+    let was_known = path_mtu_to(0, &far).is_some();
+    route6::remove(&far, 128, IFACE);
+    if !was_known || path_mtu_to(0, &far).is_some() {
+        return Err("a path MTU of IPv6 outlives its route, or was not known");
+    }
+    Ok(())
+}
+
+fn smoke_path_mtus_go_with_their_routes() -> TestResult {
+    let peer = reset(IFACE, LOCAL);
+    let result = path_mtus_of_routes(peer);
+    crate::ip_pmtu::__forget_for_test(0, peer);
+    let _ = route6::remove(&addr6(2), 128, IFACE);
+    ends();
+    verdict(result)
+}
+kernel_test_in!("net/tcp/robust", smoke_path_mtus_go_with_their_routes);

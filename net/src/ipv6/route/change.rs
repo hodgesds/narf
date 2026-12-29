@@ -104,6 +104,7 @@ pub(crate) fn insert_share_in(
     let routes = ROUTES.of_mut(net_ns_id);
     let mut tables = routes.lock();
     let g = tables.new_table(table);
+    let (prefix, len) = (route.prefix, route.prefix_len);
     let entry = NamespacedRoute {
         kind: share.kind,
         weight: share.weight,
@@ -121,6 +122,7 @@ pub(crate) fn insert_share_in(
         }
         if replace {
             replace_at(g, node, equals, entry, any_iface)?;
+            crate::ipv6_stack::path_mtus_forget(net_ns_id, &prefix, len);
             tables.changed();
             drop(tables);
             super::recheck_carrier(net_ns_id, &iface, linkdown);
@@ -141,6 +143,7 @@ pub(crate) fn insert_share_in(
         return Err(ENOENT as i32);
     }
     insert_sorted(g, entry);
+    crate::ipv6_stack::path_mtus_forget(net_ns_id, &prefix, len);
     tables.changed();
     drop(tables);
     super::recheck_carrier(net_ns_id, &iface, linkdown);
@@ -220,6 +223,7 @@ pub(crate) fn delete_in(net_ns_id: u64, which: &RouteKey<'_>, any_iface: bool) -
             i == first || (sibling && (any_iface || which.iface == Some(r.route.iface.as_str())));
         !goes
     });
+    crate::ipv6_stack::path_mtus_forget(net_ns_id, &which.prefix, which.prefix_len);
     tables.changed();
     drop(tables);
     forget_orphaned_redirects();

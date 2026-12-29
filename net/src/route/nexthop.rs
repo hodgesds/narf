@@ -113,6 +113,7 @@ fn for_defaults(fib: &mut Fib, mut f: impl FnMut(&mut FibAlias)) {
 /// it is up ([`crate::ifaddr::device_up`]).
 pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
     super::redirect::forget(Some(net_ns_id), Some(iface), None);
+    crate::ip_pmtu::forget_device(iface);
     let fib = ROUTE_TABLE.of(net_ns_id);
     let mut fib = fib.lock();
     fib.changed();

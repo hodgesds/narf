@@ -4240,6 +4240,17 @@ pub(crate) fn path_mtus_follow(net_ns_id: u64, iface: &str, mtu: u32, mtu6: u32)
     }
 }
 
+/// `rt6_flush_exceptions`: a route to `prefix/len` has gone, or come, so that the ways there are
+/// others. Nothing is known of them yet.
+pub(crate) fn path_mtus_forget(net_ns_id: u64, prefix: &[u8; 16], len: u8) {
+    if crate::ip_pmtu::generation() == 0 {
+        return;
+    }
+    let within = |dst: &[u8; 16]| crate::ipv6::route::match_prefix(dst, prefix, len);
+    let mut table = PMTU.lock();
+    table.retain(|(ns, dst), _| *ns != net_ns_id || !within(dst));
+}
+
 /// The next `count` destinations in `net_ns_id` behind `last`, or the first ones,
 /// whose path MTU is known, with it and when it is forgotten.
 pub(crate) fn path_mtus_behind(
@@ -4266,6 +4277,15 @@ pub(crate) fn forget_old_path_mtus(net_ns_id: u64, now_ns: u64) {
 #[doc(hidden)]
 pub fn __forget_path_mtu_for_test(net_ns_id: u64, destination: [u8; 16]) {
     PMTU.lock().remove(&(net_ns_id, destination));
+}
+
+/// An error has said that the way to `destination` takes packets of `mtu` bytes.
+#[cfg(any(test, feature = "kernel-test"))]
+pub(crate) fn __note_path_mtu_for_test(net_ns_id: u64, destination: [u8; 16], mtu: u32) {
+    let expires_ns = pmtu_expires_at(net_ns_id);
+    let known = PathMtu { mtu, expires_ns };
+    PMTU.lock().insert((net_ns_id, destination), known);
+    crate::ip_pmtu::changed();
 }
 
 /// Destinations with a learned path MTU in `net_ns_id`.

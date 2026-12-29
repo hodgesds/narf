@@ -4223,7 +4223,9 @@ say (`route::changes_in`, `ipv6::route::changes_in`; `rt_genid`, `fn_sernum`). T
 after a change looks the way up again, and the segment size follows its MTU
 (`tcp_current_mss`). While there is no way, nothing is sent and each segment looks for one
 again; it counts in `OutNoRoutes`, and over IPv6 leaves the soft error `ENETUNREACH`
-(`__ip_queue_xmit`, `inet6_csk_xmit`). An ACK that advances `SND.UNA` renews the budget. An active open gets
+(`__ip_queue_xmit`, `inet6_csk_xmit`). What an ICMP error said of the MTU of a way goes with
+the route to it (`ip_pmtu::forget`, `ipv6_stack::path_mtus_forget`; `rt6_flush_exceptions`) and
+follows the MTU of its device (`ip_pmtu::device_mtu_changed`, `fnhe_update_pmtu`). An ACK that advances `SND.UNA` renews the budget. An active open gets
 `tcp_syn_linear_timeouts` (4) timeouts of 1 s and then `tcp_syn_retries` (6)
 that back off, and no more time than the latter take from the first SYN on; a
 SYN-ACK gets `tcp_synack_retries` (5). After the handshake `ssthresh` is not set
