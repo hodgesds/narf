@@ -861,6 +861,14 @@ impl RegionPerms {
     /// the other internal flags.
     pub const ZERO_FILE: RegionPerms = RegionPerms(1 << 35);
 
+    /// The mapping shows ordinary RAM that belongs to the BPF domain (`VM_MIXEDMAP`): an
+    /// arena or a ring buffer. What reads or writes it for another process, or for a
+    /// core dump, goes through the kernel's alias of the frame, and needs the rights of
+    /// that domain there (`remote_access::with_alias_rights`). Such a page is never
+    /// pinned: whoever has a pin goes through the alias with rights of its own. Bit 40 is
+    /// preserved by VMA splits, mprotect and mremap like the other internal flags.
+    pub const BPF_RAM: RegionPerms = RegionPerms(1 << 40);
+
     pub const PROT_MASK: RegionPerms = RegionPerms(0b111);
 
     /// `accountable_mapping`: whether a new mapping with these flags counts in
@@ -1659,7 +1667,8 @@ impl RegionAcct {
     fn shared_resident_accountable(perms: RegionPerms) -> bool {
         perms.contains(RegionPerms::SHARED)
             && (!perms.contains(RegionPerms::LOCK_EXEMPT)
-                || perms.contains(RegionPerms::PINNABLE_RAM))
+                || perms.contains(RegionPerms::PINNABLE_RAM)
+                || perms.contains(RegionPerms::BPF_RAM))
     }
 
     fn data_stack_accountable(perms: RegionPerms) -> bool {
