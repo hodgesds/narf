@@ -371,13 +371,13 @@ fn groups_end_with_their_port() -> TestResult {
         }
         let _ = bed.hear(1, &report(9), 100);
         let mut ports = four();
-        bed.mdb.sync(true, &ports, &[uid(1)], false);
+        bed.mdb.sync(true, ports.iter(), &[uid(1)], false);
         if bed.flags(&group(None), 1).is_some() || bed.flags(&permanent, 1) != Some(PERMANENT) {
             return Err("a disabled port is in the wrong groups");
         }
         let _ = bed.hear(1, &report(9), 200);
         ports.remove(0);
-        bed.mdb.sync(true, &ports, &[], false);
+        bed.mdb.sync(true, ports.iter(), &[], false);
         let late = bed.hear(1, &report(9), 300);
         if late.is_err() || !bed.members(&group(None)).is_empty() {
             return Err("a port that has left is in a group");

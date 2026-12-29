@@ -456,8 +456,14 @@ impl State {
     /// `br_multicast_del_port`, `br_multicast_open`, `br_multicast_stop`, and for the ports
     /// of `disabled` `br_multicast_disable_port`. With `selected` the states of the ports were
     /// decided anew, and `br_multicast_enable_port` follows for each that is not blocked.
-    pub(super) fn sync(&mut self, up: bool, ports: &[Port], disabled: &[DevUid], selected: bool) {
-        let gone = |p: &Context| ports.iter().all(|port| port.uid != p.uid);
+    pub(super) fn sync<'a>(
+        &mut self,
+        up: bool,
+        ports: impl Iterator<Item = &'a Port> + Clone,
+        disabled: &[DevUid],
+        selected: bool,
+    ) {
+        let gone = |p: &Context| ports.clone().all(|port| port.uid != p.uid);
         let gone: Vec<DevUid> = self
             .ports
             .iter()

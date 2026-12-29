@@ -938,7 +938,7 @@ mod kernel_smoke {
             if hear(&|| comes(P1)) != [(28, 2, second)] {
                 return Err("listeners do not hear of a station that has moved");
             }
-            let later = narf_time::monotonic_ns() + 1_000_000_000_000;
+            let later = narf_scheduler::narf_time::monotonic_ns() + 1_000_000_000_000;
             let looks = || {
                 let _ = crate::bridge::gc_pass(later);
             };

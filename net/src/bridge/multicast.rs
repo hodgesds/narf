@@ -512,7 +512,13 @@ impl Mdb {
 
     /// The bridge is up or not, and has `ports`; those of `disabled` were disabled, and with
     /// `selected` the states of the others decided anew. The lock of the bridges is held.
-    pub(super) fn sync(&self, up: bool, ports: &[Port], disabled: &[DevUid], selected: bool) {
+    pub(super) fn sync<'a>(
+        &self,
+        up: bool,
+        ports: impl Iterator<Item = &'a Port> + Clone,
+        disabled: &[DevUid],
+        selected: bool,
+    ) {
         self.now(|state| state.sync(up, ports, disabled, selected));
     }
 
@@ -735,7 +741,7 @@ impl Mdb {
     /// The bridge of a test: up, with `ports`.
     #[cfg(any(test, feature = "kernel-test"))]
     pub(super) fn open_for_test(&self, ports: &[Port], now: u64) {
-        self.at(now, |state| state.sync(true, ports, &[], true));
+        self.at(now, |state| state.sync(true, ports.iter(), &[], true));
     }
 }
 

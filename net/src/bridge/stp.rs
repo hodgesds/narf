@@ -226,7 +226,8 @@ pub(super) fn with<R>(
             out: &mut out,
         });
         out.group = br.group_addr;
-        br.mdb.sync(br.up, &br.ports, &out.flush, out.selected);
+        br.mdb
+            .sync(br.up, br.ports.iter(), &out.flush, out.selected);
         let next = br.next_deadline();
         (
             result,
