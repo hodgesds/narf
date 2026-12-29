@@ -15,31 +15,66 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 extern crate alloc;
 use alloc::vec::Vec;
 
-/// Handler shape: one mgmt command frame and whether the socket it came from is
-/// trusted (`HCI_SOCK_TRUSTED`) in, zero or more reply frames out.
-pub type MgmtHandler = fn(&[u8], bool) -> Vec<Vec<u8>>;
+use crate::FsError;
+
+/// A mgmt socket, by the number that the socket layer has for it.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct MgmtSocket(pub u64);
+
+impl MgmtSocket {
+    /// No socket: the change came from this side or from another interface.
+    pub const NONE: Self = Self(0);
+}
+
+/// The mgmt sockets that a published frame is for.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MgmtAudience {
+    /// All but this one, which has asked for the change and is answered with
+    /// the end of its command (`skip_sk` of Linux `mgmt_event`).
+    AllBut(MgmtSocket),
+    /// This one alone: the end of a command of its.
+    Only(MgmtSocket),
+    /// Those but this one that have read the local out of band data before
+    /// (Linux `HCI_MGMT_OOB_DATA_EVENTS`).
+    OobReadersBut(MgmtSocket),
+}
+
+/// Handler shape: one mgmt command frame, whether the socket it came from is
+/// trusted (`HCI_SOCK_TRUSTED`) and which that is in; zero or more reply
+/// frames out, or what the write() of the command fails with.
+pub type MgmtHandler = fn(&[u8], bool, MgmtSocket) -> Result<Vec<Vec<u8>>, FsError>;
 
 // Stored as `MgmtHandler as usize`; 0 means "not installed".
 static MGMT_HANDLER: AtomicUsize = AtomicUsize::new(0);
 
 /// Install the mgmt command handler (`narf_bluetooth::mgmt::handle_from`). Called
-/// once during Bluetooth bring-up.
-pub fn install_mgmt_handler(f: MgmtHandler) {
-    MGMT_HANDLER.store(f as usize, Ordering::Release);
+/// once during Bluetooth bring-up. Returns the one that was there, so that a
+/// test can put it back.
+pub fn install_mgmt_handler(f: MgmtHandler) -> Option<MgmtHandler> {
+    let previous = MGMT_HANDLER.swap(f as usize, Ordering::AcqRel);
+    // SAFETY: only ever stored as `MgmtHandler as usize`.
+    (previous != 0).then(|| unsafe { core::mem::transmute::<usize, MgmtHandler>(previous) })
 }
 
 /// Dispatch a mgmt command frame to the installed handler, returning its
 /// reply frames. `trusted` says whether the socket was bound with
 /// `CAP_NET_ADMIN`; the handler answers any other one with the read-only
-/// commands alone. `None` if no Bluetooth stack has registered a handler.
-pub fn mgmt_handle(command: &[u8], trusted: bool) -> Option<Vec<Vec<u8>>> {
+/// commands alone. `from` is that socket: it gets no event for what it changes
+/// itself, and the late end of its command. No replies if no Bluetooth stack
+/// has registered a handler. An error is what the write() of the command fails
+/// with.
+pub fn mgmt_handle(
+    command: &[u8],
+    trusted: bool,
+    from: MgmtSocket,
+) -> Result<Vec<Vec<u8>>, FsError> {
     let h = MGMT_HANDLER.load(Ordering::Acquire);
     if h == 0 {
-        return None;
+        return Ok(Vec::new());
     }
     // SAFETY: only ever stored as `MgmtHandler as usize` by install_mgmt_handler.
     let f: MgmtHandler = unsafe { core::mem::transmute::<usize, MgmtHandler>(h) };
-    Some(f(command, trusted))
+    f(command, trusted, from)
 }
 
 /// Raw/user HCI channel hooks: send a type-prefixed HCI packet to a
@@ -121,6 +156,51 @@ pub fn hci_dev_info(dev: u16) -> Option<Vec<u8>> {
     f(dev)
 }
 
+/// HCISETLINKMODE: the `HCI_LM_*` bits for a controller, or why it does not
+/// take them.
+pub type HciLinkModeHandler = fn(dev: u16, mode: u32) -> Result<(), FsError>;
+static HCI_LINK_MODE: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the HCISETLINKMODE provider (narf_bluetooth::hci_sock).
+pub fn install_hci_link_mode_handler(set: HciLinkModeHandler) {
+    HCI_LINK_MODE.store(set as usize, Ordering::Release);
+}
+
+/// Set the link mode of controller `dev`. No device without a stack.
+pub fn hci_set_link_mode(dev: u16, mode: u32) -> Result<(), FsError> {
+    let h = HCI_LINK_MODE.load(Ordering::Acquire);
+    if h == 0 {
+        return Err(FsError::NoDevice);
+    }
+    // SAFETY: only ever stored as `HciLinkModeHandler as usize`.
+    let f: HciLinkModeHandler = unsafe { core::mem::transmute::<usize, HciLinkModeHandler>(h) };
+    f(dev, mode)
+}
+
+/// HCI_CHANNEL_USER: `socket` takes controller `dev` for itself with `true`,
+/// and gives it back with `false`. An error is the positive errno that its
+/// bind() fails with.
+pub type HciUserChannelHandler = fn(dev: u16, socket: MgmtSocket, take: bool) -> Result<(), i64>;
+static HCI_USER_CHANNEL: AtomicUsize = AtomicUsize::new(0);
+
+/// Install the HCI_CHANNEL_USER provider (narf_bluetooth::user_channel).
+pub fn install_hci_user_channel_handler(switch: HciUserChannelHandler) {
+    HCI_USER_CHANNEL.store(switch as usize, Ordering::Release);
+}
+
+/// Have `socket` take controller `dev` for itself, or give it back. No device
+/// without a stack.
+pub fn hci_user_channel(dev: u16, socket: MgmtSocket, take: bool) -> Result<(), i64> {
+    let h = HCI_USER_CHANNEL.load(Ordering::Acquire);
+    if h == 0 {
+        return Err(narf_lib::errno::ENODEV);
+    }
+    // SAFETY: only ever stored as `HciUserChannelHandler as usize`.
+    let f: HciUserChannelHandler =
+        unsafe { core::mem::transmute::<usize, HciUserChannelHandler>(h) };
+    f(dev, socket, take)
+}
+
 /// HCI_CHANNEL_MONITOR bind-time replay provider (per-controller NEW_INDEX).
 pub type HciMonitorReplayHandler = fn() -> Vec<Vec<u8>>;
 static HCI_MONITOR_REPLAY: AtomicUsize = AtomicUsize::new(0);
@@ -156,7 +236,7 @@ pub fn hci_dev_power(dev: u16, on: bool) -> bool {
 /// Asynchronous mgmt event sink. The native stack calls `publish_mgmt_event`
 /// (e.g. on controller registration or a settings change); the socket layer
 /// installs a sink that fans the event out to subscribed mgmt sockets.
-pub type MgmtEventSink = fn(&[u8]);
+pub type MgmtEventSink = fn(&[u8], MgmtAudience);
 static MGMT_EVENT_SINK: AtomicUsize = AtomicUsize::new(0);
 
 /// Install the mgmt-event fan-out (the socket layer's broadcaster), returning
@@ -190,9 +270,27 @@ pub fn mgmt_event_untrusted(opcode: u16) -> bool {
     )
 }
 
+/// Which sockets the mgmt event `opcode` is for by what they know: those that
+/// have used READ_EXT_INFO get EXT_INFO_CHANGED (`Some(true)`), and only the
+/// others CLASS_OF_DEV_CHANGED and LOCAL_NAME_CHANGED (`Some(false)`). `None`
+/// for all other events (Linux `HCI_MGMT_EXT_INFO_EVENTS`,
+/// `HCI_MGMT_DEV_CLASS_EVENTS`, `HCI_MGMT_LOCAL_NAME_EVENTS`).
+pub fn mgmt_event_for_ext_info(opcode: u16) -> Option<bool> {
+    match opcode {
+        0x0025 => Some(true),
+        0x0007 | 0x0008 => Some(false),
+        _ => None,
+    }
+}
+
 /// Deliver an already-framed mgmt event to every subscribed mgmt socket.
 /// A no-op until the socket layer has installed its sink.
 pub fn publish_mgmt_event(event: &[u8]) {
+    publish_mgmt_frame(event, MgmtAudience::AllBut(MgmtSocket::NONE));
+}
+
+/// [`publish_mgmt_event`] for the sockets of `audience`.
+pub fn publish_mgmt_frame(event: &[u8], audience: MgmtAudience) {
     let h = MGMT_EVENT_SINK.load(Ordering::Acquire);
     if h == 0 {
         return;
@@ -200,7 +298,7 @@ pub fn publish_mgmt_event(event: &[u8]) {
     // SAFETY: only ever stored as `MgmtEventSink as usize`.
     let f: MgmtEventSink = unsafe { core::mem::transmute::<usize, MgmtEventSink>(h) };
     // Each socket keeps a copy for its reader, whoever publishes.
-    narf_lib::sync::with_shared_alloc(|| f(event));
+    narf_lib::sync::with_shared_alloc(|| f(event, audience));
 }
 
 // ── L2CAP / RFCOMM channel-socket bridge (issue #814) ───────────────
@@ -237,6 +335,11 @@ pub struct BtListener {
     pub sec_level: u8,
     /// `listen(2)` backlog: channels that may wait for `accept`.
     pub backlog: u32,
+    /// This side is to be the central of links that come in
+    /// (`L2CAP_LM_MASTER`, `RFCOMM_LM_MASTER`).
+    pub central: bool,
+    /// The socket is bound to the address of its controller, not to any.
+    pub exact: bool,
 }
 
 /// What a socket may want to know of its channel and the link under it.
@@ -437,6 +540,10 @@ pub enum BtConnectStatus {
     /// initiator is busy with another link setup; retry after the
     /// step / link completes. Nothing was started.
     Busy,
+    /// The peer was to be asked to connect to this side, and a link to it is
+    /// there or an LE link to somebody is being made. Nothing was started,
+    /// and the socket is told so (EBUSY).
+    Occupied,
 }
 
 /// `sec_level` is the `BT_SECURITY_*` level the link must have before the
@@ -1180,13 +1287,15 @@ pub fn bt_iso_available() -> bool {
 // ── Test support ──────────────────────────────────────────────────────────
 
 /// Every provider slot above. A slot added to this module belongs here too.
-static PROVIDER_SLOTS: [&AtomicUsize; 44] = [
+static PROVIDER_SLOTS: [&AtomicUsize; 46] = [
     &MGMT_HANDLER,
     &HCI_SEND,
     &HCI_DRAIN,
     &HCI_DEV_COUNT,
     &HCI_DEV_INFO,
     &HCI_DEV_POWER,
+    &HCI_LINK_MODE,
+    &HCI_USER_CHANNEL,
     &HCI_MONITOR_REPLAY,
     &MGMT_EVENT_SINK,
     &BT_REGISTER_PSM,
@@ -1233,7 +1342,7 @@ static PROVIDER_SLOTS: [&AtomicUsize; 44] = [
 /// counts).
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug)]
-pub struct ProviderSnapshot([usize; 44]);
+pub struct ProviderSnapshot([usize; PROVIDER_SLOTS.len()]);
 
 /// Snapshot every provider slot (tests).
 #[doc(hidden)]

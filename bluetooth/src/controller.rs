@@ -134,6 +134,9 @@ pub struct ControllerInfo {
     /// Bit 8 = LE 2M PHY, bit 11 = LE Coded PHY, bit 12 = LE
     /// Extended Advertising.
     pub le_features: [u8; 8],
+    /// LE_States (§7.8.27): which states and roles the controller combines.
+    /// All-zero, for none, like `le_features`.
+    pub le_states: [u8; 8],
 }
 
 // NOTE: no #[derive(Default)] — the pinned toolchain caps array
@@ -156,6 +159,7 @@ impl Default for ControllerInfo {
             local_name: [0; 248],
             short_name: [0; 10],
             le_features: [0; 8],
+            le_states: [0; 8],
         }
     }
 }
@@ -337,6 +341,11 @@ impl Controller {
             if ret.len() >= 9 {
                 self.info.lock().le_features.copy_from_slice(&ret[1..9]);
             }
+            if let Ok(ret) = self.issue_command(opcode::HCI_LE_READ_SUPPORTED_STATES, &[]) {
+                if ret.len() >= 9 {
+                    self.info.lock().le_states.copy_from_slice(&ret[1..9]);
+                }
+            }
         }
 
         self.phase
@@ -419,6 +428,30 @@ impl Controller {
         let mut info = self.info.lock();
         on_complete(&mut info, &ret)?;
         Ok(())
+    }
+
+    /// Reset the controller. What it had to say of commands from before the
+    /// reset, as those of a power-off, is of no use any more.
+    pub fn reset(&self) -> Result<(), BringupError> {
+        /// More events than a controller holds back.
+        const MAX_STALE: usize = 256;
+        self.transport
+            .send_command(&Command::with_params(opcode::HCI_RESET, &[]))?;
+        for _ in 0..MAX_STALE {
+            let event = self.wait_for_event()?;
+            let answer = CommandComplete::parse(&event).filter(|cc| cc.opcode == opcode::HCI_RESET);
+            let Some(answer) = answer else {
+                continue;
+            };
+            return match answer.status().unwrap_or(0xFF) {
+                0x00 => Ok(()),
+                status => Err(BringupError::BadStatus {
+                    phase: self.phase(),
+                    status,
+                }),
+            };
+        }
+        Err(BringupError::Transport(TransportError::Timeout))
     }
 
     fn wait_for_event(&self) -> Result<Event, BringupError> {

@@ -1812,6 +1812,21 @@ pub async fn try_bind_btusb_already_addressed(
         if ret.len() >= 9 && ret[0] == 0 {
             info.le_features.copy_from_slice(&ret[1..9]);
         }
+        // What an LE controller does at the same time (§7.8.27).
+        if let Ok(ret) = send_command_and_await_complete(
+            xhci_dev,
+            slot_id,
+            eps.interface,
+            event_dci,
+            op::HCI_LE_READ_SUPPORTED_STATES,
+            &[],
+        )
+        .await
+        {
+            if ret.len() >= 9 && ret[0] == 0 {
+                info.le_states.copy_from_slice(&ret[1..9]);
+            }
+        }
     }
 
     // Register a sync-context transport for Stage-1+ callers (L2CAP
@@ -2215,7 +2230,7 @@ mod tests {
         const EV_INDEX_REMOVED: u16 = 0x0005;
 
         static CAPTURED: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());
-        fn capture_sink(event: &[u8]) {
+        fn capture_sink(event: &[u8], _audience: narf_filesystem::bluetooth::MgmtAudience) {
             CAPTURED.lock().push(event.to_vec());
         }
 

@@ -332,6 +332,7 @@ pub mod tests {
             local_name: [0; 248],
             short_name: [0; 10],
             le_features: [0; 8],
+            le_states: [0; 8],
         }
     }
 

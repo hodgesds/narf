@@ -2,16 +2,13 @@
 //! (0x0033), REMOVE_DEVICE (0x0034) and LOAD_CONN_PARAM (0x0035).
 //!
 //! Linux keeps this per `hci_dev` as `le_conn_params` plus the
-//! `pend_le_conns` list (net/bluetooth/hci_core.c and
-//! hci_sync.c): a peer added with action 0x02 ("auto-connect
-//! remote device") is reconnected whenever it advertises and is not
-//! already connected. NARF keeps the same record here, keyed by
-//! controller index, and the pump (`crate::pump`) drives the
-//! controller from it: it programs the LE Filter Accept List
-//! (Vol 4 Part E §7.8.14..16) with the wanted peers and leaves one
-//! LE Create Connection with the accept-list initiator filter
-//! (§7.8.12, `Initiator_Filter_Policy` 0x01) pending, so the
-//! controller connects to whichever listed peer advertises first.
+//! `pend_le_conns` and `pend_le_reports` lists (net/bluetooth/hci_core.c
+//! and hci_sync.c): a peer added with action 0x02 ("auto-connect remote
+//! device") is connected whenever it advertises and is not already
+//! connected, one with 0x01 when it advertises to this side, and one with
+//! 0x00 is reported. NARF keeps the same record here, keyed by
+//! controller index, and the pump (`pump_background.rs`) scans passively
+//! for these peers and connects to the one it hears.
 //!
 //! Peers are stored in the pump's HCI address domain:
 //! `[address_type, bd_addr]` with type 0 for LE public and 1 for LE
@@ -21,9 +18,9 @@
 //! snapshot every step and compares the `generation` counter, so
 //! mgmt never has to reach into a pump core that a step owns.
 //!
-//! Reference: Bluetooth Core Specification 5.3, Vol 4 Part E §7.8.12
-//! and §7.8.14..16; Linux v6.16 `net/bluetooth/mgmt.c` (`add_device`,
-//! `remove_device`, `load_conn_param`) and `hci_conn_params`
+//! Reference: Bluetooth Core Specification 5.3, Vol 4 Part E §7.8.10..16;
+//! Linux v7.4 `net/bluetooth/mgmt.c` (`add_device`, `remove_device`,
+//! `load_conn_param`, `set_device_flags`) and `hci_conn_params`
 //! semantics. No Linux code is copied.
 
 use alloc::collections::BTreeMap;
@@ -38,6 +35,17 @@ pub const ACTION_REPORT: u8 = 0x00;
 pub const ACTION_DIRECT: u8 = 0x01;
 /// mgmt ADD_DEVICE action 0x02: auto-connect remote device.
 pub const ACTION_ALWAYS: u8 = 0x02;
+
+/// mgmt SET_DEVICE_FLAGS: the peer may wake the host (Linux
+/// `HCI_CONN_FLAG_REMOTE_WAKEUP`).
+pub const FLAG_REMOTE_WAKEUP: u32 = 0x01;
+/// A controller that resolves addresses keeps the peer in device privacy
+/// mode: it is heard under its identity address too (Linux
+/// `HCI_CONN_FLAG_DEVICE_PRIVACY`).
+pub const FLAG_DEVICE_PRIVACY: u32 = 0x02;
+/// Such a controller resolves the peer's addresses (Linux
+/// `HCI_CONN_FLAG_ADDRESS_RESOLUTION`).
+pub const FLAG_ADDRESS_RESOLUTION: u32 = 0x04;
 
 /// LE connection parameters for one peer (mgmt
 /// `mgmt_conn_param`), in HCI units: intervals in 1.25 ms,
@@ -82,8 +90,10 @@ impl ConnParams {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Entry {
-    /// Added with ADD_DEVICE action 0x02 and not removed since.
-    auto_connect: bool,
+    /// The action it was added with, unless it was removed since.
+    action: Option<u8>,
+    /// `FLAG_*`.
+    flags: u32,
     /// Parameters from LOAD_CONN_PARAM, if any.
     params: Option<ConnParams>,
 }
@@ -101,16 +111,26 @@ struct Controller {
 static REGISTRY: SharedRegistryLock<BTreeMap<usize, Controller>> =
     SharedRegistryLock::new(BTreeMap::new());
 
-/// Mark `peer` for auto-connect on controller `index`. Returns
-/// whether anything changed (an already-added peer is a no-op).
-pub fn add(index: usize, peer: [u8; 7]) -> bool {
+/// A peer that was added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub peer: [u8; 7],
+    /// `ACTION_*`.
+    pub action: u8,
+    /// `FLAG_*`.
+    pub flags: u32,
+}
+
+/// Have controller `index` do `action` for `peer` from here on. Returns
+/// whether anything changed.
+pub fn add(index: usize, peer: [u8; 7], action: u8) -> bool {
     let mut reg = REGISTRY.lock();
     let ctrl = reg.entry(index).or_default();
     let entry = ctrl.peers.entry(peer).or_default();
-    if entry.auto_connect {
+    if entry.action == Some(action) {
         return false;
     }
-    entry.auto_connect = true;
+    entry.action = Some(action);
     ctrl.generation = ctrl.generation.wrapping_add(1);
     true
 }
@@ -126,10 +146,10 @@ pub fn remove(index: usize, peer: &[u8; 7]) -> bool {
     let Some(entry) = ctrl.peers.get_mut(peer) else {
         return false;
     };
-    if !entry.auto_connect {
+    if entry.action.is_none() {
         return false;
     }
-    entry.auto_connect = false;
+    entry.action = None;
     if entry.params.is_none() {
         ctrl.peers.remove(peer);
     }
@@ -158,7 +178,7 @@ pub fn remove_all(index: usize) -> Vec<[u8; 7]> {
     let removed: Vec<[u8; 7]> = ctrl
         .peers
         .iter()
-        .filter(|(_, e)| e.auto_connect)
+        .filter(|(_, e)| e.action.is_some())
         .map(|(p, _)| *p)
         .collect();
     if removed.is_empty() {
@@ -166,7 +186,7 @@ pub fn remove_all(index: usize) -> Vec<[u8; 7]> {
     }
     for p in &removed {
         if let Some(e) = ctrl.peers.get_mut(p) {
-            e.auto_connect = false;
+            e.action = None;
         }
     }
     ctrl.peers.retain(|_, e| e.params.is_some());
@@ -184,7 +204,7 @@ pub fn load_params(index: usize, entries: &[([u8; 7], ConnParams)], replace: boo
     let mut reg = REGISTRY.lock();
     let ctrl = reg.entry(index).or_default();
     if replace {
-        ctrl.peers.retain(|_, e| e.auto_connect);
+        ctrl.peers.retain(|_, e| e.action.is_some());
         for e in ctrl.peers.values_mut() {
             e.params = None;
         }
@@ -204,26 +224,65 @@ pub fn params(index: usize, peer: &[u8; 7]) -> Option<ConnParams> {
         .and_then(|e| e.params)
 }
 
-/// Whether `peer` is marked for auto-connect.
-pub fn is_auto_connect(index: usize, peer: &[u8; 7]) -> bool {
+/// What is to be done for `peer`, if it was added.
+pub fn action(index: usize, peer: &[u8; 7]) -> Option<u8> {
     REGISTRY
         .lock()
         .get(&index)
         .and_then(|c| c.peers.get(peer))
-        .is_some_and(|e| e.auto_connect)
+        .and_then(|e| e.action)
 }
 
-/// The auto-connect peers of controller `index` (sorted) and the
+/// The flags of `peer`.
+pub fn flags(index: usize, peer: &[u8; 7]) -> u32 {
+    REGISTRY
+        .lock()
+        .get(&index)
+        .and_then(|c| c.peers.get(peer))
+        .map_or(0, |e| e.flags)
+}
+
+/// Whether there is a record of `peer` (Linux `hci_conn_params_lookup`).
+pub fn is_known(index: usize, peer: &[u8; 7]) -> bool {
+    REGISTRY
+        .lock()
+        .get(&index)
+        .is_some_and(|c| c.peers.contains_key(peer))
+}
+
+/// Have a record of `peer`, without an action (Linux `hci_conn_params_add`).
+/// One that is there stays as it is.
+pub fn remember(index: usize, peer: &[u8; 7]) {
+    let mut reg = REGISTRY.lock();
+    let ctrl = reg.entry(index).or_default();
+    let _ = ctrl.peers.entry(*peer).or_default();
+}
+
+/// Set the flags of `peer`, of which there is a record from here on (Linux
+/// `set_device_flags`).
+pub fn set_flags(index: usize, peer: &[u8; 7], flags: u32) {
+    let mut reg = REGISTRY.lock();
+    let ctrl = reg.entry(index).or_default();
+    ctrl.peers.entry(*peer).or_default().flags = flags;
+    ctrl.generation = ctrl.generation.wrapping_add(1);
+}
+
+/// The added peers of controller `index` (sorted) and the
 /// registry generation they were read at.
-pub fn targets(index: usize) -> (u64, Vec<[u8; 7]>) {
+pub fn targets(index: usize) -> (u64, Vec<Target>) {
     let reg = REGISTRY.lock();
     match reg.get(&index) {
         Some(c) => (
             c.generation,
             c.peers
                 .iter()
-                .filter(|(_, e)| e.auto_connect)
-                .map(|(p, _)| *p)
+                .filter_map(|(p, e)| {
+                    Some(Target {
+                        peer: *p,
+                        action: e.action?,
+                        flags: e.flags,
+                    })
+                })
                 .collect(),
         ),
         None => (0, Vec::new()),
@@ -268,9 +327,15 @@ mod tests {
         __test_reset();
         let (g0, t0) = targets(7);
         let mut ok = g0 == 0 && t0.is_empty();
-        ok &= add(7, P2) && add(7, P1) && !add(7, P1);
-        let (g1, t1) = targets(7);
-        ok &= g1 == 2 && t1 == [P1, P2];
+        let peers = || -> Vec<[u8; 7]> { targets(7).1.iter().map(|t| t.peer).collect() };
+        ok &= add(7, P2, ACTION_ALWAYS) && add(7, P1, ACTION_REPORT);
+        ok &= !add(7, P1, ACTION_REPORT) && action(7, &P1) == Some(ACTION_REPORT);
+        ok &= targets(7).0 == 2 && peers() == [P1, P2];
+        set_flags(7, &P1, FLAG_DEVICE_PRIVACY);
+        ok &= flags(7, &P1) == FLAG_DEVICE_PRIVACY && !is_known(8, &P1);
+        set_flags(8, &P1, 0);
+        ok &= flags(7, &P2) == 0 && is_known(8, &P1);
+        forget_peer(8, &P1);
         // Params outlive REMOVE_DEVICE; the peer stops being a target.
         let p = ConnParams {
             min_interval: 0x0018,
@@ -281,8 +346,8 @@ mod tests {
         load_params(7, &[(P1, p)], false);
         ok &= params(7, &P1) == Some(p);
         ok &= remove(7, &P1) && !remove(7, &P1);
-        ok &= params(7, &P1) == Some(p) && !is_auto_connect(7, &P1);
-        ok &= targets(7).1 == [P2];
+        ok &= params(7, &P1) == Some(p) && action(7, &P1).is_none() && is_known(7, &P1);
+        ok &= peers() == [P2];
         // A replacing load drops parameters of peers not auto-connected.
         load_params(7, &[], true);
         ok &= params(7, &P1).is_none();

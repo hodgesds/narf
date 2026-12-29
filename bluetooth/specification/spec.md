@@ -71,6 +71,7 @@ vendor-quirk paths also consult explicitly cited upstream Linux GPL sources.
 - **Bluetooth Core Specification, version 5.3, Vol 3 Part H** —
   Security Manager Protocol. §3.3 (PDU layout), §2.3.5 (LE Secure
   Connections pairing), §2.3.5.1 (pairing-method selection table 2.8),
+  §2.3.5.5 (legacy pairing), §2.2.3 and §2.2.4 (its functions c1 and s1),
   §2.3.5.6 (pairing phase 2), §2.2.5 (AES-CMAC), §2.2.6 (f4 confirm
   values, table 2.1), §2.2.7 (f5 MacKey / LTK derivation), §2.2.8
   (f6 DHKey checks, table 2.2), §2.2.9 (g2), §3.6.1 (key
@@ -195,7 +196,9 @@ or a management command, opens a `CoreScope`: the rights of DRIVER_3,
 and a shared-allocation window. All of them grow and read the same
 lists, so the core's memory is shared, and a payload that a socket
 takes is handed over as it is. The registries of the crate
-(controllers, transports, sessions, settings, radios, sysfs nodes) are
+(controllers, transports, sessions, settings, radios, sysfs nodes, and
+what `mgmt` keeps for the pump: advertising instances, the accept list,
+out of band data, the class, discoverable's time, the link mode) are
 `SharedRegistryLock`s, and `transport::register` and
 `controller::register_ready_transport` assert that a transport is
 shared memory. BNEP net delivery and unregister nest DRIVER_0; the
@@ -287,8 +290,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   unregister the transport (`transport::unregister`, by pointer
   identity, so a later `bring_up_all` cannot re-bring-up the dead
   transport), remove the sysfs node
-  (`sysfs_bridge::unregister_hci_controller`), forget the mgmt
-  settings (`mgmt::forget_settings`), and publish mgmt
+  (`sysfs_bridge::unregister_hci_controller`), answer the mgmt commands
+  that still wait with INVALID_INDEX and forget the settings and keys
+  (`mgmt::forget_settings`), and publish mgmt
   `INDEX_REMOVED` last. Idempotent: a second detach returns `false`.
   Ordinals are index-stable — detaching never shifts a live
   controller's ordinal; a later registration reuses the first
@@ -312,13 +316,16 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `%llu`, from `ControllerInfo`), `hardware_error` (the last Hardware Error
   event's code, recorded by the pump), `device_id`, `device_list`,
   `blacklist`, `uuids` (unset / empty: mgmt has no command that fills
-  them), `blocked_keys`, `remote_oob`, `use_debug_keys`, `sc_only_mode` (`N`),
+  them), `blocked_keys`, `remote_oob`, `use_debug_keys`, `sc_only_mode`,
   `dev_class`, `identity`, `random_address`, `static_address` and
   `identity_resolving_keys` in `hci_debugfs.c`'s formats, from
   `ControllerInfo` and `mgmt::debug_state(index)`, and the tunable
-  `rpa_timeout` (0644, 30 to 86400 seconds), `min_key_size` and
+  `rpa_timeout` (0644, 30 to 86400 seconds), `force_no_mitm` (0644: pairings
+  that this side asks for leave out the MITM bit; EALREADY for the value it has), `min_key_size` and
   `max_key_size` (0644, the bounds of the LE key size that the next pairing
-  agrees to, 7 to 16 octets). `features`, key stores
+  agrees to, 7 to 16 octets) and, for a controller known to lack Secure
+  Connections on BR/EDR, `force_bredr_smp` (0644: the SMP channel of a BR/EDR
+  link is there without them). `features`, key stores
   without the fields Linux prints, and every other tunable are not
   created: the bring-up reads no feature pages and the pump's other
   parameters are fixed.
@@ -332,7 +339,7 @@ identity and complete firmware/protocol enable before generic HCI commands.
   queue (`hci_sock::drain_event` reads it once a pump is active), ACL frames
   are reassembled per connection and routed by CID — ATT to the
   per-controller `GattServer`, SMP to a per-connection SMP session
-  (`smp::Responder` for a Pairing Request to the Peripheral,
+  (`smp::Responder` for a Pairing Request, from either end of the link,
   `smp::Initiator` when the peer of a Central link sends a Security
   Request that no bond answers or the application calls
   `pump::smp_initiate_pairing`; other PDUs start nothing, and SMP is
@@ -381,57 +388,80 @@ identity and complete firmware/protocol enable before generic HCI commands.
   `pump::disconnect` (issue #1527: HCI_Disconnect by handle, reason
   0x13, resolved by the Disconnection Complete event).
 - `mgmt` — the Linux Bluetooth Management API
-  (`HCI_CHANNEL_CONTROL`, issue #815). `mgmt::handle_from(command, trusted)`
+  (`HCI_CHANNEL_CONTROL`, issue #815). `mgmt::handle_from(command, trusted, from)`
   serves the sockets (`mgmt::handle` is the trusted form): a socket that was
   not bound with `CAP_NET_ADMIN` gets the read-only commands Linux marks
   `HCI_MGMT_UNTRUSTED` and PERMISSION_DENIED for the others, READ_COMMANDS
   lists what that socket may use, and the socket layer queues to it only the
-  events of `narf_filesystem::bluetooth::mgmt_event_untrusted`. Set-mode ops issue real
+  events of `narf_filesystem::bluetooth::mgmt_event_untrusted`. A command that
+  Linux ends with an errno instead of a reply, ADD_DEVICE for a BR/EDR device
+  that is there already (EEXIST), fails the write(). The socket
+  `from` reads of what it has changed in the answer to its command; the event
+  goes to the others (`MgmtAudience::AllBut`, Linux `skip_sk`). The late end of
+  a command, as of PAIR_DEVICE or DISCONNECT, goes to its socket alone.
+  BLOCK_DEVICE and UNBLOCK_DEVICE are told of with DEVICE_BLOCKED (0x0014) and
+  DEVICE_UNBLOCKED (0x0015); a link to the peer that is up stays. Set-mode ops issue real
   HCI through the controller transport and record the setting
   only once the controller accepts it: power on/off (HCI_Reset +
   event mask + identity refresh + re-apply of every recorded
   HCI-backed setting), discoverable/connectable
   (HCI_Write_Scan_Enable, with the Linux couplings —
   discoverable-on while connectable-off is REJECTED,
-  connectable-off also switches discoverable off),
+  connectable-off also switches discoverable off; discoverable has a time
+  limit and a limited mode, see below),
   fast-connectable (Write_Page_Scan_Type), link-security
   (Write_Authentication_Enable), SSP (Write_Simple_Pairing_Mode),
   LE (Write_LE_Host_Support), secure-conn
-  (Write_Secure_Connections_Host_Support; SC-Only is
-  NOT_SUPPORTED), bondable (host policy, no HCI command exists).
+  (Write_Secure_Connections_Host_Support, for a controller that does them on
+  BR/EDR; it is REJECTED there while Simple Pairing is off; 0x02 is Secure
+  Connections Only mode, in which no other pairing is made), bondable (host policy, no HCI command exists).
   While unpowered a setting is recorded and applied on the next
   power-on (the Linux model); power-on re-writes a userspace-set
   name/class and otherwise re-reads the controller's. READ_INFO
   reports the real dev_class / local name / short name (the
   bring-up reads them from the controller; the short name stays
-  empty until SET_LOCAL_NAME sets one). START/STOP_DISCOVERY
-  drive the GAP central initiator above with the types Linux takes:
-  0x06 (LE) and 0x07 (interleaved) scan for LE devices, 0x01 (BR/EDR
-  alone) is NOT_SUPPORTED pending #1315, every other one INVALID_PARAMS.
-  They publish DISCOVERING / DEVICE_FOUND per report;
-  SET_SCAN_PARAMS stores the LE scan parameters (HCI §7.8.10
-  bounds). PAIR_DEVICE (LE, existing connection required,
+  empty until SET_LOCAL_NAME sets one, of which the other sockets are told
+  with LOCAL_NAME_CHANGED at once, powered or not). START_DISCOVERY,
+  START_LIMITED_DISCOVERY, START_SERVICE_DISCOVERY and STOP_DISCOVERY
+  (`pump_discovery.rs`) take the types Linux takes: 0x06 (LE), an active
+  scan of 10.24 s; 0x01 (BR/EDR), an inquiry of 10.24 s; 0x07
+  (interleaved), 5.12 s of the first and then 5.12 s of the second.
+  Everything else is INVALID_PARAMS, and every refusal echoes the type.
+  After an inquiry the devices are asked for their names that CONFIRM_NAME
+  says userspace does not know, and then the discovery ends by itself with
+  DISCOVERING 0. A connect or pairing over BR/EDR meanwhile cancels the
+  inquiry, which ends the discovery, and pages when the cancel has completed
+  (no Inquiry Complete follows one, §7.1.2). A reset ends a discovery, an
+  inquiry and a page. An advertisement and its scan response are one
+  DEVICE_FOUND. A service discovery reports only devices that have the RSSI
+  asked for and name one of the UUIDs. SET_SCAN_PARAMS stores the
+  parameters of the passive scan (HCI §7.8.10 bounds).
+  GET_DEVICE_FLAGS and SET_DEVICE_FLAGS keep per LE peer whether a
+  controller that resolves private addresses does so for it, and whether in
+  device privacy mode. PAIR_DEVICE (LE, a peer without a link is called first,
   per-pairing IO capability — any of the five §3.5.1 values, so
-  MITM methods are reachable) returns Command Status now and
-  Command Complete when the initiator session ends (SUCCESS /
-  AUTH_FAILED / DISCONNECTED / CANCELLED);
+  MITM methods are reachable) is answered when it has ended: Command
+  Complete with SUCCESS, AUTH_FAILED, DISCONNECTED, CANCELLED,
+  NOT_POWERED or the reason that the call failed for;
   CANCEL_PAIR_DEVICE (issue #1528)
-  aborts an in-flight mgmt-started pairing via
-  `pump::smp_cancel_pairing` (Pairing Failed, Unspecified Reason,
-  Vol 3 Part H §3.5.5) and completes the pending PAIR_DEVICE
-  with CANCELLED — a cancel with no pending pairing for that
-  peer is INVALID_PARAMS, as in the kernel.
+  completes the pending PAIR_DEVICE with CANCELLED, ends the pairing
+  (Pairing Failed, Unspecified Reason, Vol 3 Part H §3.5.5), forgets the keys
+  of the peer and ends the link or the page that was made for the pairing
+  alone; a cancel with no pending pairing for that peer is INVALID_PARAMS.
   SET_IO_CAPABILITY stores the
   controller-wide IO capability used by responder pairings and
   Security-Request-triggered initiations. Every Just Works pairing
   waits for the user, whoever asked for it, PAIR_DEVICE included:
   USER_CONFIRM_REQUEST with `confirm_hint` 1 and the g2 value. A peer that
   wants to bond is refused (Pairing Not Supported) until SET_BONDABLE.
-  Every bond a pairing makes is reported with NEW_LONG_TERM_KEY
-  (0x000a) in the entry LOAD_LONG_TERM_KEYS takes back, after the
+  Every long term key a pairing makes is reported with NEW_LONG_TERM_KEY
+  (0x000a) in the entry LOAD_LONG_TERM_KEYS takes back (types 0x00 and 0x01
+  for the keys of legacy pairing, one event for each side's), after the
   peer's identity, if it handed out a valid one, with NEW_IRK (0x0018)
   in the entry LOAD_IRKS takes, and the signing keys of both sides
-  with NEW_CSRK (0x0019). A failed LE pairing is an AUTH_FAILED. A link is
+  with NEW_CSRK (0x0019). `store_hint` is 0 in all of them when the two sides
+  did not bond, and for a key under a private address. A failed LE pairing is
+  an AUTH_FAILED. A link is
   reported with DEVICE_CONNECTED (0x000b), carrying what the peer
   advertised if this side called it over LE after having seen that, or the
   name and class of a BR/EDR peer as far as they are known then, and with
@@ -440,35 +470,61 @@ identity and complete firmware/protocol enable before generic HCI commands.
   flows run through mgmt: USER_CONFIRM_REQUEST / USER_PASSKEY_REQUEST /
   PASSKEY_NOTIFY events and USER_CONFIRM_REPLY / NEG_REPLY,
   USER_PASSKEY_REPLY / NEG_REPLY commands; ADD/REMOVE_REMOTE_OOB_DATA
-  hold the peer's P-256 OOB data for the pump (LE: 71-byte form,
-  P-192 fields zero). PIN_CODE_REPLY / NEG_REPLY are recognised
+  (`mgmt_oob.rs`) hold what peers have handed out over another channel: for LE
+  the P-256 pair (71-byte form, P-192 fields zero), for BR/EDR also or only the
+  P-192 pair, with which the IO Capability Request Reply and the Remote OOB
+  Data Request are answered. PIN_CODE_REPLY / NEG_REPLY are recognised
   and refused as NOT_SUPPORTED (BR/EDR-only, no legacy pairing
-  backend); READ_LOCAL_OOB_DATA is NOT_SUPPORTED (no stable local
-  SC keypair yet). DISCONNECT (issue #1527, powered-only) is async
+  backend). READ_LOCAL_OOB_DATA has the controller make the data for BR/EDR.
+  READ_LOCAL_OOB_EXT_DATA gives the same as EIR records, or for LE those of
+  address, role, flags and, with Secure Connections, a fresh hash and
+  randomizer. A peer that says in the feature exchange that it has them pairs
+  with the key pair that they are about, until the next are read or the
+  controller is powered off (`smp::LocalOob`). The sockets that have read such
+  data before are told of new with LOCAL_OOB_DATA_UPDATED (0x0026). DISCONNECT (issue #1527, powered-only) is async
   like PAIR_DEVICE — no immediate reply, Command Complete echoing
-  the address when the Disconnection Complete lands (or FAILED
-  when the controller refuses the HCI command). UNPAIR_DEVICE
+  the address when the link has ended. A controller that refuses the HCI
+  command does not keep the link: the host is done with it (Linux
+  `hci_abort_conn_sync`). A peer without a link is DISCONNECTED, and so is a
+  second DISCONNECT once the first has ended the link. UNPAIR_DEVICE
   forgets a peer's link key (BR/EDR), or its bond and IRK (LE,
   `pump::unpair`), ends an LE pairing with it that is under way
   (its PAIR_DEVICE completes AUTH_FAILED), stops auto-connecting
   to it, and with disconnect=1 then disconnects it; a peer with
-  neither key nor pairing is NOT_PAIRED and stays connected.
+  neither key nor pairing is NOT_PAIRED and stays connected. The parameters of
+  a linked peer go when the link ends, unless PAIR_DEVICE has paired with it
+  again.
+  On a controller without advertising sets (see below)
   SET_ADVERTISING drives the legacy advertising HCI sequence
   (Set Advertising Parameters / Data / Scan Response Data /
   Advertise Enable; mode 0x02 connectable, 0x01 non-connectable
   with a fresh non-resolvable random address when connectable
   is off) and is re-applied on power-on; an advertisement that is
-  on the air stops before it changes. READ_ADV_FEATURES /
-  GET_ADV_SIZE_INFO report the legacy advertising caps honestly
-  (31-byte payloads, the managed-record flags the render supports,
-  one instance — the single legacy set) with the kernel's
-  `tlv_data_max_len` size math; ADD/REMOVE_ADVERTISING carry that
-  one instance (managed Flags/Appearance/Local Name rendering,
-  ADVERTISING_ADDED/REMOVED events; a second instance is BUSY and
-  nonzero duration/timeout is NOT_SUPPORTED — no mgmt timer yet,
-  extended-advertising multi-set rotation is the #4064 remainder);
+  on the air stops before it changes. The ADVERTISING setting is
+  that of SET_ADVERTISING alone. The instances of ADD_ADVERTISING,
+  or of ADD_EXT_ADV_PARAMS and ADD_EXT_ADV_DATA
+  (`mgmt_instances.rs`), up to five, are on the air by turns while
+  SET_ADVERTISING is off, each for its duration (2 s if it has
+  none), and one with a timeout goes with an ADVERTISING_REMOVED
+  when that is used up. The managed Flags, TX Power, Appearance and
+  Local Name records are added for them, and READ_ADV_FEATURES /
+  GET_ADV_SIZE_INFO say what is supported (31-byte payloads, or
+  251 with sets) with
+  the kernel's `tlv_data_max_len` size math.
+  The Class of Device is the one that SET_DEV_CLASS gave, or 0 without that,
+  and is written at the power-on where the controller has another. While the
+  controller is off it is 0, of which a power-off tells
+  (`mgmt_class.rs`, Linux `hci_update_class_sync`, `__mgmt_power_off`).
+  READ_EXT_INFO has Linux's layout, and a socket that has used it gets
+  EXT_INFO_CHANGED for a new class, name or appearance in place of the
+  events for each (`mgmt_ext_info.rs`).
   SET_APPEARANCE records
-  the appearance and carries it in the legacy scan response.
+  the appearance, which the next scan response carries; an instance on the air
+  that shows it, or a new name, makes way for the next one, and SET_ADVERTISING
+  shows a new name at once (`adv_expire_sync`, `set_name_sync`). All this and
+  SET_CONNECTABLE, SET_DISCOVERABLE and SET_BONDABLE reach the air during a
+  discovery as well, under the random address that the scan holds until its end
+  (`hci_update_random_address_sync`).
   SET_BREDR toggles the
   BR/EDR bit with the Linux couplings (unpowered disable also
   clears discoverable/SSP/link-security/fast-connectable,
@@ -479,9 +535,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   SET_PRIVACY records mode + local IRK (powered is REJECTED);
   power-on programs the random address — an RPA when privacy is
   on, else the static address — and, in a controller with address
-  resolution (LE feature LL Privacy), the resolving list from the
-  loaded IRKs (Clear + Add per entry + Address Resolution
-  Enable). LOAD_LONG_TERM_KEYS replaces all bonds with the
+  resolution (LE feature LL Privacy), puts this side's own identity and
+  key into the resolving list; the peers follow when they are scanned for.
+  LOAD_LONG_TERM_KEYS replaces all bonds with the
   accepted LTKs (invalid entries, keys of more than 16 bytes, the debug
   key type and blocked keys skipped; of a shorter key the rest goes to the
   controller as zeroes); LOAD_IRKS replaces the peers' IRKs (one invalid
@@ -504,8 +560,7 @@ identity and complete firmware/protocol enable before generic HCI commands.
   Known limits: mgmt issues its HCI synchronously, so while the
   pump task is draining the same transport a completion can be
   consumed by the pump instead (a single command path via the
-  pump/CmdQueue is the follow-up); the discoverable timeout is
-  accepted but never enforced (no mgmt timer); power-off does not drop live pump connections.
+  pump/CmdQueue is the follow-up); power-off does not drop live pump connections.
   GATT client (issue #1313): `pump::gatt_client_discover_services` /
   `discover_characteristics` / `discover_descriptors` / `read` /
   `write` / `subscribe` issue ATT requests over a central-role
@@ -763,11 +818,11 @@ identity and complete firmware/protocol enable before generic HCI commands.
   resolved (address types 0x02 and 0x03) is taken as the identity.
   Connecting to an identity address calls the private address its peer was
   last seen under. A peer that pairs from a private address goes by the
-  identity address it hands out (public or static random) from then on. An
-  identity whose bond or IRK is held already is refused to a peer that is
-  not known by it (Pairing Failed 0x0F, Key Rejected), also when the keys
-  came from another link while the pairing was under way, and a blocked IRK
-  is refused (0x0A). A bond or IRK that is replaced or removed is
+  identity address it hands out (public or static random) from then on. The
+  keys of an identity that is held already are replaced when the pairing is
+  complete (Linux `hci_add_irk`, `hci_add_ltk`), and a blocked IRK or LTK
+  is refused (0x0A). Of two identities with one IRK an address stands for the
+  one whose key came last. A bond or IRK that is replaced or removed is
   overwritten.
   This side's own identity is its public address, or the static address
   where that is in use. With privacy (SET_PRIVACY) it scans, connects and
@@ -775,43 +830,105 @@ identity and complete firmware/protocol enable before generic HCI commands.
   mode 0x02 an advertisement shows the identity address while this side is
   discoverable and bondable (Linux `adv_use_rpa`). The address is replaced
   after `rpa_timeout` seconds (900 unless debugfs says otherwise) or a link
-  that could not be encrypted: with the next scan or connect, in place for
-  an advertisement on the air or a background create, and never under a scan
-  or connect that is in flight. Without a private address to be had, nothing
+  that could not be encrypted: with the next scan or connect, in place when
+  that time ends for what SET_ADVERTISING has on the air, for which the passive
+  scan is interrupted (Linux `rpa_expired`), for an instance when it begins
+  anew, and never under another scan or a connect that is in flight. A discovery
+  without privacy scans under a non-resolvable private address. Without a private address to be had, nothing
   goes out in its place.
   A pairing offers IdKey (own IRK and identity address) only with privacy,
   and asks for the peer's once LOAD_IRKS or SET_PRIVACY has been used, as
   Linux `build_pairing_cmd` does (`smp::KeyOffer`).
-- **LE auto-connect** (`autoconnect`, `pump`): mgmt ADD_DEVICE with action
-  0x02 marks an LE identity address (public or static random) for
-  auto-connect, REMOVE_DEVICE clears one peer or (zero address, type 0)
-  all of them, each announced with DEVICE_ADDED / DEVICE_REMOVED, and
-  LOAD_CONN_PARAM stores per-peer connection parameters (exact-length
-  framing; non-LE and out-of-range entries skipped; a multi-entry load
-  first drops the parameters of peers that are not auto-connected), as
-  Linux `add_device` / `remove_device` / `load_conn_param`. While powered,
-  the pump keeps the LE Filter Accept List equal to the auto-connect peers
-  that are neither connected nor blocked (BLOCK_DEVICE) and leaves one LE
-  Create Connection with the accept-list initiator filter pending, so the
-  controller connects to whichever peer advertises first; a link loss
-  re-arms it. The create carries the peer's loaded parameters when exactly
-  one peer is wanted, else the defaults; any user LE connect also uses a
-  peer's loaded parameters. A user connect or discovery cancels the
-  background create (LE Create Connection Cancel) and runs once the cancel
-  completes; the create returns when the user operation ends. Power-off
-  cancels it, and power-on (a controller reset) reprograms the list from a
-  Clear. A refused create, a failed list command, or three failed
-  connections in a row stop the engine until the wanted set changes. The
-  LE central tracks several central-role links at once (`Connected` until
-  the last one drops), so auto-connected devices do not block discovery or
-  another connect.
-  Known limits: BR/EDR action 0x01 and LE actions 0x00 / 0x01 need a
-  background passive scan and are `NOT_SUPPORTED`; DEVICE_ADDED /
-  DEVICE_REMOVED reach every mgmt socket, the caller included (Linux skips
-  the caller); the engine waits while extended scanning is active; and a
-  power cycle does not yet flush the pump's connection table, so a peer
-  still listed as connected after power-on is not reconnected until its
-  stale entry goes.
+- **Finding and calling LE peers** (`autoconnect`, `pump_background.rs`; Linux
+  v7.4 `hci_update_passive_scan_sync`, `check_pending_le_conn`): a peer that
+  a socket connects to, or that ADD_DEVICE named, is looked for with a
+  passive scan and called when it is heard, at the address it advertises from
+  at that moment. ADD_DEVICE's action says what for: 0x00 reports it, 0x01
+  calls it when it advertises to this side, 0x02 whenever it does.
+  REMOVE_DEVICE forgets one peer with its parameters, or (zero address, type
+  0) all of them, each announced with DEVICE_ADDED (and DEVICE_FLAGS_CHANGED)
+  or DEVICE_REMOVED. LOAD_CONN_PARAM stores per-peer connection parameters
+  (exact-length framing; non-LE and out-of-range entries skipped; a
+  multi-entry load first drops the parameters of peers that were not added).
+  The scan goes by the controller's accept list, which holds the peers that
+  are looked for, unless the host has to resolve the address of one of them,
+  or the list has no room. A controller with LL Privacy resolves the
+  addresses of the peers that SET_DEVICE_FLAGS says so of. While somebody
+  waits for a peer the scan is continuous (0x0060/0x0060), else it is
+  SET_SCAN_PARAMS' or 0x0060/0x0030. Discovery interrupts it, and it goes on
+  afterwards. A controller with LE Extended Advertising is driven with the
+  extended scan and connect commands. A call that takes longer than 20 s is
+  given up. A blocked peer is not called, nor is anybody while LE is off or
+  while this side is the peripheral of a link, unless the controller's LE
+  states (LE Read Supported States, read at bring-up) combine the two.
+  A BR/EDR device is added with action 0x01 alone: it may connect while the
+  controller is not connectable, for which the controller looks for pages as
+  long as such a device has no link (`mgmt_accept.rs`, Linux
+  `hci_update_scan_sync`).
+- **Discoverable for a time** (`mgmt_discoverable.rs`; Linux v7.4
+  `set_discoverable`, `discov_off`): SET_DISCOVERABLE takes 0 without a
+  timeout, 1 with or without one and 2, the limited mode, with one; only a
+  powered controller takes a timeout, and none is taken while a call has the
+  advertisement off the air (BUSY). The pump keeps the time. When it is over
+  the controller answers no inquiry any more, its class and the Flags of
+  SET_ADVERTISING no longer say so, and every mgmt socket gets NEW_SETTINGS.
+  Another timeout for the same mode is no change and gives no event. In the
+  limited mode the controller answers to the limited access code, and to the
+  general one if it takes two (HCI_Write_Current_IAC_LAP), the class has bit
+  13, and the Flags are 0x01. SET_CONNECTABLE 0 and a power-off end the time.
+- **Advertising next to links** (`mgmt_advertise.rs`, `pump_advertising.rs`;
+  Linux v7.4 `hci_enable_advertising`, `hci_pause_advertising_sync`,
+  `is_advertising_allowed`): SET_ADVERTISING or the instance whose turn it is is put on
+  the air by one sequence of commands, which mgmt waits for and the pump sends
+  step by step. A link ends the advertisement that the peer connected to, and
+  it goes on when that link has ended; a call to a peer takes it off the air
+  until the call has ended, which with SET_ADVERTISING on also switches
+  SET_DISCOVERABLE off, without an event. SET_ADVERTISING and SET_DISCOVERABLE
+  are BUSY until then. Next to a link it is on the air only where the
+  controller's LE states combine the two, INVALID_PARAMS otherwise. With
+  SET_ADVERTISING on, connect() on an LE socket has its peer connect to this
+  side by a directed advertisement (`hci_le_directed_advertising_sync`), for
+  at most 40 s; a second connect meanwhile gets EBUSY (`hci_connect_le`).
+  Known limit: an extended scan by `pump::ext_central_start_scan` holds the
+  passive one up.
+  Power-off ends the advertising instances that have a timeout, or all of
+  those that have a set, each with an ADVERTISING_REMOVED, and every link (Disconnect with reason 0x15) with its
+  DEVICE_DISCONNECTED and completes the pairings that wait for one. A
+  DISCONNECT or PAIR_DEVICE that has no end by then is NOT_POWERED.
+
+- **Advertising sets** (`mgmt_adv_sets.rs`, `pump_advertising.rs`; Linux v7.4
+  `hci_setup_ext_adv_instance_sync`, `hci_start_ext_adv_sync`,
+  `hci_le_ext_adv_term_evt`): a controller with LE Extended Advertising gets
+  the extended commands for all that is advertised, and none of those from
+  before. SET_ADVERTISING has the set 0 and each instance the one with its
+  number; with one set instance 1 has the set 0 while SET_ADVERTISING is off.
+  There may be as many instances as sets, all on the air at once, each with up
+  to 251 octets of data, a TX power and, by its flags, a secondary PHY. Each set
+  goes out under an address of its own. SET_CONNECTABLE, a new name or
+  appearance, SET_BREDR and the end of the private address's time reach what was
+  put on the air last (`hci_update_connectable_sync`, `adv_expire_sync`,
+  `rpa_expired_sync`), the last one with SET_ADVERTISING on; another set has its
+  parameters and its address until it is given to the controller again. The data
+  of an instance are sent when userspace has given others
+  (`hci_set_ext_adv_data_sync`), those of the set 0 each time. The controller ends an instance with a timeout (LE Advertising
+  Set Terminated), which then goes with an ADVERTISING_REMOVED, and says which
+  set a link came of: that one goes on when the link has ended, and the others
+  stay on the air. A call takes all of them off the air, and an instance that
+  the controller does not go on with afterwards is removed. REMOVE_ADVERTISING
+  for all removes every set (`hci_clear_adv_sets_sync`), the one of
+  SET_ADVERTISING as well, which stays on and comes back to the air when it is
+  switched on again or SET_CONNECTABLE changes. A directed
+  advertisement has the set 0, made anew with an interval of 0 and the data of
+  SET_ADVERTISING; the instances make way for its commands and go on next to it
+  (`hci_le_ext_directed_advertising_sync`). Where the controller refuses one of
+  these commands the connect() fails at once.
+
+- **User channel** (`user_channel.rs`; Linux v7.4 `hci_sock_bind`): a socket on
+  `HCI_CHANNEL_USER` has a controller that was off for itself. The pump hands
+  its events, ACL, SCO and ISO data to the socket and does nothing else with it,
+  rfkill does not block it, and mgmt tells INDEX_REMOVED, does not list it and
+  answers INVALID_INDEX for it. When the socket is closed it is off, and mgmt
+  tells INDEX_ADDED.
 
 ## Scope
 
@@ -916,8 +1033,8 @@ identity and complete firmware/protocol enable before generic HCI commands.
   per session via `with_io_capability`, not hardcoded.
   The feature exchange ends with Pairing Failed where the two sides
   cannot give what is needed (Linux `smp_cmd_pairing_req`,
-  `smp_cmd_pairing_rsp`): Authentication Requirements (0x03) without
-  Secure Connections, and when the IO capabilities give only Just Works
+  `smp_cmd_pairing_rsp`): Authentication Requirements (0x03) when the IO
+  capabilities give only Just Works
   while the link needs HIGH (`required_level`) or the peer asks for
   protection against a middleman in its Pairing Request or Security
   Request, unless this side has neither input nor output; Encryption Key
@@ -927,36 +1044,79 @@ identity and complete firmware/protocol enable before generic HCI commands.
   What was asked of a link stays asked (`LinkCipher::pending_level`, Linux
   `pending_sec_level`): a peer that was refused does not get the link for
   less by asking again, until a key has been made for it or a bond's key is
-  used on it.
-  A response has the MITM and keypress bits of its request, and the first
-  also when the link needs it; a Pairing Request that answers a Security
-  Request has that one's. Keypress Notifications are ignored. A PDU that is too short is Invalid Parameters (0x0A). Crypto
+  used on it. A legacy pairing lowers it from FIPS to HIGH where this side
+  asked for the pairing.
+  A response has the MITM, keypress and CT2 bits of its request, and the
+  first also when the link needs it; a Pairing Request that answers a Security
+  Request has that one's. A PDU that is too short is Invalid Parameters
+  (0x0A). Each step takes
+  the PDU it waits for (`turn`, Linux `allow_cmd`): any other, a Keypress
+  Notification too, is dropped and
+  the pairing goes on, but Identity Information, Identity Address Information
+  or Signing Information out of turn is Key Rejected (0x0F), and a Pairing
+  Failed always ends the pairing, and the link with Authentication Failure.
+  A pairing that fails, whose key does not encrypt the link, or whose link
+  ends, after it has given a long term key
+  leaves the peer without any: the bond from before is gone as well (Linux
+  `smp_chan_destroy`).
+  Crypto
   primitives injected through `SmpCrypto` trait (P-256 keygen +
   DH, AES-CMAC, RNG); keygen and RNG return `None` without entropy
   and DH returns `None` for a point off the curve. A session draws
   its nonce, key pair and CSRK before its first PDU and fails
   (Pairing Failed 0x08) at the feature exchange when any is missing.
+  With a peer that does no Secure Connections, or without SET_SECURE_CONN on
+  this side, the same machines run LE legacy pairing (`smp_legacy.rs`,
+  §2.3.5.5): `c1` commits to a random of each side, `s1` gives the short term
+  key, with a temporary key of zero for Just Works and of the passkey
+  otherwise. Just Works waits for the user here too (value 0), a no is
+  Passkey Entry Failed (0x01), and a key protected against a middleman is
+  HIGH, not FIPS. The link is encrypted with the short term key; each side
+  then hands out the LTK, EDIV and Rand it takes as the Peripheral. A link
+  whose pairing left such a key changes to it when this side opens a channel
+  that asks for more than LOW. A responder that agreed on Secure Connections and gets a legacy
+  Confirm goes on with that, for Just Works alone. In Secure Connections Only
+  mode all of this is Authentication Requirements (0x03). A BR/EDR link
+  without AES-CCM or an authenticated key from P-256 then ends with
+  Authentication Failure, and has no channel but SDP's (Linux
+  `hci_conn_check_link_mode`).
   Both roles refuse a peer key that is not on P-256 (0x08) or repeats
   their own X coordinate (DHKey Check Failed, 0x0B; not with the debug
   key pair of §2.3.5.6.1, `use_debug_key`) before they answer it, and note
   in `debug_key` that one of the two keys is of that pair. A session
   overwrites its keys when it ends.
 - **Bonding** (`bond_store` + pump SMP session): both roles negotiate
-  bonding (both Bonding_Flags == 01) and Phase 3 key distribution
-  (§3.6.1: IdKey + Sign, negotiated as the intersection of the two
+  bonding (the bonding bit of both) and Phase 3 key distribution
+  (§3.6.1: EncKey, IdKey and Sign, negotiated as the intersection of the two
   sides' distribution bytes, which is what the response names;
-  EncKey ignored for LE Secure Connections, LinkKey out of scope;
+  EncKey ignored for LE Secure Connections; LinkKey, offered with Simple
+  Pairing and Secure Connections on, has such a pairing give the BR/EDR link
+  key as well (`smp_cross_transport.rs`, §2.4.2.4: `h6`, or `h7` when both
+  sides set CT2), which is reported with NEW_LINK_KEY and held like one of a
+  BR/EDR pairing;
+  the other way round, a BR/EDR link with a new key and AES-CCM has its
+  central exchange features and identities on the channel 0x0007
+  (`smp_bredr.rs`, `pump_bredr_smp.rs`, Linux `bredr_pairing`), where both
+  derive the LE long term key from the link key;
+  the central is the side that made the link until the two switch roles
+  (Role Change, Linux `hci_role_change_evt`). This side asks for the
+  central's role of a link that comes in when a listener or HCISETLINKMODE
+  wants it and the controller switches roles (`pump_role.rs`,
+  `hci_conn_request_evt`), and RFCOMM asks for it on a link that is up
+  (`hci_conn_switch_role`);
   `KeyOffer` says what a side offers and asks for). After authentication every
   session, bonding or not, parks at AuthComplete until the link is
   encrypted — distribution PDUs are only legal on an encrypted
   link (§3.6.4–§3.6.6) — then the Peripheral distributes first, then the
-  Central, in IRK / identity-address / CSRK order. A completed
-  bonded pairing persists in the per-controller `BondStore`
+  Central, in LTK / EDIV and Rand / IRK / identity-address / CSRK order. A
+  completed
+  pairing persists in the per-controller `BondStore`
   (the peer's identity address + LTK, its size and the side of a link it
-  is for (`KeyRole`: both for SC, one for a loaded legacy key) + EDIV/Rand,
-  both zero for SC, + peer IRK / identity address / CSRK). The store holds
-  as many keys as one LOAD_LONG_TERM_KEYS carries; when it is full a new
-  peer's bonding is refused and no other bond goes. LE LTK Requests are
+  is for (`KeyRole`: both for SC, one for a legacy key) + EDIV/Rand,
+  both zero for SC, + peer IRK / identity address / CSRK). The key of a
+  pairing without bonding is held in the same way until it is replaced or
+  removed, but is in no sealed image. As in Linux only the keys of one load
+  command are limited. LE LTK Requests are
   answered from the in-progress AuthComplete session first, then from the
   store on exact peer + EDIV/Rand match, else negative-replied. The pump
   exposes `smp_initiate_pairing` (application trigger, IO
