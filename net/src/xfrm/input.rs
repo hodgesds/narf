@@ -123,7 +123,7 @@ pub fn current() -> SecPath {
     unsafe { *p }
 }
 
-fn set_verified(n: usize) {
+pub(super) fn set_verified(n: usize) {
     let cpu = current_cpu().min(MAX_CPUS - 1);
     let p = CURRENT[cpu].load(Ordering::Relaxed);
     if !p.is_null() {
@@ -194,7 +194,7 @@ pub(crate) fn local_deliver4(
 
 /// `net.ipv4.conf.{all,<dev>}.disable_policy`: packets that `iface` gets meet no policy.
 /// `lo` has it from the start.
-fn disables_policy4(net_ns_id: u64, iface: &str) -> bool {
+pub(super) fn disables_policy4(net_ns_id: u64, iface: &str) -> bool {
     use narf_lib::sysctl::ipv4_conf::{either_in, Key};
     either_in(net_ns_id, iface, Key::NoPolicy)
 }
@@ -809,7 +809,7 @@ pub(crate) fn policy_check_pkt(n: &NetXfrm, dir: u8, pkt: &[u8], family: u16, if
 /// The interface ID of the inbound check (`xfrm_if_cb->decode_session`):
 /// an xfrm interface's for a packet with a security path received on it,
 /// else 0.
-fn decode_if_id(iface: &str) -> u32 {
+pub(super) fn decode_if_id(iface: &str) -> u32 {
     let sp = current();
     sp.entries()
         .last()

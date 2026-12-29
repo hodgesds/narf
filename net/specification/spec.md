@@ -3460,7 +3460,12 @@ encapsulations).
   `dispatch_l4` (`input::dispatch6`), and IPv6 UDP, ICMPv6 and TCP
   transmit (`output::local_out6` / `local_out`). Decapsulated packets
   re-enter IPv4/IPv6 receive with a per-CPU security path, which the
-  inbound policy check reads. A forwarded IPv4 tunnel packet with DF
+  inbound policy check reads. A raw socket gets a packet, an ICMPv6 message
+  too, only if the inbound policy lets it in for that socket (`raw::lets_in4`,
+  `raw::lets_in6`; `raw_rcv`, `rawv6_rcv`): its own policy if it has one that
+  the packet matches, else the policies of the namespace. One that is not let in
+  counts as dropped by the socket. A default action of block (`setdefault`)
+  holds without any policy beside it. A forwarded IPv4 tunnel packet with DF
   that no longer fits gets ICMP fragmentation-needed.
 - **ESP-in-TCP** (`espintcp.rs`, `espintcp.c`, RFC 8229). A kernel-TCP
   connection becomes a stream of 2-byte-length-prefixed messages with

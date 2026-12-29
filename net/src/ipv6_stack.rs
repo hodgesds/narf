@@ -3319,7 +3319,7 @@ struct Icmp6ErrorCtx<'a> {
 
 /// `ip6_protocol_deliver_rcu` for the packet of `err_ctx`, whose headers up to `at` are done
 /// with.
-fn dispatch_l4(net_ns_id: u64, iface: &str, at: usize, err_ctx: Icmp6ErrorCtx<'_>) -> bool {
+fn dispatch_l4(net_ns_id: u64, iface: &str, at: usize, mut err_ctx: Icmp6ErrorCtx<'_>) -> bool {
     let csum_unnecessary = err_ctx.csum_unnecessary;
     let whole = err_ctx.invoking;
     let Ok(ip) = Ipv6Header::decode(whole) else {
@@ -3339,8 +3339,12 @@ fn dispatch_l4(net_ns_id: u64, iface: &str, at: usize, err_ctx: Icmp6ErrorCtx<'_
         crate::rx_headers::RxHeadersScope::enter(headers)
     });
     // `raw6_local_deliver`, before the transport looks at it.
-    let raw = proto != NEXT_HEADER_ICMPV6
-        && crate::ipv6::raw::deliver(&crate::ipv6::raw::Received {
+    let raw = match proto {
+        NEXT_HEADER_ICMPV6 => {
+            raw_icmp6(net_ns_id, iface, &ip, l4, &mut err_ctx);
+            false
+        }
+        _ => crate::ipv6::raw::deliver(&crate::ipv6::raw::Received {
             net_ns_id,
             iface,
             source: src_ip,
@@ -3349,7 +3353,8 @@ fn dispatch_l4(net_ns_id: u64, iface: &str, at: usize, err_ctx: Icmp6ErrorCtx<'_
             hop_limit: ip.hop_limit,
             traffic_class: ip.traffic_class,
             body: l4,
-        });
+        }),
+    };
     // IPsec: ESP / AH / ESP-in-UDP, and the inbound policy check.
     if crate::xfrm::active() {
         let packet = err_ctx.invoking;
@@ -3411,6 +3416,44 @@ fn dispatch_l4(net_ns_id: u64, iface: &str, at: usize, err_ctx: Icmp6ErrorCtx<'_
             answer_error(net_ns_id, iface, err_ctx.l2_dst, kind, &sent, err_ctx.mark);
             false
         }
+    }
+}
+
+/// `raw6_local_deliver` for an ICMPv6 message: the raw sockets of the namespace of `iface` get
+/// it whatever the host does about it. They learn the ingress device and hop limit
+/// (`inet6_iif(skb)`, `ipv6_hdr(skb)->hop_limit`). That the checksum is right is noted in
+/// `ctx`, so that it is looked at once.
+#[inline(never)]
+fn raw_icmp6(
+    net_ns_id: u64,
+    iface: &str,
+    ip: &Ipv6Header,
+    message: &[u8],
+    ctx: &mut Icmp6ErrorCtx<'_>,
+) {
+    if Icmpv6Header::decode(message).is_none() {
+        return;
+    }
+    let is_right = ctx.csum_unnecessary
+        || pseudo_checksum(ip.src_ip, ip.dst_ip, NEXT_HEADER_ICMPV6, message) == 0;
+    ctx.csum_unnecessary = is_right;
+    let arrived = arrived_icmp6(net_ns_id, iface, ctx.invoking, ip);
+    icmp6_sock::deliver_raw(net_ns_id, &arrived, message, is_right);
+}
+
+/// What sockets are told of an ICMPv6 message in `packet`, whose header is `ip`.
+fn arrived_icmp6(
+    net_ns_id: u64,
+    iface: &str,
+    packet: &[u8],
+    ip: &Ipv6Header,
+) -> icmp6_sock::Icmp6Rx {
+    icmp6_sock::Icmp6Rx {
+        ifindex: crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0),
+        hop_limit: ip.hop_limit,
+        flowinfo: flowinfo_of(packet),
+        hwtstamp_ns: crate::sock_tstamp::current_rx_hwtstamp(),
+        ..icmp6_sock::Icmp6Rx::between(ip.src_ip, ip.dst_ip)
     }
 }
 
@@ -3543,12 +3586,10 @@ fn handle_icmp6(
     // through a router, so its sender is not on this link (RFC 4861 §6.1,
     // §7.1, §8.1), and it is never fragmented (RFC 6980 §5), unless
     // `suppress_frag_ndisc` is off. The raw sockets
-    // that read router messages see them even so (`raw6_local_deliver`) and
+    // that read router messages got them even so (`raw_icmp6`) and
     // check the hop limit themselves.
     let from_link = hop_limit == ICMPV6_ND_HOP_LIMIT
         && !(ctx.fragmented && device_in(net_ns_id, iface, Key::SuppressFragNdisc) != 0);
-    // Raw ICMPv6 sockets learn the ingress device and hop limit
-    // (`inet6_iif(skb)`, `ipv6_hdr(skb)->hop_limit`).
     let ifindex = crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0);
     let counters = mib::of(net_ns_id, iface);
     counters.icmp(Icmp6::InMsgs);
@@ -3558,13 +3599,6 @@ fn handle_icmp6(
             counters.icmp(Icmp6::InErrors);
             return false;
         }
-    };
-    let arrived = || icmp6_sock::Icmp6Rx {
-        ifindex,
-        hop_limit,
-        flowinfo: flowinfo_of(ctx.invoking),
-        hwtstamp_ns: crate::sock_tstamp::current_rx_hwtstamp(),
-        ..icmp6_sock::Icmp6Rx::between(src_ip, dst_ip)
     };
     // Validate the upper-layer checksum (`icmpv6_rcv` →
     // `skb_checksum_validate`: skipped under `CHECKSUM_UNNECESSARY`).
@@ -3580,13 +3614,14 @@ fn handle_icmp6(
         // (return true) so raw-socket consumers don't re-process the bytes.
         counters.icmp(Icmp6::InCsumErrors);
         counters.icmp(Icmp6::InErrors);
-        icmp6_sock::deliver_damaged(net_ns_id, &arrived(), body);
         return true;
     }
     counters.icmp_message(hdr.typ, false);
-    // `rawv6_local_deliver`, to the sockets of the arrival device's namespace, before and
-    // whatever the host does about the message; an Echo Reply goes to its ping socket too.
-    icmp6_sock::deliver(net_ns_id, &arrived(), body);
+    // `ping_rcv`: an Echo Reply goes to its ping socket.
+    if let Ok(ip) = Ipv6Header::decode(ctx.invoking) {
+        let arrived = arrived_icmp6(net_ns_id, iface, ctx.invoking, &ip);
+        crate::ipv6::echo::received(net_ns_id, &arrived, body);
+    }
     match hdr.typ {
         ICMPV6_DESTINATION_UNREACHABLE | ICMPV6_TIME_EXCEEDED | ICMPV6_PARAMETER_PROBLEM => {
             let segment = quoted_segment6(body).filter(|(local, peer, _)| {

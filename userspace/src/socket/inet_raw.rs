@@ -250,6 +250,11 @@ fn receive(ns: u64, device: &str, eth: &EthHeader, bytes: &[u8], alert: bool) ->
             socket.count_drop();
             continue;
         }
+        // `raw_rcv`.
+        if !narf_net::xfrm::raw::lets_in4(&socket.xfrm_weak(), ns, device, bytes) {
+            socket.count_drop();
+            continue;
+        }
         let kept = if let Some(filter) = filter {
             let Some((frame, dev)) = filter_packet.get_or_insert_with(|| {
                 let snapshot = narf_net::iface::lookup_in(ns, device)?;

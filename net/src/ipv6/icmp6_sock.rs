@@ -20,7 +20,7 @@ extern crate alloc;
 
 use crate::tcb_map::TcbMap;
 use alloc::collections::VecDeque;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -29,6 +29,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::pkt_ipv6::{Icmpv6Header, ICMPV6_ECHO_REPLY, ICMPV6_ECHO_REQUEST, NEXT_HEADER_ICMPV6};
 use crate::rx_headers::RxHeaders;
+use crate::xfrm::sock::XfrmSock;
 
 /// One inbound ICMPv6 message captured by a raw socket.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -169,6 +170,8 @@ struct Sock {
     sk_filter: Option<crate::raw_sock::SkFilter>,
     /// `raw6_sk(sk)->checksum`: a message with a wrong checksum is not for it.
     checks: bool,
+    /// The socket as IPsec knows it, once it has a policy of its own.
+    owner: Option<Weak<dyn XfrmSock>>,
     readiness: Arc<Readiness>,
 }
 
@@ -230,6 +233,7 @@ pub fn open_in(net_ns_id: u64, echo_id: u16) -> u32 {
         place: Raw6Place::default(),
         sk_filter: None,
         checks: true,
+        owner: None,
         readiness: Arc::new(Readiness::new(crate::raw_sock::POLL_OUT)),
     };
     SOCKS.lock().insert(id, Arc::new(IrqSafeSpinLock::new(s)));
@@ -345,6 +349,15 @@ pub fn set_checks(id: u32, checks: bool) {
     }
 }
 
+/// The socket has a policy for IPsec of its own from now on (`IPV6_XFRM_POLICY`), which is kept
+/// under `owner`.
+pub fn set_owner(id: u32, owner: Weak<dyn XfrmSock>) {
+    let sock = SOCKS.lock().get(&id).cloned();
+    if let Some(sock) = sock {
+        let _before = sock.lock().owner.replace(owner);
+    }
+}
+
 /// Close a socket; drop its queue.
 pub fn close(id: u32) -> bool {
     SOCKS.lock().remove(&id).is_some()
@@ -432,8 +445,14 @@ pub fn deliver(net_ns_id: u64, rx: &Icmp6Rx, body: &[u8]) {
 /// The same for a message whose checksum is wrong, which only raw sockets without
 /// `IPV6_CHECKSUM` get (`rawv6_rcv`).
 pub fn deliver_damaged(net_ns_id: u64, rx: &Icmp6Rx, body: &[u8]) {
+    deliver_raw(net_ns_id, rx, body, false);
+}
+
+/// `raw6_local_deliver`: give the ICMPv6 message `body` to the raw sockets alone.
+/// `sum_is_right` says whether it has the checksum that it should have.
+pub(crate) fn deliver_raw(net_ns_id: u64, rx: &Icmp6Rx, body: &[u8], sum_is_right: bool) {
     if let [typ, code, ..] = *body {
-        deliver_as(net_ns_id, rx, (typ, code), body, false);
+        deliver_as(net_ns_id, rx, (typ, code), body, sum_is_right);
     }
 }
 
@@ -460,6 +479,21 @@ fn deliver_as(
         headers: crate::rx_headers::current(),
         dropcount: 0,
     };
+    // Only the policy check asks for the name of the device.
+    let device = crate::xfrm::active()
+        .then(|| crate::iface::by_index_in(net_ns_id, rx.ifindex))
+        .flatten()
+        .map(|device| device.name);
+    let packet = super::raw::Received {
+        net_ns_id,
+        iface: device.as_deref().unwrap_or_default(),
+        source: rx.src,
+        destination: rx.dst,
+        protocol: NEXT_HEADER_ICMPV6,
+        hop_limit: rx.hop_limit,
+        traffic_class: (rx.flowinfo >> 20) as u8,
+        body,
+    };
     for arc in &socks {
         let mut g = arc.lock();
         // `net_eq(net, sock_net(sk))`.
@@ -479,6 +513,11 @@ fn deliver_as(
             if id != g.echo_id {
                 continue;
             }
+        }
+        // `rawv6_rcv`.
+        if !crate::xfrm::raw::lets_in6(g.owner.as_ref(), &packet) {
+            g.count_drop();
+            continue;
         }
         // `rawv6_rcv_skb`.
         if g.checks && !sum_is_right {

@@ -430,6 +430,11 @@ pub(super) fn deliver(packet: &Received<'_>) -> bool {
             socket.count_drop();
             continue;
         }
+        // `rawv6_rcv`.
+        if !narf_net::xfrm::raw::lets_in6(Some(&socket.xfrm_weak()), packet) {
+            socket.count_drop();
+            continue;
+        }
         // `rawv6_rcv_skb`: a socket that has a checksum gets no packet with a wrong one.
         let ends = (packet.source, packet.destination);
         if checksum && raw6_options::checksum_of(ends, packet.protocol, packet.body) != 0 {

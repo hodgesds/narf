@@ -135,6 +135,69 @@ fn a_raw_socket_tells_what_it_dropped() -> TestResult {
 }
 kernel_test_in!("userspace/socket-raw", a_raw_socket_tells_what_it_dropped);
 
+/// A policy for IPsec that lets nothing of `family` in.
+fn refusal(family: u16) -> Vec<u8> {
+    use narf_net::xfrm::uapi::{Selector, UserpolicyInfo, USERPOLICY_INFO_LEN, XFRM_POLICY_BLOCK};
+    let policy = UserpolicyInfo {
+        sel: Selector {
+            family,
+            ..Default::default()
+        },
+        action: XFRM_POLICY_BLOCK,
+        ..Default::default()
+    };
+    let mut bytes = alloc::vec![0; USERPOLICY_INFO_LEN];
+    policy.write(&mut bytes);
+    bytes
+}
+
+/// `raw_rcv`, `rawv6_rcv`: a packet that the policy of a raw socket does not let in is one that
+/// was dropped. Without the policy the socket gets it.
+fn a_packet_that_the_policy_refuses_is_a_drop() -> TestResult {
+    use narf_net::xfrm::sock::{IPV6_XFRM_POLICY, IP_XFRM_POLICY};
+    let kinds: [(u16, u32, i32, fn(u64)); 3] = [
+        (AF_INET, PROTOCOL.into(), IP_XFRM_POLICY, packet_of_ipv4),
+        (AF_INET6, PROTOCOL.into(), IPV6_XFRM_POLICY, packet_of_ipv6),
+        (
+            AF_INET6,
+            IPPROTO_ICMPV6,
+            IPV6_XFRM_POLICY,
+            message_of_icmpv6,
+        ),
+    ];
+    for (domain, protocol, option, arrives) in kinds {
+        let socket = SocketFile::with_protocol(domain, SOCK_RAW, protocol);
+        let ns = socket.net_ns_id();
+        let receives = || {
+            let mut buf = [0; 64];
+            let received = socket.dispatch_op(SocketOp::Recv {
+                buf: &mut buf,
+                flags: 0,
+            });
+            matches!(received, SocketOpResult::Received { .. })
+        };
+        if socket.set_xfrm_policy(option, Some(&refusal(domain))) != Ok(()) {
+            return TestResult::Fail("a raw socket takes no policy");
+        }
+        arrives(ns);
+        if drops_in_proc(&socket, ns) != Some(1) || receives() {
+            return TestResult::Fail("a raw socket gets what its policy refuses");
+        }
+        if socket.set_xfrm_policy(option, None) != Ok(()) {
+            return TestResult::Fail("a raw socket keeps its policy");
+        }
+        arrives(ns);
+        if drops_in_proc(&socket, ns) != Some(1) || !receives() {
+            return TestResult::Fail("a raw socket without a policy does not get a packet");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "userspace/socket-raw",
+    a_packet_that_the_policy_refuses_is_a_drop
+);
+
 /// `rawv6_rcv_skb`: a message with a wrong checksum is one that was dropped, but not for a
 /// socket that has no checksum.
 fn a_wrong_checksum_is_a_drop() -> TestResult {

@@ -33,7 +33,7 @@ pub fn supported(icmp_type: u8, icmp_code: u8) -> bool {
 }
 
 /// `ping_rcv`: queue the message on the ping socket with its identifier, if it is a reply.
-pub(super) fn received(net_ns_id: u64, rx: &Icmp6Rx, message: &[u8]) {
+pub(crate) fn received(net_ns_id: u64, rx: &Icmp6Rx, message: &[u8]) {
     let [ICMPV6_ECHO_REPLY | EXT_ECHO_REPLY, _, _, _, high, low, _, _, ..] = message else {
         return;
     };
