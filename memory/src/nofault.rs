@@ -146,7 +146,7 @@ impl<'a> NofaultReader<'a> {
 
     /// Whether the kernel's own read of the user address would be allowed.
     fn admits(&self, perms: RegionPerms) -> bool {
-        if perms.contains(RegionPerms::STACK_GUARD) || super::remote_access::is_pfn_mapping(perms) {
+        if super::remote_access::is_pfn_mapping(perms) {
             return false;
         }
         // A present x86 page is readable whatever else it allows; a protection

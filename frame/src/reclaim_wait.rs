@@ -2,27 +2,35 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! Allocation-free backpressure for anonymous user demand faults.
+//! What a task does whose user memory was refused: reclaim, then wait.
 //!
 //! `memory` reports reserve pressure only after retiring its page claim and
-//! dropping allocator/address-space locks. A stackful fault handler can then
-//! install its existing executor waker here and switch out until kswapd makes
-//! (or finishes attempting) progress. A page fault must never grow a
+//! dropping allocator/address-space locks. The task then takes some pages back
+//! itself ([`narf_memory::direct_reclaim`]) and tries again. When that frees
+//! nothing, and every other time in any case, it installs its executor waker here
+//! and switches out until kswapd makes (or finishes attempting) progress: so it
+//! gives up the CPU, and kswapd sees a waiter, without which it asks for no OOM
+//! kill. A page fault must never grow a
 //! collection or allocate while handling a trap, so each waiting fault links
 //! an entry from its own kernel stack into its node's wait queue, as Linux's
 //! `reclaim_throttle` sleeps on `pgdat->reclaim_wait` with an on-stack entry:
 //! the queue has no capacity, and every fault the scheduler admitted can park.
 
 use core::cell::{Cell, UnsafeCell};
+use core::fmt::Write as _;
 use core::pin::Pin;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use core::task::Waker;
 
 use narf_lib::intrusive::{IntrusiveList, Node};
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_memory::reclaim::{Constraint, ReclaimTicket};
+use narf_memory::direct_reclaim::{direct_reclaim, Caller, InPlaceFor};
+use narf_memory::oom::Relief;
+use narf_memory::reclaim::{Constraint, ReclaimTicket, RoomFor};
 use narf_memory::{AddressSpace, AddressSpaceError, VirtAddr, FRAME_MAX_NUMA_NODES};
+use narf_scheduler::domain_scope::KernelWorkScope;
+use narf_time::hrtimer::{hrtimer_start_range_ns, ClockId, HrTimer, HrtimerMode, HrtimerRestart};
 
 static RECLAIM_COMPLETED: [AtomicU32; FRAME_MAX_NUMA_NODES] =
     [const { AtomicU32::new(0) }; FRAME_MAX_NUMA_NODES];
@@ -32,6 +40,14 @@ static RECLAIM_COMPLETED: [AtomicU32; FRAME_MAX_NUMA_NODES] =
 /// of memory neither a system call nor a page fault has such a bound.
 const MAX_RECLAIM_RETRIES: usize = 16;
 
+/// The least of its stack that a task must have left to reclaim itself: pages may go
+/// through several block devices, one above the other. With less it waits for kswapd.
+const RECLAIM_STACK: usize = narf_scheduler::stackful::DEFAULT_KERNEL_STACK_BYTES / 2;
+
+/// The same for clean cache that an allocation of the kernel takes back in place, which
+/// writes nothing.
+const IN_PLACE_STACK: usize = narf_scheduler::stackful::DEFAULT_KERNEL_STACK_BYTES / 4;
+
 /// Wakers a completion takes out of a queue per pass. They are woken after
 /// the queue lock drops; the pass repeats until no matching entry is left
 /// unwoken, so this bounds lock hold time, not the number of waiters.
@@ -39,12 +55,19 @@ const WAKE_BATCH: usize = 16;
 
 struct Waiter {
     ticket: ReclaimTicket,
+    /// The task that waits.
+    task: u64,
     /// Read only under the node queue lock.
     waker: UnsafeCell<Option<Waker>>,
     /// The completed sequence whose pass last took this entry's waker, so a
     /// completion that wakes in batches visits each entry once.
     woken_for: Cell<u32>,
+    /// When it is woken in any case (`monotonic_ns`), [`NO_END`] for not at all.
+    until: u64,
 }
+
+/// A wait that ends with the cycle of its ticket alone.
+const NO_END: u64 = u64::MAX;
 
 /// Per-node queues of parked faults.
 static RECLAIM_WAITERS: [IrqSafeSpinLock<IntrusiveList<Waiter>>; FRAME_MAX_NUMA_NODES] =
@@ -59,15 +82,37 @@ struct ReclaimWaiter {
 }
 
 impl ReclaimWaiter {
+    #[cfg(feature = "kernel-test")]
     fn new(ticket: ReclaimTicket, waker: Waker) -> Self {
+        Self::until(ticket, waker, NO_END)
+    }
+
+    fn until(ticket: ReclaimTicket, waker: Waker, until: u64) -> Self {
         Self {
             entry: Node::new(Waiter {
                 ticket,
+                task: narf_scheduler::current_task_id().raw(),
                 waker: UnsafeCell::new(Some(waker)),
                 woken_for: Cell::new(0),
+                until,
             }),
             linked: Cell::new(None),
         }
+    }
+
+    /// Whether the wait is over at `now` for a task that something woke. A pause goes on
+    /// until its time, or until those that end it took its waker: the wake can be from
+    /// before it. Whoever waits for a cycle alone looks for itself, at a signal too.
+    fn is_over(&self, now: u64) -> bool {
+        let waiter = &self.entry.value;
+        if waiter.until == NO_END || waiter.until <= now || ticket_completed(waiter.ticket) {
+            return true;
+        }
+        self.linked.get().is_none_or(|node| {
+            let _queue = RECLAIM_WAITERS[node].lock();
+            // SAFETY: the waker cell is read only under this lock.
+            unsafe { (*waiter.waker.get()).is_none() }
+        })
     }
 
     /// Unlink the entry, if linked; its waker drops after the queue lock.
@@ -162,6 +207,27 @@ pub(crate) fn shortage_of_waiters(
     None
 }
 
+/// The first task that waits in `ticket`'s cycle for memory of the nodes of `constraint`:
+/// [`shortage_of_waiters`] has found that they are short of it.
+#[allow(dead_code)] // As above.
+pub(crate) fn waiter_for(ticket: ReclaimTicket, constraint: Constraint) -> Option<u64> {
+    let queue = RECLAIM_WAITERS.get(ticket.node)?.lock();
+    let mut cursor = queue.front();
+    while let Some(entry) = cursor {
+        // SAFETY: as in `shortage_of_waiters`.
+        let (waiting, task) = unsafe { (entry.as_ref().value.ticket, entry.as_ref().value.task) };
+        if !waiting.memcg
+            && waiting.constraint == constraint
+            && sequence_reached(ticket.sequence, waiting.sequence)
+        {
+            return Some(task);
+        }
+        // SAFETY: as above.
+        cursor = unsafe { queue.next(entry) };
+    }
+    None
+}
+
 fn ticket_completed(ticket: ReclaimTicket) -> bool {
     RECLAIM_COMPLETED.get(ticket.node).is_some_and(|completed| {
         sequence_reached(completed.load(Ordering::SeqCst), ticket.sequence)
@@ -188,8 +254,10 @@ fn register_waiter(mut waiter: Pin<&mut ReclaimWaiter>) -> RegisterResult<'_> {
     // or completion follows this load and kswapd's subsequent scan sees
     // the linked entry. There is no scan-before-link + stale-load gap, and
     // an unrelated older cycle cannot satisfy this ticket.
+    // A pause is not cut short by pages that are free: they were not what its task needs.
+    let is_pause = registration.waiter.entry.value.until != NO_END;
     if ticket_completed(ticket)
-        || (!ticket.memcg && narf_memory::reclaim::node_above_high(ticket.node))
+        || (!is_pause && !ticket.memcg && narf_memory::reclaim::node_above_high(ticket.node))
     {
         // The cycle finished, or a free already lifted the node
         // above its high watermark and the crossing wake drained
@@ -273,52 +341,104 @@ pub(crate) fn wake_waiters_above_high() {
     while nodes != 0 {
         let node = nodes.trailing_zeros() as usize;
         nodes &= nodes - 1;
-        let Some(queue) = RECLAIM_WAITERS.get(node) else {
-            continue;
-        };
-        // One pass over the queue per batch round; entries stay
-        // linked (owners unlink on resume), and a woken entry's
-        // waker is taken so a second round cannot wake it again
-        // for the same crossing. The owner re-registers a fresh
-        // entry if it parks again.
-        loop {
-            let mut batch: [Option<Waker>; WAKE_BATCH] = [const { None }; WAKE_BATCH];
-            let mut taken = 0;
-            let mut more = false;
-            {
-                let queue = queue.lock();
-                let mut cursor = queue.front();
-                while let Some(entry) = cursor {
-                    // SAFETY: linked into this queue, whose lock is held.
-                    let waiter = unsafe { &entry.as_ref().value };
-                    // SAFETY: as above.
-                    cursor = unsafe { queue.next(entry) };
-                    if waiter.ticket.memcg {
-                        continue;
-                    }
-                    // SAFETY: the waker cell is read only under this lock.
-                    let waker = unsafe { &*waiter.waker.get() };
-                    if waker.is_none() {
-                        continue;
-                    }
-                    if taken == WAKE_BATCH {
-                        more = true;
-                        break;
-                    }
-                    // SAFETY: as above; taking it marks this entry
-                    // woken for this crossing.
-                    batch[taken] = unsafe { (*waiter.waker.get()).take() };
-                    taken += 1;
+        wake_those(node, |waiter| !waiter.ticket.memcg);
+    }
+}
+
+/// Wake each waiter of `node` once that `wanted` names. The entries stay
+/// linked (owners unlink on resume), and a woken entry's
+/// waker is taken so a second round cannot wake it again
+/// for the same reason. The owner re-registers a fresh
+/// entry if it parks again.
+fn wake_those(node: usize, wanted: impl Fn(&Waiter) -> bool) {
+    let Some(queue) = RECLAIM_WAITERS.get(node) else {
+        return;
+    };
+    // One pass over the queue per batch round.
+    loop {
+        let mut batch: [Option<Waker>; WAKE_BATCH] = [const { None }; WAKE_BATCH];
+        let mut taken = 0;
+        let mut more = false;
+        {
+            let queue = queue.lock();
+            let mut cursor = queue.front();
+            while let Some(entry) = cursor {
+                // SAFETY: linked into this queue, whose lock is held.
+                let waiter = unsafe { &entry.as_ref().value };
+                // SAFETY: as above.
+                cursor = unsafe { queue.next(entry) };
+                // SAFETY: the waker cell is read only under this lock.
+                let waker = unsafe { &*waiter.waker.get() };
+                if waker.is_none() || !wanted(waiter) {
+                    continue;
                 }
-            }
-            for waker in batch.iter_mut().take(taken).filter_map(Option::take) {
-                waker.wake();
-            }
-            if !more {
-                break;
+                if taken == WAKE_BATCH {
+                    more = true;
+                    break;
+                }
+                // SAFETY: as above; taking it marks this entry
+                // woken.
+                batch[taken] = unsafe { (*waiter.waker.get()).take() };
+                taken += 1;
             }
         }
+        for waker in batch.iter_mut().take(taken).filter_map(Option::take) {
+            waker.wake();
+        }
+        if !more {
+            break;
+        }
     }
+}
+
+/// How often the ends of the pauses on a node are looked at while there are any.
+const PAUSE_TICK_NS: u64 = 1_000_000;
+
+/// Ends the pauses of [`pause`] on each node whose kswapd is not done by then (the
+/// timeout of `reclaim_throttle`). A static, since a timer of the task's own would have
+/// to be allocated.
+static PAUSE_ENDS: [HrTimer; FRAME_MAX_NUMA_NODES] =
+    [const { HrTimer::new(end_pauses, ClockId::Monotonic, HrtimerMode::REL_HARD) };
+        FRAME_MAX_NUMA_NODES];
+
+/// Whoever links a pause calls this after that: either the callback that runs sees the
+/// entry, or its timer is off the queue by now and is started again.
+fn start_pause_timer(node: usize) {
+    if let Some(timer) = PAUSE_ENDS.get(node).filter(|timer| !timer.is_queued()) {
+        // SAFETY: a static.
+        unsafe { hrtimer_start_range_ns(timer, PAUSE_TICK_NS, 0, HrtimerMode::REL_HARD) };
+    }
+}
+
+fn end_pauses(timer: &HrTimer) -> HrtimerRestart {
+    if let Some(node) = PAUSE_ENDS
+        .iter()
+        .position(|other| core::ptr::eq(other, timer))
+    {
+        let now = narf_time::monotonic_ns();
+        wake_those(node, |waiter| waiter.until <= now);
+        if has_pauses(node) {
+            start_pause_timer(node);
+        }
+    }
+    HrtimerRestart::NoRestart
+}
+
+/// Whether anybody waits on `node` who is to be woken at some time.
+fn has_pauses(node: usize) -> bool {
+    let queue = RECLAIM_WAITERS[node].lock();
+    let mut cursor = queue.front();
+    while let Some(entry) = cursor {
+        // SAFETY: linked into this queue, whose lock is held.
+        let waiter = unsafe { &entry.as_ref().value };
+        // SAFETY: the waker cell is read only under this lock.
+        if waiter.until != NO_END && unsafe { (*waiter.waker.get()).is_some() } {
+            return true;
+        }
+        // SAFETY: as above.
+        cursor = unsafe { queue.next(entry) };
+    }
+    false
 }
 
 /// Whether the caller may sleep. A BPF program's load from a user buffer and an
@@ -332,6 +452,12 @@ fn may_sleep() -> bool {
 /// Park the current stackful task until reclaim advances. `false` is the safe
 /// fallback outside stackful execution, and where the caller may not sleep.
 fn park_until_reclaim(ticket: ReclaimTicket) -> bool {
+    park(ticket, NO_END)
+}
+
+/// [`park_until_reclaim`], until `until` at the latest. With such an end `false` also says
+/// that the cycle was over before the task slept.
+fn park(ticket: ReclaimTicket, until: u64) -> bool {
     if !may_sleep() {
         return false;
     }
@@ -341,11 +467,14 @@ fn park_until_reclaim(ticket: ReclaimTicket) -> bool {
     if ticket.node >= FRAME_MAX_NUMA_NODES {
         return false;
     }
-    let mut waiter = core::pin::pin!(ReclaimWaiter::new(ticket, waker));
+    let mut waiter = core::pin::pin!(ReclaimWaiter::until(ticket, waker, until));
     let registered = register_waiter(waiter.as_mut());
     match registered {
-        RegisterResult::RetryNow => true,
+        RegisterResult::RetryNow => until == NO_END,
         RegisterResult::Armed(registration) => {
+            if until != NO_END {
+                start_pause_timer(ticket.node);
+            }
             // SAFETY: `detach_raw` unlinks exactly this pinned entry and does
             // not block; the scheduler calls it only once this task has
             // stopped for good, while its stack (and so `waiter`) is mapped.
@@ -362,16 +491,242 @@ fn park_until_reclaim(ticket: ReclaimTicket) -> bool {
             // The allocation path already cancelled its demand ticket and
             // returned through every address-space/allocator lock. The active
             // mempolicy slot is also cleared by `try_demand_page` below.
-            // SAFETY: current_stackful_waker proved a live stackful task on
-            // this CPU; yielding from its kernel trap continuation is the same
-            // scheduler boundary used by blocking syscalls.
-            unsafe { narf_scheduler::stackful::yield_current_stackful() };
+            loop {
+                // SAFETY: current_stackful_waker proved a live stackful task on
+                // this CPU; yielding from its kernel trap continuation is the same
+                // scheduler boundary used by blocking syscalls.
+                unsafe { narf_scheduler::stackful::yield_current_stackful() };
+                // The task may have been woken before it slept, as by the pause before
+                // this one.
+                if registration.waiter.is_over(narf_time::monotonic_ns()) {
+                    break;
+                }
+            }
             drop(stall);
             drop(record);
             drop(registration);
             true
         }
     }
+}
+
+/// What is left of the stack of the current task; 0 for one without its own.
+fn stack_left() -> usize {
+    let marker = 0u8;
+    let here = core::ptr::from_ref(&marker) as usize;
+    match narf_scheduler::stackful::current_stack_range() {
+        Some((bottom, top)) if (bottom..top).contains(&here) => here - bottom,
+        _ => 0,
+    }
+}
+
+/// Run `reclaim`, with which an allocation of the kernel takes clean cache back in place, if
+/// its caller may sleep, and a task with a stack of its own has enough of it left. How much
+/// there is of another stack is not known, which will not do for the heap: that is asked at
+/// any depth.
+///
+/// The caches belong to whoever mounted a filesystem, and the caller can be in the domain of
+/// a driver, which does not reach what others allocated.
+pub(crate) fn reclaim_in_place(what: InPlaceFor, reclaim: &mut dyn FnMut()) {
+    let has_stack = match narf_scheduler::stackful::current_stack_range() {
+        Some(_) if what == InPlaceFor::Unmapping => stack_left() >= RECLAIM_STACK,
+        Some(_) => stack_left() >= IN_PLACE_STACK,
+        None => what == InPlaceFor::Pages,
+    };
+    if may_sleep() && has_stack {
+        let _kernel = KernelWorkScope::enter();
+        reclaim();
+    }
+}
+
+/// Run `f`, which reclaims for a caller that may sleep and so depends on no state of its
+/// CPU, as the kernel and with interrupts on. The page fault can be one of a system call
+/// that copies, and so of a driver in its own domain, with whose rights the memory of
+/// others cannot be reached.
+///
+/// A page fault begins with interrupts off, and Linux turns them on for the rest
+/// of it too: other CPUs wait for this one to invalidate its translations. On aarch64
+/// the hardware does that, and `f` does not swap, so there they stay as they are.
+fn as_the_kernel<R>(f: impl FnOnce() -> R) -> R {
+    let masked = cfg!(target_arch = "x86_64") && !narf_arch::interrupts_enabled();
+    if masked {
+        // SAFETY: as [`park_until_reclaim`], which lets interrupts in on this CPU while
+        // the task is switched out: the trap frame is on the task's own stack, and no
+        // lock is held.
+        unsafe { narf_arch::enable_interrupts() };
+    }
+    let result = {
+        let _kernel = KernelWorkScope::enter();
+        f()
+    };
+    if masked {
+        // SAFETY: back to how the caller had them.
+        unsafe { narf_arch::disable_interrupts() };
+    }
+    result
+}
+
+/// `__alloc_pages_direct_reclaim` and its part of `try_charge_memcg`: take pages back
+/// for the allocation that was refused with `ticket`. Returns whether to try it again at
+/// once. `may_swap`: the task holds no lock that writing to a swap device may need.
+#[inline(never)]
+fn reclaim_here(ticket: ReclaimTicket, may_swap: bool) -> bool {
+    if !may_sleep() || stack_left() < RECLAIM_STACK {
+        return false;
+    }
+    let kernel_thread = narf_scheduler::stackful::current_user_context().is_null();
+    let caller = Caller {
+        // The swap device may wait for what a thread of the kernel does.
+        may_swap: may_swap && !kernel_thread,
+        kernel_thread,
+    };
+    let stall = narf_scheduler::psi::memstall_enter();
+    let freed = as_the_kernel(|| direct_reclaim(ticket, caller));
+    drop(stall);
+    freed != 0
+}
+
+/// The least of its stack that a task must have left to wait for memory in the middle of
+/// what it does. It takes caches back meanwhile, and may have to choose a process to kill.
+const WAIT_STACK: usize = IN_PLACE_STACK;
+
+/// Whether there are kswapds. The test builds have none, and before they are there no
+/// allocation of the kernel waits.
+static KSWAPD_RUNS: AtomicBool = AtomicBool::new(false);
+
+/// The kswapd of a node begins.
+#[cfg_attr(
+    any(
+        feature = "kernel-test",
+        feature = "boot-smoke",
+        feature = "idt-selftest"
+    ),
+    allow(dead_code)
+)]
+pub(crate) fn kswapd_runs() {
+    KSWAPD_RUNS.store(true, Ordering::Release);
+}
+
+/// What a task does whose allocation of kernel memory was refused, wherever it is
+/// ([`narf_memory::slowpath`]).
+pub(crate) static KERNEL_MEMORY: narf_memory::slowpath::Waiter = narf_memory::slowpath::Waiter {
+    may_wait: may_wait_in_place,
+    is_dying: || {
+        narf_userspace::handlers::current_task_fatal_signal_pending()
+            || narf_userspace::handlers::current_process_exiting()
+    },
+    is_realtime: narf_scheduler::current_is_realtime,
+    reclaim: reclaim_for_the_kernel,
+    pause,
+    resched: let_others_run,
+    writes: narf_userspace::oom::unwritten_file_pages,
+    kill: kill_for_the_kernel,
+    now: narf_time::monotonic_ns,
+    // Driver code that allocates cannot read what the kernel has in other domains.
+    report: |trouble, request| {
+        as_the_kernel(|| narf_userspace::alloc_report::report(trouble, request));
+    },
+};
+
+/// The caller can be anywhere in the kernel. That it holds no spinlock was seen to.
+fn may_wait_in_place() -> bool {
+    KSWAPD_RUNS.load(Ordering::Acquire)
+        && may_sleep()
+        && !narf_lib::context::in_trap_handler()
+        // A system call on aarch64 runs with interrupts off, and sleeps so.
+        && (cfg!(target_arch = "aarch64") || narf_arch::interrupts_enabled())
+        // No task of its own stack has 0 left.
+        && stack_left() >= WAIT_STACK
+        && !narf_scheduler::stackful::waits_on_its_stack()
+}
+
+fn reclaim_for_the_kernel(reclaim: &mut dyn FnMut(Caller)) {
+    // There is enough of the stack for caches: [`may_wait_in_place`].
+    let kernel_thread = narf_scheduler::stackful::current_user_context().is_null();
+    let caller = Caller {
+        may_swap: stack_left() >= RECLAIM_STACK && !kernel_thread,
+        kernel_thread,
+    };
+    let stall = narf_scheduler::psi::memstall_enter();
+    as_the_kernel(|| reclaim(caller));
+    drop(stall);
+}
+
+/// Sleep until the cycle of `ticket` is over, or there is memory again, or for `ms`
+/// milliseconds. Others get the CPU in any case.
+fn pause(ticket: ReclaimTicket, ms: u64) {
+    let until = narf_time::monotonic_ns().saturating_add(ms.saturating_mul(1_000_000));
+    if park(ticket, until) {
+        pass_on_a_wake();
+    } else {
+        let_others_run();
+    }
+}
+
+/// `cond_resched`: on aarch64 nobody takes the CPU from a task in a system call.
+fn let_others_run() {
+    narf_scheduler::stackful::cooperative_yield();
+    pass_on_a_wake();
+}
+
+/// The caller may be in the middle of a poll that has left its waker somewhere: the wake
+/// that a pause has used up may have been for that.
+fn pass_on_a_wake() {
+    if let Some(waker) = narf_scheduler::stackful::current_stackful_waker() {
+        waker.wake();
+    }
+}
+
+fn kill_for_the_kernel(request: narf_memory::slowpath::Request) -> Relief {
+    let relief = as_the_kernel(|| narf_memory::oom::kill_for_kernel(request));
+    say_if_killed(relief);
+    relief
+}
+
+/// Say in the log that a process was killed for memory.
+pub(crate) fn say_if_killed(relief: Relief) {
+    if let Relief::Killed(pid) = relief {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  oom: Killed process pid={pid} to relieve memory pressure"
+        );
+    }
+}
+
+/// With the value 4 of `vm.zone_reclaim_mode`, before a task allocates for `what`
+/// ([`narf_memory::reclaim::make_room_first`]): have it unmap and swap out on its own
+/// node, if that is low on memory. The allocation cannot do it itself, since it holds
+/// locks. A thread of the kernel swaps nothing out: the swap device may wait for what it
+/// does. A device's own code that gets here with a spinlock held does nothing at all.
+#[cold]
+#[inline(never)]
+pub(crate) fn make_room_on_own_node(what: RoomFor) {
+    if !may_sleep() || narf_memory::context::may_hold_spinlock() || stack_left() < RECLAIM_STACK {
+        return;
+    }
+    // Nor does a task in a scope that keeps reclaim from I/O.
+    let may_swap = !narf_scheduler::stackful::current_user_context().is_null()
+        && narf_memory::context::alloc_flags().may_start_io();
+    as_the_kernel(|| narf_memory::reclaim::make_room_outside(what, may_swap));
+}
+
+/// [`narf_memory::reclaim::make_room_first`] for the page at `vaddr`.
+fn make_room_for_page(aspace: &AddressSpace, vaddr: VirtAddr) {
+    narf_memory::reclaim::make_room_first(RoomFor::Page {
+        space: aspace.identity(),
+        va: vaddr.as_u64(),
+    });
+}
+
+/// Between two tries of an allocation: `reclaim` every other time, beginning with the
+/// first, which says whether to try again at once, and `wait` otherwise.
+fn reclaim_or_wait(
+    reclaimed: &mut bool,
+    reclaim: impl FnOnce() -> bool,
+    wait: impl FnOnce() -> bool,
+) -> bool {
+    *reclaimed = !*reclaimed;
+    (*reclaimed && reclaim()) || wait()
 }
 
 fn try_demand_page(aspace: &AddressSpace, vaddr: VirtAddr) -> Result<(), AddressSpaceError> {
@@ -415,8 +770,8 @@ fn retry_after_pressure(
     }
 }
 
-/// Resolve one demand fault, parking only for reserve pressure and at a memory
-/// cgroup's limit, and retrying after completed reclaim cycles until there is
+/// Resolve one demand fault, reclaiming and parking only for reserve pressure and at a
+/// memory cgroup's limit, and retrying after that until there is
 /// room or the task is killed. No-stackful paths terminate immediately; none
 /// busy-yield.
 ///
@@ -427,8 +782,10 @@ fn retry_after_pressure(
 /// returned and the copy fails.
 ///
 /// `user`: the access was made in user mode, so that any signal ends the wait;
-/// see [`refused_for_now`]. The access of a process that is
-/// exiting waits only once: its memory may be what the others wait for
+/// see [`refused_for_now`]. The task then holds no lock at all, and may swap pages out
+/// itself; for a system call that copies, kswapd does that when memory runs out. The
+/// access of a process that is
+/// exiting reclaims and waits only once: its memory may be what the others wait for
 /// (`task_is_dying` in `try_charge_memcg`).
 pub(crate) fn demand_page(
     aspace: &AddressSpace,
@@ -436,13 +793,24 @@ pub(crate) fn demand_page(
     user: bool,
 ) -> Result<(), AddressSpaceError> {
     let mut asked = 0u32;
+    let mut reclaimed = false;
+    make_room_for_page(aspace, vaddr);
     let result = retry_after_pressure(
         || try_demand_page(aspace, vaddr),
-        park_until_reclaim,
+        |ticket| {
+            reclaim_or_wait(
+                &mut reclaimed,
+                || reclaim_here(ticket, user),
+                || park_until_reclaim(ticket),
+            )
+        },
         |_| wait_is_over(user, &mut asked),
     );
     if result.is_ok() {
         throttle_over_high();
+        // The page tables for it were made with locks held, whatever `memory.max` is.
+        // Past that the task waits for room here, or is killed for want of it.
+        let _ = narf_memory::kmem::make_up_for_tables();
     }
     result
 }
@@ -453,7 +821,7 @@ fn wait_is_over(user: bool, asked: &mut u32) -> bool {
     *asked += 1;
     narf_userspace::handlers::current_task_fatal_signal_pending()
         || (user && narf_userspace::handlers::current_task_signal_pending())
-        || (*asked > 2 && narf_userspace::handlers::current_process_exiting())
+        || (*asked > 4 && narf_userspace::handlers::current_process_exiting())
 }
 
 /// Give the task that writes to a shared private page at `vaddr` its own copy
@@ -469,6 +837,8 @@ pub(crate) fn split_shared_page(
     user: bool,
 ) -> Result<(), AddressSpaceError> {
     let mut asked = 0u32;
+    let mut reclaimed = false;
+    make_room_for_page(aspace, vaddr);
     let split = retry_after_pressure(
         || {
             // SAFETY: callers are the architecture's write-fault paths: the direct
@@ -476,7 +846,13 @@ pub(crate) fn split_shared_page(
             // the active user address space.
             unsafe { aspace.cow_split_on_write(vaddr) }
         },
-        park_until_reclaim,
+        |ticket| {
+            reclaim_or_wait(
+                &mut reclaimed,
+                || reclaim_here(ticket, user),
+                || park_until_reclaim(ticket),
+            )
+        },
         |_| wait_is_over(user, &mut asked),
     );
     narf_filesystem::page_cache::unmap_left_pages();
@@ -507,17 +883,27 @@ pub(crate) fn throttle_over_high() {
 
 /// `narf_memory`'s wait for a cgroup below its limit, or for free memory above
 /// the reserve, for user memory that the kernel touches or prepares on a task's
-/// behalf without a page fault. Returns whether to try again after `waits` waits
-/// before this one.
-pub(crate) fn wait_at_limit(ticket: ReclaimTicket, waits: u32) -> bool {
+/// behalf without a page fault. Reclaims itself first, as [`demand_page`]. Returns
+/// whether to try again after `waits` waits before this one. `may_swap`: the caller
+/// holds no lock that writing to a swap device may need.
+pub(crate) fn wait_at_limit(ticket: ReclaimTicket, waits: u32, may_swap: bool) -> bool {
     let killed = narf_userspace::handlers::current_task_fatal_signal_pending;
     // A single page is tried for until there is one or the task is killed
     // (`__alloc_pages_slowpath`). A bound near the number of rounds after which
     // kswapd asks for a kill would fail the call just before that. See
     // `demand_page` on an exiting process.
     let give_up = (ticket.memcg && waits as usize >= MAX_RECLAIM_RETRIES)
-        || (waits != 0 && narf_userspace::handlers::current_process_exiting());
-    !give_up && !killed() && park_until_reclaim(ticket) && !killed()
+        || (waits > 1 && narf_userspace::handlers::current_process_exiting());
+    if give_up || killed() {
+        return false;
+    }
+    let mut reclaimed = waits % 2 != 0;
+    let again = reclaim_or_wait(
+        &mut reclaimed,
+        || reclaim_here(ticket, may_swap),
+        || park_until_reclaim(ticket),
+    );
+    again && !killed()
 }
 
 #[cfg(feature = "kernel-test")]
@@ -528,6 +914,125 @@ mod tests {
     use narf_kernel_test::{kernel_test_in, TestResult};
 
     static WAKES: AtomicUsize = AtomicUsize::new(0);
+
+    /// Reclaim for an allocation that a driver's domain makes is work of the kernel: it
+    /// allocates as that does, and the domain is back afterwards.
+    fn smoke_reclaim_in_place_runs_as_the_kernel() -> TestResult {
+        use narf_arch::{current_routing, AllocRouting};
+        use narf_lib::id::DomainId;
+
+        let mut seen = None;
+        let before = narf_arch::enter_domain_scope(DomainId::DRIVER_1.raw());
+        reclaim_in_place(InPlaceFor::Pages, &mut || seen = Some(current_routing()));
+        let after = current_routing();
+        narf_arch::exit_domain_scope(before);
+        match seen {
+            None => TestResult::Skip("the tests may not reclaim here"),
+            Some(AllocRouting::NEUTRAL)
+                if after == AllocRouting::new(DomainId::DRIVER_1.raw(), 0) =>
+            {
+                TestResult::Pass
+            }
+            Some(AllocRouting::NEUTRAL) => {
+                TestResult::Fail("the domain of the caller is another one after reclaim")
+            }
+            Some(_) => TestResult::Fail("reclaim allocates from the domain of its caller"),
+        }
+    }
+    kernel_test_in!(
+        "frame/reclaim_wait",
+        smoke_reclaim_in_place_runs_as_the_kernel
+    );
+
+    /// With the value 4 of `vm.zone_reclaim_mode` a page fault has room made first for the
+    /// page it is for, whether a program or a system call made the access.
+    #[cfg(target_arch = "x86_64")]
+    fn smoke_reclaim_makes_room_for_any_fault() -> TestResult {
+        use core::sync::atomic::AtomicU64;
+        use narf_memory::reclaim::{set_make_room_hook, set_zone_reclaim_mode, zone_reclaim_mode};
+
+        /// Nothing is mapped there.
+        const VA: u64 = 0x5e00_0000;
+        static SPACE: AtomicU64 = AtomicU64::new(0);
+        static ASKED: AtomicUsize = AtomicUsize::new(0);
+        fn note(what: RoomFor) {
+            let space = SPACE.load(Ordering::Relaxed);
+            if what == (RoomFor::Page { space, va: VA }) {
+                ASKED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        // SAFETY: the kernel page tables and the direct map are up, and no CPU loads this
+        // address space.
+        let Ok(space) = (unsafe { AddressSpace::new_for_user() }) else {
+            return TestResult::Skip("no memory for an address space");
+        };
+        SPACE.store(space.identity(), Ordering::Relaxed);
+        let mode = zone_reclaim_mode();
+        let Some(before) = set_make_room_hook(note) else {
+            return TestResult::Fail("nothing makes room for a task");
+        };
+        let asked = |mode, user| {
+            set_zone_reclaim_mode(mode);
+            ASKED.store(0, Ordering::Relaxed);
+            let resolved = demand_page(&space, VirtAddr::new(VA), user).is_ok();
+            (resolved, ASKED.load(Ordering::Relaxed))
+        };
+        let seen = [asked(1, true), asked(5, true), asked(5, false)];
+        set_zone_reclaim_mode(mode);
+        set_make_room_hook(before);
+        if seen != [(false, 0), (false, 1), (false, 1)] {
+            return TestResult::Fail("no room is made first for the page of a fault");
+        }
+        TestResult::Pass
+    }
+    #[cfg(target_arch = "x86_64")]
+    kernel_test_in!("frame/reclaim_wait", smoke_reclaim_makes_room_for_any_fault);
+
+    /// A refused task reclaims itself first and tries again at once if that freed
+    /// something. The next time it waits, however much it could free, and it waits at
+    /// once when it freed nothing.
+    fn smoke_reclaim_wait_takes_turns() -> TestResult {
+        use core::cell::RefCell;
+
+        let run = |frees: bool| {
+            let steps = RefCell::new(alloc::vec::Vec::new());
+            let mut tries = 0;
+            let mut reclaimed = false;
+            let result = retry_after_pressure(
+                || {
+                    tries += 1;
+                    match tries {
+                        5 => Ok(()),
+                        _ => Err(AddressSpaceError::ReclaimPressure(next_ticket(0))),
+                    }
+                },
+                |_| {
+                    reclaim_or_wait(
+                        &mut reclaimed,
+                        || {
+                            steps.borrow_mut().push('r');
+                            frees
+                        },
+                        || {
+                            steps.borrow_mut().push('w');
+                            true
+                        },
+                    )
+                },
+                |_| false,
+            );
+            (result, steps.into_inner())
+        };
+        if run(true) != (Ok(()), alloc::vec!['r', 'w', 'r', 'w']) {
+            return TestResult::Fail("a task that frees memory does not reclaim and wait in turn");
+        }
+        if run(false) != (Ok(()), alloc::vec!['r', 'w', 'w', 'r', 'w', 'w']) {
+            return TestResult::Fail("a task that frees nothing does not wait at once");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("frame/reclaim_wait", smoke_reclaim_wait_takes_turns);
 
     unsafe fn clone_raw(data: *const ()) -> RawWaker {
         RawWaker::new(data, &TEST_VTABLE)
@@ -667,6 +1172,7 @@ mod tests {
         let rewoken = WAKES.load(Ordering::Relaxed) - woken;
         let any_waiter = shortage_of_waiters(ticket, |_| true).is_some();
         let none_short = shortage_of_waiters(ticket, |_| false).is_none();
+        let waits = waiter_for(ticket, Constraint::None);
         drop(registrations);
         if woken != WAITERS {
             return TestResult::Fail("reclaim progress did not wake every waiter");
@@ -680,12 +1186,51 @@ mod tests {
         if !none_short {
             return TestResult::Fail("a waiter that could go on is short of memory");
         }
+        if waits != Some(narf_scheduler::current_task_id().raw())
+            || waiter_for(ticket, Constraint::None).is_some()
+        {
+            return TestResult::Fail("the task that waits is not known, or one that does not is");
+        }
         TestResult::Pass
     }
     kernel_test_in!(
         "frame/reclaim_wait",
         smoke_reclaim_wait_has_no_waiter_capacity
     );
+
+    /// A pause ends at its time, other waits go on, and the timer has no more to do once
+    /// no pause is left.
+    fn smoke_reclaim_wait_pause_has_an_end() -> TestResult {
+        const NODE: usize = FRAME_MAX_NUMA_NODES - 1;
+        WAKES.store(0, Ordering::Relaxed);
+        let ticket = next_ticket(NODE);
+        // The timer does not run for these: nobody has started it.
+        let mut pause = core::pin::pin!(ReclaimWaiter::until(ticket, counting_waker(), 1_000));
+        let mut wait = core::pin::pin!(ReclaimWaiter::new(ticket, counting_waker()));
+        let pause = register_waiter(pause.as_mut());
+        let wait = register_waiter(wait.as_mut());
+        // Whether each goes on although something else woke its task before the time.
+        let sleeps_on = |armed: &RegisterResult<'_>| match armed {
+            RegisterResult::RetryNow => false,
+            RegisterResult::Armed(registration) => !registration.waiter.is_over(999),
+        };
+        let early = [sleeps_on(&pause), sleeps_on(&wait)];
+        let mut seen = [(0, false); 2];
+        for (now, seen) in [999, 1_000].into_iter().zip(&mut seen) {
+            wake_those(NODE, |waiter| waiter.until <= now);
+            *seen = (WAKES.load(Ordering::Relaxed), has_pauses(NODE));
+        }
+        let ended = !sleeps_on(&pause);
+        drop((pause, wait));
+        if seen != [(0, true), (1, false)] {
+            return TestResult::Fail("not just the pause ended, or not at its time");
+        }
+        if early != [true, false] || !ended {
+            return TestResult::Fail("a wake from before ended the pause, or none did");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("frame/reclaim_wait", smoke_reclaim_wait_pause_has_an_end);
 
     /// A kill is for the nodes that a waiter cannot do without: those that still
     /// have nothing, and not a memory cgroup's limit.

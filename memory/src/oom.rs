@@ -50,8 +50,10 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::address_space::AddressSpace;
+use crate::address_space::{exits_underway, AddressSpace};
+use crate::context::AllocFlags;
 use crate::reclaim::Constraint;
+use crate::slowpath::Request;
 
 /// A process the OOM policy selected to relieve memory pressure. The killer has
 /// already initiated its death (e.g. queued SIGKILL); the `address_space`
@@ -114,6 +116,18 @@ pub trait OomKiller: Send + Sync {
     /// Called from the memory-pressure path: it must not allocate on the
     /// failure path and must not block.
     fn select_victim(&self) -> Option<OomVictim>;
+
+    /// Whether the memory of an earlier victim is about to come back, so that
+    /// [`Self::select_victim`] takes nobody although there may be somebody.
+    fn waits_for_victim(&self) -> bool {
+        false
+    }
+
+    /// Whether a process that was killed still has memory, however long ago that was. The
+    /// default knows of none.
+    fn has_victim(&self) -> bool {
+        false
+    }
 
     /// Select a victim among the tasks that can have memory on the nodes of
     /// `constraint`, which are full while others may have room (Linux
@@ -269,7 +283,11 @@ pub fn request_oom_relief() -> Option<u64> {
     // (that would kill to satisfy the killer's own metadata).
     let _scope = crate::context::MemallocScope::reclaim();
     let selection = try_begin_oom_selection()?;
-    let killed = request_oom_relief_unserialized(Constraint::None);
+    // `&'static dyn OomKiller` is Copy, so this drops the registry lock before
+    // calling into the (possibly allocating) policy.
+    let killer = (*OOM_KILLER.lock())?;
+    *REQUEST.lock() = Request::default();
+    let killed = enqueue_victim(killer.select_victim()?);
     drop(selection);
     if killed.is_some() {
         wake_reaper();
@@ -277,39 +295,99 @@ pub fn request_oom_relief() -> Option<u64> {
     killed
 }
 
-fn request_oom_relief_unserialized(constraint: Constraint) -> Option<u64> {
-    // `&'static dyn OomKiller` is Copy, so this drops the registry lock before
-    // calling into the (possibly allocating) policy.
-    let killer = (*OOM_KILLER.lock())?;
-    enqueue_victim(match constraint {
-        Constraint::None => killer.select_victim()?,
-        limited => killer.select_victim_on(limited)?,
-    })
+/// How long another process is spared while one that was killed still has its memory. Linux
+/// gives up on a victim after its reaper has tried for a second
+/// (`MAX_OOM_REAP_RETRIES`); here nothing is freed before the exit.
+pub const VICTIM_NS: u64 = 2_000_000_000;
+
+/// What came of asking for a process to be killed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Relief {
+    /// This process was killed.
+    Killed(u64),
+    /// Nobody had to be, now: there is memory, another task sees to it, or an earlier
+    /// victim still exits.
+    Underway,
+    /// Nobody is left to kill, but somebody who was killed has not ended in [`VICTIM_NS`],
+    /// or the memory of a program that has ended comes back right now. It may be waiting for
+    /// what the caller holds.
+    Overdue,
+    /// There is nobody to kill, and nobody who was killed has memory left.
+    NoVictim,
+    /// There is no OOM killer (`oom_killer_disabled`).
+    Disabled,
 }
 
-/// Re-check allocation viability on the nodes of `constraint`, select at most one
-/// victim, and drain its queued pages while holding the global OOM-selection gate.
-/// A competing node returns `None`; a later allocation failure can retry after this
-/// pass.
-pub fn request_oom_relief_and_reap_if(
-    constraint: Constraint,
-    still_needed: fn(Constraint) -> bool,
-) -> Option<u64> {
+/// What the choice that is made now is for. Written by who holds
+/// [`OOM_SELECTION_ACTIVE`].
+static REQUEST: IrqSafeSpinLock<Request> = IrqSafeSpinLock::new(Request {
+    order: 0,
+    flags: AllocFlags::NONE,
+    low: false,
+    task: 0,
+});
+
+/// The allocation that somebody is to be killed for, for [`OomKiller`]'s report.
+pub fn request() -> Request {
+    *REQUEST.lock()
+}
+
+/// `out_of_memory`: have a process killed for `request` of tasks that can use the nodes of
+/// `constraint`, if they are `short` still, and drain its queued pages. One choice is made
+/// at a time, whoever asks; somebody else who does gets [`Relief::Underway`], and asks again
+/// when an allocation is refused again.
+///
+/// The kernel ends with [`Relief::NoVictim`], so that is the answer only when no memory was
+/// on its way back at any time of the choice.
+///
+/// Call it with no spinlock held. It waits for nobody.
+pub fn out_of_memory(constraint: Constraint, request: Request, short: impl Fn() -> bool) -> Relief {
     let _scope = crate::context::MemallocScope::reclaim();
-    let selection = try_begin_oom_selection()?;
-    if !still_needed(constraint) {
-        return None;
+    let Some(selection) = try_begin_oom_selection() else {
+        return Relief::Underway;
+    };
+    if !short() {
+        return Relief::Underway;
     }
-    let killed = request_oom_relief_unserialized(constraint);
-    let _ = reap_all();
+    *REQUEST.lock() = request;
+    // `&'static dyn OomKiller` is Copy, so this drops the registry lock before
+    // calling into the (possibly allocating) policy.
+    let Some(killer) = *OOM_KILLER.lock() else {
+        return Relief::Disabled;
+    };
+    // Nobody is chosen while one who was killed still ends. That one can be gone when the
+    // choice is over, and then there may be others to kill.
+    let had_victim = killer.has_victim();
+    let victim = match constraint {
+        Constraint::None => killer.select_victim(),
+        limited => killer.select_victim_on(limited),
+    };
+    let killed = victim.and_then(enqueue_victim);
+    let freed = reap_all();
     drop(selection);
     if killed.is_some() || reap_pending() {
         wake_reaper();
     }
-    killed
+    match killed {
+        Some(pid) => Relief::Killed(pid),
+        None if freed != 0 || killer.waits_for_victim() => Relief::Underway,
+        None if reap_pending() || killer.has_victim() || exits_underway() => Relief::Overdue,
+        None if had_victim || !short() => Relief::Underway,
+        None => Relief::NoVictim,
+    }
 }
 
-/// When a shortage of memory goes to the OOM killer, for one kswapd (Linux
+/// A task of the kernel whose allocation found nothing to reclaim has a process killed
+/// (`__alloc_pages_may_oom`). For more than one page that happens also with free memory
+/// left, which is then in too small pieces. See [`out_of_memory`].
+pub fn kill_for_kernel(request: Request) -> Relief {
+    out_of_memory(Constraint::None, request, || {
+        request.order != 0 || crate::reclaim::user_memory_is_short(Constraint::None)
+    })
+}
+
+/// When a shortage of memory goes to the OOM killer, for one kswapd or a task whose
+/// allocation the kernel makes (Linux
 /// `should_reclaim_retry`): not while a round of reclaim frees something, and not
 /// at once when one frees nothing. Clean pages may be in use or locked for the
 /// moment, and dirty ones go once they are written.
@@ -412,6 +490,7 @@ mod reclaim_retry_tests {
 pub fn request_oom_relief_in(pids: &[u64]) -> Option<u64> {
     let selection = try_begin_oom_selection()?;
     let killer = (*OOM_KILLER.lock())?;
+    *REQUEST.lock() = Request::default();
     let killed = enqueue_victim(killer.select_victim_in(pids)?);
     drop(selection);
     wake_reaper();
@@ -443,6 +522,97 @@ mod selection_gate_tests {
     );
 }
 
+mod kernel_relief_tests {
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    use super::{kill_for_kernel, reap_pending, OomKiller, OomVictim, Relief, Request, OOM_KILLER};
+
+    static ASKED: AtomicU32 = AtomicU32::new(0);
+    static WAITS: AtomicBool = AtomicBool::new(false);
+    static OVERDUE: AtomicBool = AtomicBool::new(false);
+    /// Somebody who was killed is there when the choice begins, and gone afterwards.
+    static ENDS: AtomicBool = AtomicBool::new(false);
+
+    /// Finds nobody.
+    struct Nobody;
+    impl OomKiller for Nobody {
+        fn select_victim(&self) -> Option<OomVictim> {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        fn waits_for_victim(&self) -> bool {
+            WAITS.load(Ordering::Relaxed)
+        }
+        fn has_victim(&self) -> bool {
+            OVERDUE.load(Ordering::Relaxed) || ENDS.swap(false, Ordering::Relaxed)
+        }
+    }
+
+    /// A page is asked for only while there are none. A block is also asked for when the
+    /// free memory is in pieces. That an earlier victim still exits, has just ended, or does
+    /// not end, is not the same as that there is nobody. Neither is that a program gives its
+    /// memory back, or that there is no OOM killer.
+    fn smoke_oom_kill_for_the_kernel() -> TestResult {
+        static NOBODY: Nobody = Nobody;
+        if reap_pending() || crate::reclaim::user_alloc_would_breach_reserve() {
+            return TestResult::Skip("memory is short");
+        }
+        let killer = OOM_KILLER.lock().replace(&NOBODY);
+        ASKED.store(0, Ordering::Relaxed);
+        WAITS.store(false, Ordering::Relaxed);
+        OVERDUE.store(false, Ordering::Relaxed);
+        ENDS.store(false, Ordering::Relaxed);
+        let kill = |order| {
+            kill_for_kernel(Request {
+                order,
+                ..Request::default()
+            })
+        };
+        let for_a_page = kill(0);
+        let asked_for_a_page = ASKED.load(Ordering::Relaxed);
+        let nobody = kill(1);
+        let asked_for_a_block = ASKED.load(Ordering::Relaxed);
+        let gives_back = {
+            let _exit = crate::address_space::ExitUnderway::begin();
+            kill(1)
+        };
+        ENDS.store(true, Ordering::Relaxed);
+        let ended = kill(1);
+        OVERDUE.store(true, Ordering::Relaxed);
+        let overdue = kill(1);
+        WAITS.store(true, Ordering::Relaxed);
+        let exits = kill(1);
+        *OOM_KILLER.lock() = None;
+        let disabled = kill(1);
+        *OOM_KILLER.lock() = killer;
+        if (for_a_page, asked_for_a_page) != (Relief::Underway, 0) {
+            return TestResult::Fail("somebody was to be killed for a page that is there");
+        }
+        if nobody != Relief::NoVictim || asked_for_a_block != 1 {
+            return TestResult::Fail("nobody to kill did not count as that");
+        }
+        if gives_back != Relief::Overdue {
+            return TestResult::Fail("memory that comes back counted as nobody to kill");
+        }
+        if ended != Relief::Underway {
+            return TestResult::Fail("a victim that has just ended counted as nobody");
+        }
+        if overdue != Relief::Overdue {
+            return TestResult::Fail("a victim that does not end counted as nobody");
+        }
+        if disabled != Relief::Disabled {
+            return TestResult::Fail("that there is no OOM killer counted as something else");
+        }
+        if exits != Relief::Underway {
+            return TestResult::Fail("a victim that still exits counted as nobody");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/oom", smoke_oom_kill_for_the_kernel);
+}
+
 /// Queue a selected victim for the async reaper and return its pid. Shared by
 /// the global and cgroup-scoped OOM entry points.
 fn enqueue_victim(mut victim: OomVictim) -> Option<u64> {
@@ -452,12 +622,16 @@ fn enqueue_victim(mut victim: OomVictim) -> Option<u64> {
     // for the final task detach is event-driven and does not decrement it.
     victim.retries_left = REAP_MAX_RETRIES;
     let mut q = REAP_QUEUE.lock();
+    let known = (q.as_ref()).is_some_and(|queue| queue.iter().any(|v| v.tid == tid));
+    if !known {
+        crate::vmstat::count_event(crate::vmstat::VmEvent::OomKill, 1);
+    }
     if let Some(queue) = q.as_mut() {
         // Dedupe by tid so repeated pressure ticks don't stack the same
         // victim; drop silently if the bounded backlog is full (the victim's
         // own exit teardown still reclaims it). `push` stays within the
         // reserved capacity, so it never reallocates.
-        if !queue.iter().any(|v| v.tid == tid) && queue.len() < REAP_BACKLOG {
+        if !known && queue.len() < REAP_BACKLOG {
             queue.push_back(victim);
             REAP_PENDING.store(true, Ordering::Release);
         }

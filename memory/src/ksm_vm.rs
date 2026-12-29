@@ -273,7 +273,7 @@ impl AddressSpace {
             return false;
         };
         r.store_backing(idx, kpage);
-        self.hand_on_owner(VirtAddr::new(va), old, kpage);
+        self.hand_on_owner(perms, VirtAddr::new(va), old, kpage);
         // SAFETY: caller contract; the region lock is held. A failed
         // install leaves the page unmapped (and invalidated): its next
         // access faults `kpage` in from the backing.

@@ -813,10 +813,8 @@ impl BpfProg {
         }
         // `bpf_prog_alloc`: GFP_KERNEL_ACCOUNT, in whole pages.
         let footprint = core::mem::size_of::<Self>() + core::mem::size_of_val(&req.insns[..]);
-        let charge = crate::map::KernelCharge::current(
-            (footprint as u64).next_multiple_of(narf_memory::frame::PAGE_SIZE),
-        )
-        .ok_or(LoadError::NoMemory)?;
+        let pages = (footprint as u64).next_multiple_of(narf_memory::frame::PAGE_SIZE);
+        let charge = crate::map::charge_pages(pages).ok_or(LoadError::NoMemory)?;
         let registry = crate::kfunc::registry().ok_or(LoadError::NoRegistry)?;
         reject_unrunnable(&req.insns)?;
         let tag = calculate_tag(&req.insns);

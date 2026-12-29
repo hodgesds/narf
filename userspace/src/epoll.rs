@@ -2758,12 +2758,17 @@ impl Drop for NestGuard {
 fn create_epoll(ctx: &mut dyn TrapContext, cloexec: bool) {
     let install_flags = if cloexec { crate::fd::FD_CLOEXEC } else { 0 };
 
+    let task = current_task_id();
+    // `anon_inode_getfile`.
+    if !fd::room_to_open(task, 1) {
+        ctx.set_return(to_ret(ENOMEM));
+        return;
+    }
     // The fd entry's ops Arc is the ONLY owner handle: every later
     // epoll_ctl/epoll_wait recovers the instance from the fd table
     // (`epoll_ops` + `as_epoll`), and closing the last fd drops it.
     let ops = EpollInstance::new() as Arc<dyn FileOps>;
 
-    let task = current_task_id();
     let new_fd = fd::install(
         task,
         crate::fd::FdEntry {
@@ -2785,9 +2790,6 @@ fn create_epoll(ctx: &mut dyn TrapContext, cloexec: bool) {
         // this arm unreachable "because NARF's fd table grows without
         // bound" — no longer true since RLIMIT_NOFILE enforcement, and
         // `smoke_abi_ioerrno_epoll_create_reports_emfile` covers it.
-        //
-        // LINUX-GAP: `ep_alloc` failing separately is -ENOMEM; NARF has no
-        // distinct allocation-failure path here, so that half stands.
         None => ctx.set_return(to_ret(EMFILE)),
     }
 }

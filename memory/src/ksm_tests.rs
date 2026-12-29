@@ -12,6 +12,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::address_space::{AddressSpace, Region, RegionPerms};
 use crate::ksm::{self, KSM_RUN_STOP, KSM_RUN_UNMERGE};
+use crate::vmstat::{events, VmEvent};
 use crate::{PhysAddr, VirtAddr};
 
 const BASE: u64 = 0x0000_0080_0047_0000;
@@ -76,6 +77,8 @@ fn ksm_checks(aspace: &Arc<AddressSpace>) -> Result<(), &'static str> {
         return Err("KSM page does not hold three references");
     }
     // A write fault on b: the COW split gives b a private copy.
+    let copies = || events(VmEvent::CowKsm);
+    let before = copies();
     // SAFETY: live root and direct map; the #PF handler's two steps.
     unsafe {
         if aspace.cow_split_on_write(VirtAddr::new(b)).is_err()
@@ -87,6 +90,9 @@ fn ksm_checks(aspace: &Arc<AddressSpace>) -> Result<(), &'static str> {
     let copy = mapped(aspace, b).ok_or("written page unmapped")?;
     if copy == kpage || first_byte(copy) != 0x5a {
         return Err("write did not break the sharing with a copy");
+    }
+    if copies() != before + 1 {
+        return Err("a copy of a KSM page does not count in cow_ksm");
     }
     fill(copy, 0x77);
     if first_byte(kpage) != 0x5a || mapped(aspace, a) != Some(kpage) {

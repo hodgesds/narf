@@ -36,6 +36,8 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use narf_filesystem::bluetooth::{MgmtAudience, MgmtSocket};
+#[cfg(feature = "cgroup")]
+use narf_filesystem::cgroupfs::SockCgroup;
 use narf_filesystem::{FileOps, FsError, FsFuture, InodeHold, InodeKey, Mode, Stat};
 use narf_lib::byte_queue::ByteQueue;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -1463,8 +1465,11 @@ pub struct SocketFile {
     /// `sk->sk_memcg`: the memory cgroup of the task that made or accepted the
     /// socket, to which its buffers are charged. Only TCP and UDP have it.
     memcg: IrqSafeSpinLock<SockMemcg>,
-    /// `sk->sk_cgrp_data`, see [`sk_cgroup`].
+    /// `sk->sk_cgrp_data`, see [`sk_cgroup`]: the id of the cgroup.
     sk_cgroup: AtomicU64,
+    /// The cgroup itself, which is not gone while the socket is there.
+    #[cfg(feature = "cgroup")]
+    cgroup: IrqSafeSpinLock<SockCgroup>,
     /// `tp->mss_cache` of the last connection that connect(AF_UNSPEC) ended, 0 for none.
     mss_cache: AtomicU32,
     /// The socket itself, see [`Self::memory`].
@@ -3381,6 +3386,8 @@ impl SocketFile {
                     .unwrap_or_default(),
             ),
             sk_cgroup: sk_cgroup::of_new_socket(),
+            #[cfg(feature = "cgroup")]
+            cgroup: IrqSafeSpinLock::new(sk_cgroup::kept_by_new_socket()),
             mss_cache: AtomicU32::new(0),
             own_memory: IrqSafeSpinLock::new(Default::default()),
             landlock: crate::landlock::domain_of(crate::handlers::current_task_id()),

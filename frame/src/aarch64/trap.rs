@@ -837,7 +837,7 @@ fn in_user_half(a: u64) -> bool {
 
 /// Attempt to heal an abort whose faulting address is `far`, using the active
 /// user address space: demand-page a fresh translation-fault page, grow the
-/// stack into a `STACK_GUARD` region, or COW-split a write permission fault.
+/// stack down to it, or COW-split a write permission fault.
 /// Returns `true` iff the fault was fully recovered and the faulting
 /// instruction can be re-executed via `eret`.
 ///
@@ -874,9 +874,8 @@ fn try_heal_user_abort(frame: &TrapFrame, esr: u64, far: u64, from_el0: bool) ->
     let _routing = (!from_el0).then(narf_arch::NeutralRouting::enter);
 
     // Stack auto-extension + demand paging on translation fault (no PTE
-    // installed). mmap's deferred-back path surfaces here; if the vaddr lands
-    // in or just below a STACK_GUARD region the trap routes into
-    // try_grow_stack.
+    // installed). mmap's deferred-back path surfaces here; if the next mapping
+    // above the vaddr is a stack, it grows down to it.
     let mut bus = false;
     if is_translation_fault {
         if narf_userspace::handlers::handle_numa_hint_fault(far) {

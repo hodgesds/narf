@@ -173,6 +173,8 @@ pub(crate) struct OpenFileDescription {
     /// for a directory (overlayfs's merged listing). `getdents64` passes it
     /// to `DirOps::readdir_stream_async` under `position_lock`.
     pub(crate) dir_stream: narf_filesystem::DirStream,
+    /// `filp_cachep`: the memory cgroup of the task that opened the file.
+    _memory: narf_memory::KernelCharge,
 }
 
 impl core::fmt::Debug for OpenFileDescription {
@@ -269,6 +271,10 @@ impl Drop for OpenFileDescription {
 }
 
 pub(crate) type Description = Arc<OpenFileDescription>;
+
+/// What a memory cgroup is charged for an open file. A call that opens one has as much ready
+/// before it does anything ([`narf_memory::kmem::charge_first`]), and is `ENOMEM` without.
+pub(crate) const OPEN_FILE_BYTES: u64 = size_of::<OpenFileDescription>() as u64;
 
 /// An open file that no descriptor leads to: the one a program runs from
 /// (`mm->exe_file`), opened with `O_RDONLY`, or a place alone (`struct path`), with
@@ -772,6 +778,9 @@ pub struct FdTable {
     /// This table has taken a POSIX record lock, so a close has to look for
     /// locks to drop. Never cleared.
     record_locks: bool,
+    /// `files_struct` and `alloc_fdtable`: a memory cgroup is charged for a shared table
+    /// of the size [`Self::max_fds`], that of the task that made it as large.
+    _memory: narf_memory::KernelCharge,
 }
 
 /// A file taken out of a descriptor table, with the reference on its open file
@@ -821,7 +830,16 @@ impl FdTable {
             read_view: None,
             owner_id: 0,
             record_locks: false,
+            _memory: narf_memory::KernelCharge::NONE,
         }
+    }
+
+    /// Charge the memory cgroup of the task for the table as it is now, and give back what
+    /// was charged for it before.
+    fn charge_extent(&mut self) {
+        let slot = size_of::<Option<FdEntry>>() + size_of::<Option<Description>>();
+        let bytes = size_of::<SharedTable>() + self.max_fds * slot;
+        self._memory = narf_memory::KernelCharge::current_anyway(bytes as u64);
     }
 
     /// Who owns the POSIX record locks taken through this table. `taking` says
@@ -885,6 +903,9 @@ impl FdTable {
             .saturating_add(1)
             .next_power_of_two()
             .max(Self::INITIAL_MAX_FDS);
+        if self.owner_id != 0 {
+            self.charge_extent();
+        }
     }
 
     /// Current semantic fdtable extent used by Linux select(2) clamping.
@@ -1130,6 +1151,7 @@ impl FdTable {
             locked_file: IrqSafeSpinLock::new(None),
             _write_count: write_count,
             dir_stream: narf_filesystem::DirStream::new(),
+            _memory: narf_memory::KernelCharge::current_anyway(OPEN_FILE_BYTES),
         })
     }
 
@@ -1614,6 +1636,22 @@ pub fn with_table_alloc<R>(task_id: u64, op: impl FnOnce(&mut FdTable) -> R) -> 
     })
 }
 
+/// `alloc_empty_file` for `count` files that a call is about to make, before it makes
+/// anything: whether the memory cgroup of the task has room for them, and `-ENOMEM` if not.
+/// Without a free descriptor this says yes, as [`install`] then has the errno for that,
+/// which goes first.
+#[must_use]
+pub(crate) fn room_to_open(task_id: u64, count: u64) -> bool {
+    narf_memory::kmem::charge_first(count * OPEN_FILE_BYTES) || !has_free_descriptor(task_id)
+}
+
+/// Have what `count` open files are charged for ready, before the lock of a table is taken.
+/// The files are there by now, so that they are charged past a limit if there is no room.
+/// Who can still fail asks [`room_to_open`] before.
+fn room_for_files(count: u64) {
+    let _ = narf_memory::kmem::charge_first(count * OPEN_FILE_BYTES);
+}
+
 /// Install `entry` in `task`'s table at the lowest free descriptor, honouring
 /// the task's RLIMIT_NOFILE.
 ///
@@ -1621,6 +1659,7 @@ pub fn with_table_alloc<R>(task_id: u64, op: impl FnOnce(&mut FdTable) -> R) -> 
 /// `get_unused_fd_flags` + `fd_install` in one step — so handlers do not each
 /// have to reach through [`with_table`] and flatten two layers of `Option`.
 pub fn install(task_id: u64, entry: FdEntry) -> Option<u32> {
+    room_for_files(1);
     with_table_alloc(task_id, |t| t.open(entry)).flatten()
 }
 
@@ -1745,6 +1784,7 @@ pub(crate) fn reserve_kept(task_id: u64) -> Option<(FdReservation, Arc<KeptFile>
 ///
 /// `None` is -EMFILE, with the table exactly as it was.
 pub fn install_pair(task_id: u64, first: FdEntry, second: FdEntry) -> Option<(u32, u32)> {
+    room_for_files(2);
     with_table_alloc(task_id, |t| {
         let a = t.open(first)?;
         match t.open(second) {
@@ -1767,6 +1807,7 @@ pub fn has_free_descriptor(task_id: u64) -> bool {
 /// As [`install`], but at the lowest free descriptor at or above `min`.
 /// Backs `fcntl(F_DUPFD)`-shaped allocation.
 pub fn install_at_least(task_id: u64, entry: FdEntry, min: u32) -> Option<u32> {
+    room_for_files(1);
     with_table_alloc(task_id, |t| t.open_at_least(entry, min)).flatten()
 }
 
