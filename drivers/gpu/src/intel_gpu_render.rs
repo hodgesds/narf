@@ -3202,7 +3202,7 @@ pub(crate) mod tests {
 
             let object = new()?;
             let offset = object.mmap_start();
-            let mapping = (file.gem.mmap_object(offset, 8192)).map_err(|_| "mmap")?;
+            let mapping = file.gem.mmap_object(offset, 8192).map_err(|_| "mmap")?;
             if pages(&object) != 0 {
                 return Err("an mmap took the pages");
             }
