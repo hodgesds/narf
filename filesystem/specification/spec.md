@@ -2469,7 +2469,12 @@ messages, BPF maps and programs, a running netlink dump, the UMEM of an XDP
 socket, sockets, epoll watches, and what the network keeps). All that is `kernel` in
 `memory.stat`, which tells it apart as `kernel_stack`, `pagetables`, `percpu`,
 `vmalloc`, `slab_reclaimable` and `slab_unreclaimable`; `memory.numa_stat` has all of
-these but `percpu` by node. `sec_pagetables` is 0: no guest's page tables are charged.
+these but `percpu` by node. What `/dev/kvm` makes for a task is charged to its cgroup
+too: the pages that a vCPU runs with, of which the page tables of the guest are
+`sec_pagetables`, the pages it shares with the VMM, and the VM and vCPU themselves. Room
+for the pages of a vCPU is made before the lock of the VM is taken; without it
+`KVM_CREATE_VCPU` is `ENOMEM`. The tables of an IOMMU map memory for drivers and are charged
+to nobody, as with the DMA API of Linux; `SecPageTables` of `/proc/meminfo` has both.
 `slab_reclaimable` has the cached names and what a filesystem makes of an inode for
 them (`FileOps::inode_is_charged` is true where the filesystem pays for the inode itself,
 as tmpfs does, whose inodes are unreclaimable). Reclaim in a cgroup lets go of the names
@@ -2488,8 +2493,7 @@ offline but keeps its id and counters until `memory.current` and
 `memory.swap.current` reach 0, so
 late uncharges reach it and its ancestors exactly as the charges did; the id
 is then released. (Linux reparents the dying cgroup's objcg; ancestor counters
-come out the same.) The older pid-keyed charge/uncharge pair remains for BPF
-maps and zswap payloads, which charge and uncharge from their owner's context.
+come out the same.)
 
 The memory-controller charge hook is nonblocking in every allocation
 context: its caller may hold an IRQ-safe lock that reclaim or the OOM killer
@@ -2533,8 +2537,8 @@ A swapped page counts in `memory.swap.current` of the cgroup its frame was
 charged to, and of the ancestors, until its slot is freed. `memory.swap.max`
 keeps what does not fit in memory and counts it as `max` and `fail` in
 `memory.swap.events`; going over `memory.swap.high` counts as `high`. A removed
-cgroup keeps its id until its swapped pages are gone too. zswap is not
-accounted. Limits take a `K`, `M`, `G` or `T` suffix.
+cgroup keeps its id until its swapped pages are gone too. No swap area is put
+behind zswap, so its rows are 0. Limits take a `K`, `M`, `G` or `T` suffix.
 
 `/proc/numastat` exposes live per-node allocation events supplied by
 `memory/`: hit, miss, foreign, interleave-hit, local, and other counters.

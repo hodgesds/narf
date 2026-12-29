@@ -293,6 +293,9 @@ pub fn kmem::charge_first(size: u64) -> bool;
 pub fn kmem::tasks_moved();
 /// The same for a frame just allocated, until that is freed.
 pub fn kmem::charge_frame(frame: PhysFrame, item: KernelItem) -> bool;
+/// The same for a block that is allocated with locks held, whatever the limit.
+/// `charge_first` makes the room before they are taken.
+pub fn kmem::charge_block_anyway(frame: PhysFrame, order: u8, item: KernelItem);
 /// Reclaim and wait for room if page tables that the current task made took a
 /// cgroup past its memory.max; whether there is room. With no lock held.
 pub fn kmem::make_up_for_tables() -> bool;

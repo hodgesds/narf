@@ -6334,6 +6334,68 @@ fn smoke_memcg_kernel_pages() -> TestResult {
 #[cfg(feature = "cgroup-memory")]
 kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_kernel_pages);
 
+/// The pages that a vCPU runs with are charged to the cgroup of the task that makes it, the
+/// page tables of its guest in the row `sec_pagetables`, although they are allocated with
+/// locks held.
+#[cfg(all(target_arch = "x86_64", not(test), feature = "cgroup-memory"))]
+fn smoke_memcg_guest_page_tables() -> TestResult {
+    use narf_memory::kmem::{__drain_for_test, charge_first};
+    use narf_memory::PAGE_SIZE;
+    use narf_virt::backend::{BridgePageSource, BRIDGE_SLAT_PAGES};
+
+    const PID: u64 = 4_200_000_148;
+    const TABLES: u64 = BRIDGE_SLAT_PAGES as u64 * PAGE_SIZE;
+
+    fn run(leaf: &Arc<dyn DirOps>) -> Result<(), &'static str> {
+        let shows = |key: &str, bytes: u64| memory_stat(leaf, key) == Some(bytes);
+        let mut source = crate::devfs_kvm::KernelPageSource;
+        // A new cgroup and process, with nothing in the stock of this CPU.
+        __drain_for_test();
+        set_test_pid(PID);
+        write_attr(leaf, "memory.max", TABLES.to_string().as_bytes())
+            .map_err(|()| "set memory.max failed")?;
+        let refused = !charge_first(TABLES + PAGE_SIZE);
+        let room = charge_first(TABLES);
+        write_attr(leaf, "memory.max", b"max").map_err(|()| "lift memory.max failed")?;
+        narf_memory::memcg::__run_requests_for_test();
+        if !refused || !room {
+            return Err("room for a vCPU is not a matter of memory.max");
+        }
+
+        let lock = narf_lib::sync::IrqSafeSpinLock::new(());
+        let guard = lock.lock();
+        let tables = source.alloc_pages(BRIDGE_SLAT_PAGES);
+        let block = source.alloc_pages(1);
+        drop(guard);
+        set_test_pid(0);
+        let charged = shows("sec_pagetables", TABLES) && shows("kernel", TABLES + PAGE_SIZE);
+        let both = tables.is_some() && block.is_some();
+        for pages in tables.into_iter().chain(block) {
+            source.free_pages(pages);
+        }
+        __drain_for_test();
+        if !both || !charged {
+            return Err("the pages of a vCPU are not charged to who has it made");
+        }
+        if !shows("sec_pagetables", 0) || !shows("kernel", 0) || read_current(leaf) != 0 {
+            return Err("the pages of a vCPU that is gone are still charged");
+        }
+        Ok(())
+    }
+
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    with_root_controller("memory", "t_memcg_guest", |cg| {
+        if attach_pid(cg, PID).is_err() {
+            return TestResult::Fail("could not attach the test process");
+        }
+        let outcome = with_test_pid_provider(|| run(cg));
+        task_exited(PID);
+        outcome.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    })
+}
+#[cfg(all(target_arch = "x86_64", not(test), feature = "cgroup-memory"))]
+kernel_test_in!("filesystem/cgroupfs/memcg", smoke_memcg_guest_page_tables);
+
 /// `memory.stat` tells what an owner charges for by what it is.
 #[cfg(feature = "cgroup-memory")]
 fn smoke_memcg_kernel_charge_has_a_row() -> TestResult {

@@ -427,6 +427,20 @@ mod charged {
         }
     }
 
+    /// Charge `size` bytes of `item` to the cgroup of the task `pid`, past its limit if
+    /// there is no room. Which cgroup was charged.
+    fn charge_or_exceed(ops: &MemcgOps, pid: u64, item: KernelItem, node: usize, size: u64) -> u32 {
+        if let Some(id) = from_stock(pid, item, node, size) {
+            return id;
+        }
+        let own = cgroup_of(ops, pid);
+        let id = try_charge(ops, own, size).unwrap_or_else(|_| charge_anyway(ops, own, size));
+        if id != 0 {
+            count(ops, id, node, item, size as i64);
+        }
+        id
+    }
+
     /// `try_charge` with `GFP_KERNEL`, for [`KernelCharge::waiting`]. `Some(0)`: nobody is to
     /// be charged.
     fn charge_or_wait(item: KernelItem, node: usize, size: u64) -> Option<u32> {
@@ -475,6 +489,21 @@ mod charged {
             cow::set_frame_memcg(phys, crate::vmstat::kernel_word(id, item));
         }
         true
+    }
+
+    /// [`charge_frame`] for the new block of `1 << order` pages at `frame` when locks are
+    /// held, so that the charge can neither wait nor be refused. [`charge_first`] makes the
+    /// room, before the locks are taken.
+    pub fn charge_block_anyway(frame: PhysFrame, order: u8, item: KernelItem) {
+        let (Some(ops), Some(pid)) = (memcg::installed(), charged_pid()) else {
+            return;
+        };
+        let phys = frame.start_address();
+        let node = node_for_phys(phys.raw());
+        let id = charge_or_exceed(ops, pid, item, node, PAGE_SIZE << order);
+        if id != 0 {
+            cow::set_frame_memcg(phys, crate::vmstat::kernel_word(id, item));
+        }
     }
 
     /// Have `size` bytes ready on this CPU for what the current task charges next with locks
@@ -612,18 +641,9 @@ mod charged {
                 return Self::NONE;
             };
             let node = local_node();
-            let id = from_stock(pid, item, node, bytes).unwrap_or_else(|| {
-                let own = cgroup_of(ops, pid);
-                let id =
-                    try_charge(ops, own, bytes).unwrap_or_else(|_| charge_anyway(ops, own, bytes));
-                if id != 0 {
-                    count(ops, id, node, item, bytes as i64);
-                }
-                id
-            });
             Self {
                 bytes,
-                id,
+                id: charge_or_exceed(ops, pid, item, node, bytes),
                 item,
                 node: node as u8,
             }
@@ -753,8 +773,8 @@ mod charged {
 
 #[cfg(feature = "cgroup")]
 pub use charged::{
-    __drain_for_test, charge_first, charge_frame, make_up_for_tables, stocked, tasks_moved,
-    KernelCharge, BATCH,
+    __drain_for_test, charge_block_anyway, charge_first, charge_frame, make_up_for_tables, stocked,
+    tasks_moved, KernelCharge, BATCH,
 };
 #[cfg(feature = "cgroup")]
 pub(crate) use charged::{charge_table, drain, uncharge_frame};
@@ -817,6 +837,9 @@ mod uncharged {
     }
 
     #[inline]
+    pub fn charge_block_anyway(_frame: PhysFrame, _order: u8, _item: KernelItem) {}
+
+    #[inline]
     #[must_use]
     pub fn charge_first(_size: u64) -> bool {
         true
@@ -840,7 +863,8 @@ mod uncharged {
 
 #[cfg(not(feature = "cgroup"))]
 pub use uncharged::{
-    __drain_for_test, charge_first, charge_frame, make_up_for_tables, KernelCharge,
+    __drain_for_test, charge_block_anyway, charge_first, charge_frame, make_up_for_tables,
+    KernelCharge,
 };
 #[cfg(not(feature = "cgroup"))]
 pub(crate) use uncharged::{charge_table, uncharge_frame};

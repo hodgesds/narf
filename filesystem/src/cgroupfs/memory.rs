@@ -12,8 +12,7 @@
 //! the frame's final free uncharges that cgroup, whoever frees it. The kernel's
 //! allocators charge nothing by themselves (Linux charges kernel memory only
 //! with `__GFP_ACCOUNT`): an object that a task has the kernel make is charged
-//! by its owner with a `narf_memory::KernelCharge`. A pid-keyed charge hook
-//! remains for BPF maps and zswap payloads.
+//! by its owner (`narf_memory::kmem`).
 //!
 //! # What is enforced vs accounting-only
 //!
@@ -54,16 +53,14 @@
 //!   memory (`anon`), page cache (`file`) or tmpfs/shared-anonymous memory
 //!   (`file` and `shmem`, as in Linux), counted per NUMA node and moved with
 //!   a page that migrates between nodes. `kernel` is what else is charged
-//!   (what a `KernelCharge` holds, and the pid-keyed zswap-payload charges),
-//!   and `sock` what the buffers of sockets hold (`narf_memory::SockMemcg`).
+//!   (what `narf_memory::kmem` is asked to charge), and `sock` what the buffers of sockets hold (`narf_memory::SockMemcg`).
 //!   Which of the pages are active is what reclaim goes by
 //!   (`narf_memory::active`), counted per node and cgroup like the pages.
 //!   So are the pages of files that a program has mapped, that are dirty, and
 //!   that are being written (`file_mapped`, `file_dirty`, `file_writeback`).
 //!   The locked ones are `unevictable`, beside shared memory; the reader counts
 //!   them (`crate::node_stat`).
-//!   Keys NARF does not track per cgroup (those of the kernel's own memory and
-//!   of zswap) read `0`, in Linux's order. The pages that reclaim looks at (`pgscan`) and
+//!   Keys of what NARF does not have (those of zswap) read `0`, in Linux's order. The pages that reclaim looks at (`pgscan`) and
 //!   takes (`pgsteal`) count in the cgroup they are charged to and its
 //!   ancestors, by who reclaims: kswapd, a task that needs the memory or
 //!   lowers a limit (`direct`), or `memory.reclaim` (`proactive`). So do those
@@ -85,7 +82,8 @@
 //!   cgroup again. A page that would exceed `memory.swap.max` stays in memory
 //!   and counts as `max` and `fail` in `memory.swap.events`. Going over
 //!   `memory.swap.high` counts as `high` and has no other effect.
-//! * **zswap — accounting-only zero.** `memory.zswap.current` stays `0` and
+//! * **zswap — accounting-only zero.** No swap area is put behind
+//!   `narf_memory::zswap`, so `memory.zswap.current` stays `0` and
 //!   `memory.zswap.max` stores its limit without effect. (They are present so
 //!   systemd and container runtimes can read the knobs back rather than
 //!   seeing ENOENT.)
@@ -2050,8 +2048,8 @@ impl MemoryState {
         let current = self.current.load(Ordering::Acquire);
         let all_sock = self.sock.load(Ordering::Acquire);
         // `MEMCG_KMEM`, in whole pages: what is charged but is neither a user page nor
-        // socket memory, and not kept ready by a CPU. That is stacks, page tables, what a
-        // `KernelCharge` holds and the pid-keyed charges (zswap payloads).
+        // socket memory, and not kept ready by a CPU. That is stacks, page tables and
+        // what a `KernelCharge` holds.
         let (kernel_on, ready) = self.kernel_on_nodes();
         let kernel = current
             .saturating_sub(anon + file + all_sock + ready)
