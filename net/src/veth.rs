@@ -27,7 +27,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use crate::iface;
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
@@ -225,7 +225,7 @@ fn veth_newlink(req: &LinkReq<'_>, data: Option<&[u8]>) -> Result<String, i32> {
         }
     };
     {
-        let mut g = ENDS.lock();
+        let mut g = lock_with_spare(|| ENDS.lock(), 2);
         g.push(VethEnd {
             id: id_a,
             name: narf_lib::tcb_arena::TcbString::copy_from_str(&name_a),

@@ -91,7 +91,9 @@ fn smoke_xfrm_hash_table_agrees_with_a_list() -> TestResult {
             let odd = |e: &Entry| e.id % 2 == 1;
             let before = list.len();
             list.retain(|e| !odd(e));
-            if table.drain(odd).len() != before - list.len() {
+            let mut taken = 0;
+            table.drain(odd, |_| taken += 1);
+            if taken != before - list.len() {
                 return TestResult::Fail("other entries went than were named");
             }
         }

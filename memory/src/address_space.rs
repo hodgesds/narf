@@ -25,6 +25,7 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 #[path = "demand_wait.rs"]
 mod demand_wait;
@@ -468,45 +469,26 @@ pub fn with_shared_mapping_transaction<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-fn release_rmap_alias_reservations(sorted_phys: &[PhysAddr]) {
-    let mut first = 0;
-    while first < sorted_phys.len() {
-        let phys = sorted_phys[first];
-        let mut end = first + 1;
-        while end < sorted_phys.len() && sorted_phys[end] == phys {
-            end += 1;
-        }
-        crate::rmap::release_reserved_owner_slots(phys, end - first);
-        first = end;
+fn release_rmap_alias_reservations<'a>(frames: impl IntoIterator<Item = &'a PhysAddr>) {
+    for phys in frames {
+        crate::rmap::release_reserved_owner_slots(*phys, 1);
     }
 }
 
-/// Reserve rmap owner slots for a shared-mremap Duplicate alias, one
-/// reservation per distinct frame with a count for its duplicates.
+/// Reserve one rmap owner slot for each leaf of a shared-mremap Duplicate
+/// alias, or none.
 ///
-/// No shard-grouped batch counterpart is warranted here: the sort +
-/// distinct-frame grouping already collapses the per-leaf factor, so this
-/// takes one shard lock per distinct frame rather than one per alias leaf,
-/// and the per-frame reservation carries the duplicate count in a single
-/// call. A batched reserve would only collapse distinct frames that happen
-/// to share one of the 64 shards, and it would need cross-shard failure
-/// rollback (the prefix release below) duplicated in the rmap layer for a
-/// single one-shot setup caller. The per-leaf commit that follows already
-/// uses `add_reserved_multi`.
-fn reserve_rmap_alias_slots(sorted_phys: &mut [PhysAddr]) -> Result<(), ()> {
-    sorted_phys.sort_unstable_by_key(|phys| phys.raw());
-    let mut first = 0;
-    while first < sorted_phys.len() {
-        let phys = sorted_phys[first];
-        let mut end = first + 1;
-        while end < sorted_phys.len() && sorted_phys[end] == phys {
-            end += 1;
-        }
-        if crate::rmap::try_reserve_owner_slots(phys, end - first).is_err() {
-            release_rmap_alias_reservations(&sorted_phys[..first]);
+/// No shard-grouped batch counterpart is warranted here: it would only
+/// collapse frames that happen to share one of the 64 shards, and it would
+/// need cross-shard failure rollback (the prefix release below) duplicated in
+/// the rmap layer for a single one-shot setup caller. The per-leaf commit that
+/// follows already uses `add_reserved_multi`.
+fn reserve_rmap_alias_slots(frames: &TcbChunks<PhysAddr>) -> Result<(), ()> {
+    for (at, phys) in frames.iter().enumerate() {
+        if crate::rmap::try_reserve_owner_slots(*phys, 1).is_err() {
+            release_rmap_alias_reservations(frames.iter().take(at));
             return Err(());
         }
-        first = end;
     }
     Ok(())
 }
@@ -1085,7 +1067,7 @@ struct DeferredFlush {
     /// Data frames extracted by the splitting punch path or by
     /// MADV_DONTNEED (no owning region survives them); freed COW-aware at
     /// drain, after the batch flush.
-    loose_frames: Vec<crate::frame::PhysFrame>,
+    loose_frames: TcbChunks<crate::frame::PhysFrame>,
     pages: u64,
 }
 
@@ -8124,11 +8106,11 @@ impl AddressSpace {
 
         let tracks_resident_leaves = self.root.as_u64() != 0 && source_perms.prot_only().0 != 0;
         let mut leaf_phys = RegionBacking::new();
-        let mut reserved_phys = Vec::new();
+        let mut reserved_phys = TcbChunks::new();
         if tracks_resident_leaves {
             if mode == SharedMremapMode::Duplicate {
                 reserved_phys
-                    .try_reserve_exact(alias.phys.allocated_slots())
+                    .try_reserve(alias.phys.allocated_slots())
                     .map_err(|_| AddressSpaceError::AllocationFailed)?;
             }
             for (index, &phys) in alias.phys.indexed() {
@@ -8159,7 +8141,7 @@ impl AddressSpace {
                 }
             }
             if mode == SharedMremapMode::Duplicate {
-                reserve_rmap_alias_slots(&mut reserved_phys)
+                reserve_rmap_alias_slots(&reserved_phys)
                     .map_err(|_| AddressSpaceError::AllocationFailed)?;
             }
         }
@@ -9123,13 +9105,13 @@ impl AddressSpace {
         kept_regions
             .try_reserve_exact(replacement_count)
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
-        let mut to_free: Vec<crate::frame::PhysFrame> = Vec::new();
+        let mut to_free: TcbChunks<crate::frame::PhysFrame> = TcbChunks::new();
         to_free
-            .try_reserve_exact(private_release_count)
+            .try_reserve(private_release_count)
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
-        let mut shared_to_release: Vec<PhysAddr> = Vec::new();
+        let mut shared_to_release: TcbChunks<PhysAddr> = TcbChunks::new();
         shared_to_release
-            .try_reserve_exact(shared_release_count)
+            .try_reserve(shared_release_count)
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
         // Every preserved prefix/suffix is published only after the original
         // nodes and leaves have been retired. Prepare their arena capacity
@@ -9362,7 +9344,7 @@ impl AddressSpace {
             // `to_free` comes exclusively from `Region.phys`, whose backing
             // lists contain data frames only. The range flush above completed
             // before this batched owner drop.
-            crate::frame::free_frame_batch(&to_free);
+            to_free.pieces().for_each(crate::frame::free_frame_batch);
         }
         if let Some((frames, _, _)) = reclaimed {
             // SAFETY: detached from this root + unregistered above; the
@@ -9518,13 +9500,13 @@ impl AddressSpace {
                 private_release_count = private_release_count.saturating_add(resident);
             }
         });
-        let mut to_free: Vec<crate::frame::PhysFrame> = Vec::new();
+        let mut to_free: TcbChunks<crate::frame::PhysFrame> = TcbChunks::new();
         to_free
-            .try_reserve_exact(private_release_count)
+            .try_reserve(private_release_count)
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
-        let mut shared_to_release: Vec<PhysAddr> = Vec::new();
+        let mut shared_to_release: TcbChunks<PhysAddr> = TcbChunks::new();
         shared_to_release
-            .try_reserve_exact(shared_release_count)
+            .try_reserve(shared_release_count)
             .map_err(|_| AddressSpaceError::AllocationFailed)?;
 
         // Commit: per overlapping region, clear the window's leaves locally
@@ -9650,7 +9632,7 @@ impl AddressSpace {
             // `to_free` comes exclusively from retained regions' phys lists
             // snapshotted under the lock above; the range flush completed
             // before this batched owner drop.
-            crate::frame::free_frame_batch(&to_free);
+            to_free.pieces().for_each(crate::frame::free_frame_batch);
         }
         Ok(ZapOutcome::Retained)
     }
@@ -9822,13 +9804,16 @@ impl AddressSpace {
         base: u64,
         pages: u64,
         punched_pages: u64,
-        frames: Vec<crate::frame::PhysFrame>,
+        frames: TcbChunks<crate::frame::PhysFrame>,
         page_tables: Vec<crate::frame::PhysFrame>,
     ) {
         enum Outcome {
             Queued,
             Drain(DeferredFlush),
-            Fallback(Vec<crate::frame::PhysFrame>, Vec<crate::frame::PhysFrame>),
+            Fallback(
+                TcbChunks<crate::frame::PhysFrame>,
+                Vec<crate::frame::PhysFrame>,
+            ),
         }
         let outcome = {
             let mut d = self.deferred_flush.lock();
@@ -9862,7 +9847,7 @@ impl AddressSpace {
                     !page_tables.is_empty(),
                 );
                 if self.root.as_u64() != 0 {
-                    crate::frame::free_frame_batch(&frames);
+                    frames.pieces().for_each(crate::frame::free_frame_batch);
                 }
                 if !page_tables.is_empty() {
                     // SAFETY: detached + unregistered by the caller; the
@@ -9899,7 +9884,8 @@ impl AddressSpace {
         if self.root.as_u64() != 0 && !batch.loose_frames.is_empty() {
             // Extracted data frames from splitting punches: COW-aware batch
             // free, same as the synchronous path's `free_frame_batch`.
-            crate::frame::free_frame_batch(&batch.loose_frames);
+            let loose = batch.loose_frames.pieces();
+            loose.for_each(crate::frame::free_frame_batch);
         }
     }
 
@@ -11028,7 +11014,16 @@ impl AddressSpace {
             return Ok(false);
         }
         let perms = region.perms;
-        if let Err(error) = install(phys, perms) {
+        // The device that has the frame may have been suspended since it named
+        // it. The page then belongs to the mapping without a leaf, and the access
+        // that is made again finds the revocation and waits for the device.
+        let revoked = perms.contains(RegionPerms::SHARED) && device_revoke::is_revoked(phys);
+        let installed = if revoked {
+            Ok(())
+        } else {
+            install(phys, perms)
+        };
+        if let Err(error) = installed {
             // The frame is still owned by the fault path. Keep metadata lazy
             // so a later fault can retry, and let the caller release the
             // unpublished frame after this lock is dropped.
@@ -12323,7 +12318,7 @@ impl AddressSpace {
             // `scalar` records chunk positions the per-page loop below
             // must still finish: the whole chunk when the batched
             // install reports nothing installed, or only the pages the
-            // scatter call did not reach. `to_release` records frames
+            // scatter call did not reach or was not given. `to_release` records frames
             // the caller releases after the hold, exactly as the old
             // loop did.
             let mut pending: Vec<(usize, PhysAddr, bool)> = Vec::new();
@@ -12372,6 +12367,12 @@ impl AddressSpace {
                                     Some(slot) => {
                                         if slot.raw() != 0 {
                                             pending.push((pos, phys, true));
+                                        } else if region.perms.contains(RegionPerms::SHARED)
+                                            && device_revoke::is_revoked(phys)
+                                        {
+                                            // It gets no leaf now: see
+                                            // `finish_demand_page`.
+                                            scalar.push(pos);
                                         } else {
                                             // SAFETY: the borrow ends
                                             // here; only the raw pointer
@@ -12425,6 +12426,7 @@ impl AddressSpace {
                             // `pending` is discarded — its tickets were
                             // never touched, so the loop re-validates
                             // those pages exactly as before.
+                            scalar.clear();
                             scalar.extend(0..chunk.len());
                         }
                     }
@@ -12756,6 +12758,45 @@ impl AddressSpace {
             region.base.as_u64() < hi && lo < region.base.as_u64().saturating_add(region.len)
         });
         huge || self.regions.lock().overlapping(lo, hi).next().is_some()
+    }
+
+    /// The first address in `[lo, hi)` that lies in a mapping, ordinary or
+    /// hugetlb (`find_vma`). `None` where there is no mapping.
+    pub fn next_mapped(&self, lo: u64, hi: u64) -> Option<u64> {
+        let huge = self
+            .huge_regions
+            .lock()
+            .iter()
+            .filter(|region| {
+                region.base.as_u64() < hi && lo < region.base.as_u64().saturating_add(region.len)
+            })
+            .map(|region| region.base.as_u64())
+            .min();
+        let regular = self
+            .regions
+            .lock()
+            .overlapping(lo, hi)
+            .next()
+            .map(|region| region.base.as_u64());
+        huge.into_iter().chain(regular).min().map(|at| at.max(lo))
+    }
+
+    /// The first page in `[lo, hi)` of an ordinary mapping that has a frame. What a
+    /// mapping has no block of backing for is stepped over at once.
+    pub fn next_resident(&self, lo: u64, hi: u64) -> Option<u64> {
+        let regions = self.regions.lock();
+        let found = regions.overlapping(lo, hi).find_map(|region| {
+            let base = region.base.as_u64();
+            let end = hi.min(base.saturating_add(region.len));
+            let first = (lo.max(base) - base) >> 12;
+            let last = (end - base).div_ceil(4096);
+            region
+                .phys
+                .indexed_range(first as usize, last as usize)
+                .find(|(_, phys)| phys.raw() != 0)
+                .map(|(index, _)| base + index as u64 * 4096)
+        });
+        found
     }
 
     /// End of the contiguous mapped prefix across ordinary and explicit
@@ -13411,7 +13452,7 @@ impl AddressSpace {
             // would also map a frame the batch then frees.)
             return Err(AddressSpaceError::NotImplemented);
         }
-        let mut hits = Vec::new();
+        let mut total_pages = 0;
         // Wholesale in-place perms replacement bypasses the insert/remove
         // accounting primitives — replay each hit's flat contribution.
         let mut acct_delta = RegionAcct::default();
@@ -13434,11 +13475,11 @@ impl AddressSpace {
             downgrade |= access_downgrade(r.perms, new_perms);
             r.perms = new_perms;
             acct_delta.add_flat(r.perms, r.len);
-            hits.push(r.clone());
+            total_pages += r.len.div_ceil(0x1000);
         });
         g.acct.exchange(&acct_delta, &acct_sub);
         self.settle_commit(&mut g, Committed::new());
-        if hits.is_empty() {
+        if total_pages == 0 {
             return Err(AddressSpaceError::Unmapped);
         }
         if downgrade {
@@ -13446,19 +13487,14 @@ impl AddressSpace {
             // READ/WRITE removal: same region-lock hold as the new perms.
             self.notify_invalidate(lo, hi, crate::mmu_notifier::MmuNotifierEvent::ProtectionVma);
         }
-        // SAFETY: same identity-mapping precondition as
-        // `materialize`. Each touched region's pages were
-        // previously installed with map_4kb; we re-install with
-        // the new flag set, which on x86_64's map_4kb takes the
-        // AlreadyMapped path on the second pass. We reach the
-        // PTE-level update by tearing down + re-installing each
-        // page (cheaper than adding a per-arch in-place mutate
-        // helper, since map_4kb already handles the leaf rewrite).
-        // SAFETY: Valid memory or trusted environment
-        let total_pages = hits.iter().map(|region| (region.len + 0xFFF) >> 12).sum();
+        // Each touched region's pages were previously installed with
+        // map_4kb; their leaves are rewritten in place with the new flag
+        // set, straight from the table, as a copy of its rows would be made
+        // with the lock held.
+        let changed = g.overlapping(lo, hi);
         // SAFETY: the regions lock pins every backing slot, and `self.root`
         // satisfies the same live identity-map contract as `materialize`.
-        unsafe { self.rewrite_perms_pages(hits.iter(), total_pages, &g.guard_pages, false) };
+        unsafe { self.rewrite_perms_pages(changed, total_pages, &g.guard_pages, false) };
         drop(g);
         Ok(())
     }
@@ -13572,11 +13608,11 @@ impl AddressSpace {
         let Some(hi) = lo.checked_add(len) else {
             return alloc::vec::Vec::new();
         };
-        self.regions
-            .lock()
-            .overlapping(lo, hi)
-            .map(|r| r.perms)
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.regions.lock(),
+            |regions| regions.overlapping(lo, hi).count(),
+            |regions, perms| perms.extend(regions.overlapping(lo, hi).map(|r| r.perms)),
+        )
     }
 
     /// The mappings of base pages that `[base, base+len)` touches, in address
@@ -13590,16 +13626,18 @@ impl AddressSpace {
         let Some(hi) = lo.checked_add(len) else {
             return alloc::vec::Vec::new();
         };
-        self.regions
-            .lock()
-            .overlapping(lo, hi)
-            .map(|r| RegionMetadata {
-                base: r.base,
-                len: r.len,
-                perms: r.perms,
-                kernel_page_kb: 4,
-            })
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.regions.lock(),
+            |regions| regions.overlapping(lo, hi).count(),
+            |regions, found| {
+                found.extend(regions.overlapping(lo, hi).map(|r| RegionMetadata {
+                    base: r.base,
+                    len: r.len,
+                    perms: r.perms,
+                    kernel_page_kb: 4,
+                }));
+            },
+        )
     }
 
     /// The first mapping of base pages that `[base, base+len)` touches.
@@ -13999,7 +14037,7 @@ impl AddressSpace {
     /// [`Self::madvise_dontneed`] for `[lo, hi)`, which is mapped. The caller
     /// holds the VMA transaction and keeps swap transitions out.
     fn dontneed_window(&self, lo: u64, hi: u64) -> Result<(), AddressSpaceError> {
-        let mut to_release: Vec<crate::frame::PhysFrame> = Vec::new();
+        let mut to_release: TcbChunks<crate::frame::PhysFrame> = TcbChunks::new();
         // Collect the frames to free outside the lock. We stamp
         // `phys[i] = 0` AND tear down the leaf PTE while we hold the
         // lock, so a concurrent demand-fault observes a consistent
@@ -14126,7 +14164,7 @@ impl AddressSpace {
             // `to_release` is authoritative data backing only. The batched
             // allocator path consults COW ownership once per touched shard;
             // frames shared with another AS remain live.
-            crate::frame::free_frame_batch(&to_release);
+            to_release.pieces().for_each(crate::frame::free_frame_batch);
         }
         Ok(())
     }
@@ -14165,8 +14203,8 @@ impl AddressSpace {
         hi: u64,
         huge_stop: u64,
         allow_locked: bool,
-    ) -> (Vec<(u64, u64)>, Result<(), AddressSpaceError>) {
-        let mut spans: Vec<(u64, u64)> = Vec::new();
+    ) -> (TcbChunks<(u64, u64)>, Result<(), AddressSpaceError>) {
+        let mut spans: TcbChunks<(u64, u64)> = TcbChunks::new();
         let mut cursor = lo;
         let mut hole = false;
         let mut no_room = false;
@@ -16891,9 +16929,10 @@ impl AddressSpace {
         if destinations.is_empty() {
             return Err(AddressSpaceError::InvalidNode);
         }
-        let mut candidates: Vec<(VirtAddr, usize)> = {
+        // In pieces: as many as there are pages, listed with the table locked.
+        let mut candidates: TcbChunks<(VirtAddr, usize)> = {
             let regions = self.regions.lock();
-            let mut out = Vec::new();
+            let mut out = TcbChunks::new();
             for region in regions.iter() {
                 if region.perms.contains(RegionPerms::SHARED) {
                     continue;
@@ -16963,7 +17002,7 @@ impl AddressSpace {
         let begin = start.as_u64();
         let end = begin.saturating_add(len);
         // Address, index of a hugetlb page, base pages, shared.
-        let mut candidates: Vec<(VirtAddr, Option<u64>, usize, bool)> = Vec::new();
+        let mut candidates: TcbChunks<(VirtAddr, Option<u64>, usize, bool)> = TcbChunks::new();
         let mut failed = 0usize;
         let audit = matches!(conform, Conform::Audit);
         let moves = matches!(conform, Conform::Move(..));

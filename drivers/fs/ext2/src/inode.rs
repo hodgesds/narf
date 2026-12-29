@@ -549,6 +549,15 @@ impl Inode {
         }
     }
 
+    /// Build a whiteout inode: the character device 0/0, mode 0. Its
+    /// `i_block` words say device number 0 as they are.
+    pub fn new_whiteout() -> Self {
+        Self {
+            mode: S_IFCHR,
+            ..Self::new_regular(0)
+        }
+    }
+
     /// Build a fresh directory inode.
     pub fn new_directory(perms: u16) -> Self {
         Self {

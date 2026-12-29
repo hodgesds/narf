@@ -9,10 +9,10 @@
 //! just as Linux's task accounting is not a transaction across all counters.
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use narf_block::stats::ProcessStorageIo;
 use narf_filesystem::procfs::ProcessIo;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -58,7 +58,7 @@ pub(crate) struct ProcessIoGroup {
 
 #[derive(Default)]
 struct IoMembers {
-    live: Vec<Arc<TaskIoCounters>>,
+    live: TcbChunks<Arc<TaskIoCounters>>,
     retired: TaskIoAccounting,
     children: ProcessIo,
 }

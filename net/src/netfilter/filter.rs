@@ -26,7 +26,7 @@ use core::sync::atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::mutex::Mutex;
-use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock, OnceLock};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkFuture, WorkRef};
 
 use super::rules::{BaseHook, Chain, ElemData, Garbage, Match, Rule, Table};
@@ -645,7 +645,7 @@ fn retire(old: Arc<Live>) {
         // A listing or a batch may have the same tables.
         Ok(live) => discard(Arc::into_inner(live.tables).unwrap_or_default()),
         Err(old) => {
-            RETIRED.lock().push(old);
+            lock_with_spare(|| RETIRED.lock(), 1).push(old);
             arm_destroy();
         }
     }
@@ -656,7 +656,7 @@ fn retire(old: Arc<Live>) {
 fn discard(tables: Vec<Arc<Table>>) {
     let mut garbage = Garbage::new(tables);
     if !garbage.free(FREED_AT_ONCE) {
-        GARBAGE.lock().push(garbage);
+        lock_with_spare(|| GARBAGE.lock(), 1).push(garbage);
         arm_destroy();
     }
 }
@@ -687,7 +687,7 @@ fn free_garbage() -> bool {
         return false;
     };
     if !garbage.free(FREED_AT_ONCE) {
-        GARBAGE.lock().push(garbage);
+        lock_with_spare(|| GARBAGE.lock(), 1).push(garbage);
     }
     true
 }
