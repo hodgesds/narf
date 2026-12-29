@@ -271,3 +271,83 @@ kernel_test_in!(
     "syscall_abi/ipv6_sysctl",
     smoke_abi_ipv6_datagrams_count_when_they_are_read
 );
+
+/// `udpv6_sendmsg`, `__ip6_datagram_connect`, `tcp_v6_connect`: with `IPV6_FLOWINFO_SEND` an
+/// address names the flow label, which has to be one of the socket's while somebody has one
+/// for himself.
+fn smoke_abi_ipv6_flowinfo_send() -> TestResult {
+    const MANAGER: u64 = 32;
+    const FLOWINFO_SEND: u64 = 33;
+    const EXCLUSIVE: u8 = 1;
+    const EINVAL: i64 = -22;
+    const OWN: u32 = 0x1_2345;
+    let to = |label: u32| {
+        let mut addr = elsewhere(31_978);
+        addr[4..8].copy_from_slice(&label.to_be_bytes());
+        addr[8..24].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        addr
+    };
+    let connect = |fd: u64, label: u32| {
+        let addr = to(label);
+        let args = a2(fd, addr.as_ptr() as u64, addr.len() as u64);
+        call(Syscall::SocketConnect.raw(), args)
+    };
+    let send = |fd: u64, label: u32| {
+        let addr = to(label);
+        let args = SyscallArgs {
+            arg0: fd,
+            arg1: b"narf".as_ptr() as u64,
+            arg2: 4,
+            arg4: addr.as_ptr() as u64,
+            arg5: addr.len() as u64,
+            ..SyscallArgs::default()
+        };
+        call(Syscall::SocketSend.raw(), args)
+    };
+    let steps = |fd: u64, stream: u64| {
+        let mut request = [0u8; 32];
+        request[..2].copy_from_slice(&[0x20, 1]);
+        request[16..20].copy_from_slice(&OWN.to_be_bytes());
+        request[21] = EXCLUSIVE;
+        request[22..24].copy_from_slice(&1u16.to_ne_bytes());
+        if tell(fd, MANAGER, &mut request) != 0 {
+            return Err("a socket is refused a label");
+        }
+        if send(fd, OWN + 1) != Some(4) {
+            return Err("a label in an address counts without IPV6_FLOWINFO_SEND");
+        }
+        for fd in [fd, stream] {
+            if tell(fd, FLOWINFO_SEND, &mut 1i32.to_ne_bytes()) != 0 {
+                return Err("IPV6_FLOWINFO_SEND is refused");
+            }
+        }
+        if send(fd, OWN + 1) != Some(EINVAL) || send(fd, OWN) != Some(4) {
+            return Err("a send goes by another label than those of its socket");
+        }
+        if connect(stream, OWN) != Some(EINVAL) || connect(fd, OWN + 1) != Some(EINVAL) {
+            return Err("a connection has a label that is not its socket's");
+        }
+        let (mut name, mut len) = ([0u8; 28], 28u32);
+        let args = a2(fd, name.as_mut_ptr() as u64, (&raw mut len) as u64);
+        if connect(fd, OWN) != Some(0) || call(Syscall::SocketGetPeerName.raw(), args) != Some(0) {
+            return Err("a socket cannot connect with its own label");
+        }
+        if name[4..8] != OWN.to_be_bytes() {
+            return Err("the name of the peer does not have the label");
+        }
+        Ok(())
+    };
+    with_setup(|| {
+        let open = |kind: u64| {
+            let fd = call(Syscall::SocketOpen.raw(), a2(AF_INET6.into(), kind, 0));
+            fd.and_then(|fd| u64::try_from(fd).ok()).ok_or("no socket")
+        };
+        let (fd, stream) = (open(SOCK_DGRAM)?, open(SOCK_STREAM)?);
+        let outcome = steps(fd, stream);
+        for fd in [fd, stream] {
+            let _ = call(Syscall::Close.raw(), a0(fd));
+        }
+        outcome
+    })
+}
+kernel_test_in!("syscall_abi/ipv6_sysctl", smoke_abi_ipv6_flowinfo_send);

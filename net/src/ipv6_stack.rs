@@ -776,7 +776,9 @@ pub struct Udp6TxOpts {
     /// The hop limit is that of the device instead of the one that was given
     /// (`ip6_sk_dst_hoplimit` without `IPV6_UNICAST_HOPS`).
     pub device_hop_limit: bool,
-    /// Whether the datagram is given a flow label.
+    /// The flow label that the send names, or 0.
+    pub flow_label: u32,
+    /// Whether the datagram is given a flow label, if that is 0.
     pub auto_label: flowlabel::Auto,
 }
 
@@ -1243,7 +1245,7 @@ pub fn send_udp_tstamped(
     let hop_limit = if hop_limit == 0 { 64 } else { hop_limit };
     let flowinfo = flowlabel::complete(
         net_ns_id,
-        u32::from(traffic_class) << 20,
+        (u32::from(traffic_class) << 20) | (tx.flow_label & flowlabel::MASK),
         tx.auto_label,
         (&source, &destination),
         NEXT_HEADER_UDP,

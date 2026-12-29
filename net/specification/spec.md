@@ -5462,7 +5462,10 @@ References (public-only, all IETF documents):
   none to neighbour discovery and to what a tunnel sends. That of a TCP connection
   (`tcp::flow_label`) is random and changes when a segment times out, unless
   `SO_TXREHASH` is off. `net.ipv6.flowlabel_reflect` gives connections (1), resets (2)
-  and echo replies (4) that of the packet they answer. `IPV6_FLOWLABEL_MGR` has a socket
+  and echo replies (4) that of the packet they answer. With `IPV6_FLOWINFO_SEND` a
+  socket names it in the address of a send or a connection (`fl6_sock_lookup`): one of its
+  own, or any (else EINVAL) while nobody in the namespace has one that is not for all.
+  `IPV6_FLOWLABEL_MGR` has a socket
   hold labels alone or with a process, a user or all (`flowlabel::Held`), for as long as
   it is open and for their linger time after that; `/proc/net/ip6_flowlabel` lists them.
   Without CAP_NET_ADMIN over the host a socket holds 32, one that it has asked for twice

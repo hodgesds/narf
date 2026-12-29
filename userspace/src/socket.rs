@@ -7561,7 +7561,7 @@ impl SocketFile {
                     ));
                 }
                 return match self.peer_addr() {
-                    Some(a) => SocketOpResult::Addr(a),
+                    Some(a) => SocketOpResult::Addr(self.with_label(a)),
                     None => SocketOpResult::Err(SockError::NotConnected),
                 };
             }
@@ -11845,6 +11845,9 @@ impl SocketFile {
                     Ok(parsed) => parsed,
                     Err(e) => return SocketOpResult::Err(e),
                 };
+                if let Err(e) = self.connect_with_label_of(&addr) {
+                    return SocketOpResult::Err(e);
+                }
                 let mut state = self.state.lock();
                 if let SocketState::Inet6Raw { peer, .. } = &mut *state {
                     *peer = Some((ip, port));
@@ -11860,6 +11863,11 @@ impl SocketFile {
                 if flags & MSG_OOB != 0 {
                     return SocketOpResult::Err(SockError::NotSupported);
                 }
+                // `rawv6_sendmsg`: of the address, or without one that of the connection.
+                let flow_label = match addr.as_ref().map(|a| self.label_named_by(a)) {
+                    Some(named) => named,
+                    None => Ok(self.options.lock().ext.ipv6_flow_label),
+                };
                 let explicit = match addr {
                     Some(a) if a.body.len() < SOCKADDR_IN6_BODY_LEN => {
                         return SocketOpResult::Err(SockError::InvalidArg)
@@ -11905,6 +11913,10 @@ impl SocketFile {
                     }
                 };
                 let dest = inet6_raw::or_loopback(dest);
+                let flow_label = match flow_label {
+                    Ok(label) => label,
+                    Err(e) => return SocketOpResult::Err(e),
+                };
                 const LOOPBACK_V6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
                 if dest.0 == LOOPBACK_V6 {
                     match narf_net::ipv6_stack::raw_passes_loopback(
@@ -11973,7 +11985,7 @@ impl SocketFile {
                             device_mtu: options.ipv6_mtu_discover >= 3,
                             by: flow.by,
                             nexthop: Some(way.nexthop),
-                            flowinfo: u32::from(flow.by.tos) << 20,
+                            flowinfo: (u32::from(flow.by.tos) << 20) | flow_label,
                             auto_label: options.ext.ipv6_autoflowlabel.into(),
                         },
                     ) {
@@ -14413,6 +14425,9 @@ impl SocketFile {
                     Ok(v) => v,
                     Err(e) => return SocketOpResult::Err(e),
                 };
+                if let Err(e) = self.connect_with_label_of(&addr) {
+                    return SocketOpResult::Err(e);
+                }
                 self.tcp_connect6(ip, port, scope_id)
             }
             SocketOp::Send {

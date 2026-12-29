@@ -2,15 +2,15 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! What an AF_INET6 socket says of flow labels: `IPV6_AUTOFLOWLABEL` and
+//! What an AF_INET6 socket says of flow labels: `IPV6_AUTOFLOWLABEL`, `IPV6_FLOWINFO_SEND` and
 //! `IPV6_FLOWLABEL_MGR` (`ipv6_flowlabel_opt`, `ipv6_flowlabel_opt_get`,
-//! net/ipv6/ip6_flowlabel.c of v6.17). [`narf_net::ipv6::flowlabel`] has the labels.
+//! net/ipv6/ip6_flowlabel.c of v7.4). [`narf_net::ipv6::flowlabel`] has the labels.
 
 use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
 use narf_net::ipv6::flowlabel::{self, Caller, Reflect, Request, FLAG_REFLECT, FLAG_REMOTE};
 use narf_net::tcp::flow_label::{self as connection, SocketLabel};
 
-use super::{SockOptions, SocketFile};
+use super::{SockAddr, SockError, SockOptions, SocketFile};
 
 const EPERM: i32 = 1;
 const ESRCH: i32 = 3;
@@ -33,6 +33,7 @@ pub(super) fn of_connection(options: &SockOptions) -> SocketLabel {
         auto: options.ext.ipv6_autoflowlabel.into(),
         reflects: options.ext.ipv6_repflow,
         keeps: options.ext.txrehash == 0,
+        own: options.ext.ipv6_flow_label,
     }
 }
 
@@ -40,6 +41,43 @@ impl SocketFile {
     /// The connection of the socket has what its options say of labels.
     pub(super) fn give_label6(&self) {
         self.update_tcb(|id, options| connection::set(id, of_connection(options)));
+    }
+
+    /// The label that `addr`, a `sockaddr_in6`, names for a packet or a connection, 0 for
+    /// none and without `IPV6_FLOWINFO_SEND` (`udpv6_sendmsg`, `rawv6_sendmsg`,
+    /// `tcp_v6_connect`). EINVAL for one that the socket may not have (`fl6_sock_lookup`).
+    pub(super) fn label_named_by(&self, addr: &SockAddr) -> Result<u32, SockError> {
+        // Behind the port.
+        let flowinfo = addr.body.get(2..6).and_then(|raw| raw.first_chunk::<4>());
+        let label = flowinfo.map_or(0, |raw| u32::from_be_bytes(*raw) & flowlabel::MASK);
+        let options = self.options.lock();
+        if label == 0 || addr.family != super::AF_INET6 || !options.ext.ipv6_flowinfo_send {
+            return Ok(0);
+        }
+        let held = &options.ext.ipv6_flow_labels;
+        held.may_use(self.net_ns_id(), label)
+            .then_some(label)
+            .ok_or(SockError::InvalidArg)
+    }
+
+    /// [`Self::label_named_by`] for `connect`: the packets of the socket have the label from
+    /// then on (`np->flow_label`).
+    pub(super) fn connect_with_label_of(&self, addr: &SockAddr) -> Result<(), SockError> {
+        let label = self.label_named_by(addr)?;
+        self.options.lock().ext.ipv6_flow_label = label;
+        Ok(())
+    }
+
+    /// `inet6_getname`: the name `peer` of the other end has the label of the socket, with
+    /// `IPV6_FLOWINFO_SEND`.
+    pub(super) fn with_label(&self, mut peer: SockAddr) -> SockAddr {
+        let options = self.options.lock();
+        if peer.family == super::AF_INET6 && options.ext.ipv6_flowinfo_send {
+            if let Some(flowinfo) = peer.body.get_mut(2..6) {
+                flowinfo.copy_from_slice(&options.ext.ipv6_flow_label.to_be_bytes());
+            }
+        }
+        peer
     }
 
     fn is_tcp6(&self) -> bool {
