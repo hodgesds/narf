@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! `RTM_GETNETCONF` and `RTM_NEWNETCONF` for IPv4 (`inet_netconf_*`, net/ipv4/devinet.c of
-//! v6.17): the `net.ipv4.conf` settings that routing daemons follow (`ip -4 monitor
+//! v7.4): the `net.ipv4.conf` settings that routing daemons follow (`ip -4 monitor
 //! netconf`).
 
 use alloc::vec::Vec;

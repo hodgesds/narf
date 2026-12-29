@@ -52,7 +52,7 @@ fn capture_b(frame: &[u8], _: crate::TxMeta) -> Result<(), ()> {
 /// The IPv4 packets, with the MAC that they go to, that left since the last time.
 fn taken(sent: &IrqSafeSpinLock<Vec<Vec<u8>>>) -> Vec<([u8; 6], Vec<u8>)> {
     let mut frames = core::mem::take(&mut *sent.lock());
-    frames.retain(|f| f.get(12..14) == Some(&[8, 0]));
+    frames.retain(|f| f.len() > ETH_HDR_LEN + 20 && f[12..14] == [8, 0]);
     let split = |f: &Vec<u8>| {
         let mut mac = [0; 6];
         mac.copy_from_slice(&f[..6]);
@@ -105,13 +105,8 @@ fn told() -> Option<(u8, u8, u8)> {
 fn in_a_router(body: impl FnOnce() -> Outcome) -> TestResult {
     crate::create_network_namespace(NET);
     for (name, mac, ip, send) in [
-        (
-            A,
-            MAC_A,
-            A_IP,
-            capture_a as fn(&[u8], crate::TxMeta) -> Result<(), ()>,
-        ),
-        (B, MAC_B, B_IP, capture_b),
+        (A, MAC_A, A_IP, capture_a as iface::SendFn),
+        (B, MAC_B, B_IP, capture_b as iface::SendFn),
     ] {
         iface::register(name, mac, send);
         iface::set_net_ns(name, NET);
