@@ -187,21 +187,35 @@ fn reclaim_from_node(ctx: &ReclaimCtx, node: usize, worker: usize, workers: usiz
         }
         freed += of_all.swap_out_frames(&shared, target.saturating_sub(freed), scan);
     }
+    drop(of_all);
     if swap && freed < target && worker == 0 && (!direct || last_try) {
-        freed += swap_out_unlisted_pages(&mut of_all, target - freed, scan);
+        freed += swap_out_unlisted_pages(node, target - freed, scan);
     }
     freed
 }
 
-/// Take up to `wanted` pages that no look through the frames finds: those that a fork
-/// left to a process which has not touched them, and that nobody maps, as after the end
-/// of its parent.
+/// Take up to `wanted` pages of `node` that no look through the frames finds: those that a
+/// fork left to a process which has not touched them, and that nobody maps, as after the
+/// end of its parent.
+///
+/// That means looking through address spaces, so a call goes through a part of them and
+/// the next one goes on there.
 #[cfg(target_arch = "x86_64")]
-fn swap_out_unlisted_pages(of_all: &mut SharedSwapOut, wanted: usize, scan: AnonScan) -> usize {
+fn swap_out_unlisted_pages(node: usize, wanted: usize, scan: AnonScan) -> usize {
+    /// The first task of the next call, for each node.
+    static NEXT: [AtomicU64; MAX_NUMA_NODES] = [const { AtomicU64::new(0) }; MAX_NUMA_NODES];
+
+    // By task.
+    let mut tasks = crate::task::snapshot_identities();
+    let next = NEXT[node].load(Ordering::Relaxed);
+    let before = tasks.partition_point(|&(tid, _)| tid < next);
+    tasks.rotate_left(before);
+    let mut of_all = SharedSwapOut::new();
     let mut seen: alloc::vec::Vec<u64> = alloc::vec::Vec::new();
     let mut freed = 0;
-    for (tid, pid) in crate::task::snapshot_identities() {
-        if freed >= wanted {
+    for (tid, pid) in tasks {
+        if freed >= wanted || of_all.has_asked_enough(&scan) {
+            NEXT[node].store(tid, Ordering::Relaxed);
             break;
         }
         if pid == 0 {

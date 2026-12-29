@@ -3064,8 +3064,11 @@ failure of the call. A node without memory ends it with `ENODEV`, one outside
 `cpuset.mems` with `EACCES`, and a page that found no memory there with the
 number of pages left (`do_pages_move`). A private page that a fork shares counts as
 mapped by others, also while they have not touched it, and `MPOL_MF_MOVE_ALL` moves it
-for all of them; on aarch64 the caller gets a copy on the node. `migrate_pages(2)` moves the caller's resident private pages
-between node masks. `set_mempolicy(2)` and `mbind(2)` placement
+for all of them; of one that KSM merged the caller gets a copy. `migrate_pages(2)` moves
+the caller's resident private pages between node masks. There, and in `mbind(2)`, a page
+that a fork shares stays without `MPOL_MF_MOVE_ALL`, which is no failure
+(`migrate_folio_add`); `migrate_pages(2)` has that with `CAP_SYS_NICE`.
+`set_mempolicy(2)` and `mbind(2)` placement
 is intersected with the task's cgroup-v2 `cpuset.mems.effective` mask. It
 covers private anonymous pages, pages read back from swap, copy-on-write
 copies, the pages a private mapping of a file keeps, pages that `mlock` fills,

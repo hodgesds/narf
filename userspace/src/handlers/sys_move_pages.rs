@@ -89,28 +89,19 @@ pub(crate) fn move_registry_frame(
 }
 
 /// Move the page at `va` of `space`, in frame `phys`, which a fork shares, to `node` for
-/// everybody who has it.
-#[cfg(target_arch = "x86_64")]
+/// everybody who has it. LINUX-GAP: `None` for one that KSM merged, of which the caller
+/// gets a copy.
 fn move_shared_page(
-    space: &Arc<AddressSpace>,
+    space: &AddressSpace,
     va: u64,
     phys: narf_memory::PhysAddr,
     node: usize,
 ) -> Option<Result<(), narf_memory::migrate::MigrateError>> {
-    let va = VirtAddr::new(va);
-    let moved = narf_memory::migrate::migrate_shared_private_page(space, va, phys, node);
-    Some(moved.map(|_| ()))
-}
-
-/// LINUX-GAP: aarch64 moves the caller's mapping alone, which gets a copy.
-#[cfg(not(target_arch = "x86_64"))]
-fn move_shared_page(
-    _space: &Arc<AddressSpace>,
-    _va: u64,
-    _phys: narf_memory::PhysAddr,
-    _node: usize,
-) -> Option<Result<(), narf_memory::migrate::MigrateError>> {
-    None
+    use narf_memory::migrate::{migrate_shared_private_page, MigrateError};
+    match migrate_shared_private_page(space, VirtAddr::new(va), phys, node) {
+        Err(MigrateError::MultiOwner) => None,
+        moved => Some(moved.map(|_| ())),
+    }
 }
 
 /// `move_pages(pid, count, pages, nodes, status, flags)` — query or move

@@ -27,25 +27,29 @@ mod tests;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::vec::Vec;
 
-use super::{fork_family, vma_lock, AddressSpace, LateUser, SwapPageState};
+use super::fork_family::{self, ASK_DIRECT};
+use super::{vma_lock, AddressSpace, LateUser, SwapPageState};
 use crate::frame::cow;
 use crate::reclaim::{AnonScan, ReclaimFlags};
 use crate::rmap::Owner;
 use crate::swap::{SharedVictim, SwapError, SwapVictim};
 use crate::vmstat::ReclaimTally;
-use crate::x86_64::paging::{test_and_clear_accessed, translate};
+use crate::x86_64::paging::{missing_tables, test_and_clear_accessed, translate};
 use crate::{PhysAddr, VirtAddr};
 
 /// Pages looked at under one hold of a region lock.
 const LOOK: usize = 4096;
+/// The same after a fork, when the page tables are asked for each.
+const LOOK_FORKED: usize = 512;
 /// Shared pages taken from one such look.
 const TAKE: usize = 64;
 
 impl AddressSpace {
     /// Mark the page at `page` as on its way out, if it may go: it is a private,
     /// unlocked page that lies in `phys`, and nobody else is at work on it. Returns
-    /// whether it has a leaf, or `None` if it is not marked.
-    fn begin_shared_eviction(&self, page: VirtAddr, phys: PhysAddr) -> Option<bool> {
+    /// whether it has a leaf, and how many page tables are missing for one, or `None`
+    /// if it is not marked.
+    fn begin_shared_eviction(&self, page: VirtAddr, phys: PhysAddr) -> Option<(bool, usize)> {
         let va = page.as_u64();
         let mut table = self.regions.lock();
         let region = table.containing(va)?;
@@ -57,11 +61,14 @@ impl AddressSpace {
             return None;
         }
         // SAFETY: the region lock keeps this live root's tables.
-        let mapped = match unsafe { translate(self.root, page) } {
-            Some(leaf) if leaf == phys => true,
+        let begun = match unsafe { translate(self.root, page) } {
+            Some(leaf) if leaf == phys => (true, 0),
             // As fork leaves it. An owner without a leaf is about to have one, or
             // waits for a NUMA hint fault.
-            None if !crate::rmap::contains_owner(phys, self.root, page) => false,
+            None if !crate::rmap::contains_owner(phys, self.root, page) => {
+                // SAFETY: as above.
+                (false, unsafe { missing_tables(self.root, page) })
+            }
             _ => return None,
         };
         let marked = SwapPageState::Evicting {
@@ -69,7 +76,7 @@ impl AddressSpace {
             refused: false,
         };
         table.swap_pages.insert(va, marked);
-        Some(mapped)
+        Some(begun)
     }
 
     /// Take back the mark of [`Self::begin_shared_eviction`]: the page stays.
@@ -143,33 +150,29 @@ impl AddressSpace {
         unsafe { translate(self.root, VirtAddr::new(va)) }.is_none()
     }
 
-    /// Put into `found` the addresses of the pages at `from` and above that `which`
-    /// means and `scan` covers. Returns how many, and where to go on, unless there is
-    /// nothing more below `end`.
+    /// Put into `found` the addresses of the pages at `from` and above, below `end`, that
+    /// `scan` covers and that this address space shares, or has untouched since its fork,
+    /// which `untouched` asks for alone.
     fn shared_pages_from(
         &self,
         from: u64,
         end: u64,
-        which: Which,
+        untouched: bool,
         scan: &AnonScan,
         found: &mut [u64; TAKE],
-    ) -> (usize, Option<u64>) {
+    ) -> Look {
         let forked = self.fork_family() != 0;
+        let most = if forked { LOOK_FORKED } else { LOOK };
         let table = self.regions.lock();
-        let is_meant = |va: u64, phys: PhysAddr| match which {
-            // One without a leaf may be nobody else's by now. No other pass takes it.
-            Which::Shared => cow::count(phys) > 1 || forked && self.is_untouched(va),
-            Which::Unlisted => {
-                self.is_untouched(va)
-                    && !crate::rmap::any_owner(phys, |owner| owner.va.as_u64() == va)
-            }
+        // One without a leaf may be nobody else's by now. No other pass takes it.
+        let is_meant = |va: u64, phys: PhysAddr| {
+            !untouched && cow::count(phys) > 1 || forked && self.is_untouched(va)
         };
         let first = table
             .by_base
             .predecessor_or_equal(from)
             .map_or(from, |(base, _)| base);
-        let mut taken = 0;
-        let mut looked = 0;
+        let mut look = Look::default();
         for (_, entry) in table.by_base.range(first, end) {
             let region = &entry.region;
             if !Self::may_swap_out(region.perms) {
@@ -181,24 +184,36 @@ impl AddressSpace {
             for (index, &phys) in region.phys.indexed_range(skip.min(pages), pages) {
                 let va = base + ((index as u64) << 12);
                 if va >= end {
-                    return (taken, None);
+                    return look;
                 }
-                if looked == LOOK || taken == TAKE {
-                    return (taken, Some(va));
+                if look.looked == most || look.taken == TAKE {
+                    look.next = Some(va);
+                    return look;
                 }
-                looked += 1;
+                look.looked += 1;
                 if phys.raw() != 0
                     && !table.swap_pages.contains_key(&va)
                     && scan.covers(phys)
                     && is_meant(va, phys)
                 {
-                    found[taken] = va;
-                    taken += 1;
+                    found[look.taken] = va;
+                    look.taken += 1;
                 }
             }
         }
-        (taken, None)
+        look
     }
+}
+
+/// What a look for shared pages found.
+#[derive(Debug, Default)]
+struct Look {
+    /// So many pages.
+    taken: usize,
+    /// Of so many that it looked at.
+    looked: usize,
+    /// Where to go on, unless there is nothing more.
+    next: Option<u64>,
 }
 
 /// Which pages of an address space a pass goes through.
@@ -216,19 +231,44 @@ pub struct SharedSwapOut {
     /// The holders met so far, by page-table root, each kept from exiting. `None`
     /// is one that is gone or about to be.
     spaces: BTreeMap<u64, Option<LateUser>>,
-    /// The roots of the address spaces of each family met so far.
-    families: BTreeMap<u64, Vec<PhysAddr>>,
+    /// The fork families met so far.
+    families: BTreeSet<u64>,
+    /// Which of `spaces` are in which of them, by family and root.
+    members: BTreeSet<(u64, u64)>,
     /// Roots whose pages this pass has been through.
     done: BTreeSet<u64>,
-    /// How many mappings of shared pages this pass has asked.
+    /// How many mappings of shared pages this pass has asked, and what else it did that
+    /// takes as long.
     asked: usize,
+    /// How many page tables it may still build ([`SPARE_TABLES`]). `None` before the
+    /// first page.
+    tables: Option<usize>,
 }
 
 /// Mappings that a pass asks at most: a page can have as many as there are processes, and
 /// all of them are asked before it goes. The next pass goes on where this one stopped.
+/// A task that reclaims itself asks [`ASK_DIRECT`] and leaves the rest to kswapd.
 const ASK: usize = 1 << 18;
-/// The same for a task that reclaims itself, which leaves the rest to kswapd.
-pub(crate) const ASK_DIRECT: usize = 1 << 15;
+
+/// Page tables that a pass may build before it has freed a page.
+///
+/// A holder that has touched nothing near a page has no table for the swap entry, and a
+/// program decides how many such holders there are. So a pass builds this many, a part of
+/// what lies above the reserve of the node, and one more for each page that it frees. A
+/// page that needs more stays for now. Mostly the first page of 2 MiB needs one for each
+/// holder, and the others none. Linux has built them all in the fork.
+const SPARE_TABLES: usize = 64;
+
+/// What `scan` may build at first. A cgroup at its limit is charged for the tables, so
+/// memory that is free elsewhere is no help to it.
+fn spare_tables(scan: &AnonScan) -> usize {
+    if scan.memcg != 0 {
+        return SPARE_TABLES;
+    }
+    let node = crate::frame::local_node();
+    let reserve = crate::reclaim::watermark_min_node(node) as usize;
+    SPARE_TABLES + crate::frame::node_free(node).saturating_sub(reserve) / 4
+}
 
 impl SharedSwapOut {
     /// For one pass.
@@ -249,7 +289,8 @@ impl SharedSwapOut {
         most.saturating_sub(self.asked)
     }
 
-    fn has_asked_enough(&self, scan: &AnonScan) -> bool {
+    /// Whether a pass for `scan` has done all that it may.
+    pub fn has_asked_enough(&self, scan: &AnonScan) -> bool {
         self.asks_left(scan) == 0
     }
 
@@ -264,7 +305,8 @@ impl SharedSwapOut {
     }
 
     /// What [`Self::swap_out_frames`] cannot find of `space`: the pages that it has
-    /// untouched since its fork, and that nobody maps, or only at other addresses.
+    /// untouched since its fork, and that nobody maps, or only at other addresses. Looking
+    /// for them counts against what the pass may ask.
     pub fn swap_out_unlisted(
         &mut self,
         space: &AddressSpace,
@@ -290,9 +332,15 @@ impl SharedSwapOut {
         let (mut from, mut end) = (start, u64::MAX);
         let mut freed = 0;
         while freed < wanted && !self.has_asked_enough(&scan) && crate::swap::has_free_slots() {
-            let (count, next) = space.shared_pages_from(from, end, which, &scan, &mut found);
-            for &va in &found[..count] {
+            let untouched = which == Which::Unlisted;
+            let look = space.shared_pages_from(from, end, untouched, &scan, &mut found);
+            if untouched {
+                self.asked = self.asked.saturating_add(look.looked);
+            }
+            let mut next = look.next;
+            for &va in &found[..look.taken] {
                 if freed == wanted || self.has_asked_enough(&scan) {
+                    next = Some(va);
                     break;
                 }
                 let va = VirtAddr::new(va);
@@ -300,6 +348,10 @@ impl SharedSwapOut {
                 else {
                     continue;
                 };
+                // Not under the region lock: a page can have many owners elsewhere.
+                if untouched && crate::rmap::any_owner(phys, |owner| owner.va == va) {
+                    continue;
+                }
                 let gone = self.swap_out_page(phys, Some((space, va)), &scan, &mut tally);
                 freed += usize::from(gone);
             }
@@ -354,7 +406,11 @@ impl SharedSwapOut {
         let Some(holders) = self.holders(phys, seen, scan) else {
             return false;
         };
-        let mut pages: Vec<(&AddressSpace, VirtAddr)> = Vec::with_capacity(holders.len());
+        let mut tables = self.tables.unwrap_or_else(|| spare_tables(scan));
+        let mut pages: Vec<(&AddressSpace, VirtAddr)> = Vec::new();
+        if pages.try_reserve_exact(holders.len()).is_err() {
+            return false;
+        }
         for holder in &holders {
             let Some(space) = self.space(holder.root) else {
                 return false;
@@ -364,7 +420,9 @@ impl SharedSwapOut {
             }
             pages.push((space, holder.va));
         }
-        swap_out_of_all(&pages, phys, scan, tally) == Ok(true)
+        let gone = swap_out_of_all(&pages, phys, scan, tally, &mut tables) == Ok(true);
+        self.tables = Some(tables + usize::from(gone));
+        gone
     }
 
     /// Everybody who has the page in `phys`, `seen` among them: the owners in the
@@ -378,10 +436,10 @@ impl SharedSwapOut {
         scan: &AnonScan,
     ) -> Option<Vec<Owner>> {
         let mut holders: Vec<Owner> = Vec::new();
+        let known = crate::rmap::owner_count(phys) + 1;
+        holders.try_reserve(known).ok()?;
         crate::rmap::for_each_owner(phys, |owner| holders.push(owner));
         if let Some((space, va)) = seen {
-            // Mostly all are in one family.
-            self.meet(space.fork_family());
             let seen = Owner {
                 root: space.root,
                 va,
@@ -389,9 +447,17 @@ impl SharedSwapOut {
             if !holders.contains(&seen) {
                 holders.push(seen);
             }
+            self.meet(space.fork_family(), scan);
         }
         for holder in &holders {
+            if self.spaces.contains_key(&holder.root.as_u64()) {
+                continue;
+            }
             self.keep(holder.root);
+            // Mostly the others are of its family. Looking them up by their page tables
+            // goes through all tasks for each.
+            let family = self.space(holder.root).map_or(0, AddressSpace::fork_family);
+            self.meet(family, scan);
         }
         let references = cow::count(phys).max(1) as usize;
         if holders.len() < references {
@@ -399,19 +465,17 @@ impl SharedSwapOut {
                 .filter_map(|holder| self.space(holder.root))
                 .map(AddressSpace::fork_family)
                 .collect();
-            let mut roots: Vec<PhysAddr> = Vec::new();
-            for family in families {
-                self.meet(family);
-                roots.extend(self.families.get(&family).into_iter().flatten());
+            for &family in &families {
+                self.meet(family, scan);
             }
-            let (_, asked) = fork_family::find_holders(
-                phys,
-                &mut holders,
-                references,
-                roots.iter().filter_map(|root| self.space(*root)),
-                self.asks_left(scan),
-            );
-            self.asked += asked;
+            let this = &*self;
+            let members = (families.iter())
+                .flat_map(|&family| this.members.range((family, 0)..=(family, u64::MAX)))
+                .filter_map(|&(_, root)| this.space(PhysAddr::new(root)));
+            let most = this.asks_left(scan);
+            let (_, asked) =
+                fork_family::find_holders(phys, &mut holders, references, members, most);
+            self.asked = self.asked.saturating_add(asked);
         }
         (holders.len() == references).then_some(holders)
     }
@@ -422,26 +486,29 @@ impl SharedSwapOut {
         self.spaces.get(&root.as_u64())?.as_deref()
     }
 
-    /// Have the address spaces of `family` in `spaces`. One that joins it later is
-    /// missed, and what it shares stays for this pass.
-    fn meet(&mut self, family: u64) {
-        if family == 0 || self.families.contains_key(&family) {
+    /// Have the address spaces of `family` in `spaces`, as far as the pass may ask. One
+    /// that is not there, or joins the family later, is missed, and what it shares stays
+    /// for this pass.
+    fn meet(&mut self, family: u64, scan: &AnonScan) {
+        if family == 0 || !self.families.insert(family) {
             return;
         }
-        let members = fork_family::members(family);
-        for space in &members {
-            self.spaces
-                .entry(space.root.as_u64())
-                .or_insert_with(|| LateUser::of(space));
-        }
-        let roots = members.iter().map(|space| space.root).collect();
-        self.families.insert(family, roots);
+        let most = self.asks_left(scan);
+        let (spaces, members) = (&mut self.spaces, &mut self.members);
+        let met = fork_family::for_each_member(family, most, |space| {
+            let root = space.root.as_u64();
+            let user = LateUser::take(space);
+            if spaces.entry(root).or_insert(user).is_some() {
+                members.insert((family, root));
+            }
+        });
+        self.asked = self.asked.saturating_add(met);
     }
 
     /// Have the address space with the page tables at `root` in `spaces`.
     fn keep(&mut self, root: PhysAddr) {
         self.spaces.entry(root.as_u64()).or_insert_with(|| {
-            crate::migrate::resolve_address_space(root).and_then(|space| LateUser::of(&space))
+            crate::migrate::resolve_address_space(root).and_then(LateUser::take)
         });
     }
 }
@@ -449,7 +516,8 @@ impl SharedSwapOut {
 /// Swap out the page in `phys`, which `pages`, address spaces and addresses, are
 /// all that have it, with a leaf or without. Whether that freed the frame. If it did
 /// not, the page is where it was for each of them, except that those that gave it up
-/// before somebody pinned it have it in swap.
+/// before somebody pinned it have it in swap. `tables` is how many page tables may be
+/// built for that; those that were are taken off it.
 ///
 /// The caller keeps every address space from exiting.
 fn swap_out_of_all(
@@ -457,20 +525,31 @@ fn swap_out_of_all(
     phys: PhysAddr,
     scan: &AnonScan,
     tally: &mut ReclaimTally,
+    tables: &mut usize,
 ) -> Result<bool, SwapError> {
     // Held until no page is marked any more. None of these waits.
-    let mut transitions = Vec::with_capacity(pages.len());
+    let mut transitions = Vec::new();
+    let mut victims: Vec<SharedVictim<'_>> = Vec::new();
+    let mut kept: Vec<bool> = Vec::new();
+    if transitions.try_reserve_exact(pages.len()).is_err()
+        || victims.try_reserve_exact(pages.len()).is_err()
+        || kept.try_reserve_exact(pages.len()).is_err()
+    {
+        return Ok(false);
+    }
+    kept.resize(pages.len(), true);
     for (space, _) in pages {
         let Some(transition) = space.vma_transaction.begin_swap_transition() else {
             return Ok(false);
         };
         transitions.push(transition);
     }
-    let mut victims: Vec<SharedVictim> = Vec::with_capacity(pages.len());
+    let mut missing = 0;
     for (space, va) in pages {
-        let Some(mapped) = space.begin_shared_eviction(*va, phys) else {
+        let Some((mapped, needs)) = space.begin_shared_eviction(*va, phys) else {
             break;
         };
+        missing += needs;
         victims.push(SharedVictim {
             page: SwapVictim {
                 pml4_phys: space.root,
@@ -478,16 +557,18 @@ fn swap_out_of_all(
             },
             tag: space.translation_tag(),
             mapped,
+            memory: &space._memory,
         });
     }
-    let mut kept = alloc::vec![true; pages.len()];
     // With all of them marked the count is settled. More references than that
     // are somebody's who was not found, or no mapping's, as a pipe's to a page.
     let result = if victims.len() == pages.len()
         && cow::count(phys).max(1) as usize == pages.len()
         && !cow::is_pinned(phys)
+        && missing <= *tables
         && unused(pages, &victims, phys, scan, tally)
     {
+        *tables -= missing;
         let ready = || {
             !cow::is_pinned(phys)
                 && !(pages.iter()).any(|(space, va)| space.shared_eviction_refused(va.as_u64()))
@@ -522,7 +603,7 @@ fn swap_out_of_all(
 /// where `victims` has it without a leaf.
 fn unused(
     pages: &[(&AddressSpace, VirtAddr)],
-    victims: &[SharedVictim],
+    victims: &[SharedVictim<'_>],
     phys: PhysAddr,
     scan: &AnonScan,
     tally: &mut ReclaimTally,

@@ -19,14 +19,19 @@
 //!
 //! An address space enters with its first fork, as parent or child, and leaves with its
 //! last user. One that `execve` made is in no family. The locks here are leaves: nothing
-//! else is locked under them.
+//! else is locked under them, and none is held for longer than [`BATCH`] address spaces
+//! take, however many a program makes.
+
+#[cfg(feature = "kernel-test")]
+#[path = "fork_family_tests.rs"]
+mod tests;
 
 use alloc::collections::BTreeSet;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
-use narf_lib::sync::{snapshot_pre_reserved, IrqSafeSpinLock};
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_map::TcbMap;
 
 use super::{AddressSpace, RegionPerms};
@@ -44,28 +49,50 @@ fn shard(family: u64) -> &'static IrqSafeSpinLock<Members> {
     &MEMBERS[family as usize & (SHARDS - 1)]
 }
 
-fn rows(members: &Members, family: u64) -> impl Iterator<Item = &Weak<AddressSpace>> {
-    members
-        .range((family, 0)..=(family, u64::MAX))
-        .map(|(_, space)| space)
-}
+/// Address spaces taken from a list under one hold of its lock, which keeps interrupts
+/// off.
+const BATCH: usize = 64;
 
-/// The address spaces of `family` that are still there.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-pub(crate) fn members(family: u64) -> Vec<Arc<AddressSpace>> {
-    let found = snapshot_pre_reserved(
-        || shard(family).lock(),
-        |members| rows(members, family).count(),
-        |members, found| found.extend(rows(members, family).cloned()),
-    );
-    // Not under the lock: the last reference may go here.
-    found.iter().filter_map(Weak::upgrade).collect()
+/// How many address spaces, and addresses in them, are asked at most for the holders of a
+/// page that moves, or by a task that reclaims itself in one pass. Linux asks all.
+pub(crate) const ASK_DIRECT: usize = 1 << 15;
+
+/// Call `each` for the address spaces of `family` that are still there, going through
+/// `most` of them at the most. No lock is held meanwhile, and `each` may get the last
+/// reference. Returns how many it went through.
+pub(crate) fn for_each_member(
+    family: u64,
+    most: usize,
+    mut each: impl FnMut(Arc<AddressSpace>),
+) -> usize {
+    let mut batch: Vec<Weak<AddressSpace>> = Vec::with_capacity(BATCH);
+    let mut from = 0;
+    let mut seen = 0;
+    while seen < most {
+        {
+            let members = shard(family).lock();
+            let rows = members.range((family, from)..=(family, u64::MAX));
+            for (&(_, id), space) in rows.take(BATCH.min(most - seen)) {
+                batch.push(space.clone());
+                from = id + 1;
+            }
+        }
+        if batch.is_empty() {
+            break;
+        }
+        seen += batch.len();
+        for space in batch.drain(..) {
+            if let Some(space) = space.upgrade() {
+                each(space);
+            }
+        }
+    }
+    seen
 }
 
 /// Add to `holders`, who are known to have the page in `phys`, those of `members` that
 /// have it at one of the same addresses, until there are as many as `references`. Asks
 /// `most` times at the most. Returns whether all are there, and how often it asked.
-#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn find_holders<'a>(
     phys: PhysAddr,
     holders: &mut Vec<Owner>,
@@ -73,8 +100,12 @@ pub(crate) fn find_holders<'a>(
     members: impl Iterator<Item = &'a AddressSpace>,
     most: usize,
 ) -> (bool, usize) {
+    let missing = references.saturating_sub(holders.len());
+    if missing > most || holders.try_reserve(missing).is_err() {
+        return (false, 0);
+    }
     let mut asked = 0;
-    if holders.len() < references {
+    if missing != 0 {
         let mut known: BTreeSet<(u64, u64)> = holders
             .iter()
             .map(|holder| (holder.root.as_u64(), holder.va.as_u64()))
@@ -134,14 +165,12 @@ impl AddressSpace {
     }
 
     /// Which family this address space is in, or 0 for none.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub(crate) fn fork_family(&self) -> u64 {
         self.fork_family.load(Ordering::Acquire)
     }
 
     /// Whether a private mapping here has the page in `phys` at `va`, with a leaf or
     /// without one.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     fn has_private_page(&self, va: u64, phys: PhysAddr) -> bool {
         self.regions.lock().containing(va).is_some_and(|region| {
             let index = ((va - region.base.as_u64()) >> 12) as usize;

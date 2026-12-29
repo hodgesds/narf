@@ -3566,6 +3566,23 @@ unsafe fn next_table(
     flags: PtFlags,
     refusable: bool,
 ) -> Result<PhysAddr, MapError> {
+    // SAFETY: forwarded caller contract.
+    unsafe {
+        next_table_charged(slot, flags, |phys| {
+            crate::kmem::charge_table(phys, refusable)
+        })
+    }
+}
+
+/// [`ensure_next_table`], where `charge` has somebody charged for a new table of a program.
+///
+/// # Safety
+/// As [`ensure_next_table`].
+unsafe fn next_table_charged(
+    slot: &mut PageTableEntry,
+    flags: PtFlags,
+    charge: impl FnOnce(PhysAddr) -> Result<(), crate::reclaim::ReclaimTicket>,
+) -> Result<PhysAddr, MapError> {
     if slot.is_present() {
         if slot.flags().contains(PtFlags::HUGE_PAGE) {
             return Err(MapError::EncounteredHugePage);
@@ -3576,7 +3593,7 @@ unsafe fn next_table(
     let phys = frame.start_address();
     // `GFP_PGTABLE_USER`, but not `GFP_PGTABLE_KERNEL`.
     if flags.contains(PtFlags::USER) {
-        if let Err(ticket) = crate::kmem::charge_table(phys, refusable) {
+        if let Err(ticket) = charge(phys) {
             crate::frame::free_frame(frame);
             return Err(MapError::TableRefused(ticket));
         }
@@ -3591,10 +3608,10 @@ unsafe fn next_table(
 
 /// Store software-defined non-present leaves (swap entries) for user pages
 /// that have no leaf yet, building the page tables above them: `fork` copying
-/// a swap entry to the child, mremap moving one, and swap-out of a page that
-/// `fork` left without a leaf. All of them are stored, or none: a failure clears
-/// the ones already written. Tables that a failed call built stay, empty, until
-/// the address space or a later unmap frees them.
+/// a swap entry to the child, and mremap moving one. All of them are stored,
+/// or none: a failure clears the ones already written. Tables that a failed
+/// call built stay, empty, until the address space or a later unmap frees
+/// them.
 ///
 /// A page whose leaf is not empty fails the call with
 /// [`MapError::AlreadyMapped`]. No invalidation is needed: a not-present
@@ -3602,8 +3619,7 @@ unsafe fn next_table(
 ///
 /// # Safety
 /// `pml4_phys` must be a live, identity-reachable user root, and the caller
-/// must keep every named page's mapping stable (the owning region lock, or the
-/// record of a page on its way to swap).
+/// must keep every named page's mapping stable (the owning region lock).
 pub(crate) unsafe fn install_nonpresent_leaves(
     pml4_phys: PhysAddr,
     leaves: &[(VirtAddr, u64)],
@@ -3614,7 +3630,7 @@ pub(crate) unsafe fn install_nonpresent_leaves(
     for &(virt, raw) in leaves {
         debug_assert!(raw != 0 && raw & PtFlags::PRESENT.bits() == 0);
         // SAFETY: forwarded live-root contract, with the root lock held.
-        match unsafe { user_leaf_slot(pml4_phys, virt) } {
+        match unsafe { user_leaf_slot(pml4_phys, virt, None) } {
             Ok(slot) if slot.raw() == 0 => *slot = PageTableEntry::from_raw(raw),
             Ok(_) => {
                 failure = Some(MapError::AlreadyMapped);
@@ -3632,14 +3648,62 @@ pub(crate) unsafe fn install_nonpresent_leaves(
     };
     for &(virt, _) in &leaves[..stored] {
         // SAFETY: as above; this call stored the leaf, so its tables exist.
-        if let Ok(slot) = unsafe { user_leaf_slot(pml4_phys, virt) } {
+        if let Ok(slot) = unsafe { user_leaf_slot(pml4_phys, virt, None) } {
             *slot = PageTableEntry::EMPTY;
         }
     }
     Err(error)
 }
 
-/// The level-1 slot of user page `virt`, building the tables above it.
+/// [`install_nonpresent_leaves`] for one page that `fork` left without a leaf, in the
+/// address space of anybody. The current task swaps the page out and has nothing to do
+/// with the page tables that it may need, so whoever is charged for `space` is charged
+/// for those. They stay, empty, if the leaf is taken back.
+///
+/// # Safety
+/// `pml4_phys` must be a live, identity-reachable user root, and the record of the page
+/// on its way to swap must keep everybody else from its leaf.
+pub(crate) unsafe fn install_swap_leaf(
+    pml4_phys: PhysAddr,
+    virt: VirtAddr,
+    raw: u64,
+    space: &crate::KernelCharge,
+) -> Result<(), MapError> {
+    debug_assert!(raw != 0 && raw & PtFlags::PRESENT.bits() == 0);
+    let _pt_guard = pt_lock_for(pml4_phys).lock();
+    // SAFETY: forwarded live-root contract, with the root lock held.
+    let slot = unsafe { user_leaf_slot(pml4_phys, virt, Some(space)) }?;
+    if slot.raw() != 0 {
+        return Err(MapError::AlreadyMapped);
+    }
+    *slot = PageTableEntry::from_raw(raw);
+    Ok(())
+}
+
+/// How many page tables are missing above the leaf of user page `virt`.
+///
+/// # Safety
+/// As [`translate`], and the region lock keeps the tables.
+pub(crate) unsafe fn missing_tables(pml4_phys: PhysAddr, virt: VirtAddr) -> usize {
+    let idx = WalkIndices::from_virt(virt);
+    let mut table = pml4_phys;
+    for (index, missing) in [(idx.pml4, 3), (idx.pdpt, 2), (idx.pd, 1)] {
+        // SAFETY: the root by the caller's contract, and below it a table that a
+        // present entry of the one above names.
+        let entry = unsafe { &*table.kernel_ptr::<PageTable>() }.entries[index];
+        if !entry.is_present() {
+            return missing;
+        }
+        if entry.flags().contains(PtFlags::HUGE_PAGE) {
+            break;
+        }
+        table = entry.addr();
+    }
+    0
+}
+
+/// The level-1 slot of user page `virt`, building the tables above it, for which the
+/// current task is charged, or whoever is for `space` if there is one.
 ///
 /// # Safety
 /// `pml4_phys` is a live, identity-reachable root whose [`pt_lock_for`] lock
@@ -3647,6 +3711,7 @@ pub(crate) unsafe fn install_nonpresent_leaves(
 unsafe fn user_leaf_slot<'a>(
     pml4_phys: PhysAddr,
     virt: VirtAddr,
+    space: Option<&crate::KernelCharge>,
 ) -> Result<&'a mut PageTableEntry, MapError> {
     if !is_canonical(virt) {
         return Err(MapError::NonCanonical);
@@ -3664,7 +3729,15 @@ unsafe fn user_leaf_slot<'a>(
         let entries = unsafe { &mut *table.kernel_mut_ptr::<PageTable>() };
         let slot = &mut entries.entries[index];
         // SAFETY: a live slot under the root lock.
-        table = unsafe { ensure_next_table(slot, table_flags)? };
+        table = unsafe {
+            next_table_charged(slot, table_flags, |phys| match space {
+                Some(space) => {
+                    space.charge_table(phys);
+                    Ok(())
+                }
+                None => crate::kmem::charge_table(phys, false),
+            })?
+        };
         promote_intermediate_flags(slot, table_flags);
     }
     // SAFETY: as above, for the level-1 table.

@@ -9,7 +9,8 @@
 //! Whoever is the last user then runs `exit_mmap`, which closes the files that were mapped.
 //! A task that reclaims in the middle of a system call can hold the very locks that this
 //! needs. So a [`LateUser`] that turns out to be the last one is handed to a worker, as
-//! `mmput_async` does. It has the memory for that from the beginning.
+//! `mmput_async` does. It has the memory for that from the beginning. The last reference to
+//! an address space without a user goes the same way.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -23,7 +24,40 @@ use super::{AddressSpace, MmUser};
 #[derive(Debug)]
 struct Held {
     user: Option<MmUser>,
+    /// One that has no user, of which this may be the last reference.
+    unused: Option<Arc<AddressSpace>>,
     next: Option<Box<Held>>,
+}
+
+impl Held {
+    /// With nothing in it, or `None` without memory.
+    fn empty() -> Option<Box<Self>> {
+        let make = || {
+            Box::try_new(Self {
+                user: None,
+                unused: None,
+                next: None,
+            })
+        };
+        narf_lib::sync::with_shared_alloc(make).ok()
+    }
+
+    /// Have a worker let go of it.
+    fn hand_over(mut self: Box<Self>) {
+        let hook = HOOK.load(Ordering::Acquire);
+        if hook == 0 {
+            // Nobody maps a file before there are workers.
+            return;
+        }
+        {
+            let mut last = LAST_USERS.lock();
+            self.next = last.take();
+            *last = Some(self);
+        }
+        // SAFETY: only `set_last_user_hook` stores there, a `fn()`.
+        let hook: fn() = unsafe { core::mem::transmute(hook) };
+        hook();
+    }
 }
 
 /// A user of an address space ([`AddressSpace::mmget_not_zero`]) which may be let go of
@@ -46,15 +80,23 @@ impl LateUser {
     /// Take a user reference to `space`, unless its last user is gone. `None` too if there
     /// is no memory to keep track of it.
     pub fn of(space: &Arc<AddressSpace>) -> Option<Self> {
-        let mut held = narf_lib::sync::with_shared_alloc(|| {
-            Box::try_new(Held {
-                user: None,
-                next: None,
-            })
-        })
-        .ok()?;
+        let mut held = Held::empty()?;
         held.user = Some(space.mmget_not_zero()?);
         Some(Self(Some(held)))
+    }
+
+    /// [`Self::of`] with a reference that may be the last one: that of an address space
+    /// without a user, as a fork has it that fails late, goes to the worker.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    pub(super) fn take(space: Arc<AddressSpace>) -> Option<Self> {
+        let mut held = Held::empty()?;
+        held.user = space.mmget_not_zero();
+        if held.user.is_some() {
+            return Some(Self(Some(held)));
+        }
+        held.unused = Some(space);
+        held.hand_over();
+        None
     }
 }
 
@@ -76,29 +118,30 @@ impl Drop for LateUser {
         if held.user.as_mut().is_none_or(MmUser::put_unless_last) {
             return;
         }
-        let hook = HOOK.load(Ordering::Acquire);
-        if hook == 0 {
-            // Nobody maps a file before there are workers.
-            return;
-        }
-        {
-            let mut last = LAST_USERS.lock();
-            held.next = last.take();
-            *last = Some(held);
-        }
-        // SAFETY: only `set_last_user_hook` stores there, a `fn()`.
-        let hook: fn() = unsafe { core::mem::transmute(hook) };
-        hook();
+        held.hand_over();
     }
 }
 
-/// `mmput` for every last user that was handed over. Call it with no lock held.
+/// `mmput` for every last user that was handed over, and `mmdrop` for what has none. Call
+/// it with no lock held.
 pub fn put_last_users() {
     let mut next = LAST_USERS.lock().take();
     while let Some(mut held) = next {
         next = held.next.take();
-        drop(held);
+        drop(held.user.take());
+        drop(held.unused.take());
     }
+}
+
+/// Test-only: run `body` with the workers kept out, and do their work here after it.
+#[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+pub(super) fn __put_last_users_after<R>(body: impl FnOnce() -> R) -> R {
+    fn nobody() {}
+    let hook = HOOK.swap(nobody as fn() as usize, Ordering::AcqRel);
+    let result = body();
+    HOOK.store(hook, Ordering::Release);
+    put_last_users();
+    result
 }
 
 #[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
@@ -158,5 +201,35 @@ mod tests {
     kernel_test_in!(
         "memory/sparse-teardown",
         smoke_memory_late_user_leaves_the_exit_to_a_worker
+    );
+
+    /// The last reference to an address space that never had a user is no user, and a
+    /// worker lets go of it.
+    fn smoke_memory_late_user_leaves_the_last_reference_to_a_worker() -> TestResult {
+        // SAFETY: the kernel page tables and the direct map are up, and no CPU loads this
+        // address space.
+        let Ok(space) = (unsafe { AddressSpace::new_for_user() }) else {
+            return TestResult::Skip("no memory for an address space");
+        };
+        let space = Arc::new(space);
+        let watch = Arc::downgrade(&space);
+        let (user, there) = __put_last_users_after(|| {
+            let user = LateUser::take(space);
+            (user, watch.strong_count() == 1)
+        });
+        if user.is_some() {
+            return TestResult::Fail("an address space without a user got one");
+        }
+        if !there {
+            return TestResult::Fail("it went where the reference was");
+        }
+        if watch.strong_count() != 0 {
+            return TestResult::Fail("the worker did not let go of it");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "memory/sparse-teardown",
+        smoke_memory_late_user_leaves_the_last_reference_to_a_worker
     );
 }

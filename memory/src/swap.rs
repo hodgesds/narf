@@ -2307,13 +2307,15 @@ pub(crate) unsafe fn swap_out_batch_owned(
 /// One of those that share a page which [`swap_out_shared_owned`] swaps out.
 #[cfg(target_arch = "x86_64")]
 #[derive(Copy, Clone, Debug)]
-pub(crate) struct SharedVictim {
+pub(crate) struct SharedVictim<'a> {
     pub(crate) page: SwapVictim,
     /// The translation tag of the address space.
     pub(crate) tag: u16,
     /// Whether the page has a leaf there. After a fork it has none before the child's
     /// first access.
     pub(crate) mapped: bool,
+    /// Who is charged for the address space, and so for page tables that it gets.
+    pub(crate) memory: &'a crate::KernelCharge,
 }
 
 /// Swap out the page in frame `phys`, which each of `owners` has, to one slot
@@ -2341,7 +2343,7 @@ pub(crate) struct SharedVictim {
 /// if it returns true.
 #[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn swap_out_shared_owned(
-    owners: &[SharedVictim],
+    owners: &[SharedVictim<'_>],
     phys: PhysAddr,
     ready: impl FnOnce() -> bool,
     mut publish: impl FnMut(usize) -> bool,
@@ -2352,6 +2354,15 @@ pub(crate) unsafe fn swap_out_shared_owned(
 
     if owners.is_empty() {
         return Ok(0);
+    }
+    // What is needed after the unmap is allocated here, as in `swap_out_batch_owned`.
+    // A program decides how many owners there are, so that can fail.
+    let mut others: Vec<SwapPte> = Vec::new();
+    let mut commits: Vec<SwapOutCommit> = Vec::new();
+    if others.try_reserve_exact(owners.len() - 1).is_err()
+        || commits.try_reserve_exact(owners.len()).is_err()
+    {
+        return Err(SwapError::MapFailed);
     }
     flush_swap_discards();
     // One page of swap, however many entries name it.
@@ -2379,22 +2390,22 @@ pub(crate) unsafe fn swap_out_shared_owned(
     };
     let entry = SwapPte { swap_type, offset };
     let slot = [SwapSlot(offset)];
-    // The slot came with the reference of the first owner. What is needed after
-    // the unmap is allocated here, as in `swap_out_batch_owned`.
-    let others = alloc_crate::vec![entry; owners.len() - 1];
-    if let Err(error) = swap_duplicate_batch(&others) {
-        release_slots(swap_type, &slot);
-        return Err(error);
+    // The slot came with the reference of the first owner.
+    others.resize(owners.len() - 1, entry);
+    // Each part has the lock of all areas, which keeps interrupts off.
+    for part in others.chunks(512) {
+        if let Err(error) = swap_duplicate_batch(part) {
+            // Whatever references it has by now.
+            release_slots(swap_type, &slot);
+            return Err(error);
+        }
     }
-    let mut commits: Vec<SwapOutCommit> = owners
-        .iter()
-        .map(|owner| SwapOutCommit {
-            virt: owner.page.virt,
-            expected_phys: phys,
-            raw: entry.encode(),
-            previous: 0,
-        })
-        .collect();
+    commits.extend(owners.iter().map(|owner| SwapOutCommit {
+        virt: owner.page.virt,
+        expected_phys: phys,
+        raw: entry.encode(),
+        previous: 0,
+    }));
 
     let mut unmapped = 0;
     for (owner, commit) in owners.iter().zip(commits.iter_mut()) {
@@ -2403,10 +2414,10 @@ pub(crate) unsafe fn swap_out_shared_owned(
             // SAFETY: the caller's live root and the leaf that its record holds.
             unsafe { commit_swap_out_batch(root, core::slice::from_mut(commit)) }.is_ok()
         } else {
-            let leaf = [(commit.virt, commit.raw)];
             // SAFETY: the caller's live root, and its record keeps everybody else
             // from the empty leaf. `previous` stays 0, the empty leaf.
-            unsafe { crate::paging::install_nonpresent_leaves(root, &leaf) }.is_ok()
+            unsafe { crate::paging::install_swap_leaf(root, commit.virt, commit.raw, owner.memory) }
+                .is_ok()
         };
         if !committed {
             break;

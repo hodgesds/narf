@@ -639,7 +639,8 @@ pub fn tier_nodes(tier: u8) -> u64;
 /// Closest allowed node in the nearest strictly slower tier.
 pub fn demotion_target(source: usize, allowed: u64) -> Option<usize>;
 
-/// Temporarily remove an eligible private resident leaf for NUMA sampling.
+/// Temporarily remove an eligible private resident leaf for NUMA sampling. A page that
+/// others have too, or that is pinned, is not eligible (`folio_can_map_prot_numa`).
 pub unsafe fn protect_numa_hint_page(vaddr: VirtAddr) -> Result<bool, AddressSpaceError>;
 /// Consume the recorded hint before restoring or migrating its backing.
 pub fn take_numa_hint(vaddr: VirtAddr) -> bool;
@@ -1338,9 +1339,9 @@ impl UserPagePin {
 ///     migrate::shared_private_page tells the frame of a private page that other
 ///     mappings have too, and migrate::migrate_shared_private_page moves that to
 ///     another node for all of them. A frame with more references than holders
-///     stays (MigrateError::Raced).
-/// These reclaim paths are x86_64-only; aarch64 MADV_FREE is eager
-/// MADV_DONTNEED.
+///     stays (MigrateError::Raced), and so does one that KSM merged (MultiOwner).
+/// These reclaim paths are x86_64-only, but for the last two functions; aarch64
+/// MADV_FREE is eager MADV_DONTNEED.
 
 // ── Interval notifiers over user ranges (`mmu_notifier`) ─────────────────
 // Linux mm/mmu_notifier.c interval API for device mirrors of user memory.
@@ -2649,11 +2650,14 @@ impl AddressSpace {
         target_node: usize,
     ) -> Result<usize, AddressSpaceError>;
 
-    /// Bulk form used by Linux migrate_pages(2); returns pages not moved.
+    /// Bulk form used by Linux migrate_pages(2); returns pages not moved. A page
+    /// that a fork shares moves for all who have it with `all`, and else stays,
+    /// which is no failure.
     pub unsafe fn migrate_pages_between(
         &self,
         old_nodes: u64,
         new_nodes: u64,
+        all: bool,
     ) -> Result<usize, AddressSpaceError>;
 
     /// Migrate one private base page or complete huge leaf to the nearest
@@ -2687,7 +2691,8 @@ pub type MoveShared<'a> = dyn Fn(VirtAddr, usize) -> bool + 'a;
 pub enum Conform<'a> {
     Audit,
     CountUnmovable,
-    Move(&'a PlacePage<'a>, &'a MoveShared<'a>),
+    /// The flag is `all` of `migrate_pages_between`.
+    Move(&'a PlacePage<'a>, &'a MoveShared<'a>, bool),
 }
 
 /// Failure-atomic revocation of every CPU alias of externally owned shared
@@ -3973,13 +3978,21 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   wait, migration refuses the page, and a COW break of it or a first access to it
   is made again later.
   Then `swap_out_shared_owned` puts the same swap entry, one slot with a
-  reference for each holder, into every leaf, building page tables where a fork
-  left none, retires all translations, writes
+  reference for each holder, into every leaf, retires all translations, writes
   the frame once, and asks again whether a pin or a kernel write reached it: if
   so, every leaf is as it was, empty ones too. Each holder then lets go under its
   region lock, and
   the references to the frame are dropped after the last one. The slot counts
   once in the swap of the cgroup that the frame is charged to.
+- **Page tables that swap-out builds** (`install_swap_leaf`). A holder that has
+  touched nothing near the page has no table for the entry, where Linux built one
+  in the fork. Whoever is charged for its address space is charged for the tables,
+  past a limit if need be, and not the task that reclaims. They come from the
+  reserve that reclaim may use, never by way of reclaim; without memory for one the
+  page stays. A pass builds as many as it frees pages, 64, and a quarter of what
+  the node has above its `min` watermark, but not that for a cgroup. A page that
+  needs more stays, so a program with many children cannot have reclaim take more
+  memory than it gives.
 - **The holders of a private page are its owners in the reverse map and those of
   their fork family that have it without a leaf** (`fork_family`; Linux `anon_vma`
   and `rmap_walk_anon`). Fork does no work for each page of the child, so a page
@@ -3990,8 +4003,10 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   leaf lock. Whoever needs all holders compares what the reverse map names with
   the references of the frame, and only if there are more asks each member of the
   family for its region's backing at the addresses known: those of the owners, and
-  the one where a walk through an address space met the page. These questions count
-  against the same limit of a pass as those to owners. The answer is a hint: every holder is checked
+  the one where a walk through an address space met the page. These questions, and
+  taking the members from the list, count against the same limit of a pass as the
+  questions to owners. The list is read 64 rows at a time, since its lock keeps
+  interrupts off. The answer is a hint: every holder is checked
   again under its region lock, and the references decide. A holder that is not in
   the family yet, or came or went meanwhile, does not fit them, and the page stays.
   A page that somebody has at an address which neither an owner nor the walk tells

@@ -86,8 +86,6 @@ pub use shared_relocation::{migrate_shared_frame_locked, with_revoked_shared_fra
 pub use stack_growth::{set_stack_guard_gap, stack_guard_gap};
 #[cfg(target_arch = "x86_64")]
 pub use swap_shared::SharedSwapOut;
-#[cfg(target_arch = "x86_64")]
-pub(crate) use swap_shared::ASK_DIRECT;
 pub use vma_advice::VmaAdvice;
 pub use vma_lock::{install_vma_wait_hook, SwapQuiesced, VmaWaitHook};
 
@@ -3314,8 +3312,10 @@ pub enum Conform<'a> {
     /// Count it if it cannot be moved, and move none.
     CountUnmovable,
     /// Move it to where the first says, or count it if that fails. The second
-    /// is for the base pages of shared mappings.
-    Move(&'a PlacePage<'a>, &'a MoveShared<'a>),
+    /// is for the base pages of shared mappings. A private page that a fork shares
+    /// moves for all who have it if the third is set (`MPOL_MF_MOVE_ALL`), and else
+    /// stays, which does not count (`migrate_folio_add`).
+    Move(&'a PlacePage<'a>, &'a MoveShared<'a>, bool),
 }
 
 impl core::fmt::Debug for Conform<'_> {
@@ -3586,9 +3586,10 @@ impl Drop for MmUser {
 // placements add a lock and a Vec header, 32 bytes; the intervals
 // themselves live on the heap. 1248: the peak RSS and size, and the shmem,
 // stack and code counters of `/proc/<pid>/status`. 1264: what a memory cgroup
-// is charged for it. 1272: the family of its forks.) A kernel that checks its
-// lock orders keeps a few words more in each lock.
-const _: () = assert!(narf_lib::lockdep::CHECKED || core::mem::size_of::<AddressSpace>() <= 1272);
+// is charged for it. The family of its forks fits in that too: 1256 bytes with
+// the tests, 1248 without.) A kernel that checks its lock orders keeps a few
+// words more in each lock.
+const _: () = assert!(narf_lib::lockdep::CHECKED || core::mem::size_of::<AddressSpace>() <= 1264);
 
 const MEMBARRIER_STATE_MASK: u32 = 0xFF;
 const LIVE_USER_TASKS_SHIFT: u32 = 8;
@@ -4074,7 +4075,8 @@ impl AddressSpace {
     /// reports the accessing CPU's NUMA locality through a hint fault.
     ///
     /// Returns `Ok(false)` when the address is not an eligible resident base
-    /// page (hole, lazy page, shared/locked mapping, or already sampled).
+    /// page (hole, lazy page, shared/locked mapping, a page that others have
+    /// too, or already sampled).
     ///
     /// # Safety
     /// `self.root` must be a live user page-table root and address-space
@@ -4093,7 +4095,10 @@ impl AddressSpace {
             return Ok(false);
         }
         let index = ((page.as_u64() - region.base.as_u64()) >> 12) as usize;
-        if region.phys.get(index).is_none_or(|phys| phys.raw() == 0) {
+        let phys = region.phys.get(index).copied().unwrap_or(PhysAddr::new(0));
+        // Nor one that a fork or KSM shares, or that is pinned
+        // (`folio_can_map_prot_numa`).
+        if phys.raw() == 0 || crate::frame::cow::count(phys) > 1 {
             return Ok(false);
         }
         let mut hints = self.numa_hints.lock();
@@ -16979,13 +16984,17 @@ impl AddressSpace {
     /// # Safety
     /// `self.root` must be a live root; `dst` must be a live frame holding a copy
     /// of `expected_src`'s contents; the direct map must be live.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     pub unsafe fn repoint_shared_page(
         &self,
         vaddr: VirtAddr,
         expected_src: PhysAddr,
         dst: PhysAddr,
     ) -> Result<(), ()> {
+        // The invalidation of `unmap_4kb` reaches every CPU.
+        #[cfg(target_arch = "aarch64")]
+        use crate::aarch64::paging::{map_4kb, unmap_4kb as unmap_4kb_local};
+        #[cfg(target_arch = "x86_64")]
         use crate::x86_64::paging::{map_4kb, unmap_4kb_local};
 
         if self.root.as_u64() == 0 {
@@ -17060,6 +17069,20 @@ impl AddressSpace {
         // Before the region lock goes, or an unmap could release `dst` first.
         self.hand_on_owner(perms, page_va, expected_src, dst);
         Ok(())
+    }
+
+    /// Unsupported-architecture stub: moves nothing.
+    ///
+    /// # Safety
+    /// None: it touches no page table.
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    pub unsafe fn repoint_shared_page(
+        &self,
+        _vaddr: VirtAddr,
+        _expected_src: PhysAddr,
+        _dst: PhysAddr,
+    ) -> Result<(), ()> {
+        Err(())
     }
 
     /// Move one resident private page to the closest node in the next slower
@@ -17214,7 +17237,9 @@ impl AddressSpace {
 
     /// Migrate all resident private pages whose current node is in
     /// `old_nodes` onto `new_nodes`, distributing pages round-robin across
-    /// the destination mask. Returns the number of pages that could not be
+    /// the destination mask. A page that a fork shares moves for all who have it
+    /// with `all`, and else stays, which is no failure (`migrate_folio_add`).
+    /// Returns the number of pages that could not be
     /// moved, matching `migrate_pages(2)`'s success return convention.
     ///
     /// # Safety
@@ -17224,6 +17249,7 @@ impl AddressSpace {
         &self,
         old_nodes: u64,
         new_nodes: u64,
+        all: bool,
     ) -> Result<usize, AddressSpaceError> {
         if old_nodes == 0 || new_nodes == 0 {
             return Err(AddressSpaceError::InvalidNode);
@@ -17277,15 +17303,37 @@ impl AddressSpace {
         }
         let mut failed = 0usize;
         for (idx, (va, pages)) in candidates.into_iter().enumerate() {
+            let node = destinations[idx % destinations.len()];
             // SAFETY: forwarded contract; each VA came from this AS's live
             // backing list and migrate_page_to_node revalidates it under lock.
-            if unsafe { self.migrate_page_to_node(va, destinations[idx % destinations.len()]) }
-                .is_err()
-            {
+            if !unsafe { self.migrate_as_asked(va, node, all) } {
                 failed += pages;
             }
         }
         Ok(failed)
+    }
+
+    /// Move the page at `va` of a private mapping to `node` because the program asked
+    /// for it. One that a fork shares moves for everybody who has it with `all`, and
+    /// else stays where it is (`migrate_folio_add`). `false`: it could not be moved.
+    ///
+    /// # Safety
+    /// As [`Self::migrate_page_to_node`].
+    unsafe fn migrate_as_asked(&self, va: VirtAddr, node: usize, all: bool) -> bool {
+        use crate::migrate::{migrate_shared_private_page, shared_private_page, MigrateError};
+        if let Some(phys) = shared_private_page(self, va) {
+            // SAFETY: narf-frame supplies the topology hook.
+            if !all || unsafe { crate::frame::narf_phys_node(phys.raw()) } == node {
+                return true;
+            }
+            match migrate_shared_private_page(self, va, phys, node) {
+                // LINUX-GAP: of a page that KSM merged this address space gets a copy.
+                Err(MigrateError::MultiOwner) => {}
+                moved => return moved.is_ok(),
+            }
+        }
+        // SAFETY: the caller's contract.
+        unsafe { self.migrate_page_to_node(va, node) }.is_ok()
     }
 
     /// Count, or migrate, the resident pages in `[start, start + len)` whose
@@ -17371,7 +17419,7 @@ impl AddressSpace {
             }
         }
 
-        let Conform::Move(place, move_shared) = conform else {
+        let Conform::Move(place, move_shared, all) = conform else {
             return failed;
         };
         for (va, index, pages, shared) in candidates {
@@ -17390,7 +17438,7 @@ impl AddressSpace {
                     // SAFETY: each VA came from this AS's locked backing
                     // snapshot and migrate_page_to_node revalidates it under
                     // the same region lock.
-                    unsafe { self.migrate_page_to_node(va, node) }.is_ok()
+                    unsafe { self.migrate_as_asked(va, node, all) }
                 });
             if !moved {
                 failed += pages;

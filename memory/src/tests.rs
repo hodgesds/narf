@@ -7505,7 +7505,7 @@ fn smoke_hugepage_2m_hardware_mapping_roundtrip() -> TestResult {
             VirtAddr::new(USER_VA),
             2 * HUGEPAGE_2M_BYTES,
             0,
-            crate::Conform::Move(&place, &|_, _| false),
+            crate::Conform::Move(&place, &|_, _| false, false),
         )
     };
     if places.get() != (5, 6) || stayed != 2 * (HUGEPAGE_2M_BYTES as usize >> 12) {
@@ -13926,7 +13926,7 @@ fn smoke_numa_migrate_page_preserves_contents() -> TestResult {
             va,
             4096,
             0b10,
-            crate::Conform::Move(&|_, _| (1, 0b10), &|_, _| false),
+            crate::Conform::Move(&|_, _| (1, 0b10), &|_, _| false, false),
         )
     } != 0
     {

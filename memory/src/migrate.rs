@@ -17,6 +17,7 @@
 //! owning address space through this seam, and relocates via
 //! [`AddressSpace::relocate_page`](crate::address_space::AddressSpace::relocate_page).
 
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -62,8 +63,9 @@ pub fn resolve_address_space(root: PhysAddr) -> Option<Arc<AddressSpace>> {
 pub enum MigrateError {
     /// The frame has no recorded mapping (untracked, or already free).
     NotMapped,
-    /// Retained for API compatibility; no longer returned. COW-shared frames are
-    /// now migrated by walking every rmap owner ([`migrate_frame_multi`]).
+    /// KSM merged the page, and its tree holds the frame too.
+    /// LINUX-GAP: such a page moves with all its mappings (`rmap_walk_ksm`,
+    /// `folio_migrate_ksm`).
     MultiOwner,
     /// No live address space owns the frame's root (torn down, or no resolver
     /// installed).
@@ -90,8 +92,8 @@ pub enum MigrateError {
 /// named it → [`MigrateError::Raced`] rather than moving the wrong page). A
 /// COW-shared frame (more than one reference, of which a fork child that has not
 /// touched the page yet has one without an rmap owner) is migrated by
-/// [`migrate_frame_multi`]. [`MigrateError::MultiOwner`] is retained in the API
-/// but no longer returned here.
+/// [`migrate_frame_multi`], but one that KSM merged stays
+/// ([`MigrateError::MultiOwner`]).
 #[cfg(target_arch = "x86_64")]
 pub fn migrate_frame(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
     match crate::rmap::owner_count(src) {
@@ -102,28 +104,32 @@ pub fn migrate_frame(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
 }
 
 /// The frame of the private page at `va` of `space`, if other mappings have the page too
-/// (`folio_maybe_mapped_shared`). Not a page that something else holds, nor one that KSM
-/// merged, whose tree has a reference to it.
+/// (`folio_maybe_mapped_shared`). Not a page that something else holds.
 pub fn shared_private_page(space: &AddressSpace, va: VirtAddr) -> Option<PhysAddr> {
     use crate::frame::cow;
     let (perms, phys) = space.page_backing(va)?;
-    let shared = phys.raw() != 0
-        && !perms.contains(crate::address_space::RegionPerms::SHARED)
-        && cow::count(phys) > 1
-        && !cow::is_pinned(phys)
-        && !crate::ksm::is_merged(phys);
-    shared.then_some(phys)
+    if phys.raw() == 0 || perms.contains(crate::address_space::RegionPerms::SHARED) {
+        return None;
+    }
+    let references = cow::count(phys);
+    if references <= 1 || cow::is_pinned(phys) {
+        return None;
+    }
+    // The tree of KSM has one too.
+    (references > 1 + u32::from(crate::ksm::is_merged(phys))).then_some(phys)
 }
 
 /// Move the page that [`shared_private_page`] gave for `va` of `space`, in frame `src`, to
 /// `node`, for everybody who has it (`MPOL_MF_MOVE_ALL`).
-#[cfg(target_arch = "x86_64")]
 pub fn migrate_shared_private_page(
-    space: &Arc<AddressSpace>,
+    space: &AddressSpace,
     va: VirtAddr,
     src: PhysAddr,
     node: usize,
 ) -> Result<PhysAddr, MigrateError> {
+    if node >= crate::frame::MAX_NUMA_NODES {
+        return Err(MigrateError::Failed);
+    }
     let va = VirtAddr::new(va.as_u64() & !0xFFF);
     migrate_frame_multi(src, Some((space, va)), Some(node))
         .inspect_err(|error| count_failed(*error))
@@ -132,7 +138,6 @@ pub fn migrate_shared_private_page(
 /// Count a page that was to move and did not (`PGMIGRATE_FAIL`). One that moves counts
 /// where its new frame takes over what is known of it
 /// ([`crate::frame::transfer_frame_memcg`]).
-#[cfg(target_arch = "x86_64")]
 fn count_failed(error: MigrateError) {
     if !matches!(error, MigrateError::NotMapped | MigrateError::MultiOwner) {
         crate::vmstat::count_event(crate::vmstat::VmEvent::PgmigrateFail, 1);
@@ -193,16 +198,18 @@ fn migrate_frame_single(src: PhysAddr) -> Result<PhysAddr, MigrateError> {
 /// `folio_migrate_mapping`'s expected-refcount test. Here the frame-level
 /// test runs before any copy, and each owner rechecks under its own region
 /// lock, the lock its pins are taken under, before it is repointed.
-#[cfg(target_arch = "x86_64")]
 fn migrate_frame_multi(
     src: PhysAddr,
-    seen: Option<(&Arc<AddressSpace>, VirtAddr)>,
+    seen: Option<(&AddressSpace, VirtAddr)>,
     node: Option<usize>,
 ) -> Result<PhysAddr, MigrateError> {
-    use crate::address_space::fork_family;
+    use crate::address_space::fork_family::{self, ASK_DIRECT};
 
     if crate::frame::cow::is_pinned(src) {
         return Err(MigrateError::Pinned);
+    }
+    if crate::ksm::is_merged(src) {
+        return Err(MigrateError::MultiOwner);
     }
     let mut owners: alloc::vec::Vec<crate::rmap::Owner> = alloc::vec::Vec::new();
     crate::rmap::for_each_owner(src, |o| owners.push(o));
@@ -241,21 +248,20 @@ fn migrate_frame_multi(
     }
 
     let references = crate::frame::cow::count(src) as usize;
-    let mut members: alloc::vec::Vec<Arc<AddressSpace>> = alloc::vec::Vec::new();
+    // By page-table root.
+    let mut members: BTreeMap<u64, Arc<AddressSpace>> = BTreeMap::new();
     if owners.len() < references {
         families.sort_unstable();
         families.dedup();
+        let mut most = ASK_DIRECT;
         for family in families {
-            members.extend(fork_family::members(family));
+            most -= fork_family::for_each_member(family, most, |space| {
+                members.insert(space.root.as_u64(), space);
+            });
         }
     }
-    let (all, _) = fork_family::find_holders(
-        src,
-        &mut owners,
-        references,
-        members.iter().map(|space| &**space),
-        crate::address_space::ASK_DIRECT,
-    );
+    let spaces = members.values().map(|space| &**space);
+    let (all, _) = fork_family::find_holders(src, &mut owners, references, spaces, ASK_DIRECT);
     let n = owners.len();
     if !all || n < 2 {
         // Somebody else has the page, or the count changed under us between the
@@ -288,11 +294,8 @@ fn migrate_frame_multi(
     // Repoint each owner atomically under its region lock.
     let mut moved = 0usize;
     for owner in &owners {
-        let member = members.iter().find(|space| space.root == owner.root);
-        let ok = match member
-            .cloned()
-            .or_else(|| resolve_address_space(owner.root))
-        {
+        let member = members.get(&owner.root.as_u64()).cloned();
+        let ok = match member.or_else(|| resolve_address_space(owner.root)) {
             // SAFETY: `dst` holds a copy of `src`; the AS is a live pinned root.
             Some(aspace) => unsafe { aspace.repoint_shared_page(owner.va, src, dst) }.is_ok(),
             None => false,
