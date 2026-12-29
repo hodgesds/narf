@@ -63,7 +63,6 @@ use narf_input::evdev::{
 };
 use narf_lib::sync::IrqSafeSpinLock;
 
-use crate::devfs::{runtime_renames, RuntimeName};
 use crate::{DirEntry, DirOps, FileOps, FileType, FsError, FsFuture, IoctlContext, Mode, Stat};
 
 mod evdev_ioctl;
@@ -876,13 +875,6 @@ impl DirOps for DevInputAliasDir {
         let result = crate::devfs::dynamic_rename(self.dynamic_map(), old_name, new_name);
         Box::pin(async move { result })
     }
-
-    fn devtmpfs_name(&self, name: &str) -> Option<RuntimeName<'_>> {
-        let kernel = self.entries().iter().any(|(link, _)| link == name);
-        Some(RuntimeName::alias(self.dynamic_map(), kernel))
-    }
-
-    runtime_renames!();
 }
 
 impl DirOps for DevInputDir {
