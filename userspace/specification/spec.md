@@ -6217,6 +6217,8 @@ AF_INET / AF_INET6 TCP socket, loopback ring or kernel TCB alike.
   with `CAP_NET_ADMIN` carries `INET_DIAG_ULP_INFO` (`"tls"` +
   `tls_get_info`: version, cipher, `TLS_CONF_*` per direction, zero-copy,
   no-pad, max payload) for TLS sockets.
+  A request with the bit of `INET_DIAG_VEGASINFO` gets `INET_DIAG_BBRINFO` for
+  a connection with another host that uses BBR (`bbr_get_info`).
 - TLS and sockmap are mutually exclusive (Linux v7.3). On a socket some
   sockmap holds (`ktls_psock_attached()`, §3.10) `TLS_TX` / `TLS_RX` and
   TLS `recvmsg` are `EINVAL`, like Linux's psock checks in

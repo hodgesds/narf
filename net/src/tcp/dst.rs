@@ -198,6 +198,14 @@ pub fn congestion_control_of_route(id: u32) -> Option<&'static str> {
     take_congestion_control(&mut lookup_tcb(id)?.lock())
 }
 
+/// What the congestion control of connection `id` says of itself
+/// ([`super::congestion::CongestionControl::info`]).
+pub fn congestion_control_info(id: u32) -> Option<[u32; 5]> {
+    let arc = lookup_tcb(id)?;
+    let t = arc.lock();
+    t.cc.info(&t.cong)
+}
+
 /// `icsk_ca_dst_locked`: the socket of connection `id` may not choose another one.
 pub fn congestion_control_locked(id: u32) -> bool {
     lookup_tcb(id).is_some_and(|arc| arc.lock().dst.get().is_locked(Metric::CcAlgo))

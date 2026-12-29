@@ -16,6 +16,7 @@ use super::*;
 
 const INET_DIAG_MEMINFO: u16 = 1;
 const INET_DIAG_INFO: u16 = 2;
+const INET_DIAG_VEGASINFO: u16 = 3;
 const INET_DIAG_CONG: u16 = 4;
 const INET_DIAG_TOS: u16 = 5;
 const INET_DIAG_TCLASS: u16 = 6;
@@ -23,6 +24,7 @@ const INET_DIAG_SKMEMINFO: u16 = 7;
 const INET_DIAG_SHUTDOWN: u16 = 8;
 const INET_DIAG_SKV6ONLY: u16 = 11;
 const INET_DIAG_MARK: u16 = 15;
+const INET_DIAG_BBRINFO: u16 = 16;
 const INET_DIAG_CLASS_ID: u16 = 17;
 const INET_DIAG_SOCKOPT: u16 = 22;
 
@@ -135,6 +137,13 @@ pub(super) fn describe(question: &DiagQuestion) -> Option<Description> {
     }
     if tcp && asks(INET_DIAG_CONG) {
         put(INET_DIAG_CONG, &congestion_control);
+    }
+    // `bbr_get_info`. A request has no bit for BBR's own attribute.
+    if tcp && asks(INET_DIAG_VEGASINFO) && (1..=FIN_WAIT2).contains(&state) {
+        let id = socket.kernel_tcb_id();
+        if let Some(info) = id.and_then(narf_net::tcp::dst::congestion_control_info) {
+            put(INET_DIAG_BBRINFO, &info.map(u32::to_ne_bytes).concat());
+        }
     }
     Some(Description {
         cookie: socket.sock_cookie(),

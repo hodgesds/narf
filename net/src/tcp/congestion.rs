@@ -474,6 +474,13 @@ pub trait CongestionControl: Send + Sync + 'static {
         None
     }
 
+    /// `get_info`: `struct tcp_bbr_info` of BBR for `INET_DIAG_BBRINFO`, the bandwidth in
+    /// bytes a second (its low half first), the shortest round trip in microseconds, and
+    /// the gains for pacing and for the window.
+    fn info(&self, _state: &CcState) -> Option<[u32; 5]> {
+        None
+    }
+
     /// A loss event was observed (currently only fast-retransmit). The
     /// implementor halves cwnd / sets ssthresh / enters recovery per its
     /// own AIMD scheme.
@@ -932,6 +939,22 @@ impl CongestionControl for Bbr {
         true
     }
 
+    fn info(&self, state: &CcState) -> Option<[u32; 5]> {
+        let bandwidth = state.bbr.bw_bps;
+        // `tcp_min_rtt` before the first sample is all ones.
+        let min_rtt_us = match state.bbr.min_rtt_ns {
+            0 => u64::from(u32::MAX),
+            ns => (ns / 1000).min(u64::from(u32::MAX)),
+        };
+        Some([
+            bandwidth as u32,
+            (bandwidth >> 32) as u32,
+            min_rtt_us as u32,
+            Self::pacing_gain(state) as u32,
+            Self::cwnd_gain(state) as u32,
+        ])
+    }
+
     fn pacing_rate(&self, state: &CcState) -> Option<u64> {
         if state.bbr.bw_bps == 0 {
             return None;
@@ -1326,6 +1349,21 @@ mod tests {
         narf_kernel_test::TestResult::Pass
     }
     narf_kernel_test::kernel_test_in!("net/tcp/congestion", bbr_loss_does_not_cut_cwnd);
+
+    /// `bbr_get_info`: what INET_DIAG_BBRINFO holds; the other algorithms have none.
+    fn bbr_tells_its_estimates() -> narf_kernel_test::TestResult {
+        let mut s = CcState::new(1460);
+        s.bbr.mode = bbr_mode::STARTUP;
+        s.bbr.bw_bps = (3 << 32) | 7;
+        narf_kernel_test::kt_assert_eq!(Bbr.info(&s), Some([7, 3, u32::MAX, 739, 739]));
+        s.bbr.mode = bbr_mode::PROBE_BW;
+        s.bbr.cycle_idx = 1;
+        s.bbr.min_rtt_ns = 20_000_000;
+        narf_kernel_test::kt_assert_eq!(Bbr.info(&s), Some([7, 3, 20_000, 192, 512]));
+        narf_kernel_test::kt_assert_eq!(Reno.info(&s), None);
+        narf_kernel_test::TestResult::Pass
+    }
+    narf_kernel_test::kernel_test_in!("net/tcp/congestion", bbr_tells_its_estimates);
 
     fn install_requires_live_cap() -> narf_kernel_test::TestResult {
         let cap = Cap::<Cc, Grant>::bootstrap_with(&crate::creator::creator())
