@@ -11,7 +11,7 @@ flag, mon = f"/tmp/flag{slow}", f"/tmp/mon{slow}"
 for f in (flag, mon):
     if os.path.exists(f): os.unlink(f)
 q = subprocess.Popen(["qemu-system-x86_64", "-display", "none", "-chardev", "stdio,id=t", "-device", f"isa-serial,chardev=t,baudbase={115200 * slow}", "-monitor", f"unix:{mon},server,nowait",
-    "-no-reboot", "-M", "pc", "-m", "1024M", "-cpu", "max", "-accel", "tcg", "-nic", "none", "-kernel", kernel, "-initrd", initrd, "-append", append],
+    "-no-reboot", "-M", "pc", "-m", "1024M", "-cpu", os.environ.get("CPU", "max"), "-accel", "tcg", "-nic", "none", "-kernel", kernel, "-initrd", initrd, "-append", append],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=dict(os.environ, SLOW=str(slow), SLOW_FILE=flag, LD_PRELOAD="/tmp/slow.so"))
 log = b""
 def pump(t):
@@ -45,8 +45,8 @@ for i in range(keys):
         pump(0.05)
         if looked < 2 and shown < 3 and time.monotonic() - t > 1 + looked:
             print(f"  key {i} is late, after {time.monotonic() - t:.1f} s:"); state(); looked += 1
-    shown += looked > 0; times.append(1000 * (time.monotonic() - t)); time.sleep((0.1, 0.03, 0.3)[i % 3])
+    shown += looked > 0; times.append(1000 * (time.monotonic() - t)); time.sleep((0.1, 0.03, 0.3, 3, 8)[i % 5])
     if i % 60 == 59: q.stdin.write(b"\x15"); q.stdin.flush(); time.sleep(0.5); pump(0.1)
 late = [round(x) for x in times if x > 200]
-print(f"### 1/{slow}: {len(times)} keys, median {statistics.median(times):.1f} ms, {len(late)} late: {late[:40]}")
+print(f"### {os.environ.get('CPU')} 1/{slow}: {len(times)} keys, median {statistics.median(times):.1f} ms, {len(late)} late: {late[:40]}")
 q.kill()
