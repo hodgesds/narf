@@ -576,6 +576,9 @@ pub(crate) fn demand_page(
     );
     if result.is_ok() {
         throttle_over_high();
+        // The page tables for it were made with locks held, whatever `memory.max` is.
+        // Past that the task waits for room here, or is killed for want of it.
+        let _ = narf_memory::kmem::make_up_for_tables();
     }
     result
 }

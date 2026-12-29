@@ -199,6 +199,19 @@ pub fn try_spawn_stackful_with_spec<F: Future<Output=()> + Send + 'static>(
     spec: TaskSpec,
     options: StackfulOptions,
 ) -> Result<TaskId, F>;
+/// The kernel stack of a thread to be made, charged to the memory cgroup of the
+/// task that calls `new` until the thread is gone. `None`: ENOMEM.
+pub struct stackful::UserStack { .. }
+impl stackful::UserStack { pub fn new() -> Option<Self>; }
+/// `spawn_user` on a stack that is there already; `None` makes one that nobody
+/// is charged for.
+pub fn spawn_user_on(
+    id: TaskId,
+    f: impl Future<Output = ()> + Send + 'static,
+    spec: TaskSpec,
+    addr_space: Arc<AddressSpace>,
+    stack: Option<stackful::UserStack>,
+) -> TaskId;
 pub fn spawn_user(
     id: TaskId,
     f: impl Future<Output=()> + Send + 'static,

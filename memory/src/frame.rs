@@ -3037,9 +3037,9 @@ impl UserCharge {
 
 /// Charge a user allocation of `bytes` to the current task's memory cgroup
 /// before it is made (Linux charges at fault time, `mem_cgroup_charge`).
-/// Kernel allocations are never charged — Linux charges kernel memory only
-/// for `__GFP_ACCOUNT` allocations, and nothing here asks for that — so no
-/// kernel allocation, the heap's included, can be refused by a cgroup.
+/// A kernel allocation charges nothing here, as one without `__GFP_ACCOUNT` on
+/// Linux: no cgroup can refuse one, the heap's included. Who asks for a stack
+/// or a page table of a task has it charged afterwards ([`crate::kmem`]).
 ///
 /// A refused user charge asks kswapd to reclaim from the cgroup that hit its
 /// `memory.max` ([`crate::memcg`]), which ends in an OOM kill inside that
@@ -3261,6 +3261,9 @@ fn record_user_block(head: PhysAddr, id: u32, kind: PageKind, bytes: u64) {
 fn uncharge_freed_block(head: PhysAddr, bytes: u64) {
     let word = cow::take_frame_memcg(head);
     let Some((id, kind)) = crate::vmstat::split_frame_word(word) else {
+        if word != 0 {
+            crate::kmem::uncharge_frame(head, word, bytes / PAGE_SIZE);
+        }
         return;
     };
     crate::active::count_word(head, word, -((bytes / PAGE_SIZE) as i64));
@@ -5191,7 +5194,7 @@ pub fn free_pages_ctx(frame: PhysFrame, order: u8, ctx: AllocContext) {
 /// Return a `1 << order` block to its node: the body of [`free_pages_ctx`],
 /// and the release for blocks taken with `alloc_pages_on_inner` and so never
 /// charged to a memory cgroup (their record is empty, so nothing is
-/// uncharged).
+/// uncharged) unless [`crate::kmem`] did it.
 fn free_block(frame: PhysFrame, order: u8, mt: buddy::MigrateType) {
     crate::leaf_lock::assert_none_held("frame free");
     let phys = frame.start_address().raw();
@@ -5662,7 +5665,7 @@ fn buddy_prepare_unreferenced_frame(phys: PhysAddr) {
     // uncharge, matching the fact that `clone_for_fork` `inc_ref`s
     // rather than re-allocating (no second charge was ever taken). The
     // charge goes back to the cgroup recorded on the frame, whichever task
-    // is running now; a kernel frame recorded none.
+    // is running now; a kernel frame has one only from `kmem`.
     uncharge_freed_block(phys, PAGE_SIZE);
     // Optional scrub of the frame's contents on its way back to the
     // buddy. The frame's COW refcount just hit 0 and it is NOT yet on

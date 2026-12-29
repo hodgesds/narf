@@ -6,7 +6,8 @@
 
 //! The memory of a queued AF_UNIX message is charged to the memory cgroup of
 //! the task that sent it, that of a UDP datagram to the one of the socket it
-//! waits at. What a program has the network keep is charged to its own.
+//! waits at. What a program has the network keep is charged to its own, and so is
+//! a new process.
 
 use alloc::sync::Arc;
 use alloc::vec;
@@ -768,6 +769,35 @@ fn smoke_socket_keeps_its_cgroup_dying() -> TestResult {
     })
 }
 kernel_test_in!("userspace/socket", smoke_socket_keeps_its_cgroup_dying);
+
+fn new_tasks() -> Result<(), &'static str> {
+    const SIGCHLD: u64 = 17;
+    let before = current()?;
+    write_file(MAX, b"0")?;
+    let forked = as_member(|| call(Syscall::Fork.raw(), a0(0)));
+    let cloned = as_member(|| call(Syscall::Clone.raw(), a1(SIGCHLD, 0)));
+    write_file(MAX, b"max")?;
+    // The reclaim that these asked for finds room.
+    narf_memory::memcg::__run_requests_for_test();
+    check(
+        forked == Some(-12) && cloned == Some(-12),
+        "a process was made past memory.max, or refused with another errno",
+    )?;
+    check(
+        current()? == before,
+        "a refused process left a charge behind",
+    )
+}
+
+/// `memcg_charge_kernel_stack`: the cgroup of the parent pays for the kernel stack of a new
+/// process, so that there is none without memory for it.
+fn smoke_new_task_is_charged_to_its_makers_cgroup() -> TestResult {
+    in_test_group(new_tasks)
+}
+kernel_test_in!(
+    "userspace/socket",
+    smoke_new_task_is_charged_to_its_makers_cgroup
+);
 
 /// Run `test` with [`FAKE_TASK`] in a memory cgroup of its own, and no task
 /// current for a charge.

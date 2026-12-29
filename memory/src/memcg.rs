@@ -25,6 +25,7 @@
 use core::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use crate::frame::{node_for_phys, MAX_NUMA_NODES, PAGE_SIZE};
+use crate::kmem::KernelItem;
 use crate::reclaim::{ReclaimCtx, ReclaimFlags, ReclaimTicket};
 use crate::vmstat::{PageKind, VmEvent};
 use crate::PhysAddr;
@@ -97,6 +98,17 @@ pub struct MemcgOps {
     /// `pages` pages of `id` on `node` are in `file_use` now, or with a negative number
     /// they are not any more (`mod_memcg_lruvec_state`).
     pub count_file_use: fn(id: u32, node: usize, file_use: FileUse, pages: i64),
+    /// The cgroup that memory of the kernel which process `pid` causes is charged to; 0 for
+    /// the root cgroup and for none.
+    pub kernel_of: fn(pid: u64) -> u32,
+    /// Charge `bytes` of memory of the kernel to `id` and those above it. `Ok(false)`: the
+    /// cgroup is gone, and nothing is charged. `Err` has the cgroup whose `memory.max`
+    /// refused it, which it does not with `force`. A refusal is no event yet.
+    pub kernel_charge: fn(id: u32, bytes: u64, force: bool) -> Result<bool, u32>,
+    pub kernel_uncharge: fn(id: u32, bytes: u64),
+    /// `bytes` bytes that `id` is charged for hold `item` on `node` now, or with a negative
+    /// number they do not any more (`mod_lruvec_page_state`).
+    pub count_kernel: fn(id: u32, node: usize, item: KernelItem, bytes: i64),
 }
 
 /// What is done with a page of a file, as `memory.stat` tells it.
@@ -300,6 +312,14 @@ pub fn count_faults(major: bool, count: u64) {
 /// Without memory cgroups there is nowhere to count.
 #[cfg(not(feature = "cgroup"))]
 pub fn count_faults(_major: bool, _count: u64) {}
+
+/// `bytes` bytes that cgroup `id` is charged for hold `item` on `node`, or not any more.
+#[cfg(feature = "cgroup")]
+pub(crate) fn count_kernel(id: u32, node: usize, item: KernelItem, bytes: i64) {
+    if let Some(ops) = ops().filter(|_| id != 0 && bytes != 0) {
+        (ops.count_kernel)(id, node, item, bytes);
+    }
+}
 
 /// What [`crate::active`] counted for the pages of cgroup `id`.
 pub(crate) fn count_active(id: u32, node: usize, kind: PageKind, pages: i64) {
@@ -840,6 +860,14 @@ pub(crate) fn is_at_limit(id: u32) -> bool {
     ops()
         .and_then(|ops| (ops.usage)(id))
         .is_some_and(|usage| usage.current.saturating_add(PAGE_SIZE) > usage.max)
+}
+
+/// Whether more is charged to cgroup `id` than its `memory.max`.
+#[cfg(feature = "cgroup")]
+pub(crate) fn is_over_limit(id: u32) -> bool {
+    ops()
+        .and_then(|ops| (ops.usage)(id))
+        .is_some_and(|usage| usage.current > usage.max)
 }
 
 #[cfg(any(test, feature = "kernel-test"))]

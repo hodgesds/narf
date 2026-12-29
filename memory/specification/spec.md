@@ -245,10 +245,11 @@ pub fn install_page_charge_hooks(
 );
 /// (feature `cgroup`) Kernel memory charged to the current task's memory
 /// cgroup by its owner; None = refused at memory.max. Drop uncharges that
-/// cgroup.
+/// cgroup. memory.stat has it as slab_unreclaimable, or as what `of` names.
 pub struct KernelCharge { .. }
 impl KernelCharge {
     pub fn current(bytes: u64) -> Option<Self>;
+    pub fn of(item: KernelItem, bytes: u64) -> Option<Self>;
     pub fn current_anyway(bytes: u64) -> Self;
 }
 /// The memory cgroup that the buffers of a socket are charged to, by whole
@@ -270,6 +271,28 @@ impl SockMemcg {
 /// (feature `cgroup`) Give back what the CPUs keep for the sockets of cgroup
 /// `root` and below; how many pages that is.
 pub fn sock_memcg::drain(root: u32) -> bool;
+/// The rows of memory.stat for memory of the kernel; `Other` has none of its own.
+pub enum kmem::KernelItem {
+    Stack, PageTables, SecPageTables, Percpu, Vmalloc,
+    SlabReclaimable, SlabUnreclaimable, Other,
+}
+/// Whole pages of the kernel that the cgroup of the task that called `charge`
+/// pays for until this is dropped, through a stock of each CPU. At memory.max
+/// `charge` reclaims, waits, and has the OOM killer asked; `None` is a refusal
+/// after that. Who may not wait is let through. Without feature `cgroup` it
+/// charges nothing.
+pub struct kmem::KernelPages { .. }
+impl kmem::KernelPages {
+    pub const NONE: Self;
+    pub fn charge(item: KernelItem, node: usize, pages: u32) -> Option<Self>;
+}
+/// The same for a frame just allocated, until that is freed.
+pub fn kmem::charge_frame(frame: PhysFrame, item: KernelItem) -> bool;
+/// Reclaim and wait for room if page tables that the current task made took a
+/// cgroup past its memory.max; whether there is room. With no lock held.
+pub fn kmem::make_up_for_tables() -> bool;
+/// (feature `cgroup`) Pages that the CPUs keep charged for `root` and below.
+pub fn kmem::stocked(root: u32) -> u64;
 pub fn sock_memcg::stocked(root: u32) -> u64;
 pub fn alloc_folio(order: u8) -> Option<Folio>;     // 2^order base frames
 /// Contiguous kernel block with every byte at or below `limit_phys`
@@ -2963,12 +2986,22 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   locked fallback; reinstalling the buddy publishes its lock-free kind only
   after the pointer is authoritative. Allocator replacement still requires the
   caller's documented ownership quiescence.
-- Memory-cgroup charging (feature `cgroup`) covers user memory only. A
+- Memory-cgroup charging (feature `cgroup`) covers user memory, and that of the
+  kernel for which someone asks. A
   `User`/`UserReserve` allocation, and a page-cache or shmem frame passed to
   `charge_frame_to_current`, is charged to the current task's memory cgroup
   before it is handed out; `Kernel` allocations (`alloc_frame`,
   `alloc_pages_on`, `alloc_pages_below`, the heap) are never charged, so no
-  kernel allocation can fail on a cgroup limit. An object whose number or size
+  kernel allocation can fail on a cgroup limit. Some are charged afterwards by
+  who made them (`kmem`): the kernel stack of a new task and a page of a pipe,
+  which are refused at `memory.max` as a user page is, and the page tables of a
+  program. Those are made with locks held, so they are charged past the limit,
+  and the page fault or `fork` that made them reclaims and waits before it
+  returns. The word of such a frame has the cgroup and what the frame holds, and
+  its free gives the charge back like that of a user page. These charges, and
+  only these, go through a stock of 64 pages for each CPU, which counts in
+  `memory.current` and is taken back at a limit, when the CPU serves another
+  cgroup, and when the cgroup is removed. An object whose number or size
   a task chooses is charged by its owner instead, with a `KernelCharge` that
   lives as long as the object (Linux `GFP_KERNEL_ACCOUNT`); its bytes count in
   `memory.current` and are not user memory. The buffers of a socket are charged

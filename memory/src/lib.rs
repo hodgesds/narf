@@ -63,6 +63,7 @@ pub mod ioremap_cap;
 #[cfg(feature = "kasan")]
 pub mod kasan;
 pub mod kaslr;
+pub mod kmem;
 pub mod ksm;
 pub mod kstack;
 #[cfg(target_arch = "x86_64")]

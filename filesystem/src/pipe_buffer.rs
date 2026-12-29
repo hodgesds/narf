@@ -47,9 +47,13 @@ impl OwnedPage {
     fn allocate_uninit() -> Result<Self, ()> {
         // Under the pipe's lock, which sleeps, as `alloc_page` waits under
         // `pipe->mutex`.
-        narf_memory::reclaim::alloc_waiting(narf_memory::frame::alloc_frame_above_min)
-            .map(|frame| Self { frame })
-            .map_err(|_| ())
+        let frame = narf_memory::reclaim::alloc_waiting(narf_memory::frame::alloc_frame_above_min)
+            .map_err(|_| ())?;
+        let page = Self { frame };
+        // `__GFP_ACCOUNT`.
+        narf_memory::kmem::charge_frame(frame, narf_memory::kmem::KernelItem::Other)
+            .then_some(page)
+            .ok_or(())
     }
 
     fn pointer(&self) -> *mut u8 {
