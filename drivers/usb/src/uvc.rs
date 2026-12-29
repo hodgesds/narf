@@ -658,7 +658,7 @@ use alloc::boxed::Box;
 use core::future::Future;
 
 use narf_drivers_video::uvc::decode::{Decoder, DecoderConfig, Frame};
-use narf_drivers_video::uvc::negotiate::{Bandwidth, Link};
+use narf_drivers_video::uvc::negotiate::{tell_choice, Bandwidth, Link, StreamingAlt};
 use narf_drivers_video::v4l2_ioctl::{ControlState, ExtensionUnit, ExtensionUnits, UnitHookFuture};
 use narf_lib::sync::SharedRegistryLock;
 
@@ -2004,7 +2004,7 @@ pub async fn activate_video_stream_with<T: UvcTransport>(
     idx: usize,
     required_payload: u32,
 ) -> Result<UvcStreamingEndpoint, UvcError> {
-    let (slot_id, endpoint, quirks) = {
+    let (slot_id, selected, quirks) = {
         let devices = UVC_DEVICES.lock();
         let device = devices
             .get(idx)
@@ -2027,23 +2027,20 @@ pub async fn activate_video_stream_with<T: UvcTransport>(
             &device.streaming_endpoints,
             vs_iface,
             required_payload,
-        )
-        .ok_or(UvcError::NoStreamingEndpoint)?;
+        );
         (device.slot_id, selected, device.quirks)
     };
-
-    if endpoint.transport == UvcStreamingTransport::Isochronous {
-        narf_drivers_video::uvc_dbg!(
-            Video,
-            "Device requested {required_payload} B/frame bandwidth"
-        );
-        narf_drivers_video::uvc_dbg!(
-            Video,
-            "Selecting alternate setting {} ({} B/frame bandwidth)",
-            endpoint.alternate_setting,
-            endpoint.max_payload_size
-        );
+    // `uvc_video_start_transfer`: there is a choice if there is more than one setting.
+    if selected.is_none_or(|endpoint| endpoint.alternate_setting != 0) {
+        let chosen = selected.map(|endpoint| StreamingAlt {
+            alt: endpoint.alternate_setting,
+            endpoint: endpoint.endpoint_address,
+            isoch: endpoint.transport == UvcStreamingTransport::Isochronous,
+            payload: endpoint.max_payload_size,
+        });
+        tell_choice(&LogHost, required_payload, chosen.as_ref());
     }
+    let endpoint = selected.ok_or(UvcError::NoStreamingEndpoint)?;
     let endpoint_config = crate::xhci::EndpointConfig {
         ep_addr: endpoint.endpoint_address,
         max_packet: endpoint.raw_max_packet,
@@ -2060,7 +2057,10 @@ pub async fn activate_video_stream_with<T: UvcTransport>(
         .configure_endpoints(slot_id, &[endpoint_config])
         .await
         .map_err(|error| match error {
-            crate::xhci::XhciError::NoMemory => UvcError::NoMemory,
+            crate::xhci::XhciError::NoMemory => {
+                no_buffers(endpoint.max_payload_size as usize);
+                UvcError::NoMemory
+            }
             _ => UvcError::ConfigureEndpointFailed,
         })?;
     let (interface, setting) = (endpoint.interface_number, endpoint.alternate_setting);
@@ -2460,6 +2460,37 @@ impl<T: UvcTransport> narf_drivers_video::uvc::Host for PumpHost<'_, T> {
         let frame = self.frame_number().unwrap_or(0);
         narf_drivers_video::v4l2_ioctl::deliver_header(self.video_node, header, frame, self.now());
     }
+
+    fn traces(&self, flag: narf_drivers_video::trace::Flag) -> bool {
+        crate::uvc_params::traces(flag)
+    }
+
+    fn say(&self, named: bool, line: core::fmt::Arguments<'_>) {
+        if let Some(device) = narf_drivers_video::devfs_bridge::get_device(self.video_node) {
+            narf_drivers_video::trace::say_of(&device, named, line);
+        }
+    }
+}
+
+/// Who tells the log of what is not about a packet.
+struct LogHost;
+
+impl narf_drivers_video::uvc::Host for LogHost {
+    fn now(&self) -> u64 {
+        narf_time::monotonic_ns()
+    }
+
+    fn frame_number(&self) -> Option<u16> {
+        None
+    }
+
+    fn traces(&self, flag: narf_drivers_video::trace::Flag) -> bool {
+        narf_drivers_video::trace::is_on(flag)
+    }
+
+    fn say(&self, _named: bool, line: core::fmt::Arguments<'_>) {
+        narf_drivers_video::trace::say(line);
+    }
 }
 
 /// Hands the frames of one pump to the readers of its node, as soon as each is
@@ -2494,11 +2525,43 @@ impl Delivery {
     }
 }
 
+/// What `uvc_alloc_urb_buffers` has the log say without memory for packets of `len` bytes.
+fn no_buffers(len: usize) {
+    narf_drivers_video::uvc_dbg!(
+        Video,
+        "Failed to allocate URB buffers ({len} bytes per packet)"
+    );
+}
+
+/// The same once there are `count` buffers for transfers of `len` bytes.
+fn has_buffers(count: usize, endpoint: &UvcStreamingEndpoint, len: usize) {
+    let packet = match endpoint.transport {
+        UvcStreamingTransport::Isochronous => len,
+        UvcStreamingTransport::Bulk => usize::from(endpoint.max_packet_size),
+    };
+    let packet = packet.max(1);
+    narf_drivers_video::uvc_dbg!(
+        Video,
+        "Allocated {count} URB buffers of {}x{packet} bytes each",
+        len.div_ceil(packet)
+    );
+}
+
+/// What the log is told of a packet that the controller lost (`uvc_video_decode_isoc`).
+fn tell_lost(host: &impl narf_drivers_video::uvc::Host, error: crate::xhci::XhciError) {
+    if host.traces(narf_drivers_video::trace::Flag::Frame) {
+        let status = -transfer_errno(error);
+        host.say(false, format_args!("USB isochronous frame lost ({status})"));
+    }
+}
+
 /// A buffer for a transfer of `len` bytes, which may be a lot.
 fn receive_buffer(len: usize) -> Result<Vec<u8>, UvcError> {
     let mut buffer = Vec::new();
-    let room = buffer.try_reserve_exact(len);
-    room.map_err(|_| UvcError::NoMemory)?;
+    if buffer.try_reserve_exact(len).is_err() {
+        no_buffers(len);
+        return Err(UvcError::NoMemory);
+    }
     buffer.resize(len, 0);
     Ok(buffer)
 }
@@ -2589,6 +2652,7 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
         .await;
     }
     let mut packet = receive_buffer(packet_size)?;
+    has_buffers(1, &endpoint, packet_size);
     let mut decoder = Decoder::new(config);
     let host = PumpHost {
         transport,
@@ -2654,7 +2718,10 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
                 }
                 narf_scheduler::yield_now().await;
             }
-            Err(_) => {
+            Err(error) => {
+                if endpoint.transport == UvcStreamingTransport::Isochronous {
+                    tell_lost(&host, error);
+                }
                 decoder.lost();
                 consecutive_errors = consecutive_errors.saturating_add(1);
                 if consecutive_errors < MAX_ERRORS {
@@ -2730,6 +2797,7 @@ async fn pump_video_frames_pipelined<T: UvcTransport>(
     for slot in bufs.iter_mut().take(depth) {
         *slot = Some(receive_buffer(packet_size)?);
     }
+    has_buffers(depth, &endpoint, packet_size);
     /// One isochronous completion: the buffer back with its transfer result.
     type IsochResult = (Vec<u8>, Result<usize, crate::xhci::XhciError>);
     type IsochFut<'a> =
@@ -2838,7 +2906,8 @@ async fn pump_video_frames_pipelined<T: UvcTransport>(
                 }
             }
             Ok(_) => {}
-            Err(_) => {
+            Err(error) => {
+                tell_lost(&host, error);
                 decoder.lost();
                 consecutive_errors = consecutive_errors.saturating_add(1);
                 if consecutive_errors >= MAX_ERRORS {

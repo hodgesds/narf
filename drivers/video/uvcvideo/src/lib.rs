@@ -30,6 +30,7 @@
 //! - [`decode`] — from the transfers of a stream to numbered frames, which both
 //!   drivers deliver.
 //! - [`clock`] — a frame's time by the camera's own clock.
+//! - [`messages`] — what the parameter `trace` has the log told of.
 //! - [`xfer`] — Isochronous transfer depth scheduler + bulk fallback.
 //! - [`negotiate`] — format, frame and alternate-setting selection for
 //!   STREAMON, shared by both drivers.
@@ -68,6 +69,7 @@ pub mod control;
 pub mod decode;
 pub mod descriptor;
 pub mod format;
+pub mod messages;
 pub mod negotiate;
 pub mod payload;
 pub mod probe;

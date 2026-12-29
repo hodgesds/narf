@@ -20,6 +20,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::clock::{Clock, Host};
 use crate::commit::VsProbeCommit;
+use crate::messages::{tell, Packets};
 use crate::negotiate::negotiated_frame_limit;
 use crate::payload::{
     append_within, ReassemblyConfig, BFH_EOF, BFH_ERR, BFH_FID, BFH_PTS, BFH_SCR, FRAMING_EOF,
@@ -120,6 +121,8 @@ struct BulkPayload {
     /// Its header is broken, or it belongs to no frame.
     skip: bool,
     len: u32,
+    /// Something came after its header.
+    filled: bool,
 }
 
 /// Puts the frames of one stream together (`struct uvc_streaming`).
@@ -140,6 +143,8 @@ pub struct Decoder {
     /// The source clock of the last header that had one.
     last_scr: Option<[u8; 6]>,
     bulk: BulkPayload,
+    /// What the packets since the last frame began were like.
+    packets: Packets,
 }
 
 impl Decoder {
@@ -156,6 +161,7 @@ impl Decoder {
             clock: Clock::new(),
             last_scr: None,
             bulk: BulkPayload::default(),
+            packets: Packets::default(),
         }
     }
 
@@ -164,12 +170,12 @@ impl Decoder {
     /// the host's ([`Host::header`]) between the two.
     pub fn packet(&mut self, packet: &[u8], host: &impl Host, done: &mut impl FnMut(Frame)) {
         if self.is_isight() {
-            self.isight(packet, done);
+            self.isight(packet, host, done);
             return;
         }
         if let Some((flags, data)) = self.begin(packet, host, done) {
-            self.append(data);
-            self.end(flags, done);
+            self.append(data, host);
+            self.end(flags, data.is_empty(), host, done);
         }
     }
 
@@ -182,20 +188,22 @@ impl Decoder {
     /// others. A picture ends with the next header or when its buffer is full. It
     /// has neither a number nor a time: both are 0, as in any buffer that is
     /// queued. Such a header tells the metadata node nothing.
-    fn isight(&mut self, packet: &[u8], done: &mut impl FnMut(Frame)) {
+    fn isight(&mut self, packet: &[u8], host: &impl Host, done: &mut impl FnMut(Frame)) {
         const MARK: [u8; 12] = [
             0x11, 0x22, 0x33, 0x44, 0xde, 0xad, 0xbe, 0xef, 0xde, 0xad, 0xfa, 0xce,
         ];
         let marked = |at: usize| packet.get(at..at + MARK.len()) == Some(&MARK[..]);
         // There may be one byte more before the header.
         if marked(2) || marked(3) {
+            tell!(host, Frame, "iSight header found");
             if !self.frame.data.is_empty() {
-                self.finish(done);
+                self.finish(host, done);
             }
             self.active = true;
             return;
         }
         if !self.active {
+            tell!(host, Frame, "Dropping packet (out of sync)");
             return;
         }
         let limit = self.config.bounds.frame_limit();
@@ -203,7 +211,8 @@ impl Decoder {
         let taken = packet.get(..room).unwrap_or(packet);
         self.frame.damaged |= !append_within(&mut self.frame.data, taken, limit);
         if packet.len() >= room {
-            self.finish(done);
+            tell!(host, Frame, "Frame complete (overflow)");
+            self.finish(host, done);
         }
     }
 
@@ -237,11 +246,13 @@ impl Decoder {
             }
         }
         if self.bulk.flags.is_some() {
-            self.append(rest);
+            self.bulk.filled |= !rest.is_empty();
+            self.append(rest, host);
         }
         if data.len() < asked || self.bulk.len >= self.config.max_payload {
-            if let Some(flags) = core::mem::take(&mut self.bulk).flags {
-                self.end(flags, done);
+            let payload = core::mem::take(&mut self.bulk);
+            if let Some(flags) = payload.flags {
+                self.end(flags, !payload.filled, host, done);
             }
         }
     }
@@ -254,13 +265,15 @@ impl Decoder {
         host: &impl Host,
         done: &mut impl FnMut(Frame),
     ) -> Option<(u8, &'p [u8])> {
-        let &[header, flags, ..] = payload else {
-            return None;
+        let (header, flags, data) = match *payload {
+            [header @ 2.., flags, ..] if usize::from(header) <= payload.len() => {
+                (header, flags, &payload[usize::from(header)..])
+            }
+            _ => {
+                self.packets.invalid();
+                return None;
+            }
         };
-        if header < 2 {
-            return None;
-        }
-        let data = payload.get(usize::from(header)..)?;
         let bounds = self.config.bounds;
         let fid = flags & BFH_FID != 0;
         let mut begins = if !bounds.stream_based || bounds.framing_info & FRAMING_FID != 0 {
@@ -271,7 +284,8 @@ impl Decoder {
         // The next frame begins, and what the camera sent of the last one is
         // all there is: it may not mark an end, or that packet was lost.
         if begins && !self.frame.data.is_empty() {
-            self.finish(done);
+            tell!(host, Frame, "Frame complete (FID bit toggled)");
+            self.finish(host, done);
         }
         // This camera marks no end, but a picture begins with an SOI.
         let quirks = self.config.quirks;
@@ -280,13 +294,18 @@ impl Decoder {
             && data.starts_with(&[0xff, 0xd8])
         {
             self.frame.damaged = true;
-            self.finish(done);
+            self.finish(host, done);
             begins = true;
         }
         // Only the segments of a stream follow each other without a mark.
         begins |= bounds.stream_based && !self.active;
         if begins {
             self.sequence = self.sequence.wrapping_add(1);
+            // Before the first frame there is nothing to tell.
+            if self.sequence != 0 {
+                let packets = core::mem::take(&mut self.packets);
+                tell!(host, Stats, "frame {} stats: {packets}", self.sequence);
+            }
             self.frame.sequence = self.sequence;
             self.frame.timestamp = host.now();
         }
@@ -294,11 +313,16 @@ impl Decoder {
         let steady = quirks & quirks::INVALID_DEVICE_SOF == 0;
         let pts = self.clock.learn(payload, empty, steady, host);
         self.pts = pts.or(self.pts);
-        self.frame.damaged |= flags & BFH_ERR != 0;
+        self.packets.add(payload);
+        if flags & BFH_ERR != 0 {
+            tell!(host, Frame, "Marking buffer as bad (error bit set)");
+            self.frame.damaged = true;
+        }
         self.last_fid = Some(fid);
         if !self.active {
             // The rest of a frame that is over already.
             if !begins {
+                tell!(host, Frame, "Dropping payload (out of sync)");
                 if flags & BFH_EOF != 0 {
                     self.expect_next();
                 }
@@ -331,7 +355,7 @@ impl Decoder {
     }
 
     /// `uvc_video_decode_data`.
-    fn append(&mut self, data: &[u8]) {
+    fn append(&mut self, data: &[u8], host: &impl Host) {
         let bounds = self.config.bounds;
         let limit = bounds.frame_limit();
         let room = limit.saturating_sub(self.frame.data.len());
@@ -339,23 +363,28 @@ impl Decoder {
         // Without memory for them these bytes are lost.
         self.frame.damaged |= !append_within(&mut self.frame.data, taken, limit);
         if data.len() > room {
+            tell!(host, Frame, "Frame complete (overflow)");
             self.frame.damaged |= !bounds.stream_based;
             self.full = true;
         }
         self.full |= bounds.stream_based && self.frame.data.len() >= limit;
     }
 
-    /// `uvc_video_decode_end`.
-    fn end(&mut self, flags: u8, done: &mut impl FnMut(Frame)) {
+    /// `uvc_video_decode_end`. The payload may be `empty` but for its header.
+    fn end(&mut self, flags: u8, empty: bool, host: &impl Host, done: &mut impl FnMut(Frame)) {
         let bounds = self.config.bounds;
         let marks = !bounds.stream_based || bounds.framing_info & FRAMING_EOF != 0;
         let marked = marks && flags & BFH_EOF != 0;
         let marked = marked && !self.frame.data.is_empty();
         if marked {
+            tell!(host, Frame, "Frame complete (EOF found)");
+            if empty {
+                tell!(host, Frame, "EOF in empty payload");
+            }
             self.expect_next();
         }
         if self.full || marked {
-            self.finish(done);
+            self.finish(host, done);
         }
     }
 
@@ -368,7 +397,7 @@ impl Decoder {
     }
 
     /// `uvc_video_next_buffers`: hand the frame over and wait for the next.
-    fn finish(&mut self, done: &mut impl FnMut(Frame)) {
+    fn finish(&mut self, host: &impl Host, done: &mut impl FnMut(Frame)) {
         let mut frame = core::mem::take(&mut self.frame);
         let pts = self.pts.take();
         self.active = false;
@@ -381,8 +410,9 @@ impl Decoder {
                 return;
             }
         } else if HW_TIMESTAMPS.load(Ordering::Relaxed) {
-            let time = pts.and_then(|pts| self.clock.time_of(pts));
-            frame.timestamp = time.unwrap_or(frame.timestamp);
+            let stamped = frame.timestamp;
+            let time = pts.and_then(|pts| self.clock.time_of(pts, stamped, host));
+            frame.timestamp = time.unwrap_or(stamped);
         }
         done(frame);
     }

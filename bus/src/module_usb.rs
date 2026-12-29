@@ -200,6 +200,13 @@ pub type VideoFrameHook =
 pub type VideoHeaderHook =
     fn(owner: u64, token: u64, node: u32, when: u64, usb_frame: u16, header: &[u8]) -> i32;
 
+/// One line for the log about the camera behind a node: `(owner, token, node, named,
+/// line)`. See [`video_log`].
+pub type VideoLogHook = fn(owner: u64, token: u64, node: u32, named: bool, line: &str) -> i32;
+
+/// The longest line of [`video_log`].
+pub const MAX_VIDEO_LOG: usize = 512;
+
 /// Optional task-context completion notification. The callback is module
 /// text and only ever runs through [`call_module_usb_callback`].
 #[derive(Copy, Clone, Debug)]
@@ -274,6 +281,7 @@ pub struct Datapath {
     pub video_frame: VideoFrameHook,
     /// Deliver one payload header to the node.
     pub video_header: VideoHeaderHook,
+    pub video_log: VideoLogHook,
     /// The number of the current USB frame; see [`frame_number`].
     pub frame_number: fn(owner: u64, token: u64) -> i32,
     /// `[seq, bRequest, selector, unit, length, data]` of the control
@@ -557,6 +565,19 @@ pub fn video_header(
     }
     match datapath() {
         Ok(d) => (d.video_header)(owner, token, node, when, usb_frame, header),
+        Err(e) => e,
+    }
+}
+
+/// Tell the log `line`, of up to [`MAX_VIDEO_LOG`] bytes, about the camera behind `node` at
+/// `KERN_DEBUG`, behind the camera's name if it is `named`. The module asks its own
+/// parameter whether to.
+pub fn video_log(owner: u64, token: u64, node: u32, named: bool, line: &str) -> i32 {
+    if !(1..=MAX_VIDEO_LOG).contains(&line.len()) {
+        return -22;
+    }
+    match datapath() {
+        Ok(d) => (d.video_log)(owner, token, node, named, line),
         Err(e) => e,
     }
 }

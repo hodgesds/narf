@@ -620,6 +620,7 @@ narf_usb_video_request(dev, node, out[4]) -> i32
 narf_usb_video_done(dev, node, seq, status) -> i32
 narf_usb_video_frame(dev, node, info[3], data, len) -> i32
 narf_usb_video_header(dev, node, info[2], data, len) -> i32
+narf_usb_video_log(dev, node, named, line, len) -> i32
 narf_usb_frame_number(dev) -> i32
 narf_usb_video_ctrl_request(dev, node, out[6]) -> i32
 narf_usb_video_ctrl_data(dev, node, seq, out, len) -> i32

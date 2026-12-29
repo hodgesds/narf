@@ -4038,6 +4038,23 @@ kernel_abi! {
         narf_bus::module_usb::video_header(owner, dev, node, when, usb_frame as u16, data)
     }
 
+    /// Tell the kernel log a line of `len` bytes (1..=512) at `line` about the camera
+    /// behind video node `node`, at `KERN_DEBUG` and without a line feed, behind the name
+    /// of the camera if `named` is not 0. Whether the log is to have it is the module's
+    /// to say, by its own parameters. `-EINVAL` for anything but UTF-8.
+    ///
+    /// # Safety
+    /// `line` names `len` readable bytes.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
+    fn narf_usb_video_log(dev: u64, node: u32, named: u32, line: *const u8, len: usize) -> i32 {
+        if line.is_null() || len > narf_bus::module_usb::MAX_VIDEO_LOG { return -22; }
+        // SAFETY: non-null, bounded readable module storage; copied here.
+        let line = unsafe { core::slice::from_raw_parts(line, len) };
+        let Ok(line) = core::str::from_utf8(line) else { return -22; };
+        let owner = crate::symbols::current_execution_id().0;
+        narf_bus::module_usb::video_log(owner, dev, node, named != 0, line)
+    }
+
     /// The number of the USB frame, of a millisecond, that the controller of
     /// `dev` is in: 0..=2047. `-EOPNOTSUPP` if the controller does not tell.
     ///
@@ -7486,6 +7503,9 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
             && narf_usb_video_header(UNKNOWN, 0, frame.as_ptr(), core::ptr::null(), 3) == -22
             && narf_usb_video_header(UNKNOWN, 0, frame.as_ptr(), header.as_ptr(), 2) == -22
             && narf_usb_video_header(UNKNOWN, 0, late.as_ptr(), header.as_ptr(), 3) == -22
+            && narf_usb_video_log(UNKNOWN, 0, 1, core::ptr::null(), 4) == -22
+            && narf_usb_video_log(UNKNOWN, 0, 1, b"line".as_ptr(), 0) == -22
+            && narf_usb_video_log(UNKNOWN, 0, 1, b"\xff".as_ptr(), 1) == -22
             && narf_usb_video_ctrl_data(UNKNOWN, 0, 1, core::ptr::null_mut(), 2) == -22
             && narf_usb_video_ctrl_data(UNKNOWN, 0, 1, buf.as_mut_ptr(), 0) == -22
             && narf_usb_video_ctrl_data(UNKNOWN, 0, 1, buf.as_mut_ptr(), 4097) == -22
@@ -7538,6 +7558,7 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
             narf_usb_video_done(UNKNOWN, 0, 1, 0),
             narf_usb_video_frame(UNKNOWN, 0, frame.as_ptr(), buf.as_ptr(), buf.len()),
             narf_usb_video_header(UNKNOWN, 0, frame.as_ptr(), header.as_ptr(), header.len()),
+            narf_usb_video_log(UNKNOWN, 0, 1, b"line".as_ptr(), 4),
             narf_usb_frame_number(UNKNOWN),
             narf_usb_video_ctrl_data(UNKNOWN, 0, 1, buf.as_mut_ptr(), 2),
             narf_usb_video_ctrl_request(UNKNOWN, 0, ctrl_request.as_mut_ptr()),

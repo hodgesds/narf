@@ -54,13 +54,15 @@ use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
+use core::fmt;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_module_rt::printkln;
 use narf_module_rt::sync::SpinLock;
 
 use crate::clock::Host;
 use crate::decode::{self, Decoder, DecoderConfig, Frame};
+use crate::messages::{tell, Flag};
 use crate::negotiate::{self, Link, StreamingAlt};
 use crate::payload::ReassemblyConfig;
 use crate::quirks;
@@ -189,6 +191,7 @@ unsafe extern "C" {
         data: *const u8,
         len: usize,
     ) -> i32;
+    fn narf_usb_video_log(dev: u64, node: u32, named: u32, line: *const u8, len: usize) -> i32;
     fn narf_usb_frame_number(dev: u64) -> i32;
     fn narf_wall_time(out_secs: *mut i64, out_nanos: *mut u32) -> i32;
     fn narf_usb_video_ctrl_request(dev: u64, node: u32, out: *mut u32) -> i32;
@@ -315,7 +318,11 @@ fn collect(token: u64, urb: u64, buf: &mut [u8]) -> Option<Result<usize, i32>> {
     }
 }
 
-/// Take over the parameters, which may change while no camera streams.
+/// The parameter `trace` (`uvc_dbg_param`).
+static TRACE: AtomicU32 = AtomicU32::new(0);
+
+/// Take over the parameters. They may change at any time, so this comes with the start of
+/// a stream and with every frame.
 fn read_params() {
     let value = |name: &str| narf_module_rt::param::get(name).unwrap_or_default();
     let set = |text: &str| !matches!(text.trim_end(), "" | "0" | "n" | "N");
@@ -324,6 +331,8 @@ fn read_params() {
     }
     decode::HW_TIMESTAMPS.store(set(&value("hwtimestamps")), Ordering::Relaxed);
     decode::NO_DROP.store(set(&value("nodrop")), Ordering::Relaxed);
+    let trace = value("trace").trim_end().parse().unwrap_or(0);
+    TRACE.store(trace, Ordering::Relaxed);
 }
 
 /// The host that the packets of the camera with this token arrive at, and the
@@ -357,6 +366,21 @@ impl Host for Arrival {
         // them.
         let _ = unsafe {
             narf_usb_video_header(self.0, node, info.as_ptr(), header.as_ptr(), header.len())
+        };
+    }
+
+    fn traces(&self, flag: Flag) -> bool {
+        TRACE.load(Ordering::Relaxed) & flag as u32 != 0
+    }
+
+    fn say(&self, named: bool, line: fmt::Arguments<'_>) {
+        let Some(node) = self.1 else {
+            return;
+        };
+        let line = alloc::format!("{line}");
+        // SAFETY: `line` is live, readable UTF-8; the kernel copies it.
+        let _ = unsafe {
+            narf_usb_video_log(self.0, node, u32::from(named), line.as_ptr(), line.len())
         };
     }
 }
@@ -752,9 +776,15 @@ impl Device {
     /// STREAMON: select the alternate setting for the stream that the camera is
     /// committed to.
     fn start(&self, state: &mut State) {
+        read_params();
+        let host = Arrival(self.token, state.node);
         let required = state.max_payload;
         let alts = negotiate::streaming_alts(&self.config, state.vs_iface, state.link);
-        let Some(alt) = negotiate::select_alt(&alts, required) else {
+        let alt = negotiate::select_alt(&alts, required);
+        if !state.one_setting {
+            negotiate::tell_choice(&host, required, alt.as_ref());
+        }
+        let Some(alt) = alt else {
             printkln!("uvcvideo.ko: no alternate setting carries {required}-byte payloads");
             self.answer(state, state.seq, EIO);
             return;
@@ -809,13 +839,26 @@ impl Device {
         } else {
             negotiate::bulk_transfer_len(state.max_payload, alt.payload, MAX_TRANSFER)
         };
+        let host = Arrival(self.token, state.node);
         state.packet = Vec::new();
         if state.packet.try_reserve_exact(state.td_len).is_err() {
+            tell!(
+                host,
+                Video,
+                "Failed to allocate URB buffers ({} bytes per packet)",
+                alt.payload
+            );
             self.teardown(state, ENOMEM);
             return;
         }
         state.packet.resize(state.td_len, 0);
-        read_params();
+        let packet = (alt.payload as usize).max(1);
+        tell!(
+            host,
+            Video,
+            "Allocated {TD_DEPTH} URB buffers of {}x{packet} bytes each",
+            state.td_len.div_ceil(packet)
+        );
         state.decoder = Decoder::new(DecoderConfig {
             bounds: ReassemblyConfig::bounded(state.max_frame),
             frame_bytes: state.fixed.then_some(state.max_frame),
@@ -873,7 +916,10 @@ impl Device {
                     self.fail(state);
                     return;
                 }
-                Err(_) => {
+                Err(error) => {
+                    if isoch {
+                        tell!(host, Frame, "USB isochronous frame lost ({error})");
+                    }
                     state.decoder.lost();
                     state.stream_errors = state.stream_errors.saturating_add(1);
                 }
@@ -912,6 +958,7 @@ impl Device {
         let flags = if frame.damaged { FRAME_DAMAGED } else { 0 };
         let info = [u64::from(frame.sequence), frame.timestamp, flags];
         self.hand_over(node, info, &frame.data);
+        read_params();
     }
 
     fn hand_over(&self, node: Option<u32>, info: [u64; 3], data: &[u8]) {

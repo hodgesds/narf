@@ -14,7 +14,9 @@
 //! `uvc_video_clock_host_sof` and `uvc_video_clock_update`.
 
 use alloc::vec::Vec;
+use core::fmt;
 
+use crate::messages::Flag;
 use crate::payload::{BFH_PTS, BFH_SCR};
 
 /// What a decoder asks of the host that a packet arrives at.
@@ -28,6 +30,22 @@ pub trait Host {
     /// The payload with the header `header` belongs to the frame that is under
     /// way (`uvc_video_decode_meta`).
     fn header(&self, _header: &[u8]) {}
+    /// Whether the log is told of the steps that `flag` is for (`uvc_dbg_param`).
+    fn traces(&self, _flag: Flag) -> bool {
+        false
+    }
+    /// One line for the log, behind the name of the camera if it is `named`.
+    fn say(&self, _named: bool, _line: fmt::Arguments<'_>) {}
+}
+
+/// A number with 16 bits behind the point, as `%llu.%06llu` has it.
+struct Fixed(u64);
+
+impl fmt::Display for Fixed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let behind = (self.0 & 0xffff) * 1_000_000 / 65536;
+        write!(f, "{}.{behind:06}", self.0 >> 16)
+    }
 }
 
 /// How many samples a clock keeps (`uvc_clock::size`).
@@ -187,8 +205,9 @@ impl Clock {
 
     /// `uvc_video_clock_update`: when, by the host's clock, the camera's one
     /// said `pts`. `None` as long as too little is known of it. What a camera
-    /// says is taken as it is, so the arithmetic wraps.
-    pub fn time_of(&self, pts: u32) -> Option<u64> {
+    /// says is taken as it is, so the arithmetic wraps. `stamped` is the time that the
+    /// frame has until then, which only the log is told.
+    pub fn time_of(&self, pts: u32, stamped: u64, host: &impl Host) -> Option<u64> {
         if self.count < 2 {
             return None;
         }
@@ -216,7 +235,19 @@ impl Clock {
         let y = (u64::from(y2 - y1) << 31)
             .wrapping_add(u64::from(y1).wrapping_mul(u64::from(x2)))
             .wrapping_sub(u64::from(y2).wrapping_mul(u64::from(x1)));
-        let mut frame = (y / u64::from(x2.wrapping_sub(x1))) as u32;
+        let y = y / u64::from(x2.wrapping_sub(x1));
+        let mut frame = y as u32;
+        if host.traces(Flag::Clock) {
+            host.say(
+                true,
+                format_args!(
+                    "PTS {pts} y {} SOF {} (x1 {x1} x2 {x2} y1 {y1} y2 {y2} SOF offset {})",
+                    Fixed(y),
+                    Fixed(u64::from(frame)),
+                    self.offset.unwrap_or(u16::MAX)
+                ),
+            );
+        }
 
         // From the USB frame to the host's clock.
         let x1 = fixed(first.full_host_frame());
@@ -245,6 +276,21 @@ impl Clock {
             .wrapping_add(y1.wrapping_mul(u64::from(x2)))
             .wrapping_sub(y2.wrapping_mul(u64::from(x1)));
         let y = y / u64::from(x2 - x1);
-        Some(first.host_time.wrapping_add(y).wrapping_sub(y1))
+        let time = first.host_time.wrapping_add(y).wrapping_sub(y1);
+        if host.traces(Flag::Clock) {
+            host.say(
+                true,
+                format_args!(
+                    "SOF {} y {y} ts {time} buf ts {stamped} (x1 {x1}/{}/{} x2 {x2}/{}/{} \
+                     y1 {y1} y2 {y2})",
+                    Fixed(u64::from(frame)),
+                    first.host_frame,
+                    first.device_frame,
+                    last.host_frame,
+                    last.device_frame
+                ),
+            );
+        }
+        Some(time)
     }
 }

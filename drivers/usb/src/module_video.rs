@@ -574,6 +574,15 @@ pub(crate) fn header(
     0
 }
 
+/// One line of the module about the camera behind the node, for the log.
+pub(crate) fn log(owner: u64, token: u64, node: u32, named: bool, line: &str) -> i32 {
+    match own_device(owner, token, node) {
+        Ok(dev) => narf_drivers_video::trace::say_of(&dev, named, format_args!("{line}")),
+        Err(e) => return e,
+    }
+    0
+}
+
 /// The control request waiting on the node: `[seq, bRequest, selector,
 /// unit, length, data]` (`data` the first four bytes of the SET_CUR payload,
 /// little-endian, 0 for a GET). `-EAGAIN` when none is waiting for an answer.

@@ -256,6 +256,7 @@ narf_usb_video_ctrl_request 0dad78ee
 narf_usb_video_done 03a4f481
 narf_usb_video_frame 039ed1d2
 narf_usb_video_header ed81b8ca
+narf_usb_video_log a1c5c0a9
 narf_usb_video_register 302ff378
 narf_usb_video_request 70a63c54
 narf_usb_wait aaae5994

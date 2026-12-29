@@ -68,7 +68,16 @@ impl StreamingInterface {
         }
         let mut control = VsProbeCommit::decode(data.get(..len)?).ok()?;
         if self.has(SHIFTED_FORMAT) && control.hint > 255 {
+            let told = (control.hint, control.format_index);
             [_, control.format_index] = control.hint.to_le_bytes();
+            narf_drivers_video::uvc_dbg!(
+                Video,
+                "Correct USB video probe response from {{bmHint: 0x{:04x}, bFormatIndex: {}}} \
+                 to {{bmHint: 0x0001, bFormatIndex: {}}}",
+                told.0,
+                told.1,
+                control.format_index
+            );
             control.hint = 1;
         }
         fixup_control(&self.formats, &mut control);

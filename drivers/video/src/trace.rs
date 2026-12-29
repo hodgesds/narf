@@ -9,28 +9,24 @@
 
 use core::fmt;
 
+use narf_lib::sync::IrqSafeSpinLock;
+
+use crate::devfs_bridge::VideoDevice;
+pub use crate::uvc::messages::Flag;
 use crate::v4l2_ioctl::parameter;
 
 /// `KERN_DEBUG`
 const LOGLEVEL_DEBUG: u32 = 7;
 
-/// A bit of the parameter (`UVC_DBG_*`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u32)]
-pub enum Flag {
-    Probe = 1 << 0,
-    Descr = 1 << 1,
-    Control = 1 << 2,
-    Format = 1 << 3,
-    Calls = 1 << 5,
-    Status = 1 << 9,
-    Video = 1 << 10,
-}
-
 /// Whether the parameter of whichever driver there is has `flag`.
 pub fn is_on(flag: Flag) -> bool {
+    chosen() & flag as u32 != 0
+}
+
+/// `uvc_dbg_param`: the bits that the parameter of whichever driver there is has.
+pub fn chosen() -> u32 {
     let chosen = parameter("trace").and_then(|text| text.trim_end().parse::<u32>().ok());
-    chosen.unwrap_or(0) & flag as u32 != 0
+    chosen.unwrap_or(0)
 }
 
 /// One line of the log.
@@ -40,6 +36,17 @@ pub fn say(line: fmt::Arguments<'_>) {
         narf_console::PriorityWriter::<LOGLEVEL_DEBUG>,
         "uvcvideo: {line}"
     );
+}
+
+/// One line of the log about the camera behind the node `dev`, whose name comes first if
+/// it is `named` (`uvc_device::name`).
+pub fn say_of(dev: &IrqSafeSpinLock<VideoDevice>, named: bool, line: fmt::Arguments<'_>) {
+    if named {
+        let name = dev.lock().name.clone();
+        say(format_args!("{name}: {line}"));
+    } else {
+        say(line);
+    }
 }
 
 /// `uvc_dbg`: tell the log, if the parameter `trace` has the flag. Not for a place that

@@ -145,27 +145,51 @@ pub fn deliver_header(index: usize, header: &[u8], sof: u16, ns: u64) {
     let Some(video) = crate::devfs_bridge::get_device(index) else {
         return;
     };
-    let video = video.lock();
-    // Without a buffer for the frame its headers are not looked at.
-    if !video.streaming || first_in(&video, QState::Queued).is_none() {
-        return;
-    }
-    if let Some(meta) = &video.meta_node {
-        take_header(&mut meta.lock(), header, sof, ns);
+    let kept = {
+        let video = video.lock();
+        // Without a buffer for the frame its headers are not looked at.
+        if !video.streaming || first_in(&video, QState::Queued).is_none() {
+            return;
+        }
+        let meta = video.meta_node.as_ref();
+        meta.is_some_and(|meta| take_header(&mut meta.lock(), header, sof, ns))
+    };
+    if kept && crate::trace::is_on(crate::trace::Flag::Frame) {
+        tell_header(header, sof, ns);
     }
 }
 
-/// Keep `header` for the first queued buffer, unless it says nothing new.
-fn take_header(g: &mut VideoDevice, header: &[u8], sof: u16, ns: u64) {
+/// What `uvc_video_decode_meta` has the log say of a header that it kept.
+fn tell_header(header: &[u8], sof: u16, ns: u64) {
+    let word = |at: usize| {
+        let bytes = header.get(at..at + 4).and_then(|b| b.try_into().ok());
+        bytes.map_or(0, u32::from_le_bytes)
+    };
+    let (has_pts, has_scr) = (header[1] & HEADER_PTS != 0, header[1] & HEADER_SCR != 0);
+    let scr_at = if has_pts { 6 } else { 2 };
+    crate::trace::say(format_args!(
+        "uvc_video_decode_meta(): t-sys {ns}ns, SOF {sof}, len {}, flags 0x{:x}, PTS {}, STC {} \
+         frame SOF {}",
+        header[0],
+        header[1],
+        if has_pts { word(2) } else { 0 },
+        if has_scr { word(scr_at) } else { 0 },
+        if has_scr { word(scr_at + 4) & 0x7ff } else { 0 }
+    ));
+}
+
+/// Keep `header` for the first queued buffer, unless it says nothing new. Whether it is
+/// kept.
+fn take_header(g: &mut VideoDevice, header: &[u8], sof: u16, ns: u64) -> bool {
     if !g.streaming || header.len() <= 2 {
-        return;
+        return false;
     }
     let Some(buffer) = first_in(g, QState::Queued) else {
-        return;
+        return false;
     };
     let room = g.buffers[buffer].length as usize;
     let Some(meta) = &mut g.meta else {
-        return;
+        return false;
     };
     let scr_at = if header[1] & HEADER_PTS != 0 { 6 } else { 2 };
     let has_scr = header[1] & HEADER_SCR != 0;
@@ -176,16 +200,16 @@ fn take_header(g: &mut VideoDevice, header: &[u8], sof: u16, ns: u64) {
         header.len()
     };
     if header.len() < standard {
-        return;
+        return false;
     }
     let scr = &header[scr_at..standard];
     if length == standard && (!has_scr || *scr == meta.last_scr[..]) {
-        return;
+        return false;
     }
     let block = length + 8 + 2;
     if room.saturating_sub(meta.blocks.len()) < block || meta.blocks.try_reserve(block).is_err() {
         meta.failed = true;
-        return;
+        return false;
     }
     if has_scr {
         meta.last_scr.copy_from_slice(scr);
@@ -194,6 +218,7 @@ fn take_header(g: &mut VideoDevice, header: &[u8], sof: u16, ns: u64) {
     meta.blocks.extend_from_slice(&ns.to_ne_bytes());
     meta.blocks.extend_from_slice(&sof.to_ne_bytes());
     meta.blocks.extend_from_slice(&header[..length]);
+    true
 }
 
 /// `uvc_video_next_buffers`: the frame with number `sequence`, captured at `ts_ns`,

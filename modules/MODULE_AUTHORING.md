@@ -381,6 +381,7 @@ So the surface is small and grows deliberately. Today:
 | `narf_usb_video_done` | `(u64, u32, u32, i32) -> i32` | answer request `seq` with 0 or a negative errno (which fails the ioctl) |
 | `narf_usb_video_frame` | `(u64, u32, *const u64, *const u8, usize) -> i32` | deliver one frame to the node's readers, with three `u64`s `[frames begun before it, capture time in ns, flags (1 damaged, 2 the stream has ended: no data)]` |
 | `narf_usb_video_header` | `(u64, u32, *const u64, *const u8, usize) -> i32` | deliver the header of one payload (3..=255 bytes) to the metadata node, before its frame, with two `u64`s `[time, USB frame number]` |
+| `narf_usb_video_log` | `(u64, u32, u32, *const u8, usize) -> i32` | tell the kernel log a line of up to 512 bytes about the node's camera at `KERN_DEBUG`, behind the camera's name if the third argument is not 0 |
 | `narf_usb_frame_number` | `(u64) -> i32` | the number of the USB frame that the controller is in (0..=2047); `-95` if it does not tell |
 | `narf_usb_video_ctrl_request` | `(u64, u32, *mut u32) -> i32` | the waiting control request as six `u32`s `[seq, bRequest, selector, unit, length, first 4 bytes of SET_CUR]`, for the camera's VideoControl interface, or its VideoStreaming interface if the unit is 0; `-11` when none waits |
 | `narf_usb_video_ctrl_data` | `(u64, u32, u32, *mut u8, usize) -> i32` | all the bytes that SET_CUR request `seq` sends (at most 4096) |

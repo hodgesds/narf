@@ -510,6 +510,23 @@ fn smoke_module_datapath_video_node() -> TestResult {
         {
             return TestResult::Fail("header delivery ownership or bounds not enforced");
         }
+        let log = |owner: u64, named: bool, line: &str| {
+            module_usb::video_log(owner, token, node, named, line)
+        };
+        let long = alloc::vec![b'x'; module_usb::MAX_VIDEO_LOG + 1];
+        let long = core::str::from_utf8(&long).unwrap_or("");
+        if log(OWNER, true, "a line of a module's camera") != 0
+            || log(OTHER, true, "a line of another module") != ENODEV
+            || log(OWNER, false, "") != EINVAL
+            || log(OWNER, false, long) != EINVAL
+        {
+            return TestResult::Fail("a line for the log has an owner and a length");
+        }
+        let line = alloc::format!("uvcvideo: {}: a line of a module's camera", dev.lock().name);
+        let log = narf_console::klog::snapshot();
+        if !log.windows(line.len()).any(|part| part == line.as_bytes()) {
+            return TestResult::Fail("the log does not have a line of the module");
+        }
         let told = {
             let g = dev.lock();
             let buffer = g.buffers.first();

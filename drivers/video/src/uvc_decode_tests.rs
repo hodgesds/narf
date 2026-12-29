@@ -6,13 +6,16 @@
 //! frames, their numbers, their times and whether they are damaged. Both camera
 //! drivers use the code that these tests run.
 
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::fmt;
 use core::sync::atomic::Ordering;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::uvc::decode::{HW_TIMESTAMPS, NO_DROP};
+use crate::uvc::messages::Flag;
 use crate::uvc::negotiate::bulk_transfer_len;
 use crate::uvc::{
     Clock, Decoder, DecoderConfig, Frame, Host, ReassemblyConfig, BFH_EOF, BFH_EOH, BFH_ERR,
@@ -287,12 +290,13 @@ fn smoke_uvc_camera_clock_stamps_frames() -> TestResult {
             let host = At(START + u64::from(ms) * 1_000_000, Some(frame));
             let _ = clock.learn(&packet, false, true, &host);
             // Too little is known in the first 100 ms.
-            if sample == 5 && clock.time_of(clock_at(start, 45)).is_some() {
+            if sample == 5 && clock.time_of(clock_at(start, 45), 0, &host).is_some() {
                 return TestResult::Fail("50 ms are too few for a time");
             }
         }
         let ms = samples * 10 - 15;
-        let time = clock.time_of(clock_at(start, ms)).unwrap_or(0);
+        let time = clock.time_of(clock_at(start, ms), 0, &At(0, None));
+        let time = time.unwrap_or(0);
         if time.abs_diff(START + u64::from(ms) * 1_000_000) > 20_000 {
             return TestResult::Fail("wrong time by the camera's clock");
         }
@@ -561,3 +565,133 @@ kernel_test_in!(
     "drivers/video/uvc",
     smoke_uvc_isight_pictures_have_one_header
 );
+
+/// A host whose log is told of the steps in the mask, and that keeps the lines, each with
+/// whether the camera's name is before it.
+struct Log(u32, IrqSafeSpinLock<Vec<(bool, String)>>);
+
+impl Log {
+    fn of(flags: &[Flag]) -> Self {
+        let mask = flags.iter().fold(0, |mask, flag| mask | *flag as u32);
+        Log(mask, IrqSafeSpinLock::new(Vec::new()))
+    }
+
+    fn has(&self, lines: &[&str]) -> bool {
+        let told = self.1.lock();
+        let told = told.iter().map(|(_, line)| line.as_str());
+        told.eq(lines.iter().copied())
+    }
+}
+
+impl Host for Log {
+    fn now(&self) -> u64 {
+        0
+    }
+
+    fn frame_number(&self) -> Option<u16> {
+        None
+    }
+
+    fn traces(&self, flag: Flag) -> bool {
+        self.0 & flag as u32 != 0
+    }
+
+    fn say(&self, named: bool, line: fmt::Arguments<'_>) {
+        self.1.lock().push((named, line.to_string()));
+    }
+}
+
+/// `trace` has the log say how each frame came to its end and what its packets were like,
+/// and nothing that was not asked for.
+fn smoke_uvc_trace_tells_how_a_frame_ends() -> TestResult {
+    let packets: [(u8, &[u8]); 7] = [
+        (NO_FID, b"ab"),
+        (NO_FID | BFH_EOF, b"c"),
+        (NO_FID, b"d"),
+        (FID | BFH_ERR, b"e"),
+        (NO_FID, b"0123456789"),
+        (FID, b"f"),
+        (FID | BFH_EOF, b""),
+    ];
+    let run = |log: &Log| {
+        let mut decoder = decoder(None, 0);
+        for (flags, data) in packets {
+            decoder.packet(&payload(flags, data), log, &mut |_| {});
+        }
+    };
+    let logs = [
+        Log::of(&[]),
+        Log::of(&[Flag::Video, Flag::Clock]),
+        Log::of(&[Flag::Frame, Flag::Stats]),
+    ];
+    logs.iter().for_each(run);
+    if !logs[0].has(&[]) || !logs[1].has(&[]) {
+        return TestResult::Fail("the log was told of steps that were not chosen");
+    }
+    let lines = [
+        "Frame complete (EOF found)",
+        "Dropping payload (out of sync)",
+        "frame 1 stats: 0/3/3 packets, 0/0/0 pts (!early !initial), 0/0 scr, \
+         last pts/stc/sof 0/0/0",
+        "Marking buffer as bad (error bit set)",
+        "Frame complete (FID bit toggled)",
+        "frame 2 stats: 0/1/1 packets, 0/0/0 pts (!early !initial), 0/0 scr, \
+         last pts/stc/sof 0/0/0",
+        "Frame complete (overflow)",
+        "frame 3 stats: 0/1/1 packets, 0/0/0 pts (!early !initial), 0/0 scr, \
+         last pts/stc/sof 0/0/0",
+        "Frame complete (EOF found)",
+        "EOF in empty payload",
+    ];
+    if !logs[2].has(&lines) {
+        return TestResult::Fail("the log does not say how the frames ended");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/video/uvc", smoke_uvc_trace_tells_how_a_frame_ends);
+
+/// The log says of a frame how its time stamps changed, and how its time was made of the
+/// camera's clock.
+fn smoke_uvc_trace_tells_of_the_clocks() -> TestResult {
+    let log = Log::of(&[Flag::Stats, Flag::Clock]);
+    let mut decoder = decoder(None, 0);
+    let filled = |mut packet: Vec<u8>| {
+        packet.push(1);
+        packet
+    };
+    let packets = [
+        stamped(NO_FID, 7, 1, 3),
+        filled(stamped(NO_FID, 7, 2, 4)),
+        filled(stamped(NO_FID | BFH_EOF, 9, 2, 5)),
+        payload(FID, b"a"),
+    ];
+    for packet in &packets {
+        decoder.packet(packet, &log, &mut |_| {});
+    }
+    let line = "frame 1 stats: 1/2/3 packets, 1/2/3 pts (early initial), 1/3 scr, \
+                last pts/stc/sof 9/2/5";
+    if !log.has(&[line]) {
+        return TestResult::Fail("the log does not say how the stamps of a frame changed");
+    }
+    let mut clock = Clock::new();
+    for ms in (0..130u32).step_by(10) {
+        let host = At(u64::from(ms) * 1_000_000, Some(ms as u16));
+        let _ = clock.learn(&stamped(0, 0, ms * 48_000, ms as u16), false, true, &host);
+    }
+    log.1.lock().clear();
+    let time = clock.time_of(100 * 48_000, 77, &log).unwrap_or(0);
+    let told = core::mem::take(&mut *log.1.lock());
+    let wanted = [
+        "PTS 4800000 y ".to_string(),
+        alloc::format!(" ts {time} buf ts 77 (x1 "),
+    ];
+    let fits = told
+        .iter()
+        .zip(&wanted)
+        .all(|((named, line), part)| *named && line.contains(part.as_str()));
+    if told.len() != 2 || !fits {
+        return TestResult::Fail("the log does not say what the clocks make of a frame's time");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/video/uvc", smoke_uvc_trace_tells_of_the_clocks);

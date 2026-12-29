@@ -17,7 +17,9 @@
 
 use alloc::vec::Vec;
 
+use crate::clock::Host;
 use crate::commit::VsProbeCommit;
+use crate::messages::tell;
 use crate::payload::MAX_FRAME_BYTES;
 use crate::quirks;
 use crate::streaming::{FrameMode, StreamFormat};
@@ -230,6 +232,37 @@ fn double_bandwidth(mut behind: &[u8]) -> u32 {
         behind = behind.get(usize::from(len.max(2))..).unwrap_or(&[]);
     }
     0
+}
+
+/// What `uvc_video_start_transfer` has the log say of the setting `chosen` for a stream
+/// that the camera wants `required` bytes in an interval for.
+pub fn tell_choice(host: &impl Host, required: u32, chosen: Option<&StreamingAlt>) {
+    if chosen.is_some_and(|alt| !alt.isoch) {
+        return;
+    }
+    if required == 0 {
+        tell!(
+            host,
+            Video,
+            "Device requested null bandwidth, defaulting to lowest"
+        );
+    } else {
+        tell!(host, Video, "Device requested {required} B/frame bandwidth");
+    }
+    match chosen {
+        Some(alt) => tell!(
+            host,
+            Video,
+            "Selecting alternate setting {} ({} B/frame bandwidth)",
+            alt.alt,
+            alt.payload
+        ),
+        None => tell!(
+            host,
+            Video,
+            "No fast enough alt setting for requested bandwidth"
+        ),
+    }
 }
 
 /// Every alternate setting of interface `vs_iface` that carries an IN

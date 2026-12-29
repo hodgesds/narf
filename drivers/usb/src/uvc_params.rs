@@ -50,6 +50,12 @@ pub(crate) fn request_timeout(unit: u16) -> u32 {
     chosen.unwrap_or(STREAMING_TIMEOUT_MS)
 }
 
+/// Whether the parameter `trace` of the built-in driver has `flag`. A capture asks for
+/// every packet.
+pub(crate) fn traces(flag: narf_drivers_video::trace::Flag) -> bool {
+    TRACE.load(Ordering::Relaxed) & flag as u32 != 0
+}
+
 /// What is known of a camera, with the quirks that the parameter `quirks` of
 /// whichever driver there is puts in place (`uvc_probe`).
 pub(crate) fn with_forced_quirks(mut known: Known) -> Known {
