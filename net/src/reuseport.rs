@@ -20,7 +20,10 @@ use narf_lib::tcb_arena::TcbVec;
 
 use crate::cbpf;
 use crate::ip_output::{siphash24, OnceKey};
+use crate::pkt::ETH_HDR_LEN;
 use crate::raw_sock::{SkFilter, SkFilterSkb};
+
+pub(crate) mod received;
 
 /// One socket of a group (`reuse->socks[]`).
 #[derive(Clone, Copy, Debug)]
@@ -36,7 +39,7 @@ struct Member {
 #[derive(Debug, Default)]
 struct State {
     members: TcbVec<Member>,
-    program: Option<SkFilter>,
+    program: Option<received::Installed>,
     has_conns: bool,
 }
 
@@ -104,7 +107,9 @@ impl Group {
 
     /// `reuse->prog`: put `program` in the place of the one that is returned.
     pub fn set_program(&self, program: Option<SkFilter>) -> Option<SkFilter> {
-        core::mem::replace(&mut self.0.lock().program, program)
+        let program = program.map(received::Installed::new);
+        let before = core::mem::replace(&mut self.0.lock().program, program);
+        before.map(|before| before.program())
     }
 
     /// `reuseport_select_sock`: the socket that takes a packet of a flow with
@@ -112,7 +117,7 @@ impl Group {
     /// for a number that no socket has, the hash decides, among those with a
     /// `SO_INCOMING_CPU` for the ones of this CPU first.
     pub fn select(&self, hash: u32, packet: Option<&Packet<'_>>) -> Option<u64> {
-        let program = self.0.lock().program.clone();
+        let program = self.0.lock().program.as_ref().map(|now| now.program());
         // Not under the lock: a program may run long.
         let number = program
             .zip(packet)
@@ -144,7 +149,9 @@ fn by_hash(members: &[Member], hash: u32, cpu: i32) -> Option<u64> {
     Some(here.unwrap_or(first).key)
 }
 
-/// A packet as a program of a group gets it.
+/// A packet as a program of a group gets it. One that this CPU received has the headers
+/// that it came with ([`received`]). Within the host there are none, and they are made from
+/// what is here.
 #[derive(Clone, Copy, Debug)]
 pub struct Packet<'a> {
     pub src: IpAddr,
@@ -163,21 +170,33 @@ pub struct Packet<'a> {
 }
 
 impl Packet<'_> {
-    /// The packet from an Ethernet header of zeroes on, and how long its headers
-    /// are.
-    fn frame(&self) -> (Vec<u8>, usize) {
-        const ETH_HLEN: usize = 14;
+    /// The headers of the packet, and where its IP header is in them.
+    fn headers(&self) -> (Vec<u8>, usize) {
+        match received::headers_of(self) {
+            Some(headers) => (headers.bytes.to_vec(), headers.network),
+            None => (self.made_headers(), ETH_HDR_LEN),
+        }
+    }
+
+    /// Those of a packet that a socket of this host sent to another one: an Ethernet header
+    /// without addresses, as on `lo`, and an IP header without options.
+    fn made_headers(&self) -> Vec<u8> {
         let len = self.header.len() + self.payload.len();
-        let mut frame = Vec::with_capacity(ETH_HLEN + 40 + len);
-        frame.resize(ETH_HLEN - 2, 0);
+        let mut frame = Vec::with_capacity(ETH_HDR_LEN + 40 + self.header.len());
+        frame.resize(ETH_HDR_LEN - 2, 0);
         frame.extend_from_slice(&self.ethertype().to_be_bytes());
         match (self.src, self.dst) {
             (IpAddr::V4(src), IpAddr::V4(dst)) => {
-                frame.extend_from_slice(&[0x45, self.tos]);
-                frame.extend_from_slice(&((20 + len) as u16).to_be_bytes());
-                frame.extend_from_slice(&[0, 0, 0x40, 0, self.ttl, self.protocol, 0, 0]);
-                frame.extend_from_slice(&src.octets());
-                frame.extend_from_slice(&dst.octets());
+                let mut ip = [0; 20];
+                ip[..2].copy_from_slice(&[0x45, self.tos]);
+                ip[2..4].copy_from_slice(&((20 + len) as u16).to_be_bytes());
+                ip[6..10].copy_from_slice(&[0x40, 0, self.ttl, self.protocol]);
+                ip[12..16].copy_from_slice(&src.octets());
+                ip[16..].copy_from_slice(&dst.octets());
+                // `ip_send_check`.
+                let sum = crate::pkt::ip_checksum(&ip);
+                ip[10..12].copy_from_slice(&sum.to_be_bytes());
+                frame.extend_from_slice(&ip);
             }
             (src, dst) => {
                 let octets = |ip: IpAddr| match ip {
@@ -192,9 +211,7 @@ impl Packet<'_> {
             }
         }
         frame.extend_from_slice(self.header);
-        let headers = frame.len();
-        frame.extend_from_slice(self.payload);
-        (frame, headers)
+        frame
     }
 
     fn ethertype(&self) -> u16 {
@@ -209,15 +226,17 @@ impl Packet<'_> {
     fn run(&self, program: &SkFilter) -> u32 {
         match program {
             SkFilter::Classic(program) => {
-                let (frame, headers) = self.frame();
+                let (mut frame, net_off) = self.headers();
+                let data_off = frame.len();
+                frame.extend_from_slice(self.payload);
                 cbpf::run(
                     program,
                     &cbpf::SkbView {
                         frame: &frame,
-                        data_off: headers,
+                        data_off,
                         len: self.payload.len(),
                         mac_off: 0,
-                        net_off: 14,
+                        net_off,
                         protocol: self.ethertype(),
                         pkt_type: 0,
                         ifindex: self.ifindex,

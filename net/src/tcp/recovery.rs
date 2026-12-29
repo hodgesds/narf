@@ -214,6 +214,22 @@ fn packets_out(t: &Tcb) -> u32 {
         .fold(0u32, |n, r| n.saturating_add(segs_of(r.len, mss)))
 }
 
+/// `tp->sacked_out`, `tp->lost_out` and `tp->retrans_out`.
+pub(super) fn marked_segments(t: &Tcb) -> [u32; 3] {
+    let mss = send_mss(t);
+    let mut counts = [0u32; 3];
+    for r in t.retx_queue.iter() {
+        for (count, is_marked) in counts.iter_mut().zip([r.sacked, r.lost, r.resent]) {
+            if is_marked {
+                *count = count.saturating_add(segs_of(r.len, mss));
+            }
+        }
+    }
+    // Without SACK the duplicate ACKs count.
+    counts[0] = counts[0].max(t.loss.reno_sacked);
+    counts
+}
+
 // ── The transmit timer ──────────────────────────────────────────────
 
 /// `tcp_pacing_delay`: how long pacing still holds the next segment back,
@@ -522,6 +538,8 @@ pub(crate) struct Delivered {
     /// The most recently sent of them: transmission time, end, and
     /// `tp->delivered` at that time.
     newest: Option<(u64, u32, u32)>,
+    /// And what else that knew of the rate.
+    mark: super::delivery::Mark,
 }
 
 impl Delivered {
@@ -541,7 +559,14 @@ impl Delivered {
         });
         if newer {
             self.newest = Some((r.sent_at_cycles, r.end_seq(), r.delivered));
+            self.mark = r.mark;
         }
+    }
+
+    /// The most recently sent of them: when, `tp->delivered` at that time, and its mark.
+    pub(crate) fn newest_mark(&self) -> Option<(u64, u32, super::delivery::Mark)> {
+        self.newest
+            .map(|(sent, _, before)| (sent, before, self.mark))
     }
 }
 
@@ -1688,6 +1713,7 @@ pub(crate) fn retransmit_timer(t: &mut Tcb, synack: Option<SynAckTimer>) -> RtoA
     let resend = synack.is_none_or(|timer| timer.resends(t.rto_count, t.synack_acked));
     enter_loss(t);
     // `tcp_update_rto_stats`.
+    super::traffic::timed_out(t);
     t.rto_count = t.rto_count.saturating_add(1);
     t.loss.total_rto = t.loss.total_rto.saturating_add(1);
     match resend {
@@ -2126,6 +2152,7 @@ pub(crate) fn note_retransmit(t: &mut Tcb, start: u32, end: u32, probe: bool) {
     super::rate::sent(t, false);
     super::mtu_probe::forget(t);
     let now = now_cycles();
+    let mark = super::delivery::mark(t, false, now);
     let delivered = t.loss.delivered;
     let fin = t.fin_sent && end == t.fin_seq.wrapping_add(1);
     let seglen = end.wrapping_sub(start).saturating_sub(u32::from(fin));
@@ -2136,6 +2163,7 @@ pub(crate) fn note_retransmit(t: &mut Tcb, start: u32, end: u32, probe: bool) {
             r.sent_at_cycles = now;
             r.spread_cycles = 0;
             r.delivered = delivered;
+            r.mark = mark;
             r.seglen = seglen;
             if !probe {
                 // Small segments resent along with a lost one are lost ones.
@@ -2253,6 +2281,7 @@ pub(crate) fn syn_acked(t: &mut Tcb, tsecr: Option<u32>) {
     t.cong.cwnd = t.cong.mss.min(path_mss(t)).saturating_mul(segs);
     t.rto_count = 0;
     t.loss.total_rto = 0;
+    super::traffic::recovered(t);
     set_open(t);
     t.loss.retrans_stamp = None;
     t.loss.undo_marker = None;

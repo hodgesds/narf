@@ -143,6 +143,8 @@ struct Sock {
     place: Raw6Place,
     /// `sk->sk_filter`.
     sk_filter: Option<crate::raw_sock::SkFilter>,
+    /// `raw6_sk(sk)->checksum`: a message with a wrong checksum is not for it.
+    checks: bool,
     readiness: Arc<Readiness>,
 }
 
@@ -177,6 +179,7 @@ pub fn open_in(net_ns_id: u64, echo_id: u16) -> u32 {
         alert: None,
         place: Raw6Place::default(),
         sk_filter: None,
+        checks: true,
         readiness: Arc::new(Readiness::new(crate::raw_sock::POLL_OUT)),
     };
     SOCKS.lock().insert(id, Arc::new(IrqSafeSpinLock::new(s)));
@@ -269,6 +272,15 @@ pub fn set_sk_filter(id: u32, filter: Option<crate::raw_sock::SkFilter>) {
     }
 }
 
+/// `IPV6_CHECKSUM` at the level IPPROTO_RAW: whether the socket has a checksum, and gets no
+/// message in which it is wrong.
+pub fn set_checks(id: u32, checks: bool) {
+    let sock = SOCKS.lock().get(&id).cloned();
+    if let Some(sock) = sock {
+        sock.lock().checks = checks;
+    }
+}
+
 /// Close a socket; drop its queue.
 pub fn close(id: u32) -> bool {
     SOCKS.lock().remove(&id).is_some()
@@ -341,19 +353,34 @@ pub fn on_rx_on(
         hop_limit,
         ..Icmp6Rx::between(src_ip, dst_ip)
     };
-    deliver_as(net_ns_id, &rx, typ, code, body);
+    deliver_as(net_ns_id, &rx, (typ, code), body, true);
 }
 
 /// Give the ICMPv6 message `body` of namespace `net_ns_id` to the raw sockets that it
 /// matches (`raw6_local_deliver`), and an Echo Reply to the ping socket that it answers.
 pub fn deliver(net_ns_id: u64, rx: &Icmp6Rx, body: &[u8]) {
     if let [typ, code, ..] = *body {
-        deliver_as(net_ns_id, rx, typ, code, body);
+        deliver_as(net_ns_id, rx, (typ, code), body, true);
         super::echo::received(net_ns_id, rx, body);
     }
 }
 
-fn deliver_as(net_ns_id: u64, rx: &Icmp6Rx, typ: u8, code: u8, body: &[u8]) {
+/// The same for a message whose checksum is wrong, which only raw sockets without
+/// `IPV6_CHECKSUM` get (`rawv6_rcv`).
+pub fn deliver_damaged(net_ns_id: u64, rx: &Icmp6Rx, body: &[u8]) {
+    if let [typ, code, ..] = *body {
+        deliver_as(net_ns_id, rx, (typ, code), body, false);
+    }
+}
+
+/// `sum_is_right` says whether the message has the checksum that it should have.
+fn deliver_as(
+    net_ns_id: u64,
+    rx: &Icmp6Rx,
+    (typ, code): (u8, u8),
+    body: &[u8],
+    sum_is_right: bool,
+) {
     let socks: Vec<Arc<IrqSafeSpinLock<Sock>>> = SOCKS.lock().values().cloned().collect();
     let msg = Icmp6Msg {
         src_ip: rx.src,
@@ -371,7 +398,11 @@ fn deliver_as(net_ns_id: u64, rx: &Icmp6Rx, typ: u8, code: u8, body: &[u8]) {
     for arc in &socks {
         let mut g = arc.lock();
         // `net_eq(net, sock_net(sk))`.
-        if g.net_ns_id != net_ns_id || g.alert.is_some() || !g.place.hears(rx) {
+        if g.net_ns_id != net_ns_id
+            || g.alert.is_some()
+            || !g.place.hears(rx)
+            || (g.checks && !sum_is_right)
+        {
             continue;
         }
         let w = (typ / 32) as usize;

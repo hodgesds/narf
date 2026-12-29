@@ -3,7 +3,7 @@
 // Related Linux source: net/ipv4/tcp_output.c (tcp_cwnd_validate, tcp_cwnd_restart,
 // tcp_tso_autosize, tcp_tso_should_defer), net/ipv4/tcp_input.c
 // (tcp_update_pacing_rate, tcp_update_rtt_min), net/ipv4/tcp.c (tcp_should_autocork)
-// of v6.17.
+// of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! How fast a connection sends, and how much at a time: what its congestion window is
@@ -34,6 +34,13 @@ pub struct Usage {
     full_ns: u64,
     /// `lsndtime`: when data was sent last. 0 is never.
     sent_ns: u64,
+}
+
+impl Usage {
+    /// `lsndtime` in nanoseconds, 0 before data was sent.
+    pub(super) fn sent_ns(&self) -> u64 {
+        self.sent_ns
+    }
 }
 
 /// Data was sent (`tcp_event_data_sent`), with nothing else in flight if `first`.
@@ -213,9 +220,11 @@ fn waits_for_ack(t: &Tcb, room: u32, piece: u32, mss: u32) -> bool {
     let Some(head) = t.retx_queue.front() else {
         return false;
     };
-    // "If next ACK is likely to come too late (half srtt), do not defer."
+    // "If next ACK is likely to come too late, ie in more than min(1ms, half srtt), do not
+    // defer."
     let age = now_cycles().saturating_sub(head.sent_at_cycles);
-    if age < ns_to_cycles(t.rtt.srtt_ns / 2) {
+    let soon = (t.rtt.srtt_ns / 2).min(MILLISECOND);
+    if age < ns_to_cycles(t.rtt.srtt_ns - soon) {
         return false;
     }
     // "If this packet won't get more data, do not wait."
@@ -322,6 +331,7 @@ mod tests {
             sacked: false,
             flags: 0,
             delivered: 0,
+            mark: Default::default(),
         });
     }
 
@@ -405,17 +415,19 @@ mod tests {
     /// `tcp_tso_should_defer`: with room for a small part of the window the data waits
     /// for the next ACK, unless that takes long or it would go out whole.
     fn little_room_waits_for_the_next_ack() -> TestResult {
-        let waits = |room: u32, divisor: i64, srtt_ns: u64| {
+        const MS: u64 = 1_000_000;
+        let waits_since = |room: u32, divisor: i64, srtt_ns: u64, ago_ns: u64| {
             with_connection(|t| {
                 INITIAL.tso_win_divisor.set(divisor);
                 t.send_buf.push(&[0; 20_000]);
-                send_one(t, 1_000_000);
+                send_one(t, ago_ns);
                 t.rtt.srtt_ns = srtt_ns;
                 // Data leaves just now.
                 t.wstamp_ns = monotonic_ns().saturating_add(1_000_000_000);
                 waits_for_ack(t, room, 10_000, 1000)
             })
         };
+        let waits = |room, divisor, srtt_ns| waits_since(room, divisor, srtt_ns, MS);
         kt_assert_eq!(waits(2000, 3, 0), Some(true));
         kt_assert_eq!(waits(10_000, 3, 0), Some(false), "a whole piece fits");
         kt_assert_eq!(waits(2000, 80, 0), Some(false), "an 80th of the window");
@@ -423,6 +435,10 @@ mod tests {
         kt_assert_eq!(waits(4000, 0, 0), Some(false), "more than three segments");
         let far = 1_000_000_000_000;
         kt_assert_eq!(waits(2000, 3, far), Some(false), "the ACK is far");
+        // Not for more than a millisecond, though half of the round trip is over.
+        let late = waits_since(2000, 3, 1000 * MS, 600 * MS);
+        kt_assert_eq!(late, Some(false), "the ACK is 400 ms away");
+        kt_assert_eq!(waits_since(2000, 3, 10 * MS, 10 * MS), Some(true));
         TestResult::Pass
     }
     kernel_test_in!("net/tcp/rate", little_room_waits_for_the_next_ack);

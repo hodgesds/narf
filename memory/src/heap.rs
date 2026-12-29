@@ -1222,13 +1222,13 @@ mod allocation_failure_tests {
         smoke_global_alloc_failure_has_no_inline_reclaim_or_retry
     );
 
-    /// IRQ-context `GlobalAlloc` is magazine-only with deferred free:
-    /// a large allocation (buddy path) must fail null in IRQ context
-    /// rather than grow/reclaim, a warm-magazine small allocation
-    /// must succeed, and freeing a large block in IRQ context must
-    /// queue on the deferred ring — completed by the drain, not
-    /// inline under locks the interrupted context may hold.
-    fn smoke_global_alloc_in_irq_is_magazine_only_with_deferred_free() -> TestResult {
+    /// `GlobalAlloc` in IRQ context: a small block comes from the warm
+    /// magazine, a large one from the atomic reserve or the frame allocator's
+    /// (Linux `___kmalloc_large_node`, which hands `GFP_ATOMIC` to the page
+    /// allocator), and neither reclaims. The free of a large block for which
+    /// the reserve has no place waits on the deferred ring for the drain; it
+    /// is not completed inline, under locks the interrupted context may hold.
+    fn smoke_global_alloc_in_irq_takes_the_reserve_and_defers_the_free() -> TestResult {
         use core::alloc::GlobalAlloc;
 
         use super::{deferred_irq_free_stats, drain_deferred_irq_frees, BumpAllocator};
@@ -1238,9 +1238,11 @@ mod allocation_failure_tests {
         }
         let small = Layout::from_size_align(64, 16).expect("layout");
         let large = Layout::from_size_align(8192, 16).expect("layout");
+        // 128 KiB: larger than any block that the atomic reserve keeps.
+        let unparked = Layout::from_size_align(128 * 1024, 16).expect("layout");
 
-        // Warm this CPU's 64-byte magazine, and take a large block to
-        // free from IRQ context, all in sleepable context first.
+        // Warm this CPU's 64-byte magazine, fill the reserve, and take a
+        // block to free from IRQ context, all in sleepable context first.
         // SAFETY: valid layouts; each pointer freed exactly once below.
         let warm = unsafe { BumpAllocator.alloc(small) };
         if warm.is_null() {
@@ -1248,8 +1250,9 @@ mod allocation_failure_tests {
         }
         // SAFETY: matching layout, freed once.
         unsafe { BumpAllocator.dealloc(warm, small) };
+        crate::slab::refill_atomic_reserve();
         // SAFETY: valid layout; freed once via the deferred ring below.
-        let big = unsafe { BumpAllocator.alloc(large) };
+        let big = unsafe { BumpAllocator.alloc(unparked) };
         if big.is_null() {
             return TestResult::Fail("large alloc failed outside IRQ context");
         }
@@ -1260,12 +1263,12 @@ mod allocation_failure_tests {
             deferred_irq_free_stats();
         if pending_before != 0 {
             // SAFETY: matching layout, freed once.
-            unsafe { BumpAllocator.dealloc(big, large) };
+            unsafe { BumpAllocator.dealloc(big, unparked) };
             return TestResult::Skip("deferred ring not empty at smoke entry");
         }
 
         narf_lib::context::enter_irq();
-        // SAFETY: valid layout; magazine-only path, null on miss.
+        // SAFETY: valid layout; freed below, outside IRQ context.
         let irq_large = unsafe { BumpAllocator.alloc(large) };
         // SAFETY: valid layout; freed in IRQ context below if served.
         let irq_small = unsafe { BumpAllocator.alloc(small) };
@@ -1275,29 +1278,31 @@ mod allocation_failure_tests {
         }
         // SAFETY: matching layout, freed once — must defer, not unmap
         // or return frames inline from IRQ context.
-        unsafe { BumpAllocator.dealloc(big, large) };
+        unsafe { BumpAllocator.dealloc(big, unparked) };
         narf_lib::context::exit_irq();
 
+        // Read before the free of `irq_large`, which is not deferred.
+        let (queued, drained, overflow, pending) = deferred_irq_free_stats();
         if !irq_large.is_null() {
             // SAFETY: matching layout, freed once.
             unsafe { BumpAllocator.dealloc(irq_large, large) };
-            return TestResult::Fail("large GlobalAlloc served from IRQ context");
+        }
+        let completed = drain_deferred_irq_frees();
+        if irq_large.is_null() {
+            return TestResult::Fail(
+                "large GlobalAlloc not served from the reserve in IRQ context",
+            );
         }
         if irq_small.is_null() {
-            // The deferred large free is still queued; complete it so
-            // the ring is left clean, then report the magazine miss.
-            let _ = drain_deferred_irq_frees();
             return TestResult::Fail("warm-magazine GlobalAlloc missed in IRQ context");
         }
-        let (queued, drained, overflow, pending) = deferred_irq_free_stats();
         if queued != queued_before + 1 || pending != 1 || overflow != overflow_before {
-            let _ = drain_deferred_irq_frees();
             return TestResult::Fail("IRQ large free was not deferred exactly once");
         }
         if drained != drained_before {
             return TestResult::Fail("deferred free completed before the drain");
         }
-        if drain_deferred_irq_frees() != 1 {
+        if completed != 1 {
             return TestResult::Fail("maintenance drain did not complete the deferred free");
         }
         let (_, drained, _, pending) = deferred_irq_free_stats();
@@ -1309,7 +1314,7 @@ mod allocation_failure_tests {
 
     kernel_test_in!(
         "memory/heap",
-        smoke_global_alloc_in_irq_is_magazine_only_with_deferred_free
+        smoke_global_alloc_in_irq_takes_the_reserve_and_defers_the_free
     );
 
     /// More frees under a spinlock than the ring and one page hold: none is

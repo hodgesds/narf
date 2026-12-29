@@ -248,6 +248,8 @@ pub struct Tcb {
     pub(super) dst: crate::route::metrics::Held,
     /// How far it fills its congestion window.
     pub(super) usage: rate::Usage,
+    pub(super) traffic: super::traffic::Traffic,
+    pub(super) delivery: super::delivery::Delivery,
     /// What size of segment the path takes.
     pub(super) mtup: mtu_probe::Search,
     /// [`remove_tcb`] ran: the connection is in no table any more.
@@ -868,6 +870,8 @@ fn emit_tcb_frame_on(
         if queued.is_none() {
             let again = sending == Sending::Again;
             snmp::sending(&tcb, frame.bytes(), meta.tso_mss, again);
+            let len = segment_span(frame.bytes(), tcb.is_ipv6).map_or(0, |(_, _, len)| len);
+            super::traffic::sent(&mut tcb, len, meta.tso_mss, again);
         }
         // The `SO_TIMESTAMPING` request of the key this segment holds.
         let tstamp = if tcb.tstamp.is_some() {
@@ -1430,6 +1434,8 @@ impl Tcb {
             ctl: Namespace::Initial,
             dst: Default::default(),
             usage: Default::default(),
+            traffic: Default::default(),
+            delivery: Default::default(),
             mtup: Default::default(),
             removed: false,
             is_ipv6: false,
@@ -4538,6 +4544,7 @@ fn send_now(
         }
         let room = (lowat - queued) as usize;
         rate::restart_after_idle(&mut t);
+        super::delivery::writes(&mut t);
         let n = super::mem::queue_to_send(&mut t, &buf[..buf.len().min(room)]);
         if let (true, Some((sk, sockc))) = (n > 0, tstamp) {
             let write_seq = t
@@ -6327,6 +6334,7 @@ fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8) {
     t.flightsize = t.flightsize.saturating_add(seq_len);
     let first = t.retx_queue.is_empty();
     rate::sent(t, first);
+    let mark = super::delivery::mark(t, first, now);
     recovery::count_prr_out(t, seq_len);
     if share_record(t, seq, seq_len, flags, now) {
         if let Some(back) = t.retx_queue.back_mut() {
@@ -6348,6 +6356,7 @@ fn queue_retransmit(t: &mut Tcb, seq: u32, seq_len: u32, flags: u8) {
         flags,
         delivered: t.loss.delivered,
         seglen,
+        mark,
     };
     // In sequence order, as `tcp_rtx_queue`: two CPUs that send at once may
     // get here in either order.
@@ -7027,6 +7036,7 @@ fn sender_stops(arc: &Arc<IrqSafeSpinLock<Tcb>>, first: u32) -> bool {
     let mut t = arc.lock();
     let sent = t.snd_nxt != first;
     rate::validate(&mut t, sent);
+    super::delivery::stops(&mut t, sent);
     t.user_can_write()
 }
 
@@ -7478,6 +7488,7 @@ fn send_data_queued(
         t.ctl
             .mib
             .add(TcpMib::OutSegs, snmp::segments(payload.len(), tso));
+        super::traffic::sent(&mut t, payload.len(), tso, false);
     }
     // Taken or dropped, the device does not keep the connection waiting.
     t.tx_wait_since_cycles = 0;
@@ -8444,6 +8455,7 @@ fn process_in_state(
     // A segment refused here changes nothing, `ts_recent` included.
     let verdict = {
         let mut t = arc.lock();
+        super::traffic::received(&mut t, payload.len());
         t.rcv_tos = rx.tos;
         // `sk_incoming_cpu_update`.
         t.incoming_cpu = narf_lib::percpu::current_cpu() as i32;
@@ -9558,6 +9570,7 @@ fn handle_ack(
         // Release ack'd bytes from send buffer + cong control.
         t.send_buf.ack(ack);
         super::mem::settle(&mut t);
+        super::delivery::made_room(&mut t);
         t.mem_wait_deadline_cycles = 0;
         t.cong.cycles_per_ms = narf_scheduler::narf_time::ns_to_cycles(1_000_000).max(1);
         let released =
@@ -9612,6 +9625,10 @@ fn handle_ack(
         !flags.not_dup || flags.data_sacked || flags.dsack || t.loss.ca_state != CaState::Open;
     if (ack_in_range && dubious) || (old_ack && !blocks.is_empty()) {
         rexmit = recovery::fastretrans_alert(&mut t, &mut flags, prior_una);
+    }
+    super::delivery::acked(&mut t, delivered.newest_mark(), prior_delivered, now);
+    if t.loss.ca_state != CaState::Loss {
+        super::traffic::recovered(&mut t);
     }
     // "If needed, reset TLP/RTO timer when RACK doesn't set."
     if flags.set_timer && ack_in_range {
@@ -9864,6 +9881,7 @@ fn enqueue_recv(
     let new_rcv = queued.rcv_nxt;
     super::mem::settle(&mut t);
     if queued.sack.is_some() {
+        super::traffic::out_of_order(&mut t);
         mib::count(&t, Mib::OfoQueue, 1);
     }
     if queued.ofo_merged != 0 {

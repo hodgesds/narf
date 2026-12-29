@@ -2259,6 +2259,9 @@ without a socket has its mark alone. A dump lists the states in `idiag_states` a
 others; with the bit of `TCP_BOUND_INACTIVE` it lists TCP sockets that are only bound. A
 request for one socket with the cookie of another is `ENOENT`, for UDP `ESTALE`.
 
+`INET_DIAG_CGROUP_ID` is the cgroup that the maker of a socket was in, of an
+accepted one that of its listener (`DiagTraits::cgroup`, `cgroup_sk_alloc`), and
+`INET_DIAG_BC_CGROUP_COND` picks sockets by it.
 Errnos follow `sock_diag_rcv_msg` / `inet_diag`: unknown message types and
 families `>= AF_MAX` return `EINVAL`; `TCPDIAG_GETSOCK` and `SOCK_DESTROY`
 return `EOPNOTSUPP`; address families and transport protocols without a
@@ -2785,7 +2788,10 @@ Within a group the program decides (`Group::set_program`), which gets the packet
 from behind the header of TCP or UDP on, and answers with the number of the
 socket. Without one, or for a number that no socket has, a keyed hash of both ends
 does, among the sockets of this CPU first if any has `SO_INCOMING_CPU`
-(`reuseport_select_sock`). The `SO_INCOMING_CPU` of a connection is the CPU of its
+(`reuseport_select_sock`). While a group has a program, `reuseport::received` keeps the
+link, IP and transport headers of the packet that a CPU runs the protocol handlers for,
+so that the program reads the packet as it was received (`run_bpf_filter`); one that a
+socket of this host sent has headers made from its addresses. The `SO_INCOMING_CPU` of a connection is the CPU of its
 last segment (`tcp::core::incoming_cpu`, `sk_incoming_cpu_update`). The listener owns the connection from its SYN until it
 is accepted. Connections are told apart by
 addresses, ports and bound device, so the same four on two devices are two
@@ -3875,7 +3881,9 @@ raised to twice that amount plus slow-start headroom, up to half of
 `tcp_sndbuf_expand` raises a full send buffer to twice the congestion window,
 up to `net.ipv4.tcp_wmem[2]`, unless TCP is short of memory
 (`tcp_should_expand_sndbuf`). `SO_RCVBUF`/`SO_SNDBUF` lock the respective
-buffer, and `net.ipv4.tcp_moderate_rcvbuf=0` disables receive growth. A receive
+buffer, and `net.ipv4.tcp_moderate_rcvbuf=0` disables receive growth. Where the round
+trip is below `net.ipv4.tcp_rcvbuf_low_rtt` microseconds, 1000, it grows by less
+(`tcp_rcvbuf_grow`). A receive
 limit never shrinks, a send limit only for want of memory
 (`sk_stream_moderate_sndbuf`). `tcp_info.rcv_space` reports the current receive limit.
 `SO_RCVLOWAT` (`tcp::core::set_rcvlowat`) raises the receive limit to what the reader
@@ -4061,7 +4069,8 @@ announces what its route takes (`tcp::dst::begin`): `RTAX_ADVMSS`, or the MTU of
 less the headers, 256 bytes at least and 1220 over IPv6 (`tcp_dst_advmss`). A socket or
 its listener with `TCP_MAXSEG` (88 to 32767, 0 for none) announces and sends no more than
 that (`tcp_mss_clamp`, `tcp_parse_options`). `TCP_MAXSEG` reads as the size of the
-connection's segments, and without a connection as what was set, or 536.
+connection's segments. Without a connection it reads as what was set, or else as the size
+that the last connection had (`tcp::dst::mss_cache`), or 536.
 
 An ACK makes the congestion window larger only if the connection filled it, or half of
 it in slow start (`tcp::rate::is_limited`, `tcp_is_cwnd_limited`). With

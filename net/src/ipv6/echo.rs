@@ -57,30 +57,36 @@ fn arrival_ifindex(net_ns_id: u64, addr: &[u8; 16]) -> u32 {
         .map_or(crate::iface::LOOPBACK_IFINDEX, |at| at.ifindex)
 }
 
-/// `message` with the checksum for `rx`, which the kernel gives an ICMPv6 message.
-fn stamped(rx: &Icmp6Rx, message: &[u8]) -> Vec<u8> {
+/// Where an ICMPv6 message has its checksum.
+pub const CHECKSUM_AT: usize = 2;
+
+/// `message` with the checksum for `rx` at the offset `at`, if the kernel gives it one.
+fn stamped(rx: &Icmp6Rx, message: &[u8], at: Option<usize>) -> Vec<u8> {
     let mut message = message.to_vec();
-    if let Some(field) = message.get_mut(2..4) {
-        field.fill(0);
+    let Some(field) = at.map(|at| at..at + 2) else {
+        return message;
+    };
+    if message.len() >= field.end {
+        message[field.clone()].fill(0);
         let sum = icmp6_checksum(rx.src, rx.dst, &message);
-        message[2..4].copy_from_slice(&sum.to_be_bytes());
+        message[field].copy_from_slice(&sum.to_be_bytes());
     }
     message
 }
 
-/// Take `message` out of `device` and in again, and give it to the sockets that it is
-/// for. An Echo Request is answered. An error is that of the sender.
+/// Take `message`, which has its checksum, out of `device` and in again, and give it to the
+/// sockets that it is for. An Echo Request is answered. An error is that of the sender.
 fn deliver(
     net_ns_id: u64,
     device: &str,
     rx: &Icmp6Rx,
     headers: &TxHeaders,
-    message: &[u8],
+    message: Vec<u8>,
 ) -> Result<(), Icmp6SendError> {
     if headers.len() + message.len() > usize::from(u16::MAX) {
         return Err(Icmp6SendError::MessageTooLong);
     }
-    let message = stamped(rx, message);
+    let sum_is_right = icmp6_checksum(rx.src, rx.dst, &message) == 0;
     if crate::netfilter::filter::meets_ipv6(net_ns_id) {
         let class = (rx.flowinfo >> 20) as u8;
         let (src, dst) = (&rx.src, &rx.dst);
@@ -96,9 +102,12 @@ fn deliver(
         let class = (rx.flowinfo >> 20) as u8;
         let headers = RxHeaders::of_sent(headers, &rx.dst, NEXT_HEADER_ICMPV6, class);
         let _headers = RxHeadersScope::enter(headers);
-        icmp6_sock::deliver(net_ns_id, rx, &message);
+        match sum_is_right {
+            true => icmp6_sock::deliver(net_ns_id, rx, &message),
+            false => icmp6_sock::deliver_damaged(net_ns_id, rx, &message),
+        }
     }
-    if message.len() >= ECHO_HDR_LEN && message[0] == ICMPV6_ECHO_REQUEST {
+    if sum_is_right && message.len() >= ECHO_HDR_LEN && message[0] == ICMPV6_ECHO_REQUEST {
         answer(net_ns_id, device, rx, message);
     }
     Ok(())
@@ -120,7 +129,8 @@ fn answer(net_ns_id: u64, device: &str, asked: &Icmp6Rx, mut message: Vec<u8>) {
         ..Icmp6Rx::between(src, asked.src)
     };
     (message[0], message[1]) = (ICMPV6_ECHO_REPLY, 0);
-    let _ = deliver(net_ns_id, "lo", &rx, &TxHeaders::default(), &message);
+    let message = stamped(&rx, &message, Some(CHECKSUM_AT));
+    let _ = deliver(net_ns_id, "lo", &rx, &TxHeaders::default(), message);
 }
 
 /// How an ICMPv6 message leaves that stays within the host.
@@ -133,6 +143,9 @@ pub struct Within<'a> {
     pub hop_limit: u8,
     pub traffic_class: u8,
     pub headers: &'a TxHeaders,
+    /// Where the kernel puts the checksum, [`CHECKSUM_AT`] unless a raw socket has another
+    /// `IPV6_CHECKSUM`.
+    pub checksum: Option<usize>,
 }
 
 impl Within<'_> {
@@ -154,7 +167,7 @@ impl Within<'_> {
             NEXT_HEADER_ICMPV6,
             self.hop_limit,
             self.traffic_class,
-            &stamped(&self.rx(0), message),
+            &stamped(&self.rx(0), message, self.checksum),
         )
     }
 
@@ -166,6 +179,7 @@ impl Within<'_> {
             scope => scope,
         };
         let rx = self.rx(ifindex);
+        let message = stamped(&rx, message, self.checksum);
         deliver(net_ns_id, "lo", &rx, self.headers, message)
     }
 
@@ -174,6 +188,7 @@ impl Within<'_> {
     pub fn copy(&self, net_ns_id: u64, ifindex: u32, message: &[u8]) -> Result<(), Icmp6SendError> {
         let device = crate::iface::name_of_in(net_ns_id, ifindex);
         let rx = self.rx(ifindex);
+        let message = stamped(&rx, message, self.checksum);
         deliver(net_ns_id, &device, &rx, self.headers, message)
     }
 }

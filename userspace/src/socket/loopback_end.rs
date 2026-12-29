@@ -162,10 +162,15 @@ impl SocketFile {
             (112, max_pacing_rate),
             (120, end.bytes_acked),
             (128, end.bytes_received),
+            (160, end.delivery_rate),
+            (168, end.busy_us),
+            (176, end.rwnd_limited_us),
             (200, end.bytes_sent),
         ] {
             put(at, &value.to_ne_bytes());
         }
+        // `tcpi_delivery_rate_app_limited`.
+        put(7, &[u8::from(end.is_app_limited)]);
         // What waits to be read is not in the window.
         let left = |window: u32, ring: &RingBuf| window.saturating_sub(ring.len() as u32);
         Some(narf_net::tcp_stack::TcpInfoSnapshot {
@@ -177,23 +182,126 @@ impl SocketFile {
         })
     }
 
+    /// `tcp_get_info` of a socket without a connection: what `tcp_init_sock` gave it.
+    #[inline(never)]
+    pub(super) fn tcp_info_at_start(&self, info: &mut [u8; 288]) {
+        let max_pacing_rate = self.options.lock().ext.max_pacing_rate;
+        let mut put = |at: usize, value: &[u8]| info[at..at + value.len()].copy_from_slice(value);
+        put(0, &[tcp_diag::CLOSE]);
+        // `tcpi_delivery_rate_app_limited`.
+        put(7, &[1]);
+        put(104, &max_pacing_rate.to_ne_bytes());
+        put(112, &max_pacing_rate.to_ne_bytes());
+        for (at, value) in [
+            // `tcpi_rto` of `TCP_TIMEOUT_INIT`, and `tcpi_rttvar` of a quarter of it.
+            (8, 1_000_000),
+            (72, 250_000),
+            (16, self.last_mss()),
+            // `TCP_INFINITE_SSTHRESH`.
+            (76, 0x7fff_ffff),
+            // `TCP_INIT_CWND`.
+            (80, 10),
+            (88, self.tcp_sysctls().reordering.unsigned()),
+            // `tcpi_min_rtt`.
+            (148, u32::MAX),
+        ] {
+            put(at, &value.to_ne_bytes());
+        }
+    }
+
+    /// What `tcp_get_info` leaves of that for a listener: its rates, window and reordering.
+    /// "listeners aliased fields: tcpi_unacked -> Number of children ready for accept(),
+    /// tcpi_sacked -> max backlog".
+    pub(super) fn tcp_info_of_listener(info: &mut [u8; 288], ready: u32, backlog: u32) {
+        info[..80].fill(0);
+        info[148..152].fill(0);
+        info[0] = 10;
+        info[24..28].copy_from_slice(&ready.to_ne_bytes());
+        info[28..32].copy_from_slice(&backlog.to_ne_bytes());
+    }
+
+    /// `tcp_get_info` of the connection `id` with another host: what it has counted.
+    #[inline(never)]
+    pub(super) fn tcp_info_of_traffic(id: u32, info: &mut [u8; 288]) {
+        let Some(traffic) = narf_net::tcp::traffic::info(id) else {
+            return;
+        };
+        let mut put = |at: usize, value: &[u8]| info[at..at + value.len()].copy_from_slice(value);
+        for (at, value) in [
+            (44, traffic.last_data_sent_ms),
+            (52, traffic.last_data_recv_ms),
+            (56, traffic.last_ack_recv_ms),
+            (92, traffic.rcv_rtt_us),
+            (136, traffic.segs_out),
+            (140, traffic.segs_in),
+            (148, traffic.min_rtt_us),
+            (152, traffic.data_segs_in),
+            (156, traffic.data_segs_out),
+            (192, traffic.delivered),
+            (28, traffic.marked[0]),
+            (32, traffic.marked[1]),
+            (36, traffic.marked[2]),
+            (216, traffic.dsack_dups),
+            (220, traffic.reord_seen),
+            (224, traffic.rcv_ooopack),
+            (244, traffic.total_rto_time_ms),
+        ] {
+            put(at, &value.to_ne_bytes());
+        }
+        for (at, value) in [
+            (104, traffic.pacing_rate),
+            (112, traffic.max_pacing_rate),
+            (120, traffic.bytes_acked),
+            (128, traffic.bytes_received),
+            (200, traffic.bytes_sent),
+            (208, traffic.bytes_retrans),
+            (160, traffic.delivery_rate),
+            (168, traffic.waited_us[0]),
+            (176, traffic.waited_us[1]),
+            (184, traffic.waited_us[2]),
+        ] {
+            put(at, &value.to_ne_bytes());
+        }
+        // `tcpi_delivery_rate_app_limited`.
+        put(7, &[u8::from(traffic.is_app_limited)]);
+        put(240, &traffic.total_rto.to_ne_bytes());
+        put(242, &traffic.total_rto_recoveries.to_ne_bytes());
+    }
+
     /// `do_tcp_getsockopt` for TCP_MAXSEG, which this socket has set to `own` if that is
-    /// not 0: what the segments of a connection hold, or without one what was asked for.
+    /// not 0: what the segments of a connection hold, also of the last one that is over.
+    /// Without a connection, what was asked for goes first.
     pub(super) fn tcp_mss(&self, own: u32) -> u32 {
-        /// `TCP_MSS_DEFAULT`.
-        const DEFAULT: u32 = 536;
         if let Some(mss) = self.tcb_int_option(narf_net::tcp_stack::TCP_MAXSEG) {
             return mss as u32;
         }
         // Once a connection is over the socket is in TCP_CLOSE.
-        let of_end = self
-            .loopback_rings()
-            .filter(|(rx, tx)| tcp_diag::state_of(rx, tx) != tcp_diag::CLOSE)
-            .and_then(|(_, tx)| Some(tx.writer.as_ref()?.mss()));
-        match (of_end, own) {
-            (Some(mss), _) => mss,
-            (None, 0) => DEFAULT,
-            (None, own) => own,
+        let of_end = self.loopback_rings().and_then(|(rx, tx)| {
+            let is_over = tcp_diag::state_of(&rx, &tx) == tcp_diag::CLOSE;
+            Some((tx.writer.as_ref()?.mss(), is_over))
+        });
+        let (mss, is_over) = of_end.unwrap_or_else(|| (self.last_mss(), true));
+        if is_over && own != 0 {
+            own
+        } else {
+            mss
+        }
+    }
+
+    /// `mss_cache` of a socket that has given its connection up, or never had one.
+    pub(super) fn last_mss(&self) -> u32 {
+        /// `TCP_MSS_DEFAULT`.
+        const DEFAULT: u32 = 536;
+        match self.mss_cache.load(Ordering::Relaxed) {
+            0 => DEFAULT,
+            mss => mss,
+        }
+    }
+
+    /// `tcp_disconnect` leaves `mss_cache` as the connection had it.
+    pub(super) fn keep_mss(&self, mss: Option<u32>) {
+        if let Some(mss) = mss {
+            self.mss_cache.store(mss, Ordering::Relaxed);
         }
     }
 }

@@ -5140,17 +5140,26 @@ The TCP socket-option compatibility surface validates and round-trips Linux
 zero for `TCP_IS_MPTCP`. Unknown protocol options return `ENOPROTOOPT` and are
 never accepted without effect.
 `getsockopt(TCP_INFO)` returns the current Linux UAPI `struct tcp_info` size,
-honors short-buffer truncation, and fills transport metrics from the live TCB;
-untracked statistics are zero. A listener has the number of connections that wait
-for `accept` in `tcpi_unacked` and its backlog, as `listen` limited it, in
-`tcpi_sacked`. The ends of a connection within the host have what they counted
+honors short-buffer truncation, and fills transport metrics from the live TCB,
+with the segments and bytes that it sent and received, and its losses and timeouts
+(`narf_net::tcp::traffic`).
+`narf_net::tcp::delivery` has the delivery rate, by a mark on each segment that is sent
+(`tcp_rate_gen`), and the times for which the connection was busy, or limited by the
+peer's window or by the send buffer (`tcp_chrono_start`). A socket without a connection
+shows what one begins with (`tcp_init_sock`). A listener has the number of
+connections that wait for `accept` in `tcpi_unacked` and its backlog, as `listen` limited
+it, in `tcpi_sacked`. The ends of a connection within the host have what they counted
 (`narf_net::tcp::within_host::End::info`): the segments and bytes sent and received, the
 times since the last ones, what is not acknowledged or not sent yet, the windows and the
 round trip of the handshake. No segment is lost and few are on the way, so that the
 congestion window stays what it is at first. `tcpi_snd_mss`, which is what `TCP_MAXSEG`
 reads there too, is the least of the MTU of `lo` and the `TCP_MAXSEG` of both sockets, at
-most half of the window. The delivery rate and the times for which a sender was busy or
-limited are zero.
+most half of the window. The delivery rate is that of what was acknowledged, for which an ACK
+is taken to need the round trip of the handshake (`tcp_rate_gen`). The end was busy while
+something waited to be sent or acknowledged, and limited by the window while the other one
+had no room (`tcp_chrono_start`). There is no send buffer, and so no time for which one was
+full. An end whose socket has chosen BBR runs its model for `INET_DIAG_BBRINFO`
+(`End::set_congestion_control`).
 TCP options configured before a wired `connect` or `listen` are applied when
 the TCB is created. Accepted sockets inherit the listener's option state and
 apply the transport-effective values to the accepted child TCB.
@@ -5483,7 +5492,8 @@ The port of a destination is the protocol of the message, 0 for that of the sock
 `IPV6_CHECKSUM` (`socket/raw6_options.rs`, `do_rawv6_setsockopt`) names the place of a checksum
 over the message and the pseudo-header: the kernel puts it into what the socket sends, and
 drops a packet for it whose checksum is wrong. It is on at 4 for mobility headers, and at 2
-for ICMPv6, where it is always there. With `IPV6_HDRINCL`, which `IPPROTO_RAW` sockets have
+for ICMPv6, where only the level `IPPROTO_RAW` moves it or, with -1, takes it away
+(`icmp6_sock::set_checks`). With `IPV6_HDRINCL`, which `IPPROTO_RAW` sockets have
 from the start, a message begins with its own IPv6 header and is sent as it is to the address
 of the send, up to the MTU of the device (`rawv6_send_hdrinc`,
 `narf_net::ipv6::raw::send_whole`).

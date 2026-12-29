@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 // Related Linux source: net/ipv4/tcp_input.c (tcp_fin, tcp_data_queue_ofo,
-// tcp_ofo_queue) of v6.17.
+// tcp_ofo_queue) of v7.4.
 
 //! The peer's FIN, the end of what there is to read.
 //!
@@ -45,6 +45,7 @@ fn hold(t: &mut Tcb, seq: u32, payload_len: usize) {
     t.sack_book.add_range(seq, end);
     if payload_len == 0 {
         mem::settle(t);
+        super::traffic::out_of_order(t);
         mib::count(t, Mib::OfoQueue, 1);
         t.sack_book.set_dsack(None);
         if !new {

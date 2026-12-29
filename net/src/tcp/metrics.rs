@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
-// Related Linux source: net/ipv4/tcp_metrics.c of v6.17.
+// Related Linux source: net/ipv4/tcp_metrics.c of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! What the connections between two addresses found out about the path, for the next
@@ -22,6 +22,7 @@ use crate::ip_output::{siphash24, OnceKey};
 use crate::route::metrics::{Metric, Metrics};
 use crate::route::RouteBy;
 
+use super::congestion::MAX_SND_CWND;
 use super::core::Tcb;
 use super::recovery::{CaState, INFINITE_SSTHRESH};
 
@@ -133,6 +134,12 @@ impl Block {
     /// `tcp_metric_get`: 0 is none.
     pub(super) fn get(&self, value: Value) -> u32 {
         self.values[value as usize]
+    }
+
+    /// The most segments that the congestion window may have, if the route says so for good.
+    fn cwnd_clamp(&self) -> Option<u32> {
+        let most = self.get(Value::Cwnd);
+        (self.is_locked(Value::Cwnd) && most != 0).then(|| most.min(MAX_SND_CWND))
     }
 
     /// `tcp_metric_locked`.
@@ -317,8 +324,8 @@ pub(super) fn init(t: &mut Tcb) {
     let mut rtt = 0;
     if let Some(known) = known {
         let mss = t.cong.mss;
-        if known.is_locked(Value::Cwnd) {
-            t.cong.cwnd_clamp = known.get(Value::Cwnd).max(1);
+        if let Some(most) = known.cwnd_clamp() {
+            t.cong.cwnd_clamp = most;
         }
         if known.get(Value::SsThresh) != 0 && !t.ctl.no_ssthresh_metrics_save.is_on() {
             let ssthresh = known.get(Value::SsThresh).min(t.cong.cwnd_clamp);
@@ -558,6 +565,14 @@ mod tests {
         kt_assert_eq!(block.get(Value::Cwnd), 7);
         kt_assert_eq!(block.get(Value::Rtt), 80_000);
         kt_assert_eq!(block.get(Value::SsThresh), 10);
+        // `tcp_init_metrics`: a window of 0 is no bound, and none is above
+        // `TCP_MAX_SND_CWND`.
+        let clamp = |cwnd: u32| {
+            route.set(Metric::Cwnd, cwnd);
+            Block::new(ends(1), &route).cwnd_clamp()
+        };
+        let clamps = [7, 0, u32::MAX].map(clamp);
+        kt_assert_eq!(clamps, [Some(7), None, Some(1 << 20)]);
         TestResult::Pass
     }
     kernel_test_in!("net/tcp/metrics", locked_metrics_of_the_route_stay);

@@ -178,6 +178,7 @@ fn row_of(socket: &SocketFile, state: u8, local: ([u8; 16], u16)) -> DiagSocket 
         traits: DiagTraits {
             port_named,
             mark: options.ext.mark,
+            cgroup: socket.cgroup_id(),
         },
     }
 }
@@ -202,5 +203,6 @@ pub(super) fn traits(family: u8, inode: u64) -> DiagTraits {
     DiagTraits {
         port_named: socket.tcp_named_port(),
         mark: socket.options.lock().ext.mark,
+        cgroup: socket.cgroup_id(),
     }
 }

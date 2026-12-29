@@ -905,16 +905,6 @@ pub(crate) fn drop_pending6(net_ns_id: u64, iface_name: String, neighbor: [u8; 1
 #[inline(never)]
 fn report_unreachable_icmp6(net_ns_id: u64, ifindex: u32, packet: PendingIcmp6) {
     const INFORMATIONAL: u8 = 0x80;
-    let checksummed = |destination: [u8; 16], mut message: Vec<u8>| {
-        if let Some(field) = message.get_mut(2..4) {
-            field.copy_from_slice(&[0, 0]);
-        }
-        let sum = pseudo_checksum(packet.source, destination, NEXT_HEADER_ICMPV6, &message);
-        if let Some(field) = message.get_mut(2..4) {
-            field.copy_from_slice(&sum.to_be_bytes());
-        }
-        message
-    };
     let is_error = |body: &[u8]| body.first().is_none_or(|typ| typ & INFORMATIONAL == 0);
     if packet.protocol != NEXT_HEADER_ICMPV6 || is_error(&packet.body) {
         return;
@@ -925,13 +915,15 @@ fn report_unreachable_icmp6(net_ns_id: u64, ifindex: u32, packet: PendingIcmp6) 
         NEXT_HEADER_ICMPV6,
         packet.hop_limit,
         packet.traffic_class,
-        &checksummed(packet.destination, packet.body),
+        &packet.body,
     );
     let code = crate::pkt_ipv6::ICMPV6_DU_ADDR_UNREACHABLE;
-    let error = checksummed(
-        packet.source,
-        crate::pkt_ipv6::destination_unreachable(code, &quoted),
-    );
+    let mut error = crate::pkt_ipv6::destination_unreachable(code, &quoted);
+    if let Some(field) = error.get_mut(2..4) {
+        field.fill(0);
+        let sum = icmp6_checksum(packet.source, packet.source, &error);
+        error[2..4].copy_from_slice(&sum.to_be_bytes());
+    }
     icmp6_sock::on_rx_on(
         net_ns_id,
         ifindex,
@@ -1994,7 +1986,7 @@ fn emit_icmp6_frame(
         ..Default::default()
     };
     let fields = (hop_limit, (labelled >> 20) as u8);
-    let body = icmp6_out(iface, src_ip, dst_ip, fields, &headers, protocol, body)?;
+    let body = icmp6_out(iface, src_ip, dst_ip, fields, &headers, None, body)?;
     xmit_icmp6(
         iface,
         dst_mac,
@@ -2002,7 +1994,7 @@ fn emit_icmp6_frame(
         dst_ip,
         fields,
         &headers,
-        protocol,
+        NEXT_HEADER_ICMPV6,
         &body,
         MtuBy::default(),
         0,
@@ -2010,27 +2002,27 @@ fn emit_icmp6_frame(
     )
 }
 
-/// A message of `protocol` that may leave through `iface`. An ICMPv6 one has its pseudo-header
-/// checksum (bytes 2..4 are zeroed first, so a body whose checksum a builder
-/// already filled is re-stamped, not double-counted), and let out by the
-/// netfilter hooks, which see it whole.
+/// A message that may leave through `iface`: one of `protocol` from a raw socket as it is, and
+/// without that an ICMPv6 one with its pseudo-header checksum (bytes 2..4 are zeroed first, so a
+/// body whose checksum a builder already filled is re-stamped, not double-counted). It is let
+/// out by the netfilter hooks, which see it whole.
 fn icmp6_out(
     iface: &crate::iface::NetIfaceSnapshot,
     src_ip: [u8; 16],
     dst_ip: [u8; 16],
     (hop_limit, traffic_class): (u8, u8),
     headers: &TxHeaders,
-    protocol: u8,
+    protocol: Option<u8>,
     body: &[u8],
 ) -> Result<Vec<u8>, Icmp6SendError> {
-    let is_icmp = protocol == NEXT_HEADER_ICMPV6;
-    if (is_icmp && body.len() < ICMPV6_HDR_LEN)
-        || headers.len() + body.len() > usize::from(u16::MAX)
+    let stamps = protocol.is_none();
+    let protocol = protocol.unwrap_or(NEXT_HEADER_ICMPV6);
+    if (stamps && body.len() < ICMPV6_HDR_LEN) || headers.len() + body.len() > usize::from(u16::MAX)
     {
         return Err(Icmp6SendError::MessageTooLong);
     }
     let mut body = body.to_vec();
-    if is_icmp {
+    if stamps {
         // RFC 4443 §2.3 / RFC 8200 §8.1: the checksum covers the ICMPv6
         // message plus the IPv6 pseudo-header (next header 58), with the
         // checksum field zeroed while computing.
@@ -2130,7 +2122,8 @@ fn xmit_icmp6(
 /// `IPV6_DONTFRAG`; `ip6_setup_cork`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Icmp6TxOpts {
-    /// That of a raw socket whose messages are not ICMPv6.
+    /// That of a raw socket, whose messages leave as they are: the socket has put the
+    /// checksum in. `None` is ICMPv6, whose checksum is put in here.
     pub protocol: Option<u8>,
     /// Refuse a message that exceeds the MTU instead of sending fragments.
     pub dontfrag: bool,
@@ -2299,8 +2292,8 @@ fn icmp6_neighbor(
         return nexthop;
     }
     let icmp: &[u8] = match tx.protocol {
+        Some(NEXT_HEADER_ICMPV6) | None => body,
         Some(_) => &[],
-        None => body,
     };
     let discovery = icmp
         .first()
@@ -2389,7 +2382,7 @@ pub fn send_icmp6_headers_in(
     let mut headers = headers.clone();
     headers.flow_label = labelled & flowlabel::MASK;
     // Before the neighbour is looked up, as in `send_udp_tstamped`.
-    let body = icmp6_out(&iface, src_ip, dst_ip, fields, &headers, protocol, body)?;
+    let body = icmp6_out(&iface, src_ip, dst_ip, fields, &headers, tx.protocol, body)?;
     let dst_mac = if first_hop[0] == 0xff {
         // RFC 2464 §7: multicast IPv6 → 33:33:<low 32 bits>.
         [
@@ -3335,6 +3328,7 @@ fn dispatch_l4(net_ns_id: u64, iface: &str, at: usize, err_ctx: Icmp6ErrorCtx<'_
         options: Default::default(),
     };
     let (proto, l4) = (whole[err_ctx.nhoff], whole.get(at..).unwrap_or_default());
+    let _received = crate::reuseport::received::packet(whole, at, proto);
     let asked = proto != NEXT_HEADER_TCP || crate::tcp::pkt_options::wanted();
     let _headers = asked.then(|| {
         let headers = RxHeaders::of(whole, at, err_ctx.frag_max);
@@ -3553,6 +3547,13 @@ fn handle_icmp6(
             return false;
         }
     };
+    let arrived = || icmp6_sock::Icmp6Rx {
+        ifindex,
+        hop_limit,
+        flowinfo: flowinfo_of(ctx.invoking),
+        hwtstamp_ns: crate::sock_tstamp::current_rx_hwtstamp(),
+        ..icmp6_sock::Icmp6Rx::between(src_ip, dst_ip)
+    };
     // Validate the upper-layer checksum (`icmpv6_rcv` →
     // `skb_checksum_validate`: skipped under `CHECKSUM_UNNECESSARY`).
     let computed = if ctx.csum_unnecessary {
@@ -3567,19 +3568,13 @@ fn handle_icmp6(
         // (return true) so raw-socket consumers don't re-process the bytes.
         counters.icmp(Icmp6::InCsumErrors);
         counters.icmp(Icmp6::InErrors);
+        icmp6_sock::deliver_damaged(net_ns_id, &arrived(), body);
         return true;
     }
     counters.icmp_message(hdr.typ, false);
     // `rawv6_local_deliver`, to the sockets of the arrival device's namespace, before and
     // whatever the host does about the message; an Echo Reply goes to its ping socket too.
-    let rx = icmp6_sock::Icmp6Rx {
-        ifindex,
-        hop_limit,
-        flowinfo: flowinfo_of(ctx.invoking),
-        hwtstamp_ns: crate::sock_tstamp::current_rx_hwtstamp(),
-        ..icmp6_sock::Icmp6Rx::between(src_ip, dst_ip)
-    };
-    icmp6_sock::deliver(net_ns_id, &rx, body);
+    icmp6_sock::deliver(net_ns_id, &arrived(), body);
     match hdr.typ {
         ICMPV6_DESTINATION_UNREACHABLE | ICMPV6_TIME_EXCEEDED | ICMPV6_PARAMETER_PROBLEM => {
             let segment = quoted_segment6(body).filter(|(local, peer, _)| {

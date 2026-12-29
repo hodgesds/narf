@@ -83,6 +83,7 @@ mod rtnl_net;
 mod scm;
 mod send_ctl;
 mod send_room;
+mod sk_cgroup;
 mod sockmap;
 #[cfg(feature = "kernel-test")]
 mod sockmap_tests;
@@ -1401,6 +1402,10 @@ pub struct SocketFile {
     /// `sk->sk_memcg`: the memory cgroup of the task that made or accepted the
     /// socket, to which its buffers are charged. Only TCP and UDP have it.
     memcg: IrqSafeSpinLock<SockMemcg>,
+    /// `sk->sk_cgrp_data`, see [`sk_cgroup`].
+    sk_cgroup: AtomicU64,
+    /// `tp->mss_cache` of the last connection that connect(AF_UNSPEC) ended, 0 for none.
+    mss_cache: AtomicU32,
     /// The socket itself, see [`Self::memory`].
     own_memory: IrqSafeSpinLock<narf_memory::KernelCharge>,
     /// The Landlock domain that the socket was made in
@@ -2793,11 +2798,12 @@ impl SocketFile {
     fn options_within_host(&self) {
         self.keepalive_within_host();
         self.rto_max_within_host();
-        let (nodelay, cork) = {
+        let (nodelay, cork, algorithm) = {
             let opts = self.options.lock();
-            (opts.tcp_nodelay, opts.tcp_cork)
+            (opts.tcp_nodelay, opts.tcp_cork, opts.tcp_congestion.clone())
         };
         if let Some(end) = self.end_within_host() {
+            end.set_congestion_control(&algorithm);
             end.set_nodelay(nodelay);
             end.set_cork(cork);
             end.set_port_bound(self.tcp_port_is_bound());
@@ -3245,6 +3251,8 @@ impl SocketFile {
                     .then(SockMemcg::current)
                     .unwrap_or_default(),
             ),
+            sk_cgroup: sk_cgroup::of_new_socket(),
+            mss_cache: AtomicU32::new(0),
             own_memory: IrqSafeSpinLock::new(Default::default()),
             landlock: crate::landlock::domain_of(crate::handlers::current_task_id()),
             self_weak: self_weak.clone(),
@@ -11089,6 +11097,9 @@ impl SocketFile {
                     return SocketOpResult::Err(SockError::PermDenied);
                 }
                 self.options.lock().tcp_congestion = String::from(n);
+                if let Some(end) = self.end_within_host() {
+                    end.set_congestion_control(n);
+                }
                 SocketOpResult::Ok(0)
             }
             // `do_ip_setsockopt` IP_TTL: optlen < 1 → EINVAL; -1 restores
@@ -11422,8 +11433,7 @@ impl SocketFile {
                 write_u32(buf, of_tcb.map_or(own, |clamp| clamp as u32))
             }
             (IPPROTO_TCP, TCP_INFO) => {
-                // Nothing here comes from `options`, which `state` is not
-                // taken under.
+                // `state` is not taken under `options`.
                 drop(opts);
                 // Linux UAPI `struct tcp_info`; retain the current full size so
                 // newer callers can probe it, while unknown metrics stay zero.
@@ -11431,6 +11441,7 @@ impl SocketFile {
                 let put32 = |dst: &mut [u8; 288], off: usize, value: u32| {
                     dst[off..off + 4].copy_from_slice(&value.to_ne_bytes());
                 };
+                self.tcp_info_at_start(&mut info);
                 let mut within = None;
                 let wired = match &*self.state.lock() {
                     SocketState::InetWired { tcb_id, .. }
@@ -11449,11 +11460,8 @@ impl SocketFile {
                         backlog,
                         ..
                     } => {
-                        info[0] = 0x0A;
-                        // "listeners aliased fields: tcpi_unacked -> Number of children
-                        // ready for accept(), tcpi_sacked -> max backlog".
-                        put32(&mut info, 24, pending.waiting().established as u32);
-                        put32(&mut info, 28, *backlog);
+                        let ready = pending.waiting().established as u32;
+                        Self::tcp_info_of_listener(&mut info, ready, *backlog);
                         None
                     }
                     SocketState::InetConnected { rx, tx, .. }
@@ -11461,13 +11469,13 @@ impl SocketFile {
                         within = Some((rx.clone(), tx.clone()));
                         None
                     }
-                    _ => {
-                        info[0] = 0x07;
-                        None
-                    }
+                    _ => None,
                 };
                 let within =
                     within.and_then(|(rx, tx)| self.tcp_info_within_host(&rx, &tx, &mut info));
+                if let Some(id) = wired.and_then(|_| self.kernel_tcb_id()) {
+                    Self::tcp_info_of_traffic(id, &mut info);
+                }
                 if let Some(t) = wired.or(within) {
                     info[0] = t.state;
                     info[1] = t.ca_state;
@@ -11988,13 +11996,9 @@ impl SocketFile {
                         None => self.rawv6_send_hdrinc(buf, dest, local_addr, &ipc),
                     };
                 }
-                if protocol == IPPROTO_ICMPV6 && buf.len() < 4 {
-                    // `rawv6_probe_proto_opt` reads the type and the code,
-                    // `rawv6_push_pending_frames` puts the checksum behind them.
-                    return SocketOpResult::Err(match buf.len() {
-                        0 | 1 => SockError::Stack(errno::EFAULT as i32),
-                        _ => SockError::InvalidArg,
-                    });
+                if protocol == IPPROTO_ICMPV6 && buf.len() < 2 {
+                    // `rawv6_probe_proto_opt` reads the type and the code.
+                    return SocketOpResult::Err(SockError::Stack(errno::EFAULT as i32));
                 }
                 // `sock_alloc_send_pskb`.
                 if let Some(error) = self.take_pending_error() {
@@ -12002,6 +12006,11 @@ impl SocketFile {
                 }
                 let mut options = self.options.lock().clone();
                 ipc.apply(&mut options);
+                // `rawv6_push_pending_frames`.
+                let checksum = self.raw6_checksum(&options);
+                if checksum.is_some_and(|at| at + 1 >= buf.len()) {
+                    return SocketOpResult::Err(SockError::InvalidArg);
+                }
                 let local_addr = ipc.source.unwrap_or(local_addr);
                 let first_hop = ipc.headers.first_hop(&dest.0);
                 let multicast = sockopt::is_multicast_v6(&first_hop);
@@ -12023,10 +12032,6 @@ impl SocketFile {
                     // No IPv6 header has room for it.
                     return SocketOpResult::Err(SockError::InvalidArg);
                 };
-                let checksum = self.raw6_checksum(&options);
-                if checksum.is_some_and(|at| at + 1 >= buf.len()) {
-                    return SocketOpResult::Err(SockError::InvalidArg);
-                }
                 let summed = |source: [u8; 16], body: &[u8]| {
                     checksum.map(|at| {
                         let ends = (source, dest.0);
@@ -12129,7 +12134,7 @@ impl SocketFile {
                     hop_limit,
                     self.send_priority(),
                     narf_net::ipv6_stack::Icmp6TxOpts {
-                        protocol: (protocol != IPPROTO_ICMPV6).then_some(next_header),
+                        protocol: Some(next_header),
                         ..narf_net::ipv6_stack::Icmp6TxOpts::of_socket(
                             options.ipv6_dontfrag,
                             options.ipv6_mtu_discover,
@@ -13036,6 +13041,7 @@ impl SocketFile {
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
                         child.take_from_syn(child_id);
                         child.inherit_tstamp(self);
+                        child.inherit_cgroup(self);
                         child.charge_accepted();
                         child.apply_tcp_options_to_tcb(child_id);
                         #[cfg(feature = "container")]
@@ -13262,6 +13268,7 @@ impl SocketFile {
             }
             ConnectStatus::Failed(e) => {
                 self.inet_connecting.store(false, Ordering::Release);
+                self.keep_mss(narf_net::tcp::dst::mss_cache(id));
                 {
                     let mut state = self.state.lock();
                     if matches!(
@@ -13494,6 +13501,7 @@ impl SocketFile {
                 drop(state);
                 // The peer gets the RST.
                 if let Some(end) = &tx.writer {
+                    self.keep_mss(Some(end.mss()));
                     end.close(true, None, 0);
                 }
                 Self::psock_loopback_fin(&rx, &tx, true);
@@ -13503,6 +13511,7 @@ impl SocketFile {
                 let id = *tcb_id;
                 *state = self.tcp_closed_state();
                 drop(state);
+                self.keep_mss(narf_net::tcp::dst::mss_cache(id));
                 if narf_net::tcp::core::disconnect_is_an_error(id) {
                     self.set_pending_error(SockError::Stack(errno::ECONNRESET as i32));
                 }
@@ -14476,6 +14485,7 @@ impl SocketFile {
                         child.set_device_option(narf_net::tcp::core::bound_device(child_id));
                         child.take_from_syn(child_id);
                         child.inherit_tstamp(self);
+                        child.inherit_cgroup(self);
                         child.charge_accepted();
                         child.apply_tcp_options_to_tcb(child_id);
                         #[cfg(feature = "container")]

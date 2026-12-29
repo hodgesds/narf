@@ -194,6 +194,7 @@ impl SocketFile {
                 .unwrap_or_else(|_| narf_lib::sysctl::ipv6::hop_limit(ns, "lo")),
             traffic_class: options.ext.ipv6_tclass as u8,
             headers: &ipc.headers,
+            checksum: self.raw6_checksum(options),
         };
         let tstamp = TxReq::ip_append(&self.tstamp, &self.send_sockc());
         if let Err(error) = way.send(ns, buf) {

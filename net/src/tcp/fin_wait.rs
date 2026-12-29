@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 // Related Linux source: net/ipv4/tcp_input.c (tcp_rcv_state_process, tcp_fin),
 // net/ipv4/tcp.c (__tcp_close), net/ipv4/tcp_timer.c (tcp_keepalive_timer),
-// include/net/tcp.h (tcp_fin_time) of v6.17.
+// include/net/tcp.h (tcp_fin_time) of v7.4.
 
 //! A connection that has sent its FIN, and what it does with what still comes.
 //!

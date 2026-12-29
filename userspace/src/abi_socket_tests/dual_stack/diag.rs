@@ -383,8 +383,8 @@ fn smoke_abi_sock_diag_tells_what_is_asked() -> TestResult {
             return Err("the answer does not have the cookie of the socket");
         }
         let mut told = attributes(&answer[0]);
-        // INET_DIAG_MARK, for who may know it.
-        told.retain(|(kind, _)| *kind != 15);
+        // INET_DIAG_MARK, for who may know it, and INET_DIAG_CGROUP_ID.
+        told.retain(|(kind, _)| !matches!(kind, 15 | 21));
         let expected = [
             // SEND_SHUTDOWN.
             (8, Vec::from([2])),
@@ -401,7 +401,7 @@ fn smoke_abi_sock_diag_tells_what_is_asked() -> TestResult {
             return Err("the attributes are not those that were asked for");
         }
         let few = one(0, NO_COOKIE).map(|answer| attributes(&answer[0]).len());
-        if !matches!(few, Ok(2 | 3)) {
+        if !matches!(few, Ok(2..=4)) {
             return Err("an answer has attributes that were not asked for");
         }
         let mut other = cookie;
@@ -440,4 +440,136 @@ fn smoke_abi_sock_diag_tells_what_is_asked() -> TestResult {
 kernel_test_in!(
     "syscall_abi/dual-stack",
     smoke_abi_sock_diag_tells_what_is_asked
+);
+
+/// `bbr_get_info`, `tcp_compute_delivery_rate`: an end of a connection within the host that
+/// has chosen BBR tells its figures, and TCP_INFO how fast it delivered.
+fn smoke_abi_sock_diag_tells_rates_within_the_host() -> TestResult {
+    const PORT: u16 = 46_278;
+    const TCP_INFO: u64 = 11;
+    const TCP_CONGESTION: u64 = 13;
+    const INET_DIAG_BBRINFO: u16 = 16;
+    const DELIVERY_RATE: usize = 160;
+    with_setup(|| {
+        let listener = listening(At::Inet(LOOP4), PORT)?;
+        let client = socket_for(At::Inet(LOOP4), SOCK_STREAM)?;
+        if connect_at(client, At::Inet(LOOP4), PORT) != Some(0) {
+            return Err("connect failed");
+        }
+        let (server, _) = accept(listener)?;
+        let figures = || -> Result<Option<usize>, &'static str> {
+            let asked = Asked {
+                // INET_DIAG_VEGASINFO.
+                ext: 1 << 2,
+                states: u32::MAX,
+                id: &ports(0, PORT),
+                cookie: NO_COOKIE,
+                filter: &[],
+            };
+            let found = answers(AF_INET, NLM_F_DUMP, &asked).map_err(|_| "a dump failed")?;
+            let [client] = &found[..] else {
+                return Err("the connecting end is not listed once");
+            };
+            let mut told = attributes(client).into_iter();
+            Ok(told.find_map(|(kind, data)| (kind == INET_DIAG_BBRINFO).then_some(data.len())))
+        };
+        let choose = |name: &[u8]| sockopt_set(client, IPPROTO_TCP, TCP_CONGESTION, name);
+        if choose(b"cubic")? != 0 || figures()?.is_some() {
+            return Err("CUBIC has figures of BBR");
+        }
+        if choose(b"bbr")? != 0 || figures()? != Some(20) {
+            return Err("BBR has no figures within the host");
+        }
+        if send(client, b"narf") != Some(4) {
+            return Err("send failed");
+        }
+        let mut info = [0u8; 248];
+        let (_, len) = sockopt_get(client, IPPROTO_TCP, TCP_INFO, &mut info)?;
+        let rate = &info[DELIVERY_RATE..DELIVERY_RATE + 8];
+        if (len as usize) < DELIVERY_RATE + 8 || rate == [0; 8] {
+            return Err("TCP_INFO has no delivery rate");
+        }
+        sockopt_close(&[server, client, listener]);
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/dual-stack",
+    smoke_abi_sock_diag_tells_rates_within_the_host
+);
+
+/// `cgroup_sk_alloc`, `cgroup_sk_clone`: INET_DIAG_CGROUP_ID is the cgroup that the maker of
+/// the socket was in, for an accepted one that of its listener, and a filter may ask for it.
+#[cfg(feature = "cgroup")]
+fn smoke_abi_sock_diag_tells_the_cgroup() -> TestResult {
+    use narf_filesystem::cgroupfs::{attach_by_path, cgroup_by_path, task_exited};
+    const PORT: u16 = 46_276;
+    const DIR: &[u8] = b"/sys/fs/cgroup/t_sockcg\0";
+    const INET_DIAG_CGROUP_ID: u16 = 21;
+    const INET_DIAG_BC_CGROUP_COND: u8 = 13;
+    with_setup(|| {
+        task_exited(FAKE_TASK);
+        let _ = call_rmdir(DIR.as_ptr() as u64);
+        if call_mkdir(DIR.as_ptr() as u64, 0o755) != Some(0) {
+            return Err("mkdir of the test cgroup failed");
+        }
+        let outcome = (|| {
+            let id_of = |path: &str| {
+                let cgroup = cgroup_by_path(path).ok_or("a cgroup is gone")?;
+                Ok::<_, &'static str>(cgroup.cgroup_id())
+            };
+            let (ours, root) = (id_of("/t_sockcg")?, id_of("/")?);
+            let moved = |path: &str| attach_by_path(path, FAKE_TASK).map_err(|_| "a move failed");
+            moved("/t_sockcg")?;
+            let listener = listening(At::Inet(LOOP4), PORT)?;
+            moved("/")?;
+            let client = socket_for(At::Inet(LOOP4), SOCK_STREAM)?;
+            if connect_at(client, At::Inet(LOOP4), PORT) != Some(0) {
+                return Err("connect failed");
+            }
+            let (server, _) = accept(listener)?;
+            // The states of the sockets with these ports, which are in the cgroup `id`.
+            let within = |id: u64, ports: [u8; 4]| {
+                let mut filter = Vec::from([INET_DIAG_BC_CGROUP_COND, 12, 0, 0]);
+                filter[2..].copy_from_slice(&16u16.to_ne_bytes());
+                filter.extend_from_slice(&id.to_ne_bytes());
+                let asked = Asked {
+                    ext: 0,
+                    states: u32::MAX,
+                    id: &ports,
+                    cookie: NO_COOKIE,
+                    filter: &filter,
+                };
+                let found = answers(AF_INET, NLM_F_DUMP, &asked).map_err(|_| "a dump failed")?;
+                let told = Vec::from(id.to_ne_bytes());
+                let is_told = |message: &Vec<u8>| {
+                    attributes(message).contains(&(INET_DIAG_CGROUP_ID, told.clone()))
+                };
+                if !found.iter().all(is_told) {
+                    return Err("a socket does not tell the cgroup that it was found by");
+                }
+                let mut states: Vec<u8> = found.iter().map(|one| read(one).state).collect();
+                states.sort_unstable();
+                Ok(states)
+            };
+            if within(ours, ports(PORT, 0))? != [ESTABLISHED, LISTEN] {
+                return Err("a listener or its connection is not in the cgroup of its maker");
+            }
+            if within(root, ports(0, PORT))? != [ESTABLISHED]
+                || !within(ours, ports(0, PORT))?.is_empty()
+            {
+                return Err("a socket is not in the cgroup its maker moved to before");
+            }
+            sockopt_close(&[server, client, listener]);
+            Ok(())
+        })();
+        task_exited(FAKE_TASK);
+        let _ = call_rmdir(DIR.as_ptr() as u64);
+        outcome
+    })
+}
+#[cfg(feature = "cgroup")]
+kernel_test_in!(
+    "syscall_abi/dual-stack",
+    smoke_abi_sock_diag_tells_the_cgroup
 );

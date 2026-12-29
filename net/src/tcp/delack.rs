@@ -5,7 +5,7 @@
 // tcp_enter_quickack_mode, __tcp_ack_snd_check), net/ipv4/tcp_output.c
 // (tcp_event_data_sent, tcp_event_ack_sent, tcp_send_delayed_ack), net/ipv4/tcp_timer.c
 // (tcp_delack_timer_handler), net/ipv4/tcp.c (__tcp_cleanup_rbuf,
-// __tcp_sock_set_quickack), include/net/inet_connection_sock.h (icsk_ack) of v6.17.
+// __tcp_sock_set_quickack), include/net/inet_connection_sock.h (icsk_ack) of v7.4.
 
 //! When what arrived is acknowledged (`icsk_ack`).
 //!
@@ -171,7 +171,7 @@ pub(super) fn data_received(t: &mut Tcb, hdr: &TcpHeader, len: u32) {
         if gap <= ATO_MIN_NS / 2 {
             t.ack.ato_ns = t.ack.ato_ns / 2 + ATO_MIN_NS / 2;
         } else if gap < t.ack.ato_ns {
-            t.ack.ato_ns = (t.ack.ato_ns / 2 + gap).min(rto);
+            t.ack.ato_ns = (t.ack.ato_ns / 2 + gap).min(rto).min(DELACK_MAX_NS);
         } else if gap > rto {
             // "Too long gap. Apparently sender failed to restart window, so that we
             // will send ACKs quickly."
@@ -342,7 +342,8 @@ pub(super) fn tick(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
                 t.ack.ato_ns = ATO_MIN_NS;
             } else {
                 // "Delayed ACK missed: inflate ATO."
-                t.ack.ato_ns = (t.ack.ato_ns * 2).min(t.rtt.current_rto());
+                let most = t.rtt.current_rto().min(DELACK_MAX_NS);
+                t.ack.ato_ns = (t.ack.ato_ns * 2).min(most);
             }
             mib::count(&t, Mib::DelayedAcks, 1);
         }
@@ -396,4 +397,44 @@ pub fn __in_use(t: &mut Tcb) {
     };
     t.quickack_left = 0;
     t.last_data_cycles = narf_time::now_cycles();
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests {
+    use narf_kernel_test::{kernel_test_in, kt_assert_eq, TestResult};
+
+    use super::super::core::{__install_test_tcb, __with_tcb_mut, remove_tcb};
+    use super::*;
+
+    /// `tcp_event_data_recv`: an ACK waits for no longer than `TCP_DELACK_MAX`, however long
+    /// the timeout is and data stayed away.
+    fn an_ack_waits_for_delack_max_at_most() -> TestResult {
+        const MS: u64 = 1_000_000;
+        let (here, there) = ([10, 0, 133, 1], [10, 0, 133, 2]);
+        let id = __install_test_tcb(here, 40_410, there, 80, TcpState::Established);
+        let waits = __with_tcb_mut(id, |t| {
+            t.rtt.rto_ns = 3000 * MS;
+            t.ack.ato_ns = 390 * MS;
+            let before = narf_time::ns_to_cycles(300 * MS);
+            t.last_data_cycles = narf_time::now_cycles().wrapping_sub(before);
+            let hdr = TcpHeader {
+                src_port: 80,
+                dst_port: 40_410,
+                sequence: t.rcv_nxt,
+                acknowledgement: t.snd_una,
+                header_len: 20,
+                flags: crate::pkt_tcp::FLAG_ACK,
+                window: 1000,
+                checksum: 0,
+                urgent_ptr: 0,
+                options: alloc::vec::Vec::new(),
+            };
+            data_received(t, &hdr, 100);
+            t.ack.ato_ns
+        });
+        remove_tcb(id);
+        kt_assert_eq!(waits, Some(DELACK_MAX_NS));
+        TestResult::Pass
+    }
+    kernel_test_in!("net/tcp/delack", an_ack_waits_for_delack_max_at_most);
 }

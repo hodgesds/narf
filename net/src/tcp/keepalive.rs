@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 // Related Linux source: net/ipv4/tcp_timer.c (tcp_keepalive_timer, tcp_set_keepalive),
 // net/ipv4/tcp.c (tcp_sock_set_keepidle_locked), include/net/tcp.h
-// (keepalive_time_elapsed) of v6.17.
+// (keepalive_time_elapsed) of v7.4.
 
 //! `SO_KEEPALIVE`: whether a peer that has been quiet for long is still there.
 //!

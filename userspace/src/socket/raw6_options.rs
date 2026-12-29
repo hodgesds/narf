@@ -60,12 +60,8 @@ impl SocketFile {
         set.unwrap_or(self.protocol == IPPROTO_RAW)
     }
 
-    /// `raw6_sk(sk)->offset` if there is a checksum. That of ICMPv6 is with the network
-    /// stack.
+    /// `raw6_sk(sk)->offset` if there is a checksum.
     pub(super) fn raw6_checksum(&self, options: &SockOptions) -> Option<usize> {
-        if self.protocol == IPPROTO_ICMPV6 {
-            return None;
-        }
         usize::try_from(self.raw6_offset(options)).ok()
     }
 
@@ -94,10 +90,26 @@ impl SocketFile {
                 return invalid;
             }
             IPV6_CHECKSUM if value > 0 && value & 1 != 0 => return invalid,
-            IPV6_CHECKSUM => options.ext.ipv6_checksum = Some(value.max(-1)),
+            IPV6_CHECKSUM => {
+                options.ext.ipv6_checksum = Some(value.max(-1));
+                drop(options);
+                self.icmp6_tell_checks(value >= 0);
+            }
             _ => return SocketOpResult::Err(SockError::NoProtoOpt),
         }
         SocketOpResult::Ok(0)
+    }
+
+    /// The network stack gives ICMPv6 messages to the sockets, those with a wrong checksum
+    /// too unless this one `checks` it.
+    fn icmp6_tell_checks(&self, checks: bool) {
+        let id = match &*self.state.lock() {
+            SocketState::Inet6Raw { icmp6_sock_id, .. } => *icmp6_sock_id,
+            _ => None,
+        };
+        if let Some(id) = id {
+            narf_net::ipv6::icmp6_sock::set_checks(id, checks);
+        }
     }
 
     /// `do_rawv6_getsockopt`.

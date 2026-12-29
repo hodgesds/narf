@@ -80,6 +80,7 @@ fn traits(socket: &SocketFile) -> (u32, DiagTraits) {
     let traits = DiagTraits {
         port_named,
         mark: options.ext.mark,
+        cgroup: socket.cgroup_id(),
     };
     (options.bindtodevice_index, traits)
 }

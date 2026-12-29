@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/tcp_metrics.c (tcp_metrics_nl_family),
-// include/uapi/linux/tcp_metrics.h of v6.17.
+// include/uapi/linux/tcp_metrics.h of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! The generic netlink family `tcp_metrics`, with which `ip tcp_metrics` shows and

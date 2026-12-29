@@ -75,3 +75,74 @@ fn smoke_tcp_e2e_unread_data_outlives_time_wait() -> TestResult {
     finish(unread_data_stays())
 }
 kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_unread_data_outlives_time_wait);
+
+fn segment_size_stays() -> Result<(), &'static str> {
+    use crate::tcp::core::{close_linger, getsockopt_int, setsockopt_int, TCP_MAXSEG};
+    reset();
+    let c = open()?;
+    settle();
+    let shown = || getsockopt_int(c.client, TCP_MAXSEG).map_err(|()| "TCP_MAXSEG failed");
+    let mss = shown()?;
+    if mss <= 536 {
+        return Err("the connection has no segment size of its own");
+    }
+    close_linger(c.server, true).map_err(|()| "server close failed")?;
+    settle();
+    if state_of(c.client) != Some(TcpState::Closed) || shown()? != mss {
+        return Err("the segment size is another once the connection is over");
+    }
+    setsockopt_int(c.client, TCP_MAXSEG, 1000).map_err(|_| "TCP_MAXSEG was refused")?;
+    if shown()? != 1000 {
+        return Err("what was asked for does not go first without a connection");
+    }
+    let _ = close(c.client);
+    Ok(())
+}
+
+/// `do_tcp_getsockopt`: `mss_cache` stays after a connection is over.
+fn smoke_tcp_e2e_maxseg_outlives_the_connection() -> TestResult {
+    finish(segment_size_stays())
+}
+kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_maxseg_outlives_the_connection);
+
+fn counts_what_passes() -> Result<(), &'static str> {
+    use crate::tcp::traffic::info;
+    reset();
+    let c = open()?;
+    settle();
+    expect(send_errno(c.client, b"count"), Ok(5), "client data")?;
+    settle();
+    let (Some(client), Some(server)) = (info(c.client), info(c.server)) else {
+        return Err("a connection has no counts");
+    };
+    // The SYN, the ACK of the SYN-ACK and the data. A listener took the SYN and sent the
+    // SYN-ACK, which counts for the request.
+    if (client.segs_out, client.data_segs_out, client.bytes_sent) != (3, 1, 5) {
+        return Err("the sender does not count what it sent");
+    }
+    if (
+        server.data_segs_in,
+        server.bytes_received,
+        server.bytes_sent,
+    ) != (1, 5, 0)
+    {
+        return Err("the receiver does not count what came in");
+    }
+    if client.bytes_received != 0 || client.bytes_retrans != 0 || client.min_rtt_us == u32::MAX {
+        return Err("the sender counts what did not happen, or has no round trip");
+    }
+    if client.delivery_rate == 0 || server.waited_us != [0; 3] {
+        return Err("the sender has no delivery rate, or the receiver was busy");
+    }
+    if server.segs_in < 3 || client.segs_in < 2 {
+        return Err("segments that came in are missing");
+    }
+    let _ = (close(c.client), close(c.server));
+    Ok(())
+}
+
+/// `tcp_get_info`: the segments and bytes that each end of a connection sent and received.
+fn smoke_tcp_e2e_info_counts_what_passes() -> TestResult {
+    finish(counts_what_passes())
+}
+kernel_test_in!("net/tcp_e2e", smoke_tcp_e2e_info_counts_what_passes);

@@ -2599,8 +2599,30 @@ fn smoke_abi_socket_tcp_info_linux_layout() -> TestResult {
         if r != Some(0) || len != 288 || info[0] != 0x07 {
             return Err("fresh TCP_INFO must report TCP_CLOSE in full Linux layout");
         }
-        if info[1..].iter().any(|&byte| byte != 0) {
-            return Err("unsupported fresh TCP_INFO metrics must be zero");
+        // `tcp_init_sock`: the timeout, segment size, variance, threshold, window,
+        // reordering and shortest round trip that a connection begins with.
+        let word = |info: &[u8; 288], at: usize| {
+            u32::from_ne_bytes([info[at], info[at + 1], info[at + 2], info[at + 3]])
+        };
+        let start = [8, 16, 72, 76, 80, 88, 148].map(|at| word(&info, at));
+        if start != [1_000_000, 536, 250_000, 0x7fff_ffff, 10, 3, u32::MAX] {
+            return Err("a fresh socket does not show what its connection begins with");
+        }
+        // Nothing limits the pacing, and the program is what limits the rate.
+        if info[7] != 1 || info[104..120].iter().any(|&byte| byte != 0xff) {
+            return Err("a fresh socket has a pacing rate");
+        }
+        if info[24..72]
+            .iter()
+            .chain(&info[120..148])
+            .any(|&byte| byte != 0)
+        {
+            return Err("a fresh socket has counted something");
+        }
+        let (r, _) = getsockopt(listener, IPPROTO_TCP, TCP_INFO, &mut info);
+        let start = [8, 16, 72, 76, 80, 88, 148].map(|at| word(&info, at));
+        if r != Some(0) || start != [0, 0, 0, 0, 10, 3, 0] {
+            return Err("a listener shows more than its window and reordering");
         }
         let mut short = [0u8; 8];
         let (r, len) = getsockopt(listener, IPPROTO_TCP, TCP_INFO, &mut short);

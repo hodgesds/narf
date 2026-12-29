@@ -102,6 +102,7 @@ fn smoke_abi_tcp_sysctl_ranges() -> TestResult {
         ("ipv4/tcp_pacing_ss_ratio", (0, 1000)),
         ("ipv4/tcp_pacing_ca_ratio", (0, 1000)),
         ("ipv4/tcp_min_rtt_wlen", (0, 86_400)),
+        ("ipv4/tcp_rcvbuf_low_rtt", (0, INT.1)),
         ("ipv4/tcp_early_retrans", (0, 4)),
         ("ipv4/tcp_syn_retries", (1, 127)),
         ("ipv4/tcp_syn_linear_timeouts", (0, 127)),

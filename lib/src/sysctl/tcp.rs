@@ -339,6 +339,9 @@ tunables! {
     /// `tcp_moderate_rcvbuf`: not 0, the receive buffer grows with what the
     /// application reads in a round trip.
     moderate_rcvbuf = 1;
+    /// `tcp_rcvbuf_low_rtt`: it grows more slowly where the round trip is shorter than so
+    /// many microseconds.
+    rcvbuf_low_rtt = 1000;
     /// `tcp_no_metrics_save`: not 0, what a connection found out about the path to its
     /// peer is not kept for the next one.
     no_metrics_save = 0;

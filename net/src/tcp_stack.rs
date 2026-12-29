@@ -757,6 +757,7 @@ fn dispatch_l3_proto(
         return;
     };
     eth.ethertype = protocol;
+    let _link = crate::reuseport::received::frame(&eth);
     match protocol {
         ETHERTYPE_ARP => handle_arp_input(body, net_ns_id, iface_name, Some(eth.dst)),
         ETHERTYPE_IPV4 => {
@@ -1299,6 +1300,8 @@ fn local_deliver_finish(
         let headers = crate::rx_headers::RxHeaders::of_ipv4(frag_max_size as u32);
         crate::rx_headers::RxHeadersScope::enter(headers)
     });
+    let ihl = usize::from(body[0] & 0xf) * 4;
+    let _received = crate::reuseport::received::packet(body, ihl, ip.protocol);
     // Linux raw_local_deliver runs before the transport validates its
     // header. UDP datagram sockets still receive through handle_udp.
     let whole = &body[..usize::from(ip.total_len)];

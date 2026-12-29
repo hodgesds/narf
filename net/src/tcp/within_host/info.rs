@@ -13,11 +13,12 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
+use super::rate::{Clock, Rate};
 use super::{End, DELACK_NS, MS, RTO_NS};
 use crate::tcp::core::TcpInfoSnapshot;
 
 /// `TCP_INIT_CWND`.
-const INIT_CWND: u32 = 10;
+pub(super) const INIT_CWND: u32 = 10;
 /// `TCP_INFINITE_SSTHRESH`.
 const INFINITE_SSTHRESH: u32 = 0x7fff_ffff;
 
@@ -33,6 +34,11 @@ pub(super) struct Traffic {
     pub(super) sent_ns: AtomicU64,
     /// `rcv_tstamp`: when it had an ACK last.
     pub(super) acked_ns: AtomicU64,
+    pub(super) rate: Rate,
+    /// `TCP_CHRONO_BUSY`: it has data that is not sent or not acknowledged.
+    pub(super) busy: Clock,
+    /// `TCP_CHRONO_RWND_LIMITED`: the other side has no room for that.
+    pub(super) no_room: Clock,
 }
 
 /// `struct tcp_info` of an end, but for what the socket layer knows: the state and what
@@ -54,6 +60,11 @@ pub struct Info {
     pub data_segs_in: u32,
     pub min_rtt_us: u32,
     pub delivered: u32,
+    /// Bytes a second, and whether the program sent less than could go.
+    pub delivery_rate: u64,
+    pub is_app_limited: bool,
+    pub busy_us: u64,
+    pub rwnd_limited_us: u64,
 }
 
 impl End {
@@ -124,11 +135,13 @@ impl End {
             last_data_recv_ms: since(received.max(connected)),
             last_ack_recv_ms: since(own.acked_ns.load(Relaxed).max(connected)),
             // `tcp_update_pacing_rate` in slow start.
-            pacing_rate: u64::from(mss)
-                * 10_000
-                * u64::from(connection.ctl.pacing_ss_ratio.unsigned())
-                * u64::from(INIT_CWND.max(on_the_way))
-                / u64::from(rtt.max(1)),
+            pacing_rate: own.rate.paced().unwrap_or_else(|| {
+                u64::from(mss)
+                    * 10_000
+                    * u64::from(connection.ctl.pacing_ss_ratio.unsigned())
+                    * u64::from(INIT_CWND.max(on_the_way))
+                    / u64::from(rtt.max(1))
+            }),
             bytes_acked: syn + sent.saturating_sub(u64::from(unacked)) + fins[0],
             bytes_received: theirs.bytes_sent.load(Relaxed) + fins[1],
             bytes_sent: sent,
@@ -138,6 +151,10 @@ impl End {
             data_segs_in: own.data_segs_in.load(Relaxed),
             min_rtt_us: rtt,
             delivered: (1 + data_segs_out).saturating_sub(on_the_way),
+            delivery_rate: own.rate.of(mss),
+            is_app_limited: own.rate.is_app_limited(),
+            busy_us: own.busy.us(now),
+            rwnd_limited_us: own.no_room.us(now),
         }
     }
 }
