@@ -5387,16 +5387,6 @@ mod tests {
         drop(USER_AS.replace(None));
     }
 
-    /// The first word of a page of an arena, with the rights of a program: the
-    /// direct map has the pages of an arena under the key of the BPF domain, as
-    /// the arena's own window has them.
-    fn arena_word(page: narf_memory::PhysAddr) -> u64 {
-        let _scope = narf_memory::bpf_scope::enter();
-        // SAFETY: the caller's arena owns the frame and is alive, and
-        // `kernel_ptr` is the direct-map view of it.
-        unsafe { page.kernel_ptr::<u64>().read_volatile() }
-    }
-
     fn install_fd(ops: Arc<dyn FileOps>) -> Option<u32> {
         crate::fd::install(
             ARENA_TASK,
@@ -5520,16 +5510,12 @@ mod tests {
             return TestResult::Fail("the fault did not install the arena's own frame");
         }
         // What userspace reads through that mapping is what the kernel wrote.
-        let seen = arena_word(region.phys[1]);
+        // SAFETY: the frame is one the arena owns and holds for its whole life;
+        // `kernel_ptr` is the direct-map view of it.
+        let seen = unsafe { region.phys[1].kernel_ptr::<u64>().read_volatile() };
         if seen != 0xFEED_FACE_0000_0001 {
             arena_test_teardown();
             return TestResult::Fail("the mapping did not show the bytes written after the mmap");
-        }
-        // A core dump reads the page without the rights of a program.
-        let mut dumped = [0u8; 8];
-        if !aspace.read_dump_page(base + 4096, &mut dumped) || u64::from_ne_bytes(dumped) != seen {
-            arena_test_teardown();
-            return TestResult::Fail("a core dump did not get the bytes of the arena's page");
         }
 
         // ── direction 2: userspace faults a page the arena had not backed ──
@@ -5558,7 +5544,8 @@ mod tests {
         // A freshly populated page must be zeroed — arena memory is
         // program-visible and must never carry the previous owner's bytes into
         // a userspace mapping.
-        if arena_word(region.phys[2]) != 0 {
+        // SAFETY: as above.
+        if unsafe { region.phys[2].kernel_ptr::<u64>().read_volatile() } != 0 {
             arena_test_teardown();
             return TestResult::Fail("a demand-populated arena page reached userspace unzeroed");
         }

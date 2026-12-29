@@ -232,33 +232,15 @@ impl AddressSpace {
         if phys.raw() == 0 || !crate::frame::is_system_ram(phys) {
             return false;
         }
-        let src = PhysAddr::new(phys.raw() + in_page).kernel_ptr::<u8>();
-        if is_pfn_mapping(region.perms) {
-            // The page is its file's own. One of a BPF map or arena has the key
-            // of the BPF domain in the direct map too, which only that domain's
-            // scope reaches. `buf` may be in a domain that the scope shuts out,
-            // so the bytes go by the stack. The region lock keeps this CPU.
-            let mut part = [0u8; 256];
-            for (index, out) in buf.chunks_mut(part.len()).enumerate() {
-                {
-                    let _scope = crate::bpf_scope::enter();
-                    // SAFETY: as below, `index` parts into the bytes; `out` is
-                    // no longer than `part`.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            src.add(index * part.len()),
-                            part.as_mut_ptr(),
-                            out.len(),
-                        );
-                    }
-                }
-                out.copy_from_slice(&part[..out.len()]);
-            }
-            return true;
-        }
         // SAFETY: the bytes lie within one RAM frame, which the region lock
         // keeps, read through the direct map; `buf` is the caller's own.
-        unsafe { core::ptr::copy_nonoverlapping(src, buf.as_mut_ptr(), buf.len()) };
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                PhysAddr::new(phys.raw() + in_page).kernel_ptr::<u8>(),
+                buf.as_mut_ptr(),
+                buf.len(),
+            );
+        }
         true
     }
 
