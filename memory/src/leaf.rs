@@ -425,13 +425,10 @@ pub unsafe fn lazyfree_take_clean_4kb_range(
         } else {
             verdict(page)
         };
-        match what {
-            LazyFree::Take => {}
-            LazyFree::Keep => {
-                // The MMU ignores the bit, so no translation needs to be forgotten.
-                leaf.fetch_and(!given_up, Ordering::AcqRel);
-                return;
-            }
+        if what == LazyFree::Keep {
+            // The MMU ignores the bit, so no translation needs to be forgotten.
+            leaf.fetch_and(!given_up, Ordering::AcqRel);
+            return;
         }
         let old = PageTableEntry::from_raw(leaf.swap(0, Ordering::AcqRel));
         if old.is_written() {
