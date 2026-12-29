@@ -503,7 +503,6 @@ impl ExecRequest {
                     writable: entry.writable,
                     pat: pat_index,
                     dumpable: true,
-                    dontneed: false,
                 });
             }
             let mut done = 0;
@@ -574,9 +573,6 @@ pub(crate) struct VmMapping {
     pub pat: u8,
     /// DRM_XE_VM_BIND_FLAG_DUMPABLE; copied with every split/replacement.
     pub dumpable: bool,
-    /// Advised DRM_XE_VMA_PURGEABLE_STATE_DONTNEED (`vma->attr.purgeable_state`);
-    /// copied likewise. The object counts the published ones that are not.
-    pub dontneed: bool,
 }
 
 /// Whether `[address, address + size)` is fully covered by writable VM
@@ -1576,7 +1572,6 @@ pub mod tests {
                 writable: true,
                 pat: 0,
                 dumpable: false,
-                dontneed: false,
             }];
             let platform = GtPlatform::Gen12(crate::intel_gpu_gt::Gen12Platform::TigerLake);
             let mut batch =
@@ -1642,7 +1637,6 @@ pub mod tests {
                         writable: true,
                         pat: 0,
                         dumpable: false,
-                        dontneed: false,
                     }],
                     &completion,
                 )
@@ -1750,7 +1744,6 @@ pub mod tests {
                 writable: false,
                 pat: 0,
                 dumpable: false,
-                dontneed: false,
             })
             .collect();
         if ResidentBatch::from_vm(
@@ -1791,7 +1784,6 @@ pub mod tests {
                 writable: true,
                 pat: 0,
                 dumpable: false,
-                dontneed: false,
             };
         // The same memory over and over, and a sparse terabyte.
         let mut mappings: Vec<VmMapping> = (1..=PIECES)

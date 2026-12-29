@@ -69,7 +69,6 @@ pub(crate) fn prepare_vram_clear(
         &[
             VmMapping {
                 dumpable: false,
-                dontneed: false,
                 object: Some(code),
                 va: CODE,
                 offset: 0,
@@ -79,7 +78,6 @@ pub(crate) fn prepare_vram_clear(
             },
             VmMapping {
                 dumpable: false,
-                dontneed: false,
                 object: Some(zero),
                 va: ZERO,
                 offset: 0,
@@ -89,7 +87,6 @@ pub(crate) fn prepare_vram_clear(
             },
             VmMapping {
                 dumpable: false,
-                dontneed: false,
                 object: Some(object),
                 va: TARGET,
                 offset: 0,
@@ -175,7 +172,6 @@ pub(crate) fn prepare_system_ccs_clear(
                 writable: false,
                 pat: PAT_WB,
                 dumpable: false,
-                dontneed: false,
             },
             VmMapping {
                 object: Some(zero),
@@ -185,7 +181,6 @@ pub(crate) fn prepare_system_ccs_clear(
                 writable: false,
                 pat: PAT_WB,
                 dumpable: false,
-                dontneed: false,
             },
             VmMapping {
                 object: Some(object),
@@ -195,7 +190,6 @@ pub(crate) fn prepare_system_ccs_clear(
                 writable: true,
                 pat: PAT_NONE_COMPRESSION,
                 dumpable: false,
-                dontneed: false,
             },
         ],
         Some(CODE),
@@ -248,7 +242,6 @@ pub(crate) fn prepare_smallbar_clear(
                 writable: false,
                 pat: 2,
                 dumpable: false,
-                dontneed: false,
             },
             VmMapping {
                 object: Some(zero),
@@ -258,7 +251,6 @@ pub(crate) fn prepare_smallbar_clear(
                 writable: false,
                 pat: 2,
                 dumpable: false,
-                dontneed: false,
             },
             VmMapping {
                 object: Some(object),
@@ -268,7 +260,6 @@ pub(crate) fn prepare_smallbar_clear(
                 writable: true,
                 pat: 2,
                 dumpable: false,
-                dontneed: false,
             },
         ],
         Some(CODE),

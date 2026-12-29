@@ -59,36 +59,6 @@ impl Drop for HeldRef {
     }
 }
 
-/// The reference that a dma-buf has to its object. An Xe one is needed as long as
-/// that lives, whatever a VM advises (`xe_gem_prime_export`, `xe_dma_buf_release`).
-#[derive(Debug)]
-pub(crate) struct ExportRef(HeldRef);
-
-impl ExportRef {
-    pub(crate) fn new(object: TcbArc<GemObject>) -> Self {
-        if object.xe.load(Ordering::Acquire) {
-            object.willneed_get(&object.backing.lock());
-        }
-        Self(HeldRef::new(object))
-    }
-}
-
-impl Deref for ExportRef {
-    type Target = HeldRef;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl Drop for ExportRef {
-    fn drop(&mut self) {
-        if self.xe.load(Ordering::Acquire) {
-            self.willneed_put(&self.backing.lock());
-        }
-    }
-}
-
 /// An object as the file that serves the faults of a mapping. It lies there at the
 /// offset that it has in the mapped file.
 struct ObjectMapping {

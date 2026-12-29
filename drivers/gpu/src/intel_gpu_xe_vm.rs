@@ -599,7 +599,6 @@ impl Bind {
                 op: 0,
                 mapping: Some(VmMapping {
                     dumpable: flags & 8 != 0,
-                    dontneed: false,
                     object: None,
                     va: address,
                     offset: 0,
@@ -709,7 +708,6 @@ impl Bind {
             op,
             mapping: Some(VmMapping {
                 dumpable: flags & 8 != 0,
-                dontneed: false,
                 object: object_arc,
                 va: address,
                 offset,
@@ -786,23 +784,13 @@ impl State {
     /// Publish a prepared mapping set. Objects it names count as VM-bound
     /// while it is published (Linux xe_bo_is_vm_bound).
     pub fn publish(&mut self, mappings: narf_lib::tcb_arena::TcbVec<VmMapping>) {
-        // The new ones first (`xe_vma_create`, then `xe_vma_destroy`): a part that
-        // stays never looks like the last.
-        for mapping in mappings.iter() {
-            if let Some(object) = &mapping.object {
-                object.vm_bind(mapping.dontneed);
-            }
+        for object in mappings.iter().filter_map(|m| m.object.as_ref()) {
+            object.vm_bind();
         }
-        self.unbind();
+        for object in self.mappings.iter().filter_map(|m| m.object.as_ref()) {
+            object.vm_unbind();
+        }
         self.mappings = mappings;
-    }
-
-    fn unbind(&self) {
-        for mapping in self.mappings.iter() {
-            if let Some(object) = &mapping.object {
-                object.vm_unbind(mapping.dontneed);
-            }
-        }
     }
 
     /// The mapping set `binds` leave; [`Self::prepare_all`] without mirrors.
@@ -867,11 +855,6 @@ impl State {
                 }
                 remove(&mut mappings, bind.address, bind.length);
                 if let Some(mapping) = &bind.mapping {
-                    if let Some(object) = &mapping.object {
-                        // Advice can have come since the bind was read. Counted as
-                        // needed it would undo that.
-                        object.check_purgeable()?;
-                    }
                     mappings.push(mapping.clone());
                 }
                 let end = bind.address + bind.length;
@@ -903,7 +886,9 @@ impl State {
 
 impl Drop for State {
     fn drop(&mut self) {
-        self.unbind();
+        for object in self.mappings.iter().filter_map(|m| m.object.as_ref()) {
+            object.vm_unbind();
+        }
     }
 }
 
@@ -955,7 +940,6 @@ mod tests {
         state.publish(
             [VmMapping {
                 dumpable: false,
-                dontneed: false,
                 object: Some(gem.object(handle).unwrap()),
                 va: 0x10000,
                 offset: 0,
@@ -999,7 +983,6 @@ mod tests {
             op: 0,
             mapping: Some(VmMapping {
                 dumpable: false,
-                dontneed: false,
                 object: None,
                 va: 0x11000,
                 offset: 0,
@@ -1041,7 +1024,6 @@ mod tests {
                 op: 0,
                 mapping: Some(VmMapping {
                     dumpable: false,
-                    dontneed: false,
                     object: None,
                     va: 0x10_0000 + i * 4096,
                     offset: 0,
@@ -1157,7 +1139,6 @@ mod tests {
         state.publish(
             [VmMapping {
                 dumpable: false,
-                dontneed: false,
                 object: Some(gem.object(handle).unwrap()),
                 va: 0x10000,
                 offset: 0,
@@ -1245,7 +1226,6 @@ mod tests {
         let object = GemObject::from_userptr_pins(alloc::vec![pin].into(), true).unwrap();
         let mapping = |writable| VmMapping {
             dumpable: false,
-            dontneed: false,
             object: Some(object.clone()),
             va: 0x10000,
             offset: 0,

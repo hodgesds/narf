@@ -1331,7 +1331,6 @@ fn smoke_xe_madvise_args_split_zap_and_autoreset() -> TestResult {
             writable: true,
             pat: 2,
             dumpable: false,
-            dontneed: false,
         }]
         .into(),
     );
@@ -1626,11 +1625,12 @@ kernel_test_in!(
 );
 
 /// Xe purgeable wiring (`madvise_purgeable` over the i915 shrinker):
-/// DONTNEED of the mapping of an object is that of the object (retained until
-/// the shrinker runs, and while anything but its handle and VMs holds it); a
-/// range that reaches into the mapping advises all of it; WILLNEED cancels
-/// it, and an unbind leaves it; and WILLNEED over a purged object reports
-/// retained=false permanently (`has_purged_bo`).
+/// DONTNEED over a range covering every mapping of an object records
+/// the advice (retained until the shrinker runs, and while anything but
+/// its handle and VMs holds the object); a partial-range
+/// DONTNEED is declined rather than stranding the WILLNEED remainder;
+/// WILLNEED cancels a recorded DONTNEED; and WILLNEED over a purged
+/// object reports retained=false permanently (`has_purged_bo`).
 fn smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged() -> TestResult {
     use crate::intel_gpu_gem::GemState;
     use crate::intel_gpu_xe_vm::{
@@ -1648,7 +1648,6 @@ fn smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged() -> TestResul
         writable: true,
         pat: 2,
         dumpable: false,
-        dontneed: false,
     };
     let advise = |state: &mut _, start, end, value| {
         madvise::apply(
@@ -1689,21 +1688,26 @@ fn smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged() -> TestResul
     drop(object);
     gem.close(handle).unwrap();
 
-    // __drm_gpuvm_sm_map splits no mapping of a buffer for advice.
+    // Partial-range DONTNEED is declined; WILLNEED cancels a recorded
+    // DONTNEED; a later whole-object DONTNEED shrinks after unbind.
     let handle = gem.create(8192, |_, _| Ok(())).unwrap();
     let object = gem.object(handle).unwrap();
     state.publish(alloc::vec![mapping(object.clone(), 0x20_0000, 8192)].into());
     assert_eq!(advise(&mut state, 0x20_0000, 0x20_1000, 1), Ok(true));
-    assert_eq!(state.mappings.len(), 1);
-    assert_eq!(object.check_purgeable(), Err(FsError::Busy));
-    assert_eq!(advise(&mut state, 0x20_1000, 0x20_2000, 0), Ok(true));
-    assert_eq!(object.check_purgeable(), Ok(()));
+    state.publish(narf_lib::tcb_arena::TcbVec::new());
+    drop(object);
+    assert_eq!(gem.fixture_shrink_purgeable(), 0);
+    let object = gem.object(handle).unwrap();
+    assert!(!object.is_purged());
+    state.publish(alloc::vec![mapping(object.clone(), 0x20_0000, 8192)].into());
+    assert_eq!(advise(&mut state, 0x20_0000, 0x20_2000, 1), Ok(true));
+    assert_eq!(advise(&mut state, 0x20_0000, 0x20_2000, 0), Ok(true));
     state.publish(narf_lib::tcb_arena::TcbVec::new());
     drop(object);
     assert_eq!(gem.fixture_shrink_purgeable(), 0);
     let object = gem.object(handle).unwrap();
     state.publish(alloc::vec![mapping(object.clone(), 0x20_0000, 8192)].into());
-    assert_eq!(advise(&mut state, 0x20_1000, 0x20_2000, 1), Ok(true));
+    assert_eq!(advise(&mut state, 0x20_0000, 0x20_2000, 1), Ok(true));
     state.publish(narf_lib::tcb_arena::TcbVec::new());
     drop(object);
     assert_eq!(gem.fixture_shrink_purgeable(), 8192);
@@ -1717,114 +1721,6 @@ fn smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged() -> TestResul
 kernel_test_in!(
     "drivers/gpu/intel_gpu_xe",
     smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged
-);
-
-/// A buffer is DONTNEED once every mapping of it is, in whatever VM, and no dma-buf
-/// of it is left (`xe_bo_willneed_put_locked`). A part of a mapping that stays after
-/// an unbind keeps the advice, and one that goes can be the last that needed the
-/// buffer.
-fn smoke_xe_buffer_is_dontneed_when_all_its_mappings_are() -> TestResult {
-    use crate::intel_gpu_gem::GemState;
-    use crate::intel_gpu_xe_vm::{
-        madvise::{self, Advice, Madvise},
-        Bind, State, Vm,
-    };
-    const ONE: u64 = 0x10_0000;
-    const TWO: u64 = 0x20_0000;
-    const SIZE: u64 = 0x4000;
-    let gem = GemState::new();
-    let handle = gem.create(SIZE, |_, _| Ok(())).unwrap();
-    let object = gem.object(handle).unwrap();
-    object.mark_xe();
-    let mapping = |va| crate::intel_gpu_exec::VmMapping {
-        object: Some(object.clone()),
-        va,
-        offset: 0,
-        length: SIZE,
-        writable: true,
-        pat: 2,
-        dumpable: false,
-        dontneed: false,
-    };
-    let advise = |vm: &Vm, state: &mut State, start, end, value| {
-        let advice = Advice::Purgeable {
-            state: value,
-            retained_ptr: 0,
-        };
-        let request = Madvise {
-            vm_id: 0,
-            start,
-            end,
-            advice,
-        };
-        madvise::apply(vm, state, &request)
-    };
-    let needed = || object.check_purgeable() == Ok(());
-    let vm = Vm::new(false, true, false).unwrap();
-    let other_vm = Vm::new(false, true, false).unwrap();
-    let mut state = narf_scheduler::block_on_spin(vm.state.lock());
-    let mut other = narf_scheduler::block_on_spin(other_vm.state.lock());
-    state.publish(alloc::vec![mapping(ONE), mapping(TWO)].into());
-    other.publish(alloc::vec![mapping(ONE)].into());
-
-    // One of three, then the second, then the one of the other VM.
-    assert_eq!(advise(&vm, &mut state, ONE, ONE + SIZE, 1), Ok(true));
-    assert!(state.mappings[0].dontneed && !state.mappings[1].dontneed && needed());
-    // Again changes nothing.
-    assert_eq!(advise(&vm, &mut state, ONE, ONE + SIZE, 1), Ok(true));
-    assert_eq!(advise(&vm, &mut state, 0, 1 << 40, 1), Ok(true));
-    assert!(needed(), "the other VM needs it");
-    let file = crate::drm_devfs_bridge::intel_dma_buf_file(0xfeeb, object.clone());
-    assert_eq!(advise(&other_vm, &mut other, ONE, ONE + 4096, 1), Ok(true));
-    assert!(needed(), "a dma-buf needs it");
-    drop(file);
-    assert!(!needed());
-    assert_eq!(advise(&vm, &mut state, TWO, TWO + SIZE, 0), Ok(true));
-    assert!(needed());
-
-    // A hole in the middle: both ends of the mapping keep its advice.
-    let unmap = |address, length| {
-        [Bind {
-            object: None,
-            address,
-            length,
-            op: 1,
-            mapping: None,
-            userptr: None,
-            mirror: None,
-            prefetch_region: 0,
-            mirror_vma: None,
-        }]
-    };
-    let left = state.prepare(&unmap(ONE + 4096, 4096)).unwrap();
-    state.publish(left);
-    assert_eq!(state.mappings.len(), 3);
-    assert!(state.mappings[0].dontneed && state.mappings[1].dontneed);
-    assert!(needed());
-    // The only mapping that needs the buffer goes.
-    let left = state.prepare(&unmap(TWO, SIZE)).unwrap();
-    state.publish(left);
-    assert!(!needed());
-    // A new one is refused, also when it was read before the advice.
-    let late = Bind {
-        op: 0,
-        mapping: Some(mapping(TWO)),
-        ..unmap(TWO, SIZE).into_iter().next().unwrap()
-    };
-    assert_eq!(state.prepare(&[late]).err(), Some(FsError::Busy));
-    // The last mappings leave the state as it is.
-    drop(state);
-    drop(other);
-    drop(vm);
-    drop(other_vm);
-    assert!(!object.vm_bound() && !needed());
-    drop(object);
-    assert_eq!(gem.fixture_shrink_purgeable(), SIZE);
-    TestResult::Pass
-}
-kernel_test_in!(
-    "drivers/gpu/intel_gpu_xe",
-    smoke_xe_buffer_is_dontneed_when_all_its_mappings_are
 );
 
 /// xe_bo_shrink of a DONTNEED buffer that a VM maps: it waits for the jobs that
@@ -1850,7 +1746,6 @@ fn smoke_xe_purges_a_buffer_that_a_vm_maps() -> TestResult {
         writable: true,
         pat: 0,
         dumpable: false,
-        dontneed: false,
     };
     let job = |mappings: &[VmMapping], scratch| {
         narf_scheduler::block_on_spin(ResidentBatch::from_user_vm(

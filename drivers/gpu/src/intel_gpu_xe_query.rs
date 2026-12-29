@@ -212,8 +212,7 @@ fn query_wire(
                 8,
                 u64::from(info.device_id) | u64::from(facts.revision) << 16,
             );
-            // On every device.
-            let mut config_flags = crate::intel_gpu_xe_uapi::QUERY_CONFIG_HAS_PURGING_SUPPORT;
+            let mut config_flags = 0;
             if crate::intel_gpu_xe::low_latency_supported(info) {
                 config_flags |= crate::intel_gpu_xe_uapi::QUERY_CONFIG_HAS_LOW_LATENCY;
             }

@@ -22,8 +22,6 @@ pub const OBSERVATION: u32 = iow(D, 0x4b, 32);
 pub const MADVISE: u32 = iow(D, 0x4c, 64);
 pub(crate) const EXEC_QUEUE_LOW_LATENCY_HINT: u32 = 1;
 pub(crate) const QUERY_CONFIG_HAS_LOW_LATENCY: u64 = 1 << 1;
-/// `DRM_XE_QUERY_CONFIG_FLAG_HAS_PURGING_SUPPORT`.
-pub(crate) const QUERY_CONFIG_HAS_PURGING_SUPPORT: u64 = 1 << 5;
 
 pub(crate) fn driver_ioctl(cmd: u32) -> bool {
     matches!(

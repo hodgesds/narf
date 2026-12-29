@@ -120,7 +120,7 @@ fn smoke_xe_low_latency_raw_config_flags_refusals_and_copyout_rollback() -> Test
     let file = RenderFile::new();
     let user = Cpu::new();
     let vm = create_vm(&file, &info, &user);
-    assert_eq!(config_flags(&file, &info, &user), 42);
+    assert_eq!(config_flags(&file, &info, &user), 10);
     let before = arena.live_allocations();
     let writes = w.0.borrow().writes.len();
     for (rows, flags, error) in [

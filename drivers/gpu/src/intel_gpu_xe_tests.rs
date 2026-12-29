@@ -1233,7 +1233,7 @@ fn smoke_xe_vram_placement_queries_mmap_execution_and_reuse() -> TestResult {
         ],
         [bytes as u64, 0, bytes as u64]
     );
-    assert_eq!(u64_at(&xe_query(&file, &info, &user, 2), 16), 43);
+    assert_eq!(u64_at(&xe_query(&file, &info, &user, 2), 16), 11);
     let gt_list = xe_query(&file, &info, &user, 3);
     assert_eq!((u64_at(&gt_list, 24), u64_at(&gt_list, 32)), (2, 1));
     // xe_gem_create_ioctl EINVAL classes.
@@ -1940,7 +1940,7 @@ fn smoke_xe_queries_abi_identity_and_clock_facts() -> TestResult {
             }
             2 => {
                 assert_eq!(u64_at(&reply, 8) & 65535, 0xe20b);
-                assert_eq!(u64_at(&reply, 16), 42);
+                assert_eq!(u64_at(&reply, 16), 10);
                 assert_eq!(
                     u64_at(&reply, 40),
                     if narf_filesystem::caller_capable(23) {
@@ -2490,7 +2490,7 @@ fn smoke_xe3_native_xe_all_skus_ips_engines_private_vm_cancel_and_completion() -
             let config = xe_query(&query_file, &info, &query_user, 2);
             // Low latency and, as on every graphics 20+ part, the
             // NO_COMPRESSION hint; no VRAM/USM.
-            assert_eq!(u64_at(&config, 16), 42);
+            assert_eq!(u64_at(&config, 16), 10);
             assert_eq!(
                 create_placed(&query_file, &info, &query_user, 4096, 1, 2, 1),
                 Err(FsError::InvalidData)

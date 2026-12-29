@@ -36,7 +36,6 @@ fn mapping(
         writable: true,
         pat: 2,
         dumpable: true,
-        dontneed: false,
     }
 }
 fn capture(batch: &ResidentBatch, access: impl FnMut() -> bool) -> Arc<Dump> {
