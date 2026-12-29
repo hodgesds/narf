@@ -227,11 +227,15 @@ pub(crate) async fn configure(device: &USBDevice, endpoint: EndpointConfig) -> b
 
 impl Camera for ModuleCamera {
     fn nodes(&self) -> Option<Vec<usize>> {
-        crate::module_video::nodes_of(self.owner, self.token, self.control)
+        // The next device of the slot is offered with the same token.
+        let there = self.device.is_current();
+        let nodes = || crate::module_video::nodes_of(self.owner, self.token, self.control);
+        there.then(nodes).flatten()
     }
 
     fn controls(&self, node: usize) -> Option<BoundControls> {
-        crate::module_video::bound_controls(node)
+        let own = self.nodes()?.contains(&node);
+        own.then(|| crate::module_video::bound_controls(node))?
     }
 
     async fn open(&self, endpoint: EndpointConfig, len: u32) -> bool {

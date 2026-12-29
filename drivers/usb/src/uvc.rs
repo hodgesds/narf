@@ -2947,7 +2947,8 @@ impl crate::uvc_status::Camera for ListenedCamera {
     }
 
     fn controls(&self, node: usize) -> Option<crate::uvc_status::BoundControls> {
-        bound_controls(uvc_index_for_video_node(node)?)
+        let idx = uvc_index_for_video_node(node).filter(|idx| self.0.contains(idx));
+        bound_controls(idx?)
     }
 
     async fn open(&self, endpoint: crate::xhci::EndpointConfig, len: u32) -> bool {
