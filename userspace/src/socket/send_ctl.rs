@@ -285,20 +285,55 @@ impl SocketFile {
     /// `fl6->flowlabel` before the control messages: `sin6_flowinfo` of `addr`, where a
     /// send names its destination, with IPV6_FLOWINFO_SEND; else that of the connect.
     /// EINVAL for a label that the socket may not have.
-    pub(super) fn flowinfo_to(&self, addr: Option<&SockAddr>) -> Result<u32, SockError> {
+    pub(super) fn flowinfo_to(&self, addr: Option<&SockAddr>) -> Result<Flowinfo, SockError> {
         let Some(addr) = addr else {
-            return Ok(self.options.lock().ext.ipv6_flow_label);
+            let word = self.options.lock().ext.ipv6_flow_label;
+            return Ok(Flowinfo { word, named: false });
         };
         let label = self.label_named_by(addr)?;
         let sends = self.options.lock().ext.ipv6_flowinfo_send;
         let class = flowinfo_of(addr) & !FLOWLABEL_MASK;
-        Ok(if sends { class | label } else { 0 })
+        let word = if sends { class | label } else { 0 };
+        Ok(Flowinfo { word, named: true })
     }
 
     /// `ipcm6_init_sk` and `ip6_datagram_send_ctl`: what this socket and the messages
     /// `cmsg` say for a send over IPv6 that is to leave by device `oif`, 0 for any.
     /// `flowinfo` is that of the destination.
     pub(super) fn ip6_datagram_send_ctl(
+        &self,
+        cmsg: &SendIpCmsg,
+        oif: u32,
+        flowinfo: Flowinfo,
+    ) -> Result<Ipc6, SockError> {
+        let sticky = self.options.lock().ext.ipv6_headers.clone();
+        let mut ipc = self.read_send_ctl6(cmsg, oif, flowinfo.word)?;
+        let label = ipc.headers.flow_label;
+        let has_messages = !cmsg.records.is_empty();
+        // `txopt_get`: the messages give all headers or none.
+        if ipc.headers.is_none() {
+            let sticky = sticky.map_or_else(TxHeaders::default, |headers| (*headers).clone());
+            ipc.headers = TxHeaders {
+                flow_label: label,
+                ..sticky
+            };
+        }
+        // `fl6_sock_lookup` of the label that they or the address name.
+        if label != 0 && (has_messages || flowinfo.named) {
+            let ns = self.net_ns_id();
+            let o = self.options.lock();
+            let held = &o.ext.ipv6_flow_labels;
+            if has_messages && !held.may_use(ns, label) {
+                return Err(SockError::InvalidArg);
+            }
+            ipc.headers = held.merge(label, ipc.headers);
+        }
+        Ok(ipc)
+    }
+
+    /// `ip6_datagram_send_ctl`: what the messages `cmsg` say, besides what the socket
+    /// does, but for its extension headers.
+    pub(super) fn read_send_ctl6(
         &self,
         cmsg: &SendIpCmsg,
         oif: u32,
@@ -318,10 +353,9 @@ impl SocketFile {
         const HOPLIMIT: i32 = IPV6_HOPLIMIT as i32;
         const PKTINFO: i32 = IPV6_PKTINFO as i32;
         const DONTFRAG: i32 = IPV6_DONTFRAG as i32;
-        let (class, dontfrag, sticky) = {
+        let (class, dontfrag) = {
             let o = self.options.lock();
-            let class = o.ext.ipv6_tclass as u8;
-            (class, o.ipv6_dontfrag, o.ext.ipv6_headers.clone())
+            (o.ext.ipv6_tclass as u8, o.ipv6_dontfrag)
         };
         let mut ipc = Ipc6 {
             oif,
@@ -386,22 +420,17 @@ impl SocketFile {
                 _ => return Err(SockError::InvalidArg),
             }
         }
-        // `txopt_get`: the messages give all headers or none.
-        if ipc.headers == TxHeaders::default() {
-            ipc.headers = sticky.map_or_else(TxHeaders::default, |headers| (*headers).clone());
-        }
-        let label = flowinfo & FLOWLABEL_MASK;
-        // `fl6_sock_lookup` of the label that they name.
-        if label != 0 && !cmsg.records.is_empty() {
-            let o = self.options.lock();
-            let held = &o.ext.ipv6_flow_labels;
-            if !held.may_use(self.net_ns_id(), label) {
-                return Err(SockError::InvalidArg);
-            }
-        }
-        ipc.headers.flow_label = label;
+        ipc.headers.flow_label = flowinfo & FLOWLABEL_MASK;
         Ok(ipc)
     }
+}
+
+/// `fl6->flowlabel` of a send before its control messages.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Flowinfo {
+    word: u32,
+    /// The destination names it, not the connect.
+    named: bool,
 }
 
 impl Ipc6 {

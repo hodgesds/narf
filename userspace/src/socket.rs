@@ -86,6 +86,7 @@ mod send_room;
 mod sockmap;
 #[cfg(feature = "kernel-test")]
 mod sockmap_tests;
+pub(crate) use flow_label::FLOW_LABEL_REQUEST_MAX;
 pub(crate) use ktls::{render_tls_stat, TlsPass, TlsRecv};
 pub(crate) mod packet;
 pub(crate) mod pfkey;

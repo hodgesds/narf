@@ -5907,6 +5907,10 @@ References (public-only, all IETF documents):
   `IPV6_FLOWLABEL_MGR` has a socket
   hold labels alone or with a process, a user or all (`flowlabel::Held`), for as long as
   it is open and for their linger time after that; `/proc/net/ip6_flowlabel` lists them.
+  A label may go with the extension headers that the control messages behind its request
+  give, but none for the destination alone: a send with the label has those, and of its own
+  only the ones for the destination (`Held::merge`, `fl6_merge_options`). Others may not use
+  such a label, nor any that they do not have while there is one.
   Without CAP_NET_ADMIN over the host a socket holds 32, one that it has asked for twice
   counting twice, and a network namespace gets no new one once it has 3072 (`ENOBUFS`).
 - `ndp::on_redirect(iface, src_ip, body)` takes a Redirect only from the

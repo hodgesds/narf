@@ -50,7 +50,7 @@ pub(crate) fn sys_socket_setsockopt(ctx: &mut dyn TrapContext) {
         ctx.set_return(ret);
         return;
     }
-    // No NARF-modelled option but one is larger than a page. Linux copies at
+    // Few NARF-modelled options are larger than a page. Linux copies at
     // most the option's own size from optval, so clamp rather than reject a
     // longer buffer.
     let mut val_len = val_len as u32 as usize;
@@ -61,6 +61,9 @@ pub(crate) fn sys_socket_setsockopt(ctx: &mut dyn TrapContext) {
             ctx.set_return(errno_ret(ENOBUFS));
             return;
         }
+    } else if level == crate::socket::IPPROTO_IPV6 && name == crate::socket::IPV6_FLOWLABEL_MGR {
+        // The options of the label are behind the request.
+        val_len = val_len.min(crate::socket::FLOW_LABEL_REQUEST_MAX);
     } else {
         val_len = val_len.min(SETSOCKOPT_MAX_COPY);
     }

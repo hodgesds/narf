@@ -263,6 +263,55 @@ fn labels_are_held_by_sockets() -> TestResult {
 }
 kernel_test_in!("net/ipv6_flowlabel", labels_are_held_by_sockets);
 
+/// `fl_create`, `fl6_merge_options`: a label has the extension headers that it was asked for
+/// with, for the socket that has it, and is not for others.
+fn a_label_goes_with_its_headers() -> TestResult {
+    let header = |byte: u8| Vec::from([0, 0, 1, 4, byte, 0, 0, 0]);
+    with_net(0x7636_01f6, &[], |net| {
+        let caller = Caller::default();
+        let (mut a, b) = (Held::default(), Held::default());
+        let ask = |label: u32| Request {
+            dst: global(0, 2),
+            label,
+            share: 255,
+            flags: 1,
+            ..Request::default()
+        };
+        let for_destination = TxHeaders {
+            dst1: header(1),
+            ..Default::default()
+        };
+        if a.get_with(net, &ask(5), &caller, &for_destination) != Err(22) {
+            return Err("a label goes with a header for the destination alone");
+        }
+        if a.get(net, &ask(5), &caller) != Ok(5) || !b.may_use(net, 7) {
+            return Err("a label for all without headers is not had, or keeps others from theirs");
+        }
+        let own = TxHeaders {
+            flow_label: 6,
+            hop: header(2),
+            dst1: header(1),
+            ..Default::default()
+        };
+        let with = |hop: Vec<u8>| TxHeaders { hop, ..own.clone() };
+        if a.merge(5, own.clone()) != with(Vec::new()) {
+            return Err("a label without headers leaves a socket its own");
+        }
+        let its = TxHeaders {
+            hop: header(3),
+            ..Default::default()
+        };
+        if a.get_with(net, &ask(6), &caller, &its) != Ok(6) || b.may_use(net, 7) {
+            return Err("a label with headers is not had, or is for all");
+        }
+        if a.merge(6, own.clone()) != with(header(3)) || b.merge(6, own.clone()) != own {
+            return Err("a packet has not the headers of its label");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_flowlabel", a_label_goes_with_its_headers);
+
 /// `mem_check`, `fl_sock_at_lease_limit`: a socket has 32 labels, of which each counts as
 /// often as it has asked for it, and a namespace 3072, unless an administrator of the host
 /// asks for more. That leaves the labels of other namespaces alone.

@@ -8,6 +8,7 @@
 
 use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
 use narf_net::ipv6::flowlabel::{self, Caller, Reflect, Request, FLAG_REFLECT, FLAG_REMOTE};
+use narf_net::ipv6::tx_headers::TxHeaders;
 use narf_net::tcp::flow_label::{self as connection, SocketLabel};
 
 use super::{SockAddr, SockError, SockOptions, SocketFile};
@@ -21,6 +22,11 @@ const ENOPROTOOPT: i32 = 92;
 const GET: u8 = 0;
 const PUT: u8 = 1;
 const RENEW: u8 = 2;
+
+/// How long the options of a label may be.
+const OPTIONS_MAX: usize = 64 * 1024;
+/// How much of a request is looked at: one that is as long has too long options.
+pub(crate) const FLOW_LABEL_REQUEST_MAX: usize = Request::LEN + OPTIONS_MAX + 1;
 
 /// `inet6_create`: whether a new socket of namespace `net_ns_id` has the labels of its peers.
 pub(super) fn reflects(net_ns_id: u64) -> bool {
@@ -98,13 +104,22 @@ impl SocketFile {
         }
     }
 
+    /// `fl_create`: the extension headers that are to go with a label, as `messages`, the
+    /// control messages behind its request, say.
+    #[inline(never)]
+    fn flow_label_options(&self, messages: &[u8]) -> Result<TxHeaders, i32> {
+        if messages.len() > OPTIONS_MAX {
+            return Err(EINVAL);
+        }
+        let messages = crate::handlers::ip_messages(messages).map_err(|errno| errno as i32)?;
+        let said = self.read_send_ctl6(&messages, 0, 0);
+        said.map(|ipc| ipc.headers).map_err(SockError::errno)
+    }
+
     /// `ipv6_flowlabel_opt`: set `IPV6_FLOWLABEL_MGR`. Returns the label that a request
     /// which names none is given.
     pub(crate) fn flow_label_set(&self, value: &[u8]) -> Result<Option<u32>, i32> {
         let request = Request::decode(value.first_chunk().ok_or(EINVAL)?);
-        // Behind it the options that go with the label could follow, of which sockets here
-        // send none.
-        const CONTROL_MESSAGE: usize = 16;
         let net_ns_id = self.net_ns_id();
         let reflect = request.flags & FLAG_REFLECT != 0;
         match request.action {
@@ -120,12 +135,11 @@ impl SocketFile {
                 Ok(None)
             }
             GET => {
-                if value.len() >= Request::LEN + CONTROL_MESSAGE {
-                    return Err(EINVAL);
-                }
+                flowlabel::check(net_ns_id, request.label)?;
+                let options = self.flow_label_options(&value[Request::LEN..])?;
                 let caller = self.flow_label_caller();
                 let held = &mut self.options.lock().ext.ipv6_flow_labels;
-                let label = held.get(net_ns_id, &request, &caller)?;
+                let label = held.get_with(net_ns_id, &request, &caller, &options)?;
                 Ok((request.label == 0).then_some(label))
             }
             PUT if reflect => {

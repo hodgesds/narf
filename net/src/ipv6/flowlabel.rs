@@ -13,6 +13,7 @@ use narf_lib::sysctl::ipv6_net::{self as net6, NetKey};
 use narf_lib::tcb_arena::TcbVec;
 use narf_scheduler::narf_time::monotonic_ns;
 
+use super::tx_headers::TxHeaders;
 use crate::ip_output::{get_random_u32, siphash24, OnceKey};
 use crate::per_net::PerNet;
 use crate::tcb_map::TcbMap;
@@ -231,8 +232,32 @@ pub struct Caller {
     pub is_net_admin: bool,
 }
 
+/// `fl->opt`: the extension headers that go with a label, those that every fragment has.
+#[derive(Debug, Default)]
+struct Options {
+    hop: TcbVec<u8>,
+    dst0: TcbVec<u8>,
+    routing: TcbVec<u8>,
+}
+
+impl Options {
+    /// Those of `headers`, which are none for the destination alone.
+    fn of(headers: &TxHeaders) -> Self {
+        let keep = |header: &[u8]| header.iter().copied().collect();
+        Self {
+            hop: keep(&headers.hop),
+            dst0: keep(&headers.dst0),
+            routing: keep(&headers.routing),
+        }
+    }
+
+    fn is_none(&self) -> bool {
+        self.hop.is_empty() && self.dst0.is_empty() && self.routing.is_empty()
+    }
+}
+
 /// `struct ip6_flowlabel`: times are in nanoseconds since the boot.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 struct Lease {
     dst: [u8; 16],
     share: u8,
@@ -242,6 +267,7 @@ struct Lease {
     linger: u64,
     last_use: u64,
     expires: u64,
+    options: Options,
 }
 
 /// `check_linger`: more than [`MAX_LINGER`] is for administrators of the host.
@@ -263,6 +289,7 @@ impl Lease {
             linger: 0,
             last_use: now,
             expires: now,
+            options: Options::default(),
         };
         lease.renew(request, caller, now)?;
         let mapped = request.dst[..10] == [0; 10] && request.dst[10..12] == [0xff; 2];
@@ -286,6 +313,11 @@ impl Lease {
         self.linger = self.linger.max(linger);
         self.expires = self.expires.max(now + expires.max(self.linger));
         Ok(())
+    }
+
+    /// `fl_shared_exclusive`, and one with options is as such: others may not just use it.
+    fn is_for_all(&self) -> bool {
+        self.share == SHARE_ANY && self.options.is_none()
     }
 
     /// Whether who asks for `new` may have the label too.
@@ -349,19 +381,42 @@ impl Drop for Held {
     }
 }
 
+/// Whether a program of namespace `net_ns_id` may ask for `label`.
+pub fn check(net_ns_id: u64, label: u32) -> Result<(), i32> {
+    if label & !MASK != 0 {
+        return Err(EINVAL);
+    }
+    if label & STATELESS != 0 && net6::is_on(net_ns_id, NetKey::FlowlabelStateRanges) {
+        return Err(ERANGE);
+    }
+    Ok(())
+}
+
 impl Held {
-    /// `ipv6_flowlabel_get`: the socket, of namespace `net_ns_id`, has the label that
-    /// `request` names from now on, or a new one that nobody has, if it names none.
+    /// [`Self::get_with`] without options.
     pub fn get(&mut self, net_ns_id: u64, request: &Request, caller: &Caller) -> Result<u32, i32> {
+        self.get_with(net_ns_id, request, caller, &TxHeaders::default())
+    }
+
+    /// `ipv6_flowlabel_get`: the socket, of namespace `net_ns_id`, has the label that
+    /// `request` names from now on, or a new one that nobody has, if it names none. A label
+    /// that nobody had goes with the extension headers `options`, of which there may be none
+    /// for the destination alone.
+    pub fn get_with(
+        &mut self,
+        net_ns_id: u64,
+        request: &Request,
+        caller: &Caller,
+        options: &TxHeaders,
+    ) -> Result<u32, i32> {
         let ranges = net6::is_on(net_ns_id, NetKey::FlowlabelStateRanges);
-        if request.label & !MASK != 0 {
+        check(net_ns_id, request.label)?;
+        if !options.dst1.is_empty() {
             return Err(EINVAL);
         }
-        if ranges && request.label & STATELESS != 0 {
-            return Err(ERANGE);
-        }
         let now = monotonic_ns();
-        let new = Lease::new(request, caller, now)?;
+        let mut new = Lease::new(request, caller, now)?;
+        new.options = Options::of(options);
         self.net_ns_id = net_ns_id;
         let leases = LEASES.of_mut(net_ns_id);
         let mut leases = leases.lock();
@@ -457,7 +512,8 @@ impl Held {
             return Err(ENOENT);
         }
         let leases = LEASES.of(self.net_ns_id);
-        let lease = leases.lock().get(&label).copied().ok_or(ENOENT)?;
+        let leases = leases.lock();
+        let lease = leases.get(&label).ok_or(ENOENT)?;
         Ok(Request {
             dst: lease.dst,
             label,
@@ -481,7 +537,27 @@ impl Held {
             }
             return true;
         }
-        label == 0 || leases.values().all(|lease| lease.share == SHARE_ANY)
+        label == 0 || leases.values().all(Lease::is_for_all)
+    }
+
+    /// `fl6_merge_options`: the extension headers of a packet that the socket sends with
+    /// `label` and would send with `headers`. If the socket has the label, those that go with
+    /// it come in the place of all but the ones for the destination.
+    pub fn merge(&self, label: u32, headers: TxHeaders) -> TxHeaders {
+        if !self.labels.contains(&label) {
+            return headers;
+        }
+        let leases = LEASES.of(self.net_ns_id);
+        let leases = leases.lock();
+        let Some(Lease { options, .. }) = leases.get(&label) else {
+            return headers;
+        };
+        TxHeaders {
+            hop: options.hop.to_vec(),
+            dst0: options.dst0.to_vec(),
+            routing: options.routing.to_vec(),
+            ..headers
+        }
     }
 }
 
