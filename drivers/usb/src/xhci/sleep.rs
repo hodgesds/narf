@@ -64,6 +64,11 @@ const SAVE_MS: u64 = 20;
 const READY_MS: u64 = 10_000;
 /// `xhci_resume`: some controllers take over 55 ms to restore.
 const RESTORE_MS: u64 = 100;
+/// `XHCI_RESET_SHORT_USEC`.
+const RESET_MS: u64 = 250;
+/// How long a shutdown waits for work in progress, and for a reset in progress.
+const LAST_WORK_MS: u64 = 100; // linux: n/a (Linux takes xhci->lock)
+const LAST_RESET_MS: u64 = 1000; // linux: n/a (Linux takes xhci->lock)
 /// `xhci_resume`: how long the controller may take to run again.
 const RUN_MS: u64 = 250;
 /// `XHCI_PORT_POLLING_LFPS_TIME`, and how often it is waited out.
@@ -141,6 +146,8 @@ pub(super) struct Sleep {
     /// This kernel took the controller down to power the machine off. Not set
     /// in a hibernation image, which is taken before.
     powered_off: AtomicBool,
+    /// The system goes down: nobody starts the controller again.
+    retired: AtomicBool,
 }
 
 /// Work in progress on a controller; a suspend waits for its end.
@@ -200,6 +207,7 @@ impl Sleep {
             lost: AtomicBool::new(false),
             check_ports: AtomicBool::new(false),
             powered_off: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         }
     }
 
@@ -269,6 +277,10 @@ impl Sleep {
         if !*shut {
             ring();
         }
+    }
+
+    pub(super) fn retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
     }
 
     pub(super) fn asleep(&self) -> bool {
@@ -362,6 +374,25 @@ pub(super) fn halt<R: Regs>(regs: &R, quirks: Quirks) -> bool {
     };
     regs.write(USBCMD, regs.read(USBCMD) & !op::USBCMD_RS);
     regs.wait(USBSTS, op::USBSTS_HCH, op::USBSTS_HCH, ms)
+}
+
+/// `xhci_shutdown`: the controller stops and signals nothing more. The reset is
+/// for the models that would wake the machine or slow its next boot.
+pub(super) fn shut_down<R: Regs>(regs: &R, quirks: Quirks) {
+    let on = op::USBCMD_RS | op::USBCMD_INTE | op::USBCMD_HSEE | op::USBCMD_EWE;
+    regs.write(USBCMD, regs.read(USBCMD) & !on);
+    let halted = regs.wait(USBSTS, op::USBSTS_HCH, op::USBSTS_HCH, quirks::MAX_HALT_MS);
+    let resets = quirks.spurious_wakeup || quirks.no_u3_at_boot;
+    // A controller that is gone reads as all ones.
+    if !resets || !halted || regs.read(USBSTS) == u32::MAX {
+        return;
+    }
+    regs.write(USBCMD, regs.read(USBCMD) | op::USBCMD_HCRST);
+    // XHCI_INTEL_HOST, which all of them are: no access for 1 ms.
+    let _ = narf_scheduler::responsive_spin_until(|| false, Deadline::after_ms(1));
+    if regs.wait(USBCMD, op::USBCMD_HCRST, 0, RESET_MS) {
+        let _ = regs.wait(USBSTS, op::USBSTS_CNR, 0, RESET_MS);
+    }
 }
 
 /// `xhci_suspend` steps 3 and 4: keep the registers and have the controller
@@ -1084,6 +1115,46 @@ impl Xhci {
             return Err(DevicePmError::DriverError);
         }
         Ok(())
+    }
+
+    /// `usb_hcd_pci_shutdown` with `xhci_pci_shutdown`, before a reboot, a
+    /// power-off or a kexec. The controller does no DMA from here on, and nothing
+    /// uses it again.
+    pub(crate) fn shut_down(&self) {
+        if self.sleep.asleep() {
+            return;
+        }
+        self.sleep.hold();
+        let _ = narf_scheduler::responsive_spin_until(
+            || self.sleep.users.load(Ordering::SeqCst) == HELD,
+            Deadline::after_ms(LAST_WORK_MS),
+        );
+        *self.sleep.doorbells_shut.lock() = true;
+        self.retire();
+        if self.quirks.spurious_reboot {
+            quirks::give_ports_back(&self.function);
+        }
+        shut_down(&self.regs(), self.quirks);
+        self.put_to_sleep();
+        self.function.turn_off(self.quirks.spurious_wakeup);
+    }
+
+    /// Whoever still waits for a transfer may take the end of the controller for
+    /// a fault. It must not start it again. A reset in progress ends first, or
+    /// finds this before it starts the controller.
+    fn retire(&self) {
+        let retired = &self.sleep.retired;
+        let _ = narf_scheduler::responsive_spin_until(
+            || {
+                let slots = self.lock_slots();
+                if slots.is_ok() {
+                    retired.store(true, Ordering::SeqCst);
+                }
+                slots.is_ok()
+            },
+            Deadline::after_ms(LAST_RESET_MS),
+        );
+        retired.store(true, Ordering::SeqCst);
     }
 
     /// The restored hibernation image finds a controller that the boot

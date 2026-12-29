@@ -417,3 +417,64 @@ kernel_test_in!(
     "drivers/usb/legacy-sleep",
     smoke_legacy_companion_keeps_its_port
 );
+
+/// `usb_hcd_pci_shutdown`: the controller is off, and nobody reaches it any more.
+fn smoke_legacy_controllers_shut_down() -> TestResult {
+    use crate::ohci::regs as ohci_regs;
+    use crate::uhci::regs as uhci_regs;
+    const INTERVAL: u32 = 0x2778_2EDF;
+    for kind in [Kind::Ehci, Kind::Ohci, Kind::Uhci] {
+        let Some((c, _window)) = rig(kind) else {
+            return TestResult::Skip("no DMA memory");
+        };
+        match kind {
+            Kind::Ehci => {
+                c.regs.write32(c.op(op_regs::USBCMD), EHCI_COMMAND);
+                c.regs.write32(c.op(op_regs::USBINTR), EHCI_INTERRUPTS);
+                c.regs.write32(c.op(op_regs::CONFIGFLAG), 1);
+                c.write_port(1, RUNNING | PortSc::WAKE_MASK);
+            }
+            Kind::Ohci => c.ohci_write(ohci_regs::HC_FM_INTERVAL, INTERVAL),
+            Kind::Uhci => {
+                c.uhci_run();
+                c.write_port(1, 0x95);
+            }
+        }
+        c.shut_down();
+        if !c.regs.asleep() || !c.sleep.held() {
+            return TestResult::Fail("a controller that is off can still be used");
+        }
+        // The register window is open again to look at the controller.
+        c.regs.asleep.store(false, Ordering::SeqCst);
+        let off = match kind {
+            Kind::Ehci => {
+                let read = |register| c.regs.read32(c.op(register));
+                read(op_regs::USBCMD) & ehci::UsbCmd::RUN_STOP == 0
+                    && read(op_regs::USBINTR) == 0
+                    && read(op_regs::CONFIGFLAG) == 0
+                    // The model keeps the bits that a write would clear.
+                    && c.port_status(1).1 == PortSc::RWC_MASK
+            }
+            Kind::Ohci => {
+                let read = |register: usize| c.regs.read32(register as u64);
+                read(ohci_regs::HC_COMMAND_STATUS) == OHCI_HCR
+                    && read(ohci_regs::HC_INTERRUPT_DISABLE) == u32::MAX
+                    && read(ohci_regs::HC_FM_INTERVAL) == INTERVAL
+            }
+            Kind::Uhci => {
+                let read = |register: usize| c.regs.read16(register as u64);
+                read(uhci_regs::USBCMD) == 0
+                    && read(uhci_regs::USBINTR) == 0
+                    && c.port_status(1).1 == 0
+            }
+        };
+        if !off {
+            return TestResult::Fail("a controller is not off as Linux leaves it");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/legacy-sleep",
+    smoke_legacy_controllers_shut_down
+);

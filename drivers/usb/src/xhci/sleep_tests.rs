@@ -516,3 +516,38 @@ kernel_test_in!(
     "drivers/usb/xhci/sleep",
     smoke_xhci_controller_does_not_sleep_below_a_running_bus
 );
+
+/// `xhci_shutdown`: the controller stops with its interrupts off. Only some models
+/// are reset too, and only once they have stopped.
+fn smoke_xhci_shutdown_stops_the_controller() -> TestResult {
+    let writes = |behaviour, device| {
+        let model = Model::new(behaviour);
+        shut_down(&model, Quirks::of(0x8086, device, 0));
+        model.writes.take()
+    };
+    let stop = (USBCMD, 0);
+    let reset = (USBCMD, op::USBCMD_HCRST);
+    let works = Behaviour::default();
+    // Panther Point is not reset.
+    if writes(works, 0x461e) != [stop] || writes(works, 0x1e31) != [stop] {
+        return TestResult::Fail("the controller did not just stop");
+    }
+    // Lynx Point-LP, Wildcat Point-LP and Tiger Lake.
+    for device in [0x9c31, 0x9cb1, 0xa0ed] {
+        if writes(works, device) != [stop, reset] {
+            return TestResult::Fail("a model that needs the reset did not get it");
+        }
+    }
+    let never_halts = Behaviour {
+        never_halts: true,
+        ..Default::default()
+    };
+    if writes(never_halts, 0x9c31) != [stop] {
+        return TestResult::Fail("a running controller was reset");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/xhci/sleep",
+    smoke_xhci_shutdown_stops_the_controller
+);

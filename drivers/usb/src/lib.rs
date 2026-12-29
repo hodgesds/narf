@@ -50,6 +50,7 @@ pub mod firmware;
 pub mod gadget_cdc_acm;
 mod giveback;
 pub mod hid;
+mod host_shutdown;
 pub mod hub;
 pub mod intr;
 pub mod iso;
@@ -173,7 +174,7 @@ pub fn register_initcalls() {
     // ones here.
     narf_init::register(Stage::PostCore, "usb-bus-pm", || {
         system_sleep::register();
-        usb_port::register_shutdown();
+        host_shutdown::register();
         InitResult::Ok
     });
     // Suspend/resume state replay for the serial classes (#763):

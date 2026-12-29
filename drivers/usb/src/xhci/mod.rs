@@ -1231,6 +1231,9 @@ impl Xhci {
     /// concurrently (submission takes the same reservation and
     /// fails while a recovery holds it).
     fn stop_and_reset_hardware(&self) -> Result<(), XhciError> {
+        if self.sleep.retired() {
+            return Err(XhciError::NotReady);
+        }
         let mmio = &self.mmio;
         let op_off = self.op_off;
 
@@ -1343,6 +1346,9 @@ impl Xhci {
         self.transfer_events.lock().clear();
 
         // Restart.
+        if self.sleep.retired() {
+            return Err(XhciError::NotReady);
+        }
         compiler_fence(Ordering::SeqCst);
         // SAFETY: same.
         unsafe {
