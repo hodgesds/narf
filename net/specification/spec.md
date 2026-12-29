@@ -1594,17 +1594,19 @@ get the hardware address of the IPv6 neighbour (`ip_neigh_gw6`), and their sourc
 is one of another device if the link has none (`inet_select_addr`). `/proc/net/route`
 shows no gateway for such a route. Whoever sends a packet has its next hop as an IPv4
 address, so `route::via6` gives each such router of a namespace a number in the place of
-one, 255.0.0.1 and up, which no host has; the messages, the neighbours and the check for
-silent routers turn it into the router. A request that gives a number in use as an IPv4
-gateway is `ENETUNREACH`. When there are many, numbers that no route and no object has are
-taken back.
+one, 255.0.0.1 and up; the messages, the neighbours and the check for silent routers turn
+it into the router. These addresses, which are reserved, are neither a gateway nor on a
+link (`ENETUNREACH`), whether they stand for a router at that time or not. When there are
+many, numbers that no route and no object has are taken back; a next hop that still has
+one of these has no neighbour.
 
 **Who hears of a change** (`nlmsg_notify`). The messages about the routes, rules, IPv4
 addresses, namespace ids and next hop objects that a request changed have the port of
 its sender and its sequence number. With NLM_F_ECHO the sender gets them as answers,
 before the ACK, and does not hear them as a listener too; so it is for a device that the
 request made or deleted. Messages about neighbours, IPv6 addresses and a device that
-only changed name nobody and are not echoed, as in Linux.
+only changed name nobody and are not echoed, as in Linux. As many answers are kept as the
+sender's receive buffer holds, and one more, for which it hears `ENOBUFS`.
 
 **Next hop objects** (`nexthop`, `ip nexthop`). RTM_NEWNEXTHOP makes one with a
 number of the namespace, or the next free one if it asks for none: a device with or
@@ -1619,9 +1621,12 @@ objects of a device that is set down, loses its carrier or is unregistered
 (`nh_netdev_event`), without a message, and all with their namespace. RTM_GETNEXTHOP
 answers for one number, or dumps them in the order of these, by family, device,
 master (NHA_MASTER) or groups alone (NHA_GROUPS), with the packets of each member if
-asked (NHA_OP_FLAGS). RTNLGRP_NEXTHOP hears of what is made, changed and deleted. All but the reading needs CAP_NET_ADMIN over the
-namespace. An object counts towards the 65536 addresses, routes and rules that a
-namespace other than the initial one has at most, and so does each member of a group.
+asked (NHA_OP_FLAGS). RTNLGRP_NEXTHOP hears of what is made, changed and deleted: of an
+object that goes, then of the groups that lose it, first of the one that got its members
+or lost one last (`remove_nexthop_from_groups`), and of the IPv6 routes of each right
+behind it. All but the reading needs CAP_NET_ADMIN over the namespace. An object counts
+towards the 65536 addresses, routes and rules that a namespace other than the initial
+one has at most, and so does each member of a group.
 LINUX-GAP: tunnels (NHA_ENCAP) are `EOPNOTSUPP`.
 
 **Groups that keep a flow where it is** (`nexthop::resilient`, NHA_GROUP_TYPE 1). The
@@ -1641,8 +1646,9 @@ namespace's objects held, one group at a time.
 table leads to a group of the other ends of tunnels in place of a remote (NDA_NH_ID,
 `bridge fdb add ... nhid`), of the family of the device's own remote (`EAFNOSUPPORT`).
 Each flow goes to the end that its hash falls to, and to the UDP port of that if it has
-one (NHA_DST_PORT). The entry is not learned over, does not age, takes only another
-group in place of the first, and goes with the group (`vxlan_nexthop_event`).
+one (NHA_DST_PORT). The entry is not learned over, and a device that learns drops frames
+from its address (`vxlan_snoop`). It does not age, takes only another group in place of
+the first, and goes with the group (`vxlan_nexthop_event`).
 
 **Routes through an object.** RTA_NH_ID gives a route of either family the next hops
 of an object, in place of a device, a gateway or RTA_MULTIPATH; with one of these, or
