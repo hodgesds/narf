@@ -66,6 +66,8 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_filesystem::FsError;
+#[cfg(feature = "kernel-test")]
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sync::SharedRegistryLock;
 
 use crate::usb_quirks_table::{
@@ -294,8 +296,7 @@ fn amd_chipset_resume_bug() -> bool {
 }
 
 #[cfg(feature = "kernel-test")]
-static AMD_OVERRIDE: narf_lib::sync::IrqSafeSpinLock<Option<bool>> =
-    narf_lib::sync::IrqSafeSpinLock::new(None);
+static AMD_OVERRIDE: IrqSafeSpinLock<Option<bool>> = IrqSafeSpinLock::new(None);
 
 /// `usb_amd_resume_quirk`: a device directly on a root port
 /// (`udev->level == 1`) of an HCD with `amd_resume_bug`. For an xHCI that

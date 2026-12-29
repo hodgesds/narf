@@ -8,6 +8,7 @@
 //! entry in the driver's own memory faults here; without them the check is
 //! that the entry is shared memory.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 use async_trait::async_trait;
 
