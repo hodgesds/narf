@@ -271,7 +271,7 @@ pub(crate) fn forget_objects(net_ns_id: u64) {
         }
     }
     forget_orphaned_redirects();
-    if narf_lib::sysctl::multipath::nexthop_compat_mode() {
+    if narf_lib::sysctl::multipath::nexthop_compat_mode(net_ns_id) {
         crate::netlink_route::rtmsg_routes6(net_ns_id, RTM_DELROUTE, &gone);
     }
 }

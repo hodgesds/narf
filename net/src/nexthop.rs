@@ -373,6 +373,7 @@ impl Shape {
 #[derive(Debug)]
 pub(crate) struct Nexthop {
     pub(crate) id: u32,
+    pub(crate) net_ns_id: u64,
     shape: IrqSafeSpinLock<Shape>,
     /// Some route has named it. Set before that route is added.
     routed: AtomicBool,
@@ -791,6 +792,7 @@ pub(crate) fn insert(
     let held = Held {
         nh: TcbArc::new(Nexthop {
             id,
+            net_ns_id,
             shape: IrqSafeSpinLock::new(shape),
             routed: AtomicBool::new(false),
             dead: AtomicBool::new(false),

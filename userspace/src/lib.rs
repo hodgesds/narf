@@ -97,6 +97,7 @@ pub mod namespaces;
 mod net_sysctl;
 pub mod network_daemon;
 mod new_frames;
+mod nexthop_compat;
 pub mod ns_ucount;
 mod numa_faults;
 pub mod oom;

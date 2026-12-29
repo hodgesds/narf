@@ -237,7 +237,10 @@ pub mod conntrack {
 /// `net.{ipv4,ipv6}.fib_multipath_*`: which of the next hops of a route a packet
 /// takes, `narf-net` decides by them.
 pub mod multipath {
+    use alloc::collections::BTreeSet;
     use core::sync::atomic::{AtomicU32, Ordering};
+
+    use crate::sync::SharedRegistryLock;
 
     /// `net.ipv4.fib_multipath_hash_policy`, as [`IPV6_HASH_POLICY`]; IPv4 has no
     /// flow label, and 0 is the addresses alone. Linux default 0.
@@ -287,13 +290,30 @@ pub mod multipath {
         IPV4_USE_NEIGH.load(Ordering::Relaxed) != 0
     }
 
-    /// `net.ipv4.nexthop_compat_mode`, for IPv6 too: rtnetlink shows a route through a
-    /// next hop object also with what that says, for programs that know no objects.
-    /// Linux default 1.
-    pub static NEXTHOP_COMPAT_MODE: AtomicU32 = AtomicU32::new(1);
+    /// The network namespaces that have set [`nexthop_compat_mode`] to 0.
+    static NO_NEXTHOP_COMPAT: SharedRegistryLock<BTreeSet<u64>> =
+        SharedRegistryLock::new(BTreeSet::new());
 
-    pub fn nexthop_compat_mode() -> bool {
-        NEXTHOP_COMPAT_MODE.load(Ordering::Relaxed) != 0
+    /// `net.ipv4.nexthop_compat_mode` of network namespace `net_ns_id`, for IPv6 too:
+    /// rtnetlink shows a route through a next hop object also with what that says, for
+    /// programs that know no objects. Each namespace starts with 1.
+    pub fn nexthop_compat_mode(net_ns_id: u64) -> bool {
+        !NO_NEXTHOP_COMPAT.lock().contains(&net_ns_id)
+    }
+
+    /// Set [`nexthop_compat_mode`].
+    pub fn set_nexthop_compat_mode(net_ns_id: u64, on: bool) {
+        let mut off = NO_NEXTHOP_COMPAT.lock();
+        if on {
+            off.remove(&net_ns_id);
+        } else {
+            off.insert(net_ns_id);
+        }
+    }
+
+    /// Network namespace `net_ns_id` is gone.
+    pub fn remove_namespace(net_ns_id: u64) {
+        set_nexthop_compat_mode(net_ns_id, true);
     }
 }
 

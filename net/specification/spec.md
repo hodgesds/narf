@@ -1624,7 +1624,8 @@ looks at the members of an object once, however many of the routes lead through 
 and a lookup finds a member by its device without looking at each. A lookup asks the
 route and its object alone: `FibAlias::nh` and `Group::nh` hold that, and what a
 lookup returns has the one next hop instead. Messages have RTA_NH_ID, and with
-`net.ipv4.nexthop_compat_mode` (1) also what the object says; then RTM_NEWROUTE with
+`net.ipv4.nexthop_compat_mode` (1, and each namespace has its own) also what the object
+says; then RTM_NEWROUTE with
 NLM_F_REPLACE tells each route through an object that was replaced, and RTM_DELROUTE
 each IPv6 one through an object that is gone. LINUX-GAP: an IPv4 route through an
 object with an IPv6 gateway is `EOPNOTSUPP`.

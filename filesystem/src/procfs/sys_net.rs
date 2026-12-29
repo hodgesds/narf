@@ -38,7 +38,6 @@
 //! | `{ipv4,ipv6}/fib_multipath_hash_{policy,fields}` | `net::multipath`     |
 //! | `fib_multipath_use_neigh`      | `net::route`, routes with several next hops |
 //! | `fib_multipath_hash_seed`      | `net::multipath`, both address families |
-//! | `nexthop_compat_mode`          | `net::netlink_route`, routes through next hop objects |
 //! | `ip_default_ttl`               | `net::pkt::write_ipv4_header`          |
 //! | `icmp_echo_ignore_all`         | `net::icmp_sock::handle_echo_request`  |
 //! | `icmp_echo_ignore_broadcasts`  | ditto                                  |
@@ -1234,12 +1233,6 @@ pub fn register_all() {
         read: || read_atomic(&multipath::HASH_SEED),
         // `proc_douintvec_minmax`.
         write: Some(|s| write_atomic(&multipath::HASH_SEED, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv4/nexthop_compat_mode",
-        read: || read_atomic(&multipath::NEXTHOP_COMPAT_MODE),
-        write: Some(|s| write_u8_minmax(&multipath::NEXTHOP_COMPAT_MODE, s, 0, 1)),
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {

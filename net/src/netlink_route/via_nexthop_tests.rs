@@ -6,11 +6,10 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::sysctl::multipath::NEXTHOP_COMPAT_MODE;
+use narf_lib::sysctl::multipath::set_nexthop_compat_mode;
 
 use super::multipath_tests::{shares, with_devices, DEVS};
 use super::nexthop_tests::{
@@ -115,11 +114,17 @@ fn an_ipv4_route_follows_its_object() -> TestResult {
             let through = held.iter().find(|alias| alias.nh.is_some());
             through.map(|alias| build_newroute(alias, 0, 0, 0))
         };
-        let before = NEXTHOP_COMPAT_MODE.swap(1, Ordering::Relaxed);
         let whole = shown();
-        NEXTHOP_COMPAT_MODE.store(0, Ordering::Relaxed);
+        // Another namespace has a value of its own.
+        set_nexthop_compat_mode(NET + 1, false);
+        let same = shown() == whole;
+        set_nexthop_compat_mode(NET + 1, true);
+        set_nexthop_compat_mode(NET, false);
         let bare = shown();
-        NEXTHOP_COMPAT_MODE.store(before, Ordering::Relaxed);
+        set_nexthop_compat_mode(NET, true);
+        if !same {
+            return Err("nexthop_compat_mode of one namespace holds for another");
+        }
         let has = |message: &Option<Vec<u8>>, kind: u16, value: &[u8]| {
             let message = message.as_ref();
             let held = message.and_then(|message| find_rtattr(message, 12, kind));

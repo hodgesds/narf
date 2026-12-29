@@ -156,7 +156,7 @@ pub(super) fn push(body: &mut Vec<u8>, nh: &Nexthop) {
     if shape.is_blackhole() {
         body[7] = RTN_BLACKHOLE;
     }
-    if !nexthop_compat_mode() {
+    if !nexthop_compat_mode(nh.net_ns_id) {
         return;
     }
     // To IPv4 a group of one is no route with several next hops.
@@ -241,7 +241,7 @@ pub(super) fn message6(group: &Group, seq: u32, pid: u32) -> Vec<u8> {
 /// `nexthop_replace_notify`: the objects `users` lead elsewhere now. The listeners that
 /// see routes with their next hops are told each route through these.
 pub(super) fn tell_replaced(net_ns_id: u64, users: &[TcbArc<Nexthop>]) {
-    if !nexthop_compat_mode() {
+    if !nexthop_compat_mode(net_ns_id) {
         return;
     }
     let of_users = |nh: &Option<TcbArc<Nexthop>>| {
