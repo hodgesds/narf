@@ -984,16 +984,6 @@ mutation, and a driver commit error is returned unchanged. External shared-frame
 retain/release consult the device alias registry first. Userspace does not
 depend on the GPU crate.
 
-A `MAP_SHARED` mapping of a file whose `FileOps::mmap_object` answers is a
-`FILE_DEMAND` mapping of that object: `mmap` asks for no page, the first access
-does (`mapped_file::demand_frame`), and `fault_around` then asks for the rest of
-the window that `mmap_fault_policy` names. `mapped_file::unmap_object`, which
-`sys_mmap` installs as the `mmap_relocation::unmap` hook before it publishes the
-mapping, finds the address spaces that map the object in the reverse map, and
-zaps at most 16 resident pages (`AddressSpace::next_resident`) per hold of each
-one's VMA transaction. The owner rows stay, so the next access asks the object
-again; its refusal is SIGBUS.
-
 `mremap(2)` supports no-op resize, real tail shrink, in-place lazy grow,
 `MREMAP_MAYMOVE`, disjoint `MREMAP_FIXED`, and `MREMAP_DONTUNMAP`. Private
 relocation may select an interval contained in one VMA, preserves unselected

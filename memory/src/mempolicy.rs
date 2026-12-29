@@ -585,20 +585,6 @@ pub fn request_cache_room() -> Option<ReclaimTicket> {
     })
 }
 
-/// Ask for room for the buffer of a device that a page fault found without its
-/// pages. No process is killed for it: the fault is tried again after the cycle, as
-/// one is that `__GFP_RETRY_MAYFAIL` failed (`VM_FAULT_OOM`).
-pub fn request_device_room() -> Option<ReclaimTicket> {
-    let (node, constraint) = pressure_node(PolicyOf::File {
-        file: None,
-        position: 0,
-    });
-    crate::reclaim::request_reclaim_ticket(node, 1, false).map(|ticket| ReclaimTicket {
-        constraint,
-        ..ticket
-    })
-}
-
 /// The node that makes room for a page of `of`, and what limits it.
 fn pressure_node(of: PolicyOf) -> (usize, Constraint) {
     let policy = policy_of(of);
