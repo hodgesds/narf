@@ -3,7 +3,7 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! Flow labels (RFC 6437; `ip6_make_flowlabel`, include/net/ipv6.h, and
-//! net/ipv6/ip6_flowlabel.c of v6.17): the labels that this host gives its packets, and
+//! net/ipv6/ip6_flowlabel.c of v7.4): the labels that this host gives its packets, and
 //! those that programs hold (`IPV6_FLOWLABEL_MGR`, `/proc/net/ip6_flowlabel`).
 
 use alloc::vec::Vec;
@@ -169,7 +169,10 @@ const MIN_LINGER: u16 = 6;
 const MAX_LINGER: u16 = 150;
 /// `FL_MAX_PER_SOCK`, `FL_MAX_SIZE`.
 const MAX_PER_SOCKET: usize = 32;
-const MAX_LABELS: usize = 4096;
+const MAX_LABELS: usize = 8192;
+/// `unpriv_user_limit`: how many labels a namespace has before only administrators make
+/// more: half of what all namespaces together have then.
+pub(crate) const MAX_IN_NAMESPACE: usize = (MAX_LABELS - MAX_LABELS / 4) / 2;
 
 /// `struct in6_flowlabel_req`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -285,16 +288,16 @@ impl Lease {
         Ok(())
     }
 
+    /// Whether who asks for `new` may have the label too.
+    fn is_shared_with(&self, new: &Self) -> bool {
+        self.share != SHARE_EXCL && self.share == new.share && self.owner == new.owner
+    }
+
     /// One more socket has the label, as `new` asks for it.
-    fn join(&mut self, new: &Self) -> Result<(), i32> {
-        let same = self.share == new.share && self.owner == new.owner;
-        if !same || self.share == SHARE_EXCL {
-            return Err(EPERM);
-        }
+    fn join(&mut self, new: &Self) {
         self.linger = self.linger.max(new.linger);
         self.expires = self.expires.max(new.expires);
         self.users += 1;
-        Ok(())
     }
 }
 
@@ -367,14 +370,20 @@ impl Held {
             if request.flags & EXCL != 0 {
                 return Err(EEXIST);
             }
-            known.join(&new)?;
+            if !known.is_shared_with(&new) {
+                return Err(EPERM);
+            }
+            if self.has_most() && !caller.is_host_admin {
+                return Err(ENOBUFS);
+            }
+            known.join(&new);
             self.labels.push(request.label);
             return Ok(request.label);
         }
         if request.flags & CREATE == 0 {
             return Err(ENOENT);
         }
-        self.has_room(caller)?;
+        self.has_room(leases.len(), caller)?;
         let mut label = request.label;
         while label == 0 || (request.label == 0 && leases.contains_key(&label)) {
             let most = if ranges { MASK & !STATELESS } else { MASK };
@@ -386,16 +395,23 @@ impl Held {
         Ok(label)
     }
 
-    /// `mem_check`: the last quarter of all labels, and more than its share for a socket,
-    /// are for administrators.
-    fn has_room(&self, caller: &Caller) -> Result<(), i32> {
+    /// `fl_sock_at_lease_limit`: one that the socket has asked for more than once counts as
+    /// often.
+    fn has_most(&self) -> bool {
+        self.labels.len() >= MAX_PER_SOCKET
+    }
+
+    /// `mem_check`: the last quarter of all labels, and more than its share for a socket or
+    /// for a namespace, which has `in_namespace` of them, are for administrators.
+    fn has_room(&self, in_namespace: usize, caller: &Caller) -> Result<(), i32> {
         let room = MAX_LABELS.saturating_sub(COUNT.load(Ordering::Relaxed));
         if room > MAX_LABELS - MAX_PER_SOCKET {
             return Ok(());
         }
-        let held = self.labels.len();
-        let many =
-            held >= MAX_PER_SOCKET || (held > 0 && room < MAX_LABELS / 2) || room < MAX_LABELS / 4;
+        let many = self.has_most()
+            || (!self.labels.is_empty() && room < MAX_LABELS / 2)
+            || room < MAX_LABELS / 4
+            || in_namespace >= MAX_IN_NAMESPACE;
         if room == 0 || (many && !caller.is_host_admin) {
             return Err(ENOBUFS);
         }
