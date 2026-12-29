@@ -901,7 +901,10 @@ identity and complete firmware/protocol enable before generic HCI commands.
   Set Terminated), which then goes with an ADVERTISING_REMOVED, and says which
   set a link came of: that one goes on when the link has ended, and the others
   stay on the air. A call takes all of them off the air, and an instance that
-  the controller does not go on with afterwards is removed. A directed
+  the controller does not go on with afterwards is removed. REMOVE_ADVERTISING
+  for all removes every set (`hci_clear_adv_sets_sync`), the one of
+  SET_ADVERTISING as well, which stays on and comes back to the air when it is
+  switched on again or SET_CONNECTABLE changes. A directed
   advertisement has the set 0, made anew, next to the instances
   (`hci_le_ext_directed_advertising_sync`).
 

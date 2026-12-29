@@ -480,3 +480,35 @@ kernel_test_in!(
     "bluetooth/pump",
     smoke_pump_a_change_reaches_the_set_enabled_last
 );
+
+/// REMOVE_ADVERTISING for all takes the set of SET_ADVERTISING as well, which
+/// stays on, and nothing puts it back before that or its settings change (Linux
+/// `hci_clear_adv_sets_sync`).
+fn smoke_pump_remove_all_takes_every_set() -> TestResult {
+    run_fixture(|| {
+        let radio = Obedient::powered(EXTENDED)?;
+        radio.set(SET_ADVERTISING, &[1])?;
+        radio.set(ADD_ADVERTISING, &instance(1, 0))?;
+        let _ = told(&radio)?;
+        radio.set(REMOVE_ADVERTISING, &[0])?;
+        let (letters, params) = told(&radio)?;
+        if letters != "EC" || params[0] != [0, 0] || identity::advertised(0).is_some() {
+            return Err("a set was left, or came back");
+        }
+        if crate::mgmt::current_settings(0) & SETTING_ADVERTISING == 0 {
+            return Err("SET_ADVERTISING did not stay on");
+        }
+        let _ = with_core(0, |core| core.pause_advertising());
+        let _ = with_core(0, |core| core.resume_advertising());
+        radio.settle();
+        if !told(&radio)?.0.is_empty() {
+            return Err("a call has put the removed set back");
+        }
+        radio.set(SET_CONNECTABLE, &[1])?;
+        if told(&radio)?.0 != "EPDSE" || identity::advertised(0).is_none() {
+            return Err("SET_CONNECTABLE did not begin the advertisement anew");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("bluetooth/pump", smoke_pump_remove_all_takes_every_set);

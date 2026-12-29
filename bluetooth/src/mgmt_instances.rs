@@ -933,7 +933,7 @@ pub(super) fn remove(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     let settings = current_settings(index);
     let sets = adv_sets::used(index);
     if sets && settings & SETTING_POWERED != 0 {
-        if let Err(status) = adv_sets::remove(index, id, settings) {
+        if let Err(status) = adv_sets::remove(index, id) {
             return cmd_status(index, opcode, status);
         }
     }

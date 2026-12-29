@@ -61,7 +61,9 @@ pub(super) struct Set {
 }
 
 impl Set {
-    /// The controller has it on the air.
+    /// The controller has it on the air. After REMOVE_ADVERTISING for all,
+    /// SET_ADVERTISING's set counts as enabled without being there (Linux
+    /// `HCI_LE_ADV_0`).
     fn on_air(&self) -> bool {
         self.ready && self.enabled
     }
@@ -460,7 +462,11 @@ pub(crate) fn go_on(
         return Ok(Vec::new());
     }
     let set = get(index, id).unwrap_or_default();
-    if !set.ready || set.anew {
+    // The set 0 that was removed with all the others stays away until
+    // SET_ADVERTISING or its settings change (Linux
+    // `hci_resume_advertising_sync`).
+    let removed = !set.ready && (set.enabled || set.paused);
+    if !removed && (!set.ready || set.anew) {
         return start(index, id, settings, air, random);
     }
     if set.enabled {
@@ -644,6 +650,9 @@ pub(crate) fn refused(index: u16, id: u8, opcode: u16) -> Option<Step> {
         }
         return None;
     }
+    if id == GLOBAL {
+        let _ = instances::with_set(index, id, |set| set.paused = false);
+    }
     let goes = set.paused && !matches!(id, GLOBAL | DIRECTED);
     goes.then(|| remove_set(index, id))
 }
@@ -822,13 +831,15 @@ pub(super) fn power_on(index: u16, settings: u32) {
 }
 
 /// Remove instance `id` from the controller (Linux
-/// `hci_remove_ext_adv_instance_sync`), or all of them with 0. A
-/// SET_ADVERTISING that is on stays on the air.
-pub(super) fn remove(index: u16, id: u8, settings: u32) -> Result<(), u8> {
+/// `hci_remove_ext_adv_instance_sync`), or every set with 0. SET_ADVERTISING's
+/// goes with these, while that stays on and counts as advertised (Linux
+/// `hci_clear_adv_sets_sync`).
+pub(super) fn remove(index: u16, id: u8) -> Result<(), u8> {
     if id == 0 {
+        let global = is_on(index, GLOBAL);
         clear(index)?;
         if advertising_mode(index) != 0 {
-            let _ = apply(index, GLOBAL, settings);
+            let _ = instances::with_set(index, GLOBAL, |set| set.enabled = global);
         }
         return Ok(());
     }
