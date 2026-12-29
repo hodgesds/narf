@@ -38,7 +38,7 @@ struct WdevCache {
     generation: u32,
 }
 
-static WDEV_CACHE: IrqSafeSpinLock<Vec<WdevCache>> = IrqSafeSpinLock::new(Vec::new());
+static WDEV_CACHE: SharedRegistryLock<Vec<WdevCache>> = SharedRegistryLock::new(Vec::new());
 
 /// One in-flight WDEV scan (`rdev->scan_req`): a second trigger on the
 /// same WDEV is `-EBUSY` until this guard is dropped with the request.

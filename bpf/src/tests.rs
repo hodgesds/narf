@@ -3645,6 +3645,23 @@ fn smoke_bpf_xdp_buff_frags_helpers() -> TestResult {
     if prog.is_jited() {
         return TestResult::Fail("a program calling an XDP intrinsic was JITed");
     }
+    if let Err(reason) = run_xdp_frags(&prog) {
+        return TestResult::Fail(reason);
+    }
+    // Again on buffers in the private memory of a driver's domain, which the
+    // BPF domain cannot reach.
+    let _driver =
+        narf_scheduler::domain_scope::BuiltinDomainScope::enter(narf_lib::id::DomainId::DRIVER_0);
+    match run_xdp_frags(&prog) {
+        Ok(()) => TestResult::Pass,
+        Err(reason) => TestResult::Fail(reason),
+    }
+}
+kernel_test_in!("bpf", smoke_bpf_xdp_buff_frags_helpers);
+
+/// Run [`smoke_bpf_xdp_buff_frags_helpers`]' program on a buffer with two
+/// frags, in memory of the current domain.
+fn run_xdp_frags(prog: &BpfProg) -> Result<(), &'static str> {
     let mut hard = alloc::vec![0u8; 256 + 50 + 320];
     let mut f0 = alloc::vec![0u8; 30];
     let mut f1 = alloc::vec![0u8; 30];
@@ -3659,17 +3676,16 @@ fn smoke_bpf_xdp_buff_frags_helpers() -> TestResult {
     let last = xb.frags.frags.get(1).map(|f| f.size);
     drop(xb);
     if out != Some(Outcome::Returned(110)) {
-        return TestResult::Fail("bpf_xdp_get_buff_len did not count the frags");
+        return Err("bpf_xdp_get_buff_len did not count the frags");
     }
     if data != 256 || data_end != 306 || len != 90 || nr != 2 || last != Some(10) {
-        return TestResult::Fail("bpf_xdp_adjust_tail(-20) did not trim the last frag");
+        return Err("bpf_xdp_adjust_tail(-20) did not trim the last frag");
     }
     if hard[256..264] != [10, 11, 12, 13, 14, 15, 16, 17] {
-        return TestResult::Fail("load_bytes / store_bytes across the frags wrong");
+        return Err("load_bytes / store_bytes across the frags wrong");
     }
-    TestResult::Pass
+    Ok(())
 }
-kernel_test_in!("bpf", smoke_bpf_xdp_buff_frags_helpers);
 
 /// `bpf_xdp_adjust_head` on a driver's `xdp_buff` follows Linux's bounds:
 /// `data` may go down to `data_hard_start + sizeof(struct xdp_frame)` (40)

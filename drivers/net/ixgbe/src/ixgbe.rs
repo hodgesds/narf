@@ -4703,6 +4703,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             rx_checksum: true,
             max_tso_bytes: TX_TSO_MAX_TX as u32,
             vlan_insert: true,
+            ..narf_net::OffloadCapabilities::NONE
         },
     );
     narf_net::iface::set_owned_send_context(&name, index as u64, ixgbe_send_frame_owned);

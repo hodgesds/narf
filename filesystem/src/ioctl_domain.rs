@@ -353,6 +353,12 @@ impl IoctlContext for ScopedIoctlContext<'_> {
     fn net_ns(&self) -> Option<Arc<dyn NetNs>> {
         self.service(|inner| inner.net_ns())
     }
+    fn net_ns_by_id(&self, id: u64) -> Option<Arc<dyn NetNs>> {
+        self.service(|inner| inner.net_ns_by_id(id))
+    }
+    fn install_net_ns(&self, id: u64) -> Result<i32, FsError> {
+        self.service(|inner| inner.install_net_ns(id))
+    }
     fn inode_owner_or_capable(&self, uid: u32, gid: u32) -> bool {
         self.service(|inner| inner.inode_owner_or_capable(uid, gid))
     }
