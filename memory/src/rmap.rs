@@ -74,25 +74,6 @@ impl Owner {
     }
 }
 
-/// `__mlock_folio` and `__munlock_folio`: the first mapping of the page at `phys` that is
-/// locked came, or the last one went. Reclaim leaves a page of shared memory
-/// (`is_shmem`) alone whether it is locked or not, so that does not cease to be
-/// evictable, or become it.
-fn count_lock(is_shmem: bool, locked: bool) {
-    let (done, moved) = if locked {
-        (VmEvent::UnevictablePgmlocked, VmEvent::UnevictablePgculled)
-    } else {
-        (
-            VmEvent::UnevictablePgmunlocked,
-            VmEvent::UnevictablePgrescued,
-        )
-    };
-    count_event(done, 1);
-    if !is_shmem {
-        count_event(moved, 1);
-    }
-}
-
 // Same 64-way sharding transform as the COW refcount table: a frame always maps
 // to one shard, but unrelated frames on other CPUs no longer contend on a
 // single lock.
@@ -123,6 +104,8 @@ struct OwnerList {
     reserved: u32,
     /// The frame counts as [`NodeItem::ShmemMapped`].
     counted: bool,
+    /// The page counts as taken from reclaim because it is locked.
+    culled: bool,
 }
 
 impl OwnerList {
@@ -131,6 +114,7 @@ impl OwnerList {
             owners: Owners::One(owner),
             reserved: 0,
             counted: false,
+            culled: false,
         }
     }
 
@@ -247,10 +231,43 @@ impl OwnerList {
         }
     }
 
-    /// Whether the frame `key` holds shared memory. One whose page has moved to another
-    /// frame knows only by [`Self::counted`] that it did.
-    fn is_shmem(&self, key: u64) -> bool {
-        self.counted || kind_of(PhysAddr::new(key)) == Some(PageKind::Shmem)
+    /// `__mlock_folio` and `__munlock_folio`: the first mapping of the frame `key` that is
+    /// locked came, or the last one went, if that is not as `before`.
+    fn count_lock(&mut self, key: u64, before: bool) {
+        let locked = self.is_locked();
+        if locked != before {
+            count_event(
+                if locked {
+                    VmEvent::UnevictablePgmlocked
+                } else {
+                    VmEvent::UnevictablePgmunlocked
+                },
+                1,
+            );
+        }
+        self.count_evictable(key);
+    }
+
+    /// The part of it that says whether reclaim may take the page. It leaves one of shared
+    /// memory alone, locked or not, so that does not cease to be evictable, or become it.
+    /// While a page moves to another frame, what that holds is not known, and it waits.
+    fn count_evictable(&mut self, key: u64) {
+        let could_go = || {
+            let kind = kind_of(PhysAddr::new(key));
+            matches!(kind, Some(PageKind::Anon | PageKind::File))
+        };
+        let culled = self.is_locked() && (self.culled || could_go());
+        if culled != self.culled {
+            self.culled = culled;
+            count_event(
+                if culled {
+                    VmEvent::UnevictablePgculled
+                } else {
+                    VmEvent::UnevictablePgrescued
+                },
+                1,
+            );
+        }
     }
 
     /// `PG_mlocked`: one of the mappings is locked.
@@ -273,31 +290,23 @@ impl OwnerList {
         if let Some(existing) = found {
             *existing = existing.with_lock(locked);
         }
-        let after = self.is_locked();
-        if before != after {
-            count_lock(self.is_shmem(key), after);
-        }
+        self.count_lock(key, before);
     }
 
     /// Drop `owner` of the frame `key`.
     fn remove(&mut self, key: u64, owner: Owner) {
-        let mut locked = false;
+        let before = self.is_locked();
         match &mut self.owners {
             Owners::Empty => {}
             Owners::One(existing) => {
                 if *existing == owner {
-                    locked = existing.is_locked();
                     self.owners = Owners::Empty;
                 }
             }
-            Owners::Many(owners) => owners.retain(|existing| {
-                let goes = *existing == owner;
-                locked |= goes && existing.is_locked();
-                !goes
-            }),
+            Owners::Many(owners) => owners.retain(|existing| *existing != owner),
         }
-        if locked && !self.is_locked() {
-            count_lock(self.is_shmem(key), false);
+        if before {
+            self.count_lock(key, before);
         }
     }
 
@@ -728,6 +737,7 @@ fn prepare_owner_slots_in_map(map: &mut RmapTable, key: u64, additional: usize) 
                 owners: Owners::Empty,
                 reserved: 1,
                 counted: false,
+                culled: false,
             },
         );
         return Ok(());
@@ -742,6 +752,7 @@ fn prepare_owner_slots_in_map(map: &mut RmapTable, key: u64, additional: usize) 
             owners: Owners::Many(owners),
             reserved,
             counted: false,
+            culled: false,
         },
     );
     Ok(())
@@ -1109,12 +1120,14 @@ pub(crate) fn set_locked(phys: PhysAddr, root: PhysAddr, va: VirtAddr, locked: b
 }
 
 /// What `phys` holds is known only now, as after a move of the page to another frame:
-/// count it as mapped if it is and if that kind of page does.
+/// count it as mapped if it is and if that kind of page does, and as taken from reclaim if
+/// it is locked.
 pub(crate) fn count_mapped(phys: PhysAddr) {
     let key = phys.raw();
     let mut g = RMAP[shard(key)].map.lock();
     if let Some(list) = g.as_mut().and_then(|map| map.get_mut(key)) {
         list.count_mapped(key);
+        list.count_evictable(key);
     }
 }
 

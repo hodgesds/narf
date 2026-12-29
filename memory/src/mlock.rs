@@ -209,6 +209,61 @@ mod tests {
     }
     kernel_test_in!("memory/mlock", smoke_page_locked_twice_is_unlocked_once);
 
+    /// A page that several have locked, and that moves to another frame with all of them,
+    /// counts as taken from reclaim once there, and not at all if it is shared memory. What
+    /// the frame holds is known only after its mappings are.
+    fn smoke_locked_shared_page_that_moves_counts_once() -> TestResult {
+        use crate::frame::{alloc_shmem_frame, alloc_user_frame_on_strict, free_frame};
+        use crate::frame::{node_for_phys, transfer_frame_memcg};
+        use crate::rmap;
+
+        let owners = [PhysAddr::new(0x1000), PhysAddr::new(0x2000)];
+        let va = VirtAddr::new(BASE);
+        let (Ok(own), Ok(shmem)) = (alloc_user_frame(), alloc_shmem_frame(None, 0)) else {
+            return TestResult::Skip("no memory");
+        };
+        let mut result = TestResult::Pass;
+        for (frame, moves) in [(own, 1), (shmem, 0)] {
+            let from = frame.start_address();
+            let Ok(new) = alloc_user_frame_on_strict(node_for_phys(from.raw())) else {
+                free_frame(frame);
+                result = TestResult::Skip("no memory");
+                continue;
+            };
+            let to = new.start_address();
+            let before = counted();
+            for owner in owners {
+                rmap::add(from, owner, va);
+                rmap::set_locked(from, owner, va, true);
+            }
+            // As `migrate_frame_multi` does it.
+            for owner in owners {
+                rmap::remove(from, owner, va);
+                rmap::add(to, owner, va);
+                rmap::set_locked(to, owner, va, true);
+            }
+            transfer_frame_memcg(from, to);
+            let moved = since(before);
+            for owner in owners {
+                rmap::remove(to, owner, va);
+            }
+            let none = since(before);
+            free_frame(frame);
+            free_frame(new);
+            if moved != [2, 2 * moves, 1, moves] {
+                result = TestResult::Fail("a locked page that moved does not count once");
+            }
+            if none != [2, 2 * moves, 2, 2 * moves] {
+                result = TestResult::Fail("a page that moved counts when nobody has it");
+            }
+        }
+        result
+    }
+    kernel_test_in!(
+        "memory/mlock",
+        smoke_locked_shared_page_that_moves_counts_once
+    );
+
     /// A write to a page that was shared, and has one owner left, needs no copy and counts.
     fn smoke_page_left_alone_is_reused() -> TestResult {
         // SAFETY: paging and the frame allocator are up in kernel tests.
