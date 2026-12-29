@@ -5663,6 +5663,86 @@ kernel_test_in!(
     smoke_ext2_rename_to_moves_directories_across_dirs
 );
 
+/// `RENAME_WHITEOUT` (`ext4_rename`): in one directory and between two, onto a
+/// new name and an old one, the old name becomes the character device 0/0 of the
+/// caller, with the link counts and the dirent type to match. A name that is
+/// there refuses `RENAME_NOREPLACE`, and then no inode is left behind.
+fn smoke_ext2_rename_whiteout() -> TestResult {
+    use narf_block::ram::RamBlockDevice;
+    use narf_filesystem::{FileType, FsError, FsInstance};
+    use narf_lib::id::DomainId;
+
+    use crate::volume::Ext2Volume;
+
+    let device = RamBlockDevice::from_image(512, build_ext2_image(b"data"));
+    let Some(Ok(volume)) = poll_once(Ext2Volume::mount(device, DomainId::DRIVER_0)) else {
+        return TestResult::Fail("mount failed");
+    };
+    let root = volume.root();
+    if poll_once(root.mkdir("sub")).is_none_or(|made| made.is_err()) {
+        return TestResult::Fail("mkdir failed");
+    }
+    let Some(Ok(sub)) = poll_once(root.lookup_dir_async("sub")) else {
+        return TestResult::Fail("lookup of the other directory failed");
+    };
+    for name in ["one", "two", "three"] {
+        if poll_once(root.create(name)).is_none_or(|made| made.is_err()) {
+            return TestResult::Fail("create failed");
+        }
+    }
+    let owner = (70_000, 80_000);
+    if poll_once(root.rename_whiteout("one", &*root, "two", true, owner))
+        != Some(Err(FsError::AlreadyExists))
+    {
+        return TestResult::Fail("RENAME_NOREPLACE replaced a name");
+    }
+    match poll_once(root.lookup_async("one")) {
+        Some(Ok(file)) if file.stat().mode.file_type == FileType::File => {}
+        _ => return TestResult::Fail("a refused rename left a whiteout"),
+    }
+    // Over a name, to a new name, and to another directory.
+    if poll_once(root.rename_whiteout("one", &*root, "two", false, owner)) != Some(Ok(()))
+        || poll_once(root.rename_whiteout("two", &*root, "four", true, owner)) != Some(Ok(()))
+        || poll_once(root.rename_whiteout("three", &*sub, "five", true, owner)) != Some(Ok(()))
+    {
+        return TestResult::Fail("a rename with a whiteout failed");
+    }
+    let Some(Ok(entries)) = poll_once(root.enumerate_async(0, 32)) else {
+        return TestResult::Fail("enumerate failed");
+    };
+    for name in ["one", "two", "three"] {
+        match poll_once(root.lookup_async(name)) {
+            Some(Ok(node))
+                if node.stat().mode.file_type == FileType::Special
+                    && node.stat().mode.perms == 0
+                    && node.rdev() == 0
+                    && node.owners() == owner
+                    && node.inode_attrs().nlink == 1 => {}
+            _ => return TestResult::Fail("an old name is no whiteout"),
+        }
+        let listed = entries.iter().filter(|(have, _)| have == name);
+        if !listed.map(|(_, kind)| *kind).eq([FileType::Special]) {
+            return TestResult::Fail("the directory does not list the whiteout once");
+        }
+    }
+    for (dir, name) in [(&root, "four"), (&sub, "five")] {
+        match poll_once(dir.lookup_async(name)) {
+            Some(Ok(file))
+                if file.stat().mode.file_type == FileType::File
+                    && file.inode_attrs().nlink == 1 => {}
+            _ => return TestResult::Fail("the file has not its new name, or another link count"),
+        }
+    }
+    // A new file takes the place of a whiteout that is removed.
+    if poll_once(root.unlink("one")) != Some(Ok(()))
+        || poll_once(root.create("one")).is_none_or(|made| made.is_err())
+    {
+        return TestResult::Fail("a whiteout could not be removed");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/fs/ext2", smoke_ext2_rename_whiteout);
+
 fn smoke_ext2_hardlink_bumps_link_count() -> TestResult {
     use narf_block::ram::RamBlockDevice;
     use narf_filesystem::FsInstance;

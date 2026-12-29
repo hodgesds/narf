@@ -599,18 +599,26 @@ idempotent; `unregister_provider` removes the family from every devtmpfs view.
 Callbacks run outside the provider lock. Builtin nodes have one descriptor
 for type, construction and visibility; `iter` and `enumerate` expose the same
 live entries, with duplicate names suppressed. Static names precede providers,
-then the block registry, then udev-created runtime nodes. Existing USB serial,
+then the block registry. Existing USB serial,
 video and RFCOMM installation wrappers adapt to this provider API.
 
-The existing `/dev/disk/by-*` and `/dev/input/by-*` writable symlink
-overlays support same-directory atomic rename, including replacement of an
-alias, so udev can publish a staged symlink. An overlay takes precedence over
-a generated alias of the same name and enumeration lists that name once. A
+What drivers and tables answer is a view, which programs see through a
+`devfs::DynamicDirectory` (`devfs/tree.rs`), one for each directory. It has what
+programs made there, and the names of the view's nodes that are gone. As in a
+tmpfs, any name can be given, replaced, exchanged or removed, and any directory
+takes any node. A name that a program gave comes before one of the view, except
+that a device number that a program registers at the name of its device opens the
+device. A device under another name finds its driver by its first one; when
+the driver has it no more, the node stays and an open is `ENXIO`. A directory of a
+view that is renamed takes along the nodes it has at that moment and shows no view
+any more. `sysfs::kobject_emit_uevent` tells devtmpfs of each device that is added
+or removed (`devtmpfs_create_node`, `devtmpfs_delete_node`): the device gets its
+own name back, and the directories on the way are made if they are gone, but
+nothing that a program put there is replaced. udev publishes an alias as a symlink
+that it renames over the generated one. A
 generated `by-label`, `by-uuid` or `by-partuuid` alias that several disks carry
 names a built-in one before a removable one, as `root=` does.
-Protected static root paths cannot be replaced: renaming a staged symlink to
-a static symlink with the same destination only consumes the staged entry,
-preserving the static inode and target. `/dev/rtc0` ownership and permissions
+`/dev/rtc0` ownership and permissions
 persist across lookups so authorized udev metadata updates survive closing
 the original fd; device identity and RTC operations remain fixed.
 `rtc_class` ports the Linux RTC class core behind `/dev/rtc0`: exclusive
@@ -1177,7 +1185,8 @@ pub async fn evict_inode_dentries(targets: &[usize]) -> usize;
   both sides of the swap so a reader sampling across it retries. The move
   returns `None` when nothing was cached for the old name (a cold dcache);
   a negative dentry for the old name is left alone, since the name is still
-  absent. Cross-directory renames and `RENAME_EXCHANGE` keep the unhash +
+  absent, or the name of a whiteout that no lookup has met. Cross-directory
+  renames and `RENAME_EXCHANGE` keep the unhash +
   republish path: the moved dentry's parent pointer cannot be re-pointed
   at the `DirOps` layer, where the new parent dentry is not in hand. The
   in-memory filesystems (memfs, tmpfs, ramfs — one shared `MemDir`
@@ -2019,9 +2028,8 @@ character or block dev_t remains stat-able and available to `O_PATH`, but an
 ordinary open returns `ENXIO`; it never exposes fabricated EOF or
 write-discard I/O. This covers
 udev coldplug nodes, `/dev/{char,block}/MAJOR:MINOR`, and journald's
-`/dev/log -> /run/systemd/journal/dev-log`; static device aliases retain
-precedence over dynamic names and absent optional hardware nodes are not
-advertised by readdir. Static aliases include `/dev/fd -> /proc/self/fd` and
+`/dev/log -> /run/systemd/journal/dev-log`. Absent optional hardware nodes are
+not advertised by readdir. Static aliases include `/dev/fd -> /proc/self/fd` and
 `/dev/{stdin,stdout,stderr}` to the corresponding proc-fd entries. They are
 ordinary devtmpfs symlinks; their targets may cross from devtmpfs to procfs,
 so the VFS-level resolver, rather than a filesystem-local walk, owns the
@@ -4366,6 +4374,20 @@ suppresses subsequent `FUSE_SYNCFS` requests, matching Linux.
 between two directories of one filesystem. FUSE translates the target
 directory inode into `fuse_rename_in.newdir` / the `FUSE_LINK` request
 node and uses `FUSE_RENAME2` when Linux `RENAME_*` flags are present.
+`DirOps::rename_whiteout` is `rename_to` with `RENAME_WHITEOUT`: the old name
+becomes the character device 0/0 with mode 0, owned by the user and group that
+the caller passes, in the same step as the move. memfs, devtmpfs, ext3/ext4 and
+btrfs make it; FUSE asks its server for it (`FUSE_RENAME2`). An overlay refuses the
+flag, as Linux does, and so does every filesystem that keeps the default.
+`RENAME_EXCHANGE` is a flag of `rename_to`, which `DirOps::supports_exchange`
+announces: memfs, devtmpfs, ext3/ext4, btrfs, exfat, minix, FUSE, and an overlay
+whose upper has it.
+
+devtmpfs renames as `shmem_rename2` does, within a directory and between two, the
+nodes of programs and of the kernel. `DirOps::devtmpfs_dir` gives a rename the
+other directory. One spinlock comes before the locks of two directories, so their
+order does not matter, and a directory knows its parent, so none goes below
+itself. What the drivers have at the two names is asked before the locks.
 Operations spanning distinct connections or mounts report `EXDEV`.
 
 `FileOps` and `DirOps` expose set/get/list/remove extended-attribute
