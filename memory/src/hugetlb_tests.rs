@@ -471,12 +471,12 @@ fn smoke_hugetlb_mapping_is_cut_and_moves() -> TestResult {
                 .pin_user_page(VirtAddr::new(base))
                 .map(|pin| pin.phys().raw());
             #[cfg(target_arch = "x86_64")]
-            // SAFETY: the root is live and belongs to this test.
             let walked =
+                // SAFETY: the root is live and belongs to this test.
                 unsafe { crate::x86_64::paging::translate(space.root, VirtAddr::new(base)) };
             #[cfg(target_arch = "aarch64")]
-            // SAFETY: the root is live and belongs to this test.
             let walked =
+                // SAFETY: the root is live and belongs to this test.
                 unsafe { crate::aarch64::paging::translate(space.root, VirtAddr::new(base)) };
             (pinned == walked.map(|phys| phys.raw())).then_some(pinned)
         };
