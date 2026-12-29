@@ -210,10 +210,57 @@ pub enum PairingMethod {
 /// the peer's OOB confirm hash and randomizer (the P-256 pair from
 /// mgmt ADD_REMOTE_OOB_DATA). `hash` is `f4(PKbx, PKbx, rb, 0)` —
 /// the peer's public-key confirm over its own random `randomizer`.
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct OobData {
     pub hash: [u8; 16],
     pub randomizer: [u8; 16],
+}
+
+/// What this side has handed out over another channel: the key pair that
+/// [`Self::data`] commits to, which a pairing with a peer that has the data
+/// uses (Linux `struct smp_dev`).
+#[derive(Clone, Debug)]
+pub struct LocalOob {
+    priv_key: [u8; 32],
+    pub_x: [u8; 32],
+    pub_y: [u8; 32],
+    randomizer: [u8; 16],
+    /// It is the debug key pair.
+    debug: bool,
+}
+
+impl Drop for LocalOob {
+    fn drop(&mut self) {
+        self.priv_key.zeroize();
+        self.randomizer.zeroize();
+    }
+}
+
+impl LocalOob {
+    /// A fresh one, with the debug key pair if `debug` (Linux
+    /// `smp_generate_oob`). `None` without entropy.
+    pub fn draw(crypto: &dyn SmpCrypto, debug: bool) -> Option<Self> {
+        let (priv_key, pub_x, pub_y) = if debug {
+            (DEBUG_PRIVATE, DEBUG_PUBLIC_X, DEBUG_PUBLIC_Y)
+        } else {
+            fresh_key_pair(crypto)?
+        };
+        Some(Self {
+            priv_key,
+            pub_x,
+            pub_y,
+            randomizer: crypto.rand128()?,
+            debug,
+        })
+    }
+
+    /// The hash and the randomizer to hand out.
+    pub fn data(&self, crypto: &dyn SmpCrypto) -> OobData {
+        OobData {
+            hash: confirm_value(crypto, &self.pub_x, &self.pub_x, &self.randomizer, 0),
+            randomizer: self.randomizer,
+        }
+    }
 }
 
 /// A 6-digit passkey as the 128-bit integer `f6` takes it (§2.2.8
@@ -772,12 +819,6 @@ pub enum PairingError {
     /// USER_PASSKEY_NEG_REPLY). The pump maps this to Pairing
     /// Failed 0x01 (Passkey Entry Failed, §3.5.5 table 3.7).
     PasskeyEntryFailed,
-    /// The peer claims OOB data for us (its OOB flag is set) but
-    /// this side never generated local OOB data to give it, so the
-    /// OOB authentication cannot run (§2.3.5.6.4 rule 3 needs our
-    /// own `r`, which only READ_LOCAL_OOB_DATA can mint). The
-    /// pump maps this to Pairing Failed 0x02 (OOB Not Available).
-    OobNotAvailable,
     /// The peer's public key cannot be used: it is not a point on
     /// P-256 (§2.3.5.6.1). The pump maps this to Pairing Failed 0x08
     /// (Unspecified Reason), as Linux's `smp_cmd_public_key` does.
@@ -928,13 +969,7 @@ impl SessionSecrets {
     /// has all of its secrets or none of them.
     fn draw(crypto: &dyn SmpCrypto) -> Option<Self> {
         let nonce = crypto.rand128()?;
-        let (priv_key, pub_x, pub_y) = loop {
-            let pair = crypto.p256_keygen()?;
-            // As unlikely as it is.
-            if !is_debug_key(&pair.1, &pair.2) {
-                break pair;
-            }
-        };
+        let (priv_key, pub_x, pub_y) = fresh_key_pair(crypto)?;
         Some(Self {
             nonce,
             priv_key,
@@ -942,6 +977,17 @@ impl SessionSecrets {
             pub_y,
             csrk: crypto.rand128()?,
         })
+    }
+}
+
+/// A new key pair: the private key and the two coordinates of the public
+/// one. It is not the debug key pair, as unlikely as that is.
+fn fresh_key_pair(crypto: &dyn SmpCrypto) -> Option<([u8; 32], [u8; 32], [u8; 32])> {
+    loop {
+        let pair = crypto.p256_keygen()?;
+        if !is_debug_key(&pair.1, &pair.2) {
+            return Some(pair);
+        }
     }
 }
 
@@ -1238,6 +1284,8 @@ pub struct Initiator<C: SmpCrypto> {
     /// Set before [`Self::start`] so the Pairing Request carries
     /// the OOB flag.
     peer_oob: Option<OobData>,
+    /// What this side has handed out, in case the peer has it.
+    local_oob: Option<LocalOob>,
     /// Our `r` for the f6 check values (§2.2.8 table 2.2): the
     /// passkey as a 128-bit integer for Passkey Entry, our OOB
     /// random for OOB, zero for Just Works / Numeric Comparison.
@@ -1372,6 +1420,7 @@ impl<C: SmpCrypto> Initiator<C> {
             debug_key: false,
             passkey: None,
             peer_oob: None,
+            local_oob: None,
             r_own: [0; 16],
             r_peer: [0; 16],
             passkey_round: 0,
@@ -1439,6 +1488,12 @@ impl<C: SmpCrypto> Initiator<C> {
         self.pub_x = DEBUG_PUBLIC_X;
         self.pub_y = DEBUG_PUBLIC_Y;
         self.debug_key = true;
+    }
+
+    /// Pair with the key pair of `local` if the peer says that it has that
+    /// data. Set before [`Self::start`].
+    pub fn set_local_oob(&mut self, local: LocalOob) {
+        self.local_oob = Some(local);
     }
 
     /// Record the peer's OOB data (from mgmt ADD_REMOTE_OOB_DATA)
@@ -1729,7 +1784,13 @@ impl<C: SmpCrypto> Initiator<C> {
         // OOB is selected when ONE OR BOTH sides have OOB data
         // (§2.3.5.1 table 2.7) — an AND here would silently
         // downgrade one-direction OOB to the IO-capability table.
-        self.method = if secure && self.features.oob_data_flag | peer.oob_data_flag != 0 {
+        // The peer's flag says that it has what this side handed out, if
+        // that is so (Linux `SMP_FLAG_LOCAL_OOB`).
+        let local = self
+            .local_oob
+            .take()
+            .filter(|_| secure && peer.oob_data_flag == 1);
+        self.method = if (secure && self.features.oob_data_flag != 0) || local.is_some() {
             PairingMethod::OutOfBand
         } else if mitm {
             by_io
@@ -1738,16 +1799,16 @@ impl<C: SmpCrypto> Initiator<C> {
         };
 
         if self.method == PairingMethod::OutOfBand {
-            // §2.3.5.6.4 rule 3: when the peer has no OOB data
-            // for us its flag is clear and our own `r` is zero.
-            // When its flag is set it holds OOB data we never
-            // minted (no READ_LOCAL_OOB_DATA yet) — the OOB
-            // authentication cannot run; fail instead of
-            // authenticating against a zero `r` we invented.
-            if peer.oob_data_flag == 0 {
-                self.r_own = [0; 16];
-            } else {
-                return Err(PairingError::OobNotAvailable);
+            // §2.3.5.6.4 rule 3: our own `r` is zero unless the peer
+            // has our data. Then the pairing takes the key pair that the
+            // data is about.
+            self.r_own = [0; 16];
+            if let Some(local) = local {
+                self.r_own = local.randomizer;
+                self.priv_key = Some(local.priv_key);
+                self.pub_x = local.pub_x;
+                self.pub_y = local.pub_y;
+                self.debug_key = local.debug;
             }
             // The peer's `r` is its OOB randomizer when we hold
             // its OOB data, else zero (rule 1/2).
@@ -2173,6 +2234,8 @@ pub struct Responder<C: SmpCrypto> {
     passkey: Option<u32>,
     /// Peer's OOB data (mgmt ADD_REMOTE_OOB_DATA), if any.
     peer_oob: Option<OobData>,
+    /// What this side has handed out, in case the peer has it.
+    local_oob: Option<LocalOob>,
     /// Our `r` for the f6 check values (§2.2.8 table 2.2): the
     /// passkey as a 128-bit integer for Passkey Entry, our OOB
     /// random for OOB, zero for Just Works / Numeric Comparison.
@@ -2306,6 +2369,7 @@ impl<C: SmpCrypto> Responder<C> {
             held: None,
             passkey: None,
             peer_oob: None,
+            local_oob: None,
             r_own: [0; 16],
             r_peer: [0; 16],
             passkey_round: 0,
@@ -2348,6 +2412,12 @@ impl<C: SmpCrypto> Responder<C> {
         self.pub_x = DEBUG_PUBLIC_X;
         self.pub_y = DEBUG_PUBLIC_Y;
         self.debug_key = true;
+    }
+
+    /// See [`Initiator::set_local_oob`]. Set before the Pairing Request
+    /// arrives.
+    pub fn set_local_oob(&mut self, local: LocalOob) {
+        self.local_oob = Some(local);
     }
 
     /// Record the peer's OOB data (from mgmt ADD_REMOTE_OOB_DATA)
@@ -2661,7 +2731,12 @@ impl<C: SmpCrypto> Responder<C> {
         if !secure {
             self.features_local.oob_data_flag = 0;
         }
-        self.method = if secure && peer.oob_data_flag | self.features_local.oob_data_flag != 0 {
+        // See [`Initiator::on_response`].
+        let local = self
+            .local_oob
+            .take()
+            .filter(|_| secure && peer.oob_data_flag == 1);
+        self.method = if (secure && self.features_local.oob_data_flag != 0) || local.is_some() {
             PairingMethod::OutOfBand
         } else if mitm != 0 {
             by_io
@@ -2670,15 +2745,13 @@ impl<C: SmpCrypto> Responder<C> {
         };
 
         if self.method == PairingMethod::OutOfBand {
-            // §2.3.5.6.4 rule 3: when the peer has no OOB data
-            // for us its flag is clear and our own `r` is zero.
-            // When its flag is set it holds OOB data we never
-            // minted — fail instead of authenticating against an
-            // invented `r`.
-            if peer.oob_data_flag == 0 {
-                self.r_own = [0; 16];
-            } else {
-                return Err(PairingError::OobNotAvailable);
+            self.r_own = [0; 16];
+            if let Some(local) = local {
+                self.r_own = local.randomizer;
+                self.priv_key = Some(local.priv_key);
+                self.pub_x = local.pub_x;
+                self.pub_y = local.pub_y;
+                self.debug_key = local.debug;
             }
             self.r_peer = self.peer_oob.map(|o| o.randomizer).unwrap_or([0; 16]);
         }

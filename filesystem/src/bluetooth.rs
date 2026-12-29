@@ -32,6 +32,9 @@ pub enum MgmtAudience {
     AllBut(MgmtSocket),
     /// This one alone: the end of a command of its.
     Only(MgmtSocket),
+    /// Those but this one that have read the local out of band data before
+    /// (Linux `HCI_MGMT_OOB_DATA_EVENTS`).
+    OobReadersBut(MgmtSocket),
 }
 
 /// Handler shape: one mgmt command frame, whether the socket it came from is

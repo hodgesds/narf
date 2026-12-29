@@ -4647,7 +4647,6 @@ fn smp_fail_reason(err: &PairingError) -> u8 {
         }
         PairingError::NumericComparisonRejected => smp::SMP_FAILED_NUMERIC_COMPARISON_FAILED,
         PairingError::PasskeyEntryFailed => smp::SMP_FAILED_PASSKEY_ENTRY,
-        PairingError::OobNotAvailable => smp::SMP_FAILED_OOB_NOT_AVAILABLE,
         PairingError::AuthRequirements => smp::SMP_FAILED_AUTH_REQUIREMENTS,
         PairingError::KeySize => smp::SMP_FAILED_ENCRYPTION_KEY_SIZE,
         PairingError::KeyRejected => smp::SMP_FAILED_KEY_REJECTED,
@@ -4774,6 +4773,9 @@ impl PumpCore {
         initiator.require_level(level);
         if crate::mgmt::uses_debug_keys(self.index as u16) {
             initiator.use_debug_key();
+        }
+        if let Some(local) = crate::mgmt::local_oob(self.index as u16) {
+            initiator.set_local_oob(local);
         }
         let req = initiator.start();
         let conn = self
@@ -6391,6 +6393,7 @@ impl PumpCore {
         let io = self.smp_io_capability();
         let oob = crate::mgmt::remote_oob(self.index as u16, &peer);
         let debug = crate::mgmt::uses_debug_keys(self.index as u16);
+        let local_oob = crate::mgmt::local_oob(self.index as u16);
         if pdu.code == smp::SMP_SECURITY_REQUEST {
             // Part H §3.6.7: the Peripheral asks the Central to
             // initiate security. The Security Request itself is
@@ -6406,6 +6409,9 @@ impl PumpCore {
             }
             if debug {
                 initiator.use_debug_key();
+            }
+            if let Some(local) = local_oob {
+                initiator.set_local_oob(local);
             }
             let req = initiator.start();
             self.connections[conn_idx].smp = Some(SmpSession::Initiator(initiator));
@@ -6429,6 +6435,9 @@ impl PumpCore {
         }
         if debug {
             responder.use_debug_key();
+        }
+        if let Some(local) = local_oob {
+            responder.set_local_oob(local);
         }
         self.connections[conn_idx].smp = Some(SmpSession::Responder(responder));
         true

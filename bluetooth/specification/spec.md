@@ -451,11 +451,18 @@ identity and complete firmware/protocol enable before generic HCI commands.
   flows run through mgmt: USER_CONFIRM_REQUEST / USER_PASSKEY_REQUEST /
   PASSKEY_NOTIFY events and USER_CONFIRM_REPLY / NEG_REPLY,
   USER_PASSKEY_REPLY / NEG_REPLY commands; ADD/REMOVE_REMOTE_OOB_DATA
-  hold the peer's P-256 OOB data for the pump (LE: 71-byte form,
-  P-192 fields zero). PIN_CODE_REPLY / NEG_REPLY are recognised
+  (`mgmt_oob.rs`) hold what peers have handed out over another channel: for LE
+  the P-256 pair (71-byte form, P-192 fields zero), for BR/EDR also or only the
+  P-192 pair, with which the IO Capability Request Reply and the Remote OOB
+  Data Request are answered. PIN_CODE_REPLY / NEG_REPLY are recognised
   and refused as NOT_SUPPORTED (BR/EDR-only, no legacy pairing
-  backend); READ_LOCAL_OOB_DATA is NOT_SUPPORTED (no stable local
-  SC keypair yet). DISCONNECT (issue #1527, powered-only) is async
+  backend). READ_LOCAL_OOB_DATA has the controller make the data for BR/EDR.
+  READ_LOCAL_OOB_EXT_DATA gives the same as EIR records, or for LE those of
+  address, role, flags and, with Secure Connections, a fresh hash and
+  randomizer. A peer that says in the feature exchange that it has them pairs
+  with the key pair that they are about, until the next are read or the
+  controller is powered off (`smp::LocalOob`). The sockets that have read such
+  data before are told of new with LOCAL_OOB_DATA_UPDATED (0x0026). DISCONNECT (issue #1527, powered-only) is async
   like PAIR_DEVICE — no immediate reply, Command Complete echoing
   the address when the link has ended. A controller that refuses the HCI
   command does not keep the link: the host is done with it (Linux

@@ -17,8 +17,8 @@
 //!   has no ADD_UUID.
 //! - `blocked_keys` (0444): SET_BLOCKED_KEYS' keys with their types, newest
 //!   first.
-//! - `remote_oob` (0400): ADD_REMOTE_OOB_DATA's LE (P-256) data, `present`
-//!   2 and zero P-192 values as `hci_add_remote_oob_data` keeps an LE entry.
+//! - `remote_oob` (0400): ADD_REMOTE_OOB_DATA's data, with which values are
+//!   `present` (1 P-192, 2 P-256) and zeroes for those that are not.
 //! - `use_debug_keys` (0444): `Y` when SET_DEBUG_KEYS has this side pair with
 //!   the debug key pair (`HCI_USE_DEBUG_KEYS`).
 //! - `sc_only_mode` (0444): `Y` in Secure Connections Only mode
@@ -102,21 +102,22 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `remote_oob_show`'s lines; `peer` is `[0 public / 1 random, bd_addr]`
-/// and the type printed is the mgmt address type Linux stores.
-pub(crate) fn remote_oob_text(entries: &[([u8; 7], crate::smp::OobData)]) -> String {
+/// `remote_oob_show`'s lines; `peer` starts with the mgmt address type.
+pub(crate) fn remote_oob_text(entries: &[([u8; 7], crate::mgmt::RemoteOob)]) -> String {
     let mut out = String::new();
     for (peer, data) in entries {
         let mut addr = [0u8; 6];
         addr.copy_from_slice(&peer[1..7]);
+        let (p192, p256) = (data.p192.unwrap_or_default(), data.p256.unwrap_or_default());
         out.push_str(&format!(
-            "{} (type {}) 2 {} {} {} {}\n",
+            "{} (type {}) {} {} {} {} {}\n",
             bdaddr_r(&addr),
-            peer[0] + 1,
-            hex(&[0; 16]),
-            hex(&[0; 16]),
-            hex(&data.hash),
-            hex(&data.randomizer)
+            peer[0],
+            data.present(),
+            hex(&p192.hash),
+            hex(&p192.randomizer),
+            hex(&p256.hash),
+            hex(&p256.randomizer)
         ));
     }
     out
@@ -425,11 +426,14 @@ mod tests {
     /// The `hci_debugfs.c` line formats (`%pMR`, `%*phN`, the identity
     /// address choice, newest-first IRKs, an LE OOB entry).
     fn smoke_bluetooth_debugfs_line_formats() -> TestResult {
-        let oob = crate::smp::OobData {
-            hash: [0x11; 16],
-            randomizer: [0x22; 16],
+        let oob = crate::mgmt::RemoteOob {
+            p192: None,
+            p256: Some(crate::smp::OobData {
+                hash: [0x11; 16],
+                randomizer: [0x22; 16],
+            }),
         };
-        let peer = [1, 0x06, 0x05, 0x04, 0x03, 0x02, 0xc1];
+        let peer = [2, 0x06, 0x05, 0x04, 0x03, 0x02, 0xc1];
         let zero = "00".repeat(16);
         let want = format!(
             "c1:02:03:04:05:06 (type 2) 2 {zero} {zero} {} {}\n",

@@ -1262,6 +1262,70 @@ fn smoke_smp_just_works_waits_for_the_user() -> TestResult {
 }
 kernel_test_in!("bluetooth/smp", smoke_smp_just_works_waits_for_the_user);
 
+/// A peer that has what this side handed out over another channel pairs with
+/// the key pair that it is about, in either role, and gets an authenticated
+/// key. One that only says so pairs as the capabilities allow (Linux
+/// `sc_send_public_key`, `sc_select_method`).
+fn smoke_smp_local_oob_data() -> TestResult {
+    use crate::smp::{
+        Initiator, IoCapability, LocalOob, PairingMethod, PairingState, Responder, ResponderState,
+    };
+
+    let none = IoCapability::NoInputNoOutput;
+    for holder_starts in [true, false] {
+        let crypto = GateCrypto::new(0xC0);
+        let Some(local) = LocalOob::draw(&crypto, false) else {
+            return TestResult::Fail("no local data");
+        };
+        let data = local.data(&crypto);
+        let mut i = Initiator::with_io_capability(GateCrypto::new(0xA0), [1; 7], [2; 7], none);
+        let mut r = Responder::with_io_capability(GateCrypto::new(0xB0), [1; 7], [2; 7], none);
+        if holder_starts {
+            i.set_peer_oob(data);
+            r.set_local_oob(local);
+        } else {
+            i.set_local_oob(local);
+            r.set_peer_oob(data);
+        }
+        let mut to_r = alloc::vec![i.start()];
+        for _ in 0..6 {
+            let mut to_i = Vec::new();
+            for pdu in core::mem::take(&mut to_r) {
+                match r.feed(&pdu) {
+                    Ok(out) => to_i.extend(out),
+                    Err(_) => return TestResult::Fail("the responder refused"),
+                }
+            }
+            for pdu in to_i {
+                match i.feed(&pdu) {
+                    Ok(out) => to_r.extend(out),
+                    Err(_) => return TestResult::Fail("the initiator refused"),
+                }
+            }
+        }
+        if i.method != PairingMethod::OutOfBand
+            || i.state != PairingState::AuthComplete
+            || r.state != ResponderState::AuthComplete
+            || i.ltk != r.ltk
+        {
+            return TestResult::Fail("the two sides did not pair with the data");
+        }
+    }
+
+    // Nothing was handed out here.
+    let mut r = Responder::with_io_capability(GateCrypto::new(0xB0), [1; 7], [2; 7], none);
+    let mut i = Initiator::with_io_capability(GateCrypto::new(0xA0), [1; 7], [2; 7], none);
+    i.set_peer_oob(crate::smp::OobData {
+        hash: [1; 16],
+        randomizer: [2; 16],
+    });
+    if r.feed(&i.start()).is_err() || r.method != PairingMethod::JustWorks {
+        return TestResult::Fail("data that nobody handed out decided about the method");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("bluetooth/smp", smoke_smp_local_oob_data);
+
 /// What either role makes of a peer with `io`, `auth_req` and `key_size`,
 /// itself with `own_io` on a link that needs `level`.
 fn judge_features(

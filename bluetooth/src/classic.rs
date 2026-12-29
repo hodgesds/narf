@@ -267,6 +267,20 @@ pub fn build_user_passkey_negative_reply(bd_addr: [u8; 6]) -> Command {
     Command::with_params(op::HCI_USER_PASSKEY_REQUEST_NEGATIVE_REPLY, &bd_addr)
 }
 
+/// `HCI_Remote_OOB_Data_Request_Reply` (§7.1.34) with hash and randomizer for
+/// P-192 in `values`, or `HCI_Remote_OOB_Extended_Data_Request_Reply`
+/// (§7.1.53) with those for P-256 after them.
+pub fn build_remote_oob_data_reply(bd_addr: [u8; 6], values: &[u8]) -> Command {
+    let opcode = if values.len() > 32 {
+        op::HCI_REMOTE_OOB_EXTENDED_DATA_REQUEST_REPLY
+    } else {
+        op::HCI_REMOTE_OOB_DATA_REQUEST_REPLY
+    };
+    let mut params = bd_addr.to_vec();
+    params.extend_from_slice(values);
+    Command::with_params(opcode, &params)
+}
+
 /// `HCI_Remote_OOB_Data_Request_Negative_Reply` (§7.1.35).
 pub fn build_remote_oob_data_negative_reply(bd_addr: [u8; 6]) -> Command {
     Command::with_params(op::HCI_REMOTE_OOB_DATA_REQUEST_NEGATIVE_REPLY, &bd_addr)

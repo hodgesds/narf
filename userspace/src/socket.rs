@@ -741,6 +741,12 @@ pub const MSG_TRUNC: u32 = 0x20;
 /// broken-pipe send would otherwise raise to the caller.
 pub const MSG_NOSIGNAL: u32 = 0x4000;
 pub const MSG_MORE: u32 = 0x8000;
+/// Whether the mgmt frame `reply` is the Command Complete of a
+/// READ_LOCAL_OOB_EXT_DATA (0x003b) that has succeeded.
+fn has_read_oob(reply: &[u8]) -> bool {
+    matches!(reply, [0x01, 0x00, _, _, _, _, 0x3b, 0x00, 0x00, ..])
+}
+
 impl SocketFile {
     /// Whether an AF_UNIX datagram of `sender` has to wait while `queued` of
     /// them are here (`unix_recvq_full`, #4095 item 1). Those of a socket that
@@ -2189,6 +2195,9 @@ enum SocketState {
         /// decides what the `RAW` channel receives. It starts out empty and
         /// lets nothing through.
         filter: [u8; HCI_FILTER_LEN],
+        /// The socket has read this side's out of band data, and is told of
+        /// new (`HCI_MGMT_OOB_DATA_EVENTS`).
+        reads_oob: bool,
     },
     /// Connection-oriented AF_BLUETOOTH protocols (L2CAP/RFCOMM/SCO; the
     /// protocol is `self.protocol`). `bound` holds the raw sockaddr body set
@@ -3031,6 +3040,7 @@ impl SocketFile {
                 trusted: false,
                 replies: VecDeque::new(),
                 filter: [0; HCI_FILTER_LEN],
+                reads_oob: false,
             }
         } else if domain == AF_BLUETOOTH {
             // L2CAP / RFCOMM / SCO — connection-oriented protocol family.
@@ -7685,19 +7695,24 @@ impl SocketFile {
             let number = socket.mgmt_number();
             // The end of a command goes to whoever has sent it.
             let (addressed, any_trust) = match audience {
-                MgmtAudience::AllBut(asker) => (number != asker, untrusted_too),
+                MgmtAudience::AllBut(asker) | MgmtAudience::OobReadersBut(asker) => {
+                    (number != asker, untrusted_too)
+                }
                 MgmtAudience::Only(asker) => (number == asker, true),
             };
+            let readers_only = matches!(audience, MgmtAudience::OobReadersBut(_));
             let mut state = socket.state.lock();
             if let SocketState::Bluetooth {
                 channel,
                 trusted,
                 replies,
+                reads_oob,
                 ..
             } = &mut *state
             {
                 if *channel == HCI_CHANNEL_CONTROL
                     && addressed
+                    && (*reads_oob || !readers_only)
                     && (*trusted || any_trust)
                     && replies.len() < HCI_RX_LIMIT
                 {
@@ -7887,7 +7902,13 @@ impl SocketFile {
                         narf_filesystem::bluetooth::mgmt_handle(buf, trusted, self.mgmt_number())
                     {
                         let mut state = self.state.lock();
-                        if let SocketState::Bluetooth { replies: queue, .. } = &mut *state {
+                        if let SocketState::Bluetooth {
+                            replies: queue,
+                            reads_oob,
+                            ..
+                        } = &mut *state
+                        {
+                            *reads_oob |= replies.iter().any(|r| has_read_oob(r));
                             let room = HCI_RX_LIMIT.saturating_sub(queue.len());
                             queue.extend(replies.into_iter().take(room));
                         }

@@ -176,6 +176,13 @@ pub const HCI_PIN_CODE_REQUEST_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x000D);
 pub const HCI_PIN_CODE_REQUEST_NEGATIVE_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x000E);
 /// HCI_User_Passkey_Request_Negative_Reply (§7.1.33): BD_ADDR(6).
 pub const HCI_USER_PASSKEY_REQUEST_NEGATIVE_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x002F);
+/// HCI_Remote_OOB_Extended_Data_Request_Reply (§7.1.53): BD_ADDR(6), then
+/// hash and randomizer (16 each) for P-192 and for P-256.
+pub const HCI_REMOTE_OOB_EXTENDED_DATA_REQUEST_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x0045);
+/// HCI_Read_Local_OOB_Data (§7.3.60).
+pub const HCI_READ_LOCAL_OOB_DATA: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x0057);
+/// HCI_Read_Local_OOB_Extended_Data (§7.3.95).
+pub const HCI_READ_LOCAL_OOB_EXTENDED_DATA: u16 = opcode(OGF_CONTROLLER_BASEBAND, 0x007D);
 /// HCI_Remote_OOB_Data_Request_Negative_Reply (§7.1.35): BD_ADDR(6).
 pub const HCI_REMOTE_OOB_DATA_REQUEST_NEGATIVE_REPLY: u16 = opcode(OGF_LINK_CONTROL, 0x0033);
 /// HCI_IO_Capability_Request_Negative_Reply (§7.1.36): BD_ADDR(6) +

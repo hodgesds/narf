@@ -57,6 +57,12 @@ pub(super) fn capable(index: u16) -> bool {
     capable
 }
 
+/// Whether BR/EDR pairings of controller `index` use Secure Connections
+/// (Linux `bredr_sc_enabled`).
+pub(crate) fn bredr_secure(index: u16) -> bool {
+    secure_connections(index) != SecureConnections::Off && capable(index)
+}
+
 /// Tell the controller whether to do Secure Connections on BR/EDR. One that
 /// does not know the command does not do them, which is no failure.
 pub(super) fn apply(index: u16, on: bool) -> Result<(), u8> {

@@ -336,7 +336,7 @@ pub fn auth_req(p: &Pairing) -> u8 {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum IoCapAnswer {
     /// IO_Capability_Request_Reply with these fields.
-    Reply { io_cap: u8, oob: u8, auth: u8 },
+    Reply { io_cap: u8, auth: u8 },
     /// IO_Capability_Request_Negative_Reply, pairing not allowed.
     Reject,
 }
@@ -368,7 +368,6 @@ pub fn io_capability_answer(p: &mut Pairing, bondable: bool) -> IoCapAnswer {
     }
     IoCapAnswer::Reply {
         io_cap,
-        oob: 0,
         auth: p.auth_type,
     }
 }
@@ -608,7 +607,6 @@ mod tests {
         if start
             != (IoCapAnswer::Reply {
                 io_cap: IO_DISPLAY_YES_NO,
-                oob: 0,
                 auth: AT_GENERAL_BONDING | 1,
             })
         {

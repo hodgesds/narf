@@ -52,6 +52,9 @@ use crate::opcode as op;
 #[path = "mgmt_accept.rs"]
 mod accept;
 pub(crate) use accept::{accepts, scan_change};
+#[path = "mgmt_oob.rs"]
+mod oob;
+pub(crate) use oob::{bredr_answer, bredr_present, local_oob, remote_oob, RemoteOob};
 #[path = "mgmt_secure_conn.rs"]
 mod secure_conn;
 #[cfg(any(test, feature = "kernel-test"))]
@@ -164,6 +167,7 @@ const EV_DEVICE_ADDED: u16 = 0x001a;
 const EV_DEVICE_REMOVED: u16 = 0x001b;
 const EV_ADVERTISING_ADDED: u16 = 0x0023;
 const EV_ADVERTISING_REMOVED: u16 = 0x0024;
+const EV_LOCAL_OOB_DATA_UPDATED: u16 = 0x0026;
 const EV_DEVICE_FLAGS_CHANGED: u16 = 0x002a;
 const EV_SECURITY_LEVEL_CHANGED: u16 = 0x0034;
 
@@ -361,13 +365,6 @@ pub(crate) fn simple_pairing(index: u16) -> bool {
 /// behaviour all earlier pairings had.
 static IO_CAPABILITY: IrqSafeSpinLock<BTreeMap<u16, u8>> = IrqSafeSpinLock::new(BTreeMap::new());
 
-/// Remote OOB data per controller, set by ADD_REMOTE_OOB_DATA
-/// (mgmt-api 0x0021): peer address → the peer's P-256 OOB
-/// hash + randomizer. The pump reads it when a session for that
-/// peer starts; REMOVE_REMOTE_OOB_DATA clears it.
-static REMOTE_OOB: IrqSafeSpinLock<BTreeMap<u16, BTreeMap<[u8; 7], crate::smp::OobData>>> =
-    IrqSafeSpinLock::new(BTreeMap::new());
-
 /// IO capability the pump advertises for controller `index`:
 /// the SET_IO_CAPABILITY value, or NoInputNoOutput when unset.
 pub(crate) fn io_capability(index: u16) -> u8 {
@@ -375,14 +372,6 @@ pub(crate) fn io_capability(index: u16) -> u8 {
         .lock()
         .get(&index)
         .unwrap_or(&(crate::smp::IoCapability::NoInputNoOutput as u8))
-}
-
-/// Remote OOB data held for `peer` on controller `index`, if any.
-pub(crate) fn remote_oob(index: u16, peer: &[u8; 7]) -> Option<crate::smp::OobData> {
-    REMOTE_OOB
-        .lock()
-        .get(&index)
-        .and_then(|m| m.get(peer).copied())
 }
 
 /// A DISCONNECT that waits for its link to end.
@@ -552,7 +541,7 @@ pub fn __test_reset() {
     PENDING_PAIR_BREDR.lock().clear();
     LINK_KEYS.lock().clear();
     IO_CAPABILITY.lock().clear();
-    REMOTE_OOB.lock().clear();
+    oob::__test_reset();
     PENDING_DISCONNECT.lock().clear();
     NAME_SET.lock().clear();
     CLASS_SET.lock().clear();
@@ -606,8 +595,8 @@ pub(crate) struct DebugState {
     pub irks: Vec<Irk>,
     /// SET_BLOCKED_KEYS' keys.
     pub blocked_keys: Vec<identity::BlockedKey>,
-    /// ADD_REMOTE_OOB_DATA's LE (P-256) data per peer.
-    pub remote_oob: Vec<([u8; 7], crate::smp::OobData)>,
+    /// ADD_REMOTE_OOB_DATA's data per peer, by mgmt address type.
+    pub remote_oob: Vec<([u8; 7], RemoteOob)>,
 }
 
 /// Snapshot of controller `index`'s [`DebugState`].
@@ -626,11 +615,7 @@ pub(crate) fn debug_state(index: u16) -> DebugState {
         rpa: identity::last_own_rpa(index).map(|(rpa, _)| rpa),
         irks: identity::irks(index).to_vec(),
         blocked_keys: identity::blocked(index).to_vec(),
-        remote_oob: REMOTE_OOB
-            .lock()
-            .get(&index)
-            .map(|m| m.iter().map(|(peer, data)| (*peer, *data)).collect())
-            .unwrap_or_default(),
+        remote_oob: oob::remotes(index),
     }
 }
 
@@ -948,6 +933,7 @@ fn set_powered_inner(index: u16, from: MgmtSocket, on: bool) -> Result<u32, u8> 
         // power-on generates a fresh RPA, and any programmed
         // random address is forgotten with the controller state.
         identity::drop_own_rpa(index);
+        oob::forget_local(index);
         identity::set_advertised(index, None);
         identity::set_programmed(index, None);
         publish_but(from, &new_settings(index, settings));
@@ -1725,88 +1711,6 @@ fn user_passkey_reply(index: u16, opcode: u16, params: &[u8]) -> Vec<u8> {
             None => cmd_status(index, opcode, STATUS_FAILED),
         }
     }
-}
-
-/// READ_LOCAL_OOB_DATA (0x0020): refused as NOT_SUPPORTED.
-/// Minting local OOB data means committing a public key in the
-/// OOB hash (`f4(PK, PK, r, 0)`) that the pairing must then use,
-/// and sessions generate a fresh keypair per pairing — there is
-/// no stable local SC keypair to hash yet. Emitting OOB data
-/// for a key that will never be used would silently break the
-/// peer's authentication, so the command is refused until the
-/// stable-keypair gap is closed (remainder).
-fn read_local_oob_data(index: u16) -> Vec<u8> {
-    if (index as usize) >= controller::controller_count() {
-        return cmd_status(index, OP_READ_LOCAL_OOB_DATA, STATUS_INVALID_INDEX);
-    }
-    if current_settings(index) & SETTING_POWERED == 0 {
-        return cmd_status(index, OP_READ_LOCAL_OOB_DATA, STATUS_NOT_POWERED);
-    }
-    cmd_status(index, OP_READ_LOCAL_OOB_DATA, STATUS_NOT_SUPPORTED)
-}
-
-/// ADD_REMOTE_OOB_DATA (0x0021): `addr (6) + type (1) +
-/// hash_192 (16) + rand_192 (16) [+ hash_256 (16) + rand_256
-/// (16)]`. For LE the P-256 pair is the OOB data and the P-192
-/// fields must be zero (mgmt-api); a 39-byte call carries no LE
-/// OOB data and is INVALID_PARAMS. Usable while unpowered; the
-/// data is held until a session for that peer starts.
-fn add_remote_oob_data(index: u16, params: &[u8]) -> Vec<u8> {
-    if (index as usize) >= controller::controller_count() {
-        return cmd_status(index, OP_ADD_REMOTE_OOB_DATA, STATUS_INVALID_INDEX);
-    }
-    if params.len() != 39 && params.len() != 71 {
-        return cmd_status(index, OP_ADD_REMOTE_OOB_DATA, STATUS_INVALID_PARAMS);
-    }
-    let peer = match le_peer(params) {
-        Ok(peer) => peer,
-        Err(status) => return cmd_status(index, OP_ADD_REMOTE_OOB_DATA, status),
-    };
-    if params.len() != 71 {
-        return cmd_status(index, OP_ADD_REMOTE_OOB_DATA, STATUS_INVALID_PARAMS);
-    }
-    if params[7..39] != [0u8; 32] {
-        return cmd_status(index, OP_ADD_REMOTE_OOB_DATA, STATUS_INVALID_PARAMS);
-    }
-    let mut hash = [0u8; 16];
-    hash.copy_from_slice(&params[39..55]);
-    let mut randomizer = [0u8; 16];
-    randomizer.copy_from_slice(&params[55..71]);
-    REMOTE_OOB
-        .lock()
-        .entry(index)
-        .or_default()
-        .insert(peer, crate::smp::OobData { hash, randomizer });
-    cmd_complete(
-        index,
-        OP_ADD_REMOTE_OOB_DATA,
-        STATUS_SUCCESS,
-        &addr_reply(&peer),
-    )
-}
-
-/// REMOVE_REMOTE_OOB_DATA (0x0022): `addr (6) + type (1)`.
-/// An all-zero address clears every entry for the controller.
-/// Usable while unpowered.
-fn remove_remote_oob_data(index: u16, params: &[u8]) -> Vec<u8> {
-    if (index as usize) >= controller::controller_count() {
-        return cmd_status(index, OP_REMOVE_REMOTE_OOB_DATA, STATUS_INVALID_INDEX);
-    }
-    let peer = match le_peer(params) {
-        Ok(peer) => peer,
-        Err(status) => return cmd_status(index, OP_REMOVE_REMOTE_OOB_DATA, status),
-    };
-    if params[..6] == [0u8; 6] {
-        let _ = REMOTE_OOB.lock().remove(&index);
-    } else if let Some(map) = REMOTE_OOB.lock().get_mut(&index) {
-        map.remove(&peer);
-    }
-    cmd_complete(
-        index,
-        OP_REMOVE_REMOTE_OOB_DATA,
-        STATUS_SUCCESS,
-        &addr_reply(&peer),
-    )
 }
 
 /// Advertised mgmt protocol version/revision (`MGMT_VERSION` / `MGMT_REVISION`).
@@ -4606,6 +4510,7 @@ const EVENTS: &[u16] = &[
     EV_DEVICE_REMOVED,
     EV_ADVERTISING_ADDED,
     EV_ADVERTISING_REMOVED,
+    EV_LOCAL_OOB_DATA_UPDATED,
     EV_DEVICE_FLAGS_CHANGED,
     EV_SECURITY_LEVEL_CHANGED,
 ];
@@ -4856,11 +4761,11 @@ fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Vec<Vec<u8>>
         OP_READ_CONFIG_INFO => alloc::vec![read_config_info(index)],
         OP_SET_EXTERNAL_CONFIG => alloc::vec![set_external_config(index, params)],
         OP_READ_EXT_INDEX_LIST => alloc::vec![read_ext_index_list(index)],
-        // No public-address programming or extended OOB data in tree:
+        // No public-address programming in tree:
         // refuse by name
         // (NOT_SUPPORTED) instead of UNKNOWN_COMMAND so userspace
         // can tell the op exists but the controller cannot.
-        OP_SET_PUBLIC_ADDRESS | OP_READ_LOCAL_OOB_EXT_DATA => {
+        OP_SET_PUBLIC_ADDRESS => {
             alloc::vec![cmd_status(index, opcode, STATUS_NOT_SUPPORTED)]
         }
         OP_GET_PHY_CONFIGURATION => alloc::vec![get_phy_configuration(index)],
@@ -4881,9 +4786,12 @@ fn handle_inner(command: &[u8], trusted: bool, from: MgmtSocket) -> Vec<Vec<u8>>
         OP_USER_CONFIRM_NEG_REPLY => alloc::vec![user_confirm_reply(index, opcode, params)],
         OP_USER_PASSKEY_REPLY => alloc::vec![user_passkey_reply(index, opcode, params)],
         OP_USER_PASSKEY_NEG_REPLY => alloc::vec![user_passkey_reply(index, opcode, params)],
-        OP_READ_LOCAL_OOB_DATA => alloc::vec![read_local_oob_data(index)],
-        OP_ADD_REMOTE_OOB_DATA => alloc::vec![add_remote_oob_data(index, params)],
-        OP_REMOVE_REMOTE_OOB_DATA => alloc::vec![remove_remote_oob_data(index, params)],
+        OP_READ_LOCAL_OOB_DATA => alloc::vec![oob::read_local_oob_data(index)],
+        OP_ADD_REMOTE_OOB_DATA => alloc::vec![oob::add_remote_oob_data(index, params)],
+        OP_REMOVE_REMOTE_OOB_DATA => alloc::vec![oob::remove_remote_oob_data(index, params)],
+        OP_READ_LOCAL_OOB_EXT_DATA => {
+            alloc::vec![oob::read_local_oob_ext_data(index, from, params)]
+        }
         _ => alloc::vec![cmd_status(index, opcode, STATUS_UNKNOWN_COMMAND)],
     }
 }
@@ -4940,6 +4848,7 @@ pub fn forget_settings(index: u16) {
     crate::autoconnect::forget(index as usize);
     accept::forget(index);
     secure_conn::forget(index);
+    oob::forget(index);
 }
 
 /// `MGMT_EV_INDEX_ADDED` for a newly-registered controller (no parameters).
@@ -6919,6 +6828,7 @@ mod tests {
         let pin_ok = is_cmd_status(&pin, OP_PIN_CODE_REPLY, STATUS_NOT_CONNECTED);
         let pin_neg = handle(&mgmt_cmd(OP_PIN_CODE_NEG_REPLY, index, &addr_params));
         let pin_neg_ok = is_cmd_status(&pin_neg, OP_PIN_CODE_NEG_REPLY, STATUS_NOT_CONNECTED);
+        lt.enqueue_event(cc(op::HCI_READ_LOCAL_OOB_DATA, 0x01, &[]));
         let oob = handle(&mgmt_cmd(OP_READ_LOCAL_OOB_DATA, index, &[]));
         let oob_ok = is_cmd_status(&oob, OP_READ_LOCAL_OOB_DATA, STATUS_NOT_SUPPORTED);
         // Power off: the user replies are power-gated.
@@ -6949,68 +6859,143 @@ mod tests {
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_io_capability_and_user_replies);
 
-    /// #818: ADD/REMOVE_REMOTE_OOB_DATA validation and round-trip
-    /// through the pump-facing accessor. ADD works unpowered; LE
-    /// needs the 71-byte form with zero P-192 fields.
+    /// ADD_REMOTE_OOB_DATA and REMOVE_REMOTE_OOB_DATA take and refuse what
+    /// Linux `add_remote_oob_data` and `remove_remote_oob_data` do, and the
+    /// controller's questions are answered with the data of a BR/EDR peer.
     fn smoke_mgmt_remote_oob_data() -> TestResult {
-        let (_lt, index) = setup_controller(controller::ControllerInfo::default());
-        let peer6 = [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
-        let mut peer = [0u8; 7];
-        peer[1..7].copy_from_slice(&peer6);
-        let mut add_params = [0u8; 71];
-        add_params[..6].copy_from_slice(&peer6);
-        add_params[6] = 0x01; // LE public
-                              // P-192 fields (bytes 7..39) stay zero for LE.
-        add_params[39..55].copy_from_slice(&[0xAB; 16]);
-        add_params[55..71].copy_from_slice(&[0xCD; 16]);
-        let add = handle(&mgmt_cmd(OP_ADD_REMOTE_OOB_DATA, index, &add_params));
-        let add_ok = is_cmd_complete(&add, OP_ADD_REMOTE_OOB_DATA, STATUS_SUCCESS)
-            && add[0][9..15] == peer6[..]
-            && add[0][15] == 0x01;
-        let stored = remote_oob(index, &peer);
-        let stored_ok = stored
-            == Some(crate::smp::OobData {
-                hash: [0xAB; 16],
-                randomizer: [0xCD; 16],
-            });
-        let short = handle(&mgmt_cmd(OP_ADD_REMOTE_OOB_DATA, index, &add_params[..39]));
-        let short_ok = is_cmd_status(&short, OP_ADD_REMOTE_OOB_DATA, STATUS_INVALID_PARAMS);
-        let mut nonzero192 = add_params;
-        nonzero192[7] = 1;
-        let nz = handle(&mgmt_cmd(OP_ADD_REMOTE_OOB_DATA, index, &nonzero192));
-        let nz_ok = is_cmd_status(&nz, OP_ADD_REMOTE_OOB_DATA, STATUS_INVALID_PARAMS);
-        let mut bredr = add_params;
-        bredr[6] = 0x00;
-        let br = handle(&mgmt_cmd(OP_ADD_REMOTE_OOB_DATA, index, &bredr));
-        let br_ok = is_cmd_status(&br, OP_ADD_REMOTE_OOB_DATA, STATUS_NOT_SUPPORTED);
-        let mut rm_params = [0u8; 7];
-        rm_params[..6].copy_from_slice(&peer6);
-        rm_params[6] = 0x01;
-        let rm = handle(&mgmt_cmd(OP_REMOVE_REMOTE_OOB_DATA, index, &rm_params));
-        let rm_ok = is_cmd_complete(&rm, OP_REMOVE_REMOTE_OOB_DATA, STATUS_SUCCESS)
-            && remote_oob(index, &peer).is_none();
-        let rm_unknown = handle(&mgmt_cmd(OP_REMOVE_REMOTE_OOB_DATA, index, &rm_params));
-        let rm_unknown_ok = is_cmd_complete(&rm_unknown, OP_REMOVE_REMOTE_OOB_DATA, STATUS_SUCCESS);
-        // Re-add, then an all-zero address clears every entry.
-        let _ = handle(&mgmt_cmd(OP_ADD_REMOTE_OOB_DATA, index, &add_params));
-        let mut clear_params = [0u8; 7];
-        clear_params[6] = 0x01;
-        let clear = handle(&mgmt_cmd(OP_REMOVE_REMOTE_OOB_DATA, index, &clear_params));
-        let clear_ok = is_cmd_complete(&clear, OP_REMOVE_REMOTE_OOB_DATA, STATUS_SUCCESS)
-            && remote_oob(index, &peer).is_none();
-        cleanup_mgmt();
-        if !add_ok || !stored_ok {
-            return TestResult::Fail("ADD_REMOTE_OOB_DATA store failed");
+        use crate::smp::OobData;
+        let (lt, index, previous, mut ok) = bredr_fixture(true, true);
+        let bd = [0xB0, 0xB1, 0xB2, 0xB3, 0xB4, 0xB5];
+        // `[0 public, bd_addr]`, as the pump asks.
+        let peer = le_peer_key(ADDR_LE_PUBLIC, &bd);
+        let form = |kind: u8, p192: [u8; 2], p256: [u8; 2]| {
+            let mut params = bd.to_vec();
+            params.push(kind);
+            for fill in p192.into_iter().chain(p256) {
+                params.extend_from_slice(&[fill; 16]);
+            }
+            params
+        };
+        let add = |params: &[u8], status: u8| {
+            let reply = handle(&mgmt_cmd(OP_ADD_REMOTE_OOB_DATA, index, params));
+            is_cmd_complete(&reply, OP_ADD_REMOTE_OOB_DATA, status) && reply[0][9..] == params[..7]
+        };
+        let remove = |addr: [u8; 7], status: u8| {
+            let reply = handle(&mgmt_cmd(OP_REMOVE_REMOTE_OOB_DATA, index, &addr));
+            is_cmd_complete(&reply, OP_REMOVE_REMOTE_OOB_DATA, status)
+        };
+        // LE: the long form, without values for P-192.
+        let le = form(ADDR_LE_PUBLIC, [0, 0], [0xAB, 0xCD]);
+        let want = OobData {
+            hash: [0xAB; 16],
+            randomizer: [0xCD; 16],
+        };
+        ok &= add(&le, STATUS_SUCCESS) && remote_oob(index, &peer) == Some(want);
+        ok &= add(&le[..39], STATUS_INVALID_PARAMS)
+            && add(&form(ADDR_LE_PUBLIC, [1, 0], [2, 3]), STATUS_INVALID_PARAMS)
+            && add(&form(0x03, [0, 0], [2, 3]), STATUS_INVALID_PARAMS);
+        let odd = handle(&mgmt_cmd(OP_ADD_REMOTE_OOB_DATA, index, &le[..70]));
+        ok &= is_cmd_status(&odd, OP_ADD_REMOTE_OOB_DATA, STATUS_INVALID_PARAMS);
+        // BR/EDR: both forms.
+        let bredr = form(ADDR_BREDR, [0x11, 0x22], [0x33, 0x44]);
+        ok &= add(&bredr[..39], STATUS_SUCCESS) && bredr_present(index, &bd) == 1;
+        ok &= add(&bredr, STATUS_SUCCESS) && bredr_present(index, &bd) == 1;
+        let mut le_addr = [0u8; 7];
+        le_addr.copy_from_slice(&le[..7]);
+        ok &= remove(le_addr, STATUS_INVALID_PARAMS);
+        let ask = || {
+            feed(
+                &lt,
+                index,
+                bredr_event(EventCode::RemoteOobDataRequest, &bd),
+            )
+        };
+        ask();
+        let short = sent_last(
+            &lt,
+            op::HCI_REMOTE_OOB_DATA_REQUEST_REPLY,
+            &bd_then(&bd, &bredr[7..39]),
+        );
+        __test_set_secure_conn(index, crate::smp::SecureConnections::On);
+        ok &= bredr_present(index, &bd) == 3;
+        ask();
+        let long = sent_last(
+            &lt,
+            op::HCI_REMOTE_OOB_EXTENDED_DATA_REQUEST_REPLY,
+            &bd_then(&bd, &bredr[7..]),
+        );
+        __test_set_secure_conn(index, crate::smp::SecureConnections::Only);
+        ok &= bredr_present(index, &bd) == 2;
+        let mut bredr_info = [ADDR_BREDR; 7];
+        bredr_info[..6].copy_from_slice(&bd);
+        ok &= remove(bredr_info, STATUS_SUCCESS) && remove(bredr_info, STATUS_INVALID_PARAMS);
+        ask();
+        let none = sent_last(
+            &lt,
+            op::HCI_REMOTE_OOB_DATA_REQUEST_NEGATIVE_REPLY,
+            &bd_then(&bd, &[]),
+        );
+        // The zero address takes those of LE too.
+        ok &= remove([0; 7], STATUS_SUCCESS) && remote_oob(index, &peer).is_none();
+        bredr_teardown(previous);
+        if !ok {
+            return TestResult::Fail("a command for remote OOB data was not answered as in Linux");
         }
-        if !short_ok || !nz_ok || !br_ok {
-            return TestResult::Fail("ADD_REMOTE_OOB_DATA validation failed");
-        }
-        if !rm_ok || !rm_unknown_ok || !clear_ok {
-            return TestResult::Fail("REMOVE_REMOTE_OOB_DATA failed");
+        if !short || !long || !none {
+            return TestResult::Fail("a Remote OOB Data Request was not answered from the data");
         }
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_remote_oob_data);
+
+    /// READ_LOCAL_OOB_DATA and READ_LOCAL_OOB_EXT_DATA: what the controller
+    /// makes for BR/EDR, and what this side makes for LE.
+    fn smoke_mgmt_local_oob_data() -> TestResult {
+        use crate::smp::SecureConnections;
+        let (lt, index, previous, mut ok) = bredr_fixture(false, false);
+        crate::pump::test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+        let _ = set_setting_bit(index, SETTING_SSP, true);
+        let values: Vec<u8> = (1..=4u8).flat_map(|fill| [fill; 16]).collect();
+        lt.enqueue_event(cc(op::HCI_READ_LOCAL_OOB_DATA, 0, &values[..32]));
+        let read = handle(&mgmt_cmd(OP_READ_LOCAL_OOB_DATA, index, &[]));
+        ok &= is_cmd_complete(&read, OP_READ_LOCAL_OOB_DATA, STATUS_SUCCESS)
+            && read[0][9..] == values[..32];
+        __test_set_secure_conn(index, SecureConnections::On);
+        let extended = |kind: u8| handle(&mgmt_cmd(OP_READ_LOCAL_OOB_EXT_DATA, index, &[kind]));
+        lt.enqueue_event(cc(op::HCI_READ_LOCAL_OOB_EXTENDED_DATA, 0, &values));
+        let bredr = extended(0x01);
+        // Type, length, class (5), then four records of 18.
+        ok &= is_cmd_complete(&bredr, OP_READ_LOCAL_OOB_EXT_DATA, STATUS_SUCCESS)
+            && bredr[0][9..12] == [0x01, 77, 0]
+            && bredr[0].len() == 12 + 77
+            && bredr[0][17..19] == [17, 0x0e]
+            && bredr[0][19..35] == values[..16];
+        let le = extended(0x06);
+        // Address (9), role (3), hash and randomizer (18 each), flags (3).
+        ok &= is_cmd_complete(&le, OP_READ_LOCAL_OOB_EXT_DATA, STATUS_SUCCESS)
+            && le[0][9..12] == [0x06, 51, 0]
+            && le[0][12..14] == [8, 0x1b]
+            && le[0][14..20] == BREDR_OWN
+            && le[0][24..26] == [17, 0x22];
+        let held = local_oob(index).map(|local| local.data(&crate::pump::NarfSmpCrypto));
+        ok &= held.is_some_and(|d| le[0][26..42] == d.hash && le[0][44..60] == d.randomizer);
+        let told = CAPTURED
+            .lock()
+            .iter()
+            .filter(|e| e[..2] == EV_LOCAL_OOB_DATA_UPDATED.to_le_bytes())
+            .count();
+        let bad = extended(0x07);
+        ok &= is_cmd_complete(&bad, OP_READ_LOCAL_OOB_EXT_DATA, STATUS_INVALID_PARAMS)
+            && bad[0][9..] == [0x07, 0, 0];
+        crate::pump::test_entropy::clear();
+        bredr_teardown(previous);
+        if !ok || told != 2 {
+            return TestResult::Fail("the local OOB data was not what a peer needs");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_local_oob_data);
+
     /// #1528: CANCEL_PAIR_DEVICE aborts an in-flight mgmt
     /// pairing — the pending PAIR_DEVICE completes with
     /// CANCELLED on the event sink and the cancel itself

@@ -155,7 +155,8 @@ impl PumpCore {
                 let bondable = crate::mgmt::bondable(index as u16);
                 let answer = sec::io_capability_answer(self.pairing_entry(&bd), bondable);
                 let cmd = match answer {
-                    IoCapAnswer::Reply { io_cap, oob, auth } => {
+                    IoCapAnswer::Reply { io_cap, auth } => {
+                        let oob = crate::mgmt::bredr_present(index as u16, &bd);
                         classic::build_io_capability_reply_raw(bd, io_cap, oob, auth)
                     }
                     IoCapAnswer::Reject => classic::build_io_capability_negative_reply(
@@ -188,7 +189,11 @@ impl PumpCore {
             // No OOB data is ever offered (IO Capability Reply sends
             // OOB 0), so a request for it is refused.
             if let Some(bd) = parse_bd_addr_event(event, EventCode::RemoteOobDataRequest) {
-                self.send_classic(&classic::build_remote_oob_data_negative_reply(bd));
+                let cmd = match crate::mgmt::bredr_answer(index as u16, &bd) {
+                    Some(values) => classic::build_remote_oob_data_reply(bd, &values),
+                    None => classic::build_remote_oob_data_negative_reply(bd),
+                };
+                self.send_classic(&cmd);
             }
         } else if code == EventCode::SimplePairingComplete as u8 {
             if let Some(c) = SimplePairingComplete::parse(event) {
