@@ -1032,6 +1032,9 @@ impl OpenTty {
         if let Some(n) = port.vt() {
             crate::vt::allocate(n);
         }
+        if let PortKind::SerialPort(uart, _) = port.kind {
+            narf_drivers_serial::registry::opened(uart);
+        }
         Self {
             port,
             opened_at: port.hangups(),
@@ -1058,6 +1061,9 @@ impl Drop for OpenTty {
     fn drop(&mut self) {
         if self.port.opens.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.port.last_close();
+        }
+        if let PortKind::SerialPort(uart, _) = self.port.kind {
+            narf_drivers_serial::registry::closed(uart);
         }
     }
 }
@@ -1335,7 +1341,6 @@ static SERIAL_PORTS: IrqSafeSpinLock<Option<&'static [&'static TtyPort]>> =
 
 fn build_serial_ports() -> &'static [&'static TtyPort] {
     use narf_drivers_serial::registry::{self, UartFamily};
-    use narf_drivers_serial::uart_8250::UartBase;
     let entries = registry::uarts();
     let numbers = serial_numbers_for(&entries);
     let mut ports: Vec<&'static TtyPort> = Vec::new();
@@ -1356,12 +1361,7 @@ fn build_serial_ports() -> &'static [&'static TtyPort] {
         if narf_drivers_serial::serdev::owns(entry.base) {
             continue;
         }
-        let handle: &'static Uart8250 = Box::leak(Box::new(match entry.base {
-            UartBase::Io(port) => Uart8250::new(port, entry.irq),
-            UartBase::Mmio(addr) => {
-                Uart8250::new_mmio(addr, entry.irq, entry.reg_shift, entry.clock_hz)
-            }
-        }));
+        let handle: &'static Uart8250 = Box::leak(Box::new(entry.uart_8250()));
         ports.push(Box::leak(Box::new(TtyPort::new(PortKind::SerialPort(
             handle, index,
         )))));

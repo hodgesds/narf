@@ -26,6 +26,7 @@ extern crate alloc;
 
 pub mod ac;
 pub mod acpi_device_pm;
+pub mod acpi_lpss;
 pub mod acpi_pm_domain;
 mod acpi_supply_glue;
 pub mod acpi_thermal;
@@ -283,6 +284,11 @@ pub fn register_initcalls() {
     #[cfg(target_arch = "x86_64")]
     narf_init::register(Stage::Subsys, "pci-serial-pm", || {
         serial_pm::start();
+        InitResult::Ok
+    });
+    #[cfg(target_arch = "x86_64")]
+    narf_init::register(Stage::Subsys, "serial-lpss", || {
+        serial_pm::probe_lpss();
         InitResult::Ok
     });
     // `pci_pm_init` and `pci_acpi_setup` of the functions no driver did it

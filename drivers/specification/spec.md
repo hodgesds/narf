@@ -404,6 +404,11 @@ lines and the interrupts that the tty had set (`uart_suspend_port`,
 `uart_resume_port`). The callbacks are in `narf_power::serial_pm`, because
 `narf-power` depends on this crate; `pci_serial::set_port_pm` hands it the ports.
 
+A serial port of an Intel LPSS (`intel_lpss`) gets its clock, its reset and its
+registers' address from the same module. It sleeps while nobody has it open: who uses
+the 8250 of a registry entry takes the handle from `UartInfo::uart_8250` and calls
+`registry::opened` before the first access and `registry::closed` after the last one.
+
 LINUX-GAP: no `/sys/bus/serial`, no Apple `baud` property, no DMI table of
 tablets whose UART devices are bogus
 (`acpi_quirk_skip_serdev_enumeration`), no devices behind PCI UARTs or

@@ -231,7 +231,7 @@ pub struct LineSettings {
 /// The handle is stateless apart from its base/shift/clock — probe
 /// programs the hardware, then the handle may be dropped and rebuilt
 /// from the registry entry, as the PCI and LPSS probes already do.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Uart8250 {
     /// Register base address.
     pub base: UartBase,

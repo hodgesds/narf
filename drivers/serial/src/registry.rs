@@ -25,10 +25,12 @@
 
 extern crate alloc;
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_memory::PhysAddr;
 
-use crate::uart_8250::UartBase;
+use crate::uart_8250::{Uart8250, UartBase};
 
 /// Which UART hardware family a registry entry describes.
 ///
@@ -81,6 +83,57 @@ pub struct UartInfo {
     /// Device mapping). `None` means the physical base is directly
     /// reachable.
     pub virt: Option<u64>,
+}
+
+impl UartInfo {
+    /// A handle of this 8250 port, at the address that the kernel reaches. The port
+    /// may sleep: its user calls [`opened`] before the first access.
+    pub fn uart_8250(&self) -> Uart8250 {
+        let mut uart = match self.base {
+            UartBase::Io(port) => Uart8250::new(port, self.irq),
+            UartBase::Mmio(phys) => {
+                let va = self.virt.map_or(phys, PhysAddr::new);
+                Uart8250::new_mmio(va, self.irq, self.reg_shift, self.clock_hz)
+            }
+        };
+        uart.clock_hz = self.clock_hz;
+        uart
+    }
+}
+
+/// The power of a port that sleeps while nobody has it open (`uart_change_pm`).
+pub trait PortPower: Send + Sync {
+    /// The port runs when this returns.
+    fn get(&self);
+    fn put(&self);
+}
+
+type Powered = (UartBase, Arc<dyn PortPower>);
+static POWER: IrqSafeSpinLock<Vec<Powered>> = IrqSafeSpinLock::new(Vec::new());
+
+/// The port whose handles have the address `base` needs `power` to be used.
+pub fn set_power(base: UartBase, power: Arc<dyn PortPower>) {
+    POWER.lock().push((base, power));
+}
+
+fn power(uart: &Uart8250) -> Option<Arc<dyn PortPower>> {
+    let ports = POWER.lock();
+    let port = ports.iter().find(|(base, _)| *base == uart.base);
+    port.map(|(_, power)| power.clone())
+}
+
+/// A user of the port `uart` came. It may wait for the port's power.
+pub fn opened(uart: &Uart8250) {
+    if let Some(power) = power(uart) {
+        power.get();
+    }
+}
+
+/// A user of [`opened`] went.
+pub fn closed(uart: &Uart8250) {
+    if let Some(power) = power(uart) {
+        power.put();
+    }
 }
 
 static REGISTRY: IrqSafeSpinLock<Vec<UartInfo>> = IrqSafeSpinLock::new(Vec::new());

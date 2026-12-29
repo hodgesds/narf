@@ -706,6 +706,7 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "usb-serial-devfs",
         "usb-serial-pm",
         "usb-hid-touchpad-pm",
+        "usbnet-pm",
         "usb-ccid-devfs",
         "usb-fp-devfs",
         "usb-cdc-acm-devfs",
@@ -808,7 +809,6 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "amd-ccp",
         "leds/fw-dt",
         "serial-8250",
-        "serial-lpss",
         "serial-pci",
         "serial-acpi",
         #[cfg(not(feature = "bcm2835-aux-uart-no-builtin"))]
@@ -839,7 +839,10 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         #[cfg(not(feature = "btintel-pcie-no-builtin"))]
         "btintel-pcie",
         "devfreq",
+        "pci-serial-pm",
+        "serial-lpss",
         "lps0",
+        "pmc-atom",
         "s3-resume-hook",
         "cpu-pstate",
         #[cfg(not(feature = "intel-npu-no-builtin"))]
@@ -989,8 +992,10 @@ const BASELINE_X86_64: [&[&str]; 8] = [
         "bluetooth-devfs",
         "bluetooth-sysfs",
         "bluetooth-mgmt",
+        "pci-bus-pm",
         "suspend-stats-debugfs",
         "pm-trace",
+        "clk-disable-unused",
         "hibernate-resume",
         "hibernate-e2e",
         "power-monitor",

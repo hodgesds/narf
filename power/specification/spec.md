@@ -1308,6 +1308,18 @@ other device of the LPSS or the storage controllers runs. `exit_d3_state()`, bef
 a device wakes, wakes them first. The I2C and SPI drivers do this, at run time and
 in a suspend-to-idle.
 
+`acpi_lpss::PowerDomain` is `acpi_lpss_pm_domain` for one device: it keeps the private
+registers, runs the ACPI methods and calls `lpss_iosf`. It takes the ports from Skylake
+on too (`drivers/mfd/intel-lpss.c`). `PlatformPm` calls a driver (`PlatformDriver`)
+around it, at run time and in a sleep, always with the power on: the driver's suspend
+is in the suspend phase and the power goes in the late one.
+
+`serial_pm` gives the serial drivers their sleep, since they lie below this crate. A PCI
+port is shut down and programmed again (`pciserial_suspend_one`). `probe_lpss` finds the
+ports of an LPSS (`8250_dw.c`), maps them and registers them. Such a port has neither
+clock nor power while nobody has it open (`dw8250_runtime_suspend`):
+`registry::opened` and `closed` of the serial crate are its users.
+
 `pmc_atom` is that PMC (`drivers/platform/x86/pmc_atom.c`). At boot it keeps the LPC
 clock and the GPIOs from ending S0ix and registers the clocks that the chip gives to
 the board (`clk-pmc-atom.c`): `pmc_plt_clk_0` to `_5`, of which 3 is also `mclk` and
