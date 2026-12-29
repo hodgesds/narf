@@ -552,6 +552,7 @@ impl core::fmt::Debug for Readiness {
 impl Readiness {
     /// A cell whose initial level is `mask` and with no waiters.
     #[must_use]
+    #[track_caller]
     pub const fn new(mask: u32) -> Self {
         Readiness {
             inner: IrqSafeSpinLock::new(Inner {
@@ -965,6 +966,7 @@ impl core::fmt::Debug for WaitQueue {
 }
 
 impl Default for WaitQueue {
+    #[track_caller]
     fn default() -> Self {
         Self::new()
     }
@@ -973,6 +975,7 @@ impl Default for WaitQueue {
 impl WaitQueue {
     /// An empty wait queue.
     #[must_use]
+    #[track_caller]
     pub const fn new() -> Self {
         Self {
             waiters: Readiness::new(0),

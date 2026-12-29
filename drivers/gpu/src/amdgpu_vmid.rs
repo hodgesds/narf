@@ -150,7 +150,8 @@ pub fn track_ih_drains(on: bool) {
     IH_TRACKING.store(on, core::sync::atomic::Ordering::Release);
     if !on {
         let mut used = PASIDS.lock();
-        for (pasid, _) in core::mem::take(&mut *RETIRING.lock()) {
+        let retiring = core::mem::take(&mut *RETIRING.lock());
+        for (pasid, _) in retiring {
             used[usize::from(pasid) / 64] &= !(1 << (pasid % 64));
         }
     }

@@ -229,7 +229,9 @@ pub fn set_fake_trap(fake: Option<FakeTrapFn>) {
 fn dispatch(fn_id: u32, a1: u64, a2: u64, a3: u64) -> [u64; 4] {
     // Test-only seam: a fake trap replaces the real SMC/HVC.
     #[cfg(any(test, feature = "kernel-test"))]
-    if let Some(fake) = *FAKE_TRAP.lock() {
+    let fake = *FAKE_TRAP.lock();
+    #[cfg(any(test, feature = "kernel-test"))]
+    if let Some(fake) = fake {
         return fake(conduit(), fn_id, a1, a2, a3);
     }
     match CONDUIT.load(Ordering::Acquire) {

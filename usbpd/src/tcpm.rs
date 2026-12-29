@@ -616,7 +616,8 @@ impl SinkPort {
                 // so fall back to it in Ready (Linux tcpm keeps
                 // `explicit_contract` across a failed renegotiation)
                 // instead of hard-resetting a working contract.
-                if let Some(old) = self.renegotiating_from.lock().take() {
+                let old = self.renegotiating_from.lock().take();
+                if let Some(old) = old {
                     *self.contract.lock() = Some(old);
                     self.set_state(SinkState::Ready);
                     return Ok(StepOutcome::Ready { contract: old });

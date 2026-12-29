@@ -16,7 +16,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
@@ -1014,3 +1014,79 @@ fn smoke_led_blinks_in_hardware() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/leds", smoke_led_blinks_in_hardware);
+
+/// An LED behind a bus that answers later, as an I2C one is.
+#[derive(Debug)]
+struct SlowLed {
+    trigger: IrqSafeSpinLock<Trigger>,
+    set: AtomicU32,
+    set_under_spin_lock: AtomicU32,
+}
+
+impl LedDevice for SlowLed {
+    fn name(&self) -> &str {
+        "smoke::slow"
+    }
+    fn max_brightness(&self) -> u32 {
+        1
+    }
+    fn brightness(&self) -> u32 {
+        0
+    }
+    fn set_brightness(&self, _level: u32) {
+        use narf_lib::context::{atomic_reason, AtomicReason};
+        self.set.fetch_add(1, Ordering::Relaxed);
+        if matches!(atomic_reason(), Some(AtomicReason::SpinlocksHeld(_))) {
+            self.set_under_spin_lock.fetch_add(1, Ordering::Relaxed);
+        }
+        narf_scheduler::block_on_any(async {
+            for _ in 0..3 {
+                narf_scheduler::yield_now().await;
+            }
+        });
+    }
+    fn blink_set(&self, _on_ms: u32, _off_ms: u32) -> bool {
+        true
+    }
+    fn current_trigger(&self) -> Trigger {
+        self.trigger.lock().clone()
+    }
+    fn set_trigger(&self, trigger: Trigger) {
+        *self.trigger.lock() = trigger;
+    }
+}
+
+/// The engine and a change of trigger set an LED whose bus has to be waited
+/// for with no spin lock held: it kept interrupts off for the transfer.
+fn smoke_led_engine_waits_without_a_spin_lock() -> TestResult {
+    let led = Arc::new(SlowLed {
+        trigger: IrqSafeSpinLock::new(Trigger::DefaultOn),
+        set: AtomicU32::new(0),
+        set_under_spin_lock: AtomicU32::new(0),
+    });
+    register_led(led.clone());
+    crate::triggers::tick();
+    let by_tick = led.set.load(Ordering::Relaxed);
+    let device: Arc<dyn LedDevice> = led.clone();
+    // A trigger the LED runs by itself is stopped by turning the LED off.
+    crate::triggers::install_trigger(
+        &device,
+        Trigger::Timer {
+            on_ms: 10,
+            off_ms: 10,
+        },
+    );
+    crate::triggers::tick();
+    let before = led.set.load(Ordering::Relaxed);
+    crate::triggers::install_trigger(&device, Trigger::None);
+    let by_change = led.set.load(Ordering::Relaxed) != before;
+    unregister_led("smoke::slow");
+    if by_tick == 0 || !by_change {
+        return TestResult::Fail("the LED was not set");
+    }
+    if led.set_under_spin_lock.load(Ordering::Relaxed) != 0 {
+        return TestResult::Fail("the LED was set with a spin lock held");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers/leds", smoke_led_engine_waits_without_a_spin_lock);

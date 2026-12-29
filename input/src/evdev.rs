@@ -1880,7 +1880,8 @@ impl DeviceNode {
         // the hook may itself take producer locks (i8042's LED
         // exchange state).
         if let Some(bitmap) = led_change {
-            if let Some(sink) = *self.led_sink.lock() {
+            let sink = *self.led_sink.lock();
+            if let Some(sink) = sink {
                 sink(bitmap);
             }
             if let Some(output) = &self.outputs.event {
