@@ -1787,10 +1787,10 @@ fn write_segments(
             }
             let chunk = &mut page[..(ph.p_filesz - done).min(4096) as usize];
             let va = r.base.as_u64() + done;
-            if !space.read_dump_page(va, chunk)
-                && !(crate::mapped_file::fault_dumped_shmem(space, va)
-                    && space.read_dump_page(va, chunk))
-            {
+            let read = space.read_dump_page(va, chunk)
+                || (crate::mapped_file::fault_dumped_shmem(space, va)
+                    && space.read_dump_page(va, chunk));
+            if !read {
                 chunk.fill(0);
             }
             write_at(task, sink, limit, offset, chunk)?;

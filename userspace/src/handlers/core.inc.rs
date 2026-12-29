@@ -15236,6 +15236,10 @@ fn current_process_id() -> u64 {
     task_to_pid_raw(task).unwrap_or(task)
 }
 
+/// Calls the function with the policies that a shared segment has for its pages.
+pub type SegmentPolicyFn =
+    fn(handle: u64, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool;
+
 // ── Shmem syscalls ─────────────────────────────────────────────────
 //
 // Three syscalls (Create / Map / Destroy) form the shared-memory
@@ -15261,7 +15265,7 @@ pub struct ShmemSyscallVtable {
     pub usage: fn(handle: u64, first: u64, end: u64) -> (u64, u64),
     /// Call the function with the policies that a segment has for its pages. `false` if there
     /// is no such segment.
-    pub policy: fn(handle: u64, f: &mut dyn FnMut(&narf_memory::SharedPolicy)) -> bool,
+    pub policy: SegmentPolicyFn,
     /// The page at `phys` is to move: nobody new maps it until `replace_frame` or
     /// `end_move`. `false` if it can't move now.
     pub begin_move: fn(phys: u64) -> bool,
