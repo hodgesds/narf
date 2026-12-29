@@ -405,6 +405,118 @@ fn smoke_vmscan_used_page_stays() -> TestResult {
 }
 kernel_test_in!("memory/vmscan", smoke_vmscan_used_page_stays);
 
+/// A mapping of shared pages that ends tells which of them were used through it, however it
+/// ends, unless the program said that its use tells nothing.
+fn smoke_vmscan_use_counts_after_the_mapping() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3a80_0000;
+    const LEN: u64 = 2 * PAGE_SIZE;
+    #[derive(Clone, Copy)]
+    enum End {
+        Mapping,
+        Pages,
+        Space,
+    }
+    let cases = [
+        (End::Mapping, VmaAdvice::Normal, true),
+        (End::Pages, VmaAdvice::Normal, true),
+        (End::Space, VmaAdvice::Normal, true),
+        (End::Mapping, VmaAdvice::Sequential, false),
+    ];
+    let one = |end, advice, counts: bool, frames: [PhysAddr; 2]| -> Check {
+        // SAFETY: paging and the frame allocator are live in the kernel suite.
+        let space = unsafe { AddressSpace::new_for_user() }
+            .map_err(|_| TestResult::Skip("new_for_user unavailable"))?;
+        let mapped = space.map_region(Region {
+            base: VirtAddr::new(BASE),
+            len: LEN,
+            perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::SHARED,
+            phys: frames.to_vec().into(),
+        });
+        check(mapped.is_ok(), "fixture mapping")?;
+        // SAFETY: the inactive root is live and owns the region just mapped.
+        let there = unsafe { space.materialize_range(VirtAddr::new(BASE), LEN) };
+        check(there.is_ok(), "materialize")?;
+        // A page counts as used when it is mapped on aarch64.
+        space.clear_refs(ClearRefs::All);
+        // SAFETY: the transaction is held.
+        let advised = space
+            .with_vma_transaction(|| unsafe { space.advise_vmas_locked(BASE, BASE + LEN, advice) });
+        check(advised.is_ok(), "the advice was refused")?;
+        // SAFETY: the fixture's live root.
+        let used = unsafe { __set_accessed_for_test(space.root, page(BASE, 1)) };
+        check(used, "the page cannot be marked used")?;
+        match end {
+            End::Mapping => check(space.unmap_region(page(BASE, 0)).is_ok(), "munmap")?,
+            End::Pages => check(space.punch_fixed(page(BASE, 1), PAGE_SIZE).is_ok(), "punch")?,
+            End::Space => {}
+        }
+        drop(space);
+        let known = frames
+            .map(|phys| crate::frame::cow::frame_memcg_word(phys) & crate::vmstat::REFERENCED != 0);
+        check(!known[0], "a page counts as used that was not")?;
+        check(
+            known[1] == counts,
+            if counts {
+                "the use of a page is forgotten with its mapping"
+            } else {
+                "a use counts that tells nothing"
+            },
+        )
+    };
+    for (end, advice, counts) in cases {
+        let (Ok(first), Ok(second)) = (alloc_user_frame(), alloc_user_frame()) else {
+            return TestResult::Skip("no memory");
+        };
+        let outcome = one(
+            end,
+            advice,
+            counts,
+            [first.start_address(), second.start_address()],
+        );
+        free_frame(first);
+        free_frame(second);
+        if let Err(result) = outcome {
+            return result;
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory/vmscan", smoke_vmscan_use_counts_after_the_mapping);
+
+/// Pages that `mremap` moves were used if they were before.
+fn smoke_vmscan_moved_pages_stay_used() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3a90_0000;
+    const TO: u64 = 0x0000_0080_3aa0_0000;
+    const LEN: u64 = 2 * PAGE_SIZE;
+    run(|| {
+        let groups = Groups::new(&[None])?;
+        let space = space_with(BASE, 2, groups.id(0))?;
+        let outcome = (|| {
+            // SAFETY: the fixture's live root.
+            let used = unsafe { __set_accessed_for_test(space.root, page(BASE, 1)) };
+            check(used, "the page cannot be marked used")?;
+            // SAFETY: two ranges of whole pages apart from each other in this address space.
+            let moved =
+                unsafe { space.relocate_region(VirtAddr::new(BASE), LEN, VirtAddr::new(TO), LEN) };
+            check(moved.is_ok(), "mremap")?;
+            let used = |index| {
+                let at = page(TO, index);
+                let phys = space.page_backing(at).map(|(_, phys)| phys);
+                phys.is_some_and(|phys| space.page_use(at, phys, true).used)
+            };
+            check(used(1), "the use of a page is forgotten with its place")?;
+            // A page counts as used when it is mapped on aarch64.
+            check(
+                cfg!(target_arch = "aarch64") || !used(0),
+                "a page counts as used that was not",
+            )
+        })();
+        leave(space);
+        outcome
+    })
+}
+kernel_test_in!("memory/vmscan", smoke_vmscan_moved_pages_stay_used);
+
 /// `MADV_COLD` makes pages the next to go but one's own, `MADV_PAGEOUT` has them go at once,
 /// and both tell of a hole. What a mapping keeps locked they leave.
 fn smoke_vmscan_madvise_cold_and_pageout() -> TestResult {

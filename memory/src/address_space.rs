@@ -7154,7 +7154,10 @@ impl AddressSpace {
             // publishing the new region coordinates.
             // SAFETY: `source` remains owned by this address space under the
             // region locks, and its validated user range is still mapped.
-            unsafe { self.unmap_region_leaves_local(&source_view) };
+            unsafe {
+                self.carry_use(&moved, old_base, kept_pages);
+                self.unmap_region_leaves_local(&source_view);
+            }
 
             // Move the reverse-map authority in the same region transaction.
             // Reclaim and migration resolve a resident frame through rmap;
@@ -7485,7 +7488,10 @@ impl AddressSpace {
 
             // SAFETY: names exactly the validated source interval; kept
             // translations are already installed at their new coordinates.
-            unsafe { self.unmap_virtual_range_local(old_base, old_len >> 12) };
+            unsafe {
+                self.carry_use(&destination_leaf_view, old_base, kept_pages);
+                self.unmap_virtual_range_local(old_base, old_len >> 12);
+            }
             if tracks_resident_leaves {
                 for (index, &phys) in source_phys.indexed() {
                     if phys.raw() == 0 {
@@ -7878,7 +7884,10 @@ impl AddressSpace {
             }
             // SAFETY: the validated interval names exactly the source leaves;
             // backing stays owned by `moved` throughout the transition.
-            unsafe { self.unmap_virtual_range_local(old_base, len >> 12) };
+            unsafe {
+                self.carry_use(&moved, old_base, moved.phys.len());
+                self.unmap_virtual_range_local(old_base, len >> 12);
+            }
             for (index, &phys) in moved.phys.indexed() {
                 if phys.raw() == 0 {
                     continue;
@@ -8657,7 +8666,10 @@ impl AddressSpace {
                 // SAFETY: same identity-mapping precondition as
                 // `materialize`; the pages lie inside `region`, which this
                 // AS owned until the `remove` above.
-                unsafe { self.unmap_region_leaves_local(&region) };
+                unsafe {
+                    self.hand_on_use(&region, 0, region.phys.len());
+                    self.unmap_region_leaves_local(&region);
+                }
             }
             region
         };
@@ -8976,6 +8988,9 @@ impl AddressSpace {
             // deferred release.
             let deferred = !region.perms.contains(RegionPerms::SHARED)
                 && !region.perms.contains(RegionPerms::FILE_DEMAND);
+            // SAFETY: the removed node still has its backing, and both structural locks keep
+            // its leaves.
+            unsafe { self.hand_on_use(&region, 0, region.phys.len()) };
             // The deferred path clears its leaves with no invalidation and
             // retires this CPU's translations once, after it knows whether
             // the unmap filled the batch: a drain's flush covers this CPU
@@ -9347,7 +9362,10 @@ impl AddressSpace {
                     // live region's authoritative backing and the punch
                     // window. The region lock prevents replacement while the
                     // helper clears each resident run.
-                    unsafe { self.unmap_region_window_local(&old, leaf_first, leaf_last) };
+                    unsafe {
+                        self.hand_on_use(&old, leaf_first, leaf_last);
+                        self.unmap_region_window_local(&old, leaf_first, leaf_last);
+                    }
                 }
             }
             for region in kept_regions {
@@ -9601,7 +9619,10 @@ impl AddressSpace {
                 // SAFETY: the region lock pins this region's backing for
                 // the whole walk; the interval is its page-aligned
                 // intersection with the zap window.
-                unsafe { self.unmap_region_window_local(region, p_first, p_last) };
+                unsafe {
+                    self.hand_on_use(region, p_first, p_last);
+                    self.unmap_region_window_local(region, p_first, p_last);
+                }
             }
             let shared_region = region.perms.contains(RegionPerms::SHARED);
             let shared_rss = RegionAcct::shared_resident_accountable(region.perms);
@@ -18170,6 +18191,11 @@ impl Drop for AddressSpace {
             let mut regions = core::mem::replace(&mut *self.regions.lock(), placeholder);
             self.discard_swap_range(&mut regions, 0, u64::MAX);
 
+            for region in regions.iter() {
+                // SAFETY: the table is this function's alone, and the tables of the root are
+                // freed below.
+                unsafe { self.hand_on_use(region, 0, region.phys.len()) };
+            }
             if self.root.as_u64() != 0 {
                 // A fork child installs ordinary leaves lazily. Walk only the
                 // descriptors that actually exist and retire their rmap owners

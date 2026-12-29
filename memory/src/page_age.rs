@@ -2,21 +2,24 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 // Linux references (v7.4): mm/rmap.c (`folio_referenced_one`, `try_to_unmap_one`),
-// mm/madvise.c (`madvise_cold_or_pageout_pte_range`, `madvise_free_single_vma`).
+// mm/madvise.c (`madvise_cold_or_pageout_pte_range`, `madvise_free_single_vma`), mm/memory.c
+// (`zap_present_folio_ptes`), mm/mremap.c (`move_ptes`).
 
 //! What an address space says and does about the age of its pages: whether one was used, what
-//! `MADV_COLD`, `MADV_PAGEOUT` and `MADV_FREE` make of them, and how one that was given up
-//! goes.
+//! `MADV_COLD`, `MADV_PAGEOUT` and `MADV_FREE` make of them, how one that was given up goes,
+//! and what stays known of its use when its mapping ends or moves.
 
 use alloc::vec::Vec;
 
 use super::{AddressSpace, AddressSpaceError, Region, RegionPerms};
 use crate::frame::{cow, PhysFrame};
-use crate::leaf::{test_and_clear_accessed_for_reclaim, LazyFree};
+use crate::leaf::{
+    mark_used, test_and_clear_accessed_for_reclaim, used_pages, LazyFree, USED_PAGES,
+};
 use crate::lru::{self, Isolated, Move};
 use crate::mmu_notifier::MmuNotifierEvent;
 use crate::vmstat::{split_frame_word, PageKind, VmEvent, ACTIVE, REFERENCED, WORKINGSET};
-use crate::{PhysAddr, VirtAddr};
+use crate::{PhysAddr, VirtAddr, PAGE_SIZE};
 
 /// What the mapping of a page says of it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,6 +75,60 @@ impl AddressSpace {
             used: counts && region.perms.has_recency() && was_used(),
             exec: region.perms.contains(RegionPerms::EXEC),
             locked: region.perms.contains(RegionPerms::LOCKED),
+        }
+    }
+
+    /// `zap_present_folio_ptes`: the mapping of the pages `first..end` of `region` ends. The
+    /// lists learn which pages of a file or of shared memory were used through it, unless
+    /// that tells nothing. The private ones end with it.
+    ///
+    /// # Safety
+    /// The caller keeps the region and the live root's tables, and has not touched the leaves.
+    pub(super) unsafe fn hand_on_use(&self, region: &Region, first: usize, end: usize) {
+        if !region.perms.contains(RegionPerms::SHARED)
+            || !region.perms.has_recency()
+            || self.root.as_u64() == 0
+        {
+            return;
+        }
+        // Pages of one folio beside each other are one use of it.
+        let mut last = None;
+        for (index, slots) in region.phys.chunks(first, end) {
+            for (step, slots) in slots.chunks(USED_PAGES).enumerate() {
+                let at = (index + step * USED_PAGES) as u64;
+                let base = VirtAddr::new(region.base.as_u64() + at * PAGE_SIZE);
+                // SAFETY: forwarded.
+                let used = unsafe { used_pages(self.root, base, slots.len()) };
+                for (page, &phys) in slots.iter().enumerate() {
+                    if (used >> page) & 1 == 0 || phys.raw() == 0 {
+                        continue;
+                    }
+                    let folio = lru::folio_of(phys);
+                    if let Some(folio) = folio.filter(|_| folio != last) {
+                        crate::active::mark_accessed(folio, lru::folio_pages(folio) as usize);
+                    }
+                    last = folio;
+                }
+            }
+        }
+    }
+
+    /// `move_ptes`: the first `pages` pages of `moved` are mapped there and still at `from`.
+    /// Those that were used there count as used where they are now.
+    ///
+    /// # Safety
+    /// The caller keeps the region and the live root's tables.
+    pub(super) unsafe fn carry_use(&self, moved: &Region, from: VirtAddr, pages: usize) {
+        for (index, slots) in moved.phys.chunks(0, pages) {
+            for (step, slots) in slots.chunks(USED_PAGES).enumerate() {
+                let at = (index + step * USED_PAGES) as u64 * PAGE_SIZE;
+                let (from, to) = (from.as_u64() + at, moved.base.as_u64() + at);
+                // SAFETY: forwarded.
+                unsafe {
+                    let used = used_pages(self.root, VirtAddr::new(from), slots.len());
+                    mark_used(self.root, VirtAddr::new(to), used);
+                }
+            }
         }
     }
 

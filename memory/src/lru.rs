@@ -46,8 +46,8 @@ use core::sync::atomic::{
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
 
-use crate::buddy::{Zone, NUM_ZONES};
-use crate::frame::{cow, node_for_phys, MAX_NUMA_NODES, PAGE_SHIFT};
+use crate::buddy::{Zone, MAX_ORDER, NUM_ZONES};
+use crate::frame::{cow, node_for_phys, MAX_NUMA_NODES, PAGE_SHIFT, PAGE_SIZE};
 use crate::vmstat::{
     count_event, mod_node_of, split_frame_word, NodeItem, PageKind, VmEvent, ACTIVE, KIND_BITS,
     LAZYFREE, LRU, PENDING, REFERENCED, SHMEM_STAYS, SWAPCACHE, UNEVICTABLE,
@@ -1301,6 +1301,20 @@ pub(crate) fn taken_for(phys: PhysAddr) -> u32 {
 pub(crate) fn folio_pages(phys: PhysAddr) -> u64 {
     let pages = |(_, links): (u32, &PageLinks)| links.pages.load(Ordering::Relaxed);
     u64::from(links_of(phys).map_or(1, pages).max(1))
+}
+
+/// `page_folio`: the first frame of the folio that has the one at `phys`. `None` if it is of
+/// none that belongs on a list. The caller has the page.
+pub(crate) fn folio_of(phys: PhysAddr) -> Option<PhysAddr> {
+    links_of(phys)?;
+    // A folio lies at a multiple of its size, and only its first frame has a word.
+    (0..=MAX_ORDER)
+        .map(|order| PhysAddr::new(phys.raw() & !((PAGE_SIZE << order) - 1)))
+        .find(|&first| {
+            links_of(first).is_some()
+                && cow::frame_memcg_word(first) & KIND_BITS != 0
+                && (phys.raw() - first.raw()) / PAGE_SIZE < folio_pages(first)
+        })
 }
 
 /// `folio_isolate_lru`: take the page at `phys` off its list. `None` if it is on none. The
