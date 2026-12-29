@@ -4492,12 +4492,27 @@ most 2^20 addresses; further ones are flooded. A bridge keeps 4096 multicast
 groups (`BR_MULTICAST_DEFAULT_HASH_MAX`), whose memberships expire after
 260 s; one more group turns snooping off.
 
+A bridge with `IFLA_BR_MCAST_SNOOPING` (the default) overhears IGMP and Multicast
+Listener Discovery (`bridge::multicast`, `br_multicast_rcv`): reports of every version
+and leaves tell it which ports, and whether the bridge device itself, want a group, and
+queries, PIM hellos and router advertisements (RFC 4286) behind which ports a router is,
+for 255 s. While a querier of the family is there, and hosts have had the time to answer
+it, a frame for a group goes to those ports alone, and one for a group that nobody wants,
+or a report of version 1 or 2, to the routers alone; 224.0.0.0/24 and ff02::1 go
+everywhere, and so does every group without a querier. The answer to a query for a group
+is waited for twice its delay. A message that is not sound is dropped. As in the versions
+that a bridge begins with, sources do not count. `RTM_GETMDB` has the groups of both
+families, with the time that is left, and the ports with routers. LINUX-GAP: a bridge
+asks no queries itself (`IFLA_BR_MCAST_QUERIER` is kept and has no other effect), the
+versions and times cannot be set, `RTNLGRP_MDB` hears nothing, and there is no
+`/sys/class/net/<bridge>/bridge/`.
+
 ### Bridge ports (`bridge::port`, Linux `br_setport`)
 
 `ip link set <port> type bridge_slave <options>` sets the options of a bridge
 port and link messages report all of them (`IFLA_INFO_SLAVE_DATA`,
 `br_port_fill_attrs`). In effect are the state, path cost, priority, `hairpin`,
-`guard`, `root_block`, `fast_leave` (a leave always ends a membership at once),
+`guard`, `root_block`, `fast_leave` (a leave ends the membership of the port at once),
 `learning`, `flood`, `mcast_flood`, `bcast_flood`, `isolated` and `fdb_flush`.
 The others (`locked`, `mab`, `proxy_arp`, `neigh_suppress`, `backup_port`,
 `mcast_router`, group limits, ...) are -EOPNOTSUPP for another value than their

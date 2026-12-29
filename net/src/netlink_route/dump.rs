@@ -1694,7 +1694,7 @@ fn missing_loopback_route(net_ns_id: u64) -> Option<crate::route::FibAlias> {
         metric: 0,
         scope: crate::route::Scope::Host,
         table: crate::route::TABLE_LOCAL,
-        protocol: crate::route::RTPROT_KERNEL,
+        protocol: crate::route::super::RTPROT_KERNEL,
     };
     Some(route.into())
 }
@@ -2411,33 +2411,87 @@ fn dump_mdb(d: &mut Dump<'_>) -> Result<(), i32> {
     d.for_each_device(|d, device| {
         let link = d.link(device);
         let entries = crate::bridge::mdb_dump(&link.name);
-        if entries.is_empty() {
+        let routers = crate::bridge::mdb_routers(&link.name);
+        if entries.is_empty() && routers.is_empty() {
             return Ok(());
         }
+        let number = |uid| {
+            let port = crate::iface::lookup_uid(uid)?;
+            (port.net_ns_id == d.net()).then_some(port.ifindex)
+        };
+        // `br_timer_value`.
+        let ticks = |ms: u64| u32::try_from(ms / 10).unwrap_or(u32::MAX);
         // `br_mdb_dump`: one message for the bridge, its groups nested
-        // in MDBA_MDB, each entry a `struct br_mdb_entry`.
+        // in MDBA_MDB, each member behind a `struct br_mdb_entry`.
         let mut nested = Vec::new();
-        for (group, port, permanent) in entries {
-            let Some(port) = crate::iface::lookup_uid(port) else {
+        for of_group in entries.chunk_by(|a, b| a.group == b.group) {
+            let mut entry = Vec::new();
+            for shown in of_group {
+                let host = shown.port == crate::iface::DevUid::NONE;
+                let ifindex = if host {
+                    Some(link.ifindex)
+                } else {
+                    number(shown.port)
+                };
+                let Some(ifindex) = ifindex else {
+                    continue;
+                };
+                let mut info = Vec::with_capacity(28);
+                info.extend_from_slice(&ifindex.to_ne_bytes());
+                // MDB_PERMANENT, and no flags.
+                info.extend_from_slice(&[u8::from(shown.left_ms.is_none()), 0]);
+                info.extend_from_slice(&shown.group.vid.to_ne_bytes());
+                let proto: u16 = match shown.group.addr {
+                    crate::bridge::Address::V4(addr) => {
+                        info.extend_from_slice(&addr);
+                        0x0800
+                    }
+                    crate::bridge::Address::V6(addr) => {
+                        info.extend_from_slice(&addr);
+                        0x86dd
+                    }
+                };
+                info.resize(24, 0);
+                info.extend_from_slice(&proto.to_be_bytes());
+                info.resize(28, 0);
+                // MDBA_MDB_EATTR_TIMER, MDBA_MDB_EATTR_RTPROT.
+                let left = ticks(shown.left_ms.unwrap_or(0));
+                push_rtattr(&mut info, 1, &left.to_ne_bytes());
+                if !host {
+                    const RTPROT_STATIC: u8 = 4;
+                    let learned = shown.left_ms.is_some();
+                    let by = if learned {
+                        RTPROT_KERNEL
+                    } else {
+                        RTPROT_STATIC
+                    };
+                    push_rtattr(&mut info, 5, &[by]);
+                }
+                push_rtattr(&mut entry, 1, &info); // MDBA_MDB_ENTRY_INFO
+            }
+            if !entry.is_empty() {
+                push_rtattr(&mut nested, 1, &entry); // MDBA_MDB_ENTRY
+            }
+        }
+        // `br_rports_fill_info`.
+        let mut rports = Vec::new();
+        for (port, [v4_ms, v6_ms]) in routers {
+            let Some(ifindex) = number(port) else {
                 continue;
             };
-            if port.net_ns_id != d.net() {
-                continue;
+            let mut info = Vec::from(ifindex.to_ne_bytes());
+            // MDBA_ROUTER_PATTR_TIMER, _TYPE (MDB_RTR_TYPE_TEMP_QUERY), _INET_TIMER and
+            // _INET6_TIMER.
+            push_rtattr(&mut info, 1, &ticks(v4_ms.max(v6_ms)).to_ne_bytes());
+            push_rtattr(&mut info, 2, &[1]);
+            for (kind, left_ms) in [(3, v4_ms), (4, v6_ms)] {
+                if left_ms != 0 {
+                    push_rtattr(&mut info, kind, &ticks(left_ms).to_ne_bytes());
+                }
             }
-            let mut info = Vec::with_capacity(28);
-            info.extend_from_slice(&port.ifindex.to_ne_bytes());
-            info.push(if permanent { 0 } else { 1 }); // MDB_PERMANENT / MDB_TEMPORARY
-            info.push(0); // flags
-            info.extend_from_slice(&0u16.to_ne_bytes()); // vid
-            info.extend_from_slice(&0x0800u16.to_be_bytes()); // ETH_P_IP
-            info.extend_from_slice(&0u16.to_ne_bytes());
-            info.extend_from_slice(&group);
-            info.resize(28, 0);
-            let mut entry = Vec::new();
-            push_rtattr(&mut entry, 1, &info); // MDBA_MDB_ENTRY_INFO
-            push_rtattr(&mut nested, 1, &entry); // MDBA_MDB_ENTRY
+            push_rtattr(&mut rports, 1, &info); // MDBA_ROUTER_PORT
         }
-        if nested.is_empty() {
+        if nested.is_empty() && rports.is_empty() {
             return Ok(());
         }
         let mut body = Vec::new();
@@ -2446,6 +2500,9 @@ fn dump_mdb(d: &mut Dump<'_>) -> Result<(), i32> {
         body.extend_from_slice(&0u16.to_ne_bytes());
         body.extend_from_slice(&(link.ifindex as i32).to_ne_bytes());
         push_rtattr(&mut body, 1, &nested); // MDBA_MDB
+        if !rports.is_empty() {
+            push_rtattr(&mut body, 2, &rports); // MDBA_ROUTER
+        }
         let message = frame_message(84, NLM_F_MULTI, d.seq, 0, &body); // RTM_NEWMDB
         d.push_rest(core::iter::once(message), 0)?;
         d.place.index = 0;
@@ -2580,16 +2637,22 @@ pub fn mdb_apply(net_ns_id: u64, request: &[u8], add: bool) -> Result<(), i32> {
                 continue; // MDBA_MDB_ENTRY
             }
             for (kind, info) in nested_attrs(entry) {
-                if kind != 1 || info.len() < 16 {
+                if kind != 1 || info.len() < 28 {
                     continue; // MDBA_MDB_ENTRY_INFO
                 }
                 let port_ifindex =
                     u32::from_ne_bytes(info[..4].first_chunk::<4>().copied().unwrap_or([0; 4]));
-                let proto = u16::from_be_bytes([info[8], info[9]]);
-                if proto != 0x0800 {
-                    return Err(EOPNOTSUPP);
-                }
-                let group: [u8; 4] = info[12..16].try_into().map_err(|_| EINVAL)?;
+                let addr = match u16::from_be_bytes([info[24], info[25]]) {
+                    0x0800 => {
+                        crate::bridge::Address::V4(info[8..12].try_into().map_err(|_| EINVAL)?)
+                    }
+                    0x86dd => {
+                        crate::bridge::Address::V6(info[8..24].try_into().map_err(|_| EINVAL)?)
+                    }
+                    _ => return Err(EOPNOTSUPP),
+                };
+                let vid = u16::from_ne_bytes([info[6], info[7]]);
+                let group = crate::bridge::Group { addr, vid };
                 let port = crate::iface::by_index_in(net_ns_id, port_ifindex).ok_or(ENODEV)?;
                 if add {
                     crate::bridge::mdb_add(&bridge.name, group, port.uid)?;
