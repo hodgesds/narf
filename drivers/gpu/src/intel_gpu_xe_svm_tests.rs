@@ -1626,8 +1626,8 @@ kernel_test_in!(
 
 /// Xe purgeable wiring (`madvise_purgeable` over the i915 shrinker):
 /// DONTNEED over a range covering every mapping of an object records
-/// the advice (retained until the shrinker runs, and only once the
-/// object is unbound and solely handle-owned); a partial-range
+/// the advice (retained until the shrinker runs, and while anything but
+/// its handle and VMs holds the object); a partial-range
 /// DONTNEED is declined rather than stranding the WILLNEED remainder;
 /// WILLNEED cancels a recorded DONTNEED; and WILLNEED over a purged
 /// object reports retained=false permanently (`has_purged_bo`).
@@ -1665,8 +1665,8 @@ fn smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged() -> TestResul
         )
     };
 
-    // Whole-object DONTNEED: retained while bound, shrinker held off
-    // by the binding, reclaimed once unbound and solely owned.
+    // Whole-object DONTNEED: retained, the shrinker held off by the
+    // reference here, and reclaimed without it.
     let handle = gem.create(4096, |_, _| Ok(())).unwrap();
     let object = gem.object(handle).unwrap();
     state.publish(alloc::vec![mapping(object.clone(), 0x10_0000, 4096)].into());
@@ -1721,4 +1721,86 @@ fn smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged() -> TestResul
 kernel_test_in!(
     "drivers/gpu/intel_gpu_xe",
     smoke_xe_madvise_purgeable_records_dontneed_and_reports_purged
+);
+
+/// xe_bo_shrink of a DONTNEED buffer that a VM maps: it waits for the jobs that
+/// use the buffer, not for an unbind, and also finds one whose handle is closed.
+/// A later job has scratch pages in its place, or nothing in a VM without them.
+fn smoke_xe_purges_a_buffer_that_a_vm_maps() -> TestResult {
+    use crate::intel_gpu_exec::{ResidentBatch, VmMapping};
+    use crate::intel_gpu_gem::{GemObject, GemState};
+    use crate::intel_gpu_ppgtt::WalkOutcome;
+    use crate::intel_gpu_xe_vm::Vm;
+    const VA: u64 = 0x10_0000;
+    const SIZE: u64 = 0x2000;
+    let platform =
+        crate::intel_gpu_gt::GtPlatform::Integrated(crate::intel_gpu::Generation::MeteorLake);
+    let gem = GemState::new();
+    let vm = Vm::new(false, true, false).unwrap();
+    let mut state = narf_scheduler::block_on_spin(vm.state.lock());
+    let mapping = |object: &narf_lib::tcb_arena::TcbArc<GemObject>, va| VmMapping {
+        object: Some(object.clone()),
+        va,
+        offset: 0,
+        length: SIZE,
+        writable: true,
+        pat: 0,
+        dumpable: false,
+    };
+    let job = |mappings: &[VmMapping], scratch| {
+        narf_scheduler::block_on_spin(ResidentBatch::from_user_vm(
+            platform, mappings, None, None, scratch, None,
+        ))
+        .unwrap()
+    };
+    let handle = gem.create(SIZE, |_, _| Ok(())).unwrap();
+    let object = gem.object(handle).unwrap();
+    // Mapped twice.
+    state.publish(alloc::vec![mapping(&object, VA), mapping(&object, 2 * VA)].into());
+    assert!(object.madvise_purgeable(true));
+    drop(object);
+    let mut batch = job(&state.mappings, false);
+    assert!(matches!(
+        batch.space().translate(VA),
+        Ok(WalkOutcome::Mapped(_))
+    ));
+    assert_eq!(gem.fixture_shrink_purgeable(), 0, "its pages are in tables");
+    let completion =
+        narf_lib::tcb_arena::TcbArc::new(crate::intel_gpu_fence::CompletionFence::new());
+    batch.reserve(&completion).unwrap();
+    drop(batch);
+    assert_eq!(gem.fixture_shrink_purgeable(), 0, "a job runs");
+    completion.signal(Ok(()));
+    assert_eq!(gem.fixture_shrink_purgeable(), SIZE);
+    assert!(gem.object(handle).unwrap().is_purged());
+    for (scratch, expected) in [
+        (false, WalkOutcome::NotMapped { level: 0 }),
+        (true, WalkOutcome::Null),
+    ] {
+        let batch = job(&state.mappings, scratch);
+        for va in [VA, 2 * VA + 4096] {
+            assert_eq!(batch.space().translate(va), Ok(expected));
+        }
+    }
+    // The kernel's own copies and clears need every page.
+    assert_eq!(
+        ResidentBatch::from_vm(platform, &state.mappings, None, false, None).err(),
+        Some(FsError::BadAddress)
+    );
+    gem.close(handle).unwrap();
+
+    let handle = gem.create(SIZE, |_, _| Ok(())).unwrap();
+    let object = gem.object(handle).unwrap();
+    state.publish(alloc::vec![mapping(&object, VA)].into());
+    assert!(object.madvise_purgeable(true));
+    drop(object);
+    gem.close(handle).unwrap();
+    assert_eq!(gem.fixture_shrink_purgeable(), SIZE);
+    assert!(state.mappings[0].object.as_ref().unwrap().is_purged());
+    drop(state);
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/gpu/intel_gpu_xe",
+    smoke_xe_purges_a_buffer_that_a_vm_maps
 );
