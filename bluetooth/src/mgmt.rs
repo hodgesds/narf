@@ -403,7 +403,7 @@ static DISCOV_TIMEOUT: SharedRegistryLock<BTreeSet<u16>> = SharedRegistryLock::n
 
 /// Controllers whose own half of every pairing is the debug key pair of the
 /// specification (SET_DEBUG_KEYS 0x02, Linux `HCI_USE_DEBUG_KEYS`).
-static USE_DEBUG_KEYS: IrqSafeSpinLock<BTreeSet<u16>> = IrqSafeSpinLock::new(BTreeSet::new());
+static USE_DEBUG_KEYS: SharedRegistryLock<BTreeSet<u16>> = SharedRegistryLock::new(BTreeSet::new());
 
 /// Whether controller `index` pairs with the debug key pair.
 pub(crate) fn uses_debug_keys(index: u16) -> bool {
