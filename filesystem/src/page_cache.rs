@@ -2040,32 +2040,35 @@ impl PageCache {
     /// folio that was dirty already), or `None` when no resident folio
     /// covers `key` — or, with `same`, when the folio there is another one.
     fn set_dirty(&self, key: PageKey, same: Option<&Weak<CacheFolio>>) -> Option<usize> {
-        let (newly, place) = {
+        // Held until it is counted: that is for the cgroup that its frame is charged to.
+        let newly = {
             let mut g = self.inner.lock();
             let base = Self::containing_key(&g, key)?;
-            let (newly, place) = match g.folios.get_mut(&base).map(|slot| &mut slot.state) {
+            let newly = match g.folios.get_mut(&base).map(|slot| &mut slot.state) {
                 Some(SlotState::Resident { folio, dirty, .. }) => {
                     if same.is_some_and(|same| !core::ptr::eq(same.as_ptr(), Arc::as_ptr(folio))) {
                         return None;
                     }
-                    let pages = if *dirty { 0 } else { folio.page_count() };
+                    let newly = (!*dirty).then(|| folio.clone());
                     *dirty = true;
-                    (pages, folio.place())
+                    newly
                 }
                 _ => return None,
             };
-            if newly != 0 {
+            if newly.is_some() {
                 g.dirty.insert(base);
             }
-            (newly, place)
+            newly
         };
-        if newly != 0 {
-            if let Some(bdi) = self.bdi.get() {
-                writeback::account_dirtied(bdi, place);
-            }
-            narf_block::stats::account_write((newly * PAGE_SIZE) as u64);
+        let Some(folio) = newly else {
+            return Some(0);
+        };
+        if let Some(bdi) = self.bdi.get() {
+            writeback::account_dirtied(bdi, folio.place());
         }
-        Some(newly)
+        let pages = folio.page_count();
+        narf_block::stats::account_write((pages * PAGE_SIZE) as u64);
+        Some(pages)
     }
 
     /// Mark the resident folio containing `key` dirty. Returns `false` when
