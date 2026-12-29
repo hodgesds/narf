@@ -131,6 +131,9 @@ fn counts_what_passes() -> Result<(), &'static str> {
     if client.bytes_received != 0 || client.bytes_retrans != 0 || client.min_rtt_us == u32::MAX {
         return Err("the sender counts what did not happen, or has no round trip");
     }
+    if client.delivery_rate == 0 || server.waited_us != [0; 3] {
+        return Err("the sender has no delivery rate, or the receiver was busy");
+    }
     if server.segs_in < 3 || client.segs_in < 2 {
         return Err("segments that came in are missing");
     }

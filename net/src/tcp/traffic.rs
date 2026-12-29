@@ -10,7 +10,7 @@
 
 use narf_scheduler::narf_time::{cycles_to_ns, monotonic_ns, now_cycles};
 
-use super::core::{lookup_tcb, Tcb};
+use super::core::{lookup_tcb, send_mss, Tcb};
 use super::delack::rcv_mss;
 use super::snmp::segments;
 use super::state_machine::TcpState;
@@ -51,6 +51,10 @@ pub struct Info {
     pub delivered: u32,
     pub bytes_sent: u64,
     pub bytes_retrans: u64,
+    pub delivery_rate: u64,
+    pub is_app_limited: bool,
+    /// How long it was busy, and of that how long the window and the send buffer limited it.
+    pub waited_us: [u64; 3],
 }
 
 /// `__tcp_transmit_skb`: `t` sends a frame with `len` bytes of data, which the device cuts
@@ -147,5 +151,8 @@ pub fn info(id: u32) -> Option<Info> {
         delivered: t.loss.delivered,
         bytes_sent: traffic.bytes_sent,
         bytes_retrans: traffic.bytes_retrans,
+        delivery_rate: t.delivery.rate(send_mss(&t)),
+        is_app_limited: t.delivery.is_app_limited(),
+        waited_us: t.delivery.times_us(now),
     })
 }

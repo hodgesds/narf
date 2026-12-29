@@ -286,6 +286,7 @@ pub struct OutSeg {
     /// `tcp_skb_seglen`: the data of the longest packet it last went out in. A
     /// super-frame that the device cut counts as one packet.
     pub seglen: u32,
+    pub mark: super::delivery::Mark,
 }
 
 impl OutSeg {

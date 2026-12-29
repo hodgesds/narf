@@ -210,9 +210,15 @@ impl SocketFile {
             (128, traffic.bytes_received),
             (200, traffic.bytes_sent),
             (208, traffic.bytes_retrans),
+            (160, traffic.delivery_rate),
+            (168, traffic.waited_us[0]),
+            (176, traffic.waited_us[1]),
+            (184, traffic.waited_us[2]),
         ] {
             put(at, &value.to_ne_bytes());
         }
+        // `tcpi_delivery_rate_app_limited`.
+        put(7, &[u8::from(traffic.is_app_limited)]);
     }
 
     /// `do_tcp_getsockopt` for TCP_MAXSEG, which this socket has set to `own` if that is

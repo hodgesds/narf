@@ -522,6 +522,8 @@ pub(crate) struct Delivered {
     /// The most recently sent of them: transmission time, end, and
     /// `tp->delivered` at that time.
     newest: Option<(u64, u32, u32)>,
+    /// And what else that knew of the rate.
+    mark: super::delivery::Mark,
 }
 
 impl Delivered {
@@ -541,7 +543,14 @@ impl Delivered {
         });
         if newer {
             self.newest = Some((r.sent_at_cycles, r.end_seq(), r.delivered));
+            self.mark = r.mark;
         }
+    }
+
+    /// The most recently sent of them: when, `tp->delivered` at that time, and its mark.
+    pub(crate) fn newest_mark(&self) -> Option<(u64, u32, super::delivery::Mark)> {
+        self.newest
+            .map(|(sent, _, before)| (sent, before, self.mark))
     }
 }
 
@@ -2125,6 +2134,7 @@ pub(crate) fn note_retransmit(t: &mut Tcb, start: u32, end: u32, probe: bool) {
     super::rate::sent(t, false);
     super::mtu_probe::forget(t);
     let now = now_cycles();
+    let mark = super::delivery::mark(t, false, now);
     let delivered = t.loss.delivered;
     let fin = t.fin_sent && end == t.fin_seq.wrapping_add(1);
     let seglen = end.wrapping_sub(start).saturating_sub(u32::from(fin));
@@ -2135,6 +2145,7 @@ pub(crate) fn note_retransmit(t: &mut Tcb, start: u32, end: u32, probe: bool) {
             r.sent_at_cycles = now;
             r.spread_cycles = 0;
             r.delivered = delivered;
+            r.mark = mark;
             r.seglen = seglen;
             if !probe {
                 // Small segments resent along with a lost one are lost ones.

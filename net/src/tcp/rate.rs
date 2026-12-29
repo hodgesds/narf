@@ -331,6 +331,7 @@ mod tests {
             sacked: false,
             flags: 0,
             delivered: 0,
+            mark: Default::default(),
         });
     }
 

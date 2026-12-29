@@ -5141,10 +5141,11 @@ never accepted without effect.
 `getsockopt(TCP_INFO)` returns the current Linux UAPI `struct tcp_info` size,
 honors short-buffer truncation, and fills transport metrics from the live TCB,
 with the segments and bytes that it sent and received (`narf_net::tcp::traffic`).
-The delivery rate of a TCB, and the times for which it was busy or limited, are
-zero. A listener has the number of connections that wait
-for `accept` in `tcpi_unacked` and its backlog, as `listen` limited it, in
-`tcpi_sacked`. The ends of a connection within the host have what they counted
+`narf_net::tcp::delivery` has the delivery rate, by a mark on each segment that is sent
+(`tcp_rate_gen`), and the times for which the connection was busy, or limited by the
+peer's window or by the send buffer (`tcp_chrono_start`). A listener has the number of
+connections that wait for `accept` in `tcpi_unacked` and its backlog, as `listen` limited
+it, in `tcpi_sacked`. The ends of a connection within the host have what they counted
 (`narf_net::tcp::within_host::End::info`): the segments and bytes sent and received, the
 times since the last ones, what is not acknowledged or not sent yet, the windows and the
 round trip of the handshake. No segment is lost and few are on the way, so that the

@@ -4410,6 +4410,7 @@ fn smoke_tx_ack_before_record_leaves_no_stale_retransmit_timer() -> TestResult {
             flags: FLAG_ACK,
             delivered: 1,
             seglen: 300,
+            mark: Default::default(),
         });
     });
     for _ in 0..20 {
