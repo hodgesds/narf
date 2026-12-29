@@ -9421,6 +9421,71 @@ mod tests {
     }
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_bredr_link_events);
 
+    /// CANCEL_PAIR_DEVICE while the peer is still being paged stops the page
+    /// and drops the key held for the peer (Linux `cancel_pair_device`,
+    /// `hci_abort_conn`). The PAIR_DEVICE has its one answer by then, no link
+    /// is told of when the controller has stopped, and the next one pages.
+    fn smoke_mgmt_cancel_ends_a_bredr_page() -> TestResult {
+        let (lt, index, previous, ok) = bredr_fixture(true, true);
+        let bd = [0x71, 0x72, 0x73, 0x74, 0x75, 0x76];
+        let pair = || {
+            let params = bd_then(&bd, &[0x00, 0x03]);
+            let _ = handle(&mgmt_cmd(OP_PAIR_DEVICE, index, &params));
+            let [low, high] = op::HCI_CREATE_CONNECTION.to_le_bytes();
+            let paged = last_sent(&lt).is_some_and(|(o, _)| o == op::HCI_CREATE_CONNECTION);
+            feed(
+                &lt,
+                index,
+                Event {
+                    code: EventCode::CommandStatus as u8,
+                    params: alloc::vec![0x00, 0x01, low, high],
+                },
+            );
+            paged
+        };
+        let paged = pair();
+        let _ = store_link_key(
+            index,
+            crate::classic_security::LinkKey {
+                bd_addr: bd,
+                key_type: crate::classic_security::LK_UNAUTH_COMBINATION_P256,
+                value: [0x4B; 16],
+                pin_len: 0,
+            },
+        );
+        let addr = bd_then(&bd, &[0x00]);
+        let reply = handle(&mgmt_cmd(OP_CANCEL_PAIR_DEVICE, index, &addr));
+        let cancelled = is_cmd_complete(&reply, OP_CANCEL_PAIR_DEVICE, STATUS_SUCCESS)
+            && sent_last(&lt, op::HCI_CREATE_CONNECTION_CANCEL, &bd)
+            && link_key(index, &bd).is_none();
+        // Unknown Connection Identifier: the page was stopped.
+        feed(&lt, index, bredr_conn_complete(0x02, 0x0000, &bd));
+        let (mut answers, mut told) = (Vec::new(), false);
+        for event in CAPTURED.lock().iter() {
+            let code = u16::from_le_bytes([event[0], event[1]]);
+            if code == EV_CMD_COMPLETE {
+                answers.push((u16::from_le_bytes([event[6], event[7]]), event[8]));
+            }
+            told |= matches!(
+                code,
+                EV_DEVICE_CONNECTED | EV_DEVICE_DISCONNECTED | EV_AUTH_FAILED
+            );
+        }
+        let again = pair();
+        bredr_teardown(previous);
+        if !ok || !paged || !cancelled {
+            return TestResult::Fail("CANCEL_PAIR_DEVICE did not stop the page");
+        }
+        if answers != [(OP_PAIR_DEVICE, STATUS_CANCELLED)] || told {
+            return TestResult::Fail("the end of a cancelled page was told of again");
+        }
+        if !again {
+            return TestResult::Fail("no page went out after the cancelled one");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_cancel_ends_a_bredr_page);
+
     /// PAIR_DEVICE for a BR/EDR peer with no link pages it; a failed
     /// page completes CONNECT_FAILED. A second PAIR_DEVICE that is
     /// cancelled completes CANCELLED.
