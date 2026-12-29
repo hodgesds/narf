@@ -7440,7 +7440,7 @@ kernel_test_in!("net/tcp", smoke_tcp_options_parse_finds_all);
 fn smoke_tcp_options_negotiate_picks_lower_mss() -> TestResult {
     use crate::tcp::options::{OptionsState, ParsedOptions};
     let mut state = OptionsState::new();
-    state.our_mss = 1460;
+    state.user_mss = 1460;
     let peer = ParsedOptions {
         mss: Some(536),
         ..Default::default()
@@ -7801,13 +7801,7 @@ kernel_test_in!("net/tcp", smoke_tcp_setsockopt_keepalive_round_trip);
 fn smoke_tcp_setsockopt_maxseg_floor() -> TestResult {
     use crate::tcp::core::{__install_test_tcb, getsockopt_int, setsockopt_int, TCP_MAXSEG};
     use crate::tcp::state_machine::TcpState;
-    let id = __install_test_tcb(
-        [10, 0, 2, 15],
-        2468,
-        [10, 0, 2, 2],
-        80,
-        TcpState::Established,
-    );
+    let id = __install_test_tcb([10, 0, 2, 15], 2468, [10, 0, 2, 2], 80, TcpState::Listen);
     setsockopt_int(id, TCP_MAXSEG, 100).expect("clamp");
     let v = getsockopt_int(id, TCP_MAXSEG).unwrap_or(0);
     if v != 100 {
@@ -7816,6 +7810,10 @@ fn smoke_tcp_setsockopt_maxseg_floor() -> TestResult {
     setsockopt_int(id, TCP_MAXSEG, 1).expect("clamp");
     if getsockopt_int(id, TCP_MAXSEG) != Ok(88) {
         return TestResult::Fail("TCP_MAXSEG goes below TCP_MIN_MSS");
+    }
+    setsockopt_int(id, TCP_MAXSEG, 0).expect("default");
+    if getsockopt_int(id, TCP_MAXSEG) != Ok(536) {
+        return TestResult::Fail("a socket without TCP_MAXSEG has none of 536 bytes");
     }
     TestResult::Pass
 }

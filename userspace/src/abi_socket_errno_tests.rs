@@ -2541,6 +2541,9 @@ fn smoke_abi_socket_errno_tcp_extended_options() -> TestResult {
             (TCP_WINDOW_CLAMP, 1, 1152),
             (TCP_QUICKACK, 0, 0),
             (TCP_QUICKACK, 2, 1),
+            // `mss_cache`, unless there is something of the user's.
+            (TCP_MAXSEG, 1000, 1000),
+            (TCP_MAXSEG, 0, 536),
             (TCP_THIN_LINEAR_TIMEOUTS, 1, 1),
             // Current Linux accepts this legacy knob as a no-op.
             (TCP_THIN_DUPACK, 1, 0),

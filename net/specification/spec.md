@@ -3959,9 +3959,12 @@ segments do not (`tcp::mtu_probe::black_hole`), 2 from the start: the connection
 segments of `tcp_base_mss`, tries one larger segment at a time until the bounds are
 `tcp_probe_threshold` bytes apart, and begins again after `tcp_probe_interval` seconds.
 The loss of such a segment is no congestion. TCPMTUPSuccess and TCPMTUPFail count them.
-No segment is smaller than `tcp_min_snd_mss`, whatever the peer asks for. A socket
-announces no more than its `TCP_MAXSEG` (88 to 32767, `tcp_mss_clamp`), and neither do
-the connections of a listener.
+No segment is smaller than `tcp_min_snd_mss`, whatever the peer asks for. A connection
+announces what its route takes (`tcp::dst::begin`): `RTAX_ADVMSS`, or the MTU of the way
+less the headers, 256 bytes at least and 1220 over IPv6 (`tcp_dst_advmss`). A socket or
+its listener with `TCP_MAXSEG` (88 to 32767, 0 for none) announces and sends no more than
+that (`tcp_mss_clamp`, `tcp_parse_options`). `TCP_MAXSEG` reads as the size of the
+connection's segments, and without a connection as what was set, or 536.
 
 An ACK makes the congestion window larger only if the connection filled it, or half of
 it in slow start (`tcp::rate::is_limited`, `tcp_is_cwnd_limited`). With

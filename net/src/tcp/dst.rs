@@ -14,8 +14,10 @@ use crate::pkt::IP_PROTO_TCP;
 use crate::route::metrics::{Metric, Metrics};
 use crate::route::{Flow4, RouteBy, SocketFlow};
 
-use super::core::{lookup_tcb, Tcb};
+use super::core::{lookup_tcb, send_mss, Tcb};
 use super::options::TCP_MIN_MSS;
+use super::pmtu;
+use super::state_machine::TcpState;
 use super::tunables;
 use super::window;
 
@@ -100,20 +102,57 @@ pub(super) fn refresh(t: &mut Tcb) {
     t.dst = metrics.into();
 }
 
-/// `tcp_connect_init`, `tcp_openreq_init_rwin`: the connection is about to send its SYN
-/// or SYN-ACK, or a cookie opened it.
-pub(super) fn begin(t: &mut Tcb) {
-    refresh(t);
-    let metrics = t.dst.get();
-    // `dst_metric_advmss`, `ipv4_default_advmss`, `ip6_default_advmss`.
-    let least = if t.is_ipv6 { 1220 } else { 256 };
-    let announced = match (metrics.get(Metric::AdvMss), metrics.get(Metric::Mtu)) {
-        (0, 0) => u32::MAX,
-        (0, mtu) => mtu.saturating_sub(headers(t)).max(least),
-        // `tcp_dst_advmss`.
-        (mss, _) => mss.max(u32::from(TCP_MIN_MSS)),
+/// `tcp_dst_advmss`: the largest segment that the peer may send a connection whose device
+/// has the MTU `link`.
+fn advmss(t: &Tcb, link: Option<u32>) -> u32 {
+    /// `ip_rt_min_advmss` and `ip6_rt_min_advmss`.
+    const LEAST: (u32, u32) = (256, 1280 - 60);
+    /// `IPV4_MAX_PMTU` and its headers.
+    const MOST: u32 = 65_535 - 40;
+    /// `GSO_BY_FRAGS - 1`: "any MSS, rely only on pmtu discovery".
+    const ANY: u32 = 0xFFFE;
+    let given = t.dst.metric(Metric::AdvMss);
+    let mss = if given != 0 {
+        given
+    } else {
+        // `ipv4_default_advmss`, `ip6_default_advmss`.
+        let mtu = pmtu::mtu_by(t, link).unwrap_or(1500);
+        let mss = mtu.saturating_sub(headers(t));
+        match t.is_ipv6 {
+            true if mss.max(LEAST.1) > 65_535 - 20 => ANY,
+            true => mss.max(LEAST.1),
+            false => mss.max(LEAST.0).min(MOST),
+        }
     };
-    t.opts.our_mss = u32::from(t.opts.our_mss).min(announced) as u16;
+    mss.clamp(u32::from(TCP_MIN_MSS), u32::from(u16::MAX))
+}
+
+/// `do_tcp_getsockopt` for `TCP_MAXSEG`: what the segments of connection `t` hold, or what
+/// was asked for where there is none.
+pub(super) fn shown_mss(t: &Tcb) -> i32 {
+    /// `TCP_MSS_DEFAULT`, which `mss_cache` begins with.
+    const DEFAULT: u16 = 536;
+    match (t.state, t.opts.user_mss) {
+        (TcpState::Closed | TcpState::Listen, 0) => i32::from(DEFAULT),
+        (TcpState::Closed | TcpState::Listen, own) => i32::from(own),
+        _ => send_mss(t) as i32,
+    }
+}
+
+/// `tcp_connect_init`, `tcp_openreq_init_rwin`: the connection is about to send its SYN
+/// or SYN-ACK out of a device with the MTU `link`, or a cookie opened it.
+pub(super) fn begin(t: &mut Tcb, link: Option<u32>) {
+    refresh(t);
+    // `tcp_mss_clamp`.
+    let announced = match (advmss(t, link), u32::from(t.opts.user_mss)) {
+        (way, 0) => way,
+        (way, own) => way.min(own),
+    };
+    t.opts.our_mss = match t.total_retrans {
+        0 => announced as u16,
+        // `tcp_advertise_mss`: a SYN that is sent again may announce less.
+        _ => announced.min(u32::from(t.opts.our_mss)) as u16,
+    };
     if t.total_retrans == 0 {
         take_congestion_control(t);
         window::begin(t);

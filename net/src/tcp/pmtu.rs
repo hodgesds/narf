@@ -42,7 +42,10 @@ pub(super) fn mtu_by(t: &Tcb, link: Option<u32>) -> Option<u32> {
     let route = of_route(t);
     let locked = route.mtu_locked && route.by_gateway;
     let own = route.mtu();
-    let own = own.or_else(|| link.map(|link| ip_pmtu::mtu_or(None, link, locked)));
+    let own = own.or_else(|| match t.is_ipv6 {
+        true => link,
+        false => link.map(|link| ip_pmtu::mtu_or(None, link, locked)),
+    });
     own.into_iter().chain(told(t).map(|told| told.mtu)).min()
 }
 

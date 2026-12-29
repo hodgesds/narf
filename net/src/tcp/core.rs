@@ -2556,12 +2556,15 @@ fn install_cookie_child(
     child.snd_wnd = u32::from(hdr.window) << opts.peer_wscale;
     child.opts = OptionsState {
         our_mss: child.opts.our_mss,
+        user_mss: child.opts.user_mss,
         ..opts
     };
     // The window of the SYN-ACK.
-    dst::begin(&mut child);
+    let link = iface_for_tcb(&child).map(|dev| dev.mtu);
+    dst::begin(&mut child, link);
     child.first_window_advertised();
-    child.cong.set_mss(u32::from(child.opts.peer_mss));
+    let mss = known_mss(&child);
+    child.cong.set_mss(mss);
     // The lookup and the insertion are one step, as for an active open.
     let _bind = CONNECT_BIND_LOCK.lock();
     let (peer, local) = (child.remote_port, child.local_port);
@@ -4905,9 +4908,10 @@ pub fn setsockopt_int(id: u32, opt: i32, val: i32) -> Result<(), ()> {
         TCP_QUICKACK => delack::set_quickack(&mut t, val),
         TCP_MAXSEG => {
             // `tcp_sock_set_maxseg`.
-            let v = val.clamp(i32::from(TCP_MIN_MSS), 32_767) as u32;
-            t.opts.our_mss = v as u16;
-            t.cong.set_mss(v);
+            t.opts.user_mss = match val {
+                0 => 0,
+                val => val.clamp(i32::from(TCP_MIN_MSS), 32_767) as u16,
+            };
         }
         TCP_CORK => {
             t.cork_enabled = val != 0;
@@ -5018,7 +5022,7 @@ pub fn getsockopt_int(id: u32, opt: i32) -> Result<i32, ()> {
         TCP_KEEPCNT => i32::from(tunables::keepalive_probes(&t)),
         TCP_USER_TIMEOUT => (t.user_timeout_ns / 1_000_000) as i32,
         TCP_LINGER2 => tunables::linger2_secs(&t),
-        TCP_MAXSEG => t.opts.our_mss as i32,
+        TCP_MAXSEG => dst::shown_mss(&t),
         TCP_QUICKACK => i32::from(!delack::in_pingpong_mode(&t)),
         TCP_CORK => t.cork_enabled as i32,
         TCP_SYNCNT => match t.syn_retries {
@@ -5737,14 +5741,19 @@ fn take_syn_options(t: &mut Tcb, parsed: &ParsedOptions) {
     } else {
         DEFAULT_PEER_MSS
     };
-    t.opts.peer_mss = least.min(t.opts.our_mss);
+    t.opts.peer_mss = match t.opts.user_mss {
+        // `tcp_connect_init`: "If user gave his TCP_MAXSEG, record it to clamp".
+        own if own != 0 && t.state == TcpState::SynSent => own,
+        _ => least,
+    };
     let wscale = t.opts.our_wscale;
     t.opts.negotiate(parsed, wscale, &t.ctl);
     if let Some((tsval, _)) = parsed.timestamps {
         t.opts
             .store_ts_recent(tsval, narf_scheduler::narf_time::now_cycles());
     }
-    let mss = u32::from(t.opts.peer_mss);
+    // `tcp_sync_mss`.
+    let mss = known_mss(t);
     t.cong.set_mss(mss);
 }
 
@@ -5796,11 +5805,11 @@ fn emit_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool, our_ts: u32) -> bool
     let Some(iface) = iface_for_tcb(&arc.lock()) else {
         return false;
     };
-    let (our_iss, ack, mut mss, our_wscale, peer_tsval, policy) = {
+    let (our_iss, ack, mss, our_wscale, peer_tsval, policy) = {
         let mut t = arc.lock();
         // A listener's child has done so with the SYN that it answers.
         if !ack_too || t.total_retrans != 0 {
-            dst::begin(&mut t);
+            dst::begin(&mut t, Some(iface.mtu));
         }
         (
             t.iss,
@@ -5817,18 +5826,6 @@ fn emit_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool, our_ts: u32) -> bool
             },
         )
     };
-    if arc.lock().is_ipv6 {
-        // `ip6_default_advmss`, `ip6_rt_min_advmss`.
-        mss = mss.min(
-            iface
-                .mtu
-                .saturating_sub(60)
-                .clamp(1220, u32::from(u16::MAX)) as u16,
-        );
-    } else {
-        // `ipv4_default_advmss`, `ip_rt_min_advmss`.
-        mss = mss.min(iface.mtu.saturating_sub(40).clamp(256, u32::from(u16::MAX)) as u16);
-    }
     // The TSecr of a SYN-ACK must echo the peer's most recent TSval
     // (captured into `ts_recent` from the incoming SYN), NOT the ACK
     // sequence number; that of a SYN is 0, or what the connection before this
@@ -6089,9 +6086,11 @@ pub(crate) fn path_mss(t: &Tcb) -> u32 {
 /// [`path_mss`] by what the peer and the route say, whatever got through until now.
 pub(super) fn known_mss(t: &Tcb) -> u32 {
     let mut mss = u32::from(t.opts.peer_mss);
-    if let Some(mtu) = super::pmtu::mtu(t) {
-        mss = mss.min(super::pmtu::mss_of(t, mtu));
-    }
+    // Before its device is known, a connection sends no more than it announced.
+    mss = mss.min(match super::pmtu::mtu(t) {
+        Some(mtu) => super::pmtu::mss_of(t, mtu),
+        None => u32::from(t.opts.our_mss),
+    });
     mss.max(t.ctl.min_snd_mss.unsigned())
 }
 
@@ -7856,8 +7855,8 @@ struct ListenerParams {
     window_clamp: u32,
     rcvbuf: Option<u32>,
     port_sharing: PortSharing,
-    /// The most that the listener announces (`rx_opt.user_mss`).
-    mss: u16,
+    /// `TCP_MAXSEG` of the listener (`rx_opt.user_mss`).
+    user_mss: u16,
     timers: InheritedTimers,
     /// Those of the child.
     ip: IpFields,
@@ -7900,7 +7899,7 @@ impl ListenerParams {
             window_clamp: l.window_clamp,
             rcvbuf: window::own_rcvbuf(&l),
             port_sharing: l.port_sharing,
-            mss: l.opts.our_mss,
+            user_mss: l.opts.user_mss,
             timers: InheritedTimers::of(&l),
             tw_isn,
         }
@@ -7916,7 +7915,7 @@ impl ListenerParams {
         child.packets = Packets::of_syn(self.ip.wanted, child.is_ipv6, self.arrived, &headers);
         child.priority = self.priority;
         child.max_pacing_rate = self.max_pacing_rate;
-        child.opts.our_mss = child.opts.our_mss.min(self.mss);
+        child.opts.user_mss = self.user_mss;
         window::configure(child, self.window_clamp, self.rcvbuf);
         // `__inet_inherit_port`.
         child.port_sharing = self.port_sharing;
@@ -8081,7 +8080,10 @@ fn take_syn(
     child.snd_wnd = u32::from(hdr.window);
     take_syn_options(&mut child, parsed);
     // The handshake advertises the first window at this rcv_nxt.
-    dst::begin(&mut child);
+    let link = iface_for_tcb(&child).map(|dev| dev.mtu);
+    dst::begin(&mut child, link);
+    let mss = known_mss(&child);
+    child.cong.set_mss(mss);
     child.first_window_advertised();
     if let SynAdmission::Queue(parent_listener) = admission {
         child.parent_listener = Some(parent_listener);

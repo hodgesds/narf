@@ -1795,6 +1795,7 @@ pub struct SockOptions {
     pub tcp_window_clamp: u32,
     pub tcp_thin_linear_timeouts: bool,
     pub tcp_user_timeout: u32,
+    /// `rx_opt.user_mss`: 0 for what the way takes.
     pub tcp_maxseg: u32,
     pub tcp_cork: bool,
     pub tcp_quickack: bool,
@@ -1941,7 +1942,7 @@ impl Default for SockOptions {
             tcp_window_clamp: 0,
             tcp_thin_linear_timeouts: false,
             tcp_user_timeout: 0,
-            tcp_maxseg: 1460,
+            tcp_maxseg: 0,
             tcp_cork: false,
             tcp_quickack: true,
             tcp_congestion: String::from("cubic"),
@@ -10824,7 +10825,7 @@ impl SocketFile {
                     if v != 0 && !(88..=32_767).contains(&v) {
                         return SocketOpResult::Err(SockError::InvalidArg);
                     }
-                    opts.tcp_maxseg = if v == 0 { 1460 } else { v as u32 };
+                    opts.tcp_maxseg = v as u32;
                     SocketOpResult::Ok(0)
                 }
                 Err(e) => SocketOpResult::Err(e),
@@ -11327,7 +11328,11 @@ impl SocketFile {
             }
             (IPPROTO_TCP, TCP_THIN_DUPACK) => write_u32(buf, 0),
             (IPPROTO_TCP, TCP_USER_TIMEOUT) => write_u32(buf, opts.tcp_user_timeout),
-            (IPPROTO_TCP, TCP_MAXSEG) => write_u32(buf, opts.tcp_maxseg),
+            (IPPROTO_TCP, TCP_MAXSEG) => {
+                let own = opts.tcp_maxseg;
+                drop(opts);
+                write_u32(buf, self.tcp_mss(own))
+            }
             (IPPROTO_TCP, TCP_CORK) => write_bool(buf, opts.tcp_cork),
             (IPPROTO_TCP, TCP_QUICKACK) => {
                 let own = i32::from(opts.tcp_quickack);
