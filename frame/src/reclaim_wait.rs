@@ -594,6 +594,7 @@ pub(crate) static KERNEL_MEMORY: narf_memory::slowpath::Waiter = narf_memory::sl
     pause,
     writes: narf_userspace::oom::unwritten_file_pages,
     kill: kill_for_the_kernel,
+    deadlocked: |_| deadlocked_on_memory(),
     now: narf_time::monotonic_ns,
     stalled: |seconds, order| {
         let _ = writeln!(
@@ -641,18 +642,31 @@ fn pause(ticket: ReclaimTicket, ms: u64) {
     }
 }
 
-fn kill_for_the_kernel(order: u8) -> bool {
-    match as_the_kernel(|| narf_memory::oom::kill_for_kernel(order)) {
-        Relief::Killed(pid) => {
-            let _ = writeln!(
-                narf_console::Writer,
-                "  oom: Killed process pid={pid} to relieve memory pressure"
-            );
-            true
-        }
-        Relief::Underway => true,
-        Relief::NoVictim => false,
+fn kill_for_the_kernel(order: u8) -> Relief {
+    let relief = as_the_kernel(|| narf_memory::oom::kill_for_kernel(order));
+    say_if_killed(relief);
+    relief
+}
+
+/// Say in the log that a process was killed for memory.
+pub(crate) fn say_if_killed(relief: Relief) {
+    if let Relief::Killed(pid) = relief {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  oom: Killed process pid={pid} to relieve memory pressure"
+        );
     }
+}
+
+/// `out_of_memory` with nobody left to kill, for a task that waits for memory: nothing
+/// would ever change.
+#[cold]
+pub(crate) fn deadlocked_on_memory() -> ! {
+    let _ = writeln!(
+        narf_console::Writer,
+        "Out of memory and no killable processes..."
+    );
+    panic!("System is deadlocked on memory");
 }
 
 /// With the value 4 of `vm.zone_reclaim_mode`, before a task allocates for `what`

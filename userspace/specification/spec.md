@@ -6610,7 +6610,9 @@ that its threads share, and a fork copies it:
 resident, swapped and page-table pages, plus `oom_score_adj` thousandths of all
 memory, shown in Linux's range of 0 to 2000. `vm.panic_on_oom` asks for a panic
 instead: with 1 when the machine is out of memory, with 2 at a memory cgroup's
-limit too, and when only the nodes of a policy or a cpuset are full.
+limit too, and when only the nodes of a policy or a cpuset are full. With nobody left
+to kill, for a task that waits for memory of the machine, the kernel panics whatever it
+says (`out_of_memory`), but not while a process that was killed still has memory.
 
 A login (`loginuid`, `sessionid`) belongs to the task and is inherited. The
 first write is free, and to change it needs `CAP_AUDIT_CONTROL`; each login gets

@@ -28,8 +28,16 @@
 //! | `NO_FS` | yes | yes | no |
 //! | `NO_IO` | yes | no | no |
 //!
-//! Where the OOM killer is not asked, the caller may be who all others wait for. It gets a
-//! page of the reserve once reclaim has got nowhere for some rounds.
+//! **Where the OOM killer is not asked** the allocation goes on until others have made
+//! room, as in Linux (`out_of_memory`). Those others may be waiting for what the caller
+//! holds, and here the memory of a process that was killed comes back only when its tasks
+//! have ended, for which they may need the same. So after [`OTHERS_NS`], as long as a
+//! process has to end before the next one is taken, the caller has a page of the reserve.
+//!
+//! **With nobody left to kill** the kernel panics, as Linux does: nothing would ever
+//! change. As long as somebody who was killed still has memory that is not so. If one has
+//! not ended in its time, it may be waiting for what the caller holds: then the caller has
+//! a page of the reserve too, or is refused if there is none.
 //!
 //! **Locks.** The caller may hold locks whose holders sleep, but none that reclaim
 //! waits for, and that goes unnoticed until memory is short. So a kernel that checks the
@@ -43,7 +51,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 use crate::context::{self, AllocFlags, MemallocScope};
 use crate::direct_reclaim::{reclaim_for_kernel, Caller};
 use crate::frame::{AllocContext, FrameAllocError, PhysFrame};
-use crate::oom::ReclaimRetries;
+use crate::oom::{ReclaimRetries, Relief};
 use crate::reclaim::{could_reclaim_enough, request_reclaim_ticket, Constraint, ReclaimTicket};
 
 /// The largest block that reclaim is repeated for (`PAGE_ALLOC_COSTLY_ORDER`).
@@ -61,6 +69,10 @@ const WRITES_MS: u64 = 100;
 
 /// How often a task that is killed, or exits, waits for a page of the reserve.
 const PAUSES_OF_THE_DYING: u32 = 100;
+
+/// How long an allocation that nobody is killed for leaves it to others to make room. A
+/// process that was killed has as long to end.
+const OTHERS_NS: u64 = crate::oom::VICTIM_NS;
 
 /// How long an allocation may take before the log says so, and how long the log then says
 /// nothing of others (`ALLOC_STALL_WARN_MSECS`).
@@ -81,8 +93,10 @@ pub struct Waiter {
     /// The pages of files that are not written yet, and those written since boot.
     pub writes: fn() -> (usize, u64),
     /// Have a process killed for a block of this order, unless there is one by now.
-    /// Whether memory can be expected.
-    pub kill: fn(u8) -> bool,
+    pub kill: fn(u8) -> Relief,
+    /// Nobody is left to kill for a block of this order. That is the end of the kernel, but
+    /// not in a test.
+    pub deadlocked: fn(u8),
     /// Nanoseconds since boot.
     pub now: fn() -> u64,
     /// Say in the log that an allocation has taken so many seconds, for a block of this
@@ -235,14 +249,22 @@ pub(crate) fn alloc(
             return attempt(AllocContext::KernelWaits);
         }
         if may_kill {
-            if !kill(waiter, order) {
-                return attempt(AllocContext::Kernel);
+            // Reclaim or others may have made one (`__alloc_pages_may_oom`).
+            if let Ok(frame) = attempt(AllocContext::KernelWaits) {
+                return Ok(frame);
             }
-        } else if let Ok(frame) = attempt(AllocContext::Kernel) {
-            // The OOM killer does not make up for reclaim that may not do everything
-            // (`out_of_memory`). Others ask for it, but they may be waiting for what the
-            // caller holds, so it goes on with a page of the reserve.
-            return Ok(frame);
+            match kill(waiter, order) {
+                Relief::Killed(_) | Relief::Underway => {}
+                Relief::Overdue | Relief::Disabled => return attempt(AllocContext::Kernel),
+                Relief::NoVictim => {
+                    (waiter.deadlocked)(order);
+                    return attempt(AllocContext::Kernel);
+                }
+            }
+        } else if (waiter.now)().saturating_sub(began) >= OTHERS_NS {
+            if let Ok(frame) = attempt(AllocContext::Kernel) {
+                return Ok(frame);
+            }
         }
         without_a_block = 0;
         retries.restart();
@@ -255,7 +277,7 @@ fn sleep(waiter: &Waiter, ticket: ReclaimTicket, ms: u64) {
     (waiter.pause)(ticket, ms);
 }
 
-fn kill(waiter: &Waiter, order: u8) -> bool {
+fn kill(waiter: &Waiter, order: u8) -> Relief {
     let _scope = MemallocScope::reclaim();
     (waiter.kill)(order)
 }
@@ -331,8 +353,9 @@ mod tests {
     static RECLAIMS: AtomicU32 = AtomicU32::new(0);
     static PAUSES: AtomicU32 = AtomicU32::new(0);
     static KILLS: AtomicU32 = AtomicU32::new(0);
+    static DEADLOCKS: AtomicU32 = AtomicU32::new(0);
 
-    /// One that counts, frees nothing and can kill nobody.
+    /// One that counts, frees nothing and has nobody to ask for a kill.
     const COUNTS: Waiter = Waiter {
         may_wait: || true,
         is_dying: || false,
@@ -345,7 +368,10 @@ mod tests {
         writes: || (0, 0),
         kill: |_| {
             KILLS.fetch_add(1, Ordering::Relaxed);
-            false
+            Relief::Disabled
+        },
+        deadlocked: |_| {
+            DEADLOCKS.fetch_add(1, Ordering::Relaxed);
         },
         now: || 0,
         stalled: |_, _| (),
@@ -392,7 +418,7 @@ mod tests {
             kill: |_| {
                 KILLS.fetch_add(1, Ordering::Relaxed);
                 VICTIMS.fetch_add(1, Ordering::Relaxed);
-                true
+                Relief::Killed(2)
             },
             ..COUNTS
         };
@@ -419,14 +445,28 @@ mod tests {
         smoke_slowpath_goes_on_until_there_is_a_page
     );
 
-    /// With nobody left to kill it is a page of the reserve or none.
+    /// With nobody left to kill the kernel ends, and only then. Where a process that was
+    /// killed does not end, or where there is no OOM killer, it is a page of the reserve or
+    /// none.
     fn smoke_slowpath_ends_without_a_victim() -> TestResult {
-        let (got, [.., kills]) = ask(&COUNTS, PAGE, |ctx| ctx == AllocContext::Kernel);
-        if !got || kills != 1 {
-            return TestResult::Fail("the reserve is not the last resort");
-        }
-        if ask(&COUNTS, PAGE, |_| false).0 {
-            return TestResult::Fail("a page came from nowhere");
+        let kills: [fn(u8) -> Relief; 3] = [
+            |_| Relief::Overdue,
+            |_| Relief::Disabled,
+            |_| Relief::NoVictim,
+        ];
+        for (kill, ends) in kills.into_iter().zip([0, 0, 1]) {
+            let waiter = Waiter { kill, ..COUNTS };
+            DEADLOCKS.store(0, Ordering::Relaxed);
+            let (got, _) = ask(&waiter, PAGE, |ctx| ctx == AllocContext::Kernel);
+            if DEADLOCKS.load(Ordering::Relaxed) != ends {
+                return TestResult::Fail("the kernel ends for the wrong want of a victim");
+            }
+            if !got {
+                return TestResult::Fail("the reserve is not the last resort");
+            }
+            if ask(&waiter, PAGE, |_| false).0 {
+                return TestResult::Fail("a page came from nowhere");
+            }
         }
         TestResult::Pass
     }
@@ -446,7 +486,7 @@ mod tests {
             // Each kill takes two fifths of the time.
             kill: |_| {
                 NOW.fetch_add(STALL_NS * 2 / 5, Ordering::Relaxed);
-                true
+                Relief::Underway
             },
             now: || NOW.load(Ordering::Relaxed),
             stalled: |seconds, _| {
@@ -491,15 +531,37 @@ mod tests {
     }
     kernel_test_in!("memory/slowpath", smoke_slowpath_large_block_has_one_round);
 
-    /// Who holds something of a filesystem or of a device kills nobody, and goes on with
-    /// the reserve instead of waiting for ever.
+    /// Who holds something of a filesystem or of a device kills nobody and leaves it to
+    /// others to make room, for as long as that takes a process that was killed. Then it
+    /// goes on with the reserve, and not before, since they may be waiting for it.
     fn smoke_slowpath_scopes_kill_nobody() -> TestResult {
+        static NOW: AtomicU64 = AtomicU64::new(0);
+        // Each pause is a tenth of the time.
+        let waits = Waiter {
+            pause: |_, _| {
+                PAUSES.fetch_add(1, Ordering::Relaxed);
+                NOW.fetch_add(OTHERS_NS / 10, Ordering::Relaxed);
+            },
+            now: || NOW.load(Ordering::Relaxed),
+            ..COUNTS
+        };
         for scope in [MemallocScope::nofs, MemallocScope::noio] {
             let inside = scope();
-            let (got, [_, reclaims, _, kills]) =
-                ask(&COUNTS, PAGE, |ctx| ctx == AllocContext::Kernel);
+            // Others make room after some pauses.
+            let start = NOW.load(Ordering::Relaxed);
+            let mut reserve = false;
+            let (helped, _) = ask(&waits, PAGE, |ctx| {
+                reserve |= ctx == AllocContext::Kernel;
+                ctx != AllocContext::Kernel && NOW.load(Ordering::Relaxed) - start >= OTHERS_NS / 2
+            });
+            // Nobody does.
+            let (got, [_, reclaims, pauses, kills]) =
+                ask(&waits, PAGE, |ctx| ctx == AllocContext::Kernel);
             drop(inside);
-            if !got || reclaims == 0 {
+            if !helped || reserve {
+                return TestResult::Fail("a scope did not wait for others to make room");
+            }
+            if !got || reclaims == 0 || pauses < 10 {
                 return TestResult::Fail("a scope did without reclaim or without the reserve");
             }
             if kills != 0 {
@@ -610,7 +672,7 @@ mod tests {
                     kernel_thread: false,
                 });
             },
-            kill: |_| true,
+            kill: |_| Relief::Underway,
             ..COUNTS
         };
         // More than there is, so that less than half of it is free.

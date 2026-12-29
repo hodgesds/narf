@@ -14,7 +14,7 @@ use alloc::sync::{Arc, Weak};
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::address_space::AddressSpace;
-use narf_memory::oom::{OomKiller, OomVictim};
+use narf_memory::oom::{OomKiller, OomVictim, VICTIM_NS};
 use narf_memory::reclaim::Constraint;
 use narf_scheduler::TaskId;
 
@@ -51,11 +51,6 @@ fn oom_badness_points(freed_pages: u64, adj: i16, total_pages: i64) -> i64 {
 /// greatest badness and SIGKILL it.
 struct ProcessOomKiller;
 
-/// How long another process is spared while a victim still has its memory. Linux
-/// gives up on a victim after its reaper has tried for a second
-/// (`MAX_OOM_REAP_RETRIES`); here nothing is freed before the exit.
-const VICTIM_NS: u64 = 2_000_000_000;
-
 /// A process that was killed for memory.
 #[derive(Clone)]
 struct Victim {
@@ -64,6 +59,13 @@ struct Victim {
     tid: u64,
     /// Until when its exit is waited for.
     until: u64,
+}
+
+impl Victim {
+    /// Whether it still has memory.
+    fn has_memory(&self) -> bool {
+        (self.space.upgrade()).is_some_and(|space| space.memory_stats().resident_pages != 0)
+    }
 }
 
 /// The process killed last because the machine was out of memory.
@@ -75,13 +77,26 @@ static LAST_VICTIM: IrqSafeSpinLock<Option<Victim>> = IrqSafeSpinLock::new(None)
 fn victim_is_exiting(now: u64, constraint: Constraint) -> bool {
     let last = LAST_VICTIM.lock().clone();
     last.is_some_and(|victim| {
-        now < victim.until
-            && victim
-                .space
-                .upgrade()
-                .is_some_and(|space| space.memory_stats().resident_pages != 0)
-            && may_use_nodes(victim.tid, constraint)
+        now < victim.until && victim.has_memory() && may_use_nodes(victim.tid, constraint)
     })
+}
+
+/// Whether a process that was killed, by whomever, still has memory: a task of it lives,
+/// or the machine's last victim is not gone yet. Never allocates.
+fn has_killed_process() -> bool {
+    let last = LAST_VICTIM.lock().clone();
+    if last.is_some_and(|victim| victim.has_memory()) {
+        return true;
+    }
+    let mut found = false;
+    crate::task::for_each_identity(|tid, pid| {
+        found = pid > 1
+            && crate::handlers::task_fatal_signal_pending(tid)
+            && narf_scheduler::address_space_of_live(TaskId(tid))
+                .is_some_and(|space| space.memory_stats().resident_pages != 0);
+        !found
+    });
+    found
 }
 
 /// `oom_cpuset_eligible`: whether `task` can have memory on the nodes that are full.
@@ -184,13 +199,9 @@ impl ProcessOomKiller {
             // `get_mm_rss()` — resident pages — plus the adj bias.
             let stats = address_space.memory_stats();
             let rss_pages = stats.resident_pages as usize;
-            // Linux badness counts swap too: a fully swapped-out hog
-            // still frees its swap slots (and page tables) when killed,
-            // so resident==0 alone does not exempt it. Only a task
-            // holding nothing at all is skipped.
-            if rss_pages == 0 && stats.swapped_pages == 0 {
-                return true;
-            }
+            // Linux badness counts swap and page tables too: a fully swapped-out hog
+            // still frees its swap slots when killed. One that has next to nothing is
+            // taken when there is no other (`oom_evaluate_task`).
             // `None` for a task that opted out of the OOM killer.
             let Some(badness) = oom_badness(tid, &address_space, total_pages) else {
                 return true;
@@ -277,6 +288,10 @@ impl OomKiller for ProcessOomKiller {
         victim_is_exiting(narf_time::monotonic_ns(), Constraint::None)
     }
 
+    fn has_victim(&self) -> bool {
+        has_killed_process()
+    }
+
     fn select_victim_in(&self, pids: &[u64]) -> Option<OomVictim> {
         check_panic_on_oom(true);
         let victim = self.select_scoped(Some(pids), Constraint::None)?;
@@ -353,7 +368,9 @@ mod tests {
         };
         note_victim(&victim, 1000);
         let waits = victim_is_exiting(1001, Constraint::None);
-        let gives_up = !victim_is_exiting(1000 + VICTIM_NS, Constraint::None);
+        // It is not gone, however long that takes.
+        let gives_up =
+            !victim_is_exiting(1000 + VICTIM_NS, Constraint::None) && has_killed_process();
         drop(victim);
         let gone = !victim_is_exiting(1001, Constraint::None);
         *LAST_VICTIM.lock() = saved;

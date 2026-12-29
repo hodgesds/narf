@@ -950,19 +950,23 @@ pub fn direct_reclaim::set_in_place_hook(hook: fn(InPlaceFor, &mut dyn FnMut()))
 /// while pages of files are written, for others to get on, and after 16 rounds that freed
 /// nothing asks the OOM killer. A block of up to `1 << COSTLY_ORDER` pages does not fail
 /// as long as any of that helps; a larger one, or one for the heap that `vmalloc` can do,
-/// has one round. With nobody to kill it is a page below the `min` mark, or none. A task
+/// has one round. With nobody left to kill the kernel panics (`out_of_memory`). Where
+/// somebody who was killed has not ended in `oom::VICTIM_NS`, or there is no OOM killer, it
+/// is a page below the `min` mark, or none. A task
 /// that is killed or exits has those pages after one round.
 /// Who may not sleep does not come here and has the pages below the mark at once: an
 /// interrupt, the holder of a spinlock or of the CPU, a poll on the executor's stack, work
 /// on top of a waiting task (`AllocFlags::NO_WAIT`), and reclaim itself, down to the last.
-/// In a scope with `NO_FS` or `NO_IO` nobody is killed; such a task, which others may wait
-/// for, has a page below the mark once the rounds are over.
+/// In a scope with `NO_FS` or `NO_IO` nobody is killed: such a task goes on until others
+/// have made room. A process that was killed may be waiting for what it holds, and gives
+/// its memory back only when its tasks have ended; so after `oom::VICTIM_NS` the task has a
+/// page below the mark.
 /// Where not even half of the `min` reserve is left, the task waits for kswapd in one round
 /// and reclaims in the next all the same.
 /// After 10 seconds in one allocation the log says so.
 pub const slowpath::COSTLY_ORDER: u8 = 3;
 pub struct slowpath::Waiter { /* fn pointers: may_wait, is_dying, reclaim, pause, writes,
-                                 kill, now, stalled */ }
+                                 kill, deadlocked, now, stalled */ }
 pub fn slowpath::install_waiter(waiter: Option<&'static Waiter>) -> Option<&'static Waiter>;
 /// The lock class of reclaim (`fs_reclaim_acquire`, `might_alloc`), in a kernel that checks
 /// the order of locks. A pass that may enter a filesystem holds it, and an allocation of
@@ -972,7 +976,10 @@ pub fn slowpath::install_reclaim_class(class: &'static ReclaimClass);
 pub fn slowpath::might_reclaim();
 pub fn slowpath::as_reclaim<R>(enters_fs: bool, pass: impl FnOnce() -> R) -> R;
 /// A victim for such an allocation, chosen with no lock held (`__alloc_pages_may_oom`).
-pub enum oom::Relief { Killed(u64), Underway, NoVictim }
+/// `Underway`: there is memory, or some is about to come back. `Overdue`: nobody is left,
+/// but one who was killed still has memory. `Disabled`: no OOM killer is installed.
+pub enum oom::Relief { Killed(u64), Underway, Overdue, NoVictim, Disabled }
+pub const oom::VICTIM_NS: u64 = 2_000_000_000;
 pub fn oom::kill_for_kernel(order: u8) -> Relief;
 /// A scope around a future: its flags are on the CPU while it is polled, and only then.
 /// `nofs` (`memalloc_nofs_save`): reclaim takes clean pages and may swap, but enters no
@@ -1025,7 +1032,7 @@ impl oom::ReclaimRetries {
 /// Serialize global victim selection, re-check viability, and stage one victim
 /// for the dedicated reaper before another node may select. With a `constraint` it
 /// is a task that can have memory on those nodes (`OomKiller::select_victim_on`).
-pub fn request_oom_relief_and_reap_if(constraint: Constraint, still_needed: fn(Constraint) -> bool) -> Option<u64>;
+pub fn out_of_memory(constraint: Constraint, short: impl FnOnce() -> bool) -> Relief;
 /// Install the allocation-free wake seam for a boot-preallocated reaper task.
 pub fn oom::set_reaper_wake_hook(hook: fn());
 /// Process one bounded snapshot of the O(1)-ended victim deque.
