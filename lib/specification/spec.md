@@ -194,8 +194,10 @@ impl<T: ?Sized> SpinLock<T> {
 impl<T: ?Sized> IrqSafeSpinLock<T> {
     pub fn lock_nested(&self, nest: u8) -> IrqSafeSpinLockGuard<'_, T>;
     pub fn lock_chained(&self) -> IrqSafeSpinLockGuard<'_, T>;   // child, then parent
+    pub fn lock_in_set(&self) -> IrqSafeSpinLockGuard<'_, T>;    // one of many
     pub const fn new_like<U: ?Sized>(other: &IrqSafeSpinLock<U>, data: T) -> Self;
 }                                     // SharedRegistryLock::lock_nested as well
+pub fn lock_all<T, const N: usize>(locks: [&IrqSafeSpinLock<T>; N]) -> AllLocked<'_, T, N>;
 pub fn lockdep::take_report() -> Option<Report>;
 pub fn lockdep::set_report_hook(hook: fn(&Report));
 pub fn lockdep::pause();              // on this CPU, until resume()
@@ -211,6 +213,12 @@ first time it is seen, whether or not another CPU was there to deadlock with.
   nesting level they are taken with. `new` of every lock type, and of the types
   that are one lock with something around it, is `#[track_caller]`. A type that
   makes locks for its owner at run time makes them `new_like` the owner's.
+- `lock_all` takes every lock of a table in the table's order. The checker holds
+  them to be one lock of their class, and interrupts stay masked until the last of
+  them is let go. `lock_in_set` does the same for locks that are no table, such as
+  those of several address spaces: what orders their holders, or keeps other
+  holders of several out, is the caller's to say, and interrupts are masked for
+  longer than any of them is held.
 - A lock taken again by its holder panics before it hangs. Every other finding is
   reported once and the kernel goes on: two locks of one class with the same nesting
   level; an order that closes a circle through any number of classes; a class that

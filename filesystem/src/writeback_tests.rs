@@ -79,6 +79,8 @@ fn pinned(cpu: usize) -> narf_scheduler::TaskSpec {
 fn wait_until(ns: u64, mut done: impl FnMut() -> bool) -> bool {
     let deadline = narf_time::monotonic_ns().saturating_add(ns);
     loop {
+        // This CPU may run masked, and a peer may wait for its answer.
+        narf_lib::sync::service_masked_spin();
         if done() {
             return true;
         }

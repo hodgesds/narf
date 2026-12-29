@@ -2316,11 +2316,6 @@ pub(crate) struct Dump {
 }
 
 impl Walk for (u64, Dump) {
-    fn min_dump_alloc(&self) -> usize {
-        // A rule or a set element with its expressions.
-        16384
-    }
-
     fn pass(
         &mut self,
         skb: &mut Skb,

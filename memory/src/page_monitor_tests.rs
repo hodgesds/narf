@@ -65,7 +65,8 @@ fn smoke_memory_page_walks_pass_over_empty_ranges() -> TestResult {
             base: VirtAddr::new(BASE),
             len: PAGES * PAGE,
             // As mmap makes them: only such a mapping may have fewer slots.
-            perms: RW | RegionPerms::ANON_MERGEABLE,
+            // It is more than there is memory, so it must not count.
+            perms: RW | RegionPerms::ANON_MERGEABLE | RegionPerms::NORESERVE,
             phys: crate::region_backing::RegionBacking::new(),
         };
         space.map_region(reserved).map_err(|_| "map 1 TiB")?;

@@ -787,10 +787,10 @@ fn dispatch_sync(frame: &mut TrapFrame) {
         // surface (demand paging, COW, BPF extable) and before
         // `probe::consume`, whose single-shot latch a contained fault
         // must not consume. The classifier (tag-check DFSC only; FRAME
-        // and BPF refused) and the armed-entry match (owner task, open
-        // domain, PC inside the module image) are the gate — builtins,
-        // BPF and non-enforcement faults fall through unchanged to the
-        // panic surface. The frame has no SP slot (`RESTORE_ALL_GPRS`
+        // refused) and the armed-entry match (owner task, open domain, PC
+        // inside the armed range) are the gate — builtins and
+        // non-enforcement faults fall through unchanged to the panic
+        // surface. The frame has no SP slot (`RESTORE_ALL_GPRS`
         // ends on the interrupted stack), so the recovery SP rides in
         // the `x9` slot and the recovery label adopts it as SP; the
         // vector-saved SCTLR/GCR restore puts TCF back to the mode the

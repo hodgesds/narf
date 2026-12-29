@@ -1614,6 +1614,11 @@ fn smoke_abi_pty_ctrl_alt_del_signals_init() -> TestResult {
         crate::task::release_task(TASK);
         let _ = crate::task::Task::new_registered(TASK, INIT_PID);
         crate::handlers::register_pid_task_mapping(INIT_PID, TASK);
+        // Another test may have had a pid 1 that ended, unlike init: the signal
+        // went to that one.
+        if sysctl(CAD_PID, Some(b"1\n")) != 2 {
+            return Err("cad_pid does not take pid 1");
+        }
         // Without a handler init gets only what it has blocked.
         set_task(TASK);
         let mut mask = crate::handlers::sig_bit(SIGINT);

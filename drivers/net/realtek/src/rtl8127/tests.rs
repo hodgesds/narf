@@ -1117,7 +1117,7 @@ impl TxTimeoutFixture {
         FIXTURE_RESET_RXDV_GATED.store(false, Ordering::Release);
         FIXTURE_MMIO.store(csr.virt, Ordering::Release);
         if !FIXTURE_PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
-            narf_scheduler::sleep_pumps::register_nested_only(fixture_pump);
+            narf_scheduler::sleep_pumps::register_device_model(fixture_pump);
         }
         let tx_ring = alloc_coherent(RING_BYTES, DomainId::DRIVER_0).unwrap();
         let mut rx_queues = alloc::vec::Vec::with_capacity(queues);
@@ -1547,7 +1547,6 @@ kernel_test_in!("drivers/net/rtl8127", smoke_rtl8127_ipv6_tso_csum_prep);
 /// MAR0, the other bits of RxConfig stay, and a reset loses nothing.
 fn smoke_rtl8127_rx_mode_fixture() -> TestResult {
     use super::{RCR_MXDMA_UNLIMITED, REG_MAR0, REG_RCR, RX_PAUSE_SLOT_ON, VER};
-    use narf_net::iface::STACK_REGISTERS_MC_GROUPS;
     const GROUP: [u8; 6] = [0x01, 0x80, 0xc2, 0, 0, 0];
     const REST: u32 = RCR_MXDMA_UNLIMITED | RX_PAUSE_SLOT_ON;
     let fixture = TxTimeoutFixture::new();
@@ -1564,8 +1563,7 @@ fn smoke_rtl8127_rx_mode_fixture() -> TestResult {
         (false, false, 0x0e),
     ] {
         device.set_rx_filter(promisc, allmulti, &[GROUP]);
-        let all = allmulti || !STACK_REGISTERS_MC_GROUPS;
-        let want = crate::rtl8168::mac::rx_mode(VER, promisc, all, &[GROUP]);
+        let want = crate::rtl8168::mac::rx_mode(VER, promisc, allmulti, &[GROUP]);
         let hash = (want.mar0, want.mar4);
         if want.accept != accept
             || read(REG_RCR) != REST | accept

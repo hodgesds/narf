@@ -10855,9 +10855,13 @@ pub async fn write_log<B: BlockDevice + 'static>(
     let gen = vol.superblock().generation + 1;
     let mut alloc = Allocator::build(vol).await?;
 
+    // A leaf holds its items in key order, whatever order they came in.
+    let mut items = items.to_vec();
+    items.sort_by_key(|(key, _)| *key);
+
     // The subvolume's log tree, then the log-root tree mapping its root id to it.
     let (log_root, log_level) =
-        write_owned_tree(vol, &mut alloc, gen, format::TREE_LOG_OBJECTID, items).await?;
+        write_owned_tree(vol, &mut alloc, gen, format::TREE_LOG_OBJECTID, &items).await?;
     let root_key = BtrfsKey::new(
         format::TREE_LOG_OBJECTID,
         format::ROOT_ITEM_KEY,

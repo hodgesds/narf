@@ -416,11 +416,6 @@ struct Registrations {
 }
 
 impl Walk for Registrations {
-    fn min_dump_alloc(&self) -> usize {
-        // A registration with its algorithms.
-        8192
-    }
-
     fn pass(&mut self, skb: &mut Skb, _cb: &mut Callback, reader: &dyn Reader) -> Result<(), i32> {
         loop {
             let records = cuser::registered_behind(&self.place);

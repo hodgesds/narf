@@ -13,7 +13,7 @@ use narf_lib::sync::IrqSafeSpinLock;
 
 use super::port::{
     self, BR_BCAST_FLOOD, BR_BPDU_GUARD, BR_FLOOD, BR_HAIRPIN_MODE, BR_ISOLATED, BR_LEARNING,
-    BR_MCAST_FLOOD, BR_MULTICAST_FAST_LEAVE, BR_ROOT_BLOCK,
+    BR_MCAST_FLOOD, BR_MULTICAST_FAST_LEAVE, BR_MULTICAST_TO_UNICAST, BR_ROOT_BLOCK,
 };
 use super::{bridge_by_name, bridge_of_port, stp, EINVAL};
 
@@ -39,7 +39,9 @@ pub const BRPORT_SYSFS_ATTRS: &[(&str, u16)] = &[
     ("root_block", 0o644),
     ("learning", 0o644),
     ("unicast_flood", 0o644),
+    ("multicast_router", 0o644),
     ("multicast_fast_leave", 0o644),
+    ("multicast_to_unicast", 0o644),
     ("multicast_flood", 0o644),
     ("broadcast_flood", 0o644),
     ("isolated", 0o644),
@@ -58,6 +60,11 @@ const FLAG_FILES: &[(&str, u16, u32)] = &[
         BR_MULTICAST_FAST_LEAVE,
     ),
     (
+        "multicast_to_unicast",
+        port::IFLA_BRPORT_MCAST_TO_UCAST,
+        BR_MULTICAST_TO_UNICAST,
+    ),
+    (
         "multicast_flood",
         port::IFLA_BRPORT_MCAST_FLOOD,
         BR_MCAST_FLOOD,
@@ -72,7 +79,7 @@ const FLAG_FILES: &[(&str, u16, u32)] = &[
 
 static HOOK: IrqSafeSpinLock<Option<fn(&str)>> = IrqSafeSpinLock::new(None);
 
-/// Install what gives a device its `brport/` and a bridge its `brif/`, by
+/// Install what gives a device its `brport/` and a bridge its `bridge/` and `brif/`, by
 /// [`bridge_of_port`] and [`super::is_bridge_master`], and takes `brport/`
 /// away again.
 pub fn install_port_sysfs_hook(sync: fn(&str)) {
@@ -98,7 +105,7 @@ pub(crate) fn renamed(name: &str) {
 }
 
 /// `br_show_bridge_id`.
-fn bridge_id(id: &stp::BridgeId) -> String {
+pub(super) fn bridge_id(id: &stp::BridgeId) -> String {
     alloc::format!(
         "{:02x}{:02x}.{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}\n",
         id[0],
@@ -133,6 +140,7 @@ pub fn brport_sysfs_show(name: &str, attr: &str) -> Option<String> {
         "message_age_timer" => timer(port.message_age_timer),
         "forward_delay_timer" => timer(port.forward_delay_timer),
         "hold_timer" => timer(port.hold_timer),
+        "multicast_router" => bridge.mdb.port_settings(port.uid)?.router.into(),
         _ => {
             let (_, _, flag) = FLAG_FILES.iter().find(|(file, ..)| *file == attr)?;
             port.has(*flag).into()
@@ -172,6 +180,7 @@ pub fn brport_sysfs_store(name: &str, attr: &str, buf: &[u8]) -> Result<(), i32>
         "path_cost" => (port::IFLA_BRPORT_COST, value),
         "priority" => (port::IFLA_BRPORT_PRIORITY, value),
         "flush" => (port::IFLA_BRPORT_FLUSH, 0),
+        "multicast_router" => (port::IFLA_BRPORT_MULTICAST_ROUTER, value),
         _ => {
             let file = FLAG_FILES.iter().find(|(file, ..)| *file == attr);
             let (_, kind, _) = file.ok_or(EINVAL)?;

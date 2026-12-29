@@ -49,7 +49,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::fib_rules::{RuleFlow, RuleSet, Shown, THIS_HOST};
 use crate::ifaddr::{iface_addrs, prefix_to_mask, IfaceAddr};
@@ -63,6 +63,7 @@ use narf_lib::tcb_map::TcbChunks;
 mod hops;
 pub mod metrics;
 mod nexthop;
+pub(crate) mod redirect;
 
 pub use crate::fib_rules::FibRule;
 pub use hops::HopMatch;
@@ -508,6 +509,8 @@ struct Fib {
     tables: Tables,
     /// Which of them a packet is looked up in (`net->ipv4.rules_ops`).
     rules: RuleSet,
+    /// `net->ipv4.rt_genid`.
+    changes: u64,
 }
 
 impl Default for Fib {
@@ -528,7 +531,21 @@ impl Fib {
         Self {
             tables: TcbMap::new(),
             rules: RuleSet::new(DEFAULT_RULES),
+            changes: 0,
         }
+    }
+
+    /// `rt_genid_bump_ipv4`: whoever keeps a way that it has looked up looks it up again.
+    fn changed(&mut self) {
+        self.changes += 1;
+        CHANGES.fetch_add(1, Ordering::Release);
+    }
+
+    /// [`Self::changed`] for a route to `dst` that came or went, and what errors said of the
+    /// ways there with it.
+    fn changed_at(&mut self, net_ns_id: u64, dst: Ipv4Net) {
+        crate::ip_pmtu::forget(net_ns_id, dst);
+        self.changed();
     }
 
     /// `fib_get_table`.
@@ -574,6 +591,26 @@ impl Fib {
 
 static ROUTE_TABLE: PerNet<Fib> = PerNet::new(Fib::new());
 
+/// How often the ways of any namespace have changed: only then does whoever keeps one ask for
+/// [`changes_in`] its own, which takes a lock.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// See [`CHANGES`].
+pub(crate) fn changes() -> u64 {
+    CHANGES.load(Ordering::Acquire)
+}
+
+/// `rt_genid_ipv4`: another number than before if a way that was looked up in namespace
+/// `net_ns_id` may be another one now.
+pub(crate) fn changes_in(net_ns_id: u64) -> u64 {
+    ROUTE_TABLE.of(net_ns_id).lock().changes
+}
+
+/// `rt_cache_flush`: something that ways depend on has changed in namespace `net_ns_id`.
+pub(crate) fn cache_flush(net_ns_id: u64) {
+    ROUTE_TABLE.of(net_ns_id).lock().changed();
+}
+
 /// Whether a namespace has, or had, other rules than the default ones. Until then
 /// no packet takes a lock to ask for them.
 static RULES_CHANGED: AtomicBool = AtomicBool::new(false);
@@ -597,6 +634,7 @@ fn insert_alias(fib: &mut Fib, alias: FibAlias) {
     // a temporary metric and then the final one before deleting the
     // temporary: replacing across metrics made that delete remove the only
     // default route.
+    let net_ns_id = alias.route.net_ns_id;
     let table = fib.new_table(alias.route.table);
     let (dst, rank) = (alias.route.dst, alias.rank());
     let same =
@@ -615,6 +653,7 @@ fn insert_alias(fib: &mut Fib, alias: FibAlias) {
     if dst.prefix_len == 0 {
         nexthop::default_added(table, place);
     }
+    fib.changed_at(net_ns_id, dst);
 }
 
 /// `fib_table_insert`: add `alias` as an `RTM_NEWROUTE` with `nlflags` asks.
@@ -635,7 +674,8 @@ pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Re
         _memory: ObjMemory::take(FibAlias::MEMORY, ENOBUFS as i32)?,
         ..alias
     };
-    let fib = ROUTE_TABLE.of_mut(alias.route.net_ns_id);
+    let net_ns_id = alias.route.net_ns_id;
+    let fib = ROUTE_TABLE.of_mut(net_ns_id);
     let mut fib = fib.lock();
     let table = fib.new_table(alias.route.table);
     let (dst, rank) = (alias.route.dst, alias.rank());
@@ -667,6 +707,7 @@ pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Re
                     if dst.prefix_len == 0 {
                         nexthop::default_added(table, first);
                     }
+                    fib.changed_at(net_ns_id, dst);
                     Ok(())
                 }
             };
@@ -685,6 +726,7 @@ pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Re
     if dst.prefix_len == 0 {
         nexthop::default_added(table, place);
     }
+    fib.changed_at(net_ns_id, dst);
     Ok(())
 }
 
@@ -729,7 +771,13 @@ pub(crate) fn take_matching_in(
     let node = table.find(key(dst.addr), dst.prefix_len)?;
     let mut held = table.items(node).iter();
     let at = held.position(|a| a.route.dst == dst && m.matches(a))?;
-    Some(table.remove(node, at))
+    let gone = table.remove(node, at);
+    fib.changed_at(net_ns_id, dst);
+    drop(fib);
+    if gone.route.gateway.is_some() {
+        redirect::forget(Some(net_ns_id), Some(&gone.route.iface), gone.route.gateway);
+    }
+    Some(gone)
 }
 
 /// The device of the route that [`route_delete_matching_in`] would remove.
@@ -845,6 +893,7 @@ pub(crate) fn hops_in(net_ns_id: u64) -> usize {
 
 /// `fib_net_exit`: the routes and the rules go with their namespace.
 pub(crate) fn remove_namespace(net_ns_id: u64) {
+    redirect::forget(Some(net_ns_id), None, None);
     ROUTE_TABLE.remove(net_ns_id);
 }
 
@@ -853,6 +902,8 @@ pub(crate) fn with_rules<T>(net_ns_id: u64, f: impl FnOnce(&mut RuleSet) -> T) -
     let fib = ROUTE_TABLE.of_mut(net_ns_id);
     let mut fib = fib.lock();
     let answer = f(&mut fib.rules);
+    // `fib4_rule_flush_cache`.
+    fib.changed();
     if fib.rules.is_changed() {
         RULES_CHANGED.store(true, Ordering::Relaxed);
     }
@@ -862,7 +913,7 @@ pub(crate) fn with_rules<T>(net_ns_id: u64, f: impl FnOnce(&mut RuleSet) -> T) -
 /// Whether the ports of a flow may count in namespace `net_ns_id`: to its rules,
 /// or where a route has several next hops.
 pub(crate) fn ports_count_in(net_ns_id: u64) -> bool {
-    crate::multipath::ports_count(false) || has_rules_in(net_ns_id)
+    crate::multipath::ports_count(net_ns_id, false) || has_rules_in(net_ns_id)
 }
 
 /// Whether namespace `net_ns_id` has other rules than the default ones, so that
@@ -897,7 +948,42 @@ pub(crate) fn empty_table_in(net_ns_id: u64) -> Option<u32> {
 /// namespace (Linux `fib_flush` after `fib_sync_down_dev`), also one that has
 /// other next hops.
 pub(crate) fn remove_interface(iface_name: &str) {
-    ROUTE_TABLE.for_each(|fib| fib.retain(|a| !a.leaves_by(iface_name)));
+    redirect::forget(None, Some(iface_name), None);
+    crate::ip_pmtu::forget_device(iface_name);
+    ROUTE_TABLE.for_each(|fib| {
+        let held = fib.len();
+        fib.retain(|a| !a.leaves_by(iface_name));
+        if fib.len() != held {
+            fib.changed();
+        }
+    });
+}
+
+/// `fib_sync_down_addr` and `fib_flush`: the routes of the main table whose preferred
+/// source is `src`, an address that namespace `net_ns_id` has no more, go, and who listens
+/// is told.
+pub(crate) fn source_gone(net_ns_id: u64, src: Ipv4Addr) {
+    let mut gone: Vec<FibAlias> = Vec::new();
+    if let Some(table) = ROUTE_TABLE.of(net_ns_id).lock().table_mut(TABLE_MAIN) {
+        table.retain(|alias: &mut FibAlias| {
+            let goes = alias.route.src_hint == Some(src);
+            if goes {
+                gone.push(alias.clone());
+            }
+            !goes
+        });
+    }
+    if !gone.is_empty() {
+        cache_flush(net_ns_id);
+    }
+    for alias in &gone {
+        let route = &alias.route;
+        crate::ip_pmtu::forget(net_ns_id, route.dst);
+        if route.gateway.is_some() {
+            redirect::forget(Some(net_ns_id), Some(&route.iface), route.gateway);
+        }
+        crate::netlink_route::route_gone(net_ns_id, alias);
+    }
 }
 
 /// Snapshot of one route in the form `/proc/net/route` expects.
@@ -1026,7 +1112,7 @@ pub(crate) fn fib_lookup(flow: &Flow4<'_>) -> Result<FibAlias, NoRoute> {
 pub(crate) fn find(flow: &Flow4<'_>) -> Result<FibAlias, NoRoute> {
     let fib = ROUTE_TABLE.of(flow.net_ns_id);
     let mut fib = fib.lock();
-    let Fib { tables, rules } = &mut *fib;
+    let Fib { tables, rules, .. } = &mut *fib;
     let found = rules.lookup(
         || flow.for_rules(),
         |id, rule| {
@@ -1149,11 +1235,15 @@ pub(crate) fn route_output(flow: &Flow4<'_>) -> Result<RouteResult, NoRoute> {
         (Ok(FibAlias { route, metrics, .. }), _) => {
             let nexthop = route.gateway.unwrap_or(flow.dst);
             let src = choose_src(&route, nexthop);
+            // `rt_bind_exception`.
+            let better = route
+                .gateway
+                .and_then(|via| redirect::instead_of(flow.net_ns_id, flow.dst, &route.iface, via));
             Ok(RouteResult {
                 iface: route.iface,
-                nexthop,
+                nexthop: better.unwrap_or(nexthop),
                 src,
-                gateway: route.gateway,
+                gateway: better.or(route.gateway),
                 metrics: metrics.for_packets(route.gateway.is_some()),
             })
         }
@@ -1227,6 +1317,8 @@ pub(crate) fn update_connected_route(
     let (table, scope) = connected_route_placement(iface_name);
     let fib = ROUTE_TABLE.of_mut(ns);
     let mut fib = fib.lock();
+    // `fib_inetaddr_event`.
+    fib.changed();
     let kernel_route = |src| Route {
         net_ns_id: ns,
         dst,
@@ -1272,6 +1364,7 @@ pub(crate) fn update_connected_route(
             r.src_hint = new;
         } else {
             trie.remove(node, at);
+            crate::ip_pmtu::forget(ns, dst);
         }
     }
 }

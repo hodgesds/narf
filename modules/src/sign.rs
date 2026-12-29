@@ -439,7 +439,8 @@ pub(crate) fn register_trusted_mldsa_signer(fingerprint: [u8; 32], pubkey: &[u8]
 
 /// Number of installed module trust roots (Ed25519 and ML-DSA).
 pub fn trusted_signer_count() -> usize {
-    TRUSTED_SIGNERS.lock().len() + TRUSTED_MLDSA_SIGNERS.lock().len()
+    let ed25519 = TRUSTED_SIGNERS.lock().len();
+    ed25519 + TRUSTED_MLDSA_SIGNERS.lock().len()
 }
 
 fn same_fingerprint(a: &[u8; 32], b: &[u8; 32]) -> bool {

@@ -76,8 +76,17 @@ impl<T> ObjectTable<T> {
         object.as_deref_mut().filter(|_| *number == id)
     }
 
-    /// The lowest number from `from` on that has no row.
+    /// The lowest number from `from` on that is neither taken nor reserved.
     fn unused(&self, from: u32) -> Option<u32> {
+        let id = self.without_row(from)?;
+        if id == self.reserved {
+            return self.without_row(id.checked_add(1)?);
+        }
+        Some(id)
+    }
+
+    /// The lowest number from `from` on that has no row.
+    fn without_row(&self, from: u32) -> Option<u32> {
         let ahead = self.ahead_of(from);
         // The rows whose numbers follow each other without a gap.
         let (mut run, mut end) = (ahead, self.rows.len());
@@ -89,11 +98,7 @@ impl<T> ObjectTable<T> {
                 end = middle;
             }
         }
-        let id = from.checked_add(u32::try_from(run - ahead).ok()?)?;
-        if id == self.reserved {
-            return self.unused(id.checked_add(1)?);
-        }
-        Some(id)
+        from.checked_add(u32::try_from(run - ahead).ok()?)
     }
 
     /// `idr_alloc`: number the object that `make` returns for its number. An

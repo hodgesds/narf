@@ -1082,20 +1082,19 @@ fn mremap_once(
             }
             if new_len < old_len {
                 let tail = old_addr + new_len;
-                crate::mapped_file::publish_current_punch(
-                    as_ref.identity(),
-                    tail,
-                    old_len - new_len,
-                    || {
-                        // SAFETY: the enclosing closure holds the VMA transaction.
-                        unsafe {
-                            as_ref.punch_fixed_locked_for_syscall(
-                                VirtAddr::new(tail),
-                                old_len - new_len,
-                            )
-                        }
-                    },
-                )
+                let cut = old_len - new_len;
+                // The source is private, so its tail needs no shared-mapping
+                // transaction.
+                crate::mapped_file::publish_current_punch(as_ref.identity(), tail, cut, || {
+                    // SAFETY: the enclosing closure holds the VMA transaction.
+                    unsafe {
+                        as_ref.punch_fixed_locked_for_syscall_with_shared(
+                            VirtAddr::new(tail),
+                            cut,
+                            false,
+                        )
+                    }
+                })
                 .map_err(|error| match error {
                     // A subrange with more of its mapping past it: the shrink
                     // leaves a hole in the middle.

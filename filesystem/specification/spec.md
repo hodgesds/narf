@@ -221,13 +221,15 @@ is not checked, and a `writev(2)` or `readv(2)` of several segments is one
 event, not one for each.
 
 `FileOps::message_ops()` is `Some` for a device whose every read and write is
-one whole message (`/dev/fuse`). `MessageOps::read_message(max, copy)` gives the
+one whole message (`/dev/fuse`, `/dev/net/tun`). `MessageOps::read_message(max, copy)` gives the
 next one of at most `max` bytes to `copy`, which puts it into the caller's
-buffer. `write_message(len, fetch)` takes one of `len` bytes or refuses it, and
-has `fetch` copy the parts it wants. All read and write calls use them in place
+buffer, whole or in parts with the offset of each. `write_message(len, fetch)` takes one of `len` bytes or refuses it, and
+has `fetch` copy the parts it wants; `write_message_parts(parts, fetch)` is the
+same for a `writev(2)` with buffers of those lengths. All read and write calls use them in place
 of `read` and `write`, also for a length of 0, and leave the position alone. A
 blocking read waits for a message in each of them; LINUX-GAP: in `io_submit(2)`
-it is `EAGAIN`.
+it is `EAGAIN`. A blocking write that is `EAGAIN` waits for `POLLOUT` and is made
+again.
 
 `FileOps::hardware_clock()` optionally returns the retained precision-clock
 interface for a dynamic clock fd, and `FileOps::ptp_clock()` its
@@ -4661,6 +4663,8 @@ caller can distinguish policy exhaustion from exhausted backing storage.
 `FsError::FileTooLarge` is a size past what the filesystem can represent
 (`s_maxbytes`: `inode_newsize_ok`, `ext4_insert_range`) and maps to Linux
 `EFBIG`, distinct from a malformed range (`InvalidData`/`EINVAL`).
+`FsError::MessageTooLong` is a message that a device cannot pass on in one piece
+and maps to Linux `EMSGSIZE`.
 `FsError::ArgumentListTooLong` is a well-formed caller-supplied list or record
 longer than the interface accepts and maps to Linux `E2BIG` (7 on every
 architecture, `include/uapi/asm-generic/errno-base.h`) — for example an Xe
@@ -5275,8 +5279,8 @@ itself: its functions get the namespace of the sysfs that the file is in.
 Each device carries Linux's net-sysfs attributes —
 `ifindex` (the rtnetlink ifindex udev keys its database on), `iflink` (the lower
 device's number in its own network namespace, else the device's own; read live),
-`type` (`ARPHRD_ETHER`/`ARPHRD_LOOPBACK`), `addr_len`, `dev_id`, `address`,
-`broadcast`, `operstate` (`unknown` for `lo`), `mtu`, `flags` (`dev->flags`,
+`type` (`ARPHRD_LOOPBACK`, or that of `NetIfaceInfo::link` with `addr_len`; read
+live), `dev_id`, `address`, `broadcast`, `operstate` (`unknown` for `lo`), `mtu`, `flags` (`dev->flags`,
 never the volatile `IFF_RUNNING`; `IFF_PROMISC`/`IFF_ALLMULTI` while the
 snapshot's `NetIfaceInfo::promisc`/`allmulti` report a non-zero
 `dev->promiscuity`/`dev->allmulti`), a writable `uevent` with `INTERFACE` and
@@ -5284,7 +5288,10 @@ snapshot's `NetIfaceInfo::promisc`/`allmulti` report a non-zero
 state. The remaining standard `net_class_attrs` identity/state files and the
 complete `statistics/` group read the central interface registry's live
 metadata and counters; no compatibility-only speed, duplex, carrier, or
-zero-filled statistics snapshot is synthesized. Once the network stack's
+zero-filled statistics snapshot is synthesized.
+`sysfs::install_net_dev_attrs(NetDevAttrHooks { change_carrier, tun_attr })` lets
+`carrier` be written (`carrier_store`, CAP_NET_ADMIN) and gives a tun or tap device
+`tun_flags`, `owner` and `group`. Once the network stack's
 `sysfs::install_net_rx_queue_hooks(NetRxQueueHooks { count, show, store,
 added })` is installed (which re-publishes every device), each device also
 has `queues/rx-<n>/rps_cpus` and `rps_flow_cnt` for `n < count(dev)` (Linux
@@ -5299,14 +5306,29 @@ interfaces have no `dev_t` and therefore no per-interface devfs node (Linux
 also controls them through sockets, ioctl, and rtnetlink). `/dev/net/tun`
 (`devfs_misc::DevTun`, mode 0666) makes a file per open, which keeps the
 opener's network namespace (`IoctlContext::net_ns`). The device core is reached
-through `install_tun_hooks(TunHooks { set_iff, detach, name, read, write,
-set_persist, set_owner_group, readable })`: `set_iff(name, flags,
-&TunIffCaller { net_ns_id, net_admin, euid, in_egroup }) -> (id, name)` decides
+through `install_tun_hooks(TunHooks { set_iff, detach, name, flags, features,
+set_tx_filter, attach_filter, detach_filter, get_filter, set_ebpf, read,
+write_layout, write, max_write, set_persist, set_owner_group, poll, set_queue,
+set_carrier, set_offload, get_vnet, set_vnet, set_link, set_debug, get_sndbuf,
+set_sndbuf, get_hwaddr, set_hwaddr, net_ns })`
+(`narf_userspace::tun_dev::hooks`): `set_iff(name, flags, &TunIffCaller {
+net_ns_id, net_admin, init_net_admin, euid, in_egroup, ifindex, fasync })
+-> (id, name)` decides
 who may create or attach (net spec, "TUN/TAP devices"), and the file uses the
 device by that id until its last close calls `detach(id)`. A file without a
-device answers EBADFD, a second `TUNSETIFF` EEXIST; `TUNSETOWNER` and
+device answers EBADFD, a second `TUNSETIFF` EEXIST unless the first device was
+deleted; `TUNSETOWNER` and
 `TUNSETGROUP` take ids of the caller's user namespace (`make_kuid`, EINVAL
-without a mapping).
+without a mapping). Each read and write is one packet (`message_ops`), EMSGSIZE
+past `max_write`; the caller's memory is copied outside the drivers' domain, in
+which the hooks run. The bytes of a long virtio header that mean nothing are not
+copied in, and are zero on the way out. `SIOCGSKNS` and `TUNGETDEVNETNS` install a
+descriptor of the network namespace of the file and of its device
+(`IoctlContext::{net_ns_by_id, install_net_ns}`) for a caller with CAP_NET_ADMIN
+over it. `poll` is `POLLERR` without a device, and `POLLOUT` while the device is up
+and half of the file's send buffer is free. `O_ASYNC` works before `TUNSETIFF` too,
+and makes the caller's process the owner of a file that has none
+(`FileOps::fasync_sets_owner`, `__f_setown`). `fdinfo` has the device's name.
 The bounded boot udev replay begins at the first completed late device
 projection and never advances past already-queued ADD events when another
 projection completes. This lets independently registered DRM and block
@@ -5476,9 +5498,14 @@ administers the namespace the owner's mode bits (`net_ctl_permissions`).
 The raw IPv4 and IPv6 tables enumerate raw IP sockets with their creator UID,
 inode and IP protocol in the local port column. The multicast tables show
 interface indices, group addresses and device membership counts for the
-selected namespace, including implicit all-hosts and all-nodes groups, and in `igmp6`
-the solicited-node groups of the addresses and those of all routers. `mcfilter6` has its
-heading alone.
+selected namespace, including implicit all-hosts and all-nodes groups. `igmp6` lists
+those of each device from the newest on, the solicited-node groups of the addresses and
+those of all routers among them, with their `MAF_*` flags and the time until the next
+report; `mcfilter6` has the sources that sockets want or exclude there, and `anycast6`
+the anycast addresses with their users (`install_ipv6_groups`). `igmp` and `mcfilter`
+are the like for IPv4, with the version of IGMP that each device speaks
+(`install_ipv4_groups`). `/proc/sys/net/ipv4/igmp_link_local_mcast_reports`,
+`igmp_max_memberships`, `igmp_max_msf` and `igmp_qrv` belong to the namespace.
 
 `/proc/net/tcp` rows follow Linux `get_tcp4_sock` column order through the
 congestion-window and slow-start-threshold tail, and `/proc/net/tcp6` rows are the
@@ -5515,7 +5542,8 @@ does not count. It consumes the namespace-scoped SNMP snapshot and leaves unavai
 extended statistics at zero. `/proc/net/snmp6` and `/proc/net/dev_snmp6/<dev>` use
 Linux's one-counter-per-line format; `procfs::net::install_snmp6(fn(ns,
 Option<device>) -> String)` installs what they show. A program sees in `dev_snmp6` the
-devices of its network namespace, by their names there.
+devices of its network namespace, by their names there. `/proc/net/ip6_flowlabel` lists
+the flow labels that programs hold in the namespace.
 The supported surface and known partial projections are tracked in
 `filesystem/PROCFS_LINUX_COMPAT_AUDIT.md`.
 
@@ -5809,23 +5837,29 @@ coverage are recorded in
 
 ### 3.12a Network sysctls
 
-`procfs::sys_net` serves `/proc/sys/net`. The keys below `conf/<device>/` are a
-device's, and those that the socket layer registers for itself
+`procfs::sys_net` serves `/proc/sys/net`. Those that the socket layer registers for itself
 (`net/core/rps_default_mask`, `net/core/somaxconn`, `net/ipv4/ping_group_range`,
 `net/ipv4/tcp_*` but `tcp_mem` and `tcp_max_orphans`,
 `net/vsock/child_ns_mode`) are its reader's network
-namespace's; the others hold for the machine, where Linux has them once for each
-network namespace. `net/ipv6/conf` is that of the namespace whose task opens a file:
-its `all`, `default` and `lo` too, which a new namespace starts with as
-`net/core/devconf_inherit_init_net` says, and which its root may write
-(`narf_lib::sysctl::ipv6`). Of the rest the initial namespace may write everything,
-another one the keys of its own devices (`lo`'s are shared). Any other write is `EPERM`, and one to a
+namespace's. `net/ipv4/conf`, `net/ipv4/neigh`, `net/ipv4/ip_forward` and `net/ipv6` are those of the
+namespace whose task opens a file, and its root may write them: `conf`
+(`narf_lib::sysctl::{ipv4_conf, ipv6}`) with `all`, `default` and `lo`, which a new
+namespace starts with as `net/core/devconf_inherit_init_net` says, `ipv4/neigh` and
+`ipv6/neigh` (`narf_lib::sysctl::{neigh4, neigh6}`), whose `default`, with `gc_*`, starts
+with that of the initial one unless `net/core/neigh_inherit_init_net` is 0, and the values
+of the namespace (`narf_lib::sysctl::ipv6_net`), of which those of `ipv6/route` are for
+namespaces of the host's users. The others hold for the machine, where Linux has them
+once for each network namespace, and only the initial namespace writes them. Any other
+write is `EPERM`, and one to a
 device that is gone is `ENOENT`; reads are not restricted. `conf` has the
 directories of the devices of the reader's namespace, `all`, `default` and `lo`
 only: `install_device_names(DeviceNames { net, key, shown })` tells the namespace of a
 device, its key from its name, and its name from its key. A
 device's file in `/proc/net/bonding`, `/proc/net/vlan` and `/proc/net/dev_snmp6` is in that of its
 namespace only (`ProcFile::net_ns_id`).
+The numbers of `net/ipv4/conf` and `net/ipv6` are read as `proc_get_long` reads them, in
+base 16 or 8 too, up to white space; a time in seconds has to fit an int in jiffies (HZ
+1000).
 
 ### 3.13 Pid sysctls
 

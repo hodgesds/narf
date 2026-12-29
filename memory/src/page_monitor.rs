@@ -486,12 +486,6 @@ impl AddressSpace {
                 at = self.next_populated(at + pages * PAGE, end);
             }
         }
-        // `clear_soft_dirty` took write access away, so every CPU has to forget
-        // its translations (`flush_tlb_mm`). The accessed bit is a hint, and
-        // Linux does not flush for it either.
-        if what == ClearRefs::SoftDirty {
-            self.flush_region_broadcast(VirtAddr::new(0), u64::MAX / PAGE);
-        }
     }
 
     /// Start, or start again, to look for written pages. Returns whether this
@@ -527,14 +521,21 @@ impl AddressSpace {
         let _regions = self.regions.lock();
         #[cfg(target_arch = "x86_64")]
         if soft_dirty {
+            let mut protected = false;
             for page in 0..pages {
                 let va = VirtAddr::new(base + page * PAGE);
                 // SAFETY: `self` keeps its root alive; a missing or huge leaf is
                 // left alone.
-                unsafe { crate::x86_64::paging::mark_soft_clean_4kb(self.root, va) };
+                protected |= unsafe { crate::x86_64::paging::mark_soft_clean_4kb(self.root, va) };
             }
-            // SAFETY: the leaves of user pages are not global.
-            unsafe { crate::x86_64::paging::flush_user_tlb_local() };
+            // `clear_soft_dirty` took write access away, so every CPU has to forget
+            // these translations (`flush_tlb_mm`), and before the region lock goes:
+            // a fork that finds a leaf read-only shares the page without a flush of
+            // its own. Linux keeps fork out until the flush with the lock of the mm,
+            // and has the others look at `mm_tlb_flush_pending`.
+            if protected {
+                self.flush_region_broadcast(VirtAddr::new(base), pages);
+            }
             return;
         }
         debug_assert!(!soft_dirty);
@@ -543,6 +544,7 @@ impl AddressSpace {
         }
         for page in 0..pages {
             let va = VirtAddr::new(base + page * PAGE);
+            // The accessed bit is a hint, and Linux does not flush for it here either.
             // SAFETY: `self` keeps its root alive.
             unsafe { crate::leaf::test_and_clear_accessed(self.root, va) };
         }
