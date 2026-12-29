@@ -450,11 +450,14 @@ pub(crate) fn state_in(net_ns_id: u64, iface: &str, ip: &[u8; 16]) -> Option<Nei
 
 /// The neighbours whose state `of` picks, in their order.
 pub(crate) fn in_state(of: impl Fn(NeighState) -> bool) -> Vec<FailedNeigh> {
-    let held = NEIGH.lock();
-    let picked = held.iter().filter(|e| of(e.neigh.state));
-    let picked = picked.map(|e| (e.net_ns_id, e.neigh.iface.clone(), e.neigh.ip));
-    let mut picked: Vec<_> = picked.collect();
-    drop(held);
+    let mut picked: Vec<FailedNeigh> = narf_lib::sync::snapshot_pre_reserved(
+        || NEIGH.lock(),
+        |held| held.iter().filter(|e| of(e.neigh.state)).count(),
+        |held, picked| {
+            let of_state = held.iter().filter(|e| of(e.neigh.state));
+            picked.extend(of_state.map(|e| (e.net_ns_id, e.neigh.iface.clone(), e.neigh.ip)));
+        },
+    );
     picked.sort_unstable();
     picked
 }
