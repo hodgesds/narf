@@ -47,9 +47,13 @@ impl OwnedPage {
     fn allocate_uninit() -> Result<Self, ()> {
         // Under the pipe's lock, which sleeps, as `alloc_page` waits under
         // `pipe->mutex`.
-        narf_memory::reclaim::alloc_waiting(narf_memory::frame::alloc_frame_above_min)
-            .map(|frame| Self { frame })
-            .map_err(|_| ())
+        let frame = narf_memory::reclaim::alloc_waiting(narf_memory::frame::alloc_frame_above_min)
+            .map_err(|_| ())?;
+        let page = Self { frame };
+        // `__GFP_ACCOUNT`.
+        narf_memory::kmem::charge_frame(frame, narf_memory::kmem::KernelItem::Other)
+            .then_some(page)
+            .ok_or(())
     }
 
     fn pointer(&self) -> *mut u8 {
@@ -186,6 +190,8 @@ pub struct PipeBufs {
     // Match Linux's two-entry tmp_page cache. Only exclusively owned drained
     // pages may be reused; tee/splice references must retain their contents.
     spare: [Option<OwnedPage>; 2],
+    /// What `frames` has room for is charged to who made the room (`pipe->bufs`).
+    _memory: narf_memory::KernelCharge,
 }
 
 impl Default for PipeBufs {
@@ -204,7 +210,15 @@ impl PipeBufs {
             slots,
             bytes: 0,
             spare: [None, None],
+            _memory: narf_memory::KernelCharge::current_anyway(Self::array_bytes(slots)),
         }
+    }
+    /// What the array of [`Self::new`] takes.
+    pub const NEW_ARRAY_BYTES: u64 = Self::array_bytes(PIPE_DEFAULT_BYTES / PIPE_BUF);
+
+    /// What an array of `slots` buffers takes.
+    pub const fn array_bytes(slots: usize) -> u64 {
+        (slots * core::mem::size_of::<PipeFrame>()) as u64
     }
     pub fn len(&self) -> usize {
         self.bytes
@@ -239,12 +253,14 @@ impl PipeBufs {
         }
     }
 
-    pub fn resize(&mut self, slots: usize) -> Result<(), u64> {
+    /// `pipe_resize_ring`. `memory` is charged for the array of `slots` buffers.
+    pub fn resize(&mut self, slots: usize, memory: narf_memory::KernelCharge) -> Result<(), u64> {
         if slots < self.frames.len() {
             return Err(16u64);
         }
         if slots > self.frames.capacity() {
             self.frames.reserve(slots - self.frames.len());
+            self._memory = memory;
         }
         self.slots = slots;
         Ok(())

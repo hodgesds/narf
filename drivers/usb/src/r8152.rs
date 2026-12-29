@@ -6381,6 +6381,7 @@ pub fn r8152_offloads() -> narf_net::OffloadCapabilities {
         rx_checksum: true,
         max_tso_bytes: TX_LEN_MASK,
         vlan_insert: true,
+        ..narf_net::OffloadCapabilities::NONE
     }
 }
 
@@ -7142,6 +7143,7 @@ async fn bind(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<usiz
         let g = RTL_DEVICES.lock();
         g[idx].iface_name.clone()
     };
+    let setup = narf_net::iface::DriverSetup::begin();
     let assigned =
         narf_net::iface::register_with_context(&requested, mac, idx as u64, rtl_send_ctx);
     // Advertise the TX offloads the send path honours, so the
@@ -7165,6 +7167,7 @@ async fn bind(device: Arc<USBDevice>, hub_port: Option<(u8, u8)>) -> Result<usiz
         }
     }
     narf_net::iface::set_device_control(&assigned, Arc::new(RtlControl { idx }));
+    drop(setup);
     let _ = writeln!(
         narf_console::Writer,
         "  net: r8152 bound slot {} as {} (gen {:?}, tcr1 version {:#06x} {:?}, mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",

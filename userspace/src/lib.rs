@@ -48,10 +48,12 @@ pub mod container;
 mod creator;
 pub mod linux_compat;
 
+pub mod alloc_report;
 pub mod anon_reclaim;
 pub(crate) mod bpf_iter;
 #[cfg(feature = "cgroup")]
 pub(crate) mod cgroup_bpf;
+pub mod commit_log;
 /// IA-32 (i386) system calls: the `int 0x80` dispatch hook, TLS and the
 /// i386 table.
 #[cfg(target_arch = "x86_64")]
@@ -64,9 +66,11 @@ pub mod elf;
 pub mod epoll;
 pub mod errno;
 mod exec_lock;
+mod exec_old;
 pub mod fd;
 mod file_caps;
 pub(crate) mod file_handle;
+mod flow_label_files;
 mod fork_signals;
 pub(crate) mod fsnotify;
 mod futex_pi;
@@ -98,6 +102,7 @@ pub mod namespaces;
 mod net_sysctl;
 pub mod network_daemon;
 mod new_frames;
+mod nexthop_compat;
 pub mod ns_ucount;
 mod numa_faults;
 pub mod oom;
@@ -135,6 +140,7 @@ mod task_events;
 mod tcp_sysctl;
 pub mod time_ns;
 pub mod timer_slack;
+pub mod tun_dev;
 mod txq_files;
 mod vlan_files;
 
@@ -243,6 +249,7 @@ mod abi_inode_identity_tests;
 mod abi_ioerrno_tests;
 mod abi_ip_options_tests;
 mod abi_ipc_tests;
+mod abi_ipv6_sysctl_tests;
 mod abi_itimer_tests;
 mod abi_kallsyms_tests;
 mod abi_kill_permission_tests;
@@ -264,6 +271,10 @@ mod abi_mq_descriptor_tests;
 mod abi_net_caps_tests;
 // Network namespaces exist only in `--features container` builds.
 #[cfg(feature = "container")]
+mod abi_net_owner_tests;
+#[cfg(feature = "container")]
+mod abi_net_values_tests;
+#[cfg(feature = "container")]
 mod abi_netns_lo_tests;
 mod abi_new_inode_tests;
 mod abi_nft_tests;
@@ -275,6 +286,7 @@ mod abi_orphan_tests;
 mod abi_overlay_tests;
 mod abi_packet_tests;
 mod abi_pacman_tests;
+mod abi_page_age_bench;
 mod abi_path_search_tests;
 mod abi_path_tests;
 mod abi_pathx_tests;
@@ -579,6 +591,9 @@ pub fn release_pid(pid: ProcessId) {
     // state that already says `exited`. See `pidfd::forget_pid`.
     pidfd::forget_pid(raw);
     handlers::cad_pid_released(raw);
+    // `release_task`: the process had its pid until now, and counted for `pids.max`.
+    #[cfg(feature = "cgroup")]
+    narf_filesystem::cgroupfs::task_released(raw);
     PID_IDR.lock().remove(raw);
 }
 

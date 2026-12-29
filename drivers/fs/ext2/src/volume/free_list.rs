@@ -97,7 +97,16 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// `ext4_free_blocks` for `len` blocks from `start`: one bitmap,
     /// descriptor and superblock update per group the run touches. A bit
     /// already clear is skipped, as [`Self::free_block`] skips it.
-    pub(crate) async fn free_run(&self, start: u64, len: u64) -> Result<(), FsError> {
+    pub(crate) fn free_run(
+        &self,
+        start: u64,
+        len: u64,
+    ) -> impl core::future::Future<Output = Result<(), FsError>> + '_ {
+        narf_memory::context::nofs(self.free_run_in_scope(start, len))
+    }
+
+    /// [`Self::free_run`], with reclaim kept out of filesystems.
+    async fn free_run_in_scope(&self, start: u64, len: u64) -> Result<(), FsError> {
         self.check_freeable(start, len).await?;
         let _allocation = self.allocation_lock.lock().await;
         let bpg = u64::from(self.superblock.blocks_per_group);

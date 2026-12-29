@@ -779,6 +779,14 @@ pub(crate) fn sys_fcntl(ctx: &mut dyn TrapContext) {
                 {
                     description.set_fasync_enabled(true, fd as i32);
                     new_flags |= crate::fd::O_ASYNC;
+                    let owner = description.fasync_snapshot().owner;
+                    if ops.fasync_sets_owner() && owner == crate::fd::FasyncOwner::None {
+                        // `__f_setown(file, task_pid(current), PIDTYPE_TGID, 0)`.
+                        let owner = crate::fd::FasyncOwner::Process(task);
+                        let ids = read_uidgid(task);
+                        let domain = fasync_signal_domain(task, owner);
+                        description.set_fasync_owner(owner, F_OWNER_PID, ids.uid, ids.euid, domain);
+                    }
                 }
             } else {
                 let _ = ops.disarm_readiness(description.fasync_waiter_id());

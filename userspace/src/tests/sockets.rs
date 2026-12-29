@@ -2015,7 +2015,10 @@ fn smoke_proc_net_table_lifetime() -> TestResult {
             "if_inet6",
             "ipv6_route",
             "igmp",
+            "mcfilter",
             "igmp6",
+            "mcfilter6",
+            "anycast6",
             "snmp",
             "snmp6",
             "netstat",
@@ -3742,6 +3745,8 @@ fn smoke_bt_l2cap_drop_teardown() -> TestResult {
             rfcomm: false,
             sec_level: narf_filesystem::bluetooth::BT_SECURITY_LOW,
             backlog: 8,
+            central: false,
+            exact: false,
         };
         if !FAKE_BT.lock().registered.contains(&(0u16, listener)) {
             return TestResult::Fail("listen did not register the PSM");
@@ -3771,6 +3776,68 @@ fn smoke_bt_l2cap_drop_teardown() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("userspace", smoke_bt_l2cap_drop_teardown);
+
+/// `L2CAP_LM_MASTER` and `RFCOMM_LM_MASTER` are kept, reported, handed to the
+/// listener with whether the socket is bound to the controller's address, and
+/// passed on to accepted sockets. A mode without them takes them back.
+fn smoke_bt_socket_central_role() -> TestResult {
+    use crate::socket::{
+        SocketFile, SocketOp, SocketOpResult, AF_BLUETOOTH, BTPROTO_L2CAP, BTPROTO_RFCOMM,
+        BT_LINK_MODE, SOCK_STREAM, SOL_L2CAP, SOL_RFCOMM,
+    };
+    let _bridge = install_fake_bt_bridge();
+    let set = |s: &alloc::sync::Arc<SocketFile>, level: u32, mode: u32| {
+        let value = &mode.to_ne_bytes();
+        let name = BT_LINK_MODE;
+        let done = s.dispatch_op(SocketOp::SetSockOpt { level, name, value });
+        matches!(done, SocketOpResult::Ok(_))
+    };
+    let get = |s: &alloc::sync::Arc<SocketFile>, level: u32| {
+        let mut buf = [0u8; 4];
+        let _ = s.dispatch_op(SocketOp::GetSockOpt {
+            level,
+            name: BT_LINK_MODE,
+            buf: &mut buf,
+        });
+        u32::from_ne_bytes(buf)
+    };
+    // Central, reliable, authenticated: RFCOMM knows no reliable link.
+    let rfcomm = SocketFile::with_protocol(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_RFCOMM);
+    if !set(&rfcomm, SOL_RFCOMM, 0x0B) || get(&rfcomm, SOL_RFCOMM) != 0x03 {
+        return TestResult::Fail("RFCOMM_LM did not keep the central's role");
+    }
+    let l2cap = SocketFile::with_protocol(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_L2CAP);
+    if !set(&l2cap, SOL_L2CAP, 0x0B) || get(&l2cap, SOL_L2CAP) != 0x0B {
+        return TestResult::Fail("L2CAP_LM did not keep the modes that are no level");
+    }
+    let addr = bt_l2cap_addr(0x0080, [0; 6], 1);
+    let _ = l2cap.dispatch_op(SocketOp::Bind { addr });
+    let _ = l2cap.dispatch_op(SocketOp::Listen { backlog: 3 });
+    let registered = || {
+        let fake = FAKE_BT.lock();
+        let found = fake.registered.iter().find(|(_, l)| l.psm == 0x0080);
+        found.map(|(_, l)| (l.central, l.exact))
+    };
+    if registered() != Some((true, false)) {
+        return TestResult::Fail("the listener was not told of the central's role");
+    }
+    fake_bt_script_channel(0x0080, true, 0x0041, 0x0040, 0x0041);
+    let child = match l2cap.dispatch_op(SocketOp::Accept) {
+        SocketOpResult::Accepted { socket, .. } => socket,
+        _ => return TestResult::Fail("accept for the role case failed"),
+    };
+    if get(&child, SOL_L2CAP) & 0x09 != 0x09 {
+        return TestResult::Fail("an accepted socket did not take over the link modes");
+    }
+    if !set(&l2cap, SOL_L2CAP, 0) || get(&l2cap, SOL_L2CAP) != 0x02 {
+        return TestResult::Fail("L2CAP_LM did not take the modes back");
+    }
+    if registered() != Some((false, false)) {
+        return TestResult::Fail("a listening socket's new mode did not reach the listener");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("userspace", smoke_bt_socket_central_role);
 
 /// `BT_SECURITY`, `L2CAP_LM` and `RFCOMM_LM` store the level a service
 /// asks of its links, hand it to the listener and to connects, and refuse
@@ -4159,7 +4226,7 @@ fn smoke_bt_rfcomm_connect_open() -> TestResult {
 kernel_test_in!("userspace", smoke_bt_rfcomm_connect_open);
 
 /// #1532: connect failure mapping — a refused open is
-/// ECONNREFUSED, a failed link or an undiscovered BR/EDR peer is
+/// ECONNREFUSED, one next to another LE connect EBUSY, a failed link or an undiscovered BR/EDR peer is
 /// ENETUNREACH, and a failed open leaves no pending state behind
 /// (a fresh connect starts cleanly).
 fn smoke_bt_connect_refused_failed() -> TestResult {
@@ -4200,6 +4267,22 @@ fn smoke_bt_connect_refused_failed() -> TestResult {
         crate::socket::SocketOpResult::Err(crate::socket::SockError::NetUnreach)
     ) {
         return TestResult::Fail("failed connect should be ENETUNREACH");
+    }
+    // Another LE link is being made: this socket does not wait for its turn.
+    fake_bt_script_connect(
+        0,
+        peer,
+        0x0080,
+        true,
+        false,
+        narf_filesystem::bluetooth::BtConnectStatus::Occupied,
+    );
+    let addr = bt_l2cap_addr(0x0080, peer6, 1);
+    if !matches!(
+        s.dispatch_op(crate::socket::SocketOp::Connect { addr }),
+        crate::socket::SocketOpResult::Err(crate::socket::SockError::Busy)
+    ) {
+        return TestResult::Fail("a connect next to another should be EBUSY");
     }
     // BR/EDR peer that cannot be reached: same mapping. The scripted peer
     // must carry addr type 0 (BR/EDR) to match the connect below;

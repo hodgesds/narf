@@ -23,7 +23,7 @@ pub(crate) fn follows(known: u32, mtu: u32, mtu6: u32) -> bool {
 pub(crate) fn device_changed(net_ns_id: u64, iface: &str, mtu: u32, mtu6: u32) {
     for r in ROUTES.of(net_ns_id).lock().iter_mut() {
         let metrics = r.metrics.get();
-        if r.route.iface == iface
+        if r.leaves_by(iface)
             && !metrics.is_locked(Metric::Mtu)
             && follows(metrics.get(Metric::Mtu), mtu, mtu6)
         {
@@ -32,6 +32,7 @@ pub(crate) fn device_changed(net_ns_id: u64, iface: &str, mtu: u32, mtu6: u32) {
     }
     crate::ipv6_stack::path_mtus_follow(net_ns_id, iface, mtu, mtu6);
     crate::ip_pmtu::changed();
+    super::cache_flush(net_ns_id);
 }
 
 /// `ndisc_router_discovery`: the `router` says that its link has this MTU, which its default
@@ -42,6 +43,7 @@ pub(crate) fn router_said(net_ns_id: u64, iface: &str, router: [u8; 16], mtu: u3
             r.metrics = with_mtu(&r.metrics, mtu);
         }
     }
+    super::cache_flush(net_ns_id);
 }
 
 /// `fib6_metric_set`.

@@ -111,13 +111,13 @@ mod charged {
     }
 
     /// `drain_all_stock`: give back what the CPUs keep of cgroup `root` and
-    /// those below it. Whether that was anything. Allocation-free, and may be
-    /// called with any lock held.
+    /// those below it, for sockets and for the kernel. Whether that was
+    /// anything. Allocation-free, and may be called with any lock held.
     pub fn drain(root: u32) -> bool {
         let Some(ops) = memcg::installed() else {
             return false;
         };
-        let mut drained = false;
+        let mut drained = crate::kmem::drain(root);
         let cpus = narf_lib::smp::cpu_id_bound().min(MAX_CPUS);
         for stock in &STOCKS[..cpus] {
             let (id, pages) = unpack(stock.0.load(Ordering::Acquire));

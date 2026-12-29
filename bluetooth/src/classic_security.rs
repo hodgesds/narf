@@ -100,8 +100,8 @@ pub const LK_AUTH_COMBINATION_P256: u8 = 0x08;
 
 // ── Link key store ──────────────────────────────────────────────────
 
-/// Most link keys one controller holds: as many as one LOAD_LINK_KEYS can
-/// carry (Linux `load_link_keys`, `max_key_count`).
+/// Most link keys that one LOAD_LINK_KEYS takes (Linux `load_link_keys`,
+/// `max_key_count`).
 pub const MAX_LINK_KEYS: usize = (u16::MAX as usize - 3) / 25;
 
 /// One BR/EDR link key, in the shape mgmt `mgmt_link_key_info`
@@ -167,16 +167,14 @@ impl LinkKeyStore {
     }
 
     /// Store `key`, replacing any key for the same peer. Returns the
-    /// replaced key's type. At [`MAX_LINK_KEYS`] the oldest key goes.
+    /// replaced key's type. Only the keys of one load command are limited
+    /// (Linux `hci_add_link_key`).
     pub fn store(&mut self, key: LinkKey) -> Option<u8> {
         let old = self
             .keys
             .iter()
             .position(|k| k.bd_addr == key.bd_addr)
             .map(|i| self.keys.remove(i).key_type);
-        if self.keys.len() >= MAX_LINK_KEYS {
-            self.keys.remove(0);
-        }
         self.keys.push(key);
         old
     }
@@ -338,7 +336,7 @@ pub fn auth_req(p: &Pairing) -> u8 {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum IoCapAnswer {
     /// IO_Capability_Request_Reply with these fields.
-    Reply { io_cap: u8, oob: u8, auth: u8 },
+    Reply { io_cap: u8, auth: u8 },
     /// IO_Capability_Request_Negative_Reply, pairing not allowed.
     Reject,
 }
@@ -370,7 +368,6 @@ pub fn io_capability_answer(p: &mut Pairing, bondable: bool) -> IoCapAnswer {
     }
     IoCapAnswer::Reply {
         io_cap,
-        oob: 0,
         auth: p.auth_type,
     }
 }
@@ -527,9 +524,8 @@ pub mod mgmt_status {
     pub const DISCONNECTED: u8 = 0x0e;
 }
 
-/// mgmt status for an HCI error code (Linux `mgmt_status_table`,
-/// for the codes a connect or a pairing can end with; anything else is
-/// FAILED).
+/// mgmt status for an HCI error code (Linux `mgmt_status_table`); a code
+/// past that table is FAILED.
 pub fn mgmt_status_for(hci_status: u8) -> u8 {
     use mgmt_status::*;
     match hci_status {
@@ -538,13 +534,13 @@ pub fn mgmt_status_for(hci_status: u8) -> u8 {
         0x02 => NOT_CONNECTED,
         0x04 | 0x3e | 0x3f => CONNECT_FAILED,
         0x05 | 0x06 | 0x3d => AUTH_FAILED,
-        0x07 | 0x09 | 0x0d | 0x14 => NO_RESOURCES,
-        0x08 | 0x10 | 0x22 | 0x3c => TIMEOUT,
+        0x07 | 0x09 | 0x0a | 0x0d | 0x14 => NO_RESOURCES,
+        0x08 | 0x10 | 0x22 | 0x28 | 0x3c => TIMEOUT,
         0x0b => ALREADY_CONNECTED,
-        0x0c | 0x17 | 0x38 | 0x3a => BUSY,
-        0x0e | 0x0f | 0x18 | 0x39 => REJECTED,
-        0x11 | 0x1a | 0x29 | 0x37 => NOT_SUPPORTED,
-        0x12 | 0x3b => INVALID_PARAMS,
+        0x0c | 0x17 | 0x32 | 0x38 | 0x3a => BUSY,
+        0x0e | 0x0f | 0x18 | 0x1b..=0x1d | 0x25 | 0x2d | 0x2f | 0x39 => REJECTED,
+        0x11 | 0x1a | 0x20 | 0x27 | 0x29 | 0x2e | 0x37 => NOT_SUPPORTED,
+        0x12 | 0x1e | 0x2c | 0x30 | 0x36 | 0x3b => INVALID_PARAMS,
         0x13 | 0x15 | 0x16 => DISCONNECTED,
         _ => FAILED,
     }
@@ -611,7 +607,6 @@ mod tests {
         if start
             != (IoCapAnswer::Reply {
                 io_cap: IO_DISPLAY_YES_NO,
-                oob: 0,
                 auth: AT_GENERAL_BONDING | 1,
             })
         {
@@ -738,8 +733,8 @@ mod tests {
             k.bd_addr = [(i >> 8) as u8, i as u8, 0, 0, 0, 0];
             store.store(k);
         }
-        if store.len() != MAX_LINK_KEYS || store.lookup(&[0, 0, 0, 0, 0, 0]).is_some() {
-            return TestResult::Fail("link key store did not evict the oldest key");
+        if store.len() != MAX_LINK_KEYS + 1 || store.lookup(&[0; 6]).is_none() {
+            return TestResult::Fail("a pairing cost another peer its link key");
         }
         if mgmt_status_for(0x05) != mgmt_status::AUTH_FAILED
             || mgmt_status_for(0x04) != mgmt_status::CONNECT_FAILED
@@ -752,4 +747,25 @@ mod tests {
         TestResult::Pass
     }
     kernel_test_in!("bluetooth/classic_security", smoke_classic_security_keys);
+
+    /// Every HCI error gives the status that Linux's `mgmt_status_table`
+    /// has for it.
+    fn smoke_classic_security_mgmt_status_table() -> TestResult {
+        const TABLE: [u8; 65] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x05, 0x07, 0x08, 0x07, 0x07, 0x09, 0x0a, 0x07,
+            0x0b, 0x0b, 0x08, 0x0c, 0x0d, 0x0e, 0x07, 0x0e, 0x0e, 0x0a, 0x0b, 0x03, 0x0c, 0x0b,
+            0x0b, 0x0b, 0x0d, 0x03, 0x0c, 0x03, 0x08, 0x03, 0x03, 0x0b, 0x03, 0x0c, 0x08, 0x0c,
+            0x03, 0x03, 0x0d, 0x0b, 0x0c, 0x0b, 0x0d, 0x03, 0x0a, 0x03, 0x03, 0x03, 0x0d, 0x0c,
+            0x0a, 0x0b, 0x0a, 0x0d, 0x08, 0x05, 0x04, 0x04, 0x03,
+        ];
+        let mut expected = TABLE.iter().zip(0u8..);
+        if expected.any(|(status, code)| mgmt_status_for(code) != *status) {
+            return TestResult::Fail("an HCI error did not give its mgmt status");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "bluetooth/classic_security",
+        smoke_classic_security_mgmt_status_table
+    );
 }

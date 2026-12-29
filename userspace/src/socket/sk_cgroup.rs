@@ -5,7 +5,8 @@
 // Linux kernel credits: see LICENSES.md.
 
 //! The cgroup of a socket (`sk->sk_cgrp_data`): that of the task which made it, wherever
-//! the task goes later. An accepted socket has that of its listener.
+//! the task goes later. An accepted socket has that of its listener. A cgroup that was
+//! removed is not gone before its last socket is.
 
 use super::*;
 
@@ -14,15 +15,25 @@ use super::*;
 pub(super) fn of_new_socket() -> AtomicU64 {
     #[cfg(feature = "cgroup")]
     let id = {
-        use crate::handlers::{current_task_id, task_to_linux_tid_raw, task_to_pid_raw};
-        let task = current_task_id();
-        let pid = task_to_pid_raw(task);
-        let tid = task_to_linux_tid_raw(task).or(pid).unwrap_or(task);
+        let (pid, tid) = maker();
         narf_filesystem::cgroupfs::task_cgroup_id(pid, tid)
     };
     #[cfg(not(feature = "cgroup"))]
     let id = 0;
     AtomicU64::new(id)
+}
+
+/// The cgroup of [`of_new_socket`], which the socket keeps from being gone.
+#[cfg(feature = "cgroup")]
+pub(super) fn kept_by_new_socket() -> SockCgroup {
+    let (pid, tid) = maker();
+    SockCgroup::of_task(pid, tid)
+}
+
+/// The process and the thread id of the current task, as the hierarchy knows them.
+#[cfg(feature = "cgroup")]
+fn maker() -> (Option<u64>, u64) {
+    crate::perf_event::cgroup_member_ids(crate::handlers::current_task_id())
 }
 
 impl SocketFile {
@@ -35,5 +46,11 @@ impl SocketFile {
     pub(super) fn inherit_cgroup(&self, listener: &Self) {
         self.sk_cgroup
             .store(listener.cgroup_id(), Ordering::Release);
+        #[cfg(feature = "cgroup")]
+        {
+            let cgroup = listener.cgroup.lock().clone();
+            let before = { core::mem::replace(&mut *self.cgroup.lock(), cgroup) };
+            drop(before);
+        }
     }
 }

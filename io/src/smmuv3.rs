@@ -478,6 +478,7 @@ pub fn active() -> Option<&'static Smmuv3> {
 
 fn alloc_zeroed(order: u8) -> Result<u64, EnableError> {
     let frame = narf_memory::alloc_pages_on(0, order).map_err(|_| EnableError::NoMemory)?;
+    narf_memory::vmstat::count_secondary_tables(frame.start_address(), 1 << order, true);
     let phys = frame.start_address().raw();
     let ptr = narf_memory::PhysAddr::new(phys).kernel_mut_ptr::<u8>();
     // SAFETY: freshly allocated, exclusively owned frames.

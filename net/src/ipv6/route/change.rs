@@ -15,20 +15,22 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use narf_lib::errno::{EEXIST, ENOENT, ENOMEM, EPERM};
+use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_map::TcbChunks;
 use narf_scheduler::narf_time::monotonic_ns;
 
 use super::{
-    forget_orphaned_redirects, insert_sorted, key, Fib6, NamespacedRoute, Route, ROUTES,
+    forget_orphaned_redirects, insert_sorted, key, Fib6, NamespacedRoute, Oif, Route, ROUTES,
     ROUTE_MEMORY,
 };
 use crate::fib_rules::{RuleFlow, THIS_HOST};
 use crate::multipath::Keys;
 use crate::netlink_route::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
+use crate::nexthop::Nexthop;
 use crate::obj_memory::ObjMemory;
 use crate::prefix_trie::{At, Place};
 use crate::route::metrics::Metrics;
-use crate::route::{refusal, RouteBy, TABLE_MAIN};
+use crate::route::{RouteBy, TABLE_MAIN};
 
 /// The routes an RTM_DELROUTE names (`struct fib6_config`).
 #[derive(Copy, Clone, Debug)]
@@ -46,14 +48,23 @@ pub(crate) struct RouteKey<'a> {
 }
 
 impl RouteKey<'_> {
-    /// The place of the first route of `held` that this names.
+    /// The place of the first route of `held` that this names, but for those through
+    /// an object ([`super::take_through_in`]).
     fn first(&self, held: &TcbChunks<NamespacedRoute>) -> Option<usize> {
-        held.iter().map(|r| &r.route).position(|r| {
-            self.iface.is_none_or(|iface| r.iface == iface)
-                && self.gateway.is_none_or(|gw| r.gateway == Some(gw))
-                && (self.metric == 0 || r.metric == self.metric)
-                && (self.protocol == 0 || r.protocol == self.protocol)
-        })
+        held.iter()
+            .position(|r| r.nh.is_none() && self.names(&r.route))
+    }
+
+    /// Whether `r` is as this says, whatever the next hop.
+    pub(super) fn fits(&self, r: &Route) -> bool {
+        (self.metric == 0 || r.metric == self.metric)
+            && (self.protocol == 0 || r.protocol == self.protocol)
+    }
+
+    pub(super) fn names(&self, r: &Route) -> bool {
+        self.iface.is_none_or(|iface| r.iface == iface)
+            && self.gateway.is_none_or(|gw| r.gateway == Some(gw))
+            && self.fits(r)
     }
 }
 
@@ -98,19 +109,33 @@ pub(crate) fn insert_share_in(
     nlflags: u16,
     any_iface: bool,
 ) -> Result<(), i32> {
-    let memory = ObjMemory::take(ROUTE_MEMORY, ENOMEM as i32)?;
-    let iface = route.iface.clone();
-    let linkdown = super::without_carrier(net_ns_id, &iface);
-    let routes = ROUTES.of_mut(net_ns_id);
-    let mut tables = routes.lock();
-    let g = tables.new_table(table);
     let entry = NamespacedRoute {
         kind: share.kind,
         weight: share.weight,
         metrics: share.metrics.into(),
+        ..NamespacedRoute::new(net_ns_id, route, false)
+    };
+    insert(table, entry, nlflags, any_iface)
+}
+
+/// [`insert_share_in`] for a route that is made already.
+pub(super) fn insert(
+    table: u32,
+    entry: NamespacedRoute,
+    nlflags: u16,
+    any_iface: bool,
+) -> Result<(), i32> {
+    let memory = ObjMemory::take(ROUTE_MEMORY, ENOMEM as i32)?;
+    let (net_ns_id, iface) = (entry.net_ns_id, entry.route.iface.clone());
+    let linkdown = super::without_carrier(net_ns_id, &iface);
+    let routes = ROUTES.of_mut(net_ns_id);
+    let mut tables = routes.lock();
+    let g = tables.new_table(table);
+    let (prefix, len) = (entry.route.prefix, entry.route.prefix_len);
+    let entry = NamespacedRoute {
         linkdown,
         _memory: memory,
-        ..NamespacedRoute::new(net_ns_id, route, false)
+        ..entry
     };
     let replace = nlflags & NLM_F_REPLACE != 0;
     let node = g.find(key(&entry.route.prefix), entry.route.prefix_len);
@@ -121,18 +146,23 @@ pub(crate) fn insert_share_in(
         }
         if replace {
             replace_at(g, node, equals, entry, any_iface)?;
+            crate::ipv6_stack::path_mtus_forget(net_ns_id, &prefix, len);
+            tables.changed();
             drop(tables);
             super::recheck_carrier(net_ns_id, &iface, linkdown);
             forget_orphaned_redirects();
             return Ok(());
         }
+        // `rt6_duplicate_nexthop`.
         let held = g.items_mut(node);
         let twin = equals.find(|at| {
-            let r = &held[*at].route;
-            r.iface == entry.route.iface && r.gateway == entry.route.gateway
+            let r = &held[*at];
+            r.route.iface == entry.route.iface
+                && r.route.gateway == entry.route.gateway
+                && r.object_id() == entry.object_id()
         });
         if let Some(twin) = twin {
-            held[twin].route.valid_deadline_ns = entry.route.valid_deadline_ns;
+            held[twin].route.end_with(&entry.route);
             return Err(EEXIST as i32);
         }
     }
@@ -140,6 +170,8 @@ pub(crate) fn insert_share_in(
         return Err(ENOENT as i32);
     }
     insert_sorted(g, entry);
+    crate::ipv6_stack::path_mtus_forget(net_ns_id, &prefix, len);
+    tables.changed();
     drop(tables);
     super::recheck_carrier(net_ns_id, &iface, linkdown);
     Ok(())
@@ -218,6 +250,8 @@ pub(crate) fn delete_in(net_ns_id: u64, which: &RouteKey<'_>, any_iface: bool) -
             i == first || (sibling && (any_iface || which.iface == Some(r.route.iface.as_str())));
         !goes
     });
+    crate::ipv6_stack::path_mtus_forget(net_ns_id, &which.prefix, which.prefix_len);
+    tables.changed();
     drop(tables);
     forget_orphaned_redirects();
     true
@@ -265,18 +299,58 @@ fn on_link(g: &Fib6, gateway: &[u8; 16], oif: Option<&str>) -> Option<Option<Str
     let mut up = g.longest(key(gateway));
     while let Some(node) = up {
         let found = g.items(node).iter().find(|r| {
-            let (dead, r) = (r.dead, &r.route);
-            !dead
-                && (r.valid_deadline_ns == 0 || now < r.valid_deadline_ns)
-                && oif.is_none_or(|oif| r.iface == oif)
+            let deadline = r.route.valid_deadline_ns;
+            !r.dead && (deadline == 0 || now < deadline) && oif.is_none_or(|oif| r.leaves_by(oif))
         });
         if let Some(r) = found {
-            let direct = r.route.gateway.is_none() && refusal(r.kind).is_none();
-            return Some(direct.then(|| r.route.iface.clone()));
+            let named = oif.map_or(Oif::Any, Oif::Only);
+            let way = r.taken(gateway, named, &Flow6::default());
+            let direct = way.filter(|way| way.gateway.is_none() && r.errno().is_none());
+            return Some(direct.map(|way| way.iface));
         }
         up = g.shorter(node);
     }
     None
+}
+
+impl Route {
+    /// `fib6_add_rt2node` for a route that is there already: it ends when the same one that
+    /// comes now does, unless it has no end.
+    pub(super) fn end_with(&mut self, new: &Self) {
+        if self.valid_deadline_ns != 0 {
+            self.valid_deadline_ns = new.valid_deadline_ns;
+        }
+    }
+}
+
+/// `addrconf_prefix_route`: `route` is one that the kernel makes for an address, which
+/// stands beside those with another metric or out of another device. Returns whether it is
+/// new; one that is there keeps who made it.
+pub(crate) fn add_own_in(net_ns_id: u64, route: Route) -> bool {
+    let iface = route.iface.clone();
+    let linkdown = super::without_carrier(net_ns_id, &iface);
+    {
+        let routes = ROUTES.of_mut(net_ns_id);
+        let mut tables = routes.lock();
+        let g = &mut tables.main;
+        let twin = super::position(g, &route.prefix, route.prefix_len, |r| {
+            r.route.iface == route.iface
+                && r.route.metric == route.metric
+                && r.route.gateway.is_none()
+        });
+        if let Some((node, at)) = twin {
+            g.items_mut(node)[at].route.end_with(&route);
+            return false;
+        }
+        let entry = NamespacedRoute {
+            linkdown,
+            ..NamespacedRoute::new(net_ns_id, route, false)
+        };
+        insert_sorted(g, entry);
+        tables.changed();
+    }
+    super::recheck_carrier(net_ns_id, &iface, linkdown);
+    true
 }
 
 /// The kernel's own route to the prefix of an address: the address is valid
@@ -299,6 +373,7 @@ pub(crate) fn own_prefix_route_in(net_ns_id: u64, own: &Route, deadline_ns: Opti
         Some(deadline_ns) => g.items_mut(node)[at].route.valid_deadline_ns = deadline_ns,
         None => {
             g.remove(node, at);
+            tables.changed();
         }
     }
 }
@@ -349,6 +424,9 @@ pub struct Flow6<'a> {
     pub proto: u8,
     pub sport: u16,
     pub dport: u16,
+    /// What the socket asks of a source while it has none (`rt6_srcprefs2flags`), see
+    /// [`crate::ipv6::addrs::source_preferring`].
+    pub prefs: u32,
     /// The packet itself if it came in, and for an ICMPv6 error from here the
     /// one that it is about: that goes the way of its flow (`mp_hash`).
     pub packet: Option<&'a [u8]>,
@@ -403,14 +481,15 @@ impl<'a> Flow6<'a> {
             proto: keys.proto,
             sport: keys.sport,
             dport: keys.dport,
+            prefs: 0,
             packet: Some(packet),
             mp_hash: 0,
         }
     }
 
     /// `rt6_multipath_hash`, for the packets to `dst`.
-    pub(super) fn multipath_hash(&self, dst: &[u8; 16]) -> u32 {
-        if self.mp_hash != 0 && narf_lib::sysctl::multipath::hash_policy(true).0 == 0 {
+    pub(super) fn multipath_hash(&self, net_ns_id: u64, dst: &[u8; 16]) -> u32 {
+        if self.mp_hash != 0 && narf_lib::sysctl::multipath::hash_policy(net_ns_id, true).0 == 0 {
             return self.mp_hash;
         }
         let own = Keys {
@@ -422,7 +501,7 @@ impl<'a> Flow6<'a> {
             sport: self.sport,
             dport: self.dport,
         };
-        crate::multipath::hash(&own, self.packet)
+        crate::multipath::hash(net_ns_id, &own, self.packet)
     }
 }
 
@@ -437,6 +516,10 @@ pub(crate) struct Group {
     /// The siblings, or the one route. In pieces, as they are listed with the
     /// tables locked.
     pub(crate) routes: TcbChunks<Sibling>,
+    /// The object that has the next hops of the one route.
+    pub(crate) nh: Option<TcbArc<Nexthop>>,
+    /// Of the routes of that object the one with the highest number was added last.
+    pub(crate) added: u64,
 }
 
 /// One of the routes that rtnetlink shows as one.
@@ -474,6 +557,8 @@ impl Group {
             kind: held[at].kind,
             metrics: held[at].metrics.get(),
             routes: siblings.map(Sibling::of).collect(),
+            nh: held[at].nh.clone(),
+            added: held[at].added,
         }
     }
 
@@ -494,7 +579,19 @@ impl Group {
             kind: first.kind,
             metrics: first.metrics.get(),
             routes: siblings.map(Sibling::of).collect(),
+            nh: first.nh.clone(),
+            added: first.added,
         })
+    }
+
+    /// `r` of the table `table` without its siblings.
+    pub(super) fn alone(table: u32, r: &NamespacedRoute) -> Self {
+        Self {
+            metrics: r.metrics.get(),
+            nh: r.nh.clone(),
+            added: r.added,
+            ..Self::of_one(table, r.kind, r.route.clone())
+        }
     }
 
     /// `route` alone.
@@ -509,6 +606,8 @@ impl Group {
             kind,
             metrics: Metrics::default(),
             routes: [alone].into_iter().collect(),
+            nh: None,
+            added: 0,
         }
     }
 }

@@ -57,6 +57,20 @@ pub(crate) struct UidGid {
     pub(crate) fsgid: u32,
 }
 
+/// `cred_jar`: a new credential is a copy (`prepare_creds`), and the memory cgroup of the task
+/// that makes it is charged for it.
+pub(crate) struct CredMemory {
+    _charge: narf_memory::KernelCharge,
+}
+
+impl Clone for CredMemory {
+    fn clone(&self) -> Self {
+        Self {
+            _charge: narf_memory::KernelCharge::current_anyway(size_of::<Cred>() as u64),
+        }
+    }
+}
+
 /// What a task may do. Immutable once published.
 #[derive(Clone)]
 pub(crate) struct Cred {
@@ -74,6 +88,8 @@ pub(crate) struct Cred {
     /// `landlock_cred(cred)->domain`; `None` when not restricted. Only
     /// [`set_landlock`] changes it, for other threads too.
     landlock: Option<Arc<Domain>>,
+    /// Who pays for this.
+    _memory: CredMemory,
 }
 
 /// `init_cred`: what a task has before anything gave it a credential.
@@ -95,6 +111,9 @@ static INIT_CRED: Cred = Cred {
     #[cfg(feature = "container")]
     user_ns: None,
     landlock: None,
+    _memory: CredMemory {
+        _charge: narf_memory::KernelCharge::NONE,
+    },
 };
 
 /// A task's reference to its credential (`task_struct::real_cred`).

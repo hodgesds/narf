@@ -47,6 +47,8 @@ pub(crate) fn sys_sysinfo(ctx: &mut dyn TrapContext) {
     }
     si[32..40].copy_from_slice(&total_bytes.to_ne_bytes());
     si[40..48].copy_from_slice(&free_bytes.to_ne_bytes());
+    let shmem = narf_memory::vmstat::node_pages(None, narf_memory::vmstat::NodeItem::Shmem);
+    si[48..56].copy_from_slice(&(shmem * 4096).to_ne_bytes());
     let (total_swap, free_swap) = narf_filesystem::swapfile::totals();
     si[64..72].copy_from_slice(&(total_swap * 4096).to_ne_bytes());
     si[72..80].copy_from_slice(&(free_swap * 4096).to_ne_bytes());

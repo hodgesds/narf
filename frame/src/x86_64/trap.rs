@@ -2512,7 +2512,7 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 // CPU's next task could consume a recovery into our stack.
                 let suspended = narf_arch::x86_64::smap::suspend_guarded_copy();
                 let r = serve_fault(frame, cr2, || {
-                    crate::bare::reclaim_wait::demand_page(&as_arc, v, from_user)
+                    crate::bare::reclaim_wait::demand_page(&as_arc, v, from_user, ec & PF_W != 0)
                 });
                 if let Some(s) = suspended {
                     narf_arch::x86_64::smap::resume_guarded_copy(s);
@@ -2551,24 +2551,21 @@ fn dispatch_trap(frame: &mut TrapFrame) {
                 file_fault_bus = r == Err(narf_memory::AddressSpaceError::Bus);
                 // A guard marker is a final SIGSEGV, never a stack grow.
                 let guard_fault = r == Err(narf_memory::AddressSpaceError::GuardPage);
-                // Demand-alloc surfaced Unmapped: vaddr might land in or just
-                // below a STACK_GUARD region. try_grow_stack expands lazy stack
-                // metadata through the fault, moves the guard below it, and
-                // demand-backs the exact faulting page; on success the
-                // instruction retries. POSIX.1-2017 §2.2.2 — stack
-                // auto-extension is implementation-defined.
+                // Demand-alloc surfaced Unmapped: vaddr might be below a stack,
+                // which then grows down to it (`expand_stack`), and the
+                // instruction retries.
                 //
                 // Also grow on a CPL=0 (supervisor) fault when cr2 is
                 // in the user half: `deliver_signal` writes the signal
                 // frame onto the user stack from kernel mode, and a
                 // large frame (rt_sigframe ≈ a few hundred bytes) below
-                // a near-page-boundary RSP lands in the guard page — a
+                // a near-page-boundary RSP lands below the stack — a
                 // not-present write fault with U=0. Without this the
                 // kernel-mode write panics instead of growing the stack
                 // (hit by stress-ng under heavy SMP churn, where signals
                 // are delivered far more often near a stack boundary).
-                // try_grow_stack requires a nearby real STACK_GUARD region, so
-                // a non-stack user vaddr still reaches the SEGV/panic surface.
+                // The next mapping above vaddr has to be a stack, so
+                // another user vaddr still reaches the SEGV/panic surface.
                 if let Some(as_arc) = as_arc
                     .filter(|_| !file_fault_bus && !guard_fault && (from_user || cr2_in_user_half))
                 {
@@ -4186,7 +4183,7 @@ fn smoke_x86_64_deliver_signal_refuses_unbacked_user_stack() -> TestResult {
     use narf_memory::AddressSpace;
 
     // Present an EMPTY address space: every user vaddr is unbacked and not
-    // growable (no STACK_GUARD region), so guarded uaccess must recover the
+    // below a stack, so guarded uaccess must recover the
     // fault. `AddressSpace::empty()` has root=0, but the unbacked path never
     // dereferences the root (no region matches → Unmapped before any walk).
     fn empty_as_lookup() -> Option<Arc<AddressSpace>> {

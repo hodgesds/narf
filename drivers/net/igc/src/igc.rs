@@ -192,6 +192,7 @@ const OFFLOADS: OffloadCapabilities = OffloadCapabilities {
     rx_checksum: true,
     max_tso_bytes: MAX_TSO as u32,
     vlan_insert: true,
+    ..OffloadCapabilities::NONE
 };
 
 pub use crate::protocol::IgcError;
@@ -2892,7 +2893,7 @@ pub(crate) fn native_redirect(
         // `xdp_do_generic_redirect`: `xdp_ok_fwd_dev`, then the target's
         // ordinary transmit (`generic_xdp_tx`); no XDP features needed.
         XdpAction::Redirect { ifindex } => {
-            if classifier::xdp_do_generic_redirect(ifindex, bytes).is_err() {
+            if classifier::xdp_do_generic_redirect(ifindex, name, bytes).is_err() {
                 classifier::count_xdp_tx_drop();
             }
         }
@@ -2907,7 +2908,7 @@ pub(crate) fn native_redirect(
                 None
             };
             if !native {
-                classifier::xdp_do_generic_redirect_multi(&ports[..n], ingress, bytes);
+                classifier::xdp_do_generic_redirect_multi(&ports[..n], ingress, name, bytes);
                 return;
             }
             let frame = classifier::XdpFrame::linear(bytes);

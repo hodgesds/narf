@@ -196,9 +196,15 @@ pub fn walk_kernel(ip: u64, fp: u64, mut visit: impl FnMut(u64) -> bool) {
     }
 }
 
-// ── Tests ───────────────────────────────────────────────────────────
-
-use narf_kernel_test::{kernel_test_in, TestResult};
+/// Pass `visit` the return addresses of the caller and of who called it, innermost first
+/// (Linux `dump_stack`), until it returns `false`.
+#[inline(never)]
+pub fn walk_callers(mut visit: impl FnMut(u64) -> bool) {
+    // The walk begins with an address of its own, which says nothing here.
+    walk_kernel(0, frame_pointer(), |address| address == 0 || visit(address));
+    // Keep the call above from being a tail call, which leaves no frame.
+    core::hint::black_box(&mut visit);
+}
 
 /// The frame pointer of the calling function.
 #[inline(always)]
@@ -213,6 +219,10 @@ fn frame_pointer() -> u64 {
     }
     fp
 }
+
+// ── Tests ───────────────────────────────────────────────────────────
+
+use narf_kernel_test::{kernel_test_in, TestResult};
 
 /// The chain that a walk gives, the first eight entries of it.
 fn chain(ip: u64, fp: u64) -> ([u64; 8], usize) {

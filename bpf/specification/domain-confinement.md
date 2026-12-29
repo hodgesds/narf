@@ -198,6 +198,19 @@ program stack/ctx already are; a future driver-domain consumer stages
 through FRAME memory. The ring buffer's frames are mapped into the window
 the same way; its userspace `mmap` alias is a separate user leaf.
 
+Heap memory allocated while the domain is open is shared, never the BPF
+domain's own. `domain::enter` and `storage::enter_storage` open a
+shared-allocation window: what a kfunc hands to the kernel (a socket's queue,
+a reference, a timer) and what a storage copy goes into outlive the scope and
+are read under other rights. The domain keeps its own bytes only in the
+windows of `narf_memory` (map store, arena, text, stacks), which name their
+owner themselves.
+
+A program cannot reach the private heap of a driver's domain either. A packet
+in such memory is run on a shared copy, and what the program wrote goes back
+(`BpfProg::run_xdp_meta`, `BpfProg::run_xdp_buff`); a packet in a device page
+or shared memory is run in place.
+
 ## 6. Answering the visibility question directly
 
 The two BPF roles split cleanly on address-space visibility:

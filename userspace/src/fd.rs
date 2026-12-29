@@ -173,6 +173,8 @@ pub(crate) struct OpenFileDescription {
     /// for a directory (overlayfs's merged listing). `getdents64` passes it
     /// to `DirOps::readdir_stream_async` under `position_lock`.
     pub(crate) dir_stream: narf_filesystem::DirStream,
+    /// `filp_cachep`: the memory cgroup of the task that opened the file.
+    _memory: narf_memory::KernelCharge,
 }
 
 impl core::fmt::Debug for OpenFileDescription {
@@ -229,12 +231,7 @@ fn next_fasync_waiter_id() -> u64 {
     (FASYNC_WAITER_SEQ.fetch_add(1, Ordering::Relaxed) & ((1u64 << 62) - 1)) | (1u64 << 62)
 }
 
-/// Whether a readiness waiter id is a SIGIO subscription's
-/// ([`next_fasync_waiter_id`]): a provider that keeps Linux's `fasync` list
-/// (`perf_fasync`) tells those from poll and epoll waiters by it.
-pub(crate) fn is_fasync_waiter_id(id: u64) -> bool {
-    id >> 62 == 1
-}
+pub(crate) use narf_filesystem::is_fasync_waiter_id;
 
 impl Drop for OpenFileDescription {
     /// `__fput`. `fcntl(2)`: an OFD lock "is released when the last file
@@ -274,6 +271,10 @@ impl Drop for OpenFileDescription {
 }
 
 pub(crate) type Description = Arc<OpenFileDescription>;
+
+/// What a memory cgroup is charged for an open file. A call that opens one has as much ready
+/// before it does anything ([`narf_memory::kmem::charge_first`]), and is `ENOMEM` without.
+pub(crate) const OPEN_FILE_BYTES: u64 = size_of::<OpenFileDescription>() as u64;
 
 /// An open file that no descriptor leads to: the one a program runs from
 /// (`mm->exe_file`), opened with `O_RDONLY`, or a place alone (`struct path`), with
@@ -777,6 +778,9 @@ pub struct FdTable {
     /// This table has taken a POSIX record lock, so a close has to look for
     /// locks to drop. Never cleared.
     record_locks: bool,
+    /// `files_struct` and `alloc_fdtable`: a memory cgroup is charged for a shared table
+    /// of the size [`Self::max_fds`], that of the task that made it as large.
+    _memory: narf_memory::KernelCharge,
 }
 
 /// A file taken out of a descriptor table, with the reference on its open file
@@ -826,7 +830,16 @@ impl FdTable {
             read_view: None,
             owner_id: 0,
             record_locks: false,
+            _memory: narf_memory::KernelCharge::NONE,
         }
+    }
+
+    /// Charge the memory cgroup of the task for the table as it is now, and give back what
+    /// was charged for it before.
+    fn charge_extent(&mut self) {
+        let slot = size_of::<Option<FdEntry>>() + size_of::<Option<Description>>();
+        let bytes = size_of::<SharedTable>() + self.max_fds * slot;
+        self._memory = narf_memory::KernelCharge::current_anyway(bytes as u64);
     }
 
     /// Who owns the POSIX record locks taken through this table. `taking` says
@@ -890,6 +903,9 @@ impl FdTable {
             .saturating_add(1)
             .next_power_of_two()
             .max(Self::INITIAL_MAX_FDS);
+        if self.owner_id != 0 {
+            self.charge_extent();
+        }
     }
 
     /// Current semantic fdtable extent used by Linux select(2) clamping.
@@ -1135,6 +1151,7 @@ impl FdTable {
             locked_file: IrqSafeSpinLock::new(None),
             _write_count: write_count,
             dir_stream: narf_filesystem::DirStream::new(),
+            _memory: narf_memory::KernelCharge::current_anyway(OPEN_FILE_BYTES),
         })
     }
 
@@ -1619,6 +1636,22 @@ pub fn with_table_alloc<R>(task_id: u64, op: impl FnOnce(&mut FdTable) -> R) -> 
     })
 }
 
+/// `alloc_empty_file` for `count` files that a call is about to make, before it makes
+/// anything: whether the memory cgroup of the task has room for them, and `-ENOMEM` if not.
+/// Without a free descriptor this says yes, as [`install`] then has the errno for that,
+/// which goes first.
+#[must_use]
+pub(crate) fn room_to_open(task_id: u64, count: u64) -> bool {
+    narf_memory::kmem::charge_first(count * OPEN_FILE_BYTES) || !has_free_descriptor(task_id)
+}
+
+/// Have what `count` open files are charged for ready, before the lock of a table is taken.
+/// The files are there by now, so that they are charged past a limit if there is no room.
+/// Who can still fail asks [`room_to_open`] before.
+fn room_for_files(count: u64) {
+    let _ = narf_memory::kmem::charge_first(count * OPEN_FILE_BYTES);
+}
+
 /// Install `entry` in `task`'s table at the lowest free descriptor, honouring
 /// the task's RLIMIT_NOFILE.
 ///
@@ -1626,6 +1659,7 @@ pub fn with_table_alloc<R>(task_id: u64, op: impl FnOnce(&mut FdTable) -> R) -> 
 /// `get_unused_fd_flags` + `fd_install` in one step — so handlers do not each
 /// have to reach through [`with_table`] and flatten two layers of `Option`.
 pub fn install(task_id: u64, entry: FdEntry) -> Option<u32> {
+    room_for_files(1);
     with_table_alloc(task_id, |t| t.open(entry)).flatten()
 }
 
@@ -1750,6 +1784,7 @@ pub(crate) fn reserve_kept(task_id: u64) -> Option<(FdReservation, Arc<KeptFile>
 ///
 /// `None` is -EMFILE, with the table exactly as it was.
 pub fn install_pair(task_id: u64, first: FdEntry, second: FdEntry) -> Option<(u32, u32)> {
+    room_for_files(2);
     with_table_alloc(task_id, |t| {
         let a = t.open(first)?;
         match t.open(second) {
@@ -1772,6 +1807,7 @@ pub fn has_free_descriptor(task_id: u64) -> bool {
 /// As [`install`], but at the lowest free descriptor at or above `min`.
 /// Backs `fcntl(F_DUPFD)`-shaped allocation.
 pub fn install_at_least(task_id: u64, entry: FdEntry, min: u32) -> Option<u32> {
+    room_for_files(1);
     with_table_alloc(task_id, |t| t.open_at_least(entry, min)).flatten()
 }
 
@@ -2768,19 +2804,13 @@ fn release_closed(task: u64, file: ClosedFile) {
 /// A file still open in this task's table or any other task's (a fork or
 /// SCM_RIGHTS sharer) stays bound, and so does one that a kernel service keeps.
 fn release_registration(task: u64, ops: &Arc<dyn FileOps>) {
-    let Some(sock) = ops
-        .as_any()
-        .and_then(|ops| ops.downcast_ref::<crate::socket::SocketFile>())
-    else {
-        return;
-    };
     // Unnamed socketpair endpoints have no global registration, so they
     // avoid all alias scans. A duplicated listener remains bound when
     // either descriptor is closed; Arc strong counts also include epoll
     // and ancillary-data references and therefore cannot answer this.
-    if !sock.has_registration() {
+    let Some(sock) = registered(ops) else {
         return;
-    }
+    };
     let own = TABLES[table_shard(task)].tables.lock().get(&task).cloned();
     let has_duplicate = own.is_some_and(|binding| binding.table.lock().contains_ops(ops));
     // `contains_ops` only sees THIS process's descriptors. A fork gives
@@ -2790,6 +2820,30 @@ fn release_registration(task: u64, ops: &Arc<dyn FileOps>) {
     if !has_duplicate && !ops_held_by_other_task(task, ops) {
         sock.unregister();
     }
+}
+
+/// The socket behind `ops`, if it holds something globally.
+fn registered(ops: &Arc<dyn FileOps>) -> Option<&crate::socket::SocketFile> {
+    let sock = ops.as_any()?.downcast_ref::<crate::socket::SocketFile>()?;
+    sock.has_registration().then_some(sock)
+}
+
+/// [`release_registration`] for the files `left` in a table whose last reference was
+/// that of a lookup. A kernel task does it, as `fput` leaves a file to
+/// `delayed_fput` where it cannot be released at once: the end of a socket may send
+/// and receive, and end a network namespace, which is too much for the stack under a
+/// lookup.
+#[cold]
+#[inline(never)]
+fn release_later(task: u64, left: Vec<Arc<dyn FileOps>>) {
+    narf_scheduler::spawn_with_spec(
+        async move {
+            for ops in left {
+                release_registration(task, &ops);
+            }
+        },
+        narf_scheduler::TaskSpec::kernel_any(),
+    );
 }
 
 /// The last kernel service that kept the socket `ops` let go of it: do what the
@@ -2959,7 +3013,17 @@ fn unbind(task_id: u64) -> Option<Arc<TableBinding>> {
 pub fn __test_reset() {
     for shard in TABLES.iter() {
         let removed = core::mem::take(&mut *shard.tables.lock());
-        drop(removed);
+        for binding in removed.into_values() {
+            // The last use of a table releases what is in it, here and now.
+            let table = Arc::into_inner(binding).and_then(|own| Arc::into_inner(own.table));
+            let Some(mut table) = table else {
+                continue;
+            };
+            let task = table.cleanup_task();
+            for ops in table.take_left() {
+                release_registration(task, &ops);
+            }
+        }
     }
 }
 

@@ -279,6 +279,8 @@ impl SlowRead {
 
     /// Run `read` in one task, and `remove` in another once `read` is in the
     /// callback. The step that the reader is at when `remove` is done.
+    /// Interrupts are on meanwhile, as they are for kernel tasks: the harness
+    /// masks them, and with them masked nobody waits for another task.
     fn removed_by(
         &'static self,
         read: impl FnOnce() + Send + 'static,
@@ -296,7 +298,14 @@ impl SlowRead {
             remove();
             SEEN.store(self.step(), Ordering::Release);
         });
+        let were_on = narf_arch::interrupts_enabled();
+        // SAFETY: the test has no lock here and nothing half done.
+        unsafe { narf_arch::enable_interrupts() };
         narf_scheduler::run_until_empty();
+        if !were_on {
+            // SAFETY: back to what the harness had.
+            unsafe { narf_arch::disable_interrupts() };
+        }
         SEEN.load(Ordering::Acquire)
     }
 }
@@ -504,4 +513,109 @@ fn smoke_a_driver_lists_and_publishes_the_pci_bus() -> TestResult {
 kernel_test_in!(
     "filesystem/sysfs/published",
     smoke_a_driver_lists_and_publishes_the_pci_bus
+);
+
+/// The domain that the cache of the next test was asked in.
+static RECLAIMED_IN: AtomicU8 = AtomicU8::new(NEVER);
+
+/// Memory that is plugged in is announced from the domain of the driver that brings it.
+/// The files of its node are the kernel's, so a write to `nodeN/reclaim` does not go
+/// through all caches with the driver's rights and in its memory.
+fn smoke_files_of_a_node_are_the_kernels() -> TestResult {
+    use narf_memory::reclaim::{self, Holds, ReclaimCtx, Shrinker};
+
+    const CACHE: &str = "published-node-smoke";
+    /// More than all other caches have.
+    fn count(_ctx: &ReclaimCtx) -> usize {
+        1 << 40
+    }
+    fn scan(_ctx: &ReclaimCtx, pages: usize) -> usize {
+        RECLAIMED_IN.store(here(), Ordering::Relaxed);
+        pages
+    }
+
+    let before = here();
+    let Some(block) = narf_memory::memory_blocks()
+        .into_iter()
+        .find(|block| block.online)
+    else {
+        return TestResult::Skip("there are no memory blocks");
+    };
+    {
+        let _driver = BuiltinDomainScope::enter(DomainId::MEMORY_MGR);
+        refresh_memory_blocks();
+        if here() != DomainId::MEMORY_MGR.raw() {
+            return TestResult::Fail("announcing memory left the driver's domain");
+        }
+    }
+    let name = alloc::format!("node{}", block.node);
+    let node = ["devices", "system", "node", name.as_str()]
+        .into_iter()
+        .fold(get_root(), |dir, name| get_or_create_child(&dir, name));
+    if !reclaim::__register_shrinker_first_for_test(Shrinker {
+        name: CACHE,
+        holds: Holds::Heap,
+        count,
+        scan,
+    }) {
+        return TestResult::Fail("test shrinker registry was full");
+    }
+    RECLAIMED_IN.store(NEVER, Ordering::Relaxed);
+    let written = node.attr_store("reclaim", b"8K swappiness=0\n");
+    reclaim::__unregister_shrinker_for_test(CACHE);
+    if written != Some(Ok(())) {
+        return TestResult::Fail("a write to nodeN/reclaim failed");
+    }
+    if RECLAIMED_IN.load(Ordering::Relaxed) != before {
+        return TestResult::Fail("nodeN/reclaim ran in the domain of a driver");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/sysfs/published",
+    smoke_files_of_a_node_are_the_kernels
+);
+
+/// Whoever still has a directory of a removed tree in hand finds its files
+/// closed, however far down it is.
+fn smoke_a_removed_tree_is_closed_down_to_its_leaves() -> TestResult {
+    let root = Kobject::new_root("closed-tree-smoke");
+    let mut dirs = Vec::new();
+    // Two branches of thirteen levels below the directory that goes.
+    let top = Kobject::new_child(root.clone(), "top");
+    for branch in ["left", "right"] {
+        let mut dir = Kobject::new_child(top.clone(), branch);
+        dirs.push(dir.clone());
+        for _ in 0..12 {
+            dir = Kobject::new_child(dir, "below");
+            dirs.push(dir.clone());
+        }
+    }
+    let beside = Kobject::new_child(root.clone(), "beside");
+    let open = |dir: &Arc<Kobject>| dir.active("file", || ()).is_some();
+    let before = dirs.iter().all(open);
+    root.remove_child("top");
+    let after = dirs.iter().any(open);
+    let spared = open(&beside);
+    root.remove_child("beside");
+    // A directory and its parent hold each other.
+    for dir in &dirs {
+        dir.remove_child("below");
+    }
+    top.remove_child("left");
+    top.remove_child("right");
+    if !before {
+        return TestResult::Fail("a file was closed before its tree was removed");
+    }
+    if after {
+        return TestResult::Fail("a file of a removed tree still runs its callback");
+    }
+    if !spared {
+        return TestResult::Fail("the removal closed a directory beside the tree");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/sysfs/published",
+    smoke_a_removed_tree_is_closed_down_to_its_leaves
 );

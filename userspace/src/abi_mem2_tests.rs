@@ -740,6 +740,189 @@ fn smoke_abi_mem2_mprotect_exact_errnos() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_mem2_mprotect_exact_errnos);
 
+/// `do_mprotect_pkey` goes from mapping to mapping: those before the first error have
+/// changed. A sealed one is `EPERM` in its turn, and `READ_IMPLIES_EXEC` gives
+/// `PROT_EXEC` to each mapping that may have it.
+fn smoke_abi_mem2_mprotect_goes_mapping_by_mapping() -> TestResult {
+    use narf_memory::{Region, RegionPerms, VirtAddr};
+
+    const PAGE: u64 = 0x1000;
+    const PROT_READ: u64 = 1;
+    const READ_IMPLIES_EXEC: u64 = 0x0040_0000;
+    with_setup(|| {
+        with_mseal_as(|base, len| {
+            let space = MSEAL_AS.lock().clone().ok_or("no address space")?;
+            let has = |page: u64, access: RegionPerms| {
+                space
+                    .mapping_at(VirtAddr::new(base + page * PAGE))
+                    .is_some_and(|mapping| mapping.perms.contains(access))
+            };
+            if call(Syscall::Mseal.raw(), a2(base + 2 * PAGE, PAGE, 0)) != Some(0) {
+                return Err("sealing a page should succeed");
+            }
+            if call(Syscall::MProtect.raw(), a2(base, len, PROT_READ)) != Some(EPERM) {
+                return Err("mprotect over a sealed page must be -EPERM");
+            }
+            if [0, 1, 2, 3].map(|page| has(page, RegionPerms::WRITE)) != [false, false, true, true]
+            {
+                return Err("mprotect did not change just what lies before the sealed page");
+            }
+            // Next to the first two pages, one that may never be executed.
+            let guarded = base - PAGE;
+            let never = Region {
+                base: VirtAddr::new(guarded),
+                len: PAGE,
+                perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::NO_MAY_EXEC,
+                phys: alloc::vec![narf_memory::PhysAddr::new(0)].into(),
+            };
+            if space.map_region(never).is_err() {
+                return Err("the page before the mapping was taken");
+            }
+            crate::handlers::__test_personality_reset();
+            let _ = call(Syscall::Personality.raw(), a0(READ_IMPLIES_EXEC));
+            let changed = call(Syscall::MProtect.raw(), a2(guarded, 3 * PAGE, PROT_READ));
+            crate::handlers::__test_personality_reset();
+            if changed != Some(0) {
+                return Err("mprotect(PROT_READ) under READ_IMPLIES_EXEC failed");
+            }
+            let guarded_exec = space
+                .mapping_at(VirtAddr::new(guarded))
+                .is_none_or(|mapping| mapping.perms.contains(RegionPerms::EXEC));
+            if guarded_exec || !has(0, RegionPerms::EXEC) || !has(1, RegionPerms::EXEC) {
+                return Err("PROT_EXEC is not implied for just the mappings that may have it");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mem2_mprotect_goes_mapping_by_mapping
+);
+
+/// `MREMAP_FIXED` with one length moves every mapping in the range and keeps the gaps
+/// between them; the range may not begin with a gap, and a sealed page ends the move
+/// with what lies before it moved (`remap_move`, `mm/mremap.c`). One at the destination
+/// stays (`do_munmap`).
+fn smoke_abi_mem2_mremap_moves_mapping_by_mapping() -> TestResult {
+    use narf_memory::VirtAddr;
+
+    const PAGE: u64 = 0x1000;
+    with_setup(|| {
+        with_mseal_as(|base, len| {
+            let space = MSEAL_AS.lock().clone().ok_or("no address space")?;
+            let mapped = |at: u64| {
+                [0, 1, 2, 3].map(|page| space.mapping_at(VirtAddr::new(at + page * PAGE)).is_some())
+            };
+            let remap = |from: u64, len: u64, to: u64| {
+                let args = SyscallArgs {
+                    arg0: from,
+                    arg1: len,
+                    arg2: len,
+                    arg3: 3, // MREMAP_MAYMOVE | MREMAP_FIXED
+                    arg4: to,
+                    arg5: 0,
+                };
+                call(Syscall::Mremap.raw(), args)
+            };
+            // Three mappings: one page, a gap, a read-only page, and the last one.
+            if call(Syscall::Munmap.raw(), a1(base + PAGE, PAGE)) != Some(0)
+                || call(Syscall::MProtect.raw(), a2(base + 2 * PAGE, PAGE, 1)) != Some(0)
+            {
+                return Err("could not cut the test range");
+            }
+            let there = base + 0x100 * PAGE;
+            if remap(base + PAGE, 3 * PAGE, there) != Some(EFAULT)
+                || mapped(base) != [true, false, true, true]
+            {
+                return Err("a move that begins with a gap is not -EFAULT");
+            }
+            if remap(base, len, there) != Some(there as i64) {
+                return Err("a move over several mappings failed");
+            }
+            if mapped(there) != [true, false, true, true] || mapped(base) != [false; 4] {
+                return Err("the mappings did not move with the gap between them");
+            }
+            if call(Syscall::Mseal.raw(), a2(there + 3 * PAGE, PAGE, 0)) != Some(0) {
+                return Err("sealing a page should succeed");
+            }
+            if remap(there, len, base) != Some(EPERM) {
+                return Err("a move over a sealed page must be -EPERM");
+            }
+            if mapped(base) != [true, false, true, false]
+                || mapped(there) != [false, false, false, true]
+            {
+                return Err("the move did not stop at the sealed page");
+            }
+            if remap(base, PAGE, there + 3 * PAGE) != Some(EPERM) {
+                return Err("a move onto a sealed page must be -EPERM");
+            }
+            if !mapped(base)[0] || !mapped(there)[3] {
+                return Err("a refused move onto a sealed page changed the mappings");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mem2_mremap_moves_mapping_by_mapping
+);
+
+/// `PROT_GROWSDOWN` changes a stack from its lowest page on; it is `EINVAL` for another
+/// mapping and `ENOMEM` for none. Nothing grows up.
+fn smoke_abi_mem2_mprotect_growsdown_takes_the_stack() -> TestResult {
+    use narf_memory::{RegionPerms, VirtAddr};
+
+    const PAGE: u64 = 0x1000;
+    const PROT_READ: u64 = 1;
+    const PROT_GROWSDOWN: u64 = 0x0100_0000;
+    const PROT_GROWSUP: u64 = 0x0200_0000;
+    with_setup(|| {
+        with_mseal_as(|base, _| {
+            let space = MSEAL_AS.lock().clone().ok_or("no address space")?;
+            let stack = SyscallArgs {
+                arg0: 0,
+                arg1: 4 * PAGE,
+                arg2: 3,      // PROT_READ | PROT_WRITE
+                arg3: 0x0122, // MAP_PRIVATE | MAP_ANONYMOUS | MAP_GROWSDOWN
+                arg4: (-1i64) as u64,
+                arg5: 0,
+            };
+            let stack = match call(Syscall::Mmap.raw(), stack) {
+                Some(at) if at > 0 => at as u64,
+                _ => return Err("mmap(MAP_GROWSDOWN) failed"),
+            };
+            let protect = |at: u64, prot: u64| call(Syscall::MProtect.raw(), a2(at, PAGE, prot));
+            let unmapped = base - 16 * PAGE;
+            if protect(base, PROT_READ | PROT_GROWSDOWN) != Some(EINVAL)
+                || protect(stack, PROT_READ | PROT_GROWSUP) != Some(EINVAL)
+                || protect(unmapped, PROT_READ | PROT_GROWSDOWN) != Some(ENOMEM)
+                || protect(unmapped, PROT_READ | PROT_GROWSUP) != Some(ENOMEM)
+                || protect(unmapped, 7) != Some(ENOMEM)
+            {
+                return Err("a mapping that does not grow was extended");
+            }
+            if protect(stack + 2 * PAGE, PROT_READ | PROT_GROWSDOWN) != Some(0) {
+                return Err("mprotect(PROT_GROWSDOWN) of a stack failed");
+            }
+            let writable = [0, 1, 2, 3].map(|page| {
+                space
+                    .mapping_at(VirtAddr::new(stack + page * PAGE))
+                    .is_some_and(|mapping| mapping.perms.contains(RegionPerms::WRITE))
+            });
+            if writable != [false, false, false, true] {
+                return Err("the change did not begin at the lowest page of the stack");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mem2_mprotect_growsdown_takes_the_stack
+);
+
 // ── madvise exact error precedence ───────────────────────────────────
 fn smoke_abi_mem2_madvise_exact_errnos() -> TestResult {
     const PAGE: u64 = 0x1000;
@@ -896,6 +1079,67 @@ fn smoke_abi_mem2_mseal_is_inherited_by_a_fork_child() -> TestResult {
 kernel_test_in!(
     "syscall_abi",
     smoke_abi_mem2_mseal_is_inherited_by_a_fork_child
+);
+
+/// `mremap` and `mprotect` in a fork child work on inherited pages that the
+/// child has not touched as they do on any other: `MREMAP_DONTUNMAP` moves such a
+/// page, and so does an ordinary moving `mremap` after an `mprotect`.
+fn smoke_abi_mem2_fork_child_moves_untouched_pages() -> TestResult {
+    const PAGE: u64 = 0x1000;
+    const MREMAP_MAYMOVE: u64 = 1;
+    const MREMAP_DONTUNMAP: u64 = 4;
+    const PROT_READ: u64 = 1;
+    with_setup(|| {
+        with_mseal_as(|base, len| {
+            let parent = MSEAL_AS
+                .lock()
+                .clone()
+                .ok_or("test address space vanished")?;
+            let frame = |space: &narf_memory::AddressSpace, va: u64| {
+                space
+                    .page_backing(narf_memory::VirtAddr::new(va))
+                    .map(|(_, phys)| phys)
+                    .filter(|phys| phys.raw() != 0)
+            };
+            for page in 0..len / PAGE {
+                // SAFETY: the page lies in a mapping of the test's live root.
+                unsafe { parent.demand_alloc_page(narf_memory::VirtAddr::new(base + page * PAGE)) }
+                    .map_err(|_| "could not fault the parent's pages in")?;
+            }
+            // SAFETY: paging is live and `parent` is a well-formed address space.
+            let child =
+                unsafe { parent.clone_for_fork() }.map_err(|_| "forking the address space")?;
+            let child = alloc::sync::Arc::new(child);
+            *MSEAL_AS.lock() = Some(alloc::sync::Arc::clone(&child));
+            let mremap = |old: u64, old_len: u64, new_len: u64, flags: u64| match call(
+                Syscall::Mremap.raw(),
+                a4(old, old_len, new_len, flags, 0),
+            ) {
+                Some(address) if address > 0 => Ok(address as u64),
+                _ => Err("mremap of an inherited page failed"),
+            };
+            let kept = mremap(base, PAGE, PAGE, MREMAP_MAYMOVE | MREMAP_DONTUNMAP)?;
+            if frame(&child, kept) != frame(&parent, base) || frame(&child, base).is_some() {
+                return Err("MREMAP_DONTUNMAP did not move the page");
+            }
+            if call(Syscall::MProtect.raw(), a2(base + PAGE, PAGE, PROT_READ)) != Some(0) {
+                return Err("mprotect of an inherited page failed");
+            }
+            // The next page is in the way of growth, so this moves.
+            let moved = mremap(base + PAGE, PAGE, 2 * PAGE, MREMAP_MAYMOVE)?;
+            if moved == base + PAGE || frame(&child, moved) != frame(&parent, base + PAGE) {
+                return Err("mremap after mprotect did not move the page");
+            }
+            if (0..len / PAGE).any(|page| frame(&parent, base + page * PAGE).is_none()) {
+                return Err("the child's mremap reached the parent");
+            }
+            Ok(())
+        })
+    })
+}
+kernel_test_in!(
+    "syscall_abi",
+    smoke_abi_mem2_fork_child_moves_untouched_pages
 );
 
 // ── madvise: the advice a mapping keeps ──────────────────────────────

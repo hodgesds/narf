@@ -47,7 +47,7 @@ pub fn install_vma_wait_hook(hook: VmaWaitHook) {
 /// spin-loop hints. One of them may belong to a task this CPU can only get
 /// back to once the caller returns, so the wait must end; the operation then
 /// refuses the pages still in transit.
-const NO_TASK_SPINS: u32 = 1 << 14;
+pub(crate) const NO_TASK_SPINS: u32 = 1 << 14;
 
 /// Attempts after which a waiting fault counts as starved.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
@@ -59,7 +59,7 @@ const GIVE_WAY: u32 = 24;
 /// Let the owner of a swap transition run, for the `attempt`th time in this
 /// wait. Returns whether the caller is a task, and so may wait for as long as
 /// it takes. The caller holds no spinlock.
-pub(super) fn pause(attempt: u32) -> bool {
+pub(crate) fn pause(attempt: u32) -> bool {
     let raw = WAIT_HOOK.load(Ordering::Acquire);
     if raw != 0 {
         // SAFETY: only `VmaWaitHook` function pointers are stored.
@@ -118,6 +118,12 @@ impl VmaLock {
     /// Begin a VMA operation.
     pub(super) fn lock(&self) -> IrqSafeSpinLockGuard<'_, ()> {
         self.lock.lock()
+    }
+
+    /// Test-only: whether a VMA operation is on now.
+    #[cfg(all(feature = "kernel-test", target_arch = "x86_64"))]
+    pub(super) fn is_held(&self) -> bool {
+        self.lock.try_lock().is_none()
     }
 
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]

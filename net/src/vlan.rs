@@ -707,6 +707,8 @@ fn register_vlan_device_common(
         e.dev_id = real.dev_id;
         e.netdev_group = 0;
     });
+    // `vlan_dev_init`.
+    iface::flags::inherit(&name, real);
     // `vlan_ethtool_get_drvinfo`: driver, version, fw_version "N/A", no
     // bus info.
     iface::set_driver_info(&name, VLAN_DRIVER, Some(VLAN_DRIVER_VERSION), String::new());
@@ -733,6 +735,12 @@ fn register_vlan_device_common(
 /// capability for (`NETIF_F_TSO | NETIF_F_TSO6`).
 pub const NETIF_F_CSUM_MASK: u64 = (1 << 1) | (1 << 3) | (1 << 4);
 pub const NETIF_F_TSO_BOTH: u64 = (1 << 16) | (1 << 20);
+/// `NETIF_F_TSO6`, for a driver that switches it apart, `NETIF_F_GSO_UDP_L4`,
+/// `NETIF_F_GSO_UDP_TUNNEL` and `NETIF_F_GSO_UDP_TUNNEL_CSUM`.
+pub(crate) const NETIF_F_TSO6: u64 = 1 << 20;
+pub(crate) const NETIF_F_GSO_UDP_L4: u64 = 1 << 33;
+pub(crate) const NETIF_F_GSO_UDP_TUNNEL: u64 = 1 << 26;
+pub(crate) const NETIF_F_GSO_UDP_TUNNEL_CSUM: u64 = 1 << 27;
 
 /// `dev->vlan_features` the drivers published, by device.
 static VLAN_FEATURES: IrqSafeSpinLock<TcbVec<(DevUid, u64)>> = IrqSafeSpinLock::new(TcbVec::new());
@@ -785,11 +793,18 @@ pub(crate) fn tagged_offloads(real: &NetIfaceSnapshot, proto: u16) -> crate::Off
         None => 0,
     };
     let csum = real.offloads.tx_checksum && vf & NETIF_F_CSUM_MASK != 0;
-    let tso = csum && vf & NETIF_F_TSO_BOTH == NETIF_F_TSO_BOTH;
+    // The longest frame of a kind, if tagged ones have all of `bits`.
+    let longest = |bits: u64, bytes: u32| if csum && vf & bits == bits { bytes } else { 0 };
     crate::OffloadCapabilities {
         tx_checksum: csum,
+        tx_udp_checksum: csum && real.offloads.tx_udp_checksum,
         rx_checksum: false,
-        max_tso_bytes: if tso { real.offloads.max_tso_bytes } else { 0 },
+        max_tso_bytes: longest(NETIF_F_TSO_BOTH, real.offloads.max_tso_bytes),
+        max_tso6_bytes: longest(NETIF_F_TSO6, real.offloads.max_tso6_bytes),
+        tso6_apart: real.offloads.tso6_apart,
+        max_uso_bytes: longest(NETIF_F_GSO_UDP_L4, real.offloads.max_uso_bytes),
+        tunnel_gso: real.offloads.tunnel_gso && vf & NETIF_F_GSO_UDP_TUNNEL != 0,
+        tunnel_gso_csum: real.offloads.tunnel_gso_csum && vf & NETIF_F_GSO_UDP_TUNNEL_CSUM != 0,
         vlan_insert: false,
     }
 }
@@ -809,66 +824,47 @@ fn vlan_offloads(real: &NetIfaceSnapshot, proto: u16) -> crate::OffloadCapabilit
 
 /// `validate_xmit_skb`'s software fallbacks on the real device, for a
 /// frame whose `meta` asks for an offload `allowed` lacks (the features
-/// changed after the stack built it): `skb_gso_segment` of a TSO frame,
-/// `skb_checksum_help` of a checksum-offload one. The frames to send, or
-/// `None` to send `frame` as it is.
+/// changed after the stack built it, or it was built for another device):
+/// `skb_gso_segment` of a long frame, `skb_checksum_help` of a
+/// checksum-offload one. The frames to send, or `None` to send `frame` as
+/// it is. SCTP's CRC32c has no fallback here.
 pub(crate) fn sw_fallback(
     frame: &[u8],
     meta: &crate::TxMeta,
     allowed: &crate::OffloadCapabilities,
 ) -> Option<Result<Vec<Vec<u8>>, ()>> {
-    if let Some(mss) = meta.tso_mss {
-        if allowed.max_tso_bytes == 0 {
-            let segs = match frame.get(12..14) {
-                Some([0x86, 0xdd]) => crate::gso::segment_ipv6_tcp(frame, usize::from(mss)),
-                _ => crate::gso::segment_ipv4_tcp(frame, usize::from(mss)),
-            };
-            return Some(match segs {
-                // A payload within one MSS comes back as it was, with the
-                // checksum seed still in it.
-                Some(v) if v.len() == 1 && v[0].as_slice() == frame => {
-                    checksum_help(frame, crate::L4CsumKind::Tcp).map(|f| alloc::vec![f])
-                }
-                Some(v) => Ok(v),
-                None => Err(()),
-            });
-        }
+    let long = meta.tso_mss.is_some();
+    // A device that cuts frames also sums them.
+    let sums = match meta.csum_l4 {
+        None if !long => return None,
+        Some(crate::L4CsumKind::Udp) => allowed.tx_checksum && allowed.tx_udp_checksum,
+        _ => allowed.tx_checksum || (long && allowed.max_tso_bytes != 0),
+    };
+    if sums && !long {
         return None;
     }
-    let kind = meta.csum_l4?;
-    if allowed.tx_checksum {
-        return None;
-    }
-    Some(checksum_help(frame, kind).map(|f| alloc::vec![f]))
-}
-
-/// `skb_checksum_help`: complete the L4 checksum whose pseudo-header
-/// seed the stack left in place. SCTP's CRC32c has no fallback here.
-fn checksum_help(frame: &[u8], kind: crate::L4CsumKind) -> Result<Vec<u8>, ()> {
-    let eth = crate::pkt::ETH_HDR_LEN;
-    let (l4, proto) = match frame.get(12..14).ok_or(())? {
-        [0x08, 0x00] => {
-            let ihl = usize::from(frame.get(eth).ok_or(())? & 0x0f) * 4;
-            (eth + ihl, *frame.get(eth + 9).ok_or(())?)
+    let offload = match crate::gso::Offload::of_tx(frame, meta) {
+        Ok(offload) => offload,
+        // Not a frame that can be cut here; the device may know better.
+        Err(()) if sums => return None,
+        Err(()) => return Some(Err(())),
+    };
+    if let Some(gso) = &offload.gso {
+        if allowed.cuts(gso, frame.len()) {
+            return None;
         }
-        [0x86, 0xdd] => (eth + 40, *frame.get(eth + 6).ok_or(())?),
-        _ => return Err(()),
-    };
-    let field = match (kind, proto) {
-        (crate::L4CsumKind::Tcp, crate::pkt::IP_PROTO_TCP) => l4 + 16,
-        (crate::L4CsumKind::Udp, crate::pkt::IP_PROTO_UDP) => l4 + 6,
-        _ => return Err(()),
-    };
-    if frame.len() < field + 2 {
-        return Err(());
+        let mut out = Vec::new();
+        let protocol = crate::raw_sock::tx_protocol(frame);
+        let l3 = crate::pkt::ETH_HDR_LEN;
+        let cut = crate::gso::segment(frame, l3, protocol, gso, &mut |segment| {
+            out.push(segment);
+        });
+        return Some(cut.ok_or(()).map(|()| out));
     }
-    let mut out = frame.to_vec();
-    let mut csum = crate::pkt::ip_checksum(&out[l4..]);
-    if proto == crate::pkt::IP_PROTO_UDP && csum == 0 {
-        csum = 0xffff;
-    }
-    out[field..field + 2].copy_from_slice(&csum.to_be_bytes());
-    Ok(out)
+    let csum = offload.csum.filter(|_| !sums)?;
+    let mut whole = frame.to_vec();
+    crate::gso::complete_checksum(&mut whole, csum);
+    Some(Ok(alloc::vec![whole]))
 }
 
 /// `netif_stacked_transfer_operstate(real, vlan)` unless `BRIDGE_BINDING`:
@@ -1481,18 +1477,25 @@ pub(crate) fn real_dev_link_event(name: &str) {
     let Some(real) = iface::lookup(name) else {
         return;
     };
+    // `netif_change_flags`, with its link message.
+    let set = |name: &str, up: bool| {
+        let asked = iface::flags::LinkFlags::one(crate::netlink_route::IFF_UP, up);
+        if let Some(admin) = crate::stack::kernel_admin(name) {
+            let _ = iface::flags::change(&admin, asked);
+        }
+    };
     for v in on_real(real.uid) {
         let loose = v.flags & VLAN_FLAG_LOOSE_BINDING != 0;
         let up = iface::lookup(&v.name).is_some_and(|d| d.link_up);
         if real.link_up {
             if !up {
                 if !loose {
-                    let _ = crate::stack::kernel_admin(&v.name).map(|a| a.set_link(true));
+                    set(&v.name, true);
                 }
                 transfer_operstate(&v.name, &real);
             }
         } else if up && !loose {
-            let _ = crate::stack::kernel_admin(&v.name).map(|a| a.set_link(false));
+            set(&v.name, false);
             transfer_operstate(&v.name, &real);
         }
     }
@@ -1635,7 +1638,6 @@ fn vlan_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
             for v in on_real(info.dev.uid) {
                 if let Some(dev) = iface::lookup(&v.name) {
                     nn::call_netdevice_notifiers(event, &dev);
-                    crate::netlink_route::rtnetlink_event(event, &dev);
                 }
             }
         }
@@ -1726,9 +1728,10 @@ fn ifnamsiz(mut name: String) -> String {
     name
 }
 
-/// `NETIF_F_VLAN_CHALLENGED`, which ipvlan devices have, or no Ethernet device.
+/// `NETIF_F_VLAN_CHALLENGED`, which ipvlan devices have, `lo`, or a device that
+/// has no Ethernet frames in the stack.
 fn vlan_challenged(real: &NetIfaceSnapshot) -> bool {
-    real.hatype() != crate::raw_sock::ARPHRD_ETHER || crate::ipvlan::is_ipvlan(&real.name)
+    real.hatype() != real.dev_type.arphrd || crate::ipvlan::is_ipvlan(&real.name)
 }
 
 /// `register_vlan_device`: an 802.1Q VLAN device on `real` named by the

@@ -239,10 +239,12 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
         // Coverage keeps the hint contract below — an unmapped range is
         // ENOMEM, as `madvise_walk_vmas` reports for hints too — and the
         // population itself is advisory: ranges with no generic-fallback
-        // file owner (anonymous, private, direct-provider) have nothing
-        // to populate and stay a successful no-op.
+        // file owner (private, direct-provider) have nothing
+        // to populate and stay a successful no-op. Private pages that are
+        // swapped out are read into the swap cache.
         MADV_WILLNEED => {
             if as_ref.range_fully_mapped(base, len) {
+                as_ref.read_swapped_pages(base, len);
                 crate::mapped_file::populate_mapped_range(as_ref.identity(), base.as_u64(), len);
                 // Record the batch (#737 step 2): if these pages are
                 // later evicted, the first fault inside the range

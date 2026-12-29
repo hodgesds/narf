@@ -10,6 +10,7 @@ use core::{
     future::Future,
     sync::atomic::{AtomicBool, Ordering},
 };
+use narf_lib::sync::IrqSafeSpinLock;
 use narf_net::netlink_generic::{DeferredAuthority, DeferredRequest};
 
 struct Creation {

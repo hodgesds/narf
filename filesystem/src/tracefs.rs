@@ -384,6 +384,9 @@ impl crate::FsInstance for TraceFs {
     fn name(&self) -> &str {
         "tracefs"
     }
+    fn inode_identity(&self) -> usize {
+        crate::shared_inodes::TRACEFS
+    }
 }
 
 /// The root directory, for `trace_automount` in debugfs too.
@@ -436,7 +439,7 @@ fn smoke_tracefs_lists_the_tracepoints() -> TestResult {
         return TestResult::Fail("sched_switch has no format");
     };
     if !text.starts_with(&format!("name: sched_switch\nID: {switch}\nformat:\n"))
-        || !text.contains("\tfield:int next_pid;\toffset:56;\tsize:4;\tsigned:1;\n")
+        || !text.contains("\tfield:pid_t next_pid;\toffset:56;\tsize:4;\tsigned:1;\n")
     {
         return TestResult::Fail("the format of sched_switch is wrong");
     }

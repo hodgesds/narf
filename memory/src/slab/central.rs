@@ -57,15 +57,16 @@ fn frame_of(node: NonNull<FreeBlock>) -> usize {
     node.as_ptr() as usize & !(PAGE_SIZE_USIZE - 1)
 }
 
-fn state(frame: usize) -> Option<*mut FrameState> {
+/// The physical address of `frame`, a page of a slab as its list names it. `None` for
+/// an address that names no slab page.
+pub(super) fn physical_of(frame: usize) -> Option<crate::PhysAddr> {
     // A domain slab page is named by its keyed window VA, not the
     // direct map: recover its frame through the window mapping. Any
     // other non-direct-map pointer (module-heap quarantine block,
     // vmalloc) has no slab record — answering `None` here is what
     // keeps free routing from deriving a frame it does not own.
     if super::domain::in_slab_window(frame) {
-        let physical = super::domain::window_phys(frame)?;
-        return crate::frame::cow::slab_frame_state(physical).map(|cell| cell.get());
+        return super::domain::window_phys(frame);
     }
     #[cfg(target_arch = "x86_64")]
     {
@@ -80,8 +81,19 @@ fn state(frame: usize) -> Option<*mut FrameState> {
             return None;
         }
     }
-    let physical = crate::PhysAddr::from_kernel_ptr(frame as *const u8);
-    crate::frame::cow::slab_frame_state(physical).map(|cell| cell.get())
+    Some(crate::PhysAddr::from_kernel_ptr(frame as *const u8))
+}
+
+fn state(frame: usize) -> Option<*mut FrameState> {
+    crate::frame::cow::slab_frame_state(physical_of(frame)?).map(|cell| cell.get())
+}
+
+/// Whether `frame` lies on `node`; any node will do for `None`. Its class lock is held, so
+/// this waits for no other: a frame whose node cannot be told now is on no node.
+pub(super) fn is_on(frame: usize, node: Option<usize>) -> bool {
+    node.is_none_or(|node| {
+        physical_of(frame).and_then(|at| crate::frame::try_node_for_phys(at.raw())) == Some(node)
+    })
 }
 
 fn required_state(frame: usize) -> *mut FrameState {
@@ -504,6 +516,8 @@ impl FrameLists {
 
     /// Select empty frames in O(1), then validate only their own object chains.
     /// No more than `node_budget` links are examined under one class lock.
+    /// With `node`, only frames that lie there; others go to the back of the list,
+    /// so a later call looks further.
     /// A frame whose chain fails validation (bad link, duplicate,
     /// short/long) is quarantined — never detached to the buddy —
     /// and selection continues with the next empty frame.
@@ -512,6 +526,7 @@ impl FrameLists {
     /// after unlocking. `class` is the owning size class.
     pub unsafe fn detach(
         &mut self,
+        node: Option<usize>,
         domain: usize,
         class: usize,
         frames: &mut [usize],
@@ -520,9 +535,24 @@ impl FrameLists {
         let capacity = PAGE_SIZE_USIZE / class_size(class);
         let mut detached = 0;
         let mut examined = 0;
-        while self.empty.head != 0 && detached < frames.len() && capacity <= node_budget - examined
+        // Each frame at most once.
+        let mut unseen = self.empty.len;
+        while unseen != 0
+            && self.empty.head != 0
+            && detached < frames.len()
+            && capacity <= node_budget - examined
         {
+            unseen -= 1;
             let frame = self.empty.head;
+            if !is_on(frame, node) {
+                // SAFETY: class lock held; the head of the list is linked in it.
+                unsafe {
+                    self.empty.remove(frame, EMPTY);
+                    self.empty.push(frame, EMPTY);
+                }
+                examined += 1;
+                continue;
+            }
             let record = required_state(frame);
             // SAFETY: this complete frame and all its nodes belong to the class.
             let valid = unsafe {
@@ -677,7 +707,7 @@ mod tests {
                 }
             }
             // SAFETY: all private chains are valid, class lock is held.
-            if unsafe { legacy.detach_pages(class, &mut output, 2048) } != 0 {
+            if unsafe { legacy.detach_pages(None, class, &mut output, 2048) } != 0 {
                 return TestResult::Fail("legacy negative control unexpectedly finished");
             }
         }
@@ -697,7 +727,9 @@ mod tests {
             }
         }
         // SAFETY: class lock owns this private tracked set.
-        if unsafe { tracked.detach_pages(class, &mut output, 2048) } != 1 || output[0] != complete {
+        if unsafe { tracked.detach_pages(None, class, &mut output, 2048) } != 1
+            || output[0] != complete
+        {
             return TestResult::Fail("empty-frame selection searched unrelated partial frames");
         }
         TestResult::Pass
@@ -722,14 +754,14 @@ mod tests {
             for slot in 0..capacity - 1 {
                 lists.push(fresh_node(pages.base(0), slot, class));
             }
-            if lists.detach(0, class, &mut output, 2048) != (0, 0) {
+            if lists.detach(None, 0, class, &mut output, 2048) != (0, 0) {
                 return TestResult::Fail("reclaimed a frame with a cached/live object");
             }
             lists.push(fresh_node(pages.base(0), capacity - 1, class));
-            if lists.detach(0, class, &mut output, capacity - 1) != (0, 0) {
+            if lists.detach(None, 0, class, &mut output, capacity - 1) != (0, 0) {
                 return TestResult::Fail("frame validation exceeded node budget");
             }
-            if lists.detach(0, class, &mut output, capacity) != (1, capacity) {
+            if lists.detach(None, 0, class, &mut output, capacity) != (1, capacity) {
                 return TestResult::Fail("complete frame did not consume exact bounded work");
             }
         }
@@ -765,7 +797,8 @@ mod tests {
                 return TestResult::Fail("returned object is absent");
             }
             let mut output = [0usize; 1];
-            if lists.detach(0, class, &mut output, 2048).0 != 1 || output[0] != pages.base(1) {
+            if lists.detach(None, 0, class, &mut output, 2048).0 != 1 || output[0] != pages.base(1)
+            {
                 return TestResult::Fail("partial allocations destroyed empty-frame eligibility");
             }
         }
@@ -793,7 +826,7 @@ mod tests {
                     lists.push(fresh_node(pages.base(0), slot, class));
                 }
                 let mut output = [0usize; 1];
-                if lists.detach(0, class, &mut output, 2048).0 != 1 {
+                if lists.detach(None, 0, class, &mut output, 2048).0 != 1 {
                     return TestResult::Fail("class reuse did not detach the complete page");
                 }
                 if (*required_state(pages.base(0))).class != 0 {

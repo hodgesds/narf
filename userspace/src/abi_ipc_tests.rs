@@ -5621,8 +5621,14 @@ fn smoke_abi_ipc_shmctl_info_stat_and_lock() -> TestResult {
         {
             return Err("SHM_LOCK did not publish Linux's SHM_LOCKED mode bit");
         }
+        let looked_at =
+            || narf_memory::vmstat::events(narf_memory::vmstat::VmEvent::UnevictablePgscanned);
+        let before = looked_at();
         if call(Syscall::Shmctl.raw(), a2(id, SHM_UNLOCK, 0)) != Some(0) {
             return Err("owner shmctl SHM_UNLOCK failed");
+        }
+        if looked_at() == before {
+            return Err("SHM_UNLOCK does not count the pages in unevictable_pgs_scanned");
         }
 
         if call(

@@ -699,6 +699,7 @@ fn key(identity: SharedFileIdentity, offset: u64) -> SharedFileKey {
 /// file's writeback lock held, so one batch at a time holds a given page.
 fn pin(page: &mut SharedFilePage, batch: &mut Vec<Pinned>) {
     page.wb_pins += 1;
+    page.count();
     page.redirtied = false;
     batch.push(Pinned {
         offset: page.offset,
@@ -847,6 +848,7 @@ fn examine(
         for (_, phys) in &to_write {
             if let Some(page) = pages.by_phys.get_mut(&phys.raw()) {
                 page.dirty = false;
+                page.count();
             }
         }
     }
@@ -867,6 +869,7 @@ fn examine(
             unsafe {
                 core::ptr::write_bytes(page.phys.kernel_mut_ptr::<u8>().add(len), 0, 4096 - len);
             }
+            narf_memory::icache::flush_dcache_page(page.phys);
         }
         // SAFETY: as above; one whole page.
         let live = unsafe { core::slice::from_raw_parts(page.phys.kernel_ptr::<u8>(), len) };
@@ -988,7 +991,10 @@ fn finish_batch(batch: Vec<Pinned>, generation: Option<u64>, mut free: Vec<PhysA
                         && u32::from(page.past_eof_passes) >= MAX_FAILED_PASSES;
                 }
                 // Not written: it still owes the file its bytes.
-                Action::Queued { .. } | Action::Failed => page.dirty = true,
+                Action::Queued { .. } | Action::Failed => {
+                    page.dirty = true;
+                    page.count();
+                }
             }
             // An out-of-lock write that began before this page's last batch
             // may still have to report that the batch overwrote it on the
@@ -1767,6 +1773,7 @@ fn zero_cached(page: &mut SharedFilePage, at: usize, len: usize) {
     unsafe {
         core::ptr::write_bytes(page.phys.kernel_mut_ptr::<u8>().add(at), 0, len);
     }
+    narf_memory::icache::flush_dcache_page(page.phys);
     // A batch that holds this page has an image from before the change.
     page.redirtied = true;
 }
@@ -1857,6 +1864,7 @@ pub(crate) fn discard_stores_past_eof(ops: &dyn FileOps, old_size: u64, new_end:
     // past EOF as the file does.
     if page.dirty {
         live.fill(0);
+        narf_memory::icache::flush_dcache_page(page.phys);
     }
     if page.wb_pins != 0 {
         page.redirtied = true;
@@ -2405,7 +2413,9 @@ async fn background_pass() {
     };
     let mut empty = 0;
     while wanted != 0 && empty < MAX_EMPTY_WINDOWS {
-        let mut freed = reclaim_mapped(nodes, wanted);
+        // The flusher does this part of kswapd's work.
+        let pass = narf_memory::reclaim::ReclaimCtx::for_node(0, wanted);
+        let mut freed = reclaim_mapped(nodes, &pass);
         let unmapped = unmap_cache_pages(nodes, to_unmap.min(wanted.saturating_sub(freed)));
         to_unmap = to_unmap.saturating_sub(unmapped);
         freed += unmapped;
@@ -2650,6 +2660,14 @@ fn shrink_count(ctx: &narf_memory::reclaim::ReclaimCtx) -> usize {
     // the sole copy of their data. Mapped pages of the filesystems' own caches
     // count here too: the flusher unmaps them, and their cache's shrinker
     // frees them.
+    if ctx
+        .flags
+        .contains(narf_memory::reclaim::ReclaimFlags::NO_UNMAP)
+    {
+        return SHARED_FILE_PAGES
+            .try_lock()
+            .map_or(0, |pages| pages.idle_clean.len() * PAGES_PER_CACHED_PAGE);
+    }
     let clean = |pages: &SharedFilePages| {
         pages.by_phys.len().saturating_sub(pages.idle_dirty.len()) * PAGES_PER_CACHED_PAGE
     };
@@ -2730,6 +2748,7 @@ fn shrink_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr_pages: usize) -> usize
         return 0;
     }
     let nodes = ctx.node.map_or(u64::MAX, |node| 1 << node);
+    let mut tally = narf_memory::vmstat::ReclaimTally::new(ctx, true);
     let mut freed = 0usize;
     let mut from = 0;
     // One frame at a time, outside the lock.
@@ -2750,10 +2769,13 @@ fn shrink_scan(ctx: &narf_memory::reclaim::ReclaimCtx, nr_pages: usize) -> usize
         };
         freed += 1;
         if let Some(frame) = frame {
+            tally.scanned(frame, PAGES_PER_CACHED_PAGE);
+            tally.stolen(frame, PAGES_PER_CACHED_PAGE);
             narf_memory::free_frame(narf_memory::PhysFrame::new(frame));
         }
     }
-    if freed < want {
+    let keeps_mapped = narf_memory::reclaim::ReclaimFlags::NO_UNMAP;
+    if freed < want && !ctx.flags.contains(keeps_mapped) {
         if cache_pages_to_unmap(ctx) != 0 {
             UNMAP_WANTED.fetch_max(want - freed, Ordering::AcqRel);
         }
@@ -2828,14 +2850,17 @@ fn unmap_cache_pages(nodes: u64, target: usize) -> usize {
 /// and free them (Linux `shrink_folio_list` → `try_to_unmap` → `folio_free`). A
 /// page that a store dirties meanwhile keeps its data: the store faulted on a
 /// read-only PTE and recorded it, and an unmapped dirty page is kept for
-/// writeback. Returns the number freed.
-pub(super) fn reclaim_mapped(nodes: u64, target: usize) -> usize {
+/// writeback. Returns the number freed, which count as those of `pass`, whose target
+/// they are.
+pub(super) fn reclaim_mapped(nodes: u64, pass: &narf_memory::reclaim::ReclaimCtx) -> usize {
+    let target = pass.target_pages / PAGES_PER_CACHED_PAGE;
     if target == 0 {
         return 0;
     }
     // At most a batch of pages per call: the flusher yields between calls.
     let target = target.min(BATCH_PAGES);
     let budget = target.saturating_mul(RECLAIM_SCAN_FACTOR);
+    let mut tally = narf_memory::vmstat::ReclaimTally::new(pass, true);
     let mut chosen: Vec<(SharedFileIdentity, u64, PhysAddr)> = Vec::new();
     if chosen.try_reserve(target.min(budget)).is_err() {
         return 0;
@@ -2864,6 +2889,7 @@ pub(super) fn reclaim_mapped(nodes: u64, target: usize) -> usize {
                 continue;
             }
             looked += 1;
+            tally.scanned(page.phys, PAGES_PER_CACHED_PAGE);
             if page.dirty || page.wb_pins != 0 || page.pending != 0 || page.mappings == 0 {
                 continue;
             }
@@ -2902,8 +2928,21 @@ pub(super) fn reclaim_mapped(nodes: u64, target: usize) -> usize {
         };
         if let Some(frame) = frame {
             freed += 1;
+            tally.stolen(frame, PAGES_PER_CACHED_PAGE);
             narf_memory::free_frame(narf_memory::PhysFrame::new(frame));
         }
+    }
+    freed
+}
+
+/// Unmap clean pages of files for a task that makes room on its own node, as many as
+/// `pass` is to free, and free those that this cache has; those of the filesystems' own
+/// caches are left to their shrinker. Returns the pages freed.
+fn unmap_for(pass: &narf_memory::reclaim::ReclaimCtx) -> usize {
+    let nodes = pass.node.map_or(u64::MAX, |node| 1 << node);
+    let freed = reclaim_mapped(nodes, pass) * PAGES_PER_CACHED_PAGE;
+    if freed < pass.target_pages {
+        unmap_cache_pages(nodes, pass.target_pages - freed);
     }
     freed
 }
@@ -2923,8 +2962,10 @@ pub(crate) fn register_shrinker() {
     narf_filesystem::page_cache::install_mkclean_hook(super::mkclean_page);
     narf_filesystem::page_cache::install_unmap_hook(super::unmap_cached_pages);
     narf_filesystem::procfs::set_page_cache_stats_hook(super::page_cache_stats);
+    narf_memory::reclaim::set_unmap_files_hook(unmap_for);
     narf_memory::reclaim::register_shrinker(narf_memory::reclaim::Shrinker {
         name: "shared-file-pages",
+        holds: narf_memory::reclaim::Holds::File,
         count: shrink_count,
         scan: shrink_scan,
     });

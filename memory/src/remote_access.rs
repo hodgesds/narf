@@ -57,7 +57,7 @@ enum PageStep {
     BreakCow { prot_none: bool },
     /// The page is a file's, and its owner has to hear of the write first.
     NotifyWrite,
-    /// No VMA covers the page (or it is a stack guard): try `expand_stack`.
+    /// No VMA covers the page: try `expand_stack`.
     ExpandStack,
 }
 
@@ -127,19 +127,6 @@ fn write_needs_notify(perms: RegionPerms, phys: PhysAddr) -> bool {
     is_external_shared(perms) && !user_page_writable(perms, phys)
 }
 
-/// Instruction-cache maintenance after a write into a page that may hold
-/// code. Linux arm64 `copy_to_user_page` → `flush_ptrace_access` cleans the
-/// kernel alias it wrote through for a `VM_EXEC` VMA; x86 keeps I/D coherent.
-#[inline]
-fn sync_icache_after_write(_perms: RegionPerms, _ptr: *mut u8, _len: usize) {
-    #[cfg(target_arch = "aarch64")]
-    if _perms.contains(RegionPerms::EXEC) && _len != 0 {
-        // SAFETY: `ptr..ptr+len` lies in the kernel direct map of a frame the
-        // caller still holds under the region lock.
-        unsafe { narf_arch::aarch64::asm::flush_icache_range(_ptr as u64, _len as u64) };
-    }
-}
-
 impl AddressSpace {
     /// Linux `access_remote_vm(mm, addr, buf, len, gup_flags)`: copy between
     /// `buf` and this address space starting at `addr`. Returns the number
@@ -187,7 +174,11 @@ impl AddressSpace {
                     unsafe {
                         core::ptr::copy_nonoverlapping(src[done..done + chunk].as_ptr(), ptr, chunk)
                     };
-                    sync_icache_after_write(perms, ptr, chunk);
+                    // `copy_to_user_page`: a debugger or `process_vm_writev` may
+                    // have written instructions.
+                    let runs = perms.contains(RegionPerms::EXEC);
+                    // SAFETY: as above; `chunk` stays within the page.
+                    unsafe { crate::icache::flush_written(ptr, chunk, runs) };
                 }
             };
             // SAFETY: forwarded caller contract.
@@ -276,55 +267,50 @@ impl AddressSpace {
                 let mut regions = self.regions.lock();
                 if let Some(region) = regions.containing(page) {
                     let perms = region.perms;
-                    if perms.contains(RegionPerms::STACK_GUARD) {
-                        // Linux has no VMA here: the gap below a stack.
-                        PageStep::ExpandStack
+                    if !vma_admits(perms, access) {
+                        return false;
+                    }
+                    // MADV_GUARD_INSTALL marker: handle_pte_marker →
+                    // VM_FAULT_SIGSEGV, so GUP fails.
+                    if regions.guard_pages.contains(page) {
+                        return false;
+                    }
+                    let index = ((page - region.base.as_u64()) >> 12) as usize;
+                    let phys = region.backing_at(index);
+                    if phys.raw() == 0 {
+                        PageStep::FaultIn
+                    } else if access.write && write_needs_private_copy(perms, phys) {
+                        PageStep::BreakCow {
+                            prot_none: perms.prot_only().0 == 0,
+                        }
+                    } else if access.write && write_needs_notify(perms, phys) {
+                        PageStep::NotifyWrite
                     } else {
-                        if !vma_admits(perms, access) {
-                            return false;
-                        }
-                        // MADV_GUARD_INSTALL marker: handle_pte_marker →
-                        // VM_FAULT_SIGSEGV, so GUP fails.
-                        if regions.guard_pages.contains(page) {
-                            return false;
-                        }
-                        let index = ((page - region.base.as_u64()) >> 12) as usize;
-                        let phys = region.backing_at(index);
-                        if phys.raw() == 0 {
-                            PageStep::FaultIn
-                        } else if access.write && write_needs_private_copy(perms, phys) {
-                            PageStep::BreakCow {
-                                prot_none: perms.prot_only().0 == 0,
+                        // This store bypasses the owner's leaf. A swap-out
+                        // batch holding the page may already have taken
+                        // its backend snapshot, so make it keep the page
+                        // (Linux: GUP refaults the swap-cache folio and
+                        // reclaim keeps it). A read leaves it alone: the
+                        // frame stays allocated while this lock is held.
+                        if access.write {
+                            regions.refuse_swap_out(page);
+                            #[cfg(target_arch = "x86_64")]
+                            if self.tracks_soft_dirty() {
+                                // SAFETY: the region lock keeps this live
+                                // root's leaf tables in place.
+                                unsafe {
+                                    crate::x86_64::paging::lazyfree_cancel_4kb(
+                                        self.root,
+                                        VirtAddr::new(page),
+                                    )
+                                };
                             }
-                        } else if access.write && write_needs_notify(perms, phys) {
-                            PageStep::NotifyWrite
-                        } else {
-                            // This store bypasses the owner's leaf. A swap-out
-                            // batch holding the page may already have taken
-                            // its backend snapshot, so make it keep the page
-                            // (Linux: GUP refaults the swap-cache folio and
-                            // reclaim keeps it). A read leaves it alone: the
-                            // frame stays allocated while this lock is held.
-                            if access.write {
-                                regions.refuse_swap_out(page);
-                                #[cfg(target_arch = "x86_64")]
-                                if self.tracks_soft_dirty() {
-                                    // SAFETY: the region lock keeps this live
-                                    // root's leaf tables in place.
-                                    unsafe {
-                                        crate::x86_64::paging::lazyfree_cancel_4kb(
-                                            self.root,
-                                            VirtAddr::new(page),
-                                        )
-                                    };
-                                }
-                            }
-                            op(
-                                perms,
-                                PhysAddr::new(phys.raw() + in_page).kernel_mut_ptr::<u8>(),
-                            );
-                            PageStep::Done
                         }
+                        op(
+                            perms,
+                            PhysAddr::new(phys.raw() + in_page).kernel_mut_ptr::<u8>(),
+                        );
+                        PageStep::Done
                     }
                 } else {
                     drop(regions);
@@ -360,6 +346,10 @@ impl AddressSpace {
             match step {
                 PageStep::Done => return true,
                 PageStep::FaultIn => {
+                    crate::reclaim::make_room_first(crate::reclaim::RoomFor::Page {
+                        space: self.identity(),
+                        va: page,
+                    });
                     let filled = crate::reclaim::retry_at_limit(|| {
                         // `get_vma_policy`: the mapping's, else the policy of
                         // the task that makes the access.
@@ -368,7 +358,9 @@ impl AddressSpace {
                             // path is the one a hardware fault on this page
                             // would take. A remote access is not a fault:
                             // fault_task 0, so the fill counts nothing.
-                            unsafe { self.demand_page_in(VirtAddr::new(page), access.force, 0) }
+                            unsafe {
+                                self.demand_page_in(VirtAddr::new(page), access.force, false, 0)
+                            }
                         })
                     });
                     if filled.is_err() {

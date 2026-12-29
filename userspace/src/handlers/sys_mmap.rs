@@ -105,6 +105,7 @@ fn prepare_anonymous_population(
     }
     for (index, slot) in phys.iter_mut().enumerate() {
         let position = (base >> 12).wrapping_add(index as u64);
+        narf_memory::reclaim::make_room_first(narf_memory::reclaim::RoomFor::Task);
         let Ok(frame) = narf_memory::alloc_new_mapping_frame(None, position) else {
             break;
         };
@@ -325,6 +326,26 @@ fn publish_in_transaction<T>(
     }
     drop(held);
     published
+}
+
+/// [`publish_in_transaction`] for a private mapping. A `MAP_FIXED` one retires what
+/// is there: `publish` is then called with the shared-mapping transaction held if
+/// some of that is a shared mapping, and is told so. That transaction comes before
+/// the rows of the file owners, which `publish` locks.
+fn publish_private_in_transaction<T>(
+    as_ref: &AddressSpace,
+    base: u64,
+    len: u64,
+    check: &SplitCheck<'_>,
+    publish: impl FnOnce(bool) -> Result<T, narf_memory::AddressSpaceError>,
+) -> Result<T, narf_memory::AddressSpaceError> {
+    publish_in_transaction(as_ref, base, len, check, false, || {
+        if !check.destructive_fixed {
+            return publish(false);
+        }
+        // SAFETY: `publish_in_transaction` holds the VMA transaction.
+        unsafe { as_ref.with_shared_transaction_over(VirtAddr::new(base), len, publish) }
+    })
 }
 
 pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
@@ -865,6 +886,11 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
     if no_reserve {
         perms = perms | RegionPerms::NORESERVE;
     }
+    // The switch above lets only a private anonymous mapping have it. A hugetlb
+    // one does not grow (`expand_stack_locked` is not for a file).
+    if flags & MAP_GROWSDOWN != 0 && !shared && file.is_none() && huge_size.is_none() {
+        perms = perms | RegionPerms::STACK_SEGMENT;
+    }
     // `VM_MAYWRITE` and `VM_MAYEXEC`, which every branch below publishes with
     // the mapping: "if (!(file->f_mode & FMODE_WRITE)) vm_flags &=
     // ~(VM_MAYWRITE | VM_SHARED);", "if (path_noexec(&file->f_path)) vm_flags
@@ -941,6 +967,11 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         ctx.set_return(errno_ret(ENOMEM));
         return;
     }
+    // `vm_area_alloc`, with the two that a mapping around the range is cut into.
+    if !narf_memory::kmem::charge_first(3 * narf_memory::VMA_BYTES) {
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     // Linux holds `mmap_lock` from that split to the new VMA's insertion.
     // Here the backing is prepared outside the VMA transaction, so each
     // publication below asks again under it (`split_check`): a CLONE_VM
@@ -961,6 +992,8 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         match error {
             narf_memory::AddressSpaceError::LockLimit => EAGAIN,
             narf_memory::AddressSpaceError::Overlap if fixed_noreplace => EEXIST,
+            // `hugetlb_vm_op_split`, for what the mapping replaces.
+            narf_memory::AddressSpaceError::AlignmentMismatch => EINVAL,
             _ => ENOMEM,
         }
     };
@@ -1046,7 +1079,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
             }
         }
         let mut unpublished = Some(frames);
-        let mapped = publish_in_transaction(&as_ref, base, len, &split_check, false, || {
+        let mapped = publish_private_in_transaction(&as_ref, base, len, &split_check, |held| {
             let frames = unpublished.take().unwrap_or_default();
             crate::mapped_file::publish_current_unowned_mapping(
                 as_ref.identity(),
@@ -1070,6 +1103,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                             explicit_lock,
                             mlock_authority.limit_bytes,
                             mlock_authority.bypass_limit,
+                            held,
                         )
                     }
                 },
@@ -1934,7 +1968,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         })
         .map(|_| ())
     } else if let Some(ops) = private_file_ops.as_ref() {
-        publish_in_transaction(&as_ref, base, len, &split_check, false, || {
+        publish_private_in_transaction(&as_ref, base, len, &split_check, |held| {
             crate::mapped_file::publish_current_mapping(
                 as_ref.identity(),
                 crate::mapped_file::MappingOwnerRegistration {
@@ -1961,6 +1995,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                 explicit_lock,
                                 mlock_authority.limit_bytes,
                                 mlock_authority.bypass_limit,
+                                held,
                             )
                         } else {
                             as_ref.map_region_locked_limited_receipt(
@@ -2003,17 +2038,17 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
         })
         .map(|_| ())
     } else if fixed {
-        publish_in_transaction(&as_ref, base, len, &split_check, false, || {
+        publish_private_in_transaction(&as_ref, base, len, &split_check, |held| {
             crate::mapped_file::publish_current_unowned_mapping(
                 as_ref.identity(),
                 base,
                 len,
                 destructive_fixed,
                 || {
-                    // SAFETY: the VMA transaction is held. This mapping is
-                    // private, so no shared transaction is required. The
-                    // file-owner and SysV transactions remain locked until
-                    // their corresponding target punches commit.
+                    // SAFETY: the VMA transaction is held, and the shared one
+                    // where the target needs it. The file-owner and SysV
+                    // transactions remain locked until their corresponding
+                    // target punches commit.
                     unsafe {
                         if anonymous {
                             if destructive_fixed {
@@ -2022,6 +2057,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     explicit_lock,
                                     mlock_authority.limit_bytes,
                                     mlock_authority.bypass_limit,
+                                    held,
                                 )
                             } else {
                                 as_ref.map_private_anonymous_region_locked_limited(
@@ -2039,6 +2075,7 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                                     explicit_lock,
                                     mlock_authority.limit_bytes,
                                     mlock_authority.bypass_limit,
+                                    held,
                                 )
                                 .map(Some)
                         } else {
@@ -3206,6 +3243,102 @@ mod tests {
     }
     kernel_test_in!("userspace", smoke_sys_mmap_does_not_revisit_unrelated_vmas);
 
+    /// A mapping replaces whole pages of a hugetlb mapping, and leaves the others.
+    fn smoke_mmap_over_a_part_of_a_hugetlb_mapping() -> TestResult {
+        use narf_memory::hugepage::{alloc_hugepage_2m, HugeSize, HUGEPAGE_2M_BYTES as PAGE};
+        use narf_memory::hugetlb::{hstate_stats, memory_nodes, set_max_huge_pages};
+
+        const BASE: u64 = 0x0000_3300_0000_0000;
+
+        fn over(base: u64, len: u64) -> Option<u64> {
+            let mut mmap = TestCtx {
+                args: SyscallArgs {
+                    arg0: base,
+                    arg1: len,
+                    arg2: 3,    // PROT_READ | PROT_WRITE
+                    arg3: 0x32, // MAP_PRIVATE | MAP_FIXED | MAP_ANONYMOUS
+                    arg4: u64::MAX,
+                    ..SyscallArgs::default()
+                },
+                ret: None,
+            };
+            sys_mmap(&mut mmap);
+            mmap.ret.map(|ret| ret.value)
+        }
+        fn checks(aspace: &Arc<AddressSpace>) -> Result<(), &'static str> {
+            let mut frames = alloc::vec::Vec::new();
+            for _ in 0..2 {
+                frames.push(alloc_hugepage_2m().map_err(|_| "the grown pool had no page")?);
+            }
+            // SAFETY: fresh root, aligned address and owned pages, which the call takes over
+            // whether or not it succeeds.
+            unsafe {
+                aspace.map_huge_region(HugeRegion {
+                    base: VirtAddr::new(BASE),
+                    index: 0,
+                    len: 2 * PAGE,
+                    perms: RegionPerms::READ | RegionPerms::WRITE,
+                    size: HugeSize::M2,
+                    frames,
+                })
+            }
+            .map_err(|_| "mapping the huge pages failed")?;
+            let is_huge = |at: u64| aspace.huge_page_size_at(VirtAddr::new(at)).is_some();
+            let refused = Some(errno_ret(EINVAL).value);
+            if over(BASE + 4096, 4096) != refused || over(BASE + PAGE, 4096) != refused {
+                return Err("a mapping over a part of a huge page is not EINVAL");
+            }
+            let unmapped = aspace.with_vma_transaction(|| {
+                super::super::handler_sys_munmap::munmap_current_locked(
+                    aspace,
+                    VirtAddr::new(BASE + PAGE),
+                    4096,
+                )
+            });
+            if unmapped != Err(EINVAL) || !is_huge(BASE) || !is_huge(BASE + PAGE) {
+                return Err("munmap of a part of a huge page is not EINVAL");
+            }
+            if over(BASE + PAGE, PAGE) != Some(BASE + PAGE) || is_huge(BASE + PAGE) {
+                return Err("a mapping did not replace one page of two");
+            }
+            if !is_huge(BASE) || hstate_stats(HugeSize::M2).free != 1 {
+                return Err("another huge page went than the one replaced");
+            }
+            Ok(())
+        }
+
+        let before = hstate_stats(HugeSize::M2);
+        if before.free != 0 || before.resv != 0 || before.surplus != 0 || before.overcommit != 0 {
+            return TestResult::Skip("2 MiB pool has free, reserved or surplus pages");
+        }
+        // SAFETY: paging is active; the root remains owned by this test.
+        let aspace = match unsafe { AddressSpace::new_for_user() } {
+            Ok(aspace) => Arc::new(aspace),
+            Err(_) => return TestResult::Fail("new_for_user failed"),
+        };
+        *USER_AS.lock() = Some(Arc::clone(&aspace));
+        install_address_space_lookup(address_space);
+        install_task_id_lookup(task);
+        CURRENT_TASK.store(TASK, Ordering::Relaxed);
+        let resize = |pages: usize| {
+            let _ = set_max_huge_pages(HugeSize::M2, pages as u64, None, memory_nodes());
+        };
+        resize(before.nr + 2);
+        let verdict = if hstate_stats(HugeSize::M2).free == 2 {
+            match checks(&aspace) {
+                Ok(()) => TestResult::Pass,
+                Err(why) => TestResult::Fail(why),
+            }
+        } else {
+            TestResult::Skip("no free 2 MiB buddy blocks to grow the pool")
+        };
+        *USER_AS.lock() = None;
+        drop(aspace);
+        resize(before.nr);
+        verdict
+    }
+    kernel_test_in!("userspace", smoke_mmap_over_a_part_of_a_hugetlb_mapping);
+
     /// Linux MAP_POPULATE prefaults accessible anonymous pages, while
     /// MAP_NONBLOCK deliberately turns that request into a no-op. Pin both
     /// the authoritative Region backing and the installed leaf: checking
@@ -4268,6 +4401,57 @@ mod tests {
         smoke_mmap_shared_write_survives_munmap
     );
 
+    /// A shared file mapping goes by munmap, and by a private mapping put on top of
+    /// it, anonymous or of a file. Each takes the shared-mapping transaction before
+    /// the rows of the file owners, as making the shared mapping does. The test
+    /// harness fails a test in which the checker of lock orders finds otherwise.
+    fn smoke_retiring_a_shared_mapping_keeps_the_lock_order() -> TestResult {
+        const MAP_PRIVATE_FIXED: u64 = 0x02 | 0x10;
+        const MAP_ANONYMOUS: u64 = 0x20;
+        let (aspace, _file, fd) = match fallback_test_setup(vec![0; 4096]) {
+            Ok(setup) => setup,
+            Err(result) => return result,
+        };
+        let result = [None, Some(MAP_ANONYMOUS), Some(0)]
+            .into_iter()
+            .try_for_each(|on_top| {
+                let (base, _) = mmap_shared_faulted(&aspace, fd, 4096)?;
+                let anonymous = on_top == Some(MAP_ANONYMOUS);
+                let handler: fn(&mut dyn TrapContext) = match on_top {
+                    None => crate::handlers::sys_munmap,
+                    Some(_) => sys_mmap,
+                };
+                // munmap(2) looks at the first two only.
+                let args = SyscallArgs {
+                    arg0: base,
+                    arg1: 4096,
+                    arg2: 3,
+                    arg3: MAP_PRIVATE_FIXED | on_top.unwrap_or(0),
+                    arg4: if anonymous { u64::MAX } else { u64::from(fd) },
+                    ..SyscallArgs::default()
+                };
+                call_syscall(handler, args)?;
+                let now = aspace.lookup(VirtAddr::new(base));
+                let retired = match on_top {
+                    None => now.is_none(),
+                    Some(_) => now.is_some_and(|now| !now.perms.contains(RegionPerms::SHARED)),
+                };
+                if !retired {
+                    return Err(TestResult::Fail("the shared mapping is still there"));
+                }
+                Ok(())
+            });
+        fallback_test_teardown();
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(result) => result,
+        }
+    }
+    kernel_test_in!(
+        "userspace/writeback",
+        smoke_retiring_a_shared_mapping_keeps_the_lock_order
+    );
+
     /// `munmap` of a large dirty MAP_SHARED mapping — the path the lockup
     /// detector caught: a few thousand dirty pages kept one CPU in this
     /// syscall for over a minute, one filesystem write per page, with every
@@ -5257,11 +5441,15 @@ mod tests {
             arena_test_teardown();
             return TestResult::Fail("growing the arena under a live mapping failed");
         }
-        // Stand in for a program's store — same kernel VA the interpreter uses.
-        // SAFETY: `populate_through(1)` just mapped this page RW in the arena
-        // window, and this test owns the arena.
-        unsafe {
-            ((arena.kva() + 4096) as *mut u64).write_volatile(0xFEED_FACE_0000_0001);
+        // Stand in for a program's store — same kernel VA the interpreter uses, and
+        // the rights of a program, which alone reach the arena there.
+        {
+            let _scope = narf_memory::bpf_scope::enter();
+            // SAFETY: `populate_through(1)` just mapped this page RW in the arena
+            // window, and this test owns the arena.
+            unsafe {
+                ((arena.kva() + 4096) as *mut u64).write_volatile(0xFEED_FACE_0000_0001);
+            }
         }
         // SAFETY: `aspace` is a live user root built by `new_for_user`; the
         // identity map is up (we are running with paging active).

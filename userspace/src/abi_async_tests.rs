@@ -2506,6 +2506,7 @@ fn smoke_abi_async_inotify_cgroup_events_modify() -> TestResult {
         narf_filesystem::set_modify_notifier(crate::notify_modify_inode);
 
         narf_filesystem::cgroupfs::task_exited(PID);
+        narf_filesystem::cgroupfs::task_released(PID);
         let _ = call_rmdir(dir.as_ptr() as u64);
         if call_mkdir(dir.as_ptr() as u64, 0o755) != Some(0) {
             return Err("mkdir of inotify test cgroup failed");
@@ -2524,7 +2525,13 @@ fn smoke_abi_async_inotify_cgroup_events_modify() -> TestResult {
                 return Err("cgroup populated transition did not queue IN_MODIFY");
             }
 
+            // Changes within 10 ms are told together, later (`cgroup_file_notify`).
+            let end = narf_time::monotonic_ns() + 11_000_000;
+            while narf_time::monotonic_ns() < end {
+                core::hint::spin_loop();
+            }
             narf_filesystem::cgroupfs::task_exited(PID);
+            narf_filesystem::cgroupfs::task_released(PID);
             let empty = read_events(ifd);
             if !empty
                 .iter()
@@ -2538,6 +2545,7 @@ fn smoke_abi_async_inotify_cgroup_events_modify() -> TestResult {
         // Keep the global cgroup hierarchy clean even if an assertion above
         // fails after attaching the synthetic process.
         narf_filesystem::cgroupfs::task_exited(PID);
+        narf_filesystem::cgroupfs::task_released(PID);
         let _ = call_rmdir(dir.as_ptr() as u64);
         outcome
     })

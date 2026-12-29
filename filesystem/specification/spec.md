@@ -221,13 +221,15 @@ is not checked, and a `writev(2)` or `readv(2)` of several segments is one
 event, not one for each.
 
 `FileOps::message_ops()` is `Some` for a device whose every read and write is
-one whole message (`/dev/fuse`). `MessageOps::read_message(max, copy)` gives the
+one whole message (`/dev/fuse`, `/dev/net/tun`). `MessageOps::read_message(max, copy)` gives the
 next one of at most `max` bytes to `copy`, which puts it into the caller's
-buffer. `write_message(len, fetch)` takes one of `len` bytes or refuses it, and
-has `fetch` copy the parts it wants. All read and write calls use them in place
+buffer, whole or in parts with the offset of each. `write_message(len, fetch)` takes one of `len` bytes or refuses it, and
+has `fetch` copy the parts it wants; `write_message_parts(parts, fetch)` is the
+same for a `writev(2)` with buffers of those lengths. All read and write calls use them in place
 of `read` and `write`, also for a length of 0, and leave the position alone. A
 blocking read waits for a message in each of them; LINUX-GAP: in `io_submit(2)`
-it is `EAGAIN`.
+it is `EAGAIN`. A blocking write that is `EAGAIN` waits for `POLLOUT` and is made
+again.
 
 `FileOps::hardware_clock()` optionally returns the retained precision-clock
 interface for a dynamic clock fd, and `FileOps::ptp_clock()` its
@@ -270,6 +272,13 @@ options, creator uid/gid and whether this is the initial mount namespace.
   devpts, bpf, binfmt_misc, overlay, fuse), `Pid` (proc), `Net` (sysfs), `Ipc`
   (mqueue) or `Cgroup` (cgroup, cgroup2). An alias has its type's. The mount
   system calls ask it; `init` does not, so a kernel caller may build any type.
+- `FileSystemType::of_net(name, fn(net_ns) -> Arc<dyn FsInstance>)` is a type that
+  shows a network namespace, and `FileSystemType::of_namespace(name, owner,
+  fn(&MountRequest, &MadeIn))` one that shows an IPC namespace (mqueue), a PID
+  namespace (proc: `procfs::view::ProcFsOf`, which shows it to every reader through a
+  `PidView`, and that of the kernel's own mounts is the initial one) or a cgroup
+  namespace (cgroup, cgroup2): `init_in(&MountRequest, &MadeIn)` makes the instance of
+  the one that the context was made in, `init` that of the calling task's.
 - `registered_fstypes()` snapshots this same catalog for `/proc/filesystems`,
   including unmounted types and the correct `nodev` classification.
 - Registration and lookup never probe devices or construct instances. Callback
@@ -653,6 +662,9 @@ callback. `populate_all()` snapshots callbacks and invokes them without its
 lock. Providers support explicit refresh after probes and use the existing
 kobject/class registration API. Every sysfs mount shares that live graph;
 mounting a new view never repopulates it or emits device ADD events.
+`SysFs::for_mount(net_ns)` is the one superblock of the sysfs of a network namespace,
+with its own `st_dev` and inodes; it shows that namespace's network devices and does
+not keep the namespace.
 
 A kobject, its notification state and the box of every callback are shared
 memory, whichever protection domain publishes them, and so is a uevent on its
@@ -663,8 +675,10 @@ record the domain that publishes them (`published.rs`), run in it for whoever
 opens the file, and are dropped in it. The text of a `show` reaches the reader
 as a shared copy; an asynchronous debugfs `show` is polled in that domain. A
 debugfs refresh hook runs in the domain that set it. What the kernel itself
-publishes (FRAME, or the kernel side of a system call) runs as its caller. A
-callback that needs a further domain enters it itself.
+publishes (FRAME, or the kernel side of a system call) runs as its caller, and
+so do the files of PCI functions, memory blocks and nodes, whichever driver has
+them made: `populate_pci_function` and `refresh_memory_blocks` run as the kernel.
+A callback that needs a further domain enters it itself.
 
 `sysfs::kobject_remove_attr`, `Kobject::remove_child` (which removes everything
 below the directory too) and `DebugDir::remove` and `clear` let no callback of the
@@ -686,10 +700,17 @@ no-op, and readers holding the kobject keep it alive.
 For network interfaces registered or updated after boot population,
 `sysfs::sync_net_iface(key, emit)` publishes or reparents `/sys/class/net/<name>`,
 its canonical `/sys/devices/.../net/<name>` kobject, and any wireless
-`/sys/class/ieee80211/phy0` entry (emitting `ADD`/`CHANGE` when `emit` is set),
+`/sys/class/ieee80211/phy0` entry (emitting `ADD` for a new one when `emit` is set; a change of a device's state has no
+uevent, as in Linux, but an `RTM_NEWLINK`),
 and `sysfs::unpublish_net_iface(key)` tears them down with `REMOVE`. `key` is
 `NetIfaceInfo::key`, which a device keeps when it is renamed: then its directory
 moves, with a `move` event that has the old path in `DEVPATH_OLD`.
+What is made below a network device's directory belongs to root of the user
+namespace that the device's network namespace belongs to, as the maps of that one are
+at the time (`net_owner::root_of`), and to the new namespace's root when the device
+goes to another; `brif` and `bonding_slave` stay the host's root's. The network
+layer tells of namespaces with `net_owner::{register, unregister}` and of the
+caller's authority with `net_owner::install_administers(fn(net_ns) -> bool)`.
 
 `sysfs::populate_power_supply()` creates the class without inventing an AC
 adapter or BAT0. Driver-owned supplies, their live attributes and writable
@@ -708,7 +729,11 @@ attribute with a mode other than the default 0444 (0644 with a store)
 `sysfs::kobject_add_sized_bin_attr(kobj, name, mode, size, read)` a binary one
 with its `bin_attribute` mode and size, which `stat` reports
 (`sysfs::bin_blob_read(bytes)` reads a fixed blob). sysfs nodes are owned by
-root, so the open path's mode check keeps a 0400 attribute root-only. A write
+the host's root unless they are a network device's, so the open path's mode check
+keeps a 0400 attribute root-only. A symlink first belongs to whom the directory does
+that it leads to. `chown` and `chmod` hold for as long as the entry is there. Nobody
+opens an attribute for what no bit of its mode allows, or for writing if it has no
+store (`EACCES`). A write
 to an attribute whose declared mode has no write bit is `PermissionDenied`
 even when it has a store, which is then the boot command line's alone.
 
@@ -1376,6 +1401,7 @@ pub trait FileOps {
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>>;
     fn mmap_private_pfn(&self, offset: u64) -> Option<PrivatePfnMap>; // default None
     fn mmap_vm_flags(&self, offset: u64) -> MmapVmFlags; // default: none set
+    fn chooses_mmap_address(&self) -> bool; // f_op->get_unmapped_area of its own; default no
     fn mmap_object(&self, offset: u64, len: usize) -> Option<Result<MmapObject, FsError>>; // default None
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>); // default no-op
     fn mmap_is_ram(&self) -> bool;
@@ -1818,6 +1844,8 @@ from the caller's table; process_id supplies its Linux thread-group ID.
 with whether the description is open for writing (default `false`). A loop
 device is read-only unless its node and its backing file both are, and
 `BLKDISCARD`, `BLKSECDISCARD` and `BLKZEROOUT` need `writable()` (`BadFd`).
+The work of a loop device allocates in a `NO_IO` scope (`loop_process_work`'s
+`PF_MEMALLOC_NOIO`). The names that FUSE caches are not given up in a `NO_FS` one.
 Any number of loop devices may stand on one another: a request goes on in a
 task of its own where the stack of its submitter runs low, charged to the same
 process, and is an I/O error when there is no memory for a stack or when it has
@@ -1940,7 +1968,7 @@ exec and exclude them from `mmap_max_prot`; the syscall layer returns ENODEV
 otherwise. The default `None` keeps the generic private-file path.
 `mmap_vm_flags` returns the `vm_flags` a driver `f_op->mmap` sets on a
 `MAP_SHARED` mapping of `mmap_backing`, as `MmapVmFlags { dont_copy,
-dont_dump, dont_expand, no_split, io, pfn_map }`: `VM_DONTCOPY` (a fork child
+dont_dump, dont_expand, no_split, io, pfn_map, own_address }`: `VM_DONTCOPY` (a fork child
 inherits neither the mapping nor its lifetime owner), `VM_DONTDUMP` (a core
 dump leaves its contents out whatever `coredump_filter` says),
 `VM_DONTEXPAND` (`mremap` growth is `EFAULT`, `MREMAP_DONTUNMAP` `EINVAL`), a
@@ -1953,8 +1981,9 @@ stops there, a shared futex on it is `EFAULT` and `MADV_POPULATE_*` is
 `EINVAL`; `VM_PFNMAP` also makes `MADV_DONTNEED`, `MADV_FREE`, `MADV_COLD`
 and `MADV_PAGEOUT` `EINVAL` and refuses `mremap` growth like
 `VM_DONTEXPAND`; `VM_IO` leaves the contents out of a core dump. Linux
-`perf_mmap` sets all six. The syscall layer asks once, at `mmap`, and the
-mapping keeps the answer across moves; `/proc/<pid>/smaps` shows them
+`perf_mmap` sets all six. `own_address` is `chooses_mmap_address` of the file:
+`mremap` moves such a mapping alone. The syscall layer asks once, at `mmap`, and the
+mapping keeps the answer across moves; `/proc/<pid>/smaps` shows the flags
 (`dc de dd pf io`). The default sets nothing. Overlay forwards it. A private
 PFN mapping is always `VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP` and
 takes `VM_DONTCOPY` from `PrivatePfnMap::dont_copy`. `procfs::ProcVma`
@@ -2324,13 +2353,32 @@ and non-root-only controller files follow the Linux cftype placement rules.
 The root owns state for every registered controller even before delegation, so
 hierarchical accounting reaches the root while limit files remain absent there.
 `cgroup.events` advances its `POLLPRI` generation and emits inotify
-`IN_MODIFY` whenever its `populated` value changes, including changes caused
-by descendants. Kernel-side content changes cross the filesystem/userspace
+`IN_MODIFY` whenever its `populated` or `frozen` value changes, including changes
+caused by descendants. Kernel-side content changes cross the filesystem/userspace
 dependency boundary through `set_modify_notifier(ModifyNotifier)`; the
 boot-installed notifier gets a `ModifiedFile` (the hierarchy's `inode_identity`,
 the inode numbers of the directory and the file, and the file's name) once for all
 mounts and queues the event for watches on that inode and on its directory.
-The callback runs after the filesystem notifier lock is released.
+The callback runs after the filesystem notifier lock is released. `pids.events` and
+`pids.events.local` tell their watchers in both ways of a fork that `pids.max` refused
+(`pids_event`); the first one from a cgroup is logged. So do `memory.events` and
+`memory.swap.events` of a cgroup and of those above it, and its `memory.events.local`
+(`__memcg_memory_event`), `hugetlb.*.events` and `.events.local` of a page that a limit
+refused (`hugetlb_event`), and `cpuset.cpus.partition` when it is another than before
+(`notify_partition_change`). An event of a memory cgroup happens where a page is charged,
+under any lock, so a worker tells of it (`cgroupfs/memory_notify.rs`). The watchers of a file are told
+at most 100 times per second: changes within 10 ms of the last time are told together
+when these are over (`cgroup_file_notify`, `cgroupfs/notify.rs`).
+`cgroup.stat` has, for each controller, in how many cgroups from this one down it is on
+(`nr_subsys_*`), as `cgroup_stat_show` does. `nr_dying_descendants` and
+`nr_dying_subsys_*` count the removed cgroups below, and the controllers turned off or
+removed with a cgroup from this one down, that others keep from being gone
+(`cgroupfs/dying.rs`): a process that is not reaped, a cgroup or the same controller
+below, a cgroup namespace, and a socket. A socket keeps the cgroup of the task that made
+it, or of its listener (`SockCgroup`, `cgroup_sk_alloc`), and the `memory` that it is
+charged to. Pages do not, since Linux v7.4 hands
+them to the parent (`memcg_reparent_objcgs`), nor does an open file. A controller's state
+says so through `ControllerState::css`.
 A cgroup's directory and files keep `trusted.*`, `security.*` and `user.*`
 extended attributes in memory until the cgroup is removed, `user.*` ones within
 the limits of `simple_xattr`.
@@ -2343,7 +2391,8 @@ children have (`ControllerState::on_enable`), and one that is turned off leaves
 them to the levels above, whose limits hold on (`on_disable`). One change of the
 hierarchy goes on at a time, as under Linux's `cgroup_mutex`: `mkdir`, `rmdir`,
 and the writes to the `cgroup.*`, `cpu.*` and `cpuset.*` files. Forks and exits
-do not wait for it, but for the lock described below, which is taken after it.
+do not wait for it, but for the lock described below, which is taken after it. Only
+`clone_into` takes both.
 Cgroup-namespace paths are relative to the namespace root and use `..` components
 for visible sibling cgroups. The writable `cgroup.type`
 transition rejects populated groups and domain-controller conflicts.
@@ -2354,21 +2403,42 @@ thread)` implements `CLONE_INTO_CGROUP` for the calling thread; with
 call fails with `EOPNOTSUPP`. It returns the child's `Fork` (below), or
 `EAGAIN` when a controller of `dst` takes no more tasks. `attach_by_path` and `attach_thread_by_path` are
 the kernel's own moves and ask no permission. `thread_exited(tid)`
-removes per-thread membership and controller charges, and
+removes per-thread membership and controller charges. `task_exited(pid)` does so for a
+process, but the levels that had it in `pids.current` count it until
+`task_released(pid)`, when it was reaped and its pid goes back (`pids_release`). It
+leaves its cgroup before its parent can reap it or its pid goes back, and until it is
+reaped `/proc/<pid>/cgroup` shows where it was, with ` (deleted)` once that cgroup is
+removed (`proc_cgroup_show`).
 `thread_becomes_leader(tid, pid)` puts a process where the thread is that runs
 its new program (`de_thread`). Automatic threaded-subtree type propagation is not
 yet provided.
 
+`cgroup.freeze` tells each thread of the cgroups that it changes to sleep at its next
+return to user mode, or to go on (`install_freeze_hook`). `frozen` of `cgroup.events` is
+1 once all threads of a cgroup sleep and every cgroup below it is frozen
+(`cgroupfs/freezer.rs`, `kernel/cgroup/freezer.c`): `enter_frozen(tid)` counts a thread
+that is about to sleep in the freezer, in a stop, in a trap or for its vfork child, and
+`leave_frozen(tid, always)` one that goes on. A thread whose cgroup is to be frozen counts
+on until it is back asleep, unless it goes on `always`, to die or because its tracer let it
+go. A main thread that exits before the others is not waited for (`leader_exited`,
+`leader_replaced`), nor is it in `cgroup.threads`, though its process is in
+`cgroup.procs`. `cgroup.stat.local` has how long the cgroup was to be frozen. Forks do not
+wait for a write to `cgroup.freeze`: a new thread looks at its cgroup in `post_fork`.
+
 A process is moved with all its threads (`cgroup_threadgroup_rwsem`,
 `cgroupfs/threadgroup.rs`). A thread or process enters its first cgroup, leaves
 its last one or takes the leader's place under the shared side of one lock; a
-write to `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control` or
-`cgroup.freeze` takes effect under the side that is held alone. A thread that is
+write to `cgroup.procs`, `cgroup.threads` or `cgroup.subtree_control` takes effect under
+the side that is held alone. A thread that is
 being made is either moved with its process or starts where the process went, and
 each level of a controller hears once of a task that comes and once of one that
-goes, whatever else happens to the hierarchy. The lock
-does not sleep and is not taken in an interrupt, a page fault or a signal's
-delivery. Permissions are asked before it is taken, and again if the task has
+goes, whatever else happens to the hierarchy. The side held alone keeps out the forks,
+execs and exits of every process, or, for a move once the mount option `favordynmods` was
+given, those of the process that is moved. Its holder goes through the tasks a few at a
+time and lets others run in between; a fork or an exec that it keeps out sleeps. An exit
+never waits: the holder takes the task out of its cgroup before it lets go, and until then
+nothing new gets the task's id. The lock is not taken in an interrupt, a page fault or a
+signal's delivery. Permissions are asked before it is taken, and again if the task has
 been moved since. `post_fork` binds a new task to the CPUs, the memory nodes and
 the freezer of its cgroup under the same lock. `install_exiting_hook` tells which
 processes and threads have exited and are not reaped: a write that names one
@@ -2390,7 +2460,11 @@ descriptor still shows it: a move into it and a `mkdir` in it are `ENODEV`. A
 `EAGAIN` (`cgroup_check_hierarchy_limits`). A move that
 fails leaves the task charged where it was. No controller refuses a move, as in
 Linux: `pids.current` may pass `pids.max` that way. Moving a task that exits
-meanwhile is `ESRCH`.
+meanwhile is `ESRCH`. So is, in every pid namespace, a number that no process
+has; `0` is the writer itself, and what no pid can be is `EINVAL`. `cgroup.freeze`,
+`cgroup.kill`, `cgroup.pressure` and the two `cgroup.max` files take a number as
+`kstrtoint` reads it and are `ERANGE` for one they have no meaning for. A file of a
+removed cgroup that is still open is `ENODEV`.
 
 A `cgroup2` mount made in a cgroup namespace (`CgroupFs::for_mounter`) starts
 at the namespace's root; `CgroupFs::new` is the whole hierarchy. Which cgroup
@@ -2408,8 +2482,10 @@ opened inside a cgroup namespace gets `EPERM` for a write to any of its namespac
 root's files but `cgroup.procs`, `cgroup.threads`, `cgroup.subtree_control`,
 `memory.oom.group` and `memory.reclaim`, and `ENOENT` moving a process whose
 source or destination cgroup is outside its namespace. `favordynmods` and
-`memory_recursiveprot` are recorded and shown only (no move waits for a grace
-period; `memory.min`/`memory.low` are not enforced). `/sys/kernel/cgroup/delegate` and
+`memory_recursiveprot` are recorded and shown only (`cgroup_threadgroup_rwsem` is
+one lock, as in Linux v6.17, and no move waits for a grace
+period; `memory.min`/`memory.low` are not enforced). `cgroup_favordynmods=` on the
+kernel command line sets `favordynmods` for every mount. `/sys/kernel/cgroup/delegate` and
 `features` list the delegatable files and the accepted options.
 
 A new cgroup's directory and interface files belong to who made it
@@ -2451,28 +2527,49 @@ waits for reclaim outside the lock, and is `ENOMEM` once there is none.
 `fallocate` and hole punching take any range in such steps; a `fallocate` that
 fails or is killed takes back what it added.
 
-What the memory controller charges by itself is user memory only, as in Linux
-without `__GFP_ACCOUNT`: anonymous pages, page-cache folios a task brings in, and
+The memory controller charges user memory by itself: anonymous pages, page-cache
+folios a task brings in, and
 tmpfs/shmem pages, charged to the memory cgroup of the task that allocates
-them. Kernel memory — the heap, page tables, driver and filesystem buffers —
-is charged to no cgroup when it is allocated, so no kernel allocation can be
-refused by a cgroup limit. The owner of an object that a task has the kernel
-make may charge it (`narf_memory::KernelCharge`: perf events, queued AF_UNIX
+them. Kernel memory — the heap, driver and filesystem buffers —
+is charged to no cgroup when it is allocated, as in Linux without
+`__GFP_ACCOUNT`, so no kernel allocation can be
+refused by a cgroup limit. What a task has the kernel make for it is charged by who
+makes it (`narf_memory::kmem`): kernel stacks, page tables and the pages of a pipe in
+whole pages, and objects by bytes with a `narf_memory::KernelCharge` in them (tasks,
+address spaces and mappings, open files and descriptor tables, inodes and dentries,
+credentials, namespaces, mounts and contexts of `fsopen`, pipes and their arrays of buffers, queued signals, POSIX
+timers, inotify and fanotify marks, and their events for the cgroup of the watcher, semaphores,
+message queues and their messages, shared memory segments, perf events, queued AF_UNIX
 messages, BPF maps and programs, a running netlink dump, the UMEM of an XDP
-socket, sockets, epoll watches, and what the network keeps); that is `kernel` in
-`memory.stat`. Every memory cgroup has a
+socket, sockets, epoll watches, and what the network keeps). All that is `kernel` in
+`memory.stat`, which tells it apart as `kernel_stack`, `pagetables`, `percpu`,
+`vmalloc`, `slab_reclaimable` and `slab_unreclaimable`; `memory.numa_stat` has all of
+these but `percpu` by node. What `/dev/kvm` makes for a task is charged to its cgroup
+too: the pages that a vCPU runs with, of which the page tables of the guest are
+`sec_pagetables`, the pages it shares with the VMM, the VM and vCPU themselves, and the lists of the pages of
+a memory slot. Room
+for the pages of a vCPU is made before the lock of the VM is taken; without it
+`KVM_CREATE_VCPU` is `ENOMEM`. The tables of an IOMMU map memory for drivers and are charged
+to nobody, as with the DMA API of Linux; `SecPageTables` of `/proc/meminfo` has both.
+`slab_reclaimable` has the cached names and what a filesystem makes of an inode for
+them (`FileOps::inode_is_charged` is true where the filesystem pays for the inode itself,
+as tmpfs does, whose inodes are unreclaimable, and `ENOSPC` without room). Reclaim in a cgroup lets go of the names
+charged there that nobody uses. A `fork` whose kernel stack or page tables
+find no room below `memory.max` is `ENOMEM`; a page fault past it gets no page table,
+waits for room and is tried again. Every memory cgroup has a
 `MemcgId` (Linux `mem_cgroup_id`, 1..=65535); the allocator records it on each
 charged frame, and the frame's
 final free uncharges that cgroup and its ancestors, never whichever task is
 running at the time. `memory.current` therefore equals the user memory and the
-charged objects that a cgroup's tasks allocated and still hold. A cgroup removed (rmdir, or `memory`
+charged objects that a cgroup's tasks allocated and still hold, in whole pages, and up to
+64 pages for each CPU that charges memory of the kernel for it (`MEMCG_CHARGE_BATCH`),
+which it gives back at a limit. A cgroup removed (rmdir, or `memory`
 disabled in its parent's `subtree_control`) while pages are charged to it goes
 offline but keeps its id and counters until `memory.current` and
 `memory.swap.current` reach 0, so
 late uncharges reach it and its ancestors exactly as the charges did; the id
 is then released. (Linux reparents the dying cgroup's objcg; ancestor counters
-come out the same.) The older pid-keyed charge/uncharge pair remains for BPF
-maps and zswap payloads, which charge and uncharge from their owner's context.
+come out the same.)
 
 The memory-controller charge hook is nonblocking in every allocation
 context: its caller may hold an IRQ-safe lock that reclaim or the OOM killer
@@ -2480,9 +2577,9 @@ needs. Hierarchical counters use atomic reservation with rollback, so concurrent
 charges cannot individually pass a stale max check and overrun the limit.
 
 Breaching `memory.max` bumps the `max` event and refuses the charge. For a user
-page, kswapd then reclaims from the cgroup that refused it and those below it
-(`narf_memory::memcg`), while the faulting task waits and then retries
-(`ReservePressure`). When several rounds in a row free nothing, a memory-cgroup
+page, the task then reclaims from the cgroup that refused it and those below it
+(`narf_memory::memcg`) and retries (`ReservePressure`). If that frees nothing or
+others take it, kswapd does so while the task waits. When several rounds in a row free nothing, a memory-cgroup
 OOM (Linux `mem_cgroup_out_of_memory`) runs in the OOM reaper: it kills one
 process of the cgroup's subtree chosen by the OOM policy, or, if none is
 eligible, the task whose charge was refused, and bumps `oom`/`oom_kill`. A
@@ -2498,8 +2595,13 @@ Crossing `memory.high` commits the charge, bumps `high` and requests reclaim fro
 the cgroup; the faulting task waits for one cycle of it. Writing `memory.max` or
 `memory.high` below the usage reclaims before the write returns, and
 `memory.max` kills when that is not enough. `memory.reclaim` takes a size and an
-optional `swappiness=`, and is `EAGAIN` when less could be reclaimed
-(`FsError::TryAgain`, which never waits).
+optional `swappiness=` (0 to 200, or `max` for anonymous memory alone), and is
+`EAGAIN` when less could be reclaimed
+(`FsError::TryAgain`, which never waits). The pages that reclaim looked at and took
+count in `memory.stat` of the cgroup they were charged to and of its ancestors, by
+who reclaimed: `pgscan_*` and `pgsteal_*` with `kswapd`, `direct` for a task that
+needed memory or lowered a limit, and `proactive` for `memory.reclaim`. Shared memory
+is `unevictable` there, as it has no swap, and so are locked pages.
 
 Reclaim swaps out private anonymous pages and drops clean, unmapped page cache,
 by the cgroup recorded on each page. Pages shared after a fork, tmpfs pages, and
@@ -2511,8 +2613,8 @@ A swapped page counts in `memory.swap.current` of the cgroup its frame was
 charged to, and of the ancestors, until its slot is freed. `memory.swap.max`
 keeps what does not fit in memory and counts it as `max` and `fail` in
 `memory.swap.events`; going over `memory.swap.high` counts as `high`. A removed
-cgroup keeps its id until its swapped pages are gone too. zswap is not
-accounted. Limits take a `K`, `M`, `G` or `T` suffix.
+cgroup keeps its id until its swapped pages are gone too. No swap area is put
+behind zswap, so its rows are 0. Limits take a `K`, `M`, `G` or `T` suffix.
 
 `/proc/numastat` exposes live per-node allocation events supplied by
 `memory/`: hit, miss, foreign, interleave-hit, local, and other counters.
@@ -2520,8 +2622,8 @@ accounted. Limits take a `K`, `M`, `G` or `T` suffix.
 huge-page region's effective policy, resident base-page equivalents grouped
 by SRAT node, and actual translation-leaf size.
 `/sys/devices/system/node/nodeN/{meminfo,numastat,vmstat}` exposes stable
-managed totals, live free/used pages, and the corresponding node-local
-event counters. Each node directory exposes Linux-compatible `cpuM` symlinks,
+managed totals, live free/used pages, what the pages are used for, and the
+corresponding node-local event counters. Each node directory exposes Linux-compatible `cpuM` symlinks,
 with reciprocal `cpuM/nodeN` links under `/sys/devices/system/cpu`; consumers
 such as `perf stat --per-node` use the symlink type and name to construct the
 CPU-to-node aggregation map. If firmware supplies no CPU-affinity table and
@@ -2536,13 +2638,84 @@ bandwidth coordinates exist. Writing `nodeN` selects manual mode.
 `/sys/kernel/notes` is a binary sysfs attribute containing the exact
 linker-retained GNU build-ID note for the running NARF kernel. Linux perf
 uses this note to identify kernel samples in persisted `perf.data`.
-`/proc/buddyinfo` reports live per-order free-block counts, while
-`/proc/zoneinfo` has the zones `DMA32` and `Normal` of each node with their
-managed totals, free pages and shares of the watermarks, and live NUMA events.
-The page-cache counters (`nr_file_pages`, `nr_dirty`, `nr_writeback`,
-`nr_mapped`) are kept for each node there, in `nodeN/vmstat` and in
-`nodeN/meminfo`. The page cache has one CLOCK ring for each node, and reclaim
-for a node takes the pages that lie on it alone.
+`/proc/buddyinfo` reports live per-order free-block counts, and `/proc/pagetypeinfo` those of
+each migratetype and how many page blocks are of each type; both have a line for each zone
+that has memory, and none for one without. `/proc/meminfo` ends as on x86 with `DirectMap4k`,
+`DirectMap2M` and `DirectMap1G`: the memory that the direct map has in pages of that size, read
+from its tables (aarch64 has no such lines). There is no `HardwareCorrupted`, as without
+`CONFIG_MEMORY_FAILURE`.
+`/proc/zoneinfo` has the zones `DMA32`, `Normal` and `Movable` (which has no memory)
+of each node as `zoneinfo_show_print` of Linux v7.4 writes them: the counters of the node
+with its first zone that has memory, free, spanned, present and managed pages, the node's
+shares of the watermarks, the counters of the zone, its NUMA events, and the cache of each
+CPU with its bounds. `/proc/vmstat` has the names and the order of `vmstat_text`
+(`filesystem/src/procfs/vmstat.rs` names the configuration), then `nr_unstable` and two
+counters of narf; `nodeN/vmstat` has the part up to `enum node_stat_item`.
+What programs, files and mlock(2) have counts by zone too, and so do the pages with what
+swap and zram disks have compressed (`nr_zspages`). A block counts once in the NUMA
+events, and with all its pages in `pgalloc_*` and `pgfree`. `pgscan_*`, `pgsteal_*` and
+`nr_vmscan_write` are counted by node.
+`show_mem::show_mem(out, nodes, lowmem)` writes the same numbers in the lines of Linux's
+`__show_mem`, for the kernel log when memory has run out, and `show_mem::show_stack(out)`
+the call chain of the caller by name. `show_mem::show_slab_if_large(out)` adds what the
+kernel heap holds, by the size of its objects, if more of it is unreclaimable than programs
+and files have (`dump_unreclaimable_slab`). None allocates. `show_mem::note_present()` is
+called at boot, while the size of the zones can still be found out.
+The counters of `enum node_stat_item` are kept for each node: file pages (shared
+memory among them), dirty, written and mapped ones, anonymous memory, shared
+memory, reclaimable and unreclaimable slab, kernel stacks (`nr_kernel_stack` in
+KiB), page tables, those of guests and of the IOMMU, and hugetlb pages.
+`nr_mlock` is counted when a file asks for it, at most once a second: each page that
+some mapping has locked, once. Those of them that are no shared memory, and all shared
+memory (every tmpfs is `noswap`), are `nr_unevictable`; the rest of the anonymous
+memory and of the page cache is active or inactive: active is what was used again after
+its first use, by a hit in the page cache (hits in a row on one folio are one) or by the
+accessed bit of an anonymous page in two passes of reclaim one after the other, until
+reclaim meets it while inactive ones are few (`inactive_is_low`), or in a pass for a
+memory cgroup. `memory.stat` and `memory.numa_stat` have the active and inactive ones of
+a cgroup and those below it (`MemcgOps::count_active`), and `file_mapped`, `file_dirty`,
+`file_writeback` and `swapcached` (`MemcgOps::count_file_use`). `anon` is without the pages
+that only the swap cache has. Its locked pages are `unevictable`
+there and on neither other list; they are counted when the file is read, if any page was
+locked in the last second. `hugetlb` is in `memory.numa_stat`
+alone, since there is no `memory_hugetlb_accounting`. `pgactivate`, `pgdeactivate` and
+`pgrefill` count that (`memory/src/active.rs`). A page that comes back soon after reclaim
+took it is active at once: `workingset_refault_*`, `workingset_activate_*` and
+`workingset_restore_*` (`memory/src/workingset.rs`). A page of a file that a write makes
+is none that came back (`FileMapping::get_or_fill_to_write`, `PageFills::for_write`,
+`filemap_add_folio`). `workingset_nodes` and
+`workingset_nodereclaim` are 0: there are no tree nodes for such pages. `memory.stat`
+counts all these events for a cgroup and those below it, with `pswpin` and `pswpout`, and
+`pglazyfree` and `pglazyfreed` for pages given up with `MADV_FREE`, in
+the order of `memory_stats[]` and `memcg_vm_event_stat[]`, and `memory.numa_stat` those
+that `enum node_stat_item` has (`MemcgOps::count_event`). `pgfault` and `pgmajfault` count
+for the cgroup that the process is in, and those above it (`MemcgOps::count_task_event`,
+`count_memcg_event_mm`).
+`/proc/zoneinfo`, `nodeN/vmstat` and `nodeN/meminfo` have them of the node,
+`/proc/vmstat` and `/proc/meminfo` of all (`filesystem/src/node_stat.rs`).
+Reclaimable slab is what the caches in the kernel heap could give back.
+`MemAvailable` is `si_mem_available`: free pages, and page cache and reclaimable
+slab but for a part of them, above what the kernel keeps. The page cache has one CLOCK ring for each node, and reclaim
+for a node takes the pages that lie on it alone. A write of a size, and `swappiness=`
+as in `memory.reclaim`, to `nodeN/reclaim` reclaims that much there
+(`filesystem/src/proactive_reclaim.rs`); every failure is `EAGAIN`.
+`/proc/vmstat` has the events of reclaim (`narf_memory::vmstat::VmEvent`) by Linux's
+names: `allocstall_*`, `pgscan_*`, `pgsteal_*`, `zone_reclaim_*`, `slabs_scanned`,
+`pageoutrun`, `drop_pagecache`, `drop_slab` and `oom_kill`, and what pages went through:
+`pgpgin`, `pgpgout`, `pswpin`, `pswpout`, `nrswpin`, `nrswpout`, `swap_ra`, `pgmigrate_*`,
+`compact_stall`, `compact_fail`, `compact_success` and `balloon_*`. `vm.drop_caches` tells the
+pages of files (1) from the kernel's caches (2). Further: `nr_vmscan_immediate_reclaim`,
+dirty pages of files that reclaim met; `swap_ra_hit`, pages read ahead from swap that
+a fault then finds in the swap cache; `nr_swapcached`, all that are in it, which
+`nr_file_pages` counts too and `Cached` does not; `ksm_swpin_copy`, `cow_ksm` and
+`pgreuse`; `pglazyfree` and `pglazyfreed`; `compact_migrate_scanned`,
+`compact_free_scanned` and `compact_isolated`; `unevictable_pgs_*` for pages of locked
+mappings, and for those of shared memory, which has no swap and so is never evictable;
+`kswapd_low_wmark_hit_quickly` and `kswapd_high_wmark_hit_quickly`, sleeps of kswapd that
+were none; `direct_map_level2_splits` and `direct_map_level3_splits`, pages of the direct
+map on x86_64 that got tables in their place (none is put together again); and by node
+`nr_foll_pin_acquired` and `nr_foll_pin_released`, pins of pages of programs. `thp_*` are
+0: there are no transparent huge pages.
 
 ### 3.3.3 Probed-UART ttys (`/dev/ttyS<N>`, N >= 1)
 
@@ -3814,9 +3987,9 @@ securityfs and mqueue. Advisory locks and `write_count` go by it.
   `mapped_pages()` counts all mapped ones.
 - Lock order / reclaim: the cache lock is an `IrqSafeSpinLock` never held
   across `.await` or while waking; allocation under it relies on
-  `narf_memory::reclaim::GLOBAL_ALLOC_RUNS_SHRINKERS == false`, which the
+  `narf_memory::reclaim::GLOBAL_ALLOC_SHRINKS_UNDER_SPINLOCK == false`, which the
   page cache `const`-asserts and memory's
-  `smoke_global_alloc_failure_has_no_inline_reclaim_or_retry` pins. The
+  `smoke_heap_reclaims_nothing_under_a_spinlock` pins. The
   shrinker entry points (`shrink`, `reclaimable`) only `try_lock` the cache,
   so reclaim can never deadlock against it. Eviction unlinks a folio under
   the cache lock but drops it outside — an evicted folio is solely
@@ -3841,7 +4014,8 @@ securityfs and mqueue. Advisory locks and `write_count` go by it.
 - Opt-out: `MountOpts { direct: true }` bypasses the cache for that
   mount — useful for virtiofs-backed host passthrough where the host
   already caches.
-- Cache eviction: LRU-ish with a "recently used" second chance;
+- Cache eviction: LRU-ish with a "recently used" second chance, and one more
+  for a folio that is active (`narf_memory::active`);
   explicit pressure hook from `memory/`.
 
 ### 3.7a Writeback (buffered writes)
@@ -4489,6 +4663,8 @@ caller can distinguish policy exhaustion from exhausted backing storage.
 `FsError::FileTooLarge` is a size past what the filesystem can represent
 (`s_maxbytes`: `inode_newsize_ok`, `ext4_insert_range`) and maps to Linux
 `EFBIG`, distinct from a malformed range (`InvalidData`/`EINVAL`).
+`FsError::MessageTooLong` is a message that a device cannot pass on in one piece
+and maps to Linux `EMSGSIZE`.
 `FsError::ArgumentListTooLong` is a well-formed caller-supplied list or record
 longer than the interface accepts and maps to Linux `E2BIG` (7 on every
 architecture, `include/uapi/asm-generic/errno-base.h`) — for example an Xe
@@ -5087,6 +5263,22 @@ mounted it (`SysFs::new`, `install_mounter_net_ns`; `SysFs::of_net_ns` for a giv
 one). The functions of `Kobject` see it as the initial namespace does. A device that
 moves is removed from the old namespace and added to the new one, with the queues'
 settings as they were.
+Each directory `queues/rx-<n>` and `queues/tx-<n>` has a uevent when it comes, before
+that of a new device, and when it goes, the last one first and before that of the
+device, with `SUBSYSTEM=queues` and no other variables (`net_queues`;
+`net_rx_queue_update_kobjects`, `netdev_queue_update_kobjects`). A device that is renamed
+or moved has none for its queues. Before the first reader such an event takes a number
+and is not kept (`uevent::emit_if_read`), so the queues of a device cannot push the
+events that wait for udevd out of the ring.
+`carrier`, `mtu`, `netdev_group`, `ifalias`, `tx_queue_len`, `gro_flush_timeout`,
+`napi_defer_hard_irqs`, `proto_down`, `threaded` and `flags` of a device are 0644:
+what is written goes to the function that
+`sysfs::net_attrs::install_store(fn(&str, &str, &[u8]) -> Result<(), i32>)` has set,
+with the key of the device and the name of the file, and its errno is the writer's.
+`carrier`, `speed`, `duplex`, `dormant` and `testing` are `EINVAL` while the device is
+down, and `name_assign_type` while nobody knows who named it (`net-sysfs.c`). `speed` and
+`duplex` come from the function that `net_attrs::install_link_settings` has set and are
+`EINVAL` also for a device whose driver has no link settings.
 `uevent::UeventReader::set_scope(UeventScope)` says which events a reader gets, by
 the network namespace of its socket: `Initial` and `Namespace`, for one that the
 initial user namespace owns, those of its network devices and of everything that has
@@ -5100,19 +5292,30 @@ told of a loss. `install_net_device_hook(fn(&str) -> Option<NetIfaceInfo>)` tell
 device by its key, and `install_net_iflink_hook(fn(&str) -> Option<u32>)` of the
 number that `iflink` shows. `bonding_masters` is an attribute that every namespace has for
 itself: its functions get the namespace of the sysfs that the file is in.
+What a program writes to a `uevent` file is an action, and after it a UUID, and after
+that `KEY=value` pairs of letters and digits, as `kobject_synth_uevent` has it: the
+event gets `SYNTH_UUID` (0 without one) and `SYNTH_ARG_KEY`, and anything else is
+`EINVAL` and sends nothing. The log then has `synth uevent: <devpath>: ` and what was
+wrong, and for the file of a device also `<driver, bus or class> <name>: uevent: failed
+to send synthetic uevent: -22`, each at most ten times in five seconds. `uevent::send(net_ns, message, others, creds) -> bool` gives
+the listeners of a namespace the uevent of a program, with the next `SEQNUM` behind it;
+`UeventEnv::sent` has its bytes and the ids of the sender. It is refused if it takes
+more than 2048 bytes with the `others` of its datagram.
 Each device carries Linux's net-sysfs attributes —
 `ifindex` (the rtnetlink ifindex udev keys its database on), `iflink` (the lower
 device's number in its own network namespace, else the device's own; read live),
-`type` (`ARPHRD_ETHER`/`ARPHRD_LOOPBACK`), `addr_len`, `dev_id`, `address`,
-`broadcast`, `operstate` (`unknown` for `lo`), `mtu`, `flags` (`dev->flags`,
+`type` (`NetIfaceInfo::arphrd`), `addr_len`, `dev_id`, `address` and `broadcast` (as
+long as `addr_len` says), `operstate` (`unknown` for `lo`), `mtu`, `flags` (`dev->flags`,
 never the volatile `IFF_RUNNING`; `IFF_PROMISC`/`IFF_ALLMULTI` while the
-snapshot's `NetIfaceInfo::promisc`/`allmulti` report a non-zero
+snapshot's `NetIfaceInfo::flags` report a non-zero
 `dev->promiscuity`/`dev->allmulti`), a writable `uevent` with `INTERFACE` and
 `IFINDEX` — and the `subsystem` link; `mtu`, `operstate` and `flags` read live
 state. The remaining standard `net_class_attrs` identity/state files and the
 complete `statistics/` group read the central interface registry's live
 metadata and counters; no compatibility-only speed, duplex, carrier, or
-zero-filled statistics snapshot is synthesized. Once the network stack's
+zero-filled statistics snapshot is synthesized.
+`sysfs::install_net_dev_attrs(NetDevAttrHooks { tun_attr })` gives a tun or tap device
+`tun_flags`, `owner` and `group`. Once the network stack's
 `sysfs::install_net_rx_queue_hooks(NetRxQueueHooks { count, show, store,
 added })` is installed (which re-publishes every device), each device also
 has `queues/rx-<n>/rps_cpus` and `rps_flow_cnt` for `n < count(dev)` (Linux
@@ -5127,14 +5330,29 @@ interfaces have no `dev_t` and therefore no per-interface devfs node (Linux
 also controls them through sockets, ioctl, and rtnetlink). `/dev/net/tun`
 (`devfs_misc::DevTun`, mode 0666) makes a file per open, which keeps the
 opener's network namespace (`IoctlContext::net_ns`). The device core is reached
-through `install_tun_hooks(TunHooks { set_iff, detach, name, read, write,
-set_persist, set_owner_group, readable })`: `set_iff(name, flags,
-&TunIffCaller { net_ns_id, net_admin, euid, in_egroup }) -> (id, name)` decides
+through `install_tun_hooks(TunHooks { set_iff, detach, name, flags, features,
+set_tx_filter, attach_filter, detach_filter, get_filter, set_ebpf, read,
+write_layout, write, max_write, set_persist, set_owner_group, poll, set_queue,
+set_carrier, set_offload, get_vnet, set_vnet, set_link, set_debug, get_sndbuf,
+set_sndbuf, get_hwaddr, set_hwaddr, net_ns })`
+(`narf_userspace::tun_dev::hooks`): `set_iff(name, flags, &TunIffCaller {
+net_ns_id, net_admin, init_net_admin, euid, in_egroup, ifindex, fasync })
+-> (id, name)` decides
 who may create or attach (net spec, "TUN/TAP devices"), and the file uses the
 device by that id until its last close calls `detach(id)`. A file without a
-device answers EBADFD, a second `TUNSETIFF` EEXIST; `TUNSETOWNER` and
+device answers EBADFD, a second `TUNSETIFF` EEXIST unless the first device was
+deleted; `TUNSETOWNER` and
 `TUNSETGROUP` take ids of the caller's user namespace (`make_kuid`, EINVAL
-without a mapping).
+without a mapping). Each read and write is one packet (`message_ops`), EMSGSIZE
+past `max_write`; the caller's memory is copied outside the drivers' domain, in
+which the hooks run. The bytes of a long virtio header that mean nothing are not
+copied in, and are zero on the way out. `SIOCGSKNS` and `TUNGETDEVNETNS` install a
+descriptor of the network namespace of the file and of its device
+(`IoctlContext::{net_ns_by_id, install_net_ns}`) for a caller with CAP_NET_ADMIN
+over it. `poll` is `POLLERR` without a device, and `POLLOUT` while the device is up
+and half of the file's send buffer is free. `O_ASYNC` works before `TUNSETIFF` too,
+and makes the caller's process the owner of a file that has none
+(`FileOps::fasync_sets_owner`, `__f_setown`). `fdinfo` has the device's name.
 The bounded boot udev replay begins at the first completed late device
 projection and never advances past already-queued ADD events when another
 projection completes. This lets independently registered DRM and block
@@ -5297,16 +5515,19 @@ Renderers receive the selected network table ID, including zero for the
 initial namespace. Reads at offset zero refresh the table. Short reads
 at subsequent offsets continue the same snapshot.
 A `net.*` sysctl with a value for each network namespace is bound the same way
-when a lookup finds it. `ProcFile::owners` names its owner, and
-`FileOps::grants_owner_mode` gives open(2) and access(2) by a task that
-administers the namespace the owner's mode bits (`net_ctl_permissions`).
+when a lookup finds it.
 `ProcFile::write_at` tells a file at which offset it is written.
 The raw IPv4 and IPv6 tables enumerate raw IP sockets with their creator UID,
 inode and IP protocol in the local port column. The multicast tables show
 interface indices, group addresses and device membership counts for the
-selected namespace, including implicit all-hosts and all-nodes groups, and in `igmp6`
-the solicited-node groups of the addresses and those of all routers. `mcfilter6` has its
-heading alone.
+selected namespace, including implicit all-hosts and all-nodes groups. `igmp6` lists
+those of each device from the newest on, the solicited-node groups of the addresses and
+those of all routers among them, with their `MAF_*` flags and the time until the next
+report; `mcfilter6` has the sources that sockets want or exclude there, and `anycast6`
+the anycast addresses with their users (`install_ipv6_groups`). `igmp` and `mcfilter`
+are the like for IPv4, with the version of IGMP that each device speaks
+(`install_ipv4_groups`). `/proc/sys/net/ipv4/igmp_link_local_mcast_reports`,
+`igmp_max_memberships`, `igmp_max_msf` and `igmp_qrv` belong to the namespace.
 
 `/proc/net/tcp` rows follow Linux `get_tcp4_sock` column order through the
 congestion-window and slow-start-threshold tail, and `/proc/net/tcp6` rows are the
@@ -5343,7 +5564,8 @@ does not count. It consumes the namespace-scoped SNMP snapshot and leaves unavai
 extended statistics at zero. `/proc/net/snmp6` and `/proc/net/dev_snmp6/<dev>` use
 Linux's one-counter-per-line format; `procfs::net::install_snmp6(fn(ns,
 Option<device>) -> String)` installs what they show. A program sees in `dev_snmp6` the
-devices of its network namespace, by their names there.
+devices of its network namespace, by their names there. `/proc/net/ip6_flowlabel` lists
+the flow labels that programs hold in the namespace.
 The supported surface and known partial projections are tracked in
 `filesystem/PROCFS_LINUX_COMPAT_AUDIT.md`.
 
@@ -5375,6 +5597,9 @@ demotes (1 GiB) adds `demote_size` (`"2048kB\n"`) and write-only `demote`.
 the 2 MiB hstate, and `/proc/meminfo` carries `HugePages_*`, `Hugepagesize`
 and `Hugetlb` in `hugetlb_report_meminfo`'s layout.
 
+`/sys/kernel/mm/swap/vma_ra_enabled` (`sysfs::mm_swap`) and `vm.page-cluster` say what is
+read ahead from swap, and how much (`narf_memory::swap_cache`).
+
 `/sys/kernel/mm/ksm/` (`sysfs::ksm`, `mm/ksm.c` `ksm_attrs`) projects
 `narf_memory::ksm`: the counters (`pages_shared`, `pages_sharing`,
 `pages_unshared`, `pages_volatile`, `pages_scanned`, `pages_skipped`,
@@ -5382,8 +5607,10 @@ and `Hugetlb` in `hugetlb_report_meminfo`'s layout.
 `general_profit`) and the tunables, validated as Linux does (`run` 0..=2,
 `max_page_sharing` >= 2 and `merge_across_nodes` refused with `EBUSY` while
 pages are shared, `advisor_mode` owning `pages_to_scan`). Writing 1 to `run`
-starts ksmd, a kernel task that scans `pages_to_scan` pages per
-`sleep_millisecs`; 2 unshares every KSM page. `/proc/<pid>/ksm_stat` and
+starts ksmd, a kernel task of nice value 5 that scans `pages_to_scan` pages per
+`sleep_millisecs`, a change of which it notices at once; 2 unshares every KSM
+page. A number that does not fit is `ERANGE` for `max_page_sharing` and
+`merge_across_nodes`, and `EINVAL` for the others. `/proc/<pid>/ksm_stat` and
 `ksm_merging_pages` (0400, tgid directories only) report the task's mm.
 
 On x86 with MCA, `/sys/devices/system/machinecheck/machinecheck<N>/` (one
@@ -5632,23 +5859,45 @@ coverage are recorded in
 
 ### 3.12a Network sysctls
 
-`procfs::sys_net` serves `/proc/sys/net`. The keys below `conf/<device>/` are a
-device's, and those that the socket layer registers for itself
-(`net/core/rps_default_mask`, `net/core/somaxconn`, `net/ipv4/ping_group_range`,
+`procfs::sys_net` serves `/proc/sys/net`. Those that the socket layer registers for itself
+(`rps_default_mask`, `somaxconn`, `optmem_max`, `txrehash`, `txq_reselection_ms`,
+`tstamp_allow_data` and `bypass_prot_mem` of `net/core`, `net/unix/max_dgram_qlen`,
+`net/ipv4/ping_group_range`,
 `net/ipv4/tcp_*` but `tcp_mem` and `tcp_max_orphans`,
-`net/vsock/child_ns_mode`) are its reader's network
-namespace's; the others hold for the machine, where Linux has them once for each
-network namespace. `net/ipv6/conf` is that of the namespace whose task opens a file:
-its `all`, `default` and `lo` too, which a new namespace starts with as
-`net/core/devconf_inherit_init_net` says, and which its root may write
-(`narf_lib::sysctl::ipv6`). Of the rest the initial namespace may write everything,
-another one the keys of its own devices (`lo`'s are shared). Any other write is `EPERM`, and one to a
+`ip_default_ttl`, `ip_no_pmtu_disc` and `route/{min_pmtu,mtu_expires,min_adv_mss}` of `net/ipv4`,
+`net/ipv6/bindv6only`, `net/vsock/child_ns_mode`) are its reader's network
+namespace's. `net/ipv4/conf`, `net/ipv4/neigh`, `net/ipv4/ip_forward`, `net/ipv4/{igmp,icmp}_*`,
+`net/ipv4/fwmark_reflect`, `net/ipv4/route/flush` and `net/ipv6` are those of the
+namespace whose task opens a file, and its root may write them: `conf`
+(`narf_lib::sysctl::{ipv4_conf, ipv6}`) with `all`, `default` and `lo`, which a new
+namespace starts with as `net/core/devconf_inherit_init_net` says, `ipv4/neigh` and
+`ipv6/neigh` (`narf_lib::sysctl::{neigh4, neigh6}`), whose `default`, with `gc_*`, starts
+with that of the initial one unless `net/core/neigh_inherit_init_net` is 0, and the values
+of the namespace (`narf_lib::sysctl::ipv6_net`), of which those of `ipv6/route` are for
+namespaces of the host's users. The others hold for the machine, where Linux has them
+once for each network namespace, and only the initial namespace writes them. Any other
+write is `EPERM`, and one to a
 device that is gone is `ENOENT`; reads are not restricted. `conf` has the
 directories of the devices of the reader's namespace, `all`, `default` and `lo`
 only: `install_device_names(DeviceNames { net, key, shown })` tells the namespace of a
 device, its key from its name, and its name from its key. A
 device's file in `/proc/net/bonding`, `/proc/net/vlan` and `/proc/net/dev_snmp6` is in that of its
 namespace only (`ProcFile::net_ns_id`).
+The numbers of `net/ipv4/conf` and `net/ipv6` are read as `proc_get_long` reads them, in
+base 16 or 8 too, up to white space; a time in seconds has to fit an int in jiffies (HZ
+1000).
+
+All that is below `/proc/sys/net` belongs to root of the user namespace that owns the
+reader's network namespace, and `CAP_NET_ADMIN` over that one gives the owner's mode
+bits (`net_owner::caller_administers`). For every other caller, and for all other
+sysctls, the owner's bits of the mode are those of the host's root and the group's
+those of its group, by the effective ids (`test_perm`,
+`procfs::sys::install_callers_bits`); no `CAP_DAC_OVERRIDE` counts.
+`FileOps::permission` answers open(2) and access(2) so in place of the mode
+(`EACCES`), and each read and write asks again of whoever calls (`EPERM`, `ENOENT`
+once the namespace has ended). A key stays with the network namespace
+that it was opened in, whether it is that one's or holds for the machine, and a device's
+is `ENOENT` once the device is in another. `chmod` and `chown` of a sysctl are `EPERM`.
 
 ### 3.13 Pid sysctls
 
@@ -6098,8 +6347,11 @@ longer needs it. The write policy for disks (`narf.disks=`) does not apply.
 
 LZ4 is the only `comp_algorithm`; any other is `EINVAL`, as for one that a Linux
 kernel was built without. There is no writeback (`CONFIG_ZRAM_WRITEBACK`), no
-recompression (`CONFIG_ZRAM_MULTI_COMP`) and no `block_state`. The pool has
-nothing to compact, so `compact` only checks that the device is configured.
+recompression (`CONFIG_ZRAM_MULTI_COMP`) and no `block_state`. The pool has the size
+classes of zsmalloc, with zspages of up to eight pages, so an object can go over the
+end of a page. `compact` moves the objects of nearly empty zspages into others and frees
+the pages (`zs_compact`), as reclaim does when memory is short; `mm_stat` has the
+pages that this freed in its seventh field.
 
 `sysfs::kobject_add_read_effect_attr` (crate-private) is for an attribute that
 does something when it is read, like `hot_add`: its callback runs once for a

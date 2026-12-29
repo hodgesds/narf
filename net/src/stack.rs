@@ -34,6 +34,8 @@ use narf_capabilities::{Cap, CapKind, CapType, Invoke, Write};
 
 use crate::bypass::xdp::XdpSocket;
 use crate::{Interface, NetIface};
+
+const ENOBUFS: i32 = 105;
 #[path = "stack_child.rs"]
 mod child;
 pub use child::retirement::ControlRetirement;
@@ -167,7 +169,7 @@ pub(crate) fn forget_kernel_admin(iface: &str) {
 pub struct AdminIpv4Route {
     pub dst: [u8; 4],
     pub prefix_len: u8,
-    pub gateway: Option<[u8; 4]>,
+    pub gateway: Option<crate::route::Gateway>,
     pub preferred_src: Option<[u8; 4]>,
     pub metric: u32,
     pub scope: crate::route::Scope,
@@ -193,7 +195,7 @@ impl AdminIpv4Route {
                 addr: crate::ipv4::Ipv4Addr(self.dst),
                 prefix_len: self.prefix_len,
             },
-            gateway: self.gateway.map(crate::ipv4::Ipv4Addr),
+            gateway: self.gateway,
             iface,
             src_hint: self.preferred_src.map(crate::ipv4::Ipv4Addr),
             metric: self.metric,
@@ -221,7 +223,7 @@ pub struct AdminIpv4RouteKey {
     pub kind: u8,
     pub tos: u8,
     pub metric: Option<u32>,
-    pub gateway: Option<[u8; 4]>,
+    pub gateway: Option<crate::route::Gateway>,
     pub protocol: u8,
     pub scope: Option<u8>,
     pub preferred_src: Option<[u8; 4]>,
@@ -241,7 +243,7 @@ impl AdminIpv4RouteKey {
         crate::route::RouteMatch {
             iface,
             metric: self.metric,
-            gateway: self.gateway.map(crate::ipv4::Ipv4Addr),
+            gateway: self.gateway,
             protocol: self.protocol,
             kind: self.kind,
             tos: self.tos,
@@ -365,12 +367,23 @@ impl AdminHandle {
     }
 
     pub fn set_link(&self, up: bool) -> Result<(), AdminError> {
+        if let Some(notice) = self.switch_link(up)? {
+            notice.tell();
+        }
+        Ok(())
+    }
+
+    /// `__dev_open` or `__dev_close`: [`Self::set_link`] without the link message and
+    /// the notifiers behind it, which are the caller's then.
+    pub(crate) fn switch_link(
+        &self,
+        up: bool,
+    ) -> Result<Option<crate::iface::admin::LinkNotice>, AdminError> {
         self.check_live()?;
-        // Loopback is synthetic rather than a legacy L3 interface. It is
-        // permanently up, so systemd's idempotent RTM_SETLINK(IFF_UP) is a
-        // successful no-op.
-        if self.iface_name == "lo" && up {
-            return Ok(());
+        // A `lo` that is not registered yet is up like one that is, and
+        // systemd's RTM_SETLINK(IFF_UP) has nothing to do.
+        if up && self.iface_name == "lo" && crate::iface::lookup("lo").is_none_or(|lo| lo.link_up) {
+            return Ok(None);
         }
         if up {
             // `__dev_open` for this handle, after its authority over the
@@ -415,11 +428,16 @@ impl AdminHandle {
                 e => AdminError::DeviceError(e),
             })?;
         }
-        crate::iface::admin::apply(self, crate::iface::admin::Change::Mtu(mtu))
+        crate::iface::admin::apply(self, crate::iface::admin::Change::Mtu(mtu)).map(|_| ())
     }
 
     pub fn set_mac(&self, mac: [u8; 6]) -> Result<(), AdminError> {
         self.check_live()?;
+        let dev_type = crate::iface::lookup(&self.iface_name).map(|dev| dev.dev_type);
+        if dev_type.is_some_and(|dev_type| !dev_type.has_header) {
+            // No `ndo_set_mac_address`: -EOPNOTSUPP.
+            return Err(AdminError::DeviceError(95));
+        }
         if mac[0] & 1 != 0 || mac == [0; 6] {
             return Err(AdminError::InvalidMac);
         }
@@ -432,7 +450,7 @@ impl AdminHandle {
                 e => AdminError::DeviceError(e),
             })?;
         }
-        crate::iface::admin::apply(self, crate::iface::admin::Change::Mac(mac))
+        crate::iface::admin::apply(self, crate::iface::admin::Change::Mac(mac)).map(|_| ())
     }
 
     pub fn add_ipv4(&self, addr: [u8; 4], prefix_len: u8) -> Result<(), AdminError> {
@@ -450,21 +468,13 @@ impl AdminHandle {
         prefix_len: u8,
         ifa_flags: u32,
     ) -> Result<(), AdminError> {
-        const IFA_F_NOPREFIXROUTE: u32 = 0x200;
         self.check_live()?;
         if prefix_len > 32 {
             return Err(AdminError::InvalidPrefix);
         }
         self.validate_ipv4(addr, |known| known.prefix_len == prefix_len)?;
         let memory = crate::ifaddr::addr_memory().map_err(AdminError::DeviceError)?;
-        crate::iface::add_peer_addr(
-            &self.iface_name,
-            addr,
-            peer,
-            prefix_len,
-            ifa_flags & IFA_F_NOPREFIXROUTE == 0,
-            memory,
-        );
+        crate::iface::add_peer_addr(&self.iface_name, addr, peer, prefix_len, ifa_flags, memory);
         crate::route::address_added(&self.iface_name);
         Ok(())
     }
@@ -496,8 +506,20 @@ impl AdminHandle {
         self.validate_ipv4(addr, |_| true)?;
         let dev = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
         let memory = crate::ifaddr::addr_memory().map_err(AdminError::DeviceError)?;
+        let before = crate::netlink_route::addr4::Snapshot::of(&dev);
         crate::iface::set_primary_ipv4(&dev, addr, prefix_len, memory);
         crate::route::address_added(&self.iface_name);
+        crate::netlink_route::addr4::replaced(&dev, &before);
+        Ok(())
+    }
+
+    /// `devinet_ioctl`, SIOCSIFADDR of 0.0.0.0: the first address of the device goes.
+    pub fn clear_primary_ipv4(&self, prefix_len: u8) -> Result<(), AdminError> {
+        let _rtnl = crate::rtnl::rtnl_lock();
+        let dev = crate::iface::lookup(&self.iface_name).ok_or(AdminError::NoIface)?;
+        let before = crate::netlink_route::addr4::Snapshot::of(&dev);
+        self.del_ipv4(dev.ipv4, prefix_len)?;
+        crate::netlink_route::addr4::replaced(&dev, &before);
         Ok(())
     }
 
@@ -525,20 +547,26 @@ impl AdminHandle {
         let Some(iface) = crate::iface::lookup(&self.iface_name) else {
             return Err(AdminError::NoIface);
         };
-        // `inet6addr_validator_chain`, for a new address: EADDRINUSE.
-        if !crate::ipv6::addrs::is_local_on_in(iface.net_ns_id, &self.iface_name, &addr)
-            && crate::ipvlan::addr6_busy(&self.iface_name, addr)
-        {
-            return Err(AdminError::DeviceError(98));
+        let (net_ns_id, name) = (iface.net_ns_id, self.iface_name.as_str());
+        // `ipv6_find_idev`: the groups are reported anew.
+        crate::ipv6::conf::may_have_addresses(net_ns_id, name).map_err(AdminError::DeviceError)?;
+        if iface.link_up {
+            crate::ipv6::mcast::up(net_ns_id, name);
         }
-        crate::ipv6::addrs::configure_in(
-            iface.net_ns_id,
-            &self.iface_name,
-            addr,
-            prefix_len,
-            config,
-        )
-        .map_err(AdminError::DeviceError)
+        let known = crate::ipv6::addrs::find_in(net_ns_id, &addr, Some(name)).is_some();
+        let add = || {
+            // `inet6addr_validator_chain`, for a new address: EADDRINUSE.
+            if !known && crate::ipvlan::addr6_busy(name, addr) {
+                return Err(98);
+            }
+            crate::ipv6::addrs::configure_in(net_ns_id, name, addr, prefix_len, config)
+        };
+        let added = if known {
+            add()
+        } else {
+            crate::ipv6::mcast::add_address(net_ns_id, name, &addr, config.flags, add)
+        };
+        added.map_err(AdminError::DeviceError)
     }
 
     pub fn del_ipv6(&self, addr: [u8; 16], prefix_len: u8) -> Result<(), AdminError> {
@@ -547,6 +575,9 @@ impl AdminHandle {
             return Err(AdminError::InvalidPrefix);
         }
         crate::ipv6::addrs::remove(&self.iface_name, &addr);
+        if let Some(iface) = crate::iface::lookup(&self.iface_name) {
+            crate::ipv6::mcast::end_address(iface.net_ns_id, &self.iface_name, &addr);
+        }
         Ok(())
     }
 
@@ -651,7 +682,13 @@ impl AdminHandle {
         ))
     }
 
-    pub fn set_ipv4_neighbor(&self, ip: [u8; 4], mac: [u8; 6]) -> Result<(), AdminError> {
+    /// `neigh_add` for IPv4: the neighbour `ip`, one that `lasts` until it is taken away.
+    pub fn set_ipv4_neighbor(
+        &self,
+        ip: [u8; 4],
+        mac: [u8; 6],
+        lasts: bool,
+    ) -> Result<(), AdminError> {
         self.check_live()?;
         if mac == [0; 6] || mac[0] & 1 != 0 {
             return Err(AdminError::InvalidMac);
@@ -659,7 +696,17 @@ impl AdminHandle {
         // `neigh_add` updates the device's entry in `arp_tbl`, the table the
         // stack resolves with, and releases what was queued on it.
         let net_ns_id = self.net_ns_id()?;
-        crate::arp_cache::insert(&self.iface_name, ip, mac);
+        if lasts {
+            crate::arp_cache::insert_permanent(&self.iface_name, ip, mac);
+        } else {
+            let old = crate::arp_cache::get_entry(&self.iface_name, ip);
+            if old.is_some_and(|old| old.is_permanent()) {
+                crate::arp_cache::remove(&self.iface_name, ip);
+            }
+            if !crate::arp_cache::enter(&self.iface_name, ip, mac) {
+                return Err(AdminError::DeviceError(ENOBUFS));
+            }
+        }
         crate::tcp_stack::neigh_resolved(net_ns_id, &self.iface_name, ip, mac);
         Ok(())
     }
@@ -670,25 +717,30 @@ impl AdminHandle {
         Ok(())
     }
 
+    /// `neigh_add` for IPv6: the neighbour `ip`, one that `lasts` until it is taken away.
     pub fn set_ipv6_neighbor(
         &self,
         ip: [u8; 16],
         mac: Option<[u8; 6]>,
         state: crate::ipv6::ndp::NeighState,
         is_router: bool,
+        lasts: bool,
     ) -> Result<(), AdminError> {
         self.check_live()?;
         if mac.is_some_and(|mac| mac == [0; 6] || mac[0] & 1 != 0) {
             return Err(AdminError::InvalidMac);
         }
-        crate::ipv6::ndp::neigh_upsert(crate::ipv6::ndp::Neigh {
+        let entry = crate::ipv6::ndp::Neigh {
             iface: self.iface_name.clone(),
             ip,
             mac,
             state,
             is_router,
             deadline_ns: 0,
-        });
+        };
+        if !crate::ipv6::ndp::enter_in(self.net_ns_id()?, entry, lasts) {
+            return Err(AdminError::DeviceError(ENOBUFS));
+        }
         Ok(())
     }
 

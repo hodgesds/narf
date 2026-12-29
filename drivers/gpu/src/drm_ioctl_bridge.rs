@@ -149,6 +149,8 @@ struct GuestBacking {
     /// Linux reports the GEM object's requested (page-rounded) size, not the
     /// sum of allocator power-of-two padding across its scatterlist entries.
     size: usize,
+    /// What the pages count in `vm_committed_as`, until they go.
+    _commit: narf_memory::commit::Committed,
 }
 
 impl GuestBacking {
@@ -179,6 +181,9 @@ fn alloc_guest_backing(dma: &narf_io::DmaDevice, size: usize) -> Result<GuestBac
         return Err(FsError::OutOfMemory);
     }
     let size = size.div_ceil(4096) * 4096;
+    // drm_gem_shmem_get_pages: the object is a shmem file with VM_NORESERVE.
+    let commit = narf_memory::commit::Committed::of_shared_pages(size as u64 / 4096)
+        .map_err(|_| FsError::NoSpace)?;
     let mut remaining = size;
     let mut segments = Vec::new();
     while remaining != 0 {
@@ -187,9 +192,14 @@ fn alloc_guest_backing(dma: &narf_io::DmaDevice, size: usize) -> Result<GuestBac
             .alloc_coherent(chunk, narf_lib::id::DomainId::DRIVER_2)
             .map_err(|_| FsError::OutOfMemory)?;
         remaining = remaining.saturating_sub(segment.len());
+        segment.count_as_shmem();
         segments.push(segment);
     }
-    Ok(GuestBacking { segments, size })
+    Ok(GuestBacking {
+        segments,
+        size,
+        _commit: commit,
+    })
 }
 
 /// Where a resource's mappable memory lives.
@@ -765,6 +775,7 @@ impl VirtGpuRenderState {
                 backing: Some(ResourceBacking::Guest(GuestBacking {
                     segments: vec![buffer],
                     size,
+                    _commit: Default::default(),
                 })),
                 blob_mem: None,
                 host3d_blob: false,
@@ -2609,7 +2620,10 @@ fn dispatch_card_for_file_inner(
         }
         IoctlCmd::ModeListLessees => handle_list_lessees(arg, &ctx),
         // Dumb-buffer ioctls — new in Rung 3.
-        IoctlCmd::ModeCreateDumb => handle_create_dumb(&mode_state, arg, &ctx, open_id),
+        IoctlCmd::ModeCreateDumb => {
+            let commit = dumb_buffer_commit(card_index, &mode_state);
+            handle_create_dumb(&mode_state, arg, &ctx, open_id, commit)
+        }
         IoctlCmd::ModeMapDumb => handle_map_dumb(&mode_state, arg, &ctx, open_id),
         IoctlCmd::ModeDestroyDumb => handle_destroy_dumb(&mode_state, arg, &ctx, open_id),
         // SETCRTC / PAGE_FLIP — blit dumb buffer into the active scanout.
@@ -7909,6 +7923,40 @@ fn packed_dumb_pitch(width: u32, bpp_bytes: u32) -> Result<u32, FsError> {
         .ok_or_else(|| invalid_at(line!()))
 }
 
+/// Asks for the pages of a dumb buffer, given how many, what `vm.overcommit_memory`
+/// says to them.
+type DumbCommit = fn(u64) -> Result<narf_memory::commit::Committed, FsError>;
+
+/// How the pages of a card's dumb buffers count in `vm_committed_as`. Those of a
+/// driver with `shmem` objects (drm_gem_shmem_dumb_create, i915_gem_dumb_create) do,
+/// as pages of a file made with `VM_NORESERVE`. Those of a TTM driver (amdgpu, xe, and
+/// all with memory of their own) do not.
+fn dumb_buffer_commit(
+    card_index: u32,
+    mode_state: &narf_lib::tcb_arena::TcbArc<
+        narf_lib::sync::IrqSafeSpinLock<crate::drm::card::Card>,
+    >,
+) -> DumbCommit {
+    use narf_memory::commit::Committed;
+    let driver = mode_state.lock().driver_name;
+    #[cfg(feature = "intel")]
+    if driver == "intel-gpu" {
+        let info = crate::intel_gpu_render::DeviceInfo::for_card(card_index);
+        return if info.is_some_and(|info| info.native_xe() || info.platform.is_discrete()) {
+            |_| Ok(Committed::new())
+        } else {
+            // shmem_sg_alloc_table answers ENOMEM for ENOSPC.
+            |pages| Committed::of_shared_pages(pages).map_err(|_| FsError::OutOfMemory)
+        };
+    }
+    #[cfg(not(feature = "intel"))]
+    let _ = card_index;
+    match driver {
+        "amdgpu" => |_| Ok(Committed::new()),
+        _ => |pages| Committed::of_shared_pages(pages).map_err(|_| FsError::NoSpace),
+    }
+}
+
 /// DRM_IOCTL_MODE_CREATE_DUMB — allocate a dumb buffer (physically
 /// contiguous pages) for a scanout-capable surface. Its handle is the
 /// calling open's (`open_id`).
@@ -7921,6 +7969,7 @@ fn handle_create_dumb(
     arg: usize,
     ctx: &DrmFileCtx,
     open_id: u64,
+    commit: DumbCommit,
 ) -> Result<u64, FsError> {
     // SAFETY: arg is the ioctl arg pointer; copy_in bounds-checks.
     // SAFETY: Valid MMIO bounds or trusted driver environment
@@ -7974,9 +8023,14 @@ fn handle_create_dumb(
         o
     };
 
+    let commit = commit(pages_needed)?;
     // Allocate contiguous physical pages via the buddy allocator.
     let frame =
         narf_memory::frame::alloc_pages_above_min(order).map_err(|_| invalid_at(line!()))?;
+    if commit.pages() != 0 {
+        // The pages of a shmem file.
+        narf_memory::frame::count_as_shmem(frame, order);
+    }
     let phys = frame.start_address().raw();
 
     // Zero the buffer so userspace doesn't see stale kernel data.
@@ -7995,15 +8049,16 @@ fn handle_create_dumb(
     // calling open's.
     let registered = {
         let mut card = mode_state.lock();
-        card.register_dumb_backing(phys, size as usize, order)
-            .ok()
-            .filter(|&handle| {
-                let is_granted = card.grant_dumb_handle(open_id, handle);
-                if !is_granted {
-                    let _ = card.remove_dumb_backing(handle);
-                }
-                is_granted
-            })
+        let handle = card.register_dumb_backing(phys, size as usize, order).ok();
+        handle.filter(|&handle| {
+            let is_granted = card.grant_dumb_handle(open_id, handle);
+            if is_granted {
+                card.commit_dumb_backing(handle, commit);
+            } else {
+                let _ = card.remove_dumb_backing(handle);
+            }
+            is_granted
+        })
     };
     let Some(handle) = registered else {
         // Nothing names the pages: they go back at once.

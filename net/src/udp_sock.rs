@@ -42,6 +42,7 @@ use crate::pkt::{
     ETH_HDR_LEN, IPV4_HDR_LEN, IP_PROTO_UDP,
 };
 use crate::pkt_udp::{UdpHeader, UDP_HDR_LEN};
+use crate::udp_rx::{Taken, UdpSum};
 
 /// Largest UDP payload an IPv4 datagram can carry: 65535 - 20 (IPv4 header)
 /// - 8 (UDP header). See the EMSGSIZE check in `udp_send_inner`.
@@ -96,6 +97,10 @@ pub struct UdpOptions {
     /// or a per-`sendmsg` cmsg); 0 sends one datagram. See
     /// [`crate::udp_gso`].
     pub gso_size: u16,
+    /// The datagram is a tunnel's and what is inside is left for the device to
+    /// cut (`SKB_GSO_UDP_TUNNEL`), which has to be able to: see
+    /// `tunnel_egress`.
+    pub inner: Option<InnerSegments>,
     /// `sk_no_check_tx` (`SO_NO_CHECK`): transmit with a zero UDP checksum
     /// (`udp_send_skb`'s CHECKSUM_NONE branch). A GSO send refuses it.
     pub no_check_tx: bool,
@@ -141,6 +146,7 @@ impl Default for UdpOptions {
             ip_pmtudisc: 1, // IP_PMTUDISC_WANT: DF set (NARF's prior default)
             ip_src_override: None,
             gso_size: 0,
+            inner: None,
             no_check_tx: false,
             priority: 0,
             tstamp: None,
@@ -151,6 +157,16 @@ impl Default for UdpOptions {
             ip_options: None,
         }
     }
+}
+
+/// What of the packet inside a tunnel's datagram is left to the device.
+#[derive(Clone, Copy, Debug)]
+pub struct InnerSegments {
+    /// Where its IP header starts in the datagram's payload.
+    pub l3: u16,
+    /// [`crate::TxMeta::csum_l4`] and [`crate::TxMeta::tso_mss`] of it.
+    pub csum: crate::L4CsumKind,
+    pub size: u16,
 }
 
 // ── Received datagram descriptor ───────────────────────────────────
@@ -266,7 +282,8 @@ pub struct UdpIcmpError {
     pub rx: crate::icmp_err::ErrorRx<[u8; 4]>,
 }
 
-type UdpIcmpHook = fn(&UdpIcmpError);
+/// Returns whether a socket of a program has sent the datagram.
+type UdpIcmpHook = fn(&UdpIcmpError) -> bool;
 static UDP_ICMP_HOOK: IrqSafeSpinLock<Option<UdpIcmpHook>> = IrqSafeSpinLock::new(None);
 
 /// Install the userspace datagram-socket ICMP-error sink. Called once at init.
@@ -277,11 +294,18 @@ pub fn install_udp_icmp_hook(hook: UdpIcmpHook) {
 /// Deliver a UDP ICMP error to the userspace socket layer if a hook is
 /// installed. The fn pointer is copied out before the call so a re-entrant
 /// hook never runs under the registration lock.
-pub fn notify_udp_icmp_error(err: &UdpIcmpError) {
+/// Returns whether a socket there has sent the datagram.
+pub fn notify_udp_icmp_error(err: &UdpIcmpError) -> bool {
     let hook = *UDP_ICMP_HOOK.lock();
-    if let Some(hook) = hook {
-        hook(err);
-    }
+    hook.is_some_and(|hook| hook(err))
+}
+
+/// Whether a UDP socket of the kernel can have sent a datagram from `ip` and `port`.
+pub(crate) fn has_sender(net_ns_id: u64, ip: [u8; 4], port: u16) -> bool {
+    let sockets = PORTS[port_shard(port)].entries.lock();
+    sockets.iter().any(|(p, s)| {
+        *p == port && s.net_ns_id == net_ns_id && (s.local.ip == ip || s.local.ip == [0; 4])
+    })
 }
 
 // ── UDP socket ─────────────────────────────────────────────────────
@@ -411,6 +435,11 @@ pub enum UdpError {
     GsoInvalid,
     /// A netfilter rule dropped the datagram on its way out (-EPERM).
     NotPermitted,
+    /// The device has no room for the datagram (-ENOBUFS), which only a socket with
+    /// IP_RECVERR hears of.
+    DeviceFailure,
+    /// There is no memory for the datagram (-ENOBUFS).
+    NoMemory,
 }
 
 /// Whether the netfilter hooks let a UDP datagram from this host to itself
@@ -427,17 +456,28 @@ pub fn udp_passes_loopback(
     tos: u8,
     payload: &[u8],
 ) -> Result<bool, UdpError> {
-    udp_copy_passes(
+    let ports = (source_port, destination_port);
+    let lo = iface::LOOPBACK_IFINDEX;
+    let passed = udp_hooks_pass(
         net_ns_id,
-        iface::LOOPBACK_IFINDEX,
-        source,
-        destination,
-        source_port,
-        destination_port,
-        ttl,
-        tos,
+        lo,
+        (source, destination),
+        ports,
+        (ttl, tos),
         payload,
-    )
+    );
+    let len = IPV4_HDR_LEN + UDP_HDR_LEN + payload.len();
+    let got = match &passed {
+        Ok(received) => Some(*received),
+        Err(UdpError::NotPermitted) => {
+            // `ip_send_skb`.
+            crate::ip_mib::count(net_ns_id, crate::ip_mib::Ip::OutDiscards);
+            None
+        }
+        Err(_) => return passed,
+    };
+    crate::ip_mib::within_host(net_ns_id, destination, (1, len), tos, got);
+    passed
 }
 
 /// [`udp_passes_loopback`] through the device `ifindex`: the copy of a
@@ -453,6 +493,26 @@ pub fn udp_copy_passes(
     destination_port: u16,
     ttl: u8,
     tos: u8,
+    payload: &[u8],
+) -> Result<bool, UdpError> {
+    let ends = (source, destination);
+    let ports = (source_port, destination_port);
+    let passed = udp_hooks_pass(net_ns_id, ifindex, ends, ports, (ttl, tos), payload);
+    if let Ok(received) = passed {
+        let len = IPV4_HDR_LEN + UDP_HDR_LEN + payload.len();
+        crate::ip_mib::copy_of_own(net_ns_id, destination, len, tos, received);
+    }
+    passed
+}
+
+/// The hooks for a datagram that this host sends to itself: out of the device `ifindex`, and
+/// back in.
+fn udp_hooks_pass(
+    net_ns_id: u64,
+    ifindex: u32,
+    (source, destination): ([u8; 4], [u8; 4]),
+    (source_port, destination_port): (u16, u16),
+    (ttl, tos): (u8, u8),
     payload: &[u8],
 ) -> Result<bool, UdpError> {
     use crate::netfilter::{ipv4_passes, HOOKS_IN, HOOKS_OUT};
@@ -491,13 +551,15 @@ pub fn udp_copy_passes(
 fn queue_udp4(
     net_ns_id: u64,
     iface: &iface::NetIfaceSnapshot,
-    neighbor: [u8; 4],
+    neighbor: crate::route::Gateway,
     mut frame: Vec<u8>,
+    meta: crate::TxMeta,
     info: iface::TxSkbInfo,
     tstamp: Option<crate::sock_tstamp::TxReq>,
 ) {
     let device = iface.name.clone();
     let len = frame.len();
+    let source = crate::pkt::source_of(&frame);
     let send: crate::arp_cache::NeighCont = Box::new(move |mac| {
         let Some(mac) = mac else {
             link_failure(net_ns_id, &frame[ETH_HDR_LEN..]);
@@ -507,15 +569,9 @@ fn queue_udp4(
             return;
         };
         frame[..6].copy_from_slice(&mac);
-        let _ = crate::sock_tstamp::xmit_tstamped(
-            &iface,
-            &frame,
-            crate::TxMeta::plain(),
-            info,
-            tstamp.as_ref(),
-        );
+        let _ = crate::sock_tstamp::xmit_tstamped(&iface, &frame, meta, info, tstamp.as_ref());
     });
-    crate::tcp_stack::neigh_output_on(net_ns_id, &iface.name, neighbor, len, send);
+    crate::tcp_stack::neigh_output_for(net_ns_id, &iface.name, neighbor, source, (len, send));
 }
 
 /// `arp_error_report` → `ipv4_link_failure`: this host tells itself that the
@@ -677,6 +733,53 @@ pub fn ip_eth_mc_map(group: [u8; 4]) -> [u8; 6] {
     [0x01, 0x00, 0x5e, group[1] & 0x7f, group[2], group[3]]
 }
 
+/// The device, next hop and source address for a datagram to `dst`, or the errno of there
+/// being none.
+fn egress(
+    net_ns_id: u64,
+    src_port: u16,
+    dst: SocketAddrV4,
+    options: &UdpOptions,
+) -> Result<iface::Ipv4Egress, i32> {
+    iface::ethernet_route_for(
+        crate::route::Flow4 {
+            onlink: options.dontroute,
+            ..crate::route::Flow4::sent(
+                net_ns_id,
+                dst.ip,
+                &crate::route::SocketFlow {
+                    by: crate::route::RouteBy {
+                        mark: options.mark,
+                        uid: options.uid,
+                        tos: options.ip_tos,
+                    },
+                    src: options.ip_src_override.unwrap_or([0; 4]),
+                    proto: IP_PROTO_UDP,
+                    sport: src_port,
+                    dport: dst.port,
+                },
+            )
+        },
+        options.bind_to_device,
+    )
+}
+
+/// The device by which a tunnel's datagram to `dst` leaves, for the tunnel to
+/// see whether it can cut what is inside.
+pub(crate) fn tunnel_egress(
+    net_ns_id: u64,
+    src_port: u16,
+    dst: SocketAddrV4,
+    options: &UdpOptions,
+) -> Option<iface::NetIfaceSnapshot> {
+    // IPsec would have to have the datagrams one by one.
+    if crate::xfrm::active() {
+        return None;
+    }
+    let found = egress(net_ns_id, src_port, dst, options).ok()?;
+    Some(found.dev)
+}
+
 fn udp_send_inner(
     net_ns_id: u64,
     src_port: u16,
@@ -722,28 +825,10 @@ fn udp_send_inner(
         nexthop,
         src,
         metrics: route,
-    } = iface::ethernet_route_for(
-        crate::route::Flow4 {
-            onlink: options.dontroute,
-            ..crate::route::Flow4::sent(
-                net_ns_id,
-                dst.ip,
-                &crate::route::SocketFlow {
-                    by: crate::route::RouteBy {
-                        mark: options.mark,
-                        uid: options.uid,
-                        tos: options.ip_tos,
-                    },
-                    src: options.ip_src_override.unwrap_or([0; 4]),
-                    proto: IP_PROTO_UDP,
-                    sport: src_port,
-                    dport: dst.port,
-                },
-            )
-        },
-        options.bind_to_device,
-    )
-    .map_err(|_| UdpError::NoInterface)?;
+    } = egress(net_ns_id, src_port, dst, options).map_err(|errno| {
+        crate::ip_mib::no_route(net_ns_id, errno);
+        UdpError::NoInterface
+    })?;
     let src_ip = options.ip_src_override.unwrap_or(src);
     let dst_ip = dst.ip;
     let dst_port = dst.port;
@@ -758,7 +843,7 @@ fn udp_send_inner(
     let udp_len = UDP_HDR_LEN + payload.len();
     // A GSO send is appended against `IP_MAX_MTU`, not the path MTU
     // (`__ip_append_data`: `mtu = cork->gso_size ? IP_MAX_MTU : fragsize`).
-    let appended = if options.gso_size != 0 {
+    let appended = if options.gso_size != 0 || options.inner.is_some() {
         crate::ip_output::append_check_gso(mtu, udp_len + optlen)
     } else {
         crate::ip_output::append_check(ip_pmtudisc, mtu, udp_len + optlen)
@@ -774,7 +859,9 @@ fn udp_send_inner(
     }
     // `udp_send_skb`: the GSO checks run on the built skb, before
     // `ip_send_skb` reaches the neighbour layer.
-    let segment = if options.gso_size != 0 {
+    let segment = if options.inner.is_some() {
+        true
+    } else if options.gso_size != 0 {
         match crate::udp_gso::gso_check(
             IPV4_HDR_LEN + optlen,
             payload.len(),
@@ -853,7 +940,10 @@ fn udp_send_inner(
             bytes
         }
         None => {
-            built = alloc::vec![0u8; frame_len];
+            // `__ip_append_data`.
+            let room = crate::packet_memory::zeroed(frame_len).ok_or(UdpError::NoMemory);
+            let room = room.inspect_err(|_| crate::udp_rx::no_room_to_send(net_ns_id));
+            built = crate::ip_mib::sent_or_discarded(net_ns_id, room)?;
             &mut built
         }
     };
@@ -904,8 +994,15 @@ fn udp_send_inner(
     // datagram, before any fragmentation (`udp_send_skb` checksums the
     // corked skb; fragments carry no transport checksum of their own).
     // `sk_no_check_tx` sends a zero checksum (CHECKSUM_NONE). A segmented
-    // GSO payload is checksummed per segment by `udp_gso::segment_v4`.
-    if !segment && !options.no_check_tx {
+    // GSO payload is checksummed per segment by `udp_gso::segment_v4` or by
+    // the device. A device that sums datagrams gets this one unsummed
+    // (`udp4_hwcsum`), unless it leaves in fragments or IPsec may take it.
+    let unsummed = !segment
+        && !options.no_check_tx
+        && iface.offloads.tx_udp_checksum
+        && ip_total + optlen <= mtu as usize
+        && !crate::xfrm::active();
+    if !segment && !options.no_check_tx && !unsummed {
         let cs = crate::pkt_tcp::ipv4_pseudo_checksum_proto(
             src_ip,
             dst_ip,
@@ -933,19 +1030,58 @@ fn udp_send_inner(
         }
         // `nf_hook_slow`: NF_DROP is -EPERM to the sender.
         return if verdict == crate::netfilter::Verdict::Drop {
+            // `ip_send_skb`.
+            crate::ip_mib::count(net_ns_id, crate::ip_mib::Ip::OutDiscards);
             Err(UdpError::NotPermitted)
         } else {
             Ok(payload.len())
         };
+    }
+    // A datagram that the device cuts itself goes to it whole.
+    let longest = iface.offloads.max_uso_bytes as usize;
+    let whole = options.inner.is_some() || (segment && frame.len() <= longest);
+    let mut meta = crate::TxMeta::plain();
+    if whole || unsummed {
+        meta = crate::TxMeta {
+            tso_mss: whole.then_some(options.gso_size),
+            ..crate::TxMeta::with_csum(crate::L4CsumKind::Udp)
+        };
+    }
+    if let Some(inner) = options.inner {
+        meta = crate::TxMeta {
+            csum_l4: Some(inner.csum),
+            tso_mss: Some(inner.size),
+            tunnel: Some(crate::TxTunnel {
+                outer_l4: IPV4_HDR_LEN as u16,
+                inner_l3: (IPV4_HDR_LEN + UDP_HDR_LEN) as u16 + inner.l3,
+                csum: !options.no_check_tx,
+            }),
+            ..crate::TxMeta::plain()
+        };
+    }
+    // `udp_set_csum` of a tunnel, too.
+    if (whole || unsummed) && !options.no_check_tx {
+        // With the addresses that the hooks may have changed, and behind the
+        // options of the IP header.
+        let udp_off = udp_off + optlen;
+        let (mut src, mut dst) = ([0u8; 4], [0u8; 4]);
+        src.copy_from_slice(&frame[ETH_HDR_LEN + 12..ETH_HDR_LEN + 16]);
+        dst.copy_from_slice(&frame[ETH_HDR_LEN + 16..ETH_HDR_LEN + 20]);
+        let seed = crate::pkt_tcp::ipv4_pseudo_seed(src, dst, IP_PROTO_UDP, udp_len as u16);
+        frame[udp_off + 6..udp_off + 8].copy_from_slice(&seed.to_be_bytes());
     }
     if let Some(mut f) = pooled {
         if !crate::ip_output::needs_fragment(f.payload(), ETH_HDR_LEN, mtu) {
             if let Some(req) = &options.tstamp {
                 crate::sock_tstamp::attach_tstamp(&iface, &mut f, req);
             }
-            return match iface.xmit_frame_info(f, crate::TxMeta::plain(), info) {
+            let sent = iface.xmit_frame_info(f, meta, info);
+            return match crate::ip_mib::sent_or_discarded(net_ns_id, sent) {
                 Ok(()) => Ok(payload.len()),
-                Err(()) => Err(UdpError::NoInterface),
+                Err(()) => {
+                    crate::udp_rx::no_room_to_send(net_ns_id);
+                    Err(UdpError::DeviceFailure)
+                }
             };
         }
         // A netfilter mangle grew it past the MTU: fragment from memory.
@@ -956,7 +1092,7 @@ fn udp_send_inner(
     let ignore_df = crate::ip_output::ip_sk_ignore_df(ip_pmtudisc);
     // LOCAL_OUT / POST_ROUTING saw the whole GSO datagram; the device path
     // (`validate_xmit_skb` → `__udp_gso_segment`) splits it afterwards.
-    let out_frames = if segment {
+    let out_frames = if segment && !whole {
         crate::udp_gso::segment_v4(&frame, ETH_HDR_LEN, usize::from(options.gso_size))
     } else {
         alloc::vec![frame]
@@ -966,7 +1102,7 @@ fn udp_send_inner(
         // an unresolved neighbour queues each of them, in order.
         let mut frames = Vec::new();
         for frame in out_frames {
-            if crate::ip_output::needs_fragment(&frame, ETH_HDR_LEN, mtu) {
+            if !whole && crate::ip_output::needs_fragment(&frame, ETH_HDR_LEN, mtu) {
                 crate::ip_output::ip_finish_output(
                     net_ns_id,
                     &frame,
@@ -978,7 +1114,10 @@ fn udp_send_inner(
                         Ok(())
                     },
                 )
-                .map_err(|_| UdpError::MsgTooLong)?;
+                .map_err(|_| {
+                    crate::ip_mib::count(net_ns_id, crate::ip_mib::Ip::OutDiscards);
+                    UdpError::MsgTooLong
+                })?;
             } else {
                 frames.push(frame);
             }
@@ -988,32 +1127,39 @@ fn udp_send_inner(
         // request rides the datagram's first frame.
         let mut tstamp = options.tstamp.clone();
         for frame in frames {
-            queue_udp4(net_ns_id, &iface, neighbor, frame, info, tstamp.take());
+            queue_udp4(
+                net_ns_id,
+                &iface,
+                neighbor,
+                frame,
+                meta,
+                info,
+                tstamp.take(),
+            );
         }
         return Ok(payload.len());
     }
     // The timestamp request rides the datagram's first frame.
     let mut tstamp = options.tstamp.as_ref();
+    // `ip_finish_output_gso`: the MTU is about the segments, which
+    // `udp_gso::gso_check` held against it.
+    let mtu = if whole { u32::MAX } else { mtu };
     for frame in &out_frames {
-        match crate::ip_output::ip_finish_output(
+        let sent = crate::ip_output::ip_finish_output(
             net_ns_id,
             frame,
             ETH_HDR_LEN,
             mtu,
             ignore_df,
-            |f| {
-                crate::sock_tstamp::xmit_tstamped(
-                    &iface,
-                    f,
-                    crate::TxMeta::plain(),
-                    info,
-                    tstamp.take(),
-                )
-            },
-        ) {
+            |f| crate::sock_tstamp::xmit_tstamped(&iface, f, meta, info, tstamp.take()),
+        );
+        match crate::ip_mib::sent_or_discarded(net_ns_id, sent) {
             Ok(()) => {}
             Err(crate::ip_output::OutputError::MsgSize) => return Err(UdpError::MsgTooLong),
-            Err(crate::ip_output::OutputError::Output) => return Err(UdpError::NoInterface),
+            Err(crate::ip_output::OutputError::Output) => {
+                crate::udp_rx::no_room_to_send(net_ns_id);
+                return Err(UdpError::DeviceFailure);
+            }
         }
     }
     Ok(payload.len())
@@ -1083,6 +1229,10 @@ pub struct RxIpMeta {
     pub ttl: u8,
     /// IPv4 TOS byte, or IPv6 traffic class.
     pub tos: u8,
+    /// The options of an IPv4 header (IP_RECVOPTS, IP_RETOPTS).
+    pub options: crate::ip_options::RxOptions,
+    /// What is known of the checksum of the datagram.
+    pub sum: crate::udp_rx::UdpSum,
 }
 
 /// Deliver a received UDP datagram to matching socket(s).
@@ -1159,8 +1309,20 @@ pub fn deliver_in(
     meta: RxIpMeta,
     in_ifindex: u32,
 ) {
+    let _ = deliver_to(net_ns_id, src_ip, dst_ip, datagram, meta, in_ifindex);
+}
+
+/// [`deliver_in`] that tells who took the datagram.
+pub(crate) fn deliver_to(
+    net_ns_id: u64,
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    datagram: &[u8],
+    mut meta: RxIpMeta,
+    in_ifindex: u32,
+) -> Taken {
     if datagram.len() < UDP_HDR_LEN {
-        return;
+        return Taken::No;
     }
     let src_port = u16::from_be_bytes([datagram[0], datagram[1]]);
     let dst_port = u16::from_be_bytes([datagram[2], datagram[3]]);
@@ -1169,10 +1331,19 @@ pub fn deliver_in(
     // than what arrived, or smaller than the header, is a short packet and is
     // dropped; bytes past the length field (link-layer padding) are trimmed.
     if udp_len > datagram.len() || udp_len < UDP_HDR_LEN {
-        return;
+        return Taken::No;
     }
+    let payload = &datagram[UDP_HDR_LEN..udp_len];
     // `udp_queue_rcv_one_skb` → `encap_rcv`: a UDP tunnel socket (a
-    // `wireguard` device's) takes the datagram before the socket table.
+    // `wireguard` device's) takes the datagram before the socket table, after
+    // a look at its checksum.
+    let tunnel = || {
+        crate::wireguard::device::owns_udp_port(net_ns_id, dst_port)
+            || crate::vxlan::owns_udp_port(net_ns_id, dst_port, false)
+    };
+    if meta.sum != UdpSum::Right && tunnel() && !meta.sum.is_right(payload) {
+        return Taken::Wrong;
+    }
     if crate::wireguard::device::encap_rcv_v4(
         net_ns_id,
         src_ip,
@@ -1180,12 +1351,14 @@ pub fn deliver_in(
         &datagram[..udp_len],
         in_ifindex,
     ) {
-        return;
+        return Taken::ByTunnel;
     }
-    if crate::vxlan::encap_rcv_v4(net_ns_id, src_ip, dst_ip, &datagram[..udp_len], in_ifindex) {
-        return;
+    // `vxlan_rcv` drops what is for no network of its devices.
+    if crate::vxlan::encap_rcv_v4(net_ns_id, src_ip, dst_ip, &datagram[..udp_len], in_ifindex)
+        || crate::vxlan::owns_udp_port(net_ns_id, dst_port, false)
+    {
+        return Taken::ByTunnel;
     }
-    let payload = &datagram[UDP_HDR_LEN..udp_len];
 
     let src_addr = SocketAddrV4::new(src_ip, src_port);
 
@@ -1225,10 +1398,14 @@ pub fn deliver_in(
         // in the userspace crate with their own port table, so ask it
         // before the datagram is dropped — that table is the only place a
         // userspace `bind()` is recorded.
-        user_deliver(
+        let claimed = user_deliver(
             net_ns_id, &src_ip, src_port, &dst_ip, dst_port, payload, in_ifindex, meta,
         );
-        return;
+        return if claimed { Taken::Yes } else { Taken::No };
+    }
+    // What is read in the kernel is looked at as it arrives.
+    if !meta.sum.is_right(payload) {
+        return Taken::Wrong;
     }
 
     // SO_REUSEPORT: pick one by round-robin (Linux udp.c:1844).
@@ -1240,7 +1417,7 @@ pub fn deliver_in(
     let peer_opt = *sock.peer.lock();
     if let Some(peer) = peer_opt {
         if peer.ip != src_ip || peer.port != src_port {
-            return;
+            return Taken::Yes;
         }
         // `__udp_queue_rcv_skb`: `if (inet_sk(sk)->inet_daddr)
         // sock_rps_save_rxhash(sk, skb)`.
@@ -1259,10 +1436,11 @@ pub fn deliver_in(
     // queued: `__udp_enqueue_schedule_skb` (`net/ipv4/udp.c:1527`) checks
     // `if (rmem > rcvbuf) goto drop;` before charging the new skb.
     let mut q = sock.rx_queue.lock();
-    if q.len() >= opts.rcvbuf {
-        return;
+    if q.len() < opts.rcvbuf {
+        narf_memory::debug_assert_shared(dg.payload.as_slice());
+        q.push_back(dg);
     }
-    q.push_back(dg);
+    Taken::Yes
 }
 
 /// The sockets of namespace `net_ns_id` that have `port`, in the order they were
@@ -1489,7 +1667,12 @@ fn smoke_udp_recv_loopback_inject() -> TestResult {
         [10, 0, 0, 1],
         [0, 0, 0, 0],
         &seg,
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            options: Default::default(),
+            sum: Default::default(),
+        },
     );
 
     let mut buf = [0u8; 64];
@@ -1528,7 +1711,12 @@ fn smoke_udp_connected_mode_filters_peer() -> TestResult {
         [10, 0, 0, 99],
         [0, 0, 0, 0],
         &seg,
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            options: Default::default(),
+            sum: Default::default(),
+        },
     );
 
     let mut buf = [0u8; 64];
@@ -1577,7 +1765,12 @@ fn smoke_udp_rcvbuf_full_drops_newest() -> TestResult {
             [10, 0, 0, 1],
             [0, 0, 0, 0],
             &seg(9001, port, &[b]),
-            RxIpMeta { ttl: 64, tos: 0 },
+            RxIpMeta {
+                ttl: 64,
+                tos: 0,
+                options: Default::default(),
+                sum: Default::default(),
+            },
         );
     }
     let mut got = alloc::vec::Vec::new();
@@ -1611,7 +1804,12 @@ fn smoke_udp_large_datagram_under_mtu() -> TestResult {
         [10, 0, 0, 1],
         [0, 0, 0, 0],
         &seg,
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            options: Default::default(),
+            sum: Default::default(),
+        },
     );
 
     let mut buf = alloc::vec![0u8; 1500];
@@ -1655,7 +1853,12 @@ fn smoke_udp_reuseport_load_balance() -> TestResult {
             [10, 0, 0, 1],
             [0, 0, 0, 0],
             &seg,
-            RxIpMeta { ttl: 64, tos: 0 },
+            RxIpMeta {
+                ttl: 64,
+                tos: 0,
+                options: Default::default(),
+                sum: Default::default(),
+            },
         );
     }
 
@@ -1703,7 +1906,12 @@ fn smoke_udp_deliver_accepts_large_datagram() -> TestResult {
         [10, 0, 0, 5],
         [0, 0, 0, 0],
         &seg,
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            options: Default::default(),
+            sum: Default::default(),
+        },
     );
 
     let mut buf = alloc::vec![0u8; 1100];
@@ -1773,7 +1981,12 @@ fn smoke_udp_deliver_validates_length_field() -> TestResult {
         [10, 0, 0, 1],
         [0, 0, 0, 0],
         &[0u8; 7],
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            options: Default::default(),
+            sum: Default::default(),
+        },
     );
     // Length field bigger than the segment: short packet, dropped.
     let mut long = seg(9001, port, b"data");
@@ -1782,7 +1995,12 @@ fn smoke_udp_deliver_validates_length_field() -> TestResult {
         [10, 0, 0, 1],
         [0, 0, 0, 0],
         &long,
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            options: Default::default(),
+            sum: Default::default(),
+        },
     );
     // Length field smaller than the header: dropped.
     let mut tiny = seg(9001, port, b"data");
@@ -1791,7 +2009,12 @@ fn smoke_udp_deliver_validates_length_field() -> TestResult {
         [10, 0, 0, 1],
         [0, 0, 0, 0],
         &tiny,
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            options: Default::default(),
+            sum: Default::default(),
+        },
     );
     if udp_recv(&sock, &mut buf) != Err(UdpError::WouldBlock) {
         udp_close(&sock);
@@ -1804,7 +2027,12 @@ fn smoke_udp_deliver_validates_length_field() -> TestResult {
         [10, 0, 0, 1],
         [0, 0, 0, 0],
         &padded,
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            options: Default::default(),
+            sum: Default::default(),
+        },
     );
     let r = udp_recv(&sock, &mut buf);
     udp_close(&sock);
@@ -1826,7 +2054,12 @@ fn smoke_udp_recv_truncates_to_buffer() -> TestResult {
         [10, 0, 0, 1],
         [0, 0, 0, 0],
         &seg(9001, port, b"0123456789"),
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            options: Default::default(),
+            sum: Default::default(),
+        },
     );
     let mut small = [0u8; 4];
     let first = udp_recv(&sock, &mut small);
@@ -1854,13 +2087,23 @@ fn smoke_udp_disconnect_accepts_any_peer() -> TestResult {
         [10, 0, 0, 2],
         [0, 0, 0, 0],
         &seg(9002, port, b"p"),
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            options: Default::default(),
+            sum: Default::default(),
+        },
     );
     deliver(
         [10, 0, 0, 3],
         [0, 0, 0, 0],
         &seg(9003, port, b"x"),
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            options: Default::default(),
+            sum: Default::default(),
+        },
     );
     let mut buf = [0u8; 4];
     let peer_ok = udp_recv(&sock, &mut buf) == Ok((1, SocketAddrV4::new([10, 0, 0, 2], 9002)));
@@ -1870,7 +2113,12 @@ fn smoke_udp_disconnect_accepts_any_peer() -> TestResult {
         [10, 0, 0, 3],
         [0, 0, 0, 0],
         &seg(9003, port, b"y"),
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            options: Default::default(),
+            sum: Default::default(),
+        },
     );
     let after = udp_recv(&sock, &mut buf);
     udp_close(&sock);
@@ -1982,7 +2230,12 @@ fn smoke_udp_snapshot_rows() -> TestResult {
         [10, 0, 0, 2],
         [0, 0, 0, 0],
         &seg(9002, port, b"q"),
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            options: Default::default(),
+            sum: Default::default(),
+        },
     );
     let connected = row(port);
     udp_close(&sock);
@@ -2031,7 +2284,12 @@ fn smoke_udp_namespace_isolation() -> TestResult {
         [10, 0, 0, 1],
         [0, 0, 0, 0],
         &seg(9001, port, b"g"),
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            options: Default::default(),
+            sum: Default::default(),
+        },
         0,
     );
     let mut buf = [0u8; 4];
@@ -2076,7 +2334,12 @@ fn smoke_udp_bindtodevice_rx_scoring() -> TestResult {
             [10, 0, 0, 1],
             [0, 0, 0, 0],
             &seg(9001, port, b"5"),
-            RxIpMeta { ttl: 64, tos: 0 },
+            RxIpMeta {
+                ttl: 64,
+                tos: 0,
+                options: Default::default(),
+                sum: Default::default(),
+            },
             5,
         );
     }
@@ -2087,7 +2350,12 @@ fn smoke_udp_bindtodevice_rx_scoring() -> TestResult {
         [10, 0, 0, 1],
         [0, 0, 0, 0],
         &seg(9001, port, b"6"),
-        RxIpMeta { ttl: 64, tos: 0 },
+        RxIpMeta {
+            ttl: 64,
+            tos: 0,
+            options: Default::default(),
+            sum: Default::default(),
+        },
         6,
     );
     let unbound_got = take(&unbound) && !take(&pinned);

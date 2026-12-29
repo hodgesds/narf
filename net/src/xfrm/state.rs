@@ -296,6 +296,7 @@ impl XfrmState {
             }
             // The tunnel SAs IPComp makes (`ipcomp_tunnel_create`).
             IPPROTO_IPIP | IPPROTO_IPV6 => super::ipcomp::tunnel_init_state(&cfg)?,
+            IPPROTO_DSTOPTS | IPPROTO_ROUTING => super::mobility::init_state(&cfg)?,
             _ => return Err(EPROTONOSUPPORT),
         }
         // `xfrm_init_replay`.

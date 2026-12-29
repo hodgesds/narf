@@ -81,9 +81,9 @@ pub(super) fn read_at(
     }
     let count = core::cmp::min(requested, LINUX_MAX_RW_COUNT);
     if let Some(device) = endpoint.ops.message_ops() {
-        return handler_sys_read::read_message(device, count, |message| {
+        return handler_sys_read::read_message(device, count, |at, part| {
             // SAFETY: the complete destination range was validated above.
-            unsafe { copy_to_user(ptr, message) }
+            unsafe { copy_to_user(ptr + at as u64, part) }
         });
     }
     if count == 0 {

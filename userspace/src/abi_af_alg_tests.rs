@@ -538,7 +538,7 @@ fn smoke_af_alg_sockopt_and_unsupported_ops() -> TestResult {
         if setopt(fd, ALG_SET_KEY, &[0u8; 15]) != EINVAL {
             return Err("a 15-byte AES key was not EINVAL");
         }
-        let optmem = narf_filesystem::procfs::sys_net::optmem_max();
+        let optmem = narf_filesystem::procfs::sys_net::optmem_max(0);
         let huge = alloc::vec![0u8; optmem];
         if setopt(fd, ALG_SET_KEY, &huge) != ENOMEM {
             return Err("a key of optmem_max bytes was not ENOMEM");

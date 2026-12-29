@@ -109,7 +109,8 @@ Two more methods are for devices that keep their data in memory, like zram.
 (Linux `swap_slot_free_notify`); it is called with interrupts off and must not
 sleep, allocate or start I/O. `is_ram_backed()` says that no write to the device
 reaches a disk, so `PolicyGuard` and `write_allowed` let it be written under
-every `narf.disks=` policy. A device on top of another one must not claim that.
+every `narf.disks=` policy, and that swap reads nothing ahead from it. A device on
+top of another one must not claim that.
 `PolicyGuard` forwards both.
 
 ### 3.2 Request / completion
@@ -306,6 +307,8 @@ roots included. The block layer charges nobody for a write, because writeback
 is rarely done by the task that wrote: the page cache calls
 `stats::account_write(bytes)` for the task that dirties a page, and a writer
 without a page cache (FAT, exFAT, Minix, a block device node) calls it itself.
+`stats::paged_kb()` has the KiB of all reads and writes submitted since boot, each
+once (`pgpgin` and `pgpgout` of `/proc/vmstat`).
 The accumulator also carries `cancelled_write_bytes`, charged by the page
 cache when the truncating task drops a still-dirty folio before writeback (see
 the filesystem spec).
@@ -963,6 +966,9 @@ its own and stripes are not read in parallel.
   user side does not need to issue cancel explicitly; the scheduler
   notices the dropped wake-target and propagates. This closes the
   DMA-buffer UAF hazard at the layer where it can be enforced.
+- What the block layer and a driver allocate for a request starts no I/O to be had
+  (`GFP_NOIO`): `SyncBlock` puts a `NO_IO` scope around each call of the device and each
+  poll of a request's future. The memory could otherwise wait for the very device.
 
 ## 5. Architecture notes
 

@@ -2530,11 +2530,12 @@ fn smoke_abi_bpf_prog_info_recursion_misses_pos() -> TestResult {
         let provider = narf_bpf::mem::PerCpuRegion;
         let mut occupied = alloc::vec::Vec::new();
         for _ in 0..narf_memory::bpf_stack::MAX_NEST {
-            occupied.push(
-                provider
-                    .acquire(64)
-                    .ok_or("could not occupy every per-CPU nesting level")?,
-            );
+            let acquired = {
+                // The stack is cleared, which takes a program's rights.
+                let _scope = narf_memory::bpf_scope::enter();
+                provider.acquire(64)
+            };
+            occupied.push(acquired.ok_or("could not occupy every per-CPU nesting level")?);
         }
 
         let mut attr = [0u8; ATTR_LEN];
@@ -3136,6 +3137,75 @@ fn smoke_abi_bpf_ringbuf_mmap_write_access() -> TestResult {
     })
 }
 kernel_test_in!("syscall_abi", smoke_abi_bpf_ringbuf_mmap_write_access);
+
+/// A mapping of a BPF map, which chooses its own addresses (`bpf_get_unmapped_area`), moves
+/// alone. Together with another one it is `EFAULT`: at once where it is the first, and with
+/// those before it moved where it is not (`vma_multi_allowed`, mm/mremap.c).
+fn smoke_abi_bpf_ringbuf_mremap_moves_alone() -> TestResult {
+    use narf_memory::VirtAddr;
+
+    const PAGE: u64 = 4096;
+    const PROT_READ: u64 = 1;
+    const MAP_SHARED: u64 = 1;
+    const MAP_FIXED: u64 = 0x10;
+    const MAP_PRIVATE_ANONYMOUS: u64 = 0x22;
+    const MREMAP_MAYMOVE_FIXED: u64 = 3;
+    with_setup(|| {
+        install_test_address_space()?;
+        let space = crate::handlers::current_address_space().ok_or("no address space")?;
+        let fd = create_map(BPF_MAP_TYPE_RINGBUF, 0, 0, 4096)
+            .filter(|fd| *fd >= 0)
+            .ok_or("BPF_MAP_CREATE refused a valid ring buffer")? as u64;
+        let mmap = |args| {
+            call(Syscall::Mmap.raw(), args)
+                .filter(|base| *base > 0)
+                .ok_or("a mapping of the fixture was refused")
+        };
+        let range = |pages: u64| {
+            let args = a5(0, pages * PAGE, 3, MAP_PRIVATE_ANONYMOUS, u64::MAX, 0);
+            mmap(args).map(|base| base as u64)
+        };
+        // Three pages of anonymous memory, with one of the ring in the middle.
+        let base = range(3)?;
+        let there = range(8)?;
+        let ring = base + PAGE;
+        mmap(a5(ring, PAGE, PROT_READ, MAP_SHARED | MAP_FIXED, fd, 0))?;
+        let _ = call(Syscall::Munmap.raw(), a1(there, 8 * PAGE));
+        let remap = |from: u64, pages: u64, to: u64| {
+            let len = pages * PAGE;
+            call(
+                Syscall::Mremap.raw(),
+                a4(from, len, len, MREMAP_MAYMOVE_FIXED, to),
+            )
+        };
+        let mapped = |at: u64| {
+            [0, 1, 2].map(|page| space.mapping_at(VirtAddr::new(at + page * PAGE)).is_some())
+        };
+        let verdict = (|| {
+            if remap(ring, 2, there) != Some(EFAULT) || mapped(base) != [true; 3] {
+                return Err("a ring at the start moved with what is behind it");
+            }
+            if remap(base, 3, there) != Some(EFAULT)
+                || mapped(base) != [false, true, true]
+                || mapped(there) != [true, false, false]
+            {
+                return Err("a move over a ring does not end before it with EFAULT");
+            }
+            if remap(ring, 1, there + 4 * PAGE) != Some((there + 4 * PAGE) as i64)
+                || mapped(base) != [false, false, true]
+            {
+                return Err("a ring does not move alone");
+            }
+            Ok(())
+        })();
+        for (at, pages) in [(base, 3), (there, 8)] {
+            let _ = call(Syscall::Munmap.raw(), a1(at, pages * PAGE));
+        }
+        let _ = call(Syscall::Close.raw(), a0(fd));
+        verdict
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_bpf_ringbuf_mremap_moves_alone);
 
 fn smoke_abi_bpf_ringbuf_create_neg() -> TestResult {
     with_setup(|| {

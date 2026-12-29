@@ -1217,10 +1217,6 @@ fn vlan_reinsert_tag(buf: &mut [u8], len: usize, tci: u16) -> Option<usize> {
 mod rx_mode;
 pub use rx_mode::RxMode;
 
-/// LINUX-GAP: the stack does not put every multicast group it listens to on the
-/// device's list, so all of them are received.
-const ALWAYS_ALL_MULTICAST: bool = !narf_net::iface::STACK_REGISTERS_MC_GROUPS;
-
 // ── Multicast filtering ─────────────────────────────────────────────
 // 8254x SDM §3.2.1: exact match = the 16-entry RAL/RAH array; hash
 // match = the 4096-bit MTA vector indexed by 12 bits of the
@@ -2751,18 +2747,13 @@ impl E1000 {
                 mmio.write32(REG_MTA_BASE + word as u64 * 4, 0);
             }
             // RCTL: enable, accept broadcast + exact-match unicast
-            // (RAL0, re-programmed above) + multicast, strip CRC, 2K
+            // (RAL0, re-programmed above), strip CRC, 2K
             // buffers at the initial MTU 1500. The stack changes the
             // filters through `set_rx_mode`.
             // RCTL.MO bits are 0 in this value (window [47:36]).
-            let all_multicast = if ALWAYS_ALL_MULTICAST { RCTL_MPE } else { 0 };
             mmio.write32(
                 REG_RCTL,
-                RCTL_EN
-                    | RCTL_BAM
-                    | RCTL_SECRC
-                    | rctl_bsize_lpe(crate::mtu::STD_MTU)
-                    | all_multicast,
+                RCTL_EN | RCTL_BAM | RCTL_SECRC | rctl_bsize_lpe(crate::mtu::STD_MTU),
             );
         }
 
@@ -2893,10 +2884,7 @@ impl E1000 {
             rx_head: IrqSafeSpinLock::new(0),
             rx_discarding: AtomicBool::new(false),
             vlan_filter: IrqSafeSpinLock::new(VlanFilter::new()),
-            rx_mode: IrqSafeSpinLock::new(RxMode {
-                all_multicast: ALWAYS_ALL_MULTICAST,
-                ..RxMode::default()
-            }),
+            rx_mode: IrqSafeSpinLock::new(RxMode::default()),
             did: device.id.device,
             mtu: IrqSafeSpinLock::new(crate::mtu::STD_MTU),
             pause: IrqSafeSpinLock::new(EthtoolPause::default()),
@@ -4456,7 +4444,7 @@ impl narf_net::iface::DeviceControl for E1000MtuControl {
         };
         self.controller.set_rx_mode(RxMode {
             promiscuous: config.promiscuous,
-            all_multicast: config.all_multicast || ALWAYS_ALL_MULTICAST,
+            all_multicast: config.all_multicast,
             unicast: addresses(true),
             multicast: addresses(false),
         });
@@ -6998,7 +6986,7 @@ mod tests {
             }
             FIXTURE_MMIO.store(csr.virt, Ordering::Release);
             if !FIXTURE_PUMP_REGISTERED.swap(true, Ordering::AcqRel) {
-                narf_scheduler::sleep_pumps::register_nested_only(fixture_pump);
+                narf_scheduler::sleep_pumps::register_device_model(fixture_pump);
             }
             let tx_ring = alloc_coherent(4096, crate::BUILTIN_DOMAIN).unwrap();
             let mut tx_pool = alloc::vec::Vec::with_capacity(TX_RING_LEN);
@@ -7529,11 +7517,6 @@ mod tests {
             }
         };
         let (ral, rah) = rar_encode(&VLAN);
-        let multicast = if super::ALWAYS_ALL_MULTICAST {
-            super::RCTL_MPE
-        } else {
-            0
-        };
         let address = |addr, unicast| HwAddr {
             addr,
             unicast,
@@ -7542,7 +7525,7 @@ mod tests {
         for (promiscuous, all_multicast, rctl) in [
             (true, false, super::RCTL_UPE | super::RCTL_MPE),
             (false, true, super::RCTL_MPE),
-            (false, false, multicast),
+            (false, false, 0),
         ] {
             let config = DeviceConfig {
                 mac: device.mac,

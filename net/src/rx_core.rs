@@ -346,7 +346,7 @@ fn generic_xdp(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
         }
         // `xdp_do_generic_redirect`, as on the first round.
         Verdict::Redirect { ifindex } => {
-            if classifier::xdp_do_generic_redirect(ifindex, &frame[..len]).is_err() {
+            if classifier::xdp_do_generic_redirect(ifindex, &dev.name, &frame[..len]).is_err() {
                 classifier::count_xdp_tx_drop();
             }
             false
@@ -357,7 +357,12 @@ fn generic_xdp(dev: &NetIfaceSnapshot, skb: &mut RxSkb<'_>) -> bool {
             let ingress = exclude_ingress
                 .then(|| crate::iface::port_of(&dev.name))
                 .flatten();
-            classifier::xdp_do_generic_redirect_multi(&ports[..n], ingress, &frame[..len]);
+            classifier::xdp_do_generic_redirect_multi(
+                &ports[..n],
+                ingress,
+                &dev.name,
+                &frame[..len],
+            );
             false
         }
     }
@@ -457,6 +462,7 @@ fn receive_core(
     queue: Option<u16>,
     entry: Entry,
 ) {
+    let _stack = crate::crossing::into_stack();
     if frame.len() < ETH_HDR_LEN {
         return;
     }

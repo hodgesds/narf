@@ -8,9 +8,9 @@
 use alloc::vec::Vec;
 
 use super::{
-    asked_flow, build_route_v6, clear_multipart, link_ops, valid_getroute_req, Hop6, LinkInfo,
-    Node6, EINVAL, ENETUNREACH, ENODEV, NLMSG_HDRLEN, RTA_DST, RTA_IIF, RTA_OIF, RTA_SRC,
-    RTN_LOCAL,
+    asked_flow, build_route_v6, clear_multipart, link_ops, valid_getroute_req, via_nexthop, Hop6,
+    LinkInfo, Node6, EINVAL, ENETUNREACH, ENODEV, NLMSG_HDRLEN, RTA_DST, RTA_IIF, RTA_OIF, RTA_SRC,
+    RTN_ANYCAST, RTN_LOCAL,
 };
 use crate::ipv6::addrs::{scope_of, source_for, AddrScope};
 use crate::ipv6::route::{taken_in, Flow6};
@@ -79,6 +79,7 @@ pub(super) fn answer(
         sport: sent.sport,
         dport: sent.dport,
         packet: None,
+        prefs: 0,
         mp_hash: 0,
     };
     let taken = taken_in(net_ns_id, &dst, bound, &flow).map_err(no_route_errno)?;
@@ -89,7 +90,7 @@ pub(super) fn answer(
     if iif == 0
         && oif != 0
         && only_there
-        && kind != RTN_LOCAL
+        && !matches!(kind, RTN_LOCAL | RTN_ANYCAST)
         && bound != Some(taken.own.iface.as_str())
     {
         return Err(ENETUNREACH);
@@ -104,6 +105,12 @@ pub(super) fn answer(
             .unwrap_or([0; 4]),
     );
     let whole = flags & RTM_F_FIB_MATCH != 0;
+    if whole && taken.whole.nh.is_some() {
+        let mut message = via_nexthop::message6(&taken.whole, seq, pid);
+        clear_multipart(&mut message);
+        via_nexthop::check_answer(taken.whole.nh.as_deref(), &message)?;
+        return Ok(message);
+    }
     let hops: Vec<_> = if whole {
         let siblings = taken.whole.routes.iter();
         siblings
@@ -156,9 +163,11 @@ pub(super) fn answer(
         metrics: taken.whole.metrics,
         mtu: taken.mtu.filter(|_| !whole),
         hops: &hops,
+        nh: None,
         packets: Some(packets).filter(|_| !whole),
     };
     let mut message = build_route_v6(&node, seq, pid);
     clear_multipart(&mut message);
+    via_nexthop::check_answer(None, &message)?;
     Ok(message)
 }

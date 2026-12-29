@@ -290,7 +290,10 @@ pub unsafe fn revoke_device_frames(
         }
         // Canonical order: shared transaction -> region tables, ascending by
         // identity, as in `with_revoked_shared_frames`.
-        let tables: Vec<_> = spaces.iter().map(|space| space.regions.lock()).collect();
+        let tables: Vec<_> = spaces
+            .iter()
+            .map(|space| space.regions.lock_in_set())
+            .collect();
         let mut found: Vec<Alias> = Vec::new();
         for (s, table) in tables.iter().enumerate() {
             let root = spaces[s].root;

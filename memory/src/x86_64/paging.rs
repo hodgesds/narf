@@ -314,6 +314,8 @@ pub unsafe fn new_user_pml4_on(node: usize) -> Result<PhysAddr, PageTableAllocEr
         return Err(PageTableAllocError::NoFrame);
     }
     crate::frame::__pagetable_register(phys.raw());
+    // Never refused, and the caller makes up for it.
+    let _ = crate::kmem::charge_table(phys, false);
 
     // Build the new PML4 from scratch rather than copying the full
     // parent PML4 and only patching PML4[1]. The full-copy approach
@@ -403,6 +405,7 @@ pub unsafe fn new_user_pml4_on(node: usize) -> Result<PhysAddr, PageTableAllocEr
             );
         }
         crate::frame::__pagetable_register(user_pdpt_phys.raw());
+        let _ = crate::kmem::charge_table(user_pdpt_phys, false);
         // Only PDPT[0] remains private/empty. Entries 1..512 are all
         // overwritten from the fixed-width kernel snapshot below, so a
         // whole-page zero first is redundant on every fork.
@@ -553,6 +556,60 @@ pub unsafe fn write_identity<T>(phys: PhysAddr, value: T) {
     unsafe {
         ptr::write_volatile(phys.raw() as *mut T, value);
     }
+}
+
+/// How much memory the direct map has in pages of 4 KiB, of 2 MiB and of 1 GiB, each in
+/// KiB (`direct_pages_count` of `arch/x86/mm/pat/set_memory.c`). It reaches far beyond the
+/// memory there is; that part does not count. A page that was split counts with all that
+/// it was split into.
+pub fn direct_map_kib() -> [u64; 3] {
+    const GIB_KIB: u64 = 1 << 20;
+    const MIB2_KIB: u64 = 2 << 10;
+
+    /// Entry `index` of the table at `table`, which may be split meanwhile.
+    ///
+    /// # Safety
+    /// `table` is a page table of the kernel, which is never freed.
+    unsafe fn entry(table: PhysAddr, index: usize) -> PageTableEntry {
+        let table = table.kernel_ptr::<PageTable>();
+        // SAFETY: by the caller, and `index` is one of the 512.
+        unsafe { core::ptr::read_volatile(&raw const (*table).entries[index]) }
+    }
+
+    let mut sizes = [0; 3];
+    let base = crate::direct_map_base();
+    if base == 0 {
+        return sizes;
+    }
+    let end = crate::direct_map_phys_end().min(crate::frame::phys_alloc_ceiling());
+    // SAFETY: only read, at CPL 0. Every root has the tables of the kernel half.
+    let root = unsafe { read_cr3() };
+    for gib in 0..end.div_ceil(1 << 30) {
+        let at = WalkIndices::from_virt(VirtAddr::new(base + (gib << 30)));
+        // SAFETY: the active root, and below it the tables of the direct map, which stay.
+        let pdpt = unsafe { entry(root, at.pml4) };
+        if !pdpt.is_present() {
+            continue;
+        }
+        // SAFETY: as above.
+        let pd = unsafe { entry(pdpt.addr(), at.pdpt) };
+        if !pd.is_present() {
+            continue;
+        }
+        if pd.flags().contains(PtFlags::HUGE_PAGE) {
+            sizes[2] += GIB_KIB;
+            continue;
+        }
+        for index in 0..512 {
+            // SAFETY: as above.
+            let pt = unsafe { entry(pd.addr(), index) };
+            if pt.is_present() {
+                let large = pt.flags().contains(PtFlags::HUGE_PAGE);
+                sizes[usize::from(large)] += MIB2_KIB;
+            }
+        }
+    }
+    sizes
 }
 
 /// Read the currently-active PML4 physical address from CR3.
@@ -1080,6 +1137,9 @@ pub enum MapError {
     UnalignedPhys,
     /// Frame allocator couldn't provide a new intermediate page table.
     FrameExhausted,
+    /// The memory cgroup of the task has no room for one: its `memory.max`. Only
+    /// [`map_4kb_demand`] says so. The ticket is that of the reclaim to wait for.
+    TableRefused(crate::reclaim::ReclaimTicket),
     /// A higher-level entry on the walk is marked HUGE_PAGE — the caller
     /// asked to overlay a 4 KiB mapping on top of a 1 GiB or 2 MiB
     /// page. Callers must explicitly demote before remapping; Stage-2
@@ -1405,7 +1465,7 @@ pub unsafe fn map_4kb(
     let _pt_guard = pt_lock_for(pml4_phys).lock();
 
     // SAFETY: validation and lock acquisition are immediately above.
-    unsafe { map_4kb_locked(pml4_phys, virt, phys, flags, true) }
+    unsafe { map_4kb_locked(pml4_phys, virt, phys, flags, Leaf::Remapped) }
 }
 
 /// Install a leaf while resolving a user-mode not-present page fault.
@@ -1440,7 +1500,18 @@ pub(crate) unsafe fn map_4kb_demand(
     let _pt_guard = pt_lock_for(pml4_phys).lock();
     // SAFETY: validation and the root mutation guard are immediately above;
     // the caller supplies the additional demand-fault/repair contract.
-    unsafe { map_4kb_locked(pml4_phys, virt, phys, flags, false) }
+    unsafe { map_4kb_locked(pml4_phys, virt, phys, flags, Leaf::Faulted) }
+}
+
+/// What a leaf is installed for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leaf {
+    /// Any mapping: this CPU may have a translation of the address.
+    Remapped,
+    /// As above, but the caller invalidates the whole range.
+    InRange,
+    /// A page fault, which is tried again if there is no room for a page table.
+    Faulted,
 }
 
 /// Install one validated leaf with the per-root page-table lock held.
@@ -1449,8 +1520,9 @@ unsafe fn map_4kb_locked(
     virt: VirtAddr,
     phys: PhysAddr,
     flags: PtFlags,
-    invalidate_local: bool,
+    leaf: Leaf,
 ) -> Result<(), MapError> {
+    let refusable = leaf == Leaf::Faulted;
     let idx = WalkIndices::from_virt(virt);
     // Intermediate tables need `USER` whenever the leaf does — the
     // CPU AND's the USER bits across every level of the walk, so a
@@ -1465,7 +1537,7 @@ unsafe fn map_4kb_locked(
     // SAFETY: caller guarantees pml4_phys is identity-reachable.
     let pml4 = unsafe { &mut *pml4_phys.kernel_mut_ptr::<PageTable>() };
     // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    let pdpt_phys = unsafe { ensure_next_table(&mut pml4.entries[idx.pml4], base_flags)? };
+    let pdpt_phys = unsafe { next_table(&mut pml4.entries[idx.pml4], base_flags, refusable)? };
 
     // SAFETY: pdpt_phys came either from an existing mapping we
     // validated, or from a freshly-allocated frame (identity-mapped).
@@ -1475,7 +1547,7 @@ unsafe fn map_4kb_locked(
         return Err(MapError::EncounteredHugePage);
     }
     // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    let pd_phys = unsafe { ensure_next_table(&mut pdpt.entries[idx.pdpt], base_flags)? };
+    let pd_phys = unsafe { next_table(&mut pdpt.entries[idx.pdpt], base_flags, refusable)? };
 
     // SAFETY: the pointer is non-null, aligned, and points to a live value for this access.
     let pd = unsafe { &mut *pd_phys.kernel_mut_ptr::<PageTable>() };
@@ -1483,7 +1555,7 @@ unsafe fn map_4kb_locked(
         return Err(MapError::EncounteredHugePage);
     }
     // SAFETY: the operation upholds its documented invariant (see surrounding context).
-    let pt_phys = unsafe { ensure_next_table(&mut pd.entries[idx.pd], base_flags)? };
+    let pt_phys = unsafe { next_table(&mut pd.entries[idx.pd], base_flags, refusable)? };
 
     // SAFETY: the pointer is non-null, aligned, and points to a live value for this access.
     let pt = unsafe { &mut *pt_phys.kernel_mut_ptr::<PageTable>() };
@@ -1511,7 +1583,7 @@ unsafe fn map_4kb_locked(
     // Local INVLPG is sufficient for a fresh mapping — peer CPUs have
     // no entry to invalidate. Remap/unmap call sites broadcast via
     // `invlpg_global`.
-    if invalidate_local {
+    if leaf == Leaf::Remapped {
         // SAFETY: INVLPG is always safe.
         unsafe {
             invlpg(virt);
@@ -1694,8 +1766,14 @@ fn kept_by_rewrite(old: PageTableEntry, phys: PhysAddr) -> PtFlags {
 /// on peer CPUs must follow with a `tlb_shootdown` request, which covers this
 /// CPU again, since the caller may have moved.
 ///
-/// On failure, earlier replacements remain installed and every changed page in
-/// the span is locally invalidated before return.
+/// `installed` gets the index of every page that had no leaf and has one now,
+/// under the root lock: the caller records the reverse-map owner once this
+/// returned. It is not called for a leaf that was replaced.
+///
+/// Without memory for a page table its pages stay unmapped and the error is
+/// returned at the end. Every leaf that was present is rewritten all the same,
+/// so none keeps an access that the caller takes away, and every changed page
+/// in the span is locally invalidated before return.
 ///
 /// # Safety
 /// Same live-root, identity-map, and backing-lifetime contract as
@@ -1705,6 +1783,7 @@ pub unsafe fn rewrite_4kb_scatter_range(
     base: VirtAddr,
     backing: &[PhysAddr],
     mut flags_for: impl FnMut(usize, PhysAddr) -> PtFlags,
+    mut installed: impl FnMut(usize),
 ) -> Result<(), MapError> {
     if !is_canonical(base) || base.raw() & 0xFFF != 0 {
         return Err(if is_canonical(base) {
@@ -1782,15 +1861,22 @@ pub unsafe fn rewrite_4kb_scatter_range(
                 }
             }
         }
+        if cached_pt.is_null() && result.is_err() {
+            // No memory for a table a moment ago: the page has no leaf to
+            // rewrite, and a fault maps it.
+            continue;
+        }
         let flags = flags_for(index, phys);
         if cached_pt.is_null() {
             // SAFETY: missing upper levels are created under the same guard.
-            if let Err(error) = unsafe { map_4kb_locked(pml4_phys, virt, phys, flags, false) } {
-                result = Err(error);
-                break;
+            match unsafe { map_4kb_locked(pml4_phys, virt, phys, flags, Leaf::InRange) } {
+                Ok(()) => {
+                    installed(index);
+                    // The next page must rediscover the table just created.
+                    cached_key = usize::MAX;
+                }
+                Err(error) => result = Err(error),
             }
-            // The next page must rediscover the table just created.
-            cached_key = usize::MAX;
         } else {
             let mut table_flags = PtFlags::PRESENT | PtFlags::WRITABLE;
             if flags.contains(PtFlags::USER) {
@@ -1809,6 +1895,9 @@ pub unsafe fn rewrite_4kb_scatter_range(
             // remains stable under the root mutation guard.
             let pt = unsafe { &mut *cached_pt };
             let leaf = &mut pt.entries[idx.pt];
+            if !leaf.is_present() {
+                installed(index);
+            }
             let kept = kept_by_rewrite(*leaf, phys);
             let mut flags = flags | PtFlags::PRESENT | kept;
             if kept.contains(PtFlags::SOFT_CLEAN) {
@@ -2454,6 +2543,12 @@ unsafe fn unmap_4kb_range_impl(
     }
 }
 
+/// `count_memcg_events` in `lru_lazyfree`, for so many pages of a memory cgroup, 0 being
+/// none.
+fn count_lazyfree((id, pages): (u32, u64)) {
+    crate::memcg::count_event(id, 0, crate::vmstat::VmEvent::Pglazyfree, pages);
+}
+
 /// Mark every present 4 KiB leaf in the run as MADV_FREE'd: set the software
 /// [`PtFlags::LAZYFREE`] bit and clear DIRTY + ACCESSED while keeping the
 /// leaf present and writable. A later store re-dirties the page entirely in
@@ -2498,6 +2593,8 @@ pub unsafe fn lazyfree_mark_4kb_local_range(
 
     let _pt_guard = pt_lock_for(pml4_phys).lock();
     let mut marked = 0;
+    let mut given_up = 0;
+    let mut of_cgroup = (0, 0);
     let per_page_invalidate = pages <= TLB_SINGLE_PAGE_FLUSH_CEILING;
     // SAFETY: root is identity-reachable per the caller's contract and the
     // per-root mutation lock remains held for the complete walk.
@@ -2543,6 +2640,16 @@ pub unsafe fn lazyfree_mark_4kb_local_range(
         );
         pt.entries[idx.pt] = PageTableEntry::new(leaf.addr(), flags);
         marked += 1;
+        if !leaf.flags().contains(PtFlags::LAZYFREE) {
+            given_up += 1;
+            // Pages beside each other are mostly of one cgroup.
+            let id = crate::memcg::of_frame(leaf.addr());
+            if id != of_cgroup.0 {
+                count_lazyfree(of_cgroup);
+                of_cgroup = (id, 0);
+            }
+            of_cgroup.1 += 1;
+        }
         if per_page_invalidate {
             // SAFETY: the just-rewritten leaf owns this page-aligned VA.
             unsafe { invlpg(virt) };
@@ -2553,6 +2660,9 @@ pub unsafe fn lazyfree_mark_4kb_local_range(
         // non-global flush retires stale-D local translations.
         unsafe { flush_user_tlb_local() };
     }
+    // `folio_mark_lazyfree`: one that was given up before counts no more.
+    crate::vmstat::count_event(crate::vmstat::VmEvent::Pglazyfree, given_up);
+    count_lazyfree(of_cgroup);
     Ok(marked)
 }
 
@@ -2582,10 +2692,62 @@ pub unsafe fn lazyfree_cancel_4kb(pml4_phys: PhysAddr, virt: VirtAddr) -> bool {
     .unwrap_or(false)
 }
 
+/// Write-protect the 4 KiB leaf that maps `phys` at `virt`, if it is writable and nobody has
+/// written to the page through it. Returns whether that is so. If it is, nobody will: the
+/// processor looks at the leaf again before it sets the dirty bit, whatever it has cached.
+/// A leaf that is not writable now may have been, so it says nothing.
+///
+/// # Safety
+/// `pml4_phys` must be identity-reachable (same as `map_4kb`), and a write fault on the page
+/// must be able to make it writable again.
+pub(crate) unsafe fn protect_unwritten_4kb(
+    pml4_phys: PhysAddr,
+    virt: VirtAddr,
+    phys: PhysAddr,
+) -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    // MADV_FREE clears the dirty bit of a page that was written to.
+    let marks = PtFlags::WRITABLE | PtFlags::DIRTY | PtFlags::LAZYFREE;
+    let unwritten = |leaf: u64| leaf & marks.bits() == PtFlags::WRITABLE.bits();
+    // SAFETY: forwarded to the caller's identity-reachability guarantee.
+    unsafe {
+        with_leaf_mut(pml4_phys, virt, |leaf| {
+            if leaf.addr() != phys {
+                return false;
+            }
+            // As in lazyfree_cancel_4kb.
+            let atomic = &*(leaf as *mut PageTableEntry as *const AtomicU64);
+            unwritten(atomic.load(Ordering::Acquire))
+                && unwritten(atomic.fetch_and(!PtFlags::WRITABLE.bits(), Ordering::AcqRel))
+        })
+    }
+    .unwrap_or(false)
+}
+
+/// Do to the leaf at `virt` what the processor does when a program writes to the page.
+/// Whether it could.
+///
+/// # Safety
+/// As [`protect_unwritten_4kb`].
+#[cfg(feature = "kernel-test")]
+pub(crate) unsafe fn __test_write_through_4kb(pml4_phys: PhysAddr, virt: VirtAddr) -> bool {
+    // SAFETY: forwarded caller contract.
+    unsafe {
+        with_leaf_mut(pml4_phys, virt, |leaf| {
+            let flags = leaf.flags();
+            *leaf = PageTableEntry::new(leaf.addr(), flags | PtFlags::DIRTY | PtFlags::ACCESSED);
+            flags.contains(PtFlags::WRITABLE)
+        })
+    }
+    .unwrap_or(false)
+}
+
 /// Linux `clear_soft_dirty`: write-protect the present 4 KiB leaf mapping
-/// `virt` and mark it [`PtFlags::SOFT_CLEAN`]. The caller invalidates the
-/// translation on every CPU before it reports the page as tracked; a store
-/// through a stale writable one until then is as if it came before the clear.
+/// `virt` and mark it [`PtFlags::SOFT_CLEAN`]. Returns whether it was writable.
+/// The caller then invalidates the translation on every CPU before it releases
+/// the region lock: whoever finds a leaf read-only, as fork, takes it that no CPU
+/// writes through it. A store through a stale writable translation until then is
+/// as if it came before the clear.
 ///
 /// # Safety
 /// `pml4_phys` must be identity-reachable (same as `map_4kb`), and a write
@@ -2599,11 +2761,23 @@ pub unsafe fn mark_soft_clean_4kb(pml4_phys: PhysAddr, virt: VirtAddr) -> bool {
             // software looks at the leaf under this root lock in between, and
             // the hardware ignores the mark.
             let atomic = &*(leaf as *mut PageTableEntry as *const AtomicU64);
-            atomic.fetch_and(!PtFlags::WRITABLE.bits(), Ordering::AcqRel);
+            let before = atomic.fetch_and(!PtFlags::WRITABLE.bits(), Ordering::AcqRel);
             atomic.fetch_or(PtFlags::SOFT_CLEAN.bits(), Ordering::AcqRel);
+            before & PtFlags::WRITABLE.bits() != 0
         })
     }
-    .is_some()
+    .unwrap_or(false)
+}
+
+/// What [`lazyfree_take_clean_4kb_range`] does with a page that MADV_FREE gave up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LazyFree {
+    /// Retire it.
+    Take,
+    /// It is in use after all: it stays, and is not given up any more.
+    Keep,
+    /// Leave it for another pass.
+    Leave,
 }
 
 /// Retire the still-clean [`PtFlags::LAZYFREE`] leaves in the run: each such
@@ -2615,11 +2789,11 @@ pub unsafe fn mark_soft_clean_4kb(pml4_phys: PhysAddr, virt: VirtAddr) -> bool {
 /// that starts after the swap finds the leaf empty and takes the ordinary
 /// demand-fault path instead of writing. Non-LAZYFREE leaves are untouched.
 ///
-/// A clean leaf at a page index (from `base`) that `discardable` rejects is
-/// never retired: its LAZYFREE bit is cleared and it stays mapped, as for a
-/// dirty leaf. The address-space caller rejects frames pinned for device
-/// access; like `markable` above, the predicate runs under the root lock and
-/// must take no lock. Linux backs off such a page in `try_to_unmap_one`
+/// What becomes of the clean leaf at a page index (from `base`) is for `verdict` to
+/// say. With [`LazyFree::Keep`] it is never retired: its LAZYFREE bit is cleared and
+/// it stays mapped, as for a dirty leaf. The address-space caller has frames kept that
+/// are pinned for device access; like `markable` above, the callback runs under the
+/// root lock and must take no lock. Linux backs off such a page in `try_to_unmap_one`
 /// (`ref_count != 1 + map_count`) and relies on the pinner marking the folio
 /// dirty; a device write never sets this leaf's DIRTY bit and NARF pins
 /// carry no dirty mark, so the mark is dropped instead.
@@ -2636,7 +2810,7 @@ pub unsafe fn lazyfree_take_clean_4kb_range(
     pml4_phys: PhysAddr,
     base: VirtAddr,
     pages: u64,
-    mut discardable: impl FnMut(u64) -> bool,
+    mut verdict: impl FnMut(u64) -> LazyFree,
     mut take: impl FnMut(PhysAddr, VirtAddr),
 ) -> Result<u64, MapError> {
     use core::sync::atomic::{AtomicU64, Ordering};
@@ -2712,13 +2886,17 @@ pub unsafe fn lazyfree_take_clean_4kb_range(
         let slot = unsafe {
             &*(core::ptr::addr_of_mut!(pt.entries[idx.pt]) as *mut u64 as *const AtomicU64)
         };
-        if !discardable(page) {
-            // Possibly written by a device since MADV_FREE: keep it. Clear
-            // only the software bit atomically, so a concurrent D-assist on
-            // this clean leaf is not lost. Bit 9 is ignored by the MMU, so
-            // no cached translation needs invalidating.
-            slot.fetch_and(!PtFlags::LAZYFREE.bits(), Ordering::AcqRel);
-            continue;
+        match verdict(page) {
+            LazyFree::Take => {}
+            LazyFree::Keep => {
+                // Possibly written by a device since MADV_FREE: keep it. Clear
+                // only the software bit atomically, so a concurrent D-assist on
+                // this clean leaf is not lost. Bit 9 is ignored by the MMU, so
+                // no cached translation needs invalidating.
+                slot.fetch_and(!PtFlags::LAZYFREE.bits(), Ordering::AcqRel);
+                continue;
+            }
+            LazyFree::Leave => continue,
         }
         let old = PageTableEntry::from_raw(slot.swap(0, Ordering::AcqRel));
         if old.flags().contains(PtFlags::DIRTY) {
@@ -3376,6 +3554,41 @@ pub unsafe fn translate(pml4_phys: PhysAddr, virt: VirtAddr) -> Option<PhysAddr>
     Some(e.addr()) // 4 KiB
 }
 
+/// Whether no page of `[lo, hi)`, both page aligned, is mapped. An entry without a
+/// table is passed over as a whole, so a large empty range is cheap.
+///
+/// # Safety
+/// As [`translate`].
+pub unsafe fn range_is_unmapped(pml4_phys: PhysAddr, lo: u64, hi: u64) -> bool {
+    let mut at = lo;
+    while at < hi {
+        let idx = WalkIndices::from_virt(VirtAddr::new(at));
+        let mut table = pml4_phys;
+        let absent = 'walk: {
+            for (index, bytes) in [
+                (idx.pml4, 1u64 << 39),
+                (idx.pdpt, 1 << 30),
+                (idx.pd, 1 << 21),
+                (idx.pt, 1 << 12),
+            ] {
+                // SAFETY: the root by the caller's contract, and below it a table that
+                // a present entry of the one above names.
+                let entry = unsafe { &*table.kernel_ptr::<PageTable>() }.entries[index];
+                if !entry.is_present() {
+                    break 'walk bytes;
+                }
+                if entry.flags().contains(PtFlags::HUGE_PAGE) {
+                    return false;
+                }
+                table = entry.addr();
+            }
+            return false;
+        };
+        at = (at & !(absent - 1)).saturating_add(absent);
+    }
+    true
+}
+
 /// Ensure the entry at `slot` references a present, non-huge
 /// intermediate table. Allocates a zeroed frame if the slot is empty.
 /// Returns the physical address of the next-level table.
@@ -3389,6 +3602,20 @@ unsafe fn ensure_next_table(
     slot: &mut PageTableEntry,
     flags: PtFlags,
 ) -> Result<PhysAddr, MapError> {
+    // SAFETY: forwarded caller contract.
+    unsafe { next_table(slot, flags, false) }
+}
+
+/// [`ensure_next_table`]. With `refusable` a new table of a program that takes a memory
+/// cgroup past its `memory.max` is [`MapError::TableRefused`].
+///
+/// # Safety
+/// As [`ensure_next_table`].
+unsafe fn next_table(
+    slot: &mut PageTableEntry,
+    flags: PtFlags,
+    refusable: bool,
+) -> Result<PhysAddr, MapError> {
     if slot.is_present() {
         if slot.flags().contains(PtFlags::HUGE_PAGE) {
             return Err(MapError::EncounteredHugePage);
@@ -3397,6 +3624,13 @@ unsafe fn ensure_next_table(
     }
     let frame = crate::alloc_frame().map_err(|_| MapError::FrameExhausted)?;
     let phys = frame.start_address();
+    // `GFP_PGTABLE_USER`, but not `GFP_PGTABLE_KERNEL`.
+    if flags.contains(PtFlags::USER) {
+        if let Err(ticket) = crate::kmem::charge_table(phys, refusable) {
+            crate::frame::free_frame(frame);
+            return Err(MapError::TableRefused(ticket));
+        }
+    }
     crate::frame::__pagetable_register(phys.raw());
     // Caller promises identity-mapped reachability; the unsafe lives
     // inside PageTable::zero_at.

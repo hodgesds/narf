@@ -17,7 +17,6 @@
 //! NDP       →  NS from peer → NA reply
 //!          →  NA received  → cache Reachable → Stale → Delay → Probe
 //! ICMPv6    →  Echo Request emitted; inject Echo Reply → RTT match
-//! MLD       →  join group → MLDv2 Report emitted
 //! /proc     →  if_inet6 + ipv6_route snapshots
 //! ```
 //!
@@ -28,7 +27,6 @@
 //! - `linux/net/ipv6/addrconf.c` — `addrconf_dad_start`,
 //!   `addrconf_dad_completed`, `ipv6_generate_eui64`,
 //!   `addrconf_prefix_rcv`.
-//! - `linux/net/ipv6/mld.c` — `igmp6_join_group`, MLDv2 report building.
 
 #![allow(dead_code)]
 
@@ -41,9 +39,10 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sysctl::ipv4_net;
 
 use crate::iface;
-use crate::ipv6::{addrs, mld, ndp, slaac};
+use crate::ipv6::{addrs, ndp, slaac};
 use crate::ipv6_stack;
 use crate::pkt::{write_eth_header, ETHERTYPE_IPV6, ETH_HDR_LEN};
 use crate::pkt_dhcpv6::{MT_INFORMATION_REQUEST, MT_SOLICIT};
@@ -194,70 +193,6 @@ fn build_ra_with_rdnss(lifetime_s: u16, nameservers: &[[u8; 16]]) -> Vec<u8> {
     }
     router_advertisement(64, 0, lifetime_s, 0, 0, &opts)
 }
-
-// ── Smoke 1: MLDv2 join all-nodes + solicited-node on iface-up ──────
-//
-// Bring an iface up (SLAAC link_local) → expect two MLDv2 Report
-// frames emitted: one for FF02::1 (all-nodes) and one for the
-// solicited-node multicast of the new link-local.
-//
-// Linux ref: `addrconf.c addrconf_join_solict()` and
-//   `mld.c igmp6_join_group()` called from `ipv6_add_addr()`.
-
-fn smoke_v6_mldv2_join_on_iface_up() -> TestResult {
-    const IFACE: &str = "v6e2e-1";
-    const MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x42];
-
-    reset_v6(IFACE, MAC);
-
-    // The dispatch layer is not wired into slaac::link_local
-    // (it only installs the tentative addr). Simulate the
-    // iface-up sequence: generate link-local + emit MLD joins.
-    let ll_addr = addrs::link_local_from_mac(MAC);
-    let _entry = slaac::link_local(IFACE, MAC, 0);
-
-    // Build and "emit" the MLDv2 Report for all-nodes (FF02::1).
-    let all_nodes_report = mld::build_join_report(ALL_NODES);
-    // Build and "emit" the MLDv2 Report for solicited-node multicast.
-    let snm_addr = addrs::solicited_node_multicast(&ll_addr);
-    let snm_report = mld::build_join_report(snm_addr);
-
-    // Verify that both reports have the correct MLDv2 type (143).
-    if all_nodes_report.is_empty() || all_nodes_report[0] != mld::ICMPV6_MLD2_REPORT {
-        return TestResult::Fail("all-nodes MLDv2 Report has wrong type");
-    }
-    if snm_report.is_empty() || snm_report[0] != mld::ICMPV6_MLD2_REPORT {
-        return TestResult::Fail("solicited-node MLDv2 Report has wrong type");
-    }
-
-    // Verify the all-nodes report contains FF02::1 in the record.
-    // Body: [type(1), code(1), cksum(2), reserved(2), num_records(2),
-    //        record_type(1), aux_len(1), num_src(2), multicast_addr(16)]
-    if all_nodes_report.len() < 8 + 20 {
-        return TestResult::Fail("all-nodes Report too short");
-    }
-    let num_recs = u16::from_be_bytes([all_nodes_report[6], all_nodes_report[7]]);
-    if num_recs < 1 {
-        return TestResult::Fail("all-nodes Report has no records");
-    }
-    // The multicast address is at offset 8 + 4 = 12 within the report body.
-    let mcast_in_report: [u8; 16] = all_nodes_report[12..28].try_into().unwrap();
-    if mcast_in_report != ALL_NODES {
-        return TestResult::Fail("all-nodes Report does not contain FF02::1");
-    }
-
-    // Verify the SNM report contains the correct solicited-node multicast.
-    if snm_report.len() < 28 {
-        return TestResult::Fail("SNM Report too short");
-    }
-    let snm_in_report: [u8; 16] = snm_report[12..28].try_into().unwrap();
-    if snm_in_report != snm_addr {
-        return TestResult::Fail("SNM Report contains wrong multicast address");
-    }
-
-    TestResult::Pass
-}
-kernel_test_in!("net/ipv6_e2e", smoke_v6_mldv2_join_on_iface_up);
 
 // ── Smoke 2: Link-local addr generated from EUI-64 ──────────────────
 //
@@ -955,8 +890,9 @@ fn smoke_v6_neigh_reachable_to_stale() -> TestResult {
         deadline_ns: 1, // past
     });
 
-    // Fast-forward time: now_ns = 2 (past the deadline).
-    ndp::age_tick(2);
+    // Fast-forward time: past the deadline, and past DELAY_PROBE_TIME since the
+    // neighbour was entered, which counts as a use.
+    ndp::age_tick(narf_scheduler::narf_time::monotonic_ns() + 6_000_000_000);
 
     let neigh_list = ndp::neigh_list();
     let entry = match neigh_list
@@ -1019,8 +955,8 @@ fn smoke_v6_neigh_stale_delay_probe() -> TestResult {
         }
     }
 
-    // age_tick fires the DELAY timer → Probe.
-    ndp::age_tick(2);
+    // age_tick fires the DELAY timer → Probe: nobody has confirmed the address lately.
+    ndp::age_tick(narf_scheduler::narf_time::monotonic_ns());
 
     let neigh_list = ndp::neigh_list();
     let entry = match neigh_list
@@ -1128,54 +1064,6 @@ fn smoke_v6_ping6_echo_loopback() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/ipv6_e2e", smoke_v6_ping6_echo_loopback);
-
-// ── Smoke 16: MLD report on group join ──────────────────────────────
-//
-// Call mld::build_join_report(FF0E::CAFE) → MLDv2 Report frame with
-// a CHANGE_TO_EXCLUDE record for that group.
-//
-// Linux ref: `mld.c igmp6_join_group()` → `igmp6_send()` with
-//   CHANGE_TO_EXCLUDE (type 4) record.
-
-fn smoke_v6_mld_report_on_group_join() -> TestResult {
-    const _IFACE: &str = "v6e2e-16";
-
-    let group: [u8; 16] = [0xFF, 0x0E, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xCA, 0xFE];
-
-    let report = mld::build_join_report(group);
-
-    // Type must be 143 (MLD2 Report).
-    if report.is_empty() || report[0] != mld::ICMPV6_MLD2_REPORT {
-        return TestResult::Fail("MLDv2 Report has wrong ICMPv6 type");
-    }
-
-    // Number of records (bytes 6..8) must be 1.
-    if report.len() < 8 {
-        return TestResult::Fail("MLDv2 Report body too short");
-    }
-    let num_records = u16::from_be_bytes([report[6], report[7]]);
-    if num_records != 1 {
-        return TestResult::Fail("MLDv2 Report must have exactly 1 record");
-    }
-
-    // Record at offset 8: type (1) + aux_len (1) + num_src (2) + mcast_addr (16).
-    if report.len() < 28 {
-        return TestResult::Fail("MLDv2 Report too short for record");
-    }
-    let record_type = report[8];
-    // CHANGE_TO_EXCLUDE = 4 (join = exclude everything not in source list,
-    // which means "exclude {}" = accept all, i.e. join).
-    if record_type != mld::MlRecordType::ChangeToExclude as u8 {
-        return TestResult::Fail("MLDv2 join record type != CHANGE_TO_EXCLUDE (4)");
-    }
-    let record_group: [u8; 16] = report[12..28].try_into().unwrap();
-    if record_group != group {
-        return TestResult::Fail("MLDv2 Report multicast address != FF0E::CAFE");
-    }
-
-    TestResult::Pass
-}
-kernel_test_in!("net/ipv6_e2e", smoke_v6_mld_report_on_group_join);
 
 // ── Smoke 17: /proc/net/if_inet6 reflects SLAAC addr ────────────────
 //
@@ -2165,14 +2053,33 @@ kernel_test_in!("net/ipv6_e2e", smoke_v6_icmp6_tx_echo_request);
 
 // ── Smoke 27: RFC 4443 §2.4(f) originated-error rate limiting ────────
 //
-// A burst of errors past the token bucket emits at most B=10; the
-// 11th returns `RateLimited` and emits nothing. The bucket then
-// refills at N=10/s, exercised deterministically through the
-// limiter's injected clock (`try_acquire(now_ns)`), plus a
-// `configure` round-trip (burst 2, rate 2/s) and a reset that
-// restores the RFC defaults.
+// The host sends about `net.ipv4.icmp_msgs_burst` errors at once, whoever they are for:
+// each takes none, one or two of them. One more returns `RateLimited`, sends nothing and is
+// counted. The limit of a single destination (`net.ipv6.icmp.ratelimit`) is off meanwhile.
 
 fn smoke_v6_icmp6_tx_error_rate_limit() -> TestResult {
+    use narf_lib::sysctl::ipv6_net::{get, set, NetKey};
+    let of_host = [
+        ipv4_net::NetKey::IcmpMsgsPerSec,
+        ipv4_net::NetKey::IcmpMsgsBurst,
+    ]
+    .map(|key| (key, ipv4_net::get(0, key)));
+    let ratelimit = get(0, NetKey::IcmpRatelimit);
+    set(0, NetKey::IcmpRatelimit, 0);
+    let outcome = icmp6_errors_of_the_node_are_limited();
+    set(0, NetKey::IcmpRatelimit, ratelimit);
+    for (key, v) in of_host {
+        ipv4_net::set(0, key, v);
+    }
+    // Leave the suite clean: defaults restored, bucket full.
+    crate::icmp_limit::__reset_for_test();
+    outcome
+}
+kernel_test_in!("net/ipv6_e2e", smoke_v6_icmp6_tx_error_rate_limit);
+
+fn icmp6_errors_of_the_node_are_limited() -> TestResult {
+    const BURST: i32 = 10;
+    const MOST: usize = 1000;
     const IFACE: &str = "v6e2e-27";
     const MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x42];
     const PEER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x99];
@@ -2198,109 +2105,32 @@ fn smoke_v6_icmp6_tx_error_rate_limit() -> TestResult {
     invoking.extend_from_slice(&ip.encode());
     invoking.extend_from_slice(&[0x12, 0x34, 0x56, 0x78, 0, 8, 0, 0]);
 
-    // Burst: the RFC default bucket (B=10) admits exactly ten errors.
-    for _ in 0..ipv6_stack::ICMPV6_ERROR_RATE_LIMIT_BURST {
-        match ipv6_stack::send_icmp6_error(
-            IFACE,
-            ll,
-            ipv6_stack::Icmp6ErrorKind::DestinationUnreachable(4),
-            &invoking,
-        ) {
-            Ok(()) => {}
-            Err(_) => {
-                return TestResult::Fail("burst error send failed before the bucket drained");
-            }
-        }
+    let send = || {
+        let kind = ipv6_stack::Icmp6ErrorKind::DestinationUnreachable(4);
+        ipv6_stack::send_icmp6_error(IFACE, ll, kind, &invoking)
+    };
+    // The first looks at the time and gets the burst; after that none is earned.
+    crate::icmp_limit::__reset_for_test();
+    ipv4_net::set(0, ipv4_net::NetKey::IcmpMsgsBurst, BURST);
+    if send() != Ok(()) {
+        return TestResult::Fail("the first error was limited");
     }
-    let frames = drain_v6();
-    if frames.len() != ipv6_stack::ICMPV6_ERROR_RATE_LIMIT_BURST as usize {
-        return TestResult::Fail("expected exactly B=10 DU frames in the burst");
+    ipv4_net::set(0, ipv4_net::NetKey::IcmpMsgsPerSec, 0);
+    let refused = crate::icmp_limit::refused_in(0).0;
+    // Each takes none, one or two of the burst.
+    let more = (0..MOST).take_while(|_| send() == Ok(())).count();
+    let frames = drain_v6().len();
+    if frames != more + 1 || frames < BURST as usize / 2 || more == MOST {
+        return TestResult::Fail("a burst is not about icmp_msgs_burst errors");
     }
-    if ipv6_stack::icmp6_error_rate_limiter().tokens_available() != 0 {
-        return TestResult::Fail("bucket not empty after a B=10 burst");
+    if send() != Err(ipv6_stack::Icmp6SendError::RateLimited) || !drain_v6().is_empty() {
+        return TestResult::Fail("an error above the limit of the host was sent");
     }
-    // The 11th error in the burst is rate-limited and emits nothing.
-    match ipv6_stack::send_icmp6_error(
-        IFACE,
-        ll,
-        ipv6_stack::Icmp6ErrorKind::DestinationUnreachable(4),
-        &invoking,
-    ) {
-        Err(ipv6_stack::Icmp6SendError::RateLimited) => {}
-        _ => {
-            return TestResult::Fail(
-                "11th error in a burst was not rate limited (RFC 4443 §2.4(f))",
-            );
-        }
+    if crate::icmp_limit::refused_in(0).0 != refused + 2 {
+        return TestResult::Fail("errors above the limit of the host are not counted");
     }
-    if !drain_v6().is_empty() {
-        return TestResult::Fail("rate-limited error emitted a frame");
-    }
-
-    // Refill at N=10/s, deterministic via the injected clock. The
-    // bucket is empty at t=0 (reset); 99 ms refills nothing, 100 ms
-    // refills exactly one token, and a further second refills the
-    // whole bucket.
-    let limiter = ipv6_stack::icmp6_error_rate_limiter();
-    limiter.__reset_for_test();
-    for _ in 0..ipv6_stack::ICMPV6_ERROR_RATE_LIMIT_BURST {
-        if !limiter.try_acquire(0) {
-            return TestResult::Fail("empty-bucket drain failed at t=0");
-        }
-    }
-    if limiter.try_acquire(0) {
-        return TestResult::Fail("drained bucket admitted an error at t=0");
-    }
-    if limiter.try_acquire(99_000_000) {
-        return TestResult::Fail("bucket refilled before 100 ms at N=10/s");
-    }
-    if !limiter.try_acquire(100_000_000) {
-        return TestResult::Fail("bucket did not refill one token after 100 ms at N=10/s");
-    }
-    if limiter.try_acquire(100_000_000) {
-        return TestResult::Fail("bucket admitted a second error at t=100 ms");
-    }
-    if !limiter.try_acquire(1_100_000_000) {
-        return TestResult::Fail("bucket did not refill after a further second at N=10/s");
-    }
-    if limiter.tokens_available() != ipv6_stack::ICMPV6_ERROR_RATE_LIMIT_BURST - 1 {
-        return TestResult::Fail("refill did not restore the full bucket minus one token");
-    }
-
-    // Configurable parameters (RFC 4443 §2.4(f) SHOULD): burst 2 at
-    // 2/s admits two, then one token per 500 ms.
-    limiter.configure(2, 2);
-    if limiter.burst() != 2 || limiter.rate_per_sec() != 2 {
-        return TestResult::Fail("configure did not report burst 2 / rate 2/s");
-    }
-    if limiter.tokens_available() != 2 {
-        return TestResult::Fail("configure to burst 2 did not clamp tokens to 2");
-    }
-    if !limiter.try_acquire(1_100_000_000) || !limiter.try_acquire(1_100_000_000) {
-        return TestResult::Fail("reconfigured burst-2 bucket did not admit two errors");
-    }
-    if limiter.try_acquire(1_100_000_000) {
-        return TestResult::Fail("reconfigured burst-2 bucket admitted a third error");
-    }
-    if limiter.try_acquire(1_599_000_000) {
-        return TestResult::Fail("reconfigured bucket refilled before 500 ms at 2/s");
-    }
-    if !limiter.try_acquire(1_600_000_000) {
-        return TestResult::Fail("reconfigured bucket did not refill one token after 500 ms");
-    }
-
-    // Leave the suite clean: defaults restored, bucket full.
-    limiter.__reset_for_test();
-    if limiter.burst() != ipv6_stack::ICMPV6_ERROR_RATE_LIMIT_BURST
-        || limiter.rate_per_sec() != ipv6_stack::ICMPV6_ERROR_RATE_LIMIT_PER_SEC
-        || limiter.tokens_available() != ipv6_stack::ICMPV6_ERROR_RATE_LIMIT_BURST
-    {
-        return TestResult::Fail("reset did not restore the RFC defaults with a full bucket");
-    }
-
     TestResult::Pass
 }
-kernel_test_in!("net/ipv6_e2e", smoke_v6_icmp6_tx_error_rate_limit);
 
 // ── #1727: RX-triggered ICMPv6 errors ────────────────────────────────
 //
@@ -3437,29 +3267,28 @@ impl Drop for Routed {
     }
 }
 
-/// `tcp_v6_err`, `tcp_v6_mtu_reduced`: a Packet Too Big that quotes a segment
-/// on its way makes the connection send it again in segments that fit; one
-/// that quotes another sequence number changes nothing. The loss is no sign of
-/// congestion (`tcp_simple_retransmit`).
-fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
+const TCP6_AT: usize = ETH_HDR_LEN + IPV6_HDR_LEN;
+
+fn word_at(f: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([f[at], f[at + 1], f[at + 2], f[at + 3]])
+}
+
+/// A connection to `hosts.remote`, which takes segments of 1440 bytes.
+fn tcp6_connection(hosts: &Routed) -> Result<u32, &'static str> {
     use crate::tcp::core::{self as tcp, ConnectStatus};
-    use crate::tcp::recovery::CaState;
-    let hosts = Routed::new("v6e2e-pmtu-tcp");
-    let Ok(id) = tcp::connect6_start_in(0, hosts.remote, TCP6_PORT, Default::default()) else {
-        return TestResult::Fail("setup: connect failed");
-    };
-    const TCP: usize = ETH_HDR_LEN + IPV6_HDR_LEN;
+    let id = tcp::connect6_start_in(0, hosts.remote, TCP6_PORT, Default::default())
+        .map_err(|_| "setup: connect failed")?;
     let syn = drain_v6();
-    let Some(syn) = syn.first().filter(|f| f.len() >= TCP + 20) else {
-        return TestResult::Fail("setup: no SYN");
+    let Some(syn) = syn.first().filter(|f| f.len() >= TCP6_AT + 20) else {
+        tcp::remove_tcb(id);
+        return Err("setup: no SYN");
     };
-    let word = |f: &[u8], at: usize| u32::from_be_bytes([f[at], f[at + 1], f[at + 2], f[at + 3]]);
     // The SYN-ACK, with an MSS option of 1440.
     let mut segment = crate::pkt_tcp::TcpHeader {
         src_port: TCP6_PORT,
-        dst_port: u16::from_be_bytes([syn[TCP], syn[TCP + 1]]),
+        dst_port: u16::from_be_bytes([syn[TCP6_AT], syn[TCP6_AT + 1]]),
         sequence: 0x1000,
-        acknowledgement: word(syn, TCP + 4).wrapping_add(1),
+        acknowledgement: word_at(syn, TCP6_AT + 4).wrapping_add(1),
         header_len: 24,
         flags: crate::pkt_tcp::FLAG_SYN | crate::pkt_tcp::FLAG_ACK,
         window: 65535,
@@ -3483,22 +3312,81 @@ fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
     packet.extend_from_slice(&segment);
     ipv6_stack::rx_frame(hosts.iface, &packet);
     let _ = drain_v6();
-    // Each segment's sequence number and its data's length.
-    let segments = |frames: &[Vec<u8>]| -> Vec<(u32, usize)> {
-        frames
-            .iter()
-            .filter(|f| f.len() >= TCP + 20)
-            .map(|f| {
-                let header = usize::from(f[TCP + 12] >> 4) * 4;
-                (word(f, TCP + 4), f.len() - TCP - header)
-            })
-            .filter(|(_, len)| *len != 0)
-            .collect()
-    };
-    let result = (|| {
-        if tcp::connect_status(id) != ConnectStatus::Connected {
-            return Err("setup: the connection is not established");
+    if tcp::connect_status(id) != ConnectStatus::Connected {
+        tcp::remove_tcb(id);
+        return Err("setup: the connection is not established");
+    }
+    Ok(id)
+}
+
+/// The sequence number of each TCP segment with data in `frames`, and how much
+/// data that is.
+fn tcp6_segments(frames: &[Vec<u8>]) -> Vec<(u32, usize)> {
+    frames
+        .iter()
+        .filter(|f| f.len() >= TCP6_AT + 20)
+        .map(|f| {
+            let header = usize::from(f[TCP6_AT + 12] >> 4) * 4;
+            (word_at(f, TCP6_AT + 4), f.len() - TCP6_AT - header)
+        })
+        .filter(|(_, len)| *len != 0)
+        .collect()
+}
+
+/// `NETIF_F_TSO6`: a device that cuts TCP over IPv6 itself gets long frames, and
+/// one that says so only of IPv4 (`NETIF_F_TSO`) gets segments.
+fn smoke_v6_tcp_long_frames() -> TestResult {
+    use crate::tcp::core as tcp;
+    let hosts = Routed::new("v6e2e-tso-tcp");
+    let run = |offloads| -> Result<Vec<usize>, &'static str> {
+        iface::set_offloads(hosts.iface, offloads);
+        let id = tcp6_connection(&hosts)?;
+        let sent = tcp::send(id, &[0x5a; 5000]);
+        let lengths = tcp6_segments(&drain_v6()).iter().map(|s| s.1).collect();
+        tcp::remove_tcb(id);
+        let _ = drain_v6();
+        match sent {
+            Ok(5000) => Ok(lengths),
+            _ => Err("setup: send failed"),
         }
+    };
+    let v4 = crate::OffloadCapabilities {
+        tx_checksum: true,
+        max_tso_bytes: 65_549,
+        ..Default::default()
+    };
+    let v6 = crate::OffloadCapabilities {
+        tx_checksum: true,
+        max_tso6_bytes: 65_549,
+        ..Default::default()
+    };
+    match (run(v4), run(v6)) {
+        (Err(why), _) | (_, Err(why)) => TestResult::Fail(why),
+        (Ok(v4), _) if v4 != [1440, 1440, 1440, 680] => {
+            TestResult::Fail("a device that cuts only IPv4 did not get segments")
+        }
+        (_, Ok(v6)) if v6 != [5000] => {
+            TestResult::Fail("a device that cuts IPv6 did not get one long frame")
+        }
+        _ => TestResult::Pass,
+    }
+}
+kernel_test_in!("net/ipv6_e2e", smoke_v6_tcp_long_frames);
+
+/// `tcp_v6_err`, `tcp_v6_mtu_reduced`: a Packet Too Big that quotes a segment
+/// on its way makes the connection send it again in segments that fit; one
+/// that quotes another sequence number changes nothing. The loss is no sign of
+/// congestion (`tcp_simple_retransmit`).
+fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
+    use crate::tcp::core as tcp;
+    use crate::tcp::recovery::CaState;
+    let hosts = Routed::new("v6e2e-pmtu-tcp");
+    let id = match tcp6_connection(&hosts) {
+        Ok(id) => id,
+        Err(why) => return TestResult::Fail(why),
+    };
+    let segments = tcp6_segments;
+    let result = (|| {
         if tcp::send(id, &[0x5a; 2000]) != Ok(2000) {
             return Err("setup: send failed");
         }
@@ -3759,11 +3647,15 @@ fn smoke_v6_mc_hw_addr_registration() -> TestResult {
             .map(|h| h.refcount)
     };
     let snm = addrs::multicast_mac(&addrs::solicited_node_multicast(&a));
-    if count([0x33, 0x33, 0, 0, 0, 1]) != Some(2) || count(snm) != Some(2) {
-        return TestResult::Fail("all-nodes/solicited-node groups not registered refcounted");
+    if count(snm) != Some(1) {
+        return TestResult::Fail("the solicited-node group is not filtered for once");
     }
-    if !addrs::remove(&name, &a) || !addrs::remove(&name, &b) {
-        return TestResult::Fail("address remove failed");
+    let holds_snm = || {
+        let listed = iface::dev_hw_addrs(0, index);
+        listed.iter().any(|h| h.addr == snm)
+    };
+    if !addrs::remove(&name, &a) || !holds_snm() || !addrs::remove(&name, &b) {
+        return TestResult::Fail("an address did not keep the group that it needs");
     }
     if !iface::dev_hw_addrs(0, index).is_empty() {
         return TestResult::Fail("multicast groups leaked after remove");

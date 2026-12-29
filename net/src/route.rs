@@ -49,11 +49,13 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use narf_lib::tcb_arena::TcbArc;
 
 use crate::fib_rules::{RuleFlow, RuleSet, Shown, THIS_HOST};
 use crate::ifaddr::{iface_addrs, prefix_to_mask, IfaceAddr};
 use crate::ipv4::Ipv4Addr;
+use crate::nexthop::Nexthop;
 use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, Place, PrefixTrie};
@@ -63,14 +65,18 @@ use narf_lib::tcb_map::TcbChunks;
 mod hops;
 pub mod metrics;
 mod nexthop;
+mod object;
+pub(crate) mod redirect;
 
 pub use crate::fib_rules::FibRule;
+pub use crate::nexthop::Gateway;
 pub use hops::HopMatch;
 pub(crate) use hops::{device_up, Hop, Hops};
 pub(crate) use nexthop::{
     address_added, carrier_changed, device_down, gateway_changed, gateway_route,
     gateways_forgotten, recheck_device,
 };
+pub(crate) use object::{forget_objects, objects_changed, scopes_through};
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -91,7 +97,7 @@ impl Ipv4Net {
 }
 
 /// `ip` as a [`PrefixTrie`] key.
-fn key(ip: Ipv4Addr) -> u128 {
+pub(crate) fn key(ip: Ipv4Addr) -> u128 {
     u128::from(ip.to_u32()) << 96
 }
 
@@ -120,8 +126,8 @@ pub struct Route {
     /// Destination network (address + prefix length).
     pub dst: Ipv4Net,
     /// Next-hop router. `None` means the destination is directly connected
-    /// (link-local delivery). Ref: Linux `fib_nh.fib_nh_gw4`.
-    pub gateway: Option<Ipv4Addr>,
+    /// (link-local delivery). Ref: Linux `fib_nh_common.nhc_gw`.
+    pub gateway: Option<Gateway>,
     /// Egress interface name.
     pub iface: String,
     /// Preferred source address hint. When set, `src_for` skips the
@@ -166,6 +172,10 @@ pub struct FibAlias {
     /// `route` are then those of the first (`fib_info_nhc`). Empty where `route`
     /// has the only one.
     pub(crate) hops: Hops,
+    /// The object that has the next hops (`fi->nh`): `route` has then no device and no
+    /// gateway, and `hops` is empty. `None` in what a lookup returns, which is the
+    /// route through the one that the flow takes.
+    pub(crate) nh: Option<TcbArc<Nexthop>>,
     /// `fib_metrics`.
     pub(crate) metrics: metrics::Held,
     /// `fn_alias_kmem` and `trie_leaf_kmem` are SLAB_ACCOUNT. Empty for a
@@ -213,6 +223,7 @@ impl From<Route> for FibAlias {
             onlink: false,
             default_at: -1,
             hops: Hops::default(),
+            nh: None,
             metrics: metrics::Held::default(),
             _memory: ObjMemory::default(),
         }
@@ -235,6 +246,7 @@ impl FibAlias {
         self.onlink == other.onlink
             && self.kind == other.kind
             && self.same_hops(other)
+            && self.object_id() == other.object_id()
             && self.metrics == other.metrics
             && a.gateway == b.gateway
             && a.iface == b.iface
@@ -261,9 +273,10 @@ impl FibAlias {
     fn serves(&self, flow: &Flow4<'_>) -> bool {
         self.serves_tos(flow.tos)
             && (!flow.onlink || self.route.scope >= Scope::Link)
-            && (refusal(self.kind).is_some()
+            && (self.errno().is_some()
                 || self.a_hop_serves(flow)
                 || (self.hops.is_empty()
+                    && self.nh.is_none()
                     && (flow.any_carrier || !self.unusable())
                     && flow.oif.is_none_or(|name| self.route.iface == name)))
     }
@@ -440,7 +453,7 @@ pub(crate) fn ports_of(proto: u8, segment: &[u8]) -> (u16, u16) {
 pub struct RouteMatch<'a> {
     pub iface: Option<&'a str>,
     pub metric: Option<u32>,
-    pub gateway: Option<Ipv4Addr>,
+    pub gateway: Option<Gateway>,
     /// 0 (`RTPROT_UNSPEC`) matches any protocol.
     pub protocol: u8,
     /// 0 (`RTN_UNSPEC`) matches any type.
@@ -453,6 +466,8 @@ pub struct RouteMatch<'a> {
     pub hops: &'a [HopMatch],
     /// Only a route with one next hop.
     pub single: bool,
+    /// The number of its next hop object (RTA_NH_ID), 0 is any or none.
+    pub nh_id: u32,
     /// The RTA_METRICS of the request, whose values the route has to have.
     pub metrics: Option<&'a [u8]>,
 }
@@ -473,7 +488,8 @@ impl RouteMatch<'_> {
             && (self.protocol == 0 || route.protocol == self.protocol)
             && (self.kind == 0 || alias.kind == self.kind)
             && (self.hops.is_empty() || alias.has_hops(self.hops))
-            && (!self.single || alias.hops.is_empty())
+            && (!self.single || (alias.hops.is_empty() && alias.nh.is_none()))
+            && (self.nh_id == 0 || alias.object_id() == Some(self.nh_id))
             && self
                 .metrics
                 .is_none_or(|asked| alias.metrics.get().matches(asked))
@@ -486,12 +502,12 @@ pub struct RouteResult {
     /// Egress interface.
     pub iface: String,
     /// Next-hop IP (gateway, or `dst` itself for direct delivery).
-    pub nexthop: Ipv4Addr,
+    pub nexthop: Gateway,
     /// Preferred source address (after `src_for` is run).
     pub src: Ipv4Addr,
     /// The raw gateway (for callers that need to distinguish direct from
     /// routed delivery).
-    pub gateway: Option<Ipv4Addr>,
+    pub gateway: Option<Gateway>,
     /// What the route says of the MTU and the TTL.
     pub metrics: metrics::PacketMetrics,
 }
@@ -508,6 +524,8 @@ struct Fib {
     tables: Tables,
     /// Which of them a packet is looked up in (`net->ipv4.rules_ops`).
     rules: RuleSet,
+    /// `net->ipv4.rt_genid`.
+    changes: u64,
 }
 
 impl Default for Fib {
@@ -528,7 +546,21 @@ impl Fib {
         Self {
             tables: TcbMap::new(),
             rules: RuleSet::new(DEFAULT_RULES),
+            changes: 0,
         }
+    }
+
+    /// `rt_genid_bump_ipv4`: whoever keeps a way that it has looked up looks it up again.
+    fn changed(&mut self) {
+        self.changes += 1;
+        CHANGES.fetch_add(1, Ordering::Release);
+    }
+
+    /// [`Self::changed`] for a route to `dst` that came or went, and what errors said of the
+    /// ways there with it.
+    fn changed_at(&mut self, net_ns_id: u64, dst: Ipv4Net) {
+        crate::ip_pmtu::forget(net_ns_id, dst);
+        self.changed();
     }
 
     /// `fib_get_table`.
@@ -574,6 +606,26 @@ impl Fib {
 
 static ROUTE_TABLE: PerNet<Fib> = PerNet::new(Fib::new());
 
+/// How often the ways of any namespace have changed: only then does whoever keeps one ask for
+/// [`changes_in`] its own, which takes a lock.
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// See [`CHANGES`].
+pub(crate) fn changes() -> u64 {
+    CHANGES.load(Ordering::Acquire)
+}
+
+/// `rt_genid_ipv4`: another number than before if a way that was looked up in namespace
+/// `net_ns_id` may be another one now.
+pub(crate) fn changes_in(net_ns_id: u64) -> u64 {
+    ROUTE_TABLE.of(net_ns_id).lock().changes
+}
+
+/// `rt_cache_flush`: something that ways depend on has changed in namespace `net_ns_id`.
+pub(crate) fn cache_flush(net_ns_id: u64) {
+    ROUTE_TABLE.of(net_ns_id).lock().changed();
+}
+
 /// Whether a namespace has, or had, other rules than the default ones. Until then
 /// no packet takes a lock to ask for them.
 static RULES_CHANGED: AtomicBool = AtomicBool::new(false);
@@ -597,6 +649,7 @@ fn insert_alias(fib: &mut Fib, alias: FibAlias) {
     // a temporary metric and then the final one before deleting the
     // temporary: replacing across metrics made that delete remove the only
     // default route.
+    let net_ns_id = alias.route.net_ns_id;
     let table = fib.new_table(alias.route.table);
     let (dst, rank) = (alias.route.dst, alias.rank());
     let same =
@@ -615,6 +668,7 @@ fn insert_alias(fib: &mut Fib, alias: FibAlias) {
     if dst.prefix_len == 0 {
         nexthop::default_added(table, place);
     }
+    fib.changed_at(net_ns_id, dst);
 }
 
 /// `fib_table_insert`: add `alias` as an `RTM_NEWROUTE` with `nlflags` asks.
@@ -635,7 +689,8 @@ pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Re
         _memory: ObjMemory::take(FibAlias::MEMORY, ENOBUFS as i32)?,
         ..alias
     };
-    let fib = ROUTE_TABLE.of_mut(alias.route.net_ns_id);
+    let net_ns_id = alias.route.net_ns_id;
+    let fib = ROUTE_TABLE.of_mut(net_ns_id);
     let mut fib = fib.lock();
     let table = fib.new_table(alias.route.table);
     let (dst, rank) = (alias.route.dst, alias.rank());
@@ -667,6 +722,7 @@ pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Re
                     if dst.prefix_len == 0 {
                         nexthop::default_added(table, first);
                     }
+                    fib.changed_at(net_ns_id, dst);
                     Ok(())
                 }
             };
@@ -685,6 +741,7 @@ pub(crate) fn table_insert(alias: FibAlias, nlflags: u16, any_iface: bool) -> Re
     if dst.prefix_len == 0 {
         nexthop::default_added(table, place);
     }
+    fib.changed_at(net_ns_id, dst);
     Ok(())
 }
 
@@ -729,7 +786,13 @@ pub(crate) fn take_matching_in(
     let node = table.find(key(dst.addr), dst.prefix_len)?;
     let mut held = table.items(node).iter();
     let at = held.position(|a| a.route.dst == dst && m.matches(a))?;
-    Some(table.remove(node, at))
+    let gone = table.remove(node, at);
+    fib.changed_at(net_ns_id, dst);
+    drop(fib);
+    if gone.route.gateway.is_some() {
+        redirect::forget(Some(net_ns_id), Some(&gone.route.iface), gone.route.gateway);
+    }
+    Some(gone)
 }
 
 /// The device of the route that [`route_delete_matching_in`] would remove.
@@ -845,6 +908,7 @@ pub(crate) fn hops_in(net_ns_id: u64) -> usize {
 
 /// `fib_net_exit`: the routes and the rules go with their namespace.
 pub(crate) fn remove_namespace(net_ns_id: u64) {
+    redirect::forget(Some(net_ns_id), None, None);
     ROUTE_TABLE.remove(net_ns_id);
 }
 
@@ -853,6 +917,8 @@ pub(crate) fn with_rules<T>(net_ns_id: u64, f: impl FnOnce(&mut RuleSet) -> T) -
     let fib = ROUTE_TABLE.of_mut(net_ns_id);
     let mut fib = fib.lock();
     let answer = f(&mut fib.rules);
+    // `fib4_rule_flush_cache`.
+    fib.changed();
     if fib.rules.is_changed() {
         RULES_CHANGED.store(true, Ordering::Relaxed);
     }
@@ -862,7 +928,7 @@ pub(crate) fn with_rules<T>(net_ns_id: u64, f: impl FnOnce(&mut RuleSet) -> T) -
 /// Whether the ports of a flow may count in namespace `net_ns_id`: to its rules,
 /// or where a route has several next hops.
 pub(crate) fn ports_count_in(net_ns_id: u64) -> bool {
-    crate::multipath::ports_count(false) || has_rules_in(net_ns_id)
+    crate::multipath::ports_count(net_ns_id, false) || has_rules_in(net_ns_id)
 }
 
 /// Whether namespace `net_ns_id` has other rules than the default ones, so that
@@ -897,7 +963,43 @@ pub(crate) fn empty_table_in(net_ns_id: u64) -> Option<u32> {
 /// namespace (Linux `fib_flush` after `fib_sync_down_dev`), also one that has
 /// other next hops.
 pub(crate) fn remove_interface(iface_name: &str) {
-    ROUTE_TABLE.for_each(|fib| fib.retain(|a| !a.leaves_by(iface_name)));
+    redirect::forget(None, Some(iface_name), None);
+    crate::ip_pmtu::forget_device(iface_name);
+    ROUTE_TABLE.for_each(|fib| {
+        let held = fib.len();
+        // One through an object goes with that ([`forget_objects`]).
+        fib.retain(|a| a.nh.is_some() || !a.leaves_by(iface_name));
+        if fib.len() != held {
+            fib.changed();
+        }
+    });
+}
+
+/// `fib_sync_down_addr` and `fib_flush`: the routes of the main table whose preferred
+/// source is `src`, an address that namespace `net_ns_id` has no more, go, and who listens
+/// is told.
+pub(crate) fn source_gone(net_ns_id: u64, src: Ipv4Addr) {
+    let mut gone: Vec<FibAlias> = Vec::new();
+    if let Some(table) = ROUTE_TABLE.of(net_ns_id).lock().table_mut(TABLE_MAIN) {
+        table.retain(|alias: &mut FibAlias| {
+            let goes = alias.route.src_hint == Some(src);
+            if goes {
+                gone.push(alias.clone());
+            }
+            !goes
+        });
+    }
+    if !gone.is_empty() {
+        cache_flush(net_ns_id);
+    }
+    for alias in &gone {
+        let route = &alias.route;
+        crate::ip_pmtu::forget(net_ns_id, route.dst);
+        if route.gateway.is_some() {
+            redirect::forget(Some(net_ns_id), Some(&route.iface), route.gateway);
+        }
+        crate::netlink_route::route_gone(net_ns_id, alias);
+    }
 }
 
 /// Snapshot of one route in the form `/proc/net/route` expects.
@@ -943,19 +1045,22 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<RouteSnapshot> {
         if matches!(a.kind, RTN_UNREACHABLE | RTN_PROHIBIT) {
             flags |= 0x0200;
         }
-        if r.gateway.is_some() {
+        // That of the first next hop.
+        let (iface, gateway) = a.with_first(|iface, gateway| (String::from(iface), gateway));
+        if gateway.is_some() {
             flags |= 0x0002;
         }
         if r.dst.prefix_len >= 32 {
             flags |= 0x0004;
         }
-        let gateway = r.gateway.map(|g| g.0).unwrap_or([0u8; 4]);
+        // `fib_route_seq_show`: an IPv6 one is not shown.
+        let gateway = gateway.and_then(Gateway::v4).unwrap_or([0u8; 4]);
         let mask = u32::to_be_bytes(prefix_to_mask(r.dst.prefix_len));
         out.push(RouteSnapshot {
-            iface: if r.iface.is_empty() {
+            iface: if iface.is_empty() {
                 String::from("*")
             } else {
-                r.iface.clone()
+                iface
             },
             dst: r.dst.addr.0,
             gateway,
@@ -1019,30 +1124,44 @@ pub(crate) fn lookup_raw(flow: &Flow4<'_>) -> Option<FibAlias> {
 /// `fib_lookup` and `fib_select_path`: the route of the first table, in the order
 /// of the rules, that has one, through the next hop that the flow takes.
 pub(crate) fn fib_lookup(flow: &Flow4<'_>) -> Result<FibAlias, NoRoute> {
-    find(flow).map(|alias| alias.for_flow(flow))
+    find(flow)?.for_flow(flow).ok_or(None)
+}
+
+/// [`lookup_raw`] for who asks about the way and sends no packet.
+pub(crate) fn way_shown(flow: &Flow4<'_>) -> Option<FibAlias> {
+    find(flow).ok()?.shown_to(flow)
+}
+
+/// `fib_result_prefsrc`: the address that this host has for whom `flow` goes to.
+pub(crate) fn source_to(flow: &Flow4<'_>) -> Option<Ipv4Addr> {
+    let route = way_shown(flow)?.route;
+    let nexthop = route.gateway.unwrap_or(Gateway::V4(flow.dst));
+    Some(choose_src(&route, nexthop))
 }
 
 /// `fib_lookup`: the route with all its next hops.
 pub(crate) fn find(flow: &Flow4<'_>) -> Result<FibAlias, NoRoute> {
     let fib = ROUTE_TABLE.of(flow.net_ns_id);
     let mut fib = fib.lock();
-    let Fib { tables, rules } = &mut *fib;
+    let Fib { tables, rules, .. } = &mut *fib;
     let found = rules.lookup(
         || flow.for_rules(),
         |id, rule| {
             let table = tables.get_mut(&id)?;
             let (node, mut at) = table_lookup(table, flow)?;
             let held = table.items_mut(node);
-            if let Some(errno) = refusal(held[at].kind) {
+            if let Some(errno) = held[at].errno() {
                 return refused(errno);
             }
-            let route = &held[at].route;
-            if rule.is_some_and(|rule| rule.suppresses(route.dst.prefix_len, &route.iface)) {
+            let len = held[at].route.dst.prefix_len;
+            let suppressed =
+                |rule: &FibRule| held[at].with_first(|dev, _| rule.suppresses(len, dev));
+            if rule.is_some_and(suppressed) {
                 return None;
             }
             // `fib_select_default`.
             if held.len() > 1
-                && held[at].hops.is_empty()
+                && held[at].has_one_way()
                 && held[at].route.dst.prefix_len == 0
                 && flow.oif.is_none()
                 && flow.preferred.is_none()
@@ -1072,7 +1191,7 @@ fn table_lookup(table: &PrefixTrie<FibAlias>, flow: &Flow4<'_>) -> Option<(At, u
             // tiebreaker.
             let liked = flow
                 .preferred
-                .filter(|_| refusal(held[best].kind).is_none())
+                .filter(|_| held[best].errno().is_none())
                 .filter(|name| !held[best].leaves_by(name))
                 .and_then(|name| {
                     serving
@@ -1147,13 +1266,20 @@ pub fn only_through_gateway_in(net_ns_id: u64, dst: Ipv4Addr, sent: &SocketFlow)
 pub(crate) fn route_output(flow: &Flow4<'_>) -> Result<RouteResult, NoRoute> {
     match (fib_lookup(flow), flow.oif) {
         (Ok(FibAlias { route, metrics, .. }), _) => {
-            let nexthop = route.gateway.unwrap_or(flow.dst);
+            let nexthop = route.gateway.unwrap_or(Gateway::V4(flow.dst));
             let src = choose_src(&route, nexthop);
+            // `rt_bind_exception`.
+            let better = route
+                .gateway
+                .and_then(Gateway::v4)
+                .map(Ipv4Addr)
+                .and_then(|via| redirect::instead_of(flow.net_ns_id, flow.dst, &route.iface, via))
+                .map(Gateway::V4);
             Ok(RouteResult {
                 iface: route.iface,
-                nexthop,
+                nexthop: better.unwrap_or(nexthop),
                 src,
-                gateway: route.gateway,
+                gateway: better.or(route.gateway),
                 metrics: metrics.for_packets(route.gateway.is_some()),
             })
         }
@@ -1165,7 +1291,7 @@ pub(crate) fn route_output(flow: &Flow4<'_>) -> Result<RouteResult, NoRoute> {
 fn on_link(oif: &str, dst: Ipv4Addr) -> RouteResult {
     RouteResult {
         iface: String::from(oif),
-        nexthop: dst,
+        nexthop: Gateway::V4(dst),
         src: iface_addrs(oif)
             .first()
             .map(|ia| ia.addr)
@@ -1189,7 +1315,7 @@ pub fn route_lookup_oif_in(net_ns_id: u64, dst: Ipv4Addr, oif: &str) -> RouteRes
 ///
 /// Returns `(iface_name, src_ip, gateway_ip)` or `None` if no route
 /// and no source address exist.
-pub fn src_for(dst: Ipv4Addr) -> Option<(String, Ipv4Addr, Option<Ipv4Addr>)> {
+pub fn src_for(dst: Ipv4Addr) -> Option<(String, Ipv4Addr, Option<Gateway>)> {
     let r = route_lookup(dst)?;
     Some((r.iface, r.src, r.gateway))
 }
@@ -1227,6 +1353,8 @@ pub(crate) fn update_connected_route(
     let (table, scope) = connected_route_placement(iface_name);
     let fib = ROUTE_TABLE.of_mut(ns);
     let mut fib = fib.lock();
+    // `fib_inetaddr_event`.
+    fib.changed();
     let kernel_route = |src| Route {
         net_ns_id: ns,
         dst,
@@ -1272,6 +1400,7 @@ pub(crate) fn update_connected_route(
             r.src_hint = new;
         } else {
             trie.remove(node, at);
+            crate::ip_pmtu::forget(ns, dst);
         }
     }
 }
@@ -1331,21 +1460,35 @@ pub fn install_loopback_route() {
 /// Pick the best source address for the given route + nexthop. Returns
 /// `Ipv4Addr::UNSPECIFIED` as a last resort (caller should treat that as
 /// "no address configured on the egress interface").
-fn choose_src(route: &Route, nexthop: Ipv4Addr) -> Ipv4Addr {
+fn choose_src(route: &Route, nexthop: Gateway) -> Ipv4Addr {
     // Step 1: explicit hint.
     if let Some(h) = route.src_hint {
         return h;
     }
 
-    iface_src_for(&route.iface, nexthop)
+    let src = iface_src_for(&route.iface, nexthop);
+    if src != Ipv4Addr::UNSPECIFIED || matches!(nexthop, Gateway::V4(_)) {
+        return src;
+    }
+    // `inet_select_addr`: the link to a router with an IPv6 address may have no IPv4
+    // address, and then it is one of another device.
+    crate::iface::names_in(route.net_ns_id)
+        .iter()
+        .flat_map(|name| iface_addrs(name))
+        .map(|ia| ia.addr)
+        .find(|addr| addr.0[0] != 127)
+        .unwrap_or(src)
 }
 
-/// Select a sender address on this link for a next hop (Linux `inet_select_addr`).
-pub(crate) fn iface_src_for(iface_name: &str, nexthop: Ipv4Addr) -> Ipv4Addr {
+/// Select a sender address on this link for a next hop (Linux `inet_select_addr`). One
+/// with an IPv6 address is in no prefix of the link (`fib_info_update_nhc_saddr`).
+pub(crate) fn iface_src_for(iface_name: &str, nexthop: Gateway) -> Ipv4Addr {
     let addrs: Vec<IfaceAddr> = iface_addrs(iface_name);
-    for ia in &addrs {
-        if ia.covers(nexthop) {
-            return ia.addr;
+    if let Gateway::V4(nexthop) = nexthop {
+        for ia in &addrs {
+            if ia.covers(nexthop) {
+                return ia.addr;
+            }
         }
     }
 

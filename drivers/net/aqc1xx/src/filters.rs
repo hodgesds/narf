@@ -1112,7 +1112,7 @@ pub fn aq_filters_vlans_update(nic: &mut AqNicInner) -> AqResult {
 pub fn aq_filters_vlan_offload_off(nic: &mut AqNicInner) -> AqResult {
     let ops = nic.aq_hw_ops;
 
-    nic.active_vlans = [0; 64];
+    *nic.active_vlans = [0; 64];
     aq_fvlan_rebuild(&nic.active_vlans, &mut nic.aq_hw_rx_fltrs.fl2_vlans);
 
     if !ops.supports(HwOp::FilterVlanSet) {
