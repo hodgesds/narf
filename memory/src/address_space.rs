@@ -4917,6 +4917,20 @@ impl AddressSpace {
     #[cfg(target_arch = "x86_64")]
     #[track_caller]
     unsafe fn new_for_user_with_mmap_floor(floor: u64) -> Result<Self, AddressSpaceError> {
+        // SAFETY: forwarded from this function's caller.
+        let aspace = unsafe { Self::new_user_root(floor) }?;
+        crate::as_origin::record(aspace.root.raw(), core::panic::Location::caller());
+        Ok(aspace)
+    }
+
+    /// [`Self::new_for_user_with_mmap_floor`] without the record of its caller. Not
+    /// `#[track_caller]`: the locks made here would all have that caller as the place
+    /// that made them, and be one class for the checker of lock orders.
+    ///
+    /// # Safety
+    /// That of [`Self::new_for_user_with_mmap_floor`].
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn new_user_root(floor: u64) -> Result<Self, AddressSpaceError> {
         debug_assert_eq!(floor & 0xFFF, 0);
         debug_assert!({
             let (base, top) = Self::mmap_window_for_floor(floor);
@@ -4928,7 +4942,6 @@ impl AddressSpace {
         // SAFETY: contract documented on the function.
         let phys = unsafe { crate::x86_64::paging::new_user_pml4() }
             .map_err(|_| AddressSpaceError::OutOfRange)?;
-        crate::as_origin::record(phys.raw(), core::panic::Location::caller());
         Ok(Self {
             root: phys,
             address_space_id: core::sync::atomic::AtomicU64::new(0),

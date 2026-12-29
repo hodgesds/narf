@@ -13259,8 +13259,9 @@ impl SocketFile {
                         listening: true, ..
                     } => {
                         if how != SHUT_WR {
-                            self.inet_stop_listening_locked(&mut state);
+                            let unaccepted = self.inet_stop_listening_locked(&mut state);
                             drop(state);
+                            drop(unaccepted);
                             self.psock_unhash();
                         }
                         SocketOpResult::Ok(0)
@@ -13519,15 +13520,26 @@ impl SocketFile {
             }
             | SocketState::Inet6Listener {
                 listening: true, ..
-            } => self.inet_stop_listening_locked(&mut state),
+            } => {
+                let unaccepted = self.inet_stop_listening_locked(&mut state);
+                drop(state);
+                drop(unaccepted);
+            }
             _ => {}
         }
     }
 
     /// Take a listening INET socket back to bound-but-closed
     /// (`inet_csk_listen_stop`): unpublish it, drop its kernel-stack listener
-    /// and its not-yet-accepted connections. Caller holds `self.state`.
-    fn inet_stop_listening_locked(self: &Arc<Self>, state: &mut SocketState) {
+    /// and its not-yet-accepted connections. Caller holds `self.state`, and lets go
+    /// of it before it drops the connections that are returned: a socket that closes
+    /// locks its own state, may send, and wakes its peer.
+    #[must_use = "dropped once the listener's state is free"]
+    fn inet_stop_listening_locked(
+        self: &Arc<Self>,
+        state: &mut SocketState,
+    ) -> TcbQueue<Arc<SocketFile>> {
+        let mut unaccepted = TcbQueue::new();
         match state {
             SocketState::InetListener {
                 addr,
@@ -13541,7 +13553,7 @@ impl SocketFile {
                     narf_net::tcp_stack::remove_tcb(id);
                     crate::handlers::clear_tcb_owner(id);
                 }
-                pending.clear();
+                unaccepted = core::mem::replace(pending, TcbQueue::new());
                 *listening = false;
                 self.leave_listeners(&INET_LISTENERS, *addr, *port);
             }
@@ -13557,7 +13569,7 @@ impl SocketFile {
                     narf_net::tcp_stack::remove_tcb(id);
                     crate::handlers::clear_tcb_owner(id);
                 }
-                pending.clear();
+                unaccepted = core::mem::replace(pending, TcbQueue::new());
                 *listening = false;
                 self.leave_listeners(&INET6_LISTENERS, *addr, *port);
             }
@@ -13577,6 +13589,7 @@ impl SocketFile {
             self.set_listener_readiness_mask(bits);
             self.listener_readiness.notify(bits);
         }
+        unaccepted
     }
 
     /// The address-dependent part of `__inet_bind` / `raw_bind` that
@@ -14623,8 +14636,9 @@ impl SocketFile {
                         listening: true, ..
                     } => {
                         if how != SHUT_WR {
-                            self.inet_stop_listening_locked(&mut state);
+                            let unaccepted = self.inet_stop_listening_locked(&mut state);
                             drop(state);
+                            drop(unaccepted);
                             self.psock_unhash();
                         }
                         SocketOpResult::Ok(0)
