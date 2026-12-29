@@ -154,6 +154,9 @@ fn what_is_lost_here_is_counted() -> TestResult {
         if without_memory_for(whole, || send(OTHER, 37)) != (false, 1, 0) {
             return Err("a datagram without memory is not counted");
         }
+        if crate::udp_rx::mib_in(NET).sndbuf_errors != 2 {
+            return Err("SndbufErrors does not count what there was no room for");
+        }
         // 24 bytes of header with options that say nothing, and 41 of a datagram.
         let mut frame = alloc::vec![0; ETH_HDR_LEN + 65];
         let _ = write_eth_header(&mut frame, MAC, PEER, ETHERTYPE_IPV4);

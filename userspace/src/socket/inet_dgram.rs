@@ -996,15 +996,32 @@ impl SocketFile {
     /// The rest of `udp_sendmsg`, once it has the addresses: for an AF_INET
     /// socket, and for an AF_INET6 one that sends to an IPv4 address.
     pub(super) fn udp_sendmsg4(self: &Arc<Self>, buf: &[u8], send: Inet4Send) -> SocketOpResult {
-        let sent = self.udp_send4(buf, send);
-        if matches!(sent, SocketOpResult::Ok(_)) {
+        // Not one that only looks at the way, or that the device has no room for.
+        let mut leaves = !send.ipc.way.probe;
+        let sent = self.udp_send4(buf, send, &mut leaves);
+        if leaves && matches!(sent, SocketOpResult::Ok(_)) {
             narf_net::udp_rx::datagram_sent(self.net_ns_id());
         }
         sent
     }
 
-    /// [`Self::udp_sendmsg4`], but for its counter.
-    fn udp_send4(self: &Arc<Self>, buf: &[u8], send: Inet4Send) -> SocketOpResult {
+    /// `udp_send_skb`: the device has no room for the datagram of `len` bytes, which only a
+    /// socket with IP_RECVERR hears of.
+    fn refused_by_device4(&self, len: usize) -> SocketOpResult {
+        if self.options.lock().ext.ip_recverr {
+            SocketOpResult::Err(SockError::NoBufs)
+        } else {
+            SocketOpResult::Ok(len as u64)
+        }
+    }
+
+    /// [`Self::udp_sendmsg4`], but for its counter, which `leaves` may still say no to.
+    fn udp_send4(
+        self: &Arc<Self>,
+        buf: &[u8],
+        send: Inet4Send,
+        leaves: &mut bool,
+    ) -> SocketOpResult {
         let ns = self.net_ns_id();
         let Inet4Send {
             local: (bound_addr, local_port),
@@ -1267,6 +1284,7 @@ impl SocketFile {
                     e,
                     narf_net::udp_sock::UdpError::NetworkUnreachable
                         | narf_net::udp_sock::UdpError::NotPermitted
+                        | narf_net::udp_sock::UdpError::DeviceFailure
                 ) {
                     req.abort(&sockc);
                 }
@@ -1300,6 +1318,13 @@ impl SocketFile {
                 }
                 Err(narf_net::udp_sock::UdpError::NotPermitted) => {
                     SocketOpResult::Err(SockError::PermDenied)
+                }
+                Err(narf_net::udp_sock::UdpError::DeviceFailure) => {
+                    *leaves = false;
+                    self.refused_by_device4(buf.len())
+                }
+                Err(narf_net::udp_sock::UdpError::NoMemory) => {
+                    SocketOpResult::Err(SockError::NoBufs)
                 }
                 Err(_) => SocketOpResult::Err(SockError::NetUnreach),
             };
@@ -1646,6 +1671,11 @@ impl SocketFile {
             Err(narf_net::udp_sock::UdpError::NotPermitted) => {
                 SocketOpResult::Err(SockError::PermDenied)
             }
+            Err(narf_net::udp_sock::UdpError::DeviceFailure) => {
+                *leaves = false;
+                self.refused_by_device4(buf.len())
+            }
+            Err(narf_net::udp_sock::UdpError::NoMemory) => SocketOpResult::Err(SockError::NoBufs),
             Err(_) => SocketOpResult::Err(SockError::NetUnreach),
         }
     }

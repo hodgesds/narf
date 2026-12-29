@@ -977,6 +977,7 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
         udp_no_ports: udp.no_ports,
         udp_in_errors: mem.udp4.rcvbuf + mem.udp4.mem + udp.in_errors,
         udp_out_datagrams: udp.out_datagrams,
+        udp_sndbuf_errors: udp.sndbuf_errors,
         udp_in_csum_errors: udp.in_csum_errors,
         udp_ignored_multi: udp.ignored_multi,
         udp_rcvbuf_errors: mem.udp4.rcvbuf,

@@ -420,6 +420,11 @@ pub enum UdpError {
     GsoInvalid,
     /// A netfilter rule dropped the datagram on its way out (-EPERM).
     NotPermitted,
+    /// The device has no room for the datagram (-ENOBUFS), which only a socket with
+    /// IP_RECVERR hears of.
+    DeviceFailure,
+    /// There is no memory for the datagram (-ENOBUFS).
+    NoMemory,
 }
 
 /// Whether the netfilter hooks let a UDP datagram from this host to itself
@@ -898,7 +903,8 @@ fn udp_send_inner(
         }
         None => {
             // `__ip_append_data`.
-            let room = crate::packet_memory::zeroed(frame_len).ok_or(UdpError::NoInterface);
+            let room = crate::packet_memory::zeroed(frame_len).ok_or(UdpError::NoMemory);
+            let room = room.inspect_err(|_| crate::udp_rx::no_room_to_send(net_ns_id));
             built = crate::ip_mib::sent_or_discarded(net_ns_id, room)?;
             &mut built
         }
@@ -994,7 +1000,10 @@ fn udp_send_inner(
             let sent = iface.xmit_frame_info(f, crate::TxMeta::plain(), info);
             return match crate::ip_mib::sent_or_discarded(net_ns_id, sent) {
                 Ok(()) => Ok(payload.len()),
-                Err(()) => Err(UdpError::NoInterface),
+                Err(()) => {
+                    crate::udp_rx::no_room_to_send(net_ns_id);
+                    Err(UdpError::DeviceFailure)
+                }
             };
         }
         // A netfilter mangle grew it past the MTU: fragment from memory.
@@ -1066,7 +1075,10 @@ fn udp_send_inner(
         match crate::ip_mib::sent_or_discarded(net_ns_id, sent) {
             Ok(()) => {}
             Err(crate::ip_output::OutputError::MsgSize) => return Err(UdpError::MsgTooLong),
-            Err(crate::ip_output::OutputError::Output) => return Err(UdpError::NoInterface),
+            Err(crate::ip_output::OutputError::Output) => {
+                crate::udp_rx::no_room_to_send(net_ns_id);
+                return Err(UdpError::DeviceFailure);
+            }
         }
     }
     Ok(payload.len())

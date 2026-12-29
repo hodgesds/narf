@@ -204,6 +204,7 @@ pub struct UdpMib {
     pub no_ports: u64,
     pub in_errors: u64,
     pub out_datagrams: u64,
+    pub sndbuf_errors: u64,
     pub in_csum_errors: u64,
     pub ignored_multi: u64,
 }
@@ -213,6 +214,7 @@ static MIB: PerNet<UdpMib> = PerNet::new(UdpMib {
     no_ports: 0,
     in_errors: 0,
     out_datagrams: 0,
+    sndbuf_errors: 0,
     in_csum_errors: 0,
     ignored_multi: 0,
 });
@@ -238,6 +240,12 @@ pub fn datagram_read(net_ns_id: u64) {
 /// `udp_send_skb`: a socket has sent over IPv4.
 pub fn datagram_sent(net_ns_id: u64) {
     count(net_ns_id, |mib| mib.out_datagrams += 1);
+}
+
+/// `udp_send_skb`, `udp_sendmsg`: there was no room for a datagram over IPv4, in the device
+/// or in memory.
+pub(crate) fn no_room_to_send(net_ns_id: u64) {
+    count(net_ns_id, |mib| mib.sndbuf_errors += 1);
 }
 
 /// `udp_rcv`: nobody has the port of a datagram that a socket sent to this host.
