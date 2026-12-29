@@ -39,6 +39,10 @@ use crate::map::MapError;
 /// program stack/ctx are FRAME/BPF), and a future native consumer
 /// in a driver domain must stage through FRAME memory rather than
 /// hand the accessor a driver-heap buffer.
+///
+/// What is allocated while the scope is open is BPF-keyed too, and
+/// out of reach once it ends. A buffer that outlives the scope is
+/// allocated before it, or in `narf_lib::sync::with_shared_alloc`.
 #[inline]
 pub(crate) fn enter_storage() -> narf_scheduler::domain_scope::BuiltinDomainScope {
     narf_scheduler::domain_scope::BuiltinDomainScope::enter(narf_lib::id::DomainId::BPF)
