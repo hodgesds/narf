@@ -735,7 +735,7 @@ pub(crate) fn shmem_swap_usage(
         let views = &mut views[..(pages - done).min(64) as usize];
         space.page_views(VirtAddr::new(region.base.as_u64() + done * 4096), views);
         for (index, view) in (first + done..).zip(views.iter()) {
-            if view.flags & (PageView::PRESENT | PageView::SWAPPED) == 0 {
+            if !view.is(PageView::PRESENT | PageView::SWAPPED) {
                 sum += swapped(index, index);
             }
         }

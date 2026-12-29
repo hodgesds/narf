@@ -1605,11 +1605,13 @@ pub(crate) fn sys_mmap(ctx: &mut dyn TrapContext) {
                     // Registration was committed atomically with VMA publication
                     // by `publish_current_mapping` above.
                     let locked = || {
-                        as_ref.perms_covering(base, len).is_some_and(|perms| {
-                            perms.contains(RegionPerms::LOCKED)
-                                && !perms.contains(RegionPerms::LOCK_ONFAULT)
-                                && perms.prot_only().0 != 0
-                        })
+                        as_ref
+                            .perms_covering(VirtAddr::new(base), len)
+                            .is_some_and(|perms| {
+                                perms.contains(RegionPerms::LOCKED)
+                                    && !perms.contains(RegionPerms::LOCK_ONFAULT)
+                                    && perms.prot_only().0 != 0
+                            })
                     };
                     if ops.is_shmem()
                         && (flags & MAP_POPULATE != 0 && flags & MAP_NONBLOCK == 0 || locked())
