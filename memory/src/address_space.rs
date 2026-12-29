@@ -1418,7 +1418,7 @@ impl Default for DemandClaims {
 /// mutation goes through this wrapper so those values cannot diverge. The
 /// tree replaces the previous sorted `Vec`: lookup and random `MAP_FIXED`
 /// insertion are O(log VMA), while ordered iteration remains linear.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct RegionTable {
     by_base: RegionIndex<RegionEntry>,
     /// Opaque publication generation for the VMA currently rooted at each
