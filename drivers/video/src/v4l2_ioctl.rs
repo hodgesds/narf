@@ -91,9 +91,12 @@ use crate::uvc::{ControlId, RawFormat};
 
 #[path = "compat_ioctl32.rs"]
 mod compat32;
+#[path = "extension_unit.rs"]
+mod extension_unit;
 #[path = "meta_node.rs"]
 mod meta;
 
+pub use extension_unit::{ExtensionUnit, ExtensionUnits, UnitHookFuture};
 pub(crate) use meta::complete as complete_metadata;
 pub use meta::{deliver_header, MetaStream};
 
@@ -1635,6 +1638,9 @@ pub fn dispatch<'a>(
         // returns -ENODEV once the video device is unregistered).
         if dev.lock().disconnected {
             return Ok(errno(ENODEV));
+        }
+        if let Some(answer) = extension_unit::ctrl_query(&dev, cmd, arg, ctx).await? {
+            return Ok(answer);
         }
         // `v4l2_translate_cmd`
         let asked = cmd;

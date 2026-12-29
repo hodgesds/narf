@@ -122,6 +122,8 @@ pub struct VideoDevice {
     /// nodes with no hardware behind them: G_CTRL/S_CTRL then keep
     /// their cache-only behaviour.
     pub control_ops: Option<crate::v4l2_ioctl::ControlOps>,
+    /// The camera's extension units ([`set_extension_units`]).
+    pub(crate) extension_units: Option<Arc<dyn crate::v4l2_ioctl::ExtensionUnits>>,
     /// Whether `VIDIOC_STREAMON` is active.
     pub streaming: bool,
     /// Hardware streaming hooks installed by the owning class driver
@@ -197,6 +199,7 @@ impl VideoDevice {
             controls: crate::v4l2_ioctl::default_controls(),
             controls_pending: false,
             control_ops: None,
+            extension_units: None,
             streaming: false,
             stream_ops: None,
             buffers: Vec::new(),
@@ -480,6 +483,22 @@ pub fn set_control_ops(index: usize, ops: crate::v4l2_ioctl::ControlOps) -> bool
     match get_device(index) {
         Some(dev) => {
             dev.lock().control_ops = Some(ops);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Tell the extension units of the camera of a registered video device, which
+/// `UVCIOC_CTRL_QUERY` asks. Called by the class driver, right after registration.
+/// Returns `false` when no device with `index` is registered.
+pub fn set_extension_units(
+    index: usize,
+    units: Arc<dyn crate::v4l2_ioctl::ExtensionUnits>,
+) -> bool {
+    match get_device(index) {
+        Some(dev) => {
+            dev.lock().extension_units = Some(units);
             true
         }
         None => false,
@@ -1075,6 +1094,7 @@ pub mod v4l2_tests {
     mod compat32;
     mod formats;
     mod metadata;
+    mod units;
 
     /// Base user-address the mock copies to/from (nonzero, like a real arg).
     const ARG: u64 = 512;
