@@ -6,6 +6,8 @@
 use crate::abi_test_support::*;
 
 #[cfg(feature = "kernel-test")]
+mod dual_stack;
+#[cfg(feature = "kernel-test")]
 mod tcp6_device;
 
 // ── Linux socket constants (subset the NARF handlers understand) ──

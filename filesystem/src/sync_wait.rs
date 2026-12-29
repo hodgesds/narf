@@ -231,7 +231,9 @@ fn wait_in_task_poll<F: Future>(
     // The task cannot migrate during its own poll: this stays its CPU.
     let cpu = narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1);
     let nest = !NESTING[cpu].swap(true, Ordering::AcqRel);
-    let flag = Arc::new(Flag(AtomicBool::new(false)));
+    // Shared: whoever ends the wait may run in another protection domain than
+    // the task that waits.
+    let flag = narf_lib::sync::with_shared_alloc(|| Arc::new(Flag(AtomicBool::new(false))));
     let waker = Waker::from(Arc::clone(&flag));
     let mut cx = Context::from_waker(&waker);
     let out = loop {
@@ -239,11 +241,16 @@ fn wait_in_task_poll<F: Future>(
         if let Poll::Ready(out) = future.as_mut().poll(&mut cx) {
             break out;
         }
+        // Not this task's own work: it runs as the kernel's.
         if nest {
-            let _ = narf_lib::deferred_wake::drain_and_wake();
+            narf_scheduler::domain_scope::run_kernel_work(|| {
+                let _ = narf_lib::deferred_wake::drain_and_wake();
+            });
             let _ = narf_scheduler::poll_one_round_nested();
         } else {
-            let _ = narf_time::hrtimer::hrtimer_run_softirq();
+            narf_scheduler::domain_scope::run_kernel_work(|| {
+                let _ = narf_time::hrtimer::hrtimer_run_softirq();
+            });
         }
         if !flag.0.load(Ordering::Acquire) {
             narf_scheduler::sleep_pumps::run();

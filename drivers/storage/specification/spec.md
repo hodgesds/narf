@@ -171,12 +171,13 @@ All driver code is derived strictly from the references below.
   not be asked, and units that are published and not on it stay.
   `ScanError::NoTarget` means that nobody answered, `Unknown` that the host could
   not ask, and then what is published stays too.
-- **Waiting for a lock across a command** (`core::req_gate`): a holder that
-  spins for the device takes `KeepCpu` before the lock, so that it is neither
-  preempted nor has a task polled on top of it, and whoever waits for the lock
-  calls `give_way()`, which yields unless the caller keeps the CPU itself. The
-  bounce buffers of `ScsiDisk`, the ata_piix channel and the PVSCSI error
-  recovery work like that.
+- **Waiting for a lock across a command**: a lock that a driver keeps while it
+  waits for the device is a `narf_scheduler::device_lock::DeviceLock`. Its holder
+  is neither preempted nor has a task polled on top of it, and whoever waits for
+  the lock yields where that is possible. The request gates of AHCI and SDHCI,
+  the rtsx controllers, the MTD chips and the error recovery of PVSCSI and
+  Fusion-MPT are such locks. The bounce buffers of `ScsiDisk` and the ata_piix
+  channel use its parts, `KeepCpu` and `give_way()`.
 - **ATA disks as SCSI units** (`core::satl`): libata's SCSI translation over an
   `AtaPort`, shared by `ahci` and `ata_piix`.
 - **IDENTIFY decoders** (`core::ata_id`): size, strings, topology, features,

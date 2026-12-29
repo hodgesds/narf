@@ -87,7 +87,14 @@ impl<T> IrqSafeSpinLock<T> {
 /// life: the scheduler installs a preemption hook at init
 /// (`set_plain_lock_preempt_hook`, Linux `spin_lock` disabling
 /// preemption), so migration cannot strand the count on the CPU a
-/// holder left and hide a held lock from the allocator.
+/// holder left and hide a held lock from the allocator. The pin is
+/// taken before the lock is won or the ticket drawn, and a failed
+/// `try_lock` gives it back: no holder is ever off the CPU while
+/// others spin. `Once::call_once` pins its claimer the same way for
+/// as long as `init` runs, so `init` must not sleep, and an interrupt
+/// handler must not be the one that waits for it.
+/// `Once::call_once_irqsafe` runs a short `init` with interrupts off,
+/// for handlers too (Linux `DO_ONCE`); `OnceLock` stores its value so.
 pub fn plain_spinlocks_held() -> Option<u32>;
 pub fn set_plain_lock_preempt_hook(hook: fn(bool));
 pub struct TicketSpinLock<T>(…);
@@ -107,8 +114,8 @@ impl<T> IrqSafeTicketSpinLock<T> {
 /// spinning, or zero when no throttled contention is active.
 pub fn contended_irq_lock(cpu: usize) -> usize;
 
-/// How many IRQ-safe locks this CPU holds; ask with IRQs off. Counted only on
-/// aarch64, where a system call has IRQs off without a lock; `None` elsewhere.
+/// How many IRQ-safe locks this CPU holds; ask with IRQs off. `None` in host
+/// builds, where many threads share one notional CPU.
 pub fn irq_safe_locks_held() -> Option<u32>;
 
 pub struct Mutex<T>(…);                    // async; await-safe, uses scheduler waker
@@ -145,6 +152,55 @@ Chosen crate baseline: start with `spin`, `parking_lot` patterns
 ported to `no_std`, and custom async `Mutex` tied to `scheduler/`
 wakers. Exactly which of these live in-tree vs. vendored-from-crate
 is a `build/` decision.
+
+#### 3.1.1 The order of locks (`lockdep`)
+
+```rust
+pub const lockdep::CHECKED: bool;     // debug builds and the `lockdep` feature
+impl<T: ?Sized> SpinLock<T> {
+    pub fn lock_nested(&self, _: IrqsEnabled, nest: u8) -> SpinLockGuard<'_, T, IrqsEnabled>;
+}
+impl<T: ?Sized> IrqSafeSpinLock<T> {
+    pub fn lock_nested(&self, nest: u8) -> IrqSafeSpinLockGuard<'_, T>;
+    pub fn lock_chained(&self) -> IrqSafeSpinLockGuard<'_, T>;   // child, then parent
+    pub const fn new_like<U: ?Sized>(other: &IrqSafeSpinLock<U>, data: T) -> Self;
+}                                     // SharedRegistryLock::lock_nested as well
+pub fn lockdep::take_report() -> Option<Report>;
+pub fn lockdep::set_report_hook(hook: fn(&Report));
+pub fn lockdep::pause();              // on this CPU, until resume()
+pub fn lockdep::resume();
+```
+
+A checked kernel notes in which order spin locks, `DeviceLock`s and sleeping locks
+(`scheduler/`'s `lock_order`) are taken, and reports an order that can deadlock the
+first time it is seen, whether or not another CPU was there to deadlock with.
+
+- A class is the set of locks made at one place in the source, told apart by the
+  nesting level they are taken with. `new` of every lock type, and of the types
+  that are one lock with something around it, is `#[track_caller]`. A type that
+  makes locks for its owner at run time makes them `new_like` the owner's.
+- A lock taken again by its holder panics before it hangs. Every other finding is
+  reported once and the kernel goes on: two locks of one class with the same nesting
+  level; an order that closes a circle through any number of classes; a class that
+  interrupt handlers wait for, held with interrupts on, or held while a class is
+  taken that is held with interrupts on elsewhere; a wait for a sleeping lock with
+  a lock held that keeps the CPU.
+- `try_lock` waits for nothing, so nothing is checked before it. What is taken with
+  its lock held is ordered after it.
+- The kernel test harness fails the test in which a report was made and prints it.
+  A debug kernel prints `WARNING: lock order: …`, and `cargo narf test boot-smoke`
+  fails on that line.
+- The checker does not allocate and takes none of the locks it checks. Its tables
+  are fixed: 8191 classes, 32767 orders, 24 spin locks held by a CPU and 8 sleeping
+  locks by a stack. When one is full it says so and stops.
+- In a build that does not check, the part of a lock that belongs to it has no size
+  (asserted at compile time) and its functions are empty.
+- Not covered: the async `Mutex`, whose holder is a future and not a stack, and
+  what runs in an NMI, where no lock is waited for.
+
+`HolderPin` (`pin_holder()`) keeps the caller's CPU for it as a plain spin lock
+does, for a lock word of a crate below the scheduler whose holder others spin for.
+It does not count as a spin lock.
 
 ### 3.2 Intrusive collections
 
@@ -419,6 +475,36 @@ then calls `wake`, which wakes every waiter whose interest intersects `bits`
 by reference under the queue lock (IRQ-safe, allocation-free). Either the
 waiter's computation sees the change or the wake finds the waiter queued.
 
+```rust
+pub struct WakerList;
+impl WakerList {
+    pub const fn new() -> Self;
+    pub fn add(&self, waker: &Waker);
+    pub fn wake_all(&self);
+    pub fn take(&self) -> TcbVec<Waker>;
+}
+pub struct WakerSlot;
+impl WakerSlot {
+    pub const fn new() -> Self;
+    pub fn set(&self, waker: &Waker);
+    pub fn wake(&self);
+    pub fn take(&self) -> Option<Waker>;
+}
+```
+
+`WakerList` (`waker_list`) is for waiters that look at a condition themselves:
+add the waker, look, sleep. `wake_all` wakes and forgets everyone. Under its
+lock the list only compares, moves in and moves out wakers; cloning, growing,
+waking and dropping happen outside, so a wake or a drop may use the list again
+and the lock orders with no other. The entries of `WakerList`, `Readiness`,
+`WaitQueue` and `mutex::Mutex` are never allocated from the heap of the
+waiter's protection domain, because whoever wakes them may run in another.
+
+`WakerSlot` is the same for one task: the owner of a request, or a worker that an
+interrupt kicks. The task stays registered over a wake. `wake` may be called from
+any context: it wakes with the slot unlocked and leaves a last reference for
+process context to drop.
+
 ### 3.8 Deferred IRQ wakes
 
 `deferred_wake::{push_pending_iter, try_push_one}` publish wakers to a bounded
@@ -570,8 +656,9 @@ Linux `smp_call_function_single(cpu, func, info, 1)`, the base of
 `RUNNING`, `DONE`). The caller reserves it, publishes the call and raises the
 membarrier IPI on the target. The target runs `func` with interrupts masked
 from `smp::service_pending_barriers`, which the IPI handler and the lock spin
-paths already call, and then hands back the result. A call on the caller's
-own CPU runs inline. Interrupts stay masked until the result is in: the
+paths already call, and then hands back the result. It runs with the
+kernel's own allocation routing, not that of the interrupted or spinning code.
+A call on the caller's own CPU runs inline, the same way. Interrupts stay masked until the result is in: the
 mailbox's owner must not be preempted or interrupted by another caller. It
 waits with `sync::service_masked_spin`, which serves its own mailbox,
 `membarrier` rendezvous and TLB shootdowns, so two CPUs that wait for each

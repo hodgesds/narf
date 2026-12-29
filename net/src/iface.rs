@@ -450,11 +450,13 @@ pub struct NetIfaceEntry {
 }
 
 /// What a device takes, its counters for each CPU included.
-const DEVICE_MEMORY: usize = size_of::<NetIfaceEntry>() + size_of::<RxCounters>();
+const DEVICE_MEMORY: usize =
+    size_of::<NetIfaceEntry>() + size_of::<RxCounters>() + crate::ipv6::conf::DEVICE_MEMORY;
 
-/// What the network keeps for a namespace from its start: its `lo`.
-pub(crate) const NAMESPACE_MEMORY: usize =
-    size_of::<NamespaceLoopbackEntry>() + size_of::<RxCounters>();
+/// What the network keeps for a namespace from its start: its `lo`, and what IPv6 has.
+pub(crate) const NAMESPACE_MEMORY: usize = size_of::<NamespaceLoopbackEntry>()
+    + size_of::<RxCounters>()
+    + crate::ipv6::conf::NAMESPACE_MEMORY;
 
 /// Have `register` make the device of a [`Claim::User`], which is charged to the
 /// cgroup of the task that asked for it (`ENOMEM`). Not part of
@@ -1254,6 +1256,8 @@ fn dev_conf_event(iface_name: &str, present: bool) {
         // No procfs yet — still seed the value so the datapath has one.
         if present {
             narf_lib::sysctl::ipv4::init_device_conf(iface_name);
+            let net_ns_id = net_ns_of(iface_name).unwrap_or(0);
+            narf_lib::sysctl::ipv6::init_device_conf(net_ns_id, iface_name, 1500);
         } else {
             narf_lib::sysctl::ipv4::forget_device_conf(iface_name);
             narf_lib::sysctl::ipv6::forget_device_conf(iface_name);
@@ -2837,9 +2841,14 @@ pub(crate) fn release_namespace(net_ns_id: u64) {
         crate::arp_cache::remove_interface(key);
         crate::tcp_stack::neigh_del_timers_on(key);
     }
-    for (entry, _, retirement) in moved {
+    for (mut entry, _, retirement) in moved {
         retirement.notify();
         net_sysfs_notify(NetSysfsEvent::Updated(&entry.name));
+        // `inetdev_destroy`, then `inetdev_init` and `ipv6_add_dev` in the initial
+        // namespace, where it makes itself no address before it is set up.
+        reset_dev_conf(&entry.name);
+        entry.link_up = false;
+        crate::ipv6::conf::device_came(&entry);
     }
 }
 

@@ -56,17 +56,20 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{
-    compiler_fence, AtomicBool, AtomicPtr, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize,
-    Ordering,
+    AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering,
 };
 use core::task::{Context, Poll, Waker};
 
 use narf_bus::MmioRegion;
+use narf_driver_macros::barrier::dma_wmb;
 use narf_io::pool::DmaPool;
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_time::timer::{self as wheel, TimerList, TimerRef};
+use narf_lib::tcb_arena::TcbDeque;
+use narf_lib::waker_list::WakerSlot;
+use narf_time::device_timer::DeviceTimer;
+use narf_time::timer as wheel;
 
 use super::{note_stray_cqe, peek_cqe, write_sqe, Cqe, NvmeError, Sqe, REG_DOORBELL_BASE};
 
@@ -166,7 +169,7 @@ struct CmdSlot {
     /// when it was reaped from process context. The owner's pickup
     /// latency is measured against it.
     isr_completed: AtomicU64,
-    waker: IrqSafeSpinLock<Option<Waker>>,
+    waker: WakerSlot,
     res: IrqSafeSpinLock<Option<CmdResources>>,
 }
 
@@ -184,17 +187,14 @@ impl CmdSlot {
             deadline_ns: AtomicU64::new(u64::MAX),
             fires_at_submit: AtomicU64::new(0),
             isr_completed: AtomicU64::new(0),
-            waker: IrqSafeSpinLock::new(None),
+            waker: WakerSlot::new(),
             res: IrqSafeSpinLock::new(None),
         }
     }
 
-    /// Wake the owner, if any, by reference: safe in interrupt context
-    /// (no `Waker` is dropped here).
+    /// Wake the owner, if any. For interrupts too.
     fn wake(&self) {
-        if let Some(w) = self.waker.lock().as_ref() {
-            w.wake_by_ref();
-        }
+        self.waker.wake();
     }
 }
 
@@ -223,20 +223,12 @@ pub enum CmdOutcome {
 struct TagState {
     free: VecDeque<u16>,
     /// Oldest first, each with its [`TagWait::id`].
-    waiters: VecDeque<(u64, Waker)>,
+    waiters: TcbDeque<(u64, Waker)>,
 }
 
 struct CqState {
     head: u16,
     phase: u16,
-}
-
-/// The queue's timeout timer (`request_queue::timeout`), with its back
-/// pointer: the queue deletes the timer synchronously before it is freed.
-#[repr(C)]
-struct QueueTimer {
-    timer: TimerList,
-    queue: AtomicPtr<IoQueue>,
 }
 
 /// One NVMe I/O queue pair with queued submission.
@@ -294,7 +286,8 @@ pub struct IoQueue {
     strays: AtomicU64,
     /// ISR registration: the leaked `Arc` the cookie points at.
     isr_cookie: AtomicU64,
-    timer: Box<QueueTimer>,
+    /// `request_queue::timeout`.
+    timer: DeviceTimer<IoQueue>,
 }
 
 /// A queue's completion-path counters, for the boot log and
@@ -332,9 +325,7 @@ impl core::fmt::Debug for IoQueue {
     }
 }
 
-// SAFETY: every field is `Sync` except the raw back pointer inside the
-// boxed timer, which is only read by the timer callback while the queue is
-// alive (the queue deletes the timer synchronously before dropping).
+// SAFETY: every field is `Sync` by itself or behind a lock.
 unsafe impl Sync for IoQueue {}
 // SAFETY: as above; the DMA buffers are `Send`.
 unsafe impl Send for IoQueue {}
@@ -370,7 +361,7 @@ impl IoQueue {
         for _ in 0..tags {
             slots.push(CmdSlot::new());
         }
-        let q = Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
             qid,
             depth,
             bar0,
@@ -383,7 +374,7 @@ impl IoQueue {
             cq_cursor: AtomicU32::new(1 << 16),
             tags: IrqSafeSpinLock::new(TagState {
                 free,
-                waiters: VecDeque::with_capacity(tags),
+                waiters: TcbDeque::with_capacity(tags),
             }),
             slots: slots.into_boxed_slice(),
             prp_pool: DmaPool::new_for(
@@ -408,15 +399,8 @@ impl IoQueue {
             msix_entry: AtomicU32::new(u32::MAX),
             strays: AtomicU64::new(0),
             isr_cookie: AtomicU64::new(0),
-            timer: Box::new(QueueTimer {
-                timer: TimerList::new(timeout_timer, 0),
-                queue: AtomicPtr::new(core::ptr::null_mut()),
-            }),
-        });
-        q.timer
-            .queue
-            .store(Arc::as_ptr(&q) as *mut IoQueue, Ordering::Release);
-        q
+            timer: DeviceTimer::new(me.clone(), Self::on_timeout_timer, 0),
+        })
     }
 
     /// Install this queue's completion handler on its vector (Linux
@@ -583,11 +567,20 @@ impl IoQueue {
     }
 
     /// Have the first that waits for a tag look: a command that nobody owns
-    /// is over, and its tag is to be reclaimed in process context. By
-    /// reference, as this is called in interrupts.
+    /// is over, and its tag is to be reclaimed in process context. The waiter
+    /// keeps its place. For interrupts too.
     fn wake_tag_waiter(&self) {
-        if let Some((_, w)) = self.tags.lock().waiters.front() {
+        let first = {
+            let tags = self.tags.lock();
+            tags.waiters.front().map(|(_, w)| w.clone())
+        };
+        if let Some(w) = first {
             w.wake_by_ref();
+            // It may have become the last reference meanwhile, which an
+            // interrupt must not drop.
+            if !narf_lib::context::may_sleep() {
+                narf_lib::deferred_wake::push_pending([Some(w)]);
+            }
         }
     }
 
@@ -647,7 +640,7 @@ impl IoQueue {
         // Publish the PRP list / payload before the state that lets a
         // completion (or teardown) act on the slot, and before the SQE +
         // doorbell that let the device fetch them.
-        compiler_fence(Ordering::Release);
+        dma_wmb();
         slot.state.store(INFLIGHT, Ordering::Release);
         let now_in_flight = self.in_flight.fetch_add(1, Ordering::AcqRel) + 1;
         self.peak_in_flight
@@ -693,15 +686,7 @@ impl IoQueue {
     /// `blk_add_timer`: make sure the queue's timer fires by `deadline_ns`.
     fn arm_timeout(&self, deadline_ns: u64) {
         let expires = wheel::ns_to_jiffies(deadline_ns) + 1;
-        let t = &self.timer.timer;
-        if t.is_pending() && t.expires() <= expires {
-            return;
-        }
-        // SAFETY: the timer lives in a `Box` inside this queue, which
-        // deletes it synchronously before it is freed (`Drop`).
-        unsafe {
-            wheel::mod_timer(t, expires);
-        }
+        self.timer.arm_no_later(expires);
     }
 
     /// The timeout timer fired: mark every expired command, wake its owner,
@@ -947,15 +932,7 @@ impl IoQueue {
     /// Register `waker` to be woken by the command's completion, reset or
     /// timeout. The caller re-checks [`Self::poll_cmd`] afterwards.
     pub fn register_waker(&self, tag: u16, waker: &Waker) {
-        let mut g = self.slots[tag as usize].waker.lock();
-        match g.as_ref() {
-            Some(w) if w.will_wake(waker) => {}
-            _ => {
-                let old = g.replace(waker.clone());
-                drop(g);
-                drop(old);
-            }
-        }
+        self.slots[tag as usize].waker.set(waker);
     }
 
     /// Report command `tag`'s timeout (Linux `nvme_timeout`'s log line),
@@ -1025,7 +1002,7 @@ impl IoQueue {
         let slot = &self.slots[tag as usize];
         // Drop the owner's waker: it must not be woken for a command it no
         // longer waits on.
-        let old = self.slots[tag as usize].waker.lock().take();
+        let old = self.slots[tag as usize].waker.take();
         drop(old);
         loop {
             match slot.state.load(Ordering::Acquire) {
@@ -1073,7 +1050,7 @@ impl IoQueue {
     fn reap(&self, tag: u16, free_pages: bool) {
         let slot = &self.slots[tag as usize];
         let res = slot.res.lock().take();
-        let old = slot.waker.lock().take();
+        let old = slot.waker.take();
         drop(old);
         if free_pages {
             self.release_resources(res);
@@ -1123,7 +1100,7 @@ impl IoQueue {
             return;
         }
         self.stopped.store(stopped, Ordering::Release);
-        wheel::del_timer_sync(&self.timer.timer);
+        self.timer.stop_sync();
         let cookie = self.isr_cookie.swap(0, Ordering::AcqRel);
         if let (Some(v), true) = (self.vector, cookie != 0) {
             narf_interrupts::remove_handler(v, ISR_NAME, cookie);
@@ -1168,7 +1145,6 @@ impl IoQueue {
 
 impl Drop for IoQueue {
     fn drop(&mut self) {
-        wheel::del_timer_sync(&self.timer.timer);
         let torn_down = self.torn_down.load(Ordering::Acquire);
         // A queue that was never torn down (a fake controller in a smoke, or
         // a queue replaced before the controller was ever enabled) frees its
@@ -1187,20 +1163,6 @@ fn isr(cookie: u64) -> narf_interrupts::IrqStatus {
     let q = unsafe { &*(cookie as *const IoQueue) };
     q.process_cq(true);
     narf_interrupts::IrqStatus::Handled
-}
-
-/// The queue timeout timer's callback (`blk_rq_timed_out_timer`).
-fn timeout_timer(r: TimerRef) {
-    // SAFETY: only `QueueTimer` uses this callback; `timer` is its first
-    // field (repr(C)), and the queue it points at deletes the timer
-    // synchronously before it is freed.
-    let qt = unsafe { &*(r.as_ptr() as *const QueueTimer) };
-    let q = qt.queue.load(Ordering::Acquire);
-    if q.is_null() {
-        return;
-    }
-    // SAFETY: as above.
-    unsafe { &*q }.on_timeout_timer();
 }
 
 // ── owner-side futures ────────────────────────────────────────────

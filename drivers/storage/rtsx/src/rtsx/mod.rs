@@ -57,17 +57,18 @@ pub mod regs;
 mod fixture_tests;
 
 use alloc::sync::Arc;
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::Ordering;
 
 use narf_bus::{
     map_bar, register_pci_driver as bus_register_pci_driver, BusDevice, BusDeviceCap, MatchKind,
     MmioRegion, PciMatch, ProbeError,
 };
 use narf_capabilities::{Cap, Write};
+use narf_driver_macros::barrier::dma_wmb;
 use narf_drivers_storage_core::sd_proto::Csd;
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::DeviceLock;
 
 use card::{SdCardInfo, SdCmd, SdResponse, SlotState};
 use cmd::{build_sd_cmd_frame, CmdBuf};
@@ -104,8 +105,9 @@ const RTSX_BAR: u8 = 0;
 
 // ── Driver global state ───────────────────────────────────────────
 
-/// Global RTSX controller instance (first probed device).
-static RTSX: IrqSafeSpinLock<Option<RtsxController>> = IrqSafeSpinLock::new(None);
+/// Global RTSX controller instance (first probed device). Kept locked across
+/// whole commands and card identification.
+static RTSX: DeviceLock<Option<RtsxController>> = DeviceLock::new(None);
 
 /// How many RTSX devices have been successfully probed.
 static PROBE_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -347,7 +349,7 @@ impl RtsxController {
         buf.serialise(&mut bytes[..n * 4]);
         self.transport.cmd_buf_write(0, &bytes[..n * 4]);
 
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         // Clear stale completion bits (W1C) so the poll below cannot
         // observe a previous batch's result.
@@ -357,8 +359,6 @@ impl RtsxController {
         self.write32(HCBAR, self.transport.cmd_buf_dma_addr());
         let ctl = HCBCTLR_TRIGGER | HCBCTLR_HW_AUTO_RSP | ((n as u32 * 4) & HCBCTLR_LEN_MASK);
         self.write32(HCBCTLR, ctl);
-
-        compiler_fence(Ordering::SeqCst);
 
         // Poll BIPR for completion — bounded spin.
         for _ in 0..500_000 {

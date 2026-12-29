@@ -2148,17 +2148,32 @@ fn smoke_abi_nsfs_file_handle_round_trip() -> TestResult {
         let mut handle = [0u8; 24];
         handle[0..4].copy_from_slice(&16u32.to_ne_bytes());
         let empty = b"\0";
-        if call(
-            Syscall::NameToHandleAt.raw(),
-            a4(
+        let encode = |handle: &mut [u8; 24], mount_to: u64| {
+            let handle = handle.as_mut_ptr() as u64;
+            let args = a4(
                 fd as u64,
                 empty.as_ptr() as u64,
-                handle.as_mut_ptr() as u64,
-                0,
+                handle,
+                mount_to,
                 AT_EMPTY_PATH,
-            ),
-        ) != Some(0)
+            );
+            call(Syscall::NameToHandleAt.raw(), args)
+        };
+        let mut mount_id = -1i32;
+        let mount_to = &mut mount_id as *mut i32 as u64;
+        if encode(&mut handle, 0) != Some(EFAULT) {
+            return Err("an ns-fd without a place for the mount id must be -EFAULT");
+        }
+        // A buffer that is too small learns the size, with FILEID_INVALID.
+        let mut small = [0u8; 24];
+        small[0..4].copy_from_slice(&15u32.to_ne_bytes());
+        if encode(&mut small, mount_to) != Some(EOVERFLOW)
+            || small[0..4] != 16u32.to_ne_bytes()
+            || small[4..8] != 0xffu32.to_ne_bytes()
         {
+            return Err("a small buffer for an ns-fd's handle must get -EOVERFLOW and the size");
+        }
+        if encode(&mut handle, mount_to) != Some(0) {
             return Err("name_to_handle_at on an ns-fd should succeed");
         }
         if i32::from_ne_bytes(handle[4..8].try_into().unwrap()) != 0xf1 {
@@ -2174,7 +2189,7 @@ fn smoke_abi_nsfs_file_handle_round_trip() -> TestResult {
         // open_by_handle_at gives back an fd naming the same namespace.
         let reopened = match call(
             Syscall::OpenByHandleAt.raw(),
-            a2(0, handle.as_ptr() as u64, 0),
+            a2(fd as u64, handle.as_ptr() as u64, 0),
         ) {
             Some(f) if f >= 0 => f as u64,
             _ => return Err("open_by_handle_at should reopen an nsfs handle"),
@@ -2195,7 +2210,7 @@ fn smoke_abi_nsfs_file_handle_round_trip() -> TestResult {
         forged[16..20].copy_from_slice(&ns_type::NET.to_ne_bytes());
         if call(
             Syscall::OpenByHandleAt.raw(),
-            a2(0, forged.as_ptr() as u64, 0),
+            a2(fd as u64, forged.as_ptr() as u64, 0),
         ) != Some(ESTALE)
         {
             return Err("a handle whose type contradicts its id must be -ESTALE");
@@ -2205,7 +2220,7 @@ fn smoke_abi_nsfs_file_handle_round_trip() -> TestResult {
         forged[20..24].copy_from_slice(&0xdead_beefu32.to_ne_bytes());
         if call(
             Syscall::OpenByHandleAt.raw(),
-            a2(0, forged.as_ptr() as u64, 0),
+            a2(fd as u64, forged.as_ptr() as u64, 0),
         ) != Some(ESTALE)
         {
             return Err("a handle whose inode contradicts its id must be -ESTALE");
@@ -2215,7 +2230,7 @@ fn smoke_abi_nsfs_file_handle_round_trip() -> TestResult {
         forged[20..24].copy_from_slice(&0u32.to_ne_bytes());
         if call(
             Syscall::OpenByHandleAt.raw(),
-            a2(0, forged.as_ptr() as u64, 0),
+            a2(fd as u64, forged.as_ptr() as u64, 0),
         ) != Some(ESTALE)
         {
             return Err("a handle with a type but no inode must be -ESTALE");
@@ -2225,7 +2240,7 @@ fn smoke_abi_nsfs_file_handle_round_trip() -> TestResult {
         forged[8..16].copy_from_slice(&u64::MAX.to_ne_bytes());
         if call(
             Syscall::OpenByHandleAt.raw(),
-            a2(0, forged.as_ptr() as u64, 0),
+            a2(fd as u64, forged.as_ptr() as u64, 0),
         ) != Some(ESTALE)
         {
             return Err("a handle naming no namespace must be -ESTALE");

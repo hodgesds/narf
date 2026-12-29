@@ -76,6 +76,7 @@ pub unsafe fn map_segment(base: PhysAddr, len: u64) -> bool {
     if len == 0 {
         return false;
     }
+    narf_memory::iomem::note_fixed(base.raw(), len, "PCI ECAM");
     let mut g = SEGMENTS.lock();
     for slot in g.iter().flatten() {
         if base.raw() >= slot.phys && base.raw() + len <= slot.phys + slot.len {

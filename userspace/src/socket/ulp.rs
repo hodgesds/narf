@@ -68,6 +68,15 @@ impl SocketFile {
         self.ulp_attached().is_some()
     }
 
+    /// `icsk->icsk_ulp_ops`, kTLS included.
+    pub(super) fn has_ulp(&self) -> bool {
+        let tls = matches!(
+            self.ktls_getsockopt(IPPROTO_TCP, TCP_ULP, &mut [0u8; ULP_NAME_MAX]),
+            Some(SocketOpResult::OptValue { n }) if n > 0
+        );
+        tls || self.ulp_attached().is_some()
+    }
+
     /// `setsockopt(IPPROTO_TCP, TCP_ULP)` for a registered name. `None`:
     /// not one of ours.
     pub(super) fn ulp_setsockopt(
@@ -89,11 +98,7 @@ impl SocketFile {
             });
         };
         // `__tcp_set_ulp`: one ULP per socket.
-        let tls = matches!(
-            self.ktls_getsockopt(IPPROTO_TCP, TCP_ULP, &mut [0u8; ULP_NAME_MAX]),
-            Some(SocketOpResult::OptValue { n }) if n > 0
-        );
-        if tls || self.ulp_attached().is_some() {
+        if self.has_ulp() {
             return Some(SocketOpResult::Err(SockError::from_stack(
                 narf_lib::errno::EEXIST as i32,
             )));

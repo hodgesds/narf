@@ -62,7 +62,9 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use core::fmt::Write as _;
+use narf_bus::{PortClaim, PortRegion};
 use narf_console::Writer;
+use narf_lib::mutex::Mutex;
 
 // ── ACPI identity ─────────────────────────────────────────────────────
 
@@ -73,12 +75,13 @@ const APPLESMC_ACPI_HID: &str = "APP0001";
 
 /// DATA port offset relative to the discovered base.
 /// applesmc.c `APPLESMC_DATA_PORT` = 0x300 (base + 0).
-#[cfg(target_arch = "x86_64")]
 const APPLESMC_DATA_OFFSET: u16 = 0x00;
 /// COMMAND/STATUS port offset relative to the discovered base.
 /// applesmc.c `APPLESMC_CMD_PORT` = 0x304 (base + 4).
-#[cfg(target_arch = "x86_64")]
 const APPLESMC_CMD_OFFSET: u16 = 0x04;
+
+/// `APPLESMC_NR_PORTS`: 0x300-0x31f.
+const APPLESMC_NR_PORTS: u32 = 32;
 
 /// Default I/O base used when ACPI `_CRS` yields no usable IO resource.
 /// Matches applesmc.c `APPLESMC_DATA_PORT` (0x300).
@@ -87,25 +90,23 @@ const APPLESMC_DEFAULT_BASE: u16 = 0x300;
 // ── Status bits (from applesmc.c "Apple SMC status bits") ──────────────
 
 /// SMC has data waiting to be read (applesmc.c `SMC_STATUS_AWAITING_DATA`, BIT(0)).
-#[cfg(target_arch = "x86_64")]
 const SMC_STATUS_AWAITING_DATA: u8 = 1 << 0;
 /// SMC will ignore any input (applesmc.c `SMC_STATUS_IB_CLOSED`, BIT(1)).
-#[cfg(target_arch = "x86_64")]
 const SMC_STATUS_IB_CLOSED: u8 = 1 << 1;
 /// Command in progress (applesmc.c `SMC_STATUS_BUSY`, BIT(2)).
-#[cfg(target_arch = "x86_64")]
 const SMC_STATUS_BUSY: u8 = 1 << 2;
 
 // ── Commands (from applesmc.c) ─────────────────────────────────────────
 
 /// Read-key command byte (applesmc.c `APPLESMC_READ_CMD`).
-#[cfg(target_arch = "x86_64")]
 const APPLESMC_READ_CMD: u8 = 0x10;
 
 /// Bounded busy-poll budget for `wait_status`. applesmc.c uses a timed
 /// back-off (~262ms); this is the no_std equivalent (see module docs).
-#[cfg(target_arch = "x86_64")]
 const WAIT_SPIN: u32 = 0x10000;
+
+/// How long a reader waits for the transaction of another one.
+const BUSY_MS: u64 = 1000;
 
 // ── Pure decode helpers (host-compilable; unit-tested) ─────────────────
 
@@ -165,18 +166,16 @@ fn fan_key_for(label: &str) -> Option<[u8; 4]> {
         .map(|(_, k)| **k)
 }
 
-// ── SMC handshake (x86_64 I/O ports only) ──────────────────────────────
+// ── SMC handshake ──────────────────────────────
 
 /// Poll the status port until `(status & mask) == val`, or fail after a
 /// bounded number of iterations. Mirrors applesmc.c `wait_status`, but
 /// uses a busy-spin instead of `usleep_range` (see module docs).
-#[cfg(target_arch = "x86_64")]
-unsafe fn wait_status(cmd_port: u16, val: u8, mask: u8) -> Result<(), ()> {
+fn wait_status(smc: &PortRegion, val: u8, mask: u8) -> Result<(), ()> {
     for _ in 0..WAIT_SPIN {
-        // SAFETY: `cmd_port` is the SMC COMMAND/STATUS port derived from
-        // the ACPI-reported (or default) base; reading it is a side-effect-
-        // free status probe, as in applesmc.c `wait_status`.
-        let status = unsafe { narf_arch::x86_64::io_port::inb(cmd_port) };
+        // SAFETY: reading the SMC's status port is a side-effect-free status
+        // probe, as in applesmc.c `wait_status`.
+        let status = unsafe { smc.read8(APPLESMC_CMD_OFFSET) };
         if status & mask == val {
             return Ok(());
         }
@@ -190,100 +189,70 @@ unsafe fn wait_status(cmd_port: u16, val: u8, mask: u8) -> Result<(), ()> {
 /// applesmc.c `send_byte`: wait for `IB_CLOSED` to fall (input buffer
 /// open), then wait for `BUSY` to assert, then write. The two waits are
 /// deliberately separate reads (see the comment in applesmc.c).
-#[cfg(target_arch = "x86_64")]
-unsafe fn send_byte(cmd_port: u16, data_port: u16, value: u8) -> Result<(), ()> {
+fn send_byte(smc: &PortRegion, value: u8) -> Result<(), ()> {
     // Wait for the input buffer to be open (IB_CLOSED clear).
-    // SAFETY: cmd_port is the SMC status port; wait_status only reads it.
-    unsafe { wait_status(cmd_port, 0, SMC_STATUS_IB_CLOSED)? };
+    wait_status(smc, 0, SMC_STATUS_IB_CLOSED)?;
     // Then wait for BUSY to assert before writing (separate read, per
     // applesmc.c — consolidating with the wait above can miss the edge).
-    // SAFETY: as above.
-    unsafe { wait_status(cmd_port, SMC_STATUS_BUSY, SMC_STATUS_BUSY)? };
-    // SAFETY: data_port is the SMC DATA port derived from the discovered
-    // base; writing the handshaked byte is the documented protocol step.
-    unsafe { narf_arch::x86_64::io_port::outb(data_port, value) };
+    wait_status(smc, SMC_STATUS_BUSY, SMC_STATUS_BUSY)?;
+    // SAFETY: writing the handshaked byte to the SMC's DATA port is the
+    // documented protocol step.
+    unsafe { smc.write8(APPLESMC_DATA_OFFSET, value) };
     Ok(())
 }
 
 /// Write a command byte to the COMMAND port, gated by the input handshake.
 /// applesmc.c `send_command`.
-#[cfg(target_arch = "x86_64")]
-unsafe fn send_command(cmd_port: u16, cmd: u8) -> Result<(), ()> {
-    // SAFETY: cmd_port is the SMC status port; wait_status only reads it.
-    unsafe { wait_status(cmd_port, 0, SMC_STATUS_IB_CLOSED)? };
-    // SAFETY: cmd_port is the SMC COMMAND port; writing the command byte
-    // once the input buffer is open is the documented protocol step.
-    unsafe { narf_arch::x86_64::io_port::outb(cmd_port, cmd) };
+fn send_command(smc: &PortRegion, cmd: u8) -> Result<(), ()> {
+    wait_status(smc, 0, SMC_STATUS_IB_CLOSED)?;
+    // SAFETY: writing the command byte to the SMC's COMMAND port once the
+    // input buffer is open is the documented protocol step.
+    unsafe { smc.write8(APPLESMC_CMD_OFFSET, cmd) };
     Ok(())
 }
 
 /// Reset/settle the SMC state machine before a transaction.
 /// applesmc.c `smc_sane`: if BUSY is stuck, issue a READ command to kick
 /// the state machine, then wait for BUSY to clear.
-#[cfg(target_arch = "x86_64")]
-unsafe fn smc_sane(cmd_port: u16) -> Result<(), ()> {
-    // SAFETY: cmd_port is the SMC status port; wait_status only reads it.
-    if unsafe { wait_status(cmd_port, 0, SMC_STATUS_BUSY) }.is_ok() {
+fn smc_sane(smc: &PortRegion) -> Result<(), ()> {
+    if wait_status(smc, 0, SMC_STATUS_BUSY).is_ok() {
         return Ok(());
     }
-    // SAFETY: issuing a READ command to unstick a jammed state machine,
-    // per applesmc.c smc_sane.
-    unsafe { send_command(cmd_port, APPLESMC_READ_CMD)? };
-    // SAFETY: as above.
-    unsafe { wait_status(cmd_port, 0, SMC_STATUS_BUSY) }
+    send_command(smc, APPLESMC_READ_CMD)?;
+    wait_status(smc, 0, SMC_STATUS_BUSY)
 }
 
 /// Read an SMC key into `buf`. `buf.len()` is the requested data length
 /// (bounded to 0..=32 by the caller). Mirrors applesmc.c `read_smc`.
-#[cfg(target_arch = "x86_64")]
-unsafe fn read_smc(base: u16, key: &[u8; 4], buf: &mut [u8]) -> Result<(), ()> {
-    let cmd_port = base + APPLESMC_CMD_OFFSET;
-    let data_port = base + APPLESMC_DATA_OFFSET;
+fn read_smc(smc: &PortRegion, key: &[u8; 4], buf: &mut [u8]) -> Result<(), ()> {
     let len = buf.len();
     if len == 0 || len > 32 {
         return Err(());
     }
 
     // Settle the state machine, then send READ + key + length.
-    // SAFETY: cmd_port/data_port are the SMC ports derived from `base`.
-    unsafe {
-        smc_sane(cmd_port)?;
-        send_command(cmd_port, APPLESMC_READ_CMD)?;
-        for &k in key.iter() {
-            send_byte(cmd_port, data_port, k)?;
-        }
-        // Length byte (no effect on 2012+ SMCs, but required by older ones).
-        send_byte(cmd_port, data_port, len as u8)?;
+    smc_sane(smc)?;
+    send_command(smc, APPLESMC_READ_CMD)?;
+    for &k in key.iter() {
+        send_byte(smc, k)?;
     }
+    // Length byte (no effect on 2012+ SMCs, but required by older ones).
+    send_byte(smc, len as u8)?;
 
     // Read `len` data bytes, each gated on AWAITING_DATA|BUSY both set.
-    for byte in buf.iter_mut().take(len) {
-        // SAFETY: cmd_port is the status port; wait_status only reads it.
-        unsafe {
-            wait_status(
-                cmd_port,
-                SMC_STATUS_AWAITING_DATA | SMC_STATUS_BUSY,
-                SMC_STATUS_AWAITING_DATA | SMC_STATUS_BUSY,
-            )?
-        };
-        // SAFETY: data_port is the SMC DATA port; reading it once the
-        // SMC reports AWAITING_DATA returns the next data byte.
-        *byte = unsafe { narf_arch::x86_64::io_port::inb(data_port) };
+    for byte in buf.iter_mut() {
+        wait_status(
+            smc,
+            SMC_STATUS_AWAITING_DATA | SMC_STATUS_BUSY,
+            SMC_STATUS_AWAITING_DATA | SMC_STATUS_BUSY,
+        )?;
+        // SAFETY: reading the SMC's DATA port once it reports AWAITING_DATA
+        // returns the next data byte.
+        *byte = unsafe { smc.read8(APPLESMC_DATA_OFFSET) };
     }
 
     // Wait for BUSY to clear, marking the transaction complete.
-    // SAFETY: cmd_port is the status port; wait_status only reads it.
-    unsafe { wait_status(cmd_port, 0, SMC_STATUS_BUSY) }
-}
-
-/// Read a 2-byte key and return the (hi, lo) bytes, or `None` on failure.
-#[cfg(target_arch = "x86_64")]
-fn read_key_u16(base: u16, key: &[u8; 4]) -> Option<(u8, u8)> {
-    let mut buf = [0u8; 2];
-    // SAFETY: `base` is a validated SMC I/O base; read_smc performs the
-    // documented handshake and only touches the two SMC ports.
-    unsafe { read_smc(base, key, &mut buf) }.ok()?;
-    Some((buf[0], buf[1]))
+    wait_status(smc, 0, SMC_STATUS_BUSY)
 }
 
 // ── Port-base discovery via ACPI _CRS ──────────────────────────────────
@@ -314,22 +283,36 @@ fn discover_base(device_path: &str) -> u16 {
 
 // ── Device object ──────────────────────────────────────────────────────
 
-/// Apple SMC hwmon device. Holds the discovered I/O port base.
+/// Apple SMC hwmon device.
 #[derive(Debug)]
 pub struct AppleSmc {
-    /// DATA port base (DATA = base+0, CMD/STATUS = base+4).
-    base: u16,
+    /// DATA at the first port, CMD/STATUS four further. Held for a whole
+    /// transaction (`smcreg.mutex`): the SMC would take the bytes of two for
+    /// one.
+    ports: Mutex<PortClaim>,
 }
 
 impl AppleSmc {
-    /// Construct a driver instance bound to a discovered I/O base.
-    pub fn new(base: u16) -> Self {
-        Self { base }
+    pub fn new(ports: PortClaim) -> Self {
+        Self {
+            ports: Mutex::new(ports),
+        }
     }
 
-    /// The discovered I/O port base.
-    pub fn base(&self) -> u16 {
-        self.base
+    /// Read a 2-byte key as (hi, lo), or `None` when the SMC does not answer.
+    fn read_key_u16(&self, key: &[u8; 4]) -> Option<(u8, u8)> {
+        let mut held = None;
+        narf_scheduler::responsive_spin_until(
+            || {
+                held = self.ports.try_lock();
+                held.is_some()
+            },
+            narf_time::Deadline::after_ms(BUSY_MS),
+        );
+        let mut buf = [0u8; 2];
+        let smc = held?;
+        read_smc(&smc.region(), key, &mut buf).ok()?;
+        Some((buf[0], buf[1]))
     }
 }
 
@@ -340,30 +323,14 @@ impl crate::HwmonDevice for AppleSmc {
 
     fn read_temp(&self, label: &str) -> Option<i32> {
         let key = temp_key_for(label)?;
-        #[cfg(target_arch = "x86_64")]
-        {
-            let (hi, lo) = read_key_u16(self.base, &key)?;
-            Some(sp78_to_mc(hi, lo))
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = key;
-            None
-        }
+        let (hi, lo) = self.read_key_u16(&key)?;
+        Some(sp78_to_mc(hi, lo))
     }
 
     fn read_fan(&self, label: &str) -> Option<u32> {
         let key = fan_key_for(label)?;
-        #[cfg(target_arch = "x86_64")]
-        {
-            let (hi, lo) = read_key_u16(self.base, &key)?;
-            Some(fpe2_to_rpm(hi, lo))
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            let _ = key;
-            None
-        }
+        let (hi, lo) = self.read_key_u16(&key)?;
+        Some(fpe2_to_rpm(hi, lo))
     }
 
     fn read_voltage(&self, _label: &str) -> Option<i32> {
@@ -395,6 +362,10 @@ pub fn register_smc_driver() {
     };
 
     let base = discover_base(&node.path);
+    // The bus prints who has the ports.
+    let Ok(ports) = narf_bus::claim_ports(base, APPLESMC_NR_PORTS, "applesmc") else {
+        return;
+    };
 
     let _ = writeln!(
         Writer,
@@ -407,5 +378,5 @@ pub fn register_smc_driver() {
         description: "Apple System Management Controller",
         bus_loc: "acpi:APP0001",
     });
-    crate::registry::register_device(alloc::sync::Arc::new(AppleSmc::new(base)));
+    crate::registry::register_device(alloc::sync::Arc::new(AppleSmc::new(ports)));
 }

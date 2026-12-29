@@ -8,7 +8,6 @@
 
 use crate::tcb_map::{ArenaString, TcbMap};
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 use core::ops::Range;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::task::{Poll, Waker};
@@ -16,6 +15,7 @@ use core::task::{Poll, Waker};
 use narf_block::knobs::DeviceLimits;
 use narf_block::registry::BlockDeviceSync;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_arena::TcbVec;
 
 /// What a program has to know of a block device to do direct I/O on it, in
 /// bytes.
@@ -52,8 +52,8 @@ pub fn limits_of(rdev: u64) -> Option<BlockLimits> {
 
 struct Writing {
     /// The blocks being written; no two overlap.
-    ranges: Vec<Range<u64>>,
-    waiters: Vec<Waker>,
+    ranges: TcbVec<Range<u64>>,
+    waiters: TcbVec<Waker>,
 }
 
 /// Which blocks of a device are being written, for whoever writes parts of
@@ -75,8 +75,8 @@ impl Default for BlockClaims {
 impl BlockClaims {
     pub const fn new() -> Self {
         Self(IrqSafeSpinLock::new(Writing {
-            ranges: Vec::new(),
-            waiters: Vec::new(),
+            ranges: TcbVec::new(),
+            waiters: TcbVec::new(),
         }))
     }
 

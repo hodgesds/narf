@@ -27,14 +27,15 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{
-    compiler_fence, AtomicBool, AtomicPtr, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering,
-};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_io::DmaBuffer;
-use narf_lib::sync::IrqSafeSpinLock;
-use narf_time::timer::{self as wheel, TimerList, TimerRef};
+use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::tcb_arena::TcbDeque;
+use narf_lib::waker_list::WakerSlot;
+use narf_time::device_timer::DeviceTimer;
+use narf_time::timer as wheel;
 
 use crate::blk_pci::{
     STALLED_QUEUE_STATE, STALLED_REQUEST, VIRTIO_BLK_S_OK, VIRTIO_BLK_T_DISCARD,
@@ -128,7 +129,7 @@ struct Slot {
     head: AtomicU16,
     deadline_ns: AtomicU64,
     reported: AtomicBool,
-    waker: IrqSafeSpinLock<Option<Waker>>,
+    waker: WakerSlot,
     hold: IrqSafeSpinLock<Option<Arc<DmaBuffer>>>,
     pages: IrqSafeSpinLock<Option<Arc<narf_io::sg::PageList>>>,
 }
@@ -141,27 +142,19 @@ impl Slot {
             head: AtomicU16::new(0),
             deadline_ns: AtomicU64::new(u64::MAX),
             reported: AtomicBool::new(false),
-            waker: IrqSafeSpinLock::new(None),
+            waker: WakerSlot::new(),
             hold: IrqSafeSpinLock::new(None),
             pages: IrqSafeSpinLock::new(None),
         }
     }
     fn wake(&self) {
-        if let Some(w) = self.waker.lock().as_ref() {
-            w.wake_by_ref();
-        }
+        self.waker.wake();
     }
 }
 
 struct TagState {
     free: VecDeque<u16>,
-    waiters: VecDeque<Waker>,
-}
-
-#[repr(C)]
-struct QueueTimer {
-    timer: TimerList,
-    queue: AtomicPtr<BlkQueue>,
+    waiters: TcbDeque<Waker>,
 }
 
 /// Outcome of a posted request.
@@ -183,13 +176,13 @@ pub struct BlkQueue {
     slots: Box<[Slot]>,
     tags: IrqSafeSpinLock<TagState>,
     /// Chain head → slot, for requests in flight.
-    inflight: IrqSafeSpinLock<BTreeMap<u16, u16>>,
+    inflight: SharedRegistryLock<BTreeMap<u16, u16>>,
     max_segs: u16,
     vector: AtomicU8,
     has_vector: AtomicBool,
     in_flight: AtomicUsize,
     isr_cookie: AtomicU64,
-    timer: Box<QueueTimer>,
+    timer: DeviceTimer<BlkQueue>,
 }
 
 impl core::fmt::Debug for BlkQueue {
@@ -201,9 +194,7 @@ impl core::fmt::Debug for BlkQueue {
     }
 }
 
-// SAFETY: the raw back pointer in the boxed timer is only read by the timer
-// callback while the queue is alive (the queue deletes the timer
-// synchronously before dropping); everything else is `Sync`.
+// SAFETY: every field is `Sync` by itself or behind a lock.
 unsafe impl Sync for BlkQueue {}
 // SAFETY: as above.
 unsafe impl Send for BlkQueue {}
@@ -231,7 +222,7 @@ impl BlkQueue {
             free.push_back(i);
             slots.push(Slot::new());
         }
-        let q = Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
             queue: IrqSafeSpinLock::new(Some(queue)),
             notify,
             notify_off,
@@ -240,23 +231,16 @@ impl BlkQueue {
             slots: slots.into_boxed_slice(),
             tags: IrqSafeSpinLock::new(TagState {
                 free,
-                waiters: VecDeque::with_capacity(n),
+                waiters: TcbDeque::with_capacity(n),
             }),
-            inflight: IrqSafeSpinLock::new(BTreeMap::new()),
+            inflight: SharedRegistryLock::new(BTreeMap::new()),
             max_segs: MAX_SEGMENTS.min(qsize.saturating_sub(2)).max(1),
             vector: AtomicU8::new(0),
             has_vector: AtomicBool::new(false),
             in_flight: AtomicUsize::new(0),
             isr_cookie: AtomicU64::new(0),
-            timer: Box::new(QueueTimer {
-                timer: TimerList::new(timeout_timer, 0),
-                queue: AtomicPtr::new(core::ptr::null_mut()),
-            }),
-        });
-        q.timer
-            .queue
-            .store(Arc::as_ptr(&q) as *mut BlkQueue, Ordering::Release);
-        q
+            timer: DeviceTimer::new(me.clone(), Self::on_timer, 0),
+        })
     }
 
     /// Set the device queue index kicked on submit. Call once
@@ -498,7 +482,6 @@ impl BlkQueue {
         s.reported.store(false, Ordering::Relaxed);
         let deadline = narf_time::monotonic_ns().saturating_add(STALL_REPORT_MS * 1_000_000);
         s.deadline_ns.store(deadline, Ordering::Relaxed);
-        compiler_fence(Ordering::Release);
         s.state.store(INFLIGHT, Ordering::Release);
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         let head = {
@@ -518,7 +501,6 @@ impl BlkQueue {
             head
         };
         let _ = head;
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(self.notify_off, self.queue_idx);
@@ -529,15 +511,7 @@ impl BlkQueue {
 
     fn arm_timer(&self, deadline_ns: u64) {
         let expires = wheel::ns_to_jiffies(deadline_ns) + 1;
-        let t = &self.timer.timer;
-        if t.is_pending() && t.expires() <= expires {
-            return;
-        }
-        // SAFETY: the timer lives in a `Box` inside this queue, deleted
-        // synchronously before the queue is freed.
-        unsafe {
-            wheel::mod_timer(t, expires);
-        }
+        self.timer.arm_no_later(expires);
     }
 
     /// The stall timer fired: report each overdue request once (the
@@ -663,20 +637,12 @@ impl BlkQueue {
     }
 
     pub fn register_waker(&self, slot: u16, waker: &Waker) {
-        let mut g = self.slots[slot as usize].waker.lock();
-        match g.as_ref() {
-            Some(w) if w.will_wake(waker) => {}
-            _ => {
-                let old = g.replace(waker.clone());
-                drop(g);
-                drop(old);
-            }
-        }
+        self.slots[slot as usize].waker.set(waker);
     }
 
     pub fn abandon(&self, slot: u16) {
         let s = &self.slots[slot as usize];
-        let old = s.waker.lock().take();
+        let old = s.waker.take();
         drop(old);
         loop {
             match s.state.load(Ordering::Acquire) {
@@ -719,7 +685,7 @@ impl BlkQueue {
         let s = &self.slots[slot as usize];
         let hold = s.hold.lock().take();
         let pages = s.pages.lock().take();
-        let old = s.waker.lock().take();
+        let old = s.waker.take();
         drop(old);
         drop(hold);
         drop(pages);
@@ -729,29 +695,12 @@ impl BlkQueue {
     }
 }
 
-impl Drop for BlkQueue {
-    fn drop(&mut self) {
-        wheel::del_timer_sync(&self.timer.timer);
-    }
-}
-
 fn isr(cookie: u64) -> narf_interrupts::IrqStatus {
     // SAFETY: `cookie` is the leaked `Arc<BlkQueue>` of `install_isr`; the
     // queue lives for the controller's lifetime.
     let q = unsafe { &*(cookie as *const BlkQueue) };
     q.process_used(true);
     narf_interrupts::IrqStatus::Handled
-}
-
-fn timeout_timer(r: TimerRef) {
-    // SAFETY: only `QueueTimer` uses this callback; `timer` is its first
-    // field (repr(C)); the queue deletes the timer before it is freed.
-    let qt = unsafe { &*(r.as_ptr() as *const QueueTimer) };
-    let q = qt.queue.load(Ordering::Acquire);
-    if !q.is_null() {
-        // SAFETY: as above.
-        unsafe { &*q }.on_timer();
-    }
 }
 
 // ── owner side ────────────────────────────────────────────────────

@@ -56,7 +56,7 @@ pub fn module_kobject(name: &str) -> Arc<Kobject> {
         k.store_attrs.lock().insert(
             "uevent",
             // store_uevent → kobject_synth_uevent.
-            Arc::new(uevent_store(&k)),
+            crate::published::store(uevent_store(&k)),
         );
     }
     k

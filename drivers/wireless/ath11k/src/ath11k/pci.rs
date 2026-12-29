@@ -399,7 +399,8 @@ static MHI_WAKER: IrqSafeSpinLock<Option<Waker>> = IrqSafeSpinLock::new(None);
 fn mhi_msi_irq(cookie: u64) -> crate::ath11k::platform::irq::IrqStatus {
     MSI_FIRES.fetch_add(1, Ordering::Relaxed);
     MHI_IRQ_PENDING.fetch_or(cookie as u32, Ordering::AcqRel);
-    if let Some(w) = MHI_WAKER.lock().take() {
+    let w = MHI_WAKER.lock().take();
+    if let Some(w) = w {
         w.wake();
     }
     crate::ath11k::platform::irq::IrqStatus::Handled

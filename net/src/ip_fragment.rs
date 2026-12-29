@@ -47,11 +47,12 @@
 //! flags/offset word, no lock, no allocation.
 
 use crate::tcb_map::TcbMap;
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 
 use crate::pkt::ip_checksum;
 
@@ -142,27 +143,17 @@ impl DefragUser {
     }
 }
 
-/// A run of contiguous fragments — `FRAG_CB(head)->frag_run_len` and the
-/// skbs chained behind it, flattened into one buffer.
-#[derive(Debug)]
-pub(crate) struct Run {
-    offset: usize,
-    pub(crate) data: Vec<u8>,
-}
-
-impl Run {
-    fn end(&self) -> usize {
-        self.offset + self.data.len()
-    }
-}
+/// The runs of contiguous fragments of one datagram by offset
+/// (`q->rb_fragments`), non-overlapping: `FRAG_CB(head)->frag_run_len` and
+/// the skbs chained behind it, flattened into one buffer each.
+pub(crate) type Runs = BTreeMap<usize, Vec<u8>>;
 
 /// `struct ipq` / `struct inet_frag_queue`.
 #[derive(Debug)]
 struct Queue {
-    /// Runs sorted by offset, non-overlapping. The last run holds
-    /// `fragments_tail`: fragments inserted by the rb-tree search always lie
-    /// below it.
-    runs: Vec<Run>,
+    /// The last run holds `fragments_tail`: fragments inserted by the
+    /// rb-tree search always lie below it.
+    runs: Runs,
     /// `q.len`: the datagram length implied so far.
     len: usize,
     /// `q.meat`: bytes actually queued.
@@ -242,10 +233,14 @@ impl FragTimerHandle {
     /// A queue's timer, armed for `ipfrag_time` from now.
     fn armed(net_ns_id: u64, key: FragKey) -> Self {
         use narf_scheduler::narf_time::timer;
-        let ft = alloc::boxed::Box::leak(alloc::boxed::Box::new(FragTimer {
-            timer: timer::TimerList::new(frag_timer_fn, 0),
-            net_ns_id,
-            key,
+        // Shared: the wheel links it with the timers of every protection
+        // domain.
+        let ft = alloc::boxed::Box::leak(with_shared_alloc(|| {
+            alloc::boxed::Box::new(FragTimer {
+                timer: timer::TimerList::new(frag_timer_fn, 0),
+                net_ns_id,
+                key,
+            })
         }));
         // SAFETY: leaked, so it stays put; freed by the handle's drop or by
         // the callback (see `FragTimer`).
@@ -349,18 +344,14 @@ pub(crate) enum Insert {
     Overlap,
 }
 
-/// `inet_frag_queue_insert` over the flattened run list. IPv6 reassembly
+/// `inet_frag_queue_insert` over the flattened runs. IPv6 reassembly
 /// (`ipv6_stack`) uses it too.
-pub(crate) fn queue_insert(runs: &mut Vec<Run>, offset: usize, end: usize, data: &[u8]) -> Insert {
-    let Some(last) = runs.last_mut() else {
+pub(crate) fn queue_insert(runs: &mut Runs, offset: usize, end: usize, data: &[u8]) -> Insert {
+    let Some(tail_end) = runs.last_key_value().map(|(&at, run)| at + run.len()) else {
         // First fragment: `fragrun_create`.
-        runs.push(Run {
-            offset,
-            data: data.to_vec(),
-        });
+        runs.insert(offset, data.to_vec());
         return Insert::Ok;
     };
-    let tail_end = last.end();
     if tail_end < end {
         // The common case: the fragment goes to the end.
         if offset < tail_end {
@@ -368,39 +359,25 @@ pub(crate) fn queue_insert(runs: &mut Vec<Run>, offset: usize, end: usize, data:
         }
         if offset == tail_end {
             // `fragrun_append_to_last`.
-            last.data.extend_from_slice(data);
-        } else {
-            runs.push(Run {
-                offset,
-                data: data.to_vec(),
-            });
+            if let Some(mut last) = runs.last_entry() {
+                last.get_mut().extend_from_slice(data);
+            }
+            return Insert::Ok;
         }
-        return Insert::Ok;
+    } else if let Some((&at, run)) = runs.range(..end).next_back() {
+        // The rb-tree search. Runs never overlap, so only the last run that
+        // starts before the fragment's end can intersect it: wholly inside
+        // that run it is a duplicate, anything else is an overlap.
+        let run_end = at + run.len();
+        if offset < run_end {
+            return match offset >= at && end <= run_end {
+                true => Insert::Dup,
+                false => Insert::Overlap,
+            };
+        }
     }
-    // The rb-tree search. Runs never overlap, so the first run the fragment
-    // intersects decides: wholly inside it is a duplicate, anything else an
-    // overlap. A fragment inserted here always starts a run of its own.
-    let mut at = runs.len();
-    for (i, run) in runs.iter().enumerate() {
-        if end <= run.offset {
-            at = i;
-            break;
-        }
-        if offset >= run.end() {
-            continue;
-        }
-        if offset >= run.offset && end <= run.end() {
-            return Insert::Dup;
-        }
-        return Insert::Overlap;
-    }
-    runs.insert(
-        at,
-        Run {
-            offset,
-            data: data.to_vec(),
-        },
-    );
+    // Inserted here a fragment always starts a run of its own.
+    runs.insert(offset, data.to_vec());
     Insert::Ok
 }
 
@@ -571,7 +548,7 @@ fn defrag(
         // `inet_frag_alloc` charges the queue itself (`f->qsize`).
         let qsize = core::mem::size_of::<Queue>();
         slot.insert(Queue {
-            runs: Vec::new(),
+            runs: Runs::new(),
             len: 0,
             meat: 0,
             first_in: false,
@@ -718,8 +695,8 @@ fn frag_queue(
     }
     let mut out = Vec::with_capacity(len);
     out.extend_from_slice(&q.head_hdr);
-    for run in &q.runs {
-        out.extend_from_slice(&run.data);
+    for run in q.runs.values() {
+        out.extend_from_slice(run);
     }
     out[2..4].copy_from_slice(&(len as u16).to_be_bytes());
     out[1] |= ecn_bits;
@@ -765,9 +742,9 @@ fn expire_queue(net_ns_id: u64, dir: &mut Fqdir, key: &FragKey) -> Option<Expire
         return None;
     }
     // The head is the lowest run; offset 0 is in it.
-    let first = q.runs.first().filter(|r| r.offset == 0)?;
+    let first = q.runs.get(&0)?;
     let mut head = q.head_hdr.clone();
-    head.extend_from_slice(&first.data[..q.head_len.min(first.data.len())]);
+    head.extend_from_slice(&first[..q.head_len.min(first.len())]);
     Some(Expired {
         net_ns_id,
         iif: core::mem::take(&mut q.iif),
@@ -862,7 +839,8 @@ pub fn stats_in(net_ns_id: u64) -> ReasmStats {
 
 /// `fqdir_exit`: a dead namespace's queues are freed without ICMP.
 pub(crate) fn remove_namespace(net_ns_id: u64) {
-    if let Some(dir) = FQDIRS.lock().remove(&net_ns_id) {
+    let dir = FQDIRS.lock().remove(&net_ns_id);
+    if let Some(dir) = dir {
         QUEUE_COUNT.fetch_sub(dir.queues.len(), Ordering::Relaxed);
     }
 }

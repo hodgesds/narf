@@ -135,12 +135,16 @@ pub const fn rx_rearm_after_drain(mis: u32, rx_fifo_empty: bool) -> bool {
     mis & RX_IRQ_MASK != 0 && rx_fifo_empty
 }
 
-/// Bytes mapped for a PL011 register window. The registers live in
-/// the first 0x34 bytes; one page covers the block and is the
-/// ioremap granularity. Only used where a PL011 is registered
+/// Bytes claimed for a PL011 whose description gives no length: an Arm
+/// PrimeCell occupies one page. Only used where a PL011 is registered
 /// (aarch64).
 #[cfg(target_arch = "aarch64")]
-const PL011_MAP_LEN: u64 = 0x1000;
+pub(crate) const PL011_MAP_LEN: u64 = 0x1000;
+/// The registers of a PL011 end here (`UARTDMACR` at 0x48 is the last). A
+/// described window is at least this long; the Raspberry Pi 4 has a port
+/// every 0x200 bytes.
+#[cfg(target_arch = "aarch64")]
+const PL011_MIN_LEN: u64 = 0x4c;
 
 // ── UART device ─────────────────────────────────────────────────────
 
@@ -152,8 +156,8 @@ const PL011_MAP_LEN: u64 = 0x1000;
 /// registry entry, as the PCI and LPSS 8250 probes already do for
 /// their ports.
 ///
-/// The VA is the registry entry's `virt` (an `ioremap` Device
-/// mapping installed by the probe): the kernel does not
+/// The VA is that of the registry entry's `regs` (the Device
+/// window the probe claimed): the kernel does not
 /// identity-map MMIO, so the physical base is never dereferenced
 /// directly (see `virtio`'s probe for the same rule).
 #[derive(Debug)]
@@ -170,7 +174,7 @@ impl Pl011 {
     /// # Safety
     /// `va` must be a live mapping covering the PL011 register block
     /// (Device memory for real hardware — the registry entry's
-    /// `virt`, installed by the probe; RAM for a test's fake
+    /// `regs`, claimed by the probe; RAM for a test's fake
     /// register block) for the lifetime of the handle.
     pub const unsafe fn from_va(va: u64, irq: Option<u8>) -> Self {
         Self { base: va, irq }
@@ -394,7 +398,13 @@ fn register_pl011s() {
             } else {
                 0
             };
-            if register_pl011(node.base, uartclk_hz(node), baud, PL011_NAMES[index]) {
+            if register_pl011(
+                node.base,
+                node.size,
+                uartclk_hz(node),
+                baud,
+                PL011_NAMES[index],
+            ) {
                 registered += 1;
                 bind_pl011_irq(blob, node.base, Some(node.base) == console);
             }
@@ -411,6 +421,7 @@ fn register_pl011s() {
     if registered == 0 {
         register_pl011(
             QEMU_VIRT_PL011_BASE,
+            PL011_MAP_LEN,
             QEMU_VIRT_PL011_CLOCK_HZ,
             115_200,
             PL011_NAME,
@@ -552,7 +563,8 @@ fn bind_pl011_irq(blob: &[u8], base: u64, is_console: bool) {
     let Some(va) = crate::registry::uarts()
         .into_iter()
         .find(|u| u.base == crate::uart_8250::UartBase::Mmio(PhysAddr::new(base)))
-        .and_then(|u| u.virt)
+        .and_then(|u| u.regs)
+        .map(|regs| regs.virt)
     else {
         return;
     };
@@ -567,7 +579,18 @@ fn bind_pl011_irq(blob: &[u8], base: u64, is_console: bool) {
     // SAFETY: GIC init precedes the Subsys-stage serial initcall;
     // cookie is the live mapping above and the handler services it.
     match unsafe {
-        narf_interrupts::of_irq::request_of_gic_spi(blob, &path, 0, "pl011", va, handler, false)
+        narf_interrupts::of_irq::request_of_gic_spi(
+            blob,
+            &path,
+            0,
+            narf_interrupts::IrqAction {
+                name: "pl011",
+                cookie: va,
+                handler,
+                domain: narf_lib::id::DomainId::DRIVER_3,
+            },
+            false,
+        )
     } {
         Ok(line) => {
             IRQ_LINES.lock().push(line);
@@ -611,10 +634,18 @@ fn uartclk_hz(node: &narf_firmware_fdt::console::Pl011Node) -> u32 {
     node.clock_hz.unwrap_or(0)
 }
 
-/// Map and register one PL011. `false` when its base is already
-/// registered or the window cannot be mapped.
+/// Claim and register one PL011 of `len` bytes. `false` when its base is
+/// already registered or the window cannot be claimed. A description that
+/// gives no usable length gets the page an Arm PrimeCell occupies, and never
+/// more than it gives: on some chips the next port follows within the page.
 #[cfg(target_arch = "aarch64")]
-pub(crate) fn register_pl011(base_raw: u64, clock_hz: u32, baud: u32, name: &'static str) -> bool {
+pub(crate) fn register_pl011(
+    base_raw: u64,
+    len: u64,
+    clock_hz: u32,
+    baud: u32,
+    name: &'static str,
+) -> bool {
     use crate::registry::UartFamily;
     let base = PhysAddr::new(base_raw);
     if crate::registry::uarts()
@@ -623,18 +654,17 @@ pub(crate) fn register_pl011(base_raw: u64, clock_hz: u32, baud: u32, name: &'st
     {
         return false;
     }
+    let len = if len < PL011_MIN_LEN {
+        PL011_MAP_LEN
+    } else {
+        len
+    };
     // SAFETY: the base is a PL011 register window the devicetree (or
     // the QEMU virt fallback) describes; len covers the register
     // block. Ioremap mappings persist until explicit iounmap, so
     // the published VA stays valid.
-    let mapping = match unsafe {
-        narf_memory::ioremap::ioremap(
-            base.raw(),
-            PL011_MAP_LEN,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    } {
-        Ok(m) => m,
+    let mapping = match unsafe { narf_bus::claim_mmio(base.raw(), len, name) } {
+        Ok(claim) => claim.keep(),
         Err(_) => {
             let _ = writeln!(
                 Writer,
@@ -656,7 +686,7 @@ pub(crate) fn register_pl011(base_raw: u64, clock_hz: u32, baud: u32, name: &'st
         name,
         baud,
         kind: UartFamily::Pl011,
-        virt: Some(mapping.va()),
+        regs: Some(mapping),
     });
     true
 }
@@ -740,6 +770,10 @@ pub mod tests {
         use crate::registry::{self, UartFamily};
         let phys = PhysAddr::new(0x0900_0000);
         let regs = make_fake_regs();
+        let window = narf_bus::MmioRegion::over_memory(
+            regs.as_ptr() as u64,
+            core::mem::size_of_val(regs) as u64,
+        );
         registry::register(registry::UartInfo {
             base: UartBase::Mmio(phys),
             reg_shift: 0,
@@ -748,7 +782,7 @@ pub mod tests {
             name: "test-PL011-0",
             baud: 115_200,
             kind: UartFamily::Pl011,
-            virt: Some(regs.as_ptr() as u64),
+            regs: Some(window),
         });
         let Some(u) = registry::uarts()
             .into_iter()
@@ -762,8 +796,8 @@ pub mod tests {
         if u.base != UartBase::Mmio(phys) {
             return TestResult::Fail("PL011 base did not round-trip");
         }
-        if u.virt != Some(regs.as_ptr() as u64) {
-            return TestResult::Fail("PL011 virt did not round-trip");
+        if u.regs != Some(window) {
+            return TestResult::Fail("PL011 window did not round-trip");
         }
         TestResult::Pass
     }

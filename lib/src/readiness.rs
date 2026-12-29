@@ -61,7 +61,7 @@
 
 extern crate alloc;
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use core::cell::{Cell, UnsafeCell};
 use core::marker::PhantomPinned;
@@ -69,7 +69,8 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use core::task::{Poll, Waker};
 
-use crate::sync::IrqSafeSpinLock;
+use crate::sync::{with_shared_alloc, IrqSafeSpinLock};
+use crate::tcb_arena::TcbDeque;
 
 /// One registered waiter: the readiness bits it cares about, and the waker to
 /// fire when any of them become set.
@@ -96,13 +97,14 @@ struct Inner {
     /// Registered waiters, keyed by a caller-chosen id (a task id in the
     /// kernel) so a re-arm from the same waiter *replaces* rather than
     /// accumulates. PRIVATE: the arm methods are the only inserters, and they
-    /// always check `mask` first.
+    /// always check `mask` first. They go through [`Inner::register`], which
+    /// keeps the map out of the waiter's protection domain.
     waiters: BTreeMap<u64, Waiter>,
     /// FIFO of exclusive waiter ids which have not yet been selected. Waking
     /// pops the selected id but retains its `Waiter`, avoiding a waker drop in
     /// IRQ context. Re-arm puts the id back at the tail, matching Linux's
     /// exclusive wait-queue fairness.
-    exclusive_order: VecDeque<u64>,
+    exclusive_order: TcbDeque<u64>,
     /// Waiter-owned entries ([`WaitNode`]), oldest first.
     nodes: NodeList,
     /// Number of the newest level sample applied by the `publish_sample*`
@@ -428,6 +430,14 @@ impl Inner {
         }
     }
 
+    /// Enter `waiter` under `id`; whether the id is new. The map is shared by
+    /// the waiters of every protection domain and by whoever wakes them, so its
+    /// nodes come from the shared heap, not from the heap of the domain whose
+    /// task waits.
+    fn register(&mut self, id: u64, waiter: Waiter) -> bool {
+        with_shared_alloc(|| self.waiters.insert(id, waiter)).is_none()
+    }
+
     /// Remove an id from the exclusive FIFO. This runs only from arm/disarm in
     /// task context; the readiness event path never shrinks or reallocates the
     /// FIFO.
@@ -542,13 +552,14 @@ impl core::fmt::Debug for Readiness {
 impl Readiness {
     /// A cell whose initial level is `mask` and with no waiters.
     #[must_use]
+    #[track_caller]
     pub const fn new(mask: u32) -> Self {
         Readiness {
             inner: IrqSafeSpinLock::new(Inner {
                 mask,
                 seq: 0,
                 waiters: BTreeMap::new(),
-                exclusive_order: VecDeque::new(),
+                exclusive_order: TcbDeque::new(),
                 nodes: NodeList::new(),
                 sample: 0,
             }),
@@ -810,18 +821,15 @@ impl Readiness {
             return Poll::Ready(ready);
         }
         g.remove_exclusive_id(id);
-        if g.waiters
-            .insert(
-                id,
-                Waiter {
-                    interest,
-                    waker: waker.clone(),
-                    exclusive,
-                    persistent: false,
-                },
-            )
-            .is_none()
-        {
+        if g.register(
+            id,
+            Waiter {
+                interest,
+                waker: waker.clone(),
+                exclusive,
+                persistent: false,
+            },
+        ) {
             self.waiters_present.fetch_add(1, Ordering::Relaxed);
         }
         if exclusive {
@@ -844,18 +852,15 @@ impl Readiness {
     pub fn arm_persistent(&self, id: u64, interest: u32, waker: &Waker) -> u32 {
         let mut g = self.inner.lock();
         g.remove_exclusive_id(id);
-        if g.waiters
-            .insert(
-                id,
-                Waiter {
-                    interest,
-                    waker: waker.clone(),
-                    exclusive: false,
-                    persistent: true,
-                },
-            )
-            .is_none()
-        {
+        if g.register(
+            id,
+            Waiter {
+                interest,
+                waker: waker.clone(),
+                exclusive: false,
+                persistent: true,
+            },
+        ) {
             self.waiters_present.fetch_add(1, Ordering::Relaxed);
         }
         g.mask & interest
@@ -869,18 +874,15 @@ impl Readiness {
     pub fn arm_persistent_exclusive(&self, id: u64, interest: u32, waker: &Waker) -> u32 {
         let mut g = self.inner.lock();
         g.remove_exclusive_id(id);
-        if g.waiters
-            .insert(
-                id,
-                Waiter {
-                    interest,
-                    waker: waker.clone(),
-                    exclusive: true,
-                    persistent: true,
-                },
-            )
-            .is_none()
-        {
+        if g.register(
+            id,
+            Waiter {
+                interest,
+                waker: waker.clone(),
+                exclusive: true,
+                persistent: true,
+            },
+        ) {
             self.waiters_present.fetch_add(1, Ordering::Relaxed);
         }
         g.exclusive_order.push_back(id);
@@ -964,6 +966,7 @@ impl core::fmt::Debug for WaitQueue {
 }
 
 impl Default for WaitQueue {
+    #[track_caller]
     fn default() -> Self {
         Self::new()
     }
@@ -972,6 +975,7 @@ impl Default for WaitQueue {
 impl WaitQueue {
     /// An empty wait queue.
     #[must_use]
+    #[track_caller]
     pub const fn new() -> Self {
         Self {
             waiters: Readiness::new(0),

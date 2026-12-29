@@ -319,7 +319,8 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
         // Removal in progress or pinned DMA from a removed owner.
         return Err(narf_bus::ProbeError::BadDevice);
     }
-    match claim_bdf(&mut OWNED.lock(), device.addr) {
+    let ownership = claim_bdf(&mut OWNED.lock(), device.addr);
+    match ownership {
         Ownership::Existing => return Ok(()),
         Ownership::Extra => {
             park_command(&device, &cap, false).map_err(|_| narf_bus::ProbeError::BadDevice)?;

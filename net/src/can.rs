@@ -47,7 +47,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_lib::tcb_arena::{TcbDeque, TcbVec};
 
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};
 
 use crate::iface::DevUid;
 use crate::netdev_notifier as nn;
@@ -1052,7 +1052,8 @@ static CAN_TIMER_WORK: narf_scheduler::workqueue::DelayedWork =
 
 fn can_timer_fn(_: narf_scheduler::workqueue::WorkRef) {
     TIMER_ARMED.store(false, Ordering::Release);
-    tick(now_ns());
+    // What it queues on a socket belongs to the task that reads there.
+    with_shared_alloc(|| tick(now_ns()));
 }
 
 fn arm_timer() {

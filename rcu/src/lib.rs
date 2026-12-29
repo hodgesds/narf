@@ -70,6 +70,7 @@ pub use sleepable::{SleepableGuard, SleepableReader, SleepableScope, SleepableSy
 use alloc::boxed::Box;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicPtr, Ordering};
+use narf_lib::sync::with_shared_alloc;
 
 // ── Core pointer primitives ─────────────────────────────────────────
 //
@@ -133,14 +134,18 @@ unsafe fn drop_node<T: Send + 'static>(hdr: *mut DeferHdr) {
     }
 }
 
+/// From the shared heap: the retirement lists and the reclaim workers go
+/// through the header, whichever protection domain made the object.
 fn alloc_node<T: Send + 'static>(value: T) -> *mut DeferNode<T> {
-    Box::into_raw(Box::new(DeferNode {
-        hdr: DeferHdr {
-            next: core::ptr::null_mut(),
-            epoch: 0,
-            dropper: Some(drop_node::<T>),
-        },
-        value,
+    Box::into_raw(with_shared_alloc(|| {
+        Box::new(DeferNode {
+            hdr: DeferHdr {
+                next: core::ptr::null_mut(),
+                epoch: 0,
+                dropper: Some(drop_node::<T>),
+            },
+            value,
+        })
     }))
 }
 
@@ -177,13 +182,15 @@ impl<T: Send + 'static> Owned<T> {
 
     /// Allocate a node without invoking the allocation-error handler.
     pub fn try_new(value: T) -> Result<Self, alloc::alloc::AllocError> {
-        let node = Box::try_new(DeferNode {
-            hdr: DeferHdr {
-                next: core::ptr::null_mut(),
-                epoch: 0,
-                dropper: Some(drop_node::<T>),
-            },
-            value,
+        let node = with_shared_alloc(|| {
+            Box::try_new(DeferNode {
+                hdr: DeferHdr {
+                    next: core::ptr::null_mut(),
+                    epoch: 0,
+                    dropper: Some(drop_node::<T>),
+                },
+                value,
+            })
         })?;
         Ok(Self {
             ptr: Box::into_raw(node),
@@ -444,6 +451,10 @@ pub fn defer_drop<T: Send + 'static>(owned: Owned<T>, _g: &ReadGuard) {
 /// CALLER's context, never on the retirement path. Callers already
 /// allocate to build the box, so this adds no new constraint on where
 /// `retire_box` may be used.
+///
+/// The header is shared memory. The box is what the caller made it: any CPU's
+/// executor drops it, with the kernel's rights, so code that runs in a
+/// protection domain retires a `narf_lib::sync::shared_box`.
 pub fn retire_box<T: Send + 'static>(b: alloc::boxed::Box<T>) {
     // Wrapping rather than re-boxing the value: `T`'s destructor runs when
     // the inner `Box` drops, so a `T` that is expensive or non-movable is

@@ -199,6 +199,7 @@ fn park_inherited_state_for(devices: &[BusDevice]) {
 /// Returns whether a record was removed. The caller has released its
 /// driver first (`crate::pci_remove`).
 pub fn remove_device(addr: BusAddr) -> bool {
+    crate::bar::forget_bars(addr);
     let mut g = REGISTRY.lock();
     let Some(list) = g.as_mut() else {
         return false;

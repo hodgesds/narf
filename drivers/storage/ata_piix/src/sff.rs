@@ -19,8 +19,8 @@
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use narf_drivers_storage_core::req_gate::give_way;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_scheduler::device_lock::give_way;
 use narf_time::Deadline;
 
 /// Command block registers.
@@ -381,7 +381,7 @@ impl Engine {
     /// The channel's owner says so. It must hold no [`KeepCpu`] of its own
     /// meanwhile.
     ///
-    /// [`KeepCpu`]: narf_drivers_storage_core::req_gate::KeepCpu
+    /// [`KeepCpu`]: narf_scheduler::device_lock::KeepCpu
     pub fn set_patient(&self, on: bool) {
         self.patient.store(on, Ordering::Release);
     }

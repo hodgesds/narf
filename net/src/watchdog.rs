@@ -125,7 +125,9 @@ fn watchdog_work_fn(r: WorkRef) {
     // strong reference.
     let inner = unsafe { Arc::from_raw(from_work(r)) };
     if let Some(dev) = inner.dev.upgrade() {
-        dev.tx_timeout();
+        // The rings and tables of the reset device are used by every task that
+        // transmits: shared memory, as when `ethtool` resets it.
+        narf_lib::sync::with_shared_alloc(|| dev.tx_timeout());
     }
 }
 
@@ -145,23 +147,27 @@ impl DevWatchdog {
     }
 
     fn start_inner(dev: Weak<dyn NetdevWatchdog>, timeo_ns: u64) -> Arc<Inner> {
-        let inner = Arc::new(Inner {
-            timer: TimerList::new(watchdog_timer_fn, 0),
-            // Built-in domain scoping (#4011 S4, census in
-            // `docs/BUILTIN_DOMAIN_SCOPING.md`): the recovery work
-            // runs in DRIVER_0 ("net"). Audit: every
-            // `NetdevWatchdog` implementor is a built-in NIC driver
-            // (FRAME code resetting its own hardware); no module
-            // callback, BPF program, foreign tagged heap or private
-            // slot is on this path. Recovery may wait on hardware,
-            // as the LED engine's I2C `set_brightness` may.
-            work: WorkStruct::new_in_domain(
-                WorkFn::Sync(watchdog_work_fn),
-                narf_lib::id::DomainId::DRIVER_0,
-            ),
-            dev,
-            timeo_jiffies: timer::ns_to_jiffies(timeo_ns).max(1),
-            fired: AtomicU64::new(0),
+        // Shared: the wheel and the workqueue link it, whichever protection
+        // domain the driver starts it from.
+        let inner = narf_lib::sync::with_shared_alloc(|| {
+            Arc::new(Inner {
+                timer: TimerList::new(watchdog_timer_fn, 0),
+                // Built-in domain scoping (#4011 S4, census in
+                // `docs/BUILTIN_DOMAIN_SCOPING.md`): the recovery work
+                // runs in DRIVER_0 ("net"). Audit: every
+                // `NetdevWatchdog` implementor is a built-in NIC driver
+                // (FRAME code resetting its own hardware); no module
+                // callback, BPF program, foreign tagged heap or private
+                // slot is on this path. Recovery may wait on hardware,
+                // as the LED engine's I2C `set_brightness` may.
+                work: WorkStruct::new_in_domain(
+                    WorkFn::Sync(watchdog_work_fn),
+                    narf_lib::id::DomainId::DRIVER_0,
+                ),
+                dev,
+                timeo_jiffies: timer::ns_to_jiffies(timeo_ns).max(1),
+                fired: AtomicU64::new(0),
+            })
         });
         arm(&inner);
         inner

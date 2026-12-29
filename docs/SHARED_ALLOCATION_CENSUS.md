@@ -99,6 +99,12 @@ surfaces (`scheduler`, `net`, `filesystem`, `acpi`, `aml`,
   constructed under the lock (including constructor arguments,
   evaluated after `lock()`) — lands shared whoever registered
   first.
+- A window belongs to the code that opened it. A domain, module or
+  BPF scope opened inside it allocates from its own domain and gives
+  the window back when it ends; an interrupt, a page fault of the
+  kernel and the foreign work of a waiter start without it. So a
+  callback under a registry guard does not turn a driver's private
+  memory into shared, uncharged memory.
 - **All** `IrqSafeSpinLock`s in the six surfaces convert (456
   registry statics plus every per-object interior lock: fs
   inode/dentry/superblock, GPU GEM/VM/card, socket, AML
@@ -114,8 +120,10 @@ surfaces (`scheduler`, `net`, `filesystem`, `acpi`, `aml`,
   (GPU platform owners/controllers/SMU/display, boot log, fs
   device-mapper/cgroup transition locks, …). Window depth is
   per-task state the scheduler saves/restores beside the domain
-  byte, so a guard held across `.await` neither leaks FRAME
-  routing to the next task nor loses it on resume.
+  byte, on a direct handoff as well, so a guard held across `.await`
+  neither leaks FRAME routing to the next task nor loses it on
+  resume. A future that enters its domain per poll carries the
+  windows of its inside itself (`CarriedWindows`).
 - Hot scheduler queues carry typed ownership instead of the
   window (no per-lock routing swap): `READY`/`WAKE_INBOX` are
   `ArenaDeque`, `PARKED` slots/capped and `TASK_AFFINITY` are
@@ -165,9 +173,12 @@ caller-routed heap:
   pages; on aarch64 there is no spare MTE tag for the TCB,
   so they stay untagged Normal memory. Both are stated
   degradations (`tcb_arena::stats`), not silent claims.
-  Buffers allocated before the provider installs are flagged
-  global-heap fallbacks and migrate into the arena on first
-  growth.
+  Buffers allocated before the provider installs, and those the
+  provider refuses later, are flagged fallbacks on the shared heap,
+  whatever domain asks, and migrate into the arena on first growth.
+  The arena's own lock is a leaf: it is not held while pages are
+  allocated and keyed, so a registry may grow under any lock that
+  the frame allocator and the page-attribute code do not take.
 - Migrated: `CapTable` slot buffers (birth and doubling
   growth), the scheduler authority `OWNERS` registry (heap
   `BTreeMap` → arena linear table; cold control path), the
@@ -205,3 +216,78 @@ behaviour remains the verification fixture's verdict, not a
 claim made here. Structures the closed work unit never
 touches stay denied in the closed scope rather than being
 made readable through the TCB key.
+
+## Timers and waits
+
+A task that sleeps, waits or defers a free enters something into a structure
+that every CPU and every domain follows: the timer queues, a wait list, the RCU
+retirement lists. What it enters is shared, whichever domain the task runs in:
+
+| Structure | Entry | Where it comes from |
+|---|---|---|
+| hrtimer queue, timer wheel | the timer of a sleep or timeout (`SleepHandle`, `TimeoutHandle`) | `Box<_, SharedAlloc>` |
+| timer wheel | a driver's own timer | `narf_time::device_timer::DeviceTimer` |
+| timer wheel, workqueues | an object that embeds a timer or a delayed work (network, writeback, devfreq, Wi-Fi watchdog) | made in `with_shared_alloc` |
+| `narf_lib::mutex::Mutex`, `Readiness`/`WaitQueue` | the waiters | the TCB arena, or a shared-allocation window for the map |
+| a list of wakers of a driver | the wakers | `narf_lib::waker_list::WakerList`, or `TcbVec`/`TcbDeque` where the list has more in it |
+| RCU retirement lists | the header, with the object behind it | made in `with_shared_alloc` |
+| block layer stage | the entry of a request, with its wakers | made in `with_shared_alloc` |
+
+A driver's receive path runs the network stack, and a protocol timer or the
+transmit work may end in a socket as well. What the stack keeps for a socket is
+shared, whichever domain the driver is in:
+
+| Entry into the stack | From |
+|---|---|
+| `tcp_stack::rx_handler*`, `gro_flush`, `phy_rx_reinject` | a driver's receive task or interrupt, a loadable module |
+| `net_tx_action`, the CAN timer, the transmit watchdog's reset | works of DRIVER_0 |
+| a configuration change of virtio-net | its task in DRIVER_0 |
+
+Each opens the window around all it does. The rights stay the driver's, since the
+frame is in its buffer.
+
+A timer callback runs in the round of whatever task is on the CPU, so what it
+allocates is shared as well: both expiry paths open the window around it.
+
+A new driver uses `DeviceTimer` and `WakerList` rather than a `TimerList` or a
+`Vec<Waker>` of its own. Besides the allocation they settle the two ways in
+which such code deadlocked: waiting for a timer callback inside that callback
+(the last reference to the device went away there), and waking or dropping a
+waker with the list locked.
+
+## Published attributes
+
+A driver publishes sysfs and debugfs files from its own domain, and system
+calls, uevents and other drivers use them.
+
+| Structure | Memory | Used by |
+|---|---|---|
+| `Kobject`, `AttrEvents`, debugfs directory, file and link nodes | shared (`shared_arc`), their tables in the TCB arena | every reader, any domain |
+| `show` / `store` / `read` / `write` / `mmap` callbacks | the box is shared; what it captured is the publisher's | run and dropped in the publisher's domain (`filesystem::published::Published`) |
+| the text of a `show` | shared copy | the reader |
+| an event that a socket hears (`uevent::Hearing`) | shared (`shared_arc`) | the socket's domain |
+| USB device records, interface, port, bus and authorization tables | shared (`SharedRegistryLock`) | the enumeration (FRAME), the supervisor (HOST), usbfs and sysfs writes (DRIVER_3 or the caller) |
+| Thunderbolt authorization and publication tables | shared (`SharedRegistryLock`) | the connection manager (HOST) and `authorized`, `key`, `boot_acl` writes |
+| `drm_dp_aux_dev` file | the file is shared; its channel is the registering driver's | transfers and the last drop run in the driver's domain |
+
+## Loadable modules
+
+Every `kernel_abi!` export runs in a shared-allocation window
+(`modules::kabi::KabiCrossing`), whoever calls it and on every backend. What it
+registers (driver matches, netdevs, blocks, algorithms, clocks, PM layers,
+their names and boxed callbacks) is read by system calls and by other drivers
+long after the module's scope is left. The exports that hand memory to the
+module itself take the domain from `caller_domain()`:
+
+| Export | Memory |
+|---|---|
+| `narf_kmalloc` | the caller's `domain_heap` window |
+| `narf_dma_alloc`, `narf_dma_alloc_mapped`, `narf_accel_dma_alloc` | pages labelled with the caller's domain |
+| `narf_txpool_create`, `narf_txpool_create_for`, `narf_netif_set_tx_frame_callback`, `narf_netif_publish_rings` | the frame pools of the caller's domain |
+
+A callback from an export into a module goes through the call gate. Its scope
+sets the window aside, so the module's allocations there are its own.
+
+Registries that built-in drivers use as well hold shared memory by type or at
+the constructor: the clock providers and handles, the per-interface sysctl
+values, the ends of an IPC ring, and the default IOMMU domain of a group.

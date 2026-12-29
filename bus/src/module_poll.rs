@@ -192,12 +192,7 @@ fn smoke_module_irq_and_drain() -> narf_kernel_test::TestResult {
                 mask: None,
             });
         }
-        narf_interrupts::install_handler_named(
-            vector,
-            MODULE_IRQ_HANDLER_NAME,
-            TOKEN,
-            module_irq_claim_stub,
-        );
+        module_irq_action(TOKEN).install(vector);
         let vector = u16::from(vector);
         kt_assert_eq!(
             module_irq_mask_on_entry(OWNER + 1, TOKEN, vector, 1, 0x38),

@@ -6,6 +6,7 @@
 //! Linux pci.c::pci_wait_for_pending_transaction/pcie_flr/pci_restore_config_space.
 use narf_bus::{BusAddr, BusDevice, BusDeviceCap, BusKind, DeviceId};
 use narf_capabilities::{Cap, CapSlot, Write};
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Error {
@@ -130,7 +131,7 @@ impl Native {
         &mut self,
         offset: u16,
         width: u16,
-        operation: impl FnOnce(u64) -> T,
+        operation: impl FnOnce(*mut u8) -> T,
     ) -> Result<T, Error> {
         if self
             .cancelled
@@ -149,9 +150,17 @@ impl Native {
             return Err(Error::Identity);
         }
         crate::rtw88::pci_park::invoke(&self.authority, || {
-            operation(self.binding.config + u64::from(offset))
+            // The function's window in its segment's ECAM mapping: a Device
+            // mapping, and bound to that segment, unlike the direct map.
+            let config = narf_memory::PhysAddr::new(self.binding.config);
+            let pointer =
+                narf_bus::ecam::ptr_for(config, u64::from(offset)).ok_or(Error::Access)?;
+            dma_wmb();
+            let value = operation(pointer);
+            dma_rmb();
+            Ok(value)
         })
-        .map_err(|_| Error::Access)
+        .map_err(|_| Error::Access)?
     }
 }
 // SAFETY: retained exact function/cap/ECAM binding; every bounded aligned
@@ -162,55 +171,29 @@ unsafe impl Io for Native {
         self.binding
     }
     fn read16(&mut self, offset: u16) -> Result<u16, Error> {
-        self.access(offset, 2, |address| {
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-            // SAFETY: complete aligned exclusively reserved ECAM extent, inside
-            // current invocation; physical address resolves through kernel map.
-            let value = unsafe {
-                narf_memory::PhysAddr::new(address)
-                    .kernel_ptr::<u16>()
-                    .read_volatile()
-            };
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-            value
+        self.access(offset, 2, |pointer| {
+            // SAFETY: complete aligned word of the exclusively reserved ECAM
+            // extent, inside the current invocation.
+            unsafe { pointer.cast::<u16>().read_volatile() }
         })
     }
     fn read32(&mut self, offset: u16) -> Result<u32, Error> {
-        self.access(offset, 4, |address| {
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        self.access(offset, 4, |pointer| {
             // SAFETY: aligned full owned ECAM dword under current invocation.
-            let value = unsafe {
-                narf_memory::PhysAddr::new(address)
-                    .kernel_ptr::<u32>()
-                    .read_volatile()
-            };
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-            value
+            unsafe { pointer.cast::<u32>().read_volatile() }
         })
     }
     fn write16(&mut self, offset: u16, value: u16) -> Result<(), Error> {
-        self.access(offset, 2, |address| {
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        self.access(offset, 2, |pointer| {
             // SAFETY: exact owned current ECAM word. Word writes preserve the
             // adjacent RW1C status half rather than echoing it through a dword.
-            unsafe {
-                narf_memory::PhysAddr::new(address)
-                    .kernel_mut_ptr::<u16>()
-                    .write_volatile(value);
-            }
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            unsafe { pointer.cast::<u16>().write_volatile(value) }
         })
     }
     fn write32(&mut self, offset: u16, value: u32) -> Result<(), Error> {
-        self.access(offset, 4, |address| {
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        self.access(offset, 4, |pointer| {
             // SAFETY: exact bounded owned BAR/ROM config dword under invocation.
-            unsafe {
-                narf_memory::PhysAddr::new(address)
-                    .kernel_mut_ptr::<u32>()
-                    .write_volatile(value);
-            }
-            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            unsafe { pointer.cast::<u32>().write_volatile(value) }
         })
     }
     fn now_ms(&self) -> u64 {

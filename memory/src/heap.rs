@@ -406,14 +406,14 @@ unsafe fn alloc_once_or_request(
         // handing it out is UB for the caller and freeing it is
         // UB for the backend, so leak it and report failure.
         crate::reclaim::request_reclaim(node, background_reclaim_target(layout.size()));
-        crate::frame::report_allocation_failure(layout.size(), layout.align());
+        crate::frame::report_allocation_failure(layout, ptr);
         return core::ptr::null_mut();
     }
     if ptr.is_null() {
         crate::reclaim::request_reclaim(node, background_reclaim_target(layout.size()));
         // Most callers turn this null into a "memory allocation failed"
         // panic with nothing else on the console; say where memory was.
-        crate::frame::report_allocation_failure(layout.size(), layout.align());
+        crate::frame::report_allocation_failure(layout, ptr);
     }
     ptr
 }
@@ -422,12 +422,10 @@ unsafe fn alloc_once_or_request(
 /// park in a magazine from IRQ context (magazine full, large block,
 /// domain/quarantine block) is queued here and completed by
 /// [`drain_deferred_irq_frees`] at the executor maintenance point.
-/// 32 per CPU bounds the BSS at `MAX_CPUS` while absorbing an IRQ
-/// burst; overflow leaks the block (counted), because the alternative
-/// — taking the central/buddy lock in IRQ context, against a holder
-/// this IRQ may have interrupted — is the deadlock this ring exists
-/// to prevent. A leaked block is never reused; its page can never
-/// become fully empty, so overflow pins footprint until reboot.
+/// 32 per CPU bounds the BSS at `MAX_CPUS`. A longer burst goes on
+/// in a [`SealedChain`]: completing the free there would take the central
+/// locks against a holder this IRQ may have interrupted, the deadlock
+/// this ring exists to prevent.
 const DEFERRED_IRQ_FREE_RING: usize = 32;
 
 #[derive(Copy, Clone)]
@@ -437,10 +435,165 @@ struct DeferredFree {
     align: usize,
 }
 
+/// What a [`SealedChain`] writes into a block it holds.
+#[repr(C)]
+struct SealedRecord {
+    /// The block queued before this one, 0 for none.
+    next: usize,
+    /// [`seal`] in the upper 48 bits, then log2 of the block's alignment,
+    /// then its size, or [`SIZE_FOLLOWS`].
+    seal_align_size: u64,
+}
+/// The size does not fit in a byte: it is the word behind the record.
+const SIZE_FOLLOWS: u64 = 0xff;
+/// Every block of the slabs and of the module heap has room for the record.
+const _: () = assert!(core::mem::size_of::<SealedRecord>() == 16);
+
+/// The key of [`seal`], drawn at first use. 0 is "not drawn yet".
+static SEAL_KEY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// The proof that this kernel wrote a record: a keyed hash of what it says,
+/// of the block it is in and of its place in one chain, which no other
+/// record ever has. The domain that had the block can still write to it, but
+/// can neither make a record nor use an old one again.
+fn seal(record: usize, words: [u64; 5]) -> u64 {
+    let key = core::array::from_fn(|i| {
+        let drawn = SEAL_KEY[i].load(Ordering::Relaxed);
+        if drawn != 0 {
+            return drawn;
+        }
+        let fresh = crate::kaslr::random_u64().0 | 1;
+        match SEAL_KEY[i].compare_exchange(0, fresh, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => fresh,
+            Err(other) => other,
+        }
+    });
+    let [next, meta, size, epoch, index] = words;
+    let words = [record as u64, next, meta, size, epoch, index];
+    narf_lib::siphash::siphash24(&key, &words) & !0xffff
+}
+
+/// Deferred frees linked through the freed blocks themselves, as Linux
+/// `defer_free` does, so that a burst of any length needs no memory. The
+/// block may be a domain's: it is written and read with the owner's key, and
+/// each record is sealed.
+#[derive(Copy, Clone)]
+struct SealedChain {
+    head: usize,
+    len: usize,
+    /// No two chains have the same one, on any CPU.
+    epoch: u64,
+}
+
+impl SealedChain {
+    const EMPTY: Self = Self {
+        head: 0,
+        len: 0,
+        epoch: 0,
+    };
+
+    /// # Safety
+    /// `entry` names a block of at least 16 bytes, aligned to 8, which nobody
+    /// but the caller uses.
+    unsafe fn push(&mut self, entry: DeferredFree) {
+        let long = entry.size as u64 >= SIZE_FOLLOWS;
+        let size = if long {
+            SIZE_FOLLOWS
+        } else {
+            entry.size as u64
+        };
+        let meta = (u64::from(entry.align.trailing_zeros()) << 8) | size;
+        let sealed = seal(
+            entry.ptr,
+            [
+                self.head as u64,
+                meta,
+                entry.size as u64,
+                self.epoch,
+                self.len as u64,
+            ],
+        );
+        let record = SealedRecord {
+            next: self.head,
+            seal_align_size: sealed | meta,
+        };
+        crate::slab::domain::with_block_owner_rights(entry.ptr as *const u8, || {
+            // SAFETY: caller contract; a block whose size does not fit in a
+            // byte has room for the word behind the record.
+            unsafe {
+                let at = entry.ptr as *mut SealedRecord;
+                at.write(record);
+                if long {
+                    at.add(1).cast::<usize>().write(entry.size);
+                }
+            }
+        });
+        self.head = entry.ptr;
+        self.len += 1;
+    }
+
+    /// Take the block queued last. `Err` holds the number of blocks that are
+    /// given up because somebody wrote to a record: following it could free
+    /// memory that is in use.
+    ///
+    /// # Safety
+    /// Only [`Self::push`] added to this chain.
+    unsafe fn pop(&mut self) -> Result<Option<DeferredFree>, usize> {
+        if self.len == 0 {
+            return Ok(None);
+        }
+        let ptr = self.head;
+        let (record, long) = crate::slab::domain::with_block_owner_rights(ptr as *const u8, || {
+            // SAFETY: the head is trusted, so this is a block that
+            // `push` wrote to; volatile, since its old owner may write
+            // to it at any time and both words are judged by one read.
+            unsafe {
+                let at = ptr as *const SealedRecord;
+                let record = at.read_volatile();
+                let long = record.seal_align_size & 0xff == SIZE_FOLLOWS;
+                (
+                    record,
+                    long.then(|| at.add(1).cast::<usize>().read_volatile()),
+                )
+            }
+        });
+        let meta = record.seal_align_size & 0xffff;
+        let size = long.unwrap_or((meta & 0xff) as usize);
+        let index = self.len - 1;
+        let expected = seal(
+            ptr,
+            [
+                record.next as u64,
+                meta,
+                size as u64,
+                self.epoch,
+                index as u64,
+            ],
+        );
+        if expected != record.seal_align_size & !0xffff {
+            return Err(core::mem::take(&mut self.len));
+        }
+        self.head = record.next;
+        self.len = index;
+        Ok(Some(DeferredFree {
+            ptr,
+            size,
+            // The seal covers it, so `push` made it from a valid alignment.
+            align: 1usize << (meta >> 8),
+        }))
+    }
+}
+
 struct DeferredFreeRing {
     entries: [DeferredFree; DEFERRED_IRQ_FREE_RING],
     head: usize,
     len: usize,
+    /// What did not fit in `entries`. New blocks go here.
+    burst: SealedChain,
+    /// The chain that the drain empties, some blocks at a time.
+    draining: SealedChain,
+    /// Chains started on this CPU.
+    chains: u64,
 }
 
 impl DeferredFreeRing {
@@ -453,7 +606,33 @@ impl DeferredFreeRing {
             }; DEFERRED_IRQ_FREE_RING],
             head: 0,
             len: 0,
+            burst: SealedChain::EMPTY,
+            draining: SealedChain::EMPTY,
+            chains: 0,
         }
+    }
+
+    /// Queue one entry behind a full ring.
+    ///
+    /// # Safety
+    /// As [`SealedChain::push`].
+    unsafe fn push_burst(&mut self, cpu: usize, entry: DeferredFree) {
+        if self.burst.len == 0 {
+            self.chains += 1;
+            self.burst.epoch = ((cpu as u64) << 48) | self.chains;
+        }
+        // SAFETY: forwarded from the caller.
+        unsafe { self.burst.push(entry) };
+    }
+
+    /// Take one entry of what did not fit in the ring. `Err` as for
+    /// [`SealedChain::pop`].
+    fn pop_burst(&mut self) -> Result<Option<DeferredFree>, usize> {
+        if self.draining.len == 0 {
+            self.draining = core::mem::replace(&mut self.burst, SealedChain::EMPTY);
+        }
+        // SAFETY: `push_burst` alone adds to a chain of this ring.
+        unsafe { self.draining.pop() }
     }
 
     /// Queue one entry; `false` when full. Indices are normalized
@@ -484,7 +663,7 @@ impl DeferredFreeRing {
     }
 
     fn pending(&self) -> usize {
-        self.len.min(DEFERRED_IRQ_FREE_RING)
+        self.len.min(DEFERRED_IRQ_FREE_RING) + self.burst.len + self.draining.len
     }
 }
 
@@ -522,22 +701,52 @@ static DEFERRED_IRQ_FREES_QUEUED: AtomicU64 = AtomicU64::new(0);
 static DEFERRED_IRQ_FREES_DRAINED: AtomicU64 = AtomicU64::new(0);
 static DEFERRED_IRQ_FREES_OVERFLOW: AtomicU64 = AtomicU64::new(0);
 
-/// Queue `ptr`/`layout` for a sleepable-context free. IRQ-safe:
-/// own-CPU ring under an IRQ mask, no lock, no allocation. Overflow
-/// leaks (counted in [`deferred_irq_free_stats`]).
+/// Blocks taken off a [`SealedChain`] in one drain, which runs between two
+/// tasks.
+const BURST_BATCH: usize = 128;
+
+/// Queue `ptr`/`layout` for a sleepable-context free. IRQ-safe: the
+/// own-CPU ring under an IRQ mask, and past it a chain through the
+/// blocks, which needs no memory and has no end.
 fn defer_irq_free(ptr: *mut u8, layout: Layout) {
+    let entry = DeferredFree {
+        ptr: ptr as usize,
+        size: layout.size(),
+        align: layout.align(),
+    };
+    // Only a backend that a test installs has smaller blocks.
+    let linkable = crate::heap_backend::is_slab_backend()
+        || layout.size() >= core::mem::size_of::<SealedRecord>();
     let queued = with_own_ring(|ring| {
-        ring.push(DeferredFree {
-            ptr: ptr as usize,
-            size: layout.size(),
-            align: layout.align(),
-        })
-    })
-    .unwrap_or(false);
-    if queued {
+        ring.push(entry)
+            || (linkable && {
+                // SAFETY: the caller of `dealloc` gave the block up, and a
+                // slab or module-heap block has 16 bytes at least, aligned
+                // to 16.
+                unsafe { ring.push_burst(narf_lib::percpu::current_cpu(), entry) };
+                true
+            })
+    });
+    if queued == Some(true) {
         DEFERRED_IRQ_FREES_QUEUED.fetch_add(1, Ordering::Relaxed);
     } else {
         DEFERRED_IRQ_FREES_OVERFLOW.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Free in a context that may not wait: park the block in a magazine or a
+/// reserve, or queue it for the maintenance drain. Never completed inline.
+///
+/// # Safety
+/// `ptr`/`layout` as for `backend.dealloc`.
+pub(crate) unsafe fn dealloc_atomic(
+    backend: &'static dyn HeapBackend,
+    ptr: *mut u8,
+    layout: Layout,
+) {
+    // SAFETY: forwarded from the caller.
+    if unsafe { backend.try_dealloc_atomic(ptr, layout) }.is_err() {
+        defer_irq_free(ptr, layout);
     }
 }
 
@@ -557,12 +766,13 @@ pub fn deferred_irq_free_stats() -> (u64, u64, u64, usize) {
 /// backend. Sleepable, lock-free context only — the executor
 /// maintenance point (via `slab::drain_over_watermark`) and
 /// `slab::shrink` — because a drained free may take central locks,
-/// unmap a domain page, or return frames to the buddy. Bounded to
-/// one ring per call; returns the number freed. A no-op in IRQ
-/// context, so a stray call there cannot re-enter the locks the ring
-/// exists to avoid.
+/// unmap a domain page, or return frames to the buddy. Bounded to the
+/// ring and [`BURST_BATCH`] more per call, since it runs between two tasks;
+/// returns the number freed, 0 when nothing is left. A no-op in IRQ
+/// context or with a spinlock held, so a stray call there cannot
+/// re-enter the locks the ring exists to avoid.
 pub fn drain_deferred_irq_frees() -> usize {
-    if narf_lib::context::in_irq() {
+    if crate::context::inline_reclaim_unsafe() {
         return 0;
     }
     // Pop the whole ring under the mask, then free outside it: the
@@ -573,18 +783,38 @@ pub fn drain_deferred_irq_frees() -> usize {
         size: 0,
         align: 1,
     }; DEFERRED_IRQ_FREE_RING];
-    let n = with_own_ring(|ring| ring.drain_into(&mut batch)).unwrap_or(0);
-    if n == 0 {
+    let Some(n) = with_own_ring(|ring| ring.drain_into(&mut batch)) else {
+        return 0;
+    };
+    let mut freed = complete_deferred(&batch[..n]);
+    // One block for each mask: the seal costs a hash, and an interrupt waits.
+    for _ in 0..BURST_BATCH {
+        match with_own_ring(DeferredFreeRing::pop_burst) {
+            Some(Ok(Some(entry))) => freed += complete_deferred(&[entry]),
+            Some(Err(lost)) => {
+                DEFERRED_IRQ_FREES_OVERFLOW.fetch_add(lost as u64, Ordering::Relaxed);
+                break;
+            }
+            Some(Ok(None)) | None => break,
+        }
+    }
+    DEFERRED_IRQ_FREES_DRAINED.fetch_add(freed as u64, Ordering::Relaxed);
+    freed
+}
+
+/// Free `entries` through the installed backend. Returns how many it freed.
+fn complete_deferred(entries: &[DeferredFree]) -> usize {
+    if entries.is_empty() {
         return 0;
     }
     let Some(backend) = current_backend() else {
         // No backend: the queued blocks leak, counted as overflow so
         // the loss is visible rather than silent.
-        DEFERRED_IRQ_FREES_OVERFLOW.fetch_add(n as u64, Ordering::Relaxed);
+        DEFERRED_IRQ_FREES_OVERFLOW.fetch_add(entries.len() as u64, Ordering::Relaxed);
         return 0;
     };
     let mut freed = 0usize;
-    for entry in &batch[..n] {
+    for entry in entries {
         let Ok(layout) = Layout::from_size_align(entry.size, entry.align) else {
             DEFERRED_IRQ_FREES_OVERFLOW.fetch_add(1, Ordering::Relaxed);
             continue;
@@ -601,7 +831,6 @@ pub fn drain_deferred_irq_frees() -> usize {
         unsafe { backend.dealloc(entry.ptr as *mut u8, layout) };
         freed += 1;
     }
-    DEFERRED_IRQ_FREES_DRAINED.fetch_add(freed as u64, Ordering::Relaxed);
     freed
 }
 
@@ -612,6 +841,7 @@ pub fn drain_deferred_irq_frees() -> usize {
 // the caller may hold arbitrary locks.
 unsafe impl GlobalAlloc for BumpAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        crate::leaf_lock::assert_none_held("heap allocation");
         crate::context::note_alloc_under_lock();
         if narf_lib::panic_cpu::on_this_cpu() {
             let block = crate::panic_reserve::alloc(layout);
@@ -648,9 +878,10 @@ unsafe impl GlobalAlloc for BumpAllocator {
             // reclaim — each can spin on a lock the interrupted
             // context holds (the `pt_lock` -> alloc -> reclaim ->
             // domain-unmap cycle is the concrete instance). A
-            // atomic miss returns null and publishes background
-            // reclaim; it never retries, grows, blocks on a lock, or
-            // reports through the console from atomic context. This
+            // atomic miss returns null, publishes background reclaim
+            // and is reported, which never waits for the console
+            // (Linux `warn_alloc` reports `GFP_ATOMIC` too); it never
+            // retries or blocks on a lock. This
             // is the backstop for every Box/Vec allocated under a
             // spinlock anywhere in the tree: no caller sweep can be
             // complete enough to replace it.
@@ -658,11 +889,13 @@ unsafe impl GlobalAlloc for BumpAllocator {
                 // A misaligned magazine block leaks and reads as a
                 // miss, exactly as on the sleepable path.
                 Some(p) if ptr_aligned(p.as_ptr(), layout) => p.as_ptr(),
-                _ => {
+                miss => {
                     crate::reclaim::request_reclaim(
                         crate::frame::current_cpu_node(),
                         background_reclaim_target(layout.size()),
                     );
+                    let block = miss.map_or(core::ptr::null_mut(), core::ptr::NonNull::as_ptr);
+                    crate::frame::report_allocation_failure(layout, block);
                     core::ptr::null_mut()
                 }
             };
@@ -673,6 +906,7 @@ unsafe impl GlobalAlloc for BumpAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        crate::leaf_lock::assert_none_held("heap free");
         // A null or misaligned free names no block this allocator
         // handed out; leak it rather than corrupt a free list.
         // (Mask compare on the hot path; valid frees never trip it.)
@@ -706,9 +940,7 @@ unsafe impl GlobalAlloc for BumpAllocator {
             // drain; it is never completed inline here.
             // SAFETY: caller asserts the pointer/layout pair came
             // from a prior `alloc` on this backend.
-            if unsafe { backend.try_dealloc_atomic(ptr, layout) }.is_err() {
-                defer_irq_free(ptr, layout);
-            }
+            unsafe { dealloc_atomic(backend, ptr, layout) };
             return;
         }
         // SAFETY: caller asserts the pointer/layout pair came from
@@ -787,6 +1019,87 @@ mod tests {
         assert_eq!(ring.drain_into(&mut batch), 3);
         assert_eq!(batch[0].ptr, 0x1000);
         assert_eq!(batch[2].ptr, 0x1020);
+    }
+
+    /// Regression: what did not fit in the ring was leaked.
+    #[test]
+    fn a_long_burst_goes_on_through_the_blocks_and_loses_nothing() {
+        extern crate std;
+        #[repr(align(16))]
+        struct Block([u8; 512]);
+        let mut blocks: std::vec::Vec<Block> = (0..300).map(|_| Block([0xff; 512])).collect();
+        let sizes = [1, 16, 254, 255, 512];
+        let entries: std::vec::Vec<DeferredFree> = blocks
+            .iter_mut()
+            .enumerate()
+            .map(|(i, block)| DeferredFree {
+                ptr: block as *mut Block as usize,
+                size: sizes[i % sizes.len()],
+                align: 1 << (i % 5),
+            })
+            .collect();
+        let mut ring = DeferredFreeRing::new();
+        let mut seen = std::vec![0; entries.len()];
+        let mut take = |ring: &mut DeferredFreeRing| {
+            let entry = ring.pop_burst().expect("sealed")?;
+            let i = entries.iter().position(|e| e.ptr == entry.ptr)?;
+            assert_eq!(
+                (entry.size, entry.align),
+                (entries[i].size, entries[i].align)
+            );
+            seen[i] += 1;
+            Some(())
+        };
+        for (i, entry) in entries.iter().enumerate() {
+            // SAFETY: a block of 512 bytes that only this test uses.
+            unsafe { ring.push_burst(0, *entry) };
+            // A drain between the frees starts a chain and leaves it half full.
+            if i % 7 == 6 {
+                take(&mut ring).expect("an entry");
+            }
+        }
+        while take(&mut ring).is_some() {}
+        assert_eq!(ring.pending(), 0);
+        assert!(seen.iter().all(|&n| n == 1));
+        drop(blocks);
+    }
+
+    /// The domain that had a block can write to it until it is freed.
+    #[test]
+    fn a_record_that_its_old_owner_wrote_to_is_not_followed() {
+        extern crate std;
+        let mut blocks = std::vec![[0u64; 4]; 3];
+        let base = blocks.as_mut_ptr();
+        let entry = |i: usize| DeferredFree {
+            // SAFETY: one of the three blocks.
+            ptr: unsafe { base.add(i) } as usize,
+            size: 32,
+            align: 8,
+        };
+        let filled = |ring: &mut DeferredFreeRing| {
+            for i in 0..3 {
+                // SAFETY: a block of 32 bytes that only this test uses.
+                unsafe { ring.push_burst(0, entry(i)) };
+            }
+        };
+        let last = entry(2).ptr as *mut u64;
+        let mut ring = DeferredFreeRing::new();
+        // Another block to free.
+        filled(&mut ring);
+        // SAFETY: the block is this test's.
+        unsafe { last.write(entry(2).ptr as u64) };
+        assert_eq!(ring.pop_burst().err(), Some(3));
+        assert_eq!(ring.pending(), 0);
+        // The record that the same block had in an earlier chain.
+        filled(&mut ring);
+        // SAFETY: as above.
+        let old = unsafe { last.cast::<[u64; 2]>().read() };
+        while ring.pop_burst().expect("sealed").is_some() {}
+        filled(&mut ring);
+        // SAFETY: as above.
+        unsafe { last.cast::<[u64; 2]>().write(old) };
+        assert_eq!(ring.pop_burst().err(), Some(3));
+        drop(blocks);
     }
 
     #[test]
@@ -909,13 +1222,13 @@ mod allocation_failure_tests {
         smoke_global_alloc_failure_has_no_inline_reclaim_or_retry
     );
 
-    /// IRQ-context `GlobalAlloc` is magazine-only with deferred free:
-    /// a large allocation (buddy path) must fail null in IRQ context
-    /// rather than grow/reclaim, a warm-magazine small allocation
-    /// must succeed, and freeing a large block in IRQ context must
-    /// queue on the deferred ring — completed by the drain, not
-    /// inline under locks the interrupted context may hold.
-    fn smoke_global_alloc_in_irq_is_magazine_only_with_deferred_free() -> TestResult {
+    /// `GlobalAlloc` in IRQ context: a small block comes from the warm
+    /// magazine, a large one from the atomic reserve or the frame allocator's
+    /// (Linux `___kmalloc_large_node`, which hands `GFP_ATOMIC` to the page
+    /// allocator), and neither reclaims. The free of a large block for which
+    /// the reserve has no place waits on the deferred ring for the drain; it
+    /// is not completed inline, under locks the interrupted context may hold.
+    fn smoke_global_alloc_in_irq_takes_the_reserve_and_defers_the_free() -> TestResult {
         use core::alloc::GlobalAlloc;
 
         use super::{deferred_irq_free_stats, drain_deferred_irq_frees, BumpAllocator};
@@ -925,9 +1238,11 @@ mod allocation_failure_tests {
         }
         let small = Layout::from_size_align(64, 16).expect("layout");
         let large = Layout::from_size_align(8192, 16).expect("layout");
+        // 128 KiB: larger than any block that the atomic reserve keeps.
+        let unparked = Layout::from_size_align(128 * 1024, 16).expect("layout");
 
-        // Warm this CPU's 64-byte magazine, and take a large block to
-        // free from IRQ context, all in sleepable context first.
+        // Warm this CPU's 64-byte magazine, fill the reserve, and take a
+        // block to free from IRQ context, all in sleepable context first.
         // SAFETY: valid layouts; each pointer freed exactly once below.
         let warm = unsafe { BumpAllocator.alloc(small) };
         if warm.is_null() {
@@ -935,8 +1250,9 @@ mod allocation_failure_tests {
         }
         // SAFETY: matching layout, freed once.
         unsafe { BumpAllocator.dealloc(warm, small) };
+        crate::slab::refill_atomic_reserve();
         // SAFETY: valid layout; freed once via the deferred ring below.
-        let big = unsafe { BumpAllocator.alloc(large) };
+        let big = unsafe { BumpAllocator.alloc(unparked) };
         if big.is_null() {
             return TestResult::Fail("large alloc failed outside IRQ context");
         }
@@ -947,12 +1263,12 @@ mod allocation_failure_tests {
             deferred_irq_free_stats();
         if pending_before != 0 {
             // SAFETY: matching layout, freed once.
-            unsafe { BumpAllocator.dealloc(big, large) };
+            unsafe { BumpAllocator.dealloc(big, unparked) };
             return TestResult::Skip("deferred ring not empty at smoke entry");
         }
 
         narf_lib::context::enter_irq();
-        // SAFETY: valid layout; magazine-only path, null on miss.
+        // SAFETY: valid layout; freed below, outside IRQ context.
         let irq_large = unsafe { BumpAllocator.alloc(large) };
         // SAFETY: valid layout; freed in IRQ context below if served.
         let irq_small = unsafe { BumpAllocator.alloc(small) };
@@ -962,29 +1278,31 @@ mod allocation_failure_tests {
         }
         // SAFETY: matching layout, freed once — must defer, not unmap
         // or return frames inline from IRQ context.
-        unsafe { BumpAllocator.dealloc(big, large) };
+        unsafe { BumpAllocator.dealloc(big, unparked) };
         narf_lib::context::exit_irq();
 
+        // Read before the free of `irq_large`, which is not deferred.
+        let (queued, drained, overflow, pending) = deferred_irq_free_stats();
         if !irq_large.is_null() {
             // SAFETY: matching layout, freed once.
             unsafe { BumpAllocator.dealloc(irq_large, large) };
-            return TestResult::Fail("large GlobalAlloc served from IRQ context");
+        }
+        let completed = drain_deferred_irq_frees();
+        if irq_large.is_null() {
+            return TestResult::Fail(
+                "large GlobalAlloc not served from the reserve in IRQ context",
+            );
         }
         if irq_small.is_null() {
-            // The deferred large free is still queued; complete it so
-            // the ring is left clean, then report the magazine miss.
-            let _ = drain_deferred_irq_frees();
             return TestResult::Fail("warm-magazine GlobalAlloc missed in IRQ context");
         }
-        let (queued, drained, overflow, pending) = deferred_irq_free_stats();
         if queued != queued_before + 1 || pending != 1 || overflow != overflow_before {
-            let _ = drain_deferred_irq_frees();
             return TestResult::Fail("IRQ large free was not deferred exactly once");
         }
         if drained != drained_before {
             return TestResult::Fail("deferred free completed before the drain");
         }
-        if drain_deferred_irq_frees() != 1 {
+        if completed != 1 {
             return TestResult::Fail("maintenance drain did not complete the deferred free");
         }
         let (_, drained, _, pending) = deferred_irq_free_stats();
@@ -996,7 +1314,54 @@ mod allocation_failure_tests {
 
     kernel_test_in!(
         "memory/heap",
-        smoke_global_alloc_in_irq_is_magazine_only_with_deferred_free
+        smoke_global_alloc_in_irq_takes_the_reserve_and_defers_the_free
+    );
+
+    /// More frees under a spinlock than the ring and one page hold: none is
+    /// lost, and the maintenance drain completes them all.
+    fn smoke_a_long_burst_of_deferred_frees_loses_none() -> TestResult {
+        use core::alloc::GlobalAlloc;
+
+        use super::{
+            defer_irq_free, deferred_irq_free_stats, drain_deferred_irq_frees, BumpAllocator,
+            BURST_BATCH, DEFERRED_IRQ_FREE_RING,
+        };
+
+        const BURST: usize = DEFERRED_IRQ_FREE_RING + 2 * BURST_BATCH + 40;
+        static HELD: narf_lib::sync::IrqSafeSpinLock<[usize; BURST]> =
+            narf_lib::sync::IrqSafeSpinLock::new([0; BURST]);
+        let layout = Layout::from_size_align(64, 16).expect("layout");
+        for at in 0..BURST {
+            // SAFETY: a valid layout; every block is freed below.
+            let block = unsafe { BumpAllocator.alloc(layout) } as usize;
+            HELD.lock()[at] = block;
+        }
+        while drain_deferred_irq_frees() != 0 {}
+        let held = HELD.lock();
+        // Interrupts are masked with the lock, so what waits is this CPU's own.
+        let pending_before = deferred_irq_free_stats().3;
+        let mut queued = 0;
+        for &block in held.iter().filter(|&&block| block != 0) {
+            defer_irq_free(block as *mut u8, layout);
+            queued += 1;
+        }
+        let pending = deferred_irq_free_stats().3;
+        drop(held);
+        while drain_deferred_irq_frees() != 0 {}
+        if queued != BURST {
+            return TestResult::Skip("no memory for the burst");
+        }
+        if pending != pending_before + BURST {
+            return TestResult::Fail("a full ring lost a deferred free");
+        }
+        if deferred_irq_free_stats().3 != 0 {
+            return TestResult::Fail("the drain left deferred frees behind");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "memory/heap",
+        smoke_a_long_burst_of_deferred_frees_loses_none
     );
 
     /// Null and misaligned frees are refused (leaked) at the

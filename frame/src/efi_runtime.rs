@@ -826,6 +826,7 @@ impl RtLockGuard {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
+            narf_lib::sync::service_masked_spin();
             core::hint::spin_loop();
         }
         RtLockGuard

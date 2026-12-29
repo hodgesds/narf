@@ -9,6 +9,7 @@
 use crate::amdgpu_kernel_memory::Memory;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
+use narf_arch::barrier::dma_rmb;
 use narf_bus::{BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, CapError, CapOp, Write};
 use narf_lib::sync::IrqSafeSpinLock;
@@ -180,7 +181,7 @@ impl Backend {
                 // SAFETY: fixed slots in the owned coherent page; only the CP
                 // writes once published. A read does not retire any resource.
                 let v = unsafe { core::ptr::read_volatile(self.writeback.cpu_ptr_at::<u32>(at)) };
-                core::sync::atomic::compiler_fence(Ordering::Acquire);
+                dma_rmb();
                 Some(v)
             }))
             .ok()
@@ -247,7 +248,7 @@ impl RingBackend for Backend {
                     core::ptr::read_volatile(self.writeback.cpu_ptr_at::<u32>(vm)),
                 )
             };
-            core::sync::atomic::compiler_fence(Ordering::Acquire);
+            dma_rmb();
             let _ = writeln!(narf_console::Writer,
                 "amdgpu: Phoenix client timeout {ring:?} vmid={vmid} expected={sequence} job={completed} vm={vm_completed} job_addr={:#x} vm_addr={:#x}; retained startup queue follows",
                 self.writeback.gpu_address() + job, self.writeback.gpu_address() + vm);

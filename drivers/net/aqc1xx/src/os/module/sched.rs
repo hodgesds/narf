@@ -57,6 +57,41 @@ pub mod narf_scheduler {
         }
     }
 
+    /// `device_lock`: the lock for control paths that wait for the hardware.
+    pub mod device_lock {
+        use super::super::narf_time::Deadline;
+        use narf_module_rt::sync as rt;
+
+        /// [`SleepingLock`]'s guard.
+        pub type SleepingGuard<'a, T> = rt::SleepingGuard<'a, T>;
+
+        /// `SleepingLock`, with the deadline the module runtime has no clock
+        /// type for.
+        #[derive(Debug)]
+        pub struct SleepingLock<T>(rt::SleepingLock<T>);
+
+        impl<T> SleepingLock<T> {
+            pub const fn new(data: T) -> Self {
+                Self(rt::SleepingLock::new(data))
+            }
+
+            pub fn lock(&self) -> SleepingGuard<'_, T> {
+                self.0.lock()
+            }
+
+            pub fn lock_until(&self, deadline: Deadline) -> Option<SleepingGuard<'_, T>> {
+                loop {
+                    let late = deadline.expired();
+                    let guard = self.0.try_lock();
+                    if guard.is_some() || late {
+                        return guard;
+                    }
+                    rt::wait_for_holder();
+                }
+            }
+        }
+    }
+
     /// `sleep_pumps`: the kernel pumps its own sleep hooks inside every
     /// KABI wait (`narf_udelay`), and a module has no nested executor step
     /// to suppress, so both are no-ops here.
@@ -139,6 +174,39 @@ pub mod narf_lib {
             }
 
             pub fn set(&mut self, _cpu: usize) {}
+        }
+    }
+
+    /// `narf_lib::tcb_arena`: a module has no arena, and what it boxes stays
+    /// with its own domain, so this box is on the module's heap.
+    pub mod tcb_arena {
+        use alloc::boxed::Box;
+
+        #[derive(Debug)]
+        pub struct TcbBox<T>(Box<T>);
+
+        #[allow(dead_code)]
+        impl<T> TcbBox<T> {
+            pub fn new(value: T) -> Self {
+                Self(Box::new(value))
+            }
+
+            pub fn into_inner(self) -> T {
+                *self.0
+            }
+        }
+
+        impl<T> core::ops::Deref for TcbBox<T> {
+            type Target = T;
+            fn deref(&self) -> &T {
+                &self.0
+            }
+        }
+
+        impl<T> core::ops::DerefMut for TcbBox<T> {
+            fn deref_mut(&mut self) -> &mut T {
+                &mut self.0
+            }
         }
     }
 

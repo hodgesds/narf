@@ -252,14 +252,7 @@ impl Memory {
     }
     fn sync(&self) {
         self.0.sync(0, self.0.len());
-        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
-        #[cfg(target_arch = "aarch64")]
-        // SAFETY: orders this retained coherent CPU map against device ownership.
-        unsafe {
-            core::arch::asm!("dmb osh", options(nostack, preserves_flags));
-        }
-        #[cfg(not(target_arch = "aarch64"))]
-        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        narf_driver_macros::barrier::dma_mb();
     }
     fn word(&self, byte: usize) -> Result<u32, Error> {
         if byte & 3 != 0 || byte.checked_add(4).is_none_or(|end| end > self.0.len()) {

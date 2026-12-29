@@ -633,6 +633,8 @@ pub struct Tpm {
     /// Kernel VA of the ioremap'd control-area / locality window at
     /// `base`. All register access for this device goes through it.
     regs_va: u64,
+    /// The window is this device's until it drops.
+    _window: narf_bus::MmioClaim,
     /// Host-owned CRB command buffer (CRB kind only). Allocated at
     /// probe and programmed into the `CMD_*` registers; kept alive
     /// for the device's lifetime.
@@ -675,23 +677,21 @@ impl Tpm {
             // cannot drive; see the module doc's scope note.
             return Err(TpmError::NotPresent);
         }
-        // SAFETY: caller-asserted MMIO window; mapped Device
-        // (uncached) for the device's lifetime.
-        let mapped = unsafe {
-            narf_memory::ioremap::ioremap(
-                base,
-                TPM_LOCALITY_LEN,
-                narf_memory::ioremap::MmioAttrs::Device,
-            )
-        }
-        .map_err(|_| TpmError::NotPresent)?;
-        let regs = MmioCrbRegs { va: mapped.va() };
+        // A discrete TPM's locality is MMIO, but a firmware TPM keeps its
+        // control area in memory the firmware set aside, often ACPI NVS,
+        // so this is the claim that takes both and refuses kernel memory.
+        // SAFETY: caller-asserted window of this device.
+        let window = unsafe { narf_bus::claim_firmware(base, TPM_LOCALITY_LEN, "MSFT0101") }
+            .map_err(|_| TpmError::NotPresent)?;
+        let regs_va = window.region().virt;
+        let regs = MmioCrbRegs { va: regs_va };
         let kind = identify(&regs)?;
         match kind {
             TpmKind::Tis => Ok(Self {
                 base,
                 kind,
-                regs_va: mapped.va(),
+                regs_va,
+                _window: window,
                 cmd_buf: None,
                 rsp_buf: None,
                 info: IrqSafeSpinLock::new(UNQUERIED_INFO),
@@ -719,7 +719,8 @@ impl Tpm {
                 Ok(Self {
                     base,
                     kind,
-                    regs_va: mapped.va(),
+                    regs_va,
+                    _window: window,
                     cmd_buf: Some(cmd_buf),
                     rsp_buf: Some(rsp_buf),
                     info: IrqSafeSpinLock::new(UNQUERIED_INFO),
@@ -1736,7 +1737,10 @@ pub fn kind() -> Option<TpmKind> {
 }
 
 pub fn with_tpm<R>(f: impl FnOnce(&Tpm) -> R) -> Option<R> {
-    TPM.lock().as_ref().map(|t| f(t.as_ref()))
+    // Cloned out: `f` may wait for the device, which nobody may do under the
+    // lock.
+    let t = TPM.lock().clone();
+    t.map(|t| f(&t))
 }
 
 /// Test-only: drop the singleton handle. The `narf_tpm::registry`

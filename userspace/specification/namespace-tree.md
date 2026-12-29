@@ -508,7 +508,8 @@ about each namespace.
   namespace may go inactive right after, and `nsfs_init_inode` will
   resurrect the tree.
 - If the caller is **not** in the resolved namespace, `may_see_all_namespaces()`
-  is required → otherwise `-EPERM`.
+  is required → otherwise `-EPERM`, which `do_handle_to_path` turns into
+  `-ESTALE`, as every error but `-ENOMEM`.
 - PID special case: if the caller *is* in it but `child_reaper` is NULL
   (namespace is dying), `-EPERM`.
 - An unknown `ns_type` → `-EOPNOTSUPP`.
@@ -518,9 +519,9 @@ This is the requirement that makes the id space meaningful across
 "equal ids are identical namespaces" must hold.
 
 **NARF: satisfied.** `name_to_handle_at(fd, "", .., AT_EMPTY_PATH)` on an
-ns-fd emits a `FILEID_NSFS` handle; `open_by_handle_at` resolves it through
-the tree with every cross-check above. The type and inode checks are what
-matter: ids are unique within a boot but minted afresh on the next, so a
+ns-fd emits a `FILEID_NSFS` handle; `open_by_handle_at` on nsfs (`FD_NSFS_ROOT`,
+or an ns-fd) resolves it through the tree with every cross-check above. The
+type and inode checks are what matter: ids are unique within a boot but minted afresh on the next, so a
 persisted handle would otherwise resolve silently to an unrelated
 namespace.
 

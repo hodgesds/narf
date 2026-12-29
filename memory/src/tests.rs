@@ -356,7 +356,10 @@ fn smoke_memory_carve_exact_private_region_splits_coalesced_vma() -> TestResult 
         // SAFETY: the VMA transaction is held.
         unsafe { aspace.carve_exact_private_region_locked(VirtAddr::new(base + 4096), 2 * 4096) }
     });
-    if carved != Ok(perms) {
+    // As Linux's `__split_vma` leaves `VM_ACCOUNT`: every part still counts in
+    // `vm_committed_as`.
+    let counted = perms | RegionPerms::ACCOUNT;
+    if carved != Ok(counted) {
         return TestResult::Fail("interior carve failed");
     }
     let regions = aspace.regions_snapshot();
@@ -369,7 +372,7 @@ fn smoke_memory_carve_exact_private_region_splits_coalesced_vma() -> TestResult 
     if head.base.as_u64() != base
         || head.len != 4096
         || head.phys.iter().copied().collect::<alloc::vec::Vec<_>>() != [PhysAddr::new(0x10_000)]
-        || head.perms != perms
+        || head.perms != counted
     {
         return TestResult::Fail("carve head lost shape or backing");
     }
@@ -377,7 +380,7 @@ fn smoke_memory_carve_exact_private_region_splits_coalesced_vma() -> TestResult 
         || mid.len != 2 * 4096
         || mid.phys.iter().copied().collect::<alloc::vec::Vec<_>>()
             != [PhysAddr::new(0x11_000), PhysAddr::new(0x12_000)]
-        || mid.perms != perms
+        || mid.perms != counted
     {
         return TestResult::Fail("carved interval lost shape or backing");
     }
@@ -392,7 +395,7 @@ fn smoke_memory_carve_exact_private_region_splits_coalesced_vma() -> TestResult 
         // SAFETY: the VMA transaction is held.
         unsafe { aspace.carve_exact_private_region_locked(VirtAddr::new(base + 4096), 2 * 4096) }
     });
-    if exact != Ok(perms) || aspace.regions_snapshot().len() != 3 {
+    if exact != Ok(counted) || aspace.regions_snapshot().len() != 3 {
         return TestResult::Fail("exact-fit carve must not split again");
     }
     // A covering VMA without anonymous-merge provenance keeps the exact-fit
@@ -8080,7 +8083,9 @@ fn smoke_alloc_under_lock_is_counted() -> TestResult {
     use crate::context::alloc_under_lock_count;
     use narf_lib::sync::{IrqsEnabled, SpinLock};
     let before = alloc_under_lock_count();
+    // An allocation whose address nobody sees may be optimised away.
     let lock_free = alloc::vec::Vec::<u8>::with_capacity(64);
+    core::hint::black_box(lock_free.as_ptr());
     if alloc_under_lock_count() != before {
         return TestResult::Fail("lock-free allocation counted as under-lock");
     }
@@ -8088,6 +8093,7 @@ fn smoke_alloc_under_lock_is_counted() -> TestResult {
     let lock = SpinLock::new(());
     let guard = lock.lock(IrqsEnabled);
     let under_lock = alloc::vec::Vec::<u8>::with_capacity(64);
+    core::hint::black_box(under_lock.as_ptr());
     let counted = alloc_under_lock_count();
     drop(under_lock);
     drop(guard);
@@ -8985,6 +8991,34 @@ fn smoke_memory_collect_anon_reclaim_candidates() -> TestResult {
         if bounded.first().map(|c| c.pages) != Some(1) {
             return TestResult::Fail("max_pages=1 did not bound the first run to 1 page");
         }
+
+        // The same for pages that the reverse map named: the hole, the shared page
+        // and an address with no mapping are passed over.
+        let named = [
+            base_a.as_u64(),
+            base_a.as_u64() + 4096,
+            base_a.as_u64() + 2 * 4096,
+            base_a.as_u64() + 3 * 4096,
+            base_a.as_u64() + 9 * 4096,
+            base_b.as_u64(),
+        ];
+        let scan = crate::reclaim::AnonScan::ALL;
+        let mut at = alloc::vec::Vec::new();
+        aspace.collect_anon_reclaim_candidates_at(&mut at, &named, scan);
+        let runs: alloc::vec::Vec<_> = at.iter().map(|c| (c.base.as_u64(), c.pages)).collect();
+        if runs != [(named[0], 2), (named[3], 1)] {
+            return TestResult::Fail("the pages named were not taken as two runs");
+        }
+        // No test machine has as many nodes.
+        let far = crate::reclaim::AnonScan {
+            node: Some(crate::frame::MAX_NUMA_NODES - 1),
+            ..scan
+        };
+        at.clear();
+        aspace.collect_anon_reclaim_candidates_at(&mut at, &named, far);
+        if !at.is_empty() {
+            return TestResult::Fail("reclaim for a node took the pages of another");
+        }
         TestResult::Pass
     })();
 
@@ -9419,6 +9453,28 @@ fn smoke_memory_brk_shrink_punches_demand_paged() -> TestResult {
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_memory_brk_shrink_punches_demand_paged);
 
+/// A walk over the memory of a node meets every frame that lies there, once.
+fn smoke_memory_node_ranges_hold_their_frames() -> TestResult {
+    let Ok(frame) = crate::alloc_frame() else {
+        return TestResult::Skip("frame allocator drained");
+    };
+    let phys = frame.start_address().raw();
+    let ranges = crate::frame::node_ranges(crate::frame::node_for_phys(phys));
+    crate::free_frame(frame);
+    if ranges.is_empty() {
+        return TestResult::Skip("the memory map is not known");
+    }
+    let holding = (ranges.iter()).filter(|&&(start, end)| (start..end).contains(&phys));
+    if holding.count() != 1 {
+        return TestResult::Fail("a frame is not in the memory of its node once");
+    }
+    if ranges.windows(2).any(|pair| pair[0].1 >= pair[1].0) {
+        return TestResult::Fail("the ranges of a node overlap or touch");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("memory/numa", smoke_memory_node_ranges_hold_their_frames);
+
 /// The rmap wiring must record a `(root, va) → phys` reverse mapping for every
 /// resident page when a region is materialized, and drop it on unmap.
 #[cfg(target_arch = "x86_64")]
@@ -9655,6 +9711,66 @@ fn smoke_memory_rmap_fork_and_cow_split() -> TestResult {
 }
 #[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_memory_rmap_fork_and_cow_split);
+
+/// An address space can end between the copy of a write fault and the leaf that
+/// maps it. The copy's reverse-map owner goes with it, or the frame's next user
+/// would seem to be mapped there.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn smoke_memory_rmap_unmapped_cow_copy_is_retired_on_drop() -> TestResult {
+    use crate::{AddressSpace, Region, RegionPerms, VirtAddr};
+
+    // SAFETY: paging and the frame allocator are live in the kernel suite.
+    let parent = match unsafe { AddressSpace::new_for_user() } {
+        Ok(space) => space,
+        Err(_) => return TestResult::Skip("new_for_user failed"),
+    };
+    let Ok(frame) = crate::frame::alloc_frame() else {
+        return TestResult::Skip("frame allocator drained");
+    };
+    let frame = frame.start_address();
+    let va = VirtAddr::new(0x0000_0080_0068_0000);
+    if parent
+        .map_region(Region {
+            base: va,
+            len: 4096,
+            perms: RegionPerms::READ | RegionPerms::WRITE,
+            phys: alloc::vec![frame].into(),
+        })
+        .is_err()
+    {
+        return TestResult::Fail("map_region failed");
+    }
+    // SAFETY: the space owns a live root and the validated region.
+    if unsafe { parent.materialize() }.is_err() {
+        return TestResult::Fail("materialize failed");
+    }
+    // SAFETY: exclusively owned inactive parent.
+    let child = match unsafe { parent.clone_for_fork() } {
+        Ok(child) => child,
+        Err(_) => return TestResult::Fail("clone_for_fork failed"),
+    };
+    // The copy alone: no `remap_page`, which maps it, follows.
+    // SAFETY: `va` names a COW page of a live inactive root.
+    if unsafe { parent.cow_split_on_write(va) }.is_err() {
+        return TestResult::Fail("cow_split_on_write failed");
+    }
+    let copy = parent.lookup(va).expect("parent region").phys[0];
+    let root = parent.root;
+    if copy == frame || !crate::rmap::contains_owner(copy, root, va) {
+        return TestResult::Fail("the copy has no reverse-map owner");
+    }
+    drop(child);
+    drop(parent);
+    if crate::rmap::contains_owner(copy, root, va) || crate::rmap::contains_owner(frame, root, va) {
+        return TestResult::Fail("a dead address space still owns a page");
+    }
+    TestResult::Pass
+}
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+kernel_test_in!(
+    "memory",
+    smoke_memory_rmap_unmapped_cow_copy_is_retired_on_drop
+);
 
 /// rmap across a swap round-trip: swap-out must drop the evicted frame's rmap,
 /// and the fault-in must record the fresh frame.
@@ -10160,8 +10276,12 @@ fn smoke_memory_stack_growth_skipped_gap_is_demand_paged() -> TestResult {
     let new_guard = address_space
         .lookup(VirtAddr::new(fault - 0x1000))
         .is_some_and(|region| region.perms.contains(RegionPerms::STACK_GUARD));
+    let committed = address_space.committed_pages();
     core::mem::forget(address_space);
 
+    if committed != 16 {
+        return TestResult::Fail("the pages of a grown stack do not count as committed");
+    }
     if metadata_is_lazy && fault_present && skipped_absent && new_guard {
         TestResult::Pass
     } else {
@@ -10220,8 +10340,11 @@ fn smoke_memory_stack_growth_preserves_eager_and_onfault_lock_modes() -> TestRes
             return TestResult::Fail("locked skipped-gap growth failed");
         }
         let grown = address_space.lookup(VirtAddr::new(fault));
+        let above = address_space.lookup(VirtAddr::new(guard + 0x1000));
         let bits_preserved = grown.as_ref().is_some_and(|region| {
-            region.perms.contains(RegionPerms::LOCKED)
+            // One mapping on Linux, which `vm.max_map_count` counts as such.
+            above.is_some_and(|above| above.perms == region.perms)
+                && region.perms.contains(RegionPerms::LOCKED)
                 && region.perms.contains(RegionPerms::LOCK_ONFAULT)
                     == lock_bits.contains(RegionPerms::LOCK_ONFAULT)
         });
@@ -11713,6 +11836,9 @@ kernel_test_in!(
 fn smoke_vmalloc_valloc_maps_scattered_and_reclaims() -> TestResult {
     const SIZE: usize = 64 * 1024;
 
+    // What earlier frees left in the queue comes back at the next drain, and
+    // is not this allocation's.
+    crate::deferred_free::drain_all_for_test();
     let free_before = crate::frame::stats().free;
     let p = match crate::vmalloc::valloc(SIZE) {
         Some(p) => p,
@@ -11739,7 +11865,7 @@ fn smoke_vmalloc_valloc_maps_scattered_and_reclaims() -> TestResult {
     // SAFETY: pointer + size came from the matching `valloc`.
     unsafe { crate::vmalloc::vfree(p, SIZE) };
     // The unmap is deferred; drain is the synchronous point.
-    crate::deferred_free::drain();
+    crate::deferred_free::drain_all_for_test();
     // Full reclamation: data frames AND the emptied page table are returned, so
     // the free count is EXACTLY restored (no bounded page-table retention).
     if crate::frame::stats().free != free_before {
@@ -17341,6 +17467,8 @@ fn smoke_memory_eager_locked_grow_populates_tail() -> TestResult {
 kernel_test_in!("memory", smoke_memory_eager_locked_grow_populates_tail);
 
 /// Even the largest valid lazy grow changes only logical backing length.
+/// The mapping is `MAP_NORESERVE`: a counted one of that size is more than the
+/// machine has, which `__vm_enough_memory` refuses in every mode but 1.
 fn smoke_memory_grow_metadata_stays_sparse() -> TestResult {
     use crate::{AddressSpace, PhysAddr, Region, RegionPerms, VirtAddr};
     let address_space = AddressSpace::empty();
@@ -17349,7 +17477,7 @@ fn smoke_memory_grow_metadata_stays_sparse() -> TestResult {
         .map_region(Region {
             base,
             len: 0x1000,
-            perms: RegionPerms::READ | RegionPerms::WRITE,
+            perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::NORESERVE,
             phys: alloc::vec![PhysAddr::new(0)].into(),
         })
         .is_err()
@@ -19640,7 +19768,9 @@ fn smoke_memory_sparse_backing_fork_split_move_discard() -> TestResult {
                 Region {
                     base,
                     len: PAGES as u64 * 4096,
-                    perms: RegionPerms::READ | RegionPerms::WRITE,
+                    // 4 GiB may be more than the machine has, and then a
+                    // mapping that counts is refused (`__vm_enough_memory`).
+                    perms: RegionPerms::READ | RegionPerms::WRITE | RegionPerms::NORESERVE,
                     phys: RegionBacking::new(),
                 },
                 false,
