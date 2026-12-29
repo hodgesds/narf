@@ -12,11 +12,13 @@ env:
   XTASK_QEMU_NO_BALLOON: "1"
 jobs:
   test:
-    name: kernel test of the archive's symlinks
+    name: kernel test of the boot archive on main
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: main
       - uses: ./.github/actions/setup-rust-cache
         with:
           components: rust-src llvm-tools-preview
