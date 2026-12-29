@@ -308,7 +308,13 @@ pub(crate) fn resize(ops: &dyn FileOps, arg: u32) -> Option<Result<usize, u64>> 
         if requested > narf_filesystem::procfs::sys_fs::pipe_max_size() as usize {
             return Err(EPERM as u64);
         }
-        lock_queue(endpoint.queue()).resize(requested / PIPE_BUF)?;
+        let slots = requested / PIPE_BUF;
+        let memory = narf_memory::KernelCharge::waiting(
+            narf_memory::kmem::KernelItem::SlabUnreclaimable,
+            PipeBufs::array_bytes(slots),
+        )
+        .ok_or(ENOMEM as u64)?;
+        lock_queue(endpoint.queue()).resize(slots, memory)?;
         endpoint.publish(queue::Transfer::RESIZED);
         Ok(requested)
     })())

@@ -2463,7 +2463,7 @@ refused by a cgroup limit. What a task has the kernel make for it is charged by 
 makes it (`narf_memory::kmem`): kernel stacks, page tables and the pages of a pipe in
 whole pages, and objects by bytes with a `narf_memory::KernelCharge` in them (tasks,
 address spaces and mappings, open files and descriptor tables, inodes and dentries,
-credentials, namespaces, mounts and contexts of `fsopen`, pipes, queued signals, POSIX
+credentials, namespaces, mounts and contexts of `fsopen`, pipes and their arrays of buffers, queued signals, POSIX
 timers, inotify and fanotify marks, and their events for the cgroup of the watcher, semaphores,
 message queues and their messages, shared memory segments, perf events, queued AF_UNIX
 messages, BPF maps and programs, a running netlink dump, the UMEM of an XDP

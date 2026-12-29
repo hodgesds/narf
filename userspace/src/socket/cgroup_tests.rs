@@ -955,9 +955,18 @@ fn ipc_objects() -> Result<(), &'static str> {
         |_| call(Syscall::Msgctl.raw(), a2(id, IPC_RMID, 0)) == Some(0),
     );
     sent.map_err(|_| "a message is not charged to the cgroup of its sender")?;
+    // As large as a program may make it.
+    const SLOTS: usize = 256;
     object_is_charged(
-        1,
-        || Ok(crate::pipe::pipe_pair()),
+        narf_filesystem::pipe_buffer::PipeBufs::array_bytes(SLOTS) as usize,
+        || {
+            let pipe = crate::pipe::pipe_pair();
+            let size = crate::pipe::resize(&*pipe.0, (SLOTS * 4096) as u32);
+            let grown = matches!(size, Some(Ok(_)));
+            grown
+                .then_some(pipe)
+                .ok_or("could not make the pipe larger")
+        },
         |pipe| {
             drop(pipe);
             true
@@ -1091,7 +1100,7 @@ fn events_of_a_group() -> Result<(), &'static str> {
     // Whoever causes it is in no cgroup.
     let first = queue.put(Noted::overflow());
     let held = stat("slab_unreclaimable")?;
-    write_file(MAX, b"4096")?;
+    write_file(MAX, alloc::format!("{}", current()?).as_bytes())?;
     let second = queue.put(Noted::overflow());
     let third = queue.put(Noted::overflow());
     write_file(MAX, b"max")?;
