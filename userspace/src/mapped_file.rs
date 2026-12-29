@@ -557,6 +557,81 @@ fn unmap_cached_pages(anchor: usize, pages: &[(u64, u64)]) {
     unmap_pages(anchor, &pages);
 }
 
+/// The VM half of `narf_filesystem::mmap_relocation::unmap`: take the pages of the
+/// object whose `mmap_backing_identity` is `identity` from every process that maps
+/// it, and keep the mappings (Linux `unmap_mapping_range`). At most
+/// [`UNMAP_PAGES_PER_HOLD`] pages go per hold of an address space's transactions.
+pub(crate) fn unmap_object(identity: usize) {
+    let mappers = file_mappers(identity);
+    if mappers.is_empty() {
+        return;
+    }
+    let mut spaces = crate::handlers::all_address_spaces();
+    if let Some(current) = crate::handlers::active_user_as() {
+        if !spaces.iter().any(|space| Arc::ptr_eq(space, &current)) {
+            spaces.push(current);
+        }
+    }
+    for space in spaces {
+        let id = space.identity();
+        if mappers.contains(&id) {
+            unmap_object_in(&space, identity);
+        }
+    }
+}
+
+/// [`unmap_object`] in one address space.
+pub(crate) fn unmap_object_in(space: &narf_memory::AddressSpace, identity: usize) {
+    let id = space.identity();
+    let Some(bucket) = existing_mapping_owners(id) else {
+        return;
+    };
+    let mut from = Some(0);
+    while let Some(at) = from {
+        from = space.with_vma_transaction(|| {
+            narf_memory::with_address_space_shared_mapping_transaction(id, || {
+                unmap_object_part(space, &bucket, identity, at)
+            })
+        });
+    }
+    // A zap may have had to unmap a range whole.
+    release_retired(id);
+}
+
+/// One hold of [`unmap_object_in`], from the address `from` on: where the next
+/// begins. The caller holds the address space's VMA and shared-owner transactions.
+fn unmap_object_part(
+    space: &narf_memory::AddressSpace,
+    bucket: &MappingOwners,
+    identity: usize,
+    from: u64,
+) -> Option<u64> {
+    let found = {
+        let owners = bucket.lock();
+        let found = overlapping(&owners, from, u64::MAX)
+            .filter(|row| row.mapper.identity == identity && !row.private_copy && row.pfn.is_none())
+            .find_map(|row| {
+                let end = row.base.saturating_add(row.len);
+                let base = space.next_resident(row.base.max(from), end)?;
+                Some((base, (end - base).min(UNMAP_PAGES_PER_HOLD * 4096)))
+            });
+        found
+    };
+    let (base, len) = found?;
+    let _ = publish_current_zap(space.identity(), base, len, || {
+        // SAFETY: the caller holds this address space's VMA and shared-owner
+        // transactions in order.
+        unsafe {
+            space.zap_mapping_range_locked_for_syscall_with_shared(
+                narf_memory::VirtAddr::new(base),
+                len,
+                true,
+            )
+        }
+    });
+    base.checked_add(len)
+}
+
 struct MappingOwner {
     /// This row's place in its file's reverse map.
     mapper: FileMapper,
@@ -2591,20 +2666,23 @@ fn current_address_space_id() -> Option<u64> {
 /// entered from the page-fault handler. `address_space_id` comes from the
 /// owning `AddressSpace`, not the CPU's currently active user root: ptrace may
 /// fault a stopped tracee's file-backed page while the tracer's root is live.
-/// What a resolved generic shared fault can tell the fault-around
-/// expansion: the owner row that served it. Only the generic path
-/// produces one — a private copy and a direct-provider page have no
-/// cache window to widen into.
+/// What a resolved shared fault can tell the fault-around expansion: the
+/// owner row that served it. A private copy has no window to widen into, nor
+/// has a direct provider that did not ask for one (`mmap_fault_policy`).
 struct FaultExpansion {
     owner_base: u64,
     owner_len: u64,
     ops: Arc<dyn FileOps>,
     offset: u64,
+    /// The pages of the aligned window around the fault, a power of two.
+    window: u64,
+    /// Whether the page is of the generic cache, which records batches.
+    cached: bool,
 }
 
 /// The single-page fault hook installed in `narf-memory`: resolve one
-/// page through [`demand_frame_inner`], then — for a generic shared
-/// fault only — widen it through [`fault_around`]. The expansion lives
+/// page through [`demand_frame_inner`], then — for a shared fault whose
+/// file has a window — widen it through [`fault_around`]. The expansion lives
 /// here, in the single-page entry, and never in the fill core: that is
 /// what makes bulk faulting acyclic (see `demand_alloc_range` in
 /// `narf-memory` and [`demand_frames_batch`] below).
@@ -2619,7 +2697,7 @@ pub(crate) fn demand_frame(address_space_id: u64, vaddr: u64) -> Result<u64, Fil
         // so the first fault inside it restores the batch in one bulk
         // operation. Only when no batch covers the fault does the
         // window heuristic run.
-        if restore_recorded_batch(address_space_id, vaddr & !0xFFF) {
+        if expansion.cached && restore_recorded_batch(address_space_id, vaddr & !0xFFF) {
             return Ok(phys);
         }
         fault_around(
@@ -2629,6 +2707,7 @@ pub(crate) fn demand_frame(address_space_id: u64, vaddr: u64) -> Result<u64, Fil
             expansion.owner_len,
             &expansion.ops,
             expansion.offset,
+            expansion.window,
         );
     }
     Ok(phys)
@@ -2926,7 +3005,16 @@ fn demand_frame_inner(
             .map_err(|error| fault_error(&ops, error))
             .map(|phys| {
                 note_file_fault(fault_task, watch.was_read());
-                (phys, None)
+                let window = ops.mmap_fault_policy().around;
+                let expansion = (fault_task != 0 && window > 1).then(|| FaultExpansion {
+                    owner_base,
+                    owner_len,
+                    ops: Arc::clone(&ops),
+                    offset,
+                    window,
+                    cached: false,
+                });
+                (phys, expansion)
             });
     }
 
@@ -3017,6 +3105,8 @@ fn demand_frame_inner(
             owner_len,
             ops,
             offset,
+            window: FAULT_AROUND_PAGES,
+            cached: true,
         }),
     ))
 }
@@ -3050,8 +3140,9 @@ const FAULT_AROUND_PAGES: u64 = 16;
 /// resolved its page, install a bounded window of neighbours so a
 /// sequential scan stops trapping once per page (#734).
 ///
-/// The window is [`FAULT_AROUND_PAGES`] pages, aligned in the mapping's
-/// own page space (first index `fault_index & !(FAULT_AROUND_PAGES - 1)`,
+/// The window is `window` pages ([`FAULT_AROUND_PAGES`] for the generic
+/// cache), aligned in the mapping's
+/// own page space (first index `fault_index & !(window - 1)`,
 /// the alignment Linux applies in file-offset space), clamped to the
 /// owner row that served the fault and to the file's current `i_size`:
 /// a page at or past EOF can only SIGBUS, so there is nothing to install
@@ -3089,6 +3180,7 @@ fn fault_around(
     owner_len: u64,
     ops: &Arc<dyn FileOps>,
     fault_offset: u64,
+    window: u64,
 ) {
     let Some(aspace) = crate::handlers::active_user_as() else {
         return;
@@ -3101,8 +3193,8 @@ fn fault_around(
         return;
     }
     let fault_index = (fault_page - owner_base) / 4096;
-    let window_first = fault_index & !(FAULT_AROUND_PAGES - 1);
-    let mut window_last = (window_first + FAULT_AROUND_PAGES).min(owner_pages);
+    let window_first = fault_index & !(window - 1);
+    let mut window_last = (window_first + window).min(owner_pages);
     // Nothing at or past i_size is installable; clamp the window to
     // the pages that begin below EOF, exactly the set the per-page
     // loop's `>= size` skip admitted.
@@ -3134,6 +3226,9 @@ pub(crate) fn fault_error(ops: &Arc<dyn FileOps>, error: FsError) -> FileFaultEr
     match error {
         FsError::OutOfMemory if ops.with_shared_policy(&mut |_| {}) => {
             FileFaultError::NoMemory(None)
+        }
+        FsError::OutOfMemory if !ops.mmap_fault_policy().kill => {
+            FileFaultError::NoMemory(narf_memory::request_device_room())
         }
         FsError::OutOfMemory => FileFaultError::NoMemory(narf_memory::request_cache_room()),
         _ => FileFaultError::Bus,

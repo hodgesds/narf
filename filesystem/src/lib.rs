@@ -1311,6 +1311,52 @@ impl core::fmt::Debug for MmapBacking {
     }
 }
 
+/// The object of a device that a `MAP_SHARED` mapping shows, which gives out its
+/// pages one fault at a time and can take them back ([`FileOps::mmap_object`]):
+/// a driver's `vma->vm_ops` with a `fault`.
+pub struct MmapObject {
+    /// The object as a file of its own, in which it lies at the offsets that it
+    /// has in the mapped file. [`FileOps::mmap_fault_async`] of it serves the
+    /// faults, and its [`FileOps::mmap_backing_identity`] is what
+    /// [`mmap_relocation::unmap`] takes. The mapping holds it.
+    pub file: Arc<dyn FileOps>,
+    /// As [`MmapBacking::memory_type`], for all the frames the object may ever
+    /// have.
+    pub memory_type: narf_memory::MemoryType,
+    /// As [`FileOps::mmap_vm_flags`], but `no_split`, which is not supported.
+    pub vm_flags: MmapVmFlags,
+}
+
+impl core::fmt::Debug for MmapObject {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("MmapObject")
+            .field("memory_type", &self.memory_type)
+            .field("vm_flags", &self.vm_flags)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the page faults of a file's mappings may do beyond the one page
+/// ([`FileOps::mmap_fault_policy`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MmapFaultPolicy {
+    /// How many pages one fault brings in, a power of two: those of the aligned
+    /// window around it that the mapping and the file have.
+    pub around: u64,
+    /// Whether a process may be killed to get memory for the page. If not, a
+    /// fault that finds none waits for reclaim and is tried again.
+    pub kill: bool,
+}
+
+impl Default for MmapFaultPolicy {
+    fn default() -> Self {
+        Self {
+            around: 1,
+            kill: true,
+        }
+    }
+}
+
 /// A driver `f_op->mmap` that clears `VM_MAYWRITE | VM_MAYEXEC` on a
 /// `MAP_PRIVATE` VMA and `remap_pfn_range`s its own pages into it
 /// (`VM_PFNMAP | VM_DONTEXPAND`), as `xe_oa_mmap` does for the OA buffer.
@@ -3180,6 +3226,16 @@ pub trait FileOps: Send + Sync {
         self.mmap_backing(offset, len)
     }
 
+    /// `Some` for a `MAP_SHARED` `mmap` of `len` bytes at `offset` that shows an
+    /// object which gives out its pages with the faults: the driver's `f_op->mmap`
+    /// setting a `vm_ops->fault`. The syscall layer asks this before
+    /// [`Self::mmap_shared_backing`], and an error is the one of the `mmap`. The
+    /// default leaves the mapping to that. A wrapper of another file asks that
+    /// file.
+    fn mmap_object(&self, _offset: u64, _len: usize) -> Option<Result<MmapObject, FsError>> {
+        None
+    }
+
     /// `Some` selects a read-only private PFN mapping for a `MAP_PRIVATE`
     /// request that passed [`Self::validate_mmap`]: the frames and lifetime
     /// of [`Self::mmap_backing`] are aliased read-only (never copied through
@@ -3375,6 +3431,11 @@ pub trait FileOps: Send + Sync {
     /// VMA.
     fn mmap_fault_async<'a>(&'a self, offset: u64) -> FsFuture<'a, u64> {
         Box::pin(async move { self.mmap_fault(offset) })
+    }
+
+    /// What a fault that [`Self::mmap_fault_async`] serves may do beyond its page.
+    fn mmap_fault_policy(&self) -> MmapFaultPolicy {
+        MmapFaultPolicy::default()
     }
 
     /// Legacy immediate form of [`FileOps::mmap_fault_async`].

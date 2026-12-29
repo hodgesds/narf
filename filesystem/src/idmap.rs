@@ -1341,6 +1341,10 @@ impl FileOps for IdmappedFile {
         self.inner.mmap_vm_flags(offset)
     }
 
+    fn mmap_object(&self, offset: u64, len: usize) -> Option<Result<crate::MmapObject, FsError>> {
+        self.inner.mmap_object(offset, len)
+    }
+
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>) {
         self.inner.mmap_published(lifetime)
     }
@@ -1395,6 +1399,10 @@ impl FileOps for IdmappedFile {
 
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<alloc::sync::Arc<dyn MmapLifetime>> {
         self.inner.mmap_lifetime(offset, len)
+    }
+
+    fn mmap_fault_policy(&self) -> crate::MmapFaultPolicy {
+        self.inner.mmap_fault_policy()
     }
 
     fn mmap_fault_async<'a>(&'a self, offset: u64) -> FsFuture<'a, u64> {

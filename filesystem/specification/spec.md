@@ -1365,9 +1365,11 @@ pub trait FileOps {
     fn mmap_lifetime(&self, offset: u64, len: usize) -> Option<Arc<dyn MmapLifetime>>;
     fn mmap_private_pfn(&self, offset: u64) -> Option<PrivatePfnMap>; // default None
     fn mmap_vm_flags(&self, offset: u64) -> MmapVmFlags; // default: none set
+    fn mmap_object(&self, offset: u64, len: usize) -> Option<Result<MmapObject, FsError>>; // default None
     fn mmap_published(&self, lifetime: Option<&Arc<dyn MmapLifetime>>); // default no-op
     fn mmap_is_ram(&self) -> bool;
     fn supports_mmap_fault(&self) -> bool;
+    fn mmap_fault_policy(&self) -> MmapFaultPolicy; // default { around: 1, kill: true }
     fn prepare_shared_writable_mmap(&self) -> Option<FsFuture<'_, ()>>; // default None
     /// Linux `mapping_map_writable`: a writable shared mapping is counted
     /// while what this returns is held, or refused.
@@ -1474,6 +1476,10 @@ pub trait RemoteMm: Send + Sync + Debug {
 
 pub trait MmapLifetime: Any + Send + Sync {} // blanket impl; providers downcast
 
+pub struct MmapObject { pub file: Arc<dyn FileOps>, pub memory_type: MemoryType,
+                        pub vm_flags: MmapVmFlags }
+pub struct MmapFaultPolicy { pub around: u64, pub kill: bool }
+
 pub mod mmap_relocation {
     pub type RelocationHook = fn(&[u64], &[u64], fn(u64) -> usize,
                                  &mut dyn FnMut() -> Result<(), FsError>)
@@ -1487,6 +1493,9 @@ pub mod mmap_relocation {
     pub fn install_alias_hooks(retain: fn(u64) -> bool, release: fn(u64) -> bool);
     pub fn retain_alias(phys: u64) -> bool;   // false: not a device alias
     pub fn release_alias(phys: u64) -> bool;
+    pub fn install_unmap(hook: fn(usize));                // VM owner (userspace)
+    pub fn replace_unmap(hook: Option<fn(usize)>) -> Option<fn(usize)>; // tests
+    pub fn unmap(identity: usize);            // FileOps::mmap_backing_identity
 }
 
 pub mod dma_buf {
@@ -1938,6 +1947,28 @@ carries a VMA's `MmapVmFlags` as `vm_flags` and the `madvise` flags the
 syscall layer keeps for it as `advice` (`VM_SEQ_READ`, `VM_RAND_READ`,
 `VM_HUGEPAGE`, `VM_NOHUGEPAGE`, bits 0 to 3), which smaps prints among the
 other `VmFlags` in the order of their Linux bits.
+`mmap_object` is for a `MAP_SHARED` mapping whose driver sets a
+`vm_ops->fault`: the pages of the object come with the faults and can be taken
+back. The syscall layer asks it before `mmap_shared_backing`; an error is the
+`mmap`'s, and `None` (the default) leaves the mapping to the frames that are
+there now. The mapping holds `MmapObject::file`, in which the object lies at the
+offsets of the mapped file. Its `mmap_fault_async` names a frame for each fault,
+with one alias of it counted already, as `retain_alias` would, and its `stat`
+size bounds the object. `memory_type` and `vm_flags` hold for the whole mapping;
+`no_split` is not supported there. `mmap_fault_policy` says how many pages a
+fault brings in (the aligned window around it, a power of two, of which each page
+that can not be had is left out), and whether the kernel may kill a process for
+the memory of one (`kill: false`: `OutOfMemory` waits for a reclaim cycle without
+that authority and the fault is tried again; every other error is SIGBUS).
+Overlay and idmapped files forward both.
+`mmap_relocation::unmap(identity)` is `unmap_mapping_range` over the object whose
+`mmap_backing_identity` is `identity`: the pages go from every process, and each
+is given back with `release_alias` after the TLB flush. The mappings stay, and the
+next access faults. A page that a fault has in hand, or that a fork copies, can
+be mapped after the call has passed: a provider refuses new faults first, frees
+nothing while its count of the aliases is not zero, and calls again. It is
+called with no spinlock held; reclaim calls it in its `MemallocScope`, whose
+reserve serves the list of address spaces.
 `mmap_published` runs once per successful device mapping, after its PTEs and
 owner are materialized and while that address space's shared-mapping
 transaction is held; a provider may treat its lifetime token as revocable only
