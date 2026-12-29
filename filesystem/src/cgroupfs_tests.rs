@@ -5078,10 +5078,27 @@ fn smoke_memcg_events_are_hierarchical() -> TestResult {
             cleanup();
             return TestResult::Fail("configure events leaf failed");
         }
+        let watched = [
+            (&child, "memory.events"),
+            (&child, "memory.events.local"),
+            (parent, "memory.events"),
+            (parent, "memory.events.local"),
+            (&child, "memory.swap.events"),
+        ]
+        .map(|(cg, file)| cg.lookup(file));
+        let told = || {
+            watched.each_ref().map(|file| {
+                let file = file.as_ref();
+                file.is_some_and(|file| file.poll_readiness() & crate::POLL_PRI != 0)
+            })
+        };
+        let told_before = told();
         let node = narf_memory::frame::local_node();
         let _ = narf_memory::reclaim::take_reclaim_request(node);
         let admitted = memory::charge_hook_for_test(pid, 8192);
         let _ = narf_memory::reclaim::take_reclaim_request(node);
+        crate::cgroupfs::__test_tell_of_memory_events();
+        let told_after = told();
         let max_of = |cg: &Arc<dyn DirOps>, file: &str| {
             read_attr(cg, file).and_then(|block| stat_value(&block, "max"))
         };
@@ -5098,6 +5115,11 @@ fn smoke_memcg_events_are_hierarchical() -> TestResult {
         }
         if counts != (Some(1), Some(1), Some(1), Some(0)) {
             return TestResult::Fail("memory.events is not hierarchical or .local is not local");
+        }
+        if told_before != [false; 5] || told_after != [true, true, true, false, false] {
+            return TestResult::Fail(
+                "other watchers than those of the files that changed are told",
+            );
         }
         if swap_events != "high 0\nmax 0\nfail 0\n" {
             return TestResult::Fail("memory.swap.events has the wrong shape");

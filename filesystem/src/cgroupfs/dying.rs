@@ -28,12 +28,12 @@
 //! A last reference may go where nobody can sleep, so nothing here allocates or sleeps,
 //! and there is no call for each level.
 
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
 
-use super::{drop_parents, ControllerState};
+use super::{drop_parents, Cgroup, ControllerState};
 
 /// The controllers of the hierarchy in the order of `include/linux/cgroup_subsys.h`.
 /// `perf_event` is on in every cgroup and shows in no `cgroup.controllers`.
@@ -160,11 +160,41 @@ impl Drop for Css {
 /// ([`ControllerState::css`]). It is empty in a state that is in no cgroup, or whose
 /// cgroup was removed.
 #[derive(Debug)]
-pub struct CssRef(IrqSafeSpinLock<Option<Arc<Css>>>);
+pub struct CssRef {
+    css: IrqSafeSpinLock<Option<Arc<Css>>>,
+    /// The cgroup whose files the state has, for [`Self::notify`]. None for the root,
+    /// which has no files that tell of a change.
+    cgroup: IrqSafeSpinLock<Weak<Cgroup>>,
+}
 
 impl CssRef {
     pub(super) const fn new() -> Self {
-        CssRef(IrqSafeSpinLock::new(None))
+        CssRef {
+            css: IrqSafeSpinLock::new(None),
+            cgroup: IrqSafeSpinLock::new(Weak::new()),
+        }
+    }
+
+    /// The state has files in `cgroup` from now on.
+    pub(super) fn bind(&self, cgroup: &Weak<Cgroup>) {
+        *self.cgroup.lock() = cgroup.clone();
+    }
+
+    /// `cgroup_file_notify`: the file `name` of the state says something new. Not for a
+    /// caller that holds a lock of the allocator.
+    #[cfg_attr(
+        not(any(
+            feature = "cgroup-memory",
+            feature = "cgroup-hugetlb",
+            feature = "cgroup-cpuset"
+        )),
+        allow(dead_code)
+    )]
+    pub(super) fn notify(&self, name: &'static str) {
+        let cgroup = { self.cgroup.lock().upgrade() };
+        if let Some(cgroup) = cgroup {
+            cgroup.notify_file(name);
+        }
     }
 
     /// `init_and_link_css`: the controller `name` is on in the cgroup `cgroup` from now
@@ -178,21 +208,24 @@ impl CssRef {
                 above,
                 offline: AtomicBool::new(false),
             });
-            let before = { self.0.lock().replace(css) };
+            let before = { self.css.lock().replace(css) };
             drop(before);
         }
     }
 
     /// One more reference.
     pub(super) fn get(&self) -> Option<Arc<Css>> {
-        self.0.lock().clone()
+        self.css.lock().clone()
     }
 
     /// `kill_css`: the controller was turned off for the cgroup, or that was removed. It
     /// counts as dying from now on, and is gone with the last reference. The one that was
     /// its own is returned.
     pub(super) fn kill(&self) -> Option<Arc<Css>> {
-        let css = { self.0.lock().take() }?;
+        // Its files are gone.
+        let cgroup = { core::mem::take(&mut *self.cgroup.lock()) };
+        drop(cgroup);
+        let css = { self.css.lock().take() }?;
         css.offline.store(true, Ordering::Release);
         for level in css.cgroup.levels() {
             level.subsys[css.subsys].fetch_add(1, Ordering::AcqRel);

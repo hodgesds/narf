@@ -2242,7 +2242,12 @@ the inode numbers of the directory and the file, and the file's name) once for a
 mounts and queues the event for watches on that inode and on its directory.
 The callback runs after the filesystem notifier lock is released. `pids.events` and
 `pids.events.local` tell their watchers in both ways of a fork that `pids.max` refused
-(`pids_event`); the first one from a cgroup is logged. The watchers of a file are told
+(`pids_event`); the first one from a cgroup is logged. So do `memory.events` and
+`memory.swap.events` of a cgroup and of those above it, and its `memory.events.local`
+(`__memcg_memory_event`), `hugetlb.*.events` and `.events.local` of a page that a limit
+refused (`hugetlb_event`), and `cpuset.cpus.partition` when it is another than before
+(`notify_partition_change`). An event of a memory cgroup happens where a page is charged,
+under any lock, so a worker tells of it (`cgroupfs/memory_notify.rs`). The watchers of a file are told
 at most 100 times per second: changes within 10 ms of the last time are told together
 when these are over (`cgroup_file_notify`, `cgroupfs/notify.rs`).
 `cgroup.stat` has, for each controller, in how many cgroups from this one down it is on

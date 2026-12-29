@@ -107,7 +107,7 @@ use narf_memory::vmstat::VmEvent;
 use narf_memory::MemcgPageKind;
 
 use super::controller::{Controller, ControllerState};
-use super::{Css, CssRef};
+use super::{memory_notify, Css, CssRef};
 use crate::killable::SignalWatch;
 use crate::FsError;
 
@@ -441,6 +441,7 @@ fn ensure_hook_installed() {
         .is_ok()
     {
         init_memcg_ids();
+        memory_notify::init();
         narf_memory::install_cgroup_charge_hook(charge_hook);
         narf_memory::install_page_charge_hooks(
             charge_page_hook,
@@ -1131,6 +1132,17 @@ fn note_sock_pressure(id: u32) {
     }
 }
 
+/// Tell the watchers of the event files of cgroup `id` that have changed. With no lock held.
+pub(super) fn tell_of_events(id: u32) {
+    if let Some((state, _)) = memcg_by_id(id) {
+        if let Some(m) = state.as_any().downcast_ref::<MemoryState>() {
+            for file in m.changed.take() {
+                m.css.notify(file);
+            }
+        }
+    }
+}
+
 /// `narf_memory` page-uncharge hook: return `bytes` to memory cgroup `id` and
 /// each ancestor it was charged through. Runs on frame-free paths with any
 /// lock held: allocation-free, per-slot locks only, no lock held across the
@@ -1308,6 +1320,7 @@ impl Controller for MemoryController {
                 active: [const { [const { AtomicU64::new(0) }; 2] }; MAX_NUMA_NODES],
                 node_events: new_node_events(),
                 vm_events: [const { AtomicU64::new(0) }; VM_EVENTS.len()],
+                changed: memory_notify::Changed::new(),
                 oom_group: AtomicBool::new(false),
                 oom_victim: IrqSafeSpinLock::new(None),
                 zswap_writeback: AtomicBool::new(true),
@@ -1383,6 +1396,8 @@ pub struct MemoryState {
     node_events: TcbVec<[AtomicU64; NODE_EVENTS.len()]>,
     /// The same on all nodes, by the row of [`VM_EVENTS`].
     vm_events: [AtomicU64; VM_EVENTS.len()],
+    /// The event files whose watchers are yet to be told.
+    changed: memory_notify::Changed,
     /// `memory.oom.group` — kill the cgroup as a unit on OOM
     /// (systemd `OOMPolicy=kill`). Acted on in
     /// [`memcg_oom_hook`]: every member is queued for the OOM
@@ -1789,11 +1804,21 @@ impl MemoryState {
 
     /// `count` of [`Self::memory_event`].
     fn memory_events(&self, event: MemoryEvent, count: u64) {
+        let file = match event {
+            MemoryEvent::SwapHigh | MemoryEvent::SwapMax | MemoryEvent::SwapFail => {
+                memory_notify::SWAP
+            }
+            _ => memory_notify::EVENTS,
+        };
         let event = event as usize;
         self.events_local[event].fetch_add(count, Ordering::Relaxed);
+        if file == memory_notify::EVENTS {
+            self.changed.note(self.memcg_id(), memory_notify::LOCAL);
+        }
         let mut level = Some(self);
         while let Some(m) = level {
             m.events[event].fetch_add(count, Ordering::Relaxed);
+            m.changed.note(m.memcg_id(), file);
             level = m.parent.as_deref();
         }
     }
