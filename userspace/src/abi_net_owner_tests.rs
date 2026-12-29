@@ -139,11 +139,12 @@ kernel_test_in!(
     smoke_abi_net_sysctls_have_the_namespaces_root
 );
 
-/// The device's own setting and what holds for the machine, each written through a
-/// file that was opened in the namespace `net` after the caller has gone back to the
-/// host's network namespace.
+/// The settings of a device, those of the namespace and what holds for the machine, each
+/// written through a file that was opened in the namespace `net` after the caller has gone
+/// back to the host's network namespace.
 fn write_from_the_hosts_network(net: Arc<NetNamespace>, dev: &str) -> Result<(), &'static str> {
     use crate::namespaces::{initial_net_ns, install_held_ns, HeldNs};
+    use narf_lib::sysctl::ipv4_conf::{all, Key};
     fn send(_: u64, _: &[u8], _: narf_net::TxMeta) -> Result<(), ()> {
         Ok(())
     }
@@ -151,12 +152,14 @@ fn write_from_the_hosts_network(net: Arc<NetNamespace>, dev: &str) -> Result<(),
     narf_net::iface::try_register_with_context(net.id(), dev, mac, 0, send, 0)
         .map_err(|_| "a device of the namespace")?;
     let of_device = format!("/proc/sys/net/ipv4/conf/{dev}/forwarding");
-    let of_all = [
+    let own = [
+        of_device.as_str(),
         "/proc/sys/net/ipv4/conf/lo/forwarding",
         "/proc/sys/net/ipv4/conf/all/log_martians",
-    ];
-    let own = open_fd(&of_device, O_WRONLY);
-    let shared = of_all.map(|path| open_fd(path, O_WRONLY));
+    ]
+    .map(|path| open_fd(path, O_WRONLY));
+    let shared = open_fd("/proc/sys/net/ipv4/udp_rmem_min", O_WRONLY);
+    let hosts = all(0, Key::LogMartians);
     if !install_held_ns(
         FAKE_TASK,
         FAKE_TASK,
@@ -165,15 +168,15 @@ fn write_from_the_hosts_network(net: Arc<NetNamespace>, dev: &str) -> Result<(),
     ) {
         return Err("no way back to the host's network namespace");
     }
-    let wrote = write(own, b"0\n");
-    let refused = shared.map(|fd| write(fd, b"0\n"));
-    for fd in shared.into_iter().chain([own]) {
+    let wrote = own.map(|fd| write(fd, b"5\n"));
+    let refused = write(shared, b"4096\n");
+    for fd in own.into_iter().chain([shared]) {
         close(fd);
     }
-    if wrote != 2 {
-        return Err("the file of a device does not stay with the device");
+    if wrote != [2; 3] || all(net.id(), Key::LogMartians) != 5 {
+        return Err("the file of a namespace does not stay with it");
     }
-    if refused != [EPERM; 2] {
+    if all(0, Key::LogMartians) != hosts || refused != EPERM {
         return Err("a file of a namespace changed what holds for the machine");
     }
     Ok(())

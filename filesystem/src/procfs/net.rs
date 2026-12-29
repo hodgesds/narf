@@ -110,10 +110,15 @@ pub struct UdpSocketSnapshot {
     pub rx_queue: u32,
     pub uid: u32,
     pub inode: u64,
+    /// `sk_drops_read`: how many datagrams the socket has dropped.
+    pub drops: u32,
 }
 
 #[derive(Clone, Debug)]
 pub struct RawSocketSnapshot {
+    pub rx_queue: u32,
+    /// `sk->sk_drops`.
+    pub drops: u32,
     pub local_addr: [u8; 4],
     pub remote_addr: [u8; 4],
     pub state_code: u8,
@@ -254,34 +259,22 @@ pub struct SnmpMib {
     pub ip_frag_oks: u64,
     pub ip_frag_fails: u64,
     pub ip_frag_creates: u64,
+    pub ip_out_transmits: u64,
+    /// The values of [`IP_EXT_NAMES`].
+    pub ip_ext: [u64; 18],
 
     // ICMP
     pub icmp_in_msgs: u64,
     pub icmp_in_errors: u64,
-    pub icmp_in_dest_unreachs: u64,
-    pub icmp_in_time_excds: u64,
-    pub icmp_in_parm_probs: u64,
-    pub icmp_in_src_quenchs: u64,
-    pub icmp_in_redirects: u64,
-    pub icmp_in_echos: u64,
-    pub icmp_in_echo_reps: u64,
-    pub icmp_in_timestamps: u64,
-    pub icmp_in_timestamp_reps: u64,
-    pub icmp_in_addr_masks: u64,
-    pub icmp_in_addr_mask_reps: u64,
+    pub icmp_in_csum_errors: u64,
     pub icmp_out_msgs: u64,
     pub icmp_out_errors: u64,
-    pub icmp_out_dest_unreachs: u64,
-    pub icmp_out_time_excds: u64,
-    pub icmp_out_parm_probs: u64,
-    pub icmp_out_src_quenchs: u64,
-    pub icmp_out_redirects: u64,
-    pub icmp_out_echos: u64,
-    pub icmp_out_echo_reps: u64,
-    pub icmp_out_timestamps: u64,
-    pub icmp_out_timestamp_reps: u64,
-    pub icmp_out_addr_masks: u64,
-    pub icmp_out_addr_mask_reps: u64,
+    /// Messages that the host had sent enough of, and their destination.
+    pub icmp_out_rate_limit_global: u64,
+    pub icmp_out_rate_limit_host: u64,
+    /// How many messages of a type came in, and from 256 on were sent, for those types that
+    /// there were any of (`icmpmsg_mib`).
+    pub icmp_types: Vec<(u16, u64)>,
 
     // TCP (15 standard MIB counters)
     pub tcp_rto_algorithm: u64,
@@ -316,26 +309,6 @@ pub struct SnmpMib {
     pub udp_mem_errors: u64,
 }
 
-#[derive(Clone, Debug)]
-pub struct IgmpSnapshot {
-    pub ifindex: u32,
-    pub iface: String,
-    pub group: [u8; 4],
-    pub users: u32,
-    pub timer: u32,
-    pub reporter: u8,
-}
-
-#[derive(Clone, Debug)]
-pub struct Igmp6Snapshot {
-    pub iface: String,
-    pub ifindex: u32,
-    pub group: [u8; 16],
-    pub users: u32,
-    pub flags: u32,
-    pub timer: u32,
-}
-
 // ── Hook slots ──────────────────────────────────────────────────
 
 type TcpSnapshotFn = fn(u64) -> Vec<TcbSnapshot>;
@@ -348,8 +321,6 @@ type Ipv6IfAddrFn = fn(u64) -> Vec<Ipv6IfAddrSnapshot>;
 type Ipv6RouteFn = fn(u64) -> Vec<Ipv6RouteSnapshot>;
 type ConntrackFn = fn(u64) -> Vec<ConntrackSnapshot>;
 type SnmpFn = fn(u64) -> SnmpMib;
-type IgmpFn = fn(u64) -> Vec<IgmpSnapshot>;
-type Igmp6Fn = fn(u64) -> Vec<Igmp6Snapshot>;
 type Tcp6SnapshotFn = fn(u64) -> Vec<Tcb6Snapshot>;
 type Udp6SnapshotFn = fn(u64) -> Vec<Udp6SocketSnapshot>;
 type Raw6SnapshotFn = fn(u64) -> Vec<Raw6SocketSnapshot>;
@@ -365,10 +336,15 @@ pub struct Udp6SocketSnapshot {
     pub rx_queue: u32,
     pub uid: u32,
     pub inode: u64,
+    /// `sk_drops_read`: how many datagrams the socket has dropped.
+    pub drops: u32,
 }
 
 #[derive(Clone, Debug)]
 pub struct Raw6SocketSnapshot {
+    pub rx_queue: u32,
+    /// `sk->sk_drops`.
+    pub drops: u32,
     pub local_addr: [u8; 16],
     pub remote_addr: [u8; 16],
     pub state_code: u8,
@@ -389,8 +365,6 @@ static CONNTRACK_HOOK: AtomicUsize = AtomicUsize::new(0);
 static CONNTRACK_COUNT: OnceLock<fn(u64) -> usize> = OnceLock::new();
 static SOCK_MEM: OnceLock<fn(u64) -> SockMem> = OnceLock::new();
 static SNMP_HOOK: AtomicUsize = AtomicUsize::new(0);
-static IGMP_HOOK: AtomicUsize = AtomicUsize::new(0);
-static IGMP6_HOOK: AtomicUsize = AtomicUsize::new(0);
 static TCP6_HOOK: AtomicUsize = AtomicUsize::new(0);
 static UDP6_HOOK: AtomicUsize = AtomicUsize::new(0);
 static RAW6_HOOK: AtomicUsize = AtomicUsize::new(0);
@@ -442,8 +416,6 @@ pub fn install_hooks(
     ipv6_route: Ipv6RouteFn,
     conntrack: ConntrackFn,
     snmp: SnmpFn,
-    igmp: IgmpFn,
-    igmp6: Igmp6Fn,
     tcp6: Tcp6SnapshotFn,
     udp6: Udp6SnapshotFn,
     raw6: Raw6SnapshotFn,
@@ -458,8 +430,6 @@ pub fn install_hooks(
     IPV6_ROUTE_HOOK.store(ipv6_route as usize, Ordering::Release);
     CONNTRACK_HOOK.store(conntrack as usize, Ordering::Release);
     SNMP_HOOK.store(snmp as usize, Ordering::Release);
-    IGMP_HOOK.store(igmp as usize, Ordering::Release);
-    IGMP6_HOOK.store(igmp6 as usize, Ordering::Release);
     TCP6_HOOK.store(tcp6 as usize, Ordering::Release);
     UDP6_HOOK.store(udp6 as usize, Ordering::Release);
     RAW6_HOOK.store(raw6 as usize, Ordering::Release);
@@ -565,26 +535,6 @@ fn snmp_snapshot(namespace: u64) -> SnmpMib {
     f(namespace)
 }
 
-fn igmp_snapshot(namespace: u64) -> Vec<IgmpSnapshot> {
-    let v = IGMP_HOOK.load(Ordering::Acquire);
-    if v == 0 {
-        return Vec::new();
-    }
-    // SAFETY: v was stored by install_hooks as an IgmpFn fn-pointer; non-zero confirms it.
-    let f: IgmpFn = unsafe { core::mem::transmute(v) };
-    f(namespace)
-}
-
-fn igmp6_snapshot(namespace: u64) -> Vec<Igmp6Snapshot> {
-    let v = IGMP6_HOOK.load(Ordering::Acquire);
-    if v == 0 {
-        return Vec::new();
-    }
-    // SAFETY: v was stored by install_hooks as an Igmp6Fn fn-pointer; non-zero confirms it.
-    let f: Igmp6Fn = unsafe { core::mem::transmute(v) };
-    f(namespace)
-}
-
 fn tcp6_snapshot(namespace: u64) -> Vec<Tcb6Snapshot> {
     let v = TCP6_HOOK.load(Ordering::Acquire);
     if v == 0 {
@@ -680,6 +630,16 @@ pub(crate) fn fmt_ipv6_raw(addr: [u8; 16]) -> String {
 const SOCK_HDR_LINE: &str =
     "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
 
+/// `raw_seq_show`.
+const RAW_HDR_LINE: &str =
+    "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n";
+
+/// `udp4_seq_show`, and `IPV6_SEQ_DGRAM_HEADER`.
+const UDP_HDR_LINE: &str =
+    "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n";
+const UDP6_HDR_LINE: &str =
+    "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n";
+
 const SOCK6_HDR_LINE: &str =
     "  sl  local_address remote_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
 
@@ -758,14 +718,25 @@ fn render_tcp_rows<A>(
 
 fn render_udp(namespace: u64) -> Vec<u8> {
     use core::fmt::Write as _;
-    let mut s = String::from(SOCK_HDR_LINE);
+    let mut s = String::from(UDP_HDR_LINE);
     for (i, u) in udp_snapshot(namespace).into_iter().enumerate() {
         let local = fmt_ipv4_port(u.local_addr, u.local_port);
         let remote = fmt_ipv4_port(u.remote_addr, u.remote_port);
         let _ = writeln!(
             s,
-            "{:>4}: {} {} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:>5}        0 {} 2 0 0 0 0 ",
-            i, local, remote, u.state_code, u.tx_queue, u.rx_queue, 0u8, 0u32, 0u32, u.uid, u.inode,
+            "{:>4}: {} {} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:>5}        0 {} 2 0 {}",
+            i,
+            local,
+            remote,
+            u.state_code,
+            u.tx_queue,
+            u.rx_queue,
+            0u8,
+            0u32,
+            0u32,
+            u.uid,
+            u.inode,
+            u.drops,
         );
     }
     s.into_bytes()
@@ -773,14 +744,14 @@ fn render_udp(namespace: u64) -> Vec<u8> {
 
 fn render_raw(namespace: u64) -> Vec<u8> {
     use core::fmt::Write as _;
-    let mut s = String::from(SOCK_HDR_LINE);
+    let mut s = String::from(RAW_HDR_LINE);
     for (i, r) in raw_snapshot(namespace).into_iter().enumerate() {
         let local = fmt_ipv4_port(r.local_addr, u16::from(r.protocol));
         let remote = fmt_ipv4_port(r.remote_addr, 0);
         let _ = writeln!(
             s,
-            "{:>4}: {} {} {:02X} 00000000:00000000 00:00000000 00000000 {:>5}        0 {} 2 0 ",
-            i, local, remote, r.state_code, r.uid, r.inode,
+            "{:>4}: {} {} {:02X} 00000000:{:08X} 00:00000000 00000000 {:>5}        0 {} 2 0 {}",
+            i, local, remote, r.state_code, r.rx_queue, r.uid, r.inode, r.drops,
         );
     }
     s.into_bytes()
@@ -792,14 +763,25 @@ fn render_tcp6(namespace: u64) -> Vec<u8> {
 
 fn render_udp6(namespace: u64) -> Vec<u8> {
     use core::fmt::Write as _;
-    let mut s = String::from(SOCK6_HDR_LINE);
+    let mut s = String::from(UDP6_HDR_LINE);
     for (i, u) in udp6_snapshot(namespace).into_iter().enumerate() {
         let local = fmt_ipv6_port(u.local_addr, u.local_port);
         let remote = fmt_ipv6_port(u.remote_addr, u.remote_port);
         let _ = writeln!(
             s,
-            "{:>4}: {} {} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:>5}        0 {} 2 0 0 0 0 ",
-            i, local, remote, u.state_code, u.tx_queue, u.rx_queue, 0u8, 0u32, 0u32, u.uid, u.inode,
+            "{:>4}: {} {} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:>5}        0 {} 2 0 {}",
+            i,
+            local,
+            remote,
+            u.state_code,
+            u.tx_queue,
+            u.rx_queue,
+            0u8,
+            0u32,
+            0u32,
+            u.uid,
+            u.inode,
+            u.drops,
         );
     }
     s.into_bytes()
@@ -807,14 +789,14 @@ fn render_udp6(namespace: u64) -> Vec<u8> {
 
 fn render_raw6(namespace: u64) -> Vec<u8> {
     use core::fmt::Write as _;
-    let mut s = String::from(SOCK6_HDR_LINE);
+    let mut s = String::from(UDP6_HDR_LINE);
     for (i, r) in raw6_snapshot(namespace).into_iter().enumerate() {
         let local = fmt_ipv6_port(r.local_addr, u16::from(r.protocol));
         let remote = fmt_ipv6_port(r.remote_addr, 0);
         let _ = writeln!(
             s,
-            "{:>4}: {} {} {:02X} 00000000:00000000 00:00000000 00000000 {:>5}        0 {} 2 0 ",
-            i, local, remote, r.state_code, r.uid, r.inode,
+            "{:>4}: {} {} {:02X} 00000000:{:08X} 00:00000000 00000000 {:>5}        0 {} 2 0 {}",
+            i, local, remote, r.state_code, r.rx_queue, r.uid, r.inode, r.drops,
         );
     }
     s.into_bytes()
@@ -1020,19 +1002,51 @@ fn render_tcp_ext(counters: &[(&'static str, u64)]) -> String {
     alloc::format!("{names}\n{values}\n")
 }
 
+/// `snmp4_ipextstats_list`.
+const IP_EXT_NAMES: [&str; 18] = [
+    "InNoRoutes",
+    "InTruncatedPkts",
+    "InMcastPkts",
+    "OutMcastPkts",
+    "InBcastPkts",
+    "OutBcastPkts",
+    "InOctets",
+    "OutOctets",
+    "InMcastOctets",
+    "OutMcastOctets",
+    "InBcastOctets",
+    "OutBcastOctets",
+    "InCsumErrors",
+    "InNoECTPkts",
+    "InECT1Pkts",
+    "InECT0Pkts",
+    "InCEPkts",
+    "ReasmOverlaps",
+];
+
+/// The two `IpExt` rows.
+fn render_ip_ext(values: &[u64; 18]) -> String {
+    use core::fmt::Write as _;
+    let mut names = String::from("IpExt:");
+    let mut shown = String::from("IpExt:");
+    for (name, value) in IP_EXT_NAMES.iter().zip(values) {
+        let _ = write!(names, " {name}");
+        let _ = write!(shown, " {value}");
+    }
+    alloc::format!("{names}\n{shown}\n")
+}
+
 fn render_netstat(namespace: u64) -> Vec<u8> {
     let m = snmp_snapshot(namespace);
     // Linux emits each MIB family as a header row followed by a value row.
     // Keep the two lists positionally identical: iproute2 and procps parse
     // them by zipping fields rather than by accepting ad-hoc key/value text.
     alloc::format!(
-        "{}\
-IpExt: InNoRoutes InTruncatedPkts InMcastPkts OutMcastPkts InBcastPkts OutBcastPkts InOctets OutOctets InNoECTPkts InECT1Pkts InECT0Pkts InCEPkts\n\
-IpExt: {} 0 0 0 0 0 0 0 0 0 0 0\n\
+        "{}{}\
 MPTcpExt: MPCapableSYNRX MPCapableSYNTX MPCapableSYNACKRX MPCapableACKRX\n\
 MPTcpExt: 0 0 0 0\n",
         render_tcp_ext(&m.tcp_ext),
-        m.ip_out_no_routes,
+        render_ip_ext(&m.ip_ext),
     )
     .into_bytes()
 }
@@ -1057,11 +1071,70 @@ fn render_snmp6(namespace: u64) -> Vec<u8> {
     snmp6(namespace, None)
 }
 
-/// `igmp6_mcf_seq_show`: no socket has a filter for sources, so there is the heading
-/// alone.
-fn render_mcfilter6(_: u64) -> Vec<u8> {
-    let (group, source) = ("Multicast Address", "Source Address");
-    alloc::format!("Idx Device {group:>32} {source:>32}    INC    EXC\n").into_bytes()
+/// What the devices of a network namespace listen to in IPv4 beside addresses of their own,
+/// each as its file shows it.
+#[derive(Clone, Copy, Debug)]
+pub struct Ipv4Groups {
+    /// The multicast groups (`igmp_mc_seq_show`).
+    pub igmp: fn(u64) -> String,
+    /// The sources that are wanted there, and those that are not (`igmp_mcf_seq_show`).
+    pub mcfilter: fn(u64) -> String,
+}
+
+static IPV4_GROUPS: OnceLock<Ipv4Groups> = OnceLock::new();
+
+/// Install what `/proc/net/igmp` and `mcfilter` show.
+pub fn install_ipv4_groups(files: Ipv4Groups) {
+    let _ = IPV4_GROUPS.set(files);
+}
+
+fn ipv4_groups(namespace: u64, file: fn(&Ipv4Groups) -> fn(u64) -> String) -> Vec<u8> {
+    let files = IPV4_GROUPS.get();
+    files.map_or_else(Vec::new, |files| file(files)(namespace).into_bytes())
+}
+
+fn render_igmp(namespace: u64) -> Vec<u8> {
+    ipv4_groups(namespace, |files| files.igmp)
+}
+
+fn render_mcfilter(namespace: u64) -> Vec<u8> {
+    ipv4_groups(namespace, |files| files.mcfilter)
+}
+
+/// What the devices of a network namespace listen to in IPv6 beside addresses of their
+/// own, each as its file shows it.
+#[derive(Clone, Copy, Debug)]
+pub struct Ipv6Groups {
+    /// The multicast groups (`igmp6_mc_seq_show`).
+    pub igmp6: fn(u64) -> String,
+    /// The sources that are wanted there, and those that are not (`igmp6_mcf_seq_show`).
+    pub mcfilter6: fn(u64) -> String,
+    /// The anycast addresses (`ac6_seq_show`).
+    pub anycast6: fn(u64) -> String,
+}
+
+static IPV6_GROUPS: OnceLock<Ipv6Groups> = OnceLock::new();
+
+/// Install what `/proc/net/igmp6`, `mcfilter6` and `anycast6` show.
+pub fn install_ipv6_groups(files: Ipv6Groups) {
+    let _ = IPV6_GROUPS.set(files);
+}
+
+fn ipv6_groups(namespace: u64, file: fn(&Ipv6Groups) -> fn(u64) -> String) -> Vec<u8> {
+    let files = IPV6_GROUPS.get();
+    files.map_or_else(Vec::new, |files| file(files)(namespace).into_bytes())
+}
+
+fn render_igmp6(namespace: u64) -> Vec<u8> {
+    ipv6_groups(namespace, |files| files.igmp6)
+}
+
+fn render_mcfilter6(namespace: u64) -> Vec<u8> {
+    ipv6_groups(namespace, |files| files.mcfilter6)
+}
+
+fn render_anycast6(namespace: u64) -> Vec<u8> {
+    ipv6_groups(namespace, |files| files.anycast6)
 }
 
 /// `/proc/net/dev_snmp6/<dev>` (`snmp6_register_dev`). Each network namespace has a `lo`.
@@ -1121,8 +1194,10 @@ fn render_arp(namespace: u64) -> Vec<u8> {
     for e in arp_snapshot(namespace) {
         let _ = writeln!(
             s,
-            "{:<16} 0x1         0x{:X}         {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}     *        {}",
+            "{:<16} 0x{:x}         0x{:x}         {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}     *        {}",
             alloc::format!("{}.{}.{}.{}", e.ip[0], e.ip[1], e.ip[2], e.ip[3]),
+            // A proxy neighbour of every device has no type.
+            u8::from(e.iface != "*"),
             e.flags,
             e.mac[0], e.mac[1], e.mac[2], e.mac[3], e.mac[4], e.mac[5],
             e.iface,
@@ -1228,55 +1303,68 @@ fn render_ipv6_route(namespace: u64) -> Vec<u8> {
     s.into_bytes()
 }
 
-fn render_igmp(namespace: u64) -> Vec<u8> {
+/// `icmpmibmap`: the types of ICMP messages that have a name.
+const ICMP_TYPES: [(&str, u16); 11] = [
+    ("DestUnreachs", 3),
+    ("TimeExcds", 11),
+    ("ParmProbs", 12),
+    ("SrcQuenchs", 4),
+    ("Redirects", 5),
+    ("Echos", 8),
+    ("EchoReps", 0),
+    ("Timestamps", 13),
+    ("TimestampReps", 14),
+    ("AddrMasks", 17),
+    ("AddrMaskReps", 18),
+];
+/// Where the messages that were sent begin among [`SnmpMib::icmp_types`].
+const ICMP_SENT: u16 = 0x100;
+
+/// `icmp_put`: the lines `Icmp`.
+fn icmp_put(s: &mut String, m: &SnmpMib) {
     use core::fmt::Write as _;
-    // Linux /proc/net/igmp header: 1 line per interface, then
-    // 1 line per joined group indented by tab. Even with no
-    // groups the file always exists with at least the version
-    // marker so libnetfilter-mcast probes succeed.
-    let mut s = String::from("Idx\tDevice    : Count Querier\tGroup    Users Timer\tReporter\n");
-    let groups = igmp_snapshot(namespace);
-    for iface in groups.chunk_by(|a, b| a.ifindex == b.ifindex) {
-        let first = &iface[0];
-        let _ = writeln!(
-            s,
-            "{}\t{:<10}: {:5} {:>7}",
-            first.ifindex,
-            first.iface,
-            iface.len(),
-            "V3"
-        );
-        for group in iface {
-            let _ = writeln!(
-                s,
-                "\t\t\t\t{:08X} {:5} {}:{:08X}\t\t{}",
-                u32::from_ne_bytes(group.group),
-                group.users,
-                u8::from(group.timer != 0),
-                group.timer,
-                group.reporter
-            );
-        }
+    let of = |kind: u16| {
+        let found = m.icmp_types.iter().find(|(own, _)| *own == kind);
+        found.map_or(0, |(_, n)| *n)
+    };
+    s.push_str("Icmp: InMsgs InErrors InCsumErrors");
+    for (name, _) in ICMP_TYPES {
+        let _ = write!(s, " In{name}");
     }
-    s.into_bytes()
+    s.push_str(" OutMsgs OutErrors OutRateLimitGlobal OutRateLimitHost");
+    for (name, _) in ICMP_TYPES {
+        let _ = write!(s, " Out{name}");
+    }
+    let (msgs, errors, csum) = (m.icmp_in_msgs, m.icmp_in_errors, m.icmp_in_csum_errors);
+    let _ = write!(s, "\nIcmp: {msgs} {errors} {csum}");
+    for (_, kind) in ICMP_TYPES {
+        let _ = write!(s, " {}", of(kind));
+    }
+    let (msgs, errors) = (m.icmp_out_msgs, m.icmp_out_errors);
+    let (global, host) = (m.icmp_out_rate_limit_global, m.icmp_out_rate_limit_host);
+    let _ = write!(s, " {msgs} {errors} {global} {host}");
+    for (_, kind) in ICMP_TYPES {
+        let _ = write!(s, " {}", of(ICMP_SENT | kind));
+    }
+    s.push('\n');
 }
 
-fn render_igmp6(namespace: u64) -> Vec<u8> {
+/// `icmpmsg_put`: a line of names and one of values for each 16 types that there were
+/// messages of.
+fn icmpmsg_put(s: &mut String, types: &[(u16, u64)]) {
     use core::fmt::Write as _;
-    let mut s = String::new();
-    for g in igmp6_snapshot(namespace) {
-        let _ = writeln!(
-            s,
-            "{:<4} {:<15} {} {:5} {:08X} {}",
-            g.ifindex,
-            g.iface,
-            fmt_ipv6_raw(g.group),
-            g.users,
-            g.flags,
-            g.timer,
-        );
+    for line in types.chunks(16) {
+        s.push_str("IcmpMsg:");
+        for (kind, _) in line {
+            let way = if kind & ICMP_SENT == 0 { "In" } else { "Out" };
+            let _ = write!(s, " {way}Type{}", kind & 0xff);
+        }
+        s.push_str("\nIcmpMsg:");
+        for (_, n) in line {
+            let _ = write!(s, " {n}");
+        }
+        s.push('\n');
     }
-    s.into_bytes()
 }
 
 fn render_snmp(namespace: u64) -> Vec<u8> {
@@ -1286,11 +1374,11 @@ fn render_snmp(namespace: u64) -> Vec<u8> {
     // IP MIB
     let _ = writeln!(
         s,
-        "Ip: Forwarding DefaultTTL InReceives InHdrErrors InAddrErrors ForwDatagrams InUnknownProtos InDiscards InDelivers OutRequests OutDiscards OutNoRoutes ReasmTimeout ReasmReqds ReasmOKs ReasmFails FragOKs FragFails FragCreates",
+        "Ip: Forwarding DefaultTTL InReceives InHdrErrors InAddrErrors ForwDatagrams InUnknownProtos InDiscards InDelivers OutRequests OutDiscards OutNoRoutes ReasmTimeout ReasmReqds ReasmOKs ReasmFails FragOKs FragFails FragCreates OutTransmits",
     );
     let _ = writeln!(
         s,
-        "Ip: {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+        "Ip: {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
         m.ip_forwarding,
         m.ip_default_ttl,
         m.ip_in_receives,
@@ -1310,42 +1398,10 @@ fn render_snmp(namespace: u64) -> Vec<u8> {
         m.ip_frag_oks,
         m.ip_frag_fails,
         m.ip_frag_creates,
+        m.ip_out_transmits,
     );
-    // ICMP MIB
-    let _ = writeln!(
-        s,
-        "Icmp: InMsgs InErrors InDestUnreachs InTimeExcds InParmProbs InSrcQuenchs InRedirects InEchos InEchoReps InTimestamps InTimestampReps InAddrMasks InAddrMaskReps OutMsgs OutErrors OutDestUnreachs OutTimeExcds OutParmProbs OutSrcQuenchs OutRedirects OutEchos OutEchoReps OutTimestamps OutTimestampReps OutAddrMasks OutAddrMaskReps",
-    );
-    let _ = writeln!(
-        s,
-        "Icmp: {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
-        m.icmp_in_msgs,
-        m.icmp_in_errors,
-        m.icmp_in_dest_unreachs,
-        m.icmp_in_time_excds,
-        m.icmp_in_parm_probs,
-        m.icmp_in_src_quenchs,
-        m.icmp_in_redirects,
-        m.icmp_in_echos,
-        m.icmp_in_echo_reps,
-        m.icmp_in_timestamps,
-        m.icmp_in_timestamp_reps,
-        m.icmp_in_addr_masks,
-        m.icmp_in_addr_mask_reps,
-        m.icmp_out_msgs,
-        m.icmp_out_errors,
-        m.icmp_out_dest_unreachs,
-        m.icmp_out_time_excds,
-        m.icmp_out_parm_probs,
-        m.icmp_out_src_quenchs,
-        m.icmp_out_redirects,
-        m.icmp_out_echos,
-        m.icmp_out_echo_reps,
-        m.icmp_out_timestamps,
-        m.icmp_out_timestamp_reps,
-        m.icmp_out_addr_masks,
-        m.icmp_out_addr_mask_reps,
-    );
+    icmp_put(&mut s, &m);
+    icmpmsg_put(&mut s, &m.icmp_types);
     // TCP MIB — 15 standard counters per RFC 1213.
     let _ = writeln!(
         s,
@@ -1473,22 +1529,31 @@ fn render_nf_conntrack_count(namespace: u64) -> Vec<u8> {
 #[derive(Debug)]
 pub enum TableNamespace {
     Initial,
-    /// A namespace, and the host's ids of the root its files belong to.
-    Private(Arc<dyn crate::NsObject>, (u32, u32)),
+    /// A namespace, the host's ids of the root its files belong to, and whether it
+    /// belongs to the initial user namespace.
+    Private(Arc<dyn crate::NsObject>, (u32, u32), bool),
 }
 
 impl TableNamespace {
     pub(super) fn id(&self) -> u64 {
         match self {
             Self::Initial => 0,
-            Self::Private(namespace, _) => namespace.ns_id(),
+            Self::Private(namespace, ..) => namespace.ns_id(),
         }
     }
 
     pub(super) fn root(&self) -> (u32, u32) {
         match self {
             Self::Initial => (0, 0),
-            Self::Private(_, root) => *root,
+            Self::Private(_, root, _) => *root,
+        }
+    }
+
+    /// `net->user_ns == &init_user_ns`.
+    pub(super) fn is_of_host_users(&self) -> bool {
+        match self {
+            Self::Initial => true,
+            Self::Private(_, _, host) => *host,
         }
     }
 }
@@ -1511,19 +1576,6 @@ pub(super) fn resolve_namespace(target: Option<u64>) -> Option<TableNamespace> {
 /// The id of the calling thread's network namespace.
 pub(super) fn callers_net_ns_id() -> Option<u64> {
     resolve_namespace(None).map(|namespace| namespace.id())
-}
-
-/// Whether the calling thread has CAP_NET_ADMIN over its own network namespace.
-static NET_ADMIN: OnceLock<fn() -> bool> = OnceLock::new();
-
-pub fn install_net_admin(is_admin: fn() -> bool) {
-    let _ = NET_ADMIN.set(is_admin);
-}
-
-/// `net_ctl_permissions`: whether the calling thread is in the network namespace
-/// `net_ns_id` and administers it.
-pub(super) fn caller_is_net_admin(net_ns_id: u64) -> bool {
-    callers_net_ns_id() == Some(net_ns_id) && NET_ADMIN.get().is_some_and(|is_admin| is_admin())
 }
 
 #[derive(Debug)]
@@ -1700,8 +1752,10 @@ pub fn register_all() {
     register_table("net/if_inet6", render_if_inet6);
     register_table("net/ipv6_route", render_ipv6_route);
     register_table("net/igmp", render_igmp);
+    register_table("net/mcfilter", render_mcfilter);
     register_table("net/igmp6", render_igmp6);
     register_table("net/mcfilter6", render_mcfilter6);
+    register_table("net/anycast6", render_anycast6);
     register_table("net/snmp", render_snmp);
     register_table("net/netstat", render_netstat);
     register_table("net/snmp6", render_snmp6);
@@ -2046,6 +2100,7 @@ fn smoke_udp_two_sockets_two_lines() -> TestResult {
             rx_queue: 0,
             uid: 0,
             inode: 0,
+            drops: 0,
         },
         UdpSocketSnapshot {
             local_addr: [0, 0, 0, 0],
@@ -2057,6 +2112,7 @@ fn smoke_udp_two_sockets_two_lines() -> TestResult {
             rx_queue: 0,
             uid: 0,
             inode: 0,
+            drops: 7,
         },
     ];
     fn fake_udp_fn(_: u64) -> Vec<UdpSocketSnapshot> {
@@ -2066,10 +2122,11 @@ fn smoke_udp_two_sockets_two_lines() -> TestResult {
     let body = render_udp(0);
     UDP_HOOK.store(prev, Ordering::Release);
     let text = core::str::from_utf8(&body).unwrap_or("");
-    if text.lines().count() == 3 {
+    let drops = |line: &str| line.split_whitespace().last() == Some("7");
+    if text.lines().count() == 3 && text.lines().last().is_some_and(drops) {
         TestResult::Pass
     } else {
-        TestResult::Fail("udp file did not emit 2 data lines + header")
+        TestResult::Fail("udp file did not emit 2 data lines with their drops + header")
     }
 }
 kernel_test_in!("filesystem/procfs/net", smoke_udp_two_sockets_two_lines);
@@ -2244,6 +2301,81 @@ kernel_test_in!(
     smoke_snmp_tcp_has_15_standard_counters
 );
 
+/// `icmp_put`: a value for each name, those of the limits behind the errors that were not sent.
+fn smoke_snmp_icmp_has_the_limits_of_its_messages() -> TestResult {
+    let body = render_snmp(0);
+    let text = core::str::from_utf8(&body).unwrap_or("");
+    let mut lines = text.lines().filter(|line| line.starts_with("Icmp: "));
+    let (Some(names), Some(values)) = (lines.next(), lines.next()) else {
+        return TestResult::Fail("snmp has no Icmp lines");
+    };
+    let in_order = names.starts_with("Icmp: InMsgs InErrors InCsumErrors InDestUnreachs ")
+        && names
+            .contains(" OutMsgs OutErrors OutRateLimitGlobal OutRateLimitHost OutDestUnreachs ");
+    if in_order && names.split(' ').count() == values.split(' ').count() {
+        TestResult::Pass
+    } else {
+        TestResult::Fail("the Icmp lines of snmp are not those of Linux")
+    }
+}
+kernel_test_in!(
+    "filesystem/procfs/net",
+    smoke_snmp_icmp_has_the_limits_of_its_messages
+);
+
+/// `netstat_seq_show`: every column of `IpExt`, in the order of v7.4.
+fn netstat_has_all_of_ip_ext() -> TestResult {
+    let mut values = [0; 18];
+    (values[0], values[6], values[17]) = (3, 1500, 1);
+    let wanted = "IpExt: InNoRoutes InTruncatedPkts InMcastPkts OutMcastPkts InBcastPkts \
+                  OutBcastPkts InOctets OutOctets InMcastOctets OutMcastOctets InBcastOctets \
+                  OutBcastOctets InCsumErrors InNoECTPkts InECT1Pkts InECT0Pkts InCEPkts \
+                  ReasmOverlaps\nIpExt: 3 0 0 0 0 0 1500 0 0 0 0 0 0 0 0 0 0 1\n";
+    if render_ip_ext(&values) != wanted {
+        return TestResult::Fail("the line IpExt is not that of Linux");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("filesystem/procfs/net", netstat_has_all_of_ip_ext);
+
+/// `icmp_put`, `icmpmsg_put`: a type with a name is counted under it, and each type that there
+/// were messages of by its number, 16 of them on a line.
+fn snmp_has_icmp_messages_by_their_type() -> TestResult {
+    let mut mib = SnmpMib {
+        icmp_in_msgs: 5,
+        icmp_out_msgs: 3,
+        icmp_types: alloc::vec![(0, 1), (8, 4), (ICMP_SENT, 3)],
+        ..SnmpMib::default()
+    };
+    let mut lines = String::new();
+    icmp_put(&mut lines, &mib);
+    let wanted = "\nIcmp: 5 0 0 0 0 0 0 0 4 1 0 0 0 0 3 0 0 0 0 0 0 0 0 0 3 0 0 0 0\n";
+    if !lines.ends_with(wanted) {
+        return TestResult::Fail("a type of ICMP messages is not under its name");
+    }
+    lines.clear();
+    icmpmsg_put(&mut lines, &mib.icmp_types);
+    if lines != "IcmpMsg: InType0 InType8 OutType0\nIcmpMsg: 1 4 3\n" {
+        return TestResult::Fail("ICMP messages are not counted by their type");
+    }
+    mib.icmp_types = (0..17).map(|kind| (kind, 1)).collect();
+    lines.clear();
+    icmpmsg_put(&mut lines, &mib.icmp_types);
+    if lines.lines().count() != 4 || !lines.ends_with("IcmpMsg: InType16\nIcmpMsg: 1\n") {
+        return TestResult::Fail("more than 16 types are on a line");
+    }
+    lines.clear();
+    icmpmsg_put(&mut lines, &[]);
+    if !lines.is_empty() {
+        return TestResult::Fail("there are lines without messages");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/net",
+    snmp_has_icmp_messages_by_their_type
+);
+
 /// The lines are those of Linux, to the space.
 fn smoke_nf_conntrack_one_entry_one_line() -> TestResult {
     static FAKE_CT: IrqSafeSpinLock<Vec<ConntrackSnapshot>> = IrqSafeSpinLock::new(Vec::new());
@@ -2355,23 +2487,6 @@ fn smoke_ipv6_route_default_line() -> TestResult {
 }
 kernel_test_in!("filesystem/procfs/net", smoke_ipv6_route_default_line);
 
-fn smoke_igmp_at_least_header_when_empty() -> TestResult {
-    // No hook installed → empty body but header still present.
-    let prev = IGMP_HOOK.swap(0, Ordering::AcqRel);
-    let body = render_igmp(0);
-    IGMP_HOOK.store(prev, Ordering::Release);
-    let text = core::str::from_utf8(&body).unwrap_or("");
-    if text.starts_with("Idx") && text.contains("Device") {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("igmp header missing")
-    }
-}
-kernel_test_in!(
-    "filesystem/procfs/net",
-    smoke_igmp_at_least_header_when_empty
-);
-
 fn smoke_proc_net_tcp_resolves_through_vfs() -> TestResult {
     use crate::procfs::ProcFs;
     use crate::{bootstrap_mount_authority, registry, resolve_async};
@@ -2424,7 +2539,10 @@ fn smoke_proc_net_dir_lists_all_registered_files() -> TestResult {
         "if_inet6",
         "ipv6_route",
         "igmp",
+        "mcfilter",
         "igmp6",
+        "mcfilter6",
+        "anycast6",
         "snmp",
         "netstat",
         "snmp6",

@@ -206,6 +206,9 @@ pub(super) fn check6(
         }
     }
     let dev = dev.ok_or(ENODEV)?;
+    if crate::ipv6::conf::drops_all(net_ns_id, &dev) {
+        return refuse("IPv6 is disabled on nexthop device", errno::EACCES as i32);
+    }
     if !is_up(net_ns_id, &dev) {
         return refuse("Nexthop device is not up", ENETDOWN);
     }

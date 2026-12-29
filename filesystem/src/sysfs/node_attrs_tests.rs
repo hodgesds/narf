@@ -186,6 +186,9 @@ fn bridge_port_owners(user_ns: &UserNs) -> Outcome {
         ("ownp/brport", ROOT),
         ("ownp/brport/priority", ROOT),
         ("ownp/brport/bridge", ROOT),
+        ("ownbr/bridge", ROOT),
+        ("ownbr/bridge/root_id", ROOT),
+        ("ownbr/brforward", ROOT),
         // `kobject_create_and_add("brif", ...)`.
         ("ownbr/brif", (0, 0)),
         ("ownbr/brif/ownp", ROOT),
@@ -205,6 +208,10 @@ fn smoke_sysfs_bridge_port_owner() -> TestResult {
         attrs: &[("priority", 0o644)],
         show: |_, _| Some(String::from("32\n")),
         store: |_, _, _| Ok(()),
+        bridge_attrs: &[("root_id", 0o444)],
+        bridge_show: |_, _| Some(String::from("8000.020000000001\n")),
+        bridge_store: |_, _, _| Ok(()),
+        bridge_forward: |_, _, _| Ok(0),
     }));
     let result = with_net_ns(bridge_port_owners);
     let _ = install_bridge_port_attrs(installed);

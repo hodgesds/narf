@@ -1530,6 +1530,11 @@ pub trait IoctlContext: Sync {
         Err(FsError::Unsupported)
     }
     fn nonblocking(&self) -> bool;
+    /// Linux `in_compat_syscall()`: the caller has the layouts of the 32-bit
+    /// ABI, for a driver that tells them apart by the number of the request.
+    fn in_compat_syscall(&self) -> bool {
+        false
+    }
     /// Linux `file->f_mode & FMODE_WRITE` for the descriptor the ioctl
     /// arrived on (e.g. `ptp_ioctl` refuses EXTTS / PEROUT / PPS / pin
     /// changes on a read-only fd with -EACCES). Fail-closed default.
@@ -2846,6 +2851,13 @@ pub trait FileOps: Send + Sync {
     /// object-wide readiness contract; offset-sensitive devices override it.
     fn poll_readiness_at(&self, _offset: u64) -> u32 {
         self.poll_readiness()
+    }
+
+    /// [`Self::poll_readiness_at`] for a caller that waits for `interest`
+    /// (Linux `poll_requested_events`), errors and hangups always among them. A
+    /// file whose answer depends on what is asked for overrides it.
+    fn poll_readiness_for(&self, offset: u64, _interest: u32) -> u32 {
+        self.poll_readiness_at(offset)
     }
 
     /// The durable per-descriptor readiness cell backing blocking `poll`/

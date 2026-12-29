@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv6::{self as sysctl, Key, Target};
+use narf_lib::sysctl::neigh6::{self, Var};
 use narf_scheduler::narf_time::monotonic_ns;
 
 use crate::iface::{
@@ -89,7 +90,15 @@ fn listen(net_ns_id: u64, group: u32, message: &[u8]) {
 }
 
 /// The messages to `group` that `body` made the kernel send to namespace `net_ns_id`.
-fn told(net_ns_id: u64, group: u32, body: impl FnOnce()) -> Vec<Vec<u8>> {
+pub(crate) fn told(net_ns_id: u64, group: u32, body: impl FnOnce()) -> Vec<Vec<u8>> {
+    let told = told_to_any(net_ns_id, body).into_iter();
+    told.filter(|(to, _)| *to == group)
+        .map(|(_, message)| message)
+        .collect()
+}
+
+/// [`told`] for all groups, each message with its own.
+fn told_to_any(net_ns_id: u64, body: impl FnOnce()) -> Vec<(u32, Vec<u8>)> {
     TOLD.lock().clear();
     let prior = rt::install_event_sink(listen);
     body();
@@ -101,13 +110,13 @@ fn told(net_ns_id: u64, group: u32, body: impl FnOnce()) -> Vec<Vec<u8>> {
     }
     let told = core::mem::take(&mut *TOLD.lock());
     told.into_iter()
-        .filter(|(net, to, _)| *net == net_ns_id && *to == group)
-        .map(|(_, _, message)| message)
+        .filter(|(net, ..)| *net == net_ns_id)
+        .map(|(_, to, message)| (to, message))
         .collect()
 }
 
 /// The payload of attribute `kind` behind the `head` bytes of the family's header.
-fn attr(message: &[u8], head: usize, kind: u16) -> Option<&[u8]> {
+pub(crate) fn attr(message: &[u8], head: usize, kind: u16) -> Option<&[u8]> {
     let mut rest = message.get(rt::NLMSG_HDRLEN + head..)?;
     loop {
         let len = usize::from(u16::from_ne_bytes([*rest.first()?, *rest.get(1)?]));
@@ -213,10 +222,17 @@ fn forwarding_makes_a_router_and_is_told() -> TestResult {
             messages.iter().map(about).collect::<Vec<_>>()
         };
         let dev = iface::ifindex_of(NAME).map(|index| index as i32);
-        let body = crate::pkt_ipv6::router_advertisement(64, 0, 1800, 0, 0, &[]);
+        // With a prefix that is on the link: 64 bits, the flag L, for an hour.
+        let mut prefix = alloc::vec![3u8, 4, 64, 0x80];
+        for lifetime in [3600u32, 3600, 0] {
+            prefix.extend_from_slice(&lifetime.to_be_bytes());
+        }
+        prefix.extend_from_slice(&global(3, 0));
+        let body = crate::pkt_ipv6::router_advertisement(64, 0, 1800, 0, 0, &prefix);
+        let on_link = || !crate::ipv6::route::list_prefix_in(net, &global(3, 0), 64).is_empty();
         let listens = || {
             let _ = ndp::on_ra_in(net, NAME, ROUTER, &body, monotonic_ns());
-            !ndp::routers_in(net).is_empty()
+            !ndp::routers_in(net).is_empty() && on_link()
         };
         let host = sysctl::all(0, Key::Forwarding);
         let run = || {
@@ -235,6 +251,9 @@ fn forwarding_makes_a_router_and_is_told() -> TestResult {
             if !ndp::routers_in(net).is_empty() || sysctl::accept_ra(NAME) {
                 return Err("a router keeps the default routers of others");
             }
+            if on_link() {
+                return Err("a router keeps the prefixes that others advertised");
+            }
             if sysctl::all(0, Key::Forwarding) != host {
                 return Err("forwarding reached another namespace");
             }
@@ -247,9 +266,22 @@ fn forwarding_makes_a_router_and_is_told() -> TestResult {
             if alone != [(dev, Some(1))] || sysctl::forwards(net, NAME) {
                 return Err("conf.<dev>.forwarding makes the namespace forward");
             }
-            let _ = set(Target::Device(NAME), Key::ForceForwarding, 1);
-            if !sysctl::forwards(net, NAME) {
+            // A message about it says where, and not what.
+            let alone = set(Target::Device(NAME), Key::ForceForwarding, 1);
+            if alone != [(dev, None)] || !sysctl::forwards(net, NAME) {
                 return Err("force_forwarding does not make the device forward");
+            }
+            // It ends with that of all, though nothing changes there.
+            let told = set(Target::All, Key::Forwarding, 0);
+            if told != [(dev, Some(0))] || sysctl::device(NAME, Key::ForceForwarding) != 0 {
+                return Err("force_forwarding outlives forwarding");
+            }
+            let on = set(Target::All, Key::ForceForwarding, 1);
+            if on != [Some(-1), Some(1), dev].map(|place| (place, None)) {
+                return Err("the listeners do not hear of force_forwarding on each device");
+            }
+            if sysctl::default_value(net, Key::ForceForwarding) != 0 {
+                return Err("new devices take force_forwarding from conf.all");
             }
             Ok(())
         };
@@ -287,6 +319,10 @@ fn netconf_requests_are_answered() -> TestResult {
         };
         if kind(one) != netconf::RTM_NEWNETCONF || number(one, 4, 6) != Some(1) {
             return Err("the message has not the settings of the device");
+        }
+        // NETCONFA_FORCE_FORWARDING.
+        if attr(one, 4, 9).is_some() {
+            return Err("the message has a setting that Linux does not put there");
         }
         for wrong in [None, Some(0x7fff_fff0)] {
             let answer = ask(0, wrong);
@@ -352,7 +388,11 @@ fn disabling_takes_the_addresses_away() -> TestResult {
         if !within(name, &[]).is_empty() || configure(name, addr, 0) != Err(22) {
             return Err("a device whose MTU is too small has IPv6");
         }
+        // With it, the device starts anew.
+        let mode = sysctl::default_value(0, Key::AddrGenMode);
+        sysctl::set_default(0, Key::AddrGenMode, sysctl::GEN_MODE_EUI64);
         iface::set_mtu(name, 1500);
+        sysctl::set_default(0, Key::AddrGenMode, mode);
         if within(name, &LINK_LOCAL).len() != 1 || sysctl::device(name, Key::Mtu) != 1500 {
             return Err("IPv6 did not start with an MTU that is large enough");
         }
@@ -405,8 +445,8 @@ fn each_mode_makes_its_link_local_address() -> TestResult {
             .collect();
         if states
             != [
-                (&STABLE[..], AddrState::Duplicate),
                 (&SECOND[..], AddrState::Tentative),
+                (&STABLE[..], AddrState::Duplicate),
             ]
         {
             return Err("the next identifier did not take the place of one that is taken");
@@ -531,6 +571,22 @@ fn link_messages_have_and_set_ipv6() -> TestResult {
         let values = shown(2).unwrap_or_default();
         if values.len() != 4 * sysctl::DEVCONF_MAX || values[12..16] != 1i32.to_ne_bytes() {
             return Err("the link message has not the settings of the device");
+        }
+        // IFLA_EXT_MASK, RTEXT_FILTER_SKIP_STATS.
+        let brief = nest(29, &8u32.to_ne_bytes());
+        let brief = rt::build_dump_in(0, &request(rt::RTM_GETLINK, &brief));
+        let spec = |answer: &[Vec<u8>]| attr(answer.first()?, 16, IFLA_AF_SPEC).map(<[u8]>::len);
+        let stats = |answer: &[Vec<u8>]| {
+            let link = answer.first();
+            link.is_some_and(|link| attr(link, 16, rt::IFLA_STATS64).is_some())
+        };
+        if !stats(&link) || shown(3).is_none() || shown(6).is_none() {
+            return Err("a link message has no statistics");
+        }
+        // Those of IPv6: 38 and 7 numbers.
+        let without = spec(&link).map(|len| len - 2 * 4 - (38 + 7) * 8);
+        if stats(&brief) || spec(&brief).is_none() || spec(&brief) != without {
+            return Err("a link message has statistics that the reader does not want");
         }
         let pio = ndp::RaPrefix {
             prefix: global(2, 0),
@@ -917,8 +973,10 @@ fn advertisements_are_told_of() -> TestResult {
         if hear(IFINFO, 0xc0, (60_000, 5), &[]).len() != 1 {
             return Err("the times of neighbours are not told of");
         }
-        let state = conf::get(0, name);
-        if (state.reachable_ms, state.retrans_ms) != (60_000, 10) {
+        let time = |var| neigh6::get(0, name, var);
+        if (time(Var::BaseReachableTime), time(Var::RetransTime)) != (60_000, 10)
+            || time(Var::GcStaleTime) != 180_000
+        {
             return Err("the times of neighbours are not those that were advertised");
         }
         let told_of = hear(PREFIX, 0, (0, 0), &prefix);
@@ -936,6 +994,49 @@ fn advertisements_are_told_of() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_conf", advertisements_are_told_of);
+
+/// `addrconf_prefix_rcv`: programs hear of an advertised prefix after the address that the
+/// device has in it, and not at all where it can make none.
+fn a_prefix_is_told_of_after_its_address() -> TestResult {
+    /// `RTNLGRP_IPV6_IFADDR`, `RTNLGRP_IPV6_ROUTE`, `RTNLGRP_IPV6_PREFIX`.
+    const IFADDR: u32 = 1 << 8;
+    const ROUTE: u32 = 1 << 10;
+    const PREFIX: u32 = 1 << 17;
+    with_wire("v6conf-pio", |name| {
+        iface::set_link_state(name, true);
+        sysctl::set_device(name, Key::AcceptDad, 0);
+        let hear = |net: u8, len: u8| {
+            let mut prefix = alloc::vec![3, 4, len, 0xc0];
+            prefix.extend_from_slice(&[0, 0, 0x0e, 0x10, 0, 0, 0x0e, 0x10, 0, 0, 0, 0]);
+            prefix.extend_from_slice(&global(net, 0));
+            let body = crate::pkt_ipv6::router_advertisement(64, 0, 0, 0, 0, &prefix);
+            let told = told_to_any(0, || {
+                crate::ipv6_stack::take_advertisement(0, name, link_local(9), &body);
+            });
+            let groups = told.into_iter().map(|(group, _)| group);
+            let mut groups: Vec<u32> = groups
+                .filter(|group| [IFADDR, ROUTE, PREFIX].contains(group))
+                .collect();
+            groups.dedup();
+            groups
+        };
+        // A new address is told of once it is in use, one that lives on at once.
+        let _ = hear(11, 64);
+        let _ = addrs::dad_pass(monotonic_ns());
+        if hear(11, 64) != [IFADDR, PREFIX] {
+            return Err("a prefix is not told of after its address");
+        }
+        if hear(12, 80) != [ROUTE] {
+            return Err("a prefix that is no good for an address is told of");
+        }
+        sysctl::set_device(name, Key::Autoconf, 0);
+        if hear(13, 80) != [ROUTE, PREFIX] {
+            return Err("a prefix is not told of where nobody makes addresses");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", a_prefix_is_told_of_after_its_address);
 
 /// `ipv6_create_tempaddr`, `manage_tempaddrs`, `addrconf_verify_rtnl`: a public address
 /// comes with a temporary one that has the lifetimes of the sysctls, another one takes
@@ -991,7 +1092,7 @@ fn temporary_addresses_come_and_go() -> TestResult {
             return Err("the next one came too early");
         }
         let _ = addrs::age_tick(start + 3596 * SECOND_NS);
-        if temporary() != [(3600, 7200), (7196, 10_796)] {
+        if temporary() != [(7196, 10_796), (3600, 7200)] {
             return Err("the next one did not come before the first is deprecated");
         }
         let _ = addrs::age_tick(start + 3700 * SECOND_NS);
@@ -1000,16 +1101,16 @@ fn temporary_addresses_come_and_go() -> TestResult {
             .map(|ifa| (ifa.addr.temporary, ifa.addr.state))
             .collect();
         let expected = [
-            (false, AddrState::Preferred),
-            (true, AddrState::Deprecated),
             (true, AddrState::Preferred),
+            (true, AddrState::Deprecated),
+            (false, AddrState::Preferred),
         ];
         if states != expected {
             return Err("the first one alone is not deprecated");
         }
         // Advertisements prolong none beyond the sysctls.
         let _ = advertise(3700);
-        if temporary() != [(3600, 7200), (7196, 10_796)] {
+        if temporary() != [(7196, 10_796), (3600, 7200)] {
             return Err("an advertisement prolonged a temporary address");
         }
         if !addrs::remove(name, &public) || !temporary().is_empty() {
@@ -1038,6 +1139,56 @@ fn temporary_addresses_come_and_go() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_conf", temporary_addresses_come_and_go);
+
+/// `manage_tempaddrs`: a temporary address that got no successor, as the public one was
+/// about to end, gets one once that lives on.
+fn a_temporary_address_has_a_successor_after_all() -> TestResult {
+    with_iface("v6conf-tmr", |name| {
+        for (key, v) in [
+            (Key::UseTempaddr, 2),
+            (Key::AcceptDad, 0),
+            (Key::TempPreferedLft, 3600),
+            (Key::TempValidLft, 7200),
+            (Key::MaxDesyncFactor, 0),
+        ] {
+            sysctl::set_device(name, key, v);
+        }
+        let start = monotonic_ns();
+        let advertise = |lifetime_s: u32, after: u64| {
+            let pio = ndp::RaPrefix {
+                prefix: global(14, 0),
+                prefix_len: 64,
+                on_link: true,
+                autonomous: true,
+                valid_lifetime_s: lifetime_s,
+                preferred_lifetime_s: lifetime_s,
+            };
+            let cfg = SlaacConfig::default();
+            let _ = slaac::process_pio(name, MAC, &pio, cfg, start + after * SECOND_NS);
+        };
+        let temporary = || {
+            let mut all = within(name, &global(14, 0)[..8]);
+            all.retain(|ifa| ifa.addr.temporary);
+            all.len()
+        };
+        advertise(3000, 0);
+        // It would be preferred for 4 seconds, and has to be for more than 5.
+        let _ = addrs::age_tick(start + 2996 * SECOND_NS);
+        if temporary() != 1 {
+            return Err("a successor was made that would be deprecated at once");
+        }
+        advertise(u32::MAX, 2997);
+        let _ = addrs::age_tick(start + 3596 * SECOND_NS);
+        if temporary() != 2 {
+            return Err("the temporary address has no successor");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "net/ipv6_conf",
+    a_temporary_address_has_a_successor_after_all
+);
 
 /// `addrconf_verify_rtnl`: the listeners hear when an address is deprecated and when it
 /// ends. `inet6_fill_ifaddr`: who made it, and when, is in the message.
@@ -1161,10 +1312,12 @@ fn a_router_joins_the_groups_of_all_routers() -> TestResult {
             group[15] = 2;
             group
         };
-        let users = |group: [u8; 16]| {
-            let groups = mcast::own_groups(0, name);
-            groups.get(&group).copied().unwrap_or(0)
+        let shown = |group: [u8; 16]| {
+            let groups = mcast::shown(0, name);
+            let found = groups.iter().find(|shown| shown.entry.addr == group);
+            found.map_or((0, 0), |shown| (shown.users, shown.flags))
         };
+        let users = |group: [u8; 16]| shown(group).0;
         let _ = configure(name, global(15, 0x77), NODAD);
         let _ = configure(name, global(16, 0x77), NODAD);
         let solicited = addrs::solicited_node_multicast(&global(15, 0x77));
@@ -1172,7 +1325,7 @@ fn a_router_joins_the_groups_of_all_routers() -> TestResult {
             return Err("a device is not in the groups of its addresses");
         }
         // MAF_LOADED, and MAF_NOREPORT.
-        if mcast::flags(&solicited) != 4 || mcast::flags(&addrs::ALL_NODES_MULTICAST) != 0xc {
+        if shown(solicited).1 != 4 || shown(addrs::ALL_NODES_MULTICAST).1 != 0xc {
             return Err("the flags of a group are not those of Linux");
         }
         let _ = write(name, Key::Forwarding, 1);
@@ -1238,6 +1391,13 @@ fn packets_are_counted_for_their_device() -> TestResult {
                 if expected.iter().any(|(name, n)| count(name) != Some(*n)) {
                     return Err("a packet was not counted, or not for its device");
                 }
+                // Messages are limited for the whole namespace, and there is no UDP-Lite.
+                if count("Icmp6OutRateLimitHost").is_some() == device.is_some()
+                    || text.contains("UdpLite6")
+                    || text.contains("ReasmOverlaps")
+                {
+                    return Err("a file has a line that is not its own");
+                }
                 let has_index = count("ifIndex").is_some();
                 if has_index != device.is_some() || count("Udp6NoPorts").is_some() == has_index {
                     return Err("a file has not the lines that it should have");
@@ -1251,6 +1411,59 @@ fn packets_are_counted_for_their_device() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_conf", packets_are_counted_for_their_device);
+
+/// `__snmp6_fill_stats64`: a link message has the counters by `IPSTATS_MIB_*`, among them
+/// one of overlapping fragments, which the files do not have.
+fn link_messages_have_the_counters_in_order() -> TestResult {
+    use crate::ipv6::mib::{self, Icmp6, Ip6};
+    with_wire("v6conf-ord", |name| {
+        iface::set_link_state(name, true);
+        let counters = mib::of(0, name);
+        // Each as often as its place says.
+        for (place, what) in [
+            (1, Ip6::InReceives),
+            (4, Ip6::InNoECTPkts),
+            (8, Ip6::OutRequests),
+            (9, Ip6::OutTransmits),
+            (11, Ip6::OutForwDatagrams),
+            (12, Ip6::InHdrErrors),
+            (20, Ip6::OutNoRoutes),
+            (24, Ip6::ReasmFails),
+            (29, Ip6::OutMcastPkts),
+            (32, Ip6::InMcastOctets),
+            (35, Ip6::OutBcastOctets),
+        ] {
+            counters.ip(what, 1000 + place);
+        }
+        counters.icmp(Icmp6::OutErrors);
+        let piece = |offset: u16, more: u16, payload: &[u8]| {
+            let mut packet = alloc::vec![0x60, 0, 0, 0, 0, 8 + payload.len() as u8, 44, 64];
+            packet.extend_from_slice(&link_local(9));
+            packet.extend_from_slice(&addrs::ALL_NODES_MULTICAST);
+            packet.extend_from_slice(&[17, 0]);
+            packet.extend_from_slice(&(offset | more).to_be_bytes());
+            packet.extend_from_slice(&[0x76, 0x36, 0, 1]);
+            packet.extend_from_slice(payload);
+            packet
+        };
+        for packet in [piece(8, 1, &[0; 16]), piece(16, 1, &[0; 16])] {
+            let _ = crate::ipv6_stack::rx_frame_csum(0, name, &packet, false);
+        }
+        let (ip, icmp) = mib::link_stats(0, name);
+        if ip[0] != 38 || icmp[0] != 7 || icmp[4] != 1 || icmp[6] != 0 {
+            return Err("the lengths, or the counters of ICMPv6, are not where they should be");
+        }
+        let own = [4, 8, 9, 11, 12, 20, 24, 29, 32, 35].map(|place| ip[place] / 1000);
+        if own != [1; 10] || ip[11] != 1011 || ip[20] != 1020 {
+            return Err("a counter is not in its place");
+        }
+        if ip[37] != 1 || ip[24] != 1025 {
+            return Err("fragments that overlap are not counted");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", link_messages_have_the_counters_in_order);
 
 /// `ip6_output`: a device that IPv6 is disabled on sends nothing and counts what it
 /// discards, which the sender does not hear of.
@@ -1278,3 +1491,34 @@ fn a_device_without_ipv6_sends_nothing() -> TestResult {
     })
 }
 kernel_test_in!("net/ipv6_conf", a_device_without_ipv6_sends_nothing);
+
+/// `__ip6_append_data`, `ip6_send_skb`: a message that there is no memory for counts as
+/// discarded, but for one of neighbour discovery (`ndisc_send_skb`).
+fn a_lost_message_is_counted() -> TestResult {
+    use crate::ipv6::mib;
+    const ECHO_REQUEST: u8 = 128;
+    const SOLICITATION: u8 = 135;
+    with_wire("v6conf-lost", |name| {
+        iface::set_link_state(name, true);
+        let send = |kind: u8| {
+            let mut body = [0; 77];
+            body[0] = kind;
+            let to = addrs::ALL_NODES_MULTICAST;
+            let sent = crate::packet_memory::without_memory_for(body.len(), || {
+                crate::ipv6_stack::send_icmp6(name, link_local(1), to, &body, 255)
+            });
+            let text = mib::render(0, Some(name));
+            let discards = text.lines().find_map(|l| l.strip_prefix("Ip6OutDiscards"));
+            let discards = discards.and_then(|n| n.trim().parse::<u32>().ok());
+            (sent.is_err(), discards)
+        };
+        if send(SOLICITATION) != (true, Some(0)) {
+            return Err("a lost message of neighbour discovery is counted, or is not lost");
+        }
+        if send(ECHO_REQUEST) != (true, Some(1)) {
+            return Err("a lost message is not counted once");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_conf", a_lost_message_is_counted);

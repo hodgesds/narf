@@ -616,7 +616,8 @@ kernel_test_in!(
 );
 
 /// What `/proc/sys/net` sets for the machine is changed from the initial network
-/// namespace only, what it sets for a device from the one of the device, and
+/// namespace only, what it sets for a device from the one of the device, what each
+/// namespace has for itself from there, and
 /// `conf` has a directory for the devices of the reader's namespace only.
 #[cfg(feature = "container")]
 fn smoke_abi_net_sysctls_belong_to_a_namespace() -> TestResult {
@@ -663,10 +664,10 @@ fn smoke_abi_net_sysctls_belong_to_a_namespace() -> TestResult {
         let mut entries = conf.iter();
         entries.any(|entry| entry.name == dev)
     }
-    const SHARED: [&str; 3] = [
+    const SHARED: &str = "/proc/sys/net/ipv4/udp_rmem_min";
+    const OWN: [&str; 2] = [
         "/proc/sys/net/ipv4/ip_forward",
         "/proc/sys/net/ipv4/conf/all/rp_filter",
-        "/proc/sys/net/core/somaxconn",
     ];
     const HOSTS: &str = "/proc/sys/net/ipv4/conf/sysctlns0/forwarding";
     with_setup(|| {
@@ -678,7 +679,7 @@ fn smoke_abi_net_sysctls_belong_to_a_namespace() -> TestResult {
         };
         let _devs = Devs;
         new(0, DEVS[0], 1).map_err(|_| "a device of the initial namespace")?;
-        for path in SHARED.into_iter().chain([HOSTS]) {
+        for path in OWN.into_iter().chain([SHARED, HOSTS]) {
             if rewrite(path)? != 0 {
                 return Err("the initial namespace cannot change a setting");
             }
@@ -693,17 +694,15 @@ fn smoke_abi_net_sysctls_belong_to_a_namespace() -> TestResult {
         if rewrite(HOSTS)? != ENOENT || listed(DEVS[0]) || !listed(DEVS[1]) || !listed("all") {
             return Err("conf has not the devices of the reader's namespace");
         }
-        for path in SHARED {
-            if rewrite(path)? != EPERM {
-                return Err("another namespace changed a setting that is not its own");
-            }
+        if rewrite(SHARED)? != EPERM {
+            return Err("another namespace changed a setting that is not its own");
         }
-        for path in [
+        for path in OWN.into_iter().chain([
             "/proc/sys/net/ipv4/conf/sysctlns1/forwarding",
             "/proc/sys/net/ipv6/conf/sysctlns1/accept_ra",
-        ] {
+        ]) {
             if rewrite(path)? != 0 {
-                return Err("a namespace cannot change the settings of its device");
+                return Err("a namespace cannot change its settings, or those of its device");
             }
         }
         Ok(())

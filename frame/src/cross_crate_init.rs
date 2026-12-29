@@ -298,7 +298,12 @@ fn install_net_stack() {
 
     // The kernel's own tests count the frames and routes of their devices.
     #[cfg(feature = "kernel-test")]
-    narf_lib::sysctl::ipv6::configure_for_tests();
+    {
+        narf_lib::sysctl::ipv6::configure_for_tests();
+        narf_net::ipv6::mcast::configure_for_tests();
+    }
+    narf_net::netlink_route::netconf4::init();
+    narf_net::igmp::init();
     narf_net::ipv6::conf::init();
 
     // The IPv4 ID generator (`__ip_select_ident`) and the `inet_id` seed
@@ -597,7 +602,8 @@ fn install_procfs_net_hooks() {
     narf_net::bonding::install_slave_sysfs_hook(narf_filesystem::sysfs::sync_bonding_slave);
     let _ = narf_filesystem::sysfs::install_net_links_hook(Some(narf_net::netdev_adj::sysfs_links));
     narf_net::netdev_adj::install_sysfs_links_hook(narf_filesystem::sysfs::sync_net_links);
-    // /sys/class/net/<port>/brport (br_sysfs_if.c).
+    // /sys/class/net/<port>/brport (br_sysfs_if.c) and
+    // /sys/class/net/<bridge>/bridge (br_sysfs_br.c).
     let _ = narf_filesystem::sysfs::install_bridge_port_attrs(Some(
         narf_filesystem::sysfs::BridgePortHooks {
             is_bridge: narf_net::bridge::is_bridge_master,
@@ -615,6 +621,23 @@ fn install_procfs_net_hooks() {
                     34 => narf_filesystem::FsError::OutOfRange,
                     errno => bond_store_errno(errno),
                 })
+            },
+            bridge_attrs: narf_net::bridge::BRIDGE_SYSFS_ATTRS,
+            bridge_show: narf_net::bridge::bridge_sysfs_show,
+            bridge_store: |name, attr, buf| {
+                // `store_bridge_parm`: over the network namespace of the bridge.
+                let net_ns_id =
+                    narf_net::iface::net_ns_of(name).ok_or(narf_filesystem::FsError::NoDevice)?;
+                if !narf_userspace::handlers::net_ns_capable(net_ns_id, CAP_NET_ADMIN) {
+                    return Err(narf_filesystem::FsError::OperationNotPermitted);
+                }
+                narf_net::bridge::bridge_sysfs_store(name, attr, buf).map_err(|errno| match errno {
+                    34 => narf_filesystem::FsError::OutOfRange,
+                    errno => bond_store_errno(errno),
+                })
+            },
+            bridge_forward: |name, offset, buf| {
+                narf_net::bridge::bridge_sysfs_forward(name, offset, buf).map_err(bond_store_errno)
             },
         },
     ));
@@ -654,6 +677,15 @@ fn install_procfs_net_hooks() {
     pn::install_conntrack_count(narf_net::netfilter::conntrack::count_in);
     pn::install_sock_mem(sock_mem_adapter);
     pn::install_snmp6(narf_net::ipv6::mib::render);
+    pn::install_ipv4_groups(pn::Ipv4Groups {
+        igmp: narf_net::igmp::render_igmp,
+        mcfilter: narf_net::igmp::render_mcfilter,
+    });
+    pn::install_ipv6_groups(pn::Ipv6Groups {
+        igmp6: narf_net::ipv6::mcast::render_igmp6,
+        mcfilter6: narf_net::ipv6::mcast::render_mcfilter6,
+        anycast6: narf_net::ipv6::anycast::render,
+    });
     let frames = narf_memory::frame_stats();
     narf_lib::sysctl::ipv4::init_memory_limits(frames.free as u64, frames.total as u64);
     pn::install_hooks(
@@ -667,8 +699,6 @@ fn install_procfs_net_hooks() {
         ipv6_route_adapter,
         conntrack_adapter,
         snmp_adapter,
-        narf_userspace::socket::igmp_snapshot_in,
-        narf_userspace::socket::igmp6_snapshot_in,
         tcp6_adapter,
         udp6_adapter,
         narf_userspace::socket::raw6_snapshot_in,
@@ -763,6 +793,7 @@ fn udp_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::
             rx_queue: u.rx_queue,
             uid: 0,
             inode: 0,
+            drops: 0,
         })
         .chain(
             narf_userspace::socket::udp_snapshot_in(net_ns_id)
@@ -777,6 +808,7 @@ fn udp_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::
                     rx_queue: u.rx_queue,
                     uid: u.uid,
                     inode: u.inode,
+                    drops: u.drops,
                 }),
         )
         .collect()
@@ -927,13 +959,10 @@ fn sock_mem_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SockMem {
 }
 
 fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
+    use narf_lib::sysctl::ipv4_conf::{all, Key};
     use narf_lib::sysctl::tcp_mib::TcpMib;
-    // SNMP counters live in atomic globals across the net stack;
-    // until those land in narf_net, surface a baseline MIB with
-    // the static defaults RFC 1213 specifies as well-known. The reassembly
-    // counters are real (`IPSTATS_MIB_REASM*`, per network namespace), as
-    // are the output fragmentation counters (`IPSTATS_MIB_FRAG*`), those of
-    // the `Tcp` line and the `TcpExt` ones TCP keeps.
+    use narf_net::ip_mib::{self, Ip};
+    let ip = |what: Ip| ip_mib::get(net_ns_id, what);
     let ctl = narf_lib::sysctl::tcp::of(net_ns_id);
     let tcp = |counter: TcpMib| ctl.mib.get(counter);
     // `TCP_MIB_CURRESTAB`, with the ends of connections within the host.
@@ -942,12 +971,40 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
     let reasm = narf_net::ip_fragment::stats_in(net_ns_id);
     let frag = narf_net::ip_output::frag_stats_in(net_ns_id);
     let mem = narf_net::sk_mem::mib_in(net_ns_id);
+    let udp = narf_net::udp_rx::mib_in(net_ns_id);
+    let (icmp_global, icmp_host) = narf_net::icmp_limit::refused_in(net_ns_id);
+    let icmp = narf_net::icmp_mib::snapshot_in(net_ns_id);
     let mut tcp_ext = narf_net::tcp::mib::snapshot(net_ns_id);
     tcp_ext.extend(mem.tcp_ext());
     narf_filesystem::procfs::net::SnmpMib {
-        udp_in_errors: mem.udp4.rcvbuf + mem.udp4.mem,
+        udp_in_datagrams: udp.in_datagrams,
+        udp_no_ports: udp.no_ports,
+        udp_in_errors: mem.udp4.rcvbuf + mem.udp4.mem + udp.in_errors,
+        udp_out_datagrams: udp.out_datagrams,
+        udp_sndbuf_errors: udp.sndbuf_errors,
+        udp_in_csum_errors: udp.in_csum_errors,
+        udp_ignored_multi: udp.ignored_multi,
         udp_rcvbuf_errors: mem.udp4.rcvbuf,
         udp_mem_errors: mem.udp4.mem,
+        icmp_in_msgs: icmp.in_msgs,
+        icmp_in_errors: icmp.in_errors,
+        icmp_in_csum_errors: icmp.in_csum_errors,
+        icmp_out_msgs: icmp.out_msgs,
+        icmp_out_errors: icmp.out_errors,
+        icmp_types: icmp.types,
+        icmp_out_rate_limit_global: icmp_global,
+        icmp_out_rate_limit_host: icmp_host,
+        ip_in_receives: ip(Ip::InReceives),
+        ip_in_hdr_errors: ip(Ip::InHdrErrors),
+        ip_in_addr_errors: ip(Ip::InAddrErrors),
+        ip_forwd_datagrams: ip(Ip::ForwDatagrams),
+        ip_in_discards: ip(Ip::InDiscards),
+        ip_in_delivers: ip(Ip::InDelivers),
+        ip_out_requests: ip(Ip::OutRequests),
+        ip_out_discards: ip(Ip::OutDiscards),
+        ip_out_no_routes: ip(Ip::OutNoRoutes),
+        ip_out_transmits: ip(Ip::OutTransmits),
+        ip_ext: ip_mib::extended(net_ns_id),
         ip_in_unknown_protos: narf_net::ip_unknown::count_in(net_ns_id),
         ip_reasm_timeout: reasm.timeout,
         ip_reasm_reqds: reasm.reqds,
@@ -956,7 +1013,11 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
         ip_frag_oks: frag.oks,
         ip_frag_fails: frag.fails,
         ip_frag_creates: frag.creates,
-        ip_forwarding: 2, // 1=router, 2=host (NARF: host today)
+        // `snmp_seq_show_ipstats`: 1 for a router, 2 for a host.
+        ip_forwarding: match all(net_ns_id, Key::Forwarding) {
+            0 => 2,
+            _ => 1,
+        },
         ip_default_ttl: u64::from(narf_net::ip_sysctl::default_ttl(net_ns_id)),
         tcp_rto_algorithm: 1, // 1=other, 2=constant, 3=mil-std-1778, 4=van-jacobson
         tcp_rto_min: 200,
@@ -974,7 +1035,6 @@ fn snmp_adapter(net_ns_id: u64) -> narf_filesystem::procfs::net::SnmpMib {
         tcp_out_rsts: tcp(TcpMib::OutRsts),
         tcp_in_csum_errors: tcp(TcpMib::InCsumErrors),
         tcp_ext,
-        ..Default::default()
     }
 }
 
@@ -1088,6 +1148,7 @@ fn udp6_adapter(
             rx_queue: u.rx_queue,
             uid: u.uid,
             inode: u.inode,
+            drops: u.drops,
         })
         .collect()
 }

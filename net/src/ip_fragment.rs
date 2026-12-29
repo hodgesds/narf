@@ -139,6 +139,8 @@ pub enum DefragUser {
     ConntrackIn,
     /// `IP_DEFRAG_CONNTRACK_OUT`: tracking, at LOCAL_OUT.
     ConntrackOut,
+    /// `IP_DEFRAG_CALL_RA_CHAIN`: a packet with a Router Alert that a program asks for.
+    RouterAlert,
 }
 
 impl DefragUser {
@@ -369,6 +371,8 @@ pub struct ReasmStats {
     pub oks: u64,
     pub fails: u64,
     pub timeout: u64,
+    /// `ReasmOverlaps` of `/proc/net/netstat`.
+    pub overlaps: u64,
 }
 
 /// Per-namespace `struct fqdir`.
@@ -745,6 +749,7 @@ fn frag_queue(
         Insert::Dup | Insert::NoMemory => return None,
         // `IPFRAG_OVERLAP`: ReasmOverlaps (netstat) and the whole queue goes.
         Insert::Overlap | Insert::MixedSecPath => {
+            dir.stats.overlaps += 1;
             dir.kill(&key);
             dir.stats.fails += 1;
             return None;
@@ -933,12 +938,17 @@ fn send_reasm_timeout(e: &Expired) {
     if !crate::ip_forward::icmp_error_permitted(head, ihl) {
         return;
     }
-    crate::ip_forward::send_icmp_error_nonblocking(
-        e.net_ns_id,
-        crate::ipv4::Ipv4Addr(src),
-        Some(dst),
-        build_time_exceeded(TE_FRAGMENT_REASSEMBLY_TIMEOUT, head),
-    );
+    let tell = crate::ip_forward::Tell {
+        net_ns_id: e.net_ns_id,
+        to: crate::ipv4::Ipv4Addr(src),
+        from: Some(dst),
+        iif: Some(&e.iif),
+        mark: 0,
+        about: None,
+        known: crate::ip_srr::ALL,
+    };
+    let error = build_time_exceeded(TE_FRAGMENT_REASSEMBLY_TIMEOUT, head);
+    crate::ip_forward::send_icmp_error(&tell, error);
 }
 
 /// `/proc/net/snmp` reassembly counters for `net_ns_id`.

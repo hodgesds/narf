@@ -6,6 +6,8 @@
 use crate::abi_test_support::*;
 
 #[cfg(feature = "kernel-test")]
+mod addr_preferences;
+#[cfg(feature = "kernel-test")]
 mod dual_stack;
 #[cfg(feature = "kernel-test")]
 mod tcp6_device;
@@ -13726,7 +13728,12 @@ fn smoke_abi_socket_pktinfo_spec_dst_is_the_route_back() -> TestResult {
                 PORT,
                 b"mdns",
                 b,
-                narf_net::udp_sock::RxIpMeta { ttl: 255, tos: 0 },
+                narf_net::udp_sock::RxIpMeta {
+                    ttl: 255,
+                    tos: 0,
+                    options: Default::default(),
+                    sum: Default::default(),
+                },
             ) {
                 return Err("the group datagram arriving on B reached no socket");
             }
@@ -13835,6 +13842,86 @@ fn smoke_abi_socket_inet6_udp_link_local_source_scope_is_bound_dev() -> TestResu
 kernel_test_in!(
     "syscall_abi/inet6-llsrc",
     smoke_abi_socket_inet6_udp_link_local_source_scope_is_bound_dev
+);
+
+/// `rawv6_sendmsg`: a message goes by a route, also out of the device that the socket is
+/// bound to. Without one it is ENETUNREACH and nothing is sent. The place of the port names
+/// the protocol of the socket, or none.
+fn smoke_abi_socket_icmp6_raw_send_needs_a_route() -> TestResult {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    const IFACE: &str = "abi-v6raw0";
+    const SO_BINDTODEVICE: u64 = 25;
+    const IPPROTO_ICMPV6: u64 = 58;
+    const PREFIX: [u8; 16] = [
+        0x20, 0x01, 0x0d, 0xb8, 0x78, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    static SENT: AtomicU32 = AtomicU32::new(0);
+    fn count(_: &[u8], _meta: narf_net::TxMeta) -> Result<(), ()> {
+        SENT.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    with_setup(|| {
+        let (mut own, mut dst) = (PREFIX, PREFIX);
+        (own[15], dst[15]) = (1, 2);
+        narf_net::iface::register(IFACE, [0x02, 0, 0, 0, 0x6e, 1], count);
+        narf_net::iface::set_link_state(IFACE, true);
+        let result = (|| {
+            let fd = match socket_errno(so::AF_INET6, SOCK_RAW, IPPROTO_ICMPV6)? {
+                fd if fd >= 0 => fd as u64,
+                _ => return Err("socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6) failed"),
+            };
+            let asked = (|| {
+                if sockopt_set(fd, SOL_SOCKET, SO_BINDTODEVICE, b"abi-v6raw0\0")? != 0 {
+                    return Err("SO_BINDTODEVICE failed");
+                }
+                let echo = [128u8, 0, 0, 0, 0, 1, 0, 1];
+                let before = SENT.load(Ordering::Relaxed);
+                if sockopt_sendto(fd, &echo, &sockaddr_in6(dst, 0, 0)) != Some(ENETUNREACH) {
+                    return Err("a raw send without a route was not ENETUNREACH");
+                }
+                if SENT.load(Ordering::Relaxed) != before {
+                    return Err("a raw send without a route sent something");
+                }
+                narf_net::ipv6::addrs::add(narf_net::ipv6::addrs::Ipv6IfAddr {
+                    iface: alloc::string::String::from(IFACE),
+                    addr: own,
+                    prefix_len: 64,
+                    state: narf_net::ipv6::addrs::AddrState::Preferred,
+                    scope: narf_net::ipv6::addrs::AddrScope::Global,
+                    preferred_deadline_ns: u64::MAX,
+                    valid_deadline_ns: u64::MAX,
+                    temporary: false,
+                });
+                narf_net::ipv6::route::add(narf_net::ipv6::route::Route {
+                    prefix: PREFIX,
+                    prefix_len: 64,
+                    gateway: None,
+                    iface: alloc::string::String::from(IFACE),
+                    metric: 256,
+                    valid_deadline_ns: 0,
+                    protocol: narf_net::ipv6::route::RTPROT_KERNEL,
+                    pref: narf_net::ipv6::route::PREF_MEDIUM,
+                });
+                if sockopt_sendto(fd, &echo, &sockaddr_in6(dst, 58, 0)) != Some(8) {
+                    return Err("a raw send with a route failed");
+                }
+                if sockopt_sendto(fd, &echo, &sockaddr_in6(dst, 17, 0)) != Some(EINVAL) {
+                    return Err("a raw send for another protocol was not EINVAL");
+                }
+                Ok(())
+            })();
+            sockopt_close(&[fd]);
+            asked
+        })();
+        narf_net::ipv6::route::remove(&PREFIX, 64, IFACE);
+        narf_net::ipv6::addrs::remove(IFACE, &own);
+        narf_net::iface::unregister(IFACE);
+        result
+    })
+}
+kernel_test_in!(
+    "syscall_abi/icmp6-raw-route",
+    smoke_abi_socket_icmp6_raw_send_needs_a_route
 );
 
 /// NetworkManager's ndisc (libndp `myrecvfrom6`) learns which device a
@@ -14927,7 +15014,12 @@ fn smoke_abi_inet6_dgram_recvmsg_tclass_cmsg() -> TestResult {
             PORT,
             payload,
             1,
-            narf_net::udp_sock::RxIpMeta { ttl: 37, tos: 0x2e },
+            narf_net::udp_sock::RxIpMeta {
+                ttl: 37,
+                tos: 0x2e,
+                options: Default::default(),
+                sum: Default::default(),
+            },
         ) {
             Ok(())
         } else {

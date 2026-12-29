@@ -539,6 +539,10 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   `Xhci::configure_endpoints` translates USB 2.0 periodic endpoints into xHCI
   Max Packet, Max Burst, Interval, CErr, and Max ESIT Payload fields using the
   addressed slot's negotiated speed.
+- While a Configure Endpoint, Stop Endpoint or Reset Endpoint command of a slot is
+  under way, only the endpoints that it names take no transfer (`NotReady`);
+  the others go on (`drivers/usb/src/xhci/changing.rs`). So the stream of one
+  function of a device loses nothing while another starts or stops.
 - `Xhci::control_in` accepts only SETUP packets with the device-to-host
   direction bit set; `Xhci::control_out` accepts only host-to-device requests.
   Payload-bearing class requests (including HID `SET_REPORT`) must use the
@@ -653,6 +657,20 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   re-poll on every executor round instead of sleeping, and a 5000 ms bound
   let one silent device stall a physical boot. The longer bounds return
   once the wait can block.
+- A control transfer whose caller names a limit (`Xhci::control_in_within`,
+  `USBDevice::control_in_within` and the same for OUT, `usb_control_msg` of
+  Linux) has that for all of its stages and for its turn on the pipe, and 0 is
+  no limit. Its caller sleeps: an event of endpoint 0 wakes it
+  (`drivers/usb/src/xhci/control_wait.rs`), a timer at the limit, and every
+  100 ms it looks whether the device is still there (every millisecond for
+  the event too, at a controller without an interrupt). The class requests of
+  both camera drivers are of this kind, five seconds for the controls of a
+  unit (`UVC_CTRL_CONTROL_TIMEOUT`), and what the parameter `timeout` of
+  uvcvideo says for PROBE and COMMIT (`uvc_timeout_param`). The requests that
+  choose a configuration or a setting of a camera, or end the halt of its
+  endpoint, have five seconds as well, and so has every setting that a module
+  chooses with `narf_usb_set_interface` (`control::SET_TIMEOUT_MS`,
+  `USB_CTRL_SET_TIMEOUT`). A module names its limit with `narf_usb_control_msg`.
 - A control stage timeout (`CmdTimeout`) cancels the still-published TD
   before it is reported: under the slot's configuration claim the EP0 owner
   quarantines every DCI 1 Transfer Event for the slot, then Stop Endpoint
@@ -700,6 +718,12 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   direction and originating TRB. Only that TRB's exact terminal event can
   retire the submission; IN short packets are valid, malformed residue and
   error completions poison the endpoint. Copy-out precedes reuse.
+- An isochronous TD whose last TRB ends with a transaction error, babble, data
+  buffer error or isoch buffer overrun has only lost its packet: the caller is
+  told of the error and the TD's buffer is free again. After any other failure
+  the TD is stopped and retired before its buffer is used again. One isochronous
+  receive or send covers a whole service interval, `burst::MAX_INTERVAL` bytes
+  at most.
 - The controller retains bulk DMA ownership before any scratch-buffer mutation
   or TRB publication. Dropping a token or compatibility `bulk_in/out` future,
   and timeout/error returns, do not cancel or release that ownership. A second
@@ -744,6 +768,10 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   rather than risking silent misattribution. The UVC pump seam
   advertises the same depth, so the pipelined receive
   (`pump_video_frames_pipelined`) runs against hardware.
+- `Xhci::release_endpoint` (`drivers/usb/src/xhci/release.rs`) takes an endpoint
+  off a slot whatever is in flight on it: it ends the transfers with a receipt of
+  its own (`State::token`), stopping a running endpoint and resetting a halted
+  one, and drops the endpoint once nothing is retained there.
 - `Xhci::configure_endpoints` accepts new, distinct endpoint DCIs and refuses
   replacement of an existing endpoint without quiescence. It serializes slot
   configuration with new bulk submissions and preserves the highest existing
@@ -1208,8 +1236,27 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   staged TRB; the next read re-arms). A device unplugged while
   suspended is not validated at resume — the supervisor's
   disconnect polling detaches it on the next cycle.
-- `find_video_streaming_endpoints(config)` returns each UVC bulk/isochronous IN
-  endpoint with its owning interface and alternate setting.
+- `uvc::vendor::as_video` makes the configuration of a camera of a vendor's own class
+  that `uvc_ids` lists read as class Video, before any driver, a module included, is
+  offered it, and gives Logitech's units the descriptors of Extension Units
+  (`uvc_parse_vendor_control`).
+- `find_video_streaming_endpoints(config, link)` returns each UVC bulk/isochronous IN
+  endpoint with its owning interface and alternate setting. What an isochronous one
+  carries is what its SuperSpeed, SuperSpeedPlus or eUSB2 companion descriptor says, or
+  its packets of a microframe (`negotiate::interval_payload`,
+  `usb_endpoint_max_periodic_payload`), for as many bytes as the 24 bits of Max ESIT
+  Payload can say. The ring of such an endpoint is one segment with room for all
+  transfers in flight (`burst::ring_trbs`), and a stream for whose transfers there is no
+  memory does not start (`ENOMEM`). That of
+  SuperSpeedPlus counts at that speed alone, and that of eUSB2 for a high-speed device
+  with a `bcdUSB` of 2.20 (`negotiate::Link`), of which a loadable driver hears with the
+  start of a stream. The TRBs of a
+  transfer are those of `xhci_queue_isoc_tx` (`burst::Td`): none crosses a 64 KiB
+  boundary, the first has the burst counts, a short packet is told at each, and the
+  controller gets all of them at once. The transfer ends with the first event of any of
+  them (`process_isoc_td`). `xhci::context_params` makes the Endpoint Context as
+  `xhci_endpoint_init` does: no Mult at a controller with large intervals, and double
+  bandwidth of an eUSB2 endpoint only at a controller that has it.
   `select_video_streaming_iso_endpoint(endpoints, payload)` chooses the smallest
   alternate that satisfies the PROBE-accepted payload; when no isochronous
   alternate qualifies, activation falls back to
@@ -1221,6 +1268,21 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   1.0, 34 for 1.1, 48 for 1.5), configures
   the accepted endpoint, issues `SET_INTERFACE`, and starts an IRQ-driven
   packet/frame pump into the camera's registered `/dev/video<N>` queue.
+- A device may have several cameras, a VideoControl interface each, and a camera
+  several streams. `uvc::topology::cameras` makes the chains of units and terminals
+  (`uvc_scan_device` of Linux v7.4), and each output that streams has a
+  `/dev/video<N>` node with the controls, inputs and Extension Units of its chain
+  (`uvc_register_terms`). The first node of a chain has its controls, who subscribed
+  to them and what was set for the others too (`CameraInfo::chain_of`,
+  `devfs_bridge::controls_of`, `uvc_video_chain`), and all share the priorities of
+  their files. `bind_cameras_with_transport` has one `UvcDevice` for each
+  node; the nodes of a camera share its status endpoint, and all of them go with
+  the slot. Their requests wait for each other's on the default pipe. A camera whose descriptors make
+  no chain gets no node (`uvc_scan_device`). A camera that cannot be used does not keep the
+  others of the device from being bound. It cannot be used if one of its streams has formats and
+  none that is known (`uvc_video_init`); a stream that describes no format is left out
+  (`uvc_parse_streaming`). `Camera::usable_streams` tells both drivers. A module registers a node for each stream
+  with `narf_usb_video_register`; its streams take turns on the default pipe.
 - The V4L2 surface drives that composition. Bind
   (`try_bind_video_already_addressed`) retains the parsed `StreamFormat`
   table on the device and installs `video_stream_ops()` on the registered
@@ -1228,8 +1290,23 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   (`uvc_video_init`: alternate setting 0, GET_DEF, SET_CUR and GET_CUR of
   PROBE). `VIDIOC_TRY_FMT`, `VIDIOC_S_FMT` and `VIDIOC_S_PARM` await the
   probe hook (`stream_probe_with`, `uvc_probe_video`) and report the camera's
-  answer, corrected by `uvc::negotiate::fixup_control`; `EIO` if it gives
-  none, `ENOSPC` if it wants more than any alternate setting carries.
+  answer, corrected by `uvc::negotiate::fixup_control` and held to what an
+  alternate setting carries (`fit_bandwidth`); `EIO` if it gives none, for
+  GET_MIN and GET_MAX too. A camera that does not answer GET_CUR at bind gets no
+  node, and neither does one that describes no format of `uvc_fmts` (or DV).
+  An uncompressed frame has `bBitsPerPixel` for each pixel, and a frame-based
+  format is compressed if it says `bVariableSize`. What is known of single cameras (`uvc::quirks`, `uvc_ids` of Linux
+  v7.4) goes by the ids of the device descriptor. One that forgets its controls when
+  it starts to stream has those set again that programs set or tried, of all its chains
+  and in the order of the units' descriptors, until it refuses one
+  (`CameraInfo::entities`, `uvc_ctrl_restore_values`).
+  One that describes a control which it does not have loses it
+  (`quirks::prune_controls`), and what GET_INFO says wrongly is corrected
+  (`quirks::known_info`). The built-in iSight cameras have packets of their own kind
+  (`uvc::Decoder`, `uvc_isight.c`). A camera that does not wake well has
+  `power/control` at `on` until it is changed by hand, and one that needs no reset
+  after a resume may sleep whatever `usb_quirks` says of its vendor
+  (`usb_power::note_driver_knows`).
   `VIDIOC_STREAMON` awaits the start hook — which commits the camera to its
   last answer (`commit_and_activate_video_stream_with`) — *before* the device
   is marked streaming; a negotiation or activation failure fails the ioctl
@@ -1237,18 +1314,107 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   device non-streaming. If activation fails after COMMIT succeeded, the
   VideoStreaming interface is returned to alternate setting 0 before the
   error propagates. `VIDIOC_STREAMOFF` awaits the reverse teardown
-  (`deactivate_video_stream`: capture-pump stop request, then
-  `SET_INTERFACE` to alternate setting 0) before local buffer state is
-  reset, and so does the last close of the open that has the buffer queue.
+  (`deactivate_video_stream`: capture-pump stop request, the end of the
+  transfers in flight, `Xhci::release_endpoint` for the endpoint, then
+  `SET_INTERFACE` to alternate setting 0, or `CLEAR_FEATURE(ENDPOINT_HALT)`
+  for an interface with one setting; the module does the same, and starts such a
+  stream with no request at all) before local buffer state is
+  reset, and so does the last close of the open that has the buffer queue. The
+  next STREAMON configures the endpoint anew. A bulk transfer to a camera waits
+  until it ends or STREAMOFF ends it.
 - The buffer queue is videobuf2's: MMAP, USERPTR (pinned from `VIDIOC_QBUF`
   or `VIDIOC_PREPARE_BUF` on) and DMABUF memory, up to 32 buffers from
-  `VIDIOC_REQBUFS` and `VIDIOC_CREATE_BUFS`, an MMAP buffer of at most
-  `MAX_FRAME_BYTES` (`ENOMEM`), filled and dequeued in the order they were
-  queued in. A frame that no buffer waits for is lost and only
-  counted in `sequence`; one longer than its buffer comes with
-  `V4L2_BUF_FLAG_ERROR`. One `VIDIOC_DQBUF` at a time waits, which a signal
-  or `VIDIOC_STREAMOFF` ends. `poll` reports `POLLERR` while nothing streams
-  or no buffer was queued yet.
+  `VIDIOC_REQBUFS` and `VIDIOC_CREATE_BUFS`, as long as there is memory for,
+  filled and dequeued in the order they were queued in. Every frame that the
+  camera begins counts in `sequence`, so a gap there says that no buffer waited
+  for some. A frame that is damaged comes with `V4L2_BUF_FLAG_ERROR`: the
+  camera's error bit, a lost packet, more bytes than its buffer has, or an
+  uncompressed one that is not as long as its picture. One `VIDIOC_DQBUF` at a
+  time waits, which a signal or `VIDIOC_STREAMOFF` ends. `poll` for a frame
+  reports `POLLERR` while nothing streams or no buffer was queued yet; `poll`
+  for `POLLPRI` alone tells of events and nothing else.
+- Every standard control in `uvc_ctrl_mappings` of Linux v7.4
+  is one of the node's, with its data type (`ControlId::field`). Several may be
+  fields of one UVC control (pan and tilt, the components of the white balance):
+  each request goes to the camera once for all of them, and a set leaves the
+  others. The items of the power line menu are those that the camera takes
+  (`uvc_ctrl_filter_plf_mapping`). The region of interest is a `struct v4l2_rect` in the
+  memory of the program (`V4L2_CTRL_FLAG_HAS_PAYLOAD`, `v4l2_ioctl::Payloads`), for
+  32-bit programs too, and is listed with `V4L2_CTRL_FLAG_NEXT_COMPOUND` alone.
+- The class driver tells the V4L2 layer which controls there are, each with its unit
+  and selector (`v4l2_ioctl::Place`), and carries requests to any unit
+  (`v4l2_ioctl::ExtensionUnits::query`). What a program reads and sets is up to
+  `drivers/video/src/unit_controls.rs`, for the standard's controls and for mapped ones
+  alike. A chain with several Camera Terminals has the controls of all
+  (`uvc::control_units`); an id that several units have is that of the first in the
+  chain, and which control decides about another is a matter of one unit
+  (`uvc_find_control`). A request sends each UVC control once, in the order of the units
+  in the chain and of the controls in each (`__uvc_ctrl_commit`), and stops at the first
+  that the camera refuses. The value of a UVC control is asked for once, and again after the
+  camera said at its status endpoint that it changed; one that GET_INFO calls
+  auto-update is asked for in each request (`__uvc_ctrl_load_cur`). Files hear of the
+  controls of a unit that took all that was for it.
+- A camera's nodes have its name, the product and the function
+  (`uvc_device::name`), the port that it is at in `bus_info`
+  (`usb_make_path`), and the directory of its VideoControl interface as their
+  parent in sysfs, with a `device` link. The inputs are those of its selector unit
+  (`drivers/usb/src/uvc_names.rs`, `uvc_ioctl_enum_input`).
+- What the camera says of a control request that it refuses
+  (`VC_REQUEST_ERROR_CODE_CONTROL`) becomes the errno of the ioctl as in
+  `uvc_query_ctrl`, `EPIPE` without a known reason (`uvc_ctrl::query_ctrl`). The
+  module's relay names the VideoControl interface itself as unit 0x100.
+- `UVCIOC_CTRL_QUERY` asks the driver of a node for a control of an Extension
+  Unit (`uvc_xu_ctrl_query`) through `v4l2_ioctl::ExtensionUnits`: only one that
+  the unit's descriptor names (`ENOENT`), of the size that GET_LEN gives
+  (`ENOBUFS`), and only what GET_INFO says that it supports (`EBADRQC`). The
+  controls of `uvc_ctrl_is_privacy_control` are `EACCES` unless the parameter
+  `allow_privacy_override` of uvcvideo is set. The parameter `quirks` takes the
+  place of what is known of the cameras that are bound after it.
+- A camera with a status endpoint (`drivers/usb/src/uvc_status.rs`,
+  `uvc_status.c`) says there when a control has another value. The kernel listens
+  (`uvc_status::listen`) while the camera is in use (`devfs_bridge::camera_uses`,
+  `uvc_pm_get`): it streams, a request asks it for something, or it is still at a
+  control that a file set. The transfer is taken back when the last use ends, and
+  after one that fails there is none before the next use. The built-in driver has it
+  at its controller, and a module on the USB device that it was offered, whose
+  endpoint is configured before the module carries its first request. The interval
+  is corrected as in `usb_parse_endpoint`. A camera that
+  leaves its button to the host has it as an input device with `KEY_CAMERA`
+  (`drivers/usb/src/uvc_button.rs`, `uvc_input_init`), which goes with the camera
+  and has events while the camera is in use.
+  `v4l2_ioctl::control_changed` sends the events of `uvc_ctrl_status_event`: for
+  controls that depend on it, then for the control itself, which the file that set
+  it does not get.
+- `UVCIOC_CTRL_MAP` gives a field of such a control a V4L2 id
+  (`drivers/video/src/control_map.rs`, `uvc_ioctl_xu_ctrl_map`): an integer, a
+  boolean, a button or a menu of up to 32 items, up to 1024 for one node. It is
+  then one of the node's controls, for all who have the node open. A control has
+  the name of `v4l2_ctrl_get_name` if it is a standard one
+  (`drivers/video/src/v4l2_names.rs`).
+- The controls of Logitech's motors and of ChromeOS's unit that `uvc_ctrl_mappings`
+  lists have their V4L2 ids from the start (`drivers/video/src/standard_units.rs`,
+  `v4l2_ioctl::map_standard`). For some cameras the table of `uvc_ctrl_fixup_flags`
+  stands in for GET_INFO (`quirks::known_info`).
+- A camera's second node (`drivers/video/src/meta_node.rs`, `uvc_metadata.c`)
+  is of `V4L2_BUF_TYPE_META_CAPTURE` with a queue of its own. The capture
+  pump, or the module with `narf_usb_video_header`, calls
+  `v4l2_ioctl::deliver_header(node, header, sof)` for each payload that says
+  something new, and delivers the frame at its end, which completes one buffer
+  of each node with the same time and `sequence`.
+- 32-bit programs use both nodes through `drivers/video/src/compat_ioctl32.rs`
+  (`v4l2-compat-ioctl32.c`): the number of a request names its layout, with
+  32-bit and 64-bit times.
+- The camera is asked for the default, the least and greatest value and the step of a
+  control by the first request that needs them, and not again once it told all of them
+  (`Field::limited`, `uvc_ctrl_populate_cache`). At bind it is asked for GET_INFO alone,
+  and for the items of the power line menu. A control whose limits it does not tell is
+  listed with `V4L2_CTRL_FLAG_DISABLED` from then on, a request that needs them fails with
+  the errno that the camera's refusal gives, and the next one asks again
+  (`__uvc_query_v4l2_ctrl`, `uvc_ctrl_clamp`).
+  So is a switch or a power line filter whose default it does not tell, which can be set
+  nevertheless. The step is one of the limits. They are listed as the camera says them,
+  a least value above the greatest too, and a value is held to them with the arithmetic
+  of `uvc_ctrl_clamp` (`ControlState::validate`).
 - Controls follow `uvc_ctrl.c`: GET_INFO tells at bind which can be set, a
   request for several is checked whole before the camera is asked for
   anything and reports `error_idx`, and a control that an automatic one has
@@ -1258,8 +1424,8 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   `VIDIOC_S_PRIORITY` keeps opens of a lower priority from changing anything
   (`EBUSY`).
   The composition (bind, negotiate, activate, deactivate, pump)
-  is generic over the narrow `UvcTransport` seam (control in/out,
-  endpoint configuration, isochronous receive, bulk receive); production implements
+  is generic over the narrow `UvcTransport` seam (control in/out, endpoint
+  configuration and release, isochronous receive, bulk receive); production implements
   it on `Xhci`, and the end-to-end kernel fixture
   (`smoke_uvc_streamon_composition_e2e`) implements it on a modelled
   camera and asserts the transfer conversation through the real V4L2
@@ -1299,6 +1465,36 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   gating a live stream (`ParkFailed`) and parks an idle camera
   (`Parked`), and STREAMON resumes a gated port before negotiating
   (`ensure_uvc_port_awake`).
+- Both camera drivers make frames of a camera's transfers with
+  `uvc::Decoder` (`uvc_video_decode_isoc`, `uvc_video_decode_bulk`). A frame
+  ends at its EOF, when it has more than its buffer, or where the FID says that
+  the next begins. A payload on a bulk endpoint has one header and takes several
+  transfers; a short one ends it, or `dwMaxPayloadTransferSize` bytes. A frame's
+  time is the host's at its first packet, by the clock of the parameter
+  `clock` (`CLOCK_MONOTONIC`), or with `hwtimestamps` what the camera's clock says (`uvc::Clock`,
+  `uvc_video_clock_update`), for which the transport tells the number of the
+  current USB frame (`UvcTransport::frame_number`, `narf_usb_frame_number`).
+  Packets that an isochronous endpoint loses do not end the stream; eight
+  failed bulk transfers in a row do, and fail the queue. The loadable driver
+  says the same of each frame that it delivers with `narf_usb_video_frame`.
+  Both have the parameters `clock`, `hwtimestamps`, `nodrop`, `trace` and `timeout`
+  (`/sys/module/uvcvideo/parameters`, `uvcvideo.<name>=` on the command line);
+  with `nodrop=0` damaged frames are left out. `trace` has the bits of `UVC_DBG_*`:
+  the log is told, at `KERN_DEBUG` and in the words of `uvc_dbg`, of a camera that is
+  bound, of its controls and mappings and what it says of a maker's control, of requests for
+  controls, formats and nodes, of what a status endpoint says, of
+  the setting and the buffers of a stream, of how each frame ended, what its packets were
+  like and how its time was made of the camera's clock (`narf_drivers_video::trace`,
+  `uvc::messages`). What the loadable driver has to say goes to the log with
+  `narf_usb_video_log`, which puts the camera's name before a line about its clock. What
+  a stream has come to since it started is in
+  `/sys/kernel/debug/usb/uvcvideo/<bus>-<device>-<interface>/stats`, in the words of
+  `uvc_video_stats_dump` and as it was when the file was opened
+  (`narf_drivers_video::stream_stats`). The decoder counts it for both drivers
+  (`uvc::messages::Totals`), and the loadable one tells it with `narf_usb_video_stats`. What
+  is in the descriptors of each camera of a device, the way from the output of a camera to its inputs and
+  what is wrong with either is told by the kernel for both drivers, when the device is
+  bound or offered (`uvc_names::introduce`, `uvc::topology::tell_camera`).
 - UVC payload headers (1.5 §2.4.3.3) are decoded by
   `uvc::UvcPayloadHeader::parse` (mirrored by `narf-drivers-video`'s
   `PayloadHeader::decode`) for every format class: frame-based
@@ -1314,24 +1510,22 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   so FID/EOF are optional — each bit is meaningful only when the
   negotiated `bmFramingInfo` says so (D0 = FID required, sender
   toggles FID at least every `dwMaxVideoFrameSize` bytes; D1 = EOF
-  may be present). Both reassemblers (`uvc::UvcFrameReassembler`,
-  mirrored by `narf-drivers-video`'s `FrameReassembler`) therefore
-  take a `ReassemblyConfig`: in stream-based mode FID/EOF are
+  may be present). The decoder (and the codec's `FrameReassembler`)
+  therefore takes a `ReassemblyConfig`: in stream-based mode FID/EOF are
   honoured only per `bmFramingInfo`, and a segment completes when
   accumulation reaches the negotiated `dwMaxVideoFrameSize` —
   buffer-fullness completion, the fallback §2.4.3.7 names
-  explicitly. That same negotiated size caps accumulation in every
-  mode: a segment ends there, and any other frame that has more is
-  dropped as a whole, with all that the camera still sends of it (up to
-  an EOF or the next FID). An EOF with nothing before it ends no frame.
-  So no stream can grow the buffer unbounded. The camera chooses that
-  size, so `uvc::negotiate::negotiated_frame_limit` holds it to
-  `MAX_FRAME_BYTES` (64 MiB) and an uncompressed format to the length
+  explicitly. A segment ends there. Any other frame ends as damaged when it
+  has more bytes than the longest buffer that the application asked for, and
+  what the camera still sends of it is left out. An EOF with nothing before it
+  ends no frame. So no stream can grow the buffer unbounded. The camera chooses
+  the negotiated size, so `uvc::negotiate::negotiated_frame_limit` holds it to
+  `MAX_FRAME_BYTES` (2 GiB) and an uncompressed format to the length
   of its picture, as `uvc_fixup_video_ctrl` does. Where a compressed
   format has 0 there, the frame descriptor's `dwMaxVideoFrameBufferSize`
   stands in. V4L2's `sizeimage` for a compressed format is that value,
-  or two bytes a pixel if that is more. A frame there is no memory for
-  is dropped. The pump derives the config from the negotiated control
+  or two bytes a pixel if that is more. Bytes that there is no memory for
+  are lost, and damage the frame. The pump derives the config from the negotiated control
   retained on the device record at activation
   (`UvcDevice::negotiated`); a stream-based format is recognised
   from the retained format table (`VS_FORMAT_STREAM_BASED`
@@ -1482,11 +1676,12 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   reached via `dispatch_unbind` on the supervisor's detach path; UVC
   binding itself stays in the attach cascade, and the registry probe
   always declines. `uvc::detach_all_uvc()` is the wholesale variant
-  for controller-recovery teardown. Indices are not recycled; a
-  replugged camera republishes under a fresh index. Known remainder:
-  the `/sys/class/video4linux/video<N>` kobject has no in-tree
-  removal API, so it lingers after detach; the live paths (devfs
-  node, registry) are the ones withdrawn.
+  for controller-recovery teardown. The node leaves `/dev` and sysfs
+  (`/sys/devices/virtual/video4linux/video<N>`, its links in
+  `/sys/class/video4linux` and `/sys/dev/char`) with a `remove` uevent;
+  its buffers are freed, a `DQBUF` that waits is `EINVAL`, and an open
+  file gets `ENODEV` and `POLLHUP`. A new camera gets the lowest number
+  that no node and no open file has.
 - `cdc_acm_bridge::register_tty_acm(transport)` / `unregister_tty_acm(index)`
   are the publish/withdraw pair for CDC-ACM's `/dev/ttyACM<N>` nodes
   (major 166): the ACM bind path registers after its endpoints are

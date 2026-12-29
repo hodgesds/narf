@@ -1766,13 +1766,6 @@ pub trait ProcFile: Send + Sync + core::fmt::Debug {
         (0, 0)
     }
 
-    /// Whether the calling task gets what the mode gives the owner although it is not
-    /// the owner, for a sysctl that says so of itself. For all below `/proc/sys/net`
-    /// CAP_NET_ADMIN over the namespace does it anyway.
-    fn grants_owner_mode(&self) -> bool {
-        false
-    }
-
     /// The file's permission bits, as reported by `stat(2)` and therefore as
     /// the DAC check on `open(2)` sees them.
     ///
@@ -2131,7 +2124,7 @@ impl SysctlRoot {
             Self::Net(net_ns) => crate::net_owner::caller_administers(net_ns),
             Self::Common => false,
         };
-        let bits = if administers || file.grants_owner_mode() {
+        let bits = if administers {
             file.perms() >> 6
         } else {
             sys::callers_bits(file.perms())
@@ -3711,10 +3704,7 @@ impl DirOps for ProcDynamicDir {
         match lookup_registry(&path) {
             Some(ProcNodeSnapshot::File(file)) if !in_callers_net(file.as_ref()) => None,
             Some(ProcNodeSnapshot::File(file)) => {
-                let file = match file.net_view(None) {
-                    Some(bound) => bound,
-                    None => sys_net::bind_device_conf(&path, file),
-                };
+                let file = file.net_view(None).unwrap_or(file);
                 let sysctl = SysctlRoot::of(&path);
                 Some(Arc::new(ProcDynFile { file, ino, sysctl }))
             }

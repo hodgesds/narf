@@ -697,7 +697,8 @@ fn icmp4_error(dev: &crate::iface::NetIfaceSnapshot, pkt: &[u8], code: u8, info:
     let src = [pkt[12], pkt[13], pkt[14], pkt[15]];
     let body = crate::pkt_icmp_extra::build_error(3, code, info, pkt);
     if !crate::iface::is_local_addr_in(ns, src) {
-        crate::ip_forward::send_icmp_error_nonblocking(ns, crate::ipv4::Ipv4Addr(src), None, body);
+        let tell = crate::ip_forward::Tell::to_sender(ns, src);
+        crate::ip_forward::send_icmp_error(&tell, body);
         return;
     }
     let total = 20 + body.len();

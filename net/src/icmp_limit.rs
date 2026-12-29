@@ -2,26 +2,20 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 
-//! How many ICMP errors a network namespace sends (`icmpv4_global_allow`,
-//! `icmpv4_xrlim_allow`, net/ipv4/icmp.c, and `inet_peer_xrlim_allow`, net/ipv4/inetpeer.c,
-//! of v7.4): so many for each second whomever they are for, and then one for each
-//! `net.ipv4.icmp_ratelimit` to one destination, of which it gets six at once.
+//! How many ICMP messages a network namespace sends (`icmp_global_allow`,
+//! `icmpv4_global_allow`, `icmpv4_xrlim_allow`, net/ipv4/icmp.c of v7.4): so many for each
+//! second whomever they are for, ICMPv6 ones too (`net.ipv4.icmp_msgs_per_sec`,
+//! `icmp_msgs_burst`), and then one for each `icmp_ratelimit` to one destination
+//! ([`crate::ipv6::icmp_limit`] keeps count of the destinations of both).
 
-use core::sync::atomic::Ordering;
-
-use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::sysctl::ipv4::ICMP_RATELIMIT;
+use narf_lib::sysctl::ipv4_net::{self as sysctl, NetKey};
+use narf_lib::sysctl::route4::{self, Key};
 use narf_scheduler::narf_time::monotonic_ns;
 
-use crate::ipv6::exception::ExceptionTable;
+use crate::ipv6::icmp_limit::{peer_allows, peer_pays};
 use crate::per_net::PerNet;
 
 const SECOND_NS: u64 = 1_000_000_000;
-/// `sysctl_icmp_msgs_per_sec`, `sysctl_icmp_msgs_burst`.
-const PER_SECOND: u64 = 10_000;
-const AT_ONCE: i64 = 10_000;
-/// `XRLIM_BURST_FACTOR`: so many messages to one destination one after another.
-const BURST: u64 = 6;
 
 /// `icmp_global_credit`, `icmp_global_stamp`: how many messages may go before the time is
 /// looked at again, below 0 after more than were allowed, and when it was.
@@ -32,9 +26,9 @@ struct Bucket {
 }
 
 impl Bucket {
-    /// `icmp_global_allow`: whether a message may go at `now_ns`. It takes nothing
-    /// ([`Self::consume`]).
-    fn allows(&mut self, now_ns: u64) -> bool {
+    /// `icmp_global_allow`: whether a message may go at `now_ns`, with `burst` of them at
+    /// once and `per_sec` in a second. It takes nothing ([`Self::consume`]).
+    fn allows(&mut self, per_sec: i32, burst: i32, now_ns: u64) -> bool {
         if self.credit > 0 {
             return true;
         }
@@ -43,9 +37,12 @@ impl Bucket {
         if passed < SECOND_NS / 50 {
             return false;
         }
-        let earned = PER_SECOND * passed / SECOND_NS;
+        let earned = u64::try_from(per_sec).unwrap_or(0) * passed / SECOND_NS;
+        if earned == 0 {
+            return false;
+        }
         self.stamp_ns = Some(now_ns);
-        self.credit = (self.credit + earned as i64).min(AT_ONCE);
+        self.credit = (self.credit + earned as i64).min(i64::from(burst));
         true
     }
 
@@ -56,93 +53,127 @@ impl Bucket {
     }
 }
 
-static BUCKETS: PerNet<Bucket> = PerNet::new(Bucket {
-    credit: 0,
-    stamp_ns: None,
+#[derive(Debug, Default)]
+struct Net {
+    bucket: Bucket,
+    /// `ICMP_MIB_RATELIMITGLOBAL`, `ICMP_MIB_RATELIMITHOST`.
+    refused: (u64, u64),
+}
+
+static NETS: PerNet<Net> = PerNet::new(Net {
+    bucket: Bucket {
+        credit: 0,
+        stamp_ns: None,
+    },
+    refused: (0, 0),
 });
 
-/// `struct inet_peer`: the time that a destination has saved for messages, and when that
-/// was last looked at.
-#[derive(Clone, Copy, Debug)]
-struct Peer {
-    tokens_ns: u64,
-    last_ns: u64,
+/// `icmp_global_allow` for a message of either family that is limited, counted if it may not
+/// go.
+pub(crate) fn host_allows(net_ns_id: u64) -> bool {
+    let per_sec = sysctl::get(net_ns_id, NetKey::IcmpMsgsPerSec);
+    let burst = sysctl::get(net_ns_id, NetKey::IcmpMsgsBurst);
+    let nets = NETS.of_mut(net_ns_id);
+    let mut net = nets.lock();
+    let allows = net.bucket.allows(per_sec, burst, monotonic_ns());
+    if !allows {
+        net.refused.0 += 1;
+    }
+    allows
 }
 
-/// By namespace and destination, as `::ffff:a.b.c.d`. A new one takes the place of the
-/// oldest of its namespace once there are many.
-static PEERS: IrqSafeSpinLock<ExceptionTable<Peer>> = IrqSafeSpinLock::new(ExceptionTable::new());
-
-/// `inet_peer_xrlim_allow`: whether `destination` has saved the time `wait_ns`, which it then
-/// gives.
-fn peer_allows(net_ns_id: u64, destination: [u8; 4], wait_ns: u64, now_ns: u64) -> bool {
-    let mapped = core::net::Ipv4Addr::from(destination).to_ipv6_mapped();
-    let key = (net_ns_id, mapped.octets());
-    let most = BURST * wait_ns;
-    let mut peers = PEERS.lock();
-    let Some(peer) = peers.get_mut(&key) else {
-        let peer = Peer {
-            tokens_ns: most - wait_ns,
-            last_ns: now_ns,
-        };
-        peers.insert(key, peer);
-        return true;
-    };
-    let saved = now_ns.saturating_sub(peer.last_ns);
-    peer.last_ns = now_ns;
-    peer.tokens_ns = peer.tokens_ns.saturating_add(saved).min(most);
-    if peer.tokens_ns < wait_ns {
-        return false;
-    }
-    peer.tokens_ns -= wait_ns;
-    true
-}
-
-/// `icmpv4_global_allow`, `icmpv4_xrlim_allow`: whether a message of type `kind` with `code`
-/// may go to `destination` now, for the types that `sysctl_icmp_ratemask` names. What stays
-/// within the host is not limited.
-pub(crate) fn allows(net_ns_id: u64, kind: u8, code: u8, destination: [u8; 4]) -> bool {
-    /// `sysctl_icmp_ratemask`: Destination Unreachable, Source Quench, Time Exceeded and
-    /// Parameter Problem.
-    const MASK: u32 = 0x1818;
-    /// `ICMP_DEST_UNREACH`, `ICMP_FRAG_NEEDED`: without it nobody would find the MTU of a path.
-    const FRAG_NEEDED: (u8, u8) = (3, 4);
-    if MASK.checked_shr(u32::from(kind)).unwrap_or(0) & 1 == 0
-        || (kind, code) == FRAG_NEEDED
-        || crate::iface::is_local_addr_in(net_ns_id, destination)
-    {
-        return true;
-    }
-    let now_ns = monotonic_ns();
-    if !BUCKETS.of_mut(net_ns_id).lock().allows(now_ns) {
-        return false;
-    }
-    let wait_ns = u64::from(ICMP_RATELIMIT.load(Ordering::Relaxed)) * 1_000_000;
-    if wait_ns != 0 && !peer_allows(net_ns_id, destination, wait_ns, now_ns) {
-        return false;
-    }
+/// `icmp_global_consume`.
+pub(crate) fn consume(net_ns_id: u64) {
     let mut random = [0; 4];
     crate::ip_output::get_random_bytes(&mut random);
-    let buckets = BUCKETS.of_mut(net_ns_id);
-    buckets.lock().consume(u32::from_ne_bytes(random));
-    true
+    let nets = NETS.of_mut(net_ns_id);
+    nets.lock().bucket.consume(u32::from_ne_bytes(random));
+}
+
+/// What an ICMPv4 message has yet to be asked: whether its destination has had enough.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limited(bool);
+
+/// `icmpv4_global_allow`: whether a message of type `kind` with `code` may go, for those
+/// types that `icmp_ratemask` names. `None` if the host has sent enough of them. What is about
+/// a packet that came in on `lo`, as `of_lo` says, is not limited.
+pub(crate) fn allows(net_ns_id: u64, kind: u8, code: u8, of_lo: bool) -> Option<Limited> {
+    /// `NR_ICMP_TYPES`.
+    const LAST: u8 = 18;
+    const DEST_UNREACH: u8 = 3;
+    const FRAG_NEEDED: u8 = 4;
+    let mask = || sysctl::get(net_ns_id, NetKey::IcmpRatemask);
+    // Without the last, nobody would find the MTU of a path.
+    let free = of_lo
+        || kind > LAST
+        || (kind, code) == (DEST_UNREACH, FRAG_NEEDED)
+        || mask() & (1 << kind) == 0;
+    if free {
+        return Some(Limited(false));
+    }
+    host_allows(net_ns_id).then_some(Limited(true))
+}
+
+impl Limited {
+    /// `icmpv4_xrlim_allow`: whether `to`, which it leaves for by the device `egress`, may
+    /// get another message.
+    pub(crate) fn allows(self, net_ns_id: u64, to: [u8; 4], egress: &str) -> bool {
+        if !self.0 {
+            return true;
+        }
+        let ms = sysctl::get(net_ns_id, NetKey::IcmpRatelimit);
+        let wait_ns = u64::try_from(ms).unwrap_or(0) * 1_000_000;
+        let allows = wait_ns == 0
+            || egress == "lo"
+            || peer_allows((net_ns_id, mapped(to)), wait_ns, monotonic_ns());
+        if allows {
+            consume(net_ns_id);
+        } else {
+            NETS.of_mut(net_ns_id).lock().refused.1 += 1;
+        }
+        allows
+    }
+}
+
+/// `::ffff:a.b.c.d`, which no packet of IPv6 is for.
+fn mapped(addr: [u8; 4]) -> [u8; 16] {
+    let mut mapped = [0; 16];
+    mapped[10..12].fill(0xff);
+    mapped[12..].copy_from_slice(&addr);
+    mapped
+}
+
+/// `ip_error`: whether `sender`, whose packet has no route here, may hear of that. Each time
+/// costs it `net.ipv4.route.error_cost` of the time that it has saved, which is
+/// `error_burst` at most and the same as that of its other errors ([`Limited::allows`]).
+pub(crate) fn may_hear_of_no_route(net_ns_id: u64, sender: [u8; 4]) -> bool {
+    // As an `unsigned long`, what is below 0 is more than any time.
+    let ns = |key| {
+        u64::try_from(route4::get(key)).map_or(u64::MAX, |ms: u64| ms.saturating_mul(1_000_000))
+    };
+    let (cost, burst) = (ns(Key::ErrorCost), ns(Key::ErrorBurst));
+    peer_pays((net_ns_id, mapped(sender)), cost, burst, monotonic_ns())
+}
+
+/// `OutRateLimitGlobal` and `OutRateLimitHost` of `/proc/net/snmp`.
+pub fn refused_in(net_ns_id: u64) -> (u64, u64) {
+    NETS.of(net_ns_id).lock().refused
 }
 
 /// Namespace `net_ns_id` ended.
 pub(crate) fn remove_namespace(net_ns_id: u64) {
-    BUCKETS.remove(net_ns_id);
-    PEERS.lock().retain(|(ns, _), _| *ns != net_ns_id);
+    NETS.remove(net_ns_id);
 }
 
 /// No message has been sent yet, in any namespace and to anybody.
 #[doc(hidden)]
 pub fn __reset_for_test() {
-    PEERS.lock().clear();
-    BUCKETS.for_each(|bucket| *bucket = Bucket::default());
+    crate::ipv6::icmp_limit::__reset_for_test();
+    NETS.for_each(|net| net.bucket = Bucket::default());
 }
 
-/// `icmp_global_allow`, `icmp_global_consume`: a burst at once, then what the time since the
-/// last look earns, looked at 50 times in a second at the most.
+/// `icmp_global_allow`, `icmp_global_consume`: a burst at once, then what the time since
+/// the last look earns, looked at 50 times in a second at the most.
 #[cfg(any(test, feature = "kernel-test"))]
 fn messages_are_earned_with_time() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
@@ -150,64 +181,136 @@ fn messages_are_earned_with_time() -> narf_kernel_test::TestResult {
     let mut bucket = Bucket::default();
     // One token for each message.
     let burst = |bucket: &mut Bucket, now_ns| {
-        (0..2 * PER_SECOND)
+        (0..100)
             .take_while(|_| {
-                let allows = bucket.allows(now_ns);
+                let allows = bucket.allows(1000, 50, now_ns);
                 if allows {
                     bucket.consume(1);
                 }
                 allows
             })
-            .count() as i64
+            .count()
     };
-    if burst(&mut bucket, start) != AT_ONCE {
+    if burst(&mut bucket, start) != 50 {
         return TestResult::Fail("a burst is not icmp_msgs_burst messages");
     }
     if burst(&mut bucket, start + SECOND_NS / 100) != 0 {
         return TestResult::Fail("messages were earned in less than 20 ms");
     }
-    if burst(&mut bucket, start + SECOND_NS / 25) != 400 {
-        return TestResult::Fail("40 ms did not earn 400 messages of 10000 in a second");
+    if burst(&mut bucket, start + SECOND_NS / 25) != 40 {
+        return TestResult::Fail("40 ms did not earn 40 messages of 1000 in a second");
     }
-    if burst(&mut bucket, start + 90 * SECOND_NS) != AT_ONCE {
+    if burst(&mut bucket, start + 90 * SECOND_NS) != 50 {
         return TestResult::Fail("a long time earns more than icmp_msgs_burst");
+    }
+    if bucket.allows(0, 50, start + 200 * SECOND_NS) {
+        return TestResult::Fail("icmp_msgs_per_sec 0 lets a message go");
+    }
+    bucket.credit = 1;
+    bucket.consume(2);
+    if bucket.credit != -1 {
+        return TestResult::Fail("what goes beyond the limit is not made up for");
     }
     TestResult::Pass
 }
 #[cfg(any(test, feature = "kernel-test"))]
 narf_kernel_test::kernel_test_in!("net/icmp_limit", messages_are_earned_with_time);
 
-/// `inet_peer_xrlim_allow`, `icmpv4_mask_allow`: a destination gets six errors at once and then
-/// one for each `icmp_ratelimit`, whatever another one gets. A Redirect, an extended echo reply
-/// and Fragmentation Needed are not limited.
+/// `icmpv4_global_allow`, `icmpv4_xrlim_allow`: a destination gets six errors at once and then
+/// one for each `icmp_ratelimit`. Types that `icmp_ratemask` does not name are not limited, nor
+/// is Fragmentation Needed or what is about a packet out of `lo`.
 #[cfg(any(test, feature = "kernel-test"))]
 fn a_destination_gets_six_errors_of_ipv4() -> narf_kernel_test::TestResult {
     use narf_kernel_test::TestResult;
     const NET: u64 = 0x7636_00b2;
-    let start = 100 * SECOND_NS;
-    let sent = |to, now_ns| {
+    let sent = |kind, code, of_lo, to| {
         (0..9)
-            .filter(|_| peer_allows(NET, to, SECOND_NS, now_ns))
+            .filter(|_| {
+                let limited = allows(NET, kind, code, of_lo);
+                limited.is_some_and(|limited| limited.allows(NET, to, "eth0"))
+            })
             .count()
     };
-    let (one, other) = ([10, 0, 0, 1], [10, 0, 0, 2]);
-    let at_once = (sent(one, start), sent(other, start));
-    let next = sent(one, start + SECOND_NS);
-    let much_later = sent(one, start + 90 * SECOND_NS);
-    let free = [(5, 1), (43, 0), (3, 4)]
-        .iter()
-        .all(|(kind, code)| (0..9).all(|_| allows(NET, *kind, *code, one)));
-    remove_namespace(NET);
-    if at_once != (6, 6) {
-        return TestResult::Fail("a destination does not get six errors and no more");
+    let run = || {
+        // No time passes for a token of an hour.
+        sysctl::set(NET, NetKey::IcmpRatelimit, 3_600_000);
+        if sent(11, 0, false, [10, 0, 0, 1]) != 6 || sent(11, 0, false, [10, 0, 0, 2]) != 6 {
+            return Err("a destination does not get six errors and no more");
+        }
+        if refused_in(NET) != (0, 6) {
+            return Err("errors that a destination has had enough of are not counted");
+        }
+        // A Redirect, an extended echo reply, Fragmentation Needed.
+        for (kind, code) in [(5, 1), (43, 0), (3, 4)] {
+            if sent(kind, code, false, [10, 0, 0, 1]) != 9 {
+                return Err("a message is limited that is to go");
+            }
+        }
+        if sent(11, 0, true, [10, 0, 0, 1]) != 9 {
+            return Err("an error about a packet out of lo is limited");
+        }
+        sysctl::set(NET, NetKey::IcmpRatemask, 1 << 5);
+        if sent(5, 1, false, [10, 0, 0, 1]) != 0 || sent(11, 0, false, [10, 0, 0, 1]) != 9 {
+            return Err("icmp_ratemask does not say which messages are limited");
+        }
+        NETS.of_mut(NET).lock().bucket = Bucket::default();
+        sysctl::set(NET, NetKey::IcmpMsgsPerSec, 0);
+        if sent(5, 1, false, [10, 0, 0, 3]) != 0 || refused_in(NET).0 != 9 {
+            return Err("icmp_msgs_per_sec 0 lets a message go, or does not count it");
+        }
+        Ok(())
+    };
+    crate::create_network_namespace(NET);
+    let outcome = run();
+    crate::release_network_namespace(NET);
+    match outcome {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
     }
-    if (next, much_later) != (1, 6) {
-        return TestResult::Fail("time does not earn an error for each icmp_ratelimit");
-    }
-    if !free {
-        return TestResult::Fail("a message is limited that is to go");
-    }
-    TestResult::Pass
 }
 #[cfg(any(test, feature = "kernel-test"))]
 narf_kernel_test::kernel_test_in!("net/icmp_limit", a_destination_gets_six_errors_of_ipv4);
+
+/// `ip_error`: a sender hears `error_burst / error_cost` times at once that there is no route,
+/// whatever another one hears, and nothing if that costs more than it can save.
+#[cfg(any(test, feature = "kernel-test"))]
+fn a_sender_hears_five_times_of_no_route() -> narf_kernel_test::TestResult {
+    use narf_kernel_test::TestResult;
+    const NET: u64 = 0x7636_00b3;
+    let heard = |last| {
+        (0..9)
+            .filter(|_| may_hear_of_no_route(NET, [10, 0, 1, last]))
+            .count()
+    };
+    let run = || {
+        // As on Linux, but that no time passes for one more: minutes in place of seconds.
+        let _ = route4::write(Key::ErrorCost, 360_000);
+        let _ = route4::write(Key::ErrorBurst, 1_800_000);
+        if heard(1) != 5 || heard(2) != 5 || heard(1) != 0 {
+            return Err("a sender does not hear five times that there is no route");
+        }
+        let _ = route4::write(Key::ErrorBurst, 720_000);
+        if heard(3) != 2 {
+            return Err("error_burst does not say how many a sender hears at once");
+        }
+        let _ = route4::write(Key::ErrorCost, 720_001);
+        if heard(4) != 0 {
+            return Err("a sender hears what costs more than it can save");
+        }
+        let _ = route4::write(Key::ErrorCost, 0);
+        if heard(1) != 9 {
+            return Err("error_cost 0 is a limit");
+        }
+        Ok(())
+    };
+    crate::create_network_namespace(NET);
+    let outcome = run();
+    route4::__reset_for_test();
+    crate::release_network_namespace(NET);
+    match outcome {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+#[cfg(any(test, feature = "kernel-test"))]
+narf_kernel_test::kernel_test_in!("net/icmp_limit", a_sender_hears_five_times_of_no_route);

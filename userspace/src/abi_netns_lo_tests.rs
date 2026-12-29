@@ -626,13 +626,13 @@ fn smoke_abi_netns_ifconfig_ipv4() -> TestResult {
             expect(
                 request(SIOCSIFADDR, new).is_ok()
                     && request(SIOCGIFADDR, [0; 4]) == Ok(new)
-                    && narf_net::iface::get_addrs(&dev)
-                        == [
-                            (narf_net::ipv4::Ipv4Addr(new), 24),
-                            (narf_net::ipv4::Ipv4Addr(second), 25),
-                        ],
-                "replacement changed a secondary or left the old binding",
+                    && narf_net::iface::get_addrs(&dev) == [(narf_net::ipv4::Ipv4Addr(new), 24)],
+                "the secondary address did not go with the primary one",
             )?;
+            use narf_lib::sysctl::ipv4_conf::{set_device, Key};
+            set_device(&dev, Key::PromoteSecondaries, 1);
+            let second = [192, 0, 2, 10];
+            narf_net::iface::add_addr(&dev, second, 24);
             expect(
                 request(SIOCSIFADDR, [0; 4]).is_ok() && request(SIOCGIFADDR, [0; 4]) == Ok(second),
                 "clearing did not promote the secondary",

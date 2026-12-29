@@ -1838,7 +1838,7 @@ fn enter_loss(t: &mut Tcb) {
 /// with it, and no timeout is counted.
 pub(crate) fn simple_retransmit(t: &mut Tcb, mss: u32) -> bool {
     let old = t.cong.mss;
-    t.cong.shrink_mss(mss.min(old));
+    t.cong.scale_mss(mss.min(old));
     let new = t.cong.mss;
     t.loss.prior_cwnd = rescale_window(t.loss.prior_cwnd, old, new);
     t.loss.prior_ssthresh = rescale_window(t.loss.prior_ssthresh, old, new);
@@ -2280,6 +2280,7 @@ pub(crate) fn syn_acked(t: &mut Tcb, tsecr: Option<u32>) {
     // back to its initial default."
     t.cong.ssthresh = INFINITE_SSTHRESH;
     super::metrics::init(t);
+    t.neigh.confirm();
     super::mtu_probe::begin(t);
     let segs = segs.min(t.cong.cwnd_clamp);
     t.cong.cwnd = t.cong.mss.min(path_mss(t)).saturating_mul(segs);

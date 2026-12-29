@@ -1457,6 +1457,7 @@ pub enum InstallFdError { NoDescriptor /* EMFILE */, Report(FsError) }
 
 // IoctlContext additions (defaults: None / Err / false):
 fn fsuid(&self) -> Option<u32>;  // current_fsuid(): fscrypt v2 key claims
+fn in_compat_syscall(&self) -> bool; // the arguments have the 32-bit layout
 fn want_write(&self) -> Result<(), FsError>; // mnt_want_write_file: ReadOnly
                                  // where the descriptor's mount is (default: Ok)
 fn euid(&self) -> Option<u32>;   // current_euid()
@@ -1626,6 +1627,9 @@ device work that was given up on: a GPU job that hung its ring, and one
 abandoned behind such a job or submitted on a context that caused a hang.
 `poll_readiness_at` defaults to `poll_readiness`; offset-sensitive device
 descriptions such as `/dev/kmsg` override it so EOF is not reported readable.
+`poll_readiness_for(offset, interest)` defaults to `poll_readiness_at`; a file
+whose answer depends on what the caller asks for (`poll_requested_events`), such
+as a video node, overrides it, and wrappers forward it.
 `llseek(offset, whence) -> Option<Result<u64, i64>>` defaults to `None`
 (generic byte-position `lseek`); a device whose position is not a byte offset
 returns `Some` and fully answers `lseek(2)` after the `SEEK_MAX` check — today
@@ -5344,9 +5348,14 @@ when a lookup finds it.
 The raw IPv4 and IPv6 tables enumerate raw IP sockets with their creator UID,
 inode and IP protocol in the local port column. The multicast tables show
 interface indices, group addresses and device membership counts for the
-selected namespace, including implicit all-hosts and all-nodes groups, and in `igmp6`
-the solicited-node groups of the addresses and those of all routers. `mcfilter6` has its
-heading alone.
+selected namespace, including implicit all-hosts and all-nodes groups. `igmp6` lists
+those of each device from the newest on, the solicited-node groups of the addresses and
+those of all routers among them, with their `MAF_*` flags and the time until the next
+report; `mcfilter6` has the sources that sockets want or exclude there, and `anycast6`
+the anycast addresses with their users (`install_ipv6_groups`). `igmp` and `mcfilter`
+are the like for IPv4, with the version of IGMP that each device speaks
+(`install_ipv4_groups`). `/proc/sys/net/ipv4/igmp_link_local_mcast_reports`,
+`igmp_max_memberships`, `igmp_max_msf` and `igmp_qrv` belong to the namespace.
 
 `/proc/net/tcp` rows follow Linux `get_tcp4_sock` column order through the
 congestion-window and slow-start-threshold tail, and `/proc/net/tcp6` rows are the
@@ -5383,7 +5392,8 @@ does not count. It consumes the namespace-scoped SNMP snapshot and leaves unavai
 extended statistics at zero. `/proc/net/snmp6` and `/proc/net/dev_snmp6/<dev>` use
 Linux's one-counter-per-line format; `procfs::net::install_snmp6(fn(ns,
 Option<device>) -> String)` installs what they show. A program sees in `dev_snmp6` the
-devices of its network namespace, by their names there.
+devices of its network namespace, by their names there. `/proc/net/ip6_flowlabel` lists
+the flow labels that programs hold in the namespace.
 The supported surface and known partial projections are tracked in
 `filesystem/PROCFS_LINUX_COMPAT_AUDIT.md`.
 
@@ -5672,27 +5682,33 @@ coverage are recorded in
 
 ### 3.12a Network sysctls
 
-`procfs::sys_net` serves `/proc/sys/net`. The keys below `conf/<device>/` are a
-device's, and those that the socket layer registers for itself
+`procfs::sys_net` serves `/proc/sys/net`. Those that the socket layer registers for itself
 (`rps_default_mask`, `somaxconn`, `optmem_max`, `txrehash`, `txq_reselection_ms`,
 `tstamp_allow_data` and `bypass_prot_mem` of `net/core`, `net/unix/max_dgram_qlen`,
 `net/ipv4/ping_group_range`,
 `net/ipv4/tcp_*` but `tcp_mem` and `tcp_max_orphans`,
-`ip_default_ttl`, `ip_no_pmtu_disc`, `route/min_pmtu` and `route/mtu_expires` of `net/ipv4`,
-`bindv6only`, `auto_flowlabels`, `flowlabel_state_ranges` and `flowlabel_reflect` of `net/ipv6`,
-`net/vsock/child_ns_mode`) are its reader's network
-namespace's; the others hold for the machine, where Linux has them once for each
-network namespace. `net/ipv6/conf` is that of the namespace whose task opens a file:
-its `all`, `default` and `lo` too, which a new namespace starts with as
-`net/core/devconf_inherit_init_net` says, and which its root may write
-(`narf_lib::sysctl::ipv6`). Of the rest the initial namespace may write everything,
-another one the keys of its own devices (`lo`'s are shared). Any other write is `EPERM`, and one to a
+`ip_default_ttl`, `ip_no_pmtu_disc` and `route/{min_pmtu,mtu_expires,min_adv_mss}` of `net/ipv4`,
+`net/ipv6/bindv6only`, `net/vsock/child_ns_mode`) are its reader's network
+namespace's. `net/ipv4/conf`, `net/ipv4/neigh`, `net/ipv4/ip_forward`, `net/ipv4/{igmp,icmp}_*`,
+`net/ipv4/fwmark_reflect`, `net/ipv4/route/flush` and `net/ipv6` are those of the
+namespace whose task opens a file, and its root may write them: `conf`
+(`narf_lib::sysctl::{ipv4_conf, ipv6}`) with `all`, `default` and `lo`, which a new
+namespace starts with as `net/core/devconf_inherit_init_net` says, `ipv4/neigh` and
+`ipv6/neigh` (`narf_lib::sysctl::{neigh4, neigh6}`), whose `default`, with `gc_*`, starts
+with that of the initial one unless `net/core/neigh_inherit_init_net` is 0, and the values
+of the namespace (`narf_lib::sysctl::ipv6_net`), of which those of `ipv6/route` are for
+namespaces of the host's users. The others hold for the machine, where Linux has them
+once for each network namespace, and only the initial namespace writes them. Any other
+write is `EPERM`, and one to a
 device that is gone is `ENOENT`; reads are not restricted. `conf` has the
 directories of the devices of the reader's namespace, `all`, `default` and `lo`
 only: `install_device_names(DeviceNames { net, key, shown })` tells the namespace of a
 device, its key from its name, and its name from its key. A
 device's file in `/proc/net/bonding`, `/proc/net/vlan` and `/proc/net/dev_snmp6` is in that of its
 namespace only (`ProcFile::net_ns_id`).
+The numbers of `net/ipv4/conf` and `net/ipv6` are read as `proc_get_long` reads them, in
+base 16 or 8 too, up to white space; a time in seconds has to fit an int in jiffies (HZ
+1000).
 
 All that is below `/proc/sys/net` belongs to root of the user namespace that owns the
 reader's network namespace, and `CAP_NET_ADMIN` over that one gives the owner's mode
@@ -5702,9 +5718,9 @@ those of its group, by the effective ids (`test_perm`,
 `procfs::sys::install_callers_bits`); no `CAP_DAC_OVERRIDE` counts.
 `FileOps::permission` answers open(2) and access(2) so in place of the mode
 (`EACCES`), and each read and write asks again of whoever calls (`EPERM`, `ENOENT`
-once the namespace has ended). A key that holds for the machine stays with the
-network namespace that it was opened in, and so does a device's, which is `ENOENT`
-once the device is in another. `chmod` and `chown` of a sysctl are `EPERM`.
+once the namespace has ended). A key stays with the network namespace
+that it was opened in, whether it is that one's or holds for the machine, and a device's
+is `ENOENT` once the device is in another. `chmod` and `chown` of a sysctl are `EPERM`.
 
 ### 3.13 Pid sysctls
 

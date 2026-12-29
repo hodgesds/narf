@@ -247,6 +247,16 @@ pub(crate) fn is_headerless(name: &str) -> bool {
 pub(crate) fn setup_headerless(name: &str, flags: u32) {
     setup_as(name, flags);
     let _ = with_features(name, |entry| entry.dev_flags.headerless = true);
+    retyped(name);
+}
+
+/// The device `name` is of another type than before, and so are the hardware addresses
+/// of its multicast groups.
+fn retyped(name: &str) {
+    if let Some(net_ns_id) = net_ns_of(name) {
+        crate::igmp::retyped(net_ns_id, name);
+        crate::ipv6::mcast::retyped(net_ns_id, name);
+    }
 }
 
 /// `bond_setup_by_slave`: the device `name` becomes one of the type `ARPHRD_NONE`, and
@@ -260,6 +270,7 @@ pub(crate) fn become_headerless(name: &str, below: &NetIfaceSnapshot) {
             set_own(entry, (entry.dev_flags.own() & !IFF_MULTICAST) | IFF_NOARP);
         }
     });
+    retyped(name);
 }
 
 /// `ether_setup` of a device that was of the type `ARPHRD_NONE`.
@@ -269,6 +280,7 @@ pub(crate) fn become_ethernet(name: &str) {
         entry.dev_flags.headerless = false;
         entry.mtu = 1500;
     });
+    retyped(name);
 }
 
 /// The setup of a device that has the flags of the device `below`, but for those
@@ -280,11 +292,9 @@ pub(crate) fn inherit(name: &str, below: &NetIfaceSnapshot) {
 /// `neigh_changeaddr`, which `arp_netdev_event` and `ndisc_netdev_event` call where
 /// `IFF_NOARP` changed: the device `name` has no neighbours any more, and what
 /// waited for one is dropped.
-fn forget_neighbours(name: &str) {
-    crate::arp_cache::remove_interface(name);
-    crate::tcp_stack::neigh_del_timers_on(name);
-    crate::ipv6::ndp::arp_flag_changed(name);
-    crate::ipv6_stack::remove_interface(name);
+fn forget_neighbours(net_ns_id: u64, name: &str) {
+    crate::arp_cache::flush(name, false);
+    crate::ipv6::ndp::forget_neighbours(net_ns_id, name, true);
 }
 
 /// What a request asks of the flags of a device.
@@ -449,7 +459,7 @@ fn change_and_tell(admin: &AdminHandle, asked: LinkFlags, is_new: bool) -> Resul
         notice.call_notifiers();
     }
     if changes & IFF_NOARP != 0 {
-        forget_neighbours(name);
+        forget_neighbours(new.net_ns_id, name);
     }
     if new.flags & IFF_UP != 0 && changes & SETTABLE != 0 {
         if let Some(dev) = lookup(name) {
