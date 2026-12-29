@@ -11916,7 +11916,9 @@ fn smoke_uvc_requests_have_a_time_limit() -> TestResult {
     };
     let node = crate::uvc::UVC_DEVICES.lock()[idx].video_node;
     let streaming = crate::uvc_params::request_timeout(0);
-    let limited = core::mem::take(&mut transport.state.lock().limited);
+    let mut limited = core::mem::take(&mut transport.state.lock().limited);
+    // The standard requests have no selector.
+    limited.retain(|(_, selector, _)| *selector != 0);
     let (streams, units): (Vec<_>, Vec<_>) = limited.iter().partition(|(unit, ..)| *unit == 0);
     if streams.is_empty() || streams.iter().any(|(.., limit)| *limit != streaming) {
         return TestResult::Fail("PROBE has the time that the parameter says");
@@ -11936,6 +11938,48 @@ fn smoke_uvc_requests_have_a_time_limit() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/usb/uvc", smoke_uvc_requests_have_a_time_limit);
+
+/// `usb_set_configuration`, `usb_set_interface` and `usb_clear_halt`: a camera has five
+/// seconds for each, whatever `timeout` says of its streams.
+fn smoke_uvc_standard_requests_have_a_time_limit() -> TestResult {
+    // The same camera with its streaming endpoint in setting 0, the only one.
+    let whole = uvc_fixture_config_blob_bulk_only();
+    let mut single = whole.clone();
+    let second = single.windows(4).position(|bytes| bytes == [9, 4, 1, 1]);
+    let Some(second) = second else {
+        return TestResult::Fail("the camera should have a second setting");
+    };
+    single.drain(second..second + 9);
+    let total = (single.len() as u16).to_le_bytes();
+    single[2..4].copy_from_slice(&total);
+    // The configuration and setting 0 at first. Then the setting that streams and setting
+    // 0 again, or the end of a halt.
+    for (blob, expected) in [(&whole, 4), (&single, 3)] {
+        let (transport, _, dev, ctx, events) = match uvc_fixture_bound_with_blob(false, false, blob)
+        {
+            Ok(bound) => bound,
+            Err(error) => return TestResult::Fail(error),
+        };
+        let streamed = fixture_streamon(&dev, &events, &ctx) == Ok(0)
+            && fixture_streamoff(&dev, &events, &ctx) == Ok(0);
+        let limited = core::mem::take(&mut transport.state.lock().limited);
+        narf_drivers_video::devfs_bridge::__reset_for_test();
+        crate::uvc::__reset_uvc_for_test();
+        if !streamed {
+            return TestResult::Fail("the camera should stream");
+        }
+        let standard = limited.iter().filter(|(_, selector, _)| *selector == 0);
+        let limits: Vec<u32> = standard.map(|(.., limit)| *limit).collect();
+        if limits.len() < expected || limits.iter().any(|limit| *limit != 5_000) {
+            return TestResult::Fail("each standard request has five seconds");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/uvc",
+    smoke_uvc_standard_requests_have_a_time_limit
+);
 
 /// Menu and boolean controls and the frame rate, end to end against the
 /// modelled camera: auto exposure is read through GET_RES (no GET_MIN/MAX,

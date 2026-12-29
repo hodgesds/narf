@@ -1481,19 +1481,15 @@ pub async fn bind_cameras_with_transport<T: UvcTransport>(
         return Err(UvcError::NotVideo);
     }
     let cfg_value = if cfg.len() >= 9 { cfg[5] } else { 1 };
-    let nothing = [0u8; 0];
-    if transport
-        .control_out(
-            slot_id,
-            0x00,
-            crate::hid::STD_REQ_SET_CONFIGURATION,
-            cfg_value as u16,
-            0,
-            &nothing,
-        )
-        .await
-        .is_err()
-    {
+    let request = ControlRequest {
+        bm_request_type: 0x00,
+        b_request: crate::hid::STD_REQ_SET_CONFIGURATION,
+        w_value: u16::from(cfg_value),
+        w_index: 0,
+    };
+    let limit = crate::control::SET_TIMEOUT_MS;
+    let configured = transport.control_out_within(slot_id, request, &[], limit);
+    if configured.await.is_err() {
         return Err(UvcError::SetConfigFailed);
     }
     let (known, d4xx, ids, bcd_usb) = known_camera(transport, slot_id).await;
@@ -1888,20 +1884,18 @@ async fn select_alternate_setting<T: UvcTransport>(
     interface: u8,
     setting: u8,
 ) -> Result<(), UvcError> {
-    transport
-        .control_out(
-            slot_id,
-            crate::control::RT_DIR_OUT
-                | crate::control::RT_TYPE_STANDARD
-                | crate::control::RT_RECIP_INTERFACE,
-            crate::control::REQ_SET_INTERFACE,
-            u16::from(setting),
-            u16::from(interface),
-            &[],
-        )
-        .await
-        .map(|_| ())
-        .map_err(|_| UvcError::SetInterfaceFailed)
+    let request = ControlRequest {
+        bm_request_type: crate::control::RT_DIR_OUT
+            | crate::control::RT_TYPE_STANDARD
+            | crate::control::RT_RECIP_INTERFACE,
+        b_request: crate::control::REQ_SET_INTERFACE,
+        w_value: u16::from(setting),
+        w_index: u16::from(interface),
+    };
+    let limit = crate::control::SET_TIMEOUT_MS;
+    let selected = transport.control_out_within(slot_id, request, &[], limit);
+    let selected = selected.await.map(|_| ());
+    selected.map_err(|_| UvcError::SetInterfaceFailed)
 }
 
 /// Choose the least-bandwidth isoch alternate that can carry the
@@ -2150,17 +2144,16 @@ pub async fn deactivate_video_stream_with<T: UvcTransport>(
     }
     // Nothing says how a camera with one setting learns that its stream has
     // ended. Windows clears the halt of the endpoint, and Linux with it.
-    let address = u16::from(endpoint.endpoint_address);
-    let cleared = transport.control_out(
-        slot_id,
-        crate::control::RT_DIR_OUT
+    let request = ControlRequest {
+        bm_request_type: crate::control::RT_DIR_OUT
             | crate::control::RT_TYPE_STANDARD
             | crate::control::RT_RECIP_ENDPOINT,
-        crate::control::REQ_CLEAR_FEATURE,
-        crate::control::FEATURE_ENDPOINT_HALT,
-        address,
-        &[],
-    );
+        b_request: crate::control::REQ_CLEAR_FEATURE,
+        w_value: crate::control::FEATURE_ENDPOINT_HALT,
+        w_index: u16::from(endpoint.endpoint_address),
+    };
+    let limit = crate::control::SET_TIMEOUT_MS;
+    let cleared = transport.control_out_within(slot_id, request, &[], limit);
     let _ = cleared.await;
     Ok(())
 }

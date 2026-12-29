@@ -666,8 +666,11 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   the event too, at a controller without an interrupt). The class requests of
   both camera drivers are of this kind, five seconds for the controls of a
   unit (`UVC_CTRL_CONTROL_TIMEOUT`), and what the parameter `timeout` of
-  uvcvideo says for PROBE and COMMIT (`uvc_timeout_param`). A module names
-  its limit with `narf_usb_control_msg`.
+  uvcvideo says for PROBE and COMMIT (`uvc_timeout_param`). The requests that
+  choose a configuration or a setting of a camera, or end the halt of its
+  endpoint, have five seconds as well, and so has every setting that a module
+  chooses with `narf_usb_set_interface` (`control::SET_TIMEOUT_MS`,
+  `USB_CTRL_SET_TIMEOUT`). A module names its limit with `narf_usb_control_msg`.
 - A control stage timeout (`CmdTimeout`) cancels the still-published TD
   before it is reported: under the slot's configuration claim the EP0 owner
   quarantines every DCI 1 Transfer Event for the slot, then Stop Endpoint

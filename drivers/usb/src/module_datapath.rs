@@ -559,12 +559,13 @@ async fn set_interface_task(
             .push((iface, alt, new.iter().map(|ep| ep.ep_addr).collect()));
     }
     match device
-        .control_out(
+        .control_out_within(
             RT_STD_TO_INTERFACE,
             STD_REQ_SET_INTERFACE,
             u16::from(alt),
             u16::from(iface),
             &[],
+            crate::control::SET_TIMEOUT_MS,
         )
         .await
     {
