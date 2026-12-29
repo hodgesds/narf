@@ -5679,14 +5679,14 @@ fn smoke_ext2_rename_whiteout() -> TestResult {
         return TestResult::Fail("mount failed");
     };
     let root = volume.root();
-    if !poll_once(root.mkdir("sub")).is_some_and(|made| made.is_ok()) {
+    if poll_once(root.mkdir("sub")).is_none_or(|made| made.is_err()) {
         return TestResult::Fail("mkdir failed");
     }
     let Some(Ok(sub)) = poll_once(root.lookup_dir_async("sub")) else {
         return TestResult::Fail("lookup of the other directory failed");
     };
     for name in ["one", "two", "three"] {
-        if !poll_once(root.create(name)).is_some_and(|made| made.is_ok()) {
+        if poll_once(root.create(name)).is_none_or(|made| made.is_err()) {
             return TestResult::Fail("create failed");
         }
     }
@@ -5735,7 +5735,7 @@ fn smoke_ext2_rename_whiteout() -> TestResult {
     }
     // A new file takes the place of a whiteout that is removed.
     if poll_once(root.unlink("one")) != Some(Ok(()))
-        || !poll_once(root.create("one")).is_some_and(|made| made.is_ok())
+        || poll_once(root.create("one")).is_none_or(|made| made.is_err())
     {
         return TestResult::Fail("a whiteout could not be removed");
     }

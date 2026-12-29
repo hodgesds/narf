@@ -3780,7 +3780,7 @@ fn dev_rename_flags() -> Result<(), &'static str> {
         return Err("nested mkdir failed");
     };
     for (dir, name) in [(&one, "a"), (&one, "b"), (&two, "c")] {
-        if !poll_once_devfs(dir.symlink(name, name)).is_some_and(|made| made.is_ok()) {
+        if poll_once_devfs(dir.symlink(name, name)).is_none_or(|made| made.is_err()) {
             return Err("symlink failed");
         }
     }
