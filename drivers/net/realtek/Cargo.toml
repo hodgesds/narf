@@ -26,7 +26,7 @@ rtl8125-module-only = []
 rtl8127-module-only = []
 builtin = [
     "dep:narf-drivers-net-core", "dep:narf-arch", "dep:narf-bus",
-    "dep:narf-capabilities", "dep:narf-console", "dep:narf-driver-runtime",
+    "dep:narf-capabilities", "dep:narf-clk", "dep:narf-console", "dep:narf-driver-runtime",
     "dep:narf-drivers", "dep:narf-firmware", "dep:narf-interrupts",
     "dep:narf-io", "dep:narf-ipc", "dep:narf-kernel-test", "dep:narf-lib",
     "dep:narf-memory", "dep:narf-net", "dep:narf-power", "dep:narf-scheduler", "dep:narf-time",
@@ -40,6 +40,7 @@ narf-drivers-net-core = { path = "../core", optional = true }
 narf-arch         = { path = "../../../arch", optional = true }
 narf-bus          = { path = "../../../bus", optional = true }
 narf-capabilities = { path = "../../../capabilities", optional = true }
+narf-clk          = { path = "../../../clk", optional = true }
 narf-console      = { path = "../../../console", optional = true }
 narf-driver-runtime = { path = "../../runtime", optional = true, default-features = false, features = ["kernel"] }
 narf-drivers      = { path = "../..", optional = true }

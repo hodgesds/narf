@@ -67,6 +67,7 @@ use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
 use alloc::sync::Arc;
 
 use crate::features::RegFile as _;
+use narf_clk::Clock;
 use narf_ipc::{channel, Consumer, Producer};
 use narf_net::iface::STACK_REGISTERS_MC_GROUPS;
 use narf_net::{Frame, TxMeta, RX_RING_N, TX_RING_N};
@@ -501,6 +502,8 @@ pub struct RtlNic {
     /// `tp->aspm_manageable`: the OS disabled link L1 (or the vendor
     /// flagged ASPM safe), so chip-side ASPM may be enabled.
     aspm_manageable: AtomicBool,
+    /// `tp->clk`: the clock that some boards give the chip from outside.
+    clk: IrqSafeSpinLock<Option<Clock>>,
     /// The receive filter `rtl_set_rx_mode` programs.
     rx_mode: IrqSafeSpinLock<crate::rtl8168::mac::RxMode>,
     /// Set once the asynchronous open (`rtl8169_up`) has completed.
@@ -717,6 +720,7 @@ impl RtlNic {
             dash_type,
             dash_enabled,
             aspm_manageable: AtomicBool::new(aspm_manageable),
+            clk: IrqSafeSpinLock::new(None),
             rx_mode: IrqSafeSpinLock::new(default_rx_mode(ver)),
             up: AtomicBool::new(false),
             counters_inited: AtomicBool::new(false),
@@ -1943,8 +1947,17 @@ impl RtlNic {
             let _stopped = self.poll_gate.stop();
             run_sync(self.down());
         }
+        if let Some(clk) = self.clk_of_sleep() {
+            clk.disable_unprepare();
+        }
         crate::publish::publish_link(self.ifname(), crate::publish::LinkSample::DOWN);
         Ok(())
+    }
+
+    /// The outside clock, if it stops in a sleep: a chip that may wake the
+    /// system needs it.
+    fn clk_of_sleep(&self) -> Option<Clock> {
+        self.clk.lock().clone().filter(|_| self.wol_opts().0 == 0)
     }
 
     /// System resume (Linux `rtl8169_resume`, r8169_main.c:5207):
@@ -1956,6 +1969,9 @@ impl RtlNic {
     pub fn resume(&self) -> Result<(), NicError> {
         if !self.suspended.load(Ordering::Acquire) {
             return Ok(());
+        }
+        if let Some(clk) = self.clk_of_sleep() {
+            let _ = clk.prepare_enable();
         }
         let _stopped = self.poll_gate.stop();
         let ver = self.ver();
@@ -2125,6 +2141,28 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
     if CONTROLLERS.lock().iter().any(|c| c.addr == device.addr) {
         return Ok(());
     }
+    // "Get the *optional* external "ether_clk" used on some boards". The chip
+    // needs it before the first access.
+    let clk = narf_clk::lookup_named("ether_clk").ok();
+    if clk
+        .as_ref()
+        .is_some_and(|clk| clk.prepare_enable().is_err())
+    {
+        return Err(narf_bus::ProbeError::BadDevice);
+    }
+    let result = probe_clocked(device, cap, clk.clone());
+    if let (Err(_), Some(clk)) = (&result, clk) {
+        clk.disable_unprepare();
+    }
+    result
+}
+
+/// [`probe`], once `clk` runs.
+fn probe_clocked(
+    device: BusDevice,
+    cap: Cap<BusDeviceCap, Write>,
+    clk: Option<Clock>,
+) -> Result<(), narf_bus::ProbeError> {
     narf_bus::pci::prepare_memory_probe(&cap, &device)
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
     // MEM_SPACE to map BAR2; INTX_DISABLE silences the legacy line.
@@ -2148,6 +2186,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
             return Err(narf_bus::ProbeError::BadDevice);
         }
     };
+    *dev.clk.lock() = clk;
 
     // Retain before any ring DMA address reaches the device; the
     // index is this instance's send-path cookie (see `CONTROLLERS`).
@@ -3307,6 +3346,7 @@ mod tests {
                 dash_type: crate::rtl8168::mac::DashType::None,
                 dash_enabled: false,
                 aspm_manageable: AtomicBool::new(false),
+                clk: IrqSafeSpinLock::new(None),
                 rx_mode: IrqSafeSpinLock::new(super::default_rx_mode(17)),
                 up: AtomicBool::new(true),
                 counters_inited: AtomicBool::new(false),
@@ -3595,13 +3635,18 @@ mod tests {
     fn smoke_r8169_suspend_resume_reprograms() -> TestResult {
         let fixture = TxTimeoutFixture::new();
         let d = &fixture.device;
+        // The clock from outside, which the probe turned on.
+        let rate = alloc::sync::Arc::new(narf_clk::FixedClock::new(25_000_000));
+        let clk = narf_clk::Clock::from_provider(rate, alloc::vec::Vec::new());
+        let _ = clk.prepare_enable();
+        *d.clk.lock() = Some(clk.clone());
         // A posted frame and an RX ring the chip owns.
         if d.transmit(&[0u8; 60], &TxMeta::plain()).is_err() {
             return TestResult::Fail("r8169 fixture post failed");
         }
         // Suspend = rtl8169_down: the datapath stops and the chip is
         // reset (cleanup); TX/RX are refused while suspended.
-        if d.suspend().is_err() || d.is_up() {
+        if d.suspend().is_err() || d.is_up() || clk.is_enabled() {
             return TestResult::Fail("r8169 suspend did not take the device down");
         }
         if d.transmit(&[0u8; 60], &TxMeta::plain()) != Err(super::NicError::Suspended) {
@@ -3621,7 +3666,7 @@ mod tests {
         }
         // Resume = rtl_init_rxcfg + rtl_rar_set + rtl8169_up: everything
         // is programmed again and the datapath comes back.
-        if d.resume().is_err() || !d.is_up() || d.tx_in_flight() != 0 {
+        if d.resume().is_err() || !d.is_up() || d.tx_in_flight() != 0 || !clk.is_enabled() {
             return TestResult::Fail("r8169 resume did not bring the device back up");
         }
         // SAFETY: as above.

@@ -415,3 +415,21 @@ fn smoke_clk_register_dt_fixed_clocks() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("clk", smoke_clk_register_dt_fixed_clocks);
+
+/// A clock without a devicetree is found by its name, and is one clock for all
+/// who ask.
+fn smoke_clk_named_lookup_shares_the_clock() -> TestResult {
+    let clock = Clock::from_provider(MockProvider::new(1), Vec::new());
+    const NAME: &str = "clk-test";
+    if lookup_named(NAME).err() != Some(ClockError::NotFound) {
+        return TestResult::Fail("a clock that nobody registered");
+    }
+    register_named(NAME, clock.clone());
+    let shared = lookup_named(NAME).is_ok_and(|found| found.prepare_enable().is_ok());
+    unregister_named(NAME);
+    if !shared || !clock.is_enabled() || lookup_named(NAME).is_ok() {
+        return TestResult::Fail("the name does not lead to the clock");
+    }
+    TestResult::Pass
+}
+kernel_test_in!("clk", smoke_clk_named_lookup_shares_the_clock);

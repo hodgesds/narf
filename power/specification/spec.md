@@ -1306,8 +1306,18 @@ sleep, which the firmware cannot (`lpss_iosf_enter_d3_state` and `_exit_d3_state
 went to sleep. The DMA controllers follow if the PMC (`pmc_atom_read`) says that no
 other device of the LPSS or the storage controllers runs. `exit_d3_state()`, before
 a device wakes, wakes them first. The I2C and SPI drivers do this, at run time and
-in a suspend-to-idle. `init()` maps the PMC and keeps the LPC clock and the GPIOs
-from ending S0ix (`pmc_hw_reg_setup`).
+in a suspend-to-idle.
+
+`pmc_atom` is that PMC (`drivers/platform/x86/pmc_atom.c`). At boot it keeps the LPC
+clock and the GPIOs from ending S0ix and registers the clocks that the chip gives to
+the board (`clk-pmc-atom.c`): `pmc_plt_clk_0` to `_5`, of which 3 is also `mclk` and
+4 `ether_clk`. What the firmware left on and no driver took stops at the end of the
+boot, unless the command line has `clk_ignore_unused` or the machine is one of
+`critclk_systems`. In `/sys/kernel/debug/pmc_atom/`, `dev_state` has the devices that
+sleep, `pss_state` the power islands that are off and `sleep_state` the time in each
+S0ix state. Before the CPUs wait in a suspend-to-idle, the log gets each device and
+clock that keeps the chip from S0i3. `system::power_off` uses `pmc_power_off` if the
+machine is still on after ACPI S5, or if the firmware has no S5.
 
 `can_reach_deepest_state()` says whether the hardware can reach its deepest state
 in this sleep: every CPU has such an idle state within the latency limit, and the graphics driver has said
