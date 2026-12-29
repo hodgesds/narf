@@ -410,9 +410,10 @@ pub trait RgbLed: Send + Sync {
     fn color(&self) -> (u8, u8, u8);
 }
 
-/// Each with the class device that shows it.
-static RGB_LEDS: SharedRegistryLock<Vec<(Arc<dyn RgbLed>, Arc<McClassDev>)>> =
-    SharedRegistryLock::new(Vec::new());
+/// An RGB LED and the class device that shows it.
+type ShownRgbLed = (Arc<dyn RgbLed>, Arc<McClassDev>);
+
+static RGB_LEDS: SharedRegistryLock<Vec<ShownRgbLed>> = SharedRegistryLock::new(Vec::new());
 
 const RGB_CHANNELS: [LedColor; 3] = [LedColor::Red, LedColor::Green, LedColor::Blue];
 
