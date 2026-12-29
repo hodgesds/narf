@@ -407,8 +407,11 @@ pub extern "C" fn _ap_start_rust(logical_id: u64) -> ! {
         narf_arch::halt_forever();
     }
 
-    // Linux `verify_cpu_asid_bits`: this CPU could take two address spaces for one.
-    if let Err(why) = narf_memory::aarch64::context::verify_cpu(logical_id as usize) {
+    // Linux `verify_cpu_asid_bits` and `verify_local_cpu_caps`: this CPU could take two
+    // address spaces for one, or run older instructions than the others wrote.
+    if let Err(why) = narf_memory::aarch64::context::verify_cpu(logical_id as usize)
+        .and_then(|()| narf_arch::aarch64::cache::record_current_cpu())
+    {
         let _ = writeln!(Writer, "  smp: AP {logical_id}: {why}");
         narf_arch::halt_forever();
     }

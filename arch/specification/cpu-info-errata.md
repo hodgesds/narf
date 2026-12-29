@@ -243,9 +243,12 @@ Implementer codes (Arm DDI 0487):
 Line-size-in-bytes = `4 << field`.
 
 `cache::common_ctr` joins the registers of two CPUs as Linux's `ftr_ctr` does: the
-smaller lines, IDC and DIC if both have them, VIPT if L1Ip differs. Every CPU adds its
-own before it runs a program (`el0_access::init_current_cpu`), and cache maintenance
-(`asm::flush_icache_range`, `asm::sync_icache_aliases`) goes by the result. For an
+smaller lines, IDC and DIC if both have them, VIPT if L1Ip differs. IDC counts as set
+for a CPU whose `CLIDR_EL1` has no level to clean to (`cache::effective_ctr`). Every CPU
+adds its own before it comes online (`cache::record_current_cpu`), and cache maintenance
+(`asm::flush_icache_range`, `asm::sync_icache_aliases`) goes by the result. Until the CPUs
+that are started at boot are online (`cache::settle_system_ctr`), it goes by neither IDC
+nor DIC. After that, a CPU that needs more than the others does not come online. For an
 aliasing (VIPT) instruction cache `sync_icache_aliases` invalidates all of it.
 
 ### 5.3 API

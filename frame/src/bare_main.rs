@@ -4389,6 +4389,7 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
                 let started = unsafe {
                     aarch64::smp::start_aps(psci.present, info.dtb_phys.map(|p| p.raw()))
                 };
+                narf_arch::aarch64::cache::settle_system_ctr();
                 let _ = writeln!(
                     console::Writer,
                     "  smp: started {} AP(s); {} CPU(s) online",

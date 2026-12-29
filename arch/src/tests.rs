@@ -5674,7 +5674,7 @@ kernel_test_in!("arch/cache", smoke_aarch_cache_caps);
 /// Cache maintenance does what the least capable CPU needs.
 #[cfg(target_arch = "aarch64")]
 fn smoke_aarch_common_ctr() -> TestResult {
-    use crate::aarch64::cache::{common_ctr, CTR_DIC, CTR_IDC};
+    use crate::aarch64::cache::{common_ctr, effective_ctr, record_current_cpu, CTR_DIC, CTR_IDC};
     const RES1: u64 = 1 << 31;
     const VIPT: u64 = 0b10 << 14;
     const PIPT: u64 = 0b11 << 14;
@@ -5690,6 +5690,18 @@ fn smoke_aarch_common_ctr() -> TestResult {
     let one_flag = big & !CTR_DIC;
     if common_ctr(big, one_flag) != one_flag {
         return TestResult::Fail("DIC holds only if every CPU has it");
+    }
+    // CLIDR_EL1: LoUIS, LoC and LoUU of a CPU with something to clean, and of two without.
+    let (levels, to_poc_only) = ((1 << 21) | (2 << 24) | (1 << 27), 2 << 24);
+    if effective_ctr(little, levels) != little
+        || effective_ctr(little, to_poc_only) != little | CTR_IDC
+        || effective_ctr(little, 0) != little | CTR_IDC
+    {
+        return TestResult::Fail("IDC does not follow the levels of the caches");
+    }
+    // This CPU is one of those that the system goes by.
+    if record_current_cpu().is_err() {
+        return TestResult::Fail("a CPU that is online needs more than the others");
     }
     TestResult::Pass
 }
