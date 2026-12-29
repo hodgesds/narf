@@ -393,7 +393,7 @@ fn routes_go_with_their_preferred_source() -> TestResult {
                     addr: Ipv4Addr([10, net, 0, 0]),
                     prefix_len: 16,
                 },
-                gateway: Some(Ipv4Addr([10, 78, 1, 254])),
+                gateway: Some(Ipv4Addr([10, 78, 1, 254]).into()),
                 iface: B.into(),
                 src_hint,
                 metric: 0,

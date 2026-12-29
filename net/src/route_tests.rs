@@ -453,7 +453,7 @@ fn type_of_service_and_scope_choose_a_route() -> TestResult {
     };
     let run = || {
         let mut via = route(NS, [198, 51, 100, 0], 24, TABLE_MAIN, 1);
-        via.gateway = Some(Ipv4Addr([192, 0, 2, 1]));
+        via.gateway = Some(Ipv4Addr([192, 0, 2, 1]).into());
         via.scope = Scope::Universe;
         let dst = via.dst;
         route_add(via);
@@ -515,8 +515,7 @@ fn a_silent_gateway_gives_way_to_another_default() -> TestResult {
             input,
             ..Flow4::to(NS, Ipv4Addr([198, 51, 100, 9]))
         })
-        .and_then(|a| a.route.gateway)
-        .map(|gateway| gateway.0)
+        .and_then(|a| a.route.gateway?.v4())
     };
     // The gateways of three packets, one after the other.
     let taken = || [(); 3].map(|()| gateway_for(false));
@@ -533,7 +532,7 @@ fn a_silent_gateway_gives_way_to_another_default() -> TestResult {
         for gateway in gateways {
             let mut r = route(NS, [0; 4], 0, TABLE_MAIN, 7);
             r.iface = String::from(DEV);
-            r.gateway = Some(Ipv4Addr(gateway));
+            r.gateway = Some(gateway.into());
             r.scope = Scope::Universe;
             let flags = crate::netlink_route::NLM_F_CREATE | crate::netlink_route::NLM_F_APPEND;
             table_insert(r.into(), flags, true).map_err(|_| "default route")?;
@@ -638,7 +637,7 @@ fn the_routes_of_a_device_set_down_go() -> TestResult {
         }
         let mut through = route(0, net(3).addr.0, 24, TABLE_MAIN, 9);
         through.iface = String::from(DEV);
-        through.gateway = Some(Ipv4Addr([198, 18, 1, 9]));
+        through.gateway = Some(Ipv4Addr([198, 18, 1, 9]).into());
         route_add(through);
         if held() != [(net(1), 0, false), (net(3), 9, false)] {
             return Err("the device does not have its two routes");

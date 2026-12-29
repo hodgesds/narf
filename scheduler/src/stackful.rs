@@ -963,7 +963,7 @@ fn cpu_local_state_held(cpu: usize) -> Option<(usize, u32, u32)> {
 }
 
 /// Whether preempting the interrupted continuation now would switch it out
-/// inside a QSBR read section or a memalloc scope, or holding an IRQ-safe spinlock.
+/// inside a QSBR read section, or holding an IRQ-safe spinlock.
 ///
 /// A preempted task is requeued and may be stolen, so it can resume on another
 /// CPU and drop its guard there. Unlike a voluntary park this is nobody's bug:
@@ -972,12 +972,12 @@ fn cpu_local_state_held(cpu: usize) -> Option<(usize, u32, u32)> {
 /// does not switch until the section ends, which is how Linux's
 /// non-preemptible RCU treats `rcu_read_lock()` and its preempt count
 /// treats a held spinlock; the reschedule request stays pending and the
-/// next tick acts on it. The callers check the preempt-disable depth.
+/// next tick acts on it. The callers check the preempt-disable depth, and take the
+/// memalloc scopes of the task along.
 #[inline]
 fn preempt_would_carry_cpu_local_state() -> bool {
     narf_rcu::reader_nesting() != 0
         || narf_lib::sync::irq_safe_locks_held().is_some_and(|held| held != 0)
-        || narf_memory::context::in_memalloc_scope()
 }
 
 #[cold]
@@ -4838,6 +4838,24 @@ pub fn record_stack_wait(wait: Pin<&StackWait>) -> Option<StackWaitRecord<'_>> {
     })
 }
 
+/// Whether the current stackful task has a wait recorded ([`record_stack_wait`]), and so
+/// cannot begin another in the middle of that.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn waits_on_its_stack() -> bool {
+    narf_lib::sync::without_interrupts(|| {
+        current_part(|task| &task.stack_wait).is_some_and(|wait| {
+            // SAFETY: a part of the task that runs here.
+            !unsafe { wait.as_ref() }.load(Ordering::Acquire).is_null()
+        })
+    })
+}
+
+/// No stackful executor: nothing parks on its own stack.
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+pub fn waits_on_its_stack() -> bool {
+    false
+}
+
 /// No stackful executor: nothing parks on its own stack.
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 pub fn record_stack_wait(_wait: Pin<&StackWait>) -> Option<StackWaitRecord<'_>> {
@@ -5457,6 +5475,9 @@ pub unsafe fn try_preempt(frame: &mut TrapFrame) -> bool {
     // CURRENT_STACKFUL_TASK, so a cleared slot would silently skip the save.
     // Mirrors the CPL3 `try_preempt_user` path.
     user_fpu_save();
+    // What the task's allocations may do is its own; interrupts are off until it is
+    // switched out, and after it is back.
+    let scopes = narf_memory::context::leave_scopes();
     // Clear CURRENT so timer ticks during the switch-out window
     // don't try to preempt a task that's no longer executing on
     // this CPU. task_body_rust re-publishes CURRENT at the top
@@ -5487,6 +5508,7 @@ pub unsafe fn try_preempt(frame: &mut TrapFrame) -> bool {
     guard_switch_into("preempt_trap:exec_ctx", unsafe { &*exec_ctx });
     // SAFETY: Valid memory or trusted environment
     unsafe { kernel_switch(task_ctx_ptr, exec_ctx) };
+    narf_memory::context::return_to_scopes(scopes);
 
     // ── Resumed here when the executor switches back into this
     //    task. Re-publish CURRENT for whichever CPU we now run
@@ -5641,6 +5663,8 @@ pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> b
         stops_at_user(task, true);
         user_fpu_save();
     }
+    // As in `try_preempt`.
+    let scopes = narf_memory::context::leave_scopes();
     CURRENT_STACKFUL_TASK.inner[cpu].store(core::ptr::null_mut(), Ordering::Release);
     // SAFETY: CURRENT_STACKFUL_TASK names the task whose in-flight
     // poll_to_yield call exclusively owns this context save slot.
@@ -5658,6 +5682,7 @@ pub unsafe fn try_preempt_aarch64_irq(frame: &Aarch64TrapFrame, tick: bool) -> b
     guard_switch_into("try_preempt_aarch64:exec_ctx", unsafe { &*exec_ctx });
     // SAFETY: task_ctx and the executor context remain live across this swap.
     unsafe { kernel_switch(task_ctx, exec_ctx) };
+    narf_memory::context::return_to_scopes(scopes);
     let resumed_cpu = this_cpu();
     CURRENT_STACKFUL_TASK.inner[resumed_cpu].store(task_ptr, Ordering::Release);
     // SAFETY: the task is still owned by the in-flight poll_to_yield.
@@ -5910,9 +5935,9 @@ unsafe fn yield_current_stackful_from(
         unsafe { (*p).resume_irqs_masked.store(true, Ordering::Release) };
         MASKED_EXCEPTION_RETURN.inner[cpu].store(true, Ordering::Release);
     }
-    // What the task's allocations may do is its own (Linux `current->flags`). The
-    // scopes of a frame around a nested round are not this task's to take.
-    let scopes = (!crate::in_nested_round(cpu)).then(narf_memory::context::leave_scopes);
+    // What the task's allocations may do is its own (Linux `current->flags`). Those of
+    // a frame around a nested round are off the CPU meanwhile (`nested_round`).
+    let scopes = narf_memory::context::leave_scopes();
     // Reuse the task/cpu identity validated above. No migration is possible
     // until kernel_switch hands control to the executor.
     // SAFETY: `p` is the live current task required by this function's contract.
@@ -5996,9 +6021,7 @@ unsafe fn yield_current_stackful_from(
             (*p).resume_irqs_masked.store(false, Ordering::Release);
         }
     }
-    if let Some(scopes) = scopes {
-        narf_memory::context::return_to_scopes(scopes);
-    }
+    narf_memory::context::return_to_scopes(scopes);
     // The task may have migrated while switched out, so use the freshly-read
     // resume CPU with the same still-live task.
     // SAFETY: the in-flight poll owns `p` across this complete switch round trip.
@@ -6754,6 +6777,8 @@ pub unsafe fn exit_current_stackful() -> ! {
             poison_context(&raw mut (*p).ctx);
             (*p).completed.store(true, Ordering::Release);
             let exec_ctx = (*p).exec_ctx.load(Ordering::Acquire);
+            // The scopes of a task end with it, whatever of its stack is given up here.
+            let _ = narf_memory::context::leave_scopes();
             CURRENT_STACKFUL_TASK.inner[cpu].store(core::ptr::null_mut(), Ordering::Release);
             if !exec_ctx.is_null() {
                 // Save the abandoned continuation into this CPU's dead
@@ -13861,6 +13886,31 @@ pub mod tests {
     kernel_test_in!(
         "scheduler/stackful",
         smoke_memalloc_scope_goes_with_the_task
+    );
+
+    /// Tasks that are polled on top of a wait allocate as they would elsewhere, and the
+    /// waiter goes on in its own scope.
+    fn smoke_nested_round_leaves_the_scopes_of_the_waiter() -> TestResult {
+        use narf_memory::context::{in_memalloc_scope, MemallocScope};
+
+        if in_memalloc_scope() {
+            return TestResult::Fail("the test starts inside a scope");
+        }
+        let scope = MemallocScope::reclaim();
+        let on_top = crate::nested_round(in_memalloc_scope);
+        let after = in_memalloc_scope();
+        drop(scope);
+        if on_top {
+            return TestResult::Fail("a task on top of a wait allocates like the waiter");
+        }
+        if !after || in_memalloc_scope() {
+            return TestResult::Fail("the waiter did not go on in its scope");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "scheduler/stackful",
+        smoke_nested_round_leaves_the_scopes_of_the_waiter
     );
     #[cfg(target_arch = "aarch64")]
     kernel_test_in!(

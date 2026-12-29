@@ -872,7 +872,6 @@ impl Moving {
 }
 
 /// Free the page at `phys` if nobody but the cache has it, for compaction. Whether that was so.
-#[cfg(target_arch = "x86_64")]
 pub(crate) fn free_unmapped(phys: PhysAddr) -> bool {
     if !is_cached(phys) || cow::count(phys) > 1 {
         return false;

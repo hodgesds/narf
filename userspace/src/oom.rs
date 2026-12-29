@@ -14,7 +14,7 @@ use alloc::sync::{Arc, Weak};
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::address_space::AddressSpace;
-use narf_memory::oom::{OomKiller, OomVictim};
+use narf_memory::oom::{OomKiller, OomVictim, VICTIM_NS};
 use narf_memory::reclaim::Constraint;
 use narf_scheduler::TaskId;
 
@@ -51,11 +51,6 @@ fn oom_badness_points(freed_pages: u64, adj: i16, total_pages: i64) -> i64 {
 /// greatest badness and SIGKILL it.
 struct ProcessOomKiller;
 
-/// How long another process is spared while a victim still has its memory. Linux
-/// gives up on a victim after its reaper has tried for a second
-/// (`MAX_OOM_REAP_RETRIES`); here nothing is freed before the exit.
-const VICTIM_NS: u64 = 2_000_000_000;
-
 /// A process that was killed for memory.
 #[derive(Clone)]
 struct Victim {
@@ -64,6 +59,24 @@ struct Victim {
     tid: u64,
     /// Until when its exit is waited for.
     until: u64,
+}
+
+impl Victim {
+    /// Whether it still has memory.
+    fn has_memory(&self) -> bool {
+        (self.space.upgrade()).is_some_and(|space| gives_memory_back(&space))
+    }
+}
+
+/// Whether there is more to come from `space`, whose tasks were killed. As long as one of
+/// them lives there is: page tables and swap at least. Its pages come back after the last
+/// has left, and are not counted any more while they do (`MMF_OOM_SKIP`).
+fn gives_memory_back(space: &AddressSpace) -> bool {
+    if space.scheduler_user_tasks() != 0 || narf_memory::address_space::exits_underway() {
+        return true;
+    }
+    let stats = space.memory_stats();
+    stats.resident_pages + stats.swapped_pages != 0
 }
 
 /// The process killed last because the machine was out of memory.
@@ -75,13 +88,26 @@ static LAST_VICTIM: IrqSafeSpinLock<Option<Victim>> = IrqSafeSpinLock::new(None)
 fn victim_is_exiting(now: u64, constraint: Constraint) -> bool {
     let last = LAST_VICTIM.lock().clone();
     last.is_some_and(|victim| {
-        now < victim.until
-            && victim
-                .space
-                .upgrade()
-                .is_some_and(|space| space.memory_stats().resident_pages != 0)
-            && may_use_nodes(victim.tid, constraint)
+        now < victim.until && victim.has_memory() && may_use_nodes(victim.tid, constraint)
     })
+}
+
+/// Whether a process that was killed, by whomever, still has memory: a task of it lives,
+/// or the machine's last victim is not gone yet. Never allocates.
+fn has_killed_process() -> bool {
+    let last = LAST_VICTIM.lock().clone();
+    if last.is_some_and(|victim| victim.has_memory()) {
+        return true;
+    }
+    let mut found = false;
+    crate::task::for_each_identity(|tid, pid| {
+        found = pid > 1
+            && crate::handlers::task_fatal_signal_pending(tid)
+            && narf_scheduler::address_space_of_live(TaskId(tid))
+                .is_some_and(|space| gives_memory_back(&space));
+        !found
+    });
+    found
 }
 
 /// `oom_cpuset_eligible`: whether `task` can have memory on the nodes that are full.
@@ -110,12 +136,33 @@ fn note_victim(victim: &OomVictim, now: u64) {
 /// `check_panic_on_oom`: `vm.panic_on_oom` asks for a panic instead of a kill; at
 /// a memory cgroup's limit and for some full nodes (`constrained`) only with the
 /// value 2.
-fn check_panic_on_oom(constrained: bool) {
-    match narf_filesystem::procfs::sys_vm::panic_on_oom() {
-        2 => panic!("Out of memory: compulsory panic_on_oom is enabled"),
-        1 if !constrained => panic!("Out of memory: system-wide panic_on_oom is enabled"),
-        _ => {}
+fn check_panic_on_oom(constrained: bool, constraint: Constraint) {
+    let which = match narf_filesystem::procfs::sys_vm::panic_on_oom() {
+        2 => "compulsory",
+        1 if !constrained => "system-wide",
+        _ => return,
+    };
+    crate::alloc_report::report_oom(constraint);
+    panic!("Out of memory: {which} panic_on_oom is enabled");
+}
+
+/// How many kills the log is told of with the state of memory in so much time
+/// (`DEFAULT_RATELIMIT_BURST` and `_INTERVAL`, of `oom_rs`).
+const REPORTS: u32 = 10;
+const REPORTS_NS: u64 = 5_000_000_000;
+
+/// When the time began that is counted in, and how many reports there were since.
+static REPORTED: IrqSafeSpinLock<(u64, u32)> = IrqSafeSpinLock::new((0, 0));
+
+/// Whether the log may have one more of them at `now`.
+fn may_report(reported: &IrqSafeSpinLock<(u64, u32)>, now: u64) -> bool {
+    let mut reported = reported.lock();
+    let (began, count) = &mut *reported;
+    if *count == 0 || now.saturating_sub(*began) >= REPORTS_NS {
+        (*began, *count) = (now, 0);
     }
+    *count += 1;
+    *count <= REPORTS
 }
 
 /// The pages of files that are dirty or being written, and the pages written since
@@ -128,12 +175,31 @@ pub fn unwritten_file_pages() -> (usize, u64) {
 static PROCESS_OOM_KILLER: ProcessOomKiller = ProcessOomKiller;
 
 impl ProcessOomKiller {
+    /// Kill the process of `task`, which asks for the memory, if it may be killed
+    /// (`vm.oom_kill_allocating_task`).
+    fn take_allocating(&self, task: u64, constraint: Constraint) -> Option<OomVictim> {
+        let mut process = None;
+        crate::task::for_each_identity(|tid, pid| {
+            if tid == task {
+                process = Some(pid);
+            }
+            process.is_none()
+        });
+        self.select_scoped(Some(&[process?]), constraint, true)
+    }
+
     /// Pick the highest-badness eligible user process and SIGKILL it, optionally
     /// RESTRICTED to `filter` (a cgroup subtree's member pids). `None` filter
     /// considers every task (global OOM); `Some(pids)` considers only listed
     /// pids (cgroup `memory.max` OOM). `constraint`: the nodes that are full, whose
-    /// memory is then what `oom_score_adj` counts in.
-    fn select_scoped(&self, filter: Option<&[u64]>, constraint: Constraint) -> Option<OomVictim> {
+    /// memory is then what `oom_score_adj` counts in. `global`: the machine is short of
+    /// memory, and not a cgroup at its limit.
+    fn select_scoped(
+        &self,
+        filter: Option<&[u64]>,
+        constraint: Constraint,
+        global: bool,
+    ) -> Option<OomVictim> {
         let total_pages = match constraint.nodes() {
             None => narf_memory::frame::stats().total,
             Some(nodes) => (0..narf_memory::FRAME_MAX_NUMA_NODES)
@@ -184,13 +250,9 @@ impl ProcessOomKiller {
             // `get_mm_rss()` — resident pages — plus the adj bias.
             let stats = address_space.memory_stats();
             let rss_pages = stats.resident_pages as usize;
-            // Linux badness counts swap too: a fully swapped-out hog
-            // still frees its swap slots (and page tables) when killed,
-            // so resident==0 alone does not exempt it. Only a task
-            // holding nothing at all is skipped.
-            if rss_pages == 0 && stats.swapped_pages == 0 {
-                return true;
-            }
+            // Linux badness counts swap and page tables too: a fully swapped-out hog
+            // still frees its swap slots when killed. One that has next to nothing is
+            // taken when there is no other (`oom_evaluate_task`).
             // `None` for a task that opted out of the OOM killer.
             let Some(badness) = oom_badness(tid, &address_space, total_pages) else {
                 return true;
@@ -202,6 +264,10 @@ impl ProcessOomKiller {
         });
 
         let (tid, pid, rss_pages, _badness, address_space) = best?;
+        // `oom_kill_process`. A memory cgroup's limit says nothing of the machine's memory.
+        if global && may_report(&REPORTED, narf_time::monotonic_ns()) {
+            crate::alloc_report::report_oom(constraint);
+        }
         report_kill(tid, pid, rss_pages);
         // Linux's __oom_kill_process also kills every task which shares the
         // selected mm, including CLONE_VM peers in a different thread group.
@@ -209,8 +275,9 @@ impl ProcessOomKiller {
         // zero and the reaper would correctly—but permanently—defer this mm.
         // The first signal marks its whole group fatal; the pending check then
         // suppresses duplicate group walks for sibling threads.
-        crate::task::for_each_identity(|candidate_tid, _| {
-            if crate::handlers::task_fatal_signal_pending(candidate_tid) {
+        // `init` stays, whose address space it may be (`is_global_init`).
+        crate::task::for_each_identity(|candidate_tid, candidate_pid| {
+            if candidate_pid <= 1 || crate::handlers::task_fatal_signal_pending(candidate_tid) {
                 return true;
             }
             let Some(candidate_mm) = narf_scheduler::address_space_of_live(TaskId(candidate_tid))
@@ -263,19 +330,34 @@ impl OomKiller for ProcessOomKiller {
     }
 
     fn select_victim_on(&self, constraint: Constraint) -> Option<OomVictim> {
-        check_panic_on_oom(constraint != Constraint::None);
+        check_panic_on_oom(constraint != Constraint::None, constraint);
         let now = narf_time::monotonic_ns();
+        if narf_filesystem::procfs::sys_vm::oom_kill_allocating_task() {
+            let task = crate::alloc_report::asking_task(narf_memory::oom::request());
+            if let Some(victim) = self.take_allocating(task, constraint) {
+                note_victim(&victim, now);
+                return Some(victim);
+            }
+        }
         if victim_is_exiting(now, constraint) {
             return None;
         }
-        let victim = self.select_scoped(None, constraint)?;
+        let victim = self.select_scoped(None, constraint, true)?;
         note_victim(&victim, now);
         Some(victim)
     }
 
+    fn waits_for_victim(&self) -> bool {
+        victim_is_exiting(narf_time::monotonic_ns(), Constraint::None)
+    }
+
+    fn has_victim(&self) -> bool {
+        has_killed_process()
+    }
+
     fn select_victim_in(&self, pids: &[u64]) -> Option<OomVictim> {
-        check_panic_on_oom(true);
-        let victim = self.select_scoped(Some(pids), Constraint::None)?;
+        check_panic_on_oom(true, Constraint::None);
+        let victim = self.select_scoped(Some(pids), Constraint::None, false)?;
         let now = narf_time::monotonic_ns();
         // The machine's OOM killer waits for this one as well, unless it waits for
         // one of its own.
@@ -314,6 +396,48 @@ mod tests {
     }
     kernel_test_in!("userspace/oom", smoke_oom_badness_adj_scaling);
 
+    /// A task that asks for memory is not killed for it if it is one of the kernel, or gone.
+    fn smoke_oom_spares_an_allocating_kernel_task() -> TestResult {
+        for task in [narf_scheduler::current_task_id().raw(), u64::MAX] {
+            let mut process = 0;
+            crate::task::for_each_identity(|tid, pid| {
+                if tid == task {
+                    process = pid;
+                }
+                true
+            });
+            if process > 1 {
+                return TestResult::Skip("the tests run in a process");
+            }
+            if PROCESS_OOM_KILLER
+                .take_allocating(task, Constraint::None)
+                .is_some()
+            {
+                return TestResult::Fail("a task of the kernel was killed for memory");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/oom", smoke_oom_spares_an_allocating_kernel_task);
+
+    /// The state of memory goes into the log with ten kills in five seconds, and with
+    /// others only after that.
+    fn smoke_oom_reports_are_limited() -> TestResult {
+        let reported = IrqSafeSpinLock::new((0, 0));
+        let start = 7 * REPORTS_NS;
+        let at = |now, asked: u32| (0..asked).filter(|_| may_report(&reported, now)).count();
+        let counts = [
+            at(start, REPORTS + 3),
+            at(start + REPORTS_NS - 1, 1),
+            at(start + REPORTS_NS, REPORTS + 1),
+        ];
+        if counts != [REPORTS as usize, 0, REPORTS as usize] {
+            return TestResult::Fail("the wrong number of reports in five seconds");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/oom", smoke_oom_reports_are_limited);
+
     /// While the last victim still has memory no other process is taken; not for
     /// ever, and not once its memory is back.
     fn smoke_oom_waits_for_its_victim() -> TestResult {
@@ -349,7 +473,9 @@ mod tests {
         };
         note_victim(&victim, 1000);
         let waits = victim_is_exiting(1001, Constraint::None);
-        let gives_up = !victim_is_exiting(1000 + VICTIM_NS, Constraint::None);
+        // It is not gone, however long that takes.
+        let gives_up =
+            !victim_is_exiting(1000 + VICTIM_NS, Constraint::None) && has_killed_process();
         drop(victim);
         let gone = !victim_is_exiting(1001, Constraint::None);
         *LAST_VICTIM.lock() = saved;
@@ -361,4 +487,27 @@ mod tests {
         }
     }
     kernel_test_in!("userspace/oom", smoke_oom_waits_for_its_victim);
+
+    /// A process that was killed is waited for until its last task has left, also if none of
+    /// its pages is in memory: page tables and swap come back too.
+    fn smoke_oom_waits_for_a_victim_without_pages() -> TestResult {
+        // SAFETY: kernel tests run with paging and the frame allocator live; the
+        // space is never activated.
+        let Ok(space) = (unsafe { AddressSpace::new_for_user() }) else {
+            return TestResult::Skip("no address space");
+        };
+        if narf_memory::address_space::exits_underway() {
+            return TestResult::Skip("a program ends");
+        }
+        let before = gives_memory_back(&space);
+        space.scheduler_attach_user_task();
+        let lives = gives_memory_back(&space);
+        let was_last = space.scheduler_detach_user_task();
+        let after = gives_memory_back(&space);
+        if (before, lives, was_last, after) != (false, true, true, false) {
+            return TestResult::Fail("not waited for a victim while a task of it lives");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("userspace/oom", smoke_oom_waits_for_a_victim_without_pages);
 }

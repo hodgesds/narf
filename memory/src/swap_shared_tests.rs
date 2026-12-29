@@ -75,6 +75,8 @@ fn family(
     unsafe { parent.materialize() }.map_err(|_| TestResult::Fail("materialize"))?;
     // SAFETY: the parent is a live, inactive address space.
     let child = unsafe { parent.clone_for_fork() }.map_err(|_| TestResult::Fail("fork"))?;
+    // SAFETY: as above. The child has its pages without leaves until it touches them.
+    unsafe { child.materialize() }.map_err(|_| TestResult::Fail("materialize the child"))?;
     Ok((Arc::new(parent), Arc::new(child)))
 }
 

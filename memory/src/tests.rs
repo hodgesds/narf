@@ -9893,7 +9893,6 @@ kernel_test_in!("memory", smoke_memory_rmap_swap_roundtrip);
 /// `relocate_page` (the compaction primitive) must move a private page to a
 /// fresh frame, preserving its contents, and update both `Region.phys` and the
 /// reverse map to the new frame.
-#[cfg(target_arch = "x86_64")]
 fn smoke_memory_relocate_page_moves_frame() -> TestResult {
     use crate::{AddressSpace, Region, RegionPerms, VirtAddr};
 
@@ -9968,7 +9967,6 @@ fn smoke_memory_relocate_page_moves_frame() -> TestResult {
     crate::rmap::__reset_for_test();
     result
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory", smoke_memory_relocate_page_moves_frame);
 
 /// `demand_alloc_page` on an already-present, backed slot models a spurious

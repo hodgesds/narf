@@ -438,7 +438,6 @@ mod spaces {
         {
             hook_fail("materialize mapped a frame a swap batch still held");
         }
-        #[cfg(target_arch = "x86_64")]
         // SAFETY: the fixture's live root; the refusal must come first, so
         // the destination is never installed.
         if unsafe {

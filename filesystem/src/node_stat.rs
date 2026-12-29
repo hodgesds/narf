@@ -88,6 +88,11 @@ fn locked_pages(node: Option<usize>, zone: Option<Zone>) -> Locked {
         locked.0 = Some(now);
         locked.1.copy_from_slice(&places);
     }
+    last_locked_pages(node, zone)
+}
+
+/// [`locked_pages`] as they were counted last. Allocates nothing.
+fn last_locked_pages(node: Option<usize>, zone: Option<Zone>) -> Locked {
     let locked = LOCKED.lock();
     let mut sum = Locked::default();
     for on in (0..FRAME_MAX_NUMA_NODES).filter(|on| node.is_none_or(|node| node == *on)) {
@@ -202,6 +207,13 @@ pub(crate) struct Lists {
 }
 
 impl Lists {
+    /// Of a zone of `node`, with what mlock(2) kept when that was counted last. Allocates
+    /// nothing.
+    pub(crate) fn as_known(node: usize, zone: Zone) -> Self {
+        let place = (Some(node), Some(zone));
+        Self::of(place.0, place.1, last_locked_pages(place.0, place.1))
+    }
+
     /// Of a zone of `node` or of all of them together, or of all zones.
     fn of(node: Option<usize>, zone: Option<Zone>, locked: Locked) -> Self {
         let pages = |item| zone_pages(node, zone, item);
@@ -313,6 +325,11 @@ impl NodeUse {
     /// Of `node`, or of all of them together.
     pub(crate) fn of(node: Option<usize>) -> Self {
         Self::with_locked(node, locked_pages(node, None))
+    }
+
+    /// [`Self::of`], with what mlock(2) kept when that was counted last. Allocates nothing.
+    pub(crate) fn as_known(node: Option<usize>) -> Self {
+        Self::with_locked(node, last_locked_pages(node, None))
     }
 
     fn with_locked(node: Option<usize>, locked: Locked) -> Self {

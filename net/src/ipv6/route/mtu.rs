@@ -23,7 +23,7 @@ pub(crate) fn follows(known: u32, mtu: u32, mtu6: u32) -> bool {
 pub(crate) fn device_changed(net_ns_id: u64, iface: &str, mtu: u32, mtu6: u32) {
     for r in ROUTES.of(net_ns_id).lock().iter_mut() {
         let metrics = r.metrics.get();
-        if r.route.iface == iface
+        if r.leaves_by(iface)
             && !metrics.is_locked(Metric::Mtu)
             && follows(metrics.get(Metric::Mtu), mtu, mtu6)
         {

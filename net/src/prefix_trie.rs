@@ -13,7 +13,7 @@
 //! spinlock, and name each other by their place in it: no function here calls
 //! itself, not even to free a tree.
 
-use narf_lib::tcb_map::TcbChunks;
+use narf_lib::tcb_map::{TcbChunks, TcbSet};
 
 /// No node.
 const NIL: u32 = u32::MAX;
@@ -51,6 +51,27 @@ pub(crate) fn mask(len: u8) -> u128 {
     match len {
         0 => 0,
         len => u128::MAX << (128 - u32::from(len)),
+    }
+}
+
+/// Some prefixes, to ask whether an address is in one of them. It takes its memory in small
+/// pieces, so that they can be noted with a lock held.
+#[derive(Debug, Default)]
+pub(crate) struct Prefixes {
+    lens: TcbSet<u8>,
+    held: TcbSet<(u8, u128)>,
+}
+
+impl Prefixes {
+    pub(crate) fn note(&mut self, key: u128, len: u8) {
+        self.lens.insert(len);
+        self.held.insert((len, key & mask(len)));
+    }
+
+    /// Whether `addr` is in one.
+    pub(crate) fn cover(&self, addr: u128) -> bool {
+        let mut lens = self.lens.iter();
+        lens.any(|len| self.held.contains(&(*len, addr & mask(*len))))
     }
 }
 

@@ -50,7 +50,7 @@ use narf_lib::percpu::{current_cpu, MAX_CPUS};
 
 use crate::alloc_lock::AllocLock;
 use crate::buddy::MAX_ORDER;
-use crate::frame::{alloc_frame, alloc_pages_on, current_cpu_node, free_pages, PhysFrame};
+use crate::frame::{alloc_frame, current_cpu_node, free_pages, PhysFrame};
 use crate::vmstat::NodeItem;
 use crate::PAGE_SIZE;
 
@@ -2409,10 +2409,10 @@ fn alloc_large(layout: Layout) -> Result<NonNull<u8>, SlabError> {
         return note_scattered(crate::vmalloc::valloc_large(layout.size()), n_pages);
     };
     // Fast path: a physically-contiguous buddy block, preferring
-    // the allocating CPU's node (alloc_pages_on falls back by
+    // the allocating CPU's node (alloc_pages_if_there falls back by
     // distance). Hard-coding node 0 put every large kernel
     // allocation on node 0 regardless of where it runs.
-    if let Ok(frame) = alloc_pages_on(current_cpu_node(), order) {
+    if let Ok(frame) = crate::frame::alloc_pages_if_there(current_cpu_node(), order) {
         note_large_alloc(frame, order);
         let p = frame.start_address().kernel_mut_ptr::<u8>();
         // SAFETY: `p` is reachable through the per-arch kernel

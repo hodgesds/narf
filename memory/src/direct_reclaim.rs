@@ -14,14 +14,20 @@
 //! they run on.
 //!
 //! What the caller's context forbids holds here too: there is no reclaim under a
-//! spinlock, in an interrupt, in a `GFP_NOFS`, `GFP_NOIO` or atomic scope, or inside
-//! reclaim itself, and [`Caller::may_swap`] says whether something may be written. The
+//! spinlock, in an interrupt, in an atomic scope, or inside reclaim itself. In a
+//! `GFP_NOIO` scope nothing is written, in that and in a `GFP_NOFS` scope no cache is
+//! asked that enters a filesystem ([`ReclaimFlags::NO_FS`]), and [`Caller::may_swap`]
+//! says whether the caller may write at all. For user memory the
 //! OOM killer stays with kswapd, which asks for it only when a task still waits.
+//!
+//! An allocation of the kernel in a task that may sleep does the same
+//! ([`crate::slowpath`]), and there the caller can hold locks whose holders sleep.
 //!
 //! Memory of the kernel whose amount a program decides
 //! ([`crate::frame::AllocContext::KernelAboveMin`]) is refused at the `min` mark too. Such
 //! an allocation takes clean pages of files back in place and asks once more
-//! ([`reclaim_in_place`]). So does the kernel heap before it fails, also for the shared
+//! ([`reclaim_in_place`]). So does the kernel heap before it fails where the caller holds
+//! no spinlock but cannot wait, also for the shared
 //! memory that code of a driver's domain asks for, but not for what is that domain's own.
 //! `GlobalAlloc` does not say what its caller holds, and a cache may grow a table under the
 //! very lock that its shrinker takes; but those are spinlocks, which are counted, and with
@@ -57,7 +63,8 @@ pub struct Caller {
     /// space whose last user went meanwhile.
     pub may_swap: bool,
     /// It is a thread of the kernel (`PF_KTHREAD`), which others may wait for, so it is
-    /// not held up when memory runs very low.
+    /// not held up when memory runs very low. Nor is a task a second time in one
+    /// allocation of the kernel.
     pub kernel_thread: bool,
 }
 
@@ -75,10 +82,26 @@ fn is_throttled(node: usize) -> bool {
 /// Call it with no spinlock held; it may write to a swap device and sleep.
 #[inline(never)]
 pub fn direct_reclaim(ticket: ReclaimTicket, caller: Caller) -> usize {
+    // Linux counts by the highest zone that the allocation can use, which for user
+    // memory is `ZONE_MOVABLE`.
+    reclaim_counted(ticket, caller, VmEvent::AllocstallMovable)
+}
+
+/// [`direct_reclaim`] for memory of the kernel ([`crate::slowpath`]).
+pub(crate) fn reclaim_for_kernel(ticket: ReclaimTicket, caller: Caller) -> usize {
+    reclaim_counted(ticket, caller, VmEvent::AllocstallNormal)
+}
+
+fn reclaim_counted(ticket: ReclaimTicket, caller: Caller, stall: VmEvent) -> usize {
     // With what the context itself forbids: an interrupt, or a spinlock held.
-    if !crate::context::alloc_flags().may_reclaim() {
+    let context = crate::context::alloc_flags();
+    if !context.may_reclaim() {
         return 0;
     }
+    let caller = Caller {
+        may_swap: caller.may_swap && context.may_start_io(),
+        ..caller
+    };
     if ticket.memcg {
         return crate::memcg::reclaim_where_full(caller.may_swap);
     }
@@ -86,14 +109,20 @@ pub fn direct_reclaim(ticket: ReclaimTicket, caller: Caller) -> usize {
         count_event(VmEvent::PgscanDirectThrottle, 1);
         return 0;
     }
-    // Linux counts by the highest zone that the allocation can use, which for user
-    // memory is `ZONE_MOVABLE`.
-    count_event(VmEvent::AllocstallMovable, 1);
-    let flags = if caller.may_swap && crate::swap::has_free_slots() {
-        ReclaimFlags::DIRECT
-    } else {
-        ReclaimFlags::DIRECT.union(ReclaimFlags::NO_SWAP)
-    };
+    count_event(stall, 1);
+    let mut flags = ReclaimFlags::DIRECT;
+    if !caller.may_swap || !crate::swap::has_free_slots() {
+        flags = flags.union(ReclaimFlags::NO_SWAP);
+    }
+    let enters_fs = context.may_enter_fs();
+    if !enters_fs {
+        flags = flags.union(ReclaimFlags::NO_FS);
+    }
+    crate::slowpath::as_reclaim(enters_fs, || reclaim_on_nodes(ticket, caller, flags))
+}
+
+/// The passes of [`direct_reclaim`], node by node until a batch is free.
+fn reclaim_on_nodes(ticket: ReclaimTicket, caller: Caller, flags: ReclaimFlags) -> usize {
     let mut left = crate::frame::online_node_mask() | 1;
     if let Some(nodes) = ticket.constraint.nodes() {
         left &= nodes;
@@ -200,7 +229,7 @@ fn take_clean_files(node: usize) -> usize {
 ///
 /// Call it with no lock held; it may write to a swap device and sleep.
 pub fn reclaim_proactively(node: usize, pages: usize, swappiness: Option<u64>) -> Option<usize> {
-    if node >= MAX_NUMA_NODES || !crate::context::alloc_flags().may_reclaim() {
+    if node >= MAX_NUMA_NODES || !crate::context::alloc_flags().may_enter_fs() {
         return None;
     }
     let swappiness = swappiness.unwrap_or_else(crate::reclaim::swappiness);
@@ -213,7 +242,9 @@ pub fn reclaim_proactively(node: usize, pages: usize, swappiness: Option<u64>) -
         flags,
         ..ReclaimCtx::for_node(node, pages.max(BATCH))
     };
-    reclaim_alone(node, || shrink_node(&ctx, swappiness))
+    crate::slowpath::as_reclaim(true, || {
+        reclaim_alone(node, || shrink_node(&ctx, swappiness))
+    })
 }
 
 /// One pass over the node of `ctx`: caches and anonymous memory by `swappiness`, and
@@ -346,7 +377,7 @@ mod tests {
     );
 
     /// No reclaim where the context forbids it: under a spinlock, in a scope that must
-    /// not enter a filesystem, do I/O or wait, and inside reclaim itself.
+    /// not wait, and inside reclaim itself.
     fn smoke_direct_reclaim_keeps_to_its_context() -> TestResult {
         use crate::context::MemallocScope;
 
@@ -359,12 +390,8 @@ mod tests {
                 let held = LOCK.lock();
                 let mut freed = try_it();
                 drop(held);
-                let scopes: [fn() -> MemallocScope; 4] = [
-                    MemallocScope::nofs,
-                    MemallocScope::noio,
-                    MemallocScope::atomic,
-                    MemallocScope::reclaim,
-                ];
+                let scopes: [fn() -> MemallocScope; 2] =
+                    [MemallocScope::atomic, MemallocScope::reclaim];
                 for scope in scopes {
                     let inside = scope();
                     freed += try_it();
@@ -387,6 +414,47 @@ mod tests {
     kernel_test_in!(
         "memory/direct_reclaim",
         smoke_direct_reclaim_keeps_to_its_context
+    );
+
+    /// In a scope of a filesystem reclaim says that it may not enter one, and in one of
+    /// I/O neither that nor write, whatever the caller could do. Pages are freed in both.
+    fn smoke_direct_reclaim_says_what_its_scope_forbids() -> TestResult {
+        use crate::context::MemallocScope;
+
+        let caller = Caller {
+            may_swap: true,
+            kernel_thread: true,
+        };
+        let seen = |scope: Option<fn() -> MemallocScope>| {
+            PASSES.store(0, Ordering::Relaxed);
+            let inside = scope.map(|scope| scope());
+            let freed = with_reserve(false, || direct_reclaim(ticket(Constraint::None), caller));
+            drop(inside);
+            let flags = SEEN_FLAGS.load(Ordering::Relaxed);
+            let has = |flag: ReclaimFlags| flags & flag.bits() != 0;
+            (
+                freed != 0,
+                has(ReclaimFlags::NO_FS),
+                has(ReclaimFlags::NO_SWAP),
+            )
+        };
+        with_cache(|| {
+            let swaps = !crate::swap::has_free_slots();
+            if seen(None) != (true, false, swaps) {
+                return Err("reclaim without a scope is limited");
+            }
+            if seen(Some(MemallocScope::nofs)) != (true, true, swaps) {
+                return Err("reclaim in a filesystem's scope is not told to stay out of one");
+            }
+            if seen(Some(MemallocScope::noio)) != (true, true, true) {
+                return Err("reclaim in a scope of I/O may start some");
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!(
+        "memory/direct_reclaim",
+        smoke_direct_reclaim_says_what_its_scope_forbids
     );
 
     /// Memory of the kernel that can be refused is only refused once its caller has taken
@@ -428,15 +496,15 @@ mod tests {
             }
             Err(_) => true,
         });
-        let inside = crate::context::MemallocScope::nofs();
-        let nofs = passes(|| alloc_frame_above_min().map(free_frame).is_err());
+        let inside = crate::context::MemallocScope::atomic();
+        let atomic = passes(|| alloc_frame_above_min().map(free_frame).is_err());
         drop(inside);
         let reserve = passes(|| alloc_frame().map(free_frame).is_err());
         crate::reclaim::__unregister_shrinker_for_test(FILES);
         if !page.0 || page.1 == 0 || !block.0 || block.1 == 0 {
             return TestResult::Fail("refused kernel memory did not reclaim in place");
         }
-        if nofs.1 != 0 || reserve.1 != 0 {
+        if atomic.1 != 0 || reserve.1 != 0 {
             return TestResult::Fail("an allocation reclaimed in place that must not");
         }
         TestResult::Pass

@@ -854,13 +854,10 @@ mod spaces {
     kernel_test_in!("memory/swap_cache", smoke_swap_cache_advice_reads_pages);
 
     /// The address spaces of a test whose pages move.
-    #[cfg(target_arch = "x86_64")]
     static MOVED: IrqSafeSpinLock<Vec<Arc<AddressSpace>>> = IrqSafeSpinLock::new(Vec::new());
 
-    #[cfg(target_arch = "x86_64")]
     struct ByRoot;
 
-    #[cfg(target_arch = "x86_64")]
     impl crate::migrate::AddressSpaceResolver for ByRoot {
         fn resolve(&self, root: PhysAddr) -> Option<Arc<AddressSpace>> {
             let spaces = MOVED.lock();
@@ -869,7 +866,6 @@ mod spaces {
     }
 
     /// Move the page at `phys`, which only pages of `owners` name.
-    #[cfg(target_arch = "x86_64")]
     fn migrate(phys: PhysAddr, owners: &[&Arc<AddressSpace>]) -> Result<PhysAddr, TestResult> {
         crate::migrate::__reset_resolver_for_test();
         *MOVED.lock() = owners.iter().map(|owner| (*owner).clone()).collect();
@@ -883,7 +879,6 @@ mod spaces {
 
     /// A page that moves to another frame takes its place in the cache along, whether it is
     /// mapped once, by several, or not at all.
-    #[cfg(target_arch = "x86_64")]
     fn smoke_swap_cache_page_moves_with_its_slot() -> TestResult {
         const BASE: u64 = 0x0000_0080_3509_0000;
         run(|| {
@@ -927,7 +922,6 @@ mod spaces {
             check(resident() == 3, "a slot went")
         })
     }
-    #[cfg(target_arch = "x86_64")]
     kernel_test_in!(
         "memory/swap_cache",
         smoke_swap_cache_page_moves_with_its_slot

@@ -11,11 +11,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::{
-    frame_message, push_rtattr, table_byte, AF_INET, NLM_F_MULTI, RTA_DST, RTA_GATEWAY, RTA_OIF,
+    frame_message, next_hop, push_rtattr, table_byte, AF_INET, NLM_F_MULTI, RTA_DST, RTA_OIF,
     RTA_TABLE, RTM_NEWROUTE, RTN_UNICAST,
 };
 use crate::ip_pmtu::PathMtu;
 use crate::route::metrics::{Metric, Metrics};
+use crate::route::Gateway;
 
 /// The metrics of a route with the MTU that an ICMP error said of the way in place of its
 /// own, and that it is locked.
@@ -50,7 +51,7 @@ pub(super) struct Cached {
     /// Those of the route that it is an exception of.
     pub(super) protocol: u8,
     pub(super) iface: String,
-    gateway: Option<[u8; 4]>,
+    gateway: Option<Gateway>,
 }
 
 impl Cached {
@@ -58,7 +59,7 @@ impl Cached {
     pub(super) fn of(net_ns_id: u64, dst: [u8; 4], known: PathMtu) -> Option<Self> {
         let sent = crate::route::SocketFlow::default();
         let flow = crate::route::Flow4::sent(net_ns_id, dst, &sent);
-        let alias = crate::route::lookup_raw(&flow)?;
+        let alias = crate::route::way_shown(&flow)?;
         let (metrics, route) = (alias.metrics.get(), alias.route);
         Some(Self {
             dst,
@@ -67,7 +68,7 @@ impl Cached {
             table: route.table,
             protocol: route.protocol,
             iface: route.iface,
-            gateway: route.gateway.map(|gateway| gateway.0),
+            gateway: route.gateway,
         })
     }
 
@@ -80,7 +81,7 @@ impl Cached {
         push_rtattr(&mut body, RTA_DST, &self.dst);
         push_rtattr(&mut body, RTA_OIF, &ifindex.to_ne_bytes());
         if let Some(gateway) = self.gateway {
-            push_rtattr(&mut body, RTA_GATEWAY, &gateway);
+            next_hop::push_gateway4(&mut body, gateway);
         }
         with_known(self.metrics, Some(&self.known)).push(&mut body);
         push_cacheinfo(&mut body, Some(&self.known));

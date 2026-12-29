@@ -562,15 +562,18 @@ pub(crate) fn reclaim_where_full(may_swap: bool) -> usize {
         let Some(id) = full else {
             return 0;
         };
-        let flags = if may_swap {
-            ReclaimFlags::DIRECT
-        } else {
-            ReclaimFlags::DIRECT.union(ReclaimFlags::NO_SWAP)
-        };
-        // What this allocates does not reclaim again.
-        let _scope = crate::context::MemallocScope::reclaim();
-        let mut rounds = ReclaimRounds::brief(id).with_flags(flags);
-        rounds.round(RECLAIM_BATCH).unwrap_or(0)
+        let mut flags = ReclaimFlags::DIRECT;
+        if !may_swap {
+            flags = flags.union(ReclaimFlags::NO_SWAP);
+        }
+        let enters_fs = crate::context::alloc_flags().may_enter_fs();
+        if !enters_fs {
+            flags = flags.union(ReclaimFlags::NO_FS);
+        }
+        crate::slowpath::as_reclaim(enters_fs, || {
+            let mut rounds = ReclaimRounds::brief(id).with_flags(flags);
+            rounds.round(RECLAIM_BATCH).unwrap_or(0)
+        })
     }
     #[cfg(not(feature = "cgroup"))]
     {
