@@ -1682,7 +1682,8 @@ pub fn dispatch<'a>(
     ctx: &'a dyn IoctlContext,
     events: Arc<IrqSafeSpinLock<FdEvents>>,
 ) -> FsFuture<'a, u64> {
-    let request = async move {
+    // In a box of its own: it is too large to be moved about on the stack.
+    let request = Box::pin(async move {
         // An unplugged camera answers nothing (v4l2-dev.c: `v4l2_ioctl`
         // returns -ENODEV once the video device is unregistered).
         if dev.lock().disconnected {
@@ -1772,7 +1773,7 @@ pub fn dispatch<'a>(
             }
         }
         Ok::<u64, FsError>(ret)
-    };
+    });
     // The capture pump fills the buffers that a request sets up, and the
     // class driver takes the device away: what a request leaves in the
     // device is shared memory.
