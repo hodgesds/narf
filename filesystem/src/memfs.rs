@@ -3157,7 +3157,6 @@ impl FileOps for MemFile {
     /// None is dirty: `shmem_aops` has `noop_dirty_folio`, which leaves the tag that
     /// `filemap_cachestat` counts alone.
     fn cachestat_range(&self, first: u64, last: u64) -> Option<CacheStat> {
-        let data = self.data.lock();
         let mut found = CacheStat {
             nr_cache: 0,
             nr_dirty: 0,
@@ -3165,14 +3164,19 @@ impl FileOps for MemFile {
             nr_evicted: 0,
             nr_recently_evicted: 0,
         };
-        for (_, page) in data.pages.range(first..=last) {
-            if page.page.in_memory().is_some() {
-                found.nr_cache += 1;
-            } else {
-                found.nr_evicted += 1;
-                found.nr_recently_evicted += u64::from(page.page.went_lately());
-            }
-        }
+        shmem::look_through(
+            &*self.data,
+            first,
+            last.saturating_add(1),
+            &mut |_, page| {
+                if page.in_memory().is_some() {
+                    found.nr_cache += 1;
+                } else {
+                    found.nr_evicted += 1;
+                    found.nr_recently_evicted += u64::from(page.went_lately());
+                }
+            },
+        );
         Some(found)
     }
 

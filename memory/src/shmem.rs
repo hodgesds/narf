@@ -36,7 +36,8 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::{TcbArc, TcbVec, TcbWeak};
+use narf_lib::tcb_arena::{TcbArc, TcbWeak};
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::address_space::{swap_pause, LateUser, SWAP_PAUSES_WITHOUT_TASK};
 use crate::frame::{cow, free_frame, set_shmem_stays, PhysFrame, PAGE_SIZE};
@@ -428,25 +429,18 @@ pub trait ShmemFile: Send + Sync {
 /// `mapping_set_unevictable`). Those that are there already stay there until they are used.
 pub fn set_stays(file: &dyn ShmemFile, stays: bool) {
     file.info().stays.store(stays, Ordering::Release);
-    let mut from = Some(0);
-    while let Some(at) = from.take() {
-        let mut looked = 0;
-        file.walk(at, &mut |index, page| {
-            if looked == LOOK {
-                from = Some(index);
-                return false;
-            }
-            looked += 1;
-            page.set_stays(stays);
-            true
-        });
-    }
+    look_through(file, 0, u64::MAX, &mut |_, page| page.set_stays(stays));
 }
 
-/// `shmem_partial_swap_usage`: how many of the pages `[first, end)` are in swap.
-pub fn swap_usage(file: &dyn ShmemFile, first: u64, end: u64) -> u64 {
-    let mut swapped = 0;
-    let mut from = (file.info().swapped() != 0).then_some(first);
+/// Call `look` with what `file` has at each of `[first, end)` but the holes, with the lock of
+/// the file free between two parts of it.
+pub fn look_through(
+    file: &dyn ShmemFile,
+    first: u64,
+    end: u64,
+    look: &mut dyn FnMut(u64, &ShmemPage),
+) {
+    let mut from = Some(first);
     while let Some(at) = from.take() {
         let mut looked = 0;
         file.walk(at, &mut |index, page| {
@@ -458,16 +452,15 @@ pub fn swap_usage(file: &dyn ShmemFile, first: u64, end: u64) -> u64 {
                 return false;
             }
             looked += 1;
-            swapped += u64::from(page.swapped().is_some());
+            look(index, page);
             true
         });
     }
-    swapped
 }
 
 /// The files that reclaim looks at.
 struct Files {
-    rows: TcbVec<Row>,
+    rows: TcbChunks<Row>,
     /// One more than the first free row, or 0.
     free: usize,
 }
@@ -479,7 +472,7 @@ enum Row {
 }
 
 static FILES: IrqSafeSpinLock<Files> = IrqSafeSpinLock::new(Files {
-    rows: TcbVec::new(),
+    rows: TcbChunks::new(),
     free: 0,
 });
 

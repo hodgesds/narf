@@ -22,6 +22,7 @@
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{TcbArc, TcbVec, TcbWeak};
+use narf_lib::tcb_map::TcbMap;
 
 use crate::address_space::UserPagePin;
 use crate::commit::SharedCommit;
@@ -49,34 +50,22 @@ struct ObjectPages {
 struct Slots {
     /// Pages of the object.
     len: u64,
-    /// By the index of their first page over [`CHUNK`], in order. Each is as long as it has
-    /// to be.
-    chunks: TcbVec<(u64, TcbVec<ShmemPage>)>,
+    /// By the index of their first page over [`CHUNK`]. Each is as long as it has to be.
+    chunks: TcbMap<u64, TcbVec<ShmemPage>>,
 }
 
 impl Slots {
     fn existing(&mut self, index: u64) -> Option<&mut ShmemPage> {
-        let at = (self.chunks)
-            .binary_search_by_key(&(index / CHUNK), |(chunk, _)| *chunk)
-            .ok()?;
-        self.chunks[at].1.get_mut((index % CHUNK) as usize)
+        self.chunks
+            .get_mut(&(index / CHUNK))?
+            .get_mut((index % CHUNK) as usize)
     }
 
     /// The place for the page at `index`, which is below `len`.
     fn place(&mut self, index: u64) -> &mut ShmemPage {
         let (chunk, within) = (index / CHUNK, (index % CHUNK) as usize);
-        let at = match self
-            .chunks
-            .binary_search_by_key(&chunk, |(chunk, _)| *chunk)
-        {
-            Ok(at) => at,
-            Err(at) => {
-                self.chunks.insert(at, (chunk, TcbVec::new()));
-                at
-            }
-        };
         let most = (self.len - chunk * CHUNK).min(CHUNK) as usize;
-        let pages = &mut self.chunks[at].1;
+        let pages = self.chunks.get_or_insert_default(chunk);
         if pages.len() <= within {
             pages.resize_with((within + 1).next_power_of_two().min(most), || {
                 ShmemPage::HOLE
@@ -103,10 +92,7 @@ impl ShmemFile for ObjectPages {
 
     fn walk(&self, from: u64, visit: &mut dyn FnMut(u64, &ShmemPage) -> bool) {
         let slots = self.slots.lock();
-        let first = slots
-            .chunks
-            .partition_point(|(chunk, _)| *chunk < from / CHUNK);
-        for (chunk, pages) in slots.chunks.iter().skip(first) {
+        for (chunk, pages) in slots.chunks.range(from / CHUNK..) {
             for (index, page) in (chunk * CHUNK..).zip(pages.iter()) {
                 if index >= from && !page.is_hole() && !visit(index, page) {
                     return;
@@ -124,7 +110,7 @@ impl ShmemObject {
                 info: ShmemInfo::new(false),
                 slots: IrqSafeSpinLock::new(Slots {
                     len,
-                    chunks: TcbVec::new(),
+                    chunks: TcbMap::new(),
                 }),
                 commit,
             }),
@@ -287,12 +273,9 @@ impl ShmemObject {
     /// Of the pages `[first, end)`, how many are in memory and how many are in swap.
     pub fn usage(&self, first: u64, end: u64) -> (u64, u64) {
         let (mut resident, mut swapped) = (0, 0);
-        self.pages.walk(first, &mut |index, page| {
-            if index < end {
-                resident += u64::from(page.in_memory().is_some());
-                swapped += u64::from(page.swapped().is_some());
-            }
-            index < end
+        shmem::look_through(&*self.pages, first, end, &mut |_, page| {
+            resident += u64::from(page.in_memory().is_some());
+            swapped += u64::from(page.swapped().is_some());
         });
         (resident, swapped)
     }

@@ -3218,13 +3218,6 @@ pub fn alloc_pages_above_min(order: u8) -> Result<PhysFrame, FrameAllocError> {
     alloc_pages_on_ctx(current_cpu_node(), order, AllocContext::KernelAboveMin)
 }
 
-/// Whether a device or a pipe holds `frame` beside the mappings of it, with a
-/// [`crate::address_space::UserPagePin`]. What the holder sees must not change
-/// under it when the page leaves its file.
-pub fn frame_is_held(frame: PhysFrame) -> bool {
-    cow::is_pinned(frame.start_address())
-}
-
 fn charge_frame_to_current_as(
     frame: PhysFrame,
     order: u8,
