@@ -162,6 +162,19 @@ pub(crate) fn is_dying() -> bool {
     waiter().is_some_and(|waiter| (waiter.is_dying)())
 }
 
+/// Whether the one that reclaims was killed or exits. Unlike [`is_dying`] it may be asked
+/// inside of a pass.
+pub(crate) fn reclaimer_is_dying() -> bool {
+    // SAFETY: as in `install_waiter`.
+    unsafe { WAITER.load(Ordering::Acquire).as_ref() }.is_some_and(|waiter| (waiter.is_dying)())
+}
+
+/// Nanoseconds since boot, 0 before anybody can wait.
+pub(crate) fn now() -> u64 {
+    // SAFETY: as in `install_waiter`.
+    unsafe { WAITER.load(Ordering::Acquire).as_ref() }.map_or(0, |waiter| (waiter.now)())
+}
+
 /// Whether the caller may sleep, but is a task with a real-time or a deadline policy.
 pub(crate) fn is_realtime() -> bool {
     // SAFETY: as in `install_waiter`.

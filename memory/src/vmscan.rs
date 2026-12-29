@@ -32,6 +32,7 @@ use crate::address_space::{AddressSpace, LateUser, PageUse, SharedSwapOut};
 use crate::frame::{cow, MAX_NUMA_NODES};
 use crate::lru::{self, Cluster, Counted, FileKey, Isolated, Lru, CLUSTER};
 use crate::reclaim::{AnonScan, ReclaimCtx, ReclaimFlags, SWAPPINESS_ANON_ONLY};
+use crate::reclaim_throttle::{self as throttle, Reason};
 use crate::rmap::Owner;
 use crate::vmstat::{
     count_event, mod_node, node_pages, split_frame_word, NodeItem, PageKind, Reclaimer, VmEvent,
@@ -122,6 +123,10 @@ fn file_owner(key: FileKey) -> Option<&'static FileOwner> {
 /// A page of a file at `phys` is written (`folio_end_writeback`). If reclaim met it before
 /// that, it is the next to go (`folio_rotate_reclaimable`). For any context.
 pub fn end_writeback(phys: PhysAddr) {
+    throttle::written(
+        crate::frame::node_for_phys(phys.raw()).min(MAX_NUMA_NODES - 1),
+        lru::folio_pages(phys),
+    );
     let word = cow::frame_memcg_word(phys);
     if word & RECLAIM == 0 || !matches!(split_frame_word(word), Some((_, PageKind::File))) {
         return;
@@ -306,9 +311,28 @@ fn check_references(spaces: &mut Spaces, page: &Isolated) -> Fate {
 struct Shrunk {
     /// Pages freed.
     freed: u64,
-    /// Pages of files that are dirty, and that are being written.
+    /// Pages of files whose file does not have their bytes yet, and those of them that nobody
+    /// writes (`nr_unqueued_dirty`).
     dirty: u64,
+    unqueued: u64,
+    /// Those that are being written, and those of them that reclaim met before
+    /// (`nr_congested`).
     writeback: u64,
+    congested: u64,
+    /// The latter, once kswapd has nothing else left (`nr_immediate`).
+    immediate: u64,
+}
+
+impl Shrunk {
+    /// What the clusters of a pass over a node come to.
+    fn add(&mut self, more: Self) {
+        self.freed += more.freed;
+        self.dirty += more.dirty;
+        self.unqueued += more.unqueued;
+        self.writeback += more.writeback;
+        self.congested += more.congested;
+        self.immediate += more.immediate;
+    }
 }
 
 /// What a pass may do to a page.
@@ -322,6 +346,8 @@ struct Allowed {
     used: bool,
     /// Whose use of a page counts: that of the processes in this cgroup, 0 for all.
     by: u32,
+    /// kswapd met only pages on the node that are being written (`PGDAT_WRITEBACK`).
+    only_writeback: bool,
 }
 
 /// `shrink_folio_list`: free the pages of `taken` that may go, and put the others back.
@@ -404,14 +430,26 @@ fn first_look(page: &Isolated, allowed: Allowed, spaces: &mut Spaces, shrunk: &m
         if state.mapped && !allowed.unmap {
             return Fate::Keep;
         }
+        let pages = u64::from(page.pages);
+        if state.dirty || state.writeback {
+            shrunk.dirty += pages;
+        }
         if state.writeback {
-            // It goes next once it is written.
-            cow::change_frame_word(page.phys, |word| (word != 0).then_some(word | RECLAIM));
-            shrunk.writeback += u64::from(page.pages);
+            let met_before = word & RECLAIM != 0;
+            if met_before {
+                shrunk.congested += pages;
+            }
+            if met_before && allowed.only_writeback {
+                shrunk.immediate += pages;
+            } else {
+                // It goes next once it is written.
+                cow::change_frame_word(page.phys, |word| (word != 0).then_some(word | RECLAIM));
+                shrunk.writeback += pages;
+            }
             return Fate::Activate;
         }
         if state.dirty {
-            shrunk.dirty += u64::from(page.pages);
+            shrunk.unqueued += pages;
         }
         // Whether it was used through the file only, that is no use here.
         return if allowed.used {
@@ -616,6 +654,7 @@ pub(crate) fn reclaim_pages(pages: &[Isolated]) -> usize {
         swap: crate::swap::has_free_slots(),
         used: true,
         by: 0,
+        only_writeback: false,
     };
     let mut freed = 0;
     for part in pages.chunks(CLUSTER) {
@@ -663,6 +702,13 @@ struct Pass<'a> {
     goal: u64,
     freed: u64,
     dirty: bool,
+    /// `nr_scanned` at this priority.
+    scanned: u64,
+    /// `nr`: what the pass over this node met, and of how many pages.
+    met: Shrunk,
+    taken: u64,
+    /// It may sleep: the caller holds no lock, and nobody waits for it.
+    may_wait: bool,
     full_walk: bool,
     force_deactivate: bool,
     skipped_deactivate: bool,
@@ -722,12 +768,22 @@ impl<'a> Pass<'a> {
                 swap: !has(ReclaimFlags::NO_SWAP) && !has(ReclaimFlags::NO_UNMAP),
                 used: false,
                 by: ctx.memcg as u32,
+                only_writeback: false,
             },
             kswapd: Reclaimer::of(ctx) == Some(Reclaimer::Kswapd),
             priority: DEF_PRIORITY,
             goal: ctx.target_pages as u64,
             freed: 0,
             dirty: false,
+            scanned: 0,
+            met: Shrunk::default(),
+            taken: 0,
+            may_wait: !has(ReclaimFlags::NO_UNMAP)
+                && match Reclaimer::of(ctx) {
+                    // For a cgroup it does what a task or a worker does on Linux.
+                    Some(Reclaimer::Kswapd) => ctx.memcg == 0,
+                    by => by.is_some(),
+                },
             full_walk: false,
             force_deactivate: false,
             skipped_deactivate: false,
@@ -954,15 +1010,28 @@ impl<'a> Pass<'a> {
         if !self.ctx.flags.contains(ReclaimFlags::NO_FS) {
             inactive >>= 3;
         }
-        pages(isolated(file)) > inactive
+        let too_many = pages(isolated(file)) > inactive;
+        if !too_many {
+            throttle::end(node, Reason::Isolated);
+        }
+        too_many
     }
 
     /// `shrink_inactive_list`.
     #[inline(never)]
     fn shrink_inactive(&mut self, id: u32, node: usize, lru: Lru, scan: usize) -> u64 {
         let file = lru.is_file();
-        if self.too_many_isolated(node, file) {
-            return 0;
+        let mut stalled = false;
+        while self.too_many_isolated(node, file) {
+            if stalled || !self.may_wait {
+                return 0;
+            }
+            stalled = true;
+            throttle::wait(node, Reason::Isolated);
+            if crate::slowpath::reclaimer_is_dying() {
+                // Its own memory comes back once it goes on.
+                return CLUSTER as u64;
+            }
         }
         lru::drain();
         let mut taken = Cluster::new();
@@ -990,18 +1059,26 @@ impl<'a> Pass<'a> {
             return 0;
         }
         mod_node(node, isolated(file), count as i64);
-        let shrunk = shrink_cluster(&taken, self.allowed, node);
+        let allowed = Allowed {
+            only_writeback: self.kswapd && throttle::is_only_writeback(node),
+            ..self.allowed
+        };
+        let shrunk = shrink_cluster(&taken, allowed, node);
         mod_node(node, isolated(file), -(count as i64));
         if let Some((_, steal)) = by {
             lru::count_state(id, node, steal, shrunk.freed);
         }
         lru::count_state(id, node, steal_kind, shrunk.freed);
         lru::count_state(id, node, rotate_kind, scanned.saturating_sub(shrunk.freed));
-        self.dirty |= shrunk.dirty + shrunk.writeback != 0;
-        if shrunk.dirty == count {
-            // `handle_reclaim_writeback`: the flushers do not keep up.
+        // `handle_reclaim_writeback`
+        self.dirty |= shrunk.dirty != 0;
+        if shrunk.unqueued == count {
+            // The flushers do not keep up.
             crate::reclaim::wake_flushers();
         }
+        self.met.add(shrunk);
+        self.taken += count;
+        self.scanned += count;
         shrunk.freed
     }
 
@@ -1114,11 +1191,66 @@ impl<'a> Pass<'a> {
     /// `shrink_node`.
     fn shrink_node(&mut self, node: usize) {
         let before = self.freed;
+        self.met = Shrunk::default();
+        self.taken = 0;
         self.prepare(node);
         self.shrink_memcgs(node);
         self.freed += self.shrink_slab(node);
+        self.throttle(node);
         if self.freed == before && self.cache_trim {
             self.cache_trim_failed = true;
+        }
+    }
+
+    /// The part of `shrink_node` that waits for disks. kswapd does if the pages that it waits
+    /// for come by a second time, and others if all dirty pages that it met, or they did
+    /// themselves in their cgroup, are being written.
+    fn throttle(&self, node: usize) {
+        let Shrunk {
+            dirty,
+            writeback,
+            congested,
+            immediate,
+            ..
+        } = self.met;
+        let of_cgroup = &lru::lruvec(self.memcg, node).congested;
+        let balances = self.kswapd && self.memcg == 0;
+        if balances {
+            if writeback != 0 && writeback == self.taken {
+                throttle::set_only_writeback(node);
+            }
+            if immediate != 0 && self.may_wait {
+                throttle::wait(node, Reason::Writeback);
+            }
+        }
+        if dirty != 0 && dirty == congested {
+            if balances {
+                throttle::set_congested(node);
+            } else if self.memcg != 0 {
+                of_cgroup.store(true, Ordering::Relaxed);
+            }
+        }
+        let is_congested = if self.memcg == 0 {
+            throttle::is_congested(node)
+        } else {
+            of_cgroup.load(Ordering::Relaxed)
+        };
+        if !self.kswapd && self.may_wait && is_congested {
+            throttle::wait(node, Reason::Congested);
+        }
+    }
+
+    /// `consider_reclaim_throttle`, after a round over the nodes that began with `node`.
+    fn consider_throttle(&self, node: usize) {
+        if self.freed > self.scanned >> 3 {
+            throttle::end(node, Reason::NoProgress);
+        } else if !self.kswapd
+            && self.memcg == 0
+            && self.may_wait
+            && self.priority == 1
+            && self.freed == 0
+        {
+            throttle::wait(node, Reason::NoProgress);
         }
     }
 
@@ -1150,18 +1282,30 @@ impl<'a> Pass<'a> {
         self.priority = DEF_PRIORITY;
         let each = || (0..MAX_NUMA_NODES).filter(move |node| (nodes >> node) & 1 != 0);
         loop {
+            self.scanned = 0;
             for node in each() {
                 self.shrink_node(node);
                 if self.freed >= self.goal {
                     break;
                 }
             }
+            if let Some(first) = each().next() {
+                self.consider_throttle(first);
+            }
             if self.freed >= self.goal || self.priority == last {
                 break;
             }
             self.priority -= 1;
         }
-        each().for_each(|node| self.snapshot_refaults(node));
+        for node in each() {
+            self.snapshot_refaults(node);
+            if self.memcg != 0 {
+                let of_cgroup = &lru::lruvec(self.memcg, node).congested;
+                of_cgroup.store(false, Ordering::Relaxed);
+            } else if self.kswapd {
+                throttle::settle(node);
+            }
+        }
     }
 }
 

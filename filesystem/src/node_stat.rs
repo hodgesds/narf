@@ -416,7 +416,7 @@ impl NodeUse {
             ),
             ("nr_dirtied", files(NodeStat::Dirtied)),
             ("nr_written", files(NodeStat::Written)),
-            ("nr_throttled_written", 0),
+            ("nr_throttled_written", event(VmEvent::ThrottledWritten)),
             ("nr_kernel_misc_reclaimable", 0),
             ("nr_foll_pin_acquired", event(VmEvent::FollPinAcquired)),
             ("nr_foll_pin_released", event(VmEvent::FollPinReleased)),

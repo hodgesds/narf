@@ -414,6 +414,9 @@ pub enum VmEvent {
     /// `NR_VMSCAN_IMMEDIATE`: dirty pages of files that reclaim met, and left to the
     /// flusher.
     VmscanImmediate,
+    /// `NR_THROTTLED_WRITTEN`: pages of files that were written while reclaim waited for that
+    /// (`reclaim_throttle`).
+    ThrottledWritten,
     /// `WORKINGSET_REFAULT_ANON`: pages that came back from swap ([`crate::workingset`]).
     WorkingsetRefaultAnon,
     /// `WORKINGSET_REFAULT_FILE`: pages of files that were read again after reclaim took

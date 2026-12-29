@@ -921,6 +921,11 @@ pub fn active::is_active(phys: PhysAddr) -> bool;
 /// twice. Use through a mapping with SEQ_READ or RAND_READ does not count, and in a pass for a
 /// cgroup only that of its processes does (`invalid_folio_referenced_vma`). `memory.min` and
 /// `memory.low` spare their part of a cgroup's pages.
+/// A pass that got ahead of what it waits for sleeps a moment if its caller holds no lock
+/// (`reclaim_throttle`): 20 ms if others have too many pages off the lists, 100 ms if kswapd
+/// meets pages a second time that are still being written, and a millisecond if all dirty
+/// pages are being written or nothing went at the last priority but one. The wait ends early
+/// when that changes; `nr_throttled_written` counts the pages written meanwhile.
 /// The caches of files register what a pass needs of them: how a page is, to unmap pages, and
 /// to free one that is clean and that nobody else has. Each finds the page by its name with
 /// its own lock held, and does nothing if another page has the frame by then.

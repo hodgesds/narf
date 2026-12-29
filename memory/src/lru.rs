@@ -39,7 +39,9 @@
 //! operations happens under it. Nothing here allocates but [`memcg_online`], [`node_added`]
 //! and [`make_batches`].
 
-use core::sync::atomic::{AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use narf_lib::sync::{IrqSafeSpinLock, IrqSafeSpinLockGuard};
@@ -237,6 +239,9 @@ pub(crate) struct Lruvec {
     pub(crate) cursor: AtomicU32,
     /// `nr_deferred` of the objects that are charged to the cgroup and those below it.
     pub(crate) deferred: AtomicU64,
+    /// `LRUVEC_CGROUP_CONGESTED`: reclaim for the cgroup met no dirty page that is not being
+    /// written already.
+    pub(crate) congested: AtomicBool,
 }
 
 impl Lruvec {
@@ -260,6 +265,7 @@ impl Lruvec {
             cost: IrqSafeSpinLock::new([NO_COST; 2]),
             cursor: AtomicU32::new(0),
             deferred: AtomicU64::new(0),
+            congested: AtomicBool::new(false),
         }
     }
 
@@ -1289,6 +1295,12 @@ pub(crate) fn taken_for(phys: PhysAddr) -> u32 {
     links_of(phys)
         .filter(|_| word & KIND_BITS != 0 && word & (LRU | PENDING) == 0)
         .map_or(0, |(_, links)| links.older.load(Ordering::Relaxed))
+}
+
+/// `folio_nr_pages` of the folio at `phys`, which is on a list or on its way there.
+pub(crate) fn folio_pages(phys: PhysAddr) -> u64 {
+    let pages = |(_, links): (u32, &PageLinks)| links.pages.load(Ordering::Relaxed);
+    u64::from(links_of(phys).map_or(1, pages).max(1))
 }
 
 /// `folio_isolate_lru`: take the page at `phys` off its list. `None` if it is on none. The

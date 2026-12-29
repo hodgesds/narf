@@ -255,6 +255,45 @@ fn smoke_vmscan_takes_the_oldest_of_all_owners() -> TestResult {
 }
 kernel_test_in!("memory/vmscan", smoke_vmscan_takes_the_oldest_of_all_owners);
 
+/// While others have more pages off the lists than an eighth of what is on them, a task takes
+/// no more, whether it may wait for them or not. kswapd goes on.
+fn smoke_vmscan_leaves_pages_while_many_are_off_the_lists() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3a80_0000;
+    const MANY: i64 = 1 << 30;
+    run(|| {
+        let groups = Groups::new(&[None])?;
+        let id = groups.id(0);
+        let space = space_with(BASE, 2, id)?;
+        let node = space
+            .page_backing(page(BASE, 0))
+            .map_or(0, |(_, phys)| node_for_phys(phys.raw()));
+        let take = |flags| {
+            let ctx = ReclaimCtx {
+                flags,
+                ..ReclaimCtx::for_memcg(id, 1)
+            };
+            let _scope = crate::context::MemallocScope::reclaim();
+            Pass::new(&ctx, 200).shrink_inactive(id, node, Lru::InactiveAnon, 1)
+        };
+        let gentle = ReclaimFlags::DIRECT.union(ReclaimFlags::NO_UNMAP);
+        mod_node(node, NodeItem::IsolatedAnon, MANY);
+        let crowded = [ReclaimFlags::DIRECT, gentle, ReclaimFlags::KSWAPD].map(take);
+        mod_node(node, NodeItem::IsolatedAnon, -MANY);
+        let alone = take(ReclaimFlags::DIRECT);
+        leave(space);
+        check(
+            crowded[..2] == [0, 0],
+            "a task took pages beside too many others",
+        )?;
+        check(crowded[2] == 1, "kswapd waited for others")?;
+        check(alone == 1, "a task takes nothing although nobody else does")
+    })
+}
+kernel_test_in!(
+    "memory/vmscan",
+    smoke_vmscan_leaves_pages_while_many_are_off_the_lists
+);
+
 /// The use of a page keeps it only if it tells that the page will be used again: not if the
 /// program goes through the mapping once or reads here and there, and in a pass for a cgroup
 /// not if the process is in another one.

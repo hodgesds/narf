@@ -89,6 +89,7 @@ pub mod panic_reserve;
 pub mod per_domain_root;
 pub mod pkeys;
 pub mod reclaim;
+mod reclaim_throttle;
 pub mod region_backing;
 pub mod rmap;
 pub mod ro_after_init;
