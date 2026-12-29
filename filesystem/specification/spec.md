@@ -2562,7 +2562,12 @@ dirty pages of files that reclaim met; `swap_ra_hit`, pages read ahead from swap
 reclaim then finds used (they are mapped at once, so no fault tells); `cow_ksm` and
 `pgreuse`; `pglazyfree` and `pglazyfreed`; `compact_migrate_scanned`,
 `compact_free_scanned` and `compact_isolated`; `unevictable_pgs_*` for pages of locked
-mappings, and for those of shared memory, which has no swap and so is never evictable.
+mappings, and for those of shared memory, which has no swap and so is never evictable;
+`kswapd_low_wmark_hit_quickly` and `kswapd_high_wmark_hit_quickly`, sleeps of kswapd that
+were none; `direct_map_level2_splits` and `direct_map_level3_splits`, pages of the direct
+map on x86_64 that got tables in their place (none is put together again); and by node
+`nr_foll_pin_acquired` and `nr_foll_pin_released`, pins of pages of programs. `thp_*` are
+0: there are no transparent huge pages.
 
 ### 3.3.3 Probed-UART ttys (`/dev/ttyS<N>`, N >= 1)
 

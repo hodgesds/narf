@@ -583,7 +583,10 @@ async fn kswapd_kthread(node: usize) {
     // nodes that were short last.
     let mut bound_retries = narf_memory::oom::ReclaimRetries::new();
     let mut bound_to = Constraint::None;
+    let mut freed_nothing = false;
     loop {
+        let settled = freed_nothing || narf_memory::reclaim::reclaim_goal_node(node) == 0;
+        let asleep_since = narf_time::monotonic_ns();
         // Park until the allocator signals work for THIS node. Register-then-
         // recheck closes the wake/park race (a wake between the swap and the
         // store still runs).
@@ -599,6 +602,8 @@ async fn kswapd_kthread(node: usize) {
             }
         })
         .await;
+        let slept = narf_time::monotonic_ns().saturating_sub(asleep_since);
+        narf_memory::reclaim::count_kswapd_sleep(settled, slept);
 
         // Consume explicit allocation-failure work once per wake. A request is
         // serviced even if the node is above its low watermark; allocation
@@ -770,6 +775,8 @@ async fn kswapd_kthread(node: usize) {
                 }
             }
         }
+        freed_nothing = total_freed == 0;
+
         // Complete only the allocation-pressure requests this cycle consumed.
         // A proactive/background cycle has no ticket and cannot wake a fault
         // that raced it; that request remains queued for the next cycle.

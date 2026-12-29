@@ -2617,7 +2617,8 @@ enum UserPageOwner {
     Base,
     /// `FOLL_GET`: see [`AddressSpace::get_user_page`].
     Got,
-    Huge(crate::hugepage::HugeFrame),
+    /// A page of hugetlb, with `true` for `FOLL_PIN`.
+    Huge(crate::hugepage::HugeFrame, bool),
 }
 
 /// What a page is held for.
@@ -2701,7 +2702,13 @@ impl Drop for UserPagePin {
         match self.owner {
             UserPageOwner::Base => crate::frame::cow::unpin_ref(self.phys),
             UserPageOwner::Got => crate::frame::cow::put_ref(self.phys),
-            UserPageOwner::Huge(frame) => crate::hugepage::free_hugepage(frame),
+            UserPageOwner::Huge(frame, pinned) => {
+                if pinned {
+                    let event = crate::vmstat::VmEvent::FollPinReleased;
+                    crate::frame::cow::count_pin(self.phys, event);
+                }
+                crate::hugepage::free_hugepage(frame);
+            }
         }
     }
 }
@@ -17515,9 +17522,14 @@ impl AddressSpace {
             .get((offset / size) as usize)
             .ok_or(PinRefusal::NoPage)?;
         crate::hugepage::retain_hugepage(frame);
+        let phys = PhysAddr::new(frame.phys() + ((offset % size) & !4095));
+        let pinned = hold != HoldFor::Get;
+        if pinned {
+            crate::frame::cow::count_pin(phys, crate::vmstat::VmEvent::FollPinAcquired);
+        }
         Ok(UserPagePin {
-            phys: PhysAddr::new(frame.phys() + ((offset % size) & !4095)),
-            owner: UserPageOwner::Huge(frame),
+            phys,
+            owner: UserPageOwner::Huge(frame, pinned),
         })
     }
 

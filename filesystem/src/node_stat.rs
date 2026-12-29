@@ -378,8 +378,8 @@ impl NodeUse {
             ("nr_written", files(NodeStat::Written)),
             ("nr_throttled_written", 0),
             ("nr_kernel_misc_reclaimable", 0),
-            ("nr_foll_pin_acquired", 0),
-            ("nr_foll_pin_released", 0),
+            ("nr_foll_pin_acquired", event(VmEvent::FollPinAcquired)),
+            ("nr_foll_pin_released", event(VmEvent::FollPinReleased)),
             ("nr_vmalloc", self.vmalloc),
             // `NR_KERNEL_STACK_KB`: the one that is not in pages.
             ("nr_kernel_stack", self.kernel_stack * PAGE_KB),

@@ -58,8 +58,14 @@ fn event_items() -> Vec<(&'static str, u64)> {
         ("pginodesteal", 0),
         ("slabs_scanned", events(VmEvent::SlabsScanned)),
         ("kswapd_inodesteal", 0),
-        ("kswapd_low_wmark_hit_quickly", 0),
-        ("kswapd_high_wmark_hit_quickly", 0),
+        (
+            "kswapd_low_wmark_hit_quickly",
+            events(VmEvent::KswapdLowWmarkHitQuickly),
+        ),
+        (
+            "kswapd_high_wmark_hit_quickly",
+            events(VmEvent::KswapdHighWmarkHitQuickly),
+        ),
         ("pageoutrun", events(VmEvent::Pageoutrun)),
         ("pgrotated", 0),
         ("drop_pagecache", events(VmEvent::DropPagecache)),
@@ -151,8 +157,15 @@ fn event_items() -> Vec<(&'static str, u64)> {
     ]);
     #[cfg(target_arch = "x86_64")]
     items.extend([
-        ("direct_map_level2_splits", 0),
-        ("direct_map_level3_splits", 0),
+        (
+            "direct_map_level2_splits",
+            events(VmEvent::DirectMapLevel2Split),
+        ),
+        (
+            "direct_map_level3_splits",
+            events(VmEvent::DirectMapLevel3Split),
+        ),
+        // What was split stays so.
         ("direct_map_level2_collapses", 0),
         ("direct_map_level3_collapses", 0),
     ]);

@@ -278,6 +278,40 @@ mod x86_64 {
     #[cfg(feature = "kernel-test")]
     kernel_test_in!("memory", smoke_dma_pin_swap_commit_refuses_racing_pin);
 
+    /// A pin of a page counts when it is taken and when it ends (`nr_foll_pin_*`), and a
+    /// hold that is no pin does not.
+    fn smoke_page_pins_are_counted() -> TestResult {
+        const BASE: u64 = 0x0000_0080_2f60_0000;
+        let (space, _frames) = match filled_space(BASE, &[1, 2]) {
+            Ok(fixture) => fixture,
+            Err(result) => return result,
+        };
+        let counted = || [VmEvent::FollPinAcquired, VmEvent::FollPinReleased].map(events);
+        let before = counted();
+        let since = || {
+            let now = counted();
+            [now[0] - before[0], now[1] - before[1]]
+        };
+        let pins = [0, 1].map(|page| space.pin_user_page(va(BASE, page)));
+        if pins.iter().any(Option::is_none) || since() != [2, 0] {
+            return TestResult::Fail("nr_foll_pin_acquired does not count the pins");
+        }
+        drop(pins);
+        if since() != [2, 2] {
+            return TestResult::Fail("nr_foll_pin_released does not count their ends");
+        }
+        let held = space.get_user_page(va(BASE, 0));
+        if held.is_none() {
+            return TestResult::Fail("a page is not held");
+        }
+        drop(held);
+        if since() != [2, 2] {
+            return TestResult::Fail("a hold without a pin counts as one");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory", smoke_page_pins_are_counted);
+
     /// Lazy-free never discards a page a device may have written through a
     /// pin. A: pinned before MADV_FREE, which does not mark it. B: marked,
     /// then pinned, which drops the mark. D: pinned and carrying a mark set

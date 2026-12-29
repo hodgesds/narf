@@ -539,6 +539,20 @@ pub fn reclaim_goal_node(node: usize) -> usize {
     reclaim_goal_node_zone(node, Zone::Dma32) + reclaim_goal_node_zone(node, Zone::Normal)
 }
 
+/// The first sleep of kswapd is so short (`HZ/10` in `kswapd_try_to_sleep`).
+const KSWAPD_SHORT_SLEEP_NS: u64 = 100_000_000;
+
+/// `kswapd_try_to_sleep` counts sleeps of a kswapd that were none: with `settled`, its
+/// node was at the high mark when it went to sleep, or there was nothing left to take, and
+/// then one from which it was woken after `slept_ns`, too soon.
+pub fn count_kswapd_sleep(settled: bool, slept_ns: u64) {
+    if !settled {
+        count_event(VmEvent::KswapdHighWmarkHitQuickly, 1);
+    } else if slept_ns < KSWAPD_SHORT_SLEEP_NS {
+        count_event(VmEvent::KswapdLowWmarkHitQuickly, 1);
+    }
+}
+
 /// Pages NUMA `node`'s kswapd should reclaim to lift `zone` back to
 /// its share of the `high` watermark (`0` once it is at/above that share).
 pub fn reclaim_goal_node_zone(node: usize, zone: Zone) -> usize {
@@ -3266,6 +3280,32 @@ mod shrinker_tests {
         }
         freed
     }
+
+    /// A sleep of kswapd counts if its node was not at the high mark, or it was woken too
+    /// soon.
+    fn smoke_kswapd_counts_sleeps_that_were_none() -> TestResult {
+        let counted = || {
+            [
+                VmEvent::KswapdLowWmarkHitQuickly,
+                VmEvent::KswapdHighWmarkHitQuickly,
+            ]
+            .map(events)
+        };
+        for (settled, slept_ns, low, high) in [
+            (true, 0, 1, 0),
+            (true, super::KSWAPD_SHORT_SLEEP_NS, 0, 0),
+            (false, 0, 0, 1),
+            (false, u64::MAX, 0, 1),
+        ] {
+            let before = counted();
+            super::count_kswapd_sleep(settled, slept_ns);
+            if counted() != [before[0] + low, before[1] + high] {
+                return TestResult::Fail("kswapd_*_wmark_hit_quickly count other sleeps");
+            }
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/reclaim", smoke_kswapd_counts_sleeps_that_were_none);
 
     /// 1 written to `vm.drop_caches` drops the pages of files, and 2 what the caches of
     /// the kernel have.

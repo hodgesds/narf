@@ -6800,11 +6800,17 @@ pub mod cow {
         flat_entry(key).map(|slot| slot.node_plus_one.load(Ordering::Acquire) & PAGE_TABLE_BIT != 0)
     }
 
+    /// `node_stat_mod_folio` of `NR_FOLL_PIN_ACQUIRED` or `NR_FOLL_PIN_RELEASED`.
+    pub(crate) fn count_pin(phys: PhysAddr, event: crate::vmstat::VmEvent) {
+        crate::vmstat::count_node_event(super::phys_to_node(phys.raw()), event, 1);
+    }
+
     /// Retain RAM independently of its mappings (`FOLL_PIN`). The caller holds
     /// the mapping lock so fork cannot observe the count increment before pin
     /// publication.
     pub(crate) fn pin_ref(phys: PhysAddr) {
         inc_ref(phys);
+        count_pin(phys, crate::vmstat::VmEvent::FollPinAcquired);
         if let Some(pins) = flat_pins(phys.raw()) {
             // Saturate, never wrap to "unpinned" under a live pin.
             let _ = pins.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -6826,6 +6832,7 @@ pub mod cow {
     /// exclusive page. A fork that comes in between sees the hold, which has
     /// it write-protect the page as a plain owner count might not.
     pub(crate) fn unpin_ref(phys: PhysAddr) {
+        count_pin(phys, crate::vmstat::VmEvent::FollPinReleased);
         if let Some(slot) = flat_entry(phys.raw()) {
             slot.node_plus_one.fetch_add(GET_UNIT, Ordering::AcqRel);
             let previous = slot.pins.fetch_sub(1, Ordering::AcqRel);

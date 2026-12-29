@@ -87,6 +87,47 @@ mod x86 {
             .all(|(i, word)| word == value ^ i as u64)
     }
 
+    /// `direct_map_level2_splits` and `direct_map_level3_splits` count the pages of the
+    /// direct map that were split, and `DirectMap2M` and `DirectMap1G` of `/proc/meminfo`
+    /// shrink by the same.
+    fn smoke_direct_map_splits_are_counted() -> TestResult {
+        use crate::vmstat::{events, VmEvent};
+        use crate::x86_64::paging::direct_map_kib;
+
+        const ORDER: u8 = 9;
+        const GIB_KIB: u64 = 1 << 20;
+        let counted = || [VmEvent::DirectMapLevel2Split, VmEvent::DirectMapLevel3Split].map(events);
+        // A whole page of 2 MiB, whose first 4 KiB get another memory type for a while.
+        let Ok(block) = crate::frame::alloc_pages(ORDER) else {
+            return TestResult::Skip("no block of 2 MiB");
+        };
+        let whole = kernel_leaf(block.start_address()).is_some_and(|(_, size)| size != PAGE);
+        let (before, sizes) = (counted(), direct_map_kib());
+        // SAFETY: the test alone has the page.
+        let retyped = unsafe { set_pages_wc(&[block]) };
+        if retyped.is_ok() {
+            // SAFETY: as above, and nobody kept a mapping of it.
+            if unsafe { set_pages_wb(&[block]) }.is_err() {
+                return TestResult::Fail("a page did not get its memory type back");
+            }
+        }
+        let (after, now) = (counted(), direct_map_kib());
+        crate::frame::free_pages(block, ORDER);
+        if retyped.is_err() {
+            return TestResult::Fail("a page did not get another memory type");
+        }
+        let [large, huge] = [after[0] - before[0], after[1] - before[1]];
+        if whole && large == 0 {
+            return TestResult::Fail("a page of the direct map that was split does not count");
+        }
+        if now[2] + huge * GIB_KIB != sizes[2] || now[1] + large * 2048 != sizes[1] + huge * GIB_KIB
+        {
+            return TestResult::Fail("the splits are not those that DirectMap2M shows");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("memory/pageattr", smoke_direct_map_splits_are_counted);
+
     fn smoke_pageattr_wc_pages_retype_every_alias_and_restore() -> TestResult {
         if !supported() {
             return TestResult::Fail("pageattr unsupported after boot on x86_64");

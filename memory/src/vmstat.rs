@@ -326,6 +326,11 @@ pub enum VmEvent {
     WorkingsetRestoreAnon,
     /// `WORKINGSET_RESTORE_FILE`.
     WorkingsetRestoreFile,
+    /// `NR_FOLL_PIN_ACQUIRED`: pages of programs that were pinned for a device, or for
+    /// the kernel to read or write (`FOLL_PIN`).
+    FollPinAcquired,
+    /// `NR_FOLL_PIN_RELEASED`: such pins that ended.
+    FollPinReleased,
     // Counted for the whole machine.
     /// `PGALLOC_DMA32`: pages that the allocator gave out of that zone.
     PgallocDma32,
@@ -349,6 +354,12 @@ pub enum VmEvent {
     SlabsScanned,
     /// `PAGEOUTRUN`: runs of kswapd to bring a node back to its mark.
     Pageoutrun,
+    /// `KSWAPD_LOW_WMARK_HIT_QUICKLY`: kswapd went to sleep with its node at the high mark,
+    /// and was woken again within a tenth of a second.
+    KswapdLowWmarkHitQuickly,
+    /// `KSWAPD_HIGH_WMARK_HIT_QUICKLY`: its node was below the high mark again before it
+    /// went to sleep.
+    KswapdHighWmarkHitQuickly,
     /// `DROP_PAGECACHE`: writes of 1 or 3 to `vm.drop_caches`.
     DropPagecache,
     /// `DROP_SLAB`: writes of 2 or 3 to `vm.drop_caches`.
@@ -407,6 +418,10 @@ pub enum VmEvent {
     CompactFreeScanned,
     /// `COMPACTISOLATED`: pages it took aside for one or the other.
     CompactIsolated,
+    /// `DIRECT_MAP_LEVEL2_SPLIT`: pages of 2 MiB of the direct map that were split.
+    DirectMapLevel2Split,
+    /// `DIRECT_MAP_LEVEL3_SPLIT`: the same of 1 GiB.
+    DirectMapLevel3Split,
     /// `UNEVICTABLE_PGMLOCKED`: pages that are locked in memory from then on.
     UnevictablePgmlocked,
     /// `UNEVICTABLE_PGMUNLOCKED`: those that are not any more.
@@ -422,7 +437,7 @@ pub enum VmEvent {
 
 impl VmEvent {
     /// The last one that is counted for each node.
-    const LAST_OF_NODES: Self = Self::WorkingsetRestoreFile;
+    const LAST_OF_NODES: Self = Self::FollPinReleased;
 
     /// The place among [`NODE_EVENT_COUNTS`]; `None` for one of the whole machine.
     fn of_nodes(self) -> Option<usize> {
