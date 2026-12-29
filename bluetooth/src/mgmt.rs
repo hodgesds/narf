@@ -7616,18 +7616,22 @@ mod tests {
     kernel_test_in!("bluetooth/mgmt", smoke_mgmt_disconnect_rejections);
 
     /// A controller that refuses the HCI Disconnect, or reports that it
-    /// failed, no longer decides about the link: the host is done with it,
-    /// tells of it and answers SUCCESS (Linux `disconnect_sync`,
-    /// `hci_abort_conn_sync`).
+    /// failed, no longer decides about the link: the host is done with it and
+    /// answers SUCCESS. The link that the controller has refused to end may be
+    /// up on the air, and is not reported as down; one that it does not know,
+    /// or has failed to end, is, with the reason that was given (Linux
+    /// `hci_cs_disconnect`, `hci_abort_conn_sync`).
     fn smoke_mgmt_disconnect_refused_command_status() -> TestResult {
         let (lt, index) = setup_controller(controller::ControllerInfo::default());
         let previous = narf_filesystem::bluetooth::install_mgmt_event_sink(capture_sink);
         let mut ok = power_on(&lt, index, &[0u8; 248], &[0u8; 3], false, false);
         let peer = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, ADDR_LE_PUBLIC];
         let refused = command_status_event(op::HCI_DISCONNECT, 0x0c);
-        let mut failed = disconnection_complete_event(0x0041);
+        let unknown = command_status_event(op::HCI_DISCONNECT, 0x02);
+        let mut failed = disconnection_complete_event(0x0042);
         failed.params[0] = 0x0c;
-        for (handle_nr, answer) in [(0x0040, refused), (0x0041, failed)] {
+        let mut down = Vec::new();
+        for (handle_nr, answer) in [(0x0040, refused), (0x0041, unknown), (0x0042, failed)] {
             let peer6 = [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5];
             lt.enqueue_event(le_conn_complete_event(handle_nr, peer6));
             let _ = crate::pump::pump_once(index as usize);
@@ -7635,20 +7639,18 @@ mod tests {
             ok &= handle(&mgmt_cmd(OP_DISCONNECT, index, &peer)).is_empty();
             lt.enqueue_event(answer);
             let _ = crate::pump::pump_once(index as usize);
-            let seen = |opcode: u16| {
-                CAPTURED
-                    .lock()
-                    .iter()
-                    .any(|e| e[..2] == opcode.to_le_bytes())
-            };
-            ok &= seen(EV_DEVICE_DISCONNECTED)
-                && CAPTURED.lock().iter().any(|e| {
-                    e.len() == 16
-                        && e[6..8] == OP_DISCONNECT.to_le_bytes()
-                        && e[8] == STATUS_SUCCESS
-                        && e[9..] == peer
-                })
-                && crate::pump::connection_count(index as usize) == Some(0);
+            let reason = CAPTURED
+                .lock()
+                .iter()
+                .find(|e| e[..2] == EV_DEVICE_DISCONNECTED.to_le_bytes())
+                .and_then(|e| e.last().copied());
+            down.push(reason);
+            ok &= CAPTURED.lock().iter().any(|e| {
+                e.len() == 16
+                    && e[6..8] == OP_DISCONNECT.to_le_bytes()
+                    && e[8] == STATUS_SUCCESS
+                    && e[9..] == peer
+            }) && crate::pump::connection_count(index as usize) == Some(0);
         }
         if let Some(prev) = previous {
             narf_filesystem::bluetooth::install_mgmt_event_sink(prev);
@@ -7656,6 +7658,10 @@ mod tests {
         cleanup_mgmt();
         if !ok {
             return TestResult::Fail("a disconnect that the controller refused kept the link");
+        }
+        // 0x03: ended by the remote host, as Linux reads the reason 0x13.
+        if down != [None, Some(0x03), Some(0x03)] {
+            return TestResult::Fail("the end of the link was not reported as Linux does");
         }
         TestResult::Pass
     }

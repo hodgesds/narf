@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use narf_filesystem::bluetooth::{BT_SECURITY_LOW, BT_SECURITY_SDP};
 
-use super::{Connection, OutboundKind, PumpCore, SmpSession};
+use super::{Connection, OutboundKind, PumpCore, SmpSession, STATUS_UNKNOWN_CONNECTION_ID};
 use crate::classic;
 use crate::classic_security::mgmt_status_for;
 use crate::gap;
@@ -45,6 +45,8 @@ pub(super) struct LinkReport {
     for_pairing: bool,
     /// LE: the peer has been unpaired, and its parameters go with the link.
     unpaired: bool,
+    /// The controller has refused to end it.
+    refused: bool,
 }
 
 impl LinkReport {
@@ -306,11 +308,29 @@ impl PumpCore {
         }
     }
 
+    /// The controller refused to end the link `handle`, with `status`. The
+    /// host is done with it all the same, and whoever has asked is answered.
+    /// A link that the controller does not know has ended before. Of any
+    /// other userspace is not told that it is down, as it may be up on the air
+    /// (Linux `hci_cs_disconnect`).
+    pub(super) fn disconnect_refused(&mut self, handle: u16, status: u8) {
+        if status == STATUS_UNKNOWN_CONNECTION_ID {
+            self.disconnect_failed(handle);
+            return;
+        }
+        if let Some(conn) = self.connection_mut(handle) {
+            conn.report.refused = true;
+        }
+        self.link_ended(handle, REASON_UNSPECIFIED);
+    }
+
     /// The controller could not end the link `handle`. The host is done with it
-    /// all the same (Linux `hci_abort_conn_sync`, `hci_conn_failed`).
+    /// all the same, for the reason it gave (Linux `hci_abort_conn_sync`,
+    /// `hci_conn_failed`).
     pub(super) fn disconnect_failed(&mut self, handle: u16) {
-        if self.disconnecting.contains(&handle) {
-            self.link_ended(handle, REASON_UNSPECIFIED);
+        let ending = self.disconnecting.iter().find(|(h, _)| *h == handle);
+        if let Some((_, reason)) = ending.copied() {
+            self.link_ended(handle, reason);
         }
     }
 
@@ -346,7 +366,7 @@ impl PumpCore {
         let disconnecting = self
             .disconnecting
             .iter()
-            .position(|h| *h == handle)
+            .position(|(h, _)| *h == handle)
             .and_then(|i| self.disconnecting.remove(i));
         let late = self
             .connection(handle)
@@ -404,7 +424,9 @@ impl PumpCore {
             return;
         }
         let peer = &conn.peer_addr;
-        crate::mgmt::device_disconnected(index, conn.le, peer, reason, conn.auth_failure);
+        if !conn.report.refused {
+            crate::mgmt::device_disconnected(index, conn.le, peer, reason, conn.auth_failure);
+        }
         crate::mgmt::security_level_changed(index, conn.le, peer, BT_SECURITY_SDP, 0x00);
     }
 }

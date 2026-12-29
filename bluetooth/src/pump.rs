@@ -868,7 +868,8 @@ pub struct PumpCore {
     /// oldest entry. A second disconnect for a handle already
     /// queued here is refused as already-disconnecting instead of
     /// sending the controller a duplicate Disconnect.
-    disconnecting: VecDeque<u16>,
+    /// The reason is the one given to the controller.
+    disconnecting: VecDeque<(u16, u8)>,
     /// Write_Inquiry_Mode mode awaiting its Command Complete;
     /// applied to `classic.inquiry_mode` only on success.
     pending_inquiry_mode: Option<u8>,
@@ -4705,25 +4706,25 @@ impl PumpCore {
         if self.connection(handle).is_none() {
             return Err(DisconnectError::UnknownHandle);
         }
-        if self.disconnecting.contains(&handle) {
+        if self.disconnecting.iter().any(|(h, _)| *h == handle) {
             return Err(DisconnectError::AlreadyDisconnecting);
         }
         self.send_command(op::HCI_DISCONNECT, &gap::build_disconnect(handle, reason))
             .map_err(|_| DisconnectError::Transport)?;
-        self.disconnecting.push_back(handle);
+        self.disconnecting.push_back((handle, reason));
         Ok(())
     }
 
     /// Resolve a refused HCI Disconnect Command Status: no Disconnection
     /// Complete follows, so the oldest disconnect in flight ends here
-    /// ([`Self::disconnect_failed`]). A successful status is a no-op: the
+    /// ([`Self::disconnect_refused`]). A successful status is a no-op: the
     /// Disconnection Complete is the completion.
     fn on_disconnect_command_done(&mut self, opcode: u16, status: u8) {
         if opcode != op::HCI_DISCONNECT || status == 0 {
             return;
         }
-        if let Some(handle) = self.disconnecting.front().copied() {
-            self.disconnect_failed(handle);
+        if let Some((handle, _)) = self.disconnecting.front().copied() {
+            self.disconnect_refused(handle, status);
         }
     }
 
