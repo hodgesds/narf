@@ -115,6 +115,7 @@ fn limit_mtu(net_ns_id: u64, name: &str, mtu: i32) {
     sysctl::set_device_in(net_ns_id, name, Key::Mtu, mtu);
     MTU_LIMITED.store(true, Ordering::Relaxed);
     iface::mtu_changed();
+    super::route::cache_flush(net_ns_id);
 }
 
 /// `ndisc_router_discovery`: the device has heard a router, whose M and O flags are the
@@ -459,6 +460,9 @@ fn take_mtu(dev: &NetIfaceSnapshot) {
         super::route::mtu::device_changed(net_ns_id, name, dev.mtu, before);
     }
     sysctl::set_device_in(net_ns_id, name, Key::Mtu, mtu);
+    if before != mtu {
+        super::route::cache_flush(net_ns_id);
+    }
 }
 
 /// `addrconf_notify` for NETDEV_CHANGEMTU: IPv6 is over on a device whose MTU is too

@@ -101,7 +101,18 @@ fn forget_waiting(iface: &str) {
 fn netdevice_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
     let dev = info.dev;
     match event {
-        nn::NETDEV_CHANGEADDR => crate::arp_cache::flush(&dev.name, false),
+        nn::NETDEV_CHANGEADDR => {
+            crate::arp_cache::flush(&dev.name, false);
+            crate::route::cache_flush(dev.net_ns_id);
+            // The address of the sender goes with the way here.
+            crate::ipv6::route::cache_flush(dev.net_ns_id);
+        }
+        // `fib_netdev_event`. IPv6 looks itself.
+        nn::NETDEV_CHANGEMTU => crate::route::cache_flush(dev.net_ns_id),
+        nn::NETDEV_CHANGENAME => {
+            crate::route::cache_flush(dev.net_ns_id);
+            crate::ipv6::route::cache_flush(dev.net_ns_id);
+        }
         nn::NETDEV_CHANGE => {
             if dev.no_carrier() && conf::everywhere(&dev.name, Key::ArpEvictNocarrier) {
                 crate::arp_cache::flush(&dev.name, true);

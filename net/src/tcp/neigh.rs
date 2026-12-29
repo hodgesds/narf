@@ -39,12 +39,15 @@ impl Neighbour {
         self.confirms = true;
     }
 
-    /// `__sk_dst_reset`: the connection has another way.
+    /// `__sk_dst_set`: the connection has another way, and what the peer has got came by
+    /// the old one.
     pub(super) fn reset(&mut self) {
-        *self = Self {
-            confirms: self.confirms,
-            ..Self::default()
-        };
+        *self = Self::default();
+    }
+
+    /// `__sk_dst_check`: the same for a way that leads to the same neighbour.
+    pub(super) fn forget_progress(&mut self) {
+        self.confirms = false;
     }
 }
 

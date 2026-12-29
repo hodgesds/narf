@@ -23,8 +23,10 @@ pub(crate) fn learn_info_in(net_ns_id: u64, route: Route) -> bool {
         });
         if let Some((node, at)) = known {
             let known = &mut g.items_mut(node)[at].route;
-            known.pref = route.pref;
             known.valid_deadline_ns = route.valid_deadline_ns;
+            if core::mem::replace(&mut known.pref, route.pref) != route.pref {
+                tables.changed();
+            }
         } else {
             let twin = position(g, prefix, len, |r| {
                 let twin = &r.route;
@@ -43,6 +45,7 @@ pub(crate) fn learn_info_in(net_ns_id: u64, route: Route) -> bool {
                 return false;
             }
             insert_sorted(g, NamespacedRoute::new(net_ns_id, route.clone(), true));
+            tables.changed();
         }
         known.is_some()
     };

@@ -4210,9 +4210,15 @@ retransmission is as old as `tcp_retries2` (15) retransmissions would take
 starting from 200 ms, 924.6 s; an orphan gets `tcp_orphan_retries` (0 stands
 for 8, 102.2 s); `TCP_USER_TIMEOUT` replaces the time, and the timer is
 brought forward to it. After `tcp_retries1` (3) the route is looked up again
-and, with `tcp_mtu_probing`, the segment size lowered (`tcp::mtu_probe`). If there is no
-route over IPv4 then, or the device is gone, nothing is sent: each segment looks for a route
-and counts as `OutNoRoutes` without one (`__ip_queue_xmit`). An ACK that advances `SND.UNA` renews the budget. An active open gets
+and, with `tcp_mtu_probing`, the segment size lowered (`tcp::mtu_probe`). A connection keeps
+its way (device, next hop, metrics) until the routes change (`tcp::way`, `__sk_dst_check`):
+each namespace counts, for IPv4 and for IPv6, the changes of its routes and rules, of the state,
+the MTU and the hardware address of its devices, of its IPv4 addresses, and of what redirects
+say (`route::changes_in`, `ipv6::route::changes_in`; `rt_genid`, `fn_sernum`). The next segment
+after a change looks the way up again, and the segment size follows its MTU
+(`tcp_current_mss`). While there is no way, nothing is sent and each segment looks for one
+again; it counts in `OutNoRoutes`, and over IPv6 leaves the soft error `ENETUNREACH`
+(`__ip_queue_xmit`, `inet6_csk_xmit`). An ACK that advances `SND.UNA` renews the budget. An active open gets
 `tcp_syn_linear_timeouts` (4) timeouts of 1 s and then `tcp_syn_retries` (6)
 that back off, and no more time than the latter take from the first SYN on; a
 SYN-ACK gets `tcp_synack_retries` (5). After the handshake `ssthresh` is not set

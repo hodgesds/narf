@@ -101,7 +101,7 @@ pub(super) fn refresh(t: &mut Tcb) {
     look(t);
     let mss = path_mss(t);
     if mss < t.cong.mss {
-        t.cong.shrink_mss(mss);
+        t.cong.scale_mss(mss);
     }
 }
 

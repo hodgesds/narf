@@ -121,6 +121,7 @@ pub(crate) fn insert_share_in(
         }
         if replace {
             replace_at(g, node, equals, entry, any_iface)?;
+            tables.changed();
             drop(tables);
             super::recheck_carrier(net_ns_id, &iface, linkdown);
             forget_orphaned_redirects();
@@ -140,6 +141,7 @@ pub(crate) fn insert_share_in(
         return Err(ENOENT as i32);
     }
     insert_sorted(g, entry);
+    tables.changed();
     drop(tables);
     super::recheck_carrier(net_ns_id, &iface, linkdown);
     Ok(())
@@ -218,6 +220,7 @@ pub(crate) fn delete_in(net_ns_id: u64, which: &RouteKey<'_>, any_iface: bool) -
             i == first || (sibling && (any_iface || which.iface == Some(r.route.iface.as_str())));
         !goes
     });
+    tables.changed();
     drop(tables);
     forget_orphaned_redirects();
     true
@@ -313,6 +316,7 @@ pub(crate) fn add_own_in(net_ns_id: u64, route: Route) -> bool {
             ..NamespacedRoute::new(net_ns_id, route, false)
         };
         insert_sorted(g, entry);
+        tables.changed();
     }
     super::recheck_carrier(net_ns_id, &iface, linkdown);
     true
@@ -338,6 +342,7 @@ pub(crate) fn own_prefix_route_in(net_ns_id: u64, own: &Route, deadline_ns: Opti
         Some(deadline_ns) => g.items_mut(node)[at].route.valid_deadline_ns = deadline_ns,
         None => {
             g.remove(node, at);
+            tables.changed();
         }
     }
 }

@@ -58,6 +58,7 @@ mod peer_fin;
 mod snmp;
 mod ts_offset;
 mod tw_socks;
+mod way;
 mod window;
 
 static CAPTURE: IrqSafeSpinLock<Vec<Vec<u8>>> = IrqSafeSpinLock::new(Vec::new());

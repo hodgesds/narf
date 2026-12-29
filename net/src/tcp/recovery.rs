@@ -1838,7 +1838,7 @@ fn enter_loss(t: &mut Tcb) {
 /// with it, and no timeout is counted.
 pub(crate) fn simple_retransmit(t: &mut Tcb, mss: u32) -> bool {
     let old = t.cong.mss;
-    t.cong.shrink_mss(mss.min(old));
+    t.cong.scale_mss(mss.min(old));
     let new = t.cong.mss;
     t.loss.prior_cwnd = rescale_window(t.loss.prior_cwnd, old, new);
     t.loss.prior_ssthresh = rescale_window(t.loss.prior_ssthresh, old, new);

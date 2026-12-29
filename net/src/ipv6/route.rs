@@ -41,7 +41,7 @@ extern crate alloc;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_map::{TcbChunks, TcbSet};
 
@@ -258,6 +258,8 @@ struct Tables {
     /// `RT6_TABLE_HAS_DFLT_ROUTER` of the main table: a default router was advertised
     /// since the namespace became a router.
     default_router: bool,
+    /// `net->ipv6.fib6_sernum`.
+    changes: u64,
 }
 
 /// Where a route is: its table, and its place there.
@@ -276,7 +278,15 @@ impl Tables {
             others: TcbMap::new(),
             rules: RuleSet::new(DEFAULT_RULES),
             default_router: false,
+            changes: 0,
         }
+    }
+
+    /// `fib6_update_sernum`, `rt_genid_bump_ipv6`: whoever keeps a way that it has looked up
+    /// looks it up again.
+    fn changed(&mut self) {
+        self.changes += 1;
+        CHANGES.fetch_add(1, Ordering::Release);
     }
 
     /// `fib6_get_table`.
@@ -358,6 +368,7 @@ impl Tables {
             others,
             rules,
             default_router: _,
+            changes: _,
         } = self;
         let mut elsewhere: Option<Result<Place, i32>> = None;
         let found = rules.lookup(
@@ -389,6 +400,25 @@ impl Tables {
 }
 
 static ROUTES: PerNet<Tables> = PerNet::new(Tables::new());
+
+/// How often the ways of any namespace have changed, as in [`crate::route::changes`].
+static CHANGES: AtomicU64 = AtomicU64::new(0);
+
+/// See [`CHANGES`].
+pub(crate) fn changes() -> u64 {
+    CHANGES.load(Ordering::Acquire)
+}
+
+/// `rt6_get_cookie`: another number than before if a way that was looked up in namespace
+/// `net_ns_id` may be another one now.
+pub(crate) fn changes_in(net_ns_id: u64) -> u64 {
+    ROUTES.of(net_ns_id).lock().changes
+}
+
+/// Something that ways depend on has changed in namespace `net_ns_id`.
+pub(crate) fn cache_flush(net_ns_id: u64) {
+    ROUTES.of(net_ns_id).lock().changed();
+}
 /// Whether some route's gateway may be silent: an answer looks for its routes
 /// only then.
 static SILENT: AtomicBool = AtomicBool::new(false);
@@ -458,6 +488,7 @@ pub fn add_in(net_ns_id: u64, route: Route) {
         ..NamespacedRoute::new(net_ns_id, route, false)
     };
     insert_sorted(&mut g.main, entry);
+    g.changed();
     drop(g);
     recheck_carrier(net_ns_id, &iface, linkdown);
     forget_orphaned_redirects();
@@ -488,6 +519,7 @@ pub(crate) fn carrier_changed(net_ns_id: u64, iface: &str, carrier: bool) {
     for r in tables.iter_mut().filter(|r| r.route.iface == iface) {
         r.linkdown = !carrier;
     }
+    tables.changed();
 }
 
 /// Add `entry` behind the routes of its prefix that are as good: they are by
@@ -571,6 +603,9 @@ pub(crate) fn learn_in(net_ns_id: u64, route: Route) -> bool {
             let r = &mut g.items_mut(node)[at];
             r.route.valid_deadline_ns = route.valid_deadline_ns;
             let old = core::mem::replace(&mut r.route.pref, route.pref);
+            if old != route.pref {
+                tables.changed();
+            }
             drop(tables);
             if old != route.pref {
                 tell(net_ns_id, RTM_NEWROUTE, route);
@@ -596,6 +631,7 @@ pub(crate) fn learn_in(net_ns_id: u64, route: Route) -> bool {
             return false;
         }
         insert_sorted(g, NamespacedRoute::new(net_ns_id, route.clone(), true));
+        tables.changed();
     }
     if let Some(replaced) = replaced {
         tell(net_ns_id, RTM_DELROUTE, replaced);
@@ -627,12 +663,18 @@ pub(crate) fn neighbours_failed(mut failed: Vec<super::ndp::FailedNeigh>) {
     };
     let now = monotonic_ns();
     ROUTES.for_each(|routes| {
+        let mut found = false;
         for r in routes.iter_mut() {
             let gateway = r.route.gateway.as_ref();
             if gateway.is_some_and(|gateway| has_failed(r.net_ns_id, &r.route.iface, gateway)) {
                 r.silent_since = Some(now);
                 SILENT.store(true, Ordering::Release);
+                found = true;
             }
+        }
+        // `ip6_link_failure`: there may be another router.
+        if found {
+            routes.changed();
         }
     });
     forget_redirects(|ns, _, r| has_failed(ns, &r.iface, &r.target));
@@ -720,6 +762,7 @@ pub(crate) fn purge_learned_in(net_ns_id: u64, listens: impl Fn(&str) -> bool) {
             }
             stays
         });
+        tables.changed();
         gone
     };
     for route in gone {
@@ -745,6 +788,9 @@ pub(crate) fn forget_learned_in(
         let known = position(g, prefix, prefix_len, is_it);
         let gone = known.map(|(node, at)| g.items(node)[at].route.clone());
         remove_from(g, prefix, prefix_len, is_it);
+        if gone.is_some() {
+            tables.changed();
+        }
         gone
     };
     if let Some(gone) = gone {
@@ -765,6 +811,7 @@ pub fn remove_in(net_ns_id: u64, prefix: &[u8; 16], prefix_len: u8, iface: &str)
         r.route.iface == iface
     });
     if removed {
+        cache_flush(net_ns_id);
         forget_orphaned_redirects();
     }
     removed
@@ -825,7 +872,9 @@ pub(crate) fn table_exists_in(net_ns_id: u64, id: u32) -> bool {
 pub(crate) fn with_rules<T>(net_ns_id: u64, f: impl FnOnce(&mut RuleSet) -> T) -> T {
     let tables = ROUTES.of_mut(net_ns_id);
     let mut tables = tables.lock();
-    f(&mut tables.rules)
+    let answer = f(&mut tables.rules);
+    tables.changed();
+    answer
 }
 
 /// Whether the ports of a flow may count in namespace `net_ns_id`: to its rules,
@@ -915,7 +964,8 @@ pub fn age_tick(now_ns: u64) -> bool {
     let mut left = false;
     let mut gone: Vec<(u64, Group)> = Vec::new();
     ROUTES.for_each(|tables| {
-        let Tables { main, others, .. } = tables;
+        let before = gone.len();
+        let Tables { main, others, .. } = &mut *tables;
         let others = others.iter_mut().map(|(id, table)| (*id, table));
         for (id, g) in core::iter::once((TABLE_MAIN, main)).chain(others) {
             g.retain(|r| {
@@ -927,6 +977,9 @@ pub fn age_tick(now_ns: u64) -> bool {
                 stays
             });
             left |= g.inner_first().any(|r| r.route.valid_deadline_ns != 0);
+        }
+        if gone.len() != before {
+            tables.changed();
         }
     });
     forget_orphaned_redirects();
@@ -1347,6 +1400,10 @@ pub(crate) fn redirect_in(
     }
     REDIRECTED.store(!table.is_empty(), Ordering::Relaxed);
     drop(table);
+    if router.is_some() {
+        // `rt6_insert_exception`: every connection to the destination goes by it.
+        cache_flush(net_ns_id);
+    }
     super::dst_gc::exception_came(net_ns_id);
     router.is_some()
 }
@@ -1366,12 +1423,28 @@ fn forget_redirects(gone: impl Fn(u64, &[u8; 16], &Redirect) -> bool) {
     if !REDIRECTED.load(Ordering::Relaxed) {
         return;
     }
-    let mut table = REDIRECTS.lock();
-    table.retain(|(net_ns_id, dst), redirects| {
-        redirects.retain(|r| !gone(*net_ns_id, dst, r));
-        !redirects.is_empty()
-    });
-    REDIRECTED.store(!table.is_empty(), Ordering::Relaxed);
+    // The namespace of those that went, and whether there were others.
+    let mut one: Option<u64> = None;
+    let mut several = false;
+    {
+        let mut table = REDIRECTS.lock();
+        table.retain(|(net_ns_id, dst), redirects| {
+            let held = redirects.len();
+            redirects.retain(|r| !gone(*net_ns_id, dst, r));
+            if redirects.len() != held {
+                several |= one.is_some_and(|one| one != *net_ns_id);
+                one = Some(*net_ns_id);
+            }
+            !redirects.is_empty()
+        });
+        REDIRECTED.store(!table.is_empty(), Ordering::Relaxed);
+    }
+    // `rt6_remove_exception`: whoever goes by one looks again.
+    match one {
+        Some(_) if several => ROUTES.for_each(Tables::changed),
+        Some(net_ns_id) => cache_flush(net_ns_id),
+        None => {}
+    }
 }
 
 /// A route takes the redirects of its router with it (`fib6_del_route`).
@@ -1564,6 +1637,7 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
         for (id, table) in &mut tables.others {
             without_device(*id, table, iface, &mut gone);
         }
+        tables.changed();
     }
     forget_orphaned_redirects();
     // `fib6_clean_all_skip_notify`.
@@ -1600,6 +1674,7 @@ pub(crate) fn device_up(net_ns_id: u64, iface: &str) {
             r.dead = false;
             r.linkdown = linkdown;
         }
+        tables.changed();
     }
     recheck_carrier(net_ns_id, iface, linkdown);
 }
@@ -1607,8 +1682,12 @@ pub(crate) fn device_up(net_ns_id: u64, iface: &str) {
 /// Drop every route out of an interface that is unregistered.
 pub(crate) fn remove_interface(iface: &str) {
     ROUTES.for_each(|tables| {
+        let held = tables.len();
         for routes in tables.all_mut() {
             routes.retain(|entry| entry.route.iface != iface);
+        }
+        if tables.len() != held {
+            tables.changed();
         }
     });
     forget_redirects(|_, _, redirect| redirect.iface == iface);

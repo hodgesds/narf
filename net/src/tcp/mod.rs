@@ -91,5 +91,6 @@ pub mod tstamp;
 mod tunables;
 pub mod tw;
 pub mod txhash;
+mod way;
 pub(crate) mod window;
 pub mod within_host;

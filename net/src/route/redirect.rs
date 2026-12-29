@@ -32,6 +32,7 @@ fn lasts_ns() -> u64 {
 /// `ipv4_sysctl_rtcache_flush`, which `net.ipv4.route.flush` asks for.
 pub(crate) fn flush(net_ns_id: u64) {
     forget(Some(net_ns_id), None, None);
+    super::cache_flush(net_ns_id);
 }
 
 /// `struct fib_nh_exception`, with the next hop that it belongs to.
@@ -87,6 +88,8 @@ pub(super) fn instead_of(
         }
     }
     change(|table| table.remove(&key));
+    // `ip_del_fnhe`: whoever still goes by it looks again.
+    super::cache_flush(net_ns_id);
     None
 }
 
@@ -190,6 +193,8 @@ pub(crate) fn heard(flow: &Flow4<'_>, said: &Redirect<'_>) -> Option<[u8; 4]> {
     };
     let key = place(net_ns_id, flow.dst);
     change(|table| table.insert(key, learned));
+    // `update_or_create_fnhe`: every connection to the destination goes by it.
+    super::cache_flush(net_ns_id);
     Some(said.gateway)
 }
 
