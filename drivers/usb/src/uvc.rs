@@ -3111,7 +3111,8 @@ impl crate::uvc_status::Camera for ListenedCamera {
         let dci = endpoint.dci();
         // As a rule it is there since the camera was bound.
         if controller.endpoint_kind(slot, generation, dci).is_none() {
-            let there = UvcTransport::configure_endpoints(&*controller, slot, &[endpoint]);
+            let endpoints = [endpoint];
+            let there = UvcTransport::configure_endpoints(&*controller, slot, &endpoints);
             let _ = there.await;
         }
         for _ in 0..crate::uvc_status::OPEN_TRIES {
