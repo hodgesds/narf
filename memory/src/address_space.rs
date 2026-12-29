@@ -10390,7 +10390,9 @@ impl AddressSpace {
     /// Number of mapped regions.
     #[inline]
     pub fn region_count(&self) -> usize {
-        self.regions.lock().len() + self.huge_regions.lock().len()
+        // `huge_regions` first, as everywhere.
+        let huge = self.huge_regions.lock();
+        self.regions.lock().len() + huge.len()
     }
 
     /// Return whether `vaddr` belongs to a registered base-page or hardware

@@ -12,6 +12,33 @@
 use narf_kernel_test::{kernel_test_in, TestResult};
 use narf_lib::sync::SharedRegistryLock;
 
+/// Interrupts are on until this is dropped. The harness masks them, kernel
+/// tasks run with them on, and with them masked nobody waits for another task.
+#[derive(Debug)]
+pub(crate) struct InterruptsOn {
+    were_on: bool,
+}
+
+impl InterruptsOn {
+    /// The caller has no lock.
+    pub(crate) fn new() -> Self {
+        let were_on = narf_arch::interrupts_enabled();
+        // SAFETY: the test has no lock and nothing half done; `drop` restores
+        // the harness's mask.
+        unsafe { narf_arch::enable_interrupts() };
+        Self { were_on }
+    }
+}
+
+impl Drop for InterruptsOn {
+    fn drop(&mut self) {
+        if !self.were_on {
+            // SAFETY: back to what the harness had.
+            unsafe { narf_arch::disable_interrupts() };
+        }
+    }
+}
+
 fn smoke_scheduler_direct_handoff_is_local_only() -> TestResult {
     if !crate::direct_handoff_is_local(3, 3)
         || crate::direct_handoff_is_local(3, 4)
