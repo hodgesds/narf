@@ -19,7 +19,7 @@ use crate::leaf::__set_accessed_for_test;
 use crate::lru::tests::{charge_to, check, on_list, Check, Groups};
 use crate::shmem_object::ShmemObject;
 use crate::vmstat::events;
-use crate::{ClearRefs, PhysFrame, VirtAddr, ZramBackend};
+use crate::{ClearRefs, PhysFrame, VirtAddr, VmaAdvice, ZramBackend};
 
 /// Run `body` with an empty swap area, which has to be empty again after it.
 fn run(body: impl FnOnce() -> Check) -> TestResult {
@@ -254,6 +254,61 @@ fn smoke_vmscan_takes_the_oldest_of_all_owners() -> TestResult {
     })
 }
 kernel_test_in!("memory/vmscan", smoke_vmscan_takes_the_oldest_of_all_owners);
+
+/// The use of a page keeps it only if it tells that the page will be used again: not if the
+/// program goes through the mapping once or reads here and there, and in a pass for a cgroup
+/// not if the process is in another one.
+fn smoke_vmscan_use_that_tells_nothing_keeps_no_page() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3a70_0000;
+    run(|| {
+        let groups = Groups::new(&[None])?;
+        let id = groups.id(0);
+        // What the pages were advised, the process that has them, and whether use keeps them.
+        let cases = [
+            (VmaAdvice::Normal, 0, true),
+            (VmaAdvice::Sequential, 0, false),
+            (VmaAdvice::Random, 0, false),
+            // No cgroup has a process of this number.
+            (VmaAdvice::Normal, u64::MAX, false),
+        ];
+        for (advice, pid, keeps) in cases {
+            let space = space_with(BASE, 1, id)?;
+            crate::migrate::__resolve_with_process_for_test(&space, pid);
+            let at = page(BASE, 0);
+            let node = space
+                .page_backing(at)
+                .map_or(0, |(_, phys)| node_for_phys(phys.raw()));
+            let ctx = ReclaimCtx::for_memcg(id, 1);
+            let outcome = (|| {
+                // SAFETY: the transaction is held.
+                let advised = space.with_vma_transaction(|| unsafe {
+                    space.advise_vmas_locked(BASE, BASE + PAGE_SIZE, advice)
+                });
+                check(advised.is_ok(), "the advice was refused")?;
+                // SAFETY: the fixture's live root.
+                let used = unsafe { __set_accessed_for_test(space.root, at) };
+                check(used, "the page cannot be marked used")?;
+                let _scope = crate::context::MemallocScope::reclaim();
+                Pass::new(&ctx, 200).shrink_inactive(id, node, Lru::InactiveAnon, 1);
+                check(
+                    is_here(&space, at) == keeps,
+                    if keeps {
+                        "a page went that was used"
+                    } else {
+                        "a page stays for a use that tells nothing"
+                    },
+                )
+            })();
+            leave(space);
+            outcome?;
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "memory/vmscan",
+    smoke_vmscan_use_that_tells_nothing_keeps_no_page
+);
 
 /// A page that was used since the last look stays, and is active if it was used twice.
 fn smoke_vmscan_used_page_stays() -> TestResult {

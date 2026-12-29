@@ -915,7 +915,9 @@ pub fn active::is_active(phys: PhysAddr) -> bool;
 /// their list in clusters of 32. An active one becomes inactive when the inactive ones are
 /// few (`inactive_is_low`) or came back too often; one of a file that a program runs and used
 /// stays once more. An inactive one that was used stays, and is active if that happened
-/// twice. `memory.min` and `memory.low` spare their part of a cgroup's pages.
+/// twice. Use through a mapping with SEQ_READ or RAND_READ does not count, and in a pass for a
+/// cgroup only that of its processes does (`invalid_folio_referenced_vma`). `memory.min` and
+/// `memory.low` spare their part of a cgroup's pages.
 /// The caches of files register what a pass needs of them: how a page is, to unmap pages, and
 /// to free one that is clean and that nobody else has. Each finds the page by its name with
 /// its own lock held, and does nothing if another page has the frame by then.
@@ -1717,6 +1719,11 @@ impl RegionPerms {
     pub const DONT_FORK: RegionPerms;
     pub const WIPE_ON_FORK: RegionPerms;
     pub const DONT_DUMP: RegionPerms;
+    /// Linux VM_SEQ_READ and VM_RAND_READ (MADV_SEQUENTIAL, MADV_RANDOM), of which a
+    /// mapping has one at most. Its use of a page does not keep the page from reclaim
+    /// (`vma_has_recency`).
+    pub const SEQ_READ: RegionPerms;
+    pub const RAND_READ: RegionPerms;
     /// The opposites of Linux VM_MAYWRITE and VM_MAYEXEC: mprotect never
     /// gives the mapping that access (AddressSpaceError::AccessDenied). Set
     /// when the mapping is published; asked by mprotect_range under the region
@@ -2114,7 +2121,7 @@ impl AddressSpace {
     pub fn madvise_guard_remove(&self, base: VirtAddr, len: u64)
         -> Result<(), AddressSpaceError>;
     /// `madvise_vma_behavior` for the advice a mapping keeps: set or clear
-    /// DONT_FORK, WIPE_ON_FORK or DONT_DUMP on `[lo, hi)`, cutting the first
+    /// DONT_FORK, WIPE_ON_FORK, DONT_DUMP, SEQ_READ and RAND_READ on `[lo, hi)`, cutting the first
     /// and last mapping. The first mapping the advice is not for ends it with
     /// `AlignmentMismatch` (EINVAL), the ones before it changed;
     /// `MappingLimit` and `AllocationFailed` are EAGAIN; holes are not

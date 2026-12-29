@@ -78,6 +78,7 @@ pub(crate) use ksm_vm::{ksm_compatible, KsmCursor};
 pub use late_put::{put_last_users, set_last_user_hook, LateUser};
 pub use map_count::{max_map_count, set_max_map_count, DEFAULT_MAX_MAP_COUNT};
 pub use nofault::{kernel_page_size, kernel_phys_addr, NofaultReader};
+pub(crate) use page_age::PageUse;
 pub use page_monitor::{pagemap, ClearRefs, LockedPage, MemSizeStats, PageView};
 use region_index::RegionIndex;
 pub use remote_access::{RemoteAccess, RemoteBuf};
@@ -819,7 +820,23 @@ impl RegionPerms {
     /// other internal flags.
     pub const HAD_PAGES: RegionPerms = RegionPerms(1 << 34);
 
+    /// Linux `VM_SEQ_READ` (`MADV_SEQUENTIAL`): the program goes through the mapping once, so
+    /// that its use of a page says nothing of the next one. Bit 35, preserved as
+    /// [`Self::DONT_FORK`] is.
+    pub const SEQ_READ: RegionPerms = RegionPerms(1 << 35);
+
+    /// Linux `VM_RAND_READ` (`MADV_RANDOM`): the program reads here and there. Bit 36,
+    /// preserved as [`Self::DONT_FORK`] is.
+    pub const RAND_READ: RegionPerms = RegionPerms(1 << 36);
+
     pub const PROT_MASK: RegionPerms = RegionPerms(0b111);
+
+    /// `vma_has_recency`: whether the use of a page through this mapping tells that it will
+    /// be used again.
+    #[inline]
+    pub const fn has_recency(self) -> bool {
+        self.0 & (Self::SEQ_READ.0 | Self::RAND_READ.0) == 0
+    }
 
     /// `accountable_mapping`: whether a new mapping with these flags counts in
     /// `vm_committed_as`: one that the program can fill with pages of its own.

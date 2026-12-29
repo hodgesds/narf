@@ -981,7 +981,8 @@ impl WriteOut {
         let mut used = false;
         for owner in owners {
             // Each is asked, so that all of them start anew.
-            used |= self.spaces.get(owner.root)?.page_use(owner.va, phys).used;
+            let space = self.spaces.get(owner.root)?;
+            used |= space.page_use(owner.va, phys, true).used;
         }
         Some(used)
     }

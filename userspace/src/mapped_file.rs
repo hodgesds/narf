@@ -5228,8 +5228,8 @@ pub(crate) fn dont_expand_at(address_space_id: u64, va: u64) -> bool {
 }
 
 /// `madvise_vma_behavior` for the advice a mapping keeps
-/// (`MADV_DONTFORK`, `MADV_WIPEONFORK`, `MADV_DONTDUMP` and their opposites) on
-/// `[start, end)`. `AlignmentMismatch` is `EINVAL`, `MappingLimit` and
+/// (`MADV_DONTFORK`, `MADV_WIPEONFORK`, `MADV_DONTDUMP` and their opposites, and
+/// `MADV_NORMAL`, `MADV_RANDOM` and `MADV_SEQUENTIAL`) on `[start, end)`. `AlignmentMismatch` is `EINVAL`, `MappingLimit` and
 /// `AllocationFailed` are `EAGAIN`; holes are the caller's to report.
 ///
 /// A driver's `VM_DONTCOPY`, `VM_DONTDUMP`, `VM_IO` and the like are in its
@@ -5280,6 +5280,10 @@ fn next_row_for_advice(
             VmaAdvice::KeepOnFork => (false, false),
             VmaAdvice::DontDump => (flags.dont_dump, false),
             VmaAdvice::DoDump => (false, flags.io || flags.pfn_map || flags.dont_expand),
+            // [`madvise_unsplittable`] did it.
+            VmaAdvice::Normal | VmaAdvice::Random | VmaAdvice::Sequential => {
+                (flags.no_split, false)
+            }
         };
         if refused {
             return (m.base.max(from), None);

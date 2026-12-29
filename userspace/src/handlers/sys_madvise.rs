@@ -321,10 +321,12 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
         // `VM_HUGEPAGE`, `VM_NOHUGEPAGE`), splitting the first and last
         // where it changes them. A driver's `vm_ops->may_split` can refuse
         // (`perf_mmap_may_split` always does): `madvise_walk_vmas` returns
-        // that EINVAL at once, ahead of any hole's ENOMEM. NARF acts on none
-        // of these flags; it keeps them only for such mappings, to know when
-        // a split would be refused.
+        // that EINVAL at once, ahead of any hole's ENOMEM. The first two go to
+        // the other mappings too, where reclaim looks at them. NARF does not act
+        // on the last two; it keeps them only for such mappings, to know when a
+        // split would be refused.
         MADV_NORMAL | MADV_SEQUENTIAL | MADV_RANDOM | MADV_HUGEPAGE | MADV_NOHUGEPAGE => {
+            use narf_memory::{AddressSpaceError, VmaAdvice};
             const VM_SEQ_READ: u8 = 1 << 0;
             const VM_RAND_READ: u8 = 1 << 1;
             const VM_HUGEPAGE: u8 = 1 << 2;
@@ -346,11 +348,23 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
             .is_err()
             {
                 ctx.set_return(errno_ret(EINVAL));
-            } else if as_ref.range_fully_mapped(base, len) {
-                ctx.set_return(SyscallReturn::ok(0));
-            } else {
-                ctx.set_return(errno_ret(ENOMEM));
+                return;
             }
+            let kept = match advice {
+                MADV_NORMAL => Some(VmaAdvice::Normal),
+                MADV_SEQUENTIAL => Some(VmaAdvice::Sequential),
+                MADV_RANDOM => Some(VmaAdvice::Random),
+                _ => None,
+            };
+            let done = kept.map_or(Ok(()), |kept| {
+                crate::mapped_file::madvise_vma_flag(&as_ref, start, start + len, kept)
+            });
+            ctx.set_return(match done {
+                Ok(()) if as_ref.range_fully_mapped(base, len) => SyscallReturn::ok(0),
+                Ok(()) => errno_ret(ENOMEM),
+                Err(AddressSpaceError::AlignmentMismatch) => errno_ret(EINVAL),
+                Err(_) => errno_ret(EAGAIN),
+            });
         }
         // `madvise_vma_behavior`: set or clear `VM_DONTDUMP`, `VM_DONTCOPY` or
         // `VM_WIPEONFORK` on every mapping of the range, cutting the first and

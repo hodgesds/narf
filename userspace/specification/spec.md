@@ -1268,8 +1268,10 @@ as no-ops, but unknown advice fails with `EINVAL`. `MADV_DONTFORK`,
 they go with a mapping through `mprotect`, `mremap` and `fork` and end with it.
 `EINVAL` is for a mapping that cannot have the advice (`MADV_WIPEONFORK` on a
 shared or file mapping, `MADV_DOFORK` on a device's, `MADV_DODUMP` on a special
-one), `EAGAIN` for `vm.max_map_count` or no memory, and `ENOMEM` for a hole. A
-fork child has neither a `DONT_FORK` mapping nor its file owner, SysV attachment
+one), `EAGAIN` for `vm.max_map_count` or no memory, and `ENOMEM` for a hole.
+`MADV_SEQUENTIAL`, `MADV_RANDOM` and `MADV_NORMAL` set or clear `SEQ_READ` and
+`RAND_READ` in the same way; what a program uses through such a mapping does not stay
+in memory for that. A fork child has neither a `DONT_FORK` mapping nor its file owner, SysV attachment
 or memory policy, and has a `WIPE_ON_FORK` one empty. A driver's own
 `VM_DONTCOPY` and `VM_DONTDUMP` stay in the mapping's owner row.
 

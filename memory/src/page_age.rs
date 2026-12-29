@@ -21,7 +21,8 @@ use crate::{PhysAddr, VirtAddr};
 /// What the mapping of a page says of it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PageUse {
-    /// It was used since this was last asked.
+    /// It was used since this was last asked, and that says something of what comes next
+    /// (`vma_has_recency`).
     pub used: bool,
     /// The mapping may run it (`VM_EXEC`).
     pub exec: bool,
@@ -35,9 +36,10 @@ const LOOK: usize = 512;
 const PAGE_OUT: usize = 256;
 
 impl AddressSpace {
-    /// `folio_referenced_one` for the mapping of `phys` at `va`, which starts anew with that.
-    /// Nothing if it is gone.
-    pub(crate) fn page_use(&self, va: VirtAddr, phys: PhysAddr) -> PageUse {
+    /// `folio_referenced_one` for the mapping of `phys` at `va`, which starts anew with that,
+    /// unless its use tells nothing or `counts` says that it does not matter. Nothing if it is
+    /// gone.
+    pub(crate) fn page_use(&self, va: VirtAddr, phys: PhysAddr, counts: bool) -> PageUse {
         let table = self.regions.lock();
         let at = va.as_u64();
         let Some(region) = table.containing(at) else {
@@ -47,9 +49,13 @@ impl AddressSpace {
         if region.phys.get(index) != Some(&phys) || self.root.as_u64() == 0 {
             return PageUse::default();
         }
-        PageUse {
+        let was_used = || {
             // SAFETY: the region lock keeps this live root's tables.
-            used: unsafe { test_and_clear_accessed_for_reclaim(self.root, va) } == Some(true),
+            let used = unsafe { test_and_clear_accessed_for_reclaim(self.root, va) };
+            used == Some(true)
+        };
+        PageUse {
+            used: counts && region.perms.has_recency() && was_used(),
             exec: region.perms.contains(RegionPerms::EXEC),
             locked: region.perms.contains(RegionPerms::LOCKED),
         }

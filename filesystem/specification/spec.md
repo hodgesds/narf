@@ -1960,7 +1960,8 @@ PFN mapping is always `VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP` and
 takes `VM_DONTCOPY` from `PrivatePfnMap::dont_copy`. `procfs::ProcVma`
 carries a VMA's `MmapVmFlags` as `vm_flags` and the `madvise` flags the
 syscall layer keeps for it as `advice` (`VM_SEQ_READ`, `VM_RAND_READ`,
-`VM_HUGEPAGE`, `VM_NOHUGEPAGE`, bits 0 to 3), which smaps prints among the
+`VM_HUGEPAGE`, `VM_NOHUGEPAGE`, bits 0 to 3), which smaps prints, with
+`RegionPerms::{SEQ_READ, RAND_READ}` of the other mappings, among the
 other `VmFlags` in the order of their Linux bits.
 `mmap_object` is for a `MAP_SHARED` mapping whose driver sets a
 `vm_ops->fault`: the pages of the object come with the faults and can be taken

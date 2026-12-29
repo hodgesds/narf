@@ -28,7 +28,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-use crate::address_space::{AddressSpace, LateUser, SharedSwapOut};
+use crate::address_space::{AddressSpace, LateUser, PageUse, SharedSwapOut};
 use crate::frame::{cow, MAX_NUMA_NODES};
 use crate::lru::{self, Cluster, Counted, FileKey, Isolated, Lru, CLUSTER};
 use crate::reclaim::{AnonScan, ReclaimCtx, ReclaimFlags, SWAPPINESS_ANON_ONLY};
@@ -153,15 +153,35 @@ pub fn deactivate_file(phys: PhysAddr, busy: bool) {
 /// The address spaces that a cluster of pages has met, by page-table root, each kept from
 /// exiting. `None` is one that is gone or about to be.
 #[derive(Default)]
-pub(crate) struct Spaces(BTreeMap<u64, Option<LateUser>>);
+pub(crate) struct Spaces {
+    met: BTreeMap<u64, Option<Met>>,
+    /// The cgroup that the pass is for, 0 for none.
+    target: u32,
+}
+
+/// An address space that is kept.
+struct Met {
+    space: LateUser,
+    /// The process that has it is in the cgroup that the pass is for (`mm_match_cgroup`), or
+    /// the pass is for all.
+    matches: bool,
+}
 
 impl core::fmt::Debug for Spaces {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_tuple("Spaces").field(&self.0.len()).finish()
+        f.debug_tuple("Spaces").field(&self.met.len()).finish()
     }
 }
 
 impl Spaces {
+    /// For a pass for cgroup `target`.
+    fn of_pass_for(target: u32) -> Self {
+        Self {
+            target,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn get(&mut self, root: PhysAddr) -> Option<&AddressSpace> {
         self.meet(root);
         self.there(root)
@@ -169,17 +189,29 @@ impl Spaces {
 
     /// Keep the one with the page tables at `root`, for [`Self::there`].
     pub(crate) fn meet(&mut self, root: PhysAddr) {
-        self.0.entry(root.as_u64()).or_insert_with(|| {
-            let space = crate::migrate::resolve_address_space(root)?;
+        let target = self.target;
+        self.met.entry(root.as_u64()).or_insert_with(|| {
+            let (space, pid) = crate::migrate::resolve_with_process(root)?;
             let space = LateUser::of(&space)?;
             // Frames that it unmapped and that wait for their batch only.
             space.flush_deferred();
-            Some(space)
+            let matches = target == 0 || pid == 0 || crate::memcg::is_member(pid, target);
+            Some(Met { space, matches })
         });
     }
 
     pub(crate) fn there(&self, root: PhysAddr) -> Option<&AddressSpace> {
-        self.0.get(&root.as_u64())?.as_deref()
+        Some(&self.met.get(&root.as_u64())?.as_ref()?.space)
+    }
+
+    /// `folio_referenced_one` for the mapping `owner` of the page at `phys`. A process outside
+    /// the cgroup that the pass is for does not keep a page there by its use of it
+    /// (`invalid_folio_referenced_vma`). `None` if it cannot be asked.
+    fn page_use(&mut self, owner: Owner, phys: PhysAddr) -> Option<PageUse> {
+        self.meet(owner.root);
+        let met = self.met.get(&owner.root.as_u64())?.as_ref()?;
+        let page = met.space.page_use(owner.va, phys, met.matches);
+        Some(page)
     }
 }
 
@@ -209,7 +241,7 @@ fn references(spaces: &mut Spaces, folio: &Isolated) -> Option<References> {
         crate::rmap::for_each_owner(phys, |owner| owners.push((phys, owner)));
     }
     for (phys, owner) in owners {
-        let page = spaces.get(owner.root)?.page_use(owner.va, phys);
+        let page = spaces.page_use(owner, phys)?;
         found.used += u32::from(page.used);
         found.exec |= page.used && page.exec;
         found.locked |= page.locked;
@@ -288,6 +320,8 @@ struct Allowed {
     swap: bool,
     /// Take pages that were used lately too (`ignore_references`).
     used: bool,
+    /// Whose use of a page counts: that of the processes in this cgroup, 0 for all.
+    by: u32,
 }
 
 /// `shrink_folio_list`: free the pages of `taken` that may go, and put the others back.
@@ -295,7 +329,7 @@ struct Allowed {
 fn shrink_cluster(taken: &Cluster, allowed: Allowed, node: usize) -> Shrunk {
     let mut shrunk = Shrunk::default();
     let mut fates = [Fate::Keep; CLUSTER];
-    let mut spaces = Spaces::default();
+    let mut spaces = Spaces::of_pass_for(allowed.by);
     let pages = taken.pages();
     for (page, fate) in pages.iter().zip(&mut fates) {
         *fate = first_look(page, allowed, &mut spaces, &mut shrunk);
@@ -581,6 +615,7 @@ pub(crate) fn reclaim_pages(pages: &[Isolated]) -> usize {
         unmap: true,
         swap: crate::swap::has_free_slots(),
         used: true,
+        by: 0,
     };
     let mut freed = 0;
     for part in pages.chunks(CLUSTER) {
@@ -686,6 +721,7 @@ impl<'a> Pass<'a> {
                 unmap: !has(ReclaimFlags::NO_UNMAP),
                 swap: !has(ReclaimFlags::NO_SWAP) && !has(ReclaimFlags::NO_UNMAP),
                 used: false,
+                by: ctx.memcg as u32,
             },
             kswapd: Reclaimer::of(ctx) == Some(Reclaimer::Kswapd),
             priority: DEF_PRIORITY,
@@ -985,7 +1021,7 @@ impl<'a> Pass<'a> {
         // `None`: this pass may not touch it, and it stays as it is (`may_unmap` in
         // `isolate_lru_folios`).
         let mut stays = [Some(false); CLUSTER];
-        let mut spaces = Spaces::default();
+        let mut spaces = Spaces::of_pass_for(self.memcg);
         for (page, stays) in taken.pages().iter().zip(&mut stays) {
             if !self.allowed.unmap {
                 *stays = (!is_mapped(page)).then_some(false);
