@@ -1890,6 +1890,8 @@ impl AddressSpace {
     /// The base-page mappings that `[base, base+len)` touches, in order.
     pub fn regions_metadata_intersecting(&self, base: VirtAddr, len: u64)
         -> Vec<RegionMetadata>;
+    /// The first of them, without an allocation.
+    pub fn first_mapping_in(&self, base: VirtAddr, len: u64) -> Option<RegionMetadata>;
     /// Length of the base-page or hardware-huge region starting at `base`.
     pub fn region_len_at_base(&self, base: VirtAddr) -> Option<u64>;
     /// Read resident, readable user RAM through the direct map from interrupt

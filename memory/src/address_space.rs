@@ -13564,6 +13564,20 @@ impl AddressSpace {
             .collect()
     }
 
+    /// The first mapping of base pages that `[base, base+len)` touches.
+    pub fn first_mapping_in(&self, base: VirtAddr, len: u64) -> Option<RegionMetadata> {
+        let lo = base.as_u64();
+        let hi = lo.checked_add(len)?;
+        let regions = self.regions.lock();
+        let first = regions.overlapping(lo, hi).next()?;
+        Some(RegionMetadata {
+            base: first.base,
+            len: first.len,
+            perms: first.perms,
+            kernel_page_kb: 4,
+        })
+    }
+
     /// `mprotect_range` **without** the W^X end-state rejection.
     ///
     /// Not public: the only caller is `wx::jit_mprotect`, which has already
