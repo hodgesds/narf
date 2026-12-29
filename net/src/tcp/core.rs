@@ -3542,6 +3542,7 @@ pub fn connect_start_in(
         dev: mut iface,
         mut nexthop,
         src,
+        ..
     } = ipv4_tcp_route(&way, (bound_addr, options.local_port), peer)?;
     // A bound source address is kept (`inet->inet_saddr`).
     let local_addr = if bound_addr == [0; 4] {
