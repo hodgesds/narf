@@ -5747,6 +5747,7 @@ impl PumpCore {
                             LinkReport::classic(classic_completed, self.classic_class(&cc.bd_addr));
                         self.connections.push(conn);
                         self.sysfs_track_connect(cc.handle, false, &peer);
+                        self.update_scan();
                         self.read_peer_features(cc.handle);
                         // An outbound open waiting on this link
                         // sends its channel-open request now (#1532).

@@ -817,7 +817,11 @@ identity and complete firmware/protocol enable before generic HCI commands.
   afterwards. A controller with LE Extended Advertising is driven with the
   extended scan and connect commands. A call that takes longer than 20 s is
   given up. A blocked peer is not called.
-  Known limits: BR/EDR action 0x01 is `NOT_SUPPORTED`; an extended scan by `pump::ext_central_start_scan` holds the
+  A BR/EDR device is added with action 0x01 alone: it may connect while the
+  controller is not connectable, for which the controller looks for pages as
+  long as such a device has no link (`mgmt_accept.rs`, Linux
+  `hci_update_scan_sync`).
+  Known limits: an extended scan by `pump::ext_central_start_scan` holds the
   passive one up.
   Power-off ends every link (Disconnect with reason 0x15) with its
   DEVICE_DISCONNECTED and completes the pairings that wait for one.

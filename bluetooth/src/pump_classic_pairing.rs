@@ -222,7 +222,9 @@ impl PumpCore {
         let refuse = if req.bd_addr == self.info.bd_addr
             || req.link_type != LINK_TYPE_ACL
             || crate::mgmt::is_blocked(index, &key)
-            || !(crate::mgmt::connectable(index) || page_scan)
+            || !(crate::mgmt::connectable(index)
+                || page_scan
+                || crate::mgmt::accepts(index, &req.bd_addr))
         {
             Some(sec::ERR_REJ_BAD_ADDR)
         } else if self.connections.iter().filter(|c| !c.le).count() >= MAX_CLASSIC_PAIRINGS {

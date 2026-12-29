@@ -16,6 +16,7 @@ use crate::classic;
 use crate::classic_security::mgmt_status_for;
 use crate::gap;
 use crate::hci::Command;
+use crate::opcode as op;
 
 /// The page scan repetition mode a connected peer is asked its name with
 /// (Linux `hci_remote_features_evt`): R2.
@@ -291,6 +292,20 @@ impl PumpCore {
         }
     }
 
+    /// A BR/EDR link has come up or ended: whether the controller looks for
+    /// pages may depend on it (Linux `hci_update_scan`).
+    pub(super) fn update_scan(&mut self) {
+        let linked: Vec<[u8; 6]> = self
+            .connections
+            .iter()
+            .filter(|c| !c.le)
+            .filter_map(|c| c.peer_addr.last_chunk::<6>().copied())
+            .collect();
+        if let Some(scan) = crate::mgmt::scan_change(self.index as u16, &linked) {
+            let _ = self.send_command(op::HCI_WRITE_SCAN_ENABLE, &[scan]);
+        }
+    }
+
     /// The controller could not end the link `handle`. The host is done with it
     /// all the same (Linux `hci_abort_conn_sync`, `hci_conn_failed`).
     pub(super) fn disconnect_failed(&mut self, handle: u16) {
@@ -362,6 +377,7 @@ impl PumpCore {
             self.classic.note_disconnected();
         }
         self.classic_pairing_disconnected(handle);
+        self.update_scan();
         if let Some(peer) = dropped_peer {
             crate::mgmt::pairing_complete(self.index, peer, crate::mgmt::STATUS_DISCONNECTED);
         }

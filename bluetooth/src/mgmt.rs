@@ -49,6 +49,9 @@ use crate::controller::{self, BringupError};
 use crate::identity::{self, Irk, KeyKind};
 use crate::opcode as op;
 
+#[path = "mgmt_accept.rs"]
+mod accept;
+pub(crate) use accept::{accepts, scan_change};
 #[path = "mgmt_secure_conn.rs"]
 mod secure_conn;
 #[cfg(any(test, feature = "kernel-test"))]
@@ -556,6 +559,7 @@ pub fn __test_reset() {
     DISCOV_TIMEOUT.lock().clear();
     USE_DEBUG_KEYS.lock().clear();
     secure_conn::__test_reset();
+    accept::__test_reset();
     ADVERTISING.lock().clear();
     APPEARANCE.lock().clear();
     SELECTED_PHY.lock().clear();
@@ -935,6 +939,7 @@ fn set_powered_inner(index: u16, from: MgmtSocket, on: bool) -> Result<u32, u8> 
         // power-off command in Core 5.3, and power-off must succeed
         // even against a wedged controller.
         let _ = issue(index, op::HCI_WRITE_SCAN_ENABLE, &[0]);
+        accept::note_scan(index, 0);
         let mut settings = set_setting_bit(index, SETTING_POWERED, false);
         // #820: power-off parks the controller (its pump stops
         // touching the transport).
@@ -1940,31 +1945,12 @@ fn issue(index: u16, opcode: u16, params: &[u8]) -> Result<Vec<u8>, u8> {
         .map_err(|e| hci_status(&e))
 }
 
-/// The Write_Scan_Enable byte for a settings bitmap (Core 5.3
-/// §7.3.14): bit 0 inquiry scan (discoverable), bit 1 page scan
-/// (connectable).
-fn scan_enable_byte(settings: u32) -> u8 {
-    let mut byte = 0u8;
-    if settings & SETTING_DISCOVERABLE != 0 {
-        byte |= 0x01;
-    }
-    if settings & SETTING_CONNECTABLE != 0 {
-        byte |= 0x02;
-    }
-    byte
-}
-
 /// Push a settings bitmap's scan state to the controller
 /// (HCI_Write_Scan_Enable). The discoverable/connectable pair
 /// shares this one command, so both ops (and power-on) go through
 /// here with the *prospective* bitmap.
 fn apply_scan_enable(index: u16, settings: u32) -> Result<(), u8> {
-    issue(
-        index,
-        op::HCI_WRITE_SCAN_ENABLE,
-        &[scan_enable_byte(settings)],
-    )
-    .map(|_| ())
+    accept::apply_scan(index, settings)
 }
 
 /// Push one HCI-backed single setting to the controller. `bit` is
@@ -3678,13 +3664,18 @@ fn get_device_flags(index: u16, params: &[u8]) -> Vec<u8> {
         return cmd_status(index, opcode, STATUS_INVALID_PARAMS);
     }
     let peer = le_peer_key(params[6], &params[..6]);
-    let known = params[6] != ADDR_BREDR && crate::autoconnect::is_known(index as usize, &peer);
-    if !known {
+    let flags = if params[6] == ADDR_BREDR {
+        accept::flags(index, &bd_of(params))
+    } else {
+        crate::autoconnect::is_known(index as usize, &peer)
+            .then(|| crate::autoconnect::flags(index as usize, &peer))
+    };
+    let Some(flags) = flags else {
         return cmd_complete(index, opcode, STATUS_INVALID_PARAMS, &[0; 15]);
-    }
+    };
     let mut data = params.to_vec();
     data.extend_from_slice(&supported_device_flags(index).to_le_bytes());
-    data.extend_from_slice(&crate::autoconnect::flags(index as usize, &peer).to_le_bytes());
+    data.extend_from_slice(&flags.to_le_bytes());
     cmd_complete(index, opcode, STATUS_SUCCESS, &data)
 }
 
@@ -3701,11 +3692,16 @@ fn set_device_flags(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     let flags = u32::from_le_bytes(*flags);
     let mut addr = [0u8; 7];
     addr.copy_from_slice(&params[..7]);
-    if flags & !supported_device_flags(index) != 0 || addr[6] == ADDR_BREDR {
+    let bredr = addr[6] == ADDR_BREDR;
+    if flags & !supported_device_flags(index) != 0
+        || (bredr && !accept::set_flags(index, &bd_of(&addr), flags))
+    {
         return cmd_complete(index, opcode, STATUS_INVALID_PARAMS, &addr);
     }
-    crate::autoconnect::set_flags(index as usize, &le_peer_key(addr[6], &addr[..6]), flags);
-    crate::pump::kick(index as usize);
+    if !bredr {
+        crate::autoconnect::set_flags(index as usize, &le_peer_key(addr[6], &addr[..6]), flags);
+        crate::pump::kick(index as usize);
+    }
     device_flags_changed(index, from, &addr, flags);
     cmd_complete(index, opcode, STATUS_SUCCESS, &addr)
 }
@@ -4290,7 +4286,8 @@ fn le_addr_info(key: &[u8; 7]) -> [u8; 7] {
 /// included. An all-zero
 /// address, an unknown type or action, BR/EDR with an action other
 /// than 0x01, and an LE private address are INVALID_PARAMS. BR/EDR
-/// action 0x01 (accept incoming while not connectable) is NOT_SUPPORTED.
+/// action 0x01 lets the device connect while the controller is not
+/// connectable ([`accept`]); one that is there already is FAILED.
 /// Not powered is fine: the peer is looked for once powered.
 fn add_device(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     if (index as usize) >= controller::controller_count() {
@@ -4312,7 +4309,13 @@ fn add_device(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
         if action != crate::autoconnect::ACTION_DIRECT {
             return reply(STATUS_INVALID_PARAMS);
         }
-        return reply(STATUS_NOT_SUPPORTED);
+        let bd = bd_of(addr);
+        if !accept::add(index, bd) {
+            return reply(STATUS_FAILED);
+        }
+        accept::update_scan(index);
+        tell_device_added(index, from, addr, action, 0);
+        return reply(STATUS_SUCCESS);
     }
     if !is_le_identity(addr_type, &params[..6]) {
         return reply(STATUS_INVALID_PARAMS);
@@ -4320,15 +4323,26 @@ fn add_device(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
     let peer = le_peer_key(addr_type, &params[..6]);
     crate::autoconnect::add(index as usize, peer, action);
     crate::pump::kick(index as usize);
+    let flags = crate::autoconnect::flags(index as usize, &peer);
+    tell_device_added(index, from, addr, action, flags);
+    reply(STATUS_SUCCESS)
+}
+
+/// The BD_ADDR of a mgmt addr_info.
+fn bd_of(addr: &[u8]) -> [u8; 6] {
+    addr.first_chunk().copied().unwrap_or_default()
+}
+
+/// DEVICE_ADDED (0x001a) for the mgmt addr_info `addr`, and
+/// DEVICE_FLAGS_CHANGED, which the socket that has added it gets as well.
+fn tell_device_added(index: u16, from: MgmtSocket, addr: &[u8], action: u8, flags: u32) {
     let mut ev = [0u8; 8];
     ev[..7].copy_from_slice(addr);
     ev[7] = action;
     publish_but(from, &frame(EV_DEVICE_ADDED, index, &ev));
     let mut info = [0u8; 7];
     info.copy_from_slice(addr);
-    let flags = crate::autoconnect::flags(index as usize, &peer);
     device_flags_changed(index, MgmtSocket::NONE, &info, flags);
-    reply(STATUS_SUCCESS)
 }
 
 /// REMOVE_DEVICE (0x0034): one `mgmt_addr_info`, echoed in every
@@ -4352,14 +4366,25 @@ fn remove_device(index: u16, from: MgmtSocket, params: &[u8]) -> Vec<u8> {
         if addr_type != ADDR_BREDR {
             return reply(STATUS_INVALID_PARAMS);
         }
+        for info in accept::remove_all(index) {
+            publish_but(from, &frame(EV_DEVICE_REMOVED, index, &info));
+        }
+        accept::update_scan(index);
         for key in crate::autoconnect::remove_all(index as usize) {
             crate::autoconnect::forget_peer(index as usize, &key);
             publish_but(from, &frame(EV_DEVICE_REMOVED, index, &le_addr_info(&key)));
         }
         return reply(STATUS_SUCCESS);
     }
+    if addr_type == ADDR_BREDR {
+        if !accept::remove(index, &bd_of(addr)) {
+            return reply(STATUS_INVALID_PARAMS);
+        }
+        accept::update_scan(index);
+        publish_but(from, &frame(EV_DEVICE_REMOVED, index, addr));
+        return reply(STATUS_SUCCESS);
+    }
     if addr_type > ADDR_LE_RANDOM
-        || addr_type == ADDR_BREDR
         || !is_le_identity(addr_type, &params[..6])
         || !crate::autoconnect::remove(index as usize, &le_peer_key(addr_type, &params[..6]))
     {
@@ -4920,6 +4945,7 @@ pub fn forget_settings(index: u16) {
     USE_DEBUG_KEYS.lock().remove(&index);
     identity::forget(index);
     crate::autoconnect::forget(index as usize);
+    accept::forget(index);
 }
 
 /// `MGMT_EV_INDEX_ADDED` for a newly-registered controller (no parameters).
@@ -6396,13 +6422,9 @@ mod tests {
             peer,
             0,
         );
-        ok &= echoes(
-            &add(peer, 0, 1),
-            OP_ADD_DEVICE,
-            STATUS_NOT_SUPPORTED,
-            peer,
-            0,
-        );
+        for status in [STATUS_SUCCESS, STATUS_FAILED] {
+            ok &= echoes(&add(peer, 0, 1), OP_ADD_DEVICE, status, peer, 0);
+        }
         ok &= echoes(
             &add(rpa, 2, 2),
             OP_ADD_DEVICE,
@@ -9643,6 +9665,75 @@ mod tests {
         "bluetooth/mgmt",
         smoke_mgmt_bredr_connection_request_refusals
     );
+
+    /// A BR/EDR device that ADD_DEVICE names may connect while the
+    /// controller is not connectable. The controller looks for its page
+    /// until it has a link (Linux `hci_update_scan_sync`,
+    /// `hci_conn_request_evt`).
+    fn smoke_mgmt_add_device_bredr() -> TestResult {
+        let (lt, index, previous, mut ok) = bredr_fixture(false, true);
+        let bd = [0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6];
+        let request = bd_then(&bd, &[0x0C, 0x02, 0x5A, 0x01]);
+        let scans = || {
+            let sent = lt.sent_commands();
+            let scan = sent
+                .iter()
+                .rfind(|c| c.opcode == op::HCI_WRITE_SCAN_ENABLE)?;
+            scan.params.first().copied()
+        };
+        lt.enqueue_event(cc(op::HCI_WRITE_SCAN_ENABLE, 0, &[]));
+        let add = handle(&mgmt_cmd(
+            OP_ADD_DEVICE,
+            index,
+            &bd_then(&bd, &[ADDR_BREDR, 1]),
+        ));
+        ok &= is_cmd_complete(&add, OP_ADD_DEVICE, STATUS_SUCCESS) && scans() == Some(0x02);
+        feed(
+            &lt,
+            index,
+            bredr_event(EventCode::ConnectionRequest, &request),
+        );
+        let accepted = lt
+            .sent_commands()
+            .iter()
+            .any(|c| c.opcode == op::HCI_ACCEPT_CONNECTION_REQUEST);
+        // Status, handle 0x0080, address, ACL, not encrypted.
+        let mut up = alloc::vec![0x00, 0x80, 0x00];
+        up.extend_from_slice(&bd_then(&bd, &[0x01, 0x00]));
+        feed(&lt, index, bredr_event(EventCode::ConnectionComplete, &up));
+        let quiet = scans() == Some(0x00);
+        feed(&lt, index, disconnection_complete_event(0x0080));
+        let again = scans() == Some(0x02);
+        lt.enqueue_event(cc(op::HCI_WRITE_SCAN_ENABLE, 0, &[]));
+        let remove = handle(&mgmt_cmd(
+            OP_REMOVE_DEVICE,
+            index,
+            &bd_then(&bd, &[ADDR_BREDR]),
+        ));
+        ok &= is_cmd_complete(&remove, OP_REMOVE_DEVICE, STATUS_SUCCESS) && scans() == Some(0x00);
+        feed(
+            &lt,
+            index,
+            bredr_event(EventCode::ConnectionRequest, &request),
+        );
+        let refused = sent_last(
+            &lt,
+            op::HCI_REJECT_CONNECTION_REQUEST,
+            &bd_then(&bd, &[0x0F]),
+        );
+        bredr_teardown(previous);
+        if !ok {
+            return TestResult::Fail("ADD_DEVICE or REMOVE_DEVICE of a BR/EDR device failed");
+        }
+        if !accepted || !refused {
+            return TestResult::Fail("the accept list did not decide who may connect");
+        }
+        if !quiet || !again {
+            return TestResult::Fail("the page scan did not follow the link of the device");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("bluetooth/mgmt", smoke_mgmt_add_device_bredr);
 
     /// `hci_mgmt_cmd` for a socket without `HCI_SOCK_TRUSTED`: the read-only
     /// commands are answered, every other known one is PERMISSION_DENIED and
