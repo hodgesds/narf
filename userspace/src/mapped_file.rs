@@ -5567,6 +5567,7 @@ pub(crate) fn note_file_written(
                         core::slice::from_raw_parts_mut(page.phys.kernel_mut_ptr::<u8>(), 4096)
                     };
                     frame[in_page..in_page + n].copy_from_slice(&bytes[done..done + n]);
+                    narf_memory::icache::flush_dcache_page(page.phys);
                     if page.wb_pins == 0 && page.wb_seq <= stamp.seq {
                         // The file has these bytes: the page's dirty state
                         // is whatever it was.

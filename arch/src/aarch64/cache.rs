@@ -10,6 +10,7 @@
 #![allow(dead_code)]
 
 use core::arch::asm;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Copy, Clone, Debug, Default)]
 pub struct AarchCacheCaps {
@@ -25,6 +26,66 @@ fn read_ctr_el0() -> u64 {
         asm!("mrs {}, ctr_el0", out(reg) v, options(nomem, nostack));
     }
     v
+}
+
+/// `CTR_EL0.IDC`: what is stored needs no `DC CVAU` before instructions are fetched.
+pub const CTR_IDC: u64 = 1 << 28;
+/// `CTR_EL0.DIC`: it needs no `IC IVAU` either.
+pub const CTR_DIC: u64 = 1 << 29;
+/// Always 1, so what was recorded is never 0.
+const CTR_RES1: u64 = 1 << 31;
+const CTR_IMINLINE: u64 = 0xF;
+const CTR_L1IP: u64 = 0b11 << 14;
+const CTR_L1IP_VIPT: u64 = 0b10 << 14;
+const CTR_DMINLINE: u64 = 0xF << 16;
+
+/// What [`record_current_cpu`] has gathered; 0 before the first.
+static SYSTEM_CTR: AtomicU64 = AtomicU64::new(0);
+
+/// What holds for two CPUs of `CTR_EL0` (Linux `ftr_ctr`): the smaller lines, IDC and
+/// DIC if both have them, and VIPT if their instruction caches differ in kind. Only
+/// the fields that maintenance needs are kept.
+pub const fn common_ctr(a: u64, b: u64) -> u64 {
+    const fn smaller(a: u64, b: u64, field: u64) -> u64 {
+        if a & field < b & field {
+            a & field
+        } else {
+            b & field
+        }
+    }
+    let l1ip = if a & CTR_L1IP == b & CTR_L1IP {
+        a & CTR_L1IP
+    } else {
+        CTR_L1IP_VIPT
+    };
+    CTR_RES1
+        | smaller(a, b, CTR_IMINLINE)
+        | smaller(a, b, CTR_DMINLINE)
+        | (a & b & (CTR_IDC | CTR_DIC))
+        | l1ip
+}
+
+/// Take this CPU's `CTR_EL0` into the system's. Each CPU calls it before it runs a
+/// program.
+pub(super) fn record_current_cpu() {
+    let own = read_ctr_el0();
+    let _ = SYSTEM_CTR.fetch_update(Ordering::AcqRel, Ordering::Acquire, |seen| {
+        Some(common_ctr(if seen == 0 { own } else { seen }, own))
+    });
+}
+
+/// `CTR_EL0` as all CPUs have it (Linux `read_sanitised_ftr_reg(SYS_CTR_EL0)`).
+pub(super) fn system_ctr() -> u64 {
+    match SYSTEM_CTR.load(Ordering::Acquire) {
+        0 => read_ctr_el0(),
+        ctr => ctr,
+    }
+}
+
+/// `icache_is_aliasing`: an instruction cache can hold a line once for each virtual
+/// address that it was fetched from.
+pub(super) const fn icache_is_aliasing(ctr: u64) -> bool {
+    ctr & CTR_L1IP == CTR_L1IP_VIPT
 }
 
 pub fn caps() -> AarchCacheCaps {

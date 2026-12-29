@@ -5671,6 +5671,31 @@ fn smoke_aarch_cache_caps() -> TestResult {
 #[cfg(target_arch = "aarch64")]
 kernel_test_in!("arch/cache", smoke_aarch_cache_caps);
 
+/// Cache maintenance does what the least capable CPU needs.
+#[cfg(target_arch = "aarch64")]
+fn smoke_aarch_common_ctr() -> TestResult {
+    use crate::aarch64::cache::{common_ctr, CTR_DIC, CTR_IDC};
+    const RES1: u64 = 1 << 31;
+    const VIPT: u64 = 0b10 << 14;
+    const PIPT: u64 = 0b11 << 14;
+    // 64-byte lines and coherent caches, and 32-byte lines and neither.
+    let big = RES1 | CTR_IDC | CTR_DIC | (4 << 16) | PIPT | 4;
+    let little = RES1 | (3 << 16) | VIPT | 3;
+    if common_ctr(big, big) != big || common_ctr(little, little) != little {
+        return TestResult::Fail("CPUs of one kind do not keep their CTR_EL0");
+    }
+    if common_ctr(big, little) != little || common_ctr(little, big) != little {
+        return TestResult::Fail("not the smaller lines, the weaker kind and both flags");
+    }
+    let one_flag = big & !CTR_DIC;
+    if common_ctr(big, one_flag) != one_flag {
+        return TestResult::Fail("DIC holds only if every CPU has it");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!("arch/cache", smoke_aarch_common_ctr);
+
 #[cfg(target_arch = "x86_64")]
 fn smoke_rdt_caps() -> TestResult {
     use crate::x86_64::rdt;

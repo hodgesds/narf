@@ -6026,6 +6026,14 @@ impl AddressSpace {
         region: &HugeRegion,
         page_size: u64,
     ) -> Result<(), (usize, AddressSpaceError)> {
+        for (i, frame) in region.frames.iter().enumerate() {
+            let va = VirtAddr::new(region.base.as_u64() + i as u64 * page_size);
+            let phys = PhysAddr::new(frame.phys());
+            let writable = region.perms.contains(RegionPerms::WRITE);
+            let flags = user_huge_leaf_flags(region.perms, writable, phys);
+            // SAFETY: the region owns its aligned huge frames.
+            unsafe { crate::aarch64::paging::sync_user_exec(va, phys, page_size, flags) };
+        }
         let _pt_guard = crate::aarch64::paging::pt_lock_for(self.root).lock();
         for (i, frame) in region.frames.iter().enumerate() {
             let va = VirtAddr::new(region.base.as_u64() + i as u64 * page_size);

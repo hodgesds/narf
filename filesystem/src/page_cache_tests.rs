@@ -269,6 +269,64 @@ kernel_test_in!(
     smoke_page_cache_mapped_folio_is_pinned_until_unmap
 );
 
+/// What `write(2)` or a truncate puts into a cached page may be instructions: the
+/// next mapping that can run it makes them known to the instruction caches. The
+/// other pages of the folio are left alone.
+#[cfg(target_arch = "aarch64")]
+fn smoke_page_cache_store_forgets_icache_sync() -> TestResult {
+    use narf_memory::icache::{__is_synced_for_test, __sync_for_test};
+
+    reset_globals();
+    let cache = alloc::sync::Arc::new(PageCache::with_capacity(0));
+    let mapping = FileMapping::new(cache.clone(), 7, 43);
+    cache.__insert_folio_for_test(
+        PageKey {
+            fs_id: 7,
+            inode: 43,
+            page_off: 0,
+        },
+        clean_order_folio(1, 0x1f),
+    );
+    let (Some(first), Some(second)) = (mapping.lookup(0), mapping.lookup(1)) else {
+        return TestResult::Fail("the pages of the folio are missing");
+    };
+    let pages = [first.mmap_frame(), second.mmap_frame()];
+    let known = || pages.map(|phys| __is_synced_for_test(narf_memory::PhysAddr::new(phys)));
+    let sync = || {
+        for phys in pages {
+            __sync_for_test(narf_memory::PhysAddr::new(phys));
+        }
+        known()
+    };
+    let new = known();
+    let mapped = sync();
+    second.write(8, &[0xd5; 4]);
+    let written = known();
+    let again = sync();
+    first.zero(0, 16);
+    let zeroed = known();
+    drop((first, second));
+    if !pages
+        .iter()
+        .all(|&phys| crate::page_cache::release_mapped_folio(phys))
+    {
+        return TestResult::Fail("unmap did not release the mapped folio");
+    }
+    cache.shrink(1);
+    if new != [false; 2] || mapped != [true; 2] || again != [true; 2] {
+        return TestResult::Fail("a page is known before it can be run, or not then");
+    }
+    if written != [true, false] || zeroed != [false, true] {
+        return TestResult::Fail("a store did not take the mark from its page alone");
+    }
+    TestResult::Pass
+}
+#[cfg(target_arch = "aarch64")]
+kernel_test_in!(
+    "filesystem/page_cache",
+    smoke_page_cache_store_forgets_icache_sync
+);
+
 /// `drop_clean_range` is RWF_DONTCACHE's dropbehind: within the range it
 /// drops exactly the folios reclaim could — clean, and held by nothing but
 /// the cache. A dirty page, a user-mapped page and a page someone holds all

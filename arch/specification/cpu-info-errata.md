@@ -233,11 +233,20 @@ Implementer codes (Arm DDI 0487):
 | bits  | field                              |
 |-------|------------------------------------|
 | 3:0   | IminLine — words (4-byte) in I-line |
+| 15:14 | L1Ip — kind of the L1 I-cache: 0b10 VIPT, 0b11 PIPT |
 | 19:16 | DminLine — words in smallest D-line |
 | 27:24 | CWG — cache-writeback granule       |
-| 31:28 | format / arch revision              |
+| 28    | IDC — no `DC CVAU` needed before a fetch |
+| 29    | DIC — no `IC IVAU` needed before a fetch |
+| 31    | RES1                                |
 
 Line-size-in-bytes = `4 << field`.
+
+`cache::common_ctr` joins the registers of two CPUs as Linux's `ftr_ctr` does: the
+smaller lines, IDC and DIC if both have them, VIPT if L1Ip differs. Every CPU adds its
+own before it runs a program (`el0_access::init_current_cpu`), and cache maintenance
+(`asm::flush_icache_range`, `asm::sync_icache_aliases`) goes by the result. For an
+aliasing (VIPT) instruction cache `sync_icache_aliases` invalidates all of it.
 
 ### 5.3 API
 

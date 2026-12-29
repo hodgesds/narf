@@ -968,6 +968,13 @@ pub unsafe fn load_user_process_with_root_file<S: crate::elf::ExecBytes + ?Sized
         .map_err(|_| ProcessLoadError::StackOverflow)?
     };
 
+    // An image can ask for a stack that can be run. Its pages are mapped already.
+    let written_end = at_random_vaddr.map_or(stack_top_v, |va| va + 16);
+    // SAFETY: nobody else changes the new address space yet.
+    unsafe {
+        narf_memory::icache::flush_written_user(address_space.root, rsp, written_end - rsp);
+    }
+
     // PT_TLS staging: if the binary names a TLS template, allocate
     // a per-task block + initial image and program the thread
     // pointer. Even when PT_TLS is *absent*, we stage a minimal

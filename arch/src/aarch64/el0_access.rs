@@ -40,6 +40,7 @@ const CNTKCTL_EL0VCTEN: u64 = 1 << 1;
 /// # Safety
 /// EL1, on a CPU that is not running a user task yet.
 pub unsafe fn init_current_cpu() {
+    super::cache::record_current_cpu();
     // SAFETY: caller-asserted EL1. The bits only decide what EL0 may do;
     // PMUSERENR_EL0 is written where the CPU has a PMU.
     unsafe {

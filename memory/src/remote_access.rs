@@ -127,19 +127,6 @@ fn write_needs_notify(perms: RegionPerms, phys: PhysAddr) -> bool {
     is_external_shared(perms) && !user_page_writable(perms, phys)
 }
 
-/// Instruction-cache maintenance after a write into a page that may hold
-/// code. Linux arm64 `copy_to_user_page` → `flush_ptrace_access` cleans the
-/// kernel alias it wrote through for a `VM_EXEC` VMA; x86 keeps I/D coherent.
-#[inline]
-fn sync_icache_after_write(_perms: RegionPerms, _ptr: *mut u8, _len: usize) {
-    #[cfg(target_arch = "aarch64")]
-    if _perms.contains(RegionPerms::EXEC) && _len != 0 {
-        // SAFETY: `ptr..ptr+len` lies in the kernel direct map of a frame the
-        // caller still holds under the region lock.
-        unsafe { narf_arch::aarch64::asm::flush_icache_range(_ptr as u64, _len as u64) };
-    }
-}
-
 impl AddressSpace {
     /// Linux `access_remote_vm(mm, addr, buf, len, gup_flags)`: copy between
     /// `buf` and this address space starting at `addr`. Returns the number
@@ -187,7 +174,11 @@ impl AddressSpace {
                     unsafe {
                         core::ptr::copy_nonoverlapping(src[done..done + chunk].as_ptr(), ptr, chunk)
                     };
-                    sync_icache_after_write(perms, ptr, chunk);
+                    // `copy_to_user_page`: a debugger or `process_vm_writev` may
+                    // have written instructions.
+                    let runs = perms.contains(RegionPerms::EXEC);
+                    // SAFETY: as above; `chunk` stays within the page.
+                    unsafe { crate::icache::flush_written(ptr, chunk, runs) };
                 }
             };
             // SAFETY: forwarded caller contract.

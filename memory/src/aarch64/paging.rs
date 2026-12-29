@@ -523,6 +523,21 @@ fn leaf_for(virt: VirtAddr, phys: PhysAddr, flags: PtFlags) -> PageTableEntry {
     PageTableEntry::new(phys, flags | scope)
 }
 
+/// Before a leaf with `flags` maps `virt` to `phys`: if a program can run what is
+/// there, its contents are known to the instruction caches (Linux
+/// `__sync_cache_and_tags`). Kernel text is dealt with by whoever writes it. `len` is
+/// the size of the leaf. One that is not aligned to it is refused after this.
+///
+/// # Safety
+/// As for [`crate::icache::sync_icache_dcache`].
+pub(crate) unsafe fn sync_user_exec(virt: VirtAddr, phys: PhysAddr, len: u64, flags: PtFlags) {
+    let runs = virt.as_u64() >> 48 == 0 && flags.bits() & PtFlags::UXN.bits() == 0;
+    if runs && phys.raw() & (len - 1) == 0 {
+        // SAFETY: forwarded contract.
+        unsafe { crate::icache::sync_icache_dcache(phys, len) };
+    }
+}
+
 /// Largest run of 4 KiB pages invalidated one `TLBI` at a time. A longer one is
 /// retired by a single wider `TLBI`. Linux goes over at `MAX_DVM_OPS`, 512
 /// operations, without range TLBI (`__flush_tlb_range_limit_excess`), which is
@@ -859,6 +874,7 @@ pub unsafe fn map_2mb(
     phys: PhysAddr,
     flags: PtFlags,
 ) -> Result<(), MapError> {
+    unsafe { sync_user_exec(virt, phys, 2 * 1024 * 1024, flags) };
     let _guard = pt_lock_for(root).lock();
     unsafe { map_2mb_locked(root, virt, phys, flags) }
 }
@@ -866,7 +882,8 @@ pub unsafe fn map_2mb(
 /// [`map_2mb`] with this root's mutation lock already held.
 ///
 /// # Safety
-/// The caller must uphold [`map_2mb`]'s contract and hold [`pt_lock_for`].
+/// The caller must uphold [`map_2mb`]'s contract, hold [`pt_lock_for`], and have
+/// called [`sync_user_exec`] before it took the lock: that is long for a block.
 #[allow(clippy::undocumented_unsafe_blocks)]
 pub(crate) unsafe fn map_2mb_locked(
     root: PhysAddr,
@@ -912,6 +929,7 @@ pub unsafe fn map_1gb(
     phys: PhysAddr,
     flags: PtFlags,
 ) -> Result<(), MapError> {
+    unsafe { sync_user_exec(virt, phys, 1024 * 1024 * 1024, flags) };
     let _guard = pt_lock_for(root).lock();
     unsafe { map_1gb_locked(root, virt, phys, flags) }
 }
@@ -919,7 +937,8 @@ pub unsafe fn map_1gb(
 /// [`map_1gb`] with this root's mutation lock already held.
 ///
 /// # Safety
-/// The caller must uphold [`map_1gb`]'s contract and hold [`pt_lock_for`].
+/// The caller must uphold [`map_1gb`]'s contract, hold [`pt_lock_for`], and have
+/// called [`sync_user_exec`] before it took the lock: that is long for a block.
 #[allow(clippy::undocumented_unsafe_blocks)]
 pub(crate) unsafe fn map_1gb_locked(
     root: PhysAddr,
@@ -1120,6 +1139,8 @@ unsafe fn map_4kb_locked(
         | PtFlags::AF
         | PtFlags::SH_INNER
         | PtFlags::ATTR_NORMAL;
+    // SAFETY: the caller maps the frame, so it holds it.
+    unsafe { sync_user_exec(virt, phys, 4096, flags) };
     l3.entries[idx.l3] = leaf_for(virt, phys, base | flags);
     if publish {
         // SAFETY: publish the descriptor before returning — see
@@ -1193,6 +1214,8 @@ unsafe fn map_4kb_scatter_range_locked(
             | PtFlags::AF
             | PtFlags::SH_INNER
             | PtFlags::ATTR_NORMAL;
+        // SAFETY: the caller maps the frame, so it holds it.
+        unsafe { sync_user_exec(virt, phys, 4096, flags) };
         l3.entries[idx.l3] = leaf_for(virt, phys, base_flags | flags);
     }
     (attempted, Ok(()))
@@ -1624,6 +1647,8 @@ pub unsafe fn protect_4kb(root: PhysAddr, virt: VirtAddr, flags: PtFlags) -> Res
         | PtFlags::AF
         | PtFlags::SH_INNER
         | PtFlags::ATTR_NORMAL;
+    // SAFETY: the frame is mapped here, so its owner holds it.
+    unsafe { sync_user_exec(virt, leaf.addr(), 4096, flags) };
     l3.entries[idx.l3] = leaf_for(virt, leaf.addr(), base | flags);
 
     // SAFETY: publish the descriptor, then retire the stale translation on

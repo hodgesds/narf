@@ -1338,6 +1338,17 @@ pub mod pkeys {
 /// more cacheable type.
 pub enum MemoryType { WriteBack /* default */, WriteCombining, Uncached, WriteThrough }
 
+pub mod icache {
+    // What a program runs is what was written to its pages. Nothing on x86_64.
+    /// The kernel wrote to a page that may be mapped (Linux `flush_dcache_page`).
+    pub fn flush_dcache_page(phys: PhysAddr);
+    pub fn flush_dcache_range(phys: PhysAddr, len: u64);
+    /// It wrote to a page that a program has mapped (`flush_ptrace_access`).
+    pub unsafe fn flush_written(ptr: *const u8, len: usize, runs: bool);
+    /// The same by address in the address space of `root`, at execve.
+    pub unsafe fn flush_written_user(root: PhysAddr, start: u64, len: u64);
+}
+
 pub mod memtype {
     /// `SHARED | LOCK_EXEMPT` and neither `COW` nor `PINNABLE_RAM`: the only
     /// regions whose leaves may carry a non-write-back type.
@@ -3723,6 +3734,17 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   mappings and the vDSO, however it is made or changed (`paging::leaf_for`). So a
   translation is found only under the ASID it was made for, and `TLBI ASIDE1IS` retires
   all of an address space's. Kernel leaves are global.
+- Before a leaf is written through which a program can run a page of RAM, all instruction
+  caches are made to see what the page contains (`paging::sync_user_exec`, Linux
+  `__sync_icache_dcache`). The frame's state word remembers it (`PG_dcache_clean`), so
+  it is done once for the contents, not for each mapping. The mark goes when the frame
+  is freed, when a huge page returns to the pool, and when the kernel writes to the page
+  (`icache::flush_dcache_page`): `write(2)`, truncate and hole punching in the page cache
+  and in tmpfs, and a debugger's store into data. What the kernel writes to a page that
+  can be run at that moment is seen by the instruction caches at once
+  (`icache::flush_written`): a debugger's store into code, relocations at execve, and a
+  startup stack that can be run. A program that stores instructions itself does its own
+  maintenance, which EL0 is allowed.
 - MTE: memory tag is 4 bits, stored in the top byte of the address plus
   tag storage. We assign one tag per domain.
 - MAIR_EL1 = `0x44F004FF` (`narf_arch::aarch64::mair`): Normal, Device-nGnRE,
