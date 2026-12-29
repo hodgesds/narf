@@ -70,6 +70,9 @@ pub struct MemcgOps {
     pub swap_uncharge: fn(id: u32, pages: u64),
     /// Pages of swap `id` may still take; `u64::MAX` without a limit.
     pub swap_room: fn(id: u32) -> u64,
+    /// Whether `id`, or a cgroup above it, has used half of its `memory.swap.max` or
+    /// `memory.swap.high` (`mem_cgroup_swap_full`). For any context.
+    pub swap_full: fn(id: u32) -> bool,
     /// `pages` pages of `id` found no free swap slot (`MEMCG_SWAP_FAIL`).
     pub swap_failed: fn(id: u32, pages: u64),
     /// The cgroup that a socket of process `pid` is charged to; 0 for the root
@@ -124,6 +127,13 @@ pub enum FileUse {
     Dirty,
     /// `NR_WRITEBACK`: it is being written.
     Writeback,
+    /// `NR_SWAPCACHE`, which is no page of a file: it is in the swap cache.
+    SwapCached,
+    /// The same, and nobody has it mapped.
+    SwapCacheOnly,
+    /// It is of shared memory that never goes to swap
+    /// ([`crate::vmstat::NodeItem::ShmemStays`]).
+    ShmemStays,
 }
 
 static OPS: AtomicPtr<MemcgOps> = AtomicPtr::new(core::ptr::null_mut());
@@ -206,6 +216,11 @@ pub(crate) fn swap_failed(id: u32, pages: u64) {
     if let Some(ops) = ops().filter(|_| id != 0 && pages != 0) {
         (ops.swap_failed)(id, pages);
     }
+}
+
+/// `mem_cgroup_swap_full`, without that of the swap areas.
+pub(crate) fn swap_full(id: u32) -> bool {
+    ops().is_some_and(|ops| id != 0 && (ops.swap_full)(id))
 }
 
 /// `mem_cgroup_get_nr_swap_pages`, without the limit of the swap areas.
@@ -351,9 +366,13 @@ pub(crate) fn count_active(id: u32, node: usize, kind: PageKind, pages: i64) {
 /// with a negative number they are not any more. They count in the cgroup that the folio is
 /// charged to, so call it before the folio is freed. For any context.
 pub fn count_file_use(phys: PhysAddr, file_use: FileUse, pages: i64) {
-    let id = of_frame(phys);
+    count_file_use_of(of_frame(phys), node_for_phys(phys.raw()), file_use, pages);
+}
+
+/// [`count_file_use`] for pages on `node` that cgroup `id` is charged for.
+pub(crate) fn count_file_use_of(id: u32, node: usize, file_use: FileUse, pages: i64) {
     if let Some(ops) = ops().filter(|_| id != 0 && pages != 0) {
-        (ops.count_file_use)(id, node_for_phys(phys.raw()), file_use, pages);
+        (ops.count_file_use)(id, node, file_use, pages);
     }
 }
 

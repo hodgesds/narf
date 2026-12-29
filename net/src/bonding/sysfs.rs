@@ -21,6 +21,7 @@ use super::{
 use crate::iface::{self, dev_valid_name, DevUid};
 use crate::netdev_notifier as nn;
 use crate::netlink_route::link_ops::LinkReq;
+use crate::netlink_route::{rtmsg_ifinfo, RTM_NEWLINK};
 use crate::rtnl::rtnl_lock;
 
 /// `per_bond_attrs`: each file under `bonding/` and whether it can be
@@ -140,12 +141,21 @@ pub fn masters_store(net_ns_id: u64, buf: &[u8]) -> Result<(), i32> {
         if !dev_valid_name(name) {
             return Err(EPERM);
         }
+        // `bond_destroy_sysfs`: the file ends with its namespace, though a mounted
+        // sysfs stays.
+        if net_ns_id != 0 && iface::namespace_loopback_snapshot(net_ns_id).is_none() {
+            return Err(ENODEV);
+        }
         let req = LinkReq {
             ifname: Some(name),
             net_ns_id,
             ..LinkReq::default()
         };
-        return bond_newlink(&req, None).map(|_| ());
+        // `register_netdevice`: the device as it is once set up.
+        let _setup = iface::flags::Setup::begin();
+        let name = bond_newlink(&req, None)?;
+        rtmsg_ifinfo(net_ns_id, &name, RTM_NEWLINK);
+        return Ok(());
     }
     let name = command.strip_prefix('-').ok_or(EPERM)?;
     if !dev_valid_name(name) {

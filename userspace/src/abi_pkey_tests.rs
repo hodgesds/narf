@@ -389,6 +389,31 @@ fn smoke_abi_pkey_fault_siginfo() -> TestResult {
 }
 kernel_test_in!("syscall_abi", smoke_abi_pkey_fault_siginfo);
 
+/// `can_madvise_modify`: a sealed mapping keeps its contents also from a thread that only
+/// its protection key keeps from writing there.
+fn smoke_abi_pkey_sealed_mapping_is_not_emptied() -> TestResult {
+    with_keys(|| {
+        const MADV_DONTNEED: u64 = 4;
+        // PKEY_DISABLE_WRITE
+        let key = alloc(2).filter(|key| *key > 0).ok_or("pkey_alloc")? as u64;
+        let base = map(2, READ_WRITE)?;
+        if protect(base + PAGE, 1, READ_WRITE, key) != Some(0)
+            || call(Syscall::Mseal.raw(), a2(base, 2 * PAGE, 0)) != Some(0)
+        {
+            return Err("sealing a mapping with a key failed");
+        }
+        let dontneed = |page: u64| {
+            let range = a2(base + page * PAGE, PAGE, MADV_DONTNEED);
+            call(Syscall::Madvise.raw(), range)
+        };
+        if dontneed(0) != Some(0) || dontneed(1) != Some(EPERM) {
+            return Err("MADV_DONTNEED of a sealed mapping does not go by the key");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi", smoke_abi_pkey_sealed_mapping_is_not_emptied);
+
 /// `mmap(PROT_NONE)`: nothing can read the mapping until `mprotect` allows it.
 fn smoke_abi_mmap_prot_none_has_no_access() -> TestResult {
     with_program(|| {

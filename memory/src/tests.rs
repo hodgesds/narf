@@ -2522,14 +2522,13 @@ fn smoke_asid_rollover_bumps_generation() -> TestResult {
 }
 kernel_test_in!("memory/asid_alloc", smoke_asid_rollover_bumps_generation);
 
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 fn smoke_process_contexts_are_unique_and_retired_before_reuse() -> TestResult {
     use crate::asid_alloc::{
         allocate_process_context, process_context_live_for_test, release_process_context,
         N_DOMAINS, TAG_RESERVED,
     };
 
-    #[cfg(target_arch = "x86_64")]
     if !narf_arch::x86_64::pcid::process_pcid_ready() {
         return if allocate_process_context().tag == TAG_RESERVED {
             TestResult::Pass
@@ -2561,7 +2560,7 @@ fn smoke_process_contexts_are_unique_and_retired_before_reuse() -> TestResult {
     release_process_context(second);
     TestResult::Pass
 }
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(target_arch = "x86_64")]
 kernel_test_in!(
     "memory/asid_alloc",
     smoke_process_contexts_are_unique_and_retired_before_reuse
@@ -8778,18 +8777,21 @@ fn smoke_memory_address_space_batched_swap_lifecycle() -> TestResult {
         return TestResult::Fail("batch page-out did not charge every slot");
     }
 
-    // Fault the middle page: the first-class batch-in path restores it and
-    // the consecutive page ahead, leaving page zero swapped for teardown.
+    // Fault the middle page: it comes back alone, and those beside it stay
+    // swapped for teardown.
     // SAFETY: same live-root/fault-path contract as a real user #PF.
     if unsafe { aspace.demand_alloc_page(VirtAddr::new(base.as_u64() + 4096)) }.is_err() {
         return TestResult::Fail("swap fault-in failed");
     }
     let after_fault = aspace.regions_snapshot();
-    if after_fault[0].phys[0].raw() != 0 {
-        return TestResult::Fail("batch-in unexpectedly pulled a page behind the fault");
-    }
-    for index in 1..N {
+    for index in 0..N {
         let restored = after_fault[0].phys[index];
+        if index != 1 {
+            if restored.raw() != 0 {
+                return TestResult::Fail("fault-in mapped a page that nobody needed");
+            }
+            continue;
+        }
         if restored.raw() == 0 {
             return TestResult::Fail("fault-in did not republish Region backing");
         }
@@ -8798,8 +8800,8 @@ fn smoke_memory_address_space_batched_swap_lifecycle() -> TestResult {
             return TestResult::Fail("fault-in content mismatch");
         }
     }
-    if crate::swap_stats().resident != 1 {
-        return TestResult::Fail("batched page-in slot accounting is wrong");
+    if crate::swap_stats().resident != N as u64 - 1 {
+        return TestResult::Fail("page-in slot accounting is wrong");
     }
 
     if aspace.unmap_region(base).is_err() {
@@ -12885,10 +12887,10 @@ fn smoke_memory_user_page_writable_gates_readonly() -> TestResult {
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 kernel_test_in!("memory", smoke_memory_user_page_writable_gates_readonly);
 
-/// MADV_DONTNEED reports an unmapped hole without releasing either mapped
-/// island, and rounds a one-byte request over its containing page.
+/// MADV_DONTNEED reports an unmapped hole once it has released both mapped
+/// islands, and rounds a one-byte request over its containing page.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-fn smoke_memory_madvise_hole_is_atomic_and_len_rounds() -> TestResult {
+fn smoke_memory_madvise_passes_over_holes_and_len_rounds() -> TestResult {
     use crate::{AddressSpace, PhysFrame, Region, RegionPerms, VirtAddr};
 
     let a = AddressSpace::empty();
@@ -12927,30 +12929,35 @@ fn smoke_memory_madvise_hole_is_atomic_and_len_rounds() -> TestResult {
         crate::free_frame(PhysFrame::new(second));
         return TestResult::Fail("second map_region failed");
     }
+    let backed = |at: u64| {
+        a.page_backing(VirtAddr::new(at))
+            .is_some_and(|(_, phys)| phys.raw() != 0)
+    };
+    if a.madvise_dontneed(VirtAddr::new(base), 1).is_err() || backed(base) || !backed(base + 0x2000)
+    {
+        return TestResult::Fail("madvise did not round a one-byte length");
+    }
     if a.madvise_dontneed(VirtAddr::new(base), 0x3000) != Err(crate::AddressSpaceError::Unmapped) {
         return TestResult::Fail("madvise across a hole did not fail");
     }
-    if a.regions_snapshot()
-        .iter()
-        .filter(|region| region.base.as_u64() == base || region.base.as_u64() == base + 0x2000)
-        .any(|region| region.phys[0].raw() == 0)
-    {
-        return TestResult::Fail("failed madvise partially released backing");
+    if backed(base + 0x2000) {
+        return TestResult::Fail("madvise did not go on behind the hole");
     }
-    if a.madvise_dontneed(VirtAddr::new(base), 1).is_err() {
-        return TestResult::Fail("madvise did not round a one-byte length");
+    // A space without a root of its own does not free what it releases.
+    for frame in [first, second] {
+        crate::free_frame(PhysFrame::new(frame));
     }
-    if a.lookup(VirtAddr::new(base))
-        .is_some_and(|region| region.phys[0].raw() == 0)
-        && a.madvise_dontneed(VirtAddr::new(base), 0).is_ok()
-    {
+    if a.madvise_dontneed(VirtAddr::new(base), 0).is_ok() {
         TestResult::Pass
     } else {
         TestResult::Fail("rounded/zero-length madvise semantics were wrong")
     }
 }
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-kernel_test_in!("memory", smoke_memory_madvise_hole_is_atomic_and_len_rounds);
+kernel_test_in!(
+    "memory",
+    smoke_memory_madvise_passes_over_holes_and_len_rounds
+);
 
 /// Residency sampling walks a VMA once, preserves lazy-page state, rounds the
 /// byte length, and rejects a trailing hole without returning a partial view.

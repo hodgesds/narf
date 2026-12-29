@@ -973,19 +973,20 @@ impl NetNamespace {
             prefix_len: 8,
         };
         let owner_id = owner.as_ref().map_or(0, |u| u.id());
-        let root = owner.as_ref().and_then(|u| {
-            let uid = u.translate_uid_range_to_host(0, 1)?;
-            Some((uid, u.translate_gid_range_to_host(0, 1)?))
-        });
+        let owns = owner
+            .clone()
+            .map(|owner| owner as Arc<dyn narf_filesystem::NsOwner>);
+        let root = owns.as_ref().map_or((0, 0), |owner| owner.root_ids());
         let ns = Arc::new(Self {
             id: alloc_ns_id(),
             owner,
-            root: root.unwrap_or((0, 0)),
+            root,
             _memory: memory,
             inner: IrqSafeSpinLock::new(NetInner {
                 ifaces: alloc::vec![lo],
             }),
         });
+        narf_filesystem::net_owner::register(ns.id, owns);
         // `copy_net_ns` → `setup_net`: the pernet inits, `loopback_net_init`
         // among them, run before the namespace is published. `Drop` runs
         // the matching `release_network_namespace`.
@@ -1031,6 +1032,7 @@ impl Drop for NetNamespace {
         // reached through.
         ns_tree_remove(self.id);
         narf_net::release_network_namespace(self.id);
+        narf_filesystem::net_owner::unregister(self.id);
     }
 }
 
@@ -1527,6 +1529,12 @@ impl narf_filesystem::NsOwner for UserNamespace {
     }
     fn ns_id(&self) -> u64 {
         self.id
+    }
+    fn root_ids(&self) -> (u32, u32) {
+        (
+            self.translate_uid_range_to_host(0, 1).unwrap_or(0),
+            self.translate_gid_range_to_host(0, 1).unwrap_or(0),
+        )
     }
 }
 
@@ -2312,6 +2320,20 @@ pub fn user_ns_by_id(id: NsId) -> Option<Arc<UserNamespace>> {
         return None;
     }
     live.object.into_any_arc().downcast::<UserNamespace>().ok()
+}
+
+/// The user namespace that the network namespace `net_ns_id` belongs to; `None`
+/// for one that ended.
+pub(crate) fn net_ns_owner(net_ns_id: NsId) -> Option<Arc<UserNamespace>> {
+    // Not the namespace itself: its end is not for one who asks here.
+    let owner = match net_ns_id {
+        0 => 0,
+        _ => ns_tree_lookup(net_ns_id)?.owner_user_ns,
+    };
+    match owner {
+        0 => Some(initial_net_ns().owner_user_ns()),
+        owner => user_ns_by_id(owner),
+    }
 }
 
 /// `ns->ops->owner(ns)` — the user namespace a namespace belongs to.

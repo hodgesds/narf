@@ -766,9 +766,9 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
                 link_up: true,
                 carrier: true,
                 ifindex: 1,
-                loopback: true,
-                promisc: false,
-                allmulti: false,
+                arphrd: 772,
+                addr_len: 6,
+                flags: 0x9,
                 name_assign_type: 2,
                 tx_queue_len: 1000,
                 ..NetIfaceInfo::default()
@@ -781,15 +781,14 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
                 link_up: true,
                 carrier: true,
                 ifindex: 7,
-                loopback: false,
-                promisc: true,
-                allmulti: true,
+                arphrd: 1,
+                addr_len: 6,
+                broadcast: [0xff; 6],
+                flags: 0x1303,
                 name_assign_type: 1,
                 carrier_changes: 3,
                 carrier_up_count: 2,
                 carrier_down_count: 1,
-                speed_mbps: Some(2500),
-                duplex: Some(NetDuplex::Full),
                 tx_queue_len: 1000,
                 stats: NetIfaceStats {
                     rx_packets: 1,
@@ -821,6 +820,9 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
             },
         ]
     }
+    let settings = crate::sysfs::net_attrs::swap_link_settings(Some(|key| {
+        (key == "eth0").then_some((Some(2500), Some(NetDuplex::Full)))
+    }));
     crate::sysfs::install_net_snapshot_hook(two_devices);
     crate::sysfs::populate_net_class();
     let root = crate::sysfs::get_root();
@@ -930,6 +932,7 @@ fn smoke_sysfs_class_net_attrs_are_linuxs() -> TestResult {
     }) {
         verdict = TestResult::Fail("/sys/class/net/eth0/statistics is incomplete");
     }
+    crate::sysfs::net_attrs::swap_link_settings(settings);
     crate::sysfs::install_net_snapshot_hook(Vec::new);
     crate::sysfs::__reset_for_test();
     verdict
@@ -999,9 +1002,9 @@ fn smoke_sysfs_net_boot_add_uses_canonical_device_paths() -> TestResult {
                 link_up: true,
                 carrier: true,
                 ifindex: 1,
-                loopback: true,
-                promisc: false,
-                allmulti: false,
+                arphrd: 772,
+                addr_len: 6,
+                flags: 0x9,
                 name_assign_type: 2,
                 tx_queue_len: 1000,
                 ..NetIfaceInfo::default()
@@ -1014,9 +1017,10 @@ fn smoke_sysfs_net_boot_add_uses_canonical_device_paths() -> TestResult {
                 link_up: false,
                 carrier: true,
                 ifindex: 2,
-                loopback: false,
-                promisc: false,
-                allmulti: false,
+                arphrd: 1,
+                addr_len: 6,
+                broadcast: [0xff; 6],
+                flags: 0x1002,
                 name_assign_type: 1,
                 tx_queue_len: 1000,
                 pci_parent: Some(NetPciParent {
@@ -1169,9 +1173,10 @@ fn smoke_sysfs_net_wireless_phy80211_symlink_and_devtype() -> TestResult {
             link_up: false,
             carrier: false,
             ifindex: 3,
-            loopback: false,
-            promisc: false,
-            allmulti: false,
+            arphrd: 1,
+            addr_len: 6,
+            broadcast: [0xff; 6],
+            flags: 0x1002,
             name_assign_type: 1,
             tx_queue_len: 1000,
             is_wireless: true,
@@ -3981,6 +3986,7 @@ fn smoke_sysfs_bonding_slave_dir() -> TestResult {
             name: "slave0".to_string(),
             mtu: 1500,
             ifindex: 5,
+            flags: 0x1002,
             ..NetIfaceInfo::default()
         }]
     }

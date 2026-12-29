@@ -1893,8 +1893,12 @@ fn smoke_abi_packet_membership() -> TestResult {
                 Syscall::Ioctl,
                 a2(fd, SIOCGIFFLAGS, ifr.as_mut_ptr() as u64),
             ) == Some(0)
-                && u16::from_ne_bytes([ifr[16], ifr[17]]) & 0x100 != 0,
-            "PACKET_MR_PROMISC is visible through SIOCGIFFLAGS",
+                && u16::from_ne_bytes([ifr[16], ifr[17]]) & 0x100 == 0,
+            "PACKET_MR_PROMISC is not the IFF_PROMISC that programs set",
+        )?;
+        expect(
+            narf_net::iface::lookup(NIC).is_some_and(|dev| dev.flags() & 0x100 != 0),
+            "PACKET_MR_PROMISC is not in dev->flags",
         )?;
         expect(
             setsockopt(

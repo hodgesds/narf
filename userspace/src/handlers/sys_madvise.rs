@@ -6,7 +6,8 @@
 use super::*;
 
 /// `madvise(addr, len, advice)` — Linux syscall 28. The kernel honours
-/// MADV_DONTNEED (4) as "release backing frames; next access reads zero"
+/// MADV_DONTNEED (4), and MADV_DONTNEED_LOCKED (24) for locked mappings
+/// too, as "release backing frames; next access reads zero"
 /// and MADV_FREE (8) as Linux's lazy variant: pages are marked discardable
 /// but stay mapped until memory pressure harvests the ones never rewritten
 /// (`AddressSpace::madvise_free` / `discard_lazyfree_pages`). MADV_WILLNEED
@@ -42,18 +43,16 @@ use super::*;
 ///
 /// `advice` is an `int`, so only the low 32 bits are the caller's request.
 ///
-/// Returns `Ok(0)` on success or no-op-advice; `InvalidOp` if the task has no
-/// address space (unreachable for a real user task).
+/// Returns `Ok(0)` on success or no-op-advice.
 pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
     let args = *ctx.args();
-    let base = VirtAddr::new(args.arg0);
-    let advice = args.arg2 as i32;
+    ctx.set_return(do_madvise(args.arg0, args.arg1, args.arg2 as i32));
+}
 
-    // MADV_DONTNEED (4) and MADV_FREE (8) — Linux's two "release this
-    // memory" hints. NARF collapses them to the same shape because we
-    // don't have a swap / page-aging path to differentiate the
-    // eager-release (DONTNEED) from lazy-reclaim (FREE) semantics; both
-    // end up with "next access reads zero", which is what callers need.
+/// `mm/madvise.c::do_madvise` for the caller's own address space, which
+/// `process_madvise` calls too.
+pub(crate) fn do_madvise(start: u64, len_in: u64, advice: i32) -> SyscallReturn {
+    let base = VirtAddr::new(start);
     const MADV_DONTNEED: i32 = 4;
     const MADV_FREE: i32 = 8;
     const MADV_NORMAL: i32 = 0;
@@ -74,12 +73,14 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
     const MADV_PAGEOUT: i32 = 21;
     const MADV_POPULATE_READ: i32 = 22;
     const MADV_POPULATE_WRITE: i32 = 23;
+    const MADV_DONTNEED_LOCKED: i32 = 24;
     const MADV_GUARD_INSTALL: i32 = 102;
     const MADV_GUARD_REMOVE: i32 = 103;
 
     let accepted = matches!(
         advice,
         MADV_DONTNEED
+            | MADV_DONTNEED_LOCKED
             | MADV_FREE
             | MADV_NORMAL
             | MADV_RANDOM
@@ -107,33 +108,26 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
     // machines exist. LINUX-GAP: Linux accepts the named ones; only
     // a genuinely unknown `advice` is EINVAL there.
     if !accepted {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
+        return errno_ret(EINVAL);
     }
     // `!PAGE_ALIGNED(start)`, `len_in && !PAGE_ALIGN(len_in)`, and the
     // `start + len < start` wrap — all EINVAL, all before the zero-length
     // success arm because Linux orders them that way.
-    let len = args.arg1.wrapping_add(0xFFF) & !0xFFF;
-    if args.arg0 & 0xFFF != 0
-        || (args.arg1 != 0 && len == 0)
-        || args.arg0.checked_add(len).is_none()
-    {
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
+    let len = len_in.wrapping_add(0xFFF) & !0xFFF;
+    let Some(end) = start
+        .checked_add(len)
+        .filter(|_| start & 0xFFF == 0 && (len_in == 0 || len != 0))
+    else {
+        return errno_ret(EINVAL);
+    };
     // `start + PAGE_ALIGN(len_in) == start` — nothing to do, and Linux says
     // so with 0 rather than consulting the address space at all.
     if len == 0 {
-        ctx.set_return(SyscallReturn::ok(0));
-        return;
+        return SyscallReturn::ok(0);
     }
 
-    let as_ref = match current_address_space() {
-        Some(a) => a,
-        None => {
-            ctx.set_return(no_address_space());
-            return;
-        }
+    let Some(as_ref) = current_address_space() else {
+        return no_address_space();
     };
 
     // `mm/madvise.c::can_madvise_modify` — deliberately the NARROWEST of the
@@ -142,7 +136,8 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
     //     if (!vma_is_sealed(vma))        return true;   /* not sealed */
     //     if (!is_discard(behavior))      return true;   /* not destructive */
     //     if (!vma_is_anonymous(vma))     return true;   /* file-backed is fine */
-    //     if (vma->vm_flags & VM_WRITE)   return true;   /* could write anyway */
+    //     if (vma->vm_flags & VM_WRITE && arch_vma_access_permitted(vma, true, ..))
+    //                                     return true;   /* could write anyway */
     //     return false;
     //
     // Only a DISCARD of a sealed anonymous mapping the caller cannot write
@@ -150,108 +145,57 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
     // to alter the contents — a discard is effectively a memset(0). A
     // writable mapping can be overwritten directly, so refusing the discard
     // would protect nothing, and file-backed pages come back from the file.
-    // `madvise_dontneed_free_valid_vma` and `can_madv_lru_vma` refuse a
-    // `VM_PFNMAP` VMA (a perf ring): `madvise_walk_vmas` acts on the VMAs
-    // before the first one and returns `EINVAL` there, whatever holes it met.
-    let refused = matches!(advice, MADV_DONTNEED | MADV_FREE | MADV_COLD | MADV_PAGEOUT)
-        .then(|| {
-            let start = base.as_u64();
-            crate::mapped_file::first_pfn_map(as_ref.identity(), start, start + len, |flags| {
-                flags.pfn_map
-            })
-        })
-        .flatten();
-    let len = refused.map_or(len, |at| at - base.as_u64());
-    // The advice that empties a mapping for a fork child is a discard as well.
-    if matches!(
+    let sealed = matches!(
         advice,
-        MADV_DONTNEED | MADV_FREE | MADV_DONTFORK | MADV_WIPEONFORK | MADV_GUARD_INSTALL
-    ) && len != 0
-        && handler_sys_mseal::range_is_sealed(as_ref.identity(), base.as_u64(), len)
-    {
-        let writable = as_ref
-            .perms_covering(base, len)
-            .is_some_and(|p| p.contains(narf_memory::RegionPerms::WRITE));
-        let file_backed = as_ref
-            .perms_covering(base, len)
-            .is_some_and(|p| p.contains(narf_memory::RegionPerms::FILE_DEMAND));
-        if !writable && !file_backed {
-            ctx.set_return(errno_ret(EPERM));
-            return;
-        }
+        MADV_DONTNEED
+            | MADV_DONTNEED_LOCKED
+            | MADV_FREE
+            | MADV_DONTFORK
+            | MADV_WIPEONFORK
+            | MADV_GUARD_INSTALL
+    )
+    .then(|| handler_sys_mseal::first_undiscardable(&as_ref, start, end))
+    .flatten()
+    .map(|at| (at, EPERM));
+    // `madvise_dontneed_free_valid_vma` and `can_madv_lru_vma` refuse a
+    // `VM_PFNMAP` VMA (a perf ring).
+    let pfn_map = matches!(
+        advice,
+        MADV_DONTNEED | MADV_DONTNEED_LOCKED | MADV_FREE | MADV_COLD | MADV_PAGEOUT
+    )
+    .then(|| {
+        crate::mapped_file::first_pfn_map(as_ref.identity(), start, end, |flags| flags.pfn_map)
+    })
+    .flatten()
+    .map(|at| (at, EINVAL));
+    // `madvise_walk_vmas` acts on the VMAs before the first of these and
+    // returns its error there, whatever holes it met.
+    let refused = sealed.into_iter().chain(pfn_map).min();
+    if let Some((_, errno)) = refused.filter(|(at, _)| *at == start) {
+        return errno_ret(errno);
     }
-
-    if refused.is_some() {
-        if len != 0 {
-            let _ = match advice {
-                MADV_DONTNEED => as_ref.madvise_dontneed(base, len),
-                MADV_FREE => as_ref.madvise_free(base, len),
-                _ => Ok(()),
-            };
-        }
-        ctx.set_return(errno_ret(EINVAL));
-        return;
-    }
-    match advice {
-        // MADV_FREE is LAZY: resident pages are marked discardable (clean +
-        // LAZYFREE leaf) but stay mapped and writable, so a freed-then-reused
-        // page re-dirties purely in hardware instead of paying the demand-
-        // fault + zero path per page. Reclaim discards still-clean marked
-        // pages first (see `discard_lazyfree_pages`), swap second — Linux's
-        // shape. MADV_DONTNEED keeps the eager release semantics ("next read
-        // observes zeroes") that its contract requires.
-        MADV_FREE => match as_ref.madvise_free(base, len) {
-            Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
-            Err(narf_memory::AddressSpaceError::AlignmentMismatch)
-            | Err(narf_memory::AddressSpaceError::OutOfRange) => ctx.set_return(errno_ret(EINVAL)),
-            Err(_) => ctx.set_return(errno_ret(ENOMEM)),
-        },
-        MADV_DONTNEED => match as_ref.madvise_dontneed(base, len) {
-            Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
-            // The range was validated above, so what is left is a coverage
-            // failure: Linux's madvise_walk_vmas returns ENOMEM when the
-            // request spans an unmapped gap.
-            Err(narf_memory::AddressSpaceError::AlignmentMismatch)
-            | Err(narf_memory::AddressSpaceError::OutOfRange) => ctx.set_return(errno_ret(EINVAL)),
-            Err(_) => ctx.set_return(errno_ret(ENOMEM)),
-        },
-        // Guard markers (`madvise_guard_install` / `madvise_guard_remove`).
-        // The walk mirrors `madvise_walk_vmas`: an invalid VMA (VM_SPECIAL,
-        // hugetlb, or VM_LOCKED for install) is EINVAL, a hole ENOMEM after
-        // the mapped parts were processed.
-        MADV_GUARD_INSTALL | MADV_GUARD_REMOVE => {
-            let result = if advice == MADV_GUARD_INSTALL {
-                as_ref.madvise_guard_install(base, len)
-            } else {
-                as_ref.madvise_guard_remove(base, len)
-            };
-            match result {
-                Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
-                Err(narf_memory::AddressSpaceError::AlignmentMismatch)
-                | Err(narf_memory::AddressSpaceError::OutOfRange) => {
-                    ctx.set_return(errno_ret(EINVAL))
-                }
-                Err(_) => ctx.set_return(errno_ret(ENOMEM)),
-            }
-        }
+    let len = refused.map_or(len, |(at, _)| at - start);
+    let done = match advice {
         // MADV_WILLNEED: populate the page cache behind the range so the
         // caller's upcoming scan does not fault page by page (#731).
         // Coverage keeps the hint contract below — an unmapped range is
         // ENOMEM, as `madvise_walk_vmas` reports for hints too — and the
         // population itself is advisory: ranges with no generic-fallback
-        // file owner (anonymous, private, direct-provider) have nothing
-        // to populate and stay a successful no-op.
+        // file owner (private, direct-provider) have nothing
+        // to populate and stay a successful no-op. Private pages that are
+        // swapped out are read into the swap cache.
         MADV_WILLNEED => {
             if as_ref.range_fully_mapped(base, len) {
+                as_ref.read_swapped_pages(base, len);
                 crate::mapped_file::populate_mapped_range(as_ref.identity(), base.as_u64(), len);
                 // Record the batch (#737 step 2): if these pages are
                 // later evicted, the first fault inside the range
                 // restores the whole recorded range in one bulk
                 // operation instead of the fixed fault-around window.
                 crate::mapped_file::record_advice_range(as_ref.identity(), base.as_u64(), len);
-                ctx.set_return(SyscallReturn::ok(0));
+                SyscallReturn::ok(0)
             } else {
-                ctx.set_return(errno_ret(ENOMEM));
+                errno_ret(ENOMEM)
             }
         }
         // MADV_POPULATE_READ / MADV_POPULATE_WRITE (Linux 5.14): fault
@@ -275,29 +219,23 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
                 len,
                 advice == MADV_POPULATE_WRITE,
             ) {
-                Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
-                Err(crate::mapped_file::PopulateError::Invalid) => {
-                    ctx.set_return(errno_ret(EINVAL))
-                }
-                Err(crate::mapped_file::PopulateError::NoMemory) => {
-                    ctx.set_return(errno_ret(ENOMEM))
-                }
-                Err(crate::mapped_file::PopulateError::Fault) => ctx.set_return(errno_ret(EFAULT)),
-                Err(crate::mapped_file::PopulateError::Killed) => ctx.set_return(errno_ret(EINTR)),
+                Ok(()) => SyscallReturn::ok(0),
+                Err(crate::mapped_file::PopulateError::Invalid) => errno_ret(EINVAL),
+                Err(crate::mapped_file::PopulateError::NoMemory) => errno_ret(ENOMEM),
+                Err(crate::mapped_file::PopulateError::Fault) => errno_ret(EFAULT),
+                Err(crate::mapped_file::PopulateError::Killed) => errno_ret(EINTR),
             }
         }
         // `ksm_madvise` on every mapped VMA of the range; a hole still
         // reports -ENOMEM after them, as for the hints below.
         MADV_MERGEABLE | MADV_UNMERGEABLE => {
             match narf_memory::ksm::madvise(&as_ref, base.as_u64(), len, advice == MADV_MERGEABLE) {
-                Ok(()) if as_ref.range_fully_mapped(base, len) => {
-                    ctx.set_return(SyscallReturn::ok(0))
-                }
-                Ok(()) => ctx.set_return(errno_ret(ENOMEM)),
+                Ok(()) if as_ref.range_fully_mapped(base, len) => SyscallReturn::ok(0),
+                Ok(()) => errno_ret(ENOMEM),
                 // `madvise_vma_behavior`: `if (error == -ENOMEM) error =
                 // -EAGAIN;`.
-                Err(narf_memory::ksm::KsmError::NoMemory) => ctx.set_return(errno_ret(EAGAIN)),
-                Err(_) => ctx.set_return(errno_ret(EINVAL)),
+                Err(narf_memory::ksm::KsmError::NoMemory) => errno_ret(EAGAIN),
+                Err(_) => errno_ret(EINVAL),
             }
         }
         // `madvise_update_vma` behaviours: each sets or clears a flag of
@@ -329,11 +267,11 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
             )
             .is_err()
             {
-                ctx.set_return(errno_ret(EINVAL));
+                errno_ret(EINVAL)
             } else if as_ref.range_fully_mapped(base, len) {
-                ctx.set_return(SyscallReturn::ok(0));
+                SyscallReturn::ok(0)
             } else {
-                ctx.set_return(errno_ret(ENOMEM));
+                errno_ret(ENOMEM)
             }
         }
         // `madvise_vma_behavior`: set or clear `VM_DONTDUMP`, `VM_DONTCOPY` or
@@ -357,35 +295,47 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
             };
             let start = base.as_u64();
             match crate::mapped_file::madvise_vma_flag(&as_ref, start, start + len, kept) {
-                Ok(()) if as_ref.range_fully_mapped(base, len) => {
-                    ctx.set_return(SyscallReturn::ok(0))
-                }
-                Ok(()) => ctx.set_return(errno_ret(ENOMEM)),
-                Err(narf_memory::AddressSpaceError::AlignmentMismatch) => {
-                    ctx.set_return(errno_ret(EINVAL))
-                }
-                Err(_) => ctx.set_return(errno_ret(EAGAIN)),
+                Ok(()) if as_ref.range_fully_mapped(base, len) => SyscallReturn::ok(0),
+                Ok(()) => errno_ret(ENOMEM),
+                Err(narf_memory::AddressSpaceError::AlignmentMismatch) => errno_ret(EINVAL),
+                Err(_) => errno_ret(EAGAIN),
             }
         }
-        // The remaining values are performance hints only. NARF has no
-        // THP promotion or active LRU aging policy to tune yet, so a
-        // successful no-op preserves their contract.
+        // MADV_FREE is LAZY: resident pages are marked discardable (clean +
+        // LAZYFREE leaf) but stay mapped and writable, so a freed-then-reused
+        // page re-dirties purely in hardware instead of paying the demand-
+        // fault + zero path per page. Reclaim discards still-clean marked
+        // pages first (see `discard_lazyfree_pages`), swap second — Linux's
+        // shape. MADV_DONTNEED keeps the eager release semantics ("next read
+        // observes zeroes") that its contract requires. Guard markers
+        // (`madvise_guard_install` / `madvise_guard_remove`) replace the pages.
+        // MADV_COLD and MADV_PAGEOUT are performance hints only: NARF does not
+        // act on them.
         //
-        // `madvise_walk_vmas` runs for hints too, and reports a hole as
-        // -ENOMEM whether the range starts in one (`if (!vma) return
-        // -ENOMEM;`) or merely crosses one (`unmapped_error = -ENOMEM`, after
-        // which the walk carries on). The hint itself is a no-op here, so
-        // coverage is the only thing left to decide.
-        //
-        // Reporting 0 for an unmapped range is not a harmless lie: a caller
-        // that madvises a region it believes it owns uses ENOMEM to discover
-        // that it does not, and a success tells it the opposite.
+        // Each goes through the mappings as `madvise_walk_vmas` does: one that
+        // the advice is not for is EINVAL with those before it done, a hole is
+        // ENOMEM after the mapped parts were processed. Reporting 0 for a hole
+        // is not a harmless lie: a caller that madvises a region it believes it
+        // owns uses ENOMEM to discover that it does not.
         _ => {
-            if as_ref.range_fully_mapped(base, len) {
-                ctx.set_return(SyscallReturn::ok(0));
-            } else {
-                ctx.set_return(errno_ret(ENOMEM));
+            let walked = match advice {
+                MADV_FREE => as_ref.madvise_free(base, len),
+                MADV_DONTNEED => as_ref.madvise_dontneed(base, len),
+                MADV_DONTNEED_LOCKED => as_ref.madvise_dontneed_locked(base, len),
+                MADV_GUARD_INSTALL => as_ref.madvise_guard_install(base, len),
+                MADV_GUARD_REMOVE => as_ref.madvise_guard_remove(base, len),
+                _ => as_ref.madvise_cold(base, len),
+            };
+            match walked {
+                Ok(()) => SyscallReturn::ok(0),
+                Err(narf_memory::AddressSpaceError::AlignmentMismatch)
+                | Err(narf_memory::AddressSpaceError::OutOfRange) => errno_ret(EINVAL),
+                Err(_) => errno_ret(ENOMEM),
             }
         }
+    };
+    match refused {
+        Some((_, errno)) if done.value == 0 || done == errno_ret(ENOMEM) => errno_ret(errno),
+        _ => done,
     }
 }

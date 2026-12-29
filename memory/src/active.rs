@@ -19,17 +19,17 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::frame::{cow, MAX_NUMA_NODES};
 use crate::vmstat::{
     count_event, count_node_event, mod_node_of, node_pages, split_frame_word, NodeItem, PageKind,
-    VmEvent, ACTIVE, READAHEAD, REFERENCED, WORKINGSET,
+    VmEvent, ACTIVE, READAHEAD, REFERENCED, SHMEM_STAYS, WORKINGSET,
 };
 use crate::PhysAddr;
 
-/// The counter of the active pages of a kind. Shared memory is on neither list: no tmpfs
-/// has swap.
+/// The counter of the active pages of a kind. Shared memory is among anonymous memory, for
+/// it goes to swap like that, and on neither list if it does not.
 fn active_item(word: u32) -> Option<NodeItem> {
     match split_frame_word(word)?.1 {
         PageKind::Anon => Some(NodeItem::ActiveAnon),
         PageKind::File => Some(NodeItem::ActiveFile),
-        PageKind::Shmem => None,
+        PageKind::Shmem => (word & SHMEM_STAYS == 0).then_some(NodeItem::ActiveAnon),
     }
 }
 
@@ -108,7 +108,13 @@ pub(crate) fn look_at_lists(node: Option<usize>) {
         ] {
             let active = pages(active);
             let few: &AtomicU64 = &FEW_INACTIVE[few];
-            if inactive_is_low(pages(all).saturating_sub(active), active) {
+            let shmem = match all {
+                NodeItem::AnonPages => {
+                    pages(NodeItem::Shmem).saturating_sub(pages(NodeItem::ShmemStays))
+                }
+                _ => 0,
+            };
+            if inactive_is_low((pages(all) + shmem).saturating_sub(active), active) {
                 few.fetch_or(1 << on, Ordering::Relaxed);
             } else {
                 few.fetch_and(!(1 << on), Ordering::Relaxed);
@@ -147,14 +153,6 @@ pub fn passes_over(memcg: u32, phys: PhysAddr, pages: usize) -> bool {
 /// given: whether reclaim may take it. `memcg` is as in [`passes_over`].
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn may_go(memcg: u32, phys: PhysAddr, accessed: bool) -> bool {
-    if accessed && cow::frame_memcg_word(phys) & READAHEAD != 0 {
-        // A page that was read ahead is mapped at once, so its accessed bit tells of the
-        // first use and not a fault (`swap_update_readahead`).
-        let hit = |word: u32| (word & READAHEAD != 0).then_some(word & !READAHEAD);
-        if cow::change_frame_word(phys, hit).is_some() {
-            count_event(VmEvent::SwapRaHit, 1);
-        }
-    }
     if passes_over(memcg, phys, 1) {
         return false;
     }
@@ -166,11 +164,19 @@ pub(crate) fn may_go(memcg: u32, phys: PhysAddr, accessed: bool) -> bool {
     !accessed
 }
 
-/// The page at `phys` came back from swap because the one before it was needed
+/// The page at `phys` came back from swap because one beside it was needed
 /// (`folio_set_readahead`).
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) fn mark_read_ahead(phys: PhysAddr) {
     cow::change_frame_word(phys, |word| (word != 0).then_some(word | READAHEAD));
+}
+
+/// The page at `phys` is needed. Whether it was read ahead and this is the first time
+/// (`folio_test_clear_readahead`).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub(crate) fn take_read_ahead(phys: PhysAddr) -> bool {
+    let hit = |word: u32| (word & READAHEAD != 0).then_some(word & !READAHEAD);
+    cow::change_frame_word(phys, hit).is_some()
 }
 
 #[cfg(feature = "kernel-test")]
@@ -255,31 +261,26 @@ mod tests {
     }
     kernel_test_in!("memory/active", smoke_page_used_twice_is_active);
 
-    /// A page that was read ahead counts as a hit when it is first seen used, and once.
+    /// A page that was read ahead is a hit when it is first needed, and once. A look of
+    /// reclaim at it is none.
     fn smoke_swap_read_ahead_hit_counts_once() -> TestResult {
         let Ok(frame) = alloc_user_frame() else {
             return TestResult::Skip("no memory");
         };
         let phys = frame.start_address();
         let kind = crate::vmstat::kind_of(phys);
-        let hits = || events(VmEvent::SwapRaHit);
-        let before = hits();
-        may_go(phys, true);
-        let own = hits() - before;
+        let own = take_read_ahead(phys);
         mark_read_ahead(phys);
-        may_go(phys, false);
-        let unused = hits() - before;
         may_go(phys, true);
-        let used = hits() - before;
-        may_go(phys, true);
-        let again = hits() - before;
+        let first = take_read_ahead(phys);
+        let again = take_read_ahead(phys);
         let same = crate::vmstat::kind_of(phys) == kind;
         free_frame(frame);
-        if (own, unused) != (0, 0) {
-            return TestResult::Fail("a page that nobody read ahead or used is a hit");
+        if own {
+            return TestResult::Fail("a page that nobody read ahead is a hit");
         }
-        if (used, again) != (1, 1) || !same {
-            return TestResult::Fail("a page that was read ahead and used is not one hit");
+        if !first || again || !same {
+            return TestResult::Fail("a page that was read ahead is not one hit");
         }
         TestResult::Pass
     }

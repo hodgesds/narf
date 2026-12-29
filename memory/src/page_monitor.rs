@@ -33,7 +33,8 @@ pub struct PageView {
     /// The frame's number, or the swap type and offset of a swapped-out page
     /// (`swp_type | offset << MAX_SWAPFILES_SHIFT`).
     pub frame: u64,
-    /// How many address spaces map the page; 0 if none is known to.
+    /// How many address spaces map the page, or how many swap entries name its slot; 0 if
+    /// none is known to.
     pub sharers: u32,
     flags: u16,
 }
@@ -140,7 +141,8 @@ impl MemSizeStats {
     fn account(&mut self, page: &PageView, locked: bool, ksm: bool) {
         if page.is(PageView::SWAPPED) {
             self.swap += PAGE;
-            self.swap_pss += PAGE << Self::PSS_SHIFT;
+            // `swp_swapcount`
+            self.swap_pss += (PAGE << Self::PSS_SHIFT) / u64::from(page.sharers.max(1));
             return;
         }
         if !page.is(PageView::PRESENT) || page.is(PageView::SPECIAL) {
@@ -311,7 +313,7 @@ impl AddressSpace {
                 left -= 1;
                 if phys.raw() != 0 {
                     let shared = region.perms.contains(RegionPerms::SHARED)
-                        || crate::frame::cow::count(*phys) > 1;
+                        || crate::frame::cow::count_beside_cache(*phys) > 1;
                     out.push(LockedPage {
                         frame: *phys,
                         shared,
@@ -378,6 +380,7 @@ impl AddressSpace {
                     // The region lock keeps this root's tables in place.
                     if let Some(slot) = crate::swap::swap_entry_at(self.root, VirtAddr::new(va)) {
                         view.frame = u64::from(slot.swap_type) | slot.offset << 5;
+                        view.sharers = crate::swap::entry_count(slot);
                         view.flags |= PageView::SWAPPED | PageView::SOFT_DIRTY;
                         continue;
                     }
@@ -398,7 +401,13 @@ impl AddressSpace {
                     view.flags |= PageView::SPECIAL;
                     continue;
                 }
-                view.sharers = crate::frame::cow::count(phys).max(1);
+                view.sharers = if crate::shmem::is_counted(phys) {
+                    // Its file has a reference too, and maybe a pipe.
+                    crate::rmap::owner_count(phys) as u32
+                } else {
+                    crate::frame::cow::count_beside_cache(phys)
+                }
+                .max(1);
                 let (young, dirty, soft_clean, lazy_free) = leaf
                     .map_or((false, false, false, false), |leaf| {
                         (leaf.young, leaf.dirty, leaf.soft_clean, leaf.lazy_free)
@@ -433,7 +442,6 @@ impl AddressSpace {
         let mut stats = MemSizeStats::default();
         let mut pages = [PageView::default(); 64];
         let locked = region.perms.contains(RegionPerms::LOCKED);
-        let mergeable = region.perms.contains(RegionPerms::MERGEABLE);
         let end = region.base.as_u64().saturating_add(region.len);
         let mut at = self.next_populated(region.base.as_u64(), end);
         while at < end {
@@ -443,8 +451,7 @@ impl AddressSpace {
             }
             self.page_views(VirtAddr::new(at), &mut pages[..count]);
             for page in &pages[..count] {
-                let ksm = mergeable
-                    && page.sharers > 1
+                let ksm = page.is(PageView::PRESENT)
                     && crate::ksm::is_merged(PhysAddr::new(page.frame * PAGE));
                 stats.account(page, locked, ksm);
             }
@@ -466,7 +473,8 @@ impl AddressSpace {
         let regions: Vec<RegionMetadata> = self.regions_metadata_snapshot();
         for region in &regions {
             let file = region.perms.contains(RegionPerms::SHARED)
-                || region.perms.contains(RegionPerms::FILE_DEMAND);
+                || region.perms.contains(RegionPerms::FILE_DEMAND)
+                || region.perms.contains(RegionPerms::ZERO_FILE);
             // `clear_refs_test_walk`: by the kind of mapping.
             if what == ClearRefs::Anonymous && file || what == ClearRefs::Mapped && !file {
                 continue;

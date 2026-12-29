@@ -636,7 +636,9 @@ A receiver of an untagged range runs `narf_memory`'s
 range is longer than Linux's page ceiling.
 
 On aarch64, memory requests use Inner Shareable TLBI operations. There is no
-SGI bridge, and SGI 1 is reserved and never sent.
+SGI bridge, and SGI 1 is reserved and never sent. SGI 3 (`SGI_MEMBARRIER`) carries barriers
+and `smp_call`; its handler also turns CnP on for a CPU that did not answer the call for it
+(`memory/specification/asid-pcid-isolation.md` §2.4).
 
 ITS contract (aarch64). `narf_bus::init` calls `discover_firmware` before the
 boot path runs `init_bsp`; ACPI (MADT GIC ITS / GICR / GICC + IORT) wins when

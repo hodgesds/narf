@@ -924,7 +924,7 @@ pub fn vmstat::count_file_page_use(phys: PhysAddr, from: FilePageUse, to: FilePa
 /// `file_mapped`, `file_dirty` and `file_writeback` of `memory.stat` for the cgroup that the
 /// folio at `phys` is charged to, before it is freed (`MemcgOps::count_file_use`). The
 /// filesystems' caches call it, and the reverse map for shared memory.
-pub enum memcg::FileUse { Mapped, Dirty, Writeback }
+pub enum memcg::FileUse { Mapped, Dirty, Writeback, SwapCached, SwapCacheOnly }
 pub fn memcg::count_file_use(phys: PhysAddr, file_use: FileUse, pages: i64);
 /// Reclaim by a task whose allocation of user memory was refused with `ticket`
 /// (`try_to_free_pages`, `try_charge_memcg`): 32 pages from the nodes that the
@@ -1098,10 +1098,98 @@ pub trait SwapBackend: Send + Sync {
     fn discard_batch(&self, slots: &[SwapSlot]);
     /// The storage of these free slots may be discarded.
     fn discard_range(&self, base: SwapSlot, slots: u64);
+    /// Its pages come from memory (`SWP_SYNCHRONOUS_IO`): nothing is read ahead, and a
+    /// slot is freed with its last entry. `swap_block::SwapBlockIo` says it of a device.
+    fn synchronous(&self) -> bool;
+    /// It has a compressed copy of the page, which goes when that is mapped.
+    fn gives_up_on_load(&self, slot: SwapSlot) -> bool;
+    /// It may lie on a disk that turns: readahead goes by the slots.
+    fn rotational(&self) -> bool;
     /// For an area whose pages are compressed in memory: how many pages moving them
     /// together could free, and to do that. 0 for others.
     fn compactable_pages(&self) -> usize;
     fn compact(&self, max_pages: usize) -> usize;
+}
+/// The swap cache (`mm/swap_state.c`): the pages in memory that have a slot, by slot, for
+/// everybody whose swap entry names it. If an entry names its slot, a page is as it is
+/// there. The cache has a reference to it, so that every mapping of it is read-only and a
+/// write takes it out or copies it; hence the region of a page that came back from swap is
+/// marked `COW`. A page that one mapping alone needs is writable there: it goes back to its
+/// slot only if the leaf shows that nobody wrote to it, and leaves the cache before `fork`
+/// shares it.
+/// Slot, count of entries and page are changed under one lock. A page is read with no
+/// lock held, and whoever meets it meanwhile waits. A page that cannot be read is
+/// `SwapError::Io`, and `AddressSpaceError::Bus` for each access.
+/// `frame::free_frame` tells the cache when it may be the last to have a page. A page that
+/// moves to another frame takes its place in the cache along (`migrate_frame`), also one
+/// that nobody has mapped.
+/// `release_area` frees the slots that only the cache has, for swapoff after
+/// `AddressSpace::unuse_swap_area`, which goes on past a page that cannot be read: its
+/// owner gets `Bus` for it from then on. `AddressSpace::read_swapped_pages` reads into it for
+/// `MADV_WILLNEED`.
+pub fn swap_cache::release_area(swap_type: u8) -> usize;
+/// `vm.page-cluster`, 0 to `PAGE_CLUSTER_MAX`, and
+/// `/sys/kernel/mm/swap/vma_ra_enabled`.
+pub fn swap_cache::page_cluster() -> u32;
+pub fn swap_cache::set_page_cluster(order: u32);
+pub fn swap_cache::vma_readahead() -> bool;
+pub fn swap_cache::set_vma_readahead(on: bool);
+/// Pages of shared memory, in memory or in swap (`mm/shmem.c`; `memory/src/shmem.rs`). A file
+/// has a `ShmemPage` at each index: nothing, a page, or the entry of its slot, in one word.
+/// It says where they are through `ShmemFile`, and has an `ShmemInfo`, which lists it for
+/// reclaim and swapoff from its first page on.
+pub struct shmem::ShmemPage(u64);
+impl shmem::ShmemPage {
+    /// Zeroed, charged to the current task's cgroup. `stays`: it never goes to swap.
+    pub fn alloc(file: Option<RangePolicy>, position: u64, stays: bool)
+        -> Result<Self, FrameAllocError>;
+    /// To be read from, or also written to, under the lock of the file.
+    pub fn readable(&self) -> Result<PhysAddr, Away>;
+    pub fn get(&mut self) -> Result<PhysAddr, Away>;
+    /// With a reference for one mapping, which `release_mapping` takes back.
+    pub fn map(&mut self) -> Result<PhysAddr, Away>;
+}
+pub enum shmem::Away { Hole, Leaving, Swapped(SwapPte), Lost }
+pub trait shmem::ShmemFile: Send + Sync {
+    fn info(&self) -> &ShmemInfo;
+    fn with_page(&self, index: u64, f: &mut dyn FnMut(&mut ShmemPage));
+    fn walk(&self, from: u64, visit: &mut dyn FnMut(u64, &ShmemPage) -> bool);
+    fn refuses(&self, index: u64) -> bool;
+}
+/// Have a page that was `away` in memory again. May sleep; no lock is held.
+pub fn shmem::bring_back(file: &dyn ShmemFile, index: u64, away: Away, tries: &mut u32)
+    -> Result<bool, ShmemError>;
+/// `SHM_LOCK`; `shmem_writeout`; what a file has, with its lock free between two parts;
+/// `shmem_unuse`, a page a call.
+pub fn shmem::set_stays(file: &dyn ShmemFile, stays: bool);
+pub fn shmem::write_out(file: &dyn ShmemFile, wanted: usize) -> usize;
+pub fn shmem::look_through(file: &dyn ShmemFile, first: u64, end: u64,
+    look: &mut dyn FnMut(u64, &ShmemPage));
+pub fn shmem::unuse(swap_type: u8, at: &mut UnuseAt) -> Result<bool, SwapError>;
+/// The hooks of `install_shared_frame_hooks` ask these first.
+pub fn shmem::retain_mapping(phys: u64) -> bool;
+pub fn shmem::release_mapping(phys: u64) -> bool;
+/// Shared memory that is no file of a filesystem (`shmem_kernel_file_setup`). A driver
+/// keeps the contents of a buffer in one: a page that it holds stays in memory at its
+/// address, and one that it has let go of can go to swap.
+pub struct shmem_object::ShmemObject { /* private */ }
+impl shmem_object::ShmemObject {
+    pub fn new(len: u64, commit: SharedCommit) -> Self;
+    pub fn hold(&self, index: u64) -> Result<HeldPage, ShmemError>;
+    pub fn map(&self, index: u64) -> Result<PhysAddr, ShmemError>;
+    pub fn write_out(&self, pages: usize) -> usize;
+    pub fn keep_in_memory(&self, keep: bool);
+    pub fn usage(&self, first: u64, end: u64) -> (u64, u64);
+    /// For who moves a page to another frame with all its mappings: nobody new gets it in
+    /// between. With `new` the references of the mappings go there.
+    pub fn begin_move(&self, index: u64, phys: PhysAddr) -> bool;
+    pub fn end_move(&self, index: u64, old: PhysAddr, new: Option<PhysAddr>);
+}
+impl shmem_object::HeldPage {
+    pub fn phys(&self) -> PhysAddr;
+    /// `dirty`: it was written to. One that never was needs no slot. Bytes that a program
+    /// may run from it are known to the instruction caches when it is mapped next.
+    pub fn let_go(self, dirty: bool);
 }
 /// Installed by the cgroupfs memory controller; see `memory/src/memcg.rs`.
 pub fn memcg::install_memcg_ops(ops: &'static MemcgOps);
@@ -1169,7 +1257,8 @@ pub unsafe fn swap_out_plan(plan: &ReclaimBatchPlan) -> SwapBatchReport;
 pub fn swap_in_batch(requests: &[SwapInRequest]) -> Result<Vec<PhysAddr>, SwapError>;
 /// A slot counts the swap entries that name it: fork gives the child its
 /// own entries for the parent's swapped-out pages, and the slot and its
-/// backend copy are released with the last one. A batch may swap out fewer
+/// backend copy are released with the last one, unless the swap cache has the
+/// page and keeps the slot for it. A batch may swap out fewer
 /// pages than asked when an area has no contiguous run for all of them.
 /// Bulk is the default unit: a folio is an order-aligned run swapped,
 /// faulted in, or tier-moved whole (chunked only by the batch knob).
@@ -1268,8 +1357,22 @@ pub fn demote(size: HugeSize, count: u64, nid: Option<usize>) -> Result<u64, Hug
 pub fn install_policy_nodes_hook(f: fn() -> Option<u64>); // nr_hugepages_mempolicy
 
 // `ksm` module: kernel samepage merging (`mm/ksm.c`). A merged page is a
-// COW-shared frame write-protected in every mapping, plus one reference
-// held by the stable tree, so a write always splits it.
+// COW-shared frame, write-protected in every mapping, and marked as merged in
+// the word of its frame until it is freed. `cow::sharers` takes such a page for
+// nobody's own, so a write always splits it. The stable tree has no reference to
+// it: it goes with its last mapping, and ksmd drops the node later.
+// `ksm_pages` (crate-private) knows the frame of each node (`ksm_get_folio`),
+// moves the node with a page that migrates (`folio_migrate_ksm`), and lets
+// reclaim and migration lock a page against ksmd (`folio_trylock`).
+// There is a tree for each memory node with `merge_across_nodes` 0. Nodes with
+// the same contents form a chain where `max_page_sharing` leaves no room.
+/// `folio_test_ksm`.
+pub fn is_merged(phys: PhysAddr) -> bool;
+/// For `mremap`, which does not move merged pages (`prep_move_vma`): whether the
+/// range has any, or the zero page of `use_zero_pages`, and to give it pages of
+/// its own. The second waits for memory; no lock may be held.
+pub fn has_merged_pages(aspace: &AddressSpace, base: u64, len: u64) -> bool;
+pub fn unshare_range(aspace: &AddressSpace, base: u64, len: u64) -> Result<(), KsmError>;
 /// `ksm_madvise`: set or clear `RegionPerms::MERGEABLE` (`VM_MERGEABLE`)
 /// on the compatible regions of the range; clearing unshares their KSM
 /// pages (`break_ksm`). Holes are the caller's `-ENOMEM`.
@@ -1371,6 +1474,9 @@ impl UserPagePin {
 /// parent's write while the child has the page mapped (hugetlb_wp).
 /// Physical migration to another node rejects pinned backing with
 /// AddressSpaceError::Pinned (move_pages reports per-page EBUSY).
+/// migrate::migrate_shared_frame moves a page to a node for all its mappings, which
+/// move_pages asks for a page that KSM merged with MPOL_MF_MOVE_ALL; without that flag
+/// such a page is EACCES.
 /// Reclaim and compaction never move or drop a pinned base page (Linux
 /// folio_maybe_dma_pinned; NARF's pin count is exact, `cow::is_pinned`):
 ///   - swap_out_private_batch skips it and swaps the rest of the batch; the
@@ -1442,8 +1548,8 @@ pub fn registered_intervals() -> usize;
 /// is held and before any frame it retires is released:
 ///   Unmap         punch_fixed* (munmap, MAP_FIXED, brk shrink, mremap
 ///                 target), unmap_region, unmap_huge_region,
-///                 move_huge_mapping_locked, the mremap and
-///                 MREMAP_DONTUNMAP source (relocate_*, dontunmap_*), the
+///                 move_huge_mapping_locked, the mremap and MREMAP_DONTUNMAP
+///                 source (relocate_*, dontunmap_*, alias_shared_*), the
 ///                 OOM reaper;
 ///   Clear         zap_mapping_range* (truncate), madvise_dontneed,
 ///                 madvise_guard_install, COW break (cow_split_mode),
@@ -1584,7 +1690,12 @@ impl RegionPerms {
     /// gave pages back, or was cut from one with pages. It keeps ACCOUNT when
     /// mprotect makes it read-only.
     pub const HAD_PAGES: RegionPerms;
+    /// A private mapping of `/dev/zero`: anonymous memory (`vma_set_anonymous`) that
+    /// has a file for `MADV_WIPEONFORK` and `clear_refs` (`vma->vm_file`).
+    pub const ZERO_FILE: RegionPerms;
     pub const fn may(self, prot: RegionPerms) -> bool;
+    /// `vma_is_anonymous`: neither SHARED nor FILE_DEMAND nor LOCK_EXEMPT.
+    pub const fn is_anonymous(self) -> bool;
     /// Linux VM_SPECIAL analogue; never memory-lock eligible.
     pub const LOCK_EXEMPT: RegionPerms;
     /// `VM_GROWSDOWN`: a stack, which grows down to an access below it.
@@ -1654,6 +1765,18 @@ pub mod pkeys {
 /// programmed layout; a type the layout lacks degrades to UC-, never to a
 /// more cacheable type.
 pub enum MemoryType { WriteBack /* default */, WriteCombining, Uncached, WriteThrough }
+
+pub mod icache {
+    // What a program runs is what was written to its pages. Nothing on x86_64.
+    /// The kernel wrote to a page that may be mapped (Linux `flush_dcache_page`).
+    pub fn flush_dcache_page(phys: PhysAddr);
+    pub fn flush_dcache_range(phys: PhysAddr, len: u64);
+    /// It wrote to a page that a program has mapped, for a debugger
+    /// (`flush_ptrace_access`): nothing to do unless it can be run there.
+    pub unsafe fn flush_written(ptr: *const u8, len: usize, runs: bool);
+    /// The same by address in the address space of `root`, at execve.
+    pub unsafe fn flush_written_user(root: PhysAddr, start: u64, len: u64);
+}
 
 pub mod memtype {
     /// `SHARED | LOCK_EXEMPT` and neither `COW` nor `PINNABLE_RAM`: the only
@@ -1726,6 +1849,7 @@ impl aarch64::paging::PtFlags {
     pub const ATTR_NORMAL_NC: PtFlags;     // AttrIndx 3
     pub const ATTR_DEVICE_NGNRNE: PtFlags; // AttrIndx 4
     pub const ATTR_MASK: PtFlags;          // bits 4:2
+    pub const NOT_GLOBAL: PtFlags;         // nG, bit 11: in every user leaf
 }
 
 pub enum FutureLockPolicy { None, Eager, OnFault }
@@ -1743,8 +1867,9 @@ pub struct StackGrowthLimits {
 }
 
 impl AddressSpace {
-    /// Allocate an architecture user root and reserve one lifetime process
-    /// PCID/ASID when the architecture pool and boot capability gate permit.
+    /// Allocate an architecture user root and, on x86_64, reserve one lifetime
+    /// process PCID when the pool and boot capability gate permit. On aarch64 it
+    /// gets an ASID when it is first activated.
     /// The MAX_CPUS demand-claim fast table is fallibly preallocated before
     /// the root; metadata exhaustion returns `OutOfRange` (Linux `ENOMEM`)
     /// without stranding a page-table frame.
@@ -1767,7 +1892,8 @@ impl AddressSpace {
     pub const COMPAT32_MMAP_BASE: u64;       // PAGE_ALIGN(TASK_SIZE_32 / 3)
     pub const COMPAT32_MMAP_WINDOW_TOP: u64; // below 8 MiB of stack, wherever it is
     pub const COMPAT32_MMAP_MIN_ADDR: u64;   // default vm.mmap_min_addr, 64 KiB
-    /// Lifetime process PCID/ASID, or zero for the flushing fallback.
+    /// Lifetime process PCID, or zero for the flushing fallback. On aarch64 the
+    /// ASID of now, which a later activation can change, or zero before the first.
     pub fn translation_tag(&self) -> u16;
     /// Stable, never-reused identity of this address-space incarnation.
     /// Const-created empty address spaces allocate it lazily on first use.
@@ -1802,7 +1928,8 @@ impl AddressSpace {
     /// Read one batch of this address space's pages back from an area, for
     /// swapoff; `Ok(false)` at the end of the walk. Pages in transit are
     /// passed over, so the caller walks again until the area is empty. A page
-    /// of a PROT_NONE mapping comes back without a leaf.
+    /// of a PROT_NONE mapping comes back without a leaf. One that cannot be read
+    /// stays without contents: each access to it is `Bus`.
     pub fn unuse_swap_area(&self, swap_type: u8, cursor: &mut u64)
         -> Result<bool, SwapError>;
     /// Select bounded private-anonymous resident runs with CLOCK ageing.
@@ -1821,7 +1948,9 @@ impl AddressSpace {
     /// Duplicate region ownership for fork-style COW. Present parent leaves
     /// whose frames become newly shared are write-protected before return.
     /// Ordinary child leaves may remain absent and fault in from retained
-    /// Region backing; huge mappings are copied and installed eagerly.
+    /// Region backing; huge mappings are copied and installed eagerly. A mapping
+    /// of shared memory (SHMEM or SYSV_SHM, with FILE_DEMAND) has no backing in
+    /// the child: each page comes from the file with its first fault there.
     pub unsafe fn clone_for_fork(&self) -> Result<Self, AddressSpaceError>;
     /// What a memory cgroup is charged at least for that copy; `fork` has as much
     /// ready before (`kmem::charge_first`).
@@ -1930,6 +2059,33 @@ impl AddressSpace {
         vaddr: VirtAddr,
         pages: u64,
     ) -> usize;
+    /// `madvise(MADV_DONTNEED)`, `MADV_DONTNEED_LOCKED`, `MADV_FREE`, and the
+    /// result of `MADV_COLD` and `MADV_PAGEOUT`, which change nothing. They go
+    /// through the mappings of the range in order (`madvise_walk_vmas`). The first
+    /// one that the advice is not for ends the walk with `OutOfRange` (EINVAL), those
+    /// before it done: a LOCKED one, but for `MADV_DONTNEED_LOCKED`; for `MADV_FREE` one
+    /// that is not anonymous too; a hugetlb one, for `MADV_DONTNEED` only if the
+    /// range begins inside one of its pages. A hole is `Unmapped` (ENOMEM) once
+    /// all the rest is done; what lies above user memory is one. A misaligned
+    /// start is `AlignmentMismatch` (EINVAL). `VM_PFNMAP` and seals are the
+    /// caller's to look for.
+    ///
+    /// `MADV_DONTNEED` releases private pages, the swapped ones too, and the next
+    /// access finds an empty page or the file's. A SHARED mapping whose file hands
+    /// out its pages one by one (EXTERNAL_REFS, FILE_DEMAND, ordinary memory) lets go
+    /// of them, and finds them in the file again: that knows since the first store
+    /// that a page is dirty. Other SHARED mappings and private LOCK_EXEMPT ones (the
+    /// vDSO) keep theirs. The huge pages of a private hugetlb mapping that lie in the
+    /// range as a whole read as zero: one that only the mapping has is cleared in place,
+    /// one that a pin or a fork in progress holds stays as it is for them, and the
+    /// mapping gets an empty page of the pool. Without one there it keeps its page, and
+    /// the answer is `AllocationFailed` (ENOMEM) once the rest is done. `MADV_FREE`
+    /// gives resident pages up lazily (aarch64: releases them) and drops swapped ones.
+    pub fn madvise_dontneed(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError>;
+    pub fn madvise_dontneed_locked(&self, base: VirtAddr, len: u64)
+        -> Result<(), AddressSpaceError>;
+    pub fn madvise_free(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError>;
+    pub fn madvise_cold(&self, base: VirtAddr, len: u64) -> Result<(), AddressSpaceError>;
     /// `madvise(MADV_GUARD_INSTALL)` / `madvise(MADV_GUARD_REMOVE)`
     /// (`mm/madvise.c`). Markers are per page and keyed by VA, like Linux's
     /// guard PTE markers: fork copies them, mremap moves them (a truncated
@@ -1938,7 +2094,9 @@ impl AddressSpace {
     /// releases private pages as MADV_DONTNEED does; a SHARED page keeps its
     /// borrowed frame but loses its leaf and its rmap owner, and no installer
     /// (fault repair, `materialize`, mprotect, mremap) maps it until the marker
-    /// is removed. No page is mapped under a marker once install returned: with
+    /// is removed. Where the next fault finds the page in its file, the region lets
+    /// go of the frame too, as for MADV_DONTNEED. No page is
+    /// mapped under a marker once install returned: with
     /// the markers it cancels the demand claims of their pages, and it holds the
     /// VMA transaction, with swap batches kept out, until the last page is gone.
     /// Its caller holds no spinlock.
@@ -3546,7 +3704,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   not. A page that fork left without a leaf has no owner either: `mprotect`
   (`rewrite_perms_pages`), `remap_page` and private relocation
   (`MREMAP_DONTUNMAP` included) record one with the leaf that they install;
-  KSM, migration and `refresh_shared_page` leave such a page without both. No
+  KSM, migration and `refresh_shared_page` leave such a page without both. The
+  swap cache is no owner: a page that nobody else has is known by its mark, and
+  migration and compaction look for that where they find no owner. No
   path installs such a leaf in a `PROT_NONE` region. When `mprotect` finds no
   memory for a page table, the leaves that were present have the new access
   all the same (x86_64), or are gone (aarch64), and the pages without one
@@ -3559,8 +3719,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
     in another frame: every move of `mremap`, `MREMAP_DONTUNMAP` and a move that
     is rolled back included, `mprotect`, a write fault's copy, KSM, NUMA hints,
     compaction and migration;
-  - when the page stays in its object: munmap, MAP_FIXED, a truncate zap and
-    `MADV_GUARD_INSTALL` over SHARED mappings;
+  - when the page stays in its object: munmap, MAP_FIXED, a truncate zap,
+    `MADV_DONTNEED` and `MADV_GUARD_INSTALL` over SHARED mappings, and reclaim that
+    takes a page of shared memory from a mapping (`unmap_shmem_page`);
   - when a fault may fill the address again and no VMA transaction is held:
     reclaim of `MADV_FREE` pages;
   - when a present leaf loses write access: fork, one that fails included, and
@@ -4015,12 +4176,12 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   remaps an in-flight victim's frame: the OOM reaper returns `Blocked` while
   any page is `Evicting`, and `remap_page` (NUMA-hint restore, COW break)
   never installs a leaf over a swap entry.
-- A swap-in batch validates and reads every requested slot into unpublished
-  frames before atomically replacing the same-root swap leaves. Failure leaves
+- A swap-in batch has the page of every requested slot in the swap cache, up to
+  date, before it atomically replaces the same-root swap leaves. Failure leaves
   all PTEs and slots unchanged. Backend I/O runs without the global swap-device
   lock or a page-table mutation lock held. Its frames use the active userspace
-  NUMA policy and protected-reserve admission. A reserve refusal rolls back
-  every unpublished frame and returns the allocator's exact reclaim ticket;
+  NUMA policy and protected-reserve admission. A reserve refusal
+  returns the allocator's exact reclaim ticket;
   the fault path restores `Loading -> Swapped`, parks, and retries the batch
   only after that ticket's kswapd cycle completes.
 - Live anonymous-private x86_64 swap uses region-table transitions
@@ -4032,16 +4193,37 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   a slot nor maps a page: it waits until the batch publishes or restores the
   leaf, and fails with `InSwap` where it may not sleep and the batch does not
   finish soon. A fault on `Swapped`
-  collects consecutive leaves ahead of the fault for one vector read/PTE
-  commit. Teardown atomically clears all stable swap leaves and discards their
+  maps the one page that is needed, and has pages around it read into the swap
+  cache. Teardown atomically clears all stable swap leaves and discards their
   slots as one backend batch. Fork gives the child a reference to each slot.
-  Shared, file-backed and locked pages stay resident.
+  Pages of files and locked pages stay resident.
+- **A page of shared memory is in its file or in swap, never in both** (`shmem`; Linux
+  `shmem_writeout`, `shmem_swapin_folio`). The file has one reference to the page's frame,
+  and so has each mapping, from the fault that gets it to the unmap. To write a page out,
+  reclaim marks it under the file's lock; from then on nobody gets it to map it or to write
+  to it. It unmaps the page from every address space that the reverse map names, with the
+  translations retired on every CPU, and goes on only if the file and reclaim alone have a
+  reference and there is no pin. So no mapping may have a page of shared memory without an
+  owner (`shmem_on_demand`): a fork child gets none until it touches it, a mapping lets go of
+  what is behind a guard marker, and `MREMAP_DONTUNMAP` leaves none at the source. Then it writes the frame, and puts the entry of the slot in
+  the page's place, unless somebody asked for the page meanwhile, who then has it back. A
+  store through any mapping is therefore in the frame before that is written. A mapping
+  that has the page locked, a pin, and a use since the last look keep the page. Reading
+  one back takes it out of the swap cache under the file's lock, if the file still has the
+  entry, and frees the slot. A page that cannot be read, or whose slot is gone, is lost, an
+  error for each access,
+  and no obstacle to swapoff. No lock is held while a page is written, read or waited for.
+  Pages of a file with `ShmemInfo::stays`, and all shared memory that is none of
+  `ShmemPage`, are unevictable (`NodeItem::ShmemStays`); the others count on the anonymous
+  lists, and a pass over anonymous memory takes as large a part of its target from them as
+  they have of both.
 - **A page that a fork shares leaves memory for all its owners or for none**
   (`SharedSwapOut`, `swap_shared`; Linux `folio_check_references` and
   `try_to_unmap` over every mapping). The reverse map names the owners. Each
   address space registers a swap batch and marks its page `Evicting`; a page
   that one of them has locked, pinned or used since the last look, or that has
-  more references than owners (a KSM page), stays for all of them. With every
+  more references than owners, as one that a fork child has not touched, stays
+  for all of them. With every
   owner's page marked the owners are settled: fork, mremap, munmap and mprotect
   wait, migration refuses the page, and a COW break of it is made again later.
   Then `swap_out_shared_owned` puts the same swap entry, one slot with a
@@ -4050,6 +4232,19 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   so, every leaf comes back. Each owner then lets go under its region lock, and
   the references to the frame are dropped after the last one. The slot counts
   once in the swap of the cgroup that the frame is charged to.
+- **A page that KSM merged goes the same way**, also with one mapping left, and
+  is locked meanwhile, so that ksmd maps it nowhere else. The slot remembers that
+  its entries can be of areas that have nothing to do with each other. What is read
+  back is no merged page: it belongs to the area that has it first and to the forks
+  of that (`RegionBacking::anon_place`, Linux `folio->mapping` and `index`), and
+  any other gets a copy (`ksm_might_need_to_copy`, `ksm_swpin_copy`). A page that
+  is merged while the swap cache has it stays there and is mapped as it is, for nobody
+  writable, unless it may have been written to since it was read: then it leaves the
+  cache first (`swap_cache::before_sharing`). One that moves takes its slot, its node
+  and the area it belongs to along.
+- ksmd merges a page that a fork child has not touched, or that is behind
+  `PROT_NONE`, without mapping it. The first keeps having no owner in the reverse
+  map, so who asks whether anybody has a merged page goes by its references.
 - A COW break removes a leaf that still maps the shared frame, and retires its
   translations, before it drops this owner's reference (`ptep_clear_flush`);
   `remap_page` or a fault then installs the private copy.
@@ -4163,13 +4358,16 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   switches directly for a different user MM, and restores the incoming TTBR0
   before a kernel task, maintenance, idle, or return. It keeps an
   `Arc<AddressSpace>` alive until after every hardware-root transition. Each
-  live process root receives a unique ASID from the hardware-supported
-  namespace after tags 1..=16, which remain reserved for domain roots. A switch
-  to a nonzero lifetime tag does not flush; final `AddressSpace` teardown
-  broadcasts `TLBI ASIDE1IS` before making that tag reusable. Pool exhaustion
-  falls back safely to ASID 0 with a local full invalidation on every
-  distinct-root switch.
-- Final-owner teardown retires a nonzero lifetime ASID before releasing data
+  process root that a CPU loads has an ASID of its own from the hardware-supported
+  namespace after tags 1..=16, which remain reserved for domain roots. When all are
+  given out, a new generation begins as in Linux: what CPUs run keeps its ASID, the
+  others are free, and each CPU invalidates its TLB once before it loads the next
+  process root (`aarch64::context`, `asid-pcid-isolation.md` §2.2). A switch does not
+  flush otherwise.
+- `TTBR1_EL1` and process roots in `TTBR0_EL1` are loaded with CnP if every CPU that is
+  started at boot has it (`aarch64::cnp`, `asid-pcid-isolation.md` §2.4). Roots under ASID 0
+  and domain roots never are.
+- Final-owner teardown broadcasts `TLBI ASIDE1IS` for its ASID before releasing data
   backing or translation tables. It then clears all valid L0 descriptors under
   the root mutation shard, drops the shard, reports present L3 Page descriptors
   for rmap retirement, and returns translation-table frames in bounded
@@ -4189,6 +4387,24 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   break-before-make across the whole run: the invalidate barrier sequence
   completes before replacement descriptors are stored, and one publication
   barrier makes the replacement run visible.
+- Every leaf of the low half is not global (nG): pages, 2 MiB and 1 GiB blocks, device
+  mappings and the vDSO, however it is made or changed (`paging::leaf_for`). So a
+  translation is found only under the ASID it was made for, and `TLBI ASIDE1IS` retires
+  all of an address space's. Kernel leaves are global.
+- Before a leaf is written through which a program can run a page of RAM, all instruction
+  caches are made to see what the page contains (`paging::sync_user_exec`, Linux
+  `__sync_icache_dcache`). The frame's state word remembers it (`PG_dcache_clean`), so
+  it is done once for the contents, not for each mapping. The mark goes when the frame
+  is freed, when a huge page returns to the pool, and when the kernel writes to the page
+  (`icache::flush_dcache_page`): `write(2)`, truncate and hole punching in the page cache
+  and in tmpfs, what a driver wrote to a page of shared memory (`HeldPage::let_go`), and
+  what a new program starts with. What the kernel writes to a page that
+  can be run at that moment is seen by the instruction caches at once
+  (`icache::flush_written`): a debugger's store into code, relocations at execve, a
+  startup stack that can be run, and the zeroes of `MADV_DONTNEED` in a private huge page
+  that can be run. A program that stores instructions itself does its own
+  maintenance, which EL0 is allowed. A debugger's store into data is treated like the
+  program's own.
 - MTE: memory tag is 4 bits, stored in the top byte of the address plus
   tag storage. We assign one tag per domain.
 - MAIR_EL1 = `0x44F004FF` (`narf_arch::aarch64::mair`): Normal, Device-nGnRE,

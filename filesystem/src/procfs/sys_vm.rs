@@ -39,6 +39,8 @@
 //!     are the limits of its mode 2 (`narf_memory::commit`).
 //!   - `zone_reclaim_mode`, `min_unmapped_ratio`, `min_slab_ratio` — reclaim of
 //!     the local node before another is used (`memory/src/reclaim/node.rs`).
+//!   - `page-cluster`     — how many pages come back from swap around the one that
+//!     is needed, as a power of 2 (`narf_memory::swap_cache`).
 //!   - `drop_caches`      — write triggers `narf_memory::reclaim::drop_caches`.
 //!   - `max_map_count`    — the most mappings an address space may have
 //!     (`narf_memory::set_max_map_count`).
@@ -176,6 +178,20 @@ pub fn register_all() {
         write: Some(|s| {
             let v = parse_u64_max(s, 200)?;
             narf_memory::reclaim::set_swappiness(v);
+            Ok(())
+        }),
+        perms: 0o644,
+    });
+
+    // page-cluster: 0-31. Linux ref: `mm/swap_state.c` `swap_readahead_sysctl_table`,
+    // with `mm/swap.c` `page_cluster`.
+    register_sysctl(SysctlEntry {
+        path: "vm/page-cluster",
+        read: || read_val(u64::from(narf_memory::swap_cache::page_cluster())),
+        write: Some(|s| {
+            let most = u64::from(narf_memory::swap_cache::PAGE_CLUSTER_MAX);
+            let order = parse_u64_max(s, most)?;
+            narf_memory::swap_cache::set_page_cluster(order as u32);
             Ok(())
         }),
         perms: 0o644,
@@ -567,6 +583,32 @@ fn smoke_vm_swappiness_write_roundtrip() -> TestResult {
 kernel_test_in!(
     "filesystem/procfs/sys_vm",
     smoke_vm_swappiness_write_roundtrip
+);
+
+/// `vm.page-cluster` is what is read ahead by, and takes no more than 31.
+fn smoke_vm_page_cluster_drives_readahead() -> TestResult {
+    use narf_memory::swap_cache::{page_cluster, set_page_cluster};
+
+    ensure_registered();
+    let path = ["sys", "vm", "page-cluster"];
+    let saved = page_cluster();
+    let written = sysctl_write(&path, b"5\n");
+    let live = page_cluster();
+    let read = sysctl_read(&path);
+    let refused = sysctl_write(&path, b"32\n");
+    let kept = page_cluster();
+    set_page_cluster(saved);
+    if !matches!(written, Some(Ok(_))) || live != 5 || read.as_deref() != Some("5\n") {
+        return TestResult::Fail("vm/page-cluster does not set how much is read ahead");
+    }
+    if !matches!(refused, Some(Err(FsError::InvalidData))) || kept != 5 {
+        return TestResult::Fail("vm/page-cluster takes more than 31");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "filesystem/procfs/sys_vm",
+    smoke_vm_page_cluster_drives_readahead
 );
 
 fn smoke_vm_swappiness_rejects_out_of_range() -> TestResult {
