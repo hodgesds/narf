@@ -1237,13 +1237,21 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   reset, and so does the last close of the open that has the buffer queue.
 - The buffer queue is videobuf2's: MMAP, USERPTR (pinned from `VIDIOC_QBUF`
   or `VIDIOC_PREPARE_BUF` on) and DMABUF memory, up to 32 buffers from
-  `VIDIOC_REQBUFS` and `VIDIOC_CREATE_BUFS`, an MMAP buffer of at most
-  `MAX_FRAME_BYTES` (`ENOMEM`), filled and dequeued in the order they were
-  queued in. A frame that no buffer waits for is lost and only
+  `VIDIOC_REQBUFS` and `VIDIOC_CREATE_BUFS`, as long as there is memory for,
+  filled and dequeued in the order they were queued in. A frame that no buffer waits for is lost and only
   counted in `sequence`; one longer than its buffer comes with
   `V4L2_BUF_FLAG_ERROR`. One `VIDIOC_DQBUF` at a time waits, which a signal
-  or `VIDIOC_STREAMOFF` ends. `poll` reports `POLLERR` while nothing streams
-  or no buffer was queued yet.
+  or `VIDIOC_STREAMOFF` ends. `poll` for a frame reports `POLLERR` while
+  nothing streams or no buffer was queued yet; `poll` for `POLLPRI` alone
+  tells of events and nothing else.
+- A camera's second node (`drivers/video/src/meta_node.rs`, `uvc_metadata.c`)
+  is of `V4L2_BUF_TYPE_META_CAPTURE` with a queue of its own. The capture
+  pump calls `v4l2_ioctl::deliver_header(node, header, sof)` for each payload
+  and `deliver_frame` at the end of the frame, which completes one buffer of
+  each node with the same time and `sequence`.
+- 32-bit programs use both nodes through `drivers/video/src/compat_ioctl32.rs`
+  (`v4l2-compat-ioctl32.c`): the number of a request names its layout, with
+  32-bit and 64-bit times.
 - Controls follow `uvc_ctrl.c`: GET_INFO tells at bind which can be set, a
   request for several is checked whole before the camera is asked for
   anything and reports `error_idx`, and a control that an automatic one has
