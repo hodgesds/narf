@@ -16,7 +16,7 @@ use narf_net::tcp::autotune::RcvSpace;
 use narf_net::tcp::within_host::End;
 use narf_scheduler::narf_time::monotonic_ns;
 
-use super::{RingBuf, RingInner, SocketFile, RING_CAP};
+use super::{RingInner, SocketFile, RING_CAP};
 
 const SOCK_RCVBUF_LOCK: i32 = 2;
 
@@ -127,7 +127,7 @@ mod tests {
 
     use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
 
-    use super::super::SockMemcg;
+    use super::super::{RingBuf, SockMemcg};
     use super::*;
 
     /// A reader that takes more in each round trip gets a larger window, and one with

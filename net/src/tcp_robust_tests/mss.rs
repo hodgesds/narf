@@ -51,7 +51,7 @@ fn sizes(peer: [u8; 4], mtu: u32, own: i32, theirs: u16) -> Result<[u32; 3], &'s
         ..syn(LOCAL, PORT, peer, 45_950, 101)
     });
     let child = tcp_core::accept(listener).ok().flatten();
-    let sends = child.and_then(|id| __with_tcb(id, |t| tcp_core::path_mss(t)));
+    let sends = child.and_then(|id| __with_tcb(id, tcp_core::path_mss));
     if let Some(id) = child {
         tcp_core::remove_tcb(id);
     }

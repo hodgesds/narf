@@ -328,9 +328,6 @@ pub(super) fn select_source_v6(
     Ok((src, src_scope))
 }
 
-/// An IPv4 address and a port.
-type Name4 = (u32, u16);
-
 /// An end of a datagram: its address and port.
 type End6<'a> = (&'a [u8; 16], u16);
 

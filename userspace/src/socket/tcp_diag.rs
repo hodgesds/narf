@@ -200,9 +200,10 @@ pub(super) fn traits(family: u8, inode: u64) -> DiagTraits {
     let Some(socket) = tcp_socket(u16::from(family), inode) else {
         return DiagTraits::default();
     };
+    let mark = socket.options.lock().ext.mark;
     DiagTraits {
         port_named: socket.tcp_named_port(),
-        mark: socket.options.lock().ext.mark,
+        mark,
         cgroup: socket.cgroup_id(),
     }
 }

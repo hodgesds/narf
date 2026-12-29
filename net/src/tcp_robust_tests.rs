@@ -1026,7 +1026,7 @@ fn smoke_small_segment_sizes() -> TestResult {
         });
     }
     let child = tcp_core::accept(listener).ok().flatten();
-    let size = child.and_then(|id| __with_tcb(id, |t| tcp_core::path_mss(t)));
+    let size = child.and_then(|id| __with_tcb(id, tcp_core::path_mss));
     if let Some(id) = child {
         tcp_core::remove_tcb(id);
     }
