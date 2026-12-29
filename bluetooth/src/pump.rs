@@ -4512,6 +4512,24 @@ impl SmpSession {
         }
     }
 
+    /// Whether the pairing has given a long term key by now, which has taken
+    /// the place of the one from before (Linux `sc_add_ltk`,
+    /// `smp_distribute_keys`, `smp_cmd_initiator_ident`).
+    fn leaves_keys(&self) -> bool {
+        let phase3 = self.keys_the_link();
+        match self {
+            SmpSession::Responder(r) if r.is_secure() => {
+                phase3 || r.state == smp::ResponderState::AuthComplete
+            }
+            SmpSession::Initiator(i) if i.is_secure() => {
+                phase3 || i.state == smp::PairingState::AuthComplete
+            }
+            SmpSession::Responder(r) => phase3 && r.legacy_keys() != (None, None),
+            // This side hands out its keys last.
+            SmpSession::Initiator(i) => phase3 && i.legacy_keys().0.is_some(),
+        }
+    }
+
     /// Whether the session's pairing method protects against a middleman.
     fn authenticated(&self) -> bool {
         let method = match self {
@@ -4928,6 +4946,14 @@ impl PumpCore {
                 .is_ok()
         });
         bonded || pairing
+    }
+
+    /// A pairing with `peer` has failed after it gave a key: neither that nor
+    /// the bond from before, whose place it took, is left (Linux
+    /// `smp_chan_destroy`).
+    fn drop_late_keys(&mut self, peer: &[u8; 7]) {
+        let _ = self.forget_bond(peer);
+        identity::remove(self.index as u16, peer);
     }
 
     /// Forget a peer's bond. Returns true when one was removed.
@@ -6307,12 +6333,17 @@ impl PumpCore {
         let Some(session) = conn.smp.as_mut() else {
             return;
         };
+        let late = session.leaves_keys();
         let outcome = match refused {
             Some(err) => SmpFeedOutcome::failed(&err, matches!(session, SmpSession::Initiator(_))),
             None => session.feed(pdu, peer),
         };
         conn.cipher.pending_level = session.required_level();
+        let lost = late && outcome.failed;
         self.apply_smp_outcome(conn_idx, outcome);
+        if lost {
+            self.drop_late_keys(&peer);
+        }
         if pdu.code == smp::SMP_PAIRING_FAILED {
             // An error means that it is already on its way down.
             let _ = self.hang_up(handle, gap::DISCONNECT_REASON_AUTH_FAILURE);
@@ -23246,6 +23277,42 @@ mod tests {
         run_fixture(|| as_central(&[0x0D, 0x09], true))
     }
     kernel_test_in!("bluetooth/pump", smoke_pump_smp_refuses_what_it_cannot_give);
+
+    /// A pairing that fails before it has given a key leaves the bond from
+    /// before, one that fails afterwards does not (Linux
+    /// `smp_chan_destroy`).
+    fn smoke_pump_late_failure_drops_the_bond() -> TestResult {
+        run_fixture(|| {
+            test_entropy::install_stream(0x0123_4567_89AB_CDEF);
+            let fake = Arc::new(ScriptedTransport::new());
+            let handle = gatt_client_bring_up_connected(fake.clone())?;
+            set_bondable(true);
+            let peer = [0x00, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5];
+            for late in [false, true] {
+                let _ = store_bond(0, id_bond(peer, [0x5C; 16]));
+                smp888_replenish(&fake, handle);
+                if smp_initiate_pairing(0, handle) != Some(Ok(())) {
+                    return Err("the pairing did not start");
+                }
+                let _ = with_core(0, |core| {
+                    let conn = core.connection_mut(handle);
+                    if let Some(SmpSession::Initiator(i)) = conn.and_then(|c| c.smp.as_mut()) {
+                        if late {
+                            i.state = smp::PairingState::AuthComplete;
+                        }
+                    }
+                });
+                let reason = [smp::SMP_FAILED_UNSPECIFIED];
+                let failed = smp888_acl(handle, smp::SMP_PAIRING_FAILED, &reason);
+                let _ = smp888_step_acls(&fake, &[failed], handle);
+                if bond_count(0) != Some(usize::from(!late)) {
+                    return Err("the failure did not decide about the bond as it should");
+                }
+            }
+            Ok(())
+        })
+    }
+    kernel_test_in!("bluetooth/pump", smoke_pump_late_failure_drops_the_bond);
 
     /// A Security Request on a link that has what it asks for already gives
     /// the link a fresh key from the bond, and no new pairing.

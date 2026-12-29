@@ -959,6 +959,9 @@ identity and complete firmware/protocol enable before generic HCI commands.
   the pairing goes on, but Identity Information, Identity Address Information
   or Signing Information out of turn is Key Rejected (0x0F), and a Pairing
   Failed always ends the pairing, and the link with Authentication Failure.
+  A pairing that fails, or whose link ends, after it has given a long term key
+  leaves the peer without any: the bond from before is gone as well (Linux
+  `smp_chan_destroy`).
   Crypto
   primitives injected through `SmpCrypto` trait (P-256 keygen +
   DH, AES-CMAC, RNG); keygen and RNG return `None` without entropy

@@ -348,6 +348,10 @@ impl PumpCore {
             .iter()
             .position(|h| *h == handle)
             .and_then(|i| self.disconnecting.remove(i));
+        let late = self
+            .connection(handle)
+            .filter(|c| c.smp.as_ref().is_some_and(SmpSession::leaves_keys))
+            .map(|c| c.peer_addr);
         let mut unwanted = None;
         if let Some(conn) = self.connection(handle) {
             Self::tell_link_down(self.index, conn, reason);
@@ -383,6 +387,9 @@ impl PumpCore {
         }
         if disconnecting.is_some() {
             crate::mgmt::disconnect_complete(self.index, handle);
+        }
+        if let Some(peer) = late {
+            self.drop_late_keys(&peer);
         }
         if let Some(peer) = unwanted {
             crate::autoconnect::forget_peer(self.index, &peer);
