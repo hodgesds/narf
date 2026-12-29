@@ -8,6 +8,7 @@
 //! The control messages of `sendmsg(2)` at `SOL_IP` and `SOL_IPV6`, and what a
 //! datagram, a raw or a ping socket sends one message with.
 
+use super::confirm::WayFlags;
 use super::*;
 use crate::handlers::{current_task_id, CAP_NET_RAW};
 use narf_net::ip_options::{self, IpOptions};
@@ -34,6 +35,8 @@ struct Record {
 pub(crate) struct SendIpCmsg {
     records: Vec<Record>,
     pub(crate) mark: Option<u32>,
+    /// What the flags of the send say of its way ([`Self::with_flags`]).
+    way: WayFlags,
 }
 
 impl SendIpCmsg {
@@ -48,6 +51,12 @@ impl SendIpCmsg {
         }
     }
 
+    /// The same for a send with `flags`.
+    pub(super) fn with_flags(self, flags: u32) -> Self {
+        let way = WayFlags::of(flags);
+        Self { way, ..self }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.records.is_empty() && self.mark.is_none()
     }
@@ -56,6 +65,8 @@ impl SendIpCmsg {
 /// `struct ipcm_cookie`: what a message is sent with over IPv4.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Ipc4 {
+    /// What the flags of the send say of its way.
+    pub(super) way: WayFlags,
     /// `ipc->oif`, 0 where no message names a device.
     pub(super) oif: u32,
     /// `ipc->addr`: the source that a message names.
@@ -97,6 +108,8 @@ pub(super) type HeaderOptions = (Arc<IpOptions>, [u8; 4]);
 /// with over IPv6.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Ipc6 {
+    /// What the flags of the send say of its way.
+    pub(super) way: WayFlags,
     /// `fl6->flowi6_oif` as the messages leave it, 0 for none.
     pub(super) oif: u32,
     /// `fl6->saddr` where a message names it.
@@ -195,6 +208,7 @@ impl SocketFile {
         let mut ipc = Ipc4 {
             options: self.options.lock().ext.ip_options.clone(),
             mark: cmsg.mark,
+            way: cmsg.way,
             ..Ipc4::default()
         };
         for Record { level, kind, data } in &cmsg.records {
@@ -284,29 +298,56 @@ impl SocketFile {
 
     /// `fl6->flowlabel` before the control messages: `sin6_flowinfo` of `addr`, where a
     /// send names its destination, with IPV6_FLOWINFO_SEND; else that of the connect.
-    pub(super) fn flowinfo_to(&self, addr: Option<&SockAddr>) -> u32 {
-        let o = self.options.lock();
-        match addr {
-            Some(_) if !o.ext.ipv6_flowinfo_send => 0,
-            Some(addr) => flowinfo_of(addr),
-            None => o.ext.ipv6_flow_label,
-        }
-    }
-
-    /// `np->flow_label` of a connect to `addr`, with IPV6_FLOWINFO_SEND.
-    pub(super) fn note_flow_label(&self, addr: &SockAddr) {
-        let mut o = self.options.lock();
-        o.ext.ipv6_flow_label = if o.ext.ipv6_flowinfo_send {
-            flowinfo_of(addr) & FLOWLABEL_MASK
-        } else {
-            0
+    /// EINVAL for a label that the socket may not have.
+    pub(super) fn flowinfo_to(&self, addr: Option<&SockAddr>) -> Result<Flowinfo, SockError> {
+        let Some(addr) = addr else {
+            let word = self.options.lock().ext.ipv6_flow_label;
+            return Ok(Flowinfo { word, named: false });
         };
+        let label = self.label_named_by(addr)?;
+        let sends = self.options.lock().ext.ipv6_flowinfo_send;
+        let class = flowinfo_of(addr) & !FLOWLABEL_MASK;
+        let word = if sends { class | label } else { 0 };
+        Ok(Flowinfo { word, named: true })
     }
 
     /// `ipcm6_init_sk` and `ip6_datagram_send_ctl`: what this socket and the messages
     /// `cmsg` say for a send over IPv6 that is to leave by device `oif`, 0 for any.
     /// `flowinfo` is that of the destination.
     pub(super) fn ip6_datagram_send_ctl(
+        &self,
+        cmsg: &SendIpCmsg,
+        oif: u32,
+        flowinfo: Flowinfo,
+    ) -> Result<Ipc6, SockError> {
+        let sticky = self.options.lock().ext.ipv6_headers.clone();
+        let mut ipc = self.read_send_ctl6(cmsg, oif, flowinfo.word)?;
+        let label = ipc.headers.flow_label;
+        let has_messages = !cmsg.records.is_empty();
+        // `txopt_get`: the messages give all headers or none.
+        if ipc.headers.is_none() {
+            let sticky = sticky.map_or_else(TxHeaders::default, |headers| (*headers).clone());
+            ipc.headers = TxHeaders {
+                flow_label: label,
+                ..sticky
+            };
+        }
+        // `fl6_sock_lookup` of the label that they or the address name.
+        if label != 0 && (has_messages || flowinfo.named) {
+            let ns = self.net_ns_id();
+            let o = self.options.lock();
+            let held = &o.ext.ipv6_flow_labels;
+            if has_messages && !held.may_use(ns, label) {
+                return Err(SockError::InvalidArg);
+            }
+            ipc.headers = held.merge(label, ipc.headers);
+        }
+        Ok(ipc)
+    }
+
+    /// `ip6_datagram_send_ctl`: what the messages `cmsg` say, besides what the socket
+    /// does, but for its extension headers.
+    pub(super) fn read_send_ctl6(
         &self,
         cmsg: &SendIpCmsg,
         oif: u32,
@@ -326,16 +367,16 @@ impl SocketFile {
         const HOPLIMIT: i32 = IPV6_HOPLIMIT as i32;
         const PKTINFO: i32 = IPV6_PKTINFO as i32;
         const DONTFRAG: i32 = IPV6_DONTFRAG as i32;
-        let (class, dontfrag, sticky) = {
+        let (class, dontfrag) = {
             let o = self.options.lock();
-            let class = o.ext.ipv6_tclass as u8;
-            (class, o.ipv6_dontfrag, o.ext.ipv6_headers.clone())
+            (o.ext.ipv6_tclass as u8, o.ipv6_dontfrag)
         };
         let mut ipc = Ipc6 {
             oif,
             traffic_class: class,
             dontfrag,
             mark: cmsg.mark,
+            way: cmsg.way,
             ..Ipc6::default()
         };
         let mut flowinfo = flowinfo & FLOWINFO_MASK;
@@ -394,13 +435,17 @@ impl SocketFile {
                 _ => return Err(SockError::InvalidArg),
             }
         }
-        // `txopt_get`: the messages give all headers or none.
-        if ipc.headers == TxHeaders::default() {
-            ipc.headers = sticky.map_or_else(TxHeaders::default, |headers| (*headers).clone());
-        }
         ipc.headers.flow_label = flowinfo & FLOWLABEL_MASK;
         Ok(ipc)
     }
+}
+
+/// `fl6->flowlabel` of a send before its control messages.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Flowinfo {
+    word: u32,
+    /// The destination names it, not the connect.
+    named: bool,
 }
 
 impl Ipc6 {
@@ -427,7 +472,7 @@ impl Ipc4 {
 }
 
 /// `sin6_flowinfo & IPV6_FLOWINFO_MASK`.
-pub(super) fn flowinfo_of(addr: &SockAddr) -> u32 {
+fn flowinfo_of(addr: &SockAddr) -> u32 {
     let word = addr.body.get(2..6).and_then(|word| word.try_into().ok());
     word.map_or(0, u32::from_be_bytes) & FLOWINFO_MASK
 }
