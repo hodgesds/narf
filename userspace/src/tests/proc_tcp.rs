@@ -265,3 +265,216 @@ fn smoke_proc_tcp_loopback_namespace() -> TestResult {
 }
 #[cfg(feature = "container")]
 kernel_test_in!("userspace/proc_tcp", smoke_proc_tcp_loopback_namespace);
+
+/// The counters of the `Tcp` line that segments of connections within the host move.
+#[cfg(feature = "container")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Segments {
+    passed: u64,
+    resets: u64,
+    established_resets: u64,
+}
+
+/// `net/ipv4/tcp.c`: what a connection between two sockets of a namespace adds to the
+/// `Tcp` line of /proc/net/snmp, from its SYN to its end.
+#[cfg(feature = "container")]
+fn segments_within_host(family: u16) -> Result<(), &'static str> {
+    use crate::socket::{
+        tcp_established_within_host as established, SockError, MSG_PEEK, SOL_SOCKET, SO_LINGER,
+    };
+    use narf_lib::sysctl::tcp_mib::TcpMib;
+    use narf_net::iface::{change_namespace_loopback, LoopbackChange};
+
+    let namespace = crate::namespaces::NetNamespace::new_with_loopback();
+    let net = namespace.id();
+    let ctl = narf_lib::sysctl::tcp::of(net);
+    let socket = || {
+        let socket = Socket::new(family);
+        socket.0.set_net_namespace(namespace.clone());
+        socket
+    };
+    let listener = socket();
+    let destination = listen(&listener, family, false)?;
+    let connect = || {
+        let client = socket();
+        ok(client.0.dispatch_op(SocketOp::Connect {
+            addr: destination.clone(),
+        }))?;
+        Ok::<_, &'static str>(client)
+    };
+    let send = |from: &Socket, len: usize| {
+        let data = alloc::vec![7; len];
+        match from.0.dispatch_op(SocketOp::Send {
+            buf: &data,
+            flags: 0,
+            addr: None,
+        }) {
+            SocketOpResult::Ok(n) if n == len as u64 => Ok(()),
+            _ => Err("setup: the data was not sent whole"),
+        }
+    };
+    let receive = |at: &Socket, len: usize, flags: u32| {
+        let mut data = alloc::vec![0; len];
+        match at.0.dispatch_op(SocketOp::Recv {
+            buf: &mut data,
+            flags,
+        }) {
+            SocketOpResult::Received { n, .. } if n == len => Ok(()),
+            _ => Err("setup: the data was not received whole"),
+        }
+    };
+    let set_mtu = |mtu| match change_namespace_loopback(net, LoopbackChange::Mtu(mtu)) {
+        Ok(_) => Ok(()),
+        Err(_) => Err("setup: lo has no new MTU"),
+    };
+    let shut = |at: &Socket| ok(at.0.dispatch_op(SocketOp::Shutdown { how: 1 }));
+    // What was counted since the last call.
+    let before = core::cell::Cell::new(Segments {
+        passed: 0,
+        resets: 0,
+        established_resets: 0,
+    });
+    let counted = |passed, resets, established_resets, wrong: &'static str| {
+        let now = Segments {
+            passed: ctl.mib.get(TcpMib::OutSegs),
+            resets: ctl.mib.get(TcpMib::OutRsts),
+            established_resets: ctl.mib.get(TcpMib::EstabResets),
+        };
+        let last = before.replace(now);
+        let new = Segments {
+            passed: now.passed - last.passed,
+            resets: now.resets - last.resets,
+            established_resets: now.established_resets - last.established_resets,
+        };
+        let expected = Segments {
+            passed,
+            resets,
+            established_resets,
+        };
+        // What goes out on `lo` comes in.
+        (new == expected && ctl.mib.get(TcpMib::InSegs) == now.passed)
+            .then_some(())
+            .ok_or(wrong)
+    };
+
+    let client = connect()?;
+    counted(3, 0, 0, "a handshake is not three segments")?;
+    let server = accept(&listener)?;
+    send(&client, 5)?;
+    counted(1, 0, 0, "a short write is not one segment")?;
+    receive(&server, 5, MSG_PEEK)?;
+    counted(0, 0, 0, "data that is still there was acknowledged")?;
+    receive(&server, 5, 0)?;
+    counted(1, 0, 0, "data that was read was not acknowledged")?;
+    // From now on the server answers, and its answers acknowledge.
+    send(&server, 5)?;
+    receive(&client, 5, 0)?;
+    counted(2, 0, 0, "an answer and its acknowledgement are not two")?;
+    send(&client, 5)?;
+    receive(&server, 5, 0)?;
+    counted(1, 0, 0, "one that answers acknowledged by itself")?;
+    send(&server, 5)?;
+    counted(1, 0, 0, "an answer is not one segment")?;
+    receive(&client, 5, 0)?;
+    // The client answered too. What waits now goes with the segment that comes next.
+    counted(0, 0, 0, "the other end acknowledged by itself")?;
+    // Two segments of 65483 or 65464 bytes, and more than half a window.
+    send(&client, 65_536)?;
+    counted(3, 0, 0, "a full window is not two segments and an ACK")?;
+    receive(&server, 65_536, 0)?;
+    counted(0, 0, 0, "data was acknowledged twice")?;
+    // The MSS follows the MTU: 1448 or 1428 bytes.
+    set_mtu(1500)?;
+    send(&client, 4000)?;
+    counted(3, 0, 0, "segments do not follow the MTU of lo")?;
+    set_mtu(65_536)?;
+    receive(&server, 4000, 0)?;
+    counted(1, 0, 0, "several segments were not acknowledged at once")?;
+    if established(net) != 2 {
+        return Err("CurrEstab has not both ends");
+    }
+    shut(&client)?;
+    counted(2, 0, 0, "a shutdown is not a FIN and its ACK")?;
+    if established(net) != 1 {
+        return Err("CurrEstab has an end whose FIN is sent");
+    }
+    drop(server);
+    counted(2, 0, 0, "a close is not a FIN and its ACK")?;
+    drop(client);
+    counted(0, 0, 0, "a FIN was sent twice")?;
+
+    // Closed with data that nobody read.
+    let client = connect()?;
+    let server = accept(&listener)?;
+    send(&client, 5)?;
+    counted(4, 0, 0, "setup: the second connection")?;
+    drop(server);
+    counted(1, 1, 2, "a close with unread data is not a reset")?;
+    if established(net) != 0 {
+        return Err("CurrEstab has an end that was reset");
+    }
+    drop(client);
+    counted(0, 0, 0, "a FIN followed a reset")?;
+
+    // SO_LINGER with no time, after a FIN of the other end.
+    let client = connect()?;
+    let server = accept(&listener)?;
+    shut(&server)?;
+    counted(5, 0, 0, "setup: the third connection")?;
+    let mut linger = [0; 8];
+    linger[..4].copy_from_slice(&1u32.to_ne_bytes());
+    ok(client.0.dispatch_op(SocketOp::SetSockOpt {
+        level: SOL_SOCKET,
+        name: SO_LINGER,
+        value: &linger,
+    }))?;
+    drop(client);
+    counted(1, 1, 1, "SO_LINGER with no time is not a reset")?;
+    drop(server);
+    counted(0, 0, 0, "the other end answered a reset")?;
+
+    // Data for a socket that is closed.
+    let client = connect()?;
+    drop(accept(&listener)?);
+    counted(5, 0, 0, "setup: the fourth connection")?;
+    match client.0.dispatch_op(SocketOp::Send {
+        buf: b"late",
+        flags: 0,
+        addr: None,
+    }) {
+        SocketOpResult::Err(SockError::Pipe) => {}
+        _ => return Err("a send to a closed socket went through"),
+    }
+    counted(2, 1, 1, "data for a closed socket was not reset")?;
+    drop(client);
+
+    // A listener that stops resets what it has not accepted.
+    let client = connect()?;
+    counted(3, 0, 0, "setup: the fifth connection")?;
+    ok(listener.0.dispatch_op(SocketOp::Shutdown { how: 0 }))?;
+    counted(1, 1, 2, "a listener that stops sent no reset")?;
+    // Nobody listens any more: a SYN and a reset.
+    match socket()
+        .0
+        .dispatch_op(SocketOp::Connect { addr: destination })
+    {
+        SocketOpResult::Err(SockError::ConnectionRefused) => {}
+        _ => return Err("a connect to a stopped listener was not refused"),
+    }
+    counted(2, 1, 0, "a refused connect is not two segments")?;
+    drop(client);
+    Ok(())
+}
+
+#[cfg(feature = "container")]
+fn smoke_snmp_counts_segments_within_the_host() -> TestResult {
+    crate::abi_test_support::with_setup(|| {
+        segments_within_host(AF_INET)?;
+        segments_within_host(AF_INET6)
+    })
+}
+#[cfg(feature = "container")]
+kernel_test_in!(
+    "userspace/proc_tcp",
+    smoke_snmp_counts_segments_within_the_host
+);

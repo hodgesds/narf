@@ -12,7 +12,7 @@
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-use narf_lib::sysctl::tcp_mib::TcpMib;
+use narf_net::tcp::within_host;
 use narf_net::tcp_stack::{self, ConnectOptions};
 
 use super::inet_listen::{listener4, listener6, Arriving};
@@ -278,11 +278,7 @@ impl SocketFile {
                 return result;
             }
         }
-        // `tcp_connect`, `tcp_v4_send_reset`, `tcp_reset`.
-        let ctl = self.tcp_sysctls();
-        ctl.mib.count(TcpMib::ActiveOpens);
-        ctl.mib.count(TcpMib::OutRsts);
-        ctl.mib.count(TcpMib::AttemptFails);
+        within_host::refused(self.net_ns_id());
         SocketOpResult::Err(SockError::ConnectionRefused)
     }
 
@@ -327,11 +323,14 @@ impl SocketFile {
             give_back();
             return result;
         }
-        let (a_to_b, b_to_a) = self.tcp_loopback_rings();
+        // `tcp_mss_clamp` at both ends. TCP_MAXSEG is 1460 where none was set.
+        let maxseg = [self, listener].map(|socket| socket.options.lock().tcp_maxseg);
+        let maxseg = maxseg.into_iter().filter(|mss| *mss != 1460).min();
+        let (a_to_b, b_to_a, end) = self.tcp_loopback_rings(to.ip(), maxseg.unwrap_or(0));
         let child = listener.tcp_child_within_host(to, dev);
         *child.state.lock() = child.joined_to(b_to_a.clone(), a_to_b.clone(), to, from);
         child.tcp_inherit_port(listener, to.ip().into(), to.port());
-        if let Err(e) = listener.tcp_enqueue_child(child) {
+        if let Err(e) = listener.tcp_enqueue_child(child, &end) {
             give_back();
             return SocketOpResult::Err(e);
         }
@@ -341,9 +340,7 @@ impl SocketFile {
             // (`inet_put_port` from `tcp_close`); see `Drop`.
             *state = self.joined_to(a_to_b, b_to_a, from, to);
             drop(state);
-            let ctl = self.tcp_sysctls();
-            ctl.mib.count(TcpMib::ActiveOpens);
-            ctl.mib.count(TcpMib::PassiveOpens);
+            self.keepalive_within_host();
             SocketOpResult::Ok(0)
         } else {
             drop(state);
@@ -375,9 +372,9 @@ impl SocketFile {
         child
     }
 
-    /// Put `child` into the accept queue of this listener, if it still listens
-    /// and has room.
-    fn tcp_enqueue_child(&self, child: Arc<Self>) -> Result<(), SockError> {
+    /// Put `child`, to which `from` connects, into the accept queue of this
+    /// listener, if it still listens and has room.
+    fn tcp_enqueue_child(&self, child: Arc<Self>, from: &End) -> Result<(), SockError> {
         let mut state = self.state.lock();
         let (SocketState::InetListener {
             listening: true,
@@ -404,6 +401,7 @@ impl SocketFile {
             drop(state);
             return Err(SockError::AcceptQueueFull);
         }
+        from.opened();
         pending.push_back(child);
         // Durable accept wake; poll_readiness clears on accept.
         self.listener_readiness.set(narf_filesystem::POLL_IN, 0);
