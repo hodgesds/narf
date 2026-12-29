@@ -436,9 +436,9 @@ fn ip_idents_init() {
     });
 }
 
-/// `jiffies` at HZ=1000.
+/// The low half of `jiffies`.
 fn jiffies() -> u32 {
-    (narf_scheduler::narf_time::monotonic_ns() / 1_000_000) as u32
+    narf_scheduler::narf_time::timer::jiffies() as u32
 }
 
 /// `ip_idents_reserve(hash, segs)`: reserve `segs` consecutive IDs from the

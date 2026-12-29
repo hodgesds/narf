@@ -41,8 +41,9 @@ use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, IrqSafeSpinLockGuard};
 use narf_lib::tracepoint::{self, Tp};
 use narf_memory::SharedAlloc;
 
-/// `HZ`: jiffies per second.
-pub const HZ: u64 = 1000;
+/// `HZ`: jiffies per second, and the rate of the timer interrupt. The build
+/// chooses it (features `hz-100`, `hz-250`, `hz-300`; 1000 without one).
+pub const HZ: u64 = narf_lib::perf_limits::HZ;
 const NSEC_PER_JIFFY: u64 = 1_000_000_000 / HZ;
 
 /// `jiffies`: monotonic time in ticks.

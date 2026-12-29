@@ -17,9 +17,18 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use crate::percpu::MAX_CPUS;
 use crate::sync::IrqSafeSpinLock;
 
-/// Linux `HZ`: the timer ticks per second. `narf_time::timer::HZ`, which this
-/// crate cannot name; the perf core asserts that they are equal.
-pub const HZ: u64 = 1000;
+/// Linux `HZ`: the timer interrupts per second, chosen at build time as in
+/// `kernel/Kconfig.hz`. Several features at once, as in an all-features build,
+/// give the highest rate among them.
+pub const HZ: u64 = if cfg!(feature = "hz-300") {
+    300
+} else if cfg!(feature = "hz-250") {
+    250
+} else if cfg!(feature = "hz-100") {
+    100
+} else {
+    1000
+};
 /// `TICK_NSEC`.
 pub const TICK_NSEC: u64 = NSEC_PER_SEC / HZ;
 const NSEC_PER_SEC: u64 = 1_000_000_000;
@@ -308,7 +317,7 @@ mod tests {
         for _ in 0..1_000 {
             let _ = limits.sample_took(&running, 1_000_000);
         }
-        if limits.max_samples_per_tick() != 1 || limits.max_sample_rate() != 1_000 {
+        if limits.max_samples_per_tick() != 1 || limits.max_sample_rate() != HZ as i32 {
             return TestResult::Fail("very long samples did not leave one sample a tick");
         }
         let _ = limits.set_cpu_time_max_percent(0);

@@ -488,7 +488,7 @@ pub fn busy_wait_cycles(cycles: u64) {
 /// and the `poll` / `futex` timeouts use `current->timer_slack_ns`.
 pub const DEFAULT_TIMER_SLACK_NS: u64 = 50_000;
 
-/// `TICK_NSEC` at `HZ` = 1000.
+/// `TICK_NSEC`: the length of a tick.
 pub const TICK_NSEC: u64 = 1_000_000_000 / timer::HZ;
 
 /// `max_slack_shift` (`include/linux/delay.h`): `fsleep` allows 25 % slack.

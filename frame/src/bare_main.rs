@@ -49,6 +49,10 @@ use narf_boot::{BootInfo, RawBootInfo};
 use narf_console::{self as console, UartKind};
 use narf_memory::BumpAllocator;
 
+/// The timer interrupt's rate on each CPU.
+#[cfg(target_arch = "x86_64")]
+const HZ: u32 = narf_time::timer::HZ as u32;
+
 static mut RAW_BOOT_INFO: Option<RawBootInfo> = None;
 static mut BOOT_INFO: Option<BootInfo> = None;
 
@@ -6639,11 +6643,12 @@ pub unsafe extern "C" fn _start_rust(raw: RawBootInfo) -> ! {
         // `run_async_demo` gives them HZ; this boot never reaches it.
         #[cfg(target_arch = "x86_64")]
         {
-            let retuned = narf_interrupts::x86_64::apic::retune_local_ticks(1000);
+            let retuned = narf_interrupts::x86_64::apic::retune_local_ticks(HZ);
             let _ = writeln!(
                 console::Writer,
-                "  clockevent: {} AP tick(s) set to 1000 Hz",
-                retuned
+                "  clockevent: {} AP tick(s) set to {} Hz",
+                retuned,
+                HZ
             );
         }
         // Snapshot the composed initcall registry before any smoke
@@ -6914,7 +6919,7 @@ fn run_async_demo() -> ! {
         }
 
         let selected = narf_time::clockevent::select_primary(
-            1000, // 1000 Hz tick — 1 ms period (match Linux CONFIG_HZ_1000)
+            HZ, // the build's tick rate (Linux CONFIG_HZ), 1000 by default
             narf_interrupts::VECTOR_TIMER,
         );
         match selected {
@@ -6927,12 +6932,13 @@ fn run_async_demo() -> ! {
                     dev.tick_count(),
                 );
                 // The APs started their ticks before calibration; give
-                // them the same 1000 Hz as this CPU.
-                let retuned = narf_interrupts::x86_64::apic::retune_local_ticks(1000);
+                // them the same rate as this CPU.
+                let retuned = narf_interrupts::x86_64::apic::retune_local_ticks(HZ);
                 let _ = writeln!(
                     console::Writer,
-                    "  clockevent: {} AP tick(s) set to 1000 Hz",
-                    retuned
+                    "  clockevent: {} AP tick(s) set to {} Hz",
+                    retuned,
+                    HZ
                 );
             }
             None => {
