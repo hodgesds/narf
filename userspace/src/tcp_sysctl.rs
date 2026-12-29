@@ -211,6 +211,7 @@ pub(crate) fn install() {
         "ipv4/tcp_pacing_ca_ratio", pacing_ca_ratio, 0, 1000;
         "ipv4/tcp_min_rtt_wlen", min_rtt_wlen, 0, 24 * 60 * 60;
         "ipv4/tcp_max_reordering", max_reordering, 1, INT_MAX;
+        "ipv4/tcp_rcvbuf_low_rtt", rcvbuf_low_rtt, 0, INT_MAX;
         "ipv4/tcp_rto_min_us", rto_min_us, 1, INT_MAX;
         "ipv4/tcp_rto_max_ms", rto_max_ms, 1000, 120_000;
         // `proc_douintvec`, `proc_douintvec_minmax`.

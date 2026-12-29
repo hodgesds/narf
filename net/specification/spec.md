@@ -3798,7 +3798,9 @@ raised to twice that amount plus slow-start headroom, up to half of
 `tcp_sndbuf_expand` raises a full send buffer to twice the congestion window,
 up to `net.ipv4.tcp_wmem[2]`, unless TCP is short of memory
 (`tcp_should_expand_sndbuf`). `SO_RCVBUF`/`SO_SNDBUF` lock the respective
-buffer, and `net.ipv4.tcp_moderate_rcvbuf=0` disables receive growth. A receive
+buffer, and `net.ipv4.tcp_moderate_rcvbuf=0` disables receive growth. Where the round
+trip is below `net.ipv4.tcp_rcvbuf_low_rtt` microseconds, 1000, it grows by less
+(`tcp_rcvbuf_grow`). A receive
 limit never shrinks, a send limit only for want of memory
 (`sk_stream_moderate_sndbuf`). `tcp_info.rcv_space` reports the current receive limit.
 `SO_RCVLOWAT` (`tcp::core::set_rcvlowat`) raises the receive limit to what the reader
