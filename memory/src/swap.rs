@@ -1416,6 +1416,15 @@ impl SwapAreas {
         (u32::from(memcg), shadow)
     }
 
+    /// The page of `entry`, which the cache has, is the one at `phys` from now on. `state` are
+    /// the low bits of its word, beside those that stay.
+    pub(crate) fn replace_page(&mut self, entry: SwapPte, phys: PhysAddr, state: u64) {
+        let area = self.area_mut(entry.swap_type);
+        if let Some(word) = area.and_then(|area| area.slots.page_mut(entry.offset)) {
+            *word = crate::swap_cache::moved(*word, phys, state);
+        }
+    }
+
     /// The page of `entry` leaves `shadow` behind.
     pub(crate) fn remember(&mut self, entry: SwapPte, shadow: u32) {
         let area = self.area_mut(entry.swap_type);

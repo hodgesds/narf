@@ -46,7 +46,7 @@ use crate::swap::{
     release_slots, SwapAreas, SwapBackend, SwapError, SwapPte, SwapSlot, MAX_SWAP_AREAS, SWAP,
 };
 use crate::vmstat::{
-    count_event, mod_node_of, NodeItem, ReclaimTally, VmEvent, READAHEAD, SWAPCACHE, SWAPCACHE_ONLY,
+    count_event, mod_node_of, NodeItem, ReclaimTally, VmEvent, SWAPCACHE, SWAPCACHE_ONLY,
 };
 use crate::PhysAddr;
 
@@ -77,6 +77,11 @@ fn page_in(word: u64) -> Option<PhysAddr> {
 /// Whether the word of a slot says that the cache has its page.
 pub(crate) fn has_page(word: u64) -> bool {
     page_in(word).is_some()
+}
+
+/// The word of a slot whose page is now at `phys`, with `reading` or 0.
+pub(crate) fn moved(word: u64, phys: PhysAddr, reading: u64) -> u64 {
+    phys.raw() | (word & STATE & !READING) | reading
 }
 
 // ── From a page to its slot ────────────────────────────────────────
@@ -263,6 +268,23 @@ fn unmapped(phys: PhysAddr) {
     }
 }
 
+/// The page at `phys` is in the cache from now on.
+fn mark(phys: PhysAddr) {
+    cow::change_frame_word(phys, |word| (word != 0).then_some(word | SWAPCACHE));
+    count(phys, NodeItem::SwapCached, FileUse::SwapCached, 1);
+}
+
+/// It is no longer.
+fn unmark(phys: PhysAddr) {
+    let clear = |word: u32| (word & SWAPCACHE != 0).then_some(word & !(SWAPCACHE | SWAPCACHE_ONLY));
+    if let Some((before, _)) = cow::change_frame_word(phys, clear) {
+        if before & SWAPCACHE_ONLY != 0 {
+            count_only(phys, -1);
+        }
+    }
+    count(phys, NodeItem::SwapCached, FileUse::SwapCached, -1);
+}
+
 /// Put the page at `phys`, which is to be read, into the slot of `entry`
 /// (`__swap_cache_do_add_folio`). `false` if the slot is free by now, or somebody was
 /// quicker.
@@ -284,11 +306,8 @@ fn insert(swap: &mut SwapAreas, entry: SwapPte, phys: PhysAddr) -> bool {
     swap.frames.insert(phys, entry);
     cow::inc_ref(phys);
     CACHED.fetch_add(1, Ordering::Relaxed);
-    cow::change_frame_word(phys, |word| {
-        (word != 0).then_some(word | SWAPCACHE | SWAPCACHE_ONLY)
-    });
-    count(phys, NodeItem::SwapCached, FileUse::SwapCached, 1);
-    count_only(phys, 1);
+    mark(phys);
+    unmapped(phys);
     true
 }
 
@@ -303,15 +322,8 @@ pub(crate) fn take_out(swap: &mut SwapAreas, entry: SwapPte) -> Option<PhysAddr>
     slots.count_cached(entry.offset, false);
     swap.frames.remove(phys);
     CACHED.fetch_sub(1, Ordering::Relaxed);
-    let clear = |word: u32| {
-        (word & SWAPCACHE != 0).then_some(word & !(SWAPCACHE | SWAPCACHE_ONLY | READAHEAD))
-    };
-    if let Some((before, _)) = cow::change_frame_word(phys, clear) {
-        if before & SWAPCACHE_ONLY != 0 {
-            count_only(phys, -1);
-        }
-    }
-    count(phys, NodeItem::SwapCached, FileUse::SwapCached, -1);
+    crate::active::take_read_ahead(phys);
+    unmark(phys);
     Some(phys)
 }
 
@@ -547,9 +559,9 @@ fn wait_until_read(page: &CachedPage) -> Result<bool, SwapError> {
         let state = slot_state(&mut SWAP.lock(), page.entry);
         let word = state.map_or(0, |(word, _)| word);
         if page_in(word) != Some(page.phys) {
-            // It left the cache since. The slot is still in use, so somebody had the page
-            // mapped by then, up to date; and as long as it is held here, it stays that way.
-            return Ok(attempt != 0);
+            // It left the cache since, or has moved. Who needs it looks for it anew
+            // (`folio_matches_swap_entry`).
+            return Err(SwapError::Busy);
         }
         if word & READING == 0 {
             return if word & FAILED == 0 {
@@ -727,8 +739,8 @@ pub(crate) fn reuse(phys: PhysAddr) -> bool {
     leaving.map(Leaving::finish).is_some()
 }
 
-/// Take the page at `phys` out of the cache, because its frame is about to be replaced.
-/// Who has an entry for the slot reads it again.
+/// Take the page at `phys` out of the cache, because its frame is about to be replaced by
+/// one that the cache cannot have. Who has an entry for the slot reads it again.
 pub(crate) fn give_up(phys: PhysAddr) {
     if !is_cached(phys) {
         return;
@@ -739,6 +751,62 @@ pub(crate) fn give_up(phys: PhysAddr) {
     };
     if let Some(leaving) = leaving {
         leaving.finish();
+    }
+}
+
+/// A page of the cache on its way to another frame, which takes over its slot
+/// (`__folio_migrate_mapping`). Whoever finds it in the cache meanwhile waits, as for one
+/// that is being read.
+#[must_use = "others wait for the page"]
+#[derive(Debug)]
+pub(crate) struct Moving {
+    entry: SwapPte,
+    from: PhysAddr,
+    to: PhysAddr,
+}
+
+/// The page at `from` is about to move to the new frame at `to`. `None` if it is not in the
+/// cache, or cannot move there with it: somebody has it beside `owners` mappings, or there
+/// is no memory. The cache then has a reference to both frames.
+///
+/// The caller keeps the mappings as they are.
+pub(crate) fn start_move(from: PhysAddr, to: PhysAddr, owners: u32) -> Option<Moving> {
+    if !is_cached(from) || !make_room(to) {
+        return None;
+    }
+    let mut swap = SWAP.lock();
+    let (entry, _) = state_of(&mut swap, from)?;
+    if cow::count(from).max(1) != owners + 1 {
+        return None;
+    }
+    swap.replace_page(entry, to, READING);
+    swap.frames.remove(from);
+    swap.frames.insert(to, entry);
+    cow::inc_ref(to);
+    unmark(from);
+    Some(Moving { entry, from, to })
+}
+
+impl Moving {
+    /// The page is at its new frame, which is charged for it
+    /// ([`crate::frame::transfer_frame_memcg`]).
+    pub(crate) fn done(self) {
+        mark(self.to);
+        finish_read(self.entry, self.to, true);
+        crate::frame::free_frame(PhysFrame::new(self.from));
+    }
+
+    /// It stays where it was.
+    pub(crate) fn failed(self) {
+        {
+            let mut swap = SWAP.lock();
+            swap.replace_page(self.entry, self.from, 0);
+            swap.frames.remove(self.to);
+            swap.frames.insert(self.from, self.entry);
+            mark(self.from);
+        }
+        crate::frame::free_frame(PhysFrame::new(self.to));
+        reference_dropped(self.from);
     }
 }
 

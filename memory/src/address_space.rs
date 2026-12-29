@@ -16342,12 +16342,12 @@ impl AddressSpace {
         if in_swap_transition {
             return Err(AddressSpaceError::Pinned);
         }
-        crate::swap_cache::give_up(old_phys);
 
         let new_frame = crate::frame::alloc_user_frame_on_strict(target_node)
             .map_err(|_| AddressSpaceError::OutOfRange)?;
         let new_phys = new_frame.start_address();
         let perms = region.perms;
+        let moving = Self::start_move_in_cache(old_phys, new_phys);
         // Invalidate-everywhere → copy → install, via the shared relocation
         // core (see `relocate_leaf` for why the order is load-bearing).
         // SAFETY: live root; `page_va` maps `old_phys` in this private region;
@@ -16357,6 +16357,9 @@ impl AddressSpace {
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let relocated: Result<(), ()> = Err(());
         if relocated.is_err() {
+            if let Some(moving) = moving {
+                moving.failed();
+            }
             crate::frame::free_frame(new_frame);
             return Err(AddressSpaceError::NotImplemented);
         }
@@ -16364,6 +16367,9 @@ impl AddressSpace {
         // (Linux `mem_cgroup_migrate`); the source's final free then
         // uncharges nothing.
         crate::frame::transfer_frame_memcg(old_phys, new_phys);
+        if let Some(moving) = moving {
+            moving.done();
+        }
         region.phys[page_idx] = new_phys;
         drop(regions);
 
@@ -16375,6 +16381,17 @@ impl AddressSpace {
         self.mark_locked_pages(v, v + 4096);
         crate::frame::free_frame(crate::frame::PhysFrame::new(old_phys));
         Ok(old_node)
+    }
+
+    /// The page at `from`, which one mapping has, is about to move to the new frame at `to`.
+    /// If the swap cache has it, it stays there with its slot, or, if it cannot, leaves it.
+    /// The region lock is held.
+    fn start_move_in_cache(from: PhysAddr, to: PhysAddr) -> Option<crate::swap_cache::Moving> {
+        let moving = crate::swap_cache::start_move(from, to, 1);
+        if moving.is_none() {
+            crate::swap_cache::give_up(from);
+        }
+        moving
     }
 
     /// Move the page at `page_va` from `old_phys` to `new_phys`: tear the
@@ -16599,13 +16616,10 @@ impl AddressSpace {
         if crate::frame::cow::is_pinned(old_phys) {
             return Err(AddressSpaceError::Pinned);
         }
-        // The swap cache has it by its frame. It lets go of the page, whose slot, if an
-        // entry names it, still holds the same.
-        crate::swap_cache::give_up(old_phys);
         // A COW-shared frame has other owners; relocating it here would leave
         // their PTEs pointing at the freed source. Refuse — multi-owner
         // migration (rmap-walk every owner) is a follow-up.
-        if crate::frame::cow::count(old_phys) > 1 {
+        if crate::frame::cow::count_beside_cache(old_phys) > 1 {
             return Err(AddressSpaceError::NotImplemented);
         }
         // Also refuse a page mid-swap-transition.
@@ -16629,8 +16643,14 @@ impl AddressSpace {
                 (Some(frame), phys)
             }
         };
+        let moving = Self::start_move_in_cache(old_phys, new_phys);
+        // Somebody found it in the swap cache just now, and is about to map it.
+        let shared = moving.is_none() && crate::frame::cow::count(old_phys) > 1;
         // SAFETY: live root; page_va maps old_phys; new_phys is a live frame.
-        if unsafe { self.relocate_leaf(page_va, perms, old_phys, new_phys) }.is_err() {
+        if shared || unsafe { self.relocate_leaf(page_va, perms, old_phys, new_phys) }.is_err() {
+            if let Some(moving) = moving {
+                moving.failed();
+            }
             // Free only a frame WE allocated; a caller-provided `dst` is left for
             // the caller to release.
             if let Some(frame) = new_frame {
@@ -16642,6 +16662,9 @@ impl AddressSpace {
         // (Linux `mem_cgroup_migrate`); the source's final free then
         // uncharges nothing.
         crate::frame::transfer_frame_memcg(old_phys, new_phys);
+        if let Some(moving) = moving {
+            moving.done();
+        }
         region.phys[page_idx] = new_phys;
         drop(regions);
 

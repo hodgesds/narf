@@ -1032,7 +1032,9 @@ pub trait SwapBackend: Send + Sync {
 /// Slot, count of entries and page are changed under one lock. A page is read with no
 /// lock held, and whoever meets it meanwhile waits. A page that cannot be read is
 /// `SwapError::Io`, and `AddressSpaceError::Bus` for each access.
-/// `frame::free_frame` tells the cache when it may be the last to have a page.
+/// `frame::free_frame` tells the cache when it may be the last to have a page. A page that
+/// moves to another frame takes its place in the cache along (`migrate_frame`), also one
+/// that nobody has mapped.
 /// `release_area` frees the slots that only the cache has, for swapoff after
 /// `AddressSpace::unuse_swap_area`. `AddressSpace::read_swapped_pages` reads into it for
 /// `MADV_WILLNEED`.
