@@ -626,7 +626,7 @@ fn xmit_ipv6(
     traffic_class: u8,
     info: crate::iface::TxSkbInfo,
 ) -> Result<(), ()> {
-    xmit_ipv6_tstamped(iface, spec, traffic_class, info, None)
+    xmit_ipv6_tstamped(iface, spec, traffic_class, 0, info, None)
 }
 
 /// [`xmit_ipv6`] with the packet's `SO_TIMESTAMPING` request, which the
@@ -635,6 +635,7 @@ fn xmit_ipv6_tstamped(
     iface: &crate::iface::NetIfaceSnapshot,
     spec: Ipv6FrameSpec<'_>,
     traffic_class: u8,
+    flow_label: u32,
     info: crate::iface::TxSkbInfo,
     tstamp: Option<&crate::sock_tstamp::TxReq>,
 ) -> Result<(), ()> {
@@ -660,6 +661,7 @@ fn xmit_ipv6_tstamped(
     let mut frame = iface.tx_buf(len, &probe, info);
     build_frame_into(&mut frame, spec);
     apply_tclass(&mut frame, traffic_class);
+    apply_flow_label(&mut frame, flow_label);
     crate::sock_tstamp::xmit_buf_tstamped(iface, frame, crate::TxMeta::plain(), info, tstamp)
 }
 
@@ -735,6 +737,8 @@ pub struct Udp6TxOpts {
     /// The hop limit is that of the device instead of the one that was given
     /// (`ip6_sk_dst_hoplimit` without `IPV6_UNICAST_HOPS`).
     pub device_hop_limit: bool,
+    /// The flow label, 20 bits, that a tunnel sends with (`udp_tunnel6_xmit_skb`).
+    pub flow_label: u32,
 }
 
 /// A UDP segment awaiting neighbor resolution.
@@ -744,6 +748,7 @@ struct PendingUdp6 {
     destination: [u8; 16],
     hop_limit: u8,
     traffic_class: u8,
+    flow_label: u32,
     udp: Vec<u8>,
     mtu: u32,
     may_fragment: bool,
@@ -918,6 +923,7 @@ pub fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8; 16], m
                     packet.destination,
                     packet.hop_limit,
                     packet.traffic_class,
+                    packet.flow_label,
                     &packet.udp,
                     packet.mtu,
                     packet.may_fragment,
@@ -966,6 +972,7 @@ pub fn __pending_udp6_test_insert(net_ns_id: u64, iface: &str, neighbor: [u8; 16
         destination: neighbor,
         hop_limit: 64,
         traffic_class: 0,
+        flow_label: 0,
         udp: alloc::vec![0; 8],
         mtu: 1280,
         may_fragment: false,
@@ -1108,6 +1115,7 @@ pub fn send_udp_tstamped(
             tos: traffic_class,
         },
         src: tx.route_src,
+        label: tx.flow_label,
         proto: NEXT_HEADER_UDP,
         sport: source_port,
         dport: destination_port,
@@ -1222,6 +1230,7 @@ pub fn send_udp_tstamped(
                 destination,
                 hop_limit,
                 traffic_class,
+                flow_label: tx.flow_label,
                 udp,
                 mtu: path_mtu,
                 may_fragment,
@@ -1250,6 +1259,7 @@ pub fn send_udp_tstamped(
             destination,
             hop_limit,
             traffic_class,
+            tx.flow_label,
             udp,
             path_mtu,
             may_fragment,
@@ -1271,6 +1281,13 @@ fn apply_tclass(frame: &mut [u8], tc: u8) {
     let base = ETH_HDR_LEN;
     frame[base] = 0x60 | (tc >> 4);
     frame[base + 1] = (frame[base + 1] & 0x0f) | ((tc & 0x0f) << 4);
+}
+
+/// `ip6_flow_hdr`: the flow label of a frame that has none yet.
+fn apply_flow_label(frame: &mut [u8], label: u32) {
+    for (at, byte) in label.to_be_bytes().into_iter().enumerate().skip(1) {
+        frame[ETH_HDR_LEN + at] |= if at == 1 { byte & 0x0f } else { byte };
+    }
 }
 
 /// `__ip6_local_out` and `ip6_output`: whether the netfilter hooks let a
@@ -1413,6 +1430,7 @@ fn emit_udp6(
     destination: [u8; 16],
     hop_limit: u8,
     traffic_class: u8,
+    flow_label: u32,
     udp: &[u8],
     mtu: u32,
     may_fragment: bool,
@@ -1453,6 +1471,7 @@ fn emit_udp6(
                 body: udp,
             },
             traffic_class,
+            flow_label,
             info,
             tstamp,
         )
@@ -1485,6 +1504,7 @@ fn emit_udp6(
             },
         );
         apply_tclass(&mut frame, traffic_class);
+        apply_flow_label(&mut frame, flow_label);
         crate::sock_tstamp::xmit_tstamped(
             iface,
             &frame,
@@ -2910,13 +2930,17 @@ fn handle_udp6(
         return true;
     }
     let datagram = &datagram[..length];
-    // Unlike IPv4, a zero UDP checksum is forbidden for IPv6 (RFC 8200 §8.1).
+    // Unlike IPv4, a zero UDP checksum is forbidden for IPv6 (RFC 8200 §8.1), but for
+    // a tunnel that takes it (`udp_get_no_check6_rx`, RFC 6935).
     // `udp6_csum_init`: `CHECKSUM_UNNECESSARY` skips the verification, not
     // the zero-checksum refusal (`udp6_csum_zero_error` runs first).
-    if datagram[6..8] == [0, 0]
-        || (!err_ctx.csum_unnecessary
-            && pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_UDP, datagram) != 0)
-    {
+    let without_sum = datagram[6..8] == [0, 0];
+    let is_corrupt = if without_sum {
+        !crate::vxlan::v6::takes_zero_checksum(net_ns_id, datagram)
+    } else {
+        !err_ctx.csum_unnecessary && pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_UDP, datagram) != 0
+    };
+    if is_corrupt {
         counters.udp(Udp6::InCsumErrors);
         counters.udp(Udp6::InErrors);
         return true;
@@ -2926,6 +2950,10 @@ fn handle_udp6(
     let ifindex = crate::iface::ifindex_of_in(net_ns_id, iface).unwrap_or(0);
     // `encap_rcv` of a UDP tunnel socket (a `wireguard` device's).
     if crate::wireguard::device::encap_rcv_v6(net_ns_id, src_ip, dst_ip, datagram, ifindex) {
+        return true;
+    }
+    // Only the tunnel's port takes a datagram without a checksum.
+    if crate::vxlan::encap_rcv_v6(net_ns_id, src_ip, datagram) || without_sum {
         return true;
     }
     let delivered = crate::udp_sock::user_deliver(

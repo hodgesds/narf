@@ -1014,6 +1014,7 @@ impl SocketFile {
                     mark: options.ext.mark,
                     uid: self.sk_uid,
                     device_hop_limit: hop_limit < 0,
+                    flow_label: 0,
                 },
                 tstamp.clone(),
             );
@@ -1272,6 +1273,7 @@ impl SocketFile {
                 mark: options.ext.mark,
                 uid: self.sk_uid,
                 device_hop_limit: false,
+                flow_label: 0,
             },
             tstamp,
         ) {

@@ -50,6 +50,7 @@ use super::via_nexthop;
 use crate::fib_rules;
 use crate::iface::walk::{base_seq, Counted};
 use crate::netlink_dump::{self, Callback, Reader, Skb, Walk};
+use crate::nexthop::Gateway;
 use crate::prefix_trie as trie;
 
 pub use crate::netlink_dump::ExtAck;
@@ -2131,7 +2132,7 @@ const RTM_NEWNEIGH: u16 = 28;
 
 /// Where the frames to an address behind a tunnel go.
 enum FdbDst {
-    Ip([u8; 4]),
+    Ip(Gateway),
     /// NDA_NH_ID.
     Object(u32),
 }
@@ -2165,8 +2166,10 @@ fn fdb_message(
         NTF_SELF
     });
     body.push(0);
-    if let Some(FdbDst::Ip(dst)) = dst {
-        push_rtattr(&mut body, NDA_DST, &dst);
+    match dst {
+        Some(FdbDst::Ip(Gateway::V4(ip))) => push_rtattr(&mut body, NDA_DST, &ip.0),
+        Some(FdbDst::Ip(Gateway::V6(ip))) => push_rtattr(&mut body, NDA_DST, &ip),
+        _ => {}
     }
     push_rtattr(&mut body, NDA_LLADDR, &mac);
     if let Some(FdbDst::Object(id)) = dst {
@@ -2637,7 +2640,11 @@ pub fn fdb_apply(
                 // NDA_MASTER
                 master = payload.first_chunk::<4>().map(|b| u32::from_ne_bytes(*b))
             }
-            NDA_DST if payload.len() == 4 => dst = <[u8; 4]>::try_from(payload).ok(),
+            // `vxlan_nla_get_addr`.
+            NDA_DST => {
+                let v6 = payload.first_chunk::<16>().map(|ip| Gateway::V6(*ip));
+                dst = v6.or(payload.first_chunk::<4>().map(|ip| Gateway::from(*ip)));
+            }
             _ => {}
         }
     }

@@ -1645,6 +1645,19 @@ RTM_GETNEXTHOPBUCKET shows one bucket, or dumps them by group, member, device or
 A packet reads its bucket without a lock. The buckets change with the lock of the
 namespace's objects held, one group at a time.
 
+**Tunnels over IPv6** (`vxlan::v6`, `vxlan_xmit_one`). A vxlan device with an IPv6
+address of its own (IFLA_VXLAN_LOCAL6) or of the other end (IFLA_VXLAN_GROUP6) sends and
+receives over IPv6, any other over IPv4. It has no address of the other family, and only
+one over IPv6 has a flow label (`EINVAL`); an entry of its forwarding table with an
+address of the other family is `EAFNOSUPPORT`. The packet around a frame has the
+device's address as its source, or the one that the route gives; the device's TTL, or the
+hop limit of the device below, or 1 for a group; the device's flow label; and the
+device's traffic class, or that of the frame's packet if the device has 1. The congestion
+bits are those of the frame's packet, over IPv4 too (`INET_ECN_encapsulate`). The UDP
+checksum is sent, unless the device has IFLA_VXLAN_UDP_ZERO_CSUM6_TX, and a datagram
+without one is taken only for the port of a device with IFLA_VXLAN_UDP_ZERO_CSUM6_RX.
+A packet that does not fit the path is dropped, not cut into fragments.
+
 **Addresses behind a tunnel** (`vxlan::object`). An entry of a vxlan device's forwarding
 table leads to a group of the other ends of tunnels in place of a remote (NDA_NH_ID,
 `bridge fdb add ... nhid`), of the family of the device's own remote (`EAFNOSUPPORT`).

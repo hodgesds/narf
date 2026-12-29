@@ -563,8 +563,8 @@ fn an_address_behind_a_tunnel_goes_with_its_group() -> TestResult {
             frame[26..34].copy_from_slice(&[10, 0, 0, 1, 10, 0, 0, 2]);
             frame[34..36].copy_from_slice(&(1000 + i).to_be_bytes());
             match object::select(NET, 10, &frame) {
-                Some((ip, None)) if ip == ROUTER => seen[0] += 1,
-                Some((ip, Some(4790))) if ip == OTHER => seen[1] += 1,
+                Some((end, None)) if end.v4() == Some(ROUTER) => seen[0] += 1,
+                Some((end, Some(4790))) if end.v4() == Some(OTHER) => seen[1] += 1,
                 _ => return Err("a frame goes to no end of the group"),
             }
         }

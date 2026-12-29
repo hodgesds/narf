@@ -91,8 +91,7 @@ pub(crate) fn add(
         return Err(EOPNOTSUPP);
     }
     let limits = super::limits(&dev.params);
-    let v6 = dev.remote.is_none() && dev.remote6.is_some();
-    check(dev.net_ns_id, id, v6).map_err(refuse)?;
+    check(dev.net_ns_id, id, dev.is_v6()).map_err(refuse)?;
     // It is no learned one: it stays until somebody deletes it, or the object goes.
     if dev.fdb.set(mac, Remote::Object { id, state }, true, limits) {
         Ok(())
@@ -139,19 +138,16 @@ pub(super) fn lookup(fdb: &VxlanFdb, mac: &[u8; 6]) -> Option<Remote> {
 }
 
 /// `vxlan_fdb_nh_path_select`: the other end for the flow of `frame`, and the port if
-/// the object has one of its own. Frames for the end of a tunnel over IPv6 are dropped,
-/// as all of such a device.
-pub(crate) fn select(net_ns_id: u64, id: u32, frame: &[u8]) -> Option<([u8; 4], Option<u16>)> {
+/// the object has one of its own.
+pub(crate) fn select(net_ns_id: u64, id: u32, frame: &[u8]) -> Option<(Gateway, Option<u16>)> {
     let shown = nexthop::find(net_ns_id, id)?;
     let hash = || {
         let protocol = u16::from_be_bytes([frame[12], frame[13]]);
         crate::rps::skb_get_hash_symmetric(frame, crate::pkt::ETH_HDR_LEN, protocol) >> 1
     };
     let info = shown.shape.select(None, false, hash)?;
-    let Some(Gateway::V4(ip)) = info.gateway else {
-        return None;
-    };
-    Some((ip.0, Some(info.dst_port).filter(|port| *port != 0)))
+    let port = Some(info.dst_port).filter(|port| *port != 0);
+    Some((info.gateway?, port))
 }
 
 /// `vxlan_nexthop_event`: the group `id` of namespace `net_ns_id` is gone, and so are
