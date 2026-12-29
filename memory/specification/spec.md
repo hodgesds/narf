@@ -936,7 +936,9 @@ pub fn memcg::count_file_use(phys: PhysAddr, file_use: FileUse, pages: i64);
 /// caches alone.
 pub struct direct_reclaim::Caller { pub may_swap: bool, pub kernel_thread: bool }
 pub fn direct_reclaim::direct_reclaim(ticket: ReclaimTicket, caller: Caller) -> usize;
-/// Memory of the kernel whose amount a program decides (`AllocContext::KernelAboveMin`),
+/// Memory of the kernel whose amount a program decides (`AllocContext::KernelAboveMin`)
+/// never comes out of the reserve. A single page is waited for in a task that may sleep
+/// (`slowpath`). Otherwise it,
 /// once refused, takes 32 clean pages of files that nobody has mapped back in place and
 /// asks again, where the caller may sleep and has stack enough left, by this hook, and
 /// holds no spinlock. So does an allocation of the kernel heap before it fails, up to four
@@ -950,6 +952,63 @@ pub fn direct_reclaim::direct_reclaim(ticket: ReclaimTicket, caller: Caller) -> 
 pub enum direct_reclaim::InPlaceFor { Pages, Heap }
 pub fn direct_reclaim::set_in_place_hook(hook: fn(InPlaceFor, &mut dyn FnMut()))
     -> Option<fn(InPlaceFor, &mut dyn FnMut())>;
+/// What an allocation of the kernel does when memory is short (`__alloc_pages_slowpath`).
+/// `GlobalAlloc` has no place for flags, so the context stands for them: the scopes
+/// (`context`), the spinlocks held, and what the hook says of the stack. A task that may
+/// sleep stops at the `min` mark, takes pages back itself, waits up to 1 ms, or 100 ms
+/// while pages of files are written, for others to get on, and after 16 rounds that freed
+/// nothing asks the OOM killer. A block of up to `1 << COSTLY_ORDER` pages does not fail
+/// as long as any of that helps; a larger one, or one for the heap that `vmalloc` can do,
+/// has one round. With nobody left to kill the kernel panics (`out_of_memory`). Where
+/// somebody who was killed has not ended in `oom::VICTIM_NS`, or there is no OOM killer, it
+/// is a page below the `min` mark, or none. A task
+/// that is killed or exits has those pages after one round.
+/// Who may not sleep does not come here and has the pages below the mark at once: an
+/// interrupt, the holder of a spinlock or of the CPU, a poll on the executor's stack, work
+/// on top of a waiting task (`AllocFlags::NO_WAIT`), and reclaim itself, down to the last.
+/// In a scope with `NO_FS` or `NO_IO` nobody is killed: such a task goes on until others
+/// have made room. A process that was killed may be waiting for what it holds, and gives
+/// its memory back only when its tasks have ended; so after `oom::VICTIM_NS` the task has a
+/// page below the mark.
+/// A task with a real-time or a deadline policy that may sleep has a page above half of the
+/// `min` mark before it waits or is refused, for the kernel and for programs
+/// (`ALLOC_MIN_RESERVE`, `alloc_flags_slowpath`).
+/// Where not even half of the `min` reserve is left, the task waits for kswapd in one round
+/// and reclaims in the next all the same.
+/// After 10 seconds in one allocation the log says so, and it hears of one that fails, at
+/// most once in 10 seconds each (`check_alloc_stall_warn`, `warn_alloc`): size, restrictions,
+/// stack and the state of memory. `report` also ends the kernel where nobody is left.
+pub const slowpath::COSTLY_ORDER: u8 = 3;
+pub struct slowpath::Waiter { /* fn pointers: may_wait, is_dying, is_realtime, reclaim, pause,
+                                 resched, writes, kill, now, report */ }
+pub struct slowpath::Request { pub order: u8, pub flags: AllocFlags, pub low: bool,
+                               /* 0: the task that runs */ pub task: u64 }
+pub enum slowpath::Trouble { Stall(u64), Failure, Deadlock }
+pub fn slowpath::install_waiter(waiter: Option<&'static Waiter>) -> Option<&'static Waiter>;
+/// The lock class of reclaim (`fs_reclaim_acquire`, `might_alloc`), in a kernel that checks
+/// the order of locks. A pass that may enter a filesystem holds it, and an allocation of
+/// the heap or of pages that could begin one takes it for a moment.
+pub struct slowpath::ReclaimClass { pub hold: fn(&mut dyn FnMut()), pub touch: fn() }
+pub fn slowpath::install_reclaim_class(class: &'static ReclaimClass);
+pub fn slowpath::might_reclaim();
+pub fn slowpath::as_reclaim<R>(enters_fs: bool, pass: impl FnOnce() -> R) -> R;
+/// A victim for such an allocation, chosen with no lock held (`__alloc_pages_may_oom`).
+/// `Underway`: there is memory, or some is about to come back. `Overdue`: nobody is left,
+/// but one who was killed still has memory, or an `exit_mmap` is under way. `Disabled`: no
+/// OOM killer is installed. `NoVictim`, with which the kernel ends, is the answer only when
+/// neither was so at any time of the choice, and memory is short after it too.
+pub enum oom::Relief { Killed(u64), Underway, Overdue, NoVictim, Disabled }
+pub const oom::VICTIM_NS: u64 = 2_000_000_000;
+pub fn oom::kill_for_kernel(request: Request) -> Relief;
+/// What the choice that is made now is for, for the report of an [`OomKiller`].
+pub fn oom::request() -> Request;
+/// A scope around a future: its flags are on the CPU while it is polled, and only then.
+/// `nofs` (`memalloc_nofs_save`): reclaim takes clean pages and may swap, but enters no
+/// filesystem: `ReclaimFlags::NO_FS` tells a shrinker, and there is no OOM kill. `noio`
+/// (`memalloc_noio_save`): it writes nothing either.
+pub fn context::scoped<F: Future>(flags: AllocFlags, future: F) -> Scoped<F>;
+pub fn context::nofs<F: Future>(future: F) -> Scoped<F>;
+pub fn context::noio<F: Future>(future: F) -> Scoped<F>;
 /// One pass over a node because a program asked for it (`user_proactive_reclaim`), by
 /// its own swappiness if it gave one. `None`: another task reclaims there.
 pub fn direct_reclaim::reclaim_proactively(
@@ -994,7 +1053,8 @@ impl oom::ReclaimRetries {
 /// Serialize global victim selection, re-check viability, and stage one victim
 /// for the dedicated reaper before another node may select. With a `constraint` it
 /// is a task that can have memory on those nodes (`OomKiller::select_victim_on`).
-pub fn request_oom_relief_and_reap_if(constraint: Constraint, still_needed: fn(Constraint) -> bool) -> Option<u64>;
+pub fn out_of_memory(constraint: Constraint, request: Request, short: impl Fn() -> bool)
+    -> Relief;
 /// Install the allocation-free wake seam for a boot-preallocated reaper task.
 pub fn oom::set_reaper_wake_hook(hook: fn());
 /// Process one bounded snapshot of the O(1)-ended victim deque.
@@ -1413,7 +1473,8 @@ pub fn registered_intervals() -> usize;
 /// Firing operations, each called while the lock that serializes the change
 /// is held and before any frame it retires is released:
 ///   Unmap         punch_fixed* (munmap, MAP_FIXED, brk shrink, mremap
-///                 target), unmap_region, unmap_huge_region, the mremap and
+///                 target), unmap_region, unmap_huge_region,
+///                 move_huge_mapping_locked, the mremap and
 ///                 MREMAP_DONTUNMAP source (relocate_*, dontunmap_*), the
 ///                 OOM reaper;
 ///   Clear         zap_mapping_range* (truncate), madvise_dontneed,
@@ -1996,6 +2057,15 @@ impl AddressSpace {
         &self,
         region: HugeRegion,
     ) -> Result<(), AddressSpaceError>;
+    /// The page size of the hugetlb mapping at an address.
+    pub fn huge_page_size_at(&self, at: VirtAddr) -> Option<u64>;
+    /// Move a part of a hugetlb mapping, or all of it, to where nothing is mapped, with
+    /// its pages (`move_hugetlb_page_tables`). An error leaves everything mapped where it
+    /// was: AlignmentMismatch inside a huge page, Unmapped past the mapping's end. The
+    /// new leaves are there before the old ones go, so nothing can fail half-way.
+    pub unsafe fn move_huge_mapping_locked(&self, old: VirtAddr, len: u64, new: VirtAddr)
+        -> Result<(), AddressSpaceError>;
+    pub unsafe fn huge_mapping_covers_locked(&self, base: VirtAddr, len: u64) -> bool;
     /// Remove an exact huge mapping and return its backing to the pool.
     pub fn unmap_huge_region(&self, base: VirtAddr)
         -> Result<(), AddressSpaceError>;
@@ -2053,7 +2123,7 @@ impl AddressSpace {
     /// The base-page mappings that `[base, base+len)` touches, in order.
     pub fn regions_metadata_intersecting(&self, base: VirtAddr, len: u64)
         -> Vec<RegionMetadata>;
-    /// The first of them, without an allocation.
+    /// The first mapping there, of base pages or huge ones, without an allocation.
     pub fn first_mapping_in(&self, base: VirtAddr, len: u64) -> Option<RegionMetadata>;
     /// Length of the base-page or hardware-huge region starting at `base`.
     pub fn region_len_at_base(&self, base: VirtAddr) -> Option<u64>;
@@ -2456,6 +2526,8 @@ pub fn install_address_space_fork_hook(
 /// backing is released: at the end of exit_mmap, when the last user has gone and
 /// every region with it, and again with the last reference.
 pub fn install_address_space_drop_hook(drop: fn(address_space_id: u64));
+/// Whether the memory of a program that has ended comes back right now (exit_mmap).
+pub fn address_space::exits_underway() -> bool;
 // Runs when the last user (`mm_users`) of an address space goes, or an exec leaves
 // it: AddressSpace::release_unused.
 // `true`: the last user must run exit_mmap itself, before it goes on.
@@ -2471,7 +2543,8 @@ impl AddressSpace {
         -> Result<Region, AddressSpaceError>;
     /// Remove a base-page range while preserving non-overlapping fragments.
     /// A hole inside one mapping is MappingLimit at `vm.max_map_count`, and
-    /// nothing is removed.
+    /// nothing is removed. A hugetlb mapping is cut between two of its pages; an end of
+    /// the range inside one is AlignmentMismatch, and nothing is removed.
     pub fn punch_fixed(&self, base: VirtAddr, len: u64)
         -> Result<(), AddressSpaceError>;
     /// Transaction-held syscall form for a SHARED range. The caller supplies
@@ -3655,8 +3728,9 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   boundary, but the shrinker treats the result only as a hint; reclaim safety
   continues to require every block of a frame to be present on the locked
   central list before detachment.
-- Synchronous direct compaction is permitted only for higher-order allocations
-  made with local interrupts enabled. An allocation reached while an IRQ-safe
+- Synchronous direct compaction, on both architectures, is permitted only for
+  higher-order allocations made with no spinlock held, and on x86_64 with local
+  interrupts enabled. An allocation reached while an IRQ-safe
   metadata lock is held skips compaction and follows its existing scattered or
   failure path, so migration cannot recursively acquire reverse-map or other
   allocator-adjacent metadata locks. Order-0 allocation remains non-compacting.
@@ -3682,18 +3756,26 @@ slid addresses only through `/proc/kallsyms` under `kernel.kptr_restrict`
   without a lock and frees nothing to the backend, since a stopped CPU may hold
   the backend's locks. The reserve is a stack: freeing its newest block makes
   room again. A request that does not fit goes to the backend.
-- `GlobalAlloc` invokes its selected backend exactly once. On failure it
-  publishes a bounded per-node reclaim request, wakes kswapd, and returns null;
-  it never invokes a shrinker, sleeps, or retries while its caller may hold an
-  arbitrary kernel lock.
+- `GlobalAlloc` invokes its selected backend exactly once. The pages behind it
+  are waited for where the caller may sleep (`slowpath`). For any other caller a
+  failure publishes a bounded per-node reclaim request, wakes kswapd, and returns
+  null; with a spinlock held it never invokes a shrinker, sleeps, or retries.
+- **A sleeping lock that reclaim, writeback or the exit of an OOM victim takes is
+  not held in an allocation that could wait for one of them.** Whoever holds one
+  is in a scope: `NO_FS` in the transactions of ext2 and btrfs, in the operations of
+  FAT and exFAT and in calls to a 9P server, `NO_IO` below a block device and in the
+  work of a loop device, `MEMALLOC` in the threads of nbd. The class of reclaim
+  (`slowpath`) finds the others. The async `Mutex` is not in the classes: its guard
+  belongs to a future, of which a stack may poll several and which may end on another
+  one, and the list of held locks belongs to a stack.
 - **GFP_ATOMIC equivalent (non-blocking allocation).** Flags are
   `context::Gfp` (= `AllocFlags`): `KERNEL` (sleepable, may reclaim),
   `NOFS`/`NOIO` (ambient `MemallocScope` restrictions), `ATOMIC`
   (never blocks), composable via `union`; `MemallocScope::atomic()`
   installs the atomic restriction for a synchronous section. A scope is its
-  task's: the timer does not switch the task out inside one, and when the task
-  gives up the CPU itself, the scheduler takes the scope off the CPU
-  (`context::leave_scopes`) and puts it back where the task goes on. Entry
+  task's: when the task gives up the CPU or the timer takes it, the scheduler
+  takes the scope off the CPU (`context::leave_scopes`) and puts it back where
+  the task goes on, and so for tasks that are polled on top of it. Entry
   points: `slab::alloc_gfp` / `alloc_shared_gfp` (fallible),
   `slab::try_alloc_atomic` / `try_alloc_shared_atomic`,
   `frame::alloc_pages_gfp` / `try_alloc_pages_atomic[_zoned]`.

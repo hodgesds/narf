@@ -551,7 +551,7 @@ fn udp_hooks_pass(
 fn queue_udp4(
     net_ns_id: u64,
     iface: &iface::NetIfaceSnapshot,
-    neighbor: [u8; 4],
+    neighbor: crate::route::Gateway,
     mut frame: Vec<u8>,
     meta: crate::TxMeta,
     info: iface::TxSkbInfo,
@@ -1339,7 +1339,7 @@ pub(crate) fn deliver_to(
     // a look at its checksum.
     let tunnel = || {
         crate::wireguard::device::owns_udp_port(net_ns_id, dst_port)
-            || crate::vxlan::owns_udp_port(net_ns_id, dst_port)
+            || crate::vxlan::owns_udp_port(net_ns_id, dst_port, false)
     };
     if meta.sum != UdpSum::Right && tunnel() && !meta.sum.is_right(payload) {
         return Taken::Wrong;
@@ -1355,7 +1355,7 @@ pub(crate) fn deliver_to(
     }
     // `vxlan_rcv` drops what is for no network of its devices.
     if crate::vxlan::encap_rcv_v4(net_ns_id, src_ip, dst_ip, &datagram[..udp_len], in_ifindex)
-        || crate::vxlan::owns_udp_port(net_ns_id, dst_port)
+        || crate::vxlan::owns_udp_port(net_ns_id, dst_port, false)
     {
         return Taken::ByTunnel;
     }

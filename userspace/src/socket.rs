@@ -3253,6 +3253,9 @@ impl SocketFile {
             // route sockets through the net crate's sink; installing it here
             // covers listen-only sockets that never send a request.
             narf_net::netlink_route::install_event_sink(SocketFile::broadcast_netlink_route_kernel);
+            narf_net::netlink_route::install_report_sink(
+                SocketFile::broadcast_netlink_route_except,
+            );
             narf_net::netlink_route::addr_groups::install_group_sink(
                 SocketFile::broadcast_netlink_route_group,
             );
@@ -3924,11 +3927,23 @@ impl SocketFile {
     /// `net_ns_id`, the device's namespace, and is a member of the group
     /// `group_mask` names.
     fn broadcast_netlink_route_kernel(net_ns_id: u64, group_mask: u32, message: &[u8]) {
+        Self::broadcast_netlink_route_except(net_ns_id, group_mask, message, 0);
+    }
+
+    /// [`Self::broadcast_netlink_route_kernel`], but not to the socket with port
+    /// `except` (`do_one_broadcast`), which is 0 for all.
+    fn broadcast_netlink_route_except(
+        net_ns_id: u64,
+        group_mask: u32,
+        message: &[u8],
+        except: u32,
+    ) {
         // The readers are system calls, the publisher may be in any domain.
         let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
         for socket in netlink_port::netlink_sockets() {
             if socket.protocol != NETLINK_ROUTE
                 || socket.netlink_groups.load(Ordering::Acquire) & group_mask == 0
+                || (except != 0 && socket.netlink_portid.load(Ordering::Acquire) == except)
             {
                 continue;
             }
@@ -10202,6 +10217,8 @@ impl SocketFile {
                         strict_check: self.netlink_strict_check.load(Ordering::Acquire),
                         net_admin: self.netlink_net_admin(),
                         nets: Some(&**self),
+                        portid: dest_portid,
+                        room: Some(self.options.lock().rcvbuf as usize),
                     };
                     if answer.is_none() {
                         let ns = self.net_ns_id();
@@ -10227,14 +10244,13 @@ impl SocketFile {
                     if let Err(error) = self.queue_netlink_replies(&msgs) {
                         return SocketOpResult::Err(error);
                     }
-                    for (group, mut message) in notifications {
-                        // `rtnl_net_notifyid` names the sender of the request.
-                        let kind = narf_net::netlink_route::RTM_NEWNSID.to_ne_bytes();
-                        if message.get(4..6) == Some(&kind[..]) {
-                            let messages = core::slice::from_mut(&mut message);
-                            Self::stamp_netlink_reply_portid(messages, dest_portid);
-                        }
-                        Self::broadcast_netlink_route_kernel(self.net_ns_id(), group, &message);
+                    for (group, message) in notifications {
+                        // It is among the replies already.
+                        let is_echoed =
+                            narf_net::netlink_route::is_echoed(request, &message, dest_portid);
+                        let except = if is_echoed { dest_portid } else { 0 };
+                        let ns = self.net_ns_id();
+                        Self::broadcast_netlink_route_except(ns, group, &message, except);
                     }
                 }
                 narf_net::readiness::notify(0);

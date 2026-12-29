@@ -802,7 +802,8 @@ kernel_test_in!(
 
 /// `MREMAP_FIXED` with one length moves every mapping in the range and keeps the gaps
 /// between them; the range may not begin with a gap, and a sealed page ends the move
-/// with what lies before it moved (`remap_move`, `mm/mremap.c`).
+/// with what lies before it moved (`remap_move`, `mm/mremap.c`). One at the destination
+/// stays (`do_munmap`).
 fn smoke_abi_mem2_mremap_moves_mapping_by_mapping() -> TestResult {
     use narf_memory::VirtAddr;
 
@@ -852,6 +853,12 @@ fn smoke_abi_mem2_mremap_moves_mapping_by_mapping() -> TestResult {
                 || mapped(there) != [false, false, false, true]
             {
                 return Err("the move did not stop at the sealed page");
+            }
+            if remap(base, PAGE, there + 3 * PAGE) != Some(EPERM) {
+                return Err("a move onto a sealed page must be -EPERM");
+            }
+            if !mapped(base)[0] || !mapped(there)[3] {
+                return Err("a refused move onto a sealed page changed the mappings");
             }
             Ok(())
         })

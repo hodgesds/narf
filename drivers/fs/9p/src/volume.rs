@@ -58,7 +58,9 @@ impl NinepVolume {
             encode_tversion(w, session.msize(), PROTO_VERSION)
         })
         .map_err(map_tx_err)?;
-        let reply = transport.rpc(&req).await.map_err(map_tx_err)?;
+        let reply = narf_memory::context::nofs(transport.rpc(&req))
+            .await
+            .map_err(map_tx_err)?;
         let mut r = WireRead::new(&reply);
         let (_size, mt, _tag) = decode_header(&mut r).map_err(map_tx_err)?;
         match mt {
@@ -87,7 +89,9 @@ impl NinepVolume {
             encode_tattach(w, root_fid, NOFID, "", "")
         })
         .map_err(map_tx_err)?;
-        let reply = transport.rpc(&req).await.map_err(map_tx_err)?;
+        let reply = narf_memory::context::nofs(transport.rpc(&req))
+            .await
+            .map_err(map_tx_err)?;
         let mut r = WireRead::new(&reply);
         let (_, mt, _) = decode_header(&mut r).map_err(map_tx_err)?;
         let root_qid = match mt {

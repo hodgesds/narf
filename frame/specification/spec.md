@@ -390,6 +390,18 @@ pub unsafe fn reload_selector_users(modified: u16, &[u64; 3]);
   otherwise. Being out of memory is no SIGSEGV; no path busy-yields. Each entry
   says which nodes its task could use, by which kswapd tells a shortage of a
   bound node from one of the machine.
+- A task whose allocation of kernel memory was refused waits where it is
+  (`narf_memory::slowpath`, Linux `GFP_KERNEL`), once the kswapds run: outside of
+  trap handlers, with interrupts on, but for a system call on aarch64, no lock held that
+  keeps the CPU, a quarter of a kernel stack left, and no wait of its own
+  recorded. It reclaims itself, and a user's task swaps with half of the stack left, as a
+  fault does; otherwise kswapd does. It parks in the
+  same queues, with an end: a static timer per node wakes those whose time has come, so
+  that a wait allocates nothing. A wake from before the wait does not end it. The wake that
+  it uses up may have been for the poll it
+  is in the middle of, so it wakes its own task once more afterwards. kswapd, its helpers
+  and the OOM reaper run in a `MEMALLOC` scope: they never wait for memory. The thread that
+  runs RCU callbacks does not either.
 - For a kernel/current-EL fault inside guarded uaccess the trap takes the copy's
   recovery off the CPU first and puts it back on the CPU where the task goes on
   (`suspend_guarded_copy`), so such a fault reclaims and waits too. Where the copy

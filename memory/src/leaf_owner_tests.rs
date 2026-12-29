@@ -549,7 +549,6 @@ kernel_test_in!(
 /// Moving a page to another frame maps it only if it was mapped: not a page
 /// that a fork child has not touched, and not one behind `PROT_NONE`, whose
 /// owner goes to the new frame.
-#[cfg(target_arch = "x86_64")]
 fn smoke_leaf_owner_relocated_frame() -> TestResult {
     const BASE: u64 = 0x0000_4081_F000_0000;
     run(|| {
@@ -559,8 +558,8 @@ fn smoke_leaf_owner_relocated_frame() -> TestResult {
         let at = VirtAddr::new(BASE);
         let result = (|| {
             // SAFETY: the test's own live root and private page.
-            let moved =
-                unsafe { child.relocate_page(at) }.map_err(|_| "an untouched page did not move")?;
+            let moved = unsafe { child.relocate_frame_at(at, backing(&child, at)) }
+                .map_err(|_| "an untouched page did not move")?;
             if leaves(&child, BASE, 1)? != 0 || backing(&child, at) != moved {
                 return Err("moving an untouched page mapped it");
             }
@@ -572,8 +571,8 @@ fn smoke_leaf_owner_relocated_frame() -> TestResult {
                 .mprotect_range(at, PAGE, RegionPerms(0))
                 .map_err(|_| "mprotect failed")?;
             // SAFETY: as above.
-            let again =
-                unsafe { child.relocate_page(at) }.map_err(|_| "a PROT_NONE page did not move")?;
+            let again = unsafe { child.relocate_frame_at(at, backing(&child, at)) }
+                .map_err(|_| "a PROT_NONE page did not move")?;
             if leaf(&child, at).is_some() {
                 return Err("moving a PROT_NONE page mapped it");
             }
@@ -585,7 +584,6 @@ fn smoke_leaf_owner_relocated_frame() -> TestResult {
         result.map_err(TestResult::Fail)
     })
 }
-#[cfg(target_arch = "x86_64")]
 kernel_test_in!("memory/leaf_owner", smoke_leaf_owner_relocated_frame);
 
 /// No CPU translates an address any more once the region lock is free, where the

@@ -326,11 +326,16 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
 
     /// Allocate a block at or after `goal` in `goal`'s group, falling back
     /// to the first free block anywhere (`ext4_ext_find_goal` + allocator).
-    pub(super) async fn alloc_block_near(
+    pub(super) fn alloc_block_near(
         &self,
         goal: u64,
         reserve: Reserve,
-    ) -> Result<u64, FsError> {
+    ) -> impl core::future::Future<Output = Result<u64, FsError>> + '_ {
+        narf_memory::context::nofs(self.alloc_block_near_in_scope(goal, reserve))
+    }
+
+    /// [`Self::alloc_block_near`], with reclaim kept out of filesystems.
+    async fn alloc_block_near_in_scope(&self, goal: u64, reserve: Reserve) -> Result<u64, FsError> {
         let _allocation = self.allocation_lock.lock().await;
         self.alloc_block_locked(Some(goal), reserve).await
     }
