@@ -6139,9 +6139,11 @@ longer needs it. The write policy for disks (`narf.disks=`) does not apply.
 
 LZ4 is the only `comp_algorithm`; any other is `EINVAL`, as for one that a Linux
 kernel was built without. There is no writeback (`CONFIG_ZRAM_WRITEBACK`), no
-recompression (`CONFIG_ZRAM_MULTI_COMP`) and no `block_state`. The pool
-moves nothing between its pages, so `compact` only checks that the device is
-configured.
+recompression (`CONFIG_ZRAM_MULTI_COMP`) and no `block_state`. The pool has the size
+classes of zsmalloc, with zspages of up to eight pages, so an object can go over the
+end of a page. `compact` moves the objects of nearly empty zspages into others and frees
+the pages (`zs_compact`), as reclaim does when memory is short; `mm_stat` has the
+pages that this freed in its seventh field.
 
 `sysfs::kobject_add_read_effect_attr` (crate-private) is for an attribute that
 does something when it is read, like `hot_add`: its callback runs once for a

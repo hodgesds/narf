@@ -990,6 +990,10 @@ pub trait SwapBackend: Send + Sync {
     fn discard_batch(&self, slots: &[SwapSlot]);
     /// The storage of these free slots may be discarded.
     fn discard_range(&self, base: SwapSlot, slots: u64);
+    /// For an area whose pages are compressed in memory: how many pages moving them
+    /// together could free, and to do that. 0 for others.
+    fn compactable_pages(&self) -> usize;
+    fn compact(&self, max_pages: usize) -> usize;
 }
 /// Installed by the cgroupfs memory controller; see `memory/src/memcg.rs`.
 pub fn memcg::install_memcg_ops(ops: &'static MemcgOps);
@@ -1001,11 +1005,15 @@ pub fn install_default_swap_if_unset();
 /// zram's table and pool (`memory/src/zram.rs`), without the disk around it:
 /// pages by number, compressed with LZ4 under no lock, looked up and
 /// decompressed under a lock per group of pages. `read` allocates nothing. A
-/// page that repeats a word takes no pool memory; one that compresses to more
-/// than 3/4 is kept as it is. `limit_pages` (0: none) bounds the pool's
-/// memory at each write. The pool has pages of its own (`memory/src/zspages.rs`,
-/// `NR_ZSPAGES`): places of one size share a page, which goes back to the
-/// allocator with the last of them.
+/// page that repeats a word takes no pool memory; one that compresses to 3625
+/// bytes or more (`zs_huge_class_size`) is kept as it is. `limit_pages` (0:
+/// none) bounds the pool's memory at each write. The pool has pages of its own
+/// (`memory/src/zspages.rs`, `NR_ZSPAGES`) in the size classes of zsmalloc:
+/// zspages of one to eight pages, in which an object can go over the end of a
+/// page. A zspage goes back to the allocator with its last object. `compact`
+/// (`zs_compact`) moves objects out of nearly empty zspages, never one that is
+/// being read, and the shrinker "zsmalloc" does it for all stores and swap
+/// areas in memory when memory is short.
 pub struct ZramStore { /* … */ }
 impl ZramStore {
     pub fn new(pages: u64, streams: usize) -> Result<Self, ZramError>;
@@ -1016,6 +1024,7 @@ impl ZramStore {
     pub fn stats(&self) -> ZramStats;
     pub fn reset_max_used(&self);
     pub fn pages(&self) -> u64;
+    pub fn compact(&self);
 }
 pub enum ZramError { OutOfRange, NoMemory, Corrupt }
 /// zswap-first: a bounded compressed cache fronts a block swap tier.
