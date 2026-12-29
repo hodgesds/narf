@@ -311,6 +311,62 @@ fn smoke_vmscan_used_page_stays() -> TestResult {
 }
 kernel_test_in!("memory/vmscan", smoke_vmscan_used_page_stays);
 
+/// `MADV_COLD` makes pages the next to go but one's own, `MADV_PAGEOUT` has them go at once,
+/// and both tell of a hole. What a mapping keeps locked they leave.
+fn smoke_vmscan_madvise_cold_and_pageout() -> TestResult {
+    const BASE: u64 = 0x0000_0080_3a30_0000;
+    const LEN: u64 = 2 * PAGE_SIZE;
+    run(|| {
+        let groups = Groups::new(&[None])?;
+        let id = groups.id(0);
+        let space = space_with(BASE, 2, id)?;
+        let frame = |index| {
+            space
+                .page_backing(page(BASE, index))
+                .map_or(PhysAddr::new(0), |(_, phys)| phys)
+        };
+        let node = node_for_phys(frame(0).raw());
+        let outcome = (|| {
+            for _ in 0..2 {
+                crate::active::mark_accessed(frame(0), 1);
+            }
+            check(
+                on_list(id, node, Lru::ActiveAnon) == [frame(0)],
+                "a used page is not active",
+            )?;
+            check(
+                space.madvise_cold(page(BASE, 0), LEN, false).is_ok(),
+                "MADV_COLD is refused",
+            )?;
+            check(
+                on_list(id, node, Lru::ActiveAnon).is_empty()
+                    && on_list(id, node, Lru::InactiveAnon) == [frame(1), frame(0)],
+                "a cold page is still active",
+            )?;
+            let hole = space.madvise_cold(page(BASE, 1), LEN, true);
+            check(
+                hole == Err(crate::AddressSpaceError::Unmapped),
+                "a hole is not told of",
+            )?;
+            check(
+                !is_here(&space, page(BASE, 1)) && is_here(&space, page(BASE, 0)),
+                "MADV_PAGEOUT did not take just the page it is for",
+            )?;
+            let locked = space.mlock_range_onfault(page(BASE, 0), PAGE_SIZE);
+            check(locked.is_ok(), "mlock")?;
+            let refused = space.madvise_cold(page(BASE, 0), PAGE_SIZE, true);
+            check(
+                refused == Err(crate::AddressSpaceError::OutOfRange)
+                    && is_here(&space, page(BASE, 0)),
+                "a locked page went",
+            )
+        })();
+        leave(space);
+        outcome
+    })
+}
+kernel_test_in!("memory/vmscan", smoke_vmscan_madvise_cold_and_pageout);
+
 /// What a program gave up with `MADV_FREE` goes with the pages of files, without swap, and a
 /// page that it wrote to since is one of its pages again.
 fn smoke_vmscan_given_up_pages_need_no_swap() -> TestResult {

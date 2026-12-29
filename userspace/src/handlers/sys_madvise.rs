@@ -9,7 +9,9 @@ use super::*;
 /// MADV_DONTNEED (4) as "release backing frames; next access reads zero"
 /// and MADV_FREE (8) as Linux's lazy variant: pages are marked discardable
 /// but stay mapped until memory pressure harvests the ones never rewritten
-/// (`AddressSpace::madvise_free` / `discard_lazyfree_pages`). MADV_WILLNEED
+/// (`AddressSpace::madvise_free`). MADV_COLD (20) makes the pages of the range
+/// that nobody else maps inactive, and MADV_PAGEOUT (21) has them go to swap or
+/// back to their file at once (`AddressSpace::madvise_cold`). MADV_WILLNEED
 /// (3) populates the page cache behind file-backed ranges (#731);
 /// MADV_POPULATE_READ (22) and MADV_POPULATE_WRITE (23) install the range
 /// itself through the bulk fault API, all-or-nothing (#741); the
@@ -186,7 +188,7 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
             let _ = match advice {
                 MADV_DONTNEED => as_ref.madvise_dontneed(base, len),
                 MADV_FREE => as_ref.madvise_free(base, len),
-                _ => Ok(()),
+                _ => as_ref.madvise_cold(base, len, advice == MADV_PAGEOUT),
             };
         }
         ctx.set_return(errno_ret(EINVAL));
@@ -196,9 +198,9 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
         // MADV_FREE is LAZY: resident pages are marked discardable (clean +
         // LAZYFREE leaf) but stay mapped, so a freed-then-reused page becomes
         // dirty in hardware on x86_64, and by one short fault on aarch64, instead
-        // of paying the demand-fault + zero path per page. Reclaim discards still-clean marked
-        // pages first (see `discard_lazyfree_pages`), swap second — Linux's
-        // shape. MADV_DONTNEED keeps the eager release semantics ("next read
+        // of paying the demand-fault + zero path per page. A marked page is among the
+        // inactive ones of files, and reclaim discards it there if it is still clean, as
+        // on Linux. MADV_DONTNEED keeps the eager release semantics ("next read
         // observes zeroes") that its contract requires.
         MADV_FREE => match as_ref.madvise_free(base, len) {
             Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
@@ -288,6 +290,18 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
                 Err(crate::mapped_file::PopulateError::Killed) => ctx.set_return(errno_ret(EINTR)),
             }
         }
+        // `madvise_cold` and `madvise_pageout`. A mapping that is locked in memory ends
+        // them with -EINVAL (`can_madv_lru_vma`), the ones before it done; a hole is
+        // -ENOMEM after the rest.
+        MADV_COLD | MADV_PAGEOUT => {
+            match as_ref.madvise_cold(base, len, advice == MADV_PAGEOUT) {
+                Ok(()) => ctx.set_return(SyscallReturn::ok(0)),
+                Err(narf_memory::AddressSpaceError::Unmapped) => {
+                    ctx.set_return(errno_ret(ENOMEM));
+                }
+                Err(_) => ctx.set_return(errno_ret(EINVAL)),
+            }
+        }
         // `ksm_madvise` on every mapped VMA of the range; a hole still
         // reports -ENOMEM after them, as for the hints below.
         MADV_MERGEABLE | MADV_UNMERGEABLE => {
@@ -369,9 +383,8 @@ pub(crate) fn sys_madvise(ctx: &mut dyn TrapContext) {
                 Err(_) => ctx.set_return(errno_ret(EAGAIN)),
             }
         }
-        // The remaining values are performance hints only. NARF has no
-        // THP promotion or active LRU aging policy to tune yet, so a
-        // successful no-op preserves their contract.
+        // The remaining values are performance hints only, and a successful
+        // no-op preserves their contract.
         //
         // `madvise_walk_vmas` runs for hints too, and reports a hole as
         // -ENOMEM whether the range starts in one (`if (!vma) return

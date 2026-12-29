@@ -12,6 +12,8 @@ use super::*;
 pub(crate) fn sys_process_madvise(ctx: &mut dyn TrapContext) {
     const MADV_DONTNEED: i32 = 4;
     const MADV_FREE: i32 = 8;
+    const MADV_COLD: i32 = 20;
+    const MADV_PAGEOUT: i32 = 21;
     let a = *ctx.args();
     let pidfd = a.arg0 as i32;
     let iovcnt = a.arg2 as usize;
@@ -60,6 +62,20 @@ pub(crate) fn sys_process_madvise(ctx: &mut dyn TrapContext) {
             let _ = as_ref.madvise_dontneed(VirtAddr::new(base), len);
         } else if advice == MADV_FREE {
             let _ = as_ref.madvise_free(VirtAddr::new(base), len);
+        } else if advice == MADV_COLD || advice == MADV_PAGEOUT {
+            let cooled = as_ref.madvise_cold(VirtAddr::new(base), len, advice == MADV_PAGEOUT);
+            if let Err(error) = cooled {
+                // `vector_madvise`: what was advised before counts, if anything was.
+                if total != 0 {
+                    break;
+                }
+                let errno = match error {
+                    narf_memory::AddressSpaceError::Unmapped => ENOMEM,
+                    _ => EINVAL,
+                };
+                ctx.set_return(errno_ret(errno));
+                return;
+            }
         }
         total = total.saturating_add(len);
     }

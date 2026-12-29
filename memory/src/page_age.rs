@@ -2,19 +2,20 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Linux kernel credits: see LICENSES.md.
 // Linux references (v7.4): mm/rmap.c (`folio_referenced_one`, `try_to_unmap_one`),
-// mm/madvise.c (`madvise_free_single_vma`).
+// mm/madvise.c (`madvise_cold_or_pageout_pte_range`, `madvise_free_single_vma`).
 
 //! What an address space says and does about the age of its pages: whether one was used, what
-//! `MADV_FREE` makes of them, and how one that was given up goes.
+//! `MADV_COLD`, `MADV_PAGEOUT` and `MADV_FREE` make of them, and how one that was given up
+//! goes.
 
 use alloc::vec::Vec;
 
-use super::{AddressSpace, RegionPerms};
+use super::{AddressSpace, AddressSpaceError, RegionPerms};
 use crate::frame::{cow, PhysFrame};
 use crate::leaf::{test_and_clear_accessed_for_reclaim, LazyFree};
-use crate::lru::{self, Move};
+use crate::lru::{self, Isolated, Move};
 use crate::mmu_notifier::MmuNotifierEvent;
-use crate::vmstat::{split_frame_word, PageKind, VmEvent};
+use crate::vmstat::{split_frame_word, PageKind, VmEvent, ACTIVE, REFERENCED, WORKINGSET};
 use crate::{PhysAddr, VirtAddr};
 
 /// What the mapping of a page says of it.
@@ -27,6 +28,11 @@ pub(crate) struct PageUse {
     /// The mapping is locked in memory (`VM_LOCKED`).
     pub locked: bool,
 }
+
+/// Pages looked at under one hold of the region lock.
+const LOOK: usize = 512;
+/// Pages that `MADV_PAGEOUT` takes off the lists before they are written.
+const PAGE_OUT: usize = 256;
 
 impl AddressSpace {
     /// `folio_referenced_one` for the mapping of `phys` at `va`, which starts anew with that.
@@ -174,5 +180,120 @@ impl AddressSpace {
         {
             lru::queue(Move::LazyFree, phys);
         }
+    }
+
+    /// `MADV_COLD`, or with `page_out` `MADV_PAGEOUT`, for `[base, base + len)`: pages that
+    /// nobody else has become inactive, or go to swap or back to their file at once. The pages
+    /// of a file go only through a mapping that may write to it. `Unmapped` if there is a hole,
+    /// after the rest is done; `OutOfRange` at a mapping that is locked in memory.
+    ///
+    /// Call it with no lock held; it may sleep.
+    pub fn madvise_cold(
+        &self,
+        base: VirtAddr,
+        len: u64,
+        page_out: bool,
+    ) -> Result<(), AddressSpaceError> {
+        if base.as_u64() & 0xFFF != 0 {
+            return Err(AddressSpaceError::AlignmentMismatch);
+        }
+        let end = (len.checked_add(0xFFF))
+            .and_then(|len| base.as_u64().checked_add(len & !0xFFF))
+            .filter(|end| *end <= Self::USER_HALF_END)
+            .ok_or(AddressSpaceError::OutOfRange)?;
+        let mut taken: Vec<Isolated> = Vec::new();
+        if page_out && taken.try_reserve_exact(PAGE_OUT).is_err() {
+            return Err(AddressSpaceError::OutOfRange);
+        }
+        let mut at = base.as_u64();
+        let mut result = Ok(());
+        while at < end && result.is_ok() {
+            let from = at;
+            let (next, seen) = self.cool_part(from, end, page_out.then_some(&mut taken));
+            result = seen;
+            at = next;
+            if next != from {
+                self.flush_region_broadcast(VirtAddr::new(from), (next - from) >> 12);
+            }
+            if !taken.is_empty() {
+                crate::vmscan::reclaim_pages(&taken);
+                taken.clear();
+            }
+        }
+        result?;
+        // `madvise_walk_vmas`
+        if self.range_fully_mapped(base, end - base.as_u64()) {
+            Ok(())
+        } else {
+            Err(AddressSpaceError::Unmapped)
+        }
+    }
+
+    /// `madvise_cold_or_pageout_pte_range` for a part of `[from, end)`: up to [`LOOK`] pages,
+    /// or as many as there is room for in `taken`, which gets those that are to go. Returns
+    /// where to go on.
+    fn cool_part(
+        &self,
+        from: u64,
+        end: u64,
+        mut taken: Option<&mut Vec<Isolated>>,
+    ) -> (u64, Result<(), AddressSpaceError>) {
+        let table = self.regions.lock();
+        let first = table
+            .by_base
+            .predecessor_or_equal(from)
+            .map_or(from, |(base, _)| base);
+        let mut looked = 0;
+        for (_, entry) in table.by_base.range(first, end) {
+            let region = &entry.region;
+            let base = region.base.as_u64();
+            if base.saturating_add(region.len) <= from {
+                continue;
+            }
+            // `can_madv_lru_vma`
+            if region.perms.contains(RegionPerms::LOCKED) {
+                return (base.max(from), Err(AddressSpaceError::OutOfRange));
+            }
+            // `can_do_file_pageout`
+            if taken.is_some()
+                && region.perms.contains(RegionPerms::SHARED)
+                && !region.perms.contains(RegionPerms::WRITE)
+            {
+                continue;
+            }
+            let pages = region.phys.len();
+            let skip = ((from.saturating_sub(base) >> 12) as usize).min(pages);
+            for (index, &phys) in region.phys.indexed_range(skip, pages) {
+                let va = base + ((index as u64) << 12);
+                if va >= end {
+                    return (end, Ok(()));
+                }
+                if looked == LOOK || taken.as_ref().is_some_and(|taken| taken.len() == PAGE_OUT) {
+                    return (va, Ok(()));
+                }
+                looked += 1;
+                let away = phys.raw() == 0
+                    || table.swap_pages.contains_key(&va)
+                    || crate::ksm::is_zero_page(phys);
+                // `folio_maybe_mapped_shared`
+                if away || crate::rmap::owner_count(phys) != 1 || self.root.as_u64() == 0 {
+                    continue;
+                }
+                // SAFETY: the region lock keeps this live root's tables.
+                unsafe { test_and_clear_accessed_for_reclaim(self.root, VirtAddr::new(va)) };
+                cow::change_frame_word(phys, |word| {
+                    let was_active = if word & ACTIVE != 0 { WORKINGSET } else { 0 };
+                    (word != 0).then_some((word & !REFERENCED) | was_active)
+                });
+                // The mapping keeps the page while the region lock is held.
+                match taken.as_deref_mut() {
+                    Some(taken) => taken.extend(
+                        lru::isolate_page(phys).filter(|page| !lru::put_back_if_unevictable(page)),
+                    ),
+                    None => lru::queue(Move::Deactivate, phys),
+                }
+            }
+        }
+        (end, Ok(()))
     }
 }

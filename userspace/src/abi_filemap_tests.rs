@@ -300,6 +300,46 @@ kernel_test_in!(
     smoke_abi_filemap_reclaim_keeps_mapped_folios
 );
 
+/// `MADV_PAGEOUT` takes a page out of a mapping that may write to its file, and what was
+/// stored there is in the file and comes back with the next access. `MADV_COLD` leaves the
+/// page where it is, and a hole behind the mapping is -ENOMEM for either.
+fn smoke_abi_filemap_pageout_unmaps_the_page() -> TestResult {
+    const MADV_COLD: u64 = 20;
+    const MADV_PAGEOUT: u64 = 21;
+    with_fixture(&content(6000), |fx| {
+        let a = map_shared(fx.fd_data, 2 * PAGE)?;
+        let pa = fault(&fx.aspace, a)?;
+        store(pa, b"stored");
+        let advise = |len, advice| call(Syscall::Madvise.raw(), a2(a, len, advice));
+        if advise(PAGE, MADV_COLD) != Some(0) || mapped_frame(&fx.aspace, a).is_none() {
+            return Err("MADV_COLD took the page away");
+        }
+        if advise(PAGE, MADV_PAGEOUT) != Some(0) {
+            return Err("MADV_PAGEOUT of a mapped page failed");
+        }
+        if mapped_frame(&fx.aspace, a).is_some() {
+            return Err("MADV_PAGEOUT left the page mapped");
+        }
+        let mut buf = [0u8; 6];
+        if pread(fx.fd_data, &mut buf, 0) != Some(6) || &buf != b"stored" {
+            return Err("what was stored in the page is not in the file");
+        }
+        if mapped_bytes(fault(&fx.aspace, a)?, 6) != b"stored" {
+            return Err("the page came back with other bytes");
+        }
+        for advice in [MADV_COLD, MADV_PAGEOUT] {
+            if advise(1 << 30, advice) != Some(ENOMEM) {
+                return Err("a hole is not told of");
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/filemap/reclaim",
+    smoke_abi_filemap_pageout_unmaps_the_page
+);
+
 /// `mm/truncate.c::truncate_pagecache`: shrinking a mapped file unmaps
 /// every page wholly past the new EOF from every mapping, and a later touch
 /// of one is `SIGBUS` (`filemap_fault` refuses an index past `i_size`). The
