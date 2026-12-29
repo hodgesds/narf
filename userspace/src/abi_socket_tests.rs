@@ -9609,9 +9609,9 @@ kernel_test_in!(
 
 /// Traffic-control dumps have no strict validator: `tc_dump_qdisc` fails a
 /// short tcmsg (liberal `nlmsg_parse` → -EINVAL) and policy violations
-/// (-ERANGE), and dumps every device regardless of tcm_ifindex;
-/// `tc_dump_tfilter` treats a short tcmsg as empty; `tc_dump_action` needs
-/// a tcamsg.
+/// (-ERANGE), and dumps the device tcm_ifindex alone when there is one;
+/// `tc_dump_tfilter` and `tc_dump_tclass` treat a short tcmsg as empty;
+/// `tc_dump_action` needs a tcamsg.
 fn smoke_abi_netlink_route_tc_dump_validation() -> TestResult {
     with_setup(|| {
         let tcmsg = |ifindex: i32| {
@@ -9633,8 +9633,17 @@ fn smoke_abi_netlink_route_tc_dump_validation() -> TestResult {
         let req = rtnl_request(RTM_GETQDISC, NLM_F_REQUEST_DUMP, 382, &tcmsg(0x0FFF_FFFF));
         let replies = rtnl_exchange(fd, &req)?;
         let (entries, done) = split_dump(&replies)?;
-        if entries.is_empty() || nl_status_of(done) != 0 {
-            return Err("qdisc dump treated tcm_ifindex as a filter");
+        if !entries.is_empty() || nl_status_of(done) != 0 {
+            return Err("qdisc dump of a device that is not there was not empty");
+        }
+        let req = rtnl_request(RTM_GETQDISC, NLM_F_REQUEST_DUMP, 387, &tcmsg(1));
+        let replies = rtnl_exchange(fd, &req)?;
+        let (entries, done) = split_dump(&replies)?;
+        if entries.is_empty()
+            || nl_status_of(done) != 0
+            || entries.iter().any(|m| m[20..24] != 1i32.to_ne_bytes())
+        {
+            return Err("qdisc dump of lo did not hold the qdiscs of lo alone");
         }
         if dump_status(fd, &rtnl_dump_request(RTM_GETTFILTER, 383))? != 0 {
             return Err("short tcmsg filter dump was not an empty dump");
@@ -9649,6 +9658,9 @@ fn smoke_abi_netlink_route_tc_dump_validation() -> TestResult {
         let req = rtnl_request(RTM_GETTCLASS, NLM_F_REQUEST_DUMP, 386, &tcmsg(1));
         if dump_status(fd, &req)? != 0 {
             return Err("class dump was not an empty dump");
+        }
+        if dump_status(fd, &rtnl_dump_request(RTM_GETTCLASS, 388))? != 0 {
+            return Err("short tcmsg class dump was not an empty dump");
         }
         close_fd(fd);
         Ok(())

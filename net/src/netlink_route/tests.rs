@@ -1082,18 +1082,39 @@ fn getqdisc_reports_noqueue_for_loopback() -> narf_kernel_test::TestResult {
 }
 narf_kernel_test::kernel_test_in!("net/netlink_route", getqdisc_reports_noqueue_for_loopback);
 
-fn getqdisc_dump_ignores_ifindex() -> narf_kernel_test::TestResult {
-    // `tc_dump_qdisc` walks every device; tcm_ifindex is not a dump filter.
-    let mut body = [0u8; 20];
-    body[4..8].copy_from_slice(&99i32.to_ne_bytes());
-    let request = frame_message(RTM_GETQDISC, NLM_F_REQUEST | NLM_F_DUMP, 62, 20, &body);
-    let msgs = build_dump(&request);
-    narf_kernel_test::kt_assert!(msgs.len() >= 2);
-    narf_kernel_test::kt_assert_eq!(hdr_of(&msgs[0]).1, RTM_NEWQDISC);
-    narf_kernel_test::kt_assert_eq!(hdr_of(msgs.last().unwrap()).1, NLMSG_DONE);
+fn getqdisc_dump_is_of_the_device_and_handle_asked_for() -> narf_kernel_test::TestResult {
+    // `tc_dump_qdisc` stops at a device other than tcm_ifindex, and
+    // `tc_qdisc_dump_ignore` leaves out a qdisc with another handle.
+    let dump = |ifindex: i32, handle: u32| {
+        let mut body = [0u8; 20];
+        body[4..8].copy_from_slice(&ifindex.to_ne_bytes());
+        body[8..12].copy_from_slice(&handle.to_ne_bytes());
+        build_dump(&frame_message(
+            RTM_GETQDISC,
+            NLM_F_REQUEST | NLM_F_DUMP,
+            62,
+            20,
+            &body,
+        ))
+    };
+    let of_loopback = dump(1, 0);
+    narf_kernel_test::kt_assert_eq!(of_loopback.len(), 2);
+    narf_kernel_test::kt_assert_eq!(hdr_of(&of_loopback[0]).1, RTM_NEWQDISC);
+    narf_kernel_test::kt_assert_eq!(
+        of_loopback[0][NLMSG_HDRLEN + 4..NLMSG_HDRLEN + 8],
+        1i32.to_ne_bytes()
+    );
+    for (ifindex, handle) in [(0x0FFF_FFFF, 0), (1, 0x7777_0000)] {
+        let none = dump(ifindex, handle);
+        narf_kernel_test::kt_assert_eq!(none.len(), 1);
+        narf_kernel_test::kt_assert_eq!(hdr_of(&none[0]).1, NLMSG_DONE);
+    }
     narf_kernel_test::TestResult::Pass
 }
-narf_kernel_test::kernel_test_in!("net/netlink_route", getqdisc_dump_ignores_ifindex);
+narf_kernel_test::kernel_test_in!(
+    "net/netlink_route",
+    getqdisc_dump_is_of_the_device_and_handle_asked_for
+);
 
 fn absent_optional_collections_return_empty_completed_dumps() -> narf_kernel_test::TestResult {
     // Each request carries its full family header. RTM_GETADDRLABEL is only

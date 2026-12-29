@@ -1442,7 +1442,10 @@ caches, the canonical local/main/default IPv4 policy rules, and each
 interface's direct-ring `noqueue` discipline respectively,
 echo the request sequence, identify the kernel sender with port ID zero, carry
 `NLM_F_MULTI`, and terminate with `NLMSG_DONE`. Unsupported request types return
-`NLMSG_ERROR(-EOPNOTSUPP)`. An IPv6 address's scope and flags have one
+`NLMSG_ERROR(-EOPNOTSUPP)`. A dump of qdiscs is of the device `tcm_ifindex` and
+the handle `tcm_handle` where they are not 0. A dump of classes (`RTM_GETTCLASS`)
+is always of the device `tcm_ifindex`, and with a `tcm_parent` of the qdisc with
+its major number. An IPv6 address's scope and flags have one
 source, `ipv6::addrs`: `ipv6_addr_scope(addr)` is Linux's IPV6_ADDR_* scope
 bits (0x10 `::1`, 0x20 fe80::/10, 0x40 fec0::/10, 0 otherwise, ULAs
 included), `rt_scope()` maps them to the `RT_SCOPE_*` value RTM_NEWADDR

@@ -1003,6 +1003,49 @@ fn tc_dump_shows_the_default_tree() -> TestResult {
 }
 kernel_test_in!("net/txq/tc", tc_dump_shows_the_default_tree);
 
+/// `tc_dump_tclass` is of the device `tcm_ifindex` and, with a `tcm_parent`, of the
+/// qdisc with that major number; `tc_dump_qdisc` is of the qdisc `tcm_handle` when
+/// there is one.
+fn tc_dump_is_of_what_was_asked_for() -> TestResult {
+    const RTM_GETTCLASS: u16 = 42;
+    const MQ: u32 = 0x1_0000;
+    let (_nic, name, ifindex) = mq_device();
+    let made = tc(
+        RTM_NEWQDISC,
+        F_CREATE | F_REPLACE,
+        ifindex,
+        MQ,
+        ROOT,
+        "mq",
+        None,
+    );
+    // The handles of the messages before NLMSG_DONE.
+    let handles = |ty: u16, ifindex: u32, handle: u32, parent: u32| -> Vec<u32> {
+        let request = nl_msg(ty, F_REQUEST | F_DUMP, &tcmsg(ifindex, handle, parent));
+        crate::netlink_route::build_dump(&request)
+            .iter()
+            .filter(|m| m.len() >= 36)
+            .map(|m| u32::from_ne_bytes([m[24], m[25], m[26], m[27]]))
+            .collect()
+    };
+    let classes = [
+        handles(RTM_GETTCLASS, ifindex, 0, 0),
+        handles(RTM_GETTCLASS, ifindex, 0, MQ),
+        handles(RTM_GETTCLASS, ifindex, 0, 0x2_0000),
+        handles(RTM_GETTCLASS, 0, 0, 0),
+    ];
+    let of_mq = handles(RTM_GETQDISC, ifindex, MQ, 0);
+    let of_none = handles(RTM_GETQDISC, ifindex, 0x2_0000, 0);
+    iface::unregister(&name);
+    kt_assert_eq!(made, 0);
+    let all: Vec<u32> = (1..=4).map(|n| MQ | n).collect();
+    kt_assert_eq!(classes, [all.clone(), all, Vec::new(), Vec::new()]);
+    kt_assert_eq!(of_mq, alloc::vec![MQ]);
+    kt_assert!(of_none.is_empty());
+    TestResult::Pass
+}
+kernel_test_in!("net/txq/tc", tc_dump_is_of_what_was_asked_for);
+
 /// `tc qdisc replace dev X parent :1 pfifo limit 2`: an auto handle
 /// (`qdisc_alloc_handle`), the queue's frames in one FIFO of two (requeued
 /// included, then `qdisc_drop`); `tc qdisc del` of it leaves `noop_qdisc`

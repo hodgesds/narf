@@ -2084,9 +2084,15 @@ fn dump_rule(d: &mut Dump<'_>) -> Result<(), i32> {
 const TCMSG_LEN: usize = 20;
 const TCAMSG_LEN: usize = 4;
 
+/// Where `tcm_ifindex`, `tcm_handle` and `tcm_parent` are in a message.
+const TCM_IFINDEX: usize = NLMSG_HDRLEN + 4;
+const TCM_HANDLE: usize = NLMSG_HDRLEN + 8;
+const TCM_PARENT: usize = NLMSG_HDRLEN + 12;
+
 /// `tc_dump_qdisc` (net/sched/sch_api.c): no strict validator; the liberal
-/// parse's failure is the dump's error, and every device is dumped (the
-/// tcmsg ifindex is not a filter).
+/// parse's failure is the dump's error. A `tcm_ifindex` asks for the qdiscs of
+/// that device alone, and a `tcm_handle` for those with that handle
+/// (`tc_qdisc_dump_ignore`).
 fn dump_qdisc(d: &mut Dump<'_>) -> Result<(), i32> {
     nlmsg_parse(
         d.req,
@@ -2095,28 +2101,40 @@ fn dump_qdisc(d: &mut Dump<'_>) -> Result<(), i32> {
         NL_VALIDATE_LIBERAL,
         &mut d.cb.extack,
     )?;
+    let ifindex = read_u32(d.req, TCM_IFINDEX);
+    let handle = read_u32(d.req, TCM_HANDLE);
     d.for_each_device(|d, device| {
-        let messages = build_qdisc_messages(d.net_ns_id, &d.link(device), d.seq, 0);
-        d.push_rest(messages.into_iter(), 0)?;
+        if ifindex != 0 && device.ifindex() != ifindex {
+            return Ok(());
+        }
+        let messages = build_qdisc_messages(d.net_ns_id, &d.link(device), d.seq, 0)
+            .into_iter()
+            .filter(|message| handle == 0 || read_u32(message, TCM_HANDLE) == handle);
+        d.push_rest(messages, 0)?;
         d.place.index = 0;
         Ok(())
     })
 }
 
-/// `tc_dump_tclass` (net/sched/cls_api.c): the classes of every device
-/// (the tcmsg ifindex is not a filter, as for qdiscs); only an `mq`
-/// root is classful here.
+/// `tc_dump_tclass` (net/sched/sch_api.c): the classes of the device
+/// `tcm_ifindex`, and with a `tcm_parent` those of the qdisc that its major
+/// number names. The dump is empty for a short tcmsg and when there is no such
+/// device; attributes are not looked at. Only an `mq` root is classful here.
 fn dump_tclass(d: &mut Dump<'_>) -> Result<(), i32> {
-    nlmsg_parse(
-        d.req,
-        TCMSG_LEN,
-        &RTM_TCA_POLICY,
-        NL_VALIDATE_LIBERAL,
-        &mut d.cb.extack,
-    )?;
+    if d.req.len() < NLMSG_HDRLEN + TCMSG_LEN {
+        return Ok(());
+    }
+    let ifindex = read_u32(d.req, TCM_IFINDEX);
+    let parent = read_u32(d.req, TCM_PARENT);
     d.for_each_device(|d, device| {
-        let messages = build_tclass_messages(d.net_ns_id, &d.link(device), d.seq, 0);
-        d.push_rest(messages.into_iter(), 0)?;
+        if device.ifindex() != ifindex {
+            return Ok(());
+        }
+        // The major number of a class is that of its qdisc.
+        let messages = build_tclass_messages(d.net_ns_id, &d.link(device), d.seq, 0)
+            .into_iter()
+            .filter(|message| parent == 0 || read_u32(message, TCM_HANDLE) >> 16 == parent >> 16);
+        d.push_rest(messages, 0)?;
         d.place.index = 0;
         Ok(())
     })
