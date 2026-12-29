@@ -605,6 +605,59 @@ kernel_test_in!(
     smoke_abi_tun_link_address_and_send_buffer
 );
 
+/// `tun_chr_fasync` and `tun_net_xmit`: with `O_ASYNC`, set before the file has
+/// a device, each packet is a signal for the process that set it.
+fn smoke_abi_tun_signals_for_packets() -> TestResult {
+    const F_SETFL: u64 = 4;
+    const F_GETOWN: u64 = 9;
+    const F_SETSIG: u64 = 10;
+    const O_ASYNC: u64 = 0o20000;
+    const O_NONBLOCK: u64 = 0o4000;
+    const SIGUSR1: u32 = 10;
+    const FRAME: [u8; 60] = [0xff; 60];
+    with_setup(|| {
+        let _devices = Devices::none();
+        let tap = open()?;
+        let fcntl = |cmd: u64, arg: u64| sys(Syscall::Fcntl, a2(tap, cmd, arg));
+        // The code of the signal that is pending, whether it names the file, and
+        // its band. None is pending after that.
+        let signal = || {
+            let _ = narf_lib::deferred_wake::drain_and_wake();
+            let shared = crate::handlers::shared_pending_key(FAKE_TASK);
+            let info = crate::handlers::take_sigqueue_info(shared, SIGUSR1);
+            crate::handlers::flush_group_pending_signal(FAKE_TASK, SIGUSR1);
+            info.map(|(code, fd, band)| (code, fd == tap, band))
+        };
+        if fcntl(F_GETOWN, 0) != 0
+            || fcntl(F_SETSIG, u64::from(SIGUSR1)) != 0
+            || fcntl(F_SETFL, O_ASYNC | O_NONBLOCK) != 0
+            || fcntl(F_GETOWN, 0) != FAKE_TASK as i64
+        {
+            return Err("O_ASYNC did not make the caller the owner of the file");
+        }
+        if set_iff(tap, "abisig0", IFF_TAP | IFF_NO_PI) != 0 {
+            return Err("a tap");
+        }
+        let dev = narf_net::iface::lookup("abisig0").ok_or("no device")?;
+        let _ = signal();
+        for _ in 0..2 {
+            dev.xmit(&FRAME).map_err(|()| "the frame was dropped")?;
+            if signal() != Some((1, true, 0x41)) {
+                return Err("a packet did not come with a signal of its own");
+            }
+        }
+        if fcntl(F_SETFL, O_NONBLOCK) != 0 {
+            return Err("O_ASYNC could not be cleared");
+        }
+        dev.xmit(&FRAME).map_err(|()| "the frame was dropped")?;
+        if signal().is_some() {
+            return Err("a signal without O_ASYNC");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("syscall_abi/tun", smoke_abi_tun_signals_for_packets);
+
 /// A virtio header may be longer than any that there is: nobody looks at what
 /// comes after the part that means something, and a reader finds zeros there.
 fn smoke_abi_tun_long_header() -> TestResult {

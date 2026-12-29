@@ -284,6 +284,9 @@ pub struct TunIffCaller<'a> {
     pub in_egroup: &'a dyn Fn(u32) -> bool,
     /// The number that `TUNSETIFINDEX` asked for the device, 0 for any.
     pub ifindex: u32,
+    /// Who gets a signal for the file (`tfile->fasync`): it is told `POLL_IN` of
+    /// each packet and `POLL_OUT` of room to write.
+    pub fasync: Option<&'a alloc::sync::Arc<narf_lib::readiness::Readiness>>,
 }
 
 impl core::fmt::Debug for TunIffCaller<'_> {
@@ -446,6 +449,8 @@ pub struct DevTun {
     attached: narf_lib::sync::IrqSafeSpinLock<Option<u64>>,
     /// `tfile->ifindex`: the number that `TUNSETIFINDEX` asked for.
     ifindex: core::sync::atomic::AtomicU32,
+    /// `tfile->fasync`. Nothing else waits on it: `poll` asks the device.
+    fasync: alloc::sync::Arc<narf_lib::readiness::Readiness>,
 }
 
 impl DevTun {
@@ -454,6 +459,7 @@ impl DevTun {
             net,
             attached: narf_lib::sync::IrqSafeSpinLock::new(None),
             ifindex: core::sync::atomic::AtomicU32::new(0),
+            fasync: narf_lib::sync::shared_arc(narf_lib::readiness::Readiness::new(0)),
         }
     }
 
@@ -561,6 +567,7 @@ impl DevTun {
                 euid: context.euid().ok_or(FsError::OperationNotPermitted)?,
                 in_egroup: &|gid| context.in_egroup(gid),
                 ifindex: self.ifindex.load(core::sync::atomic::Ordering::Relaxed),
+                fasync: Some(&self.fasync),
             };
             (hooks.set_iff)(template, flags, &caller).map_err(errno_to_fs)?
         };
@@ -812,6 +819,28 @@ impl FileOps for DevTun {
             ready |= crate::POLL_OUT | crate::POLL_WRNORM;
         }
         ready
+    }
+
+    /// `tun_chr_fasync`: `O_ASYNC` joins the list of the file.
+    fn arm_readiness_persistent(
+        &self,
+        id: u64,
+        interest: u32,
+        waker: &core::task::Waker,
+    ) -> Option<u32> {
+        crate::is_fasync_waiter_id(id).then(|| self.fasync.arm_persistent(id, interest, waker))
+    }
+
+    fn disarm_readiness(&self, id: u64) -> bool {
+        let listed = crate::is_fasync_waiter_id(id);
+        if listed {
+            self.fasync.disarm(id);
+        }
+        listed
+    }
+
+    fn fasync_sets_owner(&self) -> bool {
+        true
     }
 
     /// `tun_chr_show_fdinfo`.

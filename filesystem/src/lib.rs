@@ -1447,6 +1447,15 @@ pub trait UserIo {
 /// [`MessageOps::write_message`].
 pub type MessageFetch<'a> = dyn FnMut(usize, &mut [u8]) -> Result<(), FsError> + 'a;
 
+/// Whether the waiter `id` of [`FileOps::arm_readiness_persistent`] is a
+/// subscription of `O_ASYNC`. A file that keeps a list for signals alone
+/// (`struct fasync_struct`) tells those from poll and epoll waiters by it.
+#[must_use]
+pub const fn is_fasync_waiter_id(id: u64) -> bool {
+    // Task waiters have small ids, and epoll bit 63.
+    id >> 62 == 1
+}
+
 /// Puts the part of a message that begins at an offset into the caller's
 /// buffer, for [`MessageOps::read_message`].
 pub type MessageCopy<'a> = dyn FnMut(usize, &[u8]) -> Result<(), FsError> + 'a;
@@ -2953,6 +2962,14 @@ pub trait FileOps: Send + Sync {
     /// [`Self::with_readiness`]; composite / behind-a-lock files override.
     fn disarm_readiness(&self, task_id: u64) -> bool {
         self.with_readiness(&mut |cell| cell.disarm(task_id))
+    }
+
+    /// Whether `O_ASYNC` makes the process that sets it the one that gets the
+    /// signal, if the file has no owner yet. The `fasync` of some devices does
+    /// (`__f_setown` without `force`); for any other file `F_SETOWN` has to come
+    /// first.
+    fn fasync_sets_owner(&self) -> bool {
+        false
     }
 
     /// Acknowledge readiness after `poll` or an event multiplexer has actually

@@ -47,6 +47,7 @@ pub(crate) fn admin() -> TunCaller<'static> {
         euid: 0,
         in_egroup: &|_| false,
         ifindex: 0,
+        fasync: None,
     }
 }
 

@@ -4573,7 +4573,9 @@ fit its packet counts in `rx_frame_errors`.
 
 What a file wrote and the stack is not done with counts against `TUNSETSNDBUF`
 (`WriteCharge`): a full buffer is -EAGAIN, a blocking writer waits, and `POLLOUT`
-takes half of it free. A packet with a time stamp request is stamped once it is
+takes half of it free. `TunCaller::fasync` is the list of who gets a signal for the
+file (`O_ASYNC`): it is told `POLL_IN` of each packet and `POLL_OUT` of room after
+somebody was told that there is none. A packet with a time stamp request is stamped once it is
 past the filters (`skb_tx_timestamp`).
 
 A tun device proper is `iface::DevType::POINT_TO_POINT` (`ARPHRD_NONE`, no

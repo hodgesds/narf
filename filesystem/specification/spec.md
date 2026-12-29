@@ -5068,8 +5068,8 @@ write_layout, write, max_write, set_persist, set_owner_group, poll, set_queue,
 set_carrier, set_offload, get_vnet, set_vnet, set_link, set_debug, get_sndbuf,
 set_sndbuf, get_hwaddr, set_hwaddr, net_ns })`
 (`narf_userspace::tun_dev::hooks`): `set_iff(name, flags, &TunIffCaller {
-net_ns_id, net_admin, init_net_admin, euid, in_egroup, ifindex }) -> (id, name)`
-decides
+net_ns_id, net_admin, init_net_admin, euid, in_egroup, ifindex, fasync })
+-> (id, name)` decides
 who may create or attach (net spec, "TUN/TAP devices"), and the file uses the
 device by that id until its last close calls `detach(id)`. A file without a
 device answers EBADFD, a second `TUNSETIFF` EEXIST unless the first device was
@@ -5082,7 +5082,9 @@ copied in, and are zero on the way out. `SIOCGSKNS` and `TUNGETDEVNETNS` install
 descriptor of the network namespace of the file and of its device
 (`IoctlContext::{net_ns_by_id, install_net_ns}`) for a caller with CAP_NET_ADMIN
 over it. `poll` is `POLLERR` without a device, and `POLLOUT` while the device is up
-and half of the file's send buffer is free. `fdinfo` has the device's name.
+and half of the file's send buffer is free. `O_ASYNC` works before `TUNSETIFF` too,
+and makes the caller's process the owner of a file that has none
+(`FileOps::fasync_sets_owner`, `__f_setown`). `fdinfo` has the device's name.
 The bounded boot udev replay begins at the first completed late device
 projection and never advances past already-queued ADD events when another
 projection completes. This lets independently registered DRM and block

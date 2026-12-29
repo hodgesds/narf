@@ -219,6 +219,7 @@ mod kernel_smoke {
             euid: 0,
             in_egroup: &no_group,
             ifindex: 0,
+            fasync: None,
         }
     }
 
@@ -724,8 +725,15 @@ mod kernel_smoke {
     fn smoke_tun_send_buffer() -> TestResult {
         const TAP: &str = "tunsndbuf0";
         with_taps(&[TAP], || {
+            let signals = shared_arc(Readiness::new(0));
+            let waker = core::task::Waker::noop();
+            signals.arm_persistent(1, POLL_IN | POLL_OUT, waker);
+            let caller = TunCaller {
+                fasync: Some(&signals),
+                ..admin()
+            };
             let (file, _) =
-                tun_set_iff(TAP, IFF_TAP | IFF_NO_PI, &admin()).map_err(|_| "no tap device")?;
+                tun_set_iff(TAP, IFF_TAP | IFF_NO_PI, &caller).map_err(|_| "no tap device")?;
             if tun_get_sndbuf(file) != Ok(i32::MAX)
                 || tun_set_sndbuf(file, 0) != Err(EINVAL)
                 || tun_set_sndbuf(file, -1) != Err(EINVAL)
@@ -736,9 +744,9 @@ mod kernel_smoke {
                 return Err("the device did not come up");
             }
             let packet = frame(TO_ALL, 1);
-            let wmem = by_file(&mut DEVS.lock(), file).map(|(dev, _)| dev.files[0].wmem.clone());
-            let wmem = wmem.ok_or("no file")?;
-            let on_its_way = WriteCharge::new(wmem.clone(), packet.len());
+            let sock = by_file(&mut DEVS.lock(), file).map(|(dev, _)| dev.files[0].sock.clone());
+            let sock = sock.ok_or("no file")?;
+            let on_its_way = WriteCharge::new(sock.clone(), packet.len());
             let taken = on_its_way.bytes as i32;
             // The size of the buffer, whether a write fits and what `poll` says.
             for (sndbuf, fits, writable) in [
@@ -757,13 +765,18 @@ mod kernel_smoke {
                 }
             }
             // What was written meanwhile is not in it any more.
-            if wmem.0.load(Ordering::Acquire) != on_its_way.bytes {
+            if sock.wmem.load(Ordering::SeqCst) != on_its_way.bytes {
                 return Err("a packet that the stack is done with is still counted");
             }
             tun_set_sndbuf(file, taken).map_err(|_| "TUNSETSNDBUF")?;
-            let before = crate::readiness::generation();
+            // Only who was told that there is no room is told of it.
+            if tun_poll(file).map(|(_, writable)| writable) != Some(false) {
+                return Err("a full send buffer has room");
+            }
+            let before = (crate::readiness::generation(), signals.seq());
             drop(on_its_way);
-            if crate::readiness::generation() == before || tun_write(file, &packet) != Ok(60) {
+            let after = (crate::readiness::generation(), signals.seq());
+            if after.0 == before.0 || after.1 == before.1 || tun_write(file, &packet) != Ok(60) {
                 return Err("room for a packet woke nobody, or was not there");
             }
             Ok(())
@@ -797,13 +810,14 @@ mod kernel_smoke {
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
+use narf_lib::readiness::Readiness;
 use narf_lib::sync::{shared_arc, with_shared_alloc, SharedRegistryLock};
 
 use crate::gso::{self, Gso, Offload};
 use crate::netdev_notifier as nn;
-use crate::raw_sock::{SkFilterProg, SkFilterSkb, TxTstamp};
+use crate::raw_sock::{SkFilterProg, SkFilterSkb, TxTstamp, POLL_IN, POLL_OUT};
 use crate::tcb_map::TcbMap;
 use crate::txq::{TxBackpressure, TxCharge, TxQueue, TxQueueGeometry, TxRefusal};
 use crate::vnet_hdr::{self, VnetHdr};
@@ -990,45 +1004,79 @@ struct TunPacket {
     offload: Offload,
 }
 
-/// `sk->sk_wmem_alloc` of a file: what the packets take that it wrote and the
-/// stack is not done with.
-#[derive(Debug, Default)]
-struct WriteMemory(AtomicUsize);
+/// What a file's packets and its waiters need of it once the device is unlocked
+/// (`struct sock`).
+#[derive(Debug)]
+struct FileSock {
+    /// `sk->sk_wmem_alloc`: what the packets take that the file wrote and the
+    /// stack is not done with.
+    wmem: AtomicUsize,
+    /// `sk->sk_sndbuf`.
+    sndbuf: AtomicI32,
+    /// `SOCKWQ_ASYNC_NOSPACE`: a program was told that there is no room.
+    nospace: AtomicBool,
+    /// `tfile->fasync`.
+    fasync: Option<Arc<Readiness>>,
+}
 
-/// `skb_set_owner_w`: one of those packets. The end of it is `sock_wfree`.
+impl FileSock {
+    fn sndbuf(&self) -> i32 {
+        self.sndbuf.load(Ordering::Acquire)
+    }
+
+    /// `sock_alloc_send_pskb`: whether another packet may be written.
+    fn has_room(&self) -> bool {
+        (self.wmem.load(Ordering::SeqCst) as u64) < self.sndbuf() as u64
+    }
+
+    /// `sock_writeable`, by which `poll` goes: half of the buffer is free. The
+    /// count starts at one (`sk_alloc`).
+    fn is_writeable(&self) -> bool {
+        (self.wmem.load(Ordering::SeqCst) as u64) + 1 < (self.sndbuf() >> 1) as u64
+    }
+
+    /// `tun_sock_write_space`: tell whoever was told that there is no room.
+    fn write_space(&self) {
+        if self.is_writeable() && self.nospace.swap(false, Ordering::SeqCst) {
+            crate::readiness::notify(0);
+            self.signal(POLL_OUT);
+        }
+    }
+
+    /// `kill_fasync(&tfile->fasync, SIGIO, band)`.
+    fn signal(&self, band: u32) {
+        if let Some(fasync) = self.fasync.as_ref().filter(|list| list.has_waiters()) {
+            fasync.notify(band);
+        }
+    }
+}
+
+/// `skb_set_owner_w`: a packet that a file wrote. The end of it is `sock_wfree`.
 #[derive(Debug)]
 pub(crate) struct WriteCharge {
-    memory: Arc<WriteMemory>,
+    sock: Arc<FileSock>,
     bytes: usize,
 }
 
 impl WriteCharge {
-    fn new(memory: Arc<WriteMemory>, len: usize) -> Self {
+    fn new(sock: Arc<FileSock>, len: usize) -> Self {
         let bytes = len + crate::raw_sock::SKB_TRUESIZE_OVERHEAD;
-        memory.0.fetch_add(bytes, Ordering::AcqRel);
-        Self { memory, bytes }
+        sock.wmem.fetch_add(bytes, Ordering::SeqCst);
+        Self { sock, bytes }
     }
 }
 
 impl Drop for WriteCharge {
     fn drop(&mut self) {
-        self.memory.0.fetch_sub(self.bytes, Ordering::AcqRel);
-        // `tun_sock_write_space`. Nobody waits for room that was never short.
-        if SNDBUF_LIMITED.load(Ordering::Acquire) {
-            crate::readiness::notify(0);
-        }
+        self.sock.wmem.fetch_sub(self.bytes, Ordering::SeqCst);
+        self.sock.write_space();
     }
 }
-
-/// Whether `TUNSETSNDBUF` was ever used.
-static SNDBUF_LIMITED: AtomicBool = AtomicBool::new(false);
 
 /// An attached file (`struct tun_file`), which is one queue of its device.
 struct TunFile {
     id: u64,
-    wmem: Arc<WriteMemory>,
-    /// `sk->sk_sndbuf`.
-    sndbuf: i32,
+    sock: Arc<FileSock>,
     /// `tfile->tx_ring`, of at most `dev->tx_queue_len` packets.
     ring: TcbDeque<TunPacket>,
     /// Packets read since the queue was stopped.
@@ -1040,29 +1088,22 @@ struct TunFile {
 }
 
 impl TunFile {
-    fn new(id: u64, flags: u16, nofilter: bool) -> Self {
+    fn new(id: u64, flags: u16, nofilter: bool, fasync: Option<&Arc<Readiness>>) -> Self {
         let napi = flags & IFF_NAPI != 0;
         Self {
             id,
-            wmem: shared_arc(WriteMemory::default()),
-            sndbuf: i32::MAX,
+            sock: shared_arc(FileSock {
+                wmem: AtomicUsize::new(0),
+                sndbuf: AtomicI32::new(i32::MAX),
+                nospace: AtomicBool::new(false),
+                fasync: fasync.cloned(),
+            }),
             ring: TcbDeque::new(),
             cons_cnt: 0,
             nofilter,
             napi,
             napi_frags: napi && flags & IFF_NAPI_FRAGS != 0,
         }
-    }
-
-    /// `sock_alloc_send_pskb`: whether another packet may be written.
-    fn has_room(&self) -> bool {
-        (self.wmem.0.load(Ordering::Acquire) as u64) < self.sndbuf as u64
-    }
-
-    /// `sock_writeable`, by which `poll` goes: half of the buffer is free. The
-    /// count starts at one (`sk_alloc`).
-    fn is_writeable(&self) -> bool {
-        (self.wmem.0.load(Ordering::Acquire) as u64) + 1 < (self.sndbuf >> 1) as u64
     }
 }
 
@@ -1390,6 +1431,8 @@ pub struct TunCaller<'a> {
     pub in_egroup: &'a dyn Fn(u32) -> bool,
     /// The number that `TUNSETIFINDEX` asked for a new device, 0 for any.
     pub ifindex: u32,
+    /// Who gets a signal for the file (`tfile->fasync`), in shared memory.
+    pub fasync: Option<&'a Arc<Readiness>>,
 }
 
 impl core::fmt::Debug for TunCaller<'_> {
@@ -1541,7 +1584,8 @@ pub fn tun_set_iff(
             steering_prog: None,
             flows: TcbMap::new(),
         };
-        dev.files.push(TunFile::new(file, flags, false));
+        dev.files
+            .push(TunFile::new(file, flags, false, caller.fasync));
         dev.txqs.push(txq);
         g.push(dev);
         NR_DEVS.store(g.len(), Ordering::Release);
@@ -1620,7 +1664,7 @@ fn tun_attach(name: &str, flags: u16, caller: &TunCaller<'_>) -> Result<(u64, St
             dev.flags = flags & TUN_FEATURES;
             dev.carrier = flags & IFF_NO_CARRIER == 0;
         }
-        let file = TunFile::new(file, flags, flags & IFF_NOFILTER != 0);
+        let file = TunFile::new(file, flags, flags & IFF_NOFILTER != 0, caller.fasync);
         (dev.occupy(file, txq), first)
     };
     publish_queues(cookie);
@@ -2102,6 +2146,8 @@ fn tun_queue_frame(
     let dev = g.iter_mut().find(|d| d.cookie == cookie).ok_or(())?;
     let size = dev.ring_size;
     let file = dev.files.get_mut(queue).ok_or(())?;
+    let fasync = file.sock.fasync.as_ref();
+    let fasync = fasync.filter(|list| list.has_waiters()).cloned();
     let room = file.ring.len() < size;
     let was_empty = file.ring.is_empty();
     if room {
@@ -2117,6 +2163,9 @@ fn tun_queue_frame(
     drop(g);
     if !room {
         return Err(());
+    }
+    if let Some(fasync) = fasync {
+        fasync.notify(POLL_IN);
     }
     // `sk_data_ready`: a reader sleeps only while its ring is empty.
     if was_empty {
@@ -2199,9 +2248,19 @@ impl TxBackpressure for TunTx {
 /// `tun_device_event`: the rings follow `dev->tx_queue_len`. What no longer
 /// fits is dropped, the oldest packets stay (`ptr_ring_resize_multiple_bh`).
 fn tun_device_event(event: u32, info: &nn::NetdevNotifierInfo<'_>) -> i32 {
-    if event == nn::NETDEV_UP && is_tun(&info.dev.name) {
-        // `tun_sock_write_space`: a file can write now.
-        crate::readiness::notify(0);
+    if event == nn::NETDEV_UP && active() {
+        // A file can write now.
+        let mut socks = Vec::new();
+        if let Some(dev) = DEVS
+            .lock()
+            .iter()
+            .find(|d| d.name == info.dev.name.as_str())
+        {
+            socks.extend(dev.files.iter().map(|file| file.sock.clone()));
+        }
+        for sock in socks {
+            sock.write_space();
+        }
     }
     if event != nn::NETDEV_CHANGE_TX_QUEUE_LEN || !active() {
         return nn::NOTIFY_DONE;
@@ -2414,16 +2473,18 @@ fn put_user(
 /// the send buffer (`tun_sock_writeable`). `None` once the device is gone
 /// (`EPOLLERR`).
 pub fn tun_poll(id: u64) -> Option<(bool, bool)> {
-    let (name, readable, room) = {
+    let (name, readable, sock) = {
         let mut g = DEVS.lock();
         let (dev, queue) = by_file(&mut g, id)?;
         let readable = queue.is_some_and(|queue| !dev.files[queue].ring.is_empty());
         let mut files = dev.files.iter().chain(dev.disabled.iter());
-        let room = files.any(|file| file.id == id && file.is_writeable());
-        (dev.name.clone(), readable, room)
+        let sock = files.find(|file| file.id == id)?.sock.clone();
+        (dev.name.clone(), readable, sock)
     };
-    let up = iface::lookup(&name).is_some_and(|dev| dev.link_up);
-    Some((readable, up && room))
+    let writeable = || sock.is_writeable() && iface::lookup(&name).is_some_and(|dev| dev.link_up);
+    // Whoever sleeps for room has said so before the last look.
+    let room = writeable() || (!sock.nospace.swap(true, Ordering::SeqCst) && writeable());
+    Some((readable, room))
 }
 
 /// Chardev write: inject one packet as a received frame
@@ -2481,7 +2542,7 @@ pub fn tun_write_parts(
 ) -> Result<usize, i32> {
     let _stack = crate::crossing::into_stack();
     let written: usize = parts.iter().sum();
-    let (name, kind, framing, queue, napi, frags, learn, wmem) = {
+    let (name, kind, framing, queue, napi, frags, learn, sock) = {
         let mut g = DEVS.lock();
         let (dev, queue) = by_file(&mut g, id).ok_or(EBADFD)?;
         let mut files = dev.files.iter().chain(dev.disabled.iter());
@@ -2497,7 +2558,7 @@ pub fn tun_write_parts(
             file.napi,
             file.napi_frags,
             learn,
-            file.has_room().then(|| file.wmem.clone()),
+            file.sock.clone(),
         )
     };
     if framing.written_gap() != gap {
@@ -2548,11 +2609,11 @@ pub fn tun_write_parts(
         return Err(dropped(EMSGSIZE));
     }
     // `sock_alloc_send_pskb`, which fragments do not go through.
-    let charge = match wmem {
-        _ if frags => None,
-        Some(memory) => Some(WriteCharge::new(memory, data.len())),
-        None => return Err(EAGAIN),
-    };
+    if !frags && !sock.has_room() {
+        sock.nospace.store(true, Ordering::SeqCst);
+        return Err(EAGAIN);
+    }
+    let charge = (!frags).then(|| WriteCharge::new(sock, data.len()));
     let protocol = match (kind, protocol) {
         (TunKind::Tap, _) => None,
         (TunKind::Tun, Some(protocol)) => Some(protocol),

@@ -229,12 +229,7 @@ fn next_fasync_waiter_id() -> u64 {
     (FASYNC_WAITER_SEQ.fetch_add(1, Ordering::Relaxed) & ((1u64 << 62) - 1)) | (1u64 << 62)
 }
 
-/// Whether a readiness waiter id is a SIGIO subscription's
-/// ([`next_fasync_waiter_id`]): a provider that keeps Linux's `fasync` list
-/// (`perf_fasync`) tells those from poll and epoll waiters by it.
-pub(crate) fn is_fasync_waiter_id(id: u64) -> bool {
-    id >> 62 == 1
-}
+pub(crate) use narf_filesystem::is_fasync_waiter_id;
 
 impl Drop for OpenFileDescription {
     /// `__fput`. `fcntl(2)`: an OFD lock "is released when the last file

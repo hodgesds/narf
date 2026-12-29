@@ -22,6 +22,7 @@ pub fn hooks() -> TunHooks {
                     euid: caller.euid,
                     in_egroup: caller.in_egroup,
                     ifindex: caller.ifindex,
+                    fasync: caller.fasync,
                 },
             )
         },

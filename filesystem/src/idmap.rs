@@ -1246,6 +1246,10 @@ impl FileOps for IdmappedFile {
         self.inner.disarm_readiness(task_id)
     }
 
+    fn fasync_sets_owner(&self) -> bool {
+        self.inner.fasync_sets_owner()
+    }
+
     fn acknowledge_poll_readiness(&self, readiness: u32) -> u32 {
         self.inner.acknowledge_poll_readiness(readiness)
     }

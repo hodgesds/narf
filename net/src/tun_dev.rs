@@ -94,7 +94,7 @@ pub fn tun_get_sndbuf(id: u64) -> Result<i32, i32> {
     let (dev, _) = by_file(&mut g, id).ok_or(EBADFD)?;
     let mut files = dev.files.iter().chain(dev.disabled.iter());
     let file = files.find(|file| file.id == id).ok_or(EBADFD)?;
-    Ok(file.sndbuf)
+    Ok(file.sock.sndbuf())
 }
 
 /// `TUNSETSNDBUF`: for every file that has a queue now.
@@ -104,9 +104,8 @@ pub fn tun_set_sndbuf(id: u64, sndbuf: i32) -> Result<(), i32> {
     if sndbuf <= 0 {
         return Err(EINVAL);
     }
-    SNDBUF_LIMITED.store(true, Ordering::Release);
-    for file in dev.files.iter_mut() {
-        file.sndbuf = sndbuf;
+    for file in dev.files.iter() {
+        file.sock.sndbuf.store(sndbuf, Ordering::Release);
     }
     Ok(())
 }
