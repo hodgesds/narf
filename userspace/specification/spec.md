@@ -5767,7 +5767,8 @@ open to any user, but without `CAP_NET_RAW` the socket sends only the commands
 and receives only the events of Linux's `hci_sec_filter`; a raw socket that set
 no `HCI_FILTER` receives nothing. `HCI_CHANNEL_CONTROL` is open too: a socket
 bound without `CAP_NET_ADMIN` stays untrusted and gets the read-only mgmt
-commands and the adapter events. Every raw and user socket has its own queue of
+commands and the adapter events. A mgmt socket gets no event for what it has
+changed itself, and the late end of a command goes to its own socket alone. Every raw and user socket has its own queue of
 at most 256 unread packets.
 
 AF_BLUETOOTH L2CAP/RFCOMM sockets (issue #814) support the server side:
@@ -5810,7 +5811,17 @@ last or what the link got since, and the link's key length. Asking it for
 more with `BT_SECURITY` has the link secured again, and what the socket sends
 waits until that is done (no POLL_OUT, EAGAIN; Linux `BT_SK_SUSPEND`);
 `L2CAP_LM` only sets the level. While the socket is connecting `BT_SECURITY`
-is EINVAL, though the level is kept.
+is EINVAL, though the level is kept. A listener with `L2CAP_LM_MASTER` or
+`RFCOMM_LM_MASTER` has this side ask to be the central of the BR/EDR links that
+come in, as `HCISETLINKMODE` (CAP_NET_ADMIN) does for a controller whatever
+listens; HCIGETDEVINFO shows that mode. While a socket has the controller for
+itself with `HCI_CHANNEL_USER`, `HCISETLINKMODE` and `HCIDEVDOWN` are EBUSY and
+`HCIDEVUP` is EALREADY. A bind to that channel takes the controller
+(`hci_sock_bind`): ENODEV without one, EBUSY while it is on or another socket
+has it, EUSERS while another one is just taking it, ERFKILL while it is blocked.
+The socket gets every packet of it and the native stack none, and it is off and
+there for the others again when the socket is closed. A bound HCI socket is not
+bound again (EALREADY) unless its controller has gone.
 `BT_SECURITY` is EINVAL on an L2CAP `SOCK_DGRAM` socket.
 
 ### 3.5 Task and process CPU time
