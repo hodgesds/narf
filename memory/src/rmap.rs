@@ -75,9 +75,10 @@ impl Owner {
 }
 
 /// `__mlock_folio` and `__munlock_folio`: the first mapping of the page at `phys` that is
-/// locked came, or the last one went. Reclaim leaves a page of shared memory alone
-/// whether it is locked or not, so that does not cease to be evictable, or become it.
-fn count_lock(phys: PhysAddr, locked: bool) {
+/// locked came, or the last one went. Reclaim leaves a page of shared memory
+/// (`is_shmem`) alone whether it is locked or not, so that does not cease to be
+/// evictable, or become it.
+fn count_lock(is_shmem: bool, locked: bool) {
     let (done, moved) = if locked {
         (VmEvent::UnevictablePgmlocked, VmEvent::UnevictablePgculled)
     } else {
@@ -87,7 +88,7 @@ fn count_lock(phys: PhysAddr, locked: bool) {
         )
     };
     count_event(done, 1);
-    if kind_of(phys) != Some(PageKind::Shmem) {
+    if !is_shmem {
         count_event(moved, 1);
     }
 }
@@ -246,6 +247,12 @@ impl OwnerList {
         }
     }
 
+    /// Whether the frame `key` holds shared memory. One whose page has moved to another
+    /// frame knows only by [`Self::counted`] that it did.
+    fn is_shmem(&self, key: u64) -> bool {
+        self.counted || kind_of(PhysAddr::new(key)) == Some(PageKind::Shmem)
+    }
+
     /// `PG_mlocked`: one of the mappings is locked.
     fn is_locked(&self) -> bool {
         match &self.owners {
@@ -268,7 +275,7 @@ impl OwnerList {
         }
         let after = self.is_locked();
         if before != after {
-            count_lock(PhysAddr::new(key), after);
+            count_lock(self.is_shmem(key), after);
         }
     }
 
@@ -290,7 +297,7 @@ impl OwnerList {
             }),
         }
         if locked && !self.is_locked() {
-            count_lock(PhysAddr::new(key), false);
+            count_lock(self.is_shmem(key), false);
         }
     }
 
