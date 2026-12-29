@@ -566,6 +566,25 @@ async fn set_interface_task(
     }
 }
 
+/// The endpoint whose halt the request `setup` clears.
+pub(crate) fn cleared_endpoint(setup: &[u8; 8]) -> Option<u8> {
+    const REQUEST: u8 = crate::control::REQ_CLEAR_FEATURE;
+    match *setup {
+        [0x02, REQUEST, 0, 0, address, 0, 0, 0] => Some(address),
+        _ => None,
+    }
+}
+
+/// Start `endpoint` anew at the controller, as `xhci_endpoint_reset` of Linux does
+/// once its halt has been cleared: the camera or other device counts its packets
+/// from the start again.
+async fn restart(device: &USBDevice, endpoint: EndpointConfig) -> Result<(), UsbError> {
+    let dci = crate::bulk::dci_for(endpoint.ep_addr);
+    device.drop_endpoints(&[dci]).await?;
+    device.configure_endpoints(&[endpoint]).await?;
+    Ok(())
+}
+
 fn control(
     owner: u64,
     token: u64,
@@ -589,12 +608,22 @@ fn control(
     }
     let w_value = u16::from_le_bytes([v0, v1]);
     let w_index = u16::from_le_bytes([i0, i1]);
-    let (id, device) = {
+    let (id, device, cleared) = {
         let mut contexts = CONTEXTS.lock();
         let ctx = find(&mut contexts, owner, token)?;
         if ctx.urbs.len() >= MAX_URBS {
             return Err(ENOSPC);
         }
+        let cleared = cleared_endpoint(&setup).and_then(|address| {
+            let waiting =
+                |urb: &Urb| urb.endpoint == address && matches!(urb.state, State::Pending(_));
+            let bulk = |ep: &&EndpointConfig| {
+                ep.ep_addr == address
+                    && matches!(ep.kind, EndpointKind::BulkIn | EndpointKind::BulkOut)
+            };
+            let idle = !ctx.urbs.iter().any(waiting);
+            ctx.configured.iter().find(bulk).copied().filter(|_| idle)
+        });
         let id = next_urb_id()?;
         ctx.urbs.push(Urb {
             id,
@@ -602,7 +631,7 @@ fn control(
             state: State::Pending(Pending::Future),
             done,
         });
-        (id, Arc::clone(&ctx.device))
+        (id, Arc::clone(&ctx.device), cleared)
     };
     let out = data.to_vec();
     narf_scheduler::spawn(async move {
@@ -624,7 +653,14 @@ fn control(
                 .control_out(bm_request_type, b_request, w_value, w_index, &out)
                 .await
             {
-                Ok(n) => finish(owner, token, id, 0, n, Vec::new()).await,
+                Ok(n) => {
+                    let restarted = match cleared {
+                        Some(endpoint) => restart(&device, endpoint).await,
+                        None => Ok(()),
+                    };
+                    let status = restarted.map_or_else(errno, |()| 0);
+                    finish(owner, token, id, status, n, Vec::new()).await;
+                }
                 Err(e) => finish(owner, token, id, errno(e), 0, Vec::new()).await,
             }
         }

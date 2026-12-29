@@ -1267,7 +1267,8 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   (`deactivate_video_stream`: capture-pump stop request, the end of the
   transfers in flight, `Xhci::release_endpoint` for the endpoint, then
   `SET_INTERFACE` to alternate setting 0, or `CLEAR_FEATURE(ENDPOINT_HALT)`
-  for an interface with one setting) before local buffer state is
+  for an interface with one setting; the module does the same, and starts such a
+  stream with no request at all) before local buffer state is
   reset, and so does the last close of the open that has the buffer queue. The
   next STREAMON configures the endpoint anew. A bulk transfer to a camera waits
   until it ends or STREAMOFF ends it.

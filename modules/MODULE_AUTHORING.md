@@ -367,7 +367,7 @@ So the surface is small and grows deliberately. Today:
 | `narf_pci_intx_release` | `(u64) -> i32` | `free_irq` for the INTx line (also at teardown); requires `BusDevice` |
 | `narf_usb_config_descriptor` | `(u64, *mut u8, usize, *mut usize) -> i32` | copy the probed configuration descriptor; `-105` with the required length when short; requires `BusDevice` |
 | `narf_usb_configure` | `(u64, *const u8, usize, usize, u64, *mut u64) -> i32` | configure endpoints by address (attributes come from the descriptor); returns a request id |
-| `narf_usb_control` | `(u64, *const u8, *const u8, usize, usize, u64, *mut u64) -> i32` | 8-byte SETUP + OUT data (or `len = 0` for IN); `SET_ADDRESS` refused |
+| `narf_usb_control` | `(u64, *const u8, *const u8, usize, usize, u64, *mut u64) -> i32` | 8-byte SETUP + OUT data (or `len = 0` for IN); `SET_ADDRESS` refused; a cleared halt starts an idle bulk endpoint anew at the host controller too |
 | `narf_usb_submit` | `(u64, u8, *const u8, usize, usize, u64, *mut u64) -> i32` | one bulk/interrupt transfer on a configured endpoint; IN passes a null data pointer and its capacity |
 | `narf_usb_poll` | `(u64, u64, *mut u8, usize, *mut usize) -> i32` | `-11` pending; `-105` keeps the result; otherwise copies IN data, stores the length, returns the URB status and consumes the id |
 | `narf_usb_cancel` | `(u64, u64) -> i32` | request cancellation of a bulk or interrupt-IN request; keep polling |

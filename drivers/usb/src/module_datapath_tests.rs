@@ -397,6 +397,39 @@ kernel_test_in!(
     smoke_module_datapath_endpoints_for_alt
 );
 
+/// A stream whose interface has one setting is ended with a cleared halt, for which
+/// the host controller starts the endpoint anew.
+fn smoke_module_uvc_stream_of_one_setting() -> TestResult {
+    use super::cleared_endpoint;
+    use narf_drivers_video::uvc::negotiate::one_setting;
+    let mut config = uvc_module_config();
+    if one_setting(&config, 1) || one_setting(&config, 2) || one_setting(&config, 7) {
+        return TestResult::Fail("interfaces with several settings or none taken for one");
+    }
+    config.extend_from_slice(&[9, 4, 3, 0, 1, 0x0E, 0x02, 0x00, 0]);
+    config.extend_from_slice(&[7, 5, 0x83, 0x02, 0x00, 0x02, 0]);
+    if !one_setting(&config, 0) || !one_setting(&config, 3) {
+        return TestResult::Fail("an interface with one setting not told");
+    }
+    if cleared_endpoint(&[0x02, 1, 0, 0, 0x83, 0, 0, 0]) != Some(0x83) {
+        return TestResult::Fail("CLEAR_FEATURE of ENDPOINT_HALT not told");
+    }
+    // SET_FEATURE, another feature, another recipient.
+    let others = [
+        [0x02, 3, 0, 0, 0x83, 0, 0, 0],
+        [0x02, 1, 1, 0, 0x83, 0, 0, 0],
+        [0x00, 1, 0, 0, 0x83, 0, 0, 0],
+    ];
+    if others.iter().any(|setup| cleared_endpoint(setup).is_some()) {
+        return TestResult::Fail("another request taken for a cleared halt");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/usb/module-datapath",
+    smoke_module_uvc_stream_of_one_setting
+);
+
 /// A module-backed `/dev/video<N>`: the kernel builds its format table from
 /// the probed descriptors, one node per context, the event callback is
 /// required, frames reach the node, STREAMON fails when the module cannot be

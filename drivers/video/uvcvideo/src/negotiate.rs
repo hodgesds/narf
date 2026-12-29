@@ -191,6 +191,22 @@ pub fn streaming_alts(config: &[u8], vs_iface: u8) -> Vec<StreamingAlt> {
     out
 }
 
+/// Whether interface `vs_iface` has a single setting. Such a stream begins and ends
+/// without SET_INTERFACE (`uvc_video_start_transfer`, `uvc_video_stop_streaming`).
+pub fn one_setting(config: &[u8], vs_iface: u8) -> bool {
+    let mut settings = 0usize;
+    let mut rest = config;
+    while let [len, kind, ..] = *rest {
+        let len = usize::from(len);
+        if len < 2 || len > rest.len() {
+            break;
+        }
+        settings += usize::from(kind == 0x04 && len >= 9 && rest[2] == vs_iface);
+        rest = &rest[len..];
+    }
+    settings == 1
+}
+
 /// The alternate setting to stream `required` payload bytes per interval:
 /// the least-bandwidth isochronous setting that carries it, else a bulk
 /// setting (bulk carries any payload size in packets). `None` when neither

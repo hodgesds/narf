@@ -76,6 +76,7 @@ const CLASS_VIDEO: u8 = 0x0E;
 const SUBCLASS_VIDEOCONTROL: u8 = 0x01;
 
 /// Standard and UVC class requests.
+const STD_REQ_CLEAR_FEATURE: u8 = 0x01;
 const STD_REQ_SET_CONFIGURATION: u8 = 0x09;
 const UVC_SET_CUR: u8 = 0x01;
 const RT_CLASS_INTERFACE_OUT: u8 = 0x21;
@@ -360,7 +361,7 @@ enum Phase {
     Streaming,
     /// Streaming transfers cancelled; collecting them.
     Drain,
-    /// SET_INTERFACE alternate 0 in flight.
+    /// The request that ends the stream in flight.
     Park,
     /// Gave up (refused configuration, detach, unload).
     Failed,
@@ -376,6 +377,8 @@ struct State {
     vc_iface: u8,
     vs_iface: u8,
     alts: Vec<StreamingAlt>,
+    /// The interface has no other setting to change to.
+    one_setting: bool,
     node: Option<u32>,
     /// The EP0 / SET_INTERFACE request in flight.
     setup_urb: u64,
@@ -416,6 +419,7 @@ impl State {
             vc_iface,
             vs_iface,
             alts,
+            one_setting: false,
             node: None,
             setup_urb: 0,
             seq: 0,
@@ -728,6 +732,12 @@ impl Device {
             self.answer(state, state.seq, EIO);
             return;
         };
+        if state.one_setting {
+            // Its endpoint is there since the interface was settled.
+            state.alt = Some(alt);
+            self.begin(state);
+            return;
+        }
         match set_interface(self.token, state.vs_iface, alt.alt) {
             Ok(urb) => {
                 state.alt = Some(alt);
@@ -754,34 +764,39 @@ impl Device {
             }
             Some(Ok(_)) => {
                 state.setup_urb = 0;
-                let Some(alt) = state.alt else {
-                    self.teardown(state, EIO);
-                    return;
-                };
-                // An isochronous request carries one service interval
-                // (one payload); a payload may take several bulk ones.
-                state.td_len = if alt.isoch {
-                    (alt.payload as usize).clamp(1, MAX_TRANSFER)
-                } else {
-                    negotiate::bulk_transfer_len(state.max_payload, alt.payload, MAX_TRANSFER)
-                };
-                read_params();
-                state.decoder = Decoder::new(DecoderConfig {
-                    bounds: ReassemblyConfig::bounded(state.max_frame),
-                    frame_bytes: state.fixed.then_some(state.max_frame),
-                    max_payload: state.max_payload,
-                    quirks: state.quirks,
-                });
-                state.stream_errors = 0;
-                if let Err(error) = self.refill(state) {
-                    printkln!("uvcvideo.ko: streaming transfer refused ({error})");
-                    self.teardown(state, EIO);
-                    return;
-                }
-                state.phase = Phase::Streaming;
-                self.answer(state, state.seq, 0);
+                self.begin(state);
             }
         }
+    }
+
+    /// Post the transfers of the stream whose setting is selected.
+    fn begin(&self, state: &mut State) {
+        let Some(alt) = state.alt else {
+            self.teardown(state, EIO);
+            return;
+        };
+        // An isochronous request carries one service interval
+        // (one payload); a payload may take several bulk ones.
+        state.td_len = if alt.isoch {
+            (alt.payload as usize).clamp(1, MAX_TRANSFER)
+        } else {
+            negotiate::bulk_transfer_len(state.max_payload, alt.payload, MAX_TRANSFER)
+        };
+        read_params();
+        state.decoder = Decoder::new(DecoderConfig {
+            bounds: ReassemblyConfig::bounded(state.max_frame),
+            frame_bytes: state.fixed.then_some(state.max_frame),
+            max_payload: state.max_payload,
+            quirks: state.quirks,
+        });
+        state.stream_errors = 0;
+        if let Err(error) = self.refill(state) {
+            printkln!("uvcvideo.ko: streaming transfer refused ({error})");
+            self.teardown(state, EIO);
+            return;
+        }
+        state.phase = Phase::Streaming;
+        self.answer(state, state.seq, 0);
     }
 
     /// Keep [`TD_DEPTH`] streaming transfers posted.
@@ -902,18 +917,28 @@ impl Device {
             }
         }
         // A relayed control request or another stream still holds EP0;
-        // SET_INTERFACE waits for it rather than fail against the busy default
+        // the last request waits for it rather than fail against the busy default
         // pipe.
         if state.ctrl_urb != 0 || state.pipe_taken {
             return;
         }
-        match set_interface(self.token, state.vs_iface, 0) {
+        let sent = match state.alt {
+            // Nothing says how a camera with one setting learns that its stream has
+            // ended. Windows clears the halt of the endpoint, and Linux with it.
+            Some(alt) if state.one_setting => {
+                let address = u16::from(alt.endpoint);
+                let setup = setup_packet(0x02, STD_REQ_CLEAR_FEATURE, 0, address, 0);
+                submit_control(self.token, setup, &[], 0)
+            }
+            _ => set_interface(self.token, state.vs_iface, 0),
+        };
+        match sent {
             Ok(urb) => {
                 state.setup_urb = urb;
                 state.phase = Phase::Park;
             }
             Err(error) => {
-                printkln!("uvcvideo.ko: SET_INTERFACE 0 refused ({error})");
+                printkln!("uvcvideo.ko: the end of a stream was refused ({error})");
                 self.parked(state);
             }
         }
@@ -924,7 +949,7 @@ impl Device {
             None => {}
             Some(result) => {
                 if let Err(error) = result {
-                    printkln!("uvcvideo.ko: SET_INTERFACE 0 failed ({error})");
+                    printkln!("uvcvideo.ko: the camera refused the end of a stream ({error})");
                 }
                 self.parked(state);
             }
@@ -1018,7 +1043,9 @@ fn probe(token: u64) -> Result<(), i32> {
             let formats = parse_streaming_descriptors(&stream.descriptors);
             if formats.is_ok_and(|formats| !formats.is_empty()) {
                 let alts = negotiate::streaming_alts(&config, stream.interface);
-                all.push(State::new(camera.control, stream.interface, alts));
+                let mut state = State::new(camera.control, stream.interface, alts);
+                state.one_setting = negotiate::one_setting(&config, stream.interface);
+                all.push(state);
             }
         }
     }
