@@ -2557,7 +2557,9 @@ its first use, by a hit in the page cache (hits in a row on one folio are one) o
 accessed bit of an anonymous page in two passes of reclaim one after the other, until
 reclaim meets it while inactive ones are few (`inactive_is_low`), or in a pass for a
 memory cgroup. `memory.stat` and `memory.numa_stat` have the active and inactive ones of
-a cgroup and those below it (`MemcgOps::count_active`). `pgactivate`, `pgdeactivate` and
+a cgroup and those below it (`MemcgOps::count_active`), and `file_mapped`, `file_dirty`
+and `file_writeback` (`MemcgOps::count_file_use`). `hugetlb` is in `memory.numa_stat`
+alone, since there is no `memory_hugetlb_accounting`. `pgactivate`, `pgdeactivate` and
 `pgrefill` count that (`memory/src/active.rs`). A page that comes back soon after reclaim
 took it is active at once: `workingset_refault_*`, `workingset_activate_*` and
 `workingset_restore_*` (`memory/src/workingset.rs`). A page of a file that a write makes

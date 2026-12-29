@@ -126,18 +126,30 @@ pub struct FilePageUse {
     pub writeback: bool,
 }
 
-/// The page at `phys`, which was counted as `from`, is `to` now.
+/// The page at `phys`, which was counted as `from`, is `to` now. It counts for the memory
+/// cgroup that it is charged to as well.
 pub fn count_file_page_use(phys: PhysAddr, from: FilePageUse, to: FilePageUse) {
-    let count = |item, from: bool, to: bool| {
-        if from != to {
-            mod_node_of(phys, item, i64::from(to) - i64::from(from));
+    use crate::memcg::{count_file_use, FileUse};
+    use NodeItem::{FileDirty, FileMapped, FileWriteback};
+
+    let count = |item, file_use, from: bool, to: bool| {
+        let change = i64::from(to) - i64::from(from);
+        if change != 0 {
+            mod_node_of(phys, item, change);
+            count_file_use(phys, file_use, change);
+            if file_use != FileUse::Mapped {
+                mod_node_of(phys, NodeItem::WritePending, change);
+            }
         }
     };
-    count(NodeItem::FileMapped, from.mapped, to.mapped);
-    count(NodeItem::FileDirty, from.dirty, to.dirty);
-    count(NodeItem::FileWriteback, from.writeback, to.writeback);
-    count(NodeItem::WritePending, from.dirty, to.dirty);
-    count(NodeItem::WritePending, from.writeback, to.writeback);
+    count(FileMapped, FileUse::Mapped, from.mapped, to.mapped);
+    count(FileDirty, FileUse::Dirty, from.dirty, to.dirty);
+    count(
+        FileWriteback,
+        FileUse::Writeback,
+        from.writeback,
+        to.writeback,
+    );
 }
 
 /// A balloon driver gave `pages` pages at `phys` to the host, or with a negative number

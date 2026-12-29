@@ -860,8 +860,13 @@ pub fn workingset::File::evicted(self, first: u64, phys: PhysAddr, pages: usize)
 pub fn workingset::File::refault(self, first: u64, phys: PhysAddr, pages: usize);
 pub fn workingset::File::forget(self, first: u64, end: u64);
 /// `nr_mapped`, `nr_dirty` and `nr_writeback` of pages that only mappings of a file
-/// brought in.
+/// brought in, and the same rows of `memory.stat`.
 pub fn vmstat::count_file_page_use(phys: PhysAddr, from: FilePageUse, to: FilePageUse);
+/// `file_mapped`, `file_dirty` and `file_writeback` of `memory.stat` for the cgroup that the
+/// folio at `phys` is charged to, before it is freed (`MemcgOps::count_file_use`). The
+/// filesystems' caches call it, and the reverse map for shared memory.
+pub enum memcg::FileUse { Mapped, Dirty, Writeback }
+pub fn memcg::count_file_use(phys: PhysAddr, file_use: FileUse, pages: i64);
 /// Reclaim by a task whose allocation of user memory was refused with `ticket`
 /// (`try_to_free_pages`, `try_charge_memcg`): 32 pages from the nodes that the
 /// allocation can use, or from the memory cgroup that is full. Returns the pages

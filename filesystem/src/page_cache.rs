@@ -124,7 +124,7 @@ use crate::writeback::{
     I_DIRTY_PAGES,
 };
 use crate::FsError;
-use narf_memory::memcg::FileReclaimed;
+use narf_memory::memcg::{self, FileReclaimed};
 use narf_memory::reclaim::ReclaimCtx;
 use narf_memory::vmstat::ReclaimTally;
 use narf_memory::workingset;
@@ -293,7 +293,7 @@ pub fn retain_mapped_folio(phys: u64) -> bool {
         .checked_add(1)
         .expect("mapped file-folio alias count overflowed");
     if entry.hold.is_none() {
-        writeback::node_stat_mod(folio.node(), NodeStat::FileMapped, 1);
+        folio.count_mapped(1);
         entry.hold = Some(folio);
     }
     true
@@ -315,7 +315,7 @@ pub fn release_mapped_folio(phys: u64) -> bool {
         })
     };
     if let Some(folio) = retired.as_ref().and_then(|entry| entry.hold.as_ref()) {
-        writeback::node_stat_mod(folio.node(), NodeStat::FileMapped, -1);
+        folio.count_mapped(-1);
     }
     // A last Arc may return buddy frames; never do that under this registry.
     drop(retired);
@@ -544,6 +544,13 @@ impl CacheFolio {
             first: self.frame.start_address(),
             pages: self.page_count(),
         }
+    }
+
+    /// `pages` pages more of it are mapped, or fewer if negative (`NR_FILE_MAPPED`).
+    fn count_mapped(&self, pages: i64) {
+        writeback::node_stat_mod(self.node(), NodeStat::FileMapped, pages);
+        let first = self.frame.start_address();
+        memcg::count_file_use(first, memcg::FileUse::Mapped, pages);
     }
 
     pub const fn order(&self) -> u8 {
@@ -3522,7 +3529,7 @@ impl FileFolio {
                         .checked_add(1)
                         .expect("mapped file-folio alias count overflowed");
                     if entry.hold.is_none() {
-                        writeback::node_stat_mod(self.data.node(), NodeStat::FileMapped, 1);
+                        self.data.count_mapped(1);
                         entry.hold = Some(self.data.clone());
                     }
                     if entry.owner.is_none() {
@@ -3530,7 +3537,7 @@ impl FileFolio {
                     }
                 }
                 None => {
-                    writeback::node_stat_mod(self.data.node(), NodeStat::FileMapped, 1);
+                    self.data.count_mapped(1);
                     mapped.insert(
                         phys,
                         MappedFileFolio {

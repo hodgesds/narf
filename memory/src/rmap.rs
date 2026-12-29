@@ -124,7 +124,9 @@ impl OwnerList {
         let counts = self.len() != 0 && (self.counted || counts_when_mapped(phys));
         if counts != self.counted {
             self.counted = counts;
-            mod_node_of(phys, NodeItem::ShmemMapped, if counts { 1 } else { -1 });
+            let change = if counts { 1 } else { -1 };
+            mod_node_of(phys, NodeItem::ShmemMapped, change);
+            crate::memcg::count_file_use(phys, crate::memcg::FileUse::Mapped, change);
         }
     }
 

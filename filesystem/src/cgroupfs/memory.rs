@@ -58,9 +58,10 @@
 //!   and `sock` what the buffers of sockets hold (`narf_memory::SockMemcg`).
 //!   Which of the pages are active is what reclaim goes by
 //!   (`narf_memory::active`), counted per node and cgroup like the pages.
-//!   Keys NARF does not track per
-//!   cgroup (dirty/writeback, THP and slab counters) read
-//!   `0`, in Linux's order. The pages that reclaim looks at (`pgscan`) and
+//!   So are the pages of files that a program has mapped, that are dirty, and
+//!   that are being written (`file_mapped`, `file_dirty`, `file_writeback`).
+//!   Keys NARF does not track per cgroup (those of the kernel's own memory and
+//!   of zswap) read `0`, in Linux's order. The pages that reclaim looks at (`pgscan`) and
 //!   takes (`pgsteal`) count in the cgroup they are charged to and its
 //!   ancestors, by who reclaims: kswapd, a task that needs the memory or
 //!   lowers a limit (`direct`), or `memory.reclaim` (`proactive`). So do those
@@ -103,7 +104,7 @@ use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_memory::frame::MAX_NUMA_NODES;
-use narf_memory::memcg::{MemcgOps, MemcgUsage, ReclaimRounds};
+use narf_memory::memcg::{FileUse, MemcgOps, MemcgUsage, ReclaimRounds};
 use narf_memory::reclaim::ReclaimFlags;
 use narf_memory::vmstat::VmEvent;
 use narf_memory::MemcgPageKind;
@@ -136,22 +137,22 @@ const FILES: &[&str] = &[
     "memory.zswap.writeback",
 ];
 
-/// `memory.stat` keys between `shmem` and the LRU lists that NARF does not
-/// track per cgroup (Linux `memory_stats[]`).
-const STAT_ZERO_MID: &[&str] = &[
-    "zswap",
-    "zswapped",
-    "file_mapped",
-    "file_dirty",
-    "file_writeback",
-    "swapcached",
-    "anon_thp",
-    "file_thp",
-    "shmem_thp",
-];
+/// `memory.stat` keys after `shmem` that NARF does not track per cgroup (Linux
+/// `memory_stats[]`).
+const STAT_ZERO_MID: &[&str] = &["zswap", "zswapped", "zswap_incomp"];
 
-/// `memory.stat` keys after the LRU lists: untracked state.
-const STAT_ZERO_TAIL: &[&str] = &["slab_reclaimable", "slab_unreclaimable", "slab", "hugetlb"];
+/// What is done with the pages of files ([`MemoryState::file_uses`]), in the order of
+/// [`FileUse`], for `memory.stat` and `memory.numa_stat`.
+const FILE_USES: [&str; 3] = ["file_mapped", "file_dirty", "file_writeback"];
+
+/// The keys after these, before the LRU lists. There is no swap cache, and no huge page
+/// of a program.
+const NO_SUCH_PAGES: &[&str] = &["swapcached", "anon_thp", "file_thp", "shmem_thp"];
+
+/// `memory.stat` keys after the LRU lists: untracked state. `hugetlb` is a key only with
+/// the mount option `memory_hugetlb_accounting` (`memcg_accounts_hugetlb`), which there is
+/// not.
+const STAT_ZERO_TAIL: &[&str] = &["slab_reclaimable", "slab_unreclaimable", "slab"];
 
 /// A counter of what happened to pages: its key, and the event that counts there. `None`
 /// is not tracked.
@@ -223,18 +224,6 @@ const VM_EVENTS: [EventRow; 20] = [
     ("numa_pages_migrated", None),
     ("numa_pte_updates", None),
     ("numa_hint_faults", None),
-];
-
-/// `memory.numa_stat` keys between `shmem` and the LRU lists (node-level
-/// entries of `memory_stats[]` only).
-const NUMA_ZERO_MID: &[&str] = &[
-    "file_mapped",
-    "file_dirty",
-    "file_writeback",
-    "swapcached",
-    "anon_thp",
-    "file_thp",
-    "shmem_thp",
 ];
 
 /// `memory.numa_stat` keys after the LRU lists, before [`NODE_EVENTS`].
@@ -782,6 +771,7 @@ static MEMCG_OPS: MemcgOps = MemcgOps {
     count_event,
     count_task_event,
     count_active,
+    count_file_use,
 };
 
 /// `mem_cgroup_is_descendant`.
@@ -999,6 +989,17 @@ fn count_active(id: u32, node: usize, kind: MemcgPageKind, pages: i64) {
         } else {
             counter.fetch_sub(bytes, Ordering::AcqRel);
         }
+        true
+    });
+}
+
+/// `mod_memcg_lruvec_state` for the rows of [`FILE_USES`]. Runs with any lock held.
+fn count_file_use(id: u32, node: usize, file_use: FileUse, pages: i64) {
+    let node = node.min(MAX_NUMA_NODES - 1);
+    // Negative ones wrap round, and so does the sum, back to what it is.
+    let bytes = (pages as u64).wrapping_mul(narf_memory::PAGE_SIZE);
+    walk_levels(id, |m| {
+        m.file_uses[node][file_use as usize].fetch_add(bytes, Ordering::Relaxed);
         true
     });
 }
@@ -1334,7 +1335,8 @@ impl Controller for MemoryController {
                 events_local: [const { AtomicU64::new(0) }; MEMORY_EVENTS],
                 pages: [const { [const { AtomicU64::new(0) }; PAGE_KINDS] }; MAX_NUMA_NODES],
                 active: [const { [const { AtomicU64::new(0) }; 2] }; MAX_NUMA_NODES],
-                node_events: new_node_events(),
+                node_events: by_node(),
+                file_uses: by_node(),
                 vm_events: [const { AtomicU64::new(0) }; VM_EVENTS.len()],
                 changed: memory_notify::Changed::new(),
                 oom_group: AtomicBool::new(false),
@@ -1346,13 +1348,11 @@ impl Controller for MemoryController {
     }
 }
 
-/// [`MemoryState::node_events`] of a new cgroup.
-fn new_node_events() -> TcbVec<[AtomicU64; NODE_EVENTS.len()]> {
+/// `ROWS` counters for each node, of a new cgroup.
+fn by_node<const ROWS: usize>() -> TcbVec<[AtomicU64; ROWS]> {
     let mut nodes = TcbVec::new();
     nodes.reserve(MAX_NUMA_NODES);
-    nodes.resize_with(MAX_NUMA_NODES, || {
-        [const { AtomicU64::new(0) }; NODE_EVENTS.len()]
-    });
+    nodes.resize_with(MAX_NUMA_NODES, || [const { AtomicU64::new(0) }; ROWS]);
     nodes
 }
 
@@ -1410,6 +1410,9 @@ pub struct MemoryState {
     /// What happened to pages charged here and below, by node and by the row of
     /// [`NODE_EVENTS`].
     node_events: TcbVec<[AtomicU64; NODE_EVENTS.len()]>,
+    /// Bytes of `pages` by what is done with them, by node and by the row of
+    /// [`FILE_USES`].
+    file_uses: TcbVec<[AtomicU64; FILE_USES.len()]>,
     /// The same on all nodes, by the row of [`VM_EVENTS`].
     vm_events: [AtomicU64; VM_EVENTS.len()],
     /// The event files whose watchers are yet to be told.
@@ -1955,6 +1958,15 @@ impl MemoryState {
         for key in STAT_ZERO_MID {
             line(key, 0);
         }
+        for (row, key) in FILE_USES.iter().enumerate() {
+            line(
+                key,
+                (0..MAX_NUMA_NODES).map(|nid| self.file_use(nid, row)).sum(),
+            );
+        }
+        for key in NO_SUCH_PAGES {
+            line(key, 0);
+        }
         // Every tmpfs is mounted with `noswap`, so shmem is unevictable, as it is on
         // Linux then.
         let [inactive, active] = self.lists(0, MemcgPageKind::Anon);
@@ -1976,6 +1988,13 @@ impl MemoryState {
             line(key, count.load(Ordering::Relaxed));
         }
         s
+    }
+
+    /// The bytes that `row` of [`FILE_USES`] has on `node`. While some come and go on
+    /// different CPUs their sum can be below 0 for a moment.
+    fn file_use(&self, node: usize, row: usize) -> u64 {
+        let bytes = self.file_uses[node][row].load(Ordering::Relaxed);
+        (bytes as i64).max(0) as u64
     }
 
     /// What `row` of [`NODE_EVENTS`] counts on all nodes.
@@ -2016,7 +2035,10 @@ impl MemoryState {
             line(key, &|_| 0);
         }
         line("shmem", &shmem);
-        for key in NUMA_ZERO_MID {
+        for (row, key) in FILE_USES.iter().enumerate() {
+            line(key, &|nid| self.file_use(nid, row));
+        }
+        for key in NO_SUCH_PAGES {
             line(key, &|_| 0);
         }
         for (which, keys) in [

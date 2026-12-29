@@ -5493,6 +5493,105 @@ kernel_test_in!(
     smoke_memcg_counts_faults_and_lazyfree
 );
 
+/// `memory.stat` and `memory.numa_stat` count the pages of files that a program has mapped,
+/// that are dirty and that are being written, in the cgroup that is charged for them and
+/// in those above, until they are not any more.
+#[cfg(feature = "cgroup-memory")]
+fn smoke_memcg_counts_the_use_of_file_pages() -> TestResult {
+    use narf_memory::vmstat::{count_file_page_use, FilePageUse};
+
+    use crate::page_cache::{release_mapped_folio, CacheFolio, FileMapping, PageCache, PageKey};
+    use crate::writeback::BackingDevInfo;
+
+    const PID: u64 = 4_200_000_195;
+    const KEYS: [&str; 3] = ["file_mapped", "file_dirty", "file_writeback"];
+
+    let counts = |cg: &Arc<dyn DirOps>| {
+        let [stat, numa] =
+            ["memory.stat", "memory.numa_stat"].map(|file| read_attr(cg, file).unwrap_or_default());
+        KEYS.map(
+            |key| match (stat_value(&stat, key), numa_stat_value(&numa, key)) {
+                (Some(all), Some((by_node, _))) if all == by_node => all / 4096,
+                _ => u64::MAX,
+            },
+        )
+    };
+    crate::cgroupfs::register_controller(Arc::new(crate::cgroupfs::memory::MemoryController));
+    with_root_controller("memory", "t_memcg_files", |parent| {
+        if write_attr(parent, "cgroup.subtree_control", b"+memory").is_err() {
+            return TestResult::Fail("enabling memory below the test cgroup failed");
+        }
+        let Some(Ok(child)) = poll_once(parent.mkdir("c")) else {
+            return TestResult::Fail("mkdir failed");
+        };
+        let bdi = BackingDevInfo::register("memcg-file-use");
+        let cache = Arc::new(PageCache::with_capacity(0));
+        cache.attach_bdi(&bdi);
+        let told = |expected: [u64; 3], otherwise: &'static str| {
+            let same = counts(&child) == expected && counts(parent) == expected;
+            same.then_some(()).ok_or(otherwise)
+        };
+        let run = || -> Result<(), &'static str> {
+            set_test_pid(PID);
+            let folio = CacheFolio::alloc_zeroed().ok_or("no page for the cache")?;
+            let frame = narf_memory::frame::alloc_user_frame();
+            set_test_pid(0);
+            let frame = frame.map_err(|_| "no page for a mapping")?;
+            // One that a filesystem's own cache has.
+            let key = PageKey {
+                fs_id: 3,
+                inode: 9,
+                page_off: 0,
+            };
+            cache.__insert_folio_for_test(key, folio);
+            let mapping = FileMapping::new(cache.clone(), key.fs_id, key.inode);
+            let folio = mapping.lookup(0).ok_or("the page is not in its cache")?;
+            let mapped = folio.mmap_frame();
+            cache.mark_dirty(key);
+            let cached = told([1, 1, 0], "memory.stat does not count a page of a cache");
+            // One that only mappings brought in.
+            let phys = frame.start_address();
+            let none = FilePageUse::default();
+            let stored_to = FilePageUse {
+                mapped: true,
+                dirty: true,
+                writeback: false,
+            };
+            let written = FilePageUse {
+                writeback: true,
+                ..none
+            };
+            count_file_page_use(phys, none, stored_to);
+            let both = told([2, 2, 0], "memory.stat does not count a page of a mapping");
+            count_file_page_use(phys, stored_to, written);
+            let writing = told([1, 1, 1], "memory.stat does not count a page being written");
+            count_file_page_use(phys, written, none);
+            drop(cache.take_dirty(key.fs_id, key.inode, 0, 1));
+            release_mapped_folio(mapped);
+            let after = told(
+                [0; 3],
+                "memory.stat counts pages that are clean and unmapped",
+            );
+            narf_memory::frame::free_frame(frame);
+            cached.and(both).and(writing).and(after)
+        };
+        let result = match attach_pid(&child, PID) {
+            Ok(_) => with_test_pid_provider(run),
+            Err(_) => Err("attach pid failed"),
+        };
+        bdi.unregister();
+        task_exited(PID);
+        let _ = poll_once(parent.rmdir("c"));
+        let _ = write_attr(parent, "cgroup.subtree_control", b"-memory");
+        result.map_or_else(TestResult::Fail, |()| TestResult::Pass)
+    })
+}
+#[cfg(feature = "cgroup-memory")]
+kernel_test_in!(
+    "filesystem/cgroupfs/memcg",
+    smoke_memcg_counts_the_use_of_file_pages
+);
+
 /// Anonymous memory for the reclaim tests: user frames that a pass of reclaim
 /// for a cgroup may take, first in first out.
 #[cfg(feature = "cgroup-memory")]

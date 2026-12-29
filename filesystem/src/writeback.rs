@@ -95,6 +95,7 @@ use narf_lib::mutex::Mutex;
 use narf_lib::percpu::{current_cpu, MAX_CPUS};
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 use narf_lib::tcb_arena::TcbVec;
+use narf_memory::memcg::FileUse;
 use narf_memory::{SharedAlloc, FRAME_MAX_NUMA_NODES as MAX_NUMA_NODES};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkFuture, WorkRef, Workqueue};
 use narf_time::timer::{jiffies, msecs_to_jiffies, HZ};
@@ -2339,13 +2340,26 @@ impl FolioPlace {
     fn count_pending(&self, change: i64) {
         narf_memory::vmstat::count_write_pending(self.first, change * self.pages as i64);
     }
+
+    /// `lruvec_stat_mod_folio`: the folio is in `file_use`, or with -1 no more. It counts
+    /// on its node, and in the memory cgroup that it is charged to.
+    fn count_use(&self, file_use: FileUse, change: i64) {
+        let pages = change * self.pages as i64;
+        let item = match file_use {
+            FileUse::Mapped => NodeStat::FileMapped,
+            FileUse::Dirty => NodeStat::FileDirty,
+            FileUse::Writeback => NodeStat::Writeback,
+        };
+        node_stat_mod(self.node, item, pages);
+        narf_memory::memcg::count_file_use(self.first, file_use, pages);
+    }
 }
 
 /// `folio_account_dirtied`: a folio of a device's mapping became dirty.
 pub(crate) fn account_dirtied(wb: &BackingDevInfo, folio: FolioPlace) {
     let nr = folio.pages as i64;
     folio.count_pending(1);
-    node_stat_mod(folio.node, NodeStat::FileDirty, nr);
+    folio.count_use(FileUse::Dirty, 1);
     node_stat_mod(folio.node, NodeStat::Dirtied, nr);
     wb.stat_mod(WbStat::Reclaimable, nr);
     wb.stat_mod(WbStat::Dirtied, nr);
@@ -2357,7 +2371,7 @@ pub(crate) fn account_dirtied(wb: &BackingDevInfo, folio: FolioPlace) {
 pub(crate) fn account_cleaned(wb: &BackingDevInfo, folio: FolioPlace) {
     let nr = folio.pages as i64;
     folio.count_pending(-1);
-    node_stat_mod(folio.node, NodeStat::FileDirty, -nr);
+    folio.count_use(FileUse::Dirty, -1);
     wb.stat_mod(WbStat::Reclaimable, -nr);
 }
 
@@ -2370,7 +2384,7 @@ pub(crate) fn account_clear_dirty_for_io(wb: &BackingDevInfo, folio: FolioPlace)
 pub(crate) fn account_start_writeback(wb: &BackingDevInfo, folio: FolioPlace) {
     let nr = folio.pages as i64;
     folio.count_pending(1);
-    node_stat_mod(folio.node, NodeStat::Writeback, nr);
+    folio.count_use(FileUse::Writeback, 1);
     wb.stat_mod(WbStat::Writeback, nr);
 }
 
@@ -2378,7 +2392,7 @@ pub(crate) fn account_start_writeback(wb: &BackingDevInfo, folio: FolioPlace) {
 pub(crate) fn account_end_writeback(wb: &BackingDevInfo, folio: FolioPlace) {
     let nr = folio.pages as i64;
     folio.count_pending(-1);
-    node_stat_mod(folio.node, NodeStat::Writeback, -nr);
+    folio.count_use(FileUse::Writeback, -1);
     node_stat_mod(folio.node, NodeStat::Written, nr);
     wb.stat_mod(WbStat::Writeback, -nr);
     wb.stat_mod(WbStat::Written, nr);

@@ -94,6 +94,21 @@ pub struct MemcgOps {
     /// `pages` pages of `id` that hold `kind`, on `node`, are active now, or with a
     /// negative number they are not any more (`mem_cgroup_update_lru_size`).
     pub count_active: fn(id: u32, node: usize, kind: PageKind, pages: i64),
+    /// `pages` pages of `id` on `node` are in `file_use` now, or with a negative number
+    /// they are not any more (`mod_memcg_lruvec_state`).
+    pub count_file_use: fn(id: u32, node: usize, file_use: FileUse, pages: i64),
+}
+
+/// What is done with a page of a file, as `memory.stat` tells it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum FileUse {
+    /// `NR_FILE_MAPPED`: a program has it mapped. Pages of shared memory count too.
+    Mapped,
+    /// `NR_FILE_DIRTY`: the file does not have its bytes yet.
+    Dirty,
+    /// `NR_WRITEBACK`: it is being written.
+    Writeback,
 }
 
 static OPS: AtomicPtr<MemcgOps> = AtomicPtr::new(core::ptr::null_mut());
@@ -290,6 +305,16 @@ pub fn count_faults(_major: bool, _count: u64) {}
 pub(crate) fn count_active(id: u32, node: usize, kind: PageKind, pages: i64) {
     if let Some(ops) = ops().filter(|_| id != 0) {
         (ops.count_active)(id, node, kind, pages);
+    }
+}
+
+/// `lruvec_stat_mod_folio`: `pages` pages of the folio at `phys` are in `file_use` now, or
+/// with a negative number they are not any more. They count in the cgroup that the folio is
+/// charged to, so call it before the folio is freed. For any context.
+pub fn count_file_use(phys: PhysAddr, file_use: FileUse, pages: i64) {
+    let id = of_frame(phys);
+    if let Some(ops) = ops().filter(|_| id != 0 && pages != 0) {
+        (ops.count_file_use)(id, node_for_phys(phys.raw()), file_use, pages);
     }
 }
 
