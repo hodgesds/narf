@@ -2735,8 +2735,9 @@ Data past a gap is held in `tcp::socket_buf::RecvBuf` as an ordered map of
 disjoint runs, each charged the memory it takes plus the 576 bytes of an skb's
 own structures (`SKB_TRUESIZE_OVERHEAD`). Together with the in-order data they
 stay within `sk_rcvbuf` (`RecvBuf::can_ingest`), and the same sum counts against
-`tcp_mem`. Past `sk_rcvbuf` `tcp::mem` first joins the runs that touch
-(`tcp_collapse_ofo_queue`); if that is not enough, or past `tcp_mem`, it drops the
+`tcp_mem`. Past `sk_rcvbuf` `tcp::mem` first joins the runs that touch, if an eighth
+of `sk_rcvbuf` was queued since it last did (`tp->rcv_collapse_credit`,
+`tcp_collapse_ofo_queue`); if that is not enough, or past `tcp_mem`, it drops the
 runs furthest from the gap (`tcp_prune_ofo_queue`), and no SACK block names what
 was dropped. A FIN past a gap, with data or without, is held and named like the
 data before it (`tcp::peer_fin`), and the segment that fills the gap ends the
@@ -2746,7 +2747,9 @@ IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
 initial sequence number plus one is answered with a reset, one outside the
 window field of the SYN-ACK, with a timestamp that fails PAWS or with
 an echo no SYN-ACK of ours carried with an ACK, a RST that fails any check is
-ignored, and none of these changes the child. A peer that sends its SYN again
+ignored, and none of these changes the child. The acknowledgement number of a RST
+does not count: at exactly the sequence number that comes next it ends the child,
+elsewhere in the window it gets a challenge ACK. A peer that sends its SYN again
 gets the SYN-ACK again at once; another SYN in the window, with or without an
 ACK, is answered with a reset and ends the child (`embryonic_reset`).
 Random bytes come through `ip_output::install_random_hook(fill, ready, stir)`;
@@ -2757,6 +2760,12 @@ from the seeded pool, and `random_ready` whether that is seeded. The hash keys
 behind initial sequence numbers, SYN cookies, ephemeral ports, IP IDs and RPS are
 drawn once (`OnceKey`); one drawn before the pool is seeded is replaced when it
 is.
+The TSval of a segment is a clock of milliseconds plus an offset (`tcp::ts_offset`,
+`OptionsState::ts_offset`), the upper half of the hash whose lower half is in the
+initial sequence number (`secure_tcp_seq_and_ts_off`): two ends of a connection
+always have the same one, SYN cookies and TIME-WAIT included. It is taken off a
+TSecr before that is compared with the clock. `net.ipv4.tcp_timestamps` 1 stands for
+this, 2 for timestamps without the offset and 0 for none.
 With its SYN queue full a listener answers a SYN with a cookie and keeps
 nothing for it (`tcp::syncookies`, Linux `net/ipv4/syncookies.c`): the
 SYN-ACK's sequence number is a keyed hash over the namespace, both ends and
@@ -2799,7 +2808,9 @@ present one. Challenge
 ACKs, those for an in-window RST among them, and answers to segments that carry
 no data go out at most once per `net.ipv4.tcp_invalid_ratelimit` (500 ms) per
 connection, and challenge ACKs about `net.ipv4.tcp_challenge_ack_limit` (no
-limit) a second for the network namespace.
+limit) a second for the network namespace: from half the limit to one and a half
+times it, drawn for each second, in the arithmetic of a `u32` as in Linux, so that 0
+stands for a number of all of them.
 `tcp::tw` has what is left of a connection that is over for its socket
 (`tcp_time_wait`): one in TIME-WAIT, for a minute, and one in FIN-WAIT-2 whose socket is
 closed, for as long as below. It is found by its two ends and its device, answers
@@ -4132,6 +4143,21 @@ ACK for data that fills a gap, or part of one, is not delayed.
 `tcp::mib` counts these events per network namespace under Linux's names;
 `/proc/net/netstat` shows all of Linux's `TcpExt` columns, 0 where NARF
 counts nothing.
+
+`tcp::snmp` counts for the `Tcp` line of `/proc/net/snmp`, in `Tunables::mib` of the
+connection's namespace (`narf_lib::sysctl::tcp_mib`), so that a segment takes no lock
+for it. `AttemptFails` has opens that a reset, an error or a timeout ended
+(`tcp_done`) and requests of a listener that a reset or a new SYN did
+(`tcp_check_req`), not those whose SYN-ACK nobody answered nor sockets closed
+before their SYN was answered. `EstabResets` has connections that left ESTABLISHED or
+CLOSE-WAIT for CLOSED (`tcp_set_state`). `InSegs` has every segment, bad ones too,
+`InErrs` those with a wrong checksum or data offset and a SYN in ESTABLISHED,
+`OutSegs` every segment but repeated data and SYNs, a frame that a device cuts as
+the segments it makes, and `RetransSegs` the repeated ones, among them SYN-ACKs, which
+are in both. `CurrEstab` is counted when it is read. A connection within the host counts
+when it is opened or refused, and each end in `CurrEstab` while it is in ESTABLISHED or
+CLOSE-WAIT; its data moves without segments, and none are counted for it. What
+`tcp::tw` sends counts as the ACK or reset that it is (`tcp_v4_send_ack`).
 
 When the peer closes its window over data in flight, the retransmissions are
 its window probes: they back off, count as no timeout, and end the connection

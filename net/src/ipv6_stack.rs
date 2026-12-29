@@ -3090,10 +3090,8 @@ fn handle_tcp6(
     rx: crate::tcp::ip_fields::Arrived,
     csum_unnecessary: bool,
 ) -> bool {
-    if segment.len() < crate::pkt_tcp::TCP_HDR_MIN {
-        return true;
-    }
     if !csum_unnecessary && pseudo_checksum(src_ip, dst_ip, NEXT_HEADER_TCP, segment) != 0 {
+        crate::tcp::snmp::received_corrupt(net_ns_id, segment);
         return true;
     }
     crate::tcp::core::handle_segment6_from(net_ns_id, src_ip, dst_ip, segment, rx);

@@ -2234,7 +2234,8 @@ pub(crate) fn syn_acked(t: &mut Tcb, tsecr: Option<u32>) {
     // `tcp_try_undo_spurious_syn`: the timeout was for nothing if the peer
     // echoes our first SYN or SYN-ACK.
     let first = t.syn_tsval.map(|(first, _)| first);
-    let spurious = t.opts.timestamps_active && first.is_some() && tsecr == first;
+    let echoed = tsecr.map(|clock| t.opts.tsval(clock));
+    let spurious = t.opts.timestamps_active && first.is_some() && echoed == first;
     // `tcp_init_cwnd`, or one segment if more than one SYN was resent and a
     // timeout, not only the peer's repeated SYN, called for it.
     let timed_out = t.loss.undo_marker.is_some() && !spurious;

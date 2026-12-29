@@ -1159,6 +1159,7 @@ fn local_deliver_finish(
                 && crate::pkt_tcp::ipv4_pseudo_checksum(ip.src_ip, ip.dst_ip, payload) != 0
             {
                 rx_csum::TCP_CSUM_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                crate::tcp::snmp::received_corrupt(net_ns_id, payload);
                 return;
             }
             // The arrival device (`inet_iif`) for SO_BINDTODEVICE matching.

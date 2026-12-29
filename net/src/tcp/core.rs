@@ -55,6 +55,7 @@ use narf_capabilities::{Cap, Grant};
 use narf_lib::errno;
 use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, IrqSafeSpinLockGuard};
 use narf_lib::sysctl::tcp::{Namespace, Tunables};
+use narf_lib::sysctl::tcp_mib::TcpMib;
 use narf_memory::SockMemcg;
 
 use crate::iface;
@@ -93,6 +94,7 @@ use super::recovery::{
     XmitTimer,
 };
 use super::retransmit::{OutSeg, RttEstimator};
+use super::snmp;
 
 // ── RX→TX in-guest latency instrument (boot flag `rxtx_hist`) ───────────
 // Measures, per redis-style request/response, the cycles from a DATA segment
@@ -770,7 +772,7 @@ impl TxFrame {
 
 /// The sequence number of a TCP segment frame and where its payload lies:
 /// `(seq, payload offset, payload length)`.
-fn segment_span(frame: &[u8], v6: bool) -> Option<(u32, usize, usize)> {
+pub(super) fn segment_span(frame: &[u8], v6: bool) -> Option<(u32, usize, usize)> {
     let eth = crate::pkt::ETH_HDR_LEN;
     let (tcp, end) = if v6 {
         let plen = usize::from(u16::from_be_bytes([
@@ -793,21 +795,33 @@ fn segment_span(frame: &[u8], v6: bool) -> Option<(u32, usize, usize)> {
     (off <= end).then_some((seq, off, end - off))
 }
 
+/// What [`emit_tcb_frame_on`] is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sending {
+    /// A segment without data, or data without the TSQ charge.
+    Plain,
+    /// Data with the TSQ charge.
+    Charged,
+    /// Data that was sent before (`__tcp_retransmit_skb`).
+    Again,
+}
+
 fn emit_tcb_frame(
     arc: &Arc<IrqSafeSpinLock<Tcb>>,
     dev: &iface::NetIfaceSnapshot,
     frame: TxFrame,
     meta: crate::TxMeta,
 ) {
-    let _ = emit_tcb_frame_on(arc, dev, frame, meta, None, false);
+    let _ = emit_tcb_frame_on(arc, dev, frame, meta, None, Sending::Plain);
 }
 
 /// Emit one frame and report what the device did with it.
 ///
 /// With `queued` the frame is offered to that transmit queue through the
 /// driver's backpressure contract and may come back [`TxRefusal::Busy`]:
-/// nothing was transmitted and the caller must not account it as sent.
-/// `charge` attaches the connection's TSQ charge to an owned frame.
+/// nothing was transmitted and the caller must not account it as sent, nor is it
+/// in the counters of `/proc/net/snmp`: those are the caller's then.
+/// [`Sending::Charged`] attaches the connection's TSQ charge to an owned frame.
 /// Without `queued` the interface's ordinary hook is used: the driver takes
 /// the frame while it has descriptors and otherwise drops it, reported as
 /// [`TxRefusal::Dropped`]. A frame a netfilter rule discarded, the
@@ -818,11 +832,16 @@ fn emit_tcb_frame_on(
     mut frame: TxFrame,
     meta: crate::TxMeta,
     queued: Option<(&dyn crate::txq::TxBackpressure, &TxBinding)>,
-    charge: bool,
+    sending: Sending,
 ) -> Result<(), TxRefusal> {
+    let charge = sending == Sending::Charged;
     let iface_name = dev.name.as_str();
     let (net_ns_id, is_ipv6, priority, tstamp, unheard) = {
         let mut tcb = arc.lock();
+        if queued.is_none() {
+            let again = sending == Sending::Again;
+            snmp::sending(&tcb, frame.bytes(), meta.tso_mss, again);
+        }
         // The `SO_TIMESTAMPING` request of the key this segment holds.
         let tstamp = if tcb.tstamp.is_some() {
             let v6 = tcb.is_ipv6;
@@ -2464,6 +2483,7 @@ fn cookie_check(
     }
     let cookie = hdr.acknowledgement.wrapping_sub(1);
     let mss = flow.check(cookie, hdr.sequence.wrapping_sub(1));
+    let parsed = &mss.map_or(*parsed, |_| flow.on_clock(*parsed));
     let counter = match mss {
         Some(_) => Mib::SyncookiesRecv,
         None => Mib::SyncookiesFailed,
@@ -2512,7 +2532,9 @@ fn send_cookie_synack(child: &Arc<IrqSafeSpinLock<Tcb>>, flow: syncookies::Flow)
         t.iss = flow.init_sequence(t.irs, t.opts.peer_mss);
         // Nothing is open yet: a next hop that does not answer ends nothing.
         t.state = TcpState::Closed;
-        syncookies::init_timestamp(&t.opts, tsval_now())
+        t.opts.ts_offset = super::ts_offset::of(&t);
+        let clock = syncookies::init_timestamp(&t.opts, tsval_now());
+        t.opts.tsval(clock)
     };
     emit_syn(child, true, tsval);
 }
@@ -2614,6 +2636,7 @@ fn reset_and_remove_child(arc: &Arc<IrqSafeSpinLock<Tcb>>, expected_parent: Opti
     }
     {
         let mut t = arc.lock();
+        snmp::closed(&t);
         t.state = TcpState::Closed;
         t.drop_cause = Some(DropCause::PeerReset);
     }
@@ -2739,6 +2762,9 @@ pub fn remove_tcb(id: u32) {
         // already running finishes with its own reference.
         let timer = {
             let mut t = arc.lock();
+            if !t.removed {
+                snmp::closed(&t);
+            }
             t.removed = true;
             t.timer
         };
@@ -2831,6 +2857,7 @@ pub(super) fn abort_tcb(arc: &Arc<IrqSafeSpinLock<Tcb>>, err: i32, cause: DropCa
         let mut t = arc.lock();
         t.sk_err = err;
         t.drop_cause = Some(cause);
+        snmp::done(&t);
         t.state = TcpState::Closed;
         // A closed (orphaned) socket has no reader left to drain it.
         let unread = match t.orphan {
@@ -3125,6 +3152,22 @@ pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<TcbSnapshot> {
     }
     out.extend(tw::list4(net_ns_id));
     out
+}
+
+/// `TCP_MIB_CURRESTAB`: how many connections of a namespace are in ESTABLISHED or
+/// CLOSE-WAIT.
+pub fn established_in(net_ns_id: u64) -> usize {
+    let open = |tcb: &Arc<IrqSafeSpinLock<Tcb>>| {
+        let t = tcb.lock();
+        t.net_ns_id == net_ns_id && matches!(t.state, TcpState::Established | TcpState::CloseWait)
+    };
+    let mut count = 0;
+    for shard in TCB_TABLE.iter() {
+        if let Some(table) = shard.lock().as_ref() {
+            count += table.values().filter(|tcb| open(tcb)).count();
+        }
+    }
+    count
 }
 
 pub fn snapshot6_in(net_ns_id: u64) -> alloc::vec::Vec<Tcb6Snapshot> {
@@ -4010,7 +4053,8 @@ fn loopback_segment_passes(
         let ctl = narf_lib::sysctl::tcp::of(net_ns_id);
         let policy = SynOptionPolicy::from_sysctls(&ctl);
         let mss = u16::MAX - 40;
-        let options = encode_syn_options(mss, ctl.window_scale(), tsval_now(), 0, policy);
+        let tsval = tsval_now().wrapping_add(super::ts_offset::between(&ctl, net_ns_id, from, to));
+        let options = encode_syn_options(mss, ctl.window_scale(), tsval, 0, policy);
         (options, u16::MAX)
     } else {
         (Vec::new(), 0)
@@ -4112,7 +4156,10 @@ pub fn connect_unheard_in(
         install_tcb(tcb)
     };
     // The first SYN has met the hooks: it counts as sent, as in `send_syn`.
-    record_syn(&mut arc.lock(), FLAG_SYN);
+    let mut t = arc.lock();
+    t.ctl.mib.count(TcpMib::ActiveOpens);
+    t.ctl.mib.count(TcpMib::OutSegs);
+    record_syn(&mut t, FLAG_SYN);
     Ok(id)
 }
 
@@ -4143,22 +4190,32 @@ fn seq_scale(hash: u32) -> u32 {
     hash.wrapping_add((narf_scheduler::narf_time::monotonic_ns() >> 6) as u32)
 }
 
-/// `secure_tcp_seq(saddr, daddr, sport, dport)` (net/core/secure_seq.c):
-/// `siphash_3u32(saddr, daddr, sport << 16 | dport, net_secret)`, then
-/// `seq_scale`. Our side is `saddr`/`sport` for an active and a passive
-/// open alike (`tcp_v4_connect`, `tcp_v4_init_seq`). The namespace id is
-/// hashed too, standing in for Linux's per-netns secret.
+/// The initial sequence number of `secure_tcp_seq_and_ts_off(saddr, daddr,
+/// sport, dport)` (net/core/secure_seq.c): [`tcp_ends_hash`], then `seq_scale`.
 fn secure_tcp_seq(net_ns_id: u64, saddr: [u8; 4], daddr: [u8; 4], sport: u16, dport: u16) -> u32 {
+    seq_scale(tcp_ends_hash(net_ns_id, saddr, daddr, sport, dport) as u32)
+}
+
+/// `siphash_3u32(saddr, daddr, sport << 16 | dport, net_secret)`. Our side is
+/// `saddr`/`sport` for an active and a passive open alike (`tcp_v4_connect`,
+/// `tcp_v4_init_seq_and_ts_off`). The namespace id is hashed too, since the
+/// namespaces share one secret.
+pub(super) fn tcp_ends_hash(
+    net_ns_id: u64,
+    saddr: [u8; 4],
+    daddr: [u8; 4],
+    sport: u16,
+    dport: u16,
+) -> u64 {
     let ports = u64::from(sport) << 16 | u64::from(dport);
-    let hash = crate::ip_output::siphash24(
+    crate::ip_output::siphash24(
         &TCP_SEQ_KEY.get(),
         &[
             u64::from(u32::from_be_bytes(saddr)) | u64::from(u32::from_be_bytes(daddr)) << 32,
             ports | (net_ns_id & 0xFFFF_FFFF) << 32,
             net_ns_id >> 32,
         ],
-    );
-    seq_scale(hash as u32)
+    )
 }
 
 /// `secure_tcpv6_seq`: the same over the IPv6 4-tuple.
@@ -4169,8 +4226,19 @@ fn secure_tcpv6_seq(
     sport: u16,
     dport: u16,
 ) -> u32 {
+    seq_scale(tcpv6_ends_hash(net_ns_id, saddr, daddr, sport, dport) as u32)
+}
+
+/// [`tcp_ends_hash`] over the IPv6 4-tuple.
+pub(super) fn tcpv6_ends_hash(
+    net_ns_id: u64,
+    saddr: [u8; 16],
+    daddr: [u8; 16],
+    sport: u16,
+    dport: u16,
+) -> u64 {
     let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap_or([0; 8]));
-    let hash = crate::ip_output::siphash24(
+    crate::ip_output::siphash24(
         &TCP_SEQ_KEY.get(),
         &[
             word(&saddr[..8]),
@@ -4180,8 +4248,7 @@ fn secure_tcpv6_seq(
             u64::from(sport) << 16 | u64::from(dport),
             net_ns_id,
         ],
-    );
-    seq_scale(hash as u32)
+    )
 }
 
 // ── Public API: send / recv ─────────────────────────────────────────
@@ -4745,6 +4812,7 @@ pub fn close_linger(id: u32, zero_linger: bool) -> Result<(), ()> {
             // `remove_tcb` ends a listener by its state.
             let mut t = arc.lock();
             if t.state != TcpState::Listen {
+                snmp::closed(&t);
                 t.state = TcpState::Closed;
                 t.drop_cause = Some(DropCause::PeerReset);
             }
@@ -5683,7 +5751,15 @@ fn take_syn_options(t: &mut Tcb, parsed: &ParsedOptions) {
 /// The timestamp for a SYN or SYN-ACK about to be sent, noted for the check of
 /// its echo.
 fn syn_tsval(t: &mut Tcb) -> u32 {
-    let tsval = tsval_now();
+    let first = t.syn_tsval.is_none();
+    if first {
+        t.opts.ts_offset = super::ts_offset::of(t);
+    }
+    let mut tsval = t.opts.tsval(tsval_now());
+    if first && t.in_syn_queue && tsval == 0 {
+        // `tcp_synack_options`: the echo of 0 would be none.
+        tsval = u32::MAX;
+    }
     t.syn_tsval = Some((t.syn_tsval.map_or(tsval, |(first, _)| first), tsval));
     tsval
 }
@@ -5697,6 +5773,9 @@ fn send_syn(arc: &Arc<IrqSafeSpinLock<Tcb>>, ack_too: bool) -> bool {
     // route must end too.
     let tsval = {
         let mut t = arc.lock();
+        if !ack_too && t.retx_queue.is_empty() {
+            t.ctl.mib.count(TcpMib::ActiveOpens);
+        }
         record_syn(&mut t, syn_flags(ack_too));
         syn_tsval(&mut t)
     };
@@ -5825,7 +5904,7 @@ pub(super) fn send_ack(arc: &Arc<IrqSafeSpinLock<Tcb>>, extra_flags: u8) {
         frame,
         offload_meta(&iface, None, false),
         None,
-        false,
+        Sending::Plain,
     )
     .is_err();
     if refused && iface.tx_backpressure().is_some() {
@@ -5969,7 +6048,7 @@ fn send_data(
         frame,
         offload_meta(&egress.dev, tso, more),
         None,
-        false,
+        Sending::Plain,
     );
     if sent.is_err() {
         return false;
@@ -6071,6 +6150,8 @@ fn rcv_rtt_measure_ts(t: &mut Tcb, tsecr: u32, segment_len: usize) {
     );
 }
 
+/// `tcp_clock_ts`: the clock of the timestamps, before
+/// [`OptionsState::ts_offset`] is added.
 pub(crate) fn tsval_now() -> u32 {
     // 1 ms resolution, wrapping at 32 bits.
     (narf_scheduler::narf_time::monotonic_ns() / 1_000_000) as u32
@@ -6496,15 +6577,8 @@ fn fire_retransmit(
                 iface.offloads.tx_checksum,
                 0,
             );
-            let sent = emit_tcb_frame_on(
-                arc,
-                &iface,
-                frame,
-                offload_meta(&iface, None, false),
-                None,
-                false,
-            )
-            .is_ok();
+            let meta = offload_meta(&iface, None, false);
+            let sent = emit_tcb_frame_on(arc, &iface, frame, meta, None, Sending::Again).is_ok();
             (sent, !sent && iface.tx_backpressure().is_some())
         }
     };
@@ -6594,7 +6668,7 @@ pub(super) fn send_probe(arc: &Arc<IrqSafeSpinLock<Tcb>>, counter: Mib) -> bool 
         frame,
         offload_meta(&iface, None, false),
         None,
-        false,
+        Sending::Plain,
     )
     .is_err();
     refused && iface.tx_backpressure().is_some()
@@ -7231,13 +7305,17 @@ fn send_data_queued(
         urgent_ptr,
     );
     let bind = tx_binding(arc, egress.dev.uid, driver, frame.bytes());
+    let sending = match payload.is_empty() {
+        true => Sending::Plain,
+        false => Sending::Charged,
+    };
     let result = emit_tcb_frame_on(
         arc,
         &egress.dev,
         frame,
         offload_meta(&egress.dev, tso, false),
         bind.as_ref().map(|bind| (driver, bind)),
-        !payload.is_empty(),
+        sending,
     );
     let mut t = arc.lock();
     if result == Err(TxRefusal::Busy) {
@@ -7247,6 +7325,11 @@ fn send_data_queued(
         t.sack_book.put_back(dsack);
         delack::not_sent(&mut t, owed);
         return result;
+    }
+    if bind.is_some() {
+        t.ctl
+            .mib
+            .add(TcpMib::OutSegs, snmp::segments(payload.len(), tso));
     }
     // Taken or dropped, the device does not keep the connection waiting.
     t.tx_wait_since_cycles = 0;
@@ -7335,9 +7418,8 @@ pub fn handle_segment_from(
     rx: Arrived,
 ) {
     let dif = rx.dif;
-    let (hdr, _hdr_len) = match TcpHeader::decode(segment) {
-        Ok(t) => t,
-        Err(_) => return,
+    let Some(hdr) = snmp::received(net_ns_id, segment) else {
+        return;
     };
     // Find a connected-TCB match first (O(1) sharded 4-tuple index, no
     // global lock); on miss, look further.
@@ -7420,9 +7502,8 @@ pub fn handle_segment6_from(
     rx: Arrived,
 ) {
     let dif = rx.dif;
-    let (hdr, _) = match TcpHeader::decode(segment) {
-        Ok(header) => header,
-        Err(_) => return,
+    let Some(hdr) = snmp::received(net_ns_id, segment) else {
+        return;
     };
     let key = (net_ns_id, src, hdr.src_port, dst, hdr.dst_port);
     if let Some(arc) = conn_index6_on(key, dif) {
@@ -7559,6 +7640,7 @@ pub(super) fn send_reply6(way: &Way, src: [u8; 16], dst: [u8; 16], hdr: &TcpHead
     let Some(iface) = iface::lookup_in(net_ns_id, &iface_name) else {
         return;
     };
+    let flags = reply.flags;
     let mut frame = build_frame6(
         iface.mac,
         [0; 6],
@@ -7578,6 +7660,7 @@ pub(super) fn send_reply6(way: &Way, src: [u8; 16], dst: [u8; 16], hdr: &TcpHead
     );
     let fields = (way.tos, way.flow_label);
     ip_fields::stamp_answer(net_ns_id, fields, &mut frame[ETH_HDR_LEN..]);
+    snmp::replied(net_ns_id, flags);
     if !crate::netfilter::ipv6_passes(
         net_ns_id,
         &crate::netfilter::HOOKS_OUT,
@@ -7646,6 +7729,7 @@ pub(super) fn send_reply(way: &Way, src: [u8; 4], dst: [u8; 4], hdr: &TcpHeader,
         return;
     };
     let known = crate::arp_cache::lookup(&iface.name, nexthop);
+    let flags = reply.flags;
     let mut frame = build_frame(
         iface.mac,
         known.unwrap_or([0; 6]),
@@ -7663,6 +7747,7 @@ pub(super) fn send_reply(way: &Way, src: [u8; 4], dst: [u8; 4], hdr: &TcpHeader,
         0,
     );
     ip_fields::stamp_answer(way.net_ns_id, (way.tos, 0), &mut frame[ETH_HDR_LEN..]);
+    snmp::replied(way.net_ns_id, flags);
     if crate::tcp_stack::nf_tx_filter_in(
         way.net_ns_id,
         &iface.name,
@@ -8181,7 +8266,7 @@ fn process_in_state(
     } else {
         &[][..]
     };
-    let parsed = ParsedOptions::parse(opts_raw);
+    let mut parsed = ParsedOptions::parse(opts_raw);
 
     // ── RST handling (RFC 9293 §3.10.7.3) ──
     if hdr.flags & FLAG_RST != 0 {
@@ -8212,6 +8297,7 @@ fn process_in_state(
                 return;
             }
             ReqCheck::Ack => Incoming::Ack(Mib::AckSkippedSynRecv),
+            ReqCheck::Challenge => Incoming::Challenge,
             ReqCheck::RepeatedSyn => {
                 drop(t);
                 answer_repeated_syn(arc);
@@ -8237,7 +8323,15 @@ fn process_in_state(
         }
     }
 
-    let state = arc.lock().state;
+    let state = {
+        let t = arc.lock();
+        // "rcv_tsecr -= tp->tsoffset": from here on the echo is a time on our
+        // clock.
+        if let Some((_, tsecr)) = &mut parsed.timestamps {
+            *tsecr = t.opts.echoed_clock(*tsecr);
+        }
+        t.state
+    };
     match state {
         TcpState::SynSent => handle_in_syn_sent(arc, hdr, &parsed, payload),
         TcpState::SynReceived => handle_in_syn_received(arc, hdr, &parsed, payload),
@@ -8355,6 +8449,10 @@ fn validate_incoming(
 
 /// `syn_challenge` in `tcp_validate_incoming`.
 fn syn_challenge(t: &Tcb) -> Incoming {
+    if t.state == TcpState::Established {
+        // `syn_inerr`, which `tcp_rcv_established` alone asks for.
+        t.ctl.mib.count(TcpMib::InErrs);
+    }
     mib::count(t, Mib::SynChallenge, 1);
     Incoming::Challenge
 }
@@ -8508,6 +8606,9 @@ enum ReqCheck {
     /// It lies outside the window the SYN-ACK advertised: answer with an ACK
     /// and drop it.
     Ack,
+    /// A reset in the window that is not at exactly the number expected next:
+    /// drop it and answer with a challenge ACK (`tcp_reqsk_send_challenge_ack`).
+    Challenge,
     /// The peer sent its SYN again: repeat the SYN-ACK.
     RepeatedSyn,
     /// Another SYN in the window: the peer has begun anew. Answer with a reset
@@ -8519,9 +8620,10 @@ enum ReqCheck {
 /// for a listener's half-open child must pass before it can complete, reset
 /// or otherwise change it. Shared by IPv4 and IPv6. Only the exact
 /// acknowledgement of our SYN-ACK (`snt_isn + 1`) passes; a segment with no
-/// ACK flag is left to [`handle_in_syn_received`], which ignores it. The
-/// caller never answers a RST, whatever the verdict. `timestamps` are the
-/// segment's `(TSval, TSecr)`.
+/// ACK flag is left to [`handle_in_syn_received`], which ignores it. A RST
+/// passes with any acknowledgement number, but only at exactly `rcv_nxt`, and
+/// the caller answers one for no verdict but [`ReqCheck::Challenge`].
+/// `timestamps` are the segment's `(TSval, TSecr)`, as the peer sent them.
 fn check_req(
     t: &Tcb,
     hdr: &TcpHeader,
@@ -8539,7 +8641,7 @@ fn check_req(
     if flags == FLAG_SYN && hdr.sequence == t.irs && !paws {
         return ReqCheck::RepeatedSyn;
     }
-    if hdr.flags & FLAG_ACK != 0 && hdr.acknowledgement != t.iss.wrapping_add(1) {
+    if flags & (FLAG_ACK | FLAG_RST) == FLAG_ACK && hdr.acknowledgement != t.iss.wrapping_add(1) {
         return ReqCheck::Reset;
     }
     // `tcp_in_window` against the window field of the SYN-ACK
@@ -8564,6 +8666,10 @@ fn check_req(
         || (seq == win_end && seq == end_seq);
     if !in_window {
         return ReqCheck::Ack;
+    }
+    // RFC 9293 §3.10.7.4, RFC 5961 §3.2.
+    if rst && seq != t.rcv_nxt {
+        return ReqCheck::Challenge;
     }
     // "Fourth, check the SYN bit". One at the peer's first number is the SYN
     // we have; what follows it is new.
@@ -8613,6 +8719,7 @@ fn embryonic_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload_len
         }
         // From here on no other segment can complete the handshake.
         t.state = TcpState::Closed;
+        t.ctl.mib.count(TcpMib::AttemptFails);
         mib::count(&t, Mib::EmbryonicRsts, 1);
     }
     if hdr.flags & FLAG_ACK != 0 {
@@ -8626,7 +8733,8 @@ fn embryonic_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>, hdr: &TcpHeader, payload_len
 
 /// The head of `tcp_rcv_synsent_state_process`: whether a segment with an ACK
 /// answers our SYN. It acknowledges exactly that, since nothing else is
-/// outstanding, and echoes (`tsecr`) a timestamp one of our SYNs carried.
+/// outstanding, and echoes a timestamp that one of our SYNs carried, the one of
+/// `tsecr` on our clock.
 fn answers_our_syn(t: &mut Tcb, hdr: &TcpHeader, tsecr: Option<u32>) -> bool {
     if hdr.acknowledgement != t.iss.wrapping_add(1) {
         // The peer still holds an earlier connection, which our reset ends.
@@ -8635,7 +8743,7 @@ fn answers_our_syn(t: &mut Tcb, hdr: &TcpHeader, tsecr: Option<u32>) -> bool {
     }
     let (_, ts_ok, _) = t.ctl.options();
     if let (true, Some(echo), Some((first, _))) = (ts_ok, tsecr, t.syn_tsval) {
-        if echo != 0 && !between(echo, first, tsval_now()) {
+        if echo != 0 && !between(t.opts.tsval(echo), first, t.opts.tsval(tsval_now())) {
             mib::count(t, Mib::PawsActive, 1);
             return false;
         }
@@ -8655,12 +8763,18 @@ fn handle_rst(
     }
     // A half-open child of a listener takes a reset only from a segment
     // `tcp_check_req` accepts.
-    if check_req(&t, hdr, payload_len, timestamps) != ReqCheck::Pass {
-        return;
+    match check_req(&t, hdr, payload_len, timestamps) {
+        ReqCheck::Pass => {}
+        ReqCheck::Challenge => {
+            drop(t);
+            send_challenge_ack(arc);
+            return;
+        }
+        _ => return,
     }
     // SYN-SENT (RFC 9293 §3.10.7.3, `tcp_rcv_synsent_state_process`): a
     // reset counts only when it acknowledges our SYN.
-    let tsecr = timestamps.map(|(_, tsecr)| tsecr);
+    let tsecr = timestamps.map(|(_, tsecr)| t.opts.echoed_clock(tsecr));
     if t.state == TcpState::SynSent
         && (hdr.flags & FLAG_ACK == 0 || !answers_our_syn(&mut t, hdr, tsecr))
     {
@@ -8707,6 +8821,7 @@ fn handle_rst(
         _ => errno::ECONNRESET,
     } as i32;
     if t.in_syn_queue {
+        t.ctl.mib.count(TcpMib::AttemptFails);
         mib::count(&t, Mib::EmbryonicRsts, 1);
     }
     drop(t);
@@ -8859,6 +8974,10 @@ fn handle_in_syn_received(
         t.snd_wl2 = hdr.acknowledgement;
         t.send_buf.unacked_head_seq = t.snd_una;
         t.state = TcpState::Established;
+        if t.parent_listener.is_some() {
+            // `tcp_create_openreq_child`.
+            t.ctl.mib.count(TcpMib::PassiveOpens);
+        }
         let tsval = parsed.timestamps.map(|(tsval, _)| tsval);
         if let Some(tsval) = tsval.filter(|_| seq_leq(hdr.sequence, t.rcv_nxt)) {
             let now = narf_scheduler::narf_time::now_cycles();
@@ -9497,15 +9616,8 @@ fn resend_segment(arc: &Arc<IrqSafeSpinLock<Tcb>>, tail: Option<u32>) -> bool {
             iface.offloads.tx_checksum,
             0,
         );
-        emit_tcb_frame_on(
-            arc,
-            &iface,
-            frame,
-            offload_meta(&iface, None, false),
-            None,
-            false,
-        )
-        .is_ok()
+        let meta = offload_meta(&iface, None, false);
+        emit_tcb_frame_on(arc, &iface, frame, meta, None, Sending::Again).is_ok()
     });
     if !sent {
         recovery::retransmit_refused(&mut arc.lock(), seq, end, probe);

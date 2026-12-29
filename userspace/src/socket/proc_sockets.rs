@@ -188,6 +188,17 @@ pub fn tcp4_loopback_snapshot_in(namespace: u64) -> Vec<TcbSnapshot> {
         .collect()
 }
 
+/// How many ends of connections within the host are in ESTABLISHED or CLOSE-WAIT in a
+/// namespace, for `CurrEstab` in `/proc/net/snmp`.
+pub fn tcp_established_within_host(namespace: u64) -> usize {
+    [AF_INET, AF_INET6]
+        .into_iter()
+        .flat_map(|family| sockets_in(family, namespace, Some(SOCK_STREAM), None))
+        .filter_map(|socket| tcp_diag::listed(&socket))
+        .filter(|row| tcp_diag::is_open(row.state))
+        .count()
+}
+
 /// IPv6 counterpart of [`tcp4_loopback_snapshot_in`].
 pub fn tcp6_loopback_snapshot_in(namespace: u64) -> Vec<Tcb6Snapshot> {
     sockets_in(AF_INET6, namespace, Some(SOCK_STREAM), None)

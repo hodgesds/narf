@@ -107,6 +107,7 @@ pub use packet::{AF_PACKET, SOCK_PACKET, SOL_PACKET};
 pub use pfkey::{AF_KEY, PF_KEY_V2};
 pub use proc_sockets::{
     raw4_snapshot_in, raw6_snapshot_in, tcp4_loopback_snapshot_in, tcp6_loopback_snapshot_in,
+    tcp_established_within_host,
 };
 pub(crate) use recv_ctl::push_ip6_cmsgs;
 pub(crate) use scm::{collect_if_needed, note_close, ScmRightsFile};

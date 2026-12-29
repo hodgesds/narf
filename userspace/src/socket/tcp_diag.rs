@@ -34,6 +34,11 @@ pub(super) fn state_of(rx: &RingBuf, tx: &RingBuf) -> u8 {
     }
 }
 
+/// Whether an end in `state` is one of those that `CurrEstab` counts (`tcp_set_state`).
+pub(super) fn is_open(state: u8) -> bool {
+    matches!(state, ESTABLISHED | CLOSE_WAIT)
+}
+
 /// An IPv4 address where `inet_diag_sockid` has it.
 fn widen(addr: u32) -> [u8; 16] {
     let mut wide = [0; 16];

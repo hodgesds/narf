@@ -36,6 +36,8 @@
 //! - `fin_wait` — what follows our FIN, with a socket or without.
 //! - `peer_fin` — the peer's FIN, in its turn or before some of the data.
 //! - [`tw`] — connections in TIME-WAIT, and in FIN-WAIT-2 without a socket.
+//! - `snmp` — where the counters of the `Tcp` line of `/proc/net/snmp` count.
+//! - `ts_offset` — what each pair of ends adds to the timestamp clock.
 //! - `syncookies` — stateless answers of a listener whose SYN queue is full.
 //! - `tunables` — what a connection takes from the sysctls of its namespace.
 //! - [`core`] — TCB struct, the per-segment arrival processor, the
@@ -74,9 +76,11 @@ pub mod rate;
 pub mod recovery;
 pub mod retransmit;
 pub mod sack;
+pub(crate) mod snmp;
 pub mod socket_buf;
 pub mod state_machine;
 mod syncookies;
+mod ts_offset;
 pub mod tstamp;
 mod tunables;
 pub mod tw;

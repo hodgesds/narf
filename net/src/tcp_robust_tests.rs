@@ -51,6 +51,8 @@ mod dual_stack;
 mod ip_fields;
 mod keepalive;
 mod peer_fin;
+mod snmp;
+mod ts_offset;
 mod tw_socks;
 mod window;
 
@@ -882,8 +884,8 @@ fn frame_seq_ack(f: &[u8]) -> (u32, u32) {
 /// `tcp_check_req`: a half-open child completes only on the acknowledgement
 /// of our initial sequence number plus one. Any other number is reset with
 /// `<SEQ=SEG.ACK><CTL=RST>`, a segment outside the advertised window gets an
-/// ACK, a RST failing either check is ignored, and after all of them the
-/// real peer still completes the handshake, timestamps included.
+/// ACK, a RST there is ignored, and after all of them the real peer still
+/// completes the handshake, timestamps included.
 fn smoke_half_open_child_takes_only_the_exact_ack() -> TestResult {
     const IFACE: &str = "tcp-rob-ack";
     const PORT: u16 = 7_798;
@@ -941,11 +943,11 @@ fn smoke_half_open_child_takes_only_the_exact_ack() -> TestResult {
         return TestResult::Fail("an out-of-window segment was not answered with our ACK");
     }
 
-    // Resets that fail either check.
+    // Resets outside the window.
     inject(Seg {
         flags: FLAG_RST | FLAG_ACK,
-        ack: iss,
-        ..syn(local, PORT, peer, 45_100, 101)
+        ack: iss.wrapping_add(1),
+        ..syn(local, PORT, peer, 45_100, 99)
     });
     inject(Seg {
         flags: FLAG_RST,
@@ -1063,6 +1065,87 @@ fn smoke_half_open_child_reset_by_its_peer() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("net/tcp/robust", smoke_half_open_child_reset_by_its_peer);
+
+/// `tcp_check_req`: a reset in the window of a half-open child, but not at exactly
+/// the sequence number we acknowledged, is answered with a challenge ACK, with data
+/// or without, once per `tcp_invalid_ratelimit`, and changes nothing. At exactly that
+/// number it ends the child whatever it acknowledges, and is not answered.
+fn smoke_half_open_child_challenges_an_inexact_reset() -> TestResult {
+    const IFACE: &str = "tcp-rob-ackrst2";
+    const PORT: u16 = 7_809;
+    let local = [10, 0, 148, 1];
+    let peer = reset(IFACE, local);
+    let result = (|| -> Result<(), &'static str> {
+        let listener = listen(local, PORT, 4).map_err(|()| "setup: listen failed")?;
+        // The flags and numbers of what comes back for one segment.
+        let exchange = |seq, ack, flags, payload| {
+            let _ = drain();
+            inject(Seg {
+                flags,
+                ack,
+                payload,
+                ..syn(local, PORT, peer, 45_102, seq)
+            });
+            let frames = drain();
+            let answers = tcp_frames(&frames);
+            let answers = answers.iter().map(|f| (frame_flags(f), frame_seq_ack(f)));
+            answers.collect::<Vec<_>>()
+        };
+        let none: &[u8] = &[];
+        let [(_, (iss, 101))] = exchange(100, 0, FLAG_SYN, none)[..] else {
+            return Err("setup: expected one SYN-ACK");
+        };
+        let child = tcp_core::snapshot()
+            .iter()
+            .find(|t| t.remote_port == 45_102)
+            .map(|t| t.id)
+            .ok_or("setup: no half-open child")?;
+        let queued = || __with_tcb(listener, |t| t.syn_queue_len);
+        let stats = [Mib::ChallengeAck, Mib::AckSkippedChallenge];
+        let challenge = (FLAG_ACK, (iss.wrapping_add(1), 101));
+        for (seq, ack, flags, payload) in [
+            (102, 0, FLAG_RST, none),
+            (10_101, iss.wrapping_add(1), FLAG_RST | FLAG_ACK, none),
+            // Its number is before the window, its data reaches into it.
+            (99, 0, FLAG_RST, b"data".as_slice()),
+        ] {
+            let _ = __with_tcb_mut(child, |t| t.last_oow_ack_cycles = 0);
+            let mut answers = Vec::new();
+            let counts = counted(stats, || {
+                answers = exchange(seq, ack, flags, payload);
+                answers.extend(exchange(seq, ack, flags, payload));
+            });
+            if answers != [challenge] || counts != [1, 1] {
+                return Err("an inexact reset did not get one challenge ACK in a while");
+            }
+            if queued() != Some(1) {
+                return Err("an inexact reset ended the half-open child");
+            }
+        }
+        let mut answers = Vec::new();
+        let counts = counted([Mib::EmbryonicRsts, Mib::ChallengeAck], || {
+            answers = exchange(101, iss.wrapping_add(77), FLAG_RST | FLAG_ACK, none);
+        });
+        if queued() != Some(0) || counts != [1, 0] {
+            return Err("a reset at the exact number did not end the half-open child");
+        }
+        if !answers.is_empty() {
+            return Err("a reset that ended the half-open child was answered");
+        }
+        Ok(())
+    })();
+    tcp_core::__reset_for_test();
+    let _ = drain();
+    iface::unregister(IFACE);
+    match result {
+        Ok(()) => TestResult::Pass,
+        Err(why) => TestResult::Fail(why),
+    }
+}
+kernel_test_in!(
+    "net/tcp/robust",
+    smoke_half_open_child_challenges_an_inexact_reset
+);
 
 /// RFC 9293 §3.10.7.3 (`tcp_rcv_synsent_state_process`): while connecting,
 /// an acknowledgement of anything but our SYN is reset and changes nothing;

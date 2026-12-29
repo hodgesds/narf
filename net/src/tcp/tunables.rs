@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/tcp.c (tcp_init_sock), include/net/tcp.h
 // (keepalive_time_when, tcp_fin_time, tcp_notsent_lowat), net/ipv4/tcp_input.c
-// (tcp_send_challenge_ack, tcp_init_buffer_space) of v6.17.
+// (tcp_send_challenge_ack, tcp_init_buffer_space) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! What a connection takes from the sysctls of its network namespace
@@ -121,27 +121,79 @@ pub(super) fn fin_time_ns(t: &Tcb) -> Option<u64> {
     Some(own.max(t.rtt.current_rto() / 2 * 7))
 }
 
+/// `get_random_u32_inclusive(half, ack_limit + half - 1)` in `tcp_challenge_ack_allowed`:
+/// the least that a second may have with `tcp_challenge_ack_limit` as the `u32` that it
+/// is there, and how many numbers from there on are drawn from, 0 for all. The sums
+/// wrap, so that 0 and numbers below it leave next to no limit.
+fn challenge_acks(limit: u32) -> (u32, u32) {
+    (limit.wrapping_add(1) >> 1, limit)
+}
+
 /// Take one of the challenge ACKs that a namespace may send in this second
 /// (`net.ipv4.tcp_challenge_ack_limit`). How many these are varies around the limit
 /// from second to second, so that nobody can tell from it how many were sent.
 pub(super) fn challenge_ack_allowed(ctl: &Tunables) -> bool {
-    let limit = ctl.challenge_ack_limit.int();
-    if limit == i32::MAX {
+    let limit = ctl.challenge_ack_limit.unsigned();
+    if limit == i32::MAX as u32 {
         return true;
     }
     let second = narf_time::monotonic_ns() / SECOND_NS;
     if ctl.challenge_second.swap(second, Ordering::Relaxed) != second {
-        // `get_random_u32_inclusive(half, ack_limit + half - 1)`. As in Linux the sum
-        // wraps for a limit that is not above 0, which leaves nearly no limit.
-        let half = (limit.wrapping_add(1) >> 1) as u32;
-        let more = match limit as u32 {
+        let (least, span) = challenge_acks(limit);
+        let more = match span {
             0 => get_random_u32(),
-            span => get_random_u32_below(span),
+            _ => get_random_u32_below(span),
         };
         ctl.challenge_count
-            .store(half.wrapping_add(more), Ordering::Relaxed);
+            .store(least.wrapping_add(more), Ordering::Relaxed);
     }
     let left = &ctl.challenge_count;
     left.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
         .is_ok()
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod tests {
+    use narf_kernel_test::{kernel_test_in, kt_assert, kt_assert_eq, TestResult};
+    use narf_lib::sysctl::tcp;
+
+    use super::*;
+
+    /// `tcp_challenge_ack_allowed` of v7.4, whose `ack_limit` is a `u32`: the range for
+    /// limits above, at and below 0, and with 0 a number of all of them.
+    fn a_second_has_the_challenge_acks_of_its_limit() -> TestResult {
+        for (limit, range) in [
+            (1, (1, 1)),
+            (1000, (500, 1000)),
+            (0, (0, 0)),
+            (-1, (0, u32::MAX)),
+            (-5, (0x7fff_fffe, 0xffff_fffb)),
+            (i32::MIN, (0x4000_0000, 0x8000_0000)),
+        ] {
+            kt_assert_eq!(challenge_acks(limit as u32), range);
+        }
+        // Not a namespace that is there: these are its own values, and nobody else's.
+        let ctl = tcp::of(0x6368_6c67);
+        let second = || {
+            ctl.challenge_second.store(u64::MAX, Ordering::Relaxed);
+            let allowed = challenge_ack_allowed(&ctl);
+            (allowed, ctl.challenge_count.load(Ordering::Relaxed))
+        };
+        ctl.challenge_ack_limit.set(0);
+        // Four numbers below 65536 in a row come once in 2^64 times.
+        let drawn = [second(), second(), second(), second()];
+        kt_assert!(
+            drawn
+                .iter()
+                .any(|&(allowed, left)| allowed && left >= 65_535),
+            "a limit of 0 does not draw a number"
+        );
+        ctl.challenge_ack_limit.set(1);
+        kt_assert_eq!(second(), (true, 0));
+        TestResult::Pass
+    }
+    kernel_test_in!(
+        "net/tcp/tunables",
+        a_second_has_the_challenge_acks_of_its_limit
+    );
 }

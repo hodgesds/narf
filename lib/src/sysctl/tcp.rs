@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: include/net/netns/ipv4.h, net/ipv4/tcp_ipv4.c
 // (tcp_sk_init, tcp_set_hashinfo), net/ipv4/tcp.c (tcp_init),
-// net/core/net_namespace.c (preinit_net_sysctl) of v6.17.
+// net/core/net_namespace.c (preinit_net_sysctl) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! `net.ipv4.tcp_*` and `net.core.somaxconn`, of which each network namespace has its
@@ -18,6 +18,7 @@ use alloc::string::String;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
+use super::tcp_mib::TcpCounters;
 use crate::sync::SharedRegistryLock;
 use crate::tcb_arena::TcbArc;
 
@@ -139,6 +140,8 @@ macro_rules! tunables {
             /// sent in it.
             pub challenge_second: AtomicU64,
             pub challenge_count: AtomicU32,
+            /// What `/proc/net/snmp` says of TCP.
+            pub mib: TcpCounters,
         }
 
         impl Tunables {
@@ -150,6 +153,7 @@ macro_rules! tunables {
                     wmem: [Value::new(4096), Value::new(16_384), Value::new(4 << 20)],
                     challenge_second: AtomicU64::new(u64::MAX),
                     challenge_count: AtomicU32::new(0),
+                    mib: TcpCounters::new(),
                 }
             }
 
@@ -184,8 +188,8 @@ tunables! {
     /// second, `INT_MAX` for no limit.
     challenge_ack_limit = i32::MAX as i64;
     /// `tcp_window_scaling`, `tcp_timestamps` and `tcp_sack`: whether the option is
-    /// offered in a SYN, and taken from one. 2 for the timestamps, "without the
-    /// random offset", is the same as 1: there is no such offset.
+    /// offered in a SYN, and taken from one. With 1 for the timestamps, those of each
+    /// connection are ahead of the clock by an offset of its own; 2 leaves it out.
     window_scaling = 1;
     timestamps = 1;
     sack = 1;

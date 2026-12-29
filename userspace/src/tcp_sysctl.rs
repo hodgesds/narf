@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/sysctl_net_ipv4.c (ipv4_net_table,
 // ipv4_sysctl_init_net), net/core/sysctl_net_core.c (netns_core_table),
-// kernel/sysctl.c (proc_get_long) of v6.17.
+// kernel/sysctl.c (proc_get_long) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! `/proc/sys/net/ipv4/tcp_*` and `/proc/sys/net/core/somaxconn`, which each network
@@ -103,14 +103,14 @@ fn show_sizes(ns: u64, of_file: Sizes) -> String {
     format!("{least}\t{first}\t{most}\n")
 }
 
-/// `proc_dointvec_minmax` with three numbers, from 1. A write may give the first of
-/// them alone, and those before one that is refused stay.
-fn store_sizes(ns: u64, text: &str, of_file: Sizes) -> Result<(), FsError> {
+/// `proc_dointvec_minmax` with three numbers, from `least`. A write may give the first
+/// of them alone, and those before one that is refused stay.
+fn store_sizes(ns: u64, text: &str, least: i64, of_file: Sizes) -> Result<(), FsError> {
     let own = of(ns);
     let mut rest = text;
     for size in of_file(&own) {
         let (value, after) = number(rest).ok_or(FsError::InvalidData)?;
-        if !(1..=INT_MAX).contains(&value) {
+        if !(least..=INT_MAX).contains(&value) {
             return Err(FsError::InvalidData);
         }
         size.set(value);
@@ -151,10 +151,8 @@ pub(crate) fn install() {
         "ipv4/tcp_max_tw_buckets", max_tw_buckets, INT_MIN, INT_MAX;
         "ipv4/tcp_challenge_ack_limit", challenge_ack_limit, INT_MIN, INT_MAX;
         "ipv4/tcp_limit_output_bytes", limit_output_bytes, INT_MIN, INT_MAX;
-        "ipv4/tcp_reordering", reordering, INT_MIN, INT_MAX;
         "ipv4/tcp_base_mss", base_mss, INT_MIN, INT_MAX;
         "ipv4/tcp_probe_threshold", probe_threshold, INT_MIN, INT_MAX;
-        "ipv4/tcp_max_reordering", max_reordering, INT_MIN, INT_MAX;
         // `proc_dointvec_ms_jiffies`.
         "ipv4/tcp_invalid_ratelimit", invalid_ratelimit, 0, INT_MAX;
         // `proc_dointvec_jiffies`.
@@ -194,7 +192,8 @@ pub(crate) fn install() {
         // `MAX_TCP_SYNCNT`.
         "ipv4/tcp_syn_retries", syn_retries, 1, 127;
         "ipv4/tcp_syn_linear_timeouts", syn_linear_timeouts, 0, 127;
-        "ipv4/tcp_ecn", ecn, 0, 2;
+        // `tcp_ecn_mode_max`: 3 to 5 are those of Accurate ECN.
+        "ipv4/tcp_ecn", ecn, 0, 5;
         "ipv4/tcp_fwmark_accept", fwmark_accept, 0, U8_MAX;
         "ipv4/tcp_shrink_window", shrink_window, 0, 1;
         "ipv4/tcp_workaround_signed_windows", workaround_signed_windows, 0, U8_MAX;
@@ -211,6 +210,7 @@ pub(crate) fn install() {
         "ipv4/tcp_pacing_ss_ratio", pacing_ss_ratio, 0, 1000;
         "ipv4/tcp_pacing_ca_ratio", pacing_ca_ratio, 0, 1000;
         "ipv4/tcp_min_rtt_wlen", min_rtt_wlen, 0, 24 * 60 * 60;
+        "ipv4/tcp_max_reordering", max_reordering, 1, INT_MAX;
         "ipv4/tcp_rto_min_us", rto_min_us, 1, INT_MAX;
         "ipv4/tcp_rto_max_ms", rto_max_ms, 1000, 120_000;
         // `proc_douintvec`, `proc_douintvec_minmax`.
@@ -235,16 +235,28 @@ pub(crate) fn install() {
     }
     .register();
     NetSysctl {
+        path: "net/ipv4/tcp_reordering",
+        read: |ns| show(ns, |own| &own.reordering),
+        // `extra2` is the namespace's own `tcp_max_reordering`.
+        write: |ns, text| {
+            let most = of(ns).max_reordering.get();
+            store(ns, text, 1, most, |own| &own.reordering)
+        },
+        append: None,
+    }
+    .register();
+    NetSysctl {
         path: "net/ipv4/tcp_rmem",
         read: |ns| show_sizes(ns, |own| &own.rmem),
-        write: |ns, text| store_sizes(ns, text, |own| &own.rmem),
+        // `tcp_min_rcvbuf`.
+        write: |ns, text| store_sizes(ns, text, 4096, |own| &own.rmem),
         append: None,
     }
     .register();
     NetSysctl {
         path: "net/ipv4/tcp_wmem",
         read: |ns| show_sizes(ns, |own| &own.wmem),
-        write: |ns, text| store_sizes(ns, text, |own| &own.wmem),
+        write: |ns, text| store_sizes(ns, text, 1, |own| &own.wmem),
         append: None,
     }
     .register();

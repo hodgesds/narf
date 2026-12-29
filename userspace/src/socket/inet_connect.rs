@@ -12,6 +12,7 @@
 
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use narf_lib::sysctl::tcp_mib::TcpMib;
 use narf_net::tcp_stack::{self, ConnectOptions};
 
 use super::inet_listen::{listener4, listener6, Arriving};
@@ -303,6 +304,11 @@ impl SocketFile {
                 return result;
             }
         }
+        // `tcp_connect`, `tcp_v4_send_reset`, `tcp_reset`.
+        let ctl = self.tcp_sysctls();
+        ctl.mib.count(TcpMib::ActiveOpens);
+        ctl.mib.count(TcpMib::OutRsts);
+        ctl.mib.count(TcpMib::AttemptFails);
         SocketOpResult::Err(SockError::ConnectionRefused)
     }
 
@@ -359,6 +365,10 @@ impl SocketFile {
             // The connection owns its local port until the socket is released
             // (`inet_put_port` from `tcp_close`); see `Drop`.
             *state = self.joined_to(a_to_b, b_to_a, from, to);
+            drop(state);
+            let ctl = self.tcp_sysctls();
+            ctl.mib.count(TcpMib::ActiveOpens);
+            ctl.mib.count(TcpMib::PassiveOpens);
             SocketOpResult::Ok(0)
         } else {
             drop(state);

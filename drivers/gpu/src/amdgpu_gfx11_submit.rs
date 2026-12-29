@@ -2079,6 +2079,7 @@ impl crate::amdgpu_cs::Submitter for Navi31Submitter {
                 submission: submission.clone(),
                 health: health.clone(),
                 deps,
+                update: vm.last_update(),
                 ticket,
             };
             let worker = self.queues[id]

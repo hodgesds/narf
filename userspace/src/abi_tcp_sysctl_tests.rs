@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/sysctl_net_ipv4.c (ipv4_net_table),
-// net/ipv4/tcp_ipv4.c (tcp_sk_init), kernel/sysctl.c (proc_get_long) of v6.17.
+// net/ipv4/tcp_ipv4.c (tcp_sk_init), kernel/sysctl.c (proc_get_long) of v7.4.
 // Linux kernel credits: see LICENSES.md.
 
 //! Linux syscall ABI conformance — `net.ipv4.tcp_*` and `net.core.somaxconn`.
@@ -57,8 +57,9 @@ fn smoke_abi_tcp_sysctl_ranges() -> TestResult {
         ("ipv4/tcp_max_tw_buckets", INT),
         ("ipv4/tcp_challenge_ack_limit", INT),
         ("ipv4/tcp_limit_output_bytes", INT),
-        ("ipv4/tcp_reordering", INT),
-        ("ipv4/tcp_max_reordering", INT),
+        // Up to `tcp_max_reordering`.
+        ("ipv4/tcp_reordering", (1, 300)),
+        ("ipv4/tcp_max_reordering", (1, INT.1)),
         ("ipv4/tcp_invalid_ratelimit", (0, INT.1)),
         ("ipv4/tcp_keepalive_time", SECONDS),
         ("ipv4/tcp_keepalive_intvl", SECONDS),
@@ -104,7 +105,7 @@ fn smoke_abi_tcp_sysctl_ranges() -> TestResult {
         ("ipv4/tcp_early_retrans", (0, 4)),
         ("ipv4/tcp_syn_retries", (1, 127)),
         ("ipv4/tcp_syn_linear_timeouts", (0, 127)),
-        ("ipv4/tcp_ecn", (0, 2)),
+        ("ipv4/tcp_ecn", (0, 5)),
         ("ipv4/tcp_rto_min_us", (1, INT.1)),
         ("ipv4/tcp_rto_max_ms", (1000, 120_000)),
         ("ipv4/tcp_notsent_lowat", (0, u32::MAX as i64)),
@@ -190,17 +191,18 @@ fn smoke_abi_tcp_sysctl_long_numbers() -> TestResult {
 }
 kernel_test_in!("syscall_abi/tcp_sysctl", smoke_abi_tcp_sysctl_long_numbers);
 
-/// `tcp_rmem` and `tcp_wmem`: three numbers from 1, of which a write may give the
-/// first ones alone.
+/// `tcp_rmem` and `tcp_wmem`: three numbers from 4096 and from 1, of which a write may
+/// give the first ones alone.
 fn smoke_abi_tcp_sysctl_buffer_sizes() -> TestResult {
     with_setup(|| {
-        for name in ["ipv4/tcp_rmem", "ipv4/tcp_wmem"] {
+        for (name, least) in [("ipv4/tcp_rmem", 4096), ("ipv4/tcp_wmem", 1)] {
             let before = value(name)?;
+            let next = least + 1;
             let right = takes(name, "5000 60000 700000\n", "5000\t60000\t700000")
                 && takes(name, "5001", "5001\t60000\t700000")
-                && set(name, "1 2 0") == EINVAL
-                && value(name)? == "1\t2\t700000"
-                && set(name, "0") == EINVAL;
+                && set(name, &format!("{least} {next} {}", least - 1)) == EINVAL
+                && value(name)? == format!("{least}\t{next}\t700000")
+                && set(name, &format!("{}", least - 1)) == EINVAL;
             if set(name, &before) < 0 || !right {
                 return Err("tcp_rmem or tcp_wmem does not take what Linux's does");
             }
