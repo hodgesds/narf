@@ -1281,6 +1281,49 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     kernel_test_in!("memory/migrate", smoke_migrate_frame_multi_owner);
 
+    /// A page that KSM merged moves for all who have it. It is a merged page at its new
+    /// place, and ksmd merges others into it there.
+    #[cfg(target_arch = "x86_64")]
+    fn smoke_migrate_merged_page_for_all() -> TestResult {
+        use super::migrate_shared_frame;
+        use crate::frame::cow;
+        use crate::ksm::is_merged;
+        use crate::ksm_tests::{check, merge, space_with, with_ksm};
+
+        const ONE: u64 = 0x0000_0080_00B4_0000;
+        const OTHER: u64 = 0x0000_0080_00B8_0000;
+        const THIRD: u64 = 0x0000_0080_00BC_0000;
+        let result = with_ksm(|| {
+            let one = space_with(ONE, &[0x63])?;
+            let other = space_with(OTHER, &[0x63])?;
+            let from = merge(&[(&*one, ONE), (&*other, OTHER)])?;
+            __reset_resolver_for_test();
+            *TEST_AS_LIST.lock() = alloc::vec![one.clone(), other.clone()];
+            register_address_space_resolver(&LIST_AS_RESOLVER);
+            // SAFETY: a live frame naming its node.
+            let node = unsafe { crate::frame::narf_phys_node(from.raw()) };
+            let to = migrate_shared_frame(from, node)
+                .map_err(|_| TestResult::Fail("a merged page does not move"))?;
+            check(to != from, "it did not move")?;
+            check(
+                is_merged(to) && crate::rmap::owner_count(to) == 2 && cow::count(to) == 2,
+                "it is not the merged page of both at its new place",
+            )?;
+            check(
+                !is_merged(from) && cow::count(from) == 0,
+                "the old frame is a merged page still",
+            )?;
+            let third = space_with(THIRD, &[0x63])?;
+            let merged = merge(&[(&*one, ONE), (&*other, OTHER), (&*third, THIRD)])?;
+            check(merged == to, "ksmd does not find a page that moved")
+        });
+        TEST_AS_LIST.lock().clear();
+        __reset_resolver_for_test();
+        result
+    }
+    #[cfg(target_arch = "x86_64")]
+    kernel_test_in!("memory/migrate", smoke_migrate_merged_page_for_all);
+
     /// A COW-shared frame pinned for device access is not migrated: the
     /// frame-level refusal leaves both owners, the refcount and the leaves
     /// alone, and an owner's repoint refuses the pinned source on its own.

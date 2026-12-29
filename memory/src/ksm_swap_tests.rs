@@ -17,7 +17,7 @@ use crate::ksm_tests::{check, merge, scan, scan_until, space_with, with_ksm, Che
 use crate::reclaim::AnonScan;
 use crate::swap::{swap_entry_at, SwapPte};
 use crate::vmstat::{events, VmEvent};
-use crate::{PhysAddr, VirtAddr, ZramBackend};
+use crate::{MemSizeStats, PhysAddr, VirtAddr, ZramBackend};
 
 const PAGE: u64 = 0x1000;
 /// Places that have nothing to do with each other.
@@ -102,6 +102,13 @@ fn smoke_ksm_page_is_swapped_out_for_all() -> TestResult {
             "the owners have not one swap entry",
         )?;
         check(crate::swap_stats().resident == 1, "not one slot for both")?;
+        let share: u64 = (one.regions_metadata_snapshot().iter())
+            .map(|region| one.mem_size_stats(region).swap_pss)
+            .sum();
+        check(
+            share == (PAGE << MemSizeStats::PSS_SHIFT) / 2,
+            "SwapPss is not half the page",
+        )?;
         check(
             crate::rmap::owner_count(phys) == 0 && !ksm::is_merged(phys),
             "the frame is still a merged page",
