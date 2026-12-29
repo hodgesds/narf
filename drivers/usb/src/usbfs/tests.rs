@@ -201,6 +201,7 @@ impl Mem {
 
 impl IoctlContext for Mem {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let m = self.0.lock();
         let o = address.checked_sub(BASE).ok_or(FsError::BadAddress)? as usize;
         let src = m.get(o..o + destination.len()).ok_or(FsError::BadAddress)?;
@@ -209,6 +210,7 @@ impl IoctlContext for Mem {
     }
 
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let mut m = self.0.lock();
         let o = address.checked_sub(BASE).ok_or(FsError::BadAddress)? as usize;
         let dst = m.get_mut(o..o + source.len()).ok_or(FsError::BadAddress)?;

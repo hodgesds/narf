@@ -244,9 +244,11 @@ fn smoke_drm_debugfs_framebuffer_text() -> TestResult {
          \t\t\tsize=8192\n\
          \t\t\timported=no\n"
     );
+    let card = narf_lib::sync::IrqSafeSpinLock::new(card);
     if framebuffer_text(&card) != want {
         return TestResult::Fail("framebuffer text");
     }
+    let mut card = card.lock();
     // A CRTC showing it holds a second reference.
     if let Some(crtc) = card.crtcs.first_mut() {
         crtc.primary_fb = Some(fb);

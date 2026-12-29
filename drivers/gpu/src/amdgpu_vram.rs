@@ -11,6 +11,10 @@ use alloc::{sync::Arc, vec::Vec};
 use core::ops::Range;
 use narf_bus::MmioRegion;
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_map::TcbChunks;
+
+/// Ranges of a pool, as many as programs make buffers.
+type Ranges = TcbChunks<Range<u64>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -23,14 +27,14 @@ pub enum Error {
 struct Inner {
     mapping: MmioRegion,
     address: u64,
-    used: SharedRegistryLock<Vec<Range<u64>>>,
+    used: SharedRegistryLock<Ranges>,
     /// The entries of `used` that are permanent exclusions (the bootstrap
     /// inventory and [`Pool::claim`]s), never reservations. Locked after
     /// `used`.
     protected: SharedRegistryLock<Vec<Range<u64>>>,
     /// Published ranges whose reservation was dropped: still excluded
     /// (hardware may reach them) until a proven power cycle reclaims them.
-    retired: SharedRegistryLock<Vec<Range<u64>>>,
+    retired: SharedRegistryLock<Ranges>,
 }
 #[derive(Clone, Debug)]
 pub struct Pool(Arc<Inner>);
@@ -100,9 +104,9 @@ impl Pool {
         Ok(Self(Arc::new(Inner {
             mapping,
             address,
-            used: SharedRegistryLock::new(used),
+            used: SharedRegistryLock::new(used.into_iter().collect()),
             protected: SharedRegistryLock::new(protected),
-            retired: SharedRegistryLock::new(Vec::new()),
+            retired: SharedRegistryLock::new(Ranges::new()),
         })))
     }
     /// Return every retired range (a dropped reservation that was exposed
@@ -230,7 +234,7 @@ impl Pool {
 /// `alignment` of the GPU address, within `len` bytes from `address`,
 /// recorded in the sorted `used` list.
 fn place(
-    used: &mut Vec<Range<u64>>,
+    used: &mut Ranges,
     address: u64,
     len: u64,
     size: u64,
@@ -253,7 +257,7 @@ fn place(
 /// of `alignment` (any multiple of a page) counted from GPU address
 /// `origin`, within `len` bytes from `address`.
 fn place_multiple(
-    used: &mut Vec<Range<u64>>,
+    used: &mut Ranges,
     address: u64,
     len: u64,
     size: u64,
@@ -278,7 +282,7 @@ fn place_multiple(
 /// `align` gives at or past each free offset, recorded in the sorted
 /// `used` list.
 fn place_at(
-    used: &mut Vec<Range<u64>>,
+    used: &mut Ranges,
     len: u64,
     size: u64,
     align: impl Fn(u64) -> Result<u64, Error>,
@@ -303,7 +307,7 @@ fn place_at(
     if end > len {
         return Err(Error::Exhausted);
     }
-    used.try_reserve(1).map_err(|_| Error::Exhausted)?;
+    used.try_reserve_one().map_err(|()| Error::Exhausted)?;
     used.insert(index, start..end);
     Ok(start..end)
 }
@@ -343,7 +347,7 @@ pub const fn dcc_trim_start(block_start: u64, alignment: u64) -> Option<u64> {
 /// flag. Both native paths preserve the hardware's final address and size
 /// constraints; only the preferred path needs a temporary larger block.
 fn place_dcc(
-    used: &mut Vec<Range<u64>>,
+    used: &mut Ranges,
     address: u64,
     len: u64,
     size: u64,
@@ -384,7 +388,7 @@ fn place_dcc(
 /// Merge `range` into both the sorted `used` list and its `protected`
 /// subset, refusing to cover any `used` entry that is not protected.
 fn claim(
-    used: &mut Vec<Range<u64>>,
+    used: &mut Ranges,
     protected: &mut Vec<Range<u64>>,
     len: u64,
     range: Range<u64>,
@@ -405,7 +409,7 @@ fn claim(
         .iter()
         .filter(|r| overlapping(r))
         .fold(start..end, |m, r| m.start.min(r.start)..m.end.max(r.end));
-    used.try_reserve(1).map_err(|_| Error::Exhausted)?;
+    used.try_reserve_one().map_err(|()| Error::Exhausted)?;
     protected.try_reserve(1).map_err(|_| Error::Exhausted)?;
     used.retain(|r| !overlapping(r));
     protected.retain(|r| !overlapping(r));
@@ -422,7 +426,7 @@ fn claim(
 struct Unmapped {
     address: u64,
     len: u64,
-    used: SharedRegistryLock<Vec<Range<u64>>>,
+    used: SharedRegistryLock<Ranges>,
     /// As `Inner::protected`.
     protected: SharedRegistryLock<Vec<Range<u64>>>,
 }
@@ -476,7 +480,7 @@ impl UnmappedPool {
         Ok(Self(Arc::new(Unmapped {
             address,
             len,
-            used: SharedRegistryLock::new(merged),
+            used: SharedRegistryLock::new(merged.into_iter().collect()),
             protected: SharedRegistryLock::new(protected),
         })))
     }

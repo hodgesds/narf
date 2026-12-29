@@ -10,12 +10,13 @@
 //! queue descriptions retain the queue after unlink, and [`MqueueFs`] exposes
 //! the same live names and queue-status files through the VFS.
 
-use crate::tcb_map::{ArenaString, TcbMap};
+use crate::tcb_map::{list_locked, ArenaString, TcbMap};
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cmp::Reverse;
 use core::sync::atomic::{AtomicU32, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
@@ -181,7 +182,12 @@ struct Message {
 
 #[derive(Debug)]
 struct QueueState {
-    messages: TcbVec<Message>,
+    /// By priority, the highest first, and then by the order they came in: the
+    /// tree of `struct mqueue_inode_info`, so that neither a send nor a receive
+    /// walks the queue, which holds up to `mq_maxmsg` messages.
+    messages: TcbMap<(Reverse<u32>, u64), Message>,
+    /// The number of the next message.
+    sent: u64,
     queued_bytes: usize,
     notification: Option<MqueueNotification>,
 }
@@ -218,7 +224,8 @@ impl Queue {
             maxmsg: attr.maxmsg,
             msgsize: attr.msgsize,
             state: IrqSafeSpinLock::new(QueueState {
-                messages: TcbVec::new(),
+                messages: TcbMap::new(),
+                sent: 0,
                 queued_bytes: 0,
                 notification: None,
             }),
@@ -658,16 +665,17 @@ pub fn send(
     if bytes.len() > file.queue.msgsize as usize {
         return Err(MqueueError::MessageTooLarge);
     }
+    // Up to `mq_msgsize`: copied before the lock is taken.
+    let bytes = TcbVec::from(bytes);
     let mut state = file.queue.state.lock();
     if state.messages.len() >= file.queue.maxmsg as usize {
         return Err(MqueueError::WouldBlock);
     }
     let was_empty = state.messages.is_empty();
     state.queued_bytes += bytes.len();
-    state.messages.push(Message {
-        priority,
-        bytes: bytes.into_iter().collect(),
-    });
+    let place = (Reverse(priority), state.sent);
+    state.sent += 1;
+    state.messages.insert(place, Message { priority, bytes });
     let notification = if was_empty {
         state.notification.take()
     } else {
@@ -727,16 +735,9 @@ pub fn receive(handle_id: u64, buffer_len: usize) -> Result<(Vec<u8>, u32), Mque
         return Err(MqueueError::MessageTooLarge);
     }
     let mut state = file.queue.state.lock();
-    if state.messages.is_empty() {
+    let Some((_, message)) = state.messages.pop_first() else {
         return Err(MqueueError::WouldBlock);
-    }
-    let mut best = 0;
-    for index in 1..state.messages.len() {
-        if state.messages[index].priority > state.messages[best].priority {
-            best = index;
-        }
-    }
-    let message = state.messages.remove(best);
+    };
     state.queued_bytes -= message.bytes.len();
     drop(state);
     // Draining a message makes the queue writable (and possibly empties it);
@@ -785,16 +786,21 @@ impl DirOps for MqueueDir {
     }
 
     fn enumerate(&self, cursor: usize, max: usize) -> Vec<(String, FileType)> {
-        with_registry(|registry| {
-            registry
-                .names
-                .keys()
-                .filter(|(namespace, _)| *namespace == self.namespace)
-                .skip(cursor)
-                .take(max)
-                .map(|(_, name)| (String::from(name.as_str()), FileType::File))
-                .collect()
-        })
+        list_locked(
+            &REGISTRY,
+            |registry| registry.as_ref().map_or(0, |r| r.names.len()),
+            |registry, out| {
+                let names = registry.iter().flat_map(|r| r.names.keys());
+                out.extend(
+                    names
+                        .filter(|(namespace, _)| *namespace == self.namespace)
+                        .skip(cursor)
+                        .take(max)
+                        .map(|(_, name)| (String::from(name.as_str()), FileType::File)),
+                );
+            },
+        )
+        .unwrap_or_default()
     }
 
     fn dir_mode(&self) -> u16 {

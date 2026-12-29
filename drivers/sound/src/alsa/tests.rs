@@ -49,6 +49,7 @@ impl IoctlContext for Memory {
         42
     }
     fn read(&self, a: u64, b: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let data = self.bytes.lock();
         let a = usize::try_from(a).map_err(|_| FsError::BadAddress)?;
         if a == 0 {
@@ -59,6 +60,7 @@ impl IoctlContext for Memory {
         Ok(())
     }
     fn write(&self, a: u64, b: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if self.read_only.load(Ordering::Acquire) == a {
             return Err(FsError::BadAddress);
         }

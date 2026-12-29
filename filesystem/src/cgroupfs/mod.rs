@@ -498,12 +498,22 @@ impl Cgroup {
 
     /// `kernfs_xattr_get`.
     fn xattr(&self, ino: u64, name: &str) -> Result<Vec<u8>, FsError> {
-        let xattrs = self.xattrs.lock();
-        let value = xattrs
-            .get(&ino)
-            .and_then(|attrs| attrs.get(name))
-            .map(|v| v.as_slice().to_vec());
-        value.ok_or(FsError::NotFound)
+        // Up to 64 KiB (`XATTR_SIZE_MAX`).
+        let mut value = Vec::new();
+        let xattrs = narf_lib::sync::lock_with_room(
+            || self.xattrs.lock(),
+            &mut value,
+            |xattrs| {
+                let attrs = xattrs.get(&ino);
+                attrs
+                    .and_then(|attrs| attrs.get(name))
+                    .map_or(0, |v| v.len())
+            },
+        );
+        let held = xattrs.get(&ino).and_then(|attrs| attrs.get(name));
+        value.extend_from_slice(held.ok_or(FsError::NotFound)?);
+        drop(xattrs);
+        Ok(value)
     }
 
     /// `kernfs_iop_listxattr`.
@@ -576,28 +586,26 @@ impl Cgroup {
         &self,
         enter: impl Fn(&Cgroup) -> bool,
     ) -> impl Iterator<Item = Arc<Cgroup>> {
-        let mut stack: Vec<Arc<Cgroup>> = self
-            .children
-            .lock()
-            .entries()
-            .iter()
-            .rev()
-            .map(|(_, c)| c.clone())
-            .collect();
+        let mut stack = self.children_last_first();
         core::iter::from_fn(move || loop {
             let cg = stack.pop()?;
             if enter(&cg) {
-                stack.extend(
-                    cg.children
-                        .lock()
-                        .entries()
-                        .iter()
-                        .rev()
-                        .map(|(_, c)| c.clone()),
-                );
+                stack.append(&mut cg.children_last_first());
                 return Some(cg);
             }
         })
+    }
+
+    /// Its children, for a walk that takes them from the end. Room for them is
+    /// allocated with the lock free: there is no limit on how many a cgroup has.
+    fn children_last_first(&self) -> Vec<Arc<Cgroup>> {
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.children.lock(),
+            |children| children.len(),
+            |children, listed| {
+                listed.extend(children.values().rev().cloned());
+            },
+        )
     }
 
     /// Linux `cgroup_is_populated`: this cgroup or any descendant has a member
@@ -1168,8 +1176,7 @@ pub fn cgroup_by_id(id: u64) -> Option<Arc<Cgroup>> {
         if cg.ino == id {
             return Some(cg);
         }
-        let children: Vec<Arc<Cgroup>> = cg.children.lock().values().cloned().collect();
-        pending.extend(children);
+        pending.append(&mut cg.children_last_first());
     }
     None
 }
@@ -1656,19 +1663,31 @@ fn thread_cgroup_of(tid: u64, tgid: u64) -> Arc<Cgroup> {
         .unwrap_or_else(|| cgroup_of(tgid))
 }
 
+/// The ids in `set`. As many as a program makes tasks.
+fn ids_in(set: &IrqSafeSpinLock<TcbSet<u64>>) -> Vec<u64> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || set.lock(),
+        |ids| ids.len(),
+        |ids, out| out.extend(ids.iter().copied()),
+    )
+}
+
+/// The threads of process `pid` that [`THREAD_TGID`] has.
+fn threads_of(pid: u64) -> Vec<u64> {
+    let of_pid = |(&tid, &tgid): (&u64, &u64)| (tgid == pid).then_some(tid);
+    narf_lib::sync::snapshot_pre_reserved(
+        || THREAD_TGID.lock(),
+        |threads| threads.iter().filter_map(of_pid).count(),
+        |threads, out| out.extend(threads.iter().filter_map(of_pid)),
+    )
+}
+
 /// A whole-process move (`cgroup.procs`, fork, boot placement) takes every
 /// non-leader thread recorded in `THREAD_TGID` along, so none stays behind
 /// in the previous cgroup's `cgroup.threads`. It ends when the process is moved
 /// on from `dst`: that move takes the threads, and they are not taken back.
 fn migrate_process_threads(pid: u64, dst: &Arc<Cgroup>) {
-    let candidate_tids: Vec<u64> = {
-        THREAD_TGID
-            .lock()
-            .iter()
-            .filter_map(|(&tid, &tgid)| (tgid == pid).then_some(tid))
-            .collect()
-    };
-    for tid in candidate_tids {
+    for tid in threads_of(pid) {
         let Some(from) = THREAD_CGROUP.lock().get(&tid).cloned() else {
             continue;
         };
@@ -1900,18 +1919,7 @@ pub fn task_exited(pid: u64) {
     // belonging to `pid` that outlived leader teardown or raced thread cleanup,
     // so `cgroup.threads` cannot stay non-empty and wedge `populated 1`.
     forget_thread(pid);
-    let sibling_tids: Vec<u64> = {
-        let mut tgid_map = THREAD_TGID.lock();
-        let tids: Vec<u64> = tgid_map
-            .iter()
-            .filter_map(|(&tid, &tgid)| (tgid == pid).then_some(tid))
-            .collect();
-        for tid in &tids {
-            tgid_map.remove(tid);
-        }
-        tids
-    };
-    for tid in sibling_tids {
+    for tid in threads_of(pid) {
         forget_thread(tid);
     }
     TASK_NS_ROOT.lock().remove(&pid);
@@ -2406,9 +2414,9 @@ fn render_visible_ids(ids: &[u64]) -> String {
 /// Member processes of `cg` and of its threaded descendants: the processes
 /// a domain's `cgroup.procs` lists.
 fn thread_subtree_members(cg: &Arc<Cgroup>, out: &mut BTreeSet<u64>) {
-    out.extend(cg.members.lock().iter().copied());
+    out.extend(ids_in(&cg.members));
     for below in cg.descendants_through(Cgroup::is_threaded) {
-        out.extend(below.members.lock().iter().copied());
+        out.extend(ids_in(&below.members));
     }
 }
 
@@ -2525,8 +2533,9 @@ fn render_core(cg: &Arc<Cgroup>, f: CoreFile) -> String {
             // Every thread in this cgroup itself: leaders (whose tid is
             // their pid) and the other threads placed here. Tids are
             // reported in the reader's namespace like pids.
-            let mut ids: BTreeSet<u64> = cg.members.lock().iter().copied().collect();
-            ids.extend(cg.threads.lock().iter().copied());
+            let mut ids = BTreeSet::new();
+            ids.extend(ids_in(&cg.members));
+            ids.extend(ids_in(&cg.threads));
             let ids: Vec<u64> = ids.into_iter().collect();
             render_visible_ids(&ids)
         }
@@ -2819,8 +2828,11 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
     let (mut on, mut off) = (Vec::new(), Vec::new());
     // `children` before `enabled`, as `mkdir` takes them. A child that is made
     // from here on starts with what `enabled` says.
-    let below: Vec<Arc<Cgroup>> = {
-        let children = cg.children.lock();
+    let mut below: Vec<Arc<Cgroup>> = Vec::new();
+    {
+        // Room for them all, made with the lock free.
+        let children =
+            narf_lib::sync::lock_with_room(|| cg.children.lock(), &mut below, |c| c.len());
         let mut enabled = cg.enabled.lock();
         // Linux refuses to withdraw a controller while a child still delegates
         // it to its own descendants. Otherwise that child would advertise an
@@ -2842,8 +2854,8 @@ fn store_subtree_control(cg: &Arc<Cgroup>, text: &str) -> Result<(), FsError> {
                 off.push(name);
             }
         }
-        children.values().cloned().collect()
-    };
+        below.extend(children.values().cloned());
+    }
 
     for name in on {
         let Some(ctrl) = controller::find(name) else {
@@ -2919,9 +2931,9 @@ pub fn install_kill_hook(h: KillHook) {
 
 /// Collect every member pid in `cg`'s subtree.
 fn subtree_pids(cg: &Arc<Cgroup>, out: &mut Vec<u64>) {
-    out.extend(cg.members.lock().iter().copied());
+    out.extend(ids_in(&cg.members));
     for below in cg.descendants() {
-        out.extend(below.members.lock().iter().copied());
+        out.extend(ids_in(&below.members));
     }
 }
 
@@ -2940,8 +2952,8 @@ fn bump_events_subtree(cg: &Arc<Cgroup>) {
 /// sit elsewhere (a threaded subtree) are not here; threads of a process
 /// whose leader sits elsewhere but who were placed here are.
 fn cgroup_tids(cg: &Arc<Cgroup>, out: &mut Vec<u64>) {
-    out.extend(cg.members.lock().iter().copied());
-    out.extend(cg.threads.lock().iter().copied());
+    out.extend(ids_in(&cg.members));
+    out.extend(ids_in(&cg.threads));
 }
 
 /// Tell the freeze hook about every thread in `cg`'s subtree, whose
@@ -3579,8 +3591,13 @@ impl DirOps for CgroupDir {
                 out.push((f.to_string(), FileType::File));
             }
         }
-        for name in self.cg.children.lock().keys() {
-            out.push((String::from(name.as_str()), FileType::Dir));
+        let children = crate::tcb_map::list_locked(
+            &self.cg.children,
+            |children| children.len(),
+            |children, names| names.extend(children.keys().map(|n| String::from(n.as_str()))),
+        );
+        for name in children.unwrap_or_default() {
+            out.push((name, FileType::Dir));
         }
         out.into_iter().skip(cursor).take(max).collect()
     }

@@ -10,6 +10,8 @@
 
 use alloc::vec::Vec;
 
+use narf_lib::tcb_map::TcbChunks;
+
 use super::main::slave_dev_is_up;
 use super::{
     ad, alb, arp, bond_by_id, bond_of_uid, hash, BondDev, BondState, BOND_LINK_UP,
@@ -217,7 +219,7 @@ fn xmit_broadcast(
     info: iface::TxSkbInfo,
     usable_only: bool,
 ) -> Result<(), ()> {
-    let slaves: Vec<DevUid> = {
+    let slaves: TcbChunks<DevUid> = {
         let s = bond.state.lock();
         s.slaves
             .iter()

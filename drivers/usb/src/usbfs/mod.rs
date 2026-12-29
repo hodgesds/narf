@@ -48,6 +48,7 @@ use narf_filesystem::{
 use narf_lib::id::DomainId;
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::{shared_arc, IrqSafeSpinLock, SharedRegistryLock};
+use narf_lib::tcb_map::TcbChunks;
 use narf_scheduler::domain_scope::{finish_release, DomainTask};
 
 use crate::usbdev::{self, Owner, RootHub, UsbDev};
@@ -670,7 +671,8 @@ macro_rules! node_metadata {
             _flags: u32,
         ) -> FsFuture<'a, ()> {
             let r = if name == ACL_XATTR {
-                self.meta().lock().access_acl = Some(value.to_vec());
+                let value = value.to_vec();
+                self.meta().lock().access_acl = Some(value);
                 Ok(())
             } else {
                 Err(FsError::Unsupported)
@@ -783,16 +785,20 @@ pub struct Shared {
 pub struct UsbfsFile(TcbArc<Shared>);
 
 static NEXT_FILE: AtomicU64 = AtomicU64::new(1);
-static OPEN: SharedRegistryLock<Vec<TcbWeak<Shared>>> = SharedRegistryLock::new(Vec::new());
+static OPEN: SharedRegistryLock<TcbChunks<TcbWeak<Shared>>> =
+    SharedRegistryLock::new(TcbChunks::new());
 
 /// Port claims (`hub->ports[i]->port_owner`): hub, port, owning file.
 static PORT_OWNERS: SharedRegistryLock<Vec<(NodeKey, u8, u64)>> =
     SharedRegistryLock::new(Vec::new());
 
 fn open_files() -> Vec<TcbArc<Shared>> {
-    let mut open = OPEN.lock();
-    open.retain(|w| w.strong_count() > 0);
-    open.iter().filter_map(TcbWeak::upgrade).collect()
+    OPEN.lock().retain(|w| w.strong_count() > 0);
+    narf_lib::sync::snapshot_pre_reserved(
+        || OPEN.lock(),
+        |open| open.len(),
+        |open, files| files.extend(open.iter().filter_map(TcbWeak::upgrade)),
+    )
 }
 
 /// `usbfs`'s `driver_disconnect` for an unbind the kernel forces (a

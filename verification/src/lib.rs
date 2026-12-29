@@ -158,6 +158,7 @@ static __FORCE_LINK_LEDS_GPIO: fn() -> usize = narf_drivers_leds_gpio::smoke_anc
 static __FORCE_LINK_LEDS_PWM: fn() -> usize = narf_drivers_leds_pwm::smoke_anchor;
 
 use core::fmt::Write;
+#[cfg(target_arch = "x86_64")]
 use narf_lib::tcb_arena::TcbArc;
 
 use narf_console::Writer;

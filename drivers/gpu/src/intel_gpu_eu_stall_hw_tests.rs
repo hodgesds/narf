@@ -221,9 +221,11 @@ impl IoctlContext for Cpu {
         self.wire.nonblocking()
     }
     fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.wire.read(address, bytes)
     }
     fn write(&self, address: u64, bytes: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.wire.write(address, bytes)
     }
     fn install_file(&self, file: TcbArc<dyn FileOps>, cloexec: bool) -> Result<i32, FsError> {

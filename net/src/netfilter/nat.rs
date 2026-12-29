@@ -18,7 +18,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, vec_snapshot_pre_reserved, IrqSafeSpinLock};
 
 use super::conntrack::{self, Conntrack, CtRef, CtState};
 use super::{
@@ -88,7 +88,7 @@ impl Nat {
 
     /// Install a masquerade rule.
     pub fn masquerade_add(&self, rule: MasqRule) {
-        let mut rules = self.rules.lock();
+        let mut rules = lock_with_spare(|| self.rules.lock(), 1);
         rules.push(rule);
         if !self.has_rules() {
             // Ahead of `has_rules`, which lets packets read it.
@@ -132,7 +132,7 @@ impl Nat {
 
     /// Snapshot all rules (smoke instrumentation).
     pub fn rules_snapshot(&self) -> Vec<MasqRule> {
-        self.rules.lock().clone()
+        vec_snapshot_pre_reserved(&self.rules)
     }
 }
 

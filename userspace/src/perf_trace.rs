@@ -311,7 +311,7 @@ impl Drop for KeptStacks {
 }
 
 /// One list, or null for an empty one. Its content never changes.
-type Bucket<T> = AtomicPtr<Vec<T>>;
+type Bucket<T> = AtomicPtr<TcbChunks<T>>;
 
 const EVENT_BUCKET_COUNT: usize = 4096;
 static EVENT_BUCKETS: [Bucket<Node>; EVENT_BUCKET_COUNT] =
@@ -327,7 +327,7 @@ struct Entry {
     file: TcbWeak<PerfEventFile>,
     /// Where hits find it, and what each place has counted ([`Node::hits`]). A
     /// task is credited with its part when it leaves the event ([`untrack`]).
-    places: Vec<(Scope, Arc<AtomicU64>)>,
+    places: TcbChunks<(Scope, Arc<AtomicU64>)>,
 }
 
 impl Entry {
@@ -353,25 +353,28 @@ fn program_bucket(config: u64) -> &'static Bucket<Program> {
     &PROGRAM_BUCKETS[config as usize % PROGRAM_BUCKET_COUNT]
 }
 
-/// The list in `bucket`.
+/// The rows of the list in `bucket`.
 ///
 /// # Safety
 /// The caller hands on a hit ([`hand_on`]) or holds the lock of [`EVENTS`], and
 /// does so while it uses the list.
-unsafe fn list_of<T>(bucket: &Bucket<T>) -> &[T] {
+unsafe fn list_of<T>(bucket: &Bucket<T>) -> impl Iterator<Item = &T> + Clone {
     let list = bucket.load(Ordering::SeqCst);
     // SAFETY: a list that is not null came out of a `Box`, and `edit` frees it
     // only after `quiesce`, with the lock held.
-    unsafe { list.as_ref() }.map_or(&[], Vec::as_slice)
+    unsafe { list.as_ref() }.into_iter().flatten()
 }
 
 /// Replace the list in `bucket` by what `change` makes of it. Returns the old
 /// one, for the caller to drop once it holds no lock.
 ///
 /// The caller holds the lock of [`EVENTS`].
-fn edit<T: Clone>(bucket: &Bucket<T>, change: impl FnOnce(&mut Vec<T>)) -> Option<Vec<T>> {
+fn edit<T: Clone>(
+    bucket: &Bucket<T>,
+    change: impl FnOnce(&mut TcbChunks<T>),
+) -> Option<TcbChunks<T>> {
     // SAFETY: the lock is held, so nobody else replaces the list.
-    let mut list = unsafe { list_of(bucket) }.to_vec();
+    let mut list: TcbChunks<T> = unsafe { list_of(bucket) }.cloned().collect();
     change(&mut list);
     let new = if list.is_empty() {
         core::ptr::null_mut()
@@ -428,7 +431,7 @@ fn add(file: &TcbArc<PerfEventFile>, scope: Scope) {
     let entry = events.entry(file.id).or_insert_with(|| Entry {
         trace: Arc::clone(trace),
         file: TcbArc::downgrade(file),
-        places: Vec::new(),
+        places: TcbChunks::new(),
     });
     if entry.place(scope).is_some() {
         return;
@@ -472,7 +475,7 @@ pub(super) fn untrack(task: u64, id: u64) {
 /// here on is for the events there.
 pub(super) fn leave(task: u64) {
     let scope = Scope::Task(task);
-    let ids: Vec<u64> = EVENTS
+    let ids: TcbChunks<u64> = EVENTS
         .lock()
         .iter()
         .filter(|(_, entry)| entry.place(scope).is_some())
@@ -504,7 +507,7 @@ pub(super) fn forget_hits(id: u64) {
     }
 }
 
-fn remove_node(config: u64, scope: Scope, id: u64) -> Option<Vec<Node>> {
+fn remove_node(config: u64, scope: Scope, id: u64) -> Option<TcbChunks<Node>> {
     edit(event_bucket(config, scope), |list| {
         list.retain(|node| node.scope != scope || node.event.id != id);
     })
@@ -557,10 +560,10 @@ pub(super) fn attach_program(
     let bucket = program_bucket(config);
     // SAFETY: the lock is held.
     let list = unsafe { list_of(bucket) };
-    if list.iter().any(|known| known.event == file.id) {
+    if list.clone().any(|known| known.event == file.id) {
         return Err(EEXIST);
     }
-    let mut own = list.iter().filter(|known| known.config == config);
+    let mut own = list.filter(|known| known.config == config);
     if own.clone().count() >= MAX_PROGRAMS {
         return Err(E2BIG);
     }
@@ -600,7 +603,6 @@ pub(super) fn program_of(file: &PerfEventFile) -> Option<Arc<BpfProg>> {
     let _events = EVENTS.lock();
     // SAFETY: the lock is held.
     unsafe { list_of(program_bucket(file.attr.config)) }
-        .iter()
         .find(|known| known.event == file.id)
         .map(|known| Arc::clone(&known.prog))
 }
@@ -611,7 +613,6 @@ pub(super) fn program_ids(config: u64) -> Vec<u32> {
     let _events = EVENTS.lock();
     // SAFETY: the lock is held.
     unsafe { list_of(program_bucket(config)) }
-        .iter()
         .filter(|known| known.config == config)
         .map(|known| known.prog.id)
         .collect()
@@ -908,7 +909,6 @@ fn programs_allow(hit: &Hit<'_>) -> bool {
     // SAFETY: a hit is being handed on.
     let list = unsafe { list_of(program_bucket(hit.config)) };
     let mut own = list
-        .iter()
         .filter(|program| program.config == hit.config)
         .peekable();
     if own.peek().is_none() {

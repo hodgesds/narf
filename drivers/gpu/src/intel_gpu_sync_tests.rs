@@ -129,9 +129,11 @@ struct SyncExportUser {
 }
 impl IoctlContext for SyncExportUser {
     fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.user.read(address, bytes)
     }
     fn write(&self, address: u64, bytes: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.user.write(address, bytes)
     }
     fn nonblocking(&self) -> bool {

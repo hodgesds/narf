@@ -561,7 +561,7 @@ unsafe fn load_image_into_at<S: crate::elf::ExecBytes + ?Sized>(
                                 file_offset: seg.file_off & !0xFFF,
                                 ops: narf_lib::tcb_arena::TcbArc::clone(ops),
                                 lifetime: None,
-                                writeback_phys: None,
+                                fallback: false,
                                 futex_identity: None,
                                 private_copy: true,
                                 replace: false,

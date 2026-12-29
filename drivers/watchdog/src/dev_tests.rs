@@ -101,12 +101,14 @@ impl User {
 }
 impl IoctlContext for User {
     fn read(&self, at: u64, to: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let b = self.0.lock();
         let at = at as usize;
         to.copy_from_slice(b.get(at..at + to.len()).ok_or(FsError::BadAddress)?);
         Ok(())
     }
     fn write(&self, at: u64, from: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let mut b = self.0.lock();
         let at = at as usize;
         b.get_mut(at..at + from.len())

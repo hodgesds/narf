@@ -40,7 +40,8 @@ use core::sync::atomic::{
 };
 use core::task::{Context, Poll, Waker};
 use narf_lib::tcb_arena::TcbArc;
-use narf_lib::tcb_arena::{TcbDeque, TcbVec, TcbWeak};
+use narf_lib::tcb_arena::{TcbVec, TcbWeak};
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 use narf_lib::sync::{IrqSafeSpinLock, OnceLock};
 
@@ -1063,18 +1064,18 @@ pub struct FuseConnection {
     /// has none admits everybody.
     access: OnceLock<FuseAccess>,
     sysfs_registered: AtomicBool,
-    pending: IrqSafeSpinLock<TcbDeque<TcbVec<u8>>>,
+    pending: IrqSafeSpinLock<TcbQueue<TcbVec<u8>>>,
     /// Requests that the daemon has and whose callers got a signal, to tell it
     /// of before anything in `pending` (`fuse_iqueue::interrupts`), by the
     /// number that the daemon knows them by. Nests inside `replies`.
-    interrupts: IrqSafeSpinLock<TcbDeque<u64>>,
+    interrupts: IrqSafeSpinLock<TcbQueue<u64>>,
     /// The daemon does not implement FUSE_INTERRUPT (`fuse_conn::no_interrupt`).
     no_interrupt: AtomicBool,
     /// `fuse_iqueue::waitq`: the daemon's `/dev/fuse` pollers and blocking
     /// readers sleep here; every enqueue onto `pending` and the disconnect
     /// wake it after the queue change is visible.
     request_wait: narf_lib::readiness::WaitQueue,
-    background_deferred: IrqSafeSpinLock<TcbDeque<(TcbVec<u8>, Background)>>,
+    background_deferred: IrqSafeSpinLock<TcbQueue<(TcbVec<u8>, Background)>>,
     background_active: IrqSafeSpinLock<TcbMap<u64, Background>>,
     replies: IrqSafeSpinLock<TcbMap<u64, FuseReplySlot>>,
     /// What the daemon has read and not answered, for a daemon that asks for it
@@ -1188,11 +1189,11 @@ impl FuseConnection {
             connection_id: NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed),
             access: OnceLock::new(),
             sysfs_registered: AtomicBool::new(false),
-            pending: IrqSafeSpinLock::new(TcbDeque::new()),
-            interrupts: IrqSafeSpinLock::new(TcbDeque::new()),
+            pending: IrqSafeSpinLock::new(TcbQueue::new()),
+            interrupts: IrqSafeSpinLock::new(TcbQueue::new()),
             no_interrupt: AtomicBool::new(false),
             request_wait: narf_lib::readiness::WaitQueue::new(),
-            background_deferred: IrqSafeSpinLock::new(TcbDeque::new()),
+            background_deferred: IrqSafeSpinLock::new(TcbQueue::new()),
             background_active: IrqSafeSpinLock::new(TcbMap::new()),
             replies: IrqSafeSpinLock::new(TcbMap::new()),
             delivered: IrqSafeSpinLock::new(TcbMap::new()),
@@ -1687,7 +1688,7 @@ impl FuseConnection {
         // Fail every outstanding request with -ENOTCONN so awaiters wake.
         let wakers = {
             let mut g = self.replies.lock();
-            let mut wakers = Vec::new();
+            let mut wakers = TcbChunks::new();
             for slot in g.values_mut() {
                 if slot.reply.is_none() {
                     slot.reply = Some(FuseReply {
@@ -1762,13 +1763,13 @@ impl FuseConnection {
             ..Default::default()
         };
         self.replies.lock().insert(unique, slot);
-        self.queue_request(message);
+        self.queue_request(message.into());
     }
 
     /// Enqueue an operation whose reply will not be awaited.
     pub(crate) fn submit_noreply(&self, opcode: FuseOpcode, nodeid: u64, body: &[u8]) {
         let unique = self.alloc_unique();
-        self.queue_request(encode(request_context(), opcode, unique, nodeid, &[body]));
+        self.queue_request(encode(request_context(), opcode, unique, nodeid, &[body]).into());
     }
 
     /// Enqueue a reply-bearing operation whose caller cannot await it (for
@@ -1795,7 +1796,7 @@ impl FuseConnection {
                 break;
             };
             active.insert(wire_unique(&request), background);
-            pending.push_back(request.into_iter().collect());
+            pending.push_back(request);
             promoted = true;
         }
         drop(pending);
@@ -1807,9 +1808,11 @@ impl FuseConnection {
     }
 
     /// `fuse_dev_queue_req`: append one request for the daemon, then wake
-    /// the daemon's `/dev/fuse` waiters (`wake_up(&fiq->waitq)`).
-    fn queue_request(&self, request: Vec<u8>) {
-        self.pending.lock().push_back(request.into_iter().collect());
+    /// the daemon's `/dev/fuse` waiters (`wake_up(&fiq->waitq)`). A request
+    /// carries as much as a program writes, so it comes in the form that the
+    /// queue keeps: nothing is copied under the lock.
+    fn queue_request(&self, request: TcbVec<u8>) {
+        self.pending.lock().push_back(request);
         self.request_wait.wake(POLL_IN);
     }
 
@@ -1912,9 +1915,8 @@ impl FuseConnection {
             return;
         }
         let request = request_of(header.unique);
-        self.delivered
-            .lock()
-            .insert(request, message.into_iter().collect());
+        let message = message.into();
+        self.delivered.lock().insert(request, message);
         let interrupted = |slot: &FuseReplySlot| slot.interrupted;
         let told = self.replies.lock().get(&request).map(interrupted);
         if told == Some(true) {
@@ -1966,11 +1968,11 @@ impl FuseConnection {
                 self.notify_replies
                     .fetch_sub(front.len(), Ordering::Relaxed);
             }
-            let request = pending.pop_front().map(|r| r.as_slice().to_vec());
-            if fits {
-                return Ok(request);
-            }
+            let request = pending.pop_front();
             drop(pending);
+            if fits {
+                return Ok(request.map(Vec::from));
+            }
             let value_too_long = header.opcode == FuseOpcode::Setxattr as u32;
             self.end_unread(&header, if value_too_long { E2BIG } else { EIO });
             pending = self.pending.lock();
@@ -2114,6 +2116,7 @@ impl FuseConnection {
             .map_err(|_| FsError::OutOfMemory)?;
         request.extend_from_slice(&pod_as_bytes(&input));
         request.extend_from_slice(data);
+        let request = TcbVec::from(request);
         {
             let mut pending = self.pending.lock();
             if !self.is_connected() {
@@ -2125,7 +2128,7 @@ impl FuseConnection {
             }
             self.notify_replies
                 .store(queued + request.len(), Ordering::Relaxed);
-            pending.push_back(request.into_iter().collect());
+            pending.push_back(request);
         }
         self.request_wait.wake(POLL_IN);
         Ok(())
@@ -4885,6 +4888,20 @@ impl DirOps for FuseDir {
             }
             self.rename_entry(old_name, target, new_name, flags).await
         })
+    }
+
+    /// The server makes the whiteout, for the user in the request's header.
+    fn rename_whiteout<'a>(
+        &'a self,
+        old_name: &'a str,
+        new_dir: &'a dyn DirOps,
+        new_name: &'a str,
+        noreplace: bool,
+        _owner: (u32, u32),
+    ) -> FsFuture<'a, ()> {
+        const RENAME_WHITEOUT: u32 = 4;
+        let flags = RENAME_WHITEOUT | u32::from(noreplace);
+        self.rename_to(old_name, new_dir, new_name, flags)
     }
 
     fn link<'a>(&'a self, old_name: &'a str, new_name: &'a str) -> FsFuture<'a, ()> {

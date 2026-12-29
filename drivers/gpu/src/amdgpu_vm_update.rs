@@ -150,20 +150,11 @@ pub(super) struct Edits {
     served: bool,
 }
 
-/// The address spaces of card `card`.
-pub(super) fn spaces(card: u32) -> Vec<TcbArc<VmInner>> {
-    VMS.lock()
-        .iter()
-        .filter_map(|vm| vm.upgrade())
-        .filter(|vm| vm.card == Some(card))
-        .collect()
-}
-
 /// Make the edits of `gate`'s card whose jobs are gone. Says whether any is
 /// left.
 pub(crate) fn make_edits(gate: &crate::amdgpu_gem::PlacementGuard) -> bool {
     let mut left = false;
-    for vm in spaces(gate.card()) {
+    for vm in live_spaces(Some(gate.card())) {
         vm.make_edits();
         left |= vm.last_update().is_some();
     }

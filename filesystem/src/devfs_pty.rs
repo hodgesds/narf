@@ -2058,12 +2058,14 @@ impl PtsFsInfo {
 
     /// Live indices, ascending.
     pub fn indices(&self) -> Vec<u32> {
-        self.ptys
-            .lock()
-            .iter()
-            .filter(|(_, pty)| pty.strong_count() > 0)
-            .map(|(index, _)| *index)
-            .collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.ptys.lock(),
+            |ptys| ptys.len(),
+            |ptys, indices| {
+                let live = ptys.iter().filter(|(_, pty)| pty.strong_count() > 0);
+                indices.extend(live.map(|(index, _)| *index));
+            },
+        )
     }
 }
 

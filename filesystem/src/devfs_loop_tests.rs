@@ -125,6 +125,7 @@ impl core::fmt::Debug for TestContext {
 
 impl IoctlContext for TestContext {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let mem = self.mem.lock();
         let start = address as usize;
         let src = mem
@@ -135,6 +136,7 @@ impl IoctlContext for TestContext {
     }
 
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let mut mem = self.mem.lock();
         let start = address as usize;
         let dst = mem

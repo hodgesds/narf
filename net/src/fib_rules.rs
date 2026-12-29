@@ -14,7 +14,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::OnceCell;
-use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
 
 use narf_lib::errno::{EACCES, EEXIST, EINVAL, ENETUNREACH, ENOENT, ENOMEM};
 
@@ -344,7 +344,7 @@ impl From<FibRule> for Held {
     }
 }
 
-fn default_held(defaults: &[(u32, u32)]) -> TcbVec<Held> {
+fn default_held(defaults: &[(u32, u32)]) -> TcbChunks<Held> {
     default_rules(defaults)
         .into_iter()
         .map(Held::from)
@@ -362,7 +362,7 @@ pub(crate) struct RuleSet {
     /// The priorities and tables of `fib_default_rules_init`.
     defaults: &'static [(u32, u32)],
     /// By priority; `None` while they are the default ones.
-    held: Option<TcbVec<Held>>,
+    held: Option<TcbChunks<Held>>,
 }
 
 impl RuleSet {
@@ -386,7 +386,7 @@ impl RuleSet {
     /// with that priority (`dump_rules`). None are left when it gives none.
     pub(crate) fn list_from(&self, (priority, number): (u32, usize)) -> Vec<Shown> {
         const TAKEN: usize = 32;
-        let defaults: TcbVec<Held>;
+        let defaults: TcbChunks<Held>;
         let rules = match &self.held {
             Some(rules) => rules,
             None => {
@@ -424,9 +424,10 @@ impl RuleSet {
     /// The tables that rules lead to, by their number; none while the rules are the
     /// default ones.
     pub(crate) fn named_tables(&self) -> Vec<u32> {
-        let rules = self.held.as_deref().unwrap_or(&[]);
-        let to_table = rules
+        let to_table = self
+            .held
             .iter()
+            .flatten()
             .map(|held| &held.rule)
             .filter(|rule| rule.action == ACT_TO_TABLE);
         let mut named: Vec<u32> = to_table.map(|rule| rule.table).collect();

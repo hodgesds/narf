@@ -1262,6 +1262,7 @@ pub mod tests {
 
     impl IoctlContext for FakeUser {
         fn read(&self, address: u64, dest: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             let start = address as usize;
             let end = start.checked_add(dest.len()).ok_or(FsError::BadAddress)?;
             let mem = self.mem.lock();
@@ -1272,6 +1273,7 @@ pub mod tests {
             Ok(())
         }
         fn write(&self, address: u64, src: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             let start = address as usize;
             let end = start.checked_add(src.len()).ok_or(FsError::BadAddress)?;
             let mut mem = self.mem.lock();

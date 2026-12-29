@@ -42,7 +42,6 @@ extern crate alloc;
 
 use crate::tcb_map::TcbMap;
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -50,10 +49,13 @@ use core::net::{IpAddr, SocketAddr};
 use core::ops::Bound;
 use core::sync::atomic::{AtomicU32, Ordering};
 use narf_lib::tcb_arena::{TcbArc, TcbVec};
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 use narf_capabilities::{Cap, Grant};
 use narf_lib::errno;
-use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock, IrqSafeSpinLockGuard};
+use narf_lib::sync::{
+    lock_with_spare_in, with_shared_alloc, IrqSafeSpinLock, IrqSafeSpinLockGuard,
+};
 use narf_lib::sysctl::tcp::Namespace;
 use narf_lib::sysctl::tcp_mib::TcpMib;
 use narf_memory::SockMemcg;
@@ -350,7 +352,7 @@ pub struct Tcb {
 
     // ── Retransmit ──
     pub rtt: RttEstimator,
-    pub retx_queue: VecDeque<OutSeg>,
+    pub retx_queue: TcbQueue<OutSeg>,
     /// Cycles at which the transmit timer should fire (`icsk_timeout`);
     /// [`LossState::timer`] says what it stands for. 0 = not armed.
     pub retx_deadline_cycles: u64,
@@ -466,7 +468,7 @@ pub struct Tcb {
     // ── Listen-queue + accept-queue (passive open) ──
     /// When this TCB is in LISTEN state: queue of fully-established
     /// child TCB ids waiting for `tcp_accept`.
-    pub accept_queue: VecDeque<u32>,
+    pub accept_queue: TcbQueue<u32>,
     /// `sk_max_ack_backlog`, the `listen(2)` backlog: both the accept queue
     /// and the SYN queue are full with more than this many entries.
     pub backlog: usize,
@@ -1383,7 +1385,7 @@ impl Tcb {
             ignores_path_mtu: false,
             tx_wait_start_cycles: 0,
             rtt: RttEstimator::new(),
-            retx_queue: VecDeque::new(),
+            retx_queue: TcbQueue::new(),
             retx_deadline_cycles: 0,
             rto_count: 0,
             loss: LossState::new(iss),
@@ -1427,7 +1429,7 @@ impl Tcb {
             fin_sent: false,
             fin_seq: 0,
             fin_received: false,
-            accept_queue: VecDeque::new(),
+            accept_queue: TcbQueue::new(),
             backlog: 0,
             syn_queue_len: 0,
             syn_queue_young: 0,
@@ -1616,8 +1618,8 @@ impl Tcb {
 const TCB_SHARDS: usize = 32;
 
 #[allow(clippy::type_complexity)]
-static TCB_TABLE: [IrqSafeSpinLock<Option<TcbMap<u32, TcbArc<IrqSafeSpinLock<Tcb>>>>>; TCB_SHARDS] =
-    [const { IrqSafeSpinLock::new(None) }; TCB_SHARDS];
+type TcbShard = IrqSafeSpinLock<Option<TcbMap<u32, TcbArc<IrqSafeSpinLock<Tcb>>>>>;
+static TCB_TABLE: [TcbShard; TCB_SHARDS] = [const { IrqSafeSpinLock::new(None) }; TCB_SHARDS];
 
 #[inline]
 fn tcb_shard(id: u32) -> usize {
@@ -1800,10 +1802,21 @@ fn listen_index6_insert(
     local_port: u16,
     arc: &TcbArc<IrqSafeSpinLock<Tcb>>,
 ) {
-    LISTEN_INDEX6
-        .lock()
+    let key = (net_ns_id, local, local_port);
+    // As in [`listen_index_insert`].
+    let mut index = lock_with_spare_in(
+        || LISTEN_INDEX6.lock(),
+        |index| {
+            index
+                .get_or_insert_with(TcbMap::new)
+                .entry(key)
+                .or_default()
+        },
+        1,
+    );
+    index
         .get_or_insert_with(TcbMap::new)
-        .entry((net_ns_id, local, local_port))
+        .entry(key)
         .or_default()
         .push(arc.clone());
 }
@@ -1831,20 +1844,20 @@ fn listen_index6_group(
     dst: [u8; 16],
     port: u16,
 ) -> alloc::vec::Vec<TcbArc<IrqSafeSpinLock<Tcb>>> {
-    let mut out = Vec::new();
-    let index = LISTEN_INDEX6.lock();
-    let Some(map) = index.as_ref() else {
-        return out;
-    };
-    if let Some(group) = map.get(&(net_ns_id, dst, port)) {
-        out.extend(group.iter().cloned());
-    }
-    if dst != [0; 16] {
-        if let Some(group) = map.get(&(net_ns_id, [0; 16], port)) {
-            out.extend(group.iter().cloned());
-        }
-    }
-    out
+    let keys = [(net_ns_id, dst, port), (net_ns_id, [0; 16], port)];
+    let keys = &keys[usize::from(dst == [0; 16])..];
+    narf_lib::sync::snapshot_pre_reserved(
+        || LISTEN_INDEX6.lock(),
+        |index| {
+            let groups = keys.iter().filter_map(|key| index.as_ref()?.get(key));
+            groups.map(|group| group.len()).sum()
+        },
+        |index, out| {
+            for group in keys.iter().filter_map(|key| index.as_ref()?.get(key)) {
+                out.extend(group.iter().cloned());
+            }
+        },
+    )
 }
 
 fn conn_index_insert(key: ConnKey, oif: u32, arc: &TcbArc<IrqSafeSpinLock<Tcb>>) {
@@ -1878,7 +1891,12 @@ fn listen_index_insert(
     arc: &TcbArc<IrqSafeSpinLock<Tcb>>,
 ) {
     let key = (net_ns_id, u32::from_be_bytes(local), local_port);
-    let mut g = LISTEN_INDEX.lock();
+    // As many as there are sockets may listen on a port with SO_REUSEPORT.
+    let mut g = lock_with_spare_in(
+        || LISTEN_INDEX.lock(),
+        |g| g.get_or_insert_with(TcbMap::new).entry(key).or_default(),
+        1,
+    );
     g.get_or_insert_with(TcbMap::new)
         .entry(key)
         .or_default()
@@ -1915,21 +1933,22 @@ fn listen_index_group(
     dst: [u8; 4],
     port: u16,
 ) -> alloc::vec::Vec<TcbArc<IrqSafeSpinLock<Tcb>>> {
-    let mut out: alloc::vec::Vec<TcbArc<IrqSafeSpinLock<Tcb>>> = alloc::vec::Vec::new();
-    let g = LISTEN_INDEX.lock();
-    let m = match g.as_ref() {
-        Some(m) => m,
-        None => return out,
-    };
-    if let Some(v) = m.get(&(net_ns_id, u32::from_be_bytes(dst), port)) {
-        out.extend(v.iter().cloned());
-    }
-    if dst != [0, 0, 0, 0] {
-        if let Some(v) = m.get(&(net_ns_id, 0u32, port)) {
-            out.extend(v.iter().cloned());
-        }
-    }
-    out
+    let dst = u32::from_be_bytes(dst);
+    let keys = [(net_ns_id, dst, port), (net_ns_id, 0, port)];
+    let keys = &keys[usize::from(dst == 0)..];
+    // Any number of listeners can share a port with SO_REUSEPORT.
+    narf_lib::sync::snapshot_pre_reserved(
+        || LISTEN_INDEX.lock(),
+        |index| {
+            let groups = keys.iter().filter_map(|key| index.as_ref()?.get(key));
+            groups.map(|group| group.len()).sum()
+        },
+        |index, out| {
+            for group in keys.iter().filter_map(|key| index.as_ref()?.get(key)) {
+                out.extend(group.iter().cloned());
+            }
+        },
+    )
 }
 
 /// The family, address and device a listener is bound to. Those of one port
@@ -2684,6 +2703,19 @@ fn reset_and_remove_child(arc: &TcbArc<IrqSafeSpinLock<Tcb>>, expected_parent: O
     release(id);
 }
 
+/// The connections of one part of [`TCB_TABLE`], in the order of their ids.
+fn connections_of(shard: &TcbShard) -> Vec<TcbArc<IrqSafeSpinLock<Tcb>>> {
+    narf_lib::sync::snapshot_pre_reserved(
+        || shard.lock(),
+        |table| table.as_ref().map_or(0, |table| table.len()),
+        |table, arcs| {
+            if let Some(table) = table.as_ref() {
+                arcs.extend(table.values().cloned());
+            }
+        },
+    )
+}
+
 /// `inet_csk_listen_stop`'s queue purge: every not-yet-accepted child
 /// of `listen_id` — SYN-RECEIVED, deferred-accept, and accept-queued —
 /// is reset and reaped. Accepted children have `parent_listener`
@@ -2696,11 +2728,7 @@ fn purge_listener_children(listen_id: u32, accept_queue: &[u32]) {
     for shard in TCB_TABLE.iter() {
         // Clone the arcs out under the shard lock; lock TCBs only
         // after dropping it (no shard → TCB nesting).
-        let arcs: Vec<_> = match shard.lock().as_ref() {
-            Some(m) => m.values().cloned().collect(),
-            None => Vec::new(),
-        };
-        for arc in arcs {
+        for arc in connections_of(shard) {
             if arc.lock().parent_listener == Some(listen_id) {
                 children.push(arc);
             }
@@ -2736,7 +2764,12 @@ pub fn remove_tcb(id: u32) {
     let mut purge_children = false;
     if let Some(arc) = lookup_tcb(id) {
         let (ns, ipv6, is_listen, listens4, la, la6, lp, ra, ra6, rp) = {
-            let mut t = arc.lock();
+            // Room for its accept queue, made with the lock free.
+            let mut t = narf_lib::sync::lock_with_room(
+                || arc.lock(),
+                &mut accept_queue,
+                |t| t.accept_queue.len(),
+            );
             let was_listen = t.state == TcpState::Listen;
             if was_listen && !t.listen_stopped {
                 // Claim teardown before the purge: a SYN already
@@ -2746,7 +2779,7 @@ pub fn remove_tcb(id: u32) {
                 // not purge again.
                 t.listen_stopped = true;
                 purge_children = true;
-                accept_queue = t.accept_queue.iter().copied().collect();
+                accept_queue.extend(t.accept_queue.iter().copied());
             }
             parent_listener = t.parent_listener;
             syn_charge = t.take_syn_charge();
@@ -2819,12 +2852,14 @@ pub fn remove_tcb(id: u32) {
 pub(crate) fn remove_namespace(net_ns_id: u64) {
     let mut ids = Vec::new();
     for shard in TCB_TABLE.iter() {
-        if let Some(table) = shard.lock().as_ref() {
-            ids.extend(
-                table
-                    .iter()
-                    .filter_map(|(id, tcb)| (tcb.lock().net_ns_id == net_ns_id).then_some(*id)),
-            );
+        for arc in connections_of(shard) {
+            let (of, id) = {
+                let t = arc.lock();
+                (t.net_ns_id, t.id)
+            };
+            if of == net_ns_id {
+                ids.push(id);
+            }
         }
     }
     for id in ids {
@@ -3191,7 +3226,8 @@ pub fn snapshot() -> alloc::vec::Vec<TcbSnapshot> {
 }
 
 pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<TcbSnapshot> {
-    let mut out = alloc::vec::Vec::new();
+    // In pieces: a shard is locked, and there are as many as programs make.
+    let mut out = TcbChunks::new();
     let now = narf_scheduler::narf_time::now_cycles();
     for shard in TCB_TABLE.iter() {
         let g = shard.lock();
@@ -3261,7 +3297,7 @@ pub fn snapshot_in(net_ns_id: u64) -> alloc::vec::Vec<TcbSnapshot> {
             });
         }
     }
-    out
+    out.into_iter().collect()
 }
 
 /// `TCP_MIB_CURRESTAB`: how many connections of a namespace are in ESTABLISHED or
@@ -5583,10 +5619,46 @@ fn iface_for_tcb(t: &Tcb) -> Option<crate::iface::NetIfaceSnapshot> {
     route.ok().map(|(dev, _)| dev)
 }
 
+/// What the headers of a connection's segments say, taken from it before a frame
+/// is built: a super-frame is long, and encrypted here for kTLS, so that is done
+/// with the connection unlocked.
+struct FrameEnds {
+    tls_tx: Option<Arc<crate::ktls::device::TlsDevCtx>>,
+    /// The transmit queue it is bound to.
+    tx_queue: Option<u16>,
+    info: crate::iface::TxSkbInfo,
+    is_ipv6: bool,
+    local_addr: [u8; 4],
+    local_addr6: [u8; 16],
+    local_port: u16,
+    remote_addr: [u8; 4],
+    remote_addr6: [u8; 16],
+    remote_port: u16,
+    remote_mac: [u8; 6],
+}
+
+impl FrameEnds {
+    fn of(t: &Tcb) -> Self {
+        Self {
+            tls_tx: t.tls_tx.clone(),
+            tx_queue: t.tx_bind.as_ref().map(|bind| bind.queue),
+            info: tcb_skb_info(t),
+            is_ipv6: t.is_ipv6,
+            local_addr: t.local_addr,
+            local_addr6: t.local_addr6,
+            local_port: t.local_port,
+            remote_addr: t.remote_addr,
+            remote_addr6: t.remote_addr6,
+            remote_port: t.remote_port,
+            remote_mac: t.remote_mac,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_tcb_frame(
     dev: &iface::NetIfaceSnapshot,
-    t: &Tcb,
+    t: &FrameEnds,
     src_mac: [u8; 6],
     seq: u32,
     ack: u32,
@@ -5644,9 +5716,7 @@ fn build_tcb_frame(
         // the queue the binding then takes — as Linux picks a socket's
         // queue once (`netdev_pick_tx`) for every skb it sends.
         let bound = t
-            .tx_bind
-            .as_ref()
-            .map(|bind| bind.queue)
+            .tx_queue
             .filter(|&queue| usize::from(queue) < dev.tx_pool_queues());
         let frame = if let Some(queue) = bound {
             dev.tx_acquire_on_queue(total, queue)
@@ -5657,7 +5727,7 @@ fn build_tcb_frame(
                 t.remote_addr6,
                 t.local_port,
                 t.remote_port,
-                tcb_skb_info(t),
+                t.info,
             )
         } else {
             dev.tx_acquire_ipv4_flow(
@@ -5666,7 +5736,7 @@ fn build_tcb_frame(
                 t.remote_addr,
                 t.local_port,
                 t.remote_port,
-                tcb_skb_info(t),
+                t.info,
             )
         };
         if let Some(mut f) = frame {
@@ -5845,9 +5915,10 @@ fn emit_syn(arc: &TcbArc<IrqSafeSpinLock<Tcb>>, ack_too: bool, our_ts: u32) -> b
         if ack_too { peer_tsval } else { 0 },
         policy,
     );
+    let ends = FrameEnds::of(&arc.lock());
     let frame = build_tcb_frame(
         &iface,
-        &arc.lock(),
+        &ends,
         iface.mac,
         our_iss,
         if ack_too { ack } else { 0 },
@@ -5894,9 +5965,10 @@ fn send_ack(arc: &TcbArc<IrqSafeSpinLock<Tcb>>, extra_flags: u8) {
         t.delayed_ack_deadline_cycles = 0;
         (acceptable_seq(&t), t.rcv_nxt, window, opts, dsack)
     };
+    let ends = FrameEnds::of(&arc.lock());
     let frame = build_tcb_frame(
         &iface,
-        &arc.lock(),
+        &ends,
         iface.mac,
         seq,
         ack,
@@ -5954,9 +6026,10 @@ fn send_rst(arc: &TcbArc<IrqSafeSpinLock<Tcb>>, seq: u32, ack: u32, ack_flag: bo
     } else {
         FLAG_RST
     };
+    let ends = FrameEnds::of(&arc.lock());
     let frame = build_tcb_frame(
         &iface,
-        &arc.lock(),
+        &ends,
         iface.mac,
         seq,
         ack,
@@ -6021,9 +6094,10 @@ fn send_data(
     let csum_off = tso.is_some() || egress.dev.offloads.tx_checksum;
     let urgent_ptr = segment_urgent_ptr(&arc.lock(), seq, payload.len());
     let urg_flag = if urgent_ptr != 0 { FLAG_URG } else { 0 };
+    let ends = FrameEnds::of(&arc.lock());
     let frame = build_tcb_frame(
         &egress.dev,
-        &arc.lock(),
+        &ends,
         egress.mac,
         seq,
         ack,
@@ -6286,6 +6360,29 @@ fn retransmit_head(t: &Tcb) -> (u32, Vec<u8>, u8) {
     retransmit_at(t, t.snd_una)
 }
 
+/// A copy of the next `take` bytes to send ([`copy_stream`]).
+fn copy_unsent(t: &Tcb, take: usize, mss: usize) -> Vec<u8> {
+    let take = take.min(t.send_buf.unsent_len());
+    copy_stream(t, t.send_buf.sent_offset, take, mss)
+}
+
+/// A copy of the `take` bytes of the send queue from `offset` on. It is made
+/// under the connection lock, where there may be no memory for all of a
+/// super-frame: then it is fewer segments of `mss`, or a part of one.
+fn copy_stream(t: &Tcb, offset: usize, mut take: usize, mss: usize) -> Vec<u8> {
+    let mut copy = Vec::new();
+    while copy.try_reserve_exact(take).is_err() {
+        take = match take > mss {
+            true => (take / 2).next_multiple_of(mss.max(1)),
+            false => take / 2,
+        };
+    }
+    for piece in t.send_buf.bytes_at(offset, take) {
+        copy.extend_from_slice(piece);
+    }
+    copy
+}
+
 /// [`retransmit_head`] at an arbitrary unacknowledged sequence number.
 ///
 /// Only what was sent before: bytes past `snd_nxt` that Nagle or the window
@@ -6299,7 +6396,6 @@ fn retransmit_head(t: &Tcb) -> (u32, Vec<u8>, u8) {
 /// record that starts elsewhere: that put wrong data under a sequence number.
 fn retransmit_at(t: &Tcb, seq: u32) -> (u32, Vec<u8>, u8) {
     let off = seq.wrapping_sub(t.send_buf.unacked_head_seq) as usize;
-    let (a, b) = t.send_buf.full_slices();
     let sent = match seq_lt(seq, t.snd_nxt) {
         true => t.snd_nxt.wrapping_sub(seq) as usize,
         false => 0,
@@ -6308,17 +6404,17 @@ fn retransmit_at(t: &Tcb, seq: u32) -> (u32, Vec<u8>, u8) {
         0 if seq == t.snd_una => usize::MAX,
         room => room,
     };
-    let n = (a.len() + b.len())
+    let n = t
+        .send_buf
+        .len()
         .saturating_sub(off)
         .min(recovery::resend_len(t, seq, send_mss(t)) as usize)
         .min(sent)
         .min(room)
         // Up to the next range the peer already has.
         .min(t.scoreboard.run_from(seq).unwrap_or(u32::MAX) as usize);
-    let mut payload = Vec::with_capacity(n);
-    for i in off..off + n {
-        payload.push(if i < a.len() { a[i] } else { b[i - a.len()] });
-    }
+    let payload = copy_stream(t, off, n, n);
+    let n = payload.len();
     let end = seq.wrapping_add(n as u32);
     let fin_on_wire = t
         .retx_queue
@@ -6582,9 +6678,10 @@ fn fire_retransmit(
     let (sent, refused) = match iface {
         None => (false, false),
         Some(iface) => {
+            let ends = FrameEnds::of(&arc.lock());
             let frame = build_tcb_frame(
                 &iface,
-                &arc.lock(),
+                &ends,
                 iface.mac,
                 seq,
                 ack,
@@ -6673,9 +6770,10 @@ fn tick_persist(arc: &TcbArc<IrqSafeSpinLock<Tcb>>) {
     let Some(iface) = iface else {
         return;
     };
+    let ends = FrameEnds::of(&arc.lock());
     let frame = build_tcb_frame(
         &iface,
-        &arc.lock(),
+        &ends,
         iface.mac,
         seq,
         ack,
@@ -6771,9 +6869,10 @@ fn tick_keepalive(arc: &TcbArc<IrqSafeSpinLock<Tcb>>) {
         let window = effective_advertised_window(&mut t);
         (t.snd_una.wrapping_sub(1), window, opts, t.rcv_nxt)
     };
+    let ends = FrameEnds::of(&arc.lock());
     let frame = build_tcb_frame(
         &iface,
-        &arc.lock(),
+        &ends,
         iface.mac,
         seq,
         ack,
@@ -6902,21 +7001,31 @@ pub fn pump_send(arc: &TcbArc<IrqSafeSpinLock<Tcb>>) {
                 // Pre-reserved to the segment count: the pushes
                 // below run under the TCB lock and must not grow
                 // the vec there.
-                let mut chunks: Vec<Vec<u8>> =
-                    Vec::with_capacity((remaining.div_ceil(seg_cap.max(1))) as usize);
+                // The copies are made there too: without memory for one,
+                // what was copied before it goes out, as when
+                // `tcp_write_xmit` cannot clone a segment.
+                let mut chunks: Vec<Vec<u8>> = Vec::new();
+                let count = remaining.div_ceil(seg_cap.max(1)) as usize;
+                if chunks.try_reserve_exact(count).is_err() {
+                    remaining = 0;
+                }
                 let starting_seq = t.send_buf.seq_at_sent_offset();
                 while remaining > 0 {
-                    let take = remaining.min(seg_cap);
-                    let (a, b) = t.send_buf.unsent_slices(take as usize);
-                    let mut chunk = Vec::with_capacity(take as usize);
-                    chunk.extend_from_slice(a);
-                    chunk.extend_from_slice(b);
+                    let take = remaining.min(seg_cap) as usize;
+                    let chunk = copy_unsent(&t, take, mss as usize);
                     if chunk.is_empty() {
                         break;
                     }
                     t.send_buf.mark_sent(chunk.len());
-                    remaining = remaining.saturating_sub(chunk.len() as u32);
+                    remaining = match chunk.len() == take {
+                        true => remaining.saturating_sub(take as u32),
+                        false => 0,
+                    };
                     chunks.push(chunk);
+                }
+                if chunks.is_empty() {
+                    recovery::check_probe_timer(&mut t);
+                    break;
                 }
                 let total: u32 = chunks.iter().map(|c| c.len() as u32).sum();
                 t.snd_nxt = t.snd_nxt.wrapping_add(total);
@@ -7145,11 +7254,9 @@ fn pump_send_queued_once(
                 (t.fin_seq, Vec::new())
             } else {
                 let seq = t.send_buf.seq_at_sent_offset();
-                let (a, b) = t.send_buf.unsent_slices(take as usize);
-                let mut payload = Vec::with_capacity(take as usize);
-                payload.extend_from_slice(a);
-                payload.extend_from_slice(b);
+                let payload = copy_unsent(&t, take as usize, mss as usize);
                 if payload.is_empty() {
+                    recovery::check_probe_timer(&mut t);
                     return;
                 }
                 t.send_buf.mark_sent(payload.len());
@@ -7390,9 +7497,10 @@ fn send_data_queued(
     let csum_off = tso.is_some() || egress.dev.offloads.tx_checksum;
     let urgent_ptr = segment_urgent_ptr(&arc.lock(), seq, payload.len());
     let urg_flag = if urgent_ptr != 0 { FLAG_URG } else { 0 };
+    let ends = FrameEnds::of(&arc.lock());
     let frame = build_tcb_frame(
         &egress.dev,
-        &arc.lock(),
+        &ends,
         egress.mac,
         seq,
         ack,
@@ -9178,7 +9286,7 @@ fn enter_time_wait(t: &mut Tcb) {
     t.tcp_timer_reduce();
     let limit = t.send_buf.limit;
     t.send_buf = SendBuf::new(limit, t.snd_nxt);
-    t.retx_queue = VecDeque::new();
+    t.retx_queue = TcbQueue::new();
     t.flightsize = 0;
     t.retx_deadline_cycles = 0;
     t.persist_deadline_cycles = 0;
@@ -9455,7 +9563,7 @@ fn handle_ack(
         recovery::sacktag(&mut t, &fresh, now, &mut flags, &mut delivered);
     }
     // Cumulative ACK math.
-    let mut acked_tstamps = Vec::new();
+    let mut acked_tstamps = TcbQueue::new();
     if flags.advanced {
         t.snd_una = ack;
         t.bytes_acked = t
@@ -9674,9 +9782,10 @@ fn resend_segment(arc: &TcbArc<IrqSafeSpinLock<Tcb>>, tail: Option<u32>) -> bool
     };
     let iface = iface_for_tcb(&arc.lock());
     let sent = iface.is_some_and(|iface| {
+        let ends = FrameEnds::of(&arc.lock());
         let frame = build_tcb_frame(
             &iface,
-            &arc.lock(),
+            &ends,
             iface.mac,
             seq,
             ack,
@@ -10124,7 +10233,7 @@ pub fn __tcb_frame_pool_queue_for_test(
 ) -> Option<(u16, Vec<u8>)> {
     let frame = build_tcb_frame(
         dev,
-        t,
+        &FrameEnds::of(t),
         dev.mac,
         t.snd_nxt,
         t.rcv_nxt,

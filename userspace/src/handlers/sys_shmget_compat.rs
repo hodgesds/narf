@@ -209,6 +209,7 @@ pub(crate) fn sys_shmget_compat(ctx: &mut dyn TrapContext) {
             cgid: cred.gid,
             mode: (flg as u32) & 0o777,
             cpid,
+            creator: Some(creator),
             lpid: 0,
             atime: 0,
             dtime: 0,
@@ -219,5 +220,11 @@ pub(crate) fn sys_shmget_compat(ctx: &mut dyn TrapContext) {
             _commit: commit,
         },
     );
+    SHM_CREATED
+        .lock()
+        .entry(creator)
+        .or_default()
+        .insert((ipc_ns, shmid));
+    drop(g);
     ctx.set_return(SyscallReturn::ok(shmid));
 }

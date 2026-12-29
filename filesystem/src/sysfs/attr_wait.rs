@@ -29,7 +29,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::{Poll, Waker};
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 use super::Kobject;
 use narf_lib::tcb_arena::{TcbArc, TcbWeak};
@@ -56,7 +56,7 @@ static ANY: AtomicBool = AtomicBool::new(false);
 /// Make reads of `kobj`'s attribute `name` wait on `wait` (see the module
 /// docs). The attribute itself is registered as usual.
 pub fn kobject_set_attr_wait(kobj: &TcbArc<Kobject>, name: &'static str, wait: Arc<dyn AttrWait>) {
-    let mut waits = WAITS.lock();
+    let mut waits = lock_with_spare(|| WAITS.lock(), 1);
     waits.retain(|(k, n, _)| {
         k.strong_count() > 0 && !(k.as_ptr() == TcbArc::as_ptr(kobj) && *n == name)
     });

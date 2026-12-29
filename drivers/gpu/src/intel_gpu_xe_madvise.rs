@@ -20,24 +20,14 @@
 //! carry no `XE_USM_PPGTT_PTE_AE`, so atomic advice changes only the fault
 //! service's `-EACCES` for `DRM_XE_ATOMIC_CPU` on a discrete device.
 //!
+//! The purgeable state (`madvise_purgeable`) is kept with each mapping of a buffer
+//! (`VmMapping::dontneed`), whole mappings only: `__drm_gpuvm_sm_map` splits none of a
+//! buffer for advice, so a range that reaches into one advises all of it. The buffer
+//! counts those that need it, over all VMs, and is DONTNEED once none is left
+//! (`GemObject::vm_advise`). Then reclaim and eviction may purge it. Nothing is
+//! zapped before.
+//!
 //! Where NARF departs from Linux:
-//! - `DRM_XE_VMA_ATTR_PURGEABLE_STATE` (`madvise_purgeable`) records
-//!   WILLNEED/DONTNEED on each buffer object backing the range, on the
-//!   same purgeable state and shrinker as i915 GEM_MADVISE
-//!   (`GemObject::madvise_purgeable`), and reports retained storage
-//!   through `purge_state_val.retained_ptr`: retained=0 exactly when an
-//!   object in the range was already purged (`has_purged_bo`), never
-//!   fabricated. NARF keeps no per-VMA purgeable state, so DONTNEED is
-//!   recorded only when the range covers every mapping of the object
-//!   (in this VM, and no other VM maps it) — a partial-range DONTNEED
-//!   is declined, as the hint permits, rather than marking an object a
-//!   WILLNEED VMA still names. Imported, exported (PRIME-attached) and
-//!   USERPTR objects are likewise declined for DONTNEED. The shrinker
-//!   itself stays narrow (see `intel_gpu_gem`): system write-back
-//!   frames only, once unbound and solely handle-owned, under
-//!   same-open allocation pressure — no global reclaim hook, no
-//!   VRAM/WC purge — so
-//!   `DRM_XE_QUERY_CONFIG_FLAG_HAS_PURGING_SUPPORT` stays unadvertised.
 //! - A compressed PAT index is refused, as for a mirror bind: no flat-CCS
 //!   state follows the advice. (`xe_device_is_l2_flush_optimized` needs
 //!   graphics 35; no NARF platform reaches it.)
@@ -301,64 +291,29 @@ fn advise_mirrors(
     Ok(changed)
 }
 
-/// `madvise_purgeable`: record WILLNEED/DONTNEED on each distinct buffer
-/// object backing `[start, end)` and return whether every such object's
-/// storage is retained (`!has_purged_bo`). NULL and mirror VMAs name no
-/// object and are skipped, as in Linux. A purged object stays purged and
-/// reports retained=false for either state. WILLNEED always applies — it
-/// is the promotion a recycle-from-cache caller relies on. DONTNEED is
-/// recorded only where it cannot strand a WILLNEED holder NARF cannot
-/// see per-VMA: the range must cover every mapping of the object in
-/// this VM, no other VM may map it (`vm_bind_count`), and it must not
-/// be imported, PRIME-attached or USERPTR (Linux blocks imported and
-/// exported dma-bufs from purgeable state). Declined DONTNEED still
-/// reports retained truthfully; the shrinker reclaims a recorded
-/// DONTNEED object later, once unbound, under allocation pressure.
-fn advise_purgeable(state: &State, start: u64, end: u64, dontneed: bool) -> bool {
-    let mut objects: Vec<narf_lib::tcb_arena::TcbArc<crate::intel_gpu_gem::GemObject>> = Vec::new();
-    for mapping in state
-        .mappings
-        .iter()
+/// `madvise_purgeable`: give each mapping of a buffer that `[start, end)` meets the
+/// state WILLNEED or DONTNEED, and return whether no buffer among them was purged
+/// (`!has_purged_bo`). Its mappings keep their state then. NULL, mirror and USERPTR
+/// VMAs name no buffer and are skipped.
+fn advise_purgeable(
+    mappings: &mut narf_lib::tcb_arena::TcbVec<VmMapping>,
+    start: u64,
+    end: u64,
+    dontneed: bool,
+) -> bool {
+    let mut retained = true;
+    for mapping in mappings
+        .iter_mut()
         .filter(|m| m.va < end && start < m.va + m.length)
     {
-        if let Some(object) = &mapping.object {
-            if !objects
-                .iter()
-                .any(|seen| narf_lib::tcb_arena::TcbArc::ptr_eq(seen, object))
-            {
-                objects.push(object.clone());
-            }
-        }
-    }
-    let mut retained = true;
-    for object in &objects {
+        let Some(object) = mapping.object.as_ref().filter(|o| !o.is_userptr()) else {
+            continue;
+        };
         if object.is_purged() {
             retained = false;
-            continue;
-        }
-        if !dontneed {
-            retained &= object.madvise_purgeable(false);
-            continue;
-        }
-        if object.is_imported() || object.is_userptr() || object.has_prime_attachments() {
-            continue;
-        }
-        let mut mine = 0usize;
-        let mut covered = true;
-        for mapping in state.mappings.iter().filter(|m| {
-            m.object
-                .as_ref()
-                .is_some_and(|other| narf_lib::tcb_arena::TcbArc::ptr_eq(other, object))
-        }) {
-            mine += 1;
-            covered &= mapping.va >= start
-                && mapping
-                    .va
-                    .checked_add(mapping.length)
-                    .is_some_and(|limit| limit <= end);
-        }
-        if covered && object.vm_bind_count() as usize == mine {
-            retained &= object.madvise_purgeable(true);
+        } else if mapping.dontneed != dontneed {
+            mapping.dontneed = dontneed;
+            retained &= object.vm_advise(dontneed);
         }
     }
     retained
@@ -402,12 +357,15 @@ pub(crate) fn apply(vm: &Vm, state: &mut State, advice: &Madvise) -> Result<bool
             return Err(FsError::InvalidData);
         }
     }
-    // madvise_purgeable records on the objects themselves; no mapping
-    // changes and nothing is zapped (DONTNEED alone purges nothing).
+    // madvise_purgeable: skip_invalidation for every VMA. DONTNEED alone purges
+    // nothing.
     let retained = match advice.advice {
-        Advice::Purgeable { state: value, .. } => {
-            advise_purgeable(state, start, end, value == PURGEABLE_STATE_DONTNEED)
-        }
+        Advice::Purgeable { state: value, .. } => advise_purgeable(
+            &mut state.mappings,
+            start,
+            end,
+            value == PURGEABLE_STATE_DONTNEED,
+        ),
         _ => true,
     };
     let mut mappings = state.mappings.clone();
@@ -432,129 +390,4 @@ pub(crate) fn apply(vm: &Vm, state: &mut State, advice: &Madvise) -> Result<bool
         }
     }
     Ok(retained)
-}
-
-/// Global-reclaim + advertisement decision (#3510 remainder): the
-/// same-open shrinker is merged; `HAS_PURGING_SUPPORT` may be
-/// advertised only when the xe path shrinks under global reclaim
-/// (not just same-open pressure) and VRAM/WC purge is either
-/// implemented or excluded from the advertised surface. Until
-/// then the flag stays clear and retained reporting stays truthful.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PurgingSupport {
-    pub same_open_shrinker: bool,
-    pub global_reclaim_hook: bool,
-    pub vram_wc_purge: bool,
-}
-
-#[cfg(test)]
-pub(crate) const fn has_purging_support(s: PurgingSupport) -> bool {
-    s.same_open_shrinker && s.global_reclaim_hook && s.vram_wc_purge
-}
-
-/// Whether a DONTNEED object is shrinker-eligible under global
-/// reclaim: same eligibility as the same-open shrinker (unbound,
-/// unpinned, sole owner, no CPU alias/import/userptr/VRAM/WC).
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct PurgeEligibility {
-    pub dontneed: bool,
-    pub bound: bool,
-    pub pinned: bool,
-    pub sole_owner: bool,
-    pub cpu_alias_or_import: bool,
-    pub userptr: bool,
-    pub vram_or_wc: bool,
-}
-
-#[cfg(test)]
-pub(crate) const fn purge_eligible(e: PurgeEligibility) -> bool {
-    e.dontneed
-        && !e.bound
-        && !e.pinned
-        && e.sole_owner
-        && !e.cpu_alias_or_import
-        && !e.userptr
-        && !e.vram_or_wc
-}
-
-/// Global-reclaim purge planner (#3510 remainder): under memory
-/// pressure the shrinker walks DONTNEED objects and purges
-/// eligible backing store until the target is met. Selection is
-/// largest-first (fewest objects disturbed), ineligible objects
-/// are never selected however large, and the plan stops as
-/// soon as the target is covered -- purging more than asked
-/// would destroy retained state for nothing. The caller frees
-/// exactly the planned indices and reports retained=0 for them
-/// on a later WILLNEED.
-#[cfg(test)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PurgeCandidate {
-    pub bytes: u64,
-    pub eligibility: PurgeEligibility,
-}
-
-/// Plan indices into `candidates` (at most `out.len()`), returns
-/// (count, bytes covered). Allocation-free.
-#[cfg(test)]
-pub(crate) fn purge_plan(
-    candidates: &[PurgeCandidate],
-    target_bytes: u64,
-    out: &mut [usize],
-) -> (usize, u64) {
-    let mut count = 0usize;
-    let mut covered = 0u64;
-    // Repeated largest-eligible selection; candidate sets are
-    // per-open object lists, and `out` bounds the work.
-    while covered < target_bytes && count < out.len() {
-        let mut best: Option<usize> = None;
-        for (i, c) in candidates.iter().enumerate() {
-            if !purge_eligible(c.eligibility) || c.bytes == 0 {
-                continue;
-            }
-            if out[..count].contains(&i) {
-                continue;
-            }
-            if best.is_none_or(|b| c.bytes > candidates[b].bytes) {
-                best = Some(i);
-            }
-        }
-        let Some(i) = best else { break };
-        out[count] = i;
-        count += 1;
-        covered = covered.saturating_add(candidates[i].bytes);
-    }
-    (count, covered)
-}
-
-#[cfg(test)]
-mod purge_plan_tests {
-    use super::*;
-    fn cand(bytes: u64, eligible: bool) -> PurgeCandidate {
-        PurgeCandidate {
-            bytes,
-            eligibility: PurgeEligibility {
-                dontneed: eligible,
-                sole_owner: true,
-                ..PurgeEligibility::default()
-            },
-        }
-    }
-    #[test]
-    fn largest_eligible_first_and_stops_at_target() {
-        let cs = [
-            cand(10, true),
-            cand(100, false),
-            cand(50, true),
-            cand(30, true),
-        ];
-        let mut out = [0usize; 4];
-        let (n, bytes) = purge_plan(&cs, 60, &mut out);
-        assert_eq!(&out[..n], &[2, 3]);
-        assert_eq!(bytes, 80);
-        let (n, bytes) = purge_plan(&cs, 10_000, &mut out);
-        assert_eq!(n, 3);
-        assert_eq!(bytes, 90);
-    }
 }

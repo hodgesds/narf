@@ -29,6 +29,7 @@ use narf_filesystem::procfs::ProcVma;
 use narf_filesystem::FileOps;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_arena::TcbWeak;
 use narf_linux_perf_uapi::{
     PerfEventAttr, PERF_ATTR_FLAG_BPF_EVENT, PERF_ATTR_FLAG_BUILD_ID,
     PERF_ATTR_FLAG_CONTEXT_SWITCH, PERF_ATTR_FLAG_KSYMBOL, PERF_ATTR_FLAG_MMAP,
@@ -299,12 +300,15 @@ fn side_band_events(
     cpu: usize,
     wants: impl Fn(&PerfEventAttr) -> bool,
 ) -> Vec<TcbArc<PerfEventFile>> {
-    PERF_EVENT_REGISTRY
-        .lock()
-        .visible_to(task, cpu)
-        .filter_map(narf_lib::tcb_arena::TcbWeak::upgrade)
-        .filter(|event| wants(&event.attr) && event.takes_sideband(task, cpu))
-        .collect()
+    let mut events: Vec<TcbArc<PerfEventFile>> = narf_lib::sync::snapshot_pre_reserved(
+        || PERF_EVENT_REGISTRY.lock(),
+        |registry| registry.visible_to(task, cpu).count(),
+        |registry, events| {
+            events.extend(registry.visible_to(task, cpu).filter_map(TcbWeak::upgrade));
+        },
+    );
+    events.retain(|event| wants(&event.attr) && event.takes_sideband(task, cpu));
+    events
 }
 
 // ── mappings ─────────────────────────────────────────────────────

@@ -28,6 +28,7 @@ use core::task::Waker;
 use narf_filesystem::{InodeKey, SuperActive};
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_map::TcbChunks;
 
 /// `l_type` values from POSIX `struct flock`.
 pub const F_RDLCK: i16 = 0;
@@ -698,7 +699,7 @@ fn remove(file: FileKey, owner: u64, kind: LockKind) {
 /// Drop every POSIX lock of a descriptor table that is gone.
 pub(crate) fn release_posix_owner(owner: u64) {
     let own = |held: &Held| held.lock.kind == LockKind::Posix && held.lock.owner == owner;
-    let files: Vec<FileKey> = (TABLE.lock().files.iter())
+    let files: TcbChunks<FileKey> = (TABLE.lock().files.iter())
         .filter(|(_, file)| file.records.iter().any(own))
         .map(|(file, _)| *file)
         .collect();

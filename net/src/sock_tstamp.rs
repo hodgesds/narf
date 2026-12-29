@@ -44,7 +44,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use narf_lib::tcb_arena::{TcbVec, TcbWeak};
 
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 
 // ── uapi (include/uapi/linux/net_tstamp.h, errqueue.h, asm-generic/socket.h)
 
@@ -806,7 +806,7 @@ impl TxReq {
         });
         let cookie = NEXT_TIMESTAMP.fetch_add(1, Ordering::Relaxed);
         let hw = hw && {
-            let mut pending = TX_TIMESTAMPS.lock();
+            let mut pending = lock_with_spare(|| TX_TIMESTAMPS.lock(), 1);
             if pending.len() < TX_TIMESTAMPS_MAX {
                 pending.push((cookie, clone.clone()));
                 true

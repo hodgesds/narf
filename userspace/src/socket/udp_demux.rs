@@ -16,8 +16,12 @@ use super::*;
 
 /// Every datagram socket of a family bound to a port, per `(net_ns_id, port)`,
 /// newest first. Newest-first is the order `udp_lib_get_port` leaves the hash
-/// chain in (`hlist_add_head_rcu`), and it decides score ties.
-pub(super) type DgramMap = BTreeMap<(u64, u16), Vec<TcbArc<SocketFile>>>;
+/// chain in (`hlist_add_head_rcu`), and it decides score ties. Any number of
+/// them may share one, and get the copies of a datagram to a group.
+pub(super) type DgramMap = BTreeMap<(u64, u16), TcbQueue<TcbArc<SocketFile>>>;
+
+/// Sockets that were found under the lock of a table.
+pub(super) type Found = TcbChunks<TcbArc<SocketFile>>;
 
 type DgramTable = IrqSafeSpinLock<Option<DgramMap>>;
 
@@ -75,10 +79,10 @@ fn best_of<A: Copy + PartialEq + Default>(
     table: &DgramTable,
     packet: &Arrival<A>,
     view: fn(&SocketFile) -> Option<BindView<A>>,
-) -> Option<(u32, Vec<TcbArc<SocketFile>>)> {
+) -> Option<(u32, Found)> {
     let table = table.lock();
     let sockets = table.as_ref()?.get(&(packet.ns, packet.to.1))?;
-    let scored: Vec<_> = sockets
+    let scored: TcbChunks<_> = sockets
         .iter()
         .filter_map(|socket| {
             let view = view(socket)?;
@@ -89,7 +93,7 @@ fn best_of<A: Copy + PartialEq + Default>(
     let best = scored.iter().map(|(score, ..)| *score).max()?;
     let mut equal = scored.into_iter().filter(|(score, ..)| *score == best);
     let (_, group, first) = equal.next()?;
-    let mut found = Vec::from([first.clone()]);
+    let mut found = Found::from_iter([first.clone()]);
     if group.is_some() {
         let others = equal.filter(|(_, theirs, _)| *theirs == group);
         found.extend(others.map(|(.., socket)| socket.clone()));
@@ -99,7 +103,7 @@ fn best_of<A: Copy + PartialEq + Default>(
 
 /// `reuseport_select_sock`: the socket of `group` for a flow from `src` and
 /// `sport`, the same for all of its datagrams.
-fn pick(mut group: Vec<TcbArc<SocketFile>>, src: u32, sport: u16) -> Option<TcbArc<SocketFile>> {
+fn pick(mut group: Found, src: u32, sport: u16) -> Option<TcbArc<SocketFile>> {
     if group.is_empty() {
         return None;
     }
@@ -113,7 +117,7 @@ fn copies_of<A: Copy + PartialEq + Default>(
     table: &DgramTable,
     packet: &Arrival<A>,
     view: fn(&SocketFile) -> Option<BindView<A>>,
-    found: &mut Vec<TcbArc<SocketFile>>,
+    found: &mut Found,
 ) {
     let table = table.lock();
     let sockets = table
@@ -139,8 +143,8 @@ pub(super) fn lookup4(packet: &Arrival<u32>) -> Option<TcbArc<SocketFile>> {
 
 /// The sockets that get a copy of an IPv4 datagram to a group or a broadcast
 /// address (`__udp4_lib_mcast_deliver`, `ip_mc_sf_allow`).
-pub(super) fn copies4(packet: &Arrival<u32>) -> Vec<TcbArc<SocketFile>> {
-    let mut found = Vec::new();
+pub(super) fn copies4(packet: &Arrival<u32>) -> Found {
+    let mut found = Found::new();
     copies_of(&INET_DGRAM_BOUND, packet, inet_dgram::view_of, &mut found);
     copies_of(
         &INET6_DGRAM_BOUND,
@@ -163,8 +167,8 @@ pub(super) fn lookup6(packet: &Arrival<[u8; 16]>) -> Option<TcbArc<SocketFile>> 
 
 /// The sockets that get a copy of an IPv6 datagram to a group
 /// (`__udp6_lib_mcast_deliver`, `inet6_mc_check`).
-pub(super) fn copies6(packet: &Arrival<[u8; 16]>) -> Vec<TcbArc<SocketFile>> {
-    let mut found = Vec::new();
+pub(super) fn copies6(packet: &Arrival<[u8; 16]>) -> Found {
+    let mut found = Found::new();
     copies_of(&INET6_DGRAM_BOUND, packet, inet6_dgram::view_of, &mut found);
     found.retain(|socket| sockopt::inet6_mc_check(socket, &packet.to.0));
     found

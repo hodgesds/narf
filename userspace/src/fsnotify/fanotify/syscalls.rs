@@ -7,12 +7,12 @@
 //! Linux's: the first one that fails gives the error.
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use narf_filesystem::write_count::WriteCount;
 use narf_filesystem::FileType;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use super::read::FanotifyFile;
 use super::{init, Listener, EVENTS, EVENT_FLAGS, FD_EVENTS};
@@ -114,7 +114,7 @@ fn make_group(flags: u32, file_flags: u32) -> Result<(FanotifyFile, u32), i64> {
         #[cfg(feature = "container")]
         user_ns: crate::namespaces::current_user_ns(current_task_id()),
         queue: Queue::new(max),
-        unanswered: IrqSafeSpinLock::new(Vec::new()),
+        unanswered: IrqSafeSpinLock::new(TcbChunks::new()),
     };
     let group = Group::new(priority, Kind::Fanotify(listener));
     let mut status = 0;

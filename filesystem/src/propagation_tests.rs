@@ -10,12 +10,13 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_kernel_test::{kernel_test_in, TestResult};
 
 use crate::propagation::{CloneFor, MountPropagation, PropagationInfo};
 use crate::{
-    bootstrap_mount_authority, mnt_flags, FsError, FsInstance, MemFs, MntPropagation,
+    bootstrap_mount_authority, mnt_flags, DirOps, FsError, FsInstance, MemFs, MntPropagation,
     MountNamespace, NsOwner,
 };
 use narf_lib::tcb_arena::TcbArc;
@@ -955,4 +956,83 @@ fn smoke_propagation_mounts_outside_the_first_root_do_not_count() -> TestResult 
 kernel_test_in!(
     "filesystem/propagation",
     smoke_propagation_mounts_outside_the_first_root_do_not_count
+);
+
+/// A filesystem that remembers whether a spinlock was held when the mount
+/// table asked it something.
+struct Asked {
+    fs: MemFs,
+    in_spinlock: AtomicBool,
+}
+
+impl Asked {
+    fn note(&self) {
+        if narf_lib::context::atomic_reason().is_some() {
+            self.in_spinlock.store(true, Ordering::Release);
+        }
+    }
+}
+
+impl FsInstance for Asked {
+    fn root(&self) -> TcbArc<dyn DirOps> {
+        self.fs.root()
+    }
+
+    fn name(&self) -> &str {
+        "prop-asked"
+    }
+
+    fn show_root(&self) -> String {
+        self.note();
+        String::from("/")
+    }
+
+    fn show_options(&self) -> String {
+        self.note();
+        String::new()
+    }
+}
+
+/// `fs.mount-max` lets a namespace have 100000 mounts. What works on the table
+/// allocates by their number, so it does that with no spinlock held.
+fn table_is_not_behind_a_spinlock() -> Outcome {
+    let host = shared_ns()?;
+    let peer = host.snapshot();
+    let asked = TcbArc::new(Asked {
+        fs: MemFs::new("prop-asked"),
+        in_spinlock: AtomicBool::new(false),
+    });
+    let authority = bootstrap_mount_authority();
+    let check = |why: &'static str| {
+        if asked.in_spinlock.swap(false, Ordering::AcqRel) {
+            Err(why)
+        } else {
+            Ok(())
+        }
+    };
+    host.mount_arc_on_top(&authority, "/s/a", asked.clone(), 0, None)
+        .map_err(|_| "mounting the asking filesystem failed")?;
+    mount(&host, "/s/a/b", "prop-below")?;
+    if !has(&peer, "/s/a/b") {
+        return Err("a mount did not reach the peer");
+    }
+    check("an attach works on the mount table with a spinlock held")?;
+    if host.list_mountinfo().len() != 4 {
+        return Err("mountinfo does not list each mount once");
+    }
+    check("mountinfo is made with a spinlock held")?;
+    host.unmount_tree("/s/a")
+        .map_err(|_| "the unmount of a tree failed")?;
+    if has(&peer, "/s/a") || has(&peer, "/s/a/b") {
+        return Err("an unmount did not reach the peer");
+    }
+    check("an unmount works on the mount table with a spinlock held")
+}
+
+fn smoke_propagation_table_is_not_behind_a_spinlock() -> TestResult {
+    report(table_is_not_behind_a_spinlock())
+}
+kernel_test_in!(
+    "filesystem/propagation",
+    smoke_propagation_table_is_not_behind_a_spinlock
 );

@@ -2978,7 +2978,8 @@ fn subscribe_event(
     if rd_u32(b, 0) != V4L2_EVENT_CTRL {
         return errno(EINVAL);
     }
-    let mut g = dev.lock();
+    // A program decides how many files listen.
+    let mut g = narf_lib::sync::lock_with_spare_in(|| dev.lock(), |g| &mut g.listeners, 1);
     let Some(control) = listed(&g.controls).find(|c| c.id == id) else {
         return errno(EINVAL);
     };

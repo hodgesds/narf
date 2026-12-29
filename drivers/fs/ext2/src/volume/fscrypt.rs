@@ -255,13 +255,8 @@ impl<B: BlockDevice + 'static> Ext2Volume<B> {
     /// after locking what could be locked.
     pub(crate) async fn fscrypt_lock_files(&self, mk: &Arc<MasterKey>) -> Result<(), FsError> {
         let synced = self.sync_filesystem().await;
-        let nodes: Vec<_> = self
-            .icache
-            .lock()
-            .values()
-            .filter_map(|weak| weak.upgrade())
-            .filter(|node| node.fscrypt_uses(mk))
-            .collect();
+        let mut nodes = self.live_nodes();
+        nodes.retain(|node| node.fscrypt_uses(mk));
         let targets: Vec<usize> = nodes
             .iter()
             .map(|node| TcbArc::as_ptr(node) as *const () as usize)

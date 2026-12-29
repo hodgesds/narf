@@ -153,10 +153,7 @@ fn map_page(space: u64, ops: &TcbArc<dyn FileOps>, offset: u64) -> Option<PhysAd
         offset,
         TcbArc::clone(ops),
         None,
-        Some(FileWriteback {
-            offset,
-            phys: alloc::vec![phys],
-        }),
+        true,
     );
     Some(phys)
 }

@@ -746,8 +746,9 @@ impl Plan {
                                     p.damage = if blob == 0 {
                                         crate::drm::fb_cmd::Damage::Full
                                     } else {
-                                        crate::drm::fb_cmd::Damage::from_blob(
-                                            card.property_blob(blob).ok_or(FsError::InvalidData)?,
+                                        crate::drm::fb_cmd::Damage::from_shared(
+                                            card.shared_property_blob(blob)
+                                                .ok_or(FsError::InvalidData)?,
                                         )
                                         .map_err(|()| FsError::InvalidData)?
                                     };
@@ -1579,7 +1580,7 @@ fn copy_to_hdmi_scanout(
         if !intel.object.sync_for_cpu_read() {
             return Err(crate::intel_gpu_user::io_error());
         }
-        pages = Some(intel.object.pages().collect::<Vec<_>>());
+        pages = Some(intel.object.page_list()?);
         intel.object.size()
     } else {
         let source = {
@@ -1661,7 +1662,7 @@ where
         if !intel.object.sync_for_cpu_read() {
             return Err(crate::intel_gpu_user::io_error());
         }
-        pages = Some(intel.object.pages().collect::<Vec<_>>());
+        pages = Some(intel.object.page_list()?);
         intel.object.size()
     } else {
         let source = {

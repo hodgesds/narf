@@ -16,7 +16,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 use narf_lib::tcb_arena::TcbVec;
 
-use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
+use narf_lib::sync::{lock_with_spare, shared_arc, IrqSafeSpinLock};
 
 use super::Kobject;
 use crate::published::{self, Published};
@@ -84,7 +84,7 @@ pub fn set(kobj: &TcbArc<Kobject>, name: &'static str, ops: BinOps) {
     forget(|(k, n, _)| {
         k.strong_count() == 0 || (core::ptr::eq(k.as_ptr(), TcbArc::as_ptr(kobj)) && *n == name)
     });
-    OPS.lock().push((TcbArc::downgrade(kobj), name, ops));
+    lock_with_spare(|| OPS.lock(), 1).push((TcbArc::downgrade(kobj), name, ops));
 }
 
 /// Drop the entries that are `gone`, each with the lock released: what a

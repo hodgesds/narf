@@ -5,7 +5,7 @@
 //! Ordered SDMA5.2 kernel VRAM work. A reset never completes a clear:
 //! the whole front request is replayed before any later recycled-range clear.
 use crate::amdgpu_navi22_submit::{KernelOp, MAX_PACKET_BYTES};
-use alloc::{collections::VecDeque, sync::Arc};
+use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_filesystem::{DrmFence, FsError};
 use narf_lib::sync::SharedRegistryLock;
@@ -61,7 +61,7 @@ impl core::fmt::Debug for Request {
 }
 #[derive(Debug, Default)]
 struct State {
-    queued: VecDeque<Request>,
+    queued: narf_lib::tcb_map::TcbQueue<Request>,
     draining: bool,
     /// Enqueues and recovery publication wake a failed drain without losing
     /// a kick that raced its final error check.
@@ -205,7 +205,10 @@ impl Engine {
         let done = TcbArc::new(Completion(AtomicBool::new(false)));
         {
             let mut state = self.state.lock();
-            state.queued.try_reserve(1).map_err(|_| FsError::NoSpace)?;
+            state
+                .queued
+                .try_reserve_one()
+                .map_err(|()| FsError::NoSpace)?;
             state.queued.push_back(Request {
                 op,
                 done: done.clone(),

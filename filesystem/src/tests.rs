@@ -9558,9 +9558,11 @@ fn smoke_devfs_console_vt_activate_forwards() -> TestResult {
     struct ContextStub;
     impl crate::IoctlContext for ContextStub {
         fn read(&self, _: u64, _: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             Err(FsError::BadAddress)
         }
         fn write(&self, _: u64, _: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             Err(FsError::BadAddress)
         }
         fn nonblocking(&self) -> bool {
@@ -11736,9 +11738,11 @@ fn smoke_ioctl_reserve_fd_create_vm_shape() -> TestResult {
     }
     impl IoctlContext for Model {
         fn read(&self, _: u64, _: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             Err(FsError::BadAddress)
         }
         fn write(&self, _: u64, _: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             Err(FsError::BadAddress)
         }
         fn nonblocking(&self) -> bool {

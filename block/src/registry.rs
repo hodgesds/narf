@@ -31,6 +31,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
 
 use narf_lib::shared_alloc::{shared_clone, SharedAllocScope};
 use narf_lib::sync::{shared_arc, IrqSafeSpinLock};
@@ -1104,6 +1105,12 @@ pub(crate) fn resize_partition(
 
 /// Snapshot of currently-registered block devices.
 pub fn block_devices() -> Vec<RegisteredBlockDevice> {
+    block_devices_in_pieces().into_iter().collect()
+}
+
+/// [`block_devices`] for a caller that holds a spinlock, where one allocation
+/// cannot be long.
+pub fn block_devices_in_pieces() -> TcbChunks<RegisteredBlockDevice> {
     REGISTRY.lock().iter().cloned().collect()
 }
 
@@ -1218,7 +1225,7 @@ pub(crate) fn knobs_by_name(
 /// userspace may have added behind the driver's back (`BLKPG`). No-op if the
 /// name is not present. Used by hot-unplug paths and by test teardown.
 pub fn unregister_block_device(name: &str) {
-    let removed: Vec<_> = {
+    let removed: TcbChunks<_> = {
         let mut g = REGISTRY.lock();
         let gone = |e: &RegisteredBlockDevice| e.name == name || e.is_partition_of(name);
         let removed = g.iter().filter(|e| gone(e)).cloned().collect();

@@ -16,6 +16,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbArc;
 
+use narf_lib::tcb_map::TcbChunks;
 use narf_scheduler::narf_time::timer::{jiffies, msecs_to_jiffies};
 
 use super::ad::notify_later;
@@ -506,7 +507,7 @@ pub(super) fn bond_arp_monitor(bond: &TcbArc<BondDev>) -> Option<u64> {
 fn loadbalance_arp_mon(bond: &TcbArc<BondDev>, up: &UpSet) {
     let mut do_failover = false;
     let mut state_changed = false;
-    let probers: Vec<DevUid> = {
+    let probers: TcbChunks<DevUid> = {
         let mut guard = bond.state.lock();
         let s = &mut *guard;
         let p = &s.params;
@@ -549,7 +550,7 @@ fn loadbalance_arp_mon(bond: &TcbArc<BondDev>, up: &UpSet) {
         if !s.open {
             return;
         }
-        let mut changed: Vec<String> = Vec::new();
+        let mut changed: TcbChunks<String> = TcbChunks::new();
         for sl in &mut s.slaves {
             if let Some(new) = sl.link_new_state.take() {
                 sl.link = new;
@@ -644,7 +645,7 @@ fn ab_arp_commit(bond: &TcbArc<BondDev>) {
     let changed = {
         let mut guard = bond.state.lock();
         let s = &mut *guard;
-        let mut changed: Vec<String> = Vec::new();
+        let mut changed: TcbChunks<String> = TcbChunks::new();
         for at in 0..s.slaves.len() {
             let sl = &mut s.slaves[at];
             let Some(new) = sl.link_new_state.take() else {

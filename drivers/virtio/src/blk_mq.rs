@@ -32,7 +32,7 @@ use core::task::{Context, Poll, Waker};
 
 use narf_io::DmaBuffer;
 use narf_lib::sync::{IrqSafeSpinLock, SharedRegistryLock};
-use narf_lib::tcb_arena::TcbDeque;
+use narf_lib::tcb_map::TcbQueue;
 use narf_lib::waker_list::WakerSlot;
 use narf_time::device_timer::DeviceTimer;
 use narf_time::timer as wheel;
@@ -154,7 +154,7 @@ impl Slot {
 
 struct TagState {
     free: VecDeque<u16>,
-    waiters: TcbDeque<Waker>,
+    waiters: TcbQueue<Waker>,
 }
 
 /// Outcome of a posted request.
@@ -231,7 +231,7 @@ impl BlkQueue {
             slots: slots.into_boxed_slice(),
             tags: IrqSafeSpinLock::new(TagState {
                 free,
-                waiters: TcbDeque::with_capacity(n),
+                waiters: TcbQueue::new(),
             }),
             inflight: SharedRegistryLock::new(BTreeMap::new()),
             max_segs: MAX_SEGMENTS.min(qsize.saturating_sub(2)).max(1),

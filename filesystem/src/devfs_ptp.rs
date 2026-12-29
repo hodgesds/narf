@@ -378,10 +378,12 @@ mod tests {
     }
     impl IoctlContext for User {
         fn read(&self, _: u64, b: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             b.copy_from_slice(&self.input[..b.len()]);
             Ok(())
         }
         fn write(&self, _: u64, b: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             *self.output.lock() = b.to_vec();
             Ok(())
         }
@@ -482,10 +484,12 @@ mod tests {
     }
     impl IoctlContext for Req {
         fn read(&self, _: u64, b: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             b.copy_from_slice(&self.input[..b.len()]);
             Ok(())
         }
         fn write(&self, _: u64, b: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             *self.output.lock() = b.to_vec();
             Ok(())
         }

@@ -81,17 +81,25 @@ pub(crate) fn of(identity: usize) -> Option<Arc<dyn NsOwner>> {
 /// `put_user_ns`). For whoever dropped what may have been the last reference
 /// to a filesystem.
 pub fn release_unused() {
-    let mut owned = OWNED.lock();
-    let gone: Vec<usize> = owned
-        .iter()
-        .filter(|(_, entry)| !entry.is_live())
-        .map(|(identity, _)| *identity)
-        .collect();
-    let unused: Vec<Owned> = gone
-        .iter()
-        .filter_map(|identity| owned.remove(identity))
-        .collect();
-    drop(owned);
-    // Outside the lock, as in `record`.
-    drop(unused);
+    /// So many go with the lock held once.
+    const TAKEN: usize = 32;
+    loop {
+        let mut owned = OWNED.lock();
+        let gone: Vec<usize> = owned
+            .iter()
+            .filter(|(_, entry)| !entry.is_live())
+            .map(|(identity, _)| *identity)
+            .take(TAKEN)
+            .collect();
+        let unused: Vec<Owned> = gone
+            .iter()
+            .filter_map(|identity| owned.remove(identity))
+            .collect();
+        drop(owned);
+        if unused.is_empty() {
+            return;
+        }
+        // Outside the lock, as in `record`.
+        drop(unused);
+    }
 }

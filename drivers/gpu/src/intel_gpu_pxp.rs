@@ -51,10 +51,10 @@ use crate::intel_gpu_aux::MmioWindow;
 use alloc::{
     boxed::Box,
     sync::{Arc, Weak},
-    vec::Vec,
 };
 use core::task::Poll;
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_map::TcbChunks;
 
 /// Default-off opt-in for PXP, with the shared pre-`--` grammar of
 /// `narf.intel.media_gt=1` and `narf.intel.gsc=1`.
@@ -405,7 +405,7 @@ struct Core {
     key_instance: u32,
     last_suspend_key_instance: u32,
     needs_termination_on_resume: bool,
-    queues: Vec<Member>,
+    queues: TcbChunks<Member>,
     readiness: Readiness,
     /// GT1 runs with KCR enabled: between init or resume and suspend.
     live: bool,
@@ -456,7 +456,7 @@ impl Core {
 /// still alive (its admission closes; NARF never fabricates a completion of
 /// a job already running), then the list entries and their runtime-PM
 /// references go, outside the PXP lock.
-fn kill(members: Vec<Member>) {
+fn kill(members: TcbChunks<Member>) {
     for member in &members {
         if let Some(context) = member.context.upgrade() {
             context.request_ban();
@@ -558,7 +558,7 @@ impl Pxp {
                 key_instance: 1,
                 last_suspend_key_instance: 1,
                 needs_termination_on_resume: false,
-                queues: Vec::new(),
+                queues: TcbChunks::new(),
                 readiness: Readiness::Pending,
                 live: true,
             }),
@@ -690,7 +690,7 @@ impl Pxp {
                 Phase::Add => match core.status {
                     Status::Active => {
                         let member = add.member.take().expect("one add per queue");
-                        if core.queues.try_reserve(1).is_err() {
+                        if core.queues.try_reserve_one().is_err() {
                             drop(core);
                             drop(member);
                             return Poll::Ready(Err(PxpError::NoMemory));
@@ -793,7 +793,7 @@ impl Pxp {
             if invalidate {
                 core::mem::take(&mut core.queues)
             } else {
-                Vec::new()
+                TcbChunks::new()
             }
         };
         kill(killed);
@@ -825,16 +825,16 @@ impl Pxp {
     /// pxp_events_work. State-only events (a completion, a termination
     /// request while one runs) are applied here; the queues an IRQ
     /// termination kills are returned with it.
-    fn next_work(&self) -> Option<(Work, Vec<Member>)> {
+    fn next_work(&self) -> Option<(Work, TcbChunks<Member>)> {
         let mut core = self.core.lock();
         if !core.live {
             return None;
         }
         if let Some(ticket) = core.owe_start.take() {
-            return Some((Work::Start(ticket), Vec::new()));
+            return Some((Work::Start(ticket), TcbChunks::new()));
         }
         if let Some(ticket) = core.owe_termination.take() {
-            return Some((Work::Terminate(Some(ticket)), Vec::new()));
+            return Some((Work::Terminate(Some(ticket)), TcbChunks::new()));
         }
         loop {
             let mut events = core::mem::take(&mut core.events);
@@ -850,7 +850,7 @@ impl Pxp {
             }
             if events & TERMINATION_REQUEST != 0 {
                 if hw_only {
-                    return Some((Work::Terminate(None), Vec::new()));
+                    return Some((Work::Terminate(None), TcbChunks::new()));
                 }
                 // pxp_terminate: the prep, then pxp_invalidate_queues.
                 if core.prep_for_termination() {

@@ -263,7 +263,7 @@ fn devices_below(map: &Mapping) -> Vec<&'static str> {
 
 /// Levels of mapped devices stacked on the device `name`.
 fn levels_above(name: &'static str) -> usize {
-    let maps = DEVICES.lock().clone();
+    let maps = super::mappings();
     let mut level = vec![name];
     for levels in 0..MAX_STACK {
         let above: Vec<_> = maps
@@ -562,7 +562,7 @@ fn remove(map: &TcbArc<Mapping>, cookie: u32) -> bool {
 /// with `only_deferred`, touch only those so flagged.
 fn remove_all(mark: bool, only_deferred: bool) {
     loop {
-        let maps = DEVICES.lock().clone();
+        let maps = super::mappings();
         let mut progress = false;
         for map in &maps {
             if only_deferred && !map.metadata.lock().deferred_remove {
@@ -635,20 +635,22 @@ fn dev_rename(b: &mut [u8], size: usize) -> Result<(), FsError> {
     }
     let map = find(b)?;
     let asked = field(&b[NAME]).to_vec();
-    let announced = {
+    let (announced, names) = {
         let mut md = map.metadata.lock();
-        if !uuid {
-            md.name = new;
+        let names = if !uuid {
+            let new_name = new.clone();
+            Some((core::mem::replace(&mut md.name, new), new_name))
         } else if md.uuid.is_empty() {
             md.uuid = new;
+            None
         } else {
             // "Unable to change uuid"
             return Err(FsError::InvalidData);
-        }
-        md.announced
+        };
+        (md.announced, names)
     };
-    if !uuid {
-        forget_mapper_links(map.registry_name);
+    if let Some((old, new)) = &names {
+        forget_mapper_links(map.registry_name, &[old, new]);
     }
     map.live.wake_table_event();
     crate::sysfs::refresh_block_devices();
@@ -681,7 +683,7 @@ const DOESNT_HAVE_UUID: u32 = 2;
 /// whose name and uuid start with those given.
 fn list_devices(b: &mut [u8], size: usize) {
     let uuids = u32_at(b, 28) & UUID_FLAG != 0;
-    let mut maps = DEVICES.lock().clone();
+    let mut maps = super::mappings();
     maps.retain(|m| {
         let md = m.metadata.lock();
         md.name.as_bytes().starts_with(field(&b[NAME]))
@@ -692,6 +694,8 @@ fn list_devices(b: &mut [u8], size: usize) {
     let mut last = None;
     for map in &maps {
         let event_nr = map.live.event_nr();
+        // As much as an entry can have, with the lock free.
+        body.reserve(align8(12 + NAME.len() + 1) + 8 + align8(8 + UUID.len() + 1));
         let md = map.metadata.lock();
         let start = body.len();
         let event_at = start + align8(12 + md.name.len() + 1);

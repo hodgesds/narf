@@ -1497,7 +1497,7 @@ impl Backend {
     async fn submit_request(
         &self,
         context: narf_lib::tcb_arena::TcbArc<crate::intel_gpu_user::UserContext>,
-        batch: crate::intel_gpu_user::UserBatch,
+        mut batch: crate::intel_gpu_user::UserBatch,
         output: Option<&crate::intel_gpu_user::UserOutput<'_>>,
     ) -> Result<narf_lib::tcb_arena::TcbArc<CompletionFence>, crate::intel_gpu_user::OutputError>
     {
@@ -1506,6 +1506,11 @@ impl Backend {
             .owner
             .upgrade()
             .ok_or(narf_filesystem::FsError::NoDevice)?;
+        // This takes as long as the job maps memory, and everybody else waits for
+        // the owner's lock. Under it the scheduler finds it done.
+        if let Some(dma) = crate::intel_gpu::dma::for_bar(owner.pending.bar.phys.raw()) {
+            batch.0.prepare_dma(Some(dma))?;
+        }
         let awake = Awake::take(&owner).await?;
         let mut state = owner.lock_running().await;
         if state.phase != Phase::Running || owner.suspended.load(Ordering::Acquire) {

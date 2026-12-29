@@ -46,6 +46,7 @@ use narf_lib::id::DomainId;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::{TcbString, TcbVec};
+use narf_lib::tcb_map::TcbChunks;
 
 /// Linux `enum rpm_status` (without `RPM_INVALID` / `RPM_BLOCKED`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -209,7 +210,7 @@ struct Inner {
     timer_autosuspends: bool,
     /// The parent reference this device's active state holds.
     counted_in_parent: bool,
-    waiters: TcbVec<Waker>,
+    waiters: TcbChunks<Waker>,
     suspends: u64,
     resumes: u64,
     accounting_at_ns: u64,
@@ -264,7 +265,7 @@ impl fmt::Debug for RuntimePmDevice {
 struct Deferred {
     queue_work: bool,
     arm_timer: Option<u64>,
-    wake: TcbVec<Waker>,
+    wake: TcbChunks<Waker>,
 }
 
 impl RuntimePmDevice {
@@ -305,7 +306,7 @@ impl RuntimePmDevice {
                 timer_expires: 0,
                 timer_autosuspends: false,
                 counted_in_parent: false,
-                waiters: TcbVec::new(),
+                waiters: TcbChunks::new(),
                 suspends: 0,
                 resumes: 0,
                 accounting_at_ns: 0,

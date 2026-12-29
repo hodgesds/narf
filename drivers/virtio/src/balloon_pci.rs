@@ -322,6 +322,7 @@ impl VirtioBalloonPci {
     /// to `MAX_PFNS_PER_REQ` (1024) per call by the scratch buffer.
     pub fn inflate(&self, pfns: &[u32]) -> Result<(), VirtioPciError> {
         self.submit_pfns(/*queue=*/ 0, pfns)?;
+        narf_lib::sync::vec_reserve_outside_lock(&self.inflated, pfns.len());
         self.inflated.lock().extend_from_slice(pfns);
         self.note_actual(pfns.len() as i64);
         Ok(())

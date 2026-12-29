@@ -501,7 +501,7 @@ impl Attachment {
         // The consuming batch/plane performs requester mapping and retains
         // its owner; this private table never publishes a system-memory IOVA.
         let mut segments: Vec<Segment> = Vec::new();
-        for page in self.object.pages() {
+        for page in self.object.page_list()? {
             let dma = page; // private CPU backing; mapped at the consuming requester
             match segments.last_mut() {
                 Some(last)
@@ -552,12 +552,18 @@ impl Drop for Attachment {
 #[derive(Debug)]
 pub(crate) struct Import {
     card: u32,
+    /// `import_attach->dmabuf`, which lives as long as the import.
+    _export: crate::intel_gpu_gem::ExportRef,
     attachment: Attachment,
 }
 
 impl Import {
     pub(crate) fn new(card: u32, attachment: Attachment) -> Self {
-        Self { card, attachment }
+        Self {
+            card,
+            _export: crate::intel_gpu_gem::ExportRef::new(attachment.object().clone()),
+            attachment,
+        }
     }
     pub(crate) fn card(&self) -> u32 {
         self.card

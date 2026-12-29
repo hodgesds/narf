@@ -5,8 +5,10 @@
 // Raw atomic/legacy UAPI -> actual FIFO -> Gen12 native color owners.
 // Display12's fine/coarse readout is deliberately unusable in the model.
 use super::*;
-use crate::intel_gpu_color::{Profile, MAX_COLOR_BLOB, MAX_COLOR_BLOB_TOTAL};
+use crate::intel_gpu_color::Profile;
 use crate::intel_gpu_gt::Gen12Platform;
+/// The GAMMA_LUT of display 12: 262145 entries of `struct drm_color_lut`.
+const DISPLAY12_BLOB: usize = 2097160;
 fn families() -> [Gen12Platform; 4] {
     [
         Gen12Platform::TigerLake,
@@ -418,60 +420,48 @@ kernel_test_in!(
     smoke_gen12_lut_raw_readable_loss_or_dsb_fault_never_publishes_and_retains_dma
 );
 
-fn smoke_gen12_lut_raw_create_blob_exact_abi_and_total_storage_bound() -> TestResult {
-    let (_, mode, _, _, _, _) = fixture(Gen12Platform::TigerLake);
-    assert_eq!(MAX_COLOR_BLOB, 2097160);
-    assert_eq!(property_blob_limit(&mode.lock()), 2097160);
-    let mut wire = [0; 16];
-    wire[..8].copy_from_slice(&4096u64.to_le_bytes());
-    wire[8..12].copy_from_slice(&(MAX_COLOR_BLOB as u32).to_le_bytes());
-    create_property_blob_owned(&mode, &mut wire, |ptr, len| {
-        assert_eq!(ptr, 4096);
-        assert_eq!(len, 2097160);
-        Ok(gamma(Profile::Display12, false))
-    })
-    .unwrap();
-    let id = u32::from_le_bytes(wire[12..16].try_into().unwrap());
-    assert_eq!(mode.lock().property_blob(id).unwrap().len(), 2097160);
-    wire[8..12].copy_from_slice(&((MAX_COLOR_BLOB + 1) as u32).to_le_bytes());
-    assert_eq!(
-        create_property_blob_owned(&mode, &mut wire, |_, _| panic!("oversized blob copied")),
-        Err(FsError::InvalidData)
-    );
-    // Includes retained, user-destroyed blobs: storage accounting follows the
-    // actual Card allocation, rather than only live userspace handles.
-    let mut ids = vec![id];
-    for _ in 1..MAX_COLOR_BLOB_TOTAL / MAX_COLOR_BLOB {
-        ids.push(
-            mode.lock()
-                .create_property_blob(vec![0; MAX_COLOR_BLOB])
-                .unwrap(),
-        );
+/// drm_property_create_blob: a length of 0 or past INT_MAX with the header is
+/// EINVAL, and no other length is, whatever the card needs. Blobs have no limit
+/// in bytes, one by one or together.
+fn smoke_property_blobs_have_no_limit_but_memory() -> TestResult {
+    const LONGEST: usize = MAX_PROPERTY_BLOB;
+    for family in [Gen12Platform::TigerLake, Gen12Platform::AlderLakeP] {
+        let (_, mode, _, _, _, _) = fixture(family);
+        let mut wire = [0; 16];
+        wire[..8].copy_from_slice(&4096u64.to_le_bytes());
+        for refused in [0, LONGEST as u32 + 1, u32::MAX] {
+            wire[8..12].copy_from_slice(&refused.to_le_bytes());
+            assert_eq!(
+                create_property_blob_owned(&mode, &mut wire, |_, _| panic!("copied")),
+                Err(FsError::InvalidData)
+            );
+        }
+        // Nine of these were more than a card had for all blobs together, and
+        // one more than what a card that is not of display 12 took.
+        let mut ids = Vec::new();
+        for _ in 0..9 {
+            wire[8..12].copy_from_slice(&(DISPLAY12_BLOB as u32).to_le_bytes());
+            create_property_blob_owned(&mode, &mut wire, |ptr, len| {
+                assert_eq!((ptr, len), (4096, DISPLAY12_BLOB));
+                Ok(vec![7; len])
+            })
+            .unwrap();
+            ids.push(u32::from_le_bytes(wire[12..16].try_into().unwrap()));
+        }
+        for &id in &ids {
+            let blob = mode.lock().shared_property_blob(id).unwrap();
+            assert_eq!(blob.len(), DISPLAY12_BLOB);
+            assert!(mode.lock().destroy_property_blob(id));
+            // A reader that has the bytes keeps them.
+            assert!(mode.lock().property_blob(id).is_none());
+            assert_eq!(blob[DISPLAY12_BLOB - 1], 7);
+        }
     }
-    assert!(mode
-        .lock()
-        .create_property_blob(vec![0; MAX_COLOR_BLOB])
-        .is_err());
-    assert!(mode.lock().intel_retain_blob(ids[0]));
-    mode.lock().destroy_property_blob(ids[0]);
-    assert!(
-        mode.lock()
-            .create_property_blob(vec![0; MAX_COLOR_BLOB])
-            .is_err(),
-        "destroyed pinned blob still consumes the Card budget"
-    );
-    mode.lock().intel_release_blob(ids[0]);
-    assert!(mode
-        .lock()
-        .create_property_blob(vec![0; MAX_COLOR_BLOB])
-        .is_ok());
-    let (_, other, _, _, _, _) = fixture(Gen12Platform::AlderLakeP);
-    assert_eq!(property_blob_limit(&other.lock()), 1024 * 1024);
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/intel_gpu_kms",
-    smoke_gen12_lut_raw_create_blob_exact_abi_and_total_storage_bound
+    smoke_property_blobs_have_no_limit_but_memory
 );
 
 fn smoke_gen12_lut_raw_legacy256_set_get_and_dirty_bypass_reentry_full_rewrite() -> TestResult {
@@ -634,32 +624,23 @@ kernel_test_in!(
     smoke_gen12_lut_raw_test_only_accepts_native_but_refuses_unqualified_joint
 );
 
-fn smoke_gen12_lut_concurrent_copy_budget_reserves_before_copy_and_releases_on_error() -> TestResult
-{
+/// A copy that faults leaves no blob.
+fn smoke_property_blob_with_a_bad_address_is_not_made() -> TestResult {
     let (_, mode, _, _, _, _) = fixture(Gen12Platform::TigerLake);
-    let budget = reserve_property_blob_copy(&mode, MAX_COLOR_BLOB_TOTAL).unwrap();
     let mut wire = [0; 16];
-    wire[8..12].copy_from_slice(&(MAX_COLOR_BLOB as u32).to_le_bytes());
-    assert_eq!(
-        create_property_blob_owned(&mode, &mut wire, |_, _| panic!(
-            "unreserved large user copy"
-        )),
-        Err(FsError::OutOfMemory)
-    );
-    drop(budget);
+    wire[8..12].copy_from_slice(&(DISPLAY12_BLOB as u32).to_le_bytes());
+    let made = mode.lock().property_blobs.iter().count();
     assert_eq!(
         create_property_blob_owned(&mode, &mut wire, |_, _| Err(FsError::BadAddress)),
         Err(FsError::BadAddress)
     );
-    assert!(
-        reserve_property_blob_copy(&mode, MAX_COLOR_BLOB_TOTAL).is_ok(),
-        "failed copy must return its full staging budget"
-    );
+    assert_eq!(wire[12..16], [0; 4]);
+    assert_eq!(mode.lock().property_blobs.iter().count(), made);
     TestResult::Pass
 }
 kernel_test_in!(
     "drivers/gpu/intel_gpu_kms",
-    smoke_gen12_lut_concurrent_copy_budget_reserves_before_copy_and_releases_on_error
+    smoke_property_blob_with_a_bad_address_is_not_made
 );
 
 fn smoke_gen12_lut_raw_missing_pipeline_or_resource_proof_refuses_before_dma() -> TestResult {

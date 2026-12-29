@@ -40,6 +40,7 @@ use narf_filesystem::{
     FileOps, FsError, FsFuture, IoctlContext, Mode, Stat, POLL_HUP, POLL_IN, POLL_OUT,
 };
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::errno::{to_ret as err, *};
 use crate::handlers::{copy_from_user, copy_to_user, current_task_id};
@@ -769,7 +770,7 @@ struct UserNotifResponse {
 
 struct UserNotifState {
     next_id: u64,
-    pending: Vec<UserNotification>,
+    pending: TcbChunks<UserNotification>,
     /// `seccomp_notify_detach`: the last descriptor is closed, and nobody
     /// answers any more.
     closed: bool,
@@ -827,7 +828,7 @@ impl UserNotifListener {
                 // Zero is not a valid notification id. Saturation is harmless
                 // in practice, but preserve non-zero ids even then.
                 next_id: 1,
-                pending: Vec::new(),
+                pending: TcbChunks::new(),
                 closed: false,
                 unused: false,
             }),

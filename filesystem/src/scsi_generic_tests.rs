@@ -259,6 +259,7 @@ impl User {
 
 impl IoctlContext for User {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let at = address.checked_sub(BASE).ok_or(FsError::BadAddress)? as usize;
         let bytes = self.bytes.lock();
         let from = bytes.get(at..).and_then(|b| b.get(..destination.len()));
@@ -267,6 +268,7 @@ impl IoctlContext for User {
     }
 
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let at = address.checked_sub(BASE).ok_or(FsError::BadAddress)? as usize;
         let mut bytes = self.bytes.lock();
         let to = bytes.get_mut(at..).and_then(|b| b.get_mut(..source.len()));

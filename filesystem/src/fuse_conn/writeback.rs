@@ -14,6 +14,8 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbArc;
 
+use narf_lib::tcb_map::TcbQueue;
+
 use super::request::encode_front;
 use super::{
     answer_sizes, errno_to_fs_error, request_context, FuseConnection, FuseHandle, FuseInode,
@@ -41,7 +43,7 @@ pub(super) struct PageWrites {
     in_flight: u32,
     /// `FUSE_NOWRITE`: none starts now, for the size is about to change.
     held: bool,
-    queued: Vec<PagesWrite>,
+    queued: TcbQueue<PagesWrite>,
 }
 
 /// While this is there, no page is on its way to the server.
@@ -205,7 +207,7 @@ impl FuseInode {
             {
                 let mut writes = self.page_writes.lock();
                 if writes.held {
-                    writes.queued.push(write);
+                    writes.queued.push_back(write);
                     continue;
                 }
                 writes.in_flight += 1;

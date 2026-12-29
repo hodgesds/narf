@@ -805,9 +805,11 @@ mod tests {
 
     impl IoctlContext for NullCtx {
         fn read(&self, _address: u64, _dest: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             Err(FsError::BadAddress)
         }
         fn write(&self, _address: u64, _src: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             Err(FsError::BadAddress)
         }
         fn nonblocking(&self) -> bool {

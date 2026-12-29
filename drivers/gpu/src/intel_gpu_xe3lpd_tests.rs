@@ -21,6 +21,7 @@ use crate::intel_gpu_xelpg_wm::{self as wm, Latency, Surface, Tiling};
 use alloc::{collections::BTreeMap, vec, vec::Vec};
 use core::cell::{Cell, RefCell};
 use narf_kernel_test::{kernel_test_in, TestResult};
+#[cfg(target_arch = "x86_64")]
 use narf_lib::tcb_arena::TcbArc;
 
 /// A plain register file: reads return the stored value (0 when unset) and

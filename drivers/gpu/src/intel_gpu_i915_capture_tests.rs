@@ -789,8 +789,15 @@ fn smoke_i915_capture_protected_bundle_includes_real_native_parallel_sources() -
         EngineSet::of(&[Engine::Ccs3])
     ])
     .unwrap();
-    let batch =
-        ResidentBatch::from_vm_parallel(GtPlatform::Battlemage, &[], None, 2, false, None).unwrap();
+    let batch = narf_scheduler::block_on_spin(ResidentBatch::from_user_vm(
+        GtPlatform::Battlemage,
+        &[],
+        None,
+        Some(2),
+        false,
+        None,
+    ))
+    .unwrap();
     let (native_id, native_fence) = gt
         .submit_user_batch(600, native.clone(), UserBatch(batch))
         .unwrap();
@@ -1156,9 +1163,11 @@ struct Output {
 }
 impl IoctlContext for Output {
     fn read(&self, at: u64, out: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         self.wire.read(at, out)
     }
     fn write(&self, at: u64, data: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         if at == 120 && self.fail.load(core::sync::atomic::Ordering::Acquire) {
             return Err(FsError::BadAddress);
         }

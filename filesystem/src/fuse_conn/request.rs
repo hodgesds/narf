@@ -17,7 +17,7 @@ use narf_lib::tcb_arena::TcbVec;
 use narf_lib::tcb_arena::{TcbArc, TcbWeak};
 
 use narf_lib::readiness::WaitQueue;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, snapshot_pre_reserved, IrqSafeSpinLock};
 use narf_scheduler::workqueue::{self, DelayedWork, WorkFn, WorkRef};
 
 use super::{
@@ -254,6 +254,7 @@ impl FuseConnection {
         end: Option<BackgroundEnd>,
     ) {
         let unique = wire_unique(&message);
+        let message = TcbVec::from(message);
         let background = Background {
             sizes,
             end,
@@ -271,7 +272,7 @@ impl FuseConnection {
                 } else {
                     self.background_deferred
                         .lock()
-                        .push_back((message.into_iter().collect(), background));
+                        .push_back((message, background));
                 }
                 None
             }
@@ -291,6 +292,7 @@ impl FuseConnection {
         bodies: Vec<Vec<u8>>,
     ) -> Vec<Result<Vec<u8>, FsError>> {
         self.admit().await.ok();
+        let mut answers = Vec::with_capacity(bodies.len());
         let slots: ReplySlots = TcbArc::new(IrqSafeSpinLock::new(
             core::iter::repeat_with(|| None)
                 .take(bodies.len())
@@ -307,11 +309,10 @@ impl FuseConnection {
         }
         let done = || slots.lock().iter().all(Option::is_some);
         let _ = self.wait_until(&self.request_wait, &done).await;
-        let mut slots = slots.lock();
-        slots
-            .iter_mut()
-            .map(|slot| slot.take().unwrap_or(Err(FsError::Interrupted)))
-            .collect()
+        for slot in slots.lock().iter_mut() {
+            answers.push(slot.take().unwrap_or(Err(FsError::Interrupted)));
+        }
+        answers
     }
 
     /// End the background requests of a connection that is gone.
@@ -346,18 +347,14 @@ impl FuseConnection {
         }
         // The daemon is told of a signal after it has read the request again.
         (self.interrupts.lock()).retain(|&unique| !again.contains_key(&request_of(unique)));
+        let again = Vec::from_iter(again.into_values());
         {
             let mut pending = self.pending.lock();
             // `disconnect` clears the queue, and has ended the callers.
             if !self.is_connected() {
                 return;
             }
-            for message in again
-                .into_values()
-                .collect::<alloc::vec::Vec<_>>()
-                .into_iter()
-                .rev()
-            {
+            for message in again.into_iter().rev() {
                 pending.push_front(message);
             }
         }
@@ -378,7 +375,7 @@ impl FuseConnection {
 
     /// `set_request_timeout`: from here on `conn` is looked at regularly.
     pub(super) fn watch_background(self: &TcbArc<Self>) {
-        TIMED.lock().push(TcbArc::downgrade(self));
+        lock_with_spare(|| TIMED.lock(), 1).push(TcbArc::downgrade(self));
         queue_timeout_check();
     }
 
@@ -411,16 +408,19 @@ fn queue_timeout_check() {
 /// `fuse_check_timeout`: a server that holds a request for longer than it said
 /// it would loses its connection.
 fn check_timeouts(_: WorkRef) {
-    let conns: Vec<TcbArc<FuseConnection>> = {
-        let mut timed = TIMED.lock();
-        let conns: Vec<_> = timed
+    let (conns, gone): (Vec<TcbArc<FuseConnection>>, Vec<_>) = snapshot_pre_reserved(
+        || TIMED.lock(),
+        |timed| timed.len(),
+        |timed, conns| conns.extend(timed.iter().filter_map(TcbWeak::upgrade)),
+    )
+    .into_iter()
+    .partition(|conn| conn.is_connected());
+    TIMED.lock().retain(|held| {
+        let is_gone = gone
             .iter()
-            .filter_map(TcbWeak::upgrade)
-            .filter(|conn| conn.is_connected())
-            .collect();
-        *timed = conns.iter().map(TcbArc::downgrade).collect();
-        conns
-    };
+            .any(|conn| held.as_ptr() == TcbArc::as_ptr(conn));
+        held.strong_count() != 0 && !is_gone
+    });
     let now = narf_time::monotonic_ns();
     for conn in &conns {
         conn.abort_expired(now);

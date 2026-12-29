@@ -238,7 +238,7 @@ impl FuseInode {
         let handle = TcbArc::new(handle);
         if handle.writable() {
             // `fuse_link_write_file`.
-            let mut writers = self.writers.lock();
+            let mut writers = narf_lib::sync::lock_with_spare(|| self.writers.lock(), 1);
             writers.retain(|writer| writer.strong_count() != 0);
             writers.push(TcbArc::downgrade(&handle));
         }

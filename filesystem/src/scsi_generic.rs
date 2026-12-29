@@ -38,6 +38,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbChunks;
 
 use narf_block::scsi_device::{self, host_status, Change, ScsiData, ScsiDevice, ScsiResult};
 use narf_lib::errno::{
@@ -858,7 +859,7 @@ const ACL_XATTR: &str = "system.posix_acl_access";
 
 /// Who has the device open.
 struct OpenState {
-    files: narf_lib::tcb_arena::TcbVec<TcbArc<SgFile>>,
+    files: TcbChunks<TcbArc<SgFile>>,
     exclusive: bool,
     /// The device is gone (`detaching`), and sysfs knows.
     detached: bool,
@@ -1336,7 +1337,7 @@ fn attach(device: &TcbArc<ScsiDevice>) {
             minor,
             device: device.clone(),
             open: IrqSafeSpinLock::new(OpenState {
-                files: narf_lib::tcb_arena::TcbVec::new(),
+                files: TcbChunks::new(),
                 exclusive: false,
                 detached: false,
             }),

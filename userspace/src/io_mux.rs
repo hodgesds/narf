@@ -17,6 +17,7 @@ use narf_lib::tcb_arena::TcbArc;
 
 use narf_filesystem::{FileOps, FsError, FsFuture, Mode, Stat, POLL_IN, POLL_OUT};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 // ── eventfd ─────────────────────────────────────────────────────
 
@@ -394,8 +395,7 @@ unsafe impl Send for Cancelable {}
 
 /// `cancel_list`: the timerfds set with TFD_TIMER_CANCEL_ON_SET. Lock order:
 /// the list, then an fd's state.
-static CANCEL_LIST: IrqSafeSpinLock<alloc::vec::Vec<Cancelable>> =
-    IrqSafeSpinLock::new(alloc::vec::Vec::new());
+static CANCEL_LIST: IrqSafeSpinLock<TcbChunks<Cancelable>> = IrqSafeSpinLock::new(TcbChunks::new());
 
 /// `timerfd_clock_was_set`: CLOCK_REALTIME may have been set. Cancel the timers
 /// that asked for it and wake whoever waits for them, which needs `expirations`
@@ -905,7 +905,10 @@ impl FileOps for TimerFd {
 /// task; multiple signalfds per task are held as `Weak` and reaped lazily. A
 /// list is replaced, never changed, so that it can be walked without the lock.
 static SIGNALFD_CELLS: IrqSafeSpinLock<
-    alloc::collections::BTreeMap<u64, Arc<[alloc::sync::Weak<narf_lib::readiness::Readiness>]>>,
+    alloc::collections::BTreeMap<
+        u64,
+        Arc<TcbChunks<alloc::sync::Weak<narf_lib::readiness::Readiness>>>,
+    >,
 > = IrqSafeSpinLock::new(alloc::collections::BTreeMap::new());
 
 /// Number of tasks in [`SIGNALFD_CELLS`]. The overwhelmingly common process
@@ -918,15 +921,23 @@ static SIGNALFD_TASKS: AtomicUsize = AtomicUsize::new(0);
 /// on every signal raised for that task. Used by both the io_mux `SignalFd` and
 /// the linux-compat `SignalFdFile`.
 pub fn register_signalfd_cell(task: u64, cell: &Arc<narf_lib::readiness::Readiness>) {
-    let mut map = SIGNALFD_CELLS.lock();
-    let old = map.remove(&task);
-    if old.is_none() {
-        SIGNALFD_TASKS.fetch_add(1, Ordering::Release);
+    loop {
+        // The new list is made with the lock free: it is as long as a program
+        // opens signalfds.
+        let old = SIGNALFD_CELLS.lock().get(&task).cloned();
+        let open = old.iter().flat_map(|cells| cells.iter());
+        let open = open.filter(|cell| cell.strong_count() != 0).cloned();
+        let cells = Arc::new(open.chain(core::iter::once(Arc::downgrade(cell))).collect());
+        let mut map = SIGNALFD_CELLS.lock();
+        let now = map.get(&task);
+        if now.map(Arc::as_ptr) != old.as_ref().map(Arc::as_ptr) {
+            continue;
+        }
+        if map.insert(task, cells).is_none() {
+            SIGNALFD_TASKS.fetch_add(1, Ordering::Release);
+        }
+        return;
     }
-    let open = old.iter().flat_map(|cells| cells.iter());
-    let open = open.filter(|cell| cell.strong_count() != 0).cloned();
-    let cells = open.chain(core::iter::once(Arc::downgrade(cell))).collect();
-    map.insert(task, cells);
 }
 
 /// Whether any signalfd readiness cell is registered (one atomic load).
