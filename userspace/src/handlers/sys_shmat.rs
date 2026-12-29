@@ -198,6 +198,14 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
     let authority = current_mlock_authority();
     let limits = mapping_limits(caller, authority);
     let mut split_refused = false;
+    // As long as the segment: allocated before the transactions, which are
+    // spinlocks.
+    let mut frames_raw = alloc::vec::Vec::new();
+    if (frames_raw.try_reserve_exact((reserve_len >> 12) as usize)).is_err() {
+        shm_cancel_attach(object);
+        ctx.set_return(errno_ret(ENOMEM));
+        return;
+    }
     let mapped = as_ref.with_vma_transaction(|| {
         // SHM_REMAP is `do_mmap(MAP_FIXED)`: `vms_gather_munmap_vmas` splits
         // what it replaces before `shm_mmap` runs, and a driver's
@@ -229,7 +237,6 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
             });
         }
         narf_memory::with_address_space_shared_mapping_transaction(as_ref.identity(), || {
-            let mut frames_raw = alloc::vec::Vec::new();
             if !(vtable.frames)(handle, &mut frames_raw) {
                 return Err(narf_memory::AddressSpaceError::Unmapped);
             }
@@ -238,7 +245,8 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
                 return Err(narf_memory::AddressSpaceError::AlignmentMismatch);
             }
             let phys = frames_raw
-                .into_iter()
+                .iter()
+                .copied()
                 .map(narf_memory::PhysAddr::new)
                 .collect();
             let region = Region {
@@ -322,8 +330,8 @@ pub(crate) fn sys_shmat(ctx: &mut dyn TrapContext) {
         return;
     }
 
-    let mut fragments = alloc::vec::Vec::new();
-    if fragments.try_reserve_exact(1).is_err() {
+    let mut fragments = ShmFragments::new();
+    if fragments.try_reserve(1).is_err() {
         let _ = as_ref.unmap_region(VirtAddr::new(base));
         shm_cancel_attach(object);
         ctx.set_return(errno_ret(ENOMEM));

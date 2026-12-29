@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use narf_lib::tcb_arena::TcbArc;
 use narf_lib::tcb_arena::{TcbDeque, TcbVec};
+use narf_lib::tcb_map::TcbSet;
 
 use narf_lib::sync::IrqSafeSpinLock;
 
@@ -84,7 +85,7 @@ pub(super) struct PortState {
     /// queue wants.
     pub(super) bc_queue_len_used: u32,
     /// `vlan_source_hash`: the source devices that take a sender's frames.
-    pub(super) sources: TcbMap<Mac, TcbVec<u64>>,
+    pub(super) sources: TcbMap<Mac, TcbSet<u64>>,
 }
 
 impl PortState {
@@ -133,7 +134,11 @@ pub(super) fn port_of(dev: DevUid) -> Option<TcbArc<Port>> {
 
 /// Every port.
 pub(super) fn ports() -> Vec<TcbArc<Port>> {
-    PORTS.lock().values().cloned().collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || PORTS.lock(),
+        |ports| ports.len(),
+        |ports, all| all.extend(ports.values().cloned()),
+    )
 }
 
 /// `macvlan_port_create`: `EINVAL` for a device that is not an Ethernet one,
@@ -275,13 +280,20 @@ impl Port {
     /// The devices of the modes `modes`, other than `src`, that receive the
     /// group `dst`.
     fn receivers(&self, dst: &Mac, src: Option<DevUid>, modes: u32) -> Vec<Target> {
-        let state = self.state.lock();
-        let running = state.vlans.iter().filter(|vlan| vlan.up);
-        running
-            .filter(|vlan| Some(vlan.uid) != src && vlan.mode & modes != 0)
-            .filter(|vlan| vlan.mc_filter.contains(dst))
-            .map(|vlan| (vlan.uid, vlan.name.clone()))
-            .collect()
+        let receives = |vlan: &Vlan| {
+            vlan.up
+                && Some(vlan.uid) != src
+                && vlan.mode & modes != 0
+                && vlan.mc_filter.contains(dst)
+        };
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.state.lock(),
+            |state| state.vlans.iter().filter(|vlan| receives(vlan)).count(),
+            |state, targets| {
+                let receivers = state.vlans.iter().filter(|vlan| receives(vlan));
+                targets.extend(receivers.map(|vlan| (vlan.uid, vlan.name.clone())));
+            },
+        )
     }
 
     /// `macvlan_broadcast`.

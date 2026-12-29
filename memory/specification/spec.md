@@ -510,6 +510,10 @@ pub fn alloc_cache_pages(order: u8, ctx: AllocContext) -> Result<PhysFrame, Fram
 /// A cache page was refused and the filesystem did not say why: ask for room
 /// where the task's policy, or its full memory cgroup, needs it.
 pub fn request_cache_room() -> Option<ReclaimTicket>;
+/// A page fault found the buffer of a device without its pages, and there was no
+/// memory for them: ask for a cycle that kills no process (`VM_FAULT_OOM` after
+/// `__GFP_RETRY_MAYFAIL`).
+pub fn request_device_room() -> Option<ReclaimTicket>;
 /// The page a private mapping of a file keeps: the mapping's policy. Charged to
 /// the current task, like the next.
 pub fn alloc_private_file_frame(space: u64, va: u64) -> Result<PhysFrame, FrameAllocError>;
@@ -1194,6 +1198,8 @@ pub unsafe fn revoke_device_frames(spaces: &[Arc<AddressSpace>], start: PhysAddr
 /// ordinary repair installs the same frame and adds its rmap owner once);
 /// no waiter, a refused wait or a refault error is AddressSpaceError::Bus.
 /// mremap moves only resident leaves, so a revoked alias stays unmapped.
+/// A FILE_DEMAND fault whose hook names a revoked frame publishes the slot and its
+/// rmap owner without a leaf: the access made again waits as above.
 /// Lock order: shared transaction -> region tables -> revocation registry
 /// (a leaf lock).
 
@@ -1641,6 +1647,8 @@ impl AddressSpace {
     pub fn mapping_at(&self, vaddr: VirtAddr) -> Option<RegionMetadata>;
     /// Whether the page containing `va` carries a guard marker.
     pub fn is_guard_page(&self, va: VirtAddr) -> bool;
+    /// The first page in `[lo, hi)` of an ordinary mapping that has a frame.
+    pub fn next_resident(&self, lo: u64, hi: u64) -> Option<u64>;
     /// Materialize only current regions intersecting a page-aligned user range.
     /// The region lock is held through the page-table walk.
     pub unsafe fn materialize_range(
@@ -3790,7 +3798,12 @@ breakdown. Modules in tree:
   magazines + central per-class lists, `try_alloc_atomic` /
   `try_dealloc_atomic` for IRQ-context callers.
 - `heap.rs` — hybrid bootstrap-bump → slab `#[global_allocator]`,
-  `BOOTSTRAP_CAPACITY = 8 << 20`.
+  `BOOTSTRAP_CAPACITY = 12 << 20`. The arena lies where the linker puts it, and
+  its blocks are aligned by their address.
+- `heap_backend.rs`, `frame.rs` — the slots of the heap and frame allocators. A
+  shipped implementation is known by a method that no other crate can override
+  (`sealed.rs`), never by the address of its static, which has no size and may
+  share its address with another.
 - `hugepage.rs` — boot-reserved, protected-range-aware, per-NUMA-node 2 MiB /
   1 GiB pools (cmdline `hugepages_2m=N` / `hugepages_1g=N`) with hstate
   accounting; `hugetlb.rs` resizes them at runtime (buddy-backed growth,

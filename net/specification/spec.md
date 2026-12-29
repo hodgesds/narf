@@ -2765,7 +2765,10 @@ stay within `sk_rcvbuf` (`RecvBuf::can_ingest`), and the same sum counts against
 of `sk_rcvbuf` was queued since it last did (`tp->rcv_collapse_credit`,
 `tcp_collapse_ofo_queue`); if that is not enough, or past `tcp_mem`, it drops the
 runs furthest from the gap (`tcp_prune_ofo_queue`), and no SACK block names what
-was dropped. The peer's FIN drops all of them.
+was dropped. The peer's FIN drops all of them. The in-order data of both buffers is
+in pages (`ByteQueue`, lib spec §3.20) and a run is of at most 16 KiB, as segments
+come under the connection lock: what there is no memory for at the moment is left
+out, neither acknowledged nor reported, and the peer sends it again.
 A segment for a SYN-RECEIVED child passes `tcp_check_req`'s checks first, for
 IPv4 and IPv6 alike: one whose acknowledgement number is not exactly our
 initial sequence number plus one is answered with a reset, one outside the
@@ -2939,9 +2942,13 @@ had it; with DF that one has to fit the egress MTU. Queues are keyed by
 `inet_frag_queue_insert`: an overlapping fragment discards the whole queue,
 one wholly inside an existing run is a dropped duplicate, a non-final
 fragment's length is truncated to a multiple of 8, and a datagram longer
-than 65535 bytes fails. Over `IPFRAG_HIGH_THRESH` (4 MiB per namespace) every
+than 65535 bytes fails. A fragment that came through other IPsec SAs than those
+before it, or through none, discards the queue too (`IPFRAG_MIXED_SECPATH`). Over `IPFRAG_HIGH_THRESH` (4 MiB per namespace) every
 fragment is refused. The runs of a queue are an ordered map, so a fragment
-costs one lookup whatever is queued. A queue older than `IPFRAG_TIME_NS` (30 s)
+costs one lookup whatever is queued. A run is held in pieces of at most 16 KiB, since
+fragments come under a spinlock; one that there is no memory for is lost, and the
+datagram is put together in one buffer once the lock is free. IPv6 reassembly holds
+its fragments the same way. A queue older than `IPFRAG_TIME_NS` (30 s)
 is freed by `ip_fragment::tick` from the net timer pump, sending ICMP Time
 Exceeded code 1 quoting the first fragment when offset 0 had arrived.
 `ip_fragment::ip_defrag_csum(ns, iface, packet, csum_unnecessary) ->
@@ -4708,7 +4715,8 @@ up), and carrier follows administrative state and bus-off
 (`can::report_state(uid, state)`, which also tells the sockets).
 Received frames enter via `can::deliver_rx(uid, frame)`. The sockets
 are those of the initial network namespace: one bound to a device
-that ends or leaves it gets `ENODEV` and is unbound. The socket
+that ends or leaves it gets `ENODEV` and is unbound, and one whose
+device is down at the bind or goes down gets `ENETDOWN`. The socket
 surface is the whole registered `PF_CAN` family (`can_create`
 errnos for the reserved TP16/TP20/MCNET numbers): `CAN_RAW`
 (bind by `sockaddr_can` ifindex, 0 = all devices; frame-sized
@@ -4721,8 +4729,24 @@ frames, classic and FD link layers, extended addressing,
 padding, broadcast modes, `SOL_CAN_ISOTP` options) and
 `CAN_J1939` (static and NAME-claimed addressing, bind/connect/
 filter/promisc, TP BAM/RTS-CTS and ETP transport, `SOL_CAN_J1939`
-options), all with Linux delivery semantics and one shared
-protocol timer (`can::tick`). A J1939 clear-to-send for packet 0, or for more
+options), all with Linux delivery semantics. BCM and J1939 share a
+protocol timer of 1 ms (`can::tick`); ISO-TP has a high-resolution one, armed for
+the first time that any of its sockets waits for. An ISO-TP message has at most 8300 bytes, the
+default `max_pdu_size`; an empty or a longer one is `EINVAL`, and an announced longer one is
+refused with an overflow flow-control frame. One frame of it is on its way at a
+time: the echo of a consecutive frame, which comes when the controller has taken
+it, sends the next one, after the pause of STmin and `frame_txtime` (50 us unless
+set) counted from there; the end of a block waits for the next flow control. A
+frame whose echo does not come within 2 s and a flow control that does not come
+within 1 s end the transfer with `ECOMM`, and an overflow status with `EMSGSIZE`.
+`CAN_ISOTP_WAIT_TX_DONE` makes the send wait for the end and return its error; a
+close waits for a message on its way until a signal comes. A J1939 message has at most
+7 * 0xffffff bytes (`EMSGSIZE`; a broadcast of more than 1785 `EDESTADDRREQ`). A
+receiver collects one in pages, and refuses one of more than 4 MiB less 320 bytes,
+which Linux has no buffer for, or for whose data there is no memory, with reason 2
+(`J1939_XTP_ABORT_RESOURCE`). A receive queue takes messages until it holds
+`SO_RCVBUF` bytes, so the last may go over. A
+J1939 clear-to-send for packet 0, or for more
 packets at once than the message has (255 of an extended one), cancels the
 transfer: the peer gets an abort with reason 5 (`J1939_XTP_ABORT_FAULT`) and
 the sender's socket `ENOTRECOVERABLE`. One on top of another that nothing was

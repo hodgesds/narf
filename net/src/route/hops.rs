@@ -9,7 +9,8 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::ops::{Deref, DerefMut};
+use core::ops::Deref;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_lib::sysctl::ipv4::ignores_routes_with_linkdown;
 
@@ -18,7 +19,7 @@ use crate::arp_cache::{self, ArpState};
 use crate::ipv6::ndp::{self, NeighState};
 
 /// One of several next hops of a route (`struct fib_nh`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) struct Hop {
     pub(crate) iface: String,
     pub(crate) gateway: Option<Gateway>,
@@ -27,13 +28,14 @@ pub(crate) struct Hop {
     /// RTNH_F_ONLINK.
     pub(crate) onlink: bool,
     /// RTNH_F_LINKDOWN: the device has no carrier.
-    pub(crate) linkdown: bool,
+    pub(crate) linkdown: AtomicBool,
     /// RTNH_F_DEAD: the device is down.
-    pub(crate) dead: bool,
+    pub(crate) dead: AtomicBool,
 }
 
 /// The next hops of a route with several, and none for another route. The copy of a
-/// route that a lookup returns shares them.
+/// route that a lookup returns shares them, as in Linux those of a `fib_info`: what
+/// becomes of a device is noted in place.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Hops(Option<Arc<Vec<Hop>>>);
 
@@ -45,28 +47,32 @@ impl Deref for Hops {
     }
 }
 
-impl DerefMut for Hops {
-    /// A copy that somebody holds stays as it is.
-    fn deref_mut(&mut self) -> &mut [Hop] {
-        self.0
-            .as_mut()
-            .map_or(&mut [], |hops| Arc::make_mut(hops).as_mut_slice())
-    }
-}
-
 /// A next hop that an RTM_DELROUTE names: the device and the gateway, where
 /// `None` is any.
 pub type HopMatch = (Option<String>, Option<Gateway>);
 
 impl Hop {
+    pub(crate) fn is_linkdown(&self) -> bool {
+        self.linkdown.load(Ordering::Relaxed)
+    }
+
+    fn is_dead(&self) -> bool {
+        self.dead.load(Ordering::Relaxed)
+    }
+
+    fn note(&self, dead: bool, linkdown: bool) {
+        self.dead.store(dead, Ordering::Relaxed);
+        self.linkdown.store(linkdown, Ordering::Relaxed);
+    }
+
     /// Whether no flow is given to it now.
     pub(crate) fn unusable(&self) -> bool {
-        self.dead || (self.linkdown && ignores_routes_with_linkdown(&self.iface))
+        self.is_dead() || (self.is_linkdown() && ignores_routes_with_linkdown(&self.iface))
     }
 
     /// `fib_lookup_good_nhc`.
     fn serves(&self, flow: &Flow4<'_>) -> bool {
-        !self.dead
+        !self.is_dead()
             && (flow.any_carrier || !self.unusable())
             && flow.oif.is_none_or(|name| self.iface == name)
     }
@@ -104,7 +110,7 @@ impl FibAlias {
         self.route.iface = first.iface.clone();
         self.route.gateway = first.gateway;
         self.onlink = first.onlink;
-        self.linkdown = first.linkdown;
+        self.linkdown = first.is_linkdown();
         self.hops = Hops((hops.len() > 1).then(|| Arc::new(hops)));
         self
     }
@@ -176,6 +182,8 @@ impl FibAlias {
         let ask = narf_lib::sysctl::multipath::ipv4_uses_neigh();
         let usable = || self.hops.iter().enumerate().filter(|(_, h)| !h.unusable());
         let total: u64 = usable().map(|(_, hop)| u64::from(hop.weight)).sum();
+        // One may come back between the two looks at them.
+        let total = total.max(1);
         let mut upto = 0;
         // The place and the score of the best so far.
         let mut best: Option<(usize, u8)> = None;
@@ -203,27 +211,27 @@ impl FibAlias {
 
     /// This route through its next hop at `at` alone.
     fn only(mut self, at: usize) -> Self {
-        let hop = core::mem::take(&mut self.hops)[at].clone();
-        self.route.iface = hop.iface;
+        let hops = core::mem::take(&mut self.hops);
+        let hop = &hops[at];
+        self.route.iface.clone_from(&hop.iface);
         self.route.gateway = hop.gateway;
         self.onlink = hop.onlink;
-        self.linkdown = hop.linkdown;
+        self.linkdown = hop.is_linkdown();
         self
     }
 
     /// `fib_sync_down_dev` for a route with several next hops: those out of
     /// `iface` are dead. Returns whether another one is left.
-    pub(super) fn device_gone(&mut self, iface: &str) -> bool {
-        for hop in self.hops.iter_mut().filter(|hop| hop.iface == iface) {
-            hop.dead = true;
-            hop.linkdown = true;
+    pub(super) fn device_gone(&self, iface: &str) -> bool {
+        for hop in self.hops.iter().filter(|hop| hop.iface == iface) {
+            hop.note(true, true);
         }
-        self.hops.iter().any(|hop| !hop.dead)
+        self.hops.iter().any(|hop| !hop.is_dead())
     }
 
-    pub(super) fn carrier_of(&mut self, iface: &str, carrier: bool) {
-        for hop in self.hops.iter_mut().filter(|hop| hop.iface == iface) {
-            hop.linkdown = hop.dead || !carrier;
+    pub(super) fn carrier_of(&self, iface: &str, carrier: bool) {
+        for hop in self.hops.iter().filter(|hop| hop.iface == iface) {
+            hop.note(hop.is_dead(), hop.is_dead() || !carrier);
         }
     }
 }
@@ -247,9 +255,8 @@ impl Flow4<'_> {
 /// `fib_sync_up`: `iface` is up, so the next hops out of it are used again.
 pub(crate) fn device_up(net_ns_id: u64, iface: &str) {
     ROUTE_TABLE.of(net_ns_id).lock().retain(|alias| {
-        for hop in alias.hops.iter_mut().filter(|hop| hop.iface == iface) {
-            hop.dead = false;
-            hop.linkdown = false;
+        for hop in alias.hops.iter().filter(|hop| hop.iface == iface) {
+            hop.note(false, false);
         }
         true
     });

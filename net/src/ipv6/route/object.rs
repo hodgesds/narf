@@ -15,6 +15,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::errno::EINVAL;
 use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_map::{TcbChunks, TcbSet};
 use narf_scheduler::narf_time::monotonic_ns;
 
 use super::change::insert;
@@ -117,14 +118,37 @@ impl NamespacedRoute {
             None => self.route.iface == iface && self.route.gateway == Some(*router),
         }
     }
+
+    /// Call `f` with the device and the router of each next hop that has one. Those of
+    /// an object that is among `seen` are left out, and it is one of `seen` after this.
+    pub(super) fn each_way(
+        &self,
+        seen: &mut TcbSet<*const Nexthop>,
+        mut f: impl FnMut(&str, &[u8; 16]),
+    ) {
+        let Some(nh) = &self.nh else {
+            if let Some(router) = &self.route.gateway {
+                f(&self.route.iface, router);
+            }
+            return;
+        };
+        if !seen.insert(TcbArc::as_ptr(nh)) {
+            return;
+        }
+        for info in nh.shape().infos() {
+            if let Some(router) = info.gateway6() {
+                f(&info.iface, &router);
+            }
+        }
+    }
 }
 
 /// The devices and the routers that some routes lead through. Many routes may lead
 /// through one object, whose next hops count once.
 #[derive(Default)]
 pub(super) struct Ways {
-    own: Vec<Way>,
-    objects: Vec<TcbArc<Nexthop>>,
+    own: TcbChunks<Way>,
+    objects: TcbChunks<TcbArc<Nexthop>>,
 }
 
 /// The namespace, the device and the router.
@@ -142,10 +166,8 @@ impl Ways {
 
     /// Each once, and in their order.
     pub(super) fn sorted(self) -> Vec<Way> {
-        let Self {
-            mut own,
-            mut objects,
-        } = self;
+        let mut own: Vec<Way> = self.own.into_iter().collect();
+        let mut objects: Vec<_> = self.objects.into_iter().collect();
         objects.sort_unstable_by_key(TcbArc::as_ptr);
         objects.dedup_by_key(|nh| TcbArc::as_ptr(nh));
         for nh in &objects {
@@ -266,7 +288,7 @@ pub(crate) fn tell_gone(net_ns_id: u64, gone: &[Group]) {
 /// Take away the routes through objects that are gone (`__remove_nexthop_fib`): those of
 /// one object in the order in which the listeners hear of them, the last one first.
 pub(crate) fn take_objects(net_ns_id: u64) -> Vec<Group> {
-    let mut gone = Vec::new();
+    let mut gone = TcbChunks::new();
     {
         let routes = ROUTES.of(net_ns_id);
         let mut tables = routes.lock();
@@ -290,6 +312,7 @@ pub(crate) fn take_objects(net_ns_id: u64) -> Vec<Group> {
         }
     }
     forget_orphaned_redirects();
+    let mut gone: Vec<Group> = gone.into_iter().collect();
     gone.sort_unstable_by_key(|group| Reverse(group.added));
     gone
 }

@@ -103,7 +103,9 @@ pub(crate) fn select(port: &TtyPort, mode: u16, ends: [(u16, u16); 2]) -> Result
         .ok_or(FsError::InvalidData)?;
     (ops.select)(vt, cells.clone());
     narf_console::vt::refresh(vt);
-    *SELECTED.lock() = Some(screen.store(cells).into_iter().collect());
+    let selected = TcbVec::from(screen.store(cells));
+    let before = SELECTED.lock().replace(selected);
+    drop(before);
     Ok(())
 }
 

@@ -55,6 +55,8 @@ use narf_filesystem::FsFuture;
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::IrqSafeSpinLock;
 
+use super::objects::ObjectTable;
+
 // ── Errors ─────────────────────────────────────────────────────────────
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -63,7 +65,7 @@ pub enum SyncError {
     NotFound,
     /// Wait timed out — Linux returns -ETIME.
     Timeout,
-    /// Per-fd handle table at capacity.
+    /// No memory for one more handle.
     Full,
     /// Zero-handle array passed to wait/signal.
     EmptyHandles,
@@ -928,25 +930,17 @@ impl SyncObj {
 
 // ── SyncObjTable ───────────────────────────────────────────────────────
 
-/// Maximum syncobj handles per fd.  Linux uses an xarray (unbounded);
-/// we cap conservatively.
-const SYNCOBJ_TABLE_MAX: usize = 4096;
-
 /// Per-fd handle → syncobj table.
 ///
 /// Linux equivalent: `file_priv->syncobj_xa`.
 #[derive(Debug, Default)]
 pub struct SyncObjTable {
-    objs: narf_lib::tcb_arena::TcbVec<SyncObj>,
-    next: u32,
+    pub(crate) objs: ObjectTable<SyncObj>,
 }
 
 impl SyncObjTable {
     pub fn new() -> Self {
-        SyncObjTable {
-            objs: narf_lib::tcb_arena::TcbVec::new(),
-            next: 1,
-        }
+        Self::default()
     }
 
     /// Create a new syncobj.  If `flags & SYNCOBJ_CREATE_SIGNALED`, the
@@ -972,41 +966,26 @@ impl SyncObjTable {
         &mut self,
         core: narf_lib::tcb_arena::TcbArc<SyncObjCore>,
     ) -> Result<u32, SyncError> {
-        if self.objs.len() >= SYNCOBJ_TABLE_MAX {
-            return Err(SyncError::Full);
-        }
-        let id = self.alloc_id();
-        self.objs.push(SyncObj { id, core });
-        Ok(id)
+        self.objs
+            .insert_with(|id| SyncObj { id, core })
+            .map_err(|()| SyncError::Full)
     }
 
     /// Destroy a syncobj by handle.
     ///
     /// Linux equivalent: `drm_syncobj_destroy_ioctl`.
     pub fn destroy(&mut self, id: u32) -> Result<(), SyncError> {
-        let pos = self
-            .objs
-            .iter()
-            .position(|o| o.id == id)
-            .ok_or(SyncError::NotFound)?;
-        self.objs.swap_remove(pos);
-        Ok(())
+        self.objs.remove(id).map(drop).ok_or(SyncError::NotFound)
     }
 
     /// Look up a syncobj by handle (read-only).
     pub fn get(&self, id: u32) -> Result<&SyncObj, SyncError> {
-        self.objs
-            .iter()
-            .find(|o| o.id == id)
-            .ok_or(SyncError::NotFound)
+        self.objs.get(id).ok_or(SyncError::NotFound)
     }
 
     /// Look up a syncobj by handle (mutable).
     pub fn get_mut(&mut self, id: u32) -> Result<&mut SyncObj, SyncError> {
-        self.objs
-            .iter_mut()
-            .find(|o| o.id == id)
-            .ok_or(SyncError::NotFound)
+        self.objs.get_mut(id).ok_or(SyncError::NotFound)
     }
 
     /// `drm_syncobj_array_find`: the objects behind `ids`, each referenced
@@ -1016,9 +995,22 @@ impl SyncObjTable {
         &self,
         ids: &[u32],
     ) -> Result<Vec<narf_lib::tcb_arena::TcbArc<SyncObjCore>>, SyncError> {
-        ids.iter()
-            .map(|&id| self.get(id).map(|o| o.core.clone()))
-            .collect()
+        let mut found = Vec::new();
+        self.find_into(ids, &mut found)?;
+        Ok(found)
+    }
+
+    /// [`Self::find_all`] into `found`, which the caller made room in before it
+    /// locked the table: a program may name very many.
+    pub(crate) fn find_into(
+        &self,
+        ids: &[u32],
+        found: &mut Vec<narf_lib::tcb_arena::TcbArc<SyncObjCore>>,
+    ) -> Result<(), SyncError> {
+        for &id in ids {
+            found.push(self.get(id)?.core.clone());
+        }
+        Ok(())
     }
 
     /// Wait on an array of syncobj handles.
@@ -1162,20 +1154,6 @@ impl SyncObjTable {
     /// Empty when no handles are live.
     pub fn is_empty(&self) -> bool {
         self.objs.is_empty()
-    }
-
-    fn alloc_id(&mut self) -> u32 {
-        let mut candidate = self.next;
-        loop {
-            if candidate == 0 {
-                candidate = 1;
-            }
-            if !self.objs.iter().any(|o| o.id == candidate) {
-                self.next = candidate.wrapping_add(1).max(1);
-                return candidate;
-            }
-            candidate = candidate.wrapping_add(1).max(1);
-        }
     }
 }
 

@@ -609,6 +609,11 @@ impl PcmHardware for Playback {
         let meta =
             narf_io::dma_alloc_coherent(&self.device.dma, slots * META_BYTES, DomainId::DRIVER_3)
                 .map_err(|_| SoundError::NoMemory)?;
+        // `write` fills it under the lock.
+        let mut pending = VecDeque::new();
+        pending
+            .try_reserve_exact(params.buffer_bytes as usize)
+            .map_err(|_| SoundError::NoMemory)?;
         let mut tx = self.tx.lock();
         if !tx.in_flight.is_empty() {
             return Err(SoundError::BadState);
@@ -619,6 +624,7 @@ impl PcmHardware for Playback {
             message_bytes,
             frame_bytes,
             slots,
+            pending,
             ..Tx::default()
         };
         drop(tx);
@@ -1050,6 +1056,10 @@ impl PcmHardware for Capture {
         let meta =
             narf_io::dma_alloc_coherent(&self.device.dma, slots * META_BYTES, DomainId::DRIVER_3)
                 .map_err(|_| SoundError::NoMemory)?;
+        // `reap` fills it under the lock.
+        let mut read = VecDeque::new();
+        read.try_reserve_exact(params.buffer_bytes as usize)
+            .map_err(|_| SoundError::NoMemory)?;
         let mut rx = self.rx.lock();
         if !rx.in_flight.is_empty() {
             return Err(SoundError::BadState);
@@ -1060,6 +1070,7 @@ impl PcmHardware for Capture {
             message_bytes,
             frame_bytes,
             slots,
+            read,
             buffer_bytes: params.buffer_bytes as usize,
             ..Rx::default()
         };

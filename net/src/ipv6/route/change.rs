@@ -16,6 +16,7 @@ use core::ops::Range;
 
 use narf_lib::errno::{EEXIST, ENOENT, ENOMEM, EPERM};
 use narf_lib::tcb_arena::TcbArc;
+use narf_lib::tcb_map::TcbChunks;
 use narf_scheduler::narf_time::monotonic_ns;
 
 use super::{
@@ -48,7 +49,7 @@ pub(crate) struct RouteKey<'a> {
 impl RouteKey<'_> {
     /// The place of the first route of `held` that this names, but for those through
     /// an object ([`super::take_through_in`]).
-    fn first(&self, held: &[NamespacedRoute]) -> Option<usize> {
+    fn first(&self, held: &TcbChunks<NamespacedRoute>) -> Option<usize> {
         held.iter()
             .position(|r| r.nh.is_none() && self.names(&r.route))
     }
@@ -74,7 +75,7 @@ impl NamespacedRoute {
 }
 
 /// The routes of one prefix with `metric`, which are by metric.
-fn of_metric(held: &[NamespacedRoute], metric: u32) -> Range<usize> {
+fn of_metric(held: &TcbChunks<NamespacedRoute>, metric: u32) -> Range<usize> {
     held.partition_point(|r| r.route.metric < metric)
         ..held.partition_point(|r| r.route.metric <= metric)
 }
@@ -127,7 +128,7 @@ pub(super) fn insert(
     let replace = nlflags & NLM_F_REPLACE != 0;
     let node = g.find(key(&entry.route.prefix), entry.route.prefix_len);
     let equals = node.map(|node| (node, of_metric(g.items(node), entry.route.metric)));
-    if let Some((node, equals)) = equals.filter(|(_, equals)| !equals.is_empty()) {
+    if let Some((node, mut equals)) = equals.filter(|(_, equals)| !equals.is_empty()) {
         if nlflags & NLM_F_EXCL != 0 {
             return Err(EEXIST as i32);
         }
@@ -139,13 +140,15 @@ pub(super) fn insert(
             return Ok(());
         }
         // `rt6_duplicate_nexthop`.
-        let twin = g.items_mut(node)[equals].iter_mut().find(|r| {
+        let held = g.items_mut(node);
+        let twin = equals.find(|at| {
+            let r = &held[*at];
             r.route.iface == entry.route.iface
                 && r.route.gateway == entry.route.gateway
                 && r.object_id() == entry.object_id()
         });
         if let Some(twin) = twin {
-            twin.route.valid_deadline_ns = entry.route.valid_deadline_ns;
+            held[twin].route.valid_deadline_ns = entry.route.valid_deadline_ns;
             return Err(EEXIST as i32);
         }
     }
@@ -301,7 +304,7 @@ pub(crate) fn own_prefix_route_in(net_ns_id: u64, own: &Route, deadline_ns: Opti
 /// `hash` (31 bits) take. One whose router is silent is not taken instead of
 /// it, but for a router (`answering` is false).
 pub(super) fn select_path(
-    held: &[NamespacedRoute],
+    held: &TcbChunks<NamespacedRoute>,
     at: usize,
     hash: u32,
     answering: bool,
@@ -419,8 +422,9 @@ pub(crate) struct Group {
     pub(crate) table: u32,
     /// `fib6_type`.
     pub(crate) kind: u8,
-    /// The siblings, or the one route.
-    pub(crate) routes: Vec<Sibling>,
+    /// The siblings, or the one route. In pieces, as they are listed with the
+    /// tables locked.
+    pub(crate) routes: TcbChunks<Sibling>,
     /// The object that has the next hops of the one route.
     pub(crate) nh: Option<TcbArc<Nexthop>>,
     /// Of the routes of that object the one with the highest number was added last.
@@ -448,14 +452,15 @@ impl Sibling {
 
 impl Group {
     /// The route at `at` of `held` in the table `table`, with its siblings.
-    pub(super) fn around(table: u32, held: &[NamespacedRoute], at: usize) -> Self {
+    pub(super) fn around(table: u32, held: &TcbChunks<NamespacedRoute>, at: usize) -> Self {
         let shares = held[at].shares();
         let equals = if shares {
             of_metric(held, held[at].route.metric)
         } else {
             at..at + 1
         };
-        let siblings = held[equals].iter().filter(|r| !shares || r.shares());
+        let siblings = equals.map(|at| &held[at]);
+        let siblings = siblings.filter(|r| !shares || r.shares());
         Self {
             table,
             kind: held[at].kind,
@@ -467,15 +472,16 @@ impl Group {
 
     /// The route at `at` of `held` in the table `table`, with the siblings behind
     /// it. `None` if it is itself one of those of a route in front of it.
-    fn beginning(table: u32, held: &[NamespacedRoute], at: usize) -> Option<Self> {
+    fn beginning(table: u32, held: &TcbChunks<NamespacedRoute>, at: usize) -> Option<Self> {
         let first = &held[at];
         let equals = of_metric(held, first.route.metric);
         let shares = first.shares();
-        if shares && held[equals.start..at].iter().any(NamespacedRoute::shares) {
+        if shares && (equals.start..at).any(|before| held[before].shares()) {
             return None;
         }
         let end = if shares { equals.end } else { at + 1 };
-        let siblings = held[at..end].iter().filter(|r| !shares || r.shares());
+        let siblings = (at..end).map(|at| &held[at]);
+        let siblings = siblings.filter(|r| !shares || r.shares());
         Some(Self {
             table,
             kind: first.kind,
@@ -495,7 +501,7 @@ impl Group {
         Self {
             table,
             kind,
-            routes: alloc::vec![alone],
+            routes: [alone].into_iter().collect(),
             nh: None,
             added: 0,
         }

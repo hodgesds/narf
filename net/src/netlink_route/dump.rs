@@ -2411,8 +2411,13 @@ pub fn addrlabel_apply(net_ns_id: u64, request: &[u8], add: bool) -> Result<(), 
         at += len.next_multiple_of(4);
     }
     let prefix = prefix.ok_or(EINVAL)?;
-    let mut tables = ADDRLABELS.lock();
-    let entries = tables.entry(net_ns_id).or_insert_with(addrlabel_defaults);
+    // The initial namespace may have any number.
+    let mut tables = narf_lib::sync::lock_with_spare_in(
+        || ADDRLABELS.lock(),
+        |tables| tables.get_or_insert_with(net_ns_id, addrlabel_defaults),
+        1,
+    );
+    let entries = tables.get_or_insert_with(net_ns_id, addrlabel_defaults);
     if add {
         let label = label.ok_or(EINVAL)?;
         let full = net_ns_id != 0 && entries.len() >= MAX_ADDRLABELS;

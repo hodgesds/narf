@@ -28,7 +28,7 @@
 use crate::errno;
 use crate::perf_event::KernelCharge;
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -36,10 +36,11 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use narf_filesystem::{FileOps, FsError, FsFuture, InodeHold, InodeKey, Mode, Stat};
+use narf_lib::byte_queue::ByteQueue;
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 use narf_memory::SockMemcg;
 use narf_net::sk_mem::{SkMem, UdpRmem, Want, TCP_MEM};
-use narf_net::tcp::socket_buf::{ring_capacity_for, ring_trim};
 use narf_net::tcp::within_host::End;
 
 mod addrform;
@@ -300,8 +301,8 @@ pub struct BtChannelState {
 /// Listening SCO sockets by local bdaddr (`sco_sk_list` +
 /// `__sco_get_sock_listen_by_addr`); a dropped socket's entry is pruned on
 /// the next lookup.
-static SCO_LISTENERS: IrqSafeSpinLock<Vec<([u8; 6], alloc::sync::Weak<SocketFile>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static SCO_LISTENERS: IrqSafeSpinLock<TcbChunks<([u8; 6], alloc::sync::Weak<SocketFile>)>> =
+    IrqSafeSpinLock::new(TcbChunks::new());
 
 /// A live SCO link owned by one socket (`struct sco_conn` +
 /// `sco_pi(sk)->conn`, issue #814). One socket holds at most one:
@@ -337,8 +338,8 @@ fn bt_sco_refused_errno(status: u8) -> SockError {
 /// listeners need no socket-side registry — the pump's PSM
 /// registry is the authority and refuses a second listener with
 /// EADDRINUSE.
-static RFCOMM_LISTENERS: IrqSafeSpinLock<Vec<(u16, u8, alloc::sync::Weak<SocketFile>)>> =
-    IrqSafeSpinLock::new(Vec::new());
+static RFCOMM_LISTENERS: IrqSafeSpinLock<TcbChunks<(u16, u8, alloc::sync::Weak<SocketFile>)>> =
+    IrqSafeSpinLock::new(TcbChunks::new());
 
 /// `hci_get_route` found something: a registered controller that is up
 /// (`struct hci_dev_info.flags` bit HCI_UP).
@@ -412,8 +413,8 @@ fn kernel_nl_sockaddr_body() -> Vec<u8> {
 /// sets POLL_IN on each so a uevent emit wakes ONLY the monitors. Weak so a
 /// closed monitor's cell is pruned lazily and never leaks.
 static UEVENT_READINESS_SUBS: IrqSafeSpinLock<
-    alloc::vec::Vec<alloc::sync::Weak<narf_lib::readiness::Readiness>>,
-> = IrqSafeSpinLock::new(alloc::vec::Vec::new());
+    TcbChunks<alloc::sync::Weak<narf_lib::readiness::Readiness>>,
+> = IrqSafeSpinLock::new(TcbChunks::new());
 
 /// Register a monitor's cell for `uevent_wake_hook` to fire, once. The cells of
 /// closed monitors go at the same time.
@@ -779,10 +780,26 @@ impl SocketFile {
             return None;
         }
         if corked || flags & MSG_MORE != 0 {
-            let mut o = self.options.lock();
-            if o.ext.udp_cork_buf.len() + buf.len() > narf_net::udp_cork::MAX_UDP_PAYLOAD {
-                return Some(SocketOpResult::Err(SockError::MsgSize));
-            }
+            // A longer buffer, allocated with the lock free.
+            let mut longer = Vec::new();
+            let mut o = loop {
+                let mut o = self.options.lock();
+                let corked = &mut o.ext.udp_cork_buf;
+                let need = corked.len() + buf.len();
+                if need > narf_net::udp_cork::MAX_UDP_PAYLOAD {
+                    return Some(SocketOpResult::Err(SockError::MsgSize));
+                }
+                if need <= corked.capacity() {
+                    break o;
+                }
+                if need <= longer.capacity() {
+                    longer.append(corked);
+                    core::mem::swap(corked, &mut longer);
+                    break o;
+                }
+                drop(o);
+                longer.reserve(need.max(2 * longer.capacity()));
+            };
             if o.ext.udp_cork_buf.is_empty() {
                 o.ext.udp_cork_addr = addr.cloned();
             }
@@ -1158,6 +1175,9 @@ pub enum SockError {
     /// `ETIMEDOUT` — a listener of this host has no room for the connection.
     /// A blocking connect waits for that first.
     AcceptQueueFull,
+    /// `-ERESTARTSYS`: a signal ended the call before it did anything, and it
+    /// may be made again.
+    Restart,
     /// An errno produced by the kernel TCP stack (`narf_net::tcp::core`'s
     /// `*_errno` calls), which already chose Linux's errno for the condition
     /// (e.g. ECONNRESET, ETIMEDOUT, EHOSTUNREACH). Positive value.
@@ -1210,6 +1230,7 @@ impl SockError {
             Self::NoProtoOpt => errno::ENOPROTOOPT as i32,
             Self::TooManyRefs => errno::ETOOMANYREFS as i32,
             Self::AcceptQueueFull => errno::ETIMEDOUT as i32,
+            Self::Restart => errno::EINTR as i32,
             Self::Stack(e) => e,
         }
     }
@@ -1477,7 +1498,7 @@ pub struct SocketFile {
     /// IP_RECVERR is set, filled by the net-layer ICMP hook, and the
     /// `SO_TIMESTAMPING` reports (`sock_queue_err_skb`); drained by the
     /// errqueue recv path. QUIC reads the ICMP errors for PMTU discovery.
-    inet_err_queue: IrqSafeSpinLock<VecDeque<ErrQueueEntry>>,
+    inet_err_queue: IrqSafeSpinLock<TcbQueue<ErrQueueEntry>>,
     /// Per-recv handoff of the dequeued entry from the errqueue recv to the
     /// `recvmsg` cmsg builder (keyed by task, like the RX ancillary stash).
     inet_err_ancillary: IrqSafeSpinLock<BTreeMap<u64, ErrQueueEntry>>,
@@ -1667,7 +1688,7 @@ pub struct SocketFile {
     /// queued datagram, and what it is charged. Kept parallel to the
     /// protocol-specific reply queue so NETLINK_PKTINFO can report the group of
     /// the datagram actually read.
-    netlink_reply_groups: IrqSafeSpinLock<VecDeque<(netlink_nsid::Origin, usize)>>,
+    netlink_reply_groups: IrqSafeSpinLock<TcbQueue<(netlink_nsid::Origin, usize)>>,
     /// Numeric multicast group for the record each task most recently
     /// dequeued. recvmsg consumes its own entry when constructing pktinfo.
     netlink_recv_groups: IrqSafeSpinLock<BTreeMap<u64, u32>>,
@@ -1708,7 +1729,7 @@ pub struct SocketFile {
     netfilter_admin: IrqSafeSpinLock<Option<narf_net::netfilter::NetfilterAdminHandle>>,
     /// Userspace-to-userspace unicast datagrams, independent of each
     /// protocol's kernel reply queue so sender port IDs remain attributable.
-    netlink_user_inbox: IrqSafeSpinLock<VecDeque<NetlinkUserPacket>>,
+    netlink_user_inbox: IrqSafeSpinLock<TcbQueue<NetlinkUserPacket>>,
     /// `sk_rmem_alloc` of an AF_NETLINK socket: the charges of all that waits
     /// to be received, in `netlink_user_inbox` and in the kernel's queue.
     netlink_rmem: core::sync::atomic::AtomicUsize,
@@ -1786,10 +1807,24 @@ struct IcmpEchoState {
     bound: bool,
 }
 
-static NETLINK_SOCKETS: IrqSafeSpinLock<Vec<Weak<SocketFile>>> = IrqSafeSpinLock::new(Vec::new());
+static NETLINK_SOCKETS: IrqSafeSpinLock<TcbChunks<Weak<SocketFile>>> =
+    IrqSafeSpinLock::new(TcbChunks::new());
 /// Open `AF_BLUETOOTH` sockets, tracked weakly so the mgmt/HCI event sink can
 /// fan asynchronous events (INDEX_ADDED, …) out to subscribed channels.
-static BLUETOOTH_SOCKETS: IrqSafeSpinLock<Vec<Weak<SocketFile>>> = IrqSafeSpinLock::new(Vec::new());
+static BLUETOOTH_SOCKETS: IrqSafeSpinLock<TcbChunks<Weak<SocketFile>>> =
+    IrqSafeSpinLock::new(TcbChunks::new());
+
+/// The open sockets in `list`. Room for them is allocated with its lock free,
+/// and the caller lets go of them without it: a reference may turn out to be the
+/// last one, and what closes with that socket may look at the list.
+fn live_sockets(list: &IrqSafeSpinLock<TcbChunks<Weak<SocketFile>>>) -> Vec<Arc<SocketFile>> {
+    list.lock().retain(|weak| weak.strong_count() != 0);
+    narf_lib::sync::snapshot_pre_reserved(
+        || list.lock(),
+        |sockets| sockets.len(),
+        |sockets, live| live.extend(sockets.iter().filter_map(Weak::upgrade)),
+    )
+}
 
 /// Faithful per-socket storage for set/getsockopt values. Defaults
 /// match Linux's documented defaults. Fields that affect packet
@@ -2004,7 +2039,7 @@ enum SocketState {
         /// Connections that have been initiated by `connect()` but
         /// haven't yet been picked up by `accept()`. The other
         /// half of each pair is given to the connecter.
-        pending: VecDeque<Arc<SocketFile>>,
+        pending: TcbQueue<Arc<SocketFile>>,
         /// `sk_max_ack_backlog`: the `listen(2)` backlog clamped to
         /// `net.core.somaxconn` (#4094). The queue is full when
         /// `pending.len() > backlog` (Linux `unix_recvq_full`).
@@ -2046,7 +2081,7 @@ enum SocketState {
         addr: u32,
         port: u16,
         backlog: u32,
-        pending: VecDeque<Arc<SocketFile>>,
+        pending: TcbQueue<Arc<SocketFile>>,
         /// `Some(id)` once a kernel-stack listener is open (non-loopback
         /// binds); `None` for loopback-only listeners.
         listen_id: Option<u32>,
@@ -2080,7 +2115,7 @@ enum SocketState {
     InetDgram {
         local_addr: u32,
         local_port: u16,
-        inbox: VecDeque<DgramPacket>,
+        inbox: TcbQueue<DgramPacket>,
         /// Optional connect()'d peer — when set, send() goes there
         /// without an explicit destination addr.
         peer: Option<(u32, u16)>,
@@ -2100,7 +2135,7 @@ enum SocketState {
         local_addr: [u8; 16],
         local_port: u16,
         local_scope_id: u32,
-        inbox: VecDeque<DgramPacket6>,
+        inbox: TcbQueue<DgramPacket6>,
         peer: Option<([u8; 16], u16, u32)>,
         /// `SOCK_BINDADDR_LOCK`: bind() named a specific address, so a
         /// disconnect keeps it.
@@ -2112,7 +2147,7 @@ enum SocketState {
     /// a unix address (pathname or abstract name).
     UnixDgram {
         addr: Option<UnixAddr>,
-        inbox: VecDeque<DgramPacket>,
+        inbox: TcbQueue<DgramPacket>,
         peer: Option<(UnixAddr, Weak<SocketFile>)>,
         /// Senders that found `inbox` full.
         send_waiters: send_room::SendWaiters,
@@ -2123,7 +2158,7 @@ enum SocketState {
         addr: [u8; 16],
         port: u16,
         backlog: u32,
-        pending: VecDeque<Arc<SocketFile>>,
+        pending: TcbQueue<Arc<SocketFile>>,
         listen_id: Option<u32>,
         /// TCP_LISTEN vs bound-only, as for `InetListener`.
         listening: bool,
@@ -2147,7 +2182,7 @@ enum SocketState {
         protocol: u32,
         local_addr: u32,
         peer: Option<(u32, u16)>,
-        inbox: VecDeque<DgramPacket>,
+        inbox: TcbQueue<DgramPacket>,
         rx_bytes: usize,
         icmp_filter: u32,
     },
@@ -2157,7 +2192,7 @@ enum SocketState {
         protocol: u32,
         local_addr: [u8; 16],
         peer: Option<([u8; 16], u16)>,
-        inbox: VecDeque<DgramPacket6>,
+        inbox: TcbQueue<DgramPacket6>,
         /// Bytes charged against `SO_RCVBUF` by `inbox`, as for `InetRaw`.
         rx_bytes: usize,
         icmp6_filter: [u32; 8],
@@ -2190,7 +2225,7 @@ enum SocketState {
     /// `narf_net::netlink_route::build_dump` and queues each message here;
     /// `recv` dequeues one message per call (the kernel dumps stream over
     /// netlink as one datagram per message, terminated by NLMSG_DONE).
-    NetlinkRoute { replies: VecDeque<Vec<u8>> },
+    NetlinkRoute { replies: TcbQueue<Vec<u8>> },
     /// `AF_NETLINK` for a protocol NARF does not model. A coherent no-op sink: `bind`,
     /// `connect`, and `send` succeed (messages are dropped — audit/netfilter
     /// are disabled), `recv` reports empty (WouldBlock). This lets
@@ -2198,21 +2233,21 @@ enum SocketState {
     /// proceed instead of failing the socket open with EPERM.
     NetlinkSink,
     /// `NETLINK_AUDIT` status and rule-enumeration response queue.
-    NetlinkAudit { replies: VecDeque<Vec<u8>> },
+    NetlinkAudit { replies: TcbQueue<Vec<u8>> },
     /// `NETLINK_CRYPTO` registry report / update response queue.
-    NetlinkCrypto { replies: VecDeque<Vec<u8>> },
+    NetlinkCrypto { replies: TcbQueue<Vec<u8>> },
     /// `AF_ALG`: unbound, bound to an algorithm, or an operation socket
     /// accepted from a bound one (`af_alg`).
     Alg(af_alg::AlgState),
     /// `NETLINK_XFRM`: replies, dumps and IPsec events.
-    NetlinkXfrm { replies: VecDeque<Vec<u8>> },
+    NetlinkXfrm { replies: TcbQueue<Vec<u8>> },
     /// `NETLINK_GENERIC` control-family socket. Requests to `nlctrl` queue
     /// generic-netlink family discovery replies here.
-    NetlinkGeneric { replies: VecDeque<Vec<u8>> },
+    NetlinkGeneric { replies: TcbQueue<Vec<u8>> },
     /// `NETLINK_SOCK_DIAG` response queue for `inet_diag_req_v2` dumps.
-    NetlinkSockDiag { replies: VecDeque<Vec<u8>> },
+    NetlinkSockDiag { replies: TcbQueue<Vec<u8>> },
     /// `NETLINK_NETFILTER` response queue for nfnetlink conntrack dumps.
-    NetlinkNetfilter { replies: VecDeque<Vec<u8>> },
+    NetlinkNetfilter { replies: TcbQueue<Vec<u8>> },
     /// `AF_BLUETOOTH` / `BTPROTO_HCI`. `channel` (HCI_CHANNEL_*) is chosen by
     /// `bind(sockaddr_hci)` and selects the semantics: `CONTROL` is the mgmt
     /// API, `RAW`/`USER` carry raw HCI for controller `dev`. mgmt/HCI replies
@@ -2223,7 +2258,7 @@ enum SocketState {
         /// `HCI_SOCK_TRUSTED`: `bind` ran with `CAP_NET_ADMIN`. A mgmt socket
         /// without it may only read adapter information.
         trusted: bool,
-        replies: VecDeque<Vec<u8>>,
+        replies: TcbQueue<Vec<u8>>,
         /// `struct hci_filter` from setsockopt(SOL_HCI, HCI_FILTER), which
         /// decides what the `RAW` channel receives. It starts out empty and
         /// lets nothing through.
@@ -2248,7 +2283,7 @@ enum SocketState {
         /// Outbound SCO setup in flight (BTPROTO_SCO only).
         sco_pending: Option<(u16, [u8; 6])>,
         /// Staged inbound SDUs / RFCOMM payloads awaiting recv.
-        rx: VecDeque<Vec<u8>>,
+        rx: TcbQueue<Vec<u8>>,
         /// `BT_SECURITY_*` level a link must have for this socket's
         /// channels (L2CAP/RFCOMM; setsockopt BT_SECURITY).
         sec_level: u8,
@@ -3003,7 +3038,7 @@ impl SocketFile {
                 protocol,
                 local_addr: 0,
                 peer: None,
-                inbox: VecDeque::new(),
+                inbox: TcbQueue::new(),
             }
         } else if domain == AF_INET6 && kind == SOCK_RAW {
             let icmp6_sock_id = if protocol == IPPROTO_ICMPV6 {
@@ -3015,7 +3050,7 @@ impl SocketFile {
                 protocol,
                 local_addr: [0u8; 16],
                 peer: None,
-                inbox: VecDeque::new(),
+                inbox: TcbQueue::new(),
                 rx_bytes: 0,
                 icmp6_filter: [0u32; 8],
                 icmp6_sock_id,
@@ -3040,32 +3075,32 @@ impl SocketFile {
                 SocketFile::broadcast_netlink_route_except,
             );
             SocketState::NetlinkRoute {
-                replies: VecDeque::new(),
+                replies: TcbQueue::new(),
             }
         } else if domain == AF_NETLINK && protocol == NETLINK_GENERIC {
             SocketState::NetlinkGeneric {
-                replies: VecDeque::new(),
+                replies: TcbQueue::new(),
             }
         } else if domain == AF_NETLINK && protocol == NETLINK_SOCK_DIAG {
             SocketState::NetlinkSockDiag {
-                replies: VecDeque::new(),
+                replies: TcbQueue::new(),
             }
         } else if domain == AF_NETLINK && protocol == NETLINK_NETFILTER {
             SocketState::NetlinkNetfilter {
-                replies: VecDeque::new(),
+                replies: TcbQueue::new(),
             }
         } else if domain == AF_NETLINK && protocol == NETLINK_AUDIT {
             SocketState::NetlinkAudit {
-                replies: VecDeque::new(),
+                replies: TcbQueue::new(),
             }
         } else if domain == AF_NETLINK && protocol == NETLINK_CRYPTO {
             SocketState::NetlinkCrypto {
-                replies: VecDeque::new(),
+                replies: TcbQueue::new(),
             }
         } else if domain == AF_NETLINK && protocol == NETLINK_XFRM {
             narf_net::xfrm::install_event_sink(SocketFile::broadcast_netlink_xfrm);
             SocketState::NetlinkXfrm {
-                replies: VecDeque::new(),
+                replies: TcbQueue::new(),
             }
         } else if domain == AF_NETLINK && protocol != NETLINK_KOBJECT_UEVENT {
             // Unregistered kernel protocol. The socket still participates in
@@ -3127,7 +3162,7 @@ impl SocketFile {
                 dev: HCI_DEV_NONE,
                 channel: HCI_CHANNEL_RAW,
                 trusted: false,
-                replies: VecDeque::new(),
+                replies: TcbQueue::new(),
                 filter: [0; HCI_FILTER_LEN],
             }
         } else if domain == AF_BLUETOOTH {
@@ -3140,7 +3175,7 @@ impl SocketFile {
                 connect: None,
                 sco_link: None,
                 sco_pending: None,
-                rx: VecDeque::new(),
+                rx: TcbQueue::new(),
                 sec_level: narf_filesystem::bluetooth::BT_SECURITY_LOW,
             }
         } else {
@@ -3175,7 +3210,7 @@ impl SocketFile {
             connect_timeo_errno: core::sync::atomic::AtomicI32::new(0),
             optmem_in_calls: core::sync::atomic::AtomicUsize::new(0),
             pending_error: IrqSafeSpinLock::new(None),
-            inet_err_queue: IrqSafeSpinLock::new(VecDeque::new()),
+            inet_err_queue: IrqSafeSpinLock::new(TcbQueue::new()),
             inet_err_ancillary: IrqSafeSpinLock::new(BTreeMap::new()),
             err_rmem: core::sync::atomic::AtomicUsize::new(0),
             // `sk_is_tcp`; `skb_may_tx_timestamp` asks for the opener's
@@ -3242,7 +3277,7 @@ impl SocketFile {
             netlink_ext_ack: AtomicBool::new(false),
             netlink_strict_check: AtomicBool::new(false),
             netlink_listen_all_nsid: AtomicBool::new(false),
-            netlink_reply_groups: IrqSafeSpinLock::new(VecDeque::new()),
+            netlink_reply_groups: IrqSafeSpinLock::new(TcbQueue::new()),
             netlink_recv_groups: IrqSafeSpinLock::new(BTreeMap::new()),
             netlink_recv_nsids: IrqSafeSpinLock::new(BTreeMap::new()),
             netlink_user_recv_creds: IrqSafeSpinLock::new(BTreeMap::new()),
@@ -3254,7 +3289,7 @@ impl SocketFile {
             opener_cred: IrqSafeSpinLock::new(crate::handlers::CapCred::default()),
             opener_init_sys_admin: AtomicBool::new(false),
             netfilter_admin: IrqSafeSpinLock::new(None),
-            netlink_user_inbox: IrqSafeSpinLock::new(VecDeque::new()),
+            netlink_user_inbox: IrqSafeSpinLock::new(TcbQueue::new()),
             netlink_rmem: core::sync::atomic::AtomicUsize::new(0),
             netlink_congested: AtomicBool::new(false),
             netlink_max_recv: core::sync::atomic::AtomicUsize::new(0),
@@ -3979,17 +4014,16 @@ impl SocketFile {
         }
         // Not before there is room: a send that waits comes here once.
         self.broadcast_netlink_user(buf, destination, sender_cred);
-        target
-            .netlink_user_inbox
-            .lock()
-            .push_back(NetlinkUserPacket {
-                payload: buf.to_vec(),
-                sender_portid: sender,
-                sender_cred,
-                group: 0,
-                group_mask: 0,
-                nsid: None,
-            });
+        // Copied before the inbox is locked: it is as long as the caller likes.
+        let packet = NetlinkUserPacket {
+            payload: buf.to_vec(),
+            sender_portid: sender,
+            sender_cred,
+            group: 0,
+            group_mask: 0,
+            nsid: None,
+        };
+        target.netlink_user_inbox.lock().push_back(packet);
         // Durable targeted wake: fire BOTH the target's `uevent_readiness` cell
         // (a NetlinkUevent monitor arms this one — the load-bearing logind
         // group-2 sd-device case, whose broadcast lands in this inbox) AND its
@@ -4065,17 +4099,15 @@ impl SocketFile {
                 target.netlink_overrun();
                 continue;
             }
-            target
-                .netlink_user_inbox
-                .lock()
-                .push_back(NetlinkUserPacket {
-                    payload: buf.to_vec(),
-                    sender_portid: sender,
-                    sender_cred,
-                    group,
-                    group_mask,
-                    nsid: origin.nsid,
-                });
+            let packet = NetlinkUserPacket {
+                payload: buf.to_vec(),
+                sender_portid: sender,
+                sender_cred,
+                group,
+                group_mask,
+                nsid: origin.nsid,
+            };
+            target.netlink_user_inbox.lock().push_back(packet);
             // Durable, targeted, lost-wake-proof wake on ARRIVAL. Fire BOTH the
             // target's `uevent_readiness` cell — armed by a NetlinkUevent
             // monitor's epoll registration (`Arm::Uevent`); the load-bearing
@@ -4238,7 +4270,7 @@ impl SocketFile {
     }
 
     pub fn local_groups(&self) -> Vec<u32> {
-        self.local_groups.lock().clone()
+        narf_lib::sync::vec_snapshot_pre_reserved(&self.local_groups)
     }
 
     /// The connected peer's credentials (SO_PEERCRED source).
@@ -4255,7 +4287,7 @@ impl SocketFile {
     }
 
     pub fn peer_groups(&self) -> Vec<u32> {
-        self.peer_groups.lock().clone()
+        narf_lib::sync::vec_snapshot_pre_reserved(&self.peer_groups)
     }
 
     /// Whether `SO_PASSCRED` is enabled — recvmsg attaches SCM_CREDENTIALS.
@@ -4929,6 +4961,8 @@ impl SocketFile {
             | SocketState::InetWired { .. }
             | SocketState::Inet6Wired { .. }
             | SocketState::AltProto { .. } => return true,
+            // Nothing in a registry, but its close has to wait.
+            SocketState::Can { sock } => return sock.is_isotp_sending(),
             SocketState::InetConnected { .. } | SocketState::Inet6Connected { .. } => true,
             _ => false,
         };
@@ -4956,6 +4990,7 @@ impl SocketFile {
             Tcb(u32),
             None,
         }
+        self.finish_can_sending();
         let bound_path = self.bound_unix_path.lock().clone();
         let reg = {
             let state = self.state.lock();
@@ -7795,11 +7830,7 @@ impl SocketFile {
     /// only the events meant for it. Installed into the filesystem
     /// broker so the native stack can publish without depending on this crate.
     fn broadcast_bluetooth_mgmt(event: &[u8]) {
-        let targets: Vec<Arc<Self>> = {
-            let mut sockets = BLUETOOTH_SOCKETS.lock();
-            sockets.retain(|weak| weak.strong_count() != 0);
-            sockets.iter().filter_map(Weak::upgrade).collect()
-        };
+        let targets = live_sockets(&BLUETOOTH_SOCKETS);
         let untrusted_too = matches!(
             event,
             [lo, hi, ..] if narf_filesystem::bluetooth::mgmt_event_untrusted(
@@ -7859,11 +7890,7 @@ impl SocketFile {
                 .collect();
         let mut delivered = false;
         if !packets.is_empty() {
-            let targets: Vec<Arc<Self>> = BLUETOOTH_SOCKETS
-                .lock()
-                .iter()
-                .filter_map(Weak::upgrade)
-                .collect();
+            let targets = live_sockets(&BLUETOOTH_SOCKETS);
             for socket in targets {
                 let mut state = socket.state.lock();
                 let SocketState::Bluetooth {
@@ -8821,7 +8848,7 @@ impl SocketFile {
         };
         {
             let mut listeners = RFCOMM_LISTENERS.lock();
-            listeners.retain(|(_, _, w)| w.upgrade().is_some());
+            listeners.retain(|(_, _, w)| w.strong_count() != 0);
             if listeners.iter().any(|(d, c, _)| *d == dev && *c == channel) {
                 return SocketOpResult::Err(SockError::AddrInUse);
             }
@@ -8849,10 +8876,9 @@ impl SocketFile {
     /// Take this socket (and any that are gone) off the listening
     /// RFCOMM sockets.
     fn forget_rfcomm_listener(&self) {
-        RFCOMM_LISTENERS.lock().retain(|(_, _, w)| {
-            w.upgrade()
-                .is_some_and(|s| !core::ptr::eq(Arc::as_ptr(&s), self))
-        });
+        RFCOMM_LISTENERS
+            .lock()
+            .retain(|(_, _, w)| w.strong_count() != 0 && !core::ptr::eq(w.as_ptr(), self));
     }
 
     /// `l2cap_sock_accept` / `rfcomm_sock_accept` (issue #814):
@@ -9414,10 +9440,7 @@ impl SocketFile {
         }
         if sco_listening {
             let mut listeners = SCO_LISTENERS.lock();
-            listeners.retain(|(_, w)| {
-                w.upgrade()
-                    .is_some_and(|s| !core::ptr::eq(Arc::as_ptr(&s), self))
-            });
+            listeners.retain(|(_, w)| w.strong_count() != 0 && !core::ptr::eq(w.as_ptr(), self));
         }
     }
 
@@ -9837,11 +9860,7 @@ impl SocketFile {
     }
 
     fn broadcast_netlink_generic(net_ns_id: u64, group: u32, message: &[u8]) {
-        let targets: Vec<Arc<Self>> = {
-            let mut sockets = NETLINK_SOCKETS.lock();
-            sockets.retain(|weak| weak.strong_count() != 0);
-            sockets.iter().filter_map(Weak::upgrade).collect()
-        };
+        let targets = live_sockets(&NETLINK_SOCKETS);
         for socket in targets {
             if socket.protocol != NETLINK_GENERIC
                 || !socket.netlink_memberships.lock().contains(&group)
@@ -12199,6 +12218,7 @@ impl SocketFile {
 
     fn deliver_icmp6_loopback(&self, buf: &[u8], dest: ([u8; 16], u16, u32)) -> SocketOpResult {
         let limit = self.options.lock().rcvbuf as usize;
+        let payload = buf.to_vec();
         let mut state = self.state.lock();
         if let SocketState::Inet6Raw {
             inbox, rx_bytes, ..
@@ -12218,7 +12238,7 @@ impl SocketFile {
                 destination: dest.0,
                 hop_limit: 64,
                 traffic_class: 0,
-                payload: buf.to_vec(),
+                payload,
                 gso_size: 0,
                 tstamp_ns: rx_tstamp_now_ns(),
                 hwtstamp_ns: None,
@@ -12424,7 +12444,7 @@ impl SocketFile {
         }
         *state = SocketState::UnixDgram {
             addr: Some(uaddr),
-            inbox: VecDeque::new(),
+            inbox: TcbQueue::new(),
             peer: None,
             send_waiters: send_room::SendWaiters::default(),
         };
@@ -12459,7 +12479,7 @@ impl SocketFile {
                 };
                 *state = SocketState::UnixListener {
                     addr: addr.clone(),
-                    pending: VecDeque::new(),
+                    pending: TcbQueue::new(),
                     backlog: self.clamp_backlog(backlog),
                     shutdown: 0,
                 };
@@ -12938,7 +12958,7 @@ impl SocketFile {
                             addr: ip,
                             port,
                             backlog: 0,
-                            pending: VecDeque::new(),
+                            pending: TcbQueue::new(),
                             listen_id: None,
                             listening: false,
                         };
@@ -12963,7 +12983,7 @@ impl SocketFile {
                                 addr,
                                 port,
                                 backlog: 0,
-                                pending: VecDeque::new(),
+                                pending: TcbQueue::new(),
                                 listen_id: None,
                                 listening: false,
                             };
@@ -13662,7 +13682,7 @@ impl SocketFile {
                 SocketState::Fresh => {
                     *state = SocketState::UnixDgram {
                         addr: Some(UnixAddr::Abstract(name)),
-                        inbox: VecDeque::new(),
+                        inbox: TcbQueue::new(),
                         peer: None,
                         send_waiters: send_room::SendWaiters::default(),
                     };
@@ -13870,7 +13890,7 @@ impl SocketFile {
                 if matches!(&*state, SocketState::Fresh) {
                     *state = SocketState::UnixDgram {
                         addr: None,
-                        inbox: VecDeque::new(),
+                        inbox: TcbQueue::new(),
                         peer: None,
                         send_waiters: send_room::SendWaiters::default(),
                     };
@@ -14280,7 +14300,7 @@ impl SocketFile {
                     self.wake_waiting_sends();
                 }
                 if mask & (RCV_SHUTDOWN as u8) != 0 {
-                    let mut discarded = VecDeque::new();
+                    let mut discarded = TcbQueue::new();
                     let mut wake_senders = send_room::SendWaiters::default();
                     let mut state = self.state.lock();
                     if let SocketState::UnixDgram {
@@ -14349,7 +14369,7 @@ impl SocketFile {
                         addr: ip,
                         port,
                         backlog: 0,
-                        pending: VecDeque::new(),
+                        pending: TcbQueue::new(),
                         listen_id: None,
                         listening: false,
                     };
@@ -14374,7 +14394,7 @@ impl SocketFile {
                         addr,
                         port,
                         backlog: 0,
-                        pending: VecDeque::new(),
+                        pending: TcbQueue::new(),
                         listen_id: None,
                         listening: false,
                     };
@@ -15554,11 +15574,11 @@ struct RingSample {
 
 struct RingInner {
     /// Demand-grown stream storage. An idle connection owns no 64 KiB backing
-    /// allocation; capacity grows only as bytes are queued and is capped by
-    /// [`RING_CAP`].
-    buf: VecDeque<u8>,
+    /// allocation; capacity grows only as bytes are queued, page by page, as this
+    /// lock is a spinlock.
+    buf: ByteQueue,
     /// Record queue for connected SOCK_SEQPACKET/SOCK_DGRAM pairs.
-    packets: VecDeque<PacketRecord>,
+    packets: TcbQueue<PacketRecord>,
     /// Sum of the charges of [`Self::packets`] ([`send_room::dgram_truesize`]),
     /// the sender's `sk_wmem_alloc` as [`Self::stream_wmem`] is for a stream.
     packet_wmem: usize,
@@ -15580,11 +15600,11 @@ struct RingInner {
     stream_write_seq: u64,
     /// AF_UNIX stream SCM_RIGHTS is attached to the first byte written by
     /// sendmsg, rather than queued independently of the byte stream.
-    stream_controls: VecDeque<StreamControl>,
+    stream_controls: TcbQueue<StreamControl>,
     /// Credential changes along the stream. Adjacent writes from the same
     /// identity coalesce; recvmsg stops before a different identity so bytes
     /// from two writers are never attributed to one credential record.
-    stream_cred_markers: VecDeque<StreamCredMarker>,
+    stream_cred_markers: TcbQueue<StreamCredMarker>,
     stream_read_cred: Option<Ucred>,
     stream_tail_cred: Option<Ucred>,
     /// Number of the last readiness sample taken ([`RingBuf::sample`]).
@@ -15594,7 +15614,7 @@ struct RingInner {
     /// [`unix_skb_truesize`] to [`Self::stream_wmem`] until the reader
     /// consumes its LAST byte, as Linux releases `sk_wmem_alloc` only when
     /// the whole skb is freed.
-    stream_units: VecDeque<StreamUnit>,
+    stream_units: TcbQueue<StreamUnit>,
     /// Sum of the charges of [`Self::stream_units`]: the sender's
     /// `sk_wmem_alloc`.
     stream_wmem: usize,
@@ -15661,7 +15681,7 @@ impl RingInner {
     fn purge(&mut self) -> Vec<scm::QueuedRights> {
         let controls = core::mem::take(&mut self.stream_controls);
         let packets = core::mem::take(&mut self.packets);
-        self.buf = VecDeque::new();
+        self.buf.clear();
         self.release_tcp_memory();
         self.stream_read_seq = self.stream_write_seq;
         self.stream_cred_markers.clear();
@@ -15683,34 +15703,37 @@ impl RingInner {
     fn grow_for_tcp(&mut self, n: usize) -> Result<usize, SockError> {
         const LEAST: usize = narf_memory::PAGE_SIZE as usize;
         let (len, now) = (self.buf.len(), self.buf.capacity());
-        let mut capacity = ring_capacity_for(&self.buf, n, RING_CAP);
+        let mut capacity = self.buf.capacity_for(n, RING_CAP);
         let mut fits = n;
         if let Some(mem) = self.tcp.as_mut() {
             if !mem.hold(capacity, Want::Receive { queued: len }) {
                 if len == 0 {
                     fits = n.min(LEAST.max(now));
-                    capacity = fits.max(now);
+                    capacity = self.buf.least_capacity(fits);
                     mem.hold_anyway(capacity);
                 } else {
-                    fits = n.min(now - len);
+                    fits = n.min(self.buf.room());
                     capacity = now;
                 }
             }
         }
-        if capacity > now && self.buf.try_reserve_exact(capacity - len).is_err() {
-            self.release_tcp_memory();
-            return Err(SockError::NoMemory);
+        if !self.buf.try_reserve(capacity) {
+            fits = fits.min(self.buf.room());
+            if fits == 0 {
+                self.release_tcp_memory();
+                return Err(SockError::NoMemory);
+            }
         }
         self.starved = fits < n;
         Ok(fits)
     }
 
-    /// Something was read from a loopback TCP stream, or the write that wanted
-    /// memory did not take place.
+    /// Something was read from a stream, or the write to a loopback TCP stream
+    /// that wanted memory did not take place.
     fn release_tcp_memory(&mut self) {
+        self.buf.trim();
         if let Some(mem) = self.tcp.as_mut() {
             self.starved = false;
-            ring_trim(&mut self.buf);
             mem.release_to(self.buf.capacity(), 0);
         }
     }
@@ -15758,8 +15781,8 @@ impl RingBuf {
     fn new() -> Self {
         Self {
             inner: IrqSafeSpinLock::new(RingInner {
-                buf: VecDeque::new(),
-                packets: VecDeque::new(),
+                buf: ByteQueue::new(),
+                packets: TcbQueue::new(),
                 packet_wmem: 0,
                 memory: send_room::MemoryStock::default(),
                 tcp: None,
@@ -15767,12 +15790,12 @@ impl RingBuf {
                 delivered_ancillary: BTreeMap::new(),
                 stream_read_seq: 0,
                 stream_write_seq: 0,
-                stream_controls: VecDeque::new(),
-                stream_cred_markers: VecDeque::new(),
+                stream_controls: TcbQueue::new(),
+                stream_cred_markers: TcbQueue::new(),
                 stream_read_cred: None,
                 stream_tail_cred: None,
                 sample_seq: 0,
-                stream_units: VecDeque::new(),
+                stream_units: TcbQueue::new(),
                 stream_wmem: 0,
                 sndbuf: UNIX_DEFAULT_SNDBUF,
                 urgent_byte: None,
@@ -16083,10 +16106,10 @@ impl RingBuf {
         let mut g = self.inner.lock();
         let avail = RING_CAP.saturating_sub(g.buf.len());
         let mut n = core::cmp::min(src.len(), avail);
-        if n > g.buf.capacity() - g.buf.len() {
+        if n > g.buf.room() {
             n = g.grow_for_tcp(n)?;
         }
-        g.buf.extend(src[..n].iter().copied());
+        n = g.buf.push(&src[..n]);
         g.stream_write_seq = g.stream_write_seq.saturating_add(n as u64);
         let sample = self.sample(&mut g);
         drop(g);
@@ -16176,14 +16199,15 @@ impl RingBuf {
                 }
                 break;
             }
-            let reserved = g.buf.try_reserve(unit).is_ok()
-                && g.stream_units.try_reserve(1).is_ok()
+            let capacity = g.buf.least_capacity(unit);
+            let reserved = g.buf.try_reserve(capacity)
+                && g.stream_units.try_reserve_one().is_ok()
                 && (!first
                     || fds.as_ref().is_none_or(|f| f.is_empty())
-                    || g.stream_controls.try_reserve(1).is_ok())
+                    || g.stream_controls.try_reserve_one().is_ok())
                 && (!first
                     || g.stream_tail_cred == cred
-                    || g.stream_cred_markers.try_reserve(1).is_ok());
+                    || g.stream_cred_markers.try_reserve_one().is_ok());
             if !reserved {
                 if first {
                     return Err(SockError::NoMemory);
@@ -16192,7 +16216,7 @@ impl RingBuf {
             }
             let marker = g.stream_write_seq;
             let end = marker.saturating_add(unit as u64);
-            g.buf.extend(src[sent..sent + unit].iter().copied());
+            g.buf.push(&src[sent..sent + unit]);
             g.stream_write_seq = end;
             if first {
                 if let Some(fds) = fds.take().filter(|f| !f.is_empty()) {
@@ -16271,7 +16295,9 @@ impl RingBuf {
                 return Err(SockError::NoBufs);
             }
         }
-        g.packets.try_reserve(1).map_err(|_| SockError::NoMemory)?;
+        g.packets
+            .try_reserve_one()
+            .map_err(|()| SockError::NoMemory)?;
         let mut data = Vec::new();
         data.try_reserve_exact(src.len())
             .map_err(|_| SockError::NoMemory)?;
@@ -16313,12 +16339,8 @@ impl RingBuf {
             }
         }
         n = g.cap_at_rights_unit(start, n);
-        let (front, back) = g.buf.as_slices();
-        let first = n.min(front.len());
-        dst[..first].copy_from_slice(&front[..first]);
-        let second = n - first;
-        dst[first..n].copy_from_slice(&back[..second]);
-        drop(g.buf.drain(..n));
+        g.buf.copy_to(0, &mut dst[..n]);
+        g.buf.consume(n);
         if n != 0 {
             g.release_tcp_memory();
         }
@@ -16397,11 +16419,7 @@ impl RingBuf {
             }
         }
         n = g.cap_at_rights_unit(start, n);
-        let (front, back) = g.buf.as_slices();
-        let first = n.min(front.len());
-        dst[..first].copy_from_slice(&front[..first]);
-        let second = n - first;
-        dst[first..n].copy_from_slice(&back[..second]);
+        g.buf.copy_to(0, &mut dst[..n]);
         let end = start.saturating_add(n as u64);
         let delivered: Vec<_> = g
             .stream_controls
@@ -17206,7 +17224,7 @@ fn smoke_siocinq_unix_dgram_empty_is_zero() -> TestResult {
     // Bind-equivalent: move to the datagram state with an empty inbox.
     *sock.state.lock() = SocketState::UnixDgram {
         addr: None,
-        inbox: VecDeque::new(),
+        inbox: TcbQueue::new(),
         peer: None,
         send_waiters: send_room::SendWaiters::default(),
     };
@@ -17235,7 +17253,7 @@ fn smoke_unix_connected_datagram_is_for_the_peer() -> TestResult {
         let socket = SocketFile::new(AF_UNIX, SOCK_DGRAM);
         *socket.state.lock() = SocketState::UnixDgram {
             addr: None,
-            inbox: VecDeque::new(),
+            inbox: TcbQueue::new(),
             peer,
             send_waiters: send_room::SendWaiters::default(),
         };
@@ -17316,7 +17334,7 @@ kernel_test_in!(
 /// datagram socket (one whole message per recv).
 fn smoke_siocinq_unix_dgram_reports_head_len() -> TestResult {
     let sock = SocketFile::new(AF_UNIX, SOCK_DGRAM);
-    let mut inbox = VecDeque::new();
+    let mut inbox = TcbQueue::new();
     inbox.push_back(DgramPacket {
         peer_unix: None,
         sender_cred: None,
@@ -18702,7 +18720,7 @@ fn smoke_unconnected_and_stopped_sockets_report_hup() -> TestResult {
         addr: 0x7f00_0001,
         port: 41_220,
         backlog: 0,
-        pending: VecDeque::new(),
+        pending: TcbQueue::new(),
         listen_id: None,
         listening: false,
     };
@@ -18723,7 +18741,7 @@ fn smoke_unconnected_and_stopped_sockets_report_hup() -> TestResult {
         addr: 0x7f00_0001,
         port: 41_221,
         backlog: 5,
-        pending: VecDeque::new(),
+        pending: TcbQueue::new(),
         listen_id: None,
         listening: true,
     };
@@ -19351,7 +19369,7 @@ fn smoke_listener_accept_draining_queue_clears_durable_readiness() -> TestResult
 
     let listener = SocketFile::new(AF_UNIX, SOCK_STREAM);
     let accepted = SocketFile::new(AF_UNIX, SOCK_STREAM);
-    let mut pending = VecDeque::new();
+    let mut pending = TcbQueue::new();
     pending.push_back(accepted);
     *listener.state.lock() = SocketState::UnixListener {
         addr: UnixAddr::Abstract(b"accept-readiness".to_vec()),
@@ -19400,7 +19418,7 @@ fn smoke_wired_listener_readiness_shares_accept_cell() -> TestResult {
         addr: u32::from_be_bytes([10, 0, 2, 15]),
         port: 31_123,
         backlog: 1,
-        pending: VecDeque::new(),
+        pending: TcbQueue::new(),
         listen_id: Some(LISTEN_ID),
         listening: true,
     };
@@ -19577,12 +19595,7 @@ fn smoke_wired_tcp_vector_syscalls_preserve_errors_and_prefixes() -> TestResult 
             if call(Syscall::Writev.raw(), vector) != Some(4) {
                 return Err("TCP writev did not return the accepted cross-iovec prefix");
             }
-            if !__with_tcb(id, |t| {
-                let (a, b) = t.send_buf.unsent_slices(4);
-                a.iter().chain(b).copied().eq(b"abcd".iter().copied())
-            })
-            .unwrap()
-            {
+            if !__with_tcb(id, |t| t.send_buf.unsent(4).flatten().eq(b"abcd")).unwrap() {
                 return Err("TCP writev changed bytes across an iovec boundary");
             }
             if call(Syscall::Writev.raw(), vector) != Some(-11) {
@@ -19781,7 +19794,7 @@ fn smoke_wired_tcp_accept_reports_tcb_names() -> TestResult {
         addr: 0,
         port: 31_126,
         backlog: 4,
-        pending: VecDeque::new(),
+        pending: TcbQueue::new(),
         listen_id: Some(listen_id),
         listening: true,
     };

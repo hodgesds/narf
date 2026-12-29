@@ -43,6 +43,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use narf_lib::tcb_arena::{TcbArc, TcbVec};
+use narf_lib::tcb_map::{TcbChunks, TcbSet};
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::sysctl::ipv6 as sysctl;
@@ -57,6 +58,7 @@ use crate::obj_memory::ObjMemory;
 use crate::per_net::PerNet;
 use crate::prefix_trie::{At, PrefixTrie};
 use crate::route::{refusal, refused, NoRoute, TABLE_LOCAL, TABLE_MAIN};
+use crate::tcb_map::TcbMap;
 
 mod change;
 mod object;
@@ -251,7 +253,7 @@ struct Tables {
     /// gave go here (RT6_TABLE_DFLT, RT6_TABLE_PREFIX).
     main: Fib6,
     /// The other tables by their number.
-    others: TcbVec<(u32, Fib6)>,
+    others: TcbMap<u32, Fib6>,
     /// Which of them a packet is looked up in (`net->ipv6.fib6_rules_ops`).
     rules: RuleSet,
 }
@@ -265,20 +267,11 @@ impl Default for Tables {
     }
 }
 
-fn other_in(others: &mut [(u32, Fib6)], id: u32) -> Option<&mut Fib6> {
-    let at = others.binary_search_by_key(&id, |t| t.0).ok()?;
-    Some(&mut others[at].1)
-}
-
-fn numbered((id, table): &(u32, Fib6)) -> (u32, &Fib6) {
-    (*id, table)
-}
-
 impl Tables {
     const fn new() -> Self {
         Self {
             main: PrefixTrie::new(),
-            others: TcbVec::new(),
+            others: TcbMap::new(),
             rules: RuleSet::new(DEFAULT_RULES),
         }
     }
@@ -288,15 +281,14 @@ impl Tables {
         if id == TABLE_MAIN {
             return Some(&self.main);
         }
-        let at = self.others.binary_search_by_key(&id, |t| t.0).ok()?;
-        Some(&self.others[at].1)
+        self.others.get(&id)
     }
 
     fn table_mut(&mut self, id: u32) -> Option<&mut Fib6> {
         if id == TABLE_MAIN {
             return Some(&mut self.main);
         }
-        other_in(&mut self.others, id)
+        self.others.get_mut(&id)
     }
 
     /// `fib6_new_table`. One that had a route stays, while there are few.
@@ -312,32 +304,23 @@ impl Tables {
         if count >= KEPT && count.is_power_of_two() && self.table(id).is_none() {
             let named = self.rules.named_tables();
             self.others
-                .retain(|(id, table)| table.len() != 0 || named.binary_search(id).is_ok());
+                .retain(|id, table| table.len() != 0 || named.binary_search(id).is_ok());
         }
-        let at = match self.others.binary_search_by_key(&id, |t| t.0) {
-            Ok(at) => at,
-            Err(at) => {
-                self.others.insert(at, (id, PrefixTrie::new()));
-                at
-            }
-        };
-        &mut self.others[at].1
+        self.others.entry(id).or_default()
     }
 
     /// The tables by their number.
     fn all(&self) -> impl Iterator<Item = (u32, &Fib6)> {
-        let main = self.others.partition_point(|(id, _)| *id < TABLE_MAIN);
-        let (before, after) = self.others.split_at(main);
+        let before = self.others.range(..TABLE_MAIN);
+        let after = self.others.range(TABLE_MAIN..);
         before
-            .iter()
-            .map(numbered)
-            .chain(core::iter::once((TABLE_MAIN, &self.main)))
-            .chain(after.iter().map(numbered))
+            .chain(core::iter::once((&TABLE_MAIN, &self.main)))
+            .chain(after)
+            .map(|(id, table)| (*id, table))
     }
 
     fn all_mut(&mut self) -> impl Iterator<Item = &mut Fib6> {
-        let others = self.others.iter_mut().map(|(_, table)| table);
-        core::iter::once(&mut self.main).chain(others)
+        core::iter::once(&mut self.main).chain(self.others.values_mut())
     }
 
     /// Every route of every table.
@@ -379,7 +362,7 @@ impl Tables {
                 let table = if id == TABLE_MAIN {
                     &mut *main
                 } else {
-                    other_in(others, id)?
+                    others.get_mut(&id)?
                 };
                 let (node, at) = pol_route(net_ns_id, table, dst, oif, flow, ask)?;
                 let found = &table.items(node)[at];
@@ -758,27 +741,35 @@ pub fn list_all() -> Vec<Route> {
 }
 
 pub fn list_all_in(net_ns_id: u64) -> Vec<Route> {
-    ROUTES
-        .of(net_ns_id)
-        .lock()
-        .routes()
-        .map(|entry| entry.route.clone())
-        .collect()
+    let routes = ROUTES.of(net_ns_id);
+    narf_lib::sync::snapshot_pre_reserved(
+        || routes.lock(),
+        |tables| tables.len(),
+        |tables, listed| listed.extend(tables.routes().map(|entry| entry.route.clone())),
+    )
 }
 
 /// The routes of the main table to exactly `prefix/prefix_len`, but for those
 /// that refuse their packets. One through an object names no device.
 pub(crate) fn list_prefix_in(net_ns_id: u64, prefix: &[u8; 16], prefix_len: u8) -> Vec<Route> {
     let routes = ROUTES.of(net_ns_id);
-    let tables = routes.lock();
-    let g = &tables.main;
-    let Some(node) = g.find(key(prefix), prefix_len) else {
-        return Vec::new();
-    };
-    let held = g.items(node).iter();
-    held.filter(|entry| entry.route.prefix == *prefix && entry.errno().is_none())
-        .map(|entry| entry.route.clone())
-        .collect()
+    narf_lib::sync::snapshot_pre_reserved(
+        || routes.lock(),
+        |tables| {
+            let node = tables.main.find(key(prefix), prefix_len);
+            node.map_or(0, |node| tables.main.items(node).len())
+        },
+        |tables, listed| {
+            let Some(node) = tables.main.find(key(prefix), prefix_len) else {
+                return;
+            };
+            let held = tables.main.items(node).iter();
+            listed.extend(
+                held.filter(|entry| entry.route.prefix == *prefix && entry.errno().is_none())
+                    .map(|entry| entry.route.clone()),
+            );
+        },
+    )
 }
 
 /// How many routes and rules namespace `net_ns_id` has.
@@ -849,35 +840,36 @@ pub fn snapshot() -> Vec<Ipv6RouteSnapshot> {
 
 pub fn snapshot_in(net_ns_id: u64) -> Vec<Ipv6RouteSnapshot> {
     let routes = ROUTES.of(net_ns_id);
-    let g = routes.lock();
-    let mut out = Vec::with_capacity(g.len());
-    for entry in g.routes() {
-        let Some(r) = entry.first_way() else {
-            continue;
-        };
-        let gateway = r.gateway.unwrap_or([0u8; 16]);
-        let mut flags: u32 = if refusal(entry.kind).is_some() {
-            0x0020_0200 // RTF_NONEXTHOP | RTF_REJECT
-        } else {
-            0x0001 // RTF_UP
-        };
-        if r.gateway.is_some() {
-            flags |= 0x0002; // RTF_GATEWAY
-        }
-        out.push(Ipv6RouteSnapshot {
-            dst: r.prefix,
-            dst_prefix_len: r.prefix_len,
-            src: [0u8; 16],
-            src_prefix_len: 0,
-            gateway,
-            metric: r.metric,
-            refcnt: 0,
-            use_count: 0,
-            flags,
-            iface: r.iface,
-        });
+    narf_lib::sync::snapshot_pre_reserved(
+        || routes.lock(),
+        |tables| tables.len(),
+        |tables, out| out.extend(tables.routes().filter_map(snapshot_of)),
+    )
+}
+
+fn snapshot_of(entry: &NamespacedRoute) -> Option<Ipv6RouteSnapshot> {
+    let r = entry.first_way()?;
+    let gateway = r.gateway.unwrap_or([0u8; 16]);
+    let mut flags: u32 = if refusal(entry.kind).is_some() {
+        0x0020_0200 // RTF_NONEXTHOP | RTF_REJECT
+    } else {
+        0x0001 // RTF_UP
+    };
+    if r.gateway.is_some() {
+        flags |= 0x0002; // RTF_GATEWAY
     }
-    out
+    Some(Ipv6RouteSnapshot {
+        dst: r.prefix,
+        dst_prefix_len: r.prefix_len,
+        src: [0u8; 16],
+        src_prefix_len: 0,
+        gateway,
+        metric: r.metric,
+        refcnt: 0,
+        use_count: 0,
+        flags,
+        iface: r.iface,
+    })
 }
 
 /// Walk routes and drop any whose deadline has elapsed. Returns whether a
@@ -1168,7 +1160,7 @@ fn select_up(
 /// `ask`, one whose router is silent does not count, and `ask` is set if that
 /// router is to be asked again (`rt6_probe`).
 fn find_rr_leaf(
-    routes: &mut [NamespacedRoute],
+    routes: &mut TcbChunks<NamespacedRoute>,
     oif: Oif<'_>,
     now_ns: u64,
     mut ask: Option<&mut bool>,
@@ -1277,11 +1269,19 @@ pub(crate) fn redirect_in(
                         if deadline != 0 && now >= deadline {
                             continue;
                         }
-                        if r.nh.is_some() {
-                            let own = meant.iter().filter(|ip| r.leads_through(iface, ip));
-                            routers.extend(own);
-                        } else if r.route.iface == iface {
-                            routers.extend(r.route.gateway);
+                        let own = r
+                            .route
+                            .gateway
+                            .filter(|_| r.nh.is_none() && r.route.iface == iface);
+                        let through = meant
+                            .iter()
+                            .copied()
+                            .filter(|ip| r.nh.is_some() && r.leads_through(iface, ip));
+                        for gateway in own.into_iter().chain(through) {
+                            // Without memory for more it is no router's word.
+                            if routers.try_reserve(1).is_ok() {
+                                routers.push(gateway);
+                            }
                         }
                     }
                     up = g.shorter(node);
@@ -1339,16 +1339,41 @@ fn forget_orphaned_redirects() {
     if !REDIRECTED.load(Ordering::Relaxed) {
         return;
     }
-    let mut routers = object::Ways::default();
-    ROUTES.for_each(|routes| routes.routes().for_each(|r| routers.note(r)));
-    let routers = routers.sorted();
-    forget_redirects(|ns, _, r| {
-        routers
-            .binary_search_by(|(net_ns_id, iface, router)| {
-                (*net_ns_id, iface.as_str(), router).cmp(&(ns, r.iface.as_str(), &r.router))
-            })
-            .is_err()
+    // The routers that redirected something, of which there are few. The routes are
+    // as many as programs make.
+    let mut routers: Vec<(u64, String, [u8; 16])> = narf_lib::sync::snapshot_pre_reserved(
+        || REDIRECTS.lock(),
+        |table| table.iter().map(|(_, redirects)| redirects.len()).sum(),
+        |table, routers| {
+            for ((net_ns_id, _), redirects) in table.iter() {
+                routers.extend(
+                    redirects
+                        .iter()
+                        .map(|r| (*net_ns_id, r.iface.clone(), r.router)),
+                );
+            }
+        },
+    );
+    routers.sort_unstable();
+    routers.dedup();
+    let place = |ns: u64, iface: &str, router: &[u8; 16]| {
+        let found = routers.binary_search_by(|(net_ns_id, name, addr)| {
+            (*net_ns_id, name.as_str(), addr).cmp(&(ns, iface, router))
+        });
+        found.ok()
+    };
+    let mut has_route = alloc::vec![false; routers.len()];
+    let mut seen = TcbSet::new();
+    ROUTES.for_each(|routes| {
+        for r in routes.routes() {
+            r.each_way(&mut seen, |iface, router| {
+                if let Some(at) = place(r.net_ns_id, iface, router) {
+                    has_route[at] = true;
+                }
+            });
+        }
     });
+    forget_redirects(|ns, _, r| place(ns, &r.iface, &r.router).is_some_and(|at| !has_route[at]));
 }
 
 /// A destination that a route does not treat like the others, as a route of its
@@ -1498,7 +1523,7 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
 /// siblings out of devices that are up stays, and has no flow until `iface` is up
 /// again.
 pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
-    let mut gone = Vec::new();
+    let mut gone = TcbChunks::new();
     {
         let routes = ROUTES.of(net_ns_id);
         let mut tables = routes.lock();
@@ -1508,20 +1533,20 @@ pub(crate) fn device_down(net_ns_id: u64, iface: &str) {
         }
     }
     forget_orphaned_redirects();
+    let gone: Vec<Group> = gone.into_iter().collect();
     crate::netlink_route::rtmsg_routes6(net_ns_id, RTM_DELROUTE, &gone);
 }
 
 /// [`device_down`] for the table `id`. What is no longer in it is added to `gone`.
-fn without_device(id: u32, table: &mut Fib6, iface: &str, gone: &mut Vec<Group>) {
+fn without_device(id: u32, table: &mut Fib6, iface: &str, gone: &mut TcbChunks<Group>) {
     let of = |r: &NamespacedRoute| (r.route.prefix, r.route.prefix_len, r.route.metric);
     for r in table.iter_mut() {
         r.dead |= r.route.iface == iface;
     }
     let alive = table.inner_first().filter(|r| r.shares() && !r.dead);
-    let mut alive: Vec<_> = alive.map(of).collect();
-    alive.sort_unstable();
+    let alive: TcbSet<_> = alive.map(of).collect();
     table.retain(|r| {
-        let stays = !r.dead || (r.shares() && alive.binary_search(&of(r)).is_ok());
+        let stays = !r.dead || (r.shares() && alive.contains(&of(r)));
         if !stays {
             gone.push(Group::of_one(id, r.kind, r.route.clone()));
         }
@@ -1585,7 +1610,7 @@ mod silent_router_tests {
             protocol: RTPROT_RA,
             pref: PREF_MEDIUM,
         };
-        let mut routes = [NamespacedRoute::new(NS, route, true)];
+        let mut routes = TcbChunks::from_iter([NamespacedRoute::new(NS, route, true)]);
         routes[0].silent_since = Some(SINCE);
         for (now, due) in [
             (SINCE + ROUTER_PROBE_NS - 1, false),

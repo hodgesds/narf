@@ -2887,9 +2887,9 @@ struct ClearQueue {
 #[derive(Debug, Default)]
 struct ClearState {
     /// Waiting to go on the ring, oldest first.
-    queued: alloc::collections::VecDeque<Clear>,
+    queued: narf_lib::tcb_map::TcbQueue<Clear>,
     /// On the ring and not yet seen complete, oldest first.
-    inflight: alloc::collections::VecDeque<Clear>,
+    inflight: narf_lib::tcb_map::TcbQueue<Clear>,
     /// A drain task is running.
     draining: bool,
 }
@@ -2899,8 +2899,8 @@ impl ClearState {
     unsafe fn retire_after_reset(
         &mut self,
     ) -> (
-        alloc::collections::VecDeque<Clear>,
-        alloc::collections::VecDeque<Clear>,
+        narf_lib::tcb_map::TcbQueue<Clear>,
+        narf_lib::tcb_map::TcbQueue<Clear>,
     ) {
         let queued = self.refuse_queued();
         let inflight = core::mem::take(&mut self.inflight);
@@ -2912,7 +2912,7 @@ impl ClearState {
     /// Reject only work that never entered hardware. Inflight requests
     /// retain every resource until completion or a proven reset permits
     /// their owner's retirement.
-    fn refuse_queued(&mut self) -> alloc::collections::VecDeque<Clear> {
+    fn refuse_queued(&mut self) -> narf_lib::tcb_map::TcbQueue<Clear> {
         let queued = core::mem::take(&mut self.queued);
         for c in &queued {
             c.fence.gone.store(true, Ordering::Release);
@@ -2922,7 +2922,7 @@ impl ClearState {
     }
     /// Take exactly the requests proven complete. The caller drops their
     /// backing leases outside the queue's state spinlock.
-    fn take_completed(&mut self, completed: u32) -> alloc::collections::VecDeque<Clear> {
+    fn take_completed(&mut self, completed: u32) -> narf_lib::tcb_map::TcbQueue<Clear> {
         let count = self
             .inflight
             .iter()
@@ -2930,28 +2930,29 @@ impl ClearState {
                 completed.wrapping_sub(c.fence.seq.load(Ordering::Acquire) as u32) as i32 >= 0
             })
             .count();
-        let landed: alloc::collections::VecDeque<Clear> = self.inflight.drain(..count).collect();
+        let landed: narf_lib::tcb_map::TcbQueue<Clear> = (0..count)
+            .filter_map(|_| self.inflight.pop_front())
+            .collect();
         for c in &landed {
             c.fence.landed.store(true, Ordering::Release);
         }
         landed
     }
-    /// Forget the clears on the ring that SDMA0 completed by `completed`.
-    fn retire(&mut self, completed: u32) {
-        drop(self.take_completed(completed));
-    }
     /// SDMA0's ring was reset at `completed`, skipping what it held past
     /// that: those clears never ran, so they go back to the front of the
     /// queue, in order and unsignalled, to run on the recovered ring.
-    /// Returns whether a drain task must start.
-    fn requeue(&mut self, completed: u32) -> bool {
+    /// Returns whether a drain task must start, and the clears that did run,
+    /// for the caller to drop with the lock free: the backing of one can queue
+    /// a wipe here as it goes.
+    fn requeue(&mut self, completed: u32) -> (bool, narf_lib::tcb_map::TcbQueue<Clear>) {
         use core::sync::atomic::Ordering;
-        self.retire(completed);
+        let landed = self.take_completed(completed);
         while let Some(c) = self.inflight.pop_back() {
             c.fence.seq.store(u64::MAX, Ordering::Release);
             self.queued.push_front(c);
         }
-        !self.queued.is_empty() && !core::mem::replace(&mut self.draining, true)
+        let start = !self.queued.is_empty() && !core::mem::replace(&mut self.draining, true);
+        (start, landed)
     }
 }
 /// The platform's VRAM clearer, which an SDMA0 reset hands its skipped
@@ -2964,7 +2965,9 @@ fn requeue_clears(completed: u32) {
     let Some(clearer) = CLEARER.lock().clone() else {
         return;
     };
-    if clearer.0.state.lock().requeue(completed) {
+    let (start, landed) = clearer.0.state.lock().requeue(completed);
+    drop(landed);
+    if start {
         crate::domain::spawn(clearer.drain());
     }
 }
@@ -3330,8 +3333,11 @@ impl VramClearer {
                         c.fence.seq.store(u64::from(seq), Ordering::Release);
                     }
                     let mut state = self.0.state.lock();
-                    let ran: Vec<Clear> = state.queued.drain(..batch.len()).collect();
-                    state.inflight.extend(ran);
+                    for _ in 0..batch.len() {
+                        if let Some(ran) = state.queued.pop_front() {
+                            state.inflight.push_back(ran);
+                        }
+                    }
                 }
                 // `clear`/`enqueue` validated every request, so the device is
                 // gone (or the upload's source could not be staged).
@@ -3339,7 +3345,11 @@ impl VramClearer {
                     for c in &batch {
                         c.fence.gone.store(true, Ordering::Release);
                     }
-                    self.0.state.lock().queued.drain(..batch.len());
+                    // `batch` holds the resources of each still.
+                    let mut state = self.0.state.lock();
+                    for _ in 0..batch.len() {
+                        state.queued.pop_front();
+                    }
                 }
             }
         }
@@ -3363,8 +3373,8 @@ impl crate::amdgpu_gem::VramClear for VramClearer {
             let mut state = self.0.state.lock();
             state
                 .queued
-                .try_reserve(1)
-                .map_err(|_| narf_filesystem::FsError::NoSpace)?;
+                .try_reserve_one()
+                .map_err(|()| narf_filesystem::FsError::NoSpace)?;
             state.queued.push_back(Clear {
                 work: Work::Fill { address, bytes },
                 fence: fence.clone(),
@@ -9759,11 +9769,11 @@ mod tests {
             .inflight
             .extend([clear(0x1000, 4), clear(0x2000, 5), clear(0x3000, 5)]);
         state.queued.push_back(clear(0x4000, u64::MAX));
-        state.retire(3);
+        drop(state.take_completed(3));
         if state.inflight.len() != 3 {
             return TestResult::Fail("retired clears not yet done");
         }
-        if !state.requeue(4) || state.requeue(4) {
+        if !state.requeue(4).0 || state.requeue(4).0 {
             return TestResult::Fail("drain start");
         }
         let queued: Vec<(u64, u64)> = state

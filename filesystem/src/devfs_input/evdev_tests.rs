@@ -61,6 +61,7 @@ impl Memory {
 
 impl IoctlContext for Memory {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let memory = self.0.lock();
         let start = address as usize;
         let source = start
@@ -72,6 +73,7 @@ impl IoctlContext for Memory {
     }
 
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let mut memory = self.0.lock();
         let start = address as usize;
         let destination = start

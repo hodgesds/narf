@@ -48,7 +48,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_lib::tcb_arena::{TcbDeque, TcbVec};
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -109,14 +109,14 @@ struct State {
     joined: usize,
     /// Joins per task, so code deep in an operation can tell whether the
     /// task running it is joined ([`TxnGate::joined_by_current`]).
-    owners: TcbVec<(u64, usize)>,
+    owners: TcbChunks<(u64, usize)>,
     /// A close is held, and by which task.
     closed: bool,
     closer: u64,
     /// Closes waiting, in arrival order: they go before any new join.
-    closers: TcbDeque<u64>,
+    closers: TcbQueue<u64>,
     /// Every parked future, to wake when the state changes.
-    wakers: TcbDeque<(u64, Waker)>,
+    wakers: TcbQueue<(u64, Waker)>,
 }
 
 impl State {
@@ -150,7 +150,7 @@ impl State {
         }
     }
 
-    fn take_wakers(&mut self) -> TcbDeque<(u64, Waker)> {
+    fn take_wakers(&mut self) -> TcbQueue<(u64, Waker)> {
         core::mem::take(&mut self.wakers)
     }
 }
