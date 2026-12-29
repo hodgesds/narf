@@ -776,7 +776,7 @@ pub(super) fn bss_load_channel_util(ies: &[u8]) -> Option<u8> {
         let (id, len) = (ies[at], usize::from(ies[at + 1]));
         let data = ies.get(at + 2..at + 2 + len)?;
         if id == 11 {
-            return (len == 5).then_some(data[2]);
+            return (len == 5).then(|| data[2]);
         }
         at += 2 + len;
     }
