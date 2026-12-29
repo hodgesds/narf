@@ -456,3 +456,68 @@ fn a_leased_address_is_told_of() -> TestResult {
     })
 }
 kernel_test_in!("net/arp_neigh", a_leased_address_is_told_of);
+
+/// `rtnl_fill_ifinfo`: a link message has the limits of the device, who wants all of its
+/// packets and how often its carrier changed.
+fn link_messages_have_the_limits_of_the_device() -> TestResult {
+    use crate::netlink_route as rt;
+    const NET: u64 = 0x7636_00ca;
+    const DEV: &str = "v4links";
+    /// `RTNLGRP_LINK`.
+    const GROUP: u32 = 1;
+    with_net4(NET, &[DEV], || {
+        let ifindex = iface::ifindex_of_in(NET, DEV).ok_or("no device")?;
+        let message = || {
+            let heard = told(NET, GROUP, || rt::rtmsg_ifinfo(NET, DEV, rt::RTM_NEWLINK));
+            heard.into_iter().next().ok_or("there is no link message")
+        };
+        let number = |message: &[u8], kind: u16| {
+            let raw = attr(message, 16, kind)?;
+            Some(u32::from_ne_bytes(raw.try_into().ok()?))
+        };
+        let before = message()?;
+        for (kind, wanted) in [
+            // IFLA_MIN_MTU, _MAX_MTU, _GSO_MAX_SEGS, _GSO_MAX_SIZE, _GRO_MAX_SIZE.
+            (50, 68),
+            (51, 65_535),
+            (40, 65_535),
+            (41, 65_536),
+            (58, 65_536),
+            // IFLA_TSO_MAX_SIZE, _TSO_MAX_SEGS, _GSO_IPV4_MAX_SIZE, _NUM_TX_QUEUES.
+            (59, 65_536),
+            (60, 65_535),
+            (63, 65_536),
+            (31, 1),
+            // IFLA_PROMISCUITY, IFLA_ALLMULTI.
+            (30, 0),
+            (61, 0),
+        ] {
+            if number(&before, kind) != Some(wanted) {
+                return Err("a limit of the device is not in the message");
+            }
+        }
+        // IFLA_PROTO_DOWN, IFLA_HEADROOM, IFLA_MAP.
+        for (kind, len) in [(39, 1), (68, 2), (14, 32)] {
+            if attr(&before, 16, kind).map(<[u8]>::len) != Some(len) {
+                return Err("the message lacks what every one has");
+            }
+        }
+        let _ = iface::dev_set_promiscuity(NET, ifindex, 1);
+        let _ = iface::dev_set_allmulti(NET, ifindex, 2);
+        iface::set_link_metadata(DEV, false, None, None);
+        iface::set_link_metadata(DEV, true, None, None);
+        let after = message()?;
+        let _ = iface::dev_set_promiscuity(NET, ifindex, -1);
+        let _ = iface::dev_set_allmulti(NET, ifindex, -2);
+        if (number(&after, 30), number(&after, 61)) != (Some(1), Some(2)) {
+            return Err("the message does not say who wants all packets");
+        }
+        // IFLA_CARRIER_CHANGES, _UP_COUNT, _DOWN_COUNT.
+        let more = |kind: u16| Some(number(&after, kind)? - number(&before, kind)?);
+        if (more(35), more(47), more(48)) != (Some(2), Some(1), Some(1)) {
+            return Err("the changes of the carrier are not counted");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/arp_neigh", link_messages_have_the_limits_of_the_device);

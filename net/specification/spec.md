@@ -5423,6 +5423,9 @@ References (public-only, all IETF documents):
 - `arp_pneigh` has the addresses that this host answers ARP requests for although they are
   another host's (NTF_PROXY entries, of a device or of all): on a device that forwards, if
   packets for the address leave by another one, with the delay of `proxy_arp`.
+- Every link message has the limits of the device (`netlink_route::link_limits`: MTU 68 to
+  65535, GSO, GRO and TSO, queues), its promiscuity and allmulti counts and how often its
+  carrier changed, up and down.
 - `netlink_route::neightbl` shows both tables (RTM_GETNEIGHTBL, `ip ntable`), with
   `struct ndt_config` (a table is a list, so that what is said of a hash is 0) and
   `struct ndt_stats`, and changes them (RTM_SETNEIGHTBL): the values of a device, or of

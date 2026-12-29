@@ -487,6 +487,7 @@ fn build_newlink(link: &LinkInfo, seq: u32, pid: u32, net_admin: bool, ext_mask:
     push_rtattr(&mut body, IFLA_LINKMODE, &[link.link_mode]);
     push_rtattr(&mut body, IFLA_GROUP, &link.netdev_group.to_ne_bytes());
     push_rtattr(&mut body, IFLA_CARRIER, &[u8::from(link.carrier)]);
+    body.extend_from_slice(&link_limits::fill(link));
     if ext_mask & RTEXT_FILTER_SKIP_STATS == 0 {
         let stats = link_stats64(link.stats.as_ref());
         push_rtattr(&mut body, IFLA_STATS64, &stats);
@@ -4760,6 +4761,7 @@ mod dump;
 mod getroute6;
 #[path = "netlink_route/inet6_link.rs"]
 pub(crate) mod inet6_link;
+mod link_limits;
 #[path = "netlink_route/link_ops.rs"]
 pub mod link_ops;
 mod multipath;

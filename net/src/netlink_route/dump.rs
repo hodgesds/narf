@@ -414,7 +414,7 @@ fn ifla_entry(ty: u16) -> Pol {
         53 => Pol::Str(127),                      // IFLA_ALT_IFNAME, ALTIFNAMSIZ-1
         49 => Pol::MinS32(1),                     // IFLA_NEW_IFINDEX
         56 => Pol::NulStr(0),                     // IFLA_PARENT_DEV_NAME
-        54 | 59 | 60 | 61 | 67 | 68 | 69 => Pol::Reject, // PERM_ADDRESS TSO_MAX_* ALLMULTI NETNS_IMMUTABLE HEADROOM TAILROOM
+        54 | 59 | 60 | 61 | 66..=69 => Pol::Reject, // PERM_ADDRESS TSO_MAX_* ALLMULTI PACING_OFFLOAD_HORIZON NETNS_IMMUTABLE HEADROOM TAILROOM
         _ => Pol::Unspec(0),
     }
 }
