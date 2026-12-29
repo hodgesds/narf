@@ -292,6 +292,57 @@ fn smoke_abi_tcp_send_to_a_closed_end() -> TestResult {
 }
 kernel_test_in!("syscall_abi/tcp-reset", smoke_abi_tcp_send_to_a_closed_end);
 
+/// `tcp_shutdown`, `tcp_poll`, `tcp_recvmsg_locked`: SHUT_RD of one end is not told to the
+/// other, which goes on sending. What has come is read before the end of the stream. When
+/// the end that reads no more has sent its FIN too, data for it brings a reset.
+fn smoke_abi_tcp_send_after_shut_rd_within_the_host() -> TestResult {
+    const PORT: u16 = 46_440;
+    with_setup(|| {
+        for at in LOOPS {
+            for fin_first in [false, true] {
+                let (client, conn) = ends(at, PORT + u16::from(fin_first))?;
+                if send(client, b"one") != Some(3) || !shutdown(conn, SHUT_RD) {
+                    return Err("send or shutdown failed");
+                }
+                if events(client)? != POLLOUT || send(client, b"two!") != Some(4) {
+                    return Err("SHUT_RD of the other end is told to a sender");
+                }
+                if events(conn)? != POLLIN | POLLOUT | POLLRDHUP {
+                    return Err("poll does not show SHUT_RD");
+                }
+                if recv(conn) != Some(7) || recv(conn) != Some(0) {
+                    return Err("SHUT_RD is not the end of the stream after what is queued");
+                }
+                if send(client, b"three") != Some(5) || recv(conn) != Some(5) {
+                    return Err("data after SHUT_RD is lost");
+                }
+                if send(conn, b"back") != Some(4) || recv(client) != Some(4) {
+                    return Err("an end that has done SHUT_RD cannot send");
+                }
+                sockopt_close(&[client, conn]);
+
+                let (client, conn) = ends(at, PORT + 2 + u16::from(fin_first))?;
+                let order = match fin_first {
+                    true => [SHUT_WR, SHUT_RD],
+                    false => [SHUT_RD, SHUT_WR],
+                };
+                if !order.into_iter().all(|how| shutdown(conn, how)) {
+                    return Err("shutdown failed");
+                }
+                if send(client, b"late") != Some(4) || pending(client)? != 32 {
+                    return Err("data after both ways were shut down brings no reset");
+                }
+                sockopt_close(&[client, conn]);
+            }
+        }
+        Ok(())
+    })
+}
+kernel_test_in!(
+    "syscall_abi/tcp-reset",
+    smoke_abi_tcp_send_after_shut_rd_within_the_host
+);
+
 /// `tcp_conn_request`: a connection within the host that finds the accept queue full
 /// counts as an overflow and as a drop of its listener.
 fn smoke_abi_tcp_full_queue_within_the_host_is_counted() -> TestResult {

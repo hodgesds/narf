@@ -1351,7 +1351,10 @@ listener wakes waiters already armed on it with that terminal level. A Unix
 listener instead stays listening across `shutdown()`: a receive shutdown
 polls `EPOLLIN|EPOLLRDNORM|EPOLLRDHUP` (plus `EPOLLHUP` once both directions
 shut), refuses new connects, and keeps queued connections acceptable. A peer's `SHUT_RD` leaves a read-only watcher quiet
-until input, receive shutdown, or a pending error arrives. NARF also wakes
+until input, receive shutdown, or a pending error arrives. On TCP within the
+host a peer's `SHUT_RD` is not told at all: its reader gets what is queued and
+then the end of the stream, the sender goes on, and only when that peer has sent
+its FIN too does data for it bring a reset. NARF also wakes
 a writer on a full, closed send ring with `POLLOUT` so it can observe
 `EPIPE`. Final close with unread data preserves the one-shot reset.
 

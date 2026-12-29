@@ -6980,7 +6980,7 @@ impl SocketFile {
                 // looped forever, wedging the whole session bus (Plasma stall).
                 // A FIN behind bytes that a sockmap verdict still has to judge
                 // or deliver is not here yet.
-                let rx_closed = rx.is_closed() && !rx.psock.eof_held();
+                let rx_closed = rx.is_closed() && !rx.psock.eof_held() || rx.reader_is_done();
                 // `tcp_poll` / `unix_poll`: readable once the buffered
                 // bytes reach SO_RCVLOWAT, or no more fit; a shut receive
                 // side (EOF) is readable at any count so the reader sees
@@ -13026,7 +13026,7 @@ impl SocketFile {
                         // direction closes, so the peer sees RDHUP and can
                         // still send. `close()` on the ring also latched
                         // HUP, reporting a hangup for a mere SHUT_WR.
-                        RingBuf::shutdown_unix(&rx, &tx, how);
+                        RingBuf::shutdown_tcp(&rx, &tx, how);
                         if how != SHUT_RD {
                             Self::psock_loopback_fin(&rx, &tx, false);
                         }
@@ -14406,7 +14406,7 @@ impl SocketFile {
                         // Half-close only the named direction (see the
                         // AF_INET arm): RDHUP for the peer, no HUP until
                         // both directions are closed.
-                        RingBuf::shutdown_unix(&rx, &tx, how);
+                        RingBuf::shutdown_tcp(&rx, &tx, how);
                         if how != SHUT_RD {
                             Self::psock_loopback_fin(&rx, &tx, false);
                         }
@@ -14817,7 +14817,12 @@ impl SocketFile {
         }
         // The end of the stream comes after what the socket's psock still
         // has for this reader, and after what it put in the ring since.
-        let ended = rx.is_closed() && !(inet && (rx.psock.eof_held() || rx.has_data()));
+        // For one that has shut its side down it ends with what is queued.
+        let ended = if rx.reader_is_done() {
+            !rx.has_data()
+        } else {
+            rx.is_closed() && !(inet && (rx.psock.eof_held() || rx.has_data()))
+        };
         // What was queued has been read, so a pending `sk_err` is reported by
         // `sock_error`, once, instead of EOF/EAGAIN.
         let error = if !inet {
@@ -15694,7 +15699,9 @@ impl RingBuf {
                 half_open.client_sent();
             }
         }
-        let readable = data || (closed && !eof_held);
+        let reader_done = shutdown & Self::READER_DONE != 0;
+        let ended = (closed && !eof_held) || reader_done;
+        let readable = data || ended;
         // A closed ring reports OUT even when full: a writer parked on
         // EPOLLOUT must wake to discover EPIPE/ECONNRESET. Clearing OUT
         // for a full-but-closed ring stranded it — no further publish
@@ -15715,7 +15722,7 @@ impl RingBuf {
         if writable {
             add |= POLL_OUT | POLL_WRNORM;
         }
-        if closed && !eof_held {
+        if ended {
             add |= crate::epoll::EPOLLRDHUP;
         }
         if shutdown & Self::HUNG_UP != 0 && !eof_held {
@@ -15737,7 +15744,7 @@ impl RingBuf {
             | POLL_ERR
             | narf_filesystem::POLL_PRI)
             & !add;
-        if closed {
+        if closed || reader_done {
             // Every blocked reader/writer must observe EOF/EPIPE, even if no
             // remaining data operation can relay the wake to another waiter.
             self.readiness.publish_sample_wake_all(seq, add, clear);
@@ -16252,14 +16259,16 @@ impl RingBuf {
 
     const DIRECTION_CLOSED: u8 = 1;
     const HUNG_UP: u8 = 2;
+    /// The TCP socket that reads this ring has shut down its receiving side
+    /// ([`Self::shutdown_tcp`]). The other end can still write.
+    const READER_DONE: u8 = 4;
 
     fn is_closed(&self) -> bool {
         self.shutdown.load(Ordering::Acquire) & Self::DIRECTION_CLOSED != 0
     }
 
-    /// Linux net/unix/af_unix.c: unix_shutdown and unix_poll, and the
-    /// loopback INET pair's `tcp_shutdown`. The two directions are shared
-    /// in reverse order at the peer. Only the second half-close publishes
+    /// Linux net/unix/af_unix.c: unix_shutdown and unix_poll. The two
+    /// directions are shared in reverse order at the peer. Only the second half-close publishes
     /// HUP, including when both peers close concurrently.
     fn shutdown_unix(rx: &Self, tx: &Self, how: u32) {
         if how == SHUT_RDWR {

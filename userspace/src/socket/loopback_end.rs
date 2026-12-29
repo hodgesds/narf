@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // SPDX-FileCopyrightText: NARF contributors
 // Related Linux source: net/ipv4/tcp_input.c (tcp_reset, tcp_rcv_state_process),
-// net/ipv4/tcp.c (tcp_sendmsg_locked), net/ipv4/af_inet.c (inet_getname).
+// net/ipv4/tcp.c (tcp_sendmsg_locked, tcp_shutdown), net/ipv4/af_inet.c
+// (inet_getname, inet_shutdown).
 // Linux kernel credits: see LICENSES.md.
 
-//! What is left of a TCP connection within the host when the other end has
-//! closed it.
+//! What is left of a TCP connection within the host when an end has closed it or
+//! shut it down.
 
 use super::*;
 
@@ -75,5 +76,36 @@ impl SocketFile {
             (false, 0) => DEFAULT,
             (_, own) => own,
         }
+    }
+}
+
+impl RingBuf {
+    /// `inet_shutdown` of the end that reads `rx` and writes `tx`. Its SHUT_RD is not told
+    /// to the other end (`tcp_shutdown`), which can send as before: the reader gets what is
+    /// queued, and then the end of the stream. Only once this end has sent its FIN too is
+    /// data that still comes answered with a reset (`tcp_rcv_state_process`, see
+    /// [`SocketFile::send_after_fin`]).
+    pub(super) fn shutdown_tcp(rx: &Self, tx: &Self, how: u32) {
+        // Paired with the SeqCst fetch_or in mark_closed: of two calls that each shut down
+        // one direction, at least one sees the other's.
+        let (other, done) = match how {
+            SHUT_RD => {
+                rx.mark_closed(Self::READER_DONE);
+                (tx, Self::DIRECTION_CLOSED)
+            }
+            SHUT_WR => {
+                tx.mark_closed(Self::DIRECTION_CLOSED);
+                (rx, Self::DIRECTION_CLOSED | Self::READER_DONE)
+            }
+            _ => return Self::shutdown_unix(rx, tx, SHUT_RDWR),
+        };
+        if other.shutdown.load(Ordering::SeqCst) & done != 0 {
+            Self::shutdown_unix(rx, tx, SHUT_RDWR);
+        }
+    }
+
+    /// Whether the TCP socket that reads this ring has done `shutdown(SHUT_RD)`.
+    pub(super) fn reader_is_done(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire) & Self::READER_DONE != 0
     }
 }
