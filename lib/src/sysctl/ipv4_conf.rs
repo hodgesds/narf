@@ -270,6 +270,8 @@ fn key_of(net_ns_id: u64, iface: &str) -> Cow<'_, str> {
 /// packet looks for no device while there is none, as at first.
 pub(super) static RP_FILTER_DEVICES: AtomicU32 = AtomicU32::new(0);
 pub(super) static IGNORE_LINKDOWN_DEVICES: AtomicU32 = AtomicU32::new(0);
+/// The same of `bc_forwarding`.
+static BC_FORWARDING_DEVICES: AtomicU32 = AtomicU32::new(0);
 
 impl State {
     fn net(&self, net_ns_id: u64) -> NetConf {
@@ -323,11 +325,12 @@ impl State {
         known.unwrap_or_else(|| self.seeded(net_ns_id, iface))
     }
 
-    /// Count again what [`RP_FILTER_DEVICES`] and [`IGNORE_LINKDOWN_DEVICES`] count.
+    /// Count again what [`RP_FILTER_DEVICES`] and those behind it count.
     fn count(&self) {
         for (key, cell) in [
             (Key::RpFilter, &RP_FILTER_DEVICES),
             (Key::IgnoreLinkdown, &IGNORE_LINKDOWN_DEVICES),
+            (Key::BcForwarding, &BC_FORWARDING_DEVICES),
         ] {
             let at = key.at();
             let devices = self.devices.values().filter(|dev| dev.values[at] != 0);
@@ -374,6 +377,12 @@ pub fn either_in(net_ns_id: u64, iface: &str, key: Key) -> bool {
 pub fn everywhere(iface: &str, key: Key) -> bool {
     let (all, own) = both(iface, key);
     all != 0 && own != 0
+}
+
+/// `IN_DEV_BFORWARD`: whether `iface` passes on what is for all hosts of a subnet. Every
+/// packet may ask: it takes no lock while no device has the setting.
+pub fn passes_on_broadcasts(iface: &str) -> bool {
+    BC_FORWARDING_DEVICES.load(Ordering::Acquire) != 0 && everywhere(iface, Key::BcForwarding)
 }
 
 /// `IN_DEV_MAXCONF`: the larger of the value for all devices and that of `iface`.

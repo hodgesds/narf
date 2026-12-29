@@ -25,7 +25,7 @@ pub(crate) fn passes_on_to_all(net_ns_id: u64, dev: &str, dst: [u8; 4]) -> bool 
     dst[3] & 1 != 0
         && dst != [0xff; 4]
         && dst[0] & 0xf0 != 0xe0
-        && conf::everywhere(dev, Key::BcForwarding)
+        && conf::passes_on_broadcasts(dev)
         && crate::iface::is_broadcast_in(net_ns_id, dst)
 }
 
