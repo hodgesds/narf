@@ -6995,7 +6995,6 @@ impl TxTimeoutFixture {
             program_rx_queue(&mut bank, 0, rx_phys, ring_len, SRRCTL_BSIZE_2K);
         }
         // Prime the RX descriptors from the pool (bring-up step 7).
-        let rx_ring_phys = device.rx_queues[0].rx_ring.dma_addr().raw();
         {
             let slots = device.rx_queues[0].rx_slots.lock();
             for (i, buf) in slots.iter().enumerate() {
@@ -7003,8 +7002,9 @@ impl TxTimeoutFixture {
                 // SAFETY: identity-mapped DMA ring page.
                 unsafe {
                     core::ptr::write_volatile(
-                        narf_memory::PhysAddr::new(rx_ring_phys + (i * 16) as u64)
-                            .kernel_mut_ptr::<super::rxdesc::AdvRxDescRead>(),
+                        device.rx_queues[0]
+                            .rx_ring
+                            .cpu_mut_ptr_at::<super::rxdesc::AdvRxDescRead>((i * 16) as u64),
                         desc,
                     );
                 }
@@ -7570,7 +7570,7 @@ kernel_test_in!("drivers/net/ixgbe", smoke_ixgbe_rx_accept_decision);
 
 /// Write a completed write-back descriptor into RX slot `slot`.
 fn fixture_rx_complete(device: &Ixgbe, slot: usize, status_error: u32, length: u16) {
-    let ring = device.rx_queues[0].rx_ring.dma_addr().raw();
+    let ring = &device.rx_queues[0].rx_ring;
     let wb = AdvRxDescWb {
         status_error,
         length,
@@ -7578,10 +7578,7 @@ fn fixture_rx_complete(device: &Ixgbe, slot: usize, status_error: u32, length: u
     };
     // SAFETY: fixture-owned DMA ring; `slot < ring_len`.
     unsafe {
-        core::ptr::write_volatile(
-            narf_memory::PhysAddr::new(ring + (slot * 16) as u64).kernel_mut_ptr::<AdvRxDescWb>(),
-            wb,
-        );
+        core::ptr::write_volatile(ring.cpu_mut_ptr_at::<AdvRxDescWb>((slot * 16) as u64), wb);
     }
 }
 
@@ -7615,14 +7612,13 @@ fn smoke_ixgbe_rx_drops_chains_and_frame_errors() -> TestResult {
     }
     // Dropped slots went back to the device with their own buffers.
     {
-        let ring = device.rx_queues[0].rx_ring.dma_addr().raw();
+        let ring = &device.rx_queues[0].rx_ring;
         let slots = device.rx_queues[0].rx_slots.lock();
         for (i, buf) in slots.iter().enumerate().take(3) {
             // SAFETY: fixture-owned DMA ring.
             let armed = unsafe {
                 core::ptr::read_volatile(
-                    narf_memory::PhysAddr::new(ring + (i * 16) as u64)
-                        .kernel_ptr::<super::rxdesc::AdvRxDescRead>(),
+                    ring.cpu_ptr_at::<super::rxdesc::AdvRxDescRead>((i * 16) as u64),
                 )
             };
             if armed.pkt_addr != buf.dma_addr().raw() || armed.hdr_addr != 0 {
@@ -7820,15 +7816,16 @@ impl AtrFixture {
             }
         }
         // Prime the RX descriptors from the pools.
-        for (q, phys) in rx_rings.iter().enumerate() {
-            let slots = device.rx_queues[q].rx_slots.lock();
+        for queue in &device.rx_queues {
+            let slots = queue.rx_slots.lock();
             for (i, buf) in slots.iter().enumerate() {
                 let desc = super::rxdesc::AdvRxDescRead::new(buf.dma_addr().raw());
                 // SAFETY: identity-mapped DMA ring page.
                 unsafe {
                     core::ptr::write_volatile(
-                        narf_memory::PhysAddr::new(*phys + (i * 16) as u64)
-                            .kernel_mut_ptr::<super::rxdesc::AdvRxDescRead>(),
+                        queue
+                            .rx_ring
+                            .cpu_mut_ptr_at::<super::rxdesc::AdvRxDescRead>((i * 16) as u64),
                         desc,
                     );
                 }

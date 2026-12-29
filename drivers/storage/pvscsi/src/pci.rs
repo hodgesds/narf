@@ -68,7 +68,13 @@ fn setup_irq(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice, a: &Arc<Adapter
     if msix(cap, device, cookie).is_some() || msi(cap, device, cookie).is_some() {
         return IrqMode::Message;
     }
-    if let Some(line) = Intx::request(cap, device, "pvscsi", cookie, isr) {
+    let action = narf_interrupts::IrqAction {
+        name: "pvscsi",
+        cookie,
+        handler: isr,
+        domain: narf_lib::id::DomainId::DRIVER_1,
+    };
+    if let Some(line) = Intx::request(cap, device, action) {
         // The adapter stays for good, and so does its handler.
         core::mem::forget(line);
         return IrqMode::Line;

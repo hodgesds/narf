@@ -26,7 +26,7 @@
 //! PCM submissions use owned coherent DMA with exclusive leases and
 //! bounded device waits.
 
-use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -586,14 +586,13 @@ impl VirtioSoundPci {
             .min(qmax);
             let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
-            let layout = VirtqueueLayout::new(qsize, buf.dma_addr().raw())
-                .ok_or(VirtioPciError::QueueTooSmall)?;
+            let layout = VirtqueueLayout::new(qsize, &buf).ok_or(VirtioPciError::QueueTooSmall)?;
             // SAFETY: same.
             unsafe {
                 common.write16(CC_QUEUE_SIZE, qsize);
-                common.write64_split(CC_QUEUE_DESC, layout.desc_table);
-                common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring);
-                common.write64_split(CC_QUEUE_DEVICE, layout.used_ring);
+                common.write64_split(CC_QUEUE_DESC, layout.desc_table().raw());
+                common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring().raw());
+                common.write64_split(CC_QUEUE_DEVICE, layout.used_ring().raw());
                 common.write16(crate::pci::CC_QUEUE_MSIX_VECTOR, 0xFFFF);
                 common.write16(CC_QUEUE_ENABLE, 1);
             }
@@ -667,7 +666,6 @@ impl VirtioSoundPci {
                 *head_slot = Some(head);
             }
         }
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             notify.write16(notify_off_multiplier as u64 * queue_notify_off[1] as u64, 1);
@@ -733,8 +731,8 @@ impl VirtioSoundPci {
         let req_phys = self.ctrl_buf.dma_addr().raw();
         let resp_phys = req_phys + 64;
         // SAFETY: the owned coherent allocation supplies this in-bounds CPU view. Bulk copy — coherent DMA memory,
-        // not MMIO; ordering vs. the device comes from the SeqCst fence
-        // before the notify write below.
+        // not MMIO; ordering vs. the device comes from the ring's own
+        // write barrier in `add_buffer` below.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 req.as_ptr(),
@@ -764,7 +762,6 @@ impl VirtioSoundPci {
             let q = g.as_mut().ok_or(VirtioPciError::NoQueues)?;
             q.add_buffer(&descs).ok_or(VirtioPciError::QueueTooSmall)?
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(
@@ -873,7 +870,6 @@ impl VirtioSoundPci {
                 }]);
             }
         }
-        compiler_fence(Ordering::SeqCst);
         self.kick_event();
         Ok(())
     }
@@ -1077,8 +1073,8 @@ impl VirtioSoundPci {
         let req_phys = self.ctl_write_buf.dma_addr().raw();
         let resp_phys = req_phys + 1024;
         // SAFETY: the owned coherent allocation supplies this in-bounds CPU view. Bulk copy — coherent DMA memory,
-        // not MMIO; ordering vs. the device comes from the SeqCst fence
-        // before the notify write below.
+        // not MMIO; ordering vs. the device comes from the ring's own
+        // write barrier in `add_buffer` below.
         unsafe {
             core::ptr::write_volatile(
                 self.ctl_write_buf.cpu_mut_ptr::<u32>(),
@@ -1111,7 +1107,6 @@ impl VirtioSoundPci {
             let q = g.as_mut().ok_or(VirtioPciError::NoQueues)?;
             q.add_buffer(&descs).ok_or(VirtioPciError::QueueTooSmall)?
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(
@@ -1239,7 +1234,6 @@ impl VirtioSoundPci {
             }
         }
         if reposted {
-            compiler_fence(Ordering::SeqCst);
             self.kick_event();
         }
     }
@@ -1403,7 +1397,6 @@ impl VirtioSoundPci {
             let q = g.as_mut().ok_or(VirtioPciError::NoQueues)?;
             q.add_buffer(&descs).ok_or(VirtioPciError::QueueTooSmall)?
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(
@@ -1488,8 +1481,8 @@ impl VirtioSoundPci {
         // SAFETY: owned scratch CPU mapping; the gate makes the slot
         // ours. Bulk copy — this is the per-PCM-buffer hot path, and a
         // per-byte volatile loop paid 4024 single-byte stores per
-        // period. Ordering vs. the device comes from the SeqCst fence
-        // before the notify write in `play_buffer_phys_locked`.
+        // period. Ordering vs. the device comes from the ring's own
+        // write barrier when `play_buffer_phys_locked` queues it.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 pcm.as_ptr(),

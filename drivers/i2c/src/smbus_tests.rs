@@ -386,6 +386,56 @@ fn smoke_piix4_disabled_host_and_asf() -> TestResult {
 }
 kernel_test_in!("drivers-i2c", smoke_piix4_disabled_host_and_asf);
 
+/// The model, on a machine where another driver holds the ports from
+/// `taken` on.
+#[derive(Debug)]
+struct Shared {
+    model: Arc<Model>,
+    taken: u16,
+}
+
+impl PortIo for Shared {
+    fn inb(&self, port: u16) -> u8 {
+        self.model.inb(port)
+    }
+
+    fn outb(&self, port: u16, value: u8) {
+        self.model.outb(port, value);
+    }
+
+    fn claim(
+        &self,
+        base: u16,
+        _len: u32,
+        _holder: &str,
+    ) -> Result<Option<narf_bus::PortClaim>, crate::I2cError> {
+        if base == self.taken {
+            Err(crate::I2cError::Busy)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+/// `piix4_setup_sb800`: a host whose ports another driver holds is left
+/// alone. Without the main one there is no adapter, and without the
+/// auxiliary one the two of the main host stay.
+fn smoke_piix4_ports_of_another_driver() -> TestResult {
+    for (taken, adapters) in [(MAIN, None), (MAIN + 0x10, None), (AUX, Some(2))] {
+        let model = Model::new();
+        let io: Arc<dyn PortIo> = Arc::new(Shared {
+            model: model.clone(),
+            taken,
+        });
+        let found = setup_kerncz(io, Box::new(ModelPm(model)), 0x71, false, false);
+        if found.map(|adapters| adapters.len()) != adapters {
+            return TestResult::Fail("a host was used whose ports another driver holds");
+        }
+    }
+    TestResult::Pass
+}
+kernel_test_in!("drivers-i2c", smoke_piix4_ports_of_another_driver);
+
 // ── piix4 transactions ──────────────────────────────────────────────
 
 fn smoke_piix4_port_select_is_restored() -> TestResult {

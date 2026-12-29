@@ -16,7 +16,7 @@ use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use core::fmt::Write as _;
 
-use narf_memory::PhysAddr;
+use narf_bus::MmioRegion;
 
 use crate::registry::{self, UartFamily, UartInfo};
 use crate::serdev::{self, ControllerNode};
@@ -65,27 +65,23 @@ pub enum Generation {
 /// One port. It has power while a method runs.
 #[derive(Debug)]
 pub struct IntelLpssUart {
-    /// Where its registers are mapped.
-    va: u64,
+    /// The window that the probe claimed, with the private registers.
+    regs: MmioRegion,
     generation: Generation,
     uart: Uart8250,
 }
 
 impl IntelLpssUart {
-    /// The port whose registers are mapped at `va`.
-    ///
-    /// # Safety
-    /// The mapping covers the port's private registers, stays, and is nobody
-    /// else's.
-    pub unsafe fn new(va: u64, generation: Generation) -> Self {
+    /// The port whose registers, the private ones too, are in `regs`.
+    pub fn new(regs: MmioRegion, generation: Generation) -> Self {
         let clock_hz = match generation {
             Generation::Atom => 100_000_000,
             Generation::Skylake => 120_000_000,
         };
         Self {
-            va,
+            regs,
             generation,
-            uart: Uart8250::new_mmio(PhysAddr::new(va), None, REG_SHIFT, clock_hz),
+            uart: Uart8250::new_mmio(regs, None, REG_SHIFT, clock_hz),
         }
     }
 
@@ -98,10 +94,10 @@ impl IntelLpssUart {
 
     /// Change the bits of `mask` in the register at `offset`.
     fn modify(&self, offset: u64, mask: u32, value: u32) {
-        // SAFETY: a register inside the mapping that `new` was promised.
+        // SAFETY: a register of the port, whose only driver this is.
         unsafe {
-            let old = narf_arch::mmio::read32(self.va + offset);
-            narf_arch::mmio::write32(self.va + offset, old & !mask | value & mask);
+            let old = self.regs.read32(offset);
+            self.regs.write32(offset, old & !mask | value & mask);
         }
     }
 
@@ -113,7 +109,7 @@ impl IntelLpssUart {
             // lpss_uart_setup.
             self.modify(self.private() + TX_INT, TX_INT_MASK, TX_INT_MASK);
             // SAFETY: as in `modify`.
-            let features = unsafe { narf_arch::mmio::read32(self.va + UART_CPR) };
+            let features = unsafe { self.regs.read32(UART_CPR) };
             if features & UART_CPR_AFCE == 0 {
                 self.modify(
                     self.private() + GENERAL,
@@ -142,15 +138,16 @@ impl IntelLpssUart {
         &self.uart
     }
 
-    /// `serial8250_register_8250_port`: the port at the address `phys` of the bus,
-    /// which the firmware calls `path`, can be used.
-    pub fn publish(&self, path: &str, phys: u64) {
+    /// `serial8250_register_8250_port`: the port that the firmware calls `path`
+    /// can be used.
+    pub fn publish(&self, path: &str) {
         let _ = writeln!(
             narf_console::Writer,
-            "  lpss-uart: {path} at MMIO={phys:#x} {:?}",
+            "  lpss-uart: {path} at MMIO={:#x} {:?}",
+            self.regs.phys.raw(),
             self.uart.uart_type
         );
-        let base = UartBase::Mmio(PhysAddr::new(phys));
+        let base = UartBase::Mmio(self.regs.phys);
         registry::register(UartInfo {
             base,
             reg_shift: REG_SHIFT,
@@ -159,7 +156,7 @@ impl IntelLpssUart {
             name: Box::leak(String::from(path).into_boxed_str()),
             baud: BAUD,
             kind: UartFamily::Uart8250,
-            virt: Some(self.va),
+            regs: Some(self.regs),
         });
         serdev::controller_add(base, ControllerNode::Acpi(path.to_string()));
     }

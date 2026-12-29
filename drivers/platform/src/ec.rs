@@ -173,6 +173,15 @@ pub fn init() {
         real = false;
         (EC_COMMAND_PORT, EC_DATA_PORT, None)
     };
+    if real {
+        // `acpi_ec_probe`: as in Linux an EC works without them, and the bus
+        // prints who has a port. AML and the driver share the EC.
+        for (port, name) in [(data, "EC data"), (ctrl, "EC cmd")] {
+            if let Ok(claim) = narf_bus::claim_ports(port, 1, name) {
+                claim.keep();
+            }
+        }
+    }
     *GLOBAL_EC.lock() = Some(AcpiEc::new(ctrl, data));
     // "Use the global lock for all EC transactions?" — the driver's and
     // the AML EmbeddedControl handler's alike (one shared gate).
@@ -1171,7 +1180,13 @@ pub fn init_sci(ec_gpe_bit: Option<u8>) {
         ] {
             narf_acpi::events::install_fixed_event_handler(event);
         }
-        narf_interrupts::install_handler_named(vector, "acpi", 0, sci_irq);
+        narf_interrupts::IrqAction {
+            name: "acpi",
+            cookie: 0,
+            handler: sci_irq,
+            domain: narf_lib::id::DomainId::ACPI,
+        }
+        .install(vector);
 
         // ACPICA `acpi_ev_fixed_event_initialize` + `acpi_enable_event`:
         // clear every fixed/GPE status latch firmware left behind

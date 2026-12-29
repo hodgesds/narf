@@ -7,7 +7,7 @@
 //! Hardware-driver crates (`narf-drivers-net`, `narf-drivers-usb`,
 //! `narf-drivers-nvme`, …) reach a small set of primitives:
 //!
-//! - **MMIO**: read/write at a BAR's identity-mapped phys range.
+//! - **MMIO**: read/write through a BAR's own mapping.
 //! - **DMA**: allocate coherent host memory the device can read/write.
 //! - **IRQ**: subscribe to an MSI-X vector and `await` delivery.
 //! - **Bus**: PCIe cfg-space write (PCI command, MSI-X enable).
@@ -19,7 +19,7 @@
 //!
 //! | primitive       | kernel                               | userspace                                   |
 //! |-----------------|--------------------------------------|---------------------------------------------|
-//! | `map_bar`       | walks PCI BAR + identity-maps phys   | syscall: kernel grants `Cap<MmioRegion,Write>` mapped into user AS via IOMMU + EPT |
+//! | `map_bar`       | walks PCI BAR + maps it as MMIO      | syscall: kernel grants `Cap<MmioRegion,Write>` mapped into user AS via IOMMU + EPT |
 //! | `alloc_coherent`| kernel buddy allocator + IOMMU pin   | syscall: kernel-minted shared coherent page |
 //! | `wait_for_irq`  | per-vector waker queue               | IPC endpoint cap; kernel signals on IRQ     |
 //! | `set_command`   | direct PCIe cfg MMIO write           | cap-gated `pci_cfg_write` syscall           |

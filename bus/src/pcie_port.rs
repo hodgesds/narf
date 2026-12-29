@@ -539,7 +539,14 @@ impl PortIrq {
 fn message_vector(services: PortServices) -> Option<u8> {
     let vector = narf_interrupts::vector::alloc().ok()?;
     if services.beside_pme() {
-        narf_interrupts::dispatch::install_handler_named(vector, "pcieport", 0, port_isr);
+        // FRAME: the port services are the bus core's own state.
+        narf_interrupts::IrqAction {
+            name: "pcieport",
+            cookie: 0,
+            handler: port_isr,
+            domain: narf_lib::id::DomainId::FRAME,
+        }
+        .install(vector);
     }
     Some(vector)
 }

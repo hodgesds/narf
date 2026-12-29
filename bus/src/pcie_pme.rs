@@ -271,7 +271,14 @@ pub(crate) fn probe(cap: &Cap<BusDeviceCap, Write>, port: &BusDevice, vector: u8
         vector,
         state: State::default(),
     });
-    narf_interrupts::dispatch::install_handler_named(vector, "PCIe PME", id, interrupt);
+    // FRAME: as the other port services.
+    narf_interrupts::IrqAction {
+        name: "PCIe PME",
+        cookie: id,
+        handler: interrupt,
+        domain: narf_lib::id::DomainId::FRAME,
+    }
+    .install(vector);
     // pcie_pme_mark_devices.
     let _ = device_set_wakeup_capable(cap, port, true);
     for device in sources(port) {

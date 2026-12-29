@@ -15,7 +15,7 @@
 //! and the loadable module (`module_probe.rs`): bring-up, rings, link, and the
 //! stop and the start around a system sleep.
 
-use core::sync::atomic::{compiler_fence, Ordering};
+use narf_driver_macros::barrier::dma_wmb;
 
 use crate::defs::*;
 
@@ -55,7 +55,7 @@ pub(crate) fn desc_write<I: GenetIo>(io: &I, base: u64, index: usize, dma_addr: 
     let desc = base + index as u64 * DMA_DESC_SIZE;
     io.write32(desc + DMA_DESC_ADDRESS_LO, dma_addr as u32);
     io.write32(desc + DMA_DESC_ADDRESS_HI, (dma_addr >> 32) as u32);
-    compiler_fence(Ordering::SeqCst);
+    dma_wmb();
     io.write32(desc + DMA_DESC_LENGTH_STATUS, status);
 }
 

@@ -661,15 +661,15 @@ pub unsafe fn setup_queue(
 ) -> Result<u16, VirtioPciError> {
     // SAFETY: caller-owned common-cfg region.
     let qmax = unsafe { queue_max(common, q_idx) };
-    if qmax == 0 || layout.capacity > qmax {
+    if qmax == 0 || layout.capacity() > qmax {
         return Err(VirtioPciError::QueueTooSmall);
     }
     // SAFETY: same region; queue still selected from queue_max.
     let notify_off = unsafe {
-        common.write16(CC_QUEUE_SIZE, layout.capacity);
-        common.write64_split(CC_QUEUE_DESC, layout.desc_table);
-        common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring);
-        common.write64_split(CC_QUEUE_DEVICE, layout.used_ring);
+        common.write16(CC_QUEUE_SIZE, layout.capacity());
+        common.write64_split(CC_QUEUE_DESC, layout.desc_table().raw());
+        common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring().raw());
+        common.write64_split(CC_QUEUE_DEVICE, layout.used_ring().raw());
         common.write16(CC_QUEUE_MSIX_VECTOR, msix_vector);
         let notify_off = common.read16(CC_QUEUE_NOTIFY_OFF);
         common.write16(CC_QUEUE_ENABLE, 1);

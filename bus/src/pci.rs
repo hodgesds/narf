@@ -17,8 +17,6 @@
 //! the caller obtained from `claim_device_cap`. That's the same
 //! authority MSI-X programming uses, since both touch cfg-space.
 
-use core::sync::atomic::{compiler_fence, Ordering};
-
 use narf_capabilities::{Cap, CapError, CapOp, Write};
 use narf_memory::PhysAddr;
 
@@ -1098,28 +1096,23 @@ fn pcie_cfg_phys(device: &BusDevice) -> Result<PhysAddr, PciError> {
 
 #[inline]
 unsafe fn cfg_read16(cfg: PhysAddr, off: u64) -> u16 {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: caller asserts the slot is readable + 2-byte aligned.
-    let v = unsafe {
+    unsafe {
         match crate::ecam::ptr_for(cfg, off) {
-            Some(p) => core::ptr::read_volatile(p as *const u16),
+            Some(p) => narf_arch::mmio::read16(p as u64),
             None => u16::MAX,
         }
-    };
-    compiler_fence(Ordering::SeqCst);
-    v
+    }
 }
 
 #[inline]
 unsafe fn cfg_write16(cfg: PhysAddr, off: u64, value: u16) {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: caller asserts the slot is writable + 2-byte aligned.
     unsafe {
         if let Some(p) = crate::ecam::ptr_for(cfg, off) {
-            core::ptr::write_volatile(p as *mut u16, value);
+            narf_arch::mmio::write16(p as u64, value);
         };
     }
-    compiler_fence(Ordering::SeqCst);
 }
 
 /// Saved PCI config-space context for suspend/resume.
@@ -1255,56 +1248,47 @@ pub fn restore_config(
 
 #[inline]
 unsafe fn cfg_read8(cfg: PhysAddr, off: u64) -> u8 {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: the caller guarantees `cfg` is a valid, mapped ECAM config-space
     // base and `off` is within that device's config window, so `cfg.raw() + off`
     // is a readable MMIO address correctly aligned for a u8.
     // SAFETY: Valid memory or trusted environment
-    let v = unsafe {
+    unsafe {
         match crate::ecam::ptr_for(cfg, off) {
-            Some(p) => core::ptr::read_volatile(p as *const u8),
+            Some(p) => narf_arch::mmio::read8(p as u64),
             None => u8::MAX,
         }
-    };
-    compiler_fence(Ordering::SeqCst);
-    v
+    }
 }
 
 #[inline]
 unsafe fn cfg_read32(cfg: PhysAddr, off: u64) -> u32 {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: the caller guarantees `cfg` is a valid, mapped ECAM config-space
     // base and `off` is a dword-aligned offset within that device's config
     // window, so `cfg.raw() + off` is a readable MMIO address valid for a u32.
     // SAFETY: Valid memory or trusted environment
-    let v = unsafe {
+    unsafe {
         match crate::ecam::ptr_for(cfg, off) {
-            Some(p) => core::ptr::read_volatile(p as *const u32),
+            Some(p) => narf_arch::mmio::read32(p as u64),
             None => u32::MAX,
         }
-    };
-    compiler_fence(Ordering::SeqCst);
-    v
+    }
 }
 
 #[inline]
 unsafe fn cfg_write8(cfg: PhysAddr, off: u64, value: u8) {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: the caller guarantees `cfg` is a valid, mapped ECAM config-space
     // base it exclusively owns and `off` is within that device's config window,
     // so `cfg.raw() + off` is a writable MMIO address correctly aligned for a u8.
     // SAFETY: Valid memory or trusted environment
     unsafe {
         if let Some(p) = crate::ecam::ptr_for(cfg, off) {
-            core::ptr::write_volatile(p, value);
+            narf_arch::mmio::write8(p as u64, value);
         };
     }
-    compiler_fence(Ordering::SeqCst);
 }
 
 #[inline]
 unsafe fn cfg_write32(cfg: PhysAddr, off: u64, value: u32) {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: the caller guarantees `cfg` is a valid, mapped ECAM config-space
     // base it exclusively owns and `off` is a dword-aligned offset within that
     // device's config window, so `cfg.raw() + off` is a writable MMIO address
@@ -1312,10 +1296,9 @@ unsafe fn cfg_write32(cfg: PhysAddr, off: u64, value: u32) {
     // SAFETY: Valid memory or trusted environment
     unsafe {
         if let Some(p) = crate::ecam::ptr_for(cfg, off) {
-            core::ptr::write_volatile(p as *mut u32, value);
+            narf_arch::mmio::write32(p as u64, value);
         };
     }
-    compiler_fence(Ordering::SeqCst);
 }
 
 /// PCI config-space offset for the INTx pin field (PCI Local Bus
@@ -1340,7 +1323,7 @@ pub fn read_intx_pin(cap: &Cap<BusDeviceCap, Write>, device: &BusDevice) -> Resu
     // SAFETY: Valid memory or trusted environment
     Ok(unsafe {
         match crate::ecam::ptr_for(cfg, INTERRUPT_PIN_OFFSET) {
-            Some(p) => core::ptr::read_volatile(p as *const u8),
+            Some(p) => narf_arch::mmio::read8(p as u64),
             None => u8::MAX,
         }
     })

@@ -210,18 +210,36 @@ pub trait Dwc3Io: Send + Sync {
     fn write32(&self, off: usize, val: u32);
 }
 
-/// The ioremapped window.
+/// Where the registers of the core begin in the node's window (Linux
+/// `DWC3_GLOBALS_REGS_START`). The registers of its xHCI come before.
+const GLOBALS_REGS_START: u64 = 0xc100;
+/// The part of the window that is the xHCI's (`DWC3_XHCI_REGS_END` + 1).
+const XHCI_REGS_LEN: u64 = 0x8000;
+
+/// The ioremapped window. Register offsets count from its start, but only
+/// the part from [`GLOBALS_REGS_START`] on is mapped here.
 #[derive(Debug)]
 pub struct Mmio {
+    /// Where the start of the window would be.
     va: usize,
+}
+
+impl Mmio {
+    /// `globals` is where [`GLOBALS_REGS_START`] is mapped.
+    fn over_globals(globals: u64) -> Self {
+        Self {
+            va: (globals - GLOBALS_REGS_START) as usize,
+        }
+    }
 }
 
 impl Dwc3Io for Mmio {
     fn read32(&self, off: usize) -> u32 {
-        // SAFETY: `va` maps the node's whole `reg` window as
-        // Device memory for the kernel's lifetime; every
-        // offset used is inside the accepted `REG_WINDOW`
-        // minimum and 4-byte aligned.
+        // SAFETY: the node's `reg` window is mapped from the
+        // globals on as Device memory for the kernel's
+        // lifetime; every offset in `regs` is at least
+        // `GLOBALS_REGS_START`, inside the accepted
+        // `REG_WINDOW` minimum and 4-byte aligned.
         unsafe { core::ptr::read_volatile((self.va + off) as *const u32) }
     }
 
@@ -1010,21 +1028,23 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         }
         None => None,
     };
+    // The xHCI registers at the start of the window are left to the
+    // host driver, which claims them itself (Linux `dwc3_probe`:
+    // "exclude xHCI regs, since it will be requested by the xhci-plat
+    // driver").
     // SAFETY: the DT node is this driver's exclusive claim (the
     // bus DT-match registry binds a node at most once) and `reg`
     // is the firmware-described register window, at least the
-    // accepted `REG_WINDOW` bytes.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(
-            node.reg,
-            node.reg_size,
-            narf_memory::ioremap::MmioAttrs::Device,
+    // accepted `REG_WINDOW` bytes, so it reaches past the globals.
+    let claim = unsafe {
+        narf_bus::claim_mmio(
+            node.reg + GLOBALS_REGS_START,
+            node.reg_size - GLOBALS_REGS_START,
+            path,
         )
     }
     .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    let io = Mmio {
-        va: region.va() as usize,
-    };
+    let io = Mmio::over_globals(claim.region().virt);
     let snpsid = identify(&io).map_err(|_| narf_bus::ProbeError::BadDevice)?;
     let role = node.dr_mode.role();
     core_init(&io, role).map_err(|_| narf_bus::ProbeError::BadDevice)?;
@@ -1033,9 +1053,9 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     let mut gadget_running = false;
     match role {
         PortCapability::Host | PortCapability::Otg => {
-            // The xHCI register file sits at the window base;
-            // hand it to the existing host stack.
-            super::xhci::probe_platform(node.reg, node.reg_size, node.usb3_lpm_capable)
+            // The xHCI register file sits at the window base, below
+            // the globals; hand it to the existing host stack.
+            super::xhci::probe_platform(node.reg, XHCI_REGS_LEN, node.usb3_lpm_capable)
                 .map_err(|_| narf_bus::ProbeError::BadDevice)?;
             host_handed_off = true;
         }
@@ -1068,6 +1088,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
         host_handed_off,
         gadget_running,
     );
+    claim.keep();
     *CLOCKS.lock() = clocks;
     *VBUS_SUPPLY.lock() = vbus_rail;
     *BOUND.lock() = Some(Bound {

@@ -230,16 +230,16 @@ impl<R> core::fmt::Debug for AmdFchI2c<R> {
 }
 
 impl AmdFchI2c<MmioDwRegs> {
-    /// Construct a controller against an already-decoded MMIO region
+    /// Construct a controller against an already-mapped MMIO region
     /// + IRQ vector. Used both by `probe_all` (real discovery) and by
     ///   the smoke tests (synthetic backing buffer instead of MMIO).
-    pub fn new(name: String, mmio_base: PhysAddr, mmio_len: u64, irq_vector: Option<u8>) -> Self {
+    pub fn new(name: String, regs: narf_bus::MmioRegion, irq_vector: Option<u8>) -> Self {
         Self::with_regs(
             name,
-            mmio_base,
-            mmio_len,
+            regs.phys,
+            regs.len,
             irq_vector,
-            MmioDwRegs::new(mmio_base),
+            MmioDwRegs::new(&regs),
         )
     }
 }
@@ -865,14 +865,8 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     };
     // SAFETY: this serial platform probe owns the controller's CRS window;
     // the mapping covers every driver register and remains cache-owned.
-    let mapping = match unsafe {
-        narf_memory::ioremap::ioremap(
-            res.mmio_base,
-            res.mmio_len,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    } {
-        Ok(mapping) => mapping,
+    let claim = match unsafe { narf_bus::claim_mmio(res.mmio_base, res.mmio_len, path) } {
+        Ok(claim) => claim,
         Err(error) => {
             let _ = writeln!(
                 narf_console::Writer,
@@ -881,6 +875,7 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
             return None;
         }
     };
+    let mapping = claim.region();
 
     // The ACPI PM domain powers the device on before the probe.
     let power = Power::acpi(path);
@@ -892,10 +887,10 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
 
     let mut driver = AmdFchI2c::with_regs(
         path.to_string(),
-        PhysAddr::new(res.mmio_base),
-        res.mmio_len,
+        mapping.phys,
+        mapping.len,
         irq_vec,
-        MmioDwRegs::from_mapping(mapping),
+        MmioDwRegs::new(&mapping),
     );
     // #772: compose the bus speed from the _CRS ConnectionSpeed
     // of every device attached to this controller (slowest wins,
@@ -926,6 +921,7 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     // i2c_dw_probe: `adap->dev.parent = dev->dev`, the controller's
     // platform device.
     driver.set_sysfs_parent(crate::adapter_parent::designware_parent(hid, path));
+    claim.keep();
     let driver = Arc::new(driver);
     let rpm = dw_pm::enable_runtime(path, &driver, &power, Arc::new(SchedulerEnv));
     dw_pm::publish_runtime(driver.parent.as_deref(), &rpm);
@@ -977,11 +973,18 @@ fn try_route_irq(gsi: u32, acpi_flags: u8) -> Option<u8> {
     };
     // Synchronous handler: bump the dispatch fire-count + wake any
     // task awaiting on this vector. Wired by `install` below.
-    narf_interrupts::install_handler(v, noop_irq);
+    let action = narf_interrupts::IrqAction {
+        name: "amd-fch-i2c",
+        cookie: 0,
+        handler: noop_irq,
+        domain: narf_lib::id::DomainId::DRIVER_3,
+    };
+    action.install(v);
     // SAFETY: vector + handler installed before unmask.
     if unsafe { narf_acpi::ioapic::route_gsi_to_vector(gsi, v, 0, pol | trig) } {
         Some(v)
     } else {
+        action.remove(v);
         let _ = narf_interrupts::vector::free(v);
         None
     }
@@ -996,8 +999,10 @@ fn try_route_irq(_gsi: u32, _acpi_flags: u8) -> Option<u8> {
 /// wakes the registered waker before invoking this; the body is a
 /// no-op because the transfer state machine reads IC_RAW_INTR_STAT
 /// directly to decide its next FIFO move.
-#[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
-fn noop_irq() {}
+#[cfg(target_arch = "x86_64")]
+fn noop_irq(_cookie: u64) -> narf_interrupts::IrqStatus {
+    narf_interrupts::IrqStatus::Handled
+}
 
 /// Test-only: list the HIDs we recognise. Used by smokes that want
 /// to assert the AMDI0019 (Zen2 bring-up target) stays in the list.

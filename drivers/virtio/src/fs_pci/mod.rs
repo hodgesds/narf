@@ -30,7 +30,7 @@ pub use fuse::{
 
 extern crate alloc;
 
-use core::sync::atomic::{compiler_fence, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use alloc::vec::Vec;
 
@@ -46,7 +46,7 @@ use crate::pci::{
     discover, enable_msix_queue_affinity, map_cap, vp_vq_affinity, VirtioCaps, VirtioPciError,
     VirtioRegion, CC_DEVICE_STATUS, CC_NUM_QUEUES, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
-use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::queue::{settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
 use crate::{
     VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
     VIRTIO_STATUS_FEATURES_OK,
@@ -218,7 +218,16 @@ impl VirtioFsPci {
 
         hiprio.set_event_idx(event_idx);
         requestq.set_event_idx(event_idx);
-        // SAFETY: same.
+        let pool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_1)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+        // SAFETY: page-sized DMA.
+        unsafe {
+            core::ptr::write_bytes(pool.cpu_mut_ptr::<u8>(), 0, 8192);
+        }
+
+        // Nothing may fail from here on: the device would go on using queues
+        // and buffers that the error path frees.
+        // SAFETY: identity-mapped MMIO.
         unsafe {
             common.write8(
                 CC_DEVICE_STATUS,
@@ -227,13 +236,6 @@ impl VirtioFsPci {
                     | VIRTIO_STATUS_FEATURES_OK
                     | VIRTIO_STATUS_DRIVER_OK) as u8,
             );
-        }
-
-        let pool = narf_io::dma_alloc_coherent(&dma, 8192, DomainId::DRIVER_1)
-            .map_err(|_| VirtioPciError::BarMapFailed)?;
-        // SAFETY: page-sized DMA.
-        unsafe {
-            core::ptr::write_bytes(pool.cpu_mut_ptr::<u8>(), 0, 8192);
         }
 
         let dev = Self {
@@ -292,7 +294,6 @@ impl VirtioFsPci {
                 }
             }
         }
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region; notification queue is 1.
         unsafe {
             self.notify.write16(
@@ -390,6 +391,10 @@ impl VirtioFsPci {
             let e = &self.extra_requestqs[sel - 1];
             (&e.q, &e.pool, e.notify_off, e.idx)
         };
+        // An earlier request that timed out may still have the shared buffer.
+        if !settle_abandoned(requestq_lock) {
+            return Err(VirtioPciError::CompletionTimeout);
+        }
         let pool_phys = pool.dma_addr().raw();
         let req_phys = pool_phys;
         let resp_phys = pool_phys + 0x1000;
@@ -420,7 +425,6 @@ impl VirtioFsPci {
             q.add_buffer(&descs).ok_or(VirtioPciError::QueueTooSmall)?
         };
         let off = (request_notify_off as u64) * (self.notify_off_multiplier as u64);
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(off, request_idx);
@@ -455,6 +459,9 @@ impl VirtioFsPci {
             return Err(VirtioPciError::NoQueues);
         }
         if !done {
+            if let Some(q) = requestq_lock.lock().as_mut() {
+                q.abandon(head, None);
+            }
             return Err(VirtioPciError::QueueTooSmall);
         }
         let n = (used_len as usize).min(resp_max);
@@ -637,8 +644,7 @@ unsafe fn setup_queue(
     let qsize = if qsize == 0 { 4 } else { qsize.min(qsize_max) };
     let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_1)
         .map_err(|_| VirtioPciError::BarMapFailed)?;
-    let layout =
-        VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;
+    let layout = VirtqueueLayout::new(qsize, &buf).ok_or(VirtioPciError::QueueTooSmall)?;
     // Shared queue-setup helper (#4102): size clamp already done
     // above; programming, NO_VECTOR and enable are the core's.
     // SAFETY: identity-mapped MMIO; layout over buf.

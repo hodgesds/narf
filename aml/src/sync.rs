@@ -610,7 +610,10 @@ pub(crate) fn contention_yield() {
     if nesting.swap(true, Ordering::AcqRel) {
         return;
     }
-    let _ = narf_lib::deferred_wake::drain_and_wake();
+    // Not the evaluation's own work: it runs as the kernel's.
+    narf_scheduler::domain_scope::run_kernel_work(|| {
+        let _ = narf_lib::deferred_wake::drain_and_wake();
+    });
     let _ = narf_scheduler::poll_one_round_nested();
     nesting.store(false, Ordering::Release);
 }

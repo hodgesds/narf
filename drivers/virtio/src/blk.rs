@@ -274,33 +274,31 @@ impl VirtioBlkDevice {
             .dma
             .alloc_coherent(4096, domain)
             .map_err(|_| VirtioError::NoMemory)?;
-        let q_ptr = q_buf.dma_addr().raw();
-
-        let layout = VirtqueueLayout::new(queue_size, q_ptr).ok_or(VirtioError::QueueTooLarge)?;
+        let layout = VirtqueueLayout::new(queue_size, &q_buf).ok_or(VirtioError::QueueTooLarge)?;
 
         self.mmio.write_u32(
             VirtioMmioDevice::REG_QUEUE_DESC_LOW,
-            layout.desc_table as u32,
+            layout.desc_table().raw() as u32,
         );
         self.mmio.write_u32(
             VirtioMmioDevice::REG_QUEUE_DESC_HIGH,
-            (layout.desc_table >> 32) as u32,
+            (layout.desc_table().raw() >> 32) as u32,
         );
         self.mmio.write_u32(
             VirtioMmioDevice::REG_QUEUE_DRIVER_LOW,
-            layout.avail_ring as u32,
+            layout.avail_ring().raw() as u32,
         );
         self.mmio.write_u32(
             VirtioMmioDevice::REG_QUEUE_DRIVER_HIGH,
-            (layout.avail_ring >> 32) as u32,
+            (layout.avail_ring().raw() >> 32) as u32,
         );
         self.mmio.write_u32(
             VirtioMmioDevice::REG_QUEUE_DEVICE_LOW,
-            layout.used_ring as u32,
+            layout.used_ring().raw() as u32,
         );
         self.mmio.write_u32(
             VirtioMmioDevice::REG_QUEUE_DEVICE_HIGH,
-            (layout.used_ring >> 32) as u32,
+            (layout.used_ring().raw() >> 32) as u32,
         );
 
         self.mmio.write_u32(VirtioMmioDevice::REG_QUEUE_READY, 1);

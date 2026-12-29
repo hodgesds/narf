@@ -1037,8 +1037,13 @@ fn request_irq_legacy(nic: &AqNic, p: &AqPciDev, idx: u32) -> AqResult {
     let Some(line) = p.intx_line() else {
         return Err(NicError::Invalid);
     };
-    line.request_irq("aqc1xx", Arc::as_ptr(&isr) as u64, aq_vec_isr_legacy_hard)
-        .map_err(|_| NicError::Busy)?;
+    line.request_irq(narf_interrupts::IrqAction {
+        name: "aqc1xx",
+        cookie: Arc::as_ptr(&isr) as u64,
+        handler: aq_vec_isr_legacy_hard,
+        domain: narf_lib::id::DomainId::DRIVER_0,
+    })
+    .map_err(|_| NicError::Busy)?;
     *p.intx_isr.lock() = Some(isr);
     Ok(())
 }

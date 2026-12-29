@@ -312,6 +312,25 @@ pub const fn pkrs_for_scope(kernel_domain: u8, driver_domain: u8, stack_domain: 
     pkrs_for_keys(mask)
 }
 
+/// `saved` with the key of the stack that the caller runs on admitted, for
+/// rights that were captured on another stack (a task polled in a nested round
+/// on a system call's stack): without it the next push would fault.
+#[inline]
+#[must_use]
+pub fn admit_current_stack(saved: SavedPkrs) -> SavedPkrs {
+    SavedPkrs(pkrs_admitting(saved.0, current_stack_domain()))
+}
+
+/// `pkrs` with `stack_domain` readable and writable. Pure, so tests pin the
+/// encoding.
+#[inline]
+pub const fn pkrs_admitting(pkrs: u64, stack_domain: Option<u8>) -> u64 {
+    match stack_domain {
+        Some(domain) => pkrs & !(0b11u64 << (2 * (domain & 0xF) as u32)),
+        None => pkrs,
+    }
+}
+
 /// Enter a domain scope: save the current PKRS, then write a new
 /// PKRS that DENIES access to every domain except the two passed in,
 /// the TCB key (see [`FRAME_TCB_KEY`]) and the key of the stack the

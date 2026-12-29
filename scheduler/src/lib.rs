@@ -5427,7 +5427,7 @@ pub(crate) struct TaskSlot {
     /// the donor (cap revoked). `None` outside an active donation.
     donation: Option<DonationClaim>,
     /// Architecture-neutral PKRS / PCID / MTE-TCF task state. `None` before
-    /// first dispatch means the task inherits the executor's neutral state;
+    /// first dispatch: the task starts with the kernel's neutral rights;
     /// every later dispatch restores the captured value before polling.
     domain_saved: Option<narf_memory::DomainSavedState>,
     /// Shared-allocation window depth this task suspended with
@@ -5659,23 +5659,28 @@ fn poll_with_domain(slot: &mut TaskSlot, ctx: &mut Context<'_>) -> Poll<()> {
         tracepoint::softirq_entry(NET_RX);
     }
     let executor_domain = narf_memory::save_domain_state();
-    let task_domain = slot.domain_saved.unwrap_or(executor_domain);
+    // A task that never ran starts with the kernel's own rights. Those of the
+    // caller are something else in a nested round: a waiter's scope, which the
+    // task would keep for good.
+    let own_domain = slot
+        .domain_saved
+        .unwrap_or_else(narf_memory::DomainSavedState::neutral);
+    let task_domain = own_domain.on_this_stack();
     // Avoid an identity restore.  On the stackful user path the outer
     // scheduler has already activated this task's address space, so the
     // initial task state normally equals the live executor state.  A PCID
     // restore is a serialising MOV CR3 even with NOFLUSH and was paid twice
     // per futex handoff for no state change.
-    if task_domain != executor_domain {
+    if !task_domain.same_rights(&executor_domain) {
         narf_memory::restore_domain_state(&task_domain);
     }
 
-    let incoming_reported = narf_arch::current_domain_byte();
-    let incoming_depth = narf_arch::shared_alloc_depth();
-    narf_arch::set_shared_alloc_depth(slot.shared_depth);
     #[cfg(feature = "native-ring")]
-    narf_arch::set_current_domain_byte(slot.authority.domain.load(Ordering::Acquire));
+    let reported = slot.authority.domain.load(Ordering::Acquire);
     #[cfg(not(feature = "native-ring"))]
-    narf_arch::set_current_domain_byte(slot.domain.raw());
+    let reported = slot.domain.raw();
+    let executor_routing =
+        narf_arch::replace_routing(narf_arch::AllocRouting::new(reported, slot.shared_depth));
     let result = slot.task.poll(ctx);
     #[cfg(not(feature = "native-ring"))]
     {
@@ -5687,13 +5692,16 @@ fn poll_with_domain(slot: &mut TaskSlot, ctx: &mut Context<'_>) -> Poll<()> {
     // before poll returns.  Preserve the generic future case (which may have
     // changed domains during poll), but do not serialise the CPU when the
     // exact saved state is already live.
-    if returned_task_domain != executor_domain {
+    if !returned_task_domain.same_rights(&executor_domain) {
         narf_memory::restore_domain_state(&executor_domain);
     }
-    slot.shared_depth = narf_arch::shared_alloc_depth();
-    narf_arch::set_shared_alloc_depth(incoming_depth);
-    narf_arch::set_current_domain_byte(incoming_reported);
-    slot.domain_saved = Some(returned_task_domain);
+    slot.shared_depth = narf_arch::replace_routing(executor_routing).windows();
+    // Rights that the poll left as they were stay without this stack's key.
+    slot.domain_saved = Some(if returned_task_domain.same_rights(&task_domain) {
+        own_domain
+    } else {
+        returned_task_domain
+    });
     if softirq {
         tracepoint::softirq_exit(NET_RX);
     }
@@ -10871,13 +10879,20 @@ static NESTED_ROUND_DEPTH: [AtomicUsize; narf_lib::percpu::MAX_CPUS] =
 /// runs RCU callbacks from softirq or the rcuo kthreads, never inline in a
 /// caller holding driver locks. The top-level executor round reports (and
 /// drains) as before.
+///
+/// The round runs with the kernel's rights and allocations, whatever scope the
+/// caller waits in. A caller that holds a spin lock or serves an interrupt gets
+/// no round (0): a task polled here could want that lock.
 pub fn poll_one_round_nested() -> usize {
-    let cpu = narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1);
-    // Executor context (no current task): this frame cannot migrate, so the
-    // decrement lands on the same CPU's counter.
-    NESTED_ROUND_DEPTH[cpu].fetch_add(1, Ordering::AcqRel);
-    let polled = poll_one_round();
-    NESTED_ROUND_DEPTH[cpu].fetch_sub(1, Ordering::AcqRel);
+    let mut polled = 0;
+    domain_scope::run_kernel_work(|| {
+        let cpu = narf_lib::percpu::current_cpu().min(narf_lib::percpu::MAX_CPUS - 1);
+        // Executor context (no current task): this frame cannot migrate, so the
+        // decrement lands on the same CPU's counter.
+        NESTED_ROUND_DEPTH[cpu].fetch_add(1, Ordering::AcqRel);
+        polled = poll_one_round();
+        NESTED_ROUND_DEPTH[cpu].fetch_sub(1, Ordering::AcqRel);
+    });
     polled
 }
 
@@ -14410,8 +14425,18 @@ pub mod sleep_pumps {
     /// blocked and cannot advance peers itself. While the caller has a
     /// [`NestedBlock`], only the IO/timer pumps run. The wait may be for
     /// another CPU, so its flush and barrier requests are answered first.
+    ///
+    /// The pumps belong to other drivers: they run with the kernel's rights and
+    /// allocations, not the caller's, and not at all while the caller holds a
+    /// spin lock or serves an interrupt
+    /// ([`run_kernel_work`](crate::domain_scope::run_kernel_work)).
     pub fn run() {
         narf_lib::sync::service_masked_spin();
+        crate::domain_scope::run_kernel_work(run_here);
+    }
+
+    /// [`run`] for a caller that is in a kernel-work scope already.
+    pub(crate) fn run_here() {
         run_slots(&SLOTS);
         if !nested_blocked() {
             run_slots(&NESTED_SLOTS);
@@ -14585,14 +14610,19 @@ pub fn cooperative_yield() -> bool {
 /// still sees timer-wheel timers — request timeouts — expire. Never
 /// inlined: `responsive_spin_until` is inlined into hundreds of driver
 /// waits, and this body must not land in each of their frames.
+///
+/// None of it is the waiter's work: see [`domain_scope::run_kernel_work`] for
+/// what it runs with, and for the waiters that must not run it.
 #[inline(never)]
 fn bridge_pump() {
     if narf_lib::panic_cpu::on_this_cpu() {
         // The pumps and timers may want what a stopped CPU holds.
         return;
     }
-    sleep_pumps::run();
-    let _ = narf_time::hrtimer::hrtimer_run_softirq();
+    domain_scope::run_kernel_work(|| {
+        sleep_pumps::run_here();
+        let _ = narf_time::hrtimer::hrtimer_run_softirq();
+    });
 }
 
 #[inline]

@@ -33,6 +33,7 @@ pub mod iommu_group_domain;
 #[doc(hidden)]
 pub mod iommu_model;
 mod iommu_perdomain_tests;
+mod iommu_unit_mappings_tests;
 pub mod iova;
 #[cfg(target_arch = "x86_64")]
 pub mod irq_remap;
@@ -53,6 +54,8 @@ pub use coherent_pool::{
     dma_alloc_coherent_unzeroed, dma_bit_mask, CoherentPool, DmaCoherence, DmaDevice,
 };
 use core::sync::atomic::{AtomicUsize, Ordering};
+/// The barriers that order coherent memory against its device.
+pub use narf_arch::barrier;
 use narf_capabilities::{Cap, CapError, CapKind, CapOp, CapType};
 use narf_lib::id::DomainId;
 use narf_lib::sync::{with_shared_alloc, IrqSafeSpinLock};

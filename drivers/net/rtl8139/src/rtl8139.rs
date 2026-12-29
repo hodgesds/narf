@@ -31,11 +31,12 @@
 //! | 0x44   | RCR       | u32   | RX Configuration Register     |
 //! | 0x52   | CONFIG1   | u8    | Configuration Register 1      |
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use alloc::sync::Arc;
 use narf_bus::{map_bar, BusDevice, BusDeviceCap, MmioRegion};
 use narf_capabilities::{Cap, Write};
+use narf_driver_macros::barrier::dma_wmb;
 use narf_io::{alloc_coherent, DmaBuffer};
 use narf_ipc::{channel, Consumer, Producer};
 use narf_lib::id::DomainId;
@@ -537,7 +538,7 @@ impl Rtl8139 {
         }
         // TSD: bits[12:0] = packet size. Writing this clears OWN
         // (chip claim).
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: identity-mapped MMIO.
         unsafe {
             self.mmio.write32(REG_TSD0 + (idx as u64) * 4, len as u32);

@@ -32,7 +32,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use narf_bus::{BusDevice, BusDeviceCap, MsixTable};
@@ -40,6 +40,7 @@ use narf_capabilities::{Cap, Write};
 use narf_drivers_i2c::{I2cBus, I2cError, I2cOp};
 use narf_io::{DmaBuffer, DmaDevice};
 use narf_lib::id::DomainId;
+use narf_lib::mutex::Mutex as AsyncMutex;
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_power::device_pm::DevicePmError;
 
@@ -48,7 +49,9 @@ use crate::pci::{
     CC_DEVICE_STATUS, CC_QUEUE_DESC, CC_QUEUE_DEVICE, CC_QUEUE_DRIVER, CC_QUEUE_ENABLE,
     CC_QUEUE_MSIX_VECTOR, CC_QUEUE_NOTIFY_OFF, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
-use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::queue::{
+    keepable, settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE,
+};
 use crate::sleep::{park, pm_error, unpark, Parked, Users, VirtioSleep};
 use crate::{
     VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
@@ -106,6 +109,9 @@ pub struct VirtioI2cPci {
     parked: IrqSafeSpinLock<Option<Parked>>,
     notify: VirtioRegion,
     notify_off_multiplier: u32,
+    /// One transfer at a time, as [`I2cBus`] promises: a transfer takes every
+    /// completion that it sees for one of its own messages.
+    bus: AsyncMutex<()>,
     queue: IrqSafeSpinLock<Option<Virtqueue>>,
     _q_buf: DmaBuffer,
     queue_notify_off: u16,
@@ -178,14 +184,13 @@ impl VirtioI2cPci {
         }
         let q_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-        let layout = VirtqueueLayout::new(qsize, q_buf.dma_addr().raw())
-            .ok_or(VirtioPciError::QueueTooSmall)?;
+        let layout = VirtqueueLayout::new(qsize, &q_buf).ok_or(VirtioPciError::QueueTooSmall)?;
         // SAFETY: same.
         unsafe {
             common.write16(CC_QUEUE_SIZE, qsize);
-            common.write64_split(CC_QUEUE_DESC, layout.desc_table);
-            common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring);
-            common.write64_split(CC_QUEUE_DEVICE, layout.used_ring);
+            common.write64_split(CC_QUEUE_DESC, layout.desc_table().raw());
+            common.write64_split(CC_QUEUE_DRIVER, layout.avail_ring().raw());
+            common.write64_split(CC_QUEUE_DEVICE, layout.used_ring().raw());
             common.write16(CC_QUEUE_MSIX_VECTOR, 0xFFFF);
         }
         // MSI-X best-effort: failure leaves the polled path, which
@@ -227,6 +232,7 @@ impl VirtioI2cPci {
             irq_vector,
             _msix: msix,
             ready: AtomicBool::new(true),
+            bus: AsyncMutex::new(()),
             name: alloc::string::String::from("virtio-i2c"),
         })
     }
@@ -250,13 +256,38 @@ impl VirtioI2cPci {
     }
 }
 
+/// The descriptor chains of one transfer, and the memory they name.
+///
+/// Dropping it frees the chains the device returned and abandons the others:
+/// a transfer ends early when its caller drops the future, when the queue
+/// fills up half way (what was posted is already the device's), or on a
+/// timeout.
+struct Chains<'a> {
+    queue: &'a IrqSafeSpinLock<Option<Virtqueue>>,
+    scratch: Arc<DmaBuffer>,
+    posted: Vec<u16>,
+    done: Vec<u16>,
+}
+
+impl Drop for Chains<'_> {
+    fn drop(&mut self) {
+        let mut g = self.queue.lock();
+        let Some(q) = g.as_mut() else {
+            return;
+        };
+        for head in &self.done {
+            q.free_chain(u32::from(*head));
+        }
+        for head in &self.posted {
+            q.abandon(*head, Some(self.scratch.clone()));
+        }
+    }
+}
+
 #[async_trait]
 impl I2cBus for VirtioI2cPci {
     async fn transfer(&self, addr: u8, ops: &mut [I2cOp<'_>]) -> Result<(), I2cError> {
         let _user = self.users.enter().ok_or(I2cError::Suspended)?;
-        if !self.is_ready() {
-            return Err(I2cError::BadHardware);
-        }
         if addr > 0x7F || ops.is_empty() || ops.len() > MAX_MSGS {
             return Err(I2cError::InvalidArgs);
         }
@@ -271,9 +302,17 @@ impl I2cBus for VirtioI2cPci {
             return Err(I2cError::InvalidArgs);
         }
 
+        let _bus = self.bus.lock().await;
+        // The transfer before may have poisoned the device.
+        if !self.is_ready() {
+            return Err(I2cError::BadHardware);
+        }
+
         // Scratch layout: one 64-byte header slot per message
         // (out_hdr at +0, in_hdr status at +8), then the data area.
         let hdr_bytes = ops.len() * 64;
+        // Free what earlier cancelled transfers left with the device.
+        settle_abandoned(&self.queue);
         let scratch = narf_io::dma_alloc_coherent(
             &self.dma,
             (hdr_bytes + data_bytes).max(4096),
@@ -282,8 +321,16 @@ impl I2cBus for VirtioI2cPci {
         .map_err(|_| I2cError::BadHardware)?;
         let base = scratch.dma_addr().raw();
         let mut data_off = hdr_bytes;
-        let mut heads: Vec<u16> = Vec::new();
-        let mut data_offsets: Vec<usize> = Vec::new();
+        let scratch = keepable(scratch);
+        // However this future ends, what the device still has of it stays
+        // allocated.
+        let mut chains = Chains {
+            queue: &self.queue,
+            scratch: scratch.clone(),
+            posted: Vec::with_capacity(ops.len()),
+            done: Vec::with_capacity(ops.len()),
+        };
+        let mut data_offsets: Vec<usize> = Vec::with_capacity(ops.len());
 
         {
             let mut g = self.queue.lock();
@@ -341,13 +388,9 @@ impl I2cBus for VirtioI2cPci {
                 };
                 n += 1;
                 match q.add_buffer(&descs[..n]) {
-                    Some(head) => heads.push(head),
-                    None => {
-                        for h in &heads {
-                            q.free_chain(*h as u32);
-                        }
-                        return Err(I2cError::Busy);
-                    }
+                    Some(head) => chains.posted.push(head),
+                    // Unlocks the queue, then gives `chains` back.
+                    None => return Err(I2cError::Busy),
                 }
                 data_offsets.push(data_off);
                 data_off += len;
@@ -355,7 +398,6 @@ impl I2cBus for VirtioI2cPci {
         }
 
         // One notify for the whole combined transfer.
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: notify region mapped at bring-up.
         unsafe {
             self.notify.write16(
@@ -366,33 +408,28 @@ impl I2cBus for VirtioI2cPci {
 
         // Wait for every chain to complete. The used ring is the
         // authority; MSI-X only shortens the wait.
-        let mut done: Vec<u16> = Vec::new();
         let deadline = narf_time::Deadline::after_ms(1_000);
         loop {
             {
                 let mut g = self.queue.lock();
                 if let Some(q) = g.as_mut() {
                     while let Some((id, _len)) = q.poll_used() {
-                        done.push(id as u16);
-                    }
-                }
-            }
-            if heads.iter().all(|h| done.contains(h)) {
-                break;
-            }
-            if deadline.expired() {
-                // The device may still write the scratch: reset it
-                // before the scratch is freed, and poison the
-                // adapter (queue state is gone after reset).
-                self.poison();
-                let mut g = self.queue.lock();
-                if let Some(q) = g.as_mut() {
-                    for h in &heads {
-                        if !done.contains(h) {
-                            q.free_chain(*h as u32);
+                        let at = chains.posted.iter().position(|h| u32::from(*h) == id);
+                        if let Some(at) = at {
+                            chains.done.push(chains.posted.swap_remove(at));
                         }
                     }
                 }
+            }
+            if chains.posted.is_empty() {
+                break;
+            }
+            if deadline.expired() {
+                // The device may still write the scratch: reset it and
+                // poison the adapter (queue state is gone after reset).
+                // The reset may not finish either, so `chains` leaves the
+                // scratch with the queue.
+                self.poison();
                 return Err(I2cError::Timeout);
             }
             if let Some(v) = self.irq_vector {
@@ -403,7 +440,7 @@ impl I2cBus for VirtioI2cPci {
             }
         }
 
-        // Collect results before freeing chains.
+        // Collect results; `chains` frees the descriptors on return.
         let mut result = Ok(());
         for (i, op) in ops.iter_mut().enumerate() {
             // SAFETY: scratch slot i, device has completed it.
@@ -422,14 +459,6 @@ impl I2cBus for VirtioI2cPci {
                             scratch.cpu_mut_ptr_at::<u8>((data_offsets[i] + j) as u64),
                         );
                     }
-                }
-            }
-        }
-        {
-            let mut g = self.queue.lock();
-            if let Some(q) = g.as_mut() {
-                for h in &heads {
-                    q.free_chain(*h as u32);
                 }
             }
         }

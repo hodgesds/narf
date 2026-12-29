@@ -88,11 +88,12 @@
 //! - Hardware validation: fixture-validated only. No QEMU GENET
 //!   model is assumed and none was run.
 
-use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use alloc::sync::Arc;
 use narf_bus::MmioRegion;
 use narf_clk::{Clock, ClockError};
+use narf_driver_macros::barrier::dma_wmb;
 use narf_firmware_fdt as fdt;
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
@@ -552,7 +553,7 @@ impl Genet {
         let addr = self.buf_addr(&self.tx_bufs, index);
         engine::desc_write(&self.io, GENET_TX_OFF, index, addr, status);
         state.tx_prod = state.tx_prod.wrapping_add(1) & 0xffff;
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         self.io.write32(TDMA_PROD_INDEX, state.tx_prod);
         Ok(())
     }
@@ -766,7 +767,7 @@ impl Genet {
         let addr = self.buf_addr(&self.rx_bufs, index);
         engine::desc_write(&self.io, GENET_RX_OFF, index, addr, rx_desc_status());
         state.rx_cons = state.rx_cons.wrapping_add(1) & 0xffff;
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         self.io.write32(RDMA_CONS_INDEX, state.rx_cons);
         Some(copied)
     }
@@ -1110,22 +1111,9 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: the DT node is this driver's exclusive claim (the
     // bus DT-match registry binds a node at most once) and `reg`
     // is the firmware-described register window.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(
-            node.reg,
-            node.reg_size,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
-    let mmio = MmioRegion {
-        phys: narf_memory::PhysAddr::new(node.reg),
-        virt: region.va(),
-        len: node.reg_size,
-        kind: narf_bus::BarKind::Mmio32 {
-            prefetchable: false,
-        },
-    };
+    let claim = unsafe { narf_bus::claim_mmio(node.reg, node.reg_size, path) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let mmio = claim.region();
     // SAFETY: boot reserved every enabled shared-dma-pool in this DTB.
     let dma = unsafe { narf_bus::dma::platform_from_dt(blob, path, GENET_DMA_MASK) }
         .map_err(|_| narf_bus::ProbeError::BadDevice)?;
@@ -1144,6 +1132,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
             return Err(narf_bus::ProbeError::BadDevice);
         }
     };
+    claim.keep();
     *PHY_SUPPLY.lock() = phy_rail;
     // Publish the register window for the hard-IRQ handler
     // before binding: the handler services INTRL2 through it,
@@ -1165,9 +1154,12 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
                 blob,
                 path,
                 index,
-                "genet",
-                index as u64,
-                genet_irq,
+                narf_interrupts::IrqAction {
+                    name: "genet",
+                    cookie: index as u64,
+                    handler: genet_irq,
+                    domain: narf_lib::id::DomainId::DRIVER_0,
+                },
                 true,
             )
         } {

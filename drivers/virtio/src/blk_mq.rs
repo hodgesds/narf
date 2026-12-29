@@ -27,9 +27,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::future::Future;
 use core::pin::Pin;
-use core::sync::atomic::{
-    compiler_fence, AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering,
-};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use core::task::{Context, Poll, Waker};
 
 use narf_io::DmaBuffer;
@@ -536,7 +534,6 @@ impl BlkQueue {
         s.reported.store(false, Ordering::Relaxed);
         let deadline = narf_time::monotonic_ns().saturating_add(STALL_REPORT_MS * 1_000_000);
         s.deadline_ns.store(deadline, Ordering::Relaxed);
-        compiler_fence(Ordering::Release);
         s.state.store(INFLIGHT, Ordering::Release);
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         let head = {
@@ -556,7 +553,6 @@ impl BlkQueue {
             head
         };
         let _ = head;
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(self.notify_off, self.queue_idx);

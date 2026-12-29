@@ -32,6 +32,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use narf_acpi::{PccGas, PccReg, PccSubspace};
 use narf_aml::oregion::{FieldAccessError, OpRegionInfo};
+use narf_bus::PortRegion;
 use narf_lib::sync::IrqSafeSpinLock;
 
 /// Bytes of the shared-memory signature the OpRegion skips
@@ -223,6 +224,20 @@ fn reg_bytes(gas: &PccGas) -> Option<usize> {
     }
 }
 
+/// Map a range the PCCT names: `acpi_os_ioremap`. It is device registers or
+/// memory the firmware kept, which may be ACPI RAM; a table that names
+/// memory the kernel uses is refused. Nothing is reserved, as in Linux:
+/// subspaces may share a doorbell register, each writing its own bits, and
+/// [`CHANNELS`] is what gives a subspace one user.
+///
+/// # Safety
+/// The PCCT gives `phys..phys + len` to this subspace.
+unsafe fn map_pcct(phys: u64, len: u64) -> Option<u64> {
+    // SAFETY: forwarded.
+    let region = unsafe { narf_bus::map_firmware_shared(phys, len) }.ok()?;
+    Some(region.virt)
+}
+
 impl MappedIo {
     fn map(sub: &PccSubspace) -> Result<Self, PccError> {
         if sub.shmem_base == 0 || sub.shmem_length < PCC_SIGNATURE_SIZE as u64 {
@@ -230,14 +245,8 @@ impl MappedIo {
         }
         // SAFETY: the PCCT hands this range to the OS as the subspace's
         // shared memory.
-        let shmem = unsafe {
-            narf_memory::ioremap::ioremap(
-                sub.shmem_base,
-                sub.shmem_length,
-                narf_memory::ioremap::MmioAttrs::Device,
-            )
-        }
-        .map_err(|_| PccError::NoChannel)?;
+        let shmem =
+            unsafe { map_pcct(sub.shmem_base, sub.shmem_length) }.ok_or(PccError::NoChannel)?;
         let mut regs = Vec::new();
         for reg in [
             &sub.doorbell,
@@ -255,22 +264,16 @@ impl MappedIo {
                 GAS_SYSTEM_MEMORY => {
                     // SAFETY: a PCCT register the platform defines for
                     // this subspace.
-                    let m = unsafe {
-                        narf_memory::ioremap::ioremap(
-                            gas.address,
-                            len as u64,
-                            narf_memory::ioremap::MmioAttrs::Device,
-                        )
-                    }
-                    .map_err(|_| PccError::Unsupported)?;
-                    regs.push((gas.address, m.va()));
+                    let m = unsafe { map_pcct(gas.address, len as u64) }
+                        .ok_or(PccError::Unsupported)?;
+                    regs.push((gas.address, m));
                 }
                 GAS_SYSTEM_IO if cfg!(target_arch = "x86_64") && len <= 4 => {}
                 _ => return Err(PccError::Unsupported),
             }
         }
         Ok(Self {
-            shmem: shmem.va(),
+            shmem,
             shmem_len: sub.shmem_length as usize,
             regs,
         })
@@ -343,45 +346,44 @@ impl PccIo for MappedIo {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-fn port_read(address: u64, len: usize) -> Option<u64> {
-    use narf_arch::x86_64::io_port::{inb, inl, inw};
+/// A PCCT register in I/O space. Two channels may name the same doorbell, and
+/// Linux reserves none of these either (`acpi_os_read_port`).
+fn port_register(address: u64, len: usize) -> Option<PortRegion> {
+    if !cfg!(target_arch = "x86_64") {
+        return None;
+    }
     let port = u16::try_from(address).ok()?;
+    // SAFETY: the platform reads a doorbell whoever rings it, and a channel
+    // touches only the bits that the PCCT gives it.
+    let ports = unsafe { PortRegion::shared(port, len as u32) };
+    ports.contains(0, len as u32).then_some(ports)
+}
+
+fn port_read(address: u64, len: usize) -> Option<u64> {
+    let port = port_register(address, len)?;
     // SAFETY: a PCCT register in I/O space.
     Some(unsafe {
         match len {
-            1 => u64::from(inb(port)),
-            2 => u64::from(inw(port)),
-            4 => u64::from(inl(port)),
+            1 => u64::from(port.read8(0)),
+            2 => u64::from(port.read16(0)),
+            4 => u64::from(port.read32(0)),
             _ => return None,
         }
     })
 }
 
-#[cfg(target_arch = "x86_64")]
 fn port_write(address: u64, len: usize, value: u64) -> Option<()> {
-    use narf_arch::x86_64::io_port::{outb, outl, outw};
-    let port = u16::try_from(address).ok()?;
+    let port = port_register(address, len)?;
     // SAFETY: a PCCT register in I/O space.
     unsafe {
         match len {
-            1 => outb(port, value as u8),
-            2 => outw(port, value as u16),
-            4 => outl(port, value as u32),
+            1 => port.write8(0, value as u8),
+            2 => port.write16(0, value as u16),
+            4 => port.write32(0, value as u32),
             _ => return None,
         }
     }
     Some(())
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn port_read(_address: u64, _len: usize) -> Option<u64> {
-    None
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn port_write(_address: u64, _len: usize, _value: u64) -> Option<()> {
-    None
 }
 
 // ── Channel table and the OpRegion handler ───────────────────────────

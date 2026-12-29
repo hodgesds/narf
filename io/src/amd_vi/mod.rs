@@ -371,6 +371,7 @@ impl MmioRegs {
             )
         }
         .ok()?;
+        narf_memory::iomem::note_fixed(phys, MMIO_REGION_LEN, "amd_iommu");
         Some(Self { va: m.va() })
     }
 }

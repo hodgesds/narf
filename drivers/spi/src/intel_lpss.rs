@@ -83,8 +83,8 @@ use alloc::string::{String, ToString};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use narf_bus::MmioRegion;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_memory::PhysAddr;
 use narf_power::acpi_device_pm::{acpi_dev_resume, acpi_dev_suspend};
 use narf_power::device_pm::{DevicePmError, DevicePmOps};
 use narf_power::lpss_iosf;
@@ -208,8 +208,7 @@ const BUSY_WAIT_POLLS: u32 = 1_000_000;
 /// One Intel LPSS SPI controller instance.
 pub struct IntelLpssSpi {
     name: String,
-    mmio_base: PhysAddr,
-    mmio_len: u64,
+    regs: MmioRegion,
     variant: LpssVariant,
     mode: AtomicU32,
     cs: AtomicU32,
@@ -224,17 +223,16 @@ impl core::fmt::Debug for IntelLpssSpi {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("IntelLpssSpi")
             .field("name", &self.name)
-            .field("mmio_base", &self.mmio_base)
+            .field("regs", &self.regs)
             .finish()
     }
 }
 
 impl IntelLpssSpi {
-    pub fn new(name: String, mmio_base: PhysAddr, mmio_len: u64, variant: LpssVariant) -> Self {
+    pub fn new(name: String, regs: MmioRegion, variant: LpssVariant) -> Self {
         Self {
             name,
-            mmio_base,
-            mmio_len,
+            regs,
             variant,
             mode: AtomicU32::new(SpiMode::Mode0 as u32),
             cs: AtomicU32::new(0),
@@ -246,16 +244,14 @@ impl IntelLpssSpi {
 
     #[inline]
     unsafe fn read32(&self, off: u64) -> u32 {
-        debug_assert!(off + 4 <= self.mmio_len);
         // SAFETY: Valid MMIO bounds or trusted driver environment
-        unsafe { narf_arch::mmio::read32(self.mmio_base.raw() + off) }
+        unsafe { self.regs.read32(off) }
     }
 
     #[inline]
     unsafe fn write32(&self, off: u64, val: u32) {
-        debug_assert!(off + 4 <= self.mmio_len);
         // SAFETY: Valid MMIO bounds or trusted driver environment
-        unsafe { narf_arch::mmio::write32(self.mmio_base.raw() + off, val) }
+        unsafe { self.regs.write32(off, val) }
     }
 
     unsafe fn enable_ssp(&self) {
@@ -315,7 +311,7 @@ impl IntelLpssSpi {
     /// As [`Self::write32`].
     unsafe fn write_priv(&self, reg: u64, val: u32) {
         let off = self.variant.priv_offset() + reg;
-        if self.mmio_len >= off + 4 {
+        if self.regs.contains(off, 4) {
             // SAFETY: bounds checked above; the caller serialises.
             unsafe { self.write32(off, val) };
         }
@@ -327,7 +323,7 @@ impl IntelLpssSpi {
     /// As [`Self::write32`].
     unsafe fn update_priv(&self, reg: u64, mask: u32, val: u32) -> bool {
         let off = self.variant.priv_offset() + reg;
-        if self.mmio_len < off + 4 {
+        if !self.regs.contains(off, 4) {
             return false;
         }
         // SAFETY: bounds checked above; the caller serialises.
@@ -402,11 +398,11 @@ impl IntelLpssSpi {
     /// The registers that the window reaches of the private block that a sleep
     /// loses.
     fn private_registers(&self) -> impl Iterator<Item = u64> {
-        let len = self.mmio_len;
+        let regs = self.regs;
         (self.variant.priv_offset()..)
             .step_by(4)
             .take(LPSS_PRV_REG_COUNT)
-            .filter(move |off| off + 4 <= len)
+            .filter(move |&off| regs.contains(off, 4))
     }
 
     fn busy_wait_status(&self, mask: u32, want: u32) -> Result<(), SpiError> {
@@ -653,15 +649,32 @@ fn probe_one(path: &str, variant: LpssVariant) -> Option<()> {
         }
     };
 
-    let drv = Arc::new(IntelLpssSpi::new(
-        path.to_string(),
-        PhysAddr::new(base),
-        len,
-        variant,
-    ));
+    // The data register is the highest one a transfer needs; the private
+    // block is optional.
+    if len < SSDR + 4 {
+        let _ = writeln!(
+            narf_console::Writer,
+            "  intel-lpss-spi: {path} invalid MMIO range {base:#x}+{len:#x}"
+        );
+        return None;
+    }
+    // SAFETY: the range is this device's `_CRS` memory resource, and the
+    // serialized platform probe is its only owner.
+    let claim = match unsafe { narf_bus::claim_mmio(base, len, path) } {
+        Ok(claim) => claim,
+        Err(error) => {
+            let _ = writeln!(
+                narf_console::Writer,
+                "  intel-lpss-spi: {path} MMIO mapping failed: {error:?}"
+            );
+            return None;
+        }
+    };
+    let drv = Arc::new(IntelLpssSpi::new(path.to_string(), claim.region(), variant));
     if drv.init().is_err() {
         return None;
     }
+    claim.keep();
     crate::registry::register_unique(drv.clone());
     lpss_iosf::init();
     let pm = LpssSpiPm {
@@ -690,6 +703,6 @@ pub fn recognised_pci_ids() -> &'static [(u16, &'static str)] {
 }
 
 #[doc(hidden)]
-pub fn __new_for_test(name: String, mmio_base: PhysAddr, mmio_len: u64) -> IntelLpssSpi {
-    IntelLpssSpi::new(name, mmio_base, mmio_len, LpssVariant::Lpt)
+pub fn __new_for_test(name: String, regs: MmioRegion) -> IntelLpssSpi {
+    IntelLpssSpi::new(name, regs, LpssVariant::Lpt)
 }

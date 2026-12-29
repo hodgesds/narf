@@ -22,7 +22,7 @@ use narf_kernel_test::{kernel_test_in, TestResult};
 use super::*;
 use crate::amd_fch::{AmdFchSpi, AmdSpiVersion};
 use crate::intel_lpss::{IntelLpssSpi, LpssSpiPm, LpssVariant};
-use narf_memory::PhysAddr;
+use narf_bus::MmioRegion;
 
 type Check = Result<(), &'static str>;
 
@@ -457,12 +457,11 @@ impl Mmio {
         Self(Vec::leak(vec![0u32; 1024]))
     }
 
-    fn phys(&self) -> PhysAddr {
-        PhysAddr::new(self.0.as_ptr() as u64)
-    }
-
-    fn len(&self) -> u64 {
-        core::mem::size_of_val(&*self.0) as u64
+    fn region(&self) -> MmioRegion {
+        MmioRegion::over_memory(
+            self.0.as_ptr() as u64,
+            core::mem::size_of_val(&*self.0) as u64,
+        )
     }
 
     fn get(&self, off: usize) -> u32 {
@@ -492,7 +491,7 @@ fn smoke_intel_lpss_chip_select() -> TestResult {
             (LpssVariant::Bsw, 0x418, 1),
         ] {
             let mmio = Mmio::new();
-            let spi = IntelLpssSpi::new(String::from("lpss"), mmio.phys(), mmio.len(), variant);
+            let spi = IntelLpssSpi::new(String::from("lpss"), mmio.region(), variant);
             spi.init().map_err(|_| "init")?;
             check(mmio.get(cs_reg) == 0b11, "chip select not driven high")?;
             check(
@@ -529,12 +528,7 @@ fn smoke_intel_lpss_chip_select() -> TestResult {
                 "a rate below the divider's range",
             )?;
         }
-        let byt = IntelLpssSpi::new(
-            String::from("lpss"),
-            Mmio::new().phys(),
-            4096,
-            LpssVariant::Byt,
-        );
+        let byt = IntelLpssSpi::new(String::from("lpss"), Mmio::new().region(), LpssVariant::Byt);
         check(
             byt.translate_acpi_cs(0).is_none(),
             "selection 0 on Bay Trail",
@@ -554,12 +548,7 @@ fn smoke_intel_lpss_sleep() -> TestResult {
     let r = (|| {
         let mmio = Mmio::new();
         let name = String::from("smoke-lpss-sleep");
-        let spi = Arc::new(IntelLpssSpi::new(
-            name,
-            mmio.phys(),
-            mmio.len(),
-            LpssVariant::Lpt,
-        ));
+        let spi = Arc::new(IntelLpssSpi::new(name, mmio.region(), LpssVariant::Lpt));
         let pm = LpssSpiPm {
             spi: spi.clone(),
             acpi: None,
@@ -608,12 +597,7 @@ kernel_test_in!("drivers/spi", smoke_intel_lpss_sleep);
 fn smoke_amd_fch_message() -> TestResult {
     let r = (|| {
         let mmio = Mmio::new();
-        let spi = AmdFchSpi::new(
-            String::from("amd"),
-            mmio.phys(),
-            mmio.len(),
-            AmdSpiVersion::V2,
-        );
+        let spi = AmdFchSpi::new(String::from("amd"), mmio.region(), AmdSpiVersion::V2);
         mmio.set(0x84, 0x0403_0201);
         let mut rx = [0u8; 4];
         spi.write_then_read(&[0x0b, 0x12, 0x34, 0x56, 0xff], &mut rx)

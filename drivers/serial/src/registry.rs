@@ -17,18 +17,17 @@
 //! backend from the shim would poke the wrong ports, so the registry
 //! now carries the real base and the MMIO exclusion is gone.
 //!
-//! Entries whose registers need a non-identity mapping also carry
-//! the kernel VA (`virt`): the kernel does not identity-map MMIO, so
-//! a consumer that rebuilds a handle from such an entry must use
-//! `virt`, never the physical base. `None` means the physical base
-//! is directly reachable (the identity map, x86_64).
+//! The base names the port. An MMIO entry also carries the window its
+//! probe claimed (`regs`): the kernel maps no MMIO at its physical
+//! address, so a consumer that rebuilds a handle from an entry uses that
+//! window, and an MMIO entry without one cannot be driven.
 
 extern crate alloc;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use narf_bus::MmioRegion;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_memory::PhysAddr;
 
 use crate::uart_8250::{Uart8250, UartBase};
 
@@ -78,27 +77,9 @@ pub struct UartInfo {
     /// Which UART hardware family this entry describes — the
     /// handle a consumer rebuilds from it.
     pub kind: UartFamily,
-    /// Kernel VA of the register block, when the port needs a
-    /// non-identity mapping (PL011 on aarch64: the probe's `ioremap`
-    /// Device mapping). `None` means the physical base is directly
-    /// reachable.
-    pub virt: Option<u64>,
-}
-
-impl UartInfo {
-    /// A handle of this 8250 port, at the address that the kernel reaches. The port
-    /// may sleep: its user calls [`opened`] before the first access.
-    pub fn uart_8250(&self) -> Uart8250 {
-        let mut uart = match self.base {
-            UartBase::Io(port) => Uart8250::new(port, self.irq),
-            UartBase::Mmio(phys) => {
-                let va = self.virt.map_or(phys, PhysAddr::new);
-                Uart8250::new_mmio(va, self.irq, self.reg_shift, self.clock_hz)
-            }
-        };
-        uart.clock_hz = self.clock_hz;
-        uart
-    }
+    /// The register window the port's probe claimed. `None` for a
+    /// port-I/O UART; an MMIO entry without one cannot be driven.
+    pub regs: Option<MmioRegion>,
 }
 
 /// The power of a port that sleeps while nobody has it open (`uart_change_pm`).
@@ -122,7 +103,9 @@ fn power(uart: &Uart8250) -> Option<Arc<dyn PortPower>> {
     port.map(|(_, power)| power.clone())
 }
 
-/// A user of the port `uart` came. It may wait for the port's power.
+/// A user of the port `uart` came, who has not accessed it yet: a handle from
+/// [`Uart8250::from_entry`] may be of a port that sleeps. It may wait for the
+/// port's power.
 pub fn opened(uart: &Uart8250) {
     if let Some(power) = power(uart) {
         power.get();

@@ -78,26 +78,14 @@ fn drive(host: &Host) -> Option<()> {
     }
     // SAFETY: the window that the firmware gives to this host, whose only driver
     // this is.
-    let mapping = unsafe {
-        narf_memory::ioremap::ioremap(
-            device.base,
-            device.len,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .ok()?;
-    let region = narf_bus::MmioRegion {
-        phys: narf_memory::PhysAddr::new(device.base),
-        virt: mapping.va(),
-        len: device.len,
-        kind: narf_bus::BarKind::Mmio32 {
-            prefetchable: false,
-        },
-    };
-    let io = Arc::new(Fixed33(MmioTransport { region }));
+    let claim = unsafe { narf_bus::claim_mmio(device.base, device.len, device.hid) }.ok()?;
+    let io = Arc::new(Fixed33(MmioTransport {
+        region: claim.region(),
+    }));
     // MMC_CAP_NONREMOVABLE: an eMMC has no card detection.
     let soldered = host.slot == Slot::Emmc;
     let controller = Sdhci::bring_up_transport(io, soldered, DmaConstraint::PioOnly).ok()?;
+    claim.keep();
     *CONTROLLER.lock() = Some(controller);
     let is_emmc = publish_installed();
     narf_drivers::record_bound(narf_drivers::BoundDriver {

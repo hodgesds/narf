@@ -645,6 +645,7 @@ fn bind_intx(device: &BusDevice, authority: &Cap<BusDeviceCap, Write>) -> Option
         narf_interrupts::oneshot::Line::bind_exclusive(
             route.entry.source_index,
             "sdhci-card",
+            narf_lib::id::DomainId::HOST,
             alloc::sync::Arc::new(move || notified.notify()),
         )
     }
@@ -687,6 +688,7 @@ fn bind_intx(device: &BusDevice, authority: &Cap<BusDeviceCap, Write>) -> Option
         narf_interrupts::oneshot::Line::bind_spi(
             intid,
             "sdhci-card",
+            narf_lib::id::DomainId::HOST,
             alloc::sync::Arc::new(move || notified.notify()),
         )
     }
@@ -1265,23 +1267,11 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     // SAFETY: the DT node is this driver's exclusive claim (the
     // match registry binds a node at most once) and `reg` is the
     // firmware-described register window.
-    let region = unsafe {
-        narf_memory::ioremap::ioremap(
-            host.reg,
-            host.reg_size,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let claim = unsafe { narf_bus::claim_mmio(host.reg, host.reg_size, path) }
+        .map_err(|_| narf_bus::ProbeError::BadDevice)?;
+    let region = claim.region();
     let mmio = PlatformMmio {
-        region: MmioRegion {
-            phys: narf_memory::PhysAddr::new(host.reg),
-            virt: region.va(),
-            len: host.reg_size,
-            kind: narf_bus::BarKind::Mmio32 {
-                prefetchable: false,
-            },
-        },
+        region,
         base_clock_hz,
         gone: false,
     };
@@ -1311,6 +1301,7 @@ fn dt_probe(blob: &'static [u8], path: &str) -> Result<(), narf_bus::ProbeError>
     PLATFORM_POWER
         .lock()
         .push(PlatformPower { clock, vmmc, vqmmc });
+    claim.keep();
     PLATFORM_BOUND.lock().push(host.reg);
     narf_drivers::record_bound(narf_drivers::BoundDriver {
         name: "sdhci-platform".into(),

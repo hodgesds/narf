@@ -92,7 +92,7 @@ Drivers build debugfs entries with the entry tree: `debugfs::DebugDir`
 (`root()`, `create_dir(name)` — `debugfs_create_dir`, `AlreadyExists` when
 taken; `dir(name)` — the shared get-or-create form several owners use for
 one directory; `child`, `names`, `remove(name)` —
-`debugfs_lookup_and_remove`, recursive; `create_symlink(name, target)`;
+`debugfs_lookup_and_remove`, recursive, waits for running callbacks; `create_symlink(name, target)`;
 `mount(name, Arc<dyn DirOps>)` for a hand-written subtree) and
 `create_file(name, debugfs::DebugFile)` / `ensure_file(name, make)`, where
 `DebugFile::show(mode, fn(&mut String))` and `show_async` are
@@ -647,6 +647,32 @@ callback. `populate_all()` snapshots callbacks and invokes them without its
 lock. Providers support explicit refresh after probes and use the existing
 kobject/class registration API. Every sysfs mount shares that live graph;
 mounting a new view never repopulates it or emits device ADD events.
+
+A kobject, its notification state and the box of every callback are shared
+memory, whichever protection domain publishes them, and so is a uevent on its
+way to a socket. What a callback captured stays in the memory of its publisher:
+a text attribute's `show` and `store`, a binary attribute's `read`, `write` and
+`mmap`, a `firmware_attributes` device's pair and a `DebugFile`'s callbacks
+record the domain that publishes them (`published.rs`), run in it for whoever
+opens the file, and are dropped in it. The text of a `show` reaches the reader
+as a shared copy; an asynchronous debugfs `show` is polled in that domain. A
+debugfs refresh hook runs in the domain that set it. What the kernel itself
+publishes (FRAME, or the kernel side of a system call) runs as its caller. A
+callback that needs a further domain enters it itself.
+
+`sysfs::kobject_remove_attr`, `Kobject::remove_child` (which removes everything
+below the directory too) and `DebugDir::remove` and `clear` let no callback of the
+files begin any more, and wait until those that run are over
+(`narf_scheduler::callback_gate`, Linux `kernfs_drain` and `debugfs_remove`). After
+that the driver may let go of what they work on. An open file of a removed sysfs
+file answers `NoDevice`, one of debugfs `Io`, and mappings of a removed binary file
+are taken from the programs that have them. A callback that removes its own file is
+not waited for. Where the caller may not sleep or has a lock nobody waits, and what
+a callback captured lives until its last run is over; who removes directories under
+a publication lock makes a `sysfs::SettleRemovals` before it takes the lock, which
+waits after that is released. The variables of a device's `uevent` file still go
+into an event that its owner sends after the removal.
+
 `sysfs::class_device_unregister(class, name)` removes a class device's
 `/sys/class/<class>/<name>` entry (directory or link placement) at driver
 teardown, returning whether an entry was removed; a second call is a

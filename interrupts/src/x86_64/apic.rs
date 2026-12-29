@@ -1565,6 +1565,7 @@ pub fn remap_mmio() {
         narf_memory::ioremap::ioremap(phys, 0x1000, narf_memory::ioremap::MmioAttrs::Device)
     } {
         LAPIC_VA.store(m.va() as usize, core::sync::atomic::Ordering::Release);
+        narf_memory::iomem::note_fixed(phys, 0x1000, "Local APIC");
     }
 }
 

@@ -441,7 +441,7 @@ unsafe fn mark_rx_desc_to_asic(desc_addr: *mut u8, d: TxDesc) {
         core::ptr::write_volatile(desc_addr.add(8).cast::<u32>(), d.addr_lo);
         core::ptr::write_volatile(desc_addr.add(12).cast::<u32>(), d.addr_hi);
     }
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    dma_wmb();
     // SAFETY: same.
     unsafe {
         core::ptr::write_volatile(desc_addr.add(0).cast::<u32>(), d.flags_len);
@@ -727,9 +727,10 @@ pub const fn cr_reset_value() -> u8 {
 
 // ── Live driver state ────────────────────────────────────────────────
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use alloc::sync::Arc;
+use narf_driver_macros::barrier::dma_wmb;
 #[cfg(target_arch = "x86_64")]
 use narf_driver_runtime::alloc_coherent;
 use narf_driver_runtime::{
@@ -1323,7 +1324,7 @@ impl Rtl8127Nic {
                 (phys >> 32) as u32,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: same.
         unsafe {
             core::ptr::write_volatile(
@@ -1331,7 +1332,7 @@ impl Rtl8127Nic {
                 d.flags_len,
             )
         };
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         // Ring the TX doorbell at TxPoll_8125 (0x90).
         // SAFETY: identity-mapped MMIO.
@@ -1487,7 +1488,7 @@ impl Rtl8127Nic {
                     0,
                 );
             }
-            compiler_fence(Ordering::SeqCst);
+            dma_wmb();
             // SAFETY: same.
             unsafe {
                 core::ptr::write_volatile(
@@ -1502,7 +1503,7 @@ impl Rtl8127Nic {
             // handed back (OWN clear).
             unsafe { mark_rx_desc_to_asic(rxq.ring.cpu_mut_ptr_at::<u8>((slot * 16) as u64), d) };
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         *head_g = (*head_g + 1) % (RING_LEN as u32);
         Some((out, csum, hash))
@@ -1794,7 +1795,7 @@ impl Rtl8127Nic {
                         0,
                     );
                 }
-                compiler_fence(Ordering::SeqCst);
+                dma_wmb();
                 // SAFETY: same.
                 unsafe {
                     core::ptr::write_volatile(
@@ -1803,7 +1804,7 @@ impl Rtl8127Nic {
                         rss_fill_opts1(i),
                     );
                 }
-                compiler_fence(Ordering::SeqCst);
+                dma_wmb();
             } else {
                 let d = build_rx_desc(i, buf_phys, RX_BUF_LEN as u32);
                 // SAFETY: identity-mapped DMA ring page; i <

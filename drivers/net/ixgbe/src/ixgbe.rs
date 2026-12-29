@@ -12,15 +12,14 @@
 //! modules (credited in their headers); this file only drives them
 //! from the link task and the link interrupt.
 
-use core::sync::atomic::{
-    compiler_fence, AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering,
-};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
 use narf_capabilities::{Cap, Write};
+use narf_driver_macros::barrier::dma_wmb;
 use narf_io::DmaBuffer;
 use narf_ipc::{channel, Consumer, Producer};
 use narf_lib::id::DomainId;
@@ -1985,7 +1984,7 @@ impl Ixgbe {
             );
         }
         let next_tail = (*tail_g + used) % (ring_len as u32);
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         let txq = queues::tx_queue_regs(q).expect("validated queue count is in range");
         // SAFETY: identity-mapped MMIO.
         unsafe {
@@ -2153,7 +2152,7 @@ impl Ixgbe {
             );
         }
         let next_tail = (*tail_g + used) % (ring_len as u32);
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         let txq = queues::tx_queue_regs(q).expect("validated queue count is in range");
         // SAFETY: identity-mapped MMIO.
         unsafe {
@@ -2277,7 +2276,7 @@ impl Ixgbe {
                 AdvRxDescRead::new(buf_phys),
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         let rxq = queues::rx_queue_regs(q).expect("validated queue count is in range");
         // SAFETY: MMIO.
         unsafe {
@@ -2382,7 +2381,7 @@ impl Ixgbe {
                 new_desc,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         let rxq = queues::rx_queue_regs(q).expect("validated queue count is in range");
         // SAFETY: MMIO.
         unsafe {
@@ -3568,7 +3567,7 @@ impl Ixgbe {
         // Descriptor writes must be visible before the device
         // reads the rebuilt rings (same fence discipline as the
         // RX pump's re-arm path).
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // 6. Reprogram the station address from the recorded MAC.
         // The reset may have cleared RAR0; the write is idempotent
         // either way (same encoding as `read_mac_from_rar` decodes,

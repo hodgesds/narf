@@ -41,9 +41,9 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use narf_aml::resource::ResourceItem;
 use narf_aml::Value;
+use narf_bus::MmioRegion;
 use narf_interrupts::IrqStatus;
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_memory::PhysAddr;
 use narf_power::device_pm::{DevicePmError, DevicePmOps};
 
 use crate::{GpioController, GpioError, GpioIrqConfig, GpioIrqHandler, GpioPull};
@@ -130,12 +130,13 @@ impl Pin {
 /// One AMD FCH GPIO controller.
 pub struct AmdFchGpio {
     name: String,
-    mmio_base: PhysAddr,
-    /// Persistent device mapping used by production probes.
-    mapping: Option<narf_memory::ioremap::IoMapping>,
-    mmio_len: u64,
-    /// `base_rgpio`, with its mapping in a production probe.
-    rgpio: Option<(u64, Option<narf_memory::ioremap::IoMapping>)>,
+    /// The claimed register window.
+    regs: MmioRegion,
+    /// `base_rgpio`: the claimed window of that bank.
+    rgpio: Option<MmioRegion>,
+    /// Set by the platform probe: a pin interrupt on real hardware needs
+    /// a routed vector, or it could never be delivered.
+    needs_vector: bool,
     pin_count: u16,
     /// Allocated IDT vector + GSI. `None` when routing failed; in
     /// that case `register_irq` still installs the handler but it
@@ -151,8 +152,7 @@ impl core::fmt::Debug for AmdFchGpio {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("AmdFchGpio")
             .field("name", &self.name)
-            .field("mmio_base", &self.mmio_base)
-            .field("mmio_len", &self.mmio_len)
+            .field("regs", &self.regs)
             .field("pin_count", &self.pin_count)
             .field("irq_vector", &self.irq_vector)
             .finish()
@@ -160,50 +160,38 @@ impl core::fmt::Debug for AmdFchGpio {
 }
 
 impl AmdFchGpio {
-    pub fn new(name: String, mmio_base: PhysAddr, mmio_len: u64, irq_vector: Option<u8>) -> Self {
-        let pin_count = (mmio_len / 4).min(u64::from(RGPIO_PIN_BASE)) as u16;
+    pub fn new(name: String, regs: MmioRegion, irq_vector: Option<u8>) -> Self {
+        let pin_count = (regs.len / 4).min(u64::from(RGPIO_PIN_BASE)) as u16;
         Self {
             name,
-            mmio_base,
-            mapping: None,
-            mmio_len,
+            regs,
             rgpio: None,
+            needs_vector: false,
             pin_count,
             irq_vector,
             pins: IrqSafeSpinLock::new([Pin::NEW; MAX_PINS]),
         }
     }
 
-    /// Add the RGPIO bank, whose window of `len` bytes is at `base`. False when
-    /// the window is too small, or when the main bank does not end where the
-    /// numbers of the pins of this one begin.
-    pub(crate) fn add_rgpio(
-        &mut self,
-        base: u64,
-        len: u64,
-        mapping: Option<narf_memory::ioremap::IoMapping>,
-    ) -> bool {
-        if len < RGPIO_LEN || self.mmio_len != RGPIO_OFFSET {
+    /// Add the RGPIO bank with the registers `regs`. False when the window is too
+    /// small, or when the main bank does not end where the numbers of the pins of
+    /// this one begin.
+    pub(crate) fn add_rgpio(&mut self, regs: MmioRegion) -> bool {
+        if regs.len < RGPIO_LEN || self.regs.len != RGPIO_OFFSET {
             return false;
         }
-        self.rgpio = Some((base, mapping));
+        self.rgpio = Some(regs);
         self.pin_count = RGPIO_PIN_BASE + RGPIO_PINS;
         true
     }
 
-    /// `amd_gpio_pin_reg` and the other registers: the address of the one at
-    /// `off`.
-    fn register(&self, off: u64) -> u64 {
-        if let Some((base, _)) = self.rgpio.as_ref().filter(|_| off >= RGPIO_OFFSET) {
-            debug_assert!(off <= RGPIO_STATUS);
-            return base + (off - RGPIO_OFFSET);
+    /// `amd_gpio_pin_reg` and the other registers: the window with the one at
+    /// `off`, and where it is in there.
+    fn register(&self, off: u64) -> (&MmioRegion, u64) {
+        match &self.rgpio {
+            Some(regs) if off >= RGPIO_OFFSET => (regs, off - RGPIO_OFFSET),
+            _ => (&self.regs, off),
         }
-        debug_assert!(off + 4 <= self.mmio_len);
-        let base = self
-            .mapping
-            .as_ref()
-            .map_or(self.mmio_base.raw(), |mapping| mapping.va());
-        base + off
     }
 
     fn pin_offset(&self, pin: u16) -> Option<u64> {
@@ -216,14 +204,17 @@ impl AmdFchGpio {
 
     #[inline]
     unsafe fn read_reg(&self, off: u64) -> u32 {
-        // SAFETY: caller asserts pin index in range.
-        unsafe { narf_arch::mmio::read32(self.register(off)) }
+        let (regs, off) = self.register(off);
+        // SAFETY: a register read inside the claimed window, which the
+        // region bounds-checks.
+        unsafe { regs.read32(off) }
     }
 
     #[inline]
     unsafe fn write_reg(&self, off: u64, val: u32) {
-        // SAFETY: same.
-        unsafe { narf_arch::mmio::write32(self.register(off), val) }
+        let (regs, off) = self.register(off);
+        // SAFETY: same window; this controller is its only writer.
+        unsafe { regs.write32(off, val) }
     }
 }
 
@@ -281,7 +272,7 @@ impl GpioController for AmdFchGpio {
     ) -> Result<(), GpioError> {
         let off = self.pin_offset(pin).ok_or(GpioError::InvalidPin)?;
 
-        if (self.mapping.is_some() && self.irq_vector.is_none())
+        if (self.needs_vector && self.irq_vector.is_none())
             || irq.polarity > 2
             || (irq.level_triggered && irq.polarity == 2)
         {
@@ -627,7 +618,7 @@ impl AmdFchGpio {
     /// The groups of four pins with a pending interrupt or wakeup, a bit for
     /// each. None in a window without the summary registers.
     fn summary(&self) -> u64 {
-        if self.mmio_len < SUMMARY_HIGH + 4 {
+        if self.regs.len < SUMMARY_HIGH + 4 {
             return 0;
         }
         // SAFETY: both summary registers are within the retained mapping.
@@ -665,7 +656,7 @@ impl AmdFchGpio {
     /// handlers and signal the controller EOI (in addition to the APIC EOI).
     /// Returns whether a registered pin had fired.
     fn dispatch_irqs(&self) -> bool {
-        if self.mmio_len < SUMMARY_HIGH + 4 {
+        if self.regs.len < SUMMARY_HIGH + 4 {
             return false;
         }
         // `pm_pr_dbg` prints while the system goes to sleep or wakes up.
@@ -801,18 +792,24 @@ fn map_rgpio(path: &str, res: &CtrlResources, driver: &mut AmdFchGpio) {
         return;
     };
     // SAFETY: the serialized platform probe owns the firmware's windows of this
-    // device. The mapping stays with the driver, for the life of the system.
-    let mapping = unsafe {
-        narf_memory::ioremap::ioremap(base, len, narf_memory::ioremap::MmioAttrs::Device)
-    };
-    let added = base % 4 == 0
-        && mapping.is_ok_and(|mapping| driver.add_rgpio(mapping.va(), len, Some(mapping)));
-    if !added {
-        log(format_args!("{path}: the RGPIO bank cannot be used"));
+    // device.
+    match unsafe { narf_bus::claim_mmio(base, len, path) } {
+        Ok(claim) if base % 4 == 0 && driver.add_rgpio(claim.region()) => {
+            claim.keep();
+        }
+        _ => log(format_args!("{path}: the RGPIO bank cannot be used")),
     }
 }
 
 static GSI_ROUTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_arch = "x86_64")]
+const PINCTRL_AMD: narf_interrupts::IrqAction = narf_interrupts::IrqAction {
+    name: "pinctrl_amd",
+    cookie: 0,
+    handler: shared_isr,
+    domain: narf_lib::id::DomainId::DRIVER_3,
+};
 
 #[cfg(target_arch = "x86_64")]
 fn route_shared_gsi(gsi: u32, acpi_flags: u8) -> Option<u8> {
@@ -828,7 +825,7 @@ fn route_shared_gsi(gsi: u32, acpi_flags: u8) -> Option<u8> {
         // SAFETY: the SCI was routed through the same live MADT IOAPICs.
         let route = unsafe { narf_acpi::ioapic::gsi_route(gsi) };
         if route.is_some_and(|(vector, _, _)| vector == sci) {
-            narf_interrupts::install_handler_named(sci, "pinctrl_amd", 0, shared_isr);
+            PINCTRL_AMD.install(sci);
             GSI_ROUTED.store(true, Ordering::Release);
             return Some(sci);
         }
@@ -844,13 +841,13 @@ fn route_shared_gsi(gsi: u32, acpi_flags: u8) -> Option<u8> {
     } else {
         narf_acpi::ioapic::TRIGGER_EDGE
     };
-    narf_interrupts::install_handler_named(v, "pinctrl_amd", 0, shared_isr);
+    PINCTRL_AMD.install(v);
     // SAFETY: vector + handler installed before unmask.
     if unsafe { narf_acpi::ioapic::route_gsi_to_vector(gsi, v, 0, pol | trig) } {
         GSI_ROUTED.store(true, Ordering::Release);
         Some(v)
     } else {
-        narf_interrupts::remove_handler(v, "pinctrl_amd", 0);
+        PINCTRL_AMD.remove(v);
         let _ = narf_interrupts::vector::free(v);
         None
     }
@@ -904,11 +901,8 @@ fn probe_one(path: &str) -> Option<()> {
         return None;
     }
     // SAFETY: the serialized platform probe owns this firmware CRS window.
-    // Device mappings survive identity-map teardown and persist in the cache.
-    let mapping = match unsafe {
-        narf_memory::ioremap::ioremap(mmio_base, mmio_len, narf_memory::ioremap::MmioAttrs::Device)
-    } {
-        Ok(mapping) => mapping,
+    let regs = match unsafe { narf_bus::claim_mmio(mmio_base, mmio_len, path) } {
+        Ok(claim) => claim.keep(),
         Err(error) => {
             let _ = writeln!(
                 narf_console::Writer,
@@ -919,13 +913,8 @@ fn probe_one(path: &str) -> Option<()> {
     };
     let irq_vec = res.gsi.and_then(|g| route_shared_gsi(g, res.irq_flags));
 
-    let mut driver = AmdFchGpio::new(
-        path.to_string(),
-        PhysAddr::new(mmio_base),
-        mmio_len,
-        irq_vec,
-    );
-    driver.mapping = Some(mapping);
+    let mut driver = AmdFchGpio::new(path.to_string(), regs, irq_vec);
+    driver.needs_vector = true;
     map_rgpio(path, &res, &mut driver);
     driver.clear_wake(narf_aml::find_node(&format!("{path}._AEI")).is_some());
     let pin_count = driver.pin_count;

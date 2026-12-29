@@ -1047,7 +1047,7 @@ fn smoke_rtl8126_ipv6_tso_csum_prep() -> TestResult {
     // SAFETY: fixture-owned DMA memory.
     let (plen, csum, opts1) = unsafe {
         let b = device.tx_pool[slot].cpu_ptr_at::<u8>(0);
-        let desc = device.tx_ring.dma_addr().raw() + (slot * 16) as u64;
+        let desc = device.tx_ring.cpu_ptr_at::<u32>((slot * 16) as u64);
         (
             [
                 core::ptr::read_volatile(b.add(18)),
@@ -1057,7 +1057,7 @@ fn smoke_rtl8126_ipv6_tso_csum_prep() -> TestResult {
                 core::ptr::read_volatile(b.add(54 + 16)),
                 core::ptr::read_volatile(b.add(54 + 17)),
             ],
-            core::ptr::read_volatile(narf_memory::PhysAddr::new(desc).kernel_ptr::<u32>()),
+            core::ptr::read_volatile(desc),
         )
     };
     if opts1 & crate::features::TD1_GTSENV6 == 0 {

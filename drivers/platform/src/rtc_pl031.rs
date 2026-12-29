@@ -458,16 +458,10 @@ pub fn probe(node: &Pl031Node) -> Result<(), ProbeError> {
     }
     // SAFETY: the window is the PL031's `reg` as the devicetree describes
     // it; this probe is its only user.
-    let map = unsafe {
-        narf_memory::ioremap::ioremap(
-            node.base,
-            node.size,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| ProbeError::Map)?;
+    let claim = unsafe { narf_bus::claim_mmio(node.base, node.size, &node.bus_id) }
+        .map_err(|_| ProbeError::Map)?;
     let io = Box::new(Mmio {
-        va: map.va() as usize,
+        va: claim.region().virt as usize,
     });
     let periphid = node
         .periphid
@@ -496,10 +490,17 @@ pub fn probe(node: &Pl031Node) -> Result<(), ProbeError> {
     .map_err(|e| ProbeError::Irq(e.errno()))?;
     let cookie = Arc::as_ptr(&dev) as u64;
     *BOUND.lock() = Some(dev.clone());
-    if let Err(e) = line.request_irq(DRIVER_NAME, cookie, pl031_interrupt) {
+    let action = narf_interrupts::IrqAction {
+        name: DRIVER_NAME,
+        cookie,
+        handler: pl031_interrupt,
+        domain: narf_lib::id::DomainId::ACPI,
+    };
+    if let Err(e) = line.request_irq(action) {
         *BOUND.lock() = None;
         return Err(ProbeError::Irq(e.errno()));
     }
+    claim.keep();
     // `devm_pm_set_wake_irq` on a wakeup-enabled device.
     let _ = narf_interrupts::wake::enable_irq_wake(line.vector());
     *LINE.lock() = Some(line);

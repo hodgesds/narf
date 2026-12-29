@@ -16,7 +16,6 @@
 use super::{matching_driver, Aperture, PlatformMmio, PLATFORM_BOUND};
 use crate::card::{Card, Config};
 use crate::sdhci::port::{self, Ported};
-use narf_bus::MmioRegion;
 use narf_power::acpi_lpss::PlatformDriver;
 use narf_power::device_pm::DevicePmError;
 use narf_power::sdhci_acpi::{self, Host, Slot};
@@ -43,23 +42,9 @@ fn card_of(host: &Host) -> Option<super::NativeCard> {
     }
     // SAFETY: the window that the firmware gives to this host, whose only driver
     // this is.
-    let mapping = unsafe {
-        narf_memory::ioremap::ioremap(
-            device.base,
-            device.len,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .ok()?;
+    let claim = unsafe { narf_bus::claim_mmio(device.base, device.len, device.hid) }.ok()?;
     let mmio = PlatformMmio {
-        region: MmioRegion {
-            phys: narf_memory::PhysAddr::new(device.base),
-            virt: mapping.va(),
-            len: device.len,
-            kind: narf_bus::BarKind::Mmio32 {
-                prefetchable: false,
-            },
-        },
+        region: claim.region(),
         base_clock_hz: None,
         gone: false,
     };
@@ -67,7 +52,10 @@ fn card_of(host: &Host) -> Option<super::NativeCard> {
         non_removable: profile.non_removable,
         ..Config::default()
     };
-    Card::initialize(Ported::new(Aperture::Platform(mmio), profile, None), config).ok()
+    let card =
+        Card::initialize(Ported::new(Aperture::Platform(mmio), profile, None), config).ok()?;
+    claim.keep();
+    Some(card)
 }
 
 /// `sdhci_acpi_probe` for the hosts of SDIO cards. The function drivers are

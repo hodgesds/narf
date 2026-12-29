@@ -15,7 +15,7 @@
 //! `le32` array of PFNs (page-frame numbers, page = 4 KiB). Host
 //! ack'd via the used ring; no per-element status.
 
-use core::sync::atomic::{compiler_fence, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use narf_bus::{BusDevice, BusDeviceCap};
 use narf_capabilities::{Cap, Write};
@@ -28,7 +28,7 @@ use crate::pci::{
     bring_up, discover, driver_ok, enable_msix_queue, map_cap, queue_max, setup_queue, VirtioCaps,
     VirtioPciError, VirtioRegion, VIRTIO_RING_F_EVENT_IDX,
 };
-use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout};
+use crate::queue::{settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout};
 use crate::sleep::{park, unpark, Calls, Parked, QueueSlot};
 
 pub const VIRTIO_BALLOON_PCI_VENDOR: u16 = 0x1AF4;
@@ -192,8 +192,7 @@ impl VirtioBalloonPci {
             let qsize = 4u16.min(qmax);
             let buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::MEMORY_MGR)
                 .map_err(|_| VirtioPciError::BarMapFailed)?;
-            let layout = VirtqueueLayout::new(qsize, buf.dma_addr().raw())
-                .ok_or(VirtioPciError::QueueTooSmall)?;
+            let layout = VirtqueueLayout::new(qsize, &buf).ok_or(VirtioPciError::QueueTooSmall)?;
             // VIRTIO_MSI_NO_VECTOR: polled completion, as before.
             // SAFETY: caller-owned device; layout is coherent DMA.
             let nof = unsafe { setup_queue(&common, idx, &layout, 0xFFFF) }?;
@@ -232,10 +231,6 @@ impl VirtioBalloonPci {
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         let deflate_buf = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::MEMORY_MGR)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
-
-        // DRIVER_OK.
-        // SAFETY: caller-owned device.
-        unsafe { driver_ok(&common) };
 
         // SAFETY: Virtqueue::new wipes the layout regions; the
         // backing pages may be recycled (alloc_frame doesn't zero).
@@ -277,6 +272,11 @@ impl VirtioBalloonPci {
         } else {
             None
         };
+        // Nothing may fail from here on: the device would go on using queues
+        // and buffers that the error path frees.
+        // SAFETY: caller-owned device.
+        unsafe { driver_ok(&common) };
+
         // Seed `actual` from config: a balloon the host already
         // inflated before probe is not ours to zero.
         let actual = device_cfg
@@ -369,6 +369,10 @@ impl VirtioBalloonPci {
         let (Some(lock), Some(buf)) = (&self._stats_q, &self.stats_buf) else {
             return out;
         };
+        // An earlier poll that timed out may still have the buffer.
+        if !settle_abandoned(lock) {
+            return out;
+        }
         let descs = [VirtqDesc {
             addr: buf.dma_addr().raw(),
             len: 4096,
@@ -382,7 +386,6 @@ impl VirtioBalloonPci {
                 None => return out,
             }
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(
@@ -423,7 +426,11 @@ impl VirtioBalloonPci {
         }
         let mut g = lock.lock();
         if let Some(q) = g.as_mut() {
-            q.free_chain(head as u32);
+            if done {
+                q.free_chain(head as u32);
+            } else {
+                q.abandon(head, None);
+            }
         }
         out
     }
@@ -479,7 +486,6 @@ impl VirtioBalloonPci {
             q.add_buffer(&descs)
                 .ok_or(VirtioPciError::AddBufferFailed)?
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(
@@ -506,7 +512,11 @@ impl VirtioBalloonPci {
         );
         let mut g = lock.lock();
         if let Some(q) = g.as_mut() {
-            q.free_chain(head as u32);
+            if done {
+                q.free_chain(head as u32);
+            } else {
+                q.abandon(head, None);
+            }
         }
         if q_err {
             return Err(VirtioPciError::NoQueues);
@@ -577,6 +587,10 @@ impl VirtioBalloonPci {
             ),
             _ => return Err(VirtioPciError::NoQueues),
         };
+        // An earlier request that timed out may still have the shared buffer.
+        if !settle_abandoned(lock) {
+            return Err(VirtioPciError::CompletionTimeout);
+        }
         let phys = buf.dma_addr().raw();
         // SAFETY: identity-mapped scratch DMA, single-flight per queue.
         unsafe {
@@ -596,7 +610,6 @@ impl VirtioBalloonPci {
             q.add_buffer(&descs)
                 .ok_or(VirtioPciError::AddBufferFailed)?
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(
@@ -629,7 +642,7 @@ impl VirtioBalloonPci {
         if !done {
             let mut g = lock.lock();
             if let Some(q) = g.as_mut() {
-                q.free_chain(head as u32);
+                q.abandon(head, None);
             }
             return Err(VirtioPciError::CompletionTimeout);
         }

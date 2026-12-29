@@ -354,13 +354,13 @@ impl<R> core::fmt::Debug for LpssI2c<R> {
 }
 
 impl LpssI2c<MmioDwRegs> {
-    pub fn new(name: String, mmio_base: PhysAddr, mmio_len: u64, irq_vector: Option<u8>) -> Self {
+    pub fn new(name: String, regs: narf_bus::MmioRegion, irq_vector: Option<u8>) -> Self {
         Self::with_regs(
             name,
-            mmio_base,
-            mmio_len,
+            regs.phys,
+            regs.len,
             irq_vector,
-            MmioDwRegs::new(mmio_base),
+            MmioDwRegs::new(&regs),
         )
     }
 }
@@ -1014,14 +1014,8 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     };
     // SAFETY: this serial platform probe owns the controller's CRS window;
     // the mapping covers every driver register and remains cache-owned.
-    let mapping = match unsafe {
-        narf_memory::ioremap::ioremap(
-            res.mmio_base,
-            res.mmio_len,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    } {
-        Ok(mapping) => mapping,
+    let claim = match unsafe { narf_bus::claim_mmio(res.mmio_base, res.mmio_len, path) } {
+        Ok(claim) => claim,
         Err(error) => {
             let _ = writeln!(
                 narf_console::Writer,
@@ -1030,6 +1024,7 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
             return None;
         }
     };
+    let mapping = claim.region();
 
     // The ACPI PM domain powers the device on before the probe
     // (acpi_lpss_activate).
@@ -1045,10 +1040,10 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
 
     let mut driver = LpssI2c::with_regs(
         path.to_string(),
-        PhysAddr::new(res.mmio_base),
-        res.mmio_len,
+        mapping.phys,
+        mapping.len,
         irq_vec,
-        MmioDwRegs::from_mapping(mapping),
+        MmioDwRegs::new(&mapping),
     );
     driver.wrapper = wrapper;
     driver.punit = punit;
@@ -1088,6 +1083,7 @@ fn probe_one(hid: &str, path: &str) -> Option<()> {
     // i2c_dw_probe: `adap->dev.parent = dev->dev`, the controller's
     // platform device.
     driver.set_sysfs_parent(crate::adapter_parent::designware_parent(hid, path));
+    claim.keep();
     let driver = Arc::new(driver);
     let rpm = dw_pm::enable_runtime(path, &driver, &power, Arc::new(SchedulerEnv));
     if driver.punit.is_some() {
@@ -1142,7 +1138,13 @@ fn try_route_irq(gsi: u32, acpi_flags: u8) -> Option<u8> {
     } else {
         narf_acpi::ioapic::TRIGGER_EDGE
     };
-    narf_interrupts::install_handler(v, noop_irq);
+    let action = narf_interrupts::IrqAction {
+        name: "lpss-i2c",
+        cookie: 0,
+        handler: noop_irq,
+        domain: narf_lib::id::DomainId::DRIVER_3,
+    };
+    action.install(v);
     // SAFETY: `v` was freshly allocated via `vector::alloc` above and its
     // handler (`noop_irq`) was installed on the line immediately above, so
     // the dispatch slot is configured before the GSI is routed to it — the
@@ -1151,6 +1153,7 @@ fn try_route_irq(gsi: u32, acpi_flags: u8) -> Option<u8> {
     if unsafe { narf_acpi::ioapic::route_gsi_to_vector(gsi, v, 0, pol | trig) } {
         Some(v)
     } else {
+        action.remove(v);
         let _ = narf_interrupts::vector::free(v);
         None
     }
@@ -1161,8 +1164,10 @@ fn try_route_irq(_gsi: u32, _acpi_flags: u8) -> Option<u8> {
     None
 }
 
-#[allow(dead_code)] // TODO(narf): unused — reserved for a not-yet-wired path
-fn noop_irq() {}
+#[cfg(target_arch = "x86_64")]
+fn noop_irq(_cookie: u64) -> narf_interrupts::IrqStatus {
+    narf_interrupts::IrqStatus::Handled
+}
 
 /// PCI probe for the claimed Serial IO functions: BAR0 is the DW
 /// core with the LPSS private page at [`LPSS_PRIV_OFFSET`], as on
@@ -1212,7 +1217,7 @@ pub fn probe_pci(
         mmio.phys,
         mmio.len,
         None,
-        MmioDwRegs::from_virt(mmio.virt),
+        MmioDwRegs::new(&mmio),
     );
     driver.set_ic_clk_khz(Some(LPSS_PCI_IC_CLK_KHZ));
     // A companion's children may declare ConnectionSpeed (#772),
@@ -1327,5 +1332,9 @@ mod tests {
 
 #[doc(hidden)]
 pub fn __new_for_test(name: String, mmio_base: PhysAddr, mmio_len: u64) -> LpssI2c {
-    LpssI2c::new(name, mmio_base, mmio_len, None)
+    LpssI2c::new(
+        name,
+        narf_bus::MmioRegion::over_memory(mmio_base.raw(), mmio_len),
+        None,
+    )
 }

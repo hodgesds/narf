@@ -66,7 +66,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use narf_filesystem::FsError;
+#[cfg(feature = "kernel-test")]
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::SharedRegistryLock;
 
 use crate::usb_quirks_table::{
     USB_AMD_RESUME_QUIRK_LIST, USB_ENDPOINT_IGNORE, USB_INTERFACE_QUIRK_LIST, USB_QUIRK_LIST,
@@ -105,9 +107,9 @@ use flags::*;
 const QUIRKS_PARAM_MAXLEN: usize = 128;
 
 /// `quirks_param`, as last written.
-static PARAM: IrqSafeSpinLock<Vec<u8>> = IrqSafeSpinLock::new(Vec::new());
+static PARAM: SharedRegistryLock<Vec<u8>> = SharedRegistryLock::new(Vec::new());
 /// `quirk_list`: `(idVendor, idProduct, flags)`.
-static DYNAMIC: IrqSafeSpinLock<Vec<(u16, u16, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static DYNAMIC: SharedRegistryLock<Vec<(u16, u16, u32)>> = SharedRegistryLock::new(Vec::new());
 
 /// A `usbcore.quirks` flag letter (`quirks_param_set`); unknown letters
 /// add nothing. `ENDPOINT_IGNORE` and `NO_BOS` have no letter.
@@ -383,7 +385,7 @@ pub(crate) fn fix_endpoint(quirks: u32, speed: PortSpeed, ep: &mut EndpointConfi
 /// their bus number.
 pub(crate) type DevKey = (u8, u8, u64);
 
-static DEVICES: IrqSafeSpinLock<Vec<(DevKey, u32)>> = IrqSafeSpinLock::new(Vec::new());
+static DEVICES: SharedRegistryLock<Vec<(DevKey, u32)>> = SharedRegistryLock::new(Vec::new());
 
 /// The quirks of device `key` (0 when none were recorded).
 pub fn of(key: DevKey) -> u32 {

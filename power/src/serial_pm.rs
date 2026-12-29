@@ -17,13 +17,12 @@
 use alloc::format;
 use alloc::sync::Arc;
 
-use narf_bus::BusDevice;
+use narf_bus::{BusDevice, MmioRegion};
 use narf_drivers_serial::intel_lpss::{Generation, IntelLpssUart, LPSS_UART_HIDS};
 use narf_drivers_serial::pci_serial;
 use narf_drivers_serial::registry::{self, PortPower};
 use narf_drivers_serial::uart_8250::{LineSettings, Uart8250};
 use narf_lib::sync::IrqSafeSpinLock;
-use narf_memory::ioremap::{ioremap, MmioAttrs};
 use narf_scheduler::responsive_spin_until;
 use narf_time::Deadline;
 
@@ -118,34 +117,30 @@ impl PortPower for PlatformPm<LpssPort> {
     }
 }
 
-/// Where the registers of a port are mapped, for good.
-struct Mapped(u64);
+/// The registers of a port.
+struct Mapped(MmioRegion);
 
 impl Registers for Mapped {
     fn read32(&self, offset: u64) -> u32 {
-        // SAFETY: a register inside the live mapping of the port.
-        unsafe { narf_arch::mmio::read32(self.0 + offset) }
+        // SAFETY: a register of the port, whose only driver this is.
+        unsafe { self.0.read32(offset) }
     }
     fn write32(&self, offset: u64, value: u32) {
         // SAFETY: as in `read32`.
-        unsafe { narf_arch::mmio::write32(self.0 + offset, value) }
+        unsafe { self.0.write32(offset, value) }
     }
 }
 
-/// `dw8250_probe` for the port at `va` in `domain`, which has power. `None` if
-/// there is no port.
-///
-/// # Safety
-/// As [`IntelLpssUart::new`].
-unsafe fn add_port(
+/// `dw8250_probe` for the port with the registers `regs` in `domain`, which has
+/// power. `None` if there is no port.
+fn add_port(
     name: &str,
-    va: u64,
+    regs: MmioRegion,
     generation: Generation,
     domain: PowerDomain,
     env: Arc<dyn RpmEnv>,
 ) -> Option<(Arc<LpssPort>, Arc<PlatformPm<LpssPort>>)> {
-    // SAFETY: the caller's promise.
-    let mut lpss = unsafe { IntelLpssUart::new(va, generation) };
+    let mut lpss = IntelLpssUart::new(regs, generation);
     if !lpss.init() {
         let _ = domain.suspend(false);
         return None;
@@ -164,9 +159,9 @@ fn probe_lpss_port(device: &Described) -> Option<()> {
     }
     // SAFETY: the window that the firmware gives to this port, whose only driver
     // this is.
-    let mapping = unsafe { ioremap(device.base, device.len, MmioAttrs::Device) }.ok()?;
-    let va = mapping.va();
-    let registers: Arc<dyn Registers> = Arc::new(Mapped(va));
+    let claim = unsafe { narf_bus::claim_mmio(device.base, device.len, &device.path) }.ok()?;
+    let regs = claim.region();
+    let registers: Arc<dyn Registers> = Arc::new(Mapped(regs));
     let acpi = AcpiCompanion::new(&device.path);
     let domain = PowerDomain::new(acpi, description, &registers);
     domain.activate(device.base).ok()?;
@@ -174,12 +169,17 @@ fn probe_lpss_port(device: &Described) -> Option<()> {
         Private::Atom => Generation::Atom,
         Private::Skylake => Generation::Skylake,
     };
-    // SAFETY: the mapping has the private registers, and is kept.
-    let (port, pm) =
-        unsafe { add_port(&device.path, va, generation, domain, Arc::new(SchedulerEnv)) }?;
+    let (port, pm) = add_port(
+        &device.path,
+        regs,
+        generation,
+        domain,
+        Arc::new(SchedulerEnv),
+    )?;
+    claim.keep();
     pm.register();
     registry::set_power(port.port.uart.base, pm.clone());
-    port.lpss.publish(&device.path, device.base);
+    port.lpss.publish(&device.path);
     // `serial8250_register_8250_port` leaves a closed port off.
     pm.get();
     pm.put();
@@ -200,7 +200,6 @@ mod tests {
     use crate::runtime_pm::ManualEnv;
     use narf_drivers_serial::uart_8250::{UartType, UART_CLOCK_HZ};
     use narf_kernel_test::{kernel_test_in, TestResult};
-    use narf_memory::PhysAddr;
 
     /// A port in a sleep has no interrupt and no modem line on, and comes back
     /// with the speed and the format that the tty had set.
@@ -211,7 +210,8 @@ mod tests {
         let window = registers.as_mut_ptr();
         // SAFETY: `registers` outlives every use of `window`.
         let get = |reg: usize| unsafe { window.add(reg).read_volatile() };
-        let mut uart = Uart8250::new_mmio(PhysAddr::new(window as u64), None, 0, UART_CLOCK_HZ);
+        let regs = MmioRegion::over_memory(window as u64, 8);
+        let mut uart = Uart8250::new_mmio(regs, None, 0, UART_CLOCK_HZ);
         uart.uart_type = UartType::Uart16550A;
         let port = PortSleep::new(uart);
         if port.suspend().is_err() || (get(1), get(2), get(3), get(4)) != (0, 0, 0x1b, 0) {
@@ -261,8 +261,9 @@ mod tests {
         let (model, domain) = domain("80860F0A", &memory);
         let env = ManualEnv::new();
         let name = "smoke-lpss-serial";
-        // SAFETY: `memory` is a register file that outlives the port.
-        let port = unsafe { add_port(name, memory.base(), Generation::Atom, domain, env.clone()) };
+        // `memory` is a register file that outlives the port.
+        let regs = MmioRegion::over_memory(memory.base(), 4096);
+        let port = add_port(name, regs, Generation::Atom, domain, env.clone());
         let Some((_, pm)) = port else {
             return TestResult::Fail("no port in the model");
         };

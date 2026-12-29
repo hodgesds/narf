@@ -11,7 +11,6 @@
 //! walk + per-function header decode.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, Ordering};
 
 use narf_memory::PhysAddr;
 
@@ -184,7 +183,6 @@ pub(crate) unsafe fn enumerate_bus_range(
 
 #[inline]
 unsafe fn ecam_read32(addr: PhysAddr) -> u32 {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: caller asserts `addr` is a readable 4-byte MMIO slot inside a
     // mapped ECAM segment. An unmapped address reads as all-ones, which is
     // exactly how config space reports "no device" — far better than the
@@ -194,9 +192,7 @@ unsafe fn ecam_read32(addr: PhysAddr) -> u32 {
     };
     // SAFETY: `p` is inside the mapped ECAM window resolved above, and the
     // caller asserts the slot is a 4-byte-aligned config register.
-    let v = unsafe { core::ptr::read_volatile(p as *const u32) };
-    compiler_fence(Ordering::SeqCst);
-    v
+    unsafe { narf_arch::mmio::read32(p as u64) }
 }
 
 #[inline]

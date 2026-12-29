@@ -116,7 +116,7 @@ pub fn register_bridge_domain(
         });
     }
     for (i, &v) in bridge_vectors.iter().enumerate() {
-        dispatch::install_handler_named(v, "vmd-demux", demux_cookie(segment, i as u16), demux);
+        demux_action(segment, i).install(v);
     }
     Ok(())
 }
@@ -146,6 +146,17 @@ fn bridge_vectors(segment: u16) -> Vec<u8> {
         .unwrap_or_default()
 }
 
+/// The handler of the bridge's vector `index`. It touches only this module's
+/// state; each child's handler runs in its own declared domain.
+fn demux_action(segment: u16, index: usize) -> dispatch::IrqAction {
+    dispatch::IrqAction {
+        name: "vmd-demux",
+        cookie: demux_cookie(segment, index as u16),
+        handler: demux,
+        domain: narf_lib::id::DomainId::FRAME,
+    }
+}
+
 /// Linux `vmd_suspend`: the bridge's interrupts have no handler until
 /// [`resume_bridge_domain`]. The children keep their entries.
 pub fn suspend_bridge_domain(segment: u16) {
@@ -159,7 +170,7 @@ pub fn resume_bridge_domain(segment: u16) {
     for (i, v) in bridge_vectors(segment).into_iter().enumerate() {
         // A resume without a suspend must not install a second one.
         dispatch::clear_handler(v);
-        dispatch::install_handler_named(v, "vmd-demux", demux_cookie(segment, i as u16), demux);
+        demux_action(segment, i).install(v);
     }
 }
 

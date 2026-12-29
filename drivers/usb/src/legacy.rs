@@ -87,9 +87,10 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use narf_bus::{BusAddr, BusDevice, BusDeviceCap, MmioRegion};
+use narf_arch::barrier::{dma_rmb, dma_wmb};
+use narf_bus::{BusAddr, BusDevice, BusDeviceCap, MmioRegion, PortRegion};
 use narf_capabilities::{Cap, Write};
 use narf_io::DmaBuffer;
 use narf_lib::id::DomainId;
@@ -142,75 +143,60 @@ pub(crate) const MAX_LEGACY_CONTROLLERS: usize = 16;
 // USB addresses are 1..=127; slot id == USB address on legacy
 // controllers (there is no slot context indirection).
 
+/// Ports of a UHCI controller with two root ports (UHCI design guide §2.1).
+const UHCI_PORTS: u32 = 0x14;
+
 // ── Register access ─────────────────────────────────────────────
 
-/// Register window: MMIO BAR (EHCI/OHCI) or I/O-port BAR (UHCI,
-/// x86_64 only — aarch64 has no I/O-port space to drive it with).
+/// Register window: MMIO BAR (EHCI/OHCI) or I/O-port BAR (UHCI, which
+/// aarch64 has no port space to reach).
 #[derive(Debug)]
 enum Window {
     Mmio(MmioRegion),
-    // I/O-port base is only read on x86_64; aarch64 has no I/O
-    // space, so the field is intentionally unread there.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
-    Io(u16),
+    Io(PortRegion),
 }
 
 impl Window {
     fn read32(&self, off: u64) -> u32 {
         match self {
-            // SAFETY: BAR mapped by probe; offsets are the
-            // controller's own register map, bounds-checked by
-            // the callers against the BAR length at bring-up.
+            // SAFETY: the function's own registers, which `probe` found, and
+            // an offset of its register map.
             Window::Mmio(m) => unsafe { m.read32(off) },
-            #[cfg(target_arch = "x86_64")]
-            // SAFETY: I/O BAR base from the PCI function we own.
-            Window::Io(base) => unsafe { narf_arch::x86_64::io_port::inl(base + off as u16) },
-            #[cfg(not(target_arch = "x86_64"))]
-            Window::Io(_) => u32::MAX,
+            // SAFETY: as above.
+            Window::Io(p) => unsafe { p.read32(off as u16) },
         }
     }
     fn write32(&self, off: u64, v: u32) {
         match self {
-            // SAFETY: as read32; exclusive ownership from probe.
+            // SAFETY: as for `read32`; `probe` owns the function.
             Window::Mmio(m) => unsafe { m.write32(off, v) },
-            #[cfg(target_arch = "x86_64")]
-            // SAFETY: as read32.
-            Window::Io(base) => unsafe { narf_arch::x86_64::io_port::outl(base + off as u16, v) },
-            #[cfg(not(target_arch = "x86_64"))]
-            Window::Io(_) => {}
+            // SAFETY: as above.
+            Window::Io(p) => unsafe { p.write32(off as u16, v) },
         }
     }
     fn read16(&self, off: u64) -> u16 {
         match self {
-            // SAFETY: as read32.
+            // SAFETY: the function's own registers, which `probe` found, and
+            // an offset of its register map.
             Window::Mmio(m) => unsafe { m.read16(off) },
-            #[cfg(target_arch = "x86_64")]
-            // SAFETY: as read32.
-            Window::Io(base) => unsafe { narf_arch::x86_64::io_port::inw(base + off as u16) },
-            #[cfg(not(target_arch = "x86_64"))]
-            Window::Io(_) => u16::MAX,
+            // SAFETY: as above.
+            Window::Io(p) => unsafe { p.read16(off as u16) },
         }
     }
     fn write16(&self, off: u64, v: u16) {
         match self {
-            // SAFETY: as read32.
+            // SAFETY: as for `read32`; `probe` owns the function.
             Window::Mmio(m) => unsafe { m.write16(off, v) },
-            #[cfg(target_arch = "x86_64")]
-            // SAFETY: as read32.
-            Window::Io(base) => unsafe { narf_arch::x86_64::io_port::outw(base + off as u16, v) },
-            #[cfg(not(target_arch = "x86_64"))]
-            Window::Io(_) => {}
+            // SAFETY: as above.
+            Window::Io(p) => unsafe { p.write16(off as u16, v) },
         }
     }
     fn write8(&self, off: u64, v: u8) {
         match self {
-            // SAFETY: as read32.
+            // SAFETY: as for `read32`; `probe` owns the function.
             Window::Mmio(m) => unsafe { m.write8(off, v) },
-            #[cfg(target_arch = "x86_64")]
-            // SAFETY: as read32.
-            Window::Io(base) => unsafe { narf_arch::x86_64::io_port::outb(base + off as u16, v) },
-            #[cfg(not(target_arch = "x86_64"))]
-            Window::Io(_) => {}
+            // SAFETY: as above.
+            Window::Io(p) => unsafe { p.write8(off as u16, v) },
         }
     }
 }
@@ -361,22 +347,21 @@ impl Arena {
         let Some((chunk, off)) = self.place(phys, 4) else {
             return;
         };
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: descriptor memory inside the arena; volatile
         // because the controller reads it asynchronously.
         unsafe {
             core::ptr::write_volatile(chunk.cpu_mut_ptr_at::<u32>(off), v);
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
     }
     fn read32(&self, phys: u32) -> u32 {
         let Some((chunk, off)) = self.place(phys, 4) else {
             return 0;
         };
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: as write32.
         let v = unsafe { core::ptr::read_volatile(chunk.cpu_ptr_at::<u32>(off)) };
-        compiler_fence(Ordering::SeqCst);
+        dma_rmb();
         v
     }
     fn write_bytes(&self, phys: u32, bytes: &[u8]) {
@@ -391,7 +376,7 @@ impl Arena {
                 bytes.len(),
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
     }
 }
 
@@ -821,9 +806,9 @@ fn bring_up(
         Kind::Uhci => {
             // BAR4 is the I/O window (UHCI design guide §2).
             // SAFETY: probe owns the function.
-            let bar = unsafe { narf_bus::read_bar(device, 4) }.map_err(|_| "bar4 read")?;
-            if !matches!(bar.kind, narf_bus::BarKind::Io) || bar.phys.raw() == 0 {
-                return Err("bar4 not io");
+            let ports = unsafe { narf_bus::map_io_bar(device, 4) }.map_err(|_| "bar4 ports")?;
+            if ports.len() < UHCI_PORTS {
+                return Err("bar4 too small");
             }
             narf_bus::pci::set_command(cap, device, cmd::IO_SPACE | cmd::BUS_MASTER)
                 .map_err(|_| "pci command")?;
@@ -837,7 +822,7 @@ fn bring_up(
                     (v & !0xFFFF) | u32::from(crate::uhci::pci_legacy::RELEASE_SMI),
                 );
             }
-            (Regs::new(Window::Io(bar.phys.raw() as u16)), 0, 2, 0)
+            (Regs::new(Window::Io(ports)), 0, 2, 0)
         }
     };
 
@@ -893,7 +878,7 @@ fn bring_up(
 fn regs_len(regs: &Regs) -> u64 {
     match &regs.window {
         Window::Mmio(m) => m.len,
-        Window::Io(_) => 0x20,
+        Window::Io(p) => u64::from(p.len()),
     }
 }
 
@@ -1330,11 +1315,17 @@ fn install_intx(controller: &LegacyController, device: &BusDevice, cap: &Cap<Bus
             return;
         };
         let devfn = (addr.device << 3) | addr.function;
+        let action = narf_interrupts::IrqAction {
+            name: "usb-legacy",
+            cookie: 0,
+            handler: legacy_isr_entry,
+            domain: narf_lib::id::DomainId::HOST,
+        };
         // SAFETY: GIC init precedes PCI probes; isr services
         // every registered legacy controller and acks status.
         let requested =
             // SAFETY: as above; registration is one-shot per function.
-            unsafe { narf_bus::brcmstb::request_intx(addr.bus, devfn, pin, "usb-legacy", 0, legacy_isr_entry) };
+            unsafe { narf_bus::brcmstb::request_intx(addr.bus, devfn, pin, action) };
         if let Ok(line) = requested {
             LINES.lock().push(line);
             let _ = narf_bus::pci::clear_command(cap, device, narf_bus::pci::cmd::INTX_DISABLE);
@@ -2478,7 +2469,7 @@ impl LegacyController {
                 );
             }
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
 
         let mut inner = self.inner.lock();
         // Re-validate under the lock; another submit may have

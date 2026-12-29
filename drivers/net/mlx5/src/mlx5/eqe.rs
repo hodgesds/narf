@@ -112,7 +112,7 @@ pub fn sample(mut byte: impl FnMut(usize) -> u8) -> Option<[u8; EQE_LEN]> {
         return None;
     }
     // Pair the HCA's owner-bit write with the loads that follow it.
-    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    narf_driver_macros::barrier::dma_rmb();
     let mut entry = [0u8; EQE_LEN];
     for (i, b) in entry.iter_mut().enumerate() {
         *b = if i == EQE_OFF_OWNER { owner } else { byte(i) };

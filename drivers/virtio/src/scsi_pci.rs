@@ -16,7 +16,7 @@
 //! [`narf_block::scsi_device`], for `/dev/sg*`. LINUX-GAP: none becomes a
 //! block device, as there is no `sd` over this driver yet.
 
-use core::sync::atomic::{compiler_fence, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 extern crate alloc;
 
@@ -215,7 +215,16 @@ impl VirtioScsiPci {
         ctrlq.set_event_idx(event_idx);
         eventq.set_event_idx(event_idx);
         cmdq.set_event_idx(event_idx);
-        // SAFETY: same.
+        let event_pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_1)
+            .map_err(|_| VirtioPciError::BarMapFailed)?;
+        // SAFETY: page-sized DMA.
+        unsafe {
+            core::ptr::write_bytes(event_pool.cpu_mut_ptr::<u8>(), 0, 4096);
+        }
+
+        // Nothing may fail from here on: the device would go on using queues
+        // and buffers that the error path frees.
+        // SAFETY: identity-mapped MMIO.
         unsafe {
             common.write8(
                 CC_DEVICE_STATUS,
@@ -224,13 +233,6 @@ impl VirtioScsiPci {
                     | VIRTIO_STATUS_FEATURES_OK
                     | VIRTIO_STATUS_DRIVER_OK) as u8,
             );
-        }
-
-        let event_pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_1)
-            .map_err(|_| VirtioPciError::BarMapFailed)?;
-        // SAFETY: page-sized DMA.
-        unsafe {
-            core::ptr::write_bytes(event_pool.cpu_mut_ptr::<u8>(), 0, 4096);
         }
 
         let dev = Self {
@@ -285,7 +287,6 @@ impl VirtioScsiPci {
             }
         }
         drop(g);
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region; eventq is queue 1
         // (notify offset 0 fallback is harmless if unprogrammed).
         unsafe {
@@ -448,7 +449,6 @@ impl VirtioScsiPci {
         };
         let deadline = narf_time::Deadline::after_ms(timeout.into());
         let head = send(queue, waits, &chain, deadline)?;
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(
@@ -524,7 +524,6 @@ impl VirtioScsiPci {
         let deadline = narf_time::Deadline::after_ms(1_000);
         let head = send(queue, waits, &descs, deadline)?;
         let off = (self.ctrl_notify_off as u64) * (self.notify_off_multiplier as u64);
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(off, CTRLQ_IDX);
@@ -730,8 +729,7 @@ unsafe fn setup_queue(
     let qsize = if qsize == 0 { 4 } else { qsize.min(qsize_max) };
     let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_1)
         .map_err(|_| VirtioPciError::BarMapFailed)?;
-    let layout =
-        VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;
+    let layout = VirtqueueLayout::new(qsize, &buf).ok_or(VirtioPciError::QueueTooSmall)?;
     // Shared queue-setup helper (#4102): size clamp already done
     // above; programming, NO_VECTOR and enable are the core's.
     // SAFETY: identity-mapped MMIO; layout over buf.

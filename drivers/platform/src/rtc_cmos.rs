@@ -57,6 +57,11 @@ const RTC_AIE: u8 = 0x20;
 /// `dev_name`.
 const DEVICE: &str = "rtc_cmos";
 
+/// Index and data port (`RTC_PORT(0)`, `RTC_EXTENT`). The driver holds them
+/// under the name of its class device, as Linux's does once that exists.
+const RTC_PORT: u16 = 0x70;
+const RTC_EXTENT: u32 = 2;
+
 /// `struct cmos_rtc`'s state.
 struct State {
     /// `suspend_ctrl`: the interrupts enabled at suspend, `None` while the
@@ -492,10 +497,16 @@ pub fn init() -> bool {
     if fadt.no_cmos_rtc {
         return false;
     }
+    // `cmos_do_probe`: before the clock is touched. The bus prints who has
+    // the ports.
+    let Ok(ports) = narf_bus::claim_ports(RTC_PORT, RTC_EXTENT, "rtc0") else {
+        return false;
+    };
     let rtc = CmosRtc::from_fadt(fadt.day_alarm, fadt.month_alarm, fadt.century);
     if rtc.read_time().is_err() {
         return false;
     }
+    ports.keep();
     init_trace(fadt.century);
     {
         let _g = CMOS_LOCK.lock();

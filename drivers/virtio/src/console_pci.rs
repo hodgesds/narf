@@ -27,8 +27,6 @@
 //! both modern and legacy VID/DIDs; `with_console` exposes the
 //! singleton for the driver-side console-mux to send through.
 
-use core::sync::atomic::{compiler_fence, Ordering};
-
 extern crate alloc;
 use alloc::vec::Vec;
 
@@ -43,7 +41,9 @@ use crate::pci::{
     discover, enable_msix_queue, map_cap, VirtioCaps, VirtioPciError, VirtioRegion,
     CC_DEVICE_STATUS, CC_NUM_QUEUES, CC_QUEUE_SELECT, CC_QUEUE_SIZE,
 };
-use crate::queue::{VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE};
+use crate::queue::{
+    keepable, settle_abandoned, VirtqDesc, Virtqueue, VirtqueueLayout, VIRTQ_DESC_F_WRITE,
+};
 use crate::sleep::{park, unpark, Calls, Parked, QueueSlot};
 use crate::{
     VIRTIO_STATUS_ACKNOWLEDGE, VIRTIO_STATUS_DRIVER, VIRTIO_STATUS_DRIVER_OK,
@@ -411,17 +411,6 @@ impl VirtioConsolePci {
 
         rx_q.set_event_idx(event_idx);
         tx_q.set_event_idx(event_idx);
-        // SAFETY: identity-mapped MMIO.
-        unsafe {
-            common.write8(
-                CC_DEVICE_STATUS,
-                (VIRTIO_STATUS_ACKNOWLEDGE
-                    | VIRTIO_STATUS_DRIVER
-                    | VIRTIO_STATUS_FEATURES_OK
-                    | VIRTIO_STATUS_DRIVER_OK) as u8,
-            );
-        }
-
         // RX pool — pre-post RX_PREPOST descriptors so the device
         // can deliver bytes immediately.
         let rx_pool = narf_io::dma_alloc_coherent(&dma, 4096, DomainId::DRIVER_3)
@@ -453,9 +442,21 @@ impl VirtioConsolePci {
                 }
             }
         }
+        // Nothing may fail from here on: the device would go on using queues
+        // and buffers that the error path frees.
+        // SAFETY: identity-mapped MMIO.
+        unsafe {
+            common.write8(
+                CC_DEVICE_STATUS,
+                (VIRTIO_STATUS_ACKNOWLEDGE
+                    | VIRTIO_STATUS_DRIVER
+                    | VIRTIO_STATUS_FEATURES_OK
+                    | VIRTIO_STATUS_DRIVER_OK) as u8,
+            );
+        }
+
         // Kick the device so it sees the available RX descriptors.
         let off = (rx_notify_off as u64) * (notify_off_multiplier as u64);
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             notify.write16(off, QIDX_RX);
@@ -579,7 +580,6 @@ impl VirtioConsolePci {
 
     fn kick(&self, notify_off: u16, idx: u16) {
         let off = (notify_off as u64) * (self.notify_off_multiplier as u64);
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(off, idx);
@@ -596,6 +596,10 @@ impl VirtioConsolePci {
         let (Some(lock), Some(pool)) = (&self.ctrl_tx, &self.ctrl_pool) else {
             return Err(VirtioPciError::NoQueues);
         };
+        // An earlier request that timed out may still have the shared buffer.
+        if !settle_abandoned(lock) {
+            return Err(VirtioPciError::CompletionTimeout);
+        }
         let msg = build_control(port, event, value);
         // Control tx staging at pool+0x800 (rx slots occupy low half).
         // SAFETY: live coherent DMA.
@@ -634,6 +638,9 @@ impl VirtioConsolePci {
             narf_time::Deadline::after_ms(1_000),
         );
         if q_err || !done {
+            if let Some(q) = lock.lock().as_mut() {
+                q.abandon(head, None);
+            }
             return Err(VirtioPciError::QueueTooSmall);
         }
         let mut g = lock.lock();
@@ -714,6 +721,8 @@ impl VirtioConsolePci {
         if data.len() > 4096 {
             return Err(VirtioPciError::QueueTooSmall);
         }
+        // Free what earlier timed-out writes left with the device.
+        settle_abandoned(&p.tx_queue);
         let buf = narf_io::dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
         // SAFETY: page-sized DMA.
@@ -752,6 +761,10 @@ impl VirtioConsolePci {
             narf_time::Deadline::after_ms(1_000),
         );
         if q_err || !done {
+            let buf = keepable(buf);
+            if let Some(q) = p.tx_queue.lock().as_mut() {
+                q.abandon(head, Some(buf));
+            }
             return Err(VirtioPciError::QueueTooSmall);
         }
         let mut g = p.tx_queue.lock();
@@ -845,6 +858,8 @@ impl VirtioConsolePci {
             return Err(VirtioPciError::QueueTooSmall);
         }
 
+        // Free what earlier timed-out writes left with the device.
+        settle_abandoned(&self.tx_queue);
         // Stage payload in a fresh DMA page.
         let buf = narf_io::dma_alloc_coherent(&self.dma, 4096, DomainId::DRIVER_3)
             .map_err(|_| VirtioPciError::BarMapFailed)?;
@@ -868,7 +883,6 @@ impl VirtioConsolePci {
             q.add_buffer(&descs).ok_or(VirtioPciError::QueueTooSmall)?
         };
         let off = (self.tx_notify_off as u64) * (self.notify_off_multiplier as u64);
-        compiler_fence(Ordering::SeqCst);
         // SAFETY: identity-mapped notify region.
         unsafe {
             self.notify.write16(off, QIDX_TX);
@@ -897,13 +911,16 @@ impl VirtioConsolePci {
             return Err(VirtioPciError::NoQueues);
         }
         if !done {
+            let buf = keepable(buf);
+            if let Some(q) = self.tx_queue.lock().as_mut() {
+                q.abandon(head, Some(buf));
+            }
             return Err(VirtioPciError::QueueTooSmall);
         }
         let mut g = self.tx_queue.lock();
         if let Some(q) = g.as_mut() {
             q.free_chain(head as u32);
         }
-        let _ = buf;
         Ok(data.len())
     }
 
@@ -966,7 +983,6 @@ impl VirtioConsolePci {
 
         if written > 0 {
             let off = (self.rx_notify_off as u64) * (self.notify_off_multiplier as u64);
-            compiler_fence(Ordering::SeqCst);
             // SAFETY: identity-mapped notify region.
             unsafe {
                 self.notify.write16(off, QIDX_RX);
@@ -997,8 +1013,7 @@ unsafe fn setup_queue(
 
     let buf = narf_io::dma_alloc_coherent(dma, 4096, DomainId::DRIVER_3)
         .map_err(|_| VirtioPciError::BarMapFailed)?;
-    let layout =
-        VirtqueueLayout::new(qsize, buf.dma_addr().raw()).ok_or(VirtioPciError::QueueTooSmall)?;
+    let layout = VirtqueueLayout::new(qsize, &buf).ok_or(VirtioPciError::QueueTooSmall)?;
 
     // Shared queue-setup helper (#4102): size clamp already done
     // above; programming, NO_VECTOR and enable are the core's.

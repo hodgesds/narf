@@ -31,6 +31,7 @@ use crate::lpss::{
     __new_for_test as lpss_new_for_test, recognised_hids as lpss_recognised_hids, LpssI2c,
 };
 use crate::{registry, I2cBus, I2cError, I2cOp};
+use narf_bus::MmioRegion;
 use narf_memory::PhysAddr;
 
 // ── Mock I2C bus ─────────────────────────────────────────────────
@@ -145,7 +146,11 @@ fn smoke_amd_fch_probe_rejects_bad_mmio() -> TestResult {
     // No COMP_TYPE seed -> probe must reject with BadHardware. This
     // is the "MMIO mapping points at the wrong device" guard.
     let (phys, len) = make_synthetic_mmio(false);
-    let drv = AmdFchI2c::new("smoke-bad".to_string(), phys, len, None);
+    let drv = AmdFchI2c::new(
+        "smoke-bad".to_string(),
+        MmioRegion::over_memory(phys.raw(), len),
+        None,
+    );
     match drv.probe_component_type() {
         Err(I2cError::BadHardware) => TestResult::Pass,
         Err(other) => {
@@ -159,7 +164,11 @@ kernel_test_in!("drivers-i2c", smoke_amd_fch_probe_rejects_bad_mmio);
 
 fn smoke_amd_fch_probe_accepts_good_mmio() -> TestResult {
     let (phys, len) = make_synthetic_mmio(true);
-    let drv = AmdFchI2c::new("smoke-good".to_string(), phys, len, None);
+    let drv = AmdFchI2c::new(
+        "smoke-good".to_string(),
+        MmioRegion::over_memory(phys.raw(), len),
+        None,
+    );
     match drv.probe_component_type() {
         Ok(()) => TestResult::Pass,
         Err(_) => TestResult::Fail("probe_component_type rejected real DW magic"),
@@ -169,7 +178,11 @@ kernel_test_in!("drivers-i2c", smoke_amd_fch_probe_accepts_good_mmio);
 
 fn smoke_amd_fch_enable_writes_expected_regs() -> TestResult {
     let (phys, len) = make_synthetic_mmio(true);
-    let drv = AmdFchI2c::new("smoke-enable".to_string(), phys, len, None);
+    let drv = AmdFchI2c::new(
+        "smoke-enable".to_string(),
+        MmioRegion::over_memory(phys.raw(), len),
+        None,
+    );
     if drv.enable().is_err() {
         return TestResult::Fail("enable() failed unexpectedly");
     }
@@ -207,7 +220,11 @@ fn smoke_amd_fch_transfer_refuses_when_disabled() -> TestResult {
     // drivers racing the controller's bring-up.
     narf_scheduler::__reset_queues_for_test();
     let (phys, len) = make_synthetic_mmio(true);
-    let drv = AmdFchI2c::new("smoke-noenable".to_string(), phys, len, None);
+    let drv = AmdFchI2c::new(
+        "smoke-noenable".to_string(),
+        MmioRegion::over_memory(phys.raw(), len),
+        None,
+    );
     let bus: Arc<dyn I2cBus> = Arc::new(drv);
     let result = Arc::new(core::sync::atomic::AtomicI32::new(-1));
     let r = result.clone();
@@ -396,14 +413,7 @@ kernel_test_in!("drivers-i2c", smoke_lpss_i2c_registers_into_shared_registry);
 fn smoke_i801_smbus_rejects_transfer_when_disabled() -> TestResult {
     narf_scheduler::__reset_queues_for_test();
     let (phys, _len) = make_synthetic_mmio(false);
-    let mmio = narf_bus::MmioRegion {
-        phys,
-        virt: phys.raw(),
-        len: 32,
-        kind: narf_bus::BarKind::Mmio32 {
-            prefetchable: false,
-        },
-    };
+    let mmio = MmioRegion::over_memory(phys.raw(), 32);
     let drv = crate::i801::__new_for_test("smoke-i801-disabled".to_string(), mmio);
     // disable the controller manually
     drv.enabled

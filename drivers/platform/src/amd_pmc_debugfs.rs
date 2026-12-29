@@ -268,18 +268,14 @@ fn fch_va() -> Result<u64, FsError> {
     if va != 0 {
         return Ok(va);
     }
-    // SAFETY: the FCH SSC registers are chipset MMIO read here only; Device
-    // attributes keep the reads uncached.
-    let mapping = unsafe {
-        narf_memory::ioremap::ioremap(
-            FCH_BASE,
-            FCH_SSC_MAPPING_SIZE,
-            narf_memory::ioremap::MmioAttrs::Device,
-        )
-    }
-    .map_err(|_| FsError::OutOfMemory)?;
-    match FCH_VA.compare_exchange(0, mapping.va(), Ordering::AcqRel, Ordering::Acquire) {
-        Ok(_) => Ok(mapping.va()),
+    // Not reserved, as in Linux (`devm_ioremap` in `s0ix_stats_show`): the
+    // block has registers of other drivers, and two readers may map it.
+    // SAFETY: the FCH SSC registers are chipset MMIO that is only read;
+    // Device attributes keep the reads uncached.
+    let mapping = unsafe { narf_bus::map_mmio_shared(FCH_BASE, FCH_SSC_MAPPING_SIZE) }
+        .map_err(|_| FsError::OutOfMemory)?;
+    match FCH_VA.compare_exchange(0, mapping.virt, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Ok(mapping.virt),
         // Another reader mapped it first; this mapping stays unused.
         Err(theirs) => Ok(theirs),
     }

@@ -46,11 +46,12 @@
 //! | 0x5400  | RAL0   | Receive Address Low                    |
 //! | 0x5404  | RAH0   | Receive Address High + Address Valid   |
 
-use core::sync::atomic::{compiler_fence, AtomicBool, AtomicI32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 use alloc::{sync::Arc, vec::Vec};
 use narf_bus::{enable_msix, map_bar, BusDevice, BusDeviceCap, MmioRegion, MsixTable};
 use narf_capabilities::{Cap, Write};
+use narf_driver_macros::barrier::{dma_rmb, dma_wmb};
 use narf_io::{alloc_coherent, DmaBuffer};
 use narf_ipc::{channel, Consumer, Producer};
 use narf_lib::id::DomainId;
@@ -1168,7 +1169,7 @@ impl AdvRxDescWb {
             return None;
         }
         // Pair the chip's DD write with the loads that follow it.
-        compiler_fence(Ordering::SeqCst);
+        dma_rmb();
         let lower = word(0);
         Some(Self {
             lower,
@@ -3562,7 +3563,7 @@ impl Igb {
             }
         }
         drop(pool);
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
     }
 
     /// Program a validated MTU (issue #802): SRRCTL.BSIZEPKT and
@@ -3934,7 +3935,7 @@ impl Igb {
                 break;
             }
             // Pair the device's DD write with subsequent slot/buffer reuse.
-            compiler_fence(Ordering::SeqCst);
+            dma_rmb();
             state.complete_oldest();
         }
     }
@@ -3952,7 +3953,7 @@ impl Igb {
                 descriptor,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: mapped MMIO; every preceding descriptor through
         // `next_to_use` was posted while holding the same `tx_state` lock.
         unsafe {
@@ -3986,7 +3987,7 @@ impl Igb {
                 data,
             );
         }
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         // SAFETY: mapped MMIO; every preceding descriptor through
         // `next_to_use` was posted while holding the same `tx_state` lock.
         unsafe {
@@ -4232,7 +4233,7 @@ impl Igb {
         self.rx_discarding.store(discarding, Ordering::Relaxed);
         if consumed != 0 {
             *head = idx as u16;
-            compiler_fence(Ordering::SeqCst);
+            dma_wmb();
             // SAFETY: mapped MMIO; `previous_rx_slot(idx)` is the last
             // descriptor re-armed above.
             unsafe {
@@ -4338,7 +4339,7 @@ impl Igb {
         self.rx_discarding.store(discarding, Ordering::Relaxed);
         if drained != 0 {
             *head = idx as u16;
-            compiler_fence(Ordering::SeqCst);
+            dma_wmb();
             // SAFETY: mapped MMIO; `previous_rx_slot(idx)` is the last
             // descriptor re-armed in this batch.
             unsafe {
@@ -4438,7 +4439,7 @@ impl Igb {
         self.rx_discarding.store(discarding, Ordering::Relaxed);
         if consumed != 0 {
             *head = idx as u16;
-            compiler_fence(Ordering::SeqCst);
+            dma_wmb();
             // SAFETY: mapped MMIO; every descriptor through this slot has
             // been returned to read form above.
             unsafe {
@@ -4523,7 +4524,6 @@ impl Igb {
             self.suspended.load(Ordering::Acquire),
         );
         if awake && self.irq_vector.is_some() {
-            compiler_fence(Ordering::SeqCst);
             // SAFETY: mapped BAR0; vector 0 is the only configured entry.
             unsafe {
                 self.mmio.write32(REG_EIMS, MSIX_VECTOR0_MASK);

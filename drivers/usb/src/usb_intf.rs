@@ -37,7 +37,7 @@ use narf_filesystem::sysfs::{
     get_or_create_child, kobject_add_attr, kobject_add_writable_attr, kobject_remove_attr, Kobject,
 };
 use narf_filesystem::uevent::UeventAction;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{with_shared_alloc, SharedRegistryLock};
 
 use crate::usb_sysfs::{kobj_at, kobj_lookup, link_into, up_to_root};
 use crate::usbdev::{Interface, Owner, RootHub, UsbDev};
@@ -63,7 +63,7 @@ struct Published {
     eps: Vec<String>,
 }
 
-static INTFS: IrqSafeSpinLock<Vec<Published>> = IrqSafeSpinLock::new(Vec::new());
+static INTFS: SharedRegistryLock<Vec<Published>> = SharedRegistryLock::new(Vec::new());
 
 /// The driver name an interface owner binds as: a class driver's own,
 /// `usbfs` for a file that claimed it (`usbfs_driver`).
@@ -442,7 +442,8 @@ pub(crate) fn publish_interface(
         name: String::from(name),
         path: String::from(path),
         driver,
-        eps,
+        // Copied under the lock, whose table is shared memory.
+        eps: eps.as_slice().to_vec(),
     });
 }
 
@@ -490,7 +491,7 @@ pub(crate) fn alt_changed(dev: &UsbDev, iface: u8) {
         .iter_mut()
         .find(|p| p.dev == key(dev) && p.iface == iface)
     {
-        p.eps = eps;
+        p.eps = eps.as_slice().to_vec();
     }
 }
 
@@ -595,13 +596,13 @@ pub(crate) fn interface_by_name(name: &str) -> Option<(DevKey, u8)> {
 /// and bus.
 type RootEntry = (Arc<UsbDev>, String, RootHub);
 
-static ROOT_HUBS: IrqSafeSpinLock<Vec<RootEntry>> = IrqSafeSpinLock::new(Vec::new());
+static ROOT_HUBS: SharedRegistryLock<Vec<RootEntry>> = SharedRegistryLock::new(Vec::new());
 
 /// Publish root hub `hub`'s `ep_00`, `driver` link and, while the bus is
 /// authorized, its hub interface and ports, under its kobject `k` at
 /// `path`.
 pub(crate) fn publish_root_hub(k: &Arc<Kobject>, path: &str, hub: &RootHub) {
-    let rec = Arc::new(crate::usbdev::root_hub_record(hub));
+    let rec = with_shared_alloc(|| Arc::new(crate::usbdev::root_hub_record(hub)));
     {
         let mut g = ROOT_HUBS.lock();
         g.retain(|(r, _, _)| r.busnum != hub.busnum);
