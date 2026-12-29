@@ -3695,9 +3695,11 @@ kernel_abi! {
         dev: u64, endpoint: u8, data: *const u8, len: usize,
         callback: usize, cookie: u64, out_urb: *mut u64,
     ) -> i32 {
-        if out_urb.is_null() || len == 0 || len > narf_bus::module_usb::MAX_TRANSFER { return -22; }
+        if out_urb.is_null() || len == 0 { return -22; }
         let is_in = endpoint & 0x80 != 0;
         if is_in != data.is_null() { return -22; }
+        // `transfer` bounds a receive capacity by the kind of the endpoint.
+        if !is_in && len > narf_bus::module_usb::MAX_TRANSFER { return -22; }
         let data = if is_in { &[] } else {
             // SAFETY: non-null, bounded readable module storage; copied
             // before this call returns.
@@ -3721,7 +3723,7 @@ kernel_abi! {
     /// names writable, aligned `usize` storage not overlapping `buf`.
     requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
     fn narf_usb_poll(dev: u64, urb: u64, buf: *mut u8, len: usize, out_len: *mut usize) -> i32 {
-        if out_len.is_null() || len > narf_bus::module_usb::MAX_TRANSFER
+        if out_len.is_null() || len > narf_bus::module_usb::MAX_INTERVAL
             || (len != 0 && buf.is_null()) { return -22; }
         let out = if len == 0 { &mut [] } else {
             // SAFETY: non-null, bounded writable module storage for this call.

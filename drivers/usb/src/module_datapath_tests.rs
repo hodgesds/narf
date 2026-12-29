@@ -92,7 +92,9 @@ fn smoke_module_datapath_rejects_unknown_context() -> TestResult {
     // Argument validation in the bus layer runs before any context lookup.
     if module_usb::transfer(OWNER, token, 0x00, &[], 8, NONE) != Err(EINVAL)
         || module_usb::transfer(OWNER, token, 0x81, &[], 0, NONE) != Err(EINVAL)
-        || module_usb::transfer(OWNER, token, 0x81, &[], module_usb::MAX_TRANSFER + 1, NONE)
+        || module_usb::transfer(OWNER, token, 0x81, &[], module_usb::MAX_INTERVAL + 1, NONE)
+            != Err(EINVAL)
+        || module_usb::transfer(OWNER, token, 0x02, &[], module_usb::MAX_TRANSFER + 1, NONE)
             != Err(EINVAL)
         || module_usb::configure(OWNER, token, &[], NONE) != Err(EINVAL)
     {

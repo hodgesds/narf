@@ -1212,7 +1212,11 @@ host's IOVAs. PCI probe attaches the requester before enabling mastering.
   suspended is not validated at resume — the supervisor's
   disconnect polling detaches it on the next cycle.
 - `find_video_streaming_endpoints(config)` returns each UVC bulk/isochronous IN
-  endpoint with its owning interface and alternate setting.
+  endpoint with its owning interface and alternate setting. What an isochronous one
+  carries is what its SuperSpeed companion descriptor says, or its packets of a
+  microframe (`negotiate::interval_payload`, `usb_endpoint_max_periodic_payload`), up
+  to 48 KiB in a transfer; the Isoch TRB has the burst counts of
+  `xhci_queue_isoc_tx` (`drivers/usb/src/xhci/burst.rs`).
   `select_video_streaming_iso_endpoint(endpoints, payload)` chooses the smallest
   alternate that satisfies the PROBE-accepted payload; when no isochronous
   alternate qualifies, activation falls back to

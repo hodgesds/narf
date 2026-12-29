@@ -691,6 +691,8 @@ pub struct UvcStreamingEndpoint {
     pub max_payload_size: u32,
     /// Raw USB Endpoint Descriptor `bInterval`.
     pub interval: u8,
+    /// Its companion descriptor at SuperSpeed.
+    pub companion: Option<crate::xhci::SsCompanion>,
 }
 
 /// One bound UVC control: the V4L2-facing id plus the wire length
@@ -1787,9 +1789,13 @@ pub fn find_video_streaming_endpoints(cfg: &[u8]) -> Vec<UvcStreamingEndpoint> {
                         raw_max_packet,
                         max_packet_size,
                         transactions_per_interval,
-                        max_payload_size: u32::from(max_packet_size)
-                            * u32::from(transactions_per_interval),
+                        max_payload_size: if transport == UvcStreamingTransport::Isochronous {
+                            narf_drivers_video::uvc::negotiate::interval_payload(&cfg[i..])
+                        } else {
+                            u32::from(max_packet_size)
+                        },
                         interval: cfg[i + 6],
+                        companion: crate::xhci::companion_after(cfg, i),
                     });
                 }
             }
@@ -1989,8 +1995,7 @@ pub async fn activate_video_stream_with<T: UvcTransport>(
             UvcStreamingTransport::Bulk => crate::xhci::EndpointKind::BulkIn,
         },
         interval: endpoint.interval,
-
-        companion: None,
+        companion: endpoint.companion,
     };
     // A stream before may have left it behind.
     let _ = transport.release_endpoint(slot_id, endpoint.dci).await;
@@ -2362,7 +2367,7 @@ fn take_pump_exit_request(idx: usize, generation: u64) -> bool {
     false
 }
 
-/// Largest transfer that a transport takes: one page of an xHCI endpoint.
+/// Largest bulk transfer that a transport takes: one page of an xHCI endpoint.
 const MAX_TRANSFER: usize = 4096;
 
 /// After so many failed transfers in a row a bulk stream has ended, and an
@@ -2487,8 +2492,8 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
     let packet_size = match endpoint.transport {
         // A payload, which is all that a service interval carries.
         UvcStreamingTransport::Isochronous => usize::try_from(endpoint.max_payload_size)
-            .unwrap_or(MAX_TRANSFER)
-            .clamp(1, MAX_TRANSFER),
+            .unwrap_or(crate::xhci::burst::MAX_INTERVAL)
+            .clamp(1, crate::xhci::burst::MAX_INTERVAL),
         UvcStreamingTransport::Bulk => {
             let packet = u32::from(endpoint.max_packet_size);
             bulk_transfer_len(config.max_payload, packet, MAX_TRANSFER)

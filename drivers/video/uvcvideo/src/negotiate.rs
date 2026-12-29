@@ -148,9 +148,29 @@ pub struct StreamingAlt {
     pub endpoint: u8,
     /// Isochronous (`true`) or bulk (`false`).
     pub isoch: bool,
-    /// Bytes the endpoint can carry per service interval: `wMaxPacketSize`
-    /// bits 10:0 times (1 + the high-bandwidth multiplier in bits 12:11).
+    /// Bytes the endpoint can carry per service interval ([`interval_payload`]), or
+    /// the packet of a bulk endpoint.
     pub payload: u32,
+}
+
+/// What the isochronous endpoint whose descriptor is at the start of `rest` carries in
+/// a service interval (`usb_endpoint_max_periodic_payload`): what the companion
+/// descriptor behind it says at SuperSpeed, where a burst has several packets, and
+/// else `wMaxPacketSize` times the transactions of a microframe.
+pub fn interval_payload(rest: &[u8]) -> u32 {
+    let [len, _, _, _, low, high, ..] = *rest else {
+        return 0;
+    };
+    let raw = u16::from_le_bytes([low, high]);
+    let packet = u32::from(raw & 0x07ff);
+    let behind = rest.get(usize::from(len)..).unwrap_or(&[]);
+    let [6..=255, 0x30, burst, attributes, low, high, ..] = *behind else {
+        return packet * (1 + u32::from((raw >> 11) & 0x3));
+    };
+    // `usb_parse_ss_endpoint_companion` holds it to the bursts.
+    let bursts = u32::from(attributes & 0x03).min(2) + 1;
+    let most = packet * (u32::from(burst.min(15)) + 1) * bursts;
+    u32::from(u16::from_le_bytes([low, high])).min(most)
 }
 
 /// Every alternate setting of interface `vs_iface` that carries an IN
@@ -173,13 +193,15 @@ pub fn streaming_alts(config: &[u8], vs_iface: u8) -> Vec<StreamingAlt> {
                     let kind = d[3] & 0x03;
                     if address & 0x80 != 0 && (kind == 1 || kind == 2) {
                         let raw = u16::from_le_bytes([d[4], d[5]]);
-                        let size = u32::from(raw & 0x07ff);
-                        let mult = 1 + u32::from((raw >> 11) & 0x3);
                         out.push(StreamingAlt {
                             alt,
                             endpoint: address,
                             isoch: kind == 1,
-                            payload: if kind == 1 { size * mult } else { size },
+                            payload: if kind == 1 {
+                                interval_payload(&config[offset..])
+                            } else {
+                                u32::from(raw & 0x07ff)
+                            },
                         });
                     }
                 }

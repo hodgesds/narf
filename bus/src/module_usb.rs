@@ -164,6 +164,9 @@ pub fn __reset_host_for_test() {
 
 /// Largest single transfer or control data stage. One xHCI endpoint page.
 pub const MAX_TRANSFER: usize = 4096;
+/// Largest isochronous IN transfer: what a SuperSpeed endpoint sends in one service
+/// interval, three bursts of 16 packets of 1024 bytes.
+pub const MAX_INTERVAL: usize = 48 * 1024;
 /// Largest configuration descriptor copied to a module.
 pub const MAX_CONFIG_DESCRIPTOR: usize = 4096;
 /// Most endpoints one `configure` request may name (DCI 2..=31).
@@ -341,7 +344,12 @@ pub fn transfer(
     len: usize,
     done: Completion,
 ) -> Result<u64, i32> {
-    if endpoint & 0x0f == 0 || len == 0 || len > MAX_TRANSFER {
+    let most = if endpoint & 0x80 != 0 {
+        MAX_INTERVAL
+    } else {
+        MAX_TRANSFER
+    };
+    if endpoint & 0x0f == 0 || len == 0 || len > most {
         return Err(-22);
     }
     (datapath()?.transfer)(owner, token, endpoint, data, len, done)

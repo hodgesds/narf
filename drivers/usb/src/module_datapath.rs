@@ -460,8 +460,7 @@ pub(crate) fn endpoints_for_alt(
                         EndpointKind::BulkIn | EndpointKind::BulkOut => 0,
                         _ => d[6],
                     },
-
-                    companion: None,
+                    companion: crate::xhci::companion_after(config, offset),
                 });
             }
             _ => {}
@@ -691,6 +690,9 @@ fn transfer(
             .iter()
             .find(|c| c.ep_addr == endpoint)
             .ok_or(EINVAL)?;
+        if ep.kind != EndpointKind::IsochIn && len > module_usb::MAX_TRANSFER {
+            return Err(EINVAL);
+        }
         let dci = crate::bulk::dci_for(endpoint);
         // Allocate the id before posting anything, so no failure can leave a
         // TD posted without a request that owns it.

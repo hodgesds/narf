@@ -105,6 +105,8 @@ const CTRL_MAX: usize = 4096;
 const CONFIG_BUF: usize = 4096;
 /// Largest single transfer the datapath accepts (`MAX_TRANSFER`).
 const MAX_TRANSFER: usize = 4096;
+/// The same for one of an isochronous endpoint (`MAX_INTERVAL`).
+const MAX_INTERVAL: usize = 48 * 1024;
 /// Streaming transfers kept posted: the xHCI isochronous pipeline depth.
 const TD_DEPTH: usize = 4;
 /// Consecutive failed transfers after which a bulk stream has ended. Packets
@@ -778,7 +780,7 @@ impl Device {
         // An isochronous request carries one service interval
         // (one payload); a payload may take several bulk ones.
         state.td_len = if alt.isoch {
-            (alt.payload as usize).clamp(1, MAX_TRANSFER)
+            (alt.payload as usize).clamp(1, MAX_INTERVAL)
         } else {
             negotiate::bulk_transfer_len(state.max_payload, alt.payload, MAX_TRANSFER)
         };

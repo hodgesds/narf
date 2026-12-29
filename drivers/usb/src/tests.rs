@@ -12127,6 +12127,7 @@ fn smoke_uvc_bulk_fallback_selection_rules() -> TestResult {
         transactions_per_interval: 1,
         max_payload_size: max,
         interval: 0,
+        companion: None,
     };
     let endpoints = alloc::vec![
         mk(2, 0x82, 1024, UvcStreamingTransport::Bulk),

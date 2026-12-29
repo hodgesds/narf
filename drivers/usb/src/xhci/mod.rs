@@ -90,6 +90,7 @@ use narf_lib::tcb_arena::TcbVec;
 mod bulk_owner;
 mod bulk_stop;
 mod bulk_stop_native;
+pub(crate) mod burst;
 mod changing;
 mod cmd_abort;
 mod completion;
@@ -1008,6 +1009,19 @@ impl SsCompanion {
             bytes_per_interval: u16::from_le_bytes([desc[4], desc[5]]),
         })
     }
+
+    /// The descriptor of an isochronous endpoint with packets of `max_packet` bytes,
+    /// held to what such an endpoint can do (`usb_parse_ss_endpoint_companion`).
+    fn isochronous(self, max_packet: u16) -> Self {
+        let mult = self.mult.min(2);
+        let most = u32::from(max_packet) * (u32::from(self.max_burst) + 1) * (u32::from(mult) + 1);
+        let bytes = u32::from(self.bytes_per_interval).min(most);
+        Self {
+            max_burst: self.max_burst,
+            mult,
+            bytes_per_interval: bytes as u16,
+        }
+    }
 }
 
 /// The SuperSpeed companion descriptor immediately following
@@ -1022,7 +1036,12 @@ pub fn companion_after(cfg: &[u8], ep_offset: usize) -> Option<SsCompanion> {
     if ep_len < 7 {
         return None;
     }
-    SsCompanion::parse(cfg.get(ep_offset + ep_len..)?)
+    let companion = SsCompanion::parse(cfg.get(ep_offset + ep_len..)?)?;
+    let (attributes, size) = (cfg[ep_offset + 3], [cfg[ep_offset + 4], cfg[ep_offset + 5]]);
+    if attributes & 0x03 != 1 {
+        return Some(companion);
+    }
+    Some(companion.isochronous(u16::from_le_bytes(size) & 0x7ff))
 }
 
 /// Endpoint Context dword 0 bits for `MaxPStreams` (xHCI 1.2 §6.2.3
@@ -6197,11 +6216,10 @@ impl Xhci {
             let mut isoch_bufs: [Option<DmaBuffer>; ISOCH_PIPELINE_DEPTH] =
                 [None, None, None, None];
             if ep.kind.is_isochronous() {
+                // A SuperSpeed endpoint sends several bursts in an interval.
+                let interval = params.max_esit_payload as usize;
                 for slot in isoch_bufs.iter_mut() {
-                    *slot = Some(
-                        dma_alloc_coherent(&self.dma, 4096, DomainId::HOST)
-                            .map_err(|_| XhciError::NoMemory)?,
-                    );
+                    *slot = Some(stream_scratch_for(&self.dma, interval.max(4096))?);
                 }
             }
 
@@ -6698,11 +6716,12 @@ impl Xhci {
         data: &[u8],
     ) -> Result<IsochToken, XhciError> {
         if !(2..=31).contains(&dci)
-            || !(1..=4096).contains(&length)
+            || !(1..=burst::MAX_INTERVAL).contains(&length)
             || (direction == BulkDirection::Out && data.len() != length)
         {
             return Err(XhciError::CmdFailed(0xF9));
         }
+        let version = self.version();
         let token = {
             let mut devices = self.devices.lock();
             let device = devices
@@ -6715,6 +6734,7 @@ impl Xhci {
             if device.is_changing(dci) {
                 return Err(XhciError::NotReady);
             }
+            let speed = device.speed;
             let ep = device
                 .eps
                 .get_mut(usize::from(dci - 2))
@@ -6727,6 +6747,16 @@ impl Xhci {
             if ep.kind != expected {
                 return Err(XhciError::CmdFailed(0xF8));
             }
+            let max_burst = ep
+                .config
+                .companion
+                .map_or(0, |companion| companion.max_burst);
+            let bursts = if version < 0x100 {
+                0
+            } else {
+                let packets = length.div_ceil(usize::from(ep.max_packet).max(1));
+                burst::trb_bits(speed, max_burst, packets as u32)
+            };
             let EndpointState {
                 isoch,
                 isoch_bufs,
@@ -6745,6 +6775,9 @@ impl Xhci {
                 .get(slot)
                 .and_then(Option::as_ref)
                 .ok_or(XhciError::NotReady)?;
+            if length > dma.len() {
+                return Err(XhciError::CmdFailed(0xF9));
+            }
             isoch
                 .begin_on(
                     slot,
@@ -6758,7 +6791,7 @@ impl Xhci {
                     length,
                     || {
                         // SAFETY: the ownership claim is recorded before this closure;
-                        // this slot's page is owned by this TD alone, and length is <= 4096.
+                        // this slot's buffer is owned by this TD alone and holds length.
                         unsafe {
                             if direction == BulkDirection::In {
                                 core::ptr::write_bytes(dma.cpu_mut_ptr::<u8>(), 0, length);
@@ -6772,7 +6805,8 @@ impl Xhci {
                         }
                         dma.sync(0, length);
                         device_dma_barrier();
-                        enqueue_isoch_on(tr, pcs, enq, dma.dma_addr().raw(), length as u32)
+                        let len = length as u32;
+                        enqueue_isoch_on(tr, pcs, enq, dma.dma_addr().raw(), len, bursts)
                     },
                 )
                 .map_err(bulk_error)?
@@ -8402,13 +8436,18 @@ fn enqueue_normal_on(tr: &DmaBuffer, pcs: &mut u32, enq: &mut usize, phys: u64, 
 /// logic as [`enqueue_normal_on`]; differs only in the TRB type
 /// (5 = Isoch, xHCI 1.2 §6.4.1.3 Table 6-49) and the SIA bit set
 /// so the controller schedules in the next available frame instead
-/// of waiting for a host-specified Frame ID. TBC/TLBPC stay 0
-/// (single burst, single packet per burst) — enough for the
-/// bring-up targets that use 1-packet-per-bInterval (USB 2.0
-/// full-speed). Returns the Isoch TRB's address: the Transfer
+/// of waiting for a host-specified Frame ID. `bursts` has TBC and
+/// TLBPC ([`burst::trb_bits`]). Returns the Isoch TRB's address: the Transfer
 /// Event for this transfer points back at it (§6.4.2.1), which is
 /// what the isoch owner state pointer-matches on (#885).
-fn enqueue_isoch_on(tr: &DmaBuffer, pcs: &mut u32, enq: &mut usize, phys: u64, len: u32) -> u64 {
+fn enqueue_isoch_on(
+    tr: &DmaBuffer,
+    pcs: &mut u32,
+    enq: &mut usize,
+    phys: u64,
+    len: u32,
+    bursts: u32,
+) -> u64 {
     // Slot CTRL_TR_TRBS-1 is the Link TRB planted at ring
     // construction; same wrap rule as the Normal path.
     if *enq == CTRL_TR_TRBS - 1 {
@@ -8428,7 +8467,8 @@ fn enqueue_isoch_on(tr: &DmaBuffer, pcs: &mut u32, enq: &mut usize, phys: u64, l
     // TRB words from the pure encoder (xHCI 1.2 §6.4.1.3), pinned
     // by the isoch tests — same words the branch's
     // `ep_enqueue_isoch` wrote before #1703's free-fn split.
-    let words = Xhci::isoch_trb_words(phys, len, *pcs);
+    let mut words = Xhci::isoch_trb_words(phys, len, *pcs);
+    words[3] |= bursts;
     // SAFETY: identity-mapped DMA; offset in-page.
     unsafe {
         core::ptr::write_volatile(tr.cpu_mut_ptr_at::<u32>(trb_off), words[0]);
