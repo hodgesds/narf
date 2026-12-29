@@ -64,7 +64,6 @@ use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::TcbVec;
 
 use crate::frame::{alloc_frame_anywhere, free_frame, PhysFrame};
-use crate::reclaim::PageFlags;
 use crate::zpool::{Zpool, ZpoolHandle, ZPAGE_SIZE};
 use crate::PhysAddr;
 
@@ -80,6 +79,28 @@ use crate::PhysAddr;
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct SwapSlot(pub u64);
+
+/// What the caller of [`Pager::page_out`] says about the page.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct PageFlags(u8);
+
+impl PageFlags {
+    /// The page is pinned: it can not go.
+    pub const LOCKED: PageFlags = PageFlags(1 << 0);
+
+    /// Nothing to say.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// Are all of `other`'s bits set in `self`?
+    #[inline]
+    pub const fn contains(self, other: PageFlags) -> bool {
+        (self.0 & other.0) == other.0
+    }
+}
 
 /// Reasons `Pager` operations can fail.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

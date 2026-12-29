@@ -13097,9 +13097,9 @@ kernel_test_in!("memory", smoke_pluggable_heap_backend);
 
 fn smoke_pluggable_pager() -> TestResult {
     use crate::pager::{
-        current_pager_name, install_pager, NoopPager, Pager, PagerAuthority, PagerError, ZpoolPager,
+        current_pager_name, install_pager, NoopPager, PageFlags, Pager, PagerAuthority, PagerError,
+        ZpoolPager,
     };
-    use crate::reclaim::PageFlags;
     use crate::{alloc_frame_anywhere, free_frame, PhysAddr, PhysFrame};
     use narf_capabilities::{Cap, Grant};
 
