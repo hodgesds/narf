@@ -433,6 +433,113 @@ impl SoftirqHandoff {
     }
 }
 
+/// What `napi_complete_done` made of a poll that ended below its budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Completion {
+    /// Its return value: the driver may enable the interrupt of the instance. A driver
+    /// that enables it in any case, as some of Linux do, has the polls of the timer besides.
+    pub rearm: bool,
+    /// The instance is polled again this many nanoseconds from now, unless something
+    /// scheduled it before (`napi_watchdog`). 0: no timer.
+    pub timeout_ns: u64,
+}
+
+/// `napi->defer_hard_irqs_count` of a NAPI instance, and what completes its polls.
+#[derive(Debug, Default)]
+pub struct CompletionDeferral {
+    left: AtomicU32,
+}
+
+impl CompletionDeferral {
+    pub const fn new() -> Self {
+        Self {
+            left: AtomicU32::new(0),
+        }
+    }
+
+    /// `napi_complete_done` of the instance `napi_id`, on the CPU that polled it: the stack
+    /// gets what GRO holds, with a timer to come only what it holds for a jiffy, and
+    /// `napi_defer_hard_irqs` and `gro_flush_timeout` say how it goes on. `worked`: the
+    /// poll did something. A driver calls it without a lock that its transmit path takes.
+    pub fn complete(&self, napi_id: u32, worked: bool) -> Completion {
+        let settings = crate::netdev_genl::napi_deferral(napi_id);
+        let done = self.decide(settings, worked, crate::gro::gro_pending());
+        crate::gro::gro_flush_normal(done.timeout_ns != 0);
+        done
+    }
+
+    fn decide(
+        &self,
+        (defer_hard_irqs, gro_flush_timeout): (u32, u64),
+        worked: bool,
+        holds: bool,
+    ) -> Completion {
+        let mut done = Completion {
+            rearm: true,
+            timeout_ns: 0,
+        };
+        // Only the poll of the instance is here, so a load and a store do.
+        let mut left = self.left.load(Ordering::Relaxed);
+        if worked {
+            if holds {
+                done.timeout_ns = gro_flush_timeout;
+            }
+            left = defer_hard_irqs;
+        }
+        if left > 0 {
+            left -= 1;
+            done.timeout_ns = gro_flush_timeout;
+            done.rearm = gro_flush_timeout == 0;
+        }
+        self.left.store(left, Ordering::Relaxed);
+        done
+    }
+}
+
+#[cfg(any(test, feature = "kernel-test"))]
+mod completion_tests {
+    use super::{Completion, CompletionDeferral};
+    use crate::netdev_genl::{napi_add, napi_deferral, napi_del, set_napis_of};
+    use narf_kernel_test::{kernel_test_in, TestResult};
+
+    /// Linux `napi_complete_done`: after a poll that did something, `napi_defer_hard_irqs`
+    /// completions leave the interrupt off and set the timer to `gro_flush_timeout`. With
+    /// that timeout alone there is a timer when GRO holds something.
+    fn smoke_napi_completion_goes_by_the_settings() -> TestResult {
+        let done = |rearm, timeout_ns| Completion { rearm, timeout_ns };
+        let deferral = CompletionDeferral::new();
+        for (settings, worked, holds, want) in [
+            ((0, 0), true, true, done(true, 0)),
+            ((0, 500), true, true, done(true, 500)),
+            ((0, 500), true, false, done(true, 0)),
+            ((2, 0), true, true, done(true, 0)),
+            ((2, 500), true, false, done(false, 500)),
+            ((2, 500), false, false, done(false, 500)),
+            ((2, 500), false, false, done(true, 0)),
+        ] {
+            if deferral.decide(settings, worked, holds) != want {
+                return TestResult::Fail("a completion does not go by its settings");
+            }
+        }
+        const DEV: &str = "napidef0";
+        let id = napi_add(DEV);
+        set_napis_of(DEV, |napi| {
+            napi.defer_hard_irqs = 1;
+            napi.gro_flush_timeout = 700;
+        });
+        let polled = (deferral.complete(id, true), deferral.complete(id, false));
+        napi_del(id);
+        if polled != (done(false, 700), done(true, 0)) {
+            return TestResult::Fail("a completion does not go by the settings of its instance");
+        }
+        if napi_deferral(id) != (0, 0) {
+            return TestResult::Fail("an instance that is gone has settings");
+        }
+        TestResult::Pass
+    }
+    kernel_test_in!("net/napi", smoke_napi_completion_goes_by_the_settings);
+}
+
 /// What ended a [`softirq_run`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SoftirqEnd {

@@ -542,7 +542,6 @@ nobody is told of the device, and dropping it sends the one uevent and the one
 `RTM_NEWLINK` (`register_netdev` at the end of a probe). The bus holds one around every
 probe; a driver that registers later holds its own.
 
-
 `enable_zero_copy_tx_context` preserves an owned-frame device cookie alongside
 queue-local recycling. `Frame::tx_timing` carries an optional hardware timestamp
 cookie, PHC launch time and queue; `RxMeta::timestamp_ns` carries the hardware
@@ -1570,6 +1569,14 @@ with `None`, over the host, which `tx_queue_len`, `gro_flush_timeout` and
 (`ndo_change_carrier`) and `proto_down` for macvlan and VXLAN devices; another device
 says `EOPNOTSUPP`. `gro_flush_timeout`, `napi_defer_hard_irqs` and `threaded` are set for
 the device and for each of its NAPI instances, and a new instance begins with them.
+`napi::CompletionDeferral::complete` is `napi_complete_done`: it hands the stack what GRO
+holds of the CPU, says whether the driver may enable the interrupt, and after how long the
+instance is to be polled again without one. After a poll that did something,
+`napi_defer_hard_irqs` completions leave the interrupt off for `gro_flush_timeout`
+nanoseconds each; with the timeout alone there is one such poll while GRO holds a flow. A
+timer to come leaves in GRO what is held since this jiffy (`gro_flush_normal`). The
+Atlantic driver, which registers its instances, completes them so; as in Linux it enables
+the interrupt whatever the answer is, and the timer's polls come on top.
 RTM_SETLINK takes `IFLA_IFALIAS`, `IFLA_CARRIER` and `IFLA_PROTO_DOWN` through the same
 functions, and a link message has the alias.
 

@@ -26,7 +26,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use narf_lib::tcb_arena::TcbVec;
 
 use narf_lib::sync::IrqSafeSpinLock;
@@ -572,6 +572,9 @@ pub struct NapiInfo {
 }
 
 static NAPIS: IrqSafeSpinLock<TcbVec<NapiInfo>> = IrqSafeSpinLock::new(TcbVec::new());
+/// Whether an instance has a setting that `napi_complete_done` goes by. Without one a
+/// completion takes no lock.
+static DEFERRING: AtomicBool = AtomicBool::new(false);
 static NEXT_NAPI_ID: AtomicU32 = AtomicU32::new(MIN_NAPI_ID);
 
 /// `netif_napi_add` + `napi_hash_add` for a NAPI instance of `ifname`: its
@@ -603,7 +606,28 @@ pub fn napi_add(ifname: &str) -> u32 {
             irq_suspend_timeout: 0,
         },
     );
+    note_deferring(&napis);
     id
+}
+
+/// Call with the lock held after a change of [`NAPIS`].
+fn note_deferring(napis: &TcbVec<NapiInfo>) {
+    let any = napis
+        .iter()
+        .any(|napi| napi.defer_hard_irqs != 0 || napi.gro_flush_timeout != 0);
+    DEFERRING.store(any, Ordering::Release);
+}
+
+/// `napi_get_defer_hard_irqs` and `napi_get_gro_flush_timeout` of an instance.
+pub(crate) fn napi_deferral(napi_id: u32) -> (u32, u64) {
+    if !DEFERRING.load(Ordering::Acquire) {
+        return (0, 0);
+    }
+    let napis = NAPIS.lock();
+    let napi = napis.iter().find(|napi| napi.napi_id == napi_id);
+    napi.map_or((0, 0), |napi| {
+        (napi.defer_hard_irqs, napi.gro_flush_timeout)
+    })
 }
 
 /// Set what `/sys/class/net/<dev>/` has for all instances of the device `ifname`
@@ -615,6 +639,7 @@ pub(crate) fn set_napis_of(ifname: &str, set: impl Fn(&mut NapiInfo)) -> bool {
         set(napi);
         any = true;
     }
+    note_deferring(&napis);
     any
 }
 
@@ -788,6 +813,7 @@ fn napi_set(attrs: &[u8], net_ns_id: u64) -> Result<Vec<GenlReply>, i32> {
     if let Some(t) = gro {
         n.gro_flush_timeout = t;
     }
+    note_deferring(&g);
     Ok(Vec::new())
 }
 
