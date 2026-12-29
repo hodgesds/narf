@@ -3949,8 +3949,8 @@ pub fn mem_breakdown() -> MemBreakdown {
         total_kb,
         free_kb,
         reserved_kb: stats.reserved as u64 * 4,
-        cached_kb: used.file() * 4,
-        anon_kb: used.anon * 4,
+        cached_kb: used.cached() * 4,
+        anon_kb: (used.anon + used.swap_cache_only) * 4,
         slab_kb: used.slab * 4,
         heap_vmalloc_kb: narf_memory::slab::large_detail().vmalloc_frames as u64 * 4,
         kernel_stack_kb: used.kernel_stack * 4,
@@ -3986,7 +3986,7 @@ pub(crate) fn gen_meminfo() -> String {
     let _ = writeln!(s, "MemAvailable: {available:>10} kB");
     let _ = writeln!(s, "Buffers:      {:>10} kB", 0);
     let _ = writeln!(s, "Cached:       {:>10} kB", m.cached_kb);
-    let _ = writeln!(s, "SwapCached:   {:>10} kB", 0);
+    let _ = writeln!(s, "SwapCached:   {:>10} kB", used.swap_cached * 4);
     let lists = used.lists;
     let (anon, file) = (lists.inactive_anon * 4, lists.inactive_file * 4);
     let (active_anon, active_file) = (lists.active_anon * 4, lists.active_file * 4);
@@ -4009,7 +4009,7 @@ pub(crate) fn gen_meminfo() -> String {
     let _ = writeln!(s, "SwapFree:     {:>10} kB", swap_free * 4);
     let _ = writeln!(s, "Dirty:        {:>10} kB", used.dirty * 4);
     let _ = writeln!(s, "Writeback:    {:>10} kB", used.writeback * 4);
-    let _ = writeln!(s, "AnonPages:    {:>10} kB", m.anon_kb);
+    let _ = writeln!(s, "AnonPages:    {:>10} kB", used.anon * 4);
     let _ = writeln!(s, "Mapped:       {:>10} kB", used.mapped * 4);
     let _ = writeln!(s, "Shmem:        {:>10} kB", used.shmem * 4);
     let reclaimable_kb = (used.slab_reclaimable * 4).min(m.slab_kb);

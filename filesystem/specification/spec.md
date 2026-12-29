@@ -2572,8 +2572,9 @@ its first use, by a hit in the page cache (hits in a row on one folio are one) o
 accessed bit of an anonymous page in two passes of reclaim one after the other, until
 reclaim meets it while inactive ones are few (`inactive_is_low`), or in a pass for a
 memory cgroup. `memory.stat` and `memory.numa_stat` have the active and inactive ones of
-a cgroup and those below it (`MemcgOps::count_active`), and `file_mapped`, `file_dirty`
-and `file_writeback` (`MemcgOps::count_file_use`). Its locked pages are `unevictable`
+a cgroup and those below it (`MemcgOps::count_active`), and `file_mapped`, `file_dirty`,
+`file_writeback` and `swapcached` (`MemcgOps::count_file_use`). `anon` is without the pages
+that only the swap cache has. Its locked pages are `unevictable`
 there and on neither other list; they are counted when the file is read, if any page was
 locked in the last second. `hugetlb` is in `memory.numa_stat`
 alone, since there is no `memory_hugetlb_accounting`. `pgactivate`, `pgdeactivate` and
@@ -2604,7 +2605,8 @@ names: `allocstall_*`, `pgscan_*`, `pgsteal_*`, `zone_reclaim_*`, `slabs_scanned
 `compact_stall`, `compact_fail`, `compact_success` and `balloon_*`. `vm.drop_caches` tells the
 pages of files (1) from the kernel's caches (2). Further: `nr_vmscan_immediate_reclaim`,
 dirty pages of files that reclaim met; `swap_ra_hit`, pages read ahead from swap that
-reclaim then finds used (they are mapped at once, so no fault tells); `cow_ksm` and
+a fault then finds in the swap cache; `nr_swapcached`, all that are in it, which
+`nr_file_pages` counts too and `Cached` does not; `cow_ksm` and
 `pgreuse`; `pglazyfree` and `pglazyfreed`; `compact_migrate_scanned`,
 `compact_free_scanned` and `compact_isolated`; `unevictable_pgs_*` for pages of locked
 mappings, and for those of shared memory, which has no swap and so is never evictable;
