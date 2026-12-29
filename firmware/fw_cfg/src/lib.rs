@@ -50,6 +50,9 @@ use narf_arch::x86_64::io_port::{inb, outw};
 pub const SELECTOR_PORT: u16 = 0x510;
 /// x86_64 data port (8-bit read). Spec §2.
 pub const DATA_PORT: u16 = 0x511;
+/// Ports of the device, the DMA address register included (`fw_cfg_p_size`).
+#[cfg(target_arch = "x86_64")]
+const PORTS: u32 = 0x0C;
 
 /// aarch64 MMIO offset of the data register. Spec §3.1 / QEMU
 /// `hw/nvram/fw_cfg.c::fw_cfg_data_mem_ops`.
@@ -301,7 +304,18 @@ static PRESENT: IrqSafeSpinLock<Option<bool>> = IrqSafeSpinLock::new(None);
 pub fn register_initcalls() {
     use narf_init::{InitResult, Stage};
     narf_init::register(Stage::Subsys, "fw_cfg-probe", || {
+        // `fw_cfg_do_platform_probe`: the ports first, and no access to those
+        // of another device.
+        #[cfg(target_arch = "x86_64")]
+        let Ok(ports) = narf_memory::ioport::reserve(SELECTOR_PORT, PORTS, "fw_cfg_io") else {
+            *PRESENT.lock() = Some(false);
+            return InitResult::NotPresent;
+        };
         let p = is_present();
+        #[cfg(target_arch = "x86_64")]
+        if p {
+            ports.keep();
+        }
         *PRESENT.lock() = Some(p);
         if p {
             InitResult::Ok

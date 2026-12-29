@@ -261,7 +261,7 @@ kernel_test_in!("drivers/virtio/e2e", smoke_e2e_common_status_state_machine);
 /// sets queue_ready = 1. Verifies the fake recorded everything
 /// correctly before and after queue_ready.
 fn smoke_e2e_virtqueue0_init() -> TestResult {
-    use crate::queue::VirtqueueLayout;
+    use crate::queue::RingOffsets;
     let mut fake = FakeVirtioMmio::new(2, 1u64 << 32);
     // Verify the max queue size the device exposes.
     let qmax = fake.read(FakeVirtioMmio::QUEUE_NUM_MAX);
@@ -273,35 +273,28 @@ fn smoke_e2e_virtqueue0_init() -> TestResult {
     // A real physical address for the layout (we only check the
     // registers, not the memory).
     let base_phys: u64 = 0x0001_0000_0000; // arbitrary > 4 GiB to exercise high reg
-    let layout = match VirtqueueLayout::new(qsize, base_phys) {
-        Some(l) => l,
-        None => return TestResult::Fail("VirtqueueLayout::new returned None"),
+    let Some(offsets) = RingOffsets::new(qsize) else {
+        return TestResult::Fail("RingOffsets::new returned None");
     };
+    let desc_table = base_phys;
+    let avail_ring = base_phys + offsets.avail_ring;
+    let used_ring = base_phys + offsets.used_ring;
 
     // Select queue 0 and write the size.
     fake.write(FakeVirtioMmio::QUEUE_SEL, 0);
     fake.write(FakeVirtioMmio::QUEUE_NUM, qsize as u32);
 
     // Write desc table phys (split low/high).
-    fake.write(FakeVirtioMmio::QUEUE_DESC_LOW, layout.desc_table as u32);
-    fake.write(
-        FakeVirtioMmio::QUEUE_DESC_HIGH,
-        (layout.desc_table >> 32) as u32,
-    );
+    fake.write(FakeVirtioMmio::QUEUE_DESC_LOW, desc_table as u32);
+    fake.write(FakeVirtioMmio::QUEUE_DESC_HIGH, (desc_table >> 32) as u32);
 
     // Write avail ring phys.
-    fake.write(FakeVirtioMmio::QUEUE_DRIVER_LOW, layout.avail_ring as u32);
-    fake.write(
-        FakeVirtioMmio::QUEUE_DRIVER_HIGH,
-        (layout.avail_ring >> 32) as u32,
-    );
+    fake.write(FakeVirtioMmio::QUEUE_DRIVER_LOW, avail_ring as u32);
+    fake.write(FakeVirtioMmio::QUEUE_DRIVER_HIGH, (avail_ring >> 32) as u32);
 
     // Write used ring phys.
-    fake.write(FakeVirtioMmio::QUEUE_DEVICE_LOW, layout.used_ring as u32);
-    fake.write(
-        FakeVirtioMmio::QUEUE_DEVICE_HIGH,
-        (layout.used_ring >> 32) as u32,
-    );
+    fake.write(FakeVirtioMmio::QUEUE_DEVICE_LOW, used_ring as u32);
+    fake.write(FakeVirtioMmio::QUEUE_DEVICE_HIGH, (used_ring >> 32) as u32);
 
     // queue_ready = 1.
     fake.write(FakeVirtioMmio::QUEUE_READY, 1);
@@ -313,19 +306,19 @@ fn smoke_e2e_virtqueue0_init() -> TestResult {
     let desc_lo = fake.read(FakeVirtioMmio::QUEUE_DESC_LOW);
     let desc_hi = fake.read(FakeVirtioMmio::QUEUE_DESC_HIGH);
     let recorded_desc = (desc_hi as u64) << 32 | desc_lo as u64;
-    if recorded_desc != layout.desc_table {
+    if recorded_desc != desc_table {
         return TestResult::Fail("desc_table address not round-tripped through registers");
     }
     let avail_lo = fake.read(FakeVirtioMmio::QUEUE_DRIVER_LOW);
     let avail_hi = fake.read(FakeVirtioMmio::QUEUE_DRIVER_HIGH);
     let recorded_avail = (avail_hi as u64) << 32 | avail_lo as u64;
-    if recorded_avail != layout.avail_ring {
+    if recorded_avail != avail_ring {
         return TestResult::Fail("avail_ring address not round-tripped");
     }
     let used_lo = fake.read(FakeVirtioMmio::QUEUE_DEVICE_LOW);
     let used_hi = fake.read(FakeVirtioMmio::QUEUE_DEVICE_HIGH);
     let recorded_used = (used_hi as u64) << 32 | used_lo as u64;
-    if recorded_used != layout.used_ring {
+    if recorded_used != used_ring {
         return TestResult::Fail("used_ring address not round-tripped");
     }
     if fake.read(FakeVirtioMmio::QUEUE_READY) != 1 {

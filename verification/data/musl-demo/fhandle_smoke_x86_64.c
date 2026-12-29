@@ -5,9 +5,11 @@
 // File-handle smoke: name_to_handle_at + open_by_handle_at round-trip.
 // Encode a file into an opaque handle, then re-open it by handle and read
 // the contents back; also check the too-small-buffer EOVERFLOW path and
-// that a corrupted handle type is rejected with ESTALE. Issued raw (struct
-// + numbers defined locally) so it builds on older CI musl. Token
-// "fhandle-ok".
+// that a corrupted handle is rejected with ESTALE. A handle is looked up
+// on the filesystem of the mount descriptor, and AT_FDCWD is the one of the
+// working directory (fs/fhandle.c, get_path_anchor), so a handle of a file on
+// /dev/shm is not found from /. Issued raw (struct + numbers defined locally)
+// so it builds on older CI musl. Token "fhandle-ok".
 //
 // Build: see REGEN_fhandle_smoke.sh (musl-gcc, static-PIE).
 #define _GNU_SOURCE
@@ -35,7 +37,8 @@ struct fh {
 
 static void w(const char *m) { write(1, m, strlen(m)); }
 
-#define PATH "/dev/shm/fh_target"
+#define DIR "/dev/shm"
+#define PATH DIR "/fh_target"
 #define DATA "handle-data"
 
 int main(void) {
@@ -54,8 +57,10 @@ int main(void) {
     }
     if (h.handle_bytes == 0 || h.handle_bytes > sizeof h.f_handle) { w("fhandle-fail: bytes\n"); return 1; }
 
-    // Re-open by handle and read the data back.
-    int hfd = syscall(SYS_open_by_handle_at, (long)ATFD, &h, (long)O_RDONLY);
+    // Re-open by handle, on the filesystem that it is of, and read the data back.
+    int mfd = open(DIR, O_RDONLY | O_DIRECTORY);
+    if (mfd < 0) { w("fhandle-fail: mount\n"); return 1; }
+    int hfd = syscall(SYS_open_by_handle_at, (long)mfd, &h, (long)O_RDONLY);
     if (hfd < 0) { w("fhandle-fail: obh\n"); return 1; }
     char buf[64];
     ssize_t n = read(hfd, buf, sizeof buf);
@@ -63,6 +68,17 @@ int main(void) {
     if (n < (ssize_t)strlen(DATA) || memcmp(buf, DATA, strlen(DATA)) != 0) {
         w("fhandle-fail: content\n"); return 1;
     }
+
+    // AT_FDCWD is the filesystem of the working directory: the root is another
+    // one than /dev/shm.
+    if (chdir("/") != 0
+        || syscall(SYS_open_by_handle_at, (long)ATFD, &h, (long)O_RDONLY) != -1
+        || errno != ESTALE) {
+        w("fhandle-fail: other-fs\n"); return 1;
+    }
+    hfd = chdir(DIR) == 0 ? syscall(SYS_open_by_handle_at, (long)ATFD, &h, (long)O_RDONLY) : -1;
+    if (hfd < 0) { w("fhandle-fail: cwd\n"); return 1; }
+    close(hfd);
 
     // Too-small buffer reports EOVERFLOW and the required size.
     struct fh small;
@@ -73,14 +89,16 @@ int main(void) {
     }
     if (small.handle_bytes != h.handle_bytes) { w("fhandle-fail: overflow-size\n"); return 1; }
 
-    // A foreign/corrupt handle type is rejected with ESTALE.
+    // A corrupt handle is rejected with ESTALE. It names an inode number that is
+    // not there; shmem_fh_to_dentry (mm/shmem.c) does not look at the type.
     struct fh bad = h;
-    bad.handle_type ^= 0x1234;
-    if (syscall(SYS_open_by_handle_at, (long)ATFD, &bad, (long)O_RDONLY) != -1
+    bad.f_handle[7] ^= 0x5a;
+    if (syscall(SYS_open_by_handle_at, (long)mfd, &bad, (long)O_RDONLY) != -1
         || errno != ESTALE) {
         w("fhandle-fail: stale\n"); return 1;
     }
 
+    close(mfd);
     unlink(PATH);
     w("fhandle-ok\n");
     return 0;

@@ -117,7 +117,7 @@ where
     kobject_add_fallible_attr(kobj, name, || Err(FsError::PermissionDenied));
     kobj.store_attrs
         .lock()
-        .insert(name, Arc::new(applying(store)));
+        .insert(name, crate::published::store(applying(store)));
     kobj.modes.lock().insert(name, mode);
 }
 

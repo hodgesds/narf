@@ -39,6 +39,34 @@ Sound control/status/event slots, 9P and virtiofs request/reply pools, vsock
 payloads and virtio-IOMMU command tails use their owning buffer's CPU view
 for loads/stores. Descriptor addresses remain IOVAs; a field historically
 named `*_phys` is not evidence that it can be used as a CPU pointer.
+A split ring is described by `queue::VirtqueueLayout`, which only
+`VirtqueueLayout::new(capacity, &DmaBuffer)` builds: `desc_table()`,
+`avail_ring()` and `used_ring()` return a `DmaAddr` for the queue registers,
+and the CPU side is reached only through the buffer's own CPU mapping. No
+constructor accepts an address, so a ring cannot be written through its IOVA.
+Ring entries, indices and payload are ordered with `queue::virtio_{wmb,rmb,mb}`
+(`arch::barrier`), which are instructions on aarch64; the transports' notify
+write orders itself after every earlier store.
+A submitter that stops waiting calls `Virtqueue::abandon(head, buffer)`: the
+descriptors stay allocated and the queue keeps `buffer` until the device
+returns the chain, which `poll_used` then takes back without reporting it.
+`queue::settle_abandoned` frees what came back, outside the queue's lock, and
+says whether a staging buffer that requests share is free to be written.
+`queue::keepable` puts the buffer's count in shared memory, since whoever uses
+the queue next frees it. virtio-gpu waits for a late request before it writes
+its request buffer again; virtio-iommu gives every request a slot of its own, so
+mappings of several devices are made at once and no lock is held for a wait,
+except the domain's while its first requester is attached (`io/` spec §4). The
+PROBE request, whose answer is as long as the device's configuration says, has a
+slot too. The backend asks for the properties of an endpoint before it is
+attached and reports the ranges the endpoint reserves (`F_PROBE`). On aarch64 an
+endpoint without an MSI range of its own gets the ITS doorbell page mapped 1:1.
+`with_controller` of pmem, video, vsock and iommu runs its closure with nothing
+locked. The IOMMU's event queue always has buffers, and a task in MEMORY_MGR
+prints the DMA faults the device reports there, at most ten in five seconds.
+The network control queue and virtio-i2c take one request at a time
+with interrupts on. `DRIVER_OK` is the last step of a bring-up that can fail:
+after it the device may use queues that an error path would free.
 `snd_pci::play_buffer_pages(params, Arc<PageList>, offset, len)` maps retained
 PCM backing into the selected audio requester and holds the mapped view until
 completion or confirmed reset. It accepts one contiguous device segment; a

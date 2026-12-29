@@ -84,14 +84,17 @@ pub fn alloc_module_id() -> ModuleId {
 // must not depend on every caller remembering to claim — direct
 // `invoke_init` callers (tests, boot autoload) get correct
 // attribution from this alone.
+//
+// Both contexts move with the task: an export that sleeps comes back on any
+// CPU, and meanwhile the first one runs code that is not this module's. An
+// interrupt starts with neither.
 
 /// Module whose non-lifecycle callback is executing through a kernel call
 /// gate. Datapath exports use this owner id to keep opaque device handles from
 /// becoming ambient authority shared by every loaded module.
 const EXECUTION: Owner = Owner::Callback;
 
-// A stack that runs no module has 0.
-const _: () = assert!(KERNEL_MODULE_ID.0 == 0);
+const _: () = assert!(KERNEL_MODULE_ID.0 == 0, "no module means the kernel");
 
 /// Set the caller's module-init attribution context.
 pub fn set_init_context(id: ModuleId) {
@@ -112,7 +115,9 @@ pub fn current_init_id() -> ModuleId {
 }
 
 /// Replace the current callback owner and return the previous value so nested
-/// kernel-to-module calls can restore it exactly.
+/// kernel-to-module calls can restore it exactly. Datapath exports use this
+/// owner id to keep opaque device handles from becoming ambient authority
+/// shared by every loaded module.
 pub fn swap_execution_context(id: ModuleId) -> ModuleId {
     ModuleId(callback_state::swap_owner(EXECUTION, id.0))
 }

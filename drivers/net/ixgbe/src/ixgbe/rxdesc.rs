@@ -42,8 +42,7 @@
 //!   it (the RSS block itself is a separate stream item).
 //! - RSC coalescing counts (RSCCNT) are NOT surfaced: `gro_segs`
 //!   stays 0; the driver never enables RSC.
-
-use core::sync::atomic::{compiler_fence, Ordering};
+use narf_driver_macros::barrier::dma_rmb;
 
 /// Advanced RX descriptor status bits (write-back `status_error`,
 /// low 20 bits). Linux `ixgbe_type.h:2380-2400`.
@@ -154,7 +153,7 @@ impl AdvRxDescWb {
             return None;
         }
         // Pair hardware's DD write with the loads that follow it.
-        compiler_fence(Ordering::SeqCst);
+        dma_rmb();
         let lower = word(0);
         Some(Self {
             lo: lower as u32,

@@ -203,7 +203,12 @@ fn smoke_qcom_irq_gic_spi_mask_latches() -> TestResult {
     else {
         return TestResult::Skip("no free SPI dispatch slot");
     };
-    line.install("qcom-irq-mask-test", 1, handler);
+    line.install(narf_interrupts::IrqAction {
+        name: "qcom-irq-mask-test",
+        cookie: 1,
+        handler,
+        domain: narf_lib::id::DomainId::DRIVER_0,
+    });
     HITS.store(0, Ordering::Release);
     let was = narf_arch::interrupts_enabled();
     line.set_enabled(false);

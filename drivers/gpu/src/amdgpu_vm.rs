@@ -2615,7 +2615,7 @@ impl PageTable {
     /// # Safety
     /// `index` must be within the table's entry count.
     unsafe fn write_copy(&self, index: u64, value: u64, walked: bool) {
-        use core::sync::atomic::{compiler_fence, fence, Ordering};
+        use narf_arch::barrier::{dma_mb, dma_wmb};
         // SAFETY: physical memory is kernel-mapped at a fixed offset, and the
         // caller bounds `index` against the allocation.
         let entry = unsafe {
@@ -2632,7 +2632,7 @@ impl PageTable {
         // path does. On RX 6750 XT the GC walker read a fresh PTB's invalid
         // pattern after the CPU had written a valid PTE (CPG read fault,
         // PERMISSION_FAULTS valid|read, walk valid in RAM).
-        compiler_fence(Ordering::SeqCst);
+        dma_wmb();
         #[cfg(target_arch = "x86_64")]
         if narf_arch::x86_64::cache::caps().clflush {
             // SAFETY: `entry` is inside this table's direct-mapped frames.
@@ -2643,8 +2643,7 @@ impl PageTable {
         unsafe {
             narf_arch::aarch64::cache::clean_inval_to_poc(entry as usize, 8);
         }
-        fence(Ordering::SeqCst);
-        compiler_fence(Ordering::SeqCst);
+        dma_mb();
     }
 
     /// Read entry `index` from the CPU's copy.

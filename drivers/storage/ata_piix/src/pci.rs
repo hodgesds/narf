@@ -18,8 +18,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write as _;
 
-use narf_arch::x86_64::io_port::{inb, inl, inw, outb, outl, outw};
-use narf_bus::{BarKind, BusAddr, BusDevice, BusDeviceCap, ProbeError};
+use narf_bus::{Bar, BarKind, BusAddr, BusDevice, BusDeviceCap, PortClaim, PortRegion, ProbeError};
 use narf_capabilities::{Cap, Write};
 use narf_interrupts::shared_intx::{SharedLine, Trigger};
 use narf_interrupts::IrqStatus;
@@ -35,6 +34,9 @@ use crate::sff::{pause_ms, Io, Scr};
 const LEGACY: [(u16, u16, u8); 2] = [(0x1F0, 0x3F6, 14), (0x170, 0x376, 15)];
 /// Size of the SATA register window in BAR 5.
 const SIDPR_LEN: u64 = 16;
+/// Ports of a channel's command block, and of its bus master registers.
+const COMMAND_LEN: u32 = 8;
+const BUS_MASTER_LEN: u32 = 8;
 
 // ── register access ───────────────────────────────────────────────
 
@@ -69,69 +71,72 @@ impl Config for ConfigSpace {
 
 /// The index/data window onto the SATA registers, shared by both channels.
 struct Sidpr {
-    base: u16,
+    ports: PortRegion,
     lock: IrqSafeSpinLock<()>,
 }
 
 impl Sidpr {
     fn select(&self, port: u8, r: Scr) {
         // SAFETY: the port range is the function's BAR 5, which it owns.
-        unsafe { outl(self.base, u32::from(port) << 8 | r as u32) }
+        unsafe { self.ports.write32(0, u32::from(port) << 8 | r as u32) }
     }
     fn read(&self, port: u8, r: Scr) -> u32 {
         let _g = self.lock.lock();
         self.select(port, r);
         // SAFETY: as above.
-        unsafe { inl(self.base + 4) }
+        unsafe { self.ports.read32(4) }
     }
     fn write(&self, port: u8, r: Scr, v: u32) {
         let _g = self.lock.lock();
         self.select(port, r);
         // SAFETY: as above.
-        unsafe { outl(self.base + 4, v) }
+        unsafe { self.ports.write32(4, v) }
     }
 }
 
 /// One channel's I/O ports.
 struct Ports {
-    command: u16,
-    control: u16,
-    bus_master: Option<u16>,
+    command: PortRegion,
+    /// The one port of status and control.
+    control: PortRegion,
+    bus_master: Option<PortRegion>,
     /// The data register takes 32-bit accesses.
     wide: bool,
     sidpr: Option<(Arc<Sidpr>, u8)>,
+    /// The compatibility ranges, which no BAR of the function holds.
+    _legacy: Option<[PortClaim; 2]>,
 }
 
 // SAFETY argument for every port access below: the ranges come from the
-// function's BARs or are the compatibility ranges it decodes, and one
-// driver instance owns them.
+// function's BARs or are the compatibility ranges it decodes, and this
+// driver instance holds them.
 impl Io for Ports {
     fn read(&self, reg: u8) -> u8 {
         // SAFETY: see above.
-        unsafe { inb(self.command + u16::from(reg)) }
+        unsafe { self.command.read8(u16::from(reg)) }
     }
     fn write(&self, reg: u8, v: u8) {
         // SAFETY: see above.
-        unsafe { outb(self.command + u16::from(reg), v) }
+        unsafe { self.command.write8(u16::from(reg), v) }
     }
     fn alt_status(&self) -> u8 {
         // SAFETY: see above.
-        unsafe { inb(self.control) }
+        unsafe { self.control.read8(0) }
     }
     fn control(&self, v: u8) {
         // SAFETY: see above.
-        unsafe { outb(self.control, v) }
+        unsafe { self.control.write8(0, v) }
     }
     fn data_in(&self, buf: &mut [u8]) {
         let wide = if self.wide { buf.len() & !3 } else { 0 };
         let (a, b) = buf.split_at_mut(wide);
         for c in a.chunks_exact_mut(4) {
             // SAFETY: see above.
-            c.copy_from_slice(&unsafe { inl(self.command) }.to_le_bytes());
+            c.copy_from_slice(&unsafe { self.command.read32(0) }.to_le_bytes());
         }
         for c in b.chunks_exact_mut(2) {
             // SAFETY: see above.
-            c.copy_from_slice(&unsafe { inw(self.command) }.to_le_bytes());
+            c.copy_from_slice(&unsafe { self.command.read16(0) }.to_le_bytes());
         }
     }
     fn data_out(&self, buf: &[u8]) {
@@ -139,11 +144,14 @@ impl Io for Ports {
         let (a, b) = buf.split_at(wide);
         for c in a.chunks_exact(4) {
             // SAFETY: see above.
-            unsafe { outl(self.command, u32::from_le_bytes([c[0], c[1], c[2], c[3]])) };
+            unsafe {
+                self.command
+                    .write32(0, u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            };
         }
         for c in b.chunks_exact(2) {
             // SAFETY: see above.
-            unsafe { outw(self.command, u16::from_le_bytes([c[0], c[1]])) };
+            unsafe { self.command.write16(0, u16::from_le_bytes([c[0], c[1]])) };
         }
     }
 
@@ -152,28 +160,28 @@ impl Io for Ports {
     }
     fn dma_command(&self) -> u8 {
         // SAFETY: see above.
-        self.bus_master.map_or(0, |b| unsafe { inb(b) })
+        self.bus_master.map_or(0, |b| unsafe { b.read8(0) })
     }
     fn set_dma_command(&self, v: u8) {
         if let Some(b) = self.bus_master {
             // SAFETY: see above.
-            unsafe { outb(b, v) }
+            unsafe { b.write8(0, v) }
         }
     }
     fn dma_status(&self) -> u8 {
         // SAFETY: see above.
-        self.bus_master.map_or(0, |b| unsafe { inb(b + 2) })
+        self.bus_master.map_or(0, |b| unsafe { b.read8(2) })
     }
     fn set_dma_status(&self, v: u8) {
         if let Some(b) = self.bus_master {
             // SAFETY: see above.
-            unsafe { outb(b + 2, v) }
+            unsafe { b.write8(2, v) }
         }
     }
     fn set_prd(&self, table: u32) {
         if let Some(b) = self.bus_master {
             // SAFETY: see above.
-            unsafe { outl(b + 4, table) }
+            unsafe { b.write32(4, table) }
         }
     }
 
@@ -188,12 +196,30 @@ impl Io for Ports {
     }
 }
 
-/// I/O BAR `idx`: base and size.
-fn io_bar(device: &BusDevice, idx: u8) -> Option<(u16, u64)> {
+/// I/O BAR `idx`, if it has an address. It is not held yet: the BARs of a
+/// channel in compatibility mode mean nothing.
+fn io_bar(device: &BusDevice, idx: u8) -> Option<Bar> {
     // SAFETY: probe owns the function, which is idle.
     let b = unsafe { narf_bus::read_bar(device, idx) }.ok()?;
-    let base = u16::try_from(b.phys.raw()).ok()?;
-    (b.kind == BarKind::Io && base != 0).then_some((base, b.size))
+    (b.kind == BarKind::Io && b.phys.raw() != 0).then_some(b)
+}
+
+/// The command and the control block of a channel in native mode. The one
+/// port of the control block that counts is at offset 2.
+fn native_ports(device: &BusDevice, command: &Bar, control: &Bar) -> Option<[PortRegion; 2]> {
+    let command = narf_bus::hold_io_bar(device, command).ok()?;
+    let control = narf_bus::hold_io_bar(device, control).ok()?;
+    Some([command.subregion(0, COMMAND_LEN)?, control.subregion(2, 1)?])
+}
+
+/// The ranges of a channel in compatibility mode, which the first driver that
+/// asks has for itself.
+fn legacy_ports(channel: usize) -> Option<[PortClaim; 2]> {
+    let (command, control, _) = LEGACY[channel];
+    Some([
+        narf_bus::claim_ports(command, COMMAND_LEN, "ata_piix").ok()?,
+        narf_bus::claim_ports(control, 1, "ata_piix").ok()?,
+    ])
 }
 
 // ── the function ──────────────────────────────────────────────────
@@ -241,6 +267,16 @@ fn isr(cookie: u64) -> IrqStatus {
     }
 }
 
+/// The handler for `c`, keeping a reference to it for good.
+fn irq_action(c: &Arc<Controller>) -> narf_interrupts::IrqAction {
+    narf_interrupts::IrqAction {
+        name: "ata_piix",
+        cookie: Arc::into_raw(Arc::clone(c)) as u64,
+        handler: isr,
+        domain: narf_lib::id::DomainId::DRIVER_1,
+    }
+}
+
 /// Take the ISA interrupts of the channels in compatibility mode, which may
 /// be shared like any other.
 fn request_isa(c: &Arc<Controller>) -> bool {
@@ -251,8 +287,7 @@ fn request_isa(c: &Arc<Controller>) -> bool {
         let Ok(line) = (unsafe { SharedLine::get_gsi(gsi, trigger) }) else {
             return false;
         };
-        let cookie = Arc::into_raw(Arc::clone(c)) as u64;
-        let taken = line.request_irq("ata_piix", cookie, isr).is_ok();
+        let taken = line.request_irq(irq_action(c)).is_ok();
         // The controller stays for good, and so does its handler.
         core::mem::forget(line);
         taken
@@ -283,8 +318,7 @@ fn isa_gsi(irq: u8) -> (u32, Trigger) {
 
 fn request_intx(c: &Arc<Controller>) -> bool {
     let f = &c.function;
-    let cookie = Arc::into_raw(Arc::clone(c)) as u64;
-    match Intx::request(&f.cap, &f.device, "ata_piix", cookie, isr) {
+    match Intx::request(&f.cap, &f.device, irq_action(c)) {
         Some(line) => {
             core::mem::forget(line);
             true
@@ -346,12 +380,12 @@ fn sidpr(device: &BusDevice, model: Model, map: &[Slot; 4]) -> Option<Arc<Sidpr>
     if !model.has_sidpr() || db_p70 || map.contains(&Slot::Ide) {
         return None;
     }
-    let (base, len) = io_bar(device, 5)?;
-    if len != SIDPR_LEN {
+    let bar = io_bar(device, 5)?;
+    if bar.size != SIDPR_LEN {
         return None;
     }
     let s = Sidpr {
-        base,
+        ports: narf_bus::hold_io_bar(device, &bar).ok()?,
         lock: IrqSafeSpinLock::new(()),
     };
     // It does not work everywhere: try it by turning link power management
@@ -425,31 +459,39 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
     let legacy_irq = id.class >> 8 == 0x0101 && !(native(0) && native(1));
     let info = chip::channels(model, map);
     let host = Arc::new(Host::new(Box::new(cfg), iocfg, dma.clone()));
+    let bus_master = bars[4]
+        .as_ref()
+        .and_then(|bar| narf_bus::hold_io_bar(device, bar).ok());
     let mut channels = Vec::new();
     for c in 0..2usize {
-        let ranges = if id.class >> 8 == 0x0101 && !native(c) {
-            Some((LEGACY[c].0, LEGACY[c].1))
-        } else {
-            // The control block's status sits at offset 2.
-            match (bars[2 * c], bars[2 * c + 1]) {
-                (Some((command, _)), Some((control, _))) => Some((command, control + 2)),
-                _ => None,
-            }
-        };
-        let Some((command, control)) = ranges else {
+        let legacy = id.class >> 8 == 0x0101 && !native(c);
+        if !legacy && (bars[2 * c].is_none() || bars[2 * c + 1].is_none()) {
             continue;
-        };
+        }
         // The firmware switches off channels that are not wired.
         let enable = if c == 0 { 0x40 } else { 0x42 };
         if !info[c].model.is_sata() && host.cfg.read16(enable) & 0x8000 == 0 {
             continue;
         }
+        let claims = if legacy { legacy_ports(c) } else { None };
+        let ranges = match (&claims, &bars[2 * c], &bars[2 * c + 1]) {
+            (Some([command, control]), _, _) => Some([command.region(), control.region()]),
+            (None, Some(command), Some(control)) if !legacy => {
+                native_ports(device, command, control)
+            }
+            _ => None,
+        };
+        // Another driver has the ports, and the bus said which one.
+        let Some([command, control]) = ranges else {
+            continue;
+        };
         let ports = Ports {
             command,
             control,
-            bus_master: bars[4].map(|(b, _)| b + 8 * c as u16),
+            bus_master: bus_master.and_then(|b| b.subregion(8 * c as u16, BUS_MASTER_LEN)),
             wide: !model.pio16_only(),
             sidpr: window.clone().map(|w| (w, c as u8)),
+            _legacy: claims,
         };
         let cable = chip::cable(
             info[c].model,
@@ -462,7 +504,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
             c as u8,
             info[c],
             cable,
-            bars[4].is_some(),
+            bus_master.is_some(),
             Box::new(ports),
         )
         .map_err(|_| ProbeError::NoMemory)?;
@@ -476,7 +518,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
         saved: IrqSafeSpinLock::new(None),
     });
     // Without a bus master every command runs with interrupts masked.
-    let routed = if bars[4].is_none() {
+    let routed = if bus_master.is_none() {
         false
     } else if legacy_irq {
         request_isa(&c)

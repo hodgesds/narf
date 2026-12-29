@@ -93,7 +93,7 @@ pub(super) fn fake_cid_controller_with(vector: Option<u8>) -> Option<FakeCidCtrl
     // SAFETY: the fake BAR is a live 8 KiB coherent page; doorbell
     // offsets (0x1000+) land inside it. Mirrors `tests_dsm`.
     let bar_region = MmioRegion {
-        phys: narf_memory::PhysAddr::new(bar.dma_addr().raw()),
+        phys: bar.phys_addr(),
         virt: bar.cpu_ptr::<u8>() as u64,
         len: bar.len() as u64,
         kind: BarKind::Mmio32 {

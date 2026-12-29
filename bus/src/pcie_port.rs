@@ -400,7 +400,14 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), Pro
         let mut msi =
             crate::msi::enable_msi(&cap, &device, 1).map_err(|_| ProbeError::NotForThisDriver)?;
         let vector = narf_interrupts::vector::alloc().map_err(|_| ProbeError::NoMemory)?;
-        narf_interrupts::dispatch::install_handler_named(vector, "pcieport", 0, port_isr);
+        // FRAME: the port services are the bus core's own state.
+        narf_interrupts::IrqAction {
+            name: "pcieport",
+            cookie: 0,
+            handler: port_isr,
+            domain: narf_lib::id::DomainId::FRAME,
+        }
+        .install(vector);
         // Linux `pcie_port_enable_irq_vec`: `pci_alloc_irq_vectors` with no
         // affinity, so the interrupt core places the vector.
         // SAFETY: probe owns this function's config space; handler is

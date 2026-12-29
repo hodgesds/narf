@@ -31,8 +31,6 @@
 //! Invoke>` since it's a state-changing trigger, not a config-space
 //! mutation.
 
-use core::sync::atomic::{compiler_fence, Ordering};
-
 use narf_capabilities::{Cap, CapError, CapOp, Read, Write};
 use narf_memory::PhysAddr;
 
@@ -1011,54 +1009,44 @@ fn pcie_cfg_phys(device: &BusDevice) -> Result<PhysAddr, PcieCapError> {
 
 #[inline]
 unsafe fn cfg_read16(cfg: PhysAddr, off: u64) -> u16 {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: caller asserts the slot is readable + 2-byte aligned.
-    let v = unsafe {
+    unsafe {
         match crate::ecam::ptr_for(cfg, off) {
-            Some(p) => core::ptr::read_volatile(p as *const u16),
+            Some(p) => narf_arch::mmio::read16(p as u64),
             None => u16::MAX,
         }
-    };
-    compiler_fence(Ordering::SeqCst);
-    v
+    }
 }
 
 #[inline]
 unsafe fn cfg_read32(cfg: PhysAddr, off: u64) -> u32 {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: caller asserts the slot is readable + 4-byte aligned.
-    let v = unsafe {
+    unsafe {
         match crate::ecam::ptr_for(cfg, off) {
-            Some(p) => core::ptr::read_volatile(p as *const u32),
+            Some(p) => narf_arch::mmio::read32(p as u64),
             None => u32::MAX,
         }
-    };
-    compiler_fence(Ordering::SeqCst);
-    v
+    }
 }
 
 #[inline]
 unsafe fn cfg_write32(cfg: PhysAddr, off: u64, value: u32) {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: caller asserts the slot is writable + aligned.
     unsafe {
         if let Some(p) = crate::ecam::ptr_for(cfg, off) {
-            core::ptr::write_volatile(p as *mut u32, value);
+            narf_arch::mmio::write32(p as u64, value);
         };
     }
-    compiler_fence(Ordering::SeqCst);
 }
 
 #[inline]
 unsafe fn cfg_write16(cfg: PhysAddr, off: u64, value: u16) {
-    compiler_fence(Ordering::SeqCst);
     // SAFETY: caller asserts the slot is writable + aligned.
     unsafe {
         if let Some(p) = crate::ecam::ptr_for(cfg, off) {
-            core::ptr::write_volatile(p as *mut u16, value);
+            narf_arch::mmio::write16(p as u64, value);
         };
     }
-    compiler_fence(Ordering::SeqCst);
 }
 
 #[cfg(any(test, feature = "kernel-test"))]
