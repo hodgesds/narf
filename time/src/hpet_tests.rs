@@ -110,6 +110,14 @@ fn hpet_msi_oneshot_replaces_legacy_periodic_route() -> TestResult {
         {
             return TestResult::Fail("IOAPIC fallback retained MSI or selected the wrong GSI");
         }
+        // A legacy ISA pin is edge-triggered: the PIT drives pin 2 as well.
+        // SAFETY: as above.
+        unsafe { h.arm_oneshot_comparator(0, 2, deadline) };
+        if regs[config] & TN_INT_TYPE_CNF != 0
+            || regs[config] & TN_INT_ROUTE_CNF_MASK != 2 << TN_INT_ROUTE_CNF_SHIFT
+        {
+            return TestResult::Fail("a legacy pin was programmed level-triggered");
+        }
     }
     TestResult::Pass
 }
