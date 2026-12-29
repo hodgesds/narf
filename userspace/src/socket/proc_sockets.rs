@@ -93,6 +93,13 @@ pub(super) fn raw_sockets_in(
     sockets_in(AF_INET, namespace, Some(SOCK_RAW), Some(protocol))
 }
 
+pub(super) fn raw6_sockets_in(
+    namespace: u64,
+    protocol: u32,
+) -> impl Iterator<Item = Arc<SocketFile>> {
+    sockets_in(AF_INET6, namespace, Some(SOCK_RAW), Some(protocol))
+}
+
 /// TCP endpoints implemented by local rings rather than the network stack.
 /// Wired listeners/connections already appear in the stack's snapshot; a
 /// bound-only socket has not entered the TCP hash tables and is omitted too.

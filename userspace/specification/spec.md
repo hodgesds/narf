@@ -5233,7 +5233,8 @@ A raw IPv4 socket with `IP_ROUTER_ALERT` gets those of its own protocol so
 `IP_RETOPTS` those to set for an answer; if there can be none, it sets `MSG_CTRUNC`
 (`ip_cmsg_recv_retopts`). An error about an IPv4 datagram, which the socket asks for
 with `IP_RECVERR`, is an `IPV6_RECVERR` message with v4-mapped addresses
-(`ipv6_recv_error`). A raw IPv6 socket carries no IPv4 (`EADDRNOTAVAIL` from
+(`ipv6_recv_error`). A raw IPv6 socket gets what is behind all
+headers of the packets of its protocol (`raw6_local_deliver`). A raw IPv6 socket carries no IPv4 (`EADDRNOTAVAIL` from
 `bind`).
 
 `IPV6_ADDRFORM` with AF_INET makes a TCP or UDP socket that is connected to a

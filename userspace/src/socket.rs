@@ -2933,6 +2933,9 @@ impl SocketFile {
                 inbox: VecDeque::new(),
             }
         } else if domain == AF_INET6 && kind == SOCK_RAW {
+            if let Ok(protocol) = u8::try_from(protocol) {
+                narf_net::ipv6::raw6::install_rx_hook(protocol, inet6_raw::deliver);
+            }
             let icmp6_sock_id = if protocol == IPPROTO_ICMPV6 {
                 Some(narf_net::ipv6::icmp6_sock::open_in(net_ns_id, 0))
             } else {
@@ -6313,7 +6316,8 @@ impl SocketFile {
             SocketState::UnixDgram { .. }
             | SocketState::InetDgram { .. }
             | SocketState::Inet6Dgram { .. }
-            | SocketState::InetRaw { .. } => Arm::Dgram,
+            | SocketState::InetRaw { .. }
+            | SocketState::Inet6Raw { .. } => Arm::Dgram,
             // `unix_dgram_sendmsg` needs neither a name nor a peer.
             SocketState::Fresh if self.is_unix_dgram() => Arm::Dgram,
             SocketState::UnixListener { .. }
@@ -12025,6 +12029,22 @@ impl SocketFile {
                         buf[..n].copy_from_slice(&pkt.payload[..n]);
                         let peer =
                             make_sockaddr_in6_scoped(pkt.peer_addr, pkt.peer_port, pkt.scope_id);
+                        if inbox.is_empty() {
+                            self.dgram_readiness.set(0, narf_filesystem::POLL_IN);
+                        }
+                        self.stash_inet6_recv_ancillary(Inet6RecvAncillary {
+                            destination: pkt.destination,
+                            dport: pkt.dport,
+                            ifindex: pkt.ifindex,
+                            hop_limit: pkt.hop_limit,
+                            traffic_class: pkt.traffic_class,
+                            flow_label: pkt.flow_label,
+                            gso_size: 0,
+                            tstamp_ns: pkt.tstamp_ns,
+                            hwtstamp_ns: pkt.hwtstamp_ns,
+                            pkt_len: pkt.pkt_len,
+                            inet4: None,
+                        });
                         return SocketOpResult::Received {
                             n,
                             peer: Some(peer),
