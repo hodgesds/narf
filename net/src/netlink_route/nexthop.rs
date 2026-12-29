@@ -15,8 +15,8 @@ use narf_lib::tcb_arena::{TcbArc, TcbString};
 use super::rule::Attrs;
 use super::{
     dump, frame_message, next_hop, push_rtattr, MutationAuthority, NlMsgHdr, AF_INET, AF_INET6,
-    EINVAL, ENOENT, EOPNOTSUPP, EPERM, NLMSG_HDRLEN, NLM_F_CREATE, NLM_F_REPLACE, RTM_DELNEXTHOP,
-    RTM_NEWNEXTHOP, RTM_NEWNEXTHOPBUCKET,
+    EINVAL, ENETUNREACH, ENOENT, EOPNOTSUPP, EPERM, NLMSG_HDRLEN, NLM_F_CREATE, NLM_F_REPLACE,
+    RTM_DELNEXTHOP, RTM_NEWNEXTHOP, RTM_NEWNEXTHOPBUCKET,
 };
 use crate::ipv4::Ipv4Addr;
 use crate::nexthop::resilient::{self, Bucket, Table};
@@ -551,6 +551,10 @@ fn with_device(
                 Some(Gateway::V4(ip)) => Some(ip.0),
                 _ => None,
             };
+            if gateway.is_some_and(crate::route::via6::is_number) {
+                *msg = Some("Nexthop has invalid gateway");
+                return Err(ENETUNREACH);
+            }
             let universe = Scope::Universe;
             next_hop::check4(net_ns_id, TABLE_MAIN, universe, gateway, oif, onlink, msg)?
         }

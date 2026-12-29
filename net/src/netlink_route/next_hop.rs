@@ -94,8 +94,10 @@ pub(super) fn gateway4(
             }
         },
     };
-    if via6::router_of(net_ns_id, ip).is_some() {
-        // No host has this address.
+    if via6::is_number(ip) {
+        if !adds {
+            return Err(ESRCH);
+        }
         *msg = Some("Nexthop has invalid gateway");
         return Err(ENETUNREACH);
     }
@@ -107,6 +109,7 @@ pub(super) fn gateway4(
 pub(super) fn push_gateway4(body: &mut Vec<u8>, net_ns_id: u64, gateway: [u8; 4]) {
     match via6::router_of(net_ns_id, gateway) {
         Some(router) => push_via(body, &router),
+        None if via6::is_number(gateway) => {}
         None => push_rtattr(body, RTA_GATEWAY, &gateway),
     }
 }

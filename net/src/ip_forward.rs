@@ -668,7 +668,8 @@ fn maybe_send_redirect(
     if !sysctl::device_send_redirects(&egress.name) {
         return;
     }
-    if !same_link(&egress.name, src.0, nexthop.0) {
+    // A router with an IPv6 address has no address that the message could name.
+    if route::via6::is_number(nexthop.0) || !same_link(&egress.name, src.0, nexthop.0) {
         return;
     }
     if about.is_some_and(|ct| crate::netfilter::nat::may_translate(net_ns_id, ct)) {

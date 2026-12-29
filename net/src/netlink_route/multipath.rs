@@ -14,6 +14,7 @@ use super::{
     EOPNOTSUPP, EPERM, ESRCH, MAX_CONFIGURED, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RTA_GATEWAY,
 };
 use crate::ipv4::Ipv4Addr;
+use crate::route::via6::{is_number, router_of};
 use crate::route::{refusal, Hop, HopMatch, Scope};
 
 pub(super) const RTA_MULTIPATH: u16 = 9;
@@ -368,12 +369,12 @@ pub(super) fn push4(body: &mut Vec<u8>, net_ns_id: u64, hops: &[Hop]) {
             }
         }
         let gateway = hop.gateway.as_ref();
-        let via = gateway.and_then(|ip| crate::route::via6::router_of(net_ns_id, ip.0));
+        let via = gateway.and_then(|ip| router_of(net_ns_id, ip.0));
         Shown {
             flags,
             weight: hop.weight,
             ifindex: crate::iface::ifindex_of(&hop.iface).unwrap_or(0),
-            gateway: gateway.filter(|_| via.is_none()).map(|ip| &ip.0[..]),
+            gateway: gateway.filter(|ip| !is_number(ip.0)).map(|ip| &ip.0[..]),
             via,
         }
     });

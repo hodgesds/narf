@@ -5783,6 +5783,9 @@ pub fn is_broadcast_in(net_ns_id: u64, ip: [u8; 4]) -> bool {
 pub fn set_gateway(iface_name: &str, gateway: [u8; 4]) {
     use crate::ipv4::Ipv4Addr;
     use crate::route::{Ipv4Net, Route, Scope, TABLE_MAIN};
+    if crate::route::via6::is_number(gateway) {
+        return;
+    }
     crate::route::route_add(Route {
         net_ns_id: lookup(iface_name).map_or(0, |iface| iface.net_ns_id),
         dst: Ipv4Net {

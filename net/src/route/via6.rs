@@ -7,8 +7,9 @@
 //!
 //! Whoever sends an IPv4 packet has its next hop as an IPv4 address, from the route down
 //! to the neighbour. A router with an IPv6 address has a number in the place of one:
-//! 255.0.0.1 and up, addresses that no host has. The neighbour tables turn it into the
-//! router again (`ip_neigh_for_gw`), and so do the messages that show a route.
+//! 255.0.0.1 and up, reserved addresses that are neither a gateway nor on a link here
+//! ([`is_number`]). The neighbour tables turn it into the router again
+//! (`ip_neigh_for_gw`), and so do the messages that show a route.
 //!
 //! Each namespace gives its own numbers, one for each router. When there are many, those
 //! that no route and no next hop object has any more are taken back.
@@ -111,6 +112,12 @@ fn number(ip: [u8; 4]) -> Option<u32> {
     (first == FIRST && ip != Ipv4Addr::BROADCAST.0).then(|| u32::from_be_bytes([0, b, c, d]))
 }
 
+/// Whether `ip` is one of the addresses that stand for routers, in use or not. No
+/// request names one as a gateway, and no packet goes to one on a link.
+pub(crate) fn is_number(ip: [u8; 4]) -> bool {
+    number(ip).is_some_and(|number| number != 0)
+}
+
 /// The numbers that routes and objects of namespace `net_ns_id` have, in their order.
 fn used_in(net_ns_id: u64) -> Vec<u32> {
     let mut used: Vec<u32> = Vec::new();
@@ -167,11 +174,19 @@ pub(crate) fn router_of(net_ns_id: u64, ip: [u8; 4]) -> Option<[u8; 16]> {
     routers.by_number.get(&number).copied()
 }
 
-/// [`router_of`] for a next hop out of the device `iface`.
-pub(crate) fn router_on(iface: &str, ip: [u8; 4]) -> Option<(u64, [u8; 16])> {
-    number(ip)?;
+/// The hardware address of the router on the device `iface` that `ip` stands for.
+pub(crate) fn hardware_address(iface: &str, ip: [u8; 4]) -> Option<[u8; 6]> {
     let net_ns_id = crate::iface::net_ns_of(iface)?;
-    router_of(net_ns_id, ip).map(|router| (net_ns_id, router))
+    let router = router_of(net_ns_id, ip)?;
+    ndp::neigh_lookup_in(net_ns_id, iface, &router)
+}
+
+/// The router that `ip` stands for, and the address to ask for it from out of the device
+/// `iface`. `None` if there is none, or no route leads to the router any more.
+pub(crate) fn to_ask(net_ns_id: u64, iface: &str, ip: [u8; 4]) -> Option<([u8; 16], [u8; 16])> {
+    let router = router_of(net_ns_id, ip)?;
+    let source = crate::ipv6::addrs::pick_source_in(net_ns_id, iface, &router)?;
+    Some((router, source))
 }
 
 /// The state of `router` as a neighbour.

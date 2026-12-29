@@ -630,8 +630,38 @@ fn an_ipv4_route_has_an_ipv6_router() -> TestResult {
         if mac() != Some(MAC) {
             return Err("packets do not go to the IPv6 router");
         }
+        // What stands for the router is no address to anybody else.
+        let named = route(&[(RTA_GATEWAY, &next_hop), (RTA_OIF, &oif)]);
+        let object = body(
+            AF_INET,
+            true,
+            5,
+            &[(NHA_OIF, &oif), (NHA_GATEWAY, &next_hop)],
+        );
+        let refused = [
+            new(NET, &named),
+            add(NET, CREATE, &object),
+            request_in(NET, RTM_DELROUTE, 0, &named),
+        ];
+        if refused != [-ENETUNREACH, -ENETUNREACH, -ESRCH] {
+            return Err("a request names an IPv6 router by an IPv4 address");
+        }
+        let direct = Flow4 {
+            oif: Some(DEVS[0]),
+            ..Flow4::to(NET, Ipv4Addr(next_hop))
+        };
+        if crate::route::route_output(&direct).is_ok() {
+            return Err("a packet to a reserved address goes to an IPv6 router");
+        }
+        let table = crate::route::snapshot_in(NET);
+        if table.iter().any(|route| route.gateway[0] == 255) {
+            return Err("/proc/net/route has an IPv4 address for an IPv6 router");
+        }
         if request_in(NET, RTM_DELROUTE, 0, &single) != 0 || way(1).is_some() {
             return Err("a route was not deleted by its IPv6 router");
+        }
+        if crate::arp_cache::lookup(&dev, [255, 0, 1, 0]).is_some() {
+            return Err("a router that nobody named has an address");
         }
 
         // Next hops of both families.

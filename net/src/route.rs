@@ -968,7 +968,7 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<RouteSnapshot> {
         }
         // `fib_route_seq_show`: an IPv6 one is not shown.
         let gateway = gateway.map(|g| g.0);
-        let gateway = gateway.filter(|ip| via6::router_of(net_ns_id, *ip).is_none());
+        let gateway = gateway.filter(|ip| !via6::is_number(*ip));
         let gateway = gateway.unwrap_or([0u8; 4]);
         let mask = u32::to_be_bytes(prefix_to_mask(r.dst.prefix_len));
         out.push(RouteSnapshot {
@@ -1166,7 +1166,14 @@ pub fn only_through_gateway_in(net_ns_id: u64, dst: Ipv4Addr, sent: &SocketFlow)
 /// sourced from the device's first address (`inet_select_addr(dev_out, 0,
 /// RT_SCOPE_LINK)`).
 pub(crate) fn route_output(flow: &Flow4<'_>) -> Result<RouteResult, NoRoute> {
-    match (fib_lookup(flow), flow.oif) {
+    let found = fib_lookup(flow);
+    let own = |alias: &FibAlias| alias.route.scope == Scope::Host;
+    let direct = |alias: &FibAlias| alias.route.gateway.is_none() && !own(alias);
+    if via6::is_number(flow.dst.0) && found.as_ref().map_or(flow.oif.is_some(), direct) {
+        // On a link it would be taken for the router that it stands for.
+        return Err(Some(narf_lib::errno::ENETUNREACH as i32));
+    }
+    match (found, flow.oif) {
         (Ok(FibAlias { route, .. }), _) => {
             let nexthop = route.gateway.unwrap_or(flow.dst);
             let src = choose_src(&route, nexthop);
@@ -1357,7 +1364,7 @@ fn choose_src(route: &Route, nexthop: Ipv4Addr) -> Ipv4Addr {
     }
 
     let src = iface_src_for(&route.iface, nexthop);
-    if src != Ipv4Addr::UNSPECIFIED || via6::router_of(route.net_ns_id, nexthop.0).is_none() {
+    if src != Ipv4Addr::UNSPECIFIED || !via6::is_number(nexthop.0) {
         return src;
     }
     // `inet_select_addr`: the link to a router with an IPv6 address may have no IPv4

@@ -259,6 +259,9 @@ pub fn ipv4_send(
     } else {
         binding.gateway.ok_or(SendError::ArpTimeout)?
     };
+    if nexthop_ip == dst && crate::route::via6::is_number(dst.0) {
+        return Err(SendError::ArpTimeout);
+    }
 
     // Broadcast maps directly; anything else is filled in by the neighbour.
     let broadcast = dst == Ipv4Addr::BROADCAST || nexthop_ip == Ipv4Addr::BROADCAST;
