@@ -6635,6 +6635,8 @@ kernel_test_in!(
 /// its task in another cgroup charges that one.
 #[cfg(feature = "cgroup-memory")]
 fn smoke_memcg_objects_are_charged_by_bytes() -> TestResult {
+    use alloc::vec::Vec;
+
     use narf_memory::kmem::{charge_first, KernelItem, BATCH};
     use narf_memory::{KernelCharge, PAGE_SIZE};
 
@@ -6818,6 +6820,8 @@ kernel_test_in!(
 /// that has them made. Reclaim in that cgroup takes the names that nobody uses.
 #[cfg(feature = "cgroup-memory")]
 fn smoke_memcg_names_and_inodes_are_charged() -> TestResult {
+    use alloc::vec::Vec;
+
     use crate::pathwalk::{cache_file, lookup_token, Dentry};
 
     const PID: u64 = 4_200_000_145;
