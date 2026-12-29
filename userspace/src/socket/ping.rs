@@ -663,6 +663,7 @@ impl SocketFile {
                     hwtstamp_ns: rx.hwtstamp_ns,
                     pkt_len: (ETH_HDR_LEN + 20 + full_len) as u32,
                     frag_max: reply.headers.frag_max,
+                    dropcount: 0,
                 }));
                 make_sockaddr_in(u32::from_be_bytes(src), 0)
             }
@@ -671,6 +672,7 @@ impl SocketFile {
                 let port = reply.message.get(2..4);
                 self.stash_inet6_recv_ancillary(Inet6RecvAncillary {
                     destination: rx.dst,
+                    dropcount: 0,
                     dport: port.map_or(0, |port| u16::from_be_bytes([port[0], port[1]])),
                     ifindex: rx.ifindex,
                     hop_limit: i32::from(rx.hop_limit),

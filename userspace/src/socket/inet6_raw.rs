@@ -257,6 +257,7 @@ impl SocketFile {
             let result = received(&packet.payload, buf, peer);
             self.stash_inet6_recv_ancillary(Inet6RecvAncillary {
                 destination: packet.destination,
+                dropcount: 0,
                 dport: packet.dport,
                 ifindex: packet.ifindex,
                 hop_limit: packet.hop_limit,
@@ -298,6 +299,7 @@ impl SocketFile {
         let port = msg.body.get(2..4);
         self.stash_inet6_recv_ancillary(Inet6RecvAncillary {
             destination: msg.dst_ip,
+            dropcount: 0,
             dport: port.map_or(0, |b| u16::from_be_bytes([b[0], b[1]])),
             ifindex: msg.ifindex,
             hop_limit: i32::from(msg.hop_limit),
@@ -445,6 +447,7 @@ pub(super) fn deliver(packet: &Received<'_>) -> bool {
             inet4_rx: None,
             headers: headers.clone(),
             sum: Default::default(),
+            dropcount: 0,
         };
         *rx_bytes += received.truesize();
         inbox.push_back(received);

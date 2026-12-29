@@ -326,3 +326,39 @@ fn a_filter_says_what_comes_in() -> TestResult {
     })
 }
 kernel_test_in!("userspace/udp_rcv", a_filter_says_what_comes_in);
+
+/// `udp_drops_inc`, `sock_recv_drops`: a socket counts what it drops, and a datagram that
+/// comes after that says how many with `SO_RXQ_OVFL`.
+fn a_socket_tells_what_it_dropped() -> TestResult {
+    with_each(32_009, |kind, socket, port| {
+        let mut buf = [0; WRONG.len()];
+        arrives(kind, port, WRONG, false)?;
+        if !is_empty(socket) || socket.drops() != 1 {
+            return Err("a datagram that was dropped is not counted");
+        }
+        let mut memory = [0; 36];
+        let _ = socket.handle_getsockopt(SOL_SOCKET, sockopt::SO_MEMINFO, &mut memory);
+        if memory[32..] != 1u32.to_ne_bytes() {
+            return Err("SO_MEMINFO does not say what was dropped");
+        }
+        let told = |socket: &SocketFile| match kind.0 {
+            AF_INET => socket.take_inet4_recv_ancillary().map(|rx| rx.dropcount),
+            _ => socket.take_inet6_recv_ancillary().map(|rx| rx.dropcount),
+        };
+        for (asked, wanted) in [(false, 0), (true, 1)] {
+            socket.options.lock().ext.rxq_ovfl = asked;
+            arrives(kind, port, RIGHT, true)?;
+            let _ = receive(socket, &mut buf, 0);
+            if told(socket) != Some(wanted) {
+                return Err("a datagram does not say how many were dropped before it");
+            }
+        }
+        // SOL_SOCKET and SO_RXQ_OVFL.
+        let cmsg = (1, 40, 1u32.to_ne_bytes().to_vec());
+        if socket.recv_drops_cmsg(1) != Some(cmsg) || socket.recv_drops_cmsg(0).is_some() {
+            return Err("SO_RXQ_OVFL has not the control message of Linux");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("userspace/udp_rcv", a_socket_tells_what_it_dropped);

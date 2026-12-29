@@ -1590,6 +1590,8 @@ pub struct SocketFile {
     /// also `notify`s POLL_IN so a same-level refill (drain→refill before epoll
     /// observes empty) is still an epoll ready-list edge.
     dgram_readiness: narf_lib::readiness::Readiness,
+    /// `sk->sk_drops` of a UDP socket.
+    udp_drops: AtomicU32,
     /// Room to send, of a datagram AF_UNIX or an AF_NETLINK socket: what it
     /// sent and nobody received yet, and the cell that a send without room
     /// waits on. `POLL_OUT` is that cell's, not `dgram_readiness`'s.
@@ -2380,6 +2382,9 @@ pub(crate) struct Inet4RxInfo {
     pub pkt_len: u32,
     /// `IPCB(skb)->frag_max_size`: the length of the longest fragment, 0 for none.
     pub frag_max: u32,
+    /// `SOCK_SKB_CB(skb)->dropcount`: how many datagrams its UDP socket had dropped before,
+    /// if `SO_RXQ_OVFL` was set.
+    pub dropcount: u32,
 }
 
 /// `ktime_get_real()` for a datagram being queued to a socket: what Linux's
@@ -2431,6 +2436,8 @@ pub struct Udp6SocketSnapshot {
     pub rx_queue: u32,
     pub uid: u32,
     pub inode: u64,
+    /// How many datagrams the socket has dropped.
+    pub drops: u32,
     /// `sk_ipv6only`.
     pub v6only: bool,
 }
@@ -2451,6 +2458,8 @@ pub struct UdpSocketSnapshot {
     pub rx_queue: u32,
     pub uid: u32,
     pub inode: u64,
+    /// How many datagrams the socket has dropped.
+    pub drops: u32,
 }
 
 /// Bound user AF_INET datagram sockets. Kernel-internal UDP endpoints
@@ -2618,6 +2627,8 @@ struct DgramPacket6 {
     headers: narf_net::rx_headers::RxHeaders,
     /// What is known of the checksum of one of UDP.
     sum: narf_net::udp_rx::UdpSum,
+    /// [`Inet4RxInfo::dropcount`].
+    dropcount: u32,
 }
 
 impl DgramPacket6 {
@@ -2646,6 +2657,8 @@ pub(crate) struct Inet6RecvAncillary {
     pub inet4: Option<Inet4RxInfo>,
     /// What else control messages show of it.
     pub headers: narf_net::rx_headers::RxHeaders,
+    /// [`Inet4RxInfo::dropcount`].
+    pub dropcount: u32,
 }
 
 impl core::fmt::Debug for DgramPacket {
@@ -3322,6 +3335,7 @@ impl SocketFile {
             // (readable only once a reply/monitor message is enqueued) but always
             // sendable.
             dgram_readiness: narf_lib::readiness::Readiness::new(narf_filesystem::POLL_OUT),
+            udp_drops: AtomicU32::new(0),
             send_room: ((domain == AF_UNIX && kind == SOCK_DGRAM) || domain == AF_NETLINK)
                 .then(|| Arc::new(send_room::SendRoom::new(sndbuf))),
             listener_readiness: Arc::new(narf_lib::readiness::Readiness::new(0)),
@@ -20505,6 +20519,7 @@ fn smoke_ipv6_socket_options_and_ancillary_are_per_datagram() -> TestResult {
     };
     let ancillary = Inet6RecvAncillary {
         destination: [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4],
+        dropcount: 0,
         dport: 53,
         ifindex: 9,
         hop_limit: 37,

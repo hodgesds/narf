@@ -12,6 +12,9 @@
 use super::*;
 use narf_net::udp_rx::{checksum_is_wrong, UdpSum};
 
+/// A control message: its level, type and data.
+type Cmsg = (i32, i32, Vec<u8>);
+
 /// A datagram in a receive queue.
 pub(super) trait Queued {
     /// `!udp_lib_checksum_complete(skb)`.
@@ -52,6 +55,40 @@ pub(super) fn take_wrong<P: Queued>(inbox: &mut VecDeque<P>, rmem: &mut UdpRmem)
 }
 
 impl SocketFile {
+    /// `udp_drops_inc`: this UDP socket has dropped a datagram that was for it.
+    pub(super) fn count_drop(&self) {
+        self.udp_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `sk_drops_read`: how many datagrams this UDP socket has dropped.
+    pub(super) fn drops(&self) -> u32 {
+        self.udp_drops.load(Ordering::Relaxed)
+    }
+
+    /// `sock_skb_set_dropcount`: what a datagram that is queued now says of those before it,
+    /// if `SO_RXQ_OVFL` asks for that.
+    pub(super) fn dropcount(&self) -> u32 {
+        if self.options.lock().ext.rxq_ovfl {
+            self.drops()
+        } else {
+            0
+        }
+    }
+
+    /// `sock_recv_drops`: the control message of a datagram that came after `dropcount`
+    /// others were dropped.
+    pub(crate) fn recv_drops_cmsg(&self, dropcount: u32) -> Option<Cmsg> {
+        let asked = dropcount != 0 && self.options.lock().ext.rxq_ovfl;
+        let data = dropcount.to_ne_bytes();
+        asked.then(|| {
+            (
+                SOL_SOCKET as i32,
+                sockopt::SO_RXQ_OVFL as i32,
+                data.to_vec(),
+            )
+        })
+    }
+
     /// `sk->sk_filter`.
     pub(super) fn udp_filter(&self) -> Option<narf_net::raw_sock::SkFilter> {
         self.options.lock().sk_filter()
@@ -74,6 +111,9 @@ impl SocketFile {
         if !filtered && *sum != UdpSum::Missing || sum.is_right(payload) {
             return true;
         }
+        if *sum != UdpSum::Missing {
+            self.count_drop();
+        }
         checksum_is_wrong(self.net_ns_id(), ipv6);
         false
     }
@@ -82,6 +122,7 @@ impl SocketFile {
     /// datagram that came over IPv6, or not, and starts over for the next.
     #[cold]
     pub(super) fn dropped_at_the_read(&self, ipv6: bool) {
+        self.count_drop();
         checksum_is_wrong(self.net_ns_id(), ipv6);
         crate::handlers::cond_resched();
     }
@@ -111,6 +152,7 @@ impl SocketFile {
                 self.dgram_readiness.set(0, narf_filesystem::POLL_IN);
             }
             drop(state);
+            self.count_drop();
             checksum_is_wrong(self.net_ns_id(), false);
         }
     }

@@ -5278,6 +5278,10 @@ datagram}.c` (`userspace/src/socket/inet_dgram.rs` cites each errno):
   (`first_packet_length`), which count them for UDP of IPv4. For a socket with a filter it is
   looked at on arrival. One without a checksum over IPv6 is for a socket with
   `UDP_NO_CHECK6_RX` (`UdpSum::Missing`).
+- A UDP socket counts the datagrams that it drops: for a full `SO_RCVBUF`, its filter or a
+  wrong checksum (`udp_drops_inc`). `/proc/net/udp` and `udp6`, `SO_MEMINFO` and sock_diag
+  show how many, and with `SO_RXQ_OVFL` a datagram has a control message with the number of
+  those dropped before it, if there were any.
 - Receive-side socket selection is `__udp4_lib_lookup`: exact-address sockets
   before wildcard ones, connected sockets only for their peer and outranking
   unconnected ones, device-bound sockets only for their device, ties to the

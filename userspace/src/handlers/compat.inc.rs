@@ -20462,6 +20462,7 @@ fn install_ipv6_ancillary(
             ancillary.ifindex,
             ancillary.pkt_len,
         ));
+        records.extend(sock.recv_drops_cmsg(ancillary.dropcount));
         push_udp_gro_cmsg(&mut records, sock.udp_gro_enabled(), ancillary.gso_size);
         crate::socket::push_ip6_cmsgs(&mut records, &ancillary, asked);
         // What came over IPv4 has the records of IPv4 next (`ip_cmsg_recv_offset`).
@@ -20538,6 +20539,7 @@ fn install_ipv4_ancillary(
             rx.ifindex,
             rx.pkt_len,
         ));
+        records.extend(sock.recv_drops_cmsg(rx.dropcount));
         push_udp_gro_cmsg(&mut records, udp_gro, rx.gso_size);
         push_ip_cmsgs(&mut records, &rx, opts);
         // `ip_cmsg_recv_retopts`: MSG_CTRUNC for options that no answer can have.

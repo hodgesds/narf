@@ -259,7 +259,8 @@ impl SocketFile {
             | SO_SELECT_ERR_QUEUE => {
                 // LINUX-GAP: sk_setsockopt socket flags — stored and
                 // reported; the matching ancillary data / behaviour is not
-                // generated.
+                // generated, but for SO_RXQ_OVFL of a UDP socket
+                // (`recv_drops_cmsg`).
                 let mut o = self.options.lock();
                 match name {
                     SO_RCVMARK => o.ext.rcvmark = on,
@@ -465,6 +466,8 @@ impl SocketFile {
                 m[24..28].copy_from_slice(&(self.optmem_with(&o) as u32).to_ne_bytes());
                 m[4..8].copy_from_slice(&o.rcvbuf.to_ne_bytes());
                 m[12..16].copy_from_slice(&o.sndbuf.to_ne_bytes());
+                // SK_MEMINFO_DROPS.
+                m[32..36].copy_from_slice(&self.drops().to_ne_bytes());
                 // SK_MEMINFO_WMEM_ALLOC, which takes other locks.
                 drop(o);
                 m[8..12].copy_from_slice(&(self.unix_outq_len() as u32).to_ne_bytes());

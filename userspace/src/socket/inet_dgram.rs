@@ -115,6 +115,7 @@ pub(super) fn snapshot_of(socket: &SocketFile) -> Option<super::UdpSocketSnapsho
         rx_queue: rmem.bytes().min(u32::MAX as usize) as u32,
         uid,
         inode: socket.inode.ino,
+        drops: socket.drops(),
     })
 }
 
@@ -418,7 +419,7 @@ pub(super) fn udp_gso_send_check(
 fn enqueue(
     sock: &SocketFile,
     peer: (u32, u16),
-    rx: super::Inet4RxInfo,
+    mut rx: super::Inet4RxInfo,
     mut payload: Vec<u8>,
     mut sum: UdpSum,
 ) {
@@ -435,6 +436,7 @@ fn enqueue(
             payload: &payload,
         };
         let Some(kept) = arrived.kept(&filter) else {
+            sock.count_drop();
             narf_net::udp_rx::filter_refused(sock.net_ns_id(), false);
             return;
         };
@@ -442,10 +444,12 @@ fn enqueue(
     }
     let rcvbuf = sock.options.lock().rcvbuf as usize;
     let charge = payload.len() + DGRAM_TRUESIZE_OVERHEAD;
+    rx.dropcount = sock.dropcount();
     let mut st = sock.state.lock();
     match &mut *st {
         SocketState::InetDgram { inbox, rmem, .. } => {
             if !rmem.queue(charge, rcvbuf, false) {
+                sock.count_drop();
                 return;
             }
             inbox.push_back(DgramPacket {
@@ -463,6 +467,7 @@ fn enqueue(
         SocketState::Inet6Dgram { inbox, rmem, .. } => {
             let packet = inet6_dgram::packet_of_inet(peer, rx, payload, sum);
             if !rmem.queue(packet.truesize(), rcvbuf, false) {
+                sock.count_drop();
                 return;
             }
             inbox.push_back(packet);
@@ -556,6 +561,7 @@ pub(super) fn deliver_wire(
         // Ethernet + IPv4 + UDP headers and the payload.
         pkt_len: (14 + 20 + 8 + payload.len()) as u32,
         frag_max: narf_net::rx_headers::current().frag_max,
+        dropcount: 0,
     };
     let peer = (saddr, sport);
     let packet = Arrival {
@@ -1187,6 +1193,7 @@ impl SocketFile {
                 hwtstamp_ns: None,
                 pkt_len: 0,
                 frag_max: 0,
+                dropcount: 0,
             };
             // A broadcast route's output (`ip_mc_output`,
             // `net/ipv4/ip_output.c:413`) loops a clone back to this host,
@@ -1325,6 +1332,7 @@ impl SocketFile {
                     hwtstamp_ns: None,
                     pkt_len: 0,
                     frag_max: 0,
+                    dropcount: 0,
                 };
                 enqueue_local(&d, looped.from, rx, buf, gso);
             }
@@ -1529,6 +1537,7 @@ impl SocketFile {
             hwtstamp_ns: None,
             pkt_len: 0,
             frag_max: 0,
+            dropcount: 0,
         };
         let joined = super::sockopt::host_joined_v4(ns, egress, dest.0, from);
         // What goes out of `lo`, or has a TTL of 0, meets the hooks also when

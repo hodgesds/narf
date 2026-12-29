@@ -134,6 +134,7 @@ pub(super) fn packet_of_inet(
         inet4_rx: Some(rx),
         headers: RxHeaders::default(),
         sum,
+        dropcount: rx.dropcount,
     }
 }
 
@@ -159,12 +160,14 @@ fn enqueue6(target: &SocketFile, mut pkt: DgramPacket6) {
             payload: &pkt.payload,
         };
         let Some(kept) = arrived.kept(&filter) else {
+            target.count_drop();
             narf_net::udp_rx::filter_refused(target.net_ns_id(), true);
             return;
         };
         pkt.payload.truncate(kept);
     }
     let rcvbuf = target.options.lock().rcvbuf as usize;
+    pkt.dropcount = target.dropcount();
     let mut state = target.state.lock();
     if let SocketState::Inet6Dgram { inbox, rmem, .. } = &mut *state {
         if rmem.queue(pkt.truesize(), rcvbuf, true) {
@@ -172,6 +175,8 @@ fn enqueue6(target: &SocketFile, mut pkt: DgramPacket6) {
             drop(state);
             target.dgram_readiness.set(narf_filesystem::POLL_IN, 0);
             target.dgram_readiness.notify(narf_filesystem::POLL_IN);
+        } else {
+            target.count_drop();
         }
     }
 }
@@ -1233,6 +1238,7 @@ impl SocketFile {
                     inet4_rx: None,
                     headers: headers_of(&ipc.headers, &dest.0, &options),
                     sum: UdpSum::Right,
+                    dropcount: 0,
                 },
                 gso,
             );
@@ -1369,6 +1375,7 @@ impl SocketFile {
                         inet4_rx: None,
                         headers: headers_of(&headers, &dest.0, &options),
                         sum: UdpSum::Right,
+                        dropcount: 0,
                     },
                     gso,
                 );
@@ -1482,6 +1489,7 @@ impl SocketFile {
                     tstamp_ns: packet.tstamp_ns,
                     hwtstamp_ns: packet.hwtstamp_ns,
                     pkt_len: packet.pkt_len,
+                    dropcount: packet.dropcount,
                     inet4: packet.inet4_rx,
                     headers: packet.headers.clone(),
                 });
@@ -1677,6 +1685,7 @@ pub(super) fn deliver_wire(
                 inet4_rx: None,
                 headers: narf_net::rx_headers::current(),
                 sum: meta.sum,
+                dropcount: 0,
             },
         );
     }
@@ -1727,6 +1736,7 @@ pub(super) fn snapshot_of(socket: &SocketFile) -> Option<super::Udp6SocketSnapsh
         rx_queue: rmem.bytes().min(u32::MAX as usize) as u32,
         uid,
         inode: socket.inode.ino,
+        drops: socket.drops(),
         v6only,
     })
 }

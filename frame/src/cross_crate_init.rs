@@ -786,6 +786,7 @@ fn udp_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::
             rx_queue: u.rx_queue,
             uid: 0,
             inode: 0,
+            drops: 0,
         })
         .chain(
             narf_userspace::socket::udp_snapshot_in(net_ns_id)
@@ -800,6 +801,7 @@ fn udp_adapter(net_ns_id: u64) -> alloc::vec::Vec<narf_filesystem::procfs::net::
                     rx_queue: u.rx_queue,
                     uid: u.uid,
                     inode: u.inode,
+                    drops: u.drops,
                 }),
         )
         .collect()
@@ -1118,6 +1120,7 @@ fn udp6_adapter(
             rx_queue: u.rx_queue,
             uid: u.uid,
             inode: u.inode,
+            drops: u.drops,
         })
         .collect()
 }

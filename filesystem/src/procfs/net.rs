@@ -110,6 +110,8 @@ pub struct UdpSocketSnapshot {
     pub rx_queue: u32,
     pub uid: u32,
     pub inode: u64,
+    /// `sk_drops_read`: how many datagrams the socket has dropped.
+    pub drops: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -328,6 +330,8 @@ pub struct Udp6SocketSnapshot {
     pub rx_queue: u32,
     pub uid: u32,
     pub inode: u64,
+    /// `sk_drops_read`: how many datagrams the socket has dropped.
+    pub drops: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -617,6 +621,12 @@ pub(crate) fn fmt_ipv6_raw(addr: [u8; 16]) -> String {
 const SOCK_HDR_LINE: &str =
     "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
 
+/// `udp4_seq_show`, and `IPV6_SEQ_DGRAM_HEADER`.
+const UDP_HDR_LINE: &str =
+    "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n";
+const UDP6_HDR_LINE: &str =
+    "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n";
+
 const SOCK6_HDR_LINE: &str =
     "  sl  local_address remote_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
 
@@ -695,14 +705,25 @@ fn render_tcp_rows<A>(
 
 fn render_udp(namespace: u64) -> Vec<u8> {
     use core::fmt::Write as _;
-    let mut s = String::from(SOCK_HDR_LINE);
+    let mut s = String::from(UDP_HDR_LINE);
     for (i, u) in udp_snapshot(namespace).into_iter().enumerate() {
         let local = fmt_ipv4_port(u.local_addr, u.local_port);
         let remote = fmt_ipv4_port(u.remote_addr, u.remote_port);
         let _ = writeln!(
             s,
-            "{:>4}: {} {} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:>5}        0 {} 2 0 0 0 0 ",
-            i, local, remote, u.state_code, u.tx_queue, u.rx_queue, 0u8, 0u32, 0u32, u.uid, u.inode,
+            "{:>4}: {} {} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:>5}        0 {} 2 0 {}",
+            i,
+            local,
+            remote,
+            u.state_code,
+            u.tx_queue,
+            u.rx_queue,
+            0u8,
+            0u32,
+            0u32,
+            u.uid,
+            u.inode,
+            u.drops,
         );
     }
     s.into_bytes()
@@ -729,14 +750,25 @@ fn render_tcp6(namespace: u64) -> Vec<u8> {
 
 fn render_udp6(namespace: u64) -> Vec<u8> {
     use core::fmt::Write as _;
-    let mut s = String::from(SOCK6_HDR_LINE);
+    let mut s = String::from(UDP6_HDR_LINE);
     for (i, u) in udp6_snapshot(namespace).into_iter().enumerate() {
         let local = fmt_ipv6_port(u.local_addr, u.local_port);
         let remote = fmt_ipv6_port(u.remote_addr, u.remote_port);
         let _ = writeln!(
             s,
-            "{:>4}: {} {} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:>5}        0 {} 2 0 0 0 0 ",
-            i, local, remote, u.state_code, u.tx_queue, u.rx_queue, 0u8, 0u32, 0u32, u.uid, u.inode,
+            "{:>4}: {} {} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:>5}        0 {} 2 0 {}",
+            i,
+            local,
+            remote,
+            u.state_code,
+            u.tx_queue,
+            u.rx_queue,
+            0u8,
+            0u32,
+            0u32,
+            u.uid,
+            u.inode,
+            u.drops,
         );
     }
     s.into_bytes()
@@ -2032,6 +2064,7 @@ fn smoke_udp_two_sockets_two_lines() -> TestResult {
             rx_queue: 0,
             uid: 0,
             inode: 0,
+            drops: 0,
         },
         UdpSocketSnapshot {
             local_addr: [0, 0, 0, 0],
@@ -2043,6 +2076,7 @@ fn smoke_udp_two_sockets_two_lines() -> TestResult {
             rx_queue: 0,
             uid: 0,
             inode: 0,
+            drops: 7,
         },
     ];
     fn fake_udp_fn(_: u64) -> Vec<UdpSocketSnapshot> {
@@ -2052,10 +2086,11 @@ fn smoke_udp_two_sockets_two_lines() -> TestResult {
     let body = render_udp(0);
     UDP_HOOK.store(prev, Ordering::Release);
     let text = core::str::from_utf8(&body).unwrap_or("");
-    if text.lines().count() == 3 {
+    let drops = |line: &str| line.split_whitespace().last() == Some("7");
+    if text.lines().count() == 3 && text.lines().last().is_some_and(drops) {
         TestResult::Pass
     } else {
-        TestResult::Fail("udp file did not emit 2 data lines + header")
+        TestResult::Fail("udp file did not emit 2 data lines with their drops + header")
     }
 }
 kernel_test_in!("filesystem/procfs/net", smoke_udp_two_sockets_two_lines);
