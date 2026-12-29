@@ -47,7 +47,7 @@ impl SocketFile {
     /// The connection of the socket has what its options say of labels.
     pub(super) fn give_label6(&self) {
         self.update_tcb(|id, options| {
-            let _ = narf_net::tcp::core::set_ip_fields(id, options.ip_fields());
+            narf_net::tcp::core::set_ip_fields(id, options.ip_fields());
         });
     }
 
