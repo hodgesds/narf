@@ -125,6 +125,9 @@ pub enum InPlaceFor {
     Pages,
     /// One of the kernel heap, which any code makes at any depth.
     Heap,
+    /// One of these that has pages unmapped from programs, which takes more stack
+    /// ([`crate::reclaim::zone_reclaim_mode`]).
+    Unmapping,
 }
 
 type InPlaceHook = fn(InPlaceFor, &mut dyn FnMut());

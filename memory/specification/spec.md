@@ -813,21 +813,30 @@ pub fn drain_pending_kswapd_wakes();
 /// than `vm.min_slab_ratio` (5) leaves it. The value 1 takes clean pages that nobody has
 /// mapped and the kernel's caches; 4 unmaps mapped ones too, and 4 with 2 swaps out.
 /// Dirty pages of files are left to the flusher, which is woken. Not for callers that
-/// hold a spinlock or may not reclaim, nor for the heap.
+/// hold a spinlock or may not reclaim. The heap grows with its own locks held and makes
+/// room as soon as it has let go of them; the kswapd of the node swaps out for it.
 pub fn zone_reclaim_mode() -> u32;
 pub fn set_node_reclaim_distance(distance: u32);
-/// The unmapping and swapping part of it, by the task itself, before it allocates: the
-/// allocation holds locks. A page fault from user mode has it done, `mlock` and whatever
-/// else brings a program's pages in, `MAP_POPULATE`, `execve`, and the system calls that
-/// read or write a file, once as they begin. Not a system call that finds a page of its
-/// buffer missing later on, which may hold a driver's lock. The hook looks whether the task
-/// may sleep and has the stack for it, and calls `make_room_outside`: no lock held,
-/// interrupts on.
+/// All of it, by the task itself, before it allocates: the allocation itself holds locks.
+/// A page fault has it done, also when a system call finds a page of its buffer missing,
+/// each allocation of pages for the cache of a file, `mlock` and whatever else brings a
+/// program's pages in, `MAP_POPULATE`, `execve`, pipes and the buffers of devices. The
+/// caller may hold locks that sleep, but none that the device under a swap area needs for a
+/// request, since a page it touches can have to come back from there too. The hook looks
+/// whether the task may sleep and has the stack for it, and calls `make_room_outside` with
+/// interrupts on. `may_swap` is false for a thread of the kernel, which the swap device may
+/// wait for: that has pages unmapped only.
 pub fn node_reclaim_unmaps() -> bool;
-pub enum RoomFor { Page { space: u64, va: u64 }, Task }
+pub enum RoomFor { Page { space: u64, va: u64 }, Task, Cache { order: u8 } }
 pub fn make_room_first(what: RoomFor);
 pub fn set_make_room_hook(hook: fn(RoomFor)) -> Option<fn(RoomFor)>;
-pub fn make_room_outside(what: RoomFor);
+pub fn make_room_outside(what: RoomFor, may_swap: bool);
+/// Users of an address space that reclaim takes (`mmput_async`). One that turns out to be
+/// the last is left to a worker, which the hook has call `put_last_users`: closing the
+/// files that were mapped may need locks that the task which reclaims holds.
+impl LateUser { pub fn of(space: &Arc<AddressSpace>) -> Option<LateUser>; }
+pub fn set_last_user_hook(hook: fn());
+pub fn put_last_users();
 /// What it asks of the caches: the mapped and the dirty pages of a node in those of the
 /// filesystems, and to unmap clean pages of files for a pass.
 pub fn set_node_files_hook(hook: fn(usize) -> NodeFiles);

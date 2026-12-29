@@ -35,6 +35,8 @@ pub use demand_wait::{install_demand_page_wait_hook, DemandPageWait, DemandPageW
 mod guard_ranges;
 #[path = "ksm_vm.rs"]
 mod ksm_vm;
+#[path = "late_put.rs"]
+mod late_put;
 #[path = "map_count.rs"]
 mod map_count;
 #[path = "mlock.rs"]
@@ -67,6 +69,7 @@ pub use device_revoke::{
 };
 use guard_ranges::GuardRanges;
 pub(crate) use ksm_vm::{ksm_compatible, KsmCursor};
+pub use late_put::{put_last_users, set_last_user_hook, LateUser};
 pub use map_count::{max_map_count, set_max_map_count, DEFAULT_MAX_MAP_COUNT};
 pub use nofault::{kernel_page_size, kernel_phys_addr, NofaultReader};
 pub use page_monitor::{pagemap, ClearRefs, LockedPage, MemSizeStats, PageView};
@@ -3510,12 +3513,30 @@ pub struct AddressSpace {
 #[derive(Debug)]
 pub struct MmUser {
     space: alloc::sync::Arc<AddressSpace>,
+    /// The count has it no more.
+    put: bool,
 }
 
 impl MmUser {
     /// The address space, as an `Arc` (`mm_count`) a caller may keep.
     pub fn arc(&self) -> &alloc::sync::Arc<AddressSpace> {
         &self.space
+    }
+
+    /// `mmput`, unless this is the last user. Returns whether it is done.
+    fn put_unless_last(&mut self) -> bool {
+        let counted = self.space.membarrier_task_state.fetch_update(
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+            |state| {
+                let count = state >> LIVE_USER_TASKS_SHIFT;
+                (count > 1).then(|| {
+                    (state & MEMBARRIER_STATE_MASK) | ((count - 1) << LIVE_USER_TASKS_SHIFT)
+                })
+            },
+        );
+        self.put = counted.is_ok();
+        self.put
     }
 }
 
@@ -3529,7 +3550,7 @@ impl core::ops::Deref for MmUser {
 
 impl Drop for MmUser {
     fn drop(&mut self) {
-        if self.space.scheduler_detach_user_task() {
+        if !self.put && self.space.scheduler_detach_user_task() {
             self.space.exit_mmap();
         }
     }
@@ -4005,6 +4026,7 @@ impl AddressSpace {
             .ok()
             .map(|_| MmUser {
                 space: self.clone(),
+                put: false,
             })
     }
 

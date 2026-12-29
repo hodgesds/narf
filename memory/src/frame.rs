@@ -4333,12 +4333,17 @@ fn alloc_frame_on_inner(node: usize) -> Result<PhysFrame, FrameAllocError> {
 const SLAB_DIRECT_RECLAIM_PAGES: usize = 512;
 
 /// With `vm.zone_reclaim_mode` set, have the task make room near `node` for `pages` pages
-/// of `zone` that it allocates for `ctx`. What may use the reserve does not: the heap
-/// grows wherever its user happens to be.
+/// of `zone` that it allocates for `ctx`. What may use the reserve does so later: the heap
+/// grows with its own locks held ([`crate::reclaim::make_room_for_heap`]).
 #[inline]
 fn make_room_first(node: usize, zone: buddy::Zone, pages: usize, ctx: AllocContext) {
-    use crate::reclaim::{make_room_near, node_reclaim_enabled, Reach};
-    if node_reclaim_enabled() && !ctx.may_use_reserve() {
+    use crate::reclaim::{heap_grows, make_room_near, node_reclaim_enabled, Reach};
+    if !node_reclaim_enabled() {
+        return;
+    }
+    if ctx.may_use_reserve() {
+        heap_grows(node, zone, pages);
+    } else {
         make_room_near(node, u64::MAX, Some(zone), pages, Reach::Inside);
     }
 }

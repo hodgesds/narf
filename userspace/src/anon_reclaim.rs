@@ -20,7 +20,8 @@ use narf_memory::reclaim::{AnonReclaimer, ReclaimCtx};
 #[cfg(target_arch = "x86_64")]
 use narf_memory::reclaim::{AnonScan, AnonWalk, ReclaimFlags, KSWAPD_THREADS_MAX};
 #[cfg(target_arch = "x86_64")]
-use narf_memory::{SharedSwapOut, FRAME_MAX_NUMA_NODES as MAX_NUMA_NODES};
+use narf_memory::{LateUser, SharedSwapOut, FRAME_MAX_NUMA_NODES as MAX_NUMA_NODES};
+use narf_scheduler::workqueue::{self, WorkFn, WorkRef, WorkStruct};
 
 /// The default NARF anon-reclaim policy: walk resident user address spaces,
 /// swap out their coldest private-anonymous ranges until the target is met.
@@ -198,7 +199,7 @@ fn swap_out_pages(
 ) -> usize {
     let Some(aspace) =
         narf_memory::migrate::resolve_address_space(narf_memory::PhysAddr::new(root))
-            .and_then(|aspace| aspace.mmget_not_zero())
+            .and_then(|aspace| LateUser::of(&aspace))
     else {
         return 0;
     };
@@ -277,7 +278,7 @@ fn reclaim_from_cgroup(ctx: &ReclaimCtx) -> usize {
                 continue;
             }
             let Some(aspace) = narf_scheduler::address_space_of_live(TaskId(tid))
-                .and_then(|aspace| aspace.mmget_not_zero())
+                .and_then(|aspace| LateUser::of(&aspace))
             else {
                 continue;
             };
@@ -348,11 +349,12 @@ impl TaskAnonReclaimer {
             }
             // Only user processes have an address space; a kernel task or an
             // already-reaped zombie resolves to None and is skipped.
-            // A user reference for the scan (Linux `mmget_not_zero`): a space
+            // A user reference for the scan (Linux `mmget_not_zero`), which leaves an
+            // exit that falls to it to a worker: a space
             // whose last task is gone is being emptied by `exit_mmap` and has
             // nothing left worth swapping.
             let Some(aspace) = narf_scheduler::address_space_of_live(TaskId(tid))
-                .and_then(|aspace| aspace.mmget_not_zero())
+                .and_then(|aspace| LateUser::of(&aspace))
             else {
                 continue;
             };
@@ -424,5 +426,16 @@ impl AnonReclaimer for TaskAnonReclaimer {
 /// Install the default anon-reclaim policy into the memory crate. Call once at
 /// boot, before kswapd runs.
 pub fn install() {
+    narf_memory::set_last_user_hook(|| {
+        // SAFETY: the work is a static.
+        unsafe { workqueue::queue_work(workqueue::system_unbound_wq(), &LAST_USERS) };
+    });
     narf_memory::reclaim::register_anon_reclaimer(&TASK_ANON_RECLAIMER);
+}
+
+/// Ends the address spaces whose last user was one that reclaimed.
+static LAST_USERS: WorkStruct = WorkStruct::new(WorkFn::Sync(put_last_users));
+
+fn put_last_users(_: WorkRef) {
+    narf_memory::put_last_users();
 }

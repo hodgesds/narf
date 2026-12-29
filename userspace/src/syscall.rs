@@ -3952,9 +3952,6 @@ fn dispatch_io_accounted(
         table.dispatch_ctx_versioned(variant, version, ctx);
         return;
     };
-    // For the pages of the file, and those that a read fills: neither can have pages
-    // unmapped later on, with the locks of a filesystem held.
-    narf_memory::reclaim::make_room_first(narf_memory::reclaim::RoomFor::Task);
     let reissued = reissued_after_park();
     let mut cap = IoAccountCtx {
         inner: ctx,
