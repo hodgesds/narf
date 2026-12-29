@@ -32,7 +32,7 @@
 //! Keys are [`SaKey`]s: zeroed on drop, never printed by `Debug`.
 use alloc::{string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, IrqSafeSpinLock};
 use narf_lib::tcb_arena::{TcbArc, TcbVec};
 use zeroize::Zeroize;
 
@@ -798,7 +798,7 @@ pub fn set_macsec_offload(iface: &str, ops: Arc<dyn MacsecOffload>) -> bool {
     if crate::iface::lookup(iface).is_none() {
         return false;
     }
-    let mut reg = OFFLOADS.lock();
+    let mut reg = lock_with_spare(|| OFFLOADS.lock(), 1);
     reg.retain(|(n, _)| n != iface);
     reg.push((String::from(iface), ops));
     true

@@ -269,7 +269,7 @@ fn copy_passes(
 
 /// Insert `sock` at the head of its port's chain.
 pub(super) fn hash(map: &mut DgramMap, ns: u64, port: u16, sock: &Arc<SocketFile>) {
-    map.entry((ns, port)).or_default().insert(0, sock.clone());
+    map.entry((ns, port)).or_default().push_front(sock.clone());
 }
 
 /// Remove `sock` (and only `sock`) from its port's chain. `false` when it was
@@ -655,7 +655,7 @@ impl SocketFile {
         *st = SocketState::InetDgram {
             local_addr: addr,
             local_port: port,
-            inbox: VecDeque::new(),
+            inbox: TcbQueue::new(),
             peer: None,
             addr_locked,
             port_locked,

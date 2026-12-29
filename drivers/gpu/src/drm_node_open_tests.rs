@@ -24,9 +24,11 @@ struct Caller {
 
 impl IoctlContext for Caller {
     fn read(&self, _address: u64, _destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         Err(FsError::BadAddress)
     }
     fn write(&self, _address: u64, _source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         Err(FsError::BadAddress)
     }
     fn nonblocking(&self) -> bool {

@@ -195,6 +195,7 @@ impl Wire {
 }
 impl IoctlContext for Wire {
     fn read(&self, address: u64, destination: &mut [u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let at = usize::try_from(address).map_err(|_| FsError::BadAddress)?;
         let end = at
             .checked_add(destination.len())
@@ -203,6 +204,7 @@ impl IoctlContext for Wire {
         Ok(())
     }
     fn write(&self, address: u64, source: &[u8]) -> Result<(), FsError> {
+        narf_lib::context::might_fault();
         let at = usize::try_from(address).map_err(|_| FsError::BadAddress)?;
         let end = at.checked_add(source.len()).ok_or(FsError::BadAddress)?;
         self.bytes

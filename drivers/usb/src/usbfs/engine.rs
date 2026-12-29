@@ -23,6 +23,7 @@ use async_trait::async_trait;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 
 use crate::bulk::dci_for;
 use crate::device::{BulkToken, USBDevice, UsbError};
@@ -117,7 +118,7 @@ pub trait Pipe: Send + Sync {
 pub struct XhciPipe {
     device: USBDevice,
     /// `(receipt, is_in, token)` of every posted TD.
-    receipts: IrqSafeSpinLock<Vec<(u64, bool, BulkToken)>>,
+    receipts: IrqSafeSpinLock<TcbChunks<(u64, bool, BulkToken)>>,
     next: AtomicU64,
 }
 
@@ -125,7 +126,7 @@ impl XhciPipe {
     pub fn new(device: USBDevice) -> Self {
         Self {
             device,
-            receipts: IrqSafeSpinLock::new(Vec::new()),
+            receipts: IrqSafeSpinLock::new(TcbChunks::new()),
             next: AtomicU64::new(1),
         }
     }

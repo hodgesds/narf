@@ -317,6 +317,7 @@ mod tests {
     }
     impl IoctlContext for Chain {
         fn read(&self, address: u64, bytes: &mut [u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             let end = address
                 .checked_add(bytes.len() as u64)
                 .ok_or(FsError::BadAddress)?;
@@ -329,6 +330,7 @@ mod tests {
             Ok(())
         }
         fn write(&self, _: u64, _: &[u8]) -> Result<(), FsError> {
+            narf_lib::context::might_fault();
             Err(FsError::BadAddress)
         }
         fn nonblocking(&self) -> bool {

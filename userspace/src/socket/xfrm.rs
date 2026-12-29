@@ -103,11 +103,7 @@ impl SocketFile {
     pub(super) fn broadcast_netlink_xfrm(net_ns_id: u64, group: u32, message: &[u8]) -> bool {
         // The readers are system calls, the publisher may be in any domain.
         let _shared = narf_lib::shared_alloc::SharedAllocScope::enter();
-        let targets: Vec<Arc<Self>> = {
-            let mut sockets = NETLINK_SOCKETS.lock();
-            sockets.retain(|weak| weak.strong_count() != 0);
-            sockets.iter().filter_map(Weak::upgrade).collect()
-        };
+        let targets = live_sockets(&NETLINK_SOCKETS);
         let mut delivered = false;
         for socket in targets {
             if socket.protocol != NETLINK_XFRM

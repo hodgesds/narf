@@ -368,15 +368,20 @@ pub fn messages(mut datagram: &[u8]) -> impl Iterator<Item = &[u8]> {
     })
 }
 
-/// Where a walk goes on in `list`: behind the entry that `is_last`, which had the
+/// Where a walk goes on among `rows`: behind the one that `is_last`, which had the
 /// number `index`. When that one is gone, the others moved up to its place.
-pub fn behind<T>(list: &[T], index: usize, is_last: impl Fn(&T) -> bool) -> usize {
-    if list.get(index).is_some_and(&is_last) {
+pub fn behind<'a, T: 'a>(
+    rows: impl Iterator<Item = &'a T> + Clone,
+    index: usize,
+    is_last: impl Fn(&T) -> bool,
+) -> usize {
+    if rows.clone().nth(index).is_some_and(&is_last) {
         return index + 1;
     }
-    list.iter()
-        .position(is_last)
-        .map_or(index.min(list.len()), |at| at + 1)
+    match rows.clone().position(is_last) {
+        Some(at) => at + 1,
+        None => index.min(rows.count()),
+    }
 }
 
 /// See [`TEST_KNOBS`].

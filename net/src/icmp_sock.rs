@@ -33,14 +33,15 @@
 extern crate alloc;
 
 use crate::tcb_map::TcbMap;
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::sync::{lock_with_spare, vec_snapshot_pre_reserved, IrqSafeSpinLock};
 use narf_lib::sysctl::ipv4 as sysctl;
+use narf_lib::tcb_map::TcbQueue;
 
 use crate::iface;
 use crate::pkt::{
@@ -124,7 +125,7 @@ impl EchoReply {
 /// `sk->sk_receive_queue` and what it is charged (`sk_rmem_alloc`).
 #[derive(Debug, Default)]
 struct EchoRxQueue {
-    replies: VecDeque<EchoReply>,
+    replies: TcbQueue<EchoReply>,
     rmem: usize,
 }
 
@@ -264,7 +265,7 @@ pub enum IcmpFilter {
 pub struct IcmpRawSocket {
     pub net_ns_id: u64,
     pub filter: IcmpFilter,
-    pub rx_queue: IrqSafeSpinLock<VecDeque<IcmpDatagram>>,
+    pub rx_queue: IrqSafeSpinLock<TcbQueue<IcmpDatagram>>,
 }
 
 impl IcmpRawSocket {
@@ -272,7 +273,7 @@ impl IcmpRawSocket {
         Self {
             net_ns_id,
             filter,
-            rx_queue: IrqSafeSpinLock::new(VecDeque::new()),
+            rx_queue: IrqSafeSpinLock::new(TcbQueue::new()),
         }
     }
 }
@@ -674,10 +675,8 @@ pub fn icmp_raw_open(filter: IcmpFilter) -> Arc<IcmpRawSocket> {
 
 pub fn icmp_raw_open_in(net_ns_id: u64, filter: IcmpFilter) -> Arc<IcmpRawSocket> {
     let sock = Arc::new(IcmpRawSocket::new(net_ns_id, filter));
-    raw_socket_shard(net_ns_id)
-        .sockets
-        .lock()
-        .push(sock.clone());
+    let shard = raw_socket_shard(net_ns_id);
+    lock_with_spare(|| shard.sockets.lock(), 1).push(sock.clone());
     sock
 }
 
@@ -1024,6 +1023,7 @@ fn handle_echo_reply(net_ns_id: u64, src_ip: [u8; 4], icmp_body: &[u8], meta: Ec
         return;
     };
 
+    let payload = icmp_body[ICMP_ECHO_HDR_LEN..].to_vec();
     {
         let mut rx = sock.rx.lock();
         if rx.rmem >= sock.rcvbuf.load(Ordering::Relaxed) {
@@ -1032,7 +1032,7 @@ fn handle_echo_reply(net_ns_id: u64, src_ip: [u8; 4], icmp_body: &[u8], meta: Ec
         let reply = EchoReply {
             seq,
             peer: src_ip,
-            payload: icmp_body[ICMP_ECHO_HDR_LEN..].to_vec(),
+            payload,
             rx: EchoRxMeta {
                 tstamp_ns: crate::sock_tstamp::now_real_ns(),
                 hwtstamp_ns: crate::sock_tstamp::current_rx_hwtstamp(),
@@ -1171,7 +1171,7 @@ fn deliver_to_raw(net_ns_id: u64, src_ip: [u8; 4], icmp_type: u8, icmp_code: u8,
         icmp_code,
         payload: icmp_body[4..].to_vec(), // skip type/code/checksum/rest
     };
-    let sockets = raw_socket_shard(net_ns_id).sockets.lock().clone();
+    let sockets = vec_snapshot_pre_reserved(&raw_socket_shard(net_ns_id).sockets);
     for sock in sockets
         .into_iter()
         .filter(|socket| socket.net_ns_id == net_ns_id)

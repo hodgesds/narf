@@ -21,10 +21,10 @@
 //!
 //! - `GemObject` — kernel descriptor for one GPU buffer.
 //! - `GemTable` — per-card handle → object table.
-//! - Alloc / free / lookup by handle (O(n) for now; n is small).
+//! - Alloc / free / lookup by handle, of as many as there is memory for.
 //! - No mmap / prime / fence integration yet.
 
-use narf_lib::tcb_arena::TcbVec;
+use super::objects::ObjectTable;
 
 // ── Handle ─────────────────────────────────────────────────────────────
 
@@ -40,7 +40,7 @@ pub type GemHandle = u32;
 pub enum GemError {
     /// Handle not found in this card's table.
     NotFound,
-    /// Maximum number of live objects per card reached.
+    /// The handle is taken, or there is no memory for one more.
     TableFull,
     /// Requested size is zero.
     ZeroSize,
@@ -70,32 +70,16 @@ pub struct GemObject {
 
 // ── GemTable ──────────────────────────────────────────────────────────
 
-/// Maximum simultaneous live GEM objects per card.
-///
-/// Sized conservatively — enough for a full compositor session without
-/// a heap-growing resize strategy.
-const GEM_TABLE_MAX: usize = 8192;
-
-/// Per-card handle-to-object table.
-///
-/// Linux keeps this as a `struct idr` (radix tree); we use a flat arena vector
-/// because the cardinality is modest and linear scan cost is
-/// acceptable at this stage.
+/// Per-card handle-to-object table (`drm_file::object_idr`).
 #[derive(Debug, Default)]
 pub struct GemTable {
-    objects: TcbVec<GemObject>,
-    /// Next handle to try.  Increments on each alloc; wraps at u32::MAX
-    /// (skipping 0 which is reserved as "invalid").
-    next_handle: u32,
+    objects: ObjectTable<GemObject>,
 }
 
 impl GemTable {
     /// Create an empty handle table.
     pub fn new() -> Self {
-        GemTable {
-            objects: TcbVec::new(),
-            next_handle: 1,
-        }
+        Self::default()
     }
 
     /// Allocate a new GEM object backed by the given physical address.
@@ -107,20 +91,15 @@ impl GemTable {
         if size == 0 {
             return Err(GemError::ZeroSize);
         }
-        if self.objects.len() >= GEM_TABLE_MAX {
-            return Err(GemError::TableFull);
-        }
-        // Find a handle not already in use.
-        let handle = self.next_free_handle();
-        self.next_handle = handle.wrapping_add(1).max(1);
-        self.objects.push(GemObject {
-            handle,
-            phys,
-            size,
-            exported: false,
-            driver_priv: 0,
-        });
-        Ok(handle)
+        self.objects
+            .insert_with(|handle| GemObject {
+                handle,
+                phys,
+                size,
+                exported: false,
+                driver_priv: 0,
+            })
+            .map_err(|()| GemError::TableFull)
     }
 
     /// Register an object under a caller-selected handle. VirtIO-GPU PRIME
@@ -135,19 +114,16 @@ impl GemTable {
         if handle == 0 || size == 0 {
             return Err(GemError::ZeroSize);
         }
-        if self.objects.len() >= GEM_TABLE_MAX {
-            return Err(GemError::TableFull);
-        }
-        if self.lookup(handle).is_some() {
-            return Err(GemError::TableFull);
-        }
-        self.objects.push(GemObject {
+        let object = GemObject {
             handle,
             phys,
             size,
             exported: false,
             driver_priv: 0,
-        });
+        };
+        self.objects
+            .insert(handle, object)
+            .map_err(|()| GemError::TableFull)?;
         Ok(handle)
     }
 
@@ -155,23 +131,20 @@ impl GemTable {
     ///
     /// Linux equivalent: `drm_gem_handle_delete` + `drm_gem_object_put`.
     pub fn free(&mut self, handle: GemHandle) -> Result<(), GemError> {
-        let pos = self
-            .objects
-            .iter()
-            .position(|o| o.handle == handle)
-            .ok_or(GemError::NotFound)?;
-        self.objects.swap_remove(pos);
-        Ok(())
+        self.objects
+            .remove(handle)
+            .map(drop)
+            .ok_or(GemError::NotFound)
     }
 
     /// Look up an object by handle (immutable).
     pub fn lookup(&self, handle: GemHandle) -> Option<&GemObject> {
-        self.objects.iter().find(|o| o.handle == handle)
+        self.objects.get(handle)
     }
 
     /// Look up an object by handle (mutable).
     pub fn lookup_mut(&mut self, handle: GemHandle) -> Option<&mut GemObject> {
-        self.objects.iter_mut().find(|o| o.handle == handle)
+        self.objects.get_mut(handle)
     }
 
     /// Number of live objects in the table.
@@ -182,20 +155,5 @@ impl GemTable {
     /// Returns `true` if there are no live objects.
     pub fn is_empty(&self) -> bool {
         self.objects.is_empty()
-    }
-
-    // ── Internal ─────────────────────────────────────────────────────
-
-    fn next_free_handle(&self) -> GemHandle {
-        let mut candidate = self.next_handle;
-        loop {
-            if candidate == 0 {
-                candidate = 1;
-            }
-            if !self.objects.iter().any(|o| o.handle == candidate) {
-                return candidate;
-            }
-            candidate = candidate.wrapping_add(1).max(1);
-        }
     }
 }

@@ -173,8 +173,11 @@ impl<D: Copy> Fdb<D> {
     }
 
     pub(crate) fn dump(&self) -> Vec<([u8; 6], FdbEntry<D>)> {
-        let table = self.table.lock();
-        table.entries.iter().map(|(m, e)| (*m, *e)).collect()
+        narf_lib::sync::snapshot_pre_reserved(
+            || self.table.lock(),
+            |table| table.entries.len(),
+            |table, listed| listed.extend(table.entries.iter().map(|(m, e)| (*m, *e))),
+        )
     }
 
     /// Drop every entry `keep` refuses. The lock is released between batches

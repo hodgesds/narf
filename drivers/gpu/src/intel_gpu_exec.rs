@@ -508,7 +508,7 @@ impl ExecRequest {
                 .map_pages_with_pat(
                     &mut space.memory,
                     entry.va,
-                    entry.object.pages(),
+                    entry.object.page_list()?.into_iter(),
                     pat_index,
                     entry.writable,
                 )
@@ -764,9 +764,11 @@ impl ResidentBatch {
                 {
                     *writable |= mapping.writable;
                 }
+                // The tables are allocated while this is walked.
+                let list = object.page_list()?;
                 let pages = || {
-                    object
-                        .pages()
+                    list.iter()
+                        .copied()
                         .skip((mapping.offset / PAGE) as usize)
                         .take((mapping.length / PAGE) as usize)
                 };
@@ -1011,7 +1013,8 @@ impl ResidentBatch {
                 }
                 let mut pages = 0u64;
                 for (i, phys) in object
-                    .pages()
+                    .page_list()?
+                    .into_iter()
                     .skip((m.offset / PAGE) as usize)
                     .take((m.length / PAGE) as usize)
                     .enumerate()

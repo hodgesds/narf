@@ -1258,7 +1258,7 @@ static PHYS_ID_BUSY: narf_lib::sync::IrqSafeSpinLock<
 > = narf_lib::sync::IrqSafeSpinLock::new(TcbVec::new());
 
 fn phys_id_claim(name: &str) -> nic::Result<alloc::sync::Arc<core::sync::atomic::AtomicBool>> {
-    let mut busy = PHYS_ID_BUSY.lock();
+    let mut busy = narf_lib::sync::lock_with_spare(|| PHYS_ID_BUSY.lock(), 1);
     if busy.iter().any(|(n, _)| n == name) {
         return Err(16);
     }

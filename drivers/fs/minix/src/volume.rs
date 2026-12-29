@@ -29,7 +29,7 @@
 //! scan; the on-disk format is the same byte-level layout Tanenbaum
 //! describes.
 
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -43,6 +43,7 @@ use narf_filesystem::{DirOps, FsError, FsFuture, FsInstance};
 use narf_io::{alloc_staging, register_with_cap, resolve_cap, unregister, DmaBuffer};
 use narf_lib::mutex::{Mutex, MutexGuard};
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 use super::superblock::Superblock;
 
@@ -209,7 +210,7 @@ pub struct MinixVolume<B: BlockDevice> {
     inode_cells: IrqSafeSpinLock<BTreeMap<u64, Weak<InodeCell>>>,
     /// Inodes that were read and do not have the time of it on disk yet, each
     /// kept until they do (`mark_inode_dirty`).
-    read_inodes: IrqSafeSpinLock<VecDeque<Arc<InodeCell>>>,
+    read_inodes: IrqSafeSpinLock<TcbQueue<Arc<InodeCell>>>,
     /// Has the flusher write them.
     late_inodes: LateInodes,
 }
@@ -218,7 +219,7 @@ pub struct MinixVolume<B: BlockDevice> {
 #[derive(Debug)]
 struct Orphans {
     /// Those that nothing uses any more, to be freed.
-    queue: IrqSafeSpinLock<Vec<(u32, super::inode::Inode)>>,
+    queue: IrqSafeSpinLock<TcbChunks<(u32, super::inode::Inode)>>,
     /// All that are still allocated, whether they are in use or in the queue
     /// (`s_remove_count`).
     count: AtomicUsize,
@@ -465,7 +466,7 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
             block_rmw: Mutex::new(()),
             update: Mutex::new(()),
             orphans: Arc::new(Orphans {
-                queue: IrqSafeSpinLock::new(Vec::new()),
+                queue: IrqSafeSpinLock::new(TcbChunks::new()),
                 count: AtomicUsize::new(0),
             }),
             rmw: Mutex::new(()),
@@ -474,7 +475,7 @@ impl<B: BlockDevice + 'static> MinixVolume<B> {
             cache_generations: IrqSafeSpinLock::new(CacheGenerations::new()),
             mmap_anchors: IrqSafeSpinLock::new(BTreeMap::new()),
             inode_cells: IrqSafeSpinLock::new(BTreeMap::new()),
-            read_inodes: IrqSafeSpinLock::new(VecDeque::new()),
+            read_inodes: IrqSafeSpinLock::new(TcbQueue::new()),
             late_inodes: LateInodes::new(&alloc::format!("minix-{dev}"), self_weak.clone()),
         });
         let root = volume.read_inode(super::MINIX_ROOT_INO).await?;
@@ -1941,10 +1942,11 @@ impl<B: BlockDevice + 'static> FsInstance for MinixVolume<B> {
     /// to free it, and the sync that comes next is the last chance to write.
     /// A node that is used after all, by an overlay, finds its file gone.
     fn kill_sb(&self) {
-        let cells: Vec<_> = {
-            let cells = self.inode_cells.lock();
-            cells.values().filter_map(Weak::upgrade).collect()
-        };
+        let cells = narf_lib::sync::snapshot_pre_reserved(
+            || self.inode_cells.lock(),
+            |cells| cells.len(),
+            |cells, live| live.extend(cells.values().filter_map(Weak::upgrade)),
+        );
         for cell in cells {
             cell.queue_orphan();
         }

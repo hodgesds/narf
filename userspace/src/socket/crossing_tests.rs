@@ -107,9 +107,7 @@ fn smoke_socket_netlink_events_from_a_driver_are_shared() -> TestResult {
     }
     let shared = match &*sock.state.lock() {
         SocketState::NetlinkRoute { replies } => {
-            replies.len() >= 8
-                && is_shared(replies.as_slices().0)
-                && replies.iter().all(|message| is_shared(message.as_slice()))
+            replies.len() >= 8 && replies.iter().all(|message| is_shared(message.as_slice()))
         }
         _ => false,
     };

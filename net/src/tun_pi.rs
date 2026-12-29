@@ -16,7 +16,8 @@
 
 use alloc::string::String;
 use alloc::sync::Arc;
-use narf_lib::tcb_arena::{TcbDeque, TcbVec};
+use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbQueue;
 
 /// `IFF_TUN`: IP packet device.
 pub const IFF_TUN: u16 = 0x0001;
@@ -813,7 +814,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 use narf_lib::readiness::Readiness;
-use narf_lib::sync::{shared_arc, with_shared_alloc, SharedRegistryLock};
+use narf_lib::sync::{lock_with_spare, shared_arc, with_shared_alloc, SharedRegistryLock};
 
 use crate::gso::{self, Gso, Offload};
 use crate::netdev_notifier as nn;
@@ -1078,7 +1079,7 @@ struct TunFile {
     id: u64,
     sock: Arc<FileSock>,
     /// `tfile->tx_ring`, of at most `dev->tx_queue_len` packets.
-    ring: TcbDeque<TunPacket>,
+    ring: TcbQueue<TunPacket>,
     /// Packets read since the queue was stopped.
     cons_cnt: usize,
     nofilter: bool,
@@ -1098,7 +1099,7 @@ impl TunFile {
                 nospace: AtomicBool::new(false),
                 fasync: fasync.cloned(),
             }),
-            ring: TcbDeque::new(),
+            ring: TcbQueue::new(),
             cons_cnt: 0,
             nofilter,
             napi,
@@ -1555,7 +1556,7 @@ pub fn tun_set_iff(
     dev::set_control(&name, id);
     let txq = new_txq();
     {
-        let mut g = DEVS.lock();
+        let mut g = lock_with_spare(|| DEVS.lock(), 1);
         let mut dev = TunDev {
             cookie: id,
             name: narf_lib::tcb_arena::TcbString::copy_from_str(&name),
@@ -1893,11 +1894,11 @@ pub(crate) fn remove_namespace(net_ns_id: u64) {
     if !active() {
         return;
     }
-    let names: Vec<String> = DEVS
-        .lock()
-        .iter()
-        .map(|d| String::from(d.name.as_str()))
-        .collect();
+    let names: Vec<String> = narf_lib::sync::snapshot_pre_reserved(
+        || DEVS.lock(),
+        |devs| devs.len(),
+        |devs, names| names.extend(devs.iter().map(|d| String::from(d.name.as_str()))),
+    );
     for name in names {
         if iface::lookup_in(net_ns_id, &name).is_some() {
             let _ = tun_delete(&name);
@@ -2133,9 +2134,13 @@ fn tun_queue_frame(
         }
         data = &data[..data.len().min(keep as usize)];
     }
+    // Dropped where there is no memory for a copy.
+    let mut copy = Vec::new();
+    with_shared_alloc(|| copy.try_reserve_exact(data.len())).map_err(|_| ())?;
+    copy.extend_from_slice(data);
     let packet = TunPacket {
         protocol,
-        data: with_shared_alloc(|| data.to_vec()),
+        data: copy,
         offload: offload.moved(-(start as isize)).cut_to(data.len()),
     };
     // `skb_tx_timestamp`, whether there is room or not.
@@ -2148,7 +2153,7 @@ fn tun_queue_frame(
     let file = dev.files.get_mut(queue).ok_or(())?;
     let fasync = file.sock.fasync.as_ref();
     let fasync = fasync.filter(|list| list.has_waiters()).cloned();
-    let room = file.ring.len() < size;
+    let room = file.ring.len() < size && file.ring.try_reserve_one().is_ok();
     let was_empty = file.ring.is_empty();
     if room {
         file.ring.push_back(packet);

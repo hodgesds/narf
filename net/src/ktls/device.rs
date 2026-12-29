@@ -64,7 +64,6 @@ use super::{stats, Opened, RecordCipher, Zeroizing, TLS_1_2_VERSION, TLS_HEADER_
 use crate::iface::{DevUid, NetIfaceSnapshot};
 use crate::netdev_notifier as nn;
 use alloc::{
-    collections::VecDeque,
     string::String,
     sync::{Arc, Weak},
     vec::Vec,
@@ -72,6 +71,7 @@ use alloc::{
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use narf_crypto::api::{alloc_aead_sync, AeadTfm};
 use narf_lib::tcb_arena::TcbVec;
+use narf_lib::tcb_map::TcbQueue;
 use narf_lib::{errno, sync::IrqSafeSpinLock};
 
 /// `NETIF_F_HW_TLS_TX_BIT` (ethtool `tls-hw-tx-offload`).
@@ -308,11 +308,12 @@ pub fn tls_device_down(dev: DevUid) -> usize {
             e.epoch = next_epoch();
         }
     }
-    let ctxs: Vec<Arc<TlsDevCtx>> = {
-        let mut live = LIVE.lock();
-        live.retain(|w| w.strong_count() > 0);
-        live.iter().filter_map(Weak::upgrade).collect()
-    };
+    LIVE.lock().retain(|w| w.strong_count() > 0);
+    let ctxs: Vec<Arc<TlsDevCtx>> = narf_lib::sync::snapshot_pre_reserved(
+        || LIVE.lock(),
+        |live| live.len(),
+        |live, ctxs| ctxs.extend(live.iter().filter_map(Weak::upgrade)),
+    );
     ctxs.iter().filter(|ctx| ctx.device_down(dev)).count()
 }
 
@@ -363,7 +364,7 @@ impl TxRecord {
 
 /// `struct tls_offload_context_tx`.
 struct TxOffload {
-    records: VecDeque<TxRecord>,
+    records: TcbQueue<TxRecord>,
     /// `unacked_record_sn`: sequence number of the list's first record
     /// (the start marker's is the first record's minus one).
     unacked_record_sn: u64,
@@ -584,7 +585,7 @@ impl TlsDevCtx {
         self.attached.store(true, Ordering::Release);
         *self.bound.lock() = Some(b);
         {
-            let mut live = LIVE.lock();
+            let mut live = narf_lib::sync::lock_with_spare(|| LIVE.lock(), 1);
             live.retain(|w| w.strong_count() > 0);
             if !live
                 .iter()
@@ -668,7 +669,7 @@ impl TlsDevCtx {
         self.may_attach(dev)?;
         // The start marker: a zero-length record ending where offload
         // starts, so earlier bytes bypass the fallback.
-        let mut records = VecDeque::new();
+        let mut records = TcbQueue::new();
         records.push_back(TxRecord {
             end_seq: write_seq,
             data: Zeroizing::new(Vec::new()),
@@ -895,6 +896,7 @@ impl TlsDevCtx {
     /// offload and leaves as is. `Err`: drop it (its record was already
     /// acknowledged; TCP retransmits what still matters).
     pub fn sw_fallback(&self, seq: u32, payload: &[u8]) -> Result<Option<Vec<u8>>, i32> {
+        let mut out = payload.to_vec();
         let g = self.tx.lock();
         let tx = g.as_ref().ok_or(errno::EINVAL as i32)?;
         let einval = errno::EINVAL as i32;
@@ -908,7 +910,6 @@ impl TlsDevCtx {
             }
             return Err(einval);
         }
-        let mut out = payload.to_vec();
         let end = seq.wrapping_add(payload.len() as u32);
         let mut at = seq;
         while before(at, end) {

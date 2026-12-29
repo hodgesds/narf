@@ -27,9 +27,9 @@
 
 #[cfg(any(test, feature = "kernel-test"))]
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
+use narf_lib::tcb_map::TcbChunks;
 use narf_scheduler::{TaskCputime, TaskTimes};
 
 use crate::cpu_timer::CpuTimers;
@@ -89,7 +89,7 @@ impl Usage {
 
 #[derive(Debug, Default)]
 struct Inner {
-    members: Vec<narf_lib::tcb_arena::TcbArc<TaskCputime>>,
+    members: TcbChunks<narf_lib::tcb_arena::TcbArc<TaskCputime>>,
     dead: Usage,
     children: Usage,
     /// `sig->maxrss` and `sig->cmaxrss`, in pages.

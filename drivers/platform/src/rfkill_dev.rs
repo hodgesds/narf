@@ -34,6 +34,7 @@ use core::task::Poll;
 use narf_filesystem::{FileOps, FileType, FsError, FsFuture, Mode, Stat, POLL_IN, POLL_OUT};
 use narf_lib::readiness::Readiness;
 use narf_lib::sync::SharedRegistryLock;
+use narf_lib::tcb_map::TcbChunks;
 
 /// `enum rfkill_operation`.
 pub const OP_ADD: u8 = 0;
@@ -79,7 +80,8 @@ pub struct RfkillFile {
     max_size: AtomicUsize,
 }
 
-static READERS: SharedRegistryLock<Vec<Weak<RfkillFile>>> = SharedRegistryLock::new(Vec::new());
+static READERS: SharedRegistryLock<TcbChunks<Weak<RfkillFile>>> =
+    SharedRegistryLock::new(TcbChunks::new());
 
 impl RfkillFile {
     /// A new reader whose queue starts with `initial` (the `ADD` events of
@@ -150,7 +152,7 @@ impl RfkillFile {
 /// Append `event` to every open reader (`rfkill_send_events`).
 /// Called with the radio registry lock held, after the state changed.
 pub(crate) fn broadcast(event: [u8; EVENT_SIZE]) {
-    let readers: Vec<Arc<RfkillFile>> = {
+    let readers: TcbChunks<Arc<RfkillFile>> = {
         let mut readers = READERS.lock();
         readers.retain(|reader| reader.strong_count() > 0);
         readers.iter().filter_map(Weak::upgrade).collect()

@@ -91,9 +91,9 @@
 //! frames up to what BQL allows (`qdisc_avail_bulklimit`).
 
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use narf_lib::tcb_arena::{TcbBox, TcbDeque, TcbString, TcbVec};
+use narf_lib::tcb_arena::{TcbBox, TcbDeque, TcbString};
+use narf_lib::tcb_map::{TcbChunks, TcbQueue};
 
 use narf_lib::percpu::MAX_CPUS;
 use narf_lib::sync::IrqSafeSpinLock;
@@ -370,8 +370,8 @@ struct QdiscDev {
 #[derive(Debug, Default)]
 struct QdiscState {
     /// `q->gso_skb`: frames the driver refused, sent first.
-    requeued: TcbDeque<QdiscSkb>,
-    bands: [TcbDeque<QdiscSkb>; PFIFO_FAST_BANDS],
+    requeued: TcbQueue<QdiscSkb>,
+    bands: [TcbQueue<QdiscSkb>; PFIFO_FAST_BANDS],
     /// The `fq_codel` instance, allocated only while that qdisc is
     /// grafted (`fq_codel_init`'s flow table).
     fq: Option<TcbBox<crate::fq_codel::FqCodelQueue<QdiscSkb>>>,
@@ -383,10 +383,10 @@ struct QdiscState {
 
 impl QdiscState {
     fn band_dequeue(&mut self) -> Option<QdiscSkb> {
-        self.bands.iter_mut().find_map(TcbDeque::pop_front)
+        self.bands.iter_mut().find_map(TcbQueue::pop_front)
     }
-    fn take_all(&mut self) -> Vec<QdiscSkb> {
-        let mut out: Vec<QdiscSkb> = Vec::new();
+    fn take_all(&mut self) -> TcbChunks<QdiscSkb> {
+        let mut out = TcbChunks::new();
         while let Some(skb) = self.requeued.pop_front() {
             out.push(skb);
         }
@@ -408,9 +408,9 @@ impl QdiscState {
 #[derive(Debug, Default)]
 struct WakeLists {
     /// Connections refused by a stopped queue.
-    waiters: TcbVec<u32>,
+    waiters: TcbChunks<u32>,
     /// Throttled connections whose bytes have completed.
-    tsq: TcbVec<u32>,
+    tsq: TcbChunks<u32>,
 }
 
 /// Per-queue transmit state shared by a driver and the stack: Linux
@@ -761,7 +761,7 @@ impl TxQueue {
             // Waiters stay put if the queue stopped again; the next wake
             // sets `wake_pending` and takes them.
             let waiters = if self.xmit_stopped() {
-                narf_lib::tcb_arena::TcbVec::new()
+                TcbChunks::new()
             } else {
                 core::mem::take(&mut lists.waiters)
             };
@@ -1145,16 +1145,11 @@ impl TxQueue {
         // and counted), then install the fresh flow table; anything
         // enqueued into the old instance in between is dropped too.
         self.qdisc_graft(dev, QdiscKind::FqCodel, handle, params.limit);
-        let stale = {
-            let mut state = self.qdisc.lock();
-            let stale = state
-                .fq
-                .as_mut()
-                .map(|fq| fq.take_all())
-                .unwrap_or_default();
-            state.fq = Some(TcbBox::new(crate::fq_codel::FqCodelQueue::new(params)));
-            stale
-        };
+        // `tc` says how many flows the table has room for: it is made, and the
+        // old one freed, with the qdisc unlocked.
+        let table = TcbBox::new(crate::fq_codel::FqCodelQueue::new(params));
+        let old = self.qdisc.lock().fq.replace(table);
+        let stale = old.map(|mut fq| fq.take_all()).unwrap_or_default();
         if !stale.is_empty() {
             let bytes: u64 = stale.iter().map(|d| u64::from(d.pkt_len)).sum();
             self.qlen.fetch_sub(stale.len() as u32, Ordering::SeqCst);
@@ -1179,16 +1174,11 @@ impl TxQueue {
         params: crate::fq::FqParams,
     ) {
         self.qdisc_graft(dev, QdiscKind::Fq, handle, params.limit);
-        let stale = {
-            let mut state = self.qdisc.lock();
-            let stale = state
-                .fq_pacing
-                .as_mut()
-                .map(|fq| fq.take_all())
-                .unwrap_or_default();
-            state.fq_pacing = Some(TcbBox::new(crate::fq::FqQueue::new(params)));
-            stale
-        };
+        // `tc` says how many flows the table has room for: it is made, and the
+        // old one freed, with the qdisc unlocked.
+        let table = TcbBox::new(crate::fq::FqQueue::new(params));
+        let old = self.qdisc.lock().fq_pacing.replace(table);
+        let stale = old.map(|mut fq| fq.take_all()).unwrap_or_default();
         if !stale.is_empty() {
             let bytes: u64 = stale.iter().map(|d| u64::from(d.pkt_len)).sum();
             self.qlen.fetch_sub(stale.len() as u32, Ordering::SeqCst);
@@ -1761,13 +1751,13 @@ pub fn set_dev_weight(weight: Option<u32>, rx_bias: Option<u32>, tx_bias: Option
 /// on that CPU's high-priority workqueue pool. Raising is one queued work
 /// (`raise_softirq_irqoff`); running it takes the whole list.
 struct OutputQueue {
-    list: IrqSafeSpinLock<TcbVec<Arc<TxQueue>>>,
+    list: IrqSafeSpinLock<TcbChunks<Arc<TxQueue>>>,
     work: WorkStruct,
 }
 
 static OUTPUT_QUEUES: [OutputQueue; MAX_CPUS] = [const {
     OutputQueue {
-        list: IrqSafeSpinLock::new(TcbVec::new()),
+        list: IrqSafeSpinLock::new(TcbChunks::new()),
         // Built-in domain scoping (#4011 S4, census in
         // `docs/BUILTIN_DOMAIN_SCOPING.md`): `net_tx_action` runs in
         // DRIVER_0 ("net"). Audit: the path is qdisc dequeue (FRAME
@@ -2012,7 +2002,7 @@ pub fn dev_qdisc_change_tx_queue_len(dev: &crate::iface::NetIfaceSnapshot) {
         if q.qdisc_kind() != QdiscKind::PfifoFast {
             return;
         }
-        let mut freed = Vec::new();
+        let mut freed = TcbChunks::new();
         {
             let mut state = q.qdisc.lock();
             for band in &mut state.bands {

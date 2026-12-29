@@ -386,6 +386,24 @@ struct Names {
     vms: crate::tcb_map::TcbSortedMap<u32, narf_lib::tcb_arena::TcbArc<Vm>>,
     queues: crate::tcb_map::TcbSortedMap<u32, narf_lib::tcb_arena::TcbArc<Queue>>,
 }
+impl Names {
+    /// Reserve an ID, for what is reported to the caller before it can be
+    /// looked up. No copy to or from the caller runs under the names' lock: it
+    /// can fault, and wait.
+    fn take_id(next: &mut u32) -> Result<u32, FsError> {
+        let id = *next;
+        *next = id.checked_add(1).ok_or(FsError::OutOfMemory)?;
+        Ok(id)
+    }
+
+    /// Give back an ID that came to nothing. It is the next one again unless
+    /// another was taken meanwhile.
+    fn return_id(next: &mut u32, id: u32) {
+        if *next == id + 1 {
+            *next = id;
+        }
+    }
+}
 #[derive(Debug)]
 pub(crate) struct XeFile {
     names: IrqSafeSpinLock<Names>,
@@ -530,16 +548,11 @@ impl XeFile {
                         Ok(key) => (Ok(()), key),
                         Err(error) => (Err(error), 0),
                     };
-                // Serialize VM removal through allocation/copyout/publication.
-                let names = self.names.lock();
+                // `xe_vm_lookup`'s reference, without a lock over what may
+                // sleep: one that VM_DESTROY takes away from here on leaves
+                // an object that no VM can bind.
                 let vm = if u32_at(&wire, 24) != 0 {
-                    Some(
-                        names
-                            .vms
-                            .get(&u32_at(&wire, 24))
-                            .cloned()
-                            .ok_or(FsError::NotFound)?,
-                    )
+                    Some(self.vm(u32_at(&wire, 24))?)
                 } else {
                     None
                 };
@@ -602,12 +615,9 @@ impl XeFile {
                 if flags & !7 != 0 || flags & 4 != 0 && flags & 2 == 0 {
                     return Err(FsError::InvalidData);
                 }
-                let mut names = self.names.lock();
-                if names.vms.len() >= 64 {
+                if self.names.lock().vms.len() >= 64 {
                     return Err(FsError::OutOfMemory);
                 }
-                let id = names.next_vm;
-                let next = id.checked_add(1).ok_or(FsError::OutOfMemory)?;
                 // xe_svm_init: a fault-mode VM mirrors its creator's address
                 // space (current->mm) once GPUSVM is admitted.
                 let fault = flags & 4 != 0;
@@ -635,11 +645,21 @@ impl XeFile {
                 if let Some(usm) = crate::intel_gpu_xe_usm::for_device(info) {
                     crate::intel_gpu_xe_vm::Vm::assign_asid(&vm, &usm)?;
                 }
+                let id = Names::take_id(&mut self.names.lock().next_vm)?;
                 put32(&mut wire, 12, id);
-                user.write(address, &wire)?;
-                names.vms.insert(id, vm);
-                names.next_vm = next;
-                Ok(())
+                let created = user.write(address, &wire).and_then(|()| {
+                    let mut names = self.names.lock();
+                    // Others may have been made during the copy.
+                    if names.vms.len() >= 64 {
+                        return Err(FsError::OutOfMemory);
+                    }
+                    names.vms.insert(id, vm);
+                    Ok(())
+                });
+                if created.is_err() {
+                    Names::return_id(&mut self.names.lock().next_vm, id);
+                }
+                created
             }
             abi::VM_DESTROY => {
                 let wire = read(user, address, 24)?;
@@ -945,18 +965,12 @@ impl XeFile {
             low_latency,
             ..
         } = prepared;
-        let mut names = self.names.lock();
-        let vm = names
-            .vms
-            .get(&u32_at(&wire, 12))
-            .cloned()
-            .ok_or(FsError::NotFound)?;
+        let vm_id = u32_at(&wire, 12);
+        let vm = self.vm(vm_id)?;
         vm.check()?;
-        if names.queues.len() >= 64 {
+        if self.names.lock().queues.len() >= 64 {
             return Err(FsError::OutOfMemory);
         }
-        let id = names.next_queue;
-        let next = id.checked_add(1).ok_or(FsError::OutOfMemory)?;
         let queue = narf_lib::tcb_arena::TcbArc::new(Queue {
             vm,
             context,
@@ -974,11 +988,29 @@ impl XeFile {
         if low_latency && !low_latency_supported(info) {
             return Err(FsError::NoDevice);
         }
+        let id = Names::take_id(&mut self.names.lock().next_queue)?;
         put32(&mut wire, 20, id);
-        user.write(address, &wire)?;
-        names.queues.insert(id, queue);
-        names.next_queue = next;
-        Ok(())
+        // The copy can fault and wait, so it holds no lock; the VM and the
+        // room are asked for again after it.
+        let created = user.write(address, &wire).and_then(|()| {
+            let mut names = self.names.lock();
+            if names
+                .vms
+                .get(&vm_id)
+                .is_none_or(|vm| !narf_lib::tcb_arena::TcbArc::ptr_eq(vm, &queue.vm))
+            {
+                return Err(FsError::NotFound);
+            }
+            if names.queues.len() >= 64 {
+                return Err(FsError::OutOfMemory);
+            }
+            names.queues.insert(id, queue);
+            Ok(())
+        });
+        if created.is_err() {
+            Names::return_id(&mut self.names.lock().next_queue, id);
+        }
+        created
     }
 
     pub async fn dispatch_user(
@@ -1134,17 +1166,12 @@ impl XeFile {
             }
         };
         if placement & 2 == 0 {
-            let names = self.names.lock();
-            if let Some(vm) = &vm {
-                vm.check()?;
-            }
             let handle = gem.create_for_vm(size, owner, |handle, _| {
                 extensions?;
                 put32(&mut wire, 28, handle);
                 user.write(address, &wire)
             })?;
             mark_handle(handle);
-            drop(names);
             return Ok(());
         }
         let visible = flags & 4 != 0 || !pool.smallbar_enabled();
@@ -1170,7 +1197,6 @@ impl XeFile {
                 match gem.prepare_vram_class(size, owner, pool, visible) {
                     Ok(pending) => pending,
                     Err(FsError::OutOfMemory) if placement & 1 != 0 => {
-                        let names = self.names.lock();
                         if let Some(vm) = &vm {
                             vm.check()?;
                         }
@@ -1180,7 +1206,6 @@ impl XeFile {
                             user.write(address, &wire)
                         })?;
                         mark_handle(handle);
-                        drop(names);
                         return Ok(());
                     }
                     Err(error) => return Err(error),
@@ -1248,8 +1273,7 @@ impl XeFile {
                 .await;
         }
         // Nothing user-visible names this object before successful hardware
-        // retirement. VM destruction during the wait cannot publish an orphan.
-        let names = self.names.lock();
+        // retirement. A VM destroyed during the wait refuses it.
         if let Some(vm) = &vm {
             vm.check()?;
         }
@@ -1257,7 +1281,6 @@ impl XeFile {
             put32(&mut wire, 28, handle);
             user.write(address, &wire)
         })?;
-        drop(names);
         Ok(())
     }
     async fn bind(
