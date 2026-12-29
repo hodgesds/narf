@@ -2734,13 +2734,7 @@ pub(crate) fn dev_change_net_namespace_as(
     if let Some(closed) = lookup(name) {
         nn::call_netdevice_notifiers(nn::NETDEV_UNREGISTER, &closed);
     }
-    let _ = configure_rx_mode(
-        |e| e.name == name,
-        |e| {
-            e.hw_addrs.clear();
-            Ok(())
-        },
-    );
+    flush_hw_addrs(name);
     if !move_net_ns(name, net_ns_id, &there) {
         return Err(19);
     }
@@ -4981,6 +4975,18 @@ pub fn dev_set_allmulti(net_ns_id: u64, ifindex: u32, inc: i32) -> Result<(), i3
             Ok(())
         },
     )
+}
+
+/// `dev_uc_flush` and `dev_mc_flush` of the device `name`: whoever put an address there
+/// loses it.
+pub(crate) fn flush_hw_addrs(name: &str) {
+    let _ = configure_rx_mode(
+        |e| e.name == name,
+        |e| {
+            e.hw_addrs.clear();
+            Ok(())
+        },
+    );
 }
 
 /// `dev_mc_add` / `dev_uc_add`: take a reference on a hardware address.

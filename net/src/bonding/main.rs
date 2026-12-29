@@ -755,6 +755,8 @@ fn bond_take_type(
     if nn::notifier_to_errno(answer) != 0 {
         return Err(EBUSY);
     }
+    // "Flush unicast and multicast addresses": they are of the old type.
+    iface::flush_hw_addrs(&bond.name);
     if slave.is_headerless() {
         // `bond_setup_by_slave`.
         if bond_dev.link_up {

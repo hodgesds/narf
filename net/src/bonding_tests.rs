@@ -3318,3 +3318,40 @@ fn smoke_bond_of_tunnels() -> TestResult {
     run
 }
 kernel_test_in!("net/bonding", smoke_bond_of_tunnels);
+
+/// Linux `bond_enslave`: a bond that takes the type of its first slave has its unicast and
+/// multicast addresses flushed (`dev_uc_flush`, `dev_mc_flush`). A slave of the type that
+/// the bond has leaves them.
+fn smoke_bond_change_of_type_flushes_addresses() -> TestResult {
+    const T0: &str = "bondtt2";
+    const GROUP: [u8; 6] = [0x01, 0, 0x5e, 0, 0, 0x42];
+    let Ok(t0) = tunnel(T0) else {
+        return TestResult::Fail("no tun device");
+    };
+    let run = result((|| {
+        setup(bonding::BOND_MODE_ACTIVEBACKUP)?;
+        let bond = iface::lookup(BOND).ok_or("no bond")?;
+        let (net_ns, ifindex) = (bond.net_ns_id, bond.ifindex);
+        let mine = || {
+            iface::dev_hw_addrs(net_ns, ifindex)
+                .iter()
+                .filter(|held| held.addr == GROUP || held.addr == PEER)
+                .count()
+        };
+        iface::dev_hw_addr_add(net_ns, ifindex, GROUP, false).map_err(|_| "add a group")?;
+        iface::dev_hw_addr_add(net_ns, ifindex, PEER, true).map_err(|_| "add an address")?;
+        bonding::enslave(BOND, S0).map_err(|_| "enslave an Ethernet device")?;
+        bonding::release_slave(BOND, S0).map_err(|_| "release s0")?;
+        if mine() != 2 {
+            return Err("a slave of the type of the bond took its addresses");
+        }
+        bonding::enslave(BOND, T0).map_err(|_| "enslave a tun device")?;
+        if mine() != 0 {
+            return Err("the bond has addresses of the type that it had");
+        }
+        bonding::release_slave(BOND, T0).map_err(|_| "release the tun device")
+    })());
+    tun_detach(t0);
+    run
+}
+kernel_test_in!("net/bonding", smoke_bond_change_of_type_flushes_addresses);

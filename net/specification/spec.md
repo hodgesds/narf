@@ -4368,7 +4368,8 @@ Files: `main` (enslave, release, active slave, carrier), `xmit`, `hash`,
   devices or all of the type `ARPHRD_NONE` (another type is -EOPNOTSUPP): the
   first one gives the bond its type (`bond_take_type`: `NETDEV_PRE_TYPE_CHANGE`,
   which macvlan, ipvlan and a bridge refuse, -EBUSY; then
-  `NETDEV_POST_TYPE_CHANGE`), one of the other type is -EINVAL, and so is the
+  `NETDEV_POST_TYPE_CHANGE`; the unicast and multicast addresses of the bond are
+  flushed between the two), one of the other type is -EINVAL, and so is the
   type `ARPHRD_NONE` in 802.3ad mode. Devices of that type take no address:
   active-backup sets `fail_over_mac` to `active` with the first one, the other
   modes are -EOPNOTSUPP. When such a slave is unregistered as the last one, the
