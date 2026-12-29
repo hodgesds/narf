@@ -339,6 +339,27 @@ impl DmaResv {
         }
     }
 
+    /// Whether work of `usage` is still pending. Unlike [`Self::snapshot`] this
+    /// allocates nothing, for reclaim. No fence may be added or replaced
+    /// meanwhile, as when the caller has the only reference to the buffer.
+    pub fn is_busy(&self, usage: DmaResvUsage) -> bool {
+        let mut at = 0;
+        loop {
+            // Asked without the lock: a foreign fence can enter its driver.
+            let fence = {
+                let fences = self.fences.lock();
+                let Some(entry) = fences.get(at) else {
+                    return false;
+                };
+                (entry.usage <= usage).then(|| entry.fence.fence.clone())
+            };
+            if fence.is_some_and(|fence| !fence.is_signalled()) {
+                return true;
+            }
+            at += 1;
+        }
+    }
+
     /// Publish a batch without any fence callback or final foreign reference
     /// drop under this or the caller's admission lock. Stale snapshots may
     /// prune only their proven-terminal entries; they never remove later work.

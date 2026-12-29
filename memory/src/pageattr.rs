@@ -860,7 +860,8 @@ pub struct WcPages {
 
 impl WcPages {
     /// Allocate, zero and retype `count` pages. The zeroes are in memory when
-    /// this returns, so a non-snooping reader sees them.
+    /// this returns, so a non-snooping reader sees them. A program can ask for
+    /// them, so they leave the kernel the `min` reserve.
     pub fn allocate(count: usize) -> Result<Self, PageAttrError> {
         kernel_root()?;
         let mut frames = Vec::new();
@@ -868,7 +869,7 @@ impl WcPages {
             .try_reserve_exact(count)
             .map_err(|_| PageAttrError::NoFrame)?;
         for _ in 0..count {
-            let Ok(frame) = crate::frame::alloc_frame() else {
+            let Ok(frame) = crate::frame::alloc_frame_above_min() else {
                 crate::frame::free_frame_batch(&frames);
                 return Err(PageAttrError::NoFrame);
             };
