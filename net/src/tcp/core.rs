@@ -284,6 +284,8 @@ pub struct Tcb {
     /// IPv4 next hop `remote_mac` belongs to (the route's gateway, or the
     /// peer itself on-link — `rt_nexthop`).
     pub nexthop: [u8; 4],
+    /// What the table of neighbours is told of the next hop, and when.
+    pub(super) neigh: super::neigh::Neighbour,
     /// `sk_bound_dev_if`: only segments that arrive on this device match the
     /// socket, and a connection's segments leave through it, to a next hop
     /// among that device's neighbours; 0 is any device, and routes each
@@ -879,7 +881,7 @@ fn emit_tcb_frame_on(
 ) -> Result<(), TxRefusal> {
     let charge = sending == Sending::Charged;
     let iface_name = dev.name.as_str();
-    let (net_ns_id, is_ipv6, mut info, tstamp, unheard, now_ns) = {
+    let (net_ns_id, is_ipv6, mut info, tstamp, unheard, now_ns, looks_at_neighbour) = {
         let mut tcb = arc.lock();
         // `tcp_clock_cache`, for what is stamped with it.
         let now_ns = match charge || tcb.tstamp.is_some() {
@@ -912,6 +914,7 @@ fn emit_tcb_frame_on(
             tstamp,
             tcb.unheard.then_some((tcb.id, tcb.refused, tcb.on_syn)),
             now_ns,
+            super::neigh::is_due(&tcb),
         )
     };
     // A frame that is not transmitted gives its pool buffer back to the pool
@@ -956,6 +959,11 @@ fn emit_tcb_frame_on(
     if !accepted {
         discard(frame);
         return Ok(());
+    }
+    if looks_at_neighbour {
+        if let Some(mac) = super::neigh::output(arc, dev) {
+            frame.bytes_mut()[..6].copy_from_slice(&mac);
+        }
     }
     // `ip_finish_output2` → `neigh_output`: an unresolved next hop queues the
     // frame on the neighbour instead of waiting for it.
@@ -1132,7 +1140,7 @@ fn segments6(
     }
 }
 
-fn flow6(t: &Tcb) -> crate::ipv6::route::Flow6<'static> {
+pub(super) fn flow6(t: &Tcb) -> crate::ipv6::route::Flow6<'static> {
     let (local, peer) = (t.local_port, t.remote_port);
     crate::ipv6::route::Flow6 {
         prefs: t.srcprefs6,
@@ -1183,7 +1191,7 @@ fn route6(
 
 /// The neighbour that packets for `remote` go to on `device`; the rest as in
 /// [`route6`].
-fn nexthop6(
+pub(super) fn nexthop6(
     net_ns_id: u64,
     device: &str,
     remote: &[u8; 16],
@@ -1468,6 +1476,7 @@ impl Tcb {
             remote_port,
             remote_mac,
             nexthop: remote_addr,
+            neigh: Default::default(),
             oif: 0,
             priority: 0,
             route_by: crate::route::RouteBy::default(),
@@ -5609,6 +5618,7 @@ pub fn set_route_by(id: u32, mut by: crate::route::RouteBy) -> Result<(), ()> {
             // The device is looked up with the next segment.
             t.egress = None;
             t.tx_bind = None;
+            t.neigh.reset();
             if let Some(mac) = mac {
                 t.remote_mac = mac;
             }
@@ -5620,6 +5630,7 @@ pub fn set_route_by(id: u32, mut by: crate::route::RouteBy) -> Result<(), ()> {
     let found = ipv4_tcp_route(&way, local, peer);
     let mut t = arc.lock();
     t.egress = None;
+    t.neigh.reset();
     // The queue belongs to the device (`sk_tx_queue_clear`).
     t.tx_bind = None;
     if let Ok(found) = found {
@@ -5712,6 +5723,7 @@ pub fn set_bound_device(id: u32, oif: u32) {
         t.oif = oif;
         t.remote_mac = mac.unwrap_or([0; 6]);
         t.nexthop = nexthop;
+        t.neigh.reset();
         t.egress = egress;
         // `sk_tx_queue_clear`.
         t.tx_bind = None;
@@ -6648,6 +6660,7 @@ fn dst_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             let mac = crate::ipv6::ndp::neigh_lookup_in(ns, &dev.name, &neighbor).unwrap_or([0; 6]);
             let mut t = arc.lock();
             t.remote_mac = mac;
+            t.neigh.reset();
             // The queue belongs to the device (`sk_tx_queue_clear`).
             t.tx_bind = None;
             // Its MTU bounds the segment that is resent next.
@@ -6682,6 +6695,7 @@ fn dst_reset(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
     }
     t.nexthop = nexthop;
     t.remote_mac = mac;
+    t.neigh.reset();
     if !same_dev {
         t.tx_bind = None;
         t.egress = Some(dev.into());
@@ -9749,6 +9763,10 @@ fn handle_ack(
         !flags.not_dup || flags.data_sacked || flags.dsack || t.loss.ca_state != CaState::Open;
     if (ack_in_range && dubious) || (old_ack && !blocks.is_empty()) {
         rexmit = recovery::fastretrans_alert(&mut t, &mut flags, prior_una);
+    }
+    // `FLAG_FORWARD_PROGRESS`, or an ACK that says again what is known: the way works.
+    if ack_in_range && !idle && (flags.advanced || flags.data_sacked || !flags.not_dup) {
+        t.neigh.confirm();
     }
     super::delivery::acked(&mut t, delivered.newest_mark(), prior_delivered, now);
     if t.loss.ca_state != CaState::Loss {

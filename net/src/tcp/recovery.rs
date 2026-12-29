@@ -2280,6 +2280,7 @@ pub(crate) fn syn_acked(t: &mut Tcb, tsecr: Option<u32>) {
     // back to its initial default."
     t.cong.ssthresh = INFINITE_SSTHRESH;
     super::metrics::init(t);
+    t.neigh.confirm();
     super::mtu_probe::begin(t);
     let segs = segs.min(t.cong.cwnd_clamp);
     t.cong.cwnd = t.cong.mss.min(path_mss(t)).saturating_mul(segs);

@@ -70,6 +70,7 @@ pub mod metrics_genl;
 pub mod mib;
 pub mod migrate;
 pub mod mtu_probe;
+mod neigh;
 pub mod options;
 mod peer_fin;
 pub mod pkt_options;

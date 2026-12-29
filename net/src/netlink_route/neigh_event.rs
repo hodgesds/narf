@@ -6,20 +6,55 @@
 
 //! What listeners are told of the neighbours that the kernel changes itself: `RTM_NEWNEIGH`
 //! for one with another state or address, `RTM_DELNEIGH` for one that is gone. What a
-//! program changes is told of with the answer to its request.
+//! program changes is told of with the answer to its request. [`Usage`] is what each message
+//! says of the use of a neighbour.
 
 use alloc::vec::Vec;
 
 use narf_lib::sync::IrqSafeSpinLock;
 use narf_lib::tcb_arena::{TcbString, TcbVec};
+use narf_scheduler::narf_time::monotonic_ns;
 
 use super::{
-    build_newneigh, clear_multipart, ifindex_for_name_in, multicast, NeighInfo, AF_INET, AF_INET6,
-    NTF_ROUTER, NUD_DELAY, NUD_FAILED, NUD_INCOMPLETE, NUD_PERMANENT, NUD_PROBE, NUD_REACHABLE,
-    NUD_STALE, RTM_DELNEIGH,
+    build_newneigh, clear_multipart, ifindex_for_name_in, multicast, push_rtattr, NeighInfo,
+    AF_INET, AF_INET6, NTF_ROUTER, NUD_DELAY, NUD_FAILED, NUD_INCOMPLETE, NUD_PERMANENT, NUD_PROBE,
+    NUD_REACHABLE, NUD_STALE, RTM_DELNEIGH,
 };
 use crate::arp_cache::{ArpEntry, ArpState};
 use crate::ipv6::ndp::{Neigh, NeighState};
+
+/// What a message says of the use of a neighbour: `struct nda_cacheinfo` and NDA_PROBES.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Usage {
+    /// Since when nobody has confirmed that it is there, in nanoseconds, and the same for
+    /// the last packet that was sent to it and for the last change of its state or address.
+    pub(crate) confirmed_ns: u64,
+    pub(crate) used_ns: u64,
+    pub(crate) updated_ns: u64,
+    /// Who holds it, the table not counted: a timer that runs for it, and who tells of it.
+    pub(crate) references: u32,
+    /// How often it was asked, or what counts for that.
+    pub(crate) probes: u32,
+}
+
+impl Usage {
+    /// `__neigh_fill_info`: put the two attributes behind the addresses in `body`.
+    pub(super) fn push(&self, body: &mut Vec<u8>) {
+        const NDA_CACHEINFO: u16 = 3;
+        const NDA_PROBES: u16 = 4;
+        /// `jiffies_to_clock_t`: a hundred in a second.
+        const TICK_NS: u64 = 10_000_000;
+        push_rtattr(body, NDA_PROBES, &self.probes.to_ne_bytes());
+        let mut info = [0u8; 16];
+        let ages = [self.confirmed_ns, self.used_ns, self.updated_ns];
+        let words = ages.map(|age| (age / TICK_NS) as u32);
+        let words = words.into_iter().chain([self.references]);
+        for (place, word) in info.chunks_exact_mut(4).zip(words) {
+            place.copy_from_slice(&word.to_ne_bytes());
+        }
+        push_rtattr(body, NDA_CACHEINFO, &info);
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum Address {
@@ -36,6 +71,7 @@ pub(crate) struct Event {
     address: Address,
     mac: Option<[u8; 6]>,
     state: u16,
+    usage: Usage,
     is_router: bool,
     is_gone: bool,
 }
@@ -58,13 +94,14 @@ impl Event {
             address: Address::V4(ip),
             mac: is_valid.then_some(entry.mac),
             state,
+            usage: entry.usage(monotonic_ns()),
             is_router: false,
             is_gone: false,
         }
     }
 
     /// The IPv6 neighbour of namespace `net_ns_id` is `neigh` now.
-    pub(crate) fn of_ipv6(net_ns_id: u64, neigh: &Neigh) -> Self {
+    pub(crate) fn of_ipv6(net_ns_id: u64, neigh: &Neigh, usage: Usage) -> Self {
         let state = match neigh.state {
             NeighState::Incomplete => NUD_INCOMPLETE,
             NeighState::Reachable if neigh.deadline_ns == 0 => NUD_PERMANENT,
@@ -80,17 +117,23 @@ impl Event {
             address: Address::V6(neigh.ip),
             mac: neigh.mac,
             state,
+            usage,
             is_router: neigh.is_router,
             is_gone: false,
         }
     }
 
+    /// Whoever tells of it holds it, besides the timer that runs for it if one does.
+    pub(crate) fn held(mut self) -> Self {
+        self.usage.references += 1;
+        self
+    }
+
     /// It is not in the table any more.
-    pub(crate) fn gone(self) -> Self {
-        Self {
-            is_gone: true,
-            ..self
-        }
+    pub(crate) fn gone(mut self) -> Self {
+        self.is_gone = true;
+        self.usage.references = 0;
+        self
     }
 }
 
@@ -112,6 +155,7 @@ pub(crate) fn tell(event: &Event) {
         ifindex,
         state: event.state,
         flags: if event.is_router { NTF_ROUTER } else { 0 },
+        usage: event.usage,
     };
     let mut message = build_newneigh(&neigh, 0, 0);
     clear_multipart(&mut message);
@@ -138,7 +182,7 @@ pub(crate) fn tell_soon(events: Vec<Event>) {
         return;
     }
     WAITING.lock().extend(events);
-    crate::ipv6::timer::arm_at(narf_scheduler::narf_time::monotonic_ns());
+    crate::ipv6::timer::arm_at(monotonic_ns());
 }
 
 pub(crate) fn tell_waiting() {

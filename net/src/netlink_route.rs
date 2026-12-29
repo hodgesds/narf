@@ -927,6 +927,7 @@ struct NeighInfo<'a> {
     ifindex: u32,
     state: u16,
     flags: u8,
+    usage: neigh_event::Usage,
 }
 
 fn build_newneigh(neigh: &NeighInfo<'_>, seq: u32, pid: u32) -> Vec<u8> {
@@ -942,6 +943,7 @@ fn build_newneigh(neigh: &NeighInfo<'_>, seq: u32, pid: u32) -> Vec<u8> {
     if let Some(mac) = neigh.mac {
         push_rtattr(&mut body, NDA_LLADDR, &mac);
     }
+    neigh.usage.push(&mut body);
     frame_message(RTM_NEWNEIGH, NLM_F_MULTI, seq, pid, &body)
 }
 

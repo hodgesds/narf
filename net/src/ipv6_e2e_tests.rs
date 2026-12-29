@@ -955,8 +955,8 @@ fn smoke_v6_neigh_stale_delay_probe() -> TestResult {
         }
     }
 
-    // age_tick fires the DELAY timer → Probe.
-    ndp::age_tick(2);
+    // age_tick fires the DELAY timer → Probe: nobody has confirmed the address lately.
+    ndp::age_tick(narf_scheduler::narf_time::monotonic_ns());
 
     let neigh_list = ndp::neigh_list();
     let entry = match neigh_list

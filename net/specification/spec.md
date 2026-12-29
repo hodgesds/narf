@@ -1481,8 +1481,8 @@ then the first of them is the primary now (RTM_NEWADDR), respecting its
 prefix-route flag. `RTM_NEWNEIGH`/`RTM_DELNEIGH` update IPv4 ARP or
 IPv6 NDP state through the same interface-bound authority. IPv4 neighbours
 live in `arp_cache`, the table resolution uses: the RTM_GETNEIGH dump lists
-it with each entry's NUD state (NDA_LLADDR only for a valid entry,
-`neigh_fill_info`), as `/proc/net/arp` does, and RTM_NEWNEIGH /
+it with each entry's NUD state (NDA_LLADDR only for a valid entry, NDA_PROBES,
+NDA_CACHEINFO, `neigh_fill_info`), as `/proc/net/arp` does, and RTM_NEWNEIGH /
 RTM_DELNEIGH write it (`arp_cache::insert` / `arp_cache::remove`), with the
 namespace's next-hop cache, releasing frames queued on the neighbour.
 The stack-daemon launcher performs delegation as a kernel-held transfer from a
@@ -5929,7 +5929,15 @@ References (public-only, all IETF documents):
   packet for it is dropped, and `RTM_NEWNEIGH` gets `ENOBUFS`. At the end of its reachable
   time a neighbour of either family is stale, or, if it was used in the last
   `delay_first_probe_time`, asked after that time (`neigh_timer_handler`,
-  `arp_cache::timer_pass`, `ndp::timer_pass`): the same work sees to it. Listeners to
+  `arp_cache::timer_pass`, `ndp::timer_pass`): the same work sees to it. Whoever knows that
+  a neighbour is there says so (`arp_cache::confirm`, `ndp::neigh_confirm`, `neigh_confirm`):
+  a TCP connection with the segment after an ACK that made progress (`tcp::neigh`,
+  `sk_dst_confirm`), a program with `MSG_CONFIRM`, and over IPv6 a redirect of a router and a
+  Packet Too Big. Its reachable time then begins anew, and if it is to be asked soon, it is
+  reachable again instead. Each segment of a connection uses the neighbour, looking at the
+  table once in a jiffy at most, and goes to the address that it has now. Messages say how
+  often a neighbour was asked (NDA_PROBES), and since when it was not confirmed, used and
+  changed (NDA_CACHEINFO, `neigh_event::Usage`). Listeners to
   `RTNLGRP_NEIGH` hear of each change of a state or an address that the kernel makes itself,
   but not of a neighbour that begins to be asked for or is delayed, and of each neighbour that
   it takes away (`netlink_route::neigh_event`, `__neigh_notify`). With `gc_thresh1` (128) or

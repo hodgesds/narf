@@ -188,6 +188,70 @@ fn changes_of_neighbours_are_told() -> TestResult {
 }
 kernel_test_in!("net/ipv6_neigh", changes_of_neighbours_are_told);
 
+/// `neigh_confirm`, `neigh_timer_handler`: a neighbour that somebody has heard from through
+/// it is reachable for longer, and one that is to be asked is not. Messages tell when it was
+/// confirmed.
+fn whoever_sends_confirms_a_neighbour() -> TestResult {
+    const NAME: &str = "v6neigh-conf";
+    /// `RTNLGRP_NEIGH`.
+    const GROUP: u32 = 1 << 2;
+    with_net(0x7636_004f, &[NAME], |net| {
+        let near = link_local(6);
+        let enter = |state, deadline_ns| {
+            let neigh = ndp::Neigh {
+                iface: NAME.into(),
+                ip: near,
+                mac: Some(PEER_MAC),
+                state,
+                is_router: false,
+                deadline_ns,
+            };
+            ndp::neigh_upsert_in(net, neigh);
+        };
+        let ends = || {
+            let neighbours = ndp::neigh_list_in(net);
+            let neighbour = neighbours.iter().find(|n| n.ip == near);
+            neighbour.map_or(0, |n| n.deadline_ns)
+        };
+        neigh6::set(net, NAME, Var::BaseReachableTime, 60_000);
+        let soon = monotonic_ns() + 10_000 * MS;
+        enter(NeighState::Reachable, soon);
+        ndp::neigh_confirm(net, NAME, &near);
+        if ends() <= soon {
+            return Err("a confirmation does not make the reachable time longer");
+        }
+        // What listeners hear when its time to be asked has come: the state, and since when
+        // it is not confirmed.
+        let due = |confirms: bool| {
+            let _ = ndp::neigh_remove_in(net, NAME, &near);
+            enter(NeighState::Stale, 0);
+            let _ = ndp::neigh_lookup_in(net, NAME, &near);
+            let at = ends();
+            if confirms {
+                ndp::neigh_confirm(net, NAME, &near);
+            }
+            let messages = told(net, GROUP, || {
+                let _ = ndp::timer_pass(at);
+            });
+            let word = |m: &alloc::vec::Vec<u8>| {
+                let info = attr(m, 12, 3)?.first_chunk::<4>()?;
+                Some((m[24], u32::from_ne_bytes(*info)))
+            };
+            messages.first().and_then(word).unwrap_or_default()
+        };
+        if !matches!(due(true), (2, since) if since < 1000)
+            || state_of(net, near) != Some(NeighState::Reachable)
+        {
+            return Err("a neighbour that was confirmed is asked");
+        }
+        if !matches!(due(false), (0x10, since) if since >= 12_000) {
+            return Err("a neighbour that nobody has confirmed is not asked");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/ipv6_neigh", whoever_sends_confirms_a_neighbour);
+
 /// `__neigh_event_send`: what waits for one neighbour keeps to `unres_qlen_bytes`, and the
 /// oldest makes room.
 fn what_waits_keeps_to_unres_qlen() -> TestResult {

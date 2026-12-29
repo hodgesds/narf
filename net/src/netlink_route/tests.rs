@@ -557,6 +557,7 @@ fn newneigh_wire_layout_carries_ipv4_destination_and_mac() -> narf_kernel_test::
             ifindex: 3,
             state: NUD_STALE,
             flags: 0,
+            usage: Default::default(),
         },
         31,
         0,

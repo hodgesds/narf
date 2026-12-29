@@ -579,6 +579,8 @@ fn the_end_of_the_reachable_time_is_told() -> TestResult {
             arp_cache::__force_retrans_due(DEV, busy);
             tcp_stack::neigh_tick();
         };
+        // It has answered so long ago that it is asked again.
+        ARP.set(NET, DEV, Var::DelayFirstProbeTime, 0);
         if hear(&asks) != [(NEWNEIGH, 7, 0x10)] {
             return Err("listeners do not hear that a neighbour is asked");
         }
@@ -590,3 +592,73 @@ fn the_end_of_the_reachable_time_is_told() -> TestResult {
     })
 }
 kernel_test_in!("net/arp_neigh", the_end_of_the_reachable_time_is_told);
+
+/// `neigh_confirm`, `neigh_timer_handler`: a neighbour that somebody has heard from through
+/// it is reachable for longer, and one that is to be asked is not. Messages tell when it was
+/// confirmed, used and changed, and how often it was asked.
+fn whoever_sends_confirms_a_neighbour() -> TestResult {
+    const NET: u64 = 0x7636_00cd;
+    const DEV: &str = "v4neigh-conf";
+    /// `RTNLGRP_NEIGH`.
+    const GROUP: u32 = 1 << 2;
+    with_net4(NET, &[DEV], || {
+        let near = [10, 78, 0, 6];
+        ARP.set(NET, DEV, Var::BaseReachableTime, 60_000);
+        arp_cache::insert(DEV, near, PEER);
+        let ends = || arp_cache::get_entry(DEV, near).map_or(0, |entry| entry.expires_at);
+        let first = ends();
+        arp_cache::confirm(DEV, near);
+        if ends() <= first {
+            return Err("a confirmation does not make the reachable time longer");
+        }
+        // It was reachable once, and is used again.
+        let becomes_old = || {
+            arp_cache::__insert_with_expiry(DEV, near, PEER, 1);
+            let _ = arp_cache::lookup(DEV, near);
+            arp_cache::entry_state(DEV, near) == Some(ArpState::Delay)
+        };
+        let ask = || {
+            arp_cache::__force_retrans_due(DEV, near);
+            tcp_stack::neigh_tick();
+        };
+        if !becomes_old() {
+            return Err("setup: the neighbour is not to be asked");
+        }
+        let _ = sent4();
+        arp_cache::confirm(DEV, near);
+        let messages = told(NET, GROUP, ask);
+        let reachable = arp_cache::entry_state(DEV, near) == Some(ArpState::Reachable);
+        if !reachable || !requests(near).is_empty() {
+            return Err("a neighbour that was confirmed is asked");
+        }
+        let word = |bytes: &[u8], at: usize| {
+            let word = bytes.get(at..at + 4).and_then(|word| word.try_into().ok());
+            word.map_or(u32::MAX, u32::from_ne_bytes)
+        };
+        // NDA_CACHEINFO in hundredths of a second, and NDA_PROBES.
+        let tells = |message: &Vec<u8>| {
+            let info = attr(message, 12, 3).unwrap_or_default();
+            let probes = attr(message, 12, 4).unwrap_or_default();
+            let ages = [0, 4, 8].map(|at| word(info, at));
+            (message[24], ages, word(info, 12), word(probes, 0))
+        };
+        let recent = |age: u32| age < 1000;
+        let messages: Vec<_> = messages.iter().map(tells).collect();
+        if !matches!(&messages[..], [(2, ages, 1, 0)] if ages.iter().all(|age| recent(*age))) {
+            return Err("the message does not tell of the confirmation");
+        }
+        if !becomes_old() {
+            return Err("setup: the neighbour is not to be asked again");
+        }
+        let messages: Vec<_> = told(NET, GROUP, ask).iter().map(tells).collect();
+        let is_old = |ages: &[u32; 3]| ages[0] >= 12_000 && recent(ages[1]) && recent(ages[2]);
+        if !matches!(&messages[..], [(0x10, ages, 1, 0)] if is_old(ages)) {
+            return Err("the message does not tell that nobody has confirmed the neighbour");
+        }
+        if requests(near) != [PEER] {
+            return Err("a neighbour that nobody has confirmed is not asked");
+        }
+        Ok(())
+    })
+}
+kernel_test_in!("net/arp_neigh", whoever_sends_confirms_a_neighbour);

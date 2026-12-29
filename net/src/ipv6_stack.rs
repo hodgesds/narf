@@ -4132,15 +4132,17 @@ fn update_path_mtu(net_ns_id: u64, iface: &str, ifindex: u32, hop_limit: u8, bod
         ..Default::default()
     };
     let route = crate::ipv6::route::lookup_flow_in(net_ns_id, &sent.dst_ip, Some(iface), &flow);
-    let out = match route {
-        crate::ipv6::route::NextHop::Direct(out)
-        | crate::ipv6::route::NextHop::Gateway { iface: out, .. } => out,
+    let (out, next) = match route {
+        crate::ipv6::route::NextHop::Direct(out) => (out, sent.dst_ip),
+        crate::ipv6::route::NextHop::Gateway { iface, gateway } => (iface, gateway),
         crate::ipv6::route::NextHop::Unreachable => return,
     };
+    // `__ip6_rt_update_pmtu`: the packet has got further than to the neighbour.
+    ndp::neigh_confirm(net_ns_id, &out, &next);
     let Some(out) = crate::iface::lookup_in(net_ns_id, &out) else {
         return;
     };
-    // `__ip6_rt_update_pmtu`: a route that locks its MTU is no exception.
+    // A route that locks its MTU is no exception.
     let route = crate::ipv6::route::packet_metrics_in(net_ns_id, &sent.dst_ip, &out.name, &flow);
     if mtu >= path_mtu_by(&out, &sent.dst_ip, &route) {
         return;

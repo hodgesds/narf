@@ -27,9 +27,8 @@
 //!
 //! The caches of a network namespace hold `gc_thresh3` entries together, those that an
 //! administrator entered to stay not counted. Above `gc_thresh2` those go that did not
-//! answer and those that nobody has confirmed for some seconds (`neigh_forced_gc()` in
-//! `net/core/neighbour.c`). If there is still no room for a new one, the entry of least use
-//! goes, and of those the one with the oldest `last_used_ns`.
+//! answer and those that have not changed for some seconds (`neigh_forced_gc()` in
+//! `net/core/neighbour.c`). If there is still no room for a new one, it is refused.
 //!
 //! How long and how often everything is done is what `net.ipv4.neigh.<dev>` of the device
 //! says ([`narf_lib::sysctl::neigh4`]).
@@ -67,7 +66,7 @@ use narf_scheduler::narf_time;
 
 use crate::iface;
 use crate::ipv6::timer;
-use crate::netlink_route::neigh_event::{self, Event};
+use crate::netlink_route::neigh_event::{self, Event, Usage};
 use crate::pkt;
 use crate::raw_sock::SKB_TRUESIZE_OVERHEAD;
 
@@ -149,13 +148,15 @@ pub struct ArpEntry {
     /// Monotonic nanosecond timestamp when the entry becomes Stale
     /// (only meaningful in Reachable state).
     pub expires_at: u64,
-    /// Monotonic nanosecond timestamp of last use. Used for LRU eviction.
+    /// When a packet was last sent to it (`neigh->used`), or when it was entered.
     pub last_used_ns: u64,
-    /// How far the questions of the resolution in flight have come (`neigh->probes`):
+    /// When it was last known to be there (`neigh->confirmed`): it said so itself, or
+    /// [`confirm`] was called. Before the start of the clock for one that has never been.
+    confirmed_at: i64,
+    /// How far the questions of the last resolution have come (`neigh->probes`):
     /// UCAST_PROBES of them go to the known address, which a resolution has none for,
     /// then APP_PROBES to programs, and the others to the link. Compared against
-    /// [`max_probes`] to decide when to give up. Reset to 0 whenever a reply confirms the
-    /// entry.
+    /// [`max_probes`] to decide when to give up. An answer leaves the count as it is.
     pub requests_outstanding: u32,
     /// Monotonic deadline for the next retransmit while Incomplete or
     /// Probe: the expiry of the neighbour's resolution timer
@@ -171,6 +172,34 @@ impl ArpEntry {
     /// changes it.
     pub(crate) fn is_permanent(&self) -> bool {
         self.state == ArpState::Reachable && self.expires_at == u64::MAX
+    }
+
+    /// NUD_IN_TIMER: something happens to it by itself.
+    fn in_timer(&self) -> bool {
+        !self.is_permanent() && !matches!(self.state, ArpState::Stale | ArpState::Failed)
+    }
+
+    /// For how long nobody has confirmed it.
+    fn unconfirmed_ns(&self, now: u64) -> u64 {
+        u64::try_from(now as i64 - self.confirmed_at).unwrap_or(0)
+    }
+
+    /// For how long it has not been used, or confirmed if that was later
+    /// (`neigh_periodic_work`).
+    fn idle_ns(&self, now: u64) -> u64 {
+        let unused = now.saturating_sub(self.last_used_ns);
+        unused.min(self.unconfirmed_ns(now))
+    }
+
+    /// What messages tell of it at `now`.
+    pub(crate) fn usage(&self, now: u64) -> Usage {
+        Usage {
+            confirmed_ns: self.unconfirmed_ns(now),
+            used_ns: now.saturating_sub(self.last_used_ns),
+            updated_ns: now.saturating_sub(self.updated_at),
+            references: u32::from(self.in_timer() && self.state_at(now) == self.state),
+            probes: self.requests_outstanding,
+        }
     }
 
     /// The state at `now`: an entry that was not confirmed in time is stale.
@@ -196,6 +225,12 @@ static CACHES: IrqSafeSpinLock<TcbVec<IfaceArpCache>> = IrqSafeSpinLock::new(Tcb
 
 fn now_ns() -> u64 {
     narf_time::monotonic_ns()
+}
+
+/// `neigh_alloc`: the time of the last confirmation of one that was never confirmed. It is
+/// long over.
+fn never_confirmed(iface_name: &str, now: u64) -> i64 {
+    now as i64 - 2 * time_ns(iface_name, Var::BaseReachableTime) as i64
 }
 
 /// How often `neigh_forced_gc` runs above `gc_thresh2`, and how long an entry is safe from
@@ -304,7 +339,6 @@ pub fn lookup(iface_name: &str, ip: [u8; 4]) -> Option<[u8; 6]> {
     if stale {
         entry.state = ArpState::Delay;
         entry.updated_at = now;
-        entry.requests_outstanding = 0;
         entry.retrans_at = now + time_ns(iface_name, Var::DelayFirstProbeTime);
     }
     entry.last_used_ns = now;
@@ -316,6 +350,23 @@ pub fn lookup(iface_name: &str, ip: [u8; 4]) -> Option<[u8; 6]> {
         }
     }
     Some(mac)
+}
+
+/// `neigh_confirm`: somebody who sends to the neighbour `ip` knows that it is there. One that
+/// is reachable is so for another reachable time from now on, and one that waits to be asked
+/// is not asked ([`poll_resolution`]).
+pub fn confirm(iface_name: &str, ip: [u8; 4]) {
+    let now = now_ns();
+    let mut g = CACHES.lock();
+    let cache = g.iter_mut().find(|cache| cache.name == iface_name);
+    let Some(entry) = cache.and_then(|cache| cache.entries.get_mut(&ip)) else {
+        return;
+    };
+    entry.confirmed_at = now as i64;
+    if entry.state_at(now) == ArpState::Reachable && !entry.is_permanent() {
+        // The timer looks again when the old time is over.
+        entry.expires_at = now.saturating_add(reachable_ns(iface_name));
+    }
 }
 
 /// Insert or refresh an `(ip, mac)` mapping. On a new entry the state
@@ -379,6 +430,7 @@ fn write_mapping(
     let mut g = CACHES.lock();
     let known = get_or_create_cache(&mut g, iface_name).get(&ip).copied();
     let mut updated_at = now;
+    let mut confirmed_at = never_confirmed(iface_name, now);
     let mut usable = false;
     let mut gone = Vec::new();
     if let Some(entry) = known {
@@ -387,12 +439,21 @@ fn write_mapping(
         if entry.is_permanent() {
             return (false, None);
         }
+        if entry.mac == mac {
+            confirmed_at = entry.confirmed_at;
+        }
         let valid = !matches!(entry.state, ArpState::Incomplete | ArpState::Failed);
         if valid
             && entry.mac != mac
             && mode == MappingUpdate::RefreshExisting
             && now.saturating_sub(entry.updated_at) <= time_ns(iface_name, Var::Locktime)
         {
+            // "Update confirmed timestamp for neighbour entry after we received ARP packet
+            // even if it doesn't change IP to MAC binding."
+            let entry = get_or_create_cache(&mut g, iface_name).get_mut(&ip);
+            if let Some(entry) = entry.filter(|_| state == ArpState::Reachable) {
+                entry.confirmed_at = now as i64;
+            }
             return (false, None);
         }
         // neigh_update preserves a valid entry's state and timer when an
@@ -409,13 +470,17 @@ fn write_mapping(
     {
         return (false, None);
     }
+    if state == ArpState::Reachable {
+        confirmed_at = now as i64;
+    }
     let entry = ArpEntry {
         mac,
         state,
         updated_at,
         expires_at: now.saturating_add(reachable_ns(iface_name)),
-        last_used_ns: now,
-        requests_outstanding: 0,
+        last_used_ns: known.map_or(now, |known| known.last_used_ns),
+        confirmed_at,
+        requests_outstanding: known.map_or(0, |known| known.requests_outstanding),
         retrans_at: 0,
         asked_for: [0; 4],
     };
@@ -429,7 +494,7 @@ fn write_mapping(
         crate::route::gateway_changed(iface_name, ip);
     }
     let is_new = known.is_none_or(|known| known.state != state || known.mac != mac);
-    let event = is_new.then(|| Event::of_ipv4(net_ns_id, iface_name, ip, &entry));
+    let event = is_new.then(|| Event::of_ipv4(net_ns_id, iface_name, ip, &entry).held());
     (true, event)
 }
 
@@ -498,6 +563,10 @@ fn start_probes(
         updated_at: now,
         expires_at: known.map_or(0, |entry| entry.expires_at),
         last_used_ns: now,
+        confirmed_at: known.map_or_else(
+            || never_confirmed(iface_name, now),
+            |entry| entry.confirmed_at,
+        ),
         // The first question is the caller's.
         requests_outstanding: 1,
         retrans_at: now + retrans_ns(iface_name),
@@ -512,7 +581,7 @@ fn start_probes(
     }
     if !asks {
         entry.state = ArpState::Failed;
-        entry.requests_outstanding = 0;
+        entry.requests_outstanding = known.map_or(0, |entry| entry.requests_outstanding);
         entry.retrans_at = 0;
     }
     get_or_create_cache(caches, iface_name).insert(ip, entry);
@@ -558,16 +627,19 @@ pub(crate) fn insert_permanent(iface_name: &str, ip: [u8; 4], mac: [u8; 6]) {
     let now = now_ns();
     let mut g = CACHES.lock();
     let map = get_or_create_cache(&mut g, iface_name);
-    if !map.contains_key(&ip) {
+    let known = map.get(&ip).copied();
+    if known.is_none() {
         ARP.add_stat(ARP.namespace_of(iface_name), Stat::Allocs, 1);
     }
+    let same = known.filter(|known| known.is_permanent() && known.mac == mac);
     let entry = ArpEntry {
         mac,
         state: ArpState::Reachable,
-        updated_at: now,
+        updated_at: same.map_or(now, |known| known.updated_at),
         expires_at: u64::MAX,
-        last_used_ns: now,
-        requests_outstanding: 0,
+        last_used_ns: known.map_or(now, |known| known.last_used_ns),
+        confirmed_at: now as i64,
+        requests_outstanding: known.map_or(0, |known| known.requests_outstanding),
         retrans_at: 0,
         asked_for: [0; 4],
     };
@@ -665,13 +737,29 @@ pub(crate) fn poll_resolution_with_failure(
     if now < entry.retrans_at {
         return ResolutionStep::Wait;
     }
+    let net_ns_id = ARP.namespace_of(iface_name);
     let is_suspected = entry.state == ArpState::Delay;
+    if is_suspected && entry.unconfirmed_ns(now) <= time_ns(iface_name, Var::DelayFirstProbeTime) {
+        // It is there, as whoever sends to it says.
+        entry.state = ArpState::Reachable;
+        entry.updated_at = now;
+        entry.retrans_at = 0;
+        let left = reachable_ns(iface_name).saturating_sub(entry.unconfirmed_ns(now));
+        entry.expires_at = now.saturating_add(left);
+        let (event, ends) = (
+            Event::of_ipv4(net_ns_id, iface_name, ip, entry),
+            entry.expires_at,
+        );
+        drop(g);
+        neigh_event::tell(&event);
+        timer::arm_at(ends);
+        return ResolutionStep::Wait;
+    }
     if is_suspected {
         entry.state = ArpState::Probe;
         entry.requests_outstanding = 0;
         entry.updated_at = now;
     }
-    let net_ns_id = ARP.namespace_of(iface_name);
     if entry.requests_outstanding >= max_probes(iface_name, entry.state) {
         entry.state = ArpState::Failed;
         entry.updated_at = now;
@@ -679,7 +767,7 @@ pub(crate) fn poll_resolution_with_failure(
         // must not keep a MAC that a later lookup could hand out.
         entry.mac = [0u8; 6];
         entry.retrans_at = 0;
-        let event = Event::of_ipv4(net_ns_id, iface_name, ip, entry);
+        let event = Event::of_ipv4(net_ns_id, iface_name, ip, entry).held();
         detach_failed();
         drop(g);
         neigh_event::tell(&event);
@@ -687,9 +775,9 @@ pub(crate) fn poll_resolution_with_failure(
         crate::route::gateway_changed(iface_name, ip);
         return ResolutionStep::GaveUp;
     }
+    let event = is_suspected.then(|| Event::of_ipv4(net_ns_id, iface_name, ip, entry));
     entry.requests_outstanding = entry.requests_outstanding.saturating_add(1);
     entry.retrans_at = now + retrans_ns(iface_name);
-    let event = is_suspected.then(|| Event::of_ipv4(net_ns_id, iface_name, ip, entry));
     drop(g);
     if let Some(event) = event {
         neigh_event::tell(&event);
@@ -718,13 +806,12 @@ pub(crate) fn timer_pass(now: u64) -> Option<u64> {
             entry.updated_at = now;
             if now <= entry.last_used_ns.saturating_add(wait_ns) {
                 entry.state = ArpState::Delay;
-                entry.requests_outstanding = 0;
                 entry.retrans_at = now + wait_ns;
                 delayed.push((String::from(name.as_str()), *ip));
             } else {
                 entry.state = ArpState::Stale;
                 let net_ns_id = ARP.namespace_of(name);
-                stale.push(Event::of_ipv4(net_ns_id, name, *ip, entry));
+                stale.push(Event::of_ipv4(net_ns_id, name, *ip, entry).held());
             }
         }
     }
@@ -788,7 +875,7 @@ pub fn neigh_periodic_gc(now: u64) -> usize {
         entries.retain(|ip, e| {
             let stays = match e.state_at(now) {
                 ArpState::Failed => false,
-                ArpState::Stale => now.saturating_sub(e.last_used_ns) < stale_ns,
+                ArpState::Stale => e.idle_ns(now) < stale_ns,
                 _ => true,
             };
             if !stays {
@@ -1201,8 +1288,16 @@ pub fn snapshot_in(net_ns_id: u64) -> Vec<ArpSnapshot> {
     }
 }
 
-/// A neighbour for a listing: address, state now, MAC, and whether it is permanent.
-pub(crate) type Listed = ([u8; 4], ArpState, [u8; 6], bool);
+/// A neighbour for a listing.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Listed {
+    pub(crate) ip: [u8; 4],
+    /// Its state now.
+    pub(crate) state: ArpState,
+    pub(crate) mac: [u8; 6],
+    pub(crate) lasts: bool,
+    pub(crate) usage: Usage,
+}
 
 /// The next few neighbours for a dump in namespace `net_ns_id` (`neigh_dump_table`):
 /// of the interface `device`, which had the number `index`, those behind `last`;
@@ -1232,7 +1327,13 @@ pub(crate) fn entries_from(
         }
         let entries = cache.entries.range((from, Bound::Unbounded)).take(TAKEN);
         let listed: Vec<Listed> = entries
-            .map(|(ip, e)| (*ip, e.state_at(now), e.mac, e.is_permanent()))
+            .map(|(ip, e)| Listed {
+                ip: *ip,
+                state: e.state_at(now),
+                mac: e.mac,
+                lasts: e.is_permanent(),
+                usage: e.usage(now),
+            })
             .collect();
         if !listed.is_empty() {
             return Some((at, String::from(cache.name.as_str()), listed));
@@ -1257,6 +1358,7 @@ pub fn __insert_with_expiry(iface_name: &str, ip: [u8; 4], mac: [u8; 6], expires
             updated_at: now,
             expires_at,
             last_used_ns: now,
+            confirmed_at: never_confirmed(iface_name, now),
             requests_outstanding: 0,
             retrans_at: 0,
             asked_for: [0; 4],

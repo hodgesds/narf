@@ -2144,11 +2144,11 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
             (d.place.device, d.place.last) = (Some(device), None);
         }
         d.place.index = at;
-        for (ip, state, mac, lasts) in entries {
+        for entry in entries {
             use crate::arp_cache::ArpState;
-            let (state, valid) = match state {
+            let (state, valid) = match entry.state {
                 ArpState::Incomplete => (NUD_INCOMPLETE, false),
-                ArpState::Reachable if lasts => (super::NUD_PERMANENT, true),
+                ArpState::Reachable if entry.lasts => (super::NUD_PERMANENT, true),
                 ArpState::Reachable => (NUD_REACHABLE, true),
                 ArpState::Stale => (NUD_STALE, true),
                 ArpState::Delay => (NUD_DELAY, true),
@@ -2158,16 +2158,17 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
             if let Some(ifindex) = ifindex {
                 let neigh = NeighInfo {
                     family: AF_INET,
-                    dst: &ip,
-                    mac: valid.then_some(mac),
+                    dst: &entry.ip,
+                    mac: valid.then_some(entry.mac),
                     ifindex,
                     state,
                     flags: 0,
+                    usage: entry.usage,
                 };
                 d.push(build_newneigh(&neigh, d.seq, 0), flags)?;
             }
             let mut last = [0; 16];
-            last[..4].copy_from_slice(&ip);
+            last[..4].copy_from_slice(&entry.ip);
             d.place.last = Some(last);
         }
         d.reader.cond_resched();
@@ -2180,7 +2181,7 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
         if entries.is_empty() {
             return Ok(());
         }
-        for (at, entry) in entries {
+        for (at, entry, usage) in entries {
             let state = match entry.state {
                 crate::ipv6::ndp::NeighState::Incomplete => NUD_INCOMPLETE,
                 crate::ipv6::ndp::NeighState::Reachable if entry.deadline_ns == 0 => {
@@ -2200,6 +2201,7 @@ fn dump_neigh(d: &mut Dump<'_>) -> Result<(), i32> {
                     ifindex,
                     state,
                     flags: if entry.is_router { NTF_ROUTER } else { 0 },
+                    usage,
                 };
                 d.push(build_newneigh(&neigh, d.seq, 0), flags)?;
             }
