@@ -374,10 +374,9 @@ impl PumpCore {
         let public = self.info.bd_addr;
         let random = || identity::non_resolvable(&public).ok_or(crate::mgmt::STATUS_FAILED);
         let settings = crate::mgmt::current_settings(index);
-        match adv_sets::go_on(index, id, settings, self.on_air(), &random) {
-            Ok(steps) => self.advertising.queue = steps.into(),
-            // It stays as it is.
-            Err(_) => {}
+        // On an error it stays as it is.
+        if let Ok(steps) = adv_sets::go_on(index, id, settings, self.on_air(), &random) {
+            self.advertising.queue = steps.into();
         }
         true
     }
