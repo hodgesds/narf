@@ -794,8 +794,10 @@ pub(crate) struct SlotAllocator {
     capacity: Option<u64>,
     /// One past the highest slot in use. Slots `>= high_water` are free.
     high_water: u64,
-    /// Slots in use: referenced or retiring.
+    /// Slots in use: referenced, retiring, or the swap cache's.
     used: u64,
+    /// Those that are [`SLOT_ONLY_CACHED`].
+    only_cached: u64,
     /// Slots that are [`SLOT_BAD`].
     bad: u64,
     /// Every cluster below this index is full.
@@ -814,6 +816,7 @@ impl SlotAllocator {
             capacity: None,
             high_water: 0,
             used: 0,
+            only_cached: 0,
             bad: 0,
             first_free: 0,
             discard_clusters: false,
@@ -1074,6 +1077,7 @@ impl SlotAllocator {
         match self.count_mut(slot) {
             Some(count) if *count == SLOT_ONLY_CACHED => {
                 *count = entries;
+                self.only_cached -= 1;
                 true
             }
             Some(count) if (1..SLOT_REFS_MAX - entries).contains(&*count) => {
@@ -1090,6 +1094,7 @@ impl SlotAllocator {
         match self.count_mut(slot) {
             Some(count) if *count == SLOT_ONLY_CACHED => {
                 *count = SLOT_RETIRING;
+                self.only_cached -= 1;
                 true
             }
             _ => false,
@@ -1125,6 +1130,7 @@ impl SlotAllocator {
         match self.count_mut(slot) {
             Some(count) if *count == 1 && cached => {
                 *count = SLOT_ONLY_CACHED;
+                self.only_cached += 1;
                 SlotPut::Cached
             }
             Some(count) if *count == 1 => {
@@ -1694,7 +1700,7 @@ pub fn has_free_slots() -> bool {
             && area
                 .slots
                 .usable()
-                .is_none_or(|usable| area.slots.used < usable)
+                .is_none_or(|usable| area.slots.used - area.slots.only_cached < usable)
     })
 }
 

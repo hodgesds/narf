@@ -587,7 +587,31 @@ mod x86_64 {
                     "a page without a slot is copied",
                 )?;
             }
-            check(reads(&space, at(BASE, 2), 0x83), "contents of the last")
+            check(reads(&space, at(BASE, 2), 0x83), "contents of the last")?;
+            drop(space);
+
+            // An area of three slots, two of them in use, and no other.
+            let area = crate::activate_swap_area(crate::SwapAreaSpec {
+                backend: Arc::new(SlowArea(ZramBackend::new())),
+                priority: 100,
+                tier: crate::SwapTier::CompressedRam,
+                capacity_pages: 3,
+                bad_slots: &[],
+                discard_clusters: false,
+            })
+            .map_err(|_| TestResult::Fail("swap area activation"))?;
+            let space = swapped(BASE, &[0x84, 0x85])?;
+            check(
+                crate::set_swap_area_writable(0, false),
+                "the other area did not stop",
+            )?;
+            let read = reads(&space, at(BASE, 0), 0x84);
+            let used = crate::swap_area_used(area);
+            drop(space);
+            crate::set_swap_area_writable(0, true);
+            check(crate::remove_swap_area(area).is_ok(), "removal refused")?;
+            check(read, "contents")?;
+            check(used == Some(1), "a slot stays though swap is half full")
         })
     }
     kernel_test_in!("memory/swap_cache", smoke_swap_cache_gives_up_slots);
