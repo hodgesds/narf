@@ -38,9 +38,9 @@
 //! | `{ipv4,ipv6}/fib_multipath_hash_{policy,fields}` | `net::multipath`     |
 //! | `fib_multipath_use_neigh`      | `net::route`, routes with several next hops |
 //! | `fib_multipath_hash_seed`      | `net::multipath`, both address families |
-//! | `ip_default_ttl`               | `net::pkt::write_ipv4_header`          |
 //! | `icmp_echo_ignore_all`         | `net::icmp_sock::handle_echo_request`  |
 //! | `icmp_echo_ignore_broadcasts`  | ditto                                  |
+//! | `icmp_ratelimit`               | `net::icmp_limit`                      |
 //! | `net/core/{r,w}mem_default`    | a new userspace socket that is not TCP |
 //! | `net/core/{r,w}mem_max`        | `SO_RCVBUF`, `SO_SNDBUF`               |
 //! | `tcp_mem`, `udp_mem`, `net/core/mem_pcpu_rsv` | `net::sk_mem`           |
@@ -61,10 +61,11 @@
 //! - everything else registered below.
 //!
 //! `net.ipv4.{ip_local_port_range, ip_local_reserved_ports,
-//! ip_unprivileged_port_start}`, `net.ipv4.tcp_*` and `net.core.somaxconn` differ
-//! between network namespaces, which this crate cannot tell apart: `narf-userspace`
-//! registers them (`local_port_files`, `tcp_sysctl`). `tcp_mem` and `tcp_max_orphans`
-//! are one for the machine and are here.
+//! ip_unprivileged_port_start}`, `net.ipv4.{tcp_*, ip_default_ttl}`,
+//! `net.ipv6.bindv6only` and `net.core.somaxconn` differ between network namespaces,
+//! which this crate cannot tell apart: `narf-userspace` registers them
+//! (`local_port_files`, `tcp_sysctl`, `ip_sysctl_files`). `tcp_mem` and
+//! `tcp_max_orphans` are one for the machine and are here.
 //!
 //! ## Write validation
 //!
@@ -128,25 +129,22 @@ static BPF_JIT_KALLSYMS: AtomicU32 = AtomicU32::new(0);
 
 // ── net.ipv4 atomics ────────────────────────────────────────────────────
 
+use narf_lib::sysctl::core::{MEM_PCPU_RSV, MEM_PCPU_RSV_MIN};
 /// Consulted by the IPv4 forwarding path in `narf-net`, so it lives in
 /// `narf_lib::sysctl` for the same reason the ICMP knobs below do.
 pub use narf_lib::sysctl::ipv4::IP_FORWARD;
-// Stamped on locally-originated packets by `narf-net`.
-use narf_lib::sysctl::core::{MEM_PCPU_RSV, MEM_PCPU_RSV_MIN};
-pub use narf_lib::sysctl::ipv4::IP_DEFAULT_TTL;
 // What all sockets of a protocol may hold, and what one may when they hold as
 // much: read by `narf-net` wherever a socket takes memory.
 use narf_lib::sysctl::ipv4::{TCP_MAX_ORPHANS, TCP_MEM, UDP_MEM, UDP_RMEM_MIN, UDP_WMEM_MIN};
 // icmp
 //
-// These two live in `narf_lib::sysctl` rather than here: the ICMP datapath
-// in `narf-net` has to read them on every echo request, and `narf-net` and
+// These live in `narf_lib::sysctl` rather than here: the ICMP datapath
+// in `narf-net` has to read them on every echo request or error, and `narf-net` and
 // `narf-filesystem` cannot see each other. Keeping a copy here would mean a
 // write to `/proc/sys` reading back correctly while the datapath kept
 // answering from a second, untouched copy.
-use narf_lib::sysctl::ipv4::{ICMP_ECHO_IGNORE_ALL, ICMP_ECHO_IGNORE_BROADCASTS};
+use narf_lib::sysctl::ipv4::{ICMP_ECHO_IGNORE_ALL, ICMP_ECHO_IGNORE_BROADCASTS, ICMP_RATELIMIT};
 use narf_lib::sysctl::multipath;
-static ICMP_RATELIMIT: AtomicU32 = AtomicU32::new(1000);
 /// `net.unix.max_dgram_qlen` (`unix_net_init`): how many datagrams wait at an
 /// AF_UNIX socket before a send has to. A socket keeps the value it was created
 /// with. systemd raises it to 512 before it opens any.
@@ -154,7 +152,6 @@ pub static UNIX_MAX_DGRAM_QLEN: AtomicU32 = AtomicU32::new(10);
 
 // ── net.ipv6 atomics ────────────────────────────────────────────────────
 
-static IPV6_BINDV6ONLY: AtomicU32 = AtomicU32::new(0);
 // `conf.{all,default,<dev>}.*` live in `narf_lib::sysctl::ipv6`, where the IPv6
 // stack reads them; [`conf6`] has their files.
 
@@ -520,12 +517,6 @@ pub fn ip_forward() -> bool {
     narf_lib::sysctl::ipv4::ip_forward()
 }
 
-/// `net.ipv6.bindv6only`: what IPV6_V6ONLY of a new IPv6 socket is.
-#[inline]
-pub fn ipv6_bindv6only() -> bool {
-    IPV6_BINDV6ONLY.load(Ordering::Relaxed) != 0
-}
-
 /// True iff IPv6 forwarding is globally enabled.
 #[inline]
 pub fn ipv6_forwarding() -> bool {
@@ -709,15 +700,6 @@ pub fn register_all() {
         perms: 0o644,
     });
     register_sysctl(SysctlEntry {
-        path: "net/ipv4/ip_default_ttl",
-        read: || read_atomic(&IP_DEFAULT_TTL),
-        // `ip_ttl_min` = 1, `ip_ttl_max` = 255 in sysctl_net_ipv4.c: a TTL of
-        // 0 would put packets on the wire that die at the first hop, so Linux
-        // refuses it rather than accepting and clamping.
-        write: Some(|s| write_u8_minmax(&IP_DEFAULT_TTL, s, 1, 255)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
         path: "net/ipv4/udp_rmem_min",
         read: || read_atomic(&UDP_RMEM_MIN),
         write: Some(|s| write_at_least(&UDP_RMEM_MIN, s, 1)),
@@ -775,12 +757,6 @@ pub fn register_all() {
         path: "net/ipv6/idgen_delay",
         read: || read_atomic(&narf_lib::sysctl::ipv6::IDGEN_DELAY),
         write: Some(|s| write_uint_atomic(&narf_lib::sysctl::ipv6::IDGEN_DELAY, s)),
-        perms: 0o644,
-    });
-    register_sysctl(SysctlEntry {
-        path: "net/ipv6/bindv6only",
-        read: || read_atomic(&IPV6_BINDV6ONLY),
-        write: Some(|s| write_bool_atomic(&IPV6_BINDV6ONLY, s)),
         perms: 0o644,
     });
 
@@ -877,31 +853,6 @@ fn smoke_ipv4_ip_forward_0_1() -> TestResult {
     }
 }
 kernel_test_in!("filesystem/procfs/sys_net", smoke_ipv4_ip_forward_0_1);
-
-fn smoke_ipv4_ip_default_ttl_write_32() -> TestResult {
-    register_all();
-    IP_DEFAULT_TTL.store(64, Ordering::Relaxed);
-    let snap = lookup_registry(&["sys", "net", "ipv4", "ip_default_ttl"]);
-    let ok = match snap {
-        Some(ProcNodeSnapshot::File(f)) => {
-            let _ = f.write(b"32\n");
-            let v = f.read();
-            let s = core::str::from_utf8(&v).unwrap_or("").trim();
-            s == "32"
-        }
-        _ => return TestResult::Fail("ip_default_ttl not found"),
-    };
-    IP_DEFAULT_TTL.store(64, Ordering::Relaxed);
-    if ok {
-        TestResult::Pass
-    } else {
-        TestResult::Fail("ip_default_ttl write failed")
-    }
-}
-kernel_test_in!(
-    "filesystem/procfs/sys_net",
-    smoke_ipv4_ip_default_ttl_write_32
-);
 
 fn smoke_default_qdisc_honours_fq_codel_and_rejects_unimplemented() -> TestResult {
     register_all();
@@ -1344,13 +1295,6 @@ fn smoke_sysctl_write_ranges_match_linux() -> TestResult {
         }
     };
 
-    // ip_default_ttl: proc_dou8vec_minmax, ip_ttl_min=1, ip_ttl_max=255.
-    let ttl = ["sys", "net", "ipv4", "ip_default_ttl"];
-    let ttl_zero = write(&ttl, b"0\n");
-    let ttl_big = write(&ttl, b"256\n");
-    let ttl_ok = write(&ttl, b"255\n");
-    let _ = write(&ttl, b"64\n");
-
     // icmp_echo_ignore_all: extras are SYSCTL_ZERO/SYSCTL_ONE → 0..=1.
     let ig = ["sys", "net", "ipv4", "icmp_echo_ignore_all"];
     let ig_two = write(&ig, b"2\n");
@@ -1358,17 +1302,8 @@ fn smoke_sysctl_write_ranges_match_linux() -> TestResult {
     let _ = write(&ig, b"0\n");
 
     // Malformed input is EINVAL everywhere.
-    let junk = write(&ttl, b"banana\n");
+    let junk = write(&ig, b"banana\n");
 
-    if ttl_zero != Some(false) {
-        return TestResult::Fail("ip_default_ttl accepted 0; Linux bounds it at 1");
-    }
-    if ttl_big != Some(false) {
-        return TestResult::Fail("ip_default_ttl accepted 256");
-    }
-    if ttl_ok != Some(true) {
-        return TestResult::Fail("ip_default_ttl rejected 255");
-    }
     if ig_two != Some(false) {
         return TestResult::Fail("icmp_echo_ignore_all accepted 2; Linux bounds it at 1");
     }
