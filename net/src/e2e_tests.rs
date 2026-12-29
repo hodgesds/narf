@@ -2041,6 +2041,11 @@ fn smoke_rx_tcp_and_ip_bad_checksum_dropped() -> TestResult {
 
     // Bad TCP checksum: dropped before the listener sees it.
     let tcp_errs = TCP_CSUM_ERRORS.load(Relaxed);
+    let snmp = || {
+        use narf_lib::sysctl::{tcp::INITIAL, tcp_mib::TcpMib};
+        [TcpMib::InSegs, TcpMib::InCsumErrors, TcpMib::InErrs].map(|c| INITIAL.mib.get(c))
+    };
+    let [segs, csum_errs, errs] = snmp();
     let mut bad_tcp = csum_syn(PORT);
     bad_tcp[tcp_off + 16] ^= 0x5a;
     crate::tcp_stack::rx_handler(CSUM_IFACE, &mut bad_tcp);
@@ -2049,6 +2054,9 @@ fn smoke_rx_tcp_and_ip_bad_checksum_dropped() -> TestResult {
     }
     if TCP_CSUM_ERRORS.load(Relaxed) != tcp_errs + 1 {
         return TestResult::Fail("a bad TCP checksum was not counted");
+    }
+    if snmp() != [segs + 1, csum_errs + 1, errs + 1] {
+        return TestResult::Fail("a bad TCP checksum is not in /proc/net/snmp");
     }
 
     // Bad IPv4 header checksum: dropped before any L4 processing.
@@ -3730,7 +3738,7 @@ fn smoke_tcp_option_sysctls_suppress_syn_options() -> TestResult {
 
     // tcp_window_scaling = 0
     narf_lib::sysctl::ipv4::__reset_for_test();
-    narf_lib::sysctl::ipv4::TCP_WINDOW_SCALING.store(0, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.window_scaling.set(0);
     let no_ws = match syn_options_emitted(21002) {
         Some(p) => p,
         None => return TestResult::Fail("no SYN captured with tcp_window_scaling=0"),
@@ -3738,7 +3746,7 @@ fn smoke_tcp_option_sysctls_suppress_syn_options() -> TestResult {
 
     // tcp_sack = 0
     narf_lib::sysctl::ipv4::__reset_for_test();
-    narf_lib::sysctl::ipv4::TCP_SACK.store(0, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.sack.set(0);
     let no_sack = match syn_options_emitted(21003) {
         Some(p) => p,
         None => return TestResult::Fail("no SYN captured with tcp_sack=0"),
@@ -3746,7 +3754,7 @@ fn smoke_tcp_option_sysctls_suppress_syn_options() -> TestResult {
 
     // tcp_timestamps = 0
     narf_lib::sysctl::ipv4::__reset_for_test();
-    narf_lib::sysctl::ipv4::TCP_TIMESTAMPS.store(0, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.timestamps.set(0);
     let no_ts = match syn_options_emitted(21004) {
         Some(p) => p,
         None => return TestResult::Fail("no SYN captured with tcp_timestamps=0"),
@@ -3792,13 +3800,13 @@ fn smoke_tcp_option_sysctls_refuse_peer_offer() -> TestResult {
 
     narf_lib::sysctl::ipv4::__reset_for_test();
     let mut on = OptionsState::new();
-    on.negotiate(&offered, 7);
+    on.negotiate(&offered, 7, &narf_lib::sysctl::tcp::INITIAL);
 
-    narf_lib::sysctl::ipv4::TCP_WINDOW_SCALING.store(0, Ordering::Relaxed);
-    narf_lib::sysctl::ipv4::TCP_SACK.store(0, Ordering::Relaxed);
-    narf_lib::sysctl::ipv4::TCP_TIMESTAMPS.store(0, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.window_scaling.set(0);
+    narf_lib::sysctl::tcp::INITIAL.sack.set(0);
+    narf_lib::sysctl::tcp::INITIAL.timestamps.set(0);
     let mut off = OptionsState::new();
-    off.negotiate(&offered, 7);
+    off.negotiate(&offered, 7, &narf_lib::sysctl::tcp::INITIAL);
 
     narf_lib::sysctl::ipv4::__reset_for_test();
 
@@ -3836,7 +3844,7 @@ fn smoke_tcp_synack_echoes_only_offered_options() -> TestResult {
         ..Default::default()
     };
     let mut state = OptionsState::new();
-    state.negotiate(&bare, 7);
+    state.negotiate(&bare, 7, &narf_lib::sysctl::tcp::INITIAL);
     let policy = SynOptionPolicy::for_synack(&state);
 
     let opts = crate::tcp::options::encode_syn_options(1460, 7, 0x1111, 0, policy);
@@ -3928,7 +3936,7 @@ fn smoke_somaxconn_clamps_listen_backlog() -> TestResult {
     let untouched = backlog_of(small);
 
     // Lowering the knob lowers the ceiling.
-    narf_lib::sysctl::ipv4::SOMAXCONN.store(2, Ordering::Relaxed);
+    narf_lib::sysctl::tcp::INITIAL.somaxconn.set(2);
     let tight = match core::listen(RT_LOCAL_IP, 22103, 9999) {
         Ok(id) => id,
         Err(_) => return TestResult::Fail("listen failed"),

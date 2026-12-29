@@ -15,7 +15,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use narf_lib::tcb_arena::{TcbArc, TcbBox, TcbString, TcbVec};
 
 use narf_io::pool::DmaPool;
@@ -2652,6 +2652,20 @@ pub fn lookup_in(net_ns_id: u64, name: &str) -> Option<NetIfaceSnapshot> {
     Some(snapshot(entry))
 }
 
+/// How often the MTU of a device has changed ([`mtu_changes`]).
+static MTU_CHANGES: AtomicU32 = AtomicU32::new(0);
+
+/// A number that is another one once a device has a new MTU, for who keeps what it made
+/// of one and looks here without a lock.
+pub(crate) fn mtu_changes() -> u32 {
+    MTU_CHANGES.load(Ordering::Acquire)
+}
+
+/// A device, or IPv6 on it, has a new MTU.
+pub(crate) fn mtu_changed() {
+    MTU_CHANGES.fetch_add(1, Ordering::AcqRel);
+}
+
 /// The MAC of the interface [`lookup_in`] would find, without building
 /// its whole snapshot: callers that only need the link address (ND
 /// solicitations) otherwise carry the ~600-byte snapshot by value on
@@ -3116,6 +3130,7 @@ pub fn change_namespace_loopback(net_ns_id: u64, change: LoopbackChange) -> Resu
             LoopbackChange::Mtu(mtu) => {
                 let changed = lo.entry.mtu != mtu;
                 lo.entry.mtu = mtu;
+                mtu_changed();
                 changed
             }
         }
@@ -4922,6 +4937,7 @@ fn configure(
     }
     if proposed.mtu != mtu {
         entry.mtu = proposed.mtu;
+        mtu_changed();
     }
     if proposed.addr_assign_type != addr_assign_type {
         entry.addr_assign_type = proposed.addr_assign_type;
@@ -5504,6 +5520,7 @@ pub(crate) fn netif_set_mtu_ext(name: &str, mtu: u32, checked: bool) -> Result<(
             |e| e.name == name,
             |e| {
                 e.mtu = mtu;
+                mtu_changed();
                 Ok(())
             },
         )

@@ -18,7 +18,7 @@ use alloc::sync::Weak;
 use alloc::vec::Vec;
 
 use narf_filesystem::procfs::{register_proc, ProcFile};
-use narf_filesystem::FsError;
+use narf_filesystem::{FileOps, FsError};
 
 use crate::handlers::{current_task_id, CAP_NET_ADMIN};
 #[cfg(feature = "container")]
@@ -56,14 +56,68 @@ impl NetSysctl {
         register_proc(&alloc::format!("sys/{}", self.path), Arc::new(self));
     }
 
+    /// Register a key that only `writers` may change.
+    pub(crate) fn register_for(self, writers: Writers) {
+        let file = RestrictedKey { key: self, writers };
+        register_proc(&alloc::format!("sys/{}", self.path), Arc::new(file));
+    }
+
     /// The key in the calling task's namespace.
     fn here(self) -> NamespaceKey {
         NamespaceKey {
             key: self,
+            writers: Writers::Everywhere,
             #[cfg(feature = "container")]
             namespace: crate::namespaces::current_net_ns(current_task_id())
                 .map(|ns| Arc::downgrade(&ns)),
         }
+    }
+}
+
+/// Where a key can be changed. Elsewhere its mode is 0444, which holds for root too
+/// (`sysctl_perm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Writers {
+    Everywhere,
+    /// Of a value that the machine has once: the other namespaces read it
+    /// (`ipv4_sysctl_init_net`).
+    InitialNamespace,
+    Nowhere,
+}
+
+/// A key that is not to be changed everywhere.
+#[derive(Clone, Copy, Debug)]
+struct RestrictedKey {
+    key: NetSysctl,
+    writers: Writers,
+}
+
+impl RestrictedKey {
+    fn here(self) -> NamespaceKey {
+        NamespaceKey {
+            writers: self.writers,
+            ..self.key.here()
+        }
+    }
+}
+
+impl ProcFile for RestrictedKey {
+    fn net_view(&self, target: Option<u64>) -> Option<Arc<dyn ProcFile>> {
+        target
+            .is_none()
+            .then(|| Arc::new(self.here()) as Arc<dyn ProcFile>)
+    }
+
+    fn read(&self) -> Vec<u8> {
+        self.here().read()
+    }
+
+    fn writable(&self) -> bool {
+        self.here().writable()
+    }
+
+    fn write(&self, buf: &[u8]) -> Result<usize, FsError> {
+        self.here().write(buf)
     }
 }
 
@@ -91,6 +145,7 @@ impl ProcFile for NetSysctl {
 #[derive(Debug)]
 struct NamespaceKey {
     key: NetSysctl,
+    writers: Writers,
     /// `None` is the initial one.
     #[cfg(feature = "container")]
     namespace: Option<Weak<NetNamespace>>,
@@ -122,7 +177,18 @@ impl ProcFile for NamespaceKey {
     }
 
     fn writable(&self) -> bool {
-        true
+        match self.writers {
+            Writers::Everywhere => true,
+            Writers::InitialNamespace => self.with_namespace(|ns| ns == 0) == Ok(true),
+            Writers::Nowhere => false,
+        }
+    }
+
+    fn open(&self, _ino: u64, write: bool) -> Result<Option<Arc<dyn FileOps>>, FsError> {
+        if write && !self.writable() {
+            return Err(FsError::PermissionDenied);
+        }
+        Ok(None)
     }
 
     fn write(&self, buf: &[u8]) -> Result<usize, FsError> {

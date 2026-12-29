@@ -5,8 +5,6 @@
 //! AF_INET6 sockets that carry IPv4: which listener takes an IPv4 segment and
 //! what its connection is called.
 
-use core::sync::atomic::Ordering;
-
 use super::*;
 use crate::tcp::core::ConnectOptions;
 
@@ -218,10 +216,11 @@ fn cookie_connection(peer: [u8; 4]) -> Result<(), &'static str> {
     Ok(())
 }
 fn smoke_tcp_dual_stack_syn_cookie() -> TestResult {
-    use narf_lib::sysctl::ipv4::TCP_SYNCOOKIES;
-    let before = TCP_SYNCOOKIES.swap(2, Ordering::Relaxed);
+    let syncookies = &narf_lib::sysctl::tcp::INITIAL.syncookies;
+    let before = syncookies.get();
+    syncookies.set(2);
     let result = on_fresh_stack("tcp-dual-cookie", cookie_connection);
-    TCP_SYNCOOKIES.store(before, Ordering::Relaxed);
+    syncookies.set(before);
     result
 }
 kernel_test_in!("net/tcp/dual_stack", smoke_tcp_dual_stack_syn_cookie);
