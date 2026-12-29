@@ -266,6 +266,88 @@ mod kernel_smoke {
     }
     kernel_test_in!("net/vxlan", smoke_vxlan_fdb_limit_and_ageing);
 
+    /// `vxlan_fdb_notify`: listeners hear of an address that a device learns, that is behind
+    /// another host, that somebody enters, and that is gone.
+    fn changes_of_the_addresses_are_told() -> TestResult {
+        use crate::ipv6_conf_tests::{attr, told};
+        const DEV: &str = "vxfdbt1";
+        /// `RTNLGRP_NEIGH`.
+        const GROUP: u32 = 1 << 2;
+        const NEW: u8 = 28;
+        const GONE: u8 = 29;
+        const HOSTS: [[u8; 4]; 2] = [[192, 0, 2, 21], [192, 0, 2, 22]];
+        let run = || -> Result<(), &'static str> {
+            let mut data = Vec::new();
+            put_attr(&mut data, IFLA_VXLAN_ID, &VNI.to_ne_bytes());
+            put_attr(&mut data, IFLA_VXLAN_PORT, &PORT.to_be_bytes());
+            let req = LinkReq {
+                ifname: Some(DEV),
+                ..LinkReq::default()
+            };
+            vxlan_newlink(&req, Some(&data)).map_err(|_| "could not create the device")?;
+            iface::set_link_state(DEV, true);
+            let own = iface::ifindex_of(DEV).ok_or("the device is gone")?;
+            // The type, the state, the flags and the host of each message about `mac(9)`.
+            let hear = |happens: &dyn Fn()| -> Vec<(u8, u8, u8, Vec<u8>)> {
+                let messages = told(NET_NS, GROUP, happens);
+                let of_it = messages.iter().filter(|m| {
+                    attr(m, 12, 2) == Some(&mac(9)[..]) && m[20..24] == own.to_ne_bytes()
+                });
+                of_it
+                    .map(|m| {
+                        let host = attr(m, 12, 1).unwrap_or_default();
+                        (m[4], m[24], m[26], host.to_vec())
+                    })
+                    .collect()
+            };
+            let comes = |host: [u8; 4]| {
+                let _ = encap_rcv_v4(NET_NS, host, [192, 0, 2, 9], &datagram(9), 0);
+            };
+            let of =
+                |kind: u8, state: u8, host: [u8; 4]| alloc::vec![(kind, state, 2, host.to_vec())];
+            if hear(&|| comes(HOSTS[0])) != of(NEW, 2, HOSTS[0]) {
+                return Err("listeners do not hear of an address that is learned");
+            }
+            if !hear(&|| comes(HOSTS[0])).is_empty() {
+                return Err("an address that is seen again is told of");
+            }
+            if hear(&|| comes(HOSTS[1])) != of(NEW, 2, HOSTS[1]) {
+                return Err("listeners do not hear of an address that has moved");
+            }
+            let later = l2_fdb::now_ms() + 1_000_000;
+            if hear(&|| vxlan_tick(later)) != of(GONE, 4, HOSTS[1]) {
+                return Err("listeners do not hear of an address that was not seen for long");
+            }
+            let enters = || {
+                let _ = vxlan_fdb_add(DEV, mac(9), HOSTS[0]);
+            };
+            if hear(&enters) != of(NEW, 0x80, HOSTS[0]) || !hear(&enters).is_empty() {
+                return Err("listeners do not hear once of an address that somebody enters");
+            }
+            let deletes = || {
+                let _ = vxlan_fdb_del(DEV, mac(9));
+            };
+            if hear(&deletes) != of(GONE, 0x80, HOSTS[0]) {
+                return Err("listeners do not hear of an address that somebody deletes");
+            }
+            comes(HOSTS[0]);
+            let ends = || {
+                let _ = vxlan_dellink(DEV);
+            };
+            if hear(&ends) != of(GONE, 2, HOSTS[0]) {
+                return Err("listeners do not hear of the addresses of a device that ends");
+            }
+            Ok(())
+        };
+        let result = run();
+        let _ = vxlan_dellink(DEV);
+        match result {
+            Ok(()) => TestResult::Pass,
+            Err(why) => TestResult::Fail(why),
+        }
+    }
+    kernel_test_in!("net/vxlan", changes_of_the_addresses_are_told);
+
     /// `vxlan_handle_lowerdev_unregister`: a device over `IFLA_VXLAN_LINK` goes when
     /// that one leaves the network namespace, and it is found by its number there.
     fn smoke_vxlan_goes_with_its_lower_device() -> TestResult {
@@ -351,7 +433,7 @@ use crate::iface::{self, DevUid};
 use crate::l2_fdb::{self, Fdb, FdbLimits};
 use crate::netdev_notifier::{self, NetdevNotifierInfo};
 use crate::netlink_route::link_ops::{self, LinkReq, RtnlLinkOps};
-use crate::netlink_route::{rtmsg_ifinfo, RTM_DELLINK};
+use crate::netlink_route::{rtmsg_ifinfo, vxlan_fdb_notify, FdbChange, RTM_DELLINK};
 
 const EINVAL: i32 = 22;
 const ENOSPC: i32 = 28;
@@ -669,6 +751,10 @@ fn ensure_notifier() {
 
 fn vxlan_dellink(name: &str) -> Result<(), i32> {
     let _ = group::open_stop(name, false);
+    if let Some((fdb, _)) = fdb_of(name) {
+        // `vxlan_flush`.
+        fdb.retain(|_| false, gone_from(name));
+    }
     {
         let mut g = DEVS.lock();
         let at = g.iter().position(|d| d.name == name).ok_or(ENODEV)?;
@@ -868,8 +954,8 @@ pub fn encap_rcv_v4(
     if params.learning {
         // `vxlan_snoop`.
         let src_mac: [u8; 6] = inner[6..12].try_into().unwrap();
-        if src_mac[0] & 1 == 0 {
-            fdb.learn(src_mac, src_ip, l2_fdb::now_ms(), limits(&params));
+        if src_mac[0] & 1 == 0 && fdb.learn(src_mac, src_ip, l2_fdb::now_ms(), limits(&params)) {
+            vxlan_fdb_notify(&name, src_mac, src_ip, FdbChange::Learned);
         }
     }
     if let Some(ndev) = iface::lookup(&name).filter(|d| d.link_up) {
@@ -923,20 +1009,31 @@ fn fdb_of(name: &str) -> Option<(TcbArc<VxlanFdb>, FdbLimits)> {
 /// table holds `IFLA_VXLAN_LIMIT` entries.
 pub fn vxlan_fdb_add(name: &str, mac: [u8; 6], dst: [u8; 4]) -> Result<(), i32> {
     let (fdb, limits) = fdb_of(name).ok_or(ENODEV)?;
-    if fdb.set(mac, dst, true, limits) {
-        Ok(())
-    } else {
-        Err(ENOSPC)
+    let old = fdb.entry(&mac).map(|old| (old.dst, old.is_static));
+    if !fdb.set(mac, dst, true, limits) {
+        return Err(ENOSPC);
     }
+    // `vxlan_fdb_update_existing`: what is as it was is no news.
+    if old != Some((dst, true)) {
+        vxlan_fdb_notify(name, mac, dst, FdbChange::Set { is_static: true });
+    }
+    Ok(())
 }
 
 /// FDB delete.
 pub fn vxlan_fdb_del(name: &str, mac: [u8; 6]) -> Result<(), i32> {
     let (fdb, _) = fdb_of(name).ok_or(ENODEV)?;
-    if fdb.remove(&mac) {
-        Ok(())
-    } else {
-        Err(2)
+    let entry = fdb.remove(&mac).ok_or(2)?;
+    gone_from(name)(mac, &entry);
+    Ok(())
+}
+
+/// `vxlan_fdb_destroy`: tells listeners of the entries that are gone from the table of the
+/// device `name`.
+fn gone_from(name: &str) -> impl FnMut([u8; 6], &l2_fdb::FdbEntry<[u8; 4]>) + '_ {
+    move |mac, entry| {
+        let is_static = entry.is_static;
+        vxlan_fdb_notify(name, mac, entry.dst, FdbChange::Gone { is_static });
     }
 }
 
@@ -970,9 +1067,14 @@ pub fn vxlan_tick(now_ms: u64) {
     let tables: Vec<_> = DEVS
         .lock()
         .iter()
-        .map(|d| (d.fdb.clone(), u64::from(d.params.ageing) * 1000))
+        .map(|d| {
+            let name = String::from(d.name.as_str());
+            (name, d.fdb.clone(), u64::from(d.params.ageing) * 1000)
+        })
         .collect();
-    for (fdb, ageing_ms) in tables {
-        fdb.age(now_ms, ageing_ms, |_, _| {});
+    for (name, fdb, ageing_ms) in tables {
+        fdb.age(now_ms, ageing_ms, |mac, entry| {
+            vxlan_fdb_notify(&name, mac, entry.dst, FdbChange::Aged);
+        });
     }
 }

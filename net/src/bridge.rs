@@ -1336,9 +1336,13 @@ fn snoop(
 
 /// FDB add (`RTM_NEWNEIGH` bridge family / `bridge fdb add`).
 pub fn fdb_add(bridge_name: &str, mac: [u8; 6], port: DevUid, is_static: bool) -> Result<(), i32> {
-    fdb_of(bridge_name)
-        .ok_or(ENODEV)?
-        .set(mac, port, is_static, FdbLimits::default());
+    let fdb = fdb_of(bridge_name).ok_or(ENODEV)?;
+    let old = fdb.entry(&mac).map(|old| (old.dst, old.is_static));
+    fdb.set(mac, port, is_static, FdbLimits::default());
+    // `fdb_add_entry`.
+    if old != Some((port, is_static)) {
+        fdb_notify(bridge_name, mac, port, FdbChange::Set { is_static });
+    }
     Ok(())
 }
 
@@ -1353,11 +1357,9 @@ fn fdb_of(bridge_name: &str) -> Option<TcbArc<Fdb<DevUid>>> {
 
 /// FDB delete (`bridge fdb del`).
 pub fn fdb_del(bridge_name: &str, mac: [u8; 6]) -> Result<(), i32> {
-    if fdb_of(bridge_name).ok_or(ENODEV)?.remove(&mac) {
-        Ok(())
-    } else {
-        Err(2)
-    }
+    let entry = fdb_of(bridge_name).ok_or(ENODEV)?.remove(&mac).ok_or(2)?;
+    gone_from(bridge_name)(mac, &entry);
+    Ok(())
 }
 
 /// FDB dump (`bridge fdb show`): (mac, port, static).

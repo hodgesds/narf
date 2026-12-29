@@ -62,7 +62,14 @@ fn leave(dev: &VxlanDev) {
 
 /// `vxlan_open`, `vxlan_stop`.
 pub(super) fn open_stop(name: &str, up: bool) -> Result<(), i32> {
-    let Some(dev) = switched(name, up) else {
+    let switched_to = switched(name, up);
+    if !up {
+        // What the device has learned goes.
+        if let Some((fdb, _)) = super::fdb_of(name) {
+            fdb.retain(|entry| entry.is_static, super::gone_from(name));
+        }
+    }
+    let Some(dev) = switched_to else {
         return Ok(());
     };
     if !up {

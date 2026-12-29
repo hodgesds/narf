@@ -2371,15 +2371,26 @@ fn fdb_message(
     frame_message(RTM_NEWNEIGH, NLM_F_MULTI, seq, 0, &body)
 }
 
-/// What becomes of an address in the forwarding table of a bridge.
+/// What becomes of an address in the forwarding table of a bridge or a VXLAN device.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum FdbChange {
     /// It is new, or behind another port.
     Learned,
+    /// Somebody has entered it, or changed its entry.
+    Set { is_static: bool },
     /// It was not seen for the ageing time and is gone (`has_expired`).
     Aged,
     /// It is gone.
     Gone { is_static: bool },
+}
+
+impl FdbChange {
+    fn is_static(self) -> bool {
+        match self {
+            Self::Learned | Self::Aged => false,
+            Self::Set { is_static } | Self::Gone { is_static } => is_static,
+        }
+    }
 }
 
 /// `fdb_notify`: listeners hear what became of `mac` behind `port`, a port of the bridge
@@ -2398,10 +2409,26 @@ pub(crate) fn fdb_notify(
     let Some(master) = super::ifindex_for_name_in(port.net_ns_id, master) else {
         return;
     };
-    let is_static = matches!(change, FdbChange::Gone { is_static: true });
-    let mut message = fdb_message(0, port.ifindex, Some(master), mac, None, is_static);
+    let message = fdb_message(0, port.ifindex, Some(master), mac, None, change.is_static());
+    fdb_tell(port.net_ns_id, message, change);
+}
+
+/// `vxlan_fdb_notify`: listeners hear what became of `mac` behind the host `remote` in the
+/// table of the VXLAN device `name`. Call without the lock on the table.
+#[inline(never)]
+pub(crate) fn vxlan_fdb_notify(name: &str, mac: [u8; 6], remote: [u8; 4], change: FdbChange) {
+    let Some(dev) = crate::iface::lookup(name) else {
+        return;
+    };
+    let message = fdb_message(0, dev.ifindex, None, mac, Some(remote), change.is_static());
+    fdb_tell(dev.net_ns_id, message, change);
+}
+
+/// Tell the listeners in namespace `net_ns_id` of `change` with `message`, which is one of a
+/// dump.
+fn fdb_tell(net_ns_id: u64, mut message: Vec<u8>, change: FdbChange) {
     super::clear_multipart(&mut message);
-    if !matches!(change, FdbChange::Learned) {
+    if matches!(change, FdbChange::Aged | FdbChange::Gone { .. }) {
         message[4..6].copy_from_slice(&super::RTM_DELNEIGH.to_ne_bytes());
     }
     if matches!(change, FdbChange::Aged) {
@@ -2409,7 +2436,7 @@ pub(crate) fn fdb_notify(
         message[NLMSG_HDRLEN + 8..][..2].copy_from_slice(&NUD_STALE.to_ne_bytes());
     }
     // `RTNLGRP_NEIGH`.
-    super::multicast(port.net_ns_id, 1 << (3 - 1), &message);
+    super::multicast(net_ns_id, 1 << (3 - 1), &message);
 }
 
 /// `rtnl_fdb_dump`: the forwarding tables of the namespace's bridges

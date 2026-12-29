@@ -4961,8 +4961,9 @@ bit of `IFLA_BR_MULTI_BOOLOPT`, the senders of link-local frames are not learned
 the time until the bridge looks for addresses that were not seen for its ageing time
 (`br_fdb_cleanup`, `bridge::gc_pass`): 100 ms after it is up, at once when that time is set,
 and then when the next address is due, 10 ms or more later.
-Listeners of `RTNLGRP_NEIGH` hear of an address that a bridge learns, that moves to another
-port or that leaves the table (`fdb_notify`).
+Listeners of `RTNLGRP_NEIGH` hear of an address that a bridge learns or somebody enters,
+that moves to another port or that leaves the table (`fdb_notify`), and the same of the
+addresses of a VXLAN device with the host that each is behind (`vxlan_fdb_notify`).
 LINUX-GAP: `mcast_vlan_snooping` cannot be turned on, as a port has one VLAN, and
 `vlan_protocol` and `vlan_stats_*` have no file.
 

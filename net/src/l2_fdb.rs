@@ -95,7 +95,11 @@ impl<D: Copy> Fdb<D> {
 
     /// Where frames for `mac` go.
     pub(crate) fn lookup(&self, mac: &[u8; 6]) -> Option<D> {
-        self.table.lock().entries.get(mac).map(|e| e.dst)
+        self.entry(mac).map(|e| e.dst)
+    }
+
+    pub(crate) fn entry(&self, mac: &[u8; 6]) -> Option<FdbEntry<D>> {
+        self.table.lock().entries.get(mac).copied()
     }
 
     /// `mac` was seen at `dst`. A static entry stays as it is; a new address
@@ -162,16 +166,12 @@ impl<D: Copy> Fdb<D> {
         true
     }
 
-    /// Whether `mac` had an entry, which is gone now.
-    pub(crate) fn remove(&self, mac: &[u8; 6]) -> bool {
+    /// The entry that `mac` had, which is gone now.
+    pub(crate) fn remove(&self, mac: &[u8; 6]) -> Option<FdbEntry<D>> {
         let mut table = self.table.lock();
-        match table.entries.remove(mac) {
-            Some(entry) => {
-                table.forget_learned(usize::from(!entry.is_static));
-                true
-            }
-            None => false,
-        }
+        let entry = table.entries.remove(mac)?;
+        table.forget_learned(usize::from(!entry.is_static));
+        Some(entry)
     }
 
     /// Learned entries (`IFLA_BR_FDB_N_LEARNED`).
@@ -392,7 +392,7 @@ mod kernel_smoke {
         if fdb.lookup(&mac(50)) != Some(3) {
             return TestResult::Fail("learning replaced a static entry");
         }
-        if !fdb.remove(&mac(1)) || fdb.remove(&mac(1)) {
+        if fdb.remove(&mac(1)).is_none() || fdb.remove(&mac(1)).is_some() {
             return TestResult::Fail("remove must answer whether there was an entry");
         }
         fdb.learn(mac(60), 1, 0, four);
