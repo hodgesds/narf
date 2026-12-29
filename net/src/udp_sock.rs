@@ -96,6 +96,10 @@ pub struct UdpOptions {
     /// or a per-`sendmsg` cmsg); 0 sends one datagram. See
     /// [`crate::udp_gso`].
     pub gso_size: u16,
+    /// The datagram is a tunnel's and what is inside is left for the device to
+    /// cut (`SKB_GSO_UDP_TUNNEL`), which has to be able to: see
+    /// `tunnel_egress`.
+    pub inner: Option<InnerSegments>,
     /// `sk_no_check_tx` (`SO_NO_CHECK`): transmit with a zero UDP checksum
     /// (`udp_send_skb`'s CHECKSUM_NONE branch). A GSO send refuses it.
     pub no_check_tx: bool,
@@ -138,6 +142,7 @@ impl Default for UdpOptions {
             ip_pmtudisc: 1, // IP_PMTUDISC_WANT: DF set (NARF's prior default)
             ip_src_override: None,
             gso_size: 0,
+            inner: None,
             no_check_tx: false,
             priority: 0,
             tstamp: None,
@@ -147,6 +152,16 @@ impl Default for UdpOptions {
             uid: 0,
         }
     }
+}
+
+/// What of the packet inside a tunnel's datagram is left to the device.
+#[derive(Clone, Copy, Debug)]
+pub struct InnerSegments {
+    /// Where its IP header starts in the datagram's payload.
+    pub l3: u16,
+    /// [`crate::TxMeta::csum_l4`] and [`crate::TxMeta::tso_mss`] of it.
+    pub csum: crate::L4CsumKind,
+    pub size: u16,
 }
 
 // ── Received datagram descriptor ───────────────────────────────────
@@ -487,6 +502,7 @@ fn queue_udp4(
     iface: &iface::NetIfaceSnapshot,
     neighbor: [u8; 4],
     mut frame: Vec<u8>,
+    meta: crate::TxMeta,
     info: iface::TxSkbInfo,
     tstamp: Option<crate::sock_tstamp::TxReq>,
 ) {
@@ -501,13 +517,7 @@ fn queue_udp4(
             return;
         };
         frame[..6].copy_from_slice(&mac);
-        let _ = crate::sock_tstamp::xmit_tstamped(
-            &iface,
-            &frame,
-            crate::TxMeta::plain(),
-            info,
-            tstamp.as_ref(),
-        );
+        let _ = crate::sock_tstamp::xmit_tstamped(&iface, &frame, meta, info, tstamp.as_ref());
     });
     crate::tcp_stack::neigh_output_on(net_ns_id, &iface.name, neighbor, len, send);
 }
@@ -669,6 +679,53 @@ pub fn ip_eth_mc_map(group: [u8; 4]) -> [u8; 6] {
     [0x01, 0x00, 0x5e, group[1] & 0x7f, group[2], group[3]]
 }
 
+/// The device, next hop and source address for a datagram to `dst`.
+fn egress(
+    net_ns_id: u64,
+    src_port: u16,
+    dst: SocketAddrV4,
+    options: &UdpOptions,
+) -> Result<iface::Ipv4Egress, UdpError> {
+    iface::ethernet_route_for(
+        crate::route::Flow4 {
+            onlink: options.dontroute,
+            ..crate::route::Flow4::sent(
+                net_ns_id,
+                dst.ip,
+                &crate::route::SocketFlow {
+                    by: crate::route::RouteBy {
+                        mark: options.mark,
+                        uid: options.uid,
+                        tos: options.ip_tos,
+                    },
+                    src: options.ip_src_override.unwrap_or([0; 4]),
+                    proto: IP_PROTO_UDP,
+                    sport: src_port,
+                    dport: dst.port,
+                },
+            )
+        },
+        options.bind_to_device,
+    )
+    .map_err(|_| UdpError::NoInterface)
+}
+
+/// The device by which a tunnel's datagram to `dst` leaves, for the tunnel to
+/// see whether it can cut what is inside.
+pub(crate) fn tunnel_egress(
+    net_ns_id: u64,
+    src_port: u16,
+    dst: SocketAddrV4,
+    options: &UdpOptions,
+) -> Option<iface::NetIfaceSnapshot> {
+    // IPsec would have to have the datagrams one by one.
+    if crate::xfrm::active() {
+        return None;
+    }
+    let found = egress(net_ns_id, src_port, dst, options).ok()?;
+    Some(found.dev)
+}
+
 fn udp_send_inner(
     net_ns_id: u64,
     src_port: u16,
@@ -712,28 +769,7 @@ fn udp_send_inner(
         dev: iface,
         nexthop,
         src,
-    } = iface::ethernet_route_for(
-        crate::route::Flow4 {
-            onlink: options.dontroute,
-            ..crate::route::Flow4::sent(
-                net_ns_id,
-                dst.ip,
-                &crate::route::SocketFlow {
-                    by: crate::route::RouteBy {
-                        mark: options.mark,
-                        uid: options.uid,
-                        tos: options.ip_tos,
-                    },
-                    src: options.ip_src_override.unwrap_or([0; 4]),
-                    proto: IP_PROTO_UDP,
-                    sport: src_port,
-                    dport: dst.port,
-                },
-            )
-        },
-        options.bind_to_device,
-    )
-    .map_err(|_| UdpError::NoInterface)?;
+    } = egress(net_ns_id, src_port, dst, options)?;
     let src_ip = options.ip_src_override.unwrap_or(src);
     let dst_ip = dst.ip;
     let dst_port = dst.port;
@@ -747,7 +783,7 @@ fn udp_send_inner(
     let udp_len = UDP_HDR_LEN + payload.len();
     // A GSO send is appended against `IP_MAX_MTU`, not the path MTU
     // (`__ip_append_data`: `mtu = cork->gso_size ? IP_MAX_MTU : fragsize`).
-    let appended = if options.gso_size != 0 {
+    let appended = if options.gso_size != 0 || options.inner.is_some() {
         crate::ip_output::append_check_gso(mtu, udp_len)
     } else {
         crate::ip_output::append_check(ip_pmtudisc, mtu, udp_len)
@@ -761,7 +797,9 @@ fn udp_send_inner(
     }
     // `udp_send_skb`: the GSO checks run on the built skb, before
     // `ip_send_skb` reaches the neighbour layer.
-    let segment = if options.gso_size != 0 {
+    let segment = if options.inner.is_some() {
+        true
+    } else if options.gso_size != 0 {
         match crate::udp_gso::gso_check(
             IPV4_HDR_LEN,
             payload.len(),
@@ -888,8 +926,15 @@ fn udp_send_inner(
     // datagram, before any fragmentation (`udp_send_skb` checksums the
     // corked skb; fragments carry no transport checksum of their own).
     // `sk_no_check_tx` sends a zero checksum (CHECKSUM_NONE). A segmented
-    // GSO payload is checksummed per segment by `udp_gso::segment_v4`.
-    if !segment && !options.no_check_tx {
+    // GSO payload is checksummed per segment by `udp_gso::segment_v4` or by
+    // the device. A device that sums datagrams gets this one unsummed
+    // (`udp4_hwcsum`), unless it leaves in fragments or IPsec may take it.
+    let unsummed = !segment
+        && !options.no_check_tx
+        && iface.offloads.tx_udp_checksum
+        && ip_total <= mtu as usize
+        && !crate::xfrm::active();
+    if !segment && !options.no_check_tx && !unsummed {
         let cs = crate::pkt_tcp::ipv4_pseudo_checksum_proto(
             src_ip,
             dst_ip,
@@ -915,12 +960,43 @@ fn udp_send_inner(
             Ok(payload.len())
         };
     }
+    // A datagram that the device cuts itself goes to it whole.
+    let whole =
+        options.inner.is_some() || (segment && frame_len <= iface.offloads.max_uso_bytes as usize);
+    let mut meta = crate::TxMeta::plain();
+    if whole || unsummed {
+        meta = crate::TxMeta {
+            tso_mss: whole.then_some(options.gso_size),
+            ..crate::TxMeta::with_csum(crate::L4CsumKind::Udp)
+        };
+    }
+    if let Some(inner) = options.inner {
+        meta = crate::TxMeta {
+            csum_l4: Some(inner.csum),
+            tso_mss: Some(inner.size),
+            tunnel: Some(crate::TxTunnel {
+                outer_l4: IPV4_HDR_LEN as u16,
+                inner_l3: (IPV4_HDR_LEN + UDP_HDR_LEN) as u16 + inner.l3,
+                csum: !options.no_check_tx,
+            }),
+            ..crate::TxMeta::plain()
+        };
+    }
+    // `udp_set_csum` of a tunnel, too.
+    if (whole || unsummed) && !options.no_check_tx {
+        // With the addresses that the hooks may have changed.
+        let (mut src, mut dst) = ([0u8; 4], [0u8; 4]);
+        src.copy_from_slice(&frame[ETH_HDR_LEN + 12..ETH_HDR_LEN + 16]);
+        dst.copy_from_slice(&frame[ETH_HDR_LEN + 16..ETH_HDR_LEN + 20]);
+        let seed = crate::pkt_tcp::ipv4_pseudo_seed(src, dst, IP_PROTO_UDP, udp_len as u16);
+        frame[udp_off + 6..udp_off + 8].copy_from_slice(&seed.to_be_bytes());
+    }
     if let Some(mut f) = pooled {
         if !crate::ip_output::needs_fragment(f.payload(), ETH_HDR_LEN, mtu) {
             if let Some(req) = &options.tstamp {
                 crate::sock_tstamp::attach_tstamp(&iface, &mut f, req);
             }
-            return match iface.xmit_frame_info(f, crate::TxMeta::plain(), info) {
+            return match iface.xmit_frame_info(f, meta, info) {
                 Ok(()) => Ok(payload.len()),
                 Err(()) => Err(UdpError::NoInterface),
             };
@@ -933,7 +1009,7 @@ fn udp_send_inner(
     let ignore_df = crate::ip_output::ip_sk_ignore_df(ip_pmtudisc);
     // LOCAL_OUT / POST_ROUTING saw the whole GSO datagram; the device path
     // (`validate_xmit_skb` → `__udp_gso_segment`) splits it afterwards.
-    let out_frames = if segment {
+    let out_frames = if segment && !whole {
         crate::udp_gso::segment_v4(&frame, ETH_HDR_LEN, usize::from(options.gso_size))
     } else {
         alloc::vec![frame]
@@ -943,7 +1019,7 @@ fn udp_send_inner(
         // an unresolved neighbour queues each of them, in order.
         let mut frames = Vec::new();
         for frame in out_frames {
-            if crate::ip_output::needs_fragment(&frame, ETH_HDR_LEN, mtu) {
+            if !whole && crate::ip_output::needs_fragment(&frame, ETH_HDR_LEN, mtu) {
                 crate::ip_output::ip_finish_output(
                     net_ns_id,
                     &frame,
@@ -965,12 +1041,23 @@ fn udp_send_inner(
         // request rides the datagram's first frame.
         let mut tstamp = options.tstamp.clone();
         for frame in frames {
-            queue_udp4(net_ns_id, &iface, neighbor, frame, info, tstamp.take());
+            queue_udp4(
+                net_ns_id,
+                &iface,
+                neighbor,
+                frame,
+                meta,
+                info,
+                tstamp.take(),
+            );
         }
         return Ok(payload.len());
     }
     // The timestamp request rides the datagram's first frame.
     let mut tstamp = options.tstamp.as_ref();
+    // `ip_finish_output_gso`: the MTU is about the segments, which
+    // `udp_gso::gso_check` held against it.
+    let mtu = if whole { u32::MAX } else { mtu };
     for frame in &out_frames {
         match crate::ip_output::ip_finish_output(
             net_ns_id,
@@ -978,15 +1065,7 @@ fn udp_send_inner(
             ETH_HDR_LEN,
             mtu,
             ignore_df,
-            |f| {
-                crate::sock_tstamp::xmit_tstamped(
-                    &iface,
-                    f,
-                    crate::TxMeta::plain(),
-                    info,
-                    tstamp.take(),
-                )
-            },
+            |f| crate::sock_tstamp::xmit_tstamped(&iface, f, meta, info, tstamp.take()),
         ) {
             Ok(()) => {}
             Err(crate::ip_output::OutputError::MsgSize) => return Err(UdpError::MsgTooLong),

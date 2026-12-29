@@ -631,13 +631,23 @@ fn ipv4_tcp_route(
     Ok(iface::Ipv4Egress::from_route(dev, route))
 }
 
+/// `sk->sk_gso_max_size` of a connection over `dev` (`sk_setup_caps`): the
+/// longest TSO frame that the device cuts itself, 0 if it cuts none.
+fn tso_max(dev: &iface::NetIfaceSnapshot, v6: bool) -> u32 {
+    if v6 {
+        dev.offloads.max_tso6_bytes
+    } else {
+        dev.offloads.max_tso_bytes
+    }
+}
+
 /// The TX offload metadata for a frame emitted on `dev`: TSO (which implies L4
-/// checksum) when `tso_mss` is set and the device supports it, else L4 checksum
-/// alone when advertised, else none. Must agree with the `offload_csum`
-/// argument the frame was built with.
+/// checksum) when `tso_mss` is set, which only a device that supports it gets,
+/// else L4 checksum alone when advertised, else none. Must agree with the
+/// `offload_csum` argument the frame was built with.
 fn offload_meta(dev: &iface::NetIfaceSnapshot, tso_mss: Option<u16>, more: bool) -> crate::TxMeta {
     let meta = match tso_mss {
-        Some(mss) if dev.offloads.max_tso_bytes > 0 => crate::TxMeta::with_tso(mss),
+        Some(mss) => crate::TxMeta::with_tso(mss),
         _ if dev.offloads.tx_checksum => crate::TxMeta::with_csum(crate::L4CsumKind::Tcp),
         _ => crate::TxMeta::plain(),
     };
@@ -5905,18 +5915,18 @@ fn send_data(
         Some(egress) => egress,
         None => return false,
     };
-    let (ack, window, opt_bytes) = {
+    let (ack, window, opt_bytes, v6) = {
         let mut t = arc.lock();
         let window = effective_advertised_window(&mut t);
         let blocks = t.sack_book.take_blocks();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
         t.delayed_ack_deadline_cycles = 0;
-        (t.rcv_nxt, window, opts)
+        (t.rcv_nxt, window, opts, t.is_ipv6)
     };
     // TSO super-frame: only when this is a multi-MSS payload AND the egress
     // can segment it. TSO implies L4 checksum offload, so the frame carries
     // the checksum seed in either offload case.
-    let tso = tso_mss.filter(|_| egress.dev.offloads.max_tso_bytes > 0);
+    let tso = tso_mss.filter(|_| tso_max(&egress.dev, v6) > 0);
     let csum_off = tso.is_some() || egress.dev.offloads.tx_checksum;
     let urgent_ptr = segment_urgent_ptr(&arc.lock(), seq, payload.len());
     let urg_flag = if urgent_ptr != 0 { FLAG_URG } else { 0 };
@@ -6755,16 +6765,9 @@ pub fn pump_send(arc: &Arc<IrqSafeSpinLock<Tcb>>) {
             // up to `max_tso_bytes` (less header headroom) per emit and let the
             // NIC cut it into MSS segments; otherwise emit MSS segments as
             // before. `tso_arg` carries the MSS down to `send_data`.
-            // `max_tso_bytes` currently describes the wired IPv4 path. Keep
-            // IPv6 segmented in software until drivers and the metadata
-            // contract carry an explicit IPv6 TSO capability.
-            let tso_max = if t.is_ipv6 {
-                0
-            } else {
-                t.egress
-                    .as_ref()
-                    .map_or(0u32, |e| e.dev.offloads.max_tso_bytes)
-            };
+            // `max_tso_bytes` is about IPv4 only: over IPv6 a device has to
+            // name `max_tso6_bytes`.
+            let tso_max = t.egress.as_ref().map_or(0, |e| tso_max(&e.dev, t.is_ipv6));
             let seg_cap = if tso_max > 0 {
                 tso_max.saturating_sub(128).max(mss)
             } else {
@@ -6969,11 +6972,7 @@ fn pump_send_queued_once(
             let mss = send_mss(&t);
             let probe = core::mem::take(&mut t.loss.tlp_new_data);
             let usable = usable_window(&t, probe, mss);
-            let tso_max = if t.is_ipv6 {
-                0
-            } else {
-                egress.dev.offloads.max_tso_bytes
-            };
+            let tso_max = tso_max(&egress.dev, t.is_ipv6);
             let seg_cap = if tso_max > 0 {
                 tso_max.saturating_sub(128).max(mss)
             } else {
@@ -7280,7 +7279,7 @@ fn send_data_queued(
     if !payload.is_empty() {
         rxtx_note_tx();
     }
-    let (ack, window, opt_bytes, owed, dsack) = {
+    let (ack, window, opt_bytes, owed, dsack, v6) = {
         let mut t = arc.lock();
         let owed = (t.rcv_wnd, t.rcv_wup, t.delayed_ack_deadline_cycles);
         let dsack = t.sack_book.dsack();
@@ -7288,9 +7287,9 @@ fn send_data_queued(
         let blocks = t.sack_book.take_blocks();
         let opts = encode_data_options(&t.opts, tsval_now(), &blocks);
         t.delayed_ack_deadline_cycles = 0;
-        (t.rcv_nxt, window, opts, owed, dsack)
+        (t.rcv_nxt, window, opts, owed, dsack, t.is_ipv6)
     };
-    let tso = tso_mss.filter(|_| egress.dev.offloads.max_tso_bytes > 0);
+    let tso = tso_mss.filter(|_| tso_max(&egress.dev, v6) > 0);
     let csum_off = tso.is_some() || egress.dev.offloads.tx_checksum;
     let urgent_ptr = segment_urgent_ptr(&arc.lock(), seq, payload.len());
     let urg_flag = if urgent_ptr != 0 { FLAG_URG } else { 0 };

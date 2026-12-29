@@ -545,6 +545,7 @@ fn pktgen_up(gro: bool, mtu: usize) {
             rx_checksum: true,
             max_tso_bytes: 0,
             vlan_insert: false,
+            ..crate::OffloadCapabilities::NONE
         },
     );
     iface::set_software_gro(PKTGEN_IFACE, gro);
@@ -961,6 +962,7 @@ fn hairpin_up(tso_bytes: u32, gro: bool, mtu: usize, ring: usize) {
             rx_checksum: true,
             max_tso_bytes: tso_bytes,
             vlan_insert: false,
+            ..crate::OffloadCapabilities::NONE
         },
     );
     iface::set_software_gro(HAIRPIN_IFACE, gro);

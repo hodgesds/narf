@@ -259,8 +259,14 @@ pub(super) fn bond_compute_features(bond: &BondDev) {
     if !slaves.is_empty() {
         offloads = crate::OffloadCapabilities {
             tx_checksum: true,
+            tx_udp_checksum: true,
             rx_checksum: true,
             max_tso_bytes: u32::MAX,
+            max_tso6_bytes: u32::MAX,
+            tso6_apart: true,
+            max_uso_bytes: u32::MAX,
+            tunnel_gso: true,
+            tunnel_gso_csum: true,
             vlan_insert: true,
         };
         for uid in slaves {
@@ -268,12 +274,20 @@ pub(super) fn bond_compute_features(bond: &BondDev) {
                 .map(|d| d.offloads)
                 .unwrap_or_default();
             offloads.tx_checksum &= own.tx_checksum;
+            offloads.tx_udp_checksum &= own.tx_udp_checksum;
             offloads.rx_checksum &= own.rx_checksum;
             offloads.vlan_insert &= own.vlan_insert;
             offloads.max_tso_bytes = offloads.max_tso_bytes.min(own.max_tso_bytes);
+            offloads.max_tso6_bytes = offloads.max_tso6_bytes.min(own.max_tso6_bytes);
+            offloads.tso6_apart &= own.tso6_apart;
+            offloads.max_uso_bytes = offloads.max_uso_bytes.min(own.max_uso_bytes);
+            offloads.tunnel_gso &= own.tunnel_gso;
+            offloads.tunnel_gso_csum &= own.tunnel_gso_csum;
         }
         if !offloads.tx_checksum {
             offloads.max_tso_bytes = 0;
+            offloads.max_tso6_bytes = 0;
+            offloads.max_uso_bytes = 0;
         }
     }
     iface::set_offloads(&bond.name, offloads);

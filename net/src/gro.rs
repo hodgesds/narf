@@ -551,6 +551,7 @@ fn finalize(mut h: Held) -> Released {
         meta.incr_checksum_unnecessary();
     }
     meta.gro_segs = h.segs;
+    meta.gro_size = if h.segs > 1 { h.mss as u16 } else { 0 };
     Released {
         iface: h.iface,
         net_ns_id: h.net_ns_id,

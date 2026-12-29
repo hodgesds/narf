@@ -870,6 +870,7 @@ impl TxOffloadProfile {
             // through the VLAN-aware header layout. The zero-copy
             // path falls back to a copy for tagged frames.
             vlan_insert: true,
+            ..narf_net::OffloadCapabilities::NONE
         }
     }
 }

@@ -1882,6 +1882,7 @@ pub fn probe(device: BusDevice, cap: Cap<BusDeviceCap, Write>) -> Result<(), nar
                 rx_checksum: true,
                 max_tso_bytes: TX_BUF_LEN as u32,
                 vlan_insert: true,
+                ..narf_net::OffloadCapabilities::NONE
             });
         narf_net::iface::set_offloads(name, initial);
     }
@@ -2220,6 +2221,7 @@ fn offloads_for_program(program: crate::features::MtuProgram) -> narf_net::Offlo
         rx_checksum: true,
         max_tso_bytes: if program.tso { TX_BUF_LEN as u32 } else { 0 },
         vlan_insert: true,
+        ..narf_net::OffloadCapabilities::NONE
     }
 }
 
@@ -2313,6 +2315,7 @@ impl narf_net::Interface for Rtl8126NicIface {
                 rx_checksum: true,
                 max_tso_bytes: 0,
                 vlan_insert: true,
+                ..narf_net::OffloadCapabilities::NONE
             })
     }
     fn rx_ring(&self) -> &IrqSafeSpinLock<Option<Consumer<Frame, RX_RING_N>>> {

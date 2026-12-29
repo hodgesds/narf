@@ -626,7 +626,14 @@ fn xmit_ipv6(
     traffic_class: u8,
     info: crate::iface::TxSkbInfo,
 ) -> Result<(), ()> {
-    xmit_ipv6_tstamped(iface, spec, traffic_class, info, None)
+    xmit_ipv6_tstamped(
+        iface,
+        spec,
+        traffic_class,
+        crate::TxMeta::plain(),
+        info,
+        None,
+    )
 }
 
 /// [`xmit_ipv6`] with the packet's `SO_TIMESTAMPING` request, which the
@@ -635,6 +642,7 @@ fn xmit_ipv6_tstamped(
     iface: &crate::iface::NetIfaceSnapshot,
     spec: Ipv6FrameSpec<'_>,
     traffic_class: u8,
+    meta: crate::TxMeta,
     info: crate::iface::TxSkbInfo,
     tstamp: Option<&crate::sock_tstamp::TxReq>,
 ) -> Result<(), ()> {
@@ -660,7 +668,7 @@ fn xmit_ipv6_tstamped(
     let mut frame = iface.tx_buf(len, &probe, info);
     build_frame_into(&mut frame, spec);
     apply_tclass(&mut frame, traffic_class);
-    crate::sock_tstamp::xmit_buf_tstamped(iface, frame, crate::TxMeta::plain(), info, tstamp)
+    crate::sock_tstamp::xmit_buf_tstamped(iface, frame, meta, info, tstamp)
 }
 
 pub fn build_frame(out: &mut Vec<u8>, spec: Ipv6FrameSpec<'_>) -> usize {
@@ -745,6 +753,8 @@ struct PendingUdp6 {
     hop_limit: u8,
     traffic_class: u8,
     udp: Vec<u8>,
+    /// What of the datagram is left to the device.
+    meta: crate::TxMeta,
     mtu: u32,
     may_fragment: bool,
     priority: u32,
@@ -919,6 +929,7 @@ pub fn neighbor_resolved(net_ns_id: u64, iface_name: &str, neighbor: [u8; 16], m
                     packet.hop_limit,
                     packet.traffic_class,
                     &packet.udp,
+                    packet.meta,
                     packet.mtu,
                     packet.may_fragment,
                     packet.priority,
@@ -967,6 +978,7 @@ pub fn __pending_udp6_test_insert(net_ns_id: u64, iface: &str, neighbor: [u8; 16
         hop_limit: 64,
         traffic_class: 0,
         udp: alloc::vec![0; 8],
+        meta: crate::TxMeta::plain(),
         mtu: 1280,
         may_fragment: false,
         priority: 0,
@@ -1162,10 +1174,21 @@ pub fn send_udp_tstamped(
         }
         false
     };
+    // `udp6_hwcsum`: the device cuts the datagram and sums each piece, or sums
+    // it. IPsec has to have it finished.
+    let ip_len = IPV6_HDR_LEN + 8 + payload.len();
+    let ready = crate::xfrm::active();
+    let whole = segment && !ready && ETH_HDR_LEN + ip_len <= iface.offloads.max_uso_bytes as usize;
+    let unsummed = !segment
+        && !ready
+        && !tx.no_check6_tx
+        && iface.offloads.tx_udp_checksum
+        && ip_len <= path_mtu as usize;
+    let mut meta = crate::TxMeta::plain();
     // `__udp_gso_segment`: every segment is a datagram with its own UDP
     // header and full checksum.
     let mut udps = Vec::new();
-    if segment {
+    if segment && !whole {
         for chunk in crate::udp_gso::segment_payload(payload, usize::from(tx.gso_size)) {
             udps.push(build_udp_segment(
                 source,
@@ -1181,6 +1204,15 @@ pub fn send_udp_tstamped(
         if tx.no_check6_tx {
             // `udp_v6_send_skb`: CHECKSUM_NONE leaves `uh->check` zero.
             udp[6..8].copy_from_slice(&[0, 0]);
+        }
+        if whole || unsummed {
+            meta = crate::TxMeta {
+                tso_mss: whole.then_some(tx.gso_size),
+                ..crate::TxMeta::with_csum(crate::L4CsumKind::Udp)
+            };
+            let len = udp.len() as u32;
+            let seed = crate::pkt_ipv6::pseudo_seed(source, destination, NEXT_HEADER_UDP, len);
+            udp[6..8].copy_from_slice(&seed.to_be_bytes());
         }
         udps.push(udp);
     }
@@ -1223,6 +1255,7 @@ pub fn send_udp_tstamped(
                 hop_limit,
                 traffic_class,
                 udp,
+                meta,
                 mtu: path_mtu,
                 may_fragment,
                 priority: tx.priority,
@@ -1251,6 +1284,7 @@ pub fn send_udp_tstamped(
             hop_limit,
             traffic_class,
             udp,
+            meta,
             path_mtu,
             may_fragment,
             tx.priority,
@@ -1414,6 +1448,7 @@ fn emit_udp6(
     hop_limit: u8,
     traffic_class: u8,
     udp: &[u8],
+    meta: crate::TxMeta,
     mtu: u32,
     may_fragment: bool,
     priority: u32,
@@ -1440,7 +1475,8 @@ fn emit_udp6(
         return Ok(());
     }
     mib::of(iface.net_ns_id, &iface.name).udp(Udp6::OutDatagrams);
-    if IPV6_HDR_LEN + udp.len() <= mtu as usize {
+    // `ip6_finish_output_gso_slowpath_drop`: the MTU is about the segments.
+    if IPV6_HDR_LEN + udp.len() <= mtu as usize || meta.tso_mss.is_some() {
         return xmit_ipv6_tstamped(
             iface,
             Ipv6FrameSpec {
@@ -1453,6 +1489,7 @@ fn emit_udp6(
                 body: udp,
             },
             traffic_class,
+            meta,
             info,
             tstamp,
         )

@@ -3427,29 +3427,28 @@ impl Drop for Routed {
     }
 }
 
-/// `tcp_v6_err`, `tcp_v6_mtu_reduced`: a Packet Too Big that quotes a segment
-/// on its way makes the connection send it again in segments that fit; one
-/// that quotes another sequence number changes nothing. The loss is no sign of
-/// congestion (`tcp_simple_retransmit`).
-fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
+const TCP6_AT: usize = ETH_HDR_LEN + IPV6_HDR_LEN;
+
+fn word_at(f: &[u8], at: usize) -> u32 {
+    u32::from_be_bytes([f[at], f[at + 1], f[at + 2], f[at + 3]])
+}
+
+/// A connection to `hosts.remote`, which takes segments of 1440 bytes.
+fn tcp6_connection(hosts: &Routed) -> Result<u32, &'static str> {
     use crate::tcp::core::{self as tcp, ConnectStatus};
-    use crate::tcp::recovery::CaState;
-    let hosts = Routed::new("v6e2e-pmtu-tcp");
-    let Ok(id) = tcp::connect6_start_in(0, hosts.remote, TCP6_PORT, Default::default()) else {
-        return TestResult::Fail("setup: connect failed");
-    };
-    const TCP: usize = ETH_HDR_LEN + IPV6_HDR_LEN;
+    let id = tcp::connect6_start_in(0, hosts.remote, TCP6_PORT, Default::default())
+        .map_err(|_| "setup: connect failed")?;
     let syn = drain_v6();
-    let Some(syn) = syn.first().filter(|f| f.len() >= TCP + 20) else {
-        return TestResult::Fail("setup: no SYN");
+    let Some(syn) = syn.first().filter(|f| f.len() >= TCP6_AT + 20) else {
+        tcp::remove_tcb(id);
+        return Err("setup: no SYN");
     };
-    let word = |f: &[u8], at: usize| u32::from_be_bytes([f[at], f[at + 1], f[at + 2], f[at + 3]]);
     // The SYN-ACK, with an MSS option of 1440.
     let mut segment = crate::pkt_tcp::TcpHeader {
         src_port: TCP6_PORT,
-        dst_port: u16::from_be_bytes([syn[TCP], syn[TCP + 1]]),
+        dst_port: u16::from_be_bytes([syn[TCP6_AT], syn[TCP6_AT + 1]]),
         sequence: 0x1000,
-        acknowledgement: word(syn, TCP + 4).wrapping_add(1),
+        acknowledgement: word_at(syn, TCP6_AT + 4).wrapping_add(1),
         header_len: 24,
         flags: crate::pkt_tcp::FLAG_SYN | crate::pkt_tcp::FLAG_ACK,
         window: 65535,
@@ -3473,22 +3472,81 @@ fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
     packet.extend_from_slice(&segment);
     ipv6_stack::rx_frame(hosts.iface, &packet);
     let _ = drain_v6();
-    // Each segment's sequence number and its data's length.
-    let segments = |frames: &[Vec<u8>]| -> Vec<(u32, usize)> {
-        frames
-            .iter()
-            .filter(|f| f.len() >= TCP + 20)
-            .map(|f| {
-                let header = usize::from(f[TCP + 12] >> 4) * 4;
-                (word(f, TCP + 4), f.len() - TCP - header)
-            })
-            .filter(|(_, len)| *len != 0)
-            .collect()
-    };
-    let result = (|| {
-        if tcp::connect_status(id) != ConnectStatus::Connected {
-            return Err("setup: the connection is not established");
+    if tcp::connect_status(id) != ConnectStatus::Connected {
+        tcp::remove_tcb(id);
+        return Err("setup: the connection is not established");
+    }
+    Ok(id)
+}
+
+/// The sequence number of each TCP segment with data in `frames`, and how much
+/// data that is.
+fn tcp6_segments(frames: &[Vec<u8>]) -> Vec<(u32, usize)> {
+    frames
+        .iter()
+        .filter(|f| f.len() >= TCP6_AT + 20)
+        .map(|f| {
+            let header = usize::from(f[TCP6_AT + 12] >> 4) * 4;
+            (word_at(f, TCP6_AT + 4), f.len() - TCP6_AT - header)
+        })
+        .filter(|(_, len)| *len != 0)
+        .collect()
+}
+
+/// `NETIF_F_TSO6`: a device that cuts TCP over IPv6 itself gets long frames, and
+/// one that says so only of IPv4 (`NETIF_F_TSO`) gets segments.
+fn smoke_v6_tcp_long_frames() -> TestResult {
+    use crate::tcp::core as tcp;
+    let hosts = Routed::new("v6e2e-tso-tcp");
+    let run = |offloads| -> Result<Vec<usize>, &'static str> {
+        iface::set_offloads(hosts.iface, offloads);
+        let id = tcp6_connection(&hosts)?;
+        let sent = tcp::send(id, &[0x5a; 5000]);
+        let lengths = tcp6_segments(&drain_v6()).iter().map(|s| s.1).collect();
+        tcp::remove_tcb(id);
+        let _ = drain_v6();
+        match sent {
+            Ok(5000) => Ok(lengths),
+            _ => Err("setup: send failed"),
         }
+    };
+    let v4 = crate::OffloadCapabilities {
+        tx_checksum: true,
+        max_tso_bytes: 65_549,
+        ..Default::default()
+    };
+    let v6 = crate::OffloadCapabilities {
+        tx_checksum: true,
+        max_tso6_bytes: 65_549,
+        ..Default::default()
+    };
+    match (run(v4), run(v6)) {
+        (Err(why), _) | (_, Err(why)) => TestResult::Fail(why),
+        (Ok(v4), _) if v4 != [1440, 1440, 1440, 680] => {
+            TestResult::Fail("a device that cuts only IPv4 did not get segments")
+        }
+        (_, Ok(v6)) if v6 != [5000] => {
+            TestResult::Fail("a device that cuts IPv6 did not get one long frame")
+        }
+        _ => TestResult::Pass,
+    }
+}
+kernel_test_in!("net/ipv6_e2e", smoke_v6_tcp_long_frames);
+
+/// `tcp_v6_err`, `tcp_v6_mtu_reduced`: a Packet Too Big that quotes a segment
+/// on its way makes the connection send it again in segments that fit; one
+/// that quotes another sequence number changes nothing. The loss is no sign of
+/// congestion (`tcp_simple_retransmit`).
+fn smoke_v6_tcp_follows_the_path_mtu() -> TestResult {
+    use crate::tcp::core as tcp;
+    use crate::tcp::recovery::CaState;
+    let hosts = Routed::new("v6e2e-pmtu-tcp");
+    let id = match tcp6_connection(&hosts) {
+        Ok(id) => id,
+        Err(why) => return TestResult::Fail(why),
+    };
+    let segments = tcp6_segments;
+    let result = (|| {
         if tcp::send(id, &[0x5a; 2000]) != Ok(2000) {
             return Err("setup: send failed");
         }

@@ -336,18 +336,20 @@ pub(crate) struct QdiscSkb {
 }
 
 /// `qdisc_pkt_len_segs_init`: the bytes and packets a qdisc counts for a
-/// frame. A TSO frame counts one packet per segment (`gso_segs`), and each
-/// segment after the first adds the headers it repeats on the wire.
+/// frame. A frame that the device cuts, of TCP or of UDP, counts one packet per
+/// segment (`gso_segs`), and each segment after the first adds the headers it
+/// repeats on the wire.
 pub(crate) fn qdisc_pkt_len_segs(frame: &[u8], meta: &crate::TxMeta) -> (u32, u32) {
     let len = frame.len() as u32;
-    let Some(mss) = meta.tso_mss.filter(|m| *m != 0) else {
+    let gso = match meta.tso_mss {
+        Some(_) => crate::gso::Offload::of_tx(frame, meta).ok(),
+        None => None,
+    };
+    let Some(gso) = gso.and_then(|offload| offload.gso) else {
         return (len, 1);
     };
-    let Some(hdr) = crate::gso::tcp_header_len(frame) else {
-        return (len, 1);
-    };
-    let segs = (frame.len() - hdr).div_ceil(usize::from(mss)).max(1) as u32;
-    (len + (segs - 1) * hdr as u32, segs)
+    let segs = (frame.len() - gso.hdr_len).div_ceil(usize::from(gso.size)) as u32;
+    (len + (segs - 1) * gso.hdr_len as u32, segs)
 }
 
 /// `psched_mtu`: `dev->mtu + dev->hard_header_len`; the snapshot carries no

@@ -49,35 +49,6 @@ fn segment_flags(base: u8, is_first: bool, is_last: bool) -> u8 {
     flags
 }
 
-/// `hdr_len` of `qdisc_pkt_len_segs_init` (`skb_transport_offset` +
-/// `__tcp_hdrlen`): the Ethernet (VLAN tags included), IP and TCP header
-/// bytes in front of a TCP frame's payload. `None` for any other frame.
-pub(crate) fn tcp_header_len(frame: &[u8]) -> Option<usize> {
-    let mut ip = ETH_HDR_LEN;
-    let mut ethertype = frame.get(12..14)?;
-    for _ in 0..2 {
-        if !matches!(ethertype, [0x81, 0x00] | [0x88, 0xa8]) {
-            break;
-        }
-        ethertype = frame.get(ip + 2..ip + 4)?;
-        ip += 4;
-    }
-    let tcp = match ethertype {
-        [0x08, 0x00] => {
-            let ihl = usize::from(*frame.get(ip)? & 0x0f) * 4;
-            if ihl < 20 || *frame.get(ip + 9)? != IP_PROTO_TCP {
-                return None;
-            }
-            ip + ihl
-        }
-        [0x86, 0xdd] if *frame.get(ip + 6)? == crate::pkt_ipv6::NEXT_HEADER_TCP => ip + 40,
-        _ => return None,
-    };
-    let doff = usize::from(*frame.get(tcp + 12)? >> 4) * 4;
-    let end = tcp + doff;
-    (doff >= 20 && end <= frame.len()).then_some(end)
-}
-
 /// Split an IPv4 TCP super-frame into MSS-sized wire segments. Returns `None`
 /// if the frame is not a well-formed Ethernet/IPv4/TCP frame or `mss == 0`.
 /// A frame whose payload already fits in one `mss` is returned unchanged as a
@@ -225,6 +196,8 @@ pub(crate) enum GsoKind {
 /// `SKB_GSO_UDP_TUNNEL`: what is cut is inside a UDP datagram.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Tunnel {
+    /// `SKB_GSO_UDP_TUNNEL` over IPv6.
+    pub outer_v6: bool,
     /// Where the UDP header of the tunnel starts.
     pub outer_l4: usize,
     /// Where the inner IP header starts.
@@ -260,6 +233,9 @@ pub(crate) struct PartialCsum {
 pub(crate) struct Offload {
     pub csum: Option<PartialCsum>,
     pub gso: Option<Gso>,
+    /// `CHECKSUM_UNNECESSARY`: whoever received the packet found its checksum
+    /// right.
+    pub valid: bool,
 }
 
 impl Offload {
@@ -267,12 +243,31 @@ impl Offload {
     /// `frame` on. `Err` for a frame that is not what `meta` says.
     pub(crate) fn of_tx(frame: &[u8], meta: &crate::TxMeta) -> Result<Self, ()> {
         use crate::L4CsumKind;
-        let kind = match (meta.tso_mss, meta.csum_l4) {
-            (Some(_), _) => L4CsumKind::Tcp,
-            (None, Some(kind)) => kind,
-            (None, None) => return Ok(Self::default()),
+        let none = Self {
+            valid: meta.csum_valid,
+            ..Self::default()
         };
-        let at = headers_of(frame).ok_or(())?;
+        let kind = match (meta.tso_mss, meta.csum_l4) {
+            (_, Some(kind)) => kind,
+            (Some(_), None) => L4CsumKind::Tcp,
+            (None, None) => return Ok(none),
+        };
+        let outer = headers_of(frame).ok_or(())?;
+        let (at, tunnel) = match meta.tunnel.filter(|_| meta.tso_mss.is_some()) {
+            None => (outer, None),
+            Some(tunnel) => {
+                let inner_l3 = outer.l3 + usize::from(tunnel.inner_l3);
+                let outer_l4 = outer.l3 + usize::from(tunnel.outer_l4);
+                let at = headers_inside(frame, &outer, outer_l4, inner_l3);
+                let tunnel = Tunnel {
+                    outer_v6: outer.v6,
+                    outer_l4: outer.l4,
+                    inner_l3,
+                    csum: tunnel.csum,
+                };
+                (at.ok_or(())?, Some(tunnel))
+            }
+        };
         let offset = match (kind, at.proto) {
             (L4CsumKind::Tcp, IP_PROTO_TCP) => TCP_CSUM,
             (L4CsumKind::Udp, IP_PROTO_UDP) => UDP_CSUM,
@@ -287,19 +282,25 @@ impl Offload {
                 start: at.l4,
                 offset,
             }),
-            gso: None,
+            ..none
         };
         if let Some(size) = meta.tso_mss {
-            let hdr_len = at.tcp_payload(frame).ok_or(())?;
+            let (kind, hdr_len, ecn) = if at.proto == IP_PROTO_UDP {
+                (GsoKind::UdpL4, at.l4 + UDP_HDR_LEN, false)
+            } else {
+                let hdr_len = at.tcp_payload(frame).ok_or(())?;
+                let kind = if at.v6 { GsoKind::Tcp6 } else { GsoKind::Tcp4 };
+                (kind, hdr_len, frame[at.l4 + TCP_FLAGS] & FLAG_CWR != 0)
+            };
             if size == 0 {
                 return Err(());
             }
             offload.gso = (frame.len() - hdr_len > usize::from(size)).then_some(Gso {
-                kind: if at.v6 { GsoKind::Tcp6 } else { GsoKind::Tcp4 },
+                kind,
                 size,
-                ecn: frame[at.l4 + TCP_FLAGS] & FLAG_CWR != 0,
+                ecn,
                 hdr_len,
-                tunnel: None,
+                tunnel,
             });
         }
         Ok(offload)
@@ -323,6 +324,7 @@ impl Offload {
                 }),
                 ..gso
             }),
+            ..self
         }
     }
 
@@ -333,6 +335,7 @@ impl Offload {
             gso: self
                 .gso
                 .filter(|gso| len.saturating_sub(gso.hdr_len) > usize::from(gso.size)),
+            ..self
         }
     }
 }
@@ -426,6 +429,24 @@ pub(crate) fn headers_of(frame: &[u8]) -> Option<Headers> {
     headers_at(frame, ETH_HDR_LEN, crate::raw_sock::tx_protocol(frame))
 }
 
+/// The headers of the packet at `inner_l3` inside the UDP tunnel whose own are
+/// `outer`. `None` if the tunnel's UDP header is not at `outer_l4`.
+fn headers_inside(
+    packet: &[u8],
+    outer: &Headers,
+    outer_l4: usize,
+    inner_l3: usize,
+) -> Option<Headers> {
+    if outer.proto != IP_PROTO_UDP || outer.l4 != outer_l4 || inner_l3 < outer_l4 + UDP_HDR_LEN {
+        return None;
+    }
+    let protocol = match packet.get(inner_l3)? >> 4 {
+        6 => ETHERTYPE_IPV6,
+        _ => ETHERTYPE_IPV4,
+    };
+    headers_at(packet, inner_l3, protocol)
+}
+
 /// `skb_checksum_help`: do the sum that `csum` left. `packet` holds the field.
 pub(crate) fn complete_checksum(packet: &mut [u8], csum: PartialCsum) {
     let sum = match crate::pkt::ip_checksum(&packet[csum.start..]) {
@@ -499,16 +520,7 @@ pub(crate) fn segment(
     let outer = headers_at(packet, l3, protocol)?;
     let inner = match gso.tunnel {
         None => outer,
-        Some(tunnel) => {
-            if outer.proto != IP_PROTO_UDP || outer.l4 != tunnel.outer_l4 {
-                return None;
-            }
-            let protocol = match packet.get(tunnel.inner_l3)? >> 4 {
-                6 => ETHERTYPE_IPV6,
-                _ => ETHERTYPE_IPV4,
-            };
-            headers_at(packet, tunnel.inner_l3, protocol)?
-        }
+        Some(tunnel) => headers_inside(packet, &outer, tunnel.outer_l4, tunnel.inner_l3)?,
     };
     let tcp = matches!(gso.kind, GsoKind::Tcp4 | GsoKind::Tcp6);
     let hdr_len = if tcp {

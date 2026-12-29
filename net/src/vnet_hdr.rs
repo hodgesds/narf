@@ -200,6 +200,7 @@ impl VnetHdr {
         let csum = self.flags & F_UDP_TUNNEL_CSUM != 0;
         if let Some(gso) = &mut offload.gso {
             gso.tunnel = Some(Tunnel {
+                outer_v6,
                 outer_l4,
                 inner_l3,
                 csum,
