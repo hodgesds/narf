@@ -1256,6 +1256,17 @@ fn video_frame(owner: u64, token: u64, node: u32, info: VideoFrameInfo, data: &[
     crate::module_video::frame(owner, token, node, info, data)
 }
 
+fn video_header(
+    owner: u64,
+    token: u64,
+    node: u32,
+    when: u64,
+    usb_frame: u16,
+    header: &[u8],
+) -> i32 {
+    crate::module_video::header(owner, token, node, when, usb_frame, header)
+}
+
 fn frame_number(owner: u64, token: u64) -> i32 {
     let mut contexts = CONTEXTS.lock();
     match find(&mut contexts, owner, token) {
@@ -1303,6 +1314,7 @@ static DATAPATH: Datapath = Datapath {
     video_request,
     video_done,
     video_frame,
+    video_header,
     frame_number,
     video_ctrl_request,
     video_ctrl_data,

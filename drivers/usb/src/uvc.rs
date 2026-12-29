@@ -2107,7 +2107,11 @@ const MAX_TRANSFER: usize = 4096;
 const MAX_ERRORS: u8 = 8;
 
 /// The host that a capture pump's packets arrive at.
-struct PumpHost<'t, T>(&'t T);
+struct PumpHost<'t, T> {
+    transport: &'t T,
+    /// The node that the headers and the frames go to.
+    video_node: usize,
+}
 
 impl<T: UvcTransport> narf_drivers_video::uvc::Host for PumpHost<'_, T> {
     fn now(&self) -> u64 {
@@ -2121,20 +2125,45 @@ impl<T: UvcTransport> narf_drivers_video::uvc::Host for PumpHost<'_, T> {
     }
 
     fn frame_number(&self) -> Option<u16> {
-        self.0.frame_number()
+        self.transport.frame_number()
+    }
+
+    fn header(&self, header: &[u8]) {
+        let frame = self.frame_number().unwrap_or(0);
+        narf_drivers_video::v4l2_ioctl::deliver_header(self.video_node, header, frame, self.now());
     }
 }
 
-/// Hand `frames` to the readers of the node.
-fn deliver_frames(video_node: usize, frames: &mut Vec<Frame>) -> Result<(), UvcError> {
-    for frame in frames.drain(..) {
-        let device = narf_drivers_video::devfs_bridge::get_device(video_node)
-            .ok_or(UvcError::CaptureFailed)?;
-        device
-            .lock()
-            .deliver(&frame.data, frame.sequence, frame.timestamp, frame.damaged);
+/// Hands the frames of one pump to the readers of its node, as soon as each is
+/// there: the header that comes after it belongs to the next.
+struct Delivery {
+    idx: usize,
+    generation: u64,
+    video_node: usize,
+    /// The pump has to end, with this.
+    over: Option<Result<(), UvcError>>,
+}
+
+impl Delivery {
+    /// The transfer that completed `frame` may have straddled STREAMOFF (or a
+    /// whole stream toggle): it is dropped then rather than delivered into the
+    /// successor stream's reset queues.
+    fn frame(&mut self, frame: &Frame) {
+        if self.over.is_some() {
+            return;
+        }
+        if take_pump_exit_request(self.idx, self.generation) {
+            self.over = Some(Ok(()));
+            return;
+        }
+        match narf_drivers_video::devfs_bridge::get_device(self.video_node) {
+            Some(device) => {
+                let mut device = device.lock();
+                device.deliver(&frame.data, frame.sequence, frame.timestamp, frame.damaged);
+            }
+            None => self.over = Some(Err(UvcError::CaptureFailed)),
+        }
     }
-    Ok(())
 }
 
 /// Let some service intervals pass while every packet is lost.
@@ -2224,8 +2253,16 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
     }
     let mut packet = alloc::vec![0u8; packet_size];
     let mut decoder = Decoder::new(config);
-    let host = PumpHost(transport);
-    let mut frames = Vec::new();
+    let host = PumpHost {
+        transport,
+        video_node,
+    };
+    let mut delivery = Delivery {
+        idx,
+        generation,
+        video_node,
+        over: None,
+    };
     let mut consecutive_errors = 0u8;
 
     loop {
@@ -2255,7 +2292,7 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
                     crate::attach::mark_port_activity(controller, hub_slot, port);
                 }
                 let data = packet.get(..received).unwrap_or(&packet);
-                let mut done = |frame| frames.push(frame);
+                let mut done = |frame: Frame| delivery.frame(&frame);
                 match endpoint.transport {
                     UvcStreamingTransport::Isochronous => {
                         decoder.packet(data, &host, &mut done);
@@ -2264,27 +2301,18 @@ pub async fn pump_video_frames_with<T: UvcTransport>(
                         decoder.transfer(data, packet_size, &host, &mut done);
                     }
                 }
-                // The transfer that completed a frame may have straddled
-                // STREAMOFF (or a whole stream toggle): re-check before
-                // delivering, and drop the frame rather than deliver it into
-                // the successor stream's reset queues.
-                if !frames.is_empty() {
-                    if take_pump_exit_request(idx, generation) {
-                        return Ok(());
-                    }
-                    deliver_frames(video_node, &mut frames)?;
+                if let Some(result) = delivery.over {
+                    return result;
                 }
             }
             // Nothing to send, or the end of a payload that filled the
             // transfers before.
             Ok(_) => {
                 if endpoint.transport == UvcStreamingTransport::Bulk {
-                    decoder.transfer(&[], packet_size, &host, &mut |frame| frames.push(frame));
-                    if !frames.is_empty() {
-                        if take_pump_exit_request(idx, generation) {
-                            return Ok(());
-                        }
-                        deliver_frames(video_node, &mut frames)?;
+                    let mut done = |frame: Frame| delivery.frame(&frame);
+                    decoder.transfer(&[], packet_size, &host, &mut done);
+                    if let Some(result) = delivery.over {
+                        return result;
                     }
                 }
                 narf_scheduler::yield_now().await;
@@ -2371,8 +2399,16 @@ async fn pump_video_frames_pipelined<T: UvcTransport>(
     let mut completed: [Option<IsochResult>; ISOC_DEPTH] = [None, None, None, None];
     let mut head = 0usize;
     let mut decoder = Decoder::new(config);
-    let host = PumpHost(transport);
-    let mut frames = Vec::new();
+    let host = PumpHost {
+        transport,
+        video_node,
+    };
+    let mut delivery = Delivery {
+        idx,
+        generation,
+        video_node,
+        over: None,
+    };
     let mut consecutive_errors = 0u8;
 
     loop {
@@ -2456,8 +2492,11 @@ async fn pump_video_frames_pipelined<T: UvcTransport>(
                 // Clamp, don't trust: a transport reporting more
                 // bytes than its buffer held must not panic the pump.
                 let n = received.min(buf.len());
-                decoder.packet(&buf[..n], &host, &mut |frame| frames.push(frame));
-                deliver_frames(video_node, &mut frames)?;
+                let mut done = |frame: Frame| delivery.frame(&frame);
+                decoder.packet(&buf[..n], &host, &mut done);
+                if let Some(result) = delivery.over {
+                    return result;
+                }
             }
             Ok(_) => {}
             Err(_) => {

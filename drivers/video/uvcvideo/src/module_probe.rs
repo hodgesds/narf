@@ -168,6 +168,13 @@ unsafe extern "C" {
         data: *const u8,
         len: usize,
     ) -> i32;
+    fn narf_usb_video_header(
+        dev: u64,
+        node: u32,
+        info: *const u64,
+        data: *const u8,
+        len: usize,
+    ) -> i32;
     fn narf_usb_frame_number(dev: u64) -> i32;
     fn narf_wall_time(out_secs: *mut i64, out_nanos: *mut u32) -> i32;
     fn narf_usb_video_ctrl_request(dev: u64, node: u32, out: *mut u32) -> i32;
@@ -292,8 +299,9 @@ fn read_params() {
     decode::NO_DROP.store(set(&value("nodrop")), Ordering::Relaxed);
 }
 
-/// The host that the packets of the camera with this token arrive at.
-struct Arrival(u64);
+/// The host that the packets of the camera with this token arrive at, and the
+/// node that they are for.
+struct Arrival(u64, Option<u32>);
 
 impl Host for Arrival {
     fn now(&self) -> u64 {
@@ -311,6 +319,18 @@ impl Host for Arrival {
     fn frame_number(&self) -> Option<u16> {
         // SAFETY: the token is this module's own.
         u16::try_from(unsafe { narf_usb_frame_number(self.0) }).ok()
+    }
+
+    fn header(&self, header: &[u8]) {
+        let Some(node) = self.1 else {
+            return;
+        };
+        let info = [self.now(), u64::from(self.frame_number().unwrap_or(0))];
+        // SAFETY: `info` and `header` are live and readable; the kernel copies
+        // them.
+        let _ = unsafe {
+            narf_usb_video_header(self.0, node, info.as_ptr(), header.as_ptr(), header.len())
+        };
     }
 }
 
@@ -695,8 +715,8 @@ impl Device {
     fn stream(&self, state: &mut State) {
         let mut packet = vec![0u8; state.td_len];
         let isoch = state.alt.is_some_and(|alt| alt.isoch);
-        let host = Arrival(self.token);
         let node = state.node;
+        let host = Arrival(self.token, node);
         while let Some(&urb) = state.tds.front() {
             let Some(result) = collect(self.token, urb, &mut packet) else {
                 break;

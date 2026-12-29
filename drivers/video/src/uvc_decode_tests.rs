@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use narf_kernel_test::{kernel_test_in, TestResult};
+use narf_lib::sync::IrqSafeSpinLock;
 
 use crate::uvc::decode::{HW_TIMESTAMPS, NO_DROP};
 use crate::uvc::negotiate::bulk_transfer_len;
@@ -465,3 +466,55 @@ fn smoke_uvc_frame_length_is_the_cameras() -> TestResult {
     TestResult::Pass
 }
 kernel_test_in!("drivers/video/uvc", smoke_uvc_frame_length_is_the_cameras);
+
+/// A host that keeps the lengths of the headers it is given, with a 0 for each
+/// frame.
+struct Listener(IrqSafeSpinLock<Vec<usize>>);
+
+impl Host for Listener {
+    fn now(&self) -> u64 {
+        0
+    }
+
+    fn frame_number(&self) -> Option<u16> {
+        None
+    }
+
+    fn header(&self, header: &[u8]) {
+        self.0.lock().push(header.len());
+    }
+}
+
+/// The headers that tell something new come between the frames, each before the
+/// frame that it belongs to.
+fn smoke_uvc_headers_come_before_their_frame() -> TestResult {
+    let listener = Listener(IrqSafeSpinLock::new(Vec::new()));
+    let mut decoder = decoder(None, 0);
+    let header = |len: u8, flags: u8, clock: u8| {
+        let mut payload = alloc::vec![clock; usize::from(len) + 1];
+        payload[0] = len;
+        payload[1] = flags;
+        payload
+    };
+    let packets = [
+        // The same clock again, none, and a header with more than the standard.
+        header(8, NO_FID | BFH_SCR, 1),
+        header(8, NO_FID | BFH_SCR, 1),
+        header(6, NO_FID | BFH_PTS, 1),
+        header(9, NO_FID | BFH_SCR, 1),
+        // Of the next frame, which ends the one before.
+        header(12, FID | BFH_PTS | BFH_SCR, 2),
+        header(2, FID | BFH_EOF, 0),
+    ];
+    for packet in &packets {
+        decoder.packet(packet, &listener, &mut |_| listener.0.lock().push(0));
+    }
+    if *listener.0.lock() != [8, 9, 0, 12, 0] {
+        return TestResult::Fail("wrong headers, or in the wrong place");
+    }
+    TestResult::Pass
+}
+kernel_test_in!(
+    "drivers/video/uvc",
+    smoke_uvc_headers_come_before_their_frame
+);

@@ -3897,6 +3897,30 @@ kernel_abi! {
         narf_bus::module_usb::video_frame(owner, dev, node, info, data)
     }
 
+    /// Deliver the header of one payload, `len` bytes of it as its first byte
+    /// says (3..=255), to the metadata node beside video node `node`, before the
+    /// frame that it belongs to; it is copied before this returns. `info` names
+    /// two `u64`s: when it came, by the clock that the frames have, and the
+    /// number of the USB frame (0..=2047, `narf_usb_frame_number`). `-EINVAL`
+    /// for anything else.
+    ///
+    /// # Safety
+    /// `info` names two readable, aligned `u64`s, and `data` `len` readable
+    /// bytes.
+    requires (narf_capabilities::CapKind::BusDevice, CAP_WRITE);
+    fn narf_usb_video_header(
+        dev: u64, node: u32, info: *const u64, data: *const u8, len: usize,
+    ) -> i32 {
+        if info.is_null() || data.is_null() || len > 255 { return -22; }
+        // SAFETY: non-null; the module promises two aligned `u64`s.
+        let &[when, usb_frame] = unsafe { &*info.cast::<[u64; 2]>() };
+        if usb_frame > 2047 { return -22; }
+        // SAFETY: non-null, bounded readable module storage; copied here.
+        let data = unsafe { core::slice::from_raw_parts(data, len) };
+        let owner = crate::symbols::current_execution_id().0;
+        narf_bus::module_usb::video_header(owner, dev, node, when, usb_frame as u16, data)
+    }
+
     /// The number of the USB frame, of a millisecond, that the controller of
     /// `dev` is in: 0..=2047. `-EOPNOTSUPP` if the controller does not tell.
     ///
@@ -7268,6 +7292,8 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
     let mut port_out = 0u32;
     // What goes with a frame, with the end of a stream, and with neither.
     let (frame, ended, odd) = ([1u64, 0, 0], [1u64, 0, 2], [1u64, 0, 4]);
+    // A payload header of three bytes, and a USB frame that there is none of.
+    let (header, late) = ([3u8, 0x80, 0], [0u64, 2048]);
     // SAFETY: every pointer below is either null (to prove rejection) or
     // names live, correctly sized local storage; callbacks are 0.
     let rejected = unsafe {
@@ -7296,6 +7322,10 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
             && narf_usb_video_frame(UNKNOWN, 0, frame.as_ptr(), buf.as_ptr(), 0) == -22
             && narf_usb_video_frame(UNKNOWN, 0, ended.as_ptr(), buf.as_ptr(), 4) == -22
             && narf_usb_video_frame(UNKNOWN, 0, odd.as_ptr(), buf.as_ptr(), 4) == -22
+            && narf_usb_video_header(UNKNOWN, 0, core::ptr::null(), header.as_ptr(), 3) == -22
+            && narf_usb_video_header(UNKNOWN, 0, frame.as_ptr(), core::ptr::null(), 3) == -22
+            && narf_usb_video_header(UNKNOWN, 0, frame.as_ptr(), header.as_ptr(), 2) == -22
+            && narf_usb_video_header(UNKNOWN, 0, late.as_ptr(), header.as_ptr(), 3) == -22
             && narf_usb_video_ctrl_data(UNKNOWN, 0, 1, core::ptr::null_mut(), 2) == -22
             && narf_usb_video_ctrl_data(UNKNOWN, 0, 1, buf.as_mut_ptr(), 0) == -22
             && narf_usb_video_ctrl_data(UNKNOWN, 0, 1, buf.as_mut_ptr(), 49) == -22
@@ -7337,6 +7367,7 @@ fn smoke_kabi_usb_datapath_validates_arguments() -> TestResult {
             narf_usb_video_request(UNKNOWN, 0, request.as_mut_ptr()),
             narf_usb_video_done(UNKNOWN, 0, 1, 0),
             narf_usb_video_frame(UNKNOWN, 0, frame.as_ptr(), buf.as_ptr(), buf.len()),
+            narf_usb_video_header(UNKNOWN, 0, frame.as_ptr(), header.as_ptr(), header.len()),
             narf_usb_frame_number(UNKNOWN),
             narf_usb_video_ctrl_data(UNKNOWN, 0, 1, buf.as_mut_ptr(), 2),
             narf_usb_video_ctrl_request(UNKNOWN, 0, ctrl_request.as_mut_ptr()),

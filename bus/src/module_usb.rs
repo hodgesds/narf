@@ -189,6 +189,11 @@ pub struct VideoFrameInfo {
 pub type VideoFrameHook =
     fn(owner: u64, token: u64, node: u32, info: VideoFrameInfo, data: &[u8]) -> i32;
 
+/// The payload header that comes before some of a camera's data: `(owner, token,
+/// node, when, usb_frame, header)`. See [`video_header`].
+pub type VideoHeaderHook =
+    fn(owner: u64, token: u64, node: u32, when: u64, usb_frame: u16, header: &[u8]) -> i32;
+
 /// Optional task-context completion notification. The callback is module
 /// text and only ever runs through [`call_module_usb_callback`].
 #[derive(Copy, Clone, Debug)]
@@ -254,6 +259,8 @@ pub struct Datapath {
     pub video_done: fn(owner: u64, token: u64, node: u32, seq: u32, status: i32) -> i32,
     /// Deliver one frame to the node.
     pub video_frame: VideoFrameHook,
+    /// Deliver one payload header to the node.
+    pub video_header: VideoHeaderHook,
     /// The number of the current USB frame; see [`frame_number`].
     pub frame_number: fn(owner: u64, token: u64) -> i32,
     /// `[seq, bRequest, selector, unit, length, data]` of the control
@@ -494,6 +501,26 @@ pub fn video_frame(owner: u64, token: u64, node: u32, info: VideoFrameInfo, data
     }
     match datapath() {
         Ok(d) => (d.video_frame)(owner, token, node, info, data),
+        Err(e) => e,
+    }
+}
+
+/// Deliver one payload header of a camera (`bHeaderLength` bytes, more than 2) to
+/// the metadata node beside `node`, before the frame that it belongs to. It came
+/// at `when`, by the clock that the frames have, in the USB frame `usb_frame`.
+pub fn video_header(
+    owner: u64,
+    token: u64,
+    node: u32,
+    when: u64,
+    usb_frame: u16,
+    header: &[u8],
+) -> i32 {
+    if !(3..=255).contains(&header.len()) || usize::from(header[0]) != header.len() {
+        return -22;
+    }
+    match datapath() {
+        Ok(d) => (d.video_header)(owner, token, node, when, usb_frame, header),
         Err(e) => e,
     }
 }

@@ -22,7 +22,8 @@ use crate::clock::{Clock, Host};
 use crate::commit::VsProbeCommit;
 use crate::negotiate::negotiated_frame_limit;
 use crate::payload::{
-    append_within, ReassemblyConfig, BFH_EOF, BFH_ERR, BFH_FID, FRAMING_EOF, FRAMING_FID,
+    append_within, ReassemblyConfig, BFH_EOF, BFH_ERR, BFH_FID, BFH_PTS, BFH_SCR, FRAMING_EOF,
+    FRAMING_FID,
 };
 use crate::quirks;
 use crate::streaming::{PixelFmt, StreamFormat};
@@ -136,6 +137,8 @@ pub struct Decoder {
     full: bool,
     pts: Option<u32>,
     clock: Clock,
+    /// The source clock of the last header that had one.
+    last_scr: Option<[u8; 6]>,
     bulk: BulkPayload,
 }
 
@@ -151,12 +154,14 @@ impl Decoder {
             full: false,
             pts: None,
             clock: Clock::new(),
+            last_scr: None,
             bulk: BulkPayload::default(),
         }
     }
 
     /// A packet of an isochronous endpoint, which is a payload. `done` is given
-    /// each frame that ends with it: the one before it and its own.
+    /// each frame that ends with it: the one before it and its own. The header is
+    /// the host's ([`Host::header`]) between the two.
     pub fn packet(&mut self, packet: &[u8], host: &impl Host, done: &mut impl FnMut(Frame)) {
         if let Some((flags, data)) = self.begin(packet, host, done) {
             self.append(data);
@@ -262,7 +267,28 @@ impl Decoder {
             }
             self.active = true;
         }
+        if let Some(header) = payload.get(..usize::from(header)) {
+            if self.is_news(header) {
+                host.header(header);
+            }
+        }
         Some((flags, data))
+    }
+
+    /// What `uvc_video_decode_meta` looks at first: a header with nothing but
+    /// the standard part tells something only if its source clock is another
+    /// one than that of the last.
+    fn is_news(&mut self, header: &[u8]) -> bool {
+        let pts = if header[1] & BFH_PTS != 0 { 4 } else { 0 };
+        let scr = if header[1] & BFH_SCR != 0 { 6 } else { 0 };
+        let standard = 2 + pts + scr;
+        if header.len() < standard {
+            return false;
+        }
+        let clock: Option<[u8; 6]> = header[2 + pts..standard].try_into().ok();
+        let same = clock.is_none() || clock == self.last_scr;
+        self.last_scr = clock.or(self.last_scr);
+        header.len() > standard || !same
     }
 
     /// `uvc_video_decode_data`.

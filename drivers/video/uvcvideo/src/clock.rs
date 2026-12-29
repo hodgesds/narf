@@ -25,6 +25,9 @@ pub trait Host {
     /// The number of the current USB frame, as far as the controller counts
     /// (`usb_get_current_frame_number`). `None` if it does not tell.
     fn frame_number(&self) -> Option<u16>;
+    /// The payload with the header `header` belongs to the frame that is under
+    /// way (`uvc_video_decode_meta`).
+    fn header(&self, _header: &[u8]) {}
 }
 
 /// How many samples a clock keeps (`uvc_clock::size`).

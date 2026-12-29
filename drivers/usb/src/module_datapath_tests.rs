@@ -457,6 +457,16 @@ fn smoke_module_datapath_video_node() -> TestResult {
         {
             return TestResult::Fail("frame delivery ownership or bounds not enforced");
         }
+        let header = |owner: u64, header: &[u8]| {
+            module_usb::video_header(owner, token, node, 1234, 5, header)
+        };
+        if header(OWNER, &[3, 0x80, 0]) != 0
+            || header(OTHER, &[3, 0x80, 0]) != ENODEV
+            || header(OWNER, &[4, 0x80, 0]) != EINVAL
+            || header(OWNER, &[2, 0x80]) != EINVAL
+        {
+            return TestResult::Fail("header delivery ownership or bounds not enforced");
+        }
         let told = {
             let g = dev.lock();
             let buffer = g.buffers.first();

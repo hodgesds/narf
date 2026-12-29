@@ -114,9 +114,10 @@ pub(super) fn format(dev: &IrqSafeSpinLock<VideoDevice>, cmd: u32, b: &mut [u8])
 
 /// `uvc_video_decode_meta`: the camera behind video node `index` sent a payload
 /// with the header `header`, all of `bHeaderLength` bytes of it, in the USB frame
-/// `sof`. The class driver calls this for each payload of the frame that it hands
-/// to [`VideoDevice::deliver_frame`] afterwards.
-pub fn deliver_header(index: usize, header: &[u8], sof: u16) {
+/// `sof` at `ns`, by the clock that its frames have. The class driver calls this
+/// for each payload of the frame that it hands to [`VideoDevice::deliver`]
+/// afterwards.
+pub fn deliver_header(index: usize, header: &[u8], sof: u16, ns: u64) {
     let Some(video) = crate::devfs_bridge::get_device(index) else {
         return;
     };
@@ -126,7 +127,7 @@ pub fn deliver_header(index: usize, header: &[u8], sof: u16) {
         return;
     }
     if let Some(meta) = &video.meta_node {
-        take_header(&mut meta.lock(), header, sof, narf_time::monotonic_ns());
+        take_header(&mut meta.lock(), header, sof, ns);
     }
 }
 

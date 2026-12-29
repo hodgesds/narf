@@ -618,13 +618,14 @@ narf_usb_video_register(dev, vs_iface, event, cookie, out_node) -> i32
 narf_usb_video_request(dev, node, out[4]) -> i32
 narf_usb_video_done(dev, node, seq, status) -> i32
 narf_usb_video_frame(dev, node, info[3], data, len) -> i32
+narf_usb_video_header(dev, node, info[2], data, len) -> i32
 narf_usb_frame_number(dev) -> i32
 narf_usb_video_ctrl_request(dev, node, out[6]) -> i32
 narf_usb_video_ctrl_data(dev, node, seq, out, len) -> i32
 narf_usb_video_ctrl_done(dev, node, seq, status, data, len) -> i32
 ```
 
-All eighteen require `BusDevice`. Their path is `kabi.rs` → `narf_bus::module_usb`
+All of them require `BusDevice`. Their path is `kabi.rs` → `narf_bus::module_usb`
 (shape checks; bus sits below the USB stack) → the USB stack's permanent
 `Datapath` hooks (`drivers/usb/src/module_datapath.rs`).
 
@@ -677,7 +678,8 @@ All eighteen require `BusDevice`. Their path is `kabi.rs` → `narf_bus::module_
   waits (5 s) for the module's `narf_usb_video_done`, so a stream that
   cannot start fails the ioctl, and the module hands over frames, each with
   its number, its time and whether it is damaged, with
-  `narf_usb_video_frame`. The kernel builds the node's V4L2 controls
+  `narf_usb_video_frame`, and before it the headers of its payloads with
+  `narf_usb_video_header`, for the metadata node. The kernel builds the node's V4L2 controls
   and negotiates its formats itself, sending each class request it needs,
   PROBE and COMMIT included, through a one-at-a-time control relay
   (`narf_usb_video_ctrl_request` / `narf_usb_video_ctrl_data` /

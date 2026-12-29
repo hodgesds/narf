@@ -45,6 +45,7 @@
 //!   built-in capture pump uses ([`narf_drivers_video::uvc::Decoder`]) and
 //!   delivers each with its number, its time and whether it is damaged
 //!   (`narf_usb_video_frame`), which goes into the node as the pump's does.
+//!   The payload headers go to the metadata node (`narf_usb_video_header`).
 //! * **Teardown.** Retiring the module's USB context (detach, declined
 //!   probe, unload) withdraws the node.
 //!
@@ -425,6 +426,22 @@ pub(crate) fn frame(owner: u64, token: u64, node: u32, info: VideoFrameInfo, dat
     } else if dev.streaming {
         dev.set_queue_error();
     }
+    0
+}
+
+/// Deliver one payload header to the metadata node beside the node.
+pub(crate) fn header(
+    owner: u64,
+    token: u64,
+    node: u32,
+    when: u64,
+    usb_frame: u16,
+    header: &[u8],
+) -> i32 {
+    if let Err(e) = owned(owner, token, node, |_| Ok(())) {
+        return e;
+    }
+    narf_drivers_video::v4l2_ioctl::deliver_header(node as usize, header, usb_frame, when);
     0
 }
 

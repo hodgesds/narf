@@ -100,10 +100,10 @@ fn headers_come_with_their_frame() -> TestResult {
         return TestResult::Fail("STREAMON of the metadata node should succeed");
     }
     // The same clock again, no clock, and nothing at all say nothing new.
-    deliver_header(index, &header, 0x123);
-    deliver_header(index, &header, 0x124);
-    deliver_header(index, &[6, 0x84, 1, 2, 3, 4], 0x125);
-    deliver_header(index, &[2, 0x80], 0x126);
+    deliver_header(index, &header, 0x123, 7);
+    deliver_header(index, &header, 0x124, 7);
+    deliver_header(index, &[6, 0x84, 1, 2, 3, 4], 0x125, 7);
+    deliver_header(index, &[2, 0x80], 0x126, 7);
     if meta.lock().readiness.mask() & POLL_IN != 0 {
         return TestResult::Fail("metadata waits for its frame");
     }
@@ -119,7 +119,11 @@ fn headers_come_with_their_frame() -> TestResult {
         return TestResult::Fail("metadata should have the time and number of its frame");
     }
     let block = __take_frame_for_test(&mut meta.lock()).unwrap_or_default();
-    if block.len() != 22 || block[8..10] != 0x123u16.to_ne_bytes() || block[10..] != header {
+    if block.len() != 22
+        || block[..8] != 7u64.to_ne_bytes()
+        || block[8..10] != 0x123u16.to_ne_bytes()
+        || block[10..] != header
+    {
         return TestResult::Fail("a block should be time, frame number and header");
     }
     unregister_video(index);
